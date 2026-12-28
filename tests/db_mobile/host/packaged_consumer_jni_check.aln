@@ -1,17 +1,20 @@
 ;;; tests/db_mobile/host/packaged_consumer_jni_check.aln -- Check the packaged JNI driver's declarations against C and Kotlin.
 ;;;
 ;;; An extern-c or export-c form is trusted by the compiler, so a wrong one would only show as a corrupt argument.
-;;; packaged_consumer_smoke_test.aln feeds this module the preprocessed adm_jni.c, its headers, AlienDB.kt and the
-;;; driver's own sources before it links anything.
+;;; packaged_consumer_smoke_test.aln feeds this module the preprocessed core and shim headers, AlienDB.kt,
+;;; adm_jni.aln itself and the driver's own sources before it links anything. The bridge is the definition now, so
+;;; Kotlin and the driver are checked against its exports, its core calls against the headers, and the mock hooks
+;;; against the symbols the smoke test renames in its copy.
 (module host.packaged_consumer_jni_check
   (import str :as s)
   (import host.packaged_consumer_jni_abi :as a)
   (import host.packaged_consumer_jni_decls :as d)
-  (export status-errors abi-errors)
+  (export status-errors abi-errors layout-errors)
 
   ;; The same values as adm_types.h spells them.
   (def- status-pins () -> (list (pair str str))
     (list (cons "ADM_OK =" (str (a/st-ok))) (cons "ADM_ERR_BAD_ARG =" (str (a/st-bad-arg)))
+          (cons "ADM_ERR_BAD_RECORD =" (str (a/st-bad-record)))
           (cons "ADM_ERR_LOCKED =" (str (a/st-locked))) (cons "ADM_ERR_CORRUPT =" (str (a/st-corrupt)))
           (cons "ADM_ERR_CAPACITY_EXCEEDED =" (str (a/st-capacity))) (cons "ADM_ERR_UNKNOWN_OUTCOME =" (str (a/st-unknown)))
           (cons "ADM_ERR_DURABILITY_LOST =" (str (a/st-lost))) (cons "ADM_ERR_IO =" (str (a/st-io)))
@@ -74,9 +77,21 @@
   ;; Type list for a message.
   (def- show ((ts (list str))) -> str (if (null ts) "nothing" (cat "(" (s/join-nonempty ts " ") ")")))
 
-  ;; One error unless the two type lists are equal and known.
+  ;; Two spellings of one register. A handle is u64 in the bridge and jlong in Java, and a jboolean is a bool in
+  ;; the bridge and the low byte of a u32 in the driver, which lets the driver send 255 and read the exact byte.
+  ;; Width still counts, so an i32 handle or a u32 length is an error.
+  (def- same-type? ((x str) (y str)) -> bool
+    (or (equal x y)
+        (and (member x (list "i64" "u64")) (member y (list "i64" "u64")))
+        (and (member x (list "bool" "u32")) (member y (list "bool" "u32")) (not (equal x y)))))
+  (def- same-types? ((xs (list str)) (ys (list str))) -> bool
+    (cond ((and (null xs) (null ys)) t)
+          ((or (null xs) (null ys)) nil)
+          (t (and (same-type? (car xs) (car ys)) (same-types? (cdr xs) (cdr ys))))))
+
+  ;; One error unless the two type lists agree and are known.
   (def- compare ((what str) (theirs str) (want (list str)) (ours str) (got (list str))) -> (list str)
-    (if (and (pairp want) (equal want got)) nil
+    (if (and (pairp want) (same-types? want got)) nil
       (list (cat what ": " theirs " has " (show want) ", " ours " " (show got)))))
 
   ;; ---- Boundary forms ----
@@ -89,21 +104,62 @@
   (def- lookup ((key str) (ps (list (pair str str))) (default str)) -> str
     (cond ((null ps) default) ((equal (car (car ps)) key) (cdr (car ps))) (t (lookup key (cdr ps) default))))
 
-  ;; An export-c must fit the C function that it stands for. Two exports belong to the test itself.
-  (def- export-errors ((f any) (fns (list (list str)))) -> (list str)
-    (let* ((sym (nth 1 f)) (got (ffi-types (nth 5 f) (nth 3 f))))
-      (cond ((equal sym "h_main") (compare sym "C main" (list "i32") "the driver" got))
-            ((equal sym "jm_dead") (compare sym "a leaf trap" (list "void") "the mock" got))
-            (t (compare sym "C" (c-ffis (decl-of (lookup sym (a/hooks) sym) fns) "u32") "the mock" got)))))
+  ;; Declarations of one kind of boundary form, as (symbol return params...). An extern-c names its symbol third
+  ;; and an export-c second, and both spell their types the same way after that.
+  (def- boundary-decls ((fs any) (head sym) (at i64)) -> (list (list str))
+    (cond ((null fs) nil)
+          ((and (pairp (car fs)) (eq (car (car fs)) head))
+           (cons (cons (nth at (car fs)) (ffi-types (nth 5 (car fs)) (nth 3 (car fs))))
+                 (boundary-decls (cdr fs) head at)))
+          (t (boundary-decls (cdr fs) head at))))
+  (def- externs ((fs any)) -> (list (list str)) (boundary-decls fs 'extern-c 2))
+  (def- exports ((fs any)) -> (list (list str)) (boundary-decls fs 'export-c 1))
 
-  ;; Errors of one top-level form. libc and test-only imports have no declaration to check here.
-  (def- form-errors ((f any) (fns (list (list str)))) -> (list str)
+  ;; Types of name in ds, or nil.
+  (def- types-of ((name str) (ds (list (list str)))) -> (list str)
+    (let ((d0 (decl-of name ds))) (if (null d0) nil (cdr d0))))
+
+  ;; The two state leaves have no C header. Their .als module holds one atomic word, and this is its whole surface.
+  (def- state-decls () -> (list (list str))
+    (list (list "adm_jni_s_state" "c-ptr") (list "adm_jni_s_state_publish" "c-ptr" "c-ptr")))
+
+  ;; An adm_* call must fit the core or leaf header that declares it.
+  (def- adm-errors ((decl (list str)) (fns (list (list str))) (ours str)) -> (list str)
+    (let* ((sym (car decl)) (own (types-of sym (state-decls))))
+      (if (pairp own)
+        (compare sym "the state leaf" own ours (cdr decl))
+        (compare sym "C" (c-ffis (decl-of sym fns) "bool") ours (cdr decl)))))
+
+  ;; Errors of the bridge's own imports. libc and pthread have no declaration here, but every adm_* call does.
+  (def- bridge-errors ((fs any) (fns (list (list str)))) -> (list str)
+    (collect (lambda ((d0 (list str))) -> (list str)
+               (if (s/starts-with (car d0) "adm_") (adm-errors d0 fns "adm_jni.aln") nil))
+             (externs fs)))
+
+  ;; A test export must fit what it stands for: a hook fits the bridge import the smoke test renames to it, the mock
+  ;; core fits the headers, and three exports belong to the test itself.
+  (def- export-errors ((decl (list str)) (fns (list (list str))) (bridge (list (list str)))) -> (list str)
+    (let* ((sym (car decl)) (got (cdr decl)) (hook (lookup sym (a/hooks) "")))
+      (cond ((equal sym "h_main") (compare sym "C main" (list "i32" "i32" "c-ptr") "the driver" got))
+            ((equal sym "jm_dead") (compare sym "a leaf trap" (list "void") "the mock" got))
+            ((equal sym "drv_table_held") (compare sym "the planted errors" (list "i32") "the mock" got))
+            ((not (equal hook "")) (compare sym "adm_jni.aln" (types-of hook bridge) "the mock" got))
+            (t (adm-errors decl fns "the mock")))))
+
+  ;; Errors of one test source: its native imports against the bridge's exports, its other boundary forms as above,
+  ;; and the sync-open leaf against the header. libc and test-only imports have no declaration to check here.
+  (def- form-errors ((f any) (fns (list (list str))) (bridge (list (list str))) (natives (list (list str))))
+    -> (list str)
     (let ((head (if (pairp f) (car f) nil)))
-      (cond ((and (eq head 'extern-c) (or (s/starts-with (nth 2 f) "Java_") (s/starts-with (nth 2 f) "adm_")))
-             (compare (nth 2 f) "C" (c-ffis (decl-of (nth 2 f) fns) "u32") "the driver" (ffi-types (nth 5 f) (nth 3 f))))
-            ((eq head 'export-c) (export-errors f fns))
+      (cond ((eq head 'extern-c)
+             (let ((decl (cons (nth 2 f) (ffi-types (nth 5 f) (nth 3 f)))))
+               (cond ((s/starts-with (car decl) "Java_")
+                      (compare (car decl) "adm_jni.aln" (types-of (car decl) natives) "the driver" (cdr decl)))
+                     ((s/starts-with (car decl) "adm_") (adm-errors decl fns "the driver"))
+                     (t nil))))
+            ((eq head 'export-c) (export-errors (cons (nth 1 f) (ffi-types (nth 5 f) (nth 3 f))) fns bridge))
             ((and (eq head 'def) (s/starts-with (str (cadr f)) "adm_"))
-             (compare (str (cadr f)) "C" (d/each widen (c-ffis (decl-of (str (cadr f)) fns) "u32")) "the leaf"
+             (compare (str (cadr f)) "C" (d/each widen (c-ffis (decl-of (str (cadr f)) fns) "bool")) "the leaf"
                       (append (leaf-type (nth 4 f)) (leaf-params (nth 2 f)))))
             (t nil))))
 
@@ -137,38 +193,132 @@
 
   (def- names ((ds (list (list str)))) -> (list str) (d/each (lambda ((x (list str))) -> str (car x)) ds))
 
-  ;; ---- Native methods ----
+  ;; ---- Native methods and JNI slots ----
 
-  ;; Exported JNI functions of the bridge.
-  (def- c-natives ((fns (list (list str)))) -> (list (list str))
-    (cond ((null fns) nil) ((s/starts-with (car (car fns)) "Java_") (cons (car fns) (c-natives (cdr fns)))) (t (c-natives (cdr fns)))))
+  ;; The reader lowercases symbols, so bridge names are compared that way and reported as the headers spell them.
+  (def- lower-in ((x str) (i i64)) -> str
+    (if (fx>= i (len x)) ""
+      (let ((b (byte x i))) (cat (bytes-byte (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)) (lower-in x (fx+ i 1))))))
+  (def- lower ((x str)) -> str (lower-in x 0))
+  (def- canonical ((xs (list str)) (name str)) -> str
+    (cond ((null xs) "") ((equal (lower (car xs)) name) (car xs)) (t (canonical (cdr xs) name))))
 
-  ;; Symbols of the native methods that the Alien sources import.
-  (def- alien-natives ((fs any)) -> (list str)
-    (cond ((null fs) nil)
-          ((and (pairp (car fs)) (eq (car (car fs)) 'extern-c) (s/starts-with (nth 2 (car fs)) "Java_"))
-           (cons (nth 2 (car fs)) (alien-natives (cdr fs))))
-          (t (alien-natives (cdr fs)))))
+  ;; JNI names that one form calls, with repeats. A call is a bare `(Name)` for a member of the shim table, wherever
+  ;; it sits, so neither the name of the env variable nor a helper that takes the slot can hide one.
+  (def- jni-calls ((f any) (table (list str))) -> (list str)
+    (cond ((not (pairp f)) nil)
+          ((and (null (cdr f)) (not (equal (canonical table (str (car f))) "")))
+           (list (canonical table (str (car f)))))
+          (t (append (jni-calls (car f) table) (jni-calls (cdr f) table)))))
 
-  ;; A C definition without the env and class arguments that every native method receives must equal Kotlin's.
-  (def- native-errors ((c (list str)) (kts (list (list str)))) -> (list str)
-    (let* ((sym (car c)) (k (decl-of (sub sym (len (a/jni-prefix)) (len sym)) kts))
-           (args (if (fx< (len c) 4) nil (cons (cadr c) (d/drop 4 c)))))
-      (compare sym "C" args "Kotlin" (if (null k) nil (cdr k)))))
+  ;; The slot constant that the bridge defines for name, or -1.
+  (def- slot-constant ((fs any) (name str)) -> i64
+    (cond ((null fs) -1)
+          ((and (pairp (car fs)) (eq (car (car fs)) 'def-) (equal (str (cadr (car fs))) (lower name))) (nth 5 (car fs)))
+          (t (slot-constant (cdr fs) name))))
 
-  ;; Exports that need a Kotlin declaration: all but the rows of c-only.
-  (def- kotlin-bound ((cs (list (list str))) (skip (list str))) -> (list (list str))
-    (cond ((null cs) nil)
-          ((member (car (car cs)) skip) (kotlin-bound (cdr cs) skip))
-          (t (cons (car cs) (kotlin-bound (cdr cs) skip)))))
+  ;; Errors unless the bridge's constants are the slots the mock table is built from. jni_leaf_s_suite.aln compares
+  ;; the same constants with the JDK's jni.h, which is what keeps the pair from drifting together.
+  (def- slot-number-errors ((fs any)) -> (list str)
+    (collect (lambda ((x (pair str i64))) -> (list str)
+               (if (fx= (slot-constant fs (car x)) (cdr x)) nil
+                 (list (cat "JNI " (car x) ": the driver uses slot " (str (cdr x)) ", adm_jni.aln "
+                            (str (slot-constant fs (car x)))))))
+             (a/jni-slots)))
 
-  ;; Rows of c-only that the bridge doesn't export or that Kotlin declares.
-  (def- c-only-errors ((skip (list str)) (cs (list str)) (kts (list str))) -> (list str)
-    (if (null skip) nil
-      (let ((x (car skip)) (rest (c-only-errors (cdr skip) cs kts)))
-        (cond ((not (member x cs)) (cons (cat x ": in c-only, not in adm_jni.c") rest))
-              ((member x kts) (cons (cat x ": in c-only, but declared in AlienDB.kt") rest))
-              (t rest)))))
+  ;; One Kotlin type against the bridge's FFI type. Kotlin names the Java reference where the bridge can only say
+  ;; c-ptr, so any reference fits a pointer, and nothing else does.
+  (def- kt-fits? ((kt str) (ffi str)) -> bool
+    (if (member kt (list "jstring" "jclass" "jobject" "jarray" "jbyteArray" "jintArray" "jlongArray"))
+      (equal ffi "c-ptr")
+      (same-type? (c-ffi kt "bool") ffi)))
+  (def- kt-fit? ((kts (list str)) (ffis (list str))) -> bool
+    (cond ((and (null kts) (null ffis)) t)
+          ((or (null kts) (null ffis)) nil)
+          (t (and (kt-fits? (car kts) (car ffis)) (kt-fit? (cdr kts) (cdr ffis))))))
+
+  ;; A bridge export without the env and class arguments that every native method receives must equal Kotlin's. The
+  ;; env and class themselves have to be pointers, which the same check sees by keeping them in the message.
+  (def- native-errors ((decl (list str)) (kts (list (list str)))) -> (list str)
+    (let* ((sym (car decl)) (k (decl-of (sub sym (len (a/jni-prefix)) (len sym)) kts))
+           (args (if (fx< (len decl) 4) nil (cons (cadr decl) (d/drop 4 decl))))
+           (want (if (null k) nil (cdr k))))
+      (if (and (pairp want) (fx>= (len decl) 4) (equal (nth 2 decl) "c-ptr") (equal (nth 3 decl) "c-ptr")
+               (kt-fit? want args))
+        nil
+        (list (cat sym ": adm_jni.aln has " (show args) ", Kotlin " (show want))))))
+
+  ;; ---- Frame and block layout ----
+
+  ;; The integer constant that the bridge defines as (def- name () -> i64 n), or -1.
+  (def- constant ((fs any) (name str)) -> i64
+    (cond ((null fs) -1)
+          ((and (pairp (car fs)) (eq (car (car fs)) 'def-) (equal (str (cadr (car fs))) (lower name))) (nth 5 (car fs)))
+          (t (constant (cdr fs) name))))
+
+  ;; Offset of field name in layout x, or -1.
+  (def- field-off ((fs (list d/CField)) (name str)) -> i64
+    (cond ((null fs) -1)
+          ((equal (d/cfield-name (car fs)) name) (d/cfield-offset (car fs)))
+          (t (field-off (cdr fs) name))))
+  (def- at-field ((x d/CLayout) (name str)) -> i64 (field-off (d/clayout-fields x) name))
+
+  ;; One error unless got is want. Both are byte counts, and -1 means the parser couldn't lay the type out.
+  (def- layout-is ((what str) (got i64) (want i64)) -> (list str)
+    (if (and (fx>= got 0) (fx= got want)) nil
+      (list (cat what ": adm_jni.aln uses " (str want) ", the headers lay out " (str got)))))
+
+  ;; The bridge addresses its call frame, the core's config and options, and its process-wide block by byte offset.
+  ;; Lay those records out from the preprocessed headers and compare every offset it uses, along with the room it
+  ;; reserves for a mutex, a thread key and the teardown scratch of all 80 slots.
+  (def layout-errors ((c-text str) (bridge-text str)) -> (list str)
+    (let* ((ts (d/c-tokens c-text)) (fs (source-forms bridge-text))
+           (call (d/c-layout ts "AdmJniCall")) (pin (d/c-layout ts "AdmJniPin"))
+           (keys (d/c-layout ts "AdmJniSealKeys")) (cfg (d/c-layout ts "AdmConfig"))
+           (opts (d/c-layout ts "AdmOpenOptsV2"))
+           (k (lambda ((name str)) -> i64 (constant fs name)))
+           (in-call (lambda ((outer str) (x d/CLayout) (inner str)) -> i64
+                      (fx+ (at-field call outer) (at-field x inner)))))
+      (append
+        (layout-is "AdmJniCall.pin.shell" (in-call "pin" pin "shell") (k "F-PTR"))
+        (layout-is "AdmJniCall.pin.resp" (in-call "pin" pin "resp") (k "F-RESP"))
+        (layout-is "AdmJniCall.pin.is_shell" (in-call "pin" pin "is_shell") (k "F-IS-SHELL"))
+        (layout-is "AdmJniCall.status" (at-field call "status") (k "F-STATUS"))
+        (layout-is "AdmJniCall.req" (at-field call "req") (k "F-REQ"))
+        (layout-is "AdmJniCall.sizes" (at-field call "sizes") (k "F-SIZES"))
+        (layout-is "AdmJniCall.sizes[1]" (fx+ (at-field call "sizes") 8) (k "F-CAP"))
+        (layout-is "AdmJniCall.resp_len" (at-field call "resp_len") (k "F-RESP-LEN"))
+        (layout-is "AdmJniCall.keys" (at-field call "keys") (k "F-KEYS"))
+        (layout-is "AdmJniCall.keys.cfg" (in-call "keys" keys "cfg") (k "F-CFG"))
+        (layout-is "AdmJniCall.name" (at-field call "name") (k "F-NAME"))
+        (layout-is "sizeof AdmJniCall" (d/clayout-size call) (k "F-IO"))
+        (layout-is "sizeof AdmConfig" (d/clayout-size cfg) 32)
+        (layout-is "AdmConfig.root_dir" (at-field cfg "root_dir") 0)
+        (layout-is "AdmConfig.container_dir" (at-field cfg "container_dir") 8)
+        (layout-is "AdmConfig.process_budget_bytes" (at-field cfg "process_budget_bytes") 16)
+        (layout-is "AdmConfig.max_open_slots" (at-field cfg "max_open_slots") 24)
+        (layout-is "sizeof AdmOpenOptsV2" (d/clayout-size opts) (fx- (k "F-DB") (k "F-OPTS")))
+        (layout-is "AdmOpenOptsV2.require_writable" (at-field opts "require_writable") 8)
+        (layout-is "AdmOpenOptsV2.open_defs_mv" (at-field opts "open_defs_mv") 16)
+        (layout-is "AdmOpenOptsV2.open_defs_mv_len" (at-field opts "open_defs_mv_len") 24)
+        (layout-is "sizeof AdmJniTable" (d/clayout-size (d/c-layout ts "AdmJniTable")) (k "TAB-BYTES"))
+        (if (and (fx> (d/clayout-size (d/c-layout ts "pthread_mutex_t")) 0)
+                 (fx<= (d/clayout-size (d/c-layout ts "pthread_mutex_t")) (fx- (k "ST-KEY") (k "TAB-BYTES"))))
+          nil
+          (list (cat "pthread_mutex_t needs " (str (d/clayout-size (d/c-layout ts "pthread_mutex_t")))
+                     " bytes, and the block reserves " (str (fx- (k "ST-KEY") (k "TAB-BYTES"))))))
+        (if (and (fx> (d/clayout-size (d/c-layout ts "pthread_key_t")) 0)
+                 (fx<= (d/clayout-size (d/c-layout ts "pthread_key_t")) (fx- (k "ST-NO-MEMORY") (k "ST-KEY"))))
+          nil
+          (list (cat "pthread_key_t needs " (str (d/clayout-size (d/c-layout ts "pthread_key_t")))
+                     " bytes, and the block reserves " (str (fx- (k "ST-NO-MEMORY") (k "ST-KEY"))))))
+        ;; The teardown scratch has to hold all 64 DB slots and all 16 shell slots, aligned, and nothing past it.
+        (if (and (fx= (mod (k "ST-DB-SCRATCH") 8) 0)
+                 (fx= (fx+ (k "ST-DB-SCRATCH") (fx* 64 24)) (k "ST-SHELL-SCRATCH"))
+                 (fx= (fx+ (k "ST-SHELL-SCRATCH") (fx* 16 8)) (k "ST-BYTES")))
+          nil
+          (list "the teardown scratch doesn't hold 64 DB slots and 16 shell slots exactly")))))
+
 
   ;; ---- All checks ----
 
@@ -182,26 +332,33 @@
     (if (null texts) nil (append (source-forms (car texts)) (all-forms (cdr texts)))))
 
   ;; Append the errors that f finds in each of xs.
-  (def- (collect a) ((f (fn (a) (list str))) (xs (list a))) -> (list str) (if (null xs) nil (append (f (car xs)) (collect f (cdr xs)))))
+  (def- (collect a) ((f (fn (a) (list str))) (xs (list a))) -> (list str)
+    (if (null xs) nil (append (f (car xs)) (collect f (cdr xs)))))
 
-  ;; Differences between the declarations of the Alien sources, the preprocessed adm_jni.c and the Kotlin class. The
-  ;; first two must have the same 34 native methods, and Kotlin all of them but c-only. Signatures are only compared once
-  ;; every name set agrees.
-  (def abi-errors ((c-text str) (kt str) (sources (list str))) -> (list str)
-    (let* ((forms (all-forms sources)) (slots (slot-forms forms))
-           (ts (d/c-tokens c-text)) (fns (d/c-functions ts)) (table (d/c-table ts)) (natives (c-natives fns))
+  ;; Names with this prefix, from declarations.
+  (def- prefixed ((ds (list (list str))) (prefix str)) -> (list (list str))
+    (cond ((null ds) nil)
+          ((s/starts-with (car (car ds)) prefix) (cons (car ds) (prefixed (cdr ds) prefix)))
+          (t (prefixed (cdr ds) prefix))))
+
+  ;; Differences between the headers, Kotlin, the bridge and the test sources. Kotlin, the bridge and the driver
+  ;; must have the same 31 native methods, and the mock table the same JNI functions the bridge calls. Signatures
+  ;; are only compared once every name set agrees, since a missing name would otherwise drown the real error.
+  (def abi-errors ((c-text str) (kt str) (bridge-text str) (sources (list str))) -> (list str)
+    (let* ((forms (all-forms sources)) (slots (slot-forms forms)) (bridge (source-forms bridge-text))
+           (ts (d/c-tokens c-text)) (fns (d/c-functions ts)) (table (d/c-table ts))
+           (natives (prefixed (exports bridge) "Java_")) (imports (externs bridge))
            (kts (d/kt-natives (d/kt-tokens kt) (a/jni-owner)))
            (kt-names (d/each (lambda ((n str)) -> str (cat (a/jni-prefix) n)) (names kts)))
-           (mine (alien-natives forms))
-           (skip (d/each (lambda ((n str)) -> str (cat (a/jni-prefix) n)) (a/c-only))) (bound (kotlin-bound natives skip))
-           (sets (append (c-only-errors skip (names natives) kt-names)
-                         (same-names "adm_jni.c" (names bound) "AlienDB.kt" kt-names)
-                         (same-names "adm_jni.c" (names natives) "the driver" mine)
-                         (same-names "the bridge's JNI calls" (s/uniq-sorted (s/sort-strings (d/c-env-calls ts)))
+           (mine (names (prefixed (externs forms) "Java_")))
+           (sets (append (same-names "adm_jni.aln" (names natives) "AlienDB.kt" kt-names)
+                         (same-names "adm_jni.aln" (names natives) "the driver" mine)
+                         (same-names "the bridge's JNI calls"
+                                     (s/uniq-sorted (s/sort-strings (jni-calls bridge (names table))))
                                      "the mock table" (d/each (lambda ((f any)) -> str (nth 1 f)) slots))
-                         (if (fx= (len mine) 34) nil (list (cat "the driver declares " (str (len mine)) " native methods")))
-                         (if (equal (names table) (a/slot-names)) nil (list (cat "JNI shim table is " (str (names table))))))))
+                         (if (fx= (len mine) 31) nil (list (cat "the driver declares " (str (len mine)) " native methods"))))))
       (if (pairp sets) sets
-        (append (collect (lambda ((f any)) -> (list str) (form-errors f fns)) forms)
+        (append (bridge-errors bridge fns) (slot-number-errors bridge)
+                (collect (lambda ((f any)) -> (list str) (form-errors f fns imports natives)) forms)
                 (collect (lambda ((f any)) -> (list str) (slot-errors f table)) slots)
-                (collect (lambda ((c (list str))) -> (list str) (native-errors c kts)) bound))))))
+                (collect (lambda ((c (list str))) -> (list str) (native-errors c kts)) natives))))))

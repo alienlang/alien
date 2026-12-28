@@ -428,7 +428,7 @@ do {
 
 Storage lives strictly inside the app's private container at `Library/Application Support/AlienDB-Mobile-v1/` with backup exclusion applied through the Darwin extended attribute. [Typed Alien-S plist source](../ext/db_mobile/core/adm_apple_hooks_s.als)
 
-### 3.3 Android (Kotlin + Strict C11 JNI)
+### 3.3 Android (Kotlin + JNI)
 
 Build the 16 KiB ELF page-aligned (`-Wl,-z,max-page-size=16384`, Android 15 SDK 35 compliant) `libaliendb_mobile.so` with Android NDK:
 
@@ -436,11 +436,18 @@ Build the 16 KiB ELF page-aligned (`-Wl,-z,max-page-size=16384`, Android 15 SDK 
 ./ext/db_mobile/android/build_android_so.aln --profile search --api 26
 ```
 
+The JNI methods are Alien too: [`adm_jni.aln`](../ext/db_mobile/android/adm_jni.aln) is compiled with the engine profile as
+one unit, so the library has one Alien runtime. A thread that calls a native method stays attached to that runtime until
+it ends. The library is linked with `-z nodelete`, because a thread may end after the class loader that loaded it.
+
 If the app shrinks its release build, list [`consumer-rules.pro`](../ext/db_mobile/android/consumer-rules.pro) in `proguardFiles`, or in `consumerProguardFiles` of the library module that has `AlienDB.kt`, because R8 may otherwise change the parameters that the native library reads.
 
 The script reads the linked library before it puts it in place. It stops, and keeps the previous one, if a
-segment doesn't fit 16 KiB pages, the stack is executable, or anything but the JNI names is exported. The
-refused library is beside it, with `.refused` added to the name.
+segment doesn't fit 16 KiB pages, the stack is executable, the loader doesn't find exactly the 31 JNI methods as defined functions in executable sections,
+or the library doesn't carry `DF_1_NODELETE`. The check also requires every JNI method to be a defined
+function in an executable section (`STT_FUNC` in an `SHF_EXECINSTR` section), not merely a visible name: an undefined
+symbol or a data object with that name is refused, as is a missing `DF_1_NODELETE`. The refused library is beside it,
+with `.refused` added to the name.
 
 Use `com.alien.dbmobile.AlienDB` from a Kotlin coroutine. As in the Swift
 example, provision `notes_app` with `create` and an encoded ADMQ create request

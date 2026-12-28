@@ -1,0 +1,107 @@
+;;; tests/db_mobile/host/jni_bridge.aln -- Build commands and source contracts of the Android JNI bridge (adm_jni.aln),
+;;; shared by jni_leaf_s_suite.aln and packaged_consumer_smoke_test.aln.
+(module host.jni_bridge
+  (import sh :as sh)
+  (import str :as s)
+  (import host.packaged_consumer_jni_abi :as abi)
+  (import host.packaged_consumer_jni_decls :as d)
+  (export bridge-dir bridge-src state-argv alone-argv slot-count jni-slot-errors jni-exports kotlin-natives)
+
+  ;; f of every element of xs.
+  (def- (texts a) ((f (fn (a) str !pure)) (xs (list a))) -> (list str)
+    (if (null xs) nil (cons (f (car xs)) (texts f (cdr xs)))))
+
+  (def bridge-dir ((root str)) -> str (sh/path-join root "ext/db_mobile/android"))
+  (def bridge-src ((root str)) -> str (sh/path-join (bridge-dir root) "adm_jni.aln"))
+
+  ;; Compile the leaf with the bridge's process-wide word.
+  (def state-argv ((root str) (target str) (out str)) -> (list str)
+    (list (sh/path-join root "build/alien") "--hidden" "--target" target "-Os" "--allow-static-mut" "--verify-ir"
+          "--file" (sh/path-join (bridge-dir root) "adm_jni_state_s.als") "--out-obj" out))
+
+  ;; Compile the bridge `src` without an engine, as a library with its own runtime. The mock-JNI driver links this one.
+  (def alone-argv ((root str) (target str) (src str) (out str)) -> (list str)
+    (list (sh/path-join root "build/alien") "--target" target "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix"
+          "adm_jni_" "--caps" "ffi" "--lib-dir" (sh/path-join root "lib") "--file" src "--out-obj" out))
+
+  ;; ---- Numbers that the bridge shares with C headers ----
+
+  ;; The integer constant that src defines as (def- name () -> i64 n), or -1.
+  (def- constant ((src str) (name str)) -> i64
+    (let* ((head (cat "(def- " name " () -> i64 ")) (at0 (string-find src head 0)))
+      (if (fx< at0 0)
+        -1
+        (let* ((from (fx+ at0 (len head))) (end (string-find src ")" from)) (n (s/parse-pos-int (sub src from end))))
+          (if (null n) -1 n)))))
+
+  (def slot-count () -> i64 (len (abi/jni-slots)))
+
+  ;; Place of name in xs, or -1.
+  (def- index-of ((xs (list str)) (name str) (i i64)) -> i64
+    (cond ((null xs) -1) ((equal (car xs) name) i) (t (index-of (cdr xs) name (fx+ i 1)))))
+
+  ;; Errors unless every slot constant in the bridge is that function's place in the JNINativeInterface_ of the
+  ;; preprocessed jni.h. The table is read as tokens, reserved words included, so this writes no C to ask. Slot numbers
+  ;; are places in the table as written, so this check assumes jni.h keeps its fixed ABI order.
+  (def jni-slot-errors ((src str) (jni-text str)) -> (list str)
+    (let ((members (d/c-struct-members (d/c-tokens jni-text) "JNINativeInterface_")))
+      (if (null members)
+        (list "jni.h has no JNINativeInterface_ the parser can read")
+        (slot-errors-in src members (abi/jni-slots)))))
+  (def- slot-errors-in ((src str) (members (list str)) (xs (list (pair str i64)))) -> (list str)
+    (if (null xs) nil
+      (let* ((name (car (car xs))) (want (index-of members name 0)) (got (constant src name))
+             (rest (slot-errors-in src members (cdr xs))))
+        (if (and (fx>= want 0) (fx= got want)) rest
+          (cons (cat name ": jni.h puts it at slot " (str want) ", adm_jni.aln uses " (str got)) rest)))))
+
+  ;; ---- Native methods: "name(type ...) type" with the types of the C ABI ----
+
+  ;; Types of the exported parameters: every token that closes a (name type) pair before the arrow.
+  (def- export-types ((toks (list str)) (acc (list str))) -> str
+    (cond
+      ((or (null toks) (null (cdr toks))) "?")
+      ((equal (car toks) "->") (cat (s/join-nonempty (reverse acc) " ") ") " (s/replace-all (cadr toks) ")" "")))
+      ((s/ends-with (car toks) ")") (export-types (cdr toks) (cons (s/replace-all (car toks) ")" "") acc)))
+      (t (export-types (cdr toks) acc))))
+
+  (def- each-export ((parts (list str))) -> (list str)
+    (if (null parts)
+      nil
+      (let ((q (string-find (car parts) "\"" 0)))
+        (cons (cat (sub (car parts) 0 q) "(" (export-types (s/split-ws (sub (car parts) (fx+ q 1) (len (car parts)))) nil))
+              (each-export (cdr parts))))))
+
+  ;; The Java methods that the bridge `src` exports, in source order.
+  (def jni-exports ((src str)) -> (list str)
+    (each-export (cdr (s/split-str src "(export-c \"Java_com_alien_dbmobile_AlienDBNative_"))))
+
+  ;; A Kotlin parameter `name: Type` or return type. A database or shell handle must cross as u64: its value has all 64
+  ;; bits in use once a pointer or a generation puts a tag there.
+  (def- c-type ((name str) (ty str)) -> str
+    (cond
+      ((equal ty "Long") (if (s/ends-with name "Handle") "u64" "i64"))
+      ((equal ty "Int") "i32")
+      ((equal ty "Boolean") "bool")
+      ((equal ty "") "void")
+      ((or (equal ty "String") (s/ends-with ty "Array")) "c-ptr")
+      (t (cat "unknown Kotlin type " ty))))
+
+  (def- param-types ((ps (list str)) (acc (list str))) -> str
+    (if (null ps)
+      (s/join-nonempty (cons "c-ptr c-ptr" (reverse acc)) " ")
+      (let ((f (s/split-str (s/trim (car ps)) ": ")))
+        (param-types (cdr ps) (if (fx= (len f) 2) (cons (c-type (car f) (s/replace-all (cadr f) "?" "")) acc) (cons "?" acc))))))
+
+  (def- each-native ((parts (list str))) -> (list str)
+    (if (null parts)
+      nil
+      (let* ((p (car parts)) (open (string-find p "(" 0)) (shut (string-find p ")" 0))
+             (tail (s/trim (car (s/split-str (sub p (fx+ shut 1) (len p)) "\n"))))
+             (ret (if (s/starts-with tail ": ") (s/replace-all (sub tail 2 (len tail)) "?" "") "")))
+        (cons (cat (sub p 0 open) "(" (param-types (s/split-str (sub p (fx+ open 1) shut) ",") nil) ") "
+                   (c-type "Handle" ret))
+              (each-native (cdr parts))))))
+
+  ;; The native methods that the Kotlin source declares, in source order.
+  (def kotlin-natives ((src str)) -> (list str) (each-native (cdr (s/split-str src "external fun ")))))

@@ -1,19 +1,20 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/packaged_consumer_smoke_test.aln -- Wave 2D packaged consumer smoke test for iOS & Android.
 ;;; Verifies:
-;;; (1) Structural and contract integrity of Package.swift, Swift sources, Kotlin source, adm_jni.c, and build scripts.
-;;; (2) Strict C11 (-std=c11 -O2 -Wall -Wextra -Werror -Wpedantic) compilation of adm_jni.c, and live calls of its 34
-;;;     native methods by host/packaged_consumer_jni_driver.aln through a JNI function table built in Alien. Apart from
-;;;     mutant and syntax copies of the bridge in the work directory, the suite writes no C itself: the headers are the
-;;;     checked-in ones, and the mock JVM and core are Alien objects.
+;;; (1) Structural and contract integrity of Package.swift, Swift sources, Kotlin source, adm_jni.aln, and build scripts.
+;;; (2) The JNI exports of adm_jni.aln against Kotlin, its core calls and frame against the headers, and live calls of
+;;;     its 31 native methods by host/packaged_consumer_jni_driver.aln through a JNI function table built in Alien.
+;;;     Planted errors and every bridge mutant run the same driver. This suite writes no C: the headers are read
+;;;     where they live, and the mock JVM and core are Alien objects.
 ;;; (3) Cross-target object compilation of all four profiles, lib/db_mobile/profile_{local,core,search,full}_native.aln,
 ;;;     for aarch64-linux-android (ELF64) and aarch64-apple-ios (Mach-O 64-bit) via build/alien.
 ;;; (4) Optional host-tool checks (swiftc -parse, kotlinc, xcodebuild, Android NDK), preserving every [SKIP] line.
 ;;; The compiles, links and child programs of (2) and (3), the build scripts, the wire generators and the Web codec go
 ;;; through bounded sh/run-parallel pools, and the cross-target builds overlap with the rest. Only short probes (tool
 ;;; lookups, the sanitizer probe in jni-san-flags) and the optional swiftc -parse run directly. Each external tool is
-;;; looked up once, before any job starts. The checks read the finished results in a fixed order, so the report doesn't
-;;; depend on scheduling.
+;;; looked up once, before any job starts, except timeout. sh/run-parallel looks that one up for each pool that runs the
+;;; bridge driver, and without it the driver never starts and its check fails. The checks read the finished results in a
+;;; fixed order, so the report doesn't depend on scheduling.
 
 (import devtools.mod_path :as mp)
 (import sh :as sh)
@@ -23,6 +24,7 @@
 (import jni_mutants :as mutants)
 (import host.packaged_consumer_jni_abi :as ja)
 (import host.packaged_consumer_jni_check :as jc)
+(import host.jni_bridge :as bridge)
 
 ;; Results #(exit-code stdout stderr) of finished jobs by job id.
 (type Runs (map str (vec any)))
@@ -191,35 +193,51 @@
 (def- check-kotlin-wire ((runs Runs)) -> i64 !io
   (let ((r (ran runs "kotlin-wire"))) (emit-script-result "Kotlin ADMP freshness" (at r 0) (at r 1) (at r 2))))
 
-;; Validate structural contracts of Android JNI C glue, Kotlin wrapper, and .so build script.
+;; True when xs holds x.
+(def- member? ((x str) (xs (list str))) -> bool (and (not (null xs)) (or (equal x (car xs)) (member? x (cdr xs)))))
+
+;; The lines of xs that ys lacks, each after a space.
+(def- lines-not-in ((xs (list str)) (ys (list str))) -> str
+  (cond
+    ((null xs) "")
+    ((member? (car xs) ys) (lines-not-in (cdr xs) ys))
+    (t (cat " " (car xs) (lines-not-in (cdr xs) ys)))))
+
+;; Compare the native methods of the Kotlin SDK with the exports of the bridge, by name and by C type: "" when they agree.
+;; A method on one side only would fail in Java at its first call, and a wrong type would corrupt an argument.
+(def- parity-error ((kotlin str) (bridge-text str)) -> str
+  (let* ((natives (bridge/kotlin-natives kotlin)) (exports (bridge/jni-exports bridge-text))
+         (missing (lines-not-in natives exports)) (extra (lines-not-in exports natives)))
+    (cond
+      ((not (and (fx= (len natives) 31) (fx= (len exports) 31)))
+       (cat "31 methods expected, Kotlin declares " (str (len natives)) " and adm_jni.aln exports " (str (len exports))))
+      ((and (equal missing "") (equal extra "")) "")
+      (t (cat "only in AlienDB.kt:" missing "; only in adm_jni.aln:" extra)))))
+
+;; Check the parity, which needs no toolchain, and that a renamed, a retyped and a missing method would each be reported.
+(def- check-jni-parity ((kotlin str) (bridge-text str)) -> i64 !io
+  (let ((err (parity-error kotlin bridge-text))
+        (caught (lambda ((old str) (new str)) -> bool
+                  (let ((bad (s/replace-all bridge-text old new)))
+                    (and (not (equal bad bridge-text)) (not (equal (parity-error kotlin bad) "")))))))
+    (cond
+      ((not (equal err "")) (print-err (cat "[FAIL] JNI parity: " err)) 1)
+      ((not (and (caught "_nativeDbFlush\"" "_nativeFlush\"") (caught "(h u64) (fmt i32)" "(h i64) (fmt i32)")
+                 (caught "(export-c \"Java_com_alien_dbmobile_AlienDBNative_nativeDbCloseWithLoss\"" "(export-c \"")))
+       (print-err "[FAIL] JNI parity: a planted mismatch went unnoticed") 1)
+      (t (print "[OK] packaged_consumer_smoke JNI parity: 31 Kotlin native methods match the exports by name and type") 0))))
+
+;; Validate structural contracts of the Android JNI bridge, Kotlin wrapper, and .so build script.
 (def- check-android-files ((root str) (runs Runs)) -> i64 (!io !fs-ro)
-  (let* ((f1 (audit-file root "ext/db_mobile/android/adm_jni.c"
-               (list "include <jni.h>" "include \"adm_core.h\""
-                     "JNIEXPORT type JNICALL Java_com_alien_dbmobile_AlienDBNative_##name(ADM_JNI_ARGS, __VA_ARGS__)"
-                     "ADM_NATIVE(jlong, nativeShellCreate," "ADM_FORWARD(jint, nativeShellDestroy,"
-                     "ADM_SCALAR(jint, nativeSetMmapEnabled," "ADM_SCALAR(jboolean, nativeMmapEnabled,"
-                     "ADM_FORWARD(jbyteArray, nativeDbCreate," "ADM_OPEN(nativeDbOpen,"
-                     "ADM_OPEN(nativeOpenWithOpts," "ADM_OPEN(nativeOpenWithOpts2,"
-                     "ADM_NATIVE(void, nativeRequestCheckpointCancel," "ADM_SCALAR(jint, nativeMappedSegmentCount,"
-                     "ADM_BYTES(nativeDbExecRaw," "ADM_BYTES(nativeDbWriteRaw,"
-                     "ADM_SCALAR(jint, nativeDbFlush," "ADM_BYTES(nativeDbMaintainCheckpoint,"
-                     "ADM_BYTES(nativeDbSyncStepDurable," "ADM_NATIVE(jbyteArray, nativeRandomBytes,"
-                     "ADM_SCALAR(jint, nativeSetDurabilityLostCallback," "ADM_NATIVE(jint, nativePollDurabilityLoss,"
-                     "ADM_FORWARD(jint, nativeDbClose," "ADM_FORWARD(jint, nativeDbCloseWithLoss,"
-                     "ADM_SCALAR(jint, nativeDbDestroy," "ADM_SCALAR(jint, nativeProfileLevel,"
-                     "ADM_NATIVE(jint, nativeValidateBridgeStoreId," "ADM_NATIVE(jint, nativeEmitLiveHint,"
-                     "ADM_SCALAR(jint, nativeDetectDurabilityClass," "ADM_SCALAR(jint, nativeFreeSpaceBytes,"
-                     "ADM_FORWARD(jbyteArray, nativeDbCreateSealed," "ADM_OPEN(nativeDbOpenSealed,"
-                     "ADM_SCALAR(jint, nativeDbManifestGeneration," "ADM_SCALAR(jint, nativeSetSegFormat,"
-                     "ADM_BYTES(nativeDbSyncSeal," "ADM_BYTES(nativeDbSyncOpen,"
-                     "ADM_FORWARD(jbyteArray, nativeDbSyncPassSealed," "ADM_FORWARD(jbyteArray, nativeDbSyncStepSealed,"
-                     "close_db_impl(NULL, handle, NULL)"
-                     "ADM_JNI_LOSS_RECORD" "adm_jni_s_valid_jstr" "adm_jni_leaf_s.h" "ADM_JNI_ARGS"
-                     "adm_jni_s_bytes_pre" "adm_jni_s_open_pre" "adm_jni_s_call_pre" "adm_jni_s_seal_plan"
-                     "adm_jni_s_slot_op" "adm_jni_s_bytes_post" "adm_jni_s_wipe_inputs(" "adm_jni_s_wipe("
-                     "ADM_JNI_DB_CLOSE_END" "ADM_JNI_UNPIN" "AdmJniPin" "AdmJniCall"
-                     "adm_jni_s_pin_plan(" "adm_jni_s_wipe_aligned(" "adm_jni_s_publish_post(")
-               (list "GetByteArrayElements" "GetPrimitiveArrayCritical" "GetStringUTFChars" "#pragma weak")))
+  (let* ((kotlin (sh/path-join root "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"))
+         (f0 (check-jni-parity (read-file kotlin) (read-file (bridge/bridge-src root))))
+         (f1 (audit-file root "ext/db_mobile/android/adm_jni.aln"
+               (list "adm_jni_s_valid_jstr" "adm_jni_s_bytes_pre" "adm_jni_s_open_pre" "adm_jni_s_call_pre"
+                     "adm_jni_s_seal_plan" "adm_jni_s_slot_op" "adm_jni_s_bytes_post" "adm_jni_s_wipe_inputs"
+                     "adm_jni_s_wipe" "adm_jni_s_pin_plan" "adm_jni_s_wipe_aligned" "adm_jni_s_publish_post"
+                     ;; Allocate the closures of the cleanup before the lock. No test can make that allocation fail.
+                     "(unwind-protect (progn (c-lock mu#) ,@body)")
+               (list "GetByteArrayElements" "GetPrimitiveArrayCritical" "GetStringUTFChars" "(h i64)" "JNI_OnLoad")))
          (f2 (audit-file root "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"
                (list "Executors.newSingleThreadExecutor" "no_backup" "AlienDB-Mobile-v1"
                      ": AutoCloseable" "override fun close()" "internal fun fromContainerDir("
@@ -231,7 +249,7 @@
                      "suspend fun setMmapEnabled(" "suspend fun mmapEnabled("
                      "fun requestCheckpointCancel()" "suspend fun mappedSegmentCount("
                      "suspend fun saveVectorIndex(" "suspend fun loadVectorIndex("
-                     "nativeSetMmapEnabled" "nativeMmapEnabled" "nativeOpenWithOpts"
+                     "nativeSetMmapEnabled" "nativeMmapEnabled" "nativeOpenWithOpts2"
                      "nativeRequestCheckpointCancel" "nativeMappedSegmentCount"
                      "suspend fun newId(" "suspend fun write(" "suspend fun flush(" "suspend fun get("
                      "suspend fun query(" "suspend fun search(" "suspend fun vectorSearch("
@@ -250,7 +268,7 @@
                      "adm_core_leaf_s.aln" "adm_store_leaf_s.aln" "adm_store_posix_leaf_s.aln" "adm_jni_leaf_s.aln"
                      "adm_jni_shell_leaf_s.aln" "\"adm_core_s.aln\"" "(r2c3 (if (fx= r2c2 0)"
                      "(r2d (if (fx= r2c3 0)" "cs-obj jleaf-obj" "\"--function-sections\"" "-Wl,--gc-sections"
-                     "-ffunction-sections" "-Wl,--build-id=sha1")
+                     "-ffunction-sections" "-Wl,--build-id=sha1" "-Wl,-z,nodelete" "adm_jni_state_s.als")
                (list "adm_crc32c_simd.c" "host_codec_native.aln")))
          (fmt-r (ran runs "so-fmt"))
          (f4 (if (fx= (at fmt-r 0) 0)
@@ -262,7 +280,7 @@
          (f5 (if (and (fx= (at bad-api 0) 2) (fx= (at bad-empty 0) 2) (fx= (at bad-pos 0) 2))
                0
                (progn (print-err "[FAIL] build_android_so.aln did not reject bad --api, empty --out, or positional arg with rc=2") 1))))
-    (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ f5 (check-kotlin-wire runs)))))
+    (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (check-kotlin-wire runs)))))
 
 ;; Command line that runs one of the two build scripts.
 (def- script-argv ((root str) (rel str) (args (list str))) -> (list str)
@@ -304,21 +322,21 @@
 
 ;; External tools of this host, each a path or nil. run-checks looks them up once and passes them on, so a tool that
 ;; disappears during the run fails its check instead of turning it into a [SKIP].
-(defstruct Tools (cc (? str)) (timeout (? str)) (node (? str)) (swiftc (? str)) (kotlinc (? str)))
+(defstruct Tools (cc (? str)) (node (? str)) (swiftc (? str)) (kotlinc (? str)))
 (def- find-tools () -> Tools (!fs-ro !exec)
-  (make-Tools (jni-cc) (sh/find-timeout) (sh/sys-which "node") (sh/sys-which "swiftc") (sh/sys-which "kotlinc")))
+  (make-Tools (jni-cc) (sh/sys-which "node") (sh/sys-which "swiftc") (sh/sys-which "kotlinc")))
 
-;; Alien target of this host, or "" when the driver can't run here.
+;; Alien target of this host, or "" when the driver can't run here. The bridge calls getauxval, so only a Linux host
+;; can link it, and the Android objects cover the other CPUs.
 (def- jni-host-target () -> str !exec
   (let ((u (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
     (cond ((equal u "Linux x86_64") "x86-64-linux")
           ((or (equal u "Linux aarch64") (equal u "Linux arm64")) "aarch64-linux")
-          ((or (equal u "Darwin arm64") (equal u "Darwin aarch64")) "aarch64-apple-darwin")
           (t ""))))
 
 ;; What every adm_jni link shares: the compiler, the work directory, the C flags, the sanitizer and entry flags, and
 ;; the Alien objects apart from the sync-open leaf.
-(defstruct JniBuild (cc str) (wd str) (cflags (list str)) (san (list str)) (entry str) (objs (list str)))
+(defstruct JniBuild (root str) (cc str) (wd str) (tgt str) (cflags (list str)) (san (list str)) (entry str) (objs (list str)))
 
 ;; Path of a file in the work directory.
 (def- jni-path ((b JniBuild) (name str)) -> str (sh/path-join (JniBuild-wd b) name))
@@ -340,6 +358,9 @@
                               (list "--file" (sh/path-join root (car o)) "--out-obj" (sh/path-join wd (cat name ".o")))))
             (jni-alien-jobs root wd tgt (cdr objs))))))
 
+;; Source and name of the bridge's process-wide word, which host/jni_bridge.aln compiles with the shipped flags.
+(def- jni-state-obj () -> (list str) (list "ext/db_mobile/android/adm_jni_state_s.als" "state"))
+
 ;; True when every Alien object compiled. Prints the first failure.
 (def- jni-alien-ok? ((runs Runs) (objs (list (list str)))) -> bool !io
   (if (null objs) t
@@ -347,8 +368,8 @@
       (if (fx= (at r 0) 0) (jni-alien-ok? runs (cdr objs))
         (progn (print-err (cat "[FAIL] adm_jni compile of " (car (car objs)) ": " (at r 1) (at r 2))) nil)))))
 
-;; ASan + UBSan flags for adm_jni.o and the link (an out-of-bounds response-buffer wipe aborts at once), or nil when the
-;; host compiler can't link or run a sanitized program. check-jni-c11 prints the [SKIP] line.
+;; ASan + UBSan flags for the link (the mock's copies into the bridge's buffers are checked, and leaks reported), or nil
+;; when the host compiler can't link or run a sanitized program. check-jni-bridge prints the [SKIP] line.
 (def- jni-san-flags ((root str) (cc str) (wd str) (tgt str)) -> (list str) (!fs !exec)
   (let* ((flags (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
          (src (sh/path-join wd "san_probe.aln"))
@@ -360,28 +381,38 @@
          (e (if (fx= (at l 0) 0) (sh/exec-cmd (list bin) "") l)))
     (if (fx= (at e 0) 0) flags nil)))
 
-;; Compiler flags that rename each hooked C function to its export.
-(def- hook-flags ((hs (list (pair str str)))) -> (list str)
-  (if (null hs) nil (cons (cat "-D" (cdr (car hs)) "=" (car (car hs))) (hook-flags (cdr hs)))))
+;; txt with the one place that holds old changed, or nil when there is not exactly one.
+(def- edit-once ((txt (? str)) (old str) (new str)) -> (? str)
+  (if (or (null txt) (not (fx= (len (s/split-str txt old)) 2))) nil (s/replace-all txt old new)))
 
-;; Compile adm_jni.c with its heap, slot-op and wipe calls renamed to the counting exports of
-;; packaged_consumer_jni_host.aln. The renames touch this one object, so the runtime's own heap calls stay out.
-(def- jni-compile ((b JniBuild) (id str) (src str) (obj str)) -> (vec any)
-  (job id (append (cons (JniBuild-cc b) (JniBuild-cflags b))
-                  (list "-O2" "-Wall" "-Wextra" "-Wpedantic") (hook-flags (ja/hooks)) (JniBuild-san b) (list "-c" src "-o" obj))))
+;; Apply every (old new ...) pair of edits.
+(def- edit-all ((txt (? str)) (edits (list (vec str)))) -> (? str)
+  (if (null edits) txt (edit-all (edit-once txt (at (car edits) 0) (at (car edits) 1)) (cdr edits))))
 
-;; Link one bridge object with the driver. Its export h_main becomes the C main.
-(def- jni-link ((b JniBuild) (id str) (objs (list str)) (bin str)) -> (vec any)
-  (job id (append (cons (JniBuild-cc b) (JniBuild-san b)) (JniBuild-objs b) objs
-                  (list (JniBuild-entry b) "-pthread" "-lm" "-o" bin))))
+;; Bridge text with each hooked symbol renamed to the mock's export, or nil when one doesn't occur exactly once.
+;; The renames touch this one object, so the runtime's own heap and thread calls stay out of the counters.
+(def- hooked-in ((txt (? str)) (hs (list (pair str str)))) -> (? str)
+  (if (null hs) txt
+    (hooked-in (edit-once txt (cat "\"" (cdr (car hs)) "\"") (cat "\"" (car (car hs)) "\"")) (cdr hs))))
+(def- hooked ((txt (? str))) -> (? str) (hooked-in txt (ja/hooks)))
+
+;; Commands that compile bridge source src to exe.bridge.o, and link that into out. The driver's export h_main becomes
+;; the C main.
+(def- compile-argv ((b JniBuild) (src str) (exe str)) -> (list str)
+  (bridge/alone-argv (JniBuild-root b) (JniBuild-tgt b) src (cat exe ".bridge.o")))
+(def- link-argv ((b JniBuild) (san (list str)) (exe str) (sync bool) (out str)) -> (list str)
+  (append (cons (JniBuild-cc b) san) (JniBuild-objs b)
+          (append (list (cat exe ".bridge.o")) (if sync (list (jni-path b "sync_open.o")) nil)
+                  (list (JniBuild-entry b) "-pthread" "-lm" "-o" out))))
 
 ;; Print each error and return their number.
 (def- print-errors ((label str) (errs (list str)) (n i64)) -> i64 !io
   (if (null errs) n (progn (print-err (cat "[FAIL] " label ": " (car errs))) (print-errors label (cdr errs) (fx+ n 1)))))
 
-;; Declaration errors with one of the texts changed: the preprocessed bridge, AlienDB.kt, or an Alien source.
+;; Declaration errors with one of the texts changed: the preprocessed headers, AlienDB.kt, the bridge, or a test source.
 (def- decl-errors ((texts (list (pair str str)))) -> (list str)
-  (jc/abi-errors (cdr (nth 0 texts)) (cdr (nth 1 texts)) (list (cdr (nth 2 texts)) (cdr (nth 3 texts)) (cdr (nth 4 texts)))))
+  (jc/abi-errors (cdr (nth 0 texts)) (cdr (nth 1 texts)) (cdr (nth 2 texts))
+                 (list (cdr (nth 3 texts)) (cdr (nth 4 texts)) (cdr (nth 5 texts)))))
 (def- with-fault ((texts (list (pair str str))) (m (vec str))) -> (list (pair str str))
   (if (null texts) nil
     (let ((x (car texts)))
@@ -406,40 +437,59 @@
       (if (equal miss "") 0 (print-err miss))
       (missed-decl-faults (cdr misses) (if (equal miss "") n (fx+ n 1))))))
 
-;; The texts that decl-errors compares: the preprocessed bridge, the Kotlin class and the Alien sources.
+;; The checked-in headers that the declaration check reads. This suite writes no C: they are preprocessed where they live.
+(def- jni-headers () -> (list str)
+  (list "ext/db_mobile/android/adm_jni_leaf_s.h" "ext/db_mobile/core/adm_leaf_s.h" "ext/touch/android/am_jni_leaf_s.h"))
+
+;; Jobs that preprocess them, by path.
+(def- header-jobs ((b JniBuild) (rels (list str))) -> (list (vec any))
+  (if (null rels) nil
+    (cons (job (car rels) (append (cons (JniBuild-cc b) (JniBuild-cflags b)) (list "-E" "-P" (sh/path-join (JniBuild-root b) (car rels)))))
+          (header-jobs b (cdr rels)))))
+
+;; The preprocessed headers in one text.
+(def- header-text ((runs Runs) (rels (list str))) -> str
+  (if (null rels) "" (cat (at (ran runs (car rels)) 1) "\n" (header-text runs (cdr rels)))))
+
+;; True when every header preprocessed. Prints the first failure.
+(def- headers-ok? ((runs Runs) (rels (list str))) -> bool !io
+  (cond ((null rels) t)
+        ((ran-ok? runs (car rels)) (headers-ok? runs (cdr rels)))
+        (t (progn (print-err (cat "[FAIL] " (car rels) " preprocess: " (at (ran runs (car rels)) 2))) nil))))
+
+;; The texts that decl-errors compares: the preprocessed headers, the Kotlin class, the bridge and the Alien test sources.
 (def- decl-texts ((root str) (runs Runs)) -> (list (pair str str)) !fs-ro
   (let ((rd (lambda ((rel str)) -> str (read-file (sh/path-join root rel)))))
-    (list (cons "c" (at (ran runs "jni-e") 1))
+    (list (cons "c" (header-text runs (jni-headers)))
           (cons "kt" (rd "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"))
+          (cons "bridge" (rd "ext/db_mobile/android/adm_jni.aln"))
           (cons "driver" (rd "tests/db_mobile/host/packaged_consumer_jni_driver.aln"))
           (cons "host" (rd "tests/db_mobile/host/packaged_consumer_jni_host.aln"))
           (cons "leaf" (rd "tests/db_mobile/host/packaged_consumer_sync_open_s.als")))))
 
-;; The compiler trusts extern-c, export-c and ffi-callback. Compare the driver's extern-c forms of Java_* and adm_*
-;; symbols, its export-c hooks and mock core, and its 11 JNI table callbacks with the macro-expanded adm_jni.c and its
-;; headers. Imports of libc, pthread and test helpers are not checked. Compare the native methods with AlienDB.kt, too,
-;; except the listed C-only ones, and the pinned constants with their header. Then require the check to report each
-;; declaration fault.
+;; The compiler trusts extern-c, export-c and ffi-callback. Compare Kotlin and the driver's native imports with the
+;; bridge's exports, the bridge's core calls and the mock core with the headers, the hooks with the imports they
+;; replace, and the 11 JNI callbacks and slot numbers with the shim and the bridge. Imports of libc, pthread and
+;; test helpers are not checked. Then require the check to report each declaration fault.
 (def- check-jni-declarations ((root str) (runs Runs) (texts (list (pair str str))) (misses (list (future str)))) -> i64 (!io !fs-ro)
-  (let ((e (ran runs "jni-e")))
-    (cond ((not (fx= (at e 0) 0)) (progn (print-err (cat "[FAIL] adm_jni.c preprocess: " (at e 2))) 1))
-          ((fx> (print-errors "adm_jni declarations"
-                  (append (jc/status-errors (read-file (sh/path-join root "ext/db_mobile/core/adm_types.h"))) (decl-errors texts)) 0) 0) 1)
-          ((fx> (missed-decl-faults misses 0) 0) 1)
-          (t (progn
-               (print (cat "[OK] adm_jni: all 34 JNI definitions, 11 JNI callbacks and 5 hooks match their C and Kotlin declarations ("
-                           (str (len (ja/c-only))) " definitions are C only)"))
-               (print (cat "[OK] adm_jni declaration check: " (str (len (mutants/decl-cases))) " faults and respellings"))
-               0)))))
+  (cond ((not (headers-ok? runs (jni-headers))) 1)
+        ((fx> (print-errors "adm_jni declarations"
+                (append (jc/status-errors (read-file (sh/path-join root "ext/db_mobile/core/adm_types.h"))) (decl-errors texts)
+                        (jc/layout-errors (cdr (nth 0 texts)) (cdr (nth 2 texts)))) 0) 0) 1)
+        ((fx> (missed-decl-faults misses 0) 0) 1)
+        (t (progn
+             (print "[OK] adm_jni: all 31 JNI methods, 11 JNI callbacks and the hooks match Kotlin, the headers and the bridge")
+             (print (cat "[OK] adm_jni declaration check: " (str (len (mutants/decl-cases))) " faults and respellings"))
+             0))))
 
-;; adm_jni.c references the C core strongly: linking the driver without its adm_db_sync_open leaf must fail on exactly
-;; that symbol instead of yielding a library whose sync-open reports an unsupported profile at run time.
+;; The bridge references the C core strongly: linking the driver without its adm_db_sync_open leaf must fail on
+;; exactly that symbol instead of yielding a library whose sync-open reports an unsupported profile at run time.
 (def- check-jni-missing-core ((runs Runs)) -> i64 !io
   (let* ((r (ran runs "ld-nso"))
          (others (s/replace-all (at r 2) "undefined reference to `adm_db_sync_open'" "")))
     (if (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "adm_db_sync_open") (not (s/contains others "undefined reference")))
       (progn (print "[PASS] adm_jni without adm_db_sync_open: refused at link time") 0)
-      (progn (print-err (cat "[FAIL] adm_jni without adm_db_sync_open: link rc=" (str (at r 0)) " " (at r 2))) 1))))
+      (progn (print-err (cat "[FAIL] adm_jni without adm_db_sync_open: rc=" (str (at r 0)) " " (at r 2))) 1))))
 
 ;; Exit codes that only the driver can choose. 124..127 belong to `timeout`, and 128 plus a signal number to a crash.
 (def- driver-code? ((rc i64)) -> bool (or (and (fx> rc 0) (fx< rc 124)) (and (fx>= rc 200) (fx< rc 256))))
@@ -460,83 +510,121 @@
     ((and (driver-code? (at r 0)) (equal (str (at r 0)) (at m 2)) (driver-exit? r (at r 0))) 'killed)
     (t 'missed)))
 
-;; Every host mutant with its number, as (number mutant).
-(def- numbered ((ms (list (vec str))) (i i64)) -> (list (list any))
-  (if (null ms) nil (cons (list i (car ms)) (numbered (cdr ms) (fx+ i 1)))))
+;; One build and run of the driver: its id, the bridge text and the edits to it, the driver's arguments, and whether the
+;; link has the sanitizers.
+(defstruct Variant (id str) (base (? str)) (edits (list (vec str))) (args (list str)) (san bool))
 
-;; Path of a host mutant's file, such as <wd>/adm_jni_mutant_7.o.
-(def- mutant-path ((b JniBuild) (i i64) (ext str)) -> str (jni-path b (cat "adm_jni_mutant_" (str i) ext)))
-
-;; Write each mutant of adm_jni.c and return its compile job. A mutant whose pattern is gone gets no job.
-(def- mutant-cc-jobs ((b JniBuild) (txt str) (ms (list (list any))) (acc (list (vec any)))) -> (list (vec any)) !fs
-  (if (null ms) (reverse acc)
-    (let* ((i (car (car ms))) (m (cadr (car ms)))
-           ;; Late-wipe mutants move a call. Require both the removal and the insertion to match.
-           (first (s/replace-all txt (at m 0) (at m 1)))
-           (moved (fx= (len m) 5))
-           (mut (if moved (s/replace-all first (at m 3) (at m 4)) first)))
-      (if (or (equal first txt) (and moved (equal mut first)))
-        (mutant-cc-jobs b txt (cdr ms) acc)
-        (progn (write-file (mutant-path b i ".c") mut)
-               (mutant-cc-jobs b txt (cdr ms)
-                               (cons (jni-compile b (cat "cc-" (str i)) (mutant-path b i ".c") (mutant-path b i ".o")) acc)))))))
-
-;; Link jobs of the mutants that compiled.
-(def- mutant-ld-jobs ((b JniBuild) (runs Runs) (ms (list (list any)))) -> (list (vec any))
+;; A variant for each mutant row, with ids that start with prefix. A row that moves a call has a second pair of texts.
+(def- mutant-variants ((prefix str) (base (? str)) (args (list str)) (ms (list (vec str))) (i i64)) -> (list Variant)
   (if (null ms) nil
-    (let* ((i (car (car ms))) (more (mutant-ld-jobs b runs (cdr ms))))
-      (if (ran-ok? runs (cat "cc-" (str i)))
-        (cons (jni-link b (cat "ld-" (str i)) (list (mutant-path b i ".o") (jni-path b "sync_open.o")) (mutant-path b i "")) more)
-        more))))
+    (let ((m (car ms)))
+      (cons (make-Variant (cat prefix (str i)) base (cons m (if (fx= (len m) 5) (list (vec (at m 3) (at m 4))) nil)) args t)
+            (mutant-variants prefix base args (cdr ms) (fx+ i 1))))))
 
-;; Run jobs of the mutants that linked, each under a 120 s limit.
-(def- mutant-run-jobs ((b JniBuild) (runs Runs) (ms (list (list any)))) -> (list (vec any))
-  (if (null ms) nil
-    (let* ((i (car (car ms))) (more (mutant-run-jobs b runs (cdr ms))))
-      (if (ran-ok? runs (cat "ld-" (str i))) (cons (vec (cat "run-" (str i)) (list (mutant-path b i "")) nil nil 120) more) more))))
+;; Every driver run of this host: the unmodified bridge, the tagged heap on arm64, the planted errors and all mutants.
+(def- jni-variants ((src str) (tgt str)) -> (list Variant)
+  (append (list (make-Variant "jni" src nil nil t))
+          (if (equal tgt "aarch64-linux") (list (make-Variant "tag" src nil (list "tag") nil)) nil)
+          (list (make-Variant "trap" src (mutants/planted-errors) (list "trap") t))
+          (append (mutant-variants "trap-" (edit-all src (mutants/planted-errors)) (list "trap") (mutants/trap-cases) 0)
+                  (mutant-variants "host-" src nil (mutants/host-cases) 0))))
 
-;; Result of a mutant's run, or exit code -1 with the reason why it never ran.
-(def- mutant-result ((runs Runs) (i i64) (m (vec str))) -> (vec any)
-  (let ((c (cat "cc-" (str i))) (l (cat "ld-" (str i))))
-    (cond ((not (has runs c)) (vec -1 "" (cat "mutant pattern not found: " (at m 0))))
-          ((not (ran-ok? runs c)) (vec -1 "" (at (ran runs c) 2)))
-          ((not (ran-ok? runs l)) (vec -1 "" (at (ran runs l) 2)))
-          (t (ran runs (cat "run-" (str i)))))))
+;; Folder and executable of a variant.
+(def- variant-dir ((b JniBuild) (v Variant)) -> str (jni-path b (cat "variant-" (Variant-id v))))
+(def- variant-exe ((b JniBuild) (v Variant)) -> str (sh/path-join (variant-dir b v) "run"))
 
-;; Require the exact exit code and exit line of the driver linked against each adm_jni.c host mutant, never a crash, a
-;; timeout, or a pool job that never ran. Returns 0 when every mutant dies exactly, else 1.
-(def- check-jni-host-mutants ((runs Runs) (ms (list (list any)))) -> i64 !io
+;; Write the hooked bridge text of each variant into its folder and return its compile job. Every edit and hook must
+;; match exactly once, and a variant with one that doesn't gets no job.
+(def- variant-cc-jobs ((b JniBuild) (vs (list Variant))) -> (list (vec any)) (!fs !exec)
+  (if (null vs) nil
+    (let* ((v (car vs)) (txt (hooked (edit-all (Variant-base v) (Variant-edits v)))) (src (sh/path-join (variant-dir b v) "adm_jni.aln")))
+      (if (null txt)
+        (variant-cc-jobs b (cdr vs))
+        (progn (sh/mkdir-p (variant-dir b v))
+               (write-file src txt)
+               (cons (job (cat "cc-" (Variant-id v)) (compile-argv b src (variant-exe b v))) (variant-cc-jobs b (cdr vs))))))))
+
+;; Link jobs of the variants that compiled. The unmodified bridge is also linked without the sync-open leaf.
+(def- variant-ld-jobs ((b JniBuild) (runs Runs) (vs (list Variant))) -> (list (vec any))
+  (if (null vs) nil
+    (let* ((v (car vs)) (id (Variant-id v)) (exe (variant-exe b v)) (san (if (Variant-san v) (JniBuild-san b) nil))
+           (more (variant-ld-jobs b runs (cdr vs))))
+      (cond ((not (ran-ok? runs (cat "cc-" id))) more)
+            ((equal id "jni") (cons (job "ld-jni" (link-argv b san exe t exe)) (cons (job "ld-nso" (link-argv b san exe nil (cat exe "_nso"))) more)))
+            (t (cons (job (cat "ld-" id) (link-argv b san exe t exe)) more))))))
+
+;; Time limit of every driver run in seconds. A bug in the bridge or the mock can leave a mutex locked, and a run that
+;; waits for it never ends. Without timeout, sh/run-parallel answers 127 instead of starting the driver.
+(def- driver-limit () -> i64 120)
+
+;; Run jobs of the variants that linked.
+(def- variant-run-jobs ((b JniBuild) (runs Runs) (vs (list Variant))) -> (list (vec any))
+  (if (null vs) nil
+    (let* ((v (car vs)) (id (Variant-id v)) (more (variant-run-jobs b runs (cdr vs))))
+      (if (ran-ok? runs (cat "ld-" id)) (cons (vec (cat "run-" id) (cons (variant-exe b v) (Variant-args v)) nil nil (driver-limit)) more) more))))
+
+(def- rm-variants ((b JniBuild) (vs (list Variant))) -> i64 (!fs !fs-ro !exec)
+  (if (null vs) 0 (progn (sh/rm-rf (variant-dir b (car vs))) (rm-variants b (cdr vs)))))
+
+;; The first n elements of xs, or the rest.
+(def- (head a) ((xs (list a)) (n i64)) -> (list a) (if (or (null xs) (fx= n 0)) nil (cons (car xs) (head (cdr xs) (fx- n 1)))))
+(def- (tail a) ((xs (list a)) (n i64)) -> (list a) (if (or (null xs) (fx= n 0)) xs (tail (cdr xs) (fx- n 1))))
+
+;; Compile, link and run the variants in three batches for each 16 of them, so that few sanitized programs are on disk.
+;; The first batch also runs the unrelated jobs in more. The first group holds the unmodified bridge, and unless that
+;; passes baseline-ok?, no other group starts.
+(def- run-jni-jobs ((b JniBuild) (w i64) (more (list (vec any))) (vs (list Variant)) (runs0 Runs)) -> Runs (!io !fs !fs-ro !exec !actors !try)
+  (if (null vs)
+    runs0
+    (let* ((xs (head vs 16))
+           (runs1 (run-jobs w (append more (variant-cc-jobs b xs)) runs0))
+           (runs2 (run-jobs w (variant-ld-jobs b runs1 xs) runs1))
+           (runs3 (run-jobs w (variant-run-jobs b runs2 xs) runs2)))
+      (rm-variants b xs)
+      (if (baseline-ok? runs3) (run-jni-jobs b w nil (tail vs 16) runs3) runs3))))
+
+;; Result of a variant's run, or exit code -1 with the reason why it never ran.
+(def- variant-result ((runs Runs) (id str)) -> (vec any)
+  (let ((c (cat "cc-" id)) (l (cat "ld-" id)))
+    (cond ((not (has runs c)) (vec -1 "" "a hooked symbol or mutant pattern does not occur exactly once"))
+          ((not (ran-ok? runs c)) (vec -1 (at (ran runs c) 1) (at (ran runs c) 2)))
+          ((not (ran-ok? runs l)) (vec -1 (at (ran runs l) 1) (at (ran runs l) 2)))
+          (t (ran runs (cat "run-" id))))))
+
+;; True when the unmodified bridge exited with 0 and printed its PASS line. An exit code of 0 alone could mean that the
+;; driver ended before its last step.
+(def- baseline-ok? ((runs Runs)) -> bool
+  (let ((r (variant-result runs "jni"))) (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] adm_jni live mock-JNI harness"))))
+
+;; Require the exact exit code and exit line of the driver for each mutant, never a crash, a timeout, or a pool job that
+;; never ran. Returns the number that failed.
+(def- check-jni-mutants ((runs Runs) (prefix str) (ms (list (vec str))) (i i64) (fails i64)) -> i64 !io
   (if (null ms)
-    0
-    (let* ((m (cadr (car ms)))
-           (r (mutant-result runs (car (car ms)) m))
+    fails
+    (let* ((m (car ms))
+           (r (variant-result runs (cat prefix (str i))))
            (outcome (mutant-outcome r m))
-           (shown (s/replace-all (if (equal (at m 1) "") (cat "delete " (at m 0)) (at m 1)) "\n" " ")))
+           (shown (s/replace-all (cat (at m 0) " => " (at m 1)) "\n" " ")))
       (cond
         ((eq outcome 'killed)
-         (progn
-           (print (cat "[OK] packaged_consumer_smoke adm_jni.c host mutant killed: `" shown "` -> exit " (at m 2)))
-           (check-jni-host-mutants runs (cdr ms))))
+         (print (cat "[OK] packaged_consumer_smoke adm_jni.aln mutant killed: `" shown "` -> exit " (at m 2))))
         ((eq outcome 'pool-error)
-         (progn
-           (print-err (cat "[FAIL] packaged_consumer_smoke adm_jni.c host mutant `" shown
-                           "` exited with 1 but no driver check did (pool error or sanitizer abort): " (at r 2)))
-           1))
+         (print-err (cat "[FAIL] packaged_consumer_smoke adm_jni.aln mutant `" shown
+                         "` exited with 1 but no driver check did (pool error or sanitizer abort): " (at r 2))))
         (t
-         (progn
-           (print-err (cat "[FAIL] adm_jni.c host mutant `" shown "` expected exit " (at m 2) ", got "
-                           (str (at r 0)) (if (driver-exit? r (at r 0)) ": " " without an exit line of the driver: ") (at r 2)))
-           1))))))
+         (print-err (cat "[FAIL] adm_jni.aln mutant `" shown "` expected exit " (at m 2) ", got "
+                         (str (at r 0)) (if (driver-exit? r (at r 0)) ": " " without an exit line of the driver: ") (at r 2)))))
+      (check-jni-mutants runs prefix (cdr ms) (fx+ i 1) (if (eq outcome 'killed) fails (fx+ fails 1))))))
 
 ;; True when none of the error texts of a pool job passes for a kill of m, a mutant with exit code 1.
 (def- pool-texts-hold? ((texts (list str)) (m (vec str))) -> bool
   (or (null texts) (and (eq (mutant-outcome (vec 1 "" (car texts)) m) 'pool-error) (pool-texts-hold? (cdr texts) m))))
 
-;; Self-test of the guard above with the rc=1 mutant of jni_mutants.aln. An error of the pool never counts as a kill,
+;; Self-test of the guard above with an rc=1 mutant of jni_mutants.aln. An error of the pool never counts as a kill,
 ;; whatever its text, even text that nobody has seen yet. A failed driver check does, whatever it left on stderr. Other
 ;; codes need their own exit line, too. Returns 0 when the guard holds.
 (def- check-pool-error-guard () -> i64 !io
-  (let* ((m (vec "op, handle, owner, io)" "op, owner, handle, io)" "1")) (m2 (vec "a" "b" "2"))
+  (let* ((m (vec "(cond (ok res)" "(cond (ok out)" "1")) (m2 (vec "a" "b" "2"))
          (holds (and (pool-texts-hold?
                        (list "" "run-parallel: worker crashed: test" "File I/O error\n" "Index out of bounds\n"
                              "Out of memory: heap limit reached\n" "sys-exec/proc-spawn: argv exceeds the limit\n"
@@ -551,103 +639,95 @@
       (progn (print "[OK] packaged_consumer_smoke pool-error guard: rc=1 without the driver's exit line is not a killed mutant") 0)
       (progn (print-err "[FAIL] packaged_consumer_smoke pool-error guard broken") 1))))
 
-;; Job that only checks bridge text with the C compiler.
-(def- jni-syntax ((b JniBuild) (id str) (txt str)) -> (vec any) !fs
-  (let ((src (jni-path b (cat id ".c"))))
-    (write-file src txt)
-    (job id (append (cons (JniBuild-cc b) (JniBuild-cflags b))
-                    (list "-O2" "-Wall" "-Wextra" "-Wpedantic" "-fsyntax-only" src)))))
+;; Plant Alien errors in the middle of calls. The frames must clean up, and each cleanup duty must be needed.
+(def- check-jni-planted ((runs Runs)) -> i64 !io
+  (let ((r (variant-result runs "trap")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] adm_jni contained planted errors"))
+      (progn (print (s/rstrip-nl (at r 1))) (check-jni-mutants runs "trap-" (mutants/trap-cases) 0 0))
+      (progn (print-err (cat "[FAIL] adm_jni planted errors: rc=" (str (at r 0)) " " (at r 1) (at r 2))) 1))))
 
-;; Syntax jobs of the reference mixups, numbered from i on.
-(def- ref-jobs ((b JniBuild) (txt str) (ms (list (vec str))) (i i64)) -> (list (vec any)) !fs
-  (if (null ms) nil
-    (let ((j (jni-syntax b (cat "ref-" (str i)) (s/replace-all txt (at (car ms) 0) (at (car ms) 1)))))
-      (cons j (ref-jobs b txt (cdr ms) (fx+ i 1))))))
+;; On arm64, run the driver again with a 0xb4 tag on every heap pointer of the bridge, as on Android 11 and later.
+;; Other CPUs fault on such an address, so there only the core's own handles carry tags. The sanitizers stay out of
+;; this link, because their allocator owns the top byte already.
+(def- check-jni-tagged-heap ((b JniBuild) (runs Runs)) -> i64 !io
+  (if (not (equal (JniBuild-tgt b) "aarch64-linux"))
+    (progn (print "[SKIP] packaged_consumer_smoke adm_jni on a tagged heap: needs an arm64 CPU") 0)
+    (let ((r (variant-result runs "tag")))
+      (if (fx= (at r 0) 0)
+        (progn (print "[PASS] adm_jni on a heap whose every pointer has the 0xb4 tag") 0)
+        (progn (print-err (cat "[FAIL] adm_jni on a tagged heap: rc=" (str (at r 0)) " " (at r 1) (at r 2))) 1)))))
 
-;; Number of reference mixups that compile, fail for another reason, or can't be planted.
-(def- missed-ref-faults ((runs Runs) (txt str) (ms (list (vec str))) (i i64) (n i64)) -> i64 !io
-  (if (null ms) n
-    (let* ((m (car ms)) (bad (s/replace-all txt (at m 0) (at m 1))) (r (ran runs (cat "ref-" (str i))))
-           (ok (and (not (equal bad txt)) (not (fx= (at r 0) 0)) (s/contains (at r 2) "incompatible-pointer-types"))))
-      (if ok 0 (print-err (cat "[FAIL] adm_jni reference mixup `" (at m 1) "` not refused: rc=" (str (at r 0)) " " (at r 2))))
-      (missed-ref-faults runs txt (cdr ms) (fx+ i 1) (if ok n (fx+ n 1))))))
+;; How many of the methods have their symbol name, up to its NUL, in ELF object raw. Byte 9 of an ELF header is zero.
+(def- count-defined ((raw str) (methods (list str)) (n i64)) -> i64
+  (if (or (null methods) (fx< (len raw) 64))
+    n
+    (let ((sym (cat "Java_com_alien_dbmobile_AlienDBNative_" (car (s/split-str (car methods) "(")) (sub raw 9 10))))
+      (count-defined raw (cdr methods) (if (s/contains raw sym) (fx+ n 1) n)))))
 
-;; The C compiler must refuse each mixed-up reference type, even on a branch that no call reaches. The unmodified text
-;; must pass the same command.
-(def- check-jni-ref-types ((runs Runs) (txt str)) -> i64 !io
-  (let ((r (ran runs "ref-base")))
-    (cond ((not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] adm_jni reference types, unmodified bridge: " (at r 2))) 1))
-          ((fx> (missed-ref-faults runs txt (mutants/ref-cases) 0 0) 0) 1)
-          (t (progn (print (cat "[OK] adm_jni reference types: C compiler refused " (str (len (mutants/ref-cases))) " mixups")) 0)))))
+;; Both Android targets with their ELF machine numbers.
+(def- android-targets () -> (list (pair str i64)) (list (cons "aarch64-linux-android" 183) (cons "x86-64-linux-android" 62)))
 
-;; Path of the bridge source.
-(def- jni-src ((root str)) -> str (sh/path-join root "ext/db_mobile/android/adm_jni.c"))
+;; Jobs that compile the shipped bridge for them.
+(def- android-jobs ((b JniBuild) (targets (list (pair str i64)))) -> (list (vec any))
+  (if (null targets) nil
+    (let ((tgt (car (car targets))) (root (JniBuild-root b)))
+      (cons (job tgt (bridge/alone-argv root tgt (bridge/bridge-src root) (jni-path b (cat tgt ".o")))) (android-jobs b (cdr targets))))))
 
-;; Compile, link and run the unmodified bridge and its host mutants, in three batches. The first also compiles the
-;; reference mixups and runs the unrelated jobs in more. ms is the numbered mutant list decided by the caller, or nil
-;; when the caller found no timeout; every result in it is required, never skipped.
-(def- run-jni-jobs ((root str) (b JniBuild) (w i64) (more (list (vec any))) (runs0 Runs) (ms (list (list any)))) -> Runs (!io !fs !fs-ro !exec !actors !try)
-  (let* ((txt (read-file (jni-src root)))
-         (jni-o (jni-path b "adm_jni.o"))
-         (runs1 (run-jobs w (append more (list (jni-compile b "cc-jni" (jni-src root) jni-o) (jni-syntax b "ref-base" txt))
-                                    (ref-jobs b txt (mutants/ref-cases) 0) (mutant-cc-jobs b txt ms nil)) runs0)))
-    (if (not (ran-ok? runs1 "cc-jni"))
-      runs1
-      (let ((runs2 (run-jobs w (cons (jni-link b "ld-jni" (list jni-o (jni-path b "sync_open.o")) (jni-path b "jni_driver"))
-                                     (cons (jni-link b "ld-nso" (list jni-o) (jni-path b "jni_driver_nso"))
-                                           (mutant-ld-jobs b runs1 ms))) runs1)))
-        (if (not (ran-ok? runs2 "ld-jni"))
-          runs2
-          (run-jobs w (cons (job "run-jni" (list (jni-path b "jni_driver"))) (mutant-run-jobs b runs2 ms)) runs2))))))
+;; The bridge objects for both Android CPUs must be ELF64 objects of the right machine that define the 31 methods and no
+;; JNI_OnLoad, whose absence keeps the library loadable by name alone.
+(def- check-jni-android ((b JniBuild) (runs Runs) (src str) (targets (list (pair str i64)))) -> i64 (!io !fs-ro)
+  (if (null targets)
+    0
+    (let* ((tgt (car (car targets))) (obj (jni-path b (cat tgt ".o")))
+           (r (ran runs tgt))
+           (raw (if (fx= (at r 0) 0) (read-file obj) ""))
+           (found (count-defined raw (bridge/jni-exports src) 0)))
+      (if (and (check-obj-magic obj 127 69 76 70) (fx= (byte raw 4) 2) (fx= (byte raw 18) (cdr (car targets)))
+               (fx= found 31) (not (s/contains raw "JNI_OnLoad")))
+        (progn (print (cat "[OK] packaged_consumer_smoke adm_jni.aln for " tgt ": ELF64, 31 methods"))
+               (check-jni-android b runs src (cdr targets)))
+        (progn (print-err (cat "[FAIL] adm_jni.aln for " tgt ": " (str found) " of 31 methods. " (at r 2))) 1)))))
 
-;; Check the unmodified bridge, then the reference mixups, the missing-core link and the mutants. has-timeout and ms
-;; are decided once by the caller before any job runs and carried here, so a batch that ran can never turn into a skip.
-(def- check-jni-driver ((root str) (runs Runs) (ms (list (list any))) (has-timeout bool)) -> i64 (!io !fs-ro !exec)
-  (cond
-    ((not (ran-ok? runs "cc-jni")) (progn (print-err (cat "[FAIL] adm_jni.c C11 compile: " (at (ran runs "cc-jni") 2))) 1))
-    ((not (ran-ok? runs "ld-jni")) (progn (print-err (cat "[FAIL] adm_jni driver link: " (at (ran runs "ld-jni") 2))) 1))
-    (t (let ((r (ran runs "run-jni")))
-         (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] adm_jni strict"))
-           (progn
-             (print (s/rstrip-nl (at r 1)))
-             (fx+ (fx+ (fx+ (check-pool-error-guard) (check-jni-ref-types runs (read-file (jni-src root))))
-                      (check-jni-missing-core runs))
-                  (if has-timeout
-                    (check-jni-host-mutants runs ms)
-                    (progn (print "[SKIP] packaged_consumer_smoke adm_jni.c host mutants: timeout not found") 0))))
-           (progn (print-err (cat "[FAIL] adm_jni driver run rc=" (str (at r 0)) " " (at r 1) (at r 2))) 1))))))
+;; Check the unmodified bridge, then the missing-core link, the Android objects, the tagged heap, the planted errors and
+;; every mutant. The mutants include both teardown scratch faults, so a scratch use that moves outside the table lock
+;; can't pass this suite by being lucky with thread timing.
+(def- check-jni-driver ((b JniBuild) (runs Runs) (src str)) -> i64 (!io !fs-ro)
+  (let ((r (variant-result runs "jni")))
+    (if (not (baseline-ok? runs))
+      (progn (print-err (cat "[FAIL] adm_jni mock-JNI driver: rc=" (str (at r 0)) " " (at r 1) (at r 2))) 1)
+      (progn
+        (print (s/rstrip-nl (at r 1)))
+        (fx+ (fx+ (fx+ (check-pool-error-guard) (check-jni-missing-core runs))
+                  (check-jni-android b runs src (android-targets)))
+             (fx+ (check-jni-tagged-heap b runs)
+                  (fx+ (check-jni-planted runs) (check-jni-mutants runs "host-" (mutants/host-cases) 0 0))))))))
 
-;; Set up the adm_jni pass, or return nil when this host can't run it. The checked-in off-NDK shim of ext/touch/android
-;; serves as jni.h. AM_JNI_REF makes its reference types distinct, apart from jobject.
+;; Set up the adm_jni pass, or return nil when this host can't run it.
 (def- jni-build ((root str) (wd str) (cc (? str)) (tgt str)) -> (? JniBuild) (!fs !exec)
   (if (or (null cc) (equal tgt ""))
     nil
-    (let ((inc (sh/path-join wd "inc")))
-      (sh/mkdir-p inc)
-      (make-JniBuild cc wd
-        (list "-std=c11" "-Werror" "-DALIEN_TOUCH_ANDROID_SHIM" "-DAM_JNI_REF(t)=typedef struct _##t *t" (cat "-I" inc)
-              (cat "-I" (sh/path-join root "ext/db_mobile/core"))
-              (cat "-I" (sh/path-join root "ext/db_mobile/android")))
-        (jni-san-flags root cc wd tgt)
-        (if (equal tgt "aarch64-apple-darwin") "-Wl,-alias,_h_main,_main" "-Wl,--defsym=main=h_main")
-        (list (sh/path-join wd "driver.o") (sh/path-join wd "slot.o") (sh/path-join wd "leaf.o")
-              (sh/path-join wd "shell_leaf.o"))))))
+    (make-JniBuild root cc wd tgt
+      (list "-std=c11" "-Werror" "-DALIEN_TOUCH_ANDROID_SHIM"
+            (cat "-I" (sh/path-join root "ext/db_mobile/core"))
+            (cat "-I" (sh/path-join root "ext/db_mobile/android")))
+      (jni-san-flags root cc wd tgt)
+      "-Wl,--defsym=main=h_main"
+      (list (sh/path-join wd "driver.o") (sh/path-join wd "slot.o") (sh/path-join wd "leaf.o")
+            (sh/path-join wd "shell_leaf.o") (sh/path-join wd "state.o")))))
 
 ;; Report the adm_jni pass: the Alien objects, their declarations, and the compiled bridge with its faults.
-(def- check-jni-c11 ((root str) (cc (? str)) (b (? JniBuild)) (runs Runs) (texts (list (pair str str))) (misses (list (future str)))
-                 (ms (list (list any))) (has-timeout bool))
-    -> i64 (!io !fs-ro !exec)
+(def- check-jni-bridge ((root str) (cc (? str)) (b (? JniBuild)) (runs Runs) (texts (list (pair str str))) (misses (list (future str))))
+    -> i64 (!io !fs-ro)
   (cond
     ((null cc) (progn (print "[SKIP] packaged_consumer_smoke adm_jni: cc/clang not found") 0))
     ((null b) (progn (print "[SKIP] packaged_consumer_smoke adm_jni: unsupported host target") 0))
-    ((not (jni-alien-ok? runs (jni-alien-objs root))) 1)
+    ((not (jni-alien-ok? runs (append (jni-alien-objs root) (list (jni-state-obj))))) 1)
     (t (progn
          (if (null (JniBuild-san b))
            (print "[SKIP] packaged_consumer_smoke adm_jni ASan/UBSan: sanitizer runtime unavailable")
            0)
-         (cond ((not (ran-ok? runs "jni-h")) (progn (print-err (cat "[FAIL] adm_jni jni.h link: " (at (ran runs "jni-h") 2))) 1))
-               ((not (fx= (check-jni-declarations root runs texts misses) 0)) 1)
-               (t (check-jni-driver root runs ms has-timeout)))))))
+         (if (not (fx= (check-jni-declarations root runs texts misses) 0)) 1
+           (check-jni-driver b runs (cdr (nth 2 texts))))))))
 
 ;; Verify object magic bytes (ELF64 or Mach-O 64-bit LE) of a compiled object file.
 (def- check-obj-magic ((path str) (b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> bool !fs-ro
@@ -827,27 +907,25 @@
 ;; Run every job, then every check in report order. Returns the number of failures.
 (def- run-checks ((root0 str) (wd str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((cores (sh/nproc)) (cw (cross-width cores)) (w (fx- cores cw))
-         (tools (find-tools)) (cc (Tools-cc tools)) (node (Tools-node tools)) (timed (not (null (Tools-timeout tools))))
+         (tools (find-tools)) (cc (Tools-cc tools)) (node (Tools-node tools))
          (lane (spawn cross-lane (list (self) cw (cross-jobs root0 wd))))
          (_ (monitor lane))
          (root (sh/realpath root0)) (tgt (jni-host-target))
          (b (jni-build root wd cc tgt))
-         (ms (if timed (numbered (mutants/host-cases) 0) nil))
-         (runs0 (if (null b) (make-map)
-                  (run-jobs 1 (list (job "jni-h" (list "ln" "-s" (sh/path-join root "ext/touch/android/am_jni_leaf_s.h")
-                                                       (sh/path-join wd "inc/jni.h")))) (make-map))))
          (runs1 (run-jobs w (append (if (null b) nil
-                                      (cons (job "jni-e" (append (cons (JniBuild-cc b) (JniBuild-cflags b)) (list "-E" "-P" (jni-src root))))
-                                            (jni-alien-jobs root wd tgt (jni-alien-objs root))))
-                                    (web-codec-jobs root wd node) (script-jobs root0) (wire-jobs root0)) runs0))
+                                      (cons (job "state" (bridge/state-argv root tgt (jni-path b "state.o")))
+                                            (append (header-jobs b (jni-headers)) (jni-alien-jobs root wd tgt (jni-alien-objs root)))))
+                                    (web-codec-jobs root wd node) (script-jobs root0) (wire-jobs root0)) (make-map)))
          (texts (if (null b) nil (decl-texts root runs1)))
          (misses (if (null texts) nil (decl-tasks texts (mutants/decl-cases))))
          (more (append (script-reject-jobs root0) (web-golden-jobs root wd node runs1)))
-         (runs2 (if (null b) (run-jobs w more runs1) (run-jni-jobs root b w more runs1 ms)))
+         (runs2 (if (null b) (run-jobs w more runs1)
+                  (run-jni-jobs b w (append more (android-jobs b (android-targets)))
+                                (jni-variants (cdr (nth 2 texts)) tgt) runs1)))
          (cross (await-cross lane))
          (f1 (check-ios-files root0 runs2))
          (f2 (check-android-files root0 runs2))
-         (f3 (check-jni-c11 root cc b runs2 texts misses ms timed))
+         (f3 (check-jni-bridge root cc b runs2 texts misses))
          (f4 (check-cross-targets wd cross))
          (f5 (check-optional-host-tools root0 tools runs2))
          (f6 (check-open-defs-golden node runs2))

@@ -71,6 +71,12 @@
     (put-u64! st 4480 (+ g 1))
     (return (bit-or (shl g 7) (+ idx 1)))))
 
+;; Slot that handle `h` names among `n` slots, or -1 when its seven slot bits name none of them. The bridge keeps one
+;; close or destroy scratch per slot, so it needs this without trusting the rest of a handle that may be stale.
+(def adm_jni_s_handle_slot ((h i64) (n i64)) -> i64
+  (let ((i i64 (- (bit-and h 127) 1)))
+    (return (if (and (>= i 0) (< i n)) i -1))))
+
 ;; Byte offset of the shell slot holding `h`, or -1 for a zero, malformed, or stale handle.
 (def- adm_jni_s_shell_at ((st (slice u8)) (h i64)) -> i64
   (let ((i i64 (- (bit-and h 127) 1)))
@@ -141,6 +147,32 @@
     (ptr-put-i64! io 2 (if (= lost 0) 0 (field-get AdmJniDb to st off)))
     (return lost)))
 
+;; Byte offset of the DB slot holding `h`, or -1 for a short table or a zero, malformed, or stale handle.
+(def- adm_jni_s_db_at ((st (slice u8)) (h i64)) -> i64
+  (let ((i i64 (- (bit-and h 127) 1)) (off i64 0))
+    (set! off (+ 384 (* i 64)))
+    (return (if (or (< off 384) (u> off 4416) (< (len st) 4496) (!= (field-get AdmJniDb handle st off) h)) -1 off))))
+
+;; Merge the unsigned loss range a0..b0 into the DB slot at `off`, widening a range that's already there.
+(def- adm_jni_s_merge_loss ((st (slice u8 mut)) (off i64) (a0 i64) (b0 i64)) -> i64
+  (let ((a i64 a0) (b i64 b0))
+    (if (!= (field-get AdmJniDb lost st off) 0)
+      (progn
+        (if (u> a (field-get AdmJniDb from st off)) (set! a (field-get AdmJniDb from st off)))
+        (if (u< b (field-get AdmJniDb to st off)) (set! b (field-get AdmJniDb to st off)))))
+    (field-put! AdmJniDb from st off a)
+    (field-put! AdmJniDb to st off b)
+    (field-put! AdmJniDb lost st off 1)
+    (return 1)))
+
+;; Record a lost LSN range for `h` from scalars alone, or -1 when the handle matches no slot. The bridge calls this
+;; under its table lock with a tagged heap pointer in hand, so the leaf has to do the lookup and the merge itself:
+;; building an address in hosted code would allocate a bignum there, and a failed allocation would drop the range.
+(def adm_jni_s_record_loss ((st (slice u8 mut)) (h i64) (from i64) (to i64)) -> i64
+  (if (slice-null? st) (return -1))
+  (let ((off i64 (call-leaf adm_jni_s_db_at st h)))
+    (return (if (< off 0) -1 (call-leaf adm_jni_s_merge_loss st off from to)))))
+
 ;; DB slot ops on handle `h`: 1 = DB pointer for any thread (0 once closing), 2 = record the unsigned loss range
 ;; io[0..1] (returns 1), 6 = pin (busy, io[0..3] = AdmJniPin), 7 = unpin and return the response buffer to the slot,
 ;; 8 = close begin (io[0..1] = { dbh, resp }; the slot stays
@@ -148,9 +180,8 @@
 ;; open-DB count, and return its loss frame), 10 = poll loss. Ops 6, 8, and 10 are for the owner
 ;; thread a1. Stale handles return 0 for ops 1 and 7, else -1. Pin or close of a busy DB returns -5.
 (def- adm_jni_s_db_op ((st (slice u8 mut)) (op i64) (h i64) (a1 i64) (io (ptr i64 mut))) -> i64
-  (let ((i i64 (- (bit-and h 127) 1)) (off i64 0) (miss i64 (if (or (= op 1) (= op 7)) 0 -1)))
-    (set! off (+ 384 (* i 64)))
-    (if (or (< off 384) (u> off 4416) (< (len st) 4496) (!= (field-get AdmJniDb handle st off) h)) (return miss))
+  (let ((off i64 (call-leaf adm_jni_s_db_at st h)) (miss i64 (if (or (= op 1) (= op 7)) 0 -1)))
+    (if (< off 0) (return miss))
     ;; Hand a lazily allocated response buffer back to the slot before dropping busy.
     (if (= op 7)
       (progn
@@ -159,16 +190,7 @@
         (return 0)))
     (let ((dbh i64 (field-get AdmJniDb ptr st off)))
       (if (= op 1) (return dbh))
-      (if (= op 2)
-        (let ((a i64 (ptr-load-i64 io 0)) (b i64 (ptr-load-i64 io 1)))
-          (if (!= (field-get AdmJniDb lost st off) 0)
-            (progn
-              (if (u> a (field-get AdmJniDb from st off)) (set! a (field-get AdmJniDb from st off)))
-              (if (u< b (field-get AdmJniDb to st off)) (set! b (field-get AdmJniDb to st off)))))
-          (field-put! AdmJniDb from st off a)
-          (field-put! AdmJniDb to st off b)
-          (field-put! AdmJniDb lost st off 1)
-          (return 1)))
+      (if (= op 2) (return (call-leaf adm_jni_s_merge_loss st off (ptr-load-i64 io 0) (ptr-load-i64 io 1))))
       (if (= op 9)
         (progn
           (if (!= dbh 0) (return -1))

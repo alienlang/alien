@@ -1,6 +1,6 @@
 ;;; JNI fault catalogs for the leaf unit driver and the packaged consumer mock host.
 (module jni_mutants
-  (export leaf-cases host-cases decl-cases ref-cases)
+  (export leaf-cases host-cases planted-errors trap-cases decl-cases)
   ;; adm_jni_s_seal_plan validation blocks as source text: the u60 id/floor check (at `ind` spaces) and the key checks.
   (def- seal-u60-src ((ind str)) -> str
     (cat ind "(if (u> (bit-or group_id min_gen) 1152921504606846975)\n"
@@ -276,7 +276,8 @@
           (vec "        (if (= (ptr-load-i64 io 1) 0) (return 0))\n" ""
                "170" "SLOT MISMATCH i=195 op=7 got=0 want=0 same=0" "lib")))
   ;; Wave 13M handle-table mutants, second half: loss poll, unsigned loss merge, close begin and end, busy and owner
-  ;; checks, and the adm_jni_s_slot_op fail-closed entry and routing.
+  ;; checks, and the adm_jni_s_slot_op fail-closed entry and routing. The last two rows are the upper end of
+  ;; adm_jni_s_handle_slot and the answer of adm_jni_s_record_loss for an old handle.
   (def- slot-leaf-mutants-b () -> (list (vec str))
     (list (vec "(ptr-put-i64! io 0 lost)" "(ptr-put-i64! io 0 1)" "170"
                "SLOT MISMATCH i=548 op=9 got=0 want=0 same=0" "lib")
@@ -296,10 +297,10 @@
                "SLOT MISMATCH i=1161 op=2 got=1 want=1 same=0" "lib")
           (vec "(if (u< b (field-get AdmJniDb to" "(if (< b (field-get AdmJniDb to" "170"
                "SLOT MISMATCH i=986 op=2 got=1 want=1 same=0" "lib")
-          (vec "          (if (!= (field-get AdmJniDb lost st off) 0)\n            (progn"
-               "          (if (>= (field-get AdmJniDb lost st off) 0)\n            (progn" "170"
+          (vec "    (if (!= (field-get AdmJniDb lost st off) 0)\n      (progn"
+               "    (if (>= (field-get AdmJniDb lost st off) 0)\n      (progn" "170"
                "SLOT MISMATCH i=141 op=2 got=1 want=1 same=0" "lib")
-          (vec "          (field-put! AdmJniDb lost st off 1)\n" "" "170" "SLOT MISMATCH i=125 op=2 got=1 want=1 same=0"
+          (vec "    (field-put! AdmJniDb lost st off 1)\n" "" "170" "SLOT MISMATCH i=125 op=2 got=1 want=1 same=0"
                "lib")
           (vec "          (if (!= dbh 0) (return -1))\n" "" "170" "SLOT MISMATCH i=92 op=9 got=0 want=-1 same=0" "lib")
           (vec "          (field-put! AdmJniDb handle st off 0)\n" "" "170"
@@ -332,7 +333,10 @@
           (vec "(or (= op 1) (= op 3))" "(= op 1)" "170"
                "SLOT MISMATCH i=233 op=3 got=-1 want=0 same=1" "lib")
           (vec "(or (= op 4) (= op 5) (!= shell 0))" "(or (= op 4) (!= shell 0))" "170"
-               "SLOT MISMATCH i=48 op=5 got=-1 want=0 same=0" "lib")))
+               "SLOT MISMATCH i=48 op=5 got=-1 want=0 same=0" "lib")
+          (vec "(and (>= i 0) (< i n))" "(and (>= i 0) (<= i n))" "255" "" "lib")
+          (vec "(if (< off 0) -1 (call-leaf adm_jni_s_merge_loss st off from to))"
+               "(if (< off 0) 1 (call-leaf adm_jni_s_merge_loss st off from to))" "255" "" "lib")))
   ;; Pin the volatile store, both independent input bits, the cleanup tally and both stale unpin paths.
   (def- cleanup-mutants () -> (list (vec str))
     (list (vec "  (secure-wipe! buf)\n" "" "233" "")
@@ -358,204 +362,377 @@
   (def leaf-cases () -> (list (vec str))
     (append (publish-mutants) (pin-mutants) (cleanup-mutants) (slot-leaf-mutants-a) (slot-leaf-mutants-b)
             (region-mutants) (post-mutants) (leaf-mutants) (open-leaf-mutants) (lib-leaf-mutants) (install-mutants)))
-  ;; Force pin, wipe, slot rollback, argument and result faults in adm_jni.c. Each must reach its exact driver exit.
-  (def- jni-host-mutants () -> (list (vec str))
-    (list (vec "    if (c->pin.shell != NULL) (void)locked_op(ADM_JNI_UNPIN, 0, (int64_t *)&c->pin);\n" "" "33")
-          (vec "if (c->pin.shell != NULL) (void)locked_op" "(void)locked_op" "97")
-          (vec "if (c->pin.shell != NULL) (void)locked_op"
-               "if (c->pin.shell != NULL && c->pin.is_shell == 0) (void)locked_op" "97")
-          (vec "if (c->pin.shell != NULL) (void)locked_op"
-               "if (c->pin.shell != NULL && c->pin.is_shell != 0) (void)locked_op" "33")
-          (vec "rc = (int32_t)adm_jni_s_publish_post" "rc = handle ? ADM_OK : (int32_t)adm_jni_s_publish_post" "97")
-          (vec "    call_end(&c);\n    if (write_region(env, out_flags" "    if (write_region(env, out_flags" "26")
-          (vec "    call_end(&c);\n    if (write_region(env, out," "    if (write_region(env, out," "33")
-          (vec "    call_end(&c);\n    jsize n" "    jsize n" "35")
-          (vec "adm_jni_s_wipe_inputs(plan, (c).req, (c).sizes[0]," "adm_jni_s_wipe_inputs(plan, (c).req, 0," "9")
-          (vec "WIPE_INPUTS(c, plan[0]);" "int64_t saved = plan[0];" "9"
-               "    adm_jni_s_wipe_aligned(c.pin.resp,"
-               "    WIPE_INPUTS(c, saved);\n    adm_jni_s_wipe_aligned(c.pin.resp,")
-          (vec "WIPE_INPUTS(c, io[1]);" "" "9" "    c.status[0] = rc;"
-               "    WIPE_INPUTS(c, io[1]);\n    c.status[0] = rc;")
-          (vec "WIPE_INPUTS(c, plan[0]);" "if (c.pin.shell) WIPE_INPUTS(c, plan[0]);" "84")
-          (vec "sizeof((c).keys.key))" "0)" "82")
-          (vec "sizeof((c).keys.key))" "sizeof((c).keys.key[0]))" "82")
-          (vec "        if (c->pin.resp == NULL) return ADM_ERR_CAPACITY_EXCEEDED;\n" "" "104")
-          (vec "c->sizes[1] && !c->pin.resp" "c->sizes[1]" "112")
-          (vec "c->sizes[1] && !c->pin.resp" "op == ADM_JNI_PIN_DB && c->sizes[1] && !c->pin.resp" "5")
-          (vec "locked_op(op, handle,"
-               "locked_op(op == ADM_JNI_PIN_DB ? ADM_JNI_PIN_SHELL : ADM_JNI_PIN_DB, handle," "2")
-          (vec "req ? jarray_len(env, req)" "req && (plan & 1) ? jarray_len(env, req)" "42")
-          (vec "req ? jarray_len(env, req)" "req && (plan & 1024) ? jarray_len(env, req)" "5")
-          (vec "if ((plan & ADM_JNI_PLAN_NAME)" "if (!(plan & ADM_JNI_PLAN_NAME)" "2")
-          (vec "if (plan & ADM_JNI_PLAN_SEAL) {" "if (ka != NULL && ka->arr[2] != NULL) {" "83")
-          (vec "    return pending(env) ? ADM_ERR_BAD_ARG : ADM_OK;" "    return ADM_OK;" "102")
-          (vec "out_loss_range, -3, io)" "out_loss_range, -3, (jlong[]){1, io[1], io[2]})" "68")
-          (vec "locked_op(ADM_JNI_DB_CLOSE_END, db_handle, io) >= 0" "false" "22")
-          (vec "out_loss_range, -3, io)" "out_loss_range, -2, io)" "22")
-          (vec "out_range, -2, io + 1)" "out_range, -2, io)" "20")
-          (vec "out_range, -2, io + 1)" "out_range, -1, io + 1)" "20")
-          (vec "lost > 0 && !write_region" "lost >= 0 && !write_region" "21")
-          (vec "        g_thread_owner = pub[1];\n" "" "8")
-          (vec "int64_t owner = g_thread_owner;" "int64_t owner = op == ADM_JNI_DB_PUBLISH ? 0 : g_thread_owner;" "27")
-          (vec "ADM_JNI_DB_PUBLISH, c.pin.handle, pub)" "ADM_JNI_DB_PUBLISH, c.pin.is_shell, pub)" "6")
-          (vec "adm_jni_dur_lost_cb, (void *)(uintptr_t)handle)"
-               "adm_jni_dur_lost_cb, (void *)(uintptr_t)c.pin.handle)" "123")
-          (vec "(void *)(uintptr_t)p->handle)" "NULL)" "20")
-          (vec "(void *)(uintptr_t)p->handle)" "p->dbh)" "20")
-          (vec "{ (int64_t)from_lsn, (int64_t)to_lsn }" "{ (int64_t)to_lsn, (int64_t)from_lsn }" "20")
-          (vec "    if (handle != 0) (void)close_db_impl(NULL, handle, NULL);\n" "" "60")
-          (vec "else (void)adm_db_close(dbh);" "" "25")
-          (vec "    if (rc == ADM_OK && dbh == NULL) rc = ADM_ERR_IO;\n" "" "72")
-          (vec "write_region(env, out_range, -2, io + 1) ? ADM_ERR_IO : lost;"
-               "write_region(env, out_range, -2, io + 1) ? ADM_OK : lost;" "123")
-          (vec "(jbyte *)c->keys.key[i])" "(jbyte *)c->keys.key[i ^ (i >> 1)])" "82")
-          (vec "GetByteArrayRegion(env, ka->arr[i], 0, ADM_SEAL"
-               "GetByteArrayRegion(env, ka->arr[i & 1], 0, ADM_SEAL" "82")
-          (vec "    return (jint)(ok ? io[1] : io[2]);" "    return (jint)(ok ? io[1] : io[1]);" "89")
-          (vec "dst, n, mode) > 0 ? ADM_OK" "dst, n, mode | ADM_JNI_STR_NAME) > 0 ? ADM_OK" "15")
-          (vec "dst, n, mode) > 0 ? ADM_OK" "dst, n, mode) >= 0 ? ADM_OK" "15")
-          (vec "    opts.open_defs_mv = c.req;\n" "" "42")
-          (vec "    opts.open_defs_mv_len = c.sizes[0];\n" "" "42")
-          (vec "require_writable, mmap_override, open_verify, seg_format, io)"
-               "require_writable | 1, mmap_override, open_verify, seg_format, io)" "47")
-          (vec "require_writable, mmap_override, open_verify, seg_format, io)"
-               "require_writable & 0, mmap_override, open_verify, seg_format, io)" "6")
-          (vec "ADM_OPEN(nativeDbOpen, PLAIN," "ADM_OPEN(nativeDbOpen, OPTS," "69")
-          (vec "nativeOpenWithOpts2, OPTS, mm, verify, fmt," "nativeOpenWithOpts2, OPTS, mm, fmt, verify," "63")
-          (vec "c.name, opts.require_writable, &c.keys.cfg" "c.name, opts.mmap_override + 1, &c.keys.cfg" "47")
-          (vec "rc = (io[1] & ADM_JNI_PLAN_SEAL)" "rc = !(io[1] & ADM_JNI_PLAN_SEAL)" "6")
-          (vec "c->name, x, y, DB_RESP" "c->name, y, x, DB_RESP" "58")
-          (vec "DB_META(c->status)" "c->status + 2, c->status + 1" "54")
-          (vec "adm_jni_s_bytes_post(rc, ran," "adm_jni_s_bytes_post(rc, 1," "102")
-          (vec "bytes_core(kind, &c, (jint)plan[4]," "bytes_core(10, &c, (jint)plan[4]," "5")
-          (vec "bytes_core(kind, &c, (jint)plan[4]," "bytes_core(kind, &c, arg," "33")
-          (vec "return adm_db_manifest_generation(p->dbh, v);" "return ADM_OK;" "92")
-          (vec "return adm_db_mapped_segment_count(p->dbh);" "return ADM_OK;" "43")
-          (vec "return adm_db_mapped_segment_count(p->dbh);" "return (jint)adm_db_mapped_segment_count(p->dbh);" "43")
-          (vec "adm_shell_detect_class(p->shell, c->status)" "adm_shell_detect_class(p->shell, c->status + 1)" "3")
-          (vec "(const void *)c.status : io" "(const void *)(c.status + 1) : io" "3")
-          (vec "adm_jni_s_call_post(kind, raw," "adm_jni_s_call_post(kind, (jint)raw," "43")
-          (vec "COPY_STR(query_tag, buf, TAG)" "COPY_STR(query_tag, buf, STORE_ID)" "29")
-          (vec "ADM_JNI_CANCEL && r != 0" "ADM_JNI_CANCEL && r == 0" "45")
-          (vec "(int32_t)plan[1]);" "(int32_t)plan[2]);" "33")
-          (vec "(jsize)plan[3], c.status" "plan[3] ? 1 : 0, c.status" "54")
-          (vec "(jsize)io[0], c.status" "io[0] == 1 ? 0 : (jsize)io[0], c.status" "52")
-          (vec " : 0, plan, c->sizes)" " : 0, req ? plan : plan & ~1, c->sizes)" "8")
-          (vec "kind == SC_DESTROY_DB ? NULL : obj" "obj" "13")
-          (vec "kind == SC_DESTROY_DB ? NULL : obj" "NULL" "3")
-          (vec "op, handle, owner, io)" "op, owner, handle, io)" "1")
-          (vec "rc = (int32_t)adm_jni_s_publish_post"
-               "rc = !handle ? ADM_ERR_CAPACITY_EXCEEDED : (int32_t)adm_jni_s_publish_post" "25")
-          (vec "adm_jni_s_publish_post(handle," "adm_jni_s_publish_post(0," "6")
-          (vec "adm_jni_s_publish_post(handle," "adm_jni_s_publish_post(c.pin.handle," "25")
-          (vec "adm_jni_s_publish_post(handle, (uint8_t *)&c, sizeof(c))"
-               "adm_jni_s_publish_post(handle, (uint8_t *)&c, sizeof(c.pin))" "6")
-          (vec "#define DB_REQ c->req, c->sizes[0]" "#define DB_REQ c->req, 0" "5")
-          (vec "if (c->pin.resp == NULL) return ADM_ERR_CAPACITY_EXCEEDED;"
-               "if (c->pin.resp == NULL) rc = ADM_ERR_CAPACITY_EXCEEDED;" "104"
-               "return pending(env) ? ADM_ERR_BAD_ARG : ADM_OK;" "return pending(env) ? ADM_ERR_BAD_ARG : rc;")))
+
   ;; The plan must reach both allocators and the copy with the exact checked lengths, even on failed acquisitions.
-  (def- buffer-host-mutants () -> (list (vec str))
-    (list (vec " : 0, plan, c->sizes)" " : 0, plan, NULL)" "2")
-          (vec "jarray_len(env, req) : 0" "jarray_len(env, req) & 0xffffff : 0" "62")
-          (vec "jarray_len(env, req) : 0" "jarray_len(env, req) == -2 ? 0 : jarray_len(env, req) : 0" "64")
-          (vec "malloc(c->sizes[0])" "malloc(c->sizes[0] + 1)" "65")
-          (vec "malloc(c->sizes[1])" "malloc(c->sizes[1] + 1)" "104")
-          (vec "(jsize)c->sizes[0], (jbyte *)c->req" "(jsize)c->sizes[0] - 1, (jbyte *)c->req" "71")
-          (vec "if (c->req == NULL) return ADM_ERR_CAPACITY_EXCEEDED;"
-               "if (c->req == NULL) return ADM_ERR_BAD_ARG;" "65")
-          (vec "if (c->req == NULL) return ADM_ERR_CAPACITY_EXCEEDED;"
-               "if (!c->req) return c->pin.is_shell ? ADM_ERR_IO : ADM_ERR_CAPACITY_EXCEEDED;" "70")
-          (vec "if (c->req == NULL) return ADM_ERR_CAPACITY_EXCEEDED;"
-               (cat "if (!c->req && c->pin.resp) {\n        free(c->pin.resp);\n        c->pin.resp = NULL;\n    }\n"
-                    "    if (!c->req) return ADM_ERR_CAPACITY_EXCEEDED;") "66")))
-  ;; Wave 14E shell-create rollback mutants: a published handle after a failed status write, or a leaked core shell or
-  ;; table slot.
-  (def- shell-rollback-mutants () -> (list (vec str))
-    (list (vec "if (write_region(env, out_status, jarray_len(env, out_status) > 0, &rc)) return handle;"
-               "write_region(env, out_status, jarray_len(env, out_status) > 0, &rc);\n    return handle;" "117")
-          (vec "    if (handle != 0) (void)destroy_shell(handle);" "" "118")
-          (vec "(void)destroy_shell(handle);" "(void)adm_shell_destroy(shell);" "119")
-          (vec "(void)destroy_shell(handle);" "(void)locked_op(ADM_JNI_SH_DESTROY, handle, &(int64_t){ 0 });"
-               "118")
-          (vec "if (rc == ADM_ERR_CAPACITY_EXCEEDED) (void)adm_shell_destroy(shell);" "" "120")
-          (vec "if (rc == ADM_OK) {\n        rc = (jint)locked_op(ADM_JNI_SH_INSTALL,"
-               "if (rc == ADM_OK || rc == ADM_ERR_LOCKED) {\n        rc = (jint)locked_op(ADM_JNI_SH_INSTALL," "116")))
+  (def- buffer-mutants () -> (list (vec str))
+    (list (vec " plan (ffi-ptr-add c (F-SIZES)))" " plan 0)" "2")
+          (vec "(array-len env req)) plan" "(fxand (array-len env req) 16777215)) plan" "62")
+          (vec "(array-len env req)) plan" "(let ((n (array-len env req))) (if (fx= n -2) 0 n))) plan" "64")
+          (vec "(buf (c-malloc n))" "(buf (c-malloc (fx+ n 1)))" "65")
+          (vec "(c-malloc cap)" "(c-malloc (fx+ cap 1))" "104")
+          (vec "(copy-bytes env req n buf)" "(copy-bytes env req (fx- n 1) buf)" "71")
+          (vec "((= buf 0) (CAPACITY))" "((= buf 0) (BAD-ARG))" "65")
+          (vec "((= buf 0) (CAPACITY))" "((= buf 0) (if (= (ptr-at c (F-IS-SHELL)) 0) (CAPACITY) (IO-ERR)))" "70")
+          (vec "((= buf 0) (CAPACITY))"
+               "((= buf 0) (c-free (ptr-at c (F-RESP))) (ffi-write-ptr c (F-RESP) 0) (CAPACITY))"
+               "66")
+          (vec "(= (ptr-at c (F-RESP)) 0)) (CAPACITY))"
+               "(= (ptr-at c (F-RESP)) 0)) (copy-bytes env req n (ffi-ptr-add c (F-NAME))) (CAPACITY))"
+               "104")))
   ;; Treat a negative length as an absent array, consume a loss too early, or leak a successful byte response.
   (def- region-host-mutants () -> (list (vec str))
-    (list (vec "kind, jarray_len(env, out), arg" "kind, jarray_len(env, out) & INT32_MAX, arg" "105")
-          (vec "mode, jarray_len(env, out_flags)," "mode, jarray_len(env, out_flags) & INT32_MAX," "106")
-          (vec "jarray_len(env, out_range) < 2" "jarray_len(env, out_range) < 1" "109")
-          (vec "    if (res) (*env)->DeleteLocalRef(env, res);" "    if (res) return res;" "107")
-          (vec "    if (res) (*env)->DeleteLocalRef(env, res);" "" "108")))
+    (list (vec "(s-bytes-pre kind (array-len env out)"
+               "(s-bytes-pre kind (fxand (array-len env out) 2147483647)"
+               "105")
+          (vec "(s-open-pre opts 40 mode (array-len env out)"
+               "(s-open-pre opts 40 mode (fxand (array-len env out) 2147483647)"
+               "106")
+          (vec "(fx< (array-len env out) 2)" "(fx< (array-len env out) 1)" "109")
+          (vec "(t (when (not (= res 0)) (drop-ref env res)) 0)" "(t res)" "107")
+          (vec "(t (when (not (= res 0)) (drop-ref env res)) 0)" "(t 0)" "108")))
   ;; The copy destination must be wiped and freed whether or not the core ran. Drop each obligation independently.
   (def- request-mutants () -> (list (vec str))
-    (list (vec "pending(env) ? -2 : n;" "pending(env) ? -1 : n;" "44")
-          (vec "WIPE_INPUTS(c, plan[0]);" "if (ran || kind != BYTE_SYNC_SEAL) WIPE_INPUTS(c, plan[0]);" "59")
-          (vec "WIPE_INPUTS(c, plan[0]);" "WIPE_INPUTS(c, plan[0]);\n    if (!ran) c.req = NULL;" "53")
-          (vec "WIPE_INPUTS(c, plan[0]);" "WIPE_INPUTS(c, plan[0]);\n    if (ran) c.req = NULL;" "49")
-          (vec "WIPE_INPUTS(c, plan[0]);" "WIPE_INPUTS(c, plan[0]);\n    WIPE_INPUTS(c, plan[0]);" "61")
-          (vec "adm_jni_s_wipe(buf, sizeof(buf));" "" "37")
-          (vec "adm_jni_s_wipe(buf, sizeof(buf));" "adm_jni_s_wipe(buf, length);" "37")
-          (vec "adm_jni_s_wipe(buf, sizeof(buf));" "if (out) adm_jni_s_wipe(buf, sizeof(buf));" "80")
-          (vec "adm_jni_s_wipe_aligned(c.pin.resp, plan[0], c.pin.resp);" "" "74")
-          (vec "adm_jni_s_wipe_aligned(c.pin.resp, plan[0]," "adm_jni_s_wipe_aligned(c.pin.resp, plan[0] / 2," "74")
-          (vec "adm_jni_s_wipe_aligned(c.pin.resp, plan[0],"
-               "if (res) adm_jni_s_wipe_aligned(c.pin.resp, plan[0]," "76")
-          (vec "WIPE_INPUTS(c, io[1]);" "if (rc == ADM_OK) WIPE_INPUTS(c, io[1]);" "98")))
-  ;; The O(n) UTF length walk moved back above the chars bound, and that bound loosened by one.
+    (list (vec "(if (pending? env) -2 n)" "(if (pending? env) -1 n)" "44")
+          (vec "(wipe-inputs c plan)\n        ;; This"
+               "(when (or ran (not (fx= kind (SYNC-SEAL)))) (wipe-inputs c plan))\n        ;; This"
+               "59")
+          (vec "(wipe-inputs c plan)\n        ;; This"
+               "(wipe-inputs c plan)\n        (when (not ran) (ffi-write-ptr c (F-REQ) 0))\n        ;; This"
+               "53")
+          (vec "(wipe-inputs c plan)\n        ;; This"
+               "(wipe-inputs c plan)\n        (when ran (ffi-write-ptr c (F-REQ) 0))\n        ;; This"
+               "49")
+          (vec "(wipe-inputs c plan)\n        ;; This"
+               "(wipe-inputs c plan)\n        (wipe-inputs c plan)\n        ;; This"
+               "61")
+          (vec "(with-mem buf 4096 0 (s-wipe buf 4096)" "(with-mem buf 4096 0 nil" "37")
+          (vec "(with-mem buf 4096 0 (s-wipe buf 4096)" "(with-mem buf 4096 0 (s-wipe buf n)" "37")
+          (vec "(with-mem buf 4096 0 (s-wipe buf 4096)"
+               "(with-mem buf 4096 0 (when (not (pending? env)) (s-wipe buf 4096))"
+               "80")
+          (vec "(s-wipe-aligned resp (plan-word c 0) resp)" "0" "74")
+          (vec "(s-wipe-aligned resp (plan-word c 0) resp)"
+               "(s-wipe-aligned resp (fxshr (plan-word c 0) 1) resp)"
+               "74")
+          (vec "(s-wipe-aligned resp (plan-word c 0) resp)"
+               "(when (not (= res 0)) (s-wipe-aligned resp (plan-word c 0) resp))"
+               "76")
+          (vec "          (wipe-inputs c plan)\n          (status! c (if"
+               "          (when (fx= rc 0) (wipe-inputs c plan))\n          (status! c (if"
+               "98")))
+  ;; Pin, wipe, plan and copy faults in the call frames of adm_jni.aln, and close or publish faults.
+  (def- call-mutants () -> (list (vec str))
+    (list (vec "(when (not (= (ptr-at c (F-PTR)) 0)) (slot-op (UNPIN) 0 c))" "nil" "33")
+          (vec "(when (not (= (ptr-at c (F-PTR)) 0)) (slot-op (UNPIN) 0 c))" "(slot-op (UNPIN) 0 c)" "97")
+          (vec "(when (not (= (ptr-at c (F-PTR)) 0)) (slot-op (UNPIN) 0 c))"
+               "(when (and (not (= (ptr-at c (F-PTR)) 0)) (= (ptr-at c (F-IS-SHELL)) 0)) (slot-op (UNPIN) 0 c))"
+               "97")
+          (vec "(when (not (= (ptr-at c (F-PTR)) 0)) (slot-op (UNPIN) 0 c))"
+               "(when (and (not (= (ptr-at c (F-PTR)) 0)) (not (= (ptr-at c (F-IS-SHELL)) 0))) (slot-op (UNPIN) 0 c))"
+               "33")
+          (vec "(rc (s-publish-post h c (F-BYTES)))" "(rc (if (= h 0) (s-publish-post h c (F-BYTES)) 0))" "97")
+          (vec "          (end-call c)\n          (if (write-region env out (plan-word c 0)"
+               "          (if (write-region env out (plan-word c 0)"
+               "26")
+          (vec "          (end-call c)\n          (let ((ok" "          (let ((ok" "33")
+          (vec "        (end-call c)\n        (ffi-write-i64 c (F-DONE) 1)\n        (let ((n (s-call-post"
+               "        (ffi-write-i64 c (F-DONE) 1)\n        (let ((n (s-call-post"
+               "35")
+          (vec "(ffi-write-i64 c (F-DONE) 1) db)" "db)" "6")
+          (vec "(let ((h (ptr-at m 8232))) (ffi-write-i32 m 8244 1) h)" "(ptr-at m 8232)" "1")
+          (vec "(s-wipe-inputs plan (ptr-at c (F-REQ)) (word-at c (F-SIZES))"
+               "(s-wipe-inputs plan (ptr-at c (F-REQ)) 0"
+               "9")
+          (vec "(wipe-inputs c plan)\n        ;; This"
+               ";; This"
+               "9"
+               "          (s-wipe-aligned resp"
+               "          (wipe-inputs c plan)\n          (s-wipe-aligned resp")
+          (vec "          (wipe-inputs c plan)\n          (status! c (if"
+               "          (status! c (if"
+               "9"
+               "          (end-call c)\n          (if (write"
+               "          (wipe-inputs c plan)\n          (end-call c)\n          (if (write")
+          (vec "(wipe-inputs c plan)\n        ;; This"
+               "(when (not (= (ptr-at c (F-PTR)) 0)) (wipe-inputs c plan))\n        ;; This"
+               "84")
+          (vec "(ffi-ptr-add c (F-KEYS)) 96)" "(ffi-ptr-add c (F-KEYS)) 0)" "82")
+          (vec "(ffi-ptr-add c (F-KEYS)) 96)" "(ffi-ptr-add c (F-KEYS)) 32)" "82")
+          (vec "((and (not (fx= cap 0)) (= (ptr-at c (F-RESP)) 0)) (CAPACITY))" "((fx= cap -1) (CAPACITY))" "104")
+          (vec "(when (and (not (fx= cap 0)) (= (ptr-at c (F-RESP)) 0))" "(when (not (fx= cap 0))" "112")
+          (vec "(when (and (not (fx= cap 0)) (= (ptr-at c (F-RESP)) 0))"
+               "(when (and (= (ptr-at c (F-IS-SHELL)) 0) (not (fx= cap 0)) (= (ptr-at c (F-RESP)) 0))"
+               "5")
+          (vec "(slot-status op h c)" "(slot-status (if (fx= op 6) 5 6) h c)" "2")
+          (vec "(if (= req 0) 0 (array-len env req))"
+               "(if (or (= req 0) (fx= (fxand plan 1) 0)) 0 (array-len env req))"
+               "42")
+          (vec "(if (= req 0) 0 (array-len env req))"
+               "(if (or (= req 0) (fx= (fxand plan 1024) 0)) 0 (array-len env req))"
+               "5")
+          (vec "(not (fx= (fxand plan (PLAN-NAME)) 0))" "(fx= (fxand plan (PLAN-NAME)) 0)" "2")
+          (vec "(cond ((fx= (fxand plan (PLAN-SEAL)) 0) 0)"
+               "(cond ((or (null keys) (= (SealArgs-sync keys) 0)) 0)"
+               "83")
+          (vec "((copy-bytes env req n buf) 0) (t (BAD-ARG))" "((copy-bytes env req n buf) 0) (t 0)" "102")
+          (vec "(write-region env out -3 io)" "(progn (ffi-write-i64 io 0 1) (write-region env out -3 io))" "68")
+          (vec "(when (and (>= (s-slot st (TAB-BYTES) (DB-CLOSE-END) h 0 io) 0)"
+               "(when (and (< (s-slot st (TAB-BYTES) (DB-CLOSE-END) h 0 io) 0)"
+               "22")
+          (vec "(write-region env out -3 io)" "(write-region env out -2 io)" "22")
+          (vec "(write-region env out -2 (ffi-ptr-add io 8))" "(write-region env out -2 io)" "20")
+          (vec "(write-region env out -2 (ffi-ptr-add io 8))" "(write-region env out -1 (ffi-ptr-add io 8))" "20")
+          (vec "(and (fx> lost 0) (not (write-region" "(and (fx>= lost 0) (not (write-region" "21")
+          (vec "      (c-key-set key (ptr-at pub 8))\n" "" "8")
+          (vec "(c-key-get (ffi-read-u32 st (ST-KEY))) io)"
+               "(if (fx= op (DB-PUBLISH)) 0 (c-key-get (ffi-read-u32 st (ST-KEY)))) io)"
+               "27")
+          (vec "(slot-op (DB-PUBLISH) (ptr-at c 0) pub)" "(slot-op (DB-PUBLISH) (ptr-at c (F-IS-SHELL)) pub)" "6")
+          (vec "(loss-cb) (ptr-at c (F-HANDLE)))" "(loss-cb) (ptr-at c 0))" "20")
+          (vec "(s-record-loss st (TAB-BYTES) h from to)" "(s-record-loss st (TAB-BYTES) h to from)" "20")
+          (vec "(if (= io 0) (BAD-ARG) (close-in env h out io))" "(if (= io 0) (CAPACITY) (close-in env h out io))" "1")
+          (vec "(if (= io 0) (BAD-ARG) (destroy-in h io))" "(if (= io 0) (CAPACITY) (destroy-in h io))" "1")
+          (vec "(when (not (= (ptr-at c (F-HANDLE)) 0)) (close-in 0 (ptr-at c (F-HANDLE)) 0 (ffi-ptr-add c (F-IO))))" "nil" "60")
+          (vec "(ptr-at c (F-HANDLE))) (drop-db c))" "(ptr-at c (F-HANDLE))) 0)" "25")))
+  ;; Loss, argument and result faults of the open, byte and scalar operations.
+  (def- result-mutants () -> (list (vec str))
+    (list (vec "(if (and (fx= rc 0) (= (ptr-at db 0) 0)) (IO-ERR) rc)" "rc" "72")
+          (vec "(ffi-ptr-add io 8)))) (IO-ERR) lost)" "(ffi-ptr-add io 8)))) 0 lost)" "123")
+          (vec "(ffi-ptr-add c (fx+ (F-KEYS) (fx* 32 i)))"
+               "(ffi-ptr-add c (fx+ (F-KEYS) (fx* 32 (fxxor i (fxshr i 1)))))"
+               "82")
+          (vec "(copy-bytes env (key-array k i) 32" "(copy-bytes env (key-array k (fxand i 1)) 32" "82")
+          (vec "            (plan-word c 1)\n            (plan-word c 2)"
+               "            (plan-word c 1)\n            (plan-word c 1)"
+               "89")
+          (vec "(fx> (s-jstr dst n mode) 0)" "(fx> (s-jstr dst n (STR-NAME)) 0)" "15")
+          (vec "(fx> (s-jstr dst n mode) 0)" "(fx>= (s-jstr dst n mode) 0)" "15")
+          (vec "        (ffi-write-ptr opts 16 (ptr-at c (F-REQ)))\n" "" "42")
+          (vec "        (ffi-write-ptr opts 24 (ptr-at c (F-SIZES)))\n" "" "42")
+          (vec "(if rw 1 0) mmap verify fmt io" "1 mmap verify fmt io" "47")
+          (vec "(if rw 1 0) mmap verify fmt io" "0 mmap verify fmt io" "6")
+          (vec "(open-db env h name rw 1 0 0 0 0 nil out)" "(open-db env h name rw 2 0 0 0 0 nil out)" "69")
+          (vec "(open-db env h name rw 2 mmap verify fmt defs nil out)"
+               "(open-db env h name rw 2 mmap fmt verify defs nil out)"
+               "63")
+          (vec "(ffi-read-i32 opts 8)" "(+ (ffi-read-i32 opts 12) 1)" "47")
+          (vec "(open-core c (not (fx= (fxand plan (PLAN-SEAL)) 0)))"
+               "(open-core c (fx= (fxand plan (PLAN-SEAL)) 0))"
+               "6")
+          (vec "(adm-db-sync-pass p name x y" "(adm-db-sync-pass p name y x" "58")
+          (vec "(adm-db-sync-pass p name x y resp cap len (status-at c 1) (status-at c 2))"
+               "(adm-db-sync-pass p name x y resp cap len (status-at c 2) (status-at c 1))"
+               "54")
+          (vec "(s-bytes-post rc (if ran 1 0)" "(s-bytes-post rc 1" "102")
+          (vec "(bytes-core kind c (plan-word c 4)" "(bytes-core 10 c (plan-word c 4)" "5")
+          (vec "(adm-db-manifest-gen p v)" "0" "92")
+          (vec "(adm-db-mapped p)" "0" "43")
+          (vec "(adm-db-mapped p)" "(if (fx> (adm-db-mapped p) 2147483647) -1 (adm-db-mapped p))" "43")
+          (vec "(adm-shell-class p (status-at c 0))" "(adm-shell-class p (status-at c 1))" "3")
+          (vec "(if (fx> n 0) (status-at c 0) io)" "(if (fx> n 0) (status-at c 1) io)" "3")
+          (vec "(bridge-id? env tag (STR-TAG))" "(bridge-id? env tag (STR-STORE-ID))" "29")
+          (vec "(when (and (fx= op (CANCEL)) (not (= r 0)))" "(when (and (fx= op (CANCEL)) (= r 0))" "45")
+          (vec "(= res 0)) (plan-word c 1) st)" "(= res 0)) (plan-word c 2) st)" "33")
+          (vec "(ok (write-region env out (plan-word c 3) (status-at c 0)))"
+               "(ok (write-region env out (if (fx= (plan-word c 3) 0) 0 1) (status-at c 0)))"
+               "54")
+          (vec "(if (write-region env out (plan-word c 0) (status-at c 0))"
+               "(if (write-region env out (if (fx= (plan-word c 0) 1) 0 (plan-word c 0)) (status-at c 0))"
+               "52")
+          (vec " plan (ffi-ptr-add c (F-SIZES)))"
+               " (if (= req 0) (fxand plan -2) plan) (ffi-ptr-add c (F-SIZES)))"
+               "8")
+          (vec "(if (fx= kind (DESTROY-DB)) 0 obj)" "obj" "13")
+          (vec "(if (fx= kind (DESTROY-DB)) 0 obj)" "0" "3")
+          (vec "(s-slot st (TAB-BYTES) op h (c-key-get (ffi-read-u32 st (ST-KEY))) io)"
+               "(s-slot st (TAB-BYTES) op (c-key-get (ffi-read-u32 st (ST-KEY))) h io)"
+               "1")
+          (vec "(rc (s-publish-post h c (F-BYTES)))"
+               "(rc (if (= h 0) (CAPACITY) (s-publish-post h c (F-BYTES))))"
+               "25")
+          (vec "(s-publish-post h c (F-BYTES))" "(s-publish-post 0 c (F-BYTES))" "6")
+          (vec "(s-publish-post h c (F-BYTES))" "(s-publish-post (ptr-at c 0) c (F-BYTES))" "25")
+          (vec "(s-publish-post h c (F-BYTES))" "(s-publish-post h c 32)" "6")
+          (vec "(adm-db-create p name arg x req n resp" "(adm-db-create p name arg x req 0 resp" "5")))
+  ;; A published handle after a failed status write, or a leaked core shell or table slot.
+  (def- shell-rollback-mutants () -> (list (vec str))
+    (list (vec "(write-status env out (ffi-ptr-add m 8240)))\n"
+               "(progn (write-status env out (ffi-ptr-add m 8240)) t))\n"
+               "117")
+          (vec "((not (= h 0)) (destroy-in h m))" "((not (= h 0)) 0)" "118")
+          (vec "((not (= h 0)) (destroy-in h m))" "((not (= h 0)) (adm-shell-destroy sh))" "119")
+          (vec "((not (= h 0)) (destroy-in h m))" "((not (= h 0)) (slot-op (SH-DESTROY) h m) 0)" "118")
+          (vec "((not (= sh 0)) (adm-shell-destroy sh))" "((not (= sh 0)) 0)" "120")
+          (vec "(if (fx= rc 0) (slot-status (SH-INSTALL)" "(if (or (fx= rc 0) (fx= rc -5)) (slot-status (SH-INSTALL)" "116")))
+  ;; The O(n) UTF length walk moved above the chars bound, and that bound loosened by one.
   (def- string-bound-mutants () -> (list (vec str))
-    (list (vec (cat "    if (pending(env) || adm_jni_s_check_args(ADM_JNI_CHK_JSTR, chars, chars, cap)) "
-                    "return ADM_ERR_BAD_ARG;\n    jsize n = (*env)->GetStringUTFLength(env, s);\n")
-               (cat "    jsize n = (*env)->GetStringUTFLength(env, s);\n"
-                    "    if (pending(env) || adm_jni_s_check_args(ADM_JNI_CHK_JSTR, chars, chars, cap)) "
-                    "return ADM_ERR_BAD_ARG;\n")
+    (list (vec "(if (or (pending? env) (not (fx= (s-check 9 chars chars cap) 0)))"
+               "(if (or (pending? env) (progn (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (slot env (GetStringUTFLength)) env s) nil) (not (fx= (s-check 9 chars chars cap) 0)))"
                "100")
-          (vec "chars, chars, cap)" "chars, chars, cap + 1)" "100")
-          (vec "chars, n, cap)" "chars, chars, cap)" "111")
-          (vec "chars, n, cap)" "chars, n, cap - (n > chars))" "110")
-          (vec "jarray_len(env, out_status) > 0" "jarray_len(env, out_status) >= 0" "113")
-          (vec "jarray_len(env, out_status) > 0" "out_status && jarray_len(env, out_status) >= 0" "114")))
-  ;; Core calls on a closed DB through each kind of liveness check, a jboolean that is neither JNI_TRUE nor JNI_FALSE,
-  ;; and a reference of the wrong type. Codes 200 and 201 come from the mock host itself.
+          (vec "(s-check 9 chars chars cap)" "(s-check 9 chars chars (fx+ cap 1))" "100")
+          (vec "(s-check 9 chars n cap)" "(s-check 9 chars chars cap)" "111")
+          (vec "(s-check 9 chars n cap)" "(s-check 9 chars n (if (fx> n chars) (fx- cap 1) cap))" "110")
+          (vec "(if (fx> (array-len env out) 0) 1 0)" "(if (fx>= (array-len env out) 0) 1 0)" "113")
+          (vec "(if (fx> (array-len env out) 0) 1 0)"
+               "(if (and (not (= out 0)) (fx>= (array-len env out) 0)) 1 0)"
+               "114")))
+  ;; Faults that only a hosted bridge can have: JNI slot numbers, 64-bit handles, the shared block and its thread key.
+  (def- hosted-mutants () -> (list (vec str))
+    (list (vec "(def- ExceptionCheck () -> i64 228)" "(def- ExceptionCheck () -> i64 227)" "1")
+          (vec "(def- GetByteArrayRegion () -> i64 200)" "(def- GetByteArrayRegion () -> i64 208)" "8")
+          (vec "(extern-c adm-db-close \"adm_db_close\" ((db c-ptr)) -> i32)"
+               "(extern-c adm-db-close \"adm_db_close\" ((db i64)) -> i32)"
+               "11")
+          (vec "(def- ptr-at ((p int) (off i64)) -> int !ffi (ffi-read-ptr p off))"
+               "(def- ptr-at ((p int) (off i64)) -> int !ffi (u64-and (ffi-read-ptr p off) 72057594037927935))"
+               "94")
+          (vec "(if (< r 0) (+ r 18446744073709551616) r)" "r" "45")
+          (vec "nativeShellDestroy\" shell-destroy-j\n            ((env c-ptr) (cls c-ptr) (h u64))"
+               "nativeShellDestroy\" shell-destroy-j\n            ((env c-ptr) (cls c-ptr) (h i32))"
+               "1")
+          (vec "(u64-and (c-auxval 16) 128)" "(u64-and (c-auxval 16) 64)" "32")
+          (vec "(fx= (ffi-read-u8 name 0) 97)" "t" "32")
+          (vec "((not (fx= (c-key-create (ffi-ptr-add p (ST-KEY)) 0) 0))"
+               "((fx= (c-key-create (ffi-ptr-add p (ST-KEY)) 0) -1)"
+               "1")
+          (vec "((and (= (s-state) 0) (not (make-state))) (CAPACITY))"
+               "((and (= (s-state) 0) (not (make-state))) (IO-ERR))"
+               "1")
+          (vec "(t (c-key-delete (ffi-read-u32 p (ST-KEY))) (c-mutex-destroy mu) (c-free p) t)" "(t t)" "1")
+          (vec "(t (c-key-delete (ffi-read-u32 p (ST-KEY))) (c-mutex-destroy mu)" "(t (c-mutex-destroy mu)" "1")
+          (vec "(t (c-key-delete (ffi-read-u32 p (ST-KEY))) (c-mutex-destroy mu)"
+               "(t (c-key-delete (ffi-read-u32 p (ST-KEY)))"
+               "1")
+          (vec "(c-mutex-destroy mu) (c-free p) t)" "(c-mutex-destroy mu) t)" "1")
+          (vec "(c-mutex-destroy mu) (c-free p) nil)" "(c-free p) nil)" "1")
+          (vec "(c-mutex-destroy mu) (c-free p) nil)" "(c-mutex-destroy mu) nil)" "1")
+          (vec "((not (fx= (c-mutex-init mu 0) 0)) (c-free p) nil)" "((not (fx= (c-mutex-init mu 0) 0)) nil)" "1")
+          (vec "((not (fx= (c-mutex-init mu 0) 0)) (c-free p) nil)" "((fx= (c-mutex-init mu 0) -1) nil)" "1")
+          (vec "(progn ,cleanup (c-free ,p))" "(progn ,cleanup 0)" "122")
+          (vec "    (c-free (ptr-at c (F-REQ)))\n" "" "49")
+          (vec "(c-free (ptr-at c (F-RESP))) (ffi-write-u64 c (F-RESP) 0)" "(ffi-write-u64 c (F-RESP) 0)" "95")
+          (vec "          (c-free resp)\n" "" "122")
+          (vec "(n u64) (buf c-ptr)" "(n i64) (buf c-ptr)" "79")
+          (vec "(with-mem c (F-BYTES) (no-memory env out) (abandon env c out (plan-word c 1))"
+               "(with-mem c (F-BYTES) 0 (abandon env c out (plan-word c 1))"
+               "38")
+          (vec "(with-mem c (F-BYTES) (no-memory env out) (abandon env c out 0)"
+               "(with-mem c (F-BYTES) 0 (abandon env c out 0)"
+               "39")
+          (vec "(with-mem m 8248 (no-memory env out)" "(with-mem m 8248 0" "41")
+          (vec "(ffi-write-i32 p (ST-NO-MEMORY) (CAPACITY))" "nil" "38")
+          (vec "(if (and (= (c-key-get key) 0) (not (and (fx= (c-key-set key pub) 0) (fx= (c-key-set key 0) 0))))"
+               "(if (= key -1)"
+               "105")
+          (vec "(with-mem c (F-BYTES) (CAPACITY) (abandon" "(with-mem c (F-BYTES) (BAD-ARG) (abandon" "104")
+          (vec "(ffi-write-u64 cfg 16 budget)" "(ffi-write-u64 cfg 16 (u64-and budget 1152921504606846975))" "81")
+          (vec "(ffi-write-i32 cfg 24 slots)" "(ffi-write-i32 cfg 28 slots)" "1")))
+  ;; Errors planted for the driver's trap mode: in the core call of every request or name that starts with T, and in the
+  ;; cancel under the table lock. An address of the mutex computed under the lock also fails, as its bignum can on arm64.
+  ;; The later steps are: a sync-open that has written its response (request U), a byte call before it has a plan
+  ;; (argument T) and after it has released its request (argument U), an open whose DB is published (name V) and which has
+  ;; also dropped its pin (name W), and a shell create with its shell installed (root /T) or not yet installed (root /U).
+  (def planted-errors () -> (list (vec str))
+    (list (vec "  (def- mutex-of ((st int)) -> int !ffi (ffi-ptr-add st (TAB-BYTES)))"
+               "  (extern-c table-held \"drv_table_held\" () -> i32)\n  (def- mutex-of ((st int)) -> int !ffi (if (fx= (table-held) 0) (ffi-ptr-add st (TAB-BYTES)) (error \"planted\")))")
+          (vec "(adm-db-sync-open p arg req n resp cap len)"
+               "(let ((rc (adm-db-sync-open p arg req n resp cap len))) (if (fx= (ffi-read-u8 req 0) 85) (error \"planted\") rc))")
+          (vec "(pre (s-bytes-pre kind (array-len env out) arg x y io))"
+               "(pre (if (fx= arg 84) (error \"planted\") (s-bytes-pre kind (array-len env out) arg x y io)))")
+          (vec "          (end-call c)\n          (let ((ok"
+               "          (end-call c)\n          (when (fx= arg 85) (error \"planted\"))\n          (let ((ok")
+          (vec "      (if (fx= rc 0) (adm-db-set-loss-cb"
+               "      (when (fx= (ffi-read-u8 c (F-NAME)) 86) (error \"planted\"))\n      (if (fx= rc 0) (adm-db-set-loss-cb")
+          (vec "          (end-call c)\n          (if (write-region"
+               "          (end-call c)\n          (when (fx= (ffi-read-u8 c (F-NAME)) 87) (error \"planted\"))\n          (if (write-region")
+          (vec "        (if (and (fx= rc 0) (write-status"
+               "        (when (fx= (ffi-read-u8 m 1) 84) (error \"planted\"))\n        (if (and (fx= rc 0) (write-status")
+          (vec "        (if (fx= rc 0) (slot-status (SH-INSTALL)"
+               "        (when (fx= (ffi-read-u8 m 1) 85) (error \"planted\"))\n        (if (fx= rc 0) (slot-status (SH-INSTALL)")
+          (vec "            (when (and (fx= op (CANCEL)) (not (= r 0)))"
+               "            (when (fx= op (CANCEL)) (error \"planted\"))\n            (when (and (fx= op (CANCEL)) (not (= r 0)))")
+          (vec "      (cond\n        ((fx= kind (EXEC))"
+               "      (cond\n        ((and (not (= req 0)) (fx= (ffi-read-u8 req 0) 84)) (error \"planted\"))\n        ((fx= kind (EXEC))")
+          (vec "      (if (and (fx= rc 0) (= (ptr-at db 0) 0)) (IO-ERR) rc)"
+               "      (if (fx= (ffi-read-u8 name 0) 84) (error \"planted\") (if (and (fx= rc 0) (= (ptr-at db 0) 0)) (IO-ERR) rc))")
+          (vec "((fx= kind (DESTROY-DB)) (adm-db-destroy"
+               "((and (fx= kind (DESTROY-DB)) (fx= (ffi-read-u8 (ffi-ptr-add c (F-NAME)) 0) 84)) (error \"planted\"))\n        ((fx= kind (DESTROY-DB)) (adm-db-destroy")))
+  ;; With those errors planted, drop one duty of the frame cleanup.
+  (def trap-cases () -> (list (vec str))
+    (list (vec "(wipe-inputs c 272)" "0" "3")
+          (vec "(slot-op (UNPIN) 0 c)" "0" "3")
+          (vec "      (drop-db c)\n" "" "10")
+          (vec "(ffi-write-u64 (status-at c 1) 0 0)" "nil" "8")
+          (vec "(abandon env c out (plan-word c 1))" "(abandon env c out 0)" "4")
+          (vec "(CAPACITY) (abandon env c 0 0)" "(CAPACITY) nil" "9")
+          (vec "(or (not (= (s-state) 0)) (make-state))" "(not (= (s-state) 0))" "1")
+          (vec "(s-wipe-aligned resp (word-at c (F-CAP)) resp)" "0" "14")
+          (vec "(s-wipe-aligned resp (word-at c (F-CAP)) resp)" "(s-wipe-aligned resp (fxshr (word-at c (F-CAP)) 1) resp)" "14")
+          (vec "(c-unlock mu#)" "(c-unlock (mutex-of ,st))" "103")
+          (vec "(if (fx= rc 0) (CAPACITY) rc)" "rc" "8")
+          (vec "    (ffi-write-u64 c (F-REQ) 0)\n" "" "93")
+          (vec "(when (not (= (ptr-at c (F-HANDLE)) 0)) (close-in" "(when nil (close-in" "17")
+          (vec "(ffi-write-u64 c (F-HANDLE) h)" "nil" "103")
+          (vec "(ffi-write-u64 pub 0 0)" "nil" "200")
+          (vec "((not (= h 0)) (destroy-in h m))" "((not (= h 0)) 0)" "18")
+          (vec "((not (= h 0)) (destroy-in h m))" "((not (= h 0)) (adm-shell-destroy sh))" "18")
+          (vec "((not (= sh 0)) (adm-shell-destroy sh))" "((not (= sh 0)) 0)" "19")
+          (vec "(when (fx= (ffi-read-i32 st 0) 0) (ffi-write-i32 st 0 (CAPACITY)))" "nil" "20")))
+  ;; Mixed-up Java reference kinds on reached paths. The mock tags every reference with its element size and stops
+  ;; with 201 when a JNI function gets the wrong kind. The first three rows call the wrong JNI function: the int
+  ;; setter on a byte array, the byte setter on an int array, and the byte getter on a string. The last three are the
+  ;; mixups that only the C compiler refused in adm_jni.c, moved to a path the driver takes: a byte operation that
+  ;; returns its int status array (1, because a refused call must return null) or its name string (201), and an empty
+  ;; int write into the new byte array (201).
+  (def- ref-mutants () -> (list (vec str))
+    (list (vec "(region env (SetByteArrayRegion) out n buf)" "(region env (SetIntArrayRegion) out n buf)" "201")
+          (vec "(region env (SetIntArrayRegion) arr n vals)" "(region env (SetByteArrayRegion) arr n vals)" "201")
+          (vec "(region env (GetStringUTFRegion) s chars dst)" "(region env (GetByteArrayRegion) s chars dst)" "201")
+          (vec "(cond (ok res)" "(cond (ok out)" "1")
+          (vec "(cond (ok res)" "(cond (ok name)" "201")
+          (vec "(if (pending? env) (progn (drop-ref env out) 0) out)"
+               "(if (pending? env) (progn (drop-ref env out) 0) (progn (region env (SetIntArrayRegion) out 0 0) out))"
+               "201")))
+  ;; Core calls on a closed DB through each kind of liveness check, a jboolean that is neither JNI_TRUE nor
+  ;; JNI_FALSE, and a reference of the wrong type. Codes 200 and 201 come from the mock host itself, because a
+  ;; closed block keeps its cleared alive word and an array reference carries its element size.
   (def- misuse-mutants () -> (list (vec str))
-    (let ((free-resp "    free((void *)(uintptr_t)io[1]);\n") (dbh "(AdmDbHandle *)(uintptr_t)io[0]")
-          (mmap "ADM_SCALAR(jboolean, nativeMmapEnabled, MMAP, NULL, 0, jlong h)"))
-      (list (vec free-resp (cat "    (void)adm_db_mapped_segment_count(" dbh ");\n" free-resp) "200")
-            (vec free-resp (cat "    (void)adm_db_flush(" dbh ", NULL);\n" free-resp) "200")
-            (vec free-resp
-                 (cat "    (void)adm_db_sync_open(" dbh ", 1, (const uint8_t *)io, 8, (uint8_t *)io, 8, (size_t *)io);\n"
-                      free-resp)
-                 "200")
-            (vec free-resp (cat "    adm_db_request_ckpt_cancel(" dbh ");\n" free-resp) "57")
-            (vec mmap (cat "ADM_FORWARD(jboolean, nativeMmapEnabled, "
-                           "(jboolean)(2 * scalar_call(env, SC_MMAP, h, NULL, 0)), jlong h)") "38")
-            (vec mmap (cat "ADM_FORWARD(jboolean, nativeMmapEnabled, "
-                           "(jboolean)(0 - scalar_call(env, SC_MMAP, h, NULL, 0)), jlong h)") "38")
-            (vec mmap (cat "ADM_FORWARD(jboolean, nativeMmapEnabled, "
-                           "(jboolean)(3 - 2 * scalar_call(env, SC_MMAP, h, NULL, 0)), jlong h)") "40")
-            (vec "if (n > 0) (*env)->SetIntArrayRegion(env, arr, 0, n, vals);"
-                 "if (n > -2) (*env)->SetIntArrayRegion(env, arr, 0, n < 0 ? -2 * n : n, vals);" "201")
-            (vec "(*env)->GetStringUTFLength(env, s);" "(*env)->GetArrayLength(env, s);" "201"))))
-  ;; Mixed-up Java reference types on branches that no test reaches, as (text replacement). Only the C compiler sees them.
-  (def ref-cases () -> (list (vec str))
-    (let ((plan "    int64_t plan[5] = { 0 };\n") (ret "        if (!pending(env)) return out;\n"))
-      (list (vec plan (cat plan "    if (handle == -1234567) return out;\n"))
-            (vec plan (cat plan "    if (handle == -1234567) return name;\n"))
-            (vec ret (cat "        if (oom == -1234567) (*env)->SetIntArrayRegion(env, out, 0, 0, NULL);\n" ret)))))
-  ;; Faults in one declaration of the packaged JNI test, as (text pattern replacement message). The texts are c for the
-  ;; preprocessed bridge, kt for AlienDB.kt, and driver, host and leaf for the Alien sources. An empty message marks a
-  ;; harmless respelling that the check must accept.
+    (let ((free-resp "          (c-free resp)\n") (mmap "(def- mmap-j ((env int) (cls int) (h int)) -> bool !ffi (fx= (scalar env (MMAP) h 0 0) 1))")
+          (exp "((env c-ptr) (cls c-ptr) (h u64)) -> bool :on-error nil)")
+          (wide "((env c-ptr) (cls c-ptr) (h u64)) -> i64)"))
+      (list (vec free-resp (cat "          (adm-db-mapped (ptr-at io 0))\n" free-resp) "200")
+            (vec free-resp (cat "          (adm-db-flush (ptr-at io 0) 0)\n" free-resp) "200")
+            (vec free-resp (cat "          (adm-db-sync-open (ptr-at io 0) 1 io 8 io 8 io)\n" free-resp) "200")
+            (vec free-resp (cat "          (adm-db-cancel (ptr-at io 0))\n" free-resp) "57")
+            (vec mmap "(def- mmap-j ((env int) (cls int) (h int)) -> i64 !ffi (fx* 2 (scalar env (MMAP) h 0 0)))" "38" exp wide)
+            (vec mmap "(def- mmap-j ((env int) (cls int) (h int)) -> i64 !ffi (fx- 0 (scalar env (MMAP) h 0 0)))" "38" exp wide)
+            (vec mmap "(def- mmap-j ((env int) (cls int) (h int)) -> i64 !ffi (fx- 3 (fx* 2 (scalar env (MMAP) h 0 0))))" "40" exp wide)
+            (vec "(if (fx> n 0) (region env (SetIntArrayRegion) arr n vals) (region env (SetLongArrayRegion) arr (fx- 0 n) vals))"
+                 "(region env (SetIntArrayRegion) arr (if (fx> n 0) n (fx* -2 n)) vals)"
+                 "201")
+            (vec "(slot env (GetStringLength)) env s" "(slot env (GetArrayLength)) env s" "201"))))
+  ;; The teardown scratch of a slot, read after the table lock drops instead of under it. The driver's unlock hook
+  ;; reuses the freed slot in that instant, so the first fault reports the next database's loss and the second
+  ;; destroys the next shell again while its own shell leaks.
+  (def- scratch-mutants () -> (list (vec str))
+    (list (vec "      (locked st\n        (when (and (>= (s-slot st (TAB-BYTES) (DB-CLOSE-END) h 0 io) 0) (fx>= n 3)) (write-region env out -3 io))))"
+               "      (let ((ok (locked st (>= (s-slot st (TAB-BYTES) (DB-CLOSE-END) h 0 io) 0))))\n        (when (and ok (fx>= n 3)) (write-region env out -3 io))))"
+               "24")
+          (vec "(let ((p (locked st (let ((rc (s-slot st (TAB-BYTES) (SH-DESTROY) h 0 io))) (if (fx= rc 0) (ptr-at io 0) rc)))))"
+               "(let ((p (let ((rc (locked st (s-slot st (TAB-BYTES) (SH-DESTROY) h 0 io)))) (if (fx= rc 0) (ptr-at io 0) rc))))"
+               "200")))
+  ;; Faults in one declaration of the packaged JNI test, as (text pattern replacement message). The texts are c for
+  ;; the preprocessed headers, kt for AlienDB.kt, bridge for adm_jni.aln, and driver, host and leaf for the test
+  ;; sources. An empty message marks a harmless respelling that the check must accept.
   (def decl-cases () -> (list (vec str)) (append (kotlin-decl-cases) (c-decl-cases) (alien-decl-cases)))
   (def- kotlin-decl-cases () -> (list (vec str))
     (let ((destroy "external fun nativeShellDestroy(shellHandle: Long): Int") (cancel "nativeRequestCheckpointCancel(dbHandle: Long)")
-          (object "internal object AlienDBNative {") (closed "external fun nativeDbCloseWithLoss(")
-          (lost "nativeShellDestroy: only in adm_jni.c, not in AlienDB.kt"))
-      (list (vec "kt" destroy "external fun nativeShellDestroy(shellHandle: Long?): Int" "nativeShellDestroy: C has (jint jlong), Kotlin (jint jobject)")
+          (object "internal object AlienDBNative {") (lost "nativeShellDestroy: only in adm_jni.aln, not in AlienDB.kt"))
+      (list (vec "kt" destroy "external fun nativeShellDestroy(shellHandle: Long?): Int" "nativeShellDestroy: adm_jni.aln has (i32 u64), Kotlin (jint jobject)")
             (vec "kt" destroy "external fun nativeShellDestroy(shellHandle: Long): Int?" "Kotlin (jobject jlong)")
             (vec "kt" "enabled: Boolean): Int" "enabled: Boolean ?): Int" "Kotlin (jint jlong jobject)")
-            (vec "kt" "nativeMmapEnabled(shellHandle: Long): Boolean" "nativeMmapEnabled(shellHandle: Long): Int" "nativeMmapEnabled: C has")
-            (vec "kt" cancel (cat cancel ": Unit?") "nativeRequestCheckpointCancel: C has")
+            (vec "kt" "nativeMmapEnabled(shellHandle: Long): Boolean" "nativeMmapEnabled(shellHandle: Long): Int" "nativeMmapEnabled: adm_jni.aln has")
+            (vec "kt" cancel (cat cancel ": Unit?") "nativeRequestCheckpointCancel: adm_jni.aln has")
             (vec "kt" cancel "nativeRequestCheckpointCancel (dbHandle : Long) : Unit" "")
             (vec "kt" destroy "external  fun\n nativeShellDestroy\n(shellHandle: /* a */ Long // b\n): Int" "")
             (vec "kt" destroy (cat "// " destroy) lost)
@@ -569,52 +746,38 @@
                  "1 external functions outside AlienDBNative")
             (vec "kt" destroy (cat "private object Inner { " destroy " }") lost)
             (vec "kt" "nativeRandomBytes(length: Int)" "nativeRandomBytes(vararg length: Int)"
-                 "nativeRandomBytes: C has (jbyteArray jint), Kotlin (jbyteArray Kotlin varargl")
+                 "nativeRandomBytes: adm_jni.aln has (c-ptr i32), Kotlin (jbyteArray Kotlin varargl")
             (vec "kt" destroy (cat "@JvmName(\"nativeRenamed\")\n    " destroy) "JvmName external nativeShellDestroy: only in AlienDB.kt")
             (vec "kt" destroy (cat "@kotlin.jvm.JvmName(\"nativeRenamed\") @JvmStatic\n    private " destroy) lost)
             (vec "kt" destroy (cat "@[JvmStatic JvmName(\"nativeRenamed\")] " destroy) lost)
             (vec "kt" destroy (cat "suspend private " destroy) "suspend external nativeShellDestroy: only in AlienDB.kt")
-            (vec "kt" closed (cat "external fun nativeDbClose(dbHandle: Long): Int\n    " closed)
-                 "nativeDbClose: in c-only, but declared in AlienDB.kt")
-            (vec "kt" closed "external fun nativeDbCloseLoss(" "nativeDbCloseWithLoss: only in adm_jni.c, not in AlienDB.kt")
             (vec "kt" destroy (cat "private " destroy) ""))))
   (def- c-decl-cases () -> (list (vec str))
     (let ((close "int32_t adm_db_close(AdmDbHandle *h);") (open "int32_t adm_db_sync_open(AdmDbHandle *h, int32_t expected_dir,")
-          (owner "static _Thread_local int64_t g_thread_owner;") (length "jsize (*GetStringLength)(void *, jstring);")
-          (find "FindClass: only in the bridge's JNI calls, not in the mock table"))
-      (list (vec "c" "Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(" "Java_com_alien_dbmobile_AlienDBNative_nativeDbCloseOld("
-                 "nativeDbClose: in c-only, not in adm_jni.c")
-            (vec "c" owner (cat owner " void Java_com_alien_dbmobile_AlienDBNative_nativeExtra(JNIEnv *env, jclass c) {}")
-                 "nativeExtra: only in adm_jni.c, not in AlienDB.kt")
-            (vec "c" owner (cat owner " static void cold(JNIEnv *jni) { if (!jni) (void)(*jni)->FindClass(jni, \"x\"); }") find)
-            (vec "c" owner (cat owner " static void cold(JNIEnv *jni) { if (!jni) (void)(**jni).FindClass(jni, \"x\"); }") find)
-            (vec "c" owner (cat owner " static void cold(JNIEnv *jni) { JNIEnv e = *jni; if (!e) (void)e->FindClass(jni, \"x\"); }") find)
-            (vec "c" close "int32_t\nadm_db_close (AdmDbHandle\n*h);" "")
+          (length "jsize (*GetStringLength)(void *, jstring);"))
+      (list (vec "c" close "int32_t\nadm_db_close (AdmDbHandle\n*h);" "")
             (vec "c" close "void\nadm_db_close(AdmDbHandle *h);" "adm_db_close: C has (void c-ptr)")
             (vec "c" close "" "adm_db_close: C has nothing")
             (vec "c" open "void adm_db_sync_open(AdmDbHandle *h, int32_t expected_dir," "adm_db_sync_open: C has (void")
-            (vec "c" open "uint32_t adm_db_sync_open(AdmDbHandle *h, int32_t expected_dir," "adm_db_sync_open: C has (u64")
+            (vec "c" open "uint32_t adm_db_sync_open(AdmDbHandle *h, int32_t expected_dir," "adm_db_sync_open: C has (u32")
             (vec "c" open "double adm_db_sync_open(AdmDbHandle *h, int32_t expected_dir," "adm_db_sync_open: C has (f64")
-            (vec "c" open "int32_t adm_db_sync_open(AdmDbHandle *h, double expected_dir," "adm_db_sync_open: C has (i64 c-ptr f64")
+            (vec "c" open "int32_t adm_db_sync_open(AdmDbHandle *h, double expected_dir," "adm_db_sync_open: C has (i32 c-ptr f64")
             (vec "c" length "jlong (*GetStringLength)(void *, jstring);" "JNI GetStringLength: the shim has (i64")
             (vec "c" length "jsize (*GetStringLength)(void *, jstring, jint);" "JNI GetStringLength: the shim has (i32 c-ptr c-ptr i32)"))))
   (def- alien-decl-cases () -> (list (vec str))
     (let ((join "(extern-c t-join ") (jni "Java_com_alien_dbmobile_AlienDBNative_"))
-      (list (vec "driver" join (cat "(extern-c j-again \"" jni "nativeDbClose\" ((e c-ptr) (c c-ptr) (h i64)) -> i32)\n" join)
-                 "nativeDbClose: declared twice")
+      (list (vec "driver" join (cat "(extern-c j-again \"" jni "nativeDbCloseWithLoss\" ((e c-ptr) (c c-ptr) (h i64) (out c-ptr)) -> i32)\n" join)
+                 "nativeDbCloseWithLoss: declared twice")
             (vec "driver" join (cat "(extern-c j-extra \"" jni "nativeExtra\" ((e c-ptr) (c c-ptr)) -> void)\n" join)
                  "nativeExtra: only in the driver")
             (vec "driver" "nativeMmapEnabled\" ((e c-ptr) (c c-ptr) (h i64)) -> u32)"
-                 "nativeMmapEnabled\" ((e c-ptr) (c c-ptr) (h i64)) -> bool)" "nativeMmapEnabled: C has")
-            (vec "driver" "nativeDbClose\" ((e c-ptr) (c c-ptr) (h i64)) -> i32)"
-                 "nativeDbClose\" ((e c-ptr) (c c-ptr) (h i32)) -> i32)"
-                 "nativeDbClose: C has (i32 c-ptr c-ptr i64), the driver (i32 c-ptr c-ptr i32)")
-            (vec "host" "jm-malloc ((n u64)) -> c-ptr)" "jm-malloc ((n u32)) -> c-ptr)" "jm_malloc: C has")
-            (vec "host" "jm-free ((p c-ptr)) -> void)" "jm-free ((p c-ptr)) -> i64)" "jm_free: C has")
-            (vec "host" "jm-slot-op ((b c-ptr) (l i64) (op i64)" "jm-slot-op ((b c-ptr) (l i64) (op i32)" "jm_slot_op: C has")
-            (vec "host" "jm-wipe ((p c-ptr) (n i64)) -> i64)" "jm-wipe ((p c-ptr) (n i64)) -> i32)" "jm_wipe: C has")
+                 "nativeMmapEnabled\" ((e c-ptr) (c c-ptr) (h i64)) -> i32)" "nativeMmapEnabled: adm_jni.aln has")
+            (vec "host" "jm-malloc ((n u64)) -> c-ptr)" "jm-malloc ((n u32)) -> c-ptr)" "jm_malloc: adm_jni.aln has")
+            (vec "host" "jm-free ((p c-ptr)) -> void)" "jm-free ((p c-ptr)) -> i64)" "jm_free: adm_jni.aln has")
+            (vec "host" "jm-slot-op ((b c-ptr) (l i64) (op i64)" "jm-slot-op ((b c-ptr) (l i64) (op i32)" "jm_slot_op: adm_jni.aln has")
+            (vec "host" "jm-wipe ((p c-ptr) (n i64)) -> i64)" "jm-wipe ((p c-ptr) (n i64)) -> i32)" "jm_wipe: adm_jni.aln has")
             (vec "host" "jm-wipe-inputs ((plan i64) (p c-ptr) (n i64) (k c-ptr) (kn i64))"
-                 "jm-wipe-inputs ((plan i64) (p c-ptr) (n i64) (k c-ptr))" "jm_wipe_inputs: C has")
+                 "jm-wipe-inputs ((plan i64) (p c-ptr) (n i64) (k c-ptr))" "jm_wipe_inputs: adm_jni.aln has")
             (vec "host" "\"adm_jni_s_wipe\" ((p c-ptr) (n i64)) -> i64)" "\"adm_jni_s_wipe\" ((p c-ptr) (n i32)) -> i64)"
                  "adm_jni_s_wipe: C has")
             (vec "host" "m-exc ((e c-ptr)) -> bool)" "m-exc ((e c-ptr)) -> i32)" "JNI ExceptionCheck: the shim has (bool c-ptr)")
@@ -622,8 +785,27 @@
             (vec "host" "(slot! \"DeleteLocalRef\" (ffi-callback m-del ((e c-ptr) (r c-ptr)) -> void))" ""
                  "DeleteLocalRef: only in the bridge's JNI calls")
             (vec "leaf" "(q (slice u8))" "(q (ptr u8))" "adm_db_sync_open: C has")
-            (vec "leaf" "(rc u64)" "(rc f64)" "adm_db_sync_open: C has"))))
-  ;; Keep host fault order stable for the wrapped mock-JNI executable.
+            (vec "leaf" "(rc u64)" "(rc f64)" "adm_db_sync_open: C has")
+            (vec "bridge" "(export create-shell)"
+                 (cat "(export create-shell)\n  (export-c \"" jni "nativeExtra\" create-shell ((e c-ptr) (c c-ptr)) -> void)")
+                 "nativeExtra: only in adm_jni.aln")
+            (vec "bridge" "(export create-shell)"
+                 "(export create-shell)\n  (def- cold ((env int)) -> int !ffi (slot env (FindClass)))"
+                 "FindClass: only in the bridge's JNI calls, not in the mock table")
+            (vec "bridge" "(export create-shell)"
+                 "(export create-shell)\n  (def- cold ((env int)) -> i64 !ffi (region env (FindClass) 0 0 0))"
+                 "FindClass: only in the bridge's JNI calls, not in the mock table")
+            (vec "bridge" "(def- ExceptionCheck () -> i64 228)" "(def- ExceptionCheck () -> i64 227)"
+                 "JNI ExceptionCheck: the driver uses slot 228")
+            (vec "bridge" "\"adm_db_close\" ((db c-ptr)) -> i32" "\"adm_db_close\" ((db i32)) -> i32"
+                 "adm_db_close: C has (i32 c-ptr)")
+            (vec "bridge" "nativeDbFlush\" flush-j\n            ((env c-ptr) (cls c-ptr) (h u64)"
+                 "nativeDbFlush\" flush-j\n            ((env c-ptr) (cls c-ptr) (h i32)"
+                 "nativeDbFlush: adm_jni.aln has")
+            (vec "bridge" "\"malloc\" ((n u64)) -> c-ptr" "\"malloc\" ((n u32)) -> c-ptr" "jm_malloc: adm_jni.aln has"))))
+  ;; Every fault the mock-JNI driver must catch, each with its exact exit code: old text, new text, code, and for a moved
+  ;; call the second replacement.
   (def host-cases () -> (list (vec str))
-    (append (buffer-host-mutants) (region-host-mutants) (request-mutants) (jni-host-mutants)
-            (shell-rollback-mutants) (string-bound-mutants) (misuse-mutants))))
+    (append (buffer-mutants) (region-host-mutants) (request-mutants) (call-mutants) (result-mutants) (ref-mutants)
+            (shell-rollback-mutants) (string-bound-mutants) (hosted-mutants) (misuse-mutants)
+            (scratch-mutants))))

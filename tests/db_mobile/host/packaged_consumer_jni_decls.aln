@@ -2,9 +2,12 @@
 ;;;
 ;;; Both languages are split into tokens, so comments, line breaks and spacing can't hide or invent a declaration.
 ;;; A declaration is a list of strings: its name, its return type and its parameter types. Any C pointer has the type
-;;; "*". A type that the readers don't know keeps its own spelling, which no caller accepts.
+;;; "*". A type that the readers don't know keeps its own spelling, which no caller accepts. Record layouts come
+;;; from the same tokens under LP64, so no check has to write C to ask a compiler where a field sits.
 (module host.packaged_consumer_jni_decls
-  (export each drop c-tokens kt-tokens c-functions c-table c-env-calls kt-natives)
+  (export each drop c-tokens kt-tokens c-functions c-table c-env-calls kt-natives
+          CField cfield-name cfield-offset cfield-size CLayout clayout-size clayout-align clayout-fields
+          c-layout c-struct-members)
 
   ;; Results of f over xs, in order.
   (def (each a b) ((f (fn (a) b)) (xs (list a))) -> (list b) (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
@@ -147,6 +150,169 @@
   (def c-env-calls ((ts (list str))) -> (list str)
     (let ((body (behind (list "struct" "JNINativeInterface_") ts)))
       (if (null body) nil (mentions (cdr (group body 0 nil)) (each (lambda ((m (list str))) -> str (car m)) (c-table ts)) nil))))
+
+  ;; ---- C record layouts ----
+
+  ;; One field of a C record, and a record with its LP64 size and alignment. A size of -1 means the parser met a
+  ;; declaration it doesn't model, such as a bitfield, and callers must treat that as an error rather than a guess.
+  (struct CField (name str) (offset i64) (size i64))
+  (struct CLayout (size i64) (align i64) (fields (list CField)))
+
+  ;; A record body as written: its name, whether it's a union, and its tokens.
+  (struct RawRecord (name str) (union bool) (body (list str)))
+
+  ;; Tokens of each declaration in a record body. Braces, parentheses and brackets keep a nested declaration whole.
+  (def- split-semis ((ts (list str)) (depth i64) (cur (list str)) (acc (list (list str)))) -> (list (list str))
+    (if (null ts)
+      (reverse (if (null cur) acc (cons (reverse cur) acc)))
+      (let* ((x (car ts))
+             (d (cond ((member x (list "(" "{" "[")) (fx+ depth 1))
+                      ((member x (list ")" "}" "]")) (fx- depth 1))
+                      (t depth))))
+        (if (and (equal x ";") (fx= depth 0))
+          (split-semis (cdr ts) depth nil (if (null cur) acc (cons (reverse cur) acc)))
+          (split-semis (cdr ts) d (cons x cur) acc)))))
+
+  ;; Records named by one body: its tag, its typedef name, or both.
+  (def- raw-named ((tag str) (alias str) (union bool) (body (list str)) (acc (list RawRecord))) -> (list RawRecord)
+    (let ((with-tag (if (equal tag "") acc (cons (make-RawRecord tag union body) acc))))
+      (if (or (equal alias "") (equal alias tag)) with-tag (cons (make-RawRecord alias union body) with-tag))))
+
+  ;; The record whose body starts in ts, when ts starts with struct or union and a body follows an optional tag.
+  ;; Returns the records it names and the tokens behind it, or nil when this is only a reference to a record.
+  (def- raw-record ((ts (list str)) (acc (list RawRecord))) -> (? (pair (list RawRecord) (list str)))
+    (let* ((union (equal (car ts) "union")) (rest (cdr ts))
+           (tag (if (or (null rest) (equal (car rest) "{")) "" (car rest)))
+           (at-body (if (equal tag "") rest (cdr rest))))
+      (if (not (and (pairp at-body) (equal (car at-body) "{")))
+        nil
+        (let* ((g (group at-body 0 nil)) (after (cdr g))
+               (alias (if (or (null after) (member (car after) (list ";" ","))) "" (car after))))
+          (cons (raw-named tag alias union (car g) acc) after)))))
+
+  ;; Every record body that preprocessed C defines, in reverse order.
+  (def- raw-records ((ts (list str)) (acc (list RawRecord))) -> (list RawRecord)
+    (cond ((null ts) acc)
+          ((member (car ts) (list "struct" "union"))
+           (let ((r (raw-record ts acc)))
+             (if (null r) (raw-records (cdr ts) acc) (raw-records (cdr r) (car r)))))
+          (t (raw-records (cdr ts) acc))))
+
+  ;; The body named name, or nil.
+  (def- raw-of ((name str) (rs (list RawRecord))) -> (? RawRecord)
+    (cond ((null rs) nil) ((equal (rawrecord-name (car rs)) name) (car rs)) (t (raw-of name (cdr rs)))))
+
+  ;; Leading decimal number of a token such as 32u, or -1.
+  (def- number-in ((x str) (i i64) (n i64)) -> i64
+    (cond ((and (fx< i (len x)) (fx>= (byte x i) 48) (fx<= (byte x i) 57))
+           (number-in x (fx+ i 1) (fx+ (fx* n 10) (fx- (byte x i) 48))))
+          ((fx= i 0) -1)
+          (t n)))
+
+  ;; Product of the array counts in ts, or -1 for a count that isn't one number.
+  (def- array-count ((ts (list str)) (n i64)) -> i64
+    (cond ((null ts) n)
+          ((equal (car ts) "[")
+           (let ((g (group ts 0 nil)))
+             (if (fx= (len (car g)) 1)
+               (let ((k (number-in (car (car g)) 0 0))) (if (fx< k 0) -1 (array-count (cdr g) (fx* n k))))
+               -1)))
+          (t (array-count (cdr ts) n))))
+
+  ;; Name a field declaration gives its field. A function pointer names it behind its star, an array in front of
+  ;; its first bracket, and anything else with its last word.
+  (def- field-name ((ts (list str))) -> str
+    (let ((star (behind (list "(" "*") ts)) (bracket (until "[" ts)))
+      (cond ((pairp star) (car star))
+            ((fx< (len bracket) (len ts)) (car (reverse bracket)))
+            (t (car (reverse ts))))))
+
+  ;; Names of the fields of the record called name, in order. A JNI table's slot is its place in this list.
+  (def c-struct-members ((ts (list str)) (name str)) -> (list str)
+    (let ((r (raw-of name (raw-records ts nil))))
+      (if (null r) nil (each field-name (split-semis (rawrecord-body r) 0 nil nil)))))
+
+  ;; Size of a scalar type, or 0 when the tokens name a record or something else.
+  (def- scalar-size ((ts (list str))) -> i64
+    (cond ((or (member "char" ts) (member "uint8_t" ts) (member "int8_t" ts) (member "_Bool" ts)) 1)
+          ((or (member "short" ts) (member "uint16_t" ts) (member "int16_t" ts)) 2)
+          ((or (member "long" ts) (member "uint64_t" ts) (member "int64_t" ts) (member "size_t" ts)
+               (member "double" ts)) 8)
+          ((or (member "int" ts) (member "uint32_t" ts) (member "int32_t" ts) (member "float" ts)) 4)
+          (t 0)))
+
+  ;; Record name in type tokens, which is their last word once qualifiers and struct or union are gone.
+  (def- type-name ((ts (list str))) -> str
+    (let ((xs (plain ts nil)))
+      (if (null xs) "" (car (reverse (if (member (car xs) (list "struct" "union")) (cdr xs) xs))))))
+
+  ;; n rounded up to a multiple of a.
+  (def- align-up ((n i64) (a i64)) -> i64 (if (fx<= a 1) n (fx* a (/ (fx+ n (fx- a 1)) a))))
+
+  ;; Layout of the type that field tokens declare, without their array counts. Pointers and function pointers are
+  ;; one word, and a record is laid out from its own body.
+  (def- type-layout ((rs (list RawRecord)) (ts (list str)) (seen (list str))) -> CLayout
+    (let ((scalar (scalar-size ts)))
+      (cond ((member "*" ts) (make-CLayout 8 8 nil))
+            ((fx> scalar 0) (make-CLayout scalar scalar nil))
+            (t (record-layout rs (type-name ts) seen)))))
+
+  ;; Fields of one declaration at offset at-b, with the size and alignment the declaration takes. An anonymous
+  ;; union or struct gives every inner field a place in the outer record.
+  (def- field-layout ((rs (list RawRecord)) (ts (list str)) (at-b i64) (seen (list str))) -> CLayout
+    (cond
+      ((or (null ts) (member ":" ts) (member "," ts)) (make-CLayout -1 1 nil))
+      ((and (member (car ts) (list "union" "struct")) (pairp (cdr ts)) (equal (cadr ts) "{"))
+       (let ((inner (body-layout rs (car (group (cdr ts) 0 nil)) (equal (car ts) "union") seen)))
+         (make-CLayout (clayout-size inner) (clayout-align inner)
+                       (each (lambda ((f CField)) -> CField
+                               (make-CField (cfield-name f) (fx+ at-b (cfield-offset f)) (cfield-size f)))
+                             (clayout-fields inner)))))
+      (t (let* ((name (field-name ts)) (count (array-count ts 1))
+                (type (type-layout rs (until name ts) seen)) (size (clayout-size type)))
+           (if (or (fx< count 0) (fx< size 0))
+             (make-CLayout -1 1 nil)
+             (make-CLayout (fx* size count) (clayout-align type)
+                           (list (make-CField name at-b (fx* size count)))))))))
+
+  ;; Layout of record fields from offset at-b on. A union puts every field at 0 and takes the largest.
+  (def- fields-layout ((rs (list RawRecord)) (fs (list (list str))) (union bool) (at-b i64) (align i64)
+                       (fields (list CField)) (seen (list str))) -> CLayout
+    (if (null fs)
+      (make-CLayout (align-up at-b align) align (reverse fields))
+      (let* ((probe (field-layout rs (car fs) 0 seen)) (a (clayout-align probe))
+             (off (if union 0 (align-up at-b a))) (one (field-layout rs (car fs) off seen))
+             (end (fx+ off (clayout-size one))))
+        (if (fx< (clayout-size one) 0)
+          (make-CLayout -1 1 nil)
+          (fields-layout rs (cdr fs) union (if (and union (fx< end at-b)) at-b end)
+                         (if (fx> a align) a align) (append (reverse (clayout-fields one)) fields) seen)))))
+
+  (def- body-layout ((rs (list RawRecord)) (body (list str)) (union bool) (seen (list str))) -> CLayout
+    (fields-layout rs (split-semis body 0 nil nil) union 0 1 nil seen))
+
+  ;; Layout of the record called name. A cycle or a missing body is -1, since a record can't hold itself.
+  (def- record-layout ((rs (list RawRecord)) (name str) (seen (list str))) -> CLayout
+    (let ((r (raw-of name rs)))
+      (if (or (null r) (member name seen))
+        (make-CLayout -1 1 nil)
+        (body-layout rs (rawrecord-body r) (rawrecord-union r) (cons name seen)))))
+
+  ;; Size of a typedef that isn't a record, such as an array of words or an unsigned int, or -1. The declaration
+  ;; runs from its typedef to its semicolon, and name has to be the field it names.
+  (def- alias-size ((rs (list RawRecord)) (ts (list str)) (name str)) -> i64
+    (cond ((null ts) -1)
+          ((equal (car ts) "typedef")
+           (let* ((decl (until ";" (cdr ts))) (rest (behind (list ";") ts)))
+             (if (and (pairp decl) (not (member "{" decl)) (equal (field-name decl) name))
+               (clayout-size (field-layout rs decl 0 nil))
+               (alias-size rs rest name))))
+          (t (alias-size rs (cdr ts) name))))
+
+  ;; LP64 layout of the C type called name in preprocessed tokens ts.
+  (def c-layout ((ts (list str)) (name str)) -> CLayout
+    (let* ((rs (raw-records ts nil)) (r (record-layout rs name nil)))
+      (if (fx>= (clayout-size r) 0) r (make-CLayout (alias-size rs ts name) 8 nil))))
 
   ;; ---- Kotlin ----
 

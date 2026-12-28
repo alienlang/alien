@@ -1,9 +1,11 @@
 ;;; tests/db_mobile/host/packaged_consumer_jni_driver.aln -- Ordered checks of the packaged Android JNI bridge.
 ;;;
-;;; Calls the 34 native methods of the compiled ext/db_mobile/android/adm_jni.c over the mock JVM and mock core of
+;;; Calls the 31 native methods of the compiled ext/db_mobile/android/adm_jni.aln over the mock JVM and mock core of
 ;;; packaged_consumer_jni_host.aln. The first failed check ends the process with that check's exit code, and
-;;; packaged_consumer_smoke_test.aln expects one exact code from every bridge mutant. Compiled with
-;;; `build/alien --lib --lib-prefix h_`, because the entries also run on foreign threads. The export h_main is the C main.
+;;; packaged_consumer_smoke_test.aln expects one exact code from every bridge mutant. Two of those mutants move a
+;;; teardown scratch use outside the table lock, and the driver reuses the freed slot in that exact instant.
+;;; Compiled with `build/alien --lib --lib-prefix h_`, because the entries also run on foreign threads. The export
+;;; h_main is the C main; its trap mode runs against planted Alien errors, and its tag mode tags the heap on arm64.
 
 (import host.packaged_consumer_jni_abi :as a)
 (import host.packaged_consumer_jni_host :as m)
@@ -13,9 +15,9 @@
 (extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
 (extern-c t-create "pthread_create" ((th c-ptr) (a c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
 (extern-c t-join "pthread_join" ((th u64) (out c-ptr)) -> i32)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
 
-(extern-c j-shell-create "Java_com_alien_dbmobile_AlienDBNative_nativeShellCreate"
-          ((e c-ptr) (c c-ptr) (root c-ptr) (dir c-ptr) (budget i64) (slots i32) (out c-ptr)) -> i64)
+(def- j-shell-create ((e int) (c int) (root int) (dir int) (budget int) (slots i64) (out int)) -> i64 !ffi (progn c (m/shell-create e root dir budget slots out)))
 (extern-c j-set-mmap "Java_com_alien_dbmobile_AlienDBNative_nativeSetMmapEnabled"
           ((e c-ptr) (c c-ptr) (h i64) (on u32)) -> i32)
 (extern-c j-mmap "Java_com_alien_dbmobile_AlienDBNative_nativeMmapEnabled" ((e c-ptr) (c c-ptr) (h i64)) -> u32)
@@ -23,8 +25,6 @@
           ((e c-ptr) (c c-ptr) (h i64) (name c-ptr) (dur i32) (heap i64) (req c-ptr) (out c-ptr)) -> c-ptr)
 (extern-c j-open "Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen"
           ((e c-ptr) (c c-ptr) (h i64) (name c-ptr) (rw u32) (out c-ptr)) -> i64)
-(extern-c j-open-opts "Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts"
-          ((e c-ptr) (c c-ptr) (h i64) (name c-ptr) (rw u32) (mm i32) (defs c-ptr) (out c-ptr)) -> i64)
 (extern-c j-open-opts2 "Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts2"
           ((e c-ptr) (c c-ptr) (h i64) (name c-ptr) (rw u32) (mm i32) (verify i32) (fmt i32) (defs c-ptr) (out c-ptr))
           -> i64)
@@ -46,11 +46,8 @@
           ((e c-ptr) (c c-ptr) (h i64) (req c-ptr) (out c-ptr)) -> c-ptr)
 (extern-c j-random "Java_com_alien_dbmobile_AlienDBNative_nativeRandomBytes"
           ((e c-ptr) (c c-ptr) (n i32)) -> c-ptr)
-(extern-c j-loss-cb "Java_com_alien_dbmobile_AlienDBNative_nativeSetDurabilityLostCallback"
-          ((e c-ptr) (c c-ptr) (h i64) (on u32)) -> i32)
 (extern-c j-poll "Java_com_alien_dbmobile_AlienDBNative_nativePollDurabilityLoss"
           ((e c-ptr) (c c-ptr) (h i64) (out c-ptr)) -> i32)
-(extern-c j-close "Java_com_alien_dbmobile_AlienDBNative_nativeDbClose" ((e c-ptr) (c c-ptr) (h i64)) -> i32)
 (extern-c j-close-loss "Java_com_alien_dbmobile_AlienDBNative_nativeDbCloseWithLoss"
           ((e c-ptr) (c c-ptr) (h i64) (out c-ptr)) -> i32)
 (extern-c j-destroy "Java_com_alien_dbmobile_AlienDBNative_nativeDbDestroy"
@@ -129,15 +126,15 @@
 ;; Open a shell on the usual directories.
 (def- new-shell () -> i64 !ffi
   (j-shell-create (env) 0 (m/cs "/data/no_backup/AlienDB-Mobile-v1") (m/cs "/data") 67108864 4 (st)))
-(def- end-shell ((h i64)) -> i64 !ffi (m/end-shell (env) h))
+(def- end-shell ((h int)) -> i64 !ffi (m/end-shell (env) h))
 
 ;; Plain writable open, option open without search definitions, and close.
-(def- open-db ((h i64) (name str)) -> i64 !ffi (j-open (env) 0 h (m/cs name) 1 (fl)))
-(def- open-mm ((name str) (mm i64) (defs int)) -> i64 !ffi (j-open-opts (env) 0 (sh) (m/cs name) 1 mm defs (fl)))
+(def- open-db ((h int) (name str)) -> i64 !ffi (j-open (env) 0 h (m/cs name) 1 (fl)))
+(def- open-mm ((name str) (mm i64) (defs int)) -> i64 !ffi (j-open-opts2 (env) 0 (sh) (m/cs name) 1 mm 0 0 defs (fl)))
 (def- open-v2 ((mm i64) (verify i64) (fmt i64) (defs int) (out int)) -> i64 !ffi
   (j-open-opts2 (env) 0 (sh) (m/cs "notes") 1 mm verify fmt defs out))
-(def- close-db ((h i64)) -> i64 !ffi (j-close (env) 0 h))
-(def- exec ((h i64)) -> int !ffi (j-exec (env) 0 h (req) (st)))
+(def- close-db ((h i64)) -> i64 !ffi (j-close-loss (env) 0 h 0))
+(def- exec ((h int)) -> int !ffi (j-exec (env) 0 h (req) (st)))
 (def- opened? ((h i64)) -> bool !ffi (and (fx> h 0) (fx= (fl-at 0) (a/st-ok))))
 
 ;; ---- Threads ----
@@ -150,7 +147,7 @@
 (def- join! ((b int)) -> i64 !ffi (t-join (ffi-read-u64 b 0) 0))
 
 ;; Close from a thread that does not own the DB.
-(def close-thread ((b int)) -> int !ffi (progn (m/i64-at! b 2 (j-close (env) 0 (m/i64-at b 1))) 0))
+(def close-thread ((b int)) -> int !ffi (progn (m/i64-at! b 2 (j-close-loss (env) 0 (m/i64-at b 1) 0)) 0))
 
 ;; Read the segment count, which only the owner may do, then cancel, which any thread may do.
 (def cancel-thread ((b int)) -> int !ffi
@@ -230,7 +227,7 @@
 ;; A lossy request reports its range to the next poll once. A poll without a loss writes nothing.
 (def- drv-loss-poll ((db i64)) -> i64 !ffi
   (drive
-    (need 18 (fx= (j-loss-cb (env) 0 db 1) (a/st-ok)))
+    ;; The open installed the loss callback, so a loss must reach the poll without a setter.
     (need 19 (= (j-exec (env) 0 db (m/byte-list (list 76 79 83 83)) (st)) 0) (fx= (st0) (a/st-lost)))
     (let rng (m/longs (list 0 0)))
     (need 20 (fx= (j-poll (env) 0 db rng) 1) (fx= (long-at rng 0) 10) (fx= (long-at rng 1) 12))
@@ -332,7 +329,7 @@
     (m/s! 'probe-locked 0)
     (m/s! 'inject-sireg 1)
     (m/s! 'exc 0)
-    (let rb (j-open-opts (env) 0 sr (m/cs "notes") 1 1 (m/g 'defs) (fl)))
+    (let rb (j-open-opts2 (env) 0 sr (m/cs "notes") 1 1 0 0 (m/g 'defs) (fl)))
     (m/s! 'probe-shell 0)
     (m/s! 'exc 0)
     (need 60 (fx= rb 0) (fx= (m/g 'probe-locked) 1))
@@ -350,15 +347,14 @@
     ;; A loss-free close writes zeros over the sentinels.
     (let none (m/longs (list 77 77 77)))
     (need 68 (fx= (j-close-loss (env) 0 db none) (a/st-ok)) (longs? none 0 0 0))
-    ;; A plain open ignores a null or short flags array. The option opens refuse a short one and leave it alone.
+    ;; A plain open ignores a null or short flags array. An options open refuses a short one and leaves it alone.
     (let short (m/ints (list -99)))
     (let nf (j-open (env) 0 (sh) (m/cs "notes") 1 0))
     (need 69 (fx> nf 0) (fx= (close-db nf) (a/st-ok)))
     (let sf (j-open (env) 0 (sh) (m/cs "notes") 1 short))
     (need 70 (fx> sf 0) (fx= (m/i32-at (m/arr-data short) 0) -99))
     (need 70 (fx= (close-db sf) (a/st-ok)))
-    (need 71 (fx= (j-open-opts (env) 0 (sh) (m/cs "notes") 1 0 0 short) 0) (fx= (m/i32-at (m/arr-data short) 0) -99))
-    (need 72 (fx= (open-v2 0 0 0 0 short) 0) (fx= (m/i32-at (m/arr-data short) 0) -99))
+    (need 71 (fx= (open-v2 0 0 0 0 short) 0) (fx= (m/i32-at (m/arr-data short) 0) -99))
     ;; Core success without a handle opens nothing.
     (need 72 (fx= (open-db (sh) "no_handle") 0) (fx= (fl-at 0) (a/st-io)))))
 
@@ -378,6 +374,14 @@
     (need 75 (fx= (st0) want))
     (need 76 (so-wiped?))))
 
+;; A response length is unsigned. One from 2^63 on is a bad record, like any other oversize response of an exec.
+(def- huge-lens ((db i64) (ns (list int))) -> i64 !ffi
+  (if (null ns) 0
+    (drive
+      (m/s! 'exec-len (car ns))
+      (need 79 (= (j-exec (env) 0 db (m/byte-list (list 72 85 71 69)) (st)) 0) (fx= (st0) (a/st-bad-record)))
+      (step (huge-lens db (cdr ns))))))
+
 ;; Response wipes after core calls, untouched buffers after a failed copy, and local-reference cleanup.
 (def- drv-sync-open () -> i64 !ffi
   (drive
@@ -389,6 +393,8 @@
     (drop! so)
     (step (so-fails db 1 (a/st-auth)))
     (step (so-fails db 2 (a/st-capacity)))
+    (step (so-fails db 3 (a/st-capacity)))
+    (step (huge-lens db (list 4194305 9223372036854775807 9223372036854775808 18446744073709551615)))
     ;; An exception after NewByteArray frees the array and blocks the status write. A NULL array without an
     ;; exception reports a capacity error.
     (so-mode! 0)
@@ -696,7 +702,7 @@
     (need 62 (fx= (m/g 'exc) exc) (fx= (st0) seeded))
     (m/s! 'exc 0)
     (m/arr-len! bad (if fault 4 16777197))
-    (need 63 (fx= (j-open-opts (env) 0 h (m/cs "notes") 1 1 bad (fl)) 0))
+    (need 63 (fx= (j-open-opts2 (env) 0 h (m/cs "notes") 1 1 0 0 bad (fl)) 0))
     (need 63 (fx= (m/g 'exc) exc) (fx= (fl-at 0) seeded))
     (need 64 (fx= (m/ops-sum) 0) (fx= (m/g 'gbreg-calls) 0) (fx= (m/g 'oom-hits) 0) (fx= (m/g 'resp-mallocs) 0))
     (m/s! 'alen-fault 0)
@@ -718,7 +724,7 @@
     (drop! r2)
     (need 67 (fx= (close-db db) 0))
     (oom-arm! 4)
-    (let oh (j-open-opts (env) 0 h (m/cs "notes") 1 1 (req) (fl)))
+    (let oh (j-open-opts2 (env) 0 h (m/cs "notes") 1 1 0 0 (req) (fl)))
     (need 70 (fx= oh 0) (oom-ok? 0 (fl-at 0) nil 0) (fx= (m/g 'resp-mallocs) 0) (fx= (m/g 'live-pins) 0))))
 
 ;; Failed 4 MiB response buffers on the 8 DB byte methods and both creates. A create skips the request copy then.
@@ -957,6 +963,346 @@
     ;; Modified UTF-8 spells NUL as C0 80.
     (need 32 (fx= (j-store-id (env) 0 (m/fill-bytes! (m/str-block 4) 0 (list 97 192 128))) (a/st-bad-arg)))))
 
+;; ---- The process-wide block, wide values, and small allocation failures ----
+
+;; A shell on the shortest directories that work.
+(def- plain-shell () -> i64 !ffi (j-shell-create (env) 0 (m/cs "/root") (m/cs "/data") 1048576 4 (st)))
+
+;; Arm64 has the CRC32C instructions iff bit 7 of AT_HWCAP is set. That bit means something else elsewhere, so a
+;; platform that doesn't start with an a must tell the checksum leaf nothing at all.
+(def- cpu-probe ((platform str) (hwcap int) (want i64)) -> bool !ffi
+  (progn
+    (m/s! 'platform (m/cs platform))
+    (m/s! 'hwcap hwcap)
+    (m/s! 'cpu -1)
+    (let ((s (plain-shell)))
+      (m/s! 'platform 0)
+      (and (fx> s 0) (fx= (end-shell s) (a/st-ok)) (fx= (m/g 'cpu) want)))))
+
+;; Every entry before the first shell, a first create without a mutex, a thread key or memory, and one that loses
+;; the race for the process-wide block. Each attempt must release all that it made, but for the block that wins.
+(def- drv-state () -> i64 !ffi
+  (drive
+    (let rng (m/longs (list 77 77)))
+    (need 1 (fx= (j-profile (env) 0 129) (a/st-bad-arg)))
+    (need 1 (fx= (end-shell 129) (a/st-bad-arg)))
+    (need 1 (fx= (close-db 129) (a/st-bad-arg)))
+    (need 1 (fx= (j-poll (env) 0 129 rng) (a/st-bad-arg)) (fx= (long-at rng 0) 77))
+    (need 1 (= (exec 129) 0) (fx= (st0) (a/st-bad-arg)))
+    (j-cancel (env) 0 129)
+    (need 1 (m/state-balance? 0 0 0 0))
+    (m/s! 'fail-mutex 1)
+    (need 1 (fx= (plain-shell) 0) (fx= (st0) (a/st-capacity)) (fx= (m/g 'fail-mutex) 0) (fx= (m/g 'live-shells) 0))
+    (need 1 (m/state-balance? 1 0 0 0))
+    (m/s! 'fail-key 1)
+    (need 1 (fx= (plain-shell) 0) (fx= (st0) (a/st-capacity)) (fx= (m/g 'fail-key) 0) (fx= (m/g 'live-shells) 0))
+    (need 1 (m/state-balance? 1 1 0 0))
+    (m/s! 'oom-size 6216)
+    (need 1 (fx= (plain-shell) 0) (fx= (st0) (a/st-capacity)) (fx= (m/g 'live-shells) 0))
+    (m/s! 'oom-size 0)
+    (need 1 (m/state-balance? 0 0 0 0))
+    (m/s! 'race-cb 1)
+    (let late (plain-shell))
+    (need 1 (fx> late 0) (fx> (m/g 'race-shell) 0) (not (fx= late (m/g 'race-shell))) (fx= (m/g 'live-shells) 2))
+    (need 1 (m/state-balance? 2 2 2 1))
+    (need 1 (fx= (end-shell (m/g 'race-shell)) (a/st-ok)))
+    (need 32 (cpu-probe "aarch64" 128 128) (cpu-probe "aarch64" -129 0) (cpu-probe "x86_64" -1 -1))
+    (need 1 (fx= (end-shell late) (a/st-ok)) (fx= (m/g 'live-shells) 0))))
+
+;; All 64 bits of a handle cross the C ABI. One with a tag, a sign or bit 60 is stale like any other, rather than
+;; an Alien error, whose status would be IO.
+(def- wide-one ((h int)) -> i64 !ffi
+  (drive
+    (let rng (m/longs (list 77 77 77)))
+    (need 1 (fx= (end-shell h) (a/st-bad-arg)))
+    (need 2 (fx= (j-profile (env) 0 h) (a/st-bad-arg)))
+    (need 3 (fx= (j-class (env) 0 h (st)) (a/st-bad-arg)))
+    (need 4 (fx= (j-free-space (env) 0 h (m/g 'sp)) (a/st-bad-arg)))
+    (need 39 (fx= (j-set-mmap (env) 0 h 1) (a/st-bad-arg)))
+    (need 13 (fx= (j-destroy (env) 0 h (m/cs "notes")) (a/st-bad-arg)))
+    (need 34 (fx= (j-flush (env) 0 h 0) (a/st-bad-arg)))
+    (need 92 (fx= (j-manifest (env) 0 h (m/g 'sp)) (a/st-bad-arg)))
+    (need 65 (fx= (j-set-segfmt (env) 0 h 1) (a/st-bad-arg)))
+    (need 20 (fx= (j-poll (env) 0 h rng) (a/st-bad-arg)))
+    (need 12 (fx= (j-close-loss (env) 0 h 0) (a/st-bad-arg)))
+    (need 22 (fx= (j-close-loss (env) 0 h rng) (a/st-bad-arg)) (fx= (long-at rng 0) 77))
+    (j-cancel (env) 0 h)
+    (st0! 77)
+    (need 8 (= (exec h) 0) (fx= (st0) (a/st-bad-arg)))
+    (fl0! 77)
+    (need 6 (fx= (open-db h "notes") 0) (fx= (fl-at 0) (a/st-bad-arg)))
+    (fl0! 77)
+    (need 58 (= (j-pass-sealed (env) 0 h (m/cs "p") 1 1 (fl)) 0) (fx= (fl-at 0) (a/st-bad-arg)))))
+
+;; Each stale handle in turn, then a budget and step arguments that use every bit they may.
+(def- wide-all ((hs (list int))) -> i64 !ffi
+  (if (null hs) 0 (drive (step (wide-one (car hs))) (step (wide-all (cdr hs))))))
+(def- drv-wide () -> i64 !ffi
+  (drive
+    (step (wide-all (list -5476376597685748095 -9223372036854775808 -1 1152921504606847105 9223372036854775807)))
+    (let s (j-shell-create (env) 0 (m/cs "/root") (m/cs "/data") 9223372036854775807 2147483647 (st)))
+    (need 81 (fx> s 0) (= (m/gi 'last-budget) 9223372036854775807) (fx= (m/g 'last-slots) 2147483647))
+    (let db (open-db s "notes"))
+    (need 81 (fx> db 0))
+    (let r (j-step-sealed (env) 0 db 1 (m/cs "p") (req) 9223372036854775807 9223372036854775806 (fl)))
+    (need 50 (not (= r 0)) (= (m/gi 'sync-x) 9223372036854775807) (= (m/gi 'sync-y) 9223372036854775806))
+    (drop! r)
+    (let c (j-create (env) 0 s (m/cs "notes") 1 9223372036854775807 (req) (st)))
+    (need 5 (not (= c 0)) (= (m/gi 'last-heap) 9223372036854775807))
+    (drop! c)
+    (need 96 (fx= (close-db db) (a/st-ok)))
+    (need 97 (fx= (end-shell s) (a/st-ok)))))
+
+;; True when a call failed after hits allocation faults in total and left CAPACITY in the first int of out, which
+;; held 0 as every fresh Java array does. The other ints stay 0, and out is left fresh again.
+(def- ints-zero-from? ((out int) (i i64)) -> bool !ffi
+  (or (fx>= i (m/arr-len out)) (and (fx= (m/i32-at (m/arr-data out) i) 0) (ints-zero-from? out (fx+ i 1)))))
+(def- no-frame? ((result int) (out int) (hits i64)) -> bool !ffi
+  (let ((ok (and (= result 0) (fx= (m/g 'oom-hits) hits)
+                 (fx= (m/i32-at (m/arr-data out) 0) (a/st-capacity)) (ints-zero-from? out 1))))
+    (c-memset (m/arr-data out) 0 (fx* 4 (m/arr-len out)))
+    ok))
+
+;; Without its frame a call reports a failure, takes no pin and leaves the database open. Teardown isn't here,
+;; because it has no frame to lose, and teardown-oom below holds it to that.
+(def- frame-faults ((s i64) (db i64)) -> i64 !ffi
+  (drive
+    (oom-arm! 512)
+    (st0! 0)
+    (c-memset (m/arr-data (fl)) 0 12)
+    (need 38 (no-frame? (exec db) (st) 1))
+    (need 38 (no-frame? (j-pass-sealed (env) 0 db (m/cs "notes") 1 1 (fl)) (fl) 2))
+    (need 39 (no-frame? (open-db s "notes") (fl) 3))
+    (need 40 (= (j-exec (env) 0 db (req) 0) 0) (fx= (j-open (env) 0 s (m/cs "notes") 1 0) 0))
+    (need 104 (fx= (j-flush (env) 0 db 0) (a/st-capacity)) (fx= (m/g 'oom-hits) 6))
+    (m/s! 'oom-size 8248)
+    (need 41 (no-frame? (plain-shell) (st) 7))
+    (m/s! 'oom-size 4096)
+    (need 104 (= (j-random (env) 0 8) 0) (fx= (m/g 'oom-hits) 8))
+    (m/s! 'oom-size 0)
+    (need 104 (fx= (m/ops-sum) 0) (fx= (m/g 'live-pins) 0))))
+
+;; The first owner id of a fresh thread can't be stored. Its open must publish nothing, and a retry must work.
+(def owner-thread ((b int)) -> int !ffi
+  (let ((s (m/i64-at b 1)))
+    (j-profile (env) 0 s)
+    (let ((pubs (m/op-count 3)))
+      (m/s! 'fail-set 1)
+      (let ((db (open-db s "notes")))
+        (if (and (fx= db 0) (fx= (fl-at 0) (a/st-capacity)) (fx= (fl-at 1) 0)
+                 (fx= (m/g 'fail-set) 0) (fx= (m/op-count 3) pubs))
+          (let ((db2 (open-db s "notes")))
+            (m/i64-at! b 2 (if (and (fx> db2 0) (fx= (close-db db2) (a/st-ok))) 1 0)))
+          0))))
+  0)
+
+;; Kotlin clears a handle before it closes or destroys it, so neither call may ask C for memory: a failure would
+;; leave the core object open with nothing left to retry it. Every malloc and calloc fails here, and the hit count
+;; also proves neither call even asked. The plain database carries a response buffer, so its close frees one, and
+;; the second loses durability in its final flush.
+(def- teardown-oom () -> i64 (!io !ffi)
+  (drive
+    (let blocks (m/g 'blocks))
+    (let shells (m/g 'live-shells))
+    (let dbs (m/g 'live-dbs))
+    (let s (plain-shell))
+    (let db (open-db s "notes"))
+    (let s2 (plain-shell))
+    (let lost-db (open-db s2 "loss_on_close"))
+    (need 103 (fx> s 0) (fx> db 0) (fx> s2 0) (fx> lost-db 0))
+    (let r (exec db))
+    (need 103 (not (= r 0)))
+    (drop! r)
+    (let out (m/longs (list 77 77 77)))
+    (oom-arm! 0)
+    (m/s! 'oom-all 1)
+    (let crc (j-close-loss (env) 0 db out))
+    (let plain (and (fx= crc (a/st-ok)) (longs? out 0 0 0) (fx= (m/g 'live-dbs) (fx+ dbs 1))))
+    (let drc (end-shell s))
+    (c-memcpy (m/arr-data out) (m/arr-data (m/longs (list 77 77 77))) 24)
+    (let lrc (j-close-loss (env) 0 lost-db out))
+    (let drc2 (end-shell s2))
+    (m/s! 'oom-all 0)
+    (need 122 plain (fx= drc (a/st-ok)) (fx= drc2 (a/st-ok)))
+    (need 122 (fx= lrc (a/st-lost)) (longs? out 1 20 25))
+    (need 122 (fx= (m/g 'oom-hits) 0) (fx= (m/g 'live-pins) 0) (fx= (m/g 'blocks) blocks))
+    (need 122 (fx= (m/g 'live-shells) shells) (fx= (m/g 'live-dbs) dbs))
+    ;; Both handles are stale now, and a fresh shell in a reused slot still opens and closes cleanly.
+    (need 122 (fx= (close-db db) (a/st-bad-arg)) (fx= (end-shell s) (a/st-bad-arg)))
+    (let s3 (plain-shell))
+    (let db3 (open-db s3 "notes"))
+    (need 122 (fx> s3 0) (fx> db3 0) (fx= (fxand db3 127) (fxand db 127)))
+    (need 122 (fx= (j-close-loss (env) 0 db3 out) (a/st-ok)) (fx= (long-at out 0) 0))
+    (need 122 (fx= (end-shell s3) (a/st-ok)) (fx= (m/g 'blocks) blocks))
+    (print "[PASS] adm_jni teardown without memory: close and destroy ask C for nothing and leak nothing")))
+
+(def- drv-small-oom () -> i64 (!io !ffi)
+  (drive
+    (let s (plain-shell))
+    (let db (open-db s "notes"))
+    (let dbh (m/g 'last-dbh))
+    (need 103 (fx> s 0) (fx> db 0))
+    (step (frame-faults s db))
+    (let b (start (ffi-callback owner-thread ((b c-ptr)) -> c-ptr) s))
+    (need 10 (not (= b 0)))
+    (join! b)
+    (need 105 (not (fx= (m/i64-at b 2) 0)))
+    (need 104 (fx= (close-db db) (a/st-ok)) (fx= (end-shell s) (a/st-ok)))
+    (step (teardown-oom))))
+
+;; ---- Teardown scratch under the table lock ----
+
+;; The context block of a lock-order case. Its words are the shell, the output array, the handle the callback got,
+;; and the callback's own close or destroy result.
+(def- lock-ctx () -> int !ffi (m/g 'lock-ctx))
+(def- lock-ctx! ((s i64) (out int)) -> i64 !ffi
+  (let ((b (m/scratch 32)))
+    (m/i64-at! b 0 s)
+    (ffi-write-ptr b 8 out)
+    (m/s! 'lock-ctx b)))
+
+;; Open and close the next database in the slot close end has just freed, with a loss of its own. The unlock hook
+;; runs this after the table mutex is really unlocked and before the old close gets its unlock back.
+(def reuse-db () -> i64 !ffi
+  (let* ((b (lock-ctx)) (db (open-db (m/i64-at b 0) "notes")) (cb (ffi-read-ptr (m/g 'last-dbh) 8))
+         (user (ffi-read-ptr (m/g 'last-dbh) 16)))
+    (m/i64-at! b 2 db)
+    (lose! cb user 30 31)
+    (m/i64-at! b 3 (j-close-loss (env) 0 db (ffi-read-ptr b 8)))
+    0))
+
+;; Install and destroy the next shell in the slot destroy has just freed, in that same instant.
+(def reuse-shell () -> i64 !ffi
+  (let* ((b (lock-ctx)) (s (plain-shell)))
+    (m/i64-at! b 2 s)
+    (m/i64-at! b 3 (end-shell s))
+    0))
+
+;; A slot's teardown scratch belongs to that slot, so the bridge may use it only while it holds the table lock or
+;; while the slot is still taken. Close end frees the slot and writes { lost, from, to } out of the scratch, and
+;; destroy frees its slot and reads the shell out of it. Here the next user takes the slot, and finishes with it,
+;; between the unlock and anything the bridge does next. The old close must still report its own loss, and the old
+;; destroy must still destroy its own shell rather than meet the mock core's double-destroy guard at 200. The
+;; mutant catalog moves each scratch use outside the lock on its own, and each one dies here.
+(def- drv-lock-order () -> i64 (!io !ffi)
+  (drive
+    (let s (plain-shell))
+    (let db (open-db s "loss_on_close"))
+    (need 24 (fx> s 0) (fx> db 0) (fx= (m/g 'live-dbs) 1))
+    (let next-out (m/longs (list 77 77 77)))
+    (lock-ctx! s next-out)
+    (m/arm-after-unlock! 9 (ffi-callback reuse-db () -> i64))
+    (let out (m/longs (list 77 77 77)))
+    (let rc (j-close-loss (env) 0 db out))
+    (let next (m/i64-at (lock-ctx) 2))
+    (need 24 (fx> next 0) (not (fx= next db)) (fx= (fxand next 127) (fxand db 127)))
+    (need 24 (fx= (m/i64-at (lock-ctx) 3) (a/st-ok)) (longs? next-out 1 30 31))
+    (need 24 (fx= rc (a/st-lost)) (longs? out 1 20 25) (fx= (m/g 'live-dbs) 0))
+    (lock-ctx! 0 0)
+    (m/arm-after-unlock! 4 (ffi-callback reuse-shell () -> i64))
+    (let drc (end-shell s))
+    (let next-shell (m/i64-at (lock-ctx) 2))
+    (need 27 (fx> next-shell 0) (not (fx= next-shell s)) (fx= (fxand next-shell 127) (fxand s 127)))
+    (need 27 (fx= (m/i64-at (lock-ctx) 3) (a/st-ok)) (fx= drc (a/st-ok)) (fx= (m/g 'live-shells) 0))
+    (print "[PASS] adm_jni lock order: a reused slot can't take an old close's loss or an old shell's destroy")))
+
+;; ---- Planted Alien errors ----
+
+;; No database and no core shell but the caller's own is left, and no pin is held.
+(def- only? ((shells i64) (dbs i64)) -> bool !ffi
+  (and (fx= (m/g 'live-shells) shells) (fx= (m/g 'live-dbs) dbs) (fx= (m/g 'live-pins) 0)))
+
+;; Shells at p from i on, all created or all destroyed.
+(def- more-shells ((p int) (i i64) (n i64)) -> i64 !ffi
+  (cond ((fx= i n) 0) ((fx> (m/i64-at! p i (plain-shell)) 0) (more-shells p (fx+ i 1) n)) (t 18)))
+(def- fewer-shells ((p int) (i i64) (n i64)) -> i64 !ffi
+  (cond ((fx= i n) 0)
+        ((fx= (end-shell (m/i64-at p i)) (a/st-ok)) (fewer-shells p (fx+ i 1) n))
+        (t 18)))
+
+;; Errors after the core call: once the response holds plaintext, once the table owns the database, once the inputs
+;; and the pin are released, and before the call has a plan. jni_mutants.aln lists where each one is planted.
+(def- trap-late ((s i64) (db i64) (dbh int)) -> i64 !ffi
+  (drive
+    (let bad (m/byte-list (list 85 86 87 88)))
+    (m/i64-at! dbh 7 0)
+    (m/i64-at! dbh 8 0)
+    (st0! 0)
+    (need 14 (= (j-sync-open (env) 0 db 1 bad (st)) 0) (fx= (st0) (a/st-capacity)))
+    (need 14 (not (= (m/i64-at dbh 8) 0)) (m/all-zero? (m/i64-at dbh 8) 4194304) (only? 1 1))
+    (step (trap-seal db bad 84))
+    (step (trap-seal db bad 85))
+    ;; The last call had its result. A JVM drops such a reference when the method returns.
+    (drop! (m/g 'new-array))
+    (step (trap-open s "Vault"))
+    (step (trap-open s "Wallet"))
+    (step (trap-shell "/T" 18))
+    (step (trap-shell "/U" 19))
+    ;; The table has a slot again for each of them, and it holds 16 shells.
+    (let more (m/scratch 128))
+    (step (more-shells more 0 15))
+    (step (fewer-shells more 0 15))))
+(def- trap-seal ((db i64) (bad int) (dir i64)) -> i64 !ffi
+  (drive
+    (st0! 0)
+    (m/s! 'seal-src bad)
+    (need 16 (= (j-sync-seal (env) 0 db dir bad (st)) 0) (fx= (st0) (a/st-capacity)))
+    (m/s! 'seal-src 0)
+    (need 16 (fx= (m/g 'seal-req) 0) (fx= (m/g 'seal-dirty) 0) (only? 1 1))))
+(def- trap-open ((s i64) (name str)) -> i64 !ffi
+  (drive
+    (c-memset (m/arr-data (fl)) 0 12)
+    (need 17 (fx= (open-db s name) 0))
+    (need 17 (flags? (a/st-capacity) 0 0) (only? 1 1))))
+(def- trap-shell ((root str) (code i64)) -> i64 !ffi
+  (drive
+    (st0! 0)
+    (let h (j-shell-create (env) 0 (m/cs root) (m/cs "/data") 1048576 4 (st)))
+    (need code (fx= h 0) (only? 1 1))
+    (need 20 (fx= (st0) (a/st-capacity)))))
+
+;; The trap mode runs against a bridge with an Alien error planted in the core call of every request or name that
+;; starts with T, in the cancel, and at the later steps above. The error must wipe the inputs and the response,
+;; drop the pin and the lock, close what Java will not get exactly once, and report the status of a lost response.
+(def- drv-trap () -> i64 (!io !ffi)
+  (drive
+    ;; The first create of the process has no block yet that holds the status.
+    (st0! 0)
+    (m/s! 'oom-size 8248)
+    (need 1 (fx= (plain-shell) 0) (fx= (st0) (a/st-capacity)))
+    (m/s! 'oom-size 0)
+    (let bad (m/byte-list (list 84 82 65 80)))
+    (let key (m/bytes 32 68))
+    (let s (plain-shell))
+    (let db (open-db s "notes"))
+    (let dbh (m/g 'last-dbh))
+    (need 103 (fx> s 0) (fx> db 0))
+    (oom-arm! 0)
+    (m/s! 'seal-src bad)
+    (need 2 (= (j-sync-seal (env) 0 db 1 bad (st)) 0) (fx= (st0) (a/st-capacity)))
+    (need 3 (fx= (m/g 'seal-frees) 1) (fx= (m/g 'seal-dirty) 0) (fx= (m/g 'seal-req) 0)
+          (fx= (m/unpins 2) 1) (fx= (m/g 'live-pins) 0))
+    (m/s! 'seal-src 0)
+    (need 4 (= (j-write (env) 0 db bad 1 (st)) 0) (fx= (st0) (a/st-unknown)))
+    (m/key-probe!)
+    (need 5 (= (j-create-sealed (env) 0 s (m/cs "notes") 1 1 key key 7 key bad (st)) 0))
+    (need 6 (m/key-zeroed? 3 1) (fx= (st0) (a/st-capacity)) (fx= (m/g 'live-pins) 0))
+    (m/key-probe!)
+    (need 7 (fx= (j-open-sealed (env) 0 s (m/cs "Trap") 1 key key 7 key 0 (fl)) 0))
+    (need 8 (m/key-zeroed? 3 1) (fx= (fl-at 0) (a/st-capacity)) (fx= (fl-at 1) 0) (fx= (m/g 'live-pins) 0))
+    (need 10 (fx= (m/g 'live-dbs) 1))
+    (need 9 (fx= (j-destroy (env) 0 s (m/cs "Trap")) (a/st-io)) (fx= (m/g 'live-pins) 0))
+    (j-cancel (env) 0 db)
+    (need 15 (fx= (m/g 'table-held) 0))
+    (step (trap-late s db dbh))
+    (let r (exec db))
+    (need 11 (not (= r 0)) (fx= (st0) (a/st-ok)))
+    (drop! r)
+    (need 12 (fx= (close-db db) (a/st-ok)))
+    (need 13 (fx= (end-shell s) (a/st-ok)))
+    (need 21 (fx= (m/g 'blocks) 1))
+    (print "[PASS] adm_jni contained planted errors: buffers wiped, pins and lock released, databases and shells closed")))
+
 ;; ---- Runner ----
 
 ;; Golden OP-OPEN-DEFS list of packaged_consumer_smoke_test.aln, in byte form.
@@ -983,13 +1329,14 @@
         ((not (fx= (m/g 'live-pins) 0)) (m/die 97))
         (t 0)))
 
-;; Heap blocks of the bridge, shells, DBs and Java arrays still live after the last step.
-(def- leaks () -> (list i64) !ffi (list (m/g 'live-mallocs) (m/g 'live-shells) (m/g 'live-dbs) (m/g 'live-arrays)))
+;; Shells, DBs and Java arrays still live after the last step. The bridge's blocks are judged on their own, because
+;; one of them, the process-wide block, is meant to stay.
+(def- leaks () -> (list i64) !ffi (list (m/g 'live-shells) (m/g 'live-dbs) (m/g 'live-arrays)))
 
-;; Linked as the C main.
-(def host-main () -> i64 (!io !ffi)
+;; Every step of a plain run, in order. The state case comes first, because no shell may exist before it.
+(def- drv-all () -> i64 (!io !ffi)
   (progn
-    (setup!)
+    (done! (drv-state))
     (done! (drv-basic))
     (done! (drv-slots))
     (done! (drv-flags))
@@ -1000,11 +1347,25 @@
     (done! (drv-loss-handle))
     (done! (drv-shell-fault))
     (done! (drv-string-bounds))
+    (done! (drv-wide))
+    (done! (drv-small-oom))
+    (done! (drv-lock-order))
     ;; No rejected JNI call ran while an exception was pending.
     (if (fx= (m/g 'pending-calls) 0) 0 (m/die 99))
-    (if (equal (leaks) (list 0 0 0 0)) 0
-      (progn (print-err (cat "LEAK mallocs, shells, DBs, arrays: " (str (leaks)))) (m/die 127)))
+    (if (fx= (m/g 'blocks) 1) 0 (m/die 95))
+    (if (equal (leaks) (list 0 0 0)) 0
+      (progn (print-err (cat "LEAK shells, DBs, arrays: " (str (leaks)))) (m/die 127)))
     (m/free-kept!)
-    (print "[PASS] adm_jni strict C11 compile and live JNI vtable harness")
+    (print "[PASS] adm_jni live mock-JNI harness")
     0))
-(export-c "h_main" host-main () -> i32 :on-error 1)
+
+;; Linked as the C main. The trap mode runs only the planted errors, and the tag mode first lets system calls take
+;; tagged addresses, as Android does, since a contended mutex lives on the tagged heap.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (let ((mode (if (fx> argc 1) (m/text (ffi-read-ptr argv 8)) "")))
+    (setup!)
+    (cond ((equal mode "trap") (let ((rc (drv-trap))) (if (fx= rc 0) 0 (m/die rc))))
+          ((equal mode "tag")
+           (if (fx= (c-prctl 55 1 0 0 0) 0) (progn (m/s! 'tag-heap 1) (drv-all)) (m/die 1)))
+          (t (drv-all)))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

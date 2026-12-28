@@ -6,7 +6,7 @@
  * lifecycle, full bounded engine create/open recovery, and AlienTouch bridge
  * hint validation (section 10).
  *
- * Shared ABI consumed directly by Android JNI (ext/db_mobile/android/adm_jni.c),
+ * Shared ABI consumed directly by Android JNI (ext/db_mobile/android/adm_jni.aln),
  * iOS/macOS Swift (ext/db_mobile/ios/Sources/AlienDBMobile/), and native C11 tests.
  */
 #ifndef ADM_CORE_H

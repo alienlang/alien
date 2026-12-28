@@ -1,0 +1,751 @@
+;;; ext/db_mobile/android/adm_jni.aln -- JNI entry points of AlienDB Mobile: Java arrays, strings, locks and core calls.
+;;; The Typed Alien-S leaves own the slot table and every call plan. This module runs the plans, and calls the JNI
+;;; function table and the C core directly.
+;;;
+;;; The build compiles it with the engine profile as one unit, so the library has one Alien runtime. Each Java thread that
+;;; calls in attaches to that runtime until the thread ends. The library must therefore never be unmapped (-z nodelete).
+;;;
+;;; An Alien error (a failed collector allocation or a stack overflow) cannot cross into Java. The call frame then wipes
+;;; its keys, request and response, drops its pin, closes a database that Java will not get, and reports a failure.
+
+(module adm_jni
+  (import macros :only (when))
+  (export create-shell)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((k u64) (n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-auxval "getauxval" ((kind u64)) -> u64)
+  (extern-c c-mutex-init "pthread_mutex_init" ((mu c-ptr) (attr c-ptr)) -> i32)
+  (extern-c c-mutex-destroy "pthread_mutex_destroy" ((mu c-ptr)) -> i32)
+  (extern-c c-lock "pthread_mutex_lock" ((mu c-ptr)) -> i32)
+  (extern-c c-unlock "pthread_mutex_unlock" ((mu c-ptr)) -> i32)
+  (extern-c c-key-create "pthread_key_create" ((key c-ptr) (destroy c-ptr)) -> i32)
+  (extern-c c-key-delete "pthread_key_delete" ((key u32)) -> i32)
+  (extern-c c-key-get "pthread_getspecific" ((key u32)) -> c-ptr)
+  (extern-c c-key-set "pthread_setspecific" ((key u32) (v c-ptr)) -> i32)
+
+  ;; Leaves. A handle or a pointer has all 64 bits in use, so none of them is declared i64.
+  (extern-c s-state "adm_jni_s_state" () -> c-ptr)
+  (extern-c s-publish-state "adm_jni_s_state_publish" ((p c-ptr)) -> c-ptr)
+  (extern-c s-cpu "adm_codec_s_cpu" ((hw i64)) -> i64)
+  (extern-c s-slot "adm_jni_s_slot_op" ((tab c-ptr) (n i64) (op i64) (h u64) (owner u64) (io c-ptr)) -> i64)
+  (extern-c s-record-loss "adm_jni_s_record_loss" ((tab c-ptr) (n i64) (h u64) (from u64) (to u64)) -> i64)
+  (extern-c s-handle-slot "adm_jni_s_handle_slot" ((h u64) (n i64)) -> i64)
+  (extern-c s-jstr "adm_jni_s_valid_jstr" ((s c-ptr) (n i64) (mode i64)) -> i64)
+  (extern-c s-check "adm_jni_s_check_args" ((mode i64) (a i64) (b i64) (c i64)) -> i64)
+  (extern-c s-pin-plan "adm_jni_s_pin_plan" ((n i64) (plan i64) (sizes c-ptr)) -> i64)
+  (extern-c s-wipe "adm_jni_s_wipe" ((p c-ptr) (n i64)) -> i64)
+  (extern-c s-wipe-aligned "adm_jni_s_wipe_aligned" ((p c-ptr) (n i64) (start c-ptr)) -> i64)
+  (extern-c s-wipe-inputs "adm_jni_s_wipe_inputs" ((plan i64) (req c-ptr) (n i64) (keys c-ptr) (k i64)) -> i64)
+  (extern-c s-bytes-pre "adm_jni_s_bytes_pre" ((kind i64) (out i64) (arg i64) (x i64) (y i64) (io c-ptr)) -> i64)
+  (extern-c s-bytes-post "adm_jni_s_bytes_post" ((rc i64) (ran i64) (n u64) (buf c-ptr) (io c-ptr)) -> i64)
+  (extern-c s-open-pre "adm_jni_s_open_pre"
+            ((opts c-ptr) (n i64) (mode i64) (out i64) (rw i64) (mmap i64) (verify i64) (fmt i64) (io c-ptr)) -> i64)
+  (extern-c s-publish-post "adm_jni_s_publish_post" ((h u64) (frame c-ptr) (n i64)) -> i64)
+  (extern-c s-seal-plan "adm_jni_s_seal_plan" ((keys c-ptr) (n i64) (lens c-ptr) (group i64) (min-gen i64)) -> i64)
+  (extern-c s-call-pre "adm_jni_s_call_pre" ((kind i64) (env i64) (out i64) (arg i64) (io c-ptr)) -> i64)
+  (extern-c s-call-post "adm_jni_s_call_post" ((kind i64) (raw i64) (v i64) (io c-ptr)) -> i64)
+
+  ;; The C core (adm_core.h).
+  (extern-c adm-shell-create "adm_shell_create" ((cfg c-ptr) (out c-ptr)) -> i32)
+  (extern-c adm-shell-destroy "adm_shell_destroy" ((sh c-ptr)) -> i32)
+  (extern-c adm-shell-class "adm_shell_detect_class" ((sh c-ptr) (out c-ptr)) -> i32)
+  (extern-c adm-shell-free-space "adm_shell_free_space" ((sh c-ptr) (out c-ptr)) -> i32)
+  (extern-c adm-shell-set-mmap "adm_shell_set_mmap_enabled" ((sh c-ptr) (on bool)) -> i32)
+  (extern-c adm-shell-mmap? "adm_shell_mmap_enabled" ((sh c-ptr)) -> bool)
+  (extern-c adm-shell-random "adm_shell_random_bytes" ((out c-ptr) (n u64)) -> i32)
+  (extern-c adm-db-profile "adm_db_profile_level" ((sh c-ptr)) -> i32)
+  (extern-c adm-db-destroy "adm_db_destroy" ((sh c-ptr) (name c-ptr)) -> i32)
+  (extern-c adm-db-create "adm_db_create"
+            ((sh c-ptr) (name c-ptr) (dur i32) (heap u64) (req c-ptr) (n u64) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+  (extern-c adm-db-create-sealed "adm_db_create_sealed"
+            ((sh c-ptr) (name c-ptr) (dur i32) (heap u64) (cfg c-ptr) (req c-ptr) (n u64) (resp c-ptr) (cap u64) (len c-ptr))
+            -> i32)
+  (extern-c adm-db-open "adm_db_open_with_opts2"
+            ((sh c-ptr) (name c-ptr) (opts c-ptr) (out c-ptr) (writable c-ptr) (degraded c-ptr)) -> i32)
+  (extern-c adm-db-open-sealed "adm_db_open_sealed"
+            ((sh c-ptr) (name c-ptr) (rw i32) (cfg c-ptr) (out c-ptr) (writable c-ptr) (degraded c-ptr)) -> i32)
+  (extern-c adm-db-close "adm_db_close" ((db c-ptr)) -> i32)
+  (extern-c adm-db-cancel "adm_db_request_ckpt_cancel" ((db c-ptr)) -> void)
+  (extern-c adm-db-set-loss-cb "adm_db_set_durability_lost_cb" ((db c-ptr) (cb c-ptr) (ctx c-ptr)) -> i32)
+  (extern-c adm-db-exec "adm_db_exec_raw" ((db c-ptr) (req c-ptr) (n u64) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+  (extern-c adm-db-write "adm_db_write_raw"
+            ((db c-ptr) (req c-ptr) (n u64) (flush i32) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+  (extern-c adm-db-checkpoint "adm_db_maintain_checkpoint" ((db c-ptr) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+  (extern-c adm-db-sync-durable "adm_db_sync_step_durable"
+            ((db c-ptr) (req c-ptr) (n u64) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+  (extern-c adm-db-sync-seal "adm_db_sync_seal"
+            ((db c-ptr) (dir i32) (req c-ptr) (n u64) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+  (extern-c adm-db-sync-open "adm_db_sync_open"
+            ((db c-ptr) (dir i32) (req c-ptr) (n u64) (resp c-ptr) (cap u64) (len c-ptr)) -> i32)
+  (extern-c adm-db-sync-pass "adm_db_sync_pass_sealed"
+            ((db c-ptr) (peer c-ptr) (pass i64) (rts i64) (resp c-ptr) (cap u64) (len c-ptr) (kind c-ptr) (skew c-ptr)) -> i32)
+  (extern-c adm-db-sync-step "adm_db_sync_step_sealed"
+            ((db c-ptr) (role i32) (peer c-ptr) (req c-ptr) (n u64) (ms i64) (rows i64) (resp c-ptr) (cap u64) (len c-ptr)
+             (kind c-ptr) (skew c-ptr)) -> i32)
+  (extern-c adm-db-flush "adm_db_flush" ((db c-ptr) (lsn c-ptr)) -> i32)
+  (extern-c adm-db-manifest-gen "adm_db_manifest_generation" ((db c-ptr) (gen c-ptr)) -> i32)
+  (extern-c adm-db-mapped "adm_db_mapped_segment_count" ((db c-ptr)) -> u32)
+  (extern-c adm-db-set-seg-format "adm_db_set_seg_format" ((db c-ptr) (fmt i32)) -> i32)
+
+  ;; AdmStatus values and slot operations (adm_jni_leaf_s.h).
+  (def- BAD-ARG () -> i64 -1)
+  (def- CAPACITY () -> i64 -11)
+  (def- IO-ERR () -> i64 -16)
+  (def- SH-INSTALL () -> i64 0)
+  (def- CANCEL () -> i64 1)
+  (def- DB-PUBLISH () -> i64 3)
+  (def- SH-DESTROY () -> i64 4)
+  (def- UNPIN () -> i64 7)
+  (def- DB-CLOSE () -> i64 8)
+  (def- DB-CLOSE-END () -> i64 9)
+  (def- LOSS-POLL () -> i64 10)
+
+  ;; Call plan bits that need a JNI call here. String modes: a name, a bridge store id, a query tag.
+  (def- PLAN-NAME () -> i64 2)
+  (def- PLAN-SEAL () -> i64 256)
+  (def- STR-NAME () -> i64 -1)
+  (def- STR-STORE-ID () -> i64 0)
+  (def- STR-TAG () -> i64 1)
+
+  ;; Call frame, in C memory because the core and the leaves write to it. The leaves fix the first 44 bytes (pin and
+  ;; status), the 160 bytes of keys and config, and the open options.
+  (def- F-PTR () -> i64 8)        ; the pin: handle at 0, then shell or DB
+  (def- F-RESP () -> i64 16)      ; response buffer
+  (def- F-IS-SHELL () -> i64 24)
+  (def- F-STATUS () -> i64 32)    ; three int32: status or class, writable or kind, degraded or skew
+  (def- F-REQ () -> i64 48)
+  (def- F-SIZES () -> i64 56)     ; request length
+  (def- F-CAP () -> i64 64)       ; response capacity
+  (def- F-RESP-LEN () -> i64 72)
+  (def- F-KEYS () -> i64 80)      ; three 32-byte keys, then AdmSealKeyConfig
+  (def- F-CFG () -> i64 176)
+  (def- F-NAME () -> i64 240)
+  (def- F-IO () -> i64 368)       ; five plan words
+  (def- F-OPTS () -> i64 408)     ; AdmOpenOptsV2
+  (def- F-DB () -> i64 448)       ; an open DB without a handle, then its owner
+  (def- F-LENS () -> i64 464)     ; three key lengths
+  (def- F-DONE () -> i64 488)     ; 1 once the call has nothing left to undo or to report
+  (def- F-VAL () -> i64 496)      ; long result of a scalar call
+  (def- F-HANDLE () -> i64 504)   ; a published DB that Java does not have yet
+  (def- F-BYTES () -> i64 512)
+
+  ;; The published block: slot table, pthread_mutex_t (at most 48 bytes), thread key, a constant CAPACITY for a call
+  ;; without memory, then the teardown scratch. Closing a database and destroying a shell must not ask C for memory,
+  ;; because Kotlin has already cleared the handle by the time it calls in and a failed calloc there would strand
+  ;; the core object with nothing left to retry it. So the block reserves 24 bytes for each of the 64 DB slots and a
+  ;; word for each of the 16 shell slots when it's made, before any shell exists. Different slots therefore never
+  ;; share scratch. A closing database keeps its slot until close end, and the table lock covers the moment either
+  ;; kind of slot is freed, which is what stops its next user from reaching the scratch first.
+  (def- TAB-BYTES () -> i64 4496)
+  (def- ST-KEY () -> i64 4544)
+  (def- ST-NO-MEMORY () -> i64 4548)
+  (def- ST-DB-SCRATCH () -> i64 4552)
+  (def- ST-SHELL-SCRATCH () -> i64 6088)
+  (def- ST-BYTES () -> i64 6216)
+
+  (def- ptr-at ((p int) (off i64)) -> int !ffi (ffi-read-ptr p off))
+  (def- word-at ((p int) (off i64)) -> i64 !ffi (ffi-read-i64-fx p off))
+  (def- plan-word ((c int) (i i64)) -> i64 !ffi (word-at c (fx+ (F-IO) (fx* 8 i))))
+  (def- status-at ((c int) (i i64)) -> int !ffi (ffi-ptr-add c (fx+ (F-STATUS) (fx* 4 i))))
+  (def- status! ((c int) (rc i64)) -> i64 !ffi (ffi-write-i32 c (F-STATUS) rc) 0)
+
+  ;; Value of body with p bound to n zeroed bytes, or fail without memory. Every exit runs cleanup and releases them.
+  (defmacro with-mem (p n fail cleanup &rest body)
+    `(let ((,p (c-calloc 1 ,n)))
+       (if (= ,p 0) ,fail (unwind-protect (progn ,@body) (progn ,cleanup (c-free ,p))))))
+
+  ;; ---- JNI ----
+
+  ;; The JNI specification fixes these JNINativeInterface slots. jni_leaf_s_suite.aln compares them with jni.h.
+  (def- DeleteLocalRef () -> i64 23)
+  (def- GetStringLength () -> i64 164)
+  (def- GetStringUTFLength () -> i64 168)
+  (def- GetArrayLength () -> i64 171)
+  (def- NewByteArray () -> i64 176)
+  (def- GetByteArrayRegion () -> i64 200)
+  (def- SetByteArrayRegion () -> i64 208)
+  (def- SetIntArrayRegion () -> i64 211)
+  (def- SetLongArrayRegion () -> i64 212)
+  (def- GetStringUTFRegion () -> i64 221)
+  (def- ExceptionCheck () -> i64 228)
+
+  ;; Address of a JNI function. env points at the table pointer.
+  (def- slot ((env int) (i i64)) -> int !ffi (ffi-read-ptr (ffi-read-ptr env 0) (fx* i 8)))
+
+  ;; GetXxxArrayRegion, SetXxxArrayRegion or GetStringUTFRegion for the first n elements.
+  (def- region ((env int) (i i64) (obj int) (n i64) (buf int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr) -> void) (slot env i) env obj 0 n buf)
+    0)
+
+  ;; ExceptionCheck. No JNI call but this one and DeleteLocalRef may run while an exception is pending.
+  (def- pending? ((env int)) -> bool !ffi
+    (or (= env 0) (not (fx= (call-c-fn (c-fn (c-ptr) -> u8) (slot env (ExceptionCheck)) env) 0))))
+
+  (def- drop-ref ((env int) (ref int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> void) (slot env (DeleteLocalRef)) env ref) 0)
+
+  ;; A null array has length zero. -2 is a JNI failure, unlike the seal plan's -1 for an absent key.
+  (def- array-len ((env int) (arr int)) -> i64 !ffi
+    (cond
+      ((pending? env) -2)
+      ((= arr 0) 0)
+      (t (let ((n (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (slot env (GetArrayLength)) env arr))) (if (pending? env) -2 n)))))
+
+  ;; Copy the first n bytes of a Java array. False on an exception.
+  (def- copy-bytes ((env int) (arr int) (n i64) (dst int)) -> bool !ffi
+    (region env (GetByteArrayRegion) arr n dst)
+    (not (pending? env)))
+
+  ;; Write n ints, or -n longs. Even a skipped write reports a pending exception, so that callers roll back.
+  (def- write-region ((env int) (arr int) (n i64) (vals int)) -> bool !ffi
+    (cond
+      ((pending? env) nil)
+      ((fx= n 0) t)
+      (t (if (fx> n 0) (region env (SetIntArrayRegion) arr n vals) (region env (SetLongArrayRegion) arr (fx- 0 n) vals))
+         (not (pending? env)))))
+
+  ;; Write the int at p to the first element of out, if it has one. False on an exception.
+  (def- write-status ((env int) (out int) (p int)) -> bool !ffi
+    (write-region env out (if (fx> (array-len env out) 0) 1 0) p))
+
+  ;; Copy Java string s to the cap bytes at dst. Bound its UTF-16 length before the UTF-8 length walk.
+  (def- copy-str ((env int) (s int) (dst int) (cap i64) (mode i64)) -> bool !ffi
+    (if (or (= s 0) (pending? env))
+      nil
+      (let ((chars (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (slot env (GetStringLength)) env s)))
+        (if (or (pending? env) (not (fx= (s-check 9 chars chars cap) 0)))
+          nil
+          (let ((n (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (slot env (GetStringUTFLength)) env s)))
+            (if (or (pending? env) (not (fx= (s-check 9 chars n cap) 0)))
+              nil
+              (progn
+                (region env (GetStringUTFRegion) s chars dst)
+                (if (pending? env) nil (progn (ffi-write-u8 dst n 0) (fx> (s-jstr dst n mode) 0))))))))))
+
+  ;; A new Java array with n bytes of buf, or 0. A core callback may have raised before this.
+  (def- new-bytes ((env int) (buf int) (n i64)) -> int !ffi
+    (let ((out (if (pending? env) 0 (call-c-fn (c-fn (c-ptr i32) -> c-ptr) (slot env (NewByteArray)) env n))))
+      (if (= out 0)
+        0
+        (progn
+          (when (and (not (fx= n 0)) (not (pending? env)))
+            (region env (SetByteArrayRegion) out n buf))
+          (if (pending? env) (progn (drop-ref env out) 0) out)))))
+
+  ;; ---- Slot table ----
+
+  (def- mutex-of ((st int)) -> int !ffi (ffi-ptr-add st (TAB-BYTES)))
+
+  ;; Allocate the block and publish it, or drop it if another thread was first. False without memory or a thread key.
+  (def- make-state () -> bool !ffi
+    (let* ((p (c-calloc 1 (ST-BYTES))) (mu (if (= p 0) 0 (mutex-of p))))
+      (cond
+        ((= p 0) nil)
+        ((not (fx= (c-mutex-init mu 0) 0)) (c-free p) nil)
+        ((not (fx= (c-key-create (ffi-ptr-add p (ST-KEY)) 0) 0)) (c-mutex-destroy mu) (c-free p) nil)
+        ((progn (ffi-write-i32 p (ST-NO-MEMORY) (CAPACITY)) (= (s-publish-state p) p)) t)
+        (t (c-key-delete (ffi-read-u32 p (ST-KEY))) (c-mutex-destroy mu) (c-free p) t))))
+
+  ;; Result of a call that got no memory for its frame: 0, with CAPACITY in out. Java would read an untouched out as success.
+  (def- no-memory ((env int) (out int)) -> int !ffi
+    (when (or (not (= (s-state) 0)) (make-state)) (write-status env out (ffi-ptr-add (s-state) (ST-NO-MEMORY))))
+    0)
+
+  ;; Value of body under the mutex of block st. While the table is locked, nothing outside the protected body may allocate:
+  ;; a failure there would leave it locked for good. So the address, which is a bignum when the heap pointer has a tag, is
+  ;; computed once, and the body takes the lock after unwind-protect has allocated its closures. Both closures start at the
+  ;; same stack depth, so a body without room to lock has a cleanup without room to unlock.
+  (defmacro locked (st &rest body)
+    `(let ((mu# (mutex-of ,st))) (unwind-protect (progn (c-lock mu#) ,@body) (c-unlock mu#))))
+
+  ;; Run one slot operation. Before the first shell create, every handle is as stale as the leaf says. A cancel must use
+  ;; the borrowed DB pointer before the unlock.
+  (def- slot-op ((op i64) (h int) (io int)) -> int !ffi
+    (let ((st (s-state)))
+      (if (= st 0)
+        (s-slot 0 0 op h 0 io)
+        (locked st
+          (let ((r (s-slot st (TAB-BYTES) op h (c-key-get (ffi-read-u32 st (ST-KEY))) io)))
+            (when (and (fx= op (CANCEL)) (not (= r 0))) (adm-db-cancel (if (< r 0) (+ r 18446744073709551616) r)))
+            r)))))
+
+  ;; Slot operation with a status result.
+  (def- slot-status ((op i64) (h int) (io int)) -> i64 !ffi
+    (let ((r (slot-op op h io))) (if (fixnump r) r (IO-ERR))))
+
+  ;; Record a lost LSN range. The core calls this without the table lock, and the handle of a closed DB matches no
+  ;; slot. Nothing under the lock allocates: the leaf takes the scalars and does the lookup and the merge itself,
+  ;; because an address built here would be a bignum once Android tags the heap pointer, and a failed allocation
+  ;; there would drop the very range this call exists to keep.
+  (def- record-loss ((h int) (from int) (to int)) -> i64 !ffi
+    (let ((st (s-state))) (locked st (s-record-loss st (TAB-BYTES) h from to)))
+    0)
+
+  ;; Teardown scratch of the slot that h names among n slots of width bytes from base, or 0 when h names none of them.
+  ;; Only the leaf decides that, and it writes nothing to the scratch unless the whole handle matches, so a stale
+  ;; handle can point at another database's scratch without ever touching it.
+  (def- scratch-of ((st int) (h int) (base i64) (n i64) (width i64)) -> int !ffi
+    (let ((i (s-handle-slot h n))) (if (fx< i 0) 0 (ffi-ptr-add st (fx+ base (fx* width i))))))
+  (def- loss-cb () -> int !ffi (ffi-callback record-loss ((h c-ptr) (from u64) (to u64)) -> void))
+
+  ;; Publish the DB at F-DB under the frame's shell pin and remember this thread's owner id. Returns 0 or a failure status.
+  ;; The first store of a thread can fail, so make room for the id while the DB has no owner yet. A published DB belongs to
+  ;; the table, so the frame at once forgets the pin and the DB and keeps the handle.
+  (def- publish ((c int)) -> i64 !ffi
+    (let* ((key (ffi-read-u32 (s-state) (ST-KEY))) (pub (ffi-ptr-add c (F-DB)))
+           (h (if (and (= (c-key-get key) 0) (not (and (fx= (c-key-set key pub) 0) (fx= (c-key-set key 0) 0))))
+                0
+                (slot-op (DB-PUBLISH) (ptr-at c 0) pub)))
+           (rc (s-publish-post h c (F-BYTES))))
+      (when (fx= rc 0) (ffi-write-u64 c (F-HANDLE) h) (ffi-write-u64 pub 0 0))
+      (c-key-set key (ptr-at pub 8))
+      rc))
+
+  ;; ---- Call frames ----
+
+  ;; Java arrays of the three keys in AdmJniSealKeys order, then the group id and the least generation.
+  (struct SealArgs (db-id int) (at-rest int) (sync int) (group int) (min-gen int))
+
+  (def- key-array ((k SealArgs) (i i64)) -> int
+    (cond ((fx= i 0) (SealArgs-db-id k)) ((fx= i 1) (SealArgs-at-rest k)) (t (SealArgs-sync k))))
+
+  (def- copy-keys ((env int) (c int) (k SealArgs) (i i64) (n i64)) -> i64 !ffi
+    (cond
+      ((fx= i n) 0)
+      ((copy-bytes env (key-array k i) 32 (ffi-ptr-add c (fx+ (F-KEYS) (fx* 32 i)))) (copy-keys env c k (fx+ i 1) n))
+      (t (BAD-ARG))))
+
+  ;; Check all three lengths before the first copy.
+  (def- seal-keys ((env int) (c int) (k SealArgs)) -> i64 !ffi
+    (let ((lens (ffi-ptr-add c (F-LENS))))
+      (ffi-write-i64 lens 0 (array-len env (key-array k 0)))
+      (ffi-write-i64 lens 8 (array-len env (key-array k 1)))
+      (ffi-write-i64 lens 16 (array-len env (key-array k 2)))
+      (let ((n (s-seal-plan (ffi-ptr-add c (F-KEYS)) 160 lens (SealArgs-group k) (SealArgs-min-gen k))))
+        (if (fx< n 0) n (copy-keys env c k 0 n)))))
+
+  ;; Attach the response buffer unless the DB slot already has one, then copy the request.
+  (def- fill-buffers ((env int) (c int) (req int)) -> i64 !ffi
+    (let ((n (word-at c (F-SIZES))) (cap (word-at c (F-CAP))))
+      (when (and (not (fx= cap 0)) (= (ptr-at c (F-RESP)) 0))
+        (ffi-write-ptr c (F-RESP) (c-malloc cap)))
+      (cond
+        ((and (not (fx= cap 0)) (= (ptr-at c (F-RESP)) 0)) (CAPACITY))
+        ((fx= n 0) 0)
+        (t (let ((buf (c-malloc n)))
+             (ffi-write-ptr c (F-REQ) buf)
+             (cond ((= buf 0) (CAPACITY)) ((copy-bytes env req n buf) 0) (t (BAD-ARG))))))))
+
+  ;; Run a call plan up to the core call, unless rc already failed: name, sizes, keys, pin, buffers. Stop at the first
+  ;; failed step. Even a partial copy needs wipe-inputs and end-call.
+  (def- begin-call ((env int) (c int) (rc i64) (plan i64) (h int) (name int) (req int) (keys (? SealArgs))) -> i64 !ffi
+    (cond
+      ((not (fx= rc 0)) rc)
+      ((and (not (fx= (fxand plan (PLAN-NAME)) 0)) (not (copy-str env name (ffi-ptr-add c (F-NAME)) 128 (STR-NAME))))
+       (BAD-ARG))
+      (t (let ((op (s-pin-plan (if (= req 0) 0 (array-len env req)) plan (ffi-ptr-add c (F-SIZES)))))
+           (if (fx< op 0)
+             op
+             (let ((ks (cond ((fx= (fxand plan (PLAN-SEAL)) 0) 0)
+                             ((null keys) (BAD-ARG))
+                             (t (seal-keys env c keys)))))
+               (if (not (fx= ks 0))
+                 ks
+                 (let ((ps (slot-status op h c)))
+                   (if (fx= ps 0) (fill-buffers env c req) ps)))))))))
+
+  ;; Wipe the request and the keys that plan names, after the last core use. The config next to the keys is no secret.
+  (def- wipe-inputs ((c int) (plan i64)) -> i64 !ffi
+    (s-wipe-inputs plan (ptr-at c (F-REQ)) (word-at c (F-SIZES)) (ffi-ptr-add c (F-KEYS)) 96))
+
+  ;; Release the request and the pin. A DB pin returns its response buffer to the slot; a shell pin owns it. A second run
+  ;; finds nothing to release.
+  (def- end-call ((c int)) -> i64 !ffi
+    (c-free (ptr-at c (F-REQ)))
+    (ffi-write-u64 c (F-REQ) 0)
+    (when (not (= (ptr-at c (F-IS-SHELL)) 0)) (c-free (ptr-at c (F-RESP))) (ffi-write-u64 c (F-RESP) 0))
+    (when (not (= (ptr-at c (F-PTR)) 0)) (slot-op (UNPIN) 0 c))
+    0)
+
+  ;; Close an open DB that has no handle yet, if there is one.
+  (def- drop-db ((c int)) -> i64 !ffi
+    (let ((db (ptr-at c (F-DB))))
+      (ffi-write-u64 c (F-DB) 0)
+      (if (= db 0) 0 (adm-db-close db))))
+
+  ;; Free the closing slot of h and write its { lost, from, to } to out, both under the table lock. Holding the lock
+  ;; across that one bounded array write is what makes per-slot scratch safe: close end frees the slot, so another
+  ;; thread could publish a database there and close it before this one got scheduled again, and its close would
+  ;; overwrite the loss that Java is about to read. The length read comes first, outside the lock, since a Java
+  ;; array can't change length.
+  (def- close-end ((env int) (st int) (h int) (out int) (io int)) -> i64 !ffi
+    (let ((n (array-len env out)))
+      (locked st
+        (when (and (>= (s-slot st (TAB-BYTES) (DB-CLOSE-END) h 0 io) 0) (fx>= n 3)) (write-region env out -3 io))))
+    0)
+
+  ;; Close this thread's DB and report { lost, from, to }. The handle outlives the final flush, whose loss it must
+  ;; record, and the slot stays taken until close end, so io can't pass to another database while the core closes
+  ;; this one. io has three words.
+  (def- close-in ((env int) (h int) (out int) (io int)) -> i64 !ffi
+    (let ((rc (slot-status (DB-CLOSE) h io)))
+      (if (not (fx= rc 0))
+        rc
+        (let* ((resp (ptr-at io 8)) (crc (adm-db-close (ptr-at io 0))) (st (s-state)))
+          (c-free resp)
+          (when (not (= st 0)) (close-end env st h out io))
+          crc))))
+
+  ;; Cleanup of every frame. A call that is not done ended with an Alien error, or Java cannot take its result. Wipe all
+  ;; inputs and the response while the pin still protects its buffer, close a DB that Java will not get, unpin, and write
+  ;; { rc, 0, 0 } to out. An rc of 0 stands for CAPACITY: the error came before the plan.
+  (def- abandon ((env int) (c int) (out int) (rc i64)) -> i64 !ffi
+    (when (fx= (word-at c (F-DONE)) 0)
+      (when (not (= (ptr-at c (F-PTR)) 0))
+        (let ((resp (ptr-at c (F-RESP)))) (s-wipe-aligned resp (word-at c (F-CAP)) resp)))
+      (wipe-inputs c 272)
+      (drop-db c)
+      (when (not (= (ptr-at c (F-HANDLE)) 0)) (close-in 0 (ptr-at c (F-HANDLE)) 0 (ffi-ptr-add c (F-IO))))
+      (end-call c)
+      (status! c (if (fx= rc 0) (CAPACITY) rc))
+      (ffi-write-u64 (status-at c 1) 0 0)
+      (if (fx>= (array-len env out) 3) (write-region env out 3 (status-at c 0)) (write-status env out (status-at c 0))))
+    0)
+
+  ;; ---- Databases ----
+
+  ;; Close in the scratch of h's own DB slot. Before the first shell, or for a handle that names no slot, every
+  ;; handle is as stale as the leaf would call it.
+  (def- close-db ((env int) (h int) (out int)) -> i64 !ffi
+    (let* ((st (s-state)) (io (if (= st 0) 0 (scratch-of st h (ST-DB-SCRATCH) 64 24))))
+      (if (= io 0) (BAD-ARG) (close-in env h out io))))
+
+  (def- open-core ((c int) (sealed-p bool)) -> i64 !ffi
+    (let* ((sh (ptr-at c (F-PTR))) (name (ffi-ptr-add c (F-NAME))) (opts (ffi-ptr-add c (F-OPTS)))
+           (db (ffi-ptr-add c (F-DB)))
+           (rc (if sealed-p
+                 (adm-db-open-sealed sh name (ffi-read-i32 opts 8) (ffi-ptr-add c (F-CFG)) db (status-at c 1) (status-at c 2))
+                 (adm-db-open sh name opts db (status-at c 1) (status-at c 2)))))
+      (if (and (fx= rc 0) (= (ptr-at db 0) 0)) (IO-ERR) rc)))
+
+  ;; Publish an open DB and install its loss callback, which the poll and the close report read. Without a slot,
+  ;; close it while the pin still blocks a shell destroy.
+  (def- publish-db ((c int)) -> i64 !ffi
+    (let* ((db (ptr-at c (F-DB))) (rc (publish c)))
+      (if (fx= rc 0) (adm-db-set-loss-cb db (loss-cb) (ptr-at c (F-HANDLE))) (drop-db c))
+      rc))
+
+  ;; Open under a shell pin, which a publication consumes. After a failed flags write, the cleanup closes the published DB.
+  (def- open-db ((env int) (h int) (name int) (rw bool) (mode i64) (mmap i64) (verify i64) (fmt i64)
+                 (defs int) (keys (? SealArgs)) (out int)) -> int !ffi
+    (with-mem c (F-BYTES) (no-memory env out) (abandon env c out 0)
+      (let* ((io (ffi-ptr-add c (F-IO))) (opts (ffi-ptr-add c (F-OPTS)))
+             (pre (s-open-pre opts 40 mode (array-len env out) (if rw 1 0) mmap verify fmt io))
+             (plan (plan-word c 1))
+             (rc0 (begin-call env c pre plan h name defs keys)))
+        (ffi-write-ptr opts 16 (ptr-at c (F-REQ)))
+        (ffi-write-ptr opts 24 (ptr-at c (F-SIZES)))
+        (let ((rc (if (fx= rc0 0) (open-core c (not (fx= (fxand plan (PLAN-SEAL)) 0))) rc0)))
+          (wipe-inputs c plan)
+          (status! c (if (fx= rc 0) (publish-db c) rc))
+          (end-call c)
+          (if (write-region env out (plan-word c 0) (status-at c 0))
+            (let ((db (ptr-at c (F-HANDLE)))) (ffi-write-i64 c (F-DONE) 1) db)
+            0)))))
+
+  ;; ---- Byte operations ----
+
+  (def- EXEC () -> i64 0)
+  (def- WRITE () -> i64 1)
+  (def- CHECKPOINT () -> i64 2)
+  (def- SYNC-DURABLE () -> i64 3)
+  (def- SYNC-SEAL () -> i64 4)
+  (def- SYNC-OPEN () -> i64 5)
+  (def- SYNC-PASS () -> i64 6)
+  (def- SYNC-STEP () -> i64 7)
+  (def- CREATE () -> i64 8)
+  (def- CREATE-SEALED () -> i64 9)
+
+  (def- bytes-core ((kind i64) (c int) (arg i64) (x int) (y int)) -> i64 !ffi
+    (let ((p (ptr-at c (F-PTR))) (name (ffi-ptr-add c (F-NAME))) (req (ptr-at c (F-REQ))) (n (word-at c (F-SIZES)))
+          (resp (ptr-at c (F-RESP))) (cap (word-at c (F-CAP))) (len (ffi-ptr-add c (F-RESP-LEN))))
+      (cond
+        ((fx= kind (EXEC)) (adm-db-exec p req n resp cap len))
+        ((fx= kind (WRITE)) (adm-db-write p req n arg resp cap len))
+        ((fx= kind (CHECKPOINT)) (adm-db-checkpoint p resp cap len))
+        ((fx= kind (SYNC-DURABLE)) (adm-db-sync-durable p req n resp cap len))
+        ((fx= kind (SYNC-SEAL)) (adm-db-sync-seal p arg req n resp cap len))
+        ((fx= kind (SYNC-OPEN)) (adm-db-sync-open p arg req n resp cap len))
+        ((fx= kind (SYNC-PASS)) (adm-db-sync-pass p name x y resp cap len (status-at c 1) (status-at c 2)))
+        ((fx= kind (SYNC-STEP)) (adm-db-sync-step p arg name req n x y resp cap len (status-at c 1) (status-at c 2)))
+        ((fx= kind (CREATE)) (adm-db-create p name arg x req n resp cap len))
+        ((fx= kind (CREATE-SEALED)) (adm-db-create-sealed p name arg x (ffi-ptr-add c (F-CFG)) req n resp cap len))
+        (t (BAD-ARG)))))
+
+  ;; DB operations and creates under a shell pin share one frame and one byte result plan. Its second word is the status
+  ;; of a lost response: a write that may have committed must not look like a plain error.
+  (def- bytes-op ((env int) (h int) (kind i64) (arg i64) (name int) (req int) (x int) (y int) (keys (? SealArgs))
+                  (out int)) -> int !ffi
+    (with-mem c (F-BYTES) (no-memory env out) (abandon env c out (plan-word c 1))
+      (let* ((io (ffi-ptr-add c (F-IO)))
+             (pre (s-bytes-pre kind (array-len env out) arg x y io))
+             (plan (plan-word c 0))
+             (rc0 (begin-call env c pre plan h name req keys))
+             (ran (fx= rc0 0))
+             (rc (if ran (bytes-core kind c (plan-word c 4) x y) rc0)))
+        (wipe-inputs c plan)
+        ;; This replaces the plan with the length of the response wipe.
+        (let* ((resp (ptr-at c (F-RESP))) (n (ptr-at c (F-RESP-LEN)))
+               (st (s-bytes-post rc (if ran 1 0) n resp io))
+               (res (if (fx= st 0) (new-bytes env resp (word-at c (F-RESP-LEN))) 0)))
+          (status! c (if (and (fx= st 0) (= res 0)) (plan-word c 1) st))
+          (s-wipe-aligned resp (plan-word c 0) resp)
+          (end-call c)
+          (let ((ok (write-region env out (plan-word c 3) (status-at c 0))))
+            (ffi-write-i64 c (F-DONE) 1)
+            (cond (ok res) (t (when (not (= res 0)) (drop-ref env res)) 0)))))))
+
+  ;; A DB operation without a name, step arguments or keys.
+  (def- db-bytes ((env int) (h int) (kind i64) (arg i64) (req int) (out int)) -> int !ffi
+    (bytes-op env h kind arg 0 req 0 0 nil out))
+
+  ;; ---- Scalar operations ----
+
+  ;; The scalar kinds of the leaf table. No method has kind 7, so its table entry stays unused.
+  (def- DESTROY-DB () -> i64 0)
+  (def- PROFILE () -> i64 1)
+  (def- DUR-CLASS () -> i64 2)
+  (def- FREE-SPACE () -> i64 3)
+  (def- SET-MMAP () -> i64 4)
+  (def- MMAP () -> i64 5)
+  (def- FLUSH () -> i64 6)
+  (def- MANIFEST-GEN () -> i64 8)
+  (def- MAPPED () -> i64 9)
+  (def- SEG-FMT () -> i64 10)
+
+  ;; Only the durability class writes an int. Long results go to v.
+  (def- scalar-core ((kind i64) (c int) (arg i64) (v int)) -> i64 !ffi
+    (let ((p (ptr-at c (F-PTR))))
+      (cond
+        ((fx= kind (DESTROY-DB)) (adm-db-destroy p (ffi-ptr-add c (F-NAME))))
+        ((fx= kind (PROFILE)) (adm-db-profile p))
+        ((fx= kind (DUR-CLASS)) (adm-shell-class p (status-at c 0)))
+        ((fx= kind (FREE-SPACE)) (adm-shell-free-space p v))
+        ((fx= kind (SET-MMAP)) (adm-shell-set-mmap p (not (fx= arg 0))))
+        ((fx= kind (MMAP)) (if (adm-shell-mmap? p) 1 0))
+        ((fx= kind (FLUSH)) (adm-db-flush p v))
+        ((fx= kind (MANIFEST-GEN)) (adm-db-manifest-gen p v))
+        ((fx= kind (MAPPED)) (adm-db-mapped p))
+        ((fx= kind (SEG-FMT)) (adm-db-set-seg-format p arg))
+        (t (BAD-ARG)))))
+
+  ;; The scalar plan supplies the output width, the pin and the core argument, then maps the result. obj is the Java
+  ;; output array, or the name to destroy, which is a string and never an array.
+  (def- scalar ((env int) (kind i64) (h int) (obj int) (arg i64)) -> i64 !ffi
+    (with-mem c (F-BYTES) (CAPACITY) (abandon env c 0 0)
+      (let* ((io (ffi-ptr-add c (F-IO))) (v (ffi-ptr-add c (F-VAL))) (out (if (fx= kind (DESTROY-DB)) 0 obj))
+             (pre (s-call-pre kind (if (= env 0) 0 1) (array-len env out) arg io))
+             (rc (begin-call env c pre (plan-word c 1) h obj 0 nil))
+             (raw (if (fx= rc 0) (scalar-core kind c (plan-word c 2) v) rc)))
+        (end-call c)
+        (ffi-write-i64 c (F-DONE) 1)
+        (let ((n (s-call-post kind raw (ffi-read-i64 v 0) io)))
+          (if (or (fx= n 0) (write-region env out n (if (fx> n 0) (status-at c 0) io)))
+            (plan-word c 1)
+            (plan-word c 2))))))
+
+  ;; ---- Shells and values ----
+
+  ;; Uninstall and destroy a shell. The slot refuses while pins or open DBs remain. io has one word, and this reads
+  ;; the shell out of it before dropping the table lock: uninstalling frees the slot, so a shell installed and
+  ;; destroyed there a moment later would otherwise be the one destroyed twice while this one leaked.
+  (def- destroy-in ((h int) (io int)) -> i64 !ffi
+    (let ((st (s-state)))
+      (if (= st 0)
+        (slot-status (SH-DESTROY) h io)
+        (let ((p (locked st (let ((rc (s-slot st (TAB-BYTES) (SH-DESTROY) h 0 io))) (if (fx= rc 0) (ptr-at io 0) rc)))))
+          (cond ((> p 0) (adm-shell-destroy p)) ((fixnump p) p) (t (IO-ERR)))))))
+
+  ;; Destroy in the scratch of h's own shell slot, for the same reason close-db does.
+  (def- destroy-shell ((h int)) -> i64 !ffi
+    (let* ((st (s-state)) (io (if (= st 0) 0 (scratch-of st h (ST-SHELL-SCRATCH) 16 8))))
+      (if (= io 0) (BAD-ARG) (destroy-in h io))))
+
+  ;; Armv8.0 may lack the CRC32C instructions. The auxiliary vector tells: AT_PLATFORM starts with an a, and AT_HWCAP has
+  ;; bit 7. The checksums stay correct without this, only slower.
+  (def- detect-cpu () -> i64 !ffi
+    (let ((name (c-auxval 15)))
+      (when (and (not (= name 0)) (fx= (ffi-read-u8 name 0) 97)) (s-cpu (u64-and (c-auxval 16) 128)))
+      0))
+
+  ;; m holds two path buffers of 4096 bytes, AdmConfig, the core shell at 8224, the handle at 8232, the status at 8240, and
+  ;; 1 at 8244 once Java has the handle.
+  (def- create-core ((m int) (budget int) (slots i64)) -> i64 !ffi
+    (let ((cfg (ffi-ptr-add m 8192)) (sh (ffi-ptr-add m 8224)))
+      (ffi-write-ptr cfg 0 m)
+      (ffi-write-ptr cfg 8 (ffi-ptr-add m 4096))
+      (ffi-write-u64 cfg 16 budget)
+      (ffi-write-i32 cfg 24 slots)
+      (let ((rc (adm-shell-create cfg sh)))
+        (if (fx= rc 0) (slot-status (SH-INSTALL) (ptr-at sh 0) (ffi-ptr-add m 8232)) (progn (ffi-write-u64 sh 0 0) rc)))))
+
+  ;; Cleanup of every shell create. Unless Java has the handle, free the slot and the core shell and report the status. An
+  ;; Alien error left none: it counts as CAPACITY.
+  (def- undo-shell ((env int) (m int) (out int)) -> i64 !ffi
+    (when (fx= (ffi-read-i32 m 8244) 0)
+      (let ((h (ptr-at m 8232)) (sh (ptr-at m 8224)) (st (ffi-ptr-add m 8240)))
+        (cond ((not (= h 0)) (destroy-in h m)) ((not (= sh 0)) (adm-shell-destroy sh)) (t 0))
+        (when (fx= (ffi-read-i32 st 0) 0) (ffi-write-i32 st 0 (CAPACITY)))
+        (write-status env out st)))
+    0)
+
+  (def create-shell ((env int) (cls int) (root int) (dir int) (budget int) (slots i64) (out int)) -> int !ffi
+    (with-mem m 8248 (no-memory env out) (undo-shell env m out)
+      (let ((rc (cond
+                  ((not (fx= (s-check 5 budget slots 0) 0)) (BAD-ARG))
+                  ((not (copy-str env root m 4096 (STR-NAME))) (BAD-ARG))
+                  ((not (copy-str env dir (ffi-ptr-add m 4096) 4096 (STR-NAME))) (BAD-ARG))
+                  ((and (= (s-state) 0) (not (make-state))) (CAPACITY))
+                  (t (detect-cpu) (create-core m budget slots)))))
+        (ffi-write-i32 m 8240 rc)
+        (if (and (fx= rc 0) (write-status env out (ffi-ptr-add m 8240)))
+          (let ((h (ptr-at m 8232))) (ffi-write-i32 m 8244 1) h)
+          0))))
+
+  ;; The bytes may seed caller key material.
+  (def- random-bytes ((env int) (cls int) (n i64)) -> int !ffi
+    (if (or (= env 0) (not (fx= (s-check 11 n 4096 0) 0)))
+      0
+      (with-mem buf 4096 0 (s-wipe buf 4096)
+        (if (fx= (adm-shell-random buf n) 0) (new-bytes env buf n) 0))))
+
+  (def- poll-loss ((env int) (cls int) (h int) (out int)) -> i64 !ffi
+    (if (fx< (array-len env out) 2)
+      (BAD-ARG)
+      (with-mem io 24 (CAPACITY) nil
+        (let ((lost (slot-status (LOSS-POLL) h io)))
+          (if (and (fx> lost 0) (not (write-region env out -2 (ffi-ptr-add io 8)))) (IO-ERR) lost)))))
+
+  ;; The leaf's verdict on an identifier is final.
+  (def- bridge-id? ((env int) (s int) (mode i64)) -> bool !ffi
+    (with-mem buf 65 nil nil (copy-str env s buf 65 mode)))
+
+  ;; ---- Java entry points: every result handler, with the constants of each method ----
+
+  (def- shell-destroy-j ((env int) (cls int) (h int)) -> i64 !ffi (destroy-shell h))
+  (def- cancel-j ((env int) (cls int) (h int)) -> i64 !ffi (slot-op (CANCEL) h 0) 0)
+  (def- close-loss-j ((env int) (cls int) (h int) (out int)) -> i64 !ffi (close-db env h out))
+  (def- store-id-j ((env int) (cls int) (s int)) -> i64 !ffi (if (bridge-id? env s (STR-STORE-ID)) 0 (BAD-ARG)))
+  (def- hint-j ((env int) (cls int) (s int) (tag int) (gen int)) -> i64 !ffi
+    (if (and (>= gen 0) (bridge-id? env s (STR-STORE-ID)) (bridge-id? env tag (STR-TAG))) 0 (BAD-ARG)))
+
+  (def- destroy-db-j ((env int) (cls int) (h int) (name int)) -> i64 !ffi (scalar env (DESTROY-DB) h name 0))
+  (def- profile-j ((env int) (cls int) (h int)) -> i64 !ffi (scalar env (PROFILE) h 0 0))
+  (def- dur-class-j ((env int) (cls int) (h int) (out int)) -> i64 !ffi (scalar env (DUR-CLASS) h out 0))
+  (def- free-space-j ((env int) (cls int) (h int) (out int)) -> i64 !ffi (scalar env (FREE-SPACE) h out 0))
+  (def- set-mmap-j ((env int) (cls int) (h int) (on bool)) -> i64 !ffi (scalar env (SET-MMAP) h 0 (if on 1 0)))
+  (def- mmap-j ((env int) (cls int) (h int)) -> bool !ffi (fx= (scalar env (MMAP) h 0 0) 1))
+  (def- flush-j ((env int) (cls int) (h int) (out int)) -> i64 !ffi (scalar env (FLUSH) h out 0))
+  (def- manifest-gen-j ((env int) (cls int) (h int) (out int)) -> i64 !ffi (scalar env (MANIFEST-GEN) h out 0))
+  (def- mapped-j ((env int) (cls int) (h int)) -> i64 !ffi (scalar env (MAPPED) h 0 0))
+  (def- seg-fmt-j ((env int) (cls int) (h int) (fmt i64)) -> i64 !ffi (scalar env (SEG-FMT) h 0 fmt))
+
+  (def- exec-j ((env int) (cls int) (h int) (req int) (out int)) -> int !ffi (db-bytes env h (EXEC) 0 req out))
+  (def- write-j ((env int) (cls int) (h int) (req int) (flush bool) (out int)) -> int !ffi
+    (db-bytes env h (WRITE) (if flush 1 0) req out))
+  (def- checkpoint-j ((env int) (cls int) (h int) (out int)) -> int !ffi (db-bytes env h (CHECKPOINT) 0 0 out))
+  (def- sync-durable-j ((env int) (cls int) (h int) (req int) (out int)) -> int !ffi
+    (db-bytes env h (SYNC-DURABLE) 0 req out))
+  (def- sync-seal-j ((env int) (cls int) (h int) (dir i64) (req int) (out int)) -> int !ffi
+    (db-bytes env h (SYNC-SEAL) dir req out))
+  (def- sync-open-j ((env int) (cls int) (h int) (dir i64) (req int) (out int)) -> int !ffi
+    (db-bytes env h (SYNC-OPEN) dir req out))
+  (def- sync-pass-j ((env int) (cls int) (h int) (peer int) (pass int) (rts int) (out int)) -> int !ffi
+    (bytes-op env h (SYNC-PASS) 0 peer 0 pass rts nil out))
+  (def- sync-step-j ((env int) (cls int) (h int) (role i64) (peer int) (req int) (ms int) (rows int) (out int)) -> int !ffi
+    (bytes-op env h (SYNC-STEP) role peer req ms rows nil out))
+  (def- create-j ((env int) (cls int) (h int) (name int) (dur i64) (heap int) (req int) (out int)) -> int !ffi
+    (bytes-op env h (CREATE) dur name req heap 0 nil out))
+  (def- create-sealed-j ((env int) (cls int) (h int) (name int) (dur i64) (heap int) (db-id int) (at-rest int) (group int)
+                         (sync int) (req int) (out int)) -> int !ffi
+    (bytes-op env h (CREATE-SEALED) dur name req heap 0 (make-SealArgs db-id at-rest sync group 0) out))
+
+  ;; Open modes: 1 plain, 2 with options, 3 sealed.
+  (def- open-j ((env int) (cls int) (h int) (name int) (rw bool) (out int)) -> int !ffi
+    (open-db env h name rw 1 0 0 0 0 nil out))
+  (def- open-opts2-j ((env int) (cls int) (h int) (name int) (rw bool) (mmap i64) (verify i64) (fmt i64) (defs int)
+                      (out int)) -> int !ffi
+    (open-db env h name rw 2 mmap verify fmt defs nil out))
+  (def- open-sealed-j ((env int) (cls int) (h int) (name int) (rw bool) (db-id int) (at-rest int) (group int) (sync int)
+                       (min-gen int) (out int)) -> int !ffi
+    (open-db env h name rw 3 0 0 0 0 (make-SealArgs db-id at-rest sync group min-gen) out))
+
+  ;; ---- Exports, one for each native method of AlienDBNative in AlienDB.kt ----
+
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeShellCreate" create-shell
+            ((env c-ptr) (cls c-ptr) (root c-ptr) (dir c-ptr) (budget i64) (slots i32) (out c-ptr)) -> u64 :on-error 0)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeShellDestroy" shell-destroy-j
+            ((env c-ptr) (cls c-ptr) (h u64)) -> i32 :on-error -16)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeRequestCheckpointCancel" cancel-j
+            ((env c-ptr) (cls c-ptr) (h u64)) -> void)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbDestroy" destroy-db-j
+            ((env c-ptr) (cls c-ptr) (h u64) (name c-ptr)) -> i32 :on-error -16)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeProfileLevel" profile-j
+            ((env c-ptr) (cls c-ptr) (h u64)) -> i32 :on-error -16)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDetectDurabilityClass" dur-class-j
+            ((env c-ptr) (cls c-ptr) (h u64) (out c-ptr)) -> i32 :on-error -16)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeFreeSpaceBytes" free-space-j
+            ((env c-ptr) (cls c-ptr) (h u64) (out c-ptr)) -> i32 :on-error -16)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeSetMmapEnabled" set-mmap-j
+            ((env c-ptr) (cls c-ptr) (h u64) (on bool)) -> i32 :on-error -16)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeMmapEnabled" mmap-j
+            ((env c-ptr) (cls c-ptr) (h u64)) -> bool :on-error nil)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbFlush" flush-j
+            ((env c-ptr) (cls c-ptr) (h u64) (out c-ptr)) -> i32 :on-error -16)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbManifestGeneration" manifest-gen-j
+            ((env c-ptr) (cls c-ptr) (h u64) (out c-ptr)) -> i32 :on-error -16)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeMappedSegmentCount" mapped-j
+            ((env c-ptr) (cls c-ptr) (h u64)) -> i32 :on-error -1)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeSetSegFormat" seg-fmt-j
+            ((env c-ptr) (cls c-ptr) (h u64) (fmt i32)) -> i32 :on-error -16)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbExecRaw" exec-j
+            ((env c-ptr) (cls c-ptr) (h u64) (req c-ptr) (out c-ptr)) -> c-ptr :on-error 0)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbWriteRaw" write-j
+            ((env c-ptr) (cls c-ptr) (h u64) (req c-ptr) (flush bool) (out c-ptr)) -> c-ptr :on-error 0)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbMaintainCheckpoint" checkpoint-j
+            ((env c-ptr) (cls c-ptr) (h u64) (out c-ptr)) -> c-ptr :on-error 0)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncStepDurable" sync-durable-j
+            ((env c-ptr) (cls c-ptr) (h u64) (req c-ptr) (out c-ptr)) -> c-ptr :on-error 0)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncSeal" sync-seal-j
+            ((env c-ptr) (cls c-ptr) (h u64) (dir i32) (req c-ptr) (out c-ptr)) -> c-ptr :on-error 0)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncOpen" sync-open-j
+            ((env c-ptr) (cls c-ptr) (h u64) (dir i32) (req c-ptr) (out c-ptr)) -> c-ptr :on-error 0)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeRandomBytes" random-bytes
+            ((env c-ptr) (cls c-ptr) (n i32)) -> c-ptr :on-error 0)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativePollDurabilityLoss" poll-loss
+            ((env c-ptr) (cls c-ptr) (h u64) (out c-ptr)) -> i32 :on-error -16)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbCloseWithLoss" close-loss-j
+            ((env c-ptr) (cls c-ptr) (h u64) (out c-ptr)) -> i32 :on-error -16)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeValidateBridgeStoreId" store-id-j
+            ((env c-ptr) (cls c-ptr) (s c-ptr)) -> i32 :on-error -1)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeEmitLiveHint" hint-j
+            ((env c-ptr) (cls c-ptr) (s c-ptr) (tag c-ptr) (gen i64)) -> i32 :on-error -1)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbCreate" create-j
+            ((env c-ptr) (cls c-ptr) (h u64) (name c-ptr) (dur i32) (heap i64) (req c-ptr) (out c-ptr)) -> c-ptr :on-error 0)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbCreateSealed" create-sealed-j
+            ((env c-ptr) (cls c-ptr) (h u64) (name c-ptr) (dur i32) (heap i64) (db-id c-ptr) (at-rest c-ptr) (group i64)
+             (sync c-ptr) (req c-ptr) (out c-ptr)) -> c-ptr :on-error 0)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncPassSealed" sync-pass-j
+            ((env c-ptr) (cls c-ptr) (h u64) (peer c-ptr) (pass i64) (rts i64) (out c-ptr)) -> c-ptr :on-error 0)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbSyncStepSealed" sync-step-j
+            ((env c-ptr) (cls c-ptr) (h u64) (role i32) (peer c-ptr) (req c-ptr) (ms i64) (rows i64) (out c-ptr))
+            -> c-ptr :on-error 0)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbOpen" open-j
+            ((env c-ptr) (cls c-ptr) (h u64) (name c-ptr) (rw bool) (out c-ptr)) -> u64 :on-error 0)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeDbOpenSealed" open-sealed-j
+            ((env c-ptr) (cls c-ptr) (h u64) (name c-ptr) (rw bool) (db-id c-ptr) (at-rest c-ptr) (group i64) (sync c-ptr)
+             (min-gen i64) (out c-ptr)) -> u64 :on-error 0)
+  (export-c "Java_com_alien_dbmobile_AlienDBNative_nativeOpenWithOpts2" open-opts2-j
+            ((env c-ptr) (cls c-ptr) (h u64) (name c-ptr) (rw bool) (mmap i32) (verify i32) (fmt i32) (defs c-ptr) (out c-ptr))
+            -> u64 :on-error 0))

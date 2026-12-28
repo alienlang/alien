@@ -1,10 +1,12 @@
 ;;; tests/db_mobile/host/packaged_consumer_jni_abi.aln -- ABI pins shared by the packaged JNI driver and its checks.
 ;;;
-;;; packaged_consumer_jni_host.aln builds its function table and mock results from these slot names and status codes.
-;;; packaged_consumer_jni_check.aln compares them with the shipped C headers.
+;;; packaged_consumer_jni_host.aln builds its function table and mock results from these slot numbers and status codes.
+;;; packaged_consumer_jni_check.aln compares them with the bridge and the shipped C headers, and jni_leaf_s_suite.aln
+;;; compares the bridge's own constants with the JDK's jni.h.
 (module host.packaged_consumer_jni_abi
-  (export slot-names slot-off jni-prefix jni-owner c-only hooks st-ok st-bad-arg st-locked st-corrupt st-capacity
-          st-unknown st-lost st-io st-bad-profile st-auth st-busy class-power mode-full exit-line)
+  (export jni-slots slot-names slot-index slot-off jni-prefix jni-owner hooks st-ok st-bad-arg st-bad-record st-locked
+          st-corrupt st-capacity st-unknown st-lost st-io st-bad-profile st-auth st-busy class-power mode-full
+          exit-line)
 
   ;; Symbol prefix of the native methods that AlienDBNative declares.
   (def jni-prefix () -> str "Java_com_alien_dbmobile_AlienDBNative_")
@@ -12,36 +14,44 @@
   ;; The Kotlin object that declares them.
   (def jni-owner () -> str "AlienDBNative")
 
-  ;; Exported methods that AlienDBNative leaves out, because AlienDB.kt calls nativeOpenWithOpts2, nativePollDurabilityLoss
-  ;; and nativeDbCloseWithLoss instead. The driver still calls them. The check fails for any other gap and for a stale row.
-  (def c-only () -> (list str) (list "nativeOpenWithOpts" "nativeSetDurabilityLostCallback" "nativeDbClose"))
-
-  ;; Calls of adm_jni.c that the test build renames, as (export of the mock host . C name). The compile flags and the
-  ;; signature check both use this table.
+  ;; Calls of adm_jni.aln that the test build renames, as (export of the mock host . symbol the bridge names). The smoke
+  ;; test rewrites those extern-c symbols in its copy of the bridge, so the hooks see that one object and never the
+  ;; runtime's own heap or thread calls. The signature check uses the same table.
   (def hooks () -> (list (pair str str))
-    (list (cons "jm_malloc" "malloc") (cons "jm_free" "free") (cons "jm_slot_op" "adm_jni_s_slot_op")
+    (list (cons "jm_malloc" "malloc") (cons "jm_calloc" "calloc") (cons "jm_free" "free")
+          (cons "jm_getauxval" "getauxval") (cons "jm_mutex_init" "pthread_mutex_init")
+          (cons "jm_mutex_destroy" "pthread_mutex_destroy") (cons "jm_mutex_lock" "pthread_mutex_lock")
+          (cons "jm_mutex_unlock" "pthread_mutex_unlock") (cons "jm_key_create" "pthread_key_create")
+          (cons "jm_key_delete" "pthread_key_delete") (cons "jm_setspecific" "pthread_setspecific")
+          (cons "jm_state_publish" "adm_jni_s_state_publish") (cons "jm_slot_op" "adm_jni_s_slot_op")
           (cons "jm_wipe" "adm_jni_s_wipe") (cons "jm_wipe_inputs" "adm_jni_s_wipe_inputs")))
 
-  ;; Function table of the off-NDK shim in ext/touch/android/am_jni_leaf_s.h, in order. Unused slots stay NULL.
-  (def slot-names () -> (list str)
-    (list "FindClass" "ThrowNew" "ExceptionCheck" "NewGlobalRef" "DeleteGlobalRef" "DeleteLocalRef" "IsInstanceOf"
-          "IsSameObject" "GetStringLength" "GetStringUTFLength" "GetStringUTFRegion" "GetStringRegion" "GetArrayLength"
-          "GetPrimitiveArrayCritical" "ReleasePrimitiveArrayCritical" "GetByteArrayRegion" "NewByteArray"
-          "SetByteArrayRegion" "SetIntArrayRegion" "SetLongArrayRegion" "GetLongArrayRegion" "NewLongArray"
-          "GetLongArrayElements" "ReleaseLongArrayElements"))
+  ;; Every JNI function the bridge may call, with its slot in JNINativeInterface_. The mock table keeps the rest NULL,
+  ;; so a bridge that reaches for another slot calls nothing and dies instead of quietly finding a neighbour.
+  (def jni-slots () -> (list (pair str i64))
+    (list (cons "DeleteLocalRef" 23) (cons "GetStringLength" 164) (cons "GetStringUTFLength" 168)
+          (cons "GetArrayLength" 171) (cons "NewByteArray" 176) (cons "GetByteArrayRegion" 200)
+          (cons "SetByteArrayRegion" 208) (cons "SetIntArrayRegion" 211) (cons "SetLongArrayRegion" 212)
+          (cons "GetStringUTFRegion" 221) (cons "ExceptionCheck" 228)))
 
-  ;; Byte offset of the named function in names, which start at offset at-b.
-  (def- off-in ((names (list str)) (name str) (at-b i64)) -> i64
-    (cond ((null names) (error (cat "jni shim: no slot for " name)))
-          ((equal (car names) name) at-b)
-          (t (off-in (cdr names) name (fx+ at-b 8)))))
+  ;; Names of those functions, in slot order.
+  (def- names-in ((xs (list (pair str i64)))) -> (list str)
+    (if (null xs) nil (cons (car (car xs)) (names-in (cdr xs)))))
+  (def slot-names () -> (list str) (names-in (jni-slots)))
+
+  ;; Slot of the named function in xs, or -1 when the bridge may not call it.
+  (def- index-in ((xs (list (pair str i64))) (name str)) -> i64
+    (cond ((null xs) -1) ((equal (car (car xs)) name) (cdr (car xs))) (t (index-in (cdr xs) name))))
+  (def slot-index ((name str)) -> i64 (index-in (jni-slots) name))
 
   ;; Byte offset of one JNI function in the table.
-  (def slot-off ((name str)) -> i64 (off-in (slot-names) name 0))
+  (def slot-off ((name str)) -> i64
+    (let ((i (slot-index name))) (if (fx< i 0) (error (cat "jni table: no slot for " name)) (fx* i 8))))
 
   ;; Status codes that the mock core returns and the driver expects.
   (def st-ok () -> i64 0)
   (def st-bad-arg () -> i64 -1)
+  (def st-bad-record () -> i64 -2)
   (def st-locked () -> i64 -5)
   (def st-corrupt () -> i64 -6)
   (def st-capacity () -> i64 -11)

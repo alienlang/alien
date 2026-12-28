@@ -74,7 +74,7 @@
 (def- sharded-suites () -> (list Sharded)
   (list (make-Sharded "engine_shards" "c_core_test" "c_core_test_" 8 31)
         (make-Sharded "engine_shards" "seal_sdk_e2e_test" "seal_sdk_e2e_test_" 6 13)
-        (make-Sharded "jni_leaf" "jni_leaf_s_test" "jni_leaf_s_" 8 233)))
+        (make-Sharded "jni_leaf" "jni_leaf_s_test" "jni_leaf_s_" 8 235)))
 
 ;; The sharded suites of one folder.
 (def- folder-shards ((xs (list Sharded)) (folder str)) -> (list Sharded)

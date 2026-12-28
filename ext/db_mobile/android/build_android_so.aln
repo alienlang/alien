@@ -5,6 +5,9 @@
 ;;; Usage: ./ext/db_mobile/android/build_android_so.aln [--profile local|core|search|full] [--with-seal] [--api 26..99] [--out path/libaliendb_mobile.so]
 
 (import android_so :as aso)
+(import binfmt_wire :as w)
+(import elf :as elf)
+(import result :as r)
 (import devtools.mod_path :as mp)
 (import cli :as cli)
 (import sh :as sh)
@@ -113,9 +116,95 @@
 (def- read-lib ((path str)) -> str (!fs-ro !try)
   (let ((r (xa-try (lambda () (if (sh/file-p path) (read-file path) ""))))) (if (eq (at r 0) 'ok) (at r 1) "")))
 
+;; The 31 native methods of AlienDBNative, in the order adm_jni.aln exports them. A prefix check can't stand in for
+;; these names: --gc-sections dropping nativeDbFlush, or a foreign Java_com_alien_dbmobile_* name reaching the
+;; library, would both leave a library that looks right and fails the first call that needs the method. The leaf
+;; suite builds its stand-in library from adm_jni.aln itself, so this list can't drift from the bridge quietly.
+(def- jni-methods () -> (list str)
+  (list "nativeShellCreate" "nativeShellDestroy" "nativeRequestCheckpointCancel" "nativeDbDestroy"
+        "nativeProfileLevel" "nativeDetectDurabilityClass" "nativeFreeSpaceBytes" "nativeSetMmapEnabled"
+        "nativeMmapEnabled" "nativeDbFlush" "nativeDbManifestGeneration" "nativeMappedSegmentCount"
+        "nativeSetSegFormat" "nativeDbExecRaw" "nativeDbWriteRaw" "nativeDbMaintainCheckpoint"
+        "nativeDbSyncStepDurable" "nativeDbSyncSeal" "nativeDbSyncOpen" "nativeRandomBytes"
+        "nativePollDurabilityLoss" "nativeDbCloseWithLoss" "nativeValidateBridgeStoreId" "nativeEmitLiveHint"
+        "nativeDbCreate" "nativeDbCreateSealed" "nativeDbSyncPassSealed" "nativeDbSyncStepSealed"
+        "nativeDbOpen" "nativeDbOpenSealed" "nativeOpenWithOpts2"))
+
+;; xs with the JNI prefix in front of each name.
+(def- jni-names ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (cat "Java_com_alien_dbmobile_AlienDBNative_" (car xs)) (jni-names (cdr xs)))))
+
+;; xs without its first name that's equal to name. The caller has already found name in xs.
+(def- without ((name str) (xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) name) (cdr xs)) (t (cons (car xs) (without name (cdr xs))))))
+
+;; True when sym is a defined function (STT_FUNC) in an ordinary executable section (SHF_EXECINSTR). A name alone
+;; won't do here, because the JVM can't call a data object that happens to carry a JNI method's name.
+(def- executable-function? ((shdrs (vec elf/ElfShdr)) (sym elf/ElfSym)) -> bool
+  (let ((shndx (elf/elfsym-shndx sym)))
+    (and (fx= (elf/elfsym-type sym) 2) (not (elf/elfsym-special-shndx sym)) (fx> shndx 0) (fx< shndx (len shdrs))
+         (= (mod (/ (elf/elfshdr-flags (at shdrs shndx)) 4) 2) 1))))
+
+;; First way in which the defined, nonlocal symbols from i on differ from the names still in left, or nil when they
+;; match exactly and each one is callable. Counting each name once is what refuses a duplicate as well as a foreign one.
+(def- exact-exports-error ((shdrs (vec elf/ElfShdr)) (syms (vec elf/ElfSym)) (i i64) (left (list str))) -> (? str)
+  (cond
+    ((fx>= i (len syms)) (if (null left) nil (cat "doesn't export " (car left) ", one of its 31 JNI methods")))
+    ((or (fx= (elf/elfsym-shndx (at syms i)) 0) (fx= (elf/elfsym-bind (at syms i)) 0))
+     (exact-exports-error shdrs syms (fx+ i 1) left))
+    ((and (member (elf/elfsym-name (at syms i)) left) (not (executable-function? shdrs (at syms i))))
+     (cat "exports " (elf/elfsym-name (at syms i)) ", but not as a defined function in an executable section"))
+    ((member (elf/elfsym-name (at syms i)) left)
+     (exact-exports-error shdrs syms (fx+ i 1) (without (elf/elfsym-name (at syms i)) left)))
+    (t (cat "exports " (elf/elfsym-name (at syms i)) ", which isn't one of its 31 JNI methods, or exports it twice"))))
+
+;; The first PT_DYNAMIC header from i on, which is the one a loader reads, or nil.
+(def- dynamic-phdr ((ps (vec elf/ElfPhdr)) (i i64)) -> (? elf/ElfPhdr)
+  (cond ((fx>= i (len ps)) nil) ((fx= (elf/elfphdr-type (at ps i)) 2) (at ps i)) (t (dynamic-phdr ps (fx+ i 1)))))
+
+;; File offset of the n bytes at address va when one PT_LOAD segment holds all of them in the file, else -1. The
+;; section headers don't get a say here, because the loader doesn't ask them either.
+(def- loaded-offset ((ps (vec elf/ElfPhdr)) (va int) (n i64) (i i64)) -> i64
+  (if (fx>= i (len ps)) -1
+    (let* ((p0 (at ps i)) (d (- va (elf/elfphdr-vaddr p0))))
+      (if (and (fx= (elf/elfphdr-type p0) 1) (fixnump d) (fx>= d 0) (<= (+ d n) (elf/elfphdr-filesz p0)))
+        (fx+ (elf/elfphdr-offset p0) d)
+        (loaded-offset ps va n (fx+ i 1))))))
+
+;; Value of the last DT_FLAGS_1 entry before DT_NULL in the dynamic table at off, or found when there is none. A
+;; loader keeps the last one too, so an entry that undoes an earlier one must not pass by being second.
+(def- flags-1 ((so str) (off i64) (end i64) (found int)) -> int
+  (if (fx> (fx+ off 16) end) found
+    (let ((tag (w/i64-at so off nil)))
+      (if (= tag 0) found (flags-1 so (fx+ off 16) end (if (= tag 1879048187) (w/u64-at so (fx+ off 8) nil) found))))))
+
+;; Why f would be unmapped on unload, or nil when its PT_DYNAMIC carries DF_1_NODELETE. Java threads stay attached
+;; to the Alien runtime and run its cleanup when they end, so a library without that flag crashes a thread that
+;; outlives the class loader, however the link line was spelled.
+(def- nodelete-error ((so str) (f elf/ElfFile)) -> (? str)
+  (let* ((ps (elf/elffile-phdrs f)) (d (dynamic-phdr ps 0))
+         (off (if (null d) -1 (loaded-offset ps (elf/elfphdr-vaddr d) (elf/elfphdr-filesz d) 0)))
+         (end (if (null d) 0 (fx+ off (elf/elfphdr-filesz d))))
+         (flags (if (fx< off 0) -1 (flags-1 so off (if (fx> end (len so)) (len so) end) -1))))
+    (if (and (>= flags 0) (= (mod (/ flags 8) 2) 1)) nil
+      "doesn't carry DF_1_NODELETE, so unloading it would crash a thread still attached to the Alien runtime")))
+
+;; What the finished library gets wrong that the shared Android check can't know about, on top of that check itself:
+;; the loader has to find exactly this library's 31 JNI methods as callable functions, and it has to keep it mapped.
+(def- finished-lib-error ((so str)) -> (? str)
+  (or (aso/android-so-error so "Java_com_alien_dbmobile_" nil)
+      (match (elf/elf-parse so)
+        ((r/Err e) (cat "is not a readable ELF file: " e))
+        ((r/Ok f)
+         (or (match (elf/elf-loader-dynsym so f)
+               ((r/Err e) (cat "has a dynamic table that a loader cannot use: " e))
+               ((r/Ok syms) (exact-exports-error (elf/elffile-shdrs f) syms 0 (jni-names (jni-methods)))))
+             (nodelete-error so f))))))
+
 ;; Link compiled objects into libaliendb_mobile.so with JNI-only symbol visibility, check what the linker wrote, and
 ;; put it in place by atomic rename. A library that fails the check gets the output's name with .refused added, for
-;; someone to look at, and the previous one stays.
+;; someone to look at, and the previous one stays. Java threads stay attached to the Alien runtime and run its
+;; cleanup when they end, so nodelete keeps the code mapped until then.
 (def- link-android-so ((wd str) (ndk-clang str) (profile str) (api str) (with-seal bool)
                        (out-so str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((out-parent (sh/dirname out-so))
@@ -133,12 +222,12 @@
               (link-cmd (append (list ndk-clang "-shared" "-Wl,-soname,libaliendb_mobile.so"
                                       (cat "-Wl,--version-script=" sym-map)
                                       "-Wl,-z,max-page-size=16384" "-Wl,-z,noexecstack"
-                                      "-Wl,-z,relro" "-Wl,-z,now" "-Wl,--gc-sections"
+                                      "-Wl,-z,relro" "-Wl,-z,now" "-Wl,-z,nodelete" "-Wl,--gc-sections"
                                       "-Wl,--as-needed" "-Wl,--build-id=sha1" "-o" tmp-so)
                                 (append objs (list "-lm" "-llog"))))
               (rl (run-step "link libaliendb_mobile.so" link-cmd))
               (kept (cat out-so ".refused"))
-              (bad (if (fx= rl 0) (aso/android-so-error (read-lib tmp-so) "Java_com_alien_dbmobile_" nil) nil)))
+              (bad (if (fx= rl 0) (finished-lib-error (read-lib tmp-so)) nil)))
          (cond
            ((not (fx= rl 0)) (sh/rm-rf tmp-so) rl)
            ((not (null bad))
@@ -157,9 +246,10 @@
             (print-err (cat "[FAIL] build_android_so: rename failed for " out-so))
             1)))))))
 
-;; Compile Alien objects, C core/JNI objects, and link libaliendb_mobile.so with 16 KiB ELF page alignment.
-;; In a default build only the engine brings an Alien runtime (--with-seal adds a second one); the host codec and every
-;; leaf are Typed Alien-S. The engine gets per-function sections and the C gets function and data sections, so the
+;; Compile the Alien and C core objects and link libaliendb_mobile.so with 16 KiB ELF page alignment.
+;; The engine and the JNI bridge (adm_jni.aln) are one unit, so in a default build they share one Alien runtime (--with-seal
+;; adds a second one); the host codec and every leaf are Typed Alien-S. The version script hides all of that unit but its
+;; Java_* methods. It gets per-function sections and the C gets function and data sections, so the
 ;; linker's --gc-sections can drop what the JNI surface never reaches, along with the backtrace table that would
 ;; otherwise keep every Alien function live.
 ;; The library stays unstripped here on purpose: Gradle strips the copy it packages and extracts native debug symbols
@@ -178,6 +268,9 @@
          (cs-aln (sh/path-join core-dir "adm_core_s.aln"))
          (jleaf-aln (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln"))
          (shleaf-aln (sh/path-join android-dir "adm_jni_shell_leaf_s.aln"))
+         (state-aln (sh/path-join android-dir "adm_jni_state_s.als"))
+         (unit-aln (sh/path-join wd "adm_engine_jni.aln"))
+         (_wu (write-file unit-aln (cat "(import adm_jni :as adm-jni)\n" (read-file entry-aln))))
          (seal-aln (sh/path-join root "lib/db_mobile/profile_seal_native.aln"))
          (eng-obj (sh/path-join wd "adm_engine.o"))
          (hc-obj (sh/path-join wd "adm_codec_s.o"))
@@ -187,14 +280,14 @@
          (cs-obj (sh/path-join wd "adm_core_s.o"))
          (jleaf-obj (sh/path-join wd "adm_jni_leaf_s.o"))
          (shleaf-obj (sh/path-join wd "adm_jni_shell_leaf_s.o"))
+         (state-obj (sh/path-join wd "adm_jni_state_s.o"))
          (seal-obj (sh/path-join wd "adm_seal.o"))
          (sp-obj (sh/path-join wd "adm_store_posix.o"))
          (core-obj (sh/path-join wd "adm_core.o"))
-         (jni-obj (sh/path-join wd "adm_jni.o"))
-         (r1 (run-step "compile profile engine"
+         (r1 (run-step "compile profile engine and JNI bridge"
                (list alien-bin "--target" "aarch64-linux-android" "--android-api" api
-                     "--strict-types" "--strict-c-abi" "-O2" "--lib" "--function-sections" "--hidden"
-                     "--lib-dir" lib-dir "--file" entry-aln "--out-obj" eng-obj)))
+                     "--strict-types" "--strict-c-abi" "-O2" "--lib" "--function-sections"
+                     "--lib-dir" lib-dir "--lib-dir" android-dir "--file" unit-aln "--out-obj" eng-obj)))
          (r2 (if (fx= r1 0)
                (run-step "compile adm_codec_s"
                  (list alien-bin "--hidden" "--target" "aarch64-linux-android" "--android-api" api
@@ -230,14 +323,19 @@
                   (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" api
                         "-Os" "--verify-ir" "--file" shleaf-aln "--out-obj" shleaf-obj))
                 r2d))
-         (r3 (if (and (fx= r2e 0) with-seal)
+         (r2f (if (fx= r2e 0)
+                (run-step "compile adm_jni_state_s"
+                  (list alien-bin "--hidden" "--target" "aarch64-linux-android" "--android-api" api
+                        "-Os" "--allow-static-mut" "--verify-ir" "--file" state-aln "--out-obj" state-obj))
+                r2e))
+         (r3 (if (and (fx= r2f 0) with-seal)
                (if (not (sh/file-p seal-aln))
                  (progn (print-err (cat "[FAIL] build_android_so: missing seal entry module " seal-aln)) 1)
                  (run-step "compile profile_seal_native"
                    (list alien-bin "--target" "aarch64-linux-android" "--android-api" api
                          "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_seal_"
                          "--lib-dir" lib-dir "--file" seal-aln "--out-obj" seal-obj)))
-               r2e))
+               r2f))
          (base-cf (list ndk-clang "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror"
                         "-Wpedantic" "-fvisibility=hidden" "-ffunction-sections" "-fdata-sections"
                         "-fno-ident" "-mno-outline-atomics" (cat "-I" core-dir)))
@@ -249,16 +347,12 @@
          (r5 (if (fx= r4 0)
                (run-step "compile adm_core.c"
                  (append cflags (list "-c" (sh/path-join core-dir "adm_core.c") "-o" core-obj)))
-               r4))
-         (r6 (if (fx= r5 0)
-               (run-step "compile adm_jni.c"
-                 (append cflags (list "-c" (sh/path-join android-dir "adm_jni.c") "-o" jni-obj)))
-               r5)))
-    (if (not (fx= r6 0))
-      r6
-      (let ((objs (append (list eng-obj hc-obj leaf-obj sleaf-obj pleaf-obj cs-obj jleaf-obj shleaf-obj)
+               r4)))
+    (if (not (fx= r5 0))
+      r5
+      (let ((objs (append (list eng-obj hc-obj leaf-obj sleaf-obj pleaf-obj cs-obj jleaf-obj shleaf-obj state-obj)
                           (append (if with-seal (list seal-obj) nil)
-                                  (list sp-obj core-obj jni-obj)))))
+                                  (list sp-obj core-obj)))))
         (link-android-so wd ndk-clang profile api with-seal out-so objs)))))
 
 ;; CLI entrypoint: validate flags, preflight Android NDK and repo tools, then build libaliendb_mobile.so.
@@ -314,7 +408,9 @@
                       (pleaf-aln (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln"))
                       (cs-aln (sh/path-join root "ext/db_mobile/core/adm_core_s.aln"))
                       (jleaf-aln (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln"))
-                      (shleaf-aln (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln")))
+                      (shleaf-aln (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln"))
+                      (jni-aln (sh/path-join root "ext/db_mobile/android/adm_jni.aln"))
+                      (state-aln (sh/path-join root "ext/db_mobile/android/adm_jni_state_s.als")))
                   (cond
                     ((null ndk-clang)
                      (print (cat "[SKIP] build_android_so: Android NDK clang (aarch64-linux-android"
@@ -353,6 +449,9 @@
                      1)
                     ((not (sh/file-p shleaf-aln))
                      (print-err (cat "[FAIL] build_android_so: missing Typed Alien-S JNI shell leaf " shleaf-aln))
+                     1)
+                    ((not (and (sh/file-p jni-aln) (sh/file-p state-aln)))
+                     (print-err (cat "[FAIL] build_android_so: missing JNI bridge " jni-aln " or its state module"))
                      1)
                     (t
                      (sh/with-temp-dir "adm-android-so"
