@@ -1,0 +1,1192 @@
+;;; tests/ml/gpu/plan/w30_pure_drivers/m39_muon_driver.aln -- Pure Alien C-ABI driver for the Muon plan leaves.
+;;; Calls the five pml_* exports directly and prints the CASE / CPU / CMP / MODE4 / RADIX / NULL / HOSTILE /
+;;; PARITY / IBLOB lines that m39_plan_muon_multi_test.aln checks. The former C helpers live on as bit-exact
+;;; oracles. Every leaf and codec call happens in a fixed order with fixed inputs, so the random stream is stable.
+;;; Hex constants go through hx ("0x..." text), because the reader has no hex literals. f32 constants go through f32r.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n i64)) -> c-ptr)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n i64)) -> i32)
+(extern-c c-memset "memset" ((d c-ptr) (v i32) (n i64)) -> c-ptr)
+(extern-c c-fma "fma" ((x f64) (y f64) (z f64)) -> f64)
+(extern-c pml-muon-plan "pml_muon_plan" ((io c-ptr) (ion i64) (blob c-ptr) (bn i64)) -> i64)
+(extern-c pml-muon-cpu "pml_muon_cpu"
+  ((io c-ptr) (ion i64) (ti i64) (m c-ptr) (mn i64) (g c-ptr) (gn i64) (b c-ptr) (bn i64) (md c-ptr) (mdn i64)
+   (ws c-ptr) (wsn i64) (st c-ptr) (stn i64)) -> i64)
+(extern-c pml-gnorm-cpu "pml_gnorm_cpu"
+  ((st c-ptr) (stn i64) (g c-ptr) (gn i64) (n i64) (mode i64) (mx f64)) -> i64)
+(extern-c pml-rwad-cpu "pml_rwad_cpu"
+  ((d c-ptr) (dn i64) (w c-ptr) (wn i64) (g c-ptr) (gn i64) (acc c-ptr) (an i64) (st c-ptr) (stn i64)
+   (ls c-ptr) (lsn i64) (lr f32) (eps f32) (wd f32)) -> i64)
+(extern-c pml-emb-cpu "pml_emb_cpu"
+  ((d c-ptr) (dn i64) (p0 c-ptr) (n0 i64) (v c-ptr) (nv i64) (o c-ptr) (no i64) (w c-ptr) (nw i64)
+   (out c-ptr) (nout i64) (bwd i64)) -> i64)
+(extern-c cmn-h2f "cmn_as_f16_to_f32_bits" ((h i64)) -> i64)
+(extern-c cmn-f2h "cmn_as_f32_to_f16_bits" ((u i64)) -> i64)
+(extern-c cmn-f2bf "cmn_as_f32_to_bf16_bits" ((u i64)) -> i64)
+(extern-c w5a-philox "w5a_cp_philox" ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (k0 i64) (k1 i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; Constants, f32 arithmetic and memory access.
+;; ---------------------------------------------------------------------------
+
+;; Value of the hex digits s[i..] appended to acc.
+(def- hx-lp ((s str) (i i64) (acc int)) -> int
+  (if (fx>= i (len s)) acc
+    (let* ((c (byte s i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t (error (cat "hx: bad digit in " s))))))
+      (hx-lp s (fx+ i 1) (u64-or (u64-shl acc 4) d)))))
+
+;; Unsigned 64-bit value of a "0x..." constant with 1 to 16 upper-case digits.
+(def- hx ((s str)) -> int
+  (if (and (fx>= (len s) 3) (fx<= (len s) 18) (fx= (byte s 0) 48) (fx= (byte s 1) 120))
+    (hx-lp s 2 0)
+    (error (cat "hx: want 0x and 1 to 16 digits: " s))))
+
+;; Converts a word to i64. A word outside the fixnum range is an error, never another value.
+(def- narrow ((v int)) -> i64 (if (fixnump v) v (error (cat "narrow: word out of range: " (str v)))))
+
+;; hx for constants used in i64 (32-bit field) arithmetic.
+(def- hx32 ((s str)) -> i64 (narrow (hx s)))
+
+;; 1 for true, 0 for false (C int results).
+(def- b01 ((x bool)) -> i64 (if x 1 0))
+
+;; True when flag bit b of v is set.
+(def- bit? ((v i64) (b i64)) -> bool (not (fx= (fxand v b) 0)))
+
+;; binary32 values ride as f64 and are rounded once per operation.
+(def- f32r ((x f64)) -> f64 (f32-round x))
+(def- f32+ ((a f64) (b f64)) -> f64 (f32r (f64+ a b)))
+(def- f32- ((a f64) (b f64)) -> f64 (f32r (f64- a b)))
+(def- f32* ((a f64) (b f64)) -> f64 (f32r (f64* a b)))
+(def- f32/ ((a f64) (b f64)) -> f64 (f32r (f64/ a b)))
+(def- fin? ((x f64)) -> bool (fx< (fxand (f64->f32-bits x) (hx32 "0x7FFFFFFF")) (hx32 "0x7F800000")))
+(def- nan? ((x f64)) -> bool (not (f64= x x)))
+
+;; Truncates a non-negative f32 below 2^31 to an integer.
+(def- f2i ((x f64)) -> i64
+  (let* ((b (f64->f32-bits x)) (e (fxand (fxshr b 23) 255)) (m (fxor (fxand b 8388607) 8388608)))
+    (cond ((fx< e 127) 0) ((fx< e 150) (fxshr m (fx- 150 e))) (t (fxshl m (fx- e 150))))))
+
+;; Element access: u64 word, f32, f64 at a byte offset, and raw u32 / u16 stores.
+(def- rd ((p int) (w i64)) -> int !ffi (ffi-read-u64 p (fx* w 8)))
+(def- wr! ((p int) (w i64) (v int)) -> i64 !ffi (progn (ffi-write-u64 p (fx* w 8) v) 0))
+(def- fb ((p int) (i i64)) -> f64 !ffi (f32-bits->f64 (ffi-read-u32 p (fx* i 4))))
+(def- u32w! ((p int) (off i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 p off v) 0))
+(def- u16w! ((p int) (off i64) (v i64)) -> i64 !ffi (progn (ffi-write-u16 p off v) 0))
+(def- fb! ((p int) (i i64) (v f64)) -> i64 !ffi (u32w! p (fx* i 4) (f64->f32-bits v)))
+(def- db ((p int) (off i64)) -> f64 !ffi (bits->f64 (ffi-read-u64 p off)))
+(def- db! ((p int) (off i64) (v f64)) -> i64 !ffi (progn (ffi-write-u64 p off (f64->bits v)) 0))
+
+;; True when the n bytes at a and b are equal.
+(def- same? ((a int) (b int) (n i64)) -> bool !ffi (fx= (c-memcmp a b n) 0))
+
+;; RNG (xorshift64 state in the cell c).
+(def- nx ((c int)) -> int !ffi
+  (let* ((r (ffi-read-u64 c 0))
+         (a (u64-xor r (u64-shl r 13)))
+         (b (u64-xor a (u64-shr a 7)))
+         (d (u64-xor b (u64-shl b 17))))
+    (progn (ffi-write-u64 c 0 d) d)))
+(def- nxm ((c int) (n i64)) -> i64 !ffi (narrow (u64-rem (nx c) n)))
+(def- rf ((c int)) -> f64 !ffi
+  (f32r (f64- (f64* (f64/ (f64 (narrow (u64-shr (nx c) 11))) 9007199254740992.0) 2.0) 1.0)))
+
+;; ---------------------------------------------------------------------------
+;; io words: [0] K, [1] flags, [2..6] hyperparameters, [7] mode, [8..9] state, [95] state meta, and 18 words per
+;; tensor from word 96: 4 slots of (ptr nbytes numel meta), then R and C.
+;; ---------------------------------------------------------------------------
+
+(def- io-words () -> i64 (fx+ 100 (fx* 30 520)))
+(def- io-bytes () -> i64 (fx* (io-words) 8))
+(def- ion ((k i64)) -> i64 (fx* (fx+ 100 (fx* 30 k)) 8))
+(def- al ((v int)) -> int (u64-and (u64+ v 255) (u64-not 255)))
+(def- base0 () -> int (hx "0x10000"))
+(def- state0 () -> int (hx "0x8000000"))
+
+;; Word w of tensor record t (slot j starts at 4 j).
+(def- rw ((t i64) (w i64)) -> i64 (fx+ (fx+ 96 (fx* 18 t)) w))
+
+(def- setup! ((io int) (k i64) (fl int) (lr f64) (mom f64) (ns f64) (eps f64) (wd f64) (cuda i64)) -> i64 !ffi
+  (progn (c-memset io 0 (io-bytes)) (wr! io 0 k) (wr! io 1 fl)
+         (db! io 16 lr) (db! io 24 mom) (db! io 32 ns) (db! io 40 eps) (db! io 48 wd)
+         (wr! io 7 cuda) (wr! io 95 (u64-shl cuda 9))))
+(def- slot! ((io int) (t i64) (j i64) (p int) (nb i64) (ne i64) (meta int)) -> i64 !ffi
+  (let ((r (rw t (fx* 4 j))))
+    (progn (wr! io r p) (wr! io (fx+ r 1) nb) (wr! io (fx+ r 2) ne) (wr! io (fx+ r 3) meta))))
+
+;; Lays out tensor t at base: master f32, grad (f32 or bf16), buf f32, model (f32, bf16 or the master). Returns the end.
+(def- tens! ((io int) (t i64) (base int) (r i64) (c i64) (gdt i64) (same bool)) -> int !ffi
+  (let* ((mn (fx* r c)) (ge (if (fx= gdt 0) 4 2)) (cu (u64-shl (rd io 7) 9))
+         (g (u64+ base (al (fx* 4 mn)))) (b (u64+ g (al (fx* ge mn))))
+         (md (if same base (u64+ b (al (fx* 4 mn))))))
+    (progn (slot! io t 0 base (fx* 4 mn) mn cu)
+           (slot! io t 1 g (fx* ge mn) mn (u64-or gdt cu))
+           (slot! io t 2 b (fx* 4 mn) mn cu)
+           (slot! io t 3 md (fx* (if same 4 ge) mn) mn (u64-or (if same 0 gdt) cu))
+           (wr! io (rw t 16) r) (wr! io (rw t 17) c)
+           (if same (u64+ b (al (fx* 4 mn))) (u64+ md (al (fx* ge mn)))))))
+
+;; Sets the state slot (words 8 and 9).
+(def- state! ((io int) (p int) (nb i64)) -> i64 !ffi (progn (wr! io 8 p) (wr! io 9 nb)))
+
+;; Sizing-only plan of k tensors.
+(def- plan0 ((io int) (k i64)) -> i64 !ffi (pml-muon-plan io (ion k) 0 0))
+
+;; ---------------------------------------------------------------------------
+;; CASE reporting.
+;; ---------------------------------------------------------------------------
+
+;; acc plus " <word>" for words i..hi of p.
+(def- s-words ((p int) (i i64) (hi i64) (acc str)) -> str !ffi
+  (if (fx> i hi) acc (s-words p (fx+ i 1) hi (cat acc " " (str (rd p i))))))
+
+;; acc plus one " D" group of 14 descriptor words per tensor.
+(def- s-descs ((blob int) (t i64) (k i64) (acc str)) -> str !ffi
+  (if (fx>= t k) acc
+    (let ((w (fx+ 16 (fx* 16 t)))) (s-descs blob (fx+ t 1) k (s-words blob w (fx+ w 13) (cat acc " D"))))))
+
+;; First and last entry of the table whose byte offset is blob[ow] and whose entry count is blob[cw].
+(def- s-table ((blob int) (ow i64) (cw i64)) -> str !ffi
+  (let ((o (narrow (u64-div (rd blob ow) 8))))
+    (cat " " (str (rd blob o)) " " (str (rd blob (fx- (fx+ o (narrow (rd blob cw))) 1))))))
+
+;; acc plus the launch list: io[16] quads of u32 from io[17].
+(def- s-launch ((io int) (i i64) (acc str)) -> str !ffi
+  (if (fx>= i (narrow (rd io 16))) acc
+    (let ((q (fx+ (fx* 17 8) (fx* 16 i))))
+      (s-launch io (fx+ i 1)
+        (cat acc " " (str (ffi-read-u32 io q)) ":" (str (ffi-read-u32 io (fx+ q 4))) ":"
+             (str (ffi-read-u32 io (fx+ q 8))) ":" (str (ffi-read-u32 io (fx+ q 12))))))))
+
+;; Prints the CASE line for return code rc (blob = 0: sizing only).
+(def- report! ((io int) (nm str) (k i64) (rc i64) (blob int)) -> i64 (!io !ffi)
+  (progn
+    (print (cat "CASE " nm " " (str rc)
+                (if (fx= rc 1) (s-words io 10 16 "") "")
+                (if (or (not (fx= rc 1)) (ffi-ptr-null? blob)) ""
+                  (cat " H" (s-words blob 0 15 "") (s-descs blob 0 k "")
+                       " T" (s-table blob 2 1) (s-table blob 4 3) (s-table blob 6 5) " L" (s-launch io 0 "")))))
+    0))
+
+;; Plans k tensors, fills a blob when asked, and reports.
+(def- plan-case! ((io int) (nm str) (k i64) (with-blob bool)) -> i64 (!io !ffi)
+  (let ((rc (plan0 io k)))
+    (if (not (and (fx= rc 1) with-blob)) (report! io nm k rc 0)
+      (let* ((db (narrow (rd io 10))) (blob (c-calloc 1 db)))
+        (if (or (ffi-ptr-null? blob) (not (fx= (pml-muon-plan io (ion k) blob db) 1)))
+          (print (cat "CASE " nm " fill-failed"))
+          (report! io nm k rc blob))
+        (c-free blob) 0))))
+
+;; Plan case without a blob.
+(def- hostile! ((io int) (nm str) (k i64)) -> i64 (!io !ffi) (plan-case! io nm k nil))
+
+;; ---------------------------------------------------------------------------
+;; Former C oracles: f16 stochastic rounding and ROWWISE_ADAGRAD_MULTI CPU.
+;; ---------------------------------------------------------------------------
+
+;; f16 / bf16 codecs.
+(def- h2f ((h i64)) -> f64 !ffi (f32-bits->f64 (cmn-h2f h)))
+(def- f2h ((f f64)) -> i64 !ffi (cmn-f2h (f64->f32-bits f)))
+(def- bf2f ((b i64)) -> f64 (f32-bits->f64 (fxshl b 16)))
+(def- f2bf ((f f64)) -> i64 !ffi (cmn-f2bf (f64->f32-bits f)))
+
+;; Normal-range f16 stochastic rounding of magnitude bits a (a >= 0x38800000).
+(def- sr-normal ((s16 i64) (a i64) (rnd i64)) -> i64
+  (let* ((rn (fx+ a (fxand rnd (hx32 "0x1FFF")))) (e32 (fxand (fxshr rn 23) (hx32 "0xFF"))))
+    (if (fx>= e32 143) (fxor s16 (hx32 "0x7C00"))
+      (fxor s16 (fxor (fxshl (fx- e32 112) 10) (fxand (fxshr rn 13) (hx32 "0x3FF")))))))
+
+;; Subnormal-range f16 stochastic rounding of magnitude bits a (a < 0x38800000).
+(def- sr-subnormal ((s16 i64) (a i64) (rnd i64)) -> i64
+  (let* ((sc (f32* (f32-bits->f64 a) 16777216.0)) (q (f2i sc))
+         (fr24 (f32* (f32- sc (f32r (f64 q))) 16777216.0)) (su (f2i fr24)) (sk (fxshr rnd 8))
+         (up (or (fx> su sk) (and (fx= su sk) (f64> (f32- fr24 (f32r (f64 su))) 0.5)))))
+    (fxor s16 (if up (fx+ q 1) q))))
+
+;; Former C f32 -> f16 stochastic rounding with the 32 random bits rnd.
+(def- old-f16-sr ((f f64) (rnd i64)) -> i64 !ffi
+  (let* ((u (f64->f32-bits f)) (s16 (fxand (fxshr u 16) (hx32 "0x8000"))) (a (fxand u (hx32 "0x7FFFFFFF"))))
+    (cond ((fx>= a (hx32 "0x7F800000")) (f2h f))
+          ((fx= a 0) s16)
+          ((fx>= a (hx32 "0x47800000")) (fxor s16 (hx32 "0x7C00")))
+          ((fx>= a (hx32 "0x38800000")) (sr-normal s16 a rnd))
+          (t (sr-subnormal s16 a rnd)))))
+
+;; Weight i as f32 (f16 or f32 storage).
+(def- rw-weight ((w int) (i i64) (f16? bool)) -> f64 !ffi (if f16? (h2f (ffi-read-u16 w (fx* i 2))) (fb w i)))
+
+;; ls[c & 31] += ge * ge over one row, ge = g + wd * w.
+(def- rwad-sum! ((g int) (w int) (nc i64) (base i64) (wd f64) (f16? bool) (ls int) (c i64)) -> i64 !ffi
+  (if (fx>= c nc) 0
+    (let* ((gv (fb g (fx+ base c)))
+           (ge (if (f64= wd 0.0) gv (f32+ gv (f32* wd (rw-weight w (fx+ base c) f16?))))))
+      (fb! ls (fxand c 31) (f32+ (fb ls (fxand c 31)) (f32* ge ge)))
+      (rwad-sum! g w nc base wd f16? ls (fx+ c 1)))))
+
+;; True when some gradient of the row is != 0 (NaN counts).
+(def- rwad-nz? ((g int) (nc i64) (base i64) (c i64)) -> bool !ffi
+  (cond ((fx>= c nc) nil)
+        ((not (f64= (fb g (fx+ base c)) 0.0)) t)
+        (t (rwad-nz? g nc base (fx+ c 1)))))
+
+;; One butterfly level: ls[l] = ls[l ^ s] = ls[l] + ls[l ^ s].
+(def- rwad-fold! ((ls int) (s i64) (l i64)) -> i64 !ffi
+  (if (fx>= l 32) 0
+    (let ((j (fxxor l s)))
+      (if (fx< l j) (let ((v (f32+ (fb ls l) (fb ls j)))) (fb! ls l v) (fb! ls j v)) 0)
+      (rwad-fold! ls s (fx+ l 1)))))
+
+;; Updates one row of weights; dn = sqrt(acc) + eps, sc = lr / dn.
+(def- rwad-upd! ((w int) (g int) (nc i64) (base i64) (r i64) (wd f64) (lr f64) (dn f64) (sc f64) (f16? bool)
+                 (sr i64) (k0 i64) (k1 i64) (c i64)) -> i64 !ffi
+  (if (fx>= c nc) 0
+    (let* ((i (fx+ base c)) (gv (fb g i)) (wv (rw-weight w i f16?))
+           (ge (if (f64= wd 0.0) gv (f32+ gv (f32* wd wv))))
+           (fast (and (fin? sc) (or (f64= lr 0.0) (not (f64= sc 0.0)))))
+           (wn (f32- wv (if fast (f32* ge sc) (f32* lr (f32/ ge dn))))))
+      (if f16?
+        (let ((rnd (fxand (w5a-philox c r (fxshr r 32) sr k0 k1) (hx32 "0xFFFFFFFF"))))
+          (u16w! w (fx* i 2) (old-f16-sr wn rnd)))
+        (fb! w i wn))
+      (rwad-upd! w g nc base r wd lr dn sc f16? sr k0 k1 (fx+ c 1)))))
+
+;; Rows r.. of the former C rowwise Adagrad loop over the 64-byte descriptor d; ls is 32 f32 of scratch.
+(def- old-rwad-rows! ((d int) (f16? bool) (lr f64) (eps f64) (wd f64) (sr i64) (k0 i64) (k1 i64) (ls int) (r i64)) -> i64 !ffi
+  (let* ((w (ffi-read-ptr d 0)) (g (ffi-read-ptr d 8)) (acc (ffi-read-ptr d 16))
+         (nv (narrow (rd d 3))) (nc (narrow (rd d 4))) (base (fx* r nc)))
+    (if (or (fx>= r nv) (fx<= nc 0)) 0
+      (progn
+        (c-memset ls 0 128)
+        (rwad-sum! g w nc base wd f16? ls 0)
+        (rwad-fold! ls 16 0) (rwad-fold! ls 8 0) (rwad-fold! ls 4 0) (rwad-fold! ls 2 0) (rwad-fold! ls 1 0)
+        (if (and (f64= wd 0.0) (not (rwad-nz? g nc base 0))) 0
+          (let* ((ss (fb ls 0)) (a0 (fb acc r))
+                 (av (if (f64= ss 0.0) a0 (f32+ a0 (f32/ ss (f32r (f64 nc))))))
+                 (dn (f32+ (f32r (f64sqrt av)) eps)))
+            (fb! acc r av)
+            (rwad-upd! w g nc base r wd lr dn (f32/ lr dn) f16? sr k0 k1 0)))
+        (old-rwad-rows! d f16? lr eps wd sr k0 k1 ls (fx+ r 1))))))
+
+;; Stochastic-rounding step of a 256-byte state: step (f32 at byte 48, sanitised) + skipped steps (u32 at byte 76).
+(def- old-sr-step ((st int)) -> i64 !ffi
+  (let ((sf (fb st 12)))
+    (fxand (fx+ (if (and (fin? sf) (not (f64< sf 0.0)) (not (f64> sf 16777216.0))) (f2i sf) 0) (ffi-read-u32 st 76))
+           (hx32 "0xFFFFFFFF"))))
+
+;; Former C ROWWISE_ADAGRAD_MULTI CPU for one table (flags: 1 = lr from state byte 88, 2 = f16 weights).
+(def- old-rwad! ((d int) (st int) (lr f64) (eps f64) (wd f64)) -> i64 !ffi
+  (let* ((flags (narrow (rd d 5))) (seed (rd d 6)) (f16? (bit? flags 2)) (ls (c-malloc 128)))
+    (old-rwad-rows! d f16? (if (bit? flags 1) (f32r (db st 88)) lr) eps wd (if f16? (old-sr-step st) 0)
+                    (narrow (u64-and seed (hx "0xFFFFFFFF"))) (narrow (u64-xor (u64-shr seed 32) (hx "0x52574144"))) ls 0)
+    (c-free ls) 0))
+
+;; ---------------------------------------------------------------------------
+;; Former C oracle: GRAD_NORM_MULTI CPU over the 256-byte state image.
+;; ---------------------------------------------------------------------------
+
+;; Folds one gradient slice into (acc . inf).
+(def- gnorm-acc ((g int) (n i64) (inv f64) (bf bool) (acc f64) (inf i64) (i i64)) -> (pair f64 i64) !ffi
+  (if (fx>= i n) (cons acc inf)
+    (let ((gs (f32* (if bf (bf2f (ffi-read-u16 g (fx* i 2))) (fb g i)) inv)))
+      (gnorm-acc g n inv bf (c-fma gs gs acc) (if (fin? gs) inf 1) (fx+ i 1)))))
+
+;; Folds tensors t..k-1.
+(def- gnorm-tensors ((gp int) (nn int) (k i64) (inv f64) (bf bool) (acc f64) (inf i64) (t i64)) -> (pair f64 i64) !ffi
+  (if (fx>= t k) (cons acc inf)
+    (let ((r (gnorm-acc (ffi-read-ptr gp (fx* t 8)) (narrow (rd nn t)) inv bf acc inf 0)))
+      (gnorm-tensors gp nn k inv bf (car r) (cdr r) (fx+ t 1)))))
+
+;; min(1, (1 / (norm + 1e-6)) * mx), keeping NaN; 1 when mx <= 0.
+(def- gnorm-clip ((norm f64) (mx f64)) -> f64
+  (if (not (f64> mx 0.0)) 1.0
+    (let ((raw (f32* (f32/ 1.0 (f32+ norm (f32r 1e-6))) (f32r mx)))) (if (or (nan? raw) (f64< raw 1.0)) raw 1.0))))
+
+;; Former C GRAD_NORM_MULTI CPU (flags: 1 = unscale by state byte 52, 2 = keep the partial sum).
+(def- old-gnorm! ((st int) (k i64) (gp int) (nn int) (bf bool) (mx f64) (flags i64)) -> i64 !ffi
+  (let* ((inv (if (bit? flags 1) (f32r (f64/ 1.0 (fb st 13))) 1.0))
+         (r (gnorm-tensors gp nn k inv bf (db st 0) (ffi-read-u32 st 8) 0)) (acc (car r)) (inf (cdr r)))
+    (if (bit? flags 2)
+      (progn (db! st 0 acc) (u32w! st 8 inf) (ffi-write-u8 st 96 1) 0)
+      (let ((norm (f32r (f64sqrt acc))))
+        (db! st 0 0.0) (u32w! st 8 0) (ffi-write-u8 st 96 2)
+        (fb! st 4 norm) (fb! st 18 (f32r acc)) (fb! st 5 (if (fx= inf 0) 0.0 1.0)) (fb! st 6 (gnorm-clip norm mx))))))
+
+;; ---------------------------------------------------------------------------
+;; Former C oracle: EMB_BAG_MULTI CPU forward / backward for one table.
+;; ---------------------------------------------------------------------------
+
+;; Decoded 128-byte table descriptor. vw / ow: 64-bit indices / offsets. dt*: 0 f32, 1 f16, 2 bf16.
+(struct Emb (p0 int) (vals int) (offs int) (w int) (out int) (nv i64) (nd i64) (nl i64) (nb i64)
+            (mean bool) (hw bool) (vw bool) (ow bool) (dt0 i64) (dto i64) (dtw i64))
+
+(def- emb-load ((d int)) -> Emb !ffi
+  (let ((fl (narrow (rd d 9))))
+    (make-emb (ffi-read-ptr d 0) (ffi-read-ptr d 8) (ffi-read-ptr d 16) (ffi-read-ptr d 24) (ffi-read-ptr d 32)
+              (narrow (rd d 5)) (narrow (rd d 6)) (narrow (rd d 7)) (narrow (rd d 8))
+              (bit? fl 1) (bit? fl 2) (bit? fl 4) (bit? fl 8)
+              (fxand (fxshr fl 4) 3) (fxand (fxshr fl 6) 3) (fxand (fxshr fl 8) 3))))
+
+;; Element i of an array with dtype dt.
+(def- old-ld ((p int) (i i64) (dt i64)) -> f64 !ffi
+  (cond ((fx= dt 1) (h2f (ffi-read-u16 p (fx* i 2)))) ((fx= dt 2) (bf2f (ffi-read-u16 p (fx* i 2)))) (t (fb p i))))
+(def- old-st! ((p int) (i i64) (v f64) (dt i64)) -> i64 !ffi
+  (cond ((fx= dt 1) (u16w! p (fx* i 2) (f2h v))) ((fx= dt 2) (u16w! p (fx* i 2) (f2bf v))) (t (fb! p i v))))
+(def- old-ix ((p int) (i i64) (wide bool)) -> i64 !ffi
+  (if wide (ffi-read-i64-fx p (fx* i 8)) (ffi-read-i32 p (fx* i 4))))
+
+;; 1 / (e - s) for a mean bag of two or more positions, else nil.
+(def- mean-inv ((t Emb) (s i64) (e i64)) -> (? f64)
+  (if (and (emb-mean t) (fx> (fx- e s) 1)) (f32/ 1.0 (f32r (f64 (fx- e s)))) nil))
+
+;; Sum of column c over positions p..e-1.
+(def- emb-fwd-sum ((t Emb) (c i64) (p i64) (e i64) (acc f64)) -> f64 !ffi
+  (if (fx>= p e) acc
+    (let ((ix (old-ix (emb-vals t) p (emb-vw t))))
+      (emb-fwd-sum t c (fx+ p 1) e
+        (if (and (fx>= ix 0) (fx< ix (emb-nv t)))
+          (let ((v (old-ld (emb-p0 t) (fx+ (fx* ix (emb-nd t)) c) (emb-dt0 t))))
+            (f32+ acc (if (emb-hw t) (f32* v (old-ld (emb-w t) p (emb-dtw t))) v)))
+          acc)))))
+
+;; Columns c.. of output bag b over positions s..e-1 (an invalid range gives 0).
+(def- emb-fwd-cols! ((t Emb) (b i64) (s i64) (e i64) (c i64)) -> i64 !ffi
+  (if (fx>= c (emb-nd t)) 0
+    (let* ((ok (and (fx>= s 0) (fx<= e (emb-nl t)) (fx< s e)))
+           (sum (if ok (emb-fwd-sum t c s e 0.0) 0.0)) (inv (if ok (mean-inv t s e) nil)))
+      (old-st! (emb-out t) (fx+ (fx* b (emb-nd t)) c) (if (null inv) sum (f32* sum inv)) (emb-dto t))
+      (emb-fwd-cols! t b s e (fx+ c 1)))))
+
+;; table[ix, c..] += grad[b, c] (* inv) (* pw).
+(def- emb-bwd-cols! ((t Emb) (b i64) (ix i64) (inv (? f64)) (pw f64) (c i64)) -> i64 !ffi
+  (if (fx>= c (emb-nd t)) 0
+    (let* ((g0 (old-ld (emb-p0 t) (fx+ (fx* b (emb-nd t)) c) (emb-dt0 t)))
+           (g1 (if (null inv) g0 (f32* g0 inv))) (g (if (emb-hw t) (f32* g1 pw) g1)) (o (fx+ (fx* ix (emb-nd t)) c)))
+      (fb! (emb-out t) o (f32+ (fb (emb-out t) o) g))
+      (emb-bwd-cols! t b ix inv pw (fx+ c 1)))))
+
+;; Scatters positions p..e-1 of bag b.
+(def- emb-bwd-range! ((t Emb) (b i64) (inv (? f64)) (p i64) (e i64)) -> i64 !ffi
+  (if (fx>= p e) 0
+    (let ((ix (old-ix (emb-vals t) p (emb-vw t))))
+      (if (and (fx>= ix 0) (fx< ix (emb-nv t)))
+        (emb-bwd-cols! t b ix inv (if (emb-hw t) (old-ld (emb-w t) p (emb-dtw t)) 1.0) 0)
+        0)
+      (emb-bwd-range! t b inv (fx+ p 1) e))))
+
+;; Bags b.. in either direction.
+(def- emb-bags! ((t Emb) (bwd bool) (b i64)) -> i64 !ffi
+  (if (fx>= b (emb-nb t)) 0
+    (let* ((s (old-ix (emb-offs t) b (emb-ow t))) (e (old-ix (emb-offs t) (fx+ b 1) (emb-ow t))))
+      (cond ((not bwd) (emb-fwd-cols! t b s e 0))
+            ((and (fx>= s 0) (fx<= e (emb-nl t)) (fx< s e)) (emb-bwd-range! t b (mean-inv t s e) s e))
+            (t 0))
+      (emb-bags! t bwd (fx+ b 1)))))
+
+;; Former C EMB_BAG_MULTI / EMB_BAG_BWD_MULTI CPU for the table descriptor d.
+(def- old-emb! ((d int) (bwd bool)) -> i64 !ffi
+  (let* ((t0 (emb-load d)) (cells (fx* (emb-nv t0) (emb-nd t0))))
+    (if (and bwd (fx> cells 0)) (c-memset (emb-out t0) 0 (fx* cells 4)) 0)
+    (if (or (fx<= (emb-nd t0) 0) (and bwd (or (fx<= (emb-nv t0) 0) (fx<= (emb-nl t0) 0)))) 0
+      (emb-bags! t0 bwd 0))))
+
+;; ---------------------------------------------------------------------------
+;; Parity: leaf vs former C, bit exact.
+;; ---------------------------------------------------------------------------
+
+;; Random gradients (some zero, tiny, or huge; every third row zero) and two identical weight copies.
+(def- rwad-fill! ((c int) (g int) (w0 int) (w1 int) (h0 int) (h1 int) (n i64) (nd i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((s (cond ((fx= (fxmod i 11) 0) 0.0) ((fx= (fxmod i 13) 0) (f32r 1e-30)) ((fx= (fxmod i 17) 0) (f32r 3e4)) (t 1.0)))
+           (gv (if (fx= (fxmod (fx/ i nd) 3) 1) 0.0 (f32* (rf c) s)))
+           (wv (f32* (rf c) (if (fx= (fxmod i 7) 0) (f32r 1e-5) 2.0))) (hv (f2h wv)))
+      (fb! g i gv) (fb! w0 i wv) (fb! w1 i wv) (u16w! h0 (fx* i 2) hv) (u16w! h1 (fx* i 2) hv)
+      (rwad-fill! c g w0 w1 h0 h1 n nd (fx+ i 1)))))
+
+;; a0[r] = a1[r] = r / 4.
+(def- rwad-acc-fill! ((a0 int) (a1 int) (nv i64) (r i64)) -> i64 !ffi
+  (if (fx>= r nv) 0
+    (let ((av (f32* (f32r (f64 r)) 0.25))) (fb! a0 r av) (fb! a1 r av) (rwad-acc-fill! a0 a1 nv (fx+ r 1)))))
+
+;; One rowwise Adagrad case; returns 1 on a mismatch.
+(def- rwad-case! ((c int) (it i64)) -> i64 !ffi
+  (let* ((nv (fx+ 1 (nxm c 9))) (nd (fx+ 1 (nxm c 70))) (f16? (bit? it 1)) (n (fx* nv nd)) (es (if f16? 2 4))
+         (wd (if (bit? it 4) 0.0 (f32* (f32r 0.01) (f32r (f64 (fx+ 1 (fxmod it 3)))))))
+         (lr (f32+ (f32r 0.05) (f32* (f32r 0.01) (f32r (f64 (fxmod it 5)))))) (eps (f32r 1e-6))
+         (g (c-calloc n 4)) (w0 (c-calloc n 4)) (w1 (c-calloc n 4)) (a0 (c-calloc nv 4)) (a1 (c-calloc nv 4))
+         (h0 (c-calloc n 2)) (h1 (c-calloc n 2)) (st (c-calloc 1 256)) (ls (c-malloc 128))
+         (d (c-calloc 1 64)) (d2 (c-calloc 1 64)) (o0 (if f16? h0 w0)) (o1 (if f16? h1 w1)))
+    (db! st 88 0.0375) (fb! st 12 (f32r (f64 (fx* it 7)))) (u32w! st 76 it)
+    (rwad-fill! c g w0 w1 h0 h1 n nd 0)
+    (rwad-acc-fill! a0 a1 nv 0)
+    (wr! d 0 o0) (wr! d 1 g) (wr! d 2 a0) (wr! d 3 nv) (wr! d 4 nd)
+    (wr! d 5 (fx+ (fx* (b01 f16?) 2) (fxand (fxshr it 1) 1))) (wr! d 6 (nx c))
+    (old-rwad! d st lr eps wd)
+    (c-memcpy d2 d 64) (wr! d2 0 o1) (wr! d2 2 a1)
+    (let* ((rc (pml-rwad-cpu d2 64 o1 (fx* n es) g (fx* n 4) a1 (fx* nv 4) st 256 ls 128 lr eps wd))
+           (ok (and (fx= rc 1) (same? a0 a1 (fx* nv 4)) (same? o0 o1 (fx* n es)))))
+      (c-free g) (c-free w0) (c-free w1) (c-free a0) (c-free a1) (c-free h0) (c-free h1)
+      (c-free st) (c-free ls) (c-free d) (c-free d2)
+      (b01 (not ok)))))
+
+(def- parity-rwad! ((c int) (it i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx>= it 64) (progn (print (cat "PARITY rwad " (str bad) " " (str it))) 0)
+    (parity-rwad! c (fx+ it 1) (fx+ bad (rwad-case! c it)))))
+
+;; Random gradients, with +Inf at index 3 on every ninth iteration.
+(def- gnorm-fill! ((c int) (g int) (it i64) (n i64) (bf bool) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((r (f32* (rf c) 3.0))
+           (v (if (and (fx= (fxmod it 9) 0) (fx= i 3)) (f32-bits->f64 (hx32 "0x7F800000")) r)))
+      (if bf (u16w! g (fx* i 2) (fxshr (f64->f32-bits v) 16)) (fb! g i v))
+      (gnorm-fill! c g it n bf (fx+ i 1)))))
+
+;; Allocates and fills gradient slices t..k-1.
+(def- gnorm-alloc! ((c int) (gp int) (nn int) (k i64) (bf bool) (it i64) (t i64)) -> i64 !ffi
+  (if (fx>= t k) 0
+    (let* ((n (nxm c 300)) (g (c-calloc (fx+ n 1) 4)))
+      (wr! gp t g) (wr! nn t n)
+      (gnorm-fill! c g it n bf 0)
+      (gnorm-alloc! c gp nn k bf it (fx+ t 1)))))
+
+(def- gnorm-free! ((gp int) (k i64) (t i64)) -> i64 !ffi
+  (if (fx>= t k) 0 (progn (c-free (ffi-read-ptr gp (fx* t 8))) (gnorm-free! gp k (fx+ t 1)))))
+
+;; One leaf call per tensor, then the finalising call with no gradient. True when every call returns 1.
+(def- gnorm-leaf! ((st int) (gp int) (nn int) (k i64) (bf bool) (fl i64) (mx f64) (t i64) (ok bool)) -> bool !ffi
+  (if (fx> t k) ok
+    (let* ((last (fx= t k)) (n (if last 0 (narrow (rd nn t)))) (g (if last 0 (ffi-read-ptr gp (fx* t 8))))
+           (mode (fxor (if last 4 (b01 bf)) (fxor (if (bit? fl 1) 2 0) (if (bit? fl 2) 8 0))))
+           (rc (pml-gnorm-cpu st 256 g (fx* n (if bf 2 4)) n mode mx)))
+      (gnorm-leaf! st gp nn k bf fl mx (fx+ t 1) (and ok (fx= rc 1))))))
+
+;; One grad-norm case; returns 1 on a mismatch.
+(def- gnorm-case! ((c int) (it i64)) -> i64 !ffi
+  (let* ((k (fx+ 1 (fxmod it 4))) (bf (bit? it 1)) (fl (fxand (fxshr it 1) 3))
+         (mx (if (fx= (fxmod it 5) 0) 0.0 (f64* 0.5 (f64 (fx+ 1 (fxmod it 3))))))
+         (s0 (c-calloc 1 256)) (s1 (c-malloc 256)) (gp (c-malloc 32)) (nn (c-malloc 32)))
+    (fb! s0 13 (f32+ 0.5 (f32r (f64 (fxmod it 4))))) (db! s0 0 (f64* (f64 (fxmod it 3)) 0.125))
+    (u32w! s0 8 (b01 (fx= (fxmod it 7) 0)))
+    (c-memcpy s1 s0 256)
+    (gnorm-alloc! c gp nn k bf it 0)
+    (old-gnorm! s0 k gp nn bf mx fl)
+    (let* ((rcs (gnorm-leaf! s1 gp nn k bf fl mx 0 t)) (ok (and rcs (same? s0 s1 256))))
+      (gnorm-free! gp k 0)
+      (c-free s0) (c-free s1) (c-free gp) (c-free nn)
+      (b01 (not ok)))))
+
+(def- parity-gnorm! ((c int) (it i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx>= it 48) (progn (print (cat "PARITY gnorm " (str bad) " " (str it))) 0)
+    (parity-gnorm! c (fx+ it 1) (fx+ bad (gnorm-case! c it)))))
+
+;; Random values of dtype dt in [-amp, amp), with rare tiny, overflowing and subnormal ones.
+(def- fill-fp! ((c int) (p int) (n i64) (dt i64) (amp f64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((v0 (f32* (f32* (rf c) amp) (if (fx= (nxm c 13) 0) (f32r 1e-6) 1.0)))
+           (v (if (fx= (nxm c 29) 0) (if (fx= (nxm c 2) 1) (f32r 7.0e4) (f32r 1e-41)) v0)))
+      (old-st! p i v dt)
+      (fill-fp! c p n dt amp (fx+ i 1)))))
+
+;; Indices in [-2, V + 2), as i32 or i64.
+(def- emb-vals-fill! ((c int) (vals int) (nl i64) (nv i64) (wide bool) (i i64)) -> i64 !ffi
+  (if (fx>= i nl) 0
+    (let ((v (fx- (nxm c (fx+ nv 4)) 2)))
+      (if wide (ffi-write-i64 vals (fx* i 8) v) (u32w! vals (fx* i 4) v))
+      (emb-vals-fill! c vals nl nv wide (fx+ i 1)))))
+
+;; CSR offsets 0..B: mostly increasing by 0..3, sometimes -1, L + 3, or a step back.
+(def- emb-offs-fill! ((c int) (offs int) (nb i64) (nl i64) (wide bool) (cur i64) (b i64)) -> i64 !ffi
+  (if (fx> b nb) 0
+    (let* ((bad (cond ((fx= (nxm c 11) 0) -1) ((fx= (nxm c 13) 0) (fx+ nl 3)) (t nil)))
+           (step (if (null bad) (let* ((up (nxm c 4)) (down (b01 (fx= (nxm c 9) 0)))) (fx- up down)) 0))
+           (o (if (null bad) (fx+ cur step) bad)))
+      (if wide (ffi-write-i64 offs (fx* b 8) o) (u32w! offs (fx* b 4) o))
+      (emb-offs-fill! c offs nb nl wide (fx+ cur step) (fx+ b 1)))))
+
+;; The same random bytes in both output buffers.
+(def- emb-prefill! ((c int) (o1 int) (o2 int) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((b (narrow (u64-and (nx c) 255))))
+      (ffi-write-u8 o1 i b) (ffi-write-u8 o2 i b)
+      (emb-prefill! c o1 o2 n (fx+ i 1)))))
+
+;; Writes the 128-byte table descriptor.
+(def- emb-desc! ((d int) (p0 int) (vals int) (offs int) (w int) (out int) (nv i64) (nd i64) (nl i64) (nb i64) (fl i64)) -> i64 !ffi
+  (progn (c-memset d 0 128)
+         (wr! d 0 p0) (wr! d 1 vals) (wr! d 2 offs) (wr! d 3 w) (wr! d 4 out)
+         (wr! d 5 nv) (wr! d 6 nd) (wr! d 7 nl) (wr! d 8 nb) (wr! d 9 fl)))
+
+;; Descriptor flag word.
+(def- emb-flags ((mean bool) (hw bool) (vw bool) (ow bool) (dt0 i64) (dto i64) (dtw i64)) -> i64
+  (fxor (fxor (fxor (b01 mean) (fxshl (b01 hw) 1)) (fxor (fxshl (b01 vw) 2) (fxshl (b01 ow) 3)))
+        (fxor (fxshl dt0 4) (fxor (fxshl dto 6) (fxshl dtw 8)))))
+
+;; Element size of dtype dt.
+(def- dt-size ((dt i64)) -> i64 (if (fx= dt 0) 4 2))
+
+;; One random embedding-bag case; returns 1 on a mismatch.
+(def- emb-case! ((c int) (it i64)) -> i64 !ffi
+  (let* ((bwd (bit? it 1)) (vw (bit? it 2)) (ow (bit? it 4)) (hw (fx= (nxm c 3) 0)) (mean (fx= (nxm c 2) 1))
+         (nv (nxm c 40)) (nd (fx+ 1 (nxm c 9))) (nb (nxm c 13)) (nl (nxm c 30))
+         (dt0 (nxm c 3)) (dto (if bwd 0 (nxm c 3))) (dtw (nxm c 3))
+         (n0 (fx* (if bwd nb nv) nd)) (nout (fx* (if bwd nv nb) nd))
+         (p0 (c-calloc (fx+ n0 1) 4)) (w (c-calloc (fx+ nl 1) 4))
+         (o1 (c-calloc (fx+ nout 1) 4)) (o2 (c-calloc (fx+ nout 1) 4))
+         (vals (c-calloc (fx+ nl 1) 8)) (offs (c-calloc (fx+ nb 2) 8)) (d (c-malloc 128)))
+    (fill-fp! c p0 n0 dt0 3.0 0) (fill-fp! c w nl dtw 2.0 0)
+    (emb-vals-fill! c vals nl nv vw 0)
+    (emb-offs-fill! c offs nb nl ow 0 0)
+    (emb-prefill! c o1 o2 (fx* nout 4) 0)
+    (emb-desc! d p0 vals offs (if hw w 0) o1 nv nd nl nb (emb-flags mean hw vw ow dt0 dto dtw))
+    (old-emb! d bwd)
+    (let* ((rc (pml-emb-cpu d 128 p0 (fx* n0 (dt-size dt0)) vals (fx* nl (if vw 8 4)) offs (fx* (fx+ nb 1) (if ow 8 4))
+                            (if hw w 0) (if hw (fx* nl (dt-size dtw)) 0) o2 (fx* nout (dt-size dto)) (b01 bwd)))
+           (ok (and (fx= rc 1) (same? o1 o2 (fx* nout 4)))))
+      (c-free p0) (c-free w) (c-free o1) (c-free o2) (c-free vals) (c-free offs) (c-free d)
+      (b01 (not ok)))))
+
+(def- parity-emb! ((c int) (it i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx>= it 400) (progn (print (cat "PARITY emb " (str bad) " " (str it))) 0)
+    (parity-emb! c (fx+ it 1) (fx+ bad (emb-case! c it)))))
+
+;; Boundary f32 bit patterns stored in the first rows of the codec table.
+(def- codec-specs () -> (list i64)
+  (list (hx32 "0x00000000") (hx32 "0x80000000") (hx32 "0x00000001") (hx32 "0x007FFFFF") (hx32 "0x00800000")
+        (hx32 "0x33000000") (hx32 "0x33000001") (hx32 "0x337FFFFF") (hx32 "0x387FC000") (hx32 "0x387FE000")
+        (hx32 "0x38800000") (hx32 "0x477FE000") (hx32 "0x477FEFFF") (hx32 "0x477FF000") (hx32 "0x47800000")
+        (hx32 "0x7F7FFFFF") (hx32 "0x7F800000") (hx32 "0xFF800000") (hx32 "0x7FC00001") (hx32 "0x7F800001")
+        (hx32 "0x3F7FFFFF") (hx32 "0x3F808000") (hx32 "0x3F818000") (hx32 "0xC77FF000")))
+
+;; Rows i..4095: random bits (exponent 96..159 when narrow-exp), or the next boundary pattern; vals[i] = offs[i] = i.
+(def- codec-fill! ((c int) (tab int) (vals int) (offs int) (narrow-exp bool) (mask int) (sp (list i64)) (i i64)) -> i64 !ffi
+  (if (fx>= i 4096) 0
+    (let* ((u0 (narrow (u64-and (nx c) (hx "0xFFFFFFFF"))))
+           (u (if narrow-exp (narrow (u64-or (u64-and u0 mask) (u64-shl (fx+ 96 (nxm c 64)) 23))) u0)))
+      (u32w! tab (fx* i 4) (if (null sp) u (car sp))) (u32w! vals (fx* i 4) i) (u32w! offs (fx* i 4) i)
+      (codec-fill! c tab vals offs narrow-exp mask (if (null sp) nil (cdr sp)) (fx+ i 1)))))
+
+;; Stores the table through dtype dto on both sides; returns 1 on a bad status or a mismatch.
+(def- codec-dto! ((d int) (tab int) (vals int) (offs int) (q1 int) (q2 int) (dto i64)) -> i64 !ffi
+  (progn
+    (emb-desc! d tab vals offs 0 q1 4096 1 4096 4096 (fxshl dto 6))
+    (old-emb! d nil)
+    (let ((rc (pml-emb-cpu d 128 tab (fx* 4096 4) vals (fx* 4096 4) offs (fx* (fx+ 4096 1) 4) 0 0 q2 (fx* 4096 2) 0)))
+      (b01 (not (and (fx= rc 1) (same? q1 q2 (fx* 4096 2))))))))
+
+(def- parity-codec-lp! ((c int) (d int) (tab int) (vals int) (offs int) (q1 int) (q2 int) (it i64) (bad i64)) -> i64 (!io !ffi)
+  (if (fx>= it 128) (progn (print (cat "PARITY emb_codec " (str bad) " " (str (fx* it (fx* 2 4096))))) 0)
+    (progn
+      (codec-fill! c tab vals offs (fx= (fxmod it 3) 1) (hx "0x807FFFFF") (codec-specs) 0)
+      (u32w! offs (fx* 4096 4) 4096)
+      (let* ((b1 (codec-dto! d tab vals offs q1 q2 1)) (b2 (codec-dto! d tab vals offs q1 q2 2)))
+        (parity-codec-lp! c d tab vals offs q1 q2 (fx+ it 1) (fx+ bad (fx+ b1 b2)))))))
+
+;; f16 / bf16 stores of random and boundary f32 bit patterns.
+(def- parity-codec! ((c int)) -> i64 (!io !ffi)
+  (let* ((tab (c-calloc 4096 4)) (vals (c-calloc 4096 4)) (offs (c-calloc (fx+ 4096 1) 4))
+         (q1 (c-calloc 4096 2)) (q2 (c-calloc 4096 2)) (d (c-malloc 128)))
+    (parity-codec-lp! c d tab vals offs q1 q2 0 0)
+    (c-free tab) (c-free vals) (c-free offs) (c-free q1) (c-free q2) (c-free d) 0))
+
+;; Special value k of dtype dt: quiet NaN, signalling NaN, negative NaN, +Inf.
+(def- special ((dt i64) (k i64)) -> i64
+  (hx32 (nth k (cond ((fx= dt 0) (list "0x7FC00001" "0x7F800005" "0xFFC12345" "0x7F800000"))
+                     ((fx= dt 1) (list "0x7E01" "0x7C05" "0xFE55" "0x7C00"))
+                     (t (list "0x7FC1" "0x7F81" "0xFFD5" "0x7F80"))))))
+(def- raw! ((p int) (i i64) (dt i64) (v i64)) -> i64 !ffi (if (fx= dt 0) (u32w! p (fx* i 4) v) (u16w! p (fx* i 2) v)))
+
+;; Replaces about a third of the table with special values.
+(def- nan-table! ((c int) (p0 int) (n0 i64) (dt0 i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n0) 0
+    (progn (if (fx= (nxm c 3) 0) (raw! p0 i dt0 (special dt0 (nxm c 4))) 0)
+           (nan-table! c p0 n0 dt0 (fx+ i 1)))))
+
+;; Every weight is a special value (k = 0..3) or 0 (k = 4, 5).
+(def- nan-weights! ((c int) (w int) (nl i64) (dtw i64) (p i64)) -> i64 !ffi
+  (if (fx>= p nl) 0
+    (let ((k (nxm c 6))) (raw! w p dtw (if (fx> k 3) 0 (special dtw k))) (nan-weights! c w nl dtw (fx+ p 1)))))
+
+(def- nan-vals! ((c int) (vals int) (nl i64) (nv i64) (p i64)) -> i64 !ffi
+  (if (fx>= p nl) 0 (progn (u32w! vals (fx* p 4) (nxm c nv)) (nan-vals! c vals nl nv (fx+ p 1)))))
+
+;; True when the element bits a are a NaN of any payload.
+(def- nan-bits? ((a i64) (dto i64)) -> bool
+  (cond ((fx= dto 0) (fx> (fxand a (hx32 "0x7FFFFFFF")) (hx32 "0x7F800000")))
+        ((fx= dto 1) (fx> (fxand a (hx32 "0x7FFF")) (hx32 "0x7C00")))
+        (t (fx> (fxand a (hx32 "0x7FFF")) (hx32 "0x7F80")))))
+
+;; Compares outputs i..n-1: same NaN class, and equal bits when not NaN. Returns (mismatches . NaNs).
+(def- nan-compare ((o1 int) (o2 int) (dto i64) (n i64) (i i64) (bad i64) (nans i64)) -> (pair i64 i64) !ffi
+  (if (fx>= i n) (cons bad nans)
+    (let* ((a (if (fx= dto 0) (ffi-read-u32 o1 (fx* i 4)) (ffi-read-u16 o1 (fx* i 2))))
+           (b (if (fx= dto 0) (ffi-read-u32 o2 (fx* i 4)) (ffi-read-u16 o2 (fx* i 2))))
+           (na (nan-bits? a dto)) (nb (nan-bits? b dto)))
+      (nan-compare o1 o2 dto n (fx+ i 1)
+        (fx+ bad (b01 (if na (not nb) (or nb (not (fx= a b)))))) (fx+ nans (b01 na))))))
+
+;; One NaN-classification case on reused buffers (bufs = p0 w o1 o2 vals offs d); returns (mismatches . NaNs).
+(def- nan-case! ((c int) (bufs (list int)) (it i64)) -> (pair i64 i64) !ffi
+  (let* ((bwd (bit? it 1)) (mean (bit? it 2)) (dt0 (fxmod (fxshr it 2) 3)) (dtw (fxmod (fxshr it 3) 3))
+         (dto (if bwd 0 (fxmod (fxshr it 4) 3))) (nv 5) (nd 3) (nb 4) (nl 9)
+         (n0 (fx* (if bwd nb nv) nd)) (nout (fx* (if bwd nv nb) nd))
+         (p0 (nth 0 bufs)) (w (nth 1 bufs)) (o1 (nth 2 bufs)) (o2 (nth 3 bufs)) (vals (nth 4 bufs)) (offs (nth 5 bufs))
+         (d (nth 6 bufs)))
+    (fill-fp! c p0 n0 dt0 3.0 0) (fill-fp! c w nl dtw 2.0 0)
+    (nan-table! c p0 n0 dt0 0) (nan-weights! c w nl dtw 0) (nan-vals! c vals nl nv 0)
+    (u32w! offs 0 0) (u32w! offs 4 3) (u32w! offs 8 5) (u32w! offs 12 5) (u32w! offs 16 9)
+    (c-memset o1 (hx32 "0x5A") (fx* 4 64)) (c-memset o2 (hx32 "0x5A") (fx* 4 64))
+    (emb-desc! d p0 vals offs w o1 nv nd nl nb (emb-flags mean t nil nil dt0 dto dtw))
+    (old-emb! d bwd)
+    (let ((rc (pml-emb-cpu d 128 p0 (fx* n0 (dt-size dt0)) vals (fx* nl 4) offs (fx* (fx+ nb 1) 4)
+                           w (fx* nl (dt-size dtw)) o2 (fx* nout (dt-size dto)) (b01 bwd))))
+      (nan-compare o1 o2 dto nout 0 (b01 (not (fx= rc 1))) 0))))
+
+(def- parity-nan-lp! ((c int) (bufs (list int)) (it i64) (bad i64) (n i64) (nans i64)) -> i64 (!io !ffi)
+  (if (fx>= it 192)
+    (progn (print (cat "PARITY emb_nan " (str bad) " " (str n) " " (str (b01 (fx> nans 0))))) 0)
+    (let ((r (nan-case! c bufs it)))
+      (parity-nan-lp! c bufs (fx+ it 1) (fx+ bad (car r)) (fx+ n (if (bit? it 1) 15 12)) (fx+ nans (cdr r))))))
+
+(def- free-all! ((ps (list int))) -> i64 !ffi (if (null ps) 0 (progn (c-free (car ps)) (free-all! (cdr ps)))))
+
+;; Multi-operand NaNs with different payloads, plus Inf * 0.
+(def- parity-nan! ((c int)) -> i64 (!io !ffi)
+  (let ((bufs (list (c-calloc 4 64) (c-calloc 4 16) (c-malloc (fx* 4 64)) (c-malloc (fx* 4 64)) (c-calloc 16 4) (c-calloc 8 4)
+                    (c-malloc 128))))
+    (parity-nan-lp! c bufs 0 0 0 0)
+    (free-all! bufs)))
+
+;; ---------------------------------------------------------------------------
+;; Muon CPU leaf: skip, scale, LR from state, bad arguments. All tensors are 3 x 5 (15 f32, 60 bytes).
+;; ---------------------------------------------------------------------------
+
+;; Buffers of the CPU probes; m0 / b0 / md0 hold copies, ma / mb the two scaled results.
+(struct CpuB (m int) (g int) (b int) (md int) (m0 int) (b0 int) (md0 int) (ma int) (mb int) (ws int) (st int))
+
+(def- cpub-new () -> CpuB !ffi
+  (make-cpub (c-calloc 15 4) (c-calloc 15 4) (c-calloc 15 4) (c-calloc 15 4) (c-calloc 15 4) (c-calloc 15 4)
+             (c-calloc 15 4) (c-calloc 15 4) (c-calloc 15 4) (c-calloc 1 8192) (c-calloc 1 256)))
+(def- cpub-free! ((q CpuB)) -> i64 !ffi
+  (free-all! (list (cpub-m q) (cpub-g q) (cpub-b q) (cpub-md q) (cpub-m0 q) (cpub-b0 q) (cpub-md0 q) (cpub-ma q)
+                   (cpub-mb q) (cpub-ws q) (cpub-st q))))
+
+;; Steps tensor ti of io with full-size slices and the state (st, stn).
+(def- step! ((io int) (q CpuB) (ti int) (st int) (stn i64)) -> i64 !ffi
+  (pml-muon-cpu io (ion 1) ti (cpub-m q) 60 (cpub-g q) 60 (cpub-b q) 60 (cpub-md q) 60 (cpub-ws q) 8192 st stn))
+
+;; True when the first 15 f32 of p are finite / zero.
+(def- finite15? ((p int) (i i64)) -> bool !ffi (if (fx>= i 15) t (and (fin? (fb p i)) (finite15? p (fx+ i 1)))))
+(def- zero15? ((p int) (i i64)) -> bool !ffi (if (fx>= i 15) t (and (f64= (fb p i) 0.0) (zero15? p (fx+ i 1)))))
+
+(def- skip-fill! ((c int) (q CpuB) (i i64)) -> i64 !ffi
+  (if (fx>= i 15) 0
+    (let* ((v (rf c)) (gv (f32+ (rf c) 2.0)) (bv (rf c)))
+      (fb! (cpub-m q) i v) (fb! (cpub-m0 q) i v) (fb! (cpub-md q) i v) (fb! (cpub-md0 q) i v)
+      (fb! (cpub-g q) i gv) (fb! (cpub-b q) i bv) (fb! (cpub-b0 q) i bv)
+      (skip-fill! c q (fx+ i 1)))))
+
+;; found_inf + ZERO_GRAD: gradients are zeroed and nothing else changes.
+(def- cpu-skip! ((c int) (io int) (q CpuB)) -> i64 (!io !ffi)
+  (progn
+    (setup! io 1 (fxor 1 8) 0.02 0.9 5.0 1e-7 0.0 0) (tens! io 0 (base0) 3 5 0 nil) (state! io (state0) 256)
+    (let ((rp (plan0 io 1)) (st (cpub-st q)))
+      (skip-fill! c q 0)
+      (c-memset st 0 256) (fb! st 5 1.0) (ffi-write-u8 st 96 2)
+      (let ((rs (step! io q 0 st 256)))
+        (print (cat "CPU skip_zg " (str rp) " " (str rs) " " (str (b01 (zero15? (cpub-g q) 0))) " "
+                    (str (b01 (and (same? (cpub-m q) (cpub-m0 q) 60) (same? (cpub-b q) (cpub-b0 q) 60)
+                                   (same? (cpub-md q) (cpub-md0 q) 60))))))
+        0))))
+
+(def- scale-fill! ((c int) (q CpuB) (sc f64) (i i64)) -> i64 !ffi
+  (if (fx>= i 15) 0
+    (let* ((v (rf c)) (gv (f32* (rf c) sc)))
+      (fb! (cpub-m q) i v) (fb! (cpub-md q) i v) (fb! (cpub-g q) i gv) (fb! (cpub-b q) i 0.0)
+      (scale-fill! c q sc (fx+ i 1)))))
+
+;; One step from a fixed seed with gradients scaled by sc; the new master goes to out.
+(def- scale-step! ((c int) (io int) (q CpuB) (sc f64) (out int)) -> i64 !ffi
+  (progn
+    (setup! io 1 0 0.1 0.0 5.0 1e-30 0.0 0) (tens! io 0 (base0) 3 5 0 nil)
+    (ffi-write-u64 c 0 (hx "0x1234567"))
+    (scale-fill! c q sc 0)
+    (c-memcpy (cpub-m0 q) (cpub-m q) 60)
+    (let ((rc (step! io q 0 0 0))) (c-memcpy out (cpub-m q) 60) rc)))
+
+;; Gradients scaled by exactly 2^66 give the bit-identical step.
+(def- cpu-scale! ((c int) (io int) (q CpuB)) -> i64 (!io !ffi)
+  (let* ((r0 (scale-step! c io q 1.0 (cpub-ma q))) (r1 (scale-step! c io q 73786976294838206464.0 (cpub-mb q))))
+    (print (cat "CPU scale " (str r0) " " (str r1) " " (str (b01 (same? (cpub-ma q) (cpub-mb q) 60))) " "
+                (str (b01 (finite15? (cpub-mb q) 0))) " " (str (b01 (not (same? (cpub-mb q) (cpub-m0 q) 60))))))
+    0))
+
+(def- lr-fill! ((c int) (q CpuB) (i i64)) -> i64 !ffi
+  (if (fx>= i 15) 0
+    (let* ((v (rf c)) (gv (rf c)) (bv (rf c)))
+      (fb! (cpub-m q) i v) (fb! (cpub-m0 q) i v) (fb! (cpub-md q) i v) (fb! (cpub-g q) i gv) (fb! (cpub-b q) i bv)
+      (lr-fill! c q (fx+ i 1)))))
+
+;; LR_FROM_STATE with an unusable rate acts as lr = 0, so the master stays bit-identical.
+(def- lr-case! ((c int) (io int) (q CpuB) (lr f64)) -> bool !ffi
+  (progn
+    (setup! io 1 32 0.1 0.9 5.0 1e-7 0.5 0) (tens! io 0 (base0) 3 5 0 nil)
+    (lr-fill! c q 0)
+    (c-memset (cpub-st q) 0 256) (db! (cpub-st q) 88 lr)
+    (and (fx= (step! io q 0 (cpub-st q) 256) 1) (same? (cpub-m q) (cpub-m0 q) 60) (finite15? (cpub-b q) 0))))
+
+(def- cpu-lr! ((c int) (io int) (q CpuB)) -> i64 (!io !ffi)
+  (let* ((ok1 (lr-case! c io q (bits->f64 (hx "0x7FF8000000000000")))) (ok2 (lr-case! c io q 1e300)) (ok3 (lr-case! c io q -1.0))
+         (m (cpub-m q)) (g (cpub-g q)) (b (cpub-b q)) (md (cpub-md q)) (ws (cpub-ws q)))
+    (setup! io 1 0 0.1 0.9 5.0 1e-7 0.0 0) (tens! io 0 (base0) 3 5 0 nil)
+    (let* ((r1 (step! io q 0 0 256))
+           (r2 (pml-muon-cpu io (ion 1) 0 0 60 g 60 b 60 md 60 ws 8192 0 0))
+           (r3 (pml-muon-cpu 0 (ion 1) 0 m 60 g 60 b 60 md 60 ws 8192 0 0))
+           (r4 (pml-muon-cpu io 792 0 m 60 g 60 b 60 md 60 ws 8192 0 0))
+           (r5 (pml-muon-cpu io (ion 1) 0 m 60 g 60 b 60 md 60 0 8192 0 0)))
+      (print (cat "CPU lr_state " (str (b01 (and ok1 ok2 ok3))) " " (str r1) " " (str r2) " " (str r3) " " (str r4) " " (str r5)))
+      0)))
+
+;; K / ti caps (no record-offset wrap), and USE_NORM / LR_FROM_STATE with a short or missing state.
+(def- cpu-hostile! ((io int) (q CpuB)) -> i64 (!io !ffi)
+  (let ((st (cpub-st q)))
+    (setup! io 1 0 0.1 0.9 5.0 1e-7 0.0 0) (tens! io 0 (base0) 3 5 0 nil) (c-memset st 0 256)
+    (wr! io 0 (u64-shl 1 57))
+    (let ((h0 (step! io q (hx32 "0x00E38E38E38E38E4") 0 0)))
+      (wr! io 0 (u64+ (u64-shl 1 60) 1))
+      (let ((h1 (step! io q (u64-shl 1 60) 0 0)))
+        (wr! io 0 1) (wr! io 1 1)
+        (let ((h2 (step! io q 0 st 128)))
+          (wr! io 1 32)
+          (let ((h3 (step! io q 0 st 128)))
+            (wr! io 1 1)
+            (let ((h4 (step! io q 0 0 0)))
+              (print (cat "CPU hostile " (str h0) " " (str h1) " " (str h2) " " (str h3) " " (str h4)))
+              0)))))))
+
+(def- cpu-cases! ((c int) (io int)) -> i64 (!io !ffi)
+  (let ((q (cpub-new)))
+    (cpu-skip! c io q) (cpu-scale! c io q) (cpu-lr! c io q) (cpu-hostile! io q)
+    (cpub-free! q)))
+
+;; ---------------------------------------------------------------------------
+;; O(K) warm-hit compare (mode 3) against a filled blob, crafted headers, and CUDA size-only (mode 4).
+;; ---------------------------------------------------------------------------
+
+;; Restores io from src and selects mode.
+(def- restore! ((io int) (src int) (mode i64)) -> i64 !ffi (progn (c-memcpy io src (io-bytes)) (wr! io 7 mode)))
+
+;; True when every io byte from word 10 on equals src.
+(def- outputs-same? ((io int) (src int)) -> bool !ffi
+  (same? (u64+ io (fx* 10 8)) (u64+ src (fx* 10 8)) (fx- (io-bytes) (fx* 10 8))))
+
+;; Changes one input field; every change must miss.
+(def- cmp-mutate! ((io int) (fld i64)) -> i64 !ffi
+  (cond ((fx= fld 0) (wr! io 1 (fxor 4 128)))
+        ((fx= fld 1) (db! io 16 0.03))
+        ((fx= fld 2) (wr! io 8 (u64+ (rd io 8) 256)))
+        ((fx= fld 3) (wr! io 9 512))
+        ((fx= fld 4) (wr! io 95 (u64-or (rd io 95) 256)))
+        ((fx= fld 5) (wr! io (rw 1 0) (u64+ (rd io (rw 1 0)) 256)))
+        ((fx= fld 6) (wr! io (rw 0 1) (u64+ (rd io (rw 0 1)) 4)))
+        ((fx= fld 7) (wr! io (rw 0 2) (u64+ (rd io (rw 0 2)) 1)))
+        ((fx= fld 8) (wr! io (rw 0 (fx+ 4 3)) (u64-or (rd io (rw 0 (fx+ 4 3))) 256)))
+        ((fx= fld 9) (progn (wr! io (rw 0 16) 70) (wr! io (rw 0 17) 3)))
+        ((fx= fld 10) (wr! io (rw 1 17) 1))
+        (t (wr! io 0 1))))
+
+;; Number of the 12 single-field changes that miss (return 0).
+(def- cmp-misses ((io int) (io0 int) (bl int) (db i64) (fld i64) (miss i64)) -> i64 !ffi
+  (if (fx>= fld 12) miss
+    (progn (restore! io io0 3) (cmp-mutate! io fld)
+           (cmp-misses io io0 bl db (fx+ fld 1) (fx+ miss (b01 (fx= (pml-muon-plan io (ion 2) bl db) 0)))))))
+
+;; Runs a compare of k tensors against the crafted blob cp: it must return 0 and leave io[10..] untouched.
+(def- craft-miss? ((io int) (src int) (saved int) (k i64) (cp int) (db i64)) -> bool !ffi
+  (progn (restore! io src 3) (c-memcpy saved io (io-bytes))
+         (let ((rc (pml-muon-plan io (ion k) cp db))) (and (fx= rc 0) (outputs-same? io saved)))))
+
+;; Bad ns (header word 13) and zero nch / nmm / tot on the 2-tensor blob.
+(def- craft2? ((io int) (io0 int) (saved int) (cp int) (bl int) (db i64) (i i64) (ok bool)) -> bool !ffi
+  (if (fx>= i 8) ok
+    (progn
+      (c-memcpy cp bl db)
+      (cond ((fx= i 0) (wr! cp 13 0)) ((fx= i 1) (wr! cp 13 13)) ((fx= i 2) (wr! cp 13 1000))
+            ((fx= i 3) (wr! cp 13 (u64-not 0))) ((fx= i 4) (wr! cp 13 6))
+            ((fx= i 5) (wr! cp 1 0)) ((fx= i 6) (wr! cp 3 0)) (t (wr! cp 14 0)))
+      (let ((miss (craft-miss? io io0 saved 2 cp db))) (craft2? io io0 saved cp bl db (fx+ i 1) (and ok miss))))))
+
+;; Changes one of the other header words of the 1 x 1 blob.
+(def- craft1-mutate! ((cp int) (bl int) (i i64)) -> i64 !ffi
+  (cond ((fx= i 0) (wr! cp 1 2)) ((fx= i 1) (wr! cp 3 2)) ((fx= i 2) (wr! cp 5 2))
+        ((fx= i 3) (wr! cp 14 (u64-not 0)))
+        ((fx= i 4) (wr! cp 14 (u64+ (rd bl 14) 256)))
+        ((fx= i 5) (wr! cp 2 (u64+ (rd bl 2) 8)))
+        ((fx= i 6) (wr! cp 4 (u64+ (rd bl 4) 8)))
+        ((fx= i 7) (wr! cp 6 (u64+ (rd bl 6) 8)))
+        ((fx= i 8) (wr! cp 15 (u64+ (rd bl 15) 8)))
+        ((fx= i 9) (wr! cp 8 (u64-xor (rd bl 8) 1)))
+        ((fx= i 10) (wr! cp 9 (u64-xor (rd bl 9) 1)))
+        ((fx= i 11) (wr! cp 10 (u64-xor (rd bl 10) 1)))
+        ((fx= i 12) (wr! cp 11 (u64-xor (rd bl 11) 1)))
+        ((fx= i 13) (wr! cp 12 (u64-xor (rd bl 12) 4)))
+        ((fx= i 14) (wr! cp 0 2))
+        (t (wr! cp 7 (u64+ (rd bl 7) 256)))))
+(def- craft1-lp? ((io int) (io1 int) (saved int) (cp int) (bl int) (db i64) (i i64) (ok bool)) -> bool !ffi
+  (if (fx>= i 16) ok
+    (progn (c-memcpy cp bl db) (craft1-mutate! cp bl i)
+           (let ((miss (craft-miss? io io1 saved 1 cp db))) (craft1-lp? io io1 saved cp bl db (fx+ i 1) (and ok miss))))))
+
+;; A 1 x 1 blob hits as filled, and misses after each of the 16 header changes.
+(def- craft1? ((io int) (saved int)) -> bool !ffi
+  (let ((io1 (c-malloc (io-bytes))))
+    (setup! io 1 4 0.02 0.9 5.0 1e-7 0.0 1) (tens! io 0 (base0) 1 1 0 nil) (c-memcpy io1 io (io-bytes))
+    (let* ((r10 (plan0 io 1)) (db (narrow (rd io 10))) (bl (c-calloc 1 (fx+ db 8))) (cp (c-calloc 1 (fx+ db 8)))
+           (r11 (pml-muon-plan io (ion 1) bl db)) (_r (restore! io io1 3)) (hit (pml-muon-plan io (ion 1) bl db))
+           (ok (craft1-lp? io io1 saved cp bl db 0 (and (fx= r10 1) (fx= r11 1) (fx= hit 2)))))
+      (c-free bl) (c-free cp) (c-free io1)
+      ok)))
+
+;; Mode 4 rejection: word w of the 2-tensor io set to v.
+(def- mode4-bad ((io int) (io0 int) (w i64) (v int)) -> i64 !ffi (progn (restore! io io0 4) (wr! io w v) (plan0 io 2)))
+
+;; Mode 4 sizing followed by one mode 1 fill equals the two-call path (ref holds its first 95 io words).
+(def- mode4! ((io int) (io0 int) (ref int) (bl int) (db i64)) -> i64 (!io !ffi)
+  (let ((bl4 (c-calloc 1 (fx+ db 8))))
+    (restore! io io0 4)
+    (let* ((sz (plan0 io 2)) (db4 (narrow (rd io 10))) (_m (wr! io 7 1)) (fl (pml-muon-plan io (ion 2) bl4 db4))
+           (eq (and (fx= sz 1) (fx= db4 db) (fx= fl 1) (same? bl4 bl db)
+                    (same? (u64+ io (fx* 10 8)) (u64+ ref (fx* 10 8)) (fx* (fx- 95 10) 8))))
+           (dt (mode4-bad io io0 (rw 0 3) (fxor 8 512))) (ne (mode4-bad io io0 (rw 0 2) 999))
+           (nb (mode4-bad io io0 (rw 0 1) 8)) (st (mode4-bad io io0 9 128)))
+      (print (cat "MODE4 " (str (b01 eq)) " " (str dt) " " (str ne) " " (str nb) " " (str st)))
+      (c-free bl4) 0)))
+
+(def- cmp-cases! ((io int)) -> i64 (!io !ffi)
+  (let ((io0 (c-malloc (io-bytes))) (saved (c-malloc (io-bytes))) (ref (c-malloc (fx* 95 8))))
+    (setup! io 2 4 0.02 0.9 5.0 1e-7 0.0 1)
+    (tens! io 1 (tens! io 0 (base0) 3 70 8 nil) 65 2 0 nil)
+    (state! io (state0) 256) (c-memcpy io0 io (io-bytes))
+    (let* ((r0 (plan0 io 2)) (db (narrow (rd io 10))) (bl (c-calloc 1 (fx+ db 8))) (cp (c-calloc 1 (fx+ db 8)))
+           (r1 (pml-muon-plan io (ion 2) bl db)))
+      (c-memcpy ref io (fx* 95 8)) (c-memcpy cp bl db)
+      (restore! io io0 3)
+      (let* ((hit (pml-muon-plan io (ion 2) bl db))
+             (out-eq (and (u64= (rd io 10) (rd ref 10)) (u64= (rd io 11) (rd ref 11))
+                          (same? (u64+ io (fx* 13 8)) (u64+ ref (fx* 13 8)) (fx* (fx- 95 13) 8)) (u64= (rd io 16) 18)))
+             (miss (cmp-misses io io0 bl db 0 0)) (_r (restore! io io0 3))
+             (short (pml-muon-plan io (ion 2) bl (fx- db 8))) (null-blob (plan0 io 2)) (_m (wr! io 7 2))
+             (mode2 (pml-muon-plan io (ion 2) bl db))
+             (craft2 (craft2? io io0 saved cp bl db 0 t)) (craft1 (craft1? io saved)) (_c (c-memcpy cp bl db)))
+        (print (cat "CMP " (str r0) " " (str r1) " " (str hit) " " (str (b01 out-eq)) " " (str miss) " " (str short) " "
+                    (str null-blob) " " (str mode2) " " (str (b01 (same? bl cp db))) " " (str (b01 craft2)) " " (str (b01 craft1))))
+        (mode4! io io0 ref bl db)
+        (c-free bl) (c-free cp) (c-free io0) (c-free saved) (c-free ref) 0))))
+
+;; ---------------------------------------------------------------------------
+;; O(K) radix overlap check: 1025 and 2049 permuted spans over all 8 address byte lanes.
+;; ---------------------------------------------------------------------------
+
+(def- radix-identity! ((perm int) (k i64) (t i64)) -> i64 !ffi
+  (if (fx>= t k) 0 (progn (wr! perm t t) (radix-identity! perm k (fx+ t 1)))))
+(def- radix-shuffle! ((c int) (perm int) (t i64)) -> i64 !ffi
+  (if (fx< t 1) 0
+    (let* ((j (nxm c (fx+ t 1))) (a (rd perm t)) (b (rd perm j)))
+      (wr! perm t b) (wr! perm j a) (radix-shuffle! c perm (fx- t 1)))))
+
+;; Tightly touching spans of tensors t..k-1; every seventh tensor shares the previous read-only gradient.
+(def- radix-layout! ((io int) (perm int) (k i64) (t i64)) -> i64 !ffi
+  (if (fx>= t k) 0
+    (let* ((id (narrow (rd perm t)))
+           (lanes (fxor (fxshl (fxand id 15) 40) (fxshl (fxand (fxshr id 4) 31) 24)))
+           (m (u64-or (if (bit? id 1) (u64-shl 1 63) 0) (u64-or lanes (u64+ (hx "0x10000") (fx* id 180)))))
+           (b (u64+ m 60)) (g0 (u64+ b 60)) (md (u64+ g0 30))
+           (g (if (and (fx> t 0) (fx= (fxmod t 7) 0)) (rd io (rw (fx- t 1) 4)) g0)))
+      (slot! io t 0 m 60 15 512) (slot! io t 1 g 30 15 (fxor 8 512))
+      (slot! io t 2 b 60 15 512) (slot! io t 3 md 30 15 (fxor 8 512))
+      (wr! io (rw t 16) 3) (wr! io (rw t 17) 5)
+      (radix-layout! io perm k (fx+ t 1)))))
+
+;; Plans with word w set to v, then restores the word. True when the plan reports an overlap (-6).
+(def- overlap? ((io int) (k i64) (w i64) (v int)) -> bool !ffi
+  (let ((save (rd io w)))
+    (wr! io w v)
+    (let ((rc (plan0 io k))) (wr! io w save) (fx= rc -6))))
+
+(def- radix-case? ((c int) (io int) (k i64) (seed int)) -> bool !ffi
+  (let ((perm (c-malloc (fx* 512 8))))
+    (radix-identity! perm k 0) (ffi-write-u64 c 0 seed) (radix-shuffle! c perm (fx- k 1))
+    (setup! io k 0 0.02 0.9 5.0 1e-7 0.0 1)
+    (radix-layout! io perm k 0)
+    (state! io (hx "0x7FFF000010000000") 256)
+    (c-free perm)
+    (let* ((clean (fx= (plan0 io k) 1))
+           ;; Buried 2-byte write-read overlap between distant tensors.
+           (buried (overlap? io k (rw 17 8) (u64+ (rd io (rw 213 4)) 28)))
+           ;; Last tensor's master over the end of the state.
+           (state (overlap? io k (rw (fx- k 1) 0) (u64+ (rd io 8) 252)))
+           ;; Equal starts: a read on a write, then a write on a write.
+           (read-write (overlap? io k (rw 5 4) (rd io (rw 200 0))))
+           (write-write (overlap? io k (rw 5 0) (rd io (rw 200 0)))))
+      (and clean buried state read-write write-write))))
+
+(def- radix-cases! ((c int) (io int)) -> i64 (!io !ffi)
+  (let* ((ok1 (radix-case? c io 256 (hx "0xDEADBEEF87654321"))) (ok2 (radix-case? c io 512 (hx "0xCAFEBABE12345678"))))
+    (print (cat "RADIX " (str (b01 (and ok1 ok2)))))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; NULL-base slices, short io and overflowing byte products: an error code, never a fault.
+;; ---------------------------------------------------------------------------
+
+;; Rowwise leaf call with lr 0.1, eps 1e-6, wd 0 and no state.
+(def- rwad-probe ((d int) (w int) (f int) (n i64) (an i64) (ls int)) -> i64 !ffi
+  (pml-rwad-cpu d 64 w n f n f an 0 0 ls 128 (f32r 0.1) (f32r 1e-6) 0.0))
+
+;; Embedding leaf call on one n-byte buffer f with no weights.
+(def- emb-probe ((d int) (f int) (n i64) (bwd i64)) -> i64 !ffi (pml-emb-cpu d 128 f n f n f n 0 0 f n bwd))
+
+(def- null-probes! ((io int) (d int) (st int) (ls int) (ws int) (f int)) -> i64 (!io !ffi)
+  (progn
+    (setup! io 1 0 0.02 0.9 5.0 1e-7 0.0 0) (tens! io 0 (base0) 3 5 0 nil)
+    (let* ((r0 (pml-muon-plan 0 (ion 1) 0 0)) (r1 (pml-muon-plan io (ion 1) 0 64))
+           (r2 (pml-muon-cpu io (ion 1) 0 f 60 0 60 f 60 f 60 ws 8192 0 0))
+           (r3 (pml-gnorm-cpu 0 256 0 0 0 4 0.0)) (r4 (pml-gnorm-cpu st 256 0 64 16 0 0.0))
+           (r5 (rwad-probe 0 f f 64 4 ls)) (r6 (rwad-probe d 0 f 64 4 ls))
+           (r7 (emb-probe 0 f 64 0)) (r8 (pml-emb-cpu d 128 0 64 f 64 f 64 0 0 f 64 0))
+           (r9 (pml-emb-cpu d 128 f 64 f 64 f 64 0 64 f 64 0)) (r10 (pml-emb-cpu d 128 f 64 f 64 f 64 0 0 0 64 1)))
+      (print (cat "NULL " (str r0) " " (str r1) " " (str r2) " " (str r3) " " (str r4) " " (str r5) " " (str r6) " "
+                  (str r7) " " (str r8) " " (str r9) " " (str r10)))
+      0)))
+
+;; Embedding descriptor with only V D L B set.
+(def- emb-dims ((nv int) (nd int) (nl int) (nb int)) -> int !ffi
+  (let ((d (c-calloc 16 8))) (wr! d 5 nv) (wr! d 6 nd) (wr! d 7 nl) (wr! d 8 nb) d))
+
+;; Rowwise V D 4 >= 2^64; embedding V D overflow, V D = 2^63, and B = INT64_MAX (B D wraps).
+(def- hostile-products! ((f int) (ls int)) -> i64 (!io !ffi)
+  (let ((rows (c-calloc 8 8)) (em (emb-dims (u64-shl 1 40) (u64-shl 1 40) 1 1)) (e2 (emb-dims (u64-shl 1 62) 2 1 1))
+        (e3 (emb-dims 1 2 1 (hx "0x7FFFFFFFFFFFFFFF"))))
+    (wr! rows 3 (u64-shl 1 31)) (wr! rows 4 (u64-shl 1 31))
+    (let* ((r0 (rwad-probe rows f f 256 256 ls)) (r1 (emb-probe em f 256 0)) (r2 (emb-probe em f 256 1))
+           (r3 (emb-probe e2 f 256 0)) (r4 (emb-probe e2 f 256 1)) (r5 (emb-probe e3 f 256 0)))
+      (print (cat "HOSTILE " (str r0) " " (str r1) " " (str r2) " " (str r3) " " (str r4) " " (str r5)))
+      (free-all! (list rows em e2 e3)))))
+
+(def- bad-slices! ((io int)) -> i64 (!io !ffi)
+  (let ((d (c-calloc 16 8)) (st (c-calloc 1 256)) (ls (c-calloc 1 128)) (ws (c-calloc 1 8192)) (f (c-calloc 64 4)))
+    (null-probes! io d st ls ws f)
+    (hostile-products! f ls)
+    (free-all! (list d st ls ws f))))
+
+;; ---------------------------------------------------------------------------
+;; Blobs for ptx_interp: tensors in one synthetic buffer at 2^52, after the workspace.
+;; ---------------------------------------------------------------------------
+
+(def- interp-ba () -> int (u64-shl 1 52))
+
+;; Lays out the (R C dtype) tensors from t on; returns the end.
+(def- lay! ((io int) (shapes (list (list i64))) (t i64) (p int)) -> int !ffi
+  (if (null shapes) p
+    (let ((s (car shapes))) (lay! io (cdr shapes) (fx+ t 1) (tens! io t p (nth 0 s) (nth 1 s) (nth 2 s) nil)))))
+
+;; acc plus every blob word as low and high u32.
+(def- s-halves ((blob int) (n i64) (i i64) (acc str)) -> str !ffi
+  (if (fx>= i n) acc
+    (s-halves blob n (fx+ i 1)
+      (cat acc " " (str (ffi-read-u32 blob (fx* i 8))) " " (str (ffi-read-u32 blob (fx+ (fx* i 8) 4)))))))
+
+;; acc plus the 4 k slot addresses relative to the buffer.
+(def- s-offsets ((io int) (k i64) (i i64) (acc str)) -> str !ffi
+  (if (fx>= i (fx* 4 k)) acc
+    (s-offsets io k (fx+ i 1)
+      (cat acc " " (str (u64- (rd io (rw (fx/ i 4) (fx* 4 (fxmod i 4)))) (interp-ba)))))))
+
+;; Prints the IBLOB / ITOFF / ILAUNCH lines (tagged with sfx) for shapes; ws-pad widens the workspace gap.
+(def- interp! ((io int) (sfx str) (shapes (list (list i64))) (ns f64) (ws-pad i64)) -> i64 (!io !ffi)
+  (let ((k (length shapes)))
+    (setup! io k (fxor 4 32) 0.5 0.9 ns 1e-7 0.1 1)
+    (state! io (lay! io shapes 0 (base0)) 256)
+    (if (not (fx= (plan0 io k) 1)) (progn (print (cat "IBLOB" sfx " fail")) 0)
+      (let* ((tb (al (u64+ (rd io 11) ws-pad))) (p (lay! io shapes 0 (u64+ (interp-ba) tb))) (_s (state! io p 256))
+             (db (narrow (rd io 10))) (blob (c-calloc 1 (fx+ db 8))))
+        (if (or (ffi-ptr-null? blob) (not (fx= (plan0 io k) 1)) (not (fx= (pml-muon-plan io (ion k) blob (narrow (rd io 10))) 1)))
+          (print (cat "IBLOB" sfx " fail"))
+          (progn
+            (print (cat "IBLOB" sfx " " (str (rd io 10)) " " (str (rd io 11)) " " (str (u64- (u64+ p 256) (interp-ba)))
+                        (s-halves blob (fx/ db 8) 0 "")))
+            (print (cat "ITOFF" sfx " " (str (u64- (rd io 8) (interp-ba))) (s-offsets io k 0 "")))
+            (print (cat "ILAUNCH" sfx (s-launch io 0 "")))))
+        (c-free blob) 0))))
+
+;; ---------------------------------------------------------------------------
+;; Valid layouts, and the max(R, C) = 2^30 column-tile boundary on both sides.
+;; ---------------------------------------------------------------------------
+
+;; Tensors t..16 of the mixed layout: every third gradient is f32, tensor 3 has model = master.
+(def- lay17! ((io int) (shapes (list (list i64))) (t i64) (p int)) -> int !ffi
+  (if (null shapes) p
+    (let ((s (car shapes)))
+      (lay17! io (cdr shapes) (fx+ t 1) (tens! io t p (nth 0 s) (nth 1 s) (if (fx= (fxmod t 3) 0) 0 8) (fx= t 3))))))
+
+;; One r x c tensor with a bf16 gradient, ns = 1.
+(def- edge! ((io int) (nm str) (r i64) (c i64)) -> i64 (!io !ffi)
+  (progn (setup! io 1 0 0.02 0.9 1.0 1e-7 0.0 1) (tens! io 0 (base0) r c 8 nil) (hostile! io nm 1)))
+
+(def- layout-cases! ((io int)) -> i64 (!io !ffi)
+  (let ((g30 (fxshl 1 30)))
+    (setup! io 1 4 0.02 0.95 5.0 1e-7 0.01 1) (tens! io 0 (base0) 3 5 8 nil) (plan-case! io "k1" 1 t)
+    (setup! io 17 (fxor 128 8) 0.01 0.9 5.0 1e-7 0.1 1)
+    (lay17! io '((1 1) (64 64) (65 64) (64 65) (3 200) (200 3) (129 1) (1 129) (17 33) (33 17)
+                 (128 192) (192 128) (2 2) (7 130) (130 7) (63 63) (5 5)) 0 (base0))
+    (plan-case! io "k17" 17 t)
+    (setup! io 1 0 0.02 0.0 1.0 1e-7 0.0 1) (tens! io 0 (base0) 4096 4096 8 nil) (hostile! io "big" 1)
+    (setup! io 2 32 0.02 0.5 12.0 1e-3 0.0 0)
+    (tens! io 1 (tens! io 0 (base0) 10 3 0 t) 3 10 0 nil) (state! io (state0) 256)
+    (plan-case! io "cpu_state" 2 t)
+    (edge! io "cols_2p30" 1 g30) (edge! io "rows_2p30" g30 1)
+    (edge! io "cols_over" 1 (fx+ g30 1)) (edge! io "rows_over" (fx+ g30 1) 1)))
+
+;; ---------------------------------------------------------------------------
+;; Hostile plans: hyperparameters, state slot, dtypes, residency, alignment, overflow, overlap, CPU step bounds.
+;; ---------------------------------------------------------------------------
+
+;; One 3 x 5 f32 tensor with the given flags and hyperparameters.
+(def- hyper! ((io int) (nm str) (fl i64) (lr f64) (mom f64) (ns f64) (eps f64) (wd f64)) -> i64 (!io !ffi)
+  (progn (setup! io 1 fl lr mom ns eps wd 1) (tens! io 0 (base0) 3 5 0 nil) (hostile! io nm 1)))
+
+(def- hyper-cases! ((io int)) -> i64 (!io !ffi)
+  (progn
+    (hyper! io "flag_scaler" 2 0.02 0.9 5.0 1e-7 0.0)
+    (hyper! io "flag_64" 64 0.02 0.9 5.0 1e-7 0.0)
+    (hyper! io "flag_16" 16 0.02 0.9 5.0 1e-7 0.0)
+    (hyper! io "flag_256" 256 0.02 0.9 5.0 1e-7 0.0)
+    (hyper! io "lr_nan" 0 (bits->f64 (hx "0x7FF8000000000000")) 0.9 5.0 1e-7 0.0)
+    (hyper! io "lr_neg" 0 -1.0 0.9 5.0 1e-7 0.0)
+    (hyper! io "mom_one" 0 0.02 1.0 5.0 1e-7 0.0)
+    (hyper! io "ns_zero" 0 0.02 0.9 0.0 1e-7 0.0)
+    (hyper! io "ns_13" 0 0.02 0.9 13.0 1e-7 0.0)
+    (hyper! io "ns_frac" 0 0.02 0.9 2.5 1e-7 0.0)
+    (hyper! io "eps_zero" 0 0.02 0.9 5.0 0.0 0.0)
+    (hyper! io "wd_neg" 0 0.02 0.9 5.0 1e-7 -0.5)
+    (hyper! io "wd_inf" 0 0.02 0.9 5.0 1e-7 (bits->f64 (hx "0x7FF0000000000000")))
+    (hyper! io "state_missing" 32 0.02 0.9 5.0 1e-7 0.0)
+    (hyper! io "norm_missing" 1 0.02 0.9 5.0 1e-7 0.0)
+    (hyper! io "lr_big" 0 1e100 0.9 5.0 1e-7 0.0)
+    (hyper! io "lr_max" 0 1e38 0.9 5.0 1e-7 0.0)
+    (hyper! io "eps_tiny" 0 0.02 0.9 5.0 1e-50 0.0)
+    (hyper! io "eps_min" 0 0.02 0.9 5.0 1e-37 0.0)
+    (hyper! io "eps_big" 0 0.02 0.9 5.0 1e39 0.0)
+    (hyper! io "wd_big" 0 0.02 0.9 5.0 1e-7 1e39)
+    (hyper! io "wd_max" 0 0.02 0.9 5.0 1e-7 1e38)))
+
+;; Valid USE_NORM plan with a state slot, one word set to v.
+(def- state-case! ((io int) (nm str) (w i64) (v int)) -> i64 (!io !ffi)
+  (progn (setup! io 1 1 0.02 0.9 5.0 1e-7 0.0 1) (tens! io 0 (base0) 3 5 0 nil) (state! io (state0) 256)
+         (wr! io w v) (hostile! io nm 1)))
+
+(def- state-cases! ((io int)) -> i64 (!io !ffi)
+  (progn
+    (state-case! io "state_ok" 9 256)
+    (state-case! io "state_bf16" 95 (fxor 8 512))
+    (state-case! io "state_ro" 95 (fxor 512 256))
+    (state-case! io "state_residency" 95 0)
+    (state-case! io "state_short" 9 252)
+    (state-case! io "state_misaligned" 8 (u64+ (state0) 4))
+    (state-case! io "state_wrap" 8 (hx "0xFFFFFFFFFFFFFF00"))))
+
+;; Valid ZERO_GRAD plan of a bf16 3 x 5 tensor; the slot words read below are those of this layout.
+(def- tensor-setup! ((io int)) -> i64 !ffi
+  (progn (setup! io 1 8 0.02 0.9 5.0 1e-7 0.0 1) (tens! io 0 (base0) 3 5 8 nil) 0))
+(def- tensor-case! ((io int) (nm str) (w i64) (v int)) -> i64 (!io !ffi)
+  (progn (tensor-setup! io) (wr! io w v) (hostile! io nm 1)))
+
+;; Like tensor-case!, with v relative to word src: v = io[src] op x (op: 0 add, 1 or, 2 and-not).
+(def- tensor-rel! ((io int) (nm str) (w i64) (src i64) (op i64) (x int)) -> i64 (!io !ffi)
+  (progn (tensor-setup! io)
+         (let ((v (rd io src)))
+           (wr! io w (cond ((fx= op 0) (u64+ v x)) ((fx= op 1) (u64-or v x)) (t (u64-and v (u64-not x))))))
+         (hostile! io nm 1)))
+
+(def- tensor-cases! ((io int)) -> i64 (!io !ffi)
+  (progn
+    (tensor-case! io "master_bf16" (rw 0 3) (fxor 8 512))
+    (tensor-case! io "grad_f16" (rw 0 (fx+ 4 3)) (fxor 7 512))
+    (tensor-case! io "model_dtype" (rw 0 (fx+ 12 3)) (fxor 0 512))
+    (tensor-case! io "numel" (rw 0 (fx+ 8 2)) 14)
+    (tensor-case! io "nbytes" (rw 0 1) 59)
+    (tensor-rel! io "ro_master" (rw 0 3) (rw 0 3) 1 256)
+    (tensor-rel! io "ro_grad_zg" (rw 0 (fx+ 4 3)) (rw 0 (fx+ 4 3)) 1 256)
+    (tensor-rel! io "cuda_mismatch" (rw 0 (fx+ 8 3)) (rw 0 (fx+ 8 3)) 2 512)
+    (tensor-case! io "null_ptr" (rw 0 12) 0)
+    (tensor-rel! io "misaligned_f32" (rw 0 0) (rw 0 0) 0 2)
+    (tensor-rel! io "misaligned_bf16" (rw 0 4) (rw 0 4) 0 1)
+    (tensor-setup! io) (wr! io (rw 0 8) (hx "0xFFFFFFFFFFFFFFF0")) (wr! io (rw 0 (fx+ 8 1)) 60) (hostile! io "wrap" 1)
+    (tensor-case! io "rows_zero" (rw 0 16) 0)
+    (tensor-setup! io) (wr! io (rw 0 16) 2147483647) (wr! io (rw 0 17) 2) (hostile! io "overflow" 1)
+    (tensor-rel! io "overlap_buf" (rw 0 8) (rw 0 0) 0 4)
+    (tensor-setup! io) (state! io (u64+ (rd io (rw 0 8)) 8) 256) (hostile! io "overlap_state" 1)
+    (tensor-setup! io) (wr! io (rw 0 12) (rd io (rw 0 0))) (wr! io (rw 0 (fx+ 12 1)) 60)
+    (hostile! io "model_eq_master_bf16" 1)))
+
+;; Two tensors, the second reading its gradient from word src of the first.
+(def- shared-grad! ((io int) (nm str) (fl i64) (src i64)) -> i64 (!io !ffi)
+  (progn (setup! io 2 fl 0.02 0.9 5.0 1e-7 0.0 1) (tens! io 1 (tens! io 0 (base0) 3 5 0 nil) 5 3 0 nil)
+         (wr! io (rw 1 4) (rd io (rw 0 src))) (hostile! io nm 2)))
+
+;; State slot on the gradient: CPU steps that consume the round write it (-6), all others only read it.
+(def- state-on-grad! ((io int) (nm str) (fl i64) (cuda i64)) -> i64 (!io !ffi)
+  (progn (setup! io 1 fl 0.02 0.9 5.0 1e-7 0.0 cuda) (tens! io 0 (base0) 8 8 0 nil) (state! io (rd io (rw 0 4)) 256)
+         (hostile! io nm 1)))
+
+;; CPU step with a short master, a tensor index past K, and a short workspace.
+(def- cpu-short! ((io int)) -> i64 (!io !ffi)
+  (let ((q (cpub-new)))
+    (setup! io 1 0 0.02 0.9 5.0 1e-7 0.0 0) (tens! io 0 (base0) 3 5 0 nil)
+    (let* ((m (cpub-m q)) (g (cpub-g q)) (b (cpub-b q)) (md (cpub-md q)) (ws (cpub-ws q)) (rc (plan0 io 1))
+           (r1 (pml-muon-cpu io (ion 1) 0 m 56 g 60 b 60 md 60 ws 8192 0 0)) (r2 (step! io q 1 0 0))
+           (r3 (pml-muon-cpu io (ion 1) 0 m 60 g 60 b 60 md 60 ws 16 0 0)))
+      (print (cat "CASE cpu_short " (str rc) " " (str r1) " " (str r2) " " (str r3)))
+      (cpub-free! q))))
+
+(def- hostile-cases! ((io int)) -> i64 (!io !ffi)
+  (progn
+    (setup! io 0 0 0.02 0.9 5.0 1e-7 0.0 1) (hostile! io "k0" 0)
+    (setup! io 513 0 0.02 0.9 5.0 1e-7 0.0 1) (hostile! io "k513" 513)
+    (setup! io 1 0 0.02 0.9 5.0 1e-7 0.0 1) (tens! io 0 (base0) 3 5 0 nil)
+    (print (cat "CASE io_short " (str (pml-muon-plan io (fx- (ion 1) 16) 0 0))))
+    (setup! io 1 0 0.02 0.9 5.0 1e-7 0.0 1) (tens! io 0 (base0) 3 5 0 nil) (wr! io 7 5) (hostile! io "mode_bad" 1)
+    (hyper-cases! io) (state-cases! io) (tensor-cases! io)
+    (shared-grad! io "x_grad_on_master" 0 0) (shared-grad! io "shared_grad_read" 0 4) (shared-grad! io "shared_grad_zg" 8 4)
+    (setup! io 1 0 0.02 0.9 5.0 1e-7 0.0 1) (tens! io 0 (base0) 3 5 0 t) (hostile! io "model_eq_master_f32" 1)
+    (state-on-grad! io "cpu_state_eq_grad_consume" 1 0) (state-on-grad! io "cpu_state_eq_grad_noadv" (fxor 1 64) 0)
+    (state-on-grad! io "cpu_state_eq_grad_lr" 32 0) (state-on-grad! io "cuda_state_eq_grad_consume" 1 1)
+    (cpu-short! io)))
+
+;; ---------------------------------------------------------------------------
+;; Entry.
+;; ---------------------------------------------------------------------------
+
+(def main () -> i64 (!io !ffi)
+  (let ((io (c-calloc (io-words) 8)) (c (c-malloc 8)))
+    (ffi-write-u64 c 0 (hx "0x9E3779B97F4A7C15"))
+    (layout-cases! io)
+    (hostile-cases! io)
+    (cpu-cases! c io)
+    (cmp-cases! io)
+    (radix-cases! c io)
+    (bad-slices! io)
+    (interp! io "" '((3 5 0) (7 2 8) (2 3 0) (66 65 0)) 5.0 0)
+    ;; 64 x 68 with ns = 2 covers whole and mixed tiles, both ping-pong pages, and a tail below 32.
+    (interp! io "2" '((64 68 0)) 2.0 256)
+    (parity-rwad! c 0 0)
+    (parity-gnorm! c 0 0)
+    (parity-emb! c 0 0)
+    (parity-codec! c)
+    (parity-nan! c)
+    (c-free io) (c-free c) 0))

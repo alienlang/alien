@@ -12,9 +12,9 @@
 ;;;   Gate 3: Fail-closed #ifndef ALIEN_ML_HAVE_VULKAN_OPS_LEAVES -> #error on BOTH
 ;;;           ext/ml/rt_vulkan_ops.c and ext/ml/rt_vulkan_dispatch.c, plus GCC/Clang -Werror matrix.
 ;;;   Gate 4: Direct 17/17 Pure-Alien C-ABI driver linked with rt_vulkan_ops_leaves.o.
-;;;   Gate 5: C11 differential oracle + unaligned +1B & randomized stress + host rt_vulkan_ops.c /
-;;;           rt_vulkan_dispatch.c integration under GCC -fstack-protector-all, trapping UBSan,
-;;;           and Valgrind Memcheck (0 errors, 0 definite leaks).
+;;;   Gate 5: Pure-Alien parity driver: reference checks + unaligned +1B & randomized stress + host rt_vulkan_ops.c /
+;;;           rt_vulkan_dispatch.c integration under GCC -fstack-protector-all, trapping UBSan, the configured
+;;;           compiler, and Valgrind Memcheck (0 errors, 0 definite leaks).
 
 (import sh :as sh)
 (import valgrind_support :as vgs)
@@ -1057,376 +1057,61 @@
           nil))
       t)))
 
-;; Pure-Alien direct C-ABI driver exercising all 17 vkops_* exports.
-(def- cabi-driver-src () -> str
-  (string-join
-    (list
-      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
-      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
-      "(extern-c c-copy-err \"vkops_copy_err\" ((d c-ptr) (dl i64) (m c-ptr) (ml i64)) -> i64)"
-      "(extern-c c-fmt-err \"vkops_format_vk_err\" ((d c-ptr) (dl i64) (m c-ptr) (ml i64) (vr i64)) -> i64)"
-      "(extern-c c-ids-ok \"vkops_embed_ids_ok\" ((p c-ptr) (pl i64) (t i64) (v i64) (k i64)) -> i64)"
-      "(extern-c c-job-chk \"vkops_job_check\" ((op i64) (ho i64) (ob i64) (n i64)) -> i64)"
-      "(extern-c c-dev-score \"vkops_dev_score\" ((av i64) (dt i64) (qf i64) (mt i64)) -> i64)"
-      "(extern-c c-has-ext \"vkops_has_ext\" ((e c-ptr) (el i64) (n i64) (s c-ptr) (sl i64)) -> i64)"
-      "(extern-c c-qfam \"vkops_compute_family\" ((q c-ptr) (ql i64) (nq i64)) -> i64)"
-      "(extern-c c-pmem \"vkops_pick_memory\" ((m c-ptr) (ml i64)) -> i64)"
-      "(extern-c c-lim \"vkops_check_limits\" ((l c-ptr) (ll i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c c-bsz \"vkops_buf_size\" ((nb i64) (mr i64)) -> i64)"
-      "(extern-c c-sfind \"vkops_slot_find\" ((b c-ptr) (bl i64) (m c-ptr) (ml i64) (ma i64)) -> i64)"
-      "(extern-c c-scmt \"vkops_slot_commit\" ((s c-ptr) (sl i64) (b c-ptr) (bl i64) (m c-ptr) (ml i64) (ix i64)) -> i64)"
-      "(extern-c c-sfree \"vkops_slot_free\" ((s c-ptr) (sl i64) (b c-ptr) (bl i64) (m c-ptr) (ml i64) (h i64)) -> i64)"
-      "(extern-c c-spop \"vkops_slot_pop\" ((b c-ptr) (bl i64)) -> i64)"
-      "(extern-c c-xfer \"vkops_validate_xfer\" ((s c-ptr) (sl i64) (h i64) (nb i64) (hp i64)) -> i64)"
-      "(extern-c c-info \"vkops_pack_info\" ((o c-ptr) (ol i64) (p c-ptr) (pl i64) (m c-ptr) (ml i64)) -> i64)"
-      "(extern-c c-prep \"vkops_prepare_op\" ((s c-ptr) (sl i64) (r c-ptr) (rl i64) (o c-ptr) (ol i64) (no i64)) -> i64)"
-      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"CABI FAIL: \" msg))))"
-      "(def- pu32! ((p i64) (o i64) (u i64)) -> bool !ffi"
-      "  (ffi-write-u8 p o (fxand u 255)) (ffi-write-u8 p (fx+ o 1) (fxand (fxshr u 8) 255))"
-      "  (ffi-write-u8 p (fx+ o 2) (fxand (fxshr u 16) 255)) (ffi-write-u8 p (fx+ o 3) (fxand (fxshr u 24) 255)) t)"
-      "(def- put-str! ((p i64) (o i64) (s str) (i i64)) -> bool !ffi"
-      "  (if (fx>= i (len s)) t (progn (ffi-write-u8 p (fx+ o i) (byte s i)) (put-str! p o s (fx+ i 1)))))"
-      "(def- eq-str? ((p i64) (s str) (i i64)) -> bool !ffi"
-      "  (if (fx>= i (len s)) (fx= (ffi-read-u8 p i) 0)"
-      "    (and (fx= (ffi-read-u8 p i) (byte s i)) (eq-str? p s (fx+ i 1)))))"
-      "(def- zero64! ((p i64) (i i64) (n i64)) -> bool !ffi"
-      "  (if (fx>= i n) t (progn (ffi-write-i64 p (fx* i 8) 0) (zero64! p (fx+ i 1) n))))"
-      "(def- fill-slots! ((slots i64) (bmp i64) (meta i64) (hs i64) (i i64)) -> bool (!io !ffi)"
-      "  (if (fx>= i 4096) t"
-      "    (let ((idx (c-sfind bmp 528 meta 160 0)))"
-      "      (chk! \"4096-slot monotonic idx\" (fx= idx i))"
-      "      (ffi-write-i64 slots (fx* idx 64) (fx+ 100 idx))"
-      "      (ffi-write-i64 slots (fx+ (fx* idx 64) 24) 64)"
-      "      (ffi-write-i64 hs (fx* idx 8) (c-scmt slots 262144 bmp 528 meta 160 idx))"
-      "      (fill-slots! slots bmp meta hs (fx+ i 1)))))"
-      "(def main () -> i64 (!io !ffi)"
-      "  ;; 1. vkops_copy_err & vkops_format_vk_err"
-      "  (let ((dst (c-calloc 64 1)) (msg (c-calloc 32 1)))"
-      "    (put-str! msg 0 \"vkFail\" 0)"
-      "    (chk! \"copy_err 0-cap\" (fx= (c-copy-err dst 0 msg 6) 0))"
-      "    (chk! \"copy_err exact\" (and (fx= (c-copy-err dst 64 msg 6) 6) (eq-str? dst \"vkFail\" 0)))"
-      "    (chk! \"copy_err trunc\" (and (fx= (c-copy-err dst 4 msg 6) 3) (eq-str? dst \"vkF\" 0)))"
-      "    (chk! \"fmt_err vr=0\" (and (fx= (c-fmt-err dst 64 msg 6 0) 6) (eq-str? dst \"vkFail\" 0)))"
-      "    (chk! \"fmt_err vr=-4\" (and (fx= (c-fmt-err dst 64 msg 6 -4) 20) (eq-str? dst \"vkFail (VkResult -4)\" 0)))"
-      "    (chk! \"fmt_err vr=INT32_MIN\" (and (fx= (c-fmt-err dst 64 msg 6 -2147483648) 29) (eq-str? dst \"vkFail (VkResult -2147483648)\" 0)))"
-      "    (chk! \"fmt_err vr=INT32_MAX\" (and (fx= (c-fmt-err dst 64 msg 6 2147483647) 28) (eq-str? dst \"vkFail (VkResult 2147483647)\" 0)))"
-      "    (chk! \"fmt_err tight cap=12\" (and (fx= (c-fmt-err dst 12 msg 6 -4) 11) (eq-str? dst \"vkFail (VkR\" 0)))"
-      "    (c-free dst) (c-free msg))"
-      "  ;; 2. vkops_embed_ids_ok (unknown kind -> U32 parity) & vkops_job_check (precedence parity)"
-      "  (let ((b (c-calloc 32 1)))"
-      "    (chk! \"ids T=0 ok\" (fx= (c-ids-ok b 0 0 10 0) 1))"
-      "    (pu32! b 0 0) (pu32! b 4 9) (chk! \"ids u32 ok\" (fx= (c-ids-ok b 8 2 10 0) 1))"
-      "    (chk! \"ids unknown kind=3 treated as u32 ok\" (fx= (c-ids-ok b 8 2 10 3) 1))"
-      "    (chk! \"ids unknown kind=-1 treated as u32 ok\" (fx= (c-ids-ok b 8 2 10 -1) 1))"
-      "    (pu32! b 4 10) (chk! \"ids unknown kind=3 oob reject\" (fx= (c-ids-ok b 8 2 10 3) 0))"
-      "    (pu32! b 4 4294967295) (chk! \"ids i32 -1 reject even V>2^31\" (fx= (c-ids-ok b 8 2 3000000000 1) 0))"
-      "    (ffi-write-i64 b 0 0) (ffi-write-i64 b 8 99) (chk! \"ids i64 ok\" (fx= (c-ids-ok b 16 2 100 2) 1))"
-      "    (ffi-write-i64 b 8 -1) (chk! \"ids i64 neg reject\" (fx= (c-ids-ok b 16 2 100 2) 0))"
-      "    (c-free b))"
-      "  (chk! \"job_check out_bytes=0 noop\" (fx= (c-job-chk 0 0 0 0) 1))"
-      "  (chk! \"job_check null out -> -2\" (fx= (c-job-chk 0 0 16 4) -2))"
-      "  (chk! \"job_check unknown op deferred to run() -> 0\" (and (fx= (c-job-chk -1 1 16 4) 0) (fx= (c-job-chk 15 1 16 4) 0)))"
-      "  (chk! \"job_check copy_strided -> seed(2)\" (fx= (c-job-chk 13 1 16 0) 2))"
-      "  (chk! \"job_check cast odd exact vs trailing\" (and (fx= (c-job-chk 11 1 6 3) 0) (fx= (c-job-chk 11 1 8 3) 2) (fx= (c-job-chk 11 1 8 4) 0) (fx= (c-job-chk 11 1 -1 3) 2)))"
-      "  ;; 3. device/ext/qfam/mem/limits/buf_size"
-      "  (chk! \"dev_score ranks\" (and (fx= (c-dev-score 4194304 2 0 0) 0) (fx= (c-dev-score 4198400 2 0 0) 5) (fx= (c-dev-score 4198400 1 0 0) 4) (fx= (c-dev-score 4198400 4 0 0) 2)))"
-      "  (let ((exts (c-calloc 2 260)) (nm (c-calloc 260 1)) (qf (c-calloc 2 24)) (mp (c-calloc 520 1)) (lim (c-calloc 504 1)) (caps (c-calloc 3 4)))"
-      "    (put-str! exts 260 \"VK_KHR_portability_subset\" 0) (put-str! nm 0 \"VK_KHR_portability_subset\" 0)"
-      "    (chk! \"has_ext match & clamp\" (and (fx= (c-has-ext exts 520 5000 nm 25) 1) (fx= (c-has-ext exts 260 5000 nm 25) 0)))"
-      "    (pu32! qf 0 1) (pu32! qf 4 2) (pu32! qf 24 2) (pu32! qf 28 1)"
-      "    (chk! \"compute_family -> 1\" (fx= (c-qfam qf 48 2) 1))"
-      "    (pu32! mp 0 2) (pu32! mp 4 6) (pu32! mp 12 14) (chk! \"pick_memory prefers cached\" (fx= (c-pmem mp 520) 1))"
-      "    (pu32! lim 32 40) (pu32! lim 36 100) (pu32! lim 216 2048) (pu32! lim 220 0) (pu32! lim 224 100000) (pu32! lim 232 256) (pu32! lim 236 64) (pu32! lim 240 16)"
-      "    (chk! \"check_limits ok\" (and (fx= (c-lim lim 504 caps 12) 1) (fx= (ffi-read-u32 caps 0) 100) (fx= (ffi-read-u32 caps 4) 65535)))"
-      "    (chk! \"buf_size\" (and (fx= (c-bsz 0 1024) 16) (fx= (c-bsz 17 1024) 32) (fx= (c-bsz -1 1024) -7) (fx= (c-bsz 2000 1024) -3)))"
-      "    (c-free exts) (c-free nm) (c-free qf) (c-free mp) (c-free lim) (c-free caps))"
-      "  ;; 4. O(1) slots, meta accounting, xfer, pack_info, prepare_op (all 15 ops + null copy desc)"
-      "  (let ((slots (c-calloc 4096 64)) (bmp (c-calloc 66 8)) (meta (c-calloc 160 1)) (hs (c-calloc 4096 8))"
-      "        (props (c-calloc 824 1)) (info (c-calloc 440 1)) (req (c-calloc 24 8)) (out (c-calloc 14 4)))"
-      "    (fill-slots! slots bmp meta hs 0)"
-      "    (chk! \"4096-slot full + meta\" (and (fx= (c-sfind bmp 528 meta 160 0) -2) (fx= (ffi-read-i64 meta 128) 4096) (fx= (ffi-read-i64 meta 136) 262144)))"
-      "    (pu32! meta 152 1) (chk! \"slot_find lost -> -5\" (fx= (c-sfind bmp 528 meta 160 0) -5)) (pu32! meta 152 0)"
-      "    (chk! \"free 137 & 63\" (and (fx= (c-sfree slots 262144 bmp 528 meta 160 (ffi-read-i64 hs (fx* 137 8))) 137)"
-      "                                (fx= (c-sfree slots 262144 bmp 528 meta 160 (ffi-read-i64 hs (fx* 63 8))) 63)"
-      "                                (fx= (c-sfind bmp 528 meta 160 0) 63) (fx= (ffi-read-i64 meta 128) 4094)))"
-      "    (pu32! meta 156 1)"
-      "    (chk! \"free wait_failed retires -> 4096\" (fx= (c-sfree slots 262144 bmp 528 meta 160 (ffi-read-i64 hs 0)) 4096))"
-      "    (pu32! meta 156 0)"
-      "    (let ((h1 (ffi-read-i64 hs 8)) (h2 (ffi-read-i64 hs 16)))"
-      "      (ffi-write-i64 slots 80 128) (ffi-write-i64 slots 144 128)"
-      "      (chk! \"validate_xfer\" (and (fx= (c-xfer slots 262144 h1 0 0) 4096) (fx= (c-xfer slots 262144 h1 16 0) -2) (fx= (c-xfer slots 262144 h1 128 1) 1) (fx= (c-xfer slots 262144 h1 129 1) -2)))"
-      "      (zero64! req 0 24) (ffi-write-i64 req 0 2) (ffi-write-i64 req 8 h1) (ffi-write-i64 req 16 0) (ffi-write-i64 req 24 h2)"
-      "      (ffi-write-i64 req 104 65535) (ffi-write-i64 req 112 65535) (ffi-write-i64 req 120 4) (ffi-write-i64 req 128 8)"
-      "      (chk! \"prepare_op rmsnorm opt dummy\" (and (fx= (c-prep slots 262144 req 192 out 56 (fxor 3 (fxshl 2 8))) 0) (fx= (ffi-read-u32 out 40) 4) (fx= (fxand (fxshr (ffi-read-i64 out 48) 13) 8191) 4096)))"
-      "      (zero64! req 0 24) (ffi-write-i64 req 0 13) (ffi-write-i64 req 8 h1) (ffi-write-i64 req 16 h2)"
-      "      (chk! \"prepare_op null_copy_desc valid handles -> -2\" (fx= (c-prep slots 262144 req 192 out 56 (fxor 2 65536)) -2))"
-      "      (ffi-write-i64 req 16 999999)"
-      "      (chk! \"prepare_op null_copy_desc bad handle -> -6\" (fx= (c-prep slots 262144 req 192 out 56 (fxor 2 65536)) -6)))"
-      "    (chk! \"slot_pop pops lowest retired 0\" (fx= (c-spop bmp 528) 0))"
-      "    (pu32! props 0 4198400) (pu32! props 324 1048576) (put-str! props 20 \"VkTest\" 0)"
-      "    (chk! \"pack_info ok\" (and (fx= (c-info info 440 props 824 meta 160) 0) (fx= (ffi-read-u32 info 384) 4198400) (fx= (ffi-read-u8 info 408) 1)))"
-      "    (c-free slots) (c-free bmp) (c-free meta) (c-free hs) (c-free props) (c-free info) (c-free req) (c-free out))"
-      "  (print \"[OK] Gate 4: Direct 17/17 Pure-Alien C-ABI driver passed\") 0)")
-    "\n"))
+;; Compiles the driver w30_pure_drivers/<name>.aln to an object in tmp, failing with the compiler's output.
+(def- compile-driver! ((tmp str) (name str)) -> str (!fs-ro !exec !try)
+  (let* ((obj (sh/path-join tmp (cat name ".o")))
+         (r (sh/exec-cmd (list (find-tool "alien") "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file"
+                               (cat "tests/ml/ffi/host_leaves/w30_pure_drivers/" name ".aln") "--out-obj" obj) "")))
+    (chk! (cat "compile " name " failed: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    obj))
 
-;; C11 differential oracle part 1: headers, all 17 externs, error/embed/job/device/ext/slot checks.
-(def- c-parity-probe-p1 () -> str
-  (string-join
-    (list
-      "#include <limits.h>"
-      "#include <stdbool.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#include \"ext/ml/rt_vulkan_dispatch.h\""
-      "extern int64_t vkops_copy_err(uint8_t *d, int64_t dl, const uint8_t *m, int64_t ml);"
-      "extern int64_t vkops_format_vk_err(uint8_t *d, int64_t dl, const uint8_t *m, int64_t ml, int64_t vr);"
-      "extern int64_t vkops_embed_ids_ok(const uint8_t *p, int64_t pl, int64_t t, int64_t v, int64_t k);"
-      "extern int64_t vkops_job_check(int64_t op, int64_t ho, int64_t ob, int64_t n);"
-      "extern int64_t vkops_dev_score(int64_t av, int64_t dt, int64_t qf, int64_t mt);"
-      "extern int64_t vkops_has_ext(const uint8_t *e, int64_t el, int64_t n, const uint8_t *s, int64_t sl);"
-      "extern int64_t vkops_compute_family(const uint8_t *q, int64_t ql, int64_t nq);"
-      "extern int64_t vkops_pick_memory(const uint8_t *m, int64_t ml);"
-      "extern int64_t vkops_check_limits(const uint8_t *l, int64_t ll, uint8_t *o, int64_t ol);"
-      "extern int64_t vkops_buf_size(int64_t nb, int64_t mr);"
-      "extern int64_t vkops_slot_find(const uint8_t *b, int64_t bl, const uint8_t *m, int64_t ml, int64_t ma);"
-      "extern int64_t vkops_slot_commit(uint8_t *s, int64_t sl, uint8_t *b, int64_t bl, uint8_t *m, int64_t ml, int64_t ix);"
-      "extern int64_t vkops_slot_free(uint8_t *s, int64_t sl, uint8_t *b, int64_t bl, uint8_t *m, int64_t ml, int64_t h);"
-      "extern int64_t vkops_slot_pop(uint8_t *b, int64_t bl);"
-      "extern int64_t vkops_validate_xfer(const uint8_t *s, int64_t sl, int64_t h, int64_t nb, int64_t hp);"
-      "extern int64_t vkops_pack_info(uint8_t *o, int64_t ol, const uint8_t *p, int64_t pl, const uint8_t *m, int64_t ml);"
-      "extern int64_t vkops_prepare_op(const uint8_t *s, int64_t sl, uint8_t *r, int64_t rl, uint8_t *o, int64_t ol, int64_t no);"
-      "static uint64_t rng_next(uint64_t *s) { uint64_t x = *s; x ^= x << 13; x ^= x >> 7; x ^= x << 17; return *s = x; }"
-      "static void wr32(uint8_t *p, size_t off, uint32_t v) { memcpy(p + off, &v, 4u); }"
-      "static void wr64(uint8_t *p, size_t off, uint64_t v) { memcpy(p + off, &v, 8u); }"
-      "static uint32_t rd32(const uint8_t *p, size_t off) { uint32_t v = 0; memcpy(&v, p + off, 4u); return v; }"
-      "static uint64_t rd64(const uint8_t *p, size_t off) { uint64_t v = 0; memcpy(&v, p + off, 8u); return v; }"
-      "static int ref_ids_ok(const uint8_t *p, uint32_t T, uint32_t V, int k) {"
-      "  if (T == 0u) return 1;"
-      "  for (uint32_t i = 0; i < T; ++i) {"
-      "    if (k == 2) { int64_t v = 0; memcpy(&v, p + (size_t)i * 8u, 8u); if (v < 0 || v >= (int64_t)V) return 0; }"
-      "    else if (k == 1) { int32_t v = 0; memcpy(&v, p + (size_t)i * 4u, 4u); if (v < 0 || (uint32_t)v >= V) return 0; }"
-      "    else { uint32_t v = 0; memcpy(&v, p + (size_t)i * 4u, 4u); if (v >= V) return 0; }"
-      "  }"
-      "  return 1;"
-      "}"
-      "static int test_err_and_ids(uint64_t *rng) {"
-      "  char zbuf[8] = { 'X' }; if (vkops_copy_err((uint8_t *)zbuf, 0, (const uint8_t *)\"ab\", 2) != 0 || zbuf[0] != 'X') return 9;"
-      "  if (vkops_copy_err((uint8_t *)zbuf, 2, (const uint8_t *)\"abcd\", 4) != 1 || strcmp(zbuf, \"a\") != 0) return 9;"
-      "  static const int32_t vrs[] = { 0, 1, -1, -2, -4, 5, 10, -10, 99999, -99999, INT32_MAX, INT32_MIN };"
-      "  for (size_t i = 0; i < sizeof(vrs)/sizeof(vrs[0]); ++i) {"
-      "    for (size_t cap = 1; cap <= 48; ++cap) {"
-      "      char got[64], ref[64]; memset(got, 0xAA, sizeof(got)); memset(ref, 0xAA, sizeof(ref));"
-      "      const char *m = \"vkQueueSubmit failed\";"
-      "      if (vrs[i] == 0) snprintf(ref, cap, \"%s\", m);"
-      "      else snprintf(ref, cap, \"%s (VkResult %d)\", m, (int)vrs[i]);"
-      "      int64_t wn = vkops_format_vk_err((uint8_t *)got, (int64_t)cap, (const uint8_t *)m, (int64_t)strlen(m), (int64_t)vrs[i]);"
-      "      if (strcmp(got, ref) != 0 || (size_t)wn != strlen(ref)) return 10;"
-      "      if ((unsigned char)got[cap] != 0xAAu) return 11;"
-      "    }"
-      "  }"
-      "  for (int i = 0; i < 256; ++i) {"
-      "    int32_t vr = (int32_t)rng_next(rng); size_t cap = 1u + (size_t)(rng_next(rng) % 48u);"
-      "    char got[64], ref[64]; const char *m = \"op\";"
-      "    if (vr == 0) snprintf(ref, cap, \"%s\", m);"
-      "    else snprintf(ref, cap, \"%s (VkResult %d)\", m, (int)vr);"
-      "    int64_t wn = vkops_format_vk_err((uint8_t *)got, (int64_t)cap, (const uint8_t *)m, 2, (int64_t)vr);"
-      "    if (strcmp(got, ref) != 0 || (size_t)wn != strlen(ref)) return 12;"
-      "  }"
-      "  _Alignas(8) uint8_t raw[128];"
-      "  for (int c = 0; c < 512; ++c) {"
-      "    uint32_t T = (uint32_t)(rng_next(rng) % 9u), V = (uint32_t)(rng_next(rng) % 100u);"
-      "    int k = (int)(rng_next(rng) % 5u) - 1; /* -1..3: unknown kinds treated as U32 matching base */"
-      "    size_t es = (k == 2) ? 8u : 4u, nb = (size_t)T * es;"
-      "    uint8_t *p = raw + 1; /* intentionally unaligned */"
-      "    for (uint32_t i = 0; i < T; ++i) {"
-      "      int64_t val = (int64_t)(rng_next(rng) % 120u) - 10;"
-      "      if (k == 2) memcpy(p + (size_t)i * 8u, &val, 8u);"
-      "      else { int32_t v32 = (int32_t)val; memcpy(p + (size_t)i * 4u, &v32, 4u); }"
-      "    }"
-      "    int want = ref_ids_ok(p, T, V, k);"
-      "    if ((int)vkops_embed_ids_ok(p, (int64_t)nb, (int64_t)T, (int64_t)V, (int64_t)k) != want) return 20;"
-      "    if ((int)rt_vulkan_embed_ids_ok(p, T, V, (RtVulkanIdKind)k) != want) return 21;"
-      "  }"
-      "  return 0;"
-      "}"
-      "static int test_dev_and_slots(void) {"
-      "  if (vkops_dev_score(4194304, 2, 0, 0) != 0 || vkops_dev_score(4198400, 2, 0, 0) != 5) return 40;"
-      "  if (vkops_dev_score(4198400, 1, 0, 0) != 4 || vkops_dev_score(4198400, 3, 0, 0) != 3) return 40;"
-      "  if (vkops_dev_score(4198400, 4, 0, 0) != 2 || vkops_dev_score(4198400, 0, 0, 0) != 1) return 40;"
-      "  uint8_t exts[520] = {0}, nm[260] = {0};"
-      "  memset(exts, 'A', 256); memset(nm, 'A', 256); nm[256] = 'B';"
-      "  if (vkops_has_ext(exts, 260, 1, nm, 256) != 1) return 41;"
-      "  if (vkops_has_ext(exts, 260, 1, nm, 257) != 0) return 42; /* 257B non-NUL prefix must NOT match */"
-      "  nm[256] = 0; if (vkops_has_ext(exts, 260, 1, nm, 257) != 1) return 43;"
-      "  uint8_t qf[48] = {0}; wr32(qf, 0, 1); wr32(qf, 4, 2); wr32(qf, 24, 2); wr32(qf, 28, 1);"
-      "  if (vkops_compute_family(qf, 48, 2) != 1 || vkops_compute_family(qf, 24, 2) != 4294967295LL) return 44;"
-      "  uint8_t mp[520] = {0}; wr32(mp, 0, 2); wr32(mp, 4, 6); wr32(mp, 12, 14);"
-      "  if (vkops_pick_memory(mp, 520) != 1) return 45;"
-      "  uint8_t lim[504] = {0}, caps[12] = {0};"
-      "  wr32(lim, 32, 40); wr32(lim, 36, 99); wr32(lim, 216, 2048); wr32(lim, 220, 0);"
-      "  wr32(lim, 224, 100000); wr32(lim, 232, 256); wr32(lim, 236, 64); wr32(lim, 240, 16);"
-      "  if (vkops_check_limits(lim, 504, caps, 12) != 1 || rd32(caps, 0) != 99 || rd32(caps, 4) != 65535) return 46;"
-      "  wr32(lim, 32, 39); if (vkops_check_limits(lim, 504, caps, 12) != 0) return 47;"
-      "  if (vkops_buf_size(0, 1024) != 16 || vkops_buf_size(-1, 1024) != -7 || vkops_buf_size(1025, 1024) != -3) return 48;"
-      "  uint8_t *slots = (uint8_t *)calloc(4096, 64), *bmp = (uint8_t *)calloc(66, 8);"
-      "  uint8_t meta[160] = {0}, props[824] = {0}, info[440] = {0};"
-      "  if (!slots || !bmp) return 49;"
-      "  int64_t ix = vkops_slot_find(bmp, 528, meta, 160, 0); if (ix != 0) return 50;"
-      "  wr64(slots, 0, 777); wr64(slots, 16, 64); wr64(slots, 24, 64);"
-      "  int64_t h0 = vkops_slot_commit(slots, 262144, bmp, 528, meta, 160, 0);"
-      "  if (h0 != 4096 || rd64(meta, 128) != 1 || rd64(meta, 136) != 64) return 51;"
-      "  if (vkops_validate_xfer(slots, 262144, h0, 64, 1) != 0 || vkops_validate_xfer(slots, 262144, h0, 65, 1) != -2) return 52;"
-      "  if (vkops_slot_free(slots, 262144, bmp, 528, meta, 160, h0) != 0 || rd64(meta, 128) != 0 || rd64(meta, 136) != 0) return 53;"
-      "  wr64(slots + 64, 0, 888); (void)vkops_slot_commit(slots, 262144, bmp, 528, meta, 160, 1);"
-      "  if (vkops_slot_pop(bmp, 528) != 1 || vkops_slot_pop(bmp, 528) != -1) return 54;"
-      "  wr32(props, 0, 4198400); wr32(props, 324, 1048576); memcpy(props + 20, \"VkC7C\", 6);"
-      "  if (vkops_pack_info(info, 440, props, 824, meta, 160) != 0 || rd32(info, 384) != 4198400 || info[408] != 1) return 55;"
-      "  free(slots); free(bmp); return 0;"
-      "}")
-    "\n"))
+;; Links the parity driver with the C dispatch layer and the leaf object. -rdynamic exports rt_vulkan_* for dlsym.
+(def- build-parity! ((tag str) (cc (list str)) (bin str) (drv-o str) (leaf-o str)) -> str (!exec)
+  (let ((r (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES"
+                                         "-I." "-Iext/ml" "-rdynamic" drv-o "ext/ml/rt_vulkan_ops.c"
+                                         "ext/ml/rt_vulkan_dispatch.c" leaf-o "-o" bin "-ldl" "-lm")) "")))
+    (chk! (cat tag " parity build failed: " (at r 2)) (fx= (at r 0) 0))
+    bin))
 
-;; C11 differential oracle part 2: all 15 planner paths in vkops_prepare_op + run_job precedence + main.
-(def- c-parity-probe-p2 () -> str
-  (string-join
-    (list
-      "static void set_sl(uint8_t *sl, size_t idx, uint64_t lb, uint64_t ab) {"
-      "  uint8_t *s = sl + idx * 64u; wr64(s, 0, 100u + idx); wr64(s, 16, lb); wr64(s, 24, ab); wr64(s, 32, 1); wr32(s, 40, 1);"
-      "}"
-      "static void init_req(uint8_t *sl, uint64_t req[24], uint64_t k, uint64_t b0, uint64_t b1, uint64_t b2, uint64_t b3) {"
-      "  memset(req, 0, 192); req[0] = k; req[1] = 4096; req[2] = 4097; req[3] = 4098; req[4] = 4099;"
-      "  req[13] = 65535; req[14] = 65535;"
-      "  set_sl(sl, 0, b0, b0); set_sl(sl, 1, b1, b1); set_sl(sl, 2, b2, b2); set_sl(sl, 3, b3, b3);"
-      "}"
-      "static int test_prepare_all15(void) {"
-      "  uint8_t *sl = (uint8_t *)calloc(4096, 64); if (!sl) return 60;"
-      "  uint64_t req[24]; uint32_t out[14];"
-      "  /* k=0 add & k=1 swiglu */"
-      "  init_req(sl, req, 0, 512, 512, 512, 0); req[15] = 128;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 3) != 0 || out[10] != 2) return 61;"
-      "  init_req(sl, req, 1, 256, 256, 256, 0); req[15] = 64;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 3) != 0 || out[10] != 1) return 62;"
-      "  /* k=2 rmsnorm (opt dummy), k=3 softmax, k=4 rope, k=5 gemm, k=6 gemv, k=7 q8 */"
-      "  init_req(sl, req, 2, 512, 0, 512, 0); req[2] = 0; req[15] = 4; req[16] = 8;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 3 | (2 << 8)) != 0 || out[10] != 4) return 63;"
-      "  init_req(sl, req, 3, 256, 256, 0, 0); req[15] = 4; req[16] = 16;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 2) != 0 || out[10] != 4) return 64;"
-      "  init_req(sl, req, 4, 1024, 1024, 1024, 1024); req[15] = 4; req[16] = 4; req[17] = 8;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 4) != 0 || out[10] != 1) return 65;"
-      "  init_req(sl, req, 5, 8192, 8192, 8192, 0); req[15] = 32; req[16] = 48; req[17] = 16;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 3) != 0 || out[10] != 3 || out[11] != 2) return 66;"
-      "  init_req(sl, req, 6, 1024, 1024, 1024, 0); req[15] = 8; req[16] = 16;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 3) != 0 || out[10] != 8) return 67;"
-      "  init_req(sl, req, 7, 1024, 1024, 1024, 1024); req[15] = 4; req[16] = 64;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 4) != 0 || out[10] != 4) return 68;"
-      "  /* k=8 embed, k=9 q4_gemv (native udiv), k=10 sdpa (GQA native udiv), k=11/12 casts, k=13 copy, k=14 q4_gemm */"
-      "  init_req(sl, req, 8, 4096, 1024, 4096, 0); req[15] = 4; req[16] = 16; req[17] = 10; req[18] = 2;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 3) != 0) return 69;"
-      "  req[18] = 3; if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 3) != -2) return 70;"
-      "  init_req(sl, req, 9, 4096, 4096, 4096, 4096); req[15] = 4; req[16] = 96; req[17] = 32;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 4) != 0 || out[10] != 4) return 71;"
-      "  req[17] = 10; if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 4) != -2) return 72;"
-      "  init_req(sl, req, 10, 131072, 131072, 131072, 131072);"
-      "  req[15] = 2; req[16] = 12; req[17] = 3; req[18] = 8; req[19] = 16; req[20] = 32; req[21] = 64; req[22] = 0x3f800000u; req[23] = 1;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 4) != 0 || out[3] != 4) return 73;"
-      "  req[17] = 5; if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 4) != -2) return 74;"
-      "  init_req(sl, req, 11, 16, 6, 0, 0); set_sl(sl, 1, 6, 16); req[15] = 3;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 2) != 0) return 75;"
-      "  init_req(sl, req, 12, 6, 16, 0, 0); set_sl(sl, 0, 6, 16); req[15] = 3;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 2) != 0) return 76;"
-      "  init_req(sl, req, 13, 96, 96, 0, 0); req[15]=2; req[16]=3; req[17]=4; req[19]=12; req[20]=4; req[22]=12; req[23]=4;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 2) != 0) return 77;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 2 | (1 << 16)) != -2) return 78;"
-      "  init_req(sl, req, 14, 16384, 16384, 16384, 16384); req[15] = 2; req[16] = 4; req[17] = 96; req[18] = 32;"
-      "  if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 4) != 0 || out[10] != 8) return 79;"
-      "  req[18] = 14; if (vkops_prepare_op(sl, 262144, (uint8_t *)req, 192, (uint8_t *)out, 56, 4) != -2) return 80;"
-      "  free(sl); return 0;"
-      "}"
-      "int main(void) {"
-      "  uint64_t rng = 0xC7C0DEADBEEFCAFEULL;"
-      "  int rc = test_err_and_ids(&rng); if (rc != 0) return rc;"
-      "  rc = test_dev_and_slots(); if (rc != 0) return rc;"
-      "  rc = test_prepare_all15(); if (rc != 0) return rc;"
-      "  for (int op = -1; op <= 15; ++op) {"
-      "    for (uint32_t n = 0; n <= 6; ++n) {"
-      "      for (size_t ob = 0; ob <= 16; ob += 2) {"
-      "        int want = (ob == 0) ? 1 : ((op == 13 || (op == 11 && (n & 1u) && ob > (size_t)n * 2u)) ? 2 : 0);"
-      "        if ((int)vkops_job_check(op, 1, (int64_t)ob, (int64_t)n) != want) return 30;"
-      "        if (ob > 0 && vkops_job_check(op, 0, (int64_t)ob, (int64_t)n) != -2) return 31;"
-      "      }"
-      "    }"
-      "  }"
-      "  RtVulkanJob j; memset(&j, 0, sizeof(j));"
-      "  if (rt_vulkan_run_job(NULL, &j) != RT_VULKAN_ERR_INVALID_ARG) return 33;"
-      "  /* Precedence witness: unknown op=99 on non-NULL ctx in PTX-only build hits rt_vulkan_alloc -> UNAVAILABLE (-1), NOT INVALID_ARG (-2) */"
-      "  float outbuf[4] = {0}; j.op = (RtVulkanOp)99; j.out = outbuf; j.out_bytes = sizeof(outbuf);"
-      "  if (rt_vulkan_run_job((RtVulkanCtx *)(uintptr_t)0x1, &j) != RT_VULKAN_ERR_UNAVAILABLE) return 37;"
-      "  if (rt_vulkan_add_f32(NULL, 1, 2, 3, 4) != RT_VULKAN_ERR_BAD_HANDLE) return 34;"
-      "  if (rt_vulkan_copy_strided_f32(NULL, 1, 2, NULL) != RT_VULKAN_ERR_BAD_HANDLE) return 35;"
-      "  char err[128] = {0}; RtVulkanCtx *ctx = (RtVulkanCtx *)(uintptr_t)0x1;"
-      "  if (rt_vulkan_init_ex(&ctx, \"/nonexistent\", err, sizeof(err)) != RT_VULKAN_ERR_UNAVAILABLE || ctx != NULL || strstr(err, \"SPIR-V\") == NULL) return 36;"
-      "  printf(\"C7C_PARITY_OK\\n\"); return 0;"
-      "}")
-    "\n"))
+;; Runs a parity command, which must exit 0 and print C7C_PARITY_OK.
+(def- run-parity! ((tag str) (argv (list str))) -> bool (!exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (chk! (cat tag " failed: " (at r 1) (at r 2)) (and (fx= (at r 0) 0) (s/contains (at r 1) "C7C_PARITY_OK")))))
 
-;; Combines C11 differential oracle parts 1 and 2.
-(def- c-parity-probe-src () -> str
-  (cat (c-parity-probe-p1) "\n" (c-parity-probe-p2)))
-
-;; Gate 4 + Gate 5: Direct Pure-Alien C-ABI driver + GCC SSP + trapping UBSan + Valgrind Memcheck.
+;; Gate 4 + Gate 5: Direct Pure-Alien C-ABI driver + parity driver under GCC SSP, Valgrind Memcheck, trapping UBSan
+;; and the plain configured compiler.
 (def- gate45-cabi-and-differential! ((tmp str) (leaf-o str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((al (find-tool "alien"))
-         (gcc (sh/which "gcc"))
+  (let* ((gcc (sh/which "gcc"))
          (ub-cc (ch/ubsan-cc-command))
          (vg (sh/which "valgrind"))
          (cc (ch/compiler-command "CC" (list "gcc" "clang" "cc")))
          (_cc (chk! "C compiler required for Gate 4/5" (pairp cc)))
-         (aln-src (sh/path-join tmp "c7c_cabi.aln"))
-         (aln-o (sh/path-join tmp "c7c_cabi.o"))
-         (aln-exe (sh/path-join tmp "c7c_cabi"))
-         (_w1 (write-file aln-src (cabi-driver-src)))
-         (ra (sh/exec-cmd (list al "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file" aln-src "--out-obj" aln-o) ""))
-         (_ra (chk! (cat "compile Pure-Alien C-ABI driver failed: " (at ra 2)) (fx= (at ra 0) 0)))
-         (rl (sh/exec-cmd (append cc (list aln-o leaf-o "-o" aln-exe "-lm" "-lpthread")) ""))
+         (cabi-o (compile-driver! tmp "c7c_cabi_driver"))
+         (cabi (sh/path-join tmp "c7c_cabi"))
+         (rl (sh/exec-cmd (append cc (list cabi-o leaf-o "-o" cabi "-lm" "-lpthread")) ""))
          (_rl (chk! (cat "link Pure-Alien C-ABI driver failed: " (at rl 2)) (fx= (at rl 0) 0)))
-         (rr (sh/exec-cmd (list aln-exe) ""))
-         (_rr (chk! (cat "run Pure-Alien C-ABI driver failed: " (at rr 1) (at rr 2)) (fx= (at rr 0) 0))))
+         (rr (sh/exec-cmd (list cabi) ""))
+         (_rr (chk! (cat "run Pure-Alien C-ABI driver failed: " (at rr 1) (at rr 2)) (fx= (at rr 0) 0)))
+         (drv-o (compile-driver! tmp "c7c_parity_driver")))
     (print (s/trim-right (at rr 1)))
-    (let ((csrc (sh/path-join tmp "c7c_parity.c")))
-      (write-file csrc (c-parity-probe-src))
-      (if (stringp gcc)
-        (let* ((bin (sh/path-join tmp "c7c_gcc_ssp"))
-               (rc (sh/exec-cmd (list (str gcc) "-std=c11" "-O2" "-g" "-fstack-protector-all" "-D_FORTIFY_SOURCE=2"
-                                      "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-I." "-Iext/ml"
-                                      csrc "ext/ml/rt_vulkan_ops.c" "ext/ml/rt_vulkan_dispatch.c" leaf-o
-                                      "-o" bin "-ldl" "-lm") ""))
-               (_rc (chk! (cat "GCC SSP parity build failed: " (at rc 2)) (fx= (at rc 0) 0)))
-               (rn (sh/exec-cmd (list bin) "")))
-          (chk! (cat "GCC SSP parity run failed: " (at rn 1) (at rn 2))
-                (and (fx= (at rn 0) 0) (s/contains (at rn 1) "C7C_PARITY_OK")))
-          (if (stringp vg)
-            (let ((rv (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
-                                     (list "-q" "--error-exitcode=99" "--leak-check=full"
-                                           "--errors-for-leak-kinds=definite" bin)) "")))
-              (chk! (cat "Valgrind Memcheck failed: " (at rv 1) (at rv 2))
-                    (and (fx= (at rv 0) 0) (s/contains (at rv 1) "C7C_PARITY_OK")))
-              (print "[OK] Gate 5a: GCC -fstack-protector-all + Valgrind Memcheck (0 errors, 0 leaks)"))
-            (print "[OK] Gate 5a: GCC -fstack-protector-all differential parity (valgrind not found)")))
-        (print "[SKIP] Gate 5a: gcc not found"))
-      (if (pairp ub-cc)
-        (let* ((bin (sh/path-join tmp "c7c_ubsan"))
-               (rc (sh/exec-cmd (append ub-cc (ch/ubsan-trap-flags) (list "-std=c11" "-O2" "-g"
-                                      "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-I." "-Iext/ml"
-                                      csrc "ext/ml/rt_vulkan_ops.c" "ext/ml/rt_vulkan_dispatch.c" leaf-o
-                                      "-o" bin "-ldl" "-lm")) ""))
-               (_rc (chk! (cat "trapping UBSan build failed: " (at rc 2)) (fx= (at rc 0) 0)))
-               (rn (sh/exec-cmd (list bin) "")))
-          (chk! (cat "trapping UBSan run failed: " (at rn 1) (at rn 2))
-                (and (fx= (at rn 0) 0) (s/contains (at rn 1) "C7C_PARITY_OK")))
-          (print "[OK] Gate 5b: trapping UBSan with alignment checks"))
-        (print "[SKIP] Gate 5b: host C compiler not found"))
-      t)))
+    (if (stringp gcc)
+      (let ((bin (build-parity! "GCC SSP" (list (str gcc) "-fstack-protector-all" "-D_FORTIFY_SOURCE=2")
+                                (sh/path-join tmp "c7c_gcc_ssp") drv-o leaf-o)))
+        (run-parity! "GCC SSP parity run" (list bin))
+        (if (stringp vg)
+          (progn
+            (run-parity! "Valgrind Memcheck"
+                         (vgs/valgrind-argv (str vg) tmp (list "-q" "--error-exitcode=99" "--leak-check=full"
+                                                               "--errors-for-leak-kinds=definite" bin)))
+            (print "[OK] Gate 5a: GCC -fstack-protector-all + Valgrind Memcheck (0 errors, 0 leaks)"))
+          (print "[OK] Gate 5a: GCC -fstack-protector-all differential parity (valgrind not found)")))
+      (print "[SKIP] Gate 5a: gcc not found"))
+    (run-parity! "trapping UBSan parity run"
+                 (list (build-parity! "trapping UBSan" (append ub-cc (ch/ubsan-trap-flags)) (sh/path-join tmp "c7c_ubsan") drv-o leaf-o)))
+    (print "[OK] Gate 5b: trapping UBSan with alignment checks")
+    (run-parity! "plain parity run" (list (build-parity! "plain" cc (sh/path-join tmp "c7c_plain") drv-o leaf-o)))
+    (print "[OK] Gate 5c: parity driver with the configured C compiler")
+    t))
 
 ;; Main certification entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
