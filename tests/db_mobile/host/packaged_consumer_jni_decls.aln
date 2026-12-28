@@ -1,0 +1,229 @@
+;;; tests/db_mobile/host/packaged_consumer_jni_decls.aln -- Read C and Kotlin declarations for the packaged JNI checks.
+;;;
+;;; Both languages are split into tokens, so comments, line breaks and spacing can't hide or invent a declaration.
+;;; A declaration is a list of strings: its name, its return type and its parameter types. Any C pointer has the type
+;;; "*". A type that the readers don't know keeps its own spelling, which no caller accepts.
+(module host.packaged_consumer_jni_decls
+  (export each drop c-tokens kt-tokens c-functions c-table c-env-calls kt-natives)
+
+  ;; Results of f over xs, in order.
+  (def (each a b) ((f (fn (a) b)) (xs (list a))) -> (list b) (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
+
+  ;; ---- Tokens ----
+
+  ;; True for a byte of an identifier or number.
+  (def- word-byte? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
+  (def- word-end ((x str) (i i64)) -> i64 (if (and (fx< i (len x)) (word-byte? (byte x i))) (word-end x (fx+ i 1)) i))
+
+  ;; Offset of the first key from i on, or the end of the text.
+  (def- find-or-end ((x str) (key str) (i i64)) -> i64 (let ((j (string-find x key i))) (if (fx< j 0) (len x) j)))
+
+  ;; Offset behind the block comment whose body starts at i. Only Kotlin nests them.
+  (def- comment-end ((x str) (i i64) (nested bool) (depth i64)) -> i64
+    (let ((shut (find-or-end x "*/" i)) (open (if nested (find-or-end x "/*" i) (len x))))
+      (cond ((fx>= shut (len x)) (len x))
+            ((fx< open shut) (comment-end x (fx+ open 2) nested (fx+ depth 1)))
+            ((fx= depth 1) (fx+ shut 2))
+            (t (comment-end x (fx+ shut 2) nested (fx- depth 1))))))
+
+  ;; Offset behind the literal whose body starts at i. It ends at its quote or, if malformed, at the end of its line.
+  (def- literal-end ((x str) (i i64) (quote-byte i64)) -> i64
+    (cond ((fx>= i (len x)) i)
+          ((fx= (byte x i) 92) (literal-end x (fx+ i 2) quote-byte))
+          ((or (fx= (byte x i) quote-byte) (fx= (byte x i) 10)) (fx+ i 1))
+          (t (literal-end x (fx+ i 1) quote-byte))))
+
+  ;; Tokens from offset i on: words, single punctuation bytes, and "\"" for any literal. `#` lines are dropped.
+  (def- scan ((x str) (i i64) (nested bool) (acc (list str))) -> (list str)
+    (if (fx>= i (len x))
+      (reverse acc)
+      (let ((b (byte x i)))
+        (cond
+          ((fx<= b 32) (scan x (fx+ i 1) nested acc))
+          ((word-byte? b) (let ((e (word-end x i))) (scan x e nested (cons (sub x i e) acc))))
+          ((or (fx= b 35) (string-eq-at x i "//")) (scan x (find-or-end x "\n" i) nested acc))
+          ((string-eq-at x i "/*") (scan x (comment-end x (fx+ i 2) nested 1) nested acc))
+          ((string-eq-at x i "\"\"\"") (scan x (fx+ (find-or-end x "\"\"\"" (fx+ i 3)) 3) nested (cons "\"" acc)))
+          ((or (fx= b 34) (fx= b 39)) (scan x (literal-end x (fx+ i 1) b) nested (cons "\"" acc)))
+          (t (scan x (fx+ i 1) nested (cons (sub x i (fx+ i 1)) acc)))))))
+
+  ;; Tokens of C, whose comments don't nest, and of Kotlin, whose comments do.
+  (def c-tokens ((x str)) -> (list str) (scan x 0 nil nil))
+  (def kt-tokens ((x str)) -> (list str) (scan x 0 t nil))
+
+  ;; ---- Token groups ----
+
+  ;; Tokens inside the group that ts opens, and the tokens behind it.
+  (def- group ((ts (list str)) (depth i64) (acc (list str))) -> (pair (list str) (list str))
+    (if (null ts)
+      (error "unbalanced parentheses in a declaration")
+      (let* ((x (car ts))
+             (d (cond ((or (equal x "(") (equal x "{") (equal x "[")) (fx+ depth 1))
+                      ((or (equal x ")") (equal x "}") (equal x "]")) (fx- depth 1))
+                      (t depth))))
+        (cond ((fx= d 0) (cons (reverse acc) (cdr ts)))
+              ((fx= depth 0) (group (cdr ts) d acc))
+              (t (group (cdr ts) d (cons x acc)))))))
+
+  ;; Split at the commas that no parentheses enclose.
+  (def- split-commas ((ts (list str)) (depth i64) (cur (list str)) (acc (list (list str)))) -> (list (list str))
+    (if (null ts)
+      (reverse (if (null cur) acc (cons (reverse cur) acc)))
+      (let ((x (car ts)))
+        (cond ((and (equal x ",") (fx= depth 0)) (split-commas (cdr ts) depth nil (cons (reverse cur) acc)))
+              ((or (equal x "(") (equal x "[")) (split-commas (cdr ts) (fx+ depth 1) (cons x cur) acc))
+              ((or (equal x ")") (equal x "]")) (split-commas (cdr ts) (fx- depth 1) (cons x cur) acc))
+              (t (split-commas (cdr ts) depth (cons x cur) acc))))))
+
+  ;; True when ts starts with the sequence key.
+  (def- prefix? ((key (list str)) (ts (list str))) -> bool
+    (or (null key) (and (pairp ts) (equal (car key) (car ts)) (prefix? (cdr key) (cdr ts)))))
+
+  ;; ts without its first n tokens.
+  (def drop ((n i64) (ts (list str))) -> (list str) (if (fx= n 0) ts (drop (fx- n 1) (cdr ts))))
+
+  ;; Tokens behind the first occurrence of the sequence key, or nil.
+  (def- behind ((key (list str)) (ts (list str))) -> (list str)
+    (cond ((null ts) nil) ((prefix? key ts) (drop (len key) ts)) (t (behind key (cdr ts)))))
+
+  ;; ---- C ----
+
+  ;; Drop qualifiers, storage classes, and attribute or asm groups.
+  (def- plain ((ts (list str)) (acc (list str))) -> (list str)
+    (cond ((null ts) (reverse acc))
+          ((member (car ts) (list "__attribute__" "__asm__" "__asm" "asm")) (plain (cdr (group (cdr ts) 0 nil)) acc))
+          ((member (car ts) (list "extern" "static" "inline" "__inline" "__inline__" "const" "volatile" "restrict"
+                                  "__restrict" "__restrict__" "__extension__" "_Noreturn")) (plain (cdr ts) acc))
+          (t (plain (cdr ts) (cons (car ts) acc)))))
+
+  ;; Type of a C return or parameter declaration: "*" for any pointer, array or function, else its first word.
+  (def- c-type ((ts (list str))) -> str
+    (cond ((null ts) "") ((or (member "*" ts) (member "[" ts) (member "(" ts)) "*") (t (car ts))))
+
+  ;; Types of a C parameter list. `(void)` has none.
+  (def- c-params ((ts (list str))) -> (list str)
+    (if (equal ts (list "void")) nil (each c-type (split-commas ts 0 nil nil))))
+
+  ;; Function declared by one file-scope declaration, or nil. Its name is the first word in front of a parenthesis.
+  (def- c-function ((ts (list str)) (ret (list str))) -> (list str)
+    (cond ((or (null ts) (null (cdr ts)) (equal (car ts) "typedef")) nil)
+          ((equal (cadr ts) "(") (cons (car ts) (cons (c-type (reverse ret)) (c-params (car (group (cdr ts) 0 nil))))))
+          (t (c-function (cdr ts) (cons (car ts) ret)))))
+
+  ;; Every function that preprocessed C declares or defines at file scope. Bodies are skipped, so a call never counts.
+  (def- c-scan ((ts (list str)) (cur (list str)) (acc (list (list str)))) -> (list (list str))
+    (let ((body (and (pairp ts) (equal (car ts) "{"))))
+      (cond ((null ts) (reverse acc))
+            ((or (equal (car ts) ";") (and body (pairp cur) (equal (car cur) ")")))
+             (let ((f (c-function (plain (reverse cur) nil) nil)))
+               (c-scan (if body (cdr (group ts 0 nil)) (cdr ts)) nil (if (null f) acc (cons f acc)))))
+            (body (c-scan (cdr (group ts 0 nil)) cur acc))
+            (t (c-scan (cdr ts) (cons (car ts) cur) acc)))))
+  (def c-functions ((ts (list str))) -> (list (list str)) (c-scan ts nil nil))
+
+  ;; Members of a struct body that are function pointers, `type (*name)(params);`, in order.
+  (def- members ((ts (list str)) (ret (list str)) (acc (list (list str)))) -> (list (list str))
+    (cond ((null ts) (reverse acc))
+          ((equal (car ts) ";") (members (cdr ts) nil acc))
+          ((prefix? (list "(" "*") ts)
+           (let ((g (group (drop 4 ts) 0 nil)))
+             (members (cdr g) nil (cons (cons (nth 2 ts) (cons (c-type (plain (reverse ret) nil))
+                                                               (c-params (plain (car g) nil)))) acc))))
+          (t (members (cdr ts) (cons (car ts) ret) acc))))
+
+  ;; The function table of the JNI header in preprocessed C.
+  (def c-table ((ts (list str))) -> (list (list str))
+    (let ((body (behind (list "struct" "JNINativeInterface_") ts)))
+      (if (and (pairp body) (equal (car body) "{")) (members (car (group body 0 nil)) nil nil) nil)))
+
+  ;; Tokens of ts that are in names, with repeats.
+  (def- mentions ((ts (list str)) (names (list str)) (acc (list str))) -> (list str)
+    (cond ((null ts) (reverse acc)) ((member (car ts) names) (mentions (cdr ts) names (cons (car ts) acc)))
+          (t (mentions (cdr ts) names acc))))
+
+  ;; JNI functions that the C names behind the table's declaration, with repeats. Every mention counts, so neither the
+  ;; name of the env variable nor the form of the access, `(*e)->F`, `(**e).F` or a copied table, can hide a call.
+  (def c-env-calls ((ts (list str))) -> (list str)
+    (let ((body (behind (list "struct" "JNINativeInterface_") ts)))
+      (if (null body) nil (mentions (cdr (group body 0 nil)) (each (lambda ((m (list str))) -> str (car m)) (c-table ts)) nil))))
+
+  ;; ---- Kotlin ----
+
+  ;; Type text for a message.
+  (def- s-join ((ts (list str))) -> str (if (null ts) "" (cat (car ts) (s-join (cdr ts)))))
+
+  ;; JNI type of a Kotlin type. A nullable primitive is boxed, so it is an object.
+  (def- kt-type ((ts (list str))) -> str
+    (let* ((boxed (and (pairp ts) (pairp (cdr ts)) (equal (cadr ts) "?") (null (cddr ts))))
+           (ty (if (and (pairp ts) (or boxed (null (cdr ts)))) (car ts) ""))
+           (prim (cond ((equal ty "Long") "jlong") ((equal ty "Int") "jint") ((equal ty "Boolean") "jboolean")
+                       ((equal ty "Byte") "jbyte") ((equal ty "Short") "jshort") ((equal ty "Char") "jchar")
+                       ((equal ty "Float") "jfloat") ((equal ty "Double") "jdouble") ((equal ty "Unit") "void")
+                       (t ""))))
+      (cond ((not (equal prim "")) (if boxed "jobject" prim))
+            ((equal ty "String") "jstring") ((equal ty "ByteArray") "jbyteArray") ((equal ty "IntArray") "jintArray")
+            ((equal ty "LongArray") "jlongArray") ((equal ty "Any") "jobject")
+            (t (cat "Kotlin " (s-join ts))))))
+
+  ;; Tokens in front of the first stop.
+  (def- until ((stop str) (ts (list str))) -> (list str)
+    (if (or (null ts) (equal (car ts) stop)) nil (cons (car ts) (until stop (cdr ts)))))
+
+  ;; JNI type of a parameter `name: Type = default`. A `vararg` parameter is an array of its type.
+  (def- kt-param ((ts (list str))) -> str
+    (if (member "vararg" (until ":" ts)) (cat "Kotlin " (s-join ts)) (kt-type (until "=" (behind (list ":") ts)))))
+
+  ;; JNI return type of the tokens behind a parameter list. No type means Unit.
+  (def- kt-return ((ts (list str))) -> str
+    (if (not (and (pairp ts) (equal (car ts) ":") (pairp (cdr ts))))
+      "void"
+      (let* ((ty (cadr ts)) (more (cddr ts)) (next (if (null more) "" (car more))))
+        (kt-type (cond ((equal next "?") (list ty "?")) ((member next (list "<" "." "-" "&")) (list ty next)) (t (list ty)))))))
+
+  ;; Declaration behind an `external` token. Anything but `fun name(` keeps the odd token as its name, because a
+  ;; receiver, a type parameter or `suspend` would change the C signature.
+  (def- kt-native ((ts (list str))) -> (list str)
+    (if (and (pairp ts) (equal (car ts) "fun") (pairp (cdr ts)) (pairp (cddr ts)) (equal (nth 2 ts) "("))
+      (let ((g (group (cddr ts) 0 nil)))
+        (cons (cadr ts) (cons (kt-return (cdr g))
+                              (each kt-param (split-commas (car g) 0 nil nil)))))
+      (list (cat "external " (s-join (until "(" ts))) "")))
+
+  ;; Words of the annotation behind an `@`, without its arguments, and the tokens behind it.
+  (def- kt-annotation ((ts (list str)) (acc (list str))) -> (pair (list str) (list str))
+    (let ((x (if (null ts) "" (car ts))) (more (and (pairp ts) (pairp (cdr ts)))))
+      (cond ((equal x "[") (group ts 0 nil))
+            ((and more (member (cadr ts) (list "." ":"))) (kt-annotation (cddr ts) (cons x acc)))
+            ((and more (equal (cadr ts) "<")) (error "annotation with type arguments in the Kotlin native object"))
+            ((and more (equal (cadr ts) "(")) (cons (cons x acc) (cdr (group (cdr ts) 0 nil))))
+            ((null ts) (cons acc nil))
+            (t (cons (cons x acc) (cdr ts))))))
+
+  ;; The external functions at brace depth 0 of an object body. mods holds the modifiers and annotation words since the
+  ;; last other token. Only the listed ones keep both the JNI symbol and the C signature: `@JvmName` renames the symbol
+  ;; and `suspend` adds a parameter. A function with any other one comes back under a name that no C symbol has.
+  (def- kt-scan ((ts (list str)) (depth i64) (mods (list str))) -> (list (list str))
+    (let ((x (if (null ts) "" (car ts))))
+      (cond ((null ts) nil)
+            ((equal x "@") (let ((g (kt-annotation (cdr ts) nil))) (kt-scan (cdr g) depth (append (car g) mods))))
+            ((member x (list "public" "private" "protected" "internal" "open" "final" "abstract" "override" "expect" "actual"
+                             "inline" "infix" "operator" "tailrec" "suspend")) (kt-scan (cdr ts) depth (cons x mods)))
+            ((and (equal x "external") (fx= depth 0))
+             (let ((odd (kt-odd mods)))
+               (cons (if (null odd) (kt-native (cdr ts)) (list (cat (s-join odd) " external " (if (and (pairp (cdr ts)) (pairp (cddr ts))) (nth 2 ts) "")) ""))
+                     (kt-scan (cdr ts) depth nil))))
+            (t (kt-scan (cdr ts) (cond ((equal x "{") (fx+ depth 1)) ((equal x "}") (fx- depth 1)) (t depth)) nil)))))
+
+  ;; Modifiers in ms that may change how C sees the function.
+  (def- kt-odd ((ms (list str))) -> (list str)
+    (cond ((null ms) nil) ((member (car ms) (list "JvmStatic" "public" "private")) (kt-odd (cdr ms)))
+          (t (cons (car ms) (kt-odd (cdr ms))))))
+
+  ;; External functions that the Kotlin object `owner` declares itself. One that is declared elsewhere, even in an
+  ;; object nested in it, has another JNI symbol, so it comes back under a name that no C symbol has.
+  (def kt-natives ((ts (list str)) (owner str)) -> (list (list str))
+    (let* ((at-body (behind (list "object" owner) ts))
+           (mine (if (and (pairp at-body) (equal (car at-body) "{")) (kt-scan (car (group at-body 0 nil)) 0 nil) nil))
+           (away (fx- (len (mentions ts (list "external") nil)) (len mine))))
+      (if (fx= away 0) mine (cons (list (cat (str away) " external functions outside " owner) "") mine)))))

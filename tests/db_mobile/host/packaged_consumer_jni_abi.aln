@@ -1,0 +1,53 @@
+;;; tests/db_mobile/host/packaged_consumer_jni_abi.aln -- ABI pins shared by the packaged JNI driver and its checks.
+;;;
+;;; packaged_consumer_jni_host.aln builds its function table and mock results from these slot names and status codes.
+;;; packaged_consumer_jni_check.aln compares them with the shipped C headers.
+(module host.packaged_consumer_jni_abi
+  (export slot-names slot-off jni-prefix jni-owner hooks st-ok st-bad-arg st-locked st-corrupt st-capacity
+          st-unknown st-lost st-io st-bad-profile st-auth st-busy class-power mode-full)
+
+  ;; Symbol prefix of the native methods that AlienDBNative declares.
+  (def jni-prefix () -> str "Java_com_alien_dbmobile_AlienDBNative_")
+
+  ;; The Kotlin object that declares them.
+  (def jni-owner () -> str "AlienDBNative")
+
+  ;; Calls of adm_jni.c that the test build renames, as (export of the mock host . C name). The compile flags and the
+  ;; signature check both use this table.
+  (def hooks () -> (list (pair str str))
+    (list (cons "jm_malloc" "malloc") (cons "jm_free" "free") (cons "jm_slot_op" "adm_jni_s_slot_op")
+          (cons "jm_wipe" "adm_jni_s_wipe") (cons "jm_wipe_inputs" "adm_jni_s_wipe_inputs")))
+
+  ;; Function table of the off-NDK shim in ext/touch/android/am_jni_leaf_s.h, in order. Unused slots stay NULL.
+  (def slot-names () -> (list str)
+    (list "FindClass" "ThrowNew" "ExceptionCheck" "NewGlobalRef" "DeleteGlobalRef" "DeleteLocalRef" "IsInstanceOf"
+          "IsSameObject" "GetStringLength" "GetStringUTFLength" "GetStringUTFRegion" "GetStringRegion" "GetArrayLength"
+          "GetPrimitiveArrayCritical" "ReleasePrimitiveArrayCritical" "GetByteArrayRegion" "NewByteArray"
+          "SetByteArrayRegion" "SetIntArrayRegion" "SetLongArrayRegion" "GetLongArrayRegion" "NewLongArray"
+          "GetLongArrayElements" "ReleaseLongArrayElements"))
+
+  ;; Byte offset of the named function in names, which start at offset at-b.
+  (def- off-in ((names (list str)) (name str) (at-b i64)) -> i64
+    (cond ((null names) (error (cat "jni shim: no slot for " name)))
+          ((equal (car names) name) at-b)
+          (t (off-in (cdr names) name (fx+ at-b 8)))))
+
+  ;; Byte offset of one JNI function in the table.
+  (def slot-off ((name str)) -> i64 (off-in (slot-names) name 0))
+
+  ;; Status codes that the mock core returns and the driver expects.
+  (def st-ok () -> i64 0)
+  (def st-bad-arg () -> i64 -1)
+  (def st-locked () -> i64 -5)
+  (def st-corrupt () -> i64 -6)
+  (def st-capacity () -> i64 -11)
+  (def st-unknown () -> i64 -14)
+  (def st-lost () -> i64 -15)
+  (def st-io () -> i64 -16)
+  (def st-bad-profile () -> i64 -17)
+  (def st-auth () -> i64 -18)
+  (def st-busy () -> i64 -20)
+
+  ;; Durability class that the mock core reports, and the mode of every create.
+  (def class-power () -> i64 2)
+  (def mode-full () -> i64 2))

@@ -1,17 +1,17 @@
-/* Private internal prototypes for Typed Alien-S leaves (`lib/touch/am_jni_leaf_s.aln`).
- * Private to the Android JNI translation units; never export from `libalien_touch_jni.so`. */
+/* Private prototypes of `lib/touch/am_jni_leaf_s.aln`. Keep them out of `libalien_touch_jni.so`. */
 #ifndef AM_JNI_LEAF_S_H
 #define AM_JNI_LEAF_S_H
 #include <stdint.h>
 #ifdef ALIEN_TOUCH_ANDROID_SHIM
-/* One mock JNI table for both translation units and fault-injection tests. Never use on ART. */
-typedef int8_t jbyte;
-typedef int32_t jint, jsize;
-typedef int64_t jlong;
-typedef double jdouble;
-typedef uint8_t jboolean;
-typedef uint16_t jchar;
+/* One mock JNI table for off-NDK builds and tests. Never use on ART. */
+typedef int8_t jbyte; typedef int32_t jint, jsize; typedef int64_t jlong;
+typedef double jdouble; typedef uint8_t jboolean; typedef uint16_t jchar;
+#ifdef AM_JNI_REF /* Tests: declare one distinct pointer type. */
+typedef void *jobject; AM_JNI_REF(jclass); AM_JNI_REF(jstring);
+AM_JNI_REF(jarray); AM_JNI_REF(jbyteArray); AM_JNI_REF(jintArray); AM_JNI_REF(jlongArray);
+#else
 typedef void *jobject, *jclass, *jstring, *jbyteArray, *jintArray, *jlongArray;
+#endif
 #define JNIEXPORT __attribute__((visibility("default")))
 #define JNICALL
 #define JNI_TRUE 1
@@ -58,7 +58,6 @@ typedef const struct JNINativeInterface_ *JNIEnv;
 #ifdef __cplusplus
 extern "C" {
 #endif
-/* Private leaf ABI shared by the bridge and standalone C callers. */
 enum { AM_JNI_MAX_SLOTS = 64, AM_JNI_MAX_GEN = 0x7FFFFFFF, AM_JNI_MAX_AOT_ENTRIES = 16, AM_JNI_AOT_NAME_MAX = 128 };
 enum { AM_META_TOKEN = 1, AM_META_PAYLOAD_LEN = 9, AM_META_EXT_LEN = 10 };
 enum {
@@ -92,7 +91,7 @@ AM_JNI_LEAF_HIDDEN int64_t am_jni_s_sticky_op(uint8_t *secs_base, int64_t secs_l
 }
 #endif
 
-/* Only the bridge has the concrete runtime types. Pin the layouts here beside their leaf declarations. */
+/* Pin the layouts that only the bridge sees. */
 #ifdef AM_JNI_BRIDGE_ABI
 #include "am_aot_rt.h"
 #include "am_runtime.h"
