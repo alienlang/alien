@@ -232,8 +232,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   Diagnostics include a repair command when the directory's permissions need changing.
   Make verification runs uncached when its build cache path is unsafe.
   Make recipes no longer inherit `ALIEN_SCRIPT_CACHE` from the caller, and the hygiene gate rejects a second or
-  target-specific definition of a cache macro. `make clean-cache` also removes a cache that `alien-run` created;
-  a directory that was there before gets no marker from `alien-run`.
+  target-specific definition of a cache macro. `make clean-cache` refuses an unmarked
+  cache that `alien-run` created and asks the user to remove it manually; `alien-run` never writes the marker.
 
 - **`AlienJniBridge.loadLibrary()` in a packed Android module:** The call failed when it came first in an app that has only
   the packed module, because it asked only for `libalien_touch_jni.so` and the module ships `libalientouch.so`. It now

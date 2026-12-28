@@ -2114,14 +2114,20 @@
       "")))
 
 ;; Split lines after the `endef` that closes the current body; returns (body . lines after it).
+;; Backslash-continued lines are joined first, just as GNU Make does, and tab-prefixed lines
+;; never start a nested define or close one, since a tab starts shell text inside the body.
 (def- mk-take-define ((lines (list str)) (depth i64) (acc (list str))) -> (pair (list str) (list str))
   (if (null lines)
     (cons (reverse acc) nil)
-    (let* ((w (s/split-ws (car lines))) (k (if (pairp w) (car w) "")))
+    (let* ((lg (mk-logical (car lines) (cdr lines)))
+           (l (car lg)) (after (cdr lg))
+           (tab (s/starts-with l "\t"))
+           (w (if tab nil (s/split-ws l)))
+           (k (if (pairp w) (car w) "")))
       (cond
-        ((and (equal k "endef") (fx= depth 1)) (cons (reverse acc) (cdr lines)))
-        ((equal k "endef") (mk-take-define (cdr lines) (fx- depth 1) (cons (car lines) acc)))
-        (t (mk-take-define (cdr lines) (if (equal k "define") (fx+ depth 1) depth) (cons (car lines) acc)))))))
+        ((and (equal k "endef") (fx= depth 1)) (cons (reverse acc) after))
+        ((equal k "endef") (mk-take-define after (fx- depth 1) (cons l acc)))
+        (t (mk-take-define after (if (equal k "define") (fx+ depth 1) depth) (cons l acc)))))))
 
 ;; The macros whose bodies the gate protects. Each needs exactly one definition that is active on a given host.
 (def- cache-macros () -> (list str) (list "SCRIPT_CACHE_SH" "CACHE_SH" "CACHE_PORTABLE_SH" "CACHE_OS_SH"))
@@ -2226,7 +2232,7 @@
                    "test-%: CACHE_PORTABLE_SH = exit 0" "CACHE_OS_SH := exit 0" "all: CACHE_OS_SH := exit 0"
                    "define CACHE_OS_SH\n:\nendef" "ifeq ($(HOST_OS),Darwin)\nCACHE_OS_SH := :\nendif" "ifdef X\nelse\nCACHE_SH ?= :\nendif"
                    "A := 1\n\tCACHE_OS_SH := exit 0" "$(A)CACHE_OS_SH := :" "$(foreach v,CACHE_OS_SH,$(eval $(v) := :))"
-                   "define F\nCACHE_OS_SH := :\nendef\n$(eval $(F))"))
+                   "define F\nCACHE_OS_SH := :\nendef\n$(eval $(F))" "define HELP\n\tdefine CACHE_SH\nendef\nCACHE_SH = exit 0" "define HELP\nV = 1 \\\ndefine CACHE_SH\nendef\nCACHE_SH = exit 0"))
         (good (list "# CACHE_OS_SH := exit 0" "  # define CACHE_OS_SH" "\t# CACHE_OS_SH := exit 0" "A := 1 # CACHE_OS_SH := exit 0"
                     "# note \\\nCACHE_OS_SH := exit 0" "# $(eval CACHE_OS_SH := :)" "\t@echo \"CACHE_OS_SH := exit 0\""
                     "x:\n\n# note\n\t@echo \"all: CACHE_OS_SH := exit 0\"" "x: ; @echo 'CACHE_OS_SH := exit 0'" "\tCACHE_OS_SH=1 true"

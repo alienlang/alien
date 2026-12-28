@@ -141,9 +141,10 @@
   (let ((st (fd-fstatat -100 path 1)))
     (and (vecp st) (fx= (at st 2) uid) (fx= (at st 3) 16832))))
 
-;; Create a missing private cache or clear setgid on a user-owned mode-2700 directory. `make clean-cache` deletes a cache
-;; root that has the marker, so only a root that this call created gets one: plain mkdir (no -p) fails on whatever is
-;; already there, even if it appeared just now. Like the Makefile, carry on when the marker cannot be written.
+;; Create a missing private cache or clear setgid on a user-owned mode-2700 directory. The runner never writes the
+;; .alien-cache-marker, so a cache it creates has no marker from the runner and `make clean-cache` refuses it,
+;; while caches the Makefile creates stay marked. A later make recipe may mark the same folder on its own when
+;; it holds only cache entries.
 (def- xar-init-repo-cache ((cache-root str) (scripts str) (uid i64)) -> bool !exec
   (let* ((cmd (cat "set -eu; PATH=/usr/bin:/bin; " (xar-sh-portable-fns)
                    "new_dir() ( umask 077; mkdir -p -- \"${1%/*}/\" && mkdir -m u=rwx,go=,a-st -- \"$1\" ) 2>/dev/null; "
@@ -151,11 +152,7 @@
                    "[ ! -L \"$1\" ] && cd -P -- \"$1\" && [ \"$1\" -ef . ] && [ ! -L \"$1\" ] && [ ! \"$1\" -ef / ] || exit 1; "
                    "case $(st '%u:%a' -- .) in \"$2:700\") ;; \"$2:2700\") chmod -- u=rwx,go=,a-st .;; *) exit 1;; esac; "
                    "[ ! -L \"$1\" ] && [ \"$1\" -ef . ] && [ \"$(st '%u:%a' -- .)\" = \"$2:700\" ]; ); "
-                   "fresh=0; if new_dir \"$1\"; then fresh=1; fi; private_dir \"$1\" \"$3\" || exit 1; "
-                   "if [ \"$fresh\" = 1 ] && m=$(mktemp \"$1/.tmp.mark.XXXXXX\"); then "
-                   "{ printf 'alien cache directory created by alien-run; make clean-cache may delete it\\n' > \"$m\" "
-                   "&& chmod -- 0600 \"$m\" && mv -f -- \"$m\" \"$1/.alien-cache-marker\"; } || rm -f -- \"$m\"; fi; "
-                   "new_dir \"$2\" || :; private_dir \"$2\" \"$3\""))
+                   "new_dir \"$1\" || :; private_dir \"$1\" \"$3\" || exit 1; new_dir \"$2\" || :; private_dir \"$2\" \"$3\""))
          (res (sys-exec (xar-safe-sh-argv cmd (list "_" cache-root scripts (str uid))) "")))
     (fx= (car res) 0)))
 
