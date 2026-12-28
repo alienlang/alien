@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Touch benchmark drivers use Alien slab-address objects instead of generated C adapters. The live-edit host checks
+  exact header prototypes and poisons active output bytes before timing, with full-capacity poisoning in live checks.
+
 - The package runner can list the resolved sections of each shard and rejects exclusions that match no selected
   rows. The CI coverage gate checks reachability and full recipes for the targets that cover excluded library suites.
 

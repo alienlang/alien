@@ -17,6 +17,7 @@
 
 (import sh :as sh)
 (import touch.inc_compile :as ic)
+(import bench_abi :as abi)
 (import clean_aot_kit :only (load-u32le dex-table-ok? dex-map-sdat-span parse-dex-string-starts mutf8-lt?
                              validate-dex-bytes push-u32le-list push-zeros wrap-dex-hdr make-dex-fixture-2str
                              sort-i64 json-str join-sep replace-once split-byte split-lines
@@ -386,146 +387,49 @@
            (error (cat "expected INC-MODE-NOOP, got mode=" (str (ic/incstats-mode st))))))
         ((ic/IncErr c m) (error (cat "inc-update noop failed (" (str c) "): " m)))))))
 
-;; Generate the small C11 live AMDP delta-apply and hot-reload verifier source.
-(def- c11-reload-verifier-src () -> str
-  (cat "#define _POSIX_C_SOURCE 200809L\n"
-       "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n"
-       "#include \"am_mem.h\"\n#include \"am_runtime.h\"\n"
-       "static uint8_t *slurp(const char *p, size_t *out_n) {\n"
-       "  FILE *f = fopen(p, \"rb\"); if (!f) return NULL;\n"
-       "  fseek(f, 0, SEEK_END); long n = ftell(f); if (n < 0) { fclose(f); return NULL; } fseek(f, 0, SEEK_SET);\n"
-       "  uint8_t *b = (uint8_t *)malloc((size_t)(n > 0 ? n : 1));\n"
-       "  if (n > 0 && fread(b, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(b); return NULL; }\n"
-       "  fclose(f); *out_n = (size_t)n; return b;\n}\n"
-       "static int has_bytes(const uint8_t *h, size_t nh, const char *nd) {\n"
-       "  size_t nn = strlen(nd); if (!nn || nn > nh) return 0;\n"
-       "  for (size_t i = 0; i + nn <= nh; ++i) if (memcmp(h + i, nd, nn) == 0) return 1;\n"
-       "  return 0;\n}\n"
-       "static int build_vp(uint8_t *buf, size_t cap) {\n"
-       "  AmEvRec r; memset(&r, 0, sizeof(r)); r.kind = AM_EV_VIEWPORT; r.arg0 = 16;\n"
-       "  r.arg1 = 390 * AM_Q4_UNIT; r.arg2 = 844 * AM_Q4_UNIT; r.aux_seq = 1;\n"
-       "  int h = am_amev_write_header(buf, cap, 0, 0, 0, 1); if (h < 0) return h;\n"
-       "  int rc = am_amev_write_record(buf + h, cap - (size_t)h, &r);\n"
-       "  return rc < 0 ? rc : h + rc;\n}\n"
-       "static int drain(AmApp *app, AmPatchEnvelope *pe, AmMeasureEnvelope *me, int rc) {\n"
-       "  static uint8_t ammr[65536];\n"
-       "  for (int r = 0; rc == AM_STATUS_MEASURE_PENDING && r < 4; ++r) {\n"
-       "    uint32_t n = am_rd_u32(me->ammq_bytes + 20); uint16_t rnd = am_rd_u16(me->ammq_bytes + 4);\n"
-       "    int hdr = am_ammr_write_header(ammr, sizeof(ammr), rnd, me->pending_token, me->measure_env_gen, n);\n"
-       "    if (hdr < 0) return hdr;\n"
-       "    size_t off = (size_t)hdr, pos = 24U;\n"
-       "    for (uint32_t i = 0; i < n; ++i) {\n"
-       "      if (pos + 20U > me->ammq_len || off + 12U > sizeof(ammr)) return -1;\n"
-       "      uint32_t rid = am_rd_u32(me->ammq_bytes + pos);\n"
-       "      int32_t sz = am_rd_i32(me->ammq_bytes + pos + 8);\n"
-       "      uint16_t tl = am_rd_u16(me->ammq_bytes + pos + 18);\n"
-       "      if (pos + 20U + (size_t)tl > me->ammq_len) return -1;\n"
-       "      int32_t w = (int32_t)(tl ? (uint32_t)tl * 128U : 0), hq = sz > 0 ? sz : 224;\n"
-       "      for (int k = 0; k < 4; ++k) ammr[off+k] = (uint8_t)((rid >> (k*8)) & 0xFF);\n"
-       "      for (int k = 0; k < 4; ++k) ammr[off+4+k] = (uint8_t)(((uint32_t)w >> (k*8)) & 0xFF);\n"
-       "      for (int k = 0; k < 4; ++k) ammr[off+8+k] = (uint8_t)(((uint32_t)hq >> (k*8)) & 0xFF);\n"
-       "      off += 12U; pos += 20U + (size_t)tl;\n"
-       "    }\n"
-       "    rc = am_app_provide_measures(app, me->pending_token, ammr, off, pe, me);\n"
-       "  }\n  return rc;\n}\n"
-       "static int cmp_u64(const void *a, const void *b) {\n"
-       "  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return (x > y) - (x < y);\n}\n"
-       "int main(int argc, char **argv) {\n"
-       "  if (argc != 6) return 2;\n"
-       "  size_t lb=0, lt=0, ld=0;\n"
-       "  uint8_t *base = slurp(argv[1], &lb), *tgt = slurp(argv[2], &lt), *amdp = slurp(argv[3], &ld);\n"
-       "  if (!base || !tgt || !amdp) return 3;\n"
-       "  static uint8_t reb[AM_BC_MAX_BYTES]; size_t rl = 0;\n"
-       "  if (am_bc_apply_delta(base, lb, amdp, ld, reb, sizeof(reb), &rl) != AM_OK || rl != lt || memcmp(reb, tgt, lt) != 0) return 4;\n"
-       "  AmApp *app = am_app_create_with_config_profile(AM_PROFILE_UI_V1, 63U, &AM_SLAB_FEED);\n"
-       "  if (!app || am_app_load_bytecode(app, base, lb) != AM_OK) return 5;\n"
-       "  uint8_t vp[256]; int vn = build_vp(vp, sizeof(vp));\n"
-       "  AmPatchEnvelope pe; AmMeasureEnvelope me;\n"
-       "  if (drain(app, &pe, &me, am_app_step(app, vp, (size_t)vn, &pe, &me)) != AM_STATUS_PATCH_PENDING) return 6;\n"
-       "  if (!has_bytes(pe.patch_bytes, pe.patch_len, argv[4]) || has_bytes(pe.patch_bytes, pe.patch_len, argv[5])) return 7;\n"
-       "  if (am_app_commit(app, pe.pending_token) != AM_OK) return 8;\n"
-       "  uint64_t dns[15], rns[15], tns[15]; uint32_t plen = 0;\n"
-       "  for (int t = 0; t < 15; ++t) {\n"
-       "    AmLiveReloadReport rep0, rep1;\n"
-       "    if (drain(app, &pe, &me, am_app_hot_reload_live(app, base, lb, NULL, 0, AM_RELOAD_FLAG_DIFF, &pe, &me, &rep0)) == AM_STATUS_PATCH_PENDING) am_app_commit(app, pe.pending_token);\n"
-       "    struct timespec a, b, c; clock_gettime(CLOCK_MONOTONIC, &a);\n"
-       "    if (am_bc_apply_delta_unverified(base, lb, amdp, ld, reb, sizeof(reb), &rl) != AM_OK) return 9;\n"
-       "    clock_gettime(CLOCK_MONOTONIC, &b);\n"
-       "    if (drain(app, &pe, &me, am_app_hot_reload_live(app, reb, rl, NULL, 0, AM_RELOAD_FLAG_DIFF, &pe, &me, &rep1)) != AM_STATUS_PATCH_PENDING) return 10;\n"
-       "    if (am_app_commit(app, pe.pending_token) != AM_OK) return 11;\n"
-       "    clock_gettime(CLOCK_MONOTONIC, &c);\n"
-       "    if (!has_bytes(pe.patch_bytes, pe.patch_len, argv[5]) || rep1.mode != AM_RELOAD_MODE_SAME_SCHEMA || rep1.was_full_reset != 0) return 12;\n"
-       "    dns[t] = (uint64_t)(b.tv_sec - a.tv_sec)*1000000000ULL + (uint64_t)(b.tv_nsec - a.tv_nsec);\n"
-       "    rns[t] = (uint64_t)(c.tv_sec - b.tv_sec)*1000000000ULL + (uint64_t)(c.tv_nsec - b.tv_nsec);\n"
-       "    tns[t] = dns[t] + rns[t]; plen = pe.patch_len;\n"
-       "  }\n"
-       "  qsort(dns, 15, sizeof(uint64_t), cmp_u64); qsort(rns, 15, sizeof(uint64_t), cmp_u64); qsort(tns, 15, sizeof(uint64_t), cmp_u64);\n"
-       "  printf(\"%llu,%llu,%llu,%u\\n\", (unsigned long long)(dns[7]/1000ULL), (unsigned long long)(rns[7]/1000ULL), (unsigned long long)(tns[7]/1000ULL), plen);\n"
-       "  am_app_destroy(app); free(base); free(tgt); free(amdp); return 0;\n}\n"))
+;; Build the verifier's existing engine leaves in link order.
+(def- build-reload-leaves ((dir str) (target str) (rows (list (list str))) (objs (list str))) -> (list str) (!exec !io)
+  (if (null rows) (reverse objs)
+    (let* ((row (car rows)) (stem (car row)) (src (cat (cadr row) "/" stem "_leaf_s" (if (or (equal stem "am_reload") (equal stem "am_codec")) ".als" ".aln")))
+           (obj (cat dir "/" stem "_leaf_s.o")))
+      (must-exec-to 30
+        (list "build/alien" "--alien-s" "--hidden" "--target" target (nth 2 row) "--verify-ir" "--file" src "--out-obj" obj)
+        (cat "compile " stem))
+      (build-reload-leaves dir target (cdr rows) (cons obj objs)))))
 
-;; Build the C11 live AMDP reload verifier once into work-dir.
-(def- build-c11-reload-verifier ((te ToolEnv) (work-dir str)) -> str (!exec !fs !io)
-  (let* ((src-p (cat work-dir "/verify_amdp_reload.c"))
-         (bin-p (cat work-dir "/verify_amdp_reload"))
-         (core-o (cat work-dir "/am_core_leaf_s.o"))
-         (aot-o (cat work-dir "/am_core_aot_leaf_s.o"))
-         (rl-o (cat work-dir "/am_core_reload_leaf_s.o"))
-         (layout-o (cat work-dir "/am_layout_leaf_s.o"))
-         (delta-o (cat work-dir "/am_reload_leaf_s.o"))
-         (rec-o (cat work-dir "/am_reconcile_leaf_s.o"))
-         (vm-o (cat work-dir "/am_vm_leaf_s.o"))
-         (codec-o (cat work-dir "/am_codec_leaf_s.o"))
+;; Build the Alien live-edit verifier once, linking it to the C11 engine under test.
+(def- build-reload-verifier ((clang str) (work-dir str)) -> str (!exec !fs !fs-ro !io)
+  (let* ((bin-p (cat work-dir "/verify_amdp_reload"))
+         (host-o (cat work-dir "/edit_reload_host.o"))
+         (slab-o (cat work-dir "/edit_slab.o"))
+         (clock-o (cat work-dir "/edit_clock.o"))
          (os (at (sh/exec-cmd (list "uname" "-s") "") 1))
          (m (at (sh/exec-cmd (list "uname" "-m") "") 1))
          (tgt (cond ((>= (string-find os "Darwin" 0) 0) "aarch64-apple-darwin")
                     ((or (>= (string-find m "aarch64" 0) 0) (>= (string-find m "arm64" 0) 0)) "aarch64-linux")
                     (t "x86-64-linux"))))
-    (write-file src-p (c11-reload-verifier-src))
+    (if (and (abi/check-edit clang tgt) (abi/clock-obj "build/alien" tgt clock-o)) nil
+      (error "bench_clean_aot_edit: live verifier ABI preflight failed"))
+    (must-exec-to 30 (abi/slab-argv "build/alien" tgt slab-o) "compile feed slab ABI")
     (must-exec-to 30
-      (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-            "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o)
-      "compile am_core_leaf_s")
-    (must-exec-to 30
-      (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-            "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o)
-      "compile am_core_aot_leaf_s")
-    (must-exec-to 30
-      (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-            "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o)
-      "compile am_core_reload_leaf_s")
-    (must-exec-to 30
-      (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-            "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" layout-o)
-      "compile am_layout_leaf_s")
-    (must-exec-to 30
-      (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-            "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o)
-      "compile am_reload_leaf_s")
-    (must-exec-to 30
-      (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-            "--file" "ext/touch/core/am_reconcile_leaf_s.aln" "--out-obj" rec-o)
-      "compile am_reconcile_leaf_s")
-    (must-exec-to 30
-      (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-            "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o)
-      "compile am_vm_leaf_s")
-    (must-exec-to 30
-      (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-            "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)
-      "compile am_codec_leaf_s")
-    (must-exec-to 30
-      (list (toolenv-clang-bin te) "-std=c11" "-O2" "-Wall" "-Wextra" "-Iext/touch/core"
-            src-p
-            "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
-            "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
-            "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
-            "ext/touch/core/am_vm.c" core-o aot-o rl-o layout-o rec-o delta-o codec-o vm-o
-            "-o" bin-p)
-      "compile verify_amdp_reload")
+      (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io,fs-ro,try" "--target" tgt "-O2" "--verify-ir"
+            "--file" "bench/touch/edit_reload_host.aln" "--out-obj" host-o)
+      "compile edit_reload_host")
+    (let ((leaves (build-reload-leaves work-dir tgt
+                    '(("am_core" "lib/touch" "-O2") ("am_core_aot" "lib/touch" "-O2") ("am_core_reload" "lib/touch" "-O2")
+                      ("am_layout" "ext/touch/core" "-O2") ("am_reload" "ext/touch/core" "-Os") ("am_reconcile" "ext/touch/core" "-O2")
+                      ("am_vm" "ext/touch/core" "-O2") ("am_codec" "ext/touch/core" "-Os")) nil)))
+      (must-exec-to 30
+        (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Iext/touch/core" host-o slab-o clock-o
+                      "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+                      "ext/touch/core/am_reconcile.c"
+                      "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")
+                leaves (list "-o" bin-p))
+        "link verify_amdp_reload"))
     bin-p))
 
 ;; Probe Alien AMBC/AMDP incremental compile + live C11 delta apply and diff-patch reload.
-(def- probe-amdp ((w EditWorkload) (work-dir str) (c11-bin str)) -> str (!exec !fs !fs-ro !io)
+(def- probe-amdp ((w EditWorkload) (work-dir str) (c11-bin str) (full-poison bool)) -> str (!exec !fs !fs-ro !io)
   (let* ((id (editworkload-id w))
          (src0 (read-file (editworkload-src-path w)))
          (src1 (replace-once src0 (editworkload-aln-orig w) (editworkload-aln-edit w) 0))
@@ -553,8 +457,9 @@
                    (_ (write-file t-p ambc1))
                    (_ (write-file d-p amdp1))
                    (out (trim-ws (must-exec-to 20
-                                   (list c11-bin b-p t-p d-p
-                                         (editworkload-txt-orig w) (editworkload-txt-edit w))
+                                   (append (list c11-bin b-p t-p d-p
+                                                 (editworkload-txt-orig w) (editworkload-txt-edit w))
+                                           (if full-poison (list "--full-poison") nil))
                                    (cat id " c11 live AMDP reload"))))
                    (cols (split-byte out 44 0 (len out) 0 nil))
                    (delta-us (parse-int (nth 0 cols)))
@@ -1069,7 +974,7 @@
          (src1 (replace-once src0 (editworkload-aln-orig w) (editworkload-aln-edit w) 0))
          (edit-aln (cat work-dir "/" id "_edit.aln"))
          (_ (write-file edit-aln src1))
-         (j-amdp (probe-amdp w work-dir c11-bin))
+         (j-amdp (probe-amdp w work-dir c11-bin nil))
          (j-arm (probe-arm64-clean w te work-dir edit-aln))
          (j-kt (probe-kotlin-gradle w te opts work-dir edit-aln)))
     (cat "    {\n"
@@ -1230,7 +1135,7 @@
                 (lambda ()
                   (let* ((load-start (trim-ws (read-file "/proc/loadavg")))
                          (_ (print "=== Bounded Linux 1-Line Edit Rebuild Probe (AMDP + Direct ARM64 + Kotlin/Gradle IC) ==="))
-                         (c11-bin (build-c11-reload-verifier te work-dir))
+                         (c11-bin (build-reload-verifier (toolenv-clang-bin te) work-dir))
                          (rows (probe-all ws te opts work-dir c11-bin nil))
                          (load-end (trim-ws (read-file "/proc/loadavg")))
                          (json (cat "{\n"
@@ -1250,12 +1155,23 @@
       0
       (error (cat "bench_clean_aot_edit: " (str (at res 1)))))))
 
-;; CLI entry point for bounded 1-line edit rebuild probe and offline self-check.
+;; Exercise the actual C11 engine on both live edits without requiring the Android SDK or Gradle.
+(def- live-self-check ((dir str)) -> i64 (!exec !fs !fs-ro !io)
+  (let ((clang (sh/which "clang")))
+    (if (null clang) (progn (print "[SKIP] live edit verifier: clang not found") 0)
+      (let ((bin (build-reload-verifier clang dir)) (ws (all-edit-workloads)))
+        (probe-amdp (car ws) dir bin t)
+        (probe-amdp (cadr ws) dir bin t)
+        (print "[PASS] live edit verifier: PulseFeed and AlienPic")
+        0))))
+
+;; CLI entry point for the rebuild probe, offline fixtures, or host-only live checks.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
   (let ((args (cdr (sys-argv))))
-    (if (equal args (list "--self-check"))
-      (edit-self-check)
-      (let ((opts (parse-cli args (make-probeopts "" "" "" "all" 5 180 90))))
-        (if (equal (probeopts-out-path opts) "")
-          (progn (print-err "usage: bench_clean_aot_edit.aln --out FILE [--work DIR] [--bin-dir DIR] [--workload pulse_feed|alienpic|all] [--reps N]") 2)
-          (run-edit-probe opts))))))
+    (cond
+      ((equal args (list "--self-check")) (edit-self-check))
+      ((equal args (list "--self-check-live")) (sh/with-temp-dir "touch-edit" live-self-check))
+      (t (let ((opts (parse-cli args (make-probeopts "" "" "" "all" 5 180 90))))
+           (if (equal (probeopts-out-path opts) "")
+             (progn (print-err "usage: bench_clean_aot_edit.aln --out FILE [--work DIR] [--bin-dir DIR] [--workload pulse_feed|alienpic|all] [--reps N] or --self-check[-live]") 2)
+             (run-edit-probe opts)))))))

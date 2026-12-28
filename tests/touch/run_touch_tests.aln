@@ -990,6 +990,8 @@
       "bench/touch/engine_stats.aln"
       "bench/touch/bench_aot_arm64.aln"
       "bench/touch/bench_abi.aln"
+      "bench/touch/bench_abi_s.als"
+      "bench/touch/edit_reload_host.aln"
       "bench/touch/host_fixtures.aln"
       "bench/touch/app_host.aln"
       "bench/touch/app_first_frame.aln"
