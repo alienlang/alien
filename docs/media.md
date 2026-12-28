@@ -241,7 +241,8 @@ run it with `alien-run`:
   - **Host `pthread` Stack Sizing:** On `pthread` hosts, `-Os` JPEG decode (and all non-JPEG codecs) fit within a `16 KiB` thread stack, while `-O2` baseline and progressive JPEG decode can exceed `16 KiB` (`>= 20 KiB` recommended; `18 KiB` passed all tested files).
   - **Encode:** Baseline JPEG encoder with configurable quality `1..100`, scaled quantization tables, strict
     Kraft-validated Huffman tables (`jpeg_enc/jpeg-encode`, `jpeg_enc/jpeg-encode-fast`,
-    `jpeg_enc/jpeg-encode-opts`), and zero-copy `u8-vec` entrypoints (`jpeg_enc/jpeg-encode-u8`,
+    `jpeg_enc/jpeg-encode-opts`; `jpeg_enc/jpeg-encode-optimal` always optimizes the tables and links less
+    code), and zero-copy `u8-vec` entrypoints (`jpeg_enc/jpeg-encode-u8`,
     `jpeg_enc/jpeg-encode-fast-u8`, `jpeg_enc/jpeg-encode-u8-opts`). Packed Gray8 and RGB8 `u8-vec` frames
     scale up to `256 MiB` (`89.48 MP` / `85.33 Mi pixels` RGB8, including 24 MP `6000x4000` at `72 MB` /
     `68.7 MiB` and 48 MP `8000x6000` at `144 MB` / `137.3 MiB`) with periodic token-budget projection and
