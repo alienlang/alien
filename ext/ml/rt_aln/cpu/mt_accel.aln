@@ -22,7 +22,7 @@
 
 (module cpu.mt_accel
   (export mt-gemm-f32 mt-bf16-gemm-f32 mt-tbe-fwd-f32 mt-ew-add-f32 mt-ew-silu-f32
-          register-mt-accel-verbs! register-mt-accel-verbs-on!)
+          register-mt-accel-verbs! register-mt-accel-verbs-on! verb-tag tag-name dispatch-tag)
   (import cpu.rt_iface :as rt)
   (import cpu.thread_pool :as tp)
   (import cpu.simd_kernels :as sk)
@@ -85,7 +85,7 @@
   ;; Runs kernel over total items on at most width threads. Kernels receive chunk numbers and map them to items
   ;; with job-lo, which lets a caller use fewer threads than the pool holds.
   (def- run-job ((pool tp/CpuPool) (width i64) (total i64) (grain i64) (kernel int)
-                 (alpha f64) (beta f64) (words (list i64))) -> (pair sym any) (!actors !ffi !try !dyn)
+                 (alpha f64) (beta f64) (words (list i64))) -> (pair sym any) (!actors !ffi !try)
     (let ((chunks (tp/cpu-chunk-count (fxmin2 width (tp/cpu-pool-threads pool)) total grain))
           (job (c-malloc (fx+ (JOB-HEAD) (fx* (length words) 8)))))
       (if (= job 0)
@@ -294,7 +294,7 @@
   ;; would leave threads idle.
   (def- gemm-f32-on ((width i64) (pool tp/CpuPool) (trans-a bool) (trans-b bool) (m i64) (n i64) (k i64)
                      (alpha f64) (a i64) (lda i64) (b i64) (ldb i64) (beta f64) (c i64) (ldc i64))
-      -> (pair sym any) (!actors !ffi !try !dyn)
+      -> (pair sym any) (!actors !ffi !try)
     (if (or (fx< m 0) (fx< n 0) (fx< k 0) (fx< ldc n)
             (fx< lda (if trans-a m k)) (fx< ldb (if trans-b k n))
             (not (gemm-fits? trans-a trans-b m n k lda ldb ldc)))
@@ -311,7 +311,7 @@
   ;; C must not overlap A or B.
   (def mt-gemm-f32 ((pool tp/CpuPool) (trans-a bool) (trans-b bool) (m i64) (n i64) (k i64) (alpha f64)
                     (a i64) (lda i64) (b i64) (ldb i64) (beta f64) (c i64) (ldc i64))
-      -> (pair sym any) (!actors !ffi !try !dyn)
+      -> (pair sym any) (!actors !ffi !try)
     (gemm-f32-on (tp/cpu-pool-threads pool) pool trans-a trans-b m n k alpha a lda b ldb beta c ldc))
 
   ;; ---- bf16 GEMM ----
@@ -439,7 +439,7 @@
 
   ;; Packs both operands into ws and then multiplies, with one dispatch each.
   (def- bf16-packed ((width i64) (pool tp/CpuPool) (trans-a bool) (trans-b bool) (m i64) (n i64) (k i64)
-                     (a i64) (b i64) (c i64) (ws i64)) -> (pair sym any) (!actors !ffi !try !dyn)
+                     (a i64) (b i64) (c i64) (ws i64)) -> (pair sym any) (!actors !ffi !try)
     (let* ((pa (panels m)) (pb (panels n))
            (words (list m n k (if trans-a 1 0) (if trans-b 1 0) a b c ws (fx+ ws (fx* (fx* pa k) 16)))))
       (m/let-ok ((_ (run-job pool width (fx+ pa pb) (grain-for 4000 k 1)
@@ -449,14 +449,14 @@
 
   ;; The bf16 product through row chunks.
   (def- bf16-by-rows ((width i64) (pool tp/CpuPool) (trans-b bool) (m i64) (n i64) (k i64)
-                      (a i64) (b i64) (c i64)) -> (pair sym any) (!actors !ffi !try !dyn)
+                      (a i64) (b i64) (c i64)) -> (pair sym any) (!actors !ffi !try)
     (run-job pool width m (grain-for 250 n k)
              (ffi-callback bf16-row-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) 0.0 0.0
              (list m n k 0 (if trans-b 1 0) a b c)))
 
   ;; The bf16 product through panels of both operands in malloc memory.
   (def- bf16-by-tiles ((width i64) (pool tp/CpuPool) (trans-a bool) (trans-b bool) (m i64) (n i64) (k i64)
-                       (a i64) (b i64) (c i64)) -> (pair sym any) (!actors !ffi !try !dyn)
+                       (a i64) (b i64) (c i64)) -> (pair sym any) (!actors !ffi !try)
     (let ((ws (c-malloc (fx+ 16 (fx* (fx* (fx+ (panels m) (panels n)) k) 16)))))
       (if (= ws 0)
         (rt/err-val "ERR_OOM" "bf16 GEMM workspace allocation failed")
@@ -467,7 +467,7 @@
   ;; mt-bf16-gemm-f32 on at most width threads. Row chunks fail only when the heap of a thread cannot hold their
   ;; vectors. The tiles then compute all of C again from memory outside the heap, and report any error of their own.
   (def- bf16-gemm-on ((width i64) (pool tp/CpuPool) (trans-a bool) (trans-b bool) (m i64) (n i64) (k i64)
-                      (a i64) (b i64) (c i64)) -> (pair sym any) (!actors !ffi !try !dyn)
+                      (a i64) (b i64) (c i64)) -> (pair sym any) (!actors !ffi !try)
     (cond
       ((or (fx< m 0) (fx< n 0) (fx< k 0)) (bad-arg "negative bf16 GEMM dimension"))
       ((or (fx= m 0) (fx= n 0)) (tp/cpu-parallel-for-c! pool 0 1 0 0))
@@ -483,7 +483,7 @@
   ;; Dense row-major bf16 C[m,n] = op(A) * op(B). Each sum runs over k in order in f32 with one rounding per
   ;; product and per addition, and is narrowed once to nearest even. C must not overlap A or B.
   (def mt-bf16-gemm-f32 ((pool tp/CpuPool) (trans-a bool) (trans-b bool) (m i64) (n i64) (k i64)
-                         (a i64) (b i64) (c i64)) -> (pair sym any) (!actors !ffi !try !dyn)
+                         (a i64) (b i64) (c i64)) -> (pair sym any) (!actors !ffi !try)
     (bf16-gemm-on (tp/cpu-pool-threads pool) pool trans-a trans-b m n k a b c))
 
   ;; ---- Elementwise ----
@@ -511,14 +511,14 @@
 
   ;; mt-ew-add-f32 on at most width threads.
   (def- ew-add-on ((width i64) (pool tp/CpuPool) (dst i64) (a i64) (b i64) (n i64))
-      -> (pair sym any) (!actors !ffi !try !dyn)
+      -> (pair sym any) (!actors !ffi !try)
     (if (or (fx< n 0) (not (bytes-fit? (list n 4)))) (bad-arg "invalid element count")
       (run-job pool width n (grain-for 700 1 1)
                (ffi-callback add-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) 0.0 0.0 (list dst a b))))
 
   ;; dst[i] = a[i] + b[i] over f32 vectors, rounded once. dst may equal a or b but not partly overlap them.
   (def mt-ew-add-f32 ((pool tp/CpuPool) (dst i64) (a i64) (b i64) (n i64))
-      -> (pair sym any) (!actors !ffi !try !dyn)
+      -> (pair sym any) (!actors !ffi !try)
     (ew-add-on (tp/cpu-pool-threads pool) pool dst a b n))
 
   ;; One share of an elementwise SiLU.
@@ -529,13 +529,13 @@
 
   ;; mt-ew-silu-f32 on at most width threads.
   (def- ew-silu-on ((width i64) (pool tp/CpuPool) (dst i64) (x i64) (n i64))
-      -> (pair sym any) (!actors !ffi !try !dyn)
+      -> (pair sym any) (!actors !ffi !try)
     (if (or (fx< n 0) (not (bytes-fit? (list n 4)))) (bad-arg "invalid element count")
       (run-job pool width n (grain-for 5000 1 1)
                (ffi-callback silu-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) 0.0 0.0 (list dst x))))
 
   ;; dst[i] = x[i] / (1 + e^-x[i]) over f32 vectors. dst may equal x but not partly overlap it.
-  (def mt-ew-silu-f32 ((pool tp/CpuPool) (dst i64) (x i64) (n i64)) -> (pair sym any) (!actors !ffi !try !dyn)
+  (def mt-ew-silu-f32 ((pool tp/CpuPool) (dst i64) (x i64) (n i64)) -> (pair sym any) (!actors !ffi !try)
     (ew-silu-on (tp/cpu-pool-threads pool) pool dst x n))
 
   ;; ---- Table-batched embedding ----
@@ -610,7 +610,7 @@
                  (job-lo job lo) (job-lo job hi))))
 
   ;; Pools num-bags bags on at most width threads. The grain assumes bags of average length.
-  (def- tbe-fwd-on ((width i64) (pool tp/CpuPool) (g Bags) (num-bags i64)) -> (pair sym any) (!actors !ffi !try !dyn)
+  (def- tbe-fwd-on ((width i64) (pool tp/CpuPool) (g Bags) (num-bags i64)) -> (pair sym any) (!actors !ffi !try)
     (if (or (fx< num-bags 0) (fx< (bags-dim g) 0)
             (not (and (fx< num-bags (addressable 1 8)) (bytes-fit? (list num-bags (bags-dim g) 4)))))
       (bad-arg "invalid TBE dimensions")
@@ -628,7 +628,7 @@
   ;; give ERR_RANGE, as does an index whose row could not be addressed. The table size is not known here, so the
   ;; caller must keep indices below it.
   (def mt-tbe-fwd-f32 ((pool tp/CpuPool) (weights i64) (offsets i64) (indices i64) (per-sample-weights i64)
-                       (out i64) (num-bags i64) (dim i64) (is-mean bool)) -> (pair sym any) (!actors !ffi !try !dyn)
+                       (out i64) (num-bags i64) (dim i64) (is-mean bool)) -> (pair sym any) (!actors !ffi !try)
     (tbe-fwd-on (tp/cpu-pool-threads pool) pool
                 (make-bags weights offsets indices per-sample-weights out dim is-mean t
                            (addressable dim 4) (addressable 1 8))
@@ -656,16 +656,14 @@
       (m/let-ok ((v (rt/arg-i64 args i name)))
         (if (or (fx= v 0) (fx= v 1)) (rt/ok-val (fx= v 1)) (bad-arg (cat name " must be 0 or 1"))))))
 
-  ;; Allocates the result tensor, runs (fill slot) into it, and returns its handle, or frees it on an error.
-  (def- into-new ((st rt/RtState) (dtype i64) (shape (list i64)) (fill any)) -> (pair sym any) (!actors !ffi !try !dyn)
-    (m/let-ok ((out (rt/rt-tensor-alloc! st dtype shape nil)))
-      (let ((r (fill (rt/tensorslot-host-ptr out))))
-        (if (eq (car r) 'ok) (rt/ok-val (rt/tensorslot-handle out))
-          (progn (rt/rt-tensor-free! st (rt/tensorslot-handle out)) r)))))
+  ;; Returns the new output handle on success, or discards the partially written slot on error.
+  (def- finish-new ((st rt/RtState) (out rt/TensorSlot) (r (pair sym any))) -> (pair sym any) !ffi
+    (let ((h (rt/tensorslot-handle out)))
+      (if (eq (car r) 'ok) (rt/ok-val h) (progn (rt/rt-tensor-free! st h) r))))
 
   ;; Both GEMM verbs: takes M, N and K from the shapes and transpose flags.
   (def- verb-gemm ((pool tp/CpuPool) (dtype i64) (st rt/RtState) (args (list str)))
-      -> (pair sym any) (!actors !ffi !try !dyn)
+      -> (pair sym any) (!actors !ffi !try)
     (m/let-ok ((_ (check-call st (or (fx= (length args) 2) (fx= (length args) 4))))
                (a (arg-host st args 0 "a" dtype))
                (b (arg-host st args 1 "b" dtype))
@@ -679,14 +677,15 @@
                 (ap (rt/tensorslot-host-ptr a)) (bp (rt/tensorslot-host-ptr b)) (width (rt/rt-num-threads st)))
             (if (not (fx= k kb))
               (rt/err-val "ERR_SHAPE" "GEMM reduction dimensions differ")
-              (into-new st dtype (list m n)
-                (lambda ((c i64))
-                  (if (fx= dtype (rt/DT-F32))
-                    (gemm-f32-on width pool ta tb m n k 1.0 ap (cadr as) bp (cadr bs) 0.0 c n)
-                    (bf16-gemm-on width pool ta tb m n k ap bp c))))))))))
+              (m/let-ok ((out (rt/rt-tensor-alloc! st dtype (list m n) nil)))
+                (let ((c (rt/tensorslot-host-ptr out)))
+                  (finish-new st out
+                    (if (fx= dtype (rt/DT-F32))
+                      (gemm-f32-on width pool ta tb m n k 1.0 ap (cadr as) bp (cadr bs) 0.0 c n)
+                      (bf16-gemm-on width pool ta tb m n k ap bp c)))))))))))
 
   ;; CPU_MT_TBE_FWD. Workers check every offset and index against the tensor sizes as they pool.
-  (def- verb-tbe ((pool tp/CpuPool) (st rt/RtState) (args (list str))) -> (pair sym any) (!actors !ffi !try !dyn)
+  (def- verb-tbe ((pool tp/CpuPool) (st rt/RtState) (args (list str))) -> (pair sym any) (!actors !ffi !try)
     (m/let-ok ((_ (check-call st (fx= (length args) 5)))
                (w (arg-host st args 0 "weights" (rt/DT-F32)))
                (off (rt/arg-tensor st args 1 "offsets"))
@@ -705,33 +704,53 @@
           ((and (not (null psw)) (fx< (rt/tensorslot-numel psw) count))
            (rt/err-val "ERR_SHAPE" "per_sample_weights is shorter than indices"))
           (t
-           (into-new st (rt/DT-F32) (list bags (cadr shape))
-             (lambda ((out i64))
+           (m/let-ok ((out (rt/rt-tensor-alloc! st (rt/DT-F32) (list bags (cadr shape)) nil)))
+             (finish-new st out
                (tbe-fwd-on (rt/rt-num-threads st) pool
                            (make-bags (rt/tensorslot-host-ptr w) (rt/tensorslot-host-ptr off)
                                       (rt/tensorslot-host-ptr idx) (if (null psw) 0 (rt/tensorslot-host-ptr psw))
-                                      out (cadr shape) mean (fx= dt (rt/DT-I64)) (car shape) count)
+                                      (rt/tensorslot-host-ptr out) (cadr shape) mean (fx= dt (rt/DT-I64)) (car shape) count)
                            bags))))))))
 
   ;; CPU_MT_ADD_F32.
-  (def- verb-add ((pool tp/CpuPool) (st rt/RtState) (args (list str))) -> (pair sym any) (!actors !ffi !try !dyn)
+  (def- verb-add ((pool tp/CpuPool) (st rt/RtState) (args (list str))) -> (pair sym any) (!actors !ffi !try)
     (m/let-ok ((_ (check-call st (fx= (length args) 2)))
                (a (arg-host st args 0 "a" (rt/DT-F32)))
                (b (arg-host st args 1 "b" (rt/DT-F32))))
       (if (not (equal (rt/tensorslot-shape a) (rt/tensorslot-shape b)))
         (rt/err-val "ERR_SHAPE" "operand shapes differ")
-        (into-new st (rt/DT-F32) (rt/tensorslot-shape a)
-          (lambda ((dst i64))
-            (ew-add-on (rt/rt-num-threads st) pool dst (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr b)
-                       (rt/tensorslot-numel a)))))))
+        (m/let-ok ((out (rt/rt-tensor-alloc! st (rt/DT-F32) (rt/tensorslot-shape a) nil)))
+          (finish-new st out
+            (ew-add-on (rt/rt-num-threads st) pool (rt/tensorslot-host-ptr out)
+                       (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr b) (rt/tensorslot-numel a)))))))
 
   ;; CPU_MT_SILU_F32.
-  (def- verb-silu ((pool tp/CpuPool) (st rt/RtState) (args (list str))) -> (pair sym any) (!actors !ffi !try !dyn)
+  (def- verb-silu ((pool tp/CpuPool) (st rt/RtState) (args (list str))) -> (pair sym any) (!actors !ffi !try)
     (m/let-ok ((_ (check-call st (fx= (length args) 1)))
                (x (arg-host st args 0 "x" (rt/DT-F32))))
-      (into-new st (rt/DT-F32) (rt/tensorslot-shape x)
-        (lambda ((dst i64))
-          (ew-silu-on (rt/rt-num-threads st) pool dst (rt/tensorslot-host-ptr x) (rt/tensorslot-numel x))))))
+      (m/let-ok ((out (rt/rt-tensor-alloc! st (rt/DT-F32) (rt/tensorslot-shape x) nil)))
+        (finish-new st out
+          (ew-silu-on (rt/rt-num-threads st) pool (rt/tensorslot-host-ptr out)
+                      (rt/tensorslot-host-ptr x) (rt/tensorslot-numel x))))))
+
+  ;; Exact MT tags and their direct calls on a caller-owned pool.
+  (defmacro verbs (mode key pool st args)
+    `(rt/cpu-verb-case 4 ,mode ,key
+       ("CPU_MT_GEMM_F32" (verb-gemm ,pool (rt/DT-F32) ,st ,args))
+       ("CPU_MT_BF16_GEMM" (verb-gemm ,pool (rt/DT-BF16) ,st ,args))
+       ("CPU_MT_TBE_FWD" (verb-tbe ,pool ,st ,args))
+       ("CPU_MT_ADD_F32" (verb-add ,pool ,st ,args))
+       ("CPU_MT_SILU_F32" (verb-silu ,pool ,st ,args))))
+
+  ;; Resolve an exact MT name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil nil))
+
+  ;; Call the selected MT handler directly on pool.
+  (def dispatch-tag ((pool tp/CpuPool) (st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) (!actors !ffi !try)
+    (verbs dispatch tag pool st args))
 
   ;; Adds the five verbs to a registry, all running on `pool`, which must stay open while they are in use. A call
   ;; uses at most the runtime's thread count, so CPU_SET_THREADS applies up to the pool width.

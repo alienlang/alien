@@ -31,12 +31,9 @@
   (import ml.math_pure :as mp)
   (import ml.philox :as ph)
   (import str :as s)
-  (export register-ops-verbs!)
+  (export register-ops-verbs! verb-tag tag-name dispatch-tag)
 
   ;; ---- Scalars: one load and one store per element class, over every dtype ----
-
-  ;; Handlers share one shape: the runtime state and the verb's arguments, giving an ok or err pair.
-  (type Handler (fn (rt/RtState (list str)) (pair sym any) !ffi))
 
   ;; Narrows an already masked u64 to a fixnum.
   (defmacro u64->fx (v) `(let ((v# ,v)) (if (fixnump v#) v# 0)))
@@ -1540,24 +1537,13 @@
                         (strides (rt/tensorslot-shape src) (width src)) (strides shape (width idx)))
               (narrowed st acc dt)))))))
 
-  ;; ---- Registration ----
+  ;; ---- Verb dispatch ----
 
-  ;; Unary verbs and the ops they name on the EW_UNARY wire form.
-  (def- UNARY () -> (list (pair str sym))
-    (list (cons "NEG" 'neg) (cons "ABS" 'abs) (cons "EXP" 'exp) (cons "LOG" 'log) (cons "SQRT" 'sqrt)
-      (cons "RSQRT" 'rsqrt) (cons "SIN" 'sin) (cons "COS" 'cos) (cons "TANH" 'tanh) (cons "RELU" 'relu)
-      (cons "SIGMOID" 'sigmoid) (cons "SILU" 'silu) (cons "GELU" 'gelu)))
+  ;; Shared wire names for EW_UNARY and stand-alone unary verbs.
+  (def- UNARY () -> (list (pair str sym)) (verbs unary-names nil nil nil))
 
-  ;; Binary verbs and the ops they name on the EW_BINARY wire form; plain MAX and MIN are reductions.
-  (def- BINARY () -> (list (pair str sym))
-    (list (cons "ADD" 'add) (cons "SUB" 'sub) (cons "MUL" 'mul) (cons "DIV" 'div) (cons "POW" 'pow)
-      (cons "MAXIMUM" 'max) (cons "MINIMUM" 'min) (cons "EQ" 'eq) (cons "NE" 'ne) (cons "LT" 'lt)
-      (cons "LE" 'le) (cons "GT" 'gt) (cons "GE" 'ge)))
-
-  ;; Reductions that take only an axis and keepdim.
-  (def- REDUCTIONS () -> (list (pair str sym))
-    (list (cons "SUM" 'sum) (cons "PROD" 'prod) (cons "MAX" 'max) (cons "MIN" 'min)
-      (cons "MEAN" 'mean) (cons "ARGMAX" 'argmax) (cons "ARGMIN" 'argmin)))
+  ;; Shared wire names for EW_BINARY and stand-alone binary verbs.
+  (def- BINARY () -> (list (pair str sym)) (verbs binary-names nil nil nil))
 
   ;; Finds an op by its lowercase wire name.
   (def- op-arg ((name str) (ops (list (pair str sym)))) -> (pair sym any)
@@ -1583,17 +1569,15 @@
   (def- ew-ternary ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
     (if (equal (car args) "where") (flat-where st args) (fail "ERR_PARSE" "ternary op must be where")))
 
-  ;; Registers a verb taking lo to hi arguments (hi < 0 is unbounded), behind the checks every verb shares.
-  (def- verb! ((reg rt/VerbRegistry) (name str) (lo i64) (hi i64) (h Handler)) -> rt/VerbRegistry (!ffi !dyn)
-    (rt/verb-register! reg name
-      (lambda ((st rt/RtState) (args (list str))) -> (pair sym any)
-        (let ((n (length args)))
-          (cond
-            ((rt/rt-poisoned? st) (fail "ERR_SESSION_POISONED" "runtime state is poisoned"))
-            ((rt/rt-is-cuda st) (fail "ERR_NO_CUDA" name " is CPU-only"))
-            ((or (fx< n lo) (and (fx>= hi 0) (fx> n hi)))
-             (fail "ERR_PARSE" "wrong number of " name " args: " (str n)))
-            (t (h st args)))))))
+  ;; Validate session, backend and arity before calling any ops handler. A negative hi is unbounded.
+  (def- check-verb ((st rt/RtState) (name str) (args (list str)) (lo i64) (hi i64)) -> (? (pair sym any)) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (fail "ERR_SESSION_POISONED" "runtime state is poisoned"))
+      ((rt/rt-is-cuda st) (fail "ERR_NO_CUDA" name " is CPU-only"))
+      (t (let ((n (length args)))
+           (if (or (fx< n lo) (and (fx>= hi 0) (fx> n hi)))
+             (fail "ERR_PARSE" "wrong number of " name " args: " (str n))
+             nil)))))
 
   ;; NEG x and its siblings.
   (def- unary-verb ((st rt/RtState) (op sym) (args (list str))) -> (pair sym any) !ffi
@@ -1605,84 +1589,71 @@
                (b (rt/arg-tensor st args 1 "b")))
       (map-binary st op a b)))
 
-  ;; One verb per unary op.
-  (def- unary-verbs! ((reg rt/VerbRegistry) (ops (list (pair str sym)))) -> rt/VerbRegistry (!ffi !dyn)
-    (if (null ops) reg
-      (let ((op (cdr (car ops))))
-        (unary-verbs!
-          (verb! reg (car (car ops)) 1 1
-                 (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (unary-verb st op args)))
-          (cdr ops)))))
+  ;; Define names, arities and calls once. Only register mode creates compatibility closures.
+  (defmacro verbs (mode key st args)
+    (let* ((unary '(("NEG" neg) ("ABS" abs) ("EXP" exp) ("LOG" log) ("SQRT" sqrt) ("RSQRT" rsqrt)
+                    ("SIN" sin) ("COS" cos) ("TANH" tanh) ("RELU" relu) ("SIGMOID" sigmoid) ("SILU" silu) ("GELU" gelu)))
+           (binary '(("ADD" add) ("SUB" sub) ("MUL" mul) ("DIV" div) ("POW" pow) ("MAXIMUM" max) ("MINIMUM" min)
+                     ("EQ" eq) ("NE" ne) ("LT" lt) ("LE" le) ("GT" gt) ("GE" ge)))
+           (reductions '(("SUM" sum) ("PROD" prod) ("MAX" max) ("MIN" min) ("MEAN" mean) ("ARGMAX" argmax) ("ARGMIN" argmin)))
+           (creation `(("ZEROS" 2 2 (constant ,st ,args 0)) ("ONES" 2 2 (constant ,st ,args 1))
+                       ("FULL" 3 3 (full ,st ,args)) ("FILL" 3 3 (fill ,st ,args)) ("ARANGE" 2 4 (arange ,st ,args))
+                       ("LINSPACE" 4 4 (linspace ,st ,args)) ("EYE" 2 3 (eye ,st ,args))
+                       ("RAND" 3 3 (random ,st ,args nil)) ("RANDN" 3 3 (random ,st ,args t))
+                       ("FILL_RAND" 4 4 (fill-rand ,st ,args)) ("CLONE" 1 1 (clone ,st ,args)) ("CAST" 2 2 (cast ,st ,args))))
+           (layout `(("RESHAPE" 2 2 (reshape ,st ,args)) ("TRANSPOSE" 1 3 (transpose ,st ,args))
+                     ("PERMUTE" 2 2 (permute ,st ,args)) ("SLICE" 4 5 (slice-axis ,st ,args)) ("CAT" 2 -1 (concat ,st ,args))
+                     ("CONCAT" 2 -1 (concat ,st ,args)) ("CONCAT2" 5 5 (concat2 ,st ,args)) ("STACK" 2 -1 (stack ,st ,args))
+                     ("SPLIT" 3 3 (split ,st ,args)) ("COPY_STRIDED" 8 8 (copy-strided ,st ,args))
+                     ("INDEX_SELECT" 3 3 (index-select ,st ,args)) ("EMBEDDING" 2 2 (embedding ,st ,args))
+                     ("GATHER" 4 4 (gather ,st ,args)) ("GATHER_AXIS" 3 3 (gather-axis ,st ,args))
+                     ("SCATTER_ADD" 4 4 (scatter-add ,st ,args)) ("SCATTER_ADD_AXIS" 4 4 (scatter-add-axis ,st ,args))
+                     ("VAR" 1 4 (variance ,st ,args)) ("NORM" 1 4 (norm ,st ,args)) ("REDUCE_AXIS" 5 5 (reduce-axis ,st ,args))
+                     ("CLAMP" 3 3 (clamp ,st ,args)) ("WHERE" 3 3 (where ,st ,args)) ("EW_UNARY" 2 2 (ew-unary ,st ,args))
+                     ("EW_BINARY" 3 3 (ew-binary ,st ,args)) ("EW_TERNARY" 4 4 (ew-ternary ,st ,args))))
+           (walk (lambda (self rs kind acc)
+                   (if (null rs) (reverse acc)
+                     (let* ((name (car (car rs))) (op (cadr (car rs)))
+                            (more (case kind
+                                    (0 (cons `(,name 1 1 (unary-verb ,st ',op ,args)) acc))
+                                    (1
+                                     (cons `(,(cat name "_SCALAR") 2 2 (binary-scalar ,st ',op ,args))
+                                           (cons `(,name 2 2 (binary-verb ,st ',op ,args)) acc)))
+                                    (else (cons `(,name 1 3 (reduce ,st ',op ,args 0.0)) acc)))))
+                       (self self (cdr rs) kind more)))))
+           (emit (lambda (self rs acc)
+                   (if (null rs) (reverse acc)
+                     (let* ((r (car rs)) (name (car r))
+                            (call `(let ((bad# (check-verb ,st ,name ,args ,(nth 1 r) ,(nth 2 r))))
+                                     (if (null bad#) ,(nth 3 r) bad#)))
+                            (row (if (eq mode 'register)
+                                   `(,key (rt/verb-register! ,key ,name
+                                            (lambda ((,st rt/RtState) (,args (list str))) -> (pair sym any) ,call)))
+                                   (list name call))))
+                       (self self (cdr rs) (cons row acc))))))
+           (wire (lambda (self rs acc)
+                   (if (null rs) (reverse acc)
+                     (self self (cdr rs) (cons (cons (car (car rs)) (cadr (car rs))) acc))))))
+      (case mode
+        (unary-names `',(wire wire unary nil))
+        (binary-names `',(wire wire binary nil))
+        (else
+         (let* ((all (append creation (walk walk unary 0 nil) (walk walk binary 1 nil)
+                            (walk walk reductions 2 nil) layout))
+                (rows (emit emit all nil)))
+           (if (eq mode 'register) `(let* ,rows ,key)
+             `(rt/cpu-verb-case 5 ,mode ,key ,@rows)))))))
 
-  ;; One tensor verb and one scalar verb per binary op.
-  (def- binary-verbs! ((reg rt/VerbRegistry) (ops (list (pair str sym)))) -> rt/VerbRegistry (!ffi !dyn)
-    (if (null ops) reg
-      (let* ((op (cdr (car ops)))
-             (name (car (car ops)))
-             (r1 (verb! reg name 2 2
-                        (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (binary-verb st op args))))
-             (r2 (verb! r1 (cat name "_SCALAR") 2 2
-                        (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (binary-scalar st op args)))))
-        (binary-verbs! r2 (cdr ops)))))
+  ;; Resolve an exact ops name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
 
-  ;; One verb per plain reduction.
-  (def- reduction-verbs! ((reg rt/VerbRegistry) (ops (list (pair str sym)))) -> rt/VerbRegistry (!ffi !dyn)
-    (if (null ops) reg
-      (let ((op (cdr (car ops))))
-        (reduction-verbs!
-          (verb! reg (car (car ops)) 1 3
-                 (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (reduce st op args 0.0)))
-          (cdr ops)))))
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
 
-  ;; Creation verbs.
-  (def- creation-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (m/-> reg
-      (verb! "ZEROS" 2 2 (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (constant st args 0)))
-      (verb! "ONES" 2 2 (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (constant st args 1)))
-      (verb! "FULL" 3 3 full)
-      (verb! "FILL" 3 3 fill)
-      (verb! "ARANGE" 2 4 arange)
-      (verb! "LINSPACE" 4 4 linspace)
-      (verb! "EYE" 2 3 eye)
-      (verb! "RAND" 3 3 (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (random st args nil)))
-      (verb! "RANDN" 3 3 (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (random st args t)))
-      (verb! "FILL_RAND" 4 4 fill-rand)
-      (verb! "CLONE" 1 1 clone)
-      (verb! "CAST" 2 2 cast)))
-
-  ;; Shape and indexing verbs.
-  (def- layout-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (m/-> reg
-      (verb! "RESHAPE" 2 2 reshape)
-      (verb! "TRANSPOSE" 1 3 transpose)
-      (verb! "PERMUTE" 2 2 permute)
-      (verb! "SLICE" 4 5 slice-axis)
-      (verb! "CAT" 2 -1 concat)
-      (verb! "CONCAT" 2 -1 concat)
-      (verb! "CONCAT2" 5 5 concat2)
-      (verb! "STACK" 2 -1 stack)
-      (verb! "SPLIT" 3 3 split)
-      (verb! "COPY_STRIDED" 8 8 copy-strided)
-      (verb! "INDEX_SELECT" 3 3 index-select)
-      (verb! "EMBEDDING" 2 2 embedding)
-      (verb! "GATHER" 4 4 gather)
-      (verb! "GATHER_AXIS" 3 3 gather-axis)
-      (verb! "SCATTER_ADD" 4 4 scatter-add)
-      (verb! "SCATTER_ADD_AXIS" 4 4 scatter-add-axis)))
+  ;; Call the checked ops handler directly.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (verbs dispatch tag st args))
 
   ;; The registry is persistent: returns reg with every verb of this module installed.
   (def register-ops-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (m/-> reg
-      (creation-verbs!)
-      (unary-verbs! (UNARY))
-      (binary-verbs! (BINARY))
-      (reduction-verbs! (REDUCTIONS))
-      (layout-verbs!)
-      (verb! "VAR" 1 4 variance)
-      (verb! "NORM" 1 4 norm)
-      (verb! "REDUCE_AXIS" 5 5 reduce-axis)
-      (verb! "CLAMP" 3 3 clamp)
-      (verb! "WHERE" 3 3 where)
-      (verb! "EW_UNARY" 2 2 ew-unary)
-      (verb! "EW_BINARY" 3 3 ew-binary)
-      (verb! "EW_TERNARY" 4 4 ew-ternary))))
+    (verbs register reg st args)))

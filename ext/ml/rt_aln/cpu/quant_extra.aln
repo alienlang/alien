@@ -30,7 +30,7 @@
 (module cpu.quant_extra
   (import cpu.rt_iface :as rt)
   (import macros :as m)
-  (export register-quant-extra-verbs!)
+  (export register-quant-extra-verbs! verb-tag tag-name dispatch-tag)
 
   ;; Return a wire argument error without changing any output buffer.
   (def- invalid ((msg str)) -> (pair sym any)
@@ -539,6 +539,34 @@
           ((or (f64< (amax x 0 (fx* mrows k) 0.0) 0.0) (f64< (amax c 0 (fx* n (fx/ k 2)) 0.0) 0.0))
            (invalid "sparse GEMM inputs must be finite"))
           (t (rt/ok-val (sparse-gemm! x c meta y n k 0 (fx* mrows n))))))))
+
+  ;; Exact quantization tags and their direct calls.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 6 ,mode ,key
+       ("QUANT_MXFP4_ENCODE" (mxfp4-encode ,st ,args))
+       ("QUANT_MXFP4_DECODE" (mxfp4-decode ,st ,args))
+       ("QUANT_MXFP4_GEMM" (mxfp4-gemm ,st ,args))
+       ("QUANT_NVFP4_ENCODE" (nvfp4-encode ,st ,args))
+       ("QUANT_NVFP4_DECODE" (nvfp4-decode ,st ,args))
+       ("QUANT_NVFP4_GEMM" (nvfp4-gemm ,st ,args))
+       ("QUANT_INT4_PACK" (int4-pack ,st ,args))
+       ("QUANT_INT4_UNPACK" (int4-unpack ,st ,args))
+       ("QUANT_INT4_GEMM" (int4-gemm ,st ,args))
+       ("QUANT_W8A8_GEMM" (w8a8-gemm ,st ,args))
+       ("QUANT_SPARSE24_PRUNE" (sparse-prune ,st ,args))
+       ("QUANT_SPARSE24_COMPRESS" (sparse-compress ,st ,args))
+       ("QUANT_SPARSE24_GEMM" (sparse-gemm ,st ,args))))
+
+  ;; Resolve an exact quantization name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected quantization handler only on a healthy session.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (if (rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned")
+      (verbs dispatch tag st args)))
 
   ;; Handlers share one shape: the runtime state and the verb's arguments, giving an ok or err pair.
   (type Handler (fn (rt/RtState (list str)) (pair sym any) !ffi))

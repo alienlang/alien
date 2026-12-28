@@ -1,0 +1,48 @@
+;;; Production-only CPU/PTX co-link: no legacy registry or !dyn in the entry's call path.
+
+(import cpu.rt_iface :as rt)
+(import cpu.static_dispatch :as cpu)
+(import emit_cuda_cast :as cast)
+(import str :as s)
+
+;; Require a successful result before using its payload.
+(def- ok ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Touch all eight numeric tag branches in the same binary, without initializing a registry.
+(def- check-owners ((st rt/RtState) (names (list str))) -> i64 (!actors !ffi !try)
+  (if (null names) 0
+    (let* ((name (car names)) (tag (cpu/cpu-verb-tag name)) (r (cpu/cpu-dispatch-tag st tag nil)))
+      (cond
+        ((fx= tag 0) (error (cat "missing CPU tag: " name)))
+        ((and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_UNKNOWN_VERB"))
+         (error (cat "unrouted CPU tag: " name)))
+        (t (check-owners st (cdr names)))))))
+
+;; This size requests two chunks on the state-derived pool. Check the ends of both chunks.
+(def- check-mt ((st rt/RtState)) -> i64 (!actors !ffi !try)
+  (let* ((n 100000) (shape (list n)) (off (fx* (fx- n 1) 4))
+         (a (ok (rt/rt-tensor-alloc! st (rt/DT-F32) shape nil)))
+         (b (ok (rt/rt-tensor-alloc! st (rt/DT-F32) shape nil)))
+         (ap (rt/tensorslot-host-ptr a)) (bp (rt/tensorslot-host-ptr b))
+         (args (list (str (rt/tensorslot-handle a)) (str (rt/tensorslot-handle b)))))
+    (ffi-write-f32 ap 0 1.0)
+    (ffi-write-f32 bp 0 2.0)
+    (ffi-write-f32 ap off 3.0)
+    (ffi-write-f32 bp off 4.0)
+    (let* ((h (ok (cpu/cpu-dispatch-verb st "CPU_MT_ADD_F32" args)))
+           (p (rt/tensorslot-host-ptr (ok (rt/rt-tensor-get st h)))))
+      (if (and (f64= (ffi-read-f32 p 0) 3.0) (f64= (ffi-read-f32 p off) 7.0)) 0
+        (error "CPU_MT_ADD_F32 did not fill both chunks")))))
+
+;; Execute the vector CAST emitter and the CPU dispatcher in one native executable.
+(def main () -> i64 (!actors !ffi !try !io)
+  (let ((st (rt/rt-state-new 2)) (ptx (cast/emit-cuda-cast-ptx)))
+    (if (not (and (s/contains ptx "alien_cr9_cast_f32_bf16") (s/contains ptx "prmt.b32")))
+      (error "CAST PTX is missing its vector conversion") 0)
+    (check-owners st '("CPU_BF16_GEMM" "CPU_BF16_GEMM_FAST" "FP8_GEMM_CPU" "CPU_MT_TBE_FWD"
+                       "ADD" "QUANT_INT4_GEMM" "TBE_FWD" "CPU_GET_THREADS"))
+    (check-mt st)
+    (rt/rt-state-destroy! st)
+    (print "[PASS] CPU/PTX co-link: all eight static CPU families, no legacy registry")
+    0))

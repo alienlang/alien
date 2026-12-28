@@ -9,20 +9,24 @@
   (import emit_p1b_util :as pu)
   (export cuda-cast-kernels emit-cuda-cast-ptx-result emit-cuda-cast-ptx emit-cuda-cast-ptx-header)
 
+  ;; Narrows one f32 lane to the requested 16-bit format with the original NaN and rounding rules.
+  (def- narrow-lane ((dst-kind sym) (name str)) -> any
+    (let ((x (cg/c-var 'u32 name)))
+      (if (eq dst-kind 'bf16) (pu/g-f32-to-bf16-rne-nan x) (pu/g-f32-to-f16-rne-nan x))))
+
+  ;; Packs two narrowed lanes into one u32 for a vector store.
+  (def- pack-narrow-lanes ((dst-kind sym) (a str) (b str)) -> any
+    (cg/c-prmt (narrow-lane dst-kind a) (narrow-lane dst-kind b) (cg/c-lit 'u32 21520)))
+
   ;; Emits one 8-lane conversion from 32-bit u32 input vars (v0..v7) to 16-bit packed v4 store.
   (def- emit-narrow-vec ((dst-kind sym) (src-vars (list str))) -> (list any)
-    (let* ((conv (lambda (nm)
-                   (let ((x (cg/c-var 'u32 nm)))
-                     (if (eq dst-kind 'bf16) (pu/g-f32-to-bf16-rne-nan x) (pu/g-f32-to-f16-rne-nan x)))))
-           (pk (lambda (a b)
-                 (cg/c-prmt (funcall conv a) (funcall conv b) (cg/c-lit 'u32 21520)))))
-      (list
-        (cg/c-stv 'global 'u32 4
-                  (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "idx") (cg/c-lit 'u32 4)))
-                  (list (funcall pk (nth 0 src-vars) (nth 1 src-vars))
-                        (funcall pk (nth 2 src-vars) (nth 3 src-vars))
-                        (funcall pk (nth 4 src-vars) (nth 5 src-vars))
-                        (funcall pk (nth 6 src-vars) (nth 7 src-vars)))))))
+    (list
+      (cg/c-stv 'global 'u32 4
+                (cg/c-ptr-add (cg/c-var 'u64 "out") (cg/c-binop 'u64 'shl (cg/c-var 'u64 "idx") (cg/c-lit 'u32 4)))
+                (list (pack-narrow-lanes dst-kind (nth 0 src-vars) (nth 1 src-vars))
+                      (pack-narrow-lanes dst-kind (nth 2 src-vars) (nth 3 src-vars))
+                      (pack-narrow-lanes dst-kind (nth 4 src-vars) (nth 5 src-vars))
+                      (pack-narrow-lanes dst-kind (nth 6 src-vars) (nth 7 src-vars))))))
 
   ;; Unpacks one 32-bit packed 16-bit word w-var into two f32 bit words (dst0, dst1) for src-kind ('bf16 or 'f16).
   (def- unpack-half-pair ((src-kind sym) (w-var str) (dst0 str) (dst1 str)) -> (list any)

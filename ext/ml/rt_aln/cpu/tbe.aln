@@ -21,7 +21,7 @@
   (import common_util :as cu)
   (import str :as s)
   (import ml.philox :as ph)
-  (export register-tbe-verbs! f32->bf16-bits f32->bf16-sr f32->f16-sr)
+  (export register-tbe-verbs! f32->bf16-bits f32->bf16-sr f32->f16-sr verb-tag tag-name dispatch-tag)
 
   ;; Typed view of an i32 or i64 index tensor.
   (struct IndexView
@@ -1005,6 +1005,27 @@
              (step (arg-u64-halves args 17 "sr_step")))
       (run-backward st args "TBE_BWD_ADAGRAD_SR"
                     (if stochastic (step-key seed step) nil))))
+
+  ;; Exact TBE tags and their direct calls.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 7 ,mode ,key
+       ("TBE_VALIDATE_CSR" (tbe-validate-csr ,st ,args))
+       ("TBE_FWD" (tbe-fwd ,st ,args))
+       ("TBE_BWD_ADAGRAD" (tbe-bwd-adagrad ,st ,args))
+       ("TBE_BWD_ADAGRAD_SR" (tbe-bwd-adagrad-sr ,st ,args))
+       ("TBE_QUANT_PACK" (tbe-quant-pack ,st ,args))
+       ("TBE_QUANT_FWD" (tbe-quant-fwd ,st ,args))))
+
+  ;; Resolve an exact TBE name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected TBE handler only on a healthy session.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (if (rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned")
+      (verbs dispatch tag st args)))
 
   ;; Handlers share one shape: the runtime state and the verb's arguments, giving an ok or err pair.
   (type Handler (fn (rt/RtState (list str)) (pair sym any) !ffi))

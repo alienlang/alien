@@ -23,7 +23,8 @@
 ;;; ERR_INVALID_ARG before anything is read, written or allocated.
 
 (module cpu.fast_lowbit_gemm
-  (export fast-bf16-gemm! fast-fp8-e4m3-gemm! fast-w8a8-gemm! lowbit-gemm-check register-fast-lowbit-gemm-verbs!)
+  (export fast-bf16-gemm! fast-fp8-e4m3-gemm! fast-w8a8-gemm! lowbit-gemm-check register-fast-lowbit-gemm-verbs!
+          verb-tag tag-name dispatch-tag)
   (import cpu.rt_iface :as rt)
   (import cpu.simd_kernels :as sk)
   (import cpu.fp8 :as fp8)
@@ -423,6 +424,23 @@
         ((member y (list a w sa sw)) (invalid "quantization output aliases another operand"))
         ((not (and (scales-ok? sa 0 rows t) (scales-ok? sw 0 n t))) (invalid "invalid W8A8 scale"))
         (t (fast-w8a8-gemm! st rows n k a w sa sw y)))))
+
+  ;; Exact fast GEMM tags and their direct calls.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 2 ,mode ,key
+       ("CPU_BF16_GEMM_FAST" (h-bf16 ,st ,args))
+       ("FP8_GEMM_CPU_FAST" (h-fp8 ,st ,args))
+       ("QUANT_W8A8_GEMM_FAST" (h-w8a8 ,st ,args))))
+
+  ;; Resolve an exact fast GEMM name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected fast GEMM handler directly.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (verbs dispatch tag st args))
 
   ;; Adds the three verbs next to their reference versions; the registry is persistent, so use the returned value.
   (def register-fast-lowbit-gemm-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
