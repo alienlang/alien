@@ -242,20 +242,85 @@
          (if (equal (first-line out) "(t 480000000)") (check-pmap-trap bin (fx- left 1))
            (error (cat "pmap trap race: " out)))))))
 
+;; Shared predicates for the generated TCP programs. The stock runtime returns
+;; "Actor network error" for both a taken port and a refused listener claim, so
+;; callers cannot tell them apart by message text alone; the ACR runtime returns
+;; "cannot bind ..." for a taken port. Error predicates scan on either text and
+;; fail loudly otherwise. Scan budgets below are exact: holder, listener retry
+;; (confirmed free), probe and watcher scan up to 2000 ports below 32768, and
+;; the listen-fail retry scans up to 200 ports below 32768.
+(def- src-def-in-p () -> str
+  (cat "(def in-p ((hay str) (need str)) -> bool\n"
+       "  (let ((hn (len hay)) (nn (len need)))\n"
+       "    (if (fx<= nn 0) t\n"
+       "      (if (fx< hn nn) nil\n"
+       "        (if (equal (substring hay 0 nn) need) t\n"
+       "          (in-p (substring hay 1 hn) need))))))\n"))
+
+;; Net error text shared by holder, listener, listen-fail, watcher and probe.
+(def- src-def-net-err-p () -> str
+  (cat "(def net-err-p ((m any)) -> bool\n"
+       "  (if (not (stringp m)) nil\n"
+       "    (or (equal m \"Actor network error\") (in-p m \"cannot bind\"))))\n"))
+
+;; Thread spawn error text shared by listen-fail and watcher.
+(def- src-def-thread-err-p () -> str
+  (cat "(def thread-err-p ((m any)) -> bool\n"
+       "  (if (not (stringp m)) nil\n"
+       "    (or (in-p m \"Thread spawn\") (in-p m \"ACR node thread\")\n"
+       "        (in-p m \"thread creation\"))))\n"))
+
 ;;; (d) node-listen and connection slots.
 
-;; Listener: retry after a failed bind, reject a second listen and keep the node id. Then let
-;; the client leave n unread messages behind on n connections, send one 16 MB frame on a fresh
-;; one and offer 200 frames of 1 MiB on another. Then drain the n messages, the 16 MB frame and
-;; the frames that got through. The second line holds the flood client's own report.
+;; Listener: retry after a failed bind on a confirmed free port, reject a second
+;; listen and keep the node id. The retry port is proven free by an independent
+;; TCP bind (python3) before node-listen and again after any failure, so a
+;; stale listener claim that returns "Actor network error" on a free port fails
+;; loudly instead of scanning to the next port. Then let the client leave n
+;; unread messages behind on n connections, send one 16 MB frame on a fresh one
+;; and offer 200 frames of 1 MiB on another. Then drain the n messages and the
+;; 16 MB frame in any order, counting interleaved 1 MiB frames separately, and
+;; the frames that got through. The second line holds the flood report.
 (def- src-listener () -> str
   (cat "(def try-listen ((id i64) (port i64)) -> str (!net !actors !try)\n"
        "  (str (at (xa-try (lambda () (node-listen id port))) 0)))\n"
+       (src-def-in-p)
+       (src-def-net-err-p)
+       "(def indep-free-p ((p i64)) -> bool !exec\n"
+       "  (let ((r (sys-exec (list \"/usr/bin/env\" \"python3\" \"-c\"\n"
+       "    (cat \"import socket,sys\\n\"\n"
+       "         \"s=socket.socket()\\n\"\n"
+       "         \"s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\\n\"\n"
+       "         \"s.settimeout(2)\\n\"\n"
+       "         \"try:\\n\"\n"
+       "         \" s.bind(('127.0.0.1',\" (str p) \"))\\n\"\n"
+       "         \" print('free')\\n\"\n"
+       "         \" s.close()\\n\"\n"
+       "         \"except OSError:\\n\"\n"
+       "         \" print('busy')\\n\")) \"\")))\n"
+       "    (if (not (fx= (nth 0 r) 0))\n"
+       "      (error (cat \"independent port probe failed for \" (str p) \": \" (nth 1 r) (nth 2 r)))\n"
+       "      (in-p (nth 1 r) \"free\"))))\n"
+       "(def find-free ((p i64) (left i64) (tried i64)) -> i64 !exec\n"
+       "  (if (>= p 32768) (error (cat \"confirmed-scan exhausted \" (str tried) \" ports, port \" (str p) \" in ephemeral range\"))\n"
+       "    (if (<= left 0) (error (cat \"confirmed-scan exhausted \" (str tried) \" ports\"))\n"
+       "      (if (indep-free-p p) p (find-free (+ p 1) (- left 1) (+ tried 1))))))\n"
+       "(def bind-retry ((p i64) (left i64) (tried i64)) (!net !actors !try !exec)\n"
+       "  (let* ((p2 (find-free p left tried))\n"
+       "         (r (xa-try (lambda () (node-listen 7 p2)))))\n"
+       "    (if (eq (at r 0) 'ok) (list p2 \"ok\")\n"
+       "      (if (indep-free-p p2)\n"
+       "        (error (cat \"node-listen failed on confirmed free port \" (str p2) \": \" (str (at r 1))))\n"
+       "        (bind-retry (+ p2 1) (- left 1) (+ tried 1))))))\n"
        "(def size-of ((m any)) -> i64 (if (stringp m) (len m) m))\n"
-       "(def drain ((n i64) (acc i64)) -> i64 !actors\n"
-       "  (if (<= n 0) acc\n"
+       "(def drain ((want i64) (acc i64) (big bool) (flood i64)) -> (list i64) !actors\n"
+       "  (if (and (fx<= want 0) big) (list acc 16776000 flood)\n"
        "    (let ((m (recv-timeout 5000)))\n"
-       "      (if (null m) -1 (drain (- n 1) (+ acc (size-of (cdr m))))))))\n"
+       "      (if (null m) (list -1 0 flood)\n"
+       "        (let ((sz (size-of (cdr m))))\n"
+       "          (cond ((= sz 16776000) (drain want acc t flood))\n"
+       "                ((= sz 1048576) (drain want acc big (+ flood 1)))\n"
+       "                (t (drain (- want 1) (+ acc sz) big flood))))))))\n"
        "(def frames ((n i64)) -> i64 !actors\n"
        "  (let ((m (recv-timeout 1000)))\n"
        "    (if (null m) n (if (= (size-of (cdr m)) 1048576) (frames (+ n 1)) -1))))\n"
@@ -264,14 +329,15 @@
        "    (cat \"(\" (str port) \" 1 \" (str n) \" \" (str sz) \" \" (str k) \")\")) \"\"))\n"
        "(def main ((busy i64) (port i64) (cli str) (n i64)) (!io !net !actors !exec !try)\n"
        "  (let* ((a (try-listen 5 busy)) (id0 (equal (self) (make-pid 0 1)))\n"
-       "         (b (try-listen 7 port)) (c (try-listen 9 0)) (d (try-listen 7 port))\n"
+       "         (scan (bind-retry port 2000 0)) (b (car (cdr scan))) (bound (car scan))\n"
+       "         (c (try-listen 9 0)) (d (try-listen 7 bound))\n"
        "         (id1 (equal (self) (make-pid 7 1)))\n"
-       "         (few (at (client cli port n 0 0) 0))\n"
-       "         (big (at (client cli port 0 16776000 1) 0))\n"
-       "         (flood (client cli port 0 1048576 200))\n"
-       "         (msgs (drain n 0)) (frame (drain 1 0)))\n"
+       "         (few (at (client cli bound n 0 0) 0))\n"
+       "         (big (at (client cli bound 0 16776000 1) 0))\n"
+       "         (flood (client cli bound 0 1048576 200))\n"
+       "         (got (drain n 0 nil 0)) (msgs (car got)) (frame (nth 1 got)) (flood-seen (nth 2 got)))\n"
        "    (print (list a id0 b c d id1 few big msgs frame))\n"
-       "    (print (list (at flood 0) (frames 0) (car (parse-lisp (at flood 1)))))))\n"))
+       "    (print (list (at flood 0) (frames flood-seen) (car (parse-lisp (at flood 1)))))))\n"))
 
 ;; Client: n short connections to node 7, each leaving one message for its actor lid, then up to
 ;; k strings of sz bytes on one more connection. Returns how many of those send accepted and the
@@ -293,13 +359,21 @@
        "      (progn (node-connect 7 \"127.0.0.1\" port) (flood (dup \"x\" sz) lid k 0)))))\n"))
 
 ;; Process that holds a listening port so the first bind of the listener under test fails.
+;; It scans up to 2000 ports below 32768; with the base below 25000 the held port and the
+;; listener base (busy plus 1000) stay below 28000, so no extra range check is needed.
 (def- src-holder () -> str
-  (cat "(def pick ((p i64) (left i64)) -> i64 (!net !actors !try)\n"
-       "  (if (<= left 0) -1\n"
-       "    (if (eq (at (xa-try (lambda () (node-listen 3 p))) 0) 'ok) p (pick (+ p 1) (- "
-       "left 1)))))\n"
+  (cat (src-def-in-p)
+       (src-def-net-err-p)
+       "(def pick ((p i64) (left i64) (tried i64) (last any)) -> i64 (!net !actors !try)\n"
+       "  (if (>= p 32768) (error (cat \"holder exhausted \" (str tried) \" ports, last=\" (str last) \", port \" (str p) \" in ephemeral range\"))\n"
+       "    (let ((r (xa-try (lambda () (node-listen 3 p)))))\n"
+       "      (if (eq (at r 0) 'ok) p\n"
+       "        (if (net-err-p (at r 1))\n"
+       "          (if (<= left 0) (error (cat \"holder exhausted \" (str (+ tried 1)) \" ports, last=\" (str (at r 1))))\n"
+       "            (pick (+ p 1) (- left 1) (+ tried 1) (at r 1)))\n"
+       "          (error (cat \"holder bind error at port \" (str p) \" after \" (str tried) \" ports, last=\" (str (at r 1)))))))))\n"
        "(def main ((p i64) (lsn str) (cli str)) (!io !net !actors !exec !try)\n"
-       "  (let* ((busy (pick p 200)) (port (+ busy 1000))\n"
+       "  (let* ((busy (pick p 2000 0 \"none\")) (port (+ busy 1000))\n"
        "         (r (sys-exec (list lsn \"--call\" \"main\" \"--args\"\n"
        "              (cat \"(\" (str busy) \" \" (str port) \" \\\"\" cli \"\\\" 300)\")) "
        "\"\")))\n"
@@ -325,17 +399,39 @@
       (error (cat "16 MiB connection cap: want (0 15..sent (15.." (str most)
                   " \"Actor network error\")), got " (str r))))))
 
-;; Run holder -> listener -> client on a pid-derived port range.
+;; Ephemeral base for TCP probes in this test. The base mixes the process id with
+;; the monotonic clock and stays strictly below 32768, the typical Linux default
+;; ephemeral start (ip_local_port_range), outside the kernel ephemeral range, so
+;; high outgoing load never collides with these probes. The stock runtime returns
+;; "Actor network error" for every socket, bind and listen failure, including a
+;; taken port and a refused listener claim; the ACR runtime returns "cannot bind"
+;; for a taken port. Holder, probe and watcher scans (up to 2000 ports) and the
+;; listen-fail retry (up to 200 ports) advance only on either net error text and
+;; fail loudly otherwise; scan exhaustion names the ports tried and the last
+;; error. The listener retry below is stronger: it proves the retry port free by
+;; an independent TCP bind before and after node-listen, because the stock error
+;; text alone cannot distinguish a taken port from a refused claim.
+(def- ephemeral-base ((lo i64) (span i64)) -> i64 (!io !exec)
+  (let* ((r (sys-exec (list "/bin/sh" "-c" "echo $PPID") ""))
+         (pid (if (fx= (nth 0 r) 0)
+                  (let ((v (parse-lisp (nth 1 r)))) (if (numberp v) v (car v)))
+                  0)))
+    (fx+ lo (mod (fxand (fxor (fxand (sys-time-ns) 65535)
+                               (fxand (* pid 2654435761) 65535)) 65535) span))))
+
+;; Run holder -> listener -> client on an ephemeral probed range.
 (def- check-listen ((alien str) (flags (list str)) (td str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((hold (build-elf alien flags td "holder" (src-holder)))
          (lsn (build-elf alien flags td "listener" (src-listener)))
          (cli (build-elf alien flags td "client" (src-client)))
-         (p (fx+ 21000 (mod (/ (sys-time-ns) 1000) 6000)))
+         (p (ephemeral-base 20000 5000))
+         (want-msgs (/ (* 300 301) 2))
          (out (run-ok (list "/usr/bin/env" (node-cookie)
                             "timeout" "90" hold "--call" "main" "--args"
                             (cat "(" (str p) " \"" lsn "\" \"" cli "\")"))
                       "node-listen")))
-    (if (equal (first-line out) "(\"err\" t \"ok\" \"err\" \"err\" t 0 0 45150 16776000)")
+    (if (equal (first-line out)
+               (cat "(\"err\" t \"ok\" \"err\" \"err\" t 0 0 " (str want-msgs) " 16776000)"))
       (progn (print (cat "PASS node-listen: bind retry, second listen rejected, 300 unread "
                          "connections kept, 16 MB first frame"))
              (check-flood (car (parse-lisp (nth 1 (s/split-lines out))))))
@@ -343,24 +439,34 @@
 
 ;; Listen on the first free port from p while the address space is full, then once it is free
 ;; again. Prints both outcomes and whether the process was on node 0 and then on node 7.
+;; try-listen scans up to 200 ports below 32768 on either net error text.
 (def- src-listen-fail () -> str
   (cat (src-hog)
-       "(def try-listen ((p i64) (n i64)) -> str (!net !actors !try)\n"
-       "  (if (eq (at (xa-try (lambda () (node-listen 7 p))) 0) 'ok) \"ok\"\n"
-       "    (if (fx<= n 0) \"err\" (try-listen (fx+ p 1) (fx- n 1)))))\n"
+       (src-def-in-p)
+       (src-def-net-err-p)
+       (src-def-thread-err-p)
+       "(def try-listen ((p i64) (n i64) (tried i64) (last any)) -> str (!net !actors !try)\n"
+       "  (if (>= p 32768) (error (cat \"try-listen exhausted \" (str tried) \" ports, last=\" (str last) \", port \" (str p) \" in ephemeral range\"))\n"
+       "    (let ((r (xa-try (lambda () (node-listen 7 p)))))\n"
+       "      (if (eq (at r 0) 'ok) \"ok\"\n"
+       "        (if (net-err-p (at r 1))\n"
+       "          (if (fx<= n 0) (error (cat \"try-listen exhausted \" (str (+ tried 1)) \" ports, last=\" (str (at r 1))))\n"
+       "            (try-listen (fx+ p 1) (fx- n 1) (+ tried 1) (at r 1)))\n"
+       "          (if (thread-err-p (at r 1)) \"err\"\n"
+       "            (error (cat \"try-listen unexpected error at port \" (str p) \" after \" (str tried) \" ports, last=\" (str (at r 1))))))))))\n"
        "(def again ((p i64) (n i64)) -> str (!net !actors !try)\n"
-       "  (let ((r (try-listen p 9)))\n"
+       "  (let ((r (try-listen p 200 0 \"none\")))\n"
        "    (if (or (fx<= n 0) (equal r \"ok\")) r\n"
        "      (progn (recv-timeout 20) (again p (fx- n 1))))))\n"
        "(def main ((p i64) (tries i64)) (!io !net !actors !try)\n"
-       "  (let* ((ps (grab 1000 nil)) (a (try-listen p 9)) (id0 (equal (self) (make-pid 0 1))))\n"
+       "  (let* ((ps (grab 1000 nil)) (a (try-listen p 200 0 \"none\")) (id0 (equal (self) (make-pid 0 1))))\n"
        "    (drop ps)\n"
        "    (let ((b (if (equal a \"ok\") a (again p tries))))\n"
        "      (print (list a id0 b (equal (self) (make-pid 7 1)))))))\n"))
 
 ;; First output line of the listen-fail program bin after shell setup limit (a ulimit command).
 (def- listen-under ((bin str) (limit str) (tries i64)) -> str (!io !exec)
-  (let ((p (fx+ 28000 (mod (/ (sys-time-ns) 1000) 4000))))
+  (let ((p (ephemeral-base 20000 5000)))
     (first-line
       (run-ok (list "timeout" "30" "/bin/sh" "-c" (cat limit " && exec \"$@\"") "sh"
                     "/usr/bin/env" (node-cookie) bin "--call" "main" "--args"
@@ -385,22 +491,47 @@
 ;; An actor polls (self) while node-listen fails 2000 times: the process gives up its process slots
 ;; (prlimit from a child) once the actor runs, so every thread start fails after bind and listen.
 ;; Prints the failures, whether (self) ever changed, and whether the actor polled at all.
+;; fails scans up to 2000 ports below 32768 on either net error text.
 (def- src-listen-watch () -> str
   (cat "(def watch ((top pid) (me pid) (n i64)) -> i64 !actors\n"
        "  (cond ((not (equal (self) me)) (progn (send top -1) 0))\n"
        "        ((and (= (fxand n 255) 0) (not (null (recv-timeout 0)))) (progn (send top n) 0))\n"
        "        (t (watch top me (fx+ n 1)))))\n"
        "(def start ((top pid)) -> i64 !actors (progn (send top 0) (watch top (self) 1)))\n"
-       "(def fails ((p i64) (n i64) (acc i64)) -> i64 (!net !actors !try)\n"
+       (src-def-in-p)
+       (src-def-thread-err-p)
+       (src-def-net-err-p)
+       "(def fails ((p i64) (n i64) (acc i64) (left i64) (tried i64) (last any)) -> i64 (!net !actors !try)\n"
        "  (if (fx<= n 0) acc\n"
-       "    (fails p (fx- n 1)\n"
-       "      (fx+ acc (if (eq (at (xa-try (lambda () (node-listen 7 p))) 0) 'err) 1 0)))))\n"
+       "    (if (>= p 32768) (error (cat \"watcher exhausted \" (str tried) \" ports, last=\" (str last) \", port \" (str p) \" in ephemeral range\"))\n"
+       "      (let ((r (xa-try (lambda () (node-listen 7 p)))))\n"
+       "        (cond\n"
+       "          ((eq (at r 0) 'ok) (error \"node-listen ok under prlimit\"))\n"
+       "          ((net-err-p (at r 1)) (if (<= left 0) (error (cat \"watcher exhausted \" (str (+ tried 1)) \" ports, last=\" (str (at r 1)))) (fails (+ p 1) n acc (- left 1) (+ tried 1) (at r 1))))\n"
+       "          ((thread-err-p (at r 1)) (fails p (fx- n 1) (fx+ acc 1) left tried (at r 1)))\n"
+       "          (t (error (cat \"watcher unexpected error at port \" (str p) \" after \" (str tried) \" ports, last=\" (str (at r 1))))))))))\n"
        "(def main ((p i64)) (!io !net !actors !exec !try)\n"
        "  (let* ((w (spawn start (list (self)))) (_r (recv))\n"
        "         (rc (nth 0 (sys-exec (list \"/bin/sh\" \"-c\"\n"
        "                      \"exec prlimit --pid $PPID --nproc=1:1\") \"\")))\n"
-       "         (n (fails p 2000 0)))\n"
+       "         (n (fails p 2000 0 2000 0 \"none\")))\n"
        "    (progn (send w 1) (let ((polls (recv))) (print (list rc n (>= polls 0) (> polls 256)))))))\n"))
+
+;; Probe that prints the first free port from p below 32768 (the typical Linux
+;; default ephemeral start), advancing only on either net error text and naming
+;; the ports tried and the last error on exhaustion. It scans up to 2000 ports.
+(def- src-probe () -> str
+  (cat (src-def-in-p)
+       (src-def-net-err-p)
+       "(def probe ((p i64) (left i64) (tried i64) (last any)) (!net !actors !try)\n"
+       "  (if (>= p 32768) (error (cat \"probe exhausted \" (str tried) \" ports, last=\" (str last) \", port \" (str p) \" in ephemeral range\"))\n"
+       "    (let ((r (xa-try (lambda () (node-listen 3 p)))))\n"
+       "      (if (eq (at r 0) 'ok) p\n"
+       "        (if (net-err-p (at r 1))\n"
+       "          (if (<= left 0) (error (cat \"probe exhausted \" (str (+ tried 1)) \" ports, last=\" (str (at r 1))))\n"
+       "            (probe (+ p 1) (- left 1) (+ tried 1) (at r 1)))\n"
+       "          (error (cat \"probe bind error at port \" (str p) \" after \" (str tried) \" ports, last=\" (str (at r 1)))))))))\n"
+       "(def main ((p i64)) (!io !net !actors !try) (print (probe p 2000 0 \"none\")))\n"))
 
 ;; Report a check that needs what, or fail when skips are not allowed.
 (def- skip-or-fail ((check str) (what str)) -> i64 (!io !exec)
@@ -410,7 +541,7 @@
 
 ;; Without a process slot the stack maps but the thread cannot start: still node 0, and no other
 ;; actor may see node 7 in between, with the stock (watch) and the ACR runtime (acr).
-(def- check-listen-nothread ((bin str) (watch str) (acr str)) -> i64 (!io !fs-ro !exec)
+(def- check-listen-nothread ((bin str) (watch str) (acr str) (probe str)) -> i64 (!io !fs-ro !exec)
   (cond
     ((equal (first-line (run-ok (list "id" "-u") "id")) "0")
      (skip-or-fail "node-listen without a process slot" "a non-root user"))
@@ -419,22 +550,30 @@
          (if (equal out "(\"err\" t \"err\" nil)")
            (print "PASS node-listen without a process slot stays on node 0")
            (error (cat "node-listen without a process slot: " out)))
-         (check-watch watch "stock")
-         (check-watch acr "ACR")))))
+         (check-watch watch probe "stock")
+         (check-watch acr probe "ACR")))))
 
 ;; Run the watcher program bin: 2000 failed calls, and (self) never changed while it was polled.
-(def- check-watch ((bin str) (what str)) -> i64 (!io !exec)
-  (let ((seen (first-line
+;; The probe finds a free port below 32768 first (32768 is the typical Linux default
+;; ephemeral start, ip_local_port_range), but a port taken in between no longer fails red:
+;; the watcher advances on either net error text to the next candidate port below 32768
+;; without counting it as a thread failure, and only scan exhaustion errors loudly.
+(def- check-watch ((bin str) (probe str) (what str)) -> i64 (!io !exec)
+  (let* ((base (ephemeral-base 20000 5000))
+         (free (first-line (run-ok (list "/usr/bin/env" (node-cookie)
+                                         "timeout" "30" probe "--call" "main"
+                                         "--args" (cat "(" (str base) ")"))
+                                     (cat what " probe"))))
+         (seen (first-line
                 (run-ok (list "timeout" "60" "/usr/bin/env" (node-cookie) bin "--call" "main"
-                              "--args"
-                              (cat "(" (str (fx+ 33000 (mod (/ (sys-time-ns) 1000) 4000))) ")"))
+                              "--args" (cat "(" free ")"))
                         (cat what " node-listen watcher")))))
     (if (equal seen "(0 2000 t t)")
-      (progn (print (cat "PASS (self) never shows a node id in 2000 failed node-listen calls ("
-                         what ")"))
-             0)
-      (error (cat "(self) during a failing " what " node-listen: want (0 2000 t t), got "
-                  seen)))))
+    (progn (print (cat "PASS (self) never shows a node id in 2000 failed node-listen calls ("
+                       what ")"))
+           0)
+    (error (cat "(self) during a failing " what " node-listen: want (0 2000 t t), got "
+                seen)))))
 
 ;;; (e) --lib host threads.
 
@@ -648,10 +787,10 @@
        "  usleep(50000);  /* let the reader take the last header and start to wait */\n"
        "  return timed_shutdown();\n}\n"
        "static int stoplisten(void) {\n"
-       "  int port = 32700 + getpid() % 300;\n"
+       "  int port = 29500 + getpid() % 400;  /* < 30000: below 32768 ephemeral start */\n"
        "  if (alien_lib_init() != 0) return 1;\n"
        "  self_touch(); use_env(); lister = pthread_self(); mode = STOP;\n"
-       "  for (int i = 0; i < 50 && !held; i++) {  /* a taken port ends the actor early */\n"
+       "  for (int i = 0; i < 50 && !held; i++) {  /* a taken port ends this actor early, but the loop already scans the next port */\n"
        "    spawn_listen(port++);\n"
        "    for (int j = 0; j < 200 && !held; j++) usleep(1000);\n  }\n"
        "  return held ? timed_shutdown() : 2;\n}\n"
@@ -800,7 +939,8 @@
       (let ((lf (build-elf alien fl td "listenfail" (src-listen-fail))))
         (check-listen-nomem lf 130000 142000 0)
         (check-listen-nothread lf (build-elf alien fl td "watch" (src-listen-watch))
-          (build-elf alien (cons "--acr" fl) td "watch-acr" (src-listen-watch))))
+          (build-elf alien (cons "--acr" fl) td "watch-acr" (src-listen-watch))
+          (build-elf alien fl td "probe" (src-probe))))
       (cond
         ((and cc (null (sh/which "objcopy")))
          (skip-or-fail "par_actor_lifecycle --lib host threads" "objcopy"))
