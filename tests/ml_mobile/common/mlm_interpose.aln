@@ -1,0 +1,62 @@
+;;; Assemble the GNU ld allocation-audit link inputs without a C translation unit.
+(module common.mlm_interpose
+  (import common.mlm_native_builds :as native)
+  (import common.mlm_toolchain :as tc)
+  (import sh :as sh)
+  (import str :as s)
+  (export wrap-inputs)
+
+  ;; The external call ABI and signature companions for the libc entries.
+  (def- libc-entries () -> (list (list str))
+    (list (list "malloc" "1" "4d2ec1294ab9e941")
+          (list "calloc" "2" "718953e6255f8ae1")
+          (list "realloc" "2" "718953e6255f8ae1")
+          (list "free" "1" "4d2ec1294ab9e941")
+          (list "posix_memalign" "3" "e7a9e3f4df0a709a")
+          (list "mprotect" "3" "e7a9e3f4df0a709a")
+          (list "mmap" "6" "975a923d94cd522e")
+          (list "munmap" "2" "718953e6255f8ae1")
+          (list "pthread_create" "4" "aeaab8f9a13e30e6")))
+
+  ;; Build the allowlist entries in the libc declaration order.
+  (def- signatures ((entries (list (list str)))) -> (list str)
+    (if (null entries) nil
+      (let ((row (car entries)))
+        (cons (cat "real_" (car row) ":" (cadr row)) (signatures (cdr entries))))))
+
+  ;; Typed Alien-S reserves underscore-prefixed names. Rename just the verified
+  ;; object symbols that GNU ld requires for --wrap.
+  (def- rename-args ((entries (list (list str)))) -> (list str)
+    (if (null entries) nil
+      (let ((name (car (car entries))))
+        (append (list "--redefine-sym" (cat "real_" name "=__real_" name)
+                      "--redefine-sym" (cat "wrap_" name "=__wrap_" name))
+                (rename-args (cdr entries))))))
+
+  ;; Each signature symbol resolves to the same libc entry as the real call.
+  (def- wrap-flags ((entries (list (list str)))) -> (list str)
+    (if (null entries) nil
+      (let* ((row (car entries)) (name (car row)))
+        (cons (cat "-Wl,--wrap=" name)
+              (cons (cat "-Wl,--defsym=xa_leafsig_real_" name "_" (nth 2 row) "=" name)
+                    (wrap-flags (cdr entries)))))))
+
+  ;; All allocation-audit variants use the same no-GC wrappers and counters.
+  (def wrap-inputs ((src str) (dir str)) -> (list str) (!io !exec !fs-ro)
+    (let* ((entries (libc-entries))
+           (abi (s/join-nonempty (signatures entries) ","))
+           (obj (native/leaf-obj src (tc/host-alien-target) dir
+                  (list "--allow-static-mut" "--allow-extern-leaf"
+                    (cat abi ",pthread_attr_getstacksize:3:gpr:0:b2,mlm_ip_event:1,"
+                             "mlm_ip_mapped:3,mlm_ip_unmapped:1,mlm_ip_thread:1"))))
+           (out (cat dir "/alloc_interpose_wrap.o"))
+           (override (sh/getenv-or "LLVM_OBJCOPY" ""))
+           (copy (or (if (sh/exec-p override) override (sh/which override))
+                     (sh/which "llvm-objcopy") (sh/which "objcopy")))
+           (r (if (null copy) (error "allocation audit requires llvm-objcopy or objcopy")
+                  (sh/exec-cmd (cons copy (append (rename-args entries) (list obj out))) ""))))
+      (if (fx= (at r 0) 0)
+        (append (list out "-Wl,-init,mlm_ip_link"
+                      "-Wl,--defsym=xa_leafsig_pthread_attr_getstacksize_7f4ccd7f76dea06f=pthread_attr_getstacksize")
+                (wrap-flags entries))
+        (error (cat "allocation audit object binding: " (at r 2)))))))

@@ -12,6 +12,8 @@
 (import ml_mobile.packer_speech :as ps)
 (import ml_mobile.packer_vision :as pv)
 (import ml_mobile.safetensors_stream :as st)
+(import macho :as mo)
+(import result :as r)
 (import ml_mobile.ref_numerics :as rn)
 (import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
@@ -33,8 +35,9 @@
         (cons "bench-ao" (list "bench/ml_mobile/ampk_adapter_only.aln"))
         (cons "bench-aln" (list "bench/ml_mobile/ampk_bench_driver.aln"))
         (cons "apple-m" (list "ext/ml_mobile/ampk_apple.m"))
-        (cons "apple-gate" (list "bench/ml_mobile/apple_footprint_gate.c"))
-        (cons "apple-host" (list "examples/ml_mobile/ios/AmpkTimingHost.m"))
+        (cons "apple-gate" (list "bench/ml_mobile/apple_footprint_gate.als"))
+        (cons "apple-host" (list "examples/ml_mobile/ios/ampk_timing_host.aln"))
+        (cons "apple-host-main" (list "examples/ml_mobile/ios/ampk_timing_main.als"))
         (cons "apple-host-s" (list "examples/ml_mobile/ios/ampk_timing_host_s.als"))
         (cons "modulemap" (list "ext/ml_mobile/module.modulemap"))
         (cons "android-map" (list "ext/ml_mobile/ampk_android.map"))
@@ -139,25 +142,57 @@
          (pr (pio/pack-gguf-file-ex gp ap 2 1 8 2 96)))
     (if (car pr) (cons t ap) (cons nil (cdr pr)))))
 
-;; Verify apple_footprint_gate.c compiles cleanly under all 5 profile defines (EMPTY, TEXT, SPEECH, VISION, FULL).
-(def- check-apple-gate-syntax () -> bool (!io !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang"))
-        (gate (input-of "apple-gate")))
-    (if (null cl)
+;; Compile the footprint entry for the two shipping Mach-O targets.
+(def- check-apple-gate-object ((dir str) (target str) (minos str)) -> bool (!io !exec)
+  (let* ((obj (sh/path-join dir (cat "footprint-entry-" target ".o")))
+         (r (sh/exec-cmd (list "build/alien" "-Os" "--verify-ir" "--target" target "--minos" minos
+                               "--file" (input-of "apple-gate") "--out-obj" obj) "")))
+    (if (fx= (at r 0) 0)
       t
-      (let ((errs (gate-syntax-errors cl gate (list "-DAMPK_GATE_EMPTY" "-DAMPK_GATE_TEXT" "-DAMPK_GATE_SPEECH" "-DAMPK_GATE_VISION" "") nil)))
-        (if (null errs)
-          t
-          (progn (print-err (cat "[FAIL] apple_footprint_gate.c syntax check: " (string-join errs " / "))) nil))))))
+      (progn (print-err (cat "[FAIL] Apple footprint entry " target ": " (at r 2))) nil))))
 
-;; The compiler errors of apple_footprint_gate.c under each define ("" for the full build), one per failing define.
-(def- gate-syntax-errors ((cl str) (gate str) (defs (list str)) (acc (list str))) -> (list str) (!io !exec)
-  (if (null defs)
-    (reverse acc)
-    (let* ((d (car defs))
-           (r (sh/exec-cmd (append (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include")
-                                   (append (if (equal d "") nil (list d)) (list "-fsyntax-only" gate))) "")))
-      (gate-syntax-errors cl gate (cdr defs) (if (fx= (at r 0) 0) acc (cons (cat (if (equal d "") "FULL" d) (cat ": " (at r 2))) acc))))))
+;; Compile the hosted timing driver for an Apple target without an Apple SDK.
+(def- build-apple-host ((target str) (obj str)) -> (vec any) !exec
+  (sh/exec-cmd (list "build/alien" "--target" target "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io"
+                    "-O2" "--verify-ir" "--file" (input-of "apple-host") "--out-obj" obj) ""))
+
+;; Find a public, defined section symbol (N_SECT | N_EXT).
+(def- apple-host-export-p ((syms (vec mo/MachoSym)) (name str) (i i64)) -> bool
+  (and (fx< i (len syms))
+       (let ((sym (at syms i)))
+         (or (and (fx= (mo/machosym-n-type sym) 15) (fx> (mo/machosym-n-sect sym) 0)
+                  (equal (mo/machosym-name sym) name))
+             (apple-host-export-p syms name (fx+ i 1))))))
+
+;; Verify the macOS launcher ABI from the emitted object on every host.
+(def- check-darwin-host-object ((obj str)) -> bool (!io !fs-ro)
+  (match (mo/macho-parse (read-file obj))
+    ((r/Err reason) (print-err (cat "[FAIL] Darwin timing host Mach-O: " reason)) nil)
+    ((r/Ok file)
+     (let ((header (mo/machofile-header file))
+           (syms (mo/machofile-syms file)))
+       (if (and (fx= (mo/machoheader-cputype header) 16777228)
+                (fx= (mo/machoheader-filetype header) 1)
+                (apple-host-export-p syms "_main" 0)
+                (apple-host-export-p syms "_ampk_apple_timing_host_run" 0))
+         (progn (print "[PASS] Darwin timing host: arm64 Mach-O object exports _main and _ampk_apple_timing_host_run") t)
+         (progn (print-err "[FAIL] Darwin timing host Mach-O architecture, file type or exports") nil))))))
+
+;; Build the native timing host for macOS, physical iOS, and the iOS simulator.
+(def- check-apple-host-objects ((dir str) (targets (list str))) -> bool (!io !fs-ro !exec)
+  (if (null targets) t
+    (let* ((target (car targets))
+           (obj (cat dir "/timing-host-" target ".o"))
+           (entry (cat dir "/timing-entry-" target ".o"))
+           (r (build-apple-host target obj))
+           (e (if (or (not (fx= (at r 0) 0)) (equal target "aarch64-apple-darwin")) r
+                (sh/exec-cmd (list "build/alien" "-O2" "--verify-ir" "--target" target "--allow-extern-leaf"
+                                   "timing_runtime_init:0,timing_runtime_shutdown:0,ampk_apple_timing_host_run:2"
+                                   "--file" (input-of "apple-host-main") "--out-obj" entry) ""))))
+      (if (fx= (at e 0) 0)
+        (and (or (not (equal target "aarch64-apple-darwin")) (check-darwin-host-object obj))
+             (check-apple-host-objects dir (cdr targets)))
+        (progn (print-err (cat "[FAIL] Apple timing host " target ": " (at e 2))) nil)))))
 
 ;; Check shipping metadata files + compile Ampk.java with javac if available; returns (fails . skips).
 (def- check-mobile-artifacts ((dir str)) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -177,18 +212,20 @@
                   (s/contains jv "ByteOrder.nativeOrder()")
                   (sh/file-p (input-of "apple-gate")) (sh/file-p (input-of "apple-host"))
                   (sh/file-p (input-of "mock-jni"))
-                  (check-apple-gate-syntax)))
+                  (check-apple-gate-object dir "aarch64-apple-darwin" "14.0")
+                  (check-apple-gate-object dir "aarch64-apple-ios" "15.0")
+                  (check-apple-host-objects dir (list "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim"))))
          (jc (sh/sys-which "javac")))
     (cond
       ((not ok)
        (progn (print-err "[FAIL] mobile artifacts check failed") (cons 1 0)))
       ((null jc)
-       (print "[PASS] mobile artifacts: module.modulemap, ampk_android.map, ampk_apple.m, AmpkExample.swift, Ampk.java, apple_footprint_gate.c and AmpkTimingHost.m verified")
+       (print "[PASS] mobile artifacts: module.modulemap, ampk_android.map, ampk_apple.m, AmpkExample.swift, Ampk.java, apple_footprint_gate.als and ampk_timing_host.aln verified")
        (print "[SKIP] mobile javac check: javac not found")
        (cons 0 1))
       (t (let ((cr (sh/exec-cmd (list jc "-d" dir (input-of "java-ex")) "")))
            (if (fx= (at cr 0) 0)
-             (progn (print "[PASS] mobile artifacts: module.modulemap, ampk_android.map, ampk_apple.m, AmpkExample.swift, Ampk.java (javac verified), apple_footprint_gate.c and AmpkTimingHost.m")
+             (progn (print "[PASS] mobile artifacts: module.modulemap, ampk_android.map, ampk_apple.m, AmpkExample.swift, Ampk.java (javac verified), apple_footprint_gate.als and ampk_timing_host.aln")
                     (cons 0 0))
              (progn (print-err (cat "[FAIL] mobile javac Ampk.java: " (at cr 2))) (cons 1 0))))))))
 
@@ -741,11 +778,12 @@
                       (sh/exec-cmd (list sw "-typecheck" "-I" "ext/ml_mobile" (input-of "swift-ex")) "")
                       (vec 1 "" (at ca 2))))
                 (hb (cat dir "/ampk_apple_host"))
+                (host-obj (cat dir "/timing-host-aarch64-apple-darwin.o"))
                 (hs (cat dir "/ampk_timing_host_s.o"))
                 (cl-s (if (fx= (at cs 0) 0) (build-leaf "aarch64-apple-darwin" (input-of "apple-host-s") hs nil) cs))
                 (ch (if (fx= (at cl-s 0) 0)
-                      (sh/exec-cmd (list cl "-arch" "arm64" "-O2" "-Iext/ml_mobile" "-Iext/ml_mobile/include" (input-of "apple-host")
-                                         hs liba ap-o "-framework" "Foundation" "-o" hb) "")
+                      (sh/exec-cmd (list cl "-arch" "arm64" host-obj hs liba ap-o
+                                         "-framework" "Foundation" "-framework" "Metal" "-o" hb) "")
                       (vec 1 "" (at cl-s 2))))
                 (rh (if (fx= (at ch 0) 0) (sh/exec-cmd (list hb model-path "--threads" "2") "") (vec 1 "" (at ch 2))))
                 ;; Section 7.4 negative baseline-drop fixtures: 40 MiB free & 40 MiB discard must exit 3 (INCONCLUSIVE)!

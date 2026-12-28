@@ -2,7 +2,7 @@
 ;;; --hot-alloc mode (GNU ld --wrap interposition canary, exact COPY/MAP open-time owned_bytes and
 ;;; PROT_READ file-mapping bounds, and 0-alloc / 0-map / 0-thread-create 4-thread hot interval).
 ;;; Compiled natively with --strict-types --caps ffi,io,fs on Linux and linked against
-;;; ext/ml_mobile/*.o + tests/ml_mobile/runtime/alloc_interpose.c (-Wl,--wrap=...)
+;;; ext/ml_mobile/*.o + tests/ml_mobile/runtime/alloc_interpose.als (-Wl,--wrap=...)
 ;;; by test_runtime.aln.
 
 (import ml_mobile.rt :as rt)

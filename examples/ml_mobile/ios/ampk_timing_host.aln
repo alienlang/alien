@@ -1,0 +1,251 @@
+;;; macOS and iOS charged-bound runner.
+;;; Build from the repository root with build/alien and a libampk.a built for the
+;;; same Apple target. The archive must include the Apple footprint and Metal host
+;;; support. Set target to aarch64-apple-darwin, aarch64-apple-ios, or
+;;; aarch64-apple-ios-sim. Set sdk to macosx, iphoneos, or
+;;; iphonesimulator, respectively. Set triple to the corresponding Clang
+;;; triple (arm64-apple-macos14.0, arm64-apple-ios16.0, or
+;;; arm64-apple-ios16.0-simulator).
+;;;
+;;; build/alien --target "$target" --lib-dir lib --strict-types --caps ffi,io \
+;;;   -O2 --verify-ir --file examples/ml_mobile/ios/ampk_timing_host.aln --out-obj timing.o
+;;; build/alien --target "$target" --caps none -Os --verify-ir \
+;;;   --file examples/ml_mobile/ios/ampk_timing_host_s.als --out-obj timing-leaf.o
+;;;
+;;; macOS emits the command-line entry directly.
+;;;
+;;; xcrun --sdk "$sdk" clang -target "$triple" timing.o timing-leaf.o "$libampk" \
+;;;   -framework Foundation -framework Metal -o ampk_apple_host
+;;;
+;;; On iOS, Alien emits a library object. The launcher supplies the command-line
+;;; entry and initializes the runtime. An embedding host can call
+;;; ampk_apple_timing_host_run(argc, argv) after initializing the same runtime.
+;;;
+;;; build/alien --target "$target" --verify-ir -O2 \
+;;;   --allow-extern-leaf timing_runtime_init:0,timing_runtime_shutdown:0,ampk_apple_timing_host_run:2 \
+;;;   --file examples/ml_mobile/ios/ampk_timing_main.als --out-obj timing-main.o
+;;; xcrun --sdk "$sdk" clang -target "$triple" timing-main.o timing.o timing-leaf.o "$libampk" \
+;;;   -Wl,-alias,_ampk_apple_timing_main,_main \
+;;;   -Wl,-alias,_alien_lib_init,_timing_runtime_init \
+;;;   -Wl,-alias,_alien_lib_shutdown,_timing_runtime_shutdown \
+;;;   -Wl,-alias,_alien_lib_init,_xa_leafsig_timing_runtime_init_a65ee89f5846f493 \
+;;;   -Wl,-alias,_alien_lib_shutdown,_xa_leafsig_timing_runtime_shutdown_a65ee89f5846f493 \
+;;;   -Wl,-alias,_ampk_apple_timing_host_run,_xa_leafsig_ampk_apple_timing_host_run_718953e6255f8ae1 \
+;;;   -framework Foundation -framework Metal -o ampk_apple_host
+;;;
+;;; Run ampk_apple_host <model.ampk> --weights copy on the target device. The
+;;; runner reports PASS, FAIL, or INCONCLUSIVE and accepts the same ceiling,
+;;; baseline, and baseline-drop options on each target.
+
+(extern-c host-arg "ampk_host_arg" ((cfg c-ptr) (size u64) (arg c-str) (len u64)) -> i64)
+(extern-c host-verdict "ampk_host_verdict" ((out c-ptr) (size u64) (pre u64) (r1 u64) (spread u64)
+                                          (peak u64) (post u64) (budget u64)) -> i64)
+(extern-c active-platform "dyld_get_active_platform" () -> u32)
+(extern-c ios-on-mac "ampk_apple_is_ios_on_mac" () -> i32)
+(extern-c footprint "ampk_apple_phys_footprint" ((cur c-ptr) (peak c-ptr) (valid c-ptr)) -> i32)
+(extern-c pool-push "objc_autoreleasePoolPush" () -> c-ptr)
+(extern-c pool-pop "objc_autoreleasePoolPop" ((pool c-ptr)) -> void)
+(extern-c pressure-relief "malloc_zone_pressure_relief" ((zone c-ptr) (goal u64)) -> u64)
+(extern-c usleep "usleep" ((us u32)) -> i32)
+(extern-c mmap "mmap" ((addr c-ptr) (size u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c munmap "munmap" ((addr c-ptr) (size u64)) -> i32)
+(extern-c madvise "madvise" ((addr c-ptr) (size u64) (mode i32)) -> i32)
+(extern-c memset "memset" ((addr c-ptr) (byte i32) (size u64)) -> c-ptr)
+(extern-c fopen "fopen" ((path c-ptr) (mode c-str)) -> c-ptr)
+(extern-c fclose "fclose" ((fp c-ptr)) -> i32)
+(extern-c fseek "fseek" ((fp c-ptr) (off i64) (whence i32)) -> i32)
+(extern-c ftell "ftell" ((fp c-ptr)) -> i64)
+(extern-c fread "fread" ((dst c-ptr) (width u64) (count u64) (fp c-ptr)) -> u64)
+(extern-c ferror "ferror" ((fp c-ptr)) -> i32)
+(extern-c c-strlen "strlen" ((text c-ptr)) -> u64)
+(extern-c budget "ampk_budget" ((reader c-ptr) (opts c-ptr) (info c-ptr) (err c-ptr)) -> i32)
+(extern-c open-path "ampk_open_path" ((path c-ptr) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c close "ampk_close" ((model c-ptr)) -> void)
+(extern-c metal-profile "ampk_metal_active_profile" ((model c-ptr)) -> u32)
+(extern-c prefill "ampk_prefill" ((model c-ptr) (tokens c-ptr) (count i32) (err c-ptr)) -> i32)
+(extern-c decode "ampk_decode" ((model c-ptr) (sample c-ptr) (tok c-ptr) (err c-ptr)) -> i32)
+
+;; ampk_reader.size uses the actual mounted file length.
+(def- reader-size ((fp int) (out int)) -> i64 !ffi
+  (if (not (fx= (fseek fp 0 2) 0)) -1
+    (let ((size (ftell fp)))
+      (if (< size 0) -1 (progn (ffi-write-u64 out 0 size) 0)))))
+
+;; ampk_reader.read_at allows a short read at EOF.
+(def- reader-at ((fp int) (off int) (dst int) (n int) (out int)) -> i64 !ffi
+  (if (or (> off 9223372036854775807) (not (fx= (fseek fp off 0) 0))) -1
+    (let ((got (fread dst 1 n fp)))
+      (if (and (< got n) (not (fx= (ferror fp) 0))) -1
+        (progn (ffi-write-u64 out 0 got) 0)))))
+
+;; Close the file after computing the budget for the selected open options.
+(def- budget-file ((path int) (rd int) (opts int) (info int) (err int)) -> bool (!io !ffi)
+  (let ((fp (fopen path "rb")))
+    (if (= fp 0)
+      (progn (print-err (cat "[ERROR] cannot open " (ffi-read-str path (c-strlen path)))) nil)
+      (progn
+        (ffi-write-ptr rd 0 (ffi-callback reader-at ((fp c-ptr) (off u64) (dst c-ptr) (n u64) (out c-ptr)) -> i32))
+        (ffi-write-ptr rd 16 (ffi-callback reader-size ((fp c-ptr) (out c-ptr)) -> i32))
+        (ffi-write-ptr rd 24 fp)
+        (let ((rc (budget rd opts info err)))
+          (fclose fp)
+          (if (fx= rc 0) t
+            (progn (print-err (cat "[ERROR] ampk_budget: " (or (ffi-read-cstr (ffi-read-ptr err 8) 4096) ""))) nil)))))))
+
+;; Populate the optional baseline-drop fixtures. Darwin MAP_ANON is 0x1000.
+(def- fixture ((size int) (byte i64)) -> int !ffi
+  (if (= size 0) 0
+    (let ((p (mmap 0 size 3 4098 -1 0)))
+      (if (or (= p -1) (= p 18446744073709551615)) -1
+        (progn (memset p byte size) p)))))
+
+;; A fixture remains mapped until the test reaches its release point.
+(def- release-fixture ((p int) (n int)) -> i64 !ffi
+  (if (> p 0) (munmap p n) 0))
+
+;; Fill every admitted context position, leaving the final token in tok.
+(def- fill-context ((m int) (prompt int) (sample int) (tok int) (err int) (eff i64)) -> bool !ffi
+  (let ((pre (if (fx>= eff 8) 8 1)))
+    (if (not (fx= (prefill m prompt pre err) 0)) nil
+      (fill-context-loop m sample tok err (fx- eff pre)))))
+
+;; The prefill plus these decode calls must exactly fill the admitted context.
+(def- fill-context-loop ((m int) (sample int) (tok int) (err int) (remaining i64)) -> bool !ffi
+  (cond ((fx= remaining 0) t)
+        ((not (fx= (decode m sample tok err) 0)) nil)
+        (t (fill-context-loop m sample tok err (fx- remaining 1)))))
+
+;; Each footprint record has current and peak u64 values and one validity int.
+(def- measure ((dst int)) -> bool !ffi
+  (not (fx= (footprint dst (ffi-ptr-add dst 8) (ffi-ptr-add dst 16)) 0)))
+
+;; Compare peak excursion to B only when the baseline and measurements are usable.
+(def- report ((cfg int) (info int) (pre int) (mid int) (post int) (judged int) (tok int)
+              (on-mac i64) (profile i64) (eff i64) (mid-ok bool) (post-ok bool)) -> i64 (!io !ffi)
+  (let* ((pre-cur (ffi-read-u64 pre 0)) (mid-peak (ffi-read-u64 mid 8)) (post-cur (ffi-read-u64 post 0))
+         (b (ffi-read-u64 info 0)) (r1 (ffi-read-u64 cfg 24)) (spread (ffi-read-u64 cfg 32))
+         (verdict (host-verdict judged 16 pre-cur r1 spread mid-peak post-cur b)))
+    (if (or (not mid-ok) (fx= (ffi-read-u32 mid 16) 0) (not post-ok) (fx= verdict 3))
+      (progn
+        (print (cat "[INCONCLUSIVE] apple-charged-bound: baseline drift pre_cur=" (str pre-cur)
+                    " r1=" (str r1) " post_cur=" (str post-cur) " tol=" (str (ffi-read-u64 judged 0))))
+        3)
+      (progn
+        (print (cat (if (fx= verdict 0) "[PASS]" "[FAIL]") " apple-charged-bound: ios_on_mac=" (str on-mac)
+                    " metal_profile=" (case profile ((1) "metal-strict-v1") ((2) "metal-ftz-v1") (else "none"))
+                    " eff_ctx=" (str eff) " pre_cur=" (str pre-cur) " mid_cur=" (str (ffi-read-u64 mid 0))
+                    " peak=" (str mid-peak) " post_cur=" (str post-cur) " r1=" (str r1)
+                    " excursion=" (str (ffi-read-u64 judged 8)) " B=" (str b)
+                    " owned=" (str (ffi-read-u64 info 8)) " last_tok=" (str (ffi-read-i32 tok 0))))
+        verdict))))
+
+;; Initialize the workload before the measured interval, then close before the post sample.
+(def- load-context ((cfg int) (info int) (scratch int) (pre int) (m int) (err int)
+                    (on-mac i64) (disc int) (disc-n int)) -> i64 (!io !ffi)
+  (let* ((prompt (ffi-ptr-add scratch 0)) (sample (ffi-ptr-add scratch 32))
+         (tok (ffi-ptr-add scratch 80)) (mid (ffi-ptr-add scratch 88))
+         (post (ffi-ptr-add scratch 112)) (judged (ffi-ptr-add scratch 136))
+         (cap (ffi-read-u32 info 64)) (eff (if (fx= cap 0) 16 cap)))
+    ;; Darwin MADV_FREE_REUSABLE makes these pages cease charging at the baseline.
+    (if (> disc 0) (madvise disc disc-n 7) 0)
+    (if (not (fill-context m prompt sample tok err eff))
+      (progn (close m) (release-fixture disc disc-n) 2)
+      (let* ((mid-ok (measure mid)) (prof (metal-profile m)))
+        (close m)
+        (let ((post-ok (measure post)))
+          (release-fixture disc disc-n)
+          (report cfg info pre mid post judged tok on-mac prof eff mid-ok post-ok))))))
+
+;; Keep the baseline-drop mappings alive until after ampk_open_path.
+(def- run-interval ((cfg int) (path int) (opts int) (info int) (err int) (pre int)
+                    (out int) (scratch int) (free-p int) (free-n int) (disc-p int) (disc-n int)) -> i64 (!io !ffi)
+  (let ((on-mac (ios-on-mac)))
+    (pressure-relief 0 0)
+    (usleep 20000)
+    (let* ((pre-ok (measure pre)) (peak-ok (ffi-read-u32 pre 16))
+           (cur (ffi-read-u64 pre 0)) (peak (ffi-read-u64 pre 8)) (b (ffi-read-u64 info 0)))
+      (cond
+        ((or (not pre-ok) (fx= peak-ok 0) (> (- peak cur) b))
+         (release-fixture free-p free-n)
+         (release-fixture disc-p disc-n)
+         (print (cat "[INCONCLUSIVE] apple-charged-bound: pre_ok=" (if pre-ok "1" "0")
+                     " peak_ok=" (str peak-ok) " pre_cur=" (str cur) " pre_peak=" (str peak) " B=" (str b)))
+         3)
+        ((not (fx= (open-path path opts out err) 0))
+         (release-fixture free-p free-n)
+         (release-fixture disc-p disc-n)
+         (print-err (cat "[ERROR] ampk_open_path: " (or (ffi-read-cstr (ffi-read-ptr err 8) 4096) "")))
+         2)
+        (t
+         (release-fixture free-p free-n)
+         (load-context cfg info scratch pre (ffi-read-ptr out 0) err on-mac disc-p disc-n))))))
+
+;; Darwin platform 2 is iOS and 6 is Mac Catalyst. Platform 7 is the iOS simulator.
+(def- physical-ios? () -> bool !ffi
+  (let ((platform (active-platform)))
+    (or (fx= platform 2) (fx= platform 6))))
+
+;; Reserve raw ABI structs and prompt and sampling storage before measuring.
+(def- run-bound ((cfg int) (path int) (mem int)) -> i64 (!io !ffi)
+  (let* ((opts mem) (rd (ffi-ptr-add mem 64)) (info (ffi-ptr-add mem 96))
+         (err (ffi-ptr-add mem 184)) (pre (ffi-ptr-add mem 200)) (out (ffi-ptr-add mem 224))
+         (scratch (ffi-ptr-add mem 232)) (free-n (* (ffi-read-u64 cfg 40) 1048576))
+         (disc-n (* (ffi-read-u64 cfg 48) 1048576)))
+    (ffi-write-i32 opts 0 (ffi-read-u32 cfg 12))
+    (ffi-write-i32 opts 8 (ffi-read-u32 cfg 8))
+    (ffi-write-u64 opts 16 (ffi-read-u64 cfg 16))
+    (ffi-write-i32 opts 32 (if (physical-ios?) 0 1))
+    (ffi-write-bytes scratch 32 (bytes-concat (list (bytes-u32 1) (bytes-u32 2) (bytes-u32 3) (bytes-u32 4)
+                                                   (bytes-u32 5) (bytes-u32 6) (bytes-u32 7) (bytes-u32 8))))
+    (ffi-write-f64 scratch 48 1.0)
+    (ffi-write-f64 scratch 64 1.0)
+    (ffi-write-i32 scratch 80 -1)
+    (if (not (budget-file path rd opts info err)) 2
+      (let ((free-p (fixture free-n 165)))
+        (if (= free-p -1) 2
+          (let ((disc-p (fixture disc-n 90)))
+            (if (= disc-p -1) (progn (release-fixture free-p free-n) 2)
+              (run-interval cfg path opts info err pre out scratch free-p free-n disc-p disc-n))))))))
+
+;; Parse options through the same Typed Alien-S leaf used by the host ABI test.
+(def- parse-options ((cfg int) (args (list str))) -> bool !ffi
+  (if (null args) (fx= (ffi-read-u32 cfg 56) 0)
+    (and (not (fx= (host-arg cfg 64 (car args) (len (car args))) 0))
+         (parse-options cfg (cdr args)))))
+
+;; Run an explicit argv list for both standalone macOS and embedded iOS entry.
+(def- run-args ((args (list str))) -> i64 (!io !ffi)
+  (let ((cfg (ffi-alloc-buf 64)))
+    (ffi-write-i32 cfg 8 2)
+    (ffi-write-u64 cfg 16 4294967296)
+    (let ((rc (if (or (null args) (not (parse-options cfg (cdr args))))
+                  (progn
+                    (print-err (cat "usage: ampk_apple_host <model.ampk> [--threads N] [--weights copy|map] "
+                                    "[--ceiling B] [--r1 B] [--r1-spread B] [--drop-free-mb N] [--drop-discard-mb N]"))
+                    2)
+                  (let* ((path (car args)) (n (fx+ (len path) 1)) (p (ffi-alloc-buf n))
+                         (mem (ffi-alloc-buf 384)) (pool (pool-push)))
+                    (ffi-write-bytes p n path)
+                    (let ((rc (run-bound cfg p mem)))
+                      (pool-pop pool)
+                      (ffi-free-buf mem 384)
+                      (ffi-free-buf p n)
+                      rc)))))
+      (ffi-free-buf cfg 64)
+      rc)))
+
+;; Copy each C argv string before using Alien's common option parser.
+(def- read-argv ((argc i64) (argv int) (i i64) (acc (list str))) -> (list str) !ffi
+  (if (fx>= i argc) (reverse acc)
+    (let ((p (ffi-read-ptr argv (fx* i 8))))
+      (read-argv argc argv (fx+ i 1) (cons (ffi-read-str p (c-strlen p)) acc)))))
+
+;; The iOS library host forwards argc and argv after initializing the Alien runtime.
+(def- run-cargv ((argc i64) (argv int)) -> i64 (!io !ffi)
+  (run-args (if (= argv 0) nil (read-argv argc argv 1 nil))))
+
+(export-c "ampk_apple_timing_host_run" run-cargv ((argc i32) (argv c-ptr)) -> i32 :on-error 2)
+
+;; macOS command-line entry.
+(def main () -> i64 (!io !ffi)
+  (run-args (cdr (sys-argv))))

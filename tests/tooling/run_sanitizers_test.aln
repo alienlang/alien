@@ -50,9 +50,19 @@
 
 ;; The ml_mobile executor units plus the FP-environment bridge (docs/ALIEN-ML-MOBILE-DESIGN.md); the
 ;; FP wrapper ampk_fenv.c is compiled on its own with -frounding-math, as in production.
-(def- mlm-srcs () -> (list str)
+(def- mlm-srcs ((wd str)) -> (list str)
   (list "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
-        "ext/ml_mobile/ampk_cpu.c" "tests/ml_mobile/harness/fenv_hostile.c"))
+        "ext/ml_mobile/ampk_cpu.c" (sh/path-join wd "mlm_fenv_hostile.o")))
+
+;; The hostile register writer is shared by all sanitizer tiers.
+(def- mlm-fenv-hostile-spec ((wd str)) -> any !exec
+  (let* ((tgt (dbm-host-target))
+         (arch (if (s/starts-with tgt "aarch64") "a64" "x64")))
+    (vec "ml_mobile hostile FP object build"
+         (list "build/alien" "--alien-s" "--target" tgt "-O2" "--allow-fp-simd" "--verify-ir"
+               "--file" "tests/ml_mobile/harness/fenv_hostile.aln" "--quoted-def" (cat "xa-mlm-hostile-fenv-" arch)
+               "--out-obj" (sh/path-join wd "mlm_fenv_hostile.o"))
+         nil nil 300)))
 
 ;; An ml_mobile unit's architecture flags on this host, matching Makefile's MLM_ISA / MLM_ISA_DOTPROD / MLM_ISA_I8MM.
 (def- mlm-isa ((feat str)) -> (list str) (!io !exec)
@@ -138,7 +148,7 @@
 
 ;; The ml_mobile vision runtime units and Wave 6 vision harness (Section 10.2).
 (def- mlm-vision-srcs ((wd str)) -> (list str)
-  (append (mlm-rt-common-srcs wd) (list "tests/ml_mobile/runtime/vision_harness.c" (sh/path-join wd "mlm_rt_interpose.o"))))
+  (append (mlm-rt-common-srcs wd) (list (sh/path-join wd "mlm_rt_interpose.o"))))
 
 ;; The ml_mobile tokenizer sources and allocation counters (Section 7.8 & Section 10.2).
 (def- mlm-tok-srcs ((wd str)) -> (list str)
@@ -914,7 +924,7 @@
                    (cons (mlm-native-link-job wd t0 "rt_vision_e2e" (list "-DAMPK_SPEECH_STRONG=1"
                        "-DAMPK_VISION_STRONG=1") (mlm-vision-srcs wd))
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
-                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs)
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs wd)
                                   (mlm-fp-objs wd (list "scalar" "math"))
                                         (list (sh/path-join wd "mlm_rt_fenv_test.o")
                                   (art wd t0 "ampk_fenv.o")
@@ -972,7 +982,8 @@
                                                        "lib/ml_mobile_mods/ml_mobile_whisper_native.aln" "xa-mlm-whisper-e9-src"
                                                        "mlm_whisper_native.o")
                                (mlm-rt-specs wd (mlm-rt-rows)
-                               (append (list (mlm-counters-job wd)
+                               (append (list (mlm-fenv-hostile-spec wd)
+                                             (mlm-counters-job wd)
                                              (vec "ml_mobile FFI handle state build"
                                                   (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln"
                                                         (dbm-host-target)

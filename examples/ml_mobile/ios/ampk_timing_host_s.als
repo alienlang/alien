@@ -1,7 +1,7 @@
 ;;; examples/ml_mobile/ios/ampk_timing_host_s.als -- Command line and verdict of the Apple charged-bound host.
-;;; Freestanding and hidden. Link it with AmpkTimingHost.m, never into libampk.a.
+;;; Freestanding and hidden. Link it with ampk_timing_host.aln, never into libampk.a.
 
-;; Mirrors host_cfg in AmpkTimingHost.m. `option` is the option still waiting for its value and `seen` is nonzero
+;; Mirrors host_cfg in ampk_timing_host.aln. `option` is the option still waiting for its value and `seen` is nonzero
 ;; after the first argument that follows the model path.
 (struct-layout HostCfg
   (path u64) (threads u32) (weights u32) (ceiling u64) (r1_bytes u64) (r1_spread u64)

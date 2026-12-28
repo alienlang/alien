@@ -9,11 +9,11 @@
   (export run-matrix run-sanitized run-ubsan-trap run-khv1-negatives run-aarch64 run-archive-vectors run-wasm run-hostile-native fresh-run-dir run-valgrind-kernels make-inputs)
 
   ;; Sources for the native, freestanding and Wasm harness builds.
-  (struct HarnessInputs (hosted (list str)) (mem str) (io str) (nolibc (list str)) (wasm (list str)) (native-aln str) (wasm-aln str) (wasm-driver str))
+  (struct HarnessInputs (hosted (list str)) (mem str) (io str) (nolibc (list str)) (wasm (list str)) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str))
 
   ;; Supply the paths resolved by the entry point from its suite input table.
-  (def make-inputs ((hosted (list str)) (mem str) (io str) (nolibc (list str)) (wasm (list str)) (native-aln str) (wasm-aln str) (wasm-driver str)) -> HarnessInputs
-    (make-HarnessInputs hosted mem io nolibc wasm native-aln wasm-aln wasm-driver))
+  (def make-inputs ((hosted (list str)) (mem str) (io str) (nolibc (list str)) (wasm (list str)) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str)) -> HarnessInputs
+    (make-HarnessInputs hosted mem io nolibc wasm native-aln wasm-aln wasm-driver fenv))
 
   ;; Strip one trailing newline.
   (def- s-trim ((x str)) -> str
@@ -58,7 +58,7 @@
                                                "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))))) "")
                  c2))
            (e10r (if (fx= (at c3 0) 0) (tc/build-e10-leaves (tc/host-alien-target) "scalar" dir) (cons c3 nil)))
-           (tail (append (append (cdr e10r) (list dp i8 obj al-o)) (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
+           (tail (append (append (cdr e10r) (list dp i8 obj al-o (tc/fenv-obj (HarnessInputs-fenv inputs) (tc/host-alien-target) dir))) (append (tc/host-link-libs) (list "-lm" "-o" bin)))))
       (if (fx= (at (car e10r) 0) 0)
         (sh/exec-cmd (cons cc (append base (append srcs tail))) "")
         (car e10r))))
@@ -205,7 +205,7 @@
       (if (not (fx= (at (car e10r) 0) 0))
         (car e10r)
         (let ((tail (append (cdr e10r) (tc/nolibc-objs (HarnessInputs-mem inputs) (HarnessInputs-io inputs) (sh/dirname bin))
-                            (list al-o dp i8 fenv "-o" bin)))
+                            (list al-o dp i8 fenv (tc/fenv-obj (HarnessInputs-fenv inputs) "aarch64-linux" (sh/dirname bin)) "-o" bin)))
               (ldfl (append flags (list "-nostdlib" "-static" (cat "--ld-path=" lld)))))
           (sh/exec-cmd (cons cl (append (tc/base-flags)
                                         (append (append (list "--target=aarch64-linux-gnu" "-march=armv8-a"
@@ -284,7 +284,7 @@
                   (b (if (fx= (at ca 0) 0) (sh/exec-cmd (list mk "-s" (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") "")
                       ca))
                   (bin (cat dir "/harness-archive"))
-                  (tail (append (list al-o (cat lib-dir "/libampk.a")) (append (tc/host-link-libs) (list "-lm" "-o"
+                  (tail (append (list al-o (tc/fenv-obj (HarnessInputs-fenv inputs) (tc/host-alien-target) dir) (cat lib-dir "/libampk.a")) (append (tc/host-link-libs) (list "-lm" "-o"
                       bin))))
                   (c (if (fx= (at b 0) 0)
                        (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2")
@@ -322,7 +322,7 @@
   (def- build-wasm-var ((inputs HarnessInputs) (cl str) (ld str) (opt str) (tag str) (extra (list str)) (relaxed bool) (dir str) (wasm str))
     -> (vec any) (!io !fs-ro !exec)
     (let* ((srcs (append (wasm-srcs inputs) (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_wasm_relaxed.c")))
-           (objs (wasm-objs-ext cl opt tag extra relaxed srcs dir (list (tc/wasm-mem-obj (HarnessInputs-mem inputs) dir))))
+           (objs (wasm-objs-ext cl opt tag extra relaxed srcs dir (list (tc/wasm-mem-obj (HarnessInputs-mem inputs) dir) (tc/fenv-obj (HarnessInputs-fenv inputs) "wasm32-none" dir))))
            (err (cdr objs))
            (e10r (if (null err) (tc/build-e10-leaves-pfx "wasm32-none" "scalar" dir "khw32_") (cons err nil)))
            (lexp

@@ -8,6 +8,7 @@
           skip-all-native-speech sig-dec-part)
 
   (import sh :as sh)
+  (import common.mlm_interpose :as ip)
   (import str :as s)
   (import mlm_test_common :as tc)
 
@@ -20,12 +21,6 @@
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
           "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
           "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c"))
-
-  ;; Wrap flags for Linux zero-allocation hot-interval interposition.
-  (def- wrap-ld-flags () -> (list str)
-    (list "-Wl,--wrap=malloc" "-Wl,--wrap=calloc" "-Wl,--wrap=realloc" "-Wl,--wrap=free"
-          "-Wl,--wrap=posix_memalign" "-Wl,--wrap=mmap" "-Wl,--wrap=munmap"
-          "-Wl,--wrap=mprotect" "-Wl,--wrap=pthread_create"))
 
   ;; Skip horizontal spaces/tabs in s starting at i.
   (def- skip-hws ((txt str) (i i64)) -> i64
@@ -228,8 +223,8 @@
            (defs (list "-DAMPK_SPEECH_STRONG=1"))
            (c-w (if (null aux) (vec 1 "" "auxiliary objects")
                   (sh/exec-cmd (cons cc (append base (append defs (list "-c" harness "-o" wb-o)))) "")))
-           (wsrc (if with-wrap (list interpose) nil))
-           (lflags (append (if with-wrap (wrap-ld-flags) nil) (append (tc/host-link-libs) (list "-lm"))))
+           (wsrc (if with-wrap (ip/wrap-inputs interpose dir) nil))
+           (lflags (append (tc/host-link-libs) (list "-lm")))
            (c-e (if (fx= (at c-w 0) 0)
                   (sh/exec-cmd (cons cc (append base (append defs (cons rt-obj (cons wb-o (append wsrc (append (hosted-c-srcs) (append aux (append lflags (list "-o" ebin)))))))))) "")
                   c-w)))

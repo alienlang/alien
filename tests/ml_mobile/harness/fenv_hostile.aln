@@ -1,0 +1,38 @@
+;;; Independent hostile FP inputs for the x86-64, AArch64 and WebAssembly test harnesses.
+
+(def xa-mlm-hostile-fenv-x64 ()
+  '(
+    ;; x86-64 uses MXCSR for both control and status.
+    (def hx_arch () -> i64 (return 0))
+
+    ;; The FP restore primitive checks the requested word against the hardware mask.
+    (def hx_fenv_set ((control i64) (status i64)) -> i64
+      (local-buf saved 24)
+      (put-u64! saved 0 (bit-or control status))
+      (fp-env-leave! saved)
+      (return 0))
+  ))
+
+(def xa-mlm-hostile-fenv-a64 ()
+  '(
+    ;; AArch64 has separate FPCR and FPSR registers.
+    (def hx_arch () -> i64 (return 1))
+
+    ;; Mark the saved FPCR for restoration even when it equals the default.
+    (def hx_fenv_set ((control i64) (status i64)) -> i64
+      (local-buf saved 24)
+      (put-u64! saved 0 control)
+      (put-u64! saved 8 status)
+      (put-u64! saved 16 1)
+      (fp-env-leave! saved)
+      (return 0))
+  ))
+
+(def xa-mlm-hostile-fenv-wasm ()
+  '(
+    ;; Match the architecture tag consumed by rt_fenv_bracket.aln.
+    (def hx_arch () -> usize (return 2))
+
+    ;; No register writes are possible on Wasm.
+    (def hx_fenv_set ((control i64) (status i64)) -> i64 (return 0))
+  ))

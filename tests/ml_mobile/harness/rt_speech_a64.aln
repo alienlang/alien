@@ -1,5 +1,5 @@
 ;;; tests/ml_mobile/harness/rt_speech_a64.aln -- Pure-Alien freestanding AArch64 Whisper and Silero VAD E2E
-;;; parity driver (linked with nolibc_start.c + mlm_a64_bridge.c under qemu-aarch64).
+;;; parity driver (linked with the freestanding startup + mlm_a64_bridge.c under qemu-aarch64).
 ;;; Deliberate CLI hardening over the retired C driver: argv[1] must be exact "whisper" or "vad"
 ;;; (unrecognized modes exit 2 rather than falling through to VAD).
 

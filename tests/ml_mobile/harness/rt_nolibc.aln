@@ -62,17 +62,31 @@
     (if (>= i 4096) (return (linux-syscall 93 98)))
     (return (call-leaf munmap p (load-u64 live (+ i 8))))))
 
+(extern-leaf hx_test_main ((argc i64) (argv i64) (envp i64)) -> i64)
+
 ;; The startup auxiliary vector as (type, value) pairs, copied before main runs.
 (static-buf auxv 1024)
 
-;; Copy at most 63 pairs up to AT_NULL, which the zeroed table already ends with; called once by hx_cstart.
-(def hx_init_auxv ((v (ptr u64))) -> i64
+;; Copy at most 63 pairs up to AT_NULL, which the zeroed table already ends with; called once by hx_start.
+(def- init_auxv ((v (ptr u64)) (start i64)) -> i64
   (let ((i i64 0))
-    (while (and (<= i 992) (!= (ptr-load-u64 v (sar i 3)) 0))
-      (put-u64! auxv i (ptr-load-u64 v (sar i 3)))
-      (put-u64! auxv (+ i 8) (ptr-load-u64 v (+ (sar i 3) 1)))
+    (while (and (<= i 992) (!= (ptr-load-u64 v (+ start (sar i 3))) 0))
+      (put-u64! auxv i (ptr-load-u64 v (+ start (sar i 3))))
+      (put-u64! auxv (+ i 8) (ptr-load-u64 v (+ (+ start (sar i 3)) 1)))
       (set! i (+ i 16)))
     (return 0)))
+
+;; Walk Linux's initial stack: argc, argv, NULL, envp, NULL, then auxv.
+(def hx_start ((sp (ptr u64))) -> i64
+  (let* ((argc i64 (ptr-load-u64 sp 0))
+         (base i64 (ptr-addr sp))
+         (env-index i64 (+ argc 2))
+         (end i64 env-index))
+    (while (!= (ptr-load-u64 sp end) 0)
+      (set! end (+ end 1)))
+    (call-leaf init_auxv sp (+ end 1))
+    (return (call-leaf hx_exit
+                (bit-and (call-leaf hx_test_main argc (+ base 8) (+ base (* env-index 8))) 0xffffffff)))))
 
 ;; unsigned long getauxval(unsigned long): the CPU detector reads HWCAP and HWCAP2; 0 when absent.
 (def getauxval ((type u64)) -> u64

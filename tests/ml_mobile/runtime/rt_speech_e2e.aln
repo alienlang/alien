@@ -1,6 +1,6 @@
 ;;; tests/ml_mobile/runtime/rt_speech_e2e.aln -- Pure-Alien hosted Whisper & Silero VAD v5 E2E/state harness.
 ;;; Compiled via `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io,fs` and linked against
-;;; libampk plus the minimal white-box bridge (speech_harness.c) and optional `alloc_interpose.c`.
+;;; libampk plus the minimal white-box bridge (speech_harness.c) and optional `alloc_interpose.als`.
 ;;; Includes a direct leaf ABI check alongside the differential and end-to-end subcommands.
 
 (import rt_ffi_common :as fc)

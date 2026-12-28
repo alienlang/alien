@@ -29,7 +29,7 @@
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "harness" (list "tests/ml_mobile/runtime_harness.c"))
         (cons "pool-cb" (list "tests/ml_mobile/runtime/rt_pool_callbacks.aln"))
-        (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.c"))
+        (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.als"))
         (cons "counters" (list "tests/ml_mobile/runtime/rt_interpose.aln"))
         (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
         (cons "rt-guard" (list "tests/ml_mobile/runtime/rt_ffi_guard.aln"))
@@ -44,7 +44,6 @@
         (cons "a64-aln" (list "tests/ml_mobile/harness/rt_runtime_a64.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
-        (cons "nolibc" (list "tests/ml_mobile/harness/nolibc_start.c"))
         (cons "open-native" (list "lib/ml_mobile/open_native.aln"))
         (cons "metal-native" (list "lib/ml_mobile/metal_native.aln"))))
 
@@ -162,13 +161,13 @@
                         g5-refs))
                     (cons 0 (cons "" ""))))
              (fa64 (if has-al
-                     (run-a64-e2e (input-of "a64-aln") (input-of "a64-bridge") (input-of "nolibc") (input-of "mem")
+                     (run-a64-e2e (input-of "a64-aln") (input-of "a64-bridge") (input-of "mem")
                                   (input-of "io") (input-of "open-native") (input-of "metal-native")
                                   llama-p llama2-p q8kv-p kq3-p g5f-p g5q-p merge-p
                                   sig-a sig-b sig-k (car (cdr rg5)) (cdr (cdr rg5)) dir)
                      0))
              (fcg (if has-al (run-cgroup-evidence abin llama-p) 0))
-             (fxh (xh/runtime dir (input-of "nolibc") (input-of "mem") (input-of "io")))
+             (fxh (xh/runtime dir (input-of "mem") (input-of "io")))
              (f-sealed-skip
                (if (equal (cdr r-sealed) "[SKIP]") (tc/skip "sealed fd: memfd_create is not available") 0))
              (base-fails

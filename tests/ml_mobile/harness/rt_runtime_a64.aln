@@ -1,5 +1,5 @@
 ;;; tests/ml_mobile/harness/rt_runtime_a64.aln -- Pure-Alien freestanding AArch64 whole-model E2E bit-exact
-;;; parity driver (linked with nolibc_start.c + mlm_a64_bridge.c under qemu-aarch64). Verifies tier
+;;; parity driver (linked with the freestanding startup + mlm_a64_bridge.c under qemu-aarch64). Verifies tier
 ;;; layout-1 Q4_0/Q8_0, F16 4x3 GEMM, and expdiff_row_f32 inside ampk_fenv_enter/ampk_fenv_leave
 ;;; brackets (hostile-FPCR test runs with zero FP ops outside the bracket), then runs prefill(68) +
 ;;; 3 decodes + reset(0) + 68*append.

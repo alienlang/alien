@@ -27,13 +27,12 @@
         (cons "lib-entry" (list "tests/ml_mobile/w7_lib_entry.aln"))
         (cons "gaps-src" (list "tests/ml_mobile/w7_compiler_gaps.aln"))
         (cons "vec-gen" (list "tests/ml_mobile/test_kernels_bitexact.aln"))
-        (cons "hosted-srcs" (list "tests/ml_mobile/w7_bridge.c" "tests/ml_mobile/harness/fenv_hostile.c"))
-        (cons "fenv" (list "tests/ml_mobile/harness/fenv_hostile.c"))
+        (cons "fenv" (list "tests/ml_mobile/harness/fenv_hostile.aln"))
+        (cons "hosted-srcs" (list "tests/ml_mobile/w7_bridge.c"))
         (cons "a64-main" (list "tests/ml_mobile/w7_bridge.c"))
         (cons "harness-aln" (list "tests/ml_mobile/harness/rt_w7_harness.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
-        (cons "nolibc" (list "tests/ml_mobile/harness/nolibc_start.c"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/w7_wasm_shim.mjs"))))
 
 ;; Return the file list for input group g.
@@ -377,7 +376,7 @@
                                "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_fenv.c")))
          (e10r (tc/build-e10-leaves (tc/host-alien-target) "scalar" dir))
          (c (if (fx= (at (car e10r) 0) 0)
-              (let ((tail (append (cdr e10r) (list h-obj lib-obj "-lpthread" "-lm" "-o" bin))))
+              (let ((tail (append (cdr e10r) (list h-obj lib-obj (tc/fenv-obj (input-of "fenv") (tc/host-alien-target) dir) "-lpthread" "-lm" "-o" bin))))
                 (sh/exec-cmd (cons cc (append flags (append c-srcs tail))) ""))
               (car e10r))))
     (if (not (fx= (at c 0) 0))
@@ -440,14 +439,12 @@
       ((null qemu)
        (tc/skip "w7 aarch64 qemu parity+bench: qemu-aarch64 not found"))
       (t
-       (let* ((o-st (cat dir "/a64_start.o")) (o-h (cat dir "/a64_h.o")) (o-hx (cat dir "/a64_hx.o")) (o-al (cat dir "/a64_al.o"))
+       (let* ((o-h (cat dir "/a64_h.o")) (o-hx (tc/fenv-obj (input-of "fenv") "aarch64-linux" dir)) (o-al (cat dir "/a64_al.o"))
               (o-ne (cat dir "/a64_ne.o"))
               (o-dp (cat dir "/a64_dp.o")) (o-i8 (cat dir "/a64_i8.o"))
               (o-ti (cat dir "/a64_ti.o")) (o-cp (cat dir "/a64_cp.o")) (o-fe (cat dir "/a64_fe.o"))
-              (cf (+ (+ (cc-a64-obj cl (input-of "nolibc") "-march=armv8-a" nil o-st)
-                        (+ (+ (cc-a64-obj cl (input-of "a64-main") "-march=armv8-a" nil o-h)
-                              (cc-a64-obj cl (input-of "fenv") "-march=armv8-a" nil o-hx))
-                           (compile-w7-aln "aarch64-linux" o-al)))
+              (cf (+ (+ (cc-a64-obj cl (input-of "a64-main") "-march=armv8-a" nil o-h)
+                        (compile-w7-aln "aarch64-linux" o-al))
                      (+ (cc-a64-obj cl "ext/ml_mobile/ampk_tier_neon.c" "-march=armv8-a" nil o-ne)
                         (+ (cc-a64-obj cl "ext/ml_mobile/ampk_tier_dotprod.c" "-march=armv8.2-a+dotprod" nil o-dp)
                            (cc-a64-obj cl "ext/ml_mobile/ampk_tier_i8mm.c" "-march=armv8.2-a+dotprod+i8mm" nil o-i8)))))
@@ -461,9 +458,9 @@
                   (elf-dp (cat dir "/w7_a64_dp.elf"))
                   (leaves (append (tc/nolibc-objs (input-of "mem") (input-of "io") dir)
                                   (cdr (tc/build-e10-leaves-pfx "aarch64-none" "scalar" dir "w7a64_"))))
-                  (lk (sh/exec-cmd (append (list lld "-static" "-o" elf o-st o-h o-hx o-al o-ne o-dp
+                  (lk (sh/exec-cmd (append (list lld "-static" "-o" elf o-h o-hx o-al o-ne o-dp
                                                  o-i8 o-ti o-cp o-fe lib-obj) leaves) ""))
-                  (lk-dp (sh/exec-cmd (append (list lld "-static" "-o" elf-dp o-st o-h o-hx o-al o-ne o-dp
+                  (lk-dp (sh/exec-cmd (append (list lld "-static" "-o" elf-dp o-h o-hx o-al o-ne o-dp
                                                     o-i8 o-ti o-cp o-fe dp-obj) leaves) "")))
              (if (or (not (fx= (at lk 0) 0)) (not (fx= (at lk-dp 0) 0)))
                (progn (print-err (cat "[FAIL] w7 aarch64 link: " (cat (at lk 2) (at lk-dp 2)))) 1)

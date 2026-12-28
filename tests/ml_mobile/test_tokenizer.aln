@@ -18,6 +18,7 @@
 ;;; Usage: test_tokenizer.aln [--fast|--full|--emit] SCRATCH_DIR
 
 (import sh :as sh)
+(import common.mlm_interpose :as ip)
 (import str :as s)
 (import ml_mobile.ampk_defs :as ad)
 (import ml_mobile.tok_unicode :as tu)
@@ -28,11 +29,10 @@
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.c"))
+  (list (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.als"))
         (cons "counters" (list "tests/ml_mobile/runtime/rt_interpose.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
-        (cons "nolibc" (list "tests/ml_mobile/harness/nolibc_start.c"))
         (cons "wasm" (list "tests/ml_mobile/harness/harness_wasm.c"))
         (cons "tok-aln" (list "tests/ml_mobile/harness/rt_tok_harness.aln"))
         (cons "tok-wasm-aln" (list "tests/ml_mobile/harness/rt_tok_wasm.aln"))
@@ -528,13 +528,9 @@
                  ((not is-lin) (tc/skip "tokenizer zero-alloc: GNU ld --wrap unavailable on this OS"))
                  ((null cl) (tc/skip "tokenizer zero-alloc: clang not found"))
                  (t (let* ((zbin (cat dir "/tok_zalloc"))
-                           (wfl (list "-Wl,--wrap=malloc" "-Wl,--wrap=calloc"
-                                      "-Wl,--wrap=realloc"
-                                      "-Wl,--wrap=free" "-Wl,--wrap=posix_memalign" "-Wl,--wrap=mmap" "-Wl,--wrap=munmap"
-                                      "-Wl,--wrap=mprotect" "-Wl,--wrap=pthread_create"))
-                           (zsrcs (append srcs (inputs-of "interpose")))
+                           (zsrcs (append srcs (ip/wrap-inputs (input-of "interpose") dir)))
                            (cz (if (fx= (at ca 0) 0)
-                                 (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2") (append (tc/host-isa nil) (append wfl (append zsrcs (append ltail (list "-o" zbin)))))))) "")
+                                 (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2") (append (tc/host-isa nil) (append zsrcs (append ltail (list "-o" zbin))))))) "")
                                  ca)))
                       (run-harness "zero-alloc 64 KiB" cz (list zbin fix))))))
          (f-opt (if (and full (not (null cl)))
@@ -580,7 +576,7 @@
                 (view (tc/view-obj "aarch64-linux" dir))
                 (tok (tc/wt-obj "tok" "aarch64-linux" dir))
                 (ca (compile-tok-aln "aarch64-linux" al-o))
-                (srcs (cons "ext/ml_mobile/ampk_tok.c" (inputs-of "nolibc")))
+                (srcs (list "ext/ml_mobile/ampk_tok.c"))
                 (c (if (fx= (at ca 0) 0)
                      (sh/exec-cmd (cons cl (append (tc/base-flags)
                                                    (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
