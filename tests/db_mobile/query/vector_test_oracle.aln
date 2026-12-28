@@ -82,18 +82,20 @@
   ;; Exact search returns exactly the first min(k, matches) vectors of the reference order.
   (def exact-topk-p ((vs vc/VecSidecar) (metric i64) (m vc/VecMetric) (dim i64) (n i64) (k i64) (raw (vec f64))
                       (fm (? (map i64 bool)))) -> bool
-    (match (vc/vec-validate-and-canon m dim raw)
-      ((res/Err _) nil)
-      ((res/Ok q)
-       (match (vc/vec-search vs raw k 64 t fm)
-         ((res/Err _) nil)
-         ((res/Ok hs)
-          (let ((total (count-ranked 0 n vs metric q dim fm 1.0e300 0 0)) (cnt (len hs)))
-            (and (fx= cnt (if (fx< k total) k total))
-                 (hits-ordered-p hs vs metric q dim fm -1.0e300 0)
-                 (or (fx= cnt 0)
-                     (let ((l (last-hit hs)))
-                       (fx= (count-ranked 0 n vs metric q dim fm (vc/vechit-score l) (vc/vechit-pk l) 0) cnt))))))))))
+    (with-arena
+      (match (vc/vec-validate-and-canon m dim raw)
+        ((res/Err _) nil)
+        ((res/Ok q)
+         (match (vc/vec-search vs raw k 64 t fm)
+           ((res/Err _) nil)
+           ((res/Ok hs)
+            (let ((total (count-ranked 0 n vs metric q dim fm 1.0e300 0 0)) (cnt (len hs)))
+              (and (fx= cnt (if (fx< k total) k total))
+                   (hits-ordered-p hs vs metric q dim fm -1.0e300 0)
+                   (or (fx= cnt 0)
+                       (let ((l (last-hit hs)))
+                         (fx= (count-ranked 0 n vs metric q dim fm (vc/vechit-score l) (vc/vechit-pk l) 0)
+                              cnt)))))))))))
 
   ;; Graph search for a deleted vector (or a degenerate one, which is no query) returns k live hits in reference order.
   (def ann-live-p ((vs vc/VecSidecar) (metric i64) (m vc/VecMetric) (dim i64) (k i64) (raw (vec f64))) -> bool
