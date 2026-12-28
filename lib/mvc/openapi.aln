@@ -225,18 +225,67 @@
         ((equal owner handler) (op-id base handler used (fx+ k 1)))
         (t (res/Err (cat "openapi: operationId " id " collides for " owner " and " handler))))))
 
-  ;; Select a binding for one method first, falling back to the action-wide binding.
-  (def- find-binding ((bs (list ApiBinding)) (h str) (m str) (any-method (? ApiBinding)) (specific (? ApiBinding)))
+  ;; The first binding declared under a key, and the position of the second one (past every position if none).
+  (type BindSlot (pair (? ApiBinding) i64))
+
+  ;; Lookups built once per document: action-wide bindings by handler, method bindings by method-key, REST models by
+  ;; controller, and the bindings to scan instead when the document has few routes.
+  (type BindIndex (tuple (map str BindSlot) (map str BindSlot) (map str str) (list ApiBinding)))
+
+  ;; For a document of at most this many routes, scanning the bindings once per route is no slower than indexing them.
+  (def- SCAN-MAX-ROUTES () -> i64 4)
+
+  ;; Unambiguous key of handler h and lowercase method m.
+  (def- method-key ((h str) (m str)) -> str (cat (str (len m)) ":" m h))
+  (def- bind-slot ((bx (map str BindSlot)) (k str)) -> BindSlot
+    (let ((s (get bx k))) (if (null s) (cons nil 1152921504606846975) s)))
+  (def- add-binding ((bx (map str BindSlot)) (k str) (b ApiBinding) (i i64)) -> (map str BindSlot)
+    (let ((s (bind-slot bx k)))
+      (cond ((null (car s)) (put bx k (cons b (cdr s)))) ((fx< (cdr s) i) bx) (t (put bx k (cons (car s) i))))))
+
+  ;; Handlers named by at least one route.
+  (def- route-handlers ((ds (list core/RouteDoc)) (acc (map str bool))) -> (map str bool)
+    (if (null ds) acc (route-handlers (cdr ds) (put acc (core/routedoc-handler-name (car ds)) t))))
+
+  ;; Index the bindings of the handlers in used in one pass; i is the position of the first one of bs.
+  (def- index-bindings ((bs (list ApiBinding)) (i i64) (used (map str bool)) (any-method (map str BindSlot)) (specific (map str BindSlot))
+                        (rs (map str str))) -> BindIndex
+    (if (null bs) (vec any-method specific rs nil)
+      (let* ((b (car bs)) (h (apibinding-handler b)) (m (apibinding-method b)))
+        (cond
+          ((not (has used h)) (index-bindings (cdr bs) (fx+ i 1) used any-method specific rs))
+          ((null m) (index-bindings (cdr bs) (fx+ i 1) used (add-binding any-method h b i) specific rs))
+          (t (index-bindings (cdr bs) (fx+ i 1) used any-method (add-binding specific (method-key h (wt/ascii-lower m)) b i) rs))))))
+
+  ;; Prepare the lookups for routes ds.
+  (def- bind-index ((bs (list ApiBinding)) (ds (list core/RouteDoc)) (rs (map str str))) -> BindIndex
+    (if (fx<= (len ds) (SCAN-MAX-ROUTES)) (vec (map) (map) rs bs)
+      (index-bindings bs 0 (route-handlers ds (map)) (map) (map) rs)))
+
+  ;; Lookup for a document with few routes: one pass over the bindings, stopping at the first duplicate.
+  (def- scan-bindings ((bs (list ApiBinding)) (h str) (m str) (any-method (? ApiBinding)) (specific (? ApiBinding)))
     -> (res/Result (? ApiBinding) str)
     (if (null bs) (res/Ok (if (null specific) any-method specific))
       (let* ((b (car bs)) (bm (apibinding-method b)))
         (cond
-          ((not (equal (apibinding-handler b) h)) (find-binding (cdr bs) h m any-method specific))
-          ((null bm) (if (null any-method) (find-binding (cdr bs) h m b specific)
+          ((not (equal (apibinding-handler b) h)) (scan-bindings (cdr bs) h m any-method specific))
+          ((null bm) (if (null any-method) (scan-bindings (cdr bs) h m b specific)
                        (res/Err (cat "openapi: duplicate action binding for " h))))
-          ((not (equal (wt/ascii-lower bm) m)) (find-binding (cdr bs) h m any-method specific))
-          ((null specific) (find-binding (cdr bs) h m any-method b))
+          ((not (equal (wt/ascii-lower bm) m)) (scan-bindings (cdr bs) h m any-method specific))
+          ((null specific) (scan-bindings (cdr bs) h m any-method b))
           (t (res/Err (cat "openapi: duplicate method binding for " h " " m)))))))
+
+  ;; Lookup in the index. The duplicate declared first is the one a scan would stop at.
+  (def- find-indexed ((bx BindIndex) (h str) (m str)) -> (res/Result (? ApiBinding) str)
+    (let* ((any-method (bind-slot (at bx 0) h)) (ms (at bx 1))
+           (specific (bind-slot ms (if (fx= (len ms) 0) "" (method-key h m)))) (a (cdr any-method)) (s (cdr specific)))
+      (cond ((fx< a s) (res/Err (cat "openapi: duplicate action binding for " h)))
+            ((fx< s a) (res/Err (cat "openapi: duplicate method binding for " h " " m)))
+            (t (res/Ok (if (null (car specific)) (car any-method) (car specific)))))))
+
+  ;; Select a binding for one method first, falling back to the action-wide binding.
+  (def- find-binding ((bx BindIndex) (h str) (m str)) -> (res/Result (? ApiBinding) str)
+    (if (null (at bx 3)) (find-indexed bx h m) (scan-bindings (at bx 3) h m nil nil)))
 
   ;; Recognize only the declared REST convention and its matching method.
   (def- infer-action ((h str) (method str) (n str) (action str)) -> (? ApiBinding)
@@ -250,28 +299,26 @@
       ((and (equal action "destroy") (equal method "delete")) (make-apibinding h nil nil (oa/ShapeNone) 200 "" ""))
       (t nil)))
 
-  ;; Resolve resources only against model projections, never against a similarly named extra schema.
-  (def- model-name-p ((n str) (ms (list ApiModel))) -> bool
-    (and (not (null ms))
-         (or (equal n (oa/openapi-schema-name (apimodel-name (car ms)))) (model-name-p n (cdr ms)))))
-
-  ;; Check that every controller has one unambiguous REST model association.
-  (def- resources-error ((xs (list (pair str str))) (ms (list ApiModel)) (seen (map str bool))) -> (? str)
-    (if (null xs) nil
+  ;; Map every controller to its one unambiguous REST model, or explain the first bad association. The models are looked up
+  ;; by their request schemas in requests, never as a similarly named extra schema.
+  (def- resource-index ((xs (list (pair str str))) (requests (map str bool)) (acc (map str str))) -> (or str (map str str))
+    (if (null xs) acc
       (let* ((r (car xs)) (ctrl (car r)) (n (oa/openapi-schema-name (cdr r))))
         (cond
-          ((or (equal ctrl "") (has seen ctrl)) (cat "openapi: duplicate or empty resource controller " ctrl))
-          ((not (model-name-p n ms)) (cat "openapi: no model for resource controller " ctrl))
-          (t (resources-error (cdr xs) ms (put seen ctrl t)))))))
+          ((or (equal ctrl "") (has acc ctrl)) (cat "openapi: duplicate or empty resource controller " ctrl))
+          ((not (has requests (cat n "Create"))) (cat "openapi: no model for resource controller " ctrl))
+          (t (resource-index (cdr xs) requests (put acc ctrl n)))))))
 
-  ;; Infer a REST contract only for a controller explicitly associated with a model.
-  (def- infer-binding ((rs (list (pair str str))) (d core/RouteDoc) (m str)) -> (? ApiBinding)
-    (if (or (null rs) (not (eq (core/routedoc-format d) 'json))) nil
-      (let* ((h (core/routedoc-handler-name d)) (p (cat (car (car rs)) "-")))
-        (if (string-eq-at h 0 p)
-          (let ((b (infer-action h m (oa/openapi-schema-name (cdr (car rs))) (sub h (len p) (len h)))))
-            (if (null b) (infer-binding (cdr rs) d m) b))
-          (infer-binding (cdr rs) d m)))))
+  ;; Index of the last '-' in s[0, i), or -1.
+  (def- last-dash ((s str) (i i64)) -> i64
+    (cond ((fx<= i 0) -1) ((fx= (byte s (fx- i 1)) 45) (fx- i 1)) (t (last-dash s (fx- i 1)))))
+
+  ;; Infer a REST contract only for a controller explicitly associated with a model. No REST action name contains a
+  ;; dash, so the last one in a handler always ends its controller.
+  (def- infer-binding ((rs (map str str)) (d core/RouteDoc) (m str)) -> (? ApiBinding)
+    (let* ((h (core/routedoc-handler-name d)) (k (last-dash h (len h))))
+      (if (or (fx< k 1) (not (eq (core/routedoc-format d) 'json))) nil
+        (let ((n (get rs (sub h 0 k)))) (if (null n) nil (infer-action h m n (sub h (fx+ k 1) (len h))))))))
 
   ;; Translate the MVC colon path grammar while preserving integer parameter types.
   (def- path-parts ((p str) (i i64) (parts (list str)) (ps (list oa/OaParam))) -> (pair str (list oa/OaParam))
@@ -334,19 +381,19 @@
                (oa/make-oaopmeta-ex id status media shape extra-codes))))))))))
 
   ;; Choose an operation's binding with explicit method overrides taking precedence over REST inference.
-  (def- operation-binding ((cfg MvcApiCfg) (d core/RouteDoc) (m str)) -> (res/Result (? ApiBinding) str)
+  (def- operation-binding ((cfg MvcApiCfg) (bx BindIndex) (d core/RouteDoc) (m str)) -> (res/Result (? ApiBinding) str)
     (let ((h (core/routedoc-handler-name d)))
-      (match (find-binding (mvcapicfg-bindings cfg) h m nil nil)
+      (match (find-binding bx h m)
         ((res/Err e) (res/Err e))
         ((res/Ok b)
-         (let ((x (if (null b) (infer-binding (mvcapicfg-resources cfg) d m) b)))
+         (let ((x (if (null b) (infer-binding (at bx 2) d m) b)))
            (cond
              ((not (null x)) (res/Ok x))
              ((mvcapicfg-strict cfg) (res/Err (cat "openapi: no binding for " h)))
              (t (res/Ok nil))))))))
 
   ;; Keep only operations with a declared or convention-based wire contract in non-strict mode.
-  (def- bound-operations ((cfg MvcApiCfg) (ds (list core/RouteDoc)) (acc (list (pair core/RouteDoc ApiBinding)))
+  (def- bound-operations ((cfg MvcApiCfg) (bx BindIndex) (ds (list core/RouteDoc)) (acc (list (pair core/RouteDoc ApiBinding)))
                          (counts (map str i64)))
     -> (res/Result (pair (list (pair core/RouteDoc ApiBinding)) (map str i64)) str)
     (if (null ds) (res/Ok (cons (reverse acc) counts))
@@ -354,25 +401,27 @@
         (match (mvc-openapi-auth-view cfg d)
           ((res/Err e) (res/Err e))
           ((res/Ok _)
-           (match (operation-binding cfg d m)
+           (match (operation-binding cfg bx d m)
              ((res/Err e) (res/Err e))
              ((res/Ok b)
-              (if (null b) (bound-operations cfg (cdr ds) acc counts)
-                (bound-operations cfg (cdr ds) (cons (cons d b) acc) (put counts h (fx+ 1 (get-or counts h 0))))))))))))
+              (if (null b) (bound-operations cfg bx (cdr ds) acc counts)
+                (bound-operations cfg bx (cdr ds) (cons (cons d b) acc) (put counts h (fx+ 1 (get-or counts h 0))))))))))))
 
-  ;; Assign each ID before validating the spec, retaining route order and matching metadata order.
-  (def- operations ((cfg MvcApiCfg) (ds (list (pair core/RouteDoc ApiBinding))) (counts (map str i64)) (used (map str str))
+  ;; Assign each ID before validating the spec, retaining route order and matching metadata order. next maps a handler and
+  ;; method shared by many routes to its first ID number not known to be taken, so no route retries the numbers before it.
+  (def- operations ((cfg MvcApiCfg) (ds (list (pair core/RouteDoc ApiBinding))) (counts (map str i64)) (used (map str str)) (next (map str i64))
                     (rs (list oa/OpenApiRoute)) (ms (list oa/OaOpMeta)))
     -> (res/Result (pair (list oa/OpenApiRoute) (list oa/OaOpMeta)) str)
     (if (null ds) (res/Ok (cons (reverse rs) (reverse ms)))
       (let* ((d (car (car ds))) (h (core/routedoc-handler-name d)) (m (wt/ascii-lower (core/routedoc-method d)))
-             (base (oa/openapi-ident h "op")) (prefix (if (fx> (get-or counts h 0) 1) (cat base "_" m) base)))
-        (match (op-id prefix h used 1)
+             (base (oa/openapi-ident h "op")) (shared (fx> (get-or counts h 0) 1)) (key (if shared (method-key h m) ""))
+             (k (get-or next key 1)))
+        (match (op-id (if shared (cat base "_" m) base) h used k)
           ((res/Err e) (res/Err e))
           ((res/Ok id)
            (match (derive-operation cfg d id m (cdr (car ds)))
              ((res/Err e) (res/Err e))
-             ((res/Ok op) (operations cfg (cdr ds) counts (put used id h)
+             ((res/Ok op) (operations cfg (cdr ds) counts (put used id h) (if shared (put next key (fx+ k 1)) next)
                             (cons (operation-route op) rs) (cons (operation-meta op) ms)))))))))
 
   ;; Determine whether a documented operation actually references the scheme.
@@ -393,12 +442,12 @@
       (list (cons 422 "MvcValidationErrors")) t ms))
 
   ;; Validate the final spec once for all artifact kinds, retaining the companion operation contracts.
-  (def- validate-build ((cfg MvcApiCfg) (schemas (list oa/OaSchema)) (ds (list core/RouteDoc)))
+  (def- validate-build ((cfg MvcApiCfg) (bx BindIndex) (schemas (list oa/OaSchema)) (ds (list core/RouteDoc)))
     -> (res/Result (pair oa/OpenApiSpec oa/OaEmitOpts) str)
-    (match (bound-operations cfg ds nil (map))
+    (match (bound-operations cfg bx ds nil (map))
       ((res/Err e) (res/Err e))
       ((res/Ok bs)
-       (match (operations cfg (car bs) (cdr bs) (map) nil nil)
+       (match (operations cfg (car bs) (cdr bs) (map) (map) nil nil)
          ((res/Err e) (res/Err e))
          ((res/Ok ops)
           (let* ((rs (car ops)) (opts (mvc-emit-opts (cdr ops)))
@@ -419,10 +468,12 @@
       (match (schema-index schemas empty index)
         ((res/Err e) (res/Err e))
         ((res/Ok ix)
-         (let ((e (or (models-error models) (resources-error (mvcapicfg-resources cfg) models empty)
-                      (audit-extras extra (model-secrets models empty))
-                      (audit-bindings (mvcapicfg-bindings cfg) (request-names models empty) ix))))
-           (if (null e) (validate-build cfg schemas ds) (res/Err e)))))))
+         (let* ((requests (request-names models empty)) (rs (resource-index (mvcapicfg-resources cfg) requests (map)))
+                (bs (mvcapicfg-bindings cfg)) (e (models-error models)))
+           (cond ((not (null e)) (res/Err e))
+                 ((stringp rs) (res/Err rs))
+                 (t (let ((ae (or (audit-extras extra (model-secrets models empty)) (audit-bindings bs requests ix))))
+                      (if (null ae) (validate-build cfg (bind-index bs ds rs) schemas ds) (res/Err ae))))))))))
 
   ;; Build and validate the standalone OpenAPI spec from pure MVC metadata.
   (def mvc-openapi-build ((cfg MvcApiCfg)) -> (res/Result oa/OpenApiSpec str)

@@ -13,7 +13,7 @@
     cacherepocfg-flush-batch cacherepocfg-flush-interval-ms cacherepocfg-persist-timeout-ms
     cacherepocfg-persist-window cache-repo-cfg-default
     CacheRepoHandle cacherepohandle-table-id
-    cache-repo-table-meta cache-repo-canonical-stns cache-repo-row-bound cache-repo-purge-page-rows
+    cache-repo-table-meta cache-repo-canonical-stns cache-repo-row-bound cache-repo-purge-page-rows cache-repo-warm-deadline-ns
     cache-repo-start cache-repo-stop
     cache-repo-test-kill-writer! cache-repo-test-writer-alive-p cache-repo-test-wal-split-counts
     cache-repo-test-compact-order)
@@ -551,19 +551,26 @@
         ((res/Err e) (res/Err e))
         ((res/Ok pw1) (classify-warm-rows repo h tid now-ms max-key max-val (cdr rows) pw1)))))
 
-  ;; Translate each persisted expiry just before sending. The shard subtracts its own install time from the deadline.
+  ;; Monotonic deadline of a row expiring at Writer time exp-ms, given a Writer reading now-ms taken after start-ns. That
+  ;; clock is whole monotonic milliseconds plus an offset, so keeping the fraction of start-ns would outlive exp-ms.
+  (def cache-repo-warm-deadline-ns ((start-ns i64) (now-ms i64) (exp-ms i64)) -> i64
+    (let ((rem (fx- exp-ms now-ms))) (fx* (fx+ (fx/ start-ns 1000000) (if (fx> rem 2592000000) 2592000000 rem)) 1000000)))
+
+  ;; Stream live entries into their shards. Deadlines are absolute, so a late send cannot extend an entry. An entry that
+  ;; expired while an earlier one waited for its shard is skipped: its own shard may be too busy to acknowledge it in time.
+  (def- load-warm-loop ((h wc/CacheHandle) (es (list WarmEntry)) (start-ns i64) (now-ms i64)) -> bool (!io !actors !try)
+    (or (null es)
+        (let* ((e (car es)) (deadline-ns (cache-repo-warm-deadline-ns start-ns now-ms (warmentry-exp-ms e))))
+          (and (or (fx<= deadline-ns (net/acr-monotonic-ns))
+                   (wc/cache-warm-load-until! h (warmentry-sid e) (warmentry-key e) (warmentry-val e) deadline-ns))
+               (load-warm-loop h (cdr es) start-ns now-ms)))))
+
+  ;; Translate the persisted expiries of one page with a single Writer clock reading.
   (def- load-warm-entries ((repo mdl/MvcRepo) (h wc/CacheHandle) (es (list WarmEntry))) -> bool (!io !actors !try)
-    (if (null es) t
-      (let ((e (car es)) (start-ns (net/acr-monotonic-ns)))
-        (match (mdl/repo-now-ms repo)
-          ((res/Err _) nil)
-          ((res/Ok now-ms)
-           (let ((exp (warmentry-exp-ms e)))
-             (and (or (fx<= exp now-ms)
-                      (let ((rem (fx- exp now-ms)))
-                        (wc/cache-warm-load-until! h (warmentry-sid e) (warmentry-key e) (warmentry-val e)
-                          (fx+ start-ns (fx* (if (fx> rem 2592000000) 2592000000 rem) 1000000)))))
-               (load-warm-entries repo h (cdr es)))))))))
+    (let ((start-ns (net/acr-monotonic-ns)))
+      (match (mdl/repo-now-ms repo)
+        ((res/Err _) nil)
+        ((res/Ok now-ms) (load-warm-loop h es start-ns now-ms)))))
 
   ;; Process one <= 3-row page: delete malformed/oversized/expired in one solo batch, mark dirty once, stream-load live.
   (def- process-warm-page ((repo mdl/MvcRepo) (h wc/CacheHandle) (tid i64) (tok i64) (now-ms i64)

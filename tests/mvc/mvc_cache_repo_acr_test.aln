@@ -729,6 +729,77 @@
     (mdl/mvc-repo-stop repo)
     t))
 
+;; One durable cache row of shard sid whose key and value are both k, expiring at Unix millisecond exp.
+(def- ttl-row-op ((sid i64) (pk i64) (k str) (exp i64)) -> mdl/RepoWriteOp
+  (mdl/OpPutRow 10 (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbBytes (cc/cache-key-encode (cc/make-cachekey "" "page" k)))
+                                        (dbt/DbBytes (cr/cache-repo-canonical-stns sid "" "page")) (dbt/DbBytes k) (dbt/DbInt exp) (dbt/DbInt 1))) 0))
+
+;; True iff row k of the page namespace is cached with its own value.
+(def- page-hit-p ((h wc/CacheHandle) (k str)) -> bool (!io !actors !try)
+  (match (wc/cache-get! h (cc/make-cachekey "" "page" k)) ((wc/CacheGetHit v) (equal v k)) (_ nil)))
+
+;; Writer clock of repo in Unix milliseconds.
+(def- writer-ms ((repo mdl/MvcRepo)) -> i64 (!io !actors)
+  (match (mdl/repo-now-ms repo) ((res/Ok ms) ms) (_ (error "FAIL: Writer clock"))))
+
+;; Sleep until the Writer clock of repo reads at least ms.
+(def- await-writer-ms ((repo mdl/MvcRepo) (ms i64)) -> bool (!io !actors)
+  (let ((left (fx- ms (writer-ms repo)))) (or (fx<= left 0) (progn (sleep-ms left) (await-writer-ms repo ms)))))
+
+;; The rows of one warm-start page share a clock reading, yet each misses from its own stored expiry on. The first load
+;; waits for the stalled shard, so the others are sent over a second after that reading: a deadline counted from the send
+;; time would serve row b long after its expiry.
+(def- test-warm-page-expiry ((root str)) -> bool (!io !actors !fs !fs-ro !try)
+  (let* ((meta (must-meta 10)) (migs (list (mk-mig 1 "c10" (mdl/tablemeta-schema meta))))
+         (repo (open-repo-at (cat root "/warm-page") (mig/DurableTier2Sync) t migs (list meta)))
+         (h (start-persist-cache 1 2 262144 4096 4096 t (salt-a)))
+         (now-ms (writer-ms repo)) (exp-b (fx+ now-ms 2500))
+         (_w (match (mdl/repo-write-batch-solo repo nil (list (ttl-row-op 0 1 "a" (fx+ now-ms 60000)) (ttl-row-op 0 2 "b" exp-b)
+                                                              (ttl-row-op 0 3 "c" (fx+ now-ms 60000)) (ttl-row-op 0 4 "d" (fx+ now-ms 60000))))
+               ((res/Ok _) t) ((res/Err e) (error (core/repo-err-msg e)))))
+         (_s (chk "stall the shard before the warm start" (wc/cache-test-stall-shard! h 0 1200)))
+         (rh (match (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo h)
+               ((res/Ok r) r) ((res/Err e) (error (cat "FAIL: warm page start: " e))))))
+    (chk "row b is served before its expiry" (or (page-hit-p h "b") (fx>= (writer-ms repo) exp-b)))
+    (await-writer-ms repo exp-b)
+    (chk "row b misses from its expiry on" (not (page-hit-p h "b")))
+    (chk "the other rows of the page are still live" (and (page-hit-p h "a") (page-hit-p h "c") (page-hit-p h "d")))
+    (chk "a deadline drops the part of a millisecond that the Writer clock hides"
+      (and (fx= (cr/cache-repo-warm-deadline-ns 100900000 100 1000) 1000000000)
+           (fx= (cr/cache-repo-warm-deadline-ns 100999999 101 1000) 999000000)
+           (fx= (cr/cache-repo-warm-deadline-ns 5000000 1700000000000 1700000000007) 12000000)
+           (fx= (cr/cache-repo-warm-deadline-ns 5000000 0 (dbt/DB-I61-MAX)) 2592000005000000)))
+    (cr/cache-repo-stop rh (fx+ (net/acr-monotonic-ns) 2000000000))
+    (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000))
+    (mdl/mvc-repo-stop repo)
+    t))
+
+;; First key "k<i>", "k<i+1>" and so on of the page namespace that belongs to shard sid.
+(def- key-on-shard ((h wc/CacheHandle) (sid i64) (i i64)) -> str
+  (let ((k (cat "k" (str i))))
+    (if (fx= (wc/cache-handle-shard-of h (cc/cache-key-encode (cc/make-cachekey "" "page" k))) sid) k (key-on-shard h sid (fx+ i 1)))))
+
+;; A row that expires while the row before it waits for a busy shard needs no answer from its own shard. Shard 1 answers
+;; later than the 5 s a load waits for it, but in time to attach once the row on shard 2 is loaded.
+(def- test-warm-expired-row ((root str)) -> bool (!io !actors !fs !fs-ro !try)
+  (let* ((meta (must-meta 10)) (migs (list (mk-mig 1 "c10" (mdl/tablemeta-schema meta))))
+         (repo (open-repo-at (cat root "/warm-expired") (mig/DurableTier2Sync) t migs (list meta)))
+         (h (start-persist-cache 3 2 262144 4096 4096 t (salt-a)))
+         (a (key-on-shard h 0 0)) (b (key-on-shard h 1 0)) (c (key-on-shard h 2 0))
+         (now-ms (writer-ms repo)) (exp-b (fx+ now-ms 600))
+         (_w (match (mdl/repo-write-batch-solo repo nil (list (ttl-row-op 0 1 a (fx+ now-ms 60000)) (ttl-row-op 1 2 b exp-b)
+                                                              (ttl-row-op 2 3 c (fx+ now-ms 60000))))
+               ((res/Ok _) t) ((res/Err e) (error (core/repo-err-msg e)))))
+         (_s (chk "stall three shards before the warm start"
+               (and (wc/cache-test-stall-shard! h 0 1200) (wc/cache-test-stall-shard! h 1 7300) (wc/cache-test-stall-shard! h 2 3600))))
+         (rh (match (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo h)
+               ((res/Ok r) r) ((res/Err e) (error (cat "FAIL: a warm start must not wait for an expired row: " e))))))
+    (chk "the live rows are loaded and the expired one is not" (and (page-hit-p h a) (page-hit-p h c) (not (page-hit-p h b))))
+    (cr/cache-repo-stop rh (fx+ (net/acr-monotonic-ns) 2000000000))
+    (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000))
+    (mdl/mvc-repo-stop repo)
+    t))
+
 ;; Run all Wave 7 §4.5 & §9.2 durable persistence adapter tests.
 (def main () -> i64 (!io !actors !fs !fs-ro !try)
   (let ((root (test-root)))
@@ -738,4 +809,6 @@
     (test-m4-protocol-and-warm-vectors root)
     (test-bm1-order-compaction-and-flush-deadline root)
     (test-absolute-ttl root)
+    (test-warm-page-expiry root)
+    (test-warm-expired-row root)
     42))

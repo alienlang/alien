@@ -496,11 +496,63 @@
          (invalid-targets (cdr xs)))))
 (def- accept-request ((c tc/MvcTestClient) (path str) (value str)) -> w/WebResp
   (response (tc/test-request c "GET" path (list (cons "Accept" value)) (w/ReqEmpty))))
+
+;; Body of /accept for each Accept value: "html", "{}" or the 406 text, in both route defaults.
+(def- accept-cases ((c tc/MvcTestClient) (xs (list (tuple str str str)))) -> bool
+  (or (null xs)
+      (let* ((x (car xs)) (v (at x 0)))
+        (check (cat "Accept grammar " v)
+          (and (has-p (tc/test-body (accept-request c "/accept" v)) (at x 1))
+               (has-p (tc/test-body (accept-request c "/accept-json" v)) (at x 2))))
+        (accept-cases c (cdr xs)))))
+
+;; Body of /accept for two Accept header lines.
+(def- accept-lines ((c tc/MvcTestClient) (a str) (b str)) -> str
+  (tc/test-body (response (tc/test-request c "GET" "/accept" (list (cons "Accept" a) (cons "ACCEPT" b)) (w/ReqEmpty)))))
+
+;; Quotes, parameters, whitespace, case, precedence and malformed members of the Accept grammar.
+(def- accept-grammar-tests ((c tc/MvcTestClient)) -> bool
+  (let ((h "<p>html</p>") (j "{}") (no "Not Acceptable"))
+    (accept-cases c
+      (list (vec "" no no) (vec "*/*" h j) (vec "TEXT/HTML" h h) (vec "Application/JSON" j j) (vec "application/*" j j)
+            (vec "\t text/html \t;\tQ = 0.5 , application/json;q=0.4" h h)
+            (vec "x/y;a=\"b,text/html\", application/json" j j)
+            (vec "x/y;a=\"b\\\",text/html\", application/json" j j)
+            (vec "x/y;a=\"b, text/html" no no)
+            (vec "text/html;" h h) (vec "text/html; " no no) (vec "text/html;;q=1" no no) (vec "text/html;=1" no no)
+            (vec "text/html;level=1, application/json;q=0.1" j j)
+            (vec "text/html;q=1;q=1" no no) (vec "text/html;q=0;q=1" no no)
+            (vec "text/html;q=0.1234" no no) (vec "text/html;q=1.001" no no) (vec "text/html;q=2" no no) (vec "text/html;q=" no no)
+            (vec "text/html;q=0." no no) (vec "text/html;q=1." h h) (vec "text/html;q=0.001" h h) (vec "text/html;q=.5" no no)
+            (vec "*/*;q=0.9, text/*;q=0.1, application/json;q=0.2" j j)
+            (vec "text/html;q=0.1, text/html;q=0.9, application/json;q=0.5" h h)
+            (vec "text/html;charset=UTF-8;q=0.2, text/html;q=1, application/json;q=0.5" j j)
+            (vec "text/html;charset=utf-8;charset=utf-8" no no) (vec "text/html;charset=\"utf-8" no no)
+            (vec "text/htm, text/htmlx, text/, application/jsonp, */, *" no no)
+            (vec ",,, ,text/html,," h h)))
+    (check "Accept lines combine and the exact one wins"
+      (and (has-p (accept-lines c "*/*" "text/html;q=0") j) (has-p (accept-lines c "text/html" "image/png") h)
+           (has-p (accept-lines c "image/png" "application/json") j) (has-p (accept-lines c "text/html;q=0.3" "application/*;q=0.2") h)))))
+
+;; n negotiations by an action that offers neither format, as t iff none finds one.
+(def- unoffered-p ((ctx mt/MvcCtx) (n i64)) -> bool
+  (or (fx= n 0) (and (eq (c/mvc__negotiate ctx nil nil) 'unacceptable) (unoffered-p ctx (fx- n 1)))))
+
+;; An action that offers neither format answers 406 without parsing Accept: 200,000 passes over this 4 MiB header would take
+;; many minutes and run into the time limit of the suite.
+(def- unoffered-tests () -> bool
+  (let* ((hs (list (cons "Accept" (rep "a/b;q=1," 524288)))) (params (core/rawparams-from-pairs nil))
+         (ctx (mt/make-mvcctx (w/make-webreq (w/ProtoLocal) "GET" "/" "" "" hs #() (w/ReqEmpty) "" "" 0 "") (w/make-reqenv 0 0 "n" nil "" "")
+                (ok (tc/test-entropy 0 1)) (mt/make-routepolicy 0 'session 'html) "GET" (map) params params (mt/session-anonymous "sid" 100) nil "")))
+    (check "neither format offered" (and (unoffered-p ctx 200000) (tc/assert-status (mt/mvcresp-web (c/respond-to ctx)) 406)))))
+
 (def- redirect-accept-tests () -> bool
   (let* ((c (client)) (allow (list "https://EXAMPLE.test:443"))
          (https "https://example.test/go?q=1#fragment") (html-type "text/html; charset=utf-8")
          (json-type "application/json; charset=utf-8"))
     (and
+      (accept-grammar-tests c)
+      (unoffered-tests)
       (invalid-targets (list "" "relative" "//evil.com" "/\\evil" "/a\\b" "/\r\nX-X: x" (cat "/" (bytes-byte 127)) (cat "/" (rep "a" 4096))))
       (check "redirect exact 4096 bytes" (c/mvc-safe-local-redirect-p (cat "/" (rep "a" 4095))))
       (check "redirect absolute local" (tc/assert-redirect (mt/mvcresp-web (c/redirect-to "/a?q=1")) "/a?q=1"))

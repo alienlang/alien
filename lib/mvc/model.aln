@@ -216,7 +216,7 @@
       ((SubPkScanAsc tid after-pk lim)
        (if (fx>= after-pk (dbt/DB-I61-MAX)) (ValRows nil)
          (ValRows (st/db-pk-range snap tid (fx+ after-pk 1) (dbt/DB-I61-MAX) (clamp-limit lim)))))
-      ((SubIndexEq tid ix val lim) (ValRows (rf/snap-take-rows (st/db-index-eq snap tid ix val) (clamp-limit lim))))
+      ((SubIndexEq tid ix val lim) (ValRows (rf/snap-index-eq snap tid ix val (clamp-limit lim))))
       ((SubIndexRangeAsc tid ix lo hi lim) (ValRows (st/db-index-range snap tid ix lo hi (clamp-limit lim))))
       ((SubIndexRangeDesc tid ix lo hi lim) (ValRows (st/db-index-range-desc snap tid ix lo hi (clamp-limit lim))))
       ((SubIndexRangeAfter tid ix lo hi av apk lim) (ValRows (st/db-index-range-after snap tid ix lo hi av apk (clamp-limit lim))))

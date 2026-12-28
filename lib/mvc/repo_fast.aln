@@ -10,7 +10,7 @@
     read-cache-key-get read-cache-key-pk-scan read-cache-key-count
     read-cache-key-batch-get read-cache-key-preload-fk
     read-cache-key-index-eq read-cache-key-index-range
-    snap-take-rows snap-batch-get snap-preload-fk snap-resolve-fk-idx-name
+    snap-take-rows snap-batch-get snap-index-eq snap-preload-fk snap-resolve-fk-idx-name
     coalesce-seq-txn-ops
     pad20-nonneg job-q-key stamp-row-pk other-pk-in-rows-p
     check-uniques-staged apply-txn-ops apply-delta-to-snap
@@ -90,6 +90,74 @@
   ;; Fetch rows for pks from table tid on snap in request order.
   (def snap-batch-get ((snap st/DbSnap) (tid i64) (pks (list i64))) -> (list dbt/DbRow)
     (st/db-snap-batch-get snap tid pks))
+
+  ;; Smaller of a and b.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Rows of pks after its first skip keys, last one first. Every indexed pk has a row.
+  (def- fetch-rows-rev ((rows (map i64 dbt/DbRow)) (pks (list i64)) (skip i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (cond
+      ((null pks) acc)
+      ((fx> skip 0) (fetch-rows-rev rows (cdr pks) (fx- skip 1) acc))
+      (t (let ((row (get rows (car pks)))) (fetch-rows-rev rows (cdr pks) 0 (if (null row) acc (cons row acc)))))))
+
+  ;; Keys of bucket found at in-order positions from.. of the pk tree tr, ascending, ahead of acc.
+  (def- newest-hits ((tr bt/OrdTree) (bucket (map i64 bool)) (from i64) (acc (list i64))) -> (list i64)
+    (match tr
+      (bt/OrdEmpty acc)
+      ((bt/OrdNode _ _ k l r)
+       (let ((m (bt/ord-size l)))
+         (if (fx> from m) (newest-hits r bucket (fx- (fx- from m) 1) acc)
+           (let ((acc1 (newest-hits r bucket 0 acc)) (pk (bt/ordkey-pk k)))
+             (newest-hits l bucket from (if (has bucket pk) (cons pk acc1) acc1))))))))
+
+  ;; Skew heap of primary keys, the smallest at the root; nil is empty.
+  (struct PkHeap (pk i64) (l (? PkHeap)) (r (? PkHeap)))
+  (def- heap-merge ((a (? PkHeap)) (b (? PkHeap))) -> (? PkHeap)
+    (cond ((null a) b) ((null b) a) ((fx> (pkheap-pk a) (pkheap-pk b)) (heap-merge b a))
+          (t (make-pkheap (pkheap-pk a) (heap-merge b (pkheap-r a)) (pkheap-l a)))))
+  (def- heap-fill ((n i64) (h (? PkHeap))) -> (? PkHeap) (if (fx= n 0) h (heap-fill (fx- n 1) (make-pkheap (dbt/DB-I61-MIN) h nil))))
+  (def- heap-keys-desc ((h (? PkHeap)) (acc (list i64))) -> (list i64)
+    (if (null h) acc (heap-keys-desc (heap-merge (pkheap-l h) (pkheap-r h)) (cons (pkheap-pk h) acc))))
+
+  ;; Largest n keys of a bucket of more than n, ascending, in one pass: a key must beat the smallest of the n kept so far.
+  ;; The heap starts as n placeholders, all of which are replaced.
+  (def- newest-keys ((bucket (map i64 bool)) (n i64)) -> (list i64)
+    (reverse (heap-keys-desc
+      (map-fold (lambda ((h (? PkHeap)) (pk i64) (_v bool)) -> (? PkHeap)
+                  (if (or (null h) (fx<= pk (pkheap-pk h))) h
+                    (heap-merge (make-pkheap pk nil nil) (heap-merge (pkheap-l h) (pkheap-r h)))))
+        (heap-fill n nil) bucket) nil)))
+
+  ;; First n rows of a hash bucket of at least n keys, descending by pk. A bucket holding much of the table is probed with
+  ;; the table's newest keys, about twice as many as should hold n matches. A small bucket is sorted; any other takes one pass.
+  (def- bucket-rows ((td st/TableData) (bucket (map i64 bool)) (n i64)) -> (list dbt/DbRow)
+    (let* ((rows (st/tabledata-rows td)) (total (len rows)) (m (len bucket)) (probe (fx+ n (fx* 2 (fx/ (fx* n total) (fx+ m 1)))))
+           (hits (if (fx> (fx* 4 probe) m) nil (newest-hits (st/tabledata-pk-ord td) bucket (fx- total probe) nil)))
+           (pks (cond ((fx>= (len hits) n) hits) ((fx<= m (fx* 24 n)) (map-keys bucket)) (t (newest-keys bucket n)))))
+      (fetch-rows-rev rows pks (fx- (len pks) n) nil)))
+
+  ;; Topmost node of ordered index tr whose key equals val, or an empty tree. Every match lies below that node.
+  (def- ord-top-match ((tr bt/OrdTree) (val dbt/DbVal)) -> bt/OrdTree
+    (match tr
+      (bt/OrdEmpty tr)
+      ((bt/OrdNode _ _ k l r)
+       (let ((c (dbt/dbval-compare val (bt/ordkey-val k)))) (cond ((fx< c 0) (ord-top-match l val)) ((fx> c 0) (ord-top-match r val)) (t tr))))))
+
+  ;; First n rows whose hash or ordered index ix equals val, in db-index-eq order (descending pk for a hash index, ascending
+  ;; for an ordered one), without materializing every match of a common value. Any n is valid: none below 1, else at most all.
+  (def snap-index-eq ((snap st/DbSnap) (tid i64) (ix str) (val dbt/DbVal) (n i64)) -> (list dbt/DbRow)
+    (let ((td (get (st/dbsnap-tables snap) tid)))
+      (if (or (null td) (fx< n 1)) nil
+        (let ((idx (get (st/tabledata-hash-idxs td) ix)))
+          (if (not (null idx))
+            (let ((bucket (get idx (dbt/dbval-key-str val)))) (if (null bucket) nil (bucket-rows td bucket (imin n (len bucket)))))
+            (let ((tr (get (st/tabledata-ord-idxs td) ix)))
+              (if (null tr) nil
+                (let* ((top (ord-top-match tr val)) (size (bt/ord-size top)) (k (imin n size)))
+                  (if (fx> size (fx+ 64 (fx* 4 k))) (st/db-index-range snap tid ix val val k)
+                    (let ((pks (bt/ord-eq-pks-rev top val)))
+                      (fetch-rows-rev (st/tabledata-rows td) pks (fx- (len pks) k) nil)))))))))))
 
   ;; Zero-based column index matching name in cols, or -1 if absent.
   (def- find-col-idx ((cols (list dbt/ColDef)) (name str) (i i64)) -> i64

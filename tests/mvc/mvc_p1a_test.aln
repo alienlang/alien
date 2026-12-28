@@ -9,6 +9,7 @@
 (import result :as res)
 (import web.html :as wh)
 (import web.types :as wt)
+(import db.store :as st)
 (import db.types :as dbt)
 (import mvc.core :as core)
 (import mvc.changeset :as cs)
@@ -1180,6 +1181,71 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
+;; Table 70: hash and ordered indexes over the same integer (k), text (t) and float (r) columns.
+(def- ix-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 70 "ix" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "k" 'i64 nil "") (dbt/make-coldef "t" 'str nil "")
+          (dbt/make-coldef "r" 'f64 nil ""))
+    (list (dbt/make-indexdef "hk" "k" nil) (dbt/make-indexdef "ok" "k" t) (dbt/make-indexdef "ht" "t" nil)
+          (dbt/make-indexdef "ot" "t" t) (dbt/make-indexdef "hr" "r" nil) (dbt/make-indexdef "or" "r" t))
+    'raft))
+
+;; Group of row i: 1 fills every other pk, 2 the oldest pks and the two newest, 3 five rows, 4 a third of the rest, others are unique.
+(def- ix-group ((i i64)) -> i64
+  (cond ((fx= (fxand i 1) 1) 1) ((or (fx<= i 600) (fx>= i 1496)) 2) ((fx<= i 610) 3) ((fx= (fxmod i 3) 0) 4) (t (fx+ 1000 i))))
+
+;; Insert rows i..n, then delete every seventh row so buckets and trees have been edited as well as filled.
+(def- ix-fill ((tx st/DbTxn) (i i64) (n i64)) -> st/DbTxn
+  (if (fx> i n) (ix-thin tx 7 n)
+    (let ((g (ix-group i)))
+      (match (st/db-txn-put tx 70 (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt g) (dbt/DbText (cat "g" (str g)))
+                                                      (dbt/DbReal (if (fx= g 2) (f64 "-0.0") (f64 g))))))
+        ((res/Ok t2) (ix-fill t2 (fx+ i 1) n))
+        ((res/Err e) (error (dbt/db-err-msg e)))))))
+(def- ix-thin ((tx st/DbTxn) (i i64) (n i64)) -> st/DbTxn
+  (if (fx> i n) tx
+    (match (st/db-txn-del tx 70 i) ((res/Ok t2) (ix-thin t2 (fx+ i 7) n)) ((res/Err e) (error (dbt/db-err-msg e))))))
+
+;; True iff the bounded lookup returns exactly the first n rows of the full one for every limit in ns.
+(def- ix-same-p ((s st/DbSnap) (ix str) (v dbt/DbVal) (ns (list i64))) -> bool
+  (or (null ns)
+      (and (equal (rf/snap-index-eq s 70 ix v (car ns)) (rf/snap-take-rows (st/db-index-eq s 70 ix v) (car ns)))
+           (ix-same-p s ix v (cdr ns)))))
+
+;; Check every index of the table for every group in gs.
+(def- ix-groups-same-p ((s st/DbSnap) (gs (list i64)) (ns (list i64))) -> bool
+  (or (null gs)
+      (let* ((g (car gs)) (k (dbt/DbInt g)) (tx (dbt/DbText (cat "g" (str g)))) (r (dbt/DbReal (if (fx= g 2) 0.0 (f64 g)))))
+        (and (ix-same-p s "hk" k ns) (ix-same-p s "ok" k ns) (ix-same-p s "ht" tx ns) (ix-same-p s "ot" tx ns)
+             (ix-same-p s "hr" r ns) (ix-same-p s "or" r ns) (ix-groups-same-p s (cdr gs) ns)))))
+
+;; The bounded equality lookup keeps db-index-eq order and rows for common, clustered, rare, unique and missing values.
+(def- test-repo-fast-index-eq () -> bool
+  (let* ((tx (match (st/db-txn-create-table (st/db-txn-begin (st/db-empty-snap "0123456789abcdef") 0 0) (ix-schema))
+               ((res/Ok t2) t2) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (s (st/dbtxn-staging-snap (ix-fill tx 1 1500))) (one (dbt/DbInt 1)))
+    (and
+      (chk "bounded index lookup returns the first rows of the full lookup"
+        (ix-groups-same-p s (list 1 2 3 4 2100 2102 9 -5) (list 0 1 2 5 6 19 64 200 257 5000)))
+      ;; A limit bounds the page, never an allocation: the largest one must cost no more than the matches it can return.
+      (chk "bounded index lookup accepts every limit"
+        (ix-groups-same-p s (list 1 2 3 4 2100 2102 9 -5)
+          (list -1 -5 (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) (fx- (dbt/DB-I61-MAX) 1) (fxshr (dbt/DB-I61-MAX) 1) (fxshr (dbt/DB-I61-MAX) 5))))
+      (chk "the largest limit returns a single match, a limit below 1 none"
+        (and (equal (map-pks (rf/snap-index-eq s 70 "hk" (dbt/DbInt 2100) (dbt/DB-I61-MAX))) (list 1100))
+             (equal (map-pks (rf/snap-index-eq s 70 "ok" (dbt/DbInt 2100) (dbt/DB-I61-MAX))) (list 1100))
+             (null (rf/snap-index-eq s 70 "hk" one 0)) (null (rf/snap-index-eq s 70 "ok" one 0))
+             (null (rf/snap-index-eq s 70 "hk" one -1)) (null (rf/snap-index-eq s 70 "ok" one -1))))
+      (chk "hash matches run newest first, ordered ones oldest first"
+        (and (equal (map-pks (rf/snap-index-eq s 70 "hk" one 3)) (list 1499 1497 1495))
+             (equal (map-pks (rf/snap-index-eq s 70 "ok" one 3)) (list 1 3 5))))
+      (chk "wrong value type, unknown index and unknown table match nothing"
+        (and (null (rf/snap-index-eq s 70 "ok" (dbt/DbText "1") 5)) (null (rf/snap-index-eq s 70 "hk" (dbt/DbNull) 5))
+             (null (rf/snap-index-eq s 70 "nope" one 5)) (null (rf/snap-index-eq s 71 "hk" one 5)))))))
+
+;; Primary keys of rows in order.
+(def- map-pks ((rs (list dbt/DbRow))) -> (list i64) (if (null rs) nil (cons (dbt/dbrow-pk (car rs)) (map-pks (cdr rs)))))
+
 ;; Run every group; 42 on success.
 (def main () -> i64
   (if (and (test-swar) (test-exact-cap) (test-sticky) (test-sticky-blocks) (test-embed-pending) (test-embed-depth)
@@ -1187,6 +1253,7 @@
            (test-attrs-leaf) (test-legacy-parity) (test-core) (test-changeset) (test-schema-meta)
            (test-schema-changesets) (test-schema-dbrow) (test-schema-item) (test-schema-rules) (test-types)
            (test-schema-rowpack-security) (test-schema-rowpack-bounds-tags)
-           (test-schema-rowpack-direction-and-boundaries) (test-repo-fast-rowpack-trailing))
+           (test-schema-rowpack-direction-and-boundaries) (test-repo-fast-rowpack-trailing)
+           (test-repo-fast-index-eq))
     42
     0))
