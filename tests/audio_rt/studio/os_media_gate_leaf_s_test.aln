@@ -1,13 +1,11 @@
-;;; tests/audio_rt/os_media_gate_leaf_s_test.aln -- Differential parity and mutation suite for the
-;;; Typed Alien-S media gate steps. The host harness runs the public C ABI beside an independent
-;;; model of the gate contract and compares result codes, output buffers, the whole ring and permit,
-;;; and every callback trace after each operation. Cross-pillar tests still own concurrency, symbols,
-;;; and disassembly, so this suite stays on the decisions that moved out of C.
+;;; Differential parity and mutation suite for the Typed Alien-S media gate steps.
+;;; Cross-pillar tests still own concurrency, symbol and disassembly coverage.
 
 (import sh :as sh)
 (import str :as s)
-(import audio_rt_host_helpers :only (repo-root))
-(import bridges.leaf_suite_helpers :only (cmd-must alien-s-cmd c-cmd plant! kill-count need!))
+(import audio_rt_host_helpers :only (repo-root compile-driver-object host-alien-target find-tool))
+(import bridges.c_header_layout :as abi)
+(import bridges.leaf_suite_helpers :only (each cmd-must alien-s-cmd c-cmd plant! kill-count need!))
 
 ;; Stop the suite with a useful message when a check fails.
 (def- need ((ok bool) (msg str)) -> i64 (need! ok (cat "os_media_gate_leaf_s_test: " msg)))
@@ -22,7 +20,7 @@
        "adsp_s_omg_cons_peek:3:gpr,adsp_s_omg_cons_finish:5:gpr,adsp_s_omg_u32_op:4:gpr,"
        "adsp_os_media_permit_read_valid:5:gpr"))
 
-;; Compile one leaf module with IR verification, which runs the strict unprivileged verifier inside.
+;; Compile one leaf module with the strict unprivileged verifier.
 (def- compile-leaf ((root str) (tgt str) (src str) (obj str) (extra (list str))) -> str !exec
   (must (cat "compile " src " for " tgt) (alien-s-cmd root (append (list "-O2" "--verify-ir") extra) tgt src obj nil)))
 
@@ -37,230 +35,69 @@
                         "--emit-header" (cat tmp "/adsp_os_media_gate_leaf_s.h")))
     leaf-o))
 
-;; The host harness: an independent model, explicit boundary cases, and seeded operation sequences.
-(def- harness-c () -> str
-  (cat
-    "#include <stdint.h>\n"
-    "#include <stdio.h>\n"
-    "#include <stdlib.h>\n"
-    "#include <string.h>\n"
-    "#include \"adsp_os_media_gate.h\"\n"
-    "static void die(const char *m, long a, long b) { fprintf(stderr, \"FAIL: %s (%ld vs %ld)\\n\", m, a, b); exit(1); }\n"
-    "struct trace { int hooks, procs, proc_rc; uint32_t proc_n; float ins[3][960]; };\n"
-    "struct world { struct adsp_permit_shm shm; struct adsp_os_media_ring ring; struct trace tr; };\n"
-    "static struct world W[2];\n"
-    "static long g_cases;\n"
-    "static struct adsp_permit_tuple base_tup(void) { struct adsp_permit_tuple t = {7,4,100,200,300,400}; return t; }\n"
-    "static uint32_t fbits(float f) { uint32_t u; memcpy(&u,&f,4); return u; }\n"
-    "static float frombits(uint32_t u) { float f; memcpy(&f,&u,4); return f; }\n"
-    "/* Independent model of the gate contract in adsp_os_media_gate.h. It shares only the permit\n"
-    " * reader, whose seqlock has its own suite, and moves blocks with plain C11. */\n"
-    "static void m_commit(struct adsp_os_media_ring *r, uint32_t n, uint64_t now, uint64_t gen, int ok) {\n"
-    "  uint64_t h = atomic_load_explicit(&r->head, memory_order_relaxed);\n"
-    "  struct adsp_os_media_block *s = &r->slots[h & 3];\n"
-    "  if (!ok) memset(s->pcm, 0, sizeof s->pcm);\n"
-    "  s->rev_gen = ok ? gen : 0; s->capture_ms = now; s->frames = n; s->validity = ok ? 1u : 0u;\n"
-    "  atomic_store_explicit(&r->head, h + 1, memory_order_release);\n"
-    "}\n"
-    "static int m_produce_ex(struct adsp_os_media_ring *r, const struct adsp_permit_tuple *e, const float *src,\n"
-    "                        uint32_t n, uint64_t now, uint64_t blk, adsp_os_media_hook_fn hook, void *ctx) {\n"
-    "  if (!r || !r->permit_shm || !e || !src || n == 0 || n > 960u) return -1;\n"
-    "  uint64_t h = atomic_load_explicit(&r->head, memory_order_relaxed);\n"
-    "  uint64_t t = atomic_load_explicit(&r->tail, memory_order_acquire);\n"
-    "  if (h - t >= 4) { atomic_store_explicit(&r->dropped_blocks,\n"
-    "      atomic_load_explicit(&r->dropped_blocks, memory_order_relaxed) + 1, memory_order_release); return 3; }\n"
-    "  struct adsp_permit_snapshot s0, s1;\n"
-    "  if (!adsp_os_media_permit_read_valid(r->permit_shm, e, now, blk, &s0)) { m_commit(r,n,now,0,0); return 1; }\n"
-    "  struct adsp_os_media_block *s = &r->slots[h & 3];\n"
-    "  memcpy(s->pcm, src, n * 4u); memset(s->pcm + n, 0, (960u - n) * 4u);\n"
-    "  if (hook) hook(ctx);\n"
-    "  if (!adsp_os_media_permit_read_valid(r->permit_shm, e, now, blk, &s1) || s1.revocation_gen != s0.revocation_gen) {\n"
-    "    m_commit(r,n,now,0,0); return 2; }\n"
-    "  m_commit(r,n,now,s0.revocation_gen,1); return 0;\n"
-    "}\n"
-    "static int m_consume(struct adsp_os_media_ring *r, const struct adsp_permit_tuple *e, uint64_t now, uint64_t blk,\n"
-    "                     float *out, uint32_t *of, uint32_t *ov) {\n"
-    "  if (!r || !r->permit_shm || !e || !out || !of || !ov) return -1;\n"
-    "  uint64_t h = atomic_load_explicit(&r->head, memory_order_acquire);\n"
-    "  uint64_t t = atomic_load_explicit(&r->tail, memory_order_relaxed);\n"
-    "  if (t == h) { *of = 0; *ov = 0; return 4; }\n"
-    "  struct adsp_os_media_block *s = &r->slots[t & 3];\n"
-    "  uint32_t n = s->frames > 960u ? 960u : s->frames;\n"
-    "  struct adsp_permit_snapshot sn;\n"
-    "  int ok = adsp_os_media_permit_read_valid(r->permit_shm, e, now, blk, &sn);\n"
-    "  int auth = n > 0 && s->validity == 1u && ok && sn.revocation_gen == s->rev_gen;\n"
-    "  if (auth) memcpy(out, s->pcm, n * 4u); else memset(out, 0, n * 4u);\n"
-    "  memset(s->pcm, 0, sizeof s->pcm); s->validity = 0; s->rev_gen = 0; s->frames = 0;\n"
-    "  atomic_store_explicit(&r->tail, t + 1, memory_order_release);\n"
-    "  *of = n; *ov = auth ? 1u : 0u; return auth ? 0 : 1;\n"
-    "}\n"
-    "static void fillbits(float *d, uint32_t n, uint32_t b) { for (uint32_t i=0;i<n;i++) d[i]=frombits(b); }\n"
-    "static int m_process(struct adsp_os_media_ring *r, const struct adsp_permit_tuple *e, uint64_t now, uint64_t blk,\n"
-    "                     const float *far, uint32_t cap, float *spk, float *snd, uint32_t *of,\n"
-    "                     adsp_os_media_process_fn fn, void *slab, adsp_os_media_hook_fn hook, void *ctx) {\n"
-    "  if (!r || !e || !far || !spk || !snd || !of || cap == 0 || cap > 960u || (fn && !slab)) return -1;\n"
-    "  float cb[960], vb[960]; uint32_t n=0, v=0;\n"
-    "  int rc = m_consume(r,e,now,blk,cb,&n,&v);\n"
-    "  if (rc == 4) { *of=0; return 4; }\n"
-    "  if (rc < 0) return rc;\n"
-    "  if (n > cap) n = cap;\n"
-    "  *of = n;\n"
-    "  const float *ins[3]={cb,far,vb}; float *outs[2]={spk,snd};\n"
-    "  if (rc == 0 && v == 1u && n > 0) {\n"
-    "    if (hook) hook(ctx);\n"
-    "    fillbits(vb,n,0x3F800000u);\n"
-    "    if (fn) { if (fn(slab,ins,outs,n) != 0) { memset(spk,0,n*4u); memset(snd,0,n*4u); return -1; } }\n"
-    "    else { memcpy(spk,far,n*4u); memcpy(snd,cb,n*4u); }\n"
-    "    return 0;\n"
-    "  }\n"
-    "  memset(cb,0,n*4u); memset(vb,0,n*4u);\n"
-    "  if (fn && n > 0) (void)fn(slab,ins,outs,n); else memcpy(spk,far,n*4u);\n"
-    "  memset(snd,0,n*4u); return 1;\n"
-    "}\n"
-    "struct hookctx { struct world *w; int action; };\n"
-    "static void hookfn(void *p) {\n"
-    "  struct hookctx *c=p; struct adsp_permit_tuple t=base_tup(); struct adsp_permit_snapshot s;\n"
-    "  uint64_t g=5; c->w->tr.hooks++;\n"
-    "  if (adsp_os_media_permit_read_snapshot(&c->w->shm,&s)) g=s.revocation_gen;\n"
-    "  if (c->action==0) adsp_os_media_permit_publish(&c->w->shm,&t,0,g+1,0,0);\n"
-    "  else if (c->action==1) adsp_os_media_permit_publish(&c->w->shm,&t,100000,g+1,1,1);\n"
-    "  else if (c->action==2) adsp_os_media_permit_publish(&c->w->shm,&t,100000,g,1,1);\n"
-    "  else if (c->action==3) adsp_os_media_permit_publish(&c->w->shm,&t,0,g,0,0);\n"
-    "  else if (c->action==5) { t.sess_id++; adsp_os_media_permit_publish(&c->w->shm,&t,100000,g+1,1,1); }\n"
-    "}\n"
-    "static int32_t kern(void *slab, const float *const *in, float *const *out, uint32_t n) {\n"
-    "  struct trace *tr=slab;\n"
-    "  if (tr) { tr->procs++; tr->proc_n=n; memset(tr->ins,0x5A,sizeof tr->ins);\n"
-    "    for (int k=0;k<3;k++) memcpy(tr->ins[k],in[k],n*4u); }\n"
-    "  for (uint32_t i=0;i<n;i++) {\n"
-    "    out[0][i]=frombits(fbits(in[0][i])^fbits(in[1][i])^fbits(in[2][i])^(0x11111111u*i+7u));\n"
-    "    out[1][i]=frombits(fbits(in[0][i])^(fbits(in[2][i])<<1)^(0x22222222u+i)); }\n"
-    "  return tr ? tr->proc_rc : 0;\n"
-    "}\n"
-    "struct spec { int kind, hook, proc, nulls, expv; uint32_t frames, cap; uint64_t now, blk; unsigned seed; };\n"
-    "struct result { int rc; uint32_t of, ov; float a[1024], b[1024]; };\n"
-    "static void pattern_n(float *d, unsigned seed, uint32_t salt, int n) {\n"
-    "  static const uint32_t edge[8]={0,0x80000000u,0x3F800000u,0xBF800000u,0x7FC00001u,0xFF800000u,1u,0x7F7FFFFFu};\n"
-    "  uint64_t x=seed*2654435761u+salt+1;\n"
-    "  for (int i=0;i<n;i++) { x=x*6364136223846793005ULL+1442695040888963407ULL;\n"
-    "    d[i]=frombits((i%97==0)?edge[(i/97)%8]:(uint32_t)(x>>32)); }\n"
-    "}\n"
-    "static struct result apply(struct world *w, const struct spec *s, int prod) {\n"
-    "  struct result r; r.of=777777u; r.ov=888888u;\n"
-    "  fillbits(r.a,1024,0xDEADBEEFu); fillbits(r.b,1024,0xCAFEBABEu);\n"
-    "  float src[1024], far[1024]; pattern_n(src,s->seed,11,1024); pattern_n(far,s->seed,77,1024);\n"
-    "  struct adsp_permit_tuple e=base_tup();\n"
-    "  if (s->expv) ((uint64_t*)&e)[(s->expv-1)%6] += 1;\n"
-    "  struct hookctx c={w,s->hook};\n"
-    "  adsp_os_media_hook_fn hook=s->hook>=0?hookfn:NULL;\n"
-    "  struct adsp_os_media_ring *ring=(s->nulls&1)?NULL:&w->ring;\n"
-    "  const struct adsp_permit_tuple *ep=(s->nulls&2)?NULL:&e;\n"
-    "  w->tr.proc_rc=(s->proc==2)?-5:0;\n"
-    "  if (s->kind==0) {\n"
-    "    const float *sp=(s->nulls&4)?NULL:src;\n"
-    "    r.rc=prod?adsp_os_media_ring_produce_ex(ring,ep,sp,s->frames,s->now,s->blk,hook,&c)\n"
-    "             :m_produce_ex(ring,ep,sp,s->frames,s->now,s->blk,hook,&c);\n"
-    "  } else if (s->kind==1) {\n"
-    "    float *o=(s->nulls&4)?NULL:r.a; uint32_t *of=(s->nulls&8)?NULL:&r.of, *ov=(s->nulls&16)?NULL:&r.ov;\n"
-    "    r.rc=prod?adsp_os_media_ring_consume(ring,ep,s->now,s->blk,o,of,ov)\n"
-    "             :m_consume(ring,ep,s->now,s->blk,o,of,ov);\n"
-    "  } else {\n"
-    "    adsp_os_media_process_fn fn=s->proc?kern:NULL; void *slab=s->proc==3?NULL:&w->tr;\n"
-    "    const float *fp=(s->nulls&4)?NULL:far; float *sp=(s->nulls&8)?NULL:r.a, *sn=(s->nulls&16)?NULL:r.b;\n"
-    "    uint32_t *of=(s->nulls&32)?NULL:&r.of;\n"
-    "    r.rc=prod?adsp_os_media_consume_and_process(ring,ep,s->now,s->blk,fp,s->cap,sp,sn,of,fn,slab,hook,&c)\n"
-    "             :m_process(ring,ep,s->now,s->blk,fp,s->cap,sp,sn,of,fn,slab,hook,&c);\n"
-    "  }\n"
-    "  return r;\n"
-    "}\n"
-    "static void compare(const struct result *a, const struct result *b) {\n"
-    "  if (a->rc!=b->rc) die(\"rc\",a->rc,b->rc);\n"
-    "  if (a->of!=b->of||a->ov!=b->ov) die(\"out meta\",(long)a->of,(long)b->of);\n"
-    "  if (memcmp(a->a,b->a,sizeof a->a)||memcmp(a->b,b->b,sizeof a->b)) die(\"output buffers\",g_cases,0);\n"
-    "  if (memcmp(&W[0].shm,&W[1].shm,sizeof W[0].shm)) die(\"permit\",g_cases,0);\n"
-    "  if (memcmp(&W[0].ring,&W[1].ring,264)||memcmp((char*)&W[0].ring+272,(char*)&W[1].ring+272,sizeof W[0].ring-272))\n"
-    "    die(\"ring state\",g_cases,0);\n"
-    "  if (W[0].tr.hooks!=W[1].tr.hooks||W[0].tr.procs!=W[1].tr.procs||W[0].tr.proc_n!=W[1].tr.proc_n||\n"
-    "      memcmp(W[0].tr.ins,W[1].tr.ins,sizeof W[0].tr.ins)) die(\"callback trace\",W[0].tr.procs,W[1].tr.procs);\n"
-    "}\n"
-    "static void run(struct spec s) { g_cases++; struct result a=apply(&W[0],&s,1), b=apply(&W[1],&s,0); compare(&a,&b); }\n"
-    "static struct spec S(int kind) { struct spec s={kind,-1,0,0,0,960,960,1000,20,3}; return s; }\n"
-    "static void poke(struct world *w, int id) {\n"
-    "  struct adsp_permit_tuple t=base_tup();\n"
-    "  if (id==1) adsp_os_media_permit_publish(&w->shm,&t,0,6,0,0);\n"
-    "  if ((id>=2 && id<=6) || id==9) { atomic_store(&w->ring.head,1); struct adsp_os_media_block *s=&w->ring.slots[0];\n"
-    "    s->rev_gen=(id==3)?4:5; s->capture_ms=900; s->frames=(id==6||id==9)?0:(id==5)?4294967295u:10;\n"
-    "    s->validity=(id==2)?2:(id==6)?0:1; pattern_n(s->pcm,9,5,960); }\n"
-    "  if (id==7) { atomic_store(&w->ring.head,0); atomic_store(&w->ring.tail,UINT64_MAX-1);\n"
-    "    atomic_store(&w->ring.dropped_blocks,41);\n"
-    "    for (int k=0;k<4;k++) { w->ring.slots[k].rev_gen=5; w->ring.slots[k].frames=3+(uint32_t)k;\n"
-    "      w->ring.slots[k].validity=1; pattern_n(w->ring.slots[k].pcm,(unsigned)k,5,960); } }\n"
-    "  if (id==8) w->ring.permit_shm=NULL;\n"
-    "}\n"
-    "static void reset(int poke_id) {\n"
-    "  for (int i=0;i<2;i++) { memset(&W[i],0xA5,sizeof W[i]); memset(&W[i].tr,0,sizeof W[i].tr);\n"
-    "    struct adsp_permit_tuple t=base_tup(); adsp_os_media_permit_init(&W[i].shm);\n"
-    "    adsp_os_media_permit_publish(&W[i].shm,&t,100000,5,1,1);\n"
-    "    if (adsp_os_media_ring_init(&W[i].ring,&W[i].shm)) die(\"ring init\",i,0);\n"
-    "    poke(&W[i],poke_id); }\n"
-    "}\n"
-    "static void explicit_cases(void) {\n"
-    "  struct spec s;\n"
-    "  reset(0); s=S(0); s.hook=1; run(s); run(S(1));\n"
-    "  reset(0); s=S(0); s.hook=2; run(s); run(S(1));\n"
-    "  reset(0); s=S(0); s.hook=0; run(s); s=S(2); s.proc=1; run(s);\n"
-    "  reset(2); run(S(1));\n"
-    "  reset(3); run(S(1));\n"
-    "  reset(4); s=S(2); s.proc=1; run(s);\n"
-    "  reset(5); s=S(2); s.cap=17; run(s);\n"
-    "  reset(6); s=S(2); s.proc=1; run(s);\n"
-    "  reset(9); run(S(1)); reset(9); s=S(2); s.proc=1; run(s);\n"
-    "  reset(7); run(S(1)); run(S(0)); run(S(1)); run(S(1));\n"
-    "  reset(8); run(S(0)); run(S(1)); run(S(2));\n"
-    "  reset(1); run(S(0)); s=S(2); s.proc=1; run(s);\n"
-    "  reset(0); run(S(0)); s=S(2); s.proc=1; s.cap=17; run(s);\n"
-    "  reset(0); run(S(0)); s=S(2); s.proc=2; run(s);\n"
-    "  reset(0); run(S(0)); s=S(2); s.proc=3; run(s); run(S(1));\n"
-    "  reset(0); run(S(0)); s=S(2); s.hook=0; run(s);\n"
-    "  reset(0); for (int i=0;i<6;i++) run(S(0)); for (int i=0;i<5;i++) run(S(1));\n"
-    "  for (int mask=1;mask<64;mask++) for (int k=0;k<3;k++) { reset(0); run(S(0)); s=S(k); s.nulls=mask; s.proc=1; run(s); }\n"
-    "  static const uint32_t fr[]={0,1,2,3,4,15,16,17,959,960,961,4294967295u};\n"
-    "  for (int i=0;i<12;i++) for (int j=0;j<12;j++) { reset(0); s=S(0); s.frames=fr[i]; run(s);\n"
-    "    s=S(2); s.cap=fr[j]; s.proc=(i+j)%3; run(s); }\n"
-    "  static const uint64_t nows[]={0,1000,99980,99981,100000,UINT64_MAX-10};\n"
-    "  static const uint64_t blks[]={0,1,20,100000,UINT64_MAX};\n"
-    "  for (int i=0;i<6;i++) for (int j=0;j<5;j++) { reset(0); s=S(0); s.now=nows[i]; s.blk=blks[j]; run(s);\n"
-    "    s=S(1); s.now=nows[i]; s.blk=blks[j]; run(s); }\n"
-    "}\n"
-    "static uint64_t rng=0x123456789abcdefULL;\n"
-    "static unsigned rnd(unsigned n) { rng=rng*6364136223846793005ULL+1442695040888963407ULL; return (unsigned)(rng>>33)%n; }\n"
-    "static void fuzz(void) {\n"
-    "  static const uint32_t fr[]={0,1,2,3,4,15,16,17,128,959,960,961,4294967295u};\n"
-    "  static const uint64_t nows[]={0,1000,2000,99980,99981,UINT64_MAX-10};\n"
-    "  static const uint64_t blks[]={0,1,20,40,100000};\n"
-    "  for (int seq=0;seq<500;seq++) {\n"
-    "    reset((int)rnd(9));\n"
-    "    if (seq%37==0) for (int i=0;i<2;i++) { struct adsp_permit_tuple t=base_tup();\n"
-    "      adsp_os_media_permit_publish(&W[i].shm,&t,100000,UINT64_MAX,1,1); W[i].ring.permit_shm=&W[i].shm; }\n"
-    "    for (int i=0;i<16;i++) { struct spec s=S((int)rnd(3));\n"
-    "      s.frames=fr[rnd(13)]; s.cap=fr[rnd(13)]; s.now=nows[rnd(6)]; s.blk=blks[rnd(5)];\n"
-    "      s.hook=rnd(4)==0?(int)rnd(6):-1; s.proc=(int)rnd(4);\n"
-    "      s.nulls=rnd(12)==0?(1<<(int)rnd(6)):0; s.expv=rnd(8)==0?1+(int)rnd(6):0;\n"
-    "      s.seed=(unsigned)(seq*31+i); run(s); }\n"
-    "  }\n"
-    "}\n"
-    "int main(void) { explicit_cases(); fuzz();\n"
-    "  printf(\"GATE_PARITY_OK cases=%ld\\n\",g_cases); return g_cases>=2000?0:1; }\n"))
+;; Check fixed-size records and the exact offsets and C types of fields used by the driver.
+(def- record-pins ((obj any) (name str) (bytes i64) (fields (list any))) -> bool
+  (abi/assert-struct-size obj name bytes)
+  (each (lambda (field)
+          (and (abi/assert-field-offset obj name (at field 0) (at field 1))
+               (abi/assert-field-type obj name (at field 0) (at field 2)))) fields)
+  t)
 
-;; Link the harness against one gate object and run it, returning the exit code and combined output.
-(def- run-harness ((cc str) (root str) (tmp str) (leaf-o str) (bin str)) -> (vec any) !exec
-  (let* ((_ (must "link harness"
-                  (c-cmd cc (list "-O2" "-I" (sh/path-join root "ext/audio_rt/native") (cat tmp "/harness.c")
-                                  (cat tmp "/gate.o") leaf-o (cat tmp "/gate_s_x64.o") (cat tmp "/state_x64.o") "-o" bin))))
-         (r (sh/exec-cmd (list bin) "")))
-    (vec (at r 0) (cat (at r 1) (at r 2)))))
+;; Six contiguous identity words are shared by the tuple, snapshot and atomic permit page.
+(def- identity-fields ((names (list str)) (off i64) (ty str)) -> (list (tuple str i64 str))
+  (if (null names) nil (cons (vec (car names) off ty) (identity-fields (cdr names) (+ off 8) ty))))
 
-;; Planted semantic faults, one for each authorization, cap, mute, and callback decision.
+;; Check public constants with the host preprocessor, independent of object format.
+(def- check-gate-macros ((cc str) (header str) (flags (list str))) -> bool !exec
+  (let ((d (abi/read-defines cc header "" flags)))
+    (each (lambda ((p (pair str str))) -> bool
+            (need (equal (map-get-or d (car p) "") (cdr p)) (cat "macro drift: " (car p))) t)
+          '(("ADSP_OS_MEDIA_RING_SLOTS" . "4u") ("ADSP_OS_MEDIA_RING_MASK" . "(ADSP_OS_MEDIA_RING_SLOTS - 1u)")
+            ("ADSP_OS_MEDIA_MAX_FRAMES" . "960u") ("ADSP_OS_MEDIA_SEQLOCK_RETRIES" . "64u")
+            ("ADSP_OS_MEDIA_OK" . "0") ("ADSP_OS_MEDIA_MUTED_PRE" . "1") ("ADSP_OS_MEDIA_MUTED_POST" . "2")
+            ("ADSP_OS_MEDIA_DROPPED_FULL" . "3") ("ADSP_OS_MEDIA_EMPTY" . "4") ("ADSP_OS_MEDIA_ERR_ARG" . "-1")))))
+
+;; Check the public declarations, including permit functions implemented in a separate leaf object.
+(def- check-gate-abi ((cc str) (header str) (probe str) (flags (list str))) -> i64 !exec
+  (let* ((o (abi/probe-declarations cc probe (append flags (list "-include" header))
+              '("adsp_os_media_permit_init" "adsp_os_media_permit_publish" "adsp_os_media_permit_read_snapshot"
+                "adsp_os_media_permit_read_valid" "adsp_os_media_ring_init" "adsp_os_media_ring_produce_ex"
+                "adsp_os_media_ring_consume" "adsp_os_media_consume_and_process")))
+         (keys '("boot_id" "sensor" "sess_id" "sess_epoch" "power_epoch" "display_epoch"))
+         (page (append (list "seq") keys (list "expires_ms" "revocation_gen" "valid" "rail_ok"))))
+    (record-pins o "adsp_permit_tuple" 48 (identity-fields keys 0 "unsigned long"))
+    (record-pins o "adsp_permit_shm" 88 (identity-fields page 0 "_Atomic unsigned long"))
+    (record-pins o "adsp_permit_snapshot" 88
+      (append (list (vec "tuple" 8 "struct adsp_permit_tuple") (vec "seq" 0 "unsigned long"))
+              (identity-fields '("expires_ms" "revocation_gen" "valid" "rail_ok") 56 "unsigned long")))
+    (record-pins o "adsp_os_media_block" 3864
+      (list (vec "rev_gen" 0 "unsigned long") (vec "capture_ms" 8 "unsigned long") (vec "frames" 16 "unsigned int")
+            (vec "validity" 20 "unsigned int") (vec "pcm" 24 "float[960]")))
+    (record-pins o "adsp_os_media_ring" 15744
+      (list (vec "head" 0 "_Atomic unsigned long") (vec "tail" 128 "_Atomic unsigned long")
+            (vec "dropped_blocks" 256 "_Atomic unsigned long") (vec "permit_shm" 264 "const struct adsp_permit_shm *")
+            (vec "slots" 272 "struct adsp_os_media_block[4]")))
+    (each (lambda ((p (pair str str))) -> bool
+            (let* ((ty (cdr p)) (pos (s/index-of ty "(")))
+              (abi/assert-variable-type o (cat "abi_probe_adsp_os_media_" (car p))
+                (cat (sub ty 0 pos) "(*)" (sub ty pos (len ty))))))
+      '(("permit_init" . "void (struct adsp_permit_shm *)")
+        ("permit_publish" . "void (struct adsp_permit_shm *, const struct adsp_permit_tuple *, unsigned long, unsigned long, unsigned long, unsigned long)")
+        ("permit_read_snapshot" . "int (const struct adsp_permit_shm *, struct adsp_permit_snapshot *)")
+        ("permit_read_valid" . "int (const struct adsp_permit_shm *, const struct adsp_permit_tuple *, unsigned long, unsigned long, struct adsp_permit_snapshot *)")
+        ("ring_init" . "int (struct adsp_os_media_ring *, const struct adsp_permit_shm *)")
+        ("ring_produce_ex" . "int (struct adsp_os_media_ring *, const struct adsp_permit_tuple *, const float *, unsigned int, unsigned long, unsigned long, void (*)(void *), void *)")
+        ("ring_consume" . "int (struct adsp_os_media_ring *, const struct adsp_permit_tuple *, unsigned long, unsigned long, float *, unsigned int *, unsigned int *)")
+        ("consume_and_process" . "int (struct adsp_os_media_ring *, const struct adsp_permit_tuple *, unsigned long, unsigned long, const float *, unsigned int, float *, float *, unsigned int *, int (*)(void *, const float *const *, float *const *, unsigned int), void *, void (*)(void *), void *)")))
+    0))
+
+;; Link the Alien driver against one gate object and run it.
+(def- run-harness ((cc str) (tmp str) (leaf-o str) (bin str)) -> (vec any) !exec
+  (must "link Alien driver" (list cc (cat tmp "/driver.o") (cat tmp "/gate.o") leaf-o
+                                (cat tmp "/gate_s_x64.o") (cat tmp "/state_x64.o") "-o" bin))
+  (let ((r (sh/exec-cmd (list bin) ""))) (vec (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Plant one fault for each original decision and a write beyond the caller's output extent.
 (def- mutants () -> (list (vec str))
   (list
     (vec "post-copy generation" "(!= (ptr-load-u64 snap (shr (offsetof adsp_permit_snapshot revocation_gen) 3)) gen0)" "(= 1 0)")
@@ -270,13 +107,14 @@
     (vec "frame cap" "(if (> n0 frames_cap) frames_cap n0)" "n0")
     (vec "validity fill" "1065353216" "0")
     (vec "slab check" "(and (!= has_process 0) (= has_slab 0))" "(= 1 0)")
-    (vec "kernel error scrub"
-         "(call-leaf fill-f32 out_speaker n 0)" "")
+    (vec "kernel error scrub" "(call-leaf fill-f32 out_speaker n 0)" "")
     (vec "muted empty kernel" "(and (!= has_process 0) (> n 0))" "(!= has_process 0)")
     (vec "fallback send" "(call-leaf adsp_s_omg_u32_op out_send cap_buf n 0)"
-         "(call-leaf adsp_s_omg_u32_op out_send far_end n 0)")))
+         "(call-leaf adsp_s_omg_u32_op out_send far_end n 0)")
+    (vec "speaker overrun" "(call-leaf fill-f32 out_speaker n 0)"
+         "(call-leaf fill-f32 out_speaker 1025 0)")))
 
-;; Compile each mutant with IR verification and require the parity harness to reject it.
+;; Require a parity assertion, not a compiler error, signal, or unsuccessful launch, to kill a mutant.
 (def- run-mutants ((cc str) (root str) (tmp str) (src str)) -> i64 (!io !fs !exec)
   (kill-count
     (lambda ((m (vec str))) -> bool
@@ -284,8 +122,9 @@
         (write-file mpath (plant! (cat "os_media_gate_leaf_s_test: mutant site drifted: " (at m 0)) src (at m 1) (at m 2)))
         (compile-leaf root "x86-64-linux" mpath (cat tmp "/mutant.o")
                       (list "--quoted-def" "media-gate" "--hidden" "--allow-fp-simd" "--allow-extern-leaf" (allow-list)))
-        (let ((r (run-harness cc root tmp (cat tmp "/mutant.o") (cat tmp "/mutant_bin"))))
-          (need (not (fx= (at r 0) 0)) (cat "mutant survived: " (at m 0) "\n" (at r 1)))
+        (let* ((r (run-harness cc tmp (cat tmp "/mutant.o") (cat tmp "/mutant_bin")))
+               (marker (if (equal (at m 0) "speaker overrun") "GATE_PARITY_FAIL guard after speaker/capture" "GATE_PARITY_FAIL")))
+          (need (and (not (fx= (at r 0) 0)) (s/contains (at r 1) marker)) (cat "mutant not caught by parity: " (at m 0) "\n" (at r 1)))
           (print (cat "  [OK] mutant killed: " (at m 0)))
           t))) (mutants)))
 
@@ -293,7 +132,7 @@
 (def- check-a64-link ((root str) (tmp str)) -> i64 (!io !exec)
   (if-some (cc (sh/which "aarch64-linux-gnu-gcc"))
     (let* ((_1 (must "compile AArch64 C wrapper"
-                     (c-cmd cc (list "-ffreestanding" "-O2" "-I" (sh/path-join root "ext/audio_rt/native") "-I" tmp
+                     (c-cmd cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffreestanding" "-O2" "-I" tmp
                                      "-c" (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c")
                                      "-o" (cat tmp "/gate_a64.o")))))
            (_2 (must "link AArch64 gate"
@@ -303,31 +142,45 @@
         (let* ((und (must "nm AArch64 gate" (list nm "-u" (cat tmp "/gate_all_a64.o"))))
                (_3 (need (equal (s/trim und) "") (cat "AArch64 gate has undefined symbols:\n" und))))
           (progn (print "  [OK] AArch64 wrapper and leaves link with no undefined symbols") 0))
-        (progn (print "[SKIP] os_media_gate_leaf_s_test AArch64 undefined symbols: aarch64-linux-gnu-nm not found") 0)))
-    (progn (print "[SKIP] os_media_gate_leaf_s_test AArch64 link: aarch64-linux-gnu-gcc not found") 0)))
+        (progn (print "[SKIP] os_media_gate_leaf_s_test AArch64 undefined symbols: aarch64-linux-gnu-nm not found") 1)))
+    (progn (print "[SKIP] os_media_gate_leaf_s_test AArch64 link: aarch64-linux-gnu-gcc not found") 1)))
 
-;; Verify both targets, then run parity and mutants on the Linux host.
+;; Compile the real wrapper with strict warnings, then relink each independently compiled mutant.
+(def- run-parity ((cc str) (root str) (tmp str) (leaf-o str) (flags (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (abi/compile-object cc (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c") (cat tmp "/gate.o") flags)
+  (need (not (null (compile-driver-object root (sh/path-join root "tests/audio_rt/studio/os_media_gate_parity_driver.aln") ""
+                                (cat tmp "/driver.o") (list "--lib-dir" (sh/path-join root "tests/audio_rt"))))) "compile Alien driver")
+  (let ((r (run-harness cc tmp leaf-o (cat tmp "/harness"))))
+    (need (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "GATE_PARITY_OK cases=8768")) (cat "parity failed:\n" (at r 1)))
+    (print (cat "  [OK] " (s/trim (at r 1))))
+    (run-mutants cc root tmp (read-file (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln")))))
+
+;; Always check the host header; ELF DWARF and the x86-64 Linux parity binary have separate prerequisites.
+(def- run-host ((cc str) (root str) (tmp str) (leaf-o str) (skips i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((host (host-alien-target))
+         (header (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.h"))
+         (flags (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-I" tmp)))
+    (must "compile public header" (append (list cc) flags (list "-fsyntax-only" "-x" "c" header)))
+    (need (check-gate-macros cc header flags) "preprocessor constants")
+    (print "  [OK] media gate preprocessor constants")
+    (let ((abi-skip (cond ((not (s/ends-with host "-linux")) (print "[SKIP] os_media_gate_leaf_s_test header ABI: non-ELF or unsupported host") 1)
+                         ((null (find-tool "readelf")) (print "[SKIP] os_media_gate_leaf_s_test header ABI: readelf not found") 1)
+                         (t (check-gate-abi cc header (cat tmp "/abi.o") flags)
+                            (print "  [OK] media gate DWARF signatures and layout") 0))))
+      (if (not (equal host "x86-64-linux"))
+        (print "[SKIP] os_media_gate_leaf_s_test parity and mutants: requires an x86-64 Linux host")
+        (let ((killed (run-parity cc root tmp leaf-o flags)))
+          (print (cat (if (fx= (+ skips abi-skip) 0) "[PASS]" "[PASS-WITH-SKIPS]")
+                      " os_media_gate_leaf_s_test (parity, " (str killed) " mutants killed, both targets verified)")))))
+    0))
+
+;; Verify both targets, then run the checks that the host supports.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "os-media-gate-leaf"
     (lambda ((tmp str)) -> i64
-      (let* ((root (repo-root))
-             (leaf-o (compile-target root tmp "x86-64-linux" "x64"))
-             (_a (compile-target root tmp "aarch64-linux" "a64"))
-             (cc (or (sh/which "cc") (sh/which "clang"))))
+      (let* ((root (repo-root)) (leaf-o (compile-target root tmp "x86-64-linux" "x64"))
+             (_a (compile-target root tmp "aarch64-linux" "a64")) (cc (or (sh/which "cc") (sh/which "clang"))))
         (print "  [OK] gate steps verify for x86-64-linux and aarch64-linux")
-        (check-a64-link root tmp)
-        (if (null cc)
-          (progn (print "[SKIP] os_media_gate_leaf_s_test parity and mutants: cc not found") 0)
-          (let* ((_h (write-file (cat tmp "/harness.c") (harness-c)))
-                 (_g (must "compile C wrapper"
-                           (c-cmd cc (list "-O2" "-I" (sh/path-join root "ext/audio_rt/native") "-I" tmp
-                                           "-c" (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c")
-                                           "-o" (cat tmp "/gate.o")))))
-                 (r (run-harness cc root tmp leaf-o (cat tmp "/harness")))
-                 (_p (need (and (fx= (at r 0) 0) (s/contains (at r 1) "GATE_PARITY_OK"))
-                           (cat "parity failed:\n" (at r 1))))
-                 (src (read-file (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln")))
-                 (killed (run-mutants cc root tmp src)))
-            (print (cat "  [OK] " (s/trim (at r 1))))
-            (print (cat "[PASS] os_media_gate_leaf_s_test (parity, " (str killed) " mutants killed, both targets verified)"))
-            0))))))
+        (let ((skips (check-a64-link root tmp)))
+          (if (null cc) (progn (print "[SKIP] os_media_gate_leaf_s_test host checks: cc not found") 0)
+            (run-host cc root tmp leaf-o skips)))))))

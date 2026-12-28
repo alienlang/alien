@@ -4,7 +4,8 @@
 (module bridges.c_header_layout
   (export compile-object read-layouts compiler record-layout struct-size struct-alignment struct-fields
           field-offset field-path field-type field-byte-offset field-bit-range read-defines macro-value define-int
-          assert-struct-size assert-field-offset assert-field-type assert-bitfield assert-define-int)
+          assert-struct-size assert-field-offset assert-field-type assert-bitfield assert-define-int
+          assert-enumerator assert-variable-type probe-declarations)
 
   (import sh :as chl-sh)
   (import str :as chl-str)
@@ -431,8 +432,8 @@
 
   ;; Read the caller's ELF object in place. Compile the translation unit with -g to retain its types.
   (def read-layouts ((obj str)) -> chl-object !exec
-    (let* ((r (chl-sh/exec-env (list (cons "LC_ALL" "C") (cons "LANGUAGE" "C") (cons "DEBUGINFOD_URLS" ""))
-                              (list "readelf" "-W" "--file-header" "--debug-dump=info" (chl-input obj)) ""))
+    (let* ((r (chl-sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" "LANGUAGE=C" "DEBUGINFOD_URLS="
+                                  "readelf" "-W" "--file-header" "--debug-dump=info" (chl-input obj)) ""))
            (lines (if (fx= (at r 0) 0) (chl-str/split-lines (at r 1))
                     (error (cat "readelf failed for " obj "\n" (at r 2)))))
            (little-endian (chl-little-endian lines))
@@ -507,6 +508,50 @@
           (chl-assert-equal (cat "offset of " label) (field-byte-offset field) offset)
           (chl-assert-equal (cat "bit range of " label) actual bits)
           (chl-assert-equal (cat "type of " label) (field-type field) type)))))
+
+  ;; Find the named top-level symbol, ignoring parameter and local-variable names.
+  (def- chl-symbol ((ids (list str)) (dies (map str chl-die)) (tag str) (name str)) -> chl-die
+    (if (null ids) (error (cat "missing DWARF symbol " name))
+      (let ((die (chl-die-at dies (car ids))))
+        (if (and (equal (chl-die-tag die) tag) (equal (chl-attr die "DW_AT_name") name)) die
+          (chl-symbol (cdr ids) dies tag name)))))
+
+  ;; ELF ABI probes use a single C translation unit.
+  (def- chl-object-symbol ((obj chl-object) (tag str) (name str)) -> chl-die
+    (let* ((dies (chl-object-dies obj)) (unit (chl-find-unit (map-keys dies) dies)))
+      (chl-symbol (chl-die-children unit) dies tag name)))
+
+  ;; The first compile unit owns the public declarations of the inspected object.
+  (def- chl-find-unit ((ids (list str)) (dies (map str chl-die))) -> chl-die
+    (if (null ids) (error "no DWARF compile unit")
+      (let ((die (chl-die-at dies (car ids))))
+        (if (equal (chl-die-tag die) "DW_TAG_compile_unit") die (chl-find-unit (cdr ids) dies)))))
+
+  ;; Pin a public enum member even when it is not emitted as a preprocessor macro.
+  (def assert-enumerator ((obj chl-object) (name str) (member str) (expected i64)) -> bool
+    (let* ((die (chl-object-symbol obj "DW_TAG_enumeration_type" name))
+           (entry (chl-symbol (chl-die-children die) (chl-object-dies obj) "DW_TAG_enumerator" member)))
+      (chl-assert-equal (cat "value of " member) (chl-attr entry "DW_AT_const_value") (str expected))))
+
+  ;; Compare a declaration probe such as a pointer to a header's declared function.
+  (def assert-variable-type ((obj chl-object) (name str) (expected str)) -> bool
+    (let ((die (chl-object-symbol obj "DW_TAG_variable" name)))
+      (chl-assert-equal (cat "type of " name) (chl-type (chl-object-dies obj) (chl-type-id die) "" 0 64) expected)))
+
+  ;; Retain declarations which the optimized wrapper may not itself reference. This deliberately
+  ;; emits data declarations only, never C assertions, executable code or ABI expectations.
+  (def probe-declarations ((cc str) (obj str) (flags (list str)) (functions (list str))) -> chl-object !exec
+    (let* ((src (string-join (chl-probe-rows functions) "\n"))
+           (r (chl-sh/exec-cmd (cons cc (append flags (list "-g" "-fno-eliminate-unused-debug-types"
+                                                            "-x" "c" "-c" "-" "-o" obj))) (cat src "\n"))))
+      (if (fx= (at r 0) 0) (read-layouts obj)
+        (error (cat "C declaration probe failed:\n" (at r 2))))))
+
+  ;; GNU typeof preserves the actual return, parameter and pointee types of each public declaration.
+  (def- chl-probe-rows ((functions (list str))) -> (list str)
+    (if (null functions) nil
+      (let ((name (car functions)))
+        (cons (cat "__typeof__(&" name ") abi_probe_" name ";") (chl-probe-rows (cdr functions))))))
 
   ;; Assert the integer value of an active object-like macro.
   (def assert-define-int ((defines (map str str)) (name str) (expected int)) -> bool

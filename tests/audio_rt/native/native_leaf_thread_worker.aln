@@ -1,0 +1,22 @@
+;;; Library callback for foreign pthreads. Keep the worker out of the hosted GC runtime.
+(import native.native_leaf_layout :only (offset size-of))
+
+(extern-c record-frames "adsp_shim_stats_record_frames" ((stats c-ptr) (frames u32)) -> void)
+(extern-c count-process "adsp_s_swap_telemetry_inc" ((rack c-ptr) (bytes i64) (off i64)) -> i64)
+
+;; Contend on the actual stats CAS and rack xadd, taking 50,000 samples per thread.
+(def- sample-loop ((stats int) (rack int) (base i64) (i i64)) -> i64 !ffi
+  (if (= i 50000) 0
+    (progn
+      (record-frames stats (+ base (fxand i 255)))
+      (count-process rack (size-of adsp-swap-rack) (offset adsp-swap-rack process-calls))
+      (sample-loop stats rack base (+ i 1)))))
+
+;; Read the pointer and frame-base words owned by the driver until pthread_join completes.
+(def- worker ((arg int)) -> int !ffi
+  (sample-loop (ffi-read-ptr arg 0) (ffi-read-ptr arg 8) (ffi-read-u32 arg 16) 0)
+  0)
+
+;; The hosted executable takes this code address, never a managed closure.
+(def- worker-address () -> int !ffi (ffi-callback worker ((arg c-ptr)) -> c-ptr))
+(export-c "native_leaf_worker_address" worker-address () -> c-ptr)
