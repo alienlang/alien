@@ -1,0 +1,73 @@
+;;; tests/stdlib/media/raster_hostile/regressions_mods/geometry.aln -- Finite raster math, stroke overflow, and SVG path, color, and length parsing.
+
+(module raster_hostile.regressions_mods.geometry
+  (export test-math-stroke-svg-regressions)
+  (import result :as res)
+  (import raster_math :as rm)
+  (import raster_path :as rp)
+  (import raster_stroke :as rst)
+  (import svg_parse :as sp)
+  (import raster_hostile.fixtures :only (no-raise!))
+
+  ;; Regression checks for raster_math bounds/hypot, raster_stroke overflow edges, and svg_parse relative overflow.
+  (def test-math-stroke-svg-regressions () -> bool (!io !try)
+    (and
+      (no-raise! "parse-f64-scan clamps end and rejects negative pos"
+        (lambda () -> bool
+          (bind (ok1 _v _p) (rm/parse-f64-scan "1.0" -1 3)
+            (bind (ok2 v2 nx2) (rm/parse-f64-scan "1.5" 0 99)
+              (and (not ok1) ok2 (f64= v2 1.5) (fx= nx2 3))))))
+      (no-raise! "f64-hypot preserves IEEE-754 +Inf, NaN, and +0.0"
+        (lambda () -> bool
+          (let* ((inf (f64/ 1.0 0.0))
+                 (ninf (f64- 0.0 inf))
+                 (nan (f64/ 0.0 0.0))
+                 (nz (f64* -1.0 0.0))
+                 (h1 (rm/f64-hypot inf 0.0))
+                 (h2 (rm/f64-hypot 0.0 ninf))
+                 (h3 (rm/f64-hypot inf nan))
+                 (h4 (rm/f64-hypot nan ninf))
+                 (h5 (rm/f64-hypot nan 1.0))
+                 (h6 (rm/f64-hypot nz nz)))
+            (and (f64= h1 inf) (f64= h2 inf) (f64= h3 inf) (f64= h4 inf)
+                 (not (f64= h5 h5)) (f64= h6 0.0) (f64> (f64/ 1.0 h6) 0.0)))))
+      (no-raise! "stroke-path-edges rejects coordinate overflow instead of emitting Inf edges"
+        (lambda () -> bool
+          (let* ((p (rp/path-line-to (rp/path-move-to (rp/path-empty) 0.0 1.5e308) 10.0 1.5e308))
+                 (st (rst/stroke-style 1.5e308 'butt 'miter 4.0 nil 0.0)))
+            (match (rst/stroke-path-edges p st (rp/raster-default-limits))
+              ((res/Err e) (equal e "raster: stroke coordinate overflow"))
+              ((res/Ok _) nil)))))
+      (no-raise! "svg-parse-path-d rejects relative and smooth-reflection coordinate overflow"
+        (lambda () -> bool
+          (and (res/err-p (sp/svg-parse-path-d "M 1e308 0 m 1e308 0" 100))
+               (res/err-p (sp/svg-parse-path-d "M 1e308 0 l 1e308 0" 100))
+               (res/err-p (sp/svg-parse-path-d "M 1e308 0 h 1e308" 100))
+               (res/err-p (sp/svg-parse-path-d "M 0 1e308 v 1e308" 100))
+               (res/err-p (sp/svg-parse-path-d "M 1e308 0 c 1e308 0 0 0 0 0" 100))
+               (res/err-p (sp/svg-parse-path-d "M 0 0 C 0 0 -1.5e308 0 1.5e308 0 S 0 0 0 0" 100))
+               (res/err-p (sp/svg-parse-path-d "M 1e308 0 s 1 1 1e308 0" 100))
+               (res/err-p (sp/svg-parse-path-d "M 1e308 0 q 1e308 0 0 0" 100))
+               (res/err-p (sp/svg-parse-path-d "M 0 0 Q -1e308 0 1e308 0 T 0 0" 100))
+               (res/err-p (sp/svg-parse-path-d "M 1e308 1e308 a 1 1 0 0 1 1e308 1e308" 100)))))
+      (no-raise! "svg-parse-color and svg-parse-length reject trailing garbage and unknown units"
+        (lambda () -> bool
+          (and (null (sp/svg-parse-color "rgb(255,0,0) junk"))
+               (null (sp/svg-parse-color "rgb(255,0,0,)"))
+               (null (sp/svg-parse-color "rgb(255,0,0,0.5 junk)"))
+               (null (sp/svg-parse-color "rgb(255,0,0,1,2)"))
+               (null (sp/svg-parse-color "rgb(255,0,0) )"))
+               (not (null (sp/svg-parse-color "rgb(255, 0, 0)")))
+               (not (null (sp/svg-parse-color "rgba(16,185,129,0.75)")))
+               (not (null (sp/svg-parse-color "rgb(255,0,0,0.5 )")))
+               (not (null (sp/svg-parse-color "rgb(255 0 0 / 50%)")))
+               (f64= (sp/svg-parse-length "10px junk" 100.0 -1.0) -1.0)
+               (f64= (sp/svg-parse-length "10unknown" 100.0 -1.0) -1.0)
+               (f64= (sp/svg-parse-length "10 px" 100.0 -1.0) -1.0)
+               (f64= (sp/svg-parse-length "10% extra" 100.0 -1.0) -1.0)
+               (f64= (sp/svg-parse-length "10zz" 100.0 -1.0) -1.0)
+               (f64= (sp/svg-parse-length "10px" 100.0 -1.0) 10.0)
+               (f64= (sp/svg-parse-length "50%" 200.0 -1.0) 100.0)
+               (f64= (sp/svg-parse-length "1in" 100.0 -1.0) 96.0)
+               (f64= (sp/svg-parse-length "2ex" 100.0 -1.0) 16.0))))))
+)

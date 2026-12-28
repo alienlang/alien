@@ -1,0 +1,50 @@
+;;; tests/stdlib/media/image_mods/conversions_pnm_tensor.aln -- HWC and CHW tensor normalization, invalid inputs, and subnormal scales.
+
+(module image_mods.conversions_pnm_tensor
+  (export test-normalize test-subnormal-std)
+  (import result :as res)
+  (import image :as img)
+  (import image_mods.fixtures :only (ok-img is-f32-err? near-f64?))
+
+  ;; Tests HWC and CHW f32 tensor normalization (8-bit and 16-bit) and error validation.
+  (def test-normalize () -> bool
+    (let* ((bv (u8-vec-from-list (list 0 255 128 255 0 64)))
+           (im (ok-img (img/image-make 2 1 3 8 bv) "norm-im"))
+           (mean (list 0.5 0.25 0.0))
+           (std (list 0.5 0.5 1.0))
+           (hwc (match (img/image-to-f32-hwc im mean std) ((res/Ok v) v) ((res/Err e) (error e))))
+           (chw (match (img/image-to-f32-chw im mean std) ((res/Ok v) v) ((res/Err e) (error e))))
+           (im16 (ok-img (img/image-to-16bit im) "norm-im16"))
+           (chw16 (match (img/image-to-f32-chw im16 mean std) ((res/Ok v) v) ((res/Err e) (error e))))
+           (bad-len (is-f32-err? (img/image-to-f32-hwc im (list 0.5) std)))
+           (bad-zero (is-f32-err? (img/image-to-f32-hwc im mean (list 0.5 0.0 1.0))))
+           (bad-lay (is-f32-err? (img/image-to-f32 im 'nchw mean std))))
+      (and (fx= (f32-vec-len hwc) 6)
+           (fx= (f32-vec-len chw) 6)
+           (near-f64? (f32-vec-ref hwc 0) -1.0 0.0001)
+           (near-f64? (f32-vec-ref hwc 1) 1.5 0.0001)
+           (near-f64? (f32-vec-ref hwc 3) 1.0 0.0001)
+           (near-f64? (f32-vec-ref chw 0) -1.0 0.0001)
+           (near-f64? (f32-vec-ref chw 1) 1.0 0.0001)
+           (near-f64? (f32-vec-ref chw 2) 1.5 0.0001)
+           (near-f64? (f32-vec-ref chw 3) -0.5 0.0001)
+           (near-f64? (f32-vec-ref chw16 1) 1.0 0.0001)
+           bad-len bad-zero bad-lay)))
+
+  ;; Verifies 8-bit and 16-bit image-to-f32 parity on finite subnormal std (exact zero numerator stays 0.0, not NaN).
+  (def test-subnormal-std () -> bool
+    (match (img/image-make 1 1 1 8 (u8-vec-make 1 0))
+      ((res/Err _) nil)
+      ((res/Ok im8)
+       (match (img/image-make 1 1 1 16 (u8-vec-make 2 0))
+         ((res/Err _) nil)
+         ((res/Ok im16)
+          (let ((r8 (img/image-to-f32 im8 'hwc (list 0.0) (list 1.0e-320)))
+                (r16 (img/image-to-f32 im16 'hwc (list 0.0) (list 1.0e-320))))
+            (and (match r8
+                   ((res/Ok v) (let ((x (f32-vec-ref v 0))) (and (f64= x x) (f64= x 0.0))))
+                   ((res/Err _) nil))
+                 (match r16
+                   ((res/Ok v) (let ((x (f32-vec-ref v 0))) (and (f64= x x) (f64= x 0.0))))
+                   ((res/Err _) nil)))))))))
+)

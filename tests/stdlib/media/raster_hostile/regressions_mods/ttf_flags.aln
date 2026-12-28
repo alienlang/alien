@@ -1,0 +1,29 @@
+;;; tests/stdlib/media/raster_hostile/regressions_mods/ttf_flags.aln -- TrueType glyph flag length checks before allocating point buffers.
+
+(module raster_hostile.regressions_mods.ttf_flags
+  (export test-ttf-flag-prealloc-bomb)
+  (import result :as res)
+  (import ttf :as ttf)
+  (import media_stdlib_helpers :only (push-be16 push-be16s push-be32))
+  (import raster_hostile.fixtures :only (build-sfnt valid-head valid-hhea valid-cmap no-raise!))
+
+  ;; Regression: a 16-byte simple glyph claiming 65,535 points over 2 flag bytes must reject before allocating
+  ;; the 64 KiB/256 KiB flags u8-vec (each 2 flag bytes can repeat at most 256 points per OpenType glyf spec).
+  (def test-ttf-flag-prealloc-bomb () -> bool (!io !try)
+    (let* ((bad-g (cat (strbuf-to-str (push-be16s (strbuf-new 16) (list 1 0 0 0 0 65534 0)))
+                       (bytes-byte 1) (bytes-byte 1)))
+           (loca (strbuf-to-str (push-be16s (strbuf-new 8) (list 0 0 8))))
+           (maxp (strbuf-to-str (push-be16 (push-be32 (strbuf-new 8) 65536) 2)))
+           (hmtx (strbuf-to-str (push-be16s (strbuf-new 8) (list 500 0 500 0))))
+           (f-bomb (build-sfnt (list (cons "cmap" (valid-cmap)) (cons "glyf" bad-g) (cons "head" (valid-head 0))
+                                     (cons "hhea" (valid-hhea 2)) (cons "hmtx" hmtx) (cons "loca" loca) (cons "maxp" maxp)))))
+      (no-raise! "ttf 16B glyph claiming 65535 pts rejects before flag alloc"
+        (lambda () -> bool
+          (match (ttf/ttf-parse f-bomb)
+            ((res/Err _) nil)
+            ((res/Ok f)
+             (match (ttf/ttf-glyph-path f 1 0.0 0.0 16.0)
+               ((res/Err m) (equal m "ttf: truncated simple glyph flags"))
+               ((res/Ok _) nil))))))))
+
+)

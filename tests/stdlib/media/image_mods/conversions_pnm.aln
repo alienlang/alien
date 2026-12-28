@@ -2,167 +2,25 @@
 
 (module image_mods.conversions_pnm
   (export test-conversions test-rgbx-conversions test-normalize test-pnm test-pnm-reader test-subnormal-std)
-  (import result :as res)
-  (import image :as img)
-  (import image_pnm :as pnm)
-  (import image_mods.fixtures :only (ok-img is-err? is-f32-err? is-str-err? near-f64? make-rgb))
+  (import image_mods.conversions_pnm_colors :as colors)
+  (import image_mods.conversions_pnm_tensor :as tensor)
+  (import image_mods.conversions_pnm_netpbm :as pnm)
 
-  ;; Tests 8<->16 depth conversions and Gray/RGB/RGBA/CMYK colorspace conversions.
-  (def test-conversions () -> bool
-    (let* ((im (make-rgb 5 4))
-           (im16 (ok-img (img/image-to-16bit im) "to16"))
-           (im8 (ok-img (img/image-to-8bit im16) "to8"))
-           (gr (ok-img (img/image-to-gray im) "gray"))
-           (rgba (ok-img (img/image-to-rgba im) "rgba"))
-           (rgb2 (ok-img (img/image-to-rgb rgba) "rgb2"))
-           (gr-rgb (ok-img (img/image-to-rgb gr) "gr-rgb"))
-           (cmyk-b (u8-vec-from-list (list 50 100 150 40 0 0 0 0)))
-           (cmyk (ok-img (img/image-make-cs 2 1 4 8 'cmyk cmyk-b) "cmyk"))
-           (cmyk-rgb (ok-img (img/image-to-rgb cmyk) "cmyk-rgb"))
-           (ga-b (u8-vec-from-list (list 80 123)))
-           (ga (ok-img (img/image-make 1 1 2 8 ga-b) "ga"))
-           (ga-rgba (ok-img (img/image-to-rgba ga) "ga-rgba")))
-      (and (img/image-equal? im im8)
-           (fx= (img/image-depth im16) 16)
-           (fx= (img/image-sample-at im16 2 1 0) (fx* (img/image-sample-at im 2 1 0) 257))
-           (img/image-equal? im rgb2)
-           (fx= (img/image-sample-at rgba 0 0 3) 255)
-           (fx= (img/image-sample-at gr-rgb 2 1 0) (img/image-sample-at gr 2 1 0))
-           (fx= (img/image-sample-at gr-rgb 2 1 2) (img/image-sample-at gr 2 1 0))
-           (fx= (img/image-sample-at cmyk-rgb 0 0 0) 173)
-           (fx= (img/image-sample-at cmyk-rgb 0 0 1) 131)
-           (fx= (img/image-sample-at cmyk-rgb 0 0 2) 89)
-           (fx= (img/image-sample-at cmyk-rgb 1 0 0) 255)
-           (fx= (img/image-sample-at ga-rgba 0 0 0) 80)
-           (fx= (img/image-sample-at ga-rgba 0 0 3) 123))))
+  ;; Checks sample depth and colorspace conversions.
+  (def test-conversions () -> bool (colors/test-conversions))
 
-  ;; True when a w x 1 image of raw bytes src converts to exactly rgb in RGB and to rgba in RGBA.
-  (def- converts-to? ((w i64) (ch i64) (depth i64) (cs sym) (src (list i64)) (rgb (list i64)) (rgba (list i64))) -> bool
-    (let ((im (ok-img (img/image-make-cs w 1 ch depth cs (u8-vec-from-list src)) "conv-src")))
-      (and (equal (img/image-bytes (ok-img (img/image-to-rgb im) "conv-rgb")) (u8-vec-from-list rgb))
-           (equal (img/image-bytes (ok-img (img/image-to-rgba im) "conv-rgba")) (u8-vec-from-list rgba)))))
+  ;; Checks the exact bytes of RGB and RGBA conversions.
+  (def test-rgbx-conversions () -> bool (colors/test-rgbx-conversions))
 
-  ;; Tests every byte of the RGB and RGBA conversions, which share one row loop, for each colorspace and depth.
-  (def test-rgbx-conversions () -> bool
-    (and (converts-to? 2 1 8 'gray (list 7 200) (list 7 7 7 200 200 200) (list 7 7 7 255 200 200 200 255))
-         (converts-to? 2 2 8 'gray-alpha (list 7 9 200 3) (list 7 7 7 200 200 200) (list 7 7 7 9 200 200 200 3))
-         (converts-to? 2 3 8 'rgb (list 1 2 3 4 5 6) (list 1 2 3 4 5 6) (list 1 2 3 255 4 5 6 255))
-         (converts-to? 2 4 8 'rgba (list 1 2 3 4 5 6 7 8) (list 1 2 3 5 6 7) (list 1 2 3 4 5 6 7 8))
-         (converts-to? 2 4 8 'cmyk (list 50 100 150 40 0 255 0 0) (list 173 131 89 255 0 255) (list 173 131 89 255 255 0 255 255))
-         (converts-to? 1 1 16 'gray (list 7 8) (list 7 8 7 8 7 8) (list 7 8 7 8 7 8 255 255))
-         (converts-to? 1 2 16 'gray-alpha (list 7 8 9 10) (list 7 8 7 8 7 8) (list 7 8 7 8 7 8 9 10))
-         (converts-to? 2 3 16 'rgb (list 1 2 3 4 5 6 7 8 9 10 11 12) (list 1 2 3 4 5 6 7 8 9 10 11 12)
-                       (list 1 2 3 4 5 6 255 255 7 8 9 10 11 12 255 255))
-         (converts-to? 2 4 16 'rgba (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16) (list 1 2 3 4 5 6 9 10 11 12 13 14)
-                       (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))
-         (converts-to? 1 4 16 'cmyk (list 50 50 100 100 150 150 40 40) (list 173 133 131 50 88 224) (list 173 133 131 50 88 224 255 255))))
+  ;; Checks HWC and CHW tensor normalization and input validation.
+  (def test-normalize () -> bool (tensor/test-normalize))
 
-  ;; Tests HWC and CHW f32 tensor normalization (8-bit and 16-bit) and error validation.
-  (def test-normalize () -> bool
-    (let* ((bv (u8-vec-from-list (list 0 255 128 255 0 64)))
-           (im (ok-img (img/image-make 2 1 3 8 bv) "norm-im"))
-           (mean (list 0.5 0.25 0.0))
-           (std (list 0.5 0.5 1.0))
-           (hwc (match (img/image-to-f32-hwc im mean std) ((res/Ok v) v) ((res/Err e) (error e))))
-           (chw (match (img/image-to-f32-chw im mean std) ((res/Ok v) v) ((res/Err e) (error e))))
-           (im16 (ok-img (img/image-to-16bit im) "norm-im16"))
-           (chw16 (match (img/image-to-f32-chw im16 mean std) ((res/Ok v) v) ((res/Err e) (error e))))
-           (bad-len (is-f32-err? (img/image-to-f32-hwc im (list 0.5) std)))
-           (bad-zero (is-f32-err? (img/image-to-f32-hwc im mean (list 0.5 0.0 1.0))))
-           (bad-lay (is-f32-err? (img/image-to-f32 im 'nchw mean std))))
-      (and (fx= (f32-vec-len hwc) 6)
-           (fx= (f32-vec-len chw) 6)
-           (near-f64? (f32-vec-ref hwc 0) -1.0 0.0001)
-           (near-f64? (f32-vec-ref hwc 1) 1.5 0.0001)
-           (near-f64? (f32-vec-ref hwc 3) 1.0 0.0001)
-           (near-f64? (f32-vec-ref chw 0) -1.0 0.0001)
-           (near-f64? (f32-vec-ref chw 1) 1.0 0.0001)
-           (near-f64? (f32-vec-ref chw 2) 1.5 0.0001)
-           (near-f64? (f32-vec-ref chw 3) -0.5 0.0001)
-           (near-f64? (f32-vec-ref chw16 1) 1.0 0.0001)
-           bad-len bad-zero bad-lay)))
+  ;; Checks raw Netpbm width and sample parsing boundaries.
+  (def test-pnm-reader () -> bool (pnm/test-pnm-reader))
 
-  ;; Checks each raw PNM decoder result and reports the input and exact mismatch.
-  (def- check-pnm-reader ((rows (list (tuple str i64 str)))) -> bool
-    (match rows
-      (nil t)
-      ((cons row rest)
-       (let* ((input (at row 0))
-              (expected (at row 2))
-              (actual (match (pnm/pnm-parse-raw input (at row 1) 16 16 16)
-                        ((res/Err e) e)
-                        ((res/Ok im)
-                         (cat (str (at im 0)) "x" (str (at im 1)) " sample[0]="
-                              (str (u8-vec-ref (at im 5) 0)))))))
-         (if (equal actual expected)
-           (check-pnm-reader rest)
-           (error (cat "FAIL: test-pnm-reader " (str input) " expected " expected ", got " actual)))))))
+  ;; Checks Netpbm round trips and malformed input rejection.
+  (def test-pnm () -> bool (pnm/test-pnm))
 
-  ;; Covers exact digit and accumulator boundaries through the raw decoder.
-  (def test-pnm-reader () -> bool
-    (check-pnm-reader
-      (list (vec "P2\n9 1\n255\n19 2 3 4 5 6 7 8 0\n" 16 "9x1 sample[0]=19")
-            (vec "P2\n1 1\n255\n:\n" 16 "pnm: invalid or truncated ASCII sample")
-            (vec "P2\n1 1\n255\n  \n" 16 "pnm: invalid or truncated ASCII sample")
-            ;; Limits on either side pin the accepted width without allocating a large raster.
-            (vec "P2\n1000000009 1\n255\n" 1000000008 "pnm: dimensions exceed limit")
-            (vec "P2\n1000000009 1\n255\n" 1000000009 "pnm: pixel count exceeds limit")
-            (vec "P2\n1000000010 1\n255\n" 1000000010 "pnm: invalid dimensions"))))
-
-  ;; Tests PPM/PGM P2/P3/P5/P6 decoding, comments, maxval scaling, encoding round-trip, and malformed rejections.
-  (def test-pnm () -> bool
-    (let* ((rgb (make-rgb 5 3))
-           (gr (ok-img (img/image-to-gray rgb) "pnm-gr"))
-           (p6 (match (img/pnm-encode rgb) ((res/Ok s) s) ((res/Err e) (error e))))
-           (p5 (match (img/pnm-encode gr) ((res/Ok s) s) ((res/Err e) (error e))))
-           (rgb-rt (ok-img (img/pnm-decode p6) "p6-rt"))
-           (gr-rt (ok-img (img/pnm-decode p5) "p5-rt"))
-           (gr16 (ok-img (img/image-to-16bit gr) "gr16"))
-           (p5-16 (match (img/pnm-encode gr16) ((res/Ok s) s) ((res/Err e) (error e))))
-           (gr16-rt (ok-img (img/pnm-decode p5-16) "p5-16-rt"))
-           (p2-txt "P2\n# comment line\n2 2\n15\n0 5 10 15\n")
-           (p2-im (ok-img (img/pnm-decode p2-txt) "p2"))
-           (p3-txt "P3 # inline\n1 2\n255\n10 20 30 200 210 220\n")
-           (p3-im (ok-img (img/pnm-decode p3-txt) "p3"))
-           (bad-enc (is-str-err? (img/pnm-encode (ok-img (img/image-to-rgba rgb) "rgba"))))
-           (bad-mag (is-err? (img/pnm-decode "P7\n1 1\n255\n\0")))
-           (bad-tr (is-err? (img/pnm-decode "P6\n2 2\n255\nabc")))
-           (bad-mv (is-err? (img/pnm-decode "P2\n1 1\n10\n11\n")))
-           (bad-lim (is-err? (img/pnm-decode-opts "P5\n100 100\n255\n" (img/image-limits 10 10 100 100))))
-           ;; L5 regression: 25-byte hostile ASCII P2/P3 claiming 16384x16384 must fail before allocating 262 MB
-           (bad-p2-trunc (is-err? (img/pnm-decode "P2\n16384 16384\n255\n0\n")))
-           (bad-p3-trunc (is-err? (img/pnm-decode "P3\n8192 8192\n255\n0 0 0\n")))
-           ;; Direct image_pnm raw encoder/parser boundary regressions (short buffer, 61-bit dim wrap, invalid limits).
-           (bad-raw-short (is-str-err? (pnm/pnm-encode-raw 10 10 3 8 'rgb (u8-vec-make 1 0) (vec) 0)))
-           (bad-raw-neg (is-str-err? (pnm/pnm-encode-raw -1 10 3 8 'rgb (u8-vec-make 0 0) (vec) 0)))
-           (bad-raw-wrap (is-str-err? (pnm/pnm-encode-raw 1000000000 1000000000 3 16 'rgb (u8-vec-make 1 0) (vec) 0)))
-           (bad-raw-chk (is-str-err? (pnm/pnm-encode-raw 2 2 3 8 'rgb (u8-vec-make 0 0) (vec (u8-vec-make 4 0)) 1)))
-           (bad-parse-lim (match (pnm/pnm-parse-raw "P6\n1 1\n255\nabc" 0 1 1 10) ((res/Err _) t) (_ nil))))
-      (and (img/image-equal? rgb rgb-rt)
-           (img/image-equal? gr gr-rt)
-           (img/image-equal? gr16 gr16-rt)
-           (fx= (img/image-sample-at p2-im 0 0 0) 0)
-           (fx= (img/image-sample-at p2-im 1 0 0) 85)
-           (fx= (img/image-sample-at p2-im 0 1 0) 170)
-           (fx= (img/image-sample-at p2-im 1 1 0) 255)
-           (fx= (img/image-sample-at p3-im 0 1 2) 220)
-           bad-enc bad-mag bad-tr bad-mv bad-lim bad-p2-trunc bad-p3-trunc
-           bad-raw-short bad-raw-neg bad-raw-wrap bad-raw-chk bad-parse-lim)))
-
-  ;; Verifies 8-bit and 16-bit image-to-f32 parity on finite subnormal std (exact zero numerator stays 0.0, not NaN).
-  (def test-subnormal-std () -> bool
-    (match (img/image-make 1 1 1 8 (u8-vec-make 1 0))
-      ((res/Err _) nil)
-      ((res/Ok im8)
-       (match (img/image-make 1 1 1 16 (u8-vec-make 2 0))
-         ((res/Err _) nil)
-         ((res/Ok im16)
-          (let ((r8 (img/image-to-f32 im8 'hwc (list 0.0) (list 1.0e-320)))
-                (r16 (img/image-to-f32 im16 'hwc (list 0.0) (list 1.0e-320))))
-            (and (match r8
-                   ((res/Ok v) (let ((x (f32-vec-ref v 0))) (and (f64= x x) (f64= x 0.0))))
-                   ((res/Err _) nil))
-                 (match r16
-                   ((res/Ok v) (let ((x (f32-vec-ref v 0))) (and (f64= x x) (f64= x 0.0))))
-                   ((res/Err _) nil)))))))))
+  ;; Checks finite subnormal standard deviations at both sample depths.
+  (def test-subnormal-std () -> bool (tensor/test-subnormal-std))
 )
