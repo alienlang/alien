@@ -3,7 +3,7 @@
 ;;;
 ;;; Verifies all 6 Wave 5B-5 converted Pure-Alien GIR emitters (-48,667 B raw PTX, -6 files,
 ;;; 44 newly converted / 59 total .visible .entry kernels across 7 PTX modules):
-;;;   * ext/ml/kernels/emit_recsys.aln        (22 entries in RT_CUDA_RECSYS_PTX + 3 in RT_CUDA_TBE_D64_PTX)
+;;;   * ext/ml/kernels/emit_train_mods/emit_recsys.aln (22 entries in RT_CUDA_RECSYS_PTX + 3 in RT_CUDA_TBE_D64_PTX)
 ;;;   * ext/ml/kernels/emit_cublaslt_silu.aln (12 entries in RT_CR9_SILU_GEMM_PTX)
 ;;;   * ext/ml/kernels/emit_8gpu_scale.aln    (8 entries in RT_CUDA_8GPU_SCALE_PTX)
 ;;;   * ext/ml/hopper/h100_b2_w8a16_rms.aln   (9 entries in h100_b2_w8a16_rms.ptx)
@@ -675,7 +675,7 @@
 ;; CLI entrypoint running all Wave 5B-5 parity, NaN interp, and ptxas verification gates.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (gate1-check-files
-    '("ext/ml/kernels/emit_recsys.aln"
+    '("ext/ml/kernels/emit_train_mods/emit_recsys.aln"
       "ext/ml/kernels/emit_cublaslt_silu.aln"
       "ext/ml/kernels/emit_8gpu_scale.aln"
       "ext/ml/hopper/h100_b2_w8a16_rms.aln"

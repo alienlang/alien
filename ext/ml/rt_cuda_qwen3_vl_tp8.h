@@ -23,8 +23,8 @@
  * ".version" pinned to 7.0; verify-ptx-repro.aln reproduces it; 0 stack, 0 spills on sm_80 / sm_90).
  * ------------------------------------------------------------------------- */
 
-/* Pure-Alien PTX emitted into build-time overlay rt_cuda_qwen3_vl_tp8_ptx.h
- * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_qwen3_vl_tp8.aln). */
+/* Pure-Alien PTX built into overlay rt_cuda_qwen3_vl_tp8_ptx.h
+ * by ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_train_mods/emit_qwen3_vl_tp8.aln. */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_qwen3_vl_tp8_ptx.h"
 #endif

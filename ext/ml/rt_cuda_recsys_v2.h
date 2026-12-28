@@ -10,8 +10,8 @@
  * launch geometry and GEMM config live in freestanding Typed Alien-S:
  * ext/ml/kernels/rt_w4c_mig_recsysv2_leaves.aln (w4c_rv2_plan_op) and
  * ext/ml/kernels/rt_w10b_path_cluster_leaves_c.aln (w10b_rv2_*).
- * Pure-Alien PTX overlay (rt_cuda_recsys_v2_ptx.h) is emitted at build time
- * from ext/ml/kernels/emit_recsys_v2*.aln (0 spills).
+ * Pure-Alien PTX overlay (rt_cuda_recsys_v2_ptx.h) is built
+ * from ext/ml/kernels/emit_train_mods/emit_recsys_v2*.aln (0 spills).
  * ------------------------------------------------------------------------- */
 
 #ifndef ALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES

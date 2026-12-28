@@ -4,8 +4,8 @@
 /* Stream-ordered pretraining verbs (contracts: kernels/rt_w2g_pretrain_leaves.aln). Warm them before capture.
  * W2G owns tensor validation and launch policy; W8F owns stream retirement and tuning plans.
  * PT_NORM_EXPORT -> global sum -> PT_NORM_DUMMY preserves the optimizer's NO_FINALIZE protocol. */
-/* Pure-Alien PTX overlay (rt_cuda_pretrain_ptx.h) is emitted at build time by
- * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_pretrain*.aln
+/* Pure-Alien PTX overlay (rt_cuda_pretrain_ptx.h) is built by
+ * ext/ml/kernels/emit_ml_ptx.aln from ext/ml/kernels/emit_train_mods/emit_pretrain*.aln
  * (PTX 7.0, sm_80+; 0 .local, 0 spills, 0 bytes stack frame on sm_80..sm_103a). */
 #include "rt_common.h"
 

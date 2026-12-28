@@ -5,8 +5,8 @@
  * Qwen3 Dense & Qwen3-MoE serving kernels (Wave 5): thin C11 CUDA wrappers.
  * Pure-CPU validation, shape/overflow/aliasing checks, wide-MoE routing policy
  * and grid/smem planning live in ext/ml/kernels/rt_w4c_qwen3_dcn_leaves.aln
- * (w4c_q3_*). Pure-Alien PTX overlay (rt_cuda_qwen3_moe_ptx.h) is emitted at
- * build time from ext/ml/kernels/emit_qwen3_moe*.aln (0 .local, 0 spills).
+ * (w4c_q3_*). Pure-Alien PTX overlay (rt_cuda_qwen3_moe_ptx.h) is built
+ * from ext/ml/kernels/emit_train_mods/emit_qwen3_moe*.aln (0 .local, 0 spills).
  * ------------------------------------------------------------------------- */
 
 #include "rt_common.h"

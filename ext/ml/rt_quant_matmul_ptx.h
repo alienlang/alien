@@ -7,8 +7,8 @@
  *   - qm_dequant_i32_bias:  INT32 acc[M,N] * a_scale * w_scale[N] + bias[N] -> F32/BF16 (cuBLASLt INT8 epilogue)
  *   - qm_dyn_quant_row:     Per-row dynamic absmax symmetric INT8 quantization of F32/F16/BF16 A[M,K]
  *
- * Pure-Alien PTX overlay (rt_cuda_quant_matmul_ptx.h) is emitted at build time by
- * ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_quant_matmul.aln;
+ * Pure-Alien PTX overlay (rt_cuda_quant_matmul_ptx.h) is built by
+ * ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_train_mods/emit_quant_matmul.aln;
  * 4 entry kernels, PTX 7.0 sm_80, 0 .local). */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_quant_matmul_ptx.h"
