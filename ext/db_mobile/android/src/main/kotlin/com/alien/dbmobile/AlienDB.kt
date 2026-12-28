@@ -1520,10 +1520,9 @@ class AlienDB private constructor(
     }
 
     private fun sampleFreeBytesLocked(): Long {
-        if (shellHandle == 0L) return 0L
+        if (dbHandle == 0L || shellHandle == 0L) return 0
         val out = LongArray(1)
-        val rc = AlienDBNative.nativeFreeSpaceBytes(shellHandle, out)
-        if (rc != AlienDBStatus.OK.code) return 0L
+        if (AlienDBNative.nativeFreeSpaceBytes(shellHandle, out) != AlienDBStatus.OK.code) return 0
         return minOf(out[0], MAX_SIGNED_61)
     }
 
