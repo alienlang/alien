@@ -1,0 +1,47 @@
+;;; tests/media/webp_vp8_enc/modes_mods/i4_checks.aln -- I4x4 emission, drift, and 1px-stripe quality checks.
+
+(module webp_vp8_enc.modes_mods.i4_checks
+  (export test-i4x4-and-stripes)
+  (import result :as res)
+  (import image :as img)
+  (import webp :as webp)
+  (import webp_vp8_decode :as vd)
+  (import webp_vp8_enc :as enc)
+  (import webp_vp8_enc.images :only (chk read-u32le check-prefilter-zero-drift))
+  (import webp_vp8_enc.modes_mods.i4_builders :only (make-i4-stress-loop! make-1px-stripes-loop!))
+  (import webp_vp8_enc.modes_mods.i4_scan :only (scan-i4-frame rgb-vs-rgba-sse))
+
+  ;; Verifies I4x4 emission + mode diversity + 0-diff pre-filter drift and 1px stripes quality/size.
+  (def test-i4x4-and-stripes () -> i64
+    (let* ((sbuf (make-i4-stress-loop! 80 64 0 0 (u8-vec-make (fx* (fx* 80 64) 3) 0)))
+           (sim (match (img/image-make 80 64 3 8 sbuf) ((res/Ok im) im) ((res/Err e) (error e))))
+           (f-drift (check-prefilter-zero-drift sim 75))
+           (f-i4
+             (match (enc/webp-encode-vp8 sim 75)
+               ((res/Err _) 1)
+               ((res/Ok bs)
+                (let ((vsz (read-u32le bs 16)))
+                  (match (vd/vp8-parse-frame-hdr bs 20 (fx+ 20 vsz))
+                    ((res/Err _) 1)
+                    ((res/Ok pr)
+                     (let* ((hdr (car (car pr))) (t0 (cdr (car pr))) (st0 (cdr pr))
+                            (mw (vd/vp8hdr-mb-w hdr)) (rb (fx+ 11 (fxshl mw 2)))
+                            ((p0st !i64-vec) (vd/vp8-copy-i64! st0 0 (i64-vec-make (fx+ rb (fx* mw 20)) 0) 0 0 7))
+                            (res (scan-i4-frame bs p0st hdr t0 rb 0 0))
+                            (cnt (fxand res 1048575))
+                            (msk (fxshr res 20)))
+                       ;; Assert I4x4 MBs were chosen and exercised both B_RD (mode 4) and B_LD (mode 6, using top-right pixels).
+                       (chk (and (fx>= cnt 8) (fx= (fxand msk 80) 80))))))))))
+           ;; 1px horizontal black/white stripes (256x128) at Q=75: high PSNR (>= 45 dB -> avg MSE <= 2) & tiny size.
+           (st-buf (make-1px-stripes-loop! 256 128 0 0 (u8-vec-make (fx* (fx* 256 128) 3) 0)))
+           (f-str
+             (match (enc/webp-encode-vp8-u8 st-buf 256 128 3 75)
+               ((res/Err _) 1)
+               ((res/Ok bs)
+                (match (webp/webp-decode bs)
+                  ((res/Err _) 1)
+                  ((res/Ok dec)
+                   (let ((sse (rgb-vs-rgba-sse st-buf (img/image-bytes dec) 0 (fx* 256 128) 0)))
+                     (chk (and (fx<= (len bs) 1200) (fx<= sse (fx* (fx* 256 128) 6)))))))))))
+      (fx+ f-drift (fx+ f-i4 f-str))))
+)

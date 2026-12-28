@@ -1227,6 +1227,16 @@
       "tests/media/r5_simd/primitives_mods/lpf_reference.aln"
       "tests/media/w5_camera/cases_a_mods/lut_cube_cases.aln"
       "tests/media/w5_camera/cases_a_mods/lut_cube_identity.aln"
+      "tests/media/webp_anim_enc_mods/fixtures_frames.aln"
+      "tests/media/webp_anim_enc_mods/fixtures_grad.aln"
+      "tests/media/webp_anim_enc_mods/fixtures_solid.aln"
+      "tests/media/webp_vp8/build_mods/vp8l_checks_parity.aln"
+      "tests/media/webp_vp8/build_mods/vp8l_checks_payloads.aln"
+      "tests/media/webp_vp8_enc/images_mods/builders.aln"
+      "tests/media/webp_vp8_enc/images_mods/compare.aln"
+      "tests/media/webp_vp8_enc/modes_mods/i4_builders.aln"
+      "tests/media/webp_vp8_enc/modes_mods/i4_checks.aln"
+      "tests/media/webp_vp8_enc/modes_mods/i4_scan.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

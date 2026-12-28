@@ -1,0 +1,48 @@
+;;; tests/media/webp_anim_enc_mods/fixtures_solid.aln -- Assertion helper and solid RGBA/RGB image builders.
+
+(module webp_anim_enc_mods.fixtures_solid
+  (import result :as res)
+  (import image :as img)
+  (export chk mk-solid-rgba mk-solid-rgb)
+
+  ;; Returns 0 on pass or 1 on failure (pure assertion helper).
+  (def chk ((ok bool)) -> i64
+    (if ok 0 1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Image construction and comparison helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fills an RGBA8 u8-vec with a single (r, g, b, a) pixel color.
+  (def- fill-solid-rgba! ((buf !u8-vec) (i i64) (n i64) (px i64)) -> u8-vec
+    (if (fx>= i n)
+      buf
+      (fill-solid-rgba! (u8-vec-set-u32 buf (fxshl i 2) px) (fx+ i 1) n px)))
+
+  ;; Builds a solid w x h RGBA8 image.
+  (def mk-solid-rgba ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> img/Image
+    (let* ((n (fx* w h))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24)))))
+           (buf (fill-solid-rgba! (u8-vec-make (fxshl n 2) 0) 0 n px)))
+      (match (img/image-make w h 4 8 buf)
+        ((res/Ok im) im)
+        ((res/Err e) (error e)))))
+
+  ;; Fills a solid RGB8 u8-vec.
+  (def- fill-solid-rgb! ((buf !u8-vec) (i i64) (n i64) (r i64) (g i64) (b i64)) -> u8-vec
+    (if (fx>= i n)
+      buf
+      (let* ((p (fx* i 3))
+             ((b1 !u8-vec) (u8-vec-set buf p r))
+             ((b2 !u8-vec) (u8-vec-set b1 (fx+ p 1) g))
+             ((b3 !u8-vec) (u8-vec-set b2 (fx+ p 2) b)))
+        (fill-solid-rgb! b3 (fx+ i 1) n r g b))))
+
+  ;; Builds a solid w x h RGB8 image.
+  (def mk-solid-rgb ((w i64) (h i64) (r i64) (g i64) (b i64)) -> img/Image
+    (let* ((n (fx* w h))
+           (buf (fill-solid-rgb! (u8-vec-make (fx* n 3) 0) 0 n r g b)))
+      (match (img/image-make w h 3 8 buf)
+        ((res/Ok im) im)
+        ((res/Err e) (error e)))))
+)

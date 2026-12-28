@@ -1,0 +1,48 @@
+;;; tests/media/webp_vp8/build_mods/vp8l_checks_payloads.aln -- VP8L payload and Huffman builders for webp_vp8 tests.
+
+(module webp_vp8.build_mods.vp8l_checks_payloads
+  (export all-u8-eq rgba-vp8l-payload solid-vp8l-payload fill-pal20-green bw-simple1)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp_encode :as wenc)
+  (import webp_bits_helpers :as bw)
+
+  ;; Checks all n bytes of u8-vec v equal expected value val.
+  (def all-u8-eq ((v u8-vec) (i i64) (n i64) (val i64)) -> bool
+    (cond ((fx>= i n) t) ((not (fx= (u8-vec-ref v i) val)) nil) (t (all-u8-eq v (fx+ i 1) n val))))
+
+  ;; Encodes an arbitrary RGBA u8-vec into a raw VP8L chunk payload (strips 20-byte RIFF/WEBP/VP8L header).
+  (def rgba-vp8l-payload ((w i64) (h i64) (buf u8-vec)) -> str
+    (match (img/image-make w h 4 8 buf)
+      ((res/Err _e) "")
+      ((res/Ok im)
+       (match (wenc/encode im nil (c/codec-default-limits))
+         ((res/Err _e) "")
+         ((res/Ok ws) (sub ws 20 (fx+ 20 (c/u32le ws 16))))))))
+
+  ;; Encodes a VP8L RGBA chunk (strips RIFF/WEBP/VP8L 20-byte header) for a solid color (r, g, b, a).
+  (def solid-vp8l-payload ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str
+    (let ((n (fx* w h)))
+      (->> (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24))))
+        (fill-u32-rgba (u8-vec-make (fxshl n 2) 0) 0 n)
+        (rgba-vp8l-payload w h))))
+
+  ;; Fills a 32x1 RGBA buffer with 20 distinct green values (triggers 17..256-entry deferred palette in VP8L).
+  (def fill-pal20-green ((v !u8-vec) (i i64)) -> u8-vec
+    (if (fx>= i 32)
+      v
+      (let* ((g (fx* (fxmod i 20) 12))
+             (px (fxor 0 (fxor (fxshl g 8) (fxor 0 (fxshl 255 24))))))
+        (fill-pal20-green (u8-vec-set-u32 v (fxshl i 2) px) (fx+ i 1)))))
+
+  ;; Fills n RGBA32 pixels in affine !u8-vec with packed px.
+  (def- fill-u32-rgba ((v !u8-vec) (i i64) (n i64) (px i64)) -> u8-vec
+    (if (fx>= i n) v (fill-u32-rgba (u8-vec-set-u32 v (fxshl i 2) px) (fx+ i 1) n px)))
+
+  ;; Writes a 1-symbol simple Huffman tree for symbol s (0..255).
+  (def bw-simple1 ((w bw/BitWr) (sym0 i64)) -> bw/BitWr
+    (if (fx< sym0 2)
+      (bw/put (bw/put (bw/put w 1 1) 0 2) sym0 1)
+      (bw/put (bw/put (bw/put w 1 1) 2 2) sym0 8)))
+)

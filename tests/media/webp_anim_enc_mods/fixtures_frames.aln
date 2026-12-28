@@ -1,0 +1,24 @@
+;;; tests/media/webp_anim_enc_mods/fixtures_frames.aln -- Decoded animated WebP frame comparison and fold helper.
+
+(module webp_anim_enc_mods.fixtures_frames
+  (import result :as res)
+  (import image :as img)
+  (import webp :as webp)
+  (export frames-equal? decode-fold-frames)
+
+  ;; Compares two lists of decoded WebpFrames for identical count, durations, and composited RGBA pixels.
+  (def frames-equal? ((as (list webp/WebpFrame)) (bs (list webp/WebpFrame))) -> bool
+    (cond
+      ((and (null as) (null bs)) t)
+      ((or (null as) (null bs)) nil)
+      (t (let ((a (car as)) (b (car bs)))
+           (and (fx= (webp/webpframe-duration-ms a) (webp/webpframe-duration-ms b))
+                (img/image-equal? (webp/webpframe-image a) (webp/webpframe-image b))
+                (frames-equal? (cdr as) (cdr bs)))))))
+
+  ;; Decodes an animated WebP into a list of WebpFrames via webp-decode-anim-fold.
+  (def decode-fold-frames ((wire str) (lim webp/WebpAnimLimits)) -> (res/Result (list webp/WebpFrame) str)
+    (match (webp/webp-decode-anim-fold wire lim nil (lambda ((acc (list webp/WebpFrame)) (fr webp/WebpFrame)) (cons fr acc)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (reverse (car pr))))))
+)
