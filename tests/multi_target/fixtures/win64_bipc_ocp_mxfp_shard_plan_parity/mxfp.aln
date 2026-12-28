@@ -1,0 +1,151 @@
+;;; OCP MX elements, scales and blocks, K padding to 128, and grouped attention: exact IEEE bits and every whole refusal.
+(import ml.ocp_mxfp :as m)
+(import ml.num :as num)
+(import w :as w)
+
+;; Each value as its 64 IEEE bits.
+(def- bits ((xs (list f64))) -> str (string-join (bit-texts xs nil) ","))
+(def- bit-texts ((xs (list f64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (bit-texts (cdr xs) (cons (str (f64->bits (car xs))) acc))))
+
+;; Integers as text.
+(def- ints ((xs (list i64))) -> str (string-join (int-texts xs nil) ","))
+(def- int-texts ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (int-texts (cdr xs) (cons (str (car xs)) acc))))
+
+;; The text of a value, or the whole message of its refusal. The first accepted value at each limit uses it too, so a wrong
+;; refusal names its label.
+(def- tried ((f (fn () str !try))) -> str !try
+  (let ((r (xa-try f))) (cat (if (eq (at r 0) 'ok) "" "error:") (str (at r 1)))))
+
+;; Decoded bits of codes i to n.
+(def- decode-all ((f (fn (i64) f64)) (i i64) (n i64) (acc (list f64))) -> str
+  (if (fx>= i n) (bits (reverse acc)) (decode-all f (fx+ i 1) n (cons (funcall f i) acc))))
+
+;; Codes of values.
+(def- encode-all ((f (fn (f64) i64)) (xs (list f64)) (acc (list i64))) -> str
+  (if (null xs) (ints (reverse acc)) (encode-all f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+;; n values ((29 i + 7) mod 61 - 30) * unit in reversed order of i, where value `at-i` is x instead.
+(def- block ((n i64) (unit f64) (at-i i64) (x f64)) -> (list f64) (block-loop 0 n unit at-i x nil))
+(def- block-loop ((i i64) (n i64) (unit f64) (at-i i64) (x f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) acc
+    (block-loop (fx+ i 1) n unit at-i x
+      (cons (if (fx= i at-i) x (f64* unit (f64 (fx- (fxmod (fx+ (fx* i 29) 7) 61) 30)))) acc))))
+
+;; A packed block: this scale, then n bytes (73 i + 41) mod 256, where byte `at-i` is x instead.
+(def- packed ((scale i64) (n i64) (at-i i64) (x i64)) -> (list i64) (cons scale (packed-loop (fx- n 1) at-i x nil)))
+(def- packed-loop ((i i64) (at-i i64) (x i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (packed-loop (fx- i 1) at-i x (cons (if (fx= i at-i) x (fxand (fx+ (fx* i 73) 41) 255)) acc))))
+
+;; User, first row and rows of each partition.
+(def- ctas ((users (list i64)) (most i64)) -> str (string-join (cta-texts (m/xattn-partition-user-ctas users most) nil) "|"))
+(def- cta-texts ((xs (list any)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (cta-texts (cdr xs) (cons (ints (car xs)) acc))))
+
+;; Number of values and the position and bits of each one that is not a positive zero.
+(def- sparse ((xs (list f64))) -> str (cat (str (length xs)) "|" (string-join (sparse-loop xs 0 nil) ",")))
+(def- sparse-loop ((xs (list f64)) (i i64) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc))
+    ((equal (f64->bits (car xs)) 0) (sparse-loop (cdr xs) (fx+ i 1) acc))
+    (t (sparse-loop (cdr xs) (fx+ i 1) (cons (cat (str i) "=" (str (f64->bits (car xs)))) acc)))))
+
+;; All 16 E2M1 and 64 E2M3 codes, and values at, beside and beyond the ties and the largest level.
+(def- element-checks ((nan f64) (inf f64)) -> i64 (!io !try)
+  (progn
+    (w/check "mx-e2m1-decode" (tried (lambda () -> str (decode-all m/e2m1-decode-nibble 0 16 nil))))
+    (w/check "mx-e2m1-code-N+1" (tried (lambda () -> str (bits (list (m/e2m1-decode-nibble 16))))))
+    (w/check "mx-e2m1-code-negative" (tried (lambda () -> str (bits (list (m/e2m1-decode-nibble -1))))))
+    (w/check "mx-e2m3-decode" (tried (lambda () -> str (decode-all m/e2m3-decode-code 0 64 nil))))
+    (w/check "mx-e2m3-code-N+1" (tried (lambda () -> str (bits (list (m/e2m3-decode-code 64))))))
+    (w/check "mx-e2m3-code-negative" (tried (lambda () -> str (bits (list (m/e2m3-decode-code -1))))))
+    (w/check "mx-e2m1-encode"
+      (encode-all m/e2m1-encode-f64 (list 0.25 0.26 -0.75 1.25 1.74 -2.5 3.5 5.0 -5.01 100.0 (f64- 0.0 inf) (num/f64-neg 0.0)) nil))
+    (w/check "mx-e2m1-nan" (tried (lambda () -> str (str (m/e2m1-encode-f64 nan)))))
+    (w/check "mx-e2m3-encode"
+      (encode-all m/e2m3-encode-f64 (list 0.0625 0.1875 -0.19 1.0625 2.125 -2.13 5.25 7.24 -7.26 81.0 (f64- 0.0 inf) (num/f64-neg 0.0)) nil))
+    (w/check "mx-e2m3-nan" (tried (lambda () -> str (str (m/e2m3-encode-f64 nan)))))))
+
+;; Shared scales, then 32-element blocks in both formats with their exact lengths.
+(def- block-checks ((nan f64) (inf f64)) -> i64 (!io !try)
+  (let ((xs (block 32 0.01171875 40 0.0)) (bad (block 32 0.01171875 19 nan)))
+    (w/check "mx-scale"
+      (tried (lambda () -> str (ints (list (m/ue8m0-encode-block xs) (m/ue8m0-encode-block (block 32 0.01171875 21 -4096.0))
+              (m/ue8m0-encode-block (block 32 0.01171875 21 4095.0)) (m/ue8m0-encode-block (block 32 0.01171875 9 inf))
+              (m/ue8m0-encode-block (block 32 1e-60 9 3e-59)) (m/ue8m0-encode-block bad))))))
+    (w/check "mx-zero-scale" (tried (lambda () -> str (str (m/ue8m0-encode-block (block 32 0.0 40 0.0))))))
+    (w/check "mx-block-31" (tried (lambda () -> str (str (m/ue8m0-encode-block (block 31 0.01171875 40 0.0))))))
+    (w/check "mx-block-33" (tried (lambda () -> str (str (m/ue8m0-encode-block (block 33 0.01171875 40 0.0))))))
+    (w/check "mx-scale-decode" (tried (lambda () -> str (bits (list (m/ue8m0-decode 3) (m/ue8m0-decode 119) (m/ue8m0-decode 130) (m/ue8m0-decode 254) (m/ue8m0-decode 255))))))
+    (w/check "mx-scale-0" (tried (lambda () -> str (bits (list (m/ue8m0-decode 0))))))
+    (w/check "mx-scale-N+1" (tried (lambda () -> str (bits (list (m/ue8m0-decode 256))))))
+    (w/check "mx-scale-negative" (tried (lambda () -> str (bits (list (m/ue8m0-decode -1))))))
+    (w/check "mx-fp4-quantize" (ints (m/mxfp4-quantize-block32 xs)))
+    (w/check "mx-fp4-nan" (ints (m/mxfp4-quantize-block32 bad)))
+    (w/check "mx-fp4-dequantize" (tried (lambda () -> str (bits (m/mxfp4-dequantize-block32 (packed 131 16 40 0))))))
+    (w/check "mx-fp4-nan-scale" (tried (lambda () -> str (bits (m/mxfp4-dequantize-block32 (packed 255 16 40 0))))))
+    (w/check "mx-fp4-short" (tried (lambda () -> str (bits (m/mxfp4-dequantize-block32 (packed 131 15 40 0))))))
+    (w/check "mx-fp4-long" (tried (lambda () -> str (bits (m/mxfp4-dequantize-block32 (packed 131 17 40 0))))))
+    (w/check "mx-fp4-byte-0" (tried (lambda () -> str (bits (m/mxfp4-dequantize-block32 (packed 131 16 11 0))))))
+    (w/check "mx-fp4-byte-N" (tried (lambda () -> str (bits (m/mxfp4-dequantize-block32 (packed 131 16 11 255))))))
+    (w/check "mx-fp4-byte-N+1" (tried (lambda () -> str (bits (m/mxfp4-dequantize-block32 (packed 131 16 11 256))))))
+    (w/check "mx-fp4-byte-negative" (tried (lambda () -> str (bits (m/mxfp4-dequantize-block32 (packed 131 16 11 -1))))))
+    (w/check "mx-fp6-quantize" (ints (m/mxfp6-quantize-block32 xs)))
+    (w/check "mx-fp6-nan" (ints (m/mxfp6-quantize-block32 bad)))
+    (w/check "mx-fp6-dequantize" (tried (lambda () -> str (bits (m/mxfp6-dequantize-block32 (packed 122 24 40 0))))))
+    (w/check "mx-fp6-short" (tried (lambda () -> str (bits (m/mxfp6-dequantize-block32 (packed 122 23 40 0))))))
+    (w/check "mx-fp6-long" (tried (lambda () -> str (bits (m/mxfp6-dequantize-block32 (packed 122 25 40 0))))))))
+
+;; Alignment of K up to its limit of 2^50, and two padded rows of three values.
+(def- pad-checks () -> i64 (!io !try)
+  (let ((flat (list 1.5 -2.25 3.75 -4.5 5.125 6.875)))
+    (w/check "mx-k-align" (ints (list (m/cdna4-align-k128 129) (m/cdna4-align-k128 384) (m/cdna4-align-k128 1000))))
+    (w/check "mx-k-N" (tried (lambda () -> str (str (m/cdna4-align-k128 1125899906842624)))))
+    (w/check "mx-k-N+1" (tried (lambda () -> str (str (m/cdna4-align-k128 1125899906842625)))))
+    (w/check "mx-k-1" (tried (lambda () -> str (str (m/cdna4-align-k128 1)))))
+    (w/check "mx-k-below" (tried (lambda () -> str (str (m/cdna4-align-k128 0)))))
+    (w/check "mx-k-needs" (cat (w/bit (m/cdna4-needs-k128-pad-p 383)) ":" (w/bit (m/cdna4-needs-k128-pad-p 384)) ":" (w/bit (m/cdna4-needs-k128-pad-p 385))))
+    (w/check "mx-pad" (tried (lambda () -> str (sparse (m/cdna4-pad-matrix-k128 flat 2 3)))))
+    (w/check "mx-pad-shape" (tried (lambda () -> str (sparse (m/cdna4-pad-matrix-k128 (append flat (list 7.5)) 2 3)))))))
+
+;; Three rows of four scores for the users 1, 1 and 2, with these key counts for the users 0, 1 and 2.
+(def- masked ((scores (list f64)) (users (list i64)) (lens (list i64)) (width i64)) -> str !try
+  (tried (lambda () -> str (bits (m/xattn-tail-k-mask-scores scores users lens width)))))
+
+;; Partitions of three users, the tail mask, and softmax over the first keys only.
+(def- attention-checks ((nan f64) (inf f64)) -> i64 (!io !try)
+  (let ((scores (list 1.5 -2.5 3.25 4.75 -5.5 6.25 7.5 -8.75 9.125 10.5 -11.25 12.625)) (users (list 1 1 2)) (row (list 1.5 -0.25 2.75 0.5 9.0)))
+    (w/check "mx-ctas" (ctas (list 3 3 3 3 3 5 5 8 8 8 8 8 8 8) 3))
+    (w/check "mx-ctas-unsorted" (tried (lambda () -> str (ctas (list 3 3 5 4 8) 3))))
+    (w/check "mx-ctas-rows" (tried (lambda () -> str (ctas (list 3 3 5 8 8) -1))))
+    (w/check "mx-ctas-rows-0" (tried (lambda () -> str (ctas (list 3 3 5 8 8) 0))))
+    (w/check "mx-ctas-rows-1" (tried (lambda () -> str (ctas (list 3 3 5 8 8) 1))))
+    (w/check "mx-mask-value" (bits (list (m/xattn-mask-value))))
+    (w/check "mx-mask" (masked scores users (list 1 3 2) 4))
+    (w/check "mx-mask-keys-N" (masked scores users (list 1 4 2) 4))
+    (w/check "mx-mask-keys-N+1" (masked scores users (list 1 5 2) 4))
+    (w/check "mx-mask-keys-negative" (masked scores users (list 1 3 -1) 4))
+    (w/check "mx-mask-keys-0" (masked scores users (list 1 3 0) 4))
+    (w/check "mx-mask-width" (masked scores users (list 1 3 2) -1))
+    (w/check "mx-mask-width-0" (masked scores users (list 1 3 2) 0))
+    (w/check "mx-mask-width-1" (masked (list 1.5) (list 0) (list 1) 1))
+    (w/check "mx-mask-unsorted" (masked scores (list 1 2 1) (list 1 3 2) 4))
+    (w/check "mx-mask-shape" (masked (append scores (list 13.5)) users (list 1 3 2) 4))
+    (w/check "mx-mask-user" (masked scores (list 1 2 3) (list 1 3 2) 4))
+    (w/check "mx-softmax" (bits (m/xattn-masked-softmax row 4)))
+    (w/check "mx-softmax-N" (tried (lambda () -> str (bits (m/xattn-masked-softmax row 5)))))
+    (w/check "mx-softmax-N+1" (tried (lambda () -> str (bits (m/xattn-masked-softmax row 6)))))
+    (w/check "mx-softmax-negative" (tried (lambda () -> str (bits (m/xattn-masked-softmax row -1)))))
+    (w/check "mx-softmax-0" (tried (lambda () -> str (bits (m/xattn-masked-softmax row 0)))))
+    (w/check "mx-softmax-inf" (bits (m/xattn-masked-softmax (list inf 3.5 inf -2.5 9.0) 4)))
+    (w/check "mx-softmax-tail-nan" (bits (m/xattn-masked-softmax (list 1.5 -0.25 nan 0.5) 2)))
+    (w/check "mx-softmax-nan" (tried (lambda () -> str (bits (m/xattn-masked-softmax (list 1.5 nan 2.75 0.5) 3)))))))
+
+;; Build NaN and infinity once and run every group.
+(def xa-cli-main () -> i64 (!io !try)
+  (let ((nan (num/f64-nan)) (inf (num/f64-inf)))
+    (element-checks nan inf)
+    (block-checks nan inf)
+    (pad-checks)
+    (attention-checks nan inf)
+    (w/finish)))

@@ -1,0 +1,138 @@
+;;; BIPC v1 frames: a three-chunk stream, the exact limits, and refusals whose frame breaks one rule only.
+(import browser.bipc :as b)
+(import result :as r)
+(import w :as w)
+
+;; Stream id and 56-bit navigation token whose bytes all differ from their neighbors.
+(def- sid () -> i64 305419896)
+(def- nav () -> i64 320255973501901)
+
+;; Bytes i to n of the payload pattern (37 i + 53) mod 251 + 2. Its period 251 does not divide 4056, so every chunk differs.
+(def- pattern ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (pattern (fx+ i 1) n (strbuf-push-byte! sb (fx+ (fxmod (fx+ (fx* i 37) 53) 251) 2)))))
+
+;; Payload of n bytes.
+(def- payload ((n i64)) -> str (pattern 0 n (strbuf-new n)))
+
+;; Replace the one byte at offset i.
+(def- put-byte ((wire str) (i i64) (value i64)) -> str
+  (cat (sub wire 0 i) (bytes-byte value) (sub wire (fx+ i 1) (len wire))))
+
+;; Frames of a payload, or an error that names the label.
+(def- stream ((label str) (data str)) -> (list str)
+  (w/must label (b/bipc-encode-stream (sid) (nav) data (len data))))
+
+;; Every exported field of a decoded frame, or the whole refusal. The module exports no reader for seq and total.
+(def- decoded ((wire str)) -> str
+  (match (b/bipc-decode-frame wire)
+    ((r/Err e) (cat "error:" e))
+    ((r/Ok f)
+     (let ((p (b/bipcframe-payload f)))
+       (cat (str (b/bipcframe-stream-id f)) ":" (str (b/bipcframe-nav-token f)) ":" (str (b/bipcframe-flags f)) ":"
+         (str (b/bipcframe-credit-delta f)) ":" (w/hex (b/bipcframe-sha256-prefix f)) ":" (str (len p)) ":" (w/hex (sha256 p)))))))
+
+;; Fingerprints of encoded frames, or the whole refusal.
+(def- encoded ((got (r/Result (list str) str))) -> str
+  (match got ((r/Err e) (cat "error:" e)) ((r/Ok fs) (w/frames fs))))
+
+;; Reassemble with the right token, a limit of 8129 bytes and no digest from outside.
+(def- joined ((fs (list str))) -> str (w/result-value (b/bipc-reassemble-stream fs (nav) 8129 "")))
+
+;; Constants, stream frames on both sides of the trailer rule, and control frames at and beyond each limit. An abort for stream
+;; 2^32 has the same bytes when clamped and when cut to 32 bits, so 2^32 + 1 shows the clamp.
+(def- encode-checks ((data str) (fs (list str))) -> i64 !io
+  (progn
+    (w/check "bipc-constants"
+      (cat (str (b/BIPC-FLAG-DATA)) ":" (str (b/BIPC-FLAG-END)) ":" (str (b/BIPC-FLAG-ABORT)) ":" (str (b/BIPC-FLAG-CREDIT-ACK)) ":"
+        (str (b/BIPC-HDR-BYTES)) ":" (str (b/BIPC-MAX-CHUNK-DATA)) ":" (str (b/BIPC-MAX-CHUNKS)) ":" (str (b/BIPC-TRAILER-BYTES))))
+    (w/check "bipc-tail-32" (w/frames (stream "bipc-tail-32" (payload 4056))))
+    (w/check "bipc-tail-31" (w/frames (stream "bipc-tail-31" (payload 4055))))
+    (w/check "bipc-wire" (w/frames fs))
+    (w/check "bipc-prefix" (w/hex (b/bipc-sha256-prefix-le (sha256 data))))
+    (w/check "bipc-prefix-short" (w/hex (b/bipc-sha256-prefix-le (sub data 0 7))))
+    (w/check "bipc-prefix-8" (w/hex (b/bipc-sha256-prefix-le (sub data 0 8))))
+    (w/check "bipc-encode-N+1" (encoded (b/bipc-encode-stream (sid) (nav) (payload 8130) 8129)))
+    (w/check "bipc-encode-nav-N" (encoded (b/bipc-encode-stream (sid) 72057594037927935 data 8129)))
+    (w/check "bipc-encode-nav-N+1" (encoded (b/bipc-encode-stream (sid) 72057594037927936 data 8129)))
+    (w/check "bipc-encode-nav-negative" (encoded (b/bipc-encode-stream (sid) -1 data 8129)))
+    (w/check "bipc-encode-nav-0" (encoded (b/bipc-encode-stream (sid) 0 data 8129)))
+    (w/check "bipc-encode-cap-negative" (encoded (b/bipc-encode-stream (sid) (nav) "" -1)))
+    (w/check "bipc-encode-cap-0" (encoded (b/bipc-encode-stream (sid) (nav) "" 0)))
+    (w/check "bipc-credit-N" (w/result-bytes (b/bipc-encode-credit-ack (sid) (nav) 8)))
+    (w/check "bipc-credit-N+1" (w/result-bytes (b/bipc-encode-credit-ack (sid) (nav) 9)))
+    (w/check "bipc-credit-0" (w/result-bytes (b/bipc-encode-credit-ack (sid) (nav) 0)))
+    (w/check "bipc-credit-1" (w/result-bytes (b/bipc-encode-credit-ack (sid) (nav) 1)))
+    (w/check "bipc-stream-id-N" (w/result-bytes (b/bipc-encode-credit-ack 4294967295 (nav) 5)))
+    (w/check "bipc-stream-id-N+1" (w/result-bytes (b/bipc-encode-credit-ack 4294967296 (nav) 5)))
+    (w/check "bipc-stream-id-negative" (w/result-bytes (b/bipc-encode-credit-ack -1 (nav) 5)))
+    (w/check "bipc-stream-id-0" (w/result-bytes (b/bipc-encode-credit-ack 0 (nav) 5)))
+    (w/check "bipc-nav-N" (w/result-bytes (b/bipc-encode-credit-ack (sid) 72057594037927935 5)))
+    (w/check "bipc-nav-N+1" (w/result-bytes (b/bipc-encode-credit-ack (sid) 72057594037927936 5)))
+    (w/check "bipc-nav-negative" (w/result-bytes (b/bipc-encode-credit-ack (sid) -1 5)))
+    (w/check "bipc-nav-0" (w/result-bytes (b/bipc-encode-credit-ack (sid) 0 5)))
+    (w/check "bipc-abort" (cat "hex:" (w/hex (b/bipc-encode-abort (sid) (nav)))))
+    (w/check "bipc-abort-clamp" (cat "hex:" (w/hex (b/bipc-encode-abort 4294967296 (nav)))))
+    (w/check "bipc-abort-id-N+2" (cat "hex:" (w/hex (b/bipc-encode-abort 4294967297 (nav)))))
+    (w/check "bipc-abort-id-N" (cat "hex:" (w/hex (b/bipc-encode-abort 4294967295 (nav)))))
+    (w/check "bipc-abort-id-negative" (cat "hex:" (w/hex (b/bipc-encode-abort -1 (nav)))))
+    (w/check "bipc-abort-id-0" (cat "hex:" (w/hex (b/bipc-encode-abort 0 (nav)))))
+    (w/check "bipc-abort-nav-N" (cat "hex:" (w/hex (b/bipc-encode-abort (sid) 72057594037927935))))
+    (w/check "bipc-abort-nav-N+1" (cat "hex:" (w/hex (b/bipc-encode-abort (sid) 72057594037927936))))
+    (w/check "bipc-abort-nav-negative" (cat "hex:" (w/hex (b/bipc-encode-abort (sid) -1))))
+    (w/check "bipc-abort-nav-0" (cat "hex:" (w/hex (b/bipc-encode-abort (sid) 0))))))
+
+;; Each refused frame is a valid one with a single field changed. Offsets: 15 token, 16 seq, 20 total, 24 length, 26 flags, 28 credit.
+(def- decode-checks ((first str) (middle str) (last str)) -> i64 !io
+  (let ((ack (w/must "bipc-ack-N" (b/bipc-encode-credit-ack (sid) (nav) 8))) (many (put-byte middle 21 16)))
+    (w/check "bipc-frame-39" (decoded (sub ack 0 39)))
+    (w/check "bipc-frame-40" (decoded ack))
+    (w/check "bipc-frame-id-top-bit" (decoded (put-byte ack 7 128)))
+    (w/check "bipc-frame-nav-top-bit" (decoded (put-byte ack 14 128)))
+    (w/check "bipc-frame-N" (decoded first))
+    (w/check "bipc-frame-N+1" (decoded (cat (put-byte first 24 217) "x")))
+    (w/check "bipc-header-middle" (decoded middle))
+    (w/check "bipc-magic" (decoded (put-byte first 2 81)))
+    (w/check "bipc-nav-byte" (decoded (put-byte middle 15 1)))
+    (w/check "bipc-length" (decoded (put-byte last 24 50)))
+    (w/check "bipc-flags" (decoded (put-byte middle 26 3)))
+    (w/check "bipc-total-N" (decoded (put-byte many 20 41)))
+    (w/check "bipc-total-N+1" (decoded (put-byte many 20 42)))
+    (w/check "bipc-sequence" (decoded (put-byte middle 16 3)))
+    (w/check "bipc-ack-N" (decoded ack))
+    (w/check "bipc-ack-N+1" (decoded (put-byte ack 28 9)))
+    (w/check "bipc-ack-0" (decoded (put-byte ack 28 0)))
+    (w/check "bipc-ack-1" (decoded (put-byte ack 28 1)))
+    (w/check "bipc-abort-credit" (decoded (put-byte (b/bipc-encode-abort (sid) (nav)) 28 1)))
+    (w/check "bipc-data-credit" (decoded (put-byte middle 28 1)))
+    (w/check "bipc-end-N" (decoded (sub (put-byte last 24 32) 0 72)))
+    (w/check "bipc-end-N-1" (decoded (sub (put-byte last 24 31) 0 71)))
+    (w/check "bipc-end-early" (decoded (put-byte middle 26 1)))
+    (w/check "bipc-final-data" (decoded (put-byte last 26 0)))))
+
+;; Whole streams: the size limit, order, identity and all three digest comparisons.
+(def- join-checks ((data str) (first str) (middle str) (last str)) -> i64 !io
+  (let ((fs (list first middle last)) (longer (payload 8130)) (nudge (lambda ((f str)) -> str (put-byte f 34 (fxxor (byte f 34) 6)))))
+    (w/check "bipc-cap-N" (w/result-value (b/bipc-reassemble-stream fs (nav) 8129 (sha256 data))))
+    (w/check "bipc-read-N+1" (joined (stream "bipc-read-N+1" longer)))
+    (w/check "bipc-negative-cap" (w/result-value (b/bipc-reassemble-stream fs (nav) -1 "")))
+    (w/check "bipc-cap-0" (w/result-value (b/bipc-reassemble-stream (stream "bipc-cap-0" "") (nav) 0 "")))
+    (w/check "bipc-truncated" (joined (list first middle)))
+    (w/check "bipc-stale" (w/result-value (b/bipc-reassemble-stream fs 320255973501904 8129 "")))
+    (w/check "bipc-aborted" (joined (list first (b/bipc-encode-abort (sid) (nav)))))
+    (w/check "bipc-control" (joined (list first (w/must "bipc-control" (b/bipc-encode-credit-ack (sid) (nav) 5)))))
+    (w/check "bipc-order" (joined (list first last)))
+    (w/check "bipc-mixed-stream" (joined (list first (put-byte middle 5 87) last)))
+    (w/check "bipc-trailing" (joined (list first middle last middle)))
+    (w/check "bipc-hash-prefix" (joined (list (nudge first) (nudge middle) (nudge last))))
+    (w/check "bipc-hash" (joined (list first middle (put-byte last 48 (fxxor (byte last 48) 6)))))
+    (w/check "bipc-hash-outside" (w/result-value (b/bipc-reassemble-stream fs (nav) 8129 (sha256 longer))))))
+
+;; Split one 8129-byte payload into its three frames and check every group.
+(def xa-cli-main () -> i64 !io
+  (let* ((data (payload 8129)) (fs (stream "bipc-wire" data)))
+    (encode-checks data fs)
+    (if (fx= (length fs) 3) nil (error "assertion bipc-wire: the stream needs three frames"))
+    (decode-checks (nth 0 fs) (nth 1 fs) (nth 2 fs))
+    (join-checks data (nth 0 fs) (nth 1 fs) (nth 2 fs))
+    (w/finish)))
