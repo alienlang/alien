@@ -242,20 +242,15 @@
   ;; n copies of v.
   (def- copies ((v Val) (n i64) (acc (list Val))) -> (list Val) (if (fx<= n 0) acc (copies v (fx- n 1) (cons v acc))))
 
-  ;; Tail-recursively prepends reversed prefix `pre` onto `tail`.
-  (def- rev-app-val ((pre (list Val)) (tail (list Val))) -> (list Val)
-    (if (null pre) tail (rev-app-val (cdr pre) (cons (car pre) tail))))
+  ;; Prepend the reversed prefix `pre` onto `tail`.
+  (def- (rev-onto a) ((pre (list a)) (tail (list a))) -> (list a)
+    (if (null pre) tail (rev-onto (cdr pre) (cons (car pre) tail))))
 
-  ;; Tail-recursive loop for replacing element i in xs with v.
-  (def- replace-at-loop ((xs (list Val)) (i i64) (v Val) (pre (list Val))) -> (list Val)
-    (cond
-      ((null xs) (reverse pre))
-      ((fx= i 0) (rev-app-val pre (cons v (cdr xs))))
-      (t (replace-at-loop (cdr xs) (fx- i 1) v (cons (car xs) pre)))))
-
-  ;; The list with element i replaced by v.
-  (def- replace-at ((xs (list Val)) (i i64) (v Val)) -> (list Val)
-    (replace-at-loop xs i v nil))
+  ;; The list with element i replaced by v; `pre` holds the elements already passed, reversed.
+  (def- replace-at ((xs (list Val)) (i i64) (v Val) (pre (list Val))) -> (list Val)
+    (cond ((null xs) (reverse pre))
+          ((fx= i 0) (rev-onto pre (cons v (cdr xs))))
+          (t (replace-at (cdr xs) (fx- i 1) v (cons (car xs) pre)))))
 
   ;; The pairwise horizontal sum of lanes with the lane addition add: lanes pair up until one remains.
   (def- hsum ((add (fn (Val Val) Val)) (ls (list Val))) -> Val
@@ -344,7 +339,9 @@
       ((ir/XExtract _ lane a) (nth-checked (lanes-of (ev c s a)) lane "lane"))
       ((ir/XInsert _ lane a v)
        (let ((ls (lanes-of (ev c s a))))
-         (if (and (fx>= lane 0) (fx< lane (len ls))) (VV (replace-at ls lane (ev c s v))) (fail "insert lane out of range"))))
+         (if (and (fx>= lane 0) (fx< lane (len ls)))
+           (VV (replace-at ls lane (ev c s v) nil))
+           (fail "insert lane out of range"))))
       ((ir/XHadd ty a)
        (let ((sc (ir/ty-scalar ty)))
          (if (ir/ty-float-p ty)
@@ -380,12 +377,12 @@
       (select-lanes (cdr ms) (cdr as) (cdr bs) (cons (if (bool-of (car ms)) (car as) (car bs)) acc))))
 
   ;; The capacity N of a delay line.
-  (def- line-cap ((c Ctx) (ln str)) -> i64
-    (if-some (r (ir/kernel-find-region (ctx-k c) ln)) (ir/region-count r) 0))
+  (def- line-cap ((k ir/Kernel) (ln str)) -> i64
+    (if-some (r (ir/kernel-find-region k ln)) (ir/region-count r) 0))
 
   ;; The write cursor of delay line ln: it must be supplied and lie in [0, N).
   (def- cursor ((c Ctx) (ln str)) -> i64
-    (let ((cur (map-get (prims-cursors (ctx-prims c)) ln)) (n (line-cap c ln)))
+    (let ((cur (map-get (prims-cursors (ctx-prims c)) ln)) (n (line-cap (ctx-k c) ln)))
       (cond ((null cur) (error (cat "audio_rt.eval: no cursor for delay line '" ln "'")))
             ((or (fx< cur 0) (fx>= cur n)) (error (cat "audio_rt.eval: cursor of delay line '" ln "' outside its capacity")))
             (t cur))))
@@ -394,7 +391,7 @@
   ;; to [1, N]; the slot is (cursor - d) mod N, where the cursor is the slot the next write fills (after a write
   ;; in this invocation, the slot it filled).
   (def- delay-read ((c Ctx) (s St) (ln str) (d int)) -> Val
-    (let* ((n (line-cap c ln))
+    (let* ((n (line-cap (ctx-k c) ln))
            (wrote (not (null (member ln (st-written s)))))
            (dd (if wrote (clamp d 0 (- n 1)) (clamp d 1 n))))
       (elem s ln (mod (- (cursor c ln) dd) n))))
@@ -423,25 +420,17 @@
   ;; xs without its first n elements.
   (def- drop-n ((xs (list (pair str Val))) (n i64)) -> (list (pair str Val)) (if (fx<= n 0) xs (drop-n (cdr xs) (fx- n 1))))
 
-  ;; Tail-recursively prepends reversed env prefix `pre` onto `tail`.
-  (def- rev-app-env ((pre (list (pair str Val))) (tail (list (pair str Val)))) -> (list (pair str Val))
-    (if (null pre) tail (rev-app-env (cdr pre) (cons (car pre) tail))))
-
-  ;; Tail-recursive loop updating the nearest binding of n to v.
-  (def- set-env-loop ((env (list (pair str Val))) (n str) (v Val) (pre (list (pair str Val)))) -> (list (pair str Val))
+  ;; env with the nearest binding of n set to v; `pre` holds the bindings already passed, reversed.
+  (def- set-env ((env (list (pair str Val))) (n str) (v Val) (pre (list (pair str Val)))) -> (list (pair str Val))
     (cond ((null env) (error (cat "audio_rt.eval: assignment to unbound '" n "'")))
-          ((equal (car (car env)) n) (rev-app-env pre (cons (cons n v) (cdr env))))
-          (t (set-env-loop (cdr env) n v (cons (car env) pre)))))
-
-  ;; env with the nearest binding of n set to v.
-  (def- set-env ((env (list (pair str Val))) (n str) (v Val)) -> (list (pair str Val))
-    (set-env-loop env n v nil))
+          ((equal (car (car env)) n) (rev-onto pre (cons (cons n v) (cdr env))))
+          (t (set-env (cdr env) n v (cons (car env) pre)))))
 
   ;; Execute one statement.
   (def- exec1 ((c Ctx) (s St) (st ir/Stmt)) -> St
     (match st
       ((ir/SLet n _ e) (st-with-env s (cons (cons n (ev c s e)) (st-env s))))
-      ((ir/SSet n e) (st-with-env s (set-env (st-env s) n (ev c s e))))
+      ((ir/SSet n e) (st-with-env s (set-env (st-env s) n (ev c s e) nil)))
       ((ir/SStore ty rn idx v)
        (let ((i (ix s idx)) (val (ev c s v)))
          (if (and (i16-region-p c rn) (not (i16-ok-p val)))
@@ -506,80 +495,58 @@
   (def- cursor-error ((k ir/Kernel) (p Prims) (names (list str))) -> str
     (if (null names)
       ""
-      (let ((cur (map-get (prims-cursors p) (car names)))
-            (n
-              (if-some (r (ir/kernel-find-region k (car names)))
-                (ir/region-count r)
-                0)))
+      (let ((cur (map-get (prims-cursors p) (car names))) (n (line-cap k (car names))))
         (if (or (null cur) (fx< cur 0) (fx>= cur n)) (cat "delay line '" (car names) "' has no cursor in [0, N)")
           (cursor-error k p (cdr names))))))
 
-  ;; Delay-line write sets along a program point: lines written on every path (must) and on some path (may).
-  (struct Wsets (must (list str)) (may (list str)))
+  ;; The delay-read order walk at a program point: lines written on every path (must) and on some path (may), and
+  ;; the first line whose read order is mixed ("" when none).
+  (struct Ord (must (list str)) (may (list str)) (err str))
 
-  ;; The first delay read in an expression whose line is written before it on some paths but not all, or "".
-  (def- order-expr ((w Wsets) (e ir/Expr)) -> str
-    (let ((ls (ih/used-delays-expr e nil)))
-      (mixed-line w ls)))
+  ;; The first delay line read by an expression that is written before it on some paths (may) but not all (must).
+  (def- order-expr ((o Ord) (e ir/Expr)) -> Ord (ord-with-err o (mixed-line o (ih/used-delays-expr e nil))))
 
-  ;; The first of the lines read whose order is mixed: written on some path (may) but not every path (must).
-  (def- mixed-line ((w Wsets) (ls (list str))) -> str
+  ;; The first of the lines read whose order is mixed, or "".
+  (def- mixed-line ((o Ord) (ls (list str))) -> str
     (cond ((null ls) "")
-          ((and (not (null (member (car ls) (wsets-may w)))) (null (member (car ls) (wsets-must w)))) (car ls))
-          (t (mixed-line w (cdr ls)))))
+          ((and (not (null (member (car ls) (ord-may o)))) (null (member (car ls) (ord-must o)))) (car ls))
+          (t (mixed-line o (cdr ls)))))
 
   ;; The union of two line lists.
   (def- union ((xs (list str)) (ys (list str))) -> (list str)
     (cond ((null xs) ys) ((null (member (car xs) ys)) (union (cdr xs) (cons (car xs) ys))) (t (union (cdr xs) ys))))
 
-  ;; Tail-recursive accumulator for intersection of two line lists.
-  (def- inter-loop ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
-    (cond ((null xs) (reverse acc))
-          ((null (member (car xs) ys)) (inter-loop (cdr xs) ys acc))
-          (t (inter-loop (cdr xs) ys (cons (car xs) acc)))))
-
-  ;; The intersection of two line lists.
-  (def- inter ((xs (list str)) (ys (list str))) -> (list str)
-    (inter-loop xs ys nil))
-
-  ;; The write sets after an order walk, or the offending line in err ("" when none).
-  (struct Ord (w Wsets) (err str))
+  ;; The lines of xs that are also in ys, reversed onto acc.
+  (def- inter ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (inter (cdr xs) ys (if (null (member (car xs) ys)) acc (cons (car xs) acc)))))
 
   ;; Walk statements for the delay-read order rule of section 5.4: every read site must see its line written
-  ;; before it on every path (write first) or on none (read first), loop back edges included. Returns the write
-  ;; sets after the statements, or the offending line name in err.
-  (def- order-stmts ((w Wsets) (ss (list ir/Stmt))) -> Ord
-    (if (null ss) (make-ord w "")
-      (let ((r (order-stmt w (car ss))))
-        (if (equal (ord-err r) "") (order-stmts (ord-w r) (cdr ss)) r))))
+  ;; before it on every path (write first) or on none (read first), loop back edges included. The walk stops at
+  ;; the first offending line.
+  (def- order-stmts ((o Ord) (ss (list ir/Stmt))) -> Ord
+    (if (or (null ss) (not (equal (ord-err o) ""))) o (order-stmts (order-stmt o (car ss)) (cdr ss))))
 
   ;; One statement of the order walk.
-  (def- order-stmt ((w Wsets) (st ir/Stmt)) -> Ord
+  (def- order-stmt ((o Ord) (st ir/Stmt)) -> Ord
     (match st
       ((ir/SDelayWrite ln v)
-       (let ((e (order-expr w v))) (if (equal e "") (make-ord (make-wsets (union (list ln) (wsets-must w)) (union (list ln) (wsets-may w))) "") (make-ord w e))))
+       (make-ord (union (list ln) (ord-must o)) (union (list ln) (ord-may o)) (ord-err (order-expr o v))))
       ((ir/SIf cnd th el)
-       (let ((e (order-expr w cnd)))
-         (if (not (equal e "")) (make-ord w e)
-           (let* ((a (order-stmts w th)) (b (order-stmts w el)))
-             (cond ((not (equal (ord-err a) "")) a)
-                   ((not (equal (ord-err b) "")) b)
-                   (t (make-ord (make-wsets (inter (wsets-must (ord-w a)) (wsets-must (ord-w b))) (union (wsets-may (ord-w a)) (wsets-may (ord-w b)))) "")))))))
-      ((ir/SFor _ n body) (if (fx<= n 0) (make-ord w "") (order-loop w body nil (fx>= n 2) t)))
-      ((ir/SLoopExit _ m ex body) (if (fx<= m 0) (make-ord w "") (order-loop w body (list ex) (fx>= m 2) nil)))
-      ((or (ir/SLet _ _ e) (ir/SSet _ e) (ir/SStore _ _ _ e) (ir/SOut _ e)) (make-ord w (order-expr w e)))))
+       (let* ((c (order-expr o cnd)) (a (order-stmts c th)) (b (order-stmts c el)))
+         (make-ord (inter (ord-must a) (ord-must b) nil) (union (ord-may a) (ord-may b))
+                   (if (equal (ord-err a) "") (ord-err b) (ord-err a)))))
+      ((ir/SFor _ n body) (if (fx<= n 0) o (order-loop o body nil (fx>= n 2) t)))
+      ((ir/SLoopExit _ m ex body) (if (fx<= m 0) o (order-loop o body (list ex) (fx>= m 2) nil)))
+      ((or (ir/SLet _ _ e) (ir/SSet _ e) (ir/SStore _ _ _ e) (ir/SOut _ e)) (order-expr o e))))
 
   ;; A loop of the order walk: when it can repeat, its body and exit test see the body's writes as possible; a counted loop (runs-once) adds the body's must writes afterwards, an early-exit loop only its may writes.
-  (def- order-loop ((w Wsets) (body (list ir/Stmt)) (exits (list ir/Expr)) (repeats bool) (runs-once bool)) -> Ord
-    (let* ((first (order-stmts w body))
-           (may-body (wsets-may (ord-w first)))
-           (w2 (if repeats (make-wsets (wsets-must w) (union may-body (wsets-may w))) w))
-           (again (order-stmts w2 body))
-           (e (if (null exits) "" (order-expr w2 (car exits)))))
-      (cond ((not (equal (ord-err first) "")) first)
-            ((not (equal (ord-err again) "")) again)
-            ((not (equal e "")) (make-ord w e))
-            (t (make-ord (make-wsets (if runs-once (wsets-must (ord-w first)) (wsets-must w)) (union may-body (wsets-may w))) "")))))
+  (def- order-loop ((o Ord) (body (list ir/Stmt)) (exits (list ir/Expr)) (repeats bool) (runs-once bool)) -> Ord
+    (let* ((first (order-stmts o body))
+           (may (union (ord-may first) (ord-may o)))
+           (o2 (if repeats (ord-with-may o may) o))
+           (again (order-stmts o2 body))
+           (last (if (or (null exits) (not (equal (ord-err again) ""))) again (order-expr o2 (car exits)))))
+      (make-ord (if runs-once (ord-must first) (ord-must o)) may (ord-err (if (equal (ord-err first) "") last first)))))
 
   ;; Why the frame inputs or block buffers do not fit the step, or "": a frame step gets one input per declared port, and a block step one buffer of exactly B frames per declared port.
   (def- shape-error ((st ir/Step) (p Prims)) -> str
@@ -604,8 +571,8 @@
             ((not (and (f32-values-p (prims-inputs p)) (blocks-ok-p (prims-blocks p)))) (res/Err "audio_rt.eval: an input is not an f32 sample"))
             ((not (equal ce "")) (res/Err (cat "audio_rt.eval: " ce)))
             ((not (equal (shape-error st p) "")) (res/Err (cat "audio_rt.eval: " (shape-error st p))))
-            ((not (equal (ord-err (order-stmts (make-wsets nil nil) (ir/step-body st))) ""))
-             (res/Err (cat "audio_rt.eval: delay line '" (ord-err (order-stmts (make-wsets nil nil) (ir/step-body st)))
+            ((not (equal (ord-err (order-stmts (make-ord nil nil "") (ir/step-body st))) ""))
+             (res/Err (cat "audio_rt.eval: delay line '" (ord-err (order-stmts (make-ord nil nil "") (ir/step-body st)))
                            "' is read both before and after a write in this invocation")))
             (t (let ((s (exec (make-ctx k st p) (make-st nil slab (map) nil) (ir/step-body st))))
                  (res/Ok (make-run (st-slab s) (st-outs s)))))))))

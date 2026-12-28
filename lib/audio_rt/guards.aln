@@ -30,17 +30,16 @@
   ;; Per-scratch-region tracking within a step invocation: persistent regions stored into the scratch region and whether it may carry unguarded float bit patterns from `BitsFI`.
   (struct ScratchInfo (name str) (deps (list str)) (raw-fbits bool))
 
-  ;; Read-only step context shared across statement and expression walks.
+  ;; Read-only context shared across statement and expression walks: region metadata, the step's port deps, index and node, which bit casts the kernel uses, and its region count.
   (struct Ctx (rmeta (list RegMeta)) (port-deps (list (list str))) (step-idx i64) (step-node str) (has-bitsif bool)
     (has-bitsfi bool) (nr i64))
 
-  ;; Result returned by walking a statement list: updated env, scratch deps, persistent raw-fbits set, edges, recorded writes `(region . guarded-p)`, `BitsIF` errors (reversed), and output-port dependencies.
+  ;; Persistent deps of each step's output ports, by step index.
+  (type StepOuts (list (pair i64 (list (pair i64 (list str))))))
+
+  ;; Walk state at a program point: locals, scratch deps, persistent raw-fbits set, edges, recorded writes `(region . guarded-p)`, `BitsIF` errors (reversed), and output-port dependencies. Within a statement list the current locals travel beside the state, whose `env` is set when the list ends.
   (struct Walk (env (list LocInfo)) (sdeps (list ScratchInfo)) (rpers (list str)) (edges (list Edge))
     (writes (list (pair str bool))) (errs (list str)) (out-deps (list (pair i64 (list str)))))
-
-  ;; Accumulated result across all steps of one kernel walk pass.
-  (struct StepAcc (all-outs (list (pair i64 (list (pair i64 (list str)))))) (rpers (list str)) (edges (list Edge))
-    (writes (list (pair str bool))) (errs (list str)))
 
   ;; Build precomputed metadata for user persistent (`KState`, non-`_sched`) and `KScratch` regions of a kernel.
   (def- build-reg-meta ((rs (list ir/Region)) (acc (list RegMeta))) -> (list RegMeta)
@@ -96,15 +95,19 @@
   (def- loc-find ((env (list LocInfo)) (n str)) -> (? LocInfo)
     (cond ((null env) nil) ((equal (locinfo-name (car env)) n) (car env)) (t (loc-find (cdr env) n))))
 
-  ;; Update nearest binding of `n` in `env`.
-  (def- loc-set ((env (list LocInfo)) (n str) (deps (list str)) (g bool) (rf bool)) -> (list LocInfo)
+  ;; Replace the nearest binding of `li`'s name in `env`.
+  (def- loc-set ((env (list LocInfo)) (li LocInfo)) -> (list LocInfo)
     (cond ((null env) nil)
-          ((equal (locinfo-name (car env)) n) (cons (make-locinfo n deps g rf) (cdr env)))
-          (t (cons (car env) (loc-set (cdr env) n deps g rf)))))
+          ((equal (locinfo-name (car env)) (locinfo-name li)) (cons li (cdr env)))
+          (t (cons (car env) (loc-set (cdr env) li)))))
 
-  ;; Drop `n` leading entries from `env`.
-  (def- loc-drop ((env (list LocInfo)) (n i64)) -> (list LocInfo)
-    (if (or (fx<= n 0) (null env)) env (loc-drop (cdr env) (fx- n 1))))
+  ;; Drop leading entries from `env`, whose length is `have`, until `want` remain.
+  (def- loc-drop ((env (list LocInfo)) (have i64) (want i64)) -> (list LocInfo)
+    (if (or (fx<= have want) (null env)) env (loc-drop (cdr env) (fx- have 1) want)))
+
+  ;; The locals of `w` without those declared since its environment had `n` entries.
+  (def- outer-env ((w Walk) (n i64)) -> (list LocInfo)
+    (let ((env (walk-env w))) (loc-drop env (len env) n)))
 
   ;; Merge two branch environments of equal length: union deps, intersect guarded flags, union raw-fbits taint.
   (def- loc-merge ((a (list LocInfo)) (b (list LocInfo))) -> (list LocInfo)
@@ -127,16 +130,16 @@
   (def- scratch-raw-fbits-of ((sd (list ScratchInfo)) (rn str)) -> bool
     (if-some (si (scratch-find sd rn)) (scratchinfo-raw-fbits si) nil))
 
-  ;; Update scratch region `rn` in `sd`, replacing when one store rewrites every element or joining otherwise.
+  ;; Update scratch region `rn` in `sd`, replacing when one store rewrites every element or joining otherwise; `sd` itself when nothing changes.
+  ;; The unchanged-facts shortcut keeps the set membership of the deps, though their list order may differ from a rebuilt union.
   (def- scratch-update ((sd (list ScratchInfo)) (rn str) (ds (list str)) (rf bool) (replace bool)) -> (list ScratchInfo)
-    (cond ((null sd) (list (make-scratchinfo rn ds rf)))
-          ((equal (scratchinfo-name (car sd)) rn)
-           (let ((old (car sd)))
-             (cons (if replace
-                     (make-scratchinfo rn ds rf)
-                     (make-scratchinfo rn (sunion (scratchinfo-deps old) ds) (or (scratchinfo-raw-fbits old) rf)))
-                   (cdr sd))))
-          (t (cons (car sd) (scratch-update (cdr sd) rn ds rf replace)))))
+    (if (null sd) (list (make-scratchinfo rn ds rf))
+      (let* ((old (car sd)) (od (scratchinfo-deps old)) (orf (scratchinfo-raw-fbits old)))
+        (cond ((not (equal (scratchinfo-name old) rn))
+               (let ((rest (scratch-update (cdr sd) rn ds rf replace))) (if (eq rest (cdr sd)) sd (cons old rest))))
+              (replace (cons (make-scratchinfo rn ds rf) (cdr sd)))
+              ((and (or orf (not rf)) (subset-p ds od)) sd)
+              (t (cons (make-scratchinfo rn (sunion od ds) (or orf rf)) (cdr sd)))))))
 
   ;; Join two scratch tracking lists by unioning deps and ORing raw-fbits per scratch region.
   (def- scratch-merge ((a (list ScratchInfo)) (b (list ScratchInfo))) -> (list ScratchInfo)
@@ -181,8 +184,7 @@
       ((ir/XFBin (ir/FPmax) _ a b)
        (or (and (guarded-expr-p env a) (finite-const-p b)) (and (finite-const-p a) (guarded-expr-p env b))))
       ((ir/XSelect _ _ a b) (and (guarded-expr-p env a) (guarded-expr-p env b)))
-      ((ir/XCvt (ir/CvtS) _ _ _) t)
-      ((ir/XCvt (ir/CvtU) _ _ _) t)
+      ((or (ir/XCvt (ir/CvtS) _ _ _) (ir/XCvt (ir/CvtU) _ _ _)) t)
       ((ir/XCvt (ir/CvtF32F64) _ _ a) (guarded-expr-p env a))
       ((ir/XVar n) (if-some (li (loc-find env n)) (locinfo-guarded li) nil))
       (_ nil)))
@@ -193,77 +195,70 @@
       ((ir/IConst _) nil)
       ((ir/IVar n) (if-some (li (loc-find env n)) (locinfo-raw-fbits li) nil))
       ((ir/IAdd a b) (or (iexpr-raw-fbits-p env a) (iexpr-raw-fbits-p env b)))
-      ((ir/IMulc _ a) (iexpr-raw-fbits-p env a))
-      ((ir/IMask _ a) (iexpr-raw-fbits-p env a))
-      ((ir/IClamp _ _ a) (iexpr-raw-fbits-p env a))))
+      ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IClamp _ _ a)) (iexpr-raw-fbits-p env a))))
 
   ;; True when expression `e` may carry unguarded float bit patterns encoded via `BitsFI` (directly or through locals, scratch regions, persistent integer words, index expressions, selects, integer ops, or lane ops).
-  (def- expr-raw-fbits-p ((env (list LocInfo)) (sdeps (list ScratchInfo)) (rp (list str)) (e ir/Expr)) -> bool
+  (def- expr-raw-fbits-p ((env (list LocInfo)) (w Walk) (e ir/Expr)) -> bool
     (match e
       ((ir/XCvt (ir/BitsFI) _ _ (ir/XFUn (ir/FCanon) _ inner)) (not (guarded-expr-p env inner)))
       ((ir/XCvt (ir/BitsFI) _ _ inner) (not (guarded-expr-p env inner)))
-      ((ir/XVar n) (if-some (li (loc-find env n)) (locinfo-raw-fbits li) nil))
-      ((ir/XLoad _ rn _)
-       (or (and (not (null sdeps)) (scratch-raw-fbits-of sdeps rn))
-           (and (not (null rp)) (not (null (member rn rp))))))
-      ((ir/XSelect _ _ a b) (or (expr-raw-fbits-p env sdeps rp a) (expr-raw-fbits-p env sdeps rp b)))
-      ((ir/XIBin _ _ a b) (or (expr-raw-fbits-p env sdeps rp a) (expr-raw-fbits-p env sdeps rp b)))
-      ((ir/XIUn _ _ a) (expr-raw-fbits-p env sdeps rp a))
-      ((ir/XSplat _ a) (expr-raw-fbits-p env sdeps rp a))
-      ((ir/XExtract _ _ a) (expr-raw-fbits-p env sdeps rp a))
-      ((ir/XInsert _ _ a v) (or (expr-raw-fbits-p env sdeps rp a) (expr-raw-fbits-p env sdeps rp v)))
-      ((ir/XHadd _ a) (expr-raw-fbits-p env sdeps rp a))
+      ((ir/XVar n)
+        (if-some (li (loc-find env n)) (locinfo-raw-fbits li) nil))
+      ((ir/XLoad _ rn _) (or (scratch-raw-fbits-of (walk-sdeps w) rn) (not (null (member rn (walk-rpers w))))))
+      ((or (ir/XSelect _ _ a b) (ir/XIBin _ _ a b) (ir/XInsert _ _ a b))
+       (or (expr-raw-fbits-p env w a) (expr-raw-fbits-p env w b)))
+      ((or (ir/XIUn _ _ a) (ir/XSplat _ a) (ir/XExtract _ _ a) (ir/XHadd _ a)) (expr-raw-fbits-p env w a))
       ((ir/XIdx ix) (iexpr-raw-fbits-p env ix))
       (_ nil)))
+
+  ;; Accumulate the persistent regions a local depends on onto `acc`.
+  (def- loc-deps-acc ((env (list LocInfo)) (n str) (acc (list str))) -> (list str)
+    (if-some (li (loc-find env n)) (sunion (locinfo-deps li) acc) acc))
 
   ;; Accumulate persistent regions read by an index expression onto `acc`.
   (def- iexpr-deps-acc ((env (list LocInfo)) (ix ir/IExpr) (acc (list str))) -> (list str)
     (match ix
       ((ir/IConst _) acc)
-      ((ir/IVar n)
-        (if-some (li (loc-find env n)) (sunion (locinfo-deps li) acc) acc))
+      ((ir/IVar n) (loc-deps-acc env n acc))
       ((ir/IAdd a b) (iexpr-deps-acc env b (iexpr-deps-acc env a acc)))
-      ((ir/IMulc _ a) (iexpr-deps-acc env a acc))
-      ((ir/IMask _ a) (iexpr-deps-acc env a acc))
-      ((ir/IClamp _ _ a) (iexpr-deps-acc env a acc))))
+      ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IClamp _ _ a)) (iexpr-deps-acc env a acc))))
+
+  ;; Accumulate the persistent deps of input port `pt` onto `acc`.
+  (def- port-deps-acc ((pds (list (list str))) (pt i64) (acc (list str))) -> (list str)
+    (if (and (fx>= pt 0) (fx< pt (len pds))) (sunion (nth pt pds) acc) acc))
 
   ;; Accumulate persistent regions read by an expression (including scratch-carried and port deps) onto `acc`.
-  (def- expr-deps-acc ((rmeta (list RegMeta)) (env (list LocInfo)) (sdeps (list ScratchInfo))
-                       (port-deps (list (list str))) (e ir/Expr) (acc (list str))) -> (list str)
+  (def- expr-deps-acc ((ctx Ctx) (env (list LocInfo)) (w Walk) (e ir/Expr) (acc (list str))) -> (list str)
     (match e
-      ((ir/XF32 _) acc)
-      ((ir/XF64 _) acc)
-      ((ir/XInt _ _) acc)
-      ((ir/XVar n)
-        (if-some (li (loc-find env n)) (sunion (locinfo-deps li) acc) acc))
+      ((ir/XVar n) (loc-deps-acc env n acc))
       ((ir/XLoad _ rn ix)
-       (let ((acc1 (if-some (rm (reg-find rmeta rn))
-                     (if (regmeta-is-persist rm) (sadd rn acc) (sunion (scratch-deps-of sdeps rn) acc))
+       (let ((acc1 (if-some (rm (reg-find (ctx-rmeta ctx) rn))
+                     (if (regmeta-is-persist rm) (sadd rn acc) (sunion (scratch-deps-of (walk-sdeps w) rn) acc))
                      acc)))
          (iexpr-deps-acc env ix acc1)))
       ((ir/XIdx ix) (iexpr-deps-acc env ix acc))
-      ((ir/XIn pt) (if (and (fx>= pt 0) (fx< pt (len port-deps))) (sunion (nth pt port-deps) acc) acc))
-      ((ir/XDelayRead ln d) (expr-deps-acc rmeta env sdeps port-deps d (sadd ln acc)))
-      ((ir/XBlockIn pt j)
-       (let ((acc1 (if (and (fx>= pt 0) (fx< pt (len port-deps))) (sunion (nth pt port-deps) acc) acc)))
-         (iexpr-deps-acc env j acc1)))
-      (_ (ir/fold-sub (x acc) e (expr-deps-acc rmeta env sdeps port-deps x acc)))))
+      ((ir/XIn pt) (port-deps-acc (ctx-port-deps ctx) pt acc))
+      ((ir/XDelayRead ln d) (expr-deps-acc ctx env w d (sadd ln acc)))
+      ((ir/XBlockIn pt j) (iexpr-deps-acc env j (port-deps-acc (ctx-port-deps ctx) pt acc)))
+      (_ (ir/fold-sub (x acc) e (expr-deps-acc ctx env w x acc)))))
 
   ;; Accumulate unguarded state-dependent `BitsIF` violations in `e` onto `er`.
-  (def- check-bitsif-acc ((ctx Ctx) (env (list LocInfo)) (sd (list ScratchInfo)) (e ir/Expr) (in-guard bool)
+  (def- check-bitsif-acc ((ctx Ctx) (env (list LocInfo)) (w Walk) (e ir/Expr) (in-guard bool)
                           (er (list str))) -> (list str)
     (match e
-      ((ir/XGuard _ a r)
-       (check-bitsif-acc ctx env sd r nil (check-bitsif-acc ctx env sd a (finite-const-p r) er)))
+      ((ir/XGuard _ a r) (check-bitsif-acc ctx env w r nil (check-bitsif-acc ctx env w a (finite-const-p r) er)))
       ((ir/XCvt (ir/BitsIF) _ _ a)
-       (let ((er1 (if (and (not in-guard)
-                           (not (null (expr-deps-acc (ctx-rmeta ctx) env sd (ctx-port-deps ctx) a nil))))
-                    (cons (cat "step " (str (ctx-step-idx ctx)) " (" (ctx-step-node ctx)
-                               "): state-dependent BitsIF must be directly wrapped in a finite XGuard")
-                          er)
-                    er)))
-         (check-bitsif-acc ctx env sd a nil er1)))
-      (_ (ir/fold-sub (x er) e (check-bitsif-acc ctx env sd x nil er)))))
+       (check-bitsif-acc ctx env w a nil
+         (if (or in-guard (null (expr-deps-acc ctx env w a nil))) er
+           (cons (cat "step " (str (ctx-step-idx ctx)) " (" (ctx-step-node ctx)
+                      "): state-dependent BitsIF must be directly wrapped in a finite XGuard")
+                 er))))
+      (_ (ir/fold-sub (x er) e (check-bitsif-acc ctx env w x nil er)))))
+
+  ;; Record the `BitsIF` violations of `e` in `w`.
+  (def- note-bitsif ((ctx Ctx) (env (list LocInfo)) (w Walk) (e ir/Expr)) -> Walk
+    (let ((er (if (ctx-has-bitsif ctx) (check-bitsif-acc ctx env w e nil (walk-errs w)) (walk-errs w))))
+      (if (eq er (walk-errs w)) w (walk-with-errs w er))))
 
   ;; Add edges `src -> dst` for every `src` in `srcs`.
   (def- add-edges ((srcs (list str)) (dst str) (acc (list Edge))) -> (list Edge)
@@ -301,135 +296,103 @@
                     (subset-p (locinfo-deps y) (locinfo-deps x))
                     (env-subsumed-p (cdr out-env) (cdr env-in)))))))
 
-  ;; Iterate a counted `SFor` loop body to a monotone fixpoint over `env-in`, `sd-in`, and `rp-in`.
-  (def- walk-for-fp ((ctx Ctx) (cond-deps (list str)) (is-cond bool) (fl2 (list (pair str i64)))
-                     (body (list ir/Stmt)) (env-in (list LocInfo)) (env-len i64) (sd-in (list ScratchInfo))
-                     (rp-in (list str)) (ed (list Edge)) (wr (list (pair str bool))) (er (list str))
-                     (od (list (pair i64 (list str)))) (fuel i64)) -> Walk
-    (let* ((r (walk-stmts ctx cond-deps is-cond fl2 body env-in sd-in rp-in ed wr er od))
-           (out-env (loc-drop (walk-env r) (fx- (len (walk-env r)) env-len)))
-           (out-sd (walk-sdeps r))
-           (out-rp (walk-rpers r)))
-      (cond
-        ((and (env-subsumed-p out-env env-in) (scratch-subsumed-p out-sd sd-in)
-              (or (not (ctx-has-bitsfi ctx)) (subset-p out-rp rp-in)))
-         (make-walk out-env out-sd out-rp (walk-edges r) (walk-writes r) (walk-errs r) (walk-out-deps r)))
-        ((fx<= fuel 1)
-         (make-walk (loc-merge env-in out-env) (scratch-merge sd-in out-sd) out-rp
-                    (walk-edges r) (walk-writes r) (walk-errs r) (walk-out-deps r)))
-        (t (walk-for-fp ctx cond-deps is-cond fl2 body (loc-merge env-in out-env) env-len
-                        (scratch-merge sd-in out-sd) out-rp (walk-edges r) (walk-writes r) (walk-errs r)
-                        (walk-out-deps r) (fx- fuel 1))))))
+  ;; Tracking info of local `n` holding the value of `e`, under predicate deps `cond-deps`.
+  (def- loc-of ((ctx Ctx) (cond-deps (list str)) (env (list LocInfo)) (w Walk) (n str) (e ir/Expr)) -> LocInfo
+    (make-locinfo n (expr-deps-acc ctx env w e cond-deps) (guarded-expr-p env e)
+                  (and (ctx-has-bitsfi ctx) (expr-raw-fbits-p env w e))))
 
-  ;; Iterate an early-exit `SLoopExit` loop (exit test + body) to a monotone fixpoint over `env-in`, `sd-in`, `rp-in`.
-  (def- walk-exit-fp ((ctx Ctx) (cond-deps (list str)) (for-loops (list (pair str i64))) (ex ir/Expr)
-                      (body (list ir/Stmt)) (env-in (list LocInfo)) (env-len i64) (sd-in (list ScratchInfo))
-                      (rp-in (list str)) (ed (list Edge)) (wr (list (pair str bool))) (er (list str))
-                      (od (list (pair i64 (list str)))) (fuel i64)) -> Walk
-    (let* ((cd (expr-deps-acc (ctx-rmeta ctx) env-in sd-in (ctx-port-deps ctx) ex cond-deps))
-           (er0 (if (ctx-has-bitsif ctx) (check-bitsif-acc ctx env-in sd-in ex nil er) er))
-           (r (walk-stmts ctx cd t for-loops body env-in sd-in rp-in ed wr er0 od))
-           (out-env (loc-drop (walk-env r) (fx- (len (walk-env r)) env-len)))
-           (out-sd (walk-sdeps r))
-           (out-rp (walk-rpers r)))
-      (cond
-        ((and (env-subsumed-p out-env env-in) (scratch-subsumed-p out-sd sd-in)
-              (or (not (ctx-has-bitsfi ctx)) (subset-p out-rp rp-in)))
-         (make-walk env-in sd-in out-rp (walk-edges r) (walk-writes r) (walk-errs r) (walk-out-deps r)))
-        ((fx<= fuel 1)
-         (make-walk (loc-merge env-in out-env) (scratch-merge sd-in out-sd) out-rp
-                    (walk-edges r) (walk-writes r) (walk-errs r) (walk-out-deps r)))
-        (t (walk-exit-fp ctx cond-deps for-loops ex body (loc-merge env-in out-env) env-len
-                         (scratch-merge sd-in out-sd) out-rp (walk-edges r) (walk-writes r) (walk-errs r)
-                         (walk-out-deps r) (fx- fuel 1))))))
+  ;; `w` with the locals, scratch deps and raw-fbits of a loop head or branch.
+  (def- walk-at ((w Walk) (env (list LocInfo)) (sd (list ScratchInfo)) (rp (list str))) -> Walk
+    (make-walk env sd rp (walk-edges w) (walk-writes w) (walk-errs w) (walk-out-deps w)))
 
-  ;; Walk statements accumulating scratch deps, persistent raw-fbits, edges, writes, BitsIF errors, and output deps.
+  ;; Iterate a loop to a monotone fixpoint over the locals `env`, scratch deps and raw-fbits at its head: a counted
+  ;; body (no `exits`; the result may still hold its locals), or an early-exit loop whose exit test runs before each
+  ;; iteration and guards its writes.
+  (def- walk-loop-fp ((ctx Ctx) (cond-deps (list str)) (is-cond bool) (for-loops (list (pair str i64)))
+                      (exits (list ir/Expr)) (body (list ir/Stmt)) (env (list LocInfo)) (w Walk) (fuel i64)) -> Walk
+    (let* ((counted (null exits)) (sd (walk-sdeps w))
+           (cd (if counted cond-deps (expr-deps-acc ctx env w (car exits) cond-deps)))
+           (w0 (if counted w (note-bitsif ctx env w (car exits))))
+           (r (walk-stmts ctx cd (or is-cond (not counted)) for-loops body env w0)) (out (outer-env r (len env)))
+           (stable (and (env-subsumed-p out env) (scratch-subsumed-p (walk-sdeps r) sd)
+                        (or (not (ctx-has-bitsfi ctx)) (subset-p (walk-rpers r) (walk-rpers w))))))
+      (if stable
+        (if counted r (walk-at r env sd (walk-rpers r)))
+        (let ((next (walk-at r (loc-merge env out) (scratch-merge sd (walk-sdeps r)) (walk-rpers r))))
+          (if (fx<= fuel 1) next
+            (walk-loop-fp ctx cond-deps is-cond for-loops exits body (walk-env next) next (fx- fuel 1)))))))
+
+  ;; Iteration bound for a loop fixpoint with `n` enclosing locals.
+  (def- loop-fuel ((ctx Ctx) (n i64)) -> i64
+    (let ((nr (ctx-nr ctx))) (fx+ (fx* (fx+ 2 (fx+ n nr)) (fx+ 2 nr)) 2)))
+
+  ;; Walk statements in order from the locals `env`.
   (def- walk-stmts ((ctx Ctx) (cond-deps (list str)) (is-cond bool) (for-loops (list (pair str i64)))
-                    (ss (list ir/Stmt)) (env (list LocInfo)) (sd (list ScratchInfo)) (rp (list str))
-                    (ed (list Edge)) (wr (list (pair str bool))) (er (list str))
-                    (od (list (pair i64 (list str))))) -> Walk
-    (if (null ss) (make-walk env sd rp ed wr er od)
-      (let ((rmeta (ctx-rmeta ctx)) (pdeps (ctx-port-deps ctx)) (hbif (ctx-has-bitsif ctx)) (hbfi (ctx-has-bitsfi ctx)))
-        (match (car ss)
-          ((ir/SLet n _ e)
-           (let ((ds (expr-deps-acc rmeta env sd pdeps e cond-deps))
-                 (g (guarded-expr-p env e))
-                 (rf (if hbfi (expr-raw-fbits-p env sd rp e) nil))
-                 (er1 (if hbif (check-bitsif-acc ctx env sd e nil er) er)))
-             (walk-stmts ctx cond-deps is-cond for-loops (cdr ss) (cons (make-locinfo n ds g rf) env)
-                         sd rp ed wr er1 od)))
-          ((ir/SSet n e)
-           (let ((ds (expr-deps-acc rmeta env sd pdeps e cond-deps))
-                 (g (guarded-expr-p env e))
-                 (rf (if hbfi (expr-raw-fbits-p env sd rp e) nil))
-                 (er1 (if hbif (check-bitsif-acc ctx env sd e nil er) er)))
-             (walk-stmts ctx cond-deps is-cond for-loops (cdr ss) (loc-set env n ds g rf) sd rp ed wr er1 od)))
-          ((ir/SStore ty rn ix v)
-           (let ((er1 (if hbif (check-bitsif-acc ctx env sd v nil er) er)))
-             (if-some (rm (reg-find rmeta rn))
-               (let ((ds (iexpr-deps-acc env ix (expr-deps-acc rmeta env sd pdeps v cond-deps)))
-                     (rf (if hbfi (expr-raw-fbits-p env sd rp v) nil)))
-                 (if (regmeta-is-persist rm)
-                   (let* ((full (and (not is-cond) (full-rewrite-p (regmeta-count rm) ty ix for-loops)))
-                          (ed1 (add-edges (if full ds (sadd rn ds)) rn ed))
-                          (is-f (regmeta-is-float rm))
-                          (wr1 (cond (is-f (cons (cons rn (guarded-expr-p env v)) wr))
-                                     (rf (cons (cons rn nil) wr))
-                                     (t wr)))
-                          (rp1 (if (and (not is-f) rf) (sadd rn rp) rp)))
-                     (walk-stmts ctx cond-deps is-cond for-loops (cdr ss) env sd rp1 ed1 wr1 er1 od))
-                   ;; A loop-indexed sweep rewrites one element per iteration, so only a single whole-region store replaces.
-                   (let* ((whole (and (not is-cond) (iconst0-p ix) (fx= (ir/ty-lanes ty) (regmeta-count rm))))
-                          (sd1 (scratch-update sd rn ds rf whole)))
-                     (walk-stmts ctx cond-deps is-cond for-loops (cdr ss) env sd1 rp ed wr er1 od))))
-               (walk-stmts ctx cond-deps is-cond for-loops (cdr ss) env sd rp ed wr er1 od))))
-          ((ir/SDelayWrite ln v)
-           (let* ((ds (expr-deps-acc rmeta env sd pdeps v cond-deps))
-                  (er1 (if hbif (check-bitsif-acc ctx env sd v nil er) er))
-                  (ed1 (add-edges (if is-cond (sadd ln ds) ds) ln ed))
-                  (wr1 (cons (cons ln (guarded-expr-p env v)) wr)))
-             (walk-stmts ctx cond-deps is-cond for-loops (cdr ss) env sd rp ed1 wr1 er1 od)))
-          ((ir/SOut pt e)
-           (let ((ds (expr-deps-acc rmeta env sd pdeps e cond-deps))
-                 (er1 (if hbif (check-bitsif-acc ctx env sd e nil er) er)))
-             (walk-stmts ctx cond-deps is-cond for-loops (cdr ss) env sd rp ed wr er1 (add-out-dep od pt ds))))
-          ((ir/SIf c th el)
-           (let* ((cd (expr-deps-acc rmeta env sd pdeps c cond-deps))
-                  (er0 (if hbif (check-bitsif-acc ctx env sd c nil er) er))
-                  (elen (len env))
-                  (r1 (walk-stmts ctx cd t for-loops th env sd rp ed wr er0 od))
-                  (env1 (loc-drop (walk-env r1) (fx- (len (walk-env r1)) elen)))
-                  (r2 (walk-stmts ctx cd t for-loops el env sd rp (walk-edges r1) (walk-writes r1) (walk-errs r1)
-                                  (walk-out-deps r1)))
-                  (env2 (loc-drop (walk-env r2) (fx- (len (walk-env r2)) elen)))
-                  (rp2 (if hbfi (sunion (walk-rpers r1) (walk-rpers r2)) rp)))
-             (walk-stmts ctx cond-deps is-cond for-loops (cdr ss) (loc-merge env1 env2)
-                         (scratch-merge (walk-sdeps r1) (walk-sdeps r2)) rp2 (walk-edges r2) (walk-writes r2)
-                         (walk-errs r2) (walk-out-deps r2))))
-          ((ir/SFor vn n body)
-           (if (fx<= n 0)
-             (walk-stmts ctx cond-deps is-cond for-loops (cdr ss) env sd rp ed wr er od)
-             (let* ((env-in (cons (make-locinfo vn nil nil nil) env))
-                    (elen (len env))
-                    (fl2 (cons (cons vn n) for-loops))
-                    (nr (ctx-nr ctx))
-                    (fuel (fx+ (fx* (fx+ 2 (fx+ elen nr)) (fx+ 2 nr)) 2))
-                    (rf (if (fx>= n 2)
-                          (walk-for-fp ctx cond-deps is-cond fl2 body env-in (fx+ elen 1) sd rp ed wr er od fuel)
-                          (walk-stmts ctx cond-deps is-cond fl2 body env-in sd rp ed wr er od)))
-                    (e2 (loc-drop (walk-env rf) (fx- (len (walk-env rf)) elen))))
-               (walk-stmts ctx cond-deps is-cond for-loops (cdr ss) e2 (walk-sdeps rf) (walk-rpers rf) (walk-edges rf)
-                           (walk-writes rf) (walk-errs rf) (walk-out-deps rf)))))
-          ((ir/SLoopExit vn _ ex body)
-           (let* ((env-in (cons (make-locinfo vn nil nil nil) env))
-                  (elen (len env))
-                  (nr (ctx-nr ctx))
-                  (fuel (fx+ (fx* (fx+ 2 (fx+ elen nr)) (fx+ 2 nr)) 2))
-                  (rf (walk-exit-fp ctx cond-deps for-loops ex body env-in (fx+ elen 1) sd rp ed wr er od fuel))
-                  (e2 (loc-drop (walk-env rf) (fx- (len (walk-env rf)) elen))))
-             (walk-stmts ctx cond-deps is-cond for-loops (cdr ss) (loc-merge env e2)
-                         (scratch-merge sd (walk-sdeps rf)) (walk-rpers rf) (walk-edges rf) (walk-writes rf)
-                         (walk-errs rf) (walk-out-deps rf))))))))
+                    (ss (list ir/Stmt)) (env (list LocInfo)) (w Walk)) -> Walk
+    (if (null ss) (if (eq env (walk-env w)) w (walk-with-env w env))
+      (match (car ss)
+        ((ir/SLet n _ e)
+         (walk-stmts ctx cond-deps is-cond for-loops (cdr ss) (cons (loc-of ctx cond-deps env w n e) env)
+                     (note-bitsif ctx env w e)))
+        ((ir/SSet n e)
+         (walk-stmts ctx cond-deps is-cond for-loops (cdr ss) (loc-set env (loc-of ctx cond-deps env w n e))
+                     (note-bitsif ctx env w e)))
+        (s (let ((r (walk-stmt ctx cond-deps is-cond for-loops s env w)))
+             (walk-stmts ctx cond-deps is-cond for-loops (cdr ss) (walk-env r) r))))))
+
+  ;; Walk one statement other than a local's, accumulating scratch deps, persistent raw-fbits, edges, writes, BitsIF errors, and output deps.
+  (def- walk-stmt ((ctx Ctx) (cond-deps (list str)) (is-cond bool) (for-loops (list (pair str i64)))
+                   (s ir/Stmt) (env (list LocInfo)) (w Walk)) -> Walk
+    (let ((sd (walk-sdeps w)) (rp (walk-rpers w)))
+      (match s
+        ((ir/SStore ty rn ix v)
+         (walk-store ctx cond-deps is-cond for-loops ty rn ix v env (note-bitsif ctx env w v)))
+        ((ir/SDelayWrite ln v)
+         (let ((ds (expr-deps-acc ctx env w v cond-deps)))
+           (make-walk env sd rp (add-edges (if is-cond (sadd ln ds) ds) ln (walk-edges w))
+                      (cons (cons ln (guarded-expr-p env v)) (walk-writes w)) (walk-errs (note-bitsif ctx env w v))
+                      (walk-out-deps w))))
+        ((ir/SOut pt e)
+         (make-walk env sd rp (walk-edges w) (walk-writes w) (walk-errs (note-bitsif ctx env w e))
+                    (add-out-dep (walk-out-deps w) pt (expr-deps-acc ctx env w e cond-deps))))
+        ((ir/SIf c th el)
+         (let* ((cd (expr-deps-acc ctx env w c cond-deps)) (n (len env))
+                (r1 (walk-stmts ctx cd t for-loops th env (note-bitsif ctx env w c)))
+                (r2 (walk-stmts ctx cd t for-loops el env (walk-at r1 env sd rp))))
+           (walk-at r2 (loc-merge (outer-env r1 n) (outer-env r2 n)) (scratch-merge (walk-sdeps r1) (walk-sdeps r2))
+                    (if (ctx-has-bitsfi ctx) (sunion (walk-rpers r1) (walk-rpers r2)) rp))))
+        ((ir/SFor vn n body)
+         (if (fx<= n 0) (walk-at w env sd rp)
+           (let* ((fl2 (cons (cons vn n) for-loops)) (env2 (cons (make-locinfo vn nil nil nil) env)) (elen (len env))
+                  (r (if (fx>= n 2)
+                       (walk-loop-fp ctx cond-deps is-cond fl2 nil body env2 w (loop-fuel ctx elen))
+                       (walk-stmts ctx cond-deps is-cond fl2 body env2 w))))
+             (walk-with-env r (outer-env r elen)))))
+        ((ir/SLoopExit vn _ ex body)
+         (let* ((env2 (cons (make-locinfo vn nil nil nil) env)) (elen (len env))
+                (r (walk-loop-fp ctx cond-deps t for-loops (list ex) body env2 w (loop-fuel ctx elen))))
+           (walk-at r (loc-merge env (cdr (walk-env r))) (scratch-merge sd (walk-sdeps r)) (walk-rpers r))))
+        ((or (ir/SLet _ _ _) (ir/SSet _ _)) w))))
+
+  ;; Walk a store of `v` at `ix` into region `rn`: a persistent region gains edges and a recorded write, and a scratch region carries the value's deps.
+  (def- walk-store ((ctx Ctx) (cond-deps (list str)) (is-cond bool) (for-loops (list (pair str i64)))
+                    (ty ir/Ty) (rn str) (ix ir/IExpr) (v ir/Expr) (env (list LocInfo)) (w Walk)) -> Walk
+    (if-some (rm (reg-find (ctx-rmeta ctx) rn))
+      (let* ((ds (iexpr-deps-acc env ix (expr-deps-acc ctx env w v cond-deps)))
+             (rf (and (ctx-has-bitsfi ctx) (expr-raw-fbits-p env w v))) (is-f (regmeta-is-float rm)))
+        (if (regmeta-is-persist rm)
+          (make-walk env (walk-sdeps w) (if (and rf (not is-f)) (sadd rn (walk-rpers w)) (walk-rpers w))
+                     (add-edges (if (and (not is-cond) (full-rewrite-p (regmeta-count rm) ty ix for-loops)) ds
+                                  (sadd rn ds))
+                                rn (walk-edges w))
+                     (if (or is-f rf) (cons (cons rn (and is-f (guarded-expr-p env v))) (walk-writes w)) (walk-writes w))
+                     (walk-errs w) (walk-out-deps w))
+          ;; A loop-indexed sweep rewrites one element per iteration, so only a single whole-region store replaces.
+          (walk-at w env
+                   (scratch-update (walk-sdeps w) rn ds rf
+                                   (and (not is-cond) (iconst0-p ix) (fx= (ir/ty-lanes ty) (regmeta-count rm))))
+                   (walk-rpers w))))
+      (walk-at w env (walk-sdeps w) (walk-rpers w))))
 
   ;; Record output-port persistent dependencies.
   (def- add-out-dep ((od (list (pair i64 (list str)))) (pt i64) (ds (list str))) -> (list (pair i64 (list str)))
@@ -438,7 +401,7 @@
           (t (cons (car od) (add-out-dep (cdr od) pt ds)))))
 
   ;; Lookup persistent deps of output port `(si, pt)` in `all-outs`.
-  (def- lookup-out-dep ((all-outs (list (pair i64 (list (pair i64 (list str)))))) (si i64) (pt i64)) -> (list str)
+  (def- lookup-out-dep ((all-outs StepOuts) (si i64) (pt i64)) -> (list str)
     (cond ((null all-outs) nil)
           ((fx= (car (car all-outs)) si) (lookup-pt (cdr (car all-outs)) pt))
           (t (lookup-out-dep (cdr all-outs) si pt))))
@@ -448,40 +411,35 @@
     (cond ((null ps) nil) ((fx= (car (car ps)) pt) (cdr (car ps))) (t (lookup-pt (cdr ps) pt))))
 
   ;; Resolve port dep lists from `wire-refs` (each element is `nil` for WireIn or `(step . port)` for WireOut).
-  (def- resolve-port-deps ((wrs (list (? (pair i64 i64)))) (all-outs (list (pair i64 (list (pair i64 (list str))))))
-                           (acc (list (list str)))) -> (list (list str))
+  (def- resolve-port-deps ((wrs (list (? (pair i64 i64)))) (all-outs StepOuts) (acc (list (list str))))
+      -> (list (list str))
     (if (null wrs) (reverse acc)
       (let ((w (car wrs)))
         (resolve-port-deps (cdr wrs) all-outs
                            (cons (if (null w) nil (lookup-out-dep all-outs (car w) (cdr w))) acc)))))
 
-  ;; Walk all steps matching `only-frame` (frame steps first produce output deps, then block/control steps consume them).
-  (def- walk-all-steps ((sts (list ir/Step)) (wrs (list (list (? (pair i64 i64))))) (rmeta (list RegMeta))
-                        (hbif bool) (hbfi bool) (nr i64) (si i64) (only-frame bool)
-                        (all-outs (list (pair i64 (list (pair i64 (list str)))))) (rp (list str))
-                        (ed (list Edge)) (wr (list (pair str bool))) (er (list str))) -> StepAcc
-    (if (null sts) (make-stepacc all-outs rp ed wr er)
+  ;; Walk all steps matching `only-frame` (frame steps first produce output deps, then block/control steps consume them), carrying raw-fbits, edges, writes and errors in `w` from step to step.
+  (def- walk-all-steps ((c Ctx) (sts (list ir/Step)) (wrs (list (list (? (pair i64 i64))))) (si i64) (only-frame bool)
+                        (all-outs StepOuts) (w Walk)) -> (pair StepOuts Walk)
+    (if (null sts) (cons all-outs w)
       (let* ((st (car sts))
              (is-f (match (ir/step-kind st) ((ir/SKFrame) t) (_ nil))))
         (if (not (equal is-f only-frame))
-          (walk-all-steps (cdr sts) (cdr wrs) rmeta hbif hbfi nr (fx+ si 1) only-frame all-outs rp ed wr er)
-          (let* ((pdeps (resolve-port-deps (car wrs) all-outs nil))
-                 (ctx (make-ctx rmeta pdeps si (ir/step-node st) hbif hbfi nr))
-                 (res (walk-stmts ctx nil nil nil (ir/step-body st) nil nil rp ed wr er nil))
-                 (ao2 (if is-f (cons (cons si (walk-out-deps res)) all-outs) all-outs)))
-            (walk-all-steps (cdr sts) (cdr wrs) rmeta hbif hbfi nr (fx+ si 1) only-frame ao2
-                            (walk-rpers res) (walk-edges res) (walk-writes res) (walk-errs res)))))))
+          (walk-all-steps c (cdr sts) (cdr wrs) (fx+ si 1) only-frame all-outs w)
+          (let* ((ctx (make-ctx (ctx-rmeta c) (resolve-port-deps (car wrs) all-outs nil) si (ir/step-node st)
+                                (ctx-has-bitsif c) (ctx-has-bitsfi c) (ctx-nr c)))
+                 (r (walk-stmts ctx nil nil nil (ir/step-body st) nil
+                                (make-walk nil nil (walk-rpers w) (walk-edges w) (walk-writes w) (walk-errs w) nil))))
+            (walk-all-steps c (cdr sts) (cdr wrs) (fx+ si 1) only-frame
+                            (if is-f (cons (cons si (walk-out-deps r)) all-outs) all-outs) r))))))
 
   ;; Walk all steps to a monotone fixpoint over persistent integer regions carrying unguarded `BitsFI` float bits.
-  (def- walk-kernel-fp ((sts (list ir/Step)) (wrs (list (list (? (pair i64 i64))))) (rmeta (list RegMeta))
-                        (hbif bool) (hbfi bool) (nr i64) (rp (list str)) (fuel i64)) -> StepAcc
-    (let* ((p1 (walk-all-steps sts wrs rmeta hbif hbfi nr 0 t nil rp nil nil nil))
-           (p2 (walk-all-steps sts wrs rmeta hbif hbfi nr 0 nil (stepacc-all-outs p1) (stepacc-rpers p1)
-                               (stepacc-edges p1) (stepacc-writes p1) (stepacc-errs p1)))
-           (rp2 (stepacc-rpers p2)))
-      (if (or (not hbfi) (fx<= fuel 1) (subset-p rp2 rp))
-        p2
-        (walk-kernel-fp sts wrs rmeta hbif hbfi nr rp2 (fx- fuel 1)))))
+  (def- walk-kernel-fp ((c Ctx) (sts (list ir/Step)) (wrs (list (list (? (pair i64 i64))))) (rp (list str)) (fuel i64))
+      -> Walk
+    (let* ((p1 (walk-all-steps c sts wrs 0 t nil (make-walk nil nil rp nil nil nil nil)))
+           (w (cdr (walk-all-steps c sts wrs 0 nil (car p1) (cdr p1)))))
+      (if (or (not (ctx-has-bitsfi c)) (fx<= fuel 1) (subset-p (walk-rpers w) rp)) w
+        (walk-kernel-fp c sts wrs (walk-rpers w) (fx- fuel 1)))))
 
   ;; Neighbors of `u` in `edges`.
   (def- next-nodes ((edges (list Edge)) (u str) (acc (list str))) -> (list str)
@@ -513,12 +471,7 @@
 
   ;; Return every recurrence-guard and state-dependent BitsIF violation of `k` given step wire links (`wire-refs`, one list per step where each element is `nil` for a kernel input or `(step-idx . port)` for a frame step).
   (def guard-violations ((k ir/Kernel) (wire-refs (list (list (? (pair i64 i64)))))) -> (list str)
-    (let* ((rs (ir/kernel-regions k))
-           (sts (ir/kernel-steps k))
-           (rmeta (build-reg-meta rs nil))
-           (nr (len rs))
-           (flags (steps-bits-flags sts 0))
-           (hbif (not (fx= (fxand flags 1) 0)))
-           (hbfi (not (fx= (fxand flags 2) 0)))
-           (acc (walk-kernel-fp sts wire-refs rmeta hbif hbfi nr nil (fx+ nr 2))))
-      (append (reverse (stepacc-errs acc)) (check-cyclic-writes (stepacc-edges acc) (stepacc-writes acc) nil)))))
+    (let* ((rs (ir/kernel-regions k)) (sts (ir/kernel-steps k)) (nr (len rs)) (flags (steps-bits-flags sts 0))
+           (c (make-ctx (build-reg-meta rs nil) nil 0 "" (not (fx= (fxand flags 1) 0)) (not (fx= (fxand flags 2) 0)) nr))
+           (w (walk-kernel-fp c sts wire-refs nil (fx+ nr 2))))
+      (append (reverse (walk-errs w)) (check-cyclic-writes (walk-edges w) (walk-writes w) nil)))))

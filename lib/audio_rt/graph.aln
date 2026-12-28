@@ -282,15 +282,17 @@
                                (and (f64< (fe/f-abs rlo) sl) (f64< (fe/f-abs rhi) sl) (f64< (fe/f-abs rdf) sl)))))
              (v (cond
                   ((not (and (fx= (gparam-id pr) idx) (c-ident-p nm) (null (member nm seen))))
-                   (cat "graph param '" nm "': invalid, duplicate, or non-sequential"))
+                   "invalid, duplicate, or non-sequential")
                   ((not (and (finite-p lo) (finite-p hi) (finite-p df) (finite-p rlo) (finite-p rhi) (finite-p rdf)))
-                   (cat "graph param '" nm "': non-finite range or default"))
-                  ((not (and (f64<= lo df) (f64<= df hi) (f64<= rlo rdf) (f64<= rdf rhi)))
-                   (cat "graph param '" nm "': default outside [lo, hi]"))
-                  ((not stab-ok)
-                   (cat "graph param '" nm "': invalid or violated stability limit"))
+                   "non-finite range or default")
+                  ((not (and (f64<= lo df) (f64<= df hi) (f64<= rlo rdf) (f64<= rdf rhi))) "default outside [lo, hi]")
+                  ((not stab-ok) "invalid or violated stability limit")
                   (t ""))))
-        (gparam-violations (cdr ps) (fx+ idx 1) (cons nm seen) (if (equal v "") acc (cons v acc))))))
+        (gparam-violations (cdr ps) (fx+ idx 1) (cons nm seen) (add-violation "graph param '" nm v acc)))))
+
+  ;; Prepend violation `v` of the declaration `nm`, unless it is empty.
+  (def- add-violation ((kind str) (nm str) (v str) (acc (list str))) -> (list str)
+    (if (equal v "") acc (cons (cat kind nm "': " v) acc)))
 
   ;; Collect bank ids referenced by NBiquad nodes.
   (def- used-bank-ids ((ns (list GNode)) (acc (list i64))) -> (list i64)
@@ -305,25 +307,20 @@
              (mb (fe/f32-round (gbank-mag-bound b)))
              (mg (fe/f32-round (gbank-margin b)))
              (v (cond ((not (and (fx= (gbank-id b) idx) (c-ident-p nm) (null (member nm seen))))
-                       (cat "graph bank '" nm "': invalid, duplicate, or non-sequential"))
-                      ((or (fx<= secs 0) (fx> secs 32))
-                       (cat "graph bank '" nm "': sections must be in 1..32"))
-                      ((not (fx= (len (gbank-defaults b)) (fx* 5 secs)))
-                       (cat "graph bank '" nm "': defaults length must equal 5 * sections"))
-                      ((or (fx< fl 0) (fx> fl 4096))
-                       (cat "graph bank '" nm "': fade_len must be in 0..4096"))
-                      ((and (fx= fl 0) (not (fx= hw 0)))
-                       (cat "graph bank '" nm "': warm_hist must be 0 when fade_len is 0"))
+                       "invalid, duplicate, or non-sequential")
+                      ((or (fx<= secs 0) (fx> secs 32)) "sections must be in 1..32")
+                      ((not (fx= (len (gbank-defaults b)) (fx* 5 secs))) "defaults length must equal 5 * sections")
+                      ((or (fx< fl 0) (fx> fl 4096)) "fade_len must be in 0..4096")
+                      ((and (fx= fl 0) (not (fx= hw 0))) "warm_hist must be 0 when fade_len is 0")
                       ((and (not (fx= hw 0)) (or (fx< hw 1) (fx> hw 256) (not (_cu/pow2-p hw))))
-                       (cat "graph bank '" nm "': warm_hist must be 0 or a power of two in 1..256"))
+                       "warm_hist must be 0 or a power of two in 1..256")
                       ((not (and (finite-p mb) (f64< 0.0 mb) (finite-p mg) (f64<= 0.0 mg) (f64< mg 1.0)
                                  (bank-bounded-f32-p (gbank-defaults b) mb)
                                  (bank-biquads-ok-p (gbank-defaults b) mg)))
-                       (cat "graph bank '" nm "': invalid mag_bound, margin, or unstable defaults"))
-                      ((null (member idx used))
-                       (cat "graph bank '" nm "': bank is unused (no NBiquad node owns it)"))
+                       "invalid mag_bound, margin, or unstable defaults")
+                      ((null (member idx used)) "bank is unused (no NBiquad node owns it)")
                       (t ""))))
-        (gbank-violations (cdr bs) used (fx+ idx 1) (cons nm seen) (if (equal v "") acc (cons v acc))))))
+        (gbank-violations (cdr bs) used (fx+ idx 1) (cons nm seen) (add-violation "graph bank '" nm v acc)))))
 
   ;; Validate nodes: sequential ids, unique C-identifier names (not "_sched"), valid kinds and ports, unique bank use.
   (def- gnode-violations ((g Graph) (ns (list GNode)) (idx i64) (names (list str)) (banks (list i64)) (acc (list str))) -> (list str)
@@ -332,19 +329,17 @@
              (ke (kind-error g nk))
              (bid (match nk ((NBiquad _ _ b) b) (_ -1)))
              (v (cond
-                  ((not (fx= (gnode-id nd) idx)) (cat "node '" nm "': non-sequential id"))
+                  ((not (fx= (gnode-id nd) idx)) "non-sequential id")
                   ((or (not (c-ident-p nm)) (equal nm "_sched") (not (null (member nm names))))
-                   (cat "node '" nm "': invalid, reserved, or duplicate name"))
-                  ((not (equal ke "")) (cat "node '" nm "': " ke))
+                   "invalid, reserved, or duplicate name")
+                  ((not (equal ke "")) ke)
                   ((and (fx>= bid 0) (not (null (member bid banks))))
-                   (cat "node '" nm "': bank " (str bid) " is already owned by another biquad node"))
-                  ((not (fx= (len (gnode-inputs nd)) (node-kind-ins nk)))
-                   (cat "node '" nm "': input count mismatch"))
-                  ((not (all-ports-ok g (gnode-inputs nd)))
-                   (cat "node '" nm "': invalid input port"))
+                   (cat "bank " (str bid) " is already owned by another biquad node"))
+                  ((not (fx= (len (gnode-inputs nd)) (node-kind-ins nk))) "input count mismatch")
+                  ((not (all-ports-ok g (gnode-inputs nd))) "invalid input port")
                   (t ""))))
         (gnode-violations g (cdr ns) (fx+ idx 1) (cons nm names) (if (fx>= bid 0) (cons bid banks) banks)
-                          (if (equal v "") acc (cons v acc))))))
+                          (add-violation "node '" nm v acc)))))
 
   ;; Deduplicated upstream node ids referenced by `ps` in O(deg).
   (def- port-deps ((ps (list GPort)) (seen (map i64 bool)) (acc (list i64))) -> (list i64)
@@ -356,7 +351,7 @@
 
   ;; True when node `nd` is a strictly-causal delay line (`NDelayInt` or `NDelayFrac`) capable of breaking cycles.
   (def- delay-node-p ((nd GNode)) -> bool
-    (match (gnode-kind nd) ((NDelayInt _ _ _ _) t) ((NDelayFrac _ _ _ _) t) (_ nil)))
+    (match (gnode-kind nd) ((or (NDelayInt _ _ _ _) (NDelayFrac _ _ _ _)) t) (_ nil)))
 
   ;; A dependency on a strictly earlier node cannot form a cycle.
   (def- earlier-ports-p ((ps (list GPort)) (id i64)) -> bool
@@ -494,10 +489,6 @@
       (let ((nid (gnode-id (vec-ref ns-v i))))
         (if (or (fx< nid 0) (map-has m nid)) (cons nil m) (build-id-pos ns-v (fx+ i 1) n (map-put m nid i))))))
 
-  ;; Map each cut delay id to the membership flag used by Kahn's pass.
-  (def- i64s-to-set ((xs (list i64)) (m (map i64 bool))) -> (map i64 bool)
-    (if (null xs) m (i64s-to-set (cdr xs) (map-put m (car xs) t))))
-
   ;; Wire reverse dependency edges for node `k` into affine `adj` in O(deg).
   (def- wire-kahn-adj ((k i64) (ds (list i64)) (id-pos (map i64 i64)) (adj (!vec (list i64)))) -> (!vec (list i64))
     (if (null ds) adj
@@ -553,34 +544,28 @@
                (ip (build-id-pos ns-v 0 n (map))))
           (if (not (car ip)) nil
             (let* ((deps-v (build-deps-v ns-v 0 n (vec-make n nil)))
-                   (cyc-set (i64s-to-set (cyclic-delay-ids-v ns-v deps-v n) (map)))
+                   (cyc-set (_cu/bm-owned-map-go (cyclic-delay-ids-v ns-v deps-v n) (map)))
                    (adj (build-kahn-adj ns-v deps-v (cdr ip) cyc-set 0 n (vec-make n nil))))
               (kahn-seed-and-run ns-v deps-v adj cyc-set 0 n (i32-vec-make n 0) (i32-vec-make n 0) 0)))))))
 
   ;; Validate graph header fields: name, max_frames, channels, rates, ring/budgets, and work ceiling.
   (def- gheader-violations ((g Graph)) -> (list str)
-    (let* ((nm (graph-name g))
-           (rl (graph-ring-log2 g))
-           (cap (if (and (fx>= rl 4) (fx<= rl 12)) (fxshl 1 rl) 0))
-           (eb (graph-budget-e g)) (gb (graph-group-g g)))
-      (append
-        (if (and (c-ident-p nm) (not (_cu/starts-with-p nm "_adsp_i_"))) nil
-          (list "graph name must be a C identifier not starting with '_adsp_i_'"))
-        (append
-          (if (and (fx>= (graph-max-frames g) 1) (fx<= (graph-max-frames g) 4096)) nil
-            (list "graph max_frames must be in 1 .. 4096"))
-          (append
-            (if (and (fx>= (graph-chans-in g) 0) (fx<= (graph-chans-in g) 64)
-                     (fx>= (graph-chans-out g) 0) (fx<= (graph-chans-out g) 64))
-              nil (list "graph channel counts must be in 0 .. 64"))
-            (append
-              (if (rates-ok-p (graph-rates g) nil) nil
-                (list "graph rates must be non-empty, unique, in 1 .. 384000"))
-              (append
-                (if (and (fx>= rl 4) (fx<= rl 12) (fx>= gb 1) (fx<= gb eb) (fx<= eb cap)) nil
-                  (list "graph ring_log2 must be in 4 .. 12 with 1 <= G <= E <= 2^ring_log2"))
-                (if (fx>= (graph-ceiling g) 0) nil
-                  (list "graph ceiling must be non-negative")))))))))
+    (let* ((nm (graph-name g)) (rl (graph-ring-log2 g)) (gb (graph-group-g g)) (eb (graph-budget-e g))
+           (ring-ok (and (fx>= rl 4) (fx<= rl 12) (fx>= gb 1) (fx<= gb eb) (fx<= eb (fxshl 1 rl)))))
+      (need (and (c-ident-p nm) (not (_cu/starts-with-p nm "_adsp_i_")))
+            "graph name must be a C identifier not starting with '_adsp_i_'"
+        (need (in-range-p (graph-max-frames g) 1 4096) "graph max_frames must be in 1 .. 4096"
+          (need (and (in-range-p (graph-chans-in g) 0 64) (in-range-p (graph-chans-out g) 0 64))
+                "graph channel counts must be in 0 .. 64"
+            (need (rates-ok-p (graph-rates g) nil) "graph rates must be non-empty, unique, in 1 .. 384000"
+              (need ring-ok "graph ring_log2 must be in 4 .. 12 with 1 <= G <= E <= 2^ring_log2"
+                (need (fx>= (graph-ceiling g) 0) "graph ceiling must be non-negative" nil))))))))
+
+  ;; True when `lo <= x <= hi`.
+  (def- in-range-p ((x i64) (lo i64) (hi i64)) -> bool (and (fx>= x lo) (fx<= x hi)))
+
+  ;; Violations `rest`, after `msg` when `ok` fails.
+  (def- need ((ok bool) (msg str) (rest (list str))) -> (list str) (if ok rest (cons msg rest)))
 
   ;; Own lookahead latency of a node kind (`la-frames` for lookahead dynamics nodes, else 0).
   (def- node-own-lat ((nk NodeKind)) -> i64
@@ -632,14 +617,12 @@
 
   ;; Validate path-latency alignment across every multi-input node, cyclic delay inputs, and `graph-outputs`.
   (def- latency-violations ((g Graph) (order (list i64))) -> (list str)
-    (let* ((cycs (graph-cyclic-delays g))
-           (pr (check-node-lats (graph-nodes g) order cycs (map) nil))
-           (lm (car pr)) (errs (cdr pr))
-           (c-errs (check-cyc-delay-ins (graph-nodes g) cycs lm nil))
-           (outs (graph-outputs g))
-           (o-err (if (or (null outs) (ports-same-lat lm outs (port-lat lm (car outs)))) nil
-                    (list "graph outputs have unequal path latencies"))))
-      (append errs (append c-errs o-err))))
+    (let* ((cycs (graph-cyclic-delays g)) (outs (graph-outputs g))
+           (pr (check-node-lats (graph-nodes g) order cycs (map) nil)) (lm (car pr)))
+      (append (cdr pr)
+              (append (check-cyc-delay-ins (graph-nodes g) cycs lm nil)
+                      (need (or (null outs) (ports-same-lat lm outs (port-lat lm (car outs))))
+                            "graph outputs have unequal path latencies" nil)))))
 
   ;; All validation violations of a Graph (empty when valid, zero-delay acyclic, and latency-aligned).
   (def graph-violations ((g Graph)) -> (list str)
