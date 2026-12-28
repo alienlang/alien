@@ -1,0 +1,1679 @@
+;;; ext/ml/rt_aln/cuda/cuda_llm_plan.aln -- Pure planning core (--caps none) of the CUDA LLM runtime module.
+;;;
+;;; Validation, launch geometry, workspace sizing and reply text for the verbs of cuda_llm.aln: token sampling and SwiGLU,
+;;; the two-pass top-K, sharded argmax, skinny and symbolic GEMM, LoRA / QLoRA, RL losses and the Llama-3 TP engine.
+;;; Nothing here touches a device: every function maps values to a plan, nil or a negative error code, and cuda_llm.aln
+;;; turns plans into driver calls. Dtype codes are the runtime's: f32 0, f64 1, i32 2, u32 3, i64 4, u64 5, bool 6, f16 7,
+;;; bf16 8, u8 9. Sizes are exact integers, so a product that would wrap in 64 bits is compared, never wrapped.
+
+(module cuda_llm_plan
+  (import ml.math_pure :as mp)
+  (export LlmSlot make-llmslot llmslot-p llmslot-id llmslot-gen llmslot-cuda llmslot-dt llmslot-numel llmslot-nbytes
+          llmslot-alloc llmslot-ptr dt-size mk-slot no-slot L3Mat make-l3mat l3mat-words l3mat-scales l3mat-n l3mat-k
+          l3mat-splits l3mat-with-splits no-mat fix parse-u64 parse-i64 parse-i32 parse-range parse-f32
+          parse-finite-f32 c-strtod wait-ms f32-finite-p fmt-fixed round-half-even ceil-div mn mx sm-arch-num sm-80-p
+          slot-ready-p slots-overlap-p byte-ranges-overlap-p smp-err-msg smp-plan-argmax smp-plan-topk smp-greedy-p
+          smp-cexp-bits smp-plan-rep smp-plan-swiglu smp-ws-pick smp-tpz-plan smp-slots smp-ws-dyn topk-fast-mode
+          topk-fast-plan sk-f32-mode sk-swiglu-arch-p sk-plan-argmax sk-plan-gemm sk-plan-f32 sk-plan-rope
+          sk-plan-swiglu sk-lt-desc sk-tune-setup sk-prefill-ok-p sk-prefill-route sk-static-check sk-abba-reps
+          sk-abba-ratio sk-km-bytes sk-reclaim sk-heur-pick sk-plan-km-p sk-plan-lt-p sym-mode sym-plan lora-verb-id
+          lora-plan-qlora lora-qlora-sched lora-plan-sgmv lora-scratch-policy rl-verb rl-parse-tok rl-plan rl-params
+          rl-w4-chunk rl-fn-names l3-verb-id l3-shape l3-init-plan l3-init-err l3-init-decide l3-model-layout
+          l3-mat-layout l3-concat-plan l3-hf-plan l3-hf-chunk l3-weight-table l3-weight-desc l3-hf-name l3-norm-range
+          l3-norm-bf16 l3-page-table l3-trig l3-buffer-specs l3-split-items l3-plan-splits l3-parse-splits
+          l3-gemm-name l3-compute-plan l3-epilogue l3-w4t-chunks l3-rope-words l3-norm-plan l3-mode-reason
+          l3-dispatch-check l3-signature l3-sig-knobs fnv1a fnv1a-u32s l3-agree-meta l3-run-fingerprint
+          l3-oneshot-policy l3-oneshot-reason l3-conf-value l3-strtoll-nz l3-parse-opts l3-parse-config l3-bin-header
+          l3-rope-default-desc l3-spec-record-ok-p xf-norm-geom xf-ew-grid paged-block i64-max kp kl ku ki kf kw)
+
+  ;; ---- numbers and tokens ----
+
+  ;; Smaller of two exact integers.
+  (def mn ((a int) (b int)) -> int (if (< a b) a b))
+  ;; Larger of two exact integers.
+  (def mx ((a int) (b int)) -> int (if (> a b) a b))
+  ;; Quotient of positive integers, rounded up.
+  (def ceil-div ((a int) (b int)) -> int (/ (+ a (- b 1)) b))
+  ;; x as a machine integer; every caller has bounded it.
+  (def fix ((x int)) -> i64 (if (fixnump x) x (error "cuda_llm_plan: integer out of range")))
+  ;; True when x is a multiple of n.
+  (def- aligned-p ((x int) (n i64)) -> bool (= (mod x n) 0))
+  ;; True when x lies outside [lo, hi].
+  (def- outside-p ((x int) (lo int) (hi int)) -> bool (or (< x lo) (> x hi)))
+  ;; Largest C int.
+  (def- i32-max () -> i64 2147483647)
+  ;; Largest int64_t.
+  (def i64-max () -> int 9223372036854775807)
+  ;; Largest uint64_t.
+  (def- u64-max () -> int 18446744073709551615)
+
+  ;; Index of the first non-digit of s at or after i.
+  (def- digits-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-end s (fx+ i 1)) i))
+  ;; Index of the first byte of s at or after i that is not a 0 digit.
+  (def- zeros-end ((s str) (i i64)) -> i64 (if (and (fx< i (len s)) (fx= (byte s i) 48)) (zeros-end s (fx+ i 1)) i))
+  ;; The decimal digits of s from i to its end as a u64, or nil. More than 20 significant digits never fit, so they are not
+  ;; converted.
+  (def- u64-from ((s str) (i i64)) -> any
+    (if (or (fx>= i (len s)) (fx< (digits-end s i) (len s)))
+      nil
+      (let* ((n (len s)) (z (zeros-end s i)) (v (cond ((fx= z n) 0) ((fx> (fx- n z) 20) nil) (t (int (sub s z n))))))
+        (if (or (null v) (> v (u64-max))) nil v))))
+  ;; Protocol u64: digits only, no sign, separator or overflow; nil otherwise.
+  (def parse-u64 ((s any)) -> any (if (stringp s) (u64-from s 0) nil))
+  ;; Protocol i64: an optional minus and digits, INT64_MIN included; nil otherwise.
+  (def parse-i64 ((s any)) -> any
+    (if (or (not (stringp s)) (fx= (len s) 0))
+      nil
+      (let* ((neg (fx= (byte s 0) 45)) (v (u64-from s (if neg 1 0))))
+        (cond ((null v) nil) (neg (if (> v (+ (i64-max) 1)) nil (- 0 v))) ((> v (i64-max)) nil) (t v)))))
+  ;; Protocol integer within [lo, hi]; nil otherwise.
+  (def parse-range ((s any) (lo int) (hi int)) -> any (let ((v (parse-i64 s))) (if (or (null v) (outside-p v lo hi)) nil v)))
+  ;; Protocol C int; nil otherwise.
+  (def parse-i32 ((s any)) -> any (parse-range s -2147483648 (i32-max)))
+
+  ;; Index of the first byte at or after i that C isspace rejects.
+  (def- skip-space ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 32) (and (fx>= (byte s i) 9) (fx<= (byte s i) 13))))
+      (skip-space s (fx+ i 1))
+      i))
+  ;; Value of a hex digit byte, or -1.
+  (def- hex-val ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+          ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+          ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+          (t -1)))
+  ;; End index of the exponent that starts at i with the letter e (lowercase), i when there is none, -1 when it is cut short.
+  (def- exponent-end ((s str) (i i64) (e i64)) -> i64
+    (if (or (fx>= i (len s)) (not (fx= (byte s i) e)))
+      i
+      (let* ((j (fx+ i 1)) (k (if (and (fx< j (len s)) (or (fx= (byte s j) 43) (fx= (byte s j) 45))) (fx+ j 1) j))
+             (z (digits-end s k)))
+        (if (fx= z k) -1 z))))
+  ;; x times 2^e by exact halvings and doublings, so only the last subnormal step can round.
+  (def- scale2 ((x f64) (e i64)) -> f64
+    (cond ((f64= x 0.0) x)
+          ((fx> e 900) (if (f64= x (f64* x 2.0)) x (scale2 (f64* x (bits->f64 (u64-shl (u64+ 900 1023) 52))) (fx- e 900))))
+          ((fx< e -900) (scale2 (f64* x (bits->f64 (u64-shl (u64+ 123 0) 52))) (fx+ e 900)))
+          (t (f64* x (bits->f64 (u64-shl (u64+ e 1023) 52))))))
+  ;; One pass over the digits and the point of a float from byte i, in the given base: (end, digits seen, value v of the
+  ;; significant digits kept, their number, power of the base that scales v). Leading zeros are dropped. Of the digits after
+  ;; the first cap significant ones only their number counts, and whether one is not zero: then a last digit 1 keeps v on the
+  ;; right side of every rounding boundary. So the time is linear and v stays small.
+  (def- float-scan ((s str) (i i64) (base i64) (cap i64) (dot bool) (nd i64) (v int) (kept i64) (e i64)
+                    (sticky bool)) -> (tuple i64 i64 int i64 i64)
+    (let* ((c (if (fx< i (len s)) (byte s i) -1)) (h (hex-val c)) (d (if (fx< h base) h -1)) (j (fx+ i 1)) (n (fx+ nd 1))
+           (up (if dot (fx- e 1) e)))
+      (cond ((and (fx= c 46) (not dot)) (float-scan s j base cap t nd v kept e sticky))
+            ((fx< d 0) (if sticky (vec i nd (+ (* v base) 1) (fx+ kept 1) (fx- e 1)) (vec i nd v kept e)))
+            ((and (fx= kept 0) (fx= d 0)) (float-scan s j base cap dot n v kept up sticky))
+            ((fx< kept cap) (float-scan s j base cap dot n (+ (* v base) d) (fx+ kept 1) up sticky))
+            (t (float-scan s j base cap dot n v kept (if dot e (fx+ e 1)) (or sticky (not (fx= d 0))))))))
+  ;; Signed exponent digits of s in [i, z), held at 10^15 in size: no token is long enough to bring a larger one back in range.
+  (def- exponent-value ((s str) (i i64) (z i64) (acc i64)) -> i64
+    (cond ((fx>= i z) acc)
+          ((fx= (byte s i) 45) (fx- 0 (exponent-value s (fx+ i 1) z 0)))
+          ((fx= (byte s i) 43) (exponent-value s (fx+ i 1) z 0))
+          (t (exponent-value s (fx+ i 1) z (if (fx> acc 99999999999999) 1000000000000000 (fx+ (fx* 10 acc) (fx- (byte s i) 48)))))))
+  ;; Number of bits of v >= 0.
+  (def- bit-length ((v int) (n i64)) -> i64 (if (= v 0) n (bit-length (/ v 2) (fx+ n 1))))
+  ;; v times 2^e, rounded once to the nearest f64, ties to even, also when the result is subnormal.
+  (def- ldexp-round ((v int) (e i64)) -> f64
+    (let* ((l (bit-length v 0)) (top (fx+ e l)) (sh (fx- l (if (fx> top -1021) 53 (fx+ top 1074)))))
+      (cond ((or (fx= l 0) (fx< top -1074)) 0.0)
+            ((fx> top 1024) (f64 "inf"))
+            ((fx<= sh 0) (scale2 (f64 v) e))
+            (t (scale2 (f64 (round-half-even v (ipow2 sh 1))) (fx+ e sh))))))
+  ;; Hex float text after its 0x prefix, all of s from i; nil when malformed. 40 digits hold every significant bit.
+  (def- hex-float ((s str) (i i64)) -> any
+    (let* ((r (float-scan s i 16 40 nil 0 0 0 0 nil)) (p (at r 0)) (z (exponent-end s p 112)))
+      (if (or (fx= (at r 1) 0) (fx< z (len s)))
+        nil
+        (ldexp-round (at r 2) (fx+ (if (fx= z p) 0 (exponent-value s (fx+ p 1) z 0)) (fx* 4 (at r 4)))))))
+  ;; Decimal float text, all of s from i; nil when malformed. The midpoint of two neighboring f64 values has at most 768
+  ;; significant digits, so 800 digits decide every rounding; 120 would not.
+  (def- dec-float ((s str) (i i64)) -> any
+    (let* ((r (float-scan s i 10 800 nil 0 0 0 0 nil)) (p (at r 0)) (z (exponent-end s p 101)))
+      (if (or (fx= (at r 1) 0) (fx< z (len s)))
+        nil
+        (let* ((e (fx+ (if (fx= z p) 0 (exponent-value s (fx+ p 1) z 0)) (at r 4))) (top (fx+ e (at r 3))))
+          (cond ((or (= (at r 2) 0) (fx< top -400)) 0.0)
+                ((fx> top 400) (f64 "inf"))
+                (t (f64 (cat (str (at r 2)) "e" (str e)))))))))
+  ;; True when s from i to z holds only what C allows inside nan(...): letters, digits and underscores (s is lowercase).
+  (def- nan-tag-p ((s str) (i i64) (z i64)) -> bool
+    (or (fx>= i z)
+        (let ((c (byte s i)))
+          (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)) (nan-tag-p s (fx+ i 1) z)))))
+  ;; strtod of a whole token: the f64, or nil when text is left over. An empty token is nil, as every caller rejects it.
+  (def c-strtod ((tok any)) -> any
+    (if (or (not (stringp tok)) (equal tok ""))
+      nil
+      (let* ((s (bytes-ascii-downcase tok)) (i0 (skip-space s 0)) (sg (if (fx< i0 (len s)) (byte s i0) 0))
+             (i (if (or (fx= sg 43) (fx= sg 45)) (fx+ i0 1) i0)) (rest (sub s i (len s)))
+             (v (cond ((or (equal rest "inf") (equal rest "infinity")) (f64 "inf"))
+                      ((or (equal rest "nan") (and (string-eq-at rest 0 "nan(") (fx= (byte rest (fx- (len rest) 1)) 41)
+                                                     (nan-tag-p rest 4 (fx- (len rest) 1))))
+                       (f64 "nan"))
+                      ((string-eq-at rest 0 "0x") (hex-float s (fx+ i 2)))
+                      (t (dec-float s i)))))
+        (if (and v (fx= sg 45)) (f64* v -1.0) v))))
+  ;; True when f32 bits encode a finite value.
+  (def f32-finite-p ((bits i64)) -> bool (fx< (fxand bits 2147483647) 2139095040))
+  ;; True when f32 bits encode a finite value >= 0 (-0 included).
+  (def- f32-nonneg-p ((bits i64)) -> bool (or (fx< bits 2139095040) (fx= bits 2147483648)))
+  ;; Limit of a bounded host wait in milliseconds (0: none) from the text of a setting: C blanks, an optional sign and digits
+  ;; below 2^63. dflt when the text is unset, malformed or negative.
+  (def wait-ms ((env any) (dflt int)) -> int
+    (let* ((s (if (stringp env) env "")) (a (skip-space s 0)) (c (if (fx< a (len s)) (byte s a) 0))
+           (v (u64-from s (if (or (fx= c 43) (fx= c 45)) (fx+ a 1) a))))
+      (if (or (null v) (> v (i64-max)) (and (fx= c 45) (> v 0))) dflt v)))
+  ;; Float token as f32 bits (infinities and NaN included), or nil.
+  (def parse-f32 ((s any)) -> any (let ((v (c-strtod s))) (if (null v) nil (f64->f32-bits v))))
+  ;; Float token that is finite before and after rounding to f32, as bits, or nil.
+  (def parse-finite-f32 ((s any)) -> any (let ((b (parse-f32 s))) (if (and b (f32-finite-p b)) b nil)))
+
+  ;; num / den rounded to the nearest integer, ties to even (den > 0).
+  (def round-half-even ((num int) (den int)) -> int
+    (let* ((q (/ num den)) (r2 (* 2 (- num (* q den))))) (if (or (> r2 den) (and (= r2 den) (= (mod q 2) 1))) (+ q 1) q)))
+  ;; Exact value of a finite f64 as a (numerator . denominator) pair.
+  (def- f64-ratio ((x f64)) -> (pair int int)
+    (let* ((b (f64->bits x)) (neg (>= b 9223372036854775808)) (e (int (mod (/ b 4503599627370496) 2048)))
+           (f (mod b 4503599627370496)) (m (if (= e 0) f (+ f 4503599627370496))) (sh (- (if (= e 0) 1 e) 1075))
+           (sm (if neg (- 0 m) m)))
+      (if (< sh 0) (cons sm (ipow2 (- 0 sh) 1)) (cons (* sm (ipow2 sh 1)) 1))))
+  ;; 2^n.
+  (def- ipow2 ((n i64) (acc int)) -> int
+    (cond
+      ((fx<= n 0) acc)
+      ((fx>= n 32) (ipow2 (fx- n 32) (* acc 4294967296)))
+      (t (ipow2 (fx- n 1) (* acc 2)))))
+  ;; Printf "%.<d>f" of x, d in 0..1.
+  (def fmt-fixed ((x f64) (d i64)) -> str
+    (cond ((not (f64= x x)) (if (>= (f64->bits x) 9223372036854775808) "-nan" "nan"))
+          ((f64= x (f64 "inf")) "inf")
+          ((f64= x (f64 "-inf")) "-inf")
+          (t (let* ((r (f64-ratio x)) (n (round-half-even (* (car r) (if (fx= d 0) 1 10)) (cdr r))) (a (if (< n 0) (- 0 n) n))
+                    (sg (if (>= (f64->bits x) 9223372036854775808) "-" "")))
+               (if (fx= d 0) (cat sg (str a)) (cat sg (str (/ a 10)) "." (str (mod a 10))))))))
+
+  ;; ---- tensor slots ----
+
+  ;; A live tensor slot as the runtime reports it. id names the slot, gen its generation, dt the dtype code.
+  (struct LlmSlot (id int) (gen int) (cuda bool) (dt i64) (numel int) (nbytes int) (alloc int) (ptr int))
+  ;; Bytes per element of a dtype code.
+  (def dt-size ((dt i64)) -> i64 (case dt ((0 2 3) 4) ((1 4 5) 8) ((7 8) 2) (else 1)))
+  ;; An engine-owned device buffer viewed as a slot.
+  (def mk-slot ((dt i64) (numel int) (ptr int)) -> LlmSlot
+    (let ((nb (* numel (dt-size dt)))) (make-llmslot 0 0 t dt numel nb nb ptr)))
+  ;; The slot of a buffer that was never allocated.
+  (def no-slot () -> LlmSlot (mk-slot 0 0 0))
+  ;; True when s is a live device slot with a base address.
+  (def slot-ready-p ((s any)) -> bool (and (llmslot-p s) (llmslot-cuda s) (not (= (llmslot-ptr s) 0))))
+  ;; True when byte ranges [a, a + na) and [b, b + nb) meet; an empty range meets nothing.
+  (def byte-ranges-overlap-p ((a int) (na int) (b int) (nb int)) -> bool
+    (cond
+      ((or (= na 0) (= nb 0)) nil)
+      ((<= a b) (< (- b a) na))
+      (t (< (- a b) nb))))
+  ;; True when the allocations of two optional slots meet.
+  (def slots-overlap-p ((a any) (b any)) -> bool
+    (and (llmslot-p a) (llmslot-p b) (< (llmslot-ptr a) (+ (llmslot-ptr b) (llmslot-nbytes b)))
+         (< (llmslot-ptr b) (+ (llmslot-ptr a) (llmslot-nbytes a)))))
+  ;; True when s is a ready slot with a dtype in dts and at least n elements.
+  (def- slot-has-p ((s any) (dts (list i64)) (n int)) -> bool
+    (and (slot-ready-p s) (>= (llmslot-numel s) n) (not (null (member (llmslot-dt s) dts)))))
+  ;; True when the first na elements of a meet the first nb of b; an absent slot meets nothing and a negative count everything.
+  (def- elems-overlap-p ((a any) (na int) (b any) (nb int)) -> bool
+    (cond ((or (< na 0) (< nb 0)) t)
+          ((not (and (slot-ready-p a) (slot-ready-p b))) nil)
+          (t (byte-ranges-overlap-p (llmslot-ptr a) (* na (dt-size (llmslot-dt a))) (llmslot-ptr b)
+               (* nb (dt-size (llmslot-dt b)))))))
+
+  ;; Digits of an "sm_<n>" architecture name as an integer, or nil ("sm_90a" and the like are nil).
+  (def sm-arch-num ((arch str)) -> any (if (string-eq-at arch 0 "sm_") (parse-i32 (sub arch 3 (len arch))) nil))
+  ;; True for a plain sm_80 or newer architecture name.
+  (def sm-80-p ((arch str)) -> bool (let ((n (sm-arch-num arch))) (and n (>= n 80))))
+
+  ;; ---- sampling and SwiGLU ----
+
+  ;; Workspace slots of the sampling engine (one per stream plus the default and communication streams).
+  (def smp-slots () -> i64 18)
+  ;; Fixed head of a sampling workspace; the per-shape area follows.
+  (def smp-ws-dyn () -> i64 1572864)
+  ;; Message of a negative sampling plan code.
+  (def smp-err-msg ((rc i64)) -> str
+    (case rc
+      (-1 "temperature must be finite (<= 0 means greedy)")
+      (-2 "probs/ids outputs need temperature > 0")
+      (-3 "need 1 <= B <= 65535 and 1 <= V <= 2^31 - 2^23")
+      (-4 "logits must be a CUDA f32/bf16 slot with numel >= B*V")
+      (-5 "token output must be a CUDA i32 slot with numel >= B")
+      (-6 "step must be a CUDA i64/u64 slot (numel >= 1)")
+      (-7 "top_p must be in (0, 1] (>= 1 disables)")
+      (-8 "probs and ids outputs go together")
+      (-9 "probs/ids outputs need 1 <= top_k <= 128 or top-p-only sampling")
+      (-10 "probs (f32) / ids (i32) need numel >= B * width (width = top_k, or 128 for top-p-only)")
+      (-11 "SAMPLE_TOPK_TOPP: outputs must not overlap inputs or each other")
+      (-12 "SAMPLE_ARGMAX: output must not overlap logits")
+      (-13 "history width exceeds the CUDA index range")
+      (-14 "history must be a CUDA i32 slot with numel >= B*H")
+      (-15 "need finite penalties and repetition_penalty > 0")
+      (-16 "SAMPLE_REP_PENALTY: logits must not overlap history")
+      (-17 "SWIGLU_SPLIT: gate_up [M,2H], out/dout same CUDA f32|bf16 dtype, layout 0|1")
+      (-18 "SWIGLU_SPLIT_FWD: out must not overlap gate_up")
+      (-19 "SWIGLU_SPLIT_BWD: dgate_up must not overlap dout or partially overlap gate_up")
+      (else "sampling invalid argument")))
+  ;; Kernel variant of a logits slot: 0 for f32, 1 for bf16, nil when absent or another dtype.
+  (def- smp-dti ((s any)) -> any (if (slot-ready-p s) (case (llmslot-dt s) (0 0) (8 1) (else nil)) nil))
+  ;; True when a batch or vocabulary size is outside the kernels' range.
+  (def- smp-bad-dims-p ((b int) (v int)) -> bool (or (outside-p b 1 65535) (outside-p v 1 2139095040)))
+  ;; True when the scalar temperature (f32 bits) means greedy decoding: not positive, or its inverse overflows f32.
+  (def smp-greedy-p ((bits i64)) -> bool
+    (let ((x (f32-bits->f64 bits))) (or (not (f64> x 0.0)) (not (f64< (f64/ 1.4426950408889634 x) 3.4028234663852886e38)))))
+  ;; log2(e) / temperature as f32 bits.
+  (def smp-cexp-bits ((bits i64)) -> i64 (f64->f32-bits (f64/ 1.4426950408889634 (f32-bits->f64 bits))))
+
+  ;; SAMPLE_ARGMAX plan (kernel variant, chunk count and length), or an error code.
+  (def smp-plan-argmax ((x any) (out any) (b int) (v int)) -> any
+    (let ((dti (smp-dti x)) (bv (* b v)) (l (if (>= b 32) 8192 2048)))
+      (cond ((smp-bad-dims-p b v) -3)
+            ((or (null dti) (< (llmslot-numel x) bv)) -4)
+            ((not (slot-has-p out '(2 3) b)) -5)
+            ((elems-overlap-p out b x bv) -12)
+            (t (map 'dti dti 'c (ceil-div v l) 'l l)))))
+
+  ;; Candidate chunking of the fast (kind 0) or first-pass top-K (kind 1) kernels as (count . length), or nil.
+  (def- smp-chunks ((b int) (v int) (k int) (kind i64)) -> any
+    (if (or (>= v 16777216) (outside-p k 1 128))
+      nil
+      (let* ((l0
+               (cond
+                 ((fx= kind 0) (if (>= b 16) 4096 2048))
+                 ((>= b 16) 16384)
+                 (t 4096)))
+             (c (mx 1 (mn (/ 4096 k) (ceil-div v l0))))
+             (l (ceil-div v c))
+             (c2 (ceil-div v l)))
+        (if (or (> l (if (fx= kind 0) 8192 16384)) (> c2 65535) (and (fx= kind 1) (> (* c2 k) 4096))) nil (cons c2 l)))))
+  ;; Kernel route of a top-K / top-p request: (mode k chunks chunk-length flags); flag 2 = first-pass top-K, 4 = top-p state.
+  (def- smp-topk-route ((b int) (v int) (keff int) (pon bool)) -> (tuple i64 int int int i64)
+    (let* ((fast (and (>= keff 1) (<= keff 128) (smp-chunks b v keff 0))) (first (and fast (>= v 4096) (smp-chunks b v keff 1)))
+           (tp (and (= keff 0) pon (> v 128) (smp-chunks b v 128 0))) (l (if (>= b 16) 4096 2048))
+           (l2 (if (> (ceil-div v l) 8192) 8192 l)))
+      (cond (first (vec 0 keff (car first) (cdr first) 2))
+            (fast (vec 0 keff (car fast) (cdr fast) 0))
+            (tp (vec 1 128 (car tp) (cdr tp) (if (and (<= b 2048) (or (>= v 8192) (and (<= b 64) (>= v 3000)))) 4 0)))
+            ((and (= keff 0) (not pon) (< v 1073741824) (<= (ceil-div v l2) 8192)) (vec 2 1 (ceil-div v l2) l2 0))
+            (t (vec -1 0 1 v 0)))))
+  ;; Shape and 256-byte aligned area offsets of the top-p-only kernels: c2, l2, the six offsets and the total size.
+  (def- smp-tp-areas ((b int) (v int) (c int)) -> (map sym any)
+    (let* ((c2 (mx 1 (mx (mn 256 (mn (ceil-div 1024 b) (ceil-div v 512))) (ceil-div v 8192)))) (l2 (ceil-div v c2))
+           (n2 (ceil-div v l2)) (up (lambda ((x int)) -> int (* 256 (ceil-div x 256)))) (o1 (up (* 8 (* b c))))
+           (o2 (+ o1 (up (* 16 (* b c))))) (o3 (+ o2 (up (* 2048 (* b n2))))) (o4 (+ o3 (up (* 1024 (* b n2)))))
+           (o5 (+ o4 (up (* 64 b)))))
+      (map 'c2 n2 'l2 l2 'toff (list 0 o1 o2 o3 o4 o5) 'dyn (+ o5 (up (* 2 (* (* b n2) l2)))))))
+  ;; log2 segment length of the general kernel: 512 vocabulary entries, doubled until 512 segments cover v.
+  (def- smp-segsh ((v int) (span int) (sh i64)) -> i64 (if (< span v) (smp-segsh v (* span 2) (fx+ sh 1)) sh))
+  ;; True when an output of a top-K request meets an input or another output (w elements per probs / ids buffer).
+  (def- smp-topk-alias-p ((x any) (out any) (step any) (b int) (bv int) (adv bool) (pr any) (id any) (w int)) -> bool
+    (or (elems-overlap-p out b x bv) (elems-overlap-p out b step 1) (and adv (elems-overlap-p step 1 x bv))
+        (and (not (null pr))
+             (or (elems-overlap-p pr w x bv) (elems-overlap-p pr w out b) (elems-overlap-p pr w step 1)
+                 (elems-overlap-p pr w id w) (elems-overlap-p id w x bv) (elems-overlap-p id w out b)
+                 (elems-overlap-p id w step 1)))))
+  ;; SAMPLE_TOPK_TOPP plan of a non-greedy request, or an error code. pb is top_p as f32 bits; pr and id are both nil or both
+  ;; slots.
+  (def smp-plan-topk ((x any) (out any) (step any) (b int) (v int) (topk int) (pb i64) (adv bool) (pr any) (id any)) -> any
+    (let ((dti (smp-dti x)) (bv (* b v)) (keff (if (and (> topk 0) (< topk v)) topk 0)))
+      (cond ((smp-bad-dims-p b v) -3)
+            ((or (null dti) (< (llmslot-numel x) bv)) -4)
+            ((not (slot-has-p out '(2 3) b)) -5)
+            ((not (slot-has-p step '(4 5) 1)) -6)
+            ((outside-p pb 1 2139095040) -7)
+            ((not (eq (null pr) (null id))) -8)
+            (t (let* ((r (smp-topk-route b v keff (fx< pb 1065353216))) (mode (at r 0)) (k (at r 1)) (c (at r 2)) (w (* b k)))
+                 (cond ((and pr (not (fx= mode 0)) (not (fx= mode 1))) -9)
+                       ((and pr (not (and (slot-has-p pr '(0) w) (slot-has-p id '(2 3) w)))) -10)
+                       ((smp-topk-alias-p x out step b bv adv pr id w) -11)
+                       (t (let* ((nk (if (or (fx= mode 0) (fx= mode 1)) (* (* b c) k) 0)) (nms (if (fx>= mode 1) (* b c) 0))
+                                 (base (map 'dti dti 'mode mode 'k k 'c c 'l (at r 3) 't0 (fx= (at r 4) 2) 'tp (fx= (at r 4) 4)
+                                            'nk nk 'keff keff 'segsh (smp-segsh v 262144 9) 'c2 0 'l2 0 'dyn
+                                            (+ (* 8 (+ nk nms)) 64))))
+                            (if (fx= (at r 4) 4)
+                              (let ((a (smp-tp-areas b v c)))
+                                (put (put (put (put base 'c2 (get a 'c2)) 'l2 (get a 'l2)) 'toff (get a 'toff)) 'dyn
+                                     (get a 'dyn)))
+                              base)))))))))
+  ;; SAMPLE_REP_PENALTY plan, 1 when the history is empty, or an error code. The penalties are f32 bits.
+  (def smp-plan-rep ((x any) (hist any) (b int) (v int) (h int) (rep i64) (pres i64) (freq i64)) -> any
+    (let ((dti (smp-dti x)) (bv (* b v)))
+      (cond ((smp-bad-dims-p b v) -3)
+            ((or (null dti) (< (llmslot-numel x) bv)) -4)
+            ((> h 2147483392) -13)
+            ((or (< h 0) (and (> h 0) (not (slot-has-p hist '(2 3) (* b h))))) -14)
+            ((or (outside-p rep 1 2139095039) (not (f32-finite-p pres)) (not (f32-finite-p freq))) -15)
+            ((= h 0) 1)
+            ((elems-overlap-p x bv hist (* b h)) -16)
+            (t (map 'dti dti 'gx (ceil-div v 8192) 'gy b)))))
+  ;; SWIGLU_SPLIT_FWD (dout nil) or _BWD plan, or an error code; vec marks the aligned 16-byte kernels.
+  (def smp-plan-swiglu ((bwd bool) (gu any) (dout any) (out any) (m int) (h int) (layout int)) -> any
+    (let ((dti (smp-dti gu)))
+      (if (or (outside-p m 1 2147418111) (outside-p h 1 1073741823) (outside-p layout 0 1) (null dti))
+        -17
+        (let* ((n (* m h)) (n2 (* 2 n)) (dts (list (llmslot-dt gu))) (need (if bwd n2 n)))
+          (cond ((or (< (llmslot-numel gu) n2) (not (slot-has-p out dts need)) (and bwd (not (slot-has-p dout dts n)))) -17)
+                ((and (not bwd) (elems-overlap-p out n gu n2)) -18)
+                ((and bwd
+                      (or (elems-overlap-p out n2 dout n)
+                          (and (not (= (llmslot-ptr out) (llmslot-ptr gu))) (elems-overlap-p out n2 gu n2))))
+                 -19)
+                (t (let* ((w (if (= dti 0) 4 8))
+                          (vecp (and (aligned-p (llmslot-ptr gu) 16) (aligned-p (llmslot-ptr out) 16)
+                                     (or (not bwd) (aligned-p (llmslot-ptr dout) 16)) (aligned-p h w))))
+                     (map 'dti dti 'vec vecp 'gx (ceil-div (if vecp (/ h w) h) 256) 'gy (mn m 65535)))))))))
+
+  ;; One pass over the workspace table: (slot of cur, idle, fresh, pinned, stale-capture indices), -1 where none.
+  (def- ws-scan ((ents (list (map sym any))) (cur any) (i i64) (idle i64) (fresh i64) (pinned i64) (clr (list i64))) -> vec
+    (if (null ents)
+      (vec -1 idle fresh pinned clr)
+      (let* ((e (car ents)) (used (get e 'used)) (cap (and (get e 'captured) (get e 'graph-live)))
+             (clr2 (if (and (get e 'captured) (not (get e 'graph-live))) (cons i clr) clr)))
+        (cond ((and used (equal (get e 'stream) cur)) (vec i idle fresh pinned clr2))
+              ((not used) (ws-scan (cdr ents) cur (fx+ i 1) idle (if (fx< fresh 0) i fresh) pinned clr2))
+              ((get e 'stream-live) (ws-scan (cdr ents) cur (fx+ i 1) idle fresh pinned clr2))
+              (cap (ws-scan (cdr ents) cur (fx+ i 1) idle fresh (if (fx< pinned 0) i pinned) clr2))
+              (t (ws-scan (cdr ents) cur (fx+ i 1) (if (fx< idle 0) i idle) fresh pinned clr2))))))
+  ;; Picks the workspace of stream cur for need bytes: (action, slot, bytes to allocate, indices whose capture mark is stale).
+  ;; Actions: 0 reuse, 1 adopt a large enough idle slot, 2 allocate, 3 retire a slot pinned by a graph and allocate,
+  ;; -1 a capture would have to grow, -2 table full.
+  (def smp-ws-pick ((ents (list (map sym any))) (cur any) (capturing bool) (need int)) -> (tuple i64 i64 int (list i64))
+    (let* ((s (ws-scan ents cur 0 -1 -1 -1 nil)) (w (at s 0)) (clr (at s 4))
+           (bytes (lambda (i) -> int (get (nth i ents) 'bytes))))
+      (cond ((and (fx>= w 0) (>= (bytes w) need)) (vec 0 w 0 clr))
+            (capturing (vec -1 -1 0 clr))
+            (t (let* ((free (cond ((fx>= w 0) w) ((fx>= (at s 1) 0) (at s 1)) (t (at s 2))))
+                      (pick (if (fx>= free 0) free (at s 3))) (act (if (fx>= free 0) 2 3)))
+                 (cond ((fx< pick 0) (vec -2 -1 0 clr))
+                       ((and (fx< w 0) (fx= act 2) (not (= (get (nth pick ents) 'ws) 0)) (>= (bytes pick) need))
+                        (vec 1 pick 0 clr))
+                       (t (vec act pick (* 1048576 (ceil-div (mx need (if (fx= act 3) 0 (* 2 (bytes pick)))) 1048576))
+                               clr))))))))
+  ;; Top-p state capacity for b rows: 0 when it fits, -1 when a capture would have to grow it, else (rows . bytes).
+  (def smp-tpz-plan ((present bool) (rows int) (b int) (capturing bool)) -> any
+    (cond ((and present (>= rows b)) 0)
+          (capturing -1)
+          (t (let ((n (mn 2048 (mx b (* 2 rows))))) (cons n (* 1048576 (ceil-div (* n 3072) 1048576)))))))
+
+  ;; ---- two-pass top-K ----
+
+  ;; ALIEN_ML_TOPK_FAST: 0 off, 2 strict, anything else 1.
+  (def topk-fast-mode ((env any)) -> i64 (cond ((equal env "0") 0) ((equal env "2") 2) (t 1)))
+  ;; Partition and scratch plan of the two-pass top-K of B rows of N scores, or nil when the single-pass kernel should run.
+  (def topk-fast-plan ((mock bool) (b int) (n int) (k int) (largest bool)) -> any
+    (if (or mock (outside-p n 4096 4294967292) (outside-p k 1 128) (outside-p b 1 64))
+      nil
+      (let* ((pt (cond ((= b 1) 64) ((<= b 4) 32) ((<= b 12) 18) ((<= b 16) 16) ((<= b 32) 8) (t 4)))
+             (p (mn pt (mn (/ 4096 k) (/ n 512)))))
+        (if (< p 2)
+          nil
+          (let* ((out (* b k)) (tail (* 4 (ceil-div out 4))))
+            (map 'parts p 'out out 'tail tail 'alloc (+ tail (* 2 (* (* b p) k))) 'chunk (* 4 (ceil-div (ceil-div n 4) p)) 'm
+                 (* p k) 'largest (if largest 1 0)))))))
+
+  ;; ---- skinny GEMM ----
+
+  ;; ALIEN_ML_SKINNY_GEMM: 0 off, 2 forced, anything else 1 (automatic).
+  (def sk-f32-mode ((env any)) -> i64 (topk-fast-mode env))
+  ;; True for an sm_80 .. sm_99 architecture name with an optional "a" suffix.
+  (def sk-swiglu-arch-p ((arch str)) -> bool
+    (let* ((n (len arch)) (e (if (and (fx> n 4) (fx= (byte arch (fx- n 1)) 97)) (fx- n 1) n))
+           (v (if (string-eq-at arch 0 "sm_") (parse-u64 (sub arch 3 e)) nil)))
+      (and v (>= v 80) (< v 100))))
+  ;; Two-pass argmax over N rows of V logits: chunking, scratch offsets and grids, or nil when one pass should run.
+  (def sk-plan-argmax ((n int) (v int) (bf16 bool) (ptr int)) -> any
+    (if (or (outside-p n 1 65535) (outside-p v 2 (i32-max)))
+      nil
+      (let ((c2 (mn (mn 64 (ceil-div v (if (>= n 16) 8192 2048))) (/ 253952 n))))
+        (if (< c2 2)
+          nil
+          (let* ((l (* 8 (ceil-div (ceil-div v c2) 8))) (c (ceil-div v l)) (vecp (and (aligned-p v 8) (aligned-p ptr 16))))
+            (map 'c c 'l l 'dt (+ (if bf16 1 0) (if vecp 2 0)) 'pv 65536 'pi (+ 65536 (* 4 (* n c))) 'gx c 'gy n 'gx2
+                 (ceil-div n 4)))))))
+  ;; Split count, tile grid and kernel of a packed GEMM with 2 to 8 rows, or nil. K splits need scratch.
+  (def sk-plan-gemm ((dt-in i64) (dt-out i64) (x int) (w int) (m int) (n int) (k int)) -> any
+    (let ((bf (and (fx= dt-in 8) (or (fx= dt-out 8) (fx= dt-out 0)))) (f32 (and (fx= dt-in 0) (fx= dt-out 0))))
+      (if (or (outside-p m 2 8) (outside-p n 1 1073741824) (outside-p k 1 1073741824) (not (or bf f32)) (not (aligned-p x 16))
+              (not (aligned-p w 16)) (not (aligned-p k (if bf 8 4))))
+        nil
+        (let* ((tiles (ceil-div n (if bf 16 8))) (wide (and bf (>= tiles 768)))
+               (want (if bf
+                       (mn (/ (ceil-div (/ k 8) 4) 8) (if wide 1 (mn 8 (ceil-div 2560 (* 8 tiles)))))
+                       (mn 4 (ceil-div k 8192))))
+               (split (if (or (<= want 1) (> tiles 16384)) 1 (mn want (/ 2031616 (* tiles (if bf 512 256))))))
+               (need (> split 1)))
+          (map 'fn (cond (wide 2) (bf 3) (t 4)) 'tiles tiles 'bx (if (or wide (not bf)) 128 256) 'splits (if need split 1) 'of32
+               (if (and bf (fx= dt-out 0)) 1 0) 'need need 'bf bf)))))
+  ;; True for shapes where the FP32 kernels win in automatic mode.
+  (def- sk-f32-wins-p ((m int) (n int) (k int) (tb bool)) -> bool
+    (cond ((or (< k 32) (not (aligned-p k 4)) (< n 32)) nil)
+          ((and (= m 1) tb) t)
+          ((> n 1024) nil)
+          ((= m 1) (<= k 1024))
+          (t (not (or (< m 8) (> k 512) (and (> m 16) (> k 256) (> n 512)) (and (= m 8) tb (< k 512)))))))
+  ;; Kernel and tile grid of a strict FP32 GEMM with 1 to 64 rows, or nil. alpha and beta are f32 bits.
+  (def sk-plan-f32 ((mode i64) (defer bool) (a int) (b int) (dims (list int)) (tb bool) (lds (list int)) (ab i64)
+                    (bb i64)) -> any
+    (let* ((m (nth 0 dims)) (n (nth 1 dims)) (k (nth 2 dims)) (lda (nth 0 lds)) (ldb (nth 1 lds)) (ldc (nth 2 lds))
+           (ptrs (and (aligned-p a 16) (aligned-p b 16))))
+      (if (or (fx= mode 0) (outside-p m 1 64) (outside-p n 1 1073741824) (outside-p k 1 1073741824)
+              (and (fx= mode 1)
+                   (or (and defer (>= m 2) (<= m 8) tb (= lda k) (= ldb k) (= ldc n) (fx= ab 1065353216)
+                            (fx= (fxand bb 2147483647) 0) ptrs (aligned-p k 4))
+                       (not (sk-f32-wins-p m n k tb)))))
+        nil
+        (let* ((flags (+ (if (and (aligned-p a 16) (aligned-p lda 4)) 1 0) (if (and (aligned-p b 16) (aligned-p ldb 4)) 2 0)))
+               (big (and (> m 32) (>= n 1024))) (gemv (= m 1))
+               (tiles (cond (gemv (ceil-div n (if tb 4 8))) (t (* (ceil-div m 16) (ceil-div n (if big 32 16)))))))
+          (if (outside-p tiles 1 (i32-max))
+            nil
+            (map 'fn (fx+ (cond (gemv 0) (big 4) (t 2)) (if tb 0 1)) 'tiles tiles 'bx (if (or gemv big) 128 256) 'flags flags
+                 'gemv gemv))))))
+  ;; gridDim.y of the fused rotary QKV kernel, or nil for an unsupported head layout.
+  (def sk-plan-rope ((s int) (hq int) (hkv int) (dh int)) -> any
+    (let ((gy (ceil-div (+ hq (* 2 hkv)) 4)))
+      (if (or (< s 1) (outside-p hq 1 262144) (outside-p hkv 1 262144) (< dh 2) (not (aligned-p dh 2)) (> gy 65535)) nil gy)))
+  ;; Kernel choice of the fused bf16 GEMM and SwiGLU: the 32-row kernel when it is loaded and fits, else the 128 x 80 one, or
+  ;; nil.
+  (def sk-plan-swiglu ((has-m32 bool) (has-128 bool) (x int) (w int) (y int) (m int) (f int) (k int)) -> any
+    (cond ((or (outside-p m 16 128) (outside-p f 1 (i32-max)) (outside-p k 64 (i32-max)) (not (aligned-p k 64))
+               (not (aligned-p x 16)) (not (aligned-p w 16)))
+           nil)
+          ((and (<= m 32) has-m32) (if (aligned-p y 2) (map 'm32 t 'grid (ceil-div f 64) 'smem 0) nil))
+          ((and has-128 (or (not (aligned-p f 2)) (aligned-p y 4)))
+           (map 'm32 nil 'grid (* (ceil-div m 128) (ceil-div f 80)) 'smem 110592))
+          (t nil)))
+
+  ;; True for a prefill plan that uses a transposed (K-major) weight copy.
+  (def sk-plan-km-p ((kind i64)) -> bool (or (fx= kind 3) (fx= kind 5) (fx= kind 6)))
+  ;; True for a prefill plan that runs through cuBLASLt.
+  (def sk-plan-lt-p ((kind i64)) -> bool (or (fx= kind 1) (fx= kind 2) (fx= kind 5) (fx= kind 6)))
+  ;; cuBLASLt descriptor of a plan kind: transposes and the (rows cols ld) of both operands and the output, or nil when
+  ;; row-major layouts are needed and the library cannot set them. Column-major binds W first, row-major X first.
+  (def sk-lt-desc ((kind i64) (tb bool) (row-ok bool) (m int) (n int) (k int)) -> any
+    (let ((row (or (fx= kind 2) (fx= kind 6))) (km (or (not tb) (fx= kind 5) (fx= kind 6))))
+      (cond ((and row (not row-ok)) nil)
+            (row (map 'row t 'ta 0 'tb (if km 0 1) 'dims (list (list m k k) (if km (list k n n) (list n k k)) (list m n n))))
+            (t (map 'row nil 'ta (if km 0 1) 'tb 0 'dims (list (if km (list n k n) (list k n k)) (list k m k) (list n m n)))))))
+  ;; ALIEN_ML_SK_TUNE_BUDGET_MS in nanoseconds, clamped to 0.1 .. 60 s; 2 s when unset or malformed.
+  (def- sk-budget-ns ((env any)) -> int
+    (if (or (not (stringp env)) (equal env "") (fx< (digits-end env 0) (len env)))
+      2000000000
+      (* 1000000 (mx 100 (mn 60000 (int env))))))
+  ;; Tuning recipe of a prefill shape: budgets, the forced in-place split-K mode, the heuristic preference, the ordered trial
+  ;; kinds (7 is the bf16 head-to-head round) and the extents of the seeding GEMM.
+  (def sk-tune-setup ((env-budget any) (env-force any) (arch str) (dt i64) (dims (list int)) (tb bool) (row-ok bool)
+                      (pref16 bool) (fp32-red bool) (static bool) (wslot int)) -> (map sym any)
+    (let* ((m (nth 0 dims)) (n (nth 1 dims)) (k (nth 2 dims)) (budget (sk-budget-ns env-budget)) (long (> budget 2000000000))
+           (f32 (fx= dt 0)) (force (and f32 (>= m 256) (equal env-force "1")))
+           (abba (and (fx= dt 8) (or (equal arch "sm_90") (equal arch "sm_90a")) (>= (* (* m n) k) 32000000000)))
+           (km (if (and f32 tb static (> wslot 0)) (append (if force nil (list 3)) (if row-ok (list 5 6) (list 5))) nil)))
+      (map 'budget budget 'drain (if long (/ budget 2) 200000000) 'confirm (if long budget (/ budget 4)) 'force force 'pref16
+           (and pref16 (or (and f32 (>= m 256)) (and (fx= dt 8) (not fp32-red)))) 'steps
+           (append (if row-ok (list 1 2) (list 1)) (if abba (list 7) km)) 'numels (list (* m k) (* n k) (* m n)) 'ldb
+           (if tb k n))))
+  ;; True when a packed GEMM may enter the prefill plan cache. ptrs are its three device addresses.
+  (def sk-prefill-ok-p ((dt i64) (tb bool) (dims (list int)) (ptrs (list int)) (tf32 bool) (det bool) (lt bool) (plain bool)
+                        (cb bool) (ex bool) (dry bool)) -> bool
+    (and (> (nth 0 dims) 8) (<= (nth 0 dims) (i32-max)) (not (outside-p (nth 1 dims) 1 (i32-max)))
+         (not (outside-p (nth 2 dims) 1 (i32-max))) (or (fx= dt 0) (fx= dt 8)) (or tb (fx= dt 0)) (not (and (fx= dt 0) tf32))
+         (not det) lt plain cb (or (fx= dt 0) ex) (aligned-p (nth 0 ptrs) 256) (aligned-p (nth 1 ptrs) 256)
+         (aligned-p (nth 2 ptrs) 256) (not dry)))
+  ;; Route of a tuned plan kind: 0 leave it to the caller, 1 classic, 2 classic with a K-major copy, 3 cuBLASLt with one, 4
+  ;; cuBLASLt.
+  (def sk-prefill-route ((kind i64) (static bool) (wslot int)) -> i64
+    (cond ((fx= kind 4) 1)
+          ((or (fx= kind 1) (fx= kind 2)) 4)
+          ((not (and (sk-plan-km-p kind) static (> wslot 0))) 0)
+          ((fx= kind 3) 2)
+          (t 3)))
+  ;; Error of an XFORM_STATIC_WEIGHTS request that must be refused, nil when it may proceed, 'noop when there is nothing to do.
+  (def sk-static-check ((cuda bool) (enable bool) (has-ctx bool) (loaded bool) (mock bool)) -> any
+    (cond ((or (not cuda) (and (not enable) (not has-ctx))) 'noop)
+          ((or (not loaded) mock) (cons "ERR_UNSUPPORTED" "XFORM_STATIC_WEIGHTS requires a live CUDA driver"))
+          (t nil)))
+  ;; Launches per timed burst of the bf16 head-to-head round.
+  (def sk-abba-reps ((m int) (n int) (k int)) -> i64
+    (let ((w (* (* m n) k))) (cond ((>= w 750000000001) 3) ((>= w 150000000001) 5) (t 10))))
+  ;; Median ratio A / B of 12 samples taken in A-B-B-A order, in f32 arithmetic; 0 when a sample is not positive and finite.
+  (def sk-abba-ratio ((ms (list f64))) -> f64
+    (let* ((ok (lambda (self xs) -> bool
+                 (or (null xs) (and (f64> (car xs) 0.0) (f64< (car xs) (f64 "inf")) (self self (cdr xs))))))
+           (side (lambda (self xs i want acc) -> any
+                   (if (null xs)
+                     (sort-f64 acc nil)
+                     (self self (cdr xs) (fx+ i 1) want
+                           (if (fx= (fxand (fxshr (fx+ i 1) 1) 1) want) (cons (car xs) acc) acc)))))
+           (mid (lambda (xs) -> f64 (f32-round (f64+ (nth 2 xs) (nth 3 xs))))))
+      (if (ok ok ms) (f32-round (f64/ (mid (side side ms 0 0 nil)) (mid (side side ms 0 1 nil)))) 0.0)))
+  ;; Insertion sort of a short f64 list.
+  (def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs)
+      acc
+      (let ((ins (lambda (self x ys) -> any
+                   (if (or (null ys) (not (f64> x (car ys)))) (cons x ys) (cons (car ys) (self self x (cdr ys)))))))
+        (sort-f64 (cdr xs) (ins ins (car xs) acc)))))
+  ;; Bytes of a K-major copy of an f32 weight [n, k] when the table has room and 4 GiB stay free, or nil.
+  (def sk-km-bytes ((n-km i64) (n int) (k int) (free int)) -> any
+    (let ((b (* 4 (* n k)))) (if (or (fx>= n-km 512) (<= n 0) (<= k 0) (> b (i64-max)) (< free (+ b 4294967296))) nil b)))
+  ;; Usable heuristic results in order: indices below lim whose state is 0 and whose workspace fits the 32 MiB lease.
+  (def sk-heur-pick ((hs (list (map sym any))) (i i64) (lim i64)) -> (list i64)
+    (cond ((or (null hs) (fx>= i lim)) nil)
+          ((and (= (get (car hs) 'state) 0) (<= (get (car hs) 'ws) 33554432)) (cons i (sk-heur-pick (cdr hs) (fx+ i 1) lim)))
+          (t (sk-heur-pick (cdr hs) (fx+ i 1) lim))))
+  ;; Splits xs by keep: (kept elements in order . dropped elements in order).
+  (def- partition-by ((keep fn) (xs list) (a list) (b list)) -> pair
+    (cond ((null xs) (cons (reverse a) (reverse b)))
+          ((funcall keep (car xs)) (partition-by keep (cdr xs) (cons (car xs) a) b))
+          (t (partition-by keep (cdr xs) a (cons (car xs) b)))))
+  ;; Scratch pool upkeep: buffers of dead graphs and dead streams move to the spare list (at most 128 buffers in all). graphs
+  ;; entries are (gid seq stream buf pinned), eager entries (stream . buf). Returns the lists, how many spares to free and how
+  ;; many to allocate.
+  (def sk-reclaim ((graphs list) (eager list) (spare list) (live-graphs list) (live-streams list)) -> (tuple list list list i64 i64)
+    (let* ((g (partition-by (lambda (e) -> bool (not (null (member (cons (nth 0 e) (nth 1 e)) live-graphs)))) graphs nil nil))
+           (ng (length (car g)))
+           (add (lambda (self xs acc) -> any
+                  (cond ((or (null xs) (fx>= (length acc) 128)) acc)
+                        ((nth 4 (car xs)) (self self (cdr xs) acc))
+                        (t (self self (cdr xs) (cons (nth 3 (car xs)) acc))))))
+           (s1 (add add (cdr g) spare))
+           (mv (lambda (self xs keep acc) -> any
+                 (cond ((null xs) (cons (reverse keep) acc))
+                       ((or (member (car (car xs)) live-streams) (fx>= (fx+ (length acc) ng) 128))
+                        (self self (cdr xs) (cons (car xs) keep) acc))
+                       (t (self self (cdr xs) keep (cons (cdr (car xs)) acc))))))
+           (e (mv mv eager nil s1)) (ns (length (cdr e))) (left (if (fx< ns 4) ns 4)) (room (fx- 128 (fx+ left ng)))
+           (want (fx- 4 left)))
+      (vec (car g) (car e) (cdr e) (if (fx> ns 4) (fx- ns 4) 0) (if (fx< room want) (if (fx< room 0) 0 room) want))))
+
+  ;; ---- symbolic GEMM ----
+
+  ;; ALIEN_ML_SYM_GEMM: 1 always, 2 ("auto") cold shapes only, 0 otherwise.
+  (def sym-mode ((env any)) -> i64 (cond ((equal env "1") 1) ((equal env "auto") 2) (t 0)))
+  ;; Launch of D[m, n] = epilogue(op(A) op(B)) with row-major leading dimensions, or nil. flags: 1 bias, 2 ReLU, 4 SiLU.
+  (def sym-plan ((dt i64) (m int) (n int) (k int) (ta bool) (tb bool) (lda int) (ldb int) (ldc int) (flags i64)) -> any
+    (let ((bad (lambda (x) -> bool (outside-p x 1 (i32-max)))) (gy (ceil-div m 64)))
+      (if (or (bad m) (bad n) (bad k) (bad lda) (bad ldb) (bad ldc) (< ldc n) (< lda (if ta m k)) (< ldb (if tb k n))
+              (outside-p flags 0 7) (fx= (fxand flags 6) 6) (> gy 65535) (not (member dt '(0 7 8))))
+        nil
+        (map 'fn (case dt (8 0) (7 1) (else 2)) 'gx (ceil-div n 64) 'gy gy 'block (if (fx= dt 0) 256 128) 'sam (if ta 1 lda)
+             'sak (if ta lda 1) 'sbk (if tb 1 ldb) 'sbn (if tb ldb 1) 'ldc ldc 'flags flags))))
+
+  ;; ---- kernel parameters ----
+
+  ;; Device address parameter.
+  (def kp ((v int)) -> (pair sym int) (cons 'p v))
+  ;; Unsigned 64-bit parameter.
+  (def kl ((v int)) -> (pair sym int) (cons 'l v))
+  ;; Unsigned 32-bit parameter; wider values keep their low bits.
+  (def ku ((v int)) -> (pair sym int) (cons 'u (mod v 4294967296)))
+  ;; Signed 32-bit parameter.
+  (def ki ((v int)) -> (pair sym int) (cons 'i v))
+  ;; f32 parameter given as bits.
+  (def kf ((bits int)) -> (pair sym int) (cons 'f bits))
+  ;; 8-byte cell whose low bytes the kernel reads at its declared width.
+  (def kw ((v int)) -> (pair sym int) (cons 'w v))
+  ;; A list of 8-byte cells.
+  (def- kws ((vs (list int))) -> (list (pair sym int)) (if (null vs) nil (cons (kw (car vs)) (kws (cdr vs)))))
+
+  ;; ---- LoRA and QLoRA ----
+
+  ;; Verb id: 1 QLORA_LINEAR_FWD, 2 _BWD, 3 LORA_SGMV_SHRINK, 4 _EXPAND, 5 LORA_WARMUP, 0 for any other verb.
+  (def lora-verb-id ((verb str)) -> i64
+    (case verb
+      ("QLORA_LINEAR_FWD" 1)
+      ("QLORA_LINEAR_BWD" 2)
+      ("LORA_SGMV_SHRINK" 3)
+      ("LORA_SGMV_EXPAND" 4)
+      ("LORA_WARMUP" 5)
+      (else 0)))
+  ;; Threads / 256, rounded up, at most 2^24 groups.
+  (def- lora-grid ((n int)) -> int (mn 16777216 (ceil-div n 256)))
+  ;; True when s is a ready slot of exactly n elements with a dtype in dts (nil accepts any).
+  (def- lora-slot-p ((s any) (n int) (dts (list i64))) -> bool
+    (and (slot-ready-p s) (= (llmslot-numel s) n) (or (null dts) (not (null (member (llmslot-dt s) dts))))))
+  ;; True when adapter rank r and batch rules hold for the kernels.
+  (def- lora-rank-p ((r int)) -> bool (or (= r 8) (= r 16) (= r 32) (= r 64)))
+  ;; Address of the slot at i, 0 when absent.
+  (def- sptr ((ss vec) (i i64)) -> int (let ((s (at ss i))) (if (llmslot-p s) (llmslot-ptr s) 0)))
+  ;; Dtype code of the slot at i, 0 when absent.
+  (def- sdt ((ss vec) (i i64)) -> i64 (let ((s (at ss i))) (if (llmslot-p s) (llmslot-dt s) 0)))
+  ;; Element count of the slot at i, 0 when absent.
+  (def- snum ((ss vec) (i i64)) -> int (let ((s (at ss i))) (if (llmslot-p s) (llmslot-numel s) 0)))
+  ;; True when the address of slot i equals that of an earlier present slot.
+  (def- repeats-earlier-p ((ss vec) (i i64) (j i64)) -> bool
+    (cond ((fx>= j i) nil) ((and (llmslot-p (at ss j)) (= (sptr ss i) (sptr ss j))) t) (t (repeats-earlier-p ss i (fx+ j 1)))))
+  ;; True when a slot in [i, n) repeats an earlier address.
+  (def- any-repeat-p ((ss vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((repeats-earlier-p ss i 0) t) (t (any-repeat-p ss (fx+ i 1) n))))
+
+  ;; QLoRA plan over 8 (forward) or 12 (backward) slots, -1 for bad dimensions, -2 for bad buffers. Forward slots: x, w, scale,
+  ;; zero, a, b, h, y; backward: x, dy, w, scale, zero, a, b, h, g, dx, da, db.
+  (def lora-plan-qlora ((rev bool) (m int) (n int) (k int) (grp int) (r int) (ss vec)) -> any
+    (let* ((im (i32-max)) (g (ceil-div k (if (= grp 0) 1 grp))) (hl (* m r)) (pgrid (/ hl 4))
+           (bgrid (* (ceil-div m 32) (ceil-div (if rev k n) 32))))
+      (if (or (outside-p m 1 im) (outside-p n 1 im) (outside-p k 1 im) (not (aligned-p k 8)) (not (member grp '(32 64 128)))
+              (not (lora-rank-p r)) (> pgrid im) (> bgrid im))
+        -1
+        (let* ((wo (if rev 2 1)) (yi (if rev 9 7)) (fl '(0 7 8)) (al (* r k)) (bl (* n r)) (wl (/ (* n k) 8)) (ng (* n g))
+               (xdt (sdt ss 0)))
+          (if (or (not (lora-slot-p (at ss 0) (* m k) fl)) (not (lora-slot-p (at ss wo) wl '(2 3)))
+                  (not (lora-slot-p (at ss (fx+ wo 1)) ng '(0))) (not (lora-slot-p (at ss (fx+ wo 2)) ng '(0)))
+                  (not (lora-slot-p (at ss (fx+ wo 3)) al fl)) (not (lora-slot-p (at ss (fx+ wo 4)) bl fl))
+                  (not (lora-slot-p (at ss (fx+ wo 5)) hl '(0))) (not (lora-slot-p (at ss yi) (if rev (* m k) (* m n)) nil))
+                  (not (fx= (sdt ss yi) xdt))
+                  (and rev
+                       (not (and (lora-slot-p (at ss 1) (* m n) fl) (lora-slot-p (at ss 8) hl '(0))
+                                 (lora-slot-p (at ss 10) al '(0)) (lora-slot-p (at ss 11) bl '(0)))))
+                  (any-repeat-p ss (if rev 7 6) (if rev 12 8)))
+            -2
+            (let ((bytes (mx (* 18 (mx hl (mx al bl))) (* 16 wl))))
+              (map 'rev rev 'm m 'n n 'k k 'r r 'groups g 'shift (case grp (32 5) (64 6) (else 7)) 'pgrid pgrid 'bgrid bgrid
+                   'bytes bytes 'tc (and (>= m 16) (not (fx= xdt 0)) (or (not rev) (fx= (sdt ss 1) xdt))) 'need
+                   (+ bytes (if (fx= xdt 7) 16 0)))))))))
+
+  ;; One kernel launch of a schedule: function index, grid, block and 8-byte parameters.
+  (def- lk ((fn i64) (gx int) (gy int) (bx i64) (args (list int))) -> (list any)
+    (list (map 'kind 'kernel 'fn fn 'gx gx 'gy gy 'bx bx 'args (kws args))))
+  ;; One row-major GEMM C[m, n] = alpha op(A) op(B) + beta C of a schedule; '(bad) when a dimension leaves the C int range.
+  (def- lg ((m int) (n int) (k int) (ta bool) (tb bool) (a int) (b int) (c int) (c-f32 bool) (alpha i64)
+            (beta i64)) -> (list any)
+    (let ((im (i32-max)))
+      (if (or (outside-p m 1 im) (outside-p n 1 im) (outside-p k 1 im))
+        (list 'bad)
+        (list (map 'kind 'gemm 'm m 'n n 'k k 'ta ta 'tb tb 'a a 'b b 'c c 'c-f32 c-f32 'alpha alpha 'beta beta)))))
+  ;; Splits an adapter tensor into 16-bit components (res 1: three of them) at dst.
+  (def- lora-split ((s LlmSlot) (dst int) (res i64) (width int) (dt i64) (retry int)) -> (list any)
+    (let* ((n (llmslot-numel s)) (v4 (and (fx= (llmslot-dt s) 0) (fx= dt 8) (aligned-p n 4) (aligned-p width 4))))
+      (lk 4 (lora-grid (if v4 (/ n 4) n)) 1 256
+          (list (llmslot-ptr s) dst n width (llmslot-dt s) dt res (if (fx= dt 7) 1157627904 1065353216) retry))))
+  ;; Rank GEMM of slots ai and bi into c: direct when both already have dtype dt, else split, a three times wider GEMM, combine.
+  (def- lora-rank-gemm ((ss vec) (m int) (n int) (k int) (ai i64) (bi i64) (ta bool) (tb bool) (dt i64) (c int) (scratch int)
+                        (retry int) (alpha i64)) -> (list any)
+    (let ((left (not (fx= (sdt ss ai) dt))) (a (sptr ss ai)) (b (sptr ss bi)))
+      (if (and (not left) (fx= (sdt ss bi) dt))
+        (lg m n k ta tb a b c t alpha 0)
+        (let* ((si (if left ai bi)) (tmp (+ scratch (* 6 (snum ss si)))) (cnt (* m n)) (ow (if left 0 n))
+               (v4 (and (aligned-p cnt 4) (aligned-p ow 4))))
+          (append (lora-split (at ss si) scratch 1 (cond (left m) (tb 0) (t n)) dt retry)
+                  (lg (if left (* 3 m) m) (if left n (* 3 n)) k ta tb (if left scratch a) (if left b scratch) tmp t 1065353216
+                      0)
+                  (lk 5 (lora-grid (if v4 (/ cnt 4) cnt)) 1 256
+                      (list tmp c cnt ow (if (fx= dt 7) 973078528 1065353216) alpha)))))))
+  ;; Register-dequantizing launches: project, then (backward) project dy and the adapter gradients, then the base linear.
+  (def- lora-simt ((pl (map sym any)) (ss vec) (alpha i64) (retry int)) -> (list any)
+    (let* ((rev (get pl 'rev)) (m (get pl 'm)) (n (get pl 'n)) (k (get pl 'k)) (r (get pl 'r)) (wo (if rev 2 1))
+           (pg (get pl 'pgrid)) (gg (+ (ceil-div n 32) (ceil-div k 32))) (a (sptr ss (fx+ wo 3))) (adt (sdt ss (fx+ wo 3)))
+           (b (sptr ss (fx+ wo 4))) (bdt (sdt ss (fx+ wo 4))) (h (sptr ss (fx+ wo 5))) (x (sptr ss 0)) (xdt (sdt ss 0))
+           (tail (lambda (l ldt low ad addt) -> any
+                   (lk 1 (get pl 'bgrid) 1 256
+                       (list l (sptr ss wo) (sptr ss (fx+ wo 1)) (sptr ss (fx+ wo 2)) low ad (sptr ss (if rev 9 7)) m n k
+                             (get pl 'groups) (get pl 'shift) r ldt addt xdt (if rev 1 0) alpha retry)))))
+      (append (lk 0 pg 1 128 (list x a h k r xdt adt 0 retry))
+              (if (not rev)
+                (tail x xdt h b bdt)
+                (let ((dy (sptr ss 1)) (dydt (sdt ss 1)) (g (sptr ss 8)))
+                  (append (lk 0 pg 1 128 (list dy b g n r dydt bdt 1 retry))
+                          (if (> gg (i32-max))
+                            (list 'bad)
+                            (lk 2 gg r 256 (list x dy h g (sptr ss 10) (sptr ss 11) m n k r xdt dydt alpha retry)))
+                          (tail dy dydt g a adt)))))))
+  ;; Tensor-core launches of a nonzero alpha after the base GEMM: h = x a^T (and g = dy b), y += alpha h b, and the gradients.
+  (def- lora-tc-adapters ((pl (map sym any)) (ss vec) (alpha i64) (scratch int) (retry int)) -> (list any)
+    (let* ((rev (get pl 'rev)) (m (get pl 'm)) (n (get pl 'n)) (k (get pl 'k)) (r (get pl 'r)) (wo (if rev 2 1)) (dt (sdt ss 0))
+           (one 1065353216) (low (if rev 8 (fx+ wo 5))) (ad (if rev (fx+ wo 3) (fx+ wo 4))) (same (fx= (sdt ss ad) dt))
+           (adp (if same (sptr ss ad) (+ scratch (* 2 (snum ss low))))))
+      (append (lora-rank-gemm ss m r k 0 (fx+ wo 3) nil t dt (sptr ss (fx+ wo 5)) scratch retry one)
+              (if rev (lora-rank-gemm ss m r n 1 (fx+ wo 4) nil nil dt (sptr ss 8) scratch retry one) nil)
+              (lora-split (at ss low) scratch 0 0 dt retry) (if same nil (lora-split (at ss ad) adp 0 0 dt retry))
+              (lg m (if rev k n) r nil (not rev) scratch adp (sptr ss (if rev 9 7)) nil alpha one)
+              (if rev
+                (append (lora-rank-gemm ss n r m 1 (fx+ wo 5) t nil dt (sptr ss 11) scratch retry alpha)
+                        (lora-rank-gemm ss r k m 8 0 t nil dt (sptr ss 10) scratch retry alpha))
+                nil))))
+  ;; Launch schedule of a QLoRA plan, or nil. scratch 0 selects the register path; with scratch the tensor-core path runs, and
+  ;; an FP16 request appends a range check plus a register rerun that both read the retry word.
+  (def lora-qlora-sched ((pl (map sym any)) (ss vec) (alpha i64) (scratch int) (retry int)) -> any
+    (let* ((rev (get pl 'rev)) (wo (if rev 2 1)) (yi (if rev 9 7)) (dt (sdt ss 0)) (m (get pl 'm)) (n (get pl 'n))
+           (k (get pl 'k)) (sh (get pl 'shift)) (nw (snum ss wo)) (ny (snum ss yi))
+           (steps (if (= scratch 0)
+                    (lora-simt pl ss alpha 0)
+                    (append (lk 3 (lora-grid nw) 1 256
+                                (list (sptr ss wo) (sptr ss (fx+ wo 1)) (sptr ss (fx+ wo 2)) scratch nw
+                                      (if (aligned-p k (fxshl 1 sh)) 0 (/ k 8)) (get pl 'groups) (fx- sh 3) dt retry))
+                            (lg m (if rev k n) (if rev n k) nil (not rev) (sptr ss (if rev 1 0)) scratch (sptr ss yi) nil
+                                1065353216 0)
+                            (cond ((not (fx= (fxand alpha 2147483647) 0)) (lora-tc-adapters pl ss alpha scratch retry))
+                                  (rev (list (map 'kind 'zero 'ptr (sptr ss 11) 'words (snum ss 11))
+                                             (map 'kind 'zero 'ptr (sptr ss 10) 'words (snum ss 10))))
+                                  (t nil))
+                            (if (fx= dt 7)
+                              (append (lk 6 (if (> ny 262144) 1024 (ceil-div ny 256)) 1 256 (list (sptr ss yi) retry ny))
+                                      (lora-simt pl ss alpha retry))
+                              nil)))))
+      (if (or (member 'bad steps) (fx> (length steps) 24) (not (f32-finite-p alpha))) nil steps)))
+  ;; One-launch schedule of LORA_SGMV_SHRINK or _EXPAND, or an error code (-4 when the output aliases an input). Slots: input,
+  ;; adapter pool, adapter ids, output, optional base.
+  (def lora-plan-sgmv ((ex bool) (b int) (ad int) (w int) (r int) (ss vec) (has-base bool) (alpha i64)) -> any
+    (let* ((im (i32-max)) (low (* b r)) (den (* b w)) (pool (* (* w r) ad)) (fl '(0 7 8)) (base (at ss 4)) (o (sptr ss 3)))
+      (cond ((or (outside-p b 1 65535) (outside-p ad 1 im) (outside-p w 1 im) (not (lora-rank-p r))) -1)
+            ((> pool 34359738368) -2)
+            ((not (and (lora-slot-p (at ss 1) pool fl) (lora-slot-p (at ss 2) b '(2))
+                       (lora-slot-p (at ss 0) (if ex low den) (if ex '(0) fl))
+                       (lora-slot-p (at ss 3) (if ex den low) (if ex fl '(0)))))
+             -3)
+            ((or (= o (sptr ss 0)) (= o (sptr ss 1)) (= o (sptr ss 2))) -4)
+            ((and ex has-base (not (and (lora-slot-p base den nil) (fx= (sdt ss 4) (sdt ss 3))))) -5)
+            (ex (lk 8 (ceil-div w 64) b 128
+                    (list (sptr ss 0) (sptr ss 1) (sptr ss 2) (sptr ss 4) o b ad w r (sdt ss 1) (sdt ss 3) alpha)))
+            (t (lk 7 (/ r 4) b 128 (list (sptr ss 0) (sptr ss 1) (sptr ss 2) o b ad w r (sdt ss 0) (sdt ss 1)))))))
+  ;; Eager scratch decision for bytes: 0 unavailable, 1 the current allocation fits, 2 allocate. At most 118 MiB is ever held.
+  (def lora-scratch-policy ((cublas bool) (capturing bool) (bytes int) (cur int)) -> i64
+    (cond ((or (not cublas) (> bytes 123731968)) 0) ((<= bytes cur) 1) (capturing 0) (t 2)))
+
+  ;; ---- RL losses, KV fan-out and W4 decode ----
+
+  ;; Kernel names in function-table order.
+  (def rl-fn-names () -> (list str)
+    (list "rl_logprob_fwd" "rl_weighted_xent_bwd" "rl_grpo_fwd_bwd" "rl_w4_decode_m1" "rl_w4_decode_m8" "rl_w4_decode_m16"
+          "rl_kv_broadcast_bf16" "rl_pack_qkv_bf16" "rl_tp_logprob_part" "rl_tp_logprob_finish" "rl_tp_grpo_weights"
+          "rl_tp_softmax_bwd" "rl_tp_dpo_weights" "rl_record_toks" "rl_lora_a_bf16" "rl_lora_b_add_bf16"))
+  ;; (op . argument kinds) of an RL verb, or nil. Kinds: s tensor, i integer, m the finish mode, x ignore index, f float.
+  (def rl-verb ((v str)) -> any
+    (case v
+      ("RL_LOGPROB_FWD" (cons 0 "sssiix"))
+      ("RL_WEIGHTED_XENT_BWD" (cons 1 "ssssiix"))
+      ("RL_GRPO_FWD_BWD" (cons 2 "ssssssssiixfff"))
+      ("RL_W4_DECODE_GEMM" (cons 3 "ssssssiiiiif"))
+      ("RL_KV_BROADCAST" (cons 4 "ssiiiiii"))
+      ("RL_PACK_QKV" (cons 5 "ssssiii"))
+      ("RL_TP_LOGPROB_PART" (cons 6 "ssssiiix"))
+      ("RL_TP_LOGPROB_FINISH" (cons 7 "msssssssix"))
+      ("RL_TP_GRPO_WEIGHTS" (cons 8 "sssssssixfff"))
+      ("RL_TP_SOFTMAX_BWD" (cons 9 "sssssiiix"))
+      ("RL_TP_DPO_WEIGHTS" (cons 10 "sssssiixf"))
+      ("RL_RECORD_TOKS" (cons 11 "ssssiiii"))
+      ("RL_LORA_A_BF16" (cons 12 "sssiii"))
+      ("RL_LORA_B_ADD_BF16" (cons 13 "sssiiif"))
+      (else nil)))
+  ;; Tensor token "0", "<handle>" or "<handle>+<element offset>": 'absent, (handle . offset), or nil when malformed.
+  (def rl-parse-tok ((tok str)) -> any
+    (let* ((n (len tok)) (i (if (fx= n 0) -1 (bytes-find-byte tok 0 43))) (plus (if (fx>= i 0) i n)))
+      (cond ((equal tok "0") 'absent)
+            ((or (fx= n 0) (fx> n 128) (fx>= plus 64)) nil)
+            (t (let ((h (parse-u64 (sub tok 0 plus))) (off (if (fx= plus n) 0 (parse-u64 (sub tok (fx+ plus 1) n)))))
+                 (if (or (null h) (= h 0) (null off) (> off (i64-max))) nil (cons h off)))))))
+
+  ;; An RL tensor argument is (dtype remaining address slot-id) or nil when absent. True when argument i has at least n elements
+  ;; left and dtype dt (-1: f32 or bf16).
+  (def- rl-has-p ((ss vec) (i i64) (dt i64) (n int)) -> bool
+    (let ((s (at ss i))) (and s (if (fx= dt -1) (or (fx= (nth 0 s) 0) (fx= (nth 0 s) 8)) (fx= (nth 0 s) dt)) (>= (nth 1 s) n))))
+  ;; True when arguments i (n elements) and j (m elements) share a slot or their bytes meet.
+  (def- rl-meet-p ((ss vec) (i i64) (n int) (j i64) (m int)) -> bool
+    (let ((a (at ss i)) (b (at ss j)))
+      (and a b
+           (or (= (nth 3 a) (nth 3 b))
+               (byte-ranges-overlap-p (nth 2 a) (* (mx 1 n) (dt-size (nth 0 a))) (nth 2 b) (* (mx 1 m) (dt-size (nth 0 b))))))))
+  ;; True when every (argument dtype elements) requirement holds.
+  (def- rl-all-p ((ss vec) (reqs (list list))) -> bool
+    (or (null reqs) (and (rl-has-p ss (nth 0 (car reqs)) (nth 1 (car reqs)) (nth 2 (car reqs))) (rl-all-p ss (cdr reqs)))))
+  ;; True when argument i (n elements) meets any (argument . elements) entry.
+  (def- rl-any-meet-p ((ss vec) (i i64) (n int) (others (list pair))) -> bool
+    (and others (or (rl-meet-p ss i n (car (car others)) (cdr (car others))) (rl-any-meet-p ss i n (cdr others)))))
+  ;; Arguments js, each with n elements.
+  (def- each-n ((js (list i64)) (n int)) -> (list pair) (if (null js) nil (cons (cons (car js) n) (each-n (cdr js) n))))
+  ;; Requirement list: arguments js of dtype dt with n elements each.
+  (def- need-n ((js (list i64)) (dt i64) (n int)) -> (list list)
+    (if (null js) nil (cons (list (car js) dt n) (need-n (cdr js) dt n))))
+  ;; Launch plan (grid, block, bf16 flag or group shift).
+  (def- rl-ok ((gx int) (gy int) (bx i64) (aux i64)) -> any (if (or (= gx 0) (= gy 0)) -1 (map 'gx gx 'gy gy 'bx bx 'aux aux)))
+  ;; True when a gradient output i may not write over logits argument 0 (it may be the same tensor in place).
+  (def- rl-grad-clash-p ((ss vec) (i i64) (nv int)) -> bool
+    (and (not (= (nth 2 (at ss i)) (nth 2 (at ss 0)))) (rl-meet-p ss i nv 0 nv)))
+
+  ;; Per-token loss verbs (ops 0, 1, 2, 6, 9), whose first integers are rows and vocabulary.
+  (def- rl-plan-loss ((op i64) (ps (list int)) (fs (list i64)) (ss vec)) -> any
+    (let* ((n (nth 0 ps)) (v (nth 1 ps)) (tp (or (fx= op 6) (fx= op 9))) (ign (nth (if tp 3 2) ps)) (nv (* n v))
+           (ldt (if (at ss 0) (nth 0 (at ss 0)) 0)) (opt (lambda (i) -> bool (null (at ss i)))))
+      (cond ((or (outside-p n 1 2147418112) (outside-p v 1 2147482623) (outside-p ign -2147483648 (i32-max))
+                 (and tp (outside-p (nth 2 ps) 0 (- (i32-max) v)))
+                 (and (fx= op 2) (not (and (f32-nonneg-p (nth 0 fs)) (f32-nonneg-p (nth 1 fs)) (f32-nonneg-p (nth 2 fs))))))
+             -1)
+            ((not (and (rl-has-p ss 0 -1 nv) (rl-has-p ss 1 2 n))) -2)
+            ((case op
+               (0 (or (not (rl-has-p ss 2 0 n)) (rl-any-meet-p ss 2 n (list (cons 0 nv) (cons 1 n)))))
+               (1 (or (not (rl-all-p ss (list (list 2 0 n) (list 3 ldt nv)))) (rl-grad-clash-p ss 3 nv)
+                      (rl-any-meet-p ss 3 nv (each-n '(1 2) n))))
+               (2 (or (not (rl-all-p ss (list (list 3 0 n) (list 4 0 n) (list 6 0 4))))
+                      (not (or (funcall opt 2) (rl-has-p ss 2 0 n))) (not (or (funcall opt 5) (rl-has-p ss 5 0 n)))
+                      (and (not (funcall opt 7))
+                           (or (not (rl-has-p ss 7 ldt nv)) (rl-grad-clash-p ss 7 nv)
+                               (rl-any-meet-p ss 7 nv (cons (cons 6 4) (each-n '(1 2 3 4 5) n)))))
+                      (rl-any-meet-p ss 5 n (cons (cons 0 nv) (cons (cons 6 4) (each-n '(1 2 3 4) n))))
+                      (rl-any-meet-p ss 6 4 (cons (cons 0 nv) (each-n '(1 2 3 4) n)))))
+               (6 (or (not (rl-all-p ss (need-n '(2 3) 0 n))) (rl-any-meet-p ss 2 n (list (cons 3 n) (cons 0 nv) (cons 1 n)))
+                      (rl-any-meet-p ss 3 n (list (cons 0 nv) (cons 1 n)))))
+               (else (or (not (rl-all-p ss (list (list 2 0 n) (list 3 0 n) (list 4 ldt nv)))) (rl-grad-clash-p ss 4 nv)
+                         (rl-any-meet-p ss 4 nv (each-n '(1 2 3) n)))))
+             -2)
+            (t (rl-ok (mn n 65535) 1 256 (if (fx= ldt 8) 1 0))))))
+  ;; Row weight verbs (ops 7, 8, 10) over n rows.
+  (def- rl-plan-rows ((op i64) (ps (list int)) (fs (list i64)) (ss vec)) -> any
+    (case op
+      (7 (let ((n (nth 1 ps)))
+           (cond ((or (outside-p (nth 0 ps) 0 1) (outside-p n 1 2147483391) (outside-p (nth 2 ps) -2147483648 (i32-max))) -1)
+                 ((if (= (nth 0 ps) 0)
+                    (or (not (rl-all-p ss (need-n '(0 1 2) 0 n))) (rl-any-meet-p ss 2 n (each-n '(0 1) n)))
+                    (or (not (rl-all-p ss (cons (list 4 2 n) (need-n '(1 2 3 5 6) 0 n))))
+                        (rl-any-meet-p ss 5 n (each-n '(6 1 2 3 4) n)) (rl-any-meet-p ss 6 n (each-n '(1 2 3 4) n))))
+                  -2)
+                 (t (rl-ok (ceil-div n 256) 1 256 0)))))
+      (8 (let ((n (nth 0 ps)))
+           (cond ((or (outside-p n 1 2147483391) (outside-p (nth 1 ps) -2147483648 (i32-max))
+                      (not (and (f32-nonneg-p (nth 0 fs)) (f32-nonneg-p (nth 1 fs)) (f32-nonneg-p (nth 2 fs)))))
+                  -1)
+                 ((or (not (rl-all-p ss (append (need-n '(0 2 3 5) 0 n) (list (list 4 2 n) (list 6 0 4)))))
+                      (not (or (null (at ss 1)) (rl-has-p ss 1 0 n)))
+                      (rl-any-meet-p ss 5 n (cons (cons 6 4) (each-n '(0 1 2 3 4) n)))
+                      (rl-any-meet-p ss 6 4 (each-n '(0 1 2 3 4) n)))
+                  -2)
+                 (t (rl-ok (ceil-div n 256) 1 256 0)))))
+      (else (let ((m (* 2 (* (nth 0 ps) (nth 1 ps)))))
+              (cond ((or (outside-p (nth 0 ps) 1 65535) (outside-p (nth 1 ps) 1 1048576)
+                         (outside-p (nth 2 ps) -2147483648 (i32-max)) (not (f32-nonneg-p (nth 0 fs))))
+                     -1)
+                    ((or (not (rl-all-p ss (append (need-n '(0 1 3) 0 m) (list (list 2 2 m) (list 4 0 3)))))
+                         (rl-any-meet-p ss 3 m (cons (cons 4 3) (each-n '(0 1 2) m)))
+                         (rl-any-meet-p ss 4 3 (each-n '(0 1 2) m)))
+                     -2)
+                    (t (rl-ok (nth 0 ps) 1 256 0)))))))
+  ;; RL_W4_DECODE_GEMM: rows, outputs, inputs, group size and LoRA rank against x, packed, scales, h, b, y.
+  (def- rl-plan-w4 ((ps (list int)) (alpha i64) (ss vec)) -> any
+    (let* ((m (nth 0 ps)) (n (nth 1 ps)) (k (nth 2 ps)) (g (nth 3 ps)) (r (nth 4 ps)))
+      (if (or (< m 1) (< n 1) (< k 1) (not (aligned-p k 8)) (not (member g '(32 64 128))) (not (= (mod k g) 0))
+              (outside-p r 0 2147483616) (not (f32-finite-p alpha)))
+        -1
+        (let* ((ng (* n (/ k g))) (mk (* m k)) (pk (* n (/ k 8))) (y (* m n)) (mr (* m r)) (nr (* n r)) (lim (i64-max))
+               (lora (and (not (fx= (fxand alpha 2147483647) 0)) (> r 0))))
+          (if (or (> ng lim) (> mk lim) (> pk lim) (> y lim) (not (rl-has-p ss 0 8 mk))
+                  (not (or (rl-has-p ss 1 2 pk) (rl-has-p ss 1 3 pk))) (not (rl-has-p ss 2 0 ng)) (not (rl-has-p ss 5 8 y))
+                  (not (aligned-p (nth 2 (at ss 0)) 16)) (rl-any-meet-p ss 5 y (list (cons 0 mk) (cons 1 pk) (cons 2 ng)))
+                  (and lora
+                       (or (> mr lim) (> nr lim) (not (rl-has-p ss 3 0 mr)) (not (rl-has-p ss 4 8 nr))
+                           (rl-any-meet-p ss 5 y (list (cons 3 mr) (cons 4 nr)))))
+                  (> (ceil-div n 4) (i32-max)))
+            -2
+            (rl-ok (ceil-div n 4) 1 128 (case g (32 5) (64 6) (else 7))))))))
+  ;; Copy and adapter verbs (ops 4, 5, 11, 12, 13).
+  (def- rl-plan-copy ((op i64) (ps (list int)) (fs (list i64)) (ss vec)) -> any
+    (let ((a (nth 0 ps)) (b (nth 1 ps)) (c (nth 2 ps)) (lim (i64-max))
+          (al (lambda (i) -> bool (aligned-p (nth 2 (at ss i)) 16))))
+      (case op
+        (4 (let* ((plen (nth 3 ps)) (mseq (nth 4 ps)) (dh (nth 5 ps)) (sn (* (* (* a c) plen) dh)) (rows (* (* a b) c))
+                  (dn (* (* rows mseq) dh)))
+             (cond ((or (< a 1) (< b 1) (< c 1) (< plen 1) (< mseq plen) (< dh 1)) -1)
+                   ((or (> sn lim) (> dn lim) (not (rl-has-p ss 0 8 sn)) (not (rl-has-p ss 1 8 dn)) (rl-meet-p ss 1 dn 0 sn))
+                    -2)
+                   (t (let ((gx (ceil-div (* (* rows plen)
+                                             (if (and (aligned-p dh 8) (funcall al 0) (funcall al 1)) (/ dh 8) dh))
+                                          256)))
+                        (if (> gx (i32-max)) -2 (rl-ok gx 1 256 0)))))))
+        (5 (let* ((ld (+ b (* 2 c))) (qn (* a ld)))
+             (cond ((or (< a 1) (< b 1) (< c 1)) -1)
+                   ((or (> b (i32-max)) (> c 1073741823) (> ld (i32-max)) (> (ceil-div qn 256) (i32-max))
+                        (not (rl-all-p ss (cons (list 0 8 (* a b)) (cons (list 3 8 qn) (need-n '(1 2) 8 (* a c))))))
+                        (rl-any-meet-p ss 3 qn (cons (cons 0 (* a b)) (each-n '(1 2) (* a c)))))
+                    -2)
+                   (t (rl-ok (ceil-div qn 256) 1 256 0)))))
+        (11 (let* ((d (nth 3 ps)) (gt (* d b)))
+              (cond ((or (< a 0) (outside-p c 1 2147483583) (< b 1) (outside-p d 1 1048576) (> c b) (> a (- b c))) -1)
+                    ((or (not (rl-all-p ss (list (list 0 2 c) (list 1 2 gt) (list 2 2 1) (list 3 2 1))))
+                         (rl-any-meet-p ss 1 gt (list (cons 0 c) (cons 2 1) (cons 3 1))))
+                     -2)
+                    (t (rl-ok (ceil-div c 64) 1 64 0)))))
+        (12 (cond ((or (outside-p a 1 32) (outside-p b 1 32) (outside-p c 8 1048576) (not (aligned-p c 8))) -1)
+                  ((or (not (rl-all-p ss (list (list 0 8 (* a c)) (list 1 8 (* b c)) (list 2 8 (* a b))))) (not (funcall al 0))
+                       (not (funcall al 1)) (rl-any-meet-p ss 2 (* a b) (list (cons 0 (* a c)) (cons 1 (* b c)))))
+                   -2)
+                  (t (rl-ok b a 256 0))))
+        (else (cond ((or (outside-p a 1 32) (outside-p c 1 32) (outside-p b 1 1048576) (not (f32-finite-p (nth 0 fs)))) -1)
+                    ((or (not (rl-all-p ss (list (list 0 8 (* a c)) (list 1 8 (* b c)) (list 2 8 (* a b)))))
+                         (rl-any-meet-p ss 2 (* a b) (list (cons 0 (* a c)) (cons 1 (* b c)))))
+                     -2)
+                    (t (rl-ok (ceil-div b 128) 1 128 0)))))))
+  ;; Plan of an RL verb from its integers, float bits and tensor arguments: -1 bad scalars, -2 bad tensors, else grid and block.
+  (def rl-plan ((op i64) (ps (list int)) (fs (list i64)) (ss vec)) -> any
+    (case op
+      ((0 1 2 6 9) (rl-plan-loss op ps fs ss))
+      ((7 8 10) (rl-plan-rows op ps fs ss))
+      (3 (rl-plan-w4 ps (nth 0 fs) ss))
+      (else (rl-plan-copy op ps fs ss))))
+  ;; Kernel index and parameters of a planned verb other than RL_W4_DECODE_GEMM.
+  (def rl-params ((op i64) (ps (list int)) (fs (list i64)) (ss vec) (aux i64)) -> pair
+    (let* ((adr (lambda (self i n) -> any
+                  (if (fx>= i n) nil (cons (kp (let ((s (at ss i))) (if s (nth 2 s) 0))) (self self (fx+ i 1) n)))))
+           (tens (lambda (n) -> any (adr adr 0 n)))
+           (ints (lambda (self xs) -> any (if (null xs) nil (cons (ku (car xs)) (self self (cdr xs)))))) (is (ints ints ps))
+           (flt (lambda (self xs) -> any (if (null xs) nil (cons (kf (car xs)) (self self (cdr xs)))))) (xs (flt flt fs))
+           (bf (list (ku aux))))
+      (case op
+        (0 (cons 0 (append (tens 3) is bf)))
+        (1 (cons 1 (append (tens 4) is bf)))
+        (2 (cons 2 (append (tens 8) is xs bf)))
+        (4 (cons 6 (append (tens 2) is)))
+        (5 (cons 7 (append (tens 4) is)))
+        (6 (cons 8 (append (tens 4) is bf)))
+        (7 (cons 9 (cons (car is) (append (tens 7) (cdr is)))))
+        (8 (cons 10 (append (tens 7) is xs)))
+        (9 (cons 11 (append (tens 5) is bf)))
+        (10 (cons 12 (append (tens 5) is xs)))
+        (11 (cons 13 (append (tens 4) is)))
+        (12 (cons 14 (append (tens 3) is)))
+        (else (cons 15 (append (tens 3) is xs))))))
+  ;; Next W4 decode chunk of the remaining rows: (kernel index . rows), at most 16 rows.
+  (def rl-w4-chunk ((left int)) -> pair (cond ((= left 1) (cons 3 1)) ((<= left 8) (cons 4 left)) (t (cons 5 (mn left 16)))))
+
+  ;; ---- Llama-3 TP engine: shapes, layouts and weights ----
+
+  ;; A packed W4 matrix [n, k] on the device: nibble words, f32 scales and the split-K factor of the L3 kernels (0: W4T).
+  (struct L3Mat (words int) (scales int) (n i64) (k i64) (splits i64))
+  ;; A matrix that was never allocated.
+  (def no-mat () -> L3Mat (make-l3mat 0 0 0 0 0))
+  ;; Tokens per KV page.
+  (def paged-block () -> i64 16)
+  ;; Integer field of the engine model map, 0 when unset.
+  (def- mi ((m map) (k sym)) -> any (or (get m k) 0))
+
+  ;; Verb id 1..13 of a LLAMA3_ verb, -1 for an unknown one, 0 for another family.
+  (def l3-verb-id ((v str)) -> i64
+    (if (not (string-eq-at v 0 "LLAMA3_"))
+      0
+      (case (sub v 7 (len v))
+        ("INIT" 1)
+        ("CLOSE" 2)
+        ("AUX_SWAP" 3)
+        ("RESET" 4)
+        ("SPEC" 5)
+        ("SPEC_FILL" 6)
+        ("RESUME" 7)
+        ("INPUT" 8)
+        ("RUN" 9)
+        ("LOGITS" 10)
+        ("PROFILE" 11)
+        ("PP_FILL" 12)
+        ("INFO" 13)
+        (else -1))))
+  ;; (layers dim heads kv ffn vocab dh) of a built-in shape name, or nil.
+  (def l3-shape ((s str)) -> any
+    (case s
+      ("full" (list 80 8192 64 8 28672 128256 128))
+      ("scaled" (list 4 1024 16 4 2816 1024 64))
+      ("scaled8" (list 4 1024 16 8 3072 1024 64))
+      (else nil)))
+  ;; INIT argument check: 0, -1 bad shape or numbers, -2 the shape does not shard, -3 a model or epoch is open, -4 no hardware
+  ;; support.
+  (def l3-init-plan ((shape any) (world i64) (nums-ok bool) (busy bool) (hw bool) (graphs i64) (cgraph bool)) -> i64
+    (cond ((or (null shape) (not nums-ok)) -1)
+          ((let ((ok (lambda (i n) -> bool (= (mod (nth i shape) n) 0))))
+             (not (and (ok 2 world) (ok 3 world) (ok 1 world) (ok 4 (fx* 8 world)) (ok 5 world))))
+           -2)
+          (busy -3)
+          ((or (not hw) (and (not (fx= graphs 0)) (not cgraph))) -4)
+          (t 0)))
+  ;; (code . message) of a negative l3-init-plan result.
+  (def l3-init-err ((rc i64)) -> (pair str str)
+    (case rc
+      (-1 (cons "ERR_INVALID_ARG" "invalid Llama-3 model, batch, context or graph mode"))
+      (-2 (cons "ERR_INVALID_ARG" "Llama-3 shape does not shard evenly over the group's ranks"))
+      (-3 (cons "ERR_INVALID_ARG" "Llama-3 requires an unopened model and no outer epoch"))
+      (else (cons "ERR_UNSUPPORTED" "Llama-3 requires real NCCL TP and sm_80+ CUDA"))))
+
+  ;; Shard dimensions, staging sizes and table extents of a model, or nil when a field is out of range.
+  (def l3-model-layout ((m map)) -> any
+    (let* ((w (mi m 'world)) (b (mi m 'batch)) (cap (mi m 'capacity)) (blocks (mi m 'blocks)) (dh (mi m 'dh)) (half (/ dh 2))
+           (dim (mi m 'dim)) (kv (mi m 'kv)) (ffn (mi m 'ffn)) (vocab (mi m 'vocab)) (rank (mi m 'rank)))
+      (if (or (not (member w '(1 2 4 8))) (outside-p rank 0 (- w 1)) (outside-p b 1 64) (outside-p cap 1 131072)
+              (outside-p dh 2 1024) (not (= blocks (ceil-div cap 16))) (outside-p dim 1 1048576) (outside-p kv 1 1024)
+              (outside-p ffn 1 4194304) (outside-p vocab 1 16777216))
+        nil
+        (let* ((hq (/ dim w)) (kvd (/ (* kv dh) w)) (ff (/ ffn w)) (lv (/ vocab w)) (ql (* b hq)) (kl (* b kvd))
+               (mr (mx dim (mx lv ff))) (pk (* 128 (ceil-div (mx dim ff) 128))))
+          (map 'hq hq 'kvd kvd 'ff ff 'lv lv 'blocks blocks 'ql ql 'kl kl 'raw (if (>= dim 4096) 67108864 4194304) 'codes
+               (* 4 (* mr (/ pk 8))) 'qkv-bytes (* 2 (+ ql (* 2 kl))) 'gu-bytes (* 4 (* b ff)) 'half half 'trig (* half cap)
+               'page-bytes (* 4 (* b blocks)) 'logits (* b vocab) 'fast-norm (and (<= dim 8192) (aligned-p dim 256)))))))
+  ;; Packed size of a W4 matrix [n, k]: padded k, words, scales, raw nibble bytes and pack grid, or nil.
+  (def l3-mat-layout ((n int) (k int) (emb bool)) -> any
+    (if (or (outside-p n 1 268435456) (outside-p k 1 268435456))
+      nil
+      (let* ((pk (* 128 (ceil-div k 128))) (raw (/ (* n k) 2)) (words (if emb (/ raw 4) (* (* 16 (ceil-div n 16)) (/ pk 8)))))
+        (map 'pk pk 'words words 'scales (* n (ceil-div k 128)) 'raw raw 'gx (ceil-div words 256)))))
+  ;; Row-concatenation of up to three matrices with the same k: total sizes and per part (word bytes, scale bytes, offsets), or
+  ;; nil when they cannot be fused.
+  (def l3-concat-plan ((ms (list L3Mat))) -> any
+    (let* ((k (l3mat-k (car ms))) (g (ceil-div k 128))
+           (go (lambda (self xs wo so n acc) -> any
+                 (if (null xs)
+                   (map 'n n 'k k 'wb (* 4 (* (* 16 (ceil-div n 16)) (* 16 g))) 'sb (* 4 (* n g)) 'parts (reverse acc))
+                   (let* ((w (car xs)) (wn (l3mat-n w)) (wb (* 4 (* wn (* 16 g)))) (sb (* 4 (* wn g))))
+                     (if (or (not (fx= (l3mat-k w) k)) (fx< wn 16) (not (aligned-p wn 16)) (= (l3mat-words w) 0)
+                             (= (l3mat-scales w) 0))
+                       nil
+                       (self self (cdr xs) (+ wo wb) (+ so sb) (+ n wn) (cons (list wb sb wo so) acc))))))))
+      (if (outside-p k 1 268435456) nil (go go ms 0 0 0 nil))))
+  ;; Chunk plan of an HF tensor [sh0, sh1] with element size es: -1 for a wrong shape or dtype, -2 when a row exceeds the
+  ;; staging buffer.
+  (def l3-hf-plan ((m map) (n int) (k int) (rs bool) (emb bool) (trank int) (sh0 int) (sh1 int) (sdt i64) (es int)
+                   (raw int)) -> any
+    (let* ((world (mi m 'world)) (rank (mi m 'rank)) (er (if rs (* n world) n)) (ec (if rs k (* k world)))
+           (pk (* 128 (ceil-div k 128))) (drb (* pk es)))
+      (cond ((or (outside-p es 1 16) (not (= trank 2)) (not (= sh0 er)) (not (= sh1 ec)) (fx< sdt 0)) -1)
+            ((< raw drb) -2)
+            (t (let ((words (* (if emb n (* 16 (ceil-div n 16))) (/ pk 8))))
+                 (map 'pk pk 'words words 'scales (* n (/ pk 128)) 'dst-row drb 'chunk (mn n (/ raw drb)) 'src-row (* ec es)
+                      'col-off (if rs 0 (* (* rank k) es)) 'gx (ceil-div words 256) 'row0 (if rs (* rank n) 0) 'kb (* k es)
+                      'whole (and rs (= pk k))))))))
+  ;; One chunk of an HF matrix from row r0: (rows, contiguous?, file offset, bytes, bytes per row, quantizer threads), or nil on
+  ;; overflow.
+  (def l3-hf-chunk ((p (map sym any)) (n int) (r0 int) (data-off int) (begin int)) -> any
+    (let* ((take (mn (get p 'chunk) (- n r0))) (whole (get p 'whole)) (kb (get p 'kb))
+           (off (+ (+ data-off begin) (* (+ (get p 'row0) r0) (if whole kb (get p 'src-row))))))
+      (if (> off (i64-max)) nil (list take whole off (* take kb) kb (* 32 (* take (/ (get p 'pk) 128)))))))
+  ;; Per layer matrix (q k v o gate up down): (rows, columns, row sharded?, row offset, column offset).
+  (def l3-weight-table ((m map) (sd map)) -> (list list)
+    (let* ((d (mi m 'dim)) (r (mi m 'rank)) (hq (get sd 'hq)) (kv (get sd 'kvd)) (ff (get sd 'ff))
+           (rs (lambda (n) -> any (list n d t (* r n) 0))) (cs (lambda (k) -> any (list d k nil 0 (* r k)))))
+      (list (rs hq) (rs kv) (rs kv) (cs hq) (rs ff) (rs ff) (cs ff))))
+  ;; Fixture and checkpoint descriptor of a matrix: w -1 the embedding, -2 the head, 0..6 a layer matrix. (n k row-off col-off
+  ;; seed scale-bits embedding? pipeline-row-parallel?)
+  (def l3-weight-desc ((m map) (sd map) (layer i64) (w i64)) -> list
+    (let ((lv (get sd 'lv)) (d (mi m 'dim)))
+      (if (fx< w 0)
+        (list lv d (* (mi m 'rank) lv) 0 (if (fx= w -1) 101 102) (if (fx= w -1) 1015021568 981467136) (fx= w -1) nil)
+        (let ((e (nth w (l3-weight-table m sd))))
+          (list (nth 0 e) (nth 1 e) (nth 3 e) (nth 4 e) (+ 1000 (+ w (* 7 (+ (mi m 'layer0) layer))))
+                (if (= d 1024) 989855744 973078528) nil (and (not (null (get m 'pp))) (not (nth 2 e))))))))
+  ;; The 40-byte header a rank's binary checkpoint must start with.
+  (def l3-bin-header ((m map)) -> str
+    (bytes-concat
+      (list "L3T1" (bytes-u32 1) (bytes-u32 (mi m 'rank)) (bytes-u32 (mi m 'world)) (bytes-u32 (mi m 'layers))
+            (bytes-u32 (mi m 'dim)) (bytes-u32 (mi m 'heads)) (bytes-u32 (mi m 'kv)) (bytes-u32 (mi m 'ffn))
+            (bytes-u32 (mi m 'vocab)))))
+  ;; HF tensor name: kind 0 the attention norm, 1 the FFN norm, 2 layer matrix w.
+  (def l3-hf-name ((kind i64) (layer i64) (w i64)) -> str
+    (cat "model.layers." (str layer)
+         (case kind
+           (0 ".input_layernorm")
+           (1 ".post_attention_layernorm")
+           (else (nth w
+                      (list ".self_attn.q_proj" ".self_attn.k_proj" ".self_attn.v_proj" ".self_attn.o_proj" ".mlp.gate_proj"
+                            ".mlp.up_proj" ".mlp.down_proj"))))
+         ".weight"))
+  ;; File range of an HF norm: (offset . bytes), -1 for a wrong shape or dtype, -2 for a range outside the mapping.
+  (def l3-norm-range ((trank int) (sh0 int) (dim int) (fc i64) (data-off int) (begin int) (end int) (map-len int)) -> any
+    (let ((off (+ data-off begin)))
+      (cond ((or (not (= trank 1)) (not (= sh0 dim)) (fx< fc 0)) -1)
+            ((or (< end begin) (> off map-len) (> (- end begin) (- map-len off))) -2)
+            (t (cons off (- end begin))))))
+  ;; Norm gains as bf16 bytes from f32 (fc 0), bf16 (1) or f16 (2) bytes, rounded to nearest even; nil for a non-finite value or
+  ;; short input.
+  (def l3-norm-bf16 ((raw str) (n i64) (fc i64)) -> any
+    (if (or (outside-p fc 0 2) (fx< (len raw) (fx* n (if (fx= fc 0) 4 2))))
+      nil
+      (let ((bits (lambda ((i i64)) -> any
+                    (let ((u (if (fx= fc 0) (bytes-u32-at raw (fx* 4 i)) (bytes-u16-at raw (fx* 2 i)))))
+                      (cond ((fx= fc 0) (if (fx= (fxand u 2139095040) 2139095040) nil u))
+                            ((fx= fc 1) (if (fx= (fxand u 32640) 32640) nil (fxshl u 16)))
+                            ((fx= (fxand u 31744) 31744) nil)
+                            (t (f64->f32-bits (f16-bits->f32 u))))))))
+        (norm-loop bits 0 n (strbuf-new (fx+ 16 (fx* 2 n)))))))
+  ;; Appends the rounded upper halves of the f32 bits of elements i .. n - 1; nil at the first rejected one.
+  (def- norm-loop ((bits fn) (i i64) (n i64) (sb !strbuf)) -> any
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((u (funcall bits i)))
+        (if (null u)
+          nil
+          (norm-loop bits (fx+ i 1) n
+                     (strbuf-push-u16! sb (fxand (fxshr (fx+ (fx+ u 32767) (fxand (fxshr u 16) 1)) 16) 65535)))))))
+  ;; Block table bytes: batch rows of blocks page ids, all rows naming the same pages in speculative mode.
+  (def l3-page-table ((batch i64) (blocks i64) (spec bool)) -> str
+    (page-loop 0 (fx* batch blocks) (if spec blocks (fx* batch blocks)) (strbuf-new (fx+ 16 (fx* 4 (fx* batch blocks))))))
+  ;; Appends i mod m for i .. n - 1.
+  (def- page-loop ((i i64) (n i64) (m i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb) (page-loop (fx+ i 1) n m (strbuf-push-u32! sb (fxmod i m)))))
+  ;; Rotary frequencies of the half-width channels, with the Llama-3.1 wavelength rescaling when the model asks for it.
+  (def- rope-freqs ((m map) (half i64)) -> (list f64)
+    (let* ((th (let ((x (or (get m 'rope-theta) 0.0))) (if (f64> x 1.0) x 500000.0))) (l3 (get m 'rope-llama3))
+           (f (or (get m 'rope-factor) 1.0)) (lo (or (get m 'rope-lo) 1.0)) (hi (or (get m 'rope-hi) 4.0))
+           (orig (f64 (mi m 'rope-orig)))
+           (go (lambda (self d) -> any
+                 (if (fx>= d half)
+                   nil
+                   (let* ((fr (mp/pow th (f64/ (f64- 0.0 (f64 d)) (f64 half)))) (wl (f64/ 6.283185307179586 fr))
+                          (r (cond ((or (not l3) (not (f64> f 1.0))) fr)
+                                   ((f64> wl (f64/ orig lo)) (f64/ fr f))
+                                   ((f64< wl (f64/ orig hi)) fr)
+                                   (t (let ((sm (f64/ (f64- (f64/ orig wl) lo) (f64- hi lo))))
+                                        (f64+ (f64* (f64- 1.0 sm) (f64/ fr f)) (f64* sm fr)))))))
+                     (cons r (self self (fx+ d 1))))))))
+      (go go 0)))
+  ;; Cosine and sine tables [capacity, half] as f32 bytes.
+  (def l3-trig ((m map) (half i64)) -> (pair str str)
+    (let* ((fv (f64-vec-from-list (rope-freqs m half))) (cap (mi m 'capacity)) (n (fx+ 16 (fx* 4 (fx* cap half)))))
+      (cons (trig-loop fv half 0 0 cap nil (strbuf-new n)) (trig-loop fv half 0 0 cap t (strbuf-new n)))))
+  ;; Appends cos or sin of position p times each frequency from channel d on.
+  (def- trig-loop ((fv f64-vec) (half i64) (p i64) (d i64) (cap i64) (sine bool) (sb !strbuf)) -> str
+    (cond ((fx>= p cap) (strbuf-to-str sb))
+          ((fx>= d half) (trig-loop fv half (fx+ p 1) 0 cap sine sb))
+          (t (let ((x (f64* (f64 p) (at fv d))))
+               (trig-loop fv half p (fx+ d 1) cap sine (strbuf-push-f32! sb (if sine (mp/sin x) (mp/cos x))))))))
+
+  ;; ---- Llama-3 TP engine: per-step plans ----
+
+  ;; Allocations of an engine in order: (raw field bytes), (slot field dtype elements), or (bind) where q, k and v are views of
+  ;; qkv-out.
+  (def l3-buffer-specs ((m map) (sd map)) -> (list list)
+    (let* ((b (mi m 'batch)) (bd (* 2 (* b (mi m 'dim)))) (bf (* 2 (* b (get sd 'ff)))) (ql (get sd 'ql)) (kl (get sd 'kl))
+           (fq (get m 'fuse-qkv)))
+      (append (list (list 'raw 'x bd) (list 'raw 'attn bd) (list 'raw 'resid bd) (list 'raw 'down bd) (list 'raw 'normed bd)
+                    (list 'raw 'gate bf) (list 'raw 'up bf) (list 'raw 'pos 4) (list 'raw 'dstep 4)
+                    (list 'raw 'local-logits (* 2 (* b (get sd 'lv)))) (list 'raw 'gathered (* 2 (* b (mi m 'vocab)))))
+              (if fq (list (list 'raw 'qkv-out (get sd 'qkv-bytes))) nil)
+              (if (get m 'fuse-gu) (list (list 'raw 'gu-out (get sd 'gu-bytes))) nil)
+              (if (and fq (= b 1)) (list (list 'bind)) (list (list 'slot 'q 8 ql) (list 'slot 'k 8 kl) (list 'slot 'v 8 kl)))
+              (list (list 'slot 'attention 8 ql) (list 'slot 'tokens 2 b) (list 'slot 'ctl-tokens 2 b) (list 'slot 'slots 2 b)
+                    (list 'slot 'lengths 2 b) (list 'slot 'block-table 2 (* b (get sd 'blocks))))
+              (if (get m 'local-am) (list (list 'raw 'am-rec (* 16 (* (mi m 'world) b)))) nil))))
+  ;; The ten matrix kinds of the split plan (q k v o gate up down head qkv gu) as (present n k forced needs-default?).
+  (def l3-split-items ((m map) (force (list i64))) -> (list list)
+    (let* ((l0 (at (get m 'layer) 0)) (ws (get l0 'w)) (use (get m 'use-l3))
+           (mats (list (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6) (get m 'head) (get l0 'qkv)
+                       (get l0 'gu)))
+           (go (lambda (self ms fs) -> any
+                 (if (null ms)
+                   nil
+                   (let* ((w (car ms)) (n (l3mat-n w)) (k (l3mat-k w)) (on (not (= (l3mat-words w) 0))) (f (or (car fs) 0)))
+                     (cons (list on n k f (and use on (fx= f 0) (fx>= n 8) (aligned-p n 8) (aligned-p k 128)))
+                           (self self (cdr ms) (cdr fs))))))))
+      (go go mats (append force (list 0 0 0 0 0 0 0 0 0 0)))))
+  ;; Split-K factors of the ten kinds given the device defaults, plus shared workspace and semaphore elements.
+  (def l3-plan-splits ((m map) (items (list list)) (defaults (list int))) -> (tuple (list int) int int)
+    (let* ((b (mi m 'batch)) (use (get m 'use-l3)) (bi (get m 'batch-inv))
+           (sp (lambda (e d) -> any
+                 (let* ((n (nth 1 e)) (k (nth 2 e)) (f (nth 3 e)))
+                   (if (or (not use) (not (nth 0 e)) (< f 0) (outside-p n 8 268435456) (outside-p k 128 268435456)
+                           (not (aligned-p n 8)) (not (aligned-p k 128)))
+                     0
+                     (let* ((s (if (> f 0) f d)) (s2 (if (and bi (= s 1) (= f 0)) (if (>= n 16384) 8 2) s)))
+                       (mn (mx 1 s2) (/ k 128)))))))
+           (go (lambda (self es ds ws sem acc) -> any
+                 (if (null es)
+                   (vec (reverse acc) ws sem)
+                   (let* ((s (sp (car es) (car ds))) (n (nth 1 (car es))) (two (> s 1)))
+                     (self self (cdr es) (cdr ds) (if two (mx ws (* (* s b) n)) ws) (if two (mx sem (ceil-div n 128)) sem)
+                           (cons s acc)))))))
+      (go go items defaults 0 0 nil)))
+  ;; ALIEN_ML_LLAMA3_L3_SPLITS: up to ten integers in -1 .. 64 separated by commas or blanks; nil when malformed.
+  (def l3-parse-splits ((s str)) -> any
+    (let* ((n (len s))
+           (go (lambda (self i idx acc) -> any
+                 (if (or (fx>= idx 10) (fx>= i n))
+                   (reverse acc)
+                   (let* ((a (skip-space s i)) (c (if (fx< a n) (byte s a) 0)) (b (if (or (fx= c 45) (fx= c 43)) (fx+ a 1) a))
+                          (z (digits-end s b)))
+                     (if (fx= z b)
+                       nil
+                       (let* ((v0 (mn 1000 (int (sub s b z)))) (v (if (fx= c 45) (- 0 v0) v0)))
+                         (if (outside-p v -1 64)
+                           nil
+                           (self self (if (and (fx< z n) (fx= (byte s z) 44)) (fx+ z 1) z) (fx+ idx 1) (cons v acc))))))))))
+      (go go 0 0 nil)))
+  ;; Report name of the GEMM plan, or nil when it exceeds the 95 bytes of the INFO field.
+  (def l3-gemm-name ((m map) (items (list list)) (splits (list int))) -> any
+    (let* ((go (lambda (self es ss ns acc) -> any
+                 (cond ((null es) (string-join (reverse acc) ","))
+                       ((nth 0 (car es)) (self self (cdr es) (cdr ss) (cdr ns) (cons (cat (car ns) (str (car ss))) acc)))
+                       (t (self self (cdr es) (cdr ss) (cdr ns) acc)))))
+           (fq (get m 'fuse-qkv)) (fg (get m 'fuse-gu))
+           (s (cat (if (get m 'use-l3)
+                     (cat "l3:" (go go items splits (list "q" "k" "v" "o" "g" "u" "d" "h" "qkv" "gu") nil))
+                     "w4t")
+                   "|fuse=" (cond ((and fq fg) "qkv+gu") (fq "qkv") (fg "gu") (t "none"))
+                   (if (get m 'fast-norm) "|norm=fast" "|norm=xform") (if (get m 'batch-inv) "|bi" "")
+                   (if (= (mi m 'micro) 0) "" "|mb2"))))
+      (if (fx> (len s) 95) nil s)))
+  ;; Operations of one phase (0 attention, 1 FFN) of layer i: (norm x residual gain sum), (lin matrix x y), (rope x heads
+  ;; stride), (split qkv q k v nq nk), (paged q-heads kv-heads head-dim), (swiglu gate up out f stride), (rowpar w x y).
+  (def l3-compute-plan ((m map) (i i64) (phase i64)) -> (list list)
+    (let* ((l (at (get m 'layer) i)) (ws (get l 'w)) (w (mi m 'world)) (dh (mi m 'dh)) (x (get m 'x)) (attn (get m 'attn))
+           (resid (get m 'resid)) (down (get m 'down)) (norm (get m 'normed)) (gate (get m 'gate))
+           (last (lambda (k in out) -> any (if (get m 'pp) (list 'rowpar k in out) (list 'lin (at ws k) in out)))))
+      (if (fx= phase 1)
+        (let* ((f (/ (mi m 'ffn) w)) (gu (get m 'gu-out)) (fg (get m 'fuse-gu)))
+          (append (list (list 'norm x attn (get l 'norm1) resid))
+                  (if fg
+                    (list (list 'lin (get l 'gu) norm gu))
+                    (list (list 'lin (at ws 4) norm gate) (list 'lin (at ws 5) norm (get m 'up))))
+                  (list (if fg (list 'swiglu gu (+ gu (* 2 f)) gate f (* 2 f)) (list 'swiglu gate (get m 'up) gate f f))
+                        (last 6 gate down))))
+        (let* ((q (/ (mi m 'heads) w)) (kv (/ (mi m 'kv) w)) (first (and (fx= i 0) (= (mi m 'layer0) 0))) (qkv (get m 'qkv-out))
+               (sp (lambda (k) -> any (llmslot-ptr (get m k)))))
+          (append (list (if first (list 'norm x 0 (get l 'norm0) 0) (list 'norm resid down (get l 'norm0) x)))
+                  (if (get m 'fuse-qkv)
+                    (append (list (list 'lin (get l 'qkv) norm qkv) (list 'rope qkv (+ q kv) (* (+ q (* 2 kv)) dh)))
+                            (if (get m 'qkv-alias) nil (list (list 'split qkv (sp 'q) (sp 'k) (sp 'v) (* q dh) (* kv dh)))))
+                    (list (list 'lin (at ws 0) norm (sp 'q)) (list 'lin (at ws 1) norm (sp 'k))
+                          (list 'lin (at ws 2) norm (sp 'v)) (list 'rope (sp 'q) q 0) (list 'rope (sp 'k) kv 0)))
+                  (list (list 'paged q kv dh) (last 3 (sp 'attention) attn)))))))
+  ;; Head, gather and argmax plan of a step. comm marks a whole-step capture, ar a logits gather that rides a zeroed all-reduce.
+  (def l3-epilogue ((m map) (comm bool) (ar bool)) -> (map sym any)
+    (let* ((b (mi m 'batch)) (w (mi m 'world)) (lv (/ (mi m 'vocab) w)) (shard (* b lv)) (rec (* 4 (* w b)))
+           (ll (get m 'local-logits)) (g (get m 'gathered)) (am (get m 'am-rec)) (all (* shard w))
+           (base (map 'lv lv 'width (* b (mi m 'dim)) 'shard shard)))
+      (cond ((get m 'local-am)
+             (map 'lv lv 'width (get base 'width) 'shard shard 'local t 'out ll 'zero rec 'coll (if comm 'reduce nil) 'in am 'to
+                  am 'count rec))
+            (ar (map 'lv lv 'width (get base 'width) 'shard shard 'local nil 'out (+ g (* 2 (* (mi m 'rank) shard))) 'zero all
+                     'coll (if comm 'reduce nil) 'in g 'to g 'count all))
+            (t (map 'lv lv 'width (get base 'width) 'shard shard 'local nil 'out ll 'zero 0 'coll (if comm 'gather nil) 'in ll
+                    'to g 'count shard)))))
+  ;; W4T fallback launches of a linear: rows in groups of eight as (x y rows gx gy), with the padded width and the fast-kernel
+  ;; flag.
+  (def l3-w4t-chunks ((b int) (n int) (k int) (x int) (y int)) -> pair
+    (let* ((fast (and (aligned-p n 8) (aligned-p k 128)))
+           (go (lambda (self i) -> any
+                 (if (>= i b)
+                   nil
+                   (let ((r (mn 8 (- b i))))
+                     (cons (list (+ x (* 2 (* i k))) (+ y (* 2 (* i n))) r (ceil-div n 8) (if fast 1 r))
+                           (self self (+ i 8))))))))
+      (cons (list (* 128 (ceil-div k 128)) fast) (go go 0))))
+  ;; Grid and the 22 parameter cells of an in-place rotary launch over h heads with row stride ld (0: packed), or nil.
+  (def l3-rope-words ((m map) (x int) (h int) (ld int)) -> any
+    (let* ((sp (mi m 'spec)) (one (= sp 0)) (b (if one (mi m 'batch) 1)) (s (if one 1 sp)) (dh (mi m 'dh))
+           (st (if (= ld 0) (* h dh) ld)) (gx (ceil-div (/ (* (* (* b s) h) dh) 2) 256)))
+      (if (or (outside-p h 1 65536) (outside-p dh 2 4096) (> gx (i32-max)) (< gx 1))
+        nil
+        (cons gx
+              (kws (list x 0 0 x 0 0 (get m 'cos) (get m 'sin) b s h dh 1 0 st 0 st (get m 'pos) (if one 0 (mi m 'row0))
+                         (mi m 'capacity) 1065353216 3))))))
+  ;; RMSNorm route: (kernel eps-bits), kernel 'fast, 'xform, or nil when the width is unsupported.
+  (def l3-norm-plan ((m map) (r int) (xsum int)) -> pair
+    (let* ((e (mi m 'eps-bits)) (eps (if (outside-p e 1 2139095040) 925353388 e)))
+      (cons (cond ((and (get m 'fast-norm) (or (not (= r 0)) (= xsum 0))) 'fast) ((> (mi m 'dim) 8192) nil) (t 'xform)) eps)))
+  ;; Threads per row and rows per block of the transformer RMSNorm kernel for m rows of width d, or nil.
+  (def xf-norm-geom ((d int) (m int)) -> any
+    (let* ((v (ceil-div d 8)) (v2 (if (<= m 64) (mx v (mn 1024 (ceil-div d 2))) v)) (th (mx 32 (* 32 (ceil-div v2 32)))))
+      (if (or (> th 1024) (> d (* 8 th))) nil (cons th (mn 32 (mx 1 (/ 256 th)))))))
+  ;; Column-strip elementwise grid of an [m, n] operation on a device with sms processors.
+  (def xf-ew-grid ((sms int) (m int) (n int)) -> pair
+    (let* ((sm (mx 1 (mn 65535 sms))) (gx (ceil-div n 128))) (cons gx (mn 65535 (mn m (mx 1 (/ (+ (- (* 32 sm) 1) gx) gx)))))))
+
+  ;; ---- Llama-3 TP engine: INIT agreement, requests and replies ----
+
+  ;; Step-graph opt-in and control capture after setup: (wants step graph? . captures the control graph?).
+  (def l3-init-decide ((ok bool) (graphs i64) (step-off bool) (fx bool) (capable bool) (spec bool)) -> pair
+    (let ((want (and ok (fx= graphs 1) (not step-off) fx capable))) (cons want (and want (not spec)))))
+  ;; Mode of an engine after agreement: (mode . reason to record or nil), -1 when speculative mode and -2 when mb=2 lacks the
+  ;; step graph.
+  (def l3-mode-reason ((m map) (graphs i64) (step bool)) -> any
+    (cond ((and (not (= (mi m 'spec) 0)) (not step) (null (get m 'pp))) -1)
+          ((and (not (= (mi m 'micro) 0)) (not step)) -2)
+          ((fx= graphs 0) (cons 0 "eager"))
+          (t (cons (if step 2 1) (if (fx= graphs 2) "layer_graphs_requested" nil)))))
+  ;; Request check for a verb id with its argument count and first two tokens: (action integer handle), or an error code: -1
+  ;; invalid, -2 no usable model, -3 a parked twin still borrows the model.
+  (def l3-dispatch-check ((vid i64) (argc i64) (m any) (capturing bool) (twin bool) (preseed bool) (logits bool) (t0 any)
+                          (t1 any)) -> any
+    (let* ((idle (not capturing)) (short (lambda (tok) -> any (if (and (stringp tok) (fx<= (len tok) 32)) tok "")))
+           (ok (lambda (c v h) -> any (if (and c v) (list vid v h) -1))))
+      (cond ((fx= vid 1) (ok (or (fx= argc 6) (fx= argc 7)) 0 0))
+            ((fx= vid 2) (if (and (fx= argc 0) idle) (if twin -3 (list 2 0 0)) -1))
+            ((fx= vid 3) (ok (and (fx= argc 0) idle) 0 0))
+            ((or (not (mapp m)) capturing) -2)
+            (t (let* ((b (mi m 'batch)) (cap (mi m 'capacity)) (spec (mi m 'spec)) (pp (get m 'pp)) (plain (= spec 0))
+                      (r0 (lambda (lo hi) -> any (parse-range (short t0) lo hi))))
+                 (case vid
+                   (4 (ok (= argc (+ b 1)) (r0 0 (if preseed (- cap 1) 0)) 0))
+                   (5 (ok (and (not plain) (null pp) (= argc (+ spec 1))) 0 0))
+                   (6 (ok (and (not plain) (null pp) (= argc (+ spec 2))) (r0 1 spec) 0))
+                   (7 (ok (and plain (= argc (+ b 1))) (r0 0 (- cap 1)) 0))
+                   (8 (ok (and plain (= argc b) (get m 'ready)) 0 0))
+                   (9 (ok (and plain (fx= argc 1)) (r0 1 128) 0))
+                   (10 (ok (and (fx= argc 0) (get m 'have-logits) (not (get m 'local-am)) logits) 0 0))
+                   (11 (ok (and (fx= argc 0) (get m 'have-logits)) 0 0))
+                   (12 (let ((h (parse-u64 (short t0)))) (ok (and pp (fx= argc 2) h) (parse-range (short t1) 1 cap) h)))
+                   (13 (ok (fx= argc 0) 0 0))
+                   (else -1)))))))
+
+  ;; FNV-1a 64 over the bytes of s.
+  (def fnv1a ((seed int) (s str)) -> int (fnv-loop (u64 seed) s 0))
+  ;; Folds bytes i .. end into h.
+  (def- fnv-loop ((h int) (s str) (i i64)) -> int
+    (if (fx>= i (len s)) h (fnv-loop (u64* (u64-xor h (byte s i)) 1099511628211) s (fx+ i 1))))
+  ;; FNV-1a 64 over u32 words.
+  (def fnv1a-u32s ((seed int) (xs (list int))) -> int
+    (if (null xs) (u64 seed) (fnv1a-u32s (u64* (u64-xor seed (mod (car xs) 4294967296)) 1099511628211) (cdr xs))))
+  ;; Environment settings folded into the INIT signature, in order.
+  (def l3-sig-knobs () -> (list str)
+    (list "ALIEN_ML_LLAMA3_GEMM" "ALIEN_ML_LLAMA3_FUSE" "ALIEN_ML_LLAMA3_FAST_NORM" "ALIEN_ML_LLAMA3_L3_SPLITS"
+          "ALIEN_ML_LLAMA3_FOLD_NORM" "ALIEN_ML_LLAMA3_BATCH_INVARIANT" "ALIEN_ML_LLAMA3_OV_BLOCKS"))
+  ;; INIT signature of a model from its source and the knob values ("" when unset). Ranks compare it, so equal inputs must give
+  ;; equal words.
+  (def l3-signature ((m map) (source str) (knobs (list str))) -> int
+    (let* ((seed (u64-or (u64-shl (mi m 'dim) 32)
+                         (u64-or (u64-shl (mi m 'kv) 24) (u64-or (u64-shl (mi m 'capacity) 8) (mi m 'batch)))))
+           (go (lambda (self h ks i) -> any
+                 (if (null ks) h (self self (fnv1a (fnv1a-u32s h (list (fx+ 256 i))) (car ks)) (cdr ks) (fx+ i 1)))))
+           (flag (lambda (k) -> int (if (get m k) 1 0))))
+      (fnv1a-u32s (go go (fnv1a seed source) knobs 0)
+                  (list (+ 512 (mi m 'kv-dtype)) (+ 768 (mi m 'spec)) (+ 1024 (flag 'batch-inv)) (+ 1280 (flag 'shared))
+                        (+ 1536 (flag 'local-am)) (+ 1792 (mi m 'micro)) (+ 2048 (if (get m 'pp) (mi m 'pp-world) 0))))))
+  ;; 31-bit agreement word of a signature and graph mode.
+  (def l3-agree-meta ((sig int) (graphs i64)) -> int
+    (let ((s (u64* (u64-xor sig (fx+ graphs 1)) 1099511628211))) (u64-and (u64-xor s (u64-shr s 31)) 2147483647)))
+  ;; 63-bit fingerprint of the input tokens a RUN starts from.
+  (def l3-run-fingerprint ((sig int) (tokens (list int))) -> int (u64-and (fnv1a-u32s sig tokens) (i64-max)))
+
+  ;; True when strtoll(s, NULL, 0) is nonzero.
+  (def l3-strtoll-nz ((s str)) -> bool
+    (let* ((n (len s)) (a (skip-space s 0)) (b (if (and (fx< a n) (or (fx= (byte s a) 43) (fx= (byte s a) 45))) (fx+ a 1) a))
+           (zero (and (fx< b n) (fx= (byte s b) 48))) (hex (and zero (fx< (fx+ b 1) n) (fx= (fxor (byte s (fx+ b 1)) 32) 120)))
+           (base (cond (hex 16) (zero 8) (t 10)))
+           (go (lambda (self i) -> any
+                 (let ((d (if (fx< i n) (hex-val (byte s i)) -1)))
+                   (cond ((or (fx< d 0) (fx>= d base)) nil) ((fx> d 0) t) (t (self self (fx+ i 1))))))))
+      (go go (if hex (fx+ b 2) b))))
+  ;; One-shot byte limit of the step graph: (1 . bytes) from the setting, else 1 MiB with reason 2 (two-shot applies) or 3.
+  (def l3-oneshot-policy ((env any) (world i64) (shm-off bool)) -> (pair i64 int)
+    (let* ((s (if (stringp env) env "")) (a (skip-space s 0)) (c (if (fx< a (len s)) (byte s a) 0))
+           (b (if (or (fx= c 43) (fx= c 45)) (fx+ a 1) a))
+           (v (if (and (fx< b (len s)) (fx= (digits-end s b) (len s))) (mn (i64-max) (int (sub s b (len s)))) nil)))
+      (if (and v (or (not (fx= c 45)) (= v 0))) (cons 1 v) (cons (if (or (fx>= world 8) shm-off) 2 3) 1048576))))
+  ;; Reason text of a one-shot limit; applied tells whether the group took it.
+  (def l3-oneshot-reason ((kind i64) (bytes int) (world i64) (shm-off bool) (src str) (applied bool)) -> str
+    (let ((s (cat (if (fx= kind 1)
+                    "ALIEN_ML_LLAMA3_ONESHOT_BYTES"
+                    (cat (if (fx= kind 2) (cat "twoshot_1mib,tp" (str world) ",") "")
+                         (if shm-off "nccl_shm_off(" "nccl_shm_on(") src ")"))
+                  (cond (applied "") ((> bytes 0) ",group_configured_or_channel_exists") (t ",group_default")))))
+      (clip s 127)))
+  ;; First n bytes of s.
+  (def- clip ((s str) (n i64)) -> str (if (fx> (len s) n) (sub s 0 n) s))
+  ;; s without trailing CR and LF bytes.
+  (def- chomp ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13))) (chomp (sub s 0 (fx- n 1))) s)))
+  ;; Value of KEY=value in the text of an NCCL configuration file (first match, '#' lines skipped, 1023-byte lines, 255-byte
+  ;; values), or nil.
+  (def l3-conf-value ((text str) (key str)) -> any
+    (let* ((n (len text)) (kl (len key))
+           (go (lambda (self i) -> any
+                 (if (fx>= i n)
+                   nil
+                   (let* ((e (bytes-find-byte text i 10)) (z (if (or (fx< e 0) (fx>= e n)) n (fx+ e 1)))
+                          (ln (sub text i (if (fx> (fx- z i) 1023) (fx+ i 1023) z))))
+                     (if (and (string-eq-at ln 0 key) (fx> (len ln) kl) (fx= (byte ln kl) 61) (not (fx= (byte ln 0) 35)))
+                       (chomp (clip (sub ln (fx+ kl 1) (len ln)) 255))
+                       (self self z)))))))
+      (go go 0)))
+
+  ;; Applies the INIT option list to a model: the new model, or an error message.
+  (def l3-parse-opts ((m0 map) (opts any)) -> any
+    (let* ((m (put (put (put (put (put m0 'kv-dtype 0) 'spec 0) 'batch-inv nil) 'local-am nil) 'micro 0)) (b (mi m 'batch))
+           (one (lambda (m tok) -> any
+                  (case tok
+                    ("kv=bf16" (put m 'kv-dtype 0))
+                    ("kv=int8" (put m 'kv-dtype 1))
+                    ("kv=fp8" (put m 'kv-dtype 2))
+                    ("bi" (put m 'batch-inv t))
+                    ("share" (put m 'shared t))
+                    ("am=local" (put m 'local-am t))
+                    ("mb=2" (put m 'micro 2))
+                    ("pp" (put m 'pp-req t))
+                    (else (let ((v (if (string-eq-at tok 0 "spec=") (parse-range (sub tok 5 (len tok)) 2 64) nil)))
+                            (if v (put m 'spec v) nil))))))
+           (go (lambda (self m s) -> any
+                 (if (or (null m) (equal s ""))
+                   m
+                   (let* ((i (bytes-find-byte s 0 44)) (z (if (or (fx< i 0) (fx> i (len s))) (len s) i)) (tok (sub s 0 z))
+                          (rest (if (fx< z (len s)) (sub s (fx+ z 1) (len s)) "")))
+                     (self self (if (equal tok "") m (one m tok)) rest))))))
+      (cond ((or (not (stringp opts)) (equal opts "") (equal opts "-")) m)
+            ((fx>= (len opts) 128) "Llama-3 options too long")
+            (t (let ((r (go go m opts)))
+                 (cond ((null r) "Llama-3 options: kv=bf16|int8|fp8, spec=2..64, bi, share, am=local, mb=2, pp")
+                       ((= (mi r 'spec) 0) r)
+                       ((not (= (mi r 'spec) b)) "Llama-3 spec=R requires batch R (the verify width)")
+                       ((< (mi r 'capacity) (mi r 'spec)) "Llama-3 spec=R requires capacity >= R")
+                       (t r)))))))
+  ;; True when a downloaded speculative record {p, t_0 ..} holds exact integers inside the context and the vocabulary.
+  (def l3-spec-record-ok-p ((rec (list f64)) (lim int) (vocab int)) -> bool
+    (or (null rec)
+        (let ((x (car rec)))
+          (and (not (f64< x 0.0)) (not (f64> x (f64 lim))) (f64= (f64-floor x) x)
+               (l3-spec-record-ok-p (cdr rec) (- vocab 1) vocab)))))
+
+  ;; ---- HF config.json ----
+  ;; A reader takes the text and a position and returns (next position . value), or an error message.
+
+  ;; Position of the first non-blank byte.
+  (def- jws ((s str) (i i64)) -> i64 (if (and (fx< i (len s)) (member (byte s i) '(32 9 10 13))) (jws s (fx+ i 1)) i))
+  ;; True when the next non-blank byte is c.
+  (def- jpeek-p ((s str) (i i64) (c i64)) -> bool (let ((p (jws s i))) (and (fx< p (len s)) (fx= (byte s p) c))))
+  ;; Position after the expected byte c, or msg.
+  (def- jexpect ((s str) (i i64) (c i64) (msg str)) -> any (if (jpeek-p s i c) (fx+ (jws s i) 1) msg))
+  ;; Four hex digits at i, or -1.
+  (def- hex4 ((s str) (i i64)) -> i64
+    (if (fx> (fx+ i 4) (len s))
+      -1
+      (let ((a (hex-val (byte s i))) (b (hex-val (byte s (fx+ i 1)))) (c (hex-val (byte s (fx+ i 2))))
+            (d (hex-val (byte s (fx+ i 3)))))
+        (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0)) -1 (fx+ (fx* 4096 a) (fx+ (fx* 256 b) (fx+ (fx* 16 c) d)))))))
+  ;; UTF-8 bytes of a code point.
+  (def- utf8 ((c i64)) -> str
+    (let ((tl (lambda (sh) -> str (bytes-byte (fxor 128 (fxand (fxshr c sh) 63))))))
+      (cond ((fx< c 128) (bytes-byte c))
+            ((fx< c 2048) (cat (bytes-byte (fxor 192 (fxshr c 6))) (tl 0)))
+            ((fx< c 65536) (cat (bytes-byte (fxor 224 (fxshr c 12))) (tl 6) (tl 0)))
+            (t (cat (bytes-byte (fxor 240 (fxshr c 18))) (tl 12) (tl 6) (tl 0))))))
+  ;; Length of the well-formed UTF-8 sequence at i, 0 when malformed.
+  (def- utf8-len ((s str) (i i64)) -> i64
+    (let* ((c (byte s i)) (b (lambda (j) -> i64 (if (fx< (fx+ i j) (len s)) (byte s (fx+ i j)) 0)))
+           (co (lambda (j) -> bool (fx= (fxand (b j) 192) 128))) (b1 (b 1)))
+      (cond ((fx< c 128) 1)
+            ((and (fx>= c 194) (fx<= c 223)) (if (co 1) 2 0))
+            ((and (fx>= c 224) (fx<= c 239))
+             (if (and (co 1) (co 2) (not (and (fx= c 224) (fx< b1 160))) (not (and (fx= c 237) (fx> b1 159)))) 3 0))
+            ((and (fx>= c 240) (fx<= c 244))
+             (if (and (co 1) (co 2) (co 3) (not (and (fx= c 240) (fx< b1 144))) (not (and (fx= c 244) (fx> b1 143)))) 4 0))
+            (t 0))))
+  ;; The escape whose backslash is at i: (next position . decoded bytes) or an error message.
+  (def- jescape ((s str) (i i64)) -> any
+    (if (fx>= (fx+ i 1) (len s))
+      "truncated escape"
+      (let* ((e (byte s (fx+ i 1)))
+             (simple (case e (34 34) (92 92) (47 47) (98 8) (102 12) (110 10) (114 13) (116 9) (else -1))))
+        (cond ((fx>= simple 0) (cons (fx+ i 2) (bytes-byte simple)))
+              ((not (fx= e 117)) "invalid escape")
+              (t (let* ((h (hex4 s (fx+ i 2))) (lo (if (string-eq-at s (fx+ i 6) "\\u") (hex4 s (fx+ i 8)) -1)))
+                   (cond ((fx< h 0) "bad \\u escape")
+                         ((fx= h 0) "U+0000 in string")
+                         ((and (fx>= h 56320) (fx<= h 57343)) "unpaired low surrogate")
+                         ((not (and (fx>= h 55296) (fx<= h 56319))) (cons (fx+ i 6) (utf8 h)))
+                         ((or (fx< lo 56320) (fx> lo 57343)) "unpaired high surrogate")
+                         (t (cons (fx+ i 12) (utf8 (fx+ 65536 (fx+ (fx* 1024 (fx- h 55296)) (fx- lo 56320)))))))))))))
+  ;; A JSON string; cap limits the decoded length (0: unlimited).
+  (def- jstring ((s str) (i0 i64) (cap i64)) -> any
+    (if (not (jpeek-p s i0 34)) "expected string" (jstring-loop s (fx+ (jws s i0) 1) cap 0 nil)))
+  ;; Decodes string bytes from i up to the closing quote, n of them so far.
+  (def- jstring-loop ((s str) (i i64) (cap i64) (n i64) (acc (list str))) -> any
+    (if (fx>= i (len s))
+      "unterminated string"
+      (let* ((c (byte s i))
+             (u (cond ((fx= c 34) nil)
+                      ((fx< c 32) "raw control character in string")
+                      ((fx= c 92) (jescape s i))
+                      (t (let ((l (utf8-len s i)))
+                           (if (fx= l 0) "invalid UTF-8 in string" (cons (fx+ i l) (sub s i (fx+ i l)))))))))
+        (cond ((null u) (cons (fx+ i 1) (bytes-concat (reverse acc))))
+              ((stringp u) u)
+              (t (let ((m (fx+ n (len (cdr u)))))
+                   (if (and (fx> cap 0) (fx> m cap)) "string too long" (jstring-loop s (car u) cap m (cons (cdr u) acc)))))))))
+  ;; End of a JSON number at i, or an error message among (bad start, bad fraction, bad exponent).
+  (def- jnumber-end ((s str) (i i64) (msgs (list str))) -> any
+    (let* ((n (len s)) (a (if (and (fx< i n) (fx= (byte s i) 45)) (fx+ i 1) i)) (b (digits-end s a))
+           (b1 (if (and (fx> b a) (fx= (byte s a) 48)) (fx+ a 1) b)) (dot (and (fx< b1 n) (fx= (byte s b1) 46)))
+           (c (if dot (digits-end s (fx+ b1 1)) b1)) (ex (and (fx< c n) (fx= (fxor (byte s c) 32) 101)))
+           (d (if ex
+                (if (and (fx< (fx+ c 1) n) (or (fx= (byte s (fx+ c 1)) 43) (fx= (byte s (fx+ c 1)) 45))) (fx+ c 2) (fx+ c 1))
+                c))
+           (z (if ex (digits-end s d) c)))
+      (cond ((fx= b a) (nth 0 msgs)) ((and dot (fx= c (fx+ b1 1))) (nth 1 msgs)) ((and ex (fx= z d)) (nth 2 msgs)) (t z))))
+  ;; A finite JSON number of at most 63 bytes as f64.
+  (def- jf64 ((s str) (i0 i64)) -> any
+    (let* ((i (jws s i0)) (z (jnumber-end s i (list "expected JSON number" "bad JSON fraction" "bad JSON exponent"))))
+      (cond ((stringp z) z)
+            ((fx>= (fx- z i) 64) "JSON number too long")
+            (t (let ((v (c-strtod (sub s i z)))) (if (f64= (f64- v v) 0.0) (cons z v) "non-finite JSON number"))))))
+  ;; A JSON number with an integral value within 2^53.
+  (def- ji64 ((s str) (i i64)) -> any
+    (let ((r (jf64 s i)))
+      (cond ((stringp r) r)
+            ((or (f64< (cdr r) -9007199254740992.0) (f64> (cdr r) 9007199254740992.0) (not (f64= (f64-floor (cdr r)) (cdr r))))
+             "expected integer JSON value")
+            (t (cons (car r) (f64->int (cdr r)))))))
+  ;; A JSON boolean.
+  (def- jbool ((s str) (i0 i64)) -> any
+    (let ((i (jws s i0)))
+      (cond ((string-eq-at s i "true") (cons (fx+ i 4) t))
+            ((string-eq-at s i "false") (cons (fx+ i 5) nil))
+            (t "expected JSON boolean"))))
+  ;; Position after any JSON value nested at most 16 deep, or an error message.
+  (def- jskip ((s str) (i0 i64) (depth i64)) -> any
+    (let ((i (jws s i0)))
+      (cond ((fx> depth 16) "metadata nesting too deep")
+            ((fx>= i (len s)) "unexpected end of JSON value")
+            (t (let ((c (byte s i)))
+                 (cond ((fx= c 34) (let ((r (jstring s i 0))) (if (stringp r) r (car r))))
+                       ((or (fx= c 123) (fx= c 91))
+                        (if (jpeek-p s (fx+ i 1) (fx+ c 2))
+                          (fx+ (jws s (fx+ i 1)) 1)
+                          (jskip-items s (fx+ i 1) depth (fx+ c 2))))
+                       ((string-eq-at s i "true") (fx+ i 4))
+                       ((string-eq-at s i "false") (fx+ i 5))
+                       ((string-eq-at s i "null") (fx+ i 4))
+                       ((or (fx= c 45) (and (fx>= c 48) (fx<= c 57)))
+                        (jnumber-end s i (list "bad JSON number" "bad JSON fraction" "bad JSON exponent")))
+                       (t "invalid JSON value")))))))
+  ;; Members of an object (close 125) or elements of an array (close 93) from i through the closing byte.
+  (def- jskip-items ((s str) (i i64) (depth i64) (close i64)) -> any
+    (let* ((obj (fx= close 125))
+           (k (if obj
+                (let ((r (jstring s i 0))) (if (stringp r) r (jexpect s (car r) 58 "expected ':' in metadata object")))
+                i))
+           (v (if (stringp k) k (jskip s k (fx+ depth 1)))))
+      (cond ((stringp v) v)
+            ((jpeek-p s v 44) (jskip-items s (fx+ (jws s v) 1) depth close))
+            (t (jexpect s v close (if obj "expected '}' in metadata object" "expected ']' in metadata array"))))))
+  ;; Reads the members of an object after its '{': take (fields key position) returns (position . fields) or an error message.
+  (def- jmembers ((s str) (i i64) (fields map) (take fn) (colon str) (close str)) -> any
+    (if (and (jpeek-p s i 125) (null (get fields 'some)))
+      (cons (fx+ (jws s i) 1) fields)
+      (let* ((k (jstring s i 4096)) (p (if (stringp k) k (jexpect s (car k) 58 colon)))
+             (r (if (stringp p) p (funcall take fields (cdr k) p))))
+        (cond ((stringp r) r)
+              ((jpeek-p s (car r) 44) (jmembers s (fx+ (jws s (car r)) 1) (put (cdr r) 'some t) take colon close))
+              (t (let ((e (jexpect s (car r) 125 close))) (if (stringp e) e (cons e (cdr r)))))))))
+  ;; Stores a reader's value under key, or passes its error on.
+  (def- jstore ((fields map) (key sym) (r any)) -> any (if (stringp r) r (cons (car r) (put fields key (cdr r)))))
+  ;; Value of rope_scaling: null, or an object of type llama3, default or none.
+  (def- jrope ((s str) (i0 i64)) -> any
+    (let ((i (jws s i0)))
+      (if (string-eq-at s i "null")
+        (cons (fx+ i 4) nil)
+        (let* ((p (jexpect s i 123 "rope_scaling must be an object or null"))
+               (r (if (stringp p)
+                    p
+                    (jmembers s p (map 'type "" 'factor 8.0 'lo 1.0 'hi 4.0 'orig 8192)
+                              (lambda (f k i) -> any
+                                (case k
+                                  (("rope_type" "type") (jstore f 'type (jstring s i 4096)))
+                                  ("factor" (jstore f 'factor (jf64 s i)))
+                                  ("low_freq_factor" (jstore f 'lo (jf64 s i)))
+                                  ("high_freq_factor" (jstore f 'hi (jf64 s i)))
+                                  ("original_max_position_embeddings" (jstore f 'orig (ji64 s i)))
+                                  (else (let ((e (jskip s i 0))) (if (stringp e) e (cons e f))))))
+                              "expected ':' in rope_scaling" "expected '}' in rope_scaling"))))
+          (if (stringp r)
+            r
+            (let* ((f (cdr r)) (ty (clip (get f 'type) 63)) (lo (get f 'lo)))
+              (cond ((or (equal ty "") (equal ty "default")) (cons (car r) nil))
+                    ((not (equal ty "llama3")) "unsupported rope_scaling type (only llama3 or null supported)")
+                    ((or (f64< (get f 'factor) 1.0) (not (f64> lo 0.0)) (not (f64> (get f 'hi) lo))
+                         (outside-p (get f 'orig) 1 1048576))
+                     "invalid llama3 rope_scaling parameters")
+                    (t r))))))))
+  ;; Rotary description of a model whose configuration names no scaling.
+  (def l3-rope-default-desc ((theta f64)) -> str (cat "unscaled(theta=" (fmt-fixed theta 0) ")"))
+  ;; All members of config.json as a field map, or an error message.
+  (def- config-fields ((s str)) -> any
+    (let* ((p (jexpect s 0 123 "config.json must start with '{'"))
+           (num (map "num_hidden_layers" 'layers "hidden_size" 'dim "num_attention_heads" 'heads "num_key_value_heads" 'kv
+                     "intermediate_size" 'ffn "vocab_size" 'vocab "head_dim" 'dh))
+           (flag (map "tie_word_embeddings" 'tied "attention_bias" 'abias "mlp_bias" 'mbias))
+           (r (if (stringp p)
+                p
+                (jmembers s p
+                          (map 'layers -1 'dim -1 'heads -1 'kv -1 'ffn -1 'vocab -1 'dh -1 'theta 500000.0 'eps 0.00001 'model
+                               "llama" 'act "silu")
+                          (lambda (f k i) -> any
+                            (cond ((get num k) (jstore f (get num k) (ji64 s i)))
+                                  ((get flag k) (jstore f (get flag k) (jbool s i)))
+                                  (t (case k
+                                       ("rope_theta" (jstore f 'theta (jf64 s i)))
+                                       ("rms_norm_eps" (jstore f 'eps (jf64 s i)))
+                                       ("model_type" (jstore f 'model (jstring s i 4096)))
+                                       ("hidden_act" (jstore f 'act (jstring s i 4096)))
+                                       ("rope_scaling"
+                                         (let ((v (jrope s i)))
+                                           (if (or (stringp v) (cdr v)) (jstore f 'rope v) (cons (car v) f))))
+                                       (else (let ((e (jskip s i 0))) (if (stringp e) e (cons e f))))))))
+                          "expected ':' in config.json" "expected '}' in config.json"))))
+      (cond ((stringp r) r) ((fx< (jws s (car r)) (len s)) "trailing bytes in config.json") (t (cdr r)))))
+  ;; Checks config.json text against the model's shape: (model with rotary and epsilon settings . tied embeddings?), or an error
+  ;; message.
+  (def l3-parse-config ((m map) (text str)) -> any
+    (let ((f (config-fields text)))
+      (if (stringp f)
+        (cat "HF config.json: " (clip f 159))
+        (let* ((kv (if (< (get f 'kv) 0) (get f 'heads) (get f 'kv))) (same (lambda (k) -> bool (= (get f k) (mi m k))))
+               (theta (get f 'theta)) (eps (get f 'eps)) (rp (get f 'rope)))
+          (cond ((not (and (= (get f 'layers) (* (mi m 'layers) (if (get m 'pp) (mi m 'pp-world) 1))) (same 'dim) (same 'heads)
+                           (= kv (mi m 'kv)) (same 'ffn) (same 'vocab) (or (<= (get f 'dh) 0) (same 'dh))))
+                 "HF config.json dimensions do not match requested Llama-3 shape")
+                ((or (not (equal (get f 'model) "llama")) (not (equal (get f 'act) "silu")) (get f 'abias) (get f 'mbias)
+                     (not (f64> theta 1.0)) (not (f64> eps 0.0)))
+                 "HF config.json requires Llama SiLU, no bias, valid theta/eps")
+                (t (let ((m2 (put (put m 'rope-theta theta) 'eps-bits (f64->f32-bits eps))))
+                     (cons (if rp
+                             (put (put (put (put (put (put m2 'rope-llama3 t) 'rope-factor (get rp 'factor)) 'rope-lo
+                                                 (get rp 'lo))
+                                            'rope-hi (get rp 'hi))
+                                       'rope-orig (get rp 'orig))
+                                  'rope-desc
+                                  (clip (cat "llama3(f=" (fmt-fixed (get rp 'factor) 1) ",lo=" (fmt-fixed (get rp 'lo) 1) ",hi="
+                                             (fmt-fixed (get rp 'hi) 1) ",orig=" (str (get rp 'orig)) ")")
+                                        63))
+                             (put m2 'rope-desc (clip (l3-rope-default-desc theta) 63)))
+                           (get f 'tied))))))))))

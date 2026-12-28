@@ -1,0 +1,37 @@
+;;; ext/ml/rt_aln/cuda/cuda_llm_ptx.aln -- PTX modules of the CUDA LLM runtime module.
+;;;
+;;; Maps the module keys that cuda_llm.aln loads to the Pure-Alien kernel emitters. Emitted text is deterministic, so a runtime may keep it.
+;;; Needs --lib-dir lib and --lib-dir ext/ml/kernels.
+
+(module cuda_llm_ptx
+  (import emit_sampling :as smp)
+  (import emit_llama3_argmax :as am)
+  (import emit_qwen3_tp8 :as q3)
+  (import emit_llama3_tp4 :as tp4)
+  (import emit_lora :as lora)
+  (import emit_rl :as rl)
+  (import emit_skinny_gemm :as sk)
+  (import emit_topk_fast :as tk)
+  (import ml.cuda_gemm_sym :as sym)
+  (export llm-ptx llm-ptx-keys)
+
+  ;; Keys of llm-ptx.
+  (def llm-ptx-keys () -> (list sym)
+    '(sampling llama3-argmax qwen3-tp8 llama3-tp4 lora-linear lora-sgmv rl skinny-base skinny-f32 skinny-swiglu gemm-sym
+               topk-fast))
+  ;; PTX text of a module key. topk-fast is the headerless body that the runtime appends to its plan-recsys module.
+  (def llm-ptx ((key sym)) -> str
+    (case key
+      (sampling (smp/emit-sampling-ptx))
+      (llama3-argmax (am/emit-llama3-argmax-ptx))
+      (qwen3-tp8 (q3/emit-qwen3-tp8-ptx))
+      (llama3-tp4 (tp4/emit-llama3-tp4-ptx))
+      (lora-linear (lora/emit-lora-linear-ptx))
+      (lora-sgmv (lora/emit-lora-sgmv-ptx))
+      (rl (rl/emit-rl-ptx))
+      (skinny-base (sk/emit-skinny-base-ptx))
+      (skinny-f32 (sk/emit-skinny-f32-ptx))
+      (skinny-swiglu (sk/emit-skinny-swiglu-ptx))
+      (gemm-sym (sym/sym-gemm-ptx))
+      (topk-fast (tk/emit-topk-fast-body))
+      (else (error (cat "llm-ptx: unknown module " (str key)))))))
