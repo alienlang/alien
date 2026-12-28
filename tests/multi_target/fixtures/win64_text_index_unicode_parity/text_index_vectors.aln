@@ -1,0 +1,254 @@
+;;; Derived offline with Python bytes, bisect, unicodedata, a per-index UAX #9
+;;; L2 model, and an independent struct/CRC32C encoder for ADMD v1.
+;;; No Alien implementation was used to produce these expected values.
+;;; These vectors cover only the fixture cases, not uncalled library exports.
+
+(module text_index_vectors
+  (export
+    trie-keys
+    trie-rows
+    trie-size
+    trie-walks
+    bidi-classes
+    bidi-strong
+    bidi-strong-levels
+    bidi-levels
+    bidi-runs
+    bidi-suffix
+    bidi-visual-tail
+    bidi-lengths
+    bidi-control-input
+    bidi-control-clean
+    search-dictionary
+    search-ranges
+    search-exact
+    search-mixed
+    search-prefixes
+    search-compare-left
+    search-compare-right
+    search-compare-want
+    deletion-good
+    deletion-good-hex
+    deletion-bitmap
+    deletion-bad-version
+    deletion-bad-adj
+    deletion-bad-crc)
+
+  ;; Independent reference vector: trie-keys.
+  (def trie-keys () -> (list (list i64))
+    (list
+      nil
+      (list 0)
+      (list 0 97)
+      (list 0 122)
+      (list 97)
+      (list 97 98 99 100 101 102 103 104 48)
+      (list 97 98 99 100 101 102 103 104 57)
+      (list 195 169)
+      (list 240 159 152 128)
+      (list 255)))
+
+  ;; Independent reference vector: trie-rows.
+  (def trie-rows () -> (list (list i64))
+    (list
+      (list 0 0 1 6 0 10 0)
+      (list 0 0 6 8 1 4 1)
+      (list 0 97 8 9 4 7 4)
+      (list 0 195 9 10 7 8 -1)
+      (list 0 240 10 11 8 9 -1)
+      (list 0 255 11 11 9 10 9)
+      (list 1 97 11 11 2 3 2)
+      (list 1 122 11 11 3 4 3)
+      (list 2 98 11 12 5 7 -1)
+      (list 3 169 12 12 7 8 7)
+      (list 4 159 12 13 8 9 -1)
+      (list 8 99 13 14 5 7 -1)
+      (list 10 152 14 15 8 9 -1)
+      (list 11 100 15 16 5 7 -1)
+      (list 12 128 16 16 8 9 8)
+      (list 13 101 16 17 5 7 -1)
+      (list 15 102 17 18 5 7 -1)
+      (list 16 103 18 19 5 7 -1)
+      (list 17 104 19 21 5 7 -1)
+      (list 18 48 21 21 5 6 5)
+      (list 18 57 21 21 6 7 6)))
+
+  ;; Independent reference vector: trie-size.
+  (def trie-size () -> (list i64)
+    (list 21 9))
+
+  ;; Independent reference vector: trie-walks.
+  (def trie-walks () -> (list (list i64))
+    (list
+      (list 0 0 0)
+      (list 0 0 7 0 122)
+      (list 2 2 20 120 97 98 99 100 101 102 103 104 57)
+      (list 18 1 18 33)
+      (list 18 0 -1 56)
+      (list 0 0 14 240 159 152 128)
+      (list 0 0 5 255)))
+
+  ;; Independent reference vector: bidi-classes.
+  (def bidi-classes () -> (list (list i64))
+    (list
+      (list 65 0)
+      (list 122 0)
+      (list 48 3)
+      (list 1488 1)
+      (list 1514 1)
+      (list 1576 2)
+      (list 1587 2)
+      (list 1632 4)
+      (list 1641 4)
+      (list 233 0)))
+
+  ;; Independent reference vector: bidi-strong.
+  (def bidi-strong () -> (list i64)
+    (list 65 215 144 216 168 90))
+
+  ;; Independent reference vector: bidi-strong-levels.
+  (def bidi-strong-levels () -> (list (list i64))
+    (list
+      (list 0 1 1 0)
+      (list 2 1 1 2)))
+
+  ;; Independent reference vector: bidi-levels.
+  (def bidi-levels () -> (list i64)
+    (list 0 1 1 2 2 3 3 2 1 0 1 2))
+
+  ;; Independent reference vector: bidi-runs.
+  (def bidi-runs () -> (list (list i64))
+    (list
+      (list 0 1)
+      (list 8 9)
+      (list 3 5)
+      (list 5 7)
+      (list 7 8)
+      (list 1 3)
+      (list 9 10)
+      (list 11 12)
+      (list 10 11)))
+
+  ;; Independent reference vector: bidi-suffix.
+  (def bidi-suffix () -> (list i64)
+    (list 215 144 215 145 90))
+
+  ;; Independent reference vector: bidi-visual-tail.
+  (def bidi-visual-tail () -> str
+    "d791d7905a")
+
+  ;; Independent reference vector: bidi-lengths.
+  (def bidi-lengths () -> (list i64)
+    (list 16386 16387))
+
+  ;; Independent reference vector: bidi-control-input.
+  (def bidi-control-input () -> (list i64)
+    (list 216 156 116 226 128 142 97 226 128 143 103 226 128 170 194 173 226 128 171 226 128 141 226 128 172 215 144 226 128 173 240 159 152 128 226 128 174 226 129 166 226 129 167 226 129 168 226 129 169))
+
+  ;; Independent reference vector: bidi-control-clean.
+  (def bidi-control-clean () -> str
+    "746167c2ade2808dd790f09f9880")
+
+  ;; Independent reference vector: search-dictionary.
+  (def search-dictionary () -> (list (list i64))
+    (list
+      nil
+      (list 97)
+      (list 97 108)
+      (list 97 108 112 104 97)
+      (list 97 108 112 104 97 98 101 116)
+      (list 97 108 112 104 97 98 195 169 116 105 113 117 101)
+      (list 97 108 112 104 97 98 240 159 152 128)
+      (list 97 108 112 105 110 101)
+      (list 98 101 116 97)
+      (list 99 97 102 101 204 129)
+      (list 99 97 102 195 169)
+      (list 195 169)
+      (list 195 169 108 97 110)
+      (list 195 169 116 195 169)
+      (list 240 159 152 128)
+      (list 240 159 152 128 97)))
+
+  ;; Independent reference vector: search-ranges.
+  (def search-ranges () -> (list (list i64))
+    (list
+      (list 0 16 0 16)
+      (list 0 16 2 8 97 108)
+      (list 3 6 3 6 97 108)
+      (list 0 16 4 7 97 108 112 104 97 98)
+      (list 0 16 7 7 97 108 112 104 97 255)
+      (list 0 16 9 11 99 97 102)
+      (list 0 16 11 14 195 169)
+      (list 0 16 14 16 240 159 152 128)
+      (list 2 2 2 2 122)))
+
+  ;; Independent reference vector: search-exact.
+  (def search-exact () -> (list (list i64))
+    (list
+      (list 0)
+      (list 3 97 108 112 104 97)
+      (list -1 97 108 112 104 97 98)
+      (list 9 99 97 102 101 204 129)
+      (list 10 99 97 102 195 169)
+      (list -1 99 97 102 101)
+      (list 15 240 159 152 128 97)
+      (list -1 240 159 152 128 98)))
+
+  ;; Independent reference vector: search-mixed.
+  (def search-mixed () -> (list i64)
+    (list 81 195 169 230 176 180 240 159 152 128))
+
+  ;; Independent reference vector: search-prefixes.
+  (def search-prefixes () -> (list str)
+    (list "" "51" "51c3a9" "51c3a9e6b0b4" "51c3a9e6b0b4f09f9880"))
+
+  ;; Independent reference vector: search-compare-left.
+  (def search-compare-left () -> (list (list i64))
+    (list
+      (list 97 98 99 100 48)
+      (list 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 128)
+      (list 97 98 99 100 101 102 103 104 0 255)
+      (list 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112)
+      (list 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111)
+      (list 97 98 99 100 101 102 103 104)
+      (list 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 113)))
+
+  ;; Independent reference vector: search-compare-right.
+  (def search-compare-right () -> (list (list i64))
+    (list
+      (list 97 98 99 100 49)
+      (list 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 127)
+      (list 97 98 99 100 101 102 103 104 0 254)
+      (list 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111)
+      (list 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111)
+      (list 98 98 99 100 101 102 103 104)
+      (list 97 98 99 100 101 102 103 104 106 106 107 108 109 110 111 112)))
+
+  ;; Python bytes order: case 5 differs at byte 0; case 6 differs at
+  ;; bytes 8 and 15 in opposite directions, so byte 8 decides the sign.
+  (def search-compare-want () -> (list i64)
+    (list -1 1 1 1 0 -1 -1))
+
+  ;; Independent reference vector: deletion-good.
+  (def deletion-good () -> (list i64)
+    (list 65 68 77 68 1 0 0 0 17 0 0 0 0 0 0 0 13 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 9 0 0 0 2 0 0 0 1 0 0 0 61 0 0 0 1 1 5 97 108 112 104 97 2 128 51 196 200))
+
+  ;; Independent reference vector: deletion-good-hex.
+  (def deletion-good-hex () -> str
+    "41444d440100000011000000000000000d0000000000000001000000000000000900000002000000010000003d000000010105616c706861028033c4c8")
+
+  ;; Independent reference vector: deletion-bitmap.
+  (def deletion-bitmap () -> str
+    "0101")
+
+  ;; Independent reference vector: deletion-bad-version.
+  (def deletion-bad-version () -> (list i64)
+    (list 65 68 77 68 2 0 0 0 17 0 0 0 0 0 0 0 13 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 9 0 0 0 2 0 0 0 1 0 0 0 61 0 0 0 1 1 5 97 108 112 104 97 2 207 80 62 150))
+
+  ;; Independent reference vector: deletion-bad-adj.
+  (def deletion-bad-adj () -> (list i64)
+    (list 65 68 77 68 1 0 0 0 17 0 0 0 0 0 0 0 13 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 9 0 0 0 2 0 0 0 1 0 0 0 61 0 0 0 1 1 5 97 108 112 104 97 3 131 176 175 58))
+
+  ;; Independent reference vector: deletion-bad-crc.
+  (def deletion-bad-crc () -> (list i64)
+    (list 65 68 77 68 1 0 0 0 17 0 0 0 0 0 0 0 13 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 9 0 0 0 2 0 0 0 1 0 0 0 61 0 0 0 1 1 5 97 108 112 104 97 2 128 51 196 201)))

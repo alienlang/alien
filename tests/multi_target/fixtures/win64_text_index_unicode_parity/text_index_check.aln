@@ -1,0 +1,26 @@
+;;; Render observed scalars and ordered collections for the parity transcript.
+;;; Callers convert byte strings to hex and maps to entries; this is not a generic serializer.
+(module text_index_check
+  (export check raw hex entries)
+  (import str :as s)
+
+  ;; Walk the supplied keys in order, keeping both halves of every entry.
+  (def- entries-for ((m (map str i64)) (ks (list str))) -> (list (list any))
+    (if (null ks) nil
+      (let ((k (car ks))) (cons (list k (get m k)) (entries-for m (cdr ks))))))
+
+  ;; Maps print as opaque counts; expose each string key and value in key order.
+  (def entries ((m (map str i64))) -> (list (list any)) (entries-for m (map-keys m)))
+
+  ;; Every outcome, including a refusal, carries its observed value.
+  (def check ((name str) (got any) (want any)) -> nil !io
+    (let ((line (cat name " = " (str got))))
+      (print line)
+      (if (equal got want) nil (error (cat "wrong " name ": " (str got) ", expected " (str want))))))
+
+  ;; Keep arbitrary input bytes out of the source file itself.
+  (def raw ((xs (list i64))) -> str
+    (if (null xs) "" (cat (bytes-byte (car xs)) (raw (cdr xs)))))
+
+  ;; Binary outputs are lossless, printable ASCII instead of escaped terminal text.
+  (def hex ((x str)) -> str (s/bytes-to-hex x)))
