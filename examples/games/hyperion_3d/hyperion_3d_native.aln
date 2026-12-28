@@ -4,19 +4,15 @@
 ;;; Holds state strictly as a tail-recursive loop parameter on the dedicated game thread.
 
 (import result :as r)
-(import game.core :as gcore)
 (import game.ffi_native :as gnat)
 (import hyperion_3d :as h3)
 (import aether_drift_3d :as ad)
 (import void_sentinel_3d :as vs)
 
-(extern-c host-wait-cmd "ag_host_wait_cmd" ((ctx c-ptr) (out-hdr-16b c-ptr)) -> i32)
-(extern-c host-in-ptr "ag_host_in_ptr" ((ctx c-ptr)) -> c-ptr)
-(extern-c host-in-len "ag_host_in_len" ((ctx c-ptr)) -> i32)
-(extern-c host-out-ptr "ag_host_out_ptr" ((ctx c-ptr)) -> c-ptr)
-(extern-c host-out-cap "ag_host_out_cap" ((ctx c-ptr)) -> i32)
-(extern-c host-hdr-scratch "ag_host_hdr_scratch" ((ctx c-ptr)) -> c-ptr)
-(extern-c host-post-reply "ag_host_post_reply" ((ctx c-ptr) (rc i32)) -> i32)
+(import ag_native_bridge :as bridge)
+
+(extern-c thread-create "pthread_create"
+  ((th c-ptr) (attr c-ptr) (start (c-fn ((ctx c-ptr)) -> c-ptr)) (ctx c-ptr)) -> i32)
 
 (data Native3DState
   (NgHyperion (st h3/HyperionState))
@@ -65,49 +61,42 @@
     ((NgAether s)   (ad/ad-telemetry s))
     ((NgSentinel s) (vs/vs-telemetry s))))
 
+;; Dispatch the queue on one thread, with the current game state rooted on its stack.
 (def- serve-loop ((ctx int) (st-opt (r/Option Native3DState))) -> i64 !ffi
-  (let* ((hdr-p (host-hdr-scratch ctx))
-         (has-cmd (host-wait-cmd ctx hdr-p)))
-    (if (fx= has-cmd 0)
-      0
-      (let* ((raw-hdr (ffi-read-str hdr-p 16))
-             (op (bytes-u32-at raw-hdr 0))
-             (a0 (bytes-u32-at raw-hdr 4))
-             (a1 (bytes-u32-at raw-hdr 8))
-             (a2 (bytes-u32-at raw-hdr 12))
-             (in-len (host-in-len ctx))
-             (in-ptr (host-in-ptr ctx))
-             (in-bad (or (fx< in-len 0) (fx> in-len 262144) (and (fx> in-len 0) (ffi-ptr-null? in-ptr))))
-             (raw-in (if (and (not in-bad) (fx> in-len 0)) (ffi-read-str in-ptr in-len) ""))
-             (ovr-len (if (and (not in-bad) (fx= op 2) (fx> a1 0) (fx<= a1 2320) (fx>= in-len (fx+ 64 a1))) a1 0))
-             (in-b (if (fx> ovr-len 0) (sub raw-in 0 (fx- in-len ovr-len)) raw-in))
-             (ovr-b (if (fx> ovr-len 0) (sub raw-in (fx- in-len ovr-len) in-len) ""))
-             (cmd (gnat/make-agnativecmd op a0 a1 a2 in-b ovr-b))
-             (res (if in-bad
-                    (cons st-opt (gnat/make-agnativereply (gcore/ag-err-bad-input) ""))
-                    (gnat/native-ag-dispatch-one st-opt cmd
-                      ng-init ng-step ng-render ng-snapshot ng-restore ng-telemetry)))
-             (next-st (car res))
-             (rep (cdr res))
-             (rc (gnat/agnativereply-rc rep))
-             (out-b (gnat/agnativereply-bytes rep))
-             (out-n (len out-b))
-             (out-cap (host-out-cap ctx))
-             (out-ptr (host-out-ptr ctx))
-             (final-rc (if (and (fx>= rc 0) (fx> out-n 0))
-                         (cond
-                           ((or (fx< out-cap 0) (and (fx> out-cap 0) (ffi-ptr-null? out-ptr)))
-                            (gcore/ag-err-bad-input))
-                           ((fx<= out-n out-cap)
-                            (progn (ffi-write-bytes out-ptr out-cap out-b) out-n))
-                           (t (gcore/ag-err-buf-too-small)))
-                         rc))
-             (_ (host-post-reply ctx final-rc)))
-        (if (fx= op (gnat/AG_CMD_STOP))
-          0
-          (serve-loop ctx next-st))))))
+  (if (not (bridge/wait-request ctx))
+    0
+    (let* ((cmd (gnat/make-agnativecmd (bridge/command-word ctx 0)
+                  (bridge/command-word ctx 1) (bridge/command-word ctx 2) (bridge/command-word ctx 3)
+                  (bridge/input ctx nil) (bridge/input ctx t)))
+           (res (gnat/native-ag-dispatch-one st-opt cmd
+                  ng-init ng-step ng-render ng-snapshot ng-restore ng-telemetry))
+           (rep (cdr res)))
+      (bridge/reply ctx (bridge/write-output ctx (gnat/agnativereply-bytes rep) (gnat/agnativereply-rc rep)))
+      (serve-loop ctx (car res)))))
 
-(def ex-native-serve ((ctx int)) -> i64 !ffi
-  (serve-loop ctx (r/None)))
+;; Own the game state on the pthread until shutdown. The hosted runtime
+;; detaches this thread via its TLS destructor after the callback returns.
+(def worker ((ctx int)) -> int !ffi
+  (defer (bridge/stopped ctx))
+  (serve-loop ctx (r/None))
+  0)
 
-(export-c "ag_native_serve_loop" ex-native-serve ((ctx c-ptr)) -> i64)
+;; Open one queue using pthread sizes from the embedding SDK.
+(def bridge-open ((mu-size i64) (cv-size i64)) -> int !ffi
+  (let ((ctx (bridge/allocate mu-size cv-size)))
+    (cond
+      ((ffi-ptr-null? ctx) 0)
+      ((fx= (thread-create (bridge/thread-slot ctx) 0 (ffi-callback worker ((ctx c-ptr)) -> c-ptr) ctx) 0) ctx)
+      (t (bridge/release ctx) 0))))
+
+;; Submit an AGIN buffer without an override.
+(def bridge-step ((ctx int) (p int) (n i64) (dt i64)) -> i64 !ffi
+  (bridge/step ctx p n 0 0 dt))
+
+(export-c "ag_bridge_open" bridge-open ((mutex-size i32) (condition-size i32)) -> c-ptr)
+(export-c "ag_bridge_close" bridge/close ((ctx c-ptr)) -> i32 :on-error -1)
+(export-c "ag_bridge_init" bridge/init-game ((ctx c-ptr) (seed i32) (vw i32) (vh i32)) -> i32 :on-error -1)
+(export-c "ag_bridge_step" bridge-step ((ctx c-ptr) (in-ptr c-ptr) (in-len i32) (dt-us i32)) -> i32 :on-error -1)
+(export-c "ag_bridge_step_ovr" bridge/step-override
+  ((ctx c-ptr) (in-ptr c-ptr) (in-len i32) (ovr-ptr c-ptr) (ovr-len i32) (dt-us i32)) -> i32 :on-error -1)
+(export-c "ag_bridge_render" bridge/render ((ctx c-ptr) (out-ptr c-ptr) (out-cap i32)) -> i32 :on-error -1)

@@ -1,7 +1,7 @@
 ;;; ext/game/native/ag_apple_host_s.als -- Freestanding Typed Alien-S logic of the iOS demo app
 ;;; (ext/game/ios/DemoApp/AlienGamesMetalApp.swift): AGDL v1 display list to Metal vertices, the synth voice
 ;;; and the scripted input frames. Swift keeps UIKit, Metal, AVFoundation and the touch events.
-;;; The app target links this object, ag_agdl_s.o for the shared header and record checks, and ag_bridge_s.o:
+;;; The app target links this object and ag_agdl_s.o for the shared header and record checks:
 ;;;   build/alien --alien-s --target aarch64-apple-ios -O2 --verify-ir --hidden --emit-leaf-sigs \
 ;;;     --file ext/game/native/ag_agdl_s.aln --out-obj ag_agdl_s.o
 ;;;   build/alien --target aarch64-apple-ios -O2 --verify-ir --hidden --allow-fp-simd \

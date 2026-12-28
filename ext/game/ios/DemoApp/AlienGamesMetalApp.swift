@@ -5,6 +5,7 @@ import UIKit
 import Metal
 import MetalKit
 import AVFoundation
+import Darwin
 
 // The synth voice of ag_apple_host_s.als, shared by the main thread and the CoreAudio real-time thread without a lock
 // and without capturing the UIViewController inside the audio render callback.
@@ -27,11 +28,43 @@ final class NativeSynthState {
   }
 }
 
-// Dedicated-thread native serve-loop bridge (ext/game/ios/DemoApp/ag_native_bridge.c)
-@_silgen_name("ag_bridge_init") func ag_bridge_init(_ seed: Int32, _ vw: Int32, _ vh: Int32) -> Int32
-@_silgen_name("ag_bridge_step") func ag_bridge_step(_ inPtr: UnsafePointer<UInt8>, _ inLen: Int32, _ dtUs: Int32) -> Int32
-@_silgen_name("ag_bridge_step_ovr") func ag_bridge_step_ovr(_ inPtr: UnsafePointer<UInt8>, _ inLen: Int32, _ ovrPtr: UnsafePointer<UInt8>, _ ovrLen: Int32, _ dtUs: Int32) -> Int32
-@_silgen_name("ag_bridge_render") func ag_bridge_render(_ outPtr: UnsafeMutablePointer<UInt8>, _ outCap: Int32) -> Int32
+// The native Alien game object owns the queue and worker until ag_bridge_close.
+@_silgen_name("ag_bridge_open") func ag_bridge_open(_ mutexSize: Int32, _ conditionSize: Int32) -> UnsafeMutableRawPointer?
+@_silgen_name("ag_bridge_close") func ag_bridge_close(_ ctx: UnsafeMutableRawPointer?) -> Int32
+@_silgen_name("ag_bridge_init") func ag_bridge_init(_ ctx: UnsafeMutableRawPointer?, _ seed: Int32, _ vw: Int32, _ vh: Int32) -> Int32
+@_silgen_name("ag_bridge_step") func ag_bridge_step(_ ctx: UnsafeMutableRawPointer?, _ inPtr: UnsafePointer<UInt8>, _ inLen: Int32, _ dtUs: Int32) -> Int32
+@_silgen_name("ag_bridge_step_ovr") func ag_bridge_step_ovr(_ ctx: UnsafeMutableRawPointer?, _ inPtr: UnsafePointer<UInt8>, _ inLen: Int32, _ ovrPtr: UnsafePointer<UInt8>, _ ovrLen: Int32, _ dtUs: Int32) -> Int32
+@_silgen_name("ag_bridge_render") func ag_bridge_render(_ ctx: UnsafeMutableRawPointer?, _ outPtr: UnsafeMutablePointer<UInt8>, _ outCap: Int32) -> Int32
+
+private let nativeGameLock = NSLock()
+private var nativeGameQueue: UnsafeMutableRawPointer?
+
+// Every bridge call runs under the lock, so no call can use a queue that is being closed.
+private func withNativeGame(_ call: (UnsafeMutableRawPointer?) -> Int32) -> Int32 {
+  nativeGameLock.lock()
+  defer { nativeGameLock.unlock() }
+  return call(nativeGameQueue)
+}
+
+// Start a game, opening the queue on first use. -3 means that the worker trapped and exited,
+// so close that queue and try once more on a new one.
+private func startNativeGame(seed: Int32, vw: Int32, vh: Int32) -> Int32 {
+  nativeGameLock.lock()
+  defer { nativeGameLock.unlock() }
+  var rc: Int32 = -1
+  for _ in 0..<2 {
+    if nativeGameQueue == nil {
+      nativeGameQueue = ag_bridge_open(
+        Int32(MemoryLayout<pthread_mutex_t>.stride), Int32(MemoryLayout<pthread_cond_t>.stride))
+    }
+    guard let ctx = nativeGameQueue else { return -1 }
+    rc = ag_bridge_init(ctx, seed, vw, vh)
+    if rc != -3 { return rc }
+    _ = ag_bridge_close(ctx)
+    nativeGameQueue = nil
+  }
+  return rc
+}
 
 // Typed Alien-S leaves (ext/game/native/ag_apple_host_s.als, which has the build commands). A byte length follows each buffer.
 @_silgen_name("ag_apple_parse") func ag_apple_parse(_ dl: UnsafePointer<UInt8>, _ dlLen: Int64, _ st: UnsafeMutableRawPointer, _ stLen: Int64, _ verts: UnsafeMutableRawPointer, _ vertsLen: Int64) -> Int64
@@ -233,7 +266,7 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
   private func bootSelectedGame() {
     tick = 0
     let seed = gameSeeds[activeGame]
-    let r1 = ag_bridge_init(seed, vw, vh)
+    let r1 = startNativeGame(seed: seed, vw: vw, vh: vh)
     hudLabel.text = "  ARM64 METAL | \(gameNames[activeGame]) | init=\(r1)  "
     for _ in 0..<45 { stepSim() }
     mutGen = 1
@@ -256,9 +289,15 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     _ = ag_apple_input(&aginBuf, 64, Int64(tick), ptrDown ? 1 : 0, Int64(vw), Int64(vh), ptrX, ptrY)
     if mutGen > 0 {
       _ = ag_apple_override(&agovBuf, 528, Int64(mutGen))
-      _ = ag_bridge_step_ovr(aginBuf, 64, agovBuf, 528, 16667)
+      _ = aginBuf.withUnsafeBufferPointer { ip in
+        agovBuf.withUnsafeBufferPointer { op in
+          withNativeGame { ag_bridge_step_ovr($0, ip.baseAddress!, 64, op.baseAddress!, 528, 16667) }
+        }
+      }
     } else {
-      _ = ag_bridge_step(aginBuf, 64, 16667)
+      _ = aginBuf.withUnsafeBufferPointer { p in
+        withNativeGame { ag_bridge_step($0, p.baseAddress!, 64, 16667) }
+      }
     }
   }
 
@@ -282,7 +321,9 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
 
   func draw(in view: MTKView) {
     stepSim()
-    let nBytes = dlBuf.withUnsafeMutableBufferPointer { p in ag_bridge_render(p.baseAddress!, Int32(p.count)) }
+    let nBytes = dlBuf.withUnsafeMutableBufferPointer { p in
+      withNativeGame { ag_bridge_render($0, p.baseAddress!, Int32(p.count)) }
+    }
     if nBytes < 40 || Int(nBytes) > dlBuf.count {
       hudLabel.text = "  NATIVE ARM64 | METAL | renderRc=\(nBytes)  "
       return

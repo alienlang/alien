@@ -1,5 +1,5 @@
 ;;; tests/game/native_host/leaf_driver.aln -- Differential driver for the Typed Alien-S leaves behind the
-;;; Android and iOS game hosts. Each leaf runs beside a model of the C decision it replaced, over every
+;;; Android game host. Each leaf runs beside a model of the C decision it replaced, over every
 ;;; boundary value and a random stream. Prints `LEAF_OK cases=<n>`, or `MISMATCH <leaf> <case>` and exits 1.
 
 (import nh_trace :as nt)
@@ -12,20 +12,15 @@
 (extern-c render-ready "ag_agdl_render_ready" ((dl c-ptr) (n i64) (cap i64)) -> i64)
 (extern-c scan-sfx "ag_agdl_scan_sfx" ((dl c-ptr) (n i64)) -> i64)
 (extern-c draw-plan "ag_gles3_draw_plan" ((st c-ptr) (n i64) (vw i64) (vh i64) (out c-ptr) (m i64)) -> i64)
-(extern-c buf-ok "ag_bridge_buf_ok" ((p c-ptr) (n i64) (max i64)) -> i64)
-(extern-c pack-ovr "ag_bridge_pack_ovr" ((in c-ptr) (n i64) (ovr c-ptr) (m i64) (out c-ptr) (cap i64)) -> i64)
-(extern-c publish "ag_bridge_publish" ((req c-ptr) (n i64) (op i64) (a0 i64) (a1 i64) (a2 i64)
-                                       (ip c-ptr) (il i64) (op2 c-ptr) (oc i64)) -> i64)
-(extern-c take "ag_bridge_take" ((req c-ptr) (n i64) (out c-ptr) (m i64)) -> i64)
 
-;; Working memory: +0 input, +4096 second input, +8192 output, +16384 scratch, +20480 second scratch.
+;; Working memory: +0 input, +8192 output, +16384 scratch.
 (def- at-off ((m int) (o i64)) -> int !ffi (ffi-ptr-add m o))
 
 ;; Print one mismatch and return false.
 (def- miss ((leaf str) (vals (list i64))) -> bool !io
   (progn (print (cat "MISMATCH " leaf " " (str vals))) nil))
 
-;; Interesting lengths around every limit of the three hosts.
+;; Interesting lengths around every limit of the host.
 (def- edges () -> (list i64)
   (list -2147483648 -7 -6 -1 0 1 2 15 16 17 39 40 41 44 63 64 65 127 128 129 2319 2320 2321 8191 8192 8193
         16383 16384 16385 524284 524287 524288 524289 524292 2147483647))
@@ -176,89 +171,11 @@
 (def- fill-end ((p int) (i i64) (n i64)) -> i64 !ffi
   (if (or (fx>= i n) (not (fx= (ffi-read-u8 p i) 165))) i (fill-end p (fx+ i 1) n)))
 
-;; Check buffer lengths against both limits, with and without a pointer.
-(def- check-bufs ((m int) (es (list i64)) (i i64) (seed i64)) -> bool (!io !ffi)
-  (let* ((n (if (null es) (fx- (fxand seed 511) 128) (car es)))
-         (ref (lambda ((p int) (max i64)) -> i64 (if (or (fx< n 0) (fx> n max) (and (fx> n 0) (= p 0))) -2 0)))
-         (ok (and (fx= (buf-ok m n 128) (ref m 128)) (fx= (buf-ok 0 n 128) (ref 0 128))
-                  (fx= (buf-ok m n 2147483647) (ref m 2147483647)) (fx= (buf-ok 0 n 2147483647) (ref 0 2147483647)))))
-    (cond ((not ok) (miss "buffer" (list n)))
-          ((not (null es)) (check-bufs m (cdr es) i seed))
-          ((fx= i 0) t)
-          (t (check-bufs m nil (fx- i 1) (nt/nh-rnd seed))))))
-
-;; Fill n bytes from a seed, so a shifted or short copy shows.
-(def- fill! ((p int) (i i64) (n i64) (seed i64)) -> i64 !ffi
-  (if (fx>= i n) 0 (progn (ffi-write-u8 p i (fxand (fxshr seed 13) 255)) (fill! p (fx+ i 1) n (nt/nh-rnd seed)))))
-
-;; Compare the joined frame byte for byte.
-(def- joined ((m int) (i i64) (n i64) (total i64)) -> bool !ffi
-  (or (fx>= i total)
-      (and (fx= (ffi-read-u8 m (fx+ 8192 i)) (if (fx< i n) (ffi-read-u8 m i) (ffi-read-u8 m (fx+ 4096 (fx- i n)))))
-           (joined m (fx+ i 1) n total))))
-
-;; Compare the override join with the former test order: bad input, unusable override, then the copy.
-(def- check-packs ((m int) (i i64) (seed i64)) -> bool (!io !ffi)
-  (if (fx= i 0) t
-    (let* ((n (nt/nh-pick seed (list 64 64 64 128 100 63 129 0 -1 65 127 -2147483648)))
-           (o (nt/nh-pick (fxshr seed 6) (list 528 528 16 1 2320 2319 2321 0 -5 2147483647 77 3)))
-           (in (if (fx= (fxmod (fxshr seed 3) 9) 0) 0 m))
-           (ovr (if (fx= (fxmod (fxshr seed 5) 9) 0) 0 (at-off m 4096)))
-           (out (at-off m 8192))
-           (want (cond ((or (= in 0) (fx< n 64) (fx> n 128)) -2)
-                       ((or (= ovr 0) (fx<= o 0) (fx> o 2320)) 0)
-                       (t (fx+ n o)))))
-      (fill! m 0 128 seed)
-      (if (fx> want 0) (fill! (at-off m 4096) 0 o (nt/nh-rnd seed)) 0)
-      (c-memset out 165 2456)
-      (if (and (fx= (pack-ovr in n ovr o out 2448) want)
-               (joined m 0 n want)
-               (fx= (fill-end out (if (fx> want 0) want 0) 2456) 2456))
-        (check-packs m (fx- i 1) (nt/nh-rnd seed))
-        (miss "pack" (list n o want))))))
-
-;; Compare one take with the former wait condition: a request wins, then a stop, else wait.
-(def- take-ok ((m int) (seed i64)) -> bool !ffi
-  (let* ((req (at-off m 16384)) (hdr (at-off m 20480))
-         (has (ffi-read-u32 req 0)) (stop (ffi-read-u32 req 8))
-         (want (cond ((not (fx= has 0)) 1) ((not (fx= stop 0)) 0) (t -1)))
-         (_ (c-memset hdr 165 24))
-         (got (take req 56 hdr 16)))
-    (and (fx= got want)
-         (fx= (ffi-read-u32 req 0) 0)
-         (fx= (fill-end hdr (if (fx= want 1) 16 0) 24) 24)
-         (or (not (fx= want 1))
-             (and (fx= (ffi-read-u32 hdr 0) (ffi-read-u32 req 16)) (fx= (ffi-read-u32 hdr 4) (ffi-read-u32 req 20))
-                  (fx= (ffi-read-u32 hdr 8) (ffi-read-u32 req 24)) (fx= (ffi-read-u32 hdr 12) (ffi-read-u32 req 28)))))))
-
-;; Publish random commands over a dirty record and check every field, then take them.
-(def- check-requests ((m int) (i i64) (seed i64)) -> bool (!io !ffi)
-  (if (fx= i 0) t
-    (let* ((req (at-off m 16384)) (s2 (nt/nh-rnd seed)) (s3 (nt/nh-rnd s2))
-           (il (nt/nh-pick seed (list 0 64 2448 -1 2147483647 -2147483648)))
-           (oc (nt/nh-pick s2 (list 0 65536 -1 2147483647 -2147483648)))
-           (ip (if (fx= (fxand (fxshr seed 9) 3) 0) 0 m)) (op (if (fx= (fxand (fxshr s2 9) 3) 0) 0 (at-off m 8192)))
-           (stop (fxand (fxshr s3 8) 1))
-           (_ (c-memset req 90 72))
-           (_ (nt/nh-w32! req 8 stop))
-           (skip (fx= (fxand (fxshr s3 5) 3) 0))
-           (rc (if skip (progn (nt/nh-w32! req 0 0) 0)
-                 (publish req 56 (fxand seed 7) s2 s3 (fx- 0 1) ip il op oc)))
-           (ok (or skip
-                   (and (fx= rc 0) (fx= (ffi-read-u32 req 0) 1) (fx= (ffi-read-u32 req 4) 0) (fx= (ffi-read-u32 req 8) stop)
-                        (fx= (ffi-read-u32 req 12) 1515870810) (fx= (ffi-read-u32 req 16) (fxand seed 7))
-                        (fx= (ffi-read-u32 req 20) s2) (fx= (ffi-read-u32 req 24) s3) (fx= (ffi-read-u32 req 28) 4294967295)
-                        (= (ffi-read-ptr req 32) ip) (= (ffi-read-ptr req 40) op)
-                        (fx= (ffi-read-i32 req 48) il) (fx= (ffi-read-i32 req 52) oc)
-                        (fx= (ffi-read-u32 req 56) 1515870810)))))
-      (if (and ok (take-ok m seed) (take-ok m seed)) (check-requests m (fx- i 1) s3) (miss "request" (list i il oc stop))))))
-
 ;; Run every family, then print the case count.
 (def main () -> i64 (!io !ffi)
   (let ((m (c-calloc 1 524292)))
     (if (and (not (= m 0))
              (check-unknown-sizes) (check-sizes (edges) 3000 77) (check-frame-edges m) (check-list-edges m)
-             (check-frames m 3986 1234) (check-plan-room m) (check-plans m 3000 99)
-             (check-bufs m (edges) 1000 5) (check-packs m 3000 4242) (check-requests m 2000 31337))
-      (progn (print "LEAF_OK cases=28286") 0)
+             (check-frames m 3986 1234) (check-plan-room m) (check-plans m 3000 99))
+      (progn (print "LEAF_OK cases=19146") 0)
       1)))

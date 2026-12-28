@@ -4,7 +4,7 @@
 ;;;
 ;;; - The leaf and ag_agdl_s.aln build with their documented flags and verify for each Apple target.
 ;;; - The Swift file is split into tokens without comments. Each @_silgen_name in it must declare one function of the
-;;;   generated C header or of ag_native_bridge.c, with its names, types and result. The file frees what it allocates,
+;;;   generated leaf header or of the generated game header, with its names, types and result. It frees what it allocates,
 ;;;   and its audio callback reports a buffer list that the leaf refuses.
 ;;; - apple_driver compares the leaf with an f64 model. Each planted fault of the leaf or the Swift file must fail.
 ;;; UIKit, Metal and AVFoundation don't run here: host_sources_test.aln --apple type-checks the Swift file on macOS.
@@ -15,7 +15,6 @@
 
 (def- leaf () -> str "ext/game/native/ag_apple_host_s.als")
 (def- swift () -> str "ext/game/ios/DemoApp/AlienGamesMetalApp.swift")
-(def- bridge () -> str "ext/game/ios/DemoApp/ag_native_bridge.c")
 ;; Last line of the driver.
 (def- pin () -> str "APPLE_OK lists=1574 vertices=747096")
 
@@ -42,6 +41,15 @@
   (or (null tgts)
       (and (build-leaf wd (leaf) (car tgts) (cat "leaf_" (car tgts))) (build-agdl wd (car tgts) (cat "agdl_" (car tgts)))
            (build-all wd (cdr tgts)))))
+
+;; Compile the native game object, whose generated header declares the pthread bridge that Swift calls.
+(def- build-games ((wd str)) -> bool (!io !fs-ro !exec)
+  (step "game object"
+        (list "build/alien" "-Os" "--target" "x86-64-linux" "--lib" "--caps" "ffi" "--lib-dir" "lib"
+              "--lib-dir" "ext/game/ios/DemoApp" "--lib-dir" "examples/games/hyperion_3d"
+              "--lib-dir" "examples/games/aether_drift_3d" "--lib-dir" "examples/games/void_sentinel_3d"
+              "--file" "examples/games/hyperion_3d/hyperion_3d_native.aln"
+              "--out-obj" (cat wd "/games.o") "--emit-header" (cat wd "/games.h"))))
 
 ;; Number of times x occurs in txt from i on.
 (def- count-of ((txt str) (x str) (i i64)) -> i64
@@ -113,20 +121,35 @@
 (def- swift-name ((c str) (ends (list str))) -> str
   (if (null ends) c (swift-name (s/replace-all c (car ends) (cadr ends)) (cddr ends))))
 
+;; The Swift type of a C parameter. A bridge void * says nothing about writing or NULL, so the parameter name carries
+;; that part: the bridge refuses a NULL queue, it only reads an input or an override, and it writes the render output.
+(def- swift-param-type ((name str) (c str)) -> str
+  (cond
+    ((not (equal c "void *")) (swift-type c))
+    ((equal name "ctx") "UnsafeMutablePointer < UInt8 > ?")
+    ((or (equal name "in_ptr") (equal name "ovr_ptr")) "UnsafePointer < UInt8 >")
+    ((equal name "out_ptr") "UnsafeMutablePointer < UInt8 >")
+    (t (cat "unknown pointer " name))))
+
 ;; The Swift parameters for the C ones at the start of ts. The tokens of the current one are in cur, last one first.
 (def- swift-params ((ts (list str)) (cur (list str))) -> str
   (cond ((null ts) "unknown") ((and (null cur) (equal (car ts) ")")) "")
         ((or (equal (car ts) ",") (equal (car ts) ")"))
-         (cat "_ " (swift-name (car cur) (list "_base" "" "_len" "Len" "_ptr" "Ptr" "_cap" "Cap" "_us" "Us")) " : "
-              (swift-type (s/join-nonempty (reverse (cdr cur)) " "))
+         (cat "_ " (swift-name (car cur) (list "_base" "" "_len" "Len" "_ptr" "Ptr" "_cap" "Cap" "_us" "Us" "_size" "Size")) " : "
+              (swift-param-type (car cur) (s/join-nonempty (reverse (cdr cur)) " "))
               (if (equal (car ts) ")") "" (cat " , " (swift-params (cdr ts) nil)))))
         (t (swift-params (cdr ts) (cons (car ts) cur)))))
 
-;; The Swift declaration of each ag_apple_ and ag_bridge_ function that the C tokens declare or define. A call has no type before the name.
+;; The Swift declaration of each ag_apple_ and ag_bridge_ function that the C tokens declare. Opening a queue returns
+;; a queue or NULL, so its void * is optional in Swift.
 (def- expected ((ts (list str))) -> (list str)
   (cond ((null ts) nil)
         ((and (or (equal (car ts) "int64_t") (equal (car ts) "int32_t")) (starts? (cddr ts) (list "(")) (or (s/starts-with (cadr ts) "ag_apple_") (s/starts-with (cadr ts) "ag_bridge_")))
          (cons (cat "_silgen_name ( \"" (cadr ts) "\" ) func " (cadr ts) " ( " (swift-params (cdr (cddr ts)) nil) " ) - > " (swift-type (car ts)))
+               (expected (cdr ts))))
+        ((and (starts? ts (list "void" "*")) (s/starts-with (nth 2 ts) "ag_bridge_") (starts? (cdr (cddr ts)) (list "(")))
+         (cons (cat "_silgen_name ( \"" (nth 2 ts) "\" ) func " (nth 2 ts) " ( " (swift-params (cdr (cdr (cddr ts))) nil)
+                    " ) - > UnsafeMutablePointer < UInt8 > ?")
                (expected (cdr ts))))
         (t (expected (cdr ts)))))
 
@@ -200,6 +223,10 @@
     (list "words for bytes" "_ dl: UnsafePointer<UInt8>" "_ dl: UnsafePointer<UInt32>")
     (list "other symbol" "@_silgen_name(\"ag_apple_override\")" "@_silgen_name(\"ag_apple_input\")")
     (list "bridge result as Int64" "_ outCap: Int32) -> Int32" "_ outCap: Int32) -> Int64")
+    (list "bridge queue never NULL" "_ ctx: UnsafeMutableRawPointer?, _ seed" "_ ctx: UnsafeMutableRawPointer, _ seed")
+    (list "bridge input it may write" "_ inPtr: UnsafePointer<UInt8>, _ inLen: Int32, _ dtUs" "_ inPtr: UnsafeMutablePointer<UInt8>, _ inLen: Int32, _ dtUs")
+    (list "bridge queue as Int64" "_ conditionSize: Int32) -> UnsafeMutableRawPointer?" "_ conditionSize: Int32) -> Int64")
+    (list "bridge sizes swapped" "_ mutexSize: Int32, _ conditionSize: Int32" "_ conditionSize: Int32, _ mutexSize: Int32")
     (list "optional result" "_ rate: Float) -> Int64" "_ rate: Float) -> Int64?")
     (list "Double behind a block comment" (render-decl) (cat "/*\n" (render-decl) "\n*/\n" (double-decl)))
     (list "Double behind nested comments" (render-decl) (cat "/* /* */\n" (render-decl) "\n*/\n" (double-decl)))
@@ -252,15 +279,15 @@
       (print (cat (if killed "[KILLED] Swift " "[FAIL] planted Swift fault survived: ") (car f)))
       (swift-alive want src (cdr fs) (if killed n (fx+ n 1))))))
 
-;; Check the Swift source against the generated header and the C bridge, then the faults of the Swift source.
+;; Check the Swift source against the generated leaf and game headers, then the faults of the Swift source.
 (def- check-swift ((wd str)) -> bool (!io !fs-ro)
-  (let* ((c (append (tokens (read-file (cat wd "/leaf_x86-64-none.h")) 0 nil nil) (tokens (read-file (bridge)) 0 nil nil)))
+  (let* ((c (append (tokens (read-file (cat wd "/leaf_x86-64-none.h")) 0 nil nil) (tokens (read-file (cat wd "/games.h")) 0 nil nil)))
          (want (s/sort-strings (expected c))) (src (read-file (swift))) (bad (swift-fault want src)))
-    (cond ((or (fx> (uses c (list "unreadable")) 0) (not (fx= (count-of (s/join-nonempty want "") "_silgen_name" 0) 9)))
+    (cond ((or (fx> (uses c (list "unreadable")) 0) (not (fx= (count-of (s/join-nonempty want "") "_silgen_name" 0) 11)))
            (progn (print (cat "[FAIL] apple_host_test C declarations\n  " (s/join-nonempty want "\n  "))) nil))
           ((not (equal bad "")) (progn (print (cat "[FAIL] apple_host_test Swift " bad)) nil))
           ((fx> (fx+ (swift-alive want src (swift-faults) 0) (swift-refused want src (swift-same) 0)) 0) nil)
-          (t (progn (print "[PASS] apple_host_test Swift declares the 5 leaf and 4 bridge functions with their exact types") t)))))
+          (t (progn (print "[PASS] apple_host_test Swift declares the 5 leaf and 6 bridge functions with their exact types") t)))))
 
 ;; Link the driver with one build of the leaf and return the last line it prints, after its exit code if that is not 0.
 (def- run-driver ((wd str) (cc str) (stem str)) -> str (!io !fs-ro !exec)
@@ -345,6 +372,7 @@
 ;; Build everything, then run the driver and the faults. Returns the number of failures.
 (def- run-all ((wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (if (not (and (build-all wd (list "x86-64-none" "aarch64-none" "aarch64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-darwin"))
+                (build-games wd)
                 (check-swift wd)
                 (step "context slot" (list "build/alien" "--hidden" "--target" "x86-64-linux" "-O2" "--allow-static-mut" "--verify-ir"
                                            "--file" "tests/media/sdk_c_state.als" "--out-obj" (cat wd "/slot.o")))
