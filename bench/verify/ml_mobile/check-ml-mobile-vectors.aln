@@ -730,7 +730,7 @@
                      ((equal lf (plan-lean-path)) (audit-piece-pin pins (read-file "ext/ml_mobile/leaves/ampk_tokenize_view_s.als")
                                                      (read-file "ext/ml_mobile/leaves/ampk_view_leaf_s.als")))
                      ((equal lf (vision-lean-path))
-                      (audit-vision-pin pins (read-file "ext/ml_mobile/leaves/ampk_vision_e10_s.als")
+                      (audit-vision-pin pins (read-file "ext/ml_mobile/ampk_ops_vision_s.als")
                                        (read-file "bench/verify/ml_mobile/verify_vision.aln")))
                      ((equal lf (control-lean-path)) (cv/run (at (cdr (parse-pins pins)) 6) host self))
                      (t a))))
@@ -1894,7 +1894,7 @@
 (def- vision-pin-fixtures ((mver str)) -> i64 (!io !fs-ro)
   (let* ((pf (vision-pins-path)) (pins (read-file pf))
          (lf (vision-lean-path)) (proof (read-file lf))
-         (native (read-file "ext/ml_mobile/leaves/ampk_vision_e10_s.als"))
+         (native (read-file "ext/ml_mobile/ampk_ops_vision_s.als"))
          (contract (read-file "bench/verify/ml_mobile/verify_vision.aln")))
     (+ (expect-mutated-fail "24 (native Q22 drift)" native "(shr v 22)" "(shr v 21)"
          (lambda ((m str)) (audit-vision-pin pins m contract)) "piece-sha256 mismatch")

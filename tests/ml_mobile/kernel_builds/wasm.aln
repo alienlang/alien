@@ -4,6 +4,7 @@
 
   (import devtools.mlm_wasm_build :as mwb)
   (import sh :as sh)
+  (import harness.mlm_a64_audit :as a64)
   (import str :as s)
   (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
@@ -41,7 +42,7 @@
                      ((and relaxed (s/contains src "ampk_cpu"))
                       (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
                      (t extra)))
-             (c (sh/exec-cmd (cons cl (append flags (append cold (append uext (list src "-o" (car objs)))))) "")))
+             (c (sh/exec-cmd (cons cl (append flags cold uext (a64/run-defines src) (list src "-o" (car objs)))) "")))
         (if (fx= (at c 0) 0) (wasm-compile-var cl flags extra relaxed (cdr us) (cdr objs)) c))))
 
   ;; Build the full-profile variant with the same tier and cold flags as the plain bridge.
@@ -288,7 +289,7 @@
   ;; The Wave 6 vision entry points.
   (def- vision-entry-exports () -> (list str)
     (list "--export=ampk_image_embed" "--export=ampk_exec_image_embed" "--export=ampk_image_embed_rows"
-          "--export=ampk_exec_image_encode" "--export=ampk_vis_resize"))
+          "--export=ampk_exec_image_encode"))
 
   ;; The wasm-ld exports of the standalone vision profile: the text set, the vision entry points and full attention.
   (def wasm-vision-exports () -> (list str)

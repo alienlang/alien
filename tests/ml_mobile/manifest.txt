@@ -19,6 +19,7 @@
 # source-checks: ext/ml_mobile/ampk_open_proc_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_open_wasm_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_ops_speech_s.als fmt,size
+# source-checks: ext/ml_mobile/ampk_ops_vision_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_pool_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_run_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_sample_s.als fmt,size

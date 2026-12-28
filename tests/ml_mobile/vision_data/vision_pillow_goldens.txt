@@ -8,7 +8,7 @@
 # `-i` when it is AMPK-RS1's minus 1: no byte differs by more than 1. Pillow pipeline (the HuggingFace
 # SiglipImageProcessor and CLIPImageProcessor path): Image.frombytes('RGB', (w, h), rgb).resize((W, H),
 # Image.Resampling.BICUBIC), then .crop((x0, y0, x0 + s, y0 + s)) when (W, H) != (s, s), with (W, H) and
-# (x0, y0) from ampk_vis_geometry (CLIP: shortest edge to s, long edge floor(s * long / short), centre crop).
+# (x0, y0) from vis-geometry (CLIP: shortest edge to s, long edge floor(s * long / short), centre crop).
 # Pillow 11.3.0 from the CPython 3.14 manylinux x86-64 wheel. AMPK-RS1 is integer-only (Q16 tap distances, Q22
 # coefficients) so every target agrees bit for bit; Pillow normalizes binary64 weights, which moves about 0.1% of
 # the output bytes by exactly 1.

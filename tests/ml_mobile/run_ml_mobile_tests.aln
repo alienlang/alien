@@ -304,7 +304,7 @@
 (def- verify-typed-leaves ((dir str)) -> i64 (!io !exec)
   (let ((srcs (list "open_fits" "open_proc" "open_layout" "open_wasm"
                     "metal_meta_leaf" "metal_e3" "metal_apple_e3" "host_e3"
-                    "math_e10" "vision_e10" "sample" "scalar" "ops_speech" "xxh64_e11" "jni"
+                    "math_e10" "vision_e10" "sample" "scalar" "ops_speech" "ops_vision" "xxh64_e11" "jni"
                     "view_leaf" "plan_leaf" "tokenize_view" "tok_e9" "whisper" "run" "ffi_state")))
     (verify-typed-loop dir srcs 0)))
 
@@ -323,6 +323,10 @@
                  (verify-jni-targets src out (list "x86-64-none" "aarch64-none" "aarch64-apple-none")))
                 ((equal name "scalar")
                  (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" "x86-64-none" out) ""))
+                ((equal name "ops_vision")
+                 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                       "--file" src "--visibility" "hidden" "--optimize-size" "--allow-fp-simd"
+                                       "--out" out) ""))
                 ((equal name "ffi_state")
                  (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" "x86-64-none" out) ""))
                 ((or fp (member name (list "xxh64_e11" "open_wasm" "tok_e9" "tokenize_view" "run")))

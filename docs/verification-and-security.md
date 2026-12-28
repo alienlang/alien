@@ -1475,8 +1475,9 @@ the approved recovery process.
       Vision covers resize tap and byte bounds, signed Q22 rounding before storage, two-segment ring
       indexing, patch gathering, pool strides and tails, and RGB, planar and L2 buffer indices. These
       are integer contract proofs, not proofs of floating-point accuracy or native code equivalence.
-      On AArch64 and Wasm SIMD, rows of at least 4 bytes use C `vi_vrow4_simd` in
-      [`ampk_ops_vision.c`](../ext/ml_mobile/ampk_ops_vision.c), outside the `ampk_vis_e10_vrow` ring proof.
+      Every target resamples rows with `ampk_vis_e10_vrow` in
+      [`ampk_ops_vision_s.als`](../ext/ml_mobile/ampk_ops_vision_s.als), which the ring proof covers. The admission
+      checks, resize driver and op dispatch in that file have no Lean contract.
       The [native replay](../bench/verify/ml_mobile/vision_replay.aln) compares selected Linux x86-64
       outputs with evaluated Lean contracts. A separate instrumented run counts SIMD iterations for
       seven and eight channels because scalar fallback produces the same pool values.

@@ -47,6 +47,13 @@
   (wasm_ingress_ptr c-ptr) (wasm_ingress_cap u32) (wasm_max_input u32) (wasm_ingress_valid u32) (ffi_tok_count u32)
   (ffi_emb_dim u32) (metal_ctx c-ptr) (metal_active u32) (metal_obj_created u32) (metal_stats RunStats))
 
+;; Vision workspace for a square edge, including 64-byte-aligned coefficients, row ring and input row.
+(def ampk_open_vis_ws ((s i64)) -> i64
+  (if (<= s 0) (return 0))
+  (let* ((k i64 (+ (udiv 16384 s) 1)) (km i64 (if (< k 5) 5 k)))
+    (return (+ (+ (* 2 (bit-and (+ (* 4 s) 63) -64)) (bit-and (+ (* 4 (* s km)) 63) -64))
+               (+ (bit-and (+ (* 4 km) 63) -64) (+ (bit-and (+ (* 3 (* s km)) 63) -64) 12288))))))
+
 ;; View an address stored in the model as 32-bit words.
 (def- run-words ((addr i64)) -> (values (ptr u32 mut) i64)
   (return (values addr 0)))

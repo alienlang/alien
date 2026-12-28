@@ -11,6 +11,7 @@
 #define RUN_COLD AMPK_NOINLINE RUN_MINSIZE
 
 AMPK_INTERNAL int64_t ampk_xxh64_e11_init(AMPK_RW), ampk_xxh64_e11_update(AMPK_RW, AMPK_RW, AMPK_RO), ampk_xxh64_e11_final(AMPK_RO);
+AMPK_INTERNAL int64_t ampk_open_vis_ws(int64_t s);
 AMPK_INTERNAL int64_t ampk_open_layout(uint8_t *l_base, int64_t l_len, const uint8_t *s_base, int64_t s_len,
     const uint8_t *m_base, int64_t m_len, const uint8_t *o_base, int64_t o_len, uint8_t *b_base, int64_t b_len);
 AMPK_INTERNAL int64_t ampk_open_programs(const uint8_t *p_base, int64_t p_len, uint8_t *idx_base, int64_t idx_len,
@@ -84,13 +85,14 @@ RUN_MINSIZE int ampk_verify_hash(const ampk_reader *r, ampk_err *e) {
 }
 RUN_MINSIZE int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_opts *o, uint64_t base,
                                     uint64_t stack_or_retained, ampk_layout *lay, ampk_budget_info *bi, ampk_err *e) {
-    uint64_t sizes[13] = {0}; ampk_vis_ws_layout vw = {0};
+    uint64_t sizes[13] = {0};
     for (unsigned k = 1; k <= 6; ++k) if (pi->idx[k] >= 0) sizes[k-1] = pi->sec[pi->idx[k]].size;
     sizes[6] = base; sizes[7] = ampk_per_thread_scratch(pi); sizes[8] = ampk_plan_work_bytes(pi);
     if (sizes[5]) sizes[9] = ampk_tok_vocab_idx_bytes(ampk_meta32(pi, AMPK_M_ARCH), ampk_meta32(pi, AMPK_M_VOCAB),
                                                       ampk_meta32(pi, AMPK_M_MERGES));
-    if (ampk_meta32(pi, AMPK_M_MODEL_KIND) == AMPK_KIND_VISION) ampk_vis_ws(ampk_meta32(pi, AMPK_M_IMAGE_SIZE), &vw);
-    sizes[10] = vw.size; sizes[12] = stack_or_retained;
+    if (ampk_meta32(pi, AMPK_M_MODEL_KIND) == AMPK_KIND_VISION)
+        sizes[10] = (uint64_t)ampk_open_vis_ws(ampk_meta32(pi, AMPK_M_IMAGE_SIZE));
+    sizes[12] = stack_or_retained;
 #if defined(__wasm__)
     sizes[11] = ampk_wasm_initial_extent();
 #endif
@@ -219,7 +221,115 @@ RUN_MINSIZE int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uin
     return kv ? ampk_op_kv_attn(m, v, kv, 2u * side, side, head, row, layer, scale, 0u, n, 0, src) : AMPK_ERR_BACKEND;
 }
 #endif
-#if !defined(AMPK_VISION_STRONG)
+#if defined(AMPK_VISION_STRONG)
+/* ampk_ops_vision_s.als checks, resizes and runs the vision ops. C supplies what Typed Alien-S cannot call: the row
+ * provider, the worker pool with its F32 tiles, the shared encoder ops and the FP bracket. */
+_Static_assert(AMPK_VIS_MAX_EDGE == 4096u && AMPK_VIS_MAX_STRIDE == 1048576u && AMPK_ARCH_CLIP == 8 && AMPK_M_ARCH == 4u &&
+    AMPK_M_EMBED == 44u && AMPK_M_T_SRC == 88u && AMPK_M_IMAGE_SIZE == 96u && AMPK_O_OPCODE == 0u && AMPK_O_INTS == 32u &&
+    AMPK_OP_IMAGE_NORM == 30 && AMPK_OP_CLS_PREPEND == 32 && AMPK_OP_POOL == 33 && AMPK_OP_L2_NORM == 34 &&
+    AMPK_ERR_UNSUPPORTED == 4 && AMPK_ERR_BACKEND == 8, "ampk_ops_vision_s ABI");
+AMPK_INTERNAL int64_t ampk_vis_admit(int64_t ready, int64_t w, int64_t h, int64_t edge, int64_t raw, int64_t stride, int64_t len, int64_t gap, int64_t cap),
+    ampk_vis_resize_step(AMPK_RW, AMPK_RW, AMPK_RW, AMPK_RO, AMPK_RW), ampk_vis_e10_patch_gather(AMPK_RO, AMPK_RW, int64_t s, int64_t ps, int64_t p0),
+    ampk_vis_op(AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RW, AMPK_RW, int64_t sin, int64_t sout);
+typedef struct { const ampk_model *m; const float *w, *bias, *x[32]; float *y[32]; uint32_t mt, k, emb; } vis_tiles;
+static int vis_tile_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
+    (void)tid; const vis_tiles *c = (const vis_tiles *)p; uint32_t o_end = end * 4u > c->emb ? c->emb : end * 4u;
+    return ampk_gemm_f32_4x4_tile(c->m, c->w, c->bias, c->x, c->y, c->mt, begin * 4u, o_end, c->k, 0.0f);
+}
+/* Gather up to 32 patches at a time into the larger of the vision workspace and one thread's scratch. */
+RUN_COLD int vis_patch_embed(const ampk_model *m, const ampk_op_rec *r) {
+    uint32_t s = ampk_meta32(&m->pi, AMPK_M_IMAGE_SIZE), ps = ampk_meta32(&m->pi, AMPK_M_PATCH_SIZE), n = r->i[0];
+    /* Open has already validated s and ps. Keep the scratch division total in internal callers too. */
+    if (!ps) return AMPK_ERR_BACKEND;
+    vis_tiles c = {.m = m, .w = ampk_view_ten_f32(m, r->v[1]), .bias = (r->fl & AMPK_OPF_BIAS) ? ampk_view_ten_f32(m, r->v[3]) : NULL,
+                   .k = 3u * ps * ps, .emb = ampk_meta32(&m->pi, AMPK_M_EMBED)};
+    int ws = m->lay.vis_ws_size > m->lay.per_thread_scratch;
+    float *buf = (float *)(void *)(m->r4_scratch + (ws ? m->lay.vis_ws_off : 0u));
+    uint64_t cap = (ws ? m->lay.vis_ws_size : m->lay.per_thread_scratch) / (4ull * c.k);
+    if (!cap) return AMPK_ERR_BACKEND;
+    uint32_t batch = cap > 32u ? 32u : (uint32_t)cap;
+    const float *img = ampk_view_f32_row(m, r->v[0], 0u);
+    for (uint32_t p = 0u; p < n; p += c.mt) {
+        c.mt = n - p < batch ? n - p : batch;
+        for (uint32_t j = 0u; j < c.mt; j++) {
+            float *x = buf + (size_t)j * c.k; c.x[j] = x; c.y[j] = ampk_view_f32_row(m, r->v[2], p + j);
+            if (!ampk_vis_e10_patch_gather(img, 3 * (int64_t)s * s, x, c.k, s, ps, p + j)) return AMPK_ERR_BACKEND;
+        }
+        int rc = ampk_run_par(m, (c.emb + 3u) / 4u, vis_tile_worker, &c);
+        if (rc != AMPK_OK) return rc;
+    }
+    return AMPK_OK;
+}
+/* Bytes from the start of the first of n rows of w bytes in view v to the end of the last, or 0 past the buffer's end.
+ * A validated region holds up to 4 GiB, so strided rows may span more than the 2^28 floats of one dense operand. */
+static int64_t vis_span(const ampk_model *m, const uint8_t *v, uint64_t n, uint64_t w) {
+    uint64_t room = ampk_le64(m->memplan_sec + AMPK_MEMPLAN_HEADER + 32ull * ampk_le32(v + AMPK_V_TARGET) + AMPK_B_SIZE) - ampk_le64(v + AMPK_V_OFFSET);
+    uint64_t need = n ? (n - 1u) * ampk_le32(v + AMPK_V_STRIDE) + w : 0u;
+    return need <= room ? (int64_t)need : 0;
+}
+/* IMAGE_NORM keeps its 1 KiB table at the start of R4: every vision model reserves at least one 12 KiB source row. */
+RUN_COLD int vis_leaf_op(const ampk_model *m, const uint8_t *o, const ampk_op_rec *r) {
+    int cls = r->op == AMPK_OP_CLS_PREPEND, norm = r->op == AMPK_OP_IMAGE_NORM; uint32_t vi = r->v[0], vo = r->v[1 + cls], s = ampk_meta32(&m->pi, AMPK_M_IMAGE_SIZE);
+    const uint8_t *in = ampk_view_buf_row(m, vi, 0u), *pi = ampk_plan_view(m, vi), *po = ampk_plan_view(m, vo);
+    /* Every op but CLS_PREPEND and the POOL mean reads one row, and every op but CLS_PREPEND writes one. */
+    uint64_t emb = 4ull * ampk_meta32(&m->pi, AMPK_M_EMBED), w = norm ? 12ull * s * s : r->op == AMPK_OP_L2_NORM ? 4ull * r->i[0] : emb;
+    uint64_t n = cls ? r->i[0] : r->op == AMPK_OP_POOL && r->i[0] ? ampk_meta32(&m->pi, AMPK_M_T_SRC) : 1u;
+    /* Open validates the views, so these float spans point into R2 and R4. */
+    return (int)ampk_vis_op(o, 64, m->pi.meta, AMPK_META_PREFIX_BYTES, in, vis_span(m, pi, n, norm ? w / 4u : w), in, r->i[0],
+        cls ? ampk_view_ten_f32(m, r->v[1]) : NULL, cls ? (int64_t)emb : 0, ampk_view_f32_row(m, vo, 0u), vis_span(m, po, cls ? n + 1u : 1u, w) / 4,
+        m->r4_scratch, 256, ampk_le32(pi + AMPK_V_STRIDE), ampk_le32(po + AMPK_V_STRIDE));
+}
+int ampk_exec_image_encode(ampk_model *m) {
+    const uint8_t *o = ampk_plan_ops_base(m) + 64ull * m->image_first_op; int rc = AMPK_OK;
+    for (uint32_t i = 0u; i < m->image_op_count && rc == AMPK_OK; i++, o += 64) {
+        ampk_op_rec r; ampk_decode_op_rec(o, &r);
+        if (r.op == AMPK_OP_PATCH_EMBED) rc = vis_patch_embed(m, &r);
+        else if (r.op == AMPK_OP_POOL && r.i[0] == AMPK_POOL_PROBE) rc = ampk_full_attn(m, 0u, ampk_view_ten_f32(m, r.v[0]), r.v[1], r.v[2], r.v[3], 1u, r.f0);
+        else rc = r.op >= AMPK_OP_IMAGE_NORM ? vis_leaf_op(m, o, &r) : ampk_exec_encoder_common_op(m, &r);
+    }
+    return rc;
+}
+typedef struct { ampk_model *m; const uint8_t *src; int64_t len; ampk_img_row_fn row; void *ctx; uint32_t w, h, stride; } vis_image;
+/* A strided image is resized in one step. Otherwise each positive result asks for source row r - 1. */
+static int vis_fenv_body(void *p) {
+    vis_image *c = (vis_image *)p; ampk_model *m = c->m; uint32_t s = ampk_meta32(&m->pi, AMPK_M_IMAGE_SIZE);
+    _Alignas(uint64_t) uint32_t st[16] = {ampk_meta32(&m->pi, AMPK_M_ARCH), s, c->w, c->h, c->stride}; uint8_t *ws = m->r4_scratch + m->lay.vis_ws_off;
+    int64_t n = (int64_t)m->lay.vis_ws_size, r;
+    while ((r = ampk_vis_resize_step(st, sizeof(st), ws, n, ws, n, c->src, c->len, m->role_ptr[AMPK_ROLE_RGB_IN], 3 * (int64_t)s * s)) > 0) {
+        if (!c->row || !(c->src = c->row(c->ctx, (uint32_t)r - 1u, ws + st[5]))) return AMPK_ERR_ARG;
+        c->len = 3 * (int64_t)c->w;
+    }
+    int rc = r ? (int)-r : ampk_exec_image_encode(m);
+    return rc != AMPK_OK ? rc : ampk_check_finite_f32((const float *)(const void *)m->role_ptr[AMPK_ROLE_EMBEDDING_OUT], ampk_meta32(&m->pi, AMPK_M_EMBEDDING_OUT));
+}
+RUN_COLD int vis_embed(vis_image *c, int32_t w, int32_t h, int32_t stride, const float **oe, int32_t *od, ampk_err *e) {
+    static const char msg[][52] = {"model lacks vision IMAGE_ENCODE program", "invalid image size or null output",
+        "image exceeds max_input", "null image or invalid row stride", "image buffer shorter than its extent",
+        "image span outside the WebAssembly ingress buffer"};
+    ampk_model *m = c->m; uint8_t *emb = m->role_ptr[AMPK_ROLE_EMBEDDING_OUT]; int64_t edge = AMPK_VIS_MAX_EDGE, gap = 0, cap = INT64_MAX;
+#if defined(__wasm__)
+    edge = m->wasm_max_input ? m->wasm_max_input : 2048u; cap = m->wasm_ingress_cap;
+    gap = m->wasm_ingress_ptr ? (int64_t)(uintptr_t)c->src - (int64_t)(uintptr_t)m->wasm_ingress_ptr : -1;
+#endif
+    int64_t bad = ampk_vis_admit(ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) == AMPK_KIND_VISION && m->image_op_count && m->role_ptr[AMPK_ROLE_RGB_IN] &&
+        emb && m->lay.vis_ws_size, oe && od ? w : 0, h, edge, !c->row, c->src ? stride : 0, c->len, gap, cap);
+    if (bad) return ampk_set_err(e, bad == 1 ? AMPK_ERR_UNSUPPORTED : AMPK_ERR_ARG, msg[bad - 1]);
+    c->w = (uint32_t)w; c->h = (uint32_t)h; c->stride = (uint32_t)stride;
+    int rc = ampk_fenv_call(vis_fenv_body, c);
+    if (rc != AMPK_OK) { AMPK_MEMSET(emb, 0, (size_t)m->role_size[AMPK_ROLE_EMBEDDING_OUT]); return ampk_set_err(e, rc, "IMAGE_ENCODE execution failed"); }
+    *oe = (const float *)(const void *)emb; *od = (int32_t)ampk_meta32(&m->pi, AMPK_M_EMBEDDING_OUT); return AMPK_OK;
+}
+int ampk_exec_image_embed(ampk_model *m, const uint8_t *rgb, size_t len, int32_t w, int32_t h, int32_t stride, const float **oe, int32_t *od, ampk_err *e) {
+#if SIZE_MAX > INT64_MAX
+    if (len > INT64_MAX) len = INT64_MAX;
+#endif
+    vis_image c = {.m = m, .src = rgb, .len = (int64_t)len}; return vis_embed(&c, w, h, stride, oe, od, e);
+}
+int ampk_image_embed_rows(ampk_model *m, ampk_img_row_fn row, void *ctx, int32_t w, int32_t h, const float **oe, int32_t *od, ampk_err *e) {
+    if (!m || !row) return ampk_set_err(e, AMPK_ERR_ARG, "null model or row provider");
+    vis_image c = {.m = m, .row = row, .ctx = ctx}; return vis_embed(&c, w, h, 0, oe, od, e);
+}
+#else
 AMPK_WEAK int ampk_exec_image_embed(ampk_model *m, const uint8_t *rgb, size_t l, int32_t w, int32_t h, int32_t s, const float **oe, int32_t *od, ampk_err *e) { (void)m; (void)rgb; (void)l; (void)w; (void)h; (void)s; (void)oe; (void)od; return run_fail(e, RUN_NO_VISION); }
 AMPK_WEAK int ampk_image_embed_rows(ampk_model *m, ampk_img_row_fn r, void *c, int32_t w, int32_t h, const float **oe, int32_t *od, ampk_err *e) { (void)m; (void)r; (void)c; (void)w; (void)h; (void)oe; (void)od; return run_fail(e, RUN_NO_VISION); }
 #endif

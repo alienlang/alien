@@ -2,11 +2,11 @@
 -- @alien-pins: bench/verify/ml_mobile/MlMobileVisionTypedProofs.pins
 import MlMobileVisionTypedExtracted
 
-/- Integer obligations for the ampk_vis_e10_* leaves called by ampk_ops_vision.c.
+/- Integer obligations for the ampk_vis_e10_* leaves of ampk_ops_vision_s.als.
    These are properties of the extracted contracts. Native replay covers selected
    inputs, not arbitrary machine code, floating-point accuracy or pointer aliasing.
-   On AArch64 and Wasm SIMD, rows of at least 4 bytes use C vi_vrow4_simd,
-   outside the ampk_vis_e10_vrow ring proof. -/
+   Every target resamples rows with ampk_vis_e10_vrow, which ring_scan covers. The
+   admission, resize driver and op dispatch in the same file have no contract here. -/
 namespace MlMobileVisionTypedProofs
 open MlMobileVisionTypedExtracted AlienTypedPrelude
 

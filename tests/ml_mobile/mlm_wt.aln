@@ -215,8 +215,9 @@
     (let ((p (cat (if apple "_" "") "ampk_" tag (cond ((equal tag "xxh64") "_e11_") ((equal tag "run") "_") (t "_e9_")))))
       (cond
         ((equal tag "run")
-         (map-prefix p (list "audio" "audio_end" "commit" "init" "kv" "prefill" "profile" "ready" "reset" "sync"
-                             "vad" "vad_end" "vad_reset" "vocab")))
+         (cons (cat (if apple "_" "") "ampk_open_vis_ws")
+               (map-prefix p (list "audio" "audio_end" "commit" "init" "kv" "prefill" "profile" "ready" "reset" "sync"
+                                   "vad" "vad_end" "vad_reset" "vocab"))))
         ((equal tag "xxh64") (list (cat p "final") (cat p "init") (cat p "update")))
         ((equal tag "tok") (list (cat p "build_vocab_idx") (cat p "token_span") (cat p "tokenize") (cat p "validate")))
         (t (let ((w (cat (if apple "_" "") "ampk_whisper_")))

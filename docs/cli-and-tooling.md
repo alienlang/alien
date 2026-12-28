@@ -163,7 +163,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `ALIEN_ML_NO_GEN_MSL=1`) compiles without `rt_metal_msl_gen.h` (empty MSL source). Toggling any of these
     flags rebuilds both binaries.
 - **`make ml-mobile-runtime`:** Builds the [on-device ML runtime](designs/ml/alien-ml-mobile-design.md)'s executor archive
-  (`build/ml_mobile/libampk.a`, the `full` profile: C11 text + speech + vision units sharing `ampk_ops_full_attn.c`,
+  (`build/ml_mobile/libampk.a`, the `full` profile: C11 text and speech units with the vision driver of `ampk_run.c`, sharing `ampk_ops_full_attn.c`,
   with `-DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1` on the cold units, plus freestanding Typed Alien-S
   `open_native_fits.o` and `open_native_proc.o` ([`ext/ml_mobile/ampk_open_fits_s.als`](../ext/ml_mobile/ampk_open_fits_s.als)),
   `metal_meta_native.o` ([`ext/ml_mobile/ampk_metal_meta_leaf_s.als`](../ext/ml_mobile/ampk_metal_meta_leaf_s.als)), `metal_e3_native.o`
@@ -176,6 +176,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `ampk_scalar_s.o` ([`ampk_scalar_s.als`](../ext/ml_mobile/ampk_scalar_s.als), A8 quantization and packed dots),
   `sample_e10_native.o` ([`ampk_sample_s.als`](../ext/ml_mobile/ampk_sample_s.als), greedy and top-k sampling),
   `ampk_ops_speech_s.o` ([`ampk_ops_speech_s.als`](../ext/ml_mobile/ampk_ops_speech_s.als), speech and VAD programs),
+  `ampk_ops_vision_s.o` ([`ampk_ops_vision_s.als`](../ext/ml_mobile/ampk_ops_vision_s.als), image checks, resize and ops),
   `tok_native.o` ([`ext/ml_mobile/leaves/ampk_tok_e9_s.als`](../ext/ml_mobile/leaves/ampk_tok_e9_s.als), tokenizer leaves), and
   `ampk_whisper_s.o` ([`ampk_whisper_s.als`](../ext/ml_mobile/ampk_whisper_s.als), the Whisper META, grammar and
   `LOGIT_RULES` leaves), via [`ext/ml/kernels/build_fs_leaf_obj.aln`](../ext/ml/kernels/build_fs_leaf_obj.aln) `--visibility hidden`

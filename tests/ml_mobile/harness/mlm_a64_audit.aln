@@ -1,7 +1,7 @@
 ;;; AArch64 assembly audit helpers and the GCC cross-compiler audit.
 
 (module harness.mlm_a64_audit
-  (export unit-isa to-asm reassemble audit-march run-a64-gcc-audit)
+  (export unit-isa run-defines to-asm reassemble audit-march run-a64-gcc-audit)
   (import sh :as sh)
   (import str :as s)
   (import test_kernel_asm :as ka)
@@ -13,6 +13,10 @@
     (tc/mk-flags cnd (cond ((equal feat "dotprod+i8mm") "MLM_ISA_I8MM")
                            ((equal feat "dotprod") "MLM_ISA_DOTPROD")
                            (t "MLM_ISA"))))
+
+  ;; Audit ampk_run.c with its vision driver, as the archive ships it.
+  (def run-defines ((path str)) -> (list str)
+    (if (s/contains path "ampk_run.c") (list "-DAMPK_VISION_STRONG=1") nil))
 
   ;; Compile src to assembly at s-path with cc and flags: the result #(rc out err).
   (def to-asm ((cc str) (flags (list str)) (src str) (s-path str)) -> (vec any) (!io !fs-ro !exec)
@@ -144,7 +148,7 @@
            ;; Use the same pool shim as the Clang cross audit to keep the threaded code visible without POSIX headers.
            (extra (cond ((s/contains (car u) "fenv") (list "-frounding-math"))
                         ((and (pairp mode) (s/contains (car u) "ampk_pool")) (list "-DAMPK_AUDIT_POSIX_SHIM"))
-                        (t nil)))
+                        (t (run-defines (car u)))))
            (flags (append (tc/prod-flags) (append (unit-isa "aarch64" (cdr u)) (cons opt extra))))
            (c (to-asm gcc (append flags mode) (car u) s-path)))
       (if (fx= (at c 0) 0)
