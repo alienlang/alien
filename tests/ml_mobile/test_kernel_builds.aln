@@ -13,7 +13,7 @@
 ;;; wasm32, plus the host-stubbed reservations, must stay below 200,000 bytes per profile (text, speech, vision, full).
 ;;; - Stack: the full attention callback and its leaf at -O0 with ASan and UBSan stay below AMPK_FA_STACK_BOUND, natively
 ;;;   and under qemu-aarch64.
-;;; Positive canaries prove each audit can fail. Usage: test_kernel_builds.aln [--fast|--full] SCRATCH_DIR
+;;; Positive canaries prove each audit can fail. Usage: test_kernel_builds.aln [--fast|--full] [--jobs N] SCRATCH_DIR
 
 (import sh :as sh)
 (import test_fp_symbols :as fp)
@@ -54,12 +54,25 @@
 ;; The one file of a single-file group; a group with any other count is an error.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
 
+;; Whether args holds flag as a whole token.
+(def- has-flag ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
+
+;; The scratch folder: the first arg that is not --full/--fast and not a --jobs <n> pair; nil when none.
+(def- folder-arg ((args (list str))) -> (? str)
+  (cond
+    ((null args) nil)
+    ((or (equal (car args) "--full") (equal (car args) "--fast")) (folder-arg (cdr args)))
+    ((equal (car args) "--jobs")
+     (if (pairp (cdr args)) (folder-arg (cddr args)) nil))
+    (t (car args))))
+
 ;; Entry: run every audit; 0 when nothing failed (skips are printed, never counted as passes).
-(def- run-cli () -> i64 (!io !exec !fs !fs-ro)
+(def- run-cli () -> i64 (!io !exec !fs !fs-ro !actors !try)
   (let* ((args (cdr (sys-argv)))
-         (full (and (pairp args) (equal (car args) "--full")))
-         (rest (if (and (pairp args) (or (equal (car args) "--full") (equal (car args) "--fast"))) (cdr args) args))
-         (dir0 (if (null rest) "/tmp/ampk-builds" (car rest)))
+         (full (has-flag args "--full"))
+         (folder (folder-arg args))
+         (dir0 (if (null folder) "/tmp/ampk-builds" folder))
          (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
          (_ (sh/mkdir-p dir))
          (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2" "-O3")))
@@ -96,5 +109,5 @@
       (t (print "[PASS] kernel builds: ISA, FMA, wasm32, FP-environment and dispatch audits, 0 skipped") 0))))
 
 ;; Refuse to run with a harness literal that differs from the headers.
-(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
   (if (abi/layouts-ok-p "") (run-cli) 1))

@@ -1,6 +1,21 @@
 ;; Freestanding symbol, visibility, relocation, and Metal link audit for all freestanding FP leaves.
+;; The five target audits run through sh/run-parallel in a bounded actor pool, each task in its
+;; own process with a fresh mktemp scratch dir and in-memory results, so a stale or unwritable
+;; result file can never hide a fault. Each worker builds into its own per-worker subdirectory
+;; of one fresh per-run mktemp tree (never the shared caller dir), and the serial path builds
+;; into per-target subdirectories of one fresh per-run mktemp tree, so reruns and concurrent runs
+;; in the same caller folder cannot share or reuse objects and archives. Each worker emits a
+;; deterministic proof marker "fp audit <task> completed" only after its exact target audit
+;; passed; the parent requires the marker as an exact full line and fails closed if any is
+;; missing, so a no-op worker exiting 0 (or printing a suffixed marker such as completed=false)
+;; cannot pass.
+;; The per-run fp-jobs.* and fp-serial.* scratch trees are removed on every direct run; a parent
+;; killed by SIGTERM/SIGINT or an outer timeout leaves its workers (own process groups) alive
+;; until their own 1800s inner timeout, and its scratch tree behind indefinitely (cleanup never
+;; runs) until manually removed -- see parallel-rest-inner.
+;; Usage: audit [--jobs N] DIR, or MLM_TEST_JOBS=N; N must be 1..8, default 4, clamped to the core count.
 (module test_fp_symbols
-  (export audit)
+  (export audit worker)
   (import sh :as sh)
   (import str :as s)
   (import mlm_test_common :as tc)
@@ -145,9 +160,11 @@
       (cons "-u" (cons (cat "_ampk_math_e10_" (car names) "_f32") (math-roots (cdr names))))))
 
   ;; No SDK is needed to link the freestanding portion of each Metal archive.
+  ;; Remove any existing archive first so stale members from an earlier run can never satisfy this link.
   (def- metal-link ((ar str) (ld str) (nm str) (base str) (os str) (ver str) (objs (list str))) -> bool (!io !exec)
     (let* ((lib (cat base ".a")) (out (cat base ".dylib"))
-           (a (sh/exec-cmd (append (list ar "rcs" lib) objs) ""))
+           (cleared (sh/exec-cmd (list "rm" "-f" "--" lib) ""))
+           (a (if (fx= (at cleared 0) 0) (sh/exec-cmd (append (list ar "rcs" lib) objs) "") cleared))
            (roots (math-roots (list "sqrt" "exp" "expdiff" "log" "log10" "silu" "gelu" "silu_swiglu_row")))
            (args (list ld "-arch" "arm64" "-platform_version" os ver ver "-dylib" "-dead_strip" "-o" out))
            (l (if (fx= (at a 0) 0) (sh/exec-cmd (append args roots (list lib)) "") a))
@@ -173,12 +190,280 @@
            (metal-link ar ld nm (cat base "-text") os ver (tc/e10-prof-objs objs "text"))
            (metal-link ar ld nm (cat base "-full") os ver objs))))
 
+  ;; Parse a positive integer job count; nil unless s is a positive decimal integer.
+  ;; Values too large for a fixnum (for example 20 digits, which s/parse-pos-int reads
+  ;; as a BigInt) saturate to a large fixnum instead of raising in fx> (LispError:
+  ;; Expected integer), so resolve-jobs clamps them to the cap exactly like
+  ;; run_sanitizers_test clamps --jobs over 16 to 16.
+  (def- parse-jobs ((v str)) -> (? i64)
+    (let ((n (s/parse-pos-int v)))
+      (cond
+        ((null n) nil)
+        ((fixnump n) (if (fx> n 0) n nil))
+        (t 100))))
+
+  ;; Scan args for --jobs <n>: 0 when absent, -1 when malformed, the count otherwise.
+  (def- jobs-flag ((args (list str))) -> i64
+    (cond
+      ((null args) 0)
+      ((equal (car args) "--jobs")
+       (let ((v (if (pairp (cdr args)) (parse-jobs (cadr args)) nil)))
+         (if (null v) -1 v)))
+      (t (jobs-flag (cdr args)))))
+
+  ;; Read MLM_TEST_JOBS the same way, so a runner can bound the worker pool by environment.
+  (def- jobs-env () -> i64 (!fs-ro !exec)
+    (let ((e (sh/getenv "MLM_TEST_JOBS")))
+      (if (or (null e) (equal e "")) 0
+        (let ((v (parse-jobs e))) (if (null v) -1 v)))))
+
+  ;; The smaller of two job counts.
+  (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; The job count: --jobs beats MLM_TEST_JOBS beats the default of 4, clamped to the core count and 8.
+  ;; Returns nil when a given value is not a positive integer, so audit fails loudly before doing work.
+  (def- resolve-jobs ((args (list str)) (cores i64)) -> (? i64) (!fs-ro !exec)
+    (let* ((f (jobs-flag args)) (e (jobs-env)) (cap (min2 8 (if (fx< cores 1) 4 cores)))
+           (raw (cond ((fx= f -1) nil)
+                      ((fx> f 0) f)
+                      ((fx= e -1) nil)
+                      ((fx> e 0) e)
+                      (t 4))))
+      (if (null raw) nil (min2 raw cap))))
+
+  ;; Whether id is one of the three ELF/Wasm target-build tasks.
+  (def- target-task-p ((id str)) -> bool
+    (or (equal id "fp-target-x64") (equal id "fp-target-a64") (equal id "fp-target-w32")))
+
+  ;; Whether id is one of the two Mach-O/Metal link tasks.
+  (def- apple-task-p ((id str)) -> bool
+    (or (equal id "fp-apple-macos") (equal id "fp-apple-ios")))
+
+  ;; Proof marker a worker prints only after its exact audit passed; the parent requires it.
+  (def- proof-for ((id str)) -> str
+    (cat "fp audit " (cat id " completed")))
+
+  ;; Walk one split-lines result looking for the exact proof token.
+  (def- proof-line-in ((lines (list str)) (token str)) -> bool
+    (cond
+      ((null lines) nil)
+      ((equal (s/trim (car lines)) token) t)
+      (t (proof-line-in (cdr lines) token))))
+
+  ;; Whether out holds token as a complete line (exact member of its lines), so a
+  ;; suffix such as "completed=false" or any prefix never satisfies the proof.
+  ;; The worker emits the marker with print, so the captured line is the bare token.
+  (def- has-proof-line ((out str) (token str)) -> bool
+    (proof-line-in (s/split-lines out) token))
+
+  ;; The driver script source: a top-level entry point that runs one audit task in its own process.
+  (def- worker-source () -> str
+    "(import test_fp_symbols :as fp)\n(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)\n  (fp/worker (car (cdr (sys-argv))) (cadr (cdr (sys-argv)))))\n")
+
+  ;; Make the worker outputs fresh even when the caller reuses a scratch directory.
+  (def- jobs-directory ((dir str)) -> str !exec
+    (let* ((r (sh/exec-cmd (list "mktemp" "-d" (cat dir "/fp-jobs.XXXXXX")) ""))
+           (path (s/trim (at r 1))))
+      (if (and (fx= (at r 0) 0) (not (equal path ""))) path
+        (error (cat "cannot create FP jobs directory: " (at r 2))))))
+
+  ;; Build one run-parallel spec per task with its own build dir and a 1800s limit.
+  ;; Each worker builds into jobs-dir/<id> (its own TMPDIR too), never the shared caller dir, so
+  ;; concurrent workers and reruns cannot overwrite or reuse each other's objects and archives.
+  ;; The "tests/ml_mobile" string is an intentional alien-run --lib-dir CLI argument for
+  ;; the spawned fp-worker entry point (its module search path), not a hardcoded suite
+  ;; input file path: every file this audit executes is still wired through the
+  ;; suite-inputs table of test_kernel_builds.aln, and check-test-hygiene models the
+  ;; --lib-dir exemption (mlm-search-flags) for exactly this argv shape.
+  (def- fp-spec ((_dir str) (driver str) (jobs-dir str) (id str)) -> (vec any) (!io !fs !fs-ro)
+    (let* ((scratch (cat jobs-dir (cat "/" id)))
+           (_ (sh/mkdir-p scratch))
+           (argv (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml_mobile" driver scratch id)))
+      (vec id argv (list (cons "TMPDIR" scratch)) nil 1800)))
+
+  ;; Collect specs for every requested task in submission order.
+  (def- fp-specs ((dir str) (driver str) (jobs-dir str) (tasks (list str))) -> (list (vec any)) (!io !fs !fs-ro)
+    (if (null tasks) nil
+      (cons (fp-spec dir driver jobs-dir (car tasks)) (fp-specs dir driver jobs-dir (cdr tasks)))))
+
+  ;; Run one FP audit target task (the parallel workers' entry point); 0 on success, 1 on failure.
+  ;; ELF tasks need only llvm-nm and llvm-objdump so a missing Metal toolchain still passes them.
+  ;; On success the worker prints the proof marker; the parent treats rc 0 without it as a failure.
+  (def worker ((dir str) (task str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (od (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump"))
+           (ar (tc/find-llvm-bin "LLVM_AR" "llvm-ar")) (ld (tc/find-llvm-bin "LD64_LLD" "ld64.lld")))
+      (cond
+        ((or (null nm) (null od)) (progn (print-err (cat "[FAIL] FP audit parallel: missing llvm-nm or llvm-objdump for " task)) 1))
+        ((target-task-p task)
+         (let ((ok (cond
+                     ((equal task "fp-target-x64") (target-check dir nm od "x86-64-none" "fp_x64_" "elf-x64"))
+                     ((equal task "fp-target-a64") (target-check dir nm od "aarch64-none" "fp_a64_" "elf-a64"))
+                     ((equal task "fp-target-w32") (target-check dir nm od "wasm32-none" "fp_w32_" "wasm"))
+                     (t nil))))
+           (if ok (progn (print (proof-for task)) 0) 1)))
+        ((apple-task-p task)
+         (if (or (null ar) (null ld))
+           (progn (print-err (cat "[FAIL] FP audit parallel: missing llvm-ar or ld64.lld for " task)) 1)
+           (let ((ok (cond
+                       ((equal task "fp-apple-macos") (apple-check dir nm od ar ld "macos" "14.0"))
+                       ((equal task "fp-apple-ios") (apple-check dir nm od ar ld "ios" "15.0"))
+                       (t nil))))
+             (if ok (progn (print (proof-for task)) 0) 1))))
+        (t (progn (print-err (cat "[FAIL] FP audit parallel: unknown task " task)) 1)))))
+
+  ;; Reason for a failed worker, naming timeouts and kills explicitly. For rc 0 the missing
+  ;; marker is reported only when no real check already failed; a [FAIL] line (or an id
+  ;; mismatch, which still leaves has-token true in the report) is a failed check, not a
+  ;; missing marker.
+  (def- rc-reason ((rc i64) (has-token bool) (out str) (err str)) -> str
+    (cond
+      ((fx= rc 124) "timed out (rc=124)")
+      ((fx= rc 137) "killed (rc=137)")
+      ((fx= rc 0)
+       (if (or has-token (s/contains out "[FAIL]") (s/contains err "[FAIL]"))
+         "failed (rc=0)"
+         "missing proof marker (rc=0)"))
+      (t (cat "failed (rc=" (cat (str rc) ")")))))
+
+  ;; Report run-parallel results in submission order; verify every proof marker and print reasons.
+  (def- report-results ((results (list (vec any))) (tasks (list str)) (tf bool) (af bool) (bad bool))
+    -> (tuple bool bool bool) !io
+    (cond
+      ((and (null results) (null tasks)) (vec tf af bad))
+      ((or (null results) (null tasks)) (vec tf af t))
+      (t (let* ((r (car results)) (id (at r 0)) (rc (at r 1)) (out (at r 2)) (err (at r 3))
+                (want (car tasks))
+                (token (proof-for id))
+                (has-token (has-proof-line out token))
+                (id-ok (equal id want))
+                (rc-ok (fx= rc 0))
+                (failed (or (not id-ok) (not rc-ok) (not has-token)
+                            (s/contains out "[FAIL]") (s/contains err "[FAIL]"))))
+           (progn
+             (if (not (equal (s/trim err) "")) (print-err err) nil)
+             (if (and failed (not (equal (s/trim out) "")) (not has-token)) (print out) nil)
+             (if (and failed (not (equal (s/trim out) "")) has-token (s/contains out "[FAIL]")) (print out) nil)
+             (if failed
+               (print-err (cat "[FAIL] FP audit parallel: task " (cat id " " (rc-reason rc has-token out err) "\n"))) nil)
+             (report-results (cdr results) (cdr tasks)
+               (or tf (and failed (target-task-p id)))
+               (or af (and failed (apple-task-p id)))
+               (or bad (and failed (not (or (target-task-p id) (apple-task-p id)))))))))))
+
+  ;; Remove the per-run fp-jobs.* scratch tree (driver plus per-task TMPDIR dirs).
+  ;; Returns t exactly when the tree is gone; any rm failure or surviving path is an error.
+  ;; sys-stat raises on EACCES, so the existence probe runs under xa-try and a stat failure
+  ;; counts as still-present (fail closed) instead of escaping as a throw.
+  (def- remove-jobs-dir ((p str)) -> bool (!io !fs-ro !exec !try)
+    (let* ((r (sh/exec-cmd (list "rm" "-rf" "--" p) ""))
+           (still (if (not (fx= (at r 0) 0)) t
+                    (let ((s (xa-try (lambda () -> bool (sh/exists-p p)))))
+                      (if (eq (at s 0) 'ok) (at s 1) t)))))
+      (if still
+        (progn (print-err (cat "[FAIL] FP audit parallel: failed to remove " p
+                               (if (fx= (at r 0) 0) "" (cat ": " (s/trim (at r 2))))
+                               "\n")) nil)
+        t)))
+
+  ;; Run the target audits through sh/run-parallel (body over a pre-created jobs-dir).
+  ;; Signal note (measured, not assumed): each worker runs as
+  ;; `timeout -k 2 -- 1800 build/alien-run ...` inside its own process group
+  ;; (PGID == worker PID, detached from the parent's group by sys-exec), so
+  ;; SIGTERM/SIGINT to the audit parent PID, or an outer GNU timeout killing only
+  ;; the parent's group, leaves the inner timeouts and their alien-run children
+  ;; alive as orphans until their own 1800s inner timeout or natural completion
+  ;; (verified on this host: sleep workers survived all three signals). Fixing
+  ;; that needs runtime-level child-group handling, so this audit documents the
+  ;; limitation instead of claiming zero survivors; sibling sh/run-parallel
+  ;; callers share it. A parent killed this way also leaves its fp-jobs.* tree
+  ;; behind because the cleanup below never runs.
+  (def- parallel-rest-inner ((dir str) (nm str) (od str) (ar (? str)) (ld (? str)) (jobs i64) (jobs-dir str))
+    -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((driver (cat jobs-dir "/fp-worker.aln"))
+           (_ (write-file driver (worker-source)))
+           (tasks (if (or (null ar) (null ld))
+                      (list "fp-target-x64" "fp-target-a64" "fp-target-w32")
+                      (list "fp-target-x64" "fp-target-a64" "fp-target-w32" "fp-apple-macos" "fp-apple-ios")))
+           (specs (fp-specs dir driver jobs-dir tasks))
+           (results (sh/run-parallel jobs specs))
+           (rep (report-results results tasks nil nil nil)))
+      (cond
+        ((not (fx= (len results) (len tasks))) (progn (print-err "[FAIL] FP audit parallel: worker result count mismatch") 1))
+        ((at rep 2) (print-err "[FAIL] FP audit parallel: worker result mismatch") 1)
+        ((at rep 0) (print-err "[FAIL] FP freestanding audit on ELF x86-64, ELF AArch64, or Wasm32") 1)
+        ((at rep 1) (print-err "[FAIL] Metal FP object tags, bindings, relocs, or text/full math link") 1)
+        ((or (null ar) (null ld)) (tc/skip "Metal math link: llvm-ar or ld64.lld not found"))
+        (t (print (cat "[PASS] freestanding FP audit (5 targets + libampk.a): 0 UND, allowlisted relocs,"
+                     " hidden ampk_ globals, Mach-O minos & Metal text/full links")) 0))))
+
+  ;; Run the target audits through sh/run-parallel and print the serial summary line for the group.
+  ;; Always removes the fp-jobs.* scratch tree on direct runs: the inner run is
+  ;; xa-try-wrapped so a throw still cleans up, and the cleanup itself is xa-try-wrapped so
+  ;; an unreadable or non-removable scratch tree reports its own failure without hiding the
+  ;; original audit error; a surviving tree fails closed.
+  (def- parallel-rest ((dir str) (nm str) (od str) (ar (? str)) (ld (? str)) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((jobs-dir (jobs-directory dir))
+           (r (xa-try (lambda () -> i64 (parallel-rest-inner dir nm od ar ld jobs jobs-dir))))
+           (c (xa-try (lambda () -> bool (remove-jobs-dir jobs-dir))))
+           (cleaned (if (eq (at c 0) 'ok) (at c 1)
+                      (progn (print-err (cat "[FAIL] FP audit parallel: failed to remove " jobs-dir ": "
+                                             (s/trim (str (at c 1))) "\n")) nil))))
+      (cond
+        ((not (eq (at r 0) 'ok))
+         (progn (print-err (cat "[FAIL] FP audit parallel: " (s/trim (str (at r 1))) "\n")) 1))
+        ((not cleaned) 1)
+        (t (at r 1)))))
+
+  ;; Make the serial outputs fresh even when the caller reuses a scratch directory.
+  (def- serial-directory ((dir str)) -> str !exec
+    (let* ((r (sh/exec-cmd (list "mktemp" "-d" (cat dir "/fp-serial.XXXXXX")) ""))
+           (path (s/trim (at r 1))))
+      (if (and (fx= (at r 0) 0) (not (equal path ""))) path
+        (error (cat "cannot create FP serial directory: " (at r 2))))))
+
+  ;; Run the target audits in order inside a pre-created per-run dir, each target in its own subdir.
+  (def- serial-rest-inner ((run-dir str) (nm str) (od str) (ar (? str)) (ld (? str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((x64-dir (cat run-dir "/x64")) (a64-dir (cat run-dir "/a64")) (w32-dir (cat run-dir "/w32"))
+           (macos-dir (cat run-dir "/macos")) (ios-dir (cat run-dir "/ios"))
+           (_ (sh/mkdir-p x64-dir)) (_ (sh/mkdir-p a64-dir)) (_ (sh/mkdir-p w32-dir))
+           (_ (sh/mkdir-p macos-dir)) (_ (sh/mkdir-p ios-dir)))
+      (cond
+        ((not (and (target-check x64-dir nm od "x86-64-none" "fp_x64_" "elf-x64")
+                   (target-check a64-dir nm od "aarch64-none" "fp_a64_" "elf-a64")
+                   (target-check w32-dir nm od "wasm32-none" "fp_w32_" "wasm")))
+         (progn (print-err "[FAIL] FP freestanding audit on ELF x86-64, ELF AArch64, or Wasm32") 1))
+        ((or (null ar) (null ld)) (tc/skip "Metal math link: llvm-ar or ld64.lld not found"))
+        ((and (apple-check macos-dir nm od ar ld "macos" "14.0") (apple-check ios-dir nm od ar ld "ios" "15.0"))
+         (print (cat "[PASS] freestanding FP audit (5 targets + libampk.a): 0 UND, allowlisted relocs,"
+                     " hidden ampk_ globals, Mach-O minos & Metal text/full links")) 0)
+        (t (progn (print-err "[FAIL] Metal FP object tags, bindings, relocs, or text/full math link") 1)))))
+
+  ;; Run the target audits in order in a fresh per-run dir with per-target subdirs, removed on exit.
+  ;; The inner run is xa-try-wrapped so a throw still cleans up, and cleanup failures fail closed
+  ;; without hiding the original audit error, mirroring parallel-rest.
+  (def- serial-rest ((dir str) (nm str) (od str) (ar (? str)) (ld (? str))) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((run-dir (serial-directory dir))
+           (r (xa-try (lambda () -> i64 (serial-rest-inner run-dir nm od ar ld))))
+           (c (xa-try (lambda () -> bool (remove-jobs-dir run-dir))))
+           (cleaned (if (eq (at c 0) 'ok) (at c 1)
+                      (progn (print-err (cat "[FAIL] FP audit serial: failed to remove " run-dir ": "
+                                             (s/trim (str (at c 1))) "\n")) nil))))
+      (cond
+        ((not (eq (at r 0) 'ok))
+         (progn (print-err (cat "[FAIL] FP audit serial: " (s/trim (str (at r 1))) "\n")) 1))
+        ((not cleaned) 1)
+        (t (at r 1)))))
+
   ;; Run after the shipped library audit has built the exact Makefile objects.
-  (def audit ((dir str)) -> i64 (!io !fs-ro !exec)
+  ;; Job count from --jobs/MLM_TEST_JOBS (default 4, clamped); 1 runs the serial path in a fresh per-run dir.
+  (def audit ((dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((nm (tc/find-llvm-bin "LLVM_NM" "llvm-nm")) (od (tc/find-llvm-bin "LLVM_OBJDUMP" "llvm-objdump"))
            (ar (tc/find-llvm-bin "LLVM_AR" "llvm-ar")) (ld (tc/find-llvm-bin "LD64_LLD" "ld64.lld"))
-           (ship (cat dir "/shipped")) (apple (equal (car (tc/host-os-arch)) "Darwin")))
+           (ship (cat dir "/shipped")) (apple (equal (car (tc/host-os-arch)) "Darwin"))
+           (jobs (resolve-jobs (cdr (sys-argv)) (sh/nproc))))
       (cond
+        ((null jobs)
+         (progn (print-err "usage: fp audit [--jobs N] DIR; N must be 1..8, or set MLM_TEST_JOBS") 1))
         ((null nm) (tc/skip "FP global bindings: llvm-nm not found"))
         ((or (names-ok (list "ampk_ok" "samp_sift_down") "ampk_" nil)
              (tc/archive-symbols-ok (list "libampk.a:pool.o: xa_leafsig_ampk_pool_host_975a923d94cd522e") nil)
@@ -187,12 +472,5 @@
              (not (globals nm (cat ship "/libampk.a") apple t)))
          (print-err "[FAIL] FP leaf or archive symbol bindings") 1)
         ((null od) (tc/skip "FP freestanding audit: llvm-objdump not found"))
-        ((not (and (target-check dir nm od "x86-64-none" "fp_x64_" "elf-x64")
-                   (target-check dir nm od "aarch64-none" "fp_a64_" "elf-a64")
-                   (target-check dir nm od "wasm32-none" "fp_w32_" "wasm")))
-         (print-err "[FAIL] FP freestanding audit on ELF x86-64, ELF AArch64, or Wasm32") 1)
-        ((or (null ar) (null ld)) (tc/skip "Metal math link: llvm-ar or ld64.lld not found"))
-        ((and (apple-check dir nm od ar ld "macos" "14.0") (apple-check dir nm od ar ld "ios" "15.0"))
-         (print (cat "[PASS] freestanding FP audit (5 targets + libampk.a): 0 UND, allowlisted relocs,"
-                     " hidden ampk_ globals, Mach-O minos & Metal text/full links")) 0)
-        (t (print-err "[FAIL] Metal FP object tags, bindings, relocs, or text/full math link") 1)))))
+        ((fx= jobs 1) (serial-rest dir nm od ar ld))
+        (t (parallel-rest dir nm od ar ld jobs))))))
