@@ -180,13 +180,15 @@
            ((c !u8-vec) (c/cctx-new (compress-bound n) (cond (lits 0) ((and (fx<= n 512) (fx< lv 13)) (b/min-size tab 475776)) (t tab)))))
       (if lits c (e/emit-init! c))))
 
-  ;; Encodes one frame of up to 64 MiB of input in a context of its own, or returns "" when the frame would be longer than
-  ;; that. One raw or RLE block needs only a header.
+  ;; Encodes one frame of up to 64 MiB of input in a context of its own. Returns "" when lo is negative, hi is before
+  ;; lo, hi is past the string, the slice is longer than 64 MiB, or the frame would be longer than 64 MiB; an empty
+  ;; slice (hi == lo) inside the string is valid and returns a nonempty empty frame. One raw or RLE block needs only a header.
   (def encode-frame ((s str) (lo i64) (hi i64) (level i64)) -> str
-    (let* ((lv (clamp-level level))
-           ((c !u8-vec) (if (and (fx<= (fx- hi lo) 131072) (fx> (block-kind s lo hi lv) 0)) (c/cctx-set-start! (u8-vec-make 192 0) 128) (cctx-for (fx- hi lo) lv)))
-           ((c1 !u8-vec) (put-frame! c s lo hi lv t)))
-      (if (fx> (frame-len c1) 67108864) "" (frame-str c1))))
+    (if (or (fx< lo 0) (fx< hi lo) (fx> hi (len s)) (fx> (fx- hi lo) 67108864)) ""
+      (let* ((lv (clamp-level level))
+             ((c !u8-vec) (if (and (fx<= (fx- hi lo) 131072) (fx> (block-kind s lo hi lv) 0)) (c/cctx-set-start! (u8-vec-make 192 0) 128) (cctx-for (fx- hi lo) lv)))
+             ((c1 !u8-vec) (put-frame! c s lo hi lv t)))
+        (if (fx> (frame-len c1) 67108864) "" (frame-str c1)))))
 
   ;; Reuses one workspace for all bounded frames assigned to a parallel worker.
   (c/def-comp-runner encode-span-loop ((s str) (p i64) (hi i64) (fsz i64) (lv i64)) -> str
@@ -195,12 +197,15 @@
     ((end (b/min-size hi (fx+ p fsz))) ((c1 !u8-vec) (put-frame! c s p end lv t)) (frame (frame-str c1)))
     (s end hi fsz lv c1 (strbuf-push-str! acc frame)))
 
-  ;; Sizes a worker's workspace to its largest frame, independently of the number of frames assigned. The match tables
-  ;; hold 24-bit positions that go on from frame to frame. From 16,777,215 bytes on they can wrap, which clears whole
-  ;; tables, so such a span reserves them even when its frames are too short to use them all.
+  ;; Encodes s[lo..hi) as frames of at most fsz bytes, or returns "" when fsz is not positive, lo is negative, hi is
+  ;; before lo, or hi is past the string; an empty span (hi == lo) with fsz above zero is valid and returns "" as zero
+  ;; frames. Sizes a worker's workspace to its largest frame, independently of the number of frames assigned. The match
+  ;; tables hold 24-bit positions that go on from frame to frame. From 16,777,215 bytes on they can wrap, which clears
+  ;; whole tables, so such a span reserves them even when its frames are too short to use them all.
   (def encode-span ((s str) (lo i64) (hi i64) (fsz i64) (level i64)) -> str
-    (let* ((all (fx- hi lo)) (n (b/min-size (if (and (fx<= fsz 512) (fx>= all 16777215)) 513 fsz) all)) (lv (clamp-level level)))
-      (encode-span-loop s lo hi fsz lv (cctx-for n lv) (strbuf-new (fx+ 64 (fxshr n 1))))))
+    (if (or (fx<= fsz 0) (fx< lo 0) (fx< hi lo) (fx> hi (len s))) ""
+      (let* ((all (fx- hi lo)) (fz (if (fx> fsz all) all fsz)) (n (b/min-size (if (and (fx<= fz 512) (fx>= all 16777215)) 513 fz) all)) (lv (clamp-level level)))
+        (encode-span-loop s lo hi fz lv (cctx-for n lv) (strbuf-new (fx+ 64 (fxshr n 1)))))))
 
   ;; Encodes one checksummed frame, unless the input or the frame is over 64 MiB.
   (def compress-level ((s str) (level i64)) -> (res/Result str str)

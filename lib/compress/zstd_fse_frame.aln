@@ -281,15 +281,18 @@
       (if (fx= last 1) a1 (enc-frame-blocks s bend fend lv (car pr) a1))))
 
   ;; Encodes slice s[lo..hi) into one self-contained RFC 8878 Zstandard frame with 4-byte XXH64 content checksum.
+  ;; Returns "" when lo is negative, hi is before lo, or hi is past the string; an empty slice (hi == lo) inside the
+  ;; string is valid and returns a nonempty empty frame.
   ;; Initial repeat offsets (r1=1, r2=4, r3=8) pack as 0 | (3<<20) | (7<<40) = 7696584540160.
   (def encode-frame ((s str) (lo i64) (hi i64) (level i64)) -> str
-    (let* ((n (fx- hi lo))
-           (lv (cond ((fx< level 0) 3) ((fx> level 9) 9) (t level)))
-           (chk (bytes-xxh64-low s lo hi 0))
-           (single (fx<= n 1048576))
-           ((sb0 !strbuf) (strbuf-push-u32! (strbuf-new (fx+ 32 (if (fx= lv 0) n (fxshr n 1)))) 4247762216))
-           ((sb1 !strbuf) (strbuf-push-u32!
-                            (let (((h !strbuf) (strbuf-push-byte! sb0 (if single 164 132))))
-                              (if single h (strbuf-push-byte! h 80))) n))
-           ((sb2 !strbuf) (enc-frame-blocks s lo hi lv 7696584540160 sb1)))
-      (strbuf-to-str (strbuf-push-u32! sb2 chk)))))
+    (if (or (fx< lo 0) (fx< hi lo) (fx> hi (len s))) ""
+      (let* ((n (fx- hi lo))
+             (lv (cond ((fx< level 0) 3) ((fx> level 9) 9) (t level)))
+             (chk (bytes-xxh64-low s lo hi 0))
+             (single (fx<= n 1048576))
+             ((sb0 !strbuf) (strbuf-push-u32! (strbuf-new (fx+ 32 (if (fx= lv 0) n (fxshr n 1)))) 4247762216))
+             ((sb1 !strbuf) (strbuf-push-u32!
+                              (let (((h !strbuf) (strbuf-push-byte! sb0 (if single 164 132))))
+                                (if single h (strbuf-push-byte! h 80))) n))
+             ((sb2 !strbuf) (enc-frame-blocks s lo hi lv 7696584540160 sb1)))
+        (strbuf-to-str (strbuf-push-u32! sb2 chk))))))
