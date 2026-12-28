@@ -45,7 +45,7 @@
   ;; Count `SKBlock` steps in `sts`.
   (def- count-blocks ((sts (list ir/Step)) (acc i64)) -> i64
     (if (null sts) acc
-      (count-blocks (cdr sts) (match (ir/step-kind (car sts)) ((ir/SKBlock _) (fx+ acc 1)) (_ acc)))))
+      (count-blocks (cdr sts) (if-match (ir/SKBlock _) (ir/step-kind (car sts)) (fx+ acc 1) acc))))
 
   ;; True when statement list `ss` defines any SIMD vector `SLet`.
   (def- stmts-has-vec-p ((ss (list ir/Stmt))) -> bool
@@ -199,8 +199,8 @@
                           ((and has-loop (fx> rem-hoist-v 3)) 3)
                           ((fx> rem-hoist-v 8) 8)
                           (t rem-hoist-v)))
-                  (hr (ex/emit-hoist-stmts-cap b ctx lp (car sp) (cdr sp) hcap))
-                  (b1 (car hr)) (lp1 (car (cdr hr))) (henv1 (cdr (cdr hr)))
+                  (b1-p (ex/emit-hoist-stmts-cap b ctx lp (car sp) (cdr sp) hcap)) (b1 (car b1-p))
+                  (lp1 (car (cdr b1-p))) (henv1 (cdr (cdr b1-p)))
                   (h-nn0 (ex/stmts-collect-nn (car sp) base-nn))
                   (h-tw (ex/stmts-collect-twos (car sp) (map)))
                   (h-ib (ex/stmts-collect-ib (car sp) (map)))
@@ -209,23 +209,23 @@
                   (ks-res (cond ((fx> n-fr 1) 4) (ymm-p need-y) ((fx<= inner-pk 3) 2) (has-loop (if (fx> inner-pk 8) 8 inner-pk)) (t need-in)))
                   (ks-cap (if (and (fx> free-v ks-res) (fx> free-g 0))
                             (let ((c (fx- free-v ks-res))) (if (fx> c 10) 10 c)) 0))
-                  (kp (if (fx= ks-cap ks-cap0)
-                        (cons kpre0 (cons b0-cp (cdr (cdr kp0))))
-                        (let ((kps (opt/step-promote-kstate k excl (car sp) (cdr sp) ks-cap)))
-                          (cons (car kps) (cons (ec/copy-prop-xvar-stmts (car (cdr kps))) (cdr (cdr kps)))))))
-                  (kpre (car kp)) (body1 (car (cdr kp))) (flushes (cdr (cdr kp)))
+                  (kpre-p (if (fx= ks-cap ks-cap0)
+                            (cons kpre0 (cons b0-cp (cdr (cdr kp0))))
+                            (let ((kps (opt/step-promote-kstate k excl (car sp) (cdr sp) ks-cap)))
+                              (cons (car kps) (cons (ec/copy-prop-xvar-stmts (car (cdr kps))) (cdr (cdr kps)))))))
+                  (kpre (car kpre-p)) (body1 (car (cdr kpre-p))) (flushes (cdr (cdr kpre-p)))
                   (h-nn (ex/stmts-collect-nn kpre h-nn0))
-                  (kr (if (null kpre) (cons b1 (cons lp1 henv1)) (ex/emit-stmts b1 ctx lp1 henv1 kpre)))
-                  (b2 (car kr)) (lp2 (car (cdr kr))) (henv2 (cdr (cdr kr)))
+                  (b2-p (if (null kpre) (cons b1 (cons lp1 henv1)) (ex/emit-stmts b1 ctx lp1 henv1 kpre)))
+                  (b2 (car b2-p)) (lp2 (car (cdr b2-p))) (henv2 (cdr (cdr b2-p)))
                   (body-pg (ra/stmts-peak-gregs-no-xmasks body1 (ra/find-xmm-mask-vars body1)))
                   (spare-k (if (and (fx= n-fr 1) (null (sc/program-delays p)))
                              (fx- (ra/lp-free-gregs lp2) body-pg) 0))
-                  (hk (if (fx> spare-k 0)
-                        (let* ((kmap (ops/build-reg-info (ir/kernel-regions k) (map)))
-                               (cse-p (ops/collect-for-cse body1 kmap h-ib (map) (map) spare-k)))
-                          (ops/emit-hoist-kconsts b2 lp2 4 (car cse-p) (map)))
-                        (cons b2 (cons lp2 (map)))))
-                  (b3 (car hk)) (lp3 (car (cdr hk))) (kregs2 (cdr (cdr hk))))
+                  (b3-p (if (fx> spare-k 0)
+                          (let* ((kmap (ops/build-reg-info (ir/kernel-regions k) (map)))
+                                 (cse-p (ops/collect-for-cse body1 kmap h-ib (map) (map) spare-k)))
+                            (ops/emit-hoist-kconsts b2 lp2 4 (car cse-p) (map)))
+                          (cons b2 (cons lp2 (map)))))
+                  (b3 (car b3-p)) (lp3 (car (cdr b3-p))) (kregs2 (cdr (cdr b3-p))))
              (emit-seg-hoist b3 p (cdr sts) (fx+ si 1) n-fr rem1 eval-base loc-base out-base out-map dmap lp3 stride pin-p
                              base-nn (cons (make-SegPlan si body1 henv2 flushes h-nn h-tw h-ib kregs2 ymm-p av4) plans))))
           (_ (emit-seg-hoist b p (cdr sts) (fx+ si 1) n-fr rem-b eval-base loc-base out-base out-map dmap lp stride pin-p base-nn plans))))))
@@ -277,7 +277,7 @@
                               (cons (cons coff (cons mask sl0)) sls))
           (if (fx<= cap 0)
             (promote-delay-regs b cap-map soff (cdr ds) (fx+ di 1) 0 lp dm cm sls)
-            (let* ((ap (ra/lp-alloc lp (ir/TI32))) (sl (car ap)) (lp1 (cdr ap)))
+            (let* ((sl-p (ra/lp-alloc lp (ir/TI32))) (sl (car sl-p)) (lp1 (cdr sl-p)))
               (if (ra/locslot-is-reg sl)
                 (let* ((rg (ra/locslot-idx sl))
                        (b1 (enc/x-alu-ri (enc/x-mov-rm b 0 rg (enc/RBX) coff) 4 0 rg mask)))
@@ -289,7 +289,7 @@
   ;; Flush promoted delay cursor GPRs back to `_adsp_sched` after the inner frame loop completes.
   (def- flush-delay-regs ((b enc/X64Buf) (sls (list (pair i64 (pair i64 ex/LocSlot))))) -> enc/X64Buf
     (if (null sls) b
-      (let* ((it (car sls)) (coff (car it)) (sl (cdr (cdr it))))
+      (let* ((coff-p (car sls)) (coff (car coff-p)) (sl (cdr (cdr coff-p))))
         (flush-delay-regs (enc/x-mov-mr b 0 (enc/RBX) coff (ra/locslot-idx sl)) (cdr sls)))))
 
   ;; Record precomputed statically `safe32` input port map `pm` into `nn` via unordered `map-fold` (O(|pm|), zero sort).
@@ -338,11 +338,9 @@
 
   ;; True when wire `w` is statically proven non-NaN (safe to skip output `FCanon`).
   (def- wire-non-nan-p ((p sc/Program) (w sc/Wire)) -> bool
-    (match w
-      ((sc/WireOut si pt)
-       (and (null (sc/step-xf-bank p si))
-            (or (map-get (ex/step-outs-non-nan (nth si (ir/kernel-steps (sc/program-kernel p)))) pt) nil)))
-      (_ nil)))
+    (when-match (sc/WireOut si pt) w
+      (and (null (sc/step-xf-bank p si))
+           (or (map-get (ex/step-outs-non-nan (nth si (ir/kernel-steps (sc/program-kernel p)))) pt) nil))))
 
   ;; Write canonicalized f32 frame outputs (`out-wires`) to `_adsp_io_out + (c * max_frames + r15) * 4`. Skips `vcmpeqss + vmovaps [rip+qnan] + vblendvps` when the output expression is statically proven non-NaN.
   (def- emit-out-writes ((b enc/X64Buf) (p sc/Program) (ows (list sc/Wire)) (c i64) (ctx ex/StepCtx)) -> enc/X64Buf
@@ -412,16 +410,17 @@
 
   ;; True when any `SKBlock` step in `sts`/`sws` reads a `WireOut` (requires per-frame push).
   (def- any-blk-wire-out-p ((sts (list ir/Step)) (sws (list (list sc/Wire)))) -> bool
-    (if (null sts) nil
-      (let ((bad (match (ir/step-kind (car sts))
-                   ((ir/SKBlock _) (not (es/ro-wires-in-p (car sws))))
-                   (_ nil))))
+    (if (null sts)
+      nil
+      (let ((bad
+              (when-match (ir/SKBlock _) (ir/step-kind (car sts))
+                (not (es/ro-wires-in-p (car sws))))))
         (or bad (any-blk-wire-out-p (cdr sts) (cdr sws))))))
 
   ;; Bulk YMM (8-wide + scalar tail) copy for one `SKBlock` `WireIn` channel: `_adsp_io_in[ch]` (or host `in[ch]` when `direct-in`) `[sstart..sstart+slen)` -> `slab[rn][c0..c0+slen)` (`r8d=c0`, `r9d=slen`, `r10d=sstart`).
   (def- emit-bulk-blk-chans ((b enc/X64Buf) (p sc/Program) (rns (list str)) (ws (list sc/Wire)) (direct-in bool)) -> enc/X64Buf
     (if (null rns) b
-      (let* ((ch (match (car ws) ((sc/WireIn c) c) (_ 0)))
+      (let* ((ch (if-match (sc/WireIn c) (car ws) c 0))
              (maxf (ir/kernel-max-frames (sc/program-kernel p)))
              (src-base (fx+ (es/slab-off "emit_x64" p (sc/program-io-in p)) (fx* (fx* ch maxf) 4)))
              (dst-base (es/slab-off "emit_x64" p (car rns)))
@@ -430,10 +429,9 @@
                     b))
              (b0b (enc/x-mov-rr (enc/x-alu-rr b0a 6 0 (enc/RCX) (enc/RCX)) 0 (enc/RDX) (enc/R8)))
              (b0 (if direct-in b0b (enc/x-mov-rr b0b 0 (enc/RAX) (enc/R10))))
-             (lv-p (enc/buf-new-lbl b0)) (l-v (car lv-p)) (b1 (cdr lv-p))
-             (l8-p (enc/buf-new-lbl b1)) (l-8 (car l8-p)) (b1a (cdr l8-p))
-             (ls-p (enc/buf-new-lbl b1a)) (l-s (car ls-p)) (b2 (cdr ls-p))
-             (ld-p (enc/buf-new-lbl b2)) (l-d (car ld-p)) (b3 (cdr ld-p))
+             (l-v-p (enc/buf-new-lbl b0)) (l-v (car l-v-p)) (l-8-p (enc/buf-new-lbl (cdr l-v-p))) (l-8 (car l-8-p))
+             (l-s-p (enc/buf-new-lbl (cdr l-8-p))) (l-s (car l-s-p)) (l-d-p (enc/buf-new-lbl (cdr l-s-p)))
+             (l-d (car l-d-p)) (b3 (cdr l-d-p))
              ;; 16-wide (2x YMM) loop: pre-check `slen >= 16`, bottom-tested `jbe l_v` (`r11d = slen - 16`).
              (b3a (enc/x-jcc (enc/x-alu-ri b3 7 0 (enc/R9) 16) (enc/CC-B) l-8))
              (b3b (enc/x-alu-ri (enc/x-mov-rr b3a 0 (enc/R11) (enc/R9)) 5 0 (enc/R11) 16))
@@ -522,13 +520,13 @@
       (let* ((st (car sts))
              (nd (len (sc/program-delays p)))
              (soff (es/slab-off "emit_x64" p (sc/program-sched p)))
-             (is-blk (match (ir/step-kind st) ((ir/SKBlock _) t) (_ nil)))
+             (is-blk (when-match (ir/SKBlock _) (ir/step-kind st) t))
              (per (match (ir/step-kind st) ((ir/SKBlock n) n) ((ir/SKControl n) n) (_ 0))))
         (if (fx<= per 0)
           (emit-phase2-per b p (cdr sts) (fx+ si 1) bi ci nb eval-base loc-base out-base out-map dmap lp stride pin-p)
           (let* ((slot (if is-blk (fx+ 1 (fx+ nd bi)) (fx+ 1 (fx+ nd (fx+ nb ci)))))
                  (coff (fx+ soff (fx* slot 4)))
-                 (lsk-p (enc/buf-new-lbl b)) (l-sk (car lsk-p)) (b1 (cdr lsk-p))
+                 (l-sk-p (enc/buf-new-lbl b)) (l-sk (car l-sk-p)) (b1 (cdr l-sk-p))
                  (b2 (enc/x-jcc (enc/x-alu-ri (enc/x-mov-rm b1 0 (enc/RAX) (enc/RBX) coff) 7 0 (enc/RAX) per) (enc/CC-B) l-sk))
                  (rns (es/block-buffer-regions (sc/program-block-bufs p) si))
                  (ctx (ex/stepctx-with-stride
@@ -551,11 +549,10 @@
                                (out-map (map i64 i64)) (dmap (map str i64)) (lp ex/LocPool) (pin-p bool))
       -> (pair enc/X64Buf ex/LocPool)
     (let* ((esoff (es/slab-off "emit_x64" p (sc/program-event-stage p)))
-           (lt-p (enc/buf-new-lbl b)) (l-top (car lt-p)) (b1 (cdr lt-p))
-           (ld-p (enc/buf-new-lbl b1)) (l-dn (car ld-p)) (b2 (cdr ld-p))
-           (ln-p (enc/buf-new-lbl b2)) (l-nxt (car ln-p)) (b3 (cdr ln-p))
-           (lp2-p (enc/buf-new-lbl b3)) (l-pg (car lp2-p)) (b4 (cdr lp2-p))
-           (lbk-p (enc/buf-new-lbl b4)) (l-bk (car lbk-p)) (b5 (cdr lbk-p))
+           (l-top-p (enc/buf-new-lbl b)) (l-top (car l-top-p)) (l-dn-p (enc/buf-new-lbl (cdr l-top-p)))
+           (l-dn (car l-dn-p)) (l-nxt-p (enc/buf-new-lbl (cdr l-dn-p))) (l-nxt (car l-nxt-p))
+           (l-pg-p (enc/buf-new-lbl (cdr l-nxt-p))) (l-pg (car l-pg-p)) (l-bk-p (enc/buf-new-lbl (cdr l-pg-p)))
+           (l-bk (car l-bk-p)) (b5 (cdr l-bk-p))
            ;; Loop top: `r8d = ev_idx`, `r9d = staged`; if `ev_idx >= staged` done!
            (b6 (enc/x-mov-rm (enc/buf-def-lbl b5 l-top) 0 (enc/R8) (enc/RSP) (fx+ tmp-off 36)))
            (b7 (enc/x-mov-rm b6 0 (enc/R9) (enc/RSP) (fx+ tmp-off 32)))
@@ -584,12 +581,12 @@
            (b23 (enc/x-jcc (enc/x-alu-ri (enc/buf-def-lbl b22 l-pg) 7 0 (enc/R11) 2) (enc/CC-NE) l-bk))
            (b24 (enc/x-mov-ri32 b23 0 (enc/R9) 1))
            (b25 (enc/x-mov-rm b24 0 (enc/R11) (enc/RSP) (fx+ tmp-off 56)))
-           (lg-p (enc/buf-new-lbl b25)) (l-gl (car lg-p)) (b26 (cdr lg-p))
+           (l-gl-p (enc/buf-new-lbl b25)) (l-gl (car l-gl-p)) (b26 (cdr l-gl-p))
            (b27 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b26 l-gl) 7 0 (enc/R9) (enc/R11)) (enc/CC-AE) l-nxt))
            (b28 (enc/x-alu-rr (enc/x-mov-rm b27 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 36)) 0 0 (enc/RAX) (enc/R9)))
            (b29 (enc/x-lea-rm (enc/x-alu-rr (enc/x-shift-ri b28 4 1 (enc/RAX) 5) 0 1 (enc/RAX) (enc/RBX)) (enc/RAX) (enc/RAX) esoff))
            (b30 (enc/x-vmov-rm (enc/x-mov-rm b29 0 (enc/RSI) (enc/RAX) 4) 8 0 (enc/RAX) 16))
-           (lgs-p (enc/buf-new-lbl b30)) (l-gsk (car lgs-p)) (b31 (cdr lgs-p))
+           (l-gsk-p (enc/buf-new-lbl b30)) (l-gsk (car l-gsk-p)) (b31 (cdr l-gsk-p))
            (b32 (enc/buf-def-lbl (rt/emit-apply-param-inline b31 p (enc/RBX) (enc/RSI) 0 l-gsk) l-gsk))
            (b33 (enc/x-jmp (enc/x-alu-ri b32 0 0 (enc/R9) 1) l-gl))
            ;; `kd == 3` (EV_BANK): `eax = tg (bid)`, `ecx = ev_idx`, `edx = usz - 1`
@@ -615,9 +612,8 @@
                    (enc/x-mov-rm (enc/x-lea-rm b (enc/RSI) (enc/RBX) io-off) 1 (enc/RDI) (enc/R13) (fx* c 8))
                    (enc/x-lea-rm (enc/x-mov-rm b 1 (enc/RSI) (enc/R12) (fx* c 8)) (enc/RDI) (enc/RBX) io-off)))
              (b3 (enc/x-alu-rr b2 6 0 (enc/RCX) (enc/RCX)))
-             (lv-p (enc/buf-new-lbl b3)) (l-v (car lv-p)) (b4 (cdr lv-p))
-             (ls-p (enc/buf-new-lbl b4)) (l-s (car ls-p)) (b5 (cdr ls-p))
-             (ld-p (enc/buf-new-lbl b5)) (l-d (car ld-p)) (b6 (cdr ld-p))
+             (l-v-p (enc/buf-new-lbl b3)) (l-v (car l-v-p)) (l-s-p (enc/buf-new-lbl (cdr l-v-p))) (l-s (car l-s-p))
+             (l-d-p (enc/buf-new-lbl (cdr l-s-p))) (l-d (car l-d-p)) (b6 (cdr l-d-p))
              (vw (cond ((fx>= maxf 8) 8) ((fx>= maxf 4) 4) (t 0)))
              (b10 (if (fx= vw 0) b6
                     (let* ((b7 (enc/x-alu-ri (enc/x-mov-rr (enc/buf-def-lbl b6 l-v) 0 (enc/RAX) (enc/RCX)) 0 0 (enc/RAX) vw))
@@ -640,10 +636,9 @@
              (io-off (es/slab-off "emit_x64" p (if is-out (sc/program-io-out p) (sc/program-io-in p))))
              (b1 (enc/x-lea-rm b (enc/R10) (enc/RBX) io-off))
              (b2 (enc/x-alu-rr b1 6 0 (enc/RCX) (enc/RCX)))
-             (lf-p (enc/buf-new-lbl b2)) (lf (car lf-p)) (b3 (cdr lf-p))
-             (lfd-p (enc/buf-new-lbl b3)) (lfd (car lfd-p)) (b4 (cdr lfd-p))
-             (lc-p (enc/buf-new-lbl b4)) (lc (car lc-p)) (b5 (cdr lc-p))
-             (lcd-p (enc/buf-new-lbl b5)) (lcd (car lcd-p)) (b6 (cdr lcd-p))
+             (lf-p (enc/buf-new-lbl b2)) (lf (car lf-p)) (lfd-p (enc/buf-new-lbl (cdr lf-p))) (lfd (car lfd-p))
+             (lc-p (enc/buf-new-lbl (cdr lfd-p))) (lc (car lc-p)) (lcd-p (enc/buf-new-lbl (cdr lc-p))) (lcd (car lcd-p))
+             (b6 (cdr lcd-p))
              (b7 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b6 lf) 7 0 (enc/RCX) (enc/R14)) (enc/CC-AE) lfd))
              (b8 (enc/x-alu-rr b7 6 0 (enc/RDX) (enc/RDX)))
              (b9 (enc/x-jcc (enc/x-alu-ri (enc/buf-def-lbl b8 lc) 7 0 (enc/RDX) nc) (enc/CC-AE) lcd))
@@ -685,7 +680,7 @@
       (let* ((nm (car (car accs))) (ch (cdr (car accs)))
              (maxf (ir/kernel-max-frames (sc/program-kernel p)))
              (base (fx+ (es/slab-off "emit_x64" p (sc/program-io-out p)) (fx* (fx* ch maxf) 4)))
-             (ap (ra/lp-alloc lp (ir/TF32))) (sl (car ap)) (lp1 (cdr ap))
+             (sl-p (ra/lp-alloc lp (ir/TF32))) (sl (car sl-p)) (lp1 (cdr sl-p))
              (b1 (if (ra/locslot-is-reg sl)
                    (enc/x-vmov-rsib b 4 (ra/locslot-idx sl) (enc/RBX) (enc/R15) 4 base)
                    (ex/emit-store-slot (enc/x-vmov-rsib b 4 0 (enc/RBX) (enc/R15) 4 base) ctx sl 0))))
@@ -717,53 +712,36 @@
            (fr-pk (car (ra/stmts-peak-regs fr-b)))
            (hcap0 (fx- vcap (fx+ vg-live (if (fx> fr-pk 5) 5 fr-pk))))
            (hcap (cond ((fx<= hcap0 0) 0) ((fx> hcap0 4) 4) (t hcap0)))
-           (hr (ex/emit-hoist-stmts-cap b ctx0 lp hoist (append vg-h (append fr-b (es/touts-to-stmts (opt/sfi-tail-outs plan) nil))) hcap))
-           (b1 (car hr))
-           (lp1 (car (cdr hr)))
-           (henv (cdr (cdr hr)))
+           (b1-p (ex/emit-hoist-stmts-cap b ctx0 lp hoist
+                                          (append vg-h (append fr-b (es/touts-to-stmts (opt/sfi-tail-outs plan) nil))) hcap))
+           (b1 (car b1-p)) (lp1 (car (cdr b1-p))) (henv (cdr (cdr b1-p)))
            (h-nn (ex/stmts-collect-nn hoist (map)))
            (h-tw (ex/stmts-collect-twos hoist (map)))
            ;; 1. Zero-seed `_adsp_io_out[0..co-1][seg_start..seg_end)` to exact `+0.0f`
            (b2 (enc/x-vfp-rr (enc/x-mov-rm b1 0 (enc/R15) (enc/RSP) (fx+ tmp-off 44)) 0 87 0 0 0))
-           (lz-p (enc/buf-new-lbl b2))
-           (l-z (car lz-p))
-           (b3 (cdr lz-p))
-           (lzd-p (enc/buf-new-lbl b3))
-           (l-zd (car lzd-p))
-           (b4 (cdr lzd-p))
+           (l-z-p (enc/buf-new-lbl b2)) (l-z (car l-z-p)) (l-zd-p (enc/buf-new-lbl (cdr l-z-p))) (l-zd (car l-zd-p))
+           (b4 (cdr l-zd-p))
            (b5 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm (enc/buf-def-lbl b4 l-z) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 52))
                                         7 0 (enc/R15) (enc/RAX)) (enc/CC-AE) l-zd))
            (b6 (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-ri (emit-x64-zero-outs b5 p 0 co) 0 0 (enc/R15) 1) l-z) l-zd))
            ;; 2. Outer group loop `vg = 0 .. n - 1`
-           (ap-vg (ra/lp-alloc lp1 (ir/TI32)))
-           (sl-vg (car ap-vg))
-           (lp2 (cdr ap-vg))
+           (sl-vg-p (ra/lp-alloc lp1 (ir/TI32))) (sl-vg (car sl-vg-p)) (lp2 (cdr sl-vg-p))
            (b7 (if (ra/locslot-is-reg sl-vg)
                  (enc/x-alu-rr b6 6 0 (ra/locslot-idx sl-vg) (ra/locslot-idx sl-vg))
                  (ex/emit-store-slot (enc/x-alu-rr b6 6 0 (enc/RAX) (enc/RAX)) ctx0 sl-vg (enc/RAX))))
-           (lvg-p (enc/buf-new-lbl b7))
-           (l-vg (car lvg-p))
-           (b8 (cdr lvg-p))
-           (lvgd-p (enc/buf-new-lbl b8))
-           (l-vgd (car lvgd-p))
-           (b9 (cdr lvgd-p))
+           (l-vg-p (enc/buf-new-lbl b7)) (l-vg (car l-vg-p)) (l-vgd-p (enc/buf-new-lbl (cdr l-vg-p)))
+           (l-vgd (car l-vgd-p)) (b9 (cdr l-vgd-p))
            (b10 (ex/emit-loop-cmp (enc/buf-def-lbl b9 l-vg) ctx0 sl-vg n l-vgd))
            (ctx-vh (ex/stepctx-with-twos (ex/stepctx-with-nn ctx0 h-nn) h-tw))
-           (vh (ex/emit-hoist-stmts-env b10 ctx-vh lp2 (map-put henv vn sl-vg) vg-h (append fr-b vg-fl) vcap))
-           (b11 (car vh))
-           (lp3 (car (cdr vh)))
-           (venv (cdr (cdr vh)))
+           (b11-p (ex/emit-hoist-stmts-env b10 ctx-vh lp2 (map-put henv vn sl-vg) vg-h (append fr-b vg-fl) vcap))
+           (b11 (car b11-p)) (lp3 (car (cdr b11-p))) (venv (cdr (cdr b11-p)))
            (f-nn (ex/stmts-collect-nn vg-h h-nn))
            (f-tw (ex/stmts-collect-twos vg-h h-tw))
            (ctx-f (ex/stepctx-with-accum (ex/stepctx-with-twos (ex/stepctx-with-nn ctx0 f-nn) f-tw) t))
            ;; Inner frame loop `r15d = seg_start .. seg_end - 1`
            (b13 (enc/x-mov-rm b11 0 (enc/R15) (enc/RSP) (fx+ tmp-off 44)))
-           (lfr-p (enc/buf-new-lbl b13))
-           (l-fr (car lfr-p))
-           (b14 (cdr lfr-p))
-           (lfd-p (enc/buf-new-lbl b14))
-           (l-fd (car lfd-p))
-           (b15 (cdr lfd-p))
+           (l-fr-p (enc/buf-new-lbl b13)) (l-fr (car l-fr-p)) (l-fd-p (enc/buf-new-lbl (cdr l-fr-p)))
+           (l-fd (car l-fd-p)) (b15 (cdr l-fd-p))
            (b16 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm (enc/buf-def-lbl b15 l-fr) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 52))
                                          7 0 (enc/R15) (enc/RAX)) (enc/CC-AE) l-fd))
            (rf (ex/emit-step-body b16 ctx-f lp3 venv fr-b))
@@ -777,12 +755,8 @@
                       stride))
            (lp-fin (ex/lp-reset-to lp1 (cdr rfl)))
            (b20 (enc/x-mov-rm b19 0 (enc/R15) (enc/RSP) (fx+ tmp-off 44)))
-           (lt-p (enc/buf-new-lbl b20))
-           (l-t (car lt-p))
-           (b21 (cdr lt-p))
-           (ltd-p (enc/buf-new-lbl b21))
-           (l-td (car ltd-p))
-           (b22 (cdr ltd-p))
+           (l-t-p (enc/buf-new-lbl b20)) (l-t (car l-t-p)) (l-td-p (enc/buf-new-lbl (cdr l-t-p))) (l-td (car l-td-p))
+           (b22 (cdr l-td-p))
            (b23 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm (enc/buf-def-lbl b22 l-t) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 52))
                                          7 0 (enc/R15) (enc/RAX)) (enc/CC-AE) l-td))
            (la (emit-x64-load-accs b23 p (opt/sfi-accs plan) ctx-fin lp-fin henv))
@@ -801,7 +775,7 @@
   (def- wires-read-step-p ((ws (list sc/Wire)) (fsi i64)) -> bool
     (cond
       ((null ws) nil)
-      ((match (car ws) ((sc/WireOut si _) (fx= si fsi)) (_ nil)) t)
+      ((when-match (sc/WireOut si _) (car ws) (fx= si fsi)) t)
       (t (wires-read-step-p (cdr ws) fsi))))
 
   ;; True when any wire list in `sws` references `(sc/WireOut fsi _)`.
@@ -812,9 +786,8 @@
   (def- direct-outs-for-p ((ows (list sc/Wire)) (fsi i64) (ch i64) (co i64)) -> bool
     (cond
       ((null ows) (fx= ch co))
-      (t (match (car ows)
-           ((sc/WireOut si pt) (and (fx= si fsi) (fx= pt ch) (direct-outs-for-p (cdr ows) fsi (fx+ ch 1) co)))
-           (_ nil)))))
+      (t (when-match (sc/WireOut si pt) (car ows)
+           (and (fx= si fsi) (fx= pt ch) (direct-outs-for-p (cdr ows) fsi (fx+ ch 1) co))))))
 
   ;; Return the final `SKFrame` step index eligible to write `SOut` directly to `_adsp_io_out`, or `-1`.
   (def- direct-io-step-idx ((p sc/Program) (sts (list ir/Step))) -> i64
@@ -836,21 +809,20 @@
     (let* ((n-fr (es/count-frame-steps sts 0))
            (dir-io-si (direct-io-step-idx p sts))
            (base-nn (ec/prog-base-nn p))
-           (hr (emit-seg-hoist b p sts 0 n-fr 2048 eval-base loc-base out-base out-map dmap lp stride pin-p base-nn nil))
-           (b30a (car hr)) (lp-ha (car (cdr hr))) (plans (cdr (cdr hr)))
+           (b30a-p (emit-seg-hoist b p sts 0 n-fr 2048 eval-base loc-base out-base out-map dmap lp stride pin-p base-nn nil))
+           (b30a (car b30a-p)) (lp-ha (car (cdr b30a-p))) (plans (cdr (cdr b30a-p)))
            (spare-g (fx- (ra/lp-free-gregs lp-ha) (plans-peak-gregs plans 0)))
            (cap-map (if (null (sc/program-delays p)) (map)
                       (ec/build-reg-cap-map (ir/kernel-regions (sc/program-kernel p)) (map))))
            (d-soff (if (null (sc/program-delays p)) 0 (es/slab-off "emit_x64" p (sc/program-sched p))))
-           (dpr (if (and (fx> spare-g 0) (ec/promo-delays-ok-p p sts 0))
-                  (promote-delay-regs b30a cap-map d-soff (sc/program-delays p) 0 spare-g lp-ha (map) (map) nil)
-                  (cons b30a (cons lp-ha (cons (map) nil)))))
-           (b30 (car dpr)) (lp-h (car (cdr dpr)))
-           (dregs (car (cdr (cdr dpr)))) (dsls (cdr (cdr (cdr dpr))))
+           (b30-p (if (and (fx> spare-g 0) (ec/promo-delays-ok-p p sts 0))
+                    (promote-delay-regs b30a cap-map d-soff (sc/program-delays p) 0 spare-g lp-ha (map) (map) nil)
+                    (cons b30a (cons lp-ha (cons (map) nil)))))
+           (b30 (car b30-p)) (lp-h (car (cdr b30-p))) (dregs (car (cdr (cdr b30-p)))) (dsls (cdr (cdr (cdr b30-p))))
            (safe-outs (ec/precompute-step-safe-outs p))
            (b31 (enc/x-mov-rm b30 0 (enc/R15) (enc/RSP) (fx+ tmp-off 44)))
-           (lfr-p (enc/buf-new-lbl b31)) (l-fr (car lfr-p)) (b32 (cdr lfr-p))
-           (lfd-p (enc/buf-new-lbl b32)) (l-fdn (car lfd-p)) (b33 (cdr lfd-p))
+           (l-fr-p (enc/buf-new-lbl b31)) (l-fr (car l-fr-p)) (l-fdn-p (enc/buf-new-lbl (cdr l-fr-p)))
+           (l-fdn (car l-fdn-p)) (b33 (cdr l-fdn-p))
            (b34 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm (enc/buf-def-lbl b33 l-fr) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 52))
                                          7 0 (enc/R15) (enc/RAX)) (enc/CC-AE) l-fdn))
            (rf (emit-frame-steps b34 p sts (sc/program-step-wires p) plans 0
@@ -872,13 +844,13 @@
                            (dmap (map str i64)) (ctx-io ex/StepCtx) (lp ex/LocPool) (stride i64)
                            (l-slab i64) (l-arg i64) (l-ret i64)) -> (pair enc/X64Buf ex/LocPool)
     (let* ((sfi-hit (es/match-single-frame-sfi p t -1))
-           (cas-hit (if (null sfi-hit) (vec/x64-try-cascade p) nil))
-           (ro-hit (if (and (null sfi-hit) (null cas-hit)) (vec/try-bulk-readout p) nil))
+           (cas-hit (and (null sfi-hit) (vec/x64-try-cascade p)))
+           (ro-hit (and (null sfi-hit) (null cas-hit) (vec/try-bulk-readout p)))
            (direct-blk-io (and (not interleaved) (not (null ro-hit))))
            (b1 (rt/emit-check-slab b p (enc/RBX) l-slab))
            (b2 (enc/x-jcc (enc/x-alu-ri b1 7 0 (enc/R14) maxf) (enc/CC-A) l-arg))
            ;; `frames == 0` -> return `0`
-           (lnz-p (enc/buf-new-lbl b2)) (l-nz (car lnz-p)) (b3 (cdr lnz-p))
+           (l-nz-p (enc/buf-new-lbl b2)) (l-nz (car l-nz-p)) (b3 (cdr l-nz-p))
            (b4 (enc/x-jcc (enc/x-test-rr b3 0 (enc/R14) (enc/R14)) (enc/CC-NE) l-nz))
            (b5 (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-rr b4 6 0 (enc/RAX) (enc/RAX)) l-ret) l-nz))
            ;; Validate `in`/`out` pointers
@@ -915,8 +887,8 @@
            (b12 (enc/x-mov-mr (enc/x-mov-mr (enc/x-alu-rr b11a 6 0 (enc/RAX) (enc/RAX))
                                            0 (enc/RSP) (fx+ tmp-off 36) (enc/RAX))
                               0 (enc/RSP) (fx+ tmp-off 44) (enc/RAX)))
-           (lsg-p (enc/buf-new-lbl b12)) (l-seg (car lsg-p)) (b13 (cdr lsg-p))
-           (lsd-p (enc/buf-new-lbl b13)) (l-sdn (car lsd-p)) (b14 (cdr lsd-p))
+           (l-seg-p (enc/buf-new-lbl b12)) (l-seg (car l-seg-p)) (l-sdn-p (enc/buf-new-lbl (cdr l-seg-p)))
+           (l-sdn (car l-sdn-p)) (b14 (cdr l-sdn-p))
            ;; Outer segmented loop: `seg_start < frames`
            (b15 (enc/x-mov-rm (enc/buf-def-lbl b14 l-seg) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 44)))
            (b16 (enc/x-jcc (enc/x-alu-rr b15 7 0 (enc/RAX) (enc/R14)) (enc/CC-AE) l-sdn))
@@ -925,7 +897,7 @@
            ;; 2. Compute `eax = seg_len = frames - seg_start`, clamp vs next event, periodic, crossfade
            (b17 (enc/x-mov-rm (car rev) 0 (enc/RCX) (enc/RSP) (fx+ tmp-off 44)))
            (b18 (enc/x-alu-rr (enc/x-mov-rr b17 0 (enc/RAX) (enc/R14)) 5 0 (enc/RAX) (enc/RCX)))
-           (lne-p (enc/buf-new-lbl b18)) (l-ne (car lne-p)) (b19 (cdr lne-p))
+           (l-ne-p (enc/buf-new-lbl b18)) (l-ne (car l-ne-p)) (b19 (cdr l-ne-p))
            (b20 (enc/x-mov-rm b19 0 (enc/RDX) (enc/RSP) (fx+ tmp-off 36)))
            (b21 (enc/x-jcc (enc/x-alu-rr (enc/x-mov-rm b20 0 (enc/R8) (enc/RSP) (fx+ tmp-off 32)) 7 0 (enc/RDX) (enc/R8))
                            (enc/CC-AE) l-ne))
@@ -950,8 +922,8 @@
                 (if-some (xb (sc/step-xf-bank p 0))
                   (let* ((boff (fx+ (es/slab-off "emit_x64" p (sc/program-sched p))
                                     (fx* (fx+ (rt/bank-sched-base p) (fx* 4 (sc/bankspec-id xb))) 4)))
-                         (lg-p (enc/buf-new-lbl b29)) (l-gn (car lg-p)) (bc0 (cdr lg-p))
-                         (ld-p (enc/buf-new-lbl bc0)) (l-dn (car ld-p)) (bc1 (cdr ld-p))
+                         (l-gn-p (enc/buf-new-lbl b29)) (l-gn (car l-gn-p)) (l-dn-p (enc/buf-new-lbl (cdr l-gn-p)))
+                         (l-dn (car l-dn-p)) (bc1 (cdr l-dn-p))
                          (bc2 (enc/x-jcc (enc/x-test-rr (enc/x-mov-rm bc1 0 (enc/RAX) (enc/RBX) (fx+ boff 4))
                                                         0 (enc/RAX) (enc/RAX)) (enc/CC-NE) l-gn))
                          (rc (vec/emit-x64-cas-seg bc2 p cas-hit eval-base loc-base out-base tmp-off
@@ -1000,8 +972,8 @@
            (sts (ir/kernel-steps k))
            (esoff (es/slab-off "emit_x64" p (sc/program-event-stage p)))
            (dmap (es/build-delay-map (sc/program-delays p) 0 (map)))
-           (osp (es/build-out-slots p sts 0 0 (map) (map)))
-           (out-map (car osp)) (xf-map (car (cdr osp))) (n-outs (cdr (cdr osp)))
+           (out-map-p (es/build-out-slots p sts 0 0 (map) (map))) (out-map (car out-map-p))
+           (xf-map (car (cdr out-map-p))) (n-outs (cdr (cdr out-map-p)))
            ;; SysV protected [0..47], tmp-off=48, out-base=144; Win64 protected [0..223] (7 GPRs + MXCSR@56 + xmm6..15), tmp-off=224, out-base=320.
            (tmp-off (if w64 224 48))
            (out-base (if w64 320 144))
@@ -1014,9 +986,9 @@
                      (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map nil dmap) stride))
            (lp0 (ex/lp-new))
            (db0 (enc/buf-new))
-           (dls-p (enc/buf-new-lbl db0)) (dl-slab (car dls-p)) (db1 (cdr dls-p))
-           (dla-p (enc/buf-new-lbl db1)) (dl-arg (car dla-p)) (db2 (cdr dla-p))
-           (dlr-p (enc/buf-new-lbl db2)) (dl-ret (car dlr-p)) (db3 (cdr dlr-p))
+           (dl-slab-p (enc/buf-new-lbl db0)) (dl-slab (car dl-slab-p)) (dl-arg-p (enc/buf-new-lbl (cdr dl-slab-p)))
+           (dl-arg (car dl-arg-p)) (dl-ret-p (enc/buf-new-lbl (cdr dl-arg-p))) (dl-ret (car dl-ret-p))
+           (db3 (cdr dl-ret-p))
            (dry (emit-process-core db3 p interleaved ci co maxf sts esoff
                                    tmp-off out-base eval-base loc-base out-map xf-map dmap ctx-io lp0 stride
                                    dl-slab dl-arg dl-ret))
@@ -1035,9 +1007,9 @@
                                                               1 (enc/R12) r1)
                                                 1 (enc/R13) r2)
                                   0 (enc/R14) r3))
-               (ls-p (enc/buf-new-lbl bp1)) (l-slab (car ls-p)) (bp2 (cdr ls-p))
-               (la-p (enc/buf-new-lbl bp2)) (l-arg (car la-p)) (bp3 (cdr la-p))
-               (lr-p (enc/buf-new-lbl bp3)) (l-ret (car lr-p)) (bp4 (cdr lr-p))
+               (l-slab-p (enc/buf-new-lbl bp1)) (l-slab (car l-slab-p)) (l-arg-p (enc/buf-new-lbl (cdr l-slab-p)))
+               (l-arg (car l-arg-p)) (l-ret-p (enc/buf-new-lbl (cdr l-arg-p))) (l-ret (car l-ret-p))
+               (bp4 (cdr l-ret-p))
                (cr (emit-process-core bp4 p interleaved ci co maxf sts esoff
                                       tmp-off out-base eval-base loc-base out-map xf-map dmap ctx-io lp0 stride
                                       l-slab l-arg l-ret))
@@ -1063,9 +1035,7 @@
       (cons (strbuf-to-str (ih/append-chunks! (strbuf-new off) (reverse tchunks))) (cons (reverse syms) (reverse rels)))
       (let* ((fn-p (car fns))
              (sym-nm (cat nm (car fn-p)))
-             (fin (enc/buf-finish (cdr fn-p) off))
-             (code (car fin))
-             (frels (cdr fin))
+             (code-p (enc/buf-finish (cdr fn-p) off)) (code (car code-p)) (frels (cdr code-p))
              (clen (len code))
              (pad (fxand (fx- 16 (fxand (fx+ off clen) 15)) 15))
              (sym (oe/make-objsym sym-nm (oe/SEC-TEXT) off clen t))
@@ -1120,8 +1090,8 @@
                                          (cons "_ring_push_n" (rt/emit-ring-push-n-abi p abi))
                                          (cons "_process" (car pf-p))
                                          (cons "_process_interleaved" (car pf-i)))))
-                      (lnk (link-fns nm fns 0 nil nil nil))
-                      (text (car lnk)) (tsym (car (cdr lnk))) (rels (cdr (cdr lnk)))
+                      (text-p (link-fns nm fns 0 nil nil nil)) (text (car text-p)) (tsym (car (cdr text-p)))
+                      (rels (cdr (cdr text-p)))
                       (all-syms (append (enc/ro-syms rp) tsym)))
                  (res/Ok (cons (make-X64Parts text (enc/ro-bytes rp) (enc/ro-align rp) all-syms rels)
                                (cons (cdr pf-p) (cdr pf-i)))))))))))))
@@ -1188,7 +1158,7 @@
   ;; Emit baseline-SSE2 MXCSR-wrapped call to `sym` (saves/canonicalizes `0x1F80`/unconditionally restores MXCSR).
   (def- emit-sse2-mxcsr-call ((b enc/X64Buf) (sym str)) -> enc/X64Buf
     (let* ((b0 (enc/x-alu-ri (enc/x-mov-rr (enc/x-push b (enc/RBP)) 1 (enc/RBP) (enc/RSP)) 5 1 (enc/RSP) 16))
-           (lo-p (enc/buf-new-lbl b0)) (l-ok (car lo-p)) (b1 (cdr lo-p))
+           (l-ok-p (enc/buf-new-lbl b0)) (l-ok (car l-ok-p)) (b1 (cdr l-ok-p))
            (b2 (enc/x-sse-stmxcsr-m b1 (enc/RSP) 0))
            (b3 (enc/x-alu-ri (enc/x-mov-rm b2 0 (enc/RAX) (enc/RSP) 0) 4 0 (enc/RAX) 65472))
            (b4 (enc/x-jcc (enc/x-alu-ri b3 7 0 (enc/RAX) 8064) (enc/CC-E) l-ok))
@@ -1202,8 +1172,8 @@
     (let* ((b0 (enc/x-alu-ri (enc/x-mov-rr (enc/x-push (enc/buf-new) (enc/RBP)) 1 (enc/RBP) (enc/RSP)) 5 1 (enc/RSP) 32))
            (b1 (enc/x-mov-mr (enc/x-mov-mr (enc/x-mov-mr b0 1 (enc/RSP) 0 (enc/RBX)) 1 (enc/RSP) 8 (enc/RCX))
                              1 (enc/RSP) 16 (enc/RDX)))
-           (lf-p (enc/buf-new-lbl b1)) (l-fail (car lf-p)) (b2 (cdr lf-p))
-           (ld-p (enc/buf-new-lbl b2)) (l-done (car ld-p)) (b3 (cdr ld-p))
+           (l-fail-p (enc/buf-new-lbl b1)) (l-fail (car l-fail-p)) (l-done-p (enc/buf-new-lbl (cdr l-fail-p)))
+           (l-done (car l-done-p)) (b3 (cdr l-done-p))
            ;; 1. `cpuid(0).eax >= 7`
            (b4 (enc/x-cpuid (enc/x-alu-rr (enc/x-alu-rr b3 6 0 (enc/RAX) (enc/RAX)) 6 0 (enc/RCX) (enc/RCX))))
            (b5 (enc/x-jcc (enc/x-alu-ri b4 7 0 (enc/RAX) 7) (enc/CC-B) l-fail))
@@ -1227,8 +1197,8 @@
   ;; Emit one cached-dispatcher entry `<nm><sfx>` -> `<nm>_x64<sfx>` (if state==2) else `<nm>_c11<sfx>`.
   (def- emit-disp-entry ((nm str) (sfx str) (is-fp bool) (probe-sym str)) -> enc/X64Buf
     (let* ((b0 (enc/x-mov-r32-rip (enc/buf-new) (enc/RAX) "adsp_x64_isa_state"))
-           (lh-p (enc/buf-new-lbl b0)) (l-have (car lh-p)) (b1 (cdr lh-p))
-           (lf-p (enc/buf-new-lbl b1)) (l-fb (car lf-p)) (b2 (cdr lf-p))
+           (l-have-p (enc/buf-new-lbl b0)) (l-have (car l-have-p)) (l-fb-p (enc/buf-new-lbl (cdr l-have-p)))
+           (l-fb (car l-fb-p)) (b2 (cdr l-fb-p))
            (b3 (enc/x-jcc (enc/x-test-rr b2 0 (enc/RAX) (enc/RAX)) (enc/CC-NE) l-have))
            ;; Align `rsp` 16-byte before calling `probe-sym` (entry `rsp == 8 mod 16`, `sub rsp, 8` -> 16B aligned).
            (b4 (enc/x-alu-ri (enc/x-call-sym (enc/x-alu-ri b3 5 1 (enc/RSP) 8) probe-sym) 0 1 (enc/RSP) 8))
@@ -1254,7 +1224,7 @@
   (def- build-disp-fns ((nm str) (es (list (pair str bool))) (cached bool) (probe-sym str)
                         (acc (list (pair str enc/X64Buf)))) -> (list (pair str enc/X64Buf))
     (if (null es) (reverse acc)
-      (let* ((e (car es)) (sfx (car e)) (fp (cdr e))
+      (let* ((sfx-p (car es)) (sfx (car sfx-p)) (fp (cdr sfx-p))
              (fb (if cached (emit-disp-entry nm sfx fp probe-sym) (emit-wrap-entry nm sfx fp))))
         (build-disp-fns nm (cdr es) cached probe-sym (cons (cons sfx fb) acc)))))
 
@@ -1263,8 +1233,7 @@
     (let* ((nm (ir/kernel-name (sc/program-kernel p)))
            (probe-sym (cat "__" nm "_x64_probe_isa"))
            (rp (enc/ro-add (enc/ro-new) "Lx64_mxcsr_1f80" 16 (enc/ro-pack-u32s (list 8064))))
-           (pfin (enc/buf-finish (emit-probe-fn) 0))
-           (pcode (car pfin)) (prels (cdr pfin))
+           (pcode-p (enc/buf-finish (emit-probe-fn) 0)) (pcode (car pcode-p)) (prels (cdr pcode-p))
            (plen (len pcode))
            (ppad (fxand (fx- 16 (fxand plen 15)) 15))
            (off1 (fx+ plen ppad))

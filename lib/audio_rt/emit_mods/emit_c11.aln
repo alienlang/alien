@@ -202,17 +202,16 @@
       ((ir/XIdx idx) (emit-iexpr idx))
       ((ir/XFBin op ty a b) (emit-fbin op ty (emit-expr p si a) (emit-expr p si b)))
       ((ir/XFUn op ty a)
-       (if (and (equal op (ir/FFlush)) (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))))
-         (match a
-           ((ir/XGuard _ inner rst)
-            (let ((is-z (match rst
-                          ((or (ir/XF32 b) (ir/XSplat _ (ir/XF32 b))) (fx= b 0))
-                          (_ nil))))
+        (if (and (equal op (ir/FFlush)) (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))))
+          (if-match (ir/XGuard _ inner rst) a
+            (let ((is-z
+                    (when-match (or (ir/XF32 b) (ir/XSplat _ (ir/XF32 b))) rst
+                      (fx= b 0))))
               (if is-z
                 (cat (if (equal ty (ir/TF32x4)) "adsp_safe_f32x4(" "adsp_safe32(") (emit-expr p si inner) ")")
-                (emit-fun op ty (emit-expr p si a)))))
-           (_ (emit-fun op ty (emit-expr p si a))))
-         (emit-fun op ty (emit-expr p si a))))
+                (emit-fun op ty (emit-expr p si a))))
+            (emit-fun op ty (emit-expr p si a)))
+          (emit-fun op ty (emit-expr p si a))))
       ((ir/XFma ty a b c)
        (cat (if (ir/ty-vector-p ty) "adsp_fma_f32x4(" "adsp_fma32(")
             (emit-expr p si a) ", " (emit-expr p si b) ", " (emit-expr p si c) ")"))
@@ -383,32 +382,31 @@
   ;; Emit struct fields `<c-ty> <c-var>;` for hoisted `SLet` statements.
   (def- emit-hoist-fields ((hs (list ir/Stmt)) (acc str)) -> str
     (if (null hs) acc
-      (match (car hs)
-        ((ir/SLet nm ty _) (emit-hoist-fields (cdr hs) (cat acc "  " (c-ty ty) " " (c-var nm) ";\n")))
-        (_ (emit-hoist-fields (cdr hs) acc)))))
+      (if-match (ir/SLet nm ty _) (car hs)
+        (emit-hoist-fields (cdr hs) (cat acc "  " (c-ty ty) " " (c-var nm) ";\n"))
+        (emit-hoist-fields (cdr hs) acc))))
 
   ;; Emit `_h-><var> = <var>;` assignments at end of `_adsp_i_hoist_<si>` or step writeback.
   (def- emit-hoist-stores ((hs (list ir/Stmt)) (acc str)) -> str
     (if (null hs) acc
-      (match (car hs)
-        ((ir/SLet nm _ _) (emit-hoist-stores (cdr hs) (cat acc "  _h->" (c-var nm) " = " (c-var nm) ";\n")))
-        (_ (emit-hoist-stores (cdr hs) acc)))))
+      (if-match (ir/SLet nm _ _) (car hs)
+        (emit-hoist-stores (cdr hs) (cat acc "  _h->" (c-var nm) " = " (c-var nm) ";\n"))
+        (emit-hoist-stores (cdr hs) acc))))
 
   ;; Emit `<c-ty> <var> = _h-><var>;` reloads at top of `_adsp_i_step_<si>` or flush helper.
   (def- emit-hoist-loads ((hs (list ir/Stmt)) (acc str)) -> str
     (if (null hs) acc
-      (match (car hs)
-        ((ir/SLet nm ty _)
-         (emit-hoist-loads (cdr hs) (cat acc "  " (c-ty ty) " " (c-var nm) " = _h->" (c-var nm) "; (void)" (c-var nm) ";\n")))
-        (_ (emit-hoist-loads (cdr hs) acc)))))
+      (if-match (ir/SLet nm ty _) (car hs)
+        (emit-hoist-loads (cdr hs) (cat acc "  " (c-ty ty) " " (c-var nm) " = _h->" (c-var nm) "; (void)" (c-var nm) ";\n"))
+        (emit-hoist-loads (cdr hs) acc))))
 
   ;; Emit one static step function `_adsp_i_step_<si><suf>` (plus optional segment-level LICM + KState promo).
   (def- emit-one-step ((p sc/Program) (st ir/Step) (si i64) (suf str)) -> str
     (let* ((is-f (equal (ir/step-kind st) (ir/SKFrame)))
            (ins (if is-f (ir/step-ins st) 0))
            (outs (if is-f (ir/step-outs st) 0))
-           (pl (if (equal suf "") (c11-step-plan p st si) (cons nil (cons nil (cons (ir/step-body st) nil)))))
-           (hs0 (car pl)) (kpre (car (cdr pl))) (bd (car (cdr (cdr pl)))) (kpost (cdr (cdr (cdr pl))))
+           (hs0-p (if (equal suf "") (c11-step-plan p st si) (cons nil (cons nil (cons (ir/step-body st) nil)))))
+           (hs0 (car hs0-p)) (kpre (car (cdr hs0-p))) (bd (car (cdr (cdr hs0-p)))) (kpost (cdr (cdr (cdr hs0-p))))
            (hs (append hs0 kpre))
            (has-h (not (null hs)))
            (has-k (not (null kpost)))
@@ -449,11 +447,11 @@
   ;; Format one constant-table element literal for element type `el`.
   (def- const-elem-lit ((el ir/Elem) (v ev/Val)) -> str
     (match el
-      ((ir/EF32) (cat (str (fe/f32-bits (match v ((ev/VF x) x) (_ 0.0)))) "u"))
-      ((ir/EF64) (cat (str (fe/f64-bits-u (match v ((ev/VF x) x) (_ 0.0)))) "ull"))
-      ((ir/EI32) (c-i32 (match v ((ev/VI i) i) (_ 0))))
-      ((ir/EI64) (c-i64 (match v ((ev/VI i) i) (_ 0))))
-      ((ir/EI16) (str (match v ((ev/VI i) i) (_ 0))))))
+      ((ir/EF32) (cat (str (fe/f32-bits (if-match (ev/VF x) v x 0.0))) "u"))
+      ((ir/EF64) (cat (str (fe/f64-bits-u (if-match (ev/VF x) v x 0.0))) "ull"))
+      ((ir/EI32) (c-i32 (if-match (ev/VI i) v i 0)))
+      ((ir/EI64) (c-i64 (if-match (ev/VI i) v i 0)))
+      ((ir/EI16) (str (if-match (ev/VI i) v i 0)))))
 
   ;; Append a comma-separated literal table without copying its accumulated prefix.
   (def- emit-const-elems! ((sb !strbuf) (el ir/Elem) (vs (list ev/Val))) -> !strbuf
@@ -530,11 +528,18 @@
   ;; Emit one C11 reset store expression at byte offset expression `off-e` for element `el` and value `v`.
   (def- c-reset-store ((ptr str) (off-e str) (el ir/Elem) (v ev/Val)) -> str
     (match el
-      ((ir/EF32) (cat "adsp_wr_f32(" ptr ", " off-e ", " (c-f32 (match v ((ev/VF x) x) (_ 0.0))) ");"))
-      ((ir/EF64) (cat "adsp_wr_f64(" ptr ", " off-e ", " (c-f64 (match v ((ev/VF x) x) (_ 0.0))) ");"))
-      ((ir/EI32) (cat "adsp_wr_i32(" ptr ", " off-e ", " (c-i32 (match v ((ev/VI x) x) (_ 0))) ");"))
-      ((ir/EI64) (cat "adsp_wr_i64(" ptr ", " off-e ", " (c-i64 (match v ((ev/VI x) x) (_ 0))) ");"))
-      ((ir/EI16) (cat "adsp_wr_i16(" ptr ", " off-e ", (int16_t)" (str (match v ((ev/VI x) x) (_ 0))) ");"))))
+      ((ir/EF32) (cat "adsp_wr_f32(" ptr ", " off-e ", " (c-f32 (if-match (ev/VF x) v x 0.0)) ");"))
+      ((ir/EF64) (cat "adsp_wr_f64(" ptr ", " off-e ", " (c-f64 (if-match (ev/VF x) v x 0.0)) ");"))
+      ((ir/EI32) (cat "adsp_wr_i32(" ptr ", " off-e ", " (c-i32 (if-match (ev/VI x) v x 0)) ");"))
+      ((ir/EI64) (cat "adsp_wr_i64(" ptr ", " off-e ", " (c-i64 (if-match (ev/VI x) v x 0)) ");"))
+      ((ir/EI16)
+        (cat "adsp_wr_i16("
+          ptr
+          ", "
+          off-e
+          ", (int16_t)"
+          (str (if-match (ev/VI x) v x 0))
+          ");"))))
 
   ;; Emit compact run-length-encoded writes for one ResetInit entry into pointer variable `ptr`.
   (def- emit-reset-writes! ((sb !strbuf) (ptr str) (base i64) (el ir/Elem) (vs (list ev/Val)) (i i64)) -> !strbuf
@@ -542,9 +547,7 @@
       sb
       (let* ((v0 (car vs))
              (bits (ec/reset-val-bits el v0))
-             (rr (ec/count-reset-run el bits (cdr vs) 1))
-             (cnt (car rr))
-             (rest (cdr rr))
+             (cnt-p (ec/count-reset-run el bits (cdr vs) 1)) (cnt (car cnt-p)) (rest (cdr cnt-p))
              (eb (ir/elem-bytes el))
              (off (fx+ base (fx* i eb)))
              (chunk
@@ -1170,8 +1173,6 @@
         (cat acc "      adsp_wr_f32(slab, " (str (es/slab-off-or0 p (car rns))) "u + (size_t)(_bc_" (str bi)
              " + f_off) * 4u, " (emit-wire-val (car ws)) ");\n"))))
 
-
-
   ;; Emit segment-length clamping for every active crossfading bank (`fade_len - prog`).
   (def- emit-seg-min-xf ((p sc/Program) (bs (list sc/BankSpec)) (sbase i64) (acc str)) -> str
     (if (null bs) acc
@@ -1324,35 +1325,37 @@
   ;; Emit `adsp_f32x4 _p_<v> = adsp_splat_f32x4(0.0f);` pack accumulators for `SLet` list `ss`.
   (def- c11-wf-decl-packs ((ss (list ir/Stmt)) (acc str)) -> str
     (if (null ss) acc
-      (match (car ss)
-        ((ir/SLet nm _ _) (c11-wf-decl-packs (cdr ss) (cat acc "        adsp_f32x4 _p_" (c-var nm) " = adsp_splat_f32x4(0.0f);\n")))
-        (_ (c11-wf-decl-packs (cdr ss) acc)))))
+      (if-match (ir/SLet nm _ _) (car ss)
+        (c11-wf-decl-packs (cdr ss) (cat acc "        adsp_f32x4 _p_" (c-var nm) " = adsp_splat_f32x4(0.0f);\n"))
+        (c11-wf-decl-packs (cdr ss) acc))))
 
   ;; Emit `_p_<v> = adsp_ins_f32x4(_p_<v>, _ln, <v>);` lane insertions for `SLet` list `ss`.
   (def- c11-wf-ins-packs ((ss (list ir/Stmt)) (acc str)) -> str
     (if (null ss) acc
-      (match (car ss)
-        ((ir/SLet nm _ _) (c11-wf-ins-packs (cdr ss) (cat acc "          _p_" (c-var nm) " = adsp_ins_f32x4(_p_" (c-var nm) ", _ln, " (c-var nm) ");\n")))
-        (_ (c11-wf-ins-packs (cdr ss) acc)))))
+      (if-match (ir/SLet nm _ _) (car ss)
+        (c11-wf-ins-packs (cdr ss)
+                          (cat acc "          _p_" (c-var nm) " = adsp_ins_f32x4(_p_" (c-var nm) ", _ln, " (c-var nm)
+                               ");\n"))
+        (c11-wf-ins-packs (cdr ss) acc))))
 
   ;; Emit `adsp_f32x4 <v> = _p_<v>;` vector bindings for `SLet` list `ss`.
   (def- c11-wf-bind-vecs ((ss (list ir/Stmt)) (acc str)) -> str
     (if (null ss) acc
-      (match (car ss)
-        ((ir/SLet nm _ _) (c11-wf-bind-vecs (cdr ss) (cat acc "        adsp_f32x4 " (c-var nm) " = _p_" (c-var nm) "; (void)" (c-var nm) ";\n")))
-        (_ (c11-wf-bind-vecs (cdr ss) acc)))))
+      (if-match (ir/SLet nm _ _) (car ss)
+        (c11-wf-bind-vecs (cdr ss)
+                          (cat acc "        adsp_f32x4 " (c-var nm) " = _p_" (c-var nm) "; (void)" (c-var nm) ";\n"))
+        (c11-wf-bind-vecs (cdr ss) acc))))
 
   ;; Emit save/restore masked state updates for wavefront prologue/epilogue (`is-save=t` saves, `nil` selects).
   (def- c11-wf-mask-st ((ss (list ir/Stmt)) (is-save bool) (acc str)) -> str
     (if (null ss) acc
-      (match (car ss)
-        ((ir/SLet nm _ _)
-         (let ((v (c-var nm)))
-           (c11-wf-mask-st (cdr ss) is-save
-             (if is-save
-               (cat acc "          adsp_f32x4 _sv_" v " = " v ";\n")
-               (cat acc "          " v " = adsp_sel_f32x4(_mk, " v ", _sv_" v ");\n")))))
-        (_ (c11-wf-mask-st (cdr ss) is-save acc)))))
+      (if-match (ir/SLet nm _ _) (car ss)
+        (let ((v (c-var nm)))
+          (c11-wf-mask-st (cdr ss) is-save
+            (if is-save
+              (cat acc "          adsp_f32x4 _sv_" v " = " v ";\n")
+              (cat acc "          " v " = adsp_sel_f32x4(_mk, " v ", _sv_" v ");\n"))))
+        (c11-wf-mask-st (cdr ss) is-save acc))))
 
   ;; Emit 4-lane unpack & `st-flush` for channel `ch`.
   (def- c11-wf-flush-ch ((p sc/Program) (ch opt/CascadeChan)) -> str
@@ -1367,16 +1370,17 @@
   ;; Helper copying state vectors to `_fl_<v>` before scalar unpack scope.
   (def- c11-wf-copy-fl ((ss (list ir/Stmt)) (acc str)) -> str
     (if (null ss) acc
-      (match (car ss)
-        ((ir/SLet nm _ _) (c11-wf-copy-fl (cdr ss) (cat acc "        adsp_f32x4 _fl_" (c-var nm) " = " (c-var nm) ";\n")))
-        (_ (c11-wf-copy-fl (cdr ss) acc)))))
+      (if-match (ir/SLet nm _ _) (car ss)
+        (c11-wf-copy-fl (cdr ss) (cat acc "        adsp_f32x4 _fl_" (c-var nm) " = " (c-var nm) ";\n"))
+        (c11-wf-copy-fl (cdr ss) acc))))
 
   ;; Helper unpacking `float <v> = _fl_<v>[_ln];` inside flush loop.
   (def- c11-wf-unpack-fl ((ss (list ir/Stmt)) (acc str)) -> str
     (if (null ss) acc
-      (match (car ss)
-        ((ir/SLet nm _ _) (c11-wf-unpack-fl (cdr ss) (cat acc "          float " (c-var nm) " = _fl_" (c-var nm) "[_ln]; (void)" (c-var nm) ";\n")))
-        (_ (c11-wf-unpack-fl (cdr ss) acc)))))
+      (if-match (ir/SLet nm _ _) (car ss)
+        (c11-wf-unpack-fl (cdr ss)
+                          (cat acc "          float " (c-var nm) " = _fl_" (c-var nm) "[_ln]; (void)" (c-var nm) ";\n"))
+        (c11-wf-unpack-fl (cdr ss) acc))))
 
   ;; Emit one wavefront tick across 1 or 2 lockstep channels `cs` with widened bodies `v4s`.
   (def- c11-wf-tick ((p sc/Program) (cs (list opt/CascadeChan)) (v4s (list (list ir/Stmt)))
@@ -1518,7 +1522,7 @@
   (def- emit-run-core ((p sc/Program)) -> str
     (let* ((sts (ir/kernel-steps (sc/program-kernel p)))
            (sfi (es/match-single-frame-sfi p nil -1))
-           (cas (if (null sfi) (es/match-single-frame-cascade p) nil))
+           (cas (and (null sfi) (es/match-single-frame-cascade p)))
            (seg-code
              (cond
                ((not (null sfi)) (emit-c11-sfi-seg p (car sfi) (cdr sfi)))

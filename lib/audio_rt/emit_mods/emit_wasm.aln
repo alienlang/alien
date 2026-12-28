@@ -470,10 +470,7 @@
                         (acc str)) -> (pair str ex/Pool)
     (if (null plans)
       (cons acc pl)
-      (let* ((it (car plans))
-             (si (car it))
-             (henv (car (cdr (cdr it))))
-             (flushes (cdr (cdr (cdr it)))))
+      (let* ((si-p (car plans)) (si (car si-p)) (henv (car (cdr (cdr si-p)))) (flushes (cdr (cdr (cdr si-p)))))
         (if (null flushes)
           (emit-seg-flush p wml pl (cdr plans) acc)
           (let ((fp (ex/emit-inlined-body-with-env p wml pl si flushes henv nil nil)))
@@ -494,9 +491,8 @@
           ((ir/SKFrame)
            (let* ((ap-in (alloc-f32s pl (ir/step-ins st) nil))
                   (in-ls (car ap-in))
-                  (ap-out (alloc-f32s (cdr ap-in) (ir/step-outs st) nil))
-                  (out-ls (car ap-out))
-                  (pl1 (cdr ap-out))
+                  (out-ls-p (alloc-f32s (cdr ap-in) (ir/step-outs st) nil)) (out-ls (car out-ls-p))
+                  (pl1 (cdr out-ls-p))
                   (pre (strbuf-to-str
                          (ex/emit-zero-f32-locals!
                            (emit-load-step-ins! (strbuf-new 64) p wml souts l-fr (car sws) in-ls)
@@ -539,7 +535,7 @@
         (if-some (lc0 (map-get cm cap))
           (emit-wasm-delay-pre cap-map sched-base pl (cdr ds) (fx+ di 1) cm (map-put dm rn lc0) grps acc)
           (let* ((soff (fx+ sched-base (fx* (fx+ 1 di) 4)))
-                 (ap (ex/pool-alloc pl (we/WT-I32))) (lc (car ap)) (pl1 (cdr ap))
+                 (lc-p (ex/pool-alloc pl (we/WT-I32))) (lc (car lc-p)) (pl1 (cdr lc-p))
                  (mask (fx- cap 1))
                  (bs (strbuf-to-str
                        (we/sb-lset!
@@ -602,7 +598,7 @@
       (let ((kind (ir/step-kind (car sts))))
         (match kind
           ((or (ir/SKBlock span) (ir/SKControl span))
-           (let* ((block-p (match kind ((ir/SKBlock _) t) (_ nil)))
+           (let* ((block-p (when-match (ir/SKBlock _) kind t))
                   (off (if block-p boff coff))
                   (slot (ex/pool-alloc pl (we/WT-I32))) (lb (car slot))
                   ((loaded !strbuf) (we/sb-i32-ld! (we/sb-i32-c! sb 0) 2 off))
@@ -673,7 +669,7 @@
       (let ((kind (ir/step-kind (car sts))))
         (match kind
           ((or (ir/SKBlock _) (ir/SKControl _))
-           (let* ((block-p (match kind ((ir/SKBlock _) t) (_ nil)))
+           (let* ((block-p (when-match (ir/SKBlock _) kind t))
                   (slot (if block-p bi (fx+ nb ci)))
                   (off (fx+ sbase (fx* (fx+ 1 (fx+ nd slot)) 4)))
                   ((add !strbuf) (we/sb-op! (we/sb-lget! (we/sb-lget! (we/sb-i32-c! sb 0) (cdr (car pls))) l-seglen)
@@ -693,7 +689,7 @@
       (let* ((st (car sts)) (kind (ir/step-kind st)))
         (match kind
           ((or (ir/SKBlock span) (ir/SKControl span))
-           (let* ((block-p (match kind ((ir/SKBlock _) t) (_ nil)))
+           (let* ((block-p (when-match (ir/SKBlock _) kind t))
                   (off (if block-p boff coff))
                   ((loaded !strbuf) (we/sb-i32-ld! (we/sb-i32-c! sb 0) 2 off))
                   ((test !strbuf) (we/sb-if! (we/sb-op! (we/sb-i32-c! loaded span) (we/OP-I32-EQ)) (we/WT-VOID)))
@@ -844,8 +840,7 @@
            (ap-off0 (ex/pool-alloc (cdr ap-off) (we/WT-I32))) (l-off0 (car ap-off0))
            (ap-end (ex/pool-alloc (cdr ap-off0) (we/WT-I32))) (l-end (car ap-end))
            (ap-d (alloc-f32s (cdr ap-end) co nil)) (dls (car ap-d))
-           (ap-a (alloc-f32s (cdr ap-d) co nil)) (als (car ap-a))
-           (pl2 (cdr ap-a))
+           (als-p (alloc-f32s (cdr ap-d) co nil)) (als (car als-p)) (pl2 (cdr als-p))
            (vn (opt/sfi-vn plan)) (n (opt/sfi-n plan))
            ;; 1. Compute byte bounds `l-off0 = l-segs << 2`, `l-end = (l-segs + l-seglen) << 2`, and 4-wide zero-seed `_adsp_io_out`!
            (z-str
@@ -951,7 +946,7 @@
     (let* ((outa (wl/wasm-io-out-addr p wml (opt/cc-out-port ch)))
            (vn (opt/cc-vn ch)) (n (opt/cc-n ch)) (xv (opt/cc-x-var ch))
            (ap-s (ex/pool-alloc pl (we/WT-I32))) (l-s (car ap-s))
-           (ap-x (ex/pool-alloc (cdr ap-s) (we/WT-F32))) (l-x (car ap-x)) (pl1 (cdr ap-x))
+           (l-x-p (ex/pool-alloc (cdr ap-s) (we/WT-F32))) (l-x (car l-x-p)) (pl1 (cdr l-x-p))
            (s-hd (strbuf-to-str
                    (we/sb-br-if!
                      (we/sb-op! (we/sb-i32-c! (we/sb-lget!
@@ -984,11 +979,10 @@
   (def- wwf-alloc-v128s ((ss (list ir/Stmt)) (pl ex/Pool) (venv (list (pair str i64))) (vls (list i64)))
       -> (pair ex/Pool (pair (list (pair str i64)) (list i64)))
     (if (null ss) (cons pl (cons venv vls))
-      (match (car ss)
-        ((ir/SLet nm _ _)
-         (let ((ap (ex/pool-alloc pl (we/WT-V128))))
-           (wwf-alloc-v128s (cdr ss) (cdr ap) (cons (cons nm (car ap)) venv) (cons (car ap) vls))))
-        (_ (wwf-alloc-v128s (cdr ss) pl venv vls)))))
+      (if-match (ir/SLet nm _ _) (car ss)
+        (let ((ap (ex/pool-alloc pl (we/WT-V128))))
+          (wwf-alloc-v128s (cdr ss) (cdr ap) (cons (cons nm (car ap)) venv) (cons (car ap) vls)))
+        (wwf-alloc-v128s (cdr ss) pl venv vls))))
 
   ;; Allocate `v128` locals for `state-pre` and `x-var` across 1 or 2 lockstep channels.
   (def- wwf-alloc-chans ((cs (list opt/CascadeChan)) (pl ex/Pool) (venv (list (pair str i64))) (vls (list i64)))
@@ -1024,9 +1018,9 @@
   ;; Free scalar `f32` locals bound in `senv` for `SLet`s in `ss`.
   (def- wwf-free-slets ((pl ex/Pool) (ss (list ir/Stmt)) (senv (list (pair str i64)))) -> ex/Pool
     (if (null ss) pl
-      (match (car ss)
-        ((ir/SLet nm _ _) (wwf-free-slets (ex/pool-free pl (we/WT-F32) (ih/assoc-offset senv nm)) (cdr ss) senv))
-        (_ (wwf-free-slets pl (cdr ss) senv)))))
+      (if-match (ir/SLet nm _ _) (car ss)
+        (wwf-free-slets (ex/pool-free pl (we/WT-F32) (ih/assoc-offset senv nm)) (cdr ss) senv)
+        (wwf-free-slets pl (cdr ss) senv))))
 
   ;; Pack `lane` (`0..3`) of `state-pre` across `cs` into `venv`.
   (def- wwf-pack-chans-lane ((p sc/Program) (wml wl/WasmMemLayout) (pl ex/Pool) (cs (list opt/CascadeChan))
@@ -1181,8 +1175,7 @@
                             (v4s (list (list ir/Stmt))) (henv (list (pair str i64)))
                             (l-segs i64) (l-seglen i64) (l-foff i64) (l-off i64)) -> (pair str ex/Pool)
     (let* ((c0 (car cs)) (n (opt/cc-n c0)) (g-cnt (fx/ n 4)) (g-lim (fx* g-cnt 4))
-           (p0 (ex/pool-alloc-n pl (we/WT-I32) 6 nil))
-           (ils (car p0)) (pl0 (cdr p0))
+           (ils-p (ex/pool-alloc-n pl (we/WT-I32) 6 nil)) (ils (car ils-p)) (pl0 (cdr ils-p))
            (l-s0 (nth 0 ils)) (l-g (nth 1 ils)) (l-vn (nth 2 ils))
            (l-rd (nth 3 ils)) (l-wr (nth 4 ils)) (l-woff (nth 5 ils))
            ;; `l-s0 = 0; if (seg_len >= 4)`
@@ -1196,8 +1189,8 @@
                      l-g) g-cnt) (we/OP-I32-GE-S)) 1)))
            ;; Allocate & zero `v128` locals for `inv-hoist`, `state-pre`, `x-var`
            (r-iv (wwf-alloc-v128s (opt/cc-inv-hoist c0) pl0 henv nil))
-           (r-cv (wwf-alloc-chans cs (car r-iv) (car (cdr r-iv)) (cdr (cdr r-iv))))
-           (pl1 (car r-cv)) (venv (car (cdr r-cv))) (vls (cdr (cdr r-cv)))
+           (pl1-p (wwf-alloc-chans cs (car r-iv) (car (cdr r-iv)) (cdr (cdr r-iv)))) (pl1 (car pl1-p))
+           (venv (car (cdr pl1-p))) (vls (cdr (cdr pl1-p)))
            (zv-b (strbuf-to-str (wwf-zero-v128s! (strbuf-new 64) vls)))
            (pk (wwf-pack-4lanes p wml pl1 cs l-g l-vn henv venv 0 ""))
            ;; Prologue ticks `0, 1, 2`: set `l-rd = seg_start + t`, `l-off = l-rd << 2`
@@ -1276,7 +1269,7 @@
            (hp (ex/emit-hoist-stmts p wml pl 0 (opt/cas-hoist plan)))
            (pl1 (car (cdr hp))) (henv (cdr (cdr hp)))
            (ap-off (ex/pool-alloc pl1 (we/WT-I32))) (l-off (car ap-off))
-           (ap-hp (ex/pool-alloc (cdr ap-off) (we/WT-I32))) (l-hp (car ap-hp)) (pl2 (cdr ap-hp))
+           (l-hp-p (ex/pool-alloc (cdr ap-off) (we/WT-I32))) (l-hp (car l-hp-p)) (pl2 (cdr l-hp-p))
            (hinfo (if-some (xb (sc/step-xf-bank p 0))
                     (let ((hw (sc/bankspec-warm-hist xb)))
                       (if (fx<= hw 0) (cons 0 (cons 0 0))
@@ -1333,32 +1326,28 @@
               (not (fx= (len ows) 1))
               (not (wrt/all-blk-wirein-p sts (sc/program-step-wires p))))
         nil
-        (let* ((pl0 (car plans))
-               (si (car pl0))
-               (body (car (cdr pl0)))
-               (fls (cdr (cdr (cdr pl0))))
+        (let* ((si-p (car plans)) (si (car si-p)) (body (car (cdr si-p))) (fls (cdr (cdr (cdr si-p))))
                (ow0 (car ows)))
           (and (null fls)
                (null (sc/step-xf-bank p si))
                (fx= (ir/step-outs (nth si sts)) 1)
                (es/wire-nonnan-from-map-p nn-outs ow0)
-               (match ow0 ((sc/WireOut s0 p0) (and (fx= s0 si) (fx= p0 0))) (_ nil))
+               (when-match (sc/WireOut s0 p0) ow0 (and (fx= s0 si) (fx= p0 0)))
                (wrt/stmts-seg-pure-p body))))))
 
   ;; Check whether `p` is eligible for fast 4-wide `v128` ring-drain segment fast path (with scalar fallback on wrap).
   (def- try-ring-drain-seg ((p sc/Program) (sts (list ir/Step))
                             (plans (list (pair i64 (pair (list ir/Stmt) (pair (list (pair str i64)) (list ir/Stmt))))))
-                            (nn-outs (map i64 (map i64 bool))))
-      -> (? (pair (pair str i64) (pair i64 (pair (list ir/Stmt) str))))
+                            (nn-outs (map i64 (map i64 bool)))) -> (? (pair (pair str i64) (pair i64 (pair (list ir/Stmt) str))))
     (let ((ows (sc/program-out-wires p)))
       (if (or (not (null (sc/program-delays p)))
               (not (fx= (len plans) 1))
               (not (wrt/all-blk-wirein-p sts (sc/program-step-wires p))))
         nil
-        (let* ((pl0 (car plans))
-               (si (car pl0))
-               (body (car (cdr pl0)))
-               (henv (car (cdr (cdr pl0))))
+        (let* ((si-p (car plans))
+               (si (car si-p))
+               (body (car (cdr si-p)))
+               (henv (car (cdr (cdr si-p))))
                (m (wrt/match-ring-drain-body body henv)))
           (if (or (null m) (not (null (sc/step-xf-bank p si))))
             nil
@@ -1371,13 +1360,18 @@
                    (has-o1 (not (equal (cdr (cdr (cdr m))) "")))
                    (ok-ows
                      (if has-o1
-                       (and r0-fin (fx= (len ows) 2)
-                            (es/wire-nonnan-from-map-p nn-outs (nth 1 ows))
-                            (match (nth 0 ows) ((sc/WireOut s0 p0) (and (fx= s0 si) (fx= p0 0))) (_ nil))
-                            (match (nth 1 ows) ((sc/WireOut s1 p1) (and (fx= s1 si) (fx= p1 1))) (_ nil)))
-                       (and r0-fin (fx= (len ows) 1)
-                            (match (nth 0 ows) ((sc/WireOut s0 p0) (and (fx= s0 si) (fx= p0 0))) (_ nil))))))
-              (if ok-ows m nil)))))))
+                       (and r0-fin
+                         (fx= (len ows) 2)
+                         (es/wire-nonnan-from-map-p nn-outs (nth 1 ows))
+                         (when-match (sc/WireOut s0 p0) (nth 0 ows)
+                           (and (fx= s0 si) (fx= p0 0)))
+                         (when-match (sc/WireOut s1 p1) (nth 1 ows)
+                           (and (fx= s1 si) (fx= p1 1))))
+                       (and r0-fin
+                         (fx= (len ows) 1)
+                         (when-match (sc/WireOut s0 p0) (nth 0 ows)
+                           (and (fx= s0 si) (fx= p0 0)))))))
+              (and ok-ows m)))))))
 
   ;; Wrap `scalar-loop` with a runtime-guarded 4-wide `v128` ring-drain fast path (`0 <= l-ks && l-ks + seglen <= B`).
   (def- emit-ring-drain-wrap ((p sc/Program) (wml wl/WasmMemLayout) (pl2 ex/Pool)
@@ -1448,13 +1442,8 @@
                                                           bb-map per-ls 0 l-segs l-seglen l-foff))))
            (nn-outs (es/program-nonnan-outs p)))
       (if (const-out0-seg-p p sts plans nn-outs)
-        (let* ((pl0 (car plans))
-               (si (car pl0))
-               (body (car (cdr pl0)))
-               (henv (car (cdr (cdr pl0))))
-               (ap-out (ex/pool-alloc pl1e (we/WT-F32)))
-               (l-val (car ap-out))
-               (pl1f (cdr ap-out))
+        (let* ((si-p (car plans)) (si (car si-p)) (body (car (cdr si-p))) (henv (car (cdr (cdr si-p))))
+               (l-val-p (ex/pool-alloc pl1e (we/WT-F32))) (l-val (car l-val-p)) (pl1f (cdr l-val-p))
                (zpre (strbuf-to-str (we/sb-lset! (we/sb-f32-c! (strbuf-new 16) 0) l-val)))
                (sp (ex/emit-inlined-body-with-env-dcur-safe p wml pl1f si body henv nil nil (list l-val) (map) (map)))
                (fill-b (strbuf-to-str (wrt/emit-const-out-fill! (strbuf-new 128) p wml (ex/scr-v0 (ex/pool-scr (cdr sp)))
@@ -1539,9 +1528,7 @@
            (els (car p4))
            (p5 (ex/pool-alloc-n (cdr p4) (we/WT-I64) 2 nil))
            (l-malf (nth 0 (car p5))) (l-late (nth 1 (car p5)))
-           (p6 (ex/pool-alloc (cdr p5) (we/WT-F64)))
-           (l-val (car p6))
-           (pl1 (cdr p6))
+           (l-val-p (ex/pool-alloc (cdr p5) (we/WT-F64))) (l-val (car l-val-p)) (pl1 (cdr l-val-p))
            (sc (ex/pool-scr pl1))
            ;; header + frames checks
            ((s0 !strbuf) (we/sb-if! (we/sb-op! (wrt/emit-check-slab! (strbuf-new 4096) p wml) (we/OP-I32-EQZ)) (we/WT-VOID)))
@@ -1587,7 +1574,7 @@
            ((w10 !strbuf) (wxf/emit-seg-min-xf! w10a p wml (sc/program-banks p) l-seglen (nth 0 els) (nth 1 els)))
            ;; Either exact 0-ULP interchanged (`sfi` or `cascade`) segment OR general hoisted + frame-loop + flush segment
            (sfi-hit (es/match-single-frame-sfi p t -1))
-           (cas-hit (if (null sfi-hit) (es/match-single-frame-cascade p) nil))
+           (cas-hit (and (null sfi-hit) (es/match-single-frame-cascade p)))
            (seg-pr
              (cond
                ((not (null sfi-hit))

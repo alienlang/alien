@@ -150,7 +150,7 @@
     (if (equal ty (ir/TF32))
       (let* ((g0 (SCR-G0))
              (b0 (if (fx= dst ra) b (enc/x-vmov-rr b dst ra)))
-             (lo-p (enc/buf-new-lbl b0)) (l-ok (car lo-p)) (b1 (cdr lo-p))
+             (l-ok-p (enc/buf-new-lbl b0)) (l-ok (car l-ok-p)) (b1 (cdr l-ok-p))
              (b2 (enc/x-vmovd-rx b1 g0 ra))
              (b3 (enc/x-alu-ri b2 4 0 g0 2139095040))
              (b4 (enc/x-alu-ri b3 0 0 g0 -226492416))
@@ -379,10 +379,9 @@
     (let* ((g0 (SCR-G0)) (g1 (SCR-G1)) (g2 (SCR-G2))
            ;; Move `ra -> eax` and `rb -> ecx` (disjoint from `ra/rb` in eval temps/locals).
            (b0 (enc/x-mov-rr (enc/x-mov-rr b 0 g1 rb) 0 g0 ra))
-           (lz-p (enc/buf-new-lbl b0)) (l-zero (car lz-p)) (b1 (cdr lz-p))
-           (lo-p (enc/buf-new-lbl b1)) (l-ovf (car lo-p)) (b2 (cdr lo-p))
-           (ld-p (enc/buf-new-lbl b2)) (l-div (car ld-p)) (b3 (cdr ld-p))
-           (le-p (enc/buf-new-lbl b3)) (l-end (car le-p)) (b4 (cdr le-p))
+           (l-zero-p (enc/buf-new-lbl b0)) (l-zero (car l-zero-p)) (l-ovf-p (enc/buf-new-lbl (cdr l-zero-p)))
+           (l-ovf (car l-ovf-p)) (l-div-p (enc/buf-new-lbl (cdr l-ovf-p))) (l-div (car l-div-p))
+           (l-end-p (enc/buf-new-lbl (cdr l-div-p))) (l-end (car l-end-p)) (b4 (cdr l-end-p))
            ;; Guard 1: `divisor == 0 -> 0`
            (b5 (enc/x-jcc (enc/x-test-rr b4 0 g1 g1) (enc/CC-E) l-zero))
            ;; Guard 2: `divisor == -1 && dividend == INT32_MIN -> INT32_MIN / 0`
@@ -478,8 +477,8 @@
                 (b4 (enc/x-cmovcc (enc/x-alu-rr b3 7 0 g0 g1) (enc/CC-G) 0 g0 g1)))
            (enc/x-mov-rr b4 0 dst g0)))
         ((ir/IClz)
-         (let* ((lz-p (enc/buf-new-lbl b)) (l-z (car lz-p)) (b1 (cdr lz-p))
-                (ld-p (enc/buf-new-lbl b1)) (l-d (car ld-p)) (b2 (cdr ld-p))
+         (let* ((l-z-p (enc/buf-new-lbl b)) (l-z (car l-z-p)) (l-d-p (enc/buf-new-lbl (cdr l-z-p))) (l-d (car l-d-p))
+                (b2 (cdr l-d-p))
                 (b3 (enc/x-jcc (enc/x-test-rr b2 w ra ra) (enc/CC-E) l-z))
                 (b4 (enc/x-alu-ri (enc/x-bsr b3 w dst ra) 6 w dst (if (fx= w 1) 63 31)))
                 (b5 (enc/x-jmp b4 l-d))
@@ -586,10 +585,9 @@
   ;; Emit saturating `CvtFI32` (`TF32`/`TF64` -> `TI32`, NaN -> 0, exact range clamp).
   (def- emit-cvt-fi32 ((b enc/X64Buf) (is-f64 bool) (dst i64) (ra i64)) -> enc/X64Buf
     (let* ((pp (if is-f64 1 0))
-           (ln-p (enc/buf-new-lbl b)) (l-nan (car ln-p)) (b1 (cdr ln-p))
-           (lx-p (enc/buf-new-lbl b1)) (l-max (car lx-p)) (b2 (cdr lx-p))
-           (lm-p (enc/buf-new-lbl b2)) (l-min (car lm-p)) (b3 (cdr lm-p))
-           (ld-p (enc/buf-new-lbl b3)) (l-dn (car ld-p)) (b4 (cdr ld-p))
+           (l-nan-p (enc/buf-new-lbl b)) (l-nan (car l-nan-p)) (l-max-p (enc/buf-new-lbl (cdr l-nan-p)))
+           (l-max (car l-max-p)) (l-min-p (enc/buf-new-lbl (cdr l-max-p))) (l-min (car l-min-p))
+           (l-dn-p (enc/buf-new-lbl (cdr l-min-p))) (l-dn (car l-dn-p)) (b4 (cdr l-dn-p))
            (b5 (enc/x-jcc (enc/x-vucomi-rr b4 pp ra ra) (enc/CC-P) l-nan))
            (b6 (enc/x-jcc (enc/x-vucomi-rip b5 pp ra (if is-f64 "Lx64_f64_2p31" "Lx64_f32_2p31")) (enc/CC-AE) l-max))
            (b7 (enc/x-jcc (enc/x-vucomi-rip b6 pp ra (if is-f64 "Lx64_f64_m2p31" "Lx64_f32_m2p31")) (enc/CC-BE) l-min))
@@ -602,8 +600,8 @@
   ;; Emit exact single-rounded unsigned 64-bit `CvtU` (`TI64` -> `TF32`/`TF64`).
   (def- emit-cvt-u64 ((b enc/X64Buf) (to-f64 bool) (dst i64) (ra i64)) -> enc/X64Buf
     (let* ((g0 (SCR-G0)) (g1 (SCR-G1)) (t0 (SCR-V0))
-           (lh-p (enc/buf-new-lbl b)) (l-hi (car lh-p)) (b1 (cdr lh-p))
-           (ld-p (enc/buf-new-lbl b1)) (l-dn (car ld-p)) (b2 (cdr ld-p))
+           (l-hi-p (enc/buf-new-lbl b)) (l-hi (car l-hi-p)) (l-dn-p (enc/buf-new-lbl (cdr l-hi-p))) (l-dn (car l-dn-p))
+           (b2 (cdr l-dn-p))
            (b3 (enc/x-jcc (enc/x-test-rr b2 1 ra ra) (enc/CC-S) l-hi))
            (b4 (enc/x-vfp-rr b3 0 87 t0 t0 t0))                      ;; vxorps t0, t0, t0
            (b5 (enc/x-jmp (if to-f64 (enc/x-vcvtsi2sd b4 1 dst t0 ra) (enc/x-vcvtsi2ss b4 1 dst t0 ra)) l-dn))
@@ -756,8 +754,7 @@
 
   ;; True when IEEE-754 f64 value `v` is finite and non-zero.
   (def- f64-finite-nz-p ((v f64)) -> bool
-    (let* ((pr (enc/u64-halves (fe/f64-bits-u v)))
-           (lo (car pr)) (hi (cdr pr)))
+    (let* ((lo-p (enc/u64-halves (fe/f64-bits-u v))) (lo (car lo-p)) (hi (cdr lo-p)))
       (and (not (fx= (fxand hi 2146435072) 2146435072))
            (or (not (fx= lo 0)) (not (fx= (fxand hi 2147483647) 0))))))
 
@@ -766,9 +763,8 @@
     (match e
       ((ir/XF32 bits) (and (equal ty (ir/TF32)) (fx= (fxand bits 4294967295) 0)))
       ((ir/XF64 v)
-       (if (equal ty (ir/TF64))
-         (let ((pr (enc/u64-halves (fe/f64-bits-u v)))) (and (fx= (car pr) 0) (fx= (cdr pr) 0)))
-         nil))
+       (and (equal ty (ir/TF64))
+            (let ((pr (enc/u64-halves (fe/f64-bits-u v)))) (and (fx= (car pr) 0) (fx= (cdr pr) 0)))))
       ((ir/XSplat sty (ir/XF32 bits))
        (and (equal sty (ir/TF32x4)) (equal ty (ir/TF32x4)) (fx= (fxand bits 4294967295) 0)))
       (_ nil)))
@@ -848,8 +844,7 @@
 
   ;; Emit load of 64-bit float constant `v` into `xmm` (`vxorpd` for `+0.0`, 1-insn RIP load otherwise).
   (def emit-mov-f64 ((b enc/X64Buf) (xmm i64) (v f64)) -> enc/X64Buf
-    (let* ((pr (enc/u64-halves (fe/f64-bits-u v)))
-           (lo (car pr)) (hi (cdr pr)))
+    (let* ((lo-p (enc/u64-halves (fe/f64-bits-u v))) (lo (car lo-p)) (hi (cdr lo-p)))
       (if (and (fx= lo 0) (fx= hi 0))
         (enc/x-vfp-rr b 1 87 xmm xmm xmm)
         (enc/x-vmov-rip b 8 xmm (enc/f64-const-sym v)))))
@@ -872,8 +867,7 @@
       -> (pair enc/X64Buf (pair ra/LocPool (map i64 i64)))
     (if (null bs) (cons b (cons lp vc))
       (let* ((u (car bs))
-             (ap (ra/lp-alloc-cap lp (ir/TF32x4) vcap))
-             (sl (car ap)) (lp1 (cdr ap)))
+             (sl-p (ra/lp-alloc-cap lp (ir/TF32x4) vcap)) (sl (car sl-p)) (lp1 (cdr sl-p)))
         (if (ra/LocSlot-is-reg sl)
           (let ((r (ra/LocSlot-idx sl)))
             (pin-vconsts-list (emit-v4-const b r u) lp1 vcap (cdr bs) (map-put vc u r)))
@@ -918,12 +912,11 @@
 
   ;; Return GPR number if `ix` is `(IVar nm)` bound to a register slot, else `-1`.
   (def ivar-reg ((env (map str ra/LocSlot)) (ix ir/IExpr)) -> i64
-    (match ix
-      ((ir/IVar nm)
-       (if-some (sl (map-get env nm))
-         (if (ra/LocSlot-is-reg sl) (ra/LocSlot-idx sl) -1)
-         -1))
-      (_ -1)))
+    (if-match (ir/IVar nm) ix
+      (if-some (sl (map-get env nm))
+        (if (ra/LocSlot-is-reg sl) (ra/LocSlot-idx sl) -1)
+        -1)
+      -1))
 
   ;; Infer result type of `e` for spill sizing.
   (def expr-ty ((env (map str ra/LocSlot)) (e ir/Expr)) -> ir/Ty
@@ -998,42 +991,29 @@
   (def sum-ib-key ((a str) (b str)) -> str (cat "__sum_" (str (len a)) ":" a "+" (str (len b)) ":" b))
 
   ;; True when variable name `nm` uses the `"__"` prefix reserved for internal `ib` metadata keys.
-  (def reserved-ib-name-p ((nm str)) -> bool
-    (and (fx>= (len nm) 2) (equal (sub nm 0 2) "__")))
+  (def reserved-ib-name-p ((nm str)) -> bool (ec/reserved-ib-name-p nm))
 
   ;; Compute exact overflow-free signed 32-bit `[lo, hi]` bounds for `IExpr` `ix`, or `nil` if unbounded/wrapping.
   (def iexpr-bounds ((ib (map str (pair i64 i64))) (ix ir/IExpr)) -> (? (pair i64 i64))
     (match ix
-      ((ir/IConst c) (if (fits-i32-p c) (cons c c) nil))
+      ((ir/IConst c) (and (fits-i32-p c) (cons c c)))
       ((ir/IVar nm) (if (reserved-ib-name-p nm) nil (map-get ib nm)))
       ((ir/IAdd a b)
        (let ((sum-hit
-               (match a
-                 ((ir/IVar na)
-                  (match b
-                    ((ir/IVar nb)
-                     (if (or (reserved-ib-name-p na) (reserved-ib-name-p nb)) nil
-                       (or (map-get ib (sum-ib-key na nb)) (map-get ib (sum-ib-key nb na)))))
-                    (_ nil)))
-                 (_ nil))))
+               (when-match (ir/IVar na) a
+                 (when-match (ir/IVar nb) b
+                   (if (or (reserved-ib-name-p na) (reserved-ib-name-p nb)) nil
+                     (or (map-get ib (sum-ib-key na nb)) (map-get ib (sum-ib-key nb na))))))))
          (if (not (null sum-hit)) sum-hit
-           (if-some (pa (iexpr-bounds ib a))
-             (if-some (pb (iexpr-bounds ib b))
-               (let ((lo (+ (car pa) (car pb))) (hi (+ (cdr pa) (cdr pb))))
-                 (if (and (fits-i32-p lo) (fits-i32-p hi))
-                   (cons (if (fixnump lo) lo 0) (if (fixnump hi) hi 0))
-                   nil))
-               nil)
-             nil))))
+           (when-some ((pa (iexpr-bounds ib a)) (pb (iexpr-bounds ib b)))
+             (let ((lo (+ (car pa) (car pb))) (hi (+ (cdr pa) (cdr pb))))
+               (and (fits-i32-p lo) (fits-i32-p hi) (cons (if (fixnump lo) lo 0) (if (fixnump hi) hi 0))))))))
       ((ir/IMulc c a)
-       (if-some (pa (iexpr-bounds ib a))
+       (when-some (pa (iexpr-bounds ib a))
          (let* ((p0 (* c (car pa))) (p1 (* c (cdr pa)))
                 (lo (if (< p0 p1) p0 p1)) (hi (if (> p0 p1) p0 p1)))
-           (if (and (fits-i32-p lo) (fits-i32-p hi))
-             (cons (if (fixnump lo) lo 0) (if (fixnump hi) hi 0))
-             nil))
-         nil))
-      ((ir/IMask k _) (if (and (fx>= k 0) (fx<= k 30)) (cons 0 (fx- (fxshl 1 k) 1)) nil))
+           (and (fits-i32-p lo) (fits-i32-p hi) (cons (if (fixnump lo) lo 0) (if (fixnump hi) hi 0))))))
+      ((ir/IMask k _) (and (fx>= k 0) (fx<= k 30) (cons 0 (fx- (fxshl 1 k) 1))))
       ((ir/IClamp lo hi a)
        (if (fx> lo hi) nil
          (if-some (pa (iexpr-bounds ib a))
@@ -1044,60 +1024,48 @@
 
   ;; Match `clamp-lo` (`max(inner, lo)`) returning `(inner . lo)`, or `nil`.
   (def- match-i32-max-k ((e ir/Expr)) -> (? (pair ir/Expr i64))
-    (match e
-      ((or (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) x1 (ir/XInt (ir/TI32) k)) (ir/XInt (ir/TI32) k2) x2)
-           (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILeS) (ir/TI32) (ir/XInt (ir/TI32) k) x1) x2 (ir/XInt (ir/TI32) k2)))
-       (if (and (fixnump k) (fixnump k2) (fits-i32-p k) (fx= k k2) (ec/expr-bit-eq-p x1 x2)) (cons x1 k) nil))
-      (_ nil)))
+    (when-match (or (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) x1 (ir/XInt (ir/TI32) k)) (ir/XInt (ir/TI32) k2) x2)
+                    (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILeS) (ir/TI32) (ir/XInt (ir/TI32) k) x1) x2 (ir/XInt (ir/TI32) k2)))
+                e (and (fixnump k) (fixnump k2) (fits-i32-p k) (fx= k k2) (ec/expr-bit-eq-p x1 x2) (cons x1 k))))
 
   ;; Match `clamp-hi` (`min(inner, hi)`) returning `(inner . hi)`, or `nil`.
   (def- match-i32-min-k ((e ir/Expr)) -> (? (pair ir/Expr i64))
-    (match e
-      ((or (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XInt (ir/TI32) k) x1) (ir/XInt (ir/TI32) k2) x2)
-           (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILeS) (ir/TI32) x1 (ir/XInt (ir/TI32) k)) x2 (ir/XInt (ir/TI32) k2)))
-       (if (and (fixnump k) (fixnump k2) (fits-i32-p k) (fx= k k2) (ec/expr-bit-eq-p x1 x2)) (cons x1 k) nil))
-      (_ nil)))
+    (when-match (or (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XInt (ir/TI32) k) x1) (ir/XInt (ir/TI32) k2) x2)
+                    (ir/XSelect (ir/TI32) (ir/XICmp (ir/ILeS) (ir/TI32) x1 (ir/XInt (ir/TI32) k)) x2 (ir/XInt (ir/TI32) k2)))
+                e (and (fixnump k) (fixnump k2) (fits-i32-p k) (fx= k k2) (ec/expr-bit-eq-p x1 x2) (cons x1 k))))
 
   ;; Compute sound signed 32-bit `[lo, hi]` interval bounds for `TI32` `Expr`, or `nil`.
   (def expr-i32-bounds ((ib (map str (pair i64 i64))) (e ir/Expr)) -> (? (pair i64 i64))
     (match e
-      ((ir/XInt (ir/TI32) k) (if (and (fixnump k) (fits-i32-p k)) (cons k k) nil))
+      ((ir/XInt (ir/TI32) k) (and (fixnump k) (fits-i32-p k) (cons k k)))
       ((ir/XVar nm) (if (reserved-ib-name-p nm) nil (map-get ib nm)))
       ((ir/XIdx ix) (iexpr-bounds ib ix))
       ((ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ir/XVar nm))
        (if (reserved-ib-name-p nm) nil (map-get ib (cat "__fb_" nm))))
       ((ir/XIBin (ir/IAnd) (ir/TI32) a b)
-       (match b
-         ((ir/XInt (ir/TI32) m) (if (and (fixnump m) (fx>= m 0) (fx<= m 1073741823)) (cons 0 m) nil))
-         (_ (match a
-              ((ir/XInt (ir/TI32) m) (if (and (fixnump m) (fx>= m 0) (fx<= m 1073741823)) (cons 0 m) nil))
-              (_ nil)))))
+        (match b
+          ((ir/XInt (ir/TI32) m) (and (fixnump m) (fx>= m 0) (fx<= m 1073741823) (cons 0 m)))
+          (_
+            (when-match (ir/XInt (ir/TI32) m) a
+              (and (fixnump m) (fx>= m 0) (fx<= m 1073741823) (cons 0 m))))))
       ((ir/XIBin (ir/IAddW) (ir/TI32) a b)
-       (if-some (pa (expr-i32-bounds ib a))
-         (if-some (pb (expr-i32-bounds ib b))
-           (let ((lo (+ (car pa) (car pb))) (hi (+ (cdr pa) (cdr pb))))
-             (if (and (fits-i32-p lo) (fits-i32-p hi))
-               (cons (if (fixnump lo) lo 0) (if (fixnump hi) hi 0)) nil)) nil) nil))
+       (when-some ((pa (expr-i32-bounds ib a)) (pb (expr-i32-bounds ib b)))
+         (let ((lo (+ (car pa) (car pb))) (hi (+ (cdr pa) (cdr pb))))
+           (and (fits-i32-p lo) (fits-i32-p hi) (cons (if (fixnump lo) lo 0) (if (fixnump hi) hi 0))))))
       ((ir/XIBin (ir/ISubW) (ir/TI32) a b)
-       (if-some (pa (expr-i32-bounds ib a))
-         (if-some (pb (expr-i32-bounds ib b))
-           (let ((lo (- (car pa) (cdr pb))) (hi (- (cdr pa) (car pb))))
-             (if (and (fits-i32-p lo) (fits-i32-p hi))
-               (cons (if (fixnump lo) lo 0) (if (fixnump hi) hi 0)) nil)) nil) nil))
+       (when-some ((pa (expr-i32-bounds ib a)) (pb (expr-i32-bounds ib b)))
+         (let ((lo (- (car pa) (cdr pb))) (hi (- (cdr pa) (car pb))))
+           (and (fits-i32-p lo) (fits-i32-p hi) (cons (if (fixnump lo) lo 0) (if (fixnump hi) hi 0))))))
       ((ir/XSelect (ir/TI32) _ a b)
-       (let* ((c0 (if-some (mh (match-i32-min-k e))
-                    (if-some (ml (match-i32-max-k (car mh)))
-                      (if (fx<= (cdr ml) (cdr mh)) (cons (cdr ml) (cdr mh)) nil) nil) nil))
+       (let* ((c0 (when-some ((mh (match-i32-min-k e)) (ml (match-i32-max-k (car mh))))
+                    (and (fx<= (cdr ml) (cdr mh)) (cons (cdr ml) (cdr mh)))))
               (c1 (if (not (null c0)) c0
-                    (if-some (ml (match-i32-max-k e))
-                      (if-some (mh (match-i32-min-k (car ml)))
-                        (if (fx<= (cdr ml) (cdr mh)) (cons (cdr ml) (cdr mh)) nil) nil) nil))))
+                    (when-some ((ml (match-i32-max-k e)) (mh (match-i32-min-k (car ml))))
+                      (and (fx<= (cdr ml) (cdr mh)) (cons (cdr ml) (cdr mh)))))))
          (if (not (null c1)) c1
-           (if-some (pa (expr-i32-bounds ib a))
-             (if-some (pb (expr-i32-bounds ib b))
-               (cons (if (fx< (car pa) (car pb)) (car pa) (car pb))
-                     (if (fx> (cdr pa) (cdr pb)) (cdr pa) (cdr pb)))
-               nil) nil))))
+           (when-some ((pa (expr-i32-bounds ib a)) (pb (expr-i32-bounds ib b)))
+             (cons (if (fx< (car pa) (car pb)) (car pa) (car pb))
+                   (if (fx> (cdr pa) (cdr pb)) (cdr pa) (cdr pb)))))))
       (_ nil)))
 
   ;; Collect immutable `TI32` interval bounds across hoisted statement list `ss`.
@@ -1151,8 +1119,7 @@
            (ic (car (cdr st)))
            (ie (cdr (cdr st)))
            (s (simplify-iexpr ib ix))
-           (pr (ix-peel-const s rcount acc-elems))
-           (base (car pr))
+           (base-p (ix-peel-const s rcount acc-elems)) (base (car base-p))
            (kc1 (if (and is-const (null (map-get kreg-seen rn)))
                   (map-put kc rn (fx+ (or (map-get kc rn) 0) (if (null base) 2 3)))
                   kc)))
@@ -1161,12 +1128,11 @@
         ((and (es/ix-nontrivial-p base) (es/ix-vars-ok-p base avail))
          (cons kc1 (record-one-ix base avail ic ie)))
         (t
-         (match base
-           ((ir/IAdd a b)
-            (let* ((r1 (record-one-ix a avail ic ie))
-                   (r2 (record-one-ix b avail (car r1) (cdr r1))))
-              (cons kc1 r2)))
-           (_ (cons kc1 (cons ic ie))))))))
+         (if-match (ir/IAdd a b) base
+           (let* ((r1 (record-one-ix a avail ic ie))
+                  (r2 (record-one-ix b avail (car r1) (cdr r1))))
+             (cons kc1 r2))
+           (cons kc1 (cons ic ie)))))))
 
   ;; Scan expression `e` for `KConst` accesses and repeated dynamic `IExpr`s.
   (def- scan-cse-expr ((e ir/Expr) (k-map (map str (pair bool i64))) (ib (map str (pair i64 i64)))
@@ -1260,13 +1226,12 @@
 
   ;; Peel SIB scale multiplier from `IMulc k (IVar vn)` when `k * eb` fits in `{2, 4, 8}`, returning `(ix . scale)`.
   (def peel-sib-scale ((ix ir/IExpr) (eb i64)) -> (pair ir/IExpr i64)
-    (match ix
-      ((ir/IMulc k (ir/IVar vn))
-       (let ((sc (fx* k eb)))
-         (if (or (fx= sc 2) (fx= sc 4) (fx= sc 8))
-           (cons (ir/IVar vn) sc)
-           (cons ix eb))))
-      (_ (cons ix eb))))
+    (if-match (ir/IMulc k (ir/IVar vn)) ix
+      (let ((sc (fx* k eb)))
+        (if (or (fx= sc 2) (fx= sc 4) (fx= sc 8))
+          (cons (ir/IVar vn) sc)
+          (cons ix eb)))
+      (cons ix eb)))
 
   ;; Plan up to `cap` spare-GPR assignments `(kconst-rns . iexpr-cse-pairs)` for an `SFor` body.
   (def collect-for-cse ((body (list ir/Stmt)) (k-map (map str (pair bool i64)))
@@ -1305,9 +1270,7 @@
 
   ;; True when `e` can be loaded cleanly AFTER `c` (preserving `XMM2`/`RAX`) without spilling.
   (def delay-after-c-p ((env (map str ra/LocSlot)) (e ir/Expr) (c-in-xmm bool)) -> bool
-    (match e
-      ((ir/XVar _) t)
-      (_ (and c-in-xmm (simple-leaf-p env e)))))
+    (if-match (ir/XVar _) e t (and c-in-xmm (simple-leaf-p env e))))
 
   ;; Schedule `sl` to be freed after statement index `lu` in pending-free map `pf`.
   (def sched-free ((pf (map i64 (list ra/LocSlot))) (lu i64) (sl ra/LocSlot)) -> (map i64 (list ra/LocSlot))
@@ -1318,7 +1281,7 @@
       -> (pair enc/X64Buf (pair ra/LocPool (map str i64)))
     (if (null rns) (cons b (cons lp kregs))
       (let* ((rn (car rns))
-             (ap (ra/lp-alloc-caps lp (ir/TI64) 0 gcap)) (sl (car ap)) (lp1 (cdr ap)))
+             (sl-p (ra/lp-alloc-caps lp (ir/TI64) 0 gcap)) (sl (car sl-p)) (lp1 (cdr sl-p)))
         (if (ra/LocSlot-is-reg sl)
           (let ((rg (ra/LocSlot-idx sl)))
             (emit-hoist-kconsts (enc/x-lea-rip b rg (cat "Lconst_" rn)) lp1 gcap (cdr rns) (map-put kregs rn rg)))
