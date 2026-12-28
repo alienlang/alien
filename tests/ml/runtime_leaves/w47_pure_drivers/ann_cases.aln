@@ -1,0 +1,165 @@
+;;; ANN indexes of every type through training, growth, saving and loading, and files that are cut, damaged or fail to move.
+
+(module w47_pure_drivers.ann_cases
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w47_pure_drivers.native_kit :as n)
+  (import w47_pure_drivers.ann_session :as a)
+  (export trace-ann)
+
+  ;; The request words, dimension, vectors and training vectors of each index. Its number is part of the seeds.
+  (def- cases () -> (list (tuple (list str) i64 i64 i64))
+    '(#(("flat" "l2" "7") 7 130 0) #(("flat" "ip" "3") 3 0 0) #(("ivf_flat" "ip" "8" "nlist=5" "seed=77" "iters=6") 8 300 300)
+      #(("ivf_pq" "l2" "8" "nlist=5" "m=2" "store=1" "seed=9" "iters=3") 8 300 300)
+      #(("ivf_pq" "ip" "12" "nlist=3" "m=3" "seed=11" "iters=2") 12 270 270)
+      #(("hnsw" "l2" "7" "hnsw_m=5" "efc=37" "seed=12345") 7 200 0) #(("hnsw" "ip" "16" "hnsw_m=16" "efc=40" "seed=3") 16 0 0)))
+
+  ;; Adds vectors done to count - 1 in chunks of growing size, chunk c next.
+  (def- add-chunks! ((s a/Session) (ix int) (x int) (d i64) (ids int) (done i64) (count i64) (c i64)) -> bool !ffi
+    (if (fx>= done count) t
+      (let ((k (n/smaller (nth (fxmod c 6) '(1 2 4 17 64 1000)) (fx- count done))))
+        (n/errno! 123)
+        (a/add! s "add" ix (+ x (fx* (fx* done d) 4)) k (+ ids (fx* done 8)))
+        (add-chunks! s ix x d ids (fx+ done k) count (fx+ c 1)))))
+
+  ;; Builds index id, saves it and loads it copied and mapped. The copy grows and is saved again. The mapping must refuse to.
+  (def- trace-case ((s a/Session) (id i64) (spec (list str)) (d i64) (count i64) (training i64)) -> bool !ffi
+    (k/scope
+      (let* ((ix (a/create s spec)) (x (a/vectors (n/larger count training) d (fx+ (fx* id 7) 3))) (bytes (k/zbuf 8))
+             (ids (k/i64s (k/listing (lambda ((i i64)) -> any (fx+ (fx+ 1000 (fx* id 100000)) (fx+ (fx* i 37) (fxmod i 5)))) (n/larger count 1))))
+             (path (a/file s (cat "case" (str id) ".ann"))) (again (a/file s (cat "case" (str id) "-b.ann"))))
+        (k/chk! "index created" (not (= ix 0)))
+        (if (fx> training 0) (progn (n/errno! 123) (a/train! s "train" ix x training)) nil)
+        (add-chunks! s ix x d ids 0 count 0)
+        (a/mix-index! ix)
+        (n/errno! 123)
+        (a/save! s "save" ix path bytes)
+        (a/mix-file! path)
+        (let* ((copied (a/load! s path nil)) (mapped (a/load! s path t)))
+          (a/mix-index! copied)
+          (a/mix-index! mapped)
+          (if (= copied 0) nil
+            (progn
+              (a/add! s "addloaded" copied (a/vectors 3 d (fx+ 99 id)) 3 (k/i64s (list (fx+ 900000 id) (fx+ 900100 id) (fx+ 900200 id))))
+              (a/save! s "save2" copied again bytes)
+              (a/mix-file! again)))
+          (if (= mapped 0) nil (a/add! s "addmmap" mapped x 1 ids))
+          (a/release! ix)
+          (a/release! copied)
+          (a/release! mapped)))))
+
+  ;; Gives the n bytes at b a fresh checksum.
+  (def- fresh-crc! ((b int) (n i64)) -> bool !ffi
+    (k/w32! (+ b (fx- n 8)) 0 (fxxor (a/crc 4294967295 b (fx- n 16)) 4294967295))
+    t)
+
+  ;; Loads path both ways from the raw bytes cut to every length, and with one and two bytes more.
+  (def- cut-everywhere ((s a/Session) (path int) (raw int) (n i64)) -> bool !ffi
+    (k/scope
+      (let ((longer (k/copy! (k/zbuf (fx+ n 2)) raw n)))
+        (ffi-write-u8 longer n 7)
+        (ffi-write-u8 longer (fx+ n 1) 8)
+        (k/times (cut 0 (fx+ n 3))
+          (n/write-whole! path longer cut)
+          (a/mix-loaded! (a/load! s path nil))
+          (a/mix-loaded! (a/load! s path t))))))
+
+  ;; Changes every step-th byte of the file at good, first alone and then with a fresh checksum, and loads the result. Then
+  ;; loads the good file while each allocation fails in turn.
+  (def- damage ((s a/Session) (good int) (step i64) (every bool)) -> bool !ffi
+    (k/scope
+      (let* ((bad (a/file s "bad.ann")) (raw (n/read-whole good)) (n (k/low32 (k/size raw))) (b (k/buf n)))
+        (if every (cut-everywhere s bad raw n) nil)
+        (k/times (j 0 (fx/ (fx+ n (fx- step 1)) step))
+          (let* ((i (fx* j step)) (odd (fx= (fxand i 1) 1)))
+            (n/flip! (k/copy! b raw n) i (fx+ 1 (fxmod i 251)))
+            (n/write-whole! bad b n)
+            (a/mix-loaded! (a/load! s bad odd))
+            (ffi-write-u8 (k/copy! b raw n) i (k/low8 (fx+ (ffi-read-u8 raw i) (fx+ 1 (fxmod i 17)))))
+            (fresh-crc! b n)
+            (n/write-whole! bad b n)
+            (a/mix-loaded! (a/load! s bad (not odd)))))
+        (k/each (mapped '(nil t))
+          (n/plan! (n/allocs) 0)
+          (let* ((ix (a/load! s good mapped)) (total (k/low32 (k/tally (n/allocs)))))
+            (a/release! ix)
+            (k/times (fail 1 (fx+ total 2))
+              (n/plan! (n/allocs) fail)
+              (let ((ix (a/load! s good mapped))) (n/plan! (n/allocs) 0) (a/mix-loaded! ix))))))))
+
+  ;; A small flat index with every byte damaged and every length, then a graph and a product quantizer at fewer places.
+  (def- trace-damage ((s a/Session)) -> bool !ffi
+    (k/scope
+      (let ((path (a/file s "small.ann")))
+        (let ((ix (a/create s '("flat" "l2" "3"))))
+          (a/add-quietly! s ix (a/vectors 5 3 5) 5 (k/i64s '(3 17 42 100 999)))
+          (a/save-quietly! s ix path)
+          (damage s path 1 t)
+          (a/release! ix))
+        (let ((ix (a/create s '("hnsw" "ip" "5" "hnsw_m=5" "efc=37" "seed=12345"))))
+          (a/add-quietly! s ix (a/vectors 80 5 8) 80 (k/i64s (k/listing (lambda ((i i64)) -> any (fx+ 5000 (fx* i 61))) 80)))
+          (a/save-quietly! s ix path)
+          (damage s path 7 nil)
+          (a/release! ix))
+        (let ((ix (a/create s '("ivf_pq" "l2" "8" "nlist=5" "m=2" "store=1" "seed=9" "iters=3"))) (x (a/vectors 300 8 4)))
+          (a/train-quietly! s ix x 300)
+          (a/add-quietly! s ix x 300 0)
+          (a/save-quietly! s ix path)
+          (damage s path 13 nil)
+          (a/release! ix)))))
+
+  ;; Transfers of a few bytes at a time, then every read failing as an error and as the end of the file, every write, fsync
+  ;; and mmap. A failed save leaves the old file.
+  (def- trace-io-failures ((s a/Session)) -> bool !ffi
+    (k/scope
+      (let ((ix (a/create s '("ivf_flat" "ip" "8" "nlist=5" "seed=77" "iters=3"))) (x (a/vectors 60 8 17)) (path (a/file s "io.ann")) (bytes (k/zbuf 8)))
+        (a/train! s "iotrain" ix x 60)
+        (a/add! s "ioadd" ix x 60 0)
+        (n/use! 'short-io t)
+        (a/save! s "shortsave" ix path bytes)
+        (a/mix-file! path)
+        (a/mix-loaded! (a/load! s path nil))
+        (n/plan! (n/reads) 0)
+        (a/release! (a/load! s path nil))
+        (let ((reads (k/low32 (k/tally (n/reads)))))
+          (k/each (eof '(nil t))
+            (n/use! 'read-eof eof)
+            (k/times (fail 1 (fx+ reads 2))
+              (n/plan! (n/reads) fail)
+              (let ((ix (a/load! s path nil))) (n/plan! (n/reads) 0) (a/mix-loaded! ix)))))
+        (n/use! 'read-eof nil)
+        (n/plan! (n/writes) 0)
+        (a/save! s "savecount" ix path bytes)
+        (k/times (fail 1 (fx+ (k/low32 (k/tally (n/writes))) 2))
+          (n/plan! (n/writes) fail)
+          (n/word! bytes 0 777)
+          (a/save! s "failsave" ix path bytes)
+          (n/plan! (n/writes) 0)
+          (a/mix-file! path))
+        (n/use! 'fsync-fails t)
+        (a/save! s "failfsync" ix path bytes)
+        (n/use! 'fsync-fails nil)
+        (n/use! 'short-io nil)
+        (n/use! 'mmap-fails t)
+        (let ((mapped (a/load! s path t))) (n/use! 'mmap-fails nil) (a/release! mapped))
+        (a/release! ix))))
+
+  ;; Requests that create nothing, and training and adding at the wrong time or with too few vectors.
+  (def- trace-errors ((s a/Session)) -> bool !ffi
+    (k/each (spec '(("x" "l2" "3") ("flat" "x" "3") ("flat" "l2" "0") ("flat" "l2" "3" "bogus=1") ("ivf_pq" "l2" "9" "m=2") ("flat" "l2" "999999")))
+      (a/create s spec))
+    (k/scope
+      (let ((ix (a/create s '("ivf_flat" "l2" "4" "nlist=9"))) (x (a/vectors 300 4 3)))
+        (a/train! s "trainfew" ix x 8)
+        (a/train! s "train" ix x 100)
+        (a/add! s "add0" ix x 0 0)
+        (a/add! s "add" ix x 10 0)
+        (a/train! s "retrain" ix x 100)
+        (a/release! ix)
+        (let ((pq (a/create s '("ivf_pq" "l2" "4" "nlist=2" "m=2")))) (a/train! s "trainpqfew" pq x 255) (a/release! pq)))))
+
+  ;; Every group, in the order of the golden digest.
+  (def trace-ann ((s a/Session)) -> bool !ffi
+    (k/times (id 0 7) (let ((r (nth id (cases)))) (trace-case s id (at r 0) (at r 1) (at r 2) (at r 3))))
+    (trace-io-failures s)
+    (trace-errors s)
+    (trace-damage s)))

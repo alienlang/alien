@@ -1,0 +1,32 @@
+;;; ANN and AWQ loads of ext/ml/alien_ml_rt.c with every reply, error, errno, floating-point flag, file, index buffer and driver
+;;; call in one trace, whose hash must equal the one of the C implementation that the step programs replaced.
+;;; Usage: ann_awq_driver <data directory> <machine>, where machine is what uname -m prints.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w47_pure_drivers.native_kit :as n)
+(import w47_pure_drivers.c_struct :as c)
+(import w47_pure_drivers.ann_session :as a)
+(import w47_pure_drivers.ann_cases :only (trace-ann))
+(import w47_pure_drivers.awq_cases :only (trace-awq))
+(import w47_pure_drivers.ann_leaf_checks :only (check-ann-leaves))
+(import w47_pure_drivers.awq_leaf_checks :only (check-awq-leaves))
+(import w47_pure_drivers.pool_checks :only (check-pool-errno))
+
+(extern-c c-setenv "setenv" ((nm c-str) (value c-str) (replace i32)) -> i32)
+(extern-c c-mkdir "mkdir" ((path c-ptr) (mode u32)) -> i32)
+
+(def main () -> i64 (!io !ffi)
+  (let ((dir (nth 1 (sys-argv))) (machine (nth 2 (sys-argv))))
+    (c-setenv "ALIEN_ML_THREADS" "1" 1)
+    (k/scope
+      (c-mkdir (k/cstr dir) 493)
+      (let ((s (a/open-session dir machine)))
+        (trace-ann s)
+        (trace-awq s)
+        (k/chk! (cat "digest " (n/trace-hex)) (equal (n/trace-hex) "8cb4c774d486f1c1"))
+        (c/put! (a/Session-st s) "RtState.is_cuda" nil)
+        (check-ann-leaves s)
+        (check-awq-leaves s)
+        (check-pool-errno)))
+    (print (cat "ANN_AWQ_LOAD_STEPS_OK checks=" (str (k/checks))))
+    0))

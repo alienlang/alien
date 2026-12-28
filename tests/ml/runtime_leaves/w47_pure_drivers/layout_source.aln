@@ -1,0 +1,44 @@
+;;; Source of module c_layout: the C record layouts and enumerators that a driver names, as rows for the macros of c_struct.aln.
+;;;
+;;; dwarf_reader.aln reads them from the debug information of the linked runtime, so no offset or size is copied by hand. A name
+;;; that the runtime does not define, damaged debug information, or a number that no fixnum holds is an error that says which
+;;; file and which entry it is about.
+
+(module w47_pure_drivers.layout_source
+  (import dwarf_reader :as d)
+  (export layout-source)
+
+  ;; What look finds for entry what of image. Nothing found is an error, and every error starts with both names.
+  (def- found! ((image str) (what str) (look (fn () any !fs-ro))) -> any (!fs-ro !try)
+    (let ((r (xa-try look)))
+      (cond ((not (eq (at r 0) 'ok)) (error (cat "C layout of " what " in " image ": " (str (at r 1)))))
+            ((null (at r 1)) (error (cat "C layout of " what " in " image ": not defined")))
+            (t (at r 1)))))
+
+  ;; Rows (path offset size) of the members paths of record nm.
+  (def- member-rows ((image str) (x d/Dwarf) (nm str) (paths (list str))) -> (list any) (!fs-ro !try)
+    (if (null paths) nil
+      (let ((f (found! image (cat nm "." (car paths)) (lambda () -> any (d/field-of x nm (car paths))))))
+        (cons (list (car paths) (car f) (cdr f)) (member-rows image x nm (cdr paths))))))
+
+  ;; Row (name size member-row ...) of each record in records, which are lists of a name and member paths.
+  (def- record-rows ((image str) (x d/Dwarf) (records (list (list str)))) -> (list any) (!fs-ro !try)
+    (if (null records) nil
+      (let ((nm (car (car records))))
+        (cons (cons nm (cons (found! image nm (lambda () -> any (d/size-of x nm))) (member-rows image x nm (cdr (car records)))))
+              (record-rows image x (cdr records))))))
+
+  ;; Rows (name value) of enumerators.
+  (def- enum-rows ((image str) (x d/Dwarf) (names (list str))) -> (list any) (!fs-ro !try)
+    (if (null names) nil
+      (cons (list (car names) (found! image (car names) (lambda () -> any (small (d/const-of x (car names))))))
+            (enum-rows image x (cdr names)))))
+  ;; v, which must be nil or a fixnum: the drivers compare and store enumerators as such.
+  (def- small ((v (? int))) -> (? i64)
+    (cond ((null v) nil) ((fixnump v) v) (t (error (cat "the value " (str v) " is not between -2^60 and 2^60 - 1")))))
+
+  ;; Source of module c_layout for the linked file image.
+  (def layout-source ((image str) (records (list (list str))) (enumerators (list str))) -> str (!fs-ro !try)
+    (let ((x (found! image "every record" (lambda () -> any (d/dwarf-new (d/load-image image))))))
+      (cat "(module c_layout (export c-records c-enumerators)\n  (def c-records () -> (list any) '" (str (record-rows image x records))
+           ")\n  (def c-enumerators () -> (list any) '" (str (enum-rows image x enumerators)) "))\n"))))

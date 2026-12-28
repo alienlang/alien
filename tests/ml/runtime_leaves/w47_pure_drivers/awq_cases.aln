@@ -1,0 +1,179 @@
+;;; AWQ and symmetric GPTQ loads from a small SafeTensors file on a CUDA driver that copies at once and fails every call in
+;;; turn.
+
+(module w47_pure_drivers.awq_cases
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w47_pure_drivers.native_kit :as n)
+  (import w47_pure_drivers.c_struct :as c)
+  (import w47_pure_drivers.ann_session :as a)
+  (export trace-awq use-cuda! open-model! close-model! sym-load? prepare! Prepared Prepared-ok open-read close-read!)
+
+  (extern-c c-sym-load "c_rt_awq_sym_exec_proj"
+    ((st c-ptr) (s c-ptr) (f c-ptr) (iw i32) (iz i32) (isc i32) (igi i32) (r0 u64) (nr u64) (c0 u64) (nc u64) (scales c-ptr) (packed u64)
+     (row u32) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c c-prepare "c_rt_awq_st_prepare_projs"
+    ((st c-ptr) (mode i32) (f c-ptr) (toks c-ptr) (count i32) (group i32) (bias i32) (packed c-ptr) (scales c-ptr) (zeros c-ptr) (perm c-ptr)
+     (iw c-ptr) (iz c-ptr) (isc c-ptr) (igi c-ptr) (r0 c-ptr) (nr c-ptr) (c0 c-ptr) (nc c-ptr) (batch c-ptr) (projs c-ptr) (code c-ptr)
+     (msg c-ptr) (mn u64)) -> bool)
+  (extern-c awq-plan "awq_plan" ((fail i64)) -> i64)
+  (extern-c awq-admit "awq_admit" ((rc i64)) -> i64)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-open "open" ((path c-ptr) (flags i32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+
+  ;; cuMemAlloc.
+  (def- on-alloc ((cell int) (n int)) -> i64 !ffi
+    (n/mix 4)
+    (n/mix n)
+    (let ((rc (awq-admit 703))) (if (fx= rc 0) (progn (ffi-write-u64 cell 0 (c-calloc 1 (if (= n 0) 1 n))) 0) rc)))
+  ;; cuMemFree, which frees even when it reports a failure.
+  (def- on-free ((p int)) -> i64 !ffi (progn (n/mix 5) (let ((rc (awq-admit 704))) (c-free p) rc)))
+
+  ;; Gives the session an sm_90 device with the AWQ kernels loaded.
+  (def use-cuda! ((s a/Session)) -> bool !ffi
+    (let ((st (a/Session-st s)))
+      (k/scope (k/copy! (c/at st "RtState.sm_arch") (k/cstr "sm_90") 6))
+      (c/fill! st "RtState" "is_cuda" t "cu.loaded" t "cu.stream" 85 "cu.awq_mod" 9
+        "cu.cuMemcpyHtoDAsync_v2" (n/sym "awq_h2d") "cu.cuStreamSynchronize" (n/sym "awq_join") "cu.cuLaunchKernel" (n/sym "awq_launch")
+        "cu.cuMemAlloc_v2" (ffi-callback on-alloc ((cell c-ptr) (n u64)) -> i32) "cu.cuMemFree_v2" (ffi-callback on-free ((p u64)) -> i32))
+      (k/times (i 0 (c/enum "RT_AWQ_NFNS")) (c/put-at! st "RtState.cu.awq_fn[0]" i (fx+ 100 i)))))
+
+  ;; Tensors of the model: name, SafeTensors dtype (9 I32, 7 F16, 8 BF16), rank, shape and bytes. Projection a has the GPTQ layout
+  ;; and b the AWQ one.
+  (def- tensors () -> (list (tuple str i64 i64 i64 i64 i64))
+    '(#("a.qweight" 9 2 32 24 3072) #("a.qzeros" 9 2 2 3 24) #("a.scales" 7 2 2 24 96) #("a.g_idx" 9 1 256 0 1024)
+      #("b.qweight" 9 2 256 3 3072) #("b.qzeros" 9 2 2 3 24) #("b.scales" 8 2 2 24 96) #("b.g_idx" 9 1 256 0 1024)))
+
+  ;; Element j of tensor i. Variant 1 has a zero point that is not 8, 2 a group index out of order and 3 a NaN scale, all in
+  ;; projection a.
+  (def- element ((i i64) (j i64) (variant i64)) -> i64
+    (cond
+      ((fx= i 1) (if (and (fx= variant 1) (fx= j 3)) 305419896 2004318071))
+      ((fx= i 2) (if (and (fx= variant 3) (fx= j 5)) 32256 (fx+ 15360 (fx* 7 j))))
+      ((fx= i 3) (if (and (fx= variant 2) (fx= j 200)) 0 (fxshr j 7)))
+      ((fx= i 5) 2004318071)
+      ((fx= i 6) (fx+ 16256 (fx* 3 j)))
+      ((fx= i 7) (fxshr j 7))
+      (t (k/low8 (fx+ (fx+ (fx* j 37) (if (fx= i 4) 101 0)) (fx* (fxshr j 8) 7))))))
+  ;; Fills the data of tensor i, whose elements have 1, 4, 2 and 4 bytes for weights, zero points, scales and groups.
+  (def- tensor-data! ((p int) (i i64) (bytes i64) (variant i64)) -> bool !ffi
+    (let ((width (nth (fxand i 3) '(1 4 2 4))))
+      (k/times (j 0 (fx/ bytes width)) (c/store! p (fx* j width) width (element i j variant)))))
+
+  ;; Fills record and data of tensors i on, whose names start at pool and data at offset off. Returns the end of the data.
+  (def- records! ((ts (list (tuple str i64 i64 i64 i64 i64))) (i i64) (record int) (pool int) (data int) (off i64) (variant i64)) -> i64 !ffi
+    (if (null ts) off
+      (let* ((r (car ts)) (nm (at r 0)) (rows (at r 3)) (cols (at r 4)) (end (fx+ off (at r 5))))
+        (ffi-write-bytes pool (len nm) nm)
+        (c/put-at! record "RtStTensor.shape[0]" 1 cols)
+        (c/fill! record "RtStTensor" "name" pool "name_len" (len nm) "dtype" (at r 1) "rank" (at r 2) "shape[0]" rows "begin" off "end" end
+          "numel" (if (fx= (at r 2) 2) (fx* rows cols) rows))
+        (tensor-data! (+ data off) i (at r 5) variant)
+        (records! (cdr ts) (fx+ i 1) (+ record (c/size "RtStTensor")) (+ pool (fx+ (len nm) 1)) data end variant))))
+
+  ;; Opens a file for reading.
+  (def open-read ((path int)) -> i64 !ffi (let ((fd (c-open path 0))) (k/chk! "open for reading" (fx>= fd 0)) fd))
+  ;; Closes a descriptor.
+  (def close-read! ((fd int)) -> bool !ffi (k/chk! "close" (fx= (c-close (k/low32 fd)) 0)))
+
+  ;; Writes a variant of the model to the data directory and maps it. The file record and all it needs live in the open scope.
+  (def open-model! ((s a/Session) (variant i64)) -> int !ffi
+    (let* ((records (k/zbuf (fx* 8 (c/size "RtStTensor")))) (pool (k/zbuf 512)) (data (k/zbuf 65536)) (n (records! (tensors) 0 records pool data 0 variant))
+           (path (a/file s (cat "awq" (str variant) ".bin"))) (_written (n/write-whole! path data n)) (fd (open-read path)) (map (c-mmap 0 n 1 2 fd 0)))
+      (k/chk! "model mapped" (not (= map 18446744073709551615)))
+      (c/make "RtStFile" "shards" (c/make "RtStShard" "fd" fd "map" map "map_len" n "data_len" n) "nshards" 1 "tensors" records "n" 8
+        "name_pool" pool "name_pool_len" 72 "by_name" (k/u32s '(3 0 1 2 7 4 5 6)))))
+  ;; Unmaps a model and closes its file.
+  (def close-model! ((f int)) -> bool !ffi
+    (let ((shard (c/get f "RtStFile.shards")))
+      (k/chk! "model unmapped" (fx= (c-munmap (c/get shard "RtStShard.map") (c/get shard "RtStShard.map_len")) 0))
+      (close-read! (c/get shard "RtStShard.fd"))))
+
+  ;; Loads rows r0 on and columns c0 on of the symmetric projection a into target row r0 and traces the outcome as what.
+  (def- sym-load! ((s a/Session) (what str) (state int) (f int) (r0 i64) (nr i64) (c0 i64) (nc i64) (scales int) (packed int)) -> bool !ffi
+    (let ((ok (c-sym-load (a/Session-st s) state f 0 1 2 3 r0 nr c0 nc scales packed r0 (a/Session-code s) (a/Session-msg s) 256)))
+      (a/note! s what ok)
+      (n/mix-bytes scales 192)
+      ok))
+  ;; Whether all of projection a loads. The error stays in the session.
+  (def sym-load? ((s a/Session) (f int)) -> bool !ffi
+    (with-clean-device s 0
+      (lambda ((state int) (scales int) (packed int)) -> any
+        (c-sym-load (a/Session-st s) state f 0 1 2 3 0 24 0 256 scales packed 0 (a/Session-code s) (a/Session-msg s) 256))))
+
+  ;; Calls run with a new loader state, scale buffer and device block on a session that is not poisoned and has no upload
+  ;; buffer, while driver call fail fails. Frees the upload buffer that run leaves.
+  (def- with-clean-device ((s a/Session) (fail i64) (run (fn (int int int) any !ffi))) -> any !ffi
+    (k/scope
+      (let ((st (a/Session-st s)))
+        (awq-plan fail)
+        (c/fill! st "RtState" "poisoned" nil "cu.awq_qw_buf" 0 "cu.awq_qw_alloc" 0)
+        (let ((r (run (c/make "RtStState") (k/zbuf 192) (k/zbuf 65536))))
+          (c-free (c/get st "RtState.cu.awq_qw_buf"))
+          r))))
+
+  ;; The whole projection and then a slice of it on the same loader state, with driver call fail failing in both.
+  (def- trace-sym ((s a/Session) (f int) (fail i64)) -> bool !ffi
+    (let ((st (a/Session-st s)))
+      (with-clean-device s fail
+        (lambda ((state int) (scales int) (packed int)) -> any
+          (n/errno! 123)
+          (sym-load! s "sym" state f 0 24 0 256 scales packed)
+          (n/mix-bytes packed 4096)
+          (n/mix (c/get state "RtStState.bytes_loaded"))
+          (n/mix (c/get st "RtState.poisoned"))
+          (n/mix (c/get st "RtState.cuda_launches"))
+          (awq-plan fail)
+          (c/put! st "RtState.poisoned" nil)
+          (sym-load! s "symslice" state f 8 16 128 128 scales packed)
+          (n/mix (c/get state "RtStState.bytes_loaded"))))
+      t))
+  ;; The whole projection while allocation fail fails.
+  (def- trace-sym-allocation ((s a/Session) (f int) (fail i64)) -> bool !ffi
+    (with-clean-device s 0
+      (lambda ((state int) (scales int) (packed int)) -> any
+        (n/plan! (n/allocs) fail)
+        (sym-load! s "symalloc" state f 0 24 0 256 scales packed)
+        (n/plan! (n/allocs) 0)
+        (n/mix (c/get state "RtStState.bytes_loaded"))
+        (n/mix (c/get (a/Session-st s) "RtState.poisoned"))))
+    t)
+
+  ;; What a preparation fills in: the batch record, the first projection, and the first of each of the four tensor numbers and
+  ;; four slice bounds.
+  (struct Prepared (ok bool) (batch int) (first int) (numbers (list int)))
+
+  ;; Prepares projection tok in a mode: 0 AWQ, 1 GPTQ, 2 sliced symmetric GPTQ, 3 sliced AWQ. all-slots passes the zero point
+  ;; and permutation slots whether the mode has them or not.
+  (def prepare! ((s a/Session) (mode i64) (f int) (tok str) (all-slots bool)) -> Prepared !ffi
+    (let* ((slot (lambda ((dt i64)) -> int
+                   (c/make "RtSlot" "is_cuda" t "dev_ptr" (k/zbuf 262144) "dtype" dt "numel" 65536 "nbytes" 262144)))
+           (packed (slot (c/enum "DT_U32"))) (scales (slot (c/enum "DT_F32"))) (zeros (slot (c/enum "DT_U8"))) (perm (slot (c/enum "DT_I32")))
+           (iw (k/buf 32)) (iz (k/buf 32)) (isc (k/buf 32)) (igi (k/buf 32)) (r0 (k/zbuf 64)) (nr (k/zbuf 64)) (c0 (k/zbuf 64)) (nc (k/zbuf 64))
+           (batch (c/make "W2gAwqOut")) (projs (k/zbuf (fx* 8 (c/size "W8fAwqProjOut")))) (toks (k/i64s (list (k/cstr tok)))) (_errno (n/errno! 123))
+           (ok (c-prepare (a/Session-st s) mode f toks 1 128 (if (fx= mode 1) 1 0) packed scales (if (and (fx= mode 2) (not all-slots)) 0 zeros)
+                          (if (or all-slots (fx= mode 1)) perm 0) iw iz isc igi r0 nr c0 nc batch projs (a/Session-code s) (a/Session-msg s) 256)))
+      (make-Prepared ok batch projs
+        (if ok (list (k/i32-at iw 0) (k/i32-at iz 0) (k/i32-at isc 0) (k/i32-at igi 0) (n/word r0 0) (n/word nr 0) (n/word c0 0) (n/word nc 0)) nil))))
+  ;; Traces a preparation of projection a or b, sliced in modes 2 and 3.
+  (def- trace-prepare ((s a/Session) (f int) (mode i64)) -> bool !ffi
+    (k/scope
+      (let ((p (prepare! s mode f (nth mode '("b" "a" "a@8:16:128:128" "b@8:16:128:128")) nil)))
+        (a/note! s "prepare" (k/chk! "projection prepared" (Prepared-ok p)))
+        (n/mix-bytes (Prepared-batch p) (c/size "W2gAwqOut"))
+        (n/mix-bytes (Prepared-first p) (c/size "W8fAwqProjOut"))
+        (k/each (v (Prepared-numbers p)) (n/mix v)))))
+
+  ;; Every variant with each of the first seven driver calls failing. The good one also with failing allocations.
+  (def trace-awq ((s a/Session)) -> bool !ffi
+    (use-cuda! s)
+    (k/times (variant 0 4)
+      (k/scope
+        (let ((f (open-model! s variant)))
+          (k/times (fail 0 8) (trace-sym s f fail))
+          (if (fx= variant 0) (k/times (fail 0 10) (trace-sym-allocation s f fail)) nil)
+          (k/times (mode 0 4) (trace-prepare s f mode))
+          (close-model! f))))))

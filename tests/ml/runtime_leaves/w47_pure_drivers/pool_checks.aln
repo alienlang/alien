@@ -1,0 +1,24 @@
+;;; The thread pool sizes itself from cgroup files that a host need not have. Looking for them must keep the caller's errno,
+;;; because the first ANN_ADD makes the pool and its errno is part of the golden digest.
+
+(module w47_pure_drivers.pool_checks
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w47_pure_drivers.native_kit :as n)
+  (import w47_pure_drivers.c_struct :as c)
+  (export check-pool-errno)
+
+  (extern-c limit-cgroup "c_rt_pool_limit_cgroup" ((root c-ptr) (member c-ptr) (v2 bool) (n i32)) -> i32)
+  (extern-c cpu-budget "c_rt_pool_cpu_budget" ((pool c-ptr)) -> i32)
+
+  ;; A cgroup root that no host has, as version 2 and as version 1, limits nothing and keeps errno. So does the budget of a new pool.
+  (def check-pool-errno () -> bool !ffi
+    (k/scope
+      (let ((root (k/cstr "/nonexistent/ml_cg_probe")) (member (k/cstr "/a/b")) (pool (c/make "RtPool")))
+        (k/each (v2 '(t nil))
+          (n/errno! 123)
+          (let* ((limit (limit-cgroup root member v2 4)) (error-number (n/errno-now)))
+            (k/chk! (cat "absent cgroup v" (if v2 "2" "1") " files: limit " (str limit) ", errno " (str error-number))
+              (and (fx= limit 4) (fx= error-number 123)))))
+        (n/errno! 123)
+        (let* ((budget (cpu-budget pool)) (error-number (n/errno-now)))
+          (k/chk! (cat "processor budget " (str budget) ", errno " (str error-number)) (and (fx>= budget 1) (fx= error-number 123))))))))

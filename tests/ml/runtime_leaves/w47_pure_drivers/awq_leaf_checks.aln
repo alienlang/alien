@@ -1,0 +1,147 @@
+;;; The AWQ and symmetric GPTQ planning leaves at the end of readable memory, and the loads around them when a tensor, a shard or
+;;; a work record does not fit.
+
+(module w47_pure_drivers.awq_leaf_checks
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w47_pure_drivers.native_kit :as n)
+  (import w47_pure_drivers.c_struct :as c)
+  (import w47_pure_drivers.ann_session :as a)
+  (import w47_pure_drivers.awq_cases :as q)
+  (export check-awq-leaves)
+
+  (extern-c plan-proj "w2ga_as_proj_at"
+    ((ts c-ptr) (tn i64) (sh c-ptr) (sn i64) (iw i64) (iz i64) (isc i64) (kind i64) (r0 i64) (nr i64) (c0 i64) (nc i64) (out c-ptr) (on i64)
+     (more c-ptr) (mn i64)) -> i64)
+  (extern-c plan-sym "w2ga_as_sym_plans_at"
+    ((ts c-ptr) (tn i64) (sh c-ptr) (sn i64) (iw i64) (iz i64) (isc i64) (igi i64) (r0 i64) (nr i64) (c0 i64) (nc i64) (out c-ptr) (on i64)
+     (more c-ptr) (mn i64)) -> i64)
+  (extern-c row-step "w2ga_as_sym_row_step"
+    ((ts c-ptr) (tn i64) (sh c-ptr) (sn i64) (plans c-ptr) (pn i64) (work c-ptr) (wn i64) (host c-ptr) (hn i64) (dst c-ptr) (dn i64) (igi i64)
+     (c0 i64) (nc i64) (nr i64)) -> i64)
+  (extern-c group-index "w2ga_as_gidx_at" ((ts c-ptr) (tn i64) (sh c-ptr) (sn i64) (igi i64) (c0 i64) (nc i64) (whole i64)) -> i64)
+  (extern-c plan-storage "w2ga_as_storage_at"
+    ((ts c-ptr) (tn i64) (sh c-ptr) (sn i64) (i i64) (part i64) (whole i64) (r0 i64) (nr i64) (c0 i64) (nc i64) (out c-ptr) (on i64)) -> i64)
+  (extern-c find-sym "c_rt_awq_symgptq_lookup"
+    ((f c-ptr) (prefix c-ptr) (rows u64) (cols u64) (iw c-ptr) (iz c-ptr) (isc c-ptr) (igi c-ptr) (n c-ptr) (kk c-ptr) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+
+  (extern-c upload "awq_h2d" ((dst c-ptr) (src c-ptr) (n u64) (stream u64)) -> i32)
+
+  ;; Tensor and shard records of the model and the plans of its symmetric projection, all at unreadable pages.
+  (struct Records (tensors int) (shards int) (plans int))
+  ;; Bytes of the eight tensor records.
+  (def- tensor-bytes () -> i64 (fx* 8 (c/size "RtStTensor")))
+  ;; Bytes of the plans, and of a row program's work record, its host buffer and its scales.
+  (def- plan-bytes () -> i64 256)
+  (def- work-bytes () -> i64 80)
+  (def- host-bytes () -> i64 4096)
+  (def- scale-bytes () -> i64 192)
+  ;; One step of the program that checks zero points and group indices and gathers scales, with room for host and dst bytes.
+  (def- step ((r Records) (w int) (host i64) (dst i64)) -> i64 !ffi
+    (row-step (Records-tensors r) (tensor-bytes) (Records-shards r) (c/size "RtStShard") (Records-plans r) (plan-bytes) w (work-bytes)
+              (n/guarded 0 (host-bytes)) host (n/guarded 0 (scale-bytes)) dst 3 0 256 24))
+  ;; A step with all the room it needs.
+  (def- full-step ((r Records) (w int)) -> i64 !ffi (step r w (host-bytes) (scale-bytes)))
+  ;; A zeroed work record.
+  (def- work () -> int !ffi (n/guarded 0 (work-bytes)))
+  ;; The same records in pages of their own.
+  (def- private-copy ((r Records)) -> Records !ffi
+    (make-Records (n/guarded (Records-tensors r) (tensor-bytes)) (n/guarded (Records-shards r) (c/size "RtStShard")) (n/guarded (Records-plans r) (plan-bytes))))
+
+  ;; Plans one projection, or refuses short records, a tensor number out of range and a missing tensor. Returns the plans.
+  (def- check-plans ((ts int) (sh int)) -> int !ffi
+    (let* ((out (k/zbuf 256)) (one (c/size "RtStTensor")) (shard (c/size "RtStShard")) (plans (k/zbuf 448))
+           (proj (lambda ((bytes i64) (iw i64) (room i64)) -> i64 (plan-proj ts bytes sh shard iw 1 2 2 0 0 0 0 out room (+ out 64) 192))))
+      (k/chk! "projection planned" (fx= (proj (tensor-bytes) 0 64) 0))
+      (k/chk! "tensor table cut in the third record" (fx= (proj (fx- (fx* 3 one) 1) 0 64) -1))
+      (k/chk! "short plan" (fx= (proj (tensor-bytes) 0 63) -1))
+      (k/chk! "tensor number out of range"
+        (fx= (plan-proj ts (tensor-bytes) sh shard (k/imax) 1 2 2 0 0 0 0 out 64 (+ out 64) 192) -1))
+      (let ((zero (n/guarded 0 256)))
+        (k/chk! "row program without plans" (fx= (row-step ts (tensor-bytes) sh shard zero 256 (work) (work-bytes) zero 256 zero 256 -1 0 256 24) -60)))
+      (k/chk! "missing tensors"
+        (and (fx= (group-index ts (tensor-bytes) sh shard 99 0 256 1) 0)
+             (fx= (plan-storage ts (tensor-bytes) sh shard 99 0 0 0 24 0 256 out 64) -1)))
+      (k/chk! "symmetric plans" (fx= (plan-sym ts (tensor-bytes) sh shard 0 1 2 3 0 24 0 256 plans 256 (+ plans 256) 192) 0))
+      plans))
+
+  ;; Work records in a phase of their own or off by one, short plans, buffers that are too small, and records that change after the
+  ;; first step. Case 4 changes nothing: the zeroed host buffer then fails the zero point check.
+  (def- check-rows ((r Records)) -> bool !ffi
+    (k/times (phase 0 15)
+      (let ((op (full-step r (n/set-words! (work) (list 1 phase))))) (k/chk! "row phase" (if (fx= phase 0) (fx> op 0) (fx= op -60)))))
+    (let ((w (work)))
+      (k/chk! "first row step" (fx> (full-step r w) 0))
+      (k/times (i 0 10)
+        (let ((stale (n/guarded w (work-bytes))))
+          (n/word! stale i (mod (+ (n/word stale i) 1) 18446744073709551616))
+          (k/chk! "row record off by one" (fx= (full-step r stale) -60))))
+      (k/chk! "short plans"
+        (fx= (row-step (Records-tensors r) (tensor-bytes) (Records-shards r) (c/size "RtStShard") (Records-plans r) 255 w (work-bytes)
+                       (n/guarded 0 (host-bytes)) (host-bytes) (n/guarded 0 (scale-bytes)) (scale-bytes) 3 0 256 24) -60)))
+    (k/times (case 0 5)
+      (let ((g (private-copy r)) (w (work)))
+        (k/chk! "rows start" (fx> (full-step g w) 0))
+        (cond ((fx= case 2) (n/flip! (Records-plans g) 240 1))
+              ((fx= case 3) (n/flip! (Records-tensors g) (fx+ (fx* 3 (c/size "RtStTensor")) (c/off "RtStTensor.shape[0]")) 1)) (t nil))
+        (k/chk! "row step refused" (fx< (step g w (if (fx= case 0) 11 (host-bytes)) (if (fx= case 1) 191 (scale-bytes))) 0))
+        (k/chk! "the rows cannot go on" (fx= (full-step g w) -60))))
+    (let ((g (private-copy r)) (w (work)))
+      (k/chk! "rows start on another shard" (fx> (full-step g w) 0))
+      (n/flip! (Records-shards g) 24 1)
+      (k/chk! "changed shard" (fx= (full-step g w) -60))))
+
+  ;; The model file with its own tensor records.
+  (def- private-model ((f int)) -> int !ffi
+    (c/fill! (k/copy! (k/buf (c/size "RtStFile")) f (c/size "RtStFile")) "RtStFile"
+      "tensors" (k/copy! (k/buf (tensor-bytes)) (c/get f "RtStFile.tensors") (tensor-bytes))))
+  ;; Tensor i of a model.
+  (def- tensor ((f int) (i i64)) -> int !ffi (+ (c/get f "RtStFile.tensors") (fx* i (c/size "RtStTensor"))))
+
+  ;; Loads with the scales in a shard that ends early, with a group index of the wrong type or shape, and with the wrong target
+  ;; shape.
+  (def- check-loads ((s a/Session) (f int)) -> bool !ffi
+    (k/scope
+      (let* ((g (private-model f)) (shard (c/size "RtStShard")) (shards (k/buf (fx* 2 shard))) (path (a/file s "trunc.bin")))
+        (n/write-whole! path (k/zbuf 16) 16)
+        (let ((fd (q/open-read path)))
+          (k/copy! shards (c/get f "RtStFile.shards") shard)
+          (c/put! (k/copy! (+ shards shard) (c/get f "RtStFile.shards") shard) "RtStShard.fd" fd)
+          (c/put! (tensor g 2) "RtStTensor.shard" 1)
+          (c/fill! g "RtStFile" "shards" shards "nshards" 2)
+          (k/chk! "scales in a truncated shard" (and (not (q/sym-load? s g)) (equal (n/c-text (a/Session-code s)) "ERR_IO")))
+          (q/close-read! fd))))
+    (k/scope
+      (let ((g (private-model f)))
+        (c/put! (tensor g 3) "RtStTensor.dtype" 7)
+        (k/chk! "group index of type F16"
+          (and (not (q/Prepared-ok (q/prepare! s 1 g "a" t))) (fx>= (string-find (n/c-text (a/Session-msg s)) "bad g_idx" 0) 0)))
+        (k/chk! "sliced load with that index" (not (q/Prepared-ok (q/prepare! s 2 g "a@8:16:128:128" nil))))))
+    (k/scope
+      (let ((g (private-model f)))
+        (c/fill! (tensor g 3) "RtStTensor" "shape[0]" 512 "end" (+ (c/get (tensor g 3) "RtStTensor.begin") 2048) "numel" 512)
+        (k/chk! "group index of 512 columns" (not (q/Prepared-ok (q/prepare! s 1 g "a" nil))))))
+    (k/scope
+      (let ((cell (lambda () -> int (k/buf 8))))
+        (k/chk! "wrong number of rows"
+          (and (not (find-sym (private-model f) (k/cstr "a") 999 256 (cell) (cell) (cell) (cell) (cell) (cell) (a/Session-code s) (a/Session-msg s) 256))
+               (fx>= (string-find (n/c-text (a/Session-msg s)) "bad rank" 0) 0))))))
+
+  ;; The driver double copies every byte of an upload and no other, whatever the alignment of the two addresses.
+  (def- check-upload () -> bool !ffi
+    (k/scope
+      (let ((from (k/fill64! (k/buf 32) 32)))
+        (k/times (n 0 20)
+          (let ((block (k/dirty 24 90)) (src (+ from (fxand n 7))))
+            (k/chk! "unaligned upload"
+              (and (fx= (upload (+ block 3) src n 0) 0) (k/same-bytes? (+ block 3) src n) (k/filled? block 90 0 3) (k/filled? block 90 (fx+ n 3) 24))))))))
+
+  ;; Every group on the good model.
+  (def check-awq-leaves ((s a/Session)) -> bool !ffi
+    (q/use-cuda! s)
+    (k/scope
+      (let* ((f (q/open-model! s 0)) (ts (n/guarded (c/get f "RtStFile.tensors") (tensor-bytes))) (sh (n/guarded (c/get f "RtStFile.shards") (c/size "RtStShard")))
+             (plans (check-plans ts sh)))
+        (check-rows (make-Records ts sh (n/guarded plans (plan-bytes))))
+        (check-loads s f)
+        (q/close-model! f)))
+    (check-upload)))

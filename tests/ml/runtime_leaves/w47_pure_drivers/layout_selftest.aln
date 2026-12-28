@@ -1,0 +1,79 @@
+;;; Checks that layout_source.aln writes exact rows, and that it names the file and the entry for everything it cannot write: a
+;;; missing name, a number of 2^60 or more, a typedef that leads back to itself, and a missing or damaged file. The images are
+;;; ELF64 files assembled here byte by byte. The suite runs this before it reads the real runtime.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers --lib-dir tests/ml/runtime_leaves layout_selftest.aln <image>
+
+(import str :as s)
+(import w47_pure_drivers.layout_source :only (layout-source))
+
+;; The bytes of ns.
+(def- raw ((ns (list i64))) -> str (if (null ns) "" (cat (bytes-byte (car ns)) (raw (cdr ns)))))
+;; Text with its terminator.
+(def- zstr ((x str)) -> str (cat x (bytes-byte 0)))
+
+;; Abbreviations: 1 unit, 2 struct, 3 member, 4 base type, 5 enumeration, 6 enumerator, 7 typedef. Numbers under test have 8 bytes.
+(def- abbrevs () -> str
+  (raw '(1 17 1 3 8 0 0  2 19 1 3 8 11 7 0 0  3 13 0 3 8 73 19 56 7 0 0  4 36 0 3 8 11 11 0 0  5 4 1 11 11 0 0  6 40 0 3 8 28 7 0 0
+         7 22 0 3 8 73 19 0 0  0)))
+;; A DWARF 4 unit with int at 16, typedef T of the type at alias at 22, record S at 29, which has size bytes and the T n at
+;; offset, and the enumerator E of value.
+(def- unit ((alias i64) (size int) (offset int) (value int)) -> str
+  (let ((rest (cat (raw '(4 0 0 0 0 0 8 1)) (zstr "a.c") (raw '(4)) (zstr "int") (raw '(4 7)) (zstr "T") (bytes-u32 alias)
+                   (raw '(2)) (zstr "s") (bytes-u64 size) (raw '(3)) (zstr "n") (bytes-u32 22) (bytes-u64 offset) (raw '(0 7)) (zstr "S") (bytes-u32 29)
+                   (raw '(5 8 6)) (zstr "E")
+                   (bytes-u64 value) (raw '(0 0)))))
+    (cat (bytes-u32 (len rest)) rest)))
+
+;; Section header for sz bytes at off whose name is at nm.
+(def- header ((nm i64) (off i64) (sz i64)) -> str
+  (cat (bytes-u32 nm) (bytes-u32 1) (bytes-u64 0) (bytes-u64 0) (bytes-u64 off) (bytes-u64 sz) (s/repeat (bytes-byte 0) 24)))
+;; An ELF64 executable that holds the unit info: a file header, three sections and four section headers.
+(def- image ((info str)) -> str
+  (let* ((nul (bytes-byte 0)) (abb (abbrevs)) (names (cat nul (zstr ".debug_info") (zstr ".debug_abbrev") (zstr ".shstrtab")))
+         (a (fx+ 64 (len info))) (n (fx+ a (len abb))))
+    (cat (raw '(127 69 76 70 2 1 1)) (s/repeat nul 9) (raw '(2 0 62 0 1 0 0 0)) (s/repeat nul 16) (bytes-u64 (fx+ n (len names)))
+         (raw '(0 0 0 0 64 0 0 0 0 0 64 0 4 0 3 0)) info abb names (s/repeat nul 64) (header 1 64 (len info)) (header 13 a (len abb))
+         (header 27 n (len names)))))
+
+;; Raises unless the module source, or the error, for the file at path is want. A want that starts with "of " is an error about
+;; that entry, and more text may follow it.
+(def- expect! ((path str) (record str) (member str) (enumerator str) (want str)) -> bool (!fs-ro !try)
+  (let* ((r (xa-try (lambda () -> str (layout-source path (list (list record member)) (list enumerator))))) (got (str (at r 1))))
+    (if (if (s/starts-with want "of ") (and (not (eq (at r 0) 'ok)) (s/starts-with got (cat "C layout " want))) (and (eq (at r 0) 'ok) (equal got want))) t
+      (error (cat "layout self-test: got '" got "', expected '" want "'")))))
+;; Writes a unit to path and expects want for S, S.n and E.
+(def- unit-gives! ((path str) (info str) (want str)) -> bool (!fs !fs-ro !try)
+  (write-file path (image info))
+  (expect! path "S" "n" "E" want))
+;; The module source for S.n at offset and E of value.
+(def- source ((offset str) (value str)) -> str
+  (cat "(module c_layout (export c-records c-enumerators)\n  (def c-records () -> (list any) '((\"S\" 64 (\"n\" " offset
+       " 4))))\n  (def c-enumerators () -> (list any) '((\"E\" " value "))))\n"))
+
+;; Values that no fixnum holds: 2^60, 2^62, 2^63 and 2^64 - 1.
+(def- check-large! ((path str) (vs (list int))) -> bool (!fs !fs-ro !try)
+  (if (null vs) t
+    (let ((v (car vs)))
+      (unit-gives! path (unit 16 64 0 v) (cat "of E in " path ": the value " (str v) " is not between -2^60 and 2^60 - 1"))
+      (unit-gives! path (unit 16 v 0 7) (cat "of S in " path ": the size of S. is " (str v) ", which is not below 2^60"))
+      (unit-gives! path (unit 16 64 v 7) (cat "of S.n in " path ": the offset of S.n is " (str v) ", which is not below 2^60"))
+      (check-large! path (cdr vs)))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let ((path (nth 1 (sys-argv))) (good (unit 16 64 4 7)))
+    (expect! (cat path ".gone") "S" "n" "E" (cat "of every record in " path ".gone: "))
+    (unit-gives! path good (source "4" "7"))
+    (unit-gives! path (unit 16 64 4 1152921504606846975) (source "4" "1152921504606846975"))
+    (expect! path "R" "n" "E" (cat "of R in " path ": not defined"))
+    (expect! path "S" "gone" "E" (cat "of S.gone in " path ": not defined"))
+    (expect! path "S" "n" "GONE" (cat "of GONE in " path ": not defined"))
+    (check-large! path '(1152921504606846976 4611686018427387904 9223372036854775808 18446744073709551615))
+    (unit-gives! path (unit 22 64 4 7) (cat "of S.n in " path ": damaged image: endless chain of types"))
+    (expect! path "T" "n" "E" (cat "of T in " path ": damaged image: endless chain of types"))
+    (write-file path (sub (image good) 0 200))
+    (expect! path "S" "n" "E" (cat "of every record in " path ": damaged image: "))
+    (write-file path "not an image")
+    (expect! path "S" "n" "E" (cat "of every record in " path ": "))
+    (print "LAYOUT_SELFTEST_OK")
+    0))
