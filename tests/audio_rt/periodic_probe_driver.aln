@@ -555,11 +555,18 @@
 ;; finished (u32 at 4), and from byte 8 a copy of each of the first 4 events. The log outlives the run, unlike the slab.
 (def- log-bytes () -> i64 104)
 
+;; Events whose copy the log has room for and whose `when` the slab has a word for, at bytes 44 to 59.
+(def- stamp-slots () -> i64 4)
+
+;; Slab word that says a wait of `stamp-process` ran out. It follows the `when` words and is the last of the 64 bytes.
+(def- stamp-late-off () -> i64 60)
+
 ;; Copy the event into the log, and leave its `when` in the slab for `stamp-process`, which the count at byte 40 allows.
+;; Events past `stamp-slots` are only counted.
 (def- stamp-push ((s int) (ev int) (n i64)) -> i64 !ffi
   (let* ((lg (ffi-read-ptr ev 16)) (k (ffi-read-u32 lg 0)))
-    (ffi-copy-at lg (fx+ 8 (fx* k 24)) ev 0 24)
-    (wr-u32 s (fx+ 44 (fx* k 4)) (ffi-read-u32 ev 8))
+    (if (fx< k (stamp-slots))
+      (progn (ffi-copy-at lg (fx+ 8 (fx* k 24)) ev 0 24) (wr-u32 s (fx+ 44 (fx* k 4)) (ffi-read-u32 ev 8))))
     (ffi-atomic-store-rel-u32! lg 0 (fx+ k 1))
     (ffi-atomic-store-rel-u32! s 40 (fx+ k 1))
     0))
@@ -573,10 +580,12 @@
         ((fx= tries 0) nil)
         (t (progn (c-usleep 100) (wait-count p off want (fx- tries 1))))))
 
-;; After the warm-up, wait for both events and play their `when` words as the first two output samples.
+;; After the warm-up, wait for both events and play their `when` words as the first two output samples. Once a period has
+;; waited in vain, which the word at `stamp-late-off` records, the run has failed, so later periods fail without waiting.
 (def- stamp-process ((s int) (in int) (out int) (n i64)) -> i64 !ffi
   (cond ((fx= (count-call s 36) 0) 0)
-        ((not (wait-count s 40 2 10000)) -2)
+        ((not (fx= (ffi-read-u32 s (stamp-late-off)) 0)) -2)
+        ((not (wait-count s 40 2 10000)) (progn (wr-u32 s (stamp-late-off) 1) -2))
         (t (progn (ffi-copy-at (ffi-read-ptr out 0) 0 s 44 8) 0))))
 
 ;; Write event `i` with the given `when` and `group` for the log at `lg`.
