@@ -74,7 +74,7 @@ static int32_t invoke_process_cb(adsp_process_fn fn, void *slab, const float *co
 { return fn(slab, in, out, frames); }
 
 static void *producer_thread_main(void *arg) {
-  producer_ctx_t *p = (producer_ctx_t *)arg;
+  producer_ctx_t *p = arg;
   struct timespec pause = {0, 200000};
   while (!atomic_load_explicit(p->stop_flag, memory_order_acquire) && p->counts.pushed < p->event_count) {
     struct adsp_event ev = p->events[p->counts.pushed];
@@ -87,7 +87,7 @@ static void *producer_thread_main(void *arg) {
 }
 
 static void *audio_thread_main(void *arg) {
-  audio_thread_ctx_t *ctx = (audio_thread_ctx_t *)arg;
+  audio_thread_ctx_t *ctx = arg;
   const adsp_periodic_cfg_t *cfg = ctx->cfg;
   const adsp_kernel_ops_t *ops = ctx->ops;
   periodic_audio *rt = &ctx->telemetry;
@@ -107,7 +107,7 @@ static void *audio_thread_main(void *arg) {
             ops->name ? ops->name : "kernel", cfg->fifo_priority, policy_name(rt->sched_policy));
   }
 
-  memset(ctx->samples, 0, (size_t)cfg->periods * sizeof(*ctx->samples));
+  memset(ctx->samples, 0, cfg->periods * sizeof(*ctx->samples));
   struct timespec now;
   if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) { rt->status = -20; return NULL; }
   uint64_t sched[sizeof(periodic_schedule) / sizeof(uint64_t)];
@@ -131,8 +131,8 @@ static void *audio_thread_main(void *arg) {
     int32_t rc = invoke_process_cb(ops->process, ctx->slab, ctx->in_ptrs, ctx->out_ptrs, cfg->frames);
     if (ctx->leave_cb) ctx->leave_cb();
     if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &clocks[3]) != 0 || clock_gettime(CLOCK_MONOTONIC, &clocks[1]) != 0) { rt->status = -25; break; }
-    if (rc != ADSP_OK) adsp_s_periodic_clear_outputs((const uint64_t *)ctx->out_ptrs, ctx->ch_out, cfg->frames);
-    (void)adsp_s_periodic_record((uint8_t *)&ctx->samples[rt->periods_completed], sizeof(*ctx->samples),
+    if (rc != ADSP_OK) adsp_s_periodic_clear_outputs((const uint8_t *)ctx->out_ptrs, ctx->ch_out * sizeof(*ctx->out_ptrs), cfg->frames);
+    adsp_s_periodic_record((uint8_t *)&ctx->samples[rt->periods_completed], sizeof(*ctx->samples),
                                  (const uint8_t *)clocks, sizeof(clocks), period.v0, period.v1, rc);
     for (uint32_t c = 0u; c < ctx->ch_out; c++) hash = fnv1a_f32_buf(hash, ctx->out_ptrs[c], cfg->frames, &max_abs);
   }
@@ -159,73 +159,73 @@ int32_t adsp_linux_periodic_run(const adsp_kernel_ops_t *ops, const adsp_periodi
   memcpy(&enter_cb, &se, sizeof(enter_cb)); memcpy(&leave_cb, &sl, sizeof(leave_cb));
   if (enter_cb && leave_cb) out_res->interposer_active = 1;
 
-  size_t slab_bytes = ops->slab_bytes(), slab_align = (size_t)adsp_s_periodic_slab_align(slab_bytes, ops->slab_align());
+  size_t slab_bytes = ops->slab_bytes(), slab_align = adsp_s_periodic_slab_align(slab_bytes, ops->slab_align());
   void *slab = NULL;
   if (!slab_align || posix_memalign(&slab, slab_align, slab_bytes) != 0 || !slab) return (out_res->status = -4);
   memset(slab, 0, slab_bytes);
 
   uint32_t ch_in = ops->channels_in(), ch_out = ops->channels_out();
-  float **in_bufs = (float **)calloc(ch_in > 0u ? ch_in : 1u, sizeof(float *));
-  const float **in_views = (const float **)calloc(ch_in > 0u ? ch_in : 1u, sizeof(const float *));
-  float **out_bufs = (float **)calloc(ch_out > 0u ? ch_out : 1u, sizeof(float *));
+  float **in_bufs = calloc(ch_in ? ch_in : 1, sizeof(float *));
+  const float **in_views = calloc(ch_in ? ch_in : 1, sizeof(const float *));
+  float **out_bufs = calloc(ch_out ? ch_out : 1, sizeof(float *));
   adsp_periodic_sample_t *samples = calloc(cfg->periods, sizeof(*samples));
-  uint64_t *execs = (uint64_t *)calloc(cfg->periods, sizeof(uint64_t));
+  uint64_t *execs = calloc(cfg->periods, sizeof(uint64_t));
   int alloc_ok = (in_bufs && in_views && out_bufs && samples && execs);
   for (uint32_t c = 0u; alloc_ok && c < ch_in; c++) {
     void *mem = NULL;
-    if (posix_memalign(&mem, 64u, (size_t)cfg->frames * sizeof(float)) != 0 || !mem) alloc_ok = 0;
+    if (posix_memalign(&mem, 64u, cfg->frames * sizeof(float)) != 0 || !mem) alloc_ok = 0;
     else {
-      in_bufs[c] = (float *)mem; in_views[c] = in_bufs[c];
+      in_bufs[c] = mem; in_views[c] = in_bufs[c];
       for (uint32_t i = 0u; i < cfg->frames; i++) in_bufs[c][i] = 0.25f * sinf(0.05f * (float)(i + 1u) * (float)(c + 1u));
     }
   }
   for (uint32_t c = 0u; alloc_ok && c < ch_out; c++) {
     void *mem = NULL;
-    if (posix_memalign(&mem, 64u, (size_t)cfg->frames * sizeof(float)) != 0 || !mem) alloc_ok = 0;
-    else { out_bufs[c] = (float *)mem; memset(out_bufs[c], 0, (size_t)cfg->frames * sizeof(float)); }
+    if (posix_memalign(&mem, 64u, cfg->frames * sizeof(float)) != 0 || !mem) alloc_ok = 0;
+    else { out_bufs[c] = mem; memset(out_bufs[c], 0, cfg->frames * sizeof(float)); }
   }
   if (!alloc_ok) { out_res->status = -5; goto cleanup; }
   if (ops->init(slab, cfg->sample_rate) != ADSP_OK) { out_res->status = -6; goto cleanup; }
   if (ops->replay_setup && ops->replay_setup(slab, cfg->sample_rate, ops->user_ctx) != ADSP_OK) { out_res->status = -7; goto cleanup; }
   if (ops->prefault(slab) != ADSP_OK) { out_res->status = -13; goto cleanup; }
   if (ops->process(slab, in_views, out_bufs, cfg->frames) != ADSP_OK) { out_res->status = -8; goto cleanup; }
-  adsp_s_periodic_clear_outputs((const uint64_t *)out_bufs, ch_out, cfg->frames);
+  adsp_s_periodic_clear_outputs((const uint8_t *)out_bufs, ch_out * sizeof(*out_bufs), cfg->frames);
   if (ops->init(slab, cfg->sample_rate) != ADSP_OK) { out_res->status = -9; goto cleanup; }
   if (ops->replay_setup && ops->replay_setup(slab, cfg->sample_rate, ops->user_ctx) != ADSP_OK) { out_res->status = -10; goto cleanup; }
 
   int old_cancel = 0;
-  (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
+  pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_cancel);
   _Atomic int stop_prod = 0;
   pthread_t prod_tid, audio_tid;
-  int has_prod = (cfg->producer_events && cfg->producer_event_count > 0u && ops->ring_push_n);
+  int has_prod = (cfg->producer_events && cfg->producer_event_count && ops->ring_push_n);
   producer_ctx_t pctx = { ops, slab, cfg->producer_events, cfg->producer_event_count, cfg->frames, &stop_prod, {0} };
   if (has_prod && pthread_create(&prod_tid, NULL, producer_thread_main, &pctx) != 0) {
-    (void)pthread_setcancelstate(old_cancel, NULL); out_res->status = -11; goto cleanup;
+    pthread_setcancelstate(old_cancel, NULL); out_res->status = -11; goto cleanup;
   }
   audio_thread_ctx_t actx = { .ops = ops, .cfg = cfg, .slab = slab, .in_ptrs = in_views, .out_ptrs = out_bufs,
                               .ch_out = ch_out, .samples = samples, .enter_cb = enter_cb, .leave_cb = leave_cb };
   if (pthread_create(&audio_tid, NULL, audio_thread_main, &actx) != 0) {
-    if (has_prod) { atomic_store_explicit(&stop_prod, 1, memory_order_release); (void)pthread_join(prod_tid, NULL); }
-    (void)pthread_setcancelstate(old_cancel, NULL); out_res->status = -12; goto cleanup;
+    if (has_prod) { atomic_store_explicit(&stop_prod, 1, memory_order_release); pthread_join(prod_tid, NULL); }
+    pthread_setcancelstate(old_cancel, NULL); out_res->status = -12; goto cleanup;
   }
-  periodic_report *report = (periodic_report *)out_res;
+  /* Leaves write this local report; memcpy publishes it. */
+  periodic_report report; memcpy(&report, out_res, sizeof report);
   int audio_join_rc = pthread_join(audio_tid, NULL), prod_join_rc = 0;
   if (has_prod) {
     atomic_store_explicit(&stop_prod, 1, memory_order_release);
     prod_join_rc = pthread_join(prod_tid, NULL);
-    adsp_s_periodic_publish_pushes(report, &pctx.counts);
+    adsp_s_periodic_publish_pushes(&report, &pctx.counts);
   }
-  (void)pthread_setcancelstate(old_cancel, NULL);
-  if (audio_join_rc != 0 || prod_join_rc != 0) { out_res->status = -14; goto cleanup; }
-
+  pthread_setcancelstate(old_cancel, NULL);
+  if (audio_join_rc != 0 || prod_join_rc != 0) { report.status = -14; goto publish; }
   uint32_t final_pos = 0u;
   int pos_ok = (!ops->position || ops->position(slab, &final_pos) == ADSP_OK);
-  periodic_summary sum;
+  union { periodic_summary sum; uint64_t words[sizeof(periodic_summary) / 8]; } sum;
   uint64_t stk[16 * sizeof(periodic_select_frame) / sizeof(uint64_t)];
-  (void)adsp_s_sh_periodic_stats((const uint8_t *)samples, (int64_t)((size_t)cfg->periods * sizeof(*samples)),
-                                 actx.telemetry.periods_completed, execs, (uint64_t *)&sum, stk);
-  (void)adsp_s_periodic_finish(report, &sum, &actx.telemetry, pos_ok, final_pos);
-
+  adsp_s_sh_periodic_stats((const uint8_t *)samples, (int64_t)(cfg->periods * sizeof(*samples)),
+                           actx.telemetry.periods_completed, execs, sum.words, stk);
+  adsp_s_periodic_finish(&report, &sum.sum, &actx.telemetry, pos_ok, final_pos);
+publish: memcpy(out_res, &report, sizeof report);
 cleanup:
   if (in_bufs) { for (uint32_t c = 0u; c < ch_in; c++) free(in_bufs[c]); free(in_bufs); }
   free(in_views);

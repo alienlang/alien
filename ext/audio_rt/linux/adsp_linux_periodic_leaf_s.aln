@@ -289,7 +289,7 @@
       (field-put! periodic_producer full counts (bit-and (+ (field-get periodic_producer full counts) 1) 4294967295))
       (return 0))
     (t
-      (field-put! periodic_producer errors counts 1)
+      (field-put! periodic_producer errors counts (bit-and (+ (field-get periodic_producer errors counts) 1) 4294967295))
       (return -1))))
 
 ;; Publish joined producer counters even if the audio thread failed.
@@ -303,11 +303,12 @@
 (def- output-buffer ((addr i64)) -> (values (ptr u32 mut) i64)
   (return (values addr 0)))
 
-;; Restore silence after warm-up or a failed process callback.
-(def adsp_s_periodic_clear_outputs ((outputs (ptr u64)) (channels i64) (frames i64)) -> i64
-  (let ((ch i64 0))
+;; Restore silence after warm-up or a failed process callback. The slice holds the caller's
+;; LP64 channel table as bytes, eight per channel, so its length alone gives the channel count.
+(def adsp_s_periodic_clear_outputs ((outputs (slice u8)) (frames i64)) -> i64
+  (let ((ch i64 0) (channels i64 (/ (len outputs) 8)))
     (while (< ch channels)
-      (let-mv ((out (ptr u32 mut)) (_ i64)) (call-leaf output-buffer (ptr-load-u64 outputs ch))
+      (let-mv ((out (ptr u32 mut)) (_ i64)) (call-leaf output-buffer (load-u64 outputs (* ch 8)))
         (if (not (ptr-null? out))
           (let ((i i64 0))
             (while (< i frames)

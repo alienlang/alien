@@ -1,0 +1,11 @@
+;;; Test-only unpacker for the periodic leaf's two-word return.
+;;; Neither extern-c nor extern-leaf can declare a (values i64 i64) result, so
+;;; linux_periodic_leaf_s_test.aln appends this file to the exact leaf source
+;;; under test, mutants included, and the hosted driver reads both words.
+
+;; Store the release and deadline that adsp_s_periodic_next returns.
+(def periodic_test_next ((sched (ptr u64 mut)) (target (slice u8 mut)) (out (ptr u64 mut))) -> i64
+  (let-mv ((release i64) (deadline i64)) (call-leaf adsp_s_periodic_next sched target)
+    (ptr-put-u64! out 0 release)
+    (ptr-put-u64! out 1 deadline)
+    (return 0)))
