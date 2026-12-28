@@ -22,7 +22,7 @@
   (list (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
         (cons "rt-al" (list "tests/ml_mobile/runtime/rt_runtime_alien.aln"))
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
-        (cons "size-report" (list "bench/ml_mobile/size_report.aln"))
+        (cons "size-report-par" (list "tests/ml_mobile/test_size_report_par.aln"))
         (cons "models-json" (list "bench/ml_mobile/models.json"))))
 
 ;; Extract suite input path by key.
@@ -1466,7 +1466,7 @@
 (def- case-spec ((root str) (id str) (inputs (list str))) -> (vec any) (!io !fs !fs-ro)
   (let* ((dir (cat root "/" id))
          (argv (if (equal id "size-report")
-                   (list "build/alien-run" "--lib-dir" "lib" (input-of "size-report") "--check")
+                   (list "build/alien-run" "--lib-dir" "lib" (input-of "size-report-par"))
                    (append (list (car (sys-argv)) "--case" id dir) inputs))))
     (if (not (sh/mkdir-p dir)) (error (cat "packer scratch: " dir)) nil)
     (vec dir argv (list (cons "TMPDIR" dir)) nil 900)))
@@ -1482,7 +1482,8 @@
            (if (equal id "size-report")
              (let ((summary (car (reverse (s/split-lines out)))))
                (if (and (stringp summary)
-                        (or (s/starts-with summary "[PASS] size_report:")
+                        (or (s/starts-with summary "[PASS] size_report_par:")
+                            (s/starts-with summary "[PASS] size_report:")
                             (s/starts-with summary "[PASS-WITH-SKIPS] size_report:")))
                  (if (s/contains out "[SKIP]") (tc/skip-mark) 0)
                  nil))

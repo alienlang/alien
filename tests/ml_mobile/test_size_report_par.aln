@@ -1,0 +1,181 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; tests/ml_mobile/test_size_report_par.aln -- verify size_report.aln worker parity, resolver, and clamping.
+;;; Checks: --jobs 1 vs --jobs 4 byte-identical stdout/stderr, --print-jobs exact resolver assertions
+;;; (dynamic CPU-capped default, MLM_TEST_JOBS=32 -> 16, leading zeros, MAKEFLAGS ignored, --jobs precedence),
+;;; invalid inputs exit 2, MLM_SIZE_JOB_TIMEOUT_SECS=03600 accepted, and watchdog marker timeout vs prompt exit 124/137.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Run size_report.aln with optional env pairs and extra args.
+(def- run-sr ((env (list (pair str (? str)))) (args (list str))) -> (vec any) (!exec)
+  (sh/exec-env env (append (list "build/alien-run" "--lib-dir" "lib" "bench/ml_mobile/size_report.aln" "--check") args) ""))
+
+;; Run size_report.aln --print-jobs with optional env pairs and extra args.
+(def- run-pj ((env (list (pair str (? str)))) (args (list str))) -> (vec any) (!exec)
+  (sh/exec-env env (append (list "build/alien-run" "--lib-dir" "lib" "bench/ml_mobile/size_report.aln" "--print-jobs") args) ""))
+
+;; Expected default worker count derived dynamically from the host's visible CPU count: clamp(nproc, 1, 8).
+(def- expected-default-jobs () -> str (!fs-ro !exec)
+  (let ((nc (sh/nproc)))
+    (str (cond ((fx<= nc 0) 8) ((fx> nc 8) 8) (t nc)))))
+
+;; Verify an invalid jobs or timeout specification fails with exit code 2.
+(def- expect-rc2 ((label str) (env (list (pair str (? str)))) (args (list str))) -> i64 (!io !exec)
+  (let* ((r (run-sr env args))
+         (rc (at r 0)))
+    (if (fx= rc 2) 0
+      (progn (print-err (cat "[FAIL] size_report " (cat label (cat ": expected exit 2, got " (str rc))))) 1))))
+
+;; Verify --print-jobs exits 0 and prints the exact expected worker count.
+(def- expect-pj ((label str) (env (list (pair str (? str)))) (args (list str)) (want str)) -> i64 (!io !exec)
+  (let* ((r (run-pj env args))
+         (rc (at r 0))
+         (got (s/trim (at r 1))))
+    (if (and (fx= rc 0) (equal got want)) 0
+      (progn
+        (print-err (cat "[FAIL] size_report --print-jobs "
+                        (cat label (cat ": expected rc=0 jobs=" (cat want (cat ", got rc=" (cat (str rc) (cat " jobs=" got))))))))
+        1))))
+
+;; Run all invalid-input checks for MLM_TEST_JOBS, MLM_SIZE_JOB_TIMEOUT_SECS, and strict --jobs.
+(def- check-invalid-jobs () -> i64 (!io !exec)
+  (fx+ (fx+ (fx+ (expect-rc2 "MLM_TEST_JOBS=0" (list (cons "MLM_TEST_JOBS" "0")) nil)
+                 (expect-rc2 "MLM_TEST_JOBS=-1" (list (cons "MLM_TEST_JOBS" "-1")) nil))
+            (fx+ (expect-rc2 "MLM_TEST_JOBS=abc" (list (cons "MLM_TEST_JOBS" "abc")) nil)
+                 (expect-rc2 "MLM_TEST_JOBS=\" 4\"" (list (cons "MLM_TEST_JOBS" " 4")) nil)))
+       (fx+ (fx+ (expect-rc2 "MLM_TEST_JOBS=0000000000" (list (cons "MLM_TEST_JOBS" "0000000000")) nil)
+                 (expect-rc2 "--jobs=017" nil (list "--jobs" "017")))
+            (fx+ (expect-rc2 "--jobs=32" nil (list "--jobs" "32"))
+                 (fx+ (expect-rc2 "MLM_SIZE_JOB_TIMEOUT_SECS=0" (list (cons "MLM_SIZE_JOB_TIMEOUT_SECS" "0")) nil)
+                      (expect-rc2 "MLM_SIZE_JOB_TIMEOUT_SECS=3601" (list (cons "MLM_SIZE_JOB_TIMEOUT_SECS" "3601")) nil))))))
+
+;; Run exact --print-jobs resolver checks (dynamic default, clamp to 16, leading zeros, MAKEFLAGS ignored, precedence).
+(def- check-print-jobs () -> i64 (!io !fs-ro !exec)
+  (let* ((defj (expected-default-jobs))
+         (f-def (expect-pj "default" (list (cons "MLM_TEST_JOBS" nil) (cons "MAKEFLAGS" nil)) nil defj))
+         (f-env (fx+ (fx+ (expect-pj "MLM_TEST_JOBS=32" (list (cons "MLM_TEST_JOBS" "32") (cons "MAKEFLAGS" nil)) nil "16")
+                          (expect-pj "MLM_TEST_JOBS=22digit" (list (cons "MLM_TEST_JOBS" "1234567890123456789012") (cons "MAKEFLAGS" nil)) nil "16"))
+                     (fx+ (expect-pj "MLM_TEST_JOBS=0000000001" (list (cons "MLM_TEST_JOBS" "0000000001") (cons "MAKEFLAGS" nil)) nil "1")
+                          (expect-pj "--jobs 01" (list (cons "MLM_TEST_JOBS" nil) (cons "MAKEFLAGS" nil)) (list "--jobs" "01") "1"))))
+         (f-mf (fx+ (expect-pj "MAKEFLAGS ignored (-j1)" (list (cons "MLM_TEST_JOBS" nil) (cons "MAKEFLAGS" "-j1")) nil defj)
+                    (expect-pj "MAKEFLAGS ignored (-I quoted -j1)"
+                               (list (cons "MLM_TEST_JOBS" nil) (cons "MAKEFLAGS" "-I \"/tmp/it's\" -j1")) nil defj)))
+         (f-prec (fx+ (expect-pj "--jobs 1 + MLM_TEST_JOBS=0" (list (cons "MLM_TEST_JOBS" "0") (cons "MAKEFLAGS" nil)) (list "--jobs" "1") "1")
+                      (expect-pj "MLM_SIZE_JOB_TIMEOUT_SECS=03600" (list (cons "MLM_SIZE_JOB_TIMEOUT_SECS" "03600") (cons "MLM_TEST_JOBS" nil)) (list "--jobs" "1") "1"))))
+    (fx+ (fx+ f-def f-env) (fx+ f-mf f-prec))))
+
+;; Scratch clang wrapper script used to exercise real watchdog expiry and prompt exit 124/137 probes.
+(def- probe-wrapper-script () -> str
+  (cat "#!/bin/sh\n"
+       "case \"$*\" in\n"
+       "  *--target=aarch64-linux-gnu*)\n"
+       "    case \"$MLM_TEST_PROBE_MODE\" in\n"
+       "      hang) trap '' TERM; sleep 5; exit 0 ;;\n"
+       "      exit124) exit 124 ;;\n"
+       "      exit137err) echo \"killed-msg\" >&2; exit 137 ;;\n"
+       "    esac\n"
+       "    ;;\n"
+       "esac\n"
+       "exec \"$MLM_REAL_CLANG\" \"$@\"\n"))
+
+;; Find tool via env var (path or PATH lookup) or default PATH lookup (matches bench/ml_mobile/size_report.aln).
+(def- find-tool ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
+  (let ((ev (sh/getenv-or env-name "")))
+    (cond
+      ((and (fx> (len ev) 0) (sh/exec-p ev)) ev)
+      ((fx> (len ev) 0)
+       (let ((w (sh/which ev))) (if (not (null w)) w (sh/which bin-name))))
+      (t (sh/which bin-name)))))
+
+;; Build a typed env override pair that sets k=v.
+(def- env-set ((k str) (v str)) -> (pair str (? str)) (cons k v))
+
+;; Build a typed env override pair that unsets k.
+(def- env-unset ((k str)) -> (pair str (? str)) (cons k nil))
+
+;; Run one watchdog probe case and verify exit code 1 plus required/forbidden stderr substrings.
+(def- run-probe-case ((label str) (wrap str) (real-cl str) (mode str) (jobs-arg str)
+                      (must-have str) (must-not str)) -> i64 (!io !exec)
+  (let* ((env (list (env-set "MLM_SIZE_JOB_TIMEOUT_SECS" "1")
+                    (env-unset "MLM_TEST_JOBS")
+                    (env-set "MLM_CLANG" wrap)
+                    (env-set "MLM_REAL_CLANG" real-cl)
+                    (env-set "LLD" wrap)
+                    (env-unset "WASM_LD")
+                    (env-set "MLM_TEST_PROBE_MODE" mode)))
+         (r (run-sr env (list "--jobs" jobs-arg)))
+         (rc (at r 0))
+         (err (at r 2))
+         (ok-rc (fx= rc 1))
+         (ok-has (s/contains err must-have))
+         (ok-not (or (fx= (len must-not) 0) (not (s/contains err must-not)))))
+    (if (and ok-rc ok-has ok-not) 0
+      (progn
+        (print-err (cat "[FAIL] size_report watchdog "
+                        (cat label
+                             (cat ": rc="
+                                  (cat (str rc)
+                                       (cat " stderr=" (s/trim err)))))))
+        1))))
+
+;; Verify real 1s watchdog expiry writes the marker, while prompt exit 124/137 never reports timed out.
+;; Returns (fails . skips).
+(def- check-watchdog-probes () -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let ((tbin (sh/find-timeout))
+        (real-cl (find-tool "MLM_CLANG" "clang")))
+    (cond
+      ((null tbin) (print "[SKIP] size_report watchdog probes: timeout/gtimeout not found") (cons 0 1))
+      ((null real-cl) (print "[SKIP] size_report watchdog probes: clang not found") (cons 0 1))
+      (t (let ((dir (sh/mktemp-dir "mlm-sr-tmo")))
+           (if (null dir)
+             (progn (print-err "[FAIL] size_report watchdog: mktemp-dir failed") (cons 1 0))
+             (let ((tr (xa-try (lambda () -> i64
+                         (let* ((wrap (sh/path-join dir "clang_wrap.sh"))
+                                (_w (write-file wrap (probe-wrapper-script)))
+                                (ch (sh/exec-cmd (list "chmod" "755" wrap) "")))
+                           (if (not (fx= (at ch 0) 0))
+                             (progn (print-err "[FAIL] size_report watchdog: chmod failed") 1)
+                             (fx+ (run-probe-case "1s-timeout" wrap real-cl "hang" "2"
+                                                  "timed out after 1s (exit 124)" "")
+                                  (fx+ (run-probe-case "prompt-exit124" wrap real-cl "exit124" "1"
+                                                       "exit 124" "timed out")
+                                       (run-probe-case "prompt-exit137-stderr" wrap real-cl "exit137err" "1"
+                                                       "killed-msg (exit 137)" "timed out")))))))))
+               (sh/rm-rf dir)
+               (if (eq (at tr 0) 'ok) (cons (at tr 1) 0)
+                 (progn (print-err (cat "[FAIL] size_report watchdog: " (str (at tr 1)))) (cons 1 0))))))))))
+
+;; Verify --jobs 1 vs --jobs 4 byte-identical output, resolver rules, clamping, and watchdog marker behavior.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((r1 (run-sr (list (cons "MLM_TEST_JOBS" nil)) (list "--jobs" "1")))
+         (r4 (run-sr (list (cons "MLM_TEST_JOBS" nil)) (list "--jobs" "4")))
+         (r32 (run-sr (list (cons "MLM_TEST_JOBS" "32")) nil))
+         (o1 (at r1 1)) (e1 (at r1 2))
+         (o4 (at r4 1)) (e4 (at r4 2))
+         (o32 (at r32 1)) (e32 (at r32 2))
+         (f-bad (check-invalid-jobs))
+         (f-pj (check-print-jobs))
+         (wd (check-watchdog-probes))
+         (f-wd (car wd))
+         (s-wd (cdr wd))
+         (f-run (if (and (fx= (at r1 0) 0) (fx= (at r4 0) 0) (fx= (at r32 0) 0)) 0
+                  (progn (print-err (cat "[FAIL] size_report parity exit codes: j1="
+                                         (cat (str (at r1 0))
+                                              (cat " j4=" (cat (str (at r4 0))
+                                                               (cat " env32=" (str (at r32 0))))))))
+                         1)))
+         (f-par (if (and (equal o1 o4) (equal e1 e4)) 0
+                  (progn (print-err "[FAIL] size_report parity: --jobs 1 vs --jobs 4 output mismatch") 1)))
+         (f-clm (if (and (equal o1 o32) (equal e1 e32)) 0
+                  (progn (print-err "[FAIL] size_report clamp: MLM_TEST_JOBS=32 output mismatch") 1)))
+         (fails (fx+ (fx+ f-bad f-pj) (fx+ f-wd (fx+ f-run (fx+ f-par f-clm))))))
+    (if (fx> (len (s/trim o4)) 0) (print (s/trim o4)) nil)
+    (if (fx= fails 0)
+      (progn
+        (if (fx> s-wd 0)
+          (print (cat "[PASS-WITH-SKIPS] size_report_par: --jobs 1 == --jobs 4 byte-identical, --print-jobs exact (dynamic default, 32->16, leading zeros, MAKEFLAGS ignored), invalid rejected ("
+                      (cat (str s-wd) " skipped check(s) above are NOT verified)")))
+          (print "[PASS] size_report_par: --jobs 1 == --jobs 4 byte-identical, --print-jobs exact (dynamic default, 32->16, leading zeros, MAKEFLAGS ignored), watchdog marker exact, invalid rejected"))
+        0)
+      1)))

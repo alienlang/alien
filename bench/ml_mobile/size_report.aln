@@ -6,12 +6,309 @@
 ;;; (size -m section sum + otool -l __LINKEDIT growth with ampk_apple.m) when running on macOS, and
 ;;; real Android NDK aarch64-linux-android35 stripped libampk.so (with ampk_jni.c and 16 KiB LOAD
 ;;; alignment) when ANDROID_NDK_HOME / ANDROID_NDK is set. Missing optional toolchains print [SKIP].
-;;; Usage: size_report.aln [--check]
+;;; Usage: size_report.aln [--check] [--jobs N] [--print-jobs]
+;;; Bounded parallelism: --jobs (1..16) > MLM_TEST_JOBS (positive, clamped <=16) > nproc (1..8).
+;;; Per-job timeout defaults to 120s (override via MLM_SIZE_JOB_TIMEOUT_SECS in 1..3600).
 
-(import sh :as sh)
-(import devtools.mlm_wasm_build :as mwb)
 (import devtools.ml_mobile_metal :as shader)
+(import devtools.mlm_wasm_build :as mwb)
+(import sh :as sh)
 (import str :as s)
+
+;; Parallel subprocess job tuple matching sh/run-parallel: #(id argv env-pairs cwd timeout-secs).
+(type SrJob (tuple str (list str) (? (list (pair str (? str)))) (? str) (? i64)))
+
+;; Subprocess result tuple with watchdog timeout flag: #(id rc stdout stderr dt-ms timed-out).
+(type SrRes (tuple str i64 str str i64 bool))
+
+;; Raw result tuple returned by sh/run-parallel: #(id rc stdout stderr dt-ms).
+(type RawRes (tuple str i64 str str i64))
+
+;; Index of parallel results keyed by unique job id.
+(type SrMap (map str SrRes))
+
+;; A planned unit compile batch: job id, source path (for error text), and output object path.
+(struct UnitJob (id str) (src str) (out str))
+
+;; A planned component link: name, output path, link job id, and component unit jobs.
+(struct CompPlan (name str) (out str) (link-id str) (units (list UnitJob)))
+
+;; A planned profile build: name, target-specific flags, output path, link job id, and unit jobs.
+(struct ProfPlan (name str) (prof str) (wimp i64) (exps (list str)) (out str) (link-id str) (units (list UnitJob)))
+
+;; A planned AArch64 report (paths and job ids for Phase 2/3/4).
+(struct A64Plan (dir str) (fs-ids (list str)) (fs-outs (list str)) (e10-ids (list str)) (e10-outs (list str))
+                (wt-ids (list str)) (wt-outs (list str)) (piece-id str) (piece-out str)
+                (tail-id str) (tail-out str) (ffi-id str) (ffi-out str)
+                (enc-id str) (enc-out str) (enc-nm-id str) (nm-bin (? str))
+                (open-h-id str) (open-h-out str) (pool-h-id str) (pool-h-out str)
+                (pool-hs-id str) (pool-hs-out str) (size-c-id str) (size-a-id str) (sz-bin (? str))
+                (fs-so-id str) (fs-so-out str) (comps (list CompPlan)) (profs (list ProfPlan)))
+
+;; A planned Wasm32 report (paths and job ids for Phase 2/3/4).
+(struct WasmPlan (dir str) (e10-ids (list str)) (e10-outs (list str))
+                 (view-id str) (view-out str) (piece-id str) (piece-out str)
+                 (layout-id str) (layout-out str) (proto-id str) (proto-out str)
+                 (fp-id str) (fp-out str) (wt-ids (list str)) (wt-outs (list str))
+                 (comps (list CompPlan)) (profs (list ProfPlan)))
+
+;; A planned Apple target (macos or ios).
+(struct AppleTgtPlan (tag str) (dir str) (sdk (list str)) (op-min str) (apple-tgt str)
+                     (t-units (list UnitJob)) (s-units (list UnitJob)) (v-units (list UnitJob)) (f-units (list UnitJob))
+                     (fs-ids (list str)) (fs-outs (list str)) (wt-ids (list str)) (wt-outs (list str))
+                     (mtl-nat-id str) (mtl-nat-out str) (mtl-q-out str) (math-l-out str)
+                     (e10-ids (list str)) (e10-outs (list str))
+                     (ap-id str) (ap-out str) (mtl-id str) (mtl-out str) (entry-id str) (entry-out str))
+
+;; A planned Android NDK report.
+(struct AndroidPlan (dir str) (acc-cc str) (strip-bin str) (ro-bin str)
+                    (t-units (list UnitJob)) (s-units (list UnitJob)) (v-units (list UnitJob)) (f-units (list UnitJob))
+                    (fs-ids (list str)) (fs-outs (list str)) (jni-nat-id str) (jni-nat-out str)
+                    (jni-txt-id str) (jni-txt-out str) (wt-ids (list str)) (wt-outs (list str))
+                    (e10-ids (list str)) (e10-outs (list str)) (jni-obj-id str) (jni-obj-out str))
+
+;; Parsed CLI flags for size_report.aln.
+(struct CliOpts (ok bool) (jobs (? i64)) (print-jobs bool))
+
+;; Default per-job wall deadline in seconds (finite bound so hung jobs cannot stall forever).
+(def- default-job-timeout-secs () -> i64 120)
+
+;; Shell wrapper run under timeout/gtimeout: writes watchdog marker ($1) only when TERM/INT/HUP fires,
+;; runs cmd in its own pgrp (set -m), escalates TERM -> 2s grace -> KILL to the whole group, and reaps
+;; any lingering group members on exit.
+(def- pgrp-timeout-script () -> str
+  (cat "set -m; m=\"$1\"; shift; rm -f \"$m\"; p=\"\"; "
+       "trap ': > \"$m\"; if [ -n \"$p\" ]; then kill -TERM -- -\"$p\" 2>/dev/null || true; sleep 2; "
+       "kill -KILL -- -\"$p\" 2>/dev/null || true; fi; exit 124' TERM INT HUP; "
+       "\"$@\" & p=$!; wait \"$p\"; rc=$?; kill -KILL -- -\"$p\" 2>/dev/null || true; exit \"$rc\""))
+
+;; Wrap a command argv with timeout/gtimeout, watchdog marker file, and process-group SIGKILL escalation.
+(def- wrap-timed-argv ((tbin str) (tsecs i64) (marker str) (argv (list str))) -> (list str)
+  (cons tbin (cons "-k" (cons "5" (cons "--" (cons (str tsecs)
+    (cons "/bin/sh" (cons "-c" (cons (pgrp-timeout-script) (cons "--" (cons marker argv)))))))))))
+
+;; Build a sh/run-parallel job spec inheriting parent env/cwd with a finite per-job deadline.
+(def- make-job ((id str) (argv (list str))) -> SrJob (vec id argv nil nil (default-job-timeout-secs)))
+
+;; Stamp timeout wrapper + marker file across every job in a batch (returns wrapped-specs . marker-paths).
+(def- apply-job-timeout ((specs (list SrJob)) (tbin str) (tsecs i64) (tdir str) (idx i64)
+                         (acc (list SrJob)) (mks (list str))) -> (pair (list SrJob) (list str))
+  (if (null specs)
+    (cons (reverse acc) (reverse mks))
+    (let* ((sp (car specs))
+           (mk (cat tdir "/" (str idx) ".to"))
+           (wsp (vec (at sp 0) (wrap-timed-argv tbin tsecs mk (at sp 1)) (at sp 2) (at sp 3) (fx+ tsecs 6))))
+      (apply-job-timeout (cdr specs) tbin tsecs tdir (fx+ idx 1) (cons wsp acc) (cons mk mks)))))
+
+;; Strip per-job timeout deadlines when timeout/gtimeout is unavailable (so sh/run-parallel runs cleanly).
+(def- strip-job-timeout ((specs (list SrJob)) (acc (list SrJob))) -> (list SrJob)
+  (if (null specs) (reverse acc)
+    (let ((sp (car specs)))
+      (strip-job-timeout (cdr specs) (cons (vec (at sp 0) (at sp 1) (at sp 2) (at sp 3) nil) acc)))))
+
+;; Create an isolated subdirectory for a parallel job or target; fail closed if mkdir fails.
+(def- mk-job-dir ((parent str) (tag str)) -> str (!fs)
+  (let ((p (cat parent "/" tag))) (if (sys-mkdir p) p (error (cat "size_report: mkdir failed: " p)))))
+
+;; Run jobs sequentially when --jobs=1 (no worker thread spawn).
+(def- run-serial-loop ((specs (list SrJob)) (acc (list RawRes))) -> (list RawRes) (!io !fs-ro !exec)
+  (if (null specs) (reverse acc)
+    (let* ((sp (car specs)) (r (sh/exec-cmd (at sp 1) "")))
+      (run-serial-loop (cdr specs) (cons (vec (at sp 0) (at r 0) (at r 1) (at r 2) 0) acc)))))
+
+;; Attach watchdog timeout marker state to raw subprocess results.
+(def- attach-timed-out ((rs (list RawRes)) (mks (? (list str))) (acc (list SrRes))) -> (list SrRes) (!fs-ro)
+  (if (null rs)
+    (reverse acc)
+    (let* ((r (car rs))
+           (to (if (null mks) nil (sh/file-p (car mks))))
+           (nmk (if (null mks) nil (cdr mks))))
+      (attach-timed-out (cdr rs) nmk (cons (vec (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) to) acc)))))
+
+;; Index parallel results by unique job id.
+(def- index-res-loop ((rs (list SrRes)) (acc SrMap)) -> SrMap
+  (if (null rs) acc (let ((r (car rs))) (index-res-loop (cdr rs) (put acc (at r 0) r)))))
+
+;; Verify returned result ids match submitted job ids 1-to-1 in exact order.
+(def- verify-job-ids ((jobs (list SrJob)) (rs (list SrRes))) -> bool
+  (cond ((and (null jobs) (null rs)) t)
+        ((or (null jobs) (null rs)) nil)
+        ((equal (at (car jobs) 0) (at (car rs) 0)) (verify-job-ids (cdr jobs) (cdr rs)))
+        (t nil)))
+
+;; Fail closed immediately if any worker actor crashed in sh/run-parallel instead of treating it as tool stderr.
+(def- fail-if-worker-crashed ((rs (list SrRes))) -> bool
+  (if (null rs) t
+    (let ((r (car rs)))
+      (if (s/contains (at r 3) "run-parallel: worker crashed:")
+        (error (cat (at r 0) (cat ": " (at r 3))))
+        (fail-if-worker-crashed (cdr rs))))))
+
+;; Execute a batch of independent subprocess jobs with bounded concurrency and fail-closed checks.
+;; When tbin is nil (plain host without timeout/gtimeout), runs jobs without per-job timeout wrappers.
+(def- run-job-batch ((jobs i64) (tbin (? str)) (tsecs i64) (specs (list SrJob))) -> SrMap
+  (!io !fs !fs-ro !exec !actors !try)
+  (if (null specs)
+    (make-map)
+    (let ((tdir (if (null tbin) nil (sh/mktemp-dir "mlm-tmo"))))
+      (if (and (not (null tbin)) (null tdir))
+        (error "size_report: mktemp-dir failed for timeout markers")
+        (let ((tr (xa-try (lambda () -> SrMap
+                    (let* ((pair (if (null tbin)
+                                   (cons (strip-job-timeout specs nil) nil)
+                                   (apply-job-timeout specs tbin tsecs tdir 0 nil nil)))
+                           (run-specs (car pair))
+                           (mks (cdr pair))
+                           (raw (if (fx<= jobs 1)
+                                  (run-serial-loop run-specs nil)
+                                  (sh/run-parallel jobs run-specs)))
+                           (rs (attach-timed-out raw mks nil)))
+                      (if (not (verify-job-ids run-specs rs))
+                        (error "size_report: parallel worker result identity mismatch")
+                        (progn (fail-if-worker-crashed rs) (index-res-loop rs (make-map)))))))))
+          (if (not (null tdir)) (sh/rm-rf tdir) nil)
+          (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1)))))))))
+
+;; Lowercase one ASCII byte (A..Z -> a..z).
+(def- ascii-byte-lower ((c i64)) -> i64
+  (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+
+;; Check whether hay matches lowercase ASCII needle starting at pos.
+(def- match-ci-at ((hay str) (needle str) (pos i64) (j i64) (m i64)) -> bool
+  (cond ((fx>= j m) t)
+        ((fx= (ascii-byte-lower (byte hay (fx+ pos j))) (byte needle j))
+         (match-ci-at hay needle pos (fx+ j 1) m))
+        (t nil)))
+
+;; Case-insensitive ASCII substring search (needle must be lowercase ASCII).
+(def- contains-ci-loop ((hay str) (needle str) (pos i64) (lim i64) (m i64)) -> bool
+  (cond ((fx> pos lim) nil)
+        ((match-ci-at hay needle pos 0 m) t)
+        (t (contains-ci-loop hay needle (fx+ pos 1) lim m))))
+
+;; True iff hay contains lowercase ASCII needle (case-insensitive).
+(def- contains-ci-p ((hay str) (needle str)) -> bool
+  (let ((n (len hay)) (m (len needle)))
+    (if (fx> m n) nil (contains-ci-loop hay needle 0 (fx- n m) m))))
+
+;; True iff stderr reports an unsupported/unknown Clang target (and NOT a worker crash or exec/timeout error).
+(def- unsupported-target-err-p ((err str)) -> bool
+  (and (not (contains-ci-p err "run-parallel:"))
+       (not (contains-ci-p err "size_report:"))
+       (or (contains-ci-p err "unknown target triple")
+           (contains-ci-p err "unable to create target")
+           (contains-ci-p err "no available targets are compatible")
+           (contains-ci-p err "unsupported target")
+           (contains-ci-p err "does not support target"))))
+
+;; Format a non-empty failure reason; only reports timeout when the watchdog marker fired.
+(def- fail-reason ((rc i64) (err str) (tsecs i64) (timed-out bool)) -> str
+  (let ((em (s/trim err)))
+    (cond
+      (timed-out
+       (let ((base (cat "timed out after " (cat (str tsecs) (cat "s (exit " (cat (str rc) ")"))))))
+         (if (fx> (len em) 0) (cat base (cat ": " em)) base)))
+      ((fx> (len em) 0)
+       (if (or (fx= rc 124) (fx>= rc 128)) (cat em (cat " (exit " (cat (str rc) ")"))) em))
+      (t (cat "exit " (str rc))))))
+
+;; Format a non-empty failure reason for a SrRes tuple.
+(def- job-fail-reason ((r SrRes) (tsecs i64)) -> str (fail-reason (at r 1) (at r 3) tsecs (at r 5)))
+
+;; Format a non-empty failure reason for a #(rc stdout stderr timed-out) vector.
+(def- vec-fail-reason ((v (vec any)) (tsecs i64)) -> str (fail-reason (at v 0) (at v 2) tsecs (at v 3)))
+
+;; Interpret a target probe result: t if supported, nil only if Clang genuinely lacks the target, else fail closed.
+(def- probe-target-ok ((pm SrMap) (id str) (tsecs i64)) -> bool
+  (if (not (has pm id)) (error (cat "target probe " (cat id " missing result")))
+    (let* ((r (get pm id)) (rc (at r 1)) (err (at r 3)) (to (at r 5)))
+      (cond
+        ((fx= rc 0) t)
+        ((and (not to) (fx>= rc 1) (fx< rc 124) (unsupported-target-err-p err)) nil)
+        (t (error (cat "target probe " (cat id (cat " failed: " (fail-reason rc err tsecs to))))))))))
+
+;; Look up a job result by id, failing closed if absent.
+(def- res-lookup ((rm SrMap) (id str)) -> SrRes
+  (if (has rm id) (get rm id) (vec id 1 "" (cat "size_report: missing job result " id) 0 nil)))
+
+;; Convert a SrRes tuple into a #(rc stdout stderr timed-out) vector.
+(def- res-exec-vec ((r SrRes)) -> (vec any) (vec (at r 1) (at r 2) (at r 3) (at r 5)))
+
+;; Return the first failing job result as #(rc stdout stderr timed-out), or #(0 "" "" nil) if all succeeded.
+(def- first-fail-vec ((rm SrMap) (ids (list str))) -> (vec any)
+  (if (null ids) (vec 0 "" "" nil)
+    (let ((r (res-lookup rm (car ids))))
+      (if (fx= (at r 1) 0) (first-fail-vec rm (cdr ids)) (res-exec-vec r)))))
+
+;; Validate ordered unit compile results, printing the first failure in original diagnostic format.
+(def- collect-unit-objs ((rm SrMap) (platform str) (tsecs i64) (us (list UnitJob)) (acc (list str)))
+  -> (list str) (!io)
+  (if (null us) (reverse acc)
+    (let* ((u (car us)) (r (res-lookup rm (unitjob-id u))))
+      (if (fx= (at r 1) 0)
+        (collect-unit-objs rm platform tsecs (cdr us) (cons (unitjob-out u) acc))
+        (progn (print-err (cat "[FAIL] size_report " platform " compile " (unitjob-src u) ": "
+                               (job-fail-reason r tsecs))) nil)))))
+
+;; Find index of first non-'0' byte in s0 starting at i (returns len if all zeros).
+(def- skip-zero-idx ((s0 str) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) n) ((fx= (byte s0 i) 48) (skip-zero-idx s0 (fx+ i 1) n)) (t i)))
+
+;; Validate strict ASCII decimal digits and strip leading zeros; returns nil on empty, non-digit, or all-zero.
+(def- norm-pos-digits ((s0 str)) -> (? str)
+  (let ((n (len s0)))
+    (if (or (fx= n 0) (not (s/digits-p s0))) nil
+      (let ((k (skip-zero-idx s0 0 n))) (if (fx>= k n) nil (sub s0 k n))))))
+
+;; Parse a strictly positive decimal integer in 1..16 (stripping leading zeros; rejecting overflow/non-digits).
+(def- parse-jobs-val ((s0 str)) -> (? i64)
+  (let ((ns (norm-pos-digits s0)))
+    (if (or (null ns) (fx> (len ns) 2)) nil
+      (let ((v (s/parse-uint ns))) (if (and (not (null v)) (fx>= v 1) (fx<= v 16)) v nil)))))
+
+;; Parse MLM_TEST_JOBS: strict positive decimal digits (stripping leading zeros); clamp values > 16 to 16.
+(def- parse-env-jobs-val ((s0 str)) -> (? i64)
+  (let ((ns (norm-pos-digits s0)))
+    (cond ((null ns) nil) ((fx> (len ns) 9) 16)
+          (t (let ((v (s/parse-uint ns)))
+               (cond ((or (null v) (fx<= v 0)) nil) ((fx> v 16) 16) (t v)))))))
+
+;; Parse a strictly positive per-job timeout in 1..3600 seconds (stripping leading zeros).
+(def- parse-job-timeout-val ((s0 str)) -> (? i64)
+  (let ((ns (norm-pos-digits s0)))
+    (if (or (null ns) (fx> (len ns) 4)) nil
+      (let ((v (s/parse-uint ns))) (if (and (not (null v)) (fx>= v 1) (fx<= v 3600)) v nil)))))
+
+;; Resolve finite per-job deadline: MLM_SIZE_JOB_TIMEOUT_SECS (1..3600) or default 120s.
+(def- resolve-job-timeout () -> (? i64) (!io !fs-ro !exec)
+  (let ((ev (sh/getenv-or "MLM_SIZE_JOB_TIMEOUT_SECS" "")))
+    (if (fx= (len ev) 0) (default-job-timeout-secs)
+      (let ((v (parse-job-timeout-val ev)))
+        (if (not (null v)) v
+          (progn (print-err (cat "size_report: invalid MLM_SIZE_JOB_TIMEOUT_SECS (expected 1..3600): " ev)) nil))))))
+
+;; Resolve bounded worker count: --jobs (1..16) > MLM_TEST_JOBS (positive, clamped <=16) > min(nproc, 8).
+(def- resolve-jobs ((jobs-opt (? i64))) -> (? i64) (!io !fs-ro !exec)
+  (if (not (null jobs-opt)) jobs-opt
+    (let ((ev (sh/getenv-or "MLM_TEST_JOBS" "")))
+      (if (fx> (len ev) 0)
+        (let ((v (parse-env-jobs-val ev)))
+          (if (not (null v)) v
+            (progn (print-err (cat "size_report: invalid MLM_TEST_JOBS (expected positive integer): " ev)) nil)))
+        (let ((nc (sh/nproc)))
+          (cond ((fx<= nc 0) 8) ((fx> nc 8) 8) (t nc)))))))
+
+;; Partition jobs so compile-heavy Alien/Alien-S leaf jobs dispatch before shorter clang jobs (LPT order).
+(def- partition-lpt ((jobs (list SrJob)) (heavy (list SrJob)) (light (list SrJob))) -> (list SrJob)
+  (if (null jobs)
+    (append (reverse heavy) (reverse light))
+    (let* ((j (car jobs))
+           (argv (at j 1))
+           (exe (if (null argv) "" (car argv)))
+           (is-heavy (or (equal exe "build/alien") (equal exe "build/alien-run"))))
+      (if is-heavy
+        (partition-lpt (cdr jobs) (cons j heavy) light)
+        (partition-lpt (cdr jobs) heavy (cons j light))))))
 
 ;; Find tool via env var (path or PATH lookup) or default PATH lookup.
 (def- find-tool ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
@@ -33,8 +330,8 @@
 
 ;; Base C11 production flags.
 (def- base-flags () -> (list str)
-  (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror" (mlm-include-flag)
-        (mlm-internal-flag)))
+  (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror"
+        (mlm-include-flag) (mlm-internal-flag)))
 
 ;; Freestanding AArch64 component specs (ampk_open/pool hosted paths are measured separately via hosted -Os).
 (def- a64-components () -> (list (pair str (list (list str))))
@@ -96,83 +393,59 @@
 (def- with-wasi-exports ((exports (list str))) -> (list str)
   (append exports (list "--export=ampk_wasi_open_fd" "--export=ampk_wasi_load_image_rgb8")))
 
-;; Probe whether clang supports a cross target (`aarch64-linux-gnu` or `wasm32`).
-(def- target-probe-p ((cl str) (tgt str) (dir str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((obj (cat dir "/probe_" tgt ".o"))
-         (c (sh/exec-cmd (list cl (cat "--target=" tgt) "-O2" "-nostdlibinc" "-x" "c"
-                              "-c" "/dev/null" "-o" obj) "")))
-    (fx= (at c 0) 0)))
+;; Build argv for compiling one native C unit (shared by serial and parallel paths).
+(def- native-compile-cmd ((cl str) (platform str) (sdk (list str)) (unit (list str))
+                          (metal bool) (speech bool) (vision bool) (obj str)) -> (list str)
+  (let* ((src (car unit)) (opt (cadr unit)) (isa (nth 2 unit))
+         (fenv (if (s/contains src "fenv") (list "-frounding-math") nil))
+         (flags (cond
+                  ((equal platform "a64") (list "--target=aarch64-linux-gnu" "-mcpu=generic" isa opt "-nostdlibinc"
+                      "-fPIC" "-c"))
+                  ((equal platform "android") (list "-mcpu=generic" isa opt "-fPIC" "-mno-outline-atomics"
+                      "-ffunction-sections" "-fdata-sections" "-c"))
+                  (t (append sdk (list isa opt "-c") (if (equal isa "-march=armv8-a") (list "-mcpu=generic") nil)))))
+         (defines (append (if (and metal (s/contains src "ampk_run.c")) (list "-DAMPK_METAL_APPLE_STRONG=1") nil)
+                          (if (and speech (s/contains src "ampk_run.c")) (list "-DAMPK_SPEECH_STRONG=1") nil)
+                          (if (and vision (s/contains src "ampk_run.c")) (list "-DAMPK_VISION_STRONG=1") nil)))
+         ;; Match MLM_COLD_FLAGS, including the non-throwing adapters in the shipping archive.
+         (cold (if (equal opt "-Oz") (list "-fno-asynchronous-unwind-tables") nil)))
+    (cons cl (append (base-flags) flags cold fenv defines (list src "-o" obj)))))
 
-;; Compile one profile's ordered C units. Each platform retains its original flags and diagnostics.
-(def- compile-native-units ((cl str) (platform str) (prefix str) (sdk (list str)) (us (list (list str)))
-                            (metal bool) (speech bool) (vision bool) (dir str) (idx i64) (acc (list str)))
-  -> (list str) (!io !fs-ro !exec)
-  (if (null us)
-    (reverse acc)
-    (let* ((unit (car us)) (src (car unit)) (opt (cadr unit)) (isa (nth 2 unit))
-           (obj (cat dir "/" prefix "_" (str idx) ".o"))
-           (fenv (if (s/contains src "fenv") (list "-frounding-math") nil))
-           (flags (cond
-                    ((equal platform "a64") (list "--target=aarch64-linux-gnu" "-mcpu=generic" isa opt "-nostdlibinc"
-                        "-fPIC" "-c"))
-                    ((equal platform "android") (list "-mcpu=generic" isa opt "-fPIC" "-mno-outline-atomics"
-                        "-ffunction-sections" "-fdata-sections" "-c"))
-                    (t (append sdk (list isa opt "-c") (if (equal isa "-march=armv8-a") (list "-mcpu=generic") nil)))))
-           (defines (append (if (and metal (s/contains src "ampk_run.c")) (list "-DAMPK_METAL_APPLE_STRONG=1") nil)
-                            (if (and speech (s/contains src "ampk_run.c")) (list "-DAMPK_SPEECH_STRONG=1") nil)
-                            (if (and vision (s/contains src "ampk_run.c")) (list "-DAMPK_VISION_STRONG=1") nil)))
-           ;; Match MLM_COLD_FLAGS, including the non-throwing adapters in the shipping archive.
-           (cold (if (equal opt "-Oz") (list "-fno-asynchronous-unwind-tables") nil))
-           (cmd (cons cl (append (base-flags) flags cold fenv defines (list src "-o" obj))))
-           (r (sh/exec-cmd cmd "")))
-      (if (fx= (at r 0) 0)
-        (compile-native-units cl platform prefix sdk (cdr us) metal speech vision dir (fx+ idx 1) (cons obj acc))
-        (progn (print-err (cat "[FAIL] size_report " platform " compile " src ": " (at r 2))) nil)))))
+;; Build argv for linking one AArch64 stripped shared object (GNU hash only).
+(def- a64-so-cmd ((lld str) (objs (list str)) (out str)) -> (list str)
+  (cons lld (append (list "-shared" "--strip-all" "--hash-style=gnu" "-o" out) objs)))
 
-;; Compile AArch64 -fPIC objects of a profile with speech, vision, both or neither.
-(def- compile-a64-units ((cl str) (us (list (list str))) (speech bool) (vision bool) (dir str) (idx i64) (acc (list str)))
-  -> (list str) (!io !fs-ro !exec)
-  (compile-native-units cl "a64" "a64" nil us nil speech vision dir idx acc))
-
-;; Match the AArch64 GNU/Linux Clang driver and footprint gate: omit LLD's redundant SysV hash table.
-(def- link-a64-so ((lld str) (objs (list str)) (out str)) -> i64 (!io !fs-ro !exec)
-  (let ((l (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "--hash-style=gnu" "-o" out) objs)) "")))
-    (if (and (fx= (at l 0) 0) (sh/file-p out)) (len (read-file out)) -1)))
-
-;; Compile the integer and Whisper leaves once per platform. Only speech and full profiles link Whisper.
-(def- build-wt ((dir str) (tag str) (target str) (minos str)) -> (list str) (!exec !fs-ro)
-  (list (build-wt-one dir tag target minos "tok") (build-wt-one dir tag target minos "xxh64")
-        (build-wt-one dir tag target minos "run") (build-wt-one dir tag target minos "whisper")))
-
-;; Every runtime profile verifies package hashes and runs the model state machines. Only speech adds Whisper.
-(def- runtime-int ((wt (list str))) -> (list str) (list (car wt) (cadr wt) (nth 2 wt)))
-
-;; Use the shipping size mode and require successful IR verification before any measurement.
-(def- build-wt-one ((dir str) (tag str) (target str) (minos str) (name str)) -> str (!exec !fs-ro)
-  (let* ((out (cat dir "/" name "_" tag ".o"))
-         (source (cond
+;; Build argv for compiling one integer or Whisper leaf in shipping size mode with IR verification.
+(def- wt-one-cmd ((target str) (minos str) (name str) (out str)) -> (list str)
+  (let* ((source (cond
                    ((equal name "run") (list "ext/ml_mobile/ampk_run_s.als"))
                    ((equal name "xxh64") (list "ext/ml_mobile/ampk_xxh64_e11_s.als"))
                    ((equal name "whisper") (list "ext/ml_mobile/ampk_whisper_s.als" "--allow-fp-simd"))
                    (t (list "ext/ml_mobile/leaves/ampk_tok_e9_s.als"))))
          (args (append (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--verify-ir" "--file")
-                       source (list "--out-obj" out)))
-         (r (sh/exec-cmd (if (equal minos "") args (append args (list "--minos" minos))) "")))
-    (if (fx= (at r 0) 0) out (error (cat name " " target ": " (at r 1) (at r 2))))))
+                       source (list "--out-obj" out))))
+    (if (equal minos "") args (append args (list "--minos" minos)))))
 
-;; Standalone component links repeat the tokenizer and full attention leaves. Their sizes do not add up. The speech and
-;; vision components leave out what they share in ampk_run.c, which report-encoder-share measures.
-(def- component-label ((name str)) -> str
-  (cond
-    ((equal name "core-validators-state") (cat name " (standalone, overlaps sampler-tok-decode: tokenizer leaf)"))
-    ((equal name "sampler-tok-decode") (cat name " (standalone, overlaps core-validators-state: tokenizer leaf)"))
-    ((equal name "speech-ops-whisper") (cat name " (standalone, overlaps vision-ops: full attention leaf" (encoder-share-note)))
-    ((equal name "vision-ops") (cat name " (standalone, overlaps speech-ops-whisper: full attention leaf" (encoder-share-note)))
-    (t name)))
+;; Every runtime profile verifies package hashes and runs the model state machines. Only speech adds Whisper.
+(def- runtime-int ((wt (list str))) -> (list str) (list (car wt) (cadr wt) (nth 2 wt)))
+
+;; Names of the four integer/Whisper leaves in fixed order.
+(def- wt-names () -> (list str) (list "tok" "xxh64" "run" "whisper"))
 
 ;; What the speech and vision component lines say about the code they share outside the attention leaf.
 (def- encoder-share-note () -> str
   "; excludes the shared encoder kernels and full attention pool adapter in ampk_run.c)")
+
+;; Standalone component links repeat the tokenizer and full attention leaves. Their sizes do not add up.
+(def- component-label ((name str)) -> str
+  (cond
+    ((equal name "core-validators-state") (cat name " (standalone, overlaps sampler-tok-decode: tokenizer leaf)"))
+    ((equal name "sampler-tok-decode") (cat name " (standalone, overlaps core-validators-state: tokenizer leaf)"))
+    ((equal name "speech-ops-whisper")
+     (cat name " (standalone, overlaps vision-ops: full attention leaf" (encoder-share-note)))
+    ((equal name "vision-ops")
+     (cat name " (standalone, overlaps speech-ops-whisper: full attention leaf" (encoder-share-note)))
+    (t name)))
 
 ;; Attribute each object to its owning component in isolation, not just the final image.
 (def- component-leaves ((name str) (core (list str)) (piece str) (wt (list str))) -> (list str)
@@ -181,23 +454,315 @@
         ((equal name "speech-ops-whisper") (cdr (cddr wt)))
         (t nil)))
 
-;; Link the same leaves as the corresponding shipping components (core + piece + WT + E10).
-(def- report-a64-comps ((cl str) (lld str) (cs (list (pair str (list (list str)))))
-                        (core-leaves (list str)) (piece str) (wt (list str)) (e10 (list str)) (dir str) (idx i64))
-  -> i64 (!io !fs-ro !exec)
-  (if (null cs)
-    0
-    (let* ((c (car cs)) (objs (compile-a64-units cl (cdr c) nil nil dir idx nil))
-           ;; Both encoder components are leaves, so an empty object list only fails a component with C units.
-           (link-objs (if (and (null objs) (pairp (cdr c))) nil
-                        (append (component-leaves (car c) core-leaves piece wt) objs (e10-comp-objs e10 (car c)))))
-           (sz (if (null link-objs) -1 (link-a64-so lld link-objs (cat dir "/a64_" (car c) ".so")))))
-      (if (fx<= sz 0)
-        (progn (print-err (cat "[FAIL] size_report a64 component " (car c)))
-               (fx+ 1 (report-a64-comps cl lld (cdr cs) core-leaves piece wt e10 dir (fx+ idx 20))))
-        (progn (print (cat "[INFO] component linux-aarch64 " (component-label (car c)) ": " (str sz)
+;; Build argv for compiling the native pool leaf via build_pool.aln.
+(def- pool-cmd ((tgt str) (out str) (flags (list str))) -> (list str)
+  (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln" tgt out) flags))
+
+;; Detect host target triple and minos flags for the hosted pool Alien-S measurement.
+(def- host-pool-target () -> (pair str (list str)) (!exec)
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (target (cond ((equal os "Darwin") "aarch64-apple-darwin")
+                       ((equal arch "aarch64") "aarch64-none") (t "x86-64-none"))))
+    (cons target (if (equal os "Darwin") (list "--minos" "14.0") nil))))
+
+;; Plan all AArch64 component compiles & link metadata.
+(def- plan-a64-comp-jobs ((cl str) (dir str) (cs (list (pair str (list (list str)))))
+                          (idx i64) (jobs (list SrJob)) (cps (list CompPlan)))
+  -> (pair (list SrJob) (list CompPlan)) (!fs)
+  (if (null cs) (cons jobs (reverse cps))
+    (let* ((c (car cs)) (nm (car c)) (pfx (cat "a64c" (str idx)))
+           (pr (plan-native-units cl "a64" pfx nil (cdr c) nil nil nil dir 0 nil nil))
+           (lout (cat (mk-job-dir dir (cat "a64_l_" (str idx))) "/c.so"))
+           (cp (make-compplan nm lout (cat "a64_lc_" (str idx)) (cdr pr))))
+      (plan-a64-comp-jobs cl dir (cdr cs) (fx+ idx 1) (append jobs (car pr)) (cons cp cps)))))
+
+;; Plan all AArch64 shipping profile compiles & link metadata.
+(def- plan-a64-prof-jobs ((cl str) (dir str) (ps (list (tuple str (list (list str)) bool bool)))
+                          (jobs (list SrJob)) (pps (list ProfPlan)))
+  -> (pair (list SrJob) (list ProfPlan)) (!fs)
+  (if (null ps) (cons jobs (reverse pps))
+    (let* ((p (car ps)) (nm (at p 0)) (us (at p 1)) (speech (at p 2)) (vision (at p 3))
+           (pr (plan-native-units cl "a64" (cat "a64p_" nm) nil us nil speech vision dir 0 nil nil))
+           (lout (cat (mk-job-dir dir (cat "a64_lp_" nm)) "/all.so"))
+           (pp (make-profplan nm nm 0 nil lout (cat "a64_lprof_" nm) (cdr pr))))
+      (plan-a64-prof-jobs cl dir (cdr ps) (append jobs (car pr)) (cons pp pps)))))
+
+;; Plan the complete AArch64 compile phase (returns #(compile-jobs a64-plan)).
+(def- plan-a64-report ((cl str) (dir str)) -> (pair (list SrJob) A64Plan) (!fs !fs-ro !exec)
+  (let* ((adir (mk-job-dir dir "a64"))
+         (vsrc (validator-src adir))
+         (fs (plan-fs-native-jobs "elf64" "macos" "14.0" adir "a64" nil
+                                  (fs-native-specs "elf64" nil vsrc) 0 nil nil nil))
+         (e10 (plan-e10-jobs "aarch64-none" adir "a64" (e10-shipping-specs) 0 nil nil nil))
+         (wt (plan-wt-jobs adir "a64" "aarch64-none" "" (wt-names) nil nil nil))
+         (piece-out (cat (mk-job-dir adir "a64_piece") "/piece.a64.o"))
+         (piece-job (make-job "a64_piece"
+                              (fs-leaf-cmd "ext/ml_mobile/leaves/ampk_tokenize_view_s.als" ""
+                                           "aarch64-none" "elf64" "macos" "14.0" piece-out)))
+         (tail-out (cat (mk-job-dir adir "a64_tail") "/view_hosted.o"))
+         (tail-job (make-job "a64_tail"
+                             (fs-leaf-cmd vsrc (validator-defs t)
+                                          "aarch64-none" "elf64" "macos" "14.0" tail-out)))
+         (ffi-out (cat (mk-job-dir adir "a64_ffi") "/ampk_ffi_state_s.o"))
+         (ffi-job (make-job "a64_ffi"
+                            (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln"
+                                  "aarch64-none" ffi-out)))
+         (enc-out (cat (mk-job-dir adir "a64_enc") "/enc_run.o"))
+         (enc-job (make-job "a64_enc"
+                            (native-compile-cmd cl "a64" nil (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")
+                                                nil nil t enc-out)))
+         (open-h-out (cat (mk-job-dir adir "a64_open_h") "/open_h.o"))
+         (pool-h-out (cat (mk-job-dir adir "a64_pool_h") "/pool_h.o"))
+         (pool-hs-out (cat (mk-job-dir adir "a64_pool_hs") "/pool_h_s.o"))
+         (hpt (host-pool-target))
+         (open-h-job (make-job "a64_open_h"
+                               (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_open.c" "-o" open-h-out)))))
+         (pool-h-job (make-job "a64_pool_h"
+                               (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_pool.c" "-o" pool-h-out)))))
+         (pool-hs-job (make-job "a64_pool_hs" (pool-cmd (car hpt) pool-hs-out (cdr hpt))))
+         (all-comps (append (a64-components) (list (cons "speech-ops-whisper" nil) (cons "vision-ops" nil))))
+         (cp-pair (plan-a64-comp-jobs cl adir all-comps 0 nil nil))
+         (text-us (flatten-a64 (a64-components)))
+         (pp-pair (plan-a64-prof-jobs cl adir
+                    (list (vec "text" text-us nil nil) (vec "speech" text-us t nil)
+                          (vec "full" text-us t t) (vec "vision" text-us nil t))
+                    nil nil))
+         (fs-so-out (cat (mk-job-dir adir "a64_fs_so") "/a64_fs_native.so"))
+         (plan (make-a64plan adir (at fs 1) (at fs 2) (at e10 1) (at e10 2) (at wt 1) (at wt 2)
+                             "a64_piece" piece-out "a64_tail" tail-out "a64_ffi" ffi-out
+                             "a64_enc" enc-out "a64_enc_nm" (sh/sys-which "nm")
+                             "a64_open_h" open-h-out "a64_pool_h" pool-h-out "a64_pool_hs" pool-hs-out
+                             "a64_size_c" "a64_size_a" (sh/sys-which "size") "a64_fs_so" fs-so-out
+                             (cdr cp-pair) (cdr pp-pair)))
+         (extra (list piece-job tail-job ffi-job enc-job open-h-job pool-h-job pool-hs-job))
+         (jobs (append (at fs 0) (at e10 0) (at wt 0) extra (car cp-pair) (car pp-pair))))
+    (cons jobs plan)))
+
+;; Plan AArch64 link jobs (plus `nm` encoder-share and `size` hosted objects) from completed compile results.
+(def- plan-a64-links ((lld str) (plan A64Plan) (cm SrMap)) -> (list SrJob)
+  (let* ((cmtl (first-fail-vec cm (a64plan-fs-ids plan)))
+         (ce10 (if (fx= (at cmtl 0) 0) (first-fail-vec cm (a64plan-e10-ids plan)) cmtl))
+         (wt-ok (fx= (at (first-fail-vec cm (a64plan-wt-ids plan)) 0) 0))
+         (op-ok (and (fx= (at cmtl 0) 0) (fx= (at ce10 0) 0) wt-ok))
+         (landed (a64plan-fs-outs plan))
+         (runtime-leaves (list (nth 0 landed) (nth 2 landed) (nth 3 landed) (nth 4 landed) (nth 5 landed)))
+         (op-objs (append runtime-leaves (runtime-int (a64plan-wt-outs plan))))
+         (sp-objs (append runtime-leaves (a64plan-wt-outs plan)))
+         (core-leaves (list (nth 0 landed) (nth 2 landed) (nth 3 landed) (nth 5 landed)))
+         (e10 (a64plan-e10-outs plan))
+         (piece (a64plan-piece-out plan))
+         (wt (a64plan-wt-outs plan))
+         (nm-bin (a64plan-nm-bin plan))
+         (enc-job
+           (cond
+             ((null nm-bin) nil)
+             ((and op-ok (fx= (at (res-lookup cm (a64plan-enc-id plan)) 1) 0))
+              (list (make-job (a64plan-enc-nm-id plan)
+                              (list nm-bin "-S" "--format=posix" "--radix=d" "--defined-only"
+                                    (a64plan-enc-out plan)))))
+             (t nil)))
+         (sb (a64plan-sz-bin plan))
+         (sz-jobs
+           (cond
+             ((null sb) nil)
+             ((and op-ok
+                   (fx= (at (res-lookup cm (a64plan-open-h-id plan)) 1) 0)
+                   (fx= (at (res-lookup cm (a64plan-pool-h-id plan)) 1) 0)
+                   (fx= (at (res-lookup cm (a64plan-pool-hs-id plan)) 1) 0))
+              (list (make-job (a64plan-size-c-id plan)
+                              (list sb (a64plan-open-h-out plan) (a64plan-pool-h-out plan)
+                                    (a64plan-pool-hs-out plan)))
+                    (make-job (a64plan-size-a-id plan)
+                              (list sb (nth 6 landed) (nth 1 landed)))))
+             (t nil)))
+         (fs-so-job (if op-ok
+                      (list (make-job (a64plan-fs-so-id plan) (a64-so-cmd lld sp-objs (a64plan-fs-so-out plan))))
+                      nil))
+         (comp-jobs (if op-ok (plan-a64-comp-links lld cm core-leaves piece wt e10 (a64plan-comps plan) nil) nil))
+         (prof-jobs (if op-ok (plan-a64-prof-links lld cm op-objs sp-objs e10 (a64plan-profs plan) nil) nil)))
+    (append enc-job sz-jobs fs-so-job comp-jobs prof-jobs)))
+
+;; Build component .so link jobs for components whose unit compiles all succeeded.
+(def- plan-a64-comp-links ((lld str) (cm SrMap) (core-leaves (list str)) (piece str) (wt (list str))
+                           (e10 (list str)) (cps (list CompPlan)) (acc (list SrJob))) -> (list SrJob)
+  (if (null cps) (reverse acc)
+    (let* ((cp (car cps))
+           (ok (units-all-ok-p cm (compplan-units cp)))
+           (nacc (if ok
+                   (let* ((objs (unit-outs (compplan-units cp) nil))
+                          (link-objs (append (component-leaves (compplan-name cp) core-leaves piece wt)
+                                             objs (e10-comp-objs e10 (compplan-name cp)))))
+                     (cons (make-job (compplan-link-id cp) (a64-so-cmd lld link-objs (compplan-out cp))) acc))
+                   acc)))
+      (plan-a64-comp-links lld cm core-leaves piece wt e10 (cdr cps) nacc))))
+
+;; Build profile .so link jobs for profiles whose unit compiles all succeeded.
+(def- plan-a64-prof-links ((lld str) (cm SrMap) (op-objs (list str)) (sp-objs (list str))
+                           (e10 (list str)) (pps (list ProfPlan)) (acc (list SrJob))) -> (list SrJob)
+  (if (null pps) (reverse acc)
+    (let* ((pp (car pps))
+           (ok (units-all-ok-p cm (profplan-units pp)))
+           (nacc (if ok
+                   (let* ((nm (profplan-name pp))
+                          (base-o (if (or (equal nm "speech") (equal nm "full")) sp-objs op-objs))
+                          (objs (unit-outs (profplan-units pp) nil))
+                          (all-o (append base-o (append (e10-prof-objs e10 nm) objs))))
+                     (cons (make-job (profplan-link-id pp) (a64-so-cmd lld all-o (profplan-out pp))) acc))
+                   acc)))
+      (plan-a64-prof-links lld cm op-objs sp-objs e10 (cdr pps) nacc))))
+
+;; True iff every UnitJob in us exited with status 0 in rm.
+(def- units-all-ok-p ((rm SrMap) (us (list UnitJob))) -> bool
+  (cond ((null us) t)
+        ((fx= (at (res-lookup rm (unitjob-id (car us))) 1) 0) (units-all-ok-p rm (cdr us)))
+        (t nil)))
+
+;; Extract output paths from an ordered list of UnitJobs.
+(def- unit-outs ((us (list UnitJob)) (acc (list str))) -> (list str)
+  (if (null us) (reverse acc) (unit-outs (cdr us) (cons (unitjob-out (car us)) acc))))
+
+;; Verify link result before reading file size; print explicit [FAIL] with reason on error/timeout/missing/empty.
+(def- checked-link-size ((lm SrMap) (id str) (out str) (tsecs i64) (label str)) -> i64 (!io !fs-ro)
+  (let ((l (res-lookup lm id)))
+    (cond
+      ((not (fx= (at l 1) 0))
+       (print-err (cat "[FAIL] size_report " (cat label (cat " (" (cat out (cat "): " (job-fail-reason l tsecs))))))) -1)
+      ((not (sh/file-p out))
+       (print-err (cat "[FAIL] size_report " (cat label (cat ": missing output " out)))) -1)
+      (t (let ((sz (len (read-file out))))
+           (if (fx> sz 0) sz
+             (progn (print-err (cat "[FAIL] size_report " (cat label (cat ": empty output " out)))) -1)))))))
+
+;; Emit AArch64 component results in exact original order; returns failure count.
+(def- emit-a64-comps ((cm SrMap) (lm SrMap) (tsecs i64) (cps (list CompPlan))) -> i64 (!io !fs-ro)
+  (if (null cps) 0
+    (let* ((cp (car cps))
+           (objs (collect-unit-objs cm "a64" tsecs (compplan-units cp) nil))
+           (ok (or (pairp objs) (null (compplan-units cp))))
+           (sz (if (not ok) -1
+                 (checked-link-size lm (compplan-link-id cp) (compplan-out cp) tsecs
+                                    (cat "a64 component " (cat (compplan-name cp) " link"))))))
+      (if (fx<= sz 0) (fx+ 1 (emit-a64-comps cm lm tsecs (cdr cps)))
+        (progn (print (cat "[INFO] component linux-aarch64 " (component-label (compplan-name cp)) ": " (str sz)
                            " bytes (stripped .so)"))
-               (report-a64-comps cl lld (cdr cs) core-leaves piece wt e10 dir (fx+ idx 20)))))))
+               (emit-a64-comps cm lm tsecs (cdr cps)))))))
+
+;; Read the symbol sizes of the two shared encoder kernels and the two functions of the attention adapter.
+(def- encoder-symbol-bytes ((lines (list str)) (names (list str)) (total i64) (seen i64)) -> i64
+  (cond
+    ((fx= seen (len names)) total)
+    ((null lines) -1)
+    (t (let ((cols (s/split-ws (car lines))))
+         (if (and (pairp cols) (member (car cols) names))
+           (let ((sz (s/parse-uint (nth 3 cols))))
+             (if (and sz (fx> sz 0))
+               (encoder-symbol-bytes (cdr lines) names (fx+ total sz) (fx+ seen 1))
+               -1))
+           (encoder-symbol-bytes (cdr lines) names total seen))))))
+
+;; Emit the shared encoder kernels and attention pool adapter size measured in parallel.
+(def- emit-encoder-share ((plan A64Plan) (cm SrMap) (lm SrMap) (tsecs i64)) -> i64 (!io)
+  (let ((er (res-lookup cm (a64plan-enc-id plan)))
+        (names (list "ampk_gemm_f32_4x4_tile" "ampk_exec_encoder_common_op" "ampk_full_attn" "fa_worker")))
+    (cond
+      ((not (fx= (at er 1) 0))
+       (print-err (cat "[FAIL] size_report a64 component encoder-share: " (job-fail-reason er tsecs))) 1)
+      ((null (a64plan-nm-bin plan))
+       (print-err "[FAIL] size_report a64 component encoder-share: missing nm") 1)
+      (t (let* ((nr (res-lookup lm (a64plan-enc-nm-id plan)))
+                (bytes (if (fx= (at nr 1) 0) (encoder-symbol-bytes (s/split-lines (at nr 2)) names 0 0) -1)))
+           (if (fx> bytes 0)
+             (progn (print (cat "[INFO] component linux-aarch64 encoder-share (shared encoder kernels and full "
+                                "attention pool adapter in ampk_run.c): " (str bytes) " bytes (function symbols)")) 0)
+             (progn (print-err (cat "[FAIL] size_report a64 component encoder-share: "
+                                    (if (fx= (at nr 1) 0) "failed to parse nm output" (job-fail-reason nr tsecs)))) 1)))))))
+
+;; Emit hosted open+pool result from precomputed compile and `size` results.
+(def- emit-hosted-open-pool ((plan A64Plan) (cm SrMap) (lm SrMap) (tsecs i64)) -> (pair bool i64) (!io)
+  (let ((c1 (res-lookup cm (a64plan-open-h-id plan)))
+        (c2 (res-lookup cm (a64plan-pool-h-id plan)))
+        (c4 (res-lookup cm (a64plan-pool-hs-id plan))))
+    (cond
+      ((not (fx= (at c1 1) 0))
+       (print-err (cat "[FAIL] size_report hosted open+pool compile open_h: " (job-fail-reason c1 tsecs))) (cons nil -1))
+      ((not (fx= (at c2 1) 0))
+       (print-err (cat "[FAIL] size_report hosted open+pool compile pool_h: " (job-fail-reason c2 tsecs))) (cons nil -1))
+      ((not (fx= (at c4 1) 0))
+       (print-err (cat "[FAIL] size_report hosted open+pool compile pool_h_s: " (job-fail-reason c4 tsecs))) (cons nil -1))
+      ((null (a64plan-sz-bin plan))
+       (print "[SKIP] size_report hosted open+pool: 'size' tool not found (using 22000 B floor)") (cons t 0))
+      (t (let ((cr (res-lookup lm (a64plan-size-c-id plan)))
+               (ar (res-lookup lm (a64plan-size-a-id plan))))
+           (cond
+             ((not (fx= (at cr 1) 0))
+              (print-err (cat "[FAIL] size_report hosted open+pool size C: " (job-fail-reason cr tsecs))) (cons nil -1))
+             ((not (fx= (at ar 1) 0))
+              (print-err (cat "[FAIL] size_report hosted open+pool size AArch64: " (job-fail-reason ar tsecs))) (cons nil -1))
+             (t (let ((c (parse-size-sum (s/split-lines (at cr 2)) 0 0))
+                      (a (parse-size-sum (s/split-lines (at ar 2)) 0 0)))
+                  (if (or (fx<= c 0) (fx<= a 0))
+                    (progn (print-err "[FAIL] size_report failed to parse 'size' output") (cons nil -1))
+                    (progn (print (cat "[INFO] hosted open+pool: " (str c) " B C and " (str a) " B AArch64 Alien-S"))
+                           (cons t (fx+ (fx/ (fx* c 125) 100) a))))))))))))
+
+;; Check profile compile and link results in order before reading output size (-1 on fail).
+(def- a64-prof-size ((cm SrMap) (lm SrMap) (op-ok bool) (tsecs i64) (pp ProfPlan)) -> i64 (!io !fs-ro)
+  (let ((objs (collect-unit-objs cm "a64" tsecs (profplan-units pp) nil)))
+    (if (or (null objs) (not op-ok)) -1
+      (checked-link-size lm (profplan-link-id pp) (profplan-out pp) tsecs
+                         (cat "linux-aarch64 link " (profplan-name pp))))))
+
+;; Finish and report AArch64 results in exact original order; returns (fails . skips).
+(def- finish-a64-report ((plan A64Plan) (cm SrMap) (lm SrMap) (tsecs i64)) -> (pair i64 i64) (!io !fs-ro)
+  (let* ((cmtl (first-fail-vec cm (a64plan-fs-ids plan)))
+         (ce10 (if (fx= (at cmtl 0) 0) (first-fail-vec cm (a64plan-e10-ids plan)) cmtl))
+         (op-ok (and (fx= (at cmtl 0) 0) (fx= (at ce10 0) 0)))
+         (_wt (check-wt-results cm "aarch64-none" tsecs (wt-names) (a64plan-wt-ids plan) (a64plan-wt-outs plan) nil))
+         (cp (res-lookup cm (a64plan-piece-id plan)))
+         (f1 (cond ((not (fx= (at cp 1) 0)) (error (cat "AArch64 tokenizer piece: " (job-fail-reason cp tsecs))))
+                   (op-ok (fx+ (emit-a64-comps cm lm tsecs (a64plan-comps plan))
+                               (emit-encoder-share plan cm lm tsecs)))
+                   (t 1)))
+         (hm (if op-ok (emit-hosted-open-pool plan cm lm tsecs) (cons nil 0)))
+         (f2 (if (car hm) 0 1)) (sk-sz (if (and (car hm) (fx= (cdr hm) 0)) 1 0))
+         (hosted-cal (cdr hm))
+         (tail-bytes (if (not op-ok) 0
+                       (let ((tr (res-lookup cm (a64plan-tail-id plan))))
+                         (if (not (fx= (at tr 1) 0)) (error (cat "hosted META tail: " (job-fail-reason tr tsecs)))
+                           (let ((extra (fx- (len (read-file (a64plan-tail-out plan)))
+                                             (len (read-file (nth 5 (a64plan-fs-outs plan)))))))
+                             (if (fx> extra 0) extra (error "missing hosted META tail reserve")))))))
+         (ffir (res-lookup cm (a64plan-ffi-id plan)))
+         (ffi-bytes (if (fx= (at ffir 1) 0) (len (read-file (a64plan-ffi-out plan)))
+                      (error (cat "hosted FFI state: " (job-fail-reason ffir tsecs)))))
+         (hosted-res (fx+ ffi-bytes (fx+ tail-bytes (if (fx> hosted-cal 22000) hosted-cal 22000))))
+         (op-so-sz (if (not op-ok)
+                     (progn (print-err (cat "[FAIL] size_report a64 fs-native build: " (vec-fail-reason ce10 tsecs))) -1)
+                     (checked-link-size lm (a64plan-fs-so-id plan) (a64plan-fs-so-out plan) tsecs "a64 fs-native link")))
+         (_ (if (fx> op-so-sz 0)
+              (print (cat "[INFO] component linux-aarch64 fs-native "
+                          "(open+metal+host+validators+tok+xxh64+run+whisper): "
+                          (cat (str op-so-sz) " bytes (stripped .so)"))) nil))
+         (f-op (if (fx> op-so-sz 0) 0 1)) (pps (a64plan-profs plan))
+         (landed-text (a64-prof-size cm lm op-ok tsecs (nth 0 pps)))
+         (landed-speech (a64-prof-size cm lm op-ok tsecs (nth 1 pps)))
+         (landed-full (a64-prof-size cm lm op-ok tsecs (nth 2 pps)))
+         (landed-vision (a64-prof-size cm lm op-ok tsecs (nth 3 pps))))
+    (if (not (and (fx= f1 0) (fx= f2 0) (fx= f-op 0)
+                  (fx> landed-text 0) (fx> landed-speech 0) (fx> landed-vision 0) (fx> landed-full 0)))
+      (progn (print-err "[FAIL] size_report linux-aarch64: one or more compile/link jobs failed") (cons 1 sk-sz))
+      (let ((text-tot (fx+ landed-text (fx+ hosted-res 4000))) (speech-tot (fx+ landed-speech (fx+ hosted-res 4000)))
+            (vision-tot (fx+ landed-vision (fx+ hosted-res 4000))) (full-tot (fx+ landed-full (fx+ hosted-res 4000))))
+        (if (and (fx> landed-full landed-speech) (fx> landed-vision landed-text) (fx< landed-vision landed-full)
+                 (fx< text-tot 200000) (fx< speech-tot 200000) (fx< vision-tot 200000) (fx<= full-tot 193000))
+          (progn (print (bytes-concat (list "[PASS] size_report linux-aarch64: text=" (str text-tot) " B (landed=" (str
+              landed-text) "), speech=" (str speech-tot) " B (landed=" (str landed-speech) "), vision=" (str
+              vision-tot) " B (landed=" (str landed-vision) "), full=" (str full-tot) " B (landed=" (str landed-full)
+              ", vision ops=" (str (fx- landed-full landed-speech)) " B; <= 193000 incl. hosted+glue reserve)")))
+                 (cons 0 sk-sz))
+          (progn (print-err (bytes-concat (list "[FAIL] size_report linux-aarch64: text=" (str text-tot) " speech="
+              (str speech-tot) " vision=" (str vision-tot) " full=" (str full-tot)))) (cons 1 sk-sz)))))))
 
 ;; Flatten AArch64 component list.
 (def- flatten-a64 ((cs (list (pair str (list (list str)))))) -> (list (list str))
@@ -205,8 +770,7 @@
 
 ;; Parse BSD `size` text+data columns across data lines; returns total bytes or -1.
 (def- parse-size-sum ((lines (list str)) (acc i64) (seen i64)) -> i64
-  (if (null lines)
-    (if (fx> seen 0) acc -1)
+  (if (null lines) (if (fx> seen 0) acc -1)
     (let ((toks (s/split-ws (car lines))))
       (if (fx>= (len toks) 2)
         (let ((t0 (s/parse-uint (car toks))) (d0 (s/parse-uint (cadr toks))))
@@ -215,44 +779,39 @@
             (parse-size-sum (cdr lines) acc seen)))
         (parse-size-sum (cdr lines) acc seen)))))
 
-;; Build one freestanding Typed Alien-S leaf object via build_fs_leaf_obj.aln
-;; (--strict-unpriv --verify-ir --visibility hidden); returns sh/exec-cmd vec.
-(def- build-fs-leaf-obj ((src str) (qdef str) (tgt str) (fmt str) (plat str) (minos str) (out str))
-  -> (vec any) (!io !fs-ro !exec)
-  (let ((args (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                    "--target" tgt "--format" fmt "--visibility" "hidden"
-                    "--platform" plat "--minos" minos "--out" out)))
-    ;; The isolated AArch64 tokenizer view uses the same size mode as its original quoted source.
-    (sh/exec-cmd (append args
-                         (if (equal qdef "") (list "--file" src)
-                           (list "--src" src "--quoted-def" qdef))
-                         (cond ((equal src "ext/ml_mobile/ampk_ops_vision_s.als")
-                                (list "--optimize-size" "--allow-fp-simd"))
-                               ((or (s/starts-with src "ext/ml_mobile/open/ampk_open")
-                                    (not (equal qdef "")) (equal (sh/basename src) "ampk_tokenize_view_s.als"))
-                                (list "--optimize-size"))
-                               (t nil))) "")))
+;; Build argv for one freestanding Typed Alien-S leaf object via build_fs_leaf_obj.aln.
+(def- fs-leaf-cmd ((src str) (qdef str) (tgt str) (fmt str) (plat str) (minos str) (out str)) -> (list str)
+  (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                "--target" tgt "--format" fmt "--visibility" "hidden"
+                "--platform" plat "--minos" minos "--out" out)
+          (if (equal qdef "") (list "--file" src) (list "--src" src "--quoted-def" qdef))
+          (cond ((equal src "ext/ml_mobile/ampk_ops_vision_s.als")
+                 (list "--optimize-size" "--allow-fp-simd"))
+                ((or (s/starts-with src "ext/ml_mobile/open/ampk_open")
+                     (not (equal qdef "")) (equal (sh/basename src) "ampk_tokenize_view_s.als"))
+                 (list "--optimize-size"))
+                (t nil))))
 
 ;; Full attention is built for speed within a fixed frame size, and every other leaf for size.
 (def- e10-opt-flags ((src str)) -> (list str)
   (if (s/ends-with src "/ampk_ops_full_attn_s.als")
     (list "-O2" "--allow-bounded-recursion" "--max-stack-bytes" "768") (list "-Os")))
 
-;; Build the same scalar, sampler and attention units as the runtime archive.
-(def- build-e10-leaf-obj ((src str) (qdef str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
+;; Build argv for one E10 scalar/math/sample/vision/speech/tiers/text/full-attn/wasm-fp leaf object.
+(def- e10-leaf-cmd ((src str) (qdef str) (tgt str) (out str)) -> (list str)
   (let* ((minos (cond ((equal tgt "aarch64-apple-ios") (list "--minos" "15.0"))
-                      ((equal tgt "aarch64-apple-darwin") (list "--minos" "14.0")) (t nil)))
-         (args (if (equal src "ext/ml_mobile/ampk_scalar_s.als")
-                 (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" tgt out)
-                 (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden"
-                               "--verify-ir" "--file" src "--out-obj" out)
-                         (e10-opt-flags src)
-                         (if (equal qdef "") nil (list "--quoted-def" qdef))))))
-    (if (and (equal src "ext/ml_mobile/ampk_ops_vision_s.als") (not (equal tgt "wasm32-none")))
-      (let ((ios (equal tgt "aarch64-apple-ios")))
-        (build-fs-leaf-obj src qdef "aarch64-none" (if (null minos) "elf64" "macho64")
-                           (if ios "ios" "macos") (if ios "15.0" "14.0") out))
-      (sh/exec-cmd (append args minos) ""))))
+                      ((equal tgt "aarch64-apple-darwin") (list "--minos" "14.0")) (t nil))))
+    (cond
+      ((and (equal src "ext/ml_mobile/ampk_ops_vision_s.als") (not (equal tgt "wasm32-none")))
+       (let ((ios (equal tgt "aarch64-apple-ios")))
+         (fs-leaf-cmd src qdef "aarch64-none" (if (null minos) "elf64" "macho64")
+                      (if ios "ios" "macos") (if ios "15.0" "14.0") out)))
+      ((equal src "ext/ml_mobile/ampk_scalar_s.als")
+       (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" tgt out) minos))
+      (t (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" tgt "--hidden"
+                       "--verify-ir" "--file" src "--out-obj" out)
+                 (e10-opt-flags src)
+                 (if (equal qdef "") nil (list "--quoted-def" qdef)) minos)))))
 
 ;; Encoder profiles add full attention and their own operator leaves to the text profile.
 (def- e10-shipping-specs () -> (list (list str))
@@ -264,19 +823,6 @@
         (list "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als" "xa-mlm-cpu-tiers-src" "cpu-tiers")
         (list "ext/ml_mobile/text/ampk_ops_text_s.als" "" "ops_text")
         (list "ext/ml_mobile/leaves/ampk_ops_full_attn_s.als" "" "full_attn")))
-
-
-;; Compile the shipping leaves once per target and propagate the first error.
-(def- build-e10-set-loop ((specs (list (list str))) (tgt str) (dir str) (sfx str) (acc (list str)))
-  -> (pair (vec any) (list str)) (!io !fs-ro !exec)
-  (if (null specs)
-    (cons (vec 0 "" "") (reverse acc))
-    (let* ((sp (car specs))
-           (out (cat dir (cat "/e10_" (cat (nth 2 sp) (cat "_" (cat sfx ".o"))))))
-           (r (build-e10-leaf-obj (nth 0 sp) (nth 1 sp) tgt out)))
-      (if (fx= (at r 0) 0)
-        (build-e10-set-loop (cdr specs) tgt dir sfx (cons out acc))
-        (cons r nil)))))
 
 ;; Include the full math object once, keeping speech/vision leaves strictly out of unrelated profiles.
 (def- e10-prof-objs ((e10 (list str)) (prof str)) -> (list str)
@@ -296,187 +842,291 @@
     ((equal name "vision-ops") (list (nth 1 e10) (nth 3 e10) (nth 7 e10)))
     (t nil)))
 
-;; Build the native pool including its verified host import.
-(def- build-pool ((tgt str) (out str) (flags (list str))) -> (vec any) (!fs-ro !exec)
-  (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln" tgt out)
-                       flags) ""))
+;; Build the joined validator module source (ampk_view_s.aln + ampk_plan_s.aln + ampk_validate_plan_s.als).
+(def- validator-src ((dir str)) -> str (!fs !fs-ro)
+  (let ((out (cat dir "/ampk_validate_plan_s.als")))
+    (write-file out (cat (read-file "ext/ml_mobile/ampk_view_s.aln")
+                         (read-file "ext/ml_mobile/ampk_plan_s.aln")
+                         (read-file "ext/ml_mobile/ampk_validate_plan_s.als")))
+    out))
 
-;; Build the native leaf objects in order, preserving the first failing command and all output paths.
-(def- build-fs-native-loop ((fmt str) (plat str) (minos str) (dir str) (sfx str) (specs (list (list str)))
-                            (status (vec any)) (paths (list str))) -> (pair (vec any) (list str)) (!io !fs-ro !exec)
-  (if (null specs)
-    (cons status (reverse paths))
-    (let* ((sp (car specs)) (obj (cat dir "/" (nth 2 sp) "_" sfx ".o"))
-           (next (if (fx= (at status 0) 0)
-                   (if (equal (cadr sp) "xa-mlm-pool-src")
-                     (if (equal fmt "macho64")
-                       (build-pool (if (equal plat "ios") "aarch64-apple-ios" "aarch64-apple-none")
-                                   obj (list "--minos" minos))
-                       (build-pool "aarch64-none" obj nil))
-                     (build-fs-leaf-obj (car sp) (cadr sp) "aarch64-none" fmt plat minos obj)) status)))
-      (build-fs-native-loop fmt plat minos dir sfx (cdr specs) next (cons obj paths)))))
-
-;; The validator module: both leaf files and the C ABI, joined like the Makefile does.
-(def- validator-src ((dir str)) -> str !exec
-  (let* ((out (cat dir "/ampk_validate_plan_s.als"))
-         (r (sh/exec-cmd (list "sh" "-c" "cat \"$@\" > \"$0\"" out "ext/ml_mobile/ampk_view_s.aln"
-                               "ext/ml_mobile/ampk_plan_s.aln" "ext/ml_mobile/ampk_validate_plan_s.als") "")))
-    (if (fx= (at r 0) 0) out (error (cat "validator sources: " (at r 2))))))
-
-;; Its groups. The hosted loaders add the variable META tail.
+;; Validator quoted-def groups. Hosted loaders add the variable META tail.
 (def- validator-defs ((hosted bool)) -> str
   (cat (if hosted "xa-mlm-view-src" "xa-mlm-view-core-src") ",xa-mlm-ops-src,xa-mlm-abi-src"))
 
-;; Build the portable freestanding Typed Alien-S objects (open, metal, host and PLAN geometry).
-(def- build-fs-native-objs ((fmt str) (plat str) (minos str) (dir str) (sfx str) (hosted bool))
-  -> (pair (vec any) (list str)) (!io !fs !fs-ro !exec)
-  (build-fs-native-loop fmt plat minos dir sfx
-    (append (list '("ext/ml_mobile/open/ampk_open_layout_s.als" "" "open_native_fits")
-              '("ext/ml_mobile/open/ampk_open_proc_s.als" "" "open_native_proc")
-              (list "ext/ml_mobile/ampk_metal_meta_s.als"
-                    (if (equal fmt "macho64") "xa-mlm-metal-apple-src" "xa-mlm-metal-meta-src") "metal_meta_native")
-              '("ext/ml_mobile/ampk_metal_e3_s.als" "" "metal_e3_native")
-              '("ext/ml_mobile/open/ampk_host_s.als" "" "host_e3_native"))
-      (list (list (validator-src dir) (validator-defs hosted) "ampk_validate_plan_s"))
-      '(("ext/ml_mobile/open/ampk_open_s.als" "" "ampk_open_s"))
-      (if hosted '(("ext/ml_mobile/ampk_pool_s.als" "xa-mlm-pool-src" "pool")) nil))
-    (vec 0 "" "") nil))
+;; Portable freestanding Typed Alien-S leaf specs (open, metal, host, validator, open_s, and optional pool).
+(def- fs-native-specs ((fmt str) (hosted bool) (vsrc str)) -> (list (list str))
+  (append (list '("ext/ml_mobile/open/ampk_open_layout_s.als" "" "open_native_fits")
+                '("ext/ml_mobile/open/ampk_open_proc_s.als" "" "open_native_proc")
+                (list "ext/ml_mobile/ampk_metal_meta_s.als"
+                      (if (equal fmt "macho64") "xa-mlm-metal-apple-src" "xa-mlm-metal-meta-src") "metal_meta_native")
+                '("ext/ml_mobile/ampk_metal_e3_s.als" "" "metal_e3_native")
+                '("ext/ml_mobile/open/ampk_host_s.als" "" "host_e3_native"))
+          (list (list vsrc (validator-defs hosted) "ampk_validate_plan_s"))
+          '(("ext/ml_mobile/open/ampk_open_s.als" "" "ampk_open_s"))
+          (if hosted '(("ext/ml_mobile/ampk_pool_s.als" "xa-mlm-pool-src" "pool")) nil)))
 
-;; Reserve the incremental AArch64 object bytes (including symbol overhead) for ampk_view_tail.
-;; The freestanding image already contains the shared UTF-8 decoder and never links this hosted object.
-(def- hosted-tail-bytes ((dir str) (core str)) -> i64 (!fs-ro !exec)
-  (let* ((obj (cat dir "/view_hosted.o"))
-         (r (build-fs-leaf-obj (validator-src dir) (validator-defs t) "aarch64-none"
-                               "elf64" "macos" "14.0" obj)))
-    (if (not (fx= (at r 0) 0)) (error (cat "hosted META tail: " (at r 2))) nil)
-    (let ((extra (fx- (len (read-file obj)) (len (read-file core)))))
-      (if (fx> extra 0) extra (error "missing hosted META tail reserve")))))
+;; Plan isolated jobs for portable freestanding Typed Alien-S leaves.
+(def- plan-fs-native-jobs ((fmt str) (plat str) (minos str) (dir str) (pfx str) (hosted bool)
+                           (specs (list (list str))) (idx i64) (jobs (list SrJob)) (ids (list str)) (outs (list str)))
+  -> (tuple (list SrJob) (list str) (list str)) (!fs)
+  (if (null specs) (vec (reverse jobs) (reverse ids) (reverse outs))
+    (let* ((sp (car specs)) (id (cat pfx "_fs_" (str idx)))
+           (obj (cat (mk-job-dir dir id) "/" (nth 2 sp) ".o"))
+           (cmd (if (equal (cadr sp) "xa-mlm-pool-src")
+                  (if (equal fmt "macho64")
+                    (pool-cmd (if (equal plat "ios") "aarch64-apple-ios" "aarch64-apple-none")
+                              obj (list "--minos" minos))
+                    (pool-cmd "aarch64-none" obj nil))
+                  (fs-leaf-cmd (car sp) (cadr sp) "aarch64-none" fmt plat minos obj))))
+      (plan-fs-native-jobs fmt plat minos dir pfx hosted (cdr specs) (fx+ idx 1)
+                           (cons (make-job id cmd) jobs) (cons id ids) (cons obj outs)))))
 
-;; Reserve the unstripped hosted AArch64 handle/TLS object outside the freestanding profiles.
-(def- hosted-ffi-bytes ((dir str)) -> i64 (!fs-ro !exec)
-  (let* ((obj (cat dir "/ampk_ffi_state_s.o"))
-         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" "aarch64-none" obj) "")))
-    (if (fx= (at r 0) 0) (len (read-file obj)) (error (cat "hosted FFI state: " (at r 2))))))
+;; Plan isolated jobs for E10 scalar/math/sample/vision/speech/tiers/text/full-attn leaves.
+(def- plan-e10-jobs ((tgt str) (dir str) (pfx str) (specs (list (list str))) (idx i64)
+                     (jobs (list SrJob)) (ids (list str)) (outs (list str)))
+  -> (tuple (list SrJob) (list str) (list str)) (!fs)
+  (if (null specs) (vec (reverse jobs) (reverse ids) (reverse outs))
+    (let* ((sp (car specs)) (id (cat pfx "_e10_" (str idx)))
+           (obj (cat (mk-job-dir dir id) "/e10_" (nth 2 sp) ".o"))
+           (job (make-job id (e10-leaf-cmd (nth 0 sp) (nth 1 sp) tgt obj))))
+      (plan-e10-jobs tgt dir pfx (cdr specs) (fx+ idx 1) (cons job jobs) (cons id ids) (cons obj outs)))))
 
-;; Measure the hosted C units and AArch64 open and probe leaves against the hosted reserve.
-(def- measure-hosted-open-pool ((cl str) (dir str) (steps str) (probe str)) -> (pair bool i64) (!io !fs-ro !exec)
-  (let* ((o1 (cat dir "/open_h.o")) (o2 (cat dir "/pool_h.o"))
-         (c1 (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_open.c" "-o" o1))) ""))
-         (c2 (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_pool.c" "-o" o2))) ""))
-         (o4 (cat dir "/pool_h_s.o"))
-         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-         (target (cond ((equal os "Darwin") "aarch64-apple-darwin")
-                       ((equal arch "aarch64") "aarch64-none") (t "x86-64-none")))
-         (c4 (build-pool target o4 (if (equal os "Darwin") (list "--minos" "14.0") nil))))
-    (if (not (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c4 0) 0)))
-      (progn (print-err "[FAIL] size_report hosted open+pool compile") (cons nil -1))
-      (let ((sz-bin (sh/sys-which "size")))
-        (if (null sz-bin)
-          (progn (print "[SKIP] size_report hosted open+pool: 'size' tool not found (using 22000 B floor)")
-                 (cons t 0))
-          (let* ((cr (sh/exec-cmd (list sz-bin o1 o2 o4) ""))
-                 (ar (sh/exec-cmd (list sz-bin steps probe) ""))
-                 (c (if (fx= (at cr 0) 0) (parse-size-sum (s/split-lines (at cr 1)) 0 0) -1))
-                 (a (if (fx= (at ar 0) 0) (parse-size-sum (s/split-lines (at ar 1)) 0 0) -1)))
-            (if (or (fx<= c 0) (fx<= a 0))
-              (progn (print-err "[FAIL] size_report failed to parse 'size' output") (cons nil -1))
-              (progn (print (cat "[INFO] hosted open+pool: " (str c) " B C and " (str a) " B AArch64 Alien-S"))
-                     (cons t (fx+ (fx/ (fx* c 125) 100) a))))))))))
+;; Plan isolated jobs for the four integer/Whisper leaves.
+(def- plan-wt-jobs ((dir str) (pfx str) (target str) (minos str) (names (list str))
+                    (jobs (list SrJob)) (ids (list str)) (outs (list str)))
+  -> (tuple (list SrJob) (list str) (list str)) (!fs)
+  (if (null names) (vec (reverse jobs) (reverse ids) (reverse outs))
+    (let* ((nm (car names)) (id (cat pfx "_wt_" nm))
+           (obj (cat (mk-job-dir dir id) "/" nm ".o"))
+           (job (make-job id (wt-one-cmd target minos nm obj))))
+      (plan-wt-jobs dir pfx target minos (cdr names) (cons job jobs) (cons id ids) (cons obj outs)))))
 
-;; Read the symbol sizes of the two shared encoder kernels and the two functions of the attention adapter.
-(def- encoder-symbol-bytes ((lines (list str)) (names (list str)) (total i64) (seen i64)) -> i64
-  (cond
-    ((fx= seen (len names)) total)
-    ((null lines) -1)
-    (t (let ((cols (s/split-ws (car lines))))
-         (if (and (pairp cols) (member (car cols) names))
-           (let ((sz (s/parse-uint (nth 3 cols))))
-             (if (and sz (fx> sz 0))
-               (encoder-symbol-bytes (cdr lines) names (fx+ total sz) (fx+ seen 1))
-               -1))
-           (encoder-symbol-bytes (cdr lines) names total seen))))))
+;; Verify all four wt leaf results in order and return their object paths (error on first failure).
+(def- check-wt-results ((rm SrMap) (target str) (tsecs i64) (names (list str)) (ids (list str))
+                        (outs (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc)
+    (let ((r (res-lookup rm (car ids))))
+      (if (fx= (at r 1) 0)
+        (check-wt-results rm target tsecs (cdr names) (cdr ids) (cdr outs) (cons (car outs) acc))
+        (let ((out (s/trim (at r 2))) (rsn (job-fail-reason r tsecs)))
+          (error (cat (car names) (cat " " (cat target (cat ": " (if (fx> (len out) 0) (cat out (cat " " rsn)) rsn)))))))))))
 
-;; Count the shared code itself because the landed vision driver and the speech bridge also change ampk_run.c's size.
-(def- report-encoder-share ((cl str) (dir str)) -> i64 (!io !fs-ro !exec)
-  (let* ((unit (list (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")))
-         (nm (sh/sys-which "nm"))
-         (objs (compile-a64-units cl unit nil t dir 301 nil))
-         (names (list "ampk_gemm_f32_4x4_tile" "ampk_exec_encoder_common_op" "ampk_full_attn" "fa_worker"))
-         (r (if (and nm (pairp objs))
-              (sh/exec-cmd (list nm "-S" "--format=posix" "--radix=d" "--defined-only" (car objs)) "")
-              (vec 1 "" "missing nm or ampk_run.c object")))
-         (bytes (if (fx= (at r 0) 0) (encoder-symbol-bytes (s/split-lines (at r 1)) names 0 0) -1)))
-    (if (fx> bytes 0)
-      (progn (print (cat "[INFO] component linux-aarch64 encoder-share (shared encoder kernels and full attention pool adapter"
-                         " in ampk_run.c): " (str bytes) " bytes (function symbols)")) 0)
-      (progn (print-err (cat "[FAIL] size_report a64 component encoder-share: " (at r 2))) 1))))
+;; Plan isolated jobs for an ordered list of native C units.
+(def- plan-native-units ((cl str) (platform str) (pfx str) (sdk (list str)) (us (list (list str)))
+                         (metal bool) (speech bool) (vision bool) (dir str) (idx i64)
+                         (jobs (list SrJob)) (ujs (list UnitJob)))
+  -> (pair (list SrJob) (list UnitJob)) (!fs)
+  (if (null us) (cons (reverse jobs) (reverse ujs))
+    (let* ((unit (car us)) (id (cat pfx "_" (str idx)))
+           (obj (cat (mk-job-dir dir id) "/u.o"))
+           (job (make-job id (native-compile-cmd cl platform sdk unit metal speech vision obj))))
+      (plan-native-units cl platform pfx sdk (cdr us) metal speech vision dir (fx+ idx 1)
+                         (cons job jobs) (cons (make-unitjob id (car unit) obj) ujs)))))
 
-;; Compile wasm32 freestanding objects with SIMD128, optional relaxed-SIMD isolation and a profile's ampk_run.c defines.
-(def- compile-wasm-units ((cl str) (us (list (pair str str))) (relaxed bool) (speech bool) (vision bool) (dir str) (idx i64) (acc (list str)))
-  -> (list str) (!io !fs-ro !exec)
-  (if (null us)
-    (reverse acc)
-    (let* ((u (car us)) (src (car u)) (opt (cdr u))
-           (obj (cat dir (cat "/w32_" (cat (str idx) ".o"))))
-           (xfl (cond
-                  ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (list "-msimd128" "-mrelaxed-simd"))
-                  ((and relaxed (s/contains src "ampk_cpu"))
-                   (list "-msimd128" "-DAMPK_WASM_RELAXED_BUILD"))
-                  ((s/contains src "ampk_wasi") (list "-msimd128" "-DAMPK_WASI"))
-                  ((s/contains src "ampk_run.c")
-                   (append (list "-msimd128")
-                           (if speech (list "-DAMPK_SPEECH_STRONG=1") nil)
-                           (if vision (list "-DAMPK_VISION_STRONG=1") nil)))
-                  (t (list "-msimd128"))))
-           (c (sh/exec-cmd (cons cl (append (base-flags)
-                                            (append (list "--target=wasm32-unknown-unknown" "-ffreestanding"
-                                                          "-ffunction-sections" "-fdata-sections" opt "-I" dir)
-                                                    (append xfl (list "-c" src "-o" obj))))) "")))
-      (if (fx= (at c 0) 0)
-        (compile-wasm-units cl (cdr us) relaxed speech vision dir (fx+ idx 1) (cons obj acc))
-        (progn (print-err (cat "[FAIL] size_report wasm32 compile " (cat src (cat ": " (at c 2))))) nil)))))
+;; Build argv for compiling one wasm32 freestanding C unit.
+(def- wasm-compile-cmd ((cl str) (u (pair str str)) (relaxed bool) (speech bool) (vision bool)
+                        (idir str) (obj str)) -> (list str)
+  (let* ((src (car u)) (opt (cdr u))
+         (xfl (cond
+                ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (list "-msimd128" "-mrelaxed-simd"))
+                ((and relaxed (s/contains src "ampk_cpu")) (list "-msimd128" "-DAMPK_WASM_RELAXED_BUILD"))
+                ((s/contains src "ampk_wasi") (list "-msimd128" "-DAMPK_WASI"))
+                ((s/contains src "ampk_run.c")
+                 (append (list "-msimd128")
+                         (if speech (list "-DAMPK_SPEECH_STRONG=1") nil)
+                         (if vision (list "-DAMPK_VISION_STRONG=1") nil)))
+                (t (list "-msimd128")))))
+    (cons cl (append (base-flags)
+                     (append (list "--target=wasm32-unknown-unknown" "-ffreestanding"
+                                   "-ffunction-sections" "-fdata-sections" opt "-I" idir)
+                             (append xfl (list "-c" src "-o" obj)))))))
+
+;; Plan isolated jobs for an ordered list of wasm32 C units.
+(def- plan-wasm-units ((cl str) (pfx str) (us (list (pair str str))) (relaxed bool) (speech bool)
+                       (vision bool) (idir str) (dir str) (idx i64) (jobs (list SrJob)) (ujs (list UnitJob)))
+  -> (pair (list SrJob) (list UnitJob)) (!fs)
+  (if (null us) (cons (reverse jobs) (reverse ujs))
+    (let* ((u (car us)) (id (cat pfx "_" (str idx)))
+           (obj (cat (mk-job-dir dir id) "/u.o"))
+           (job (make-job id (wasm-compile-cmd cl u relaxed speech vision idir obj))))
+      (plan-wasm-units cl pfx (cdr us) relaxed speech vision idir dir (fx+ idx 1)
+                       (cons job jobs) (cons (make-unitjob id (car u) obj) ujs)))))
+
+;; Build argv for linking one stripped wasm32 component module (--export-all --allow-undefined).
+(def- wasm-comp-cmd ((wld str) (objs (list str)) (out str)) -> (list str)
+  (cons wld (append (list "--no-entry" "--gc-sections" "--strip-all"
+                          "--compress-relocations" "-O2" "--export-all"
+                          "--allow-undefined" "-o" out) objs)))
+
+;; Build argv for linking one stripped wasm32 shipping profile module with explicit exports.
+(def- wasm-mod-cmd ((wld str) (objs (list str)) (exps (list str)) (out str)) -> (list str)
+  (cons wld (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2")
+                    (append exps (append (list "-o" out) objs)))))
+
+;; Build argv for a shipping Wasm validator or tokenizer-only component object.
+(def- wasm-view-cmd ((src str) (root str) (obj str)) -> (list str)
+  (append (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
+                "--verify-ir" "--file" src "--out-obj" obj)
+          (if (equal root "") nil (list "--quoted-def" root))))
 
 ;; Flatten wasm32 component list.
 (def- flatten-wasm ((cs (list (pair str (list (pair str str)))))) -> (list (pair str str))
   (if (null cs) nil (append (cdr (car cs)) (flatten-wasm (cdr cs)))))
 
-;; Every runtime profile includes the PLAN geometry, six-region layout and open protocol leaves.
-(def- wasm-leaves ((dir str)) -> (list str)
-  (list (cat dir "/ampk_validate_plan_s.o") (cat dir "/layout.o") (cat dir "/ampk_wasm_s.o")))
+;; Plan all wasm32 component compiles & link metadata.
+(def- plan-wasm-comp-jobs ((cl str) (dir str) (cs (list (pair str (list (pair str str)))))
+                           (idx i64) (jobs (list SrJob)) (cps (list CompPlan)))
+  -> (pair (list SrJob) (list CompPlan)) (!fs)
+  (if (null cs) (cons jobs (reverse cps))
+    (let* ((c (car cs)) (nm (car c)) (pfx (cat "w32c" (str idx)))
+           (pr (plan-wasm-units cl pfx (cdr c) nil nil nil dir dir 0 nil nil))
+           (lout (cat (mk-job-dir dir (cat "w32_l_" (str idx))) "/c.wasm"))
+           (cp (make-compplan nm lout (cat "w32_lc_" (str idx)) (cdr pr))))
+      (plan-wasm-comp-jobs cl dir (cdr cs) (fx+ idx 1) (append jobs (car pr)) (cons cp cps)))))
 
-;; Every runtime profile and the text-kernels component also include the SIMD128 binary32 kernels.
-(def- wasm-fp-leaf ((dir str)) -> str (cat dir "/ampk_wasm_fp_s.o"))
+;; Plan all wasm32 shipping profile compiles & link metadata.
+(def- plan-wasm-prof-jobs ((cl str) (dir str) (specs (list WSpec)) (jobs (list SrJob)) (pps (list ProfPlan)))
+  -> (pair (list SrJob) (list ProfPlan)) (!fs)
+  (if (null specs) (cons jobs (reverse pps))
+    (let* ((sp (car specs)) (nm (wspec-name sp))
+           (speech (or (s/contains nm "speech") (s/contains nm "full")))
+           (vision (or (s/contains nm "vision") (s/contains nm "full")))
+           (pr (plan-wasm-units cl (cat "w32p_" nm) (wspec-us sp) (wspec-rel sp) speech vision dir dir 0 nil nil))
+           (wimp (if (s/starts-with nm "wasi_") 2 0))
+           (lout (cat (mk-job-dir dir (cat "w32_lp_" nm)) "/ampk.wasm"))
+           (pp (make-profplan nm (wspec-prof sp) wimp (wspec-exps sp) lout (cat "w32_lprof_" nm) (cdr pr))))
+      (plan-wasm-prof-jobs cl dir (cdr specs) (append jobs (car pr)) (cons pp pps)))))
 
-;; Report per-component stripped wasm32 SIMD128 .wasm sizes; returns failure count.
-(def- report-wasm-comps ((cl str) (wld str) (cs (list (pair str (list (pair str str)))))
-                         (wt (list str)) (e10 (list str)) (dir str) (idx i64))
-  -> i64 (!io !fs-ro !exec)
-  (if (null cs)
-    0
-    (let* ((c (car cs))
-           (leaves (component-leaves (car c) (wasm-leaves dir) (cat dir "/piece.wasm.o") wt))
-           (kernels (if (equal (car c) "text-kernels") (cons (wasm-fp-leaf dir) leaves) leaves))
-           (objs (compile-wasm-units cl (cdr c) nil nil nil dir idx kernels))
-           (all-o (if (and (null objs) (pairp (cdr c))) nil (append objs (e10-comp-objs e10 (car c)))))
-           (out (cat dir (cat "/w32_" (cat (car c) ".wasm"))))
-           (l (if (null all-o)
-                (vec 1 "" "compile fail")
-                (sh/exec-cmd (cons wld (append (list "--no-entry" "--gc-sections" "--strip-all"
-                                                     "--compress-relocations" "-O2" "--export-all"
-                                                     "--allow-undefined" "-o" out) all-o)) "")))
-           (sz (if (and (fx= (at l 0) 0) (sh/file-p out)) (len (read-file out)) -1)))
-      (if (fx<= sz 0)
-        (progn (print-err (cat "[FAIL] size_report wasm32 component " (cat (car c) (cat ": " (at l 2)))))
-               (fx+ 1 (report-wasm-comps cl wld (cdr cs) wt e10 dir (fx+ idx 20))))
-        (progn (print (cat "[INFO] component wasm32 " (component-label (car c)) ": " (str sz)
+;; Plan the complete Wasm32 compile phase (returns #(compile-jobs wasm-plan)).
+(def- plan-wasm-report ((cl str) (dir str)) -> (pair (list SrJob) WasmPlan) (!fs !fs-ro)
+  (let* ((wdir (mk-job-dir dir "wasm"))
+         (e10 (plan-e10-jobs "wasm32-none" wdir "w32" (e10-shipping-specs) 0 nil nil nil))
+         (view-out (cat (mk-job-dir wdir "w32_view") "/ampk_validate_plan_s.o"))
+         (piece-out (cat (mk-job-dir wdir "w32_piece") "/piece.wasm.o"))
+         (layout-out (cat (mk-job-dir wdir "w32_layout") "/layout.o"))
+         (proto-out (cat (mk-job-dir wdir "w32_proto") "/ampk_wasm_s.o"))
+         (fp-out (cat (mk-job-dir wdir "w32_fp") "/ampk_wasm_fp_s.o"))
+         (view-job (make-job "w32_view" (wasm-view-cmd (validator-src wdir) (validator-defs t) view-out)))
+         (piece-job (make-job "w32_piece" (wasm-view-cmd "ext/ml_mobile/leaves/ampk_tokenize_view_s.als" "" piece-out)))
+         (layout-job (make-job "w32_layout"
+                               (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
+                                     "--verify-ir" "--file" "ext/ml_mobile/ampk_open_wasm_s.als" "--out-obj" layout-out)))
+         (proto-job (make-job "w32_proto"
+                              (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-O1"
+                                    "--verify-ir" "--allow-static-mut" "--allow-wasm-grow"
+                                    "--file" (mwb/protocol-source) "--out-obj" proto-out)))
+         (fp-job (make-job "w32_fp" (e10-leaf-cmd "ext/ml_mobile/wasm/ampk_wasm_fp_s.als" "" "wasm32-none" fp-out)))
+         (wt (plan-wt-jobs wdir "w32" "wasm32-none" "" (wt-names) nil nil nil))
+         (all-comps (append (wasm-components) (list (cons "speech-ops-whisper" nil) (cons "vision-ops" nil))))
+         (cp-pair (plan-wasm-comp-jobs cl wdir all-comps 0 nil nil))
+         (base-us (flatten-wasm (wasm-components)))
+         (rel (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os"))
+         (wasi (list (cons "ext/ml_mobile/ampk_wasi.c" "-Oz")))
+         (profiles (list (make-wasmprofile "text" base-us (wasm-exports) 200)
+                         (make-wasmprofile "speech" base-us (wasm-speech-exports) 400)
+                         (make-wasmprofile "vision" base-us (wasm-vision-exports) 500)
+                         (make-wasmprofile "full" base-us (wasm-full-exports) 600)))
+         (all-specs (append (wasm-target-specs profiles "simd128" rel wasi)
+                            (wasm-target-specs profiles "relaxed" rel wasi)
+                            (wasm-target-specs profiles "wasi" rel wasi)))
+         (pp-pair (plan-wasm-prof-jobs cl wdir all-specs nil nil))
+         (plan (make-wasmplan wdir (at e10 1) (at e10 2)
+                              "w32_view" view-out "w32_piece" piece-out "w32_layout" layout-out
+                              "w32_proto" proto-out "w32_fp" fp-out
+                              (at wt 1) (at wt 2) (cdr cp-pair) (cdr pp-pair)))
+         (jobs (append (at e10 0) (list view-job piece-job layout-job proto-job fp-job)
+                       (at wt 0) (car cp-pair) (car pp-pair))))
+    (cons jobs plan)))
+
+;; Common wasm32 validator, layout, and open protocol leaf objects.
+(def- wasm-plan-leaves ((plan WasmPlan)) -> (list str)
+  (list (wasmplan-view-out plan) (wasmplan-layout-out plan) (wasmplan-proto-out plan)))
+
+;; Plan wasm32 component and profile link jobs from completed compile results.
+(def- plan-wasm-links ((wld str) (plan WasmPlan) (cm SrMap)) -> (list SrJob)
+  (let* ((e10-ok (fx= (at (first-fail-vec cm (wasmplan-e10-ids plan)) 0) 0))
+         (wt-ok (fx= (at (first-fail-vec cm (wasmplan-wt-ids plan)) 0) 0))
+         (base-ok (and (fx= (at (res-lookup cm (wasmplan-view-id plan)) 1) 0)
+                       (fx= (at (res-lookup cm (wasmplan-piece-id plan)) 1) 0)
+                       (fx= (at (res-lookup cm (wasmplan-layout-id plan)) 1) 0)
+                       (fx= (at (res-lookup cm (wasmplan-proto-id plan)) 1) 0)
+                       (fx= (at (res-lookup cm (wasmplan-fp-id plan)) 1) 0)
+                       wt-ok e10-ok))
+         (wleaves (wasm-plan-leaves plan)) (piece (wasmplan-piece-out plan))
+         (fp (wasmplan-fp-out plan)) (wt (wasmplan-wt-outs plan)) (e10 (wasmplan-e10-outs plan)))
+    (if (not base-ok) nil
+      (append (plan-wasm-comp-links wld cm wleaves piece fp wt e10 (wasmplan-comps plan) nil)
+              (plan-wasm-prof-links wld cm wleaves fp wt e10 (wasmplan-profs plan) nil)))))
+
+;; Build wasm32 component link jobs for components whose compiles all succeeded.
+(def- plan-wasm-comp-links ((wld str) (cm SrMap) (wleaves (list str)) (piece str) (fp str) (wt (list str))
+                            (e10 (list str)) (cps (list CompPlan)) (acc (list SrJob))) -> (list SrJob)
+  (if (null cps) (reverse acc)
+    (let* ((cp (car cps))
+           (ok (units-all-ok-p cm (compplan-units cp)))
+           (nacc (if ok
+                   (let* ((leaves (component-leaves (compplan-name cp) wleaves piece wt))
+                          (kernels (if (equal (compplan-name cp) "text-kernels") (cons fp leaves) leaves))
+                          (all-o (append (reverse kernels) (unit-outs (compplan-units cp) nil)
+                                         (e10-comp-objs e10 (compplan-name cp)))))
+                     (cons (make-job (compplan-link-id cp) (wasm-comp-cmd wld all-o (compplan-out cp))) acc))
+                   acc)))
+      (plan-wasm-comp-links wld cm wleaves piece fp wt e10 (cdr cps) nacc))))
+
+;; Build wasm32 shipping profile link jobs for profiles whose compiles all succeeded.
+(def- plan-wasm-prof-links ((wld str) (cm SrMap) (wleaves (list str)) (fp str) (wt (list str))
+                            (e10 (list str)) (pps (list ProfPlan)) (acc (list SrJob))) -> (list SrJob)
+  (if (null pps) (reverse acc)
+    (let* ((pp (car pps))
+           (ok (units-all-ok-p cm (profplan-units pp)))
+           (nacc (if ok
+                   (let* ((nm (profplan-name pp))
+                          (speech (or (s/contains nm "speech") (s/contains nm "full")))
+                          (leaves (append (cons fp wleaves) (if speech wt (runtime-int wt))))
+                          (all-o (append (reverse leaves) (unit-outs (profplan-units pp) nil)
+                                         (e10-prof-objs e10 (profplan-prof pp)))))
+                     (cons (make-job (profplan-link-id pp)
+                                     (wasm-mod-cmd wld all-o (profplan-exps pp) (profplan-out pp))) acc))
+                   acc)))
+      (plan-wasm-prof-links wld cm wleaves fp wt e10 (cdr pps) nacc))))
+
+;; Emit wasm32 component results in exact original order; returns failure count.
+(def- emit-wasm-comps ((cm SrMap) (lm SrMap) (tsecs i64) (cps (list CompPlan))) -> i64 (!io !fs-ro)
+  (if (null cps) 0
+    (let* ((cp (car cps))
+           (objs (collect-unit-objs cm "wasm32" tsecs (compplan-units cp) nil))
+           (ok (or (pairp objs) (null (compplan-units cp))))
+           (sz (if (not ok) -1
+                 (checked-link-size lm (compplan-link-id cp) (compplan-out cp) tsecs
+                                    (cat "wasm32 component " (cat (compplan-name cp) " link"))))))
+      (if (fx<= sz 0) (fx+ 1 (emit-wasm-comps cm lm tsecs (cdr cps)))
+        (progn (print (cat "[INFO] component wasm32 " (component-label (compplan-name cp)) ": " (str sz)
                            " bytes (stripped .wasm)"))
-               (report-wasm-comps cl wld (cdr cs) wt e10 dir (fx+ idx 20)))))))
+               (emit-wasm-comps cm lm tsecs (cdr cps)))))))
+
+;; Verify exact import count and return stripped .wasm byte size for each profile in order.
+(def- collect-wasm-prof-sizes ((cm SrMap) (lm SrMap) (tsecs i64) (pps (list ProfPlan)) (acc (list i64)))
+  -> (list i64) (!io !fs-ro)
+  (if (null pps) (reverse acc)
+    (let* ((pp (car pps))
+           (objs (collect-unit-objs cm "wasm32" tsecs (profplan-units pp) nil))
+           (out (profplan-out pp))
+           (sz (if (null objs) -1
+                 (let ((csz (checked-link-size lm (profplan-link-id pp) out tsecs
+                                               (cat "wasm32 link " (profplan-name pp)))))
+                   (if (fx<= csz 0) -1
+                     (let* ((bs (read-file out)) (ic (wasm-import-count bs)))
+                       (if (fx= ic (profplan-wimp pp)) (len bs)
+                         (progn (print-err (cat "[FAIL] size_report wasm32 import audit "
+                                                (cat out (cat ": got " (cat (str ic)
+                                                                            (cat " imports, want " (str (profplan-wimp pp))))))))
+                                -1))))))))
+      (collect-wasm-prof-sizes cm lm tsecs (cdr pps) (cons sz acc)))))
 
 ;; Read unsigned LEB128 from raw Wasm binary bytes at pos; returns (val . next-pos) or (-1 . pos).
 (def- wasm-uleb ((bs str) (pos i64) (lim i64) (acc i64) (sh i64)) -> (pair i64 i64)
-  (if (or (fx>= pos lim) (fx> sh 28))
-    (cons -1 pos)
+  (if (or (fx>= pos lim) (fx> sh 28)) (cons -1 pos)
     (let* ((b (byte bs pos)) (v (fxor acc (fxshl (fxand b 127) sh))))
       (if (fx= (fxand b 128) 0) (cons v (fx+ pos 1)) (wasm-uleb bs (fx+ pos 1) lim v (fx+ sh 7))))))
 
@@ -485,102 +1135,55 @@
   (let ((n (len bs)))
     (if (or (fx< n 8) (not (fx= (byte bs 0) 0)) (not (fx= (byte bs 1) 97))
             (not (fx= (byte bs 2) 115)) (not (fx= (byte bs 3) 109)))
-      -1
-      (wasm-imp-walk bs 8 n))))
+      -1 (wasm-imp-walk bs 8 n))))
 
 ;; Walk top-level Wasm sections looking for Import section (id == 2).
 (def- wasm-imp-walk ((bs str) (pos i64) (n i64)) -> i64
-  (if (fx>= pos n)
-    0
+  (if (fx>= pos n) 0
     (let* ((id (byte bs pos)) (szr (wasm-uleb bs (fx+ pos 1) n 0 0)) (sz (car szr)) (p1 (cdr szr)))
-      (cond
-        ((or (fx< sz 0) (fx> (fx+ p1 sz) n)) -1)
-        ((fx= id 2) (car (wasm-uleb bs p1 (fx+ p1 sz) 0 0)))
-        (t (wasm-imp-walk bs (fx+ p1 sz) n))))))
+      (cond ((or (fx< sz 0) (fx> (fx+ p1 sz) n)) -1)
+            ((fx= id 2) (car (wasm-uleb bs p1 (fx+ p1 sz) 0 0)))
+            (t (wasm-imp-walk bs (fx+ p1 sz) n))))))
 
-;; Link one wasm32 module with explicit exports and verify exact import count; returns stripped byte size or -1.
-(def- link-wasm-mod ((wld str) (objs (list str)) (exps (list str)) (out str) (want-imps i64)) -> i64 (!io !fs-ro !exec)
-  (let ((l (sh/exec-cmd (cons wld (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations"
-      "-O2")
-                                          (append exps (append (list "-o" out) objs)))) "")))
-    (if (and (fx= (at l 0) 0) (sh/file-p out))
-      (let* ((bs (read-file out)) (ic (wasm-import-count bs)))
-        (if (fx= ic want-imps)
-          (len bs)
-          (progn (print-err (cat "[FAIL] size_report wasm32 import audit "
-                                 (cat out (cat ": got " (cat (str ic) (cat " imports, want " (str want-imps))))))) -1)))
-      (progn (print-err (cat "[FAIL] size_report wasm32 link " (cat out (cat ": " (at l 2))))) -1))))
-
-;; Build a shipping Wasm validator or the tokenizer-only component object.
-(def- build-wasm-view ((src str) (root str) (obj str)) -> (vec any) (!fs-ro !exec)
-  (sh/exec-cmd (append (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
-                            "--verify-ir" "--file" src "--out-obj" obj)
-                      (if (equal root "") nil (list "--quoted-def" root))) ""))
-
-;; Section 7.11 real WebAssembly browser (SIMD128 & Relaxed-SIMD + loader) and WASI footprint gates across text
-;; (zero speech or vision bytes), speech (W5 speech + Whisper), the standalone vision profile (W6 vision, zero speech
-;; bytes) and full, every module measured with nothing reserved; the shared full attention rides speech, vision, full.
-(def- run-wasm-report ((cl str) (wld (? str)) (dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (cond
-    ((null wld) (print "[SKIP] size_report wasm32: wasm-ld not found (set WASM_LD)") (cons 0 1))
-    ((not (target-probe-p cl "wasm32" dir))
-     (print "[SKIP] size_report wasm32: clang lacks wasm32 target") (cons 0 1))
-    (t (let* ((e10b (build-e10-set-loop (e10-shipping-specs) "wasm32-none" dir "w32" nil))
-              (e10-ok (fx= (at (car e10b) 0) 0))
-              (e10 (cdr e10b))
-              (all-comps (append (wasm-components)
-                                 (list (cons "speech-ops-whisper" nil) (cons "vision-ops" nil))))
-              (view (build-wasm-view (validator-src dir) (validator-defs t) (cat dir "/ampk_validate_plan_s.o")))
-              (piece (build-wasm-view "ext/ml_mobile/leaves/ampk_tokenize_view_s.als" "" (cat dir "/piece.wasm.o")))
-              (layout (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
-                                         "--verify-ir" "--file" "ext/ml_mobile/ampk_open_wasm_s.als" "--out-obj" (cat dir "/layout.o")) ""))
-              (_protocol (mwb/protocol-obj dir))
-              (fp (build-e10-leaf-obj "ext/ml_mobile/wasm/ampk_wasm_fp_s.als" "" "wasm32-none" (wasm-fp-leaf dir)))
-              (wt (build-wt dir "w32" "wasm32-none" ""))
-              (fc (cond ((not (fx= (at view 0) 0)) (error (cat "Wasm32 validators: " (at view 2))))
-                        ((not (fx= (at piece 0) 0)) (error (cat "Wasm32 tokenizer piece: " (at piece 2))))
-                        ((not (fx= (at layout 0) 0)) (error (cat "Wasm32 slab layout: " (at layout 2))))
-                        ((not (fx= (at fp 0) 0)) (error (cat "Wasm32 binary32 kernels: " (at fp 2))))
-                        (e10-ok (report-wasm-comps cl wld all-comps wt e10 dir 300))
-                        (t (print-err (cat "[FAIL] size_report wasm32 E10 leaves: " (at (car e10b) 2))) 1)))
-              (base-us (flatten-wasm (wasm-components)))
-              (rel (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os"))
-              (wasi (list (cons "ext/ml_mobile/ampk_wasi.c" "-Oz")))
-              (profiles (list (make-wasmprofile "text" base-us (wasm-exports) 200)
-                              (make-wasmprofile "speech" base-us (wasm-speech-exports) 400)
-                              (make-wasmprofile "vision" base-us (wasm-vision-exports) 500)
-                              (make-wasmprofile "full" base-us (wasm-full-exports) 600)))
-              (szs (if (fx> fc 0) (list -1)
-                     (wasm-profile-sizes cl wld dir wt e10
-                       (append (wasm-target-specs profiles "simd128" rel wasi)
-                               (wasm-target-specs profiles "relaxed" rel wasi)
-                               (wasm-target-specs profiles "wasi" rel wasi)) nil)))
-              (sz-js (if (sh/file-p "ext/ml_mobile/ampk_wasm_loader.js") (len (read-file
-                  "ext/ml_mobile/ampk_wasm_loader.js")) 0)))
-         (if (or (fx> fc 0) (fx< (min-list szs 1) 1) (fx= sz-js 0))
-           (cons 1 0)
-           (let* ((b (append (add-each (take-n szs 8) sz-js nil) (drop-n szs 8)))
-                  (b-dist (fx+ (fx+ (at-i szs 3) (at-i szs 7)) sz-js)))
-             (if (fx< (max-list b 0) 200000)
-               (progn
-                 (print (bytes-concat
-                          (list "[PASS] size_report wasm32-browser (Section 7.11): simd128 text=" (str (at-i b 0))
-                                " B, speech=" (str (at-i b 1)) " B, vision=" (str (at-i b 2)) " B, full=" (str (at-i b
-                                    3))
-                                " B; relaxed text=" (str (at-i b 4)) " B, speech=" (str (at-i b 5)) " B, vision=" (str
-                                    (at-i b 6))
-                                " B, full=" (str (at-i b 7)) " B (loader=" (str sz-js) " B, full dist=" (str b-dist)
-                                    " B)")))
-                 (print (bytes-concat
-                          (list "[PASS] size_report wasm32-wasi (Section 7.11): text=" (str (at-i b 8)) " B, speech="
-                              (str (at-i b 9))
-                                " B, vision=" (str (at-i b 10)) " B, full=" (str (at-i b 11)) " B (< 200000)")))
-                 (cons 0 0))
-               (progn
-                 (print-err (cat
-                     "[FAIL] size_report wasm32 profile sizes (simd t/s/v/f, relaxed t/s/v/f, wasi t/s/v/f): "
-                     (string-join (map-str b nil) " ")))
-                 (cons 1 0)))))))))
+;; Finish and report Wasm32 results in exact original order; returns (fails . skips).
+(def- finish-wasm-report ((plan WasmPlan) (cm SrMap) (lm SrMap) (tsecs i64)) -> (pair i64 i64) (!io !fs-ro)
+  (let* ((e10-fail (first-fail-vec cm (wasmplan-e10-ids plan)))
+         (e10-ok (fx= (at e10-fail 0) 0))
+         (view (res-lookup cm (wasmplan-view-id plan)))
+         (piece (res-lookup cm (wasmplan-piece-id plan)))
+         (layout (res-lookup cm (wasmplan-layout-id plan)))
+         (proto (res-lookup cm (wasmplan-proto-id plan)))
+         (fp (res-lookup cm (wasmplan-fp-id plan)))
+         (_wt (check-wt-results cm "wasm32-none" tsecs (wt-names) (wasmplan-wt-ids plan) (wasmplan-wt-outs plan) nil))
+         (fc (cond ((not (fx= (at view 1) 0)) (error (cat "Wasm32 validators: " (job-fail-reason view tsecs))))
+                   ((not (fx= (at piece 1) 0)) (error (cat "Wasm32 tokenizer piece: " (job-fail-reason piece tsecs))))
+                   ((not (fx= (at layout 1) 0)) (error (cat "Wasm32 slab layout: " (job-fail-reason layout tsecs))))
+                   ((not (fx= (at proto 1) 0)) (error (cat "AMPK Wasm32 protocol build: " (job-fail-reason proto tsecs))))
+                   ((not (fx= (at fp 1) 0)) (error (cat "Wasm32 binary32 kernels: " (job-fail-reason fp tsecs))))
+                   (e10-ok (emit-wasm-comps cm lm tsecs (wasmplan-comps plan)))
+                   (t (print-err (cat "[FAIL] size_report wasm32 E10 leaves: " (vec-fail-reason e10-fail tsecs))) 1)))
+         (szs (if (fx> fc 0) (list -1) (collect-wasm-prof-sizes cm lm tsecs (wasmplan-profs plan) nil)))
+         (sz-js (if (sh/file-p "ext/ml_mobile/ampk_wasm_loader.js")
+                  (len (read-file "ext/ml_mobile/ampk_wasm_loader.js")) 0)))
+    (if (or (fx> fc 0) (fx< (min-list szs 1) 1) (fx= sz-js 0))
+      (cons 1 0)
+      (let* ((b (append (add-each (take-n szs 8) sz-js nil) (drop-n szs 8)))
+             (b-dist (fx+ (fx+ (at-i szs 3) (at-i szs 7)) sz-js)))
+        (if (fx< (max-list b 0) 200000)
+          (progn
+            (print (bytes-concat
+                     (list "[PASS] size_report wasm32-browser (Section 7.11): simd128 text=" (str (at-i b 0))
+                           " B, speech=" (str (at-i b 1)) " B, vision=" (str (at-i b 2)) " B, full=" (str (at-i b 3))
+                           " B; relaxed text=" (str (at-i b 4)) " B, speech=" (str (at-i b 5)) " B, vision=" (str (at-i b 6))
+                           " B, full=" (str (at-i b 7)) " B (loader=" (str sz-js) " B, full dist=" (str b-dist) " B)")))
+            (print (bytes-concat
+                     (list "[PASS] size_report wasm32-wasi (Section 7.11): text=" (str (at-i b 8)) " B, speech=" (str (at-i b 9))
+                           " B, vision=" (str (at-i b 10)) " B, full=" (str (at-i b 11)) " B (< 200000)")))
+            (cons 0 0))
+          (progn
+            (print-err (cat "[FAIL] size_report wasm32 profile sizes (simd t/s/v/f, relaxed t/s/v/f, wasi t/s/v/f): "
+                            (string-join (map-str b nil) " ")))
+            (cons 1 0)))))))
 
 ;; The first n elements of a fixnum list.
 (def- take-n ((xs (list i64)) (n i64)) -> (list i64)
@@ -613,122 +1216,22 @@
                  (t (make-wspec us nil exports (cat name "_simd128") idx name)))))
       (cons sp (wasm-target-specs (cdr profiles) target rel wasi)))))
 
-;; Compile and link each wasm profile spec (browser=0 imports, wasi=2 imports); sizes in order (-1 on failure).
-(def- wasm-profile-sizes ((cl str) (wld str) (dir str) (wt (list str)) (e10 (list str))
-                          (specs (list WSpec)) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !exec)
-  (if (null specs)
-    (reverse acc)
-    (let* ((sp (car specs)) (name (wspec-name sp))
-           (speech (or (s/contains name "speech") (s/contains name "full")))
-           (leaves (append (cons (wasm-fp-leaf dir) (wasm-leaves dir)) (if speech wt (runtime-int wt))))
-           (vision (or (s/contains name "vision") (s/contains name "full")))
-           (objs (compile-wasm-units cl (wspec-us sp) (wspec-rel sp) speech vision dir (wspec-idx sp) leaves))
-           (all-o (if (null objs) nil (append objs (e10-prof-objs e10 (wspec-prof sp)))))
-           (wimp (if (s/starts-with name "wasi_") 2 0))
-           (out (cat dir (cat "/ampk_" (cat name ".wasm"))))
-           (sz (if (null all-o) -1 (link-wasm-mod wld all-o (wspec-exps sp) out wimp))))
-      (wasm-profile-sizes cl wld dir wt e10 (cdr specs) (cons sz acc)))))
-
 ;; Element i of a fixnum list.
 (def- at-i ((xs (list i64)) (i i64)) -> i64 (if (fx<= i 0) (car xs) (at-i (cdr xs) (fx- i 1))))
 
 ;; Smallest element (or the default for an empty list).
 (def- min-list ((xs (list i64)) (d i64)) -> i64
-  (cond ((null xs) d) ((null (cdr xs)) (car xs)) (t (let ((m (min-list (cdr xs) d))) (if (fx< (car xs) m) (car xs)
-      m)))))
+  (cond ((null xs) d) ((null (cdr xs)) (car xs)) (t (let ((m (min-list (cdr xs) d))) (if (fx< (car xs) m) (car xs) m)))))
 
 ;; Largest element (or the default for an empty list).
 (def- max-list ((xs (list i64)) (d i64)) -> i64
   (cond ((null xs) d) (t (let ((m (max-list (cdr xs) d))) (if (fx> (car xs) m) (car xs) m)))))
 
 ;; Decimal strings of a fixnum list.
-(def- map-str ((xs (list i64)) (acc (list str))) -> (list str) (if (null xs) (reverse acc) (map-str (cdr xs) (cons (str
-    (car xs)) acc))))
+(def- map-str ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-str (cdr xs) (cons (str (car xs)) acc))))
 
-;; Run the AArch64 report across text (zero speech or vision bytes), speech (landed speech + Whisper) and full (+ landed
-;; vision), every profile measured with only the hosted open/pool and glue reservations added.
-(def- run-a64-report ((cl str) (lld (? str)) (dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (cond
-    ((null lld) (print "[SKIP] size_report linux-aarch64: ld.lld not found (set LLD)") (cons 0 1))
-    ((not (target-probe-p cl "aarch64-linux-gnu" dir))
-     (print "[SKIP] size_report linux-aarch64: clang lacks aarch64-linux-gnu target") (cons 0 1))
-    (t (let* ((fsb (build-fs-native-objs "elf64" "macos" "14.0" dir "a64" nil))
-              (cmtl (car fsb))
-              (e10b (if (fx= (at cmtl 0) 0)
-                      (build-e10-set-loop (e10-shipping-specs) "aarch64-none" dir "a64" nil)
-                      (cons cmtl nil)))
-              (op-ok (and (fx= (at cmtl 0) 0) (fx= (at (car e10b) 0) 0)))
-              (wt (build-wt dir "a64" "aarch64-none" ""))
-              (landed (cdr fsb))
-              (runtime-leaves (list (nth 0 landed) (nth 2 landed) (nth 3 landed) (nth 4 landed) (nth 5 landed)))
-              (op-objs (append runtime-leaves (runtime-int wt)))
-              (sp-objs (append runtime-leaves wt))
-              (core-leaves (list (nth 0 landed) (nth 2 landed) (nth 3 landed) (nth 5 landed)))
-              (e10 (cdr e10b))
-              (all-comps (append (a64-components)
-                                 (list (cons "speech-ops-whisper" nil) (cons "vision-ops" nil))))
-              (piece (cat dir "/piece.a64.o"))
-              (cp (build-fs-leaf-obj "ext/ml_mobile/leaves/ampk_tokenize_view_s.als" "" "aarch64-none"
-                                     "elf64" "macos" "14.0" piece))
-              (f1 (cond
-                    ((not (fx= (at cp 0) 0)) (error (cat "AArch64 tokenizer piece: " (at cp 2))))
-                    (op-ok (fx+ (report-a64-comps cl lld all-comps core-leaves piece wt e10 dir 0) (report-encoder-share cl dir)))
-                    (t 1)))
-              (hm (if op-ok (measure-hosted-open-pool cl dir (nth 6 landed) (nth 1 landed)) (cons nil 0)))
-              (f2 (if (car hm) 0 1))
-              (sk-sz (if (and (car hm) (fx= (cdr hm) 0)) 1 0))
-              (hosted-cal (cdr hm))
-              (tail-bytes (if op-ok (hosted-tail-bytes dir (nth 5 landed)) 0))
-              (hosted-res (fx+ (hosted-ffi-bytes dir) (fx+ tail-bytes (if (fx> hosted-cal 22000) hosted-cal 22000))))
-              (op-so-sz (if op-ok (link-a64-so lld sp-objs (cat dir "/a64_fs_native.so")) -1))
-              (_ (if (fx> op-so-sz 0)
-                   (print (cat "[INFO] component linux-aarch64 fs-native "
-                               "(open+metal+host+validators+tok+xxh64+run+whisper): "
-                               (cat (str op-so-sz) " bytes (stripped .so)")))
-                   (print-err (cat "[FAIL] size_report a64 fs-native build: " (at (car e10b) 2)))))
-              (f-op (if (fx> op-so-sz 0) 0 1))
-              (text-us (flatten-a64 (a64-components)))
-              (text-objs (compile-a64-units cl text-us nil nil dir 100 nil))
-              (speech-objs (compile-a64-units cl text-us t nil dir 150 nil))
-              (full-objs (compile-a64-units cl text-us t t dir 200 nil))
-              (vision-objs (compile-a64-units cl text-us nil t dir 250 nil))
-              (landed-text (if (or (null text-objs) (not op-ok)) -1
-                             (link-a64-so lld (append op-objs (append (e10-prof-objs e10 "text") text-objs))
-                                          (cat dir "/all_text.so"))))
-              (landed-speech (if (or (null speech-objs) (not op-ok)) -1
-                               (link-a64-so lld (append sp-objs (append (e10-prof-objs e10 "speech") speech-objs))
-                                            (cat dir "/all_speech.so"))))
-              (landed-full (if (or (null full-objs) (not op-ok)) -1
-                             (link-a64-so lld (append sp-objs (append (e10-prof-objs e10 "full") full-objs))
-                                          (cat dir "/all_full.so"))))
-              (landed-vision (if (or (null vision-objs) (not op-ok)) -1
-                               (link-a64-so lld (append op-objs (append (e10-prof-objs e10 "vision") vision-objs))
-                                            (cat dir "/all_vision.so"))))
-              ;; Honest reserves: measured hosted POSIX open+pool + glue (4K); open_native, speech, Whisper and
-              ;; vision are landed and measured.
-              (text-tot (fx+ landed-text (fx+ hosted-res 4000)))
-              (speech-tot (fx+ landed-speech (fx+ hosted-res 4000)))
-              (vision-tot (fx+ landed-vision (fx+ hosted-res 4000)))
-              (full-tot (fx+ landed-full (fx+ hosted-res 4000))))
-         (if (and (fx= f1 0) (fx= f2 0) (fx= f-op 0) (fx> landed-text 0) (fx> landed-speech 0) (fx> landed-full
-             landed-speech)
-                  (fx> landed-vision landed-text) (fx< landed-vision landed-full)
-                  (fx< text-tot 200000) (fx< speech-tot 200000) (fx< vision-tot 200000) (fx<= full-tot 193000))
-           (progn (print (bytes-concat (list "[PASS] size_report linux-aarch64: text=" (str text-tot) " B (landed=" (str
-               landed-text)
-                                  "), speech=" (str speech-tot) " B (landed=" (str landed-speech) "), vision=" (str
-                                      vision-tot)
-                                             " B (landed=" (str landed-vision) "), full=" (str full-tot)
-                                  " B (landed=" (str landed-full) ", vision ops=" (str (fx- landed-full landed-speech))
-                                             " B; <= 193000 incl. hosted+glue reserve)")))
-                  (cons 0 sk-sz))
-           (progn (print-err (bytes-concat (list "[FAIL] size_report linux-aarch64: text=" (str text-tot) " speech="
-               (str speech-tot)
-                                                 " vision=" (str vision-tot) " full=" (str full-tot))))
-                  (cons 1 sk-sz)))))))
-
-;; All C11 runtime source files linked into Apple & Android text and speech profiles (speech differs by its leaves and define;
-;; hot SIMD/ops/fenv units compile -O2 while cold open/plan/validate/tok/pool/scalar units use -Oz).
+;; All C11 runtime source files linked into Apple & Android profiles (speech/vision differ by leaves and defines).
 (def- shipping-c-units () -> (list (list str))
   (list (list "ext/ml_mobile/ampk_tier_neon.c" "-O2" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_tier_dotprod.c" "-O2" "-march=armv8.2-a+dotprod")
@@ -741,35 +1244,29 @@
         (list "ext/ml_mobile/ampk_pool.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_tok.c" "-Oz" "-march=armv8-a")))
 
-;; Parse Apple `size -m` output: sum all `Total` or `Section ...: <bytes>` values; returns bytes or -1.
+;; Parse Apple `size -m` output: sum all `Section ...: <bytes>` values; returns bytes or -1.
 (def- parse-apple-size-m ((lines (list str)) (acc i64) (seen i64)) -> i64
-  (if (null lines)
-    (if (fx> seen 0) acc -1)
+  (if (null lines) (if (fx> seen 0) acc -1)
     (let ((ln (s/trim (car lines))))
       (if (s/starts-with ln "Section ")
         (let ((ci (string-find ln ": " 0)))
-          (if (fx< ci 0)
-            (parse-apple-size-m (cdr lines) acc seen)
+          (if (fx< ci 0) (parse-apple-size-m (cdr lines) acc seen)
             (let* ((rest (s/trim (sub ln (fx+ ci 2) (len ln))))
                    (toks (s/split-ws rest))
                    (v (if (null toks) nil (s/parse-uint (car toks)))))
-              (if (null v)
-                (parse-apple-size-m (cdr lines) acc seen)
+              (if (null v) (parse-apple-size-m (cdr lines) acc seen)
                 (parse-apple-size-m (cdr lines) (fx+ acc v) (fx+ seen 1))))))
         (parse-apple-size-m (cdr lines) acc seen)))))
 
 ;; Parse Apple `otool -l` output for `segname __LINKEDIT` -> `filesize <N>`; returns bytes or -1.
 (def- parse-apple-linkedit ((lines (list str)) (in-le bool)) -> i64
-  (if (null lines)
-    -1
+  (if (null lines) -1
     (let ((ln (s/trim (car lines))))
-      (cond
-        ((s/contains ln "segname __LINKEDIT") (parse-apple-linkedit (cdr lines) t))
-        ((and in-le (s/starts-with ln "filesize "))
-         (let* ((toks (s/split-ws ln))
-                (v (if (fx>= (len toks) 2) (s/parse-uint (cadr toks)) nil)))
-           (if (null v) -1 v)))
-        (t (parse-apple-linkedit (cdr lines) in-le))))))
+      (cond ((s/contains ln "segname __LINKEDIT") (parse-apple-linkedit (cdr lines) t))
+            ((and in-le (s/starts-with ln "filesize "))
+             (let* ((toks (s/split-ws ln)) (v (if (fx>= (len toks) 2) (s/parse-uint (cadr toks)) nil)))
+               (if (null v) -1 v)))
+            (t (parse-apple-linkedit (cdr lines) in-le))))))
 
 ;; Measure one Apple -dead_strip Mach-O executable: returns (ok . (sec-sum . linkedit-sz)).
 (def- measure-apple-exe ((sz-bin str) (ot-bin str) (exe str)) -> (pair bool (pair i64 i64)) (!exec)
@@ -779,32 +1276,24 @@
          (le (if (fx= (at r2 0) 0) (parse-apple-linkedit (s/split-lines (at r2 1)) nil) -1)))
     (if (and (fx>= ss 0) (fx>= le 0)) (cons t (cons ss le)) (cons nil (cons ss le)))))
 
-;; Compile C units for an Apple SDK target with the selected strong references.
-(def- compile-apple-units ((cl str) (sdk-flags (list str)) (us (list (list str))) (metal-strong bool)
-                           (speech-strong bool) (vision-strong bool) (dir str) (pfx str) (idx i64) (acc (list str)))
-  -> (list str) (!io !fs-ro !exec)
-  (compile-native-units cl "apple" pfx sdk-flags us metal-strong speech-strong vision-strong dir idx acc))
-
-;; Entry points every Apple profile ships, in the order the gate used to reference them from C.
+;; Entry points every Apple profile ships.
 (def- apple-gate-common () -> (list str)
   (list "ampk_open_path" "ampk_open_fd" "ampk_open_reader" "ampk_budget" "ampk_verify_hash" "ampk_close"
         "ampk_prefill" "ampk_sample" "ampk_append" "ampk_decode" "ampk_reset" "ampk_logits" "ampk_token_bytes"
         "ampk_apple_is_ios_on_mac" "ampk_apple_phys_footprint" "ampk_metal_active_profile"))
 
-;; Entry points one Apple profile ships. Text and full carry the tokenizer and Metal, speech adds Whisper
-;; and VAD without either, and vision adds the image tower without a speech entry point.
+;; Entry points one Apple profile ships.
 (def- apple-gate-symbols ((profile str)) -> (list str)
   (if (not (or (equal profile "text") (equal profile "speech") (equal profile "vision") (equal profile "full")))
     (error (cat "size_report: unknown Apple gate profile " profile))
     (append (apple-gate-common)
-          (if (or (equal profile "text") (equal profile "full"))
-            (list "ampk_tokenize" "ampk_metal_open_stats_get") nil)
-          (if (or (equal profile "speech") (equal profile "full"))
-            (list "ampk_audio_encode" "ampk_vad_step" "ampk_vad_reset") nil)
-          (if (or (equal profile "vision") (equal profile "full")) (list "ampk_image_embed") nil))))
+            (if (or (equal profile "text") (equal profile "full"))
+              (list "ampk_tokenize" "ampk_metal_open_stats_get") nil)
+            (if (or (equal profile "speech") (equal profile "full"))
+              (list "ampk_audio_encode" "ampk_vad_step" "ampk_vad_reset") nil)
+            (if (or (equal profile "vision") (equal profile "full")) (list "ampk_image_embed") nil))))
 
-;; Linker roots for symbols. The gate main references nothing, so dead stripping keeps exactly the profile
-;; these roots reach, and the link fails where a root does not exist in the archive.
+;; Linker roots for symbols.
 (def- apple-gate-flags ((symbols (list str))) -> (list str)
   (if (null symbols) nil (cons (cat "-Wl,-u,_" (car symbols)) (apple-gate-flags (cdr symbols)))))
 
@@ -812,25 +1301,19 @@
 (def- gate-member-p ((name str) (names (list str))) -> bool
   (and (not (null names)) (or (equal name (car names)) (gate-member-p name (cdr names)))))
 
-;; The name a FunctionDecl dump line declares, which is the token before its quoted type, or "" where
-;; the line has no type. An ampk_ type or parameter after that quote can't stand in for the name.
+;; The name a FunctionDecl dump line declares (token before quoted type), or "".
 (def- gate-decl-name ((toks (list str)) (prev str)) -> str
-  (cond ((null toks) "")
-        ((s/starts-with (car toks) "'") prev)
-        (t (gate-decl-name (cdr toks) (car toks)))))
+  (cond ((null toks) "") ((s/starts-with (car toks) "'") prev) (t (gate-decl-name (cdr toks) (car toks)))))
 
-;; True iff toks come from a FunctionDecl line, whose node token the tree drawing prefixes.
+;; True iff toks come from a FunctionDecl line.
 (def- gate-function-decl-p ((toks (list str))) -> bool
   (and (not (null toks))
        (or (equal (car toks) "FunctionDecl") (equal (car toks) "|-FunctionDecl")
            (equal (car toks) "`-FunctionDecl") (gate-function-decl-p (cdr toks)))))
 
-;; The ampk_ functions AST dump lines declare, or only those a line gives the static storage class where
-;; static-only holds. The compiler has already applied comments, disabled blocks, macros and
-;; parenthesized declarators, and a string that merely names a function isn't a declaration of it.
+;; The ampk_ functions AST dump lines declare (or only static ones when static-only holds).
 (def- gate-ast-names ((lines (list str)) (static-only bool) (acc (list str))) -> (list str)
-  (if (null lines)
-    acc
+  (if (null lines) acc
     (let* ((toks (s/split-ws (car lines))) (name (gate-decl-name toks "")))
       (gate-ast-names (cdr lines) static-only
                       (if (and (gate-function-decl-p toks) (s/starts-with name "ampk_")
@@ -838,10 +1321,7 @@
                                (not (gate-member-p name acc)))
                         (cons name acc) acc)))))
 
-;; The ampk_ functions an AST dump declares for a linker root to reach. A name counts unless any of its
-;; declaration lines carries the static storage class, because extern alone proves nothing: clang prints
-;; it for a redeclaration of a static function that stays internal. Storage class rather than linkage
-;; decides it, since older clang versions don't print a linkage token at all.
+;; The ampk_ functions an AST dump declares for a linker root to reach.
 (def- gate-declared ((text str)) -> (list str)
   (let ((lines (s/split-lines text)))
     (gate-missing (gate-ast-names lines nil nil) (gate-ast-names lines t nil))))
@@ -852,12 +1332,11 @@
         ((gate-member-p (car wanted) have) (gate-missing (cdr wanted) have))
         (t (cons (car wanted) (gate-missing (cdr wanted) have)))))
 
-;; True iff got holds exactly want, which has to have no duplicates of its own. Equal lengths and no
-;; name missing either way then leave no room for a duplicate in got.
+;; True iff got holds exactly want (want has no duplicates).
 (def- gate-set-eq-p ((got (list str)) (want (list str))) -> bool
   (and (fx= (len got) (len want)) (null (gate-missing got want)) (null (gate-missing want got))))
 
-;; Public functions no Apple profile reaches. The WebAssembly and WASI entry points don't ship on Apple.
+;; Public functions no Apple profile reaches (Wasm/WASI entry points do not ship on Apple).
 (def- gate-uncovered ((pub (list str)) (full (list str))) -> (list str)
   (cond ((null pub) nil)
         ((or (s/starts-with (car pub) "ampk_wasm_") (s/starts-with (car pub) "ampk_wasi_")
@@ -865,8 +1344,7 @@
          (gate-uncovered (cdr pub) full))
         (t (cons (car pub) (gate-uncovered (cdr pub) full)))))
 
-;; The exact roots each profile must link, written out in full so a change to the shared list or to one
-;; profile's share of it can't move the expectation with it.
+;; Exact roots each profile must link.
 (def- apple-gate-expected ((profile str)) -> (list str)
   (cond
     ((equal profile "text")
@@ -897,8 +1375,7 @@
          (gate-bad-profiles (cdr profiles)))
         (t (cons (car profiles) (gate-bad-profiles (cdr profiles))))))
 
-;; The compiler's AST for args, or nil where it refuses. Colour is off, because the check
-;; reads FunctionDecl tokens rather than making allowances for escapes around them.
+;; The compiler's AST for args, or nil where it refuses. Colour is off so FunctionDecl tokens stay clean.
 (def- gate-ast ((cl str) (args (list str))) -> (? str) !exec
   (let ((r (sh/exec-cmd (cons cl (append (list "-fsyntax-only" "-Xclang" "-ast-dump" "-fno-color-diagnostics"
                                                "-std=c11" (mlm-include-flag) (mlm-internal-flag)) args)) "")))
@@ -921,10 +1398,7 @@
                 "\n")))
     (gate-set-eq-p (gate-declared text) (list "ampk_other" "ampk_extonly" "ampk_def" "ampk_newAPI"))))
 
-;; The gate roots must be the exact set each profile pins, name functions the compiler still declares,
-;; and reach every public function that ships on Apple. This runs on every host with a compiler, because
-;; the Apple link itself doesn't. The Apple source compiles without __APPLE__, since its entry points are
-;; defined either way and Foundation isn't there to include off macOS.
+;; Verify Apple gate roots match declarations and cover every public Apple entry point.
 (def- check-apple-gate-symbols ((cl str)) -> i64 (!io !exec)
   (let* ((pub-text (gate-ast cl (list "-x" "c" "ext/ml_mobile/ampk.h")))
          (metal-text (gate-ast cl (list "-x" "c" "ext/ml_mobile/include/ampk_metal.h")))
@@ -937,321 +1411,420 @@
              (missing (gate-missing full decl))
              (uncovered (gate-uncovered pub full))
              (bad (gate-bad-profiles (list "text" "speech" "vision" "full"))))
-        (if (and (null missing) (null uncovered) (null bad))
-          0
+        (if (and (null missing) (null uncovered) (null bad)) 0
           (progn
             (print-err (cat "[FAIL] size_report apple gate symbols: undeclared " (string-join missing ",")
                             " uncovered " (string-join uncovered ",") " profiles " (string-join bad ",")))
             1))))))
 
-;; Link and measure one Apple -dead_strip profile executable; returns gated delta bytes or -1.
-(def- link-apple-gate ((cl str) (sz-bin str) (ot-bin str) (st-bin str) (sdk-flags (list str))
-                       (profile str) (entry str) (liba str) (with-mtl bool) (m0 (pair i64 i64)) (exe str))
-  -> i64 (!io !fs-ro !exec)
-  (let* ((fw (if with-mtl (list "-framework" "Foundation" "-framework" "Metal") (list "-framework" "Foundation")))
-         (l1 (sh/exec-cmd (cons cl (append sdk-flags (list "-Os" "-Wl,-dead_strip" "-Wl,-alias,_ampk_footprint_main,_main")
-                                  (apple-gate-flags (apple-gate-symbols profile))
-                                  (list entry liba) fw (list "-o" exe))) ""))
-         (s1 (if (fx= (at l1 0) 0) (sh/exec-cmd (list st-bin "-x" exe) "") l1))
-         (m1 (if (fx= (at s1 0) 0) (measure-apple-exe sz-bin ot-bin exe) (cons nil (cons -1 -1)))))
-    (if (not (car m1))
-      (progn (print-err (cat "[FAIL] size_report apple link " (cat exe (cat ": " (at l1 2))))) -1)
-      (fx+ (fx- (car (cdr m1)) (car m0)) (fx- (cdr (cdr m1)) (cdr m0))))))
-
-;; Gate one Apple target (`tag`: "macos" or "ios") across text, speech, vision and full -dead_strip profiles.
-(def- gate-apple-target ((cl str) (sz-bin str) (ot-bin str) (st-bin str) (ar-bin str)
-                         (tag str) (sdk-flags (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((t-objs (compile-apple-units cl sdk-flags (shipping-c-units) t nil nil dir (cat tag "t") 0 nil))
-         (s-objs (compile-apple-units cl sdk-flags (shipping-c-units) nil t nil dir (cat tag "s") 0 nil))
-         (f-objs (compile-apple-units cl sdk-flags (shipping-c-units) t t t dir (cat tag "f") 0 nil))
-         (v-objs (compile-apple-units cl sdk-flags (shipping-c-units) nil nil t dir (cat tag "v") 0 nil))
-         (ap-obj (cat dir (cat "/ampk_apple_" (cat tag ".o"))))
-         (mtl-obj (cat dir (cat "/ampk_metal_" (cat tag ".o"))))
+;; Plan all compile jobs for one Apple target (`tag`: "macos" or "ios").
+(def- plan-apple-target ((cl str) (tag str) (sdk-flags (list str)) (dir str)) -> (pair (list SrJob) AppleTgtPlan)
+  (!fs !fs-ro !exec)
+  (let* ((tdir (mk-job-dir dir (cat "apple_" tag)))
          (op-plat (if (equal tag "ios") "ios" "macos"))
          (op-min (if (equal tag "ios") "15.0" "14.0"))
-         (fsb (build-fs-native-objs "macho64" op-plat op-min dir tag t))
-         (cop (car fsb))
-         (wt (build-wt dir tag (if (equal tag "ios") "aarch64-apple-ios" "aarch64-apple-none") op-min))
-         (op-objs (append (cdr fsb) (runtime-int wt)))
-         (sp-objs (append (cdr fsb) wt))
-         (mtl-native (cat dir (cat "/ampk_metal_s_" (cat tag ".o"))))
          (apple-tgt (if (equal tag "ios") "aarch64-apple-ios" "aarch64-apple-darwin"))
-         (cap (if (fx= (at cop 0) 0)
-                (shader/build-object apple-tgt op-min (cat dir (cat "/shader_" (cat tag ".metal"))) mtl-native)
-                cop))
-         (e10b (if (fx= (at cap 0) 0)
-                 (build-e10-set-loop (e10-shipping-specs) apple-tgt dir tag nil)
-                 (cons cap nil)))
-         (ce10 (car e10b))
-         ;; The Metal object imports the quantizer and the math leaves by link signature.
-         (mtl-quant (if (fx= (at ce10 0) 0) (shader/build-linked-scalar apple-tgt op-min dir) ""))
-         (e10 (if (fx= (at ce10 0) 0)
-                (cons (nth 0 (cdr e10b)) (cons (shader/build-linked-math apple-tgt op-min dir) (cddr (cdr e10b))))
-                nil))
-         (ca (if (fx= (at ce10 0) 0)
-               (sh/exec-cmd (cons cl (append sdk-flags
-                                             (list "-Oz" "-fno-objc-arc" "-fobjc-abi-version=2"
-                                  "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-obj))) "")
-               ce10))
-         (cm (if (fx= (at ca 0) 0)
-               (sh/exec-cmd (cons cl (append sdk-flags
+         (tu (plan-native-units cl "apple" (cat tag "t") sdk-flags (shipping-c-units) t nil nil tdir 0 nil nil))
+         (su (plan-native-units cl "apple" (cat tag "s") sdk-flags (shipping-c-units) nil t nil tdir 0 nil nil))
+         (fu (plan-native-units cl "apple" (cat tag "f") sdk-flags (shipping-c-units) t t t tdir 0 nil nil))
+         (vu (plan-native-units cl "apple" (cat tag "v") sdk-flags (shipping-c-units) nil nil t tdir 0 nil nil))
+         (vsrc (validator-src tdir))
+         (fs (plan-fs-native-jobs "macho64" op-plat op-min tdir tag t
+                                  (fs-native-specs "macho64" t vsrc) 0 nil nil nil))
+         (wt (plan-wt-jobs tdir tag (if (equal tag "ios") "aarch64-apple-ios" "aarch64-apple-none") op-min (wt-names) nil nil nil))
+         (mtl-nat-out (cat (mk-job-dir tdir (cat tag "_mtl_nat")) "/ampk_metal_s.o"))
+         (mtl-nat-r (shader/build-object apple-tgt op-min (cat tdir "/shader.metal") mtl-nat-out))
+         (mtl-q-out (if (fx= (at mtl-nat-r 0) 0) (shader/build-linked-scalar apple-tgt op-min tdir) ""))
+         (math-l-out (if (fx= (at mtl-nat-r 0) 0) (shader/build-linked-math apple-tgt op-min tdir) ""))
+         (e10 (plan-e10-jobs apple-tgt tdir tag (e10-shipping-specs) 0 nil nil nil))
+         (ap-id (cat tag "_apple_m"))
+         (ap-out (cat (mk-job-dir tdir ap-id) "/ampk_apple.o"))
+         (ap-job (make-job ap-id
+                           (cons cl (append sdk-flags
+                                            (list "-Oz" "-fno-objc-arc" "-fobjc-abi-version=2"
+                                                  "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-out)))))
+         (mtl-id (cat tag "_metal_m"))
+         (mtl-out (cat (mk-job-dir tdir mtl-id) "/ampk_metal.o"))
+         (mtl-job (make-job mtl-id
+                            (cons cl (append sdk-flags
                                              (list "-Oz" "-ffp-contract=off" "-fno-fast-math" "-fno-objc-arc"
                                                    "-fobjc-abi-version=2" (mlm-include-flag) (mlm-internal-flag)
-                                  "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_metal.m" "-o" mtl-obj))) "")
-               ca))
+                                                   "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_metal.m" "-o" mtl-out)))))
+         (entry-id (cat tag "_entry"))
+         (entry-out (sh/path-join (mk-job-dir tdir entry-id) (cat "gate_entry_" tag ".o")))
+         (entry-job (make-job entry-id
+                              (list "build/alien" "-Os" "--verify-ir" "--target" apple-tgt "--minos" op-min
+                                    "--file" "bench/ml_mobile/apple_footprint_gate.als" "--out-obj" entry-out)))
+         (mtl-ok-id (if (fx= (at mtl-nat-r 0) 0) "" "fail"))
+         (plan (make-appletgtplan tag tdir sdk-flags op-min apple-tgt
+                                  (cdr tu) (cdr su) (cdr vu) (cdr fu)
+                                  (at fs 1) (at fs 2) (at wt 1) (at wt 2)
+                                  mtl-ok-id mtl-nat-out mtl-q-out math-l-out (at e10 1) (at e10 2)
+                                  ap-id ap-out mtl-id mtl-out entry-id entry-out))
+         (jobs (append (at fs 0) (at wt 0) (at e10 0) (list entry-job ap-job mtl-job)
+                       (car tu) (car su) (car vu) (car fu))))
+    (cons jobs plan)))
+
+;; Finish and gate one Apple target from precompiled objects; links profiles in parallel via run-job-batch.
+(def- finish-apple-target ((jobs i64) (tbin (? str)) (tsecs i64) (cl str) (sz-bin str) (ot-bin str) (st-bin str)
+                           (ar-bin str) (p AppleTgtPlan) (cm SrMap)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tag (appletgtplan-tag p)) (dir (appletgtplan-dir p)) (sdk-flags (appletgtplan-sdk p))
+         (t-objs (collect-unit-objs cm "apple" tsecs (appletgtplan-t-units p) nil))
+         (s-objs (collect-unit-objs cm "apple" tsecs (appletgtplan-s-units p) nil))
+         (v-objs (collect-unit-objs cm "apple" tsecs (appletgtplan-v-units p) nil))
+         (f-objs (collect-unit-objs cm "apple" tsecs (appletgtplan-f-units p) nil))
+         (cop (first-fail-vec cm (appletgtplan-fs-ids p)))
+         (wt (check-wt-results cm (if (equal tag "ios") "aarch64-apple-ios" "aarch64-apple-none") tsecs
+                               (wt-names) (appletgtplan-wt-ids p) (appletgtplan-wt-outs p) nil))
+         (op-objs (append (appletgtplan-fs-outs p) (runtime-int wt)))
+         (sp-objs (append (appletgtplan-fs-outs p) wt))
+         (cap (cond ((not (fx= (at cop 0) 0)) cop)
+                    ((not (equal (appletgtplan-mtl-nat-id p) "")) (vec 1 "" "metal object build failed" nil))
+                    (t (vec 0 "" "" nil))))
+         (ce10 (if (fx= (at cap 0) 0) (first-fail-vec cm (appletgtplan-e10-ids p)) cap))
+         (raw-e10 (appletgtplan-e10-outs p))
+         (e10 (if (fx= (at ce10 0) 0)
+                (cons (nth 0 raw-e10) (cons (appletgtplan-math-l-out p) (cddr raw-e10))) nil))
+         (ca (if (fx= (at ce10 0) 0) (res-exec-vec (res-lookup cm (appletgtplan-ap-id p))) ce10))
+         (cmv (if (fx= (at ca 0) 0) (res-exec-vec (res-lookup cm (appletgtplan-mtl-id p))) ca))
+         (ap-obj (appletgtplan-ap-out p)) (mtl-obj (appletgtplan-mtl-out p))
+         (mtl-nat (appletgtplan-mtl-nat-out p)) (mtl-q (appletgtplan-mtl-q-out p))
          (lib-t (cat dir (cat "/libampk_text_" (cat tag ".a"))))
          (lib-s (cat dir (cat "/libampk_speech_" (cat tag ".a"))))
-         (lib-f (cat dir (cat "/libampk_full_" (cat tag ".a"))))
          (lib-v (cat dir (cat "/libampk_vision_" (cat tag ".a"))))
-         (ar-t (if (and (not (null t-objs)) (fx= (at cm 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-t ap-obj mtl-obj mtl-native mtl-quant)
-                                                   (append op-objs (append (e10-prof-objs e10 "text") t-objs)))) "")
-                 (vec 1 "" "apple text compile fail")))
-         (ar-s (if (and (not (null s-objs)) (fx= (at ar-t 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-s ap-obj)
-                                                   (append sp-objs (append (e10-prof-objs e10 "speech") s-objs)))) "")
-                 (vec 1 "" "apple speech compile fail")))
-         (ar-v (if (and (not (null v-objs)) (fx= (at ar-s 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-v ap-obj)
-                                                   (append op-objs (append (e10-prof-objs e10 "vision") v-objs)))) "")
-                 (vec 1 "" "apple vision compile fail")))
-         (ar-f (if (and (not (null f-objs)) (fx= (at ar-v 0) 0))
-                 (sh/exec-cmd (cons ar-bin (append (list "rcs" lib-f ap-obj mtl-obj mtl-native mtl-quant)
-                                                   (append sp-objs (append e10 f-objs)))) "")
-                 (vec 1 "" "apple full ar fail")))
-         (entry (sh/path-join dir (cat "gate_entry_" tag ".o")))
-         (ce (if (fx= (at ar-f 0) 0)
-               (sh/exec-cmd (list "build/alien" "-Os" "--verify-ir" "--target" apple-tgt "--minos" op-min
-                                  "--file" "bench/ml_mobile/apple_footprint_gate.als" "--out-obj" entry) "")
-               ar-f))
+         (lib-f (cat dir (cat "/libampk_full_" (cat tag ".a"))))
+         (ar-ok (and (not (null t-objs)) (not (null s-objs)) (not (null v-objs)) (not (null f-objs))
+                     (fx= (at cmv 0) 0)))
+         (ar-map (if ar-ok
+                   (run-job-batch jobs tbin tsecs
+                     (list (make-job "ar_t" (cons ar-bin (append (list "rcs" lib-t ap-obj mtl-obj mtl-nat mtl-q)
+                                                                 (append op-objs (e10-prof-objs e10 "text") t-objs))))
+                           (make-job "ar_s" (cons ar-bin (append (list "rcs" lib-s ap-obj)
+                                                                 (append sp-objs (e10-prof-objs e10 "speech") s-objs))))
+                           (make-job "ar_v" (cons ar-bin (append (list "rcs" lib-v ap-obj)
+                                                                 (append op-objs (e10-prof-objs e10 "vision") v-objs))))
+                           (make-job "ar_f" (cons ar-bin (append (list "rcs" lib-f ap-obj mtl-obj mtl-nat mtl-q)
+                                                                 (append sp-objs e10 f-objs))))))
+                   (make-map)))
+         (ar-fail (if ar-ok (first-fail-vec ar-map (list "ar_t" "ar_s" "ar_v" "ar_f")) (vec 1 "" "apple compile fail" nil)))
+         (entry (appletgtplan-entry-out p))
+         (ce (if (fx= (at ar-fail 0) 0) (res-exec-vec (res-lookup cm (appletgtplan-entry-id p))) ar-fail))
          (e-empty (cat dir (cat "/gate_empty_" tag)))
          (l0 (if (fx= (at ce 0) 0)
-               (sh/exec-cmd (cons cl (append sdk-flags (list "-Os" "-Wl,-dead_strip" "-Wl,-alias,_ampk_footprint_main,_main"
-                                  entry "-framework" "Foundation" "-o" e-empty))) "")
+               (let ((er (sh/exec-cmd (cons cl (append sdk-flags (list "-Os" "-Wl,-dead_strip"
+                                  "-Wl,-alias,_ampk_footprint_main,_main" entry "-framework" "Foundation" "-o" e-empty))) "")))
+                 (vec (at er 0) (at er 1) (at er 2) nil))
                ce))
          (s0 (if (fx= (at l0 0) 0) (sh/exec-cmd (list st-bin "-x" e-empty) "") (vec 1 "" "empty link fail")))
          (m0 (if (fx= (at s0 0) 0) (measure-apple-exe sz-bin ot-bin e-empty) (cons nil (cons -1 -1))))
-         (g-text (if (car m0) (link-apple-gate cl sz-bin ot-bin st-bin sdk-flags "text" entry lib-t t (cdr
-             m0) (cat dir (cat "/gate_text_" tag))) -1))
-         (g-speech (if (car m0) (link-apple-gate cl sz-bin ot-bin st-bin sdk-flags "speech" entry lib-s nil
-             (cdr m0) (cat dir (cat "/gate_speech_" tag))) -1))
-         (g-vision (if (car m0) (link-apple-gate cl sz-bin ot-bin st-bin sdk-flags "vision" entry lib-v nil
-             (cdr m0) (cat dir (cat "/gate_vision_" tag))) -1))
-         (g-full (if (car m0) (link-apple-gate cl sz-bin ot-bin st-bin sdk-flags "full" entry lib-f t (cdr m0) (cat dir (cat
-             "/gate_full_" tag))) -1))
-         (ios-probe-ok
-           (if (not (equal tag "ios"))
-             t
-             (let* ((pbin (cat dir "/ios_min_probe"))
-                    (lp (sh/exec-cmd (cons cl (append sdk-flags (list "-Os" "-Wl,-dead_strip"
-                                  "-Wl,-alias,_ampk_footprint_main,_main" "-Wl,-u,_ampk_open_path" entry
-                                  lib-f "-framework" "Foundation" "-framework" "Metal" "-o" pbin))) ""))
-                    (nm (sh/sys-which "nm"))
-                    (nr (if (and (fx= (at lp 0) 0) (not (null nm))) (sh/exec-cmd (list nm pbin) "") (vec 1 "" ""))))
-               (and (fx= (at lp 0) 0) (fx= (at nr 0) 0) (s/contains (at nr 1) "ampk_apple_is_ios_on_mac"))))))
+         (ex-t (cat dir (cat "/gate_text_" tag))) (ex-s (cat dir (cat "/gate_speech_" tag)))
+         (ex-v (cat dir (cat "/gate_vision_" tag))) (ex-f (cat dir (cat "/gate_full_" tag)))
+         (base-lk (append sdk-flags (list "-Os" "-Wl,-dead_strip" "-Wl,-alias,_ampk_footprint_main,_main")))
+         (lk-map (if (car m0)
+                   (run-job-batch jobs tbin tsecs
+                     (list (make-job "lt" (cons cl (append base-lk (apple-gate-flags (apple-gate-symbols "text"))
+                                                           (list entry lib-t "-framework" "Foundation" "-framework" "Metal" "-o" ex-t))))
+                           (make-job "ls" (cons cl (append base-lk (apple-gate-flags (apple-gate-symbols "speech"))
+                                                           (list entry lib-s "-framework" "Foundation" "-o" ex-s))))
+                           (make-job "lv" (cons cl (append base-lk (apple-gate-flags (apple-gate-symbols "vision"))
+                                                           (list entry lib-v "-framework" "Foundation" "-o" ex-v))))
+                           (make-job "lf" (cons cl (append base-lk (apple-gate-flags (apple-gate-symbols "full"))
+                                                           (list entry lib-f "-framework" "Foundation" "-framework" "Metal" "-o" ex-f))))))
+                   (make-map)))
+         (g-text (if (car m0) (finish-apple-gate sz-bin ot-bin st-bin tsecs (res-exec-vec (res-lookup lk-map "lt")) (cdr m0) ex-t) -1))
+         (g-speech (if (car m0) (finish-apple-gate sz-bin ot-bin st-bin tsecs (res-exec-vec (res-lookup lk-map "ls")) (cdr m0) ex-s) -1))
+         (g-vision (if (car m0) (finish-apple-gate sz-bin ot-bin st-bin tsecs (res-exec-vec (res-lookup lk-map "lv")) (cdr m0) ex-v) -1))
+         (g-full (if (car m0) (finish-apple-gate sz-bin ot-bin st-bin tsecs (res-exec-vec (res-lookup lk-map "lf")) (cdr m0) ex-f) -1))
+         (ios-probe-ok (if (not (equal tag "ios")) t
+                         (let* ((pbin (cat dir "/ios_min_probe"))
+                                (lp (sh/exec-cmd (cons cl (append base-lk (list "-Wl,-u,_ampk_open_path" entry lib-f
+                                                                                "-framework" "Foundation" "-framework" "Metal" "-o" pbin))) ""))
+                                (nm (sh/sys-which "nm"))
+                                (nr (if (and (fx= (at lp 0) 0) (not (null nm))) (sh/exec-cmd (list nm pbin) "") (vec 1 "" ""))))
+                           (and (fx= (at lp 0) 0) (fx= (at nr 0) 0) (s/contains (at nr 1) "ampk_apple_is_ios_on_mac"))))))
     (cond
       ((not (and (car m0) (fx> g-text 0) (fx> g-speech 0) (fx> g-vision 0) (fx> g-full 0) ios-probe-ok))
-       (progn (print-err (cat "[FAIL] size_report apple-" (cat tag (cat " build/measure: " (at cm 2) (at l0 2))))) 1))
+       (let ((reason (cond ((not (fx= (at cmv 0) 0)) (vec-fail-reason cmv tsecs))
+                           ((not (fx= (at l0 0) 0)) (vec-fail-reason l0 tsecs))
+                           (t "one or more link/measure jobs failed"))))
+         (print-err (cat "[FAIL] size_report apple-" (cat tag (cat " build/measure: " reason)))) 1))
       ((and (fx< g-text 200000) (fx< g-speech 200000) (fx< g-vision 200000) (fx< g-full 200000))
        (progn (print (bytes-concat (list "[PASS] size_report apple-" tag " (-dead_strip): text=" (str g-text)
-           " B, speech=" (str g-speech)
-                                  " B, vision=" (str g-vision) " B, full=" (str g-full)
-                                      " B (< 200000, every profile landed and measured)")))
-              0))
-      (t
-       (progn (print-err (bytes-concat (list "[FAIL] size_report apple-" tag ": text=" (str g-text) " speech=" (str
-           g-speech)
-                                             " vision=" (str g-vision) " full=" (str g-full))))
-              1)))))
+           " B, speech=" (str g-speech) " B, vision=" (str g-vision) " B, full=" (str g-full)
+           " B (< 200000, every profile landed and measured)"))) 0))
+      (t (progn (print-err (bytes-concat (list "[FAIL] size_report apple-" tag ": text=" (str g-text) " speech="
+           (str g-speech) " vision=" (str g-vision) " full=" (str g-full)))) 1)))))
 
-;; Run Section 7.11 Apple -dead_strip footprint gates on macOS arm64 AND iOS arm64 (iphoneos SDK); [SKIP] off macOS.
-(def- run-apple-report ((cl str) (dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (let* ((un (sh/exec-cmd (list "uname" "-s") ""))
-         (is-mac (and (fx= (at un 0) 0) (equal (s/trim (at un 1)) "Darwin")))
-         (sz-bin (sh/sys-which "size")) (ot-bin (sh/sys-which "otool"))
-         (st-bin (sh/sys-which "strip")) (ar-bin (sh/sys-which "ar"))
-         (xc-bin (sh/sys-which "xcrun")))
-    (cond
-      ((or (not is-mac) (null sz-bin) (null ot-bin) (null st-bin) (null ar-bin) (null xc-bin))
-       (print "[SKIP] size_report apple: macOS Apple clang/xcrun/size/otool not found (run on macOS)") (cons 0 1))
-      (t (let* ((msdk-r (sh/exec-cmd (list xc-bin "--sdk" "macosx" "--show-sdk-path") ""))
-                (isdk-r (sh/exec-cmd (list xc-bin "--sdk" "iphoneos" "--show-sdk-path") ""))
-                (f-mac (if (fx= (at msdk-r 0) 0)
-                         (gate-apple-target cl sz-bin ot-bin st-bin ar-bin "macos"
-                                            (list "-arch" "arm64" "-isysroot" (s/trim (at msdk-r 1))) dir)
-                         1))
-                (has-ios (fx= (at isdk-r 0) 0))
-                (f-ios (if has-ios
-                         (gate-apple-target cl sz-bin ot-bin st-bin ar-bin "ios"
-                                  (list "-arch" "arm64" "-isysroot" (s/trim (at isdk-r 1))
-                                      "-miphoneos-version-min=15.0") dir)
-                         (progn (print "[SKIP] size_report apple-ios: iphoneos SDK not found") 0))))
-           (cons (fx+ f-mac f-ios) (if has-ios 0 1)))))))
+;; Strip and measure one linked Apple executable against empty baseline m0.
+(def- finish-apple-gate ((sz-bin str) (ot-bin str) (st-bin str) (tsecs i64) (l1 (vec any)) (m0 (pair i64 i64)) (exe str))
+  -> i64 (!io !exec)
+  (if (not (fx= (at l1 0) 0))
+    (progn (print-err (cat "[FAIL] size_report apple link " (cat exe (cat ": " (vec-fail-reason l1 tsecs))))) -1)
+    (let* ((s1 (sh/exec-cmd (list st-bin "-x" exe) ""))
+           (m1 (if (fx= (at s1 0) 0) (measure-apple-exe sz-bin ot-bin exe) (cons nil (cons -1 -1)))))
+      (if (not (car m1))
+        (progn (print-err (cat "[FAIL] size_report apple measure " (cat exe ": strip/measure failed"))) -1)
+        (fx+ (fx- (car (cdr m1)) (car m0)) (fx- (cdr (cdr m1)) (cdr m0)))))))
 
 ;; Parse a hex string (`0x...`) into an integer, or -1 if malformed.
 (def- parse-hex-u64 ((s0 str)) -> i64
-  (if (or (fx< (len s0) 3) (not (or (s/starts-with s0 "0x") (s/starts-with s0 "0X"))))
-    -1
+  (if (or (fx< (len s0) 3) (not (or (s/starts-with s0 "0x") (s/starts-with s0 "0X")))) -1
     (parse-hex-loop s0 2 (len s0) 0)))
 
 ;; Loop for parse-hex-u64.
 (def- parse-hex-loop ((s0 str) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n)
-    acc
+  (if (fx>= i n) acc
     (let* ((c (byte s0 i))
            (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
                     ((and (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
-                    ((and (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65)))
-                    (t -1))))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65))) (t -1))))
       (if (fx< d 0) -1 (parse-hex-loop s0 (fx+ i 1) n (fx+ (fx* acc 16) d))))))
 
 ;; Return last token in a non-empty whitespace-split list.
-(def- last-tok ((ts (list str))) -> str
-  (if (null (cdr ts)) (car ts) (last-tok (cdr ts))))
+(def- last-tok ((ts (list str))) -> str (if (null (cdr ts)) (car ts) (last-tok (cdr ts))))
 
 ;; Verify EVERY PT_LOAD line in `llvm-readelf -lW` output has alignment >= 0x4000 (at least 1 LOAD required).
 (def- check-load-lines ((lines (list str)) (cnt i64)) -> bool
-  (if (null lines)
-    (fx> cnt 0)
+  (if (null lines) (fx> cnt 0)
     (let ((toks (s/split-ws (s/trim (car lines)))))
       (if (and (fx>= (len toks) 7) (equal (car toks) "LOAD"))
-        (let ((al (parse-hex-u64 (last-tok toks))))
-          (if (fx>= al 16384) (check-load-lines (cdr lines) (fx+ cnt 1)) nil))
+        (if (fx>= (parse-hex-u64 (last-tok toks)) 16384) (check-load-lines (cdr lines) (fx+ cnt 1)) nil)
         (check-load-lines (cdr lines) cnt)))))
 
-;; Locate Android NDK clang (`aarch64-linux-android35-clang`) + llvm-strip from ANDROID_NDK_HOME / ANDROID_NDK.
+;; Locate Android NDK binary from ANDROID_NDK_HOME / ANDROID_NDK.
 (def- find-ndk-bin ((name str)) -> (? str) (!fs-ro !exec)
   (let* ((h1 (sh/getenv-or "ANDROID_NDK_HOME" ""))
          (h2 (if (fx> (len h1) 0) h1 (sh/getenv-or "ANDROID_NDK" ""))))
-    (if (fx= (len h2) 0)
-      nil
+    (if (fx= (len h2) 0) nil
       (let ((p1 (cat h2 (cat "/toolchains/llvm/prebuilt/linux-x86_64/bin/" name)))
             (p2 (cat h2 (cat "/toolchains/llvm/prebuilt/darwin-x86_64/bin/" name))))
         (cond ((sh/exec-p p1) p1) ((sh/exec-p p2) p2) (t nil))))))
 
-;; Compile C units with Android NDK clang.
-(def- compile-android-units ((cl str) (us (list (list str))) (speech bool) (vision bool) (dir str) (idx i64) (acc (list str)))
-  -> (list str) (!io !fs-ro !exec)
-  (compile-native-units cl "android" "and" nil us nil speech vision dir idx acc))
+;; Plan all compile jobs for Android NDK (`acc-cc`, `strip-bin`, `ro-bin`).
+(def- plan-android-report ((acc-cc str) (strip-bin str) (ro-bin str) (dir str)) -> (pair (list SrJob) AndroidPlan)
+  (!fs !fs-ro)
+  (let* ((adir (mk-job-dir dir "android"))
+         (tu (plan-native-units acc-cc "android" "andt" nil (shipping-c-units) nil nil nil adir 0 nil nil))
+         (su (plan-native-units acc-cc "android" "ands" nil (shipping-c-units) nil t nil adir 0 nil nil))
+         (fu (plan-native-units acc-cc "android" "andf" nil (shipping-c-units) nil t t adir 0 nil nil))
+         (vu (plan-native-units acc-cc "android" "andv" nil (shipping-c-units) nil nil t adir 0 nil nil))
+         (vsrc (validator-src adir))
+         (fs (plan-fs-native-jobs "elf64" "macos" "14.0" adir "and" t
+                                  (fs-native-specs "elf64" t vsrc) 0 nil nil nil))
+         (jni-nat-out (cat (mk-job-dir adir "and_jni_nat") "/jni_native.o"))
+         (jni-nat-job (make-job "and_jni_nat"
+                                (fs-leaf-cmd "ext/ml_mobile/ampk_jni_s.als" "" "aarch64-none"
+                                             "elf64" "macos" "14.0" jni-nat-out)))
+         (jni-txt-out (cat (mk-job-dir adir "and_jni_txt") "/ampk_jni_s.o"))
+         (jni-txt-job (make-job "and_jni_txt"
+                                (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android" "-Os"
+                                      "--verify-ir" "--file" "examples/ml_mobile/android/ampk_jni_s.als"
+                                      "--out-obj" jni-txt-out)))
+         (wt (plan-wt-jobs adir "and" "aarch64-none" "" (wt-names) nil nil nil))
+         (e10 (plan-e10-jobs "aarch64-none" adir "and" (e10-shipping-specs) 0 nil nil nil))
+         (jni-obj-out (cat (mk-job-dir adir "and_jni_c") "/ampk_jni.o"))
+         (jni-obj-job (make-job "and_jni_c"
+                                (cons acc-cc (append (base-flags)
+                                                     (list "-mcpu=generic" "-march=armv8-a" "-Os" "-fPIC"
+                                                           "-mno-outline-atomics" "-ffunction-sections" "-fdata-sections"
+                                                           "-c" "examples/ml_mobile/android/ampk_jni.c" "-o" jni-obj-out)))))
+         (plan (make-androidplan adir acc-cc strip-bin ro-bin
+                                 (cdr tu) (cdr su) (cdr vu) (cdr fu)
+                                 (at fs 1) (at fs 2) "and_jni_nat" jni-nat-out "and_jni_txt" jni-txt-out
+                                 (at wt 1) (at wt 2) (at e10 1) (at e10 2) "and_jni_c" jni-obj-out))
+         (jobs (append (at fs 0) (list jni-nat-job jni-txt-job) (at wt 0) (at e10 0)
+                       (cons jni-obj-job (append (car tu) (car su) (car vu) (car fu))))))
+    (cons jobs plan)))
 
-;; Link, strip, and check 16 KiB LOAD alignment of one Android libampk.so; returns size or -1.
-(def- link-android-so ((acc-cc str) (strip-bin str) (ro-bin str) (jni-obj str) (objs (list str)) (so str))
-  -> i64 (!io !fs-ro !exec)
-  (let* ((lk (if (null objs)
-               (vec 1 "" "android compile fail")
-               (sh/exec-cmd (cons acc-cc
-                                  (append (list "-shared" "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections"
-                                                "-Wl,--version-script=ext/ml_mobile/ampk_android.map"
-                                                "-o" so jni-obj) objs)) "")))
-         (st (if (fx= (at lk 0) 0) (sh/exec-cmd (list strip-bin "--strip-all" so) "") (vec 1 "" "android link fail")))
-         (rd (if (fx= (at st 0) 0) (sh/exec-cmd (list ro-bin "-lW" so) "") (vec 1 "" "strip fail")))
-         (ok16 (and (fx= (at rd 0) 0) (check-load-lines (s/split-lines (at rd 1)) 0))))
-    (if (and (fx= (at st 0) 0) ok16 (sh/file-p so))
-      (len (read-file so))
-      (progn (print-err (cat "[FAIL] size_report android-arm64 " (cat so (cat ": " (at lk 2))))) -1))))
+;; Build argv for linking one Android shared library.
+(def- android-so-cmd ((acc-cc str) (jni-obj str) (objs (list str)) (so str)) -> (list str)
+  (cons acc-cc (append (list "-shared" "-Wl,-z,max-page-size=16384" "-Wl,--gc-sections"
+                             "-Wl,--version-script=ext/ml_mobile/ampk_android.map"
+                             "-o" so jni-obj) objs)))
 
-;; Run Section 7.11 Android NDK stripped libampk.so (+ ampk_jni.c, 16 KiB aligned) gate across text, speech, vision,
-;; full.
-(def- run-android-report ((dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (let ((acc-cc (find-ndk-bin "aarch64-linux-android35-clang"))
-        (strip-bin (find-ndk-bin "llvm-strip"))
-        (ro-bin (find-ndk-bin "llvm-readelf")))
+;; Strip, check 16 KiB LOAD alignment, and return stripped byte size (or -1) for one linked Android .so.
+(def- finish-android-so ((strip-bin str) (ro-bin str) (tsecs i64) (lk (vec any)) (so str)) -> i64 (!io !fs-ro !exec)
+  (if (not (fx= (at lk 0) 0))
+    (progn (print-err (cat "[FAIL] size_report android-arm64 link " (cat so (cat ": " (vec-fail-reason lk tsecs))))) -1)
+    (let* ((st (sh/exec-cmd (list strip-bin "--strip-all" so) ""))
+           (rd (if (fx= (at st 0) 0) (sh/exec-cmd (list ro-bin "-lW" so) "") (vec 1 "" "strip fail")))
+           (ok16 (and (fx= (at rd 0) 0) (check-load-lines (s/split-lines (at rd 1)) 0))))
+      (if (and (fx= (at st 0) 0) ok16 (sh/file-p so)) (len (read-file so))
+        (progn (print-err (cat "[FAIL] size_report android-arm64 " (cat so ": strip/alignment check failed"))) -1)))))
+
+;; Finish and report Android NDK results in exact original order; links all 4 profiles in parallel.
+(def- finish-android-report ((jobs i64) (tbin (? str)) (tsecs i64) (p AndroidPlan) (cm SrMap)) -> (pair i64 i64)
+  (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (androidplan-dir p)) (acc-cc (androidplan-acc-cc p))
+         (strip-bin (androidplan-strip-bin p)) (ro-bin (androidplan-ro-bin p))
+         (t-objs (collect-unit-objs cm "android" tsecs (androidplan-t-units p) nil))
+         (s-objs (collect-unit-objs cm "android" tsecs (androidplan-s-units p) nil))
+         (f-objs (collect-unit-objs cm "android" tsecs (androidplan-f-units p) nil))
+         (v-objs (collect-unit-objs cm "android" tsecs (androidplan-v-units p) nil))
+         (fs-fail (first-fail-vec cm (androidplan-fs-ids p)))
+         (cop (if (fx= (at fs-fail 0) 0) (res-exec-vec (res-lookup cm (androidplan-jni-nat-id p))) fs-fail))
+         (cjt (if (fx= (at cop 0) 0) (res-exec-vec (res-lookup cm (androidplan-jni-txt-id p))) cop))
+         (jni-leaves (list (androidplan-jni-nat-out p) (androidplan-jni-txt-out p)))
+         (wt (check-wt-results cm "aarch64-none" tsecs (wt-names) (androidplan-wt-ids p) (androidplan-wt-outs p) nil))
+         (op-objs (append (androidplan-fs-outs p) (runtime-int wt) jni-leaves))
+         (sp-objs (append (androidplan-fs-outs p) wt jni-leaves))
+         (ce10 (if (fx= (at cjt 0) 0) (first-fail-vec cm (androidplan-e10-ids p)) cjt))
+         (e10 (androidplan-e10-outs p))
+         (cj (if (fx= (at ce10 0) 0) (res-exec-vec (res-lookup cm (androidplan-jni-obj-id p))) ce10))
+         (jni-obj (androidplan-jni-obj-out p)) (so-t (cat dir "/libampk_text.so"))
+         (so-s (cat dir "/libampk_speech.so")) (so-f (cat dir "/libampk_full.so"))
+         (so-v (cat dir "/libampk_vision.so")) (base-ok (fx= (at cj 0) 0))
+         (ljobs (if (not base-ok) nil
+                  (append
+                    (if (null t-objs) nil (list (make-job "and_lt" (android-so-cmd acc-cc jni-obj (append op-objs (e10-prof-objs e10 "text") t-objs) so-t))))
+                    (if (null s-objs) nil (list (make-job "and_ls" (android-so-cmd acc-cc jni-obj (append sp-objs (e10-prof-objs e10 "speech") s-objs) so-s))))
+                    (if (null f-objs) nil (list (make-job "and_lf" (android-so-cmd acc-cc jni-obj (append sp-objs (e10-prof-objs e10 "full") f-objs) so-f))))
+                    (if (null v-objs) nil (list (make-job "and_lv" (android-so-cmd acc-cc jni-obj (append op-objs (e10-prof-objs e10 "vision") v-objs) so-v)))))))
+         (lm (run-job-batch jobs tbin tsecs ljobs))
+         (sz-t (if (and base-ok (not (null t-objs))) (finish-android-so strip-bin ro-bin tsecs (res-exec-vec (res-lookup lm "and_lt")) so-t) -1))
+         (sz-s (if (and base-ok (not (null s-objs))) (finish-android-so strip-bin ro-bin tsecs (res-exec-vec (res-lookup lm "and_ls")) so-s) -1))
+         (sz-f (if (and base-ok (not (null f-objs))) (finish-android-so strip-bin ro-bin tsecs (res-exec-vec (res-lookup lm "and_lf")) so-f) -1))
+         (sz-v (if (and base-ok (not (null v-objs))) (finish-android-so strip-bin ro-bin tsecs (res-exec-vec (res-lookup lm "and_lv")) so-v) -1)))
     (cond
-      ((or (null acc-cc) (null strip-bin) (null ro-bin))
-       (print
-           (cat "[SKIP] size_report android: ANDROID_NDK_HOME/ANDROID_NDK with"
-                " aarch64-linux-android35-clang, llvm-strip and llvm-readelf not set"))
-       (cons 0 1))
-      (t (let* ((t-objs (compile-android-units acc-cc (shipping-c-units) nil nil dir 0 nil))
-                (s-objs (compile-android-units acc-cc (shipping-c-units) t nil dir 40 nil))
-                (f-objs (compile-android-units acc-cc (shipping-c-units) t t dir 80 nil))
-                (v-objs (compile-android-units acc-cc (shipping-c-units) nil t dir 120 nil))
-                (fsb (build-fs-native-objs "elf64" "macos" "14.0" dir "android" t))
-                ;; All Android shared profiles need the JNI leaves, but no runtime archive does.
-                (jni-native (cat dir "/jni_native.o"))
-                (cop (if (fx= (at (car fsb) 0) 0)
-                       (build-fs-leaf-obj "ext/ml_mobile/ampk_jni_s.als" "" "aarch64-none"
-                                          "elf64" "macos" "14.0" jni-native) (car fsb)))
-                (jni-text (cat dir "/ampk_jni_s.o"))
-                (cjt (if (fx= (at cop 0) 0)
-                       (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android" "-Os"
-                                          "--verify-ir" "--file" "examples/ml_mobile/android/ampk_jni_s.als"
-                                          "--out-obj" jni-text) "")
-                       cop))
-                (jni-leaves (list jni-native jni-text))
-                (wt (build-wt dir "android" "aarch64-none" ""))
-                (op-objs (append (cdr fsb) (append (runtime-int wt) jni-leaves)))
-                (sp-objs (append (cdr fsb) (append wt jni-leaves)))
-                (e10b (if (fx= (at cjt 0) 0)
-                        (build-e10-set-loop (e10-shipping-specs) "aarch64-none" dir "and" nil)
-                        (cons cjt nil)))
-                (ce10 (car e10b))
-                (e10 (cdr e10b))
-                (jni-obj (cat dir "/ampk_jni.o"))
-                (cj (if (fx= (at ce10 0) 0)
-                      (sh/exec-cmd (cons acc-cc (append (base-flags)
-                                                        (list "-mcpu=generic" "-march=armv8-a" "-Os" "-fPIC"
-                                  "-mno-outline-atomics" "-ffunction-sections" "-fdata-sections"
-                                  "-c" "examples/ml_mobile/android/ampk_jni.c" "-o" jni-obj))) "")
-                      ce10))
-                (sz-t (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj
-                                              (append op-objs (append (e10-prof-objs e10 "text") t-objs))
-                                              (cat dir "/libampk_text.so")) -1))
-                (sz-s (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj
-                                              (append sp-objs (append (e10-prof-objs e10 "speech") s-objs))
-                                              (cat dir "/libampk_speech.so")) -1))
-                ;; The full Android profile links the vision leaves too (no Metal on Android).
-                (sz-f (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj
-                                              (append sp-objs (append (e10-prof-objs e10 "full") f-objs))
-                                              (cat dir "/libampk_full.so")) -1))
-                (sz-v (if (fx= (at cj 0) 0) (link-android-so acc-cc strip-bin ro-bin jni-obj
-                                              (append op-objs (append (e10-prof-objs e10 "vision") v-objs))
-                                              (cat dir "/libampk_vision.so")) -1)))
-           (if (and (fx> sz-t 0) (fx> sz-s 0) (fx> sz-v 0) (fx> sz-f 0) (fx< sz-t 200000) (fx< sz-s 200000) (fx< sz-v
-               200000) (fx< sz-f 200000))
-             (progn (print (bytes-concat (list
-                 "[PASS] size_report android-arm64 (libampk.so + JNI, all LOAD >= 16KiB): text=" (str sz-t)
-                                  " B, speech=" (str sz-s) " B, vision=" (str sz-v) " B, full=" (str sz-f)
-                                      " B (< 200000)")))
-                    (cons 0 0))
-             (progn (print-err (bytes-concat (list "[FAIL] size_report android-arm64: text=" (str sz-t) " speech=" (str
-                 sz-s)
-                                                   " vision=" (str sz-v) " full=" (str sz-f))))
-                    (cons 1 0))))))))
+      ((not (and (fx> sz-t 0) (fx> sz-s 0) (fx> sz-v 0) (fx> sz-f 0)))
+       (print-err "[FAIL] size_report android-arm64: one or more compile/link jobs failed") (cons 1 0))
+      ((and (fx< sz-t 200000) (fx< sz-s 200000) (fx< sz-v 200000) (fx< sz-f 200000))
+       (print (bytes-concat (list "[PASS] size_report android-arm64 (libampk.so + JNI, all LOAD >= 16KiB): text="
+         (str sz-t) " B, speech=" (str sz-s) " B, vision=" (str sz-v) " B, full=" (str sz-f) " B (< 200000)"))) (cons 0 0))
+      (t (print-err (bytes-concat (list "[FAIL] size_report android-arm64: text=" (str sz-t) " speech=" (str sz-s)
+           " vision=" (str sz-v) " full=" (str sz-f)))) (cons 1 0)))))
 
-;; Parse CLI args (only optional `--check` allowed).
-(def- args-ok-p ((args (list str))) -> bool
-  (cond ((null args) t) ((equal (car args) "--check") (args-ok-p (cdr args))) (t nil)))
-
-;; Entry point.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+;; Parse CLI args: optional `--check`, `--print-jobs`, and `--jobs N` / `--jobs=N` (1..16).
+(def- parse-cli-args ((args (list str)) (jobs-opt (? i64)) (pj bool)) -> CliOpts
   (cond
-    ((not (args-ok-p (cdr (sys-argv))))
-     (progn (print-err "usage: size_report.aln [--check]") 2))
-    (t
-     (let ((cl (find-tool "MLM_CLANG" "clang"))
-           (lld (find-tool "LLD" "ld.lld"))
-           (wld (find-tool "WASM_LD" "wasm-ld")))
-       (cond ((null cl)
-              (print "[SKIP] size_report apple gate symbols: clang not found")
-              (print "[SKIP] size_report: clang not found")
-              (print "[PASS-WITH-SKIPS] size_report: 1 skipped check above is NOT verified") 0)
-             ((fx> (check-apple-gate-symbols cl) 0) 1)
-             (t
-         (let ((dir (sh/mktemp-dir "mlm-size")))
-           (if (null dir)
-             (progn (print-err "[FAIL] size_report: mktemp-dir failed") 1)
-             (let* ((ra (run-a64-report cl lld dir))
-                    (rw (run-wasm-report cl wld dir))
-                    (rap (run-apple-report cl dir))
-                    (ran (run-android-report dir))
-                    (fails (fx+ (fx+ (car ra) (car rw)) (fx+ (car rap) (car ran))))
-                    (skips (fx+ (fx+ (cdr ra) (cdr rw)) (fx+ (cdr rap) (cdr ran)))))
-               (sh/rm-rf dir)
-               (cond
-                 ((fx> fails 0)
-                  (print-err (cat "[FAIL] size_report: " (cat (str fails) " failure(s)"))) 1)
-                 ((fx> skips 0)
-                  (print (cat "[PASS-WITH-SKIPS] size_report: every executed profile < 200,000 B ("
-                              (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
-                 (t (print "[PASS] size_report: all profiles < 200,000 B") 0)))))))))))
+    ((null args) (make-cliopts t jobs-opt pj))
+    ((equal (car args) "--check") (parse-cli-args (cdr args) jobs-opt pj))
+    ((equal (car args) "--print-jobs") (parse-cli-args (cdr args) jobs-opt t))
+    ((equal (car args) "--jobs")
+     (if (null (cdr args)) (make-cliopts nil nil nil)
+       (let ((v (parse-jobs-val (cadr args))))
+         (if (null v) (make-cliopts nil nil nil) (parse-cli-args (cddr args) v pj)))))
+    ((s/starts-with (car args) "--jobs=")
+     (let ((v (parse-jobs-val (sub (car args) 7 (len (car args))))))
+       (if (null v) (make-cliopts nil nil nil) (parse-cli-args (cdr args) v pj))))
+    (t (make-cliopts nil nil nil))))
+
+;; Run all active targets with cross-target parallel compile and link waves, emitting output in exact order.
+(def- run-all-reports ((cl str) (lld (? str)) (wld (? str)) (dir str) (jobs i64) (tsecs i64)) -> (pair i64 i64)
+  (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tbin (sh/find-timeout))
+         (_note (if (null tbin)
+                  (print-err "[NOTE] size_report: timeout/gtimeout not found; running jobs without per-job timeout")
+                  nil))
+         ;; Phase 1: probe cross targets and detect optional SDKs (parallelize clang target probes).
+         (pjobs (append (if (null lld) nil
+                          (list (make-job "probe_a64"
+                                          (list cl "--target=aarch64-linux-gnu" "-O2" "-nostdlibinc"
+                                                "-x" "c" "-c" "/dev/null" "-o"
+                                                (cat (mk-job-dir dir "probe_a64") "/probe.o")))))
+                        (if (null wld) nil
+                          (list (make-job "probe_w32"
+                                          (list cl "--target=wasm32" "-O2" "-nostdlibinc"
+                                                "-x" "c" "-c" "/dev/null" "-o"
+                                                (cat (mk-job-dir dir "probe_w32") "/probe.o")))))))
+         (pm (run-job-batch jobs tbin tsecs pjobs))
+         (a64-ok (if (null lld) nil (probe-target-ok pm "probe_a64" tsecs)))
+         (w32-ok (if (null wld) nil (probe-target-ok pm "probe_w32" tsecs)))
+         ;; Detect Apple toolchain (macOS only) and Android NDK.
+         (un (sh/exec-cmd (list "uname" "-s") ""))
+         (is-mac (and (fx= (at un 0) 0) (equal (s/trim (at un 1)) "Darwin")))
+         (sz-bin (if is-mac (sh/sys-which "size") nil))
+         (ot-bin (if is-mac (sh/sys-which "otool") nil))
+         (st-bin (if is-mac (sh/sys-which "strip") nil))
+         (ar-bin (if is-mac (sh/sys-which "ar") nil))
+         (xc-bin (if is-mac (sh/sys-which "xcrun") nil))
+         (msdk-r (if (and (not (null sz-bin)) (not (null ot-bin)) (not (null st-bin))
+                          (not (null ar-bin)) (not (null xc-bin)))
+                   (sh/exec-cmd (list xc-bin "--sdk" "macosx" "--show-sdk-path") "") (vec 1 "" "")))
+         (isdk-r (if (and (not (null sz-bin)) (not (null ot-bin)) (not (null st-bin))
+                          (not (null ar-bin)) (not (null xc-bin)))
+                   (sh/exec-cmd (list xc-bin "--sdk" "iphoneos" "--show-sdk-path") "") (vec 1 "" "")))
+         (apple-ok (and is-mac (not (null sz-bin)) (not (null ot-bin)) (not (null st-bin))
+                        (not (null ar-bin)) (not (null xc-bin))))
+         (mac-ok (and apple-ok (fx= (at msdk-r 0) 0)))
+         (ios-ok (and apple-ok (fx= (at isdk-r 0) 0)))
+         (acc-cc (find-ndk-bin "aarch64-linux-android35-clang"))
+         (nd-strip (find-ndk-bin "llvm-strip"))
+         (nd-ro (find-ndk-bin "llvm-readelf"))
+         ;; Phase 2: plan all independent compilations across all active targets into ONE LPT-ordered batch.
+         (a64-p (if a64-ok (plan-a64-report cl dir) nil))
+         (w32-p (if w32-ok (plan-wasm-report cl dir) nil))
+         (mac-p (if mac-ok (plan-apple-target cl "macos" (list "-arch" "arm64" "-isysroot" (s/trim (at msdk-r 1))) dir) nil))
+         (ios-p (if ios-ok (plan-apple-target cl "ios" (list "-arch" "arm64" "-isysroot" (s/trim (at isdk-r 1))
+                                                             "-miphoneos-version-min=15.0") dir) nil))
+         (and-p (if (or (null acc-cc) (null nd-strip) (null nd-ro)) nil (plan-android-report acc-cc nd-strip nd-ro dir)))
+         (all-cjobs (partition-lpt
+                      (append (if (null a64-p) nil (car a64-p))
+                              (if (null w32-p) nil (car w32-p))
+                              (if (null mac-p) nil (car mac-p))
+                              (if (null ios-p) nil (car ios-p))
+                              (if (null and-p) nil (car and-p)))
+                      nil nil))
+         (cm (run-job-batch jobs tbin tsecs all-cjobs))
+         ;; Phase 3: plan all independent AArch64 + Wasm32 links (+ nm / size) into ONE batch.
+         (a64-ljobs (if (or (null lld) (null a64-p)) nil (plan-a64-links lld (cdr a64-p) cm)))
+         (w32-ljobs (if (or (null wld) (null w32-p)) nil (plan-wasm-links wld (cdr w32-p) cm)))
+         (lm (run-job-batch jobs tbin tsecs (append a64-ljobs w32-ljobs)))
+         ;; Phase 4: emit reports in EXACT original deterministic order (a64 -> wasm -> apple -> android).
+         (ra (cond ((null lld) (print "[SKIP] size_report linux-aarch64: ld.lld not found (set LLD)") (cons 0 1))
+                   ((null a64-p) (print "[SKIP] size_report linux-aarch64: clang lacks aarch64-linux-gnu target") (cons 0 1))
+                   (t (finish-a64-report (cdr a64-p) cm lm tsecs))))
+         (rw (cond ((null wld) (print "[SKIP] size_report wasm32: wasm-ld not found (set WASM_LD)") (cons 0 1))
+                   ((null w32-p) (print "[SKIP] size_report wasm32: clang lacks wasm32 target") (cons 0 1))
+                   (t (finish-wasm-report (cdr w32-p) cm lm tsecs))))
+         (rap (if (or (not is-mac) (null sz-bin) (null ot-bin) (null st-bin) (null ar-bin) (null xc-bin))
+                (progn (print "[SKIP] size_report apple: macOS Apple clang/xcrun/size/otool not found (run on macOS)") (cons 0 1))
+                (let* ((f-mac (if (null mac-p) 1 (finish-apple-target jobs tbin tsecs cl sz-bin ot-bin st-bin ar-bin (cdr mac-p) cm)))
+                       (f-ios (if (null ios-p)
+                                (progn (print "[SKIP] size_report apple-ios: iphoneos SDK not found") 0)
+                                (finish-apple-target jobs tbin tsecs cl sz-bin ot-bin st-bin ar-bin (cdr ios-p) cm))))
+                  (cons (fx+ f-mac f-ios) (if ios-ok 0 1)))))
+         (ran (if (null and-p)
+                (progn (print (cat "[SKIP] size_report android: ANDROID_NDK_HOME/ANDROID_NDK with"
+                                   " aarch64-linux-android35-clang, llvm-strip and llvm-readelf not set"))
+                       (cons 0 1))
+                (finish-android-report jobs tbin tsecs (cdr and-p) cm))))
+    (cons (fx+ (fx+ (car ra) (car rw)) (fx+ (car rap) (car ran)))
+          (fx+ (fx+ (cdr ra) (cdr rw)) (fx+ (cdr rap) (cdr ran))))))
+
+;; Summarize the unchanged report counters after all jobs have joined and scratch has been removed.
+(def- finish-report-tally ((res (pair i64 i64))) -> i64 !io
+  (let ((fails (car res)) (skips (cdr res)))
+    (cond
+      ((fx> fails 0) (print-err (cat "[FAIL] size_report: " (cat (str fails) " failure(s)"))) 1)
+      ((fx> skips 0)
+       (print (cat "[PASS-WITH-SKIPS] size_report: every executed profile < 200,000 B ("
+                   (cat (str skips) " skipped check(s) above are NOT verified)"))) 0)
+      (t (print "[PASS] size_report: all profiles < 200,000 B") 0))))
+
+;; Entry point. Catch build/read errors at the outer boundary so failed runs also clean their private scratch.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((parsed (parse-cli-args (cdr (sys-argv)) nil nil)))
+    (if (not (cliopts-ok parsed))
+      (progn (print-err "usage: size_report.aln [--check] [--jobs N] [--print-jobs]") 2)
+      (let ((jobs (resolve-jobs (cliopts-jobs parsed)))
+            (tsecs (resolve-job-timeout)))
+        (cond
+          ((or (null jobs) (null tsecs)) 2)
+          ((cliopts-print-jobs parsed) (print (str jobs)) 0)
+          (t (let ((cl (find-tool "MLM_CLANG" "clang"))
+                   (lld (find-tool "LLD" "ld.lld"))
+                   (wld (find-tool "WASM_LD" "wasm-ld")))
+               (cond ((null cl)
+                      (print "[SKIP] size_report apple gate symbols: clang not found")
+                      (print "[SKIP] size_report: clang not found")
+                      (print "[PASS-WITH-SKIPS] size_report: 1 skipped check above is NOT verified") 0)
+                     ((fx> (check-apple-gate-symbols cl) 0) 1)
+                     (t (let ((dir (sh/mktemp-dir "mlm-size")))
+                          (if (null dir)
+                            (progn (print-err "[FAIL] size_report: mktemp-dir failed") 1)
+                            (let ((tr (xa-try (lambda () -> (pair i64 i64) (run-all-reports cl lld wld dir jobs tsecs)))))
+                              (sh/rm-rf dir)
+                              (if (eq (at tr 0) 'ok)
+                                (finish-report-tally (at tr 1))
+                                (progn (print-err (cat "[FAIL] size_report: " (str (at tr 1)))) 1))))))))))))))
