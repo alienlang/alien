@@ -73,7 +73,8 @@
     (let* ((e (car es)) (n (len e)) (dp (and (fx> n 5) (equal (sub e (fx- n 5) n) ":data"))) (nm (if dp (sub e 0 (fx- n 5)) e)))
       (if (or (not (xaw-sym-ok-p nm)) (has m nm)) (cat "invalid or duplicate --export-dll entry: " e) (xaw-exports-loop (cdr es) (put m nm dp))))))
 
-;; Positional slots of signature text `(kind,...)->ret`: `i`, `s`, `d`, `(ptr W)`, and `(slice W) n`; nil if malformed.
+;; Positional slots of signature text `(kind,...)->ret`: `i`, `s`, `d`, `(ptr W)`, and `(slice W) n`; nil if malformed. No
+;; rule here covers `:borrowed` or a struct pointer, so both count as malformed.
 (def- xaw-sig-slots ((sig str)) -> any
   (let ((e (string-find sig ")->" 0)))
     (cond
@@ -87,14 +88,15 @@
       (cond
         ((equal k "f32") (xaw-kinds-slots (cdr ks) (cons 's acc)))
         ((equal k "f64") (xaw-kinds-slots (cdr ks) (cons 'd acc)))
-        ((and (equal h "slice") (fx= (xav-list-len ps) 3)) (xaw-kinds-slots (cdr ks) (cons 'n (cons (list 'slice (xaw-elem-w (nth 1 ps))) acc))))
-        ((and (equal h "ptr") (fx= (xav-list-len ps) 3)) (xaw-kinds-slots (cdr ks) (cons (list 'ptr (xaw-elem-w (nth 1 ps))) acc)))
+        ((and (or (equal h "slice") (equal h "ptr")) (or (not (fx= (xav-list-len ps) 3)) (fx= (xaw-elem-w (nth 1 ps)) 0))) (cons nil nil))
+        ((equal h "slice") (xaw-kinds-slots (cdr ks) (cons 'n (cons (list 'slice (xaw-elem-w (nth 1 ps))) acc))))
+        ((equal h "ptr") (xaw-kinds-slots (cdr ks) (cons (list 'ptr (xaw-elem-w (nth 1 ps))) acc)))
         ((not (null (member k '("i64" "u64" "usize" "isize" "c-ptr")))) (xaw-kinds-slots (cdr ks) (cons 'i acc)))
         (t (cons nil nil))))))
-;; Byte width of element type `e` (1 when it is a struct, whose size the dump does not carry).
+;; Byte width of element type `e`, or 0 for a struct or an unknown type.
 (def- xaw-elem-w ((e str)) -> i64
   (cond ((not (null (member e '("u16" "i16")))) 2) ((not (null (member e '("u32" "i32" "f32")))) 4)
-        ((not (null (member e '("u64" "i64" "f64" "usize" "isize" "c-ptr")))) 8) (t 1)))
+        ((not (null (member e '("u64" "i64" "f64" "usize" "isize" "c-ptr")))) 8) ((not (null (member e '("u8" "i8")))) 1) (t 0)))
 ;; Return lanes of signature text `...->T` or `...->(values T0 T1)`: a list of `i` / `s` / `d`, or nil if malformed.
 (def- xaw-sig-rets ((sig str)) -> list
   (let* ((e (string-find sig ")->" 0)) (r (if (fx< e 0) "" (sub sig (fx+ e 3) (len sig)))) (n (len r)))
@@ -1225,4 +1227,4 @@
   (if (not (mapp exts)) (map)
     (map-fold (lambda ((m map) k x) -> map
                 (let ((nf (xav-list-fold (lambda ((a i64) s) -> i64 (if (eq s 'i) a (fx+ a 1))) 0 (xaw-letters (at x 0) 0 nil))))
-                  (put m k (xav-ext-val-pack (fx- (len (at x 0)) nf) (not (equal (at x 1) "i")) (if (fx> nf 8) 8 nf))))) (map) exts)))
+                  (put m k (xav-ext-val-pack-b (fx- (len (at x 0)) nf) (not (equal (at x 1) "i")) (if (fx> nf 8) 8 nf) 0)))) (map) exts)))

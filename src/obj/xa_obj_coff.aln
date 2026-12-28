@@ -2160,21 +2160,22 @@
         (if (null lfn) nil (xa-be-a64-leaf-compile-clone-opts lfn flbl c-sym params "void" t)))
       nil)))
 ;;; Typed Alien-S Cross-Module `extern-leaf` Helpers (ELF64 & Mach-O64)
-;; Scan module forms for `(extern-leaf ...)` declarations, enforcing `--allow-fp-simd` policy on signatures.
+;; Scan module forms for `(extern-leaf ...)` declarations with struct table `stbl`, enforcing `--allow-fp-simd` policy.
 ;; Returns list of `(list raw-nm link-sym params-meta abi-words ret-ty ngpr nfregs)`.
-(def xa-fs-scan-ext-leaves (forms allow-fp w64 acc)
+(def xa-fs-scan-ext-leaves-stbl (forms allow-fp stbl w64 acc)
   (if (null forms)
     (reverse acc)
     (let ((f (car forms)))
       (if (and (pairp f) (xa-air-proper-list-p f) (eq (car f) 'extern-leaf))
-        (let* ((ex (xa-air-rt-s-parse-extern-leaf f w64))
+        (let* ((ex (xa-air-rt-s-parse-extern-leaf-stbl f stbl w64))
                (raw-nm (nth 0 ex)) (lsym (nth 1 ex)) (ngpr (nth 4 ex)) (nfregs (nth 5 ex))
                (raw-ps (nth 6 ex)) (rty (nth 7 ex))
                (_fp (xa-fs-check-leaf-fp raw-nm raw-ps rty nil nil allow-fp))
-               (pm (xa-fs-parse-params-meta raw-ps nil 0)))
-          (xa-fs-scan-ext-leaves (cdr forms) allow-fp w64
-            (cons (list raw-nm lsym (car pm) (cdr pm) rty ngpr nfregs) acc)))
-        (xa-fs-scan-ext-leaves (cdr forms) allow-fp w64 acc)))))
+               (pm (xa-fs-p3-parse-params-meta-s raw-ps stbl nil 0))
+               (sig (xa-fs-leaf-sig-sym-stbl lsym (car pm) rty stbl)))
+          (xa-fs-scan-ext-leaves-stbl (cdr forms) allow-fp stbl w64
+            (cons (list raw-nm lsym (car pm) (cdr pm) rty ngpr nfregs sig) acc)))
+        (xa-fs-scan-ext-leaves-stbl (cdr forms) allow-fp stbl w64 acc)))))
 ;; Collect both raw and emitted symbol names of all defined leaves into `m` for collision checks.
 (def- xa-fs-def-sym-set (leaves m)
   (if (null leaves)
@@ -2206,55 +2207,76 @@
     (map)
     (xa-fs-validate-ext-loop ext-leaves (xa-fs-def-sym-set leaves (map)) ro-set trap-mode trap-sym (map))))
 ;; Format one parsed Typed Alien-S parameter kind into its canonical link-time ABI signature token.
-(def- xa-fs-sig-pkind (pk)
-  (cond
-    ((eq pk 'i64) "i64")
-    ((eq pk 'u64) "u64")
-    ((eq pk 'f32) "f32")
-    ((eq pk 'f64) "f64")
-    ((eq pk 'slice-ro) "slice:u8:ro")
-    ((eq pk 'slice-mut) "slice:u8:mut")
-    ((and (pairp pk) (eq (car pk) 'slice))
-     (cat "slice:" (cat (str (nth 1 pk)) (if (nth 2 pk) ":mut" ":ro"))))
-    ((and (pairp pk) (eq (car pk) 'ptr))
-     (cat "ptr:" (cat (str (nth 1 pk)) (if (nth 2 pk) ":mut" ":ro"))))
-    (t (str pk))))
+;; Struct pointers `(ptr S [mut])` carry the 16-hex SHA-256 layout digest of `S` from `stbl`; non-struct signatures stay byte-identical.
+(def- xa-fs-sig-pkind (pk stbl)
+  (let ((bsfx (if (xa-fs-p3-kind-borrowed-p pk) ":borrowed" "")))
+    (cond
+      ((eq pk 'i64) "i64")
+      ((eq pk 'u64) "u64")
+      ((eq pk 'f32) "f32")
+      ((eq pk 'f64) "f64")
+      ((eq pk 'slice-ro) "slice:u8:ro")
+      ((eq pk 'slice-mut) "slice:u8:mut")
+      ((and (pairp pk) (eq (car pk) 'slice))
+       (cat "slice:" (cat (str (nth 1 pk)) (cat (if (nth 2 pk) ":mut" ":ro") bsfx))))
+      ((and (pairp pk) (eq (car pk) 'ptr))
+       (let* ((el (nth 1 pk))
+              (dg (if (and (symbolp el) (not (xa-air-rt-in-list-p el '(u8 u16 u32 u64 i64 f32 f64))))
+                    (xa-fs-p3-stbl-digest (symbol-to-string el) stbl) "")))
+         (if (fx> (len dg) 0)
+           (cat "ptr:" (cat (xa-fs-p3-lp (str el)) (cat "#" (cat dg (cat (if (nth 2 pk) ":mut" ":ro") bsfx)))))
+           (cat "ptr:" (cat (str el) (cat (if (nth 2 pk) ":mut" ":ro") bsfx))))))
+      (t (str pk)))))
 ;; Join canonical parameter kind strings with `","`.
-(def- xa-fs-sig-params-str (ps acc)
+(def- xa-fs-sig-params-str (ps stbl acc)
   (if (null ps)
     (bytes-concat (reverse acc))
-    (let ((tok (xa-fs-sig-pkind (nth 1 (car ps)))))
-      (xa-fs-sig-params-str (cdr ps) (if (null acc) (cons tok acc) (cons tok (cons "," acc)))))))
-;; Compute the deterministic link-time ABI companion symbol `xa_leafsig_<sym>_<sha256_16>` for a public or external leaf.
-(def xa-fs-leaf-sig-sym (sym params ret-ty)
-  (cat "xa_leafsig_" (cat sym (cat "_" (sub (xa-xif-sha256-hex (xa-fs-leaf-sig-str params ret-ty)) 0 16)))))
-;; Canonical signature text `(kind,...)->ret` whose digest names the companion symbol.
-(def xa-fs-leaf-sig-str (params ret-ty) (cat "(" (cat (xa-fs-sig-params-str params nil) (cat ")->" (str ret-ty)))))
-;; Extract optional tail metadata slot `(text-sec-name text-align explicit-sizes-map [gc-implicit])` from `bundle`,
-;; defaulting to `(".text" 64 nil nil)`.
+    (let ((tok (xa-fs-sig-pkind (nth 1 (car ps)) stbl)))
+      (xa-fs-sig-params-str (cdr ps) stbl (if (null acc) (cons tok acc) (cons tok (cons "," acc)))))))
+;; Canonical signature text `(kind,...)->ret`, with the layout digests of struct table `stbl`, whose digest names the companion symbol.
+(def xa-fs-leaf-sig-str (params ret-ty stbl) (cat "(" (cat (xa-fs-sig-params-str params stbl nil) (cat ")->" (str ret-ty)))))
+;; Compute the deterministic link-time ABI companion symbol `xa_leafsig_<sym>_<sha256_16>` using struct layout table `stbl`.
+(def xa-fs-leaf-sig-sym-stbl (sym params ret-ty stbl)
+  (cat "xa_leafsig_" (cat sym (cat "_" (sub (xa-xif-sha256-hex (xa-fs-leaf-sig-str params ret-ty stbl)) 0 16)))))
+;; Backwards-compatible wrapper for `xa-fs-leaf-sig-sym` (byte-identical when no struct pointers).
+(def xa-fs-leaf-sig-sym (sym params ret-ty) (xa-fs-leaf-sig-sym-stbl sym params ret-ty nil))
+;; Build a `snm -> struct-desc` lookup map from freestanding `structs` metadata list for signature digest lookup.
+(def xa-fs-structs-to-stbl (structs m)
+  (if (null structs)
+    m
+    (let* ((st (car structs)) (snm (nth 0 st)) (sz (nth 1 st))
+           (al (if (fx>= (xa-list-len st) 5) (nth 4 st) 1))
+           (dg (if (fx>= (xa-list-len st) 6) (nth 5 st) "")))
+      (xa-fs-structs-to-stbl (cdr structs) (xa-sb-put snm (list sz al (map) dg) m)))))
 ;; Build global definitions for public `def` leaves, plus optional zero-size hidden `xa_leafsig_<emit>_<h16>` ABI
-;; companion symbols (`.bss` offset 0 size 0 `STT_NOTYPE` `STV_HIDDEN` on ELF64 so they never shadow `emit` in
-;; debuggers/symbolizers or `.dynsym` AND link cleanly under GNU `ld.bfd` 2.35-2.41 `-fPIE -pie`/`-shared -z defs`,
-;; `gold`, and `lld`; `N_PEXT` `N_ALT_ENTRY` on Mach-O64) ONLY when `emit-sigs-p` is enabled. `fmt` is nil for x86-64 ELF,
-;; `elf-a64`, or `macho`. An AArch64 state-transfer leaf overwrites `d8..d15`, so its hash names that convention and an
-;; ordinary `extern-leaf` import of it cannot link.
-(def xa-fs-layout-to-gdefs-sig (lay leaves hidden-p emit-sigs-p fmt acc)
+;; Link-time signature companion of defined leaf `lf`, emitted as `emit`. An AArch64 state-transfer leaf overwrites `d8..d15`,
+;; so with `a64-p` its hash names that convention and an ordinary `extern-leaf` import of it cannot link.
+(def xa-fs-leaf-def-sig (emit lf a64-p stbl)
+  (xa-fs-leaf-sig-sym-stbl emit (nth 2 lf) (if (and a64-p (eq (nth 4 lf) 'fpu-xfer)) "a64-fpu-xfer" (nth 6 lf)) stbl))
+;; Build global definitions for public `def` leaves, plus optional zero-size hidden `xa_leafsig_<emit>_<h16>` ABI
+;; companion symbols when `emit-sigs-p` is enabled: `.bss` offset 0 size 0 `STT_NOTYPE` `STV_HIDDEN` on ELF64, so they never
+;; shadow `emit` in debuggers or `.dynsym` and link cleanly under GNU `ld.bfd` 2.35-2.41 `-fPIE -pie`/`-shared -z defs`, `gold`,
+;; and `lld`; `N_PEXT` `N_ALT_ENTRY` on Mach-O64. `fmt` is nil for x86-64 ELF, `elf-a64`, or `macho`, and `stbl` supplies
+;; struct layout digests for `(ptr S)` params.
+(def xa-fs-layout-to-gdefs-sig-stbl (lay leaves hidden-p emit-sigs-p fmt stbl acc)
   (if (or (null lay) (null leaves))
     (reverse acc)
     (let* ((e (car lay)) (lf (car leaves)))
       (if (nth 8 e)
-        (xa-fs-layout-to-gdefs-sig (cdr lay) (cdr leaves) hidden-p emit-sigs-p fmt acc)
+        (xa-fs-layout-to-gdefs-sig-stbl (cdr lay) (cdr leaves) hidden-p emit-sigs-p fmt stbl acc)
         (let* ((emit (nth 2 e)) (off (nth 3 e)) (sz (nth 4 e))
                (g1 (if hidden-p (list emit 'text off sz 'func 'hidden)
                      (xa-obj-mk-sym emit 'text off sz 'func)))
                (acc1 (if (not emit-sigs-p)
                        (cons g1 acc)
-                       (let* ((sig (xa-fs-leaf-sig-sym emit (nth 2 lf) (if (and fmt (eq (nth 4 lf) 'fpu-xfer)) "a64-fpu-xfer" (nth 6 lf))))
+                       (let* ((sig (xa-fs-leaf-def-sig emit lf (not (null fmt)) stbl))
                               (g2 (if (eq fmt 'macho)
                                     (list sig 'text off 0 'notype 'hidden)
                                     (list sig 'bss 0 0 'notype 'hidden))))
                          (cons g2 (cons g1 acc))))))
-          (xa-fs-layout-to-gdefs-sig (cdr lay) (cdr leaves) hidden-p emit-sigs-p fmt acc1))))))
+          (xa-fs-layout-to-gdefs-sig-stbl (cdr lay) (cdr leaves) hidden-p emit-sigs-p fmt stbl acc1))))))
+(def xa-fs-layout-to-gdefs-sig (lay leaves hidden-p emit-sigs-p fmt acc)
+  (xa-fs-layout-to-gdefs-sig-stbl lay leaves hidden-p emit-sigs-p fmt nil acc))
 ;; Collect deduplicated referenced `extern-leaf` symbol names (excluding trap symbols) from `trelocs`.
 (def- xa-fs-used-ext-leaf-syms (trelocs ext-set seen acc)
   (if (null trelocs)
@@ -2264,26 +2286,27 @@
         (xa-fs-used-ext-leaf-syms (cdr trelocs) ext-set (put seen sn t) (cons sn acc))
         (xa-fs-used-ext-leaf-syms (cdr trelocs) ext-set seen acc)))))
 ;; Collect ELF64 `R_*_NONE` (`r_type = 0`, offset `0`, addend `0`) signature-check relocs & `UND` symbols in O(U) via `cons`.
-(def- xa-fs-elf-sig-loop (syms ext-set nt nr ne es)
+(def- xa-fs-elf-sig-loop (syms ext-set stbl nt nr ne es)
   (if (null syms)
     (list (reverse nt) (reverse nr) (reverse ne) es)
     (let* ((sn (car syms)) (ex (get ext-set sn))
-           (sig (xa-fs-leaf-sig-sym sn (nth 2 ex) (nth 4 ex))))
-      (xa-fs-elf-sig-loop (cdr syms) ext-set
+           (sig (if (fx>= (xa-list-len ex) 8) (nth 7 ex) (xa-fs-leaf-sig-sym-stbl sn (nth 2 ex) (nth 4 ex) stbl))))
+      (xa-fs-elf-sig-loop (cdr syms) ext-set stbl
         (cons (xa-obj-mk-treloc 0 'elf-none 'ext sig 0 0) nt)
         (cons (list 0 0 sig 0) nr)
         (cons sig ne)
         (put es sig 'sig)))))
-;; Append ELF64 signature-check relocs & `UND` symbols in O(R + U) total time (single reverse + single append per list).
-(def xa-fs-append-elf-sigs (trelocs r4s exts ext-set)
+;; Append ELF64 signature-check relocs & `UND` symbols in O(R + U) total time (`stbl` supplies struct digests).
+(def xa-fs-append-elf-sigs-stbl (trelocs r4s exts ext-set stbl)
   (let ((used (xa-fs-used-ext-leaf-syms trelocs ext-set (map) nil)))
     (if (null used)
       (list trelocs r4s exts ext-set)
-      (let ((r (xa-fs-elf-sig-loop used ext-set nil nil nil ext-set)))
+      (let ((r (xa-fs-elf-sig-loop used ext-set stbl nil nil nil ext-set)))
         (list (xa-append-fast trelocs (nth 0 r))
               (xa-append-fast r4s (nth 1 r))
               (xa-append-fast exts (nth 2 r))
               (nth 3 r))))))
+(def xa-fs-append-elf-sigs (trelocs r4s exts ext-set) (xa-fs-append-elf-sigs-stbl trelocs r4s exts ext-set nil))
 ;; Scan one AArch64 leaf MIR stream `xs` for deduplicated referenced `extern-leaf` symbols in O(|xs|).
 (def- xa-fs-macho-fn-exts (xs ext-set seen acc)
   (if (null xs)
@@ -2293,30 +2316,31 @@
         (xa-fs-macho-fn-exts (cdr xs) ext-set (put seen sym t) (cons sym acc))
         (xa-fs-macho-fn-exts (cdr xs) ext-set seen acc)))))
 ;; Build per-atom unreachable `(brk 0) (macho-sig-b sig)...` stubs and record each `sig -> 'sig` in `es` in O(k).
-(def- xa-fs-macho-fn-sig-insts (syms ext-set es acc)
+(def- xa-fs-macho-fn-sig-insts (syms ext-set stbl es acc)
   (if (null syms)
     (cons (cons '(brk 0) (reverse acc)) es)
     (let* ((sn (car syms)) (ex (get ext-set sn))
-           (sig (xa-fs-leaf-sig-sym sn (nth 2 ex) (nth 4 ex))))
-      (xa-fs-macho-fn-sig-insts (cdr syms) ext-set (put es sig 'sig) (cons (list 'macho-sig-b sig) acc)))))
+           (sig (if (fx>= (xa-list-len ex) 8) (nth 7 ex) (xa-fs-leaf-sig-sym-stbl sn (nth 2 ex) (nth 4 ex) stbl))))
+      (xa-fs-macho-fn-sig-insts (cdr syms) ext-set stbl (put es sig 'sig) (cons (list 'macho-sig-b sig) acc)))))
 ;; Inject per-leaf AArch64 signature-check stubs inside EVERY calling leaf, for Mach-O64 and ELF64 alike. Dead stripping
 ;; therefore can't drop a check while keeping its leaf, and no linker can discard the branch as it can `R_AARCH64_NONE`.
 ;; Leaves with zero extern calls pay +0 B.
-(def- xa-fs-macho-inject-loop (prepped ext-set es acc)
+(def- xa-fs-macho-inject-loop (prepped ext-set stbl es acc)
   (if (null prepped)
     (cons (reverse acc) es)
     (let* ((p (car prepped)) (sz (car p)) (ir (cdr p))
            (used (xa-fs-macho-fn-exts ir ext-set (map) nil)))
       (if (null used)
-        (xa-fs-macho-inject-loop (cdr prepped) ext-set es (cons p acc))
-        (let* ((sr (xa-fs-macho-fn-sig-insts used ext-set es nil))
+        (xa-fs-macho-inject-loop (cdr prepped) ext-set stbl es (cons p acc))
+        (let* ((sr (xa-fs-macho-fn-sig-insts used ext-set stbl es nil))
                (stub (car sr)) (es1 (cdr sr))
                (add-sz (fx* 4 (xa-list-len stub))))
-          (xa-fs-macho-inject-loop (cdr prepped) ext-set es1 (cons (cons (fx+ sz add-sz) (xa-append-fast ir stub)) acc)))))))
-(def xa-fs-macho-inject-atom-sigs (prepped ext-set)
+          (xa-fs-macho-inject-loop (cdr prepped) ext-set stbl es1 (cons (cons (fx+ sz add-sz) (xa-append-fast ir stub)) acc)))))))
+(def xa-fs-macho-inject-atom-sigs-stbl (prepped ext-set stbl)
   (if (or (not (mapp ext-set)) (fx= (map-len ext-set) 0))
     (cons prepped ext-set)
-    (xa-fs-macho-inject-loop prepped ext-set ext-set nil)))
+    (xa-fs-macho-inject-loop prepped ext-set stbl ext-set nil)))
+(def xa-fs-macho-inject-atom-sigs (prepped ext-set) (xa-fs-macho-inject-atom-sigs-stbl prepped ext-set nil))
 ;; True when any declared `extern-leaf` passes > 6 GPR parameter words (requiring `tier2-v1` MIR v2 dump).
 (def xa-fs-exts-has-fs-stack-p (ext-leaves)
   (cond
@@ -2363,7 +2387,7 @@
   (let* ((seen0 (if has-ext-trap (put (map) trap-sym t) (map)))
          (acc0 (if has-ext-trap (list trap-sym) nil)))
     (xa-fs-collect-used-exts-loop trelocs ext-set seen0 acc0)))
-;; Verify 1-to-1 site-opcode and 4-tuple relocation binding on x86-64 traps (`PLT32`+`ud2`), extern leaves (`PLT32`), ABI sigs (`NONE`), and `.rodata` (`PC32`).
+;; Verify 1-to-1 site-opcode and 4-tuple relocation binding on x86-64 traps (`PLT32`+`ud2`), extern leaves (`PLT32`), ABI sigs (`NONE`, or a `jmp` with `PLT32`), and `.rodata` (`PC32`).
 (def xa-fs-x64-verify-relocs-ext (r4s code trap-sym ext-set)
   (if (null r4s)
     t
@@ -2377,7 +2401,8 @@
               (fx= (char-code-at code (fx+ off 2)) 0) (fx= (char-code-at code (fx+ off 3)) 0)
               (fx= (char-code-at code (fx+ off 4)) 15) (fx= (char-code-at code (fx+ off 5)) 11))
          (xa-fs-x64-verify-relocs-ext (cdr r4s) code trap-sym ext-set))
-        ((and (fx= rt 4) (or (and (mapp ext-set) (pairp (get ext-set sym))) (xa-fs-tsan-sym-p sym)) (fx= add -4) (fx>= off 1) (fx<= (fx+ off 4) (len code))
+        ((and (fx= rt 4) (or (and (mapp ext-set) (pairp (get ext-set sym))) (xa-fs-tsan-sym-p sym)
+                             (and (mapp ext-set) (eq (get ext-set sym) 'sig) (fx>= off 1) (fx<= off (len code)) (fx= (char-code-at code (fx- off 1)) 233))) (fx= add -4) (fx>= off 1) (fx<= (fx+ off 4) (len code))
               (let ((opb (char-code-at code (fx- off 1)))) (or (fx= opb 232) (fx= opb 233)))
               (fx= (char-code-at code off) 0) (fx= (char-code-at code (fx+ off 1)) 0)
               (fx= (char-code-at code (fx+ off 2)) 0) (fx= (char-code-at code (fx+ off 3)) 0))

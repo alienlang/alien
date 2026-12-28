@@ -6,6 +6,20 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Added Typed Alien-S Wave S3-8a across the compiler, ELF64 and Mach-O64 emitters, independent MIR and
+  staged-ELF64 verifier (`tools/ir_verify/xa_irv_fs_array.aln`), Lean 4 extractor, and CLI: fixed-length
+  struct array fields `(array T N)`, `:align` overrides, compile-time layout queries (`sizeof`, `alignof`,
+  `offsetof`, `countof`, `elem-sizeof`), bounds-checked `field-at`/`field-at-put!`, `field-slice`, typed
+  `(ptr S [mut])` parameters and fields with SHA-256 `xa_leafsig_*`/`xa_dsig_*` companions, read-only
+  relocated pointer tables `(const-ptr-table ...)`, externally defined objects `(extern-object ...)` /
+  `(link-addr ...)` / `(link-range ...)` gated by `--allow-extern-object`, and `:borrowed` slice enforcement
+  with byte-identical output for existing programs. The verifier follows one written abstract domain
+  (`docs/designs/compiler/alien-s-struct-array-verifier-domain.md`) through calls, spills, loops, and 64-bit wraparound,
+  and is fuzzed with `alien-ir-verify --fs-array-fuzz`. It lets no struct pointer, slice, or object address reach a system
+  register, an I/O port, the kernel, or firmware, and treats what a system register returns as a possible address.
+  A bare `--allow-extern-leaf sym` no longer inherits `:borrowed` from the source, and `sym:bM` grants it without argument
+  counts. A leaf may use the module's statics before and after it calls an `extern-leaf`. Windows x64 objects accept the new struct layouts and constant queries. Every other new form is rejected there by
+  the compiler and the verifier. The verifiers no longer accept an AArch64 `adr-lbl` that writes the stack pointer.
 - AlienDB Mobile's native conformance tests now attach the mock engine's pthreads through hosted Alien
   callbacks. The integration tests link directly to the engine entry points, removing 74 lines of C test shims.
 

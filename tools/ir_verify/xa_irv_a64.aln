@@ -296,8 +296,8 @@
               (not (null (xav-i3 ins))))
        "" (cat fn-name "@" (str idx) ": invalid tbz/tbnz operand")))
     (adr-lbl
-     (if (and (fx= n 3) (xav-a64-reg31-p (xav-i1 ins)) (not (null (xav-i2 ins))))
-       "" (cat fn-name "@" (str idx) ": invalid adr-lbl operand")))
+     (if (and (fx= n 3) (xav-a64-gpr30-p (xav-i1 ins)) (not (null (xav-i2 ins))))
+       "" (cat fn-name "@" (str idx) ": invalid adr-lbl operand (rd=31 writes sp)")))
     (adr-lbl-add
      (if (and (fx= n 4) (xav-a64-gpr30-p (xav-i1 ins)) (not (null (xav-i2 ins)))
               (xav-a64-fx-p (xav-i3 ins)) (fx>= (xav-i3 ins) 0) (fx<= (xav-i3 ins) 7))

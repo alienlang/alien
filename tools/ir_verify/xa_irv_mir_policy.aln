@@ -219,7 +219,7 @@
 
 ;; Advance per-GPR exclusive unsigned upper bounds `(ubnds, um)` across one MIR instruction.
 ;; Opcodes verified against `src/ir/xa_ir_asm.aln`: 1=mov-rr, 4=mov-ri, 10=cmp-ri, 13=test-ri (flag-only),
-;; 24=sub-rr, 27=xor-rr, 31=and-ri, 35=shr-ri (logical), 36=sar-ri (signed, clears), 141=movzx-rb,
+;; 24=sub-rr, 27=xor-rr, 31=and-ri, 34=shl-ri, 35=shr-ri (logical), 36=sar-ri (signed, clears), 141=movzx-rb,
 ;; 163=xor-rr32. All other GPR writes clear via fail-closed `xav-gpr-write-superset`.
 (def xav-ubnd-step-inst ((ins list) (ubnds xai-int-int-map) (um i64) (gt0 i64)) -> (values xai-int-int-map i64)
   (let ((op (car ins)))
@@ -244,6 +244,12 @@
          (cond ((and okb (fixnump k) (fx>= k 0) (fx<= k (fx- 2147483647 s))) (values (put ubnds d (fxor 2147483648 (fx+ s k))) (fxor um (xav-bitm d))))
                ((and okb (equal k -1) (fx> s 1) (not (fx= (fxand gt0 (xav-bitm b)) 0))) (values (put ubnds d (fxor (fxand (get ubnds b) 2147483648) (fx- s 1))) (fxor um (xav-bitm d))))
                (t (xav-ubnd-del-reg ubnds um d)))))
+      ;; `shl`: `d < s` gives `d << k <= (s - 1) << k`, as `xav-a64-ubnd-alu-val` has it for `ubfm`.
+      (34
+       (let* ((d (xav-i1 ins)) (k (xav-i2 ins)) (s (if (fx= (fxand um (xav-bitm d)) 0) 0 (fxand (get ubnds d) 2147483647))))
+         (if (and (fx> s 0) (fixnump k) (fx>= k 1) (fx<= k 30) (fx<= (fx- s 1) (fxshr 2147483646 k)))
+           (values (put ubnds d (fxor 2147483648 (fx+ (fxshl (fx- s 1) k) 1))) um)
+           (xav-ubnd-del-reg ubnds um d))))
       (31
        (let ((d (xav-i1 ins)) (m (xav-i2 ins)))
          (if (and (fixnump m) (fx>= m 0) (fx<= m 2147483646))

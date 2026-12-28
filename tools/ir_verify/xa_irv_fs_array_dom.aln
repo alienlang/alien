@@ -1,0 +1,660 @@
+;;; tools/ir_verify/xa_irv_fs_array_dom.aln -- Abstract domain of the S3-8a MIR verifier: linear forms over symbols,
+;;; provable bounds, conditions, and joins. The rules are written down in
+;;; docs/designs/compiler/alien-s-struct-array-verifier-domain.md; the transfer functions are in
+;;; tools/ir_verify/xa_irv_fs_array_step.aln.
+;;;
+;;; Form:   `(k (sym . coef) ...)` with terms sorted by symbol and nonzero coefficients, or nil when unknown.
+;;; Value:  `#(0 form taint why)` a number (taint 0 clean, 1 external result, 2 maybe a tracked pointer), or
+;;;         `#(1 object form)` a pointer. Object: `#(kind id name size len-sym mut)` with kind 1 struct, 2 slice,
+;;;         3 label, 4 stack frame.
+;;; State:  `#(regs slots cc bounds relations links object-facts flags)`.
+;;; Flags:  1 an FP/SIMD register or an untracked frame byte may be externally tainted, 2 a frame address reached
+;;;         untracked memory, 4 unreachable. The rest tell a caller what an analyzed callee did: 8 read stack bytes it
+;;;         never wrote, 16 read or 128 wrote the caller's frame, 32 read an FP/SIMD register, 64 accessed memory through
+;;;         an untracked address, 512 may return its entry value of register 0, 1024 called a function whose
+;;;         analysis failed. 2048, 4096, and 8192: unknown stack bytes, untracked memory, or an FP/SIMD register may hold
+;;;         a stack address as a plain number. Such a number has taint 0 and the reason `frame-ret`.
+;;; Pure, xad- namespace.
+
+;;; ---- Forms ----
+
+(def xad-min () -> any -9223372036854775808)
+(def xad-max () -> any 9223372036854775807)
+(def- xad-2p64 () -> any 18446744073709551616)
+;; Stands for "no bound": beyond every sum of products a form may hold.
+(def- xad-inf () -> any 1606938044258990275541962092341162602522202993782792835301376)
+
+(def xad-fk (k) -> any (cons k nil))
+(def xad-fs (s) -> any (cons 0 (list (cons s 1))))
+(def xad-rev-onto (a b) -> any (if (null a) b (xad-rev-onto (cdr a) (cons (car a) b))))
+;; Coefficient of `s` in sorted terms `ts`, or 0.
+(def- xad-coef (ts s) -> any
+  (cond ((null ts) 0) ((= (car (car ts)) s) (cdr (car ts))) ((> (car (car ts)) s) 0) (t (xad-coef (cdr ts) s))))
+;; Terms `x + m * y` for nonzero `m`.
+(def- xad-merge (x y m acc) -> any
+  (cond
+    ((null y) (xad-rev-onto acc x))
+    ((or (null x) (< (car (car y)) (car (car x))))
+     (xad-merge x (cdr y) m (cons (cons (car (car y)) (* m (cdr (car y)))) acc)))
+    ((< (car (car x)) (car (car y))) (xad-merge (cdr x) y m (cons (car x) acc)))
+    (t (let ((c (+ (cdr (car x)) (* m (cdr (car y))))))
+         (xad-merge (cdr x) (cdr y) m (if (= c 0) acc (cons (cons (car (car x)) c) acc)))))))
+;; `a + m * b`, or nil when either is unknown.
+(def xad-f+ (a b m) -> any
+  (cond ((or (null a) (null b)) nil) ((= m 0) a) (t (cons (+ (car a) (* m (car b))) (xad-merge (cdr a) (cdr b) m nil)))))
+(def- xad-scale (f m) -> any (xad-f+ (xad-fk 0) f m))
+(def- xad-big-p (ts) -> bool
+  (cond ((null ts) nil) ((or (> (cdr (car ts)) 1099511627776) (< (cdr (car ts)) -1099511627776)) t) (t (xad-big-p (cdr ts)))))
+;; Machine result `f`: a constant is reduced to its signed 64-bit value, and an oversized form becomes unknown.
+(def xad-wrap (f) -> any
+  (cond
+    ((null f) nil)
+    ((null (cdr f)) (let ((r (mod (car f) (xad-2p64)))) (xad-fk (if (> r (xad-max)) (- r (xad-2p64)) r))))
+    ((or (> (car f) (xad-2p64)) (< (car f) (- 0 (xad-2p64))) (xad-big-p (cdr f))) nil)
+    (t f)))
+(def xad-fconst (f) -> any (if (and (pairp f) (null (cdr f))) (car f) nil))
+(def- xad-abs (x) -> any (if (< x 0) (- 0 x) x))
+;; Ceiling of `a / b` for `b > 0`.
+(def- xad-cdiv (a b) -> any (- 0 (/ (- 0 a) b)))
+
+;;; ---- Values ----
+
+(def xad-num (f (tn i64) (why str)) -> vec (vec 0 f tn why))
+(def xad-clean (f) -> vec (vec 0 f 0 ""))
+(def xad-k (k) -> vec (xad-clean (xad-wrap (xad-fk k))))
+(def xad-hard ((why str)) -> vec (vec 0 nil 2 why))
+;; A plain number that may be a stack address, because code outside the module returned or stored one, and its reason.
+(def xad-fret-p (v) -> bool (and (vecp v) (fx= (at v 0) 0) (fx= (at v 2) 0) (equal (at v 3) "frame-ret")))
+(def xad-why0 (v) -> str (if (xad-fret-p v) "frame-ret" ""))
+(def xad-ptr ((o vec) f) -> vec (vec 1 o f))
+(def xad-ptr-p (v) -> bool (and (vecp v) (fx= (at v 0) 1)))
+(def xad-form (v) -> any (cond ((not (vecp v)) nil) ((fx= (at v 0) 0) (at v 1)) (t (at v 2))))
+(def xad-okind (v) -> i64 (if (xad-ptr-p v) (at (at v 1) 0) 0))
+(def xad-frame-p (v) -> bool (fx= (xad-okind v) 4))
+;; Taint of any value: a pointer (or an unset register) counts as hard, a frame address as 0.
+(def xad-taint (v) -> i64 (cond ((not (vecp v)) 2) ((fx= (at v 0) 0) (at v 2)) ((xad-frame-p v) 0) (t 2)))
+(def xad-why (v) -> str (cond ((not (vecp v)) "unset") ((fx= (at v 0) 0) (if (equal (at v 3) "") "number" (at v 3))) (t "pointer")))
+;; Reasons that later rules rely on to clear or rebind a taint, so each names everything that contributed: an entry
+;; register, what register 0 held on entry, the low bits of a pointer, or system registers. Any other tainted input
+;; replaces them.
+(def xad-sole-why-p ((w str)) -> bool (or (equal w "entry-register") (equal w "entry-r0") (equal w "pointer-low-bits") (equal w "system-register")))
+;; Why a value combined from two others is tainted (`ta`, `tb` with reasons `wa`, `wb`).
+(def xad-why2 ((ta i64) (wa str) (tb i64) (wb str)) -> str
+  (cond
+    ((fx<= tb 0) (cond ((fx> ta 0) wa) ((or (equal wa "frame-ret") (equal wb "frame-ret")) "frame-ret") (t "")))
+    ((or (fx<= ta 0) (equal wa wb)) wb)
+    ((xad-sole-why-p wa) (if (xad-sole-why-p wb) "merge" wb))
+    ((or (xad-sole-why-p wb) (fx>= ta tb)) wa)
+    (t wb)))
+(def- xad-with-form (v f) -> vec (if (xad-ptr-p v) (vec 1 (at v 1) f) (vec 0 f (at v 2) (at v 3))))
+(def xad-imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;;; ---- State ----
+
+(def xad-mk ((st vec) (i i64) v) -> vec
+  (vec (if (fx= i 0) v (at st 0)) (if (fx= i 1) v (at st 1)) (if (fx= i 2) v (at st 2)) (if (fx= i 3) v (at st 3))
+       (if (fx= i 4) v (at st 4)) (if (fx= i 5) v (at st 5)) (if (fx= i 6) v (at st 6)) (if (fx= i 7) v (at st 7))))
+(def xad-get ((st vec) r) -> any (get-or (at st 0) r (vec 0 nil 2 "unset")))
+(def xad-set ((st vec) r v) -> vec (xad-mk st 0 (put (at st 0) r v)))
+(def xad-slots ((st vec) m) -> vec (xad-mk st 1 m))
+(def xad-cc ((st vec) c) -> vec (if (and (null c) (null (at st 2))) st (xad-mk st 2 c)))
+(def xad-flag-p ((st vec) (b i64)) -> bool (not (fx= (fxand (at st 7) b) 0)))
+(def xad-flag ((st vec) (b i64)) -> vec (if (fx= (fxand (at st 7) b) b) st (xad-mk st 7 (fxor (at st 7) b))))
+(def xad-dead-p ((st vec)) -> bool (xad-flag-p st 4))
+(def xad-fact ((st vec) (k str)) -> vec (if (has (at st 6) k) st (xad-mk st 6 (put (at st 6) k t))))
+(def xad-fact-p ((st vec) (k str)) -> bool (has (at st 6) k))
+
+;;; ---- Bounds and Proofs ----
+
+(def- xad-ilb ((bn map) ts acc) -> any
+  (if (null ts)
+    acc
+    (let* ((c (cdr (car ts)))
+           (b (get-or bn (car (car ts)) nil)))
+      (xad-ilb bn
+        (cdr ts)
+        (+ acc
+          (* c
+            (cond
+              ((> c 0) (if (null b) (xad-min) (car b)))
+              ((null b) (xad-max))
+              (t (cdr b)))))))))
+;; Best lower bound found for `f`: symbol bounds, then up to `d` relations (each `>= 0`) subtracted to cancel a shared
+;; symbol. Stops early at `need`, and does not search on from a form of more than four terms.
+(def xad-lb ((st vec) f need (d i64)) -> any
+  (if (null f) (- 0 (xad-inf))
+    (let ((b (xad-ilb (at st 3) (cdr f) (car f))))
+      (if (or (>= b need) (fx<= d 0) (null (cdr f))) b (xad-lb-rels st f need d (at st 4) b)))))
+(def- xad-lb-rels ((st vec) f need (d i64) gs best) -> any
+  (if (or (null gs) (>= best need)) best
+    (xad-lb-rels st f need d (cdr gs) (xad-lb-g st f need d (car gs) (cdr f) best))))
+(def- xad-lb-g ((st vec) f need (d i64) g ts best) -> any
+  (if (or (null ts) (>= best need)) best
+    (let* ((cf (cdr (car ts))) (cg (xad-coef (cdr g) (car (car ts)))))
+      (xad-lb-g st f need d g (cdr ts)
+        (if (or (= cg 0) (not (eq (> cg 0) (> cf 0)))) best
+          (let* ((ag (xad-abs cg)) (h (xad-f+ (xad-scale f ag) g (- 0 (xad-abs cf)))) (b2 (xad-lb st h (* need ag) (if (fx> (xav-list-len (cdr h)) 4) 0 (fx- d 1))))
+                 (b (if (= ag 1) b2 (xad-cdiv b2 ag))))
+            (if (> b best) b best)))))))
+(def xad-ub ((st vec) f need (d i64)) -> any (if (null f) (xad-inf) (- 0 (xad-lb st (xad-scale f -1) (- 0 need) d))))
+;; Best lower and upper bounds of `f`, rounded to its residue modulo the common factor of its coefficients.
+(def xad-lo ((st vec) f) -> any
+  (let ((b (xad-lb st f (xad-inf) 3)) (g (if (null f) 1 (xad-terms-gcd (cdr f) 0)))) (if (<= g 1) b (+ (car f) (* g (xad-cdiv (- b (car f)) g))))))
+(def xad-hi ((st vec) f) -> any (if (null f) (xad-inf) (- 0 (xad-lo st (xad-scale f -1)))))
+(def xad-prove ((st vec) f) -> bool (>= (xad-lb st f 0 3) 0))
+;; True when relations alone prove `f >= 0`, leaving a constant: the proof compares lengths and never relies on the
+;; constant range of a symbol.
+(def xad-pure-p ((st vec) f (d i64)) -> bool
+  (cond ((null f) nil) ((null (cdr f)) (>= (car f) 0)) ((fx<= d 0) nil) (t (xad-pure-rels st f d (at st 4)))))
+(def- xad-pure-rels ((st vec) f (d i64) gs) -> bool
+  (cond ((null gs) nil) ((xad-pure-g st f d (car gs) (cdr f)) t) (t (xad-pure-rels st f d (cdr gs)))))
+(def- xad-pure-g ((st vec) f (d i64) g ts) -> bool
+  (if (null ts) nil
+    (let* ((cf (cdr (car ts))) (cg (xad-coef (cdr g) (car (car ts)))))
+      (cond
+        ((or (= cg 0) (not (eq (> cg 0) (> cf 0)))) (xad-pure-g st f d g (cdr ts)))
+        ((xad-pure-p st (xad-f+ (xad-scale f (xad-abs cg)) g (- 0 (xad-abs cf))) (fx- d 1)) t)
+        (t (xad-pure-g st f d g (cdr ts)))))))
+;; True when `f` is its own signed 64-bit value.
+(def xad-exact-p ((st vec) f) -> bool
+  (and (pairp f) (>= (xad-lb st f (xad-min) 2) (xad-min)) (<= (xad-ub st f (xad-max) 2) (xad-max))))
+
+;;; ---- Adding Facts ----
+
+(def- xad-gcd (a b) -> any (if (= b 0) a (xad-gcd b (mod a b))))
+(def- xad-terms-gcd (ts g) -> any (if (or (null ts) (= g 1)) g (xad-terms-gcd (cdr ts) (xad-gcd (xad-abs (cdr (car ts))) g))))
+(def- xad-terms-div (ts g acc) -> any
+  (if (null ts) (reverse acc) (xad-terms-div (cdr ts) g (cons (cons (car (car ts)) (/ (cdr (car ts)) g)) acc))))
+(def- xad-kill ((st vec)) -> vec (xad-flag st 4))
+
+;; Assume `f >= 0`.
+(def xad-assume ((st vec) f) -> vec
+  (cond
+    ((or (null f) (xad-dead-p st)) st)
+    ((null (cdr f)) (if (< (car f) 0) (xad-kill st) st))
+    (t (let* ((g (xad-terms-gcd (cdr f) 0)) (k (/ (car f) g)) (ts (if (= g 1) (cdr f) (xad-terms-div (cdr f) g nil))) (s (car (car ts))))
+         (cond
+           ((pairp (cdr ts))
+            (let* ((f1 (cons k ts)) (s1 (xad-spread st f1 ts (- 0 (xad-ilb (at st 3) (cdr (xad-scale f1 -1)) (- 0 k))))))
+              (if (xad-dead-p s1) s1 (xad-rel-links (xad-mk s1 4 (xad-add-rel (at s1 4) f1)) ts))))
+           ((> (cdr (car ts)) 0) (xad-bound st s (- 0 k) (xad-max)))
+           (t (xad-bound st s (xad-min) k)))))))
+;; A new relation over `ts` may leave only one multiple of 2^64 for a wrap link of one of its symbols.
+(def- xad-rel-links ((st vec) ts) -> vec
+  (if (or (null ts) (xad-dead-p st)) st
+    (let* ((s (car (car ts))) (lk (get-or (at st 5) s nil)))
+      (xad-rel-links (if (and (vecp lk) (eq (at lk 0) 'wrap)) (xad-use-link st s lk 0 1) st) (cdr ts)))))
+(def xad-assume-eq ((st vec) f) -> vec (xad-assume (xad-assume st f) (xad-scale f -1)))
+;; Bound each symbol of relation `f` (upper bound `ub`) by the range of the others.
+(def- xad-spread ((st vec) f ts ub) -> vec
+  (if (or (null ts) (xad-dead-p st))
+    st
+    (let* ((s (car (car ts)))
+           (c (cdr (car ts)))
+           (b (get-or (at st 3) s nil))
+           (own
+             (* c
+               (cond
+                 ((> c 0) (if (null b) (xad-max) (cdr b)))
+                 ((null b) (xad-min))
+                 (t (car b)))))
+           (u (- ub own)))
+      (xad-spread (if (> c 0) (xad-bound st s (xad-cdiv (- 0 u) c) (xad-max)) (xad-bound st s (xad-min) (/ u (- 0 c)))) f (cdr ts) ub))))
+(def- xad-take (xs (n i64) acc) -> any (if (or (null xs) (fx<= n 0)) (reverse acc) (xad-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+(def- xad-find-rel (gs ts) -> any (cond ((null gs) nil) ((equal (cdr (car gs)) ts) (car gs)) (t (xad-find-rel (cdr gs) ts))))
+(def- xad-del-rel (gs ts acc) -> any
+  (cond ((null gs) (reverse acc)) ((equal (cdr (car gs)) ts) (xad-rev-onto acc (cdr gs))) (t (xad-del-rel (cdr gs) ts (cons (car gs) acc)))))
+;; Insert relation `f`, keeping the tighter of two relations over the same terms and at most 48 relations.
+(def- xad-add-rel (gs f) -> any
+  (let ((o (xad-find-rel gs (cdr f))))
+    (cond ((null o) (cons f (xad-take gs 47 nil))) ((<= (car o) (car f)) gs) (t (cons f (xad-del-rel gs (cdr f) nil))))))
+
+;; Assume `lo <= s <= hi`, then use any link whose condition this decides.
+(def xad-bound ((st vec) s lo hi) -> vec
+  (let* ((b (get-or (at st 3) s nil)) (l0 (if (null b) (xad-min) (car b))) (h0 (if (null b) (xad-max) (cdr b)))
+         (l (if (> lo l0) lo l0)) (h (if (< hi h0) hi h0)))
+    (cond
+      ((or (xad-dead-p st) (and (= l l0) (= h h0))) st)
+      ((> l h) (xad-kill st))
+      (t (let* ((s0 (if (and (= l 0) (= h 0)) (xad-zero st s) st)) (s1 (xad-mk s0 3 (put (at s0 3) s (cons l h)))) (lk (get-or (at st 5) s nil)))
+           (if (null lk) s1 (xad-use-link s1 s lk l h)))))))
+;; Low bits of a pointer (an alignment test) are no address, so once proven 0 they are the constant 0. Any other tainted
+;; value stays tainted: it could be the pointer itself, proven null.
+(def- xad-zero ((st vec) s) -> vec
+  (let* ((f (xad-fs s)) (z (lambda ((a map) k v) -> map (if (and (not (xad-ptr-p v)) (equal (at v 3) "pointer-low-bits") (equal (xad-form v) f)) (put a k (xad-k 0)) a))))
+    (xad-mk (xad-mk st 0 (map-fold z (at st 0) (at st 0))) 1 (map-fold z (at st 1) (at st 1)))))
+;; Links: `#(wrap form)` s equals form modulo 2^64; `#(bool cc c)` s is 1 exactly when `c` holds for `cc`;
+;; `#(shr form k)` s is the unsigned value of form shifted right by k; `#(and form c)` (in units of the lowest bit of a
+;; positive `c`), `#(sar form k)`, `#(zext form bits)`,
+;; and `#(sext form bits)` only let the same operation on the same form find `s` again. A link stays after use: a later join may lose what it
+;; proved, and the next test of s proves it again.
+(def- xad-use-link ((st vec) s (lk vec) l h) -> vec
+  (case (at lk 0)
+    (wrap (let* ((d (xad-f+ (at lk 1) (xad-fs s) -1)) (ql (xad-cdiv (xad-lb st d (xad-inf) 2) (xad-2p64))) (qh (/ (xad-ub st d (- 0 (xad-inf)) 2) (xad-2p64))))
+            (cond ((> ql qh) (xad-kill st))
+                  ((= ql qh) (let ((g (xad-f+ d (xad-fk (* ql (xad-2p64))) -1))) (if (and (xad-prove st g) (xad-prove st (xad-scale g -1))) st (xad-link (xad-assume-eq (xad-mk st 5 (del (at st 5) s)) g) s lk))))
+                  (t st))))
+    (bool (cond ((= h 0) (xad-cond st (at lk 1) (xad-inv (at lk 2)) 8)) ((= l 1) (xad-cond st (at lk 1) (at lk 2) 8)) (t st)))
+    (shr (let ((top (* (+ h 1) (xav-sd-pow2-pub (at lk 2)))))
+           (if (<= top (+ (xad-max) 1)) (xad-range st (at lk 1) 0 (- top 1)) st)))
+    (else st)))
+(def xad-link ((st vec) s (rec vec)) -> vec (xad-mk st 5 (put (at st 5) s rec)))
+;; Lowest symbol with link `rec`, or nil.
+(def xad-linked ((st vec) (rec vec)) -> any
+  (if (null (at rec 1)) nil (map-fold (lambda (a s lk) -> any (if (and (or (null a) (< s a)) (equal lk rec)) s a)) nil (at st 5))))
+
+;; Assume the signed 64-bit value of `f` lies in `[lo, hi]`. Learns nothing when several multiples of 2^64 fit.
+(def xad-range ((st vec) f lo hi) -> vec
+  (if (null f) st
+    (let* ((ql (xad-cdiv (- (xad-lb st f (xad-inf) 2) hi) (xad-2p64))) (qh (/ (- (xad-ub st f (- 0 (xad-inf)) 2) lo) (xad-2p64)))
+           (g (xad-f+ f (xad-fk (* ql (xad-2p64))) -1)))
+      (cond ((> ql qh) (xad-kill st))
+            ((= ql qh) (xad-assume (xad-assume st (xad-f+ g (xad-fk lo) -1)) (xad-f+ (xad-fk hi) g -1)))
+            (t st)))))
+
+;;; ---- Symbols ----
+
+;; Symbol for a value defined at instruction `i` in register `k` (`64 + k`: a value read by a comparison).
+(def xad-id ((i i64) (k i64)) -> i64 (fx+ 4096 (fx+ (fx* i 256) k)))
+(def- xad-phi0 ((j i64)) -> i64 (fx+ 1099511627776 (fx* j 16777216)))
+(def- xad-phi-p ((j i64) s) -> bool (and (>= s (xad-phi0 j)) (< s (fx+ (xad-phi0 j) 16777216))))
+(def- xad-f-has-p (f s) -> bool (and (pairp f) (not (= (xad-coef (cdr f) s) 0))))
+;; True when condition record `c` mentions symbol `s`.
+(def- xad-cc-has-p (c s (d i64)) -> bool
+  (cond
+    ((not (vecp c)) nil)
+    ((fx<= d 0) t)
+    (t (case (at c 0)
+         (ccmp (or (xad-cc-has-p (at c 1) s (fx- d 1)) (xad-cc-has-p (at c 4) s (fx- d 1))))
+         (ptr (or (xad-f-has-p (xad-form (at c 1)) s) (xad-f-has-p (xad-form (at c 2)) s) (xad-f-has-p (at c 3) s)))
+         (cmp (or (xad-f-has-p (at c 1) s) (xad-f-has-p (at c 2) s) (xad-f-has-p (at c 3) s)))
+         (else (or (xad-f-has-p (at c 1) s) (xad-f-has-p (at c 2) s)))))))
+(def- xad-link-has-p ((lk vec) s) -> bool (if (eq (at lk 0) 'bool) (xad-cc-has-p (at lk 1) s 8) (xad-f-has-p (at lk 1) s)))
+(def- xad-val-has-p (v s) -> bool (or (xad-f-has-p (xad-form v) s) (and (xad-ptr-p v) (equal (at (at v 1) 4) s))))
+(def- xad-map-has-p ((m map) s) -> bool (map-fold (lambda ((a bool) _k v) -> bool (or a (xad-val-has-p v s))) nil m))
+(def- xad-rels-have-p (gs s) -> bool (cond ((null gs) nil) ((xad-f-has-p (car gs) s) t) (t (xad-rels-have-p (cdr gs) s))))
+(def- xad-live-p ((st vec) s) -> bool
+  (or (has (at st 3) s) (has (at st 5) s) (xad-map-has-p (at st 0) s) (xad-map-has-p (at st 1) s) (xad-rels-have-p (at st 4) s)
+      (xad-cc-has-p (at st 2) s 8) (map-fold (lambda ((a bool) _k v) -> bool (or a (xad-link-has-p v s))) nil (at st 5))))
+;; Relations without symbol `s`: those that never used it, and the sum of each pair that bounds it from below and above, so
+;; `x <= s` and `s <= y` still give `x <= y`. Sums have at most three terms and never outnumber the relations they replace.
+(def- xad-elim (gs s) -> any
+  (let* ((side (lambda ((sg i64)) -> list (xad-side gs s sg nil))) (lo (funcall side 1)) (up (funcall side -1)))
+    (xad-add-rels (xad-take (xad-sums lo up s nil) (fx+ (xav-list-len lo) (xav-list-len up)) nil) (reverse (funcall side 0)))))
+;; Relations whose coefficient of `s` has sign `sg`, in reverse order.
+(def- xad-side (gs s (sg i64) acc) -> list
+  (if (null gs) acc
+    (let ((c (xad-coef (cdr (car gs)) s))) (xad-side (cdr gs) s sg (if (fx= sg (cond ((= c 0) 0) ((> c 0) 1) (t -1))) (cons (car gs) acc) acc)))))
+(def- xad-sums (ps ns s acc) -> list (if (null ps) acc (xad-sums (cdr ps) ns s (xad-sums1 (car ps) ns s acc))))
+(def- xad-sums1 (p ns s acc) -> list
+  (if (null ns) acc
+    (let ((g (xad-f+ (xad-scale p (xad-abs (xad-coef (cdr (car ns)) s))) (car ns) (xad-coef (cdr p) s))))
+      (xad-sums1 p (cdr ns) s (if (or (null (cdr g)) (null (cdr (cdr g))) (fx> (xav-list-len (cdr g)) 3) (xad-big-p (cdr g))) acc (cons g acc))))))
+(def- xad-add-rels (xs gs) -> any (if (null xs) gs (xad-add-rels (cdr xs) (xad-add-rel gs (car xs)))))
+(def- xad-forget-map ((m map) s) -> map
+  (map-fold (lambda ((a map) k v) -> map
+              (cond ((and (xad-ptr-p v) (equal (at (at v 1) 4) s)) (put a k (xad-hard "stale-len")))
+                    ((xad-f-has-p (xad-form v) s) (put a k (xad-with-form v nil))) (t a)))
+    m m))
+;; Remove symbol `s` from the state before it is defined again: a value that used it becomes unknown.
+(def- xad-forget ((st vec) s) -> vec
+  (vec (xad-forget-map (at st 0) s) (xad-forget-map (at st 1) s) (if (xad-cc-has-p (at st 2) s 8) nil (at st 2)) (del (at st 3) s)
+       (xad-elim (at st 4) s)
+       (map-fold (lambda ((a map) k v) -> map (if (xad-link-has-p v s) (del a k) a)) (del (at st 5) s) (at st 5)) (at st 6) (at st 7)))
+;; An unused symbol for site `id` and the state to define it in: `id`, its alternate, or `id` after forgetting it.
+(def xad-new ((st vec) (id i64)) -> (pair vec i64)
+  (cond ((not (xad-live-p st id)) (cons st id)) ((not (xad-live-p st (fx+ id 128))) (cons st (fx+ id 128))) (t (cons (xad-forget st id) id))))
+;; Make sure site `id` has an unused symbol, so a later `xad-new` for it forgets nothing.
+(def xad-ready ((st vec) (id i64)) -> vec (if (and (xad-live-p st id) (xad-live-p st (fx+ id 128))) (xad-forget st id) st))
+;; Set register `r` to a new number in `[lo, hi]` with taint `tn`.
+(def xad-fresh ((st vec) (i i64) (r i64) lo hi (tn i64) (why str)) -> vec
+  (let* ((n (xad-new st (xad-id i r))) (s1 (xad-set (car n) r (xad-num (xad-fs (cdr n)) tn why))))
+    (if (and (= lo (xad-min)) (= hi (xad-max))) s1 (xad-bound s1 (cdr n) lo hi))))
+
+;; Rewrite `f` as symbol form `g` (equal modulo 2^64) wherever a value is `a * f + rest`: `f`'s first symbol has
+;; coefficient 1 or -1, so `a` is known, and the rewrite is used only when it removes every symbol of `f`.
+(def- xad-rename ((m map) f g) -> map
+  (let* ((s (car (car (cdr f)))) (c (cdr (car (cdr f)))) (one (null (cdr (cdr f)))))
+    (map-fold (lambda ((a map) k v) -> map
+                (let* ((h (xad-form v)) (q (if (null h) 0 (* c (xad-coef (cdr h) s)))) (r (if (or (= q 0) (not (= (xad-abs c) 1))) nil (xad-f+ h f (- 0 q)))))
+                  (cond ((equal h f) (put a k (xad-with-form v g)))
+                        ((or (null r) (xad-shares-p (cdr r) (cdr f)) (and one (not (= (car r) 0)))) a)
+                        (t (put a k (xad-with-form v (xad-f+ r g q)))))))
+      m m)))
+(def xad-shares-p (xs ys) -> bool (cond ((null xs) nil) ((not (= (xad-coef ys (car (car xs))) 0)) t) (t (xad-shares-p (cdr xs) ys))))
+;; Give the number in register `r` a form equal to its signed value, for a comparison at instruction `i`.
+(def xad-signed ((st vec) (r i64) (i i64)) -> (pair vec any)
+  (let* ((v (xad-get st r)) (f (xad-form v)))
+    (if (xad-exact-p st f) (cons st f)
+      (let* ((n (xad-new st (xad-id i (fx+ 64 r)))) (g (xad-fs (cdr n))) (s0 (car n)) (f1 (xad-form (xad-get s0 r))))
+        (if (null f1) (cons (xad-set s0 r (xad-with-form (xad-get s0 r) g)) g)
+          (cons (xad-link (xad-mk (xad-mk s0 0 (xad-rename (at s0 0) f1 g)) 1 (xad-rename (at s0 1) f1 g)) (cdr n) (vec 'wrap f1)) g))))))
+
+;;; ---- Conditions ----
+;;; `#(cmp fa fb fr)` signed values compared, with the signed value `fr` of their difference when a register holds it; `#(ptr va vb fr)` the same for two addresses; `#(res f nil)` flags of a 64-bit result;
+;;; `#(shr0 f k)` equal means the unsigned value of f is below 2^k; `#(ccmp cc0 c0 nzcv cc1)`;
+;;; `#(none nil nil)` flags that prove nothing.
+
+;; Canonical condition symbol for an x86-64 or AArch64 condition name, or nil.
+(def xad-canon ((c any)) -> any
+  (let ((s (str c)))
+    (cond ((or (equal s "e") (equal s "eq")) 'e) ((equal s "ne") 'ne)
+          ((or (equal s "l") (equal s "lt")) 'l) ((equal s "le") 'le) ((or (equal s "g") (equal s "gt")) 'g) ((equal s "ge") 'ge)
+          ((or (equal s "b") (equal s "lo") (equal s "cc")) 'b) ((or (equal s "be") (equal s "ls")) 'be)
+          ((or (equal s "a") (equal s "hi")) 'a) ((or (equal s "ae") (equal s "hs") (equal s "cs")) 'ae)
+          ((or (equal s "s") (equal s "mi")) 's) ((or (equal s "ns") (equal s "pl")) 'ns) (t nil))))
+(def xad-inv (c) -> any
+  (case c (e 'ne) (ne 'e) (l 'ge) (ge 'l) (le 'g) (g 'le) (b 'ae) (ae 'b) (be 'a) (a 'be) (s 'ns) (ns 's) (else nil)))
+
+;; Refine `st` by condition `c` over record `cc` (depth `d` bounds `ccmp` chains).
+(def xad-cond ((st vec) cc c (d i64)) -> vec
+  (if (or (not (vecp cc)) (null c) (fx<= d 0) (xad-dead-p st)) st
+    (case (at cc 0)
+      ((cmp ptr)
+       (cond
+         ((and (pairp (at cc 3)) (or (eq c 's) (eq c 'ns))) (xad-range st (at cc 3) (if (eq c 's) (xad-min) 0) (if (eq c 's) -1 (xad-max))))
+         ((eq (at cc 0) 'cmp) (xad-cond-cmp st (at cc 1) (at cc 2) c))
+         (t (xad-cond-ptr st (at cc 1) (at cc 2) c))))
+      (res (case c
+             (s (xad-range st (at cc 1) (xad-min) -1)) (ns (xad-range st (at cc 1) 0 (xad-max))) (e (xad-range st (at cc 1) 0 0))
+             (ne (if (xad-exact-p st (at cc 1)) (xad-cond-cmp st (at cc 1) (xad-fk 0) 'ne) st))
+             (else st)))
+      (shr0 (let ((p (xav-sd-pow2-pub (at cc 2))) (f (at cc 1)))
+              (case c (e (xad-range st f 0 (- p 1))) (ne (if (and (>= (xad-lb st f 0 2) 0) (xad-exact-p st f)) (xad-assume st (xad-f+ f (xad-fk p) -1)) st)) (else st))))
+      (ccmp (if (xad-nzcv-p (at cc 3) c) st (xad-cond (xad-cond st (at cc 1) (at cc 2) (fx- d 1)) (at cc 4) c (fx- d 1))))
+      (else st))))
+;; True when AArch64 flags `nz` satisfy `c`.
+(def- xad-nzcv-p ((nz i64) c) -> bool
+  (let ((n (not (fx= (fxand nz 8) 0))) (z (not (fx= (fxand nz 4) 0))) (cf (not (fx= (fxand nz 2) 0))) (v (not (fx= (fxand nz 1) 0))))
+    (case c
+      (ae cf) (b (not cf)) (a (and cf (not z))) (be (or (not cf) z)) (e z) (ne (not z)) (s n) (ns (not n))
+      (l (not (eq n v))) (ge (eq n v)) (g (and (not z) (eq n v))) (le (or z (not (eq n v)))) (else t))))
+(def- xad-gap (hi lo k) -> any (xad-f+ (xad-f+ hi lo -1) (xad-fk k) -1))
+;; What was learned since an operand was computed may decide its wrap link by now, so look at those links first.
+(def- xad-cond-cmp ((st0 vec) fa fb c) -> vec
+  (let ((d (xad-gap fb fa 0)) (st (xad-rel-links (xad-rel-links st0 (if (null fa) nil (cdr fa))) (if (null fb) nil (cdr fb)))))
+    (case c
+      (l (xad-assume st (xad-gap fb fa 1))) (le (xad-assume st d)) (g (xad-assume st (xad-gap fa fb 1))) (ge (xad-assume st (xad-gap fa fb 0)))
+      (e (xad-assume-eq st d))
+      (ne (cond ((>= (xad-lb st d 0 2) 0) (xad-assume st (xad-gap fb fa 1)))
+                ((<= (xad-ub st d 0 2) 0) (xad-assume st (xad-gap fa fb 1))) (t st)))
+      ((b be) (xad-below st fa fb (if (eq c 'b) 1 0)))
+      ((a ae) (xad-below st fb fa (if (eq c 'a) 1 0)))
+      ((s ns) (cond ((equal (xad-fconst fb) 0) (xad-cond-cmp st fa fb (if (eq c 's) 'l 'ge)))
+                    (t (xad-range st (xad-gap fa fb 0) (if (eq c 's) (xad-min) 0) (if (eq c 's) -1 (xad-max))))))
+      (else st))))
+;; Unsigned `lo + k <= hi`: proven only when the sign of one side is known.
+(def- xad-below ((st vec) lo hi (k i64)) -> vec
+  (cond
+    ((>= (xad-lb st hi 0 2) 0) (xad-assume (xad-assume st lo) (xad-gap hi lo k)))
+    ((< (xad-ub st lo -1 2) 0) (xad-assume (xad-assume st (xad-gap (xad-fk -1) hi 0)) (xad-gap hi lo k)))
+    (t st)))
+(def- xad-linker-p (v) -> bool (and (fx= (xad-okind v) 3) (equal (at (at v 1) 3) 0) (equal (xad-fconst (xad-form v)) 0)))
+(def xad-ge-key (hi lo) -> str (cat "ge:" (str (at (at hi 1) 1)) ":" (str (at (at lo 1) 1))))
+;; Compare two addresses: a struct pointer with null, two linker symbols, or two proven offsets into one object.
+(def- xad-cond-ptr ((st vec) va vb c) -> vec
+  (cond
+    ((and (xad-ptr-p va) (not (xad-ptr-p vb)))
+     (if (and (equal (xad-fconst (xad-form vb)) 0) (equal (at vb 2) 0) (equal (xad-fconst (xad-form va)) 0) (fx= (xad-okind va) 1))
+       (case c ((ne a) (xad-fact st (cat "nn:" (at (at va 1) 1)))) ((e be) (if (xad-fact-p st (cat "nn:" (at (at va 1) 1))) (xad-kill st) st)) (else st))
+       st))
+    ((and (xad-linker-p va) (xad-linker-p vb))
+     (case c ((ae a) (xad-fact st (xad-ge-key va vb))) ((be b) (xad-fact st (xad-ge-key vb va))) (else st)))
+    ((and (xad-ptr-p va) (xad-ptr-p vb) (equal (at va 1) (at vb 1)) (xad-inside-p st va) (xad-inside-p st vb))
+     (case c ((e ne b be a ae) (xad-cond-cmp st (xad-form va) (xad-form vb) c)) (else st)))
+    (t st)))
+;; Size of object `o` as a form, or nil.
+(def xad-size ((o vec)) -> any
+  (cond ((not (null (at o 4))) (xad-fs (at o 4))) ((and (numberp (at o 3)) (> (at o 3) 0)) (xad-fk (at o 3))) (t nil)))
+(def- xad-inside-p ((st vec) v) -> bool (and (xad-prove st (xad-form v)) (xad-prove st (xad-gap (xad-size (at v 1)) (xad-form v) 0))))
+
+;;; ---- Joins ----
+
+(def- xad-key ((j i64) k (slot bool)) -> i64 (fx+ (xad-phi0 j) (if slot (fx+ 8388608 k) k)))
+(def- xad-subst-ts (ts (al map) acc) -> any
+  (cond
+    ((or (null ts) (null acc)) acc)
+    (t (let ((s (car (car ts))) (c (cdr (car ts))))
+         (xad-subst-ts (cdr ts) al (if (has al s) (xad-f+ acc (get al s) c) (xad-f+ acc (xad-fs s) c)))))))
+;; `f` with every symbol in `al` replaced by its form (nil when a replacement is unknown).
+(def xad-subst (f (al map)) -> any (if (or (null f) (null (cdr f)) (fx= (map-len al) 0)) f (xad-subst-ts (cdr f) al (xad-fk (car f)))))
+(def- xad-same-kind-p (a b) -> bool (and (vecp a) (vecp b) (equal (at a 0) (at b 0)) (or (not (xad-ptr-p a)) (equal (at a 1) (at b 1)))))
+
+;; Forms that `b` gives to the join symbols of label `j` held by `a`.
+(def- xad-incoming ((ma map) (mb map) (j i64) (slot bool) (al map)) -> map
+  (map-fold (lambda ((acc map) k va) -> map
+              (let ((s (xad-key j k slot)))
+                (if (equal (xad-form va) (xad-fs s)) (put acc s (let ((vb (get-or mb k nil))) (if (xad-same-kind-p va vb) (xad-form vb) nil))) acc)))
+    al ma))
+(def- xad-join-why (a b (tn i64)) -> str
+  (cond ((fx= tn 0) (xad-why2 0 (xad-why a) 0 (xad-why b))) ((and (fx> (xad-taint a) 0) (fx> (xad-taint b) 0) (not (equal (xad-why a) (xad-why b)))) "merge") ((and (fx= (xad-taint a) tn) (not (xad-ptr-p a))) (xad-why a)) ((and (fx= (xad-taint b) tn) (not (xad-ptr-p b))) (xad-why b)) (t "merge")))
+;; Split keys of `ma` and `mb` into `#(kept-map pending changed-p)`; pending entries are `#(key slot fa fb value)`.
+;; A key present on one side only: a clean slot is dropped unless it may be a stack address, and anything else leaves its
+;; taint behind. A missing register is unset, which counts as hard. The caller records the change when the key is new to
+;; the stored state.
+(def- xad-one-side ((w vec) k v (slot bool)) -> vec
+  (let ((tn (if (or (not slot) (xad-frame-p v)) 2 (xad-taint v))))
+    (cond ((and slot (fx= tn 0)) (vec (if (xad-fret-p v) (put (at w 0) k (xad-num nil 0 "frame-ret")) (at w 0)) (at w 1) t))
+          ((and (not (xad-ptr-p v)) (null (xad-form v)) (fx= tn 2)) (vec (put (at w 0) k v) (at w 1) (at w 2)))
+          (t (vec (put (at w 0) k (xad-num nil (if (has (at w 0) k) 2 tn) "merge-1side")) (at w 1) t)))))
+(def- xad-split-one ((w vec) k va vb (s i64) (slot bool) (al map)) -> vec
+  (let ((own (equal (xad-form va) (xad-fs s))))
+    (cond
+      ((null vb) (xad-one-side w k va slot))
+      ((not (xad-same-kind-p va vb))
+       ;; A hard-tainted number already covers any other value.
+       (if (and (not (xad-ptr-p va)) (fx= (xad-taint va) 2) (or own (null (xad-form va)))) (let ((e (and (xad-sole-why-p (at va 3)) (or (xad-ptr-p vb) (and (fx> (xad-taint vb) 0) (not (equal (xad-why vb) (at va 3)))))))) (vec (put (at w 0) k (if e (vec 0 (at va 1) 2 "merge") va)) (at w 1) (or (at w 2) e)))
+         (vec (at w 0) (cons (vec k slot nil nil (xad-hard "merge")) (at w 1)) t)))
+      (t (let* ((num (not (xad-ptr-p va))) (tn (if num (xad-imax (at va 2) (at vb 2)) 0)) (up (and num (or (not (fx= tn (at va 2))) (and (fx= tn 0) (xad-fret-p vb) (not (xad-fret-p va))) (and (xad-sole-why-p (at va 3)) (fx> (at vb 2) 0) (not (equal (at vb 3) (at va 3)))))))
+                (v (if up (vec 0 (at va 1) tn (xad-join-why va vb tn)) va)))
+           (if (or own (null (xad-form va)) (and (pairp (xad-form vb)) (equal (xad-subst (xad-form va) al) (xad-form vb))))
+             (vec (put (at w 0) k v) (at w 1) (or (at w 2) up))
+             (vec (at w 0) (cons (vec k slot (xad-form va) (xad-form vb) v) (at w 1)) t)))))))
+(def- xad-split ((ma map) (mb map) (j i64) (slot bool) (al map) (acc vec)) -> vec
+  (let ((r (map-fold (lambda ((w vec) k va) -> vec (xad-split-one w k va (get-or mb k nil) (xad-key j k slot) slot al)) acc ma)))
+    ;; A key only `b` has is new to the stored state, so it always counts as a change.
+    (map-fold (lambda ((w vec) k vb) -> vec
+                (if (or (has ma k) (and (fx= (xad-taint vb) 0) (not (xad-frame-p vb)) (not (xad-fret-p vb)))) w
+                  (let ((n (xad-one-side w k vb slot))) (vec (at n 0) (at n 1) t))))
+      r mb)))
+
+;; `f` with every symbol that has one possible value replaced by that value. Only forms that differ at a join are written
+;; this way: elsewhere the symbol says which other values are equal.
+(def- xad-fixed ((bn map) f) -> any
+  (if (or (null f) (null (cdr f))) f
+    (xad-subst f (xad-fixed-map bn (cdr f) (map)))))
+(def- xad-fixed-map ((bn map) ts (m map)) -> map
+  (if (null ts) m
+    (let ((b (get-or bn (car (car ts)) nil))) (xad-fixed-map bn (cdr ts) (if (and (pairp b) (= (car b) (cdr b))) (put m (car (car ts)) (xad-fk (car b))) m)))))
+(def- xad-fix-pend (ps (a map) (b map) acc) -> any
+  (if (null ps) acc
+    (let ((p (car ps))) (xad-fix-pend (cdr ps) a b (cons (vec (at p 0) (at p 1) (xad-fixed a (at p 2)) (xad-fixed b (at p 3)) (at p 4)) acc)))))
+;; Order pending keys so the simplest one names the shared symbol: fewest symbols, then the smallest step, then the key
+;; (map order differs between runs).
+(def- xad-dist ((p vec)) -> any
+  (let ((d (xad-f+ (at p 3) (at p 2) -1)))
+    (cond ((null d) (xad-inf)) ((null (cdr d)) (xad-abs (car d))) (t (+ (xad-max) (xad-abs (cdr (car (cdr d)))))))))
+(def- xad-rank ((p vec)) -> list
+  (list (if (or (null (at p 2)) (null (at p 3))) 99 (fx+ (xav-list-len (cdr (at p 2))) (xav-list-len (cdr (at p 3))))) (xad-dist p) (if (at p 1) 1 0) (at p 0)))
+(def- xad-less-p (a b) -> bool (cond ((null a) nil) ((= (car a) (car b)) (xad-less-p (cdr a) (cdr b))) (t (< (car a) (car b)))))
+(def- xad-insert ((p vec) dp ps acc) -> any
+  (if (or (null ps) (xad-less-p dp (xad-rank (car ps)))) (xad-rev-onto acc (cons p ps)) (xad-insert p dp (cdr ps) (cons (car ps) acc))))
+(def- xad-sort-pend (ps acc) -> any (if (null ps) acc (xad-sort-pend (cdr ps) (xad-insert (car ps) (xad-rank (car ps)) acc nil))))
+;; Whole ratio of two movements `dp / dr` (their constants, or else their leading coefficients), or 0.
+(def- xad-ratio (dp dr) -> any
+  (let* ((c (lambda (d) -> any (cond ((null d) 0) ((null (cdr d)) (car d)) (t (cdr (car (cdr d))))))) (a (funcall c dp)) (b (funcall c dr)))
+    (if (or (null dp) (null dr) (not (eq (null (cdr dp)) (null (cdr dr)))) (= b 0) (not (= (mod a b) 0))) 0 (/ a b))))
+;; `p = m * ref + c` on both sides for some earlier `ref`: the form over `ref`'s symbol, or nil.
+(def- xad-couple (fa fb refs (al map)) -> any
+  (if (null refs) nil
+    (let* ((r (car refs)) (m (xad-ratio (xad-f+ fb fa -1) (xad-f+ (at r 2) (at r 1) -1)))
+           (ca (if (or (= m 0) (> (xad-abs m) 1048576)) nil (xad-f+ fa (at r 1) (- 0 m)))))
+      (if (and (pairp ca) (equal fb (xad-f+ (xad-subst ca al) (at r 2) m)))
+        (xad-f+ ca (xad-fs (at r 0)) m)
+        (xad-couple fa fb (cdr refs) al)))))
+;; Name each pending key. Accumulator `#(regs slots refs al-a al-b)`; the last two map new symbols to exact forms.
+(def- xad-name-pend (ps (a vec) (b vec) (j i64) (al map) (acc vec)) -> vec
+  (if (null ps) acc
+    (let* ((p (car ps)) (k (at p 0)) (slot (at p 1)) (fa (at p 2)) (fb (at p 3)) (s (xad-key j k slot))
+           (cf (if (or (null fa) (null fb)) nil (xad-couple fa fb (at acc 2) al)))
+           (v (xad-with-form (at p 4) (if (pairp cf) cf (xad-fs s))))
+           (ref (if (pairp cf) nil (vec s fa fb))))
+      (xad-name-pend (cdr ps) a b j al
+        (vec (if slot (at acc 0) (put (at acc 0) k v)) (if slot (put (at acc 1) k v) (at acc 1))
+             (if (or (null ref) (null fa) (null fb)) (at acc 2) (cons ref (at acc 2)))
+             (if (null ref) (at acc 3) (put (at acc 3) s (if (xad-exact-p a fa) fa nil)))
+             (if (null ref) (at acc 4) (put (at acc 4) s (if (xad-exact-p b fb) fb nil))))))))
+(def- xad-exact-map ((al map) (st vec)) -> map
+  (map-fold (lambda ((m map) k f) -> map (put m k (if (xad-exact-p st f) f nil))) (map) al))
+
+(def- xad-next-th (th x best) -> any (cond ((null th) best) ((and (>= (car th) x) (< (car th) best)) (xad-next-th (cdr th) x (car th))) (t (xad-next-th (cdr th) x best))))
+(def- xad-prev-th (th x best) -> any (cond ((null th) best) ((and (<= (car th) x) (> (car th) best)) (xad-prev-th (cdr th) x (car th))) (t (xad-prev-th (cdr th) x best))))
+;; Joined bounds of symbol `s`, widened to thresholds `th` when it was already bounded in `a`: a join symbol at level 1, any
+;; other symbol (whose bounds change only with the path) at level 2.
+(def- xad-join-bnd ((bn map) s (a vec) (b vec) (aa map) (ab map) (wide i64) th) -> map
+  (let ((fa (xad-subst (xad-fs s) aa)) (fb (xad-subst (xad-fs s) ab)))
+    (if (or (null fa) (null fb)) bn
+      (let* ((la (xad-lb a fa (xad-inf) 2)) (ha (xad-ub a fa (- 0 (xad-inf)) 2)) (lb (xad-lb b fb (xad-inf) 2)) (hb (xad-ub b fb (- 0 (xad-inf)) 2))
+             (w (and (fx>= wide (if (>= s 1099511627776) 1 2)) (not (has aa s))))
+             (lo (if (< lb la) (if w (xad-prev-th th lb (xad-min)) lb) la)) (hi (if (> hb ha) (if w (xad-next-th th hb (xad-max)) hb) ha))
+             (lo1 (if (> lo (xad-min)) lo (xad-min))) (hi1 (if (< hi (xad-max)) hi (xad-max))))
+        (if (and (= lo1 (xad-min)) (= hi1 (xad-max))) bn (put bn s (cons lo1 hi1)))))))
+;; Add template `ts >= -c` with the best constant proven on both sides. A template that came from a comparison (`keep`)
+;; stays even while symbol bounds imply it, because widening may take those bounds away. One that every pair of 64-bit
+;; values satisfies is dropped, and so is a new one that the bounds and one kept relation imply.
+(def- xad-join-rel (gs ts (a vec) (b vec) (aa map) (ab map) (bn map) (keep bool)) -> any
+  (let* ((f (cons 0 ts)) (fa (xad-subst f aa)) (fb (xad-subst f ab)))
+    (if (or (null fa) (null fb) (pairp (xad-find-rel gs ts))) gs
+      (let* ((ca (xad-lb a fa (xad-inf) 2)) (triv (xad-ilb (if keep (map) bn) ts 0)))
+        (if (or (<= ca triv) (and (not keep) (< ca -2305843009213693952))) gs
+          (let* ((cb (xad-lb b fb ca 3)) (c (if (< cb ca) cb ca)))
+            (if (or (<= c triv) (and (not keep) (or (< c -2305843009213693952) (>= (xad-lb (xad-mk (xad-mk a 3 bn) 4 gs) f c 1) c)))) gs (cons (cons (- 0 c) ts) gs))))))))
+(def- xad-join-rels (gs xs (a vec) (b vec) (aa map) (ab map) (bn map) th (keep bool)) -> any
+  (if (null xs) gs
+    (xad-join-rels
+      ;; Widening moves a weakened constant to the next lower threshold, and drops the relation below the last one.
+      (if (pairp th)
+        (let* ((f (car xs)) (c (xad-lb b (xad-subst (cons 0 (cdr f)) ab) (- 0 (car f)) 3)))
+          (if (>= c (- 0 (car f))) (cons f gs) (let ((c1 (xad-prev-th th c (xad-min)))) (if (= c1 (xad-min)) gs (cons (cons (- 0 c1) (cdr f)) gs)))))
+        (xad-join-rel gs (cdr (car xs)) a b aa ab bn keep))
+      (cdr xs) a b aa ab bn th keep)))
+;; Relations of `b` rewritten to the join symbols: `s` holding `x + rest` turns a relation over `x` into one over `s`.
+(def- xad-rewrite (gs s f acc) -> any
+  (if (or (null gs) (null f) (null (cdr f))) acc
+    (let* ((x (car (car (cdr f)))) (cx (cdr (car (cdr f)))) (cg (xad-coef (cdr (car gs)) x)))
+      (xad-rewrite (cdr gs) s f
+        (if (or (= cg 0) (not (= (xad-abs cx) 1))) acc
+          (let ((g (xad-f+ (car gs) (xad-f+ f (xad-fs s) -1) (- 0 (* cg cx))))) (if (and (pairp g) (pairp (cdr (cdr g)))) (cons g acc) acc)))))))
+(def- xad-pairs (s qs acc) -> any
+  (if (null qs) acc
+    (xad-pairs s (cdr qs) (if (= s (car qs)) acc (cons (xad-gap (xad-fs s) (xad-fs (car qs)) 0) (cons (xad-gap (xad-fs (car qs)) (xad-fs s) 0) acc))))))
+(def- xad-rewrites (ns (gs any) (ab map) acc) -> any
+  (if (null ns) acc (xad-rewrites (cdr ns) gs ab (xad-rewrite gs (car ns) (get-or ab (car ns) nil) acc))))
+(def- xad-all-pairs (ns qs acc) -> any (if (null ns) acc (xad-all-pairs (cdr ns) qs (xad-pairs (car ns) qs acc))))
+
+(def- xad-add-syms (f (m map)) -> map (if (or (null f) (null (cdr f))) m (xad-add-ts (cdr f) m)))
+(def- xad-add-ts (ts (m map)) -> map (if (null ts) m (xad-add-ts (cdr ts) (put m (car (car ts)) t))))
+(def- xad-val-syms ((vals map) (m map)) -> map
+  (map-fold (lambda ((a map) _k v) -> map (let ((a1 (xad-add-syms (xad-form v) a))) (if (and (xad-ptr-p v) (not (null (at (at v 1) 4)))) (put a1 (at (at v 1) 4) t) a1))) m vals))
+(def- xad-all-in-p (ts (m map)) -> bool (cond ((null ts) t) ((has m (car (car ts))) (xad-all-in-p (cdr ts) m)) (t nil)))
+(def- xad-prune (gs (m map) acc) -> any (cond ((null gs) (reverse acc)) ((xad-all-in-p (cdr (car gs)) m) (xad-prune (cdr gs) m (cons (car gs) acc))) (t (xad-prune (cdr gs) m acc))))
+;; Relations over the symbols `m` only, after eliminating up to `n` other symbols.
+(def- xad-project (gs (m map) (n i64)) -> any
+  (let ((s (xad-dead-sym gs m))) (if (or (null s) (fx<= n 0)) (xad-prune gs m nil) (xad-project (xad-elim gs s) m (fx- n 1)))))
+(def- xad-dead-sym (gs (m map)) -> any (if (null gs) nil (let ((s (xad-dead-ts (cdr (car gs)) m))) (if (null s) (xad-dead-sym (cdr gs) m) s))))
+(def- xad-dead-ts (ts (m map)) -> any (cond ((null ts) nil) ((has m (car (car ts))) (xad-dead-ts (cdr ts) m)) (t (car (car ts)))))
+;; Symbols worth relating to a new join symbol: live ones with a known bound or relation (at most 16).
+(def- xad-interesting ((live map) (a vec) (b vec)) -> list
+  (xad-take (xad-known (reverse (map-keys live)) a b nil) 16 nil))
+(def- xad-known (ks (a vec) (b vec) acc) -> list
+  (cond ((null ks) acc) ((or (has (at b 3) (car ks)) (has (at a 3) (car ks)) (xad-rels-have-p (at b 4) (car ks)) (>= (car ks) 1099511627776)) (xad-known (cdr ks) a b (cons (car ks) acc))) (t (xad-known (cdr ks) a b acc))))
+
+(def- xad-no-phi-p (f (j i64)) -> bool
+  (or (null f) (null (cdr f)) (and (not (xad-phi-p j (car (car (cdr f))))) (xad-no-phi-p (cons 0 (cdr (cdr f))) j))))
+(def- xad-cc-no-phi-p (c (j i64) (d i64)) -> bool
+  (cond ((not (vecp c)) t) ((fx<= d 0) nil)
+        (t (case (at c 0)
+             (ccmp (and (xad-cc-no-phi-p (at c 1) j (fx- d 1)) (xad-cc-no-phi-p (at c 4) j (fx- d 1))))
+             (ptr (and (xad-no-phi-p (xad-form (at c 1)) j) (xad-no-phi-p (xad-form (at c 2)) j) (xad-no-phi-p (at c 3) j)))
+             (cmp (and (xad-no-phi-p (at c 1) j) (xad-no-phi-p (at c 2) j) (xad-no-phi-p (at c 3) j)))
+             (else (and (xad-no-phi-p (at c 1) j) (or (not (pairp (at c 2))) (xad-no-phi-p (at c 2) j))))))))
+;; What a form equals modulo 2^64: the linked form of a sole symbol, or itself.
+(def- xad-raw ((st vec) f) -> any
+  (let ((lk (if (and (pairp f) (= (car f) 0) (pairp (cdr f)) (null (cdr (cdr f))) (= (cdr (car (cdr f))) 1)) (get-or (at st 5) (car (car (cdr f))) nil) nil))) (if (and (vecp lk) (eq (at lk 0) 'wrap)) (at lk 1) f)))
+;; Links both sides have. A join symbol keeps a wrap link when both sides' values equal the same form.
+(def- xad-join-links ((a vec) (b vec) (j i64) (al map)) -> map
+  (map-fold (lambda ((m map) s r) -> map
+              (if (if (xad-phi-p j s) (and (eq (at r 0) 'wrap) (xad-no-phi-p (at r 1) j) (equal (xad-raw b (get-or al s nil)) (at r 1)))
+                    (and (equal (get-or (at b 5) s nil) r) (if (eq (at r 0) 'bool) (xad-cc-no-phi-p (at r 1) j 8) (xad-no-phi-p (at r 1) j)))) (put m s r) m))
+    (map) (at a 5)))
+(def- xad-new-links ((lk map) ps (a vec) (b vec) (j i64)) -> map
+  (if (null ps) lk
+    (let* ((p (car ps)) (f (xad-raw a (at p 2))))
+      (xad-new-links (if (and (pairp f) (pairp (cdr f)) (xad-no-phi-p f j) (equal f (xad-raw b (at p 3)))) (put lk (xad-key j (at p 0) (at p 1)) (vec 'wrap f)) lk) (cdr ps) a b j))))
+(def- xad-join-facts ((a map) (b map)) -> map (map-fold (lambda ((m map) k _v) -> map (if (has b k) (put m k t) m)) (map) a))
+
+;; True when every bound and relation of `a` holds in `b` (whose forms for `a`'s join symbols are in `al`).
+(def- xad-bnds-in-p ((a vec) (b vec) (al map)) -> bool
+  (map-fold (lambda ((ok bool) s v) -> bool
+              (and ok (let ((f (xad-subst (xad-fs s) al))) (and (>= (xad-lb b f (car v) 2) (car v)) (<= (xad-ub b f (cdr v) 2) (cdr v))))))
+    t (at a 3)))
+(def- xad-rels-in-p (gs (b vec) (al map)) -> bool
+  (cond ((null gs) t) ((>= (xad-lb b (xad-subst (car gs) al) 0 3) 0) (xad-rels-in-p (cdr gs) b al)) (t nil)))
+
+;; Join `b` into the state `a` stored at label `j`; returns `a` itself when `b` adds nothing. `wide` above 0 moves
+;; changed bounds to thresholds `th` and only keeps relations; `newp` allows new relations.
+(def xad-join ((a vec) (b vec) (j i64) (wide i64) th (newp bool)) -> vec (xad-join-on a b j wide th newp nil))
+;; `qs`: the only symbols worth relating to a new join symbol, or nil to choose them.
+(def- xad-join-on ((a vec) (b vec) (j i64) (wide i64) th (newp bool) qs) -> vec
+  (let* ((al (xad-incoming (at a 1) (at b 1) j t (xad-incoming (at a 0) (at b 0) j nil (map))))
+         (rr (xad-split (at a 0) (at b 0) j nil al (vec (map) nil nil)))
+         (sr (xad-split (at a 1) (at b 1) j t al (vec (map) (at rr 1) (at rr 2))))
+         (abx (xad-exact-map al b))
+         (lk (xad-join-links a b j al))
+         (fx (xad-join-facts (at a 6) (at b 6)))
+         (cc (if (and (equal (at a 2) (at b 2)) (xad-cc-no-phi-p (at a 2) j 8)) (at a 2) nil))
+         (fl (fxor (at a 7) (fxand (at b 7) (fx- -1 (at a 7))))))
+    (if (and (not (at sr 2)) (fx= (map-len lk) (map-len (at a 5))) (fx= (map-len fx) (map-len (at a 6))) (equal cc (at a 2)) (fx= fl (at a 7))
+             (xad-bnds-in-p a b abx) (xad-rels-in-p (at a 4) b abx))
+      a
+      (let* ((nm (xad-name-pend (xad-sort-pend (xad-fix-pend (at sr 1) (at a 3) (at b 3) nil) nil) a b j al (vec (at rr 0) (at sr 0) nil (map) abx)))
+             (regs (at nm 0))
+             (slots (at nm 1))
+             (aa (at nm 3))
+             (ab (at nm 4))
+             (live (xad-val-syms slots (xad-val-syms regs (map))))
+             (bn
+               (map-fold
+                 (lambda ((m map) s _v) -> map
+                   (cond
+                     ((has (at a 3) s) (xad-join-bnd m s a b aa ab wide th))
+                     ((has aa s) (xad-join-bnd m s a b aa ab wide th))
+                     (t m)))
+                 (map)
+                 (map-fold (lambda ((m map) s _v) -> map (put m s t)) live aa)))
+             (ns (map-keys ab))
+             (g1 (xad-join-rels nil (xad-project (at a 4) live 12) a b aa ab bn (if (fx> wide 0) th nil) t))
+             (g2 (if (or (fx> wide 0) (not newp)) g1
+                   (xad-join-rels (if (null qs) (xad-join-rels g1 (xad-rewrites ns (at b 4) ab (xad-project (at b 4) live 12)) a b aa ab bn nil t) g1)
+                         (xad-all-pairs (if (null qs) ns (map-keys aa)) (if (null qs) (xad-interesting live a b) qs) nil) a b aa ab bn nil nil)))
+             (r (vec regs slots cc bn (xad-take (reverse g2) 48 nil) (xad-new-links lk (at sr 1) a b j) fx fl)))
+        (if (equal r a) a r)))))
+
+;; Symbols compared by condition record `c`.
+(def- xad-cc-syms (c (m map)) -> map
+  (if (or (not (vecp c)) (not (or (eq (at c 0) 'cmp) (eq (at c 0) 'res)))) m (xad-add-syms (at c 1) (if (pairp (at c 2)) (xad-add-syms (at c 2) m) m))))
+;; Value of a select at instruction `i`: split on `cc`/`c`, set `r` to `va` or `vb`, and join.
+(def xad-select ((st0 vec) (i i64) (r i64) cc c va vb) -> vec
+  (let* ((st (xad-cc st0 nil)) (s1 (xad-cond st cc c 8)) (s2 (xad-cond st cc (xad-inv c) 8)))
+    (cond
+      ((xad-dead-p s1) (xad-cc (xad-set s2 r vb) (at st0 2)))
+      ((xad-dead-p s2) (xad-cc (xad-set s1 r va) (at st0 2)))
+      ((equal va vb) (xad-set st0 r va))
+      ;; The join symbol of this site may still name its previous result, so the site has two and forgets one if needed.
+      (t (let* ((j (fx+ 4194304 i)) (s (xad-key j r nil)) (cc0 (at st0 2))
+                (up (or (xad-live-p s1 s) (xad-live-p s2 s) (xad-cc-has-p cc0 s 8) (xad-val-has-p va s) (xad-val-has-p vb s)))
+                (j2 (if up (fx+ j 2097152) j)) (z (xad-key j2 r nil))
+                (old (and up (or (xad-live-p s1 z) (xad-live-p s2 z) (xad-cc-has-p cc0 z 8) (xad-val-has-p va z) (xad-val-has-p vb z))))
+                (a1 (if old (xad-forget s1 z) s1)) (a2 (if old (xad-forget s2 z) s2))
+                (w1 (if (and old (xad-val-has-p va z)) (xad-with-form va nil) va)) (w2 (if (and old (xad-val-has-p vb z)) (xad-with-form vb nil) vb)))
+           (xad-cc (xad-join-on (xad-set a1 r w1) (xad-set a2 r w2) j2 0 nil t (map-keys (put (xad-add-syms (xad-form w1) (xad-add-syms (xad-form w2) (xad-cc-syms cc (map)))) -1 t))) (if (and old (xad-cc-has-p cc0 z 8)) nil cc0)))))))

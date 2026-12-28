@@ -1,0 +1,1123 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/freestanding/alien_s_s3_struct_array_flow_test.aln
+;;; Data-flow tests for the struct-array MIR verifier:
+;;;   1. Forged MIR that must be rejected with the exact diagnostic: helpers without headers, stack and FP/SIMD spills
+;;;      across calls, registers outside the calling convention, false and negative lengths, link-ranges, merges, flags whose
+;;;      carry or sign means less than it seems, shifts by zero, memory handed to the kernel or firmware, stray labels, system
+;;;      registers and ports, string instructions, and descriptor-table or MXCSR loads with a bad address or a spilled one inside.
+;;;   2. The same shapes with the missing check present, which must verify.
+;;;   3. Valid sources that must compile and verify on x86-64 and AArch64 at -O1, -O2, and -Os.
+;;;   4. `--tsan-atomics` hooks: the address of a hook is checked like the access it stands for.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Run `argv` and require success, or, when `need` is not empty, failure with a line that ends in `need`.
+(def- fl-run ((label str) (need str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (out (cat (at r 1) (at r 2))))
+    (if (if (equal need "") (fx= (at r 0) 0) (and (not (fx= (at r 0) 0)) (s/contains (cat out "\n") (cat ": " need "\n"))))
+      (progn (print (cat "[PASS] " label)) t)
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) (if (equal need "") "" (cat ", expected: " need)) "):\n" out)))))
+
+;;; ---- 1. Forged MIR ----
+
+;; `#(tag target extra-args diagnostic mir)`.
+(def- fl-mutants () -> (list (vec any))
+  (list
+    ;; A helper without a header, handed a pointer, is checked against the object the caller passed.
+    (vec "raw-write-struct" "x86-64-none" nil "xfn:f@5: in call to xfn:w@2: write through read-only (ptr s)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:w\" 0 0 t ((0 \"xfn:w\") (4 0 42) (3 7 10000 0) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (28 7 7) (5 \"e\" \"rt_prim_oob\") (4 6 0) (9 \"xfn:w\") (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 0)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 0)))))")
+    (vec "raw-write-slice" "x86-64-none" nil "xfn:f@2: in call to xfn:w@2: write through read-only slice"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:w\" 0 0 t ((0 \"xfn:w\") (4 0 42) (3 7 10000 0) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (9 \"xfn:w\") (11 4 8) (21)) (s3-8a-pp (sp (0 1 0))))) (s3-8a-meta (slice-params (\"xfn:f\" (0 1 0)))))")
+    (vec "raw-write-linker" "x86-64-none" (list "--allow-extern-object" "__bss_start:0:8:mut:linker,__bss_end:0:8:mut:linker") "xfn:f@3: in call to xfn:w@2: A5 direct memory access through zero-size :linker symbol xeo___bss_start without verified link-range hi - lo bound"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:w\" 0 0 t ((0 \"xfn:w\") (4 0 42) (3 7 10000 0) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (15 7 \"xeo___bss_start\") (9 \"xfn:w\") (11 4 8) (21)) nil)) (s3-8a-meta (extern-objects (\"xeo___bss_start\" \"__bss_start\" 0 8 1 1 \"\" \"\" 0) (\"xeo___bss_end\" \"__bss_end\" 0 8 1 1 \"\" \"\" 0))))")
+    (vec "raw-write-table-a64" "aarch64-none" nil "f@4: in call to w@2: A4/A5 write to read-only xpt_t"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"w\" 0 0 t ((lbl \"w\") (movz 1 42 0) (str-x 1 0 4096) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"w\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))) (\"f\" 0 0 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 \"xpt_t\") (bl \"w\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-tables (\"xpt_t\" \"t\" \".rodata.ptrs\" 0 1 ((0 int \"\" 7))))))")
+    ;; A spilled pointer read back through its stack address, one or two calls down.
+    (vec "frame-load" "x86-64-none" nil "xfn:f@10: A1/A3 out-of-bounds access on (ptr s) [10000..10008] vs size 32"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:ls\" 0 0 t ((0 \"xfn:ls\") (2 0 7 0) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 7 7) (5 \"e\" \"rt_prim_oob\") (18 5) (1 5 4) (20 0) (12 4 24) (3 5 -16 7) (14 7 5 -16) (9 \"xfn:ls\") (2 0 0 10000) (1 4 5) (19 5) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "frame-load-2" "x86-64-none" nil "xfn:f@5: A1/A3 out-of-bounds access on (ptr s) [10000..10008] vs size 32"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:h2\" 0 0 t ((0 \"xfn:h2\") (2 0 7 0) (21)) nil) (\"xfn:h1\" 0 0 t ((0 \"xfn:h1\") (12 4 24) (3 4 8 7) (14 7 4 8) (9 \"xfn:h2\") (11 4 24) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 7 7) (5 \"e\" \"rt_prim_oob\") (12 4 8) (9 \"xfn:h1\") (2 0 0 10000) (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "frame-load-a64" "aarch64-none" nil "f@8: A1/A3 out-of-bounds access on (ptr s) [4096..4104] vs size 32"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"ls\" 0 0 t ((lbl \"ls\") (ldr-x 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"ls\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))) (\"f\" 0 0 t ((lbl \"f\") (cbz 0 \"rt_prim_oob\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (stur-x 0 29 -16) (sub-i 0 29 16) (bl \"ls\") (ldr-x 0 0 4096) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; A pointer left below the stack pointer by a finished call.
+    (vec "stale-stack" "x86-64-none" nil "xfn:f@4: A1/A3 memory access through untracked/corrupted pointer derivation (stale-stack)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:sp\" 0 0 t ((0 \"xfn:sp\") (12 4 24) (3 4 8 7) (11 4 24) (163 0 0) (21)) nil) (\"xfn:rd\" 0 0 t ((0 \"xfn:rd\") (12 4 24) (2 0 4 8) (11 4 24) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (9 \"xfn:sp\") (9 \"xfn:rd\") (2 0 0 10000) (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "stale-stack-own" "x86-64-none" nil "xfn:f@4: A1/A3 memory access through untracked/corrupted pointer derivation (stale-stack)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:sp\" 0 0 t ((0 \"xfn:sp\") (12 4 24) (3 4 8 7) (11 4 24) (163 0 0) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (9 \"xfn:sp\") (2 0 4 -24) (2 0 0 10000) (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; `bsf d, s; cmove d, d` keeps the old `d` when `s` is zero.
+    (vec "bsf-self" "x86-64-none" nil "xfn:f@6: A1/A3 out-of-bounds access on (ptr s) [10000..10008] vs size 32"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 7 7) (5 \"e\" \"rt_prim_oob\") (27 1 1) (78 7 1) (76 \"e\" 7 7) (2 0 7 10000) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "bsf-self-callee" "x86-64-none" nil "xfn:f@5: A1/A3 out-of-bounds access on (ptr s) [10000..10008] vs size 32"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:l\" 0 0 t ((0 \"xfn:l\") (1 0 7) (27 1 1) (78 0 1) (76 \"e\" 0 0) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 7 7) (5 \"e\" \"rt_prim_oob\") (12 4 8) (9 \"xfn:l\") (2 0 0 10000) (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "bsf-self-copy" "x86-64-none" nil "xfn:f@6: A1/A3 memory access through untracked/corrupted pointer derivation (merge)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 7 7) (5 \"e\" \"rt_prim_oob\") (1 1 7) (78 1 6) (76 \"e\" 1 1) (2 0 1 10000) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; Lengths at calls: wrapped, false, moved, or split between a register and the stack.
+    (vec "call-wrapped-length" "x86-64-none" nil "xfn:f@5: A3 call to 'xfn:h': callee slice argument length is not proven within the enclosing slice"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:h\" 0 0 t ((0 \"xfn:h\") (10 6 8) (5 \"l\" \"rt_prim_oob\") (2 0 7 0) (21)) (s3-8a-pp (sp (0 1 1)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (12 6 32) (10 6 0) (5 \"l\" \"rt_prim_oob\") (9 \"xfn:h\") (11 4 8) (21)) (s3-8a-pp (sp (0 1 1))))) (s3-8a-meta (slice-params (\"xfn:h\" (0 1 1)) (\"xfn:f\" (0 1 1)))))")
+    (vec "call-false-object-length" "x86-64-none" (list "--allow-extern-object" "g_u:16:8") "xfn:f@3: in call to xfn:g@5: A4/A5 out-of-bounds access on xeo_g_u at [4992, +8) vs size 16"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (28 6 6) (5 \"s\" \"rt_prim_oob\") (10 6 5000) (5 \"l\" \"rt_prim_oob\") (2 0 7 4992) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (15 7 \"xeo_g_u\") (4 6 100000) (7 \"xfn:g\")) nil)) (s3-8a-meta (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "call-object-no-check" "x86-64-none" (list "--allow-extern-object" "g_u:16:8") "xfn:f@3: in call to xfn:g@1: A4/A5 out-of-bounds access on xeo_g_u at [10000, +8) vs size 16"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (2 0 7 10000) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (15 7 \"xeo_g_u\") (4 6 16) (7 \"xfn:g\")) nil)) (s3-8a-meta (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "call-false-slice-length" "x86-64-none" nil "xfn:f@5: in call to xfn:g@5: A2/A3 slice access not proven within enclosing slice bounds [0, len)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (28 6 6) (5 \"s\" \"rt_prim_oob\") (10 6 100000) (5 \"l\" \"rt_prim_oob\") (2 0 7 99000) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 6 6) (5 \"s\" \"rt_prim_oob\") (11 6 100000) (5 \"s\" \"rt_prim_oob\") (7 \"xfn:g\")) (s3-8a-pp (sp (0 1 0))))) (s3-8a-meta (slice-params (\"xfn:f\" (0 1 0)))))")
+    (vec "link-range-extern" "x86-64-none" (list "--allow-extern-object" "__bss_start:0:8:mut:linker,__bss_end:0:8:mut:linker" "--allow-extern-leaf" "ext:2:gpr:0:b1") "xfn:f@11: A5 link-range slice length/offset not proven within its range at external call 'ext'"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (15 7 \"xeo___bss_start\") (15 6 \"xeo___bss_end\") (22 6 7) (5 \"b\" \"rt_prim_oob\") (24 6 7) (10 6 0) (5 \"l\" \"rt_prim_oob\") (11 7 999999) (4 6 1000000000) (9 \"ext\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (extern-objects (\"xeo___bss_start\" \"__bss_start\" 0 8 1 1 \"\" \"\" 0) (\"xeo___bss_end\" \"__bss_end\" 0 8 1 1 \"\" \"\" 0))))")
+    (vec "link-range-split" "x86-64-none" (list "--allow-extern-object" "__bss_start:0:8:mut:linker,__bss_end:0:8:mut:linker" "--allow-extern-leaf" "ext:7:gpr:0:b32") "xfn:f@15: A5 :borrowed slice at external call 'ext' is split between a register and the stack"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (15 9 \"xeo___bss_start\") (15 6 \"xeo___bss_end\") (22 6 9) (5 \"b\" \"rt_prim_oob\") (24 6 9) (10 6 0) (5 \"l\" \"rt_prim_oob\") (3 4 0 6) (163 6 6) (163 7 7) (163 2 2) (163 1 1) (163 8 8) (9 \"ext\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (extern-objects (\"xeo___bss_start\" \"__bss_start\" 0 8 1 1 \"\" \"\" 0) (\"xeo___bss_end\" \"__bss_end\" 0 8 1 1 \"\" \"\" 0))))")
+    ;; A pointer moved through an FP/SIMD register across a call.
+    (vec "fp-callee" "x86-64-none" (list "--allow-fp-simd") "xfn:f@4: in call to xfn:g@1: A1/A3 tracked pointer moved into FP/SIMD register"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (79 0 7) (163 0 0) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 7 7) (5 \"e\" \"rt_prim_oob\") (12 4 8) (9 \"xfn:g\") (80 0 0) (2 0 0 10000) (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "fp-callee-a64" "aarch64-none" (list "--allow-fp-simd") "f@4: in call to g@1: A1/A3 tracked pointer moved into FP/SIMD register"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"g\" 0 0 t ((lbl \"g\") (fmov-dx 0 0) (movz 0 0 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"g\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))) (\"f\" 0 0 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 \"rt_prim_oob\") (bl \"g\") (fmov-xd 0 0) (ldr-x 0 0 4096) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "fp-extern" "x86-64-none" (list "--allow-fp-simd" "--allow-extern-leaf" "ext:1:fp:0") "xfn:f@6: A1/A3 memory access through untracked/corrupted pointer derivation (ext-call-ret)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 7 7) (5 \"e\" \"rt_prim_oob\") (12 4 8) (9 \"ext\") (80 0 0) (2 0 0 10000) (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; A helper returns an object address on one path and a number on the other; its caller has no header.
+    (vec "label-merge" "x86-64-none" (list "--allow-extern-object" "g_u:16:8") "xfn:h1@3: A1/A3 memory access through untracked/corrupted pointer derivation (merge)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:h0\" 0 0 t ((0 \"xfn:h0\") (28 2 2) (6 \"e\" 1) (15 6 \"xeo_g_u\") (0 1) (21)) nil) (\"xfn:h1\" 0 0 t ((0 \"xfn:h1\") (12 4 8) (9 \"xfn:h0\") (2 0 6 64) (11 4 8) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (7 \"xfn:h1\")) nil)) (s3-8a-meta (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    ;; A pointer-derived value merged with an untouched register, then read by a helper outside the argument registers.
+    (vec "entry-merge" "x86-64-none" nil "xfn:f@5: in call to xfn:h0@1: A1/A3 memory access through untracked/corrupted pointer derivation (merge)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:h0\" 0 0 t ((0 \"xfn:h0\") (2 6 0 16) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 2 2) (6 \"e\" 1) (56 0 7) (0 1) (7 \"xfn:h0\")) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; A struct pointer merged with a number and proven null is still no address.
+    (vec "null-merge" "x86-64-none" nil "xfn:f@7: A1/A3 memory access through untracked/corrupted pointer derivation (merge)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 2 2) (6 \"e\" 1) (1 7 8) (0 1) (10 7 0) (5 \"a\" \"rt_prim_oob\") (40 0 7 1 0) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; Pointer bits added to an untouched register.
+    (vec "entry-add" "x86-64-none" nil "xfn:f@3: in call to xfn:h0@1: A1/A3 memory access through untracked/corrupted pointer derivation (pointer-arith)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:h0\" 0 0 t ((0 \"xfn:h0\") (2 6 0 16) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (56 2 7) (23 0 2) (7 \"xfn:h0\")) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; A spilled pointer lies inside a stack slice or stack struct handed to a helper.
+    (vec "stack-slice-spill" "x86-64-none" nil "xfn:f@5: A3 call to 'xfn:h': stack slice argument covers a spilled tracked pointer"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:h\" 0 0 t ((0 \"xfn:h\") (28 6 6) (5 \"le\" \"rt_prim_oob\") (10 6 8) (5 \"l\" \"rt_prim_oob\") (2 0 7 0) (21)) (s3-8a-pp (sp (0 1 1)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 24) (3 4 8 7) (14 7 4 0) (4 6 16) (9 \"xfn:h\") (2 0 0 10000) (11 4 24) (21)) (s3-8a-pp (sp (0 1 1))))) (s3-8a-meta (slice-params (\"xfn:h\" (0 1 1)) (\"xfn:f\" (0 1 1)))))")
+    (vec "stack-struct-spill" "x86-64-none" nil "xfn:f@4: A3 call to 'xfn:h': stack struct argument covers a spilled tracked pointer"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:h\" 0 0 t ((0 \"xfn:h\") (28 7 7) (5 \"e\" \"rt_prim_oob\") (2 0 7 0) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 40) (3 4 8 7) (14 7 4 0) (9 \"xfn:h\") (2 0 0 10000) (11 4 40) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:h\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; A pointer stored below the stack pointer outlives a call.
+    (vec "red-zone" "x86-64-none" nil "xfn:f@5: A1/A3 memory access through untracked/corrupted pointer derivation (stale-stack)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (163 0 0) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (3 4 -24 7) (9 \"xfn:g\") (2 0 4 -24) (2 0 0 10000) (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; A checked index changes in a register, or in part of a stack slot, before it is used.
+    (vec "call-changes-index" "x86-64-none" nil "xfn:f@7: A2/A3 slice access not proven within enclosing slice bounds [0, len)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (4 9 -1) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (10 6 16) (5 \"l\" \"rt_prim_oob\") (10 9 16) (5 \"ae\" \"rt_prim_oob\") (12 4 8) (9 \"xfn:g\") (40 0 7 9 0) (11 4 8) (21)) (s3-8a-pp (sp (0 1 0))))) (s3-8a-meta (slice-params (\"xfn:f\" (0 1 0)))))")
+    (vec "slot-part-overwritten" "x86-64-none" nil "xfn:f@9: A2/A3 slice access not proven within enclosing slice bounds [0, len)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (10 6 16) (5 \"l\" \"rt_prim_oob\") (10 2 16) (5 \"ae\" \"rt_prim_oob\") (12 4 24) (3 4 8 2) (3 4 4 1) (2 2 4 8) (40 0 7 2 0) (11 4 24) (21)) (s3-8a-pp (sp (0 1 0))))) (s3-8a-meta (slice-params (\"xfn:f\" (0 1 0)))))")
+    ;; An entry without a header slot is no way around the checks.
+    (vec "no-header-slot" "x86-64-none" (list "--allow-extern-object" "g_u:16:8") "xfn:f@2: A4/A5 out-of-bounds access on xeo_g_u at [4096, +8) vs size 16"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (15 7 \"xeo_g_u\") (2 0 7 4096) (21)))) (s3-8a-meta (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "no-header-slot-or-metadata" "x86-64-none" (list "--allow-extern-object" "g_u:16:8") "xfn:f@1: A5 undeclared or unauthorized extern-object label xeo_g_u"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (15 7 \"xeo_g_u\") (2 0 7 4096) (21)))))")
+    ;; An extern object stays in the argument register of a second external call.
+    (vec "extern-twice" "x86-64-none" (list "--allow-extern-leaf" "e_use:2:gpr:0:b1,e_two:2:gpr:0" "--allow-extern-object" "g_u:16:8") "xfn:f@6: A1/A5 poisoned pointer passed to external call 'e_two' (call-clob)"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (15 7 \"xeo_g_u\") (4 6 16) (9 \"e_use\") (1 6 0) (9 \"e_two\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    ;; `tst` clears the AArch64 carry, so `cc` is always taken.
+    (vec "tst-carry-a64" "aarch64-none" nil "f@6: A2/A3 slice access not proven within enclosing slice bounds [0, len)"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (tst-r 2 2) (bcond \"cc\" 7) (movz 0 0 0) (ret) (lbl 7) (ldr-rb 0 0 2 0) (ret)) (s3-8a-pp (sp (0 1 0))) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") (tier2-v1 (sig (params i64 i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (slice-params (\"f\" (0 1 0)))))")
+    ;; `bsr` defines the zero flag only.
+    (vec "bsr-sign" "x86-64-none" nil "xfn:f@5: A2/A3 slice access not proven within enclosing slice bounds [0, len)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (139 1 2) (5 \"s\" \"rt_prim_oob\") (22 2 6) (5 \"ge\" \"rt_prim_oob\") (40 0 7 2 0) (21)) (s3-8a-pp (sp (0 1 0))))) (s3-8a-meta (slice-params (\"xfn:f\" (0 1 0)))))")
+    ;; `-x <= x` holds for the most negative `x`.
+    (vec "negate-min-a64" "aarch64-none" nil "f@6: A2/A3 slice access not proven within enclosing slice bounds [0, len)"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (neg-r 3 2) (cmp-r 3 2) (bcond \"gt\" \"rt_prim_oob\") (cmp-r 2 1) (bcond \"ge\" \"rt_prim_oob\") (ldr-rb 0 0 2 0) (ret)) (s3-8a-pp (sp (0 1 0))) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") (tier2-v1 (sig (params i64 i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (slice-params (\"f\" (0 1 0)))))")
+    ;; `x + 31` can wrap to a negative number, and so can its `and` with another one.
+    (vec "and-wrap" "x86-64-none" nil "xfn:f@7: A2/A3 slice access not proven within enclosing slice bounds [0, len)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 8 8) (5 \"s\" \"rt_prim_oob\") (11 8 31) (26 8 2) (22 8 6) (5 \"ge\" \"rt_prim_oob\") (40 0 7 8 0) (21)) (s3-8a-pp (sp (0 1 0))))) (s3-8a-meta (slice-params (\"xfn:f\" (0 1 0)))))")))
+
+;; A slot or a low-bits result that only one side of a join makes unsafe, and code that may touch an escaped frame.
+(def- fl-mutants-joins () -> (list (vec any))
+  (list
+    (vec "join-partial-spill" "x86-64-none" nil "xfn:f@13: A1/A3 memory access through untracked/corrupted pointer derivation (slot-ov)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 24) (136 5 -16 6) (136 5 -12 6) (28 6 2) (6 \"e\" 1) (3 5 -16 7) (39 5 -16 2) (0 1) (2 0 5 -16) (2 0 0 0) (1 4 5) (19 5) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "join-pointer-sum-spill" "x86-64-none" nil "xfn:f@14: A1/A3 memory access through untracked/corrupted pointer derivation (ptr+ptr)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (18 5) (1 5 4) (20 0) (12 4 24) (136 5 -16 6) (136 5 -12 6) (1 0 7) (23 0 7) (28 6 2) (6 \"e\" 1) (3 5 -16 0) (0 1) (2 0 5 -16) (2 0 0 0) (1 4 5) (19 5) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "join-partial-spill-a64" "aarch64-none" nil "f@12: A1/A3 memory access through untracked/corrupted pointer derivation (slot-ov)"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (stur-w 1 29 -16) (stur-w 1 29 -12) (tst-r 1 2) (bcond \"eq\" 1) (stur-x 0 29 -16) (stur-b 2 29 -16) (lbl 1) (ldur-x 0 29 -16) (ldr-x 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") (tier2-v1 (sig (params i64 i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "low-bits-merged-with-pointer" "x86-64-none" nil "xfn:f@9: A1/A3 memory access through untracked/corrupted pointer derivation (merge)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (1 0 7) (31 0 7) (28 6 2) (6 \"e\" 1) (56 0 7) (0 1) (10 0 0) (5 \"ne\" \"rt_prim_oob\") (2 0 0 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "low-bits-or-pointer" "x86-64-none" nil "xfn:f@7: A1/A3 memory access through untracked/corrupted pointer derivation (pointer-arith)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (1 0 7) (31 0 7) (56 1 7) (25 0 1) (10 0 0) (5 \"ne\" \"rt_prim_oob\") (2 0 0 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "escaped-frame-indexed-avx" "x86-64-none" (list "--allow-fp-simd") "xfn:f@6: A1/A3 unsupported memory op 419 on tracked pointer"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 40) (3 4 8 7) (14 0 4 0) (3 2 0 0) (163 0 0) (419 0 0 2 6 0 0 8) (11 4 40) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")))
+;; A tracked pointer that reaches a helper outside its argument registers, or in a copy of an entry register.
+(def- fl-mutants-regs () -> (list (vec any))
+  (list
+    (vec "smuggle-r11-to-extern" "x86-64-none" (list "--allow-extern-object" "g_u:16:8" "--allow-extern-leaf" "ext") "xfn:f@3: in call to xfn:g@3: A5 extern-object/link-range pointer passed to external leaf 'ext' without CLI :b1 authorization"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (12 4 8) (1 7 11) (9 \"ext\") (11 4 8) (21)) nil (ev 1 (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (15 11 \"xeo_g_u\") (9 \"xfn:g\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "smuggle-rbx-to-extern" "x86-64-none" (list "--allow-extern-object" "g_u:16:8" "--allow-extern-leaf" "ext") "xfn:f@3: in call to xfn:g@3: A5 extern-object/link-range pointer passed to external leaf 'ext' without CLI :b1 authorization"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (12 4 8) (1 7 3) (9 \"ext\") (11 4 8) (21)) nil (ev 1 (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (18 3) (15 3 \"xeo_g_u\") (9 \"xfn:g\") (19 3) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "smuggle-rax-to-extern" "x86-64-none" (list "--allow-extern-object" "g_u:16:8" "--allow-extern-leaf" "ext") "xfn:f@3: in call to xfn:g@3: A5 extern-object/link-range pointer passed to external leaf 'ext' without CLI :b1 authorization"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (12 4 8) (1 7 0) (9 \"ext\") (11 4 8) (21)) nil (ev 1 (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (15 0 \"xeo_g_u\") (9 \"xfn:g\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "smuggle-r11-to-syscall" "x86-64-linux" (list "--allow-syscall") "xfn:f@7: A1/A3 memory access through untracked/corrupted pointer derivation (ext-call-ret)"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (4 0 1) (1 7 11) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) (21)) nil (ev 1 (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 7 7) (5 \"e\" \"rt_prim_oob\") (1 11 7) (12 4 8) (9 \"xfn:g\") (11 4 8) (2 0 0 0) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (syscall-abi \"linux-syscall\") (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "smuggle-rax-as-syscall-number" "x86-64-linux" (list "--allow-syscall") "xfn:f@3: in call to xfn:g@7: A1/A3 tracked pointer used as syscall number"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (163 7 7) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) (21)) nil (ev 1 (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (1 0 7) (12 4 8) (9 \"xfn:g\") (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (syscall-abi \"linux-syscall\") (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "moved-entry-register" "x86-64-none" (list "--allow-extern-object" "g_u:16:8" "--allow-extern-leaf" "ext") "xfn:f@3: in call to xfn:g@3: in call to xfn:h@2: A5 extern-object/link-range pointer passed to external leaf 'ext' without CLI :b1 authorization"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:h\" 0 0 t ((0 \"xfn:h\") (12 4 8) (9 \"ext\") (11 4 8) (21)) nil (ev 1 (air-fn \"h\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:g\" 0 0 t ((0 \"xfn:g\") (12 4 8) (1 7 11) (9 \"xfn:h\") (11 4 8) (21)) nil (ev 1 (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (15 11 \"xeo_g_u\") (9 \"xfn:g\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "smuggle-x9-to-extern-a64" "aarch64-none" (list "--allow-extern-object" "g_u:16:8" "--allow-extern-leaf" "ext") "f@4: in call to g@4: A5 extern-object/link-range pointer passed to external leaf 'ext' without CLI :b1 authorization"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"g\" 0 0 t ((lbl \"g\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 0 9) (bl \"ext\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"ext\") 1))) (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"f\" 0 0 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 9 \"xeo_g_u\") (bl \"g\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"g\") 1))) (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "smuggle-x19-to-extern-a64" "aarch64-none" (list "--allow-extern-object" "g_u:16:8" "--allow-extern-leaf" "ext") "f@6: in call to g@4: A5 extern-object/link-range pointer passed to external leaf 'ext' without CLI :b1 authorization"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"g\" 0 0 t ((lbl \"g\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 0 19) (bl \"ext\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"ext\") 1))) (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"f\" 0 0 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 19 29 -16) (adr-lbl 19 \"xeo_g_u\") (bl \"g\") (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (6 (call \"g\") 1))) (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "smuggle-x8-as-syscall-number-a64" "aarch64-linux" (list "--allow-syscall") "f@4: in call to g@7: A1/A3 tracked pointer used as syscall number"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"g\" 0 0 t ((lbl \"g\") (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (movz 4 0 0) (movz 5 0 0) (svc 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"f\" 0 0 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (mov-rr 8 0) (bl \"g\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"g\") 1))) (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (syscall-abi \"linux-syscall\") (s3-8a-meta (ptr-params (\"f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "smuggle-rbx-to-syscall" "x86-64-linux" (list "--allow-syscall") "xfn:f@6: A1/A3 memory access through untracked/corrupted pointer derivation (ext-call-ret)"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (4 0 1) (1 7 3) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) (21)) nil (ev 1 (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (18 3) (28 7 7) (5 \"e\" \"rt_prim_oob\") (1 3 7) (9 \"xfn:g\") (2 0 0 0) (19 3) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (syscall-abi \"linux-syscall\") (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "smuggle-rbx-as-syscall-number" "x86-64-linux" (list "--allow-syscall") "xfn:f@3: in call to xfn:g@8: A1/A3 tracked pointer used as syscall number"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (1 0 3) (163 7 7) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) (21)) nil (ev 1 (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (18 3) (1 3 7) (9 \"xfn:g\") (19 3) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (syscall-abi \"linux-syscall\") (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "smuggle-rbx-to-syscall-two-helpers" "x86-64-linux" (list "--allow-syscall") "xfn:f@6: A1/A3 memory access through untracked/corrupted pointer derivation (ext-call-ret)"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:h\" 0 0 t ((0 \"xfn:h\") (4 0 1) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) (21)) nil (ev 1 (air-fn \"h\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:g\" 0 0 t ((0 \"xfn:g\") (12 4 8) (1 7 3) (9 \"xfn:h\") (11 4 8) (21)) nil (ev 1 (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (18 3) (28 7 7) (5 \"e\" \"rt_prim_oob\") (1 3 7) (9 \"xfn:g\") (2 0 0 0) (19 3) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (syscall-abi \"linux-syscall\") (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "smuggle-x19-to-syscall-a64" "aarch64-linux" (list "--allow-syscall") "f@8: A1/A3 memory access through untracked/corrupted pointer derivation (ext-call-ret)"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"g\" 0 0 t ((lbl \"g\") (movz 8 1 0) (mov-rr 0 19) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (movz 4 0 0) (movz 5 0 0) (svc 0) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"f\" 0 0 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 19 29 -16) (cbz 0 \"rt_prim_oob\") (mov-rr 19 0) (bl \"g\") (ldr-x 0 0 0) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (7 (call \"g\") 1))) (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (syscall-abi \"linux-syscall\") (s3-8a-meta (ptr-params (\"f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")))
+;; Register 0 after an external call that is not declared to return an integer there: it may still hold a pointer.
+(def- fl-mutants-r0 () -> (list (vec any))
+  (list
+    (vec "fp-call-keeps-rax" "x86-64-none" (list "--allow-extern-leaf" "ext_fp:0:fp:0,ext_use:1:gpr:0" "--allow-fp-simd") "xfn:f@6: A1/A5 poisoned pointer passed to external call 'ext_use' (call-clob)"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (1 0 7) (163 7 7) (9 \"ext_fp\") (1 7 0) (9 \"ext_use\") (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "fp-call-in-helper-keeps-rax" "x86-64-none" (list "--allow-extern-leaf" "ext_fp:0:fp:0,ext_use:1:gpr:0" "--allow-fp-simd") "xfn:f@6: A1/A5 poisoned pointer passed to external call 'ext_use' (call-clob)"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (12 4 8) (9 \"ext_fp\") (11 4 8) (21)) nil (ev 1 (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (1 0 7) (163 7 7) (9 \"xfn:g\") (1 7 0) (9 \"ext_use\") (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "atomic-store-keeps-rax" "x86-64-none" (list "--allow-extern-leaf" "ext_fp:0:fp:0,ext_use:1:gpr:0" "--allow-fp-simd" "--tsan-atomics") "xfn:f@9: A1/A5 poisoned pointer passed to external call 'ext_use' (call-clob)"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (28 7 7) (5 \"e\" \"rt_prim_oob\") (1 0 7) (163 6 6) (4 2 3) (9 \"__tsan_atomic64_store\") (1 7 0) (9 \"ext_use\") (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "fp-call-keeps-x0-a64" "aarch64-none" (list "--allow-extern-leaf" "ext_fp:0:fp:0,ext_use:1:gpr:0" "--allow-fp-simd") "f@4: A1/A5 poisoned pointer passed to external call 'ext_use' (call-clob)"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"ext_fp\") (bl \"ext_use\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (3 (call \"ext_fp\") 1) (4 (call \"ext_use\") 1))) (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "fp-call-in-helper-keeps-x0-a64" "aarch64-none" (list "--allow-extern-leaf" "ext_fp:0:fp:0,ext_use:1:gpr:0" "--allow-fp-simd") "f@4: A1/A5 poisoned pointer passed to external call 'ext_use' (call-clob)"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"g\" 0 0 t ((lbl \"g\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"ext_fp\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (3 (call \"ext_fp\") 1))) (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"f\" 0 0 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"g\") (bl \"ext_use\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (3 (call \"g\") 1) (4 (call \"ext_use\") 1))) (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "atomic-store-keeps-x0-a64" "aarch64-none" (list "--allow-extern-leaf" "ext_fp:0:fp:0,ext_use:1:gpr:0" "--allow-fp-simd" "--tsan-atomics") "f@7: A1/A5 poisoned pointer passed to external call 'ext_use' (call-clob)"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 \"rt_prim_oob\") (movz 1 0 0) (movz 2 3 0) (bl \"__tsan_atomic64_store\") (bl \"ext_use\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (6 (call \"__tsan_atomic64_store\") 1) (7 (call \"ext_use\") 1))) (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "undeclared-call-keeps-rax" "x86-64-none" (list "--allow-extern-leaf" "ext,ext_use:1:gpr:0") "xfn:f@11: A1/A5 poisoned pointer passed to external call 'ext_use' (call-clob)"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (1 0 7) (163 7 7) (163 6 6) (163 2 2) (163 1 1) (163 8 8) (163 9 9) (9 \"ext\") (1 7 0) (9 \"ext_use\") (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")))
+;; A negative length on its way to an external leaf, which could read it as unsigned.
+(def- fl-mutants-lengths () -> (list (vec any))
+  (list
+    (vec "slice-length-minus-one" "x86-64-none" (list "--allow-extern-object" "g_u:16:8" "--allow-extern-leaf" "extb:2:gpr:0:b1") "xfn:h@5: A5 extern-object slice length/offset not proven within its slice at external call 'extb'"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:h\" 0 0 t ((0 \"xfn:h\") (12 4 8) (28 6 6) (5 \"s\" \"rt_prim_oob\") (4 6 -1) (9 \"extb\") (11 4 8) (21)) (s3-8a-pp (sp (0 1 0))) (ev 1 (air-fn \"h\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (15 7 \"xeo_g_u\") (4 6 16) (9 \"xfn:h\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (slice-params (\"xfn:h\" (0 1 0))) (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "slice-length-shrunk" "x86-64-none" (list "--allow-extern-object" "g_u:16:8" "--allow-extern-leaf" "extb:2:gpr:0:b1") "xfn:h@6: A5 extern-object slice length/offset not proven within its slice at external call 'extb'"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:h\" 0 0 t ((0 \"xfn:h\") (12 4 8) (28 6 6) (5 \"s\" \"rt_prim_oob\") (11 7 32) (12 6 32) (9 \"extb\") (11 4 8) (21)) (s3-8a-pp (sp (0 1 0))) (ev 1 (air-fn \"h\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (15 7 \"xeo_g_u\") (4 6 16) (9 \"xfn:h\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (slice-params (\"xfn:h\" (0 1 0))) (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "slice-length-two-helpers" "x86-64-none" (list "--allow-extern-object" "g_u:16:8" "--allow-extern-leaf" "extb:2:gpr:0:b1") "xfn:h@5: A3 call to 'xfn:h2': callee slice argument length is not proven within the enclosing slice"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:h2\" 0 0 t ((0 \"xfn:h2\") (12 4 8) (9 \"extb\") (11 4 8) (21)) (s3-8a-pp (sp (0 1 0))) (ev 1 (air-fn \"h2\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:h\" 0 0 t ((0 \"xfn:h\") (12 4 8) (28 6 6) (5 \"s\" \"rt_prim_oob\") (4 6 -1) (9 \"xfn:h2\") (11 4 8) (21)) (s3-8a-pp (sp (0 1 0))) (ev 1 (air-fn \"h\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (15 7 \"xeo_g_u\") (4 6 16) (9 \"xfn:h\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (slice-params (\"xfn:h2\" (0 1 0)) (\"xfn:h\" (0 1 0))) (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "struct-length-minus-one" "x86-64-none" (list "--allow-extern-leaf" "extb:2:gpr:0:b1") "xfn:h@5: A5 extern-object slice length/offset not proven within size 32 at external call 'extb'"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:h\" 0 0 t ((0 \"xfn:h\") (12 4 8) (28 7 7) (5 \"e\" \"rt_prim_oob\") (4 6 -1) (9 \"extb\") (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (air-fn \"h\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"xfn:h\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "slice-length-minus-one-a64" "aarch64-none" (list "--allow-extern-object" "g_u:16:8" "--allow-extern-leaf" "extb:2:gpr:0:b1") "h@6: A5 extern-object slice length/offset not proven within its slice at external call 'extb'"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"h\" 0 0 t ((lbl \"h\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cmp-i 1 0) (bcond \"lt\" \"rt_prim_oob\") (movn 1 0 0) (bl \"extb\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) (s3-8a-pp (sp (0 1 0))) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (6 (call \"extb\") 1))) (air-fn \"h\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls)))) (\"f\" 0 0 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 \"xeo_g_u\") (movz 1 16 0) (bl \"h\") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (5 (call \"h\") 1))) (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (slice-params (\"h\" (0 1 0))) (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")))
+
+;;; Dumps built from their parts, written with `'` for the double quote.
+
+(def- fl-q ((s str)) -> str (s/replace-all s "'" "\""))
+(def- fl-nums ((i i64) (n i64) (acc str)) -> str (if (fx>= i n) acc (fl-nums (fx+ i 1) n (cat acc " (" (str i) " i64 gpr " (str i) ")"))))
+(def- fl-i64s ((n i64) (acc str)) -> str (if (fx<= n 0) acc (fl-i64s (fx- n 1) (cat acc " i64"))))
+(def- fl-ev ((nm str) (np i64)) -> str
+  (cat "(air-fn '" nm "') (tier2-v1 (sig (params" (fl-i64s np "") ") (rets i64) legacy) (layout" (fl-nums 0 np "") ") 0 0 (entry-copy 0 0) (calls))"))
+;; Function `nm` with header `hdr` and `np` parameters; `calls` lists the AArch64 call sites.
+(def- fl-xf ((nm str) (body str) (hdr str) (np i64)) -> str (cat " ('xfn:" nm "' 0 0 t ((0 'xfn:" nm "') " body ") " hdr " (ev 1 " (fl-ev nm np) "))"))
+(def- fl-af ((nm str) (body str) (hdr str) (np i64) (calls str)) -> str
+  (cat " ('" nm "' 0 0 t ((lbl '" nm "') " body ") " hdr " (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls" calls ")) " (fl-ev nm np) "))"))
+;; A slice in arguments 0 and 1, a struct in argument 0, and the metadata that says so for `f`.
+(def- fl-sl () -> str "(s3-8a-pp (sp (0 1 1)))")
+(def- fl-st () -> str "(s3-8a-pp (0 's' 32 '9233a68d3297bd1b' 1))")
+(def- fl-sm ((fns str)) -> str (cat " (s3-8a-meta (slice-params" fns "))"))
+(def- fl-pm ((f str)) -> str (cat " (s3-8a-meta (ptr-params ('" f "' (0 's' 32 '9233a68d3297bd1b' 1))))"))
+(def- fl-eo () -> str " (s3-8a-meta (extern-objects ('xeo_g_u' 'g_u' 16 8 0 0 'xa_dsig_g_u_7ceae878a6577d65' '3:u64' 2) ('xeo___bss_start' '__bss_start' 0 8 1 1 '' '' 0)))")
+(def- fl-eos () -> str "g_u:16:8,__bss_start:0:8:mut:linker")
+(def- fl-dx ((fns str) (rest str)) -> str (fl-q (cat "(xa-air-mir-dump-v2 'x64-alien-s' nil nil (" fns ")" rest ")")))
+(def- fl-da ((fns str) (rest str)) -> str (fl-q (cat "(xa-air-a64-mir-dump-v2 'a64-alien-s' nil nil (" fns ")" rest ")")))
+(def- fl-sys () -> str " (syscall-abi 'linux-syscall')")
+(def- fl-no-bound () -> str "A2/A3 slice access not proven within enclosing slice bounds [0, len)")
+
+;; A shift by zero leaves the x86-64 flags alone, so a branch after it still tests the older comparison.
+(def- fl-shift ((op i64)) -> (list (vec any))
+  (let* ((n (str op)) (oob "'rt_prim_oob')") (sl (lambda ((b str)) -> str (fl-dx (fl-xf "f" b (fl-sl) 3) (fl-sm " ('xfn:f' (0 1 1))")))))
+    (list
+      (vec (cat "shift-by-zero-sign-" n) "x86-64-none" nil (cat "xfn:f@8: " (fl-no-bound))
+        (funcall sl (cat "(28 6 6) (5 's' " oob " (" n " 2 0) (5 's' " oob " (22 2 6) (5 'ge' " oob " (4 0 65) (41 7 2 0) (21)")))
+      (vec (cat "shift-by-zero-jne-" n) "x86-64-none" nil (cat "xfn:f@7: " (fl-no-bound))
+        (funcall sl (cat "(163 1 1) (28 1 1) (5 'ne' " oob " (" n " 2 0) (5 'ne' " oob " (4 0 65) (41 7 2 0) (21)")))
+      (vec (cat "shift-by-zero-extern-" n) "x86-64-none" (list "--allow-extern-object" (fl-eos)) "xfn:f@8: A4/A5 out-of-bounds access on xeo_g_u at [-9223372036854775808, +1) vs size 16"
+        (fl-dx (fl-xf "f" (cat "(15 7 'xeo_g_u') (28 6 6) (5 's' " oob " (" n " 2 0) (5 's' " oob " (10 2 16) (5 'ge' " oob " (40 0 7 2 0) (21)") "nil" 3) (fl-eo)))
+      (vec (cat "sign test after a shift by one, op " n) "x86-64-none" nil ""
+        (funcall sl (cat "(28 6 6) (5 's' " oob " (" n " 2 1) (5 's' " oob " (22 2 6) (5 'ge' " oob " (4 0 65) (41 7 2 0) (21)")))
+      (vec (cat "sign test of the same register around a shift by zero, op " n) "x86-64-none" nil ""
+        (funcall sl (cat "(28 2 2) (" n " 2 0) (5 's' " oob " (22 2 6) (5 'ge' " oob " (4 0 65) (41 7 2 0) (21)"))))))
+
+;; Only a plain address load may name an extern object or pointer table.
+(def- fl-stray-a64 ((tag str) (ins str)) -> vec
+  (vec (cat "stray-label-" tag) "aarch64-none" (list "--allow-extern-object" (fl-eos)) (fl-q (cat "f@1: A4/A5 pointer-table or extern-object label outside a plain address load: " ins))
+    (fl-da (fl-af "f" (cat ins " (ldr-x 0 0 4096) (ret)") "nil" 0 "") (fl-eo))))
+(def- fl-stray-x64 ((tag str) (ins str)) -> vec
+  (vec (cat "stray-label-" tag) "x86-64-none" (list "--allow-extern-object" (fl-eos)) (fl-q (cat "xfn:f@1: A4/A5 pointer-table or extern-object label outside a plain address load: " ins))
+    (fl-dx (fl-xf "f" (cat ins " (21)") "nil" 0) (fl-eo))))
+(def- fl-mutants-labels () -> (list (vec any))
+  (list (fl-stray-a64 "add" "(adr-lbl-add 0 'xeo_g_u' 0)") (fl-stray-a64 "load-linker" "(adr-ldr-x 0 'xeo___bss_start')") (fl-stray-a64 "load-undeclared" "(adr-ldr-x 0 'xeo_nope')")
+        (fl-stray-a64 "load-undeclared-table" "(adr-ldr-x 0 'xpt_nope')") (fl-stray-a64 "store" "(adr-str-x 0 'xeo_g_u')") (fl-stray-a64 "call" "(bl 'xeo_g_u')") (fl-stray-a64 "extra-operand" "(adr-lbl 0 'xeo_g_u' 'xeo_g_u')")
+        (fl-stray-x64 "load-x64" "(16 0 'xeo_g_u')") (fl-stray-x64 "load-undeclared-table-x64" "(16 0 'xpt_nope')") (fl-stray-x64 "call-x64" "(9 'xeo_g_u')")))
+
+;; A checked index waits in a stack slot while a helper, the kernel, or firmware gets the address of that slot. Register `src`
+;; carries the address into the helper.
+(def- fl-a64-in () -> str "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (stp-off 20 31 29 -2) (mov-rr 20 0) (cmp-i 1 16) (bcond 'lt' 'rt_prim_oob') (cmp-i 2 16) (bcond 'cs' 'rt_prim_oob') (str-x 2 31 8) ")
+(def- fl-a64-out () -> str "(ldr-x 2 31 8) (ldr-rb 0 20 2 0) (ldur-x 20 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)")
+(def- fl-a64-slot ((tag str) (tgt str) (flag str) (helper str) (body str) (calls str) (idx i64) (rest str)) -> vec
+  (vec tag tgt (list flag) (if (fx< idx 0) "" (cat "f@" (str idx) ": " (fl-no-bound)))
+    (fl-da (cat helper (fl-af "f" (cat (fl-a64-in) body (fl-a64-out)) (fl-sl) 3 calls)) (cat rest (fl-sm " ('f' (0 1 1))")))))
+(def- fl-x64-slot ((tag str) (helper str) (hdrs str) (addr i64) (idx i64)) -> vec
+  (vec tag "x86-64-linux" (list "--allow-syscall") (cat "xfn:f@" (str idx) ": " (fl-no-bound))
+    (fl-dx (cat helper (fl-xf "f" (cat "(18 3) (18 12) (1 12 7) (10 6 16) (5 'l' 'rt_prim_oob') (10 2 16) (5 'ae' 'rt_prim_oob') (12 4 24) (3 4 8 2) (14 " (str addr) " 4 8) (9 'xfn:g') (2 2 4 8) (40 0 12 2 0) (11 4 24) (19 12) (19 3) (21)") (fl-sl) 3))
+      (cat (fl-sys) (fl-sm (cat hdrs " ('xfn:f' (0 1 1))"))))))
+(def- fl-x64-read ((src i64)) -> str
+  (fl-xf "g" (cat "(4 0 0) (1 6 " (str src) ") (163 7 7) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) (21)") "nil" 0))
+(def- fl-fw ((op str)) -> (list (vec any))
+  (let ((g (fl-af "g" (cat "(mov-rr 1 0) (movz 0 1 0) (movz 2 0 0) (movz 3 0 0) (" op " 0) (ret)") "nil" 1 "")) (b (lambda ((a str)) -> str (cat "(movz 0 1 0) " a " (movz 2 0 0) (movz 3 0 0) (" op " 0) "))))
+    (list (fl-a64-slot (cat op "-writes-index") "aarch64-none" "--allow-priv-isa" "" (funcall b "(add-i 1 31 8)") "" 17 "")
+          (fl-a64-slot (cat op "-in-helper-writes-index") "aarch64-none" "--allow-priv-isa" g "(add-i 0 31 8) (bl 'g') " " (12 (call 'g') 1)" 14 "")
+          (fl-a64-slot (cat op "-changes-x9") "aarch64-none" "--allow-priv-isa" "" (cat "(mov-rr 9 2) " (funcall b "(movz 1 0 0)") "(ldr-rb 0 20 9 0) ") "" 17 "")
+          (fl-a64-slot (cat "an index kept across " op) "aarch64-none" "--allow-priv-isa" "" (funcall b "(movz 1 0 0)") "" -1 ""))))
+(def- fl-mutants-kernel () -> (list (vec any))
+  (let* ((z "(movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (movz 4 0 0) (movz 5 0 0) (svc 0) (ret)") (zx "(163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) (21)")
+         (g0 (fl-af "g" (cat "(movz 8 63 0) " z) "nil" 0 "")) (g19 (fl-af "g" (cat "(movz 8 63 0) (mov-rr 0 19) " z) "nil" 0 ""))
+         (st (lambda ((tag str) (need str) (body str)) -> vec (vec tag "x86-64-linux" (list "--allow-syscall") need (fl-dx (fl-xf "f" (cat "(28 7 7) (5 'e' 'rt_prim_oob') (4 0 1) " body " " zx) (fl-st) 1) (cat (fl-sys) (fl-pm "xfn:f")))))))
+    (append
+      (list
+        (fl-x64-slot "syscall-in-helper-writes-index" (fl-x64-read 7) "" 7 13)
+        (fl-x64-slot "syscall-in-helper-writes-index-rbx" (fl-x64-read 3) "" 3 13)
+        (fl-a64-slot "syscall-in-helper-writes-index-a64" "aarch64-linux" "--allow-syscall" g0 "(add-i 0 31 8) (bl 'g') " " (12 (call 'g') 1)" 14 (fl-sys))
+        (fl-a64-slot "syscall-in-helper-writes-index-x19-a64" "aarch64-linux" "--allow-syscall" g19 "(add-i 19 31 8) (bl 'g') " " (12 (call 'g') 1)" 14 (fl-sys))
+        ;; A helper without a header passes the address on to one that writes through its slice.
+        (fl-x64-slot "helper-slice-writes-index"
+          (cat (fl-xf "h" "(28 6 6) (5 'le' 'rt_prim_oob') (10 6 8) (5 'l' 'rt_prim_oob') (4 0 100000) (3 7 0 0) (21)" (fl-sl) 2) (fl-xf "g" "(12 4 8) (4 6 8) (9 'xfn:h') (11 4 8) (21)" "nil" 0)) " ('xfn:h' (0 1 1))" 7 13)
+        ;; The kernel gets a stack buffer and a pointer, so it may write that pointer into the buffer.
+        (vec "syscall-writes-pointer" "x86-64-linux" (list "--allow-syscall") "xfn:f@12: A1/A3 memory access through untracked/corrupted pointer derivation (ext-call-ret)"
+          (fl-dx (fl-xf "f" "(12 4 24) (1 6 7) (163 0 0) (3 4 8 0) (14 7 4 8) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) (2 1 4 8) (2 0 1 4000) (11 4 24) (21)" (fl-st) 1) (cat (fl-sys) (fl-pm "xfn:f"))))
+        (funcall st "syscall-pointer-sum" "xfn:f@11: A1/A3 poisoned pointer (ptr+ptr) passed to a system call" "(1 6 7) (23 6 7) (163 7 7)")
+        (funcall st "syscall-stack-plus-pointer" "xfn:f@14: A1/A3 stack address with an unbounded offset derived from a tracked pointer passed to a system call" "(1 6 7) (27 6 0) (14 1 4 0) (23 1 6) (1 6 1) (163 7 7)"))
+      (append (fl-fw "hvc") (fl-fw "smc")))))
+;; No address may go to a system register or an I/O port, and what a system register returns is no plain integer: it can't be
+;; an address, and it can't reach memory, from where it would come back as one.
+(def- fl-sys-flags () -> (list str) (list "--allow-priv-isa" "--allow-extern-object" (fl-eos)))
+(def- fl-sys-to () -> str " written to a system register or I/O port")
+;; The struct is register 7 (x0 on AArch64), and register 6 (x1) holds a plain address.
+(def- fl-sx ((tag str) (need str) (body str)) -> vec
+  (vec tag "x86-64-none" (fl-sys-flags) (if (equal need "") "" (cat "xfn:f@" need)) (fl-dx (fl-xf "f" (cat "(28 7 7) (5 'e' 'rt_prim_oob') " body " (21)") (fl-st) 2) (fl-pm "xfn:f"))))
+(def- fl-sa ((tag str) (need str) (body str)) -> vec
+  (vec (cat tag "-a64") "aarch64-none" (fl-sys-flags) (if (equal need "") "" (cat "f@" need)) (fl-da (fl-af "f" (cat "(cbz 0 'rt_prim_oob') " body " (ret)") (fl-st) 2 "") (fl-pm "f"))))
+;; Each way a value read into register 0 may take through plain memory at register 6 or x1 and back.
+(def- fl-sys-trips () -> (list (vec any))
+  (let* ((s "A1/A3 tracked pointer stored into non-frame memory") (x (lambda ((tag str) (rd str)) -> (list vec)
+           (list (fl-sx (cat tag "-store") (cat "4: " s) (cat rd " (3 6 0 0) (2 1 6 0) (2 0 1 4000)")) (fl-sx (cat tag "-xchg") (cat "4: " s) (cat rd " (73 6 0 0) (2 1 6 0) (2 0 1 4000)"))
+                 (fl-sx (cat tag "-halves") (cat "4: " s) (cat rd " (136 6 0 0) (35 0 32) (136 6 4 0) (2 1 6 0) (2 0 1 4000)"))
+                 (fl-sx (cat tag "-address") "4: A1/A3 memory access through untracked/corrupted pointer derivation (system-register)" (cat rd " (2 0 0 4000)")))))
+         (a (lambda ((tag str) (rd str)) -> (list vec)
+              (list (fl-sa (cat tag "-store") (cat "3: " s) (cat rd " (str-x 9 1 0) (ldr-x 9 1 0) (ldr-x 0 9 4000)")) (fl-sa (cat tag "-stlr") (cat "3: " s) (cat rd " (stlr-x 9 1) (ldar-x 9 1) (ldr-x 0 9 4000)"))
+                    (fl-sa (cat tag "-swap") (cat "3: " s) (cat rd " (swpal-x 9 10 1) (ldr-x 9 1 0) (ldr-x 0 9 4000)")) (fl-sa (cat tag "-halves") (cat "3: " s) (cat rd " (str-w 9 1 0) (ubfm 9 9 32 63) (str-w 9 1 4) (ldr-x 9 1 0) (ldr-x 0 9 4000)"))
+                    (fl-sa (cat tag "-address") "3: A1/A3 memory access through untracked/corrupted pointer derivation (system-register)" (cat rd " (ldr-x 0 9 4000)"))))))
+    (append (funcall x "cr3" "(433 0 3)") (append (funcall x "rdmsr" "(233)") (append (funcall x "task-register" "(428 0)")
+      (append (funcall a "ttbr0" "(mrs-sysreg 9 16640)") (append (funcall a "tpidr-el0" "(mrs-sysreg 9 24194)") (funcall a "tpidr-el1" "(mrs-sysreg 9 18052)"))))))))
+(def- fl-mutants-sysreg () -> (list (vec any))
+  (let ((p (cat "A1/A3 tracked pointer" (fl-sys-to))) (y (cat "A1/A3 poisoned pointer (pointer-arith)" (fl-sys-to))) (k (cat "A1/A3 stack address" (fl-sys-to)))
+        (o (lambda ((tag str) (reg str)) -> vec
+             (vec (cat "object-to-" tag "-a64") "aarch64-none" (fl-sys-flags) (cat "f@2: A1/A3 tracked pointer" (fl-sys-to))
+               (fl-da (fl-af "f" (cat "(adr-lbl 0 'xeo_g_u') (msr-sysreg 0 " reg ") (mrs-sysreg 1 " reg ") (str-x 1 2 0) (ldr-x 1 2 0) (ldr-x 0 1 4000) (ret)") "nil" 3 "") (fl-eo))))))
+    (append
+      (list
+        (fl-sx "pointer-to-cr3" (cat "3: " p) "(434 3 7) (433 0 3) (3 6 0 0) (2 1 6 0) (2 0 1 4000)")
+        (fl-sx "pointer-to-msr" (cat "7: " p) "(4 1 3221225729) (1 0 7) (1 2 7) (35 2 32) (234) (233) (34 2 32) (25 0 2) (3 6 0 0) (2 1 6 0) (2 0 1 4000)")
+        (fl-sx "pointer-high-half-to-msr" (cat "6: " y) "(4 1 3221225729) (163 0 0) (56 2 7) (234)")
+        (fl-sx "pointer-to-task-register" (cat "3: " p) "(429 7)")
+        (fl-sx "pointer-low-half-to-port" (cat "5: " y) "(4 2 3320) (56 0 7) (232) (229)")
+        (fl-sx "stack-address-to-cr3" (cat "4: " k) "(14 0 4 -8) (434 3 0) (163 0 0)")
+        ;; A value that came from a system register may go back, but not with a pointer mixed in.
+        (fl-sx "pointer-mixed-with-control-register" (cat "5: " y) "(433 0 4) (25 0 7) (434 4 0) (163 0 0)")
+        (fl-sx "pointer-joined-with-control-register" (cat "8: A1/A3 poisoned pointer (merge)" (fl-sys-to)) "(433 0 4) (28 6 6) (5 's' 1) (56 0 7) (0 1) (434 4 0) (163 0 0)")
+        (fl-sa "pointer-to-ttbr0" (cat "2: " p) "(msr-sysreg 0 16640) (mrs-sysreg 9 16640) (str-x 9 1 0) (ldr-x 9 1 0) (ldr-x 0 9 4000)")
+        (fl-sa "pointer-to-tpidr-el0" (cat "2: " p) "(msr-sysreg 0 24194) (mrs-sysreg 9 24194) (stlr-x 9 1) (ldar-x 9 1) (ldr-x 0 9 4000)")
+        (fl-sa "pointer-to-tpidr-el1" (cat "2: " p) "(msr-sysreg 0 18052) (mrs-sysreg 9 18052) (str-x 9 1 0) (ldr-x 9 1 0) (ldr-x 0 9 4000)")
+        (fl-sa "pointer-half-to-tpidr-el1" (cat "3: " y) "(ubfm 9 0 32 63) (msr-sysreg 9 18052)")
+        (fl-sa "stack-address-to-tpidr-el1" (cat "3: " k) "(add-i 9 31 0) (msr-sysreg 9 18052)")
+        (funcall o "ttbr0" "16640") (funcall o "tpidr-el0" "24194") (funcall o "tpidr-el1" "18052")
+        (fl-sx "a control register updated in place" "" "(433 0 4) (32 0 16) (31 0 -129) (434 4 0) (433 0 3) (31 0 4095) (434 3 0) (163 0 0)")
+        (fl-sx "a model-specific register updated in place" "" "(4 1 3221225600) (233) (34 2 32) (25 0 2) (32 0 1) (1 2 0) (35 2 32) (234) (163 0 0)")
+        (fl-sx "a system register returned as a number" "" "(433 0 2)")
+        (fl-sa "a system register updated in place" "" "(mrs-sysreg 9 16642) (orr-bm 9 9 57 0) (msr-sysreg 9 16642) (movz 0 0 0)"))
+      (fl-sys-trips))))
+;; A string instruction moves its pointers by the count, so a count computed from the struct's address turns a plain address
+;; into the struct's.
+(def- fl-str ((ops (list str))) -> (list (vec any))
+  (if (null ops) nil
+    (let* ((op (car ops)) (w8 (or (equal op "55") (equal op "244"))) (sh (if w8 "(35 1 3) " "")) (b (cat "A1/A3 string op " op " with a count computed from a tracked pointer"))
+           (u (cat "A1/A3 string op " op " on a stack address with an unbounded offset derived from a tracked pointer")) (i (lambda ((n i64)) -> str (str (if w8 (fx+ n 1) n)))))
+      (append
+        (list
+          (fl-sx (cat "count-from-pointer-" op) (cat (funcall i 7) ": " b (if w8 " (pointer-arith)" " (pointer)")) (cat "(1 1 7) (24 1 6) " sh "(1 7 6) (163 0 0) (" op ") (2 0 7 4000)"))
+          (fl-sx (cat "count-is-pointer-" op) (cat "5: " b " (pointer)") (cat "(1 1 7) (1 7 6) (" op ")"))
+          (vec (cat "count-is-object-" op) "x86-64-none" (fl-sys-flags) (cat "xfn:f@4: " b " (pointer)") (fl-dx (fl-xf "f" (cat "(15 1 'xeo_g_u') (163 0 0) (1 7 6) (" op ") (2 0 7 4000) (21)") "nil" 2) (fl-eo)))
+          (fl-sx (cat "stack-plus-pointer-destination-" op) (cat "9: " u) (cat "(56 1 7) (14 7 4 0) (23 7 1) (4 1 1) (163 0 0) (1 6 7) (" op ")")))
+        ;; Another check rejects every `rep stos` (243, 244), even with a plain count.
+        (append (if (or (equal op "54") (equal op "55"))
+                  (list (fl-sx (cat "stack-plus-pointer-source-" op) (cat "9: " u) (cat "(56 1 7) (1 7 6) (14 6 4 0) (23 6 1) (4 1 1) (163 0 0) (" op ")"))
+                        (fl-sx (cat "a plain address moved by a plain count, op " op) "" (cat "(1 2 7) (1 7 6) (4 1 4) (163 0 0) (" op ") (2 0 7 8) (2 0 2 8)"))) nil)
+          (fl-str (cdr ops)))))))
+;; `lidt` and `lgdt` read 10 bytes.
+(def- fl-desc ((ops (list str))) -> (list (vec any))
+  (if (null ops) nil
+    (let* ((op (car ops)) (e (lambda ((tag str) (need str) (body str)) -> vec (vec (cat tag op) "x86-64-none" (fl-sys-flags) need (fl-dx (fl-xf "f" (cat body " (21)") "nil" 2) (fl-eo)))))
+           (st (lambda ((tag str) (need str) (body str) (hdr str) (rest str)) -> vec (vec (cat tag op) "x86-64-none" (fl-sys-flags) need (fl-dx (fl-xf "f" (cat body " (21)") hdr 2) rest))))
+           (sl (fl-sm " ('xfn:f' (0 1 1))")) (d (cat " (" op " 0)")))
+      (append
+        (list
+          (funcall e "descriptor-past-object-" "xfn:f@3: A4/A5 out-of-bounds access on xeo_g_u at [8, +10) vs size 16" (cat "(15 0 'xeo_g_u') (11 0 8)" d))
+          (funcall e "descriptor-at-linker-symbol-" "xfn:f@2: A5 direct memory access through zero-size :linker symbol xeo___bss_start without verified link-range hi - lo bound" (cat "(15 0 'xeo___bss_start')" d))
+          (funcall st "descriptor-null-unchecked-" "xfn:f@2: null-unchecked access on (ptr s)" (cat "(1 0 7)" d) (fl-st) (fl-pm "xfn:f"))
+          (funcall st "descriptor-past-struct-" "xfn:f@5: A1/A3 out-of-bounds access on (ptr s) [24..34] vs size 32" (cat "(28 7 7) (5 'e' 'rt_prim_oob') (1 0 7) (11 0 24)" d) (fl-st) (fl-pm "xfn:f"))
+          (funcall st "descriptor-short-slice-" (cat "xfn:f@4: " (fl-no-bound)) (cat "(10 6 9) (5 'l' 'rt_prim_oob') (1 0 7)" d) (fl-sl) sl)
+          (funcall st "descriptor-tainted-address-" "xfn:f@4: A1/A3 memory access through untracked/corrupted pointer derivation (pointer-arith)" (cat "(28 7 7) (5 'e' 'rt_prim_oob') (56 0 7)" d) (fl-st) (fl-pm "xfn:f"))
+          (funcall e "a descriptor inside an object, op " "" (cat "(15 0 'xeo_g_u') (11 0 6)" d " (163 0 0)"))
+          (funcall st "a descriptor in a checked slice, op " "" (cat "(10 6 10) (5 'l' 'rt_prim_oob') (1 0 7)" d " (163 0 0)") (fl-sl) sl))
+        (fl-desc (cdr ops))))))
+;; The CPU copies those 10 bytes to a system register, so none of them may come from a spilled address. In the bodies, `@` is
+;; the `lidt` or `lgdt` from register 0.
+(def- fl-desc-bytes ((ops (list str))) -> (list (vec any))
+  (if (null ops) nil
+    (let* ((op (car ops)) (q (cat "(" op " 0)")) (r " in a descriptor loaded into a system register") (p (cat "A1/A3 tracked pointer" r)) (k (cat "A1/A3 stack address" r)) (y (lambda ((w str)) -> str (cat "A1/A3 poisoned pointer (" w ")" r)))
+           (v (lambda ((tag str) (need str) (fns str) (rest str)) -> vec (vec (cat tag op) "x86-64-none" (fl-sys-flags) need (s/replace-all (fl-dx fns rest) "@" q))))
+           (e (lambda ((tag str) (need str) (b str)) -> vec (funcall v tag (if (equal need "") "" (cat "xfn:f@" need)) (fl-xf "f" (cat "(18 5) (1 5 4) (20 0) (12 4 88) (15 1 'xeo_g_u') " b " (1 4 5) (19 5) (163 0 0) (163 1 1) (163 2 2) (21)") "nil" 2) (fl-eo))))
+           (st (lambda ((tag str) (need str) (b str)) -> vec (funcall v tag (cat "xfn:f@" need) (fl-xf "f" (cat "(28 7 7) (5 'e' 'rt_prim_oob') (18 5) (1 5 4) (20 0) (12 4 88) " b " (1 4 5) (19 5) (163 0 0) (21)") (fl-st) 1) (fl-pm "xfn:f"))))
+           (g (fl-xf "g" "(1 0 7) @ (163 0 0) (21)" "nil" 1)))
+      (append
+        (list
+          (funcall e "descriptor-base-is-object-" (cat "8: " p) "(3 5 -94 1) (14 0 5 -96) @")
+          (funcall e "descriptor-last-byte-" (cat "8: " p) "(3 5 -87 1) (14 0 5 -96) @") (funcall e "descriptor-first-byte-" (cat "8: " p) "(3 5 -96 1) (14 0 5 -89) @")
+          (funcall e "descriptor-base-is-stack-address-" (cat "9: " k) "(14 2 5 -80) (3 5 -88 2) (14 0 5 -90) @")
+          (funcall v "descriptor-pushed-" (cat "xfn:f@4: " p) (fl-xf "f" "(15 1 'xeo_g_u') (18 1) (1 0 4) @ (19 1) (163 0 0) (163 1 1) (21)" "nil" 0) (fl-eo))
+          (funcall e "descriptor-partly-overwritten-" (cat "9: " (funcall y "slot-ov")) "(3 5 -88 1) (144 5 -88 6) (14 0 5 -96) @")
+          (funcall e "descriptor-at-index-" (cat "11: " p) "(3 5 -80 1) (10 6 8) (5 'ae' 'rt_prim_oob') (14 0 5 -96) (23 0 6) @")
+          (funcall e "descriptor-on-one-path-" (cat "13: " (funcall y "merge")) "(163 0 0) (3 5 -88 0) (28 6 6) (5 's' 1) (3 5 -88 1) (0 1) (14 0 5 -96) @")
+          (funcall v "descriptor-aliases-escaped-frame-" (cat "xfn:f@7: " p) (fl-xf "f" "(12 4 40) (15 1 'xeo_g_u') (3 4 8 1) (14 2 4 0) (3 6 0 2) (1 0 7) @ (11 4 40) (21)" "nil" 2) (fl-eo))
+          (funcall st "descriptor-base-is-struct-" (cat "9: " p) "(3 5 -94 7) (14 0 5 -96) @")
+          (funcall st "descriptor-half-of-struct-" (cat "10: " (funcall y "pointer-arith")) "(56 1 7) (3 5 -94 1) (14 0 5 -96) @")
+          (funcall v "descriptor-in-helper-" (cat "xfn:f@8: in call to xfn:g@2: " p) (cat g (fl-xf "f" "(18 5) (1 5 4) (20 0) (12 4 88) (15 1 'xeo_g_u') (3 5 -88 1) (14 7 5 -96) (9 'xfn:g') (1 4 5) (19 5) (163 1 1) (21)" "nil" 0)) (fl-eo))
+          (funcall v "descriptor-slice-in-helper-" "xfn:f@9: A3 call to 'xfn:h': stack slice argument covers a spilled tracked pointer"
+            (cat (fl-xf "h" "(10 6 10) (5 'l' 'rt_prim_oob') (1 0 7) @ (163 0 0) (21)" (fl-sl) 2) (fl-xf "f" "(18 5) (1 5 4) (20 0) (12 4 88) (15 1 'xeo_g_u') (3 5 -88 1) (14 7 5 -96) (4 6 10) (9 'xfn:h') (1 4 5) (19 5) (163 1 1) (21)" "nil" 0)) (cat " (s3-8a-meta (slice-params ('xfn:h' (0 1 1)))" (sub (fl-eo) 13 (len (fl-eo)))))
+          (funcall e "a descriptor between spilled pointers, op " "" "(3 5 -96 1) (3 5 -78 1) (144 5 -88 6) (3 5 -86 7) (14 0 5 -88) @")
+          (funcall e "a descriptor over a cleared spill, op " "" "(3 5 -88 1) (3 5 -88 7) (14 0 5 -96) @")
+          (funcall e "a descriptor base from a system register, op " "" "(433 0 3) (32 0 16) (3 5 -94 0) (14 0 5 -96) @")
+          (funcall v "a clean descriptor in a helper, op " "" (cat g (fl-xf "f" "(18 5) (1 5 4) (20 0) (12 4 88) (15 1 'xeo_g_u') (3 5 -80 1) (144 5 -96 6) (3 5 -94 6) (14 7 5 -96) (9 'xfn:g') (1 4 5) (19 5) (163 1 1) (21)" "nil" 2)) (fl-eo)))
+        (fl-desc-bytes (cdr ops))))))
+;; `ldmxcsr` (477) copies 4 bytes to MXCSR and `stmxcsr` (476) stores them as a plain number, so no address may be among them, not
+;; even one that came from a system register.
+(def- fl-mxcsr () -> (list (vec any))
+  (let* ((r " in a word loaded into MXCSR") (p (cat "A1/A3 tracked pointer" r)) (y (lambda ((w str)) -> str (cat "A1/A3 poisoned pointer (" w ")" r)))
+         (v (lambda ((tag str) (need str) (fns str)) -> vec (vec (cat "mxcsr-" tag) "x86-64-none" (fl-sys-flags) (cat "xfn:f@" need) (fl-dx fns (fl-eo)))))
+         (e (lambda ((tag str) (need str) (b str)) -> vec (funcall v tag need (fl-xf "f" (cat "(18 5) (1 5 4) (20 0) (12 4 88) (15 1 'xeo_g_u') " b " (1 4 5) (19 5) (163 0 0) (163 1 1) (163 2 2) (21)") "nil" 2)))))
+    (list
+      (funcall e "low-half" (cat "7: " p) "(3 5 -88 1) (477 5 -88) (142 5 -80 0) (476 5 -80) (2 0 5 -80) (2 0 0 4000)")
+      (funcall e "high-half" (cat "7: " p) "(3 5 -88 1) (477 5 -84)")
+      (funcall e "first-byte" (cat "7: " p) "(3 5 -88 1) (477 5 -91)")
+      (funcall e "last-byte" (cat "7: " p) "(3 5 -88 1) (477 5 -81)")
+      (funcall e "stack-address" (cat "8: A1/A3 stack address" r) "(14 2 5 -80) (3 5 -88 2) (477 5 -88)")
+      (funcall e "system-register-value" (cat "8: A1/A3 system register value" r) "(433 0 3) (3 5 -88 0) (477 5 -88)")
+      (funcall e "partly-overwritten" (cat "8: " (funcall y "slot-ov")) "(3 5 -88 1) (144 5 -88 6) (477 5 -88)")
+      (funcall e "at-index" (cat "11: " p) "(3 5 -80 1) (10 6 8) (5 'ae' 'rt_prim_oob') (14 0 5 -88) (23 0 6) (477 0 0)")
+      (funcall v "aliases-escaped-frame" (cat "7: " p) (fl-xf "f" "(12 4 40) (15 1 'xeo_g_u') (3 4 8 1) (14 2 4 0) (3 6 0 2) (1 0 7) (477 0 0) (11 4 40) (21)" "nil" 2))
+      (funcall v "in-helper" (cat "8: in call to xfn:g@2: " p)
+        (cat (fl-xf "g" "(1 0 7) (477 0 0) (163 0 0) (21)" "nil" 1) (fl-xf "f" "(18 5) (1 5 4) (20 0) (12 4 88) (15 1 'xeo_g_u') (3 5 -88 1) (14 7 5 -88) (9 'xfn:g') (1 4 5) (19 5) (163 1 1) (21)" "nil" 0)))
+      (funcall e "past-object" "6: A4/A5 out-of-bounds access on xeo_g_u at [14, +4) vs size 16" "(477 1 14)")
+      (funcall e "stored-to-read-only-object" "6: A4/A5 write to read-only xeo_g_u" "(476 1 0)"))))
+;; A port hands back a plain number, so what a system register returned may not go there. Ports 230 to 232 take 1, 2, and 4 bytes.
+(def- fl-ports ((ops (list i64))) -> (list (vec any))
+  (if (null ops) nil
+    (let* ((o (str (car ops))) (i (str (fx- (car ops) 3))) (t (cat "system-register-to-port-" o)) (n (cat "A1/A3 system register value" (fl-sys-to))))
+      (append
+        (list
+          (fl-sx t (cat "5: " n) (cat "(433 0 3) (4 2 3320) (" o ") (" i ") (3 6 0 0) (2 1 6 0) (2 0 1 4000)"))
+          (fl-sx (cat t "-high-half") (cat "6: " n) (cat "(433 0 3) (35 0 32) (4 2 3320) (" o ") (" i ")"))
+          (fl-sx (cat t "-through-stack") (cat "11: " n) (cat "(18 5) (1 5 4) (20 0) (12 4 88) (433 0 3) (3 5 -88 0) (2 0 5 -88) (4 2 3320) (" o ") (1 4 5) (19 5) (163 0 0)"))
+          (fl-sx (cat "plain numbers through a port, op " o) "" (cat "(1 0 6) (4 2 3320) (" o ") (" i ") (3 6 0 0) (163 0 0)")))
+        (fl-ports (cdr ops))))))
+;; Privileged code checks neither bounds nor write permission, so it gets no tracked pointer. `n` of a target is the index of
+;; its call instruction after three instructions of set-up.
+(def- fl-kernel-args ((ops (list str))) -> (list (vec any))
+  (if (null ops) nil
+    (let* ((op (car ops)) (x (equal op "syscall")) (svc (equal op "svc")) (sv (or x svc)) (tg (cond (x "x86-64-linux") (svc "aarch64-linux") (t "aarch64-none")))
+           (fl (append (list "--allow-extern-object" (fl-eos)) (list (if sv "--allow-syscall" "--allow-priv-isa")))) (sys (if sv (fl-sys) ""))
+           (pt (cat " (s3-8a-meta (ptr-tables ('xpt_t' 't' '" (if sv ".data.rel.ro" ".rodata.ptrs") "' 0 1 ((0 int '' 7)))))"))
+           (go (cond (x "(4 0 0) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53) ") (svc "(movz 8 63 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (movz 4 0 0) (movz 5 0 0) (svc 0) ") (t (cat "(movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (" op " 0) "))))
+           (at0 (if sv 8 5)) (lb (lambda ((l str)) -> str (if x (cat "(15 7 '" l "') ") (cat "(adr-lbl 0 '" l "') "))))
+           (m (lambda ((fns str) (rest str)) -> str (if x (fl-dx fns (cat sys rest)) (fl-da fns (cat sys rest))))) (nm (if x "xfn:" "")) (rt (if x "(21)" "(ret)"))
+           (fn (lambda ((n str) (b str) (h str) (np i64) (cl str)) -> str (if x (fl-xf n b h np) (fl-af n b h np cl))))
+           (one (lambda ((tag str) (what str) (at i64) (b str) (h str) (np i64) (rest str)) -> vec (vec (cat tag "-to-" op) tg fl (cat nm "f@" (str at) ": A1/A3 " what " passed to a system call") (funcall m (funcall fn "f" (cat b go rt) h np "") rest))))
+           (lo "extern-object or pointer-table address")
+           (f (if x (funcall fn "f" "(12 4 8) (9 'xfn:g') (2 0 0 4000) (11 4 8) (21)" "nil" 0 "") (funcall fn "f" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (bl 'g') (ldr-x 0 0 4000) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)" "nil" 0 " (3 (call 'g') 1)")))
+           (two (lambda ((tag str) (need str) (g str) (rest str)) -> vec (vec (cat tag op) tg fl (cat nm need) (funcall m (cat (funcall fn "g" g "nil" 0 "") f) rest)))))
+      (append
+        (list
+          (funcall one "table" lo at0 (funcall lb "xpt_t") "nil" 0 pt) (funcall one "object" lo at0 (funcall lb "xeo_g_u") "nil" 0 (fl-eo)) (funcall one "linker-symbol" lo at0 (funcall lb "xeo___bss_start") "nil" 0 (fl-eo))
+          (funcall one "struct" "tracked pointer" (fx- at0 1) "" (fl-st) 1 (fl-pm (cat nm "f"))) (funcall one "slice" "tracked pointer" (fx- at0 1) "" (fl-sl) 2 (fl-sm (cat " ('" nm "f' (0 1 1))")))
+          ;; A caller without a header uses what the call returned as an address.
+          (funcall two "object-in-helper-to-" (cat "g@" (str at0) ": A1/A3 " lo " passed to a system call") (cat (funcall lb "xeo_g_u") go rt) (fl-eo))
+          (funcall two "table-in-helper-to-" (cat "g@" (str at0) ": A1/A3 " lo " passed to a system call") (cat (funcall lb "xpt_t") go rt) pt)
+          (funcall two "spilled-object-returned-by-" (cat "f@" (if x "3" "4") ": A1/A3 memory access through untracked/corrupted pointer derivation (ext-call-ret)")
+            (if x (cat "(12 4 24) " (funcall lb "xeo_g_u") "(3 4 8 7) (14 7 4 8) " go "(11 4 24) (21)") (cat "(sub-i 31 31 16) " (funcall lb "xeo_g_u") "(str-x 0 31 8) (add-i 0 31 8) " go "(add-i 31 31 16) (ret)")) (fl-eo)))
+        (fl-kernel-args (cdr ops))))))
+;; The caller has no header and names no object. Its helper returns what a system register or an external leaf left there.
+(def- fl-mutants-callers () -> (list (vec any))
+  (let* ((r "A1/A3 memory access through untracked/corrupted pointer derivation (system-register)") (s "A1/A3 tracked pointer stored into non-frame memory")
+         (c "A1/A3 memory access through untracked/corrupted pointer derivation (ext-call-ret)") (e (list "--allow-extern-object" (fl-eos) "--allow-extern-leaf" "e0:0:gpr:0"))
+         (x (lambda ((tag str) (need str) (g str) (body str)) -> vec
+              (vec tag "x86-64-none" (fl-sys-flags) need (fl-dx (cat (fl-xf "g" g "nil" 0) (fl-xf "f" (cat "(12 4 8) (9 'xfn:g') " body " (11 4 8) (21)") "nil" 2) (fl-xf "k" "(28 7 7) (5 'e' 'rt_prim_oob') (2 0 7 0) (21)" (fl-st) 1)) (fl-pm "xfn:k")))))
+         (a (lambda ((tag str) (need str) (reg str) (body str)) -> vec
+              (vec (cat tag "-a64") "aarch64-none" (fl-sys-flags) need
+                (fl-da (cat (fl-af "g" (cat "(mrs-sysreg 0 " reg ") (ret)") "nil" 0 "") (fl-af "f" (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 19 29 -16) (mov-rr 19 1) (movz 6 0 0) (movz 7 0 0) (bl 'g') " body " (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)") "nil" 2 " (8 (call 'g') 1)")
+                         (fl-af "k" "(cbz 0 'rt_prim_oob') (ldr-x 0 0 0) (ret)" (fl-st) 1 "")) (fl-pm "k"))))))
+    (list
+      (funcall x "headerless-caller-cr3" (cat "xfn:f@3: " r) "(433 0 3) (21)" "(2 0 0 4000)")
+      (funcall x "headerless-caller-msr" (cat "xfn:f@3: " r) "(4 1 3221225729) (233) (34 2 32) (25 0 2) (21)" "(2 0 0 4000)")
+      (funcall x "headerless-store-cr3" (cat "xfn:g@2: " s) "(433 0 3) (3 6 0 0) (2 0 6 0) (21)" "(2 0 0 4000)")
+      (funcall a "headerless-caller-tpidr-el0" (cat "f@9: " r) "24194" "(ldr-x 0 0 4000)") (funcall a "headerless-caller-tpidr-el1" (cat "f@9: " r) "18052" "(ldr-x 0 0 4000)")
+      (funcall a "headerless-caller-tpidr-el1-memory" (cat "f@9: " s) "18052" "(str-x 0 19 0) (ldr-x 0 19 0) (ldr-x 0 0 4000)")
+      ;; An external leaf declared to return an integer may still have left the object's address in register 0.
+      (vec "headerless-caller-extern" "x86-64-none" e (cat "xfn:f@3: " c) (fl-dx (cat (fl-xf "g" "(12 4 8) (15 0 'xeo_g_u') (9 'e0') (11 4 8) (21)" "nil" 0) (fl-xf "f" "(12 4 8) (9 'xfn:g') (2 0 0 4000) (11 4 8) (21)" "nil" 0)) (fl-eo)))
+      (vec "headerless-caller-extern-a64" "aarch64-none" e (cat "f@4: " c)
+        (fl-da (cat (fl-af "g" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 'xeo_g_u') (bl 'e0') (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)" "nil" 0 " (4 (call 'e0') 1)")
+                    (fl-af "f" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (bl 'g') (ldr-x 0 0 4000) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)" "nil" 0 " (3 (call 'g') 1)")) (fl-eo)))
+      ;; Nothing but register 0 is tainted when the helper returns.
+      (vec "headerless-caller-extern-cleared" "x86-64-none" e (cat "xfn:f@3: " c)
+        (fl-dx (cat (fl-xf "g" "(12 4 8) (15 0 'xeo_g_u') (9 'e0') (163 1 1) (163 2 2) (163 6 6) (163 7 7) (163 8 8) (163 9 9) (163 10 10) (163 11 11) (11 4 8) (21)" "nil" 0) (fl-xf "f" "(12 4 8) (9 'xfn:g') (2 0 0 4000) (11 4 8) (21)" "nil" 0)) (fl-eo)))
+      ;; Firmware may leave `x4` to `x17` alone, so a helper that calls it first can still pass the object on.
+      (vec "register-kept-across-hvc-a64" "aarch64-none" (list "--allow-priv-isa" "--allow-extern-object" (fl-eos) "--allow-extern-leaf" "ext") (cat "f@6: in call to g@10: " c)
+        (fl-da (cat (fl-af "g" "(stp-pre 29 30 31 -2) (sub-i 31 31 80) (hvc 0) (str-x 12 31 8) (mov-rr 2 10) (bl 'ext') (movz 4 0 0) (b 2) (lbl 1) (ldr-rb 9 0 4 0) (add-i 4 4 2) (lbl 2) (cmp-r 4 1) (bcond 'lt' 1) (movz 12 41 0) (add-i 31 31 80) (ldp-post 29 30 31 2) (ret)" "nil" 0 " (6 (call 'ext') 1)")
+                    (fl-af "f" "(stp-pre 29 30 31 -2) (sub-i 31 31 80) (adr-lbl 4 'xeo_g_u') (mov-rr 0 1) (movz 1 24 0) (bl 'g') (add-i 31 31 80) (ldp-post 29 30 31 2) (ret)" "nil" 0 " (6 (call 'g') 1)")) (fl-eo)))
+      ;; A plain address moved by an external result is one too.
+      (vec "count-from-extern" "x86-64-none" e (cat "xfn:f@9: " c) (fl-dx (fl-xf "f" "(18 3) (1 3 6) (15 0 'xeo_g_u') (9 'e0') (1 1 0) (1 7 3) (1 6 3) (54) (2 0 7 4000) (19 3) (21)" "nil" 2) (fl-eo)))
+      ;; The kernel got that word, so stack bytes that nothing here wrote may hold it afterwards.
+      (vec "headerless-caller-extern-then-svc-a64" "aarch64-none" (append e (list "--allow-syscall")) (cat "f@6: " c)
+        (fl-da (cat (fl-af "g" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 'xeo_g_u') (bl 'e0') (movz 8 1 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (movz 4 0 0) (movz 5 0 0) (svc 0) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)" "nil" 0 " (4 (call 'e0') 1)")
+                    (fl-af "f" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (bl 'g') (ldr-x 9 31 8) (ldr-x 0 9 4000) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)" "nil" 0 " (4 (call 'g') 1)")) (cat " (syscall-abi 'a64-svc0')" (fl-eo))))
+      (funcall x "a caller that only returns a helper's system register" "" "(433 0 3) (21)" "(75)"))))
+;; The same three instructions in a module with only static data.
+(def- fl-mutants-static () -> (list (vec any))
+  (let* ((row " (sdata-table ('xsd_b' '.bss' 16 16 (buf rw zero (off 0) (sym 'b'))))") (fl (list "--allow-static-mut" "--allow-priv-isa")) (w "static- or frame-derived GPR moved into a system register or I/O port")
+         (x (lambda ((tag str) (need str) (b str)) -> vec (vec tag "x86-64-none" fl need (fl-dx (fl-xf "f" (cat b " (21)") "nil" 1) row))))
+         (a (lambda ((tag str) (reg str)) -> vec (vec tag "aarch64-none" fl (cat "f@2: " w) (fl-da (fl-af "f" (cat "(adr-lbl 9 'xsd_b') (msr-sysreg 9 " reg ") (mrs-sysreg 9 " reg ") (movz 0 0 0) (ret)") "nil" 1 "") row)))))
+    (list
+      (funcall x "static-to-cr3" (cat "xfn:f@2: " w) "(15 1 'xsd_b') (434 3 1) (433 0 3) (2 0 0 4000) (163 1 1)") (funcall x "static-half-to-msr" (cat "xfn:f@5: " w) "(15 0 'xsd_b') (1 2 0) (35 2 32) (4 1 3221225729) (234) (163 0 0) (163 2 2)")
+      (funcall a "static-to-ttbr0-a64" "16640") (funcall a "static-to-tpidr-el0-a64" "24194") (funcall a "static-to-tpidr-el1-a64" "18052")
+      (vec "static-kept-across-hvc-a64" "aarch64-none" fl "f@7: static-derived pointer escapes through caller-saved register 9 at return"
+        (fl-da (fl-af "f" "(adr-lbl 9 'xsd_b') (movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) (hvc 0) (ret)" "nil" 1 "") row))
+      (vec "static-to-hvc-a64" "aarch64-none" fl "f@5: static-derived pointer passed to a system call" (fl-da (fl-af "f" "(adr-lbl 1 'xsd_b') (movz 0 1 0) (movz 2 0 0) (movz 3 0 0) (hvc 0) (movz 1 0 0) (ret)" "nil" 1 "") row))
+      (vec "static-to-syscall" "x86-64-linux" (list "--allow-static-mut" "--allow-syscall") "xfn:f@8: static-derived pointer passed to a system call"
+        (fl-dx (fl-xf "f" "(4 0 1) (15 6 'xsd_b') (163 2 2) (163 10 10) (163 8 8) (163 9 9) (163 7 7) (53) (163 6 6) (21)" "nil" 1) (cat (fl-sys) row)))
+      (funcall x "static-count" "xfn:f@4: string instruction with a static- or frame-derived count" "(15 1 'xsd_b') (24 1 7) (1 6 7) (54) (2 0 7 4000)")
+      (funcall x "static-descriptor-past-end" "xfn:f@3: static xsd_b access [8, 18) is not provably inside [0, 16)" "(15 0 'xsd_b') (11 0 8) (430 0) (163 0 0)")
+      (funcall x "a descriptor inside a static" "" "(15 0 'xsd_b') (430 0) (163 0 0)"))))
+;; A descriptor on the stack of a module with only static data.
+(def- fl-static-desc ((ops (list str))) -> (list (vec any))
+  (if (null ops) nil
+    (let* ((op (car ops)) (q (cat "(" op " 0)")) (w "static- or frame-derived pointer in a descriptor loaded into a system register") (row " (sdata-table ('xsd_b' '.bss' 16 16 (buf rw zero (off 0) (sym 'b'))))")
+           (v (lambda ((tag str) (need str) (fns str)) -> vec (vec (cat "static-" tag op) "x86-64-none" (list "--allow-static-mut" "--allow-priv-isa") need (s/replace-all (fl-dx fns row) "@" q))))
+           (e (lambda ((tag str) (n i64) (b str)) -> vec (funcall v tag (if (fx< n 0) "" (cat "xfn:f@" (str n) ": " w)) (fl-xf "f" (cat "(18 5) (1 5 4) (20 0) (12 4 88) (15 1 'xsd_b') " b " (1 4 5) (19 5) (163 0 0) (163 1 1) (163 2 2) (21)") "nil" 2))))
+           (g (fl-xf "g" "(1 0 7) @ (163 0 0) (21)" "nil" 1)))
+      (append
+        (list
+          (funcall e "descriptor-base-" 8 "(3 5 -94 1) (14 0 5 -96) @") (funcall e "descriptor-last-byte-" 8 "(3 5 -87 1) (14 0 5 -96) @") (funcall e "descriptor-first-byte-" 8 "(3 5 -96 1) (14 0 5 -89) @")
+          (funcall e "descriptor-base-is-stack-address-" 9 "(14 2 5 -80) (3 5 -88 2) (14 0 5 -90) @") (funcall v "descriptor-pushed-" (cat "xfn:f@4: " w) (fl-xf "f" "(15 1 'xsd_b') (18 1) (1 0 4) @ (19 1) (163 0 0) (163 1 1) (21)" "nil" 0))
+          (funcall e "descriptor-partly-overwritten-" 9 "(3 5 -88 1) (144 5 -88 6) (14 0 5 -96) @") (funcall e "descriptor-half-of-address-" 9 "(56 2 1) (3 5 -94 2) (14 0 5 -96) @")
+          (funcall e "descriptor-at-index-" 11 "(3 5 -80 1) (10 6 8) (5 'ae' 'rt_prim_oob') (14 0 5 -96) (23 0 6) @") (funcall e "descriptor-on-one-path-" 13 "(163 0 0) (3 5 -88 0) (28 6 6) (5 's' 1) (3 5 -88 1) (0 1) (14 0 5 -96) @")
+          (funcall v "descriptor-in-helper-" (cat "xfn:f@8: in context call to xfn:g: xfn:g@2: " w) (cat g (fl-xf "f" "(18 5) (1 5 4) (20 0) (12 4 88) (15 1 'xsd_b') (3 5 -88 1) (14 7 5 -96) (9 'xfn:g') (1 4 5) (19 5) (163 1 1) (21)" "nil" 0)))
+          (funcall e "a descriptor between spilled pointers, op " -1 "(3 5 -96 1) (3 5 -78 1) (144 5 -88 6) (3 5 -86 7) (14 0 5 -88) @") (funcall e "a descriptor over a cleared spill, op " -1 "(3 5 -88 1) (3 5 -88 7) (14 0 5 -96) @")
+          (funcall e "a descriptor base from a system register, op " -1 "(433 0 3) (32 0 16) (3 5 -94 0) (14 0 5 -96) @")
+          (funcall v "a clean descriptor in a helper, op " "" (cat g (fl-xf "f" "(18 5) (1 5 4) (20 0) (12 4 88) (15 1 'xsd_b') (3 5 -80 1) (144 5 -96 6) (3 5 -94 6) (14 7 5 -96) (9 'xfn:g') (1 4 5) (19 5) (163 1 1) (21)" "nil" 2))))
+        (fl-static-desc (cdr ops))))))
+;; `sym:bM` without argument counts, as the help text gives it.
+(def- fl-mutants-mask () -> (list (vec any))
+  (let ((d (fl-da (fl-af "f" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (adr-lbl 0 'xeo_g_u') (movz 1 16 0) (movz 2 0 0) (movz 3 0 0) (movz 4 0 0) (movz 5 0 0) (movz 6 0 0) (movz 7 0 0) (bl 'extb') (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)" "nil" 0 " (12 (call 'extb') 1)") (fl-eo)))
+        (o (lambda ((e str)) -> (list str) (list "--allow-extern-object" (fl-eos) "--allow-extern-leaf" e))))
+    (list
+      (vec "a borrowed mask without argument counts" "aarch64-none" (funcall o "extb:b1") "" d) (vec "a borrowed mask after the argument count" "aarch64-none" (funcall o "extb:2:b1") "" d)
+      (vec "a borrowed mask after every field" "aarch64-none" (funcall o "extb:2:gpr:0:b1") "" d)
+      (vec "mask-for-another-argument" "aarch64-none" (funcall o "extb:b2") "f@12: A5 extern-object/link-range pointer passed to external leaf 'extb' without CLI :b1 authorization" d)
+      (vec "mask-malformed" "aarch64-none" (funcall o "extb:b") "invalid --allow-extern-leaf :b mask: extb:b" d) (vec "mask-too-wide" "aarch64-none" (funcall o "extb:b65536") "invalid --allow-extern-leaf :b mask: extb:b65536" d)
+      (vec "mask-not-last" "aarch64-none" (funcall o "extb:b1:2") "invalid --allow-extern-leaf entry: extb:b1:2" d))))
+;; Masks and Windows import entries on both SysV targets. A Windows digest may start with `b`, so it is no mask, and a pointer mask
+;; `:pN` names some of the arguments of `:bM`.
+(def- fl-mutants-tokens () -> (list (vec any))
+  (let* ((x (fl-dx (fl-xf "f" "(9 'ext0')" "nil" 0) "")) (w "ext0:win64:-:i:b13376f9693dd6bd") (sysv "SYM:win64:... --allow-extern-leaf entries require a Windows --target")
+         (xd (fl-dx (fl-xf "f" "(12 4 8) (9 'ext0') (11 4 8) (21)" "nil" 0) ""))
+         (ad (fl-da (fl-af "f" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (bl 'ext0') (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)" "nil" 0 " (3 (call 'ext0') 1)") ""))
+         (bad (lambda ((s str)) -> str (cat "invalid --allow-extern-leaf entry: " s))) (msk (lambda ((s str)) -> str (cat "invalid --allow-extern-leaf :b mask: " s))))
+    (fl-tokens (list (cons "ext0:0:gpr:0" "") (cons "ext0:0:b0" "") (cons w sysv) (cons (cat w ":b1") (funcall bad (cat w ":b1"))) (cons (cat w ":b") (funcall bad (cat w ":b")))
+                     (cons "ext0:0:b" (funcall msk "ext0:0:b")) (cons "ext0:0:bx" (funcall msk "ext0:0:bx")) (cons "ext0:0:b13376f9693dd6bd" (funcall msk "ext0:0:b13376f9693dd6bd")) (cons "ext0:0:b65536" (funcall msk "ext0:0:b65536"))
+                     (cons "ext0:0:p1" (funcall msk "ext0:0:p1")) (cons "ext0:0:b1:p2" (funcall msk "ext0:0:b1:p2")) (cons "ext0:0:b1:p" (funcall msk "ext0:0:b1:p")) (cons "ext0:0:p1:b1" (funcall bad "ext0:0:p1")))
+      xd ad nil)))
+(def- fl-tokens (ts (xd str) (ad str) acc) -> (list (vec any))
+  (if (null ts) (reverse acc)
+    (let* ((al (list "--allow-extern-leaf" (car (car ts)))) (need (cdr (car ts))) (tag (if (equal need "") "an entry " "entry-")))
+      (fl-tokens (cdr ts) xd ad (cons (vec (cat tag (car (car ts)) (if (equal need "") " on AArch64" "-a64")) "aarch64-none" al need ad) (cons (vec (cat tag (car (car ts))) "x86-64-none" al need xd) acc))))))
+;; A stack slice whose length may be negative, on its way to an external leaf that could read the length as unsigned.
+(def- fl-mutants-stack-lengths () -> (list (vec any))
+  (let* ((e (list "--allow-extern-leaf" "extb:2:gpr:0:b1")) (r "stack slice argument length is not proven nonnegative") (h (fl-xf "h" "(12 4 8) (9 'extb') (11 4 8) (21)" (fl-sl) 2))
+         (f (lambda ((tag str) (ln str) (need str)) -> vec (vec tag "x86-64-none" e need (fl-dx (cat h (fl-xf "f" (cat "(12 4 24) (14 7 4 0) " ln " (9 'xfn:h') (11 4 24) (21)") "nil" 3)) (fl-sm " ('xfn:h' (0 1 1))"))))))
+    (list
+      (funcall f "stack-slice-length-minus-one" "(4 6 -1)" (cat "xfn:f@4: A3 call to 'xfn:h': " r)) (funcall f "stack-slice-length-unknown" "(1 6 2)" (cat "xfn:f@4: A3 call to 'xfn:h': " r))
+      (vec "stack-slice-length-minus-one-direct" "x86-64-none" e "xfn:f@4: A5 stack slice length not proven nonnegative at external call 'extb'"
+        (fl-dx (fl-xf "f" "(12 4 24) (14 7 4 0) (4 6 -1) (9 'extb') (11 4 24) (21)" (fl-sl) 3) (fl-sm " ('xfn:f' (0 1 1))")))
+      (vec "stack-slice-length-minus-one-a64" "aarch64-none" e (cat "f@6: A3 call to 'h': " r)
+        (fl-da (cat (fl-af "h" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (bl 'extb') (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)" (fl-sl) 2 " (3 (call 'extb') 1)")
+                    (fl-af "f" "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (add-i 0 31 0) (movn 1 0 0) (bl 'h') (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)" "nil" 0 " (6 (call 'h') 1)"))
+          (fl-sm " ('h' (0 1 1))"))))))
+;; A helper gets a slice of its caller's frame and, in another register, a second address of the same bytes. A pointer stored
+;; through one would come back through the other as a plain number.
+(def- fl-mutants-alias () -> (list (vec any))
+  (let* ((r "A1/A3 memory access through untracked/corrupted pointer derivation (stack-alias)") (xi "(28 6 6) (5 's' 'rt_prim_oob') (10 6 8) (5 'l' 'rt_prim_oob') ") (ai "(cmp-i 1 8) (bcond 'lt' 'rt_prim_oob') ")
+         (x (lambda ((tag str) (need str) (g str) (b str)) -> vec
+              (vec tag "x86-64-none" nil need (fl-dx (cat (fl-xf "g" (cat xi g " (21)") (fl-sl) 4) (fl-xf "f" (cat "(28 7 7) (5 'e' 'rt_prim_oob') (18 5) (1 5 4) (20 0) (12 4 88) (1 1 7) (142 5 -88 0) (142 5 -80 0) (14 7 5 -88) (4 6 16) " b " (9 'xfn:g') (1 4 5) (19 5) (21)") (fl-st) 1))
+                                                 (cat " (s3-8a-meta (slice-params ('xfn:g' (0 1 1)))" (sub (fl-pm "xfn:f") 13 (len (fl-pm "xfn:f"))))))))
+         (a (lambda ((tag str) (need str) (g str) (b str)) -> vec
+              (vec (cat tag "-a64") "aarch64-none" nil need
+                (fl-da (cat (fl-af "g" (cat ai g " (ret)") (fl-sl) 4 "") (fl-af "f" (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32) (mov-rr 3 0) (str-x 31 31 0) (str-x 31 31 8) (add-i 0 31 0) (movz 1 16 0) " b " (bl 'g') (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)") (fl-st) 1 " (10 (call 'g') 1)"))
+                  (cat " (s3-8a-meta (slice-params ('g' (0 1 1)))" (sub (fl-pm "f") 13 (len (fl-pm "f")))))))))
+    (list
+      (funcall x "stack-slice-second-address" (cat "xfn:f@13: in call to xfn:g@5: " r) "(3 2 0 1) (2 0 7 0) (2 0 0 4000)" "(14 2 5 -88)")
+      (funcall x "stack-slice-second-address-inside" (cat "xfn:f@13: in call to xfn:g@5: " r) "(3 2 -8 1) (2 0 7 0) (2 0 0 4000)" "(14 2 5 -80)")
+      (funcall x "stack-slice-second-address-in-memory" (cat "xfn:f@15: in call to xfn:g@6: " r) "(2 2 4 8) (3 2 0 1) (2 0 7 0) (2 0 0 4000)" "(14 2 5 -88) (3 5 -96 2) (163 2 2)")
+      (funcall a "stack-slice-second-address" (cat "f@10: in call to g@3: " r) "(str-x 3 2 0) (ldr-x 0 0 0) (ldr-x 0 0 4000)" "(add-i 2 31 0)")
+      (funcall x "a stack slice and a pointer in one call" "" "(2 0 7 0) (3 7 0 6) (2 2 1 24) (23 0 2)" "(163 2 2)"))))
+;; An atomic store hook returns nothing, so the address of a static object may still be in register 0 after it.
+(def- fl-hooks ((ws (list str))) -> (list (vec any))
+  (if (null ws) nil
+    (let* ((h (cat "'__tsan_atomic" (car ws) "_store'")) (fl (list "--allow-static-mut" "--tsan-atomics")) (row " (sdata-table ('xsd_b' '.bss' 16 16 (buf rw zero (off 0) (sym 'b'))))") (r "static-derived pointer escapes through caller-saved register 0 at return")
+           (x (lambda ((end str)) -> str (fl-dx (fl-xf "f" (cat "(12 4 8) (15 0 'xsd_b') (1 7 0) (163 6 6) (4 2 3) (9 " h ") (11 4 8) (163 7 7) " end) "nil" 0) row)))
+           (a (lambda ((end str)) -> str (fl-da (fl-af "f" (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 'xsd_b') (movz 1 0 0) (movz 2 3 0) (bl " h ") (mov-rr 31 29) (ldp-post 29 30 31 2) " end) "nil" 0 (cat " (6 (call " h ") 1)")) row))))
+      (append
+        (list
+          (vec (cat "store-hook-keeps-rax-" (car ws)) "x86-64-none" fl (cat "xfn:f@9: " r) (funcall x "(21)")) (vec (cat "store-hook-keeps-x0-" (car ws) "-a64") "aarch64-none" fl (cat "f@9: " r) (funcall a "(ret)"))
+          (vec (cat "store-hook-rax-as-address-" (car ws)) "x86-64-none" fl "xfn:f@9: access through a static-derived pointer with unknown row or offset" (funcall x "(2 0 0 4096) (21)"))
+          (vec (cat "store-hook-x0-as-address-" (car ws) "-a64") "aarch64-none" fl "f@9: access through a static-derived pointer with unknown row or offset" (funcall a "(ldr-x 0 0 4096) (ret)"))
+          (vec (cat "register 0 rewritten after a " (car ws) "-bit store hook") "x86-64-none" fl "" (funcall x "(163 0 0) (21)")) (vec (cat "x0 rewritten after a " (car ws) "-bit store hook") "aarch64-none" fl "" (funcall a "(movz 0 0 0) (ret)")))
+        (fl-hooks (cdr ws))))))
+;; `190 b i r k op` reads and writes the word at `[b + i + k]`, so adding zero to a spilled pointer keeps it.
+(def- fl-mutants-rmw () -> (list (vec any))
+  (let* ((in "(18 5) (1 5 4) (20 0) (12 4 88) ") (out " (1 4 5) (19 5) (21)")
+         (f (lambda ((tag str) (need str) (b str)) -> vec (vec tag "x86-64-none" nil (if (equal need "") "" (cat "xfn:f@" need)) (fl-dx (fl-xf "f" (cat in "(28 7 7) (5 'e' 'rt_prim_oob') " b out) (fl-st) 3) (fl-pm "xfn:f")))))
+         (z (lambda ((op str)) -> vec (funcall f (cat "add-zero-to-spilled-pointer-" op) "12: A1/A3 memory access through untracked/corrupted pointer derivation (slot-ov)" (cat "(14 1 4 0) (3 1 0 7) (4 0 0) (190 1 0 0 0 " op ") (2 0 1 0) (2 0 0 4000)"))))
+         (w "A1/A3 read-modify-write at a variable stack offset may hit a spilled tracked pointer"))
+    (list
+      (vec "read-modify-write-of-spilled-pointer" "x86-64-none" nil "xfn:leak_x64@14: A1/A3 memory access through untracked/corrupted pointer derivation (slot-ov)"
+        (fl-q "(xa-air-mir-dump 'x64-alien-s' nil nil (('xfn:leak_x64' 0 32 t ((0 'xfn:leak_x64') (18 5) (1 5 4) (20 0) (12 4 32) (28 7 7) (6 'e' 1) (14 1 4 0) (3 1 0 7) (4 0 0) (10 0 8) (5 'ae' 'rt_prim_oob') (190 1 0 0 0 23) (2 0 1 0) (3 0 4000 0) (1 4 5) (19 5) (21) (0 1) (4 0 0) (1 4 5) (19 5) (21)) (s3-8a-pp (0 's' 32 '9233a68d3297bd1b' 0)))) (s3-8a-meta (ptr-params ('xfn:leak_x64' (0 's' 32 '9233a68d3297bd1b' 0)))))"))
+      (funcall z "23") (funcall z "24") (funcall z "25") (funcall z "27")
+      (funcall f "read-modify-write-at-index" (cat "11: " w) "(14 1 4 0) (3 1 0 7) (10 6 8) (5 'ae' 'rt_prim_oob') (190 1 6 2 0 23) (163 0 0)")
+      ;; The add covers the end of a spilled pointer, so its carry depends on that pointer.
+      (funcall f "carry-out-of-spilled-pointer" "13: A1/A3 memory access through untracked/corrupted pointer derivation (slot-ld-part)" "(14 1 4 0) (3 1 8 7) (3 1 16 6) (4 0 0) (190 1 0 0 12 23) (2 0 1 16) (2 0 0 4000)")
+      ;; Half of a pointer covers part of a slot that holds an external result, which alone could be stored anywhere.
+      (vec "pointer-over-external-result" "x86-64-none" (list "--allow-extern-leaf" "ext:1:gpr:0") "xfn:f@13: A1/A3 tracked pointer stored into non-frame memory"
+        (fl-dx (fl-xf "f" "(18 5) (1 5 4) (20 0) (12 4 56) (3 5 -56 7) (3 5 -48 6) (9 'ext') (3 5 -32 0) (2 1 5 -56) (3 5 -36 1) (2 0 5 -32) (2 6 5 -48) (3 6 0 0) (2 0 6 0) (163 0 0) (163 1 1) (1 4 5) (19 5) (21)" (fl-st) 2) (fl-pm "xfn:f")))
+      (funcall f "a counter in the frame changed in place" "" "(14 1 4 0) (3 1 8 7) (142 1 16 5) (4 0 0) (190 1 0 6 16 23) (2 0 1 16) (2 1 1 8) (2 1 1 8)"))))
+;; `add-ext` and `sub-ext` read and write the stack pointer as register 31.
+(def- fl-mutants-sp () -> (list (vec any))
+  (let* ((in "(cbz 0 1) (stp-pre 29 30 31 -2) (mov-rr 29 31) ") (end " (ldp-post 29 30 31 2) (movz 0 0 0) (ret) (lbl 1) (movz 0 0 0) (ret)") (s "A1/A3 tracked pointer stored into non-frame memory")
+         (f (lambda ((tag str) (need str) (b str) (mu str)) -> vec
+              (vec tag "aarch64-none" nil (if (equal need "") "" (cat "f@" need)) (fl-da (fl-af "f" (cat in b end) (cat "(s3-8a-pp (0 's' 32 '9233a68d3297bd1b' " mu "))") 1 "") (cat " (s3-8a-meta (ptr-params ('f' (0 's' 32 '9233a68d3297bd1b' " mu "))))"))))))
+    (list
+      (funcall f "sub-ext-moves-stack-pointer" "9: write through read-only (ptr s)" "(movz 2 32 0) (sub-ext 31 31 2) (str-x 0 31 0) (ldur-x 1 29 -32) (add-i 1 1 4000) (str-x 2 1 0) (mov-rr 31 29)" "0")
+      (funcall f "add-ext-copies-stack-pointer" (cat "9: " s) "(sub-i 31 31 16) (str-x 0 31 0) (movz 2 0 0) (add-ext 1 31 2) (ldr-x 3 1 0) (str-x 3 0 8) (add-i 31 31 16)" "1")
+      (funcall f "add-ext-copy-stored" (cat "10: " s) "(sub-i 31 31 16) (str-x 0 31 0) (movz 2 0 0) (add-ext 1 31 2) (str-x 1 0 0) (ldr-x 3 1 0) (str-x 3 0 8) (add-i 31 31 16)" "1")
+      (funcall f "add-ext-moves-stack-pointer-back" (cat "9: " s) "(sub-i 31 31 32) (str-x 0 31 16) (movz 2 16 0) (add-ext 31 31 2) (ldr-x 3 31 0) (str-x 3 0 8) (sub-ext 31 31 2) (add-i 31 31 32)" "1")
+      ;; No other unmodeled instruction may name the stack pointer.
+      (funcall f "stack-pointer-in-unmodeled-op" "5: A1/A3 unsupported use of the stack pointer by and-bm0" "(sub-i 31 31 16) (and-bm0 31 2 0 3) (mov-rr 31 29)" "1")
+      (funcall f "stack-pointer-in-repeated-constant" "5: A1/A3 unsupported use of the stack pointer by orr-bm0" "(sub-i 31 31 16) (orr-bm0 31 2 0 7) (mov-rr 31 29)" "1")
+      ;; There the source 31 is the zero register, and 31 is also a rotation or a length.
+      (funcall f "constants that repeat, and masks rotated by 31" "" "(orr-bm0 2 31 0 7) (orr-bm0 3 31 31 0) (and-bm0 2 2 31 1) (eor-bm0 3 2 31 0) (and-bm0 3 31 0 32) (tst-bm0 31 0 7) (cmp-i 3 0) (bcond 'ne' 'rt_prim_oob') (movz 1 0 0)" "1")
+      (funcall f "a large frame, a copy of its address, and a stack compare" "" "(movz 2 32 0) (sub-ext 31 31 2) (str-x 0 31 0) (add-ext 1 31 31) (cmp-sp 31 1) (bcond 'ne' 'rt_prim_oob') (ldur-x 3 29 -32) (ldr-x 3 3 8) (movz 1 0 0) (add-ext 31 31 2)" "1"))))
+;; `adrp` with destination 31 writes the zero register, but the `add` after it writes the stack pointer, so the reload that
+;; follows reads the labelled object instead of the slot that got a checked index, a struct pointer, or a static address.
+(def- fl-adr-sp ((tag str) (d str) (need str)) -> (list (vec any))
+  (let* ((up "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) ") (dn " (movz 5 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)") (row " (sdata-table ('xsd_b' '.bss' 16 16 (buf rw zero (off 0) (sym 'b'))))") (st (list "--allow-static-mut"))
+         (bad (lambda ((at0 str) (p str)) -> str (if (equal need "") "" (cat "f@" at0 ": " p need)))) (rows "(cmp-i 1 16) (bcond 'lt' 'rt_prim_oob') (cmp-i 2 16) (bcond 'cs' 'rt_prim_oob') (str-x 2 31 0) "))
+    (list
+      (vec (cat tag "-checked-index-static") "aarch64-none" st (funcall bad "9" "A1/A3 ") (fl-da (fl-af "f" (cat up rows "(adr-lbl " d " 'xsd_b') (ldr-x 2 31 0) (ldr-rb 0 0 2 0)" dn) (fl-sl) 3 "") (cat row (fl-sm " ('f' (0 1 1))"))))
+      (vec (cat tag "-checked-index-object") "aarch64-none" (list "--allow-extern-object" (fl-eos)) (funcall bad "9" "A1/A3 ")
+        (fl-da (fl-af "f" (cat up rows "(adr-lbl " d " 'xeo_g_u') (ldr-x 2 31 0) (ldr-rb 0 0 2 0)" dn) (fl-sl) 3 "") (fl-q " (s3-8a-meta (slice-params ('f' (0 1 1))) (extern-objects ('xeo_g_u' 'g_u' 16 8 0 0 'xa_dsig_g_u_7ceae878a6577d65' '3:u64' 2)))")))
+      (vec (cat tag "-struct-pointer") "aarch64-none" st (funcall bad "6" "A1/A3 ")
+        (fl-da (fl-af "f" (cat "(cbz 0 'rt_prim_oob') " up "(str-x 0 31 0) (adr-lbl " d " 'xsd_b') (ldr-x 0 31 0) (ldr-x 0 0 24)" dn) (fl-st) 1 "") (cat row (fl-pm "f"))))
+      (vec (cat tag "-static-pointer") "aarch64-none" st (funcall bad "6" "")
+        (fl-da (fl-af "f" (cat up "(adr-lbl 9 'xsd_b') (str-x 9 31 0) (adr-lbl " d " 'xsd_b') (ldr-x 9 31 0) (ldr-x 0 9 8) (movz 9 0 0)" dn) "nil" 0 "") row)))))
+;; A compare-and-swap that succeeds leaves the compare register as it was, here a struct pointer.
+(def- fl-cas ((ops (list str))) -> (list (vec any))
+  (if (null ops) nil
+    (let ((f (lambda ((tag str) (need str) (b str)) -> vec
+               (vec (cat tag (car ops)) "aarch64-none" nil need (fl-da (fl-af "f" (cat "(cbz 0 'rt_prim_oob') (cbz 2 'rt_prim_oob') (movz 1 0 0) (" (car ops) " 0 1 2) " b " (ret)") (fl-st) 3 "") (fl-pm "f"))))))
+      (cons (f "compare-register-as-address-" "f@5: A1/A3 memory access through untracked/corrupted pointer derivation (escaped-load)" "(ldr-x 0 0 4000)") (cons (f "compare register rewritten after " "" "(movz 0 0 0)") (fl-cas (cdr ops)))))))
+;; A helper with a header hands a slice or struct of its caller's stack to an external leaf, directly or through another
+;; helper. The leaf may keep the address and write that slot during any later call out of the module.
+(def- fl-kept-by-helper ((tag str) (kept bool) (hs str) (rows str) (call str) (two str)) -> vec
+  (vec tag "x86-64-none" (list "--allow-extern-leaf" "extb:2:gpr:0:b1,ext2:2:gpr:0,ext0:0:gpr:0") (if kept (cat "[x64-alien-s MIR] xfn:f@8: frame pointer passed in rdi to xfn:" call) "xfn:f@14: A1/A3 memory access through untracked/corrupted pointer derivation (slot-esc)")
+    (fl-dx (cat hs (fl-xf "f" (cat "(10 6 16) (5 'l' 'rt_prim_oob') (12 4 56) (3 4 0 7) (142 4 32 0) (14 7 4 32) (4 6 8) (9 'xfn:" call "') (2 2 4 0) (3 4 32 2) " two " (2 2 4 32) (4 0 42) (3 2 0 0) (163 0 0) (11 4 56) (21)") (fl-sl) 2))
+      (cat " (s3-8a-meta" rows ")"))))
+(def- fl-mutants-helper-kept () -> (list (vec any))
+  (let* ((out (lambda ((nm str) (to str) (h str)) -> str (fl-xf nm (cat "(12 4 8) (9 '" to "') (11 4 8) (21)") h 2))) (r0 " (slice-params ('xfn:h' (0 1 1)) ('xfn:f' (0 1 1)))") (r1 " (slice-params ('xfn:h' (0 1 1)) ('xfn:h2' (0 1 1)) ('xfn:f' (0 1 1)))") (o "(9 'ext0')")
+         (s "(s3-8a-pp (0 's' 8 '9233a68d3297bd1b' 1))") (rs " (ptr-params ('xfn:h' (0 's' 8 '9233a68d3297bd1b' 1))) (slice-params ('xfn:f' (0 1 1)))"))
+    (list
+      (fl-kept-by-helper "helper-hands-borrowed-stack-slice-out" nil (funcall out "h" "extb" (fl-sl)) r0 "h" o) (fl-kept-by-helper "helper-hands-stack-slice-out" nil (funcall out "h" "ext2" (fl-sl)) r0 "h" o)
+      (fl-kept-by-helper "helper-hands-stack-struct-out" nil (funcall out "h" "ext2" s) rs "h" o)
+      (fl-kept-by-helper "two-helpers-hand-stack-slice-out" nil (cat (funcall out "h" "extb" (fl-sl)) (funcall out "h2" "xfn:h" (fl-sl))) r1 "h2" o)
+      (fl-kept-by-helper "helper-hands-stack-slice-out-then-helper" nil (cat (funcall out "h" "extb" (fl-sl)) (fl-xf "h2" "(12 4 8) (9 'ext0') (11 4 8) (21)" "nil" 0)) r0 "h" "(9 'xfn:h2')")
+      ;; Without a later call out of the module, or when the helper keeps the slice to itself, the slot stays as it was: only the
+      ;; stack checks that run after this pass object, because they let no frame address into a call at all.
+      (fl-kept-by-helper "helper-hands-stack-slice-out-no-later-call" t (funcall out "h" "extb" (fl-sl)) r0 "h" "(51)")
+      (fl-kept-by-helper "helper-only-reads-stack-slice" t (fl-xf "h" "(10 6 8) (5 'l' 'rt_prim_oob') (2 0 7 0) (21)" (fl-sl) 2) r0 "h" o))))
+;; A helper with no header fails on its own, because it uses a callee-saved register as an address. The function between it and
+;; the one that put the address there knows nothing about it.
+(def- fl-deep ((acc str) (obj str) (rest str)) -> (list (vec any))
+  (let ((g (cat (fl-xf "g" (cat acc " (21)") "nil" 0) (fl-xf "h" "(12 4 8) (9 'xfn:g') (11 4 8) (21)" "nil" 0))))
+    (list
+      (vec (cat "object-two-calls-deep-" acc) "x86-64-none" (list "--allow-extern-object" (fl-eos)) (cat "xfn:f@3: in call to xfn:h@2: in call to xfn:g@1: " obj)
+        (fl-dx (cat g (fl-xf "f" "(18 3) (15 3 'xeo_g_u') (9 'xfn:h') (19 3) (21)" "nil" 0)) (fl-eo)))
+      (vec (cat "struct-two-calls-deep-" acc) "x86-64-none" nil (cat "xfn:f@5: in call to xfn:h@2: in call to xfn:g@1: " rest)
+        (fl-dx (cat g (fl-xf "f" "(18 3) (28 7 7) (5 'e' 'rt_prim_oob') (1 3 7) (9 'xfn:h') (19 3) (21)" (fl-st) 1)) (fl-pm "xfn:f"))))))
+(def- fl-mutants-deep () -> (list (vec any))
+  (let* ((o (list "--allow-extern-object" (fl-eos))) (sv "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 19 29 -16) ") (rs " (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)") (v "A1/A3 memory access through untracked/corrupted pointer derivation (callee-value)")
+         (mid (lambda ((nm str) (to str) (b str)) -> str (fl-af nm (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (bl '" to "') " b "(mov-rr 31 29) (ldp-post 29 30 31 2) (ret)") "nil" 0 (cat " (3 (call '" to "') 1)"))))
+         ;; `g` returns bits of register 19, `c` keeps an object there, and `d`, two calls away, uses the result as an address.
+         (back (lambda ((g str) (u str)) -> vec
+                 (vec (cat "returned-callee-saved-" g) "aarch64-none" o (cat "d@5: " v)
+                   (fl-da (cat (fl-af "g" (cat g " (ret)") "nil" 0 "") (fl-af "c" (cat sv "(adr-lbl 19 'xeo_g_u') (bl 'g')" rs) "nil" 0 " (6 (call 'g') 1)") (funcall mid "d" "c" (cat u " (ldr-x 0 0 4096) "))) (fl-eo))))))
+    (append (fl-deep "(2 0 3 10000)" "A4/A5 out-of-bounds access on xeo_g_u at [10000, +8) vs size 16" "A1/A3 out-of-bounds access on (ptr s) [10000..10008] vs size 32")
+      (append (fl-deep "(3 3 0 7)" "A4/A5 write to read-only xeo_g_u" "A1/A3 tracked pointer stored into non-frame memory")
+        (list
+          (vec "object-two-calls-deep-a64" "aarch64-none" o "c@6: in call to h@3: in call to g@1: A4/A5 out-of-bounds access on xeo_g_u at [4096, +8) vs size 16"
+            (fl-da (cat (fl-af "g" "(ldr-x 0 19 4096) (ret)" "nil" 0 "") (funcall mid "h" "g" "") (fl-af "c" (cat sv "(adr-lbl 19 'xeo_g_u') (bl 'h')" rs) "nil" 0 " (6 (call 'h') 1)")) (fl-eo)))
+          (vec "returned-callee-saved-shr" "x86-64-none" o (cat "xfn:d@4: " v)
+            (fl-dx (cat (fl-xf "g" "(1 0 3) (35 0 1) (21)" "nil" 0) (fl-xf "c" "(18 3) (15 3 'xeo_g_u') (9 'xfn:g') (19 3) (21)" "nil" 0) (fl-xf "d" "(12 4 8) (9 'xfn:c') (34 0 1) (2 0 0 10000) (11 4 8) (21)" "nil" 0)) (fl-eo)))
+          (funcall back "(ubfm 0 19 1 63)" "(ubfm 0 0 63 62)") (funcall back "(ubfm 0 19 32 63)" "(ubfm 0 0 32 31)") (funcall back "(rev 0 19)" "(rev 0 0)")
+          ;; `g` stores an external result in its frame on one path only. On the other the word is what `f` left there.
+          (vec "stale-stack-on-one-path" "x86-64-none" (append o (list "--allow-extern-leaf" "extb:2:gpr:0:b1")) "xfn:f@6: A1/A3 tracked pointer stored into non-frame memory"
+            (fl-dx (cat (fl-xf "s" "(12 4 40) (3 4 16 3) (11 4 40) (163 0 0) (21)" "nil" 0) (fl-xf "g" "(12 4 40) (28 2 2) (6 'e' 1) (15 7 'xeo_g_u') (4 6 16) (9 'extb') (3 4 16 0) (0 1) (2 0 4 16) (11 4 40) (21)" "nil" 0) (fl-xf "f" "(12 4 8) (15 3 'xeo_g_u') (9 'xfn:s') (9 'xfn:g') (4 1 1048576) (3 1 0 0) (11 4 8) (21)" "nil" 0)) (fl-eo)))
+          ;; `g` never returns: it traps after reading a word that it never wrote, or leaves the pointer there and calls itself.
+          (vec "stale-stack-in-recursion" "x86-64-none" o "xfn:f@3: in call to xfn:g@10: in call to xfn:g@6: A1/A3 memory access through untracked/corrupted pointer derivation (stale-stack)"
+            (fl-dx (cat (fl-xf "s" "(12 4 40) (3 4 24 3) (3 4 16 3) (3 4 8 3) (3 4 0 3) (11 4 40) (163 0 0) (21)" "nil" 0) (fl-xf "g" "(12 4 40) (2 11 6 0) (28 11 11) (6 'e' 1) (2 1 4 16) (2 0 1 10000) (7 'rt_prim_oob') (0 1) (9 'xfn:s') (9 'xfn:g') (7 'rt_prim_oob')" "nil" 0) (fl-xf "f" "(12 4 8) (15 3 'xeo_g_u') (9 'xfn:g') (11 4 8) (21)" "nil" 0)) (fl-eo)))
+          ;; Each level of this recursion leaves pointers deeper on the stack, so its calling contexts never repeat.
+          (vec "endless-calling-contexts" "x86-64-none" o "calling contexts nest too deeply"
+            (fl-dx (cat (fl-xf "s" "(12 4 40) (3 4 16 3) (11 4 40) (163 0 0) (21)" "nil" 0) (fl-xf "g" "(12 4 40) (28 6 6) (6 'e' 1) (2 1 4 16) (163 0 0) (11 4 40) (21) (0 1) (9 'xfn:s') (9 'xfn:g') (11 4 40) (163 0 0) (21)" "nil" 0) (fl-xf "f" "(12 4 8) (15 3 'xeo_g_u') (9 'xfn:g') (11 4 8) (21)" "nil" 0)) (fl-eo)))
+          ;; `g` reads a word of its caller's frame, which that caller never wrote and where `f` left the pointer earlier.
+          (vec "stale-stack-in-caller-frame" "x86-64-none" nil "xfn:f@4: A1/A3 memory access through untracked/corrupted pointer derivation (stale-stack)"
+            (fl-dx (cat (fl-xf "s" "(12 4 40) (3 4 24 7) (3 4 16 7) (3 4 8 7) (3 4 0 7) (11 4 40) (163 0 0) (21)" "nil" 0) (fl-xf "g" "(2 0 4 8) (21)" "nil" 0) (fl-xf "h" "(12 4 24) (9 'xfn:g') (11 4 24) (21)" "nil" 0) (fl-xf "f" "(12 4 8) (9 'xfn:s') (9 'xfn:h') (2 0 0 10000) (11 4 8) (21)" (fl-st) 1)) (fl-pm "xfn:f")))
+          ;; `g` reads stack bytes that it never wrote, on a path that ends in a trap.
+          (vec "stale-stack-before-trap" "x86-64-none" nil "xfn:f@3: in call to xfn:g@5: A1/A3 memory access through untracked/corrupted pointer derivation (stale-stack)"
+            (fl-dx (cat (fl-xf "s" "(12 4 40) (3 4 16 7) (11 4 40) (163 0 0) (21)" "nil" 0) (fl-xf "g" "(12 4 40) (28 6 6) (6 'e' 1) (2 1 4 16) (2 0 1 10000) (3 1 0 0) (7 'rt_prim_oob') (0 1) (11 4 40) (163 0 0) (21)" "nil" 0) (fl-xf "f" "(12 4 8) (9 'xfn:s') (9 'xfn:g') (11 4 8) (21)" (fl-st) 1)) (fl-pm "xfn:f"))))))))
+;; Code behind a jump table never gets a state, so no function of a checked module may have one.
+(def- fl-mutants-jump () -> (list (vec any))
+  (let* ((tb "(('xjtbl_1' 'xjta_1' 'xjta_2'))") (r "A1/A3 indirect jump, whose targets are not analyzed") (o (list "--allow-extern-object" (fl-eos)))
+         (arm (lambda ((v str) (a str)) -> str (cat "(10 " v " 2) (5 'ae' 'rt_prim_oob') (15 2 'xjtbl_1') (44 0 2 " v ") (60 0) (0 'xjta_1') " a " (21) (0 'xjta_2') (163 0 0) (21)"))))
+    (list
+      (vec "jump-table-in-helper" "x86-64-none" nil (cat "xfn:g@5: " r) (fl-dx (cat (fl-xf "g" (funcall arm "6" "(2 0 7 10000)") tb 0) (fl-xf "f" "(12 4 8) (9 'xfn:g') (11 4 8) (21)" (fl-st) 1)) (fl-pm "xfn:f")))
+      (vec "jump-table-load" "x86-64-none" o (cat "xfn:f@5: " r) (fl-dx (fl-xf "f" (funcall arm "7" "(15 8 'xeo_g_u') (2 0 8 10000)") tb 0) (fl-eo)))
+      (vec "jump-table-store" "x86-64-none" o (cat "xfn:f@5: " r) (fl-dx (fl-xf "f" (funcall arm "7" "(15 8 'xeo_g_u') (3 8 0 7) (163 0 0)") tb 0) (fl-eo)))
+      (vec "jump-table-a64" "aarch64-none" o (cat "f@5: " r)
+        (fl-da (fl-af "f" "(cmp-i 0 2) (bcond 'cs' 'rt_prim_oob') (adr-lbl 9 'xjtbl_1') (ldr-rx 9 9 0 1) (br 9) (lbl 'xjta_1') (adr-lbl 8 'xeo_g_u') (ldr-x 0 8 4096) (ret) (lbl 'xjta_2') (movz 0 0 0) (ret)" tb 1 "") (fl-eo))))))
+;; An external leaf may return the address of the stack slot it got. Whoever gets that number next may change the slot.
+(def- fl-mutants-returned () -> (list (vec any))
+  (let* ((e (list "--allow-extern-leaf" "extb:2:gpr:0:b1,ext2:1:gpr:0" "--allow-syscall")) (r "A1/A3 memory access through untracked/corrupted pointer derivation (slot-esc)")
+         (sl (fl-sm " ('xfn:h' (0 1 1)) ('xfn:f' (0 1 1))")) (h (fl-xf "h" "(10 6 8) (5 'l' 'rt_prim_oob') (4 0 4000) (3 7 0 0) (21)" (fl-sl) 2)) (g (fl-xf "g" "(12 4 8) (9 'ext2') (11 4 8) (21)" "nil" 1))
+         (up "(18 5) (1 5 4) (20 0) (12 4 56) (3 5 -56 7) (3 5 -48 6) (3 5 -40 2) (142 5 -24 0) (14 7 5 -24) (4 6 8) (9 'extb') (2 2 5 -40) (10 2 16) (5 'ae' 'rt_prim_oob') (3 5 -24 2) ") (use " (2 2 5 -24) (2 7 5 -56) (2 6 5 -48) (10 6 16) (5 'l' 'rt_prim_oob') (40 0 7 2 0) (1 4 5) (19 5) (21)")
+         (f (lambda ((tag str) (n str) (b str)) -> vec
+              (vec (cat "returned-stack-address-to-" tag) "x86-64-linux" e (cat "xfn:f@" n ": " r) (fl-dx (cat g h (fl-xf "f" (cat up b use) (fl-sl) 3)) (cat (fl-sys) sl))))))
+    (list
+      (funcall f "extern" "23" "(1 7 0) (9 'ext2')") (funcall f "helper" "23" "(1 7 0) (9 'xfn:g')") (funcall f "syscall" "29" "(1 6 0) (4 0 0) (163 7 7) (4 2 8) (163 10 10) (163 8 8) (163 9 9) (53)")
+      ;; Without a saved register above the slot, what the leaf returns is a plain number.
+      (vec "returned-plain-number-to-extern" "x86-64-linux" e (cat "xfn:f@19: " r)
+        (fl-dx (cat h (fl-xf "f" "(12 4 56) (3 4 0 7) (3 4 8 6) (3 4 16 2) (142 4 40 0) (14 7 4 40) (4 6 8) (9 'extb') (2 2 4 16) (10 2 16) (5 'ae' 'rt_prim_oob') (3 4 40 2) (1 7 0) (9 'ext2') (2 2 4 40) (2 7 4 0) (2 6 4 8) (10 6 16) (40 0 7 2 0) (11 4 56) (21)" (fl-sl) 3)) (cat (fl-sys) sl)))
+      (vec "returned-stack-address-to-slice" "x86-64-linux" e "xfn:f@11: A3 call to 'xfn:h': slice argument may be a stack address, and the stack holds a spilled tracked pointer"
+        (fl-dx (cat h (fl-xf "f" "(12 4 56) (3 4 0 7) (3 4 8 6) (142 4 40 0) (14 7 4 40) (4 6 8) (9 'extb') (1 7 0) (4 6 8) (163 0 0) (9 'xfn:h') (11 4 56) (21)" (fl-sl) 3)) (cat (fl-sys) sl))))))
+;; A helper adds a number to the address of its struct argument and returns the sum. The argument is a stack buffer, and the
+;; number may be an old struct pointer, so the caller needs a proven range before it uses the sum as a stack address.
+(def- fl-mutants-moved () -> (list (vec any))
+  (let* ((h (fl-xf "h" "(1 0 2) (23 0 7) (21)" (fl-st) 3)) (r "A1/A3 stack access with an unbounded index derived from a tracked pointer")
+         (f (lambda ((tag str) (need str) (a str) (b str)) -> vec
+              (vec tag "x86-64-none" nil need
+                (fl-dx (cat h (fl-xf "f" (cat "(28 7 7) (5 'e' 'rt_prim_oob') (12 4 56) (142 4 0 0) (142 4 8 0) (142 4 16 0) (142 4 24 0) " a " (14 7 4 0) (9 'xfn:h') " b " (11 4 56) (163 0 0) (21)") (fl-st) 1)) (fl-pm "xfn:h' (0 's' 32 '9233a68d3297bd1b' 1)) ('xfn:f"))))))
+    (list
+      (funcall f "stack-argument-moved-by-pointer" (cat "xfn:f@11: " r) "(56 2 7)" "(2 1 0 0)") (funcall f "stack-argument-moved-by-pointer-stored" (cat "xfn:f@11: " r) "(56 2 7)" "(142 0 0 5)"))))
+;; The kernel, firmware, or a leaf gets the address of a stack slot and keeps it. A later call out of the module without
+;; arguments, here or in a helper, may write that slot.
+(def- fl-mutants-kept () -> (list (vec any))
+  (let* ((z "(movz 0 0 0) (movz 1 0 0) (movz 2 0 0) (movz 3 0 0) ") (z5 "(movz 4 0 0) (movz 5 0 0) (movz 8 63 0) ") (r "A1/A3 memory access through untracked/corrupted pointer derivation (slot-esc)")
+         (a (lambda ((tag str) (tgt str) (fl (list str)) (n str) (gb str) (one str) (two str) (cl str) (rest str)) -> vec
+              (vec (cat "kept-stack-address-" tag) tgt fl (if (equal n "") "" (cat "f@" (cat n (cat ": " r))))
+                (fl-da (cat (if (equal gb "") "" (fl-af "g" gb "nil" 0 ""))
+                         (fl-af "f" (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 64) (cmp-i 1 16) (bcond 'lt' 'rt_prim_oob') (stur-x 0 29 -56) (stur-x 1 29 -48) (stur-x 31 29 -24) (sub-i 0 29 24) (movz 1 8 0) (movz 2 0 0) (movz 3 0 0) " one
+                                      " (ldur-x 0 29 -56) (stur-x 0 29 -24) " two " (ldur-x 0 29 -24) (movz 5 42 0) (str-x 5 0 0) (movz 0 0 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)") (fl-sl) 2 cl))
+                  (cat rest (fl-sm " ('f' (0 1 1))"))))))
+         (p (list "--allow-priv-isa")) (s (list "--allow-syscall")) (e (list "--allow-extern-leaf" "extb:2:gpr:0:b1,ext0:0:gpr:0"))
+         (x (lambda ((tag str) (n str) (gb str) (two str)) -> vec
+              (vec (cat "kept-stack-address-" tag) "x86-64-linux" (append e s) (cat "xfn:f@" (cat n (cat ": " r)))
+                (fl-dx (cat (if (equal gb "") "" (fl-xf "g" gb "nil" 0)) (fl-xf "f" (cat "(12 4 56) (3 4 0 7) (142 4 32 0) (14 7 4 32) (4 6 8) (9 'extb') (2 2 4 0) (3 4 32 2) " two " (2 2 4 32) (4 0 42) (3 2 0 0) (11 4 56) (21)") (fl-sl) 2)) (cat (fl-sys) (fl-sm " ('xfn:f' (0 1 1))")))))))
+    (list
+      (funcall a "hvc" "aarch64-none" p "23" "" "(hvc 0)" (cat z "(hvc 0)") "" "") (funcall a "smc" "aarch64-none" p "23" "" "(smc 0)" (cat z "(smc 0)") "" "")
+      (funcall a "svc" "aarch64-linux" s "29" "" (cat z5 "(svc 0)") (cat z z5 "(svc 0)") "" (fl-sys))
+      (funcall a "hvc-in-helper" "aarch64-none" p "19" (cat z "(hvc 0) (ret)") "(hvc 0)" "(bl 'g')" " (17 (call 'g') 1)" "")
+      (funcall x "extern" "12" "" "(9 'ext0')") (funcall x "extern-in-helper" "12" "(12 4 8) (9 'ext0') (11 4 8) (21)" "(9 'xfn:g')")
+      ;; The leaf stored the address in plain memory, from where it comes back as a slice.
+      (vec "kept-stack-address-loaded-as-slice" "x86-64-none" (append e (list "--allow-extern-object" (fl-eos))) "xfn:f@13: A3 call to 'xfn:h': slice argument may be a stack address, and the stack holds a spilled tracked pointer"
+        (fl-dx (cat (fl-xf "h" "(10 6 8) (5 'l' 'rt_prim_oob') (4 0 4000) (3 7 0 0) (21)" (fl-sl) 2) (fl-xf "f" "(12 4 56) (142 4 40 0) (14 7 4 40) (4 6 8) (9 'extb') (4 1 1048576) (2 7 1 0) (15 6 'xeo_g_u') (3 4 0 6) (4 6 8) (163 0 0) (163 1 1) (9 'xfn:h') (11 4 56) (21)" "nil" 0))
+          (fl-q " (s3-8a-meta (slice-params ('xfn:h' (0 1 1))) (extern-objects ('xeo_g_u' 'g_u' 16 8 0 0 'xa_dsig_g_u_7ceae878a6577d65' '3:u64' 2)))")))
+      (funcall x "syscall" "19" "" "(4 0 39) (163 7 7) (163 6 6) (163 2 2) (163 10 10) (163 8 8) (163 9 9) (53)"))))
+;; The same number on other ways to a second leaf. The slice stays in register 3 and a checked index in stack slot 8, and the
+;; first leaf gets slot 32. Every one of these ends with the index reloaded and used.
+(def- fl-mutants-returned-ways () -> (list (vec any))
+  (let* ((e (list "--allow-extern-leaf" "ext2:1:gpr:0")) (sl " (s3-8a-meta (ptr-params ('xfn:j' (0 's' 32 '9233a68d3297bd1b' 1))) (slice-params ('xfn:h' (0 1 1)) ('xfn:f' (0 1 1))))") (h (fl-xf "h" "(10 6 8) (5 'l' 'rt_prim_oob') (4 0 4000) (3 7 0 0) (21)" (fl-sl) 2)) (call "(9 'ext2') ")
+         (g (fl-xf "g" (cat "(12 4 8) " call "(11 4 8) (21)") "nil" 1)) (k (fl-xf "k" (cat "(12 4 8) (2 7 7 0) " call "(11 4 8) (21)") "nil" 1))
+         (f (lambda ((tag str) (n str) (b str)) -> vec
+              (vec (cat "returned-number-" tag) "x86-64-none" e (cat "xfn:f@" n ": " (fl-no-bound))
+                (fl-dx (cat h (cat g (cat k (cat (fl-xf "m" "(14 0 7 8) (21)" "nil" 1) (cat (fl-xf "n" "(12 4 8) (4 6 8) (163 0 0) (9 'xfn:h') (11 4 8) (21)" "nil" 1) (cat (fl-xf "j" "(28 7 7) (5 'e' 'rt_prim_oob') (4 0 4000) (3 7 0 0) (21)" (fl-st) 1) (cat (fl-xf "o" "(12 4 8) (163 0 0) (9 'xfn:j') (11 4 8) (21)" "nil" 1) (fl-xf "f" (cat "(12 4 56) (1 3 7) (1 12 8) (10 6 16) (5 'l' 'rt_prim_oob') (10 2 16) (5 'ae' 'rt_prim_oob') (3 4 8 2) (142 4 32 0) (142 4 40 0) (14 7 4 32) " b "(2 2 4 8) (40 0 3 2 0) (11 4 56) (21)") (fl-sl) 5)))))))) sl)))))
+    (list
+      ;; Written to the slot by a helper that takes a slice, stored in plain memory, moved through an FP/SIMD register, and left on
+      ;; the stack by a leaf that a helper called, or that this function called before a helper reads it.
+      (funcall f "to-slice" "22" (cat call "(2 2 4 8) (3 4 32 2) (1 7 0) (4 6 8) (163 0 0) (9 'xfn:h') (2 2 4 32) (3 4 8 2) "))
+      (funcall f "through-memory" "19" (cat "(1 13 2) " call "(3 12 0 0) (3 4 8 13) (2 7 12 0) " call)) (funcall f "through-xmm" "17" (cat call "(79 0 0) (80 7 0) " call))
+      ;; Passed to a helper that calls the leaf, and passed on after a helper added to it.
+      (funcall f "to-helper" "18" (cat call "(163 10 10) (163 11 11) (1 7 0) (9 'xfn:g') ")) (funcall f "sum-from-helper" "18" (cat call "(1 7 0) (9 'xfn:m') (1 7 0) " call))
+      ;; Passed to a helper without a header, which hands it to one that takes a slice or a struct.
+      (funcall f "to-slice-through-helper" "16" (cat call "(1 7 0) (9 'xfn:n') ")) (funcall f "to-struct-through-helper" "16" (cat call "(1 7 0) (9 'xfn:o') "))
+      (funcall f "left-by-helper" "16" (cat "(9 'xfn:g') (2 7 4 40) " call)) (funcall f "read-by-helper" "16" (cat call "(14 7 4 40) (9 'xfn:k') ")))))
+;; `in al, dx` and `in ax, dx` keep the rest of register 0, here of a pointer or of the address of a static object.
+(def- fl-mutants-in () -> (list (vec any))
+  (let* ((row " (sdata-table ('xsd_b' '.bss' 16 16 (buf rw zero (off 0) (sym 'b'))))") (fl (list "--allow-static-mut" "--allow-priv-isa")) (u "access through a static-derived pointer with unknown row or offset")
+         (p (lambda ((op str)) -> vec (fl-sx (cat "port-read-into-pointer-" op) "6: A1/A3 memory access through untracked/corrupted pointer derivation (pointer-arith)" (cat "(4 2 96) (1 0 7) (" op ") (2 0 0 4000)"))))
+         (s (lambda ((op str)) -> vec (vec (cat "port-read-into-static-address-" op) "x86-64-none" fl (cat "xfn:f@4: " u) (fl-dx (fl-xf "f" (cat "(4 2 96) (15 0 'xsd_b') (" op ") (2 0 0 4000) (21)") "nil" 1) row))))
+         (u1 "A1/A3 memory access through untracked/corrupted pointer derivation (pointer-arith)")
+         (h (lambda ((tag str) (at0 str) (why str) (op str) (in str) (out str)) -> vec
+              (vec (cat (if (equal at0 "") "a port read in a helper: " "port-read-in-helper-") (cat tag (cat "-" op))) "x86-64-none" (fl-sys-flags) (cat at0 why)
+                (fl-dx (cat (fl-xf "g" (cat "(4 2 96) (" op ") " in " (21)") "nil" 0) (fl-xf "f" (cat "(12 4 8) (28 7 7) (5 'e' 'rt_prim_oob') (1 0 7) (9 'xfn:g') " out " (11 4 8) (163 0 0) (21)") (fl-st) 1)) (fl-pm "xfn:f")))))
+         (k (lambda ((g str) (l str) (out str)) -> str (fl-dx (cat (fl-xf "g" (cat g " (21)") "nil" 0) (fl-xf "f" (cat "(12 4 8) (15 0 " l ") (9 'xfn:g') " out " (11 4 8) (163 0 0) (21)") "nil" 0)) (if (equal l "'xsd_b'") row (fl-eo)))))
+         (q (lambda ((tag str) (op str) (l str)) -> vec
+              (vec (cat "port-read-in-helper-" (cat tag (cat "-" op))) "x86-64-none" (append fl (list "--allow-extern-object" (fl-eos))) (if (equal tag "static") "xfn:g@3: access through a static-derived pointer with unknown row or offset" (cat "xfn:f@3: in call to xfn:g@3: " u1))
+                (funcall k (cat "(4 2 96) (" op ") (2 6 0 4000)") l ""))))
+         (c (lambda ((tag str) (op str)) -> vec (vec (cat "port-read-in-helper-then-" (cat tag (cat "-" op))) "x86-64-none" fl (cat "xfn:f@4: " u) (funcall k (cat "(4 2 96) (" op ")") "'xsd_b'" "(2 6 0 4000)"))))
+         (a (lambda ((tag str) (need str) (b str)) -> vec (vec tag "aarch64-none" fl need (fl-da (fl-af "f" (cat "(stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl 0 'xsd_b') " b " (mov-rr 31 29) (ldp-post 29 30 31 2) (movz 0 0 0) (movz 1 0 0) (ret)") "nil" 1 "") row)))))
+    (list
+      (funcall p "227") (funcall p "228") (funcall s "227") (funcall s "228")
+      ;; The port read is in a helper. There or after the call, register 0 still holds an address.
+      (funcall h "load" "xfn:f@5: in call to xfn:g@3: " u1 "227" "(2 6 0 4000)" "") (funcall h "load" "xfn:f@5: in call to xfn:g@3: " u1 "228" "(2 6 0 4000)" "")
+      (funcall h "store" "xfn:f@5: in call to xfn:g@3: " u1 "227" "(3 0 4000 2)" "") (funcall h "after" "xfn:f@6: " u1 "228" "" "(2 6 0 4000)")
+      (funcall q "object" "227" "'xeo_g_u'") (funcall q "object" "228" "'xeo_g_u'") (funcall q "static" "227" "'xsd_b'") (funcall q "static" "228" "'xsd_b'")
+      (funcall c "static" "227") (funcall c "static" "228") (funcall h "32 bits" "" "" "229" "(163 0 0)" "") (fl-sx "a port read into a cleared register" "" "(4 2 96) (163 0 0) (227) (3 6 0 0)")
+      ;; In the static-data verifier too, an add over the end of a spilled address carries bits of it into the next slot.
+      (vec "static-carry-out-of-spilled-address" "x86-64-none" fl (cat "xfn:f@12: " u)
+        (fl-dx (fl-xf "f" "(18 5) (1 5 4) (20 0) (12 4 56) (15 0 'xsd_b') (14 1 4 0) (3 1 8 0) (142 1 16 5) (4 0 0) (190 1 0 0 12 23) (2 0 1 16) (2 0 0 4000) (163 0 0) (163 1 1) (1 4 5) (19 5) (21)" "nil" 1) row))
+      ;; The static-data verifier follows the stack pointer too.
+      (funcall a "static-sub-ext-moves-stack-pointer" "f@8: static xsd_b access [4000, 4008) is not provably inside [0, 16)" "(movz 2 32 0) (sub-ext 31 31 2) (str-x 0 31 0) (ldur-x 1 29 -32) (ldr-x 3 1 4000)")
+      (funcall a "static-add-ext-copies-stack-pointer" "f@9: static xsd_b access [4000, 4008) is not provably inside [0, 16)" "(sub-i 31 31 32) (movz 2 0 0) (str-x 0 31 0) (add-ext 1 31 2) (ldr-x 3 1 0) (ldr-x 3 3 4000)")
+      (funcall a "a static address spilled below a moved stack pointer" "" "(movz 2 32 0) (sub-ext 31 31 2) (str-x 0 31 0) (ldur-x 1 29 -32) (ldr-x 3 1 8)"))))
+;; A shifted index into a stack buffer of 64 bytes at `[rsp]`: the shift keeps the bound, scaled.
+(def- fl-shifted ((tag str) (need str) (n str) (k str) (d str)) -> vec
+  (vec tag "x86-64-none" nil need
+    (fl-dx (fl-xf "f" (cat "(18 5) (1 5 4) (20 0) (12 4 136) (1 0 4) (142 0 0 0) (142 0 8 0) (142 0 16 0) (142 0 24 0) (142 0 32 0) (142 0 40 0) (142 0 48 0) (142 0 56 0) (10 7 " n ") (5 'ae' 'rt_prim_oob') (34 7 " k ") (4 1 5) (248 0 7 1 " d ") (247 0 0 7 " d ") (1 4 5) (19 5) (21)") "nil" 1) "")))
+(def- fl-mutants-shifted () -> (list (vec any))
+  (let ((r "[x64-alien-s MIR] xfn:f@18: forbidden SIB store via rax"))
+    (list (fl-shifted "a shifted index that ends with the buffer" "" "16" "2" "0") (fl-shifted "a shifted index and an offset" "" "4" "2" "24")
+          (fl-shifted "shifted-index-past-frame" r "64" "2" "0") (fl-shifted "shifted-index-wide-shift" r "4" "31" "0") (fl-shifted "shifted-index-large-bound" r "1000000000" "2" "0") (fl-shifted "shifted-index-bound-wraps" r "536870928" "2" "0"))))
+;; The bounds check of a link-range compares unsigned, so it needs the sign test of the length before it, and that length needs
+;; the order of the two symbols.
+(def- fl-mutants-range () -> (list (vec any))
+  (let* ((o (list "--allow-extern-object" "__lo:0:8:mut:linker,__hi:0:8:mut:linker")) (oob "'rt_prim_oob')") (js (cat " (5 's' " oob)) (jb (cat " (5 'b' " oob)) (need " A5 direct memory access through zero-size :linker symbol xeo___lo without verified link-range hi - lo bound")
+         (eo " (s3-8a-meta (extern-objects ('xeo___lo' '__lo' 0 8 1 1 '' '' 0) ('xeo___hi' '__hi' 0 8 1 1 '' '' 0)))")
+         (f (lambda ((tag str) (at0 str) (b1 str) (b2 str) (cc str)) -> vec
+              (vec tag "x86-64-none" o (if (equal at0 "") "" (cat "xfn:f@" at0 ":" need)) (fl-dx (fl-xf "f" (cat "(15 0 'xeo___lo') (15 1 'xeo___hi') (22 1 0)" b1 " (24 1 0)" b2 " (22 7 1) (5 '" cc "' " oob " (40 0 0 7) (163 1 1) (21)") "nil" 1) eo)))))
+    (list (funcall f "a link-range checked by the sign of the difference" "" jb js "ae") (funcall f "link-range-length-sign-unknown" "8" jb "" "ae") (funcall f "link-range-order-unknown" "8" "" js "ae") (funcall f "link-range-index-off-by-one" "9" jb js "a"))))
+(def- fl-mutants-built () -> (list (vec any))
+  (append (fl-adr-sp "adr-lbl-into-stack-pointer" "31" "unsupported use of the stack pointer by adr-lbl") (append (fl-adr-sp "an address load into register 5 between a spill and its reload" "5" "") (append (fl-mutants-helper-kept) (append (fl-cas '("casal-x" "casa-x" "casl-x" "cas-x")) (append (fl-mutants-returned-ways) (append (fl-mutants-kept) (append (fl-mutants-moved) (append (fl-mutants-range) (append (fl-mutants-rmw) (append (fl-mutants-sp) (append (fl-mutants-deep) (append (fl-mutants-jump) (append (fl-mutants-returned) (append (fl-mutants-in) (append (fl-mutants-shifted) (append (fl-shift 34) (append (fl-shift 35) (append (fl-shift 36) (append (fl-mutants-labels) (append (fl-mutants-kernel) (append (fl-mutants-sysreg) (append (fl-str '("54" "55" "243" "244")) (append (fl-desc '("430" "431")) (append (fl-desc-bytes '("430" "431")) (append (fl-ports '(230 231 232)) (append (fl-mxcsr) (append (fl-kernel-args '("syscall" "svc" "hvc" "smc")) (append (fl-mutants-callers) (append (fl-mutants-static) (append (fl-mutants-mask) (append (fl-mutants-stack-lengths) (append (fl-static-desc '("430" "431")) (append (fl-mutants-alias) (fl-hooks '("8" "16" "32" "64"))))))))))))))))))))))))))))))))))))
+
+;;; ---- 2. Controls ----
+
+(def- fl-controls () -> (list (vec any))
+  (list
+    (vec "a whole slice passed on to an external leaf" "x86-64-none" (list "--allow-extern-object" "g_u:16:8" "--allow-extern-leaf" "extb:2:gpr:0:b1") ""
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:h\" 0 0 t ((0 \"xfn:h\") (12 4 8)  (9 \"extb\") (11 4 8) (21)) (s3-8a-pp (sp (0 1 0))) (ev 1 (air-fn \"h\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (15 7 \"xeo_g_u\") (4 6 16) (9 \"xfn:h\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (slice-params (\"xfn:h\" (0 1 0))) (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "a shorter slice whose length is checked" "x86-64-none" (list "--allow-extern-object" "g_u:16:8" "--allow-extern-leaf" "extb:2:gpr:0:b1") ""
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:h\" 0 0 t ((0 \"xfn:h\") (12 4 8) (28 6 6) (5 \"s\" \"rt_prim_oob\") (10 6 32) (5 \"l\" \"rt_prim_oob\") (11 7 32) (12 6 32) (9 \"extb\") (11 4 8) (21)) (s3-8a-pp (sp (0 1 0))) (ev 1 (air-fn \"h\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (15 7 \"xeo_g_u\") (4 6 16) (9 \"xfn:h\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (slice-params (\"xfn:h\" (0 1 0))) (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "register 0 rewritten after an external call with an FP result" "x86-64-none" (list "--allow-extern-leaf" "ext_fp:0:fp:0,ext_use:1:gpr:0" "--allow-fp-simd") ""
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (1 0 7) (163 7 7) (9 \"ext_fp\") (163 7 7) (9 \"ext_use\") (11 4 8) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "a callee-saved pointer kept across a helper that saves the register" "x86-64-none" (list "--allow-extern-leaf" "ext_fp:0:fp:0,ext_use:1:gpr:0" "--allow-fp-simd") ""
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (18 3) (1 3 7) (9 \"ext_use\") (1 0 3) (19 3) (21)) nil (ev 1 (air-fn \"g\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (18 3) (28 7 7) (5 \"e\" \"rt_prim_oob\") (1 3 7) (163 7 7) (9 \"xfn:g\") (2 0 3 8) (19 3) (21)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "a callee-saved pointer kept across an external call" "aarch64-none" (list "--allow-extern-leaf" "ext_fp:0:fp:0,ext_use:1:gpr:0" "--allow-fp-simd") ""
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"g\" 0 0 t ((lbl \"g\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 19 29 -16) (mov-rr 19 0) (bl \"ext_use\") (mov-rr 0 19) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (6 (call \"ext_use\") 1))) (air-fn \"g\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))) (\"f\" 0 0 t ((lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16) (stur-x 19 29 -16) (cbz 0 \"rt_prim_oob\") (mov-rr 19 0) (movz 0 0 0) (bl \"g\") (ldr-x 0 19 8) (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)) (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (8 (call \"g\") 1))) (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    (vec "an ordinary entry without a header slot" "x86-64-none" nil ""
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (4 0 7) (21)))))")
+    (vec "link-range passed on unchanged" "x86-64-none" (list "--allow-extern-object" "__bss_start:0:8:mut:linker,__bss_end:0:8:mut:linker" "--allow-extern-leaf" "ext:2:gpr:0:b1") ""
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (15 7 \"xeo___bss_start\") (15 6 \"xeo___bss_end\") (22 6 7) (5 \"b\" \"rt_prim_oob\") (24 6 7) (10 6 0) (5 \"l\" \"rt_prim_oob\") (9 \"ext\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (extern-objects (\"xeo___bss_start\" \"__bss_start\" 0 8 1 1 \"\" \"\" 0) (\"xeo___bss_end\" \"__bss_end\" 0 8 1 1 \"\" \"\" 0))))")
+    (vec "extern object replaced before a second external call" "x86-64-none" (list "--allow-extern-leaf" "e_use:2:gpr:0:b1,e_two:2:gpr:0" "--allow-extern-object" "g_u:16:8") ""
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (15 7 \"xeo_g_u\") (4 6 16) (9 \"e_use\") (1 7 0) (1 6 0) (9 \"e_two\") (11 4 8) (21)) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    (vec "sign check after bsr" "x86-64-none" nil ""
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (139 1 2) (28 2 2) (5 \"s\" \"rt_prim_oob\") (22 2 6) (5 \"ge\" \"rt_prim_oob\") (40 0 7 2 0) (21)) (s3-8a-pp (sp (0 1 0))))) (s3-8a-meta (slice-params (\"xfn:f\" (0 1 0)))))")
+    (vec "sign check after negation" "aarch64-none" nil ""
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t ((lbl \"f\") (neg-r 3 2) (cmp-i 2 0) (bcond \"lt\" \"rt_prim_oob\") (cmp-r 2 1) (bcond \"ge\" \"rt_prim_oob\") (ldr-rb 0 0 2 0) (ret)) (s3-8a-pp (sp (0 1 0))) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") (tier2-v1 (sig (params i64 i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (slice-params (\"f\" (0 1 0)))))")
+    (vec "an index a call leaves alone" "x86-64-none" nil ""
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t ((0 \"xfn:g\") (163 0 0) (21)) nil) (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (10 6 16) (5 \"l\" \"rt_prim_oob\") (10 9 16) (5 \"ae\" \"rt_prim_oob\") (12 4 8) (9 \"xfn:g\") (40 0 7 9 0) (11 4 8) (21)) (s3-8a-pp (sp (0 1 0))))) (s3-8a-meta (slice-params (\"xfn:f\" (0 1 0)))))")
+    (vec "sign check after and" "x86-64-none" nil ""
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 8 8) (5 \"s\" \"rt_prim_oob\") (26 8 2) (22 8 6) (5 \"ge\" \"rt_prim_oob\") (40 0 7 8 0) (21)) (s3-8a-pp (sp (0 1 0))))) (s3-8a-meta (slice-params (\"xfn:f\" (0 1 0)))))")))
+
+(def- fl-mir ((d str) (ms (list (vec any)))) -> bool (!io !fs !exec)
+  (if (null ms) t
+    (let* ((m (car ms)) (f (cat d "/m.mir")))
+      (write-file f (at m 4))
+      (fl-run (cat (if (equal (at m 3) "") "control verifies: " "forged MIR rejected: ") (at m 0)) (at m 3)
+        (append (list "./build/alien-ir-verify" "--strict-unpriv" "--target" (at m 1)) (append (at m 2) (list "--air-file" f))))
+      (fl-mir d (cdr ms)))))
+
+;;; ---- 3. Valid Sources ----
+
+;; `n` branches in a row over a struct field.
+(def- fl-ifs ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (fl-ifs (fx+ i 1) n (cat acc "    (if (= x " (str i) ") (set! acc (+ acc 1)) (set! acc (+ acc 2)))\n"))))
+;; `#(tag extra-args only-target-or-nil source)`.
+(def- fl-sources () -> (list (vec any))
+  (list
+    (vec "loops, repeated offsets, and bounded differences" nil nil (bytes-concat (list
+      "(struct-layout S (hdr u64) (a (array u64 8)) (buf (array u8 16)) (st u32) (pad u32))\n"
+      "(def loop1 ((s (slice u8)) (n i64)) -> i64\n"
+      "  (let ((i i64 0) (ac i64 0))\n"
+      "    (while (< i n) (set! ac (+ ac (at s i))) (set! i (+ i 1)))\n"
+      "    (return (+ ac (field-at S a s 0 1)))))\n"
+      "(def two ((s (slice u8)) (off i64) (i i64)) -> i64 (return (+ (field-at S a s off i) (field-get S st s off))))\n"
+      "(def subl ((s (slice u8)) (off i64) (n i64)) -> i64\n"
+      "  (slice-sub b s off n)\n"
+      "  (let ((i i64 0) (ac i64 (field-at S a s 0 1)))\n"
+      "    (while (< i n) (set! ac (+ ac (at b i))) (set! i (+ i 1)))\n"
+      "    (return ac)))\n"
+      "(def ld8 ((s (slice u8))) -> i64\n"
+      "  (let ((i i64 0) (ac i64 (field-at S a s 0 1)))\n"
+      "    (while (<= (+ i 8) (len s)) (set! ac (+ ac (load-u64 s i))) (set! i (+ i 8)))\n"
+      "    (return ac)))\n"
+      "(def st2 ((s (slice u8))) -> i64\n"
+      "  (let ((i i64 0) (ac i64 (field-at S a s 0 1)))\n"
+      "    (while (< (+ i 1) (len s)) (set! ac (+ ac (+ (at s i) (at s (+ i 1))))) (set! i (+ i 2)))\n"
+      "    (return ac)))\n"
+      "(def bsub ((s (slice u8)) (i i64) (j i64)) -> i64\n"
+      "  (if (or (< i 0) (> i 7)) (return 0)) (if (or (< j 0) (> j i)) (return 0))\n"
+      "  (return (+ (field-at S a s 0 (- i j)) (at s (- i j)))))\n"
+      "(def big ((s (slice u8))) -> i64\n"
+      "  (let ((i i64 0) (ac i64 (field-at S a s 0 1)))\n"
+      "    (if (< (len s) 100000) (return 0))\n"
+      "    (while (< i 100000) (set! ac (+ ac (at s i))) (set! i (+ i 1)))\n"
+      "    (return ac)))\n"
+      "(def lb ((s (slice u8)) (n i64)) -> i64\n"
+      "  (local-buf b 32)\n"
+      "  (if (or (< n 0) (> n 32)) (return 0))\n"
+      "  (slice-memcpy! b 0 s 0 n)\n"
+      "  (return (+ (at b 3) (field-at S a s 0 1))))\n")))
+    (vec "external results as indices" (list "--allow-extern-leaf" "ext_count:2:gpr:0,ext_step:1:gpr:0" "--allow-extern-object" "g_tab:64:8:mut") nil (bytes-concat (list
+      "(struct-layout S (hdr u64) (a (array u64 8)) (buf (array u8 16)) (st u32) (pad u32))\n"
+      "(extern-leaf ext_count ((b (slice u8))) -> i64)\n"
+      "(extern-leaf ext_step ((x i64)) -> i64)\n"
+      "(extern-object g_tab u64 :count 8 :align 8 mut)\n"
+      "(def ext_index ((s (slice u8))) -> i64 (let ((k i64 (call-leaf ext_count s))) (return (+ (at s k) (field-at S a s 0 1)))))\n"
+      "(def ext_advance ((s (slice u8))) -> i64\n"
+      "  (let ((r i64 0) (ac i64 (field-at S a s 0 1)))\n"
+      "    (while (< r (len s)) (let ((g i64 (call-leaf ext_step r))) (set! ac (+ ac (at s r))) (set! r (+ r g))))\n"
+      "    (return ac)))\n"
+      "(def ext_index_ptr ((p (ptr S)) (s (slice u8))) -> i64\n"
+      "  (let ((k i64 (call-leaf ext_count s))) (if (or (< k 0) (>= k (len s))) (return -1)) (return (+ (at s k) (field-get S st p)))))\n"
+      "(def ext_index_obj ((s (slice u8))) -> i64\n"
+      "  (let ((k i64 (call-leaf ext_count s))) (if (or (< k 0) (>= k (len s))) (return -1)) (return (+ (at s k) (load-u64 g_tab 8)))))\n")))
+    (vec "an extern object and slices among several external calls" (list "--allow-extern-leaf" "e_use:2:gpr:0:b1,e_two:2:gpr:0,e_one:1:gpr:0,e_nil:0:gpr:0" "--allow-extern-object" "g_tab:64:8:mut") nil (bytes-concat (list
+      "(struct-layout S (hdr u64) (a (array u64 8)) (buf (array u8 16)) (st u32) (pad u32))\n"
+      "(extern-object g_tab u64 :count 8 :align 8 mut)\n"
+      "(extern-leaf e_use ((b (slice u8) :borrowed)) -> i64)\n"
+      "(extern-leaf e_two ((x i64) (y i64)) -> i64)\n"
+      "(extern-leaf e_one ((x i64)) -> i64)\n"
+      "(extern-leaf e_nil () -> i64)\n"
+      "(def obj3 ((x i64) (y i64)) -> i64\n"
+      "  (let ((a i64 (call-leaf e_use g_tab)) (b i64 (call-leaf e_two x y))) (return (+ a (+ b (call-leaf e_one y))))))\n"
+      "(def obj3_nil () -> i64 (let ((a i64 (call-leaf e_use g_tab)) (b i64 (call-leaf e_nil))) (return (+ a (+ b (call-leaf e_nil))))))\n"
+      "(def field3 ((p (ptr S)) (x i64) (y i64)) -> i64\n"
+      "  (field-slice q S buf p) (let ((a i64 (call-leaf e_use q)) (b i64 (call-leaf e_two x y))) (return (+ a (+ b (call-leaf e_one x))))))\n"
+      "(def sub3 ((s (slice u8)) (x i64) (y i64)) -> i64\n"
+      "  (if (< (len s) 32) (return -1)) (slice-sub q s 8 16)\n"
+      "  (let ((a i64 (call-leaf e_use q)) (b i64 (call-leaf e_two x y))) (return (+ a (+ b (call-leaf e_one x))))))\n"
+      "(def- wrap ((b (slice u8) :borrowed)) -> i64 (return (call-leaf e_use b)))\n"
+      "(def wrap_obj () -> i64 (return (call-leaf wrap g_tab)))\n")))
+    (vec "null check kept across spills, repeated masks, nested loops, alignment checks" nil nil (bytes-concat (list
+      "(struct-layout S (hdr u64) (a (array u64 8)) (buf (array u8 16)) (st u32) (pad u32))\n"
+      "(def null_spill ((p (ptr S mut)) (s (slice u8)) (x i64) (y i64) (n i64)) -> i64\n"
+      "  (let ((a i64 (* x y)) (b i64 (+ x n)) (c i64 (bit-xor y n)) (d i64 (- x y)) (e i64 (* n 3)) (f i64 (+ y 7)) (g i64 (bit-and x 63)) (h i64 (- n 5)) (i i64 0))\n"
+      "    (field-put! S hdr p a)\n"
+      "    (while (< i 8)\n"
+      "      (field-at-put! S a p i (+ a (+ b (bit-xor c (+ d (* e i))))))\n"
+      "      (set! a (+ (* a f) (+ g h))) (set! b (bit-xor b (+ a i))) (set! c (+ c (* d g))) (set! d (- d h)) (set! e (+ e f)) (set! i (+ i 1)))\n"
+      "    (return (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h (field-get S hdr p))))))))))))\n"
+      "(def same_mask ((p (ptr S)) (s (slice u8)) (y i64)) -> i64\n"
+      "  (field-slice b S buf p) (let ((j i64 (bit-and y 31))) (if (< j (len b)) (return (at b (bit-and y 31)))) (return (at b (bit-and y 15)))))\n"
+      "(def nested ((p (ptr S mut)) (x i64) (n i64)) -> i64\n"
+      "  (let ((i i64 0) (ac i64 x))\n"
+      "    (while (< i 4)\n"
+      "      (let ((j i64 0)) (while (< j 8) (if (= n i) (break)) (set! ac (* ac 3)) (field-at-put! S buf p (+ i 11) (bit-and x 255)) (set! j (+ j 1))))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (return ac)))\n"
+      "(def align_zero ((p (ptr S mut)) (s (slice u8)) (n i64)) -> i64\n"
+      "  (if (< (len s) 32) (return -7))\n"
+      "  (let ((ac i64 (atomic-load-u64 s 16 :acquire)))\n"
+      "    (let ((u i64 (+ n ac))) (if (< u 0) (set! u 0)) (if (>= u 16) (set! u 15)) (field-at-put! S buf p u 9) (return ac))))\n")))
+    (vec "80 branches" nil nil (cat "(struct-layout S (a (array u64 8)))\n(def f ((p (ptr S)) (x i64)) -> i64\n  (let ((acc i64 0))\n" (fl-ifs 0 80 "") "    (return (+ acc (field-at S a p 0)))))\n"))
+    (vec "160 branches" nil nil (cat "(struct-layout S (a (array u64 8)))\n(def f ((p (ptr S)) (x i64)) -> i64\n  (let ((acc i64 0))\n" (fl-ifs 0 160 "") "    (return (+ acc (field-at S a p 0)))))\n"))
+    (vec "pointer table with a symbol prefix" (list "--sym-prefix" "pfx_") nil (bytes-concat (list
+      "(def leaf_f ((x i64)) -> i64 (return (+ x 1)))\n"
+      "(const-ptr-table tbl ((leaf-addr leaf_f)))\n"
+      "(def f () -> i64 (return (at tbl 0)))\n")))
+    (vec "pointer table with an interrupt handler" (list "--allow-priv-isa") "x86-64-none" (bytes-concat (list
+      "(def leaf_f ((x i64)) -> i64 (return (+ x 1)))\n"
+      "(def my_isr ((frame (ptr u64))) -> i64 (attrs hw-isr) (return 0))\n"
+      "(const-ptr-table tbl ((leaf-addr leaf_f) (isr-addr my_isr)))\n"
+      "(def f () -> i64 (return (at tbl 0)))\n")))
+    ;; A leaf that calls one that reads a system register gets a header row for its slice.
+    (vec "control registers, descriptors, and an index from a system register" (list "--allow-priv-isa") "x86-64-none" (bytes-concat (list
+      "(struct-layout S (hdr u64) (a (array u64 4)))\n"
+      "(def boot ((p (ptr S mut)) (desc (slice u8)) (x i64)) -> i64\n"
+      "  (if (< (len desc) 10) (return -1))\n"
+      "  (x64-lidt! desc) (x64-lgdt! desc)\n"
+      "  (x64-wrcr4! (bit-or (x64-rdcr4) 32))\n"
+      "  (x64-wrcr0! (bit-or (x64-rdcr0) 10))\n"
+      "  (x64-wrmsr! 3221225600 (bit-or (x64-rdmsr 3221225600) 2049))\n"
+      "  (x64-wrcr3! (bit-or (bit-and (x64-rdcr3) -4096) (bit-and x 4095)))\n"
+      "  (field-at-put! S a p x 1)\n"
+      "  (return (x64-rdcr2)))\n"
+      "(def pcid () -> i64 (return (bit-and (x64-rdcr3) 4095)))\n"
+      "(def use ((s (slice u8))) -> i64 (let ((i i64 (call-leaf pcid))) (if (and (>= i 0) (< i (len s))) (return (at s i))) (return 0)))\n")))
+    ;; A pointer to a scalar is no struct pointer, so this module has nothing for the pass to check.
+    (vec "scalar pointers next to slices" nil nil (bytes-concat (list
+      "(def ref_fts_fold ((hash (ptr i64 mut)) (ids (slice u8)) (n i64)) -> i64\n"
+      "  (let ((h i64 (ptr-load-i64 hash 0)) (i i64 0))\n"
+      "    (if (or (< n 0) (> (* n 8) (len ids))) (return -1))\n"
+      "    (while (< i n)\n"
+      "      (set! h (bit-and (* (bit-xor h (load-u64 ids (* i 8))) 16777619) 1152921504606846975))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (ptr-put-i64! hash 0 h)\n"
+      "    (return n)))\n"
+      "(def ref_fnv_fold ((hash (ptr i64 mut)) (ids (slice u8))) -> i64\n"
+      "  (let ((h i64 (ptr-load-i64 hash 0)) (i i64 0))\n"
+      "    (if (!= (mod (len ids) 8) 0) (return -1))\n"
+      "    (while (< i (len ids))\n"
+      "      (set! h (* (bit-xor h (at ids i)) 1099511628211))\n"
+      "      (set! i (+ i 1)))\n"
+      "    (ptr-put-i64! hash 0 h)\n"
+      "    (return (/ (len ids) 8))))\n")))
+    (vec "atomics hooks" (list "--tsan-atomics") nil (bytes-concat (list
+      "(struct-layout S (hdr u64) (a (array u64 8)) (buf (array u8 16)) (st u32) (pad u32))\n"
+      "(def tl ((s (slice u8)) (i i64)) -> i64 (return (+ (atomic-load-u64 s 16 :acquire) (field-at S a s 0 i))))\n")))))
+;; Slices whose bounds are not parameters: link-ranges, stack buffers, and constants.
+(def- fl-sources-local () -> (list (vec any))
+  (list
+    (vec "a link-range read and written at a checked index" (list "--allow-extern-object" "__lo:0:8:mut:linker,__hi:0:8:mut:linker") nil (bytes-concat (list
+      "(def rd ((i i64)) -> i64 (link-range r __lo __hi mut) (return (at r i)))\n"
+      "(def wr ((i i64)) -> i64 (link-range r __lo __hi mut) (put! r i 7) (return 0))\n"
+      "(def last () -> i64 (link-range r __lo __hi mut) (return (at r (- (len r) 1))))\n"
+      "(def whole ((i i64)) -> i64 (link-range r __lo __hi mut) (slice-sub x r 0 (len r)) (return (at x i)))\n"
+      "(def word ((i i64) (v i64)) -> i64 (link-range r __lo __hi mut) (put-u64! r i v) (return (load-u64 r i)))\n")))
+    ;; No function here has a slice parameter, and some of the accesses are optimized away.
+    (vec "struct arrays in stack buffers" nil nil (bytes-concat (list
+      "(struct-layout S (hdr u64) (b (array u8 16)) (w (array u32 4)) (q (array u64 2)) (h (array i16 4)))\n"
+      "(def bytes ((i i64) (v i64)) -> i64 (local-buf d 64) (field-at-put! S b d 0 i (bit-and v 255)) (return (field-at S b d 0 i)))\n"
+      "(def words ((i i64) (v i64)) -> i64 (local-buf d 128) (field-at-put! S w d 64 i (bit-and v 65535)) (return (field-at S w d 64 i)))\n"
+      "(def longs ((i i64) (v i64)) -> i64 (local-buf d 128) (field-at-put! S q d 0 i v) (return (field-at S q d 0 i)))\n"
+      "(def halves ((i i64)) -> i64 (local-buf d 64) (return (field-at S h d 0 i)))\n"
+      "(def part ((i i64) (v i64)) -> i64 (local-buf d 64) (field-slice s S b d 0) (put! s i (bit-and v 255)) (return (at s i)))\n"
+      "(def unused ((i i64)) -> i64 (local-buf d 64) (let ((x i64 (field-at S b d 0 i))) (return 3)))\n"
+      "(def fixed () -> i64 (local-buf d 64) (field-at-put! S w d 0 3 9) (return (field-at S w d 0 3)))\n")))
+    (vec "struct arrays in constants" nil nil (bytes-concat (list
+      "(struct-layout S (hdr u64) (b (array u8 16)) (w (array u32 4)))\n"
+      "(const-bytes c \"0123456789abcdefghijklmnopqrstuvwxyz0123\")\n"
+      "(def bytes ((i i64)) -> i64 (return (field-at S b c 0 i)))\n"
+      "(def words ((i i64)) -> i64 (return (field-at S w c 0 i)))\n"
+      "(def part ((i i64)) -> i64 (field-slice s S b c 0) (return (at s i)))\n"
+      "(def unused ((i i64)) -> i64 (let ((x i64 (field-at S b c 0 i))) (return 3)))\n")))
+    (vec "constants whose bits repeat" nil nil (bytes-concat (list
+      "(struct-layout S (hdr u64) (a (array u64 8)))\n"
+      "(def f ((p (ptr S)) (i i64)) -> i64 (return (* (field-at S a p i) 72340172838076673)))\n"
+      "(def g ((p (ptr S)) (i i64)) -> i64 (return (bit-or (field-at S a p i) 8589934594)))\n"
+      "(def h ((p (ptr S)) (i i64)) -> i64 (return (- (field-at S a p i) 71777214294589695)))\n"
+      "(def k ((p (ptr S mut)) (i i64) (x i64)) -> i64 (field-at-put! S a p i (bit-xor x 281479271743489)) (return (bit-and x -6148914691236517206)))\n"
+      ;; The constant comes out of `orr d, xzr, k`, whose rotation is no register that holds `p`.
+      "(def m ((p (ptr S mut)) (i i64) (x i64) (y i64)) -> i64 (field-at-put! S a p i (if (!= x y) x 72340172838076673)) (return 0))\n")))
+    (vec "constants whose bits repeat, stored in a static" (list "--allow-static-mut") nil
+      "(static-buf g 64 :mut)\n(def f ((x i64) (y i64)) -> i64 (put-u64! g 8 (if (!= x y) x 72340172838076673)) (return (bit-xor (load-u64 g 8) 281479271743489)))\n")
+    (vec "a struct array in a static that nothing reads" (list "--allow-static-mut") nil
+      "(struct-layout S (hdr u64) (b (array u8 16)))\n(static-buf g 64)\n(def f ((i i64)) -> i64 (let ((x i64 (field-at S b g 0 i))) (return 3)))\n")))
+;; More rows like those of `fl-sources`: system registers and descriptors.
+(def- fl-sources-sys () -> (list (vec any))
+  (list
+    ;; A descriptor built on the stack, next to spilled pointers. The module also has static data, so both passes run.
+    (vec "descriptors built on the stack" (list "--allow-priv-isa" "--allow-static-mut") "x86-64-none" (bytes-concat (list
+      "(struct-layout S (hdr u64) (a (array u64 4)))\n"
+      "(static-buf boot_log 64 :mut)\n"
+      "(def- load_idt ((desc (slice u8))) -> i64 (x64-lidt! desc) (return (len desc)))\n"
+      "(def boot ((p (ptr S mut)) (idt i64) (gdt i64) (n i64)) -> i64\n"
+      "  (local-buf d 16) (local-buf e 32)\n"
+      "  (let ((a i64 (* idt n)) (b i64 (+ gdt n)) (c i64 (bit-xor idt gdt)) (i i64 0))\n"
+      "    (put-u16! d 0 4095) (put-u64! d 2 idt) (put-u16! e 6 55) (put-u64! e 8 gdt)\n"
+      "    (x64-lidt! d) (slice-sub g e 6 10) (x64-lgdt! g)\n"
+      "    (put-u64! d 2 (bit-and (x64-rdcr3) -4096)) (set! c (+ c (call-leaf load_idt d)))\n"
+      "    (while (< i 4) (field-at-put! S a p i (+ a (+ b (* c i)))) (set! a (+ a b)) (set! i (+ i 1)))\n"
+      "    (put-u64! boot_log 8 c)\n"
+      "    (return (+ a (+ b (+ c (load-u64 boot_log 8)))))))\n")))
+    ;; The floating-point environment is saved in the frame, next to spilled numbers, or in an array field of a slice.
+    (vec "a saved floating-point environment" (list "--allow-fp-simd") nil (bytes-concat (list
+      "(struct-layout S (hdr u64) (a (array u64 4)))\n"
+      "(def scale ((p (ptr S mut)) (k f64) (x i64) (y i64) (z i64)) -> f64\n"
+      "  (local-buf sv 32)\n"
+      "  (let ((i i64 0) (a i64 (* x y)) (b i64 (+ y z)) (c i64 (bit-xor x z)) (r f64 (f64* k k)))\n"
+      "    (fp-env-enter! sv)\n"
+      "    (while (< i 4) (field-at-put! S a p i (+ a (+ b (* c i)))) (set! r (f64+ r k)) (set! a (+ a b)) (set! i (+ i 1)))\n"
+      "    (fp-env-leave! sv)\n"
+      "    (return r)))\n")))
+    ;; An FPU area inside a larger structure, next to every other kind of module data.
+    (vec "FPU state in an array field, with a cached profile" (list "--allow-priv-isa" "--allow-fp-simd" "--allow-static-mut" "--trap-mode" "inline" "--emit-leaf-sigs" "--allow-extern-object" "ticks:8:8:mut") "x86-64-none" (bytes-concat (list
+      "(struct-layout Dom (hdr (array u64 8)) (fpu (array u8 832) :align 64) (env (array u8 24) :align 8))\n"
+      "(static-buf boot_area 832 :align 64 :mut)\n"
+      "(extern-object ticks \"ticks\" u64 mut)\n"
+      "(def probe () -> i64 (x64-fpu-probe!) (return 0))\n"
+      "(def save ((s (slice u8 mut)) (m i64)) -> i64 (attrs fpu-state-transfer) (field-slice a Dom fpu s 0) (x64-xsave64! a m) (return 0))\n"
+      "(def load ((s (slice u8)) (m i64)) -> i64 (attrs fpu-state-transfer) (field-slice a Dom fpu s 0) (x64-xrstor64! a m) (return 0))\n"
+      "(def save_boot ((m i64)) -> i64 (attrs fpu-state-transfer) (x64-xsave64! boot_area m) (return 0))\n"
+      "(def env ((s (slice u8 mut)) (k f64)) -> f64\n"
+      "  (field-slice sv Dom env s 0) (fp-env-enter! sv)\n"
+      "  (let ((r f64 (f64* k k))) (fp-env-leave! sv) (return r)))\n"
+      "(def isr1 ((frame (ptr u64))) -> i64 (attrs hw-isr) (return 0))\n"
+      "(const-ptr-table tbl ((leaf-addr save) (leaf-addr load) (isr-addr isr1) (static-addr boot_area)))\n"
+      "(def tick ((p (ptr Dom mut)) (i i64)) -> i64 (field-at-put! Dom hdr p i (load-u64 ticks 0)) (return (at tbl 0)))\n")))
+    (vec "system registers updated in place, and an index from one" (list "--allow-priv-isa") "aarch64-none" (bytes-concat (list
+      "(struct-layout S (hdr u64) (a (array u64 4)))\n"
+      "(def boot ((p (ptr S mut)) (x i64)) -> i64\n"
+      "  (a64-msr! ICC_SRE_EL1 (bit-or (a64-mrs ICC_SRE_EL1) 1))\n"
+      "  (a64-msr! ICC_CTLR_EL1 (bit-and (a64-mrs ICC_CTLR_EL1) -3))\n"
+      "  (a64-msr! TCR_EL1 (bit-or (a64-mrs TCR_EL1) 0x80))\n"
+      "  (a64-msr! TPIDR_EL1 x)\n"
+      "  (field-at-put! S a p x 1)\n"
+      "  (return (a64-mrs FAR_EL1)))\n"
+      "(def cpu () -> i64 (return (bit-and (a64-mrs MPIDR_EL1) 255)))\n"
+      "(def use ((s (slice u8))) -> i64 (let ((i i64 (call-leaf cpu))) (if (and (>= i 0) (< i (len s))) (return (at s i))) (return 0)))\n")))))
+
+(def- fl-cfgs () -> (list (vec any))
+  (list (vec "x86-64-none" "-O1") (vec "x86-64-none" "-O2") (vec "x86-64-none" "-Os") (vec "aarch64-none" "-O1") (vec "aarch64-none" "-O2") (vec "aarch64-none" "-Os")))
+(def- fl-cfg ((d str) (v (vec any)) (cs (list (vec any)))) -> bool (!io !exec)
+  (if (null cs) t
+    (let ((t0 (at (car cs) 0)) (o (at (car cs) 1)))
+      (if (and (at v 2) (not (equal t0 (at v 2)))) nil
+        (fl-run (cat "valid " t0 " " o ": " (at v 0)) ""
+          (append (list "./build/alien" "--alien-s" "--target" t0 o "--file" (cat d "/v.als") "--out-obj" (cat d "/v.o") "--verify-ir") (at v 1))))
+      (fl-cfg d v (cdr cs)))))
+(def- fl-valid ((d str) (vs (list (vec any)))) -> bool (!io !fs !exec)
+  (if (null vs) t (progn (write-file (cat d "/v.als") (at (car vs) 3)) (fl-cfg d (car vs) (fl-cfgs)) (fl-valid d (cdr vs)))))
+
+;;; ---- 4. Atomics Hooks ----
+
+(def- fl-hook ((d str) (tgt str) (old str) (new str) (need str)) -> bool (!io !fs !exec)
+  (let* ((src (cat d "/t.als")) (mir (cat d "/t.mir")) (ob (cat d "/t.o")))
+    (write-file src (bytes-concat (list
+      "(struct-layout S (hdr u64) (a (array u64 8)) (buf (array u8 16)) (st u32) (pad u32))\n"
+      "(def tl ((s (slice u8)) (i i64)) -> i64 (return (+ (atomic-load-u64 s 16 :acquire) (field-at S a s 0 i))))\n")))
+    (fl-run (cat "compile atomics hook " tgt) "" (list "./build/alien" "--alien-s" "--target" tgt "-O1" "--tsan-atomics" "--file" src "--out-obj" ob "--emit-mir" mir))
+    (let* ((m (read-file mir)) (i (string-find m old 0)))
+      (if (fx< i 0) (error (cat "[FAIL] hook address `" old "` not found in MIR:\n" m)) nil)
+      (write-file mir (cat (sub m 0 i) new (sub m (fx+ i (len old)) (len m)))))
+    (fl-run (cat "moved atomics hook address rejected " tgt) need (list "./build/alien-ir-verify" "--strict-unpriv" "--target" tgt "--tsan-atomics" "--air-file" mir))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "alien-s-struct-flow-"
+    (lambda ((d str)) -> i64
+      (fl-mir d (append (fl-mutants) (append (fl-mutants-joins) (append (fl-mutants-regs) (append (fl-mutants-r0) (fl-mutants-lengths))))))
+      (fl-mir d (fl-mutants-built))
+      (fl-mir d (fl-mutants-tokens))
+      (fl-mir d (fl-controls))
+      (fl-valid d (append (fl-sources) (append (fl-sources-local) (fl-sources-sys))))
+      (fl-hook d "x86-64-none" "(14 0 7 16)" "(14 0 7 100000)" "xfn:tl@14: A2/A3 slice access not proven within enclosing slice bounds [0, len) (atomics hook '__tsan_atomic64_load')")
+      (fl-hook d "aarch64-none" "(add-i 0 0 16)" "(add-i 0 0 4000)" "tl@14: A2/A3 slice access not proven within enclosing slice bounds [0, len) (atomics hook '__tsan_atomic64_load')")
+      (print "=== ALL STRUCT-ARRAY DATA-FLOW CHECKS PASSED ===")
+      0)))

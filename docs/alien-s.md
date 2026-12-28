@@ -165,8 +165,8 @@ The expander ([`xa_air_rt_expand.aln`](../src/air/rt/xa_air_rt_expand.aln)) is a
 - **Checked 64-bit integer division & remainder (`udiv`, `urem`, `sdiv`, `srem`):** Uniformly trap `bounds` (`rt_prim_oob`, zero `rt_div_zero` undefined symbols) on `divisor == 0` across all targets and on `INT64_MIN / -1` for signed `sdiv`/`srem`, while constant non-zero divisors strength-reduce automatically at `-O2`.
 - **Raw Linux system calls (opt-in):** `(linux-syscall nr [a0 ... a5]) -> i64` accepts an `i64` or `u64`
   syscall number and up to six `i64`, `u64`, or `(ptr T [mut])` arguments. A pointer is passed as an
-  unchecked address word, and omitted argument registers are zeroed. Use target-specific Linux syscall
-  numbers and layouts. The result is the raw kernel `i64`, including `-errno` (`-4095..-1`), with no libc
+  unchecked address word, and omitted argument registers are zeroed. `--verify-ir` rejects a struct pointer
+  `(ptr S)` here, because the kernel checks no bounds. Use target-specific Linux syscall numbers and layouts. The result is the raw kernel `i64`, including `-errno` (`-4095..-1`), with no libc
   call or TLS `errno` access. For example, `(linux-syscall 39)` on x86-64 and `(linux-syscall 172)` on
   AArch64 call `getpid`.
   - Requires `--allow-syscall` with an explicit `--target x86-64-linux`, `aarch64-linux`,
@@ -305,17 +305,20 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
     from calling external leaves, requires strict C/linker identifiers `[A-Za-z][A-Za-z0-9_]*`, rejects
     reserved namespaces (`rt_`, `_`, `xa_`, `m4b_`, `acr_`, `xfn_`, `xfn:`, `alien_`, `xbx_`, `xjtbl_`,
     `xstr_`, `xglb_`, `xpc_`, `l_xa_`, `main`) plus post-`--sym-prefix` `xa_leafsig_` collisions and
-    local-leaf/`.rodata`/`--trap-mode` collisions, rejects combining module-level static storage
-    (`static-buf`/`static-data`/`static-i64`/`static-u32`/`static-u16`/`static-u8`) with `extern-leaf` or `--emit-leaf-sigs`, and fails
-    closed on `--out-elf`, `--out-bin`, `wasm32-none`, hosted `wasm32`, and direct `--lean --alien-s`
-    extraction.
+    local-leaf/`.rodata`/`--trap-mode` collisions, and fails closed on `--out-elf`, `--out-bin`,
+    `wasm32-none`, hosted `wasm32`, and direct `--lean --alien-s` extraction.
+  - **Static storage next to `extern-leaf`:** on ELF64 and Mach-O64 targets a leaf may read and write the module's statics
+    (`static-buf`, `static-data`, `static-i64` and the narrower words) before and after it calls an `extern-leaf`, and
+    `--emit-leaf-sigs` works as well. A static may be passed to the external leaf only as a slice, through a `:borrowed` slice
+    parameter. Windows COFF targets still reject a module that has both.
   - **Tier-B opt-in trust boundary (`--verify-ir` + `--allow-extern-leaf`):** Under `--verify-ir`,
     `build/alien` NEVER auto-approves `(extern-leaf ...)` declarations from the source file. The integrator
-    must explicitly pass `--allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]],...>` (every allowlisted symbol is
-    part of the TCB). `build/alien` reads `--file` once into an immutable private snapshot (zero TOCTOU
+    must explicitly pass `--allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]][:bM],...>` (every allowlisted symbol is
+    part of the TCB). Bit `i` of `:bM` lets GPR argument `i` be `:borrowed`, a slice or a `(ptr S)`; without it, none may. `build/alien` reads `--file` once into an immutable private snapshot (zero TOCTOU
     re-read), cross-checks every source `(extern-leaf ...)` against the caller's allowlist (failing closed on
     any unauthorized symbol, GPR/FP count mismatch, return-class mismatch, or malformed/empty/over-budget
-    `--quoted-def`), and forwards exact `sym:ngpr:gpr|fp:nfp` specs to `alien-ir-verify --strict-unpriv`, which
+    `--quoted-def`), and forwards exact `sym:ngpr:gpr|fp:nfp[:bM[:pN]]` specs to `alien-ir-verify --strict-unpriv` (`:pN` marks the `:borrowed` arguments that are a
+    one-word `(ptr S)`, which has no length in the next argument), which
     enforces raw-only Alien-S gating, exact Tier-2 stack-argument slots, 16-byte framed/unframed SP alignment,
     GPR + XMM caller-saved liveness (including implicit FP call/tail-jmp args) and return-register class
     binding, closed ISR boundaries, and `.rodata`/`local-buf` non-escape across registers, Tier-2 stack slots,
@@ -430,7 +433,7 @@ tables keep using `const-table` / `const-bytes` in `.rodata`.
 ### Declarations
 
 - **`(static-buf name size [:align N] [:section "s"] [:mut] [:export])`:** a mutable zero-initialized buffer
-  (`:mut` is optional sugar); `1 <= size <= 67108864`; `:align` is a power of two in `1..4096` (default `16`). It is
+  (`:mut` changes nothing inside the module, but an exported object needs it for `mut` importers in other modules); `1 <= size <= 67108864`; `:align` is a power of two in `1..4096` (default `16`). It is
   always emitted as zero-fill storage (`SHT_NOBITS`, `SHF_ALLOC|SHF_WRITE`; Mach-O64 `__DATA,__bss` `S_ZEROFILL`;
   Wasm32 `.bss.<name>` segment), never as materialized zero bytes, and `name` is a borrowed `(slice u8 mut)` with
   compile-time length `size` and proven base alignment.
@@ -551,7 +554,9 @@ tables keep using `const-table` / `const-bytes` in `.rodata`.
   caller-saved registers a static-bearing leaf wrote with a static-derived value before each `ret` (and turns such
   a leaf's x86-64 tail jumps into `call` + scrub + `ret`). Declared GPR return lanes (`rax`/`rdx`, `x0`/`x1`) hold
   results, so the compiler does not zero them; the verifier checks them for static addresses like every other
-  caller-saved register. A frame that held a static pointer may not have its address escape.
+  caller-saved register. A frame that held a static pointer may not have its address escape. `lidt` and `lgdt` copy a
+  10-byte descriptor into a system register, and `ldmxcsr` copies 4 bytes into `MXCSR`, so none of those bytes may come from a
+  spilled static or frame address.
 - Functions are summarized bottom-up in Kahn order over the acyclic call graph (live-in registers, clobbers, and
   caller-frame reads, writes, and escapes over every path; cyclic call graphs are rejected fail-closed whenever
   `(sdata-table ...)` is present, so recursive functions cannot combine with module statics even under
@@ -1112,6 +1117,10 @@ build/alien --alien-s --target x86-64-windows -O2 --verify-ir --allow-fp-simd \
 - **Static addresses:** a public leaf must not return with a static address in any volatile register, including one that a
   callee left alone. Stack budgets count native Windows frames.
 - **Not supported yet:**
+  - struct pointers, `:borrowed`, `field-at`, `field-at-put!`, `field-slice`, `const-ptr-table`, `extern-object`, `link-addr`,
+    `link-range`, and `--emit-struct-defs` with a field `:align`: the compiler rejects each of them, and the verifier rejects a
+    dump that carries their metadata. A module with static storage can't have an `extern-leaf` either. Layouts with array fields and `:align` compile, as do `sizeof`, `alignof`, `offsetof`,
+    `countof` and `elem-sizeof`, so an element can be read with an ordinary checked load at a computed offset;
   - thread-local statics, `linux-syscall`, `--tsan-atomics`, privileged instructions, `(attrs isr)` leaves, `fp-env-enter!` and
     `fp-env-leave!`, and custom sections;
   - public leaves that return `(values ...)`: write through a pointer parameter instead;
@@ -1149,6 +1158,49 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
   `--verify-elf-mir`, `--emit-header` / `--header-size-t` / `--hidden`, `--verify-ir` (which invokes
   `alien-ir-verify --strict-unpriv` internally on native targets and `--verify-wasm-fs` on `wasm32-none`),
   and direct `alien-lean --alien-s` Lean 4 extraction.
+- **Struct array fields, `:align`, relocated pointer tables, and external objects (Wave S3-8a):**
+  - `struct-layout` supports fixed-size array fields `(field (array T N))` (`1 <= N <= 16777216`, rejecting
+    arrays of arrays) over scalars, `c-ptr`, `(ptr S [mut])`, `c-fn` / `(c-fn ...)`, and earlier structs,
+    per-field `:align A` (power-of-two `1..4096`, raise-only, rejected in `:packed`), up to 16 MiB total
+    struct size (keeping the 65,536 B per-leaf stack limit), and compile-time queries `(alignof S)`,
+    `(countof S f)`, and `(elem-sizeof S f)` alongside `sizeof` and `offsetof`.
+  - `--emit-struct-defs` emits language-guarded C99/C11/C++20 alignment macros (`ALIEN_S_ALIGNAS`,
+    `ALIEN_S_ALIGNOF`), array declarations `T name[N];`, and `sizeof`/`alignof`/`offsetof` static assertions.
+    Without `--emit-struct-defs`, `--emit-header` emits forward `struct S;` declarations for `(ptr S [mut])`
+    parameters.
+  - Bounds-checked array accessors `(field-at S f src off idx)`, `(field-at-put! S f dst off idx val)`, and
+    `(field-slice name S f src off)` (for `u8`, and `f32`/`f64` with `--allow-fp-simd`) work on both byte
+    slices and non-null `(ptr S [mut])` parameters, enforcing independent index (`0 <= idx < N`) and
+    whole-array extent (`0 <= off <= len - (offsetof(S, f) + N * stride)`) checks, compile-time constant OOB
+    rejection, and whole-struct element rejection.
+  - Cross-module ABI companions `xa_leafsig_<sym>_<h16>` include length-prefixed linear SHA-256 structural
+    layout digests for `(ptr S [mut])` parameters while leaving non-struct signatures byte-identical.
+  - `(const-ptr-table Name (ref ...) [:export])` builds read-only relocated pointer tables on x86-64 and
+    AArch64 ELF targets (`.rodata.ptrs` freestanding, `.data.rel.ro` hosted PIE with zero `TEXTREL`,
+    `R_X86_64_64` / `R_AARCH64_ABS64` relocations, and zero-relocation resolved VAs in standalone `--out-elf`),
+    supporting `null`/integers, `(isr-addr f)`, `(leaf-addr f)`, `(static-addr s [off])`, `(const-addr t)`,
+    `(blob-addr b)`, `(blob-end b)`, `(link-addr s [off])`, and `(leaf-offset f g [addend])`.
+  - `(extern-object name ["sym"] T [:count N] [:align A] [mut] [:linker])`, `(link-addr name)`, and
+    `(link-range name lo hi [mut])` (trapping if `hi < lo` unsigned) import externally defined objects and
+    linker-script spans on x86-64 and AArch64 ELF `--out-obj` builds. Every symbol must be explicitly
+    authorized on the CLI with `--allow-extern-object <sym:size:align[:mut][:linker],...>`; non-`:linker`
+    objects emit hidden `xa_dsig_<sym>_<h16>` link-agreement companions anchored by one unreachable
+    branch each (`R_X86_64_PLT32`/`R_AARCH64_JUMP26`), which every linker must resolve. The hash covers size, alignment,
+    type, count, and access: a `mut` importer needs a `static-buf` or `static-data` exported with `:mut`, while a
+    read-only importer links with either. Exported scalar statics always allow both, except `:tls` and `:atomic` ones, which
+    an `extern-object` can't describe: they get no companion, so no importer links with them.
+  - `:borrowed` slice and pointer parameters allow passing static-rooted or `:borrowed` slices across
+    `extern-leaf` calls (validated via `--allow-extern-leaf <sym:ngpr:ret:nfp:bM>` and enforced transitively
+    across the module call DAG). A bare `--allow-extern-leaf sym` grants no `:borrowed` argument: pass the mask, for
+    example `sym:b1`, because the source's own declaration is never treated as permission.
+  - `alien-ir-verify --strict-unpriv` enforces fail-closed MIR and staged-object rules A1-A5 (`(ptr S)`
+    provenance from a MIR header that must agree with the metadata, call summaries that track pointers through
+    arguments, returns, and clobbers, dominating index and slice-extent bounds, full memory-op dispatch,
+    read-only pointer-table payload/relocation binding, and CLI `--allow-extern-object` / `xa_dsig_*`
+    corroboration). A MIR dump alone cannot authenticate its own header: a leaf stripped of its header, metadata, and
+    guards looks like an ordinary integer leaf. `xa_leafsig_*` and `xa_dsig_*` symbols bind signatures at link time.
+    See [`alien-s-phase3-s3-8-os-unlockers.md`](designs/compiler/alien-s-phase3-s3-8-os-unlockers.md)
+    and [`alien_s_s3_struct_array_test.aln`](../tests/multi_target/freestanding/alien_s_s3_struct_array_test.aln).
 - **Not yet supported in `--alien-s`:**
   - External C/host function declarations and indirect function-pointer calls (`extern-fn` / `call-indirect`) inside Typed Alien-S modules.
   - The address of a leaf as a callback (`leaf-addr`) for `pthread_create`, `sigaction`, or `rt_sigaction`.
@@ -1188,3 +1240,5 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
       the entry would hide the missing compiler form behind two unchecked claims, so the build does not do either.
   - Starting a thread with a raw `clone` system call, because `linux-syscall` may not return on another stack.
   - Wider SIMD and low-precision lanes (`v256`/`v512`, `f16`/`bf16`, NEON `SDOT`) beyond portable 128-bit `v128`.
+  - `const-ptr-table` and `extern-object` on Mach-O (`aarch64-apple-*`), Windows, and `wasm32-none` targets (rejected fail-closed).
+    [Windows](#windows-x64-objects) also rejects struct pointers, `:borrowed`, and checked array access.

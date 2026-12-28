@@ -250,54 +250,135 @@
       (xal-as-extract-qdefs-loop (cdr qnames) dmap dups standalone-p (cdr res)
         (xal-rev-append (reverse (car res)) acc)))))
 
-;; Returns byte width of a struct-layout field type or an error diagnostic.
-(def- xal-as-field-width ((ty any)) -> xal-ResPair
+;; True when `snm` is a built-in Alien-S scalar or type keyword (forbidden as `struct-layout` name).
+(def- xal-as-builtin-ty-name-p ((snm str)) -> bool
+  (or (equal snm "u8") (equal snm "i8") (equal snm "u16") (equal snm "i16")
+      (equal snm "u32") (equal snm "i32") (equal snm "u64") (equal snm "i64")
+      (equal snm "f32") (equal snm "f64") (equal snm "usize") (equal snm "isize")
+      (equal snm "c-ptr") (equal snm "c-fn") (equal snm "void") (equal snm "bool")
+      (equal snm "ptr") (equal snm "slice") (equal snm "array")))
+
+;; True when `ty` is a valid struct-field pointer type `(ptr T [mut])` (scalar, `void`, `c-ptr`, or valid struct name).
+(def- xal-as-field-ptr-ok-p ((ty any)) -> bool
+  (and (pairp ty) (xal-proper-list-p ty) (eq (car ty) 'ptr)
+       (let ((n (xal-proper-list-len ty)))
+         (and (or (fx= n 2) (and (fx= n 3) (eq (nth 2 ty) 'mut)))
+              (symbolp (nth 1 ty)) (not (null (nth 1 ty))) (not (eq (nth 1 ty) t))
+              (not (or (eq (nth 1 ty) 'mut) (eq (nth 1 ty) 'c-fn) (eq (nth 1 ty) 'ptr)
+                       (eq (nth 1 ty) 'slice) (eq (nth 1 ty) 'array) (eq (nth 1 ty) 'bool)))))))
+
+;; True when `ty` is a valid atomic parameter/return type inside `(c-fn (params...) -> ret)` (non-nested; `void` only when `allow-void`).
+(def- xal-as-cfn-atom-ok-p ((ty any) (allow-void bool)) -> bool
+  (or (and allow-void (eq ty 'void))
+      (eq ty 'u8) (eq ty 'i8) (eq ty 'u16) (eq ty 'i16) (eq ty 'u32) (eq ty 'i32)
+      (eq ty 'u64) (eq ty 'i64) (eq ty 'f32) (eq ty 'f64) (eq ty 'usize) (eq ty 'isize)
+      (eq ty 'c-ptr) (xal-as-field-ptr-ok-p ty)))
+
+;; True when every element of `ps` is a valid `c-fn` parameter (`ty` or `(name ty)`).
+(def- xal-as-cfn-ps-ok-p ((ps any)) -> bool
   (cond
-    ((eq ty 'u8) (cons t 1))
-    ((eq ty 'u16) (cons t 2))
-    ((eq ty 'u32) (cons t 4))
-    ((or (eq ty 'u64) (eq ty 'i64)) (cons t 8))
-    (t (cons nil "Alien-S: struct-layout field type must be u8, u16, u32, u64, or i64"))))
+    ((null ps) t)
+    ((not (pairp ps)) nil)
+    (t (let* ((p (car ps))
+              (pty (if (and (pairp p) (xal-proper-list-p p) (fx= (xal-proper-list-len p) 2)
+                            (symbolp (car p)) (not (eq (car p) 'ptr)) (not (eq (car p) 'array)) (not (eq (car p) 'c-fn)))
+                     (nth 1 p) p)))
+         (and (xal-as-cfn-atom-ok-p pty nil) (xal-as-cfn-ps-ok-p (cdr ps)))))))
+
+;; True when `ty` is a valid `(c-fn (params...) -> ret)` field type.
+(def- xal-as-cfn-ok-p ((ty any)) -> bool
+  (and (pairp ty) (xal-proper-list-p ty) (fx= (xal-proper-list-len ty) 4)
+       (eq (car ty) 'c-fn) (or (null (nth 1 ty)) (and (pairp (nth 1 ty)) (xal-proper-list-p (nth 1 ty))))
+       (eq (nth 2 ty) '->) (xal-as-cfn-ps-ok-p (nth 1 ty)) (xal-as-cfn-atom-ok-p (nth 3 ty) t)))
+
+;; True when non-array field/element type `ty` is a scalar, pointer, or `c-fn` accessible via `field-get`/`field-at` (not FP/struct/array).
+(def- xal-as-scalar-acc-ty-p ((ty any)) -> bool
+  (or (eq ty 'u8) (eq ty 'i8) (eq ty 'u16) (eq ty 'i16) (eq ty 'u32) (eq ty 'i32)
+      (eq ty 'u64) (eq ty 'i64) (eq ty 'usize) (eq ty 'isize) (eq ty 'c-ptr) (eq ty 'c-fn)
+      (xal-as-field-ptr-ok-p ty) (xal-as-cfn-ok-p ty)))
+
+;; Returns `(width . align)` of a non-array struct-layout field type or an error diagnostic.
+(def- xal-as-elem-layout ((ty any) (smap (map str vec))) -> xal-ResPair
+  (cond
+    ((or (eq ty 'u8) (eq ty 'i8)) (cons t (cons 1 1)))
+    ((or (eq ty 'u16) (eq ty 'i16)) (cons t (cons 2 2)))
+    ((or (eq ty 'u32) (eq ty 'i32) (eq ty 'f32)) (cons t (cons 4 4)))
+    ((or (eq ty 'u64) (eq ty 'i64) (eq ty 'f64) (eq ty 'usize) (eq ty 'isize) (eq ty 'c-ptr) (eq ty 'c-fn)) (cons t (cons 8 8)))
+    ((or (xal-as-field-ptr-ok-p ty) (xal-as-cfn-ok-p ty)) (cons t (cons 8 8)))
+    ((and (pairp ty) (eq (car ty) 'array)) (cons nil "Alien-S: array of arrays is not allowed in struct-layout"))
+    ((and (symbolp ty) (has smap (symbol-to-string ty)))
+     (let ((sd (get smap (symbol-to-string ty)))) (cons t (cons (at sd 1) (at sd 2)))))
+    (t (cons nil "Alien-S: invalid struct-layout field type"))))
 
 ;; Rounds non-negative byte offset up to the next multiple of alignment `a`.
 (def- xal-as-align-up ((off i64) (a i64)) -> i64
   (let ((r (mod off a)))
     (if (fx= r 0) off (fx+ off (fx- a r)))))
 
+;; Parses one field declaration `(fname fty [:align A])` into `(vec fnm tot-w eff-align fty cnt stride)`.
+(def- xal-as-parse-one-field ((f any) (packed-p bool) (smap (map str vec))) -> xal-ResPair
+  (let* ((ok2 (and (pairp f) (xal-proper-list-p f) (fx= (xal-proper-list-len f) 2)))
+         (ok4 (and (pairp f) (xal-proper-list-p f) (fx= (xal-proper-list-len f) 4)
+                   (symbolp (nth 2 f)) (equal (symbol-to-string (nth 2 f)) ":align"))))
+    (if (not (or ok2 ok4))
+      (cons nil "Alien-S: expected (field type [:align A]) in struct-layout")
+      (xal-let-ok ((fnm (xal-as-valid-name (car f))))
+        (let* ((fty (nth 1 f))
+               (is-arr (and (pairp fty) (xal-proper-list-p fty) (fx= (xal-proper-list-len fty) 3) (eq (car fty) 'array))))
+          (if is-arr
+            (let ((n (nth 2 fty)))
+              (if (not (and (numberp n) (not (f64p n)) (>= n 1) (<= n 16777216)))
+                (cons nil "Alien-S: struct-layout array count must be integer 1..16777216")
+                (xal-let-ok ((elo (xal-as-elem-layout (nth 1 fty) smap)))
+                  (let ((tot (* n (car elo))) (nal (cdr elo)))
+                    (if (> tot 16777216)
+                      (cons nil "Alien-S: struct-layout exceeds 16777216-byte limit")
+                      (xal-as-finish-field fnm tot nal fty n (car elo) ok4 (if ok4 (nth 3 f) nil) packed-p))))))
+            (xal-let-ok ((elo (xal-as-elem-layout fty smap)))
+              (xal-as-finish-field fnm (car elo) (cdr elo) fty 0 (car elo) ok4 (if ok4 (nth 3 f) nil) packed-p))))))))
+
+(def- xal-as-finish-field ((fnm str) (tot i64) (nal i64) (fty any) (cnt i64) (stride i64) (has-al bool) (al-raw any) (packed-p bool)) -> xal-ResPair
+  (cond
+    ((not has-al) (cons t (vec fnm tot (if packed-p 1 nal) fty cnt stride)))
+    (packed-p (cons nil "Alien-S: :align is not allowed in :packed struct-layout"))
+    ((not (and (numberp al-raw) (not (f64p al-raw)) (>= al-raw 1) (<= al-raw 4096) (fx= (fxand al-raw (fx- al-raw 1)) 0)))
+     (cons nil "Alien-S: :align must be a power of two in 1..4096"))
+    ((< al-raw nal) (cons nil "Alien-S: :align cannot lower natural alignment"))
+    (t (cons t (vec fnm tot al-raw fty cnt stride)))))
+
 ;; Parses struct-layout fields into `(vec total-size max-align fields-list fields-map)`.
 (def- xal-as-parse-fields ((fs (list any)) (packed-p bool) (off i64) (maxa i64)
-                           (flist (list vec)) (fmap (map str vec))) -> xal-ResPair
+                           (flist (list vec)) (fmap (map str vec)) (smap (map str vec))) -> xal-ResPair
   (if (null fs)
     (let ((tot (if packed-p off (xal-as-align-up off maxa))))
-      (if (> tot 65536)
-        (cons nil "Alien-S: struct-layout exceeds 65536-byte limit")
+      (if (> tot 16777216)
+        (cons nil "Alien-S: struct-layout exceeds 16777216-byte limit")
         (cons t (vec tot maxa (reverse flist) fmap))))
-    (let ((f (car fs)))
-      (if (not (and (pairp f) (xal-proper-list-p f) (fx= (xal-proper-list-len f) 2)))
-        (cons nil "Alien-S: expected (field type) in struct-layout")
-        (xal-let-ok ((fnm (xal-as-valid-name (car f)))
-                     (w (xal-as-field-width (nth 1 f))))
-          (if (has fmap fnm)
-            (cons nil (cat "Alien-S: duplicate struct field " fnm))
-            (let* ((fa (if packed-p 1 w))
-                   (aoff (xal-as-align-up off fa))
-                   (nmaxa (if (fx> fa maxa) fa maxa))
-                   (frec (vec fnm aoff w (nth 1 f))))
-              (xal-as-parse-fields (cdr fs) packed-p (fx+ aoff w) nmaxa
-                (cons frec flist) (put fmap fnm frec)))))))))
+    (xal-let-ok ((pf (xal-as-parse-one-field (car fs) packed-p smap)))
+      (let ((fnm (at pf 0)) (w (at pf 1)) (fa (at pf 2)))
+        (if (has fmap fnm)
+          (cons nil (cat "Alien-S: duplicate struct field " fnm))
+          (let* ((aoff (xal-as-align-up off fa))
+                 (nxt (+ aoff w))
+                 (nmaxa (if (fx> fa maxa) fa maxa))
+                 (frec (vec fnm aoff w (at pf 3) (at pf 4) (at pf 5))))
+            (if (> nxt 16777216)
+              (cons nil "Alien-S: struct-layout exceeds 16777216-byte limit")
+              (xal-as-parse-fields (cdr fs) packed-p nxt nmaxa (cons frec flist) (put fmap fnm frec) smap))))))))
 
-;; Parses one `(struct-layout [:packed] Name (field ty) ...)` form.
+;; Parses one `(struct-layout [:packed] Name (field ty [:align A]) ...)` form.
 (def- xal-as-parse-struct ((form (list any)) (smap (map str vec))) -> xal-ResPair
   (let* ((rest (cdr form))
          (packed-p (and (pairp rest) (symbolp (car rest)) (equal (symbol-to-string (car rest)) ":packed")))
          (after (if packed-p (cdr rest) rest)))
     (if (not (and (pairp after) (pairp (cdr after))))
-      (cons nil "Alien-S: expected (struct-layout [:packed] Name (field ty) ...)")
+      (cons nil "Alien-S: expected (struct-layout [:packed] Name (field ty [:align A]) ...)")
       (xal-let-ok ((snm (xal-as-valid-name (car after))))
-        (if (has smap snm)
-          (cons nil (cat "Alien-S: duplicate struct-layout " snm))
-          (xal-let-ok ((desc (xal-as-parse-fields (cdr after) packed-p 0 1 nil (map))))
-            (cons t (vec snm (at desc 0) (at desc 1) packed-p (at desc 2) (at desc 3)))))))))
+        (cond
+          ((xal-as-builtin-ty-name-p snm) (cons nil (cat "Alien-S: struct-layout cannot use built-in type name: " snm)))
+          ((has smap snm) (cons nil (cat "Alien-S: duplicate struct-layout " snm)))
+          (t (xal-let-ok ((desc (xal-as-parse-fields (cdr after) packed-p 0 1 nil (map) smap)))
+               (cons t (vec snm (at desc 0) (at desc 1) packed-p (at desc 2) (at desc 3))))))))))
 
 ;; True when `ty` is a native Typed Alien-S raw pointer parameter type `(ptr elem [mut])`.
 (def- xal-as-ptr-param-p (ty) -> bool
@@ -444,7 +525,8 @@
                     (ncset (put cset cnm t))
                     (nclist (if (has cset cnm) clist (cons cnm clist))))
                (xal-as-collect-refs (xal-append-fast (cdr args) rest) ncset nclist sset)))
-            ((and (or (eq op 'sizeof) (eq op 'offsetof) (eq op 'field-get) (eq op 'field-put!))
+            ((and (or (eq op 'sizeof) (eq op 'alignof) (eq op 'offsetof) (eq op 'countof) (eq op 'elem-sizeof)
+                      (eq op 'field-get) (eq op 'field-put!) (eq op 'field-at) (eq op 'field-at-put!))
                   (pairp args) (symbolp (car args)))
              (let ((snm (symbol-to-string (car args))))
                (xal-as-collect-refs (xal-append-fast (cdr args) rest) cset clist (put sset snm t))))
@@ -635,6 +717,25 @@
               (xal-let-ok ((st1 (xal-as-check-call-args (cdr (cdr x)) cparams csk env ctx (map) st)))
                 (cons t (xal-as-mark-io st1 cio nil))))))))))
 
+;; Resolve compile-time constant integer index (literal or struct layout query) for `field-at`/`field-at-put!`, or nil.
+(def- xal-as-const-idx ((idx any) (smap (map str vec))) -> any
+  (cond
+    ((and (numberp idx) (not (f64p idx))) idx)
+    ((not (and (pairp idx) (xal-proper-list-p idx) (symbolp (car idx)))) nil)
+    ((and (or (eq (car idx) 'sizeof) (eq (car idx) 'alignof)) (fx= (xal-proper-list-len idx) 2) (symbolp (nth 1 idx)))
+     (let ((snm (symbol-to-string (nth 1 idx))))
+       (if (has smap snm) (at (get smap snm) (if (eq (car idx) 'sizeof) 1 2)) nil)))
+    ((and (or (eq (car idx) 'offsetof) (eq (car idx) 'countof) (eq (car idx) 'elem-sizeof))
+          (fx= (xal-proper-list-len idx) 3) (symbolp (nth 1 idx)) (symbolp (nth 2 idx)))
+     (let ((snm (symbol-to-string (nth 1 idx))) (fnm (symbol-to-string (nth 2 idx))))
+       (if (and (has smap snm) (has (at (get smap snm) 5) fnm))
+         (let ((fr (get (at (get smap snm) 5) fnm)))
+           (cond ((eq (car idx) 'offsetof) (at fr 1))
+                 ((fx> (at fr 4) 0) (at fr (if (eq (car idx) 'countof) 4 5)))
+                 (t nil)))
+         nil)))
+    (t nil)))
+
 ;; Validates a Typed Alien-S slice read, field-get, atomic read/rmw, or MMIO load expression.
 (def- xal-as-check-mem-expr ((x (list any)) (op sym) (n i64) (env (map str sym)) (ctx vec) (st vec)) -> xal-ResPair
   (let ((smap (at ctx 1))
@@ -680,7 +781,29 @@
            (cond
              ((not (has smap snm)) (cons nil (cat "Alien-S: unknown struct-layout " snm)))
              ((not (has (at (get smap snm) 5) fnm)) (cons nil (cat "Alien-S: unknown field " fnm " in " snm)))
+             ((fx> (at (get (at (get smap snm) 5) fnm) 4) 0)
+              (cons nil (cat "Alien-S: field-get cannot access array field directly (use field-at): " fnm)))
+             ((not (xal-as-scalar-acc-ty-p (at (get (at (get smap snm) 5) fnm) 3)))
+              (cons nil (cat "Alien-S: field-get cannot access FP or nested struct field directly: " fnm)))
              (t (xal-let-ok ((st1 (xal-as-check-expr (nth 4 x) 'i64 env ctx st)))
+                  (xal-as-mark-slice st1 slnm 1)))))))
+      ((and (eq op 'field-at) (fx= n 6))
+       (if (at ctx 0)
+         (cons nil "Alien-S: field-at is not allowed in --standalone-leaves mode")
+         (xal-let-ok ((snm (xal-as-valid-name (nth 1 x)))
+                      (fnm (xal-as-valid-name (nth 2 x)))
+                      (slnm (xal-as-check-slice-arg (nth 3 x) env nil)))
+           (cond
+             ((not (has smap snm)) (cons nil (cat "Alien-S: unknown struct-layout " snm)))
+             ((not (has (at (get smap snm) 5) fnm)) (cons nil (cat "Alien-S: unknown field " fnm " in " snm)))
+             ((fx<= (at (get (at (get smap snm) 5) fnm) 4) 0) (cons nil (cat "Alien-S: field-at requires array field " fnm)))
+             ((not (let ((ety (nth 1 (at (get (at (get smap snm) 5) fnm) 3))))
+                     (or (xal-as-scalar-acc-ty-p ety) (eq ety 'f32) (eq ety 'f64))))
+              (cons nil (cat "Alien-S: field-at cannot load whole struct element directly: " fnm)))
+             ((let ((ck (xal-as-const-idx (nth 5 x) smap)) (cnt (at (get (at (get smap snm) 5) fnm) 4)))
+                (and (not (null ck)) (or (< ck 0) (>= ck cnt))))
+              (cons nil (cat "Alien-S: field-at constant index out of bounds [0, " (str (at (get (at (get smap snm) 5) fnm) 4)) ")")))
+             (t (xal-let-ok ((st1 (xal-as-check-i64-list (list (nth 4 x) (nth 5 x)) env ctx st)))
                   (xal-as-mark-slice st1 slnm 1)))))))
       (t (cons nil (cat "Alien-S: unsupported memory expression " (symbol-to-string op)))))))
 
@@ -747,19 +870,21 @@
        (xal-let-ok ((st1 (xal-as-check-expr (nth 1 x) 'bool env ctx st))
                     (st2 (xal-as-check-expr (nth 2 x) 'i64 env ctx st1)))
          (xal-as-check-expr (nth 3 x) 'i64 env ctx st2))))
-    ((and (eq op 'sizeof) (fx= n 2))
+    ((and (or (eq op 'sizeof) (eq op 'alignof)) (fx= n 2))
      (if (at ctx 0)
-       (cons nil "Alien-S: sizeof is not allowed in --standalone-leaves mode")
+       (cons nil "Alien-S: sizeof/alignof is not allowed in --standalone-leaves mode")
        (xal-let-ok ((snm (xal-as-valid-name (nth 1 x))))
          (if (has (at ctx 1) snm) (cons t st) (cons nil (cat "Alien-S: unknown struct-layout " snm))))))
-    ((and (eq op 'offsetof) (fx= n 3))
+    ((and (or (eq op 'offsetof) (eq op 'countof) (eq op 'elem-sizeof)) (fx= n 3))
      (if (at ctx 0)
-       (cons nil "Alien-S: offsetof is not allowed in --standalone-leaves mode")
+       (cons nil "Alien-S: offsetof/countof/elem-sizeof is not allowed in --standalone-leaves mode")
        (xal-let-ok ((snm (xal-as-valid-name (nth 1 x)))
                     (fnm (xal-as-valid-name (nth 2 x))))
          (cond
            ((not (has (at ctx 1) snm)) (cons nil (cat "Alien-S: unknown struct-layout " snm)))
            ((not (has (at (get (at ctx 1) snm) 5) fnm)) (cons nil (cat "Alien-S: unknown field " fnm " in " snm)))
+           ((and (not (eq op 'offsetof)) (fx<= (at (get (at (get (at ctx 1) snm) 5) fnm) 4) 0))
+            (cons nil (cat "Alien-S: " (symbol-to-string op) " requires array field " fnm)))
            (t (cons t st))))))
     ((and (eq op 'call-leaf) (fx>= n 2))
      (xal-as-check-call-leaf x env ctx st))
@@ -874,7 +999,30 @@
            (cond
              ((not (has smap snm)) (cons nil (cat "Alien-S: unknown struct-layout " snm)))
              ((not (has (at (get smap snm) 5) fnm)) (cons nil (cat "Alien-S: unknown field " fnm " in " snm)))
+             ((fx> (at (get (at (get smap snm) 5) fnm) 4) 0)
+              (cons nil (cat "Alien-S: field-put! cannot access array field directly (use field-at-put!): " fnm)))
+             ((not (xal-as-scalar-acc-ty-p (at (get (at (get smap snm) 5) fnm) 3)))
+              (cons nil (cat "Alien-S: field-put! cannot access FP or nested struct field directly: " fnm)))
              (t (xal-let-ok ((st1 (xal-as-check-i64-list (list (nth 4 x) (nth 5 x)) env ctx st))
+                             (st2 (xal-as-mark-slice st1 slnm 1)))
+                  (cons t (cons nil st2))))))))
+      ((and (eq op 'field-at-put!) (fx= n 7))
+       (if (at ctx 0)
+         (cons nil "Alien-S: field-at-put! is not allowed in --standalone-leaves mode")
+         (xal-let-ok ((snm (xal-as-valid-name (nth 1 x)))
+                      (fnm (xal-as-valid-name (nth 2 x)))
+                      (slnm (xal-as-check-slice-arg (nth 3 x) env t)))
+           (cond
+             ((not (has smap snm)) (cons nil (cat "Alien-S: unknown struct-layout " snm)))
+             ((not (has (at (get smap snm) 5) fnm)) (cons nil (cat "Alien-S: unknown field " fnm " in " snm)))
+             ((fx<= (at (get (at (get smap snm) 5) fnm) 4) 0) (cons nil (cat "Alien-S: field-at-put! requires array field " fnm)))
+             ((not (let ((ety (nth 1 (at (get (at (get smap snm) 5) fnm) 3))))
+                     (or (xal-as-scalar-acc-ty-p ety) (eq ety 'f32) (eq ety 'f64))))
+              (cons nil (cat "Alien-S: field-at-put! cannot store whole struct element directly: " fnm)))
+             ((let ((ck (xal-as-const-idx (nth 5 x) smap)) (cnt (at (get (at (get smap snm) 5) fnm) 4)))
+                (and (not (null ck)) (or (< ck 0) (>= ck cnt))))
+              (cons nil (cat "Alien-S: field-at-put! constant index out of bounds [0, " (str (at (get (at (get smap snm) 5) fnm) 4)) ")")))
+             (t (xal-let-ok ((st1 (xal-as-check-i64-list (list (nth 4 x) (nth 5 x) (nth 6 x)) env ctx st))
                              (st2 (xal-as-mark-slice st1 slnm 1)))
                   (cons t (cons nil st2))))))))
       (t (cons nil (cat "Alien-S: unsupported statement " (symbol-to-string op)))))))

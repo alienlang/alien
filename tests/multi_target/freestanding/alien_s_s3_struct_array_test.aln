@@ -1,0 +1,1999 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/freestanding/alien_s_s3_struct_array_test.aln
+;;; Comprehensive end-to-end test suite for Wave S3-8a (Array Fields, :align, Struct Pointers,
+;;; Relocated Pointer Tables, Externally Defined Objects, and Independent MIR/Object Verification A1..A5):
+;;;   1. Exact size, alignment, and every-offset comparison vs clang, gcc, clang++, g++ in C11, C++20,
+;;;      and C99 (-pedantic-errors) for AuVoiceBlock (792), SpscFifo (384), adsp_os_media_ring (15744),
+;;;      dom (1256), and s1_ws (398248), plus self-referential ptr, c-fn, :packed, and compile-time queries.
+;;;   2. wasm32-none 4-byte pointer layouts, live wasm-ld + Node execution, and OOB/null traps.
+;;;   3. Live x86-64 (-O1/-O2/-Os) and qemu-aarch64 (-O1/-O2/-Os) execution under --verify-ir for
+;;;      field-at, field-at-put!, field-slice (u8/f32/f64), (ptr S [mut]), and full trap matrix
+;;;      (idx = -1, N, 2^63-1; off+1 OOB; short slice; null ptr; narrow signed/unsigned overflow).
+;;;   4. Relocated pointer tables (const-ptr-table) across all 8 ref kinds: freestanding .rodata.ptrs
+;;;      (R_X86_64_64 / R_AARCH64_ABS64, strictly read-only), hosted .data.rel.ro (-fPIE -pie, 0 TEXTREL),
+;;;      and standalone --out-elf (zero relocations, exact resolved VAs).
+;;;   5. External objects (extern-object, link-addr, link-range + hi<lo trap, --allow-extern-object),
+;;;      xa_dsig_* & xa_leafsig_* link-failure matrix (changed count, elem type, align, field order),
+;;;      byte-identical non-struct-ptr xa_leafsig_*, and :borrowed static slices across extern-leaf.
+;;;   6. Compile-time fail-closed negatives, forged-MIR & forged-object mutants covering A1..A5 on both
+;;;      x86-64 and AArch64, Lean 4 extraction check, and stateless +0 B metadata-free check.
+;;;   9. Verifier soundness: forged MIR for wraparound, calls, booleans, spills, AArch64 decoding, extern
+;;;      borrowing, and link ranges, each beside valid leaves that must verify, plus forged table targets.
+;;;  10. Statics used around extern-leaf calls and :borrowed struct pointers, live on both ISAs and beside forged MIR
+;;;      that passes a static address, slices split by the calling convention, and linker symbols of the same module.
+
+(import sh :as sh)
+(import str :as s)
+
+;;; ============================================================================
+;;; 0. Helpers
+;;; ============================================================================
+
+;; Print PASS or abort immediately on failure.
+(def- s8a-check ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Locate an optional host binary via env or PATH.
+(def- s8a-tool ((env str) (name str)) -> (? str) (!fs-ro !exec)
+  (let ((ev (sh/getenv env)) (w (sh/which name)))
+    (cond
+      ((and (stringp ev) (fx> (len ev) 0) (sh/exec-p ev)) ev)
+      ((and (stringp w) (sh/exec-p w)) w)
+      (t nil))))
+
+;; Report a check that can't run: `tools` pairs the name of each tool it needs with its path, or nil.
+(def- s8a-skip ((check str) (tools list)) -> bool !io
+  (cond ((null tools) nil) ((null (cdr (car tools))) (print (cat "[SKIP] " check ": " (car (car tools)) " not found")) nil) (t (s8a-skip check (cdr tools)))))
+
+;; Locate qemu-aarch64 via PATH or $HOME/bin.
+(def- s8a-find-qemu () -> (? str) (!fs-ro !exec)
+  (let* ((w (sh/which "qemu-aarch64")) (home (sh/getenv-or "HOME" ""))
+         (hb (if (fx> (len home) 0) (sh/path-join home "bin/qemu-aarch64") "")))
+    (cond ((and (stringp w) (sh/exec-p w)) w)
+          ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+          ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
+          (t nil))))
+
+;; Execute argv expecting exit code 0; returns combined stdout+stderr.
+(def- s8a-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (s8a-check label t) (cat (at r 1) (at r 2)))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+;; Run `readelf` with option `opt` on `f` and check its output with each `(label . predicate)` of `ps`.
+(def- s8a-readelf ((label str) (opt str) (f str) (ps list)) -> bool (!io !fs-ro !exec)
+  (let ((re (s8a-tool "READELF" "readelf")))
+    (if (stringp re) (s8a-each (s8a-ok (cat label ": readelf " opt) (list re opt f)) ps) (s8a-skip (cat label ": readelf " opt) (list (cons "readelf" re))))))
+(def- s8a-each ((out str) (ps list)) -> bool !io
+  (if (null ps) t (progn (s8a-check (car (car ps)) (funcall (cdr (car ps)) out)) (s8a-each out (cdr ps)))))
+
+;; Execute argv expecting non-zero exit containing `need`.
+(def- s8a-fail ((label str) (need str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (out (cat (at r 1) (at r 2))))
+    (cond
+      ((fx= (at r 0) 0) (error (cat "[FAIL] " label ": expected failure, got rc=0\n" out)))
+      ((and (fx> (len need) 0) (not (s/contains out need)))
+       (error (cat "[FAIL] " label ": expected '" need "' in output, got:\n" out)))
+      (t (s8a-check label t)))))
+
+;; Execute argv expecting SIGILL (x86-64 ud2) or SIGTRAP (AArch64 brk).
+(def- s8a-trap ((label str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec (cons "sh" (cons "-c" (cons "ulimit -c 0; exec \"$@\"" (cons "_" argv)))) "")) (rc (at r 0)))
+    (if (or (fx= rc -4) (fx= rc 132) (fx= rc -5) (fx= rc 133))
+      (s8a-check label t)
+      (error (cat "[FAIL] " label ": expected SIGILL/SIGTRAP, got rc=" (str rc) "\n" (at r 1) (at r 2))))))
+
+;; Little-endian readers and patcher over binary strings.
+(def- rd16 ((b str) (p i64)) -> i64 (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+(def- rd32 ((b str) (p i64)) -> i64 (fxor (rd16 b p) (fxshl (rd16 b (fx+ p 2)) 16)))
+(def- rd64 ((b str) (p i64)) -> i64 (+ (rd32 b p) (* (rd32 b (fx+ p 4)) 4294967296)))
+(def- cstr-end ((b str) (p i64) (lim i64)) -> i64 (cond ((fx>= p lim) lim) ((fx= (byte b p) 0) p) (t (cstr-end b (fx+ p 1) lim))))
+(def- rd-cstr ((b str) (p i64)) -> str (sub b p (cstr-end b p (len b))))
+
+;; Return ELF64 section header `#(idx name type flags off size align)` matching `want`, or nil.
+(def- elf-find-sec ((b str) (want str)) -> (? (vec any))
+  (let* ((shoff (rd64 b 40)) (shnum (rd16 b 60)) (shstr (rd16 b 62))
+         (stroff (rd64 b (fx+ (fx+ shoff (fx* 64 shstr)) 24))))
+    (elf-find-sec-loop b shoff stroff 0 shnum want)))
+(def- elf-find-sec-loop ((b str) (shoff i64) (stroff i64) (i i64) (n i64) (want str)) -> (? (vec any))
+  (if (fx>= i n) nil
+    (let* ((h (fx+ shoff (fx* 64 i))) (nm (rd-cstr b (fx+ stroff (rd32 b h)))))
+      (if (equal nm want)
+        (vec i nm (rd32 b (fx+ h 4)) (rd64 b (fx+ h 8)) (rd64 b (fx+ h 24)) (rd64 b (fx+ h 32)) (rd64 b (fx+ h 48)))
+        (elf-find-sec-loop b shoff stroff (fx+ i 1) n want)))))
+
+;; Decode ELF64 Rela entries `(off rtype symidx addend)` of section `srec`.
+(def- elf-relas ((b str) (srec (vec any))) -> (list (vec any))
+  (elf-relas-loop b (at srec 4) (fx+ (at srec 4) (at srec 5)) nil))
+(def- elf-relas-loop ((b str) (p i64) (end i64) (acc (list (vec any)))) -> (list (vec any))
+  (if (fx>= p end) (reverse acc)
+    (elf-relas-loop b (fx+ p 24) end
+      (cons (vec (rd64 b p) (rd32 b (fx+ p 8)) (rd32 b (fx+ p 12)) (rd64 b (fx+ p 16))) acc))))
+
+;; `n_desc` of the first Mach-O64 symbol whose name starts with `pfx`, or -1.
+(def- macho-sym-desc ((b str) (pfx str)) -> i64 (macho-symtab b 32 (rd32 b 16) pfx))
+(def- macho-symtab ((b str) (p i64) (n i64) (pfx str)) -> i64
+  (cond ((fx<= n 0) -1)
+        ((fx= (rd32 b p) 2) (macho-desc-loop b (rd32 b (fx+ p 8)) (rd32 b (fx+ p 12)) (rd32 b (fx+ p 16)) pfx))
+        (t (macho-symtab b (fx+ p (rd32 b (fx+ p 4))) (fx- n 1) pfx))))
+(def- macho-desc-loop ((b str) (p i64) (n i64) (so i64) (pfx str)) -> i64
+  (cond ((fx<= n 0) -1) ((s/starts-with (rd-cstr b (fx+ so (rd32 b p))) pfx) (rd16 b (fx+ p 6))) (t (macho-desc-loop b (fx+ p 16) (fx- n 1) so pfx))))
+
+;; True when every rela in `rs` has `r_type == want-rt`.
+(def- all-rt-p ((rs (list (vec any))) (want-rt i64)) -> bool
+  (cond ((null rs) t) ((not (= (at (car rs) 1) want-rt)) nil) (t (all-rt-p (cdr rs) want-rt))))
+
+;; Replace first occurrence of `old` with `nw` in `s` (errors if `old` absent).
+(def- str-replace-first ((s str) (old str) (nw str)) -> str
+  (let ((idx (string-find s old 0)))
+    (if (fx< idx 0) (error (cat "str-replace-first: needle not found: " old))
+      (cat (sub s 0 idx) (cat nw (sub s (fx+ idx (len old)) (len s)))))))
+
+;; Patch 1 byte at offset `off` in binary string `b`.
+(def- patch-byte ((b str) (off i64) (v i64)) -> str
+  (cat (sub b 0 off) (cat (bytes-byte v) (sub b (fx+ off 1) (len b)))))
+
+;;; ============================================================================
+;;; 1. Real-World Struct Declarations (Section 3.6)
+;;; ============================================================================
+
+;; Full 5 real-world layouts (AuVoiceBlock 792, SpscFifo 384, adsp_os_media_ring 15744, dom 1256, s1_ws 398248)
+;; plus self-referential Node, c-fn field, and :packed struct.
+(def- s8a-real-structs-src () -> str
+  (bytes-concat (list
+    "(struct-layout AuVoiceBlock\n"
+    "  (active_voice_mask u64)\n"
+    "  (pending_note_off_mask u64)\n"
+    "  (voice_key (array i16 64))\n"
+    "  (voice_ch (array i16 64))\n"
+    "  (voice_age (array u64 64))\n"
+    "  (age_counter u64))\n\n"
+    "(struct-layout SpscFifo\n"
+    "  (buf (ptr f32 mut)) (cap_frames u32) (chans u32) (mask u32)\n"
+    "  (wr_idx u32 :align 128)\n"
+    "  (rd_idx u32 :align 128))\n\n"
+    "(struct-layout adsp_permit_shm\n"
+    "  (seq u64) (boot_id u64) (sensor u64) (sess_id u64) (sess_epoch u64)\n"
+    "  (power_epoch u64) (display_epoch u64) (expires_ms u64) (revocation_gen u64)\n"
+    "  (valid u64) (rail_ok u64))\n\n"
+    "(struct-layout adsp_os_media_block\n"
+    "  (rev_gen u64) (capture_ms u64) (frames u32) (validity u32)\n"
+    "  (pcm (array f32 960)))\n\n"
+    "(struct-layout adsp_os_media_ring\n"
+    "  (head u64 :align 128)\n"
+    "  (tail u64 :align 128)\n"
+    "  (dropped_blocks u64 :align 128)\n"
+    "  (permit_shm (ptr adsp_permit_shm))\n"
+    "  (slots (array adsp_os_media_block 4)))\n\n"
+    "(struct-layout dom\n"
+    "  (pml4 u64) (pdpt u64) (pd u64) (pt u64) (cr3 u64) (entry u64)\n"
+    "  (arg (array u64 3))\n"
+    "  (used i32) (parent i32) (end_v i32) (exit_code i32) (irq_wait i32) (ipc_wait i32) (moved i32)\n"
+    "  (cpu_mask u32) (loaded_cpu_mask u32) (move_slots u32) (move_pending u32) (caps_granted u32)\n"
+    "  (fvec u64) (ferr u64) (fcr2 u64) (frip u64) (pages u64)\n"
+    "  (ring (array u8 208))\n"
+    "  (dom_id u32) (role_kind u32) (untrusted u32) (ipc_closed u32)\n"
+    "  (ipc_in_flight u32) (ring_reserved u32) (svc_ready u32) (quarantined u32)\n"
+    "  (dom_gen u64) (ready_ver u64) (active_syscalls u64)\n"
+    "  (dom_hwm u32) (dom_fhwm u32) (dom_sinks_ceil u32) (inp_wait i32) (inp_restarted u8)\n"
+    "  (inp_deadline_ns u64)\n"
+    "  (ring32 (array u8 528))\n"
+    "  (move_pa (array u64 16))\n"
+    "  (move_slot_state (array u8 16))\n"
+    "  (move_slot_owner_gen (array u64 16)))\n\n"
+    "(struct-layout s1_ws\n"
+    "  (aosu1_buf (array u8 65608)) (aosc_buf (array u8 8192)) (sec0 (array u8 512))\n"
+    "  (aosc_rel (array u8 32)) (aosu1_hash (array u8 32)) (aost_k (array u8 96))\n"
+    "  (pdigs (array u8 384)) (s1w (array u8 968)) (ba_out (array u64 27))\n"
+    "  (bh (array u8 216)) (ctx (array u64 48)) (sig_buf (array u8 55296))\n"
+    "  (verify_buf (array u8 266248)) (ext (array u64 8)))\n\n"
+    "(struct-layout Node\n"
+    "  (val u64)\n"
+    "  (next (ptr Node mut))\n"
+    "  (cb (c-fn (u64 c-ptr) -> i32)))\n\n"
+    "(struct-layout :packed PktArr\n"
+    "  (tag u8)\n"
+    "  (lanes (array u16 3)))\n\n")))
+
+(def- s8a-layout-leaves-src () -> str
+  (bytes-concat (list
+    (s8a-real-structs-src)
+    "(def query_au () -> i64 (return (+ (* (sizeof AuVoiceBlock) 1000000) (+ (* (alignof AuVoiceBlock) 10000) (+ (* (countof AuVoiceBlock voice_key) 100) (elem-sizeof AuVoiceBlock voice_key))))))\n"
+    "(def query_fifo () -> i64 (return (+ (* (sizeof SpscFifo) 10000) (+ (* (alignof SpscFifo) 10) (if (= (offsetof SpscFifo wr_idx) 128) 1 0)))))\n"
+    "(def query_ring () -> i64 (return (+ (* (sizeof adsp_os_media_ring) 100000) (+ (* (alignof adsp_os_media_ring) 100) (+ (* (countof adsp_os_media_ring slots) 10) (if (= (elem-sizeof adsp_os_media_ring slots) 3864) 1 0))))))\n"
+    "(def query_dom () -> i64 (return (+ (* (sizeof dom) 10000) (offsetof dom move_slot_owner_gen))))\n"
+    "(def query_s1 () -> i64 (return (+ (* (sizeof s1_ws) 1000000) (offsetof s1_ws ext))))\n"
+    "(def query_misc () -> i64 (return (+ (* (sizeof Node) 100) (sizeof PktArr))))\n")))
+
+;; C11/C++20 reference verification driver comparing Alien-S generated header against independent C struct declarations.
+(def- s8a-c-layout-driver () -> str
+  (bytes-concat (list
+    "#include <stdio.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+    "#include \"layouts.h\"\n"
+    "#ifdef __cplusplus\n"
+    "#define AL(n) alignas(n)\n"
+    "#define AOF(t) alignof(t)\n"
+    "#define SA(c,m) static_assert((c), m)\n"
+    "#else\n"
+    "#define AL(n) _Alignas(n)\n"
+    "#define AOF(t) _Alignof(t)\n"
+    "#define SA(c,m) _Static_assert((c), m)\n"
+    "#endif\n"
+    "struct ref_AuVoiceBlock { uint64_t a, b; int16_t k[64], c[64]; uint64_t age[64], cnt; };\n"
+    "struct ref_SpscFifo { float *buf; uint32_t cap, ch, mask; AL(128) uint32_t wr; AL(128) uint32_t rd; };\n"
+    "struct ref_block { uint64_t r, m; uint32_t f, v; float pcm[960]; };\n"
+    "struct ref_ring { AL(128) uint64_t h; AL(128) uint64_t t; AL(128) uint64_t d; const struct adsp_permit_shm *p; struct ref_block s[4]; };\n"
+    "SA(sizeof(auvoiceblock) == 792 && sizeof(auvoiceblock) == sizeof(struct ref_AuVoiceBlock), \"AuVoiceBlock size\");\n"
+    "SA(AOF(auvoiceblock) == AOF(struct ref_AuVoiceBlock), \"AuVoiceBlock align\");\n"
+    "SA(offsetof(auvoiceblock, voice_key) == offsetof(struct ref_AuVoiceBlock, k), \"AuVoiceBlock voice_key\");\n"
+    "SA(offsetof(auvoiceblock, voice_ch) == offsetof(struct ref_AuVoiceBlock, c), \"AuVoiceBlock voice_ch\");\n"
+    "SA(offsetof(auvoiceblock, voice_age) == offsetof(struct ref_AuVoiceBlock, age), \"AuVoiceBlock voice_age\");\n"
+    "SA(offsetof(auvoiceblock, age_counter) == offsetof(struct ref_AuVoiceBlock, cnt), \"AuVoiceBlock age_counter\");\n"
+    "SA(sizeof(spscfifo) == 384 && sizeof(spscfifo) == sizeof(struct ref_SpscFifo), \"SpscFifo size\");\n"
+    "SA(AOF(spscfifo) == 128 && AOF(spscfifo) == AOF(struct ref_SpscFifo), \"SpscFifo align\");\n"
+    "SA(offsetof(spscfifo, wr_idx) == 128 && offsetof(spscfifo, rd_idx) == 256, \"SpscFifo wr/rd\");\n"
+    "SA(sizeof(adsp_os_media_ring) == 15744 && sizeof(adsp_os_media_ring) == sizeof(struct ref_ring), \"ring size\");\n"
+    "SA(AOF(adsp_os_media_ring) == 128 && AOF(adsp_os_media_ring) == AOF(struct ref_ring), \"ring align\");\n"
+    "SA(offsetof(adsp_os_media_ring, slots) == offsetof(struct ref_ring, s), \"ring slots\");\n"
+    "SA(sizeof(dom) == 1256 && offsetof(dom, arg) == 48 && offsetof(dom, ring) == 160 && offsetof(dom, ring32) == 456 && offsetof(dom, move_pa) == 984 && offsetof(dom, move_slot_state) == 1112 && offsetof(dom, move_slot_owner_gen) == 1128, \"dom\");\n"
+    "SA(sizeof(s1_ws) == 398248 && offsetof(s1_ws, ba_out) == 75824 && offsetof(s1_ws, verify_buf) == 131936 && offsetof(s1_ws, ext) == 398184, \"s1_ws\");\n"
+    "SA(sizeof(node) == 24 && sizeof(pktarr) == 7 && offsetof(pktarr, lanes) == 1, \"Node/PktArr\");\n"
+    "int main(void) {\n"
+    "  if (query_au() != 792086402LL) return 1;\n"
+    "  if (query_fifo() != 3841281LL) return 2;\n"
+    "  if (query_ring() != 1574412841LL) return 3;\n"
+    "  if (query_dom() != 12561128LL) return 4;\n"
+    "  if (query_s1() != 398248398184LL) return 5;\n"
+    "  if (query_misc() != 2407LL) return 6;\n"
+    "  return 0;\n"
+    "}\n")))
+
+;; Suite 1: Layout parity against clang, gcc, clang++, g++ in C11, C++20, and C99 (-pedantic-errors).
+(def- test-suite1-layouts ((alien str) (d str)) -> bool (!io !fs !exec)
+  (let* ((src (cat d "/s1_layouts.aln"))
+         (obj (cat d "/s1_layouts.o"))
+         (hdr (cat d "/layouts.h"))
+         (drv-c (cat d "/s1_drv.c"))
+         (drv-cc (cat d "/s1_drv.cc"))
+         (c99-c (cat d "/s1_c99.c")))
+    (write-file src (s8a-layout-leaves-src))
+    (s8a-ok "s1: compile 5 real structs + --emit-struct-defs --verify-ir"
+      (list alien "--target" "x86-64-none" "-O2" "--file" src "--out-obj" obj "--emit-header" hdr "--emit-struct-defs" "--verify-ir"))
+    (write-file drv-c (s8a-c-layout-driver))
+    (write-file drv-cc (s8a-c-layout-driver))
+    (write-file c99-c "#include \"layouts.h\"\nint c99_ok(void) { return (int)sizeof(spscfifo); }\n")
+    (let ((clang (s8a-tool "CLANG" "clang")) (gcc (s8a-tool "GCC" "gcc"))
+          (clangxx (s8a-tool "CLANGXX" "clang++")) (gxx (s8a-tool "GXX" "g++")))
+      (if (stringp clang)
+        (progn
+          (s8a-ok "s1: clang -std=c99 -pedantic-errors header check" (list clang "-std=c99" "-Wall" "-Werror" "-pedantic-errors" "-I" d "-c" c99-c "-o" (cat d "/c99_cl.o")))
+          (s8a-ok "s1: clang -std=c11 -pedantic-errors link" (list clang "-std=c11" "-Wall" "-Werror" "-pedantic-errors" "-I" d drv-c obj "-o" (cat d "/s1_cl11")))
+          (s8a-ok "s1: clang C11 live layout parity exec" (list (cat d "/s1_cl11"))))
+        (s8a-skip "s1 layout parity with clang" (list (cons "clang" clang))))
+      (if (stringp gcc)
+        (progn
+          (s8a-ok "s1: gcc -std=c99 -pedantic-errors header check" (list gcc "-std=c99" "-Wall" "-Werror" "-pedantic-errors" "-I" d "-c" c99-c "-o" (cat d "/c99_gc.o")))
+          (s8a-ok "s1: gcc -std=c11 -pedantic-errors link" (list gcc "-std=c11" "-Wall" "-Werror" "-pedantic-errors" "-I" d drv-c obj "-o" (cat d "/s1_gc11")))
+          (s8a-ok "s1: gcc C11 live layout parity exec" (list (cat d "/s1_gc11"))))
+        (s8a-skip "s1 layout parity with gcc" (list (cons "gcc" gcc))))
+      (if (stringp clangxx)
+        (progn
+          (s8a-ok "s1: clang++ -std=c++20 -pedantic-errors link" (list clangxx "-std=c++20" "-Wall" "-Werror" "-pedantic-errors" "-I" d drv-cc obj "-o" (cat d "/s1_cl20")))
+          (s8a-ok "s1: clang++ C++20 live layout parity exec" (list (cat d "/s1_cl20"))))
+        (s8a-skip "s1 layout parity with clang++" (list (cons "clang++" clangxx))))
+      (if (stringp gxx)
+        (progn
+          (s8a-ok "s1: g++ -std=c++20 -pedantic-errors link" (list gxx "-std=c++20" "-Wall" "-Werror" "-pedantic-errors" "-I" d drv-cc obj "-o" (cat d "/s1_gx20")))
+          (s8a-ok "s1: g++ C++20 live layout parity exec" (list (cat d "/s1_gx20"))))
+        (s8a-skip "s1 layout parity with g++" (list (cons "g++" gxx)))))
+    t))
+
+;;; ============================================================================
+;;; 2. Wasm32 4-Byte Pointer Layouts + Live wasm-ld/Node Execution (Section 3.6)
+;;; ============================================================================
+
+(def- test-suite2-wasm32 ((alien str) (d str)) -> bool (!io !fs !exec)
+  (let* ((src (cat d "/s2_w32.aln")) (obj (cat d "/s2_w32.o")) (wasm (cat d "/s2_w32.wasm")) (js (cat d "/s2_w32.mjs"))
+         (wld (s8a-tool "WASM_LD" "wasm-ld")) (node (s8a-tool "NODE" "node")))
+    (write-file src
+      (bytes-concat (list
+        (s8a-real-structs-src)
+        "(struct-layout PtrBox (ptrs (array (ptr u8) 4)) (tail u32))\n"
+        "(def w32_sizes () -> i64\n"
+        "  (return (+ (* (sizeof PtrBox) 1000000) (+ (* (alignof PtrBox) 100000) (+ (* (sizeof Node) 1000) (+ (* (offsetof Node next) 100) (offsetof Node cb)))))))\n"
+        "(def w32_au_set ((p (ptr AuVoiceBlock mut)) (i i64) (v i64)) -> i64\n"
+        "  (field-at-put! AuVoiceBlock voice_key p i v)\n"
+        "  (return (field-at AuVoiceBlock voice_key p i)))\n"
+        "(def w32_sl_rw ((s (slice u8 mut)) (off i64) (i i64) (v i64)) -> i64\n"
+        "  (field-at-put! AuVoiceBlock voice_age s off i v)\n"
+        "  (return (field-at AuVoiceBlock voice_age s off i)))\n"
+        "(def w32_dom_ring ((s (slice u8 mut)) (i i64) (v i64)) -> i64\n"
+        "  (field-slice rg dom ring s 0)\n"
+        "  (put! rg i v)\n"
+        "  (return (at rg i)))\n")))
+    (s8a-ok "s2: wasm32-none -O2 --verify-ir compile"
+      (list alien "--target" "wasm32-none" "-O2" "--file" src "--out-obj" obj "--verify-ir"))
+    (if (and (stringp wld) (stringp node))
+      (progn
+        (s8a-ok "s2: wasm-ld link" (list wld "--no-entry" "--export-all" "--initial-memory=131072" obj "-o" wasm))
+        (write-file js
+          (bytes-concat (list
+            "import fs from 'fs';\n"
+            "const { instance } = await WebAssembly.instantiate(fs.readFileSync(" (format-sexp wasm) "));\n"
+            "const e = instance.exports;\n"
+            "const sz = e.w32_sizes();\n"
+            "// PtrBox: 4*4+4=20, align=4; Node: 8+4+4=16, next@8, cb@12 => 20*1e6 + 4*1e5 + 16*1e3 + 8*100 + 12 = 20416812\n"
+            "if (sz !== 20416812n) throw new Error('bad w32_sizes: ' + sz);\n"
+            "if (e.w32_au_set(1024, 5n, -1234n) !== -1234n) throw new Error('bad w32_au_set');\n"
+            "if (e.w32_sl_rw(2048, 800n, 0n, 63n, 0x123456789abcdef0n) !== 0x123456789abcdef0n) throw new Error('bad w32_sl_rw');\n"
+            "if (e.w32_dom_ring(4096, 1256n, 207n, 77n) !== 77n) throw new Error('bad w32_dom_ring');\n"
+            "let trapped = 0;\n"
+            "for (const fn of [\n"
+            "  () => e.w32_au_set(0, 0n, 1n),\n"
+            "  () => e.w32_au_set(1024, -1n, 1n),\n"
+            "  () => e.w32_au_set(1024, 64n, 1n),\n"
+            "  () => e.w32_sl_rw(2048, 783n, 0n, 0n, 1n),\n"
+            "  () => e.w32_sl_rw(2048, 792n, 9n, 0n, 1n)\n"
+            "]) { try { fn(); } catch { trapped++; } }\n"
+            "if (trapped !== 5) throw new Error('expected 5 wasm traps, got ' + trapped);\n")))
+        (s8a-ok "s2: wasm32 Node live 4-byte layout + field-at + field-slice + 5 traps" (list node js)))
+      (s8a-skip "s2 wasm32 live execution" (list (cons "wasm-ld" wld) (cons "node" node))))
+    t))
+
+;;; ============================================================================
+;;; 3. Live Accessors & Full Trap Matrix on x86-64 & qemu-aarch64 (-O1/-O2/-Os)
+;;; ============================================================================
+
+(def- s8a-access-src () -> str
+  (bytes-concat (list
+    (s8a-real-structs-src)
+    "(def au_sl_get_key ((s (slice u8)) (off i64) (i i64)) -> i64 (return (field-at AuVoiceBlock voice_key s off i)))\n"
+    "(def au_sl_put_key ((s (slice u8 mut)) (off i64) (i i64) (v i64)) -> i64 (field-at-put! AuVoiceBlock voice_key s off i v) (return 0))\n"
+    "(def au_ptr_get_age ((p (ptr AuVoiceBlock)) (i i64)) -> i64 (return (field-at AuVoiceBlock voice_age p i)))\n"
+    "(def au_ptr_put_age ((p (ptr AuVoiceBlock mut)) (i i64) (v i64)) -> i64 (field-at-put! AuVoiceBlock voice_age p i v) (return 0))\n"
+    "(def au_ptr_get_cnt ((p (ptr AuVoiceBlock))) -> i64 (return (field-get AuVoiceBlock age_counter p)))\n"
+    "(def au_ptr_put_cnt ((p (ptr AuVoiceBlock mut)) (v i64)) -> i64 (field-put! AuVoiceBlock age_counter p v) (return 0))\n"
+    "(def au_ptr_sum_ages ((p (ptr AuVoiceBlock))) -> i64\n"
+    "  (let ((i i64 0) (acc i64 0))\n"
+    "    (while (< i (countof AuVoiceBlock voice_age))\n"
+    "      (set! acc (+ acc (field-at AuVoiceBlock voice_age p i)))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return acc)))\n"
+    "(def au_sl_sum_ages ((s (slice u8)) (off i64)) -> i64\n"
+    "  (let ((i i64 0) (acc i64 0))\n"
+    "    (while (< i 64)\n"
+    "      (set! acc (+ acc (field-at AuVoiceBlock voice_age s off i)))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return acc)))\n"
+    "(def blk_f32_bits ((s (slice u8 mut)) (i i64) (bits i64)) -> i64\n"
+    "  (field-at-put! adsp_os_media_block pcm s 0 i bits)\n"
+    "  (return (field-at adsp_os_media_block pcm s 0 i)))\n"
+    "(def blk_f32_scale ((s (slice u8 mut)) (n i64) (g f32)) -> f32\n"
+    "  (field-slice pcm adsp_os_media_block pcm s 0)\n"
+    "  (let ((i i64 0) (acc f32 0.0))\n"
+    "    (while (< i n)\n"
+    "      (let ((v f32 (f32* (load-f32 pcm i) g)))\n"
+    "        (put-f32! pcm i v)\n"
+    "        (set! acc (f32+ acc v)))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return acc)))\n"
+    "(def dom_ring_xor ((s (slice u8 mut)) (off i64) (k i64)) -> i64\n"
+    "  (field-slice rg dom ring s off)\n"
+    "  (let ((i i64 0) (acc i64 0))\n"
+    "    (while (< i (len rg))\n"
+    "      (let ((b i64 (bit-xor (at rg i) k)))\n"
+    "        (put! rg i b)\n"
+    "        (set! acc (+ acc b)))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return acc)))\n"
+    "(def s1_ext_rw ((s (slice u8 mut)) (i i64) (v i64)) -> i64\n"
+    "  (field-at-put! s1_ws ext s 0 i v)\n"
+    "  (return (field-at s1_ws ext s 0 i)))\n"
+    "(struct-layout Local (hdr u64) (b (array u8 16)) (w (array u32 4)) (q (array u64 2)))\n"
+    "(const-bytes local_c \"0123456789abcdefghijklmnopqrstuvwxyz0123456789\")\n"
+    "(def lb_arrays ((i i64) (j i64) (v i64)) -> i64\n"
+    "  (local-buf d 128)\n"
+    "  (field-at-put! Local b d 0 i (bit-and v 255)) (field-at-put! Local w d 0 j (bit-and v 65535)) (field-at-put! Local w d 64 j 3)\n"
+    "  (field-at-put! Local q d 0 (bit-and j 1) v)\n"
+    "  (field-slice s Local b d 64) (put! s i 5)\n"
+    "  (return (+ (+ (* (field-at Local b d 0 i) 1000000) (* (field-at Local w d 0 j) 1000)) (+ (* (field-at Local w d 64 j) 100) (+ (* (at s i) 10) (if (= (field-at Local q d 0 (bit-and j 1)) v) 1 0))))))\n"
+    "(def cb_array ((i i64)) -> i64 (return (field-at Local b local_c 0 i)))\n"
+    "(def dom_u8_put ((s (slice u8 mut)) (i i64) (v i64)) -> i64\n"
+    "  (field-at-put! dom move_slot_state s 0 i v)\n"
+    "  (return (field-at dom move_slot_state s 0 i)))\n")))
+
+(def- s8a-access-c-drv () -> str
+  (bytes-concat (list
+    "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include \"acc.h\"\n"
+    "static uint8_t big_s1[sizeof(s1_ws) + 16];\n"
+    "int main(int argc, char **argv) {\n"
+    "  auvoiceblock vb; memset(&vb, 0, sizeof(vb));\n"
+    "  uint8_t sbuf[sizeof(auvoiceblock) + 32]; memset(sbuf, 0, sizeof(sbuf));\n"
+    "  uint8_t dbuf[sizeof(dom) + 32]; memset(dbuf, 0, sizeof(dbuf));\n"
+    "  int mode = argc > 1 ? atoi(argv[1]) : 0;\n"
+    "  if (mode == 1) return (int)au_sl_get_key(sbuf, (int64_t)sizeof(auvoiceblock), 0, -1);\n"
+    "  if (mode == 2) return (int)au_sl_get_key(sbuf, (int64_t)sizeof(auvoiceblock), 0, 64);\n"
+    "  if (mode == 3) return (int)au_sl_get_key(sbuf, (int64_t)sizeof(auvoiceblock), 0, 9223372036854775807LL);\n"
+    "  if (mode == 4) return (int)au_ptr_get_age(&vb, -1);\n"
+    "  if (mode == 5) return (int)au_ptr_get_age(&vb, 64);\n"
+    "  if (mode == 6) return (int)au_ptr_get_age(&vb, 9223372036854775807LL);\n"
+    "  if (mode == 7) return (int)au_ptr_get_age(NULL, 0);\n"
+    "  if (mode == 8) return (int)au_sl_get_key(sbuf, (int64_t)offsetof(auvoiceblock, voice_key) + 128, 1, 0);\n"
+    "  if (mode == 9) return (int)au_sl_get_key(sbuf, (int64_t)offsetof(auvoiceblock, voice_key) + 127, 0, 0);\n"
+    "  if (mode == 10) return (int)au_sl_put_key(sbuf, (int64_t)sizeof(auvoiceblock), 0, 0, 32768);\n"
+    "  if (mode == 11) return (int)au_sl_put_key(sbuf, (int64_t)sizeof(auvoiceblock), 0, 0, -32769);\n"
+    "  if (mode == 12) return (int)dom_u8_put(dbuf, (int64_t)sizeof(dom), 0, 256);\n"
+    "  if (mode == 13) return (int)dom_u8_put(dbuf, (int64_t)sizeof(dom), 0, -1);\n"
+    "  if (mode == 14) return (int)lb_arrays(16, 0, 1);\n"
+    "  if (mode == 15) return (int)lb_arrays(0, 4, 1);\n"
+    "  if (mode == 16) return (int)lb_arrays(0, 4611686018427387904LL, 1);\n"
+    "  if (mode == 17) return (int)lb_arrays(-1, 0, 1);\n"
+    "  if (mode == 18) return (int)cb_array(16);\n"
+    "  au_sl_put_key(sbuf, (int64_t)sizeof(sbuf), 16, 0, -32768);\n"
+    "  au_sl_put_key(sbuf, (int64_t)sizeof(sbuf), 16, 63, 32767);\n"
+    "  if (au_sl_get_key(sbuf, (int64_t)sizeof(sbuf), 16, 0) != -32768) return 20;\n"
+    "  if (au_sl_get_key(sbuf, (int64_t)sizeof(sbuf), 16, 63) != 32767) return 21;\n"
+    "  for (int i = 0; i < 64; i++) au_ptr_put_age(&vb, i, (int64_t)(i + 1) * 10);\n"
+    "  if (au_ptr_sum_ages(&vb) != 20800) return 22;\n"
+    "  memcpy(sbuf + 8, &vb, sizeof(vb));\n"
+    "  if (au_sl_sum_ages(sbuf, (int64_t)sizeof(sbuf), 8) != 20800) return 23;\n"
+    "  au_ptr_put_cnt(&vb, 999999);\n"
+    "  if (au_ptr_get_cnt(&vb) != 999999) return 24;\n"
+    "  adsp_os_media_block blk; memset(&blk, 0, sizeof(blk));\n"
+    "  if (blk_f32_bits((uint8_t *)&blk, (int64_t)sizeof(blk), 7, 0x3f800000LL) != 0x3f800000LL) return 25;\n"
+    "  blk.pcm[0] = 1.5f; blk.pcm[1] = 2.5f; blk.pcm[2] = 3.0f;\n"
+    "  float sum = blk_f32_scale((uint8_t *)&blk, (int64_t)sizeof(blk), 3, 2.0f);\n"
+    "  if (sum != 14.0f || blk.pcm[1] != 5.0f) return 26;\n"
+    "  if (dom_ring_xor(dbuf, (int64_t)sizeof(dbuf), 16, 0x55) != 208 * 0x55) return 27;\n"
+    "  if (s1_ext_rw(big_s1, (int64_t)sizeof(big_s1), 7, 0x7766554433221100LL) != 0x7766554433221100LL) return 28;\n"
+    "  if (dom_u8_put(dbuf, (int64_t)sizeof(dom), 15, 255) != 255) return 29;\n"
+    "  for (int i = 0; i < 16; i++) for (int j = 0; j < 4; j++) if (lb_arrays(i, j, 7) != 7007351) return 30;\n"
+    "  for (int i = 0; i < 16; i++) if (cb_array(i) != \"89abcdefghijklmn\"[i]) return 31;\n"
+    "  return 0;\n"
+    "}\n")))
+
+;; Freestanding AArch64 driver (zero libc, raw Linux exit_group syscall) for qemu-aarch64 live execution.
+(def- s8a-a64-access-drv () -> str
+  (bytes-concat (list
+    "#include <stdint.h>\n#include <stddef.h>\n#include \"acc.h\"\n"
+    "static uint8_t big_s1[sizeof(s1_ws) + 16];\n"
+    "static auvoiceblock g_vb;\n"
+    "static uint8_t g_sbuf[sizeof(auvoiceblock) + 32];\n"
+    "static uint8_t g_dbuf[sizeof(dom) + 32];\n"
+    "static adsp_os_media_block g_blk;\n"
+    "static void sys_exit(int c) { register long x0 __asm__(\"x0\") = c; register long x8 __asm__(\"x8\") = 94; __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8)); __builtin_unreachable(); }\n"
+    "void _start(void) {\n"
+    "  au_sl_put_key(g_sbuf, (int64_t)sizeof(g_sbuf), 16, 0, -32768);\n"
+    "  au_sl_put_key(g_sbuf, (int64_t)sizeof(g_sbuf), 16, 63, 32767);\n"
+    "  if (au_sl_get_key(g_sbuf, (int64_t)sizeof(g_sbuf), 16, 0) != -32768) sys_exit(20);\n"
+    "  if (au_sl_get_key(g_sbuf, (int64_t)sizeof(g_sbuf), 16, 63) != 32767) sys_exit(21);\n"
+    "  for (int i = 0; i < 64; i++) au_ptr_put_age(&g_vb, i, (int64_t)(i + 1) * 10);\n"
+    "  if (au_ptr_sum_ages(&g_vb) != 20800) sys_exit(22);\n"
+    "  if (blk_f32_bits((uint8_t *)&g_blk, (int64_t)sizeof(g_blk), 5, 0x40000000LL) != 0x40000000LL) sys_exit(23);\n"
+    "  g_blk.pcm[0] = 1.5f; g_blk.pcm[1] = 2.5f;\n"
+    "  if (blk_f32_scale((uint8_t *)&g_blk, (int64_t)sizeof(g_blk), 2, 2.0f) != 8.0f) sys_exit(24);\n"
+    "  if (dom_ring_xor(g_dbuf, (int64_t)sizeof(g_dbuf), 16, 0x33) != 208 * 0x33) sys_exit(25);\n"
+    "  if (s1_ext_rw(big_s1, (int64_t)sizeof(big_s1), 7, 0x1122334455667788LL) != 0x1122334455667788LL) sys_exit(26);\n"
+    "  for (int i = 0; i < 16; i++) for (int j = 0; j < 4; j++) if (lb_arrays(i, j, 7) != 7007351) sys_exit(27);\n"
+    "  for (int i = 0; i < 16; i++) if (cb_array(i) != \"89abcdefghijklmn\"[i]) sys_exit(28);\n"
+    "  sys_exit(0);\n"
+    "}\n")))
+
+(def- test-suite3-traps ((exe str) (tag str) (i i64)) -> bool (!io !exec)
+  (if (fx> i 18) t
+    (progn
+      (s8a-trap (cat tag " trap #" (str i)) (list exe (str i)))
+      (test-suite3-traps exe tag (fx+ i 1)))))
+
+(def- test-suite3-opt ((alien str) (d str) (opt str) (cc (? str)) (lld (? str)) (qemu (? str))) -> bool (!io !fs !exec)
+  (let* ((src (cat d "/s3_acc.aln")) (hdr (cat d "/acc.h"))
+         (xobj (cat d "/s3_x64_" opt ".o")) (aobj (cat d "/s3_a64_" opt ".o"))
+         (xexe (cat d "/s3_x64_" opt)))
+    (s8a-ok (cat "s3 x86-64 " opt " --verify-ir compile")
+      (list alien "--target" "x86-64-none" opt "--allow-fp-simd" "--file" src "--out-obj" xobj "--emit-header" hdr "--emit-struct-defs" "--verify-ir"))
+    (s8a-ok (cat "s3 aarch64 " opt " --verify-ir compile")
+      (list alien "--target" "aarch64-none" opt "--allow-fp-simd" "--file" src "--out-obj" aobj "--verify-ir"))
+    (if (stringp cc)
+      (progn
+        (s8a-ok (cat "s3 x86-64 " opt " link") (list cc "-std=c11" "-O1" "-I" d (cat d "/s3_drv.c") xobj "-o" xexe))
+        (s8a-ok (cat "s3 x86-64 " opt " live exec") (list xexe))
+        (test-suite3-traps xexe (cat "s3 x86-64 " opt) 1))
+      (s8a-skip (cat "s3 x86-64 " opt " live execution and traps") (list (cons "clang" cc))))
+    (if (and (stringp cc) (stringp lld) (stringp qemu))
+      (let ((ad-o (cat d "/s3_a64_drv_" opt ".o")) (aexe (cat d "/s3_a64_" opt)))
+        (s8a-ok (cat "s3 aarch64 " opt " clang drv")
+          (list cc "--target=aarch64-linux-gnu" "-std=c11" "-ffreestanding" "-fno-builtin" "-O1" "-I" d "-c" (cat d "/s3_a64_drv.c") "-o" ad-o))
+        (s8a-ok (cat "s3 aarch64 " opt " ld.lld link") (list lld "-static" "-e" "_start" ad-o aobj "-o" aexe))
+        (s8a-ok (cat "s3 aarch64 " opt " qemu-aarch64 live exec") (list qemu aexe)))
+      (s8a-skip (cat "s3 aarch64 " opt " live execution") (list (cons "clang" cc) (cons "ld.lld" lld) (cons "qemu-aarch64" qemu))))
+    t))
+
+(def- test-suite3-access ((alien str) (d str)) -> bool (!io !fs !exec)
+  (let ((cc (s8a-tool "CLANG" "clang")) (lld (s8a-tool "LLD" "ld.lld")) (qemu (s8a-find-qemu)))
+    (write-file (cat d "/s3_acc.aln") (s8a-access-src))
+    (write-file (cat d "/s3_drv.c") (s8a-access-c-drv))
+    (write-file (cat d "/s3_a64_drv.c") (s8a-a64-access-drv))
+    (test-suite3-opt alien d "-O1" cc lld qemu)
+    (test-suite3-opt alien d "-O2" cc lld qemu)
+    (test-suite3-opt alien d "-Os" cc lld qemu)))
+
+;;; ============================================================================
+;;; 4. Relocated Pointer Tables (.rodata.ptrs, .data.rel.ro PIE, --out-elf 0-reloc)
+;;; ============================================================================
+
+;; A linked image whose only read-only data is a pointer table: the code has to find the table, and nothing needs a relocation.
+(def- test-s4-only-table ((alien str) (d str) (cfgs (list (vec any)))) -> bool (!io !fs !exec)
+  (if (null cfgs) t
+    (let* ((tgt (at (car cfgs) 0)) (opt (at (car cfgs) 1)) (tag (cat "s4 only a pointer table, " tgt " " opt)) (src (cat d "/s4_only.aln")) (elf (cat d "/s4_only.elf")))
+      (write-file src "(const-ptr-table pt (0 42 7))\n(def f ((i i64)) -> i64 (return (table-ref pt i)))\n")
+      (s8a-ok (cat tag ": --out-elf builds") (list alien "--alien-s" "--target" tgt opt "--file" src "--out-elf" elf "--verify-ir"))
+      (let* ((b (read-file elf)) (ps (elf-find-sec b ".rodata.ptrs")) (tx (elf-find-sec b ".text")))
+        (if (or (null ps) (null tx)) (error (cat "[FAIL] " tag ": missing section"))
+          (let ((po (at ps 4)) (to (at tx 4)) (pv (rd64 b (fx+ (fx+ (rd64 b 40) (fx* 64 (at ps 0))) 16))) (tv (rd64 b (fx+ (fx+ (rd64 b 40) (fx* 64 (at tx 0))) 16))))
+            (s8a-check (cat tag ": entries") (and (= (at ps 5) 24) (= (rd64 b po) 0) (= (rd64 b (fx+ po 8)) 42) (= (rd64 b (fx+ po 16)) 7)))
+            ;; x86-64 starts with `lea rax, [rip + disp]`, and AArch64 with `adrp` and `add`.
+            (s8a-check (cat tag ": code addresses the table")
+              (if (equal tgt "x86-64-none") (= (+ (+ tv 7) (rd32 b (fx+ to 3))) pv)
+                (let ((w (rd32 b to))) (= (+ (* (/ tv 4096) 4096) (+ (* 4096 (fxor (fxshl (fxand (fxshr w 5) 524287) 2) (fxand (fxshr w 29) 3))) (fxand (fxshr (rd32 b (fx+ to 4)) 10) 4095))) pv)))))))
+      (s8a-readelf tag "-r" elf (list (cons (cat tag ": no relocations") (lambda ((r str)) -> bool (s/contains r "no relocations")))))
+      (test-s4-only-table alien d (cdr cfgs)))))
+(def- test-suite4-ptr-tables ((alien str) (d str)) -> bool (!io !fs !exec)
+  (let* ((blob (cat d "/s4_blob.bin"))
+         (src-obj (cat d "/s4_pt_obj.aln"))
+         (src-elf (cat d "/s4_pt_elf.aln"))
+         (xo (cat d "/s4_x64.o")) (ao (cat d "/s4_a64.o")) (ho (cat d "/s4_host.o"))
+         (xelf (cat d "/s4_x64.elf")) (aelf (cat d "/s4_a64.elf"))
+         (cc (s8a-tool "CLANG" "clang")))
+    (write-file blob "BLOB0123456789AB")
+    (write-file src-obj
+      (bytes-concat (list
+        "(extern-blob my_blob)\n"
+        "(const-table ro_nums (array u64 2) (111 222))\n"
+        "(static-buf st_buf 64 :align 16 :export)\n"
+        "(extern-object ext_sym u64 :count 2 mut :linker)\n"
+        "(def target_a ((x i64)) -> i64 (return (+ x 1)))\n"
+        "(def target_b ((x i64)) -> i64 (return (+ x 2)))\n"
+        "(const-ptr-table sub_tbl (null 42))\n"
+        "(const-ptr-table main_tbl\n"
+        "  (null 0x1234 (leaf-addr target_a) (static-addr st_buf 16) (const-addr ro_nums)\n"
+        "   (const-addr sub_tbl) (blob-addr my_blob) (blob-end my_blob) (link-addr ext_sym 8)\n"
+        "   (leaf-offset target_b target_a 7)) :export)\n"
+        "(def read_pt ((i i64)) -> i64 (return (table-ref main_tbl i)))\n"
+        "(def pt_len () -> i64 (return (len main_tbl)))\n")))
+    (s8a-ok "s4: x86-64-none const-ptr-table --verify-ir"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--embed-blob" (cat "my_blob=" blob)
+            "--allow-extern-object" "ext_sym:16:8:mut:linker" "--file" src-obj "--out-obj" xo "--verify-ir"))
+    (s8a-ok "s4: aarch64-none const-ptr-table --verify-ir"
+      (list alien "--target" "aarch64-none" "-O2" "--allow-static-mut" "--embed-blob" (cat "my_blob=" blob)
+            "--allow-extern-object" "ext_sym:16:8:mut:linker" "--file" src-obj "--out-obj" ao "--verify-ir"))
+    (let* ((xb (read-file xo)) (xs (elf-find-sec xb ".rodata.ptrs")) (xr (elf-find-sec xb ".rela.rodata.ptrs"))
+           (ab (read-file ao)) (as (elf-find-sec ab ".rodata.ptrs")) (ar (elf-find-sec ab ".rela.rodata.ptrs")))
+      (s8a-check "s4: x64 freestanding .rodata.ptrs strictly read-only (SHF_ALLOC=2)" (and (not (null xs)) (= (at xs 3) 2)))
+      (s8a-check "s4: x64 .rela.rodata.ptrs uses ONLY R_X86_64_64 (7 relocs; 0 for null/int/leaf-offset)"
+        (and (not (null xr)) (let ((rs (elf-relas xb xr))) (and (fx= (len rs) 7) (all-rt-p rs 1)))))
+      (s8a-check "s4: a64 freestanding .rodata.ptrs strictly read-only (SHF_ALLOC=2)" (and (not (null as)) (= (at as 3) 2)))
+      (s8a-check "s4: a64 .rela.rodata.ptrs uses ONLY R_AARCH64_ABS64 (7 relocs)"
+        (and (not (null ar)) (let ((rs (elf-relas ab ar))) (and (fx= (len rs) 7) (all-rt-p rs 257))))))
+    ;; Hosted ELF64: .data.rel.ro + live -fPIE -pie execution!
+    (s8a-ok "s4: x86-64-linux hosted const-ptr-table (.data.rel.ro) --verify-ir"
+      (list alien "--alien-s" "--target" "x86-64-linux" "-O2" "--allow-static-mut" "--embed-blob" (cat "my_blob=" blob)
+            "--allow-extern-object" "ext_sym:16:8:mut:linker" "--file" src-obj "--out-obj" ho "--verify-ir"))
+    (let* ((hb (read-file ho)) (hs (elf-find-sec hb ".data.rel.ro")))
+      (s8a-check "s4: hosted ELF64 places const-ptr-table in .data.rel.ro (WA=3)" (and (not (null hs)) (= (at hs 3) 3))))
+    (if (stringp cc)
+      (let ((c-drv (cat d "/s4_pie.c")) (exe (cat d "/s4_pie")))
+        (write-file c-drv
+          (bytes-concat (list
+            "#include <stdint.h>\n#include <stddef.h>\n"
+            "uint64_t ext_sym[2] = { 10, 20 };\n"
+            "extern int64_t target_a(int64_t);\n"
+            "extern int64_t target_b(int64_t);\n"
+            "extern int64_t read_pt(int64_t);\n"
+            "extern int64_t pt_len(void);\n"
+            "int main(void) {\n"
+            "  if (pt_len() != 10) return 1;\n"
+            "  if (read_pt(0) != 0 || read_pt(1) != 0x1234) return 2;\n"
+            "  if ((uintptr_t)read_pt(2) != (uintptr_t)&target_a) return 3;\n"
+            "  if ((uintptr_t)read_pt(7) - (uintptr_t)read_pt(6) != 16) return 4;\n"
+            "  if ((uintptr_t)read_pt(8) != (uintptr_t)&ext_sym[1]) return 5;\n"
+            "  int64_t want_off = (int64_t)((uintptr_t)&target_b - (uintptr_t)&target_a) + 7;\n"
+            "  if (read_pt(9) != want_off) return 6;\n"
+            "  return 0;\n"
+            "}\n")))
+        (s8a-ok "s4: hosted -fPIE -pie link with .data.rel.ro" (list cc "-fPIE" "-pie" c-drv ho "-o" exe))
+        (s8a-ok "s4: hosted -fPIE -pie live ptr-table exec" (list exe))
+        (s8a-readelf "s4: hosted PIE" "-d" exe (list (cons "s4: hosted PIE has zero TEXTREL" (lambda ((r str)) -> bool (not (s/contains r "TEXTREL")))))))
+      (s8a-skip "s4 hosted PIE with a pointer table" (list (cons "clang" cc))))
+    ;; Standalone --out-elf: resolved VAs, ZERO relocations (including isr-addr on x86-64)!
+    (write-file src-elf
+      (bytes-concat (list
+        "(extern-blob my_blob)\n"
+        "(const-table ro_nums (array u64 2) (111 222))\n"
+        "(def isr_h ((f (ptr u64))) -> i64 (attrs hw-isr) (return 0))\n"
+        "(def leaf_f ((x i64)) -> i64 (return (+ x 1)))\n"
+        "(const-ptr-table elf_tbl (null 99 (isr-addr isr_h) (leaf-addr leaf_f) (const-addr ro_nums) (blob-addr my_blob) (blob-end my_blob) (leaf-offset leaf_f isr_h 3)))\n"
+        "(def entry_fn ((i i64)) -> i64 (return (table-ref elf_tbl i)))\n")))
+    (s8a-ok "s4: x86-64-none --out-elf with const-ptr-table (isr-addr + leaf-addr + blob + leaf-offset)"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-priv-isa" "--embed-blob" (cat "my_blob=" blob)
+            "--base-addr" "0x100000" "--rodata-addr" "0x200000" "--entry" "entry_fn"
+            "--file" src-elf "--out-elf" xelf))
+    (let* ((eb (read-file xelf)) (ps (elf-find-sec eb ".rodata.ptrs")))
+      (s8a-check "s4: --out-elf has .rodata.ptrs (SHF_ALLOC=2, size 64)" (and (not (null ps)) (= (at ps 3) 2) (= (at ps 5) 64)))
+      (s8a-readelf "s4: --out-elf" "-r" xelf (list (cons "s4: --out-elf has ZERO relocations" (lambda ((r str)) -> bool (s/contains r "no relocations")))))
+      (if (null ps) (error "missing .rodata.ptrs")
+        (let* ((po (at ps 4)) (v0 (rd64 eb po)) (v1 (rd64 eb (fx+ po 8))) (v2 (rd64 eb (fx+ po 16)))
+               (v3 (rd64 eb (fx+ po 24))) (v5 (rd64 eb (fx+ po 40))) (v6 (rd64 eb (fx+ po 48))) (v7 (rd64 eb (fx+ po 56))))
+          (s8a-check "s4: --out-elf resolved exact VAs (null, 99, isr-addr>=0x100000, blob-end - blob-addr == 16, leaf-offset exact)"
+            (and (= v0 0) (= v1 99) (>= v2 1048576) (>= v3 1048576) (= (- v6 v5) 16) (= v7 (+ (- v3 v2) 3)))))))
+    ;; AArch64 --out-elf with const-ptr-table too
+    (write-file (cat d "/s4_pt_a64_elf.aln")
+      (bytes-concat (list
+        "(extern-blob my_blob)\n"
+        "(def leaf_a ((x i64)) -> i64 (return (+ x 1)))\n"
+        "(def leaf_b ((x i64)) -> i64 (return (+ x 2)))\n"
+        "(const-ptr-table a_tbl (null (leaf-addr leaf_a) (blob-addr my_blob) (blob-end my_blob) (leaf-offset leaf_b leaf_a 5)))\n"
+        "(def entry_fn ((i i64)) -> i64 (return (table-ref a_tbl i)))\n")))
+    (s8a-ok "s4: aarch64-none --out-elf with const-ptr-table"
+      (list alien "--target" "aarch64-none" "-O2" "--embed-blob" (cat "my_blob=" blob)
+            "--base-addr" "0x100000" "--rodata-addr" "0x200000" "--entry" "entry_fn"
+            "--file" (cat d "/s4_pt_a64_elf.aln") "--out-elf" aelf))
+    (s8a-readelf "s4: a64 --out-elf" "-r" aelf (list (cons "s4: a64 --out-elf has ZERO relocations" (lambda ((r str)) -> bool (s/contains r "no relocations")))))
+    (test-s4-only-table alien d
+      (list (vec "x86-64-none" "-O1") (vec "x86-64-none" "-O2") (vec "x86-64-none" "-Os") (vec "aarch64-none" "-O1") (vec "aarch64-none" "-O2") (vec "aarch64-none" "-Os")))
+    t))
+
+;;; ============================================================================
+;;; 5. Extern Objects, link-addr/link-range, :borrowed Static Slices & Link-Failure Matrix
+;;; ============================================================================
+
+;; An `extern-object` import can't describe a thread-local or atomic static, so those get no `xa_dsig_*` companion that it could match.
+(def- test-s5-tls-sig ((alien str) (d str)) -> bool (!io !fs !exec)
+  (let ((src (cat d "/s5_tls.aln")) (o (cat d "/s5_tls.o")))
+    (write-file src "(static-i64 g_tls 0 :tls :export)\n(static-i64 g_at 0 :atomic :export)\n(static-i64 g_word 0 :export)\n(def f () -> i64 (return (+ (static-get g_tls) (static-get g_word))))\n")
+    (s8a-ok "s5: exported thread-local, atomic, and plain statics" (list alien "--alien-s" "--target" "x86-64-linux" "-O2" "--allow-tls" "--allow-static-mut" "--emit-leaf-sigs" "--file" src "--out-obj" o "--verify-ir"))
+    (s8a-readelf "s5: s5_tls.o" "-sW" o
+      (list (cons "s5: only the plain static has an xa_dsig_* companion" (lambda ((r str)) -> bool (and (s/contains r " g_tls") (s/contains r "xa_dsig_g_word_") (not (s/contains r "xa_dsig_g_tls_")) (not (s/contains r "xa_dsig_g_at_")))))))
+    t))
+(def- test-suite5-extern-and-sigs ((alien str) (d str)) -> bool (!io !fs !exec)
+  (let ((cc (s8a-tool "CLANG" "clang")) (lld (s8a-tool "LLD" "ld.lld")) (qemu (s8a-find-qemu)))
+    ;; 5a. Definer + Importer with extern-object (xa_dsig_*), (ptr S) xa_leafsig_*, link-addr, link-range, and :borrowed static slice!
+    (write-file (cat d "/s5_def.aln")
+      (bytes-concat (list
+        "(struct-layout Box (tag u32) (vals (array u32 4) :align 16))\n"
+        "(static-buf g_boxes Box :count 2 :mut :export)\n"
+        "(def box_sum ((p (ptr Box))) -> i64\n"
+        "  (return (+ (field-at Box vals p 0) (field-at Box vals p 3))))\n"
+        "(def bor_sum ((s (slice u8) :borrowed)) -> i64\n"
+        "  (return (+ (at s 0) (at s 15))))\n"
+        "(def legacy_sig ((a i64) (s (slice u8 mut))) -> i64 (return (+ a (len s))))\n")))
+    (write-file (cat d "/s5_imp.aln")
+      (bytes-concat (list
+        "(struct-layout Box (tag u32) (vals (array u32 4) :align 16))\n"
+        "(extern-object g_boxes Box :count 2 mut)\n"
+        "(extern-leaf box_sum ((p (ptr Box))) -> i64)\n"
+        "(extern-leaf bor_sum ((s (slice u8) :borrowed)) -> i64)\n"
+        "(static-buf loc_st 32 :align 16)\n"
+        "(def imp_run ((p (ptr Box)) (do_bad_rng i64)) -> i64\n"
+        "  (field-at-put! Box vals g_boxes 0 0 11)\n"
+        "  (field-at-put! Box vals g_boxes (sizeof Box) 3 22)\n"
+        "  (put! loc_st 0 7) (put! loc_st 15 9)\n"
+        "  (let ((bs i64 (call-leaf bor_sum loc_st))\n"
+        "        (ps i64 (call-leaf box_sum p))\n"
+        "        (la i64 (link-addr g_boxes)))\n"
+        "    (if (!= do_bad_rng 0)\n"
+        "      (progn (link-range bad __rng_hi __rng_lo mut) (return (len bad))))\n"
+        "    (link-range rng __rng_lo __rng_hi mut)\n"
+        "    (put! rng 0 5)\n"
+        "    (return (+ (+ (+ (+ (field-at Box vals g_boxes 0 0) (field-at Box vals g_boxes (sizeof Box) 3)) bs) ps)\n"
+        "               (+ (at rng 0) (if (!= la 0) 100 0))))))\n")))
+    (s8a-ok "s5: x64 definer --emit-leaf-sigs --verify-ir"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--emit-leaf-sigs" "--file" (cat d "/s5_def.aln") "--out-obj" (cat d "/s5_def.o") "--verify-ir"))
+    (s8a-ok "s5: x64 importer (extern-object + link-addr + link-range + :borrowed static) --verify-ir"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut"
+            "--allow-extern-leaf" "box_sum,bor_sum:b1"
+            "--allow-extern-object" "g_boxes:64:16:mut,__rng_lo:0:8:mut,__rng_hi:0:8:mut"
+            "--file" (cat d "/s5_imp.aln") "--out-obj" (cat d "/s5_imp.o") "--verify-ir"))
+    ;; Byte-identical legacy xa_leafsig_ without struct pointers:
+    (s8a-readelf "s5: s5_def.o" "-sW" (cat d "/s5_def.o")
+      (list (cons "s5: non-struct-ptr xa_leafsig_* stays byte-identical" (lambda ((r str)) -> bool (s/contains r "xa_leafsig_legacy_sig_16b32d77f7719521")))
+            (cons "s5: definer emits hidden xa_dsig_g_boxes_*" (lambda ((r str)) -> bool (s/contains r "xa_dsig_g_boxes_")))))
+    (if (stringp cc)
+      (let ((c-drv (cat d "/s5_drv.c")) (exe (cat d "/s5_run")))
+        (write-file c-drv
+          (bytes-concat (list
+            "#include <stdint.h>\n#include <stdlib.h>\n"
+            "uint8_t g_rng_mem[32];\n"
+            "__asm__(\".globl __rng_lo\\n.set __rng_lo, g_rng_mem\\n.globl __rng_hi\\n.set __rng_hi, g_rng_mem + 32\\n\");\n"
+            "typedef struct { uint32_t tag; _Alignas(16) uint32_t vals[4]; } Box;\n"
+            "extern int64_t imp_run(const Box *p, int64_t bad);\n"
+            "int main(int argc, char **argv) {\n"
+            "  Box b = { 0, { 3, 0, 0, 4 } };\n"
+            "  if (argc > 1 && atoi(argv[1]) == 1) return (int)imp_run(&b, 1);\n"
+            "  // 11 + 22 + (7+9) + (3+4) + 5 + 100 = 161\n"
+            "  return imp_run(&b, 0) == 161 ? 0 : 1;\n"
+            "}\n")))
+        (s8a-ok "s5: x64 link definer + importer + linker symbols" (list cc "-std=c11" c-drv (cat d "/s5_def.o") (cat d "/s5_imp.o") "-o" exe))
+        (s8a-ok "s5: x64 live extern-object + :borrowed static + link-range exec" (list exe))
+        (s8a-trap "s5: x64 link-range hi < lo traps" (list exe "1")))
+      (s8a-skip "s5 x86-64 live extern object, :borrowed static, and link-range" (list (cons "clang" cc))))
+    ;; AArch64 definer + importer + qemu-aarch64 live check
+    (s8a-ok "s5: a64 definer --emit-leaf-sigs --verify-ir"
+      (list alien "--target" "aarch64-none" "-O2" "--allow-static-mut" "--emit-leaf-sigs" "--file" (cat d "/s5_def.aln") "--out-obj" (cat d "/s5_def_a64.o") "--verify-ir"))
+    (s8a-ok "s5: a64 importer --verify-ir"
+      (list alien "--target" "aarch64-none" "-O2" "--allow-static-mut"
+            "--allow-extern-leaf" "box_sum,bor_sum:b1"
+            "--allow-extern-object" "g_boxes:64:16:mut,__rng_lo:0:8:mut,__rng_hi:0:8:mut"
+            "--file" (cat d "/s5_imp.aln") "--out-obj" (cat d "/s5_imp_a64.o") "--verify-ir"))
+    (if (and (stringp cc) (stringp lld) (stringp qemu))
+      (let ((ad-c (cat d "/s5_a64_drv.c")) (ad-o (cat d "/s5_a64_drv.o")) (aexe (cat d "/s5_a64_run")))
+        (write-file ad-c
+          (bytes-concat (list
+            "#include <stdint.h>\n"
+            "uint8_t g_rng_mem[32];\n"
+            "__asm__(\".globl __rng_lo\\n.set __rng_lo, g_rng_mem\\n.globl __rng_hi\\n.set __rng_hi, g_rng_mem + 32\\n\");\n"
+            "typedef struct { uint32_t tag; _Alignas(16) uint32_t vals[4]; } Box;\n"
+            "extern int64_t imp_run(const Box *p, int64_t bad);\n"
+            "static void sys_exit(int c) { register long x0 __asm__(\"x0\") = c; register long x8 __asm__(\"x8\") = 94; __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8)); __builtin_unreachable(); }\n"
+            "void _start(void) { Box b = { 0, { 3, 0, 0, 4 } }; sys_exit(imp_run(&b, 0) == 161 ? 0 : 1); }\n")))
+        (s8a-ok "s5: a64 clang drv" (list cc "--target=aarch64-linux-gnu" "-std=c11" "-ffreestanding" "-fno-builtin" "-O1" "-c" ad-c "-o" ad-o))
+        (s8a-ok "s5: a64 ld.lld link definer + importer" (list lld "-static" "-e" "_start" ad-o (cat d "/s5_def_a64.o") (cat d "/s5_imp_a64.o") "-o" aexe))
+        (s8a-ok "s5: a64 qemu-aarch64 live extern-object + :borrowed static + link-range exec" (list qemu aexe)))
+      (s8a-skip "s5 aarch64 live extern object, :borrowed static, and link-range" (list (cons "clang" cc) (cons "ld.lld" lld) (cons "qemu-aarch64" qemu))))
+    ;; 5b. Link-failure matrix (Section 3.6): changed count, element type, alignment, field order (for BOTH (ptr S) AND extern-object!)
+    (if (stringp cc)
+      (progn
+        (write-file (cat d "/s5_stub.c") "int main(void) { return 0; }\n")
+        (test-s5-link-fail alien cc d "ptr-changed-count"
+          "(struct-layout Box (tag u32) (vals (array u32 5) :align 16))\n(extern-leaf box_sum ((p (ptr Box))) -> i64)\n(def f ((p (ptr Box))) -> i64 (return (call-leaf box_sum p)))\n"
+          (list "--allow-extern-leaf" "box_sum") (cat d "/s5_def.o"))
+        (test-s5-link-fail alien cc d "ptr-changed-elem-type"
+          "(struct-layout Box (tag u32) (vals (array i32 4) :align 16))\n(extern-leaf box_sum ((p (ptr Box))) -> i64)\n(def f ((p (ptr Box))) -> i64 (return (call-leaf box_sum p)))\n"
+          (list "--allow-extern-leaf" "box_sum") (cat d "/s5_def.o"))
+        (test-s5-link-fail alien cc d "ptr-changed-align"
+          "(struct-layout Box (tag u32) (vals (array u32 4) :align 32))\n(extern-leaf box_sum ((p (ptr Box))) -> i64)\n(def f ((p (ptr Box))) -> i64 (return (call-leaf box_sum p)))\n"
+          (list "--allow-extern-leaf" "box_sum") (cat d "/s5_def.o"))
+        (test-s5-link-fail alien cc d "ptr-changed-field-order"
+          "(struct-layout Box (vals (array u32 4) :align 16) (tag u32))\n(extern-leaf box_sum ((p (ptr Box))) -> i64)\n(def f ((p (ptr Box))) -> i64 (return (call-leaf box_sum p)))\n"
+          (list "--allow-extern-leaf" "box_sum") (cat d "/s5_def.o"))
+        (test-s5-link-fail alien cc d "eo-changed-count"
+          "(struct-layout Box (tag u32) (vals (array u32 4) :align 16))\n(extern-object g_boxes Box :count 3 mut)\n(def f () -> i64 (return (field-at Box vals g_boxes 0 0)))\n"
+          (list "--allow-extern-object" "g_boxes:96:16:mut") (cat d "/s5_def.o"))
+        (test-s5-link-fail alien cc d "eo-changed-elem-type"
+          "(struct-layout Box (tag u32) (vals (array i32 4) :align 16))\n(extern-object g_boxes Box :count 2 mut)\n(def f () -> i64 (return (field-at Box vals g_boxes 0 0)))\n"
+          (list "--allow-extern-object" "g_boxes:64:16:mut") (cat d "/s5_def.o"))
+        (test-s5-link-fail alien cc d "eo-changed-align"
+          "(struct-layout Box (tag u32) (vals (array u32 4) :align 16))\n(extern-object g_boxes Box :count 2 :align 32 mut)\n(def f () -> i64 (return (field-at Box vals g_boxes 0 0)))\n"
+          (list "--allow-extern-object" "g_boxes:64:32:mut") (cat d "/s5_def.o"))
+        (test-s5-link-fail alien cc d "eo-changed-field-order"
+          "(struct-layout Box (vals (array u32 4) :align 16) (tag u32))\n(extern-object g_boxes Box :count 2 mut)\n(def f () -> i64 (return (field-at Box vals g_boxes 0 0)))\n"
+          (list "--allow-extern-object" "g_boxes:64:16:mut") (cat d "/s5_def.o"))
+        (test-s5-link-fail alien cc d "bor-mismatch-nonbor-extern"
+          "(extern-leaf bor_sum ((s (slice u8))) -> i64)\n(def f ((s (slice u8))) -> i64 (return (call-leaf bor_sum s)))\n"
+          (list "--allow-extern-leaf" "bor_sum:b1") (cat d "/s5_def.o")))
+      (s8a-skip "s5 link failures on changed layouts" (list (cons "clang" cc))))
+    (test-s5-tls-sig alien d)
+    (test-s5-a64-sig-branch alien d cc lld)
+    (test-s5-dsig-link alien d lld (list "x86-64-none" "aarch64-none"))
+    t))
+
+;; A 16-byte buffer must not link against an importer that believes it has 4096 bytes. The companion that says so rides an
+;; unreachable branch on both ISAs, because LLD may discard a NONE relocation together with the check.
+(def- test-s5-dsig-obj ((alien str) (tgt str) (src str) (op str) (extra (list str))) -> str (!io !fs !exec)
+  (let ((sp (cat op ".aln")))
+    (write-file sp src)
+    (s8a-ok (cat "s5 dsig " tgt " compiles --verify-ir") (append (list alien "--target" tgt "-O2" "--file" sp "--out-obj" op "--verify-ir") extra))
+    op))
+(def- test-s5-dsig-own ((alien str) (tgt str) (opt str) (op str)) -> str (!io !fs !exec)
+  (test-s5-dsig-obj alien tgt (cat "(static-buf buf 16 " opt ":export)\n(def own () -> i64 (return (at buf 0)))\n") op (list "--allow-static-mut" "--emit-leaf-sigs")))
+;; Write access is part of the agreement: a `mut` importer links only with an object exported `:mut`, which readers may use too.
+(def- test-s5-dsig-mut ((alien str) (d str) (lld str) (tgt str)) -> bool (!io !fs !exec)
+  (let* ((ro (test-s5-dsig-own alien tgt "" (cat d "/s5_dsig_ro.o"))) (rw (test-s5-dsig-own alien tgt ":mut " (cat d "/s5_dsig_rw.o")))
+         (rd (test-s5-dsig-obj alien tgt "(extern-object buf u8 :count 16 :align 16)\n(def f () -> i64 (return (at buf 0)))\n" (cat d "/s5_dsig_rd.o") (list "--allow-extern-object" "buf:16:16")))
+         (wr (test-s5-dsig-obj alien tgt "(extern-object buf u8 :count 16 :align 16 mut)\n(def f () -> i64 (put! buf 0 7) (return (at buf 0)))\n" (cat d "/s5_dsig_wr.o") (list "--allow-extern-object" "buf:16:16:mut")))
+         (ln (lambda ((o str) (i str)) -> (list str) (list lld "-e" "f" o i "-o" (cat d "/s5_dsig_mut.elf")))))
+    (s8a-ok (cat "s5 dsig " tgt ": ld.lld links a writable buffer with a mut importer") (funcall ln rw wr))
+    (s8a-ok (cat "s5 dsig " tgt ": ld.lld links a writable buffer with a read-only importer") (funcall ln rw rd))
+    (s8a-ok (cat "s5 dsig " tgt ": ld.lld links a read-only buffer with a read-only importer") (funcall ln ro rd))
+    (s8a-fail (cat "s5 dsig " tgt ": ld.lld rejects a read-only buffer with a mut importer") "undefined symbol: xa_dsig_buf_" (funcall ln ro wr))
+    t))
+(def- test-s5-dsig-link ((alien str) (d str) (lld (? str)) (tgts (list str))) -> bool (!io !fs !exec)
+  (if (null tgts) t
+    (let* ((tgt (car tgts)) (x64 (equal tgt "x86-64-none"))
+           (imp (lambda ((n str)) -> str (cat "(extern-object buf u8 :count " n " :align 16)\n(def f () -> i64 (return (at buf 0)))\n")))
+           (own (test-s5-dsig-own alien tgt "" (cat d "/s5_dsig_own.o")))
+           (good (test-s5-dsig-obj alien tgt (funcall imp "16") (cat d "/s5_dsig_16.o") (list "--allow-extern-object" "buf:16:16")))
+           (bad (test-s5-dsig-obj alien tgt (funcall imp "4096") (cat d "/s5_dsig_4096.o") (list "--allow-extern-object" "buf:4096:16"))))
+      (s8a-readelf (cat "s5 dsig " tgt) "-rW" bad
+        (list (cons (cat "s5 dsig " tgt ": xa_dsig_* rides a branch relocation, never NONE")
+                (lambda ((r str)) -> bool (and (s/contains r (if x64 "R_X86_64_PLT32" "R_AARCH64_JUMP26")) (s/contains r "xa_dsig_buf_") (not (s/contains r "_NONE")))))))
+      (if (stringp lld)
+        (progn
+          (s8a-ok (cat "s5 dsig " tgt ": ld.lld links a 16-byte buffer with its 16-byte importer") (list lld "-e" "f" own good "-o" (cat d "/s5_dsig_ok.elf")))
+          (s8a-fail (cat "s5 dsig " tgt ": ld.lld rejects a 16-byte buffer with a 4096-byte importer") "undefined symbol: xa_dsig_buf_"
+            (list lld "-e" "f" own bad "-o" (cat d "/s5_dsig_bad.elf")))
+          (test-s5-dsig-mut alien d lld tgt))
+        (s8a-skip (cat "s5 dsig " tgt " link check") (list (cons "ld.lld" lld))))
+      (test-s5-dsig-link alien d lld (cdr tgts)))))
+
+(def- test-s5-link-fail ((alien str) (cc str) (d str) (tag str) (src str) (extra (list str)) (def-o str)) -> bool (!io !fs !exec)
+  (let ((sp (cat d "/s5_lf_" tag ".aln")) (op (cat d "/s5_lf_" tag ".o")))
+    (write-file sp src)
+    (s8a-ok (cat "s5 compile mismatch " tag)
+      (append (list alien "--target" "x86-64-none" "-O2") (append extra (list "--file" sp "--out-obj" op "--verify-ir"))))
+    (s8a-fail (cat "s5 link fails on " tag) "undefined" (list cc (cat d "/s5_stub.c") def-o op "-o" (cat d "/s5_lf_" tag)))))
+
+;; AArch64 leaf signatures ride a real unreachable branch, never a NONE relocation that older LLD releases
+;; discard. That has to hold in the static-object writer too, and Mach-O spells the branch BRANCH26.
+(def- test-s5-a64sig-imp ((alien str) (d str) (tag str) (n str)) -> str (!io !fs !exec)
+  (let ((sp (cat d "/s5_a64sig_" tag ".aln")) (op (cat d "/s5_a64sig_" tag ".o")))
+    (write-file sp
+      (cat "(struct-layout Box (tag u32) (vals (array u32 " n ") :align 16))\n"
+           "(extern-leaf box_sum ((p (ptr Box))) -> i64)\n(static-buf loc_st 32 :align 16)\n"
+           "(def f ((p (ptr Box))) -> i64 (let ((r i64 (call-leaf box_sum p))) (put! loc_st 0 7) (return (+ r (at loc_st 0)))))\n"))
+    (s8a-ok (cat "s5 a64 static importer " tag " --verify-ir")
+      (list alien "--target" "aarch64-none" "-O2" "--allow-static-mut" "--allow-extern-leaf" "box_sum"
+            "--file" sp "--out-obj" op "--verify-ir"))
+    op))
+
+(def- test-s5-a64-sig-branch ((alien str) (d str) (cc (? str)) (lld (? str))) -> bool (!io !fs !exec)
+  (let* ((good (test-s5-a64sig-imp alien d "good" "4"))
+         (bad (test-s5-a64sig-imp alien d "bad" "5")))
+    (s8a-readelf "s5 a64 static importer" "-rW" good
+      (list (cons "s5 a64 static importer: JUMP26 to digest-keyed xa_leafsig_*, zero NONE relocations"
+              (lambda ((r str)) -> bool (and (s/contains r "R_AARCH64_JUMP26") (s/contains r "xa_leafsig_box_sum_") (not (s/contains r "R_AARCH64_NONE")))))))
+    (s8a-ok "s5 Mach-O64 static importer with extern call --verify-ir"
+      (list alien "--alien-s" "--target" "aarch64-apple-darwin" "-O2" "--allow-static-mut" "--allow-extern-leaf" "box_sum"
+            "--file" (cat d "/s5_a64sig_good.aln") "--out-obj" (cat d "/s5_a64sig_macho.o") "--verify-ir"))
+    (s8a-check "s5 Mach-O64 static importer references _xa_leafsig_box_sum_*"
+      (s/contains (read-file (cat d "/s5_a64sig_macho.o")) "_xa_leafsig_box_sum_"))
+    (if (and (stringp cc) (stringp lld))
+      (progn
+        (write-file (cat d "/s5_a64_stub.c") "void _start(void) {}\n")
+        (s8a-ok "s5 a64 stub" (list cc "--target=aarch64-linux-gnu" "-ffreestanding" "-c" (cat d "/s5_a64_stub.c") "-o" (cat d "/s5_a64_stub.o")))
+        (s8a-ok "s5 a64 ld.lld links matching static importer"
+          (list lld "-static" "-e" "_start" "-u" "f" (cat d "/s5_a64_stub.o") (cat d "/s5_def_a64.o") good "-o" (cat d "/s5_a64_good.elf")))
+        (s8a-fail "s5 a64 ld.lld rejects changed array count in static importer" "xa_leafsig_box_sum_"
+          (list lld "-static" "-e" "_start" "-u" "f" (cat d "/s5_a64_stub.o") (cat d "/s5_def_a64.o") bad "-o" (cat d "/s5_a64_bad.elf"))))
+      (s8a-skip "s5 aarch64 ld.lld leaf-signature link checks" (list (cons "clang" cc) (cons "ld.lld" lld))))
+    t))
+
+;;; ============================================================================
+;;; 6. Compile Negatives, Forged-MIR / Forged-Object (A1..A5), Lean 4 & +0 B Check
+;;; ============================================================================
+
+(def- test-s6-cneg ((alien str) (d str) (tag str) (src str) (extra (list str)) (need str)) -> bool (!io !fs !exec)
+  (let ((sp (cat d "/s6_neg_" tag ".aln")) (op (cat d "/s6_neg_" tag ".o")))
+    (write-file sp src)
+    (s8a-fail (cat "s6 cneg: " tag) need
+      (append (list alien "--target" "x86-64-none") (append extra (list "--file" sp "--out-obj" op))))))
+
+(def- test-suite6-compile-negs ((alien str) (d str)) -> bool (!io !fs !exec)
+  (test-s6-cneg alien d "arr-of-arr" "(struct-layout S (a (array (array u8 4) 4)))\n(def f () -> i64 (return (sizeof S)))\n" nil "array of arrays")
+  (test-s6-cneg alien d "count-0" "(struct-layout S (a (array u8 0)))\n(def f () -> i64 (return (sizeof S)))\n" nil "1..16777216")
+  (test-s6-cneg alien d "count-huge" "(struct-layout S (a (array u8 16777217)))\n(def f () -> i64 (return (sizeof S)))\n" nil "1..16777216")
+  (test-s6-cneg alien d "align-nonpow2" "(struct-layout S (a u32 :align 12))\n(def f () -> i64 (return (sizeof S)))\n" nil "power of two")
+  (test-s6-cneg alien d "align-too-big" "(struct-layout S (a u32 :align 8192))\n(def f () -> i64 (return (sizeof S)))\n" nil "power of two")
+  (test-s6-cneg alien d "align-lower" "(struct-layout S (a u64 :align 4))\n(def f () -> i64 (return (sizeof S)))\n" nil "cannot lower natural alignment")
+  (test-s6-cneg alien d "align-packed" "(struct-layout :packed S (a u32 :align 16))\n(def f () -> i64 (return (sizeof S)))\n" nil "not allowed in :packed")
+  (test-s6-cneg alien d "size-gt-16m" "(struct-layout S (a (array u64 2097153)))\n(def f () -> i64 (return (sizeof S)))\n" nil "16 MiB")
+  (test-s6-cneg alien d "lbuf-gt-64k" "(def f () -> i64 (local-buf b 65537) (return (len b)))\n" nil "65536")
+  (test-s6-cneg alien d "const-oob-neg" "(struct-layout S (a (array u32 4)))\n(def f ((s (slice u8))) -> i64 (return (field-at S a s 0 -1)))\n" nil "constant index")
+  (test-s6-cneg alien d "const-oob-hi" "(struct-layout S (a (array u32 4)))\n(def f ((p (ptr S))) -> i64 (return (field-at S a p 4)))\n" nil "constant index")
+  (test-s6-cneg alien d "const-put-oob" "(struct-layout S (a (array u32 4)))\n(def f ((p (ptr S mut))) -> i64 (field-at-put! S a p 4 1) (return 0))\n" nil "constant index")
+  (test-s6-cneg alien d "whole-struct-elem" "(struct-layout In (x u64))\n(struct-layout Out (a (array In 2)))\n(def f ((s (slice u8)) (i i64)) -> i64 (return (field-at Out a s 0 i)))\n" nil "cannot load struct element whole")
+  (test-s6-cneg alien d "countof-nonarr" "(struct-layout S (a u32))\n(def f () -> i64 (return (countof S a)))\n" nil "requires an array field")
+  (test-s6-cneg alien d "fslice-bad-elem" "(struct-layout S (a (array i16 4)))\n(def f ((s (slice u8))) -> i64 (field-slice x S a s 0) (return (len x)))\n" nil "supports only u8, f32, or f64")
+  (test-s6-cneg alien d "fslice-f32-nofp" "(struct-layout S (a (array f32 4)))\n(def f ((s (slice u8))) -> i64 (field-slice x S a s 0) (return (len x)))\n" nil "--allow-fp-simd")
+  (test-s6-cneg alien d "pt-table-set" "(def g () -> i64 (return 0))\n(const-ptr-table ptbl ((leaf-addr g)))\n(def f () -> i64 (table-set! ptbl 0 0) (return 0))\n" nil "table-set! expects")
+  (test-s6-cneg alien d "eo-unlisted" "(extern-object g u64 mut)\n(def f () -> i64 (return (load-u64 g 0)))\n" nil "--allow-extern-object")
+  (test-s6-cneg alien d "eo-bad-size" "(extern-object g u64 :count 2 mut)\n(def f () -> i64 (return (load-u64 g 0)))\n" (list "--allow-extern-object" "g:8:8:mut") "size 16 !=")
+  (test-s6-cneg alien d "eo-no-mut" "(extern-object g u64 mut)\n(def f () -> i64 (return (load-u64 g 0)))\n" (list "--allow-extern-object" "g:8:8") "requires :mut")
+  (test-s6-cneg alien d "static-trans-nonbor" "(static-buf sb 16)\n(extern-leaf ext_f ((s (slice u8))) -> i64)\n(def- mid ((s (slice u8))) -> i64 (return (call-leaf ext_f s)))\n(def f () -> i64 (return (call-leaf mid sb)))\n" (list "--allow-static-mut" "--allow-extern-leaf" "ext_f") "reaches non-:borrowed")
+  ;; const-ptr-table rejected on wasm32-none
+  (write-file (cat d "/s6_w32_pt.aln") "(def g () -> i64 (return 0))\n(const-ptr-table ptbl ((leaf-addr g)))\n(def f () -> i64 (return (table-ref ptbl 0)))\n")
+  (s8a-fail "s6 cneg: const-ptr-table on wasm32-none" "not wasm32-none"
+    (list alien "--target" "wasm32-none" "--file" (cat d "/s6_w32_pt.aln") "--out-obj" (cat d "/s6_w32_pt.o")))
+  t)
+
+;; Offset of the entry of symbol `nm` in `.symtab`.
+(def- elf-sym-off ((b str) (nm str)) -> i64
+  (let ((st (elf-find-sec b ".symtab")) (sn (elf-find-sec b ".strtab")))
+    (if (or (null st) (null sn)) (error "missing symbol table") (elf-sym-loop b nm (at sn 4) (at st 4) (fx+ (at st 4) (at st 5))))))
+(def- elf-sym-loop ((b str) (nm str) (so i64) (p i64) (end i64)) -> i64
+  (cond ((fx>= p end) (error (cat "missing symbol " nm))) ((equal (rd-cstr b (fx+ so (rd32 b p))) nm) p) (t (elf-sym-loop b nm so (fx+ p 24) end))))
+;; A pointer table needs 8-byte alignment, and its symbol is local or, for `:export`, global and hidden.
+;; Section alignment `ks` at byte `al` of object `b` must fail with `pre`, the alignment, and `post`.
+(def- test-s6-aligns ((tag str) (b str) (f str) (al i64) (argv (list str)) (ks (list i64)) (pre str) (post str)) -> bool (!io !fs !exec)
+  (if (null ks) t
+    (progn (write-file f (patch-byte b al (car ks))) (s8a-fail (cat tag " with alignment " (str (car ks))) (cat pre (str (car ks)) post) argv)
+           (test-s6-aligns tag b f al argv (cdr ks) pre post))))
+;; The section of a 16-byte aligned static, with the same forged alignments.
+(def- test-s6-static-align ((alien str) (irv str) (d str) (tgts (list str))) -> bool (!io !fs !exec)
+  (if (null tgts) t
+    (let* ((tgt (car tgts)) (o (cat d "/s6_st.o")) (m (cat d "/s6_st.mir")) (f (cat d "/s6_st_bad.o")) (src (cat d "/s6_st.aln")))
+      (write-file src "(static-buf g 64 :mut)\n(def f ((i i64)) -> i64 (put-u64! g 8 i) (return (load-u64 g 8)))\n")
+      (s8a-ok (cat "s6 " tgt " a static buffer") (list alien "--alien-s" "--target" tgt "-O2" "--allow-static-mut" "--file" src "--out-obj" o "--emit-mir" m "--verify-ir"))
+      (let* ((b (read-file o)) (ps (elf-find-sec b ".bss")) (argv (list irv "--target" tgt "--strict-unpriv" "--allow-static-mut" "--air-file" m "--obj-file" f)))
+        (if (null ps) (error "missing .bss")
+          (let ((al (fx+ (fx+ (rd64 b 40) (fx* 64 (at ps 0))) 48)))
+            (s8a-check (cat "s6 " tgt " emits a 16-byte aligned static") (= (rd64 b al) 16))
+            (write-file f b) (s8a-ok (cat "s6 " tgt " unchanged static object verifies") argv)
+            (test-s6-static-ks (cat "s6 forged-obj " tgt ": static") b f al argv (list 8 17 24)))))
+      (test-s6-static-align alien irv d (cdr tgts)))))
+(def- test-s6-static-ks ((tag str) (b str) (f str) (al i64) (argv (list str)) (ks (list i64))) -> bool (!io !fs !exec)
+  (if (null ks) t
+    (progn (write-file f (patch-byte b al (car ks))) (s8a-fail (cat tag " with alignment " (str (car ks))) "alignment is below static xsd_g or no power of two" argv)
+           (test-s6-static-ks tag b f al argv (cdr ks)))))
+(def- test-s6-table-obj ((alien str) (irv str) (d str) (tgts (list str))) -> bool (!io !fs !exec)
+  (if (null tgts) t
+    (let* ((tgt (car tgts)) (src (cat d "/s6_ta.aln")) (o (cat d "/s6_ta.o")) (m (cat d "/s6_ta.mir")) (f (cat d "/s6_ta_bad.o")) (sec (if (s/contains tgt "linux") ".data.rel.ro" ".rodata.ptrs")))
+      (write-file src "(const-ptr-table own (0 42))\n(const-ptr-table out (0 43) :export)\n(def f ((i i64)) -> i64 (return (+ (table-ref own i) (table-ref out i))))\n")
+      (s8a-ok (cat "s6 " tgt " two pointer tables") (list alien "--alien-s" "--target" tgt "-O2" "--file" src "--out-obj" o "--emit-mir" m "--verify-ir"))
+      (let* ((b (read-file o)) (ps (elf-find-sec b sec)) (argv (list irv "--target" tgt "--strict-unpriv" "--air-file" m "--obj-file" f)))
+        (if (null ps) (error (cat "missing " sec))
+          (let ((al (fx+ (fx+ (rd64 b 40) (fx* 64 (at ps 0))) 48)) (own (elf-sym-off b "own")) (out (elf-sym-off b "out")) (sy (lambda ((n str)) -> str (cat "A4: pointer-table symbol '" n "' is neither STB_LOCAL nor STB_GLOBAL+STV_HIDDEN"))))
+            (s8a-check (cat "s6 " tgt " emits an 8-byte aligned table, a local symbol, and a hidden one") (and (= (rd64 b al) 8) (fx= (byte b (fx+ own 4)) 1) (fx= (byte b (fx+ out 4)) 17) (fx= (byte b (fx+ out 5)) 2)))
+            (write-file f b) (s8a-ok (cat "s6 " tgt " unchanged object verifies") argv)
+            ;; Linkers lower an alignment that is no power of two.
+            (test-s6-aligns (cat "s6 forged-obj A4 " tgt ": table") b f al argv (list 1 4 9 12 24) (cat "A4: " sec " alignment ") " is no power of two of at least 8")
+            (write-file f (patch-byte b al 16)) (s8a-ok (cat "s6 " tgt " table with alignment 16 verifies") argv)
+            (write-file f (patch-byte b (fx+ own 4) 17)) (s8a-fail (cat "s6 forged-obj A4 " tgt ": private table made global") (funcall sy "own") argv)
+            (write-file f (patch-byte b (fx+ own 4) 33)) (s8a-fail (cat "s6 forged-obj A4 " tgt ": private table made weak") (funcall sy "own") argv)
+            (write-file f (patch-byte b (fx+ out 5) 0)) (s8a-fail (cat "s6 forged-obj A4 " tgt ": exported table made visible") (funcall sy "out") argv))))
+      (test-s6-table-obj alien irv d (cdr tgts)))))
+(def- test-suite6-forged-mir-obj ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+  ;; Emit real x86-64 and AArch64 MIR dumps for ptr & slice field-at, then mutate each!
+  (let* ((psrc (cat d "/s6_ptr.aln")) (ssrc (cat d "/s6_sl.aln"))
+         (pxm (cat d "/s6_px.mir")) (pam (cat d "/s6_pa.mir"))
+         (sxm (cat d "/s6_sx.mir")) (sam (cat d "/s6_sa.mir")))
+    (write-file psrc "(struct-layout B (a (array u64 64)) (tail u64))\n(def f ((p (ptr B)) (i i64)) -> i64 (return (field-at B a p i)))\n")
+    (write-file ssrc "(struct-layout B (pad u64) (a (array u64 64)) (tail u64))\n(def f ((s (slice u8)) (off i64) (i i64)) -> i64 (return (field-at B a s off i)))\n")
+    (s8a-ok "s6 emit x64 ptr MIR" (list alien "--target" "x86-64-none" "-O1" "--file" psrc "--out-obj" (cat d "/s6_px.o") "--emit-mir" pxm "--verify-ir"))
+    (s8a-ok "s6 emit a64 ptr MIR" (list alien "--target" "aarch64-none" "-O1" "--file" psrc "--out-obj" (cat d "/s6_pa.o") "--emit-mir" pam "--verify-ir"))
+    (s8a-ok "s6 emit x64 slice MIR" (list alien "--target" "x86-64-none" "-O1" "--file" ssrc "--out-obj" (cat d "/s6_sx.o") "--emit-mir" sxm "--verify-ir"))
+    (s8a-ok "s6 emit a64 slice MIR" (list alien "--target" "aarch64-none" "-O1" "--file" ssrc "--out-obj" (cat d "/s6_sa.o") "--emit-mir" sam "--verify-ir"))
+    ;; Control positives:
+    (s8a-ok "s6 IRV pos: x64 ptr" (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" pxm))
+    (s8a-ok "s6 IRV pos: a64 ptr" (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" pam))
+    (s8a-ok "s6 IRV pos: x64 slice" (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" sxm))
+    (s8a-ok "s6 IRV pos: a64 slice" (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" sam))
+    (let ((px (read-file pxm)) (pa (read-file pam)) (sx (read-file sxm)) (sa (read-file sam)))
+      ;; Mutant 1 (A1): check vs N + 1 (64 -> 65) on x86-64 and AArch64!
+      (write-file (cat d "/m_px_n1.mir") (str-replace-first px " 64)" " 65)"))
+      (s8a-fail "s6 forged-MIR A1: x64 ptr check vs N+1" "A1"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/m_px_n1.mir")))
+      (write-file (cat d "/m_pa_n1.mir") (str-replace-first pa " 64)" " 65)"))
+      (s8a-fail "s6 forged-MIR A1: a64 ptr check vs N+1" "A1"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/m_pa_n1.mir")))
+      (write-file (cat d "/m_sx_n1.mir") (str-replace-first sx " 64)" " 65)"))
+      (s8a-fail "s6 forged-MIR A1/A2: x64 slice check vs N+1" "A2/A3"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/m_sx_n1.mir")))
+      ;; Mutant 2 (A1): removed index check (replace `cmp r, 64` with benign mov)
+      (write-file (cat d "/m_px_nog.mir") (str-replace-first px "(10 6 64)" "(4 11 0)"))
+      (s8a-fail "s6 forged-MIR A1: x64 ptr removed index check" "A1"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/m_px_nog.mir")))
+      (write-file (cat d "/m_pa_nog.mir") (str-replace-first pa "(cmp-i 1 64)" "(movz 11 0 0)"))
+      (s8a-fail "s6 forged-MIR A1: a64 ptr removed index check" "A1"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/m_pa_nog.mir")))
+      ;; Mutant 3 (A1): index overwritten between check and use (`add rsi, 1` before load on x64; `add x1, x1, #1` on a64)
+      (write-file (cat d "/m_px_ovw.mir") (str-replace-first px "(44 0 7 6)" "(11 6 1) (44 0 7 6)"))
+      (s8a-fail "s6 forged-MIR A1: x64 ptr index overwritten between check & use" "A1"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/m_px_ovw.mir")))
+      (write-file (cat d "/m_pa_ovw.mir") (str-replace-first pa "(ubfm " "(add-i 1 1 1) (ubfm "))
+      (s8a-fail "s6 forged-MIR A1: a64 ptr index overwritten between check & use" "A1"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/m_pa_ovw.mir")))
+      ;; Mutant 4 (A3): remove ONLY array-access metadata row on (ptr S) -> must fail!
+      (let* ((aa-pos (string-find px "(array-accesses" 0))
+             (px-noaa (cat (sub px 0 aa-pos) "))\n")))
+        (write-file (cat d "/m_px_noaa.mir") px-noaa)
+        (s8a-fail "s6 forged-MIR A3: x64 ptr removed array-access metadata row" "unannotated"
+          (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/m_px_noaa.mir")))
+        ;; Mutant 5 (A3): remove BOTH array-access metadata row AND index guard on (ptr S)!
+        (write-file (cat d "/m_px_both.mir") (str-replace-first px-noaa "(10 6 64)" "(4 11 0)"))
+        (s8a-fail "s6 forged-MIR A3: x64 ptr removed BOTH metadata row and index guard" "A1/A3"
+          (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/m_px_both.mir"))))
+      ;; Mutant 6 (A3): remove BOTH array-access metadata row AND index guard on untyped (slice u8) (x64 & a64)!
+      (let* ((aa-pos (string-find sx "(array-accesses" 0))
+             (sx-noaa (cat (sub sx 0 aa-pos) "))\n"))
+             (sx-both (str-replace-first sx-noaa "(10 1 64)" "(4 11 0)")))
+        (write-file (cat d "/m_sx_both.mir") sx-both)
+        (s8a-fail "s6 forged-MIR A3: x64 slice removed BOTH metadata row and index guard" "enclosing slice bounds"
+          (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/m_sx_both.mir"))))
+      (let* ((aa-pos (string-find pa "(array-accesses" 0))
+             (pa-noaa (cat (sub pa 0 aa-pos) "))\n"))
+             (pa-both (str-replace-first pa-noaa "(cmp-i 1 64)" "(movz 11 0 0)")))
+        (write-file (cat d "/m_pa_both.mir") pa-both)
+        (s8a-fail "s6 forged-MIR A3: a64 ptr removed BOTH metadata row and index guard" "A1/A3"
+          (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/m_pa_both.mir"))))
+      (let* ((aa-pos (string-find sa "(array-accesses" 0))
+             (sa-noaa (cat (sub sa 0 aa-pos) "))\n"))
+             (sa-both (str-replace-first sa-noaa "(cmp-i 3 64)" "(movz 11 0 0)")))
+        (write-file (cat d "/m_sa_both.mir") sa-both)
+        (s8a-fail "s6 forged-MIR A3: a64 slice removed BOTH metadata row and index guard" "enclosing slice bounds"
+          (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/m_sa_both.mir")))))
+    ;; Mutant 7 (A4): forged writable .rodata.ptrs, bad relocation type in .rela.rodata.ptrs, forged MIR write to xpt_*, & undeclared xpt_*/xeo_*!
+    (let* ((pt-src (cat d "/s6_pt.aln")) (pt-o (cat d "/s6_pt.o")) (pt-m (cat d "/s6_pt.mir")))
+      (write-file pt-src "(def g () -> i64 (return 0))\n(const-ptr-table ptbl ((leaf-addr g)))\n(def f ((i i64)) -> i64 (return (table-ref ptbl i)))\n")
+      (s8a-ok "s6 emit ptr-table obj+MIR" (list alien "--target" "x86-64-none" "-O1" "--file" pt-src "--out-obj" pt-o "--emit-mir" pt-m "--verify-ir"))
+      (let* ((ob (read-file pt-o)) (ps (elf-find-sec ob ".rodata.ptrs")) (rs (elf-find-sec ob ".rela.rodata.ptrs"))
+             (pm (read-file pt-m)))
+        (if (or (null ps) (null rs)) (error "missing .rodata.ptrs/.rela.rodata.ptrs")
+          (let* ((shoff (rd64 ob 40)) (fl-off (fx+ (fx+ shoff (fx* 64 (at ps 0))) 8))
+                 (forged (patch-byte ob fl-off 3))
+                 (rt-off (fx+ (at rs 4) 8))
+                 (forged-rt (patch-byte ob rt-off 2)))
+            (write-file (cat d "/s6_pt_wr.o") forged)
+            (s8a-fail "s6 forged-obj A4: writable .rodata.ptrs rejected" "A4"
+              (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" pt-m "--obj-file" (cat d "/s6_pt_wr.o")))
+            (write-file (cat d "/s6_pt_rt.o") forged-rt)
+            (s8a-fail "s6 forged-obj A4: bad r_type in .rela.rodata.ptrs rejected" "A4"
+              (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" pt-m "--obj-file" (cat d "/s6_pt_rt.o")))))
+        (write-file (cat d "/m_pt_wr.mir") (str-replace-first pm "(15 0 \"xpt_ptbl\")" "(15 0 \"xpt_ptbl\") (3 0 0 0)"))
+        (s8a-fail "s6 forged-MIR A4: write to read-only xpt_* rejected" "A4/A5 write to read-only"
+          (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/m_pt_wr.mir")))
+        (write-file (cat d "/m_pt_und.mir") (str-replace-first pm "(15 0 \"xpt_ptbl\")" "(15 0 \"xpt_fake\")"))
+        (s8a-fail "s6 forged-MIR A4: undeclared xpt_* label rejected" "undeclared pointer-table"
+          (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/m_pt_und.mir")))
+        (write-file (cat d "/m_eo_und.mir") (str-replace-first pm "(15 0 \"xpt_ptbl\")" "(15 0 \"xeo_fake\")"))
+        (s8a-fail "s6 forged-MIR A5: undeclared xeo_* label rejected" "undeclared or unauthorized extern-object"
+          (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/m_eo_und.mir")))))
+    ;; Mutant 8 (A5): extern-object MIR verified without CLI --allow-extern-object or with wrong size/mut!
+    (let* ((eo-src (cat d "/s6_eo.aln")) (eo-o (cat d "/s6_eo.o")) (eo-m (cat d "/s6_eo.mir")))
+      (write-file eo-src "(extern-object ext_g u64 :count 2 mut :linker)\n(def f () -> i64 (put-u64! ext_g 0 9) (return (load-u64 ext_g 0)))\n")
+      (s8a-ok "s6 emit extern-object obj+MIR"
+        (list alien "--target" "x86-64-none" "-O1" "--allow-extern-object" "ext_g:16:8:mut:linker"
+              "--file" eo-src "--out-obj" eo-o "--emit-mir" eo-m "--verify-ir"))
+      (s8a-fail "s6 forged-CLI A5: missing --allow-extern-object rejected" "A5"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" eo-m "--obj-file" eo-o))
+      (s8a-fail "s6 forged-CLI A5: wrong size in --allow-extern-object rejected" "A5"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-extern-object" "ext_g:8:8:mut:linker" "--air-file" eo-m "--obj-file" eo-o))
+      (s8a-fail "s6 forged-CLI A5: missing :mut in --allow-extern-object rejected" "A5"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-extern-object" "ext_g:16:8:linker" "--air-file" eo-m "--obj-file" eo-o)))
+    ;; Mutant 9: forged static slice passed to extern-leaf WITHOUT :b mask on alien-ir-verify CLI!
+    (let* ((bm-src (cat d "/s6_bor.aln")) (bm-o (cat d "/s6_bor.o")) (bm-m (cat d "/s6_bor.mir")))
+      (write-file bm-src "(static-buf sb 16)\n(extern-leaf ext_b ((s (slice u8) :borrowed)) -> i64)\n(def f () -> i64 (return (call-leaf ext_b sb)))\n")
+      (s8a-ok "s6 emit :borrowed static->extern MIR"
+        (list alien "--target" "x86-64-none" "-O1" "--allow-static-mut" "--allow-extern-leaf" "ext_b:b1"
+              "--file" bm-src "--out-obj" bm-o "--emit-mir" bm-m "--verify-ir"))
+      (s8a-fail "s6 forged-CLI :borrowed: alien-ir-verify without :b mask rejects static escape" "exceeds CLI"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-static-mut" "--allow-extern-leaf" "ext_b:2:gpr:0" "--air-file" bm-m)))
+    t))
+
+(def- test-suite6-lean-and-zero-overhead ((alien str) (d str)) -> bool (!io !fs !exec)
+  ;; Lean 4 extraction check for S3-8a array fields & accessors:
+  (let ((lsrc (cat d "/s6_lean.aln")) (lout (cat d "/s6_lean.lean")))
+    (write-file lsrc
+      (bytes-concat (list
+        "(struct-layout MiniVoice (mask u64) (keys (array u16 8) :align 16))\n"
+        "(def mv_rw ((s (slice u8 mut)) (i i64) (v i64)) -> i64\n"
+        "  (field-at-put! MiniVoice keys s 0 i v)\n"
+        "  (return (+ (field-at MiniVoice keys s 0 i) (+ (alignof MiniVoice) (+ (countof MiniVoice keys) (elem-sizeof MiniVoice keys))))))\n")))
+    (s8a-ok "s6 Lean 4 extraction of S3-8a struct array + :align + queries + field-at/field-at-put!"
+      (list "./build/alien-lean" "--alien-s" "--file" lsrc "--out" lout))
+    (let ((lt (read-file lout)))
+      (s8a-check "s6 Lean output contains zero sorry and exact Slice.load/Slice.store"
+        (and (not (s/contains lt "sorry")) (s/contains lt "Slice.load 2") (s/contains lt "Slice.store 2")))))
+  ;; +0 B unchanged-object / real .text byte-equality check on stateless leaf:
+  (let ((zsrc (cat d "/s6_stateless.aln")) (zo (cat d "/s6_stateless.o")) (zm (cat d "/s6_stateless.mir"))
+        (z2o (cat d "/s6_stateless2.o")))
+    (write-file zsrc "(def add2 ((a i64) (b i64)) -> i64 (return (+ a b)))\n")
+    (s8a-ok "s6 stateless compile" (list alien "--target" "x86-64-none" "-O2" "--file" zsrc "--out-obj" zo "--emit-mir" zm "--verify-ir"))
+    (s8a-ok "s6 stateless compile repeat" (list alien "--target" "x86-64-none" "-O2" "--file" zsrc "--out-obj" z2o))
+    (let* ((mt (read-file zm)) (ob (read-file zo)) (ob2 (read-file z2o))
+           (ts (elf-find-sec ob ".text"))
+           (tbytes (if (null ts) "" (sub ob (at ts 4) (+ (at ts 4) (at ts 5))))))
+      (s8a-check "s6 stateless MIR & .text exact 0-overhead byte-equality (lea eax,[rdi+rsi]; ret = 4..8 B)"
+        (and (equal ob ob2) (not (null ts)) (> (len tbytes) 0) (<= (len tbytes) 8)
+             (not (s/contains mt "s3-8a-meta")) (not (s/contains mt "s3-8a-pp")) (not (s/contains mt "sdata-table"))
+             (null (elf-find-sec ob ".rodata.ptrs"))))))
+  t)
+
+;;; ============================================================================
+;;; Suite 7: Hardened MIR, ELF/Mach-O, Borrow-Escape, Header & Lean 4 Checks
+;;; ============================================================================
+
+;; Suite 7a: MIR `(s3-8a-pp ...)` header consistency, poisoned pointers, full memops, mov-rr32, per-site slice check,
+;; stack-passed `(ptr S)`, valid `(at s i)` + `field-at`, `-Os` inlined `def-`, and zero-size `:linker` direct deref rejection.
+(def- test-suite7-mir-negs ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((psrc (cat d "/s7_p.aln")) (pxm (cat d "/s7_px.mir")) (pam (cat d "/s7_pa.mir")))
+    (write-file psrc "(struct-layout B (a (array u64 64)) (tail u64))\n(def f ((p (ptr B mut)) (i i64)) -> i64 (return (field-at B a p i)))\n")
+    (s8a-ok "s7 emit x64 ptr MIR" (list alien "--target" "x86-64-none" "-O1" "--file" psrc "--out-obj" (cat d "/s7_px.o") "--emit-mir" pxm "--verify-ir"))
+    (s8a-ok "s7 emit a64 ptr MIR" (list alien "--target" "aarch64-none" "-O1" "--file" psrc "--out-obj" (cat d "/s7_pa.o") "--emit-mir" pam "--verify-ir"))
+    (let ((px (read-file pxm)) (pa (read-file pam)))
+      ;; 1. Header consistency: strip `(s3-8a-meta ...)` completely while `(s3-8a-pp ...)` stays in `fe`!
+      (let ((mp (string-find px "(s3-8a-meta" 0)))
+        (write-file (cat d "/s7_nometa.mir") (cat (sub px 0 mp) ")\n"))
+        (s8a-fail "s7 header consistency: deleting s3-8a-meta fails closed" "s3-8a-pp"
+          (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s7_nometa.mir"))))
+      ;; 2. Header consistency: inflate struct size `520` -> `1024` inside `(s3-8a-meta (ptr-params ...))`!
+      (let* ((mp (string-find px "(s3-8a-meta" 0))
+             (head (sub px 0 mp))
+             (tail (str-replace-first (sub px mp (len px)) " 520 " " 1024 ")))
+        (write-file (cat d "/s7_inflate.mir") (cat head tail))
+        (s8a-fail "s7 header consistency: inflating s3-8a-meta ptr size fails closed" "disagrees"
+          (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s7_inflate.mir"))))
+      ;; 3. Fail-closed pointer provenance: `or rdi, 0` (op 32) / `and rdi, -1` (op 31) before load!
+      (write-file (cat d "/s7_or_ptr.mir") (str-replace-first px "(44 0 7 6)" "(32 7 0) (44 0 7 6)"))
+      (s8a-fail "s7 poisoned pointer: x64 or-ri on (ptr B) rejected" "corrupted pointer"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s7_or_ptr.mir")))
+      (write-file (cat d "/s7_a64_orr.mir") (str-replace-first pa "(ldr-rx " "(orr-r 0 0 31) (ldr-rx "))
+      (s8a-fail "s7 poisoned pointer: a64 orr-r on (ptr B) rejected" "corrupted pointer"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/s7_a64_orr.mir")))
+      ;; 4. Full memop dispatch: OOB `mov-mi64` (op 142) store through `(ptr B mut)`!
+      (write-file (cat d "/s7_mi64.mir") (str-replace-first px "(44 0 7 6)" "(142 7 520 0) (44 0 7 6)"))
+      (s8a-fail "s7 full memop dispatch: x64 OOB mov-mi64 (142) rejected" "out-of-bounds"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s7_mi64.mir")))
+      ;; 5. `mov-rr32` (op 56) does NOT alias 64-bit `id`: checking truncated `(56 0 6); (10 0 64)` does NOT refine 64-bit `rsi`!
+      (write-file (cat d "/s7_mov32.mir") (str-replace-first px "(10 6 64)" "(56 0 6) (10 0 64)"))
+      (s8a-fail "s7 mov-rr32: x64 op 56 truncation does not alias 64-bit id" "A1/A3"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s7_mov32.mir")))))
+  ;; 6. Per-site slice check: TWO `field-at` sites + trailing `tail`; forge 2nd site `cmp` from 64 to 65!
+  (let* ((s2src (cat d "/s7_2site.aln")) (s2m (cat d "/s7_2site.mir")))
+    (write-file s2src
+      (bytes-concat (list
+        "(struct-layout B (a (array u64 64)) (tail u64))\n"
+        "(def f2 ((s (slice u8)) (off i64) (i1 i64) (i2 i64)) -> i64\n"
+        "  (let ((tv i64 (field-get B tail s off)))\n"
+        "    (return (+ tv (+ (field-at B a s off i1) (field-at B a s off i2))))))\n")))
+    (s8a-ok "s7 emit 2-site slice MIR" (list alien "--target" "x86-64-none" "-O1" "--file" s2src "--out-obj" (cat d "/s7_2site.o") "--emit-mir" s2m "--verify-ir"))
+    (let* ((txt (read-file s2m))
+           (p1 (string-find txt " 64)" 0))
+           (p2 (string-find txt " 64)" (fx+ p1 4)))
+           (forged (cat (sub txt 0 p2) " 65)" (sub txt (fx+ p2 4) (len txt)))))
+      (write-file (cat d "/s7_2site_bad.mir") forged)
+      (s8a-fail "s7 per-site slice check: 2nd forged N+1 site rejected despite valid 1st site" "exceeds declared field bounds"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s7_2site_bad.mir")))))
+  ;; 7. Valid programs: stack-passed `(ptr B)` (7th GPR arg!), mixed `(at s j)` + `(field-at ...)`, and `-Os` inlined `def-`!
+  (let ((vsrc (cat d "/s7_valid.aln")))
+    (write-file vsrc
+      (bytes-concat (list
+        "(struct-layout B (a (array u64 8)) (tail u64))\n"
+        "(def- helper_at ((p (ptr B)) (i i64)) -> i64 (return (field-at B a p i)))\n"
+        "(def caller_inl ((p (ptr B)) (i i64)) -> i64 (return (+ 1 (call-leaf helper_at p i))))\n"
+        "(def mix_at ((s (slice u8)) (off i64) (i i64) (j i64)) -> i64\n"
+        "  (if (and (>= j 0) (< j (len s))) (return (+ (at s j) (field-at B a s off i))) (return 0)))\n"
+        "(def stk_ptr ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (p (ptr B)) (i i64)) -> i64\n"
+        "  (return (+ (+ a f) (field-at B a p i))))\n")))
+    (s8a-ok "s7 valid: stack (ptr B) + mixed (at s j) + -Os inlined def- (x86-64 -Os --verify-ir)"
+      (list alien "--target" "x86-64-none" "-Os" "--file" vsrc "--out-obj" (cat d "/s7_vx.o") "--verify-ir"))
+    (s8a-ok "s7 valid: stack (ptr B) + mixed (at s j) + -Os inlined def- (aarch64 -Os --verify-ir)"
+      (list alien "--target" "aarch64-none" "-Os" "--file" vsrc "--out-obj" (cat d "/s7_va.o") "--verify-ir")))
+  ;; 8. Direct memory access through zero-size `:linker` symbol without `link-range` `hi - lo` check fails closed!
+  (let* ((lsrc (cat d "/s7_lr.aln")) (lm (cat d "/s7_lr.mir")))
+    (write-file lsrc "(def f () -> i64 (return (link-addr __lo)))\n")
+    (s8a-ok "s7 emit link-addr MIR"
+      (list alien "--target" "x86-64-none" "-O1" "--allow-extern-object" "__lo:0:8:linker"
+            "--file" lsrc "--out-obj" (cat d "/s7_lr.o") "--emit-mir" lm "--verify-ir"))
+    (write-file (cat d "/s7_lr_deref.mir") (str-replace-first (read-file lm) "(21)" "(2 0 0 0) (21)"))
+    (s8a-fail "s7 A5: direct deref of zero-size :linker symbol rejected" "zero-size :linker"
+      (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-extern-object" "__lo:0:8:linker"
+            "--air-file" (cat d "/s7_lr_deref.mir"))))
+  t)
+
+;; The branch to `xa_dsig_*` is the last relocation of `.rela.text`: dropped, turned into a NONE, or made reachable.
+(def- test-suite7-forged-dsig ((alien str) (irv str) (d str) (tgts (list str))) -> bool (!io !fs !exec)
+  (if (null tgts) t
+    (let* ((tgt (car tgts)) (x64 (equal tgt "x86-64-none")) (esrc (cat d "/s7_eo.aln")) (eo (cat d "/s7_eo.o")) (em (cat d "/s7_eo.mir")) (fo (cat d "/s7_eo_bad.o"))
+           (chk (list irv "--target" tgt "--strict-unpriv" "--allow-extern-object" "g_u:16:8" "--air-file" em "--obj-file")))
+      (write-file esrc "(extern-object g_u u64 :count 2)\n(def f () -> i64 (return (load-u64 g_u 0)))\n")
+      (s8a-ok (cat "s7 " tgt " emit extern-object obj+MIR")
+        (list alien "--target" tgt "-O1" "--allow-extern-object" "g_u:16:8" "--file" esrc "--out-obj" eo "--emit-mir" em "--verify-ir"))
+      (s8a-ok (cat "s7 A5 " tgt ": untouched object verifies") (append chk (list eo)))
+      (let* ((ob (read-file eo)) (rt (elf-find-sec ob ".rela.text")) (tx (elf-find-sec ob ".text")))
+        (if (or (null rt) (null tx)) (error "missing .text/.rela.text")
+          (let* ((sz-off (fx+ (fx+ (rd64 ob 40) (fx* 64 (at rt 0))) 32)) (last (fx+ (at rt 4) (fx- (at rt 5) 24))) (site (fx+ (at tx 4) (rd64 ob last))))
+            (write-file fo (patch-byte ob sz-off (fxand (fx- (at rt 5) 24) 255)))
+            (s8a-fail (cat "s7 A5 " tgt ": dropped xa_dsig_* relocation rejected") "missing branch relocation" (append chk (list fo)))
+            (write-file fo (patch-byte (patch-byte ob (fx+ last 8) 0) (fx+ last 9) 0))
+            (s8a-fail (cat "s7 A5 " tgt ": xa_dsig_* on a NONE relocation rejected") "is not an unreachable branch (r_type 0)" (append chk (list fo)))
+            (write-file fo (if x64 (patch-byte (patch-byte ob (fx- site 3) 144) (fx- site 2) 144) (patch-byte ob (fx- site 4) 1)))
+            (s8a-fail (cat "s7 A5 " tgt ": xa_dsig_* branch without a trap before it rejected") "is not an unreachable branch" (append chk (list fo))))))
+      (test-suite7-forged-dsig alien irv d (cdr tgts)))))
+
+;; Forge the same `.rodata` offset in the metadata and in the relocation, so only the section size can refuse it. The section
+;; holds a 16-byte blob and a 16-byte table; one past the end is a valid address, one more byte isn't.
+(def- test-s7-ro-forge ((irv str) (d str) (tgt str) (ents (list (vec any))) (off i64) (ok bool)) -> bool (!io !fs !exec)
+  (if (null ents) t
+    (let* ((e (car ents)) (ob (read-file (cat d "/s7_ro.o"))) (rs (elf-find-sec ob ".rela.rodata.ptrs")) (m (cat d "/s7_ro_f.mir")) (o (cat d "/s7_ro_f.o")) (old (at e 1))
+           (argv (list irv "--target" tgt "--strict-unpriv" "--air-file" m "--obj-file" o)) (lb (cat "s7 A4 " tgt ": " (at e 0) " at .rodata+" (str off))))
+      (write-file m (str-replace-first (read-file (cat d "/s7_ro.mir")) old (cat (sub old 0 (fx+ (string-find old ":" 0) 1)) (str off) "\"")))
+      (write-file o (if (null rs) (error "missing .rela.rodata.ptrs") (patch-byte ob (fx+ (at rs 4) (fx+ 16 (fx* 24 (at e 2)))) off)))
+      (if ok (s8a-ok (cat lb " accepted") argv) (s8a-fail (cat lb " rejected") (cat "ptr-table " (at e 3)) argv))
+      (test-s7-ro-forge irv d tgt (cdr ents) off ok))))
+(def- test-suite7-forged-ro ((alien str) (irv str) (d str) (tgts (list str))) -> bool (!io !fs !exec)
+  (if (null tgts) t
+    (let ((src (cat d "/s7_ro.aln")) (blob (cat d "/s7_ro.bin"))
+          (ents (list (vec "const" "const \".rodata:16\"" 0 "const-addr reloc mismatch") (vec "blob" "blob \".rodata:0\"" 1 "blob reloc mismatch") (vec "blob-end" "blob-end \".rodata:16\"" 2 "blob-end reloc mismatch"))))
+      (write-file blob "BLOB0123456789AB")
+      (write-file src "(extern-blob my_blob)\n(const-table ro_nums (array u64 2) (111 222))\n(def g () -> i64 (return (table-ref ro_nums 0)))\n(const-ptr-table ptbl ((const-addr ro_nums) (blob-addr my_blob) (blob-end my_blob)))\n(def f ((i i64)) -> i64 (return (table-ref ptbl i)))\n")
+      (s8a-ok (cat "s7 " (car tgts) " emit .rodata pointer table") (list alien "--target" (car tgts) "-O1" "--embed-blob" (cat "my_blob=" blob) "--file" src "--out-obj" (cat d "/s7_ro.o") "--emit-mir" (cat d "/s7_ro.mir") "--verify-ir"))
+      (test-s7-ro-forge irv d (car tgts) ents 32 t)
+      (test-s7-ro-forge irv d (car tgts) ents 33 nil)
+      (test-suite7-forged-ro alien irv d (cdr tgts)))))
+
+;; Suite 7b: Staged ELF64 payload/addend/`xa_dsig_*` branch checks, Mach-O64 consistency, and `--out-elf` shndx=3 check.
+(def- test-suite7-obj-macho ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+  ;; 1. Forged ELF64: corrupt literal qword payload AND corrupt `r_addend` in `.rela.rodata.ptrs`!
+  (let* ((psrc (cat d "/s7_pt.aln")) (po (cat d "/s7_pt.o")) (pm (cat d "/s7_pt.mir")))
+    (write-file psrc "(def g () -> i64 (return 0))\n(const-ptr-table ptbl (42 (leaf-addr g)))\n(def f ((i i64)) -> i64 (return (table-ref ptbl i)))\n")
+    (s8a-ok "s7 emit ptr-table obj+MIR" (list alien "--target" "x86-64-none" "-O1" "--file" psrc "--out-obj" po "--emit-mir" pm "--verify-ir"))
+    (let* ((ob (read-file po)) (ps (elf-find-sec ob ".rodata.ptrs")) (rs (elf-find-sec ob ".rela.rodata.ptrs")))
+      (if (or (null ps) (null rs)) (error "missing .rodata.ptrs/.rela.rodata.ptrs")
+        (progn
+          (write-file (cat d "/s7_pt_pay.o") (patch-byte ob (at ps 4) 99))
+          (s8a-fail "s7 A4: forged literal qword payload in .rodata.ptrs rejected" "payload mismatch"
+            (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" pm "--obj-file" (cat d "/s7_pt_pay.o")))
+          (write-file (cat d "/s7_pt_add.o") (patch-byte ob (fx+ (at rs 4) 16) 7))
+          (s8a-fail "s7 A4: forged r_addend in .rela.rodata.ptrs rejected" "mismatch"
+            (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" pm "--obj-file" (cat d "/s7_pt_add.o")))))))
+  ;; 2. Forged ELF64 `xa_dsig_*` branches, and pointer-table entries past the end of `.rodata`.
+  (test-suite7-forged-dsig alien irv d (list "x86-64-none" "aarch64-none"))
+  (test-suite7-forged-ro alien irv d (list "x86-64-none" "aarch64-none"))
+  ;; 3. Mach-O64 consistency: reject const-ptr-table & extern-object fail-closed; accept static-buf + --emit-leaf-sigs!
+  (let ((mp (cat d "/s7_m_pt.aln")) (me (cat d "/s7_m_eo.aln")) (ms (cat d "/s7_m_st.aln")) (mso (cat d "/s7_m_st.o")))
+    (write-file mp "(def g () -> i64 (return 0))\n(const-ptr-table ptbl ((leaf-addr g)))\n(def f () -> i64 (return (table-ref ptbl 0)))\n")
+    (s8a-fail "s7 Mach-O64: const-ptr-table rejected fail-closed" "not supported on Mach-O"
+      (list alien "--alien-s" "--target" "aarch64-apple-darwin" "-O1" "--file" mp "--out-obj" (cat d "/s7_m_pt.o")))
+    (write-file me "(extern-object g_u u64)\n(def f () -> i64 (return (load-u64 g_u 0)))\n")
+    (s8a-fail "s7 Mach-O64: extern-object rejected fail-closed" "not supported on Mach-O"
+      (list alien "--alien-s" "--target" "aarch64-apple-darwin" "-O1" "--allow-extern-object" "g_u:8:8" "--file" me "--out-obj" (cat d "/s7_m_eo.o")))
+    (write-file ms "(struct-layout S (a (array u32 4)))\n(static-buf g_s S :export)\n(def f ((p (ptr S))) -> i64 (return (+ (field-at S a p 0) (load-u32 g_s 0))))\n")
+    (s8a-ok "s7 Mach-O64: static-buf + (ptr S) + --emit-leaf-sigs compiles & passes --verify-ir"
+      (list alien "--alien-s" "--target" "aarch64-apple-darwin" "-O1" "--allow-static-mut" "--emit-leaf-sigs"
+            "--file" ms "--out-obj" mso "--verify-ir"))
+    (let ((mb (read-file mso)))
+      (s8a-check "s7 Mach-O64: emitted object contains _xa_leafsig_f_ and _xa_dsig_g_s_"
+        (and (s/contains mb "_xa_leafsig_f_") (s/contains mb "_xa_dsig_g_s_")))
+      ;; Both companions share the address of a leaf, so neither may start an atom of its own.
+      (s8a-check "s7 Mach-O64: xa_leafsig_* and xa_dsig_* carry N_ALT_ENTRY (0x0200)"
+        (and (fx= (macho-sym-desc mb "_xa_leafsig_f_") 512) (fx= (macho-sym-desc mb "_xa_dsig_g_s_") 512) (fx= (macho-sym-desc mb "_g_s") 0)))))
+  ;; 4. Standalone `--out-elf` with BOTH `.rodata` (`const-table`) AND `.rodata.ptrs`: `xpt_ptbl` must have `st_shndx == 3`!
+  (let ((es (cat d "/s7_elf2.aln")) (ee (cat d "/s7_elf2.elf")))
+    (write-file es "(const-table ct (array u64 2) (10 20))\n(def g () -> i64 (return (table-ref ct 0)))\n(const-ptr-table ptbl ((leaf-addr g) (const-addr ct)))\n(def main_e () -> i64 (return (+ (table-ref ptbl 0) (table-ref ct 1))))\n")
+    (s8a-ok "s7 --out-elf with both .rodata and .rodata.ptrs"
+      (list alien "--target" "x86-64-none" "-O1" "--entry" "main_e" "--base-addr" "0x100000" "--rodata-addr" "0x200000"
+            "--file" es "--out-elf" ee "--verify-ir"))
+    (s8a-readelf "s7 2-section --out-elf" "-sW" ee
+      (list (cons "s7 --out-elf xpt_ptbl symbol has st_shndx == 3 (.rodata.ptrs)" (lambda ((r str)) -> bool (s/contains r " 3 xpt_ptbl"))))))
+  t)
+
+;; Suite 7c: `:borrowed` static/ptr/eo/lr escape, double-mut, CLI `:bM`, `local-buf` `field-slice`, bounded-rec, and C headers.
+(def- test-suite7-borrow-hdr ((alien str) (d str)) -> bool (!io !fs !exec)
+  (let ((cc (s8a-tool "CLANG" "clang")) (cxx (s8a-tool "CLANGXX" "clang++")))
+    ;; 1. extern-object / link-range / :borrowed slice-sub / 5-arg field-slice / double-mut / return :borrowed / 2x-call!
+    (test-s6-cneg alien d "eo-escape"
+      "(extern-leaf ext ((s (slice u8))) -> i64)\n(extern-object g_u u64)\n(def f () -> i64 (return (call-leaf ext g_u)))\n"
+      (list "--allow-extern-leaf" "ext" "--allow-extern-object" "g_u:8:8") "extern-leaf")
+    (test-s6-cneg alien d "eo-trans-nostatic"
+      "(extern-leaf ext ((s (slice u8))) -> i64)\n(extern-object g_u u64)\n(def- h ((s (slice u8))) -> i64 (return (call-leaf ext s)))\n(def f () -> i64 (return (call-leaf h g_u)))\n"
+      (list "--allow-extern-leaf" "ext" "--allow-extern-object" "g_u:8:8") "non-:borrowed")
+    (test-s6-cneg alien d "lr-escape"
+      "(extern-leaf ext ((s (slice u8))) -> i64)\n(def f () -> i64 (link-range r __lo __hi) (return (call-leaf ext r)))\n"
+      (list "--allow-extern-leaf" "ext" "--allow-extern-object" "__lo:0:8:linker,__hi:0:8:linker") "extern-leaf")
+    (test-s6-cneg alien d "lr-needs-linker"
+      "(extern-object a u64)\n(extern-object b u64)\n(def f () -> i64 (link-range r a b) (return (len r)))\n"
+      (list "--allow-extern-object" "a:8:8,b:8:8") ":linker")
+    (test-s6-cneg alien d "bor-slicesub-esc"
+      "(extern-leaf ext ((s (slice u8))) -> i64)\n(def f ((s (slice u8) :borrowed)) -> i64 (slice-sub sub s 0 4) (return (call-leaf ext sub)))\n"
+      (list "--allow-extern-leaf" "ext") "extern-leaf")
+    (test-s6-cneg alien d "bor-fslice5-esc"
+      "(struct-layout S (a (array u8 8)))\n(extern-leaf ext ((s (slice u8))) -> i64)\n(def f ((p (ptr S) :borrowed)) -> i64 (field-slice sub S a p) (return (call-leaf ext sub)))\n"
+      (list "--allow-extern-leaf" "ext") "extern-leaf")
+    (test-s6-cneg alien d "fslice5-double-mut"
+      "(struct-layout S (a (array u8 8)))\n(def- h ((x (slice u8 mut)) (y (slice u8 mut))) -> i64 (return (+ (len x) (len y))))\n(def f ((p (ptr S mut))) -> i64 (field-slice s1 S a p) (field-slice s2 S a p) (return (call-leaf h s1 s2)))\n"
+      nil "same slice twice")
+    (test-s6-cneg alien d "ret-bor-ptr"
+      "(struct-layout S (a u64))\n(def f ((p (ptr S) :borrowed)) -> c-ptr (return p))\n"
+      nil "cannot return :borrowed")
+    (test-s6-cneg alien d "two-calls-no-cancel"
+      "(extern-leaf ext ((s (slice u8))) -> i64)\n(static-buf g 16)\n(def- h ((s (slice u8))) -> i64 (return (+ (call-leaf ext s) (call-leaf ext s))))\n(def f () -> i64 (return (call-leaf h g)))\n"
+      (list "--allow-static-mut" "--allow-extern-leaf" "ext") "non-:borrowed")
+    ;; 2. CLI `:bM` enforcement: explicit sig WITHOUT `:b1` rejects `:borrowed`; WITH `:b1` passes!
+    (let ((bsrc (cat d "/s7_cli_b.aln")))
+      (write-file bsrc "(extern-leaf bor_sum ((s (slice u8) :borrowed)) -> i64)\n(static-buf g 16)\n(def f () -> i64 (return (call-leaf bor_sum g)))\n")
+      (s8a-fail "s7 CLI :bM: explicit sig without :b1 rejects :borrowed extern-leaf" "borrowed mask mismatch"
+        (list alien "--target" "x86-64-none" "-O1" "--allow-static-mut" "--allow-extern-leaf" "bor_sum:2:gpr:0"
+              "--file" bsrc "--out-obj" (cat d "/s7_b_bad.o") "--verify-ir"))
+      (s8a-ok "s7 CLI :bM: explicit sig WITH :b1 passes --verify-ir"
+        (list alien "--target" "x86-64-none" "-O1" "--allow-static-mut" "--allow-extern-leaf" "bor_sum:2:gpr:0:b1"
+              "--file" bsrc "--out-obj" (cat d "/s7_b_ok.o") "--verify-ir")))
+    ;; 3. Bounded-recursion closed-entry ban, built-in struct name ban, duplicate link-sym ban, param named `link-addr`!
+    (test-s6-cneg alien d "brec-pt-leaf-addr"
+      "(def- rec ((n i64) (depth i64)) -> i64 (attrs (max-depth 4)) (if (>= depth 4) (return n) (return (call-leaf rec (+ n 1) (+ depth 1)))))\n(const-ptr-table pt ((leaf-addr rec)))\n(def f () -> i64 (return (+ (call-leaf rec 0 0) (table-ref pt 0))))\n"
+      (list "--allow-bounded-recursion") "bounded-recursion SCC")
+    (test-s6-cneg alien d "builtin-struct-nm" "(struct-layout u32 (x u64))\n(def f () -> i64 (return 0))\n" nil "built-in type name")
+    (test-s6-cneg alien d "dup-eo-lsym"
+      "(extern-object a \"same_sym\" u64)\n(extern-object b \"same_sym\" u64)\n(def f () -> i64 (return (+ (load-u64 a 0) (load-u64 b 0))))\n"
+      (list "--allow-extern-object" "same_sym:8:8") "duplicate extern-object link symbol")
+    (let ((psrc (cat d "/s7_pname.aln")))
+      (write-file psrc "(def f ((link-addr i64)) -> i64 (return (+ link-addr 1)))\n")
+      (s8a-ok "s7 param named link-addr does not trigger extern-object error"
+        (list alien "--target" "x86-64-none" "-O1" "--file" psrc "--out-obj" (cat d "/s7_pname.o") "--verify-ir")))
+    ;; 4. `local-buf` + `field-slice` + `slice-memcpy!` live execution + `--verify-ir`!
+    (let ((lsrc (cat d "/s7_lb_fs.aln")) (lo (cat d "/s7_lb_fs.o")))
+      (write-file lsrc
+        (bytes-concat (list
+          "(struct-layout Pkt (hdr u64) (pay (array u8 16)))\n"
+          "(def lb_fs_test ((src (slice u8))) -> i64\n"
+          "  (local-buf raw 32)\n"
+          "  (field-slice dst Pkt pay raw 0)\n"
+          "  (slice-memcpy! dst 0 src 0 8)\n"
+          "  (return (+ (at dst 0) (at dst 7))))\n")))
+      (s8a-ok "s7 local-buf + field-slice + slice-memcpy! x64 --verify-ir"
+        (list alien "--target" "x86-64-none" "-O2" "--file" lsrc "--out-obj" lo "--verify-ir")))
+    ;; 5. Header forward `struct Box;` (without `--emit-struct-defs`) & `(ptr c-ptr [mut])` -> `void **` / `void * const *`!
+    (let ((hsrc (cat d "/s7_hdr.aln")) (hfwd (cat d "/s7_fwd.h")) (hsd (cat d "/s7_sd.h")))
+      (write-file hsrc
+        (bytes-concat (list
+          "(struct-layout PtrBox (pp (ptr c-ptr mut)) (cpp (ptr c-ptr)))\n"
+          "(def read_pb ((p (ptr PtrBox))) -> i64 (return (field-get PtrBox pp p)))\n")))
+      (s8a-ok "s7 --emit-header without --emit-struct-defs"
+        (list alien "--target" "x86-64-none" "-O1" "--file" hsrc "--out-obj" (cat d "/s7_h1.o") "--emit-header" hfwd))
+      (s8a-ok "s7 --emit-header WITH --emit-struct-defs"
+        (list alien "--target" "x86-64-none" "-O1" "--file" hsrc "--out-obj" (cat d "/s7_h2.o") "--emit-header" hsd "--emit-struct-defs"))
+      (let ((ft (read-file hfwd)) (st (read-file hsd)))
+        (s8a-check "s7 forward decl `struct ptrbox;` emitted when --emit-struct-defs is off" (s/contains ft "struct ptrbox;"))
+        (s8a-check "s7 (ptr c-ptr mut)->void ** and (ptr c-ptr)->void * const *"
+          (and (s/contains st "void **pp;") (s/contains st "void * const *cpp;"))))
+      (if (stringp cc)
+        (let ((tc (cat d "/s7_htest.c")))
+          (write-file tc (cat "#include \"" hfwd "\"\nint main(void) { return 0; }\n"))
+          (s8a-ok "s7 clang -std=c11 -pedantic-errors compiles forward-decl header" (list cc "-std=c11" "-pedantic-errors" "-fsyntax-only" tc))
+          (write-file tc (cat "#include \"" hsd "\"\nint main(void) { return 0; }\n"))
+          (s8a-ok "s7 clang -std=c11 -pedantic-errors compiles void **/void * const * header" (list cc "-std=c11" "-pedantic-errors" "-fsyntax-only" tc)))
+        (s8a-skip "s7 C11 header checks" (list (cons "clang" cc))))
+      (if (stringp cxx)
+        (let ((tx (cat d "/s7_htest.cc")))
+          (write-file tx (cat "#include \"" hfwd "\"\nint main() { return 0; }\n"))
+          (s8a-ok "s7 clang++ -std=c++20 -pedantic-errors compiles forward-decl header" (list cxx "-std=c++20" "-pedantic-errors" "-fsyntax-only" tx)))
+        (s8a-skip "s7 C++20 header check" (list (cons "clang++" cxx))))))
+  t)
+
+;; Suite 7d: Lean 4 signed narrow `i8`/`i16` live kernel semantic-agreement tests + syntax rejections.
+(def- test-suite7-lean-signed ((d str)) -> bool (!io !fs !exec)
+  (let ((al "./build/alien-lean") (lean (s8a-tool "LEAN" "lean"))
+        (lsrc (cat d "/s7_ls.aln")) (lout (cat d "/s7_ls.lean")) (lchk (cat d "/s7_lchk.lean")))
+    (write-file lsrc
+      (bytes-concat (list
+        "(struct-layout SignedArr (b (array i8 4)) (h (array i16 4)))\n"
+        "(def load_i8 ((s (slice u8)) (i i64)) -> i64 (return (field-at SignedArr b s 0 (+ i 0))))\n"
+        "(def store_i16 ((s (slice u8 mut)) (i i64) (v i64)) -> i64 (field-at-put! SignedArr h s 0 i v) (return (field-at SignedArr h s 0 i)))\n")))
+    (s8a-ok "s7 Lean 4 extract signed i8/i16 array fields"
+      (list al "--alien-s" "--file" lsrc "--module" "S7Signed" "--out" lout))
+    (let ((lt (read-file lout)))
+      (s8a-check "s7 Lean output has signExtend 64 and signed range bounds"
+        (and (s/contains lt "signExtend 64") (s/contains lt "-32768") (s/contains lt "32768"))))
+    (if (stringp lean)
+      (progn
+        (write-file lchk
+          (bytes-concat (list
+            (read-file lout) "\n"
+            "namespace S7Signed\n"
+            "def mkS (f : Nat -> UInt8) : Slice := { base := 0, len := 16, data := f }\n"
+            "theorem t_i8_ff : load_i8 (mkS (fun _ => 255)) 0 = SRes.ok (BitVec.ofInt 64 (-1)) () := rfl\n"
+            "theorem t_i16_neg1 : (match store_i16 (mkS (fun _ => 0)) 1 (BitVec.ofInt 64 (-1)) with\n"
+            "  | SRes.ok v _ => some v | _ => none) = some (BitVec.ofInt 64 (-1)) := rfl\n"
+            "theorem t_i16_oob : (match store_i16 (mkS (fun _ => 0)) 1 (BitVec.ofNat 64 40000) with\n"
+            "  | SRes.trap _ => true | _ => false) = true := rfl\n"
+            "end S7Signed\n")))
+        (s8a-ok "s7 live Lean 4.36.0 kernel proves i8 0xff->-1, i16 -1 store->-1, i16 40000->trap"
+          (list lean lchk)))
+      (s8a-skip "s7 Lean kernel check of signed arrays" (list (cons "lean" lean))))
+    ;; Negative Lean rejections: whole-struct element in field-at, field-get on array, bad (ptr ...) syntax!
+    (write-file (cat d "/s7_ln1.aln") "(struct-layout Inner (x u64))\n(struct-layout Outer (xs (array Inner 2)))\n(def f ((s (slice u8))) -> i64 (return (field-at Outer xs s 0 0)))\n")
+    (s8a-fail "s7 Lean neg: whole-struct field-at rejected" "whole struct"
+      (list al "--alien-s" "--file" (cat d "/s7_ln1.aln") "--out" (cat d "/s7_ln1.lean")))
+    (write-file (cat d "/s7_ln2.aln") "(struct-layout S (a (array u32 4)))\n(def f ((s (slice u8))) -> i64 (return (field-get S a s 0)))\n")
+    (s8a-fail "s7 Lean neg: field-get on array field rejected" "array field"
+      (list al "--alien-s" "--file" (cat d "/s7_ln2.aln") "--out" (cat d "/s7_ln2.lean")))
+    (write-file (cat d "/s7_ln3.aln") "(struct-layout S (p (ptr u8 bogus)))\n(def f () -> i64 (return 0))\n")
+    (s8a-fail "s7 Lean neg: malformed (ptr u8 bogus) rejected" "invalid struct-layout field type"
+      (list al "--alien-s" "--file" (cat d "/s7_ln3.aln") "--out" (cat d "/s7_ln3.lean"))))
+  t)
+
+;;; ============================================================================
+;;; Suite 8: Verifier Soundness, AArch64 Pair/Movk/XZR, ELF64 Digest & +0 B Proof
+;;; ============================================================================
+
+;; Suite 8a: x86-64 forged-MIR soundness (64-bit overflow, slice slack merge, call/syscall clobbers,
+;; partial slot overlap, implicit mem ops 243/436, slice-params header consistency, setcc+movzx static taint).
+(def- test-suite8-x64-soundness ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((psrc (cat d "/s8_p.aln")) (pxm (cat d "/s8_px.mir"))
+         (ssrc (cat d "/s8_s.aln")) (sxm (cat d "/s8_sx.mir")))
+    (write-file psrc "(struct-layout B (a (array u64 8)) (tail u64))\n(def f ((p (ptr B mut)) (i i64)) -> i64 (return (field-at B a p i)))\n")
+    (write-file ssrc "(struct-layout B (a (array u64 8)) (tail u64))\n(def fs ((s (slice u8)) (off i64) (i i64)) -> i64 (return (field-at B a s off i)))\n")
+    (s8a-ok "s8 emit x64 ptr MIR" (list alien "--target" "x86-64-none" "-O1" "--file" psrc "--out-obj" (cat d "/s8_px.o") "--emit-mir" pxm "--verify-ir"))
+    (s8a-ok "s8 emit x64 slice MIR" (list alien "--target" "x86-64-none" "-O1" "--file" ssrc "--out-obj" (cat d "/s8_sx.o") "--emit-mir" sxm "--verify-ir"))
+    (let ((px (read-file pxm)) (sx (read-file sxm)))
+      ;; 1. Signed 64-bit overflow on index addition must widen both bounds (fail closed).
+      (write-file (cat d "/s8_ovf.mir") (str-replace-first px "(44 0 7 6)" "(4 0 9223372036854775807) (23 6 0) (44 0 7 6)"))
+      (s8a-fail "s8 x64 64-bit overflow widens index bounds" "A1/A3"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s8_ovf.mir")))
+      ;; 2. A merge keeps only what both branches prove: two in-bounds offsets verify, one unchecked offset does not.
+      (write-file (cat d "/s8_slk.mir")
+        (str-replace-first sx "(23 7 2)" "(10 2 0) (6 \"e\" 99) (23 7 2) (0 99)"))
+      (s8a-ok "s8 x64 merge of two proven slice offsets verifies"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s8_slk.mir")))
+      (write-file (cat d "/s8_slk.mir")
+        (str-replace-first sx "(23 7 2)" "(10 2 0) (6 \"ne\" 99) (11 7 4096) (0 99) (23 7 2)"))
+      (s8a-fail "s8 x64 merge with an unchecked slice offset rejected" "enclosing slice bounds"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s8_slk.mir")))
+      ;; 3. Syscall (53) clobbers rcx (reg 1) holding tracked pointer.
+      (write-file (cat d "/s8_sys.mir") (str-replace-first px "(44 0 7 6)" "(1 1 7) (53) (44 0 1 6)"))
+      (s8a-fail "s8 x64 syscall clobbers tracked pointer in rcx" "call-clob"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-syscall" "--air-file" (cat d "/s8_sys.mir")))
+      ;; 4. Partial overlapping frame-slot store poisons spilled tracked pointer.
+      (write-file (cat d "/s8_slotov.mir") (str-replace-first px "(44 0 7 6)" "(163 0 0) (3 4 -8 7) (144 4 -4 0) (2 7 4 -8) (44 0 7 6)"))
+      (s8a-fail "s8 x64 overlapping frame slot store poisons spilled ptr" "slot-ov"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s8_slotov.mir")))
+      ;; 5. Implicit memory ops rep-stosb (243) and fxrstor64-m (436) fail closed on tracked pointer.
+      (write-file (cat d "/s8_stosb.mir") (str-replace-first px "(44 0 7 6)" "(243) (44 0 7 6)"))
+      (s8a-fail "s8 x64 rep-stosb (243) through tracked pointer rejected" "implicit string"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s8_stosb.mir")))
+      (write-file (cat d "/s8_fxrst.mir") (str-replace-first px "(44 0 7 6)" "(436 7 0) (44 0 7 6)"))
+      (s8a-fail "s8 x64 fxrstor64-m (436) through tracked pointer rejected" "out-of-bounds"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s8_fxrst.mir")))
+      ;; 6. Slice-params header consistency: deleting or tampering slice-params fails closed!
+      (write-file (cat d "/s8_sp_del.mir") (str-replace-first sx "(slice-params (\"xfn:fs\" (0 1 0)))" ""))
+      (s8a-fail "s8 header consistency: deleting slice-params fails closed" "disagrees"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s8_sp_del.mir")))
+      (write-file (cat d "/s8_sp_bad.mir") (str-replace-first sx "(slice-params (\"xfn:fs\" (0 1 0)))" "(slice-params (\"xfn:fs\" (0 1 1)))"))
+      (s8a-fail "s8 header consistency: tampering slice-params mut fails closed" "disagrees"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s8_sp_bad.mir")))
+      ;; 7. A row that fits no struct of the function fails closed; one for an access the compiler removed does not.
+      (write-file (cat d "/s8_aa_bogus.mir") (str-replace-first px "(ptr 0 8 8 8 0)" "(ptr 0 8 8 8 0) (ptr 64 2 8 8 0)"))
+      (s8a-fail "s8 array-accesses row past the end of the struct fails closed" "fits no struct of this function"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s8_aa_bogus.mir")))))
+  ;; 8. Static setcc (140) + movzx (141) compiles & verifies cleanly, while bare setcc without movzx still fails closed!
+  (let* ((stsrc (cat d "/s8_setcc.aln")) (stm (cat d "/s8_setcc.mir")))
+    (write-file stsrc
+      (bytes-concat (list
+        "(static-buf st_arr 64)\n"
+        "(def st_cmp ((op i64) (a i64) (b i64)) -> i64\n"
+        "  (if (= op 1) (return (if (!= a b) 1 0)) (return (load-u64 st_arr 0))))\n")))
+    (s8a-ok "s8 x64 static leaf with setcc+movzx passes -Os --verify-ir"
+      (list alien "--target" "x86-64-none" "-Os" "--allow-static-mut" "--file" stsrc "--out-obj" (cat d "/s8_setcc.o") "--emit-mir" stm "--verify-ir"))
+    (let ((txt (read-file stm)))
+      (if (s/contains txt "(141 ")
+        (let* ((p (string-find txt "(141 " 0)) (e (string-find txt ")" p))
+               (no141 (cat (sub txt 0 p) (sub txt (fx+ e 1) (len txt)))))
+          (write-file (cat d "/s8_no141.mir") no141)
+          (s8a-fail "s8 x64 bare setcc without movzx still fails closed on static reg" "escapes"
+            (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-static-mut" "--air-file" (cat d "/s8_no141.mir"))))
+        nil)))
+  t)
+
+;; Return byte offset of `st_info` for the first `xa_dsig_*` symbol in ELF64 `.symtab`, or -1 if absent.
+(def- find-dsig-info-off ((ob str) (st-off i64) (st-sz i64) (str-off i64) (off i64)) -> i64
+  (if (fx>= off st-sz) -1
+    (let* ((no (fx+ (at ob (fx+ st-off off)) (fx* 256 (at ob (fx+ st-off (fx+ off 1))))))
+           (nm (if (fx<= (fx+ str-off (fx+ no 8)) (len ob)) (sub ob (fx+ str-off no) (fx+ str-off (fx+ no 8))) "")))
+      (if (equal nm "xa_dsig_") (fx+ st-off (fx+ off 4))
+        (find-dsig-info-off ob st-off st-sz str-off (fx+ off 24))))))
+
+;; Suite 8b: AArch64 pair ops (`ldp-off`/`stp-off` at `-Os`, OOB pair rejection), `movk` lane replacement,
+;; `svc` clobber, `XZR` (reg 31), and ELF64 `ptr-tables`/`xa_dsig_*` SHA-256 & `STB_GLOBAL` checks.
+(def- test-suite8-a64-elf ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+  ;; 1. AArch64 `-Os` adjacent u64 & u32 `field-at` loads/stores (triggers `ldp-off`/`stp-off`!) + forged OOB `ldp-off`!
+  (let* ((fsrc (cat d "/s8_ldp.aln")) (fm (cat d "/s8_ldp.mir")))
+    (write-file fsrc
+      (bytes-concat (list
+        "(struct-layout FenceBox (hdr u64) (vals (array u64 8)) (w32 (array u32 8)))\n"
+        "(def adj_u64_ptr ((p (ptr FenceBox))) -> i64 (let ((a i64 (field-at FenceBox vals p 0)) (b i64 (field-at FenceBox vals p 1))) (return (+ a b))))\n"
+        "(def adj_u64_sl ((s (slice u8)) (off i64)) -> i64 (let ((a i64 (field-at FenceBox vals s off 0)) (b i64 (field-at FenceBox vals s off 1))) (return (+ a b))))\n"
+        "(def adj_u32_ptr ((p (ptr FenceBox))) -> i64 (let ((a i64 (field-at FenceBox w32 p 0)) (b i64 (field-at FenceBox w32 p 1))) (return (+ a b))))\n"
+        "(def adj_u64_wr ((p (ptr FenceBox mut)) (a i64) (b i64)) -> i64 (field-at-put! FenceBox vals p 0 a) (field-at-put! FenceBox vals p 1 b) (return 0))\n")))
+    (s8a-ok "s8 a64 -Os adjacent field-at (ldp-off/stp-off) passes --verify-ir"
+      (list alien "--target" "aarch64-none" "-Os" "--file" fsrc "--out-obj" (cat d "/s8_ldp.o") "--emit-mir" fm "--verify-ir"))
+    (let ((ft (read-file fm)))
+      (s8a-check "s8 a64 -Os emitted ldp-off and stp-off" (and (s/contains ft "(ldp-off ") (s/contains ft "(stp-off ")))
+      ;; Forge 2nd half of ldp-off out of bounds (`imm7 = 13` -> offset 104..120 > sizeof(FenceBox)=104)!
+      (write-file (cat d "/s8_ldp_oob.mir") (str-replace-first ft "(ldp-off 1 0 0 1)" "(ldp-off 1 0 0 13)"))
+      (s8a-fail "s8 a64 forged OOB ldp-off rejected" "out-of-bounds"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/s8_ldp_oob.mir")))
+      ;; Forge `movk` creating OOB index & `svc` clobbering tracked pointer in `x0`!
+      (write-file (cat d "/s8_movk.mir") (str-replace-first ft "(ldp-off 1 0 0 1)" "(movz 2 0 0) (movk 2 1 1) (ldr-rx 0 0 2 0)"))
+      (s8a-fail "s8 a64 movk lane replacement OOB index rejected" "out-of-bounds"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/s8_movk.mir")))
+      (write-file (cat d "/s8_svc.mir") (str-replace-first ft "(ldp-off 1 0 0 1)" "(svc 0) (ldp-off 1 0 0 1)"))
+      (s8a-fail "s8 a64 svc result derived from a tracked pointer" "ext-call-ret"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-syscall" "--air-file" (cat d "/s8_svc.mir")))
+      ;; Forge `movz 31 0 0` (write to XZR must be discarded, not clobber SP!).
+      (write-file (cat d "/s8_xzr.mir") (str-replace-first ft "(ldp-off 1 0 0 1)" "(movz 31 0 0) (ldp-off 1 0 0 1)"))
+      (s8a-ok "s8 a64 movz to XZR (reg 31) discarded soundly"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/s8_xzr.mir")))))
+  ;; 1b. Read-only `(ptr S)` acquire load (`ldar-w`), masked index `(x & 1) * 192`, and dynamic `field-at` on selected ring slot!
+  (let* ((rsrc (cat d "/s8_ring.aln")) (rxm (cat d "/s8_ring_x64.mir")) (ram (cat d "/s8_ring_a64.mir")))
+    (write-file rsrc
+      (bytes-concat (list
+        "(struct-layout ro_box (mem (array u8 496) :align 8))\n"
+        "(struct-layout slot_item (pad (array u64 23)) (initialized i32) (vals (array u64 4)))\n"
+        "(def ro_acq ((p (ptr ro_box))) -> i64 (if (ptr-null? p) (return 0)) (field-slice m ro_box mem p) (return (atomic-load-u32 m 0 :acquire)))\n"
+        "(def masked_sl ((s (slice u8)) (x i64)) -> i64 (if (< (len s) 496) (return 0)) (let ((off i64 (* (bit-and x 1) 192))) (return (field-get slot_item initialized s off))))\n"
+        "(def masked_ring_at ((s (slice u8)) (seq i64) (i i64)) -> i64 (if (< (len s) 512) (return 0)) (let ((off i64 (* (bit-and seq 1) (sizeof slot_item)))) (return (field-at slot_item vals s off i))))\n")))
+    (s8a-ok "s8 x64 -O2 ro_acq + masked_sl + masked_ring_at --verify-ir"
+      (list alien "--target" "x86-64-none" "-O2" "--file" rsrc "--out-obj" (cat d "/s8_ring_x64.o") "--emit-mir" rxm "--verify-ir"))
+    (s8a-ok "s8 a64 -O2 ro_acq (ldar-w) + masked_sl + masked_ring_at --verify-ir"
+      (list alien "--target" "aarch64-none" "-O2" "--file" rsrc "--out-obj" (cat d "/s8_ring_a64.o") "--emit-mir" ram "--verify-ir"))
+    ;; Forging AArch64 bitmask from 1 (`imms=0`) to 3 (`imms=1`) in `masked_ring_at` makes max offset 3*224+224=896 > 512 -> rejected!
+    (let* ((rt (read-file ram)) (mp (string-find rt "\"masked_ring_at\"" 0))
+           (oob (cat (sub rt 0 mp) (str-replace-first (sub rt mp (len rt)) "(and-bm 2 2 0 0)" "(and-bm 2 2 0 1)"))))
+      (write-file (cat d "/s8_ring_oob.mir") oob)
+      (s8a-fail "s8 a64 forged widened and-bm bitmask OOB rejected" "slice bounds"
+        (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" (cat d "/s8_ring_oob.mir")))))
+  ;; 2. ELF64 `xa_dsig_*` SHA-256 hash parity, 9-element row requirement, `ptr-tables` contiguous offsets, strong `STB_GLOBAL`!
+  (let* ((esrc (cat d "/s8_eo.aln")) (eo (cat d "/s8_eo.o")) (em (cat d "/s8_eo.mir"))
+         (psrc (cat d "/s8_pt.aln")) (pm (cat d "/s8_pt.mir")))
+    (write-file esrc "(extern-object g_u u64 :count 2)\n(def f () -> i64 (return (load-u64 g_u 0)))\n")
+    (s8a-ok "s8 emit extern-object for digest/STB_GLOBAL checks"
+      (list alien "--target" "x86-64-none" "-O1" "--allow-extern-object" "g_u:16:8"
+            "--file" esrc "--out-obj" eo "--emit-mir" em "--verify-ir"))
+    (let ((et (read-file em)))
+      ;; Corrupt `cty` in `(extern-objects ...)` -> SHA-256 hash mismatch!
+      (write-file (cat d "/s8_eo_hash.mir") (str-replace-first et "\"3:u64\"" "\"3:i64\""))
+      (s8a-fail "s8 A5 forged extern-objects cty triggers SHA-256 xa_dsig_ hash mismatch" "hash mismatch"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-extern-object" "g_u:16:8"
+              "--air-file" (cat d "/s8_eo_hash.mir")))
+      ;; Truncate 9-element row to 7 elements -> malformed row rejected!
+      (write-file (cat d "/s8_eo_7.mir") (str-replace-first et " \"3:u64\" 2)" ")"))
+      (s8a-fail "s8 A5 truncated 7-element extern-objects row rejected" "malformed extern-objects row"
+        (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-extern-object" "g_u:16:8"
+              "--air-file" (cat d "/s8_eo_7.mir"))))
+    ;; Weak `STB_WEAK` `xa_dsig_*` symbol in `.symtab` rejected!
+    (let* ((ob (read-file eo)) (st (elf-find-sec ob ".symtab")) (sn (elf-find-sec ob ".strtab")))
+      (if (and (not (null st)) (not (null sn)))
+        (let ((pos (find-dsig-info-off ob (at st 4) (at st 5) (at sn 4) 0)))
+          (if (fx>= pos 0)
+            (progn
+              (write-file (cat d "/s8_eo_weak.o") (patch-byte ob pos 32))
+              (s8a-fail "s8 A5 weak STB_WEAK xa_dsig_* symbol rejected" "STB_GLOBAL"
+                (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-extern-object" "g_u:16:8"
+                      "--air-file" em "--obj-file" (cat d "/s8_eo_weak.o"))))
+            nil))
+        nil))
+    ;; Duplicate / non-contiguous ptr-tables offset rejected!
+    (write-file psrc "(def g () -> i64 (return 0))\n(const-ptr-table ptbl (42 (leaf-addr g)))\n(def f ((i i64)) -> i64 (return (table-ref ptbl i)))\n")
+    (s8a-ok "s8 emit ptr-table MIR for offset check" (list alien "--target" "x86-64-none" "-O1" "--file" psrc "--out-obj" (cat d "/s8_pt.o") "--emit-mir" pm "--verify-ir"))
+    (write-file (cat d "/s8_pt_dup.mir") (str-replace-first (read-file pm) "(8 leaf" "(0 leaf"))
+    (s8a-fail "s8 A4 non-contiguous duplicate ptr-tables offset rejected" "non-contiguous"
+      (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" (cat d "/s8_pt_dup.mir"))))
+  t)
+
+;; Suite 8c: Compiler negatives (link-addr/link-range, :borrowed local-helper escape, :atomic, let-mv),
+;; Lean 4 literal bounds + `(ptr mut)`/`(ptr c-fn)`, and a determinism and no-S3-8a-marker check on
+;; `examples/hello_pure.aln` (byte parity across revisions is a landing gate, not a test of one compiler).
+(def- test-suite8-comp-lean-zero ((alien str) (d str)) -> bool (!io !fs !exec)
+  (let ((al "./build/alien-lean"))
+    ;; 1. `link-addr` non-zero offset on zero-size `:linker` symbol & offset > size rejected!
+    (test-s6-cneg alien d "la-zero-off"
+      "(const-ptr-table pt ((link-addr __lo 8)))\n(def f () -> i64 (return (table-ref pt 0)))\n"
+      (list "--allow-extern-object" "__lo:0:8:linker") "offset out of range")
+    (test-s6-cneg alien d "la-oob-off"
+      "(extern-object g_u u64)\n(const-ptr-table pt ((link-addr g_u 16)))\n(def f () -> i64 (return (table-ref pt 0)))\n"
+      (list "--allow-extern-object" "g_u:8:8") "offset out of range")
+    (test-s6-cneg alien d "lr-nonzero-sz"
+      "(def f () -> i64 (link-range r a b) (return (len r)))\n"
+      (list "--allow-extern-object" "a:8:8:linker,b:8:8:linker") "size 0")
+    ;; 2. `:borrowed` local-helper escape via `(return p)` and `(ptr-addr p)` + `:atomic` exclusions + `let-mv`!
+    (test-s6-cneg alien d "bor-helper-ret"
+      "(struct-layout S (a u64))\n(def- h ((p (ptr S))) -> c-ptr (return p))\n(def f ((p (ptr S) :borrowed)) -> c-ptr (return (call-leaf h p)))\n"
+      nil "reaches non-:borrowed")
+    (test-s6-cneg alien d "bor-helper-paddr"
+      "(struct-layout S (a u64))\n(def- h ((p (ptr S))) -> i64 (return (ptr-addr p)))\n(def f ((p (ptr S) :borrowed)) -> i64 (return (call-leaf h p)))\n"
+      nil "reaches non-:borrowed")
+    (test-s6-cneg alien d "pt-atomic-saddr"
+      "(static-i64 g_at 0 :atomic)\n(const-ptr-table pt ((static-addr g_at)))\n(def f () -> i64 (return (table-ref pt 0)))\n"
+      (list "--allow-static-mut") ":atomic")
+    (test-s6-cneg alien d "letmv-static-ext"
+      "(extern-leaf ext2 ((s (slice u8))) -> (values i64 i64))\n(static-buf g 16)\n(def f () -> i64 (let-mv ((a i64) (b i64)) (call-leaf ext2 g) (return (+ a b))))\n"
+      (list "--allow-static-mut" "--allow-extern-leaf" "ext2:2:gpr:0") "extern-leaf")
+    ;; 3. Lean 4 literal bounds + `(ptr mut)` / `(ptr c-fn)` rejections!
+    (write-file (cat d "/s8_ln_oob.aln") "(struct-layout S (a (array u32 4)))\n(def f ((s (slice u8))) -> i64 (return (field-at S a s 0 4)))\n")
+    (s8a-fail "s8 Lean neg: field-at constant index 4 >= count 4 rejected" "out of bounds"
+      (list al "--alien-s" "--file" (cat d "/s8_ln_oob.aln") "--out" (cat d "/s8_ln_oob.lean")))
+    (write-file (cat d "/s8_ln_neg.aln") "(struct-layout S (a (array u32 4)))\n(def f ((s (slice u8 mut))) -> i64 (field-at-put! S a s 0 -1 0) (return 0))\n")
+    (s8a-fail "s8 Lean neg: field-at-put! constant index -1 rejected" "out of bounds"
+      (list al "--alien-s" "--file" (cat d "/s8_ln_neg.aln") "--out" (cat d "/s8_ln_neg.lean")))
+    (write-file (cat d "/s8_ln_pmut.aln") "(struct-layout S (p (ptr mut)))\n(def f () -> i64 (return 0))\n")
+    (s8a-fail "s8 Lean neg: (ptr mut) rejected" "invalid struct-layout field type"
+      (list al "--alien-s" "--file" (cat d "/s8_ln_pmut.aln") "--out" (cat d "/s8_ln_pmut.lean")))
+    (write-file (cat d "/s8_ln_pcfn.aln") "(struct-layout S (p (ptr c-fn)))\n(def f () -> i64 (return 0))\n")
+    (s8a-fail "s8 Lean neg: (ptr c-fn) rejected" "invalid struct-layout field type"
+      (list al "--alien-s" "--file" (cat d "/s8_ln_pcfn.aln") "--out" (cat d "/s8_ln_pcfn.lean")))
+    ;; 4. Deterministic, marker-free output on `examples/hello_pure.aln` and a freestanding module without S3-8a forms.
+    (let ((hb1 (cat d "/hello1")) (hb2 (cat d "/hello2"))
+          (fs1 (cat d "/fs_plain.o")) (fsm (cat d "/fs_plain.mir")))
+      (s8a-ok "s8 +0 B: compile examples/hello_pure.aln (run 1)" (list alien "--file" "examples/hello_pure.aln" "--bin" hb1))
+      (s8a-ok "s8 +0 B: compile examples/hello_pure.aln (run 2)" (list alien "--file" "examples/hello_pure.aln" "--bin" hb2))
+      (let ((r (s8a-ok "s8 +0 B: run compiled hello_pure --call demo" (list hb1 "--call" "demo")))
+            (b1 (read-file hb1)) (b2 (read-file hb2)))
+        (s8a-check "s8 +0 B: hello_pure deterministic exact bytes and output"
+          (and (equal b1 b2) (fx> (len b1) 0) (not (s/contains b1 "s3-8a-meta")) (s/contains r "pure-ok"))))
+      (write-file (cat d "/fs_plain.aln")
+        "(def plain_sum ((s (slice u8)) (n i64)) -> i64 (let ((i i64 0) (a i64 0)) (while (< i n) (set! a (+ a (at s i))) (set! i (+ i 1))) (return a)))\n")
+      (s8a-ok "s8 +0 B: compile non-S3-8a freestanding module with --verify-ir"
+        (list alien "--target" "x86-64-none" "-O2" "--file" (cat d "/fs_plain.aln") "--out-obj" fs1 "--emit-mir" fsm "--verify-ir"))
+      (let ((ob (read-file fs1)) (mt (read-file fsm)))
+        (s8a-check "s8 +0 B: non-S3-8a freestanding MIR & ELF have zero s3-8a overhead"
+          (and (not (s/contains mt "s3-8a-meta")) (not (s/contains mt "s3-8a-pp"))
+               (null (elf-find-sec ob ".rodata.ptrs")) (not (s/contains ob "xa_dsig_")))))))
+  t)
+
+;;; ============================================================================
+;;; Suite 9: Verifier Soundness Mutants with In-Bounds Controls, Calls, and Pointer-Table Targets
+;;; ============================================================================
+
+;; Forged MIR `#(tag target extra-args expected-error mir)`: wraparound, calls, booleans, and spills.
+(def- s9-mutants-a () -> (list (vec any))
+  (list
+    ;; A length minus 32 without a `len >= 32` check wraps for a negative length.
+    (vec "len-underflow" "x86-64-none" nil "enclosing slice bounds"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t  ((0 \"xfn:f\") (1 2 6) (12 2 32) (10 2 0) (5 \"l\" \"rt_prim_oob\") (23 7 2) (2 0 7 0) (21))  (s3-8a-pp (sp (0 1 1))))) (s3-8a-meta (slice-params (\"xfn:f\" (0 1 1)))))")
+    ;; Four subtractions of 2^62 wrap the index past a `len`-relative bound.
+    (vec "loop-wrap" "x86-64-none" nil "enclosing slice bounds"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ( (\"xfn:g\" 0 0 t ( (0 \"xfn:g\") (10 6 72) (5 \"l\" \"rt_prim_oob\") (28 2 2) (5 \"s\" \"rt_prim_oob\") (22 2 6) (5 \"ge\" \"rt_prim_oob\") (163 0 0) (22 0 6) (5 \"ge\" \"rt_prim_oob\") (10 9 0) (76 \"e\" 2 0) (4 8 4611686018427125760) (163 9 9) (0 3) (24 2 8) (11 9 1) (10 9 4) (6 \"l\" 3) (28 2 2) (5 \"s\" \"rt_prim_oob\") (40 0 7 2) (21) ) (s3-8a-pp (sp (0 1 0)))) ) (s3-8a-meta (slice-params (\"xfn:g\" (0 1 0)))))")
+    ;; A coupled induction variable wraps after the loop.
+    (vec "affine-wrap" "x86-64-none" nil "enclosing slice bounds"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t  ((0 \"xfn:f\") (10 6 64) (5 \"l\" \"rt_prim_oob\") (163 0 0) (163 1 1) (0 1) (11 0 1) (11 1 1) (22 0 2) (6 \"l\" 1)   (11 1 1) (28 8 8) (6 \"e\" 2) (0 2) (10 1 8) (5 \"ge\" \"rt_prim_oob\") (44 0 7 1) (21))  (s3-8a-pp (sp (0 1 0))))) (s3-8a-meta (slice-params (\"xfn:f\" (0 1 0)))))")
+    ;; A callee returns its pointer argument.
+    (vec "identity-callee" "x86-64-none" nil "xfn:f@5: A1/A3 out-of-bounds access on (ptr s) [10000..10008] vs size 32"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:launder\" 0 0 t ((0 \"xfn:launder\") (1 0 7) (21)) nil)  (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 7 7) (5 \"e\" \"rt_prim_oob\") (12 4 8) (9 \"xfn:launder\") (2 0 0 10000) (11 4 8) (21))   (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; The same through `add x0, x0, #1`.
+    (vec "offset-callee-a64" "aarch64-none" nil "f@6: A1/A3 out-of-bounds access on (ptr s) [4096..4104] vs size 32"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"launder\" 0 0 t ((lbl \"launder\") (add-i 0 0 1) (ret)) nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"launder\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))  (\"f\" 0 0 t ((lbl \"f\") (cbz 0 \"rt_prim_oob\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl \"launder\") (sub-i 0 0 1) (str-x 0 0 4096) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))   (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (4 (call \"launder\") 1))) (air-fn \"f\") (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; The pointer returns through a tail call.
+    (vec "tail-callee" "x86-64-none" nil "xfn:f@5: A1/A3 out-of-bounds access on (ptr s) [10000..10008] vs size 32"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:launder\" 0 0 t ((0 \"xfn:launder\") (1 0 7) (7 \"xfn:id\")) nil)  (\"xfn:id\" 0 0 t ((0 \"xfn:id\") (21)) nil)  (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 7 7) (5 \"e\" \"rt_prim_oob\") (12 4 8) (9 \"xfn:launder\") (2 0 0 10000) (11 4 8) (21))   (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; `setcc al` keeps the upper pointer bytes.
+    (vec "setcc-callee" "x86-64-none" nil "xfn:f@4: A1/A3 memory access through untracked/corrupted pointer derivation (pointer-arith)"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:launder\" 0 0 t ((0 \"xfn:launder\") (140 \"e\" 0) (21)) nil)  (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (1 0 7) (9 \"xfn:launder\") (2 0 0 10000) (11 4 8) (21))   (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; The pointer returns through a push and pop.
+    (vec "push-pop-callee" "x86-64-none" nil "xfn:f@5: A1/A3 out-of-bounds access on (ptr s) [10000..10008] vs size 32"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:launder\" 0 0 t ((0 \"xfn:launder\") (18 7) (19 0) (21)) nil)  (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 7 7) (5 \"e\" \"rt_prim_oob\") (12 4 8) (9 \"xfn:launder\") (2 0 0 10000) (11 4 8) (21))   (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; The pointer returns in a second register.
+    (vec "rdx-callee" "x86-64-none" nil "xfn:f@5: A1/A3 out-of-bounds access on (ptr s) [10000..10008] vs size 32"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:launder\" 0 0 t ((0 \"xfn:launder\") (1 2 7) (163 0 0) (21)) nil)  (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 7 7) (5 \"e\" \"rt_prim_oob\") (12 4 8) (9 \"xfn:launder\") (2 0 2 10000) (11 4 8) (21))   (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; A callee without a header dereferences the struct pointer.
+    (vec "raw-arg-deref" "x86-64-none" nil "xfn:f@4: in call to xfn:launder@1: A1/A3 out-of-bounds access on (ptr s) [10000..10008] vs size 32"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:launder\" 0 0 t ((0 \"xfn:launder\") (2 0 7 10000) (21)) nil)  (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (28 7 7) (5 \"e\" \"rt_prim_oob\") (12 4 8) (9 \"xfn:launder\") (11 4 8) (21))   (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; A callee stores the pointer.
+    (vec "callee-store" "x86-64-none" nil "xfn:f@2: in call to xfn:stash@1: A1/A3 tracked pointer stored into non-frame memory"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:stash\" 0 0 t ((0 \"xfn:stash\") (3 6 0 7) (163 0 0) (21)) nil)  (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (12 4 8) (9 \"xfn:stash\") (11 4 8) (21))   (s3-8a-pp (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))) (s3-8a-meta (ptr-params (\"xfn:f\" (0 \"s\" 32 \"9233a68d3297bd1b\" 1)))))")
+    ;; A raw frame address joins a `setcc` result.
+    (vec "lo8-join" "x86-64-none" (list "--allow-static-mut") "not provably inside"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t  ((0 \"xfn:f\") (1 2 4) (23 2 7) (10 6 0) (5 \"ne\" 1) (140 \"e\" 2) (7 2) (0 1) (0 2)   (141 2) (22 1 2) (5 \"a\" \"rt_prim_oob\") (27 2 2) (15 8 \"xsd_tiny\") (23 8 1) (2 0 8 0) (27 8 8) (21)) nil)) (sdata-table (\"xsd_tiny\" \".bss\" 9 1 (buf rw zero (off 0) (sym \"tiny\")))))")
+    ;; `setcc` then an addition is no longer a boolean.
+    (vec "lo8-add" "x86-64-none" (list "--allow-static-mut") "static"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ( (\"xfn:f\" 0 0 t ( (0 \"xfn:f\") (1 1 4) (28 7 7) (140 \"e\" 1) (11 1 200) (141 1) (15 2 \"xsd_g\") (40 0 2 1) (163 2 2) (21) ) nil) ) (sdata-table  (\"xsd_g\" \".bss\" 16 16 (buf rw zero (off 0) (sym \"g\")))))")
+    ;; `xchg` reloads a spilled pointer.
+    (vec "xchg-reload" "x86-64-none" nil "untracked/corrupted"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ( (\"xfn:g\" 0 0 t ( (0 \"xfn:g\") (18 5) (1 5 4) (20 0) (12 4 104) (28 7 7) (5 \"e\" \"rt_prim_oob\") (3 5 -32 7) (163 0 0) (73 5 -32 0) (44 0 0 6) (1 4 5) (19 5) (21) ) (s3-8a-pp (0 \"b\" 520 \"85fe51db888f7b78\" 1))) ) (s3-8a-meta (ptr-params (\"xfn:g\" (0 \"b\" 520 \"85fe51db888f7b78\" 1)))))")))
+
+;; Forged MIR, continued: FP and indexed spills, AArch64 decoding, `:borrowed` externs, and `link-range`.
+(def- s9-mutants-b () -> (list (vec any))
+  (list
+    ;; `movsd` reloads a spilled pointer.
+    (vec "movsd-reload" "x86-64-none" (list "--allow-fp-simd") "FP/SIMD"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ( (\"xfn:g\" 0 0 t ( (0 \"xfn:g\") (18 5) (1 5 4) (20 0) (12 4 104) (28 7 7) (5 \"e\" \"rt_prim_oob\") (3 5 -32 7) (163 0 0) (95 1 5 -32) (80 0 1) (44 0 0 6) (1 4 5) (19 5) (21) ) (s3-8a-pp (0 \"b\" 520 \"85fe51db888f7b78\" 1))) ) (s3-8a-meta (ptr-params (\"xfn:g\" (0 \"b\" 520 \"85fe51db888f7b78\" 1)))))")
+    ;; `ldur d7` reloads a spilled pointer.
+    (vec "ldur-d-reload-a64" "aarch64-none" (list "--allow-fp-simd") "FP/SIMD"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ( (\"g\" 0 144 t ( (lbl \"g\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 128) (stur-x 31 29 -8) (cbz 0 \"rt_prim_oob\") (stur-x 0 29 -32) (ldur-d 7 29 -32) (fmov-xd 3 7) (ldr-rx 0 3 1 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret) ) (s3-8a-pp (0 \"b\" 520 \"85fe51db888f7b78\" 1)) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"g\") (tier2-v1 (sig (params i64 i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2)) 0 0 (entry-copy 0 0) (calls)))) ) (s3-8a-meta (ptr-params (\"g\" (0 \"b\" 520 \"85fe51db888f7b78\" 1)))))")
+    ;; An indexed store spills a pointer.
+    (vec "indexed-spill" "x86-64-none" nil "A1/A3"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:g\" 0 0 t  ((0 \"xfn:g\") (18 5) (1 5 4) (20 0) (12 4 104) (28 7 7) (5 \"e\" \"rt_prim_oob\") (4 0 0) (45 5 0 7 -32) (2 0 5 -32) (44 0 0 6) (1 4 5) (19 5) (21))  (s3-8a-pp (0 \"b\" 520 \"85fe51db888f7b78\" 1)))) (s3-8a-meta (ptr-params (\"xfn:g\" (0 \"b\" 520 \"85fe51db888f7b78\" 1)))))")
+    ;; `str x0, [sp, x2, lsl #3]` spills a pointer.
+    (vec "indexed-spill-a64" "aarch64-none" nil "A1/A3"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"g\" 0 144 t  ((lbl \"g\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 128) (cbz 0 \"rt_prim_oob\") (movz 2 0 0) (str-rx 0 31 2 1) (ldr-x 3 31 0) (ldr-rx 0 3 1 1) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))  (s3-8a-pp (0 \"b\" 520 \"85fe51db888f7b78\" 1)) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"g\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (ptr-params (\"g\" (0 \"b\" 520 \"85fe51db888f7b78\" 1)))))")
+    ;; `ldr q0, [x0, x2, lsl #4]` advances 16 bytes per index.
+    (vec "q-scale-a64" "aarch64-none" (list "--allow-fp-simd") "enclosing slice bounds"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t  ((lbl \"f\") (cmp-i 1 48) (bcond \"lt\" \"rt_prim_oob\") (cmp-i 2 4) (bcond \"cs\" \"rt_prim_oob\") (ldr-rq 0 0 2 1) (movz 0 0 0) (ret))  (s3-8a-pp (sp (0 1 0))) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") (tier2-v1 (sig (params i64 i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (slice-params (\"f\" (0 1 0)))))")
+    ;; The `ccmp` fallback flags alone satisfy `mi`.
+    (vec "ccmp-mi-a64" "aarch64-none" nil "enclosing slice bounds"
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t  ((lbl \"f\") (cmp-i 1 8) (bcond \"lt\" \"rt_prim_oob\") (cmp-i 3 0) (ccmp-i 2 4 8 \"eq\") (bcond \"mi\" 5) (movz 0 0 0) (ret) (lbl 5) (ldr-rx 0 0 3 1) (ret))  (s3-8a-pp (sp (0 1 0))) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") (tier2-v1 (sig (params i64 i64 i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2) (3 i64 gpr 3)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (slice-params (\"f\" (0 1 0)))))")
+    ;; An extern object reaches an external leaf.
+    (vec "eo-extern-tail" "x86-64-none" (list "--allow-extern-leaf" "ext:2:gpr:0" "--allow-extern-object" "g_u:16:8") "without CLI :b1"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ( (\"xfn:f\" 0 0 t ( (0 \"xfn:f\") (15 7 \"xeo_g_u\") (4 6 16) (7 \"ext\") ) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls)))) ) (s3-8a-meta  (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2)) ))")
+    ;; A local wrapper forwards the extern object.
+    (vec "eo-extern-forward" "x86-64-none" (list "--allow-extern-leaf" "ext:2:gpr:0" "--allow-extern-object" "g_u:16:8") "xfn:f@3: in call to xfn:wrap@1: A5 extern-object/link-range pointer passed to external leaf 'ext' without CLI :b1 authorization"
+      "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil ((\"xfn:wrap\" 0 0 t ((0 \"xfn:wrap\") (7 \"ext\")) nil (ev 1 (air-fn \"wrap\") (tier2-v1 (sig (params i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1)) 0 0 (entry-copy 0 0) (calls))))  (\"xfn:f\" 0 0 t ((0 \"xfn:f\") (15 7 \"xeo_g_u\") (4 6 16) (7 \"xfn:wrap\")) nil (ev 1 (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (extern-objects (\"xeo_g_u\" \"g_u\" 16 8 0 0 \"xa_dsig_g_u_7ceae878a6577d65\" \"3:u64\" 2))))")
+    ;; No unsigned `hi >= lo` check.
+    (vec "lr-no-order" "x86-64-none" (list "--allow-extern-object" "__bss_start:0:8:mut:linker,__bss_end:0:8:mut:linker") "verified link-range"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t  ((0 \"xfn:f\") (15 7 \"xeo___bss_start\") (15 6 \"xeo___bss_end\") (24 6 7) (10 6 8) (5 \"l\" \"rt_prim_oob\") (2 0 7 0) (21)) nil)) (s3-8a-meta (extern-objects (\"xeo___bss_start\" \"__bss_start\" 0 8 1 1 \"\" \"\" 0) (\"xeo___bss_end\" \"__bss_end\" 0 8 1 1 \"\" \"\" 0))))")
+    ;; No signed `hi - lo >= 0` check.
+    (vec "lr-no-length" "x86-64-none" (list "--allow-extern-object" "__bss_start:0:8:mut:linker,__bss_end:0:8:mut:linker") "verified link-range"
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t  ((0 \"xfn:f\") (15 7 \"xeo___bss_start\") (15 6 \"xeo___bss_end\") (22 6 7) (5 \"b\" \"rt_prim_oob\") (24 6 7) (2 0 7 0) (21)) nil)) (s3-8a-meta (extern-objects (\"xeo___bss_start\" \"__bss_start\" 0 8 1 1 \"\" \"\" 0) (\"xeo___bss_end\" \"__bss_end\" 0 8 1 1 \"\" \"\" 0))))")))
+
+;; The same shapes with the missing check present: these must verify.
+(def- s9-controls () -> (list (vec any))
+  (list
+    (vec "affine-wrap with a sign check" "x86-64-none" nil ""
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t  ((0 \"xfn:f\") (10 6 64) (5 \"l\" \"rt_prim_oob\") (163 0 0) (163 1 1) (0 1) (11 0 1) (11 1 1) (22 0 2) (6 \"l\" 1)   (11 1 1) (28 8 8) (6 \"e\" 2) (0 2) (10 1 8) (5 \"ge\" \"rt_prim_oob\") (28 1 1) (5 \"s\" \"rt_prim_oob\") (44 0 7 1) (21))  (s3-8a-pp (sp (0 1 0))))) (s3-8a-meta (slice-params (\"xfn:f\" (0 1 0)))))")
+    (vec "q-scale-a64 with len >= 64" "aarch64-none" (list "--allow-fp-simd") ""
+      "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil ((\"f\" 0 0 t  ((lbl \"f\") (cmp-i 1 64) (bcond \"lt\" \"rt_prim_oob\") (cmp-i 2 4) (bcond \"cs\" \"rt_prim_oob\") (ldr-rq 0 0 2 1) (movz 0 0 0) (ret))  (s3-8a-pp (sp (0 1 0))) (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") (tier2-v1 (sig (params i64 i64 i64) (rets i64) legacy) (layout (0 i64 gpr 0) (1 i64 gpr 1) (2 i64 gpr 2)) 0 0 (entry-copy 0 0) (calls))))) (s3-8a-meta (slice-params (\"f\" (0 1 0)))))")
+    (vec "link-range with both checks" "x86-64-none" (list "--allow-extern-object" "__bss_start:0:8:mut:linker,__bss_end:0:8:mut:linker") ""
+      "(xa-air-mir-dump \"x64-alien-s\" nil nil ((\"xfn:f\" 0 0 t  ((0 \"xfn:f\") (15 7 \"xeo___bss_start\") (15 6 \"xeo___bss_end\") (22 6 7) (5 \"b\" \"rt_prim_oob\") (24 6 7) (10 6 8) (5 \"l\" \"rt_prim_oob\") (2 0 7 0) (21)) nil)) (s3-8a-meta (extern-objects (\"xeo___bss_start\" \"__bss_start\" 0 8 1 1 \"\" \"\" 0) (\"xeo___bss_end\" \"__bss_end\" 0 8 1 1 \"\" \"\" 0))))")))
+
+(def- s9-run ((irv str) (d str) (ms (list (vec any))) (bad bool)) -> bool (!io !fs !exec)
+  (if (null ms) t
+    (let* ((m (car ms)) (f (cat d "/s9.mir"))
+           (argv (append (list irv "--strict-unpriv" "--target" (at m 1)) (append (at m 2) (list "--air-file" f)))))
+      (write-file f (at m 4))
+      (if bad (s8a-fail (cat "s9 forged MIR rejected: " (at m 0)) (at m 3) argv)
+        (s8a-ok (cat "s9 control verifies: " (at m 0)) argv))
+      (s9-run irv d (cdr ms) bad))))
+
+;; Valid leaves the verifier must accept at every optimization level: a pointer kept in a caller-saved register across
+;; `call-leaf`, `field-slice` of a struct pointer (read, written, unused, passed on), an acquire load beside `field-at`,
+;; a loop from index 1, `ctz` as an index, and stores through two bases.
+(def- s9-valid-src () -> str
+  (bytes-concat (list
+    "(struct-layout S (hdr u64) (a (array u64 8)) (buf (array u8 16)) (st u32) (pad u32))\n"
+    "(def- launder ((x i64)) -> i64 (return x))\n"
+    "(def ipra ((p (ptr S mut)) (idx i64)) -> i64 (return (+ (call-leaf launder idx) (field-at S a p idx))))\n"
+    "(def fs_ptr ((p (ptr S)) (i i64)) -> i64 (field-slice b S buf p) (return (at b i)))\n"
+    "(def fs_ptr_put ((p (ptr S mut)) (i i64) (v i64)) -> i64 (field-slice b S buf p) (put! b i v) (return 0))\n"
+    "(def fs_unused ((p (ptr S))) -> i64 (field-slice b S buf p) (return (len b)))\n"
+    "(def fs_mix ((s (slice u8)) (i i64)) -> i64\n"
+    "  (field-slice b S buf s 0) (return (+ (at b i) (field-at S a s 0 i))))\n"
+    "(def max_from_one ((p (ptr S))) -> i64\n"
+    "  (let ((m i64 (field-at S a p 0)) (i i64 1))\n"
+    "    (while (< i 8) (let ((v i64 (field-at S a p i))) (if (> v m) (set! m v))) (set! i (+ i 1)))\n"
+    "    (return m)))\n"
+    "(def max_from_one_sl ((s (slice u8)) (off i64)) -> i64\n"
+    "  (let ((m i64 (field-at S a s off 0)) (i i64 1))\n"
+    "    (while (< i 8) (let ((v i64 (field-at S a s off i))) (if (> v m) (set! m v))) (set! i (+ i 1)))\n"
+    "    (return m)))\n"
+    "(def acq ((s (slice u8)) (i i64)) -> i64\n"
+    "  (return (+ (atomic-load-u32 s (offsetof S st) :acquire) (field-at S a s 0 i))))\n"
+    "(def ctz_sel ((p (ptr S)) (m i64)) -> i64\n"
+    "  (let ((v i64 (ctz m))) (if (>= v 8) (return -1)) (return (field-at S a p v))))\n"
+    "(def two_bases ((p (ptr S mut)) (q (ptr S mut)) (i i64) (v i64)) -> i64\n"
+    "  (field-at-put! S a p i v) (field-at-put! S a q i 7) (return (+ (field-at S a q i) (field-at S a p 1))))\n"
+    "(def- sum8 ((b (slice u8)) (n i64)) -> i64\n"
+    "  (let ((i i64 0) (acc i64 0)) (while (< i n) (set! acc (+ acc (at b i))) (set! i (+ i 1))) (return acc)))\n"
+    "(def sub_pass ((p (ptr S)) (n i64)) -> i64 (field-slice b S buf p) (return (call-leaf sum8 b n)))\n"
+    "(def sub_pass2 ((s (slice u8)) (off i64)) -> i64\n"
+    "  (field-slice b S buf s off) (return (+ (field-at S a s off 0) (call-leaf sum8 b 16))))\n"
+    "(def sub_pass3 ((s (slice u8)) (off i64) (n i64)) -> i64\n"
+    "  (slice-sub b s off n) (return (+ (field-at S a s 0 0) (call-leaf sum8 b n))))\n"
+    "(def- get1 ((s (slice u8)) (i i64)) -> i64 (return (field-at S a s 0 i)))\n"
+    "(def pass_hdr ((s (slice u8)) (off i64) (n i64) (i i64)) -> i64 (slice-sub b s off n) (return (+ (call-leaf get1 b i) (call-leaf get1 s i))))\n")))
+
+(def- s9-valid ((alien str) (d str) (cfgs (list (vec any)))) -> bool (!io !fs !exec)
+  (if (null cfgs) t
+    (let ((c (car cfgs)))
+      (s8a-ok (cat "s9 valid leaves " (at c 0) " " (at c 1) " --verify-ir")
+        (list alien "--target" (at c 0) (at c 1) "--file" (cat d "/s9_ok.aln") "--out-obj" (cat d "/s9_ok.o") "--verify-ir"))
+      (s9-valid alien d (cdr cfgs)))))
+
+;; Each callback type in `tys` must be rejected by both the compiler and the Lean 4 extractor.
+(def- s9-cfn-negs ((alien str) (d str) (tys (list str))) -> bool (!io !fs !exec)
+  (if (null tys) t
+    (let ((src (cat d "/s9_cfn.aln")) (ty (car tys)))
+      (write-file src (cat "(struct-layout S (cb (array " ty " 2)))\n(def f () -> i64 (return (sizeof S)))\n"))
+      (s8a-fail (cat "s9 compiler rejects callback type " ty) "" (list alien "--target" "x86-64-none" "--file" src "--out-obj" (cat d "/s9_cfn.o")))
+      (s8a-fail (cat "s9 Lean extractor rejects callback type " ty) "" (list "./build/alien-lean" "--alien-s" "--file" src "--out" (cat d "/s9_cfn.lean")))
+      (s9-cfn-negs alien d (cdr tys)))))
+
+;; Pointer-table targets and `.rela.text` entries forged consistently in the metadata and the object.
+(def- test-suite9-obj-targets ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (let* ((src (cat d "/s9_pt.aln")) (o (cat d "/s9_pt.o")) (m (cat d "/s9_pt.mir")) (fm (cat d "/s9_f.mir")) (fo (cat d "/s9_f.o"))
+         (chk (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-static-mut" "--air-file" fm "--obj-file" fo)))
+    (write-file src "(static-buf sb 16)\n(def g () -> i64 (return 0))\n(const-ptr-table pt ((leaf-addr g) (static-addr sb 8)))\n(def f ((i i64)) -> i64 (return (table-ref pt i)))\n")
+    (s8a-ok "s9 emit pointer table object" (list alien "--target" "x86-64-none" "-O1" "--allow-static-mut" "--file" src "--out-obj" o "--emit-mir" m "--verify-ir"))
+    (let* ((ob (read-file o)) (mt (read-file m)) (rs (elf-find-sec ob ".rela.rodata.ptrs")))
+      (if (null rs) (error "missing .rela.rodata.ptrs")
+        (let ((a0 (fx+ (at rs 4) 16)) (a1 (fx+ (at rs 4) 40)))
+          (write-file fm mt) (write-file fo ob)
+          (s8a-ok "s9 unmodified pointer table verifies" chk)
+          (write-file fm (str-replace-first mt "(8 static \"xsd_sb\" 8)" "(8 static \"xsd_sb\" 24)"))
+          (write-file fo (patch-byte ob a1 (fx+ (byte ob a1) 16)))
+          (s8a-fail "s9 pointer table static target past its end rejected" "out of bounds" chk)
+          (write-file fm (str-replace-first mt "(0 leaf \".text:0\"" "(0 leaf \".text:1\""))
+          (write-file fo (patch-byte ob a0 (fx+ (byte ob a0) 1)))
+          (s8a-fail "s9 pointer table leaf target inside a function rejected" "not the entry of a verified leaf" chk)
+          (write-file fm (str-replace-first mt "(0 leaf " "(0 isr ")) (write-file fo ob)
+          (s8a-fail "s9 pointer table leaf presented as an ISR rejected" "not the entry of a verified isr" chk))))
+    ;; A call relocation retyped to an absolute data relocation is not skipped.
+    (write-file src "(extern-leaf ext ((x i64)) -> i64)\n(def f ((x i64)) -> i64 (return (+ 1 (call-leaf ext x))))\n")
+    (s8a-ok "s9 emit extern call object"
+      (list alien "--target" "x86-64-none" "-O1" "--allow-extern-leaf" "ext:1:gpr:0" "--file" src "--out-obj" o "--emit-mir" m "--verify-ir"))
+    (let* ((ob (read-file o)) (rs (elf-find-sec ob ".rela.text"))
+           (ck2 (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-extern-leaf" "ext:1:gpr:0" "--air-file" m "--obj-file" fo)))
+      (if (null rs) (error "missing .rela.text")
+        (progn
+          (write-file fo ob) (s8a-ok "s9 unmodified extern call object verifies" ck2)
+          (write-file fo (patch-byte ob (fx+ (at rs 4) 8) 1))
+          (s8a-fail "s9 unmatched .rela.text relocation rejected" "unrecognized or unauthorized" ck2))))
+    ;; A bare allowlist entry grants no `:borrowed` argument, whatever the source declares.
+    (write-file src "(extern-leaf ext ((s (slice u8) :borrowed)) -> i64)\n(def f ((s (slice u8))) -> i64 (return (call-leaf ext s)))\n")
+    (s8a-fail "s9 bare --allow-extern-leaf grants no :borrowed argument" "borrowed mask mismatch"
+      (list alien "--target" "x86-64-none" "-O1" "--allow-extern-leaf" "ext" "--file" src "--out-obj" o "--verify-ir"))
+    ;; The compiler and the Lean 4 extractor reject `void` and nested `c-fn` callback parameters alike.
+    (s9-cfn-negs alien d (list "(c-fn (void) -> u64)" "(c-fn (c-fn) -> u64)" "(c-fn (u64) -> c-fn)"))
+    (write-file src "(struct-layout S (cb (array (c-fn (u64) -> void) 2)))\n(def f () -> i64 (return (sizeof S)))\n")
+    (s8a-ok "s9 compiler accepts a void callback result" (list alien "--target" "x86-64-none" "--file" src "--out-obj" o))
+    (s8a-ok "s9 Lean extractor accepts a void callback result" (list "./build/alien-lean" "--alien-s" "--file" src "--out" (cat d "/s9.lean")))
+    t))
+
+(def- test-suite9 ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (s9-run irv d (s9-mutants-a) t)
+  (s9-run irv d (s9-mutants-b) t)
+  (s9-run irv d (s9-controls) nil)
+  (write-file (cat d "/s9_ok.aln") (s9-valid-src))
+  (s9-valid alien d
+    (list (vec "x86-64-none" "-O1") (vec "x86-64-none" "-O2") (vec "x86-64-none" "-Os")
+          (vec "aarch64-none" "-O1") (vec "aarch64-none" "-O2") (vec "aarch64-none" "-Os")))
+  (test-suite9-obj-targets alien irv d))
+
+;;; ============================================================================
+;;; 10. Statics around extern-leaf Calls, :borrowed Struct Pointers, and Linker Symbols of This Module
+;;; ============================================================================
+
+(def- s10-cfgs () -> (list (vec any))
+  (list (vec "x86-64-none" "-O1") (vec "x86-64-none" "-O2") (vec "x86-64-none" "-Os") (vec "aarch64-none" "-O1") (vec "aarch64-none" "-O2") (vec "aarch64-none" "-Os")))
+;; Leaves of another module. `ps*` take a `:borrowed` struct pointer alone, before a number, in the last x86-64 argument register,
+;; as an x86-64 stack argument, and as a stack argument on both ISAs.
+(def- s10-ext-sigs () -> (list (pair str str))
+  (list (cons "box_sum" "((p (ptr Box)))") (cons "twice" "((x i64))") (cons "sl_sum" "((s (slice u8) :borrowed))") (cons "ps1" "((p (ptr Box) :borrowed))")
+        (cons "ps2" "((p (ptr Box) :borrowed) (n i64))") (cons "ps6" "((a i64) (b i64) (c i64) (e i64) (g i64) (p (ptr Box) :borrowed))")
+        (cons "ps7" "((a i64) (b i64) (c i64) (e i64) (g i64) (h i64) (p (ptr Box) :borrowed))")
+        (cons "ps9" "((a i64) (b i64) (c i64) (e i64) (g i64) (h i64) (j i64) (k i64) (p (ptr Box) :borrowed) (n i64))")))
+(def- s10-ext-body ((nm str)) -> str
+  (cond ((equal nm "twice") "(* x 2)") ((equal nm "sl_sum") "(+ (at s 0) (at s 15))") ((or (equal nm "ps2") (equal nm "ps9")) "(+ n (field-get Box b p))")
+        ((or (equal nm "ps6") (equal nm "ps7")) "(+ a (field-get Box b p))") (t "(+ (field-get Box a p) (field-get Box b p))")))
+(def- s10-allow () -> (list str) (list "--allow-extern-leaf" "box_sum,twice,sl_sum:b1,ps1:b1,ps2:b1,ps6:b32,ps7:b64,ps9:b256"))
+(def- s10-render ((xs (list (pair str str))) (ext bool) (acc str)) -> str
+  (if (null xs) acc
+    (let ((nm (car (car xs)))) (s10-render (cdr xs) ext (cat acc (if ext "(extern-leaf " "(def ") nm " " (cdr (car xs)) " -> i64" (if ext "" (cat " (return " (s10-ext-body nm) ")")) ")\n")))))
+;; A static used after a call, before it, on both sides, before a tail call, in a caller of a helper that calls out, as a
+;; `:borrowed` slice, and nine of them at once, more than the callee-saved registers hold.
+(def- s10-src () -> str
+  (bytes-concat (list
+    "(struct-layout Box (a u64) (b u64))\n(static-buf loc_st 16 :mut)\n"
+    "(static-buf w1 16 :mut)\n(static-buf w2 16 :mut)\n(static-buf w3 16 :mut)\n(static-buf w4 16 :mut)\n(static-buf w5 16 :mut)\n(static-buf w6 16 :mut)\n(static-buf w7 16 :mut)\n(static-buf w8 16 :mut)\n"
+    (s10-render (s10-ext-sigs) t "")
+    "(def st_after ((p (ptr Box))) -> i64 (let ((r i64 (call-leaf box_sum p))) (put! loc_st 0 7) (return (+ r (at loc_st 0)))))\n"
+    "(def st_before ((p (ptr Box))) -> i64 (let ((v i64 (at loc_st 0))) (return (+ v (call-leaf box_sum p)))))\n"
+    "(def st_both ((p (ptr Box)) (i i64)) -> i64 (put! loc_st (bit-and i 15) 5) (let ((r i64 (call-leaf box_sum p))) (put! loc_st 1 9) (return (+ r (+ (at loc_st (bit-and i 15)) (at loc_st 1))))))\n"
+    "(def st_tail ((x i64)) -> i64 (put! loc_st 2 x) (return (call-leaf twice (at loc_st 2))))\n"
+    "(def- hlp ((x i64)) -> i64 (return (+ 1 (call-leaf twice x))))\n"
+    "(def st_helper ((x i64)) -> i64 (put! loc_st 3 x) (let ((r i64 (call-leaf hlp (at loc_st 3)))) (return (+ r (at loc_st 3)))))\n"
+    "(def st_borrow ((p (ptr Box))) -> i64 (put! loc_st 0 3) (put! loc_st 15 4) (let ((r i64 (call-leaf sl_sum loc_st))) (put! loc_st 0 1) (return (+ (* 10 r) (+ (at loc_st 0) (call-leaf box_sum p))))))\n"
+    "(def st_many ((n i64)) -> i64 (let ((i i64 0) (r i64 0)) (while (< i n)\n"
+    "  (put! loc_st i i) (put! w1 i 1) (put! w2 i 2) (put! w3 i 3) (put! w4 i 4) (put! w5 i 5) (put! w6 i 6) (put! w7 i 7) (put! w8 i 8)\n"
+    "  (set! r (+ r (call-leaf twice i)))\n"
+    "  (set! r (+ r (+ (at loc_st i) (+ (at w1 i) (+ (at w2 i) (+ (at w3 i) (+ (at w4 i) (+ (at w5 i) (+ (at w6 i) (+ (at w7 i) (at w8 i))))))))))) (set! i (+ i 1)))\n  (return r)))\n"
+    "(def bp_all ((p (ptr Box))) -> i64 (return (+ (call-leaf ps1 p) (+ (call-leaf ps2 p 100) (+ (call-leaf ps6 1000 2 3 4 5 p) (+ (call-leaf ps7 10000 2 3 4 5 6 p) (call-leaf ps9 1 2 3 4 5 6 7 8 p 100000)))))))\n")))
+(def- s10-drv () -> str
+  (bytes-concat (list
+    "#include <stdint.h>\ntypedef struct { uint64_t a, b; } Box;\nint64_t st_after(const Box *), st_before(const Box *), st_both(const Box *, int64_t), st_tail(int64_t), st_helper(int64_t), st_borrow(const Box *), st_many(int64_t), bp_all(const Box *);\n"
+    "static void ex(long c) {\n#ifdef __x86_64__\n  __asm__ volatile(\"syscall\" :: \"a\"(231), \"D\"(c));\n#else\n  register long x0 __asm__(\"x0\") = c; register long x8 __asm__(\"x8\") = 94; __asm__ volatile(\"svc #0\" :: \"r\"(x0), \"r\"(x8));\n#endif\n  __builtin_unreachable(); }\n"
+    "#ifdef __x86_64__\n__attribute__((force_align_arg_pointer))\n#endif\nvoid _start(void) { Box b = { 30, 4 };\n"
+    "  if (st_before(&b) != 34) ex(1); if (st_after(&b) != 41) ex(2); if (st_before(&b) != 41) ex(3); if (st_both(&b, 5) != 48) ex(4); if (st_tail(21) != 42) ex(5);\n"
+    "  if (st_helper(20) != 61) ex(6); if (st_borrow(&b) != 105) ex(7); if (st_many(16) != 936) ex(8);\n"
+    "  if (bp_all(&b) != 34 + 104 + 1004 + 10004 + 100004) ex(9); ex(0); }\n")))
+;; Compile and verify the module at every level, link it with the other module, and run it.
+(def- s10-live ((alien str) (d str) (cs (list (vec any)))) -> bool (!io !fs !exec)
+  (if (null cs) t
+    (let* ((tg (at (car cs) 0)) (o (at (car cs) 1)) (a64 (equal tg "aarch64-none")) (cc (s8a-tool "CLANG" "clang")) (lld (s8a-tool "LLD" "ld.lld")) (qemu (if a64 (s8a-find-qemu) "native")) (tag (cat "s10 " tg " " o)))
+      (s8a-ok (cat tag ": statics around extern-leaf calls and :borrowed struct pointers --verify-ir")
+        (append (list alien "--alien-s" "--target" tg o "--allow-static-mut" "--file" (cat d "/s10.aln") "--out-obj" (cat d "/s10.o") "--verify-ir") (s10-allow)))
+      (if (and (stringp cc) (stringp lld) (stringp qemu))
+        (progn
+          (s8a-ok (cat tag ": the other module") (list alien "--alien-s" "--target" tg o "--emit-leaf-sigs" "--file" (cat d "/s10x.aln") "--out-obj" (cat d "/s10x.o") "--verify-ir"))
+          (s8a-ok (cat tag ": driver") (list cc (if a64 "--target=aarch64-linux-gnu" "--target=x86_64-linux-gnu") "-std=c11" "-ffreestanding" "-fno-builtin" "-fno-stack-protector" "-O1" "-c" (cat d "/s10.c") "-o" (cat d "/s10c.o")))
+          (s8a-ok (cat tag ": link") (list lld "-static" "-e" "_start" (cat d "/s10c.o") (cat d "/s10.o") (cat d "/s10x.o") "-o" (cat d "/s10.exe")))
+          (s8a-ok (cat tag ": run (exit code names the failing check)") (if a64 (list qemu (cat d "/s10.exe")) (list (cat d "/s10.exe")))))
+        (s8a-skip (cat tag ": run") (list (cons "clang" cc) (cons "ld.lld" lld) (cons "qemu-aarch64" qemu))))
+      (s10-live alien d (cdr cs)))))
+;; Change the call of `callee` in the dump of `src` in each way of `ms`, `(new-instructions allowlist want)`; "" must verify.
+(def- s10-forge ((alien str) (irv str) (d str) (tg str) (callee str) (src str) (fl (list str)) (ms list)) -> bool (!io !fs !exec)
+  (let* ((sp (cat d "/s10f.aln")) (mp (cat d "/s10f.mir")) (old (if (equal tg "x86-64-none") (cat "(9 \"" callee "\")") (cat "(bl \"" callee "\")"))))
+    (write-file sp src)
+    (s8a-ok (cat "s10 " tg ": emit MIR that calls " callee) (append (list alien "--alien-s" "--target" tg "-O2" "--allow-static-mut" "--file" sp "--out-obj" (cat d "/s10f.o") "--emit-mir" mp) fl))
+    (let ((m (read-file mp)))
+      (s8a-check (cat "s10 " tg ": the dump calls " callee) (s/contains m old))
+      (s10-forge-each (cat "s10 " tg " " callee) (cat d "/s10m.mir") m old (append (list irv "--target" tg "--strict-unpriv" "--allow-static-mut" "--air-file" (cat d "/s10m.mir")) fl) ms))))
+(def- s10-forge-each ((tag str) (mp str) (m str) (old str) (argv (list str)) (ms list)) -> bool (!io !fs !exec)
+  (if (null ms) t
+    (let* ((r (car ms)) (al (nth 1 r)) (lbl (cat tag ": " (nth 0 r) " with " al)) (av (append argv (list "--allow-extern-leaf" al))))
+      (write-file mp (str-replace-first m old (s/replace-all (nth 0 r) "@" old)))
+      (if (equal (nth 2 r) "") (progn (s8a-ok lbl av) t) (s8a-fail lbl (nth 2 r) av))
+      (s10-forge-each tag mp m old argv (cdr ms)))))
+;; Passing a static address, or a struct pointer that is not a whole struct, stays rejected on both ISAs.
+(def- s10-forged ((alien str) (irv str) (d str) (x64 bool)) -> bool (!io !fs !exec)
+  (let* ((tg (if x64 "x86-64-none" "aarch64-none")) (box "(struct-layout Box (a u64) (b u64))\n") (nb "static-derived pointer passed in non-:borrowed argument to extern-leaf box_sum")
+         (eo (list "--allow-extern-object" "g_u:16:8")) (whole "is not a whole struct") (un "static-derived pointer passed to an unknown or indirect callee"))
+    (s10-forge alien irv d tg "box_sum" (cat box "(static-buf loc_st 16 :mut)\n(extern-leaf box_sum ((p (ptr Box))) -> i64)\n(def f ((p (ptr Box))) -> i64 (let ((v i64 (at loc_st 0))) (return (+ v (call-leaf box_sum p)))))\n") nil
+      (list (list "@" "box_sum:1:gpr:0" "")
+            (list (if x64 "(15 7 \"xsd_loc_st\") @" "(adr-lbl 0 \"xsd_loc_st\") @") "box_sum:1:gpr:0" nb)
+            (list (if x64 "(15 6 \"xsd_loc_st\") @" "(adr-lbl 1 \"xsd_loc_st\") @") "box_sum:2:gpr:0" nb)))
+    (s10-forge alien irv d tg "twice" "(static-buf loc_st 16 :mut)\n(extern-leaf twice ((x i64)) -> i64)\n(def f ((x i64)) -> i64 (let ((v i64 (at loc_st 0))) (return (+ v (call-leaf twice x)))))\n" nil
+      (list (list "@" "twice:1:gpr:0" "") (list (if x64 "(59 3)" "(blr 9)") "twice:1:gpr:0" un) (list "@" "other:1:gpr:0" un) (list "@" "twice" un)))
+    ;; The leaf may overwrite its stack arguments, so one read back after the call is no index.
+    (s10-forge alien irv d tg "e10" (cat "(struct-layout Arr (a (array u8 32)))\n(extern-leaf e10 ((a i64) (b i64) (c i64) (e i64) (g i64) (h i64) (j i64) (k i64) (m i64) (n i64)) -> i64)\n"
+        "(def f ((p (ptr Arr)) (x i64)) -> i64 (let ((r i64 (call-leaf e10 1 2 3 4 5 6 7 8 9 10))) (return (+ r (field-at Arr a p (bit-and x 15))))))\n") nil
+      (list (list "@" "e10:10:gpr:0" "")
+            (list (if x64 "@ (28 3 3) (5 \"e\" \"rt_prim_oob\") (2 1 4 24) (4 1 10) (40 1 3 1)" "@ (cbz 23 \"rt_prim_oob\") (ldr-x 1 31 8) (movz 1 10 0) (ldr-rb 1 23 1 0)") "e10:10:gpr:0" "")
+            (list (if x64 "@ (28 3 3) (5 \"e\" \"rt_prim_oob\") (2 1 4 24) (40 1 3 1)" "@ (cbz 23 \"rt_prim_oob\") (ldr-x 1 31 8) (ldr-rb 1 23 1 0)") "e10:10:gpr:0" "out-of-bounds access on (ptr arr)")))
+    ;; A borrowed last argument has no length after it, so it is a pointer without `:p1`.
+    (s10-forge alien irv d tg "ps1" (cat box "(extern-object g_u u64 :count 2)\n(extern-leaf ps1 ((p (ptr Box) :borrowed)) -> i64)\n(def f ((p (ptr Box))) -> i64 (return (+ (load-u64 g_u 0) (call-leaf ps1 p))))\n") eo
+      (list (list "@" "ps1:1:gpr:0:b1" "") (list "@" "ps1:1:gpr:0:b1:p1" "") (list (if x64 "(15 7 \"xeo_g_u\") @" "(adr-lbl 0 \"xeo_g_u\") @") "ps1:1:gpr:0:b1" whole)))
+    (s10-forge alien irv d tg "ps2" (cat box "(extern-object g_u u64 :count 2)\n(extern-leaf ps2 ((p (ptr Box) :borrowed) (n i64)) -> i64)\n(def f ((p (ptr Box)) (n i64)) -> i64 (return (+ (load-u64 g_u 0) (call-leaf ps2 p n))))\n") eo
+      (list (list "@" "ps2:2:gpr:0:b1:p1" "") (list "@" "ps2:2:gpr:0:b1" "slice length/offset not proven within size 16")
+            (list "@" "ps2:2:gpr:0:p1" "invalid --allow-extern-leaf :b mask") (list "@" "ps2:2:gpr:0" "exceeds CLI --allow-extern-leaf :b mask")
+            (list (if x64 "(11 7 8) @" "(add-i 0 0 8) @") "ps2:2:gpr:0:b1:p1" whole) (list (if x64 "(15 7 \"xeo_g_u\") @" "(adr-lbl 0 \"xeo_g_u\") @") "ps2:2:gpr:0:b1:p1" whole)))))
+;; A slice that the calling convention really splits between a register and the stack.
+(def- s10-split ((alien str) (d str) (tg str) (o str) (src str) (fl (list str)) (need str)) -> bool (!io !fs !exec)
+  (let* ((x64 (equal tg "x86-64-none")) (sp (cat d "/s10s.aln")) (pad (if x64 "(a i64) (b i64) (c i64) (e i64) (g i64)" "(a i64) (b i64) (c i64) (e i64) (g i64) (h i64) (j i64)")))
+    (write-file sp (cat src "(extern-leaf ext (" pad " (s (slice u8) :borrowed)) -> i64)\n(def f () -> i64 (return (call-leaf ext " (if x64 "1 2 3 4 5" "1 2 3 4 5 6 7") " g_u)))\n"))
+    (s8a-fail (cat "s10 " tg " " o ": a slice split between a register and the stack") need
+      (append (list alien "--alien-s" "--target" tg o "--allow-extern-leaf" (if x64 "ext:b32" "ext:b128") "--file" sp "--out-obj" (cat d "/s10s.o") "--verify-ir") fl))))
+;; `link-addr` and `link-range` may not name a symbol that this module defines, with or without --verify-ir.
+(def- s10-link ((alien str) (d str) (tg str)) -> bool (!io !fs !exec)
+  (let* ((sp (cat d "/s10l.aln")) (eo "--allow-extern-object") (one "foo:16:8:linker") (two "foo:0:1:linker,bar:0:1:linker") (col "collides with local symbol: foo")
+         (cmd (lambda ((fl (list str))) -> (list str) (append (list alien "--alien-s" "--target" tg "-O2" "--allow-static-mut" "--file" sp "--out-obj" (cat d "/s10l.o")) fl)))
+         (def-foo "(def foo () -> i64 (return 1))\n") (use "(def g () -> i64 (return (link-addr foo)))\n"))
+    (write-file sp (cat def-foo use))
+    (s8a-fail (cat "s10 " tg ": link-addr of a leaf of this module") col (funcall cmd (list eo one)))
+    (write-file sp (cat "(def- foo () -> i64 (return 1))\n" "(def g () -> i64 (return (+ (link-addr foo) (call-leaf foo))))\n"))
+    (s8a-fail (cat "s10 " tg ": link-addr of a private leaf") col (funcall cmd (list eo one)))
+    (write-file sp (cat def-foo "(def g () -> i64 (link-range r foo bar) (return (len r)))\n"))
+    (s8a-fail (cat "s10 " tg ": link-range of a leaf of this module") col (funcall cmd (list eo two)))
+    (write-file sp (cat "(const-ptr-table tb ((link-addr foo)))\n" def-foo "(def g () -> i64 (return (at tb 0)))\n"))
+    (s8a-fail (cat "s10 " tg ": link-addr of a leaf in a pointer table") col (funcall cmd (list eo one)))
+    (write-file sp (cat "(static-i64 foo 1 :export)\n" use))
+    (s8a-fail (cat "s10 " tg ": link-addr of a static of this module") col (funcall cmd (list eo one)))
+    (write-file sp (cat def-foo "(def g () -> i64 (return (link-addr pp_foo)))\n"))
+    (s8a-fail (cat "s10 " tg ": link-addr of a prefixed leaf") "collides with local symbol: pp_foo" (funcall cmd (list eo "pp_foo:16:8:linker" "--sym-prefix" "pp_")))
+    (write-file sp "(const-ptr-table tb ((link-addr pp_tb)) :export)\n(def g () -> i64 (return 1))\n")
+    (s8a-fail (cat "s10 " tg ": link-addr of an exported pointer table") "collides with a leaf or external symbol: pp_tb"
+      (funcall cmd (list eo "pp_tb:16:8:linker" "--sym-prefix" "pp_")))
+    (write-file sp (cat def-foo use))
+    (s8a-ok (cat "s10 " tg ": link-addr of a symbol that only looks like a prefixed leaf") (funcall cmd (list eo one "--sym-prefix" "pp_" "--verify-ir")))
+    (write-file sp use)
+    (s8a-ok (cat "s10 " tg ": link-addr of another module's symbol") (funcall cmd (list eo one "--verify-ir")))
+    t))
+(def- s10-splits ((alien str) (d str) (cs (list (vec any)))) -> bool (!io !fs !exec)
+  (if (null cs) t
+    (let ((tg (at (car cs) 0)) (o (at (car cs) 1)))
+      (s10-split alien d tg o "(extern-object g_u u64 :count 2)\n" (list "--allow-extern-object" "g_u:16:8") "A5 :borrowed slice at external call 'ext' is split between a register and the stack")
+      (s10-split alien d tg o "(static-buf g_u 16)\n" (list "--allow-static-mut") "static-derived :borrowed slice cannot split across register and stack ABI boundary")
+      (s10-splits alien d (cdr cs)))))
+(def- test-suite10 ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
+  (write-file (cat d "/s10.aln") (s10-src)) (write-file (cat d "/s10x.aln") (s10-render (s10-ext-sigs) nil "(struct-layout Box (a u64) (b u64))\n")) (write-file (cat d "/s10.c") (s10-drv))
+  (s10-live alien d (s10-cfgs)) (s10-forged alien irv d t) (s10-forged alien irv d nil)
+  (s10-splits alien d (s10-cfgs))
+  (s10-link alien d "x86-64-none") (s10-link alien d "aarch64-none"))
+
+;;; ============================================================================
+;;; Main Entrypoint
+;;; ============================================================================
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((alien "./build/alien") (irv "./build/alien-ir-verify"))
+    (sh/with-temp-dir "alien-s-s3-8a-"
+      (lambda ((d str)) -> i64
+        (test-suite1-layouts alien d)
+        (test-suite2-wasm32 alien d)
+        (test-suite3-access alien d)
+        (test-suite4-ptr-tables alien d)
+        (test-suite5-extern-and-sigs alien d)
+        (test-suite6-compile-negs alien d)
+        (test-suite6-forged-mir-obj alien irv d)
+        (test-s6-static-align alien irv d (list "x86-64-none" "aarch64-none"))
+        (test-s6-table-obj alien irv d (list "x86-64-none" "aarch64-none" "x86-64-linux" "aarch64-linux"))
+        (test-suite6-lean-and-zero-overhead alien d)
+        (test-suite7-mir-negs alien irv d)
+        (test-suite7-obj-macho alien irv d)
+        (test-suite7-borrow-hdr alien d)
+        (test-suite7-lean-signed d)
+        (test-suite8-x64-soundness alien irv d)
+        (test-suite8-a64-elf alien irv d)
+        (test-suite8-comp-lean-zero alien d)
+        (test-suite9 alien irv d)
+        (test-suite10 alien irv d)
+        (print "=== ALL WAVE S3-8a STRUCT ARRAY, PTR-TABLE & EXTERN-OBJECT CHECKS PASSED ===")
+        0))))

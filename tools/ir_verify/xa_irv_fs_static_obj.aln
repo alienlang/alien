@@ -110,6 +110,8 @@
     (let ((nm (at (at syms i) 0)))
       (xav-sdo-sym-map syms (fx+ i 1) n (put m nm (cons i (get-or m nm nil)))))))
 
+;; True when a section aligned to `al` keeps its data aligned to `need`: linkers lower an alignment that is no power of two.
+(def xav-sdo-align-ok-p (al need) -> bool (and (fixnump al) (>= al need) (fx= (fxand al (fx- al 1)) 0)))
 ;; Check one row against its ELF section and symbol in O(1) via vectors; returns "" or the reason.
 (def- xav-sdo-elf-row ((row vec) (secs vec) (nm map) (syms vec) (sm map) (a64 bool)) -> str
   (let* ((lbl (at row 0)) (sec (at row 1)) (fs (at row 4)) (tls (has fs "tls")) (zero (has fs "zero"))
@@ -120,7 +122,7 @@
       ((not (= (at h 1) (if zero 8 1))) (cat "static " lbl " section " sec " has the wrong type (zero-fill must be SHT_NOBITS, data SHT_PROGBITS)"))
       ((not (= (at h 2) (if tls 1027 3))) (cat "static " lbl " section " sec " has unexpected sh_flags (expected exact SHF_WRITE|SHF_ALLOC[|SHF_TLS])"))
       ((> (+ (at row 5) (at row 2)) (at h 4)) (cat "static " lbl " extent exceeds section " sec))
-      ((< (at h 7) (at row 3)) (cat "static section " sec " alignment is below static " lbl))
+      ((not (xav-sdo-align-ok-p (at h 7) (at row 3))) (cat "static section " sec " alignment is below static " lbl " or no power of two"))
       ((and tls a64 (< (at h 7) 64)) (cat "AArch64 TLS section " sec " alignment is below 64"))
       ((null sym) (cat "static " lbl " has no unique object symbol " (at row 6)))
       ((not (= (at sym 3) si)) (cat "static symbol " (at row 6) " is not defined in section " sec))
@@ -142,34 +144,35 @@
                (om (put (get-or srows si (map)) (at row 5) row)))
           (xav-sdo-elf-rows (cdr rs) secs nm syms sm a64 (put srows si om) (put dsyms (at row 6) t)))))))
 
-;; Enforce the strict ELF64 section allowlist and exact flags across every section `1..n-1` (stateless objects keep
-;; their empty `.data`/`.bss` placeholders and empty relocation sections).
-(def- xav-sdo-elf-sec-policy ((secs vec) (i i64) (n i64) (srows map) (ci i64) (sti i64) (strti i64) (shs i64)) -> str
+;; Enforce the strict ELF64 section allowlist and exact flags across every section `1..n-1` (including S3-8a `.rodata.ptrs`/`.data.rel.ro` when declared).
+(def- xav-sdo-elf-sec-policy ((secs vec) (i i64) (n i64) (srows map) (ci i64) (sti i64) (strti i64) (shs i64) (pt-idx i64)) -> str
   (if (fx>= i n) ""
     (let* ((h (at secs i)) (name (at h 0)) (ty (at h 1)) (fl (at h 2)) (sz (at h 4)) (inf (at h 6)))
       (cond
-        ((has srows i) (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs))
+        ((has srows i) (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs pt-idx))
+        ((and (fx>= pt-idx 0) (fx= i pt-idx))
+         (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs pt-idx))
         ((fx= i ci)
          (if (xav-sdo-any-pfx-p name '(".data" ".bss" ".rodata" ".tdata" ".tbss" ".alien" ".note"))
            (cat "code section " name " uses a reserved data/TLS/note name")
-           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs)))
+           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs pt-idx)))
         ((equal name ".rodata")
          (if (and (= ty 1) (= fl 2))
-           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs)
+           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs pt-idx)
            "ELF .rodata section must be SHT_PROGBITS with exact SHF_ALLOC"))
         ((= ty 4)
-         (if (and (or (= fl 0) (= fl 64)) (or (fx= inf ci) (= sz 0)))
-           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs)
+         (if (and (or (= fl 0) (= fl 64)) (or (fx= inf ci) (and (fx>= pt-idx 0) (fx= inf pt-idx)) (= sz 0)))
+           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs pt-idx)
            (cat "ELF relocation section " name " has invalid flags or relocates a non-code section")))
         ((and (or (equal name ".data") (equal name ".bss")) (= sz 0) (= fl 3) (= ty (if (equal name ".bss") 8 1)))
-         (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs))
+         (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs pt-idx))
         ((fx= i sti)
-         (if (= fl 0) (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs) "ELF .symtab must have sh_flags 0"))
+         (if (= fl 0) (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs pt-idx) "ELF .symtab must have sh_flags 0"))
         ((or (fx= i strti) (fx= i shs))
-         (if (and (= ty 3) (= fl 0)) (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs) (cat "ELF string table " name " has invalid type/flags")))
+         (if (and (= ty 3) (= fl 0)) (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs pt-idx) (cat "ELF string table " name " has invalid type/flags")))
         ((equal name ".note.GNU-stack")
          (if (and (or (= ty 1) (= ty 7)) (= fl 0) (= sz 0))
-           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs)
+           (xav-sdo-elf-sec-policy secs (fx+ i 1) n srows ci sti strti shs pt-idx)
            "ELF .note.GNU-stack must be empty with sh_flags 0 (non-executable)"))
         (t (cat "ELF section " name " is not allowlisted (undeclared writable, TLS, note, or extra section)"))))))
 
@@ -256,9 +259,34 @@
                     (if (equal lv v) "" (cat "AArch64 HI relocation at " (str off) " lacks a matching LO relocation at +4")))))
               "" hi-m)))
 
+;; Collect declared `extern-object` symbol names from S3-8a `meta` (slot 6) into a set for `.rela.text` audit.
+(def- xav-sdo-meta-eo-sm ((eol list) (m map)) -> map
+  (if (null eol) m (xav-sdo-meta-eo-sm (cdr eol) (put m (at (car eol) 1) t))))
+
+;; Check whether a non-static `.rela<text>` relocation is a recognized code, `.rodata`, S3-8a, or call/trap relocation.
+(def- xav-sdo-other-rela-ok-p ((sym vec) (rt i64) (off i64) (code str) (x64 bool) (ci i64) (ro-idx i64) (pt-idx i64) (eo-sm map)) -> bool
+  (let ((shn (at sym 3)) (snm (at sym 0)))
+    (cond
+      ((and (fx>= pt-idx 0) (= shn pt-idx)) t)
+      ((and (fx>= ro-idx 0) (= shn ro-idx))
+       (if x64 (= rt 2) (or (= rt 275) (= rt 277))))
+      ((= shn ci)
+       (if x64 (or (= rt 2) (= rt 4)) (or (= rt 282) (= rt 283))))
+      ((= shn 0)
+       (cond
+         ((= rt 0) t)
+         ((has eo-sm snm) t)
+         (x64 (or (= rt 4)
+                  (and (= rt 2) (>= off 1) (<= (+ off 4) (len code))
+                       (let ((b1 (at code (- off 1))))
+                         (or (fx= b1 232) (fx= b1 233)
+                             (and (>= off 2) (fx= (at code (- off 2)) 15) (fx>= b1 128) (fx<= b1 143)))))))
+         (t (or (= rt 282) (= rt 283)))))
+      (t nil))))
+
 ;; Check every relocation in `.rela<text>` in O(R); verifies ISA-gated types, :tls binding, site opcodes, A64 pairing,
-;; and records `(vec off lbl rd)` static sites for ordered MIR binding.
-(def- xav-sdo-elf-relas ((s str) (p i64) (end i64) (syms vec) (srows map) (code str) (x64 bool)
+;; rejects unrecognized/unauthorized data relocations, and records `(vec off lbl rd)` static sites for ordered MIR binding.
+(def- xav-sdo-elf-relas ((s str) (p i64) (end i64) (syms vec) (srows map) (code str) (x64 bool) (ci i64) (ro-idx i64) (pt-idx i64) (eo-sm map)
                          (cnt map) (seen map) (hi-m map) (lo-m map) (sites list)) -> vec
   (if (fx>= p end)
     (let ((pe (if x64 "" (xav-sdo-check-pairs hi-m lo-m))))
@@ -269,7 +297,11 @@
            (om (if (null sym) nil (get-or srows (at sym 3) nil))))
       (cond
         ((null sym) (vec nil seen "relocation references an out-of-range symbol" nil))
-        ((null om) (xav-sdo-elf-relas s (fx+ p 24) end syms srows code x64 cnt seen hi-m lo-m sites))
+        ((null om)
+         (if (xav-sdo-other-rela-ok-p sym rt off code x64 ci ro-idx pt-idx eo-sm)
+           (xav-sdo-elf-relas s (fx+ p 24) end syms srows code x64 ci ro-idx pt-idx eo-sm cnt seen hi-m lo-m sites)
+           (vec nil seen (cat "unrecognized or unauthorized .rela.text relocation (r_type " (str rt) ", sym '" (at sym 0)
+                              "', shndx " (str (at sym 3)) ") at offset " (str off)) nil)))
         ((has seen off) (vec nil seen (cat "duplicate static relocation at code offset " (str off)) nil))
         (t
          (let* ((sty (fxand (at sym 1) 15))
@@ -303,20 +335,20 @@
                      (hi1 (if (and (not x64) hi-p) (put hi-m off tag) hi-m))
                      (lo1 (if (and (not x64) (not hi-p)) (put lo-m off tag) lo-m))
                      (sites1 (if hi-p (cons (vec off lbl rd) sites) sites)))
-                (xav-sdo-elf-relas s (fx+ p 24) end syms srows code x64
+                (xav-sdo-elf-relas s (fx+ p 24) end syms srows code x64 ci ro-idx pt-idx eo-sm
                   (put cnt lbl (fx+ (get-or cnt lbl 0) 1)) (put seen off t) hi1 lo1 sites1))))))))))
 
-;; Check all relocation sections (policy already guaranteed every SHT_RELA targets the single code section).
-(def- xav-sdo-elf-rsecs ((s str) (secs vec) (i i64) (n i64) (syms vec) (srows map) (ci i64) (x64 bool)
+;; Check all relocation sections targeting the code section.
+(def- xav-sdo-elf-rsecs ((s str) (secs vec) (i i64) (n i64) (syms vec) (srows map) (ci i64) (ro-idx i64) (pt-idx i64) (eo-sm map) (x64 bool)
                          (cnt map) (seen map) (sites list)) -> vec
   (if (fx>= i n) (vec cnt "" sites)
     (let ((h (at secs i)))
-      (if (not (= (at h 1) 4))
-        (xav-sdo-elf-rsecs s secs (fx+ i 1) n syms srows ci x64 cnt seen sites)
+      (if (or (not (= (at h 1) 4)) (not (= (at h 6) ci)))
+        (xav-sdo-elf-rsecs s secs (fx+ i 1) n syms srows ci ro-idx pt-idx eo-sm x64 cnt seen sites)
         (let* ((tgt (at secs ci))
                (code (sub s (at tgt 3) (fx+ (at tgt 3) (at tgt 4))))
-               (r (xav-sdo-elf-relas s (at h 3) (fx+ (at h 3) (at h 4)) syms srows code x64 cnt seen (map) (map) sites)))
-          (if (equal (at r 2) "") (xav-sdo-elf-rsecs s secs (fx+ i 1) n syms srows ci x64 (at r 0) (at r 1) (at r 3)) (vec nil (at r 2) nil)))))))
+               (r (xav-sdo-elf-relas s (at h 3) (fx+ (at h 3) (at h 4)) syms srows code x64 ci ro-idx pt-idx eo-sm cnt seen (map) (map) sites)))
+          (if (equal (at r 2) "") (xav-sdo-elf-rsecs s secs (fx+ i 1) n syms srows ci ro-idx pt-idx eo-sm x64 (at r 0) (at r 1) (at r 3)) (vec nil (at r 2) nil)))))))
 
 ;; Order `(vec off lbl rd)` relocation sites by ascending code offset in strict O(R): O(R) fast path for ascending or
 ;; descending tables, and bounded-pass base-256 LSD radix sort over code offsets `[0, len(code))` otherwise.
@@ -372,8 +404,8 @@
      (cat "static " (car ks) " has " (str (get-or got (car ks) 0)) " object relocations but " (str (get-or want (car ks) 0)) " verified MIR references"))
     (t (xav-sdo-counts (cdr ks) want got per))))
 
-;; Full ELF64 ET_REL check in O(sections + symbols + relocations).
-(def- xav-sdo-elf ((s str) (rows map) (cnt map) (seq list) (x64 bool)) -> str
+;; Full ELF64 ET_REL check in O(sections + symbols + relocations), including S3-8a `.rodata.ptrs`/`.data.rel.ro` and `extern-object` checks.
+(def- xav-sdo-elf ((s str) (rows map) (cnt map) (seq list) (x64 bool) (fs-p bool) (meta any)) -> str
   (let* ((flen (len s)) (shoff (xav-sdo-le s 40 8)) (shn (xav-sdo-le s 60 2)) (shs (xav-sdo-le s 62 2)))
     (cond
       ((not (and (fx>= flen 64) (= (xav-sdo-le s 4 1) 2) (= (xav-sdo-le s 5 1) 1) (= (xav-sdo-le s 16 2) 1)
@@ -392,10 +424,10 @@
                (let* ((secs (xav-t2-list-to-vec (car ns)))
                       (ch (xav-sdo-elf-chk-hdrs secs 0 shn flen (map) -1 -1)))
                  (if (not (equal (at ch 0) "")) (at ch 0)
-                   (xav-sdo-elf-body s secs (at ch 1) (at ch 2) (at ch 3) shs rows cnt seq x64)))))))))))
+                   (xav-sdo-elf-body s secs (at ch 1) (at ch 2) (at ch 3) shs rows cnt seq x64 fs-p meta)))))))))))
 
-;; Verify ELF64 symbols, rows, section policy, undeclared static symbols, and relocations.
-(def- xav-sdo-elf-body ((s str) (secs vec) (nm map) (sti i64) (ci i64) (shs i64) (rows map) (cnt map) (seq list) (x64 bool)) -> str
+;; Verify ELF64 symbols, rows, section policy, undeclared static symbols, relocations, and S3-8a A4/A5 invariants.
+(def- xav-sdo-elf-body ((s str) (secs vec) (nm map) (sti i64) (ci i64) (shs i64) (rows map) (cnt map) (seq list) (x64 bool) (fs-p bool) (meta any)) -> str
   (let* ((sth (at secs sti)) (strti (at sth 5)) (strh (at secs strti))
          (sr (xav-sdo-elf-syms s (at sth 3) (fx+ (at sth 3) (at sth 4)) (at strh 3) (at strh 4) nil)))
     (if (not (equal (cdr sr) ""))
@@ -403,14 +435,21 @@
       (let* ((syms (xav-t2-list-to-vec (car sr))) (nsyms (vec-len syms)) (nsecs (vec-len secs))
              (sm (xav-sdo-sym-map syms 0 nsyms (map)))
              (rl (map-fold (lambda ((acc list) _k v) -> list (cons v acc)) nil rows))
-             (rr (xav-sdo-elf-rows rl secs nm syms sm (not x64) (map) (map))))
+             (rr (xav-sdo-elf-rows rl secs nm syms sm (not x64) (map) (map)))
+             (has-pts (and (vecp meta) (pairp (at meta 5))))
+             (pt-sec (if fs-p ".rodata.ptrs" ".data.rel.ro"))
+             (pt-idx (if has-pts (get-or nm pt-sec -1) -1))
+             (ro-idx (get-or nm ".rodata" -1))
+             (eo-sm (if (vecp meta) (xav-sdo-meta-eo-sm (at meta 6) (map)) (map)))
+             (e-sec (xav-sdo-elf-sec-policy secs 1 nsecs (at rr 1) ci sti strti shs pt-idx))
+             (e-8a (if (and (equal (at rr 0) "") (equal e-sec "")) (xav-arr-check-elf-obj s secs nm syms sm ci x64 fs-p rows meta) "")))
         (cond
           ((not (equal (at rr 0) "")) (at rr 0))
-          ((not (equal (xav-sdo-elf-sec-policy secs 1 nsecs (at rr 1) ci sti strti shs) ""))
-           (xav-sdo-elf-sec-policy secs 1 nsecs (at rr 1) ci sti strti shs))
+          ((not (equal e-sec "")) e-sec)
+          ((not (equal e-8a "")) e-8a)
           ((not (equal (xav-sdo-elf-undecl-syms syms 0 nsyms nsecs (at rr 1) (at rr 2)) ""))
            (xav-sdo-elf-undecl-syms syms 0 nsyms nsecs (at rr 1) (at rr 2)))
-          (t (let ((r (xav-sdo-elf-rsecs s secs 1 nsecs syms (at rr 1) ci x64 (map) (map) nil)))
+          (t (let ((r (xav-sdo-elf-rsecs s secs 1 nsecs syms (at rr 1) ci ro-idx pt-idx eo-sm x64 (map) (map) nil)))
                (if (not (equal (at r 1) "")) (at r 1)
                  (let ((ce (xav-sdo-counts (map-keys rows) cnt (at r 0) (if x64 1 2))))
                    (if (not (equal ce "")) ce (xav-sdo-seq-ok seq (xav-sdo-order-sites (at r 2)) 0)))))))))))
@@ -615,13 +654,28 @@
                      (let ((ce (xav-sdo-counts (map-keys rows) cnt (at r 0) 2)))
                        (if (not (equal ce "")) ce (xav-sdo-seq-ok seq (xav-sdo-order-sites (at r 2)) 0)))))))))))))
 
-;; Check staged object bytes `obj` against verified rows, MIR reference counts, and ordered `(lbl . rd)` sequence.
-(def xav-sdo-check ((obj str) (rows map) (cnt map) (seq list) (x64 bool) (sdf vec)) -> str
+;; Check staged object bytes `obj` against verified rows, MIR reference counts, ordered `(lbl . rd)` sequence, and S3-8a `meta`.
+(def xav-sdo-check-ex ((obj str) (rows map) (cnt map) (seq list) (x64 bool) (sdf vec) (meta any)) -> str
   (cond
-    ((and (fx>= (len obj) 4) (fx= (at obj 0) 127) (fx= (at obj 1) 69) (fx= (at obj 2) 76) (fx= (at obj 3) 70)) (xav-sdo-elf obj rows cnt seq x64))
+    ((and (fx>= (len obj) 4) (fx= (at obj 0) 127) (fx= (at obj 1) 69) (fx= (at obj 2) 76) (fx= (at obj 3) 70))
+     (xav-sdo-elf obj rows cnt seq x64 (at sdf 4) meta))
     ((and (fx>= (len obj) 4) (= (xav-sdo-le obj 0 4) 4277009103))
-     (if x64 "Mach-O object does not match an x86-64 MIR dump" (xav-sdo-macho obj rows cnt seq)))
+     (cond
+       (x64 "Mach-O object does not match an x86-64 MIR dump")
+       ((and (vecp meta) (or (pairp (at meta 5)) (pairp (at meta 6))))
+        "A4/A5: Mach-O objects do not support const-ptr-table or extern-object")
+       (t (xav-sdo-macho obj rows cnt seq))))
     (t "unrecognized object format (expected ELF64 ET_REL or ARM64 Mach-O64 MH_OBJECT)")))
+(def xav-sdo-check ((obj str) (rows map) (cnt map) (seq list) (x64 bool) (sdf vec)) -> str
+  (xav-sdo-check-ex obj rows cnt seq x64 sdf nil))
+
+;; Public wrappers for S3-8a staged ELF64 `.rela.text` & `.rela.rodata.ptrs` verification in `xa_irv_fs_array.aln`.
+(def xav-sdo-x64-direct-rd-pub ((c str) off) -> i64 (xav-sdo-x64-direct-rd c off))
+(def xav-sdo-a64-site-rd-pub ((c str) off (rt i64)) -> i64 (xav-sdo-a64-site-rd c off rt))
+(def xav-sdo-s64-pub ((s str) (off i64)) -> any (xav-sdo-s64 s off))
+(def xav-sdo-order-sites-pub ((xs list)) -> list (xav-sdo-order-sites xs))
+(def xav-sdo-seq-ok-pub ((want list) (got list) (idx i64)) -> str (xav-sdo-seq-ok want got idx))
+(def xav-sdo-check-pairs-pub ((hi-m map) (lo-m map)) -> str (xav-sdo-check-pairs hi-m lo-m))
 
 ;; Public `2^k` for small non-negative `k` (iterative).
 (def xav-sd-pow2-pub ((k i64)) -> any (xav-sdo-pow2 k 1))

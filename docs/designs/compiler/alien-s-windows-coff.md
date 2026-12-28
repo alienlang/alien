@@ -1310,9 +1310,13 @@ audio files.
   - scalar types `i64`, `u64`, `usize`, `isize`, `c-ptr`, `f32`, and `f64`, plus typed pointers and slices;
   - `S3-2` module statics, `S3-5` size and header options, and `S3-7` integer atomics;
   - `call-leaf`, `extern-leaf`, `local-buf`, and `--emit-leaf-sigs`.
-- **Not yet on `origin/main`, needed by Phase W2:**
+- **Not yet on `origin/main` for Windows, needed by Phase W2:**
   - `S3-1`: `extern-c`, `call-fn-ptr`, `alloca-fixed`, `:borrowed`, and `leaf-addr`;
-  - `S3-8a`: array fields, `:align`, `const-ptr-table`, `extern-object`, and layout digests;
+  - the Windows side of `S3-8a`, which has landed for the other targets. Windows objects accept its struct layouts (array
+    fields and `:align`) and constant queries, because they need no code or relocation. Until Phase W2, the compiler, the
+    verifier, and the CLI reject `const-ptr-table`, `extern-object`, `link-addr`, `link-range`, `(ptr S)`, `:borrowed`,
+    `field-at`, `field-at-put!`, `field-slice`, `--allow-extern-object`, over-aligned `--emit-struct-defs` output, and an
+    `extern-leaf` in a module with static storage;
   - from this design: `i32`, `u32`, `bool`, and `void` boundary types, typed `c-fn` fields and initializers, 64-bit atomic OR, and
     pointer atomics.
 - **Optional, and gating nothing:**

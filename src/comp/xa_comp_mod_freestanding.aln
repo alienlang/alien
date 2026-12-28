@@ -163,6 +163,10 @@
         ((equal a "--allow-fp-simd") (xa-fs-parse-cli rest (put opts "allow-fp-simd" t)))
         ((equal a "--allow-crc32") (xa-fs-parse-cli rest (put opts "allow-crc32" t)))
         ((equal a "--allow-syscall") (xa-fs-parse-cli rest (put opts "allow-syscall" t)))
+        ((equal a "--allow-extern-object")
+         (if (null rest) (error "freestanding: missing value for --allow-extern-object")
+           (xa-fs-parse-cli (cdr rest) (put opts "allow-extern-object-rev"
+             (cons (car rest) (if (has opts "allow-extern-object-rev") (get opts "allow-extern-object-rev") nil))))))
         ((or (equal a "--allow-static-mut") (equal a "--allow-tls") (equal a "--allow-wasm-grow") (equal a "--allow-wasm-atomics") (equal a "--tsan-atomics") (equal a "--emit-leaf-sigs"))
          (xa-fs-parse-cli rest (put opts (sub a 2 (len a)) t)))
         ((equal a "--verify-ir") (xa-fs-parse-cli rest (put opts "verify-ir" t)))
@@ -355,11 +359,11 @@
          (let* ((rest (cdr f))
                 (packed-p (and (pairp rest) (symbolp (car rest)) (equal (symbol-to-string (car rest)) ":packed")))
                 (after (if packed-p (cdr rest) rest))
-                (snm (xa-air-rt-s-name (car after)))
+                (snm (xa-fs-p3-check-struct-name (xa-air-rt-s-name (car after))))
                 (fm (xa-fs-p3-parse-struct-meta (cdr after) packed-p 0 1 stbl (if is-wasm 4 8) nil)))
            (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm
-             (xa-sb-put snm (list (nth 0 fm) (nth 1 fm) (map)) stbl)
-             (cons (list snm (nth 0 fm) (nth 2 fm) packed-p) structs-acc) leaves-acc)))
+             (xa-sb-put snm (list (nth 0 fm) (nth 1 fm) (map) (nth 3 fm)) stbl)
+             (cons (list snm (nth 0 fm) (nth 2 fm) packed-p (nth 1 fm) (nth 3 fm)) structs-acc) leaves-acc)))
         ((and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6))
          (let* ((raw-nm (xa-air-rt-s-name (nth 1 f)))
                 (emit-nm (cat sym-pfx raw-nm))
@@ -369,7 +373,7 @@
                 (isr-p (nth 0 ap))
                 (_rp (xa-fs-p3-check-ret-policy raw-nm ret-ty is-priv is-wasm isr-p allow-fp-simd))
                 (_fp (xa-fs-check-leaf-fp raw-nm (nth 2 f) ret-ty (nth 2 ap) isr-p allow-fp-simd))
-                (pm (xa-fs-parse-params-meta (nth 2 f) nil 0)))
+                (pm (xa-fs-p3-parse-params-meta-s (nth 2 f) stbl nil 0)))
            (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm stbl structs-acc
              (cons (list raw-nm emit-nm (car pm) (cdr pm) isr-p is-priv ret-ty) leaves-acc))))
         (t (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm stbl structs-acc leaves-acc))))))
@@ -1630,10 +1634,10 @@
          obj-bytes)))))
 
 ;; Build `ET_REL` `.o` bytes via `xa-obj-elf-emit` and verify emitted `.rela<sec-name>` bytes 1-to-1 against `r4s`.
-(def- xa-fs-build-obj (isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym layout leaves sec-name leaf-align hidden-p emit-sigs-p ro-pack ext-set)
+(def- xa-fs-build-obj (isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym layout leaves sec-name leaf-align hidden-p emit-sigs-p ro-pack ext-set stbl)
   (let* ((is-x64 (equal isa "x86-64"))
          (ro-bytes (nth 0 ro-pack)) (ro-ldefs (nth 1 ro-pack)) (ro-sz (len ro-bytes))
-         (gdefs (xa-fs-layout-to-gdefs-sig layout leaves hidden-p emit-sigs-p (if is-x64 nil 'elf-a64) nil))
+         (gdefs (xa-fs-layout-to-gdefs-sig-stbl layout leaves hidden-p emit-sigs-p (if is-x64 nil 'elf-a64) stbl nil))
          (ex-m (xa-fs-layout-to-szmap layout (map)))
          (oob-sz (if is-x64 2 4))
          (ld0 (xa-fs-layout-to-ldefs layout nil))
@@ -1641,8 +1645,8 @@
          (ldefs (xa-append-fast ld1 ro-ldefs))
          (ex-m1 (if (null oob-off) ex-m (put ex-m "rt_prim_oob" oob-sz)))
          (exts0 (xa-fs-collect-used-exts trelocs ext-set trap-sym (and has-oob (not (eq trap-mode 'inline)))))
-         ;; AArch64 already carries a real JUMP26 per calling leaf; only x86-64 needs the appended NONE relocs.
-         (es (if is-x64 (xa-fs-append-elf-sigs trelocs r4s exts0 ext-set) (list trelocs r4s exts0 ext-set)))
+         ;; AArch64 already carries a real JUMP26 per calling leaf, keyed by the same layout digests; only x86-64 needs NONE relocs.
+         (es (if is-x64 (xa-fs-append-elf-sigs-stbl trelocs r4s exts0 ext-set stbl) (list trelocs r4s exts0 ext-set)))
          (trels2 (nth 0 es)) (r4s2 (nth 1 es)) (exts (nth 2 es)) (ext-set2 (nth 3 es))
          (b0 (xa-append-fast
                (xa-obj-mk-bundle isa "none" "elf64" nil "" 0 0 code-bytes ro-bytes 0 trels2 nil ldefs gdefs exts)
@@ -1893,21 +1897,8 @@
         "  (leaves\n" (xa-fs-symmap-leaves-sexp lay code-bytes nil) "  )\n"
         "  (relocations\n" (xa-fs-symmap-relocs-sexp r4s nil) "  ))\n")))))
 
-;; Relabel x86-64 leaf entry `(0 nm)`, tail-call `(7 nm)`, intra-module call `(9 nm)`, and `isr-addr` `(15 r nm)` to `xfn:<nm>`.
-(def xa-fs-mir-x64-relabel (ir leaf-set acc)
-  (if (null ir)
-    (reverse acc)
-    (let* ((ins (car ir)) (op (car ins))
-           (ins1 (cond
-                   ((and (or (fx= op 0) (fx= op 7) (fx= op 9)) (stringp (nth 1 ins)) (has leaf-set (nth 1 ins)))
-                    (cons op (cons (cat "xfn:" (nth 1 ins)) (cdr (cdr ins)))))
-                   ((and (fx= op 15) (stringp (nth 2 ins)) (has leaf-set (nth 2 ins)))
-                    (list 15 (nth 1 ins) (cat "xfn:" (nth 2 ins))))
-                   (t ins))))
-      (xa-fs-mir-x64-relabel (cdr ir) leaf-set (cons ins1 acc)))))
-
 ;; Serialize x86-64 per-leaf canonical MIR entries (`v2-p` appends `(ev 1 (air-fn ...) (tier2-v1 ...))` evidence).
-(def- xa-fs-mir-x64-entries (prepped leaves lfuncs leaf-set v2-p smap-p acc)
+(def- xa-fs-mir-x64-entries (prepped leaves lfuncs leaf-set v2-p smap-p stbl aa-set acc)
   (if (null prepped)
     (bytes-concat (reverse acc))
     (let* ((ir (xa-fs-mir-x64-relabel (cdr (car prepped)) leaf-set nil))
@@ -1921,11 +1912,11 @@
                      ((eq ak 'hw-isr) " hw-isr\n") ((eq ak 'hw-isr-err) " hw-isr-err\n")
                      ((eq ak 'fpu-xfer) " fpu-xfer\n") (ak " isr\n") (t " t\n")))
            (ent (bytes-concat (list "(" (xa-ir-sexp-esc mir-nm) " 0 " (str fb) mode-s
-                                    (xa-ir-sexp-list ir) " nil" ev ")\n"))))
-      (xa-fs-mir-x64-entries (cdr prepped) (cdr leaves) (if (pairp lfuncs) (cdr lfuncs) nil) leaf-set v2-p smap-p (cons ent acc)))))
+                                    (xa-ir-sexp-list ir) (xa-fs-s3-mir-fn-pp-hdr-ex (car leaves) stbl t aa-set) ev ")\n"))))
+      (xa-fs-mir-x64-entries (cdr prepped) (cdr leaves) (if (pairp lfuncs) (cdr lfuncs) nil) leaf-set v2-p smap-p stbl aa-set (cons ent acc)))))
 
 ;; Serialize AArch64 per-leaf canonical MIR entries for `(xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (...))`.
-(def- xa-fs-mir-a64-entries (prepped lfuncs acc)
+(def- xa-fs-mir-a64-entries (prepped leaves lfuncs stbl aa-set acc)
   (if (null prepped)
     (bytes-concat (reverse acc))
     (let* ((ir (cdr (car prepped)))
@@ -1935,13 +1926,13 @@
            (mode-s (cond ((xa-air-v-has-attr-p (xa-air-fn-attrs afn) "fpu-state-transfer") " fpu-xfer\n")
                          ((xa-air-v-has-attr-p (xa-air-fn-attrs afn) "isr") " isr\n") (t " t\n")))
            (ent (bytes-concat (list "(" (xa-ir-sexp-esc nm) " 0 " (str fb) mode-s
-                                    (xa-dump-air-a64-insts ir) " nil"
+                                    (xa-dump-air-a64-insts ir) (xa-fs-s3-mir-fn-pp-hdr-ex (car leaves) stbl nil aa-set)
                                     (xa-be-a64-mir-dump-ev-data afn ir nil) ")\n"))))
-      (xa-fs-mir-a64-entries (cdr prepped) (cdr lfuncs) (cons ent acc)))))
+      (xa-fs-mir-a64-entries (cdr prepped) (cdr leaves) (cdr lfuncs) stbl aa-set (cons ent acc)))))
 
 ;; Emit canonical post-relaxation MIR dump keeping `"rt_prim_oob"` and unprefixed canonical labels,
 ;; with optional `(syscall-abi ...)` and authenticated ELF metadata manifest `elf-man` when `--out-elf` is emitted.
-(def- xa-fs-build-mir (isa prepped leaves lfuncs ext-leaves sys-abi allow-br smap-p elf-man)
+(def- xa-fs-build-mir (isa prepped leaves lfuncs ext-leaves sys-abi allow-br smap-p elf-man stbl aa-set)
   (let* ((s-part (if (stringp sys-abi) (cat " (syscall-abi \"" (cat sys-abi "\")")) ""))
          (e-part (if (stringp elf-man) (cat " " elf-man) ""))
          (tail (cat ")" (cat s-part (cat e-part ")\n")))))
@@ -1950,9 +1941,9 @@
                       (xa-fs-p3-lfuncs-has-raw-mv-p lfuncs) (xa-fs-exts-has-fs-stack-p ext-leaves))))
         (bytes-concat (list (if v2-p "(xa-air-mir-dump-v2 \"x64-alien-s\" nil nil\n(\n"
                               "(xa-air-mir-dump \"x64-alien-s\" nil nil\n(\n")
-                            (xa-fs-mir-x64-entries prepped leaves lfuncs (xa-air-sroa-defs-dsts leaves (map)) v2-p smap-p nil) tail)))
+                            (xa-fs-mir-x64-entries prepped leaves lfuncs (xa-air-sroa-defs-dsts leaves (map)) v2-p smap-p stbl aa-set nil) tail)))
       (bytes-concat (list (xa-be-a64-mir-dump-head "a64-alien-s" nil nil) "(\n"
-                          (xa-fs-mir-a64-entries prepped lfuncs nil) tail)))))
+                          (xa-fs-mir-a64-entries prepped leaves lfuncs stbl aa-set nil) tail)))))
 
 ;;; ============================================================================
 ;;; 7. Atomic Sibling-Temp Staging, Publication, and Main CLI Entrypoint
@@ -2103,7 +2094,8 @@
          max-stk (has opts "max-stack-bytes")
          (get opts "rodata-addr") eb-specs (get opts "rodata-phys-addr") (not (null (get opts "smap")))
          (not (null (get opts "tsan-atomics"))) (not (null (get opts "allow-wasm-atomics")))
-         (not (null (get opts "emit-leaf-sigs"))) (xa-fs-coff-parse-exports (get opts "export-dll")))))
+         (not (null (get opts "emit-leaf-sigs")))
+         (reverse (if (has opts "allow-extern-object-rev") (get opts "allow-extern-object-rev") nil)) (xa-fs-coff-parse-exports (get opts "export-dll")))))
 
 ;; Compile AArch64 AIR-L functions sequentially without IPRA so every `call-leaf` preserves strict AAPCS64 call-clobbers.
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
@@ -2123,7 +2115,7 @@
          (opt-size (vec-ref cfg 26)) (hw (vec-ref cfg 27))
          (ext-trap-p (not (eq trap-mode 'inline)))
          (ro-set (nth 3 ro-pack))
-         (has-ro (fx> (len (nth 0 ro-pack)) 0))
+         (has-ro (or (fx> (len (nth 0 ro-pack)) 0) (pairp (xa-fs-s3-ro-pack-pts ro-pack))))
          (need-flat (or (stringp (vec-ref cfg 6)) (and (stringp (vec-ref cfg 5)) (not has-ro))))
          (tsan-p (and (fx> (vec-len cfg) 42) (vec-ref cfg 42)))
          (lmap (xa-fs-add-ext-lmap ext-leaves (xa-fs-build-lmap leaves is-x64 (map))))
@@ -2156,9 +2148,15 @@
                 (or is-macho (xa-tgt-android-p (vec-ref cfg 0))) smap-p))
          (has-oob (xa-fs-any-oob-p prepped is-x64))
          (prepped-tls (xa-fs-s3-tls-expand prepped is-x64 ro-pack))
-         ;; Every AArch64 object gets the unreachable signature branch. LLD 18 discards R_AARCH64_NONE, so that
-         ;; relocation can't enforce an ELF signature, while a JUMP26/BRANCH26 must resolve on every linker.
-         (chk-p (and w64 (xa-w64-chk-used-p prepped))) (mi (if is-x64 (cons (if chk-p (append prepped-tls (list (xa-w64-chk-prep))) prepped-tls) ext-set) (xa-fs-macho-inject-atom-sigs prepped-tls ext-set)))
+         ;; Every AArch64 object, ELF64 and Mach-O64 alike, gets the unreachable signature branch, and the struct table keeps its
+         ;; `xa_leafsig_*` names keyed by the layout digests. LLD 18 discards R_AARCH64_NONE, so that relocation can't enforce an
+         ;; ELF signature, while a JUMP26/BRANCH26 must resolve on every linker.
+         (chk-p (and w64 (xa-w64-chk-used-p prepped)))
+         (mi0 (if is-x64 (cons (if chk-p (append prepped-tls (list (xa-w64-chk-prep))) prepped-tls) ext-set)
+                (xa-fs-macho-inject-atom-sigs-stbl prepped-tls ext-set
+                  (if (fx> (xa-list-len ro-pack) 4) (vec-ref (vec-ref (vec-ref (nth 4 ro-pack) 0) 19) 0) nil))))
+         ;; `xa_dsig_*` companions of extern objects get the same kind of branch on both ISAs.
+         (mi (xa-fs-s3-inject-dsigs mi0 is-x64 ro-pack))
          (prepped-enc (car mi)) (ext-set-enc (cdr mi))
          (lay-res (xa-fs-layout-leaves prepped-enc (if chk-p (append leaves (list (xa-w64-chk-leaf))) leaves) isa leaf-align priv-m 0 0 nil nil))
          (enc0 (if w64 (xa-fs-coff-encode (nth 0 lay-res) (nth 2 lay-res) has-oob trap-sym ro-pack ext-set-enc) (xa-fs-encode-authoritative-ro-ext (nth 0 lay-res) (nth 2 lay-res) isa leaf-align has-oob trap-mode trap-sym (xa-fs-tsan-mark-ro-pack ro-pack tsan-p) need-flat ext-set-enc)))
@@ -2171,7 +2169,7 @@
 (def xa-fs-opt-lmod-pub (m0 o2-p opt-size is-x64 is-wasm) (xa-fs-opt-lmod m0 o2-p opt-size is-x64 is-wasm))
 
 ;; Assemble all requested output `(path . bytes)` pairs before any file is written.
-(def- xa-fs-build-outputs (cfg structs leaves lfuncs prepped has-oob lay enc ro-pack flat-ir total-sz ext-leaves ext-set)
+(def- xa-fs-build-outputs (cfg structs leaves lfuncs prepped has-oob lay enc ro-pack flat-ir total-sz ext-leaves ext-set sctx)
   (let* ((td (vec-ref cfg 0)) (isa (vec-ref cfg 1)) (is-x64 (vec-ref cfg 2))
          (out-obj (vec-ref cfg 4)) (out-elf (vec-ref cfg 5)) (out-bin (vec-ref cfg 6))
          (emit-hdr (vec-ref cfg 7)) (emit-sym (vec-ref cfg 8)) (emit-mir (vec-ref cfg 9))
@@ -2181,17 +2179,17 @@
          (hidden-p (vec-ref cfg 24))
          (size-t-p (vec-ref cfg 28))
          (emit-sigs-p (or (vec-ref cfg 44) (pairp ext-leaves)))
+         (stbl (xa-fs-structs-to-stbl structs (map)))
          (w64 (xa-w64-td-p td)) (w-ps (if w64 (xa-w64-with-chk prepped lay) nil))
          (cobj (if w64 (xa-fs-coff-build-obj code-bytes trelocs lay leaves leaf-align ro-pack
-                         (xa-fs-collect-used-exts trelocs ext-set trap-sym (and has-oob (not (eq trap-mode 'inline)))) ext-set emit-sigs-p (xa-w64-unwinds w-ps lay nil) (vec-ref cfg 45)) nil))
-         (sobj (cond (w64 (car cobj)) ((stringp out-obj) (xa-fs-s3-static-obj cfg enc has-oob lay ro-pack)) (t nil)))
+                         (xa-fs-collect-used-exts trelocs ext-set trap-sym (and has-oob (not (eq trap-mode 'inline)))) ext-set emit-sigs-p (xa-w64-unwinds w-ps lay nil) (vec-ref cfg 46)) nil))
+         (sobj (cond (w64 (car cobj)) ((stringp out-obj) (xa-fs-s3-static-obj-ex cfg enc has-oob lay ro-pack leaves ext-leaves ext-set emit-sigs-p structs)) (t nil)))
          (ro-opt (vec-ref cfg 38))
-         (ro-phys-opt (vec-ref cfg 40))
-         (smap-p (vec-ref cfg 41))
-         (has-ro (fx> (len (nth 0 ro-pack)) 0))
+         (ro-phys-opt (vec-ref cfg 40)) (smap-p (vec-ref cfg 41))
+         (has-ro (or (fx> (len (nth 0 ro-pack)) 0) (pairp (xa-fs-s3-ro-pack-pts ro-pack))))
          (macho-obj (if (and (stringp out-obj) (null sobj) (xa-tgt-apple-p td))
                       (xa-fs-build-macho-obj td code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym
-                        (xa-fs-layout-to-ldefs lay nil) (xa-fs-layout-to-gdefs-sig lay leaves hidden-p emit-sigs-p 'macho nil)
+                        (xa-fs-layout-to-ldefs lay nil) (xa-fs-layout-to-gdefs-sig-stbl lay leaves hidden-p emit-sigs-p 'macho stbl nil)
                         leaf-align (vec-ref cfg 22) (vec-ref cfg 23) ro-pack ext-set)
                       nil))
          (elf-pair
@@ -2203,7 +2201,7 @@
                                 (error "freestanding: --rodata-addr/--rodata-phys-addr require non-empty .rodata or --embed-blob")))
                         (ap (xa-fs-validate-elf-addrs (vec-ref cfg 19) (vec-ref cfg 20) (len flat-bytes) is-x64))
                         (eb (xa-fs-build-elf is-x64 flat-bytes lay oob-off leaf-align (car ap) (cdr ap) eoff)))
-                   (cons eb (list (list 5 (car ap) (cdr ap) (len flat-bytes) (len flat-bytes)))))
+                   (list eb (list (list 5 (car ap) (cdr ap) (len flat-bytes) (len flat-bytes))) (nth 0 ro-pack) (nth 1 ro-pack)))
                  (let* ((full-ir (if (and has-oob (eq trap-mode 'inline))
                                    (xa-append-fast flat-ir
                                      (if is-x64
@@ -2214,13 +2212,16 @@
                    (xa-fs-s3-build-elf-multiseg is-x64 full-ir exp-sz lay oob-off leaf-align
                      ro-pack (vec-ref cfg 19) (vec-ref cfg 20) ro-opt ro-phys-opt eoff))))))
          (elf-man (if (null elf-pair) nil
-                    (xa-fs-s3-build-elf-manifest (xa-tgt-name td) leaf-align (vec-ref cfg 21) lay oob-off is-x64 ro-pack (cdr elf-pair))))
+                    (xa-fs-s3-build-elf-manifest (xa-tgt-name td) leaf-align (vec-ref cfg 21) lay oob-off is-x64
+                      (list (nth 2 elf-pair) (nth 3 elf-pair)) (nth 1 elf-pair))))
          (want-sym (and (stringp emit-sym) (fx> (len emit-sym) 0)))
          (outs nil)
          (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p size-t-p (vec-ref cfg 34) (not is-x64))) outs) outs))
          (outs (if (stringp emit-mir)
-                 (cons (cons emit-mir (xa-fs-s3-mir (if w64 (xa-w64-mir w-ps leaves lfuncs ext-leaves (nth 1 ro-pack)) (xa-fs-build-mir isa prepped leaves lfuncs ext-leaves (cdr (vec-ref cfg 27)) (or (vec-ref cfg 35) (vec-ref cfg 37)) smap-p elf-man)) ro-pack)) outs)
-                 outs))
+                 (let ((mir (if w64 (xa-fs-s3-mir (xa-w64-mir w-ps leaves lfuncs ext-leaves (nth 1 ro-pack)) ro-pack)
+                              (xa-fs-s3-mir-ex2 (xa-fs-build-mir isa prepped leaves lfuncs ext-leaves (cdr (vec-ref cfg 27)) (or (vec-ref cfg 35) (vec-ref cfg 37)) smap-p elf-man stbl
+                                                  (xa-fs-s3-aa-fn-set sctx structs leaves prepped is-x64)) ro-pack sctx structs leaves ext-leaves lay prepped))))
+                   (cons (cons emit-mir mir) outs)) outs))
          (outs (if want-sym
                  (let* ((mo (if (and (stringp sobj) (xa-tgt-apple-p td)) sobj macho-obj))
                         (sym-pair (if (stringp mo) (xa-fs-macho-extract-symmap-info mo) (cons code-bytes (if w64 (xa-fs-coff-symmap-rels (cdr cobj) nil) r4s))))
@@ -2232,9 +2233,9 @@
          (outs (if (stringp out-obj)
                  (cons (cons out-obj
                          (cond ((stringp sobj) sobj) ((stringp macho-obj) macho-obj) (t
-                           (xa-fs-build-obj isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym lay leaves sec-name leaf-align hidden-p emit-sigs-p ro-pack ext-set))))
+                           (xa-fs-build-obj isa code-bytes trelocs r4s oob-off has-oob trap-mode trap-sym lay leaves sec-name leaf-align hidden-p emit-sigs-p ro-pack ext-set stbl))))
                        outs) outs))
-         (outs (if (not (null elf-pair)) (cons (cons out-elf (car elf-pair)) outs) outs)))
+         (outs (if (not (null elf-pair)) (cons (cons out-elf (nth 0 elf-pair)) outs) outs)))
     (reverse outs)))
 
 ;; Return `t` when AIR-L op `op` accepts a non-imm32 `i64` immediate suitable for freestanding loop hoisting on `is-x64`.
@@ -2584,7 +2585,7 @@
          (meta (xa-fs-scan-src-meta forms sym-pfx allow-fp is-wasm (map) nil nil))
          (structs (car meta))
          (leaves (cdr meta))
-         (ext-leaves (xa-fs-scan-ext-leaves forms allow-fp (xa-w64-td-p td) nil))
+         (ext-leaves (xa-fs-scan-ext-leaves-stbl forms allow-fp (xa-fs-structs-to-stbl structs (map)) (xa-w64-td-p td) nil))
          (_exwasm (if (and is-wasm (pairp ext-leaves))
                     (error "freestanding: extern-leaf is not supported on wasm32-none") t))
          (_exout (if (and (pairp ext-leaves)
@@ -2596,9 +2597,8 @@
          (blobs-pr (xa-fs-s3-load-blobs (vec-ref cfg 39) (map) nil))
          (ro-res (xa-fs-s3-merge-blobs-ro forms (xa-air-rt-s-collect-rodata forms) (car blobs-pr) (cdr blobs-pr) leaves))
          (ro-raw (nth 0 ro-res))
-         (sctx (xa-fs-s3-prepare forms cfg leaves))
-         (_exst (if (and (xa-fs-s3-has-p sctx) (or (pairp ext-leaves) (vec-ref cfg 44)))
-                  (error "freestanding: static storage cannot be combined with extern-leaf or --emit-leaf-sigs") t))
+         (sctx (xa-fs-s3-prepare-ex forms cfg leaves structs ro-res))
+         (_exst (if (and (xa-w64-td-p td) (pairp ext-leaves) (xa-fs-s3-has-p sctx)) (xa-fs-s3-w64-reject "static storage in a module with extern-leaf") t))
          (ro-pack (xa-fs-s3-ro-pack (xa-fs-pack-rodata ro-raw) sctx))
          (ext-set (xa-fs-validate-ext-syms ext-leaves leaves (nth 3 ro-pack) trap-mode trap-sym))
          (allow-br (vec-ref cfg 35)) (max-stk (vec-ref cfg 36)) (check-stk (or allow-br (vec-ref cfg 37)))
@@ -2623,7 +2623,7 @@
              (t (xa-fs-p3-certify-native-stack lmod (nth 0 cres) leaves-f cg-info is-x64 max-stk))))
          (outs (if is-wasm
                  (xa-fs-build-wasm-outputs cfg structs leaves-f cres)
-                 (xa-fs-build-outputs cfg structs leaves-f (xa-air-mod-funcs lmod) (nth 0 cres) (nth 1 cres) (nth 2 cres) (nth 3 cres) ro-pack (nth 4 cres) (nth 5 cres) ext-leaves (nth 6 cres))))
+                 (xa-fs-build-outputs cfg structs leaves-f (xa-air-mod-funcs lmod) (nth 0 cres) (nth 1 cres) (nth 2 cres) (nth 3 cres) ro-pack (nth 4 cres) (nth 5 cres) ext-leaves (nth 6 cres) sctx)))
          (staged (xa-fs-stage-files outs (sub (xa-xif-sha256-hex (sys-random-bytes 16)) 0 16) 0 nil))
          (_pub (xa-fs-publish-staged staged)))
     0))

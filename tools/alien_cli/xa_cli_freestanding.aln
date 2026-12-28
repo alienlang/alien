@@ -88,7 +88,9 @@
     (print "  --allow-wasm-grow         Permit (wasm-memory-grow pages) on wasm32-none (memory.grow stays forbidden by default)")
     (print "  --allow-wasm-atomics      Emit native Wasm32 0xFE atomic opcodes + target feature +atomics on wasm32-none")
     (print "  --tsan-atomics            Instrument Typed Alien-S atomics/fences with C11 __tsan_atomic* calls (--out-obj only)")
-    (print "  --allow-extern-leaf <s..> Authorize external Typed Alien-S call-leaf symbols (<sym[:ngpr[:gpr|fp[:nfp]]],...>, repeatable)")
+    (print "  --allow-extern-leaf <s..> Authorize external Typed Alien-S call-leaf symbols (<sym[:ngpr[:gpr|fp[:nfp]]][:bM],...>, repeatable;")
+    (print "                            bit i of :bM lets GPR argument i take a :borrowed slice or (ptr S), e.g. sym:b1)")
+    (print "  --allow-extern-object <s> Authorize external objects / linker symbols (<sym:size:align[:mut][:linker],...>, repeatable)")
     (print "  --emit-leaf-sigs          Emit hidden zero-size xa_leafsig_* link-time ABI companion symbols on public defs (--out-obj only)")
     (print "  --ir-verify-bin <path>    Path to native alien-ir-verify binary for --verify-ir (wasm32-none: --verify-wasm-fs .o audit)")
     (print "  --source <file[:d1,...]>  Repeatable multi-source input for --lean --alien-s (excludes --file)")
@@ -124,6 +126,7 @@
     ((equal k "quoted-defs-rev") "--quoted-def")
     ((equal k "embed-blobs-rev") "--embed-blob")
     ((equal k "allow-extern-leaf-rev") "--allow-extern-leaf")
+    ((equal k "allow-extern-object-rev") "--allow-extern-object")
     ((equal k "sources-rev") "--source")
     ((equal k "debug-prefix-map-rev") "--debug-prefix-map")
     ((equal k "target-set") "--target")
@@ -171,7 +174,7 @@
       (equal k "hidden")
       (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32") (equal k "allow-syscall")
       (equal k "allow-static-mut") (equal k "allow-tls") (equal k "allow-wasm-grow") (equal k "allow-wasm-atomics") (equal k "tsan-atomics") (equal k "tls-model") (equal k "export-dll")
-      (equal k "allow-extern-leaf-rev") (equal k "emit-leaf-sigs")
+      (equal k "allow-extern-leaf-rev") (equal k "allow-extern-object-rev") (equal k "emit-leaf-sigs")
       (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
 
@@ -194,7 +197,7 @@
                       "embed-blobs-rev" "smap" "section" "sym-prefix" "leaf-align" "trap-mode"
                       "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-syscall"
                       "allow-static-mut" "allow-tls" "allow-wasm-grow" "allow-wasm-atomics" "tsan-atomics" "tls-model" "export-dll"
-                      "allow-extern-leaf-rev" "emit-leaf-sigs" "ir-verify-bin")))
+                      "allow-extern-leaf-rev" "allow-extern-object-rev" "emit-leaf-sigs" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
                 (list "sources-rev" "standalone-leaves" "slice-roots" "roots" "emit-prelude" "import-prelude"
                       "prelude-module" "mmio-model" "isa-oracle" "model-unchecked-as-checked"
@@ -239,9 +242,9 @@
       (t (cat "invalid --trap-mode value: " tm " (expected inline, extern, or sym:<NAME>)")))))
 
 ;; First active option Typed Alien-S rejects on Windows COFF: Linux system calls, ELF TLS, ThreadSanitizer hooks, custom code
-;; sections and embedded blobs have no Win64 form. Returns its flag spelling, or nil.
+;; sections, embedded blobs and external objects have no Win64 form. Returns its flag spelling, or nil.
 (def- xac-fs-win64-flag ((opts xac-Opts)) -> any
-  (xac-first-active-key opts (list "allow-syscall" "allow-tls" "tls-model" "tsan-atomics" "section" "embed-blobs-rev" "smap" "allow-priv-isa")))
+  (xac-first-active-key opts (list "allow-syscall" "allow-tls" "tls-model" "tsan-atomics" "section" "embed-blobs-rev" "allow-extern-object-rev" "smap" "allow-priv-isa")))
 
 ;; `--hidden` diagnostic for target `tgt`, shared by hosted and Typed Alien-S builds.
 (def xac-hidden-target-err ((tgt str)) -> str
@@ -317,6 +320,7 @@
       ((and wasm-none-p (get opts "allow-crc32")) "--allow-crc32 is not supported on wasm32-none")
       ((and wasm-none-p (not (null (get opts "emit-mir")))) "--emit-mir is not supported on wasm32-none")
       ((and wasm-none-p (not (null al-raw))) "--allow-extern-leaf is not supported on wasm32-none")
+      ((and wasm-none-p (not (null (get opts "allow-extern-object-rev")))) "--allow-extern-object is not supported on wasm32-none")
       ((and wasm-none-p (get opts "emit-leaf-sigs")) "--emit-leaf-sigs is not supported on wasm32-none")
       ((and (not has-obj) (get opts "emit-leaf-sigs")) "--emit-leaf-sigs requires --out-obj")
       ((not (null al-err)) al-err)
@@ -556,7 +560,8 @@
                  "--lib" (get opts "lib"))
                "--freestanding" (get opts "freestanding")))
          (r2a (xac-fs-push-rep r1 "--quoted-def" (reverse (map-get-or opts "quoted-defs-rev" nil))))
-         (r2 (xac-fs-push-rep r2a "--embed-blob" (reverse (map-get-or opts "embed-blobs-rev" nil))))
+         (r2b0 (xac-fs-push-rep r2a "--embed-blob" (reverse (map-get-or opts "embed-blobs-rev" nil))))
+         (r2 (xac-fs-push-rep r2b0 "--allow-extern-object" (reverse (map-get-or opts "allow-extern-object-rev" nil))))
          (opt-f (cond ((get opts "opt-size") "-Os") ((get opts "o2") "-O2") (t "-O1")))
          (lse-v (get opts "a64-lse"))
          (r2b (cond ((equal lse-v "on") (cons "--a64-lse" r2))
@@ -645,34 +650,58 @@
              (if (fx> nv mx) -1 (xac-fs-parse-uint-max s (fx+ i 1) n nv mx)))
            -1)))))
 
-;; Parse one `--allow-extern-leaf` token `sym[:ngpr[:gpr|fp|f32|f64[:nfp]]]` into `{sym -> (vec ngpr ret-cls nfp)}`.
+;; Parse optional `:b<M>` borrowed bitmask suffix from token part `p` (`-1` if not `:b*`, `-2` if invalid).
+(def- xac-fs-parse-bmask-part ((p str)) -> i64
+  (if (and (fx>= (len p) 2) (fx= (byte p 0) 98))
+    (let ((v (xac-fs-parse-uint-max (sub p 1 (len p)) 0 (fx- (len p) 1) 0 65535)))
+      (if (fx< v 0) -2 v))
+    -1))
+
+;; Split colon-separated parts of one `--allow-extern-leaf` token into non-empty strings (nil on empty segment).
+(def- xac-fs-split-colon ((s str) (i i64) (st i64) (n i64) (acc xac-StrList)) -> any
+  (cond
+    ((fx>= i n) (let ((p (sub s st n))) (if (fx= (len p) 0) nil (reverse (cons p acc)))))
+    ((fx= (byte s i) 58)
+     (let ((p (sub s st i))) (if (fx= (len p) 0) nil (xac-fs-split-colon s (fx+ i 1) (fx+ i 1) n (cons p acc)))))
+    (t (xac-fs-split-colon s (fx+ i 1) st n acc))))
+
+;; Parse optional `:ngpr[:ret[:nfpr]][:bM]` fields after `sym` into `(xac-Result (vec ngpr ret nfp bmask))`.
+(def- xac-fs-parse-allow-fields ((sym str) (ps xac-StrList) (tok str) (m (map str any))) -> (xac-Result any)
+  (let* ((rev (reverse ps))
+         (bm0 (if (pairp rev) (xac-fs-parse-bmask-part (car rev)) -1))
+         (core (if (fx>= bm0 0) (reverse (cdr rev)) ps))
+         (cn (len core)))
+    (cond
+      ((fx= bm0 -2) (cons nil (cat "invalid --allow-extern-leaf borrowed mask (expected :b0..:b65535): " tok)))
+      ((fx> cn 3) (cons nil (cat "invalid --allow-extern-leaf entry: " tok)))
+      (t
+       (let* ((ng (if (fx>= cn 1) (xac-fs-parse-uint-max (nth 0 core) 0 (len (nth 0 core)) 0 16) -1))
+              (rs0 (if (fx>= cn 2) (nth 1 core) ""))
+              (rs (if (or (equal rs0 "f32") (equal rs0 "f64")) "fp" rs0))
+              (r-ok (or (fx< cn 2) (equal rs "gpr") (equal rs "fp")))
+              (nf (if (fx>= cn 3) (xac-fs-parse-uint-max (nth 2 core) 0 (len (nth 2 core)) 0 8) -1))
+              (ubm (if (fx>= bm0 0) bm0 0)))
+         (cond
+           ((and (fx>= cn 1) (fx< ng 0)) (cons nil (cat "invalid --allow-extern-leaf GPR count (expected 0..16): " tok)))
+           ((not r-ok) (cons nil (cat "invalid --allow-extern-leaf entry: " tok)))
+           ((and (fx>= cn 3) (fx< nf 0)) (cons nil (cat "invalid --allow-extern-leaf FP count (expected 0..8): " tok)))
+           (t (let ((pv (vec ng rs nf ubm)))
+                (if (and (has m sym) (not (equal (get m sym) pv)))
+                  (cons nil (cat "conflicting --allow-extern-leaf entry for: " sym))
+                  (cons t (put m sym pv)))))))))))
+
+;; Parse one `--allow-extern-leaf` token `sym[:ngpr[:gpr|fp|f32|f64[:nfp]]][:bM]` into `{sym -> (vec ngpr ret-cls nfp bmask)}`.
 (def- xac-fs-parse-allow-one ((tok str) (m (map str any))) -> (xac-Result any)
   (let* ((n (len tok)) (col (xac-fs-find-byte tok 0 n 58)))
     (cond
       ((fx= n 0) (cons nil "invalid --allow-extern-leaf: empty symbol entry"))
       ((fx>= col 0)
-       (let* ((sym (sub tok 0 col))
-              (col2 (xac-fs-find-byte tok (fx+ col 1) n 58))
-              (col3 (if (fx< col2 0) -1 (xac-fs-find-byte tok (fx+ col2 1) n 58)))
-              (ns (sub tok (fx+ col 1) (if (fx< col2 0) n col2)))
-              (rs0 (if (fx< col2 0) "" (sub tok (fx+ col2 1) (if (fx< col3 0) n col3))))
-              (rs (cond ((or (equal rs0 "f32") (equal rs0 "f64")) "fp") (t rs0)))
-              (r-ok (or (fx< col2 0) (equal rs "gpr") (equal rs "fp")))
-              (fs (if (fx< col3 0) "" (sub tok (fx+ col3 1) n)))
-              (nf (cond ((fx< col3 0) -1) ((fx= (len fs) 0) -2) (t (xac-fs-parse-uint-max fs 0 (len fs) 0 8)))))
-         (if (or (fx= (len ns) 0) (not r-ok) (not (xac-fs-ext-sym-ok-p sym)))
+       (let ((ps (xac-fs-split-colon tok 0 0 n nil)))
+         (if (or (null ps) (not (xac-fs-ext-sym-ok-p (car ps))))
            (cons nil (cat "invalid --allow-extern-leaf entry: " tok))
-           (let ((ng (xac-fs-parse-uint-max ns 0 (len ns) 0 16)))
-             (cond
-               ((fx< ng 0) (cons nil (cat "invalid --allow-extern-leaf GPR count (expected 0..16): " tok)))
-               ((fx= nf -2) (cons nil (cat "invalid --allow-extern-leaf entry: " tok)))
-               ((and (fx>= col3 0) (fx< nf 0)) (cons nil (cat "invalid --allow-extern-leaf FP count (expected 0..8): " tok)))
-               (t (let ((pv (vec ng rs nf)))
-                    (if (and (has m sym) (not (equal (get m sym) pv)))
-                      (cons nil (cat "conflicting --allow-extern-leaf entry for: " sym))
-                      (cons t (put m sym pv))))))))))
+           (xac-fs-parse-allow-fields (car ps) (cdr ps) tok m))))
       ((not (xac-fs-ext-sym-ok-p tok)) (cons nil (cat "invalid or reserved --allow-extern-leaf symbol: " tok)))
-      (t (let ((pv (vec -1 "" -1)))
+      (t (let ((pv (vec -1 "" -1 0)))
            (if (and (has m tok) (not (equal (get m tok) pv)))
              (cons nil (cat "conflicting --allow-extern-leaf entry for: " tok))
              (cons t (put m tok pv))))))))
@@ -696,15 +725,18 @@
                 (xac-fs-parse-allow-csv s 0 (len s) m))))
       (if (null (car r)) r (xac-fs-parse-allow-ext-list (cdr items) (cdr r))))))
 
-;; Count `(cons ngpr nfp)` of an `(extern-leaf ...)` param list (`slice`=2 GPR, `f32`/`f64`=1 FP, `i64`/`u64`/`ptr`=1 GPR).
-(def- xac-fs-ext-param-counts ((ps list) (ngpr i64) (nfp i64)) -> (pair i64 i64)
+;; Count `#(ngpr nfp bor-mask ptr-mask)` of an `(extern-leaf ...)` param list (`slice`=2 GPR, `f32`/`f64`=1 FP, `i64`/`u64`/`ptr`=1 GPR).
+;; `ptr-mask` has the `:borrowed` arguments that are one-word pointers.
+(def- xac-fs-ext-param-counts ((ps list) (ngpr i64) (nfp i64) (bm i64) (pm i64)) -> (vec i64)
   (if (not (pairp ps))
-    (cons ngpr nfp)
-    (let* ((p (car ps)) (ty (if (and (pairp p) (pairp (cdr p))) (nth 1 p) nil)))
+    (vec ngpr nfp bm pm)
+    (let* ((p (car ps)) (ty (if (and (pairp p) (pairp (cdr p))) (nth 1 p) nil))
+           (bor (and (pairp p) (fx= (len p) 3) (symbolp (nth 2 p)) (equal (symbol-to-string (nth 2 p)) ":borrowed")))
+           (bm1 (if bor (fxor bm (fxshl 1 ngpr)) bm)))
       (cond
-        ((or (eq ty 'f32) (eq ty 'f64)) (xac-fs-ext-param-counts (cdr ps) ngpr (fx+ nfp 1)))
-        ((and (pairp ty) (eq (car ty) 'slice)) (xac-fs-ext-param-counts (cdr ps) (fx+ ngpr 2) nfp))
-        (t (xac-fs-ext-param-counts (cdr ps) (fx+ ngpr 1) nfp))))))
+        ((or (eq ty 'f32) (eq ty 'f64)) (xac-fs-ext-param-counts (cdr ps) ngpr (fx+ nfp 1) bm pm))
+        ((and (pairp ty) (eq (car ty) 'slice)) (xac-fs-ext-param-counts (cdr ps) (fx+ ngpr 2) nfp bm1 pm))
+        (t (xac-fs-ext-param-counts (cdr ps) (fx+ ngpr 1) nfp bm1 (if bor (fxor pm (fxshl 1 ngpr)) pm)))))))
 
 ;; Extract `{lsym -> (vec ngpr ret-cls nfp)}` from parsed Typed Alien-S forms, failing closed on malformed or duplicate `extern-leaf`.
 (def- xac-fs-collect-ext-specs ((forms list) (m (map str any)) (order xac-StrList)) -> (xac-Result any)
@@ -729,9 +761,9 @@
                  (cons nil (cat "malformed (extern-leaf ...) signature for: " lsym)))
                 ((has m lsym)
                  (cons nil (cat "duplicate (extern-leaf ...) declaration for: " lsym)))
-                (t (let ((cnts (xac-fs-ext-param-counts ps 0 0)))
+                (t (let ((cnts (xac-fs-ext-param-counts ps 0 0 0 0)))
                      (xac-fs-collect-ext-specs (cdr forms)
-                       (put m lsym (vec (car cnts) rcls (cdr cnts)))
+                       (put m lsym (vec (at cnts 0) rcls (at cnts 1) (at cnts 2) (at cnts 3)))
                        (cons lsym order))))))))
         (xac-fs-collect-ext-specs (cdr forms) m order)))))
 
@@ -830,7 +862,9 @@
     (let* ((lsym (car order)) (sp (get src-m lsym)) (s-ng (at sp 0)) (s-ret (at sp 1)) (s-nf (at sp 2)))
       (if (not (has allow-m lsym))
         (cons nil (cat "extern-leaf '" lsym "' is not authorized by --allow-extern-leaf"))
-        (let* ((ap (get allow-m lsym)) (u-ng (at ap 0)) (u-ret (at ap 1)) (u-nf (at ap 2)))
+        (let* ((ap (get allow-m lsym)) (u-ng (at ap 0)) (u-ret (at ap 1)) (u-nf (at ap 2))
+               (u-bm (if (fx> (vec-len ap) 3) (at ap 3) 0))
+               (s-bm (if (fx> (vec-len sp) 3) (at sp 3) 0)) (s-pm (if (fx> (vec-len sp) 4) (at sp 4) 0)))
           (cond
             ((and (fx>= u-ng 0) (not (fx= u-ng s-ng)))
              (cons nil (cat "--allow-extern-leaf GPR count mismatch for '" lsym "': allowed " (str u-ng) ", source declares " (str s-ng))))
@@ -838,8 +872,10 @@
              (cons nil (cat "--allow-extern-leaf return class mismatch for '" lsym "': allowed " u-ret ", source declares " s-ret)))
             ((and (fx>= u-nf 0) (not (fx= u-nf s-nf)))
              (cons nil (cat "--allow-extern-leaf FP count mismatch for '" lsym "': allowed " (str u-nf) ", source declares " (str s-nf))))
+            ((not (fx= (fxand s-bm (fxxor u-bm 65535)) 0))
+             (cons nil (cat "--allow-extern-leaf borrowed mask mismatch for '" lsym "': allowed :b" (str u-bm) ", source declares :b" (str s-bm))))
             (t (xac-fs-check-ext-allow (cdr order) src-m allow-m
-                 (cons (cat lsym ":" (str s-ng) ":" s-ret ":" (str s-nf)) acc)))))))))
+                 (cons (cat lsym ":" (str s-ng) ":" s-ret ":" (str s-nf) (if (fx> u-bm 0) (cat ":b" (str u-bm)) "") (if (fx> s-pm 0) (cat ":p" (str s-pm)) "")) acc)))))))))
 
 ;;; Win64 import policy `<sym>:win64:<slots>:<ret>:<h16>`: one letter per positional slot (`i` for integers and pointers, `s`
 ;;; for `f32`, `d` for `f64`, `ii` for a slice, `-` for none), the return letter, and the expected companion digest.
@@ -957,7 +993,7 @@
       (xac-push-opt-flag
         (xac-push-opt-flag
           (xac-push-opt-flag
-            (xac-push-opt-kv (xac-push-opt-kv (xac-push-opt-kv r0 "--obj-file" obj-path) "--android-api" (get opts "android-api"))
+            (xac-push-opt-kv (xac-push-opt-kv (xac-push-opt-kv (xac-push-opt-kv r0 "--obj-file" obj-path) "--sym-prefix" (if (null obj-path) nil (get opts "sym-prefix"))) "--android-api" (get opts "android-api"))
               "--tls-model" (get opts "tls-model"))
             "--allow-static-mut" (get opts "allow-static-mut"))
           "--allow-tls" (get opts "allow-tls"))
@@ -984,7 +1020,8 @@
            (r6 (xac-push-opt-kv r5 "--max-stack-bytes" (get opts "max-stack-bytes")))
            (r7 (xac-push-opt-flag r6 "--allow-crc32" (get opts "allow-crc32")))
            (r8 (xac-push-opt-kv r7 "--allow-extern-leaf" ext-arg))
-           (ex (sys-exec (reverse (xac-push-opt-flag r8 "--allow-syscall" (get opts "allow-syscall"))) ""))
+           (r8b (xac-fs-push-rep r8 "--allow-extern-object" (reverse (map-get-or opts "allow-extern-object-rev" nil))))
+           (ex (sys-exec (reverse (xac-push-opt-flag r8b "--allow-syscall" (get opts "allow-syscall"))) ""))
            (rc (nth 0 ex))
            (out (nth 1 ex))
            (err (nth 2 ex))

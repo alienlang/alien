@@ -1,0 +1,1065 @@
+;;; tests/ir_verify/xa_irv_tests_fs_array_fuzz.aln -- Differential fuzzer for the S3-8a MIR verifier.
+;;; Generates random x86-64 and AArch64 MIR modules (guards, loops, spills, partial and indexed stack stores, calls with
+;;; and without headers, FP/SIMD moves, atomics, atomics hooks, system calls, system registers, string instructions, extern
+;;; leaves and objects, pointer tables, link-ranges, jump tables, and arithmetic on the stack pointer), verifies each one, and runs every accepted module in an interpreter
+;;; that gives each word the exact provenance of the pointers it was computed from, in memory and in system registers too. An
+;;; access through a pointer-derived word outside its object, to a read-only object, or through a null pointer is an unsound
+;;; accept, and so is handing a tracked pointer to the kernel or a system register.
+;;; `alien-ir-verify --selftest` runs a small fixed-seed sample; `--fs-array-fuzz <seed>:<count>` runs any range.
+
+;;; ---- Random Choices ----
+;;; A seed is a 30-bit integer. `xaz-s` derives an independent seed and `xaz-n` a number below `n`.
+
+(def- xaz-mix ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxand x 1073741823) 268435399) 1152921504606846975)) (b (fxxor (fxand a 1073741823) (fxshr a 29))))
+    (fxand (fxxor b (fxshr (fx* (fxand b 1073741823) 178956971) 27)) 1073741823)))
+(def- xaz-s ((s i64) (k i64)) -> i64 (xaz-mix (fx+ (fx* (xaz-mix s) 31) (fx+ (fx* k 7919) 17))))
+(def- xaz-n ((s i64) (n i64)) -> i64 (fxmod (fxshr (xaz-mix (fx+ s 77)) 3) n))
+(def- xaz-p ((s i64) (pct i64)) -> bool (fx< (xaz-n s 100) pct))
+(def- xaz-pick ((s i64) (xs list)) -> any (nth (xaz-n s (xav-list-len xs)) xs))
+
+;;; ---- Instruction Selection ----
+;;; Generators use virtual registers 0..9: 0..5 are the first six arguments, 6 is the x86-64 return register, and 9 is
+;;; callee-saved.
+
+(def- xaz-r ((x bool) (v i64)) -> i64 (nth v (if x '(7 6 2 1 8 9 0 10 11 3) '(0 1 2 3 4 5 9 10 11 19))))
+(def- xaz-ret ((x bool)) -> i64 (if x 6 0))
+(def- xaz-cc ((x bool) (c i64)) -> str (nth c (if x '("l" "ge" "g" "le" "b" "ae" "a" "be" "e" "ne" "s" "ns") '("lt" "ge" "gt" "le" "cc" "cs" "hi" "ls" "eq" "ne" "mi" "pl"))))
+(def- xaz-lbl ((x bool) (l i64)) -> list (list (if x 0 'lbl) l))
+(def- xaz-br ((x bool) (c i64) l) -> list (list (if x 5 'bcond) (xaz-cc x c) l))
+(def- xaz-jmp ((x bool) l) -> list (list (if x 7 'b) l))
+(def- xaz-mov ((x bool) (d i64) (s i64)) -> list (list (if x 1 'mov-rr) (xaz-r x d) (xaz-r x s)))
+(def- xaz-movi ((x bool) (d i64) k) -> list
+  (let ((r (xaz-r x d)))
+    (cond (x (list (list 4 r k))) ((and (>= k 0) (< k 65536)) (list (list 'movz r k 0))) ((and (< k 0) (> k -65536)) (list (list 'movn r (- -1 k) 0)))
+          (t (let ((u (mod k 18446744073709551616)))
+               (list (list 'movz r (mod u 65536) 0) (list 'movk r (mod (/ u 65536) 65536) 1) (list 'movk r (mod (/ u 4294967296) 65536) 2) (list 'movk r (/ u 281474976710656) 3)))))))
+(def- xaz-addi ((x bool) (d i64) (s i64) (k i64)) -> list
+  (let ((a (xaz-r x d)) (b (xaz-r x s))) (cond (x (list 14 a b k)) ((fx>= k 0) (list 'add-i a b (fxand k 4095))) (t (list 'sub-i a b (fxand (fx- 0 k) 4095))))))
+(def- xaz-cmpi ((x bool) (r i64) (k i64)) -> list
+  (list (if x 10 'cmp-i)
+    (xaz-r x r)
+    (cond
+      (x k)
+      ((fx< k 0) 0)
+      (t (fxand k 4095)))))
+(def- xaz-cmpr ((x bool) (a i64) (b i64)) -> list (list (if x 22 'cmp-r) (xaz-r x a) (xaz-r x b)))
+;; `d = a op b` as a list.
+(def- xaz-op2 ((x bool) (o i64) (d i64) (a i64) (b i64)) -> list
+  (let ((rd (xaz-r x d))
+        (ra (xaz-r x a))
+        (rb (xaz-r x b)))
+    (cond
+      ((not x)
+       (list (list (nth o '(add-r sub-r and-r orr-r eor-r mul)) rd ra rb)))
+      ((and (fx= d b) (not (fx= d a)))
+       (list (list (nth o '(23 26 26 25 27 37)) rd ra)))
+      (t
+       (let ((op (list (nth o '(23 24 26 25 27 37)) rd rb))) (if (fx= d a) (list op) (list (list 1 rd ra) op)))))))
+;; Shift by `k`, which may be zero: on x86-64 that leaves the flags alone.
+(def- xaz-shift ((x bool) (o i64) (d i64) (k i64)) -> list
+  (let ((r (xaz-r x d))) (if x (list (nth o '(34 35 36)) r k) (case o (0 (list 'ubfm r r (fxand (fx- 64 k) 63) (fx- 63 k))) (1 (list 'ubfm r r k 63)) (else (list 'sbfm r r k 63))))))
+(def- xaz-low ((x bool) (d i64) (bits i64)) -> list (if x (list 31 (xaz-r x d) (fx- (fxshl 1 bits) 1)) (list 'and-bm (xaz-r x d) (xaz-r x d) 0 (fx- bits 1))))
+(def- xaz-align ((x bool) (d i64) (bits i64)) -> list
+  (if x (list 31 (xaz-r x d) (fx- 0 (fxshl 1 bits))) (list 'and-bm (xaz-r x d) (xaz-r x d) (fx- 64 bits) (fx- 63 bits))))
+;; Physical-register memory access `[b + k]` of width index `w` (1, 2, 4, 8 bytes).
+(def- xaz-ld ((x bool) (d i64) (b i64) (k i64) (w i64)) -> list
+  (if x (list (nth w '(38 245 135 2)) d b k) (list (nth w (if (fx= (fxand k (fx- (fxshl 1 w) 1)) 0) '(ldr-b ldr-h ldr-w ldr-x) '(ldur-b ldur-h ldur-w ldur-x))) d b k)))
+(def- xaz-st ((x bool) (b i64) (k i64) (s i64) (w i64)) -> list
+  (if x (list (nth w '(39 144 136 3)) b k s) (list (nth w (if (fx= (fxand k (fx- (fxshl 1 w) 1)) 0) '(str-b str-h str-w str-x) '(stur-b stur-h stur-w stur-x))) s b k)))
+;; Indexed access `[b + i * scale]` of width index `w`, scaled by the width when `sc`.
+(def- xaz-ldx ((x bool) (d i64) (b i64) (i i64) (w i64) (sc bool)) -> list
+  (if x (case w (0 (list 40 d b i 0)) (1 (list 246 d b i 0)) (2 (list (if sc 42 247) d b i 0)) (else (list (if sc 44 187) d b i 0))) (list (nth w '(ldr-rb ldr-rh ldr-rw ldr-rx)) d b i (if (and sc (fx> w 0)) 1 0))))
+(def- xaz-stx ((x bool) (b i64) (i i64) (s i64) (w i64) (sc bool)) -> list
+  (if x (case w (0 (list 41 b i s 0)) (1 (list 389 b i s 0)) (2 (list (if sc 43 248) b i s 0)) (else (list (if sc 45 188) b i s 0))) (list (nth w '(str-rb str-rh str-rw str-rx)) s b i (if (and sc (fx> w 0)) 1 0))))
+;; `add`, `sub`, `or`, `and`, or `xor [b + i + k], r` on 8 bytes.
+(def- xaz-rmwx ((s i64) (b i64) (i i64) (r i64) (k i64)) -> list (list 190 b i r k (xaz-pick s '(23 23 24 25 26 27))))
+(def- xaz-sp ((x bool)) -> i64 (if x 4 31))
+
+;;; ---- Program Generator ----
+;;; Context `g`: `#(x64 frame-bytes helpers struct-size labels depth leaf-p heavy chain)`. Half of the modules are `heavy`: most
+;;; functions lack a header, and calls, labelled objects, and the callee-saved register are common, so that a value crosses
+;;; several functions which know nothing about it. In a chain, `chain` is the function's role in `xaz-deep`, and it does little else.
+
+(def- xaz-ks () -> list '(0 1 7 8 15 16 24 25 31 32 33 40 41 48 64 -1 -8 -32))
+(def- xaz-reg ((s i64)) -> i64 (cond ((xaz-p (xaz-s s 9) 12) 9) ((xaz-p s 75) (xaz-n (xaz-s s 1) 5)) (t (xaz-n (xaz-s s 2) 10))))
+(def- xaz-disp ((s i64)) -> i64
+  (cond
+    ((xaz-p s 80) (fx* 8 (xaz-n (xaz-s s 1) 5)))
+    ((xaz-p (xaz-s s 2) 50) (xaz-n (xaz-s s 3) 48))
+    (t (fx- 0 (xaz-n (xaz-s s 4) 33)))))
+(def- xaz-slot ((g vec) (s i64)) -> i64 (if (xaz-p s 92) (fx* 8 (xaz-n (xaz-s s 1) (fx/ (at g 1) 8))) (fx+ -40 (xaz-n (xaz-s s 2) (fx+ (at g 1) 80)))))
+
+(def- xaz-guard ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (r (xaz-reg (xaz-s s 1))) (c (xaz-n (xaz-s s 2) 12)) (o "rt_prim_oob"))
+    (case (xaz-n (xaz-s s 3) 8)
+      ((0 1) (list (xaz-cmpr x r (xaz-reg (xaz-s s 4))) (xaz-br x (xaz-pick (xaz-s s 5) '(1 2 5 6)) o)))
+      (2 (if x (list (list 28 (xaz-r x r) (xaz-r x r)) (xaz-br x (xaz-pick (xaz-s s 5) '(8 10 3 0)) o)) (list (list (xaz-pick (xaz-s s 5) '(cbz tbnz)) (xaz-r x r) (if (xaz-p (xaz-s s 6) 50) 63 o) o))))
+      (3 (list (xaz-cmpi x r (xaz-pick (xaz-s s 4) (xaz-ks))) (xaz-br x c o)))
+      ;; The flags of one register, tested after a shift of another by zero.
+      (4 (let ((q (xaz-reg (xaz-s s 4)))) (list (if x (list 28 (xaz-r x r) (xaz-r x r)) (xaz-cmpi x r 0)) (xaz-shift x (xaz-n (xaz-s s 5) 3) q (if (xaz-p (xaz-s s 6) 70) 0 1)) (xaz-br x (xaz-pick (xaz-s s 7) '(10 0 8 9)) o))))
+      (else (list (xaz-cmpi x r (xaz-pick (xaz-s s 4) '(8 16 24 32 33 40 4 5 3))) (xaz-br x (xaz-pick (xaz-s s 5) '(5 6 0 1 0)) o))))))
+;; `cbz r, l` has two operands and `tbnz r, 63, l` three: drop the placeholder of the first.
+(def- xaz-fix ((i list)) -> list
+  (cond
+    ((and (eq (car i) 'cbz) (fx= (xav-list-len i) 4))
+     (list 'cbz (nth 1 i) (nth 3 i)))
+    ((and (eq (car i) 'tbnz) (not (fixnump (nth 2 i))))
+     (list 'tbnz (nth 1 i) 63 (nth 3 i)))
+    (t i)))
+
+(def- xaz-alu ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (d (xaz-reg (xaz-s s 1))) (a (xaz-reg (xaz-s s 2))) (b (xaz-reg (xaz-s s 3))) (k (xaz-pick (xaz-s s 4) (xaz-ks))) (rd (xaz-r x d)) (ra (xaz-r x a)))
+    (case (xaz-n (xaz-s s 5) 21)
+      ((0 1) (list (xaz-mov x d a)))
+      (2 (xaz-movi x d (if (xaz-p (xaz-s s 6) 85) k (xaz-pick (xaz-s s 7) '(4611686018427387904 -9223372036854775808 9223372036854775807 65536)))))
+      ((3 4) (list (xaz-addi x d a k)))
+      ((5 6) (xaz-op2 x (xaz-n (xaz-s s 6) 6) d a b))
+      (7 (list (if x (list 148 rd ra (xaz-r x b) (xaz-n (xaz-s s 6) 4) (xaz-pick (xaz-s s 7) '(0 0 8 -8 16))) (list 'add-r-lsl rd ra (xaz-r x b) (xaz-n (xaz-s s 6) 4)))))
+      (8 (list (xaz-low x d (fx+ 1 (xaz-n (xaz-s s 6) 5)))))
+      (9 (list (xaz-shift x (xaz-n (xaz-s s 6) 3) d (xaz-n (xaz-s s 7) 5))))
+      (10 (if x (list (xaz-cmpr x a b) (list 76 (xaz-cc x (xaz-n (xaz-s s 6) 12)) rd (xaz-r x (xaz-reg (xaz-s s 7)))))
+            (list (xaz-cmpr x a b) (list (xaz-pick (xaz-s s 8) '(csel csel csinc csneg)) rd ra (xaz-r x (xaz-reg (xaz-s s 7))) (xaz-cc x (xaz-n (xaz-s s 6) 12))))))
+      (11 (if x (append (list (list 78 rd ra)) (if (xaz-p (xaz-s s 6) 80) (list (list 76 "e" rd (xaz-r x (if (xaz-p (xaz-s s 7) 70) b d)))) nil)) (list (list 'clz rd ra))))
+      (12 (if x (list (xaz-cmpr x a b) (list 140 (xaz-cc x (xaz-n (xaz-s s 6) 12)) rd) (if (xaz-p (xaz-s s 7) 80) (list 141 rd) (xaz-mov x a d))) (list (xaz-cmpr x a b) (list 'cset rd (xaz-cc x (xaz-n (xaz-s s 6) 12))))))
+      (13 (list (if x (list 56 rd ra) (list 'ubfm rd ra 0 31))))
+      (14 (if x (list (list (if (xaz-p (xaz-s s 6) 50) 11 12) rd k) (xaz-br x (xaz-pick (xaz-s s 7) '(10 0 11)) "rt_prim_oob")) (list (list 'subs-i rd ra (fxand k 4095)) (xaz-br x (xaz-pick (xaz-s s 7) '(0 4 10)) "rt_prim_oob"))))
+      (15 (list (if x (list (if (xaz-p (xaz-s s 6) 50) 61 62) rd) (list (if (xaz-p (xaz-s s 6) 50) 'neg-r 'mvn-r) rd ra))))
+      ((16 17 18 19) (xaz-more x (xaz-s s 9) rd ra (xaz-r x b)))
+      (else (list (xaz-align x d (fx+ 1 (xaz-n (xaz-s s 6) 4))))))))
+
+;; Arithmetic beyond the common operations: one or two instructions that write `d` from `a` and `b`.
+(def- xaz-more ((x bool) (s i64) (d i64) (a i64) (b i64)) -> list
+  (let* ((k (xaz-pick (xaz-s s 1) '(0 1 2 3 5 7 8 16 24 31 63 255 4095))) (c (xaz-cc x (xaz-n (xaz-s s 2) 12))) (h (fx+ 1 (xaz-n (xaz-s s 3) 63))) (j (xaz-n (xaz-s s 4) 64)) (e (xaz-r x (xaz-n (xaz-s s 5) 6)))
+         (hi (fx+ 1 (xaz-n (xaz-s s 6) 62))) (o (lambda (xs) -> any (xaz-pick (xaz-s s 7) xs))))
+    (if x
+      (case (xaz-n s 15)
+        (0 (list (list (funcall o '(32 33)) d (funcall o (list k (fx- 0 k)))))) (1 (list (list (funcall o '(63 64)) b))) (2 (list (list 77 d a (funcall o (list k (fx- 0 k) 10923))))) (3 (list (list 52))) (4 (list (list 163 2 2) (list (funcall o '(65 66)) b)))
+        (5 (list (list (funcall o '(69 189)) d a))) (6 (list (list 145 (funcall o '(8 16 32)) d a))) (7 (list (list 266 d (funcall o (list k (fx- 0 k)))))) (8 (list (list (funcall o '(279 280 282)) d b))) (9 (list (list (funcall o '(285 286)) d (if (xaz-p (xaz-s s 8) 30) 0 (fxand h 31)))))
+        (10 (list (list 287 d a b (fxand j 3) k))) ((11 12) (list (list 388 a 4 (funcall o '(0 8 16 24))) (list 76 c d b))) (13 (list (list (funcall o '(34 35 36)) d (if (xaz-p (xaz-s s 8) 50) 0 h)) (list 76 (funcall o '("e" "ne" "s" "ns")) d b))) (else (list (list 139 d a) (list 76 "e" d b))))
+      (case (xaz-n s 22)
+        ;; Constants that repeat every 2 to 32 bits. The source 31 is the zero register, and 31 is also a valid rotation or length.
+        ((20 21) (let ((z (xaz-pick (xaz-s s 8) '(0 7 15 30 32 39 46 48 50 54 56 58 60)))) (list (list (funcall o '(and-bm0 orr-bm0 orr-bm0 eor-bm0)) d (if (xaz-p (xaz-s s 9) 40) 31 a) (if (xaz-p (xaz-s s 10) 30) 31 j) z))))
+        ;; `add` and `sub` with an extended register, whose first operand 31 is the stack pointer.
+        ((18 19) (let ((n (if (xaz-p (xaz-s s 8) 25) 31 a)))
+                   (if (xaz-p (xaz-s s 9) 20) (list (list 'cmp-sp n b) (list 'csel d a b c)) (list (list (funcall o '(add-ext sub-ext)) d n (if (xaz-p (xaz-s s 10) 10) 31 b))))))
+        (0 (list (list (funcall o '(adds-i subs-i)) d a k) (list 'csel d d b c))) (1 (list (list (funcall o '(adds-r subs-r)) d a b) (list 'csel d d b c))) (2 (list (list (funcall o '(add-r-lsr add-r-asr sub-r-lsr sub-r-asr)) d a b h))) (3 (list (list 'sub-r-lsl d a b (fxand j 7))))
+        (4 (list (list (funcall o '(orr-bm eor-bm)) d a (funcall o (list 0 (fx- 64 (fxand hi 31)))) (fxand hi 31)))) (5 (list (list (funcall o '(smulh umulh)) d a b))) (6 (list (list (funcall o '(madd msub)) d a b e))) (7 (list (list (funcall o '(udiv sdiv)) d a b)))
+        (8 (list (list 'cmp-r a b) (list 'csinv d a b c))) ((9 10) (list (list 'cmn-i a k) (list 'csel d a b c))) (11 (list (list 'cmp-r-lsr 31 a h) (list 'csel d a b (funcall o '("eq" "ne")))))
+        ((12 13) (list (list 'tst-bm a (fx- 64 hi) (fx- 63 hi)) (list 'csel d a b (funcall o '("eq" "ne" "mi" "pl"))))) (14 (list (list 'cmp-r a b) (list (funcall o '(ccmp-i ccmp-r)) e (if (xaz-p (xaz-s s 7) 50) 3 3) (xaz-n (xaz-s s 8) 16) (xaz-cc x (xaz-n (xaz-s s 9) 12))) (list 'csel d a b c)))
+        (15 (list (list 'tst-r a a) (list 'csel d d b c)))
+        (16 (list (list (funcall o '(ubfm sbfm)) d a j (xaz-n (xaz-s s 8) 64)))) (else (list (list (funcall o '(add-i12 sub-i12)) d a (fxand k 7))))))))
+
+(def- xaz-mem ((g vec) (s i64)) -> list
+  (let* ((x (at g 0))
+         (d (xaz-r x (xaz-reg (xaz-s s 1))))
+         (b (xaz-r x (if (xaz-p (xaz-s s 2) (if (at g 7) 15 70)) (xaz-n (xaz-s s 3) 2) (xaz-reg (xaz-s s 3)))))
+         (i (xaz-r x (xaz-reg (xaz-s s 4))))
+         (w (if (xaz-p (xaz-s s 5) 60) 3 (xaz-n (xaz-s s 6) 4)))
+         (k (xaz-disp (xaz-s s 7))))
+    (case (xaz-n (xaz-s s 8) 10)
+      ((0 1 2 3) (list (xaz-ld x d b k w)))
+      ((4 5) (list (xaz-st x b k d w)))
+      ((6 7) (list (xaz-ldx x d b i w (xaz-p (xaz-s s 9) 60))))
+      (8 (list (if (and x (xaz-p (xaz-s s 11) 40)) (xaz-rmwx (xaz-s s 12) b i d 0) (xaz-stx x b i d w (xaz-p (xaz-s s 9) 60)))))
+      (else
+        (if x
+          (list (if (xaz-p (xaz-s s 9) 40) (list 142 b k 5) (list (xaz-pick (xaz-s s 10) '(72 73 74 146 147 440 441 442 444 445)) b k d)))
+          (append
+            (cond
+              ((fx= k 0) nil)
+              ((fx> k 0) (list (list 'add-i 13 b k)))
+              (t (list (list 'sub-i 13 b (fx- 0 k)))))
+            (list (let ((bb (if (fx= k 0) b 13))) (case (xaz-n (xaz-s s 9) 5) (0 (list 'ldar-x d bb)) (1 (list 'stlr-x d bb)) (2 (list 'ldaddal-x d i bb)) (3 (list 'casal-x d i bb)) (else (list 'swpal-b d i bb)))))))))))
+
+(def- xaz-stack ((g vec) (s i64)) -> list
+  (let* ((x (at g 0))
+         (sp (xaz-sp x))
+         (r (xaz-r x (xaz-reg (xaz-s s 1))))
+         (k (xaz-slot g (xaz-s s 2)))
+         (k0 (if (fx< k 0) k k))
+         (i (xaz-r x (xaz-reg (xaz-s s 3))))
+         (w (xaz-n (xaz-s s 4) 4)))
+    (case (xaz-n (xaz-s s 5) 12)
+      ((0 1 2 3) (list (xaz-st x sp k r 3)))
+      ((4 5 6 7) (list (xaz-ld x r sp k 3)))
+      (8 (list (if (xaz-p (xaz-s s 6) 50) (xaz-st x sp k0 r w) (xaz-ld x r sp k0 w))))
+      (9 (list (if (xaz-p (xaz-s s 6) 50) (if (and x (xaz-p (xaz-s s 8) 40)) (xaz-rmwx (xaz-s s 9) sp i r (if (xaz-p (xaz-s s 10) 50) k 0)) (xaz-stx x sp i r w (xaz-p (xaz-s s 7) 50))) (xaz-ldx x r sp i w (xaz-p (xaz-s s 7) 50)))))
+      (10
+        (list
+          (cond
+            (x (list 14 r sp k))
+            ((fx>= k 0) (list 'add-i r sp k))
+            (t (list 'sub-i r sp (fx- 0 k))))))
+      (else (if x (if (xaz-p (xaz-s s 6) 60) (list (list 73 sp k r)) (list (list 18 r) (list 19 (xaz-r x (xaz-reg (xaz-s s 7)))))) (list (list (if (xaz-p (xaz-s s 6) 50) 'stp-off 'ldp-off) r i sp (fx/ (fxand k 1016) 8))))))))
+
+;; Write physical register `r` to a system register or port, or read one into `d`.
+(def- xaz-sys-put ((x bool) (s i64) (r i64)) -> list
+  (if (not x) (list (list 'msr-sysreg r (xaz-pick s '(16640 24194 18052))))
+    (case (xaz-n s 6)
+      ((0 1) (list (list 434 (xaz-pick (xaz-s s 1) '(3 4)) r))) (2 (list (list 178 r))) (3 (list (list 429 r)))
+      (4 (append (list (list 1 0 r) (list 1 2 r)) (append (if (xaz-p (xaz-s s 1) 80) (list (list 35 2 32)) nil) (list (list 4 1 256) (list 234)))))
+      (else (list (list 1 0 r) (list 4 2 256) (list 232))))))
+(def- xaz-sys-get ((x bool) (s i64) (d i64)) -> list
+  (if (not x) (list (list 'mrs-sysreg d (xaz-pick s '(16640 24194 18052))))
+    (case (xaz-n s 6)
+      ((0 1) (list (list 433 d (xaz-pick (xaz-s s 1) '(3 4))))) (2 (list (list 177 d))) (3 (list (list 428 d)))
+      (4 (append (list (list 4 1 256) (list 233)) (append (if (xaz-p (xaz-s s 1) 80) (list (list 34 2 32) (list 25 0 2)) nil) (list (list 1 d 0)))))
+      ;; `in al` and `in ax` leave the rest of `rax` as it was.
+      (else (append (if (xaz-p (xaz-s s 2) 40) (append (if (xaz-p (xaz-s s 5) 60) (list (list 1 0 (xaz-r x (xaz-reg (xaz-s s 3))))) nil) (list (list 4 2 256) (list (xaz-pick (xaz-s s 4) '(227 228))))) (list (list 4 2 256) (list 229))) (list (list 1 d 0)))))))
+;; An address goes to a system register, or one is there already. What a read returns goes through plain memory and back, in
+;; one piece or in halves, and is used as an address. A control register may also just be updated in place.
+(def- xaz-launder ((g vec) (s i64)) -> list
+  (let* ((x (at g 0))
+         (d (xaz-r x 8))
+         (b (xaz-r x (fx+ 2 (xaz-n (xaz-s s 1) 3))))
+         (q (xaz-r x 7))
+         (big (xaz-pick (xaz-s s 2) '(0 8 4000)))
+         (src (if (and (at g 4) (xaz-p (xaz-s s 3) 40)) (list (list (if x 15 'adr-lbl) q (xaz-pick (xaz-s s 4) '("xeo_u" "xpt_t")))) (list (xaz-mov x 7 (xaz-n (xaz-s s 4) 5)))))
+         (put! (if (xaz-p (xaz-s s 5) 50) (append src (xaz-sys-put x (xaz-s s 6) q)) nil))
+         (get! (append (xaz-sys-get x (xaz-s s 7) d) (if (or (at g 6) (xaz-p (xaz-s s 8) 80)) nil (xaz-call g (xaz-s s 9)))))
+         (trip (case (xaz-n (xaz-s s 10) 5)
+                 (0 nil) (1 (list (xaz-st x b 0 d 3) (xaz-ld x d b 0 3))) (2 (list (if x (list 73 b 0 d) (list 'swpal-x d d b)) (xaz-ld x d b 0 3)))
+                 (3 (append (list (xaz-st x b 0 d 2)) (append (if x (list (list 35 d 32)) (list (list 'ubfm d d 32 63))) (list (xaz-st x b 4 d 2) (xaz-ld x d b 0 3)))))
+                 (else (if x (list (list 32 d 16)) (list (list 'orr-bm d d 60 0)))))))
+    (append put!
+      (append (if (and x (xaz-p (xaz-s s 14) 20)) (append get! (list (list 1 0 d) (list 4 2 256) (list 232) (list 229) (list 1 d 0))) get!)
+        (append trip
+          (cond
+            ((xaz-p (xaz-s s 11) 70) (list (xaz-ld x q d big 3)))
+            ((xaz-p (xaz-s s 12) 50) (xaz-sys-put x (xaz-s s 13) d))
+            (t nil)))))))
+;; `lidt`, `lgdt`, or `ldmxcsr` near a stack slot that got some register, a stack address, or a system register, and then
+;; perhaps a narrow store. `stmxcsr` then stores what went to MXCSR.
+(def- xaz-desc ((g vec) (s i64)) -> list
+  (let* ((k (xaz-slot g (xaz-s s 1))) (r (xaz-reg (xaz-s s 2))) (rd (xaz-r t r)) (b (xaz-pick (xaz-s s 3) '(-10 -9 -8 -2 0 0 1 7 8))))
+    (append (cond ((xaz-p (xaz-s s 4) 15) (list (list 14 rd 4 k))) ((xaz-p (xaz-s s 15) 15) (xaz-sys-get t (xaz-s s 16) rd)) (t nil))
+      (append (list (list 3 4 k rd))
+        (append (if (xaz-p (xaz-s s 5) 25) (list (xaz-st t 4 (fx+ k (xaz-pick (xaz-s s 6) '(-4 0 0 1 4 6))) (xaz-r t (xaz-reg (xaz-s s 7))) (xaz-n (xaz-s s 8) 4))) nil)
+          (append (if (xaz-p (xaz-s s 9) 10) (list (list 14 8 4 k) (list 3 (xaz-r t (fx+ 2 (xaz-n (xaz-s s 10) 3))) 0 8)) nil)
+            (cons (if (xaz-p (xaz-s s 11) 90) (list 14 0 4 (fx+ k b)) (xaz-mov t 5 (fx+ 2 (xaz-n (xaz-s s 12) 3)))) (xaz-desc-op (xaz-s s 13) (if (xaz-p (xaz-s s 14) 90) 0 (xaz-r t 5)) rd k))))))))
+(def- xaz-desc-op ((s i64) (b i64) (d i64) (k i64)) -> list
+  (if (xaz-p s 60) (list (list (xaz-pick (xaz-s s 1) '(430 431)) b))
+    (append (list (list 477 b (xaz-pick (xaz-s s 2) '(0 0 0 4 -4))))
+      (if (xaz-p (xaz-s s 3) 60) (list (list 142 4 k 0) (list 476 4 k) (xaz-ld t d 4 k 3) (xaz-ld t (xaz-r t 7) d 0 3)) nil))))
+;; A string instruction whose count is a constant, any register, or the distance from a plain address to a tracked one, on
+;; the stack, a tracked object, or a plain address. Its moved pointers are used as addresses. `lidt` and `lgdt` read 10 bytes.
+(def- xaz-string ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (op (xaz-pick (xaz-s s 1) '(54 55 243 244))) (a (xaz-n (xaz-s s 2) 2)) (b (fx+ 2 (xaz-n (xaz-s s 3) 3))) (k (xaz-slot g (xaz-s s 4))) (big (xaz-pick (xaz-s s 5) '(0 8 4000)))
+         (cnt (case (xaz-n (xaz-s s 6) 4) ((0 1) (list (list 4 1 (xaz-n (xaz-s s 7) 5)))) (2 (list (xaz-mov x 3 (xaz-reg (xaz-s s 7)))))
+                (else (append (list (xaz-mov x 9 (if (fx= b 3) 4 b)) (list 1 1 (xaz-r x a)) (list 24 1 3)) (append (if (fx= (fxand op 1) (if (fx> op 100) 0 1)) (list (list 35 1 3)) nil) (list (list 1 7 3) (list 1 6 3)))))))
+         (dst (case (xaz-n (xaz-s s 8) 4) (0 (list (list 14 7 4 k))) (1 (list (list 14 6 4 k))) (2 (list (xaz-mov x 0 b))) (else nil))))
+    (cond
+      ((not x) (xaz-launder g (xaz-s s 9)))
+      ((xaz-p (xaz-s s 16) 25) (xaz-desc g (xaz-s s 17)))
+      ((xaz-p (xaz-s s 10) 25)
+       (append (if (xaz-p (xaz-s s 11) 60) (list (list 14 0 (xaz-r x a) (xaz-disp (xaz-s s 12)))) nil) (list (list (xaz-pick (xaz-s s 13) '(430 431)) (if (xaz-p (xaz-s s 14) 80) 0 (xaz-r x (xaz-reg (xaz-s s 15))))))))
+      (t (append dst (append cnt (append (list (list op)) (if (xaz-p (xaz-s s 11) 50) (list (xaz-ld x 8 (xaz-pick (xaz-s s 12) '(7 7 6 1)) big 3)) nil))))))))
+(def- xaz-fp ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (r (xaz-r x (xaz-reg (xaz-s s 1)))) (f (xaz-n (xaz-s s 2) 3)) (b (if (xaz-p (xaz-s s 3) 60) (xaz-sp x) (xaz-r x (xaz-n (xaz-s s 4) 2)))) (k (fx* 8 (xaz-n (xaz-s s 5) 4))))
+    (case (xaz-n (xaz-s s 6) 7)
+      ;; Through a system register and back.
+      (6 (append (xaz-sys-put x (xaz-s s 8) r) (xaz-sys-get x (xaz-s s 9) (xaz-r x (xaz-reg (xaz-s s 8))))))
+      (0 (list (if x (list 79 f r) (list 'fmov-dx f r)))) ((1 2) (list (if x (list 80 r f) (list 'fmov-xd r f))))
+      (3 (list (if x (list 94 f (xaz-n (xaz-s s 7) 3)) (list 'fmov-dd f (xaz-n (xaz-s s 7) 3))))) (4 (list (if x (list 95 f b k) (list 'ldr-d f b k)))) (else (list (if x (list 96 b k f) (list 'str-d f b k)))))))
+
+;; Labelled objects: 16-byte extern object, two linker symbols around a 64-byte region, and a 24-byte pointer table.
+(def- xaz-obj ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (d (xaz-reg (xaz-s s 1))) (e (xaz-n (xaz-s s 2) 5)) (o (if x 15 'adr-lbl)) (rd (xaz-r x d)) (re (xaz-r x e)))
+    (cond
+      ;; Address and load forms that must not name an object: the verifier rejects each of them.
+      ((xaz-p (xaz-s s 7) 3) (let ((l (xaz-pick (xaz-s s 4) '("xeo_u" "xpt_t" "xeo_lo")))) (list (cond (x (list 16 rd l)) ((xaz-p (xaz-s s 8) 50) (list 'adr-lbl-add rd l (xaz-pick (xaz-s s 9) '(0 8 4000)))) (t (list 'adr-ldr-x rd l))))))
+      ((or (xaz-p (xaz-s s 3) 60) (fx= d e)) (list (list o rd (xaz-pick (xaz-s s 4) '("xeo_u" "xpt_t" "xeo_lo")))))
+      (t (append (list (list o rd "xeo_lo") (list o re "xeo_hi"))
+        (append (if (xaz-p (xaz-s s 5) 88) (list (xaz-cmpr x e d) (xaz-br x 4 "rt_prim_oob")) nil)
+          (append (xaz-op2 x 1 e e d) (if (xaz-p (xaz-s s 6) 88) (list (xaz-cmpi x e 0) (xaz-br x 0 "rt_prim_oob")) nil))))))))
+
+;; A system or firmware call with whatever the argument registers hold and a plain call number.
+(def- xaz-kernel ((x bool) (s i64)) -> list
+  (cond
+    (x (list (list 4 0 (xaz-n s 20)) (list 53)))
+    ((xaz-p s 50)
+     (list (list 'movz 8 (xaz-n (xaz-s s 1) 20) 0) (list 'svc 0)))
+    (t (list (list (xaz-pick (xaz-s s 2) '(hvc smc)) 0)))))
+(def- xaz-call ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (op (if x 9 'bl)) (n (xaz-n (xaz-s s 1) 10)) (hs (at g 2)))
+    (cond
+      ((and (fx< n 7) (pairp hs)) (list (list op (xaz-pick (xaz-s s 2) hs))))
+      ((fx< n 9) (let ((nm (xaz-pick (xaz-s s 2) '("ext" "extb" "extf" "extu" "sys")))) (list (cond ((not (equal nm "sys")) (list op nm)) (x (list 53)) (t (list (xaz-pick (xaz-s s 3) '(svc hvc smc)) 0))))))
+      (t (list (list op (xaz-pick (xaz-s s 2) '("__tsan_atomic64_load" "__tsan_atomic64_store" "__tsan_atomic32_fetch_add" "__tsan_atomic8_compare_exchange_val"))))))))
+;; Move a random register into an argument position before a call, so arguments vary.
+(def- xaz-setup ((g vec) (s i64)) -> list
+  (if (xaz-p (xaz-s s 1) 50) nil (let ((x (at g 0))) (append (list (xaz-mov x (xaz-n (xaz-s s 2) 3) (xaz-reg (xaz-s s 3)))) (if (xaz-p (xaz-s s 4) 40) (xaz-movi x 1 (xaz-pick (xaz-s s 5) '(8 16 24 32 33))) nil)))))
+
+;; Code outside the module gets the address of a stack slot, which then holds a checked index or a pointer while something else
+;; leaves the function without that address, perhaps in a helper. The slot's value is used after that. With `via` a helper gets
+;; the slot as a slice of 8 bytes and hands it out.
+(def- xaz-twice ((g vec) (s i64) (via bool)) -> list
+  (let* ((x (at g 0)) (sp (xaz-sp x)) (k (fx* 8 (xaz-n (xaz-s s 1) (fx/ (at g 1) 8)))) (q (xaz-r x 7)) (d (xaz-r x 8)) (op (if x 9 'bl)) (v (xaz-r x 9)) (o "rt_prim_oob") (r (xaz-ret x)) (ix (xaz-p (xaz-s s 2) 70))
+         (out (lambda ((s1 i64)) -> list (if (xaz-p s1 50) (list (list op (xaz-pick (xaz-s s1 1) '("ext" "extf" "extu")))) (xaz-kernel x s1))))
+         (z1 (append (xaz-movi x 1 0) (append (xaz-movi x 2 0) (append (xaz-movi x 3 0) (append (xaz-movi x 4 0) (xaz-movi x 5 0)))))))
+    (append (if x (list (list 28 7 7) (xaz-br x 8 o)) (list (list 'cbz 0 o)))
+      (append (list (xaz-cmpi x 1 16) (xaz-br x 0 o) (list (if x 1 'mov-rr) v (xaz-r x 0)) (if x (list 14 (xaz-r x 0) sp k) (list 'add-i (xaz-r x 0) sp k)))
+        (append z1
+          (append (if via (append (xaz-movi x 1 8) (list (list op (xaz-pick (xaz-s s 8) (at g 2))))) (funcall out (xaz-s s 3)))
+            ;; What a leaf returns is rarely a valid index.
+            (append (if (and via (xaz-p (xaz-s s 9) 80)) (xaz-movi x (if x 6 0) (xaz-n (xaz-s s 10) 16)) nil) (append (if ix (list (xaz-cmpi x r 16) (xaz-br x 5 o) (xaz-st x sp k (xaz-r x r) 3)) (list (xaz-st x sp k v 3)))
+              (append (xaz-movi x 0 0)
+                (append z1
+                  (append (if (and (pairp (at g 2)) (xaz-p (xaz-s s 5) 40)) (list (list op (xaz-pick (xaz-s s 6) (at g 2)))) (funcall out (xaz-s s 7)))
+                    (list (xaz-ld x q sp k 3) (if ix (xaz-ldx x d v q 0 nil) (xaz-ld x d q 0 3))))))))))))))
+;; The bounds-check idioms the compiler emits, with an occasional wrong constant.
+(def- xaz-idiom ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (sz (at g 3)) (o "rt_prim_oob") (n (if (xaz-p (xaz-s s 1) 12) 1 0)) (i (fx+ 2 (xaz-n (xaz-s s 2) 3))) (d (xaz-r x (fx+ 5 (xaz-n (xaz-s s 3) 4)))))
+    (case (xaz-n (xaz-s s 4) 9)
+      (8 (if (at g 6) nil (xaz-twice g (xaz-s s 5) nil)))
+      (6 (xaz-launder g (xaz-s s 5)))
+      (7 (xaz-string g (xaz-s s 5)))
+      ;; Struct pointer: null check, index check, scaled load.
+      (0 (append (if x (list (list 28 7 7) (xaz-br x 8 o)) (list (list 'cbz 0 o))) (list (xaz-cmpi x i (fx+ (fx/ sz 8) n)) (xaz-br x 5 o) (xaz-ldx x d (xaz-r x 0) (xaz-r x i) 3 t))))
+      ;; Slice in registers 0 and 1: `0 <= off <= len - 24`, then a load at a constant offset.
+      (1 (append (list (xaz-cmpi x 1 24) (xaz-br x 0 o) (xaz-addi x 6 1 -24) (xaz-cmpr x i 6) (xaz-br x 6 o))
+           (append (xaz-op2 x 0 7 0 i) (list (xaz-ld x d (xaz-r x 7) (fx+ (fx* 8 (xaz-n (xaz-s s 5) 3)) (fx* n 8)) 3)))))
+      ;; Byte index below the length.
+      (2 (list (xaz-cmpr x i 1) (xaz-br x (if (fx= n 0) 5 1) o) (xaz-ldx x d (xaz-r x 0) (xaz-r x i) 0 nil)))
+      ;; Sub-slice: `off >= 0`, `n >= 0`, `off + n <= len`, as register 0 and 1 of a following call.
+      (3 (append (list (xaz-cmpi x 2 0) (xaz-br x 0 o) (xaz-cmpi x 3 0) (xaz-br x 0 o) (xaz-cmpi x 1 0) (xaz-br x 0 o) (xaz-cmpr x 3 1) (xaz-br x 2 o))
+           (append (xaz-op2 x 1 6 1 3) (append (list (xaz-cmpr x 2 6) (xaz-br x (if (fx= n 0) 2 6) o)) (append (xaz-op2 x 0 0 0 2) (list (xaz-mov x 1 3)))))))
+      (4 (if (xaz-p (xaz-s s 6) 40) (xaz-alias g (xaz-s s 7) (or (at g 6) (xaz-p (xaz-s s 8) 40))) (xaz-forward g (xaz-s s 5))))
+      (else (list (xaz-cmpi x 1 (xaz-pick (xaz-s s 5) '(8 16 24 32))) (xaz-br x 0 o) (xaz-ld x d (xaz-r x 0) (fx+ (fx* 8 (xaz-n (xaz-s s 6) 4)) (fx* n 4)) 3))))))
+
+;; A helper gets a slice of the stack in registers 0 and 1, its address again in register 2, and a pointer in register 3. The
+;; helper's side: a store through one of the two addresses, a load through the other, and the loaded word as an address.
+(def- xaz-alias ((g vec) (s i64) (helper bool)) -> list
+  (let* ((x (at g 0)) (o "rt_prim_oob") (sp (xaz-sp x)) (k (fx* 8 (xaz-n (xaz-s s 1) (fx/ (at g 1) 8)))) (q (xaz-r x 7)))
+    (if helper
+      (list (xaz-cmpi x 1 8) (xaz-br x 0 o) (xaz-st x (xaz-r x 2) 0 (xaz-r x 3) 3) (xaz-ld x q (xaz-r x 0) 0 3) (xaz-ld x (xaz-r x 8) q (xaz-pick (xaz-s s 3) '(0 8 4000)) 3))
+      (append (list (xaz-mov x 3 (xaz-n (xaz-s s 4) 2)) (if x (list 14 (xaz-r x 0) sp k) (list 'add-i (xaz-r x 0) sp k)))
+        (append (if (xaz-p (xaz-s s 5) 80) (list (xaz-mov x 2 0)) nil) (append (xaz-movi x 1 8) (xaz-call g (xaz-s s 6))))))))
+;; Pass registers 0 and 1, or an extern object and its size, on to an external leaf or a helper as a slice whose start and
+;; length may have changed, after any of the checks that would make the change valid.
+(def- xaz-forward ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (o "rt_prim_oob") (k (xaz-pick (xaz-s s 1) '(8 16 24 32))) (obj (and (at g 4) (xaz-p (xaz-s s 2) 50))) (to (if (and (pairp (at g 2)) (xaz-p (xaz-s s 3) 50)) (xaz-pick (xaz-s s 4) (at g 2)) "extb"))
+         (base (if obj (append (list (list (if x 15 'adr-lbl) (xaz-r x 0) "xeo_u")) (xaz-movi x 1 (xaz-pick (xaz-s s 5) '(16 16 16 8 -1)))) nil))
+         (chk (case (xaz-n (xaz-s s 6) 4) (0 nil) (1 (list (xaz-cmpi x 1 k) (xaz-br x 0 o))) (else (list (xaz-cmpi x 1 0) (xaz-br x 0 o)))))
+         (alt (case (xaz-n (xaz-s s 7) 6) (0 nil) (1 (xaz-movi x 1 -1)) (2 (xaz-movi x 1 k)) (3 (list (xaz-addi x 1 1 (fx- 0 k)))) (else (list (xaz-addi x 0 0 k) (xaz-addi x 1 1 (fx- 0 k)))))))
+    (append base (append chk (append alt (if (at g 6) nil (list (list (if x 9 'bl) to))))))))
+;; One path spills a pointer and may overwrite part of it, the other leaves the slot alone, and nothing else differs. Then the
+;; slot is used as an address.
+(def- xaz-half-spill ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (sp (xaz-sp x)) (k (fx* 8 (xaz-n (xaz-s s 1) (fx/ (at g 1) 8)))) (l (fx+ 1 (xaz-s s 2))) (a (xaz-r x (fx+ 1 (xaz-n (xaz-s s 3) 4)))) (b (xaz-r x (xaz-n (xaz-s s 4) 5))) (q (xaz-r x 7)))
+    (append (list (list (if x 28 'tst-r) a b) (xaz-br x (fx+ 8 (xaz-n (xaz-s s 5) 2)) l) (xaz-st x sp k (xaz-r x 0) 3))
+      (append (if (xaz-p (xaz-s s 6) 80) (list (xaz-st x sp (fx+ k (xaz-pick (xaz-s s 7) '(-4 0 0 1 4 6))) a (xaz-n (xaz-s s 8) 3))) nil) (list (xaz-lbl x l) (xaz-ld x q sp k 3) (xaz-ld x (xaz-r x 8) q (xaz-pick (xaz-s s 9) '(0 8 4000)) 3))))))
+;; A pointer or extern object crosses a call outside the argument registers, or register 0 is used after a call that may
+;; have left it alone, as an argument, an address, or a stored word.
+(def- xaz-smuggle ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (v (fx+ 6 (xaz-n (xaz-s s 1) 4))) (r0 (if x 6 0)) (op (if x 9 'bl)) (call (cond ((at g 6) nil) ((xaz-p (xaz-s s 10) 50) (list (list op (xaz-pick (xaz-s s 11) '("extf" "extu" "__tsan_atomic64_store" "__tsan_atomic8_store"))))) (t (xaz-call g (xaz-s s 2))))) (src (if (xaz-p (xaz-s s 3) 60) r0 v))
+         (put! (if (and (at g 4) (xaz-p (xaz-s s 4) 50)) (list (list (if x 15 'adr-lbl) (xaz-r x v) "xeo_u")) (list (xaz-mov x v 0)))) (keep (if (fx= src r0) (list (xaz-mov x r0 v)) nil)))
+    (append (if (xaz-p (xaz-s s 5) 65) (append put! keep) nil)
+      (append call
+        (case (xaz-n (xaz-s s 6) 4)
+          ((0 1) (append (list (xaz-mov x (xaz-n (xaz-s s 7) 2) src)) (if (at g 6) nil (xaz-call g (xaz-s s 8)))))
+          (2 (list (xaz-ld x (xaz-r x 8) (xaz-r x src) 0 3)))
+          (else (list (xaz-st x (xaz-r x (xaz-n (xaz-s s 9) 5)) 0 (xaz-r x src) 3))))))))
+
+(def- xaz-loop ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (i (fx+ 2 (xaz-n (xaz-s s 1) 3))) (l (fx+ 1 (xaz-s s 2))) (l2 (fx+ 1 (xaz-s s 3))) (b (if (xaz-p (xaz-s s 4) 70) 1 (xaz-reg (xaz-s s 5)))) (k (xaz-pick (xaz-s s 6) '(1 1 2 8)))
+         (g1 (vec x (at g 1) (at g 2) (at g 3) (at g 4) (fx- (at g 5) 1) (at g 6) (at g 7) 0)) (w (if (fx= k 8) 3 0)) (top (xaz-p (xaz-s s 7) 60))
+         (acc (if (xaz-p (xaz-s s 8) 85) (list (xaz-ldx x (xaz-r x 6) (xaz-r x 0) (xaz-r x i) (if (xaz-p (xaz-s s 9) 90) w 1) nil)) nil))
+         (body (append acc (if (xaz-p (xaz-s s 10) 60) (xaz-block g1 (xaz-s s 11) (fx+ 1 (xaz-n (xaz-s s 12) 3))) nil))) (cmp (if (xaz-p (xaz-s s 13) 70) (xaz-cmpr x i b) (xaz-cmpi x i (xaz-pick (xaz-s s 14) '(8 16 24 32 4))))))
+    (append (xaz-movi x i 0)
+      (if top (append (list (xaz-jmp x l2) (xaz-lbl x l)) (append body (list (xaz-addi x i i k) (xaz-lbl x l2) cmp (xaz-br x (if (xaz-p (xaz-s s 15) 90) 0 4) l))))
+        (append (list (xaz-lbl x l) cmp (xaz-br x (if (xaz-p (xaz-s s 15) 90) 1 5) l2)) (append body (list (xaz-addi x i i k) (xaz-jmp x l) (xaz-lbl x l2))))))))
+(def- xaz-diamond ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (l (fx+ 1 (xaz-s s 1))) (l2 (fx+ 1 (xaz-s s 2))) (g1 (vec x (at g 1) (at g 2) (at g 3) (at g 4) (fx- (at g 5) 1) (at g 6) (at g 7) 0)) (a (xaz-block g1 (xaz-s s 3) (fx+ 1 (xaz-n (xaz-s s 4) 2)))) (b (xaz-block g1 (xaz-s s 5) 1))
+         (c (list (if (xaz-p (xaz-s s 6) 50) (xaz-cmpi x (xaz-reg (xaz-s s 7)) (xaz-pick (xaz-s s 8) (xaz-ks))) (xaz-cmpr x (xaz-reg (xaz-s s 7)) (xaz-reg (xaz-s s 8)))) (xaz-br x (xaz-n (xaz-s s 9) 12) l))))
+    (if (xaz-p (xaz-s s 10) 60) (append c (append a (list (xaz-lbl x l)))) (append c (append a (append (list (xaz-jmp x l2) (xaz-lbl x l)) (append b (list (xaz-lbl x l2)))))))))
+
+;; A path that ends in a trap: what it did still counts for the callers.
+(def- xaz-dead ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (l (fx+ 1 (xaz-s s 1))) (g1 (vec x (at g 1) (at g 2) (at g 3) (at g 4) 0 (at g 6) (at g 7) 0)))
+    (append (list (xaz-cmpr x (xaz-reg (xaz-s s 2)) (xaz-reg (xaz-s s 3))) (xaz-br x (xaz-n (xaz-s s 4) 12) l))
+      (append (xaz-block g1 (xaz-s s 5) (fx+ 1 (xaz-n (xaz-s s 6) 4))) (list (xaz-jmp x "rt_prim_oob") (xaz-lbl x l))))))
+;; A jump table with two arms, reached with a checked index in `v`. An arm may use any register as an address, or an object.
+(def- xaz-jump ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (n (str (fx+ 1 (xaz-s s 1)))) (v (xaz-r x (fx+ 1 (xaz-n (xaz-s s 2) 4)))) (q (if x 10 13)) (tb (cat "xjtbl_" n)) (l (fx+ 1 (xaz-s s 3))) (o (if x 0 'lbl)) (g1 (vec x (at g 1) (at g 2) (at g 3) (at g 4) 0 (at g 6) (at g 7) 0))
+         (arm (lambda ((k i64)) -> list
+                (append (list (list o (cat "xjta_" n "_" (str k))))
+                  (append (if (xaz-p (xaz-s s (fx+ 10 k)) 50) (xaz-block g1 (xaz-s s (fx+ 20 k)) 1) (list (xaz-ld x (xaz-r x 8) (xaz-r x (xaz-reg (xaz-s s (fx+ 30 k)))) (xaz-pick (xaz-s s (fx+ 40 k)) '(0 8 4000)) 3))) (list (xaz-jmp x l)))))))
+    (append (if x (list (list 10 v 2) (list 5 "ae" "rt_prim_oob") (list 15 q tb) (list 44 q q v 0) (list 60 q)) (list (list 'cmp-i v 2) (list 'bcond "cs" "rt_prim_oob") (list 'adr-lbl q tb) (list 'ldr-rx q q v 1) (list 'br q)))
+      (append (funcall arm 0) (append (funcall arm 1) (list (xaz-lbl x l)))))))
+;; A copy of the stack pointer, a store near the moved stack pointer, and a load through the copy. On x86-64, a spilled word
+;; changes in place through `[base + index]`.
+(def- xaz-sp-move ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (p (xaz-r x (xaz-n (xaz-s s 1) 5))) (q (xaz-r x 7)) (d (xaz-r x 8)) (big (xaz-pick (xaz-s s 2) '(0 8 4000))) (k (fx* 16 (fx+ 1 (xaz-n (xaz-s s 3) 3)))) (sub! (xaz-p (xaz-s s 4) 60)) (slot (xaz-slot g (xaz-s s 5)))
+         (zr (xaz-p (xaz-s s 6) 60)) (r (if (and x (xaz-p (xaz-s s 7) 50)) 0 11)))
+    (if x
+      (append (list (list 14 10 4 slot) (list 3 10 0 p)) (append (if zr (list (list 163 r r)) nil)
+        (list (list 10 r (xaz-pick (xaz-s s 8) '(1 8 8))) (list 5 "ae" "rt_prim_oob") (xaz-rmwx (xaz-s s 9) 10 r r (xaz-pick (xaz-s s 10) '(0 0 0 -4 4))) (xaz-ld x q 10 0 3) (xaz-ld x d q big 3))))
+      (append (cond ((xaz-p (xaz-s s 6) 40) (list (list 'mov-rr 13 31))) ((xaz-p (xaz-s s 7) 50) (list (list 'add-i 13 31 0))) (t (list (list 'movz 14 0 0) (list 'add-ext 13 31 14))))
+        (append (list (list 'movz 14 k 0)) (append (if sub! (list (list 'sub-ext 31 31 14)) nil)
+          (append (list (xaz-st x (if (xaz-p (xaz-s s 8) 50) 31 13) (xaz-pick (xaz-s s 9) '(0 0 8 16)) p 3)
+                        (list (if (xaz-p (xaz-s s 10) 50) 'ldur-x 'ldr-x) q 13 0))
+            (append (list (if (and sub! (xaz-p (xaz-s s 11) 60)) (list 'ldur-x q 13 (fx- 0 k)) (list 'ldr-x q 31 (fx* 8 (xaz-n (xaz-s s 12) 3)))) (xaz-ld x d q big 3))
+              (if sub! (list (list 'movz 14 k 0) (list 'add-ext 31 31 14)) nil)))))))))
+;; Code outside the module may return the address of the stack slot it was given. A second call, or a helper, then gets what
+;; it returned and may change a checked index that sits in that slot.
+(def- xaz-second ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (o "rt_prim_oob") (sp (xaz-sp x)) (m (fx/ (at g 1) 8)) (any-k (xaz-p (xaz-s s 8) 15)) (k (if any-k (fx* 8 (xaz-n (xaz-s s 1) m)) 0)) (k2 (fx* 8 (if any-k (xaz-n (xaz-s s 2) m) (fx- m 1)))) (k3 8) (v (fx+ 1 (xaz-n (xaz-s s 3) 4))) (rv (xaz-r x v)) (q (xaz-r x 7)) (d (xaz-r x 8)) (r0 (if x 6 0)) (op (if x 9 'bl))
+         (one (lambda ((j i64)) -> list (cond ((xaz-p (xaz-s s j) 30) (xaz-kernel x (xaz-s s (fx+ j 1)))) ((and (pairp (at g 2)) (xaz-p (xaz-s s (fx+ j 2)) 40)) (list (list op (xaz-pick (xaz-s s (fx+ j 3)) (at g 2))))) (t (list (list op (xaz-pick (xaz-s s (fx+ j 4)) '("ext" "extb" "extf" "extu")))))))))
+    (if (at g 6) nil
+      (append (list (xaz-cmpi x 1 16) (xaz-br x 0 o) (xaz-cmpi x v 16) (xaz-br x 5 o) (xaz-st x sp k (xaz-r x 0) 3) (xaz-st x sp k3 rv 3) (if x (list 14 (xaz-r x 0) sp k2) (list 'add-i (xaz-r x 0) sp k2)))
+        (append (xaz-movi x 1 8) (append (funcall one 10)
+          (append (if (xaz-p (xaz-s s 4) 20) (xaz-alu g (xaz-s s 5)) nil) (append (list (xaz-ld x q sp k3 3) (xaz-st x sp k2 q 3) (xaz-mov x (xaz-n (xaz-s s 6) 2) r0)) (append (if (xaz-p (xaz-s s 7) 50) (xaz-movi x 1 8) nil)
+            (append (funcall one 20) (list (xaz-ld x rv sp k2 3) (xaz-ld x q sp k 3) (xaz-ldx x d q rv 0 nil))))))))))))
+;; Facts that must survive, or must not survive, a call or an overlapping store.
+(def- xaz-across ((g vec) (s i64)) -> list
+  (let* ((x (at g 0)) (o "rt_prim_oob") (sp (xaz-sp x)) (m (fx/ (at g 1) 8)) (k (fx* 8 (xaz-n (xaz-s s 1) m))) (k2 (fx* 8 (xaz-n (xaz-s s 2) m))) (v (fx+ 1 (xaz-n (xaz-s s 3) 6))) (rv (xaz-r x v)) (q (xaz-r x 7)) (d (xaz-r x 8)) (keep (xaz-p (xaz-s s 4) 50))
+         (call (if (or (at g 6) (xaz-p (xaz-s s 5) 15)) nil (xaz-call g (xaz-s s 6)))) (big (xaz-pick (xaz-s s 7) '(0 40 64 4000))) (ret (xaz-r x (if (xaz-p (xaz-s s 8) 70) (if x 6 0) (xaz-reg (xaz-s s 8)))))
+         (guard (list (xaz-cmpi x 1 16) (xaz-br x 0 o) (xaz-cmpi x v 16) (xaz-br x 5 o) (xaz-st x sp k (xaz-r x 0) 3))) (use (list (xaz-ld x q sp k 3) (xaz-ldx x d q rv 0 nil))))
+    (case (xaz-n (xaz-s s 9) 6)
+      ;; An index checked before a call is used after it, from its register or its slot.
+      ;; The callee, or the kernel, may also get the address of that slot, and then it may change the index.
+      ((0 1) (append guard (append (if keep nil (list (xaz-st x sp k2 rv 3)))
+               (append (if (xaz-p (xaz-s s 13) 60) nil (append (list (if x (list 14 (xaz-r x 0) sp k2) (list 'add-i (xaz-r x 0) sp k2))) (if (xaz-p (xaz-s s 14) 50) (xaz-movi x 1 8) nil)))
+                 (append (if (xaz-p (xaz-s s 15) 25) (xaz-kernel x (xaz-s s 16)) call) (append (if keep nil (list (xaz-ld x rv sp k2 3))) use))))))
+      ;; Its slot is partly overwritten first.
+      (2 (append guard (append (list (xaz-st x sp k2 rv 3) (xaz-st x sp (fx+ k2 (xaz-pick (xaz-s s 10) '(-4 -1 0 1 4 6))) (xaz-r x (xaz-reg (xaz-s s 11))) (xaz-n (xaz-s s 12) 4)) (xaz-ld x rv sp k2 3)) use)))
+      ;; The callee gets the address of a slot that holds the pointer, as a struct or as a slice of the stack.
+      ((3 4) (append (list (xaz-st x sp k (xaz-r x 0) 3) (if x (list 14 (xaz-r x 0) sp k2) (list 'add-i (xaz-r x 0) sp k2))) (append (xaz-movi x 1 (xaz-pick (xaz-s s 10) '(8 16 24))) (append call (list (xaz-ld x d ret big 3))))))
+      ;; The pointer lies below the stack pointer during a call.
+      (else (append (list (xaz-st x sp (fx- -8 k) (xaz-r x 0) 3)) (append call (list (xaz-ld x q sp (fx- -8 k) 3) (xaz-ld x d q big 3))))))))
+(def- xaz-one ((g vec) (s i64)) -> list
+  (let ((k (xaz-n (xaz-s s 1) 100)) (r (xaz-s s 2)) (deep (fx> (at g 5) 0)))
+    (cond ((xaz-p (xaz-s s 3) 5) (case (xaz-n (xaz-s s 4) 10) ((0 1) (xaz-sp-move g r)) ((2 3 8 9) (xaz-second g r)) (4 (xaz-jump g r)) (else (if deep (xaz-dead g r) (xaz-alu g r)))))
+          ((at g 7)
+           (cond ((fx< k 4) (xaz-guard g r)) ((fx< k 28) (xaz-alu g r)) ((fx< k 38) (xaz-mem g r)) ((fx< k 44) (xaz-stack g r)) ((fx< k 45) (xaz-fp g r)) ((fx< k 58) (if (at g 4) (xaz-obj g r) (xaz-alu g r)))
+                 ((fx< k 84) (if (at g 6) (xaz-alu g r) (append (xaz-setup g (xaz-s r 1)) (xaz-call g (xaz-s r 2))))) ((fx< k 87) (xaz-idiom g r)) ((fx< k 88) (xaz-smuggle g r)) ((fx< k 90) (xaz-across g r))
+                 ((and deep (fx< k 92)) (xaz-loop g r)) ((and deep (fx< k 95)) (xaz-dead g r)) (deep (xaz-diamond g r)) (t (xaz-alu g r))))
+          ((fx< k 16) (xaz-guard g r)) ((fx< k 38) (xaz-alu g r)) ((fx< k 52) (xaz-mem g r)) ((fx< k 64) (xaz-stack g r)) ((fx< k 68) (xaz-fp g r)) ((fx< k 73) (if (at g 4) (xaz-obj g r) (xaz-alu g r)))
+          ((fx< k 81) (if (at g 6) (xaz-alu g r) (append (xaz-setup g (xaz-s r 1)) (xaz-call g (xaz-s r 2))))) ((fx< k 86) (xaz-idiom g r)) ((fx< k 87) (xaz-half-spill g r)) ((fx< k 88) (xaz-smuggle g r)) ((fx< k 91) (xaz-across g r)) ((and deep (fx< k 95)) (xaz-loop g r)) (deep (xaz-diamond g r)) (t (xaz-guard g r)))))
+(def- xaz-block ((g vec) (s i64) (n i64)) -> list
+  (if (fx<= n 0) nil (append (xaz-one g (xaz-s s 1)) (xaz-block g (xaz-s s 2) (fx- n 1)))))
+(def- xaz-fixes ((is list) (acc list)) -> list (if (null is) (reverse acc) (xaz-fixes (cdr is) (cons (xaz-fix (car is)) acc))))
+
+;; Functions without headers around the callee-saved register. The outer one (role 3) puts a pointer or an object there, or
+;; leaves a pointer below its stack pointer, and calls on. A middle one (2) only calls on. The inner one (1) uses the register or
+;; a stack word that it never wrote as an address, or returns part of the register, which a user (4) turns into an address.
+;; In another kind of chain, helpers with a slice header (5) hand their slice to an external leaf, some through each other, and
+;; the outer function (6) gives them a slice of its stack.
+(def- xaz-deep ((g vec) (s i64) (role i64)) -> list
+  (let* ((x (at g 0)) (c (xaz-r x 9)) (hs (at g 2)) (op (if x 9 'bl)) (d (xaz-r x 8)) (sp (xaz-sp x)) (q (xaz-r x 7)) (l (fx+ 1 (xaz-s s 12))) (big (xaz-pick (xaz-s s 1) '(0 8 4000)))
+         (call! (if (pairp hs) (list (list op (if (xaz-p (xaz-s s 2) 85) (car hs) (xaz-pick (xaz-s s 3) hs)))) nil)) (n (xaz-n (xaz-s s 4) 4))
+         ;; On x86-64 some chains pass the address in register 0, where the inner function reads a port into the low bits.
+         (io (and x (xaz-p (xaz-s s 17) 40)))
+         (put! (cond (io (list (if (and (at g 4) (xaz-p (xaz-s s 7) 60)) (list 15 0 (xaz-pick (xaz-s s 8) '("xeo_u" "xpt_t"))) (list 1 0 (xaz-r x (xaz-n (xaz-s s 9) 3))))))
+                     ((xaz-p (xaz-s s 5) 25) (list (xaz-st x sp (fx- 0 (fx* 8 (fx+ 2 (xaz-n (xaz-s s 6) 6)))) (xaz-r x 0) 3)))
+                     ((and (at g 4) (xaz-p (xaz-s s 7) 60)) (list (list (if x 15 'adr-lbl) c (xaz-pick (xaz-s s 8) '("xeo_u" "xpt_t" "xeo_lo"))))) (t (list (list (if x 1 'mov-rr) c (xaz-r x (xaz-n (xaz-s s 9) 3))))))))
+    (case role
+      (1 (case (if io 4 n)
+           (4 (append (list (list 4 2 256) (list (xaz-pick (xaz-s s 18) '(227 228)))) (if (xaz-p (xaz-s s 19) 60) (list (xaz-ld x d 0 big 3)) nil)))
+           (0 (list (xaz-ld x d c big 3))) (1 (list (xaz-st x c (xaz-pick (xaz-s s 10) '(0 8)) (xaz-r x (xaz-n (xaz-s s 11) 5)) 3)))
+           (2 (list (xaz-cmpr x 3 4) (xaz-br x (xaz-n (xaz-s s 13) 12) l) (xaz-ld x q sp (fx+ (if (xaz-p (xaz-s s 16) 30) (at g 1) 0) (fx* 8 (xaz-n (xaz-s s 14) (fx/ (at g 1) 8)))) 3) (xaz-ld x d q big 3) (xaz-jmp x "rt_prim_oob") (xaz-lbl x l)))
+           (else (list (list (if x 1 'mov-rr) 0 c) (if x (list 35 0 1) (list 'ubfm 0 0 1 63))))))
+      (2 call!)
+      ;; It may also save the register around that, so that only what the inner function returns is left.
+      (3 (if (xaz-p (xaz-s s 15) 60) (append (list (xaz-st x sp 0 c 3)) (append put! (append call! (list (xaz-ld x c sp 0 3))))) (append put! call!))) (4 (append call! (list (if x (list 34 0 1) (list 'ubfm 0 0 63 62)) (xaz-ld x d 0 big 3))))
+      (5 (list (list op (if (and (pairp hs) (xaz-p (xaz-s s 2) 50)) (car hs) (xaz-pick (xaz-s s 3) '("ext" "extb"))))))
+      (6 (xaz-twice g (xaz-s s 2) t)) (else nil))))
+;; Some functions start by handing their own arguments on, to the kernel or to a helper that may have a header. Others start
+;; with one side of `xaz-alias`, so that both sides often meet.
+(def- xaz-relay ((g vec) (s i64) (kind i64)) -> list
+  (cond ((fx> (at g 8) 0) (xaz-deep g (xaz-s s 9) (at g 8))) ((xaz-p (xaz-s s 8) (if (at g 7) 8 3)) (xaz-deep g (xaz-s s 9) (fx+ 1 (xaz-n (xaz-s s 10) 4)))) ((and (fx= kind 2) (xaz-p (xaz-s s 4) 20)) (xaz-alias g (xaz-s s 5) t)) ((at g 6) nil) ((and (pairp (at g 2)) (xaz-p (xaz-s s 6) 8)) (xaz-alias g (xaz-s s 7) nil)) ((xaz-p s 6) (xaz-kernel (at g 0) (xaz-s s 1))) ((and (xaz-p (xaz-s s 2) 6) (pairp (at g 2))) (append (xaz-movi (at g 0) 1 8) (list (list (if (at g 0) 9 'bl) (xaz-pick (xaz-s s 3) (at g 2)))))) (t nil)))
+;; One function: optional header `kind` (0 none, 1 struct, 2 slice, 3 slice then struct), frame, body, return.
+(def- xaz-fn ((x bool) (nm str) (s i64) (kind i64) (n i64) (hs list) (labels bool) (heavy bool) (chain i64) (dig str)) -> vec
+  (let* ((fr (fx* 16 (fx+ (if x 1 2) (xaz-n (xaz-s s 1) 4)))) (fr1 (if x (fx+ fr 8) fr)) (sz (xaz-pick (xaz-s s 2) '(16 24 32 40))) (mu (if (xaz-p (xaz-s s 3) 70) 1 0)) (mu2 (if (xaz-p (xaz-s s 4) 70) 1 0))
+         (tail (and (pairp hs) (xaz-p (xaz-s s 5) 8)))
+         (g (vec x fr1 hs sz labels 2 (and (null hs) (xaz-p (xaz-s s 6) 40)) heavy chain)) (body (xaz-fixes (append (xaz-relay g (xaz-s s 8) kind) (xaz-block g (xaz-s s 7) n)) nil)) (mnm (if x (cat "xfn:" nm) nm))
+         (pre (if x (list (list 0 mnm) (list 12 4 fr1)) (list (list 'lbl mnm) (list 'stp-pre 29 30 31 -2) (list 'sub-i 31 31 fr))))
+         (post (if x (list (list 11 4 fr1)) (list (list 'add-i 31 31 fr) (list 'ldp-post 29 30 31 2)))) (end (if tail (list (xaz-jmp x (car hs))) (list (if x '(21) '(ret)))))
+         (pp (if (or (fx= kind 1) (fx= kind 3)) (list (list (if (fx= kind 1) 0 2) "s" sz dig mu)) nil)) (sp (if (fx>= kind 2) (list (list 0 1 mu2)) nil))
+         (hdr (cond ((fx= kind 0) nil) ((null sp) (cons 's3-8a-pp pp)) (t (cons 's3-8a-pp (append pp (list (cons 'sp sp))))))))
+    (vec (list mnm 0 0 t (append pre (append body (append post end))) hdr) mnm pp sp (if (null pp) nil (list (list 'ptr 0 sz 1 1 2))))))
+
+;; A module: `#(x64 functions meta)`. Helpers may call the helpers after them.
+(def- xaz-helpers ((x bool) (s i64) (i i64) (n i64) (names list) (heavy bool) (chain i64) (acc list)) -> list
+  (if (fx>= i n) acc
+    (let* ((nm (cat "h" (str i))) (f (xaz-fn x nm (xaz-s s 1) (if (fx= chain 4) 2 (xaz-pick (xaz-s s 2) (if heavy '(0 0 0 0 0 0 0 0 1 2) '(0 0 0 1 2 3)))) (if (fx> chain 0) (xaz-n (xaz-s s 3) 2) (fx+ 1 (xaz-n (xaz-s s 3) 5))) names (or (and (fx= chain 2) (fx= i 1)) (xaz-p (xaz-s s 4) (if heavy 60 20))) heavy (cond ((fx= chain 0) 0) ((fx= i 0) (if (fx= chain 4) 5 1)) (t (fx+ chain 1))) "9233a68d3297bd1b")))
+      (xaz-helpers x (xaz-s s 5) (fx+ i 1) n (cons (at f 1) names) heavy chain (cons f acc)))))
+(def- xaz-sec ((h symbol) (fs list) (i i64) (acc list)) -> list
+  (if (null fs) (if (null acc) nil (list (cons h (reverse acc)))) (xaz-sec h (cdr fs) i (if (null (at (car fs) i)) acc (cons (cons (at (car fs) 1) (at (car fs) i)) acc)))))
+(def- xaz-map0 ((fs list) (acc list)) -> list (if (null fs) (reverse acc) (xaz-map0 (cdr fs) (cons (at (car fs) 0) acc))))
+(def- xaz-names ((fs list) (acc list)) -> list (if (null fs) acc (xaz-names (cdr fs) (cons (at (car fs) 1) acc))))
+(def xaz-module ((x bool) (s i64)) -> vec
+  ;; `f` may lack a header too. Another function then has one, so that the module has a tracked object.
+  (let* ((ch (cond ((xaz-p (xaz-s s 9) 5) (fx+ 1 (xaz-n (xaz-s s 10) 2))) ((xaz-p (xaz-s s 11) 4) 4) (t 0))) (hv (or (fx> ch 0) (xaz-p (xaz-s s 8) 50))) (hs (xaz-helpers x (xaz-s s 1) 0 (cond ((fx> ch 0) 2) (hv (fx+ 1 (xaz-n (xaz-s s 2) 3))) (t (xaz-n (xaz-s s 2) 4))) nil hv ch nil)) (kind (if (fx= ch 4) 2 (xaz-pick (xaz-s s 3) (if hv '(0 0 0 0 1 2) '(1 1 1 2 2 2 3 3 3 0 0))))) (lb (and (not (fx= ch 2)) (xaz-p (xaz-s s 4) (if hv 90 45))))
+         (f (xaz-fn x "f" (xaz-s s 5) kind (if (fx> ch 0) (xaz-n (xaz-s s 6) 3) (fx+ 2 (xaz-n (xaz-s s 6) (if hv 4 9)))) (reverse (xaz-names hs nil)) lb hv (if (fx= ch 0) 0 (fx+ ch 2)) "9233a68d3297bd1b")) (fs (append hs (if (fx> kind 0) (list f) (list f (xaz-fn x "k" (xaz-s s 7) 1 1 nil nil hv 0 "9233a68d3297bd1b"))))) (dg (cat "xa_dsig_u_" (xav-arr-sha256-16 "16:8:3:u64:2:mut"))))
+    (vec x fs
+      (append (xaz-sec 'ptr-params fs 2 nil) (append (xaz-sec 'slice-params fs 3 nil) (append (xaz-sec 'array-accesses fs 4 nil)
+        (list (list 'extern-objects (list "xeo_u" "u" 16 8 1 0 dg "3:u64" 2) (list "xeo_lo" "lo" 0 8 1 1 "" "" 0) (list "xeo_hi" "hi" 0 8 1 1 "" "" 0))
+              (list 'ptr-tables (list "xpt_t" "t" ".rodata.ptrs" 0 3 (list (list 0 'int "" 7) (list 8 'int "" 0) (list 16 'int "" -1))))))))
+      ;; `ext` takes four arguments, `extb` a `:borrowed` slice, `extf` returns a double, and `extu` is not declared.
+      )))
+(def- xaz-exts () -> map (put (put (put (map) "ext" (xav-ext-val-pack-b 4 nil 0 0)) "extb" (xav-ext-val-pack-b 3 nil 0 1)) "extf" (xav-ext-val-pack-b 2 t 0 0)))
+(def xaz-verify ((p vec)) -> str
+  (let* ((x (at p 0)) (eo (put (put (put (map) "u" (vec 16 8 t nil)) "lo" (vec 0 8 t t)) "hi" (vec 0 8 t t)))
+         (core (list 'dump "d" nil nil (xaz-map0 (at p 1) nil))) (sdf (vec t nil nil (if x "x86-64-none" "aarch64-none") t nil nil nil eo (xaz-exts))))
+    (at (xav-arr-audit-mir core (at p 2) x sdf (xaz-exts) (map)) 2)))
+
+;;; ---- Interpreter ----
+;;; A word is `(value . tag)` with value in `[0, 2^64)`. A tag is nil (a plain number), terms `((object . coef) ...)` when
+;;; the word is that linear combination of object addresses, or `x` / `y` / `f` after any other computation on tagged words
+;;; (`y` when only external results took part, `f` only stack addresses; `xl` / `yl` when the low byte was replaced by a plain one). Objects: 1 struct, 2 slice, 3 extern object, 4 linker range, 5 pointer
+;;; table, 900 stack, 800 external result.
+;;; State `#(regs fp mem flags calls rnd)`: memory maps a byte address to `#(byte tag index)`.
+;;; Run environment `#(x64 code labels objects functions)`: `code` maps a function to its instructions.
+
+(def- xaz-u ((v any)) -> any (mod v 18446744073709551616))
+(def- xaz-i ((u any)) -> any (if (>= u 9223372036854775808) (- u 18446744073709551616) u))
+(def- xaz-soft-p (tg) -> bool (or (null tg) (eq tg 'f) (eq tg 'y) (eq tg 'yl) (and (pairp tg) (null (cdr tg)) (= (car (car tg)) 800))))
+;; Tag of a value computed by anything but addition, subtraction, or scaling.
+(def- xaz-blur (a b) -> any
+  (cond
+    ((and (null a) (null b)) nil)
+    ((and (xaz-stk-p a) (xaz-stk-p b)) 'f)
+    ((and (xaz-soft-p a) (xaz-soft-p b)) 'y)
+    (t 'x)))
+;; True when only stack addresses took part: such a word never leads to a tracked object.
+(def- xaz-stk-p (tg) -> bool (or (null tg) (eq tg 'f) (and (pairp tg) (null (cdr tg)) (= (car (car tg)) 900))))
+(def- xaz-tadd (a b m) -> any
+  (cond
+    ((or (symbolp a) (symbolp b))
+     (cond
+       ((and (null a) (null b)) nil)
+       ((and (null a) (pairp b)) (cdr (xad-f+ (xad-fk 0) (cons 0 b) m)))
+       ((and (null b) (pairp a)) a)
+       (t (xaz-blur a b))))
+    (t (cdr (xad-f+ (cons 0 a) (cons 0 b) m)))))
+(def- xaz-lin (a b m k) -> any (cons (xaz-u (+ (+ (car a) (* m (car b))) k)) (xaz-tadd (cdr a) (cdr b) m)))
+
+(def- xaz-st! ((st vec) (i i64) v) -> vec
+  (vec (if (fx= i 0) v (at st 0)) (if (fx= i 1) v (at st 1)) (if (fx= i 2) v (at st 2)) (if (fx= i 3) v (at st 3)) (if (fx= i 4) v (at st 4)) (if (fx= i 5) v (at st 5))))
+;; A computed value that is 0 is no address, whatever it came from; a null struct pointer keeps its tag.
+(def- xaz-g ((st vec) r) -> any (xaz-zero (get-or (at st 0) r (cons 0 nil))))
+(def- xaz-zero (v) -> any
+  (let ((tg (cdr v))) (if (and (= (car v) 0) (not (null tg)) (or (symbolp tg) (pairp (cdr tg)) (not (= (cdr (car tg)) 1)))) (cons 0 nil) v)))
+(def- xaz-set ((st vec) r v) -> vec (xaz-st! st 0 (put (at st 0) r v)))
+(def- xaz-rnd ((st vec) (n i64)) -> i64 (xaz-n (at st 5) n))
+(def- xaz-tick ((st vec)) -> vec (xaz-st! st 5 (xaz-s (at st 5) 3)))
+;; Interesting unsigned values: small, at the sizes the generator uses, and at the signed limits.
+(def- xaz-val ((s i64)) -> any (xaz-u (xaz-pick s '(0 0 1 2 3 4 5 7 8 9 15 16 17 23 24 25 31 32 33 39 40 41 48 56 63 64 65 100 4096 -1 -2 -8 -16 -24 -32 9223372036854775807 9223372036854775800 -9223372036854775808 -9223372036854775776 4611686018427387904))))
+
+(def- xaz-rd-bytes ((mem map) a (w i64) (i i64) (seed i64) v tg (ok bool)) -> any
+  (if (fx>= i w)
+    (cons v
+      (cond
+        ((null tg) nil)
+        ((and ok (fx= w 8)) tg)
+        (t (xaz-blur tg nil))))
+    (let* ((c (get-or mem (xaz-u (+ a i)) nil)) (b (if (null c) (if (xaz-p (xaz-mix seed) 60) (if (fx= i 0) (fxmod (xaz-mix seed) 48) 0) (fxand (xaz-mix (fx+ seed i)) 255)) (at c 0))) (ct (if (null c) nil (at c 1)))
+           (same (or (fx= i 0) (equal ct tg))))
+      (xaz-rd-bytes mem a w (fx+ i 1) seed (+ v (* b (fxshl 1 (fx* 8 (if (fx< i 7) i 0))) (if (fx= i 7) 72057594037927936 1)))
+        (cond ((fx= i 0) ct) (same tg) ((and (xaz-stk-p ct) (xaz-stk-p tg)) 'f) ((xaz-soft-p (if (null ct) tg ct)) (if (xaz-soft-p tg) 'y 'x)) (t 'x))
+        (and ok same (or (null ct) (fx= (at c 2) i)))))))
+(def- xaz-rd ((st vec) a (w i64)) -> any (xaz-rd-bytes (at st 2) a w 0 (fx+ (fxand (mod a 1000003) 1048575) 5) 0 nil t))
+(def- xaz-wr-bytes ((mem map) a (w i64) (i i64) v tg) -> map
+  (if (fx>= i w) mem (xaz-wr-bytes (put mem (xaz-u (+ a i)) (vec (mod v 256) tg i)) a w (fx+ i 1) (/ v 256) tg)))
+;; Store `v`; an external result loses its tag outside the stack (what external leaves return is trusted once stored).
+(def- xaz-wr ((st vec) a (w i64) v (stack bool)) -> vec (xaz-st! st 2 (xaz-wr-bytes (at st 2) a w 0 (car v) (if (and (not stack) (xaz-soft-p (cdr v))) nil (cdr v)))))
+
+(def- xaz-abs (v) -> any (if (< v 0) (- 0 v) v))
+;; Error text when a `w`-byte access at `a` breaks its object's bounds or permission, or "".
+(def- xaz-bad ((env vec) a (w i64) (wr bool)) -> str
+  (let ((tg (cdr a)))
+    (cond
+      ((xaz-stk-p tg) "")
+      ;; Any other mix of pointers is safe exactly when the address still lies inside a tracked object.
+      ((and (or (symbolp tg) (pairp (cdr tg)) (not (= (cdr (car tg)) 1))) (not (xaz-soft-p tg)))
+       (if (or (< (xaz-abs (- (car a) 140737488355328)) 1048576) (map-fold (lambda ((ok bool) _k o) -> bool (or ok (and (> (at o 0) 0) (or (at o 2) (not wr)) (>= (car a) (at o 0)) (<= (+ (car a) w) (+ (at o 0) (at o 1)))))) nil (at env 3))) ""
+         "access through a value computed from a tracked pointer"))
+      ((not (pairp tg)) "access through an external result")
+      (t
+       (let ((o (get-or (at env 3) (car (car tg)) nil)))
+         (cond ((= (car (car tg)) 900) "") ((null o) "access through an external result")
+               ((and wr (not (at o 2))) (cat "write to read-only object " (str (car (car tg)))))
+               ((or (= (at o 0) 0) (< (car a) (at o 0)) (> (+ (car a) w) (+ (at o 0) (at o 1)))) (cat "access at offset " (str (- (car a) (at o 0))) " of object " (str (car (car tg))) " with size " (str (at o 1))))
+               (t "")))))))
+(def- xaz-stack-p (a) -> bool (and (pairp (cdr a)) (= (car (car (cdr a))) 900)))
+
+;; Step results: `(state . "")`, or `(nil . text)` for a violation and `(nil . "stop")` at a trap.
+(def- xaz-load ((env vec) (st vec) a (w i64) k) -> (pair any str)
+  (let ((e (xaz-bad env a w nil))) (if (equal e "") (cons (funcall k (xaz-rd st (car a) w)) "") (cons nil e))))
+(def- xaz-store ((env vec) (st vec) a (w i64) v) -> (pair any str)
+  (let ((e (xaz-bad env a w t))) (if (equal e "") (cons (xaz-wr st (car a) w v (xaz-stack-p a)) "") (cons nil e))))
+(def- xaz-low-of (v (w i64)) -> any
+  (cond
+    ((fx= w 8) v)
+    ((and (fx= w 1) (or (eq (cdr v) 'xl) (eq (cdr v) 'yl)))
+     (cons (mod (car v) 256) nil))
+    (t (xaz-low-bits v w))))
+(def- xaz-low-bits (v (w i64)) -> any (cons (mod (car v) (xav-sd-pow2-pub (fx* 8 w))) (xaz-blur (cdr v) nil)))
+;; Keep the upper bytes of `old` when a narrow result replaces only the low `w` bytes.
+(def- xaz-merge (old v (w i64)) -> any
+  (if (fx>= w 4) v (let ((p (xav-sd-pow2-pub (fx* 8 w)))) (cons (+ (- (car old) (mod (car old) p)) (mod (car v) p)) (if (and (fx= w 1) (null (cdr v)) (not (null (cdr old)))) (cond ((xaz-stk-p (cdr old)) 'f) ((xaz-soft-p (cdr old)) 'yl) (t 'xl)) (xaz-blur (cdr old) (cdr v)))))))
+
+;; Flags `#(z s c v)`.
+(def- xaz-fsub (a b) -> vec
+  (let* ((d (xaz-u (- a b))) (r (- (xaz-i a) (xaz-i b)))) (vec (= d 0) (>= d 9223372036854775808) (< a b) (not (= r (xaz-i d))))))
+(def- xaz-fres (d (st vec)) -> vec (vec (= d 0) (>= d 9223372036854775808) (xaz-p (at st 5) 50) (xaz-p (fx+ (at st 5) 1) 50)))
+(def- xaz-flog (d) -> vec (vec (= d 0) (>= d 9223372036854775808) nil nil))
+(def- xaz-fadd (a b) -> vec (let* ((s (+ a b)) (d (xaz-u s)) (r (+ (xaz-i a) (xaz-i b)))) (vec (= d 0) (>= d 9223372036854775808) (>= s 18446744073709551616) (not (= r (xaz-i d))))))
+;; AArch64 sets the carry when nothing is borrowed and clears it after a logical operation; slot `c` is its inverse.
+(def- xaz-afadd (a b) -> vec (let ((f (xaz-fadd a b))) (vec (at f 0) (at f 1) (not (at f 2)) (at f 3))))
+(def- xaz-aflog (d) -> vec (vec (= d 0) (>= d 9223372036854775808) t nil))
+(def- xaz-test ((f vec) c) -> bool
+  (let ((z (at f 0)) (s (at f 1)) (b (at f 2)) (v (at f 3)))
+    (case (xad-canon c) (e z) (ne (not z)) (l (not (eq s v))) (ge (eq s v)) (g (and (not z) (eq s v))) (le (or z (not (eq s v)))) (b b) (ae (not b)) (be (or b z)) (a (not (or b z))) (s s) (else (not s)))))
+(def- xaz-bits (a b (o i64) (i i64) p acc) -> any
+  (if (or (fx>= i 16) (and (= a 0) (= b 0))) acc
+    (let ((x (mod a 16)) (y (mod b 16))) (xaz-bits (/ a 16) (/ b 16) o (fx+ i 1) (* p 16) (+ acc (* p (case o (0 (fxand x y)) (1 (fxor x y)) (else (fxxor x y)))))))))
+(def- xaz-logic (a b (o i64)) -> any (cons (xaz-bits (car a) (car b) o 0 1 0) (xaz-blur (cdr a) (cdr b))))
+(def- xaz-mul (a b) -> any
+  (cons (xaz-u (* (car a) (car b)))
+    (cond
+      ((null (cdr b)) (xaz-tscale (cdr a) (car b)))
+      ((null (cdr a)) (xaz-tscale (cdr b) (car a)))
+      (t (xaz-blur (cdr a) (cdr b))))))
+(def- xaz-tscale (tg k) -> any (cond ((null tg) nil) ((symbolp tg) tg) ((= k 1) tg) (t (xaz-blur tg nil))))
+;; Mask `v` with constant `m`; an aligned stack address stays a stack address.
+(def- xaz-mask (v m) -> any (let ((r (xaz-logic v (cons (xaz-u m) nil) 0))) (if (and (< m 0) (xaz-stack-p v) (null (cdr (cdr v)))) (cons (car r) (cdr v)) r)))
+(def- xaz-shr (v (k i64) (sar bool)) -> any
+  (let ((p (xav-sd-pow2-pub k))) (cons (xaz-u (/ (if sar (xaz-i (car v)) (car v)) p)) (if (fx= k 0) (cdr v) (xaz-blur (cdr v) nil)))))
+(def- xaz-ctz (v (n i64)) -> i64 (if (or (= v 0) (= (mod v 2) 1)) n (xaz-ctz (/ v 2) (fx+ n 1))))
+(def- xaz-clz (v (n i64)) -> i64 (if (or (fx>= n 64) (>= v 9223372036854775808)) n (xaz-clz (* v 2) (fx+ n 1))))
+
+;; Jump table `xjtbl_<n>` lies at an address made from `n`, and its entries are the indices of its arms plus a base. `xaz-jt-mem`
+;; writes the tables of all functions into `mem`.
+(def- xaz-jt-addr (l) -> any (+ 6597069766656 (* 16 (xav-arr-parse-uint (sub l 6 (len l)) 0 (fx- (len l) 6) 0 4611686018427387))))
+(def- xaz-jt-mem ((fs list) (lm map) (mem map)) -> map
+  (if (null fs) mem (xaz-jt-mem (cdr fs) lm (xaz-jt-fn (at (car fs) 1) (nth 4 (at (car fs) 0)) lm mem))))
+(def- xaz-jt-fn ((fn str) (is list) (lm map) (mem map)) -> map
+  (if (null is) mem
+    (let* ((i (car is)) (l (if (and (pairp (cdr i)) (pairp (cdr (cdr i)))) (nth 2 i) nil)))
+      (xaz-jt-fn fn (cdr is) lm
+        (if (not (xav-arr-pfx-p l "xjtbl_")) mem
+          (let* ((n (sub l 6 (len l))) (w (lambda ((m map) (k i64)) -> map (xaz-wr-bytes m (+ (xaz-jt-addr l) (* 8 k)) 8 0 (+ (xaz-jt-code) (get lm (cat fn ":xjta_" n "_" (str k)))) nil)))) (funcall w (funcall w mem 0) 1)))))))
+(def- xaz-jt-code () -> any 7696581394432)
+;; Address of data label `l`.
+(def- xaz-label ((env vec) l) -> any
+  (let ((b (lambda ((o i64)) -> any (at (get (at env 3) o) 0))))
+    (cond ((xav-arr-pfx-p l "xjtbl_") (cons (xaz-jt-addr l) nil)) ((equal l "xeo_u") (cons (funcall b 3) '((3 . 1)))) ((equal l "xeo_lo") (cons (funcall b 4) '((4 . 1)))) ((equal l "xeo_hi") (cons (+ (funcall b 4) (at (get (at env 3) 4) 1)) '((4 . 1)))) (t (cons (funcall b 5) '((5 . 1)))))))
+
+(def- xaz-rmw ((env vec) (st vec) a (w i64) (op i64) r) -> (pair any str)
+  (xaz-chain (xaz-load env st a w (lambda (o) -> any (cons st o)))
+    (lambda (so) -> (pair any str)
+      (let* ((o (cdr so)) (v (xaz-g st r)))
+        (case op
+          ((72 146 440 441) (let ((r1 (xaz-store env st a w (xaz-low-of (xaz-lin o (xaz-low-of v w) 1 0) w)))) (if (null (car r1)) r1 (cons (xaz-set (car r1) r (xaz-merge v o w)) ""))))
+          ((73 442 443 444) (let ((r1 (xaz-store env st a w (xaz-low-of v w)))) (if (null (car r1)) r1 (cons (xaz-set (car r1) r (xaz-merge v o w)) ""))))
+          (else (let* ((ax (xaz-g st 0)) (hit (= (car (xaz-low-of ax w)) (car o))) (r1 (xaz-store env st a w (if hit (xaz-low-of v w) o)))
+                       (s1 (if (null (car r1)) nil (xaz-st! (car r1) 3 (xaz-fsub (car (xaz-low-of ax w)) (car o))))))
+                  (if (null s1) r1 (cons (if hit s1 (xaz-set s1 0 (xaz-merge ax o w))) "")))))))))
+(def- xaz-chain ((r (pair any str)) k) -> (pair any str) (if (null (car r)) r (funcall k (car r))))
+
+(def- xaz-x64 ((env vec) (st vec) (i list)) -> (pair any str)
+  (let* ((op (car i))
+         (n (xav-list-len i))
+         (a (if (fx>= n 2) (nth 1 i) nil))
+         (b (if (fx>= n 3) (nth 2 i) nil))
+         (c (if (fx>= n 4) (nth 3 i) nil))
+         (d (if (fx>= n 5) (nth 4 i) 0))
+         (g (lambda (r) -> any (xaz-g st r)))
+         (ok (lambda ((s any)) -> (pair any str) (cons s "")))
+         (k (lambda (v) -> any (cons (xaz-u v) nil)))
+         (setf (lambda (r v f) -> (pair any str) (cons (xaz-st! (xaz-set st r v) 3 f) "")))
+         (ld (lambda (r) -> any (lambda (v) -> any (xaz-set st r v)))))
+    (case op
+      (0 (funcall ok st))
+      (1 (funcall ok (xaz-set st a (funcall g b))))
+      (4 (funcall ok (xaz-set st a (funcall k b))))
+      (15 (funcall ok (xaz-set st a (xaz-label env b))))
+      (10 (funcall ok (xaz-st! st 3 (xaz-fsub (car (funcall g a)) (xaz-u b)))))
+      (22 (funcall ok (xaz-st! st 3 (xaz-fsub (car (funcall g a)) (car (funcall g b))))))
+      (28 (funcall ok (xaz-st! st 3 (xaz-flog (car (xaz-logic (funcall g a) (funcall g b) 0))))))
+      (11 (funcall setf a (xaz-lin (funcall g a) (funcall k 0) 1 b) (xaz-fadd (car (funcall g a)) (xaz-u b))))
+      (12 (funcall setf a (xaz-lin (funcall g a) (funcall k 0) 1 (- 0 b)) (xaz-fsub (car (funcall g a)) (xaz-u b))))
+      (14 (funcall ok (xaz-set st a (xaz-lin (funcall g b) (funcall k 0) 1 c))))
+      (148 (funcall ok (xaz-set st a (xaz-lin (funcall g b) (funcall g c) (fxshl 1 d) (nth 5 i)))))
+      (23 (funcall setf a (xaz-lin (funcall g a) (funcall g b) 1 0) (xaz-fadd (car (funcall g a)) (car (funcall g b)))))
+      (24 (funcall setf a (if (equal a b) (funcall k 0) (xaz-lin (funcall g a) (funcall g b) -1 0)) (xaz-fsub (car (funcall g a)) (car (funcall g b)))))
+      ((25 26 27)
+        (let ((v
+                (cond
+                  ((and (fx= op 27) (equal a b)) (funcall k 0))
+                  ((and (fx= op 26) (equal a b)) (funcall g a))
+                  (t
+                   (xaz-logic (funcall g a) (funcall g b) (case op (26 0) (25 1) (else 2)))))))
+          (funcall setf a v (xaz-flog (car v)))))
+      (31 (let ((v (xaz-mask (funcall g a) b))) (funcall setf a v (xaz-flog (car v)))))
+      ;; A shift by zero leaves the register and the flags alone.
+      ((34 35 36) (if (fx= b 0) (funcall ok st)
+                    (let ((v (if (fx= op 34) (xaz-mul (funcall g a) (funcall k (xav-sd-pow2-pub b))) (xaz-shr (funcall g a) b (fx= op 36))))) (funcall setf a v (xaz-fres (car v) st)))))
+      (37 (let ((v (xaz-mul (funcall g a) (funcall g b)))) (funcall setf a v (xaz-fres (car v) st))))
+      (56 (funcall ok (xaz-set st a (xaz-low-of (funcall g b) 4))))
+      (141 (funcall ok (xaz-set st a (xaz-low-of (funcall g a) 1))))
+      (61 (let ((v (xaz-lin (funcall k 0) (funcall g a) -1 0))) (funcall setf a v (xaz-fres (car v) st))))
+      (62 (funcall ok (xaz-set st a (xaz-lin (funcall k 0) (funcall g a) -1 -1))))
+      (76 (funcall ok (if (xaz-test (at st 3) a) (xaz-set st b (funcall g c)) st)))
+      (140 (funcall ok (xaz-set st b (xaz-merge (funcall g b) (funcall k (if (xaz-test (at st 3) a) 1 0)) 1))))
+      (78 (let ((v (funcall g b))) (funcall ok (xaz-st! (if (= (car v) 0) st (xaz-set st a (cons (xaz-ctz (car v) 0) (xaz-blur (cdr v) nil)))) 3 (xaz-flog (car v))))))
+      ((2 38 245 135) (let ((w (case op (2 8) (38 1) (245 2) (else 4)))) (xaz-load env st (xaz-lin (funcall g b) (funcall k 0) 1 c) w (funcall ld a))))
+      ((40 246 42 247 44 187) (let ((w (case op (40 1) (246 2) ((42 247) 4) (else 8))) (m (case op (42 4) (44 8) (else 1)))) (xaz-load env st (xaz-lin (funcall g b) (funcall g c) m d) w (funcall ld a))))
+      ((3 39 144 136) (let ((w (case op (3 8) (39 1) (144 2) (else 4)))) (xaz-store env st (xaz-lin (funcall g a) (funcall k 0) 1 b) w (xaz-low-of (funcall g c) w))))
+      (142 (xaz-store env st (xaz-lin (funcall g a) (funcall k 0) 1 b) 8 (funcall k c)))
+      (190 (let ((m (xaz-lin (funcall g a) (funcall g b) 1 d)) (w (funcall g c)))
+             (xaz-chain (xaz-load env st m 8 (lambda (v) -> any (cons st v)))
+               (lambda (so) -> (pair any str)
+                 (let* ((v (cdr so)) (n (case (nth 5 i) (23 (xaz-lin v w 1 0)) (24 (xaz-lin v w -1 0)) (else (xaz-logic v w (case (nth 5 i) (26 0) (25 1) (else 2)))))))
+                   (xaz-chain (xaz-store env st m 8 n) (lambda (s1) -> (pair any str) (cons (xaz-st! s1 3 (xaz-fres (car n) st)) ""))))))))
+      ((41 389 43 248 45 188) (let ((w (case op (41 1) (389 2) ((43 248) 4) (else 8))) (m (case op (43 4) (45 8) (else 1)))) (xaz-store env st (xaz-lin (funcall g a) (funcall g b) m d) w (xaz-low-of (funcall g c) w))))
+      ((72 73 74 146 147 440 441 442 443 444 445 446) (xaz-rmw env st (xaz-lin (funcall g a) (funcall k 0) 1 b) (case op ((72 73 74) 8) ((146 147 444) 4) ((441 443 446) 2) (else 1)) op c))
+      (18 (let ((sp (xaz-lin (funcall g 4) (funcall k 0) 1 -8))) (xaz-store env (xaz-set st 4 sp) sp 8 (funcall g a))))
+      (19 (xaz-load env st (funcall g 4) 8 (lambda (v) -> any (xaz-set (xaz-set st 4 (xaz-lin (funcall g 4) (funcall k 0) 1 8)) a v))))
+      (79 (funcall ok (xaz-st! st 1 (put (at st 1) a (funcall g b)))))
+      (80 (funcall ok (xaz-set st a (get-or (at st 1) b (cons 0 nil)))))
+      (94 (funcall ok (xaz-st! st 1 (put (at st 1) a (get-or (at st 1) b (cons 0 nil))))))
+      (95 (xaz-load env st (xaz-lin (funcall g b) (funcall k 0) 1 c) 8 (lambda (v) -> any (xaz-st! st 1 (put (at st 1) a v)))))
+      (96 (xaz-store env st (xaz-lin (funcall g a) (funcall k 0) 1 b) 8 (get-or (at st 1) c (cons 0 nil))))
+      (else (xaz-x64b env st i op a b c d)))))
+;; The operations of `xaz-more`. Flags that the hardware leaves undefined are random.
+(def- xaz-x64b ((env vec) (st vec) (i list) (op i64) a b c d) -> (pair any str)
+  (let* ((g (lambda (r) -> any (xaz-g st r))) (k (lambda (v) -> any (cons (xaz-u v) nil))) (rf (lambda ((s vec)) -> vec (let ((q (at st 5))) (vec (xaz-p q 50) (xaz-p (fx+ q 1) 50) (xaz-p (fx+ q 2) 50) (xaz-p (fx+ q 3) 50)))))
+         (put! (lambda (r v f) -> (pair any str) (cons (xaz-st! (xaz-set st r v) 3 f) ""))) (lo32 (lambda (v) -> any (xaz-low-of v 4))) (blur (lambda (n v w) -> any (cons (xaz-u n) (xaz-blur (cdr v) (cdr w))))))
+    (case op
+      (51 (cons st "")) (163 (funcall put! a (funcall k 0) (xaz-flog 0)))
+      ((32 33) (let ((v (xaz-logic (funcall g a) (funcall k b) (fx- op 31)))) (funcall put! a v (xaz-flog (car v)))))
+      ((63 64) (let* ((v (funcall g 0)) (w (funcall g a)) (n (if (fx= op 63) (* (car v) (car w)) (* (xaz-i (car v)) (xaz-i (car w))))))
+                 (cons (xaz-st! (xaz-set (xaz-set st 0 (funcall blur (mod n 18446744073709551616) v w)) 2 (funcall blur (/ n 18446744073709551616) v w)) 3 (funcall rf st)) "")))
+      (77 (funcall put! a (xaz-mul (funcall g b) (funcall k c)) (funcall rf st)))
+      (52 (cons (xaz-set st 2 (funcall blur (if (< (xaz-i (car (funcall g 0))) 0) -1 0) (funcall g 0) (cons 0 nil))) ""))
+      ((65 66)
+       (let* ((v (funcall g 0)) (w (funcall g a)) (n (if (fx= op 65) (car v) (xaz-i (car v)))) (m (if (fx= op 65) (car w) (xaz-i (car w)))))
+         ;; The generator clears `rdx`, so a negative signed dividend would be a large positive one.
+         (if (or (= m 0) (fx= a 2) (and (fx= op 66) (< n 0))) (cons nil "stop")
+           (let ((q (if (< m 0) (- 0 (/ n (- 0 m))) (/ n m)))) (cons (xaz-st! (xaz-set (xaz-set st 0 (funcall blur q v w)) 2 (funcall blur (- n (* q m)) v w)) 3 (funcall rf st)) "")))))
+      (69 (let ((v (funcall g b))) (funcall put! a (funcall blur (xaz-pop (car v) 0) v v) (funcall rf st)))) (189 (let ((v (funcall g b))) (funcall put! a (funcall blur (if (= (car v) 0) 64 (xaz-ctz (car v) 0)) v v) (funcall rf st))))
+      (139 (let ((v (funcall g b))) (cons (xaz-st! (if (= (car v) 0) st (xaz-set st a (funcall blur (fx- 63 (xaz-clz (car v) 0)) v v))) 3 (let ((f (funcall rf st))) (vec (= (car v) 0) (at f 1) (at f 2) (at f 3)))) "")))
+      (145 (let* ((v (funcall g c)) (p (xav-sd-pow2-pub a)) (n (mod (car v) p))) (cons (xaz-set st b (funcall blur (if (>= (* 2 n) p) (- n p) n) v v)) "")))
+      (266 (funcall put! a (funcall lo32 (xaz-lin (funcall g a) (funcall k 0) 1 b)) (funcall rf st)))
+      ((279 280) (funcall put! a (if (and (fx= op 280) (equal a b)) (funcall k 0) (funcall lo32 (xaz-lin (funcall g a) (funcall g b) (if (fx= op 279) 1 -1) 0))) (funcall rf st)))
+      (282 (funcall put! a (funcall lo32 (xaz-logic (funcall g a) (funcall g b) 0)) (funcall rf st)))
+      (285 (funcall put! a (funcall lo32 (xaz-mul (funcall g a) (funcall k (fxshl 1 b)))) (funcall rf st))) (286 (funcall put! a (xaz-shr (funcall lo32 (funcall g a)) b nil) (funcall rf st)))
+      (287 (cons (xaz-set st a (funcall lo32 (xaz-lin (funcall g b) (funcall g c) (fxshl 1 d) (nth 5 i)))) ""))
+      (388 (xaz-load env st (xaz-lin (funcall g b) (funcall k 0) 1 c) 8 (lambda (v) -> any (xaz-st! st 3 (xaz-fsub (car (funcall g a)) (car v))))))
+      (53 (xaz-sys st t nil)) (434 (xaz-sysreg st a (funcall g b))) (433 (cons (xaz-set st a (xaz-sysval env st b)) ""))
+      (178 (xaz-sysreg st 101 (funcall g a))) (177 (cons (xaz-set st a (xaz-sysval env st 101)) "")) (429 (xaz-sysreg st 102 (xaz-low-of (funcall g a) 2))) (428 (cons (xaz-set st a (xaz-low-of (xaz-sysval env st 102) 2)) ""))
+      ;; `wrmsr` takes, and `rdmsr` returns, the halves of the value in `rax` and `rdx`. One number stands for every register.
+      (234 (let ((v (funcall lo32 (funcall g 0))) (w (funcall lo32 (funcall g 2))))
+             (if (or (xaz-exact-p (cdr (funcall g 0)) 5) (xaz-exact-p (cdr (funcall g 2)) 5)) (cons nil "tracked pointer written to a system register")
+               (xaz-sysreg st 103 (cons (+ (car v) (* (car w) 4294967296)) (xaz-blur (cdr v) (cdr w)))))))
+      (233 (let ((v (xaz-sysval env st 103))) (cons (xaz-set (xaz-set st 0 (funcall lo32 v)) 2 (funcall blur (/ (car v) 4294967296) v v)) "")))
+      ;; Like memory, a port gives an external result back as a plain number.
+      (232 (let ((v (funcall lo32 (funcall g 0)))) (if (xaz-exact-p (cdr (funcall g 0)) 5) (cons nil "tracked pointer written to a port") (xaz-sysreg st 104 (if (xaz-soft-p (cdr v)) (cons (car v) nil) v)))))
+      (229 (cons (xaz-set st 0 (funcall lo32 (xaz-port st))) ""))
+      ((227 228) (cons (xaz-set st 0 (xaz-merge (funcall g 0) (xaz-low-of (xaz-port st) (fx- op 226)) (fx- op 226))) ""))
+      ;; Every byte of a descriptor goes to a system register.
+      ((430 431) (let* ((b (funcall g a)) (e (xaz-bad env b 10 nil))) (cond ((not (equal e "")) (cons nil e)) ((xaz-desc-bad-p (at st 2) (car b) 0 10 5) (cons nil "tracked pointer in a loaded descriptor")) (t (cons st "")))))
+      ;; `stmxcsr` stores a plain number, so not even an address that came from a system register may reach MXCSR.
+      (477 (let ((m (xaz-lin (funcall g a) (funcall k 0) 1 b)))
+             (if (xaz-desc-bad-p (at st 2) (car m) 0 4 15) (cons nil "tracked pointer in a word loaded into MXCSR")
+               (xaz-load env st m 4 (lambda (v) -> any (xaz-st! st 1 (put (at st 1) 1105 (if (xaz-soft-p (cdr v)) (cons (car v) nil) v))))))))
+      (476 (xaz-store env st (xaz-lin (funcall g a) (funcall k 0) 1 b) 4 (get-or (at st 1) 1105 (cons 8064 nil))))
+      ((54 55 243 244) (xaz-strop env st op))
+      (16 (xaz-load env st (xaz-label env b) 8 (lambda (v) -> any (xaz-set st a v))))
+      (else (cons nil (cat "interpreter: unknown opcode " (str op)))))))
+;; True when one of the `n` bytes at `a` belongs to the address of a tracked object (up to `top`). A stack address is not counted: a
+;; function without a header is only checked for tracked objects.
+(def- xaz-desc-bad-p ((mem map) a (i i64) (n i64) (top i64)) -> bool
+  (and (fx< i n) (let ((c (get-or mem (xaz-u (+ a i)) nil))) (or (and (vecp c) (xaz-exact-p (at c 1) top)) (xaz-desc-bad-p mem a (fx+ i 1) n top)))))
+;; `rep movs` or `rep stos`. The bounds check covers the whole range, but only the first elements are moved.
+(def- xaz-strop ((env vec) (st vec) (op i64)) -> (pair any str)
+  (let* ((sz (if (or (fx= op 55) (fx= op 244)) 8 1)) (mv (fx< op 100)) (di (xaz-g st 7)) (si (xaz-g st 6)) (cx (xaz-g st 1)) (n (car cx)) (nb (fx* sz (if (> n 1000000) 1000000 n))) (stk (or (xaz-stack-p di) (and mv (xaz-stack-p si))))
+         (e (cond ((= n 0) "") ((and (> n 1000000) (not (null (cdr di))) (not (xaz-stk-p (cdr di)))) "string instruction runs past its object") (t (let ((e1 (xaz-bad env di nb t))) (if (and mv (equal e1 "")) (xaz-bad env si nb nil) e1))))))
+    (cond
+      ((not (equal e "")) (cons nil e))
+      ((and stk (> n 40)) (cons nil "stop"))
+      (t (let* ((s1 (xaz-strmv st di si (xaz-g st 0) sz mv 0 (if (> n 40) 40 n))) (s2 (xaz-set s1 7 (xaz-lin di cx sz 0))) (s3 (if mv (xaz-set s2 6 (xaz-lin si cx sz 0)) s2))) (cons (xaz-set s3 1 (cons 0 nil)) ""))))))
+(def- xaz-strmv ((st vec) di si ax (sz i64) (mv bool) (i i64) (n i64)) -> vec
+  (if (fx>= i n) st
+    (let ((o (fx* i sz))) (xaz-strmv (xaz-wr st (xaz-u (+ (car di) o)) sz (if mv (xaz-rd st (xaz-u (+ (car si) o)) sz) (xaz-low-of ax sz)) (xaz-stack-p di)) di si ax sz mv (fx+ i 1) n))))
+(def- xaz-pop (v (n i64)) -> i64 (if (= v 0) n (xaz-pop (/ v 2) (fx+ n (if (= (mod v 2) 1) 1 0)))))
+
+(def- xaz-az ((st vec) r) -> any (if (equal r 31) (cons 0 nil) (xaz-g st r)))
+(def- xaz-a64-mem ((env vec) (st vec) (i list)) -> (pair any str)
+  (let* ((s (str (car i))) (l (len s)) (w (case (at s (fx- l 1)) (98 1) (104 2) (119 4) (else 8))) (r (nth 1 i)) (ldp (equal (at s 0) 108)) (ix (equal (at s (fx- l 2)) 114)) (z (cons 0 nil))
+         (a (if ix (xaz-lin (xaz-g st (nth 2 i)) (xaz-az st (nth 3 i)) (if (equal (nth 4 i) 1) w 1) 0) (xaz-lin (xaz-g st (nth 2 i)) z 1 (nth 3 i)))))
+    (if ldp (xaz-load env st a w (lambda (v) -> any (xaz-set st r v))) (xaz-store env st a w (xaz-low-of (xaz-az st r) w)))))
+(def- xaz-a64-pair ((env vec) (st vec) (i list)) -> (pair any str)
+  (let* ((op (car i)) (a (nth 1 i)) (b (nth 2 i)) (bs (nth 3 i)) (k (fx* 8 (nth 4 i))) (z (cons 0 nil)) (pre (eq op 'stp-pre)) (post (eq op 'ldp-post)) (p0 (xaz-lin (xaz-g st bs) z 1 (if post 0 k))) (p1 (xaz-lin p0 z 1 8)))
+    (if (or pre (eq op 'stp-off))
+      (xaz-chain (xaz-store env (if pre (xaz-set st bs p0) st) p0 8 (xaz-az st a)) (lambda (s1) -> (pair any str) (xaz-store env s1 p1 8 (xaz-az st b))))
+      (xaz-chain (xaz-load env st p0 8 (lambda (v) -> any (cons st v)))
+        (lambda (sv) -> (pair any str)
+          (xaz-load env st p1 8 (lambda (v2) -> any (let ((s2 (xaz-set (xaz-set st a (cdr sv)) b v2))) (if post (xaz-set s2 bs (xaz-lin (xaz-g st bs) z 1 k)) s2)))))))))
+(def- xaz-a64-atom ((env vec) (st vec) (i list)) -> (pair any str)
+  (let* ((op (car i)) (d (nth 1 i)) (r (nth 2 i)) (g (lambda (x) -> any (xaz-g st x))))
+    (case op
+      (ldar-x (xaz-load env st (funcall g r) 8 (lambda (v) -> any (xaz-set st d v)))) (stlr-x (xaz-store env st (funcall g r) 8 (funcall g d)))
+      (else
+       (let ((a (funcall g (nth 3 i))) (w (if (eq op 'swpal-b) 1 8)))
+         (xaz-chain (xaz-load env st a w (lambda (v) -> any (cons st v)))
+           (lambda (so) -> (pair any str)
+             (let ((o (cdr so)))
+               (case op
+                 (ldaddal-x (xaz-chain (xaz-store env st a 8 (xaz-lin o (funcall g d) 1 0)) (lambda (s1) -> (pair any str) (cons (xaz-set s1 r o) ""))))
+                 ((swpal-b swpal-x) (xaz-chain (xaz-store env st a w (xaz-low-of (funcall g d) w)) (lambda (s1) -> (pair any str) (cons (xaz-set s1 r o) ""))))
+                 (else (let ((hit (= (car o) (car (funcall g d))))) (xaz-chain (xaz-store env st a 8 (if hit (funcall g r) o)) (lambda (s1) -> (pair any str) (cons (if hit s1 (xaz-set s1 d o)) ""))))))))))))))
+
+(def- xaz-a64 ((env vec) (st vec) (i list)) -> (pair any str)
+  (let* ((op (car i)) (n (xav-list-len i)) (a (if (fx>= n 2) (nth 1 i) nil)) (b (if (fx>= n 3) (nth 2 i) nil)) (c (if (fx>= n 4) (nth 3 i) nil)) (d (if (fx>= n 5) (nth 4 i) 0))
+         (g (lambda (r) -> any (xaz-az st r))) (z (cons 0 nil)) (ok (lambda (r v) -> (pair any str) (cons (xaz-set st r v) ""))))
+    (case op
+      (lbl (cons st "")) (mov-rr (funcall ok a (xaz-g st b))) (movz (funcall ok a (cons (* b (xav-sd-pow2-pub (fx* 16 c))) nil))) (movn (funcall ok a (cons (xaz-u (- -1 (* b (xav-sd-pow2-pub (fx* 16 c))))) nil)))
+      (movk (let* ((v (funcall g a)) (p (xav-sd-pow2-pub (fx* 16 c)))) (funcall ok a (cons (+ (- (car v) (* p (mod (/ (car v) p) 65536))) (* p b)) (xaz-blur (cdr v) nil))))) (adr-lbl (funcall ok a (xaz-label env b)))
+      (add-i (funcall ok a (xaz-lin (xaz-g st b) z 1 c))) (sub-i (funcall ok a (xaz-lin (xaz-g st b) z 1 (fx- 0 c)))) (subs-i (cons (xaz-st! (xaz-set st a (xaz-lin (xaz-g st b) z 1 (fx- 0 c))) 3 (xaz-fsub (car (xaz-g st b)) c)) ""))
+      (add-r (funcall ok a (xaz-lin (funcall g b) (funcall g c) 1 0))) (sub-r (funcall ok a (xaz-lin (funcall g b) (funcall g c) -1 0))) (add-r-lsl (funcall ok a (xaz-lin (funcall g b) (funcall g c) (fxshl 1 d) 0))) (neg-r (funcall ok a (xaz-lin z (funcall g b) -1 0))) (mvn-r (funcall ok a (xaz-lin z (funcall g b) -1 -1)))
+      (and-r (funcall ok a (if (equal b c) (funcall g b) (xaz-logic (funcall g b) (funcall g c) 0)))) (orr-r (funcall ok a (xaz-logic (funcall g b) (funcall g c) 1))) (eor-r (funcall ok a (if (equal b c) z (xaz-logic (funcall g b) (funcall g c) 2)))) (mul (funcall ok a (xaz-mul (funcall g b) (funcall g c))))
+      (and-bm (funcall ok a (xaz-mask (funcall g b) (if (fx= c 0) (- (xav-sd-pow2-pub (fx+ d 1)) 1) (- 0 (xav-sd-pow2-pub (fx- 64 c))))))) (clz (funcall ok a (cons (xaz-clz (car (funcall g b)) 0) (xaz-blur (cdr (funcall g b)) nil))))
+      ((ubfm sbfm) (xaz-a64b env st i op a b c d))
+      (cset (funcall ok a (cons (if (xaz-test (at st 3) b) 1 0) nil))) ((csel csinc csneg) (funcall ok a (if (xaz-test (at st 3) d) (funcall g b) (case op (csel (funcall g c)) (csinc (xaz-lin (funcall g c) z 1 1)) (else (xaz-lin z (funcall g c) -1 0))))))
+      (cmp-i (cons (xaz-st! st 3 (xaz-fsub (car (xaz-g st a)) b)) "")) (cmp-r (cons (xaz-st! st 3 (xaz-fsub (car (funcall g a)) (car (funcall g b)))) ""))
+      ((stp-pre stp-off ldp-off ldp-post) (xaz-a64-pair env st i)) ((ldar-x stlr-x ldaddal-x casal-x swpal-b swpal-x) (xaz-a64-atom env st i))
+      (fmov-dx (cons (xaz-st! st 1 (put (at st 1) a (funcall g b))) "")) (fmov-xd (funcall ok a (get-or (at st 1) b z))) (fmov-dd (cons (xaz-st! st 1 (put (at st 1) a (get-or (at st 1) b z))) ""))
+      (ldr-d (xaz-load env st (xaz-lin (xaz-g st b) z 1 c) 8 (lambda (v) -> any (xaz-st! st 1 (put (at st 1) a v))))) (str-d (xaz-store env st (xaz-lin (xaz-g st b) z 1 c) 8 (get-or (at st 1) a z)))
+      (else (xaz-a64b env st i op a b c d)))))
+;; Mask of `s + 1` ones rotated right by `r`.
+(def- xaz-ones ((r i64) (s i64)) -> any (let ((m (- (xav-sd-pow2-pub (fx+ s 1)) 1)) (p (xav-sd-pow2-pub r))) (+ (/ m p) (if (fx= r 0) 0 (* (mod m p) (xav-sd-pow2-pub (fx- 64 r)))))))
+;; The same for an element of 2 to 32 bits, whose size is in the high bits of `s`, repeated over 64 bits.
+(def- xaz-ones0 ((r i64) (s i64)) -> any
+  (let* ((w (cond ((fx< s 32) 32) ((fx< s 48) 16) ((fx< s 56) 8) ((fx< s 60) 4) (t 2))) (k (fx+ (fxand s (fx- w 1)) 1)) (q (fxand r (fx- w 1))) (m (- (xav-sd-pow2-pub k) 1)) (p (xav-sd-pow2-pub q)))
+    (* (+ (/ m p) (* (mod m p) (xav-sd-pow2-pub (fx- w q)))) (/ 18446744073709551615 (- (xav-sd-pow2-pub w) 1)))))
+(def- xaz-a64b ((env vec) (st vec) (i list) op a b c d) -> (pair any str)
+  (let* ((g (lambda (r) -> any (xaz-az st r))) (z (cons 0 nil)) (ok (lambda (r v) -> (pair any str) (cons (xaz-set st r v) ""))) (setf (lambda (r v f) -> (pair any str) (cons (xaz-st! (if (equal r 31) st (xaz-set st r v)) 3 f) "")))
+         (blur (lambda (n v w) -> any (cons (xaz-u n) (xaz-blur (cdr v) (cdr w))))))
+    (case op
+      (nop (cons st "")) ((svc hvc smc) (xaz-sys st nil (not (eq op 'svc))))
+      (msr-sysreg (xaz-sysreg st b (funcall g a))) (mrs-sysreg (funcall ok a (xaz-sysval env st b)))
+      (adr-lbl-add (funcall ok a (xaz-lin (xaz-label env b) z 1 c))) (adr-ldr-x (xaz-load env st (xaz-label env b) 8 (lambda (v) -> any (xaz-set st a v))))
+      (adds-i (funcall setf a (xaz-lin (xaz-g st b) z 1 c) (xaz-afadd (car (xaz-g st b)) c))) (adds-r (funcall setf a (xaz-lin (funcall g b) (funcall g c) 1 0) (xaz-afadd (car (funcall g b)) (car (funcall g c)))))
+      (subs-r (funcall setf a (xaz-lin (funcall g b) (funcall g c) -1 0) (xaz-fsub (car (funcall g b)) (car (funcall g c)))))
+      ((add-r-lsr add-r-asr sub-r-lsr sub-r-asr) (funcall ok a (xaz-lin (funcall g b) (xaz-zero (xaz-shr (funcall g c) d (or (eq op 'add-r-asr) (eq op 'sub-r-asr)))) (if (or (eq op 'add-r-lsr) (eq op 'add-r-asr)) 1 -1) 0)))
+      (sub-r-lsl (funcall ok a (xaz-lin (funcall g b) (funcall g c) (fx- 0 (fxshl 1 d)) 0)))
+      ((orr-bm eor-bm) (funcall ok a (xaz-logic (funcall g b) (cons (xaz-ones c d) nil) (if (eq op 'orr-bm) 1 2))))
+      ((and-bm0 orr-bm0 eor-bm0) (funcall ok a (xaz-logic (funcall g b) (cons (xaz-ones0 c d) nil) (case op (and-bm0 0) (orr-bm0 1) (else 2)))))
+      ((smulh umulh) (let ((v (funcall g b)) (w (funcall g c))) (funcall ok a (funcall blur (/ (- (if (eq op 'umulh) (* (car v) (car w)) (* (xaz-i (car v)) (xaz-i (car w)))) (mod (* (car v) (car w)) 18446744073709551616)) 18446744073709551616) v w))))
+      ((madd msub) (funcall ok a (xaz-lin (funcall g d) (xaz-mul (funcall g b) (funcall g c)) (if (eq op 'madd) 1 -1) 0)))
+      ((udiv sdiv) (let* ((v (funcall g b)) (w (funcall g c)) (f (if (eq op 'udiv) (lambda (u) -> any u) (lambda (u) -> any (xaz-i u)))) (n (funcall f (car v))) (m (funcall f (car w))) (q (if (= m 0) 0 (/ (xaz-abs n) (xaz-abs m))))) (funcall ok a (funcall blur (if (eq (< n 0) (< m 0)) q (- 0 q)) v w))))
+      (csinv (funcall ok a (if (xaz-test (at st 3) d) (funcall g b) (xaz-lin z (funcall g c) -1 -1)))) (cmn-i (cons (xaz-st! st 3 (xaz-afadd (car (xaz-g st a)) b)) ""))
+      (tst-r (cons (xaz-st! st 3 (xaz-aflog (car (xaz-logic (funcall g a) (funcall g b) 0)))) ""))
+      (cmp-r-lsr (cons (xaz-st! st 3 (xaz-fsub (car (funcall g a)) (/ (car (funcall g b)) (xav-sd-pow2-pub c)))) "")) (tst-bm (cons (xaz-st! st 3 (xaz-aflog (car (xaz-logic (funcall g a) (cons (xaz-ones b c) nil) 0)))) ""))
+      ((ccmp-i ccmp-r) (let ((n c)) (cons (xaz-st! st 3 (if (xaz-test (at st 3) d) (xaz-fsub (car (funcall g a)) (if (eq op 'ccmp-i) b (car (funcall g b)))) (vec (not (fx= (fxand n 4) 0)) (not (fx= (fxand n 8) 0)) (fx= (fxand n 2) 0) (not (fx= (fxand n 1) 0))))) "")))
+      ((ubfm sbfm)
+       (let* ((v (funcall g b)) (n (car v)) (wd (if (fx>= d c) (fx+ (fx- d c) 1) (fx+ d 1))) (f (mod (if (fx>= d c) (/ n (xav-sd-pow2-pub c)) n) (xav-sd-pow2-pub wd))) (q (if (and (eq op 'sbfm) (>= (* 2 f) (xav-sd-pow2-pub wd))) (- f (xav-sd-pow2-pub wd)) f)))
+         (funcall ok a (if (and (fx= c 0) (fx= d 63)) v (funcall blur (if (fx>= d c) q (* q (xav-sd-pow2-pub (fx- 64 c)))) v v)))))
+      ((add-ext sub-ext) (funcall ok a (xaz-lin (xaz-g st b) (funcall g c) (if (eq op 'add-ext) 1 -1) 0)))
+      (cmp-sp (cons (xaz-st! st 3 (xaz-fsub (car (xaz-g st a)) (car (funcall g b)))) ""))
+      ((add-i12 sub-i12) (funcall ok a (xaz-lin (xaz-g st b) z 1 (* c (if (eq op 'add-i12) 4096 -4096)))))
+      (else (if (or (xav-str-starts-with-p (str op) "ld") (xav-str-starts-with-p (str op) "st")) (xaz-a64-mem env st i) (cons nil (cat "interpreter: unknown opcode " (str op))))))))
+
+;; An external leaf may return, or leave in any caller-saved or FP/SIMD register, whatever it was given, or leave a register
+;; as it was. Only a declared integer result (`ext`, `extb`) always replaces register 0.
+(def- xaz-ext-word ((st vec) (args list) (s i64)) -> any
+  (let ((v (xaz-pick (xaz-s s 1) args))) (if (xaz-p s 45) (cons (xaz-val (xaz-s s 2)) nil) (cons (xaz-u (+ (car v) (if (xaz-p (xaz-s s 3) 50) 0 8))) (cond ((null (cdr v)) nil) ((and (xaz-stack-p v) (null (cdr (cdr v)))) (cdr v)) ((xaz-stk-p (cdr v)) 'f) (t '((800 . 1))))))))
+(def- xaz-clobber ((st vec) rs (args list) (s i64) (ext bool) (ret bool)) -> vec
+  (if (null rs) st
+    (xaz-clobber (if (and (xaz-p (xaz-s s 8) 40) (not (and ret (fx= (car rs) 0)))) st (xaz-set st (car rs) (if ext (xaz-ext-word st args s) (cons (xaz-val s) nil)))) (cdr rs) args (xaz-s s 9) ext ret)))
+(def- xaz-csave ((x bool)) -> list (if x '(0 1 2 6 7 8 9 10 11) '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)))
+(def- xaz-args ((st vec) (x bool) (n i64)) -> list (xaz-args-loop st x 0 n nil))
+(def- xaz-args-loop ((st vec) (x bool) (i i64) (n i64) (acc list)) -> list (if (fx>= i n) (reverse acc) (xaz-args-loop st x (fx+ i 1) n (cons (xaz-g st (xaz-r x i)) acc))))
+(def- xaz-scribble ((st vec) (as list) (args list) (s i64)) -> vec
+  (if (null as) st (xaz-scribble (if (and (xaz-stack-p (car as)) (null (cdr (cdr (car as)))) (xaz-p s 60)) (xaz-wr st (xaz-u (+ (car (car as)) (fx* 8 (xaz-n (xaz-s s 1) 6)))) 8 (xaz-ext-word st args (xaz-s s 2)) t) st) (cdr as) args (xaz-s s 3))))
+;; Code outside the module keeps the stack addresses it gets, here under key -1 of the memory, and may use them in any later call.
+(def- xaz-kept ((st vec) (args list)) -> list (append args (get-or (at st 2) -1 nil)))
+(def- xaz-keep ((st vec) (as list)) -> vec
+  (if (null as) st (xaz-keep (if (and (xaz-stack-p (car as)) (null (cdr (cdr (car as)))) (fx< (xav-list-len (get-or (at st 2) -1 nil)) 6)) (xaz-st! st 2 (put (at st 2) -1 (cons (car as) (get-or (at st 2) -1 nil)))) st) (cdr as))))
+(def- xaz-restricted ((as list)) -> bool (cond ((null as) nil) ((and (pairp (cdr (car as))) (let ((o (car (car (cdr (car as)))))) (or (and (>= o 3) (<= o 5)) (and (>= o 13) (<= o 15))))) t) (t (xaz-restricted (cdr as)))))
+(def- xaz-extern ((env vec) (st vec) (nm str)) -> (pair any str)
+  (let* ((x (at env 0)) (s (at st 5)) (args (xaz-args st x (cond ((equal nm "ext") 4) ((equal nm "extb") 3) ((equal nm "extf") 2) (t 6)))) (b0 (car args)) (n0 (car (cdr args))) (bor (and (equal nm "extb") (pairp (cdr b0)) (not (xaz-stack-p b0))))
+         (e (cond ((xaz-restricted (if (equal nm "extb") (cdr args) args)) "extern object passed without authorization")
+                  ;; A slice parameter may keep a negative length that this function was entered with, which is its caller's fault.
+                  ((and bor (>= (car n0) 9223372036854775808) (pairp (cdr b0)) (not (and (= (car (car (cdr b0))) 2) (>= (at (get (at env 3) 2) 3) 9223372036854775808)))) "negative length passed to an external leaf")
+                  ((and bor (> (xaz-i (car n0)) 0)) (xaz-bad env b0 (if (fixnump (car n0)) (car n0) 1152921504606846975) nil)) (t ""))))
+    (if (not (equal e "")) (cons nil (cat nm ": " e))
+      (let* ((all (xaz-kept st args)) (s1 (xaz-scribble (xaz-keep st args) all all (xaz-s s 1))) (s2 (xaz-clobber s1 (xaz-csave x) all (xaz-s s 2) t (or (equal nm "ext") (equal nm "extb")))))
+        (cons (xaz-st! s2 1 (put (put (put (map) 0 (xaz-ext-word st all (xaz-s s 3))) 1 (xaz-ext-word st all (xaz-s s 4))) 2 (xaz-ext-word st all (xaz-s s 5)))) "")))))
+;; True when a word with tag `tg` is the address of a tracked object (up to `top`) plus a number.
+(def- xaz-exact-p (tg (top i64)) -> bool (and (pairp tg) (null (cdr tg)) (<= (car (car tg)) top) (= (cdr (car tg)) 1)))
+;; System register `r` is kept with the FP/SIMD registers, and a value keeps its provenance there. A register that this run
+;; did not write may hold the address of a tracked object, which code outside the module put there. Such an address has
+;; object number `o + 10`, because the verifier lets a value from a system register go back into one.
+(def- xaz-sysreg ((st vec) (r i64) v) -> (pair any str)
+  (if (not (xaz-exact-p (cdr v) 5)) (cons (xaz-st! st 1 (put (at st 1) (fx+ 1000 r) v)) "") (cons nil "tracked pointer written to a system register")))
+(def- xaz-sysval ((env vec) (st vec) (r i64)) -> any
+  (let* ((o (fx+ 1 (xaz-n (fx+ (at st 5) 5) 5))) (h (get-or (at env 3) (fx+ o 10) nil)))
+    (get-or (at st 1) (fx+ 1000 r) (if (or (null h) (= (at h 0) 0) (xaz-p (fx+ (at st 5) 6) 40)) (cons (xaz-val (fx+ (at st 5) 7)) nil) (cons (at h 0) (list (cons (fx+ o 10) 1)))))))
+;; What `in` returns: the last word written to a port, or any plain number.
+(def- xaz-port ((st vec)) -> any (get-or (at st 1) 1104 (cons (xaz-val (fx+ (at st 5) 7)) nil)))
+;; A system call, or with `fw` a firmware or hypervisor call: privileged code may return, or write to the stack memory it was
+;; given, any of its arguments. `syscall` always overwrites `rcx` and `r11`, and a firmware call may change `x0` to `x17`.
+(def- xaz-sys ((st vec) (x bool) (fw bool)) -> (pair any str)
+  (let* ((s (at st 5)) (args (xaz-regs st (cond (x '(7 6 2 10 8 9)) (fw '(0 1 2 3)) (t '(0 1 2 3 4 5))) nil)) (nr (if fw nil (cdr (xaz-g st (if x 0 8))))))
+    (cond
+      ((not (or (xaz-soft-p nr) (xaz-stk-p nr))) (cons nil "tracked pointer used as a system call number"))
+      ((xaz-any-exact-p args) (cons nil "tracked pointer passed to a system call"))
+      (t (let* ((all (xaz-kept st args)) (s1 (xaz-set (xaz-scribble (xaz-keep st args) all all (xaz-s s 1)) 0 (xaz-ext-word st all (xaz-s s 2))))) (cons (cond (x (xaz-set (xaz-set s1 1 (cons (xaz-val (xaz-s s 3)) nil)) 11 (cons (xaz-val (xaz-s s 4)) nil))) (fw (xaz-clobber s1 (cdr (xaz-csave nil)) all (xaz-s s 3) t nil)) (t s1)) ""))))))
+(def- xaz-any-exact-p ((vs list)) -> bool (cond ((null vs) nil) ((xaz-exact-p (cdr (car vs)) 15) t) (t (xaz-any-exact-p (cdr vs)))))
+(def- xaz-regs ((st vec) rs (acc list)) -> list (if (null rs) (reverse acc) (xaz-regs st (cdr rs) (cons (xaz-g st (car rs)) acc))))
+(def- xaz-hook ((env vec) (st vec) (nm str)) -> (pair any str)
+  (let* ((x (at env 0)) (h (xav-tsan-hook-info nm)) (w (car h)) (a (xaz-g st (xaz-r x 0))) (v (xaz-g st (xaz-r x (if (fx= (xav-tsan-hook-arity nm) 5) 2 1)))) (done (lambda ((s vec) r) -> (pair any str) (let ((c (xaz-clobber s (xaz-csave x) nil (xaz-s (at st 5) 1) nil nil))) (cons (if (xav-tsan-ret-p nm) (xaz-set c 0 r) c) "")))))
+    (xaz-chain (xaz-load env st a w (lambda (o) -> any (cons st o)))
+      (lambda (so) -> (pair any str) (if (not (cdr h)) (funcall done st (cdr so)) (xaz-chain (xaz-store env st a w (xaz-low-of v w)) (lambda (s1) -> (pair any str) (funcall done s1 (cdr so)))))))))
+
+;; True when a header row of callee `f` describes a word without a pointer tag.
+(def- xaz-raw-arg-p ((st vec) (x bool) (f vec)) -> bool
+  (or (and (pairp (at f 2)) (null (cdr (xaz-g st (xaz-r x (car (car (at f 2)))))))) (and (pairp (at f 3)) (null (cdr (xaz-g st (xaz-r x 0)))))))
+;; Run from instruction `pc` of function `fn`; returns "" or the first violation.
+(def- xaz-run ((env vec) (st0 vec) (fn str) (pc i64) (fuel i64)) -> str
+  (let* ((x (at env 0)) (iv (get (at env 1) fn)) (i (at iv pc)) (st (xaz-tick st0)) (c (xas-ctl i x)) (k (at c 0)) (tg (at c 1)) (nx (fx+ pc 1))
+         (tk (cond ((fx= k 0) nil) ((not (at c 2)) t) ((or x (eq (car i) 'bcond)) (xaz-test (at st 3) (nth 1 i))) ((eq (car i) 'cbz) (= (car (xaz-g st (nth 1 i))) 0)) (t (>= (car (xaz-g st (nth 1 i))) 9223372036854775808)))))
+    (cond
+      ((fx<= fuel 0) "")
+      ((fx= k 0) (let ((r (if x (xaz-x64 env st i) (xaz-a64 env st i)))) (if (null (car r)) (if (equal (cdr r) "stop") "" (cat fn "@" (str pc) ": " (cdr r))) (xaz-run env (car r) fn nx (fx- fuel 1)))))
+      ((not tk) (xaz-run env st fn nx (fx- fuel 1)))
+      ((fx= k 1) (let ((cs (at st 4))) (if (null cs) "" (xaz-run env (xaz-st! (if x (xaz-set st 4 (xaz-lin (xaz-g st 4) (cons 0 nil) 1 8)) st) 4 (cdr cs)) (car (car cs)) (cdr (car cs)) (fx- fuel 1)))))
+      ((xas-trap-p tg) "")
+      ((or (equal (car i) 60) (eq (car i) 'br)) (let ((to (- (car (xaz-g st tg)) (xaz-jt-code)))) (if (and (>= to 0) (< to (vec-len iv))) (xaz-run env st fn to (fx- fuel 1)) "")))
+      ((and (stringp tg) (has (at env 1) tg))
+       (let* ((s1 (if (fx= k 3) (xaz-st! st 4 (cons (cons fn nx) (at st 4))) st)) (sp (if (and x (fx= k 3)) (xaz-lin (xaz-g st 4) (cons 0 nil) 1 -8) nil))
+              (s2 (if (null sp) (if (fx= k 3) (xaz-set s1 30 (cons 4660 nil)) s1) (xaz-wr (xaz-set s1 4 sp) (car sp) 8 (cons 4660 nil) t))))
+         ;; Memory that a plain number names through a header is the caller's own promise, not a tracked object.
+         (if (xaz-raw-arg-p st x (get (at env 4) tg)) "" (xaz-run env s2 tg 0 (fx- fuel 1)))))
+      ((fx= k 3) (let ((r (if (xav-tsan-sym-p tg) (xaz-hook env st tg) (xaz-extern env st tg)))) (if (null (car r)) (cat fn "@" (str pc) ": " (cdr r)) (xaz-run env (car r) fn nx (fx- fuel 1)))))
+      (t (xaz-run env st fn (get (at env 2) (cat fn ":" (str tg))) (fx- fuel 1))))))
+
+;;; ---- Single-Instruction Check ----
+;;; Runs random straight-line code in the verifier's transfer functions and in the interpreter, side by side. A symbol
+;;; stands for one concrete number once a register's form determines it. After every instruction each form, bound,
+;;; relation, and link must hold for those numbers, and so must what a condition adds on the side actually taken.
+
+;; Learn the symbols that a register form with one unknown symbol determines.
+(def- xaf-learn ((st vec) (cs vec) (m map)) -> map
+  (map-fold (lambda ((m map) r v) -> map
+              (let* ((f (xad-form v)) (u (if (or (null f) (null (cdr f))) nil (xaf-unknown (cdr f) m nil))) (d (- (car (xaz-g cs r)) (if (xad-ptr-p v) 140737488355328 0))))
+                (if (or (null u) (eq u 'many)) m
+                  (let* ((c (cdr u)) (rest (xaf-eval (cons (car f) (xaf-drop (cdr f) (car u) nil)) m)) (n (xaz-u (- d rest))))
+                    (cond ((= c 1) (put m (car u) (xaz-i n))) ((= c -1) (put m (car u) (xaz-i (xaz-u (- 0 n))))) ((and (> c 1) (fx= (xav-list-len (cdr f)) 1) (= (car f) 0) (xad-exact-p st f) (= (mod n c) 0)) (put m (car u) (/ (xaz-i n) c))) (t m))))))
+    m (at st 0)))
+(def- xaf-unknown (ts (m map) u) -> any
+  (cond ((null ts) u) ((has m (car (car ts))) (xaf-unknown (cdr ts) m u)) ((null u) (xaf-unknown (cdr ts) m (car ts))) (t 'many)))
+(def- xaf-drop (ts s acc) -> any (cond ((null ts) (reverse acc)) ((= (car (car ts)) s) (xaf-drop (cdr ts) s acc)) (t (xaf-drop (cdr ts) s (cons (car ts) acc)))))
+;; Value of form `f`, or nil when it has an unknown symbol.
+(def- xaf-eval (f (m map)) -> any (if (null f) nil (xaf-sum (cdr f) m (car f))))
+(def- xaf-sum (ts (m map) acc) -> any (cond ((null ts) acc) ((has m (car (car ts))) (xaf-sum (cdr ts) m (+ acc (* (cdr (car ts)) (get m (car (car ts))))))) (t nil)))
+(def- xaf-regs ((st vec) (cs vec) (m map)) -> str
+  (map-fold (lambda ((e str) r v) -> str
+              (let ((n (xaf-eval (xad-form v) m)))
+                (if (or (not (equal e "")) (null n) (= (xaz-u (+ n (if (xad-ptr-p v) 140737488355328 0))) (car (xaz-g cs r)))) e
+                  (cat "register " (str r) " is " (str (xaz-i (car (xaz-g cs r)))) " but its form " (format-sexp (xad-form v)) " is " (str n)))))
+    "" (at st 0)))
+(def- xaf-slots ((st vec) (cs vec) (m map)) -> str
+  (map-fold (lambda ((e str) k v) -> str
+              (let ((n (xaf-eval (xad-form v) m)) (w (car (xaz-rd cs (+ 140737488355328 k) 8))))
+                (if (or (not (equal e "")) (null n) (= (xaz-u (+ n (if (xad-ptr-p v) 140737488355328 0))) w)) e
+                  (cat "stack slot " (str k) " is " (str (xaz-i w)) " but its form " (format-sexp (xad-form v)) " is " (str n)))))
+    "" (at st 1)))
+(def- xaf-bounds ((st vec) (m map)) -> str
+  (map-fold (lambda ((e str) s b) -> str (let ((n (get-or m s nil))) (if (or (not (equal e "")) (null n) (and (<= (car b) n) (<= n (cdr b)))) e (cat "symbol " (str s) " is " (str n) " but its bounds are " (format-sexp b))))) "" (at st 3)))
+(def- xaf-rels (gs (m map)) -> str
+  (cond ((null gs) "") ((let ((n (xaf-eval (car gs) m))) (or (null n) (>= n 0))) (xaf-rels (cdr gs) m)) (t (cat "relation is false: " (format-sexp (car gs))))))
+(def- xaf-links ((st vec) (m map)) -> str
+  (map-fold (lambda ((e str) s lk) -> str
+              (let ((n (get-or m s nil)) (v (if (eq (at lk 0) 'bool) nil (xaf-eval (at lk 1) m))) (p (if (and (vecp lk) (fx> (vec-len lk) 2) (fixnump (at lk 2)) (fx>= (at lk 2) 0) (fx<= (at lk 2) 64)) (xav-sd-pow2-pub (at lk 2)) 1)))
+                (if (or (not (equal e "")) (null n) (null v)
+                        (= (xaz-u n) (xaz-u (case (at lk 0) (wrap v) (shr (/ (xaz-u v) p)) (sar (/ (xaz-i (xaz-u v)) p)) (zext (mod v p)) (sext (let ((q (mod v p))) (if (>= (* 2 q) p) (- q p) q))) (and (/ (xaz-bits (xaz-u v) (xaz-u (at lk 2)) 0 0 1 0) (if (> (at lk 2) 0) (xav-sd-pow2-pub (xaz-ctz (at lk 2) 0)) 1))) (else n))))) e
+                  (cat "link of symbol " (str s) " = " (str n) " is false: " (format-sexp lk))))) "" (at st 5)))
+(def- xaf-facts ((st vec) (cs vec) (m map)) -> str
+  (if (not (fx= (fxand (at st 7) 4) 0)) "the state counts as unreachable"
+    (let ((a (cat (xaf-regs st cs m) (xaf-slots st cs m))) (b (xaf-bounds st m)) (c (xaf-rels (at st 4) m)) (d (xaf-links st m))) (cond ((not (equal a "")) a) ((not (equal b "")) b) ((not (equal c "")) c) (t d)))))
+;; Step instruction `i` of `iv` in both worlds from `st`, `cs`, and symbol values `m`.
+(def- xaf-steps ((e vec) (w vec) (iv vec) (i i64) (st vec) (cs0 vec) (m map)) -> str
+  (if (fx>= i (vec-len iv)) ""
+    (let* ((x (xas-x64-p e)) (ins (at iv i)))
+      (if (or (equal (car ins) 5) (eq (car ins) 'bcond))
+        ;; A conditional trap: go on only when it is not taken.
+        (let* ((k (xad-canon (nth 1 ins))) (s2 (xad-cond st (at st 2) (xad-inv k) 8)))
+          (if (xaz-test (at cs0 3) k) "" (let ((e2 (xaf-facts s2 cs0 m))) (if (equal e2 "") (xaf-steps e w iv (fx+ i 1) s2 cs0 m) (cat "after not " (format-sexp ins) " on " (format-sexp (at st 2)) ": " e2)))))
+        (xaf-step1 e w iv i st cs0 m)))))
+;; The verifier describes `setcc r8; movzx r, r8` and `bsf d, s; cmove d, k` as pairs: its facts hold after the second.
+(def- xaf-half-p (i nx) -> bool
+  (or (and (equal (car i) 140) (equal (car nx) 141) (equal (nth 2 i) (nth 1 nx)))
+      (and (or (equal (car i) 78) (equal (car i) 139)) (equal (car nx) 76) (equal (nth 1 nx) "e") (equal (nth 1 i) (nth 2 nx)) (not (equal (nth 1 i) (nth 3 nx))))))
+(def- xaf-step1 ((e vec) (w vec) (iv vec) (i i64) (st vec) (cs0 vec) (m map)) -> str
+  (let* ((x (xas-x64-p e)) (ins (at iv i)) (cs (xaz-tick cs0)) (env (vec x (map) (map) (map) (map))) (c (if x (xaz-x64 env cs ins) (xaz-a64 env cs ins))))
+    (if (null (car c)) (if (xav-str-starts-with-p (cdr c) "interpreter") (cdr c) "")
+      (let ((a (if x (xas-x64 e w st ins i "f") (xas-a64 e w st ins i "f"))))
+        (if (null (at a 0)) ""
+          (let* ((s1 (at a 0)) (c1 (car c)) (m1 (xaf-learn s1 c1 (xaf-learn s1 c1 m))) (er (xaf-facts s1 c1 m1)) (k (xad-canon (xaz-cc x (xaz-n (at c1 5) 12)))) (s2 (xad-cond s1 (at s1 2) (if (xaz-test (at c1 3) k) k (xad-inv k)) 8)) (e2 (xaf-facts s2 c1 m1)))
+            (cond ((and (fx< (fx+ i 1) (vec-len iv)) (xaf-half-p ins (at iv (fx+ i 1)))) (xaf-steps e w iv (fx+ i 1) s1 c1 m))
+                  ((not (equal er "")) (cat "after " (format-sexp ins) ": " er))
+                  ((not (equal e2 "")) (cat "after " (format-sexp ins) " and condition " (str (if (xaz-test (at c1 3) k) k (xad-inv k))) " on " (format-sexp (at s1 2)) ": " e2))
+                  (t (xaf-steps e w iv (fx+ i 1) (if (xaz-p (fx+ (at c1 5) 9) 60) s2 s1) c1 m1)))))))))
+(def- xaf-code ((g vec) (s i64) (n i64) (acc list)) -> list
+  (if (fx<= n 0) acc
+    (let* ((x (at g 0)) (r (lambda ((j i64)) -> i64 (xaz-r x (xaz-n (xaz-s s j) 6)))))
+      (xaf-code g (xaz-s s 1) (fx- n 1)
+        (append (case (xaz-n (xaz-s s 2) 9) ((0 1) (xaz-alu g (xaz-s s 3))) ((6 7 8) (xaz-stack g (xaz-s s 3))) (2 (list (xaz-cmpi x (xaz-n (xaz-s s 4) 6) (xaz-pick (xaz-s s 5) (xaz-ks))))) (3 (list (xaz-cmpr x (xaz-n (xaz-s s 4) 6) (xaz-n (xaz-s s 5) 6)))) (else (xaz-more x (xaz-s s 3) (funcall r 4) (funcall r 5) (funcall r 6)))) acc)))))
+(def- xaf-one ((x bool) (s i64)) -> str
+  (let* ((is (append (xaf-code (vec x 32) (xaz-s s 1) 12 nil) (list (list (if x 51 'nop))))) (iv (xav-t2-list-to-vec is)) (n (vec-len iv)) (sp (xaz-sp x)) (rs (xaz-fill (map) 0 (if x 16 31) (xaz-s s 2)))
+         (st (vec (put (map-fold (lambda ((a map) r _v) -> map (put a r (xad-clean (xad-fs r)))) (map) rs) sp (xad-ptr (vec 4 "fp" "frame" nil nil t) (xad-fk 0))) (map) nil (map) nil (map) (map) 0))
+         (m (map-fold (lambda ((a map) r v) -> map (put a r (xaz-i (car v)))) (map) rs)) (r (xaf-steps (vec (vec (map) x nil nil nil (map)) (vec iv (map) n nil nil nil nil nil (map) "f") nil nil 0) (vec (map) nil (map) (map) 1000 nil "" (map) 0) iv 0 st (vec (put rs sp (cons 140737488355328 '((900 . 1)))) (map) (map) (vec nil nil nil nil) nil (xaz-s s 3)) m)))
+    (if (equal r "") "" (cat r "\n  " (format-sexp is)))))
+;; Check seeds `[s, s + n)`; returns `(failures . report)`.
+(def xaf-batch ((s i64) (n i64) (bad i64) (rep str)) -> (pair i64 str)
+  (if (fx<= n 0) (cons bad rep)
+    (let* ((x (fx= (fxand s 1) 0)) (r (xaf-one x (xaz-mix (fx+ (fxxor (fxand s 1073741823) (fxshr s 30)) 777)))))
+      (xaf-batch (fx+ s 1) (fx- n 1) (if (equal r "") bad (fx+ bad 1)) (if (or (equal r "") (fx>= bad 5)) rep (cat rep "\nseed " (str s) (if x " x86-64: " " aarch64: ") r))))))
+
+;;; ---- Driver ----
+
+(def- xaz-fmap ((fs list) (m map)) -> map (if (null fs) m (xaz-fmap (cdr fs) (put m (at (car fs) 1) (car fs)))))
+(def- xaz-code ((fs list) (m map)) -> map (if (null fs) m (xaz-code (cdr fs) (put m (at (car fs) 1) (xav-t2-list-to-vec (nth 4 (at (car fs) 0)))))))
+(def- xaz-lmap ((fn str) (is list) (x bool) (i i64) (m map)) -> map
+  (if (null is) m (xaz-lmap fn (cdr is) x (fx+ i 1) (if (equal (car (car is)) (if x 0 'lbl)) (put m (cat fn ":" (str (nth 1 (car is)))) i) m))))
+(def- xaz-lmaps ((fs list) (x bool) (m map)) -> map (if (null fs) m (xaz-lmaps (cdr fs) x (xaz-lmap (at (car fs) 1) (nth 4 (at (car fs) 0)) x 0 m))))
+;; Entry registers for header rows `pp`, `sp`: a struct pointer (sometimes null) and a slice of a random length.
+(def- xaz-entry ((f vec) (x bool) (s i64)) -> vec
+  (let* ((pp (at f 2)) (sp (at f 3)) (ln (if (xaz-p (xaz-s s 1) 75) (xaz-u (xaz-pick (xaz-s s 2) '(0 1 7 8 16 23 24 25 32 33 40 64 100))) (xaz-val (xaz-s s 3)))) (pb (if (xaz-p (xaz-s s 4) 12) 0 1099511627776)) (sb 2199023255552)
+         (objs (put (put (put (put (put (map) 1 (vec pb (if (null pp) 0 (nth 2 (car pp))) (and (pairp pp) (equal (nth 4 (car pp)) 1)))) 2 (vec sb (if (< (xaz-i ln) 0) 0 ln) (and (pairp sp) (equal (nth 2 (car sp)) 1)) ln))
+                          3 (vec 3298534883328 16 t)) 4 (vec 4398046511104 (xaz-pick (xaz-s s 5) '(0 8 24 64)) t)) 5 (vec 5497558138880 24 nil)))
+         (r0 (xaz-fill (map) 0 (if x 16 31) (xaz-s s 6))) (r1 (if (null pp) r0 (put r0 (xaz-r x (car (car pp))) (cons pb '((1 . 1)))))) (r2 (if (null sp) r1 (put (put r1 (xaz-r x 0) (cons sb '((2 . 1)))) (xaz-r x 1) (cons ln nil)))))
+    (vec (map-fold (lambda ((m map) o v) -> map (put m (fx+ o 10) v)) objs objs) (put r2 (xaz-sp x) (cons 140737488355328 '((900 . 1)))))))
+(def- xaz-fill ((m map) (r i64) (n i64) (s i64)) -> map (if (fx>= r n) m (xaz-fill (put m r (cons (xaz-val s) nil)) (fx+ r 1) n (xaz-s s 1))))
+(def- xaz-runs ((p vec) (code map) (lm map) (mem map) (f vec) (s i64) (n i64)) -> str
+  (if (fx<= n 0) ""
+    (let* ((x (at p 0)) (en (xaz-entry f x (xaz-s s 1))) (r (xaz-run (vec x code lm (at en 0) (xaz-fmap (at p 1) (map))) (vec (at en 1) (map) mem (vec nil nil nil nil) nil (xaz-s s 2)) (at f 1) 0 400)))
+      (if (equal r "") (xaz-runs p code lm mem f (xaz-s s 3) (fx- n 1)) r))))
+;; Every function is an entry point. One without a header gets plain numbers.
+(def- xaz-runs-all ((p vec) (code map) (lm map) (mem map) (fs list) (s i64)) -> str
+  (if (null fs) "" (let ((r (xaz-runs p code lm mem (car fs) (xaz-s s 1) (if (and (null (at (car fs) 2)) (null (at (car fs) 3))) 3 6)))) (if (equal r "") (xaz-runs-all p code lm mem (cdr fs) (xaz-s s 2)) r))))
+;; Test one module; returns `#(accepted-p violation)`.
+(def xaz-try ((x bool) (s i64)) -> vec
+  (let* ((p (xaz-module x s)) (e (xaz-verify p)))
+    (if (not (equal e "")) (vec nil "") (vec t (let ((lm (xaz-lmaps (at p 1) x (map)))) (xaz-runs-all p (xaz-code (at p 1) (map)) lm (xaz-jt-mem (at p 1) lm (map)) (at p 1) (xaz-s s 99)))))))
+(def- xaz-fmt ((fs list) (acc str)) -> str (if (null fs) acc (xaz-fmt (cdr fs) (cat acc "\n  " (format-sexp (at (car fs) 0))))))
+;; Run seeds `[s, s + n)`, alternating targets; returns `#(accepted unsound report)` with the first few unsound modules.
+(def xaz-batch ((s i64) (n i64) (acc i64) (bad i64) (rep str)) -> vec
+  (if (fx<= n 0) (vec acc bad rep)
+    (let* ((x (fx= (fxand s 1) 0)) (r (xaz-try x (xaz-mix (fx+ (fxxor (fxand s 1073741823) (fxshr s 30)) 12345)))) (b (not (equal (at r 1) ""))))
+      (xaz-batch (fx+ s 1) (fx- n 1) (if (at r 0) (fx+ acc 1) acc) (if b (fx+ bad 1) bad)
+        (if (and b (fx< bad 5)) (cat rep "\nseed " (str s) (if x " x86-64: " " aarch64: ") (at r 1) (xaz-fmt (at (xaz-module x (xaz-mix (fx+ (fxxor (fxand s 1073741823) (fxshr s 30)) 12345))) 1) "")) rep)))))
+;; Run `<seed>:<count>`; fails on any unsound accept or false fact, or when no module was accepted.
+(def xaz-cli ((spec str)) -> (pair bool str)
+  (let* ((i (string-find spec ":" 0)) (s (if (fx< i 1) -1 (xav-arr-parse-uint (sub spec 0 i) 0 i 0 1152921504606846975))) (n (if (fx< i 1) -1 (xav-arr-parse-uint (sub spec (fx+ i 1) (len spec)) 0 (fx- (len spec) (fx+ i 1)) 0 1000000000))))
+    (if (or (fx< s 0) (fx< n 1)) (cons nil "invalid --fs-array-fuzz value (expected <seed>:<count>)")
+      (let ((r (xaz-batch s n 0 0 "")) (f (xaf-batch s n 0 "")))
+        (cons (and (fx= (at r 1) 0) (fx= (car f) 0) (fx> (at r 0) 0)) (cat "fs-array-fuzz modules=" (str n) " accepted=" (str (at r 0)) " unsound=" (str (at r 1)) " false-facts=" (str (car f)) (at r 2) (cdr f)))))))

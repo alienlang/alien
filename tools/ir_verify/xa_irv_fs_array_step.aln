@@ -1,0 +1,840 @@
+;;; tools/ir_verify/xa_irv_fs_array_step.aln -- Transfer functions of the S3-8a MIR verifier over the domain of
+;;; tools/ir_verify/xa_irv_fs_array_dom.aln: memory checks, x86-64 and AArch64 instructions, and the per-function
+;;; worklist. Calls are in tools/ir_verify/xa_irv_fs_array_call.aln.
+;;;
+;;; Module environment `m`:  `#(functions x64 ext-leaves meta static-rows live-in-masks)`.
+;;; Function record `fe`:    `#(insts labels count ptr-rows slice-rows array-rows row-index thresholds loop-heads name)`.
+;;; Environment `e`:         `#(m fe strict lax pass)`; a `pass` that is a multiple of 8 runs the worklist, any other
+;;;                          narrows; array rows are enforced only when `strict`. A `lax` pass skips
+;;;                          bounds and argument checks, which the final pass repeats on narrowed states.
+;;; Worklist `w`:            `#(in-states queue visits memo fuel exit err forwarded effects)`; `effects` collects the
+;;;                          state flags of every path, also of one that ends in a trap.
+;;; A step returns `#(state err w)` with a nil state when control does not continue.
+;;; Pure, xas- namespace.
+
+(def xas-ok (st (w vec)) -> vec (vec st "" w))
+(def xas-bad ((w vec) (msg str)) -> vec (vec nil msg w))
+(def xas-w ((w vec) (i i64) v) -> vec
+  (vec (if (fx= i 0) v (at w 0)) (if (fx= i 1) v (at w 1)) (if (fx= i 2) v (at w 2)) (if (fx= i 3) v (at w 3)) (if (fx= i 4) v (at w 4))
+       (if (fx= i 5) v (at w 5)) (if (fx= i 6) v (at w 6)) (if (fx= i 7) v (at w 7)) (if (fx= i 8) v (at w 8))))
+;; Add state flags `fl` to the effects of the function under analysis.
+(def xas-note ((w vec) (fl i64)) -> vec (let ((n (fxor (at w 8) (fxand fl 1272)))) (if (fx= n (at w 8)) w (xas-w w 8 n))))
+(def xas-x64-p ((e vec)) -> bool (at (at e 0) 1))
+(def xas-lax-p ((e vec)) -> bool (at e 3))
+;; Value of register `r`, where AArch64 register 31 reads as zero.
+(def- xas-z ((st vec) (e vec) r) -> any (if (and (equal r 31) (not (xas-x64-p e))) (xad-k 0) (xad-get st r)))
+(def- xas-put ((st vec) (e vec) r v) -> vec (if (and (equal r 31) (not (xas-x64-p e))) st (xad-set st r v)))
+;; Provenance of a value once its exact form is lost: a frame address then counts as hard.
+(def xas-loose (v) -> i64 (if (xad-frame-p v) 2 (xad-taint v)))
+(def xas-loose-why (v) -> str (if (xad-ptr-p v) (if (xad-frame-p v) "frame-address" "pointer-arith") (xad-why v)))
+
+;;; ---- Stack Slots ----
+
+;; Lowest and highest stack offset that address form `f` may name. A form that can leave the signed range wraps around the
+;; address space and may name any slot.
+(def xas-span ((st vec) f) -> (pair any any)
+  (let* ((g (if (null (xad-fconst f)) f (xad-wrap f))) (l (xad-lo st g)) (h (xad-hi st g)))
+    (if (and (>= l (xad-min)) (<= h (xad-max))) (cons l h) (cons -1099511627776 1099511627776))))
+;; Weaken every slot overlapping `[lo, hi)`: a clean number is dropped, anything else keeps its taint.
+(def xas-kill-range ((slots map) lo hi (why str)) -> map
+  (map-fold (lambda ((a map) k v) -> map
+              (if (and (< k hi) (> (+ k 8) lo)) (if (xas-hot-p v) (put a k (xad-num nil (xas-loose v) (if (xad-fret-p v) "frame-ret" why))) (del a k)) a))
+    slots slots))
+;; True for a value that a callee or a later load must know about: a tainted one, a stack address, or a number that may be one.
+(def xas-hot-p (v) -> bool (or (fx> (xas-loose v) 0) (xad-fret-p v)))
+(def- xas-range-fret-p ((slots map) lo hi) -> bool
+  (map-fold (lambda ((a bool) k v) -> bool (or a (and (< k hi) (> (+ k 8) lo) (xad-fret-p v)))) nil slots))
+(def- xas-any-fret-p (vals) -> bool (cond ((null vals) nil) ((or (xad-fret-p (car vals)) (xad-frame-p (car vals))) t) (t (xas-any-fret-p (cdr vals)))))
+;; True when an address outside the frame may still be one of the frame's: a number that code outside the module returned
+;; after it got a stack address. A number proven within 4096 of zero is no address.
+(def xas-may-frame-p ((st vec) v) -> bool
+  (and (xad-flag-p st 2) (vecp v) (not (xad-ptr-p v))
+       (or (xad-fret-p v) (fx= (xad-taint v) 1) (and (xad-flag-p st 2048) (equal (at v 3) "slot-ld-part")))
+       (not (and (>= (xad-lb st (xad-form v) -4095 2) -4095) (<= (xad-ub st (xad-form v) 4095 2) 4095)))))
+(def xas-range-taint ((slots map) lo hi) -> i64
+  (map-fold (lambda ((a i64) k v) -> i64 (if (and (< k hi) (> (+ k 8) lo)) (xad-imax a (xas-loose v)) a)) 0 slots))
+(def- xas-put-slots ((slots map) c vals) -> map
+  (if (null vals) slots (xas-put-slots (put slots c (car vals)) (+ c 8) (cdr vals))))
+(def- xas-max-taint (vals (t0 i64)) -> i64 (if (null vals) t0 (xas-max-taint (cdr vals) (xad-imax t0 (xad-taint (car vals))))))
+(def- xas-any-frame-p (vals) -> bool (cond ((null vals) nil) ((xad-frame-p (car vals)) t) (t (xas-any-frame-p (cdr vals)))))
+
+;;; ---- Array Rows and Bounds ----
+
+(def- xas-sel-terms (ts (mask i64) acc) -> any
+  (if (null ts) (reverse acc) (xas-sel-terms (cdr ts) (fxshr mask 1) (if (fx= (fxand mask 1) 1) (cons (car ts) acc) acc))))
+;; Match a slice access at offset `f` against the declared rows: some terms (`mask`) form the struct's base `b`, and the
+;; rest must lie in one row whose whole array fits after `b`.
+(def- xas-match-split ((e vec) (st vec) size f (wd i64) (bk str) (mask i64)) -> bool
+  (if (or (fx< mask 0) (fx> (xav-list-len (cdr f)) 4)) nil
+    (let* ((b (cons 0 (xas-sel-terms (cdr f) mask nil))) (r (xad-f+ f b -1)) (slack (if (xad-prove st b) (xad-lo st (xad-f+ size b -1)) 0)))
+      (or (and (> slack 0) (xav-arr-match-aa (at (at e 1) 6) bk (xad-lo st r) (xad-hi st r) wd 0 slack nil))
+          (xas-match-split e st size f wd bk (fx- mask 1))))))
+;; The same when the base has a constant part: each relation `size - terms >= c` fixes it for a row ending at `c`.
+(def- xas-match-shift ((e vec) (st vec) size f (wd i64) (bk str) gs) -> bool
+  (if (null gs) nil
+    (let* ((d (xad-f+ size (car gs) -1)) (b (cons 0 (if (null d) nil (cdr d)))) (r (xad-f+ f b -1)))
+      (or (and (pairp (cdr b)) (pairp r) (fx< (xav-list-len (cdr r)) (xav-list-len (cdr f))) (xas-match-rows e st b r (car d) wd bk (at (at e 1) 5) 0))
+          (xas-match-shift e st size f wd bk (cdr gs))))))
+(def- xas-match-rows ((e vec) (st vec) b r c (wd i64) (bk str) rows (i i64)) -> bool
+  (if (or (null rows) (fx>= i 64)) nil
+    (let* ((row (car rows)) (end (+ (at row 1) (* (at row 2) (at row 3)))) (k (- c end)) (r1 (xad-f+ r (xad-fk k) -1)))
+      (or (and (equal (at row 0) "slice") (xad-prove st (xad-f+ b (xad-fk k) 1))
+               (xav-arr-match-aa (at (at e 1) 6) bk (xad-lo st r1) (xad-hi st r1) wd 0 end nil))
+          (xas-match-rows e st b r c wd bk (cdr rows) (fx+ i 1))))))
+;; True when a slice access needs an array row: the function declares slice rows, and the bound rests on the constant range
+;; of an index relative to a variable base, not on a comparison with the length or on a constant minimum length.
+(def- xas-needs-row-p ((e vec) (st vec) size f (wd i64) room) -> bool
+  (and (at e 2) (pairp (cdr f)) (xav-arr-has-kind-p (at (at e 1) 5) "slice") (not (xad-pure-p st room 4))
+       (< (xad-lo st size) (+ (xad-hi st f) wd))))
+
+;; Length forms of the verified `link-range`s that start at linker symbol `lbl`, as `((form . mut) ...)`.
+(def xas-ranges ((st vec) (lbl str)) -> list
+  (map-fold (lambda ((a list) s lk) -> list (if (and (eq (at lk 0) 'range) (equal (at lk 2) lbl)) (cons (cons (xad-fs s) (at lk 3)) a) a)) nil (at st 5)))
+(def- xas-in-range-p ((st vec) rs f (wd i64) (wr bool)) -> bool
+  (cond ((null rs) nil) ((and (or (cdr (car rs)) (not wr)) (xad-prove st (xad-f+ (xad-f+ (car (car rs)) f -1) (xad-fk wd) -1))) t) (t (xas-in-range-p st (cdr rs) f wd wr))))
+
+;; Error text unless a `wd`-byte access at offset `f` of object `o` is proven in bounds and permitted.
+(def- xas-check-obj ((e vec) (st vec) (o vec) f (wd i64) (wr bool) (wh str)) -> str
+  (let* ((k (at o 0)) (var (or (null f) (pairp (cdr f)))) (size (xad-size o)) (room (xad-f+ (xad-f+ size f -1) (xad-fk wd) -1)) (fe (at e 1))
+         (lo (if var (xad-lo st f) (car f))) (in (and (>= lo 0) (xad-prove st room))) (deny (and wr (not (at o 5)))))
+    (cond
+      ((fx= k 1)
+       (let ((hi (if var (xad-hi st f) (car f))))
+         (cond
+           ((not (xad-fact-p st (cat "nn:" (at o 1)))) (cat wh ": null-unchecked access on (ptr " (at o 2) ")"))
+           (deny (cat wh ": write through read-only (ptr " (at o 2) ")"))
+           ((not in) (cat wh ": A1/A3 out-of-bounds access on (ptr " (at o 2) ") [" (str lo) ".." (str (+ hi wd)) "] vs size " (str (at o 3))))
+           ((and var (at e 2) (not (xav-arr-match-aa (at fe 6) (cat "ptr:" (str wd) ":" (if wr "1" "0")) lo hi wd (at o 3) nil t)))
+            (cat wh ": A1/A3 unannotated or out-of-bounds variable-offset access on (ptr " (at o 2) ")"))
+           (t ""))))
+      ((fx= k 2)
+       (let ((bk (cat "slice:" (str wd) ":" (if wr "1" "0"))))
+         (cond
+           (deny (cat wh ": write through read-only slice"))
+           ((not in) (cat wh ": A2/A3 slice access not proven within enclosing slice bounds [0, len)"))
+           ((and (xas-needs-row-p e st size f wd room) (not (xas-match-split e st size f wd bk (fx- (fxshl 1 (fxand (xav-list-len (cdr f)) 7)) 1))) (not (xas-match-shift e st size f wd bk (at st 4))))
+            (cat wh ": A1/A2 slice array access site exceeds declared field bounds"))
+           (t ""))))
+      ((null size)
+       (if (and (>= lo 0) (xas-in-range-p st (xas-ranges st (at o 1)) f wd wr)) ""
+         (cat wh ": A5 direct memory access through zero-size :linker symbol " (at o 1) " without verified link-range hi - lo bound")))
+      (deny (cat wh ": A4/A5 write to read-only " (at o 1)))
+      ((not in) (cat wh ": A4/A5 out-of-bounds access on " (at o 1) " at [" (str lo) ", +" (str wd) ") vs size " (str (at o 3))))
+      (t ""))))
+
+;;; ---- Memory Accesses ----
+
+;; Set each of `dsts` to a loaded number in `[lo, hi]`.
+(def- xas-load-regs ((st vec) (e vec) (i i64) dsts lo hi (tn i64) (why str)) -> vec
+  (cond ((null dsts) st) ((and (not (xas-x64-p e)) (equal (car dsts) 31)) (xas-load-regs st e i (cdr dsts) lo hi tn why))
+        (t (xas-load-regs (xad-fresh st i (car dsts) lo hi tn why) e i (cdr dsts) lo hi tn why))))
+(def- xas-any-slot-taint ((st vec)) -> i64 (map-fold (lambda ((a i64) _k v) -> i64 (xad-imax a (xas-loose v))) 0 (at st 1)))
+
+;; One access. `iv` is the index value or nil; `kind` 0 load, 1 store, 2 both; `vals` stored register values (nil for an
+;; FP/SIMD store); `dsts` loaded registers; `fpl` loads an FP/SIMD register; `kt` taint a partly written destination keeps.
+(def xas-mem ((e vec) (w vec) (st vec) (i i64) bv iv sc d (wd i64) (kind i64) vals dsts lo hi (fpl bool) (kt i64) (wh str)) -> vec
+  (let* ((swap (and (vecp iv) (xad-ptr-p iv) (= sc 1) (not (xad-ptr-p bv)))) (b (if swap iv bv)) (x (if swap bv iv))
+         (f (xad-f+ (if (null x) (xad-form b) (xad-f+ (xad-form b) (xad-form x) sc)) (xad-fk d) 1)) (wr (not (fx= kind 0))))
+    (cond
+      ((and (vecp x) (xad-ptr-p x)) (xas-bad w (cat wh ": A1/A3 tracked pointer used as memory index")))
+      ((and (not (xad-ptr-p b)) (or (fx> (xad-taint b) 0) (and (vecp x) (fx> (xad-taint x) 0))))
+       (xas-bad w (cat wh ": A1/A3 memory access through untracked/corrupted pointer derivation (" (xad-why (if (fx> (xad-taint b) 0) b x)) ")")))
+      ((xad-frame-p b)
+       (if (not (xas-frame-ok-p st (xad-ptr (if (and (vecp x) (fx> (xad-taint x) 0)) (vec 4 "fp!" "frame" nil nil t) (at b 1)) f)))
+         (xas-bad w (cat wh ": A1/A3 stack access with an unbounded index derived from a tracked pointer"))
+         (xas-frame e w st i f wd kind vals dsts lo hi fpl kt wh)))
+      (t
+       ;; In a lax pass only a store that fails anyway is checked, so its more specific error comes first.
+       (let ((er (if (and (xad-ptr-p b) (or (not (xas-lax-p e)) (and wr (fx= (xas-max-taint vals 0) 2)))) (xas-check-obj e st (at b 1) f wd wr wh) "")))
+         (cond
+           ((not (equal er "")) (xas-bad w er))
+           ((and wr (fx= (xas-max-taint vals 0) 2)) (xas-bad w (cat wh ": A1/A3 tracked pointer stored into non-frame memory")))
+           (t (let* ((raw (not (xad-ptr-p b))) (esc (and raw (xad-flag-p st 2)))
+                     (s1 (if raw (xad-flag st 64) st))
+                     (s2 (if (and wr esc) (xad-flag (xad-slots s1 (xas-kill-range (at s1 1) (- 0 1099511627776) 1099511627776 "escaped-store")) 128) s1))
+                     ;; The object may be a slice of a caller's frame, so a tainted number stored in it may be read back there.
+                     (s3 (if wr (xad-flag s2 (fxor (if (xas-any-frame-p vals) 2 0) (fxor (xas-max-taint vals 0) (if (or (xas-any-fret-p vals) (and (null vals) (xad-flag-p st 8192))) 6144 0)))) s2))
+                     (mf (and (not (fx= kind 1)) (xad-flag-p st 4096)))
+                     (tn (xad-imax kt (if (and (not (fx= kind 1)) esc) (xas-any-slot-taint st) 0))))
+                (if (and fpl (fx= tn 2)) (xas-bad w (cat wh ": A1/A3 spilled tracked pointer reloaded into FP/SIMD register"))
+                  (xas-ok (xas-load-regs (if fpl (xad-flag s3 (fxor (if (fx> tn 0) 1 0) (if mf 8192 0))) s3) e i dsts lo hi tn (cond ((fx> tn 0) "escaped-load") (mf "frame-ret") (t ""))) w))))))))))
+
+;; True when one known slot covers `[c, c + wd)`. On some path nothing may have written a slot that only one side of a join had.
+(def- xas-covered-p ((slots map) c (wd i64)) -> bool
+  (let ((v0 (if (fx<= wd 8) (get-or slots c nil) nil)))
+    (if (and (vecp v0) (not (xas-half-p v0))) t
+      (map-fold (lambda ((a bool) k v) -> bool (or a (and (<= k c) (>= (+ k 8) (+ c wd)) (not (xas-half-p v))))) nil slots))))
+(def- xas-half-p (v) -> bool (and (not (xad-ptr-p v)) (null (xad-form v)) (or (equal (at v 3) "merge-1side") (equal (at v 3) "frame-ret"))))
+;; An access to the stack frame at offset form `f`.
+(def- xas-frame ((e vec) (w vec) (st vec) (i i64) f (wd i64) (kind i64) vals dsts lo hi (fpl bool) (kt i64) (wh str)) -> vec
+  (let* ((c (xad-fconst (if (null (xad-fconst f)) f (xad-wrap f)))) (sn (xas-span st f)) (l (car sn)) (h (+ (cdr sn) wd))
+         (n (xav-list-len vals)) (tv (xas-max-taint vals 0)) (wr (not (fx= kind 0))) (sl (at st 1))
+         (exact (and (not (null c)) (fx= kind 1) (fx> n 0) (fx= wd (fx* 8 n)) (>= c -4194304) (< c 4194304)))
+         (rt (if (fx= kind 1) 0 (xas-range-taint sl l h)))
+         (hit0 (if (and (not (null c)) (fx= kind 0) (fx= wd 8) (not fpl) (pairp dsts) (null (cdr dsts))) (get-or sl c nil) nil))
+         ;; Another slot may overlap one whose value is lost, and then its taint counts too.
+         (hit (if (and (vecp hit0) (fx= rt (xas-loose hit0))) hit0 nil)) (known (or (fx= kind 1) (and (not (null c)) (xas-covered-p sl c wd))))
+         (tn (xad-imax kt (if (and (fx= rt 0) (xad-flag-p st 1) (not known)) 1 rt)))
+         (mf (and (not (fx= kind 1)) (xad-flag-p st 2) (or (and (xad-flag-p st 2048) (not known)) (xas-range-fret-p sl l h))))
+         ;; Bytes this function did not write may be left over from an earlier call or belong to the caller.
+         (s0 (if (or known (>= l 0)) st (xad-flag st 8))) (s1 (if (or known (<= h 0)) s0 (xad-flag s0 16))))
+    (cond
+      ((and wr (not exact) (fx= tv 2)) (xas-bad w (cat wh ": A1/A3 tracked pointer stored into frame by a partial, indexed, or read-modify-write access")))
+      ((and fpl (fx= rt 2)) (xas-bad w (cat wh ": A1/A3 spilled tracked pointer reloaded into FP/SIMD register")))
+      ((and (fx= kind 2) (fx= rt 2) (null c)) (xas-bad w (cat wh ": A1/A3 read-modify-write at a variable stack offset may hit a spilled tracked pointer")))
+      (t
+       ;; A carry moves bits of an overlapped slot into every byte that a read-modify-write writes.
+       (let* ((mix (and (fx= kind 2) (fx> rt 0))) (sl1 (if wr (xas-kill-range sl l h "slot-ov") sl))
+              (sl2 (cond (exact (xas-put-slots sl1 c vals)) ((and mix (not (null c))) (put sl1 c (xad-num nil rt "slot-ov"))) (t sl1)))
+              (s2 (if (and wr (> h 0)) (xad-flag s1 128) s1))
+              (s3 (if (or mix (and wr (not exact) (fx> tv 0))) (xad-flag s2 1) s2))
+              (s4 (if (and wr (not exact)) (xad-flag s3 (fxor (if (xas-any-frame-p vals) 2 0) (if (or (xas-any-fret-p vals) (and (null vals) (xad-flag-p st 8192))) 2048 0))) s3))
+              (s5 (if fpl (xad-flag s4 (fxor (if (fx> tn 0) 1 0) (if mf 8192 0))) s4)) (s6 (if wr (xad-slots s5 sl2) s5)))
+         (xas-ok
+           (if (vecp hit) (xad-set s6 (car dsts) hit)
+             (xas-load-regs s6 e i dsts lo hi tn (cond ((fx= tn 0) (if mf "frame-ret" "")) ((fx= rt 2) "slot-ld-part") (t "ext-call-ret"))))
+           w))))))
+
+;;; ---- Arithmetic ----
+
+;; Object of pointer `p` plus number `v`. Stack offsets are not bounds-checked, so a stack address moved by a tainted number
+;; is marked `fp!`, and an access through it needs a proven range.
+(def- xas-frame-obj (p v) -> vec (if (and (xad-frame-p p) (fx> (xad-taint v) 0)) (vec 4 "fp!" "frame" nil nil t) (at p 1)))
+;; False for a stack address that a tainted number may have moved more than 16 MiB.
+(def xas-frame-ok-p ((st vec) v) -> bool
+  (or (not (xad-frame-p v)) (not (equal (at (at v 1) 1) "fp!")) (and (>= (xad-lb st (xad-form v) -16777216 3) -16777216) (<= (xad-ub st (xad-form v) 16777216 3) 16777216))))
+;; `va + m * vb + k`.
+(def- xas-lin (va vb m k) -> vec
+  (let ((f (xad-wrap (xad-f+ (xad-f+ (xad-form va) (xad-form vb) m) (xad-fk k) 1))))
+    (cond
+      ((and (not (xad-ptr-p va)) (not (xad-ptr-p vb)))
+       (let ((tn (xad-imax (xad-taint va) (xad-taint vb)))) (vec 0 f tn (xad-why2 (xad-taint va) (xad-why va) (xad-taint vb) (xad-why vb)))))
+      ((and (xad-ptr-p va) (not (xad-ptr-p vb))) (xad-ptr (xas-frame-obj va vb) f))
+      ((and (xad-ptr-p vb) (not (xad-ptr-p va)) (= m 1)) (xad-ptr (xas-frame-obj vb va) f))
+      ((and (xad-ptr-p va) (xad-ptr-p vb) (= m -1) (equal (at va 1) (at vb 1))) (xad-clean f))
+      (t (xad-hard (if (and (xad-ptr-p va) (xad-ptr-p vb)) (if (= m 1) "ptr+ptr" "sub-ptr") "scaled-ptr"))))))
+
+;; Define register `d` as a new number derived from register `rs`: returns `#(state symbol v before)`, where `v` is the
+;; value of `rs` and `before` the state to read other operands from.
+(def- xas-def ((st vec) (e vec) (i i64) d rs) -> vec
+  (let* ((n (xad-new st (xad-id i d))) (v (xas-z (car n) e rs)) (tn (xas-loose v)))
+    (vec (xad-set (car n) d (xad-num (xad-fs (cdr n)) tn (if (fx= tn 0) (xad-why0 v) (xas-loose-why v)))) (cdr n) v (car n))))
+;; The same for operation `op` with constant `k` on `rs`: an earlier result of that operation on an equal form is the same
+;; value, so its symbol is used again. The caller states the result's facts either way, since a join may have dropped them.
+(def- xas-def-op ((st vec) (e vec) (i i64) d rs op (k any)) -> vec
+  (let* ((v (xas-z st e rs)) (tn (xas-loose v)) (f (if (xad-ptr-p v) nil (xad-form v))) (y (xad-linked st (vec op f k))))
+    (if (null y)
+      (let* ((r (xas-def st e i d rs)) (g (if (xad-ptr-p (at r 2)) nil (xad-form (at r 2))))) (if (null g) r (vec (xad-link (at r 0) (at r 1) (vec op g k)) (at r 1) (at r 2) (at r 3))))
+      (vec (xad-set st d (xad-num (xad-fs y) tn (if (fx= tn 0) (xad-why0 v) (xas-loose-why v)))) y v st))))
+;; Number of trailing zero bits of `c`, and the contiguous mask of `s + 1` ones rotated right by `r` as a signed value.
+(def- xas-ctz (c (n i64)) -> i64 (if (or (= c 0) (= (mod c 2) 1)) n (xas-ctz (/ c 2) (fx+ n 1))))
+(def- xas-bitmask ((r i64) (s i64)) -> any
+  (let ((ones (- (xav-sd-pow2-pub (fx+ s 1)) 1))) (car (xad-wrap (xad-fk (if (fx= r 0) ones (+ (* ones (xav-sd-pow2-pub (fx- 64 r))) (/ ones (xav-sd-pow2-pub r)))))))))
+;; `d = v & c` for a constant `c`: a nonnegative mask gives a multiple of its lowest bit, and `-2^k` rounds down.
+(def- xas-and-k ((st vec) (e vec) (i i64) d rs c) -> vec
+  (let* ((v (xas-z st e rs)) (f (xad-form v)))
+    (cond
+      ((and (not (xad-ptr-p v)) (>= c 0) (xav-arr-low-mask-p c) (>= (xad-lb st f 0 2) 0) (<= (xad-ub st f c 2) c)) (xad-set st d v))
+      (t (let* ((r (xas-def-op st e i d rs 'and c)) (v0 (xad-get (at r 0) d)) (s1 (if (and (fx= (xad-taint v0) 2) (>= c 0) (< c 4096) (not (equal (xad-why v0) "system-register"))) (xad-set (at r 0) d (vec 0 (xad-form v0) 2 "pointer-low-bits")) (at r 0))) (y (at r 1)) (v1 (at r 2)) (g (xad-form v1)))
+           (cond
+             ((>= c 0)
+              (let* ((p (xav-sd-pow2-pub (xas-ctz c 0))) (s2 (xad-bound s1 y 0 (/ c p))) (s3 (if (= p 1) s2 (xad-set s2 d (xad-num (xad-f+ (xad-fk 0) (xad-fs y) p) (xad-taint (xad-get s2 d)) (xad-why (xad-get s2 d)))))))
+                (if (and (not (xad-ptr-p v1)) (>= (xad-lb s3 g 0 2) 0)) (xad-assume s3 (xad-f+ g (xad-fs y) (- 0 p))) s3)))
+             ((and (xav-arr-low-mask-p (- -1 c)) (or (xad-frame-p v1) (not (xad-ptr-p v1))) (xad-exact-p s1 g))
+              (let ((s2 (xad-assume (xad-assume s1 (xad-f+ g (xad-fs y) -1)) (xad-f+ (xad-f+ (xad-fs y) g -1) (xad-fk (- -1 c)) 1))))
+                (if (xad-frame-p v1) (xad-set s2 d (xad-ptr (at v1 1) (xad-fs y))) s2)))
+             (t s1)))))))
+(def- xas-and-r ((st vec) (e vec) (i i64) d ra rb) -> vec
+  (let* ((ka (xad-fconst (xad-form (xas-z st e ra)))) (kb (xad-fconst (xad-form (xas-z st e rb)))))
+    (cond
+      ((equal ra rb) (xad-set st d (xas-z st e ra)))
+      ((and (numberp kb) (not (xad-ptr-p (xas-z st e rb)))) (xas-taint-of (xas-and-k st e i d ra kb) d (xas-z st e rb)))
+      ((and (numberp ka) (not (xad-ptr-p (xas-z st e ra)))) (xas-taint-of (xas-and-k st e i d rb ka) d (xas-z st e ra)))
+      (t (let* ((r (xas-def st e i d ra)) (s1 (at r 0)) (y (at r 1)) (va (at r 2)) (vb (xas-z (at r 3) e rb))
+                (na (and (not (xad-ptr-p va)) (>= (xad-lb s1 (xad-form va) 0 2) 0))) (nb (and (not (xad-ptr-p vb)) (>= (xad-lb s1 (xad-form vb) 0 2) 0)))
+                ;; A form past the signed range is a negative number, so it does not make the result nonnegative.
+                (s2 (if (or (and na (xad-exact-p s1 (xad-form va))) (and nb (xad-exact-p s1 (xad-form vb)))) (xad-bound s1 y 0 (xad-max)) s1)) (s3 (if na (xad-assume s2 (xad-f+ (xad-form va) (xad-fs y) -1)) s2)))
+           (xas-taint-of (if nb (xad-assume s3 (xad-f+ (xad-form vb) (xad-fs y) -1)) s3) d vb))))))
+;; `d = a | b` or `a ^ b`: below the next power of two when both are nonnegative.
+(def- xas-orx ((st vec) (e vec) (i i64) d ra vb (or-p bool)) -> vec
+  (let* ((r (xas-def st e i d ra)) (s1 (at r 0)) (y (at r 1)) (fa (if (xad-ptr-p (at r 2)) nil (xad-form (at r 2)))) (fb (if (xad-ptr-p vb) nil (xad-form vb)))
+         (ha (xad-ub s1 fa 0 2)) (hb (xad-ub s1 fb 0 2)))
+    (xas-taint-of
+      (if (and (>= (xad-lb s1 fa 0 2) 0) (>= (xad-lb s1 fb 0 2) 0) (<= ha (xad-max)) (<= hb (xad-max)))
+        (let ((s2 (xad-bound s1 y 0 (- (xas-pow-above (if (> ha hb) ha hb) 1) 1)))) (if or-p (xad-assume (xad-assume s2 (xad-f+ (xad-fs y) fa -1)) (xad-f+ (xad-fs y) fb -1)) s2))
+        s1)
+      d vb)))
+(def- xas-pow-above (x p) -> any (if (> p x) p (xas-pow-above x (* p 2))))
+;; High 64 bits of `ra * rb` into `d` when one factor is a constant `m`: `2^64 d <= m a < 2^64 d + 2^64`. An unsigned product
+;; needs `a >= 0` and reads the constant as unsigned.
+(def- xas-mulh ((st vec) (e vec) (i i64) d ra rb (uns bool)) -> vec
+  (let* ((kc (lambda (v) -> any (if (xad-ptr-p v) nil (xad-fconst (xad-form v)))))
+         (ka (funcall kc (xas-z st e ra)))
+         (x (if (null ka) ra rb))
+         (k0 (if (null ka) (funcall kc (xas-z st e rb)) ka))
+         (r (xas-def st e i d x))
+         (s1 (xas-taint-of (at r 0) d (xas-z (at r 3) e (if (null ka) rb ra))))
+         (v (at r 2))
+         (f (xad-form v))
+         (m
+           (cond
+             ((null k0) nil)
+             (uns (mod k0 18446744073709551616))
+             (t k0)))
+         (p 18446744073709551616)
+         (g (if (null m) nil (xad-f+ (xad-fk 0) f m))))
+    (if (or (null g) (= m 0) (xad-ptr-p v) (not (xad-exact-p s1 f)) (and uns (< (xad-lb s1 f 0 2) 0))) s1
+      (xad-assume (xad-assume s1 (xad-f+ g (xad-fs (at r 1)) (- 0 p))) (xad-f+ (xad-f+ (xad-fk (- p 1)) (xad-fs (at r 1)) p) g -1)))))
+;; Raise register `d`'s taint to that of `v` (its other operand).
+(def- xas-taint-of ((st vec) d v) -> vec
+  (let* ((o (xad-get st d)) (tn (xas-loose v)) (y (if (xad-ptr-p o) "" (xad-why2 (xad-taint o) (at o 3) tn (xas-loose-why v)))))
+    (if (or (xad-ptr-p o) (and (fx<= tn (xad-taint o)) (equal y (at o 3)))) st (xad-set st d (vec 0 (xad-form o) (xad-imax tn (xad-taint o)) y)))))
+;; Give the number in register `r` its own symbol when its form may leave the signed range.
+(def- xas-own ((st vec) (i i64) r) -> vec
+  (let ((v (xad-get st r))) (if (or (equal r 31) (xad-ptr-p v) (null (xad-form v)) (xad-exact-p st (xad-form v))) st (car (xad-signed (xas-prep st i r nil) r i)))))
+;; The same for a result whose flags one of the next eight instructions of its block may read; returns `(state . flags)`.
+(def- xas-res ((e vec) (st vec) (i i64) r) -> (pair vec any)
+  (let* ((s1 (if (xas-flag-use-p e (fx+ i 1) 8) (xas-own st i r) st))) (cons s1 (xas-res-cc (xad-get s1 r)))))
+(def- xas-flag-use-p ((e vec) (j i64) (n i64)) -> bool
+  (let ((iv (at (at e 1) 0)))
+    (and (fx> n 0) (fx< j (vec-len iv))
+         (case (car (at iv j)) ((5 6 76 140 bcond bcond-far csel csinc csinv csneg cset ccmp-i ccmp-r) t) ((0 7 8 9 21 10 22 28 lbl b bl ret cmp-i cmp-r) nil) (else (xas-flag-use-p e (fx+ j 1) (fx- n 1)))))))
+;; `d = v >> k`, logical (`sar` nil) or arithmetic: `2^k d <= v < 2^k d + 2^k`.
+(def- xas-shift ((st0 vec) (e vec) (i i64) d rs (k i64) (sar bool)) -> vec
+  (if (fx= k 0) (xad-set st0 d (xas-z st0 e rs))
+    (let* ((st (xas-own st0 i rs)) (r (xas-def-op st e i d rs (if sar 'sar 'shr) k)) (s1 (at r 0)) (y (at r 1)) (v (at r 2)) (f (xad-form v)) (p (xav-sd-pow2-pub k)) (top (xav-sd-pow2-pub (fx- 64 k)))
+           (ok (and (not (xad-ptr-p v)) (pairp f) (if sar (xad-exact-p s1 f) (and (>= (xad-lb s1 f 0 2) 0) (< (xad-ub s1 f (xad-max) 2) 18446744073709551616))))))
+      (cond
+        (ok (xad-assume (xad-assume (xad-bound s1 y (if sar (- 0 (/ top 2)) 0) (- top 1)) (xad-f+ f (xad-fs y) (- 0 p))) (xad-f+ (xad-f+ (cons (- p 1) nil) (xad-fs y) p) f -1)))
+        (sar (xad-bound s1 y (- 0 (/ top 2)) (- (/ top 2) 1)))
+        ((or (xad-ptr-p v) (null f)) (if (fx= k 1) (xad-bound s1 y 0 (xad-max)) (xad-bound s1 y 0 (- top 1))))
+        (t (if (fx= k 1) (xad-bound s1 y 0 (xad-max)) (xad-bound s1 y 0 (- top 1))))))))
+;; Keep the low `bits` bits of `rs`, zero- or sign-extended.
+(def- xas-ext ((st vec) (e vec) (i i64) d rs (bits i64) (sgn bool)) -> vec
+  (let* ((p (xav-sd-pow2-pub (if sgn (fx- bits 1) bits))) (lo (if sgn (- 0 p) 0)) (hi (- p 1)) (v (xas-z st e rs)) (f (xad-form v)))
+    (if (and (not (xad-ptr-p v)) (>= (xad-lb st f lo 2) lo) (<= (xad-ub st f hi 2) hi)) (xad-set st d v)
+      (let* ((r (xas-def-op st e i d rs (if sgn 'sext 'zext) bits)) (g (xad-form (at r 2))) (s1 (xad-bound (at r 0) (at r 1) lo hi)))
+        (if (and (not sgn) (not (xad-ptr-p (at r 2))) (>= (xad-lb s1 g 0 2) 0)) (xad-assume s1 (xad-f+ g (xad-fs (at r 1)) -1)) s1)))))
+(def- xas-mul ((st vec) (e vec) (i i64) d ra rb) -> vec
+  (let* ((va (xas-z st e ra)) (vb (xas-z st e rb)) (ka (xad-fconst (xad-form va))) (kb (xad-fconst (xad-form vb))))
+    (cond
+      ((and (numberp kb) (not (xad-ptr-p va)) (not (xad-ptr-p vb))) (xad-set st d (xas-taint2 (xad-wrap (xad-f+ (xad-fk 0) (xad-form va) kb)) va vb)))
+      ((and (numberp ka) (not (xad-ptr-p va)) (not (xad-ptr-p vb))) (xad-set st d (xas-taint2 (xad-wrap (xad-f+ (xad-fk 0) (xad-form vb) ka)) va vb)))
+      (t (let* ((la (xad-lb st (xad-form va) 1152921504606846975 2)) (lb (xad-lb st (xad-form vb) 1152921504606846975 2))
+                (ha (xad-ub st (xad-form va) 0 2)) (hb (xad-ub st (xad-form vb) 0 2)) (r (xas-def st e i d ra)) (s1 (xas-taint-of (at r 0) d vb)))
+           (if (and (not (xad-ptr-p va)) (not (xad-ptr-p vb)) (>= la 0) (>= lb 0) (<= (* ha hb) (xad-max))) (xad-bound s1 (at r 1) (* la lb) (* ha hb)) s1))))))
+(def- xas-taint2 (f va vb) -> vec
+  (let ((tn (xad-imax (xas-loose va) (xas-loose vb)))) (vec 0 f tn (xad-why2 (xas-loose va) (xas-loose-why va) (xas-loose vb) (xas-loose-why vb)))))
+;; Quotient `q` and remainder `r` (or nil) of register `rn` by `rm`; related to them when `rn >= 0` and `rm > 0`.
+(def- xas-div ((st vec) (e vec) (i i64) q r rn rm) -> vec
+  (let* ((dq (xas-def (if (null r) st (xad-ready st (xad-id i r))) e i q rn)) (s1 (at dq 0)) (y (at dq 1)) (vn (at dq 2))
+         (vm (xas-z (at dq 3) e rm)) (fn (xad-form vn)) (fm (xad-form vm)) (km (xad-fconst fm))
+         (ok (and (not (xad-ptr-p vn)) (not (xad-ptr-p vm)) (xad-exact-p s1 fn) (>= (xad-lb s1 fn 0 2) 0) (xad-exact-p s1 fm) (>= (xad-lb s1 fm 1 2) 1)))
+         (s2 (cond ((not ok) s1)
+                   ((numberp km) (xad-assume (xad-assume (xad-bound s1 y 0 (xad-max)) (xad-f+ fn (xad-fs y) (- 0 km))) (xad-f+ (xad-f+ (xad-fk (- km 1)) (xad-fs y) km) fn -1)))
+                   (t (xad-assume (xad-bound s1 y 0 (xad-max)) (xad-f+ fn (xad-fs y) -1)))))
+         (s3 (xas-taint-of s2 q vm)))
+    (if (null r) s3
+      (let ((z (xas-taint2 (if (and ok (numberp km)) (xad-f+ fn (xad-fs y) (- 0 km)) nil) vn vm)))
+        (if (and ok (null km))
+          (let* ((n (xad-new s3 (xad-id i r))) (s4 (xad-set (car n) r (vec 0 (xad-fs (cdr n)) (at z 2) (at z 3)))))
+            (xad-assume (xad-assume (xad-bound s4 (cdr n) 0 (xad-max)) (xad-f+ (xad-f+ fm (xad-fs (cdr n)) -1) (xad-fk 1) -1)) (xad-f+ fn (xad-fs (cdr n)) -1)))
+          (xad-set s3 r z))))))
+
+;; Condition record comparing registers `a` and `b` (or constant `b` when `imm`); `sp`: AArch64 register 31 is the stack pointer.
+(def- xas-cmp ((st vec) (e vec) (i i64) a b (imm bool) (sp bool)) -> vec
+  (let ((va (if sp (xad-get st a) (xas-z st e a)))
+        (vb (if imm (xad-k b) (xas-z st e b))))
+    (if (or (xad-ptr-p va) (xad-ptr-p vb))
+      (xad-cc st
+        (cond
+          ((xad-ptr-p va) (vec 'ptr va vb nil))
+          ((xad-ptr-p vb) (vec 'ptr va vb nil))
+          (t nil)))
+      (let* ((r1 (if (null (xad-fconst (xad-form va))) (xad-signed st a i) (cons st (xad-form va))))
+             (r2 (if (or imm (not (null (xad-fconst (xad-form vb))))) (cons (car r1) (xad-form vb)) (xad-signed (car r1) b i)))
+             ;; Naming `b` may rewrite `a`'s register to an equal form that leaves the signed range, so keep the form found first
+             ;; unless that naming reused its symbol.
+             (f1 (cdr r1)) (g1 (xad-form (xad-get (car r2) a)))
+             (fa (cond ((not (null (xad-fconst (xad-form va)))) (xad-form va)) ((not (equal (car r1) (car r2))) (if (xad-shares-p (if (pairp f1) (cdr f1) nil) (if (pairp (cdr r2)) (cdr (cdr r2)) nil)) (if (xad-exact-p (car r2) g1) g1 nil) f1)) (t f1))))
+        (xad-cc (car r2) (if (and (pairp fa) (pairp (cdr r2))) (vec 'cmp fa (cdr r2) nil) nil))))))
+;; Flags `c` of a subtraction (`xas-sub-cc`) whose result got flags `r`: sign tests use the result's own value.
+(def- xas-both-cc (c r) -> any (cond ((or (null c) (eq (at c 0) 'res)) r) ((vecp r) (vec (at c 0) (at c 1) (at c 2) (at r 1))) (t c)))
+;; Flags of `va - vb` for a subtraction that also writes its result.
+(def- xas-sub-cc ((st vec) va vb) -> any
+  (cond ((or (xad-ptr-p va) (xad-ptr-p vb)) (vec 'ptr va vb nil))
+        ((and (xad-exact-p st (xad-form va)) (xad-exact-p st (xad-form vb))) (vec 'cmp (xad-form va) (xad-form vb) nil))
+        (t (let ((f (xad-f+ (xad-form va) (xad-form vb) -1))) (if (null f) nil (vec 'res f nil))))))
+;; Flags of a logical result (carry and overflow clear): a comparison with zero.
+(def- xas-log-cc ((st vec) v) -> any (if (or (xad-ptr-p v) (not (xad-exact-p st (xad-form v)))) nil (vec 'cmp (xad-form v) (xad-fk 0) nil)))
+(def- xas-ready2 ((st vec) (i i64) (a i64) (b i64)) -> vec (xad-ready (xad-ready st (xad-id i a)) (xad-id i b)))
+(def- xas-res-cc (v) -> any (if (or (xad-ptr-p v) (null (xad-form v))) nil (vec 'res (xad-form v) nil)))
+;; `d = va - vb`. The distance between two linker symbols starts a `link-range` once their order is known.
+(def- xas-sub ((st vec) (i i64) d va vb) -> vec
+  (if (and (fx= (xad-okind va) 3) (fx= (xad-okind vb) 3) (null (xad-size (at va 1))) (null (xad-size (at vb 1)))
+           (equal (xad-fconst (xad-form va)) 0) (equal (xad-fconst (xad-form vb)) 0))
+    (let* ((n (xad-new st (xad-id i d))) (s1 (xad-set (car n) d (xad-clean (xad-fs (cdr n))))))
+      (if (xad-fact-p st (xad-ge-key va vb)) (xad-link s1 (cdr n) (vec 'range nil (at (at vb 1) 1) (and (at (at va 1) 5) (at (at vb 1) 5)))) s1))
+    (xad-set st d (xas-lin va vb -1 0))))
+
+;; Result of an instruction the pass does not model: each written register is unknown and keeps the worst input taint.
+(def- xas-mask-taint ((st vec) (m i64) (r i64) (acc i64)) -> i64
+  (cond ((or (fx= m 0) (fx> r 31)) acc) ((fx= (fxand m 1) 0) (xas-mask-taint st (fxshr m 1) (fx+ r 1) acc))
+        (t (xas-mask-taint st (fxshr m 1) (fx+ r 1) (xad-imax acc (xas-loose (xad-get st r)))))))
+(def- xas-mask-why ((st vec) (m i64) (r i64) (tn i64) (y str)) -> str
+  (cond ((or (fx= m 0) (fx> r 31)) (if (equal y "") "ext-call-ret" y))
+        ((fx= (fxand m 1) 0) (xas-mask-why st (fxshr m 1) (fx+ r 1) tn y))
+        (t (let ((v (xad-get st r))) (xas-mask-why st (fxshr m 1) (fx+ r 1) (xad-imax tn (xas-loose v)) (xad-why2 tn y (xas-loose v) (xas-loose-why v)))))))
+(def xas-write-mask ((st vec) (i i64) (m i64) (r i64) (tn i64) (why str)) -> vec
+  (cond ((or (fx= m 0) (fx> r 31)) st) ((fx= (fxand m 1) 0) (xas-write-mask st i (fxshr m 1) (fx+ r 1) tn why))
+        (t (xas-write-mask (xad-fresh st i r (xad-min) (xad-max) tn why) i (fxshr m 1) (fx+ r 1) tn why))))
+(def- xas-mask-fret-p ((st vec) (m i64) (r i64)) -> bool
+  (cond ((or (fx= m 0) (fx> r 31)) nil) ((and (fx= (fxand m 1) 1) (xad-fret-p (xad-get st r))) t) (t (xas-mask-fret-p st (fxshr m 1) (fx+ r 1)))))
+(def- xas-generic ((e vec) (w vec) (st vec) (i i64) (rm i64) (wm i64) (fr bool) (fw bool) (keep-cc bool) (wh str)) -> vec
+  (let* ((t0 (xas-mask-taint st rm 0 0))
+         (tn (if (and fr (xad-flag-p st 1)) (xad-imax t0 1) t0))
+         (rf (xas-mask-fret-p st rm 0))
+         (s0 (xad-flag st (fxor (if fr 32 0) (if (and fw rf) 8192 0)))))
+    (if (and fw (fx= t0 2))
+      (xas-bad w (cat wh ": A1/A3 tracked pointer moved into FP/SIMD register"))
+      (let ((s1
+              (xas-write-mask (if (and fw (fx> t0 0)) (xad-flag s0 1) s0)
+                i
+                wm
+                0
+                tn
+                (cond
+                  ((fx= tn 0) (if (or rf (and fr (xad-flag-p st 8192))) "frame-ret" ""))
+                  ((fx= t0 0) "ext-call-ret")
+                  (t (xas-mask-why st rm 0 0 ""))))))
+        (xas-ok (if keep-cc s1 (xad-cc s1 nil)) w)))))
+;; A system register may hold a tracked address that code outside this module put there, so what a read returns is hard:
+;; it is no address, and it may not reach memory, from where it would come back clean.
+(def- xas-sys-read ((w vec) (st vec) (i i64) (wm i64)) -> vec (xas-ok (xad-cc (xas-write-mask st i wm 0 2 "system-register") nil) w))
+;; A write to a system register or an I/O port. Nothing tells which later read returns the value, so no address may go there.
+;; A value that came only from system registers may go back to one, as in `cr4 = cr4 | bit`: a read returns it hard again. It
+;; may not go to a port, because what a port read returns is a plain number.
+(def- xas-sys-write ((e vec) (w vec) (st vec) op (rm i64) (wh str)) -> vec
+  (let ((y (xas-sys-operand st rm 0 (xas-port-write-p op))))
+    (if (equal y "") (xas-ok (xad-flag (if (xas-x64-p e) (xad-cc st nil) st) (if (xas-mask-fret-p st rm 0) 8192 0)) w) (xas-bad w (cat wh ": A1/A3 " y " written to a system register or I/O port")))))
+(def- xas-port-write-p (op) -> bool (or (equal op 230) (equal op 231) (equal op 232)))
+(def- xas-sys-operand ((st vec) (m i64) (r i64) (port bool)) -> str
+  (if (or (fx= m 0) (fx> r 31)) ""
+    (let ((y (if (fx= (fxand m 1) 0) "" (xas-ctl-val-err (xad-get st r) port))))
+      (if (equal y "") (xas-sys-operand st (fxshr m 1) (fx+ r 1) port) y))))
+;; What makes value `v` unfit for a system register: an address, or a number that may come from one, or "".
+(def- xas-sys-val-err (v) -> str
+  (cond ((xad-ptr-p v) (if (xad-frame-p v) "stack address" "tracked pointer"))
+        ((and (fx= (xad-taint v) 2) (not (equal (xad-why v) "system-register"))) (cat "poisoned pointer (" (xad-why v) ")"))
+        (t "")))
+;; An unknown instruction: nothing is known afterwards, and everything may hold a tracked pointer.
+(def- xas-havoc ((e vec) (w vec) (st vec) (why str)) -> vec
+  (let ((h (xad-hard why)))
+    (xas-ok (vec (map-fold (lambda ((a map) r _v) -> map (put a r h)) (at st 0) (at st 0)) (map-fold (lambda ((a map) k _v) -> map (put a k h)) (at st 1) (at st 1))
+              nil (at st 3) nil (map) (map) (fxor (at st 7) (fxand 16379 (fx- -1 (at st 7))))) w)))
+
+;; Address of data label `lbl`: a pointer table, extern object, or static.
+(def- xas-label ((m vec) lbl) -> vec
+  (let* ((meta (at m 3)) (pt (if (stringp lbl) (get-or (at meta 2) lbl nil) nil)) (eo (if (stringp lbl) (get-or (at meta 3) lbl nil) nil))
+         (sd (if (and (stringp lbl) (mapp (at m 4))) (get-or (at m 4) lbl nil) nil))
+         (o (lambda (sz (mu bool)) -> vec (xad-ptr (vec 3 lbl lbl sz nil mu) (xad-fk 0)))))
+    (cond ((vecp pt) (funcall o (fx* (at pt 4) 8) nil)) ((vecp eo) (funcall o (at eo 2) (at eo 4))) ((vecp sd) (funcall o (at sd 2) t)) (t (xad-clean nil)))))
+
+;;; ---- x86-64 ----
+
+(def- xas-range-of ((op i64)) -> any
+  (case op ((38 40) (cons 0 255)) ((245 246) (cons 0 65535)) ((135 42 247) (cons 0 4294967295)) (143 (cons -32768 32767))
+    ((120 261) (cons -2147483648 2147483647)) (else (cons (xad-min) (xad-max)))))
+;; `lidt`, `lgdt`, or `ldmxcsr` of `n` bytes at address `bv` plus `d`: a load whose bytes go to a control register, so none may
+;; hold an address. As for any load, the bytes may come from any stack slot when `bv` is a plain address and a frame address has
+;; escaped.
+(def- xas-desc ((e vec) (w vec) (st vec) (i i64) bv0 d (n i64) (wh str)) -> vec
+  (let* ((bv (if (equal d 0) bv0 (xas-lin bv0 (xad-k 0) 1 d))) (r (xas-mem e w st i bv0 nil 1 d n 0 nil nil 0 0 nil 0 wh)) (fr (xad-frame-p bv))
+         (sn (cond (fr (xas-span st (xad-form bv))) ((and (not (xad-ptr-p bv)) (xad-flag-p st 2)) (cons -1099511627776 1099511627776)) (t nil)))
+         (y (if (or (null sn) (null (at r 0)) (xas-lax-p e)) "" (xas-desc-err (at st 1) (car sn) (+ (cdr sn) n) (fx= n 4)))))
+    (if (equal y "") (if (and (fx= n 4) (vecp (at r 0)) (or (xad-flag-p st 6144) (and (not (null sn)) (xas-range-fret-p (at st 1) (car sn) (+ (cdr sn) n))))) (xas-ok (xad-flag (at r 0) 8192) (at r 2)) r)
+      (xas-bad w (cat wh ": A1/A3 " y (if (fx= n 4) " in a word loaded into MXCSR" " in a descriptor loaded into a system register"))))))
+;; What makes a stack slot overlapping `[lo, hi)` unfit for a system register, or "". `stmxcsr` stores a plain number, so for
+;; MXCSR (`plain`) a value that came from a system register is unfit too, as for a port.
+(def- xas-desc-err ((slots map) lo hi (plain bool)) -> str
+  (map-fold (lambda ((a str) k v) -> str (if (and (equal a "") (< k hi) (> (+ k 8) lo)) (xas-ctl-val-err v plain) a)) "" slots))
+(def- xas-ctl-val-err (v (plain bool)) -> str
+  (let ((y (xas-sys-val-err v))) (if (and (equal y "") plain (fx= (xad-taint v) 2)) "system register value" y)))
+(def- xas-x64-mem ((e vec) (w vec) (st vec) (ins list) (i i64) (sib any) (mk i64) (b i64) d (mw i64) (rm i64) (wm i64) (xr i64) (xw i64) (wh str)) -> vec
+  (let* ((op (car ins)) (keep (xav-fpx-keep-flags-p op)) (rg (xas-range-of op))
+         (r (cond
+              ;; Of the indexed forms only 190 (`add`, `sub`, `or`, `and`, or `xor [b + i + d], r`) reads the word it writes.
+              ((not (null sib))
+               (let ((vr (nth 5 sib)))
+                 (xas-mem e w st i (xad-get st (nth 0 sib)) (xad-get st (nth 1 sib)) (xav-sd-pow2-pub (nth 2 sib)) (nth 3 sib) (nth 4 sib) (cond ((fx= vr -1) 0) ((fx= op 190) 2) (t 1))
+                   (if (fx>= vr 0) (list (xad-get st vr)) nil) (if (fx= wm 0) nil (list (nth 1 ins))) (car rg) (cdr rg) (not (fx= xw 0)) 0 wh)))
+              ((or (fx= op 435) (fx= op 436) (fx= op 437) (fx= op 438))
+               (xas-mem e w st i (xad-get st (nth 1 ins)) nil 1 0 (if (fx< op 437) 512 576) (if (or (fx= op 435) (fx= op 437)) 1 0) nil nil 0 0 (not (fx= xw 0)) 0 wh))
+              ((or (fx= op 430) (fx= op 431)) (xas-desc e w st i (xad-get st (nth 1 ins)) 0 10 wh))
+              ((and (fx= op 477) (fixnump d)) (xas-desc e w st i (xad-get st b) d 4 wh))
+              ;; `cmp r, [b + d]` compares with the loaded word, held in temporary register 40.
+              ((fx= op 388)
+               (let ((r (xas-mem e w (xas-prep st i (nth 1 ins) 40) i (xad-get st b) nil 1 d 8 0 nil (list 40) (xad-min) (xad-max) nil 0 wh)))
+                 (if (null (at r 0)) r (let ((s1 (xas-cmp (at r 0) e i (nth 1 ins) 40 nil nil))) (xas-ok (xad-mk s1 0 (del (at s1 0) 40)) (at r 2))))))
+              ((and (fx>= mk 1) (fx<= mk 5))
+               (let* ((g (xav-sd-x64-bd-pub ins mk)) (k (nth 0 g)) (vs (nth 1 g)) (ds (nth 2 g)) (v0 (if (pairp vs) (car vs) nil)) (dr (if (pairp ds) (car ds) -1))
+                      (narrow (and (fx= k 2) (or (fx= dr 0) (fx< mw 4)))) (kt (if (or (and narrow (fx>= dr 0)) (fx= op 391)) (xas-loose (xad-get st dr)) 0)))
+                 (if (fx= op 391) (xas-mem e w st i (xad-get st b) nil 1 d mw 0 nil ds 0 4294967295 nil kt wh)
+                   (xas-mem e w st i (xad-get st b) nil 1 d mw k
+                     (cond ((fixnump v0) (list (xad-get st v0))) ((fx= op 142) (list (xad-k (nth 3 ins)))) (t nil)) ds
+                     (if (and (fx= k 2) (fx= mw 4) (fx> dr 0)) 0 (car rg)) (if (and (fx= k 2) (fx= mw 4) (fx> dr 0)) 4294967295 (cdr rg)) (not (fx= xw 0)) kt wh))))
+              ;; An unmodeled form may read or write a frame whose address escaped, so it needs clean operands and no escape.
+              ((and (fx= (xas-mask-taint st rm 0 0) 0) (not (xad-flag-p st 2)))
+               (xas-ok (xad-flag (xas-write-mask st i wm 0 0 "") 64) w))
+              (t (xas-bad w (cat wh ": A1/A3 unsupported memory op " (str op) " on tracked pointer"))))))
+    (if (or keep (fx= op 388) (null (at r 0))) r (vec (xad-cc (at r 0) nil) (at r 1) (at r 2)))))
+
+;; `rep movs` (54, 55) and `rep stos` (243, 244): `rcx` elements of 1 or 8 bytes at `rdi`. Both pointers end up moved by the
+;; count, so a count computed from a tracked pointer would turn a plain address into that pointer.
+(def- xas-x64-str ((w vec) (st vec) (op i64) (i i64) (wh str)) -> vec
+  (let* ((mv (or (fx= op 54) (fx= op 55))) (di (xad-get st 7)) (si (xad-get st 6)) (ax (xad-get st 0)) (cx (xad-get st 1)) (sz (if (or (fx= op 55) (fx= op 244)) 8 1))
+         (cn (if (xad-ptr-p cx) nil (xad-form cx))) (len (xad-f+ (xad-fk 0) cn sz)) (all 1099511627776)
+         (rng (lambda (v) -> (pair any any)
+                (let* ((l (car (xas-span st (xad-form v)))) (h (if (and (pairp cn) (>= (xad-lb st cn 0 2) 0) (> l (- 0 all))) (xad-hi st (xad-f+ (xad-form v) len 1)) all)))
+                  (cons l h)))))
+    (cond
+      ((or (xad-ptr-p cx) (fx= (xad-taint cx) 2))
+       (xas-bad w (cat wh ": A1/A3 string op " (str op) " with a count computed from a tracked pointer (" (xad-why cx) ")")))
+      ((not (and (xas-frame-ok-p st di) (or (not mv) (xas-frame-ok-p st si))))
+       (xas-bad w (cat wh ": A1/A3 string op " (str op) " on a stack address with an unbounded offset derived from a tracked pointer")))
+      ((or (and (not (xad-frame-p di)) (fx> (xad-taint di) 0)) (and mv (not (xad-frame-p si)) (fx> (xad-taint si) 0)) (and (not mv) (fx= (xad-taint ax) 2)))
+       (xas-bad w (cat wh ": A1/A3 implicit string memory op " (str op) " through tracked pointer")))
+      ((and mv (if (xad-frame-p si) (let ((r (funcall rng si))) (fx> (xas-range-taint (at st 1) (car r) (cdr r)) 0)) (and (xad-flag-p st 2) (fx> (xas-any-slot-taint st) 0))))
+       (xas-bad w (cat wh ": A1/A3 string op copies spilled tracked pointer out of frame")))
+      (t (let* ((r (if (xad-frame-p di) (funcall rng di) (cons all all))) (esc (and (not (xad-frame-p di)) (xad-flag-p st 2)))
+                (s1 (xad-slots st (xas-kill-range (at st 1) (if esc (- 0 all) (car r)) (if esc all (cdr r)) "slot-ov")))
+                (s2 (xad-flag s1 (if (or esc (and (xad-frame-p di) (> (cdr r) 0))) 192 64)))
+                (mf (if mv (or (xad-flag-p st 6144) (and (xad-frame-p si) (let ((r (funcall rng si))) (xas-range-fret-p (at st 1) (car r) (cdr r))))) (xas-any-fret-p (list ax))))
+                (s3 (xad-flag (if (or (fx> (xad-taint ax) 0) (xad-frame-p ax)) (xad-flag s2 3) s2) (if mf 6144 0)))
+                (s4 (xad-set s3 7 (xas-lin di cx sz 0))) (s5 (if mv (xad-set s4 6 (xas-lin si cx sz 0)) s4)))
+           (xas-ok (xad-set (if (and mv (xad-frame-p si)) (xad-flag s5 24) s5) 1 (xad-k 0)) w))))))
+
+(def- xas-push ((e vec) (w vec) (st vec) (i i64) v (wh str)) -> vec
+  (let* ((sp (xas-lin (xad-get st 4) (xad-k 0) 1 -8)) (s1 (xad-set st 4 sp)))
+    (xas-mem e w s1 i sp nil 1 0 8 1 (list v) nil 0 0 nil 0 wh)))
+(def- xas-pop ((e vec) (w vec) (st vec) (i i64) r (wh str)) -> vec
+  (let* ((sp (xad-get st 4)) (o (xas-mem e w st i sp nil 1 0 8 0 nil (list r) (xad-min) (xad-max) nil 0 wh)))
+    (if (null (at o 0)) o (xas-ok (if (equal r 4) (at o 0) (xad-set (at o 0) 4 (xas-lin sp (xad-k 0) 1 8))) (at o 2)))))
+;; Lowest or highest set bit of `s` into `d`: a zero source keeps the old `d`. When the next instruction replaces `d` in
+;; exactly that case (`cmove d, k` with another register `k`), only the bit index is left. Of the flags only `e` is defined.
+(def- xas-bsf ((st vec) (e vec) (i i64) d s) -> vec
+  (let* ((n (vec-len (at (at e 1) 0))) (nx (if (fx< (fx+ i 1) n) (at (at (at e 1) 0) (fx+ i 1)) nil)) (tn (xas-loose (xad-get st s)))
+         (repl (and (pairp nx) (equal (car nx) 76) (eq (xad-canon (nth 1 nx)) 'e) (equal (nth 2 nx) d) (not (equal (nth 3 nx) d))))
+         (sc (xas-cmp (xad-ready st (xad-id i 48)) e i s 0 t nil)) (c1 (at sc 2)) (c0 (if (and (vecp c1) (eq (at c1 0) 'cmp)) (vec 'shr0 (at c1 1) 0) nil)) (s0 (xad-cc sc nil)) (ks (xad-new s0 (xad-id i 48))) (s1 (xad-bound (car ks) (cdr ks) 0 63))
+         (cnt (xad-num (xad-fs (cdr ks)) tn (if (fx= tn 0) "" (xas-loose-why (xad-get st s))))))
+    (if repl (xad-cc (xad-set s1 d cnt) c0) (xad-cc (xad-select (xad-cc s1 nil) i d c0 'e (xad-get s1 d) cnt) c0))))
+(def- xas-z32 ((r vec) (e vec) (i i64) d) -> vec (if (null (at r 0)) r (xas-ok (xad-cc (xas-ext (at r 0) e i d d 32 nil) nil) (at r 2))))
+
+;; `shl`, `shr`, or `sar` (34 to 36) of register `d` by a constant `k` in 1..63.
+(def- xas-x64-shift ((e vec) (w vec) (st vec) (i i64) (op i64) d (k i64) (wh str)) -> vec
+  (let ((v (xad-get st d)))
+    (cond
+      ((not (fx= op 34)) (let ((s (xas-shift st e i d d k (fx= op 36)))) (xas-ok (xad-cc s (xas-res-cc (xad-get s d))) w)))
+      ((or (xad-ptr-p v) (fx> k 40)) (xas-generic e w st i (fxshl 1 d) (fxshl 1 d) nil nil nil wh))
+      (t (let ((r (xas-res e (xad-set st d (xad-num (xad-wrap (xad-f+ (xad-fk 0) (xad-form v) (xav-sd-pow2-pub k))) (xad-taint v) (xad-why v))) i d))) (xas-ok (xad-cc (car r) (cdr r)) w))))))
+(def- xas-x64-alu ((e vec) (w vec) (st0 vec) (ins list) (i i64) op i1 i2 i3 i4 i5 (wh str)) -> vec
+  ;; Flags are built from operand forms read before the result gets its own symbol, so make room for that symbol first.
+  (let* ((st (case op ((11 12 23 24 34) (xas-prep st0 i i1 nil)) (else st0))) (g (lambda (r) -> any (xad-get st r))) (ok (lambda ((s vec) cc) -> vec (xas-ok (xad-cc s cc) w))))
+    (case op
+      (1 (xas-ok (xad-set st i1 (funcall g i2)) w))
+      (4 (xas-ok (xad-set st i1 (if (numberp i2) (xad-k i2) (xad-clean nil))) w))
+      (15 (xas-ok (xad-set st i1 (xas-label (at e 0) i2)) w))
+      (10 (xas-ok (xas-cmp st e i i1 i2 t nil) w))
+      (22 (xas-ok (xas-cmp st e i i1 i2 nil nil) w))
+      (28 (xas-ok (if (equal i1 i2) (xas-cmp st e i i1 0 t nil) (xad-cc st nil)) w))
+      (11 (let ((r (xas-res e (xad-set st i1 (xas-lin (funcall g i1) (xad-k 0) 1 i2)) i i1))) (funcall ok (car r) (cdr r))))
+      (12 (let* ((a (funcall g i1)) (r (xas-res e (xad-set st i1 (xas-lin a (xad-k 0) 1 (- 0 i2))) i i1)) (c (xas-sub-cc st a (xad-k i2)))) (funcall ok (car r) (xas-both-cc c (cdr r)))))
+      (23 (let ((r (xas-res e (xad-set st i1 (xas-lin (funcall g i1) (funcall g i2) 1 0)) i i1))) (funcall ok (car r) (cdr r))))
+      (24 (if (equal i1 i2) (funcall ok (xad-set st i1 (xad-k 0)) nil)
+            (let* ((r (xas-res e (xas-sub st i i1 (funcall g i1) (funcall g i2)) i i1)) (c (xas-sub-cc st (funcall g i1) (funcall g i2)))) (funcall ok (car r) (xas-both-cc c (cdr r))))))
+      (14 (xas-ok (xad-set st i1 (xas-lin (funcall g i2) (xad-k 0) 1 i3)) w))
+      (148 (xas-ok (xad-set st i1 (xas-lin (funcall g i2) (funcall g i3) (xav-sd-pow2-pub i4) i5)) w))
+      (31 (let ((s (xas-and-k st e i i1 i1 i2))) (funcall ok s (xas-log-cc s (xad-get s i1)))))
+      (26 (let ((s (xas-and-r st e i i1 i1 i2))) (funcall ok s (xas-log-cc s (xad-get s i1)))))
+      ((25 27 32 33) (let ((s (xas-orx st e i i1 i1 (if (fx>= op 32) (xad-k i2) (funcall g i2)) (or (fx= op 25) (fx= op 32))))) (funcall ok s (vec 'cmp (xad-form (xad-get s i1)) (xad-fk 0) nil))))
+      ;; One-operand multiply: `rdx` gets the high half and `rax` the low half of `rax * r`.
+      ((63 64) (let* ((s0 (xas-ready2 st i 2 41)) (s1 (xas-mulh s0 e i 41 0 i1 (fx= op 63))) (h (xad-get s1 41)) (s2 (xas-def s1 e i 0 0)) (s3 (xas-taint-of (at s2 0) 0 (xad-get (at s2 3) i1))) (s4 (xad-set s3 2 h)))
+                 (funcall ok (xad-mk s4 0 (del (at s4 0) 41)) nil)))
+      ;; A shift by zero changes neither the register nor the flags.
+      ((34 35 36) (cond ((equal i2 0) (xas-ok st w)) ((and (fixnump i2) (fx> i2 0) (fx< i2 64)) (xas-x64-shift e w st i op i1 i2 wh)) (t (xas-generic e w st i (fxshl 1 i1) (fxshl 1 i1) nil nil nil wh))))
+      (37 (funcall ok (xas-mul st e i i1 i1 i2) nil))
+      (77 (let ((v (funcall g i2))) (if (xad-ptr-p v) (xas-generic e w st i (fxshl 1 i2) (fxshl 1 i1) nil nil nil wh)
+                                      (funcall ok (xad-set st i1 (xad-num (xad-wrap (xad-f+ (xad-fk 0) (xad-form v) i3)) (xad-taint v) (xad-why v))) nil))))
+      (61 (let ((v (funcall g i1))) (funcall ok (xad-set st i1 (xas-lin (xad-k 0) v -1 0)) nil)))
+      (62 (xas-ok (xad-set st i1 (xas-lin (xad-k 0) (funcall g i1) -1 -1)) w))
+      (56 (xas-ok (xas-ext st e i i1 i2 32 nil) w))
+      (141 (xas-ok (xas-ext st e i i1 i1 8 nil) w))
+      (145 (xas-ok (xas-ext st e i i2 i3 i1 t) w))
+      (76 (xas-ok (xad-select st i i2 (at st 2) (xad-canon i1) (funcall g i3) (funcall g i2)) w))
+      ((78 139) (xas-ok (xas-bsf st e i i1 i2) w))
+      ((69 189) (let ((r (xas-def st e i i1 i2))) (funcall ok (xad-bound (at r 0) (at r 1) 0 64) nil)))
+      (52 (xas-ok (if (and (not (xad-ptr-p (funcall g 0))) (xad-exact-p st (xad-form (funcall g 0))) (>= (xad-lb st (xad-form (funcall g 0)) 0 2) 0)) (xad-set st 2 (xas-taint2 (xad-fk 0) (funcall g 0) (funcall g 0)))
+                    (let ((r (xas-def st e i 2 0))) (xad-bound (at r 0) (at r 1) -1 0))) w))
+      ((65 66) (if (and (equal (xad-fconst (xad-form (funcall g 2))) 0) (not (xad-ptr-p (funcall g 2)))) (funcall ok (xas-taint-of (xas-taint-of (xas-div st e i 0 2 0 i1) 0 (funcall g 2)) 2 (funcall g 2)) nil)
+                 (xas-generic e w st i (fxor 5 (fxand (fxshl 1 i1) (fx- -1 5))) 5 nil nil nil wh)))
+      (else (xas-x64-32 e w st ins i op i1 i2 i3 i4 i5 wh)))))
+;; 32-bit forms: the 64-bit operation on the zero-extended operands, then the low 32 bits.
+(def- xas-x64-32 ((e vec) (w vec) (st vec) (ins list) (i i64) op i1 i2 i3 i4 i5 (wh str)) -> vec
+  (let ((r (case op
+             ((266) (xas-x64-alu e w (xas-ext st e i i1 i1 32 nil) (list 11 i1 i2) i 11 i1 i2 nil nil nil wh))
+             ((280) (if (equal i1 i2) (xas-ok (xad-set st i1 (xad-k 0)) w) (xas-ok (xad-set st i1 (xas-lin (xad-get st i1) (xad-get st i2) -1 0)) w)))
+             ((279) (xas-ok (xad-set st i1 (xas-lin (xad-get st i1) (xad-get st i2) 1 0)) w))
+             ((282) (xas-ok (xas-and-r st e i i1 i1 i2) w))
+             ((285 286) (cond ((not (and (fixnump i2) (fx>= i2 0) (fx< i2 32))) (xas-generic e w st i (fxshl 1 i1) (fxshl 1 i1) nil nil nil wh))
+                              ((fx= op 285) (xas-x64-alu e w st ins i 34 i1 i2 nil nil nil wh))
+                              (t (xas-ok (xas-shift (xas-ext st e i i1 i1 32 nil) e i i1 i1 i2 nil) w))))
+             ((287) (xas-ok (xad-set st i1 (xas-lin (xad-get st i2) (xad-get st i3) (xav-sd-pow2-pub i4) i5)) w))
+             (else nil))))
+    (if (null r) (xas-bad w (cat wh ": unmodeled arithmetic")) (xas-z32 r e i i1))))
+
+;; `setcc r8` directly followed by `movzx r, r8`: the register is exactly 0 or 1.
+(def- xas-bool ((st vec) (i i64) r c) -> vec
+  (let* ((cc (at st 2)) (n (xad-new st (xad-id i r))) (s1 (xad-bound (xad-set (car n) r (xad-clean (xad-fs (cdr n)))) (cdr n) 0 1)))
+    (if (or (null c) (null (at (car n) 2)) (not (equal cc (at (car n) 2)))) s1 (xad-link s1 (cdr n) (vec 'bool cc c)))))
+(def- xas-x64-known-p (op) -> bool (case op ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 75 105 186 191 237 267 421 422 423 424 439 150) t) (else nil)))
+
+;; One x86-64 instruction that is not a control transfer.
+(def xas-x64 ((e vec) (w vec) (st vec) (ins list) (i i64) (wh str)) -> vec
+  (let* ((op (car ins)) (n (xav-list-len ins)) (iv (at (at e 1) 0)) (i1 (if (fx>= n 2) (nth 1 ins) nil)) (i2 (if (fx>= n 3) (nth 2 ins) nil)) (i3 (if (fx>= n 4) (nth 3 ins) nil)))
+    (case op
+      ((1 4 10 11 12 14 15 22 23 24 25 26 28 31 32 33 34 35 36 37 52 56 61 62 63 64 65 66 69 76 77 78 139 141 145 148 189 266 279 280 282 285 286 287)
+       (xas-x64-alu e w st ins i op i1 i2 i3 (if (fx>= n 5) (nth 4 ins) 0) (if (fx>= n 6) (nth 5 ins) 0) wh))
+      ((27 163) (cond ((equal i1 i2) (xas-ok (xad-cc (xad-set st i1 (xad-k 0)) nil) w)) ((fx= op 27) (xas-x64-alu e w st ins i op i1 i2 i3 0 0 wh)) (t (xas-x64-gen e w st ins i wh))))
+      (18 (xas-push e w st i (xad-get st i1) wh))
+      (20 (xas-push e w st i (if (numberp i1) (xad-k i1) (xad-clean nil)) wh))
+      (425 (xas-push e w st i (xad-clean nil) wh))
+      (19 (xas-pop e w st i i1 wh))
+      (140 (let ((nx (if (fx< (fx+ i 1) (vec-len iv)) (at iv (fx+ i 1)) nil)))
+             (if (and (pairp nx) (equal (car nx) 141) (equal (nth 1 nx) i2)) (xas-ok (xas-bool st i i2 (xad-canon i1)) w) (xas-x64-gen e w st ins i wh))))
+      (53 (xas-syscall e w st i nil wh))
+      ((54 55 243 244) (xas-x64-str w st op i wh))
+      (else (xas-x64-gen e w st ins i wh)))))
+(def- xas-x64-gen ((e vec) (w vec) (st vec) (ins list) (i i64) (wh str)) -> vec
+  (let* ((op (car ins)) (sib (xav-sd-x64-sib-pub ins)))
+    (bind (rm wm xr xw) (xav-amir-rw-masks ins)
+      (bind (mk b d mw) (xav-amir-mem-info ins)
+        (cond
+          ((or (not (null sib)) (fx> mk 0) (fx= op 436) (fx= op 438) (fx= op 430) (fx= op 431)) (xas-x64-mem e w st ins i sib mk b d mw rm wm xr xw wh))
+          ((xav-sd-sys-read-p op) (xas-sys-read w st i wm))
+          ((xav-sd-sys-write-p op) (xas-sys-write e w st op rm wh))
+          ((and (fx= rm 0) (fx= wm 0) (fx= xr 0) (fx= xw 0) (not (xas-x64-known-p op))) (xas-havoc e w st (cat "x64-op" (str op))))
+          ;; `in` returns whatever number went out through the port. The 8- and 16-bit forms keep the rest of `rax`.
+          ((case op ((227 228 229) t) (else nil))
+           (let* ((v (xad-get st 0)) (tn (if (fx= op 229) 0 (xas-loose v)))) (xas-ok (xad-cc (xad-fresh st i 0 (xad-min) (xad-max) tn (cond ((fx> tn 0) (xas-loose-why v)) ((xad-flag-p st 8192) "frame-ret") (t (xad-why0 v)))) nil) w)))
+          (t (xas-generic e w st i rm wm (not (fx= xr 0)) (not (fx= xw 0)) (or (xav-fpx-keep-flags-p op) (fx= op 75) (fx= op 186)) wh)))))))
+
+;;; ---- AArch64 ----
+
+(def- xas-a64-pair ((e vec) (w vec) (st vec) op a b base d (i i64) (wh str)) -> vec
+  (let* ((s (str op)) (wr (xav-str-starts-with-p s "stp")) (pre (or (eq op 'stp-pre) (eq op 'ldp-pre))) (post (or (eq op 'stp-post) (eq op 'ldp-post)))
+         (bv (xad-get st base)) (nb (xas-lin bv (xad-k 0) 1 d)) (s0 (if pre (xad-set st base nb) st)) (av (if pre nb bv)) (off (if (or pre post) 0 d))
+         (half (lambda ((w1 vec) (s1 vec) r o) -> vec (xas-mem e w1 s1 i av nil 1 o 8 (if wr 1 0) (if wr (list (xas-z st e r)) nil) (if wr nil (list r)) (xad-min) (xad-max) nil 0 wh)))
+         (r1 (funcall half w s0 a off)) (r2 (if (null (at r1 0)) r1 (funcall half (at r1 2) (at r1 0) b (+ off 8)))))
+    (if (or (null (at r2 0)) (not post)) r2 (xas-ok (xad-set (at r2 0) base nb) (at r2 2)))))
+
+(def- xas-a64-mem ((e vec) (w vec) (st vec) (ins list) mo (i i64) (wh str)) -> vec
+  (let* ((op (car ins)) (s (str op)) (m (nth 0 mo)) (vals (nth 1 mo)) (dsts (nth 2 mo)) (ld (nth 3 mo)) (k0 (at m 0)) (ir (at m 2))
+         (k (cond ((not (fx= k0 2)) k0) ((null vals) 0) ((null dsts) 1) (t 2))) (sx (xav-str-starts-with-p s "st")) (stx (and (fx= k 2) sx))
+         (r (xas-mem e w st i (xad-get st (at m 1)) (if (fx< ir 0) nil (xas-z st e ir)) (at m 3) (at m 4) (at m 5) k
+              (xas-vals st e vals nil) (if stx nil dsts) (if (vecp ld) (at ld 1) (xad-min)) (if (vecp ld) (at ld 2) (xad-max)) (and (fx= k 0) (null dsts))
+              ;; A compare that succeeds leaves the compare register as it was, also when it holds an address.
+              (if (xav-a64-lse-cas-p op) (xas-loose (xas-z st e (nth 1 ins))) 0) wh)))
+    ;; A store-exclusive writes a 0 or 1 status, not loaded data.
+    (if (or (null (at r 0)) (not stx)) r (xas-ok (xas-load-regs (at r 0) e i dsts 0 1 0 "") (at r 2)))))
+(def- xas-vals ((st vec) (e vec) rs acc) -> list (if (null rs) (reverse acc) (xas-vals st e (cdr rs) (cons (xas-z st e (car rs)) acc))))
+
+;; `ubfm`/`sbfm d, n, #r, #s`: shifts, extracts, and extensions.
+(def- xas-a64-bfm ((st vec) (e vec) (i i64) d n (r i64) (s i64) (sgn bool)) -> vec
+  (cond
+    ((fx= s 63) (xas-shift st e i d n r sgn))
+    ((fx= r 0) (xas-ext st e i d n (fx+ s 1) sgn))
+    ((fx>= s r) (let ((s1 (xas-ext st e i d n (fx+ s 1) sgn))) (xas-shift s1 e (fx+ i 1048576) d d r sgn)))
+    (t (let* ((keep (and (not sgn) (fx= (fx+ s 1) r) (not (xad-ptr-p (xas-z st e n))))) (s1 (if keep (xad-set st d (xas-z st e n)) (xas-ext st e i d n (fx+ s 1) sgn))) (v (xad-get s1 d)))
+         (if (or (xad-ptr-p v) (fx> (fx- 64 r) 40)) (at (xas-def s1 e i d d) 0) (xad-set s1 d (xad-num (xad-wrap (xad-f+ (xad-fk 0) (xad-form v) (xav-sd-pow2-pub (fx- 64 r)))) (xad-taint v) (xad-why v))))))))
+
+(def- xas-a64-fp-src-p (op) -> bool
+  (let ((s (str op))) (or (xav-str-starts-with-p s "f") (xav-str-starts-with-p s "v-umov") (xav-str-starts-with-p s "v-smov") (xav-str-starts-with-p s "umov") (xav-str-starts-with-p s "smov"))))
+(def- xas-a64-gen ((e vec) (w vec) (st vec) (ins list) (i i64) (wh str)) -> vec
+  (let* ((op (car ins)) (mo (xav-sd-a64-mem-op-pub ins)) (g2f (xav-sd-a64-g2f-src-pub ins)) (wm (xav-a64-gpr-write-mask ins)) (rm (xav-sd-a64-rmask-pub ins)))
+    (cond
+      ((not (null mo)) (xas-a64-mem e w st ins mo i wh))
+      ((xav-sd-a64-names-sp-p ins) (xas-bad w (cat wh ": A1/A3 unsupported use of the stack pointer by " (str op))))
+      ((xav-sd-sys-read-p op) (xas-sys-read w st i wm))
+      ((xav-sd-sys-write-p op) (xas-sys-write e w st op rm wh))
+      ((not (null g2f)) (xas-generic e w st i (if (equal g2f 31) 0 (fxshl 1 g2f)) 0 nil t (not (xav-sd-a64-flags-p-pub op)) wh))
+      ((xav-sd-a64-memish-p-pub op)
+       (if (or (fx> (xas-mask-taint st rm 0 0) 0) (xad-flag-p st 2)) (xas-bad w (cat wh ": A1/A3 unsupported memory form " (str op) " on tracked pointer"))
+         (xas-ok (xad-flag (xas-write-mask st i wm 0 0 "") 64) w)))
+      (t (xas-generic e w st i rm wm (xas-a64-fp-src-p op) nil (not (xav-sd-a64-flags-p-pub op)) wh)))))
+
+(def- xas-u64 (v) -> any (mod v 18446744073709551616))
+(def- xas-a64-sel ((e vec) (st vec) (i i64) op d n m c) -> vec
+  (let* ((a (xas-z st e n)) (b0 (xas-z st e m))
+         (b (case op (csel b0) (csinc (xas-lin b0 (xad-k 0) 1 1)) (csinv (xas-lin (xad-k 0) b0 -1 -1)) (else (xas-lin (xad-k 0) b0 -1 0)))))
+    (if (equal d 31) st (xad-select st i d (at st 2) (xad-canon c) a b))))
+
+;; One AArch64 instruction that is not a control transfer.
+(def xas-a64 ((e vec) (w vec) (st0 vec) (ins list) (i i64) (wh str)) -> vec
+  (let* ((st (case (car ins) ((subs-i subs-i12 adds-i adds-i12 adds-r subs-r) (xas-prep st0 i (nth 1 ins) nil)) (else st0))) (op (car ins)) (n (xav-list-len ins)) (i1 (if (fx>= n 2) (nth 1 ins) nil)) (i2 (if (fx>= n 3) (nth 2 ins) nil)) (i3 (if (fx>= n 4) (nth 3 ins) nil)) (i4 (if (fx>= n 5) (nth 4 ins) nil))
+         (zr (equal i1 31)) (lin (lambda (va vb m k) -> vec (xas-ok (xas-put st e i1 (xas-lin va vb m k)) w))) (g (lambda (r) -> any (xas-z st e r))) (ok (lambda ((s vec)) -> vec (xas-ok s w))))
+    (case op
+      ((lbl nop align align32 dmb dmb-ish dmb-ishld dmb-osh dmb-oshld dsb dsb-ish dsb-ishst dsb-sy isb yield wfi wfe clrex) (xas-ok st w))
+      ((svc hvc smc) (xas-syscall e w st i (not (eq op 'svc)) wh))
+      (mov-rr (xas-ok (xad-set st i1 (xad-get st i2)) w))
+      ((movz movn) (let ((k (* i2 (xav-sd-pow2-pub (fx* i3 16))))) (xas-ok (xas-put st e i1 (xad-k (if (eq op 'movz) k (- -1 k)))) w)))
+      (movk (let* ((v (funcall g i1)) (c (xad-fconst (xad-form v))) (p (xav-sd-pow2-pub (fx* i3 16))))
+              (cond (zr (xas-ok st w))
+                    ((and (numberp c) (not (xad-ptr-p v))) (let ((u (xas-u64 c))) (xas-ok (xad-set st i1 (xad-num (xad-wrap (xad-fk (+ (- u (* (mod (/ u p) 65536) p)) (* i2 p)))) (xad-taint v) (xad-why v))) w)))
+                    (t (xas-generic e w st i (fxshl 1 i1) (fxshl 1 i1) nil nil t wh)))))
+      ;; With destination 31, `adrp` writes the zero register and the `add` after it the stack pointer.
+      (adr-lbl (if zr (xas-bad w (cat wh ": A1/A3 unsupported use of the stack pointer by adr-lbl")) (xas-ok (xad-set st i1 (xas-label (at e 0) i2)) w)))
+      ((add-i add-i12 sub-i sub-i12)
+       (let ((k (if (or (eq op 'add-i12) (eq op 'sub-i12)) (* i3 4096) i3))) (xas-ok (xad-set st i1 (xas-lin (xad-get st i2) (xad-k 0) 1 (if (or (eq op 'add-i) (eq op 'add-i12)) k (- 0 k)))) w)))
+      ((subs-i subs-i12 adds-i adds-i12)
+       (let* ((k0 (if (or (eq op 'subs-i12) (eq op 'adds-i12)) (* i3 4096) i3)) (sb (or (eq op 'subs-i) (eq op 'subs-i12))) (a (xad-get st i2)) (v (xas-lin a (xad-k 0) 1 (if sb (- 0 k0) k0))))
+         (cond ((and zr sb) (xas-ok (xas-cmp st e i i2 k0 t t) w)) (zr (xas-ok (xad-cc st (xas-res-cc v)) w))
+               (t (let* ((r (xas-res e (xad-set st i1 v) i i1)) (c (if sb (xas-sub-cc st a (xad-k k0)) nil))) (xas-ok (xad-cc (car r) (xas-both-cc c (cdr r))) w))))))
+      (add-r (funcall lin (funcall g i2) (funcall g i3) 1 0))
+      ;; Here register 31 is the stack pointer as the destination and the first operand, and zero as the second.
+      ((add-ext sub-ext) (xas-ok (xad-set st i1 (xas-lin (xad-get st i2) (funcall g i3) (if (eq op 'add-ext) 1 -1) 0)) w))
+      (sub-r (xas-ok (if zr st (xas-sub st i i1 (funcall g i2) (funcall g i3))) w))
+      (adds-r (let ((v (xas-lin (funcall g i2) (funcall g i3) 1 0))) (if zr (xas-ok (xad-cc st (xas-res-cc v)) w) (let ((r (xas-res e (xad-set st i1 v) i i1))) (xas-ok (xad-cc (car r) (cdr r)) w)))))
+      (subs-r (if zr (xas-ok (xas-cmp st e i i2 i3 nil nil) w)
+                (let* ((r (xas-res e (xas-sub st i i1 (funcall g i2) (funcall g i3)) i i1)) (c (xas-sub-cc st (funcall g i2) (funcall g i3)))) (xas-ok (xad-cc (car r) (xas-both-cc c (cdr r))) w))))
+      ((add-r-lsr add-r-asr sub-r-lsr sub-r-asr)
+       (if (or zr (fx= i4 0)) (xas-a64-gen e w st ins i wh)
+         (let* ((s1 (xas-shift st e i 32 i3 i4 (or (eq op 'add-r-asr) (eq op 'sub-r-asr)))) (s2 (xad-set s1 i1 (xas-lin (if (equal i2 31) (xad-k 0) (xad-get s1 i2)) (xad-get s1 32) (if (or (eq op 'add-r-lsr) (eq op 'add-r-asr)) 1 -1) 0))))
+           (funcall ok (xad-mk s2 0 (del (at s2 0) 32))))))
+      ((add-r-lsl add-lsl) (if (fx> i4 40) (xas-a64-gen e w st ins i wh) (funcall lin (funcall g i2) (funcall g i3) (xav-sd-pow2-pub i4) 0)))
+      (sub-r-lsl (if (fx> i4 40) (xas-a64-gen e w st ins i wh) (funcall lin (funcall g i2) (funcall g i3) (- 0 (xav-sd-pow2-pub i4)) 0)))
+      (neg-r (funcall lin (xad-k 0) (funcall g i2) -1 0))
+      (mvn-r (funcall lin (xad-k 0) (funcall g i2) -1 -1))
+      (orr-r (cond (zr (xas-ok st w)) ((equal i2 31) (funcall ok (xad-set st i1 (funcall g i3)))) ((equal i3 31) (funcall ok (xad-set st i1 (xas-orr0 (funcall g i2))))) (t (funcall ok (xas-orx st e i i1 i2 (funcall g i3) t)))))
+      (eor-r (funcall ok (cond (zr st) ((equal i2 i3) (xad-set st i1 (xad-k 0))) (t (xas-orx st e i i1 i2 (funcall g i3) nil)))))
+      ((orr-bm eor-bm) (funcall ok (let ((k (xad-k (xas-bitmask i3 i4)))) (cond ((equal i2 31) (xad-set st i1 k)) (t (xas-orx st e i i1 i2 k (eq op 'orr-bm)))))))
+      ((smulh umulh) (funcall ok (if zr st (xas-mulh st e i i1 i2 i3 (eq op 'umulh)))))
+      (and-r (funcall ok (if zr st (xas-and-r st e i i1 i2 i3))))
+      ;; The immediate forms write the stack pointer when their destination is register 31.
+      (and-bm (funcall ok (xas-and-k st e i i1 i2 (xas-bitmask i3 i4))))
+      (mul (funcall ok (if zr st (xas-mul st e i i1 i2 i3))))
+      ((madd msub)
+       (if zr (xas-ok st w)
+         (let* ((s1 (xas-mul (xad-set st 32 (xad-k 0)) e i 32 i2 i3)) (v (xad-get s1 32)) (a (if (equal i4 31) (xad-k 0) (xad-get s1 i4))) (s2 (xad-set s1 i1 (xas-lin a v (if (eq op 'madd) 1 -1) 0))))
+           (funcall ok (xad-mk s2 0 (del (at s2 0) 32))))))
+      ((udiv sdiv) (funcall ok (if zr st (xas-div st e i i1 nil i2 i3))))
+      ((csel csinc csinv csneg) (funcall ok (xas-a64-sel e st i op i1 i2 i3 i4)))
+      (cset (funcall ok (if zr st (xas-bool st i i1 (xad-canon i2)))))
+      (lsl-i (funcall ok (if zr st (xas-a64-bfm st e i i1 i2 (fxand (fx- 64 i3) 63) (fx- 63 i3) nil))))
+      ((ubfm sbfm) (funcall ok (if zr st (xas-a64-bfm st e i i1 i2 i3 i4 (eq op 'sbfm)))))
+      (clz (if zr (xas-ok st w) (let ((r (xas-def st e i i1 i2))) (funcall ok (xad-bound (at r 0) (at r 1) 0 64)))))
+      ((cmp-i cmp-i12) (funcall ok (xas-cmp st e i i1 (if (eq op 'cmp-i12) (* i2 4096) i2) t t)))
+      ;; `cmn n, k` sets the flags of `cmp n, -k` for a nonzero `k`; at zero the carry differs.
+      ((cmn-i cmn-i12) (funcall ok (let ((k (if (eq op 'cmn-i12) (* i2 4096) i2))) (if (= k 0) (xad-cc st nil) (xas-cmp st e i i1 (- 0 k) t t)))))
+      (cmp-r (funcall ok (xas-cmp st e i i1 i2 nil nil)))
+      (cmp-sp (funcall ok (xas-cmp st e i i1 i2 nil t)))
+      (cmp-r-lsr (funcall ok (xad-cc st (let ((v (funcall g i2))) (if (and zr (not (xad-ptr-p v)) (pairp (xad-form v)) (fx< i3 64)) (vec 'shr0 (xad-form v) i3) nil)))))
+      ;; Testing the bits from `k` up is an unsigned comparison with `2^k`. `tst-bm0` repeats a 32-bit pattern and is not modeled.
+      (tst-bm
+       (let* ((m (if (and (fixnump i2) (fixnump i3)) (xas-bitmask i2 i3) 0)) (k (if (and (< m 0) (xav-arr-low-mask-p (- -1 m))) (xas-ctz m 0) 0)) (v (funcall g i1)))
+         (funcall ok (xad-cc st (if (and (fx> k 0) (not (xad-ptr-p v)) (pairp (xad-form v))) (vec 'shr0 (xad-form v) k) nil)))))
+      ;; `tst` clears the carry, which `cmp r, 0` sets, so only its sign and zero flags are used.
+      (tst-r (funcall ok (xad-cc st (if (equal i1 i2) (xas-res-cc (funcall g i1)) nil))))
+      ((ccmp-i ccmp-r)
+       (let* ((s0 (xas-prep st i i1 (if (eq op 'ccmp-i) nil i2))) (c0 (at s0 2)) (s1 (xas-cmp s0 e i i1 i2 (eq op 'ccmp-i) nil)) (c1 (at s1 2)) (k (xad-canon i4)))
+         (funcall ok (xad-cc s1 (if (null k) nil (vec 'ccmp (if (null c0) (vec 'none nil nil) c0) k i3 (if (null c1) (vec 'none nil nil) c1)))))))
+      ((stp-off ldp-off stp-pre ldp-pre stp-post ldp-post) (xas-a64-pair e w st op i1 i2 i3 (fx* 8 i4) i wh))
+      (else (xas-a64-gen e w st ins i wh)))))
+;; `orr d, n, xzr` is accepted as a copy of a number; a pointer combined by a bit operation is no longer a pointer.
+(def- xas-orr0 (v) -> any (if (and (xad-ptr-p v) (not (xad-frame-p v))) (xad-hard "a64-orr-r") v))
+
+;;; ---- Control Flow ----
+
+;; Decode a control transfer as `#(kind target cond)`: kind 0 none, 1 return, 2 jump, 3 call, 4 trap or no return.
+(def xas-ctl ((ins list) (x64 bool)) -> vec
+  (let* ((op (car ins)) (n (xav-list-len ins)) (i1 (if (fx>= n 2) (nth 1 ins) nil)) (i2 (if (fx>= n 3) (nth 2 ins) nil)))
+    (if x64
+      (case op
+        (21 (vec 1 nil nil)) ((7 8 60) (vec 2 i1 nil)) ((5 6) (vec 2 i2 t)) ((9 59) (vec 3 i1 nil)) ((426 427) (vec 4 nil nil))
+        (48 (if (equal i1 (cat (bytes-byte 15) (bytes-byte 11))) (vec 4 nil nil) (vec 0 nil nil)))
+        (else (vec 0 nil nil)))
+      (case op
+        (ret (vec 1 nil nil)) ((brk eret) (vec 4 nil nil)) ((b b-far br) (vec 2 i1 nil)) ((bl blr) (vec 3 i1 nil))
+        ((bcond bcond-far cbz cbz-far cbnz cbnz-far) (vec 2 i2 t)) ((tbz tbz-far tbnz tbnz-far) (vec 2 (if (fx>= n 4) (nth 3 ins) nil) t))
+        (else (vec 0 nil nil))))))
+(def xas-trap-p (tg) -> bool (or (equal tg "rt_prim_oob") (equal tg "rt_div_zero")))
+
+;; Make room for the symbols of a comparison of registers `a` and `b`, so conditions read before it stay valid.
+(def- xas-prep ((st vec) (i i64) a b) -> vec
+  (let ((s1 (xad-ready st (xad-id i (fx+ 64 a))))) (if (null b) s1 (xad-ready s1 (xad-id i (fx+ 64 b))))))
+;; State on the taken (`tk`) or fall-through edge of a conditional branch.
+(def- xas-edge ((e vec) (st0 vec) (ins list) (i i64) (tk bool)) -> vec
+  (let* ((op (car ins)) (i1 (nth 1 ins)) (st (if (fixnump i1) (xas-prep st0 i i1 nil) st0)))
+    (cond
+      ((or (xas-x64-p e) (eq op 'bcond) (eq op 'bcond-far)) (let ((c (xad-canon i1))) (xad-cond st (at st 2) (if tk c (xad-inv c)) 8)))
+      ((or (eq op 'cbz) (eq op 'cbz-far) (eq op 'cbnz) (eq op 'cbnz-far))
+       (let ((s1 (xas-cmp st e i i1 0 t nil))) (xad-cc (xad-cond s1 (at s1 2) (if (eq tk (or (eq op 'cbz) (eq op 'cbz-far))) 'e 'ne) 8) (at st 2))))
+      (t (let* ((z (eq tk (or (eq op 'tbz) (eq op 'tbz-far)))) (b (nth 2 ins)) (v (xas-z st e i1)))
+           (cond
+             ((xad-ptr-p v) st)
+             ((equal b 63) (let ((s1 (xas-cmp st e i i1 0 t nil))) (xad-cc (xad-cond s1 (at s1 2) (if z 'ge 'l) 8) (at st 2))))
+             ((and (equal b 0) (>= (xad-lb st (xad-form v) 0 2) 0) (<= (xad-ub st (xad-form v) 1 2) 1)) (xad-range st (xad-form v) (if z 0 1) (if z 0 1)))
+             (t st)))))))
+
+;; Queue label index `j`, keeping the queue ascending and free of duplicates.
+(def- xas-enqueue (q (j i64) acc) -> any
+  (cond ((or (null q) (fx< j (car q))) (xad-rev-onto acc (cons j q))) ((fx= j (car q)) (xad-rev-onto acc q)) (t (xas-enqueue (cdr q) j (cons (car q) acc)))))
+;; Join `st` into the state at label `j`. Each pass names its join symbols apart from every other pass.
+(def- xas-flow ((e vec) (w0 vec) (j i64) (st vec)) -> vec
+  (let* ((w (xas-note w0 (at st 7))) (fe (at e 1)) (o (get-or (at w 0) j nil)) (c (get-or (at w 2) j 0)) (p (at e 4)))
+    (cond
+      ((xad-dead-p st) w0)
+      ((not (fx= (fxand p 7) 0)) (xas-w w 0 (put (at w 0) j (if (null o) st (xad-join o st (fx+ j (fx* p 8388608)) 0 nil t)))))
+      ((null o) (xas-w (xas-w w 0 (put (at w 0) j st)) 1 (xas-enqueue (at w 1) j nil)))
+      (t (let ((n (xad-join o st (fx+ j (fx* p 8388608)) (cond ((or (fx>= c 24) (and (fx>= c 12) (has (at fe 8) j))) 2) ((and (fx>= c 4) (has (at fe 8) j)) 1) (t 0)) (at fe 7) (fx< c 7))))
+          (if (eq n o) w (xas-w (xas-w w 0 (put (at w 0) j n)) 1 (xas-enqueue (at w 1) j nil))))))))
+;; Record a return in state `st`.
+(def xas-exit ((e vec) (w vec) (st0 vec)) -> vec
+  (let ((st (xad-cc st0 nil)) (o (at w 5)))
+    (cond ((xad-dead-p st) w) ((null o) (xas-w (xas-note w (at st 7)) 5 st)) (t (xas-w (xas-note w (at st 7)) 5 (xad-join o st (fx+ 4194303 (fx* (at e 4) 8388608)) 0 nil t))))))
+(def- xas-err ((w vec) (msg str)) -> vec (xas-w w 6 msg))
+
+;; Execute from instruction `i` to the next label or control transfer.
+(def- xas-walk ((e vec) (w vec) (i i64) (st vec) (first bool)) -> vec
+  (let* ((fe (at e 1)) (iv (at fe 0)) (n (at fe 2)))
+    (cond
+      ((or (fx>= i n) (xad-dead-p st)) w)
+      ((and (not first) (xas-label-p (at iv i))) (xas-flow e w i st))
+      ((fx<= (at w 4) 0) (xas-err w (cat (at fe 9) ": S3-8a CFG verifier worklist budget exceeded")))
+      (t (let* ((ins (at iv i)) (x64 (xas-x64-p e)) (wh (cat (at fe 9) "@" (str i))) (c (xas-ctl ins x64)) (w1 (xas-note (xas-w w 4 (fx- (at w 4) 1)) (if (fx= (at c 0) 0) 0 (at st 7)))))
+           (case (at c 0)
+             (0 (let ((r (if x64 (xas-x64 e w1 st ins i wh) (xas-a64 e w1 st ins i wh))))
+                  (if (null (at r 0)) (xas-err (at r 2) (at r 1)) (xas-walk e (at r 2) (fx+ i 1) (at r 0) nil))))
+             (1 (xas-exit e w1 st))
+             (4 w1)
+             (3 (let ((r (xas-call e w1 st ins (at c 1) nil i wh)))
+                  (cond ((not (equal (at r 1) "")) (xas-err (at r 2) (at r 1))) ((null (at r 0)) (at r 2)) (t (xas-walk e (at r 2) (fx+ i 1) (at r 0) nil)))))
+             ;; The code behind a jump table would never get a state, so its accesses would go unchecked.
+             (else (if (or (equal (car ins) 60) (eq (car ins) 'br)) (xas-err w1 (cat wh ": A1/A3 indirect jump, whose targets are not analyzed"))
+              (let* ((s1 (if (at c 2) (xas-edge e st ins i t) st)) (tg (at c 1))
+                     (j (if (null tg) -1 (get-or (at fe 1) (xav-lbl-key tg) -1)))
+                     (w2 (cond
+                           ((xad-dead-p s1) w1) ((fx>= j 0) (xas-flow e w1 j s1)) ((xas-trap-p tg) w1)
+                           (t (let ((r (xas-call e w1 s1 ins tg t i wh)))
+                                (cond ((not (equal (at r 1) "")) (xas-err (at r 2) (at r 1))) ((null (at r 0)) (at r 2)) (t (xas-exit e (at r 2) (at r 0)))))))))
+                (if (or (not (at c 2)) (not (equal (at w2 6) ""))) w2 (xas-walk e w2 (fx+ i 1) (xas-edge e st ins i nil) nil)))))))))))
+(def- xas-label-p ((ins list)) -> bool (or (equal (car ins) 0) (eq (car ins) 'lbl)))
+
+;; One narrowing pass from the states `xs`: a loop head starts from its old state, any other label from its new one.
+(def xas-pass ((e vec) (w vec) (xs map) ks) -> vec
+  (if (or (null ks) (not (equal (at w 6) ""))) w
+    (let* ((i (car ks)) (st (if (or (fx= i 0) (has (at (at e 1) 8) i)) (get xs i) (get-or (at w 0) i nil))))
+      (xas-pass e (if (null st) w (xas-walk e w i st t)) xs (cdr ks)))))
+;; Run the worklist to a fixpoint or the first error, counting how often each label is processed.
+(def xas-run ((e vec) (w vec)) -> vec
+  (if (or (null (at w 1)) (not (equal (at w 6) ""))) w
+    (let* ((i (car (at w 1))) (w1 (xas-w (xas-w w 1 (cdr (at w 1))) 2 (put (at w 2) i (fx+ (get-or (at w 2) i 0) 1))))) (xas-run e (xas-walk e w1 i (get (at w 0) i) t)))))

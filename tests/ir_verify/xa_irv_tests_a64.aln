@@ -394,6 +394,7 @@
       ("m3-mrs-cntvct" "xfn_a64m3h" ((mrs-cntvct 0)) "forbidden privileged/system instruction: mrs-cntvct")
       ("m3-sys" "xfn_a64m3i" ((sys 0 0 0 0)) "forbidden privileged/system instruction: sys")
       ("m4-and-bm-sp" "xfn_a64m4" ((and-bm 31 0 0 3)) "invalid logical bitmask operand (rd=31 writes sp)") ;; M4: logical bitmask immediate with rd=31 writes SP on ARM64 hardware
+      ("m4-adr-lbl-sp" "xfn_a64m4b" ((adr-lbl 31 "xfn_a64m4b")) "invalid adr-lbl operand (rd=31 writes sp)") ;; `adrp xzr` and then `add sp, sp, #lo12`
       ("tc-wide-stp-spill" "xfn_a64tw" ((stp-q-off 0 1 28 16)) "forbidden write to private TC slot [x28 + 256]") ;; Wide 32-byte stp-q-off starting at [x28+256] spills into private TC [264..288)
       ("clo-self-clobber-and" "xfn_a64csc" (fr (and-bm 0 0 0 2) (cmp-i 0 4) (bcond "ne" ".Lbad") (ldur-x 16 0 4) (blr 16) (lbl ".Lbad")) ;; Self-clobbering tag-4 and-bm dst==src must NOT validate closure pointer
         "unvalidated indirect call blr x16")) nil))

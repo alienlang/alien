@@ -1426,6 +1426,16 @@
       (s8d-compile-argv alien (list "--target" "aarch64-none" "--allow-fp-simd" "--verify-ir" "--allow-extern-leaf" (cat nm ":2") "--out-obj" o) p))
     (s8d-leaf-sig o nm)))
 
+;; A module with static storage or a pointer table takes another object writer, which must export the same signature `want`.
+(def- s8d-export-sigs ((alien str) (td str) (rs str) (want str) (cs (list (list str)))) -> bool (!io !fs !exec)
+  (if (null cs) t
+    (let ((p (cat td "/xm_w.aln")) (o (cat td "/xm_w.o")) (tgt (nth 0 (car cs))))
+      (bytes-write-file (cat (nth 1 (car cs)) "\n" rs) p 420)
+      (s8d-ok (cat "exporter of a64_restore with `" (nth 1 (car cs)) "` compiles for " tgt)
+        (s8d-compile-argv alien (list "--target" tgt "--allow-priv-isa" "--allow-static-mut" "--verify-ir" "--emit-leaf-sigs" "--out-obj" o) p))
+      (s8d-check (equal (s8d-leaf-sig o "a64_restore") want) "its signature still names the transfer convention")
+      (s8d-export-sigs alien td rs want (cdr cs)))))
+
 ;; Another AArch64 module cannot import a transfer leaf as an ordinary function: `d8..d15` would be lost silently.
 (def- s8d-test-a64-import ((alien str) (td str)) -> bool (!io !fs !exec)
   (let* ((a (cat td "/xm_a.aln")) (ao (cat td "/xm_a.o")) (hdr (cat td "/xm_a.h")) (sv (cat td "/xm_s.aln"))
@@ -1435,6 +1445,8 @@
       (s8d-compile-argv alien (list "--target" "aarch64-none" "--allow-priv-isa" "--allow-fp-simd" "--verify-ir" "--emit-leaf-sigs" "--emit-header" hdr "--out-obj" ao) a))
     (s8d-check (not (equal (s8d-import-sig alien td "a64_restore") (s8d-leaf-sig ao "a64_restore"))) "ordinary import of a transfer leaf has an unresolvable signature symbol")
     (s8d-check (equal (s8d-import-sig alien td "a64_wrap") (s8d-leaf-sig ao "a64_wrap")) "ordinary import of its wrapper resolves")
+    (s8d-export-sigs alien td rs (s8d-leaf-sig ao "a64_restore")
+      '(("aarch64-none" "(static-buf st 64 :mut)") ("aarch64-apple-none" "(static-buf st 64 :mut)") ("aarch64-none" "(const-ptr-table tb ((leaf-addr a64_restore)))")))
     (let ((ld (sh/which "ld.lld")) (args (lambda ((nm str)) -> (list str) (list "-shared" "-z" "defs" "--defsym" "rt_prim_oob=0" "-o" (cat td "/xm.so") ao (cat td "/xm_" nm ".o")))))
       (if (null ld) (print "[SKIP] cross-module transfer leaf link: ld.lld not found")
         (progn (s8d-fail "linking an ordinary import of a transfer leaf fails" "undefined symbol: xa_leafsig_a64_restore_" (cons (str ld) (funcall args "a64_restore")))
