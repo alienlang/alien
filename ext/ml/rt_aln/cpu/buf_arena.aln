@@ -1,0 +1,660 @@
+;;; ext/ml/rt_aln/cpu/buf_arena.aln -- Reusable host buffers and parallel file reads for the CPU runtime
+;;;
+;;; Buffer arena. Requests round up to a power of two between 64 B and 64 GiB, and every buffer
+;;; is aligned to 64 bytes. A released buffer stays in the free list of its size class, so the
+;;; next request of that class gets pages that are already mapped, with no system call, page
+;;; fault or zero fill. The gain is for large buffers: glibc's malloc also keeps freed blocks of up
+;;; to 32 MiB mapped once it has seen that size. Two limits apply, both counted in rounded sizes:
+;;;   - max-bytes bounds live plus cached memory. A request evicts cached buffers to fit, and
+;;;     fails with ERR_OOM once live memory alone leaves no room. A request that the host
+;;;     refuses also evicts cached buffers and tries again before it fails.
+;;;   - cache-bytes bounds cached memory. A release beyond it evicts the oldest buffers first.
+;;; arena-alloc returns memory with arbitrary contents; use arena-alloc-zeroed for zeros. An
+;;; address the arena did not hand out, or one already released, is an error and changes nothing.
+;;; The arena cannot detect a stale address whose buffer has since been handed out again.
+;;; Addresses are full unsigned 64-bit values: Android on ARM64 puts a tag in the top byte, so
+;;; pass an address back exactly as it was received.
+;;;
+;;; An arena belongs to the thread that created it. Its state sits behind a per-thread runtime
+;;; handle, so a call after arena-destroy! or from another thread returns ERR_ARENA_CLOSED. The
+;;; buffers themselves may be used from any thread. A thread has 62 handles, which other library
+;;; code also uses: create one arena per session, not one per operation.
+;;;
+;;; Parallel reads. pread-parallel! fills a buffer from a regular file. Threads claim 1 MiB blocks
+;;; in file order, so a slow thread delays only its own block. It succeeds only when every byte
+;;; arrived and the file still covers the range afterwards; otherwise the destination holds
+;;; unspecified data. A failed read names the first byte that could not be read.
+;;; The result is not an atomic snapshot. If another process writes to the file meanwhile, blocks
+;;; may mix old and new data, and a file that shrinks and grows back before the final size check
+;;; goes unnoticed. Callers that need a snapshot must keep writers out.
+
+(module cpu.buf_arena
+  (export BufArena arena-create arena-create-via! arena-alloc arena-alloc-zeroed arena-release arena-trim!
+          arena-destroy! arena-stats
+          ArenaStats arenastats-live-count arenastats-live-bytes arenastats-cached-count
+          arenastats-cached-bytes arenastats-peak-bytes arenastats-hits arenastats-misses
+          arenastats-evictions
+          pread-parallel! pread-parallel-via!)
+  (import cpu.rt_iface :as rt)
+  (import cpu.thread_pool :as tp)
+
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-memset "memset" ((dst c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c c-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+
+  ;; Smallest class and the alignment of every buffer: one cache line.
+  (def- ALIGN () -> i64 64)
+
+  ;; Largest buffer and largest single read, 64 GiB, as for tensors in rt_iface.
+  (def- MAX-BUFFER () -> i64 68719476736)
+
+  ;; Largest i64 value, 2^60 - 1.
+  (def- MAX-FIXNUM () -> i64 1152921504606846975)
+
+  ;; Largest address, 2^64 - 1. Addresses are `int`, because a tagged one does not fit an i64.
+  (def- MAX-ADDRESS () -> int 18446744073709551615)
+
+  ;; Number of size classes: 2^6 through 2^36.
+  (def- CLASSES () -> i64 31)
+
+  ;; Arena header, in bytes:
+  ;;   +0 max_bytes, +8 cache_bytes, +16 slots, +24 slot_cap, +32 slots_used, +40 spare_head,
+  ;;   +48 table, +56 live_count, +64 live_bytes, +72 cached_count, +80 cached_bytes,
+  ;;   +88 peak_bytes, +96 hits, +104 misses, +112 evictions, +120 clock, +128 out_ptr,
+  ;;   +136 + 16*class: newest and oldest cached slot of the class, or -1,
+  ;;   +632 alloc function and +640 free function, both 0 for the C library's
+  (def- HDR-BYTES () -> i64 648)
+
+  ;; Slot, in bytes: +0 ptr, +8 class, +16 state (0 spare, 1 live, 2 cached), +24 release time,
+  ;; +32 newer slot, +40 older slot (or next spare slot).
+  ;; The table maps an address to its slot: 2*slot_cap words holding slot+1, or 0 when empty.
+  (def- SLOT-BYTES () -> i64 48)
+
+  ;; Slots in a new arena.
+  (def- INIT-SLOTS () -> i64 64)
+
+  ;; The runtime handle whose value is the header address.
+  (struct BufArena
+    (handle int))
+
+  ;; Counters of an arena. Byte counts are rounded sizes and peak-bytes covers live plus cached.
+  (struct ArenaStats
+    (live-count i64)
+    (live-bytes i64)
+    (cached-count i64)
+    (cached-bytes i64)
+    (peak-bytes i64)
+    (hits i64)
+    (misses i64)
+    (evictions i64))
+
+  ;; ---- Header and slot access ----
+
+  ;; Narrow an integer that is known to be in range.
+  (def- to-i64 ((x any)) -> i64 (fx+ x 0))
+
+  ;; Read a header or slot word that holds a number. Addresses need ffi-read-ptr.
+  (def- rd ((p int) (off i64)) -> i64 !ffi (ffi-read-i64-fx p off))
+
+  ;; Write a header or slot word that holds a number. Addresses need ffi-write-ptr.
+  (def- wr! ((p int) (off i64) (v i64)) -> i64 !ffi
+    (progn (ffi-write-i64 p off v) 0))
+
+  ;; Add to a header word.
+  (def- bump! ((p int) (off i64) (d i64)) -> i64 !ffi
+    (wr! p off (fx+ (rd p off) d)))
+
+  ;; Address of slot i.
+  (def- slot-at ((raw int) (i i64)) -> int !ffi
+    (+ (ffi-read-ptr raw 16) (fx* i (SLOT-BYTES))))
+
+  ;; Address of the buffer that slot i holds; 0 for a spare slot.
+  (def- slot-buffer ((raw int) (i i64)) -> int !ffi (ffi-read-ptr (slot-at raw i) 0))
+
+  ;; Header offset of the free list of class k.
+  (def- list-off ((k i64)) -> i64 (fx+ 136 (fx* k 16)))
+
+  ;; Rounded size of class k.
+  (def- class-bytes ((k i64)) -> i64 (fxshl 64 k))
+
+  ;; Smallest class that holds n bytes.
+  (def- class-of ((n i64) (k i64)) -> i64
+    (if (fx>= (class-bytes k) n) k (class-of n (fx+ k 1))))
+
+  ;; ---- Host memory ----
+
+  ;; n bytes at the given alignment, or 0 when the host refuses.
+  (def- get-memory! ((raw int) (align i64) (n i64)) -> int !ffi
+    (let* ((f (ffi-read-ptr raw 632))
+           (out (+ raw 128))
+           (rc (if (= f 0)
+                 (c-posix-memalign out align n)
+                 (call-c-fn (c-fn (c-ptr u64 u64) -> i32) f out align n))))
+      (if (fx= rc 0) (ffi-read-ptr out 0) 0)))
+
+  ;; Return memory from get-memory!; 0 is allowed.
+  (def- free-memory! ((raw int) (p int)) -> i64 !ffi
+    (let ((f (ffi-read-ptr raw 640)))
+      (cond
+        ((= p 0) 0)
+        ((= f 0) (progn (c-free p) 0))
+        (t (progn (call-c-fn (c-fn (c-ptr) -> void) f p) 0)))))
+
+  ;; Zeroed memory for slots or the address table, or 0. Its alignment of 16 tells an alloc
+  ;; function that this is not a buffer.
+  (def- get-words! ((raw int) (n i64)) -> int !ffi
+    (let ((p (get-memory! raw 16 n)))
+      (if (= p 0) 0 (progn (c-memset p 0 n) p))))
+
+  ;; ---- Address table ----
+
+  ;; Preferred table position of an address. The top byte may be a tag and does not count, which
+  ;; also makes the rest an i64.
+  (def- home ((p int) (mask i64)) -> i64
+    (let* ((h (fxshr (to-i64 (mod p 72057594037927936)) 6))
+           (x (fx* (fxand (fxxor h (fxshr h 16)) 268435455) 2654435761)))
+      (fxand (fxxor x (fxshr x 16)) mask)))
+
+  ;; Position mask of the table.
+  (def- table-mask ((raw int)) -> i64 !ffi (fx- (fx* 2 (rd raw 24)) 1))
+
+  ;; Position of address p, or of the empty word that ends its probe. The table is at most half
+  ;; full, so the probe always ends.
+  (def- probe ((raw int) (table int) (mask i64) (p int) (pos i64)) -> i64 !ffi
+    (let ((e (rd table (fx* pos 8))))
+      (if (or (fx= e 0) (= (slot-buffer raw (fx- e 1)) p))
+        pos
+        (probe raw table mask p (fxand (fx+ pos 1) mask)))))
+
+  ;; Table position for address p.
+  (def- find-pos ((raw int) (p int)) -> i64 !ffi
+    (let ((mask (table-mask raw)))
+      (probe raw (ffi-read-ptr raw 48) mask p (home p mask))))
+
+  ;; Slot of address p, or -1.
+  (def- find-slot ((raw int) (p int)) -> i64 !ffi
+    (fx- (rd (ffi-read-ptr raw 48) (fx* 8 (find-pos raw p))) 1))
+
+  ;; Add the address of slot i, which must not be in the table yet.
+  (def- table-add! ((raw int) (i i64)) -> i64 !ffi
+    (wr! (ffi-read-ptr raw 48) (fx* 8 (find-pos raw (slot-buffer raw i))) (fx+ i 1)))
+
+  ;; Close the gap at `hole` by moving back each later entry whose probe passes over it.
+  (def- table-close! ((raw int) (table int) (mask i64) (hole i64) (j i64)) -> i64 !ffi
+    (let ((e (rd table (fx* j 8))))
+      (if (fx= e 0)
+        (wr! table (fx* hole 8) 0)
+        (let ((want (home (slot-buffer raw (fx- e 1)) mask))
+              (next (fxand (fx+ j 1) mask)))
+          (if (fx< (fxand (fx- j want) mask) (fxand (fx- j hole) mask))
+            (table-close! raw table mask hole next)
+            (progn
+              (wr! table (fx* hole 8) e)
+              (table-close! raw table mask j next)))))))
+
+  ;; Remove address p, which must be in the table.
+  (def- table-remove! ((raw int) (p int)) -> i64 !ffi
+    (let ((pos (find-pos raw p)) (mask (table-mask raw)))
+      (table-close! raw (ffi-read-ptr raw 48) mask pos (fxand (fx+ pos 1) mask))))
+
+  ;; Enter slots i..n-1, all in use, into an empty table.
+  (def- table-fill! ((raw int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (table-add! raw i) (table-fill! raw (fx+ i 1) n))))
+
+  ;; ---- Slots ----
+
+  ;; Double the slots and the table, which is refilled. False when the host has no memory for
+  ;; that; the arena is then unchanged.
+  (def- grow-slots! ((raw int) (cap i64)) -> bool !ffi
+    (let ((slots (get-words! raw (fx* (fx* cap 2) (SLOT-BYTES))))
+          (table (get-words! raw (fx* cap 32))))
+      (if (or (= slots 0) (= table 0))
+        (progn (free-memory! raw slots) (free-memory! raw table) nil)
+        (progn
+          (c-memcpy slots (ffi-read-ptr raw 16) (fx* cap (SLOT-BYTES)))
+          (free-memory! raw (ffi-read-ptr raw 16))
+          (free-memory! raw (ffi-read-ptr raw 48))
+          (ffi-write-ptr raw 16 slots)
+          (ffi-write-ptr raw 48 table)
+          (wr! raw 24 (fx* cap 2))
+          (table-fill! raw 0 cap)
+          t))))
+
+  ;; Take the slot that reserve-slot! made sure of.
+  (def- take-slot! ((raw int)) -> i64 !ffi
+    (let ((spare (rd raw 40)))
+      (if (fx>= spare 0)
+        (progn (wr! raw 40 (rd (slot-at raw spare) 40)) spare)
+        (let ((n (rd raw 32))) (wr! raw 32 (fx+ n 1)) n))))
+
+  ;; Move slot i into state `to` and its rounded size between the live and cached totals.
+  (def- set-state! ((raw int) (i i64) (to i64)) -> i64 !ffi
+    (let* ((s (slot-at raw i))
+           (n (class-bytes (rd s 8)))
+           (live (if (fx= to 1) 1 -1)))
+      (wr! s 16 to)
+      (bump! raw 56 live)
+      (bump! raw 64 (fx* live n))
+      (bump! raw 72 (fx- 0 live))
+      (bump! raw 80 (fx- 0 (fx* live n)))))
+
+  ;; Put live slot i at the newest end of its class list.
+  (def- cache-push! ((raw int) (i i64)) -> i64 !ffi
+    (let* ((s (slot-at raw i)) (lo (list-off (rd s 8))) (newest (rd raw lo)))
+      (set-state! raw i 2)
+      (bump! raw 120 1)
+      (wr! s 24 (rd raw 120))
+      (wr! s 32 -1)
+      (wr! s 40 newest)
+      (wr! raw lo i)
+      (if (fx< newest 0) (wr! raw (fx+ lo 8) i) (wr! (slot-at raw newest) 32 i))))
+
+  ;; Hand out the newest cached buffer of class k, whose pages are the most likely to be in cache.
+  (def- cache-pop! ((raw int) (k i64) (i i64)) -> int !ffi
+    (let* ((s (slot-at raw i)) (lo (list-off k)) (older (rd s 40)))
+      (wr! raw lo older)
+      (if (fx< older 0) (wr! raw (fx+ lo 8) -1) (wr! (slot-at raw older) 32 -1))
+      (set-state! raw i 1)
+      (bump! raw 96 1)
+      (ffi-read-ptr s 0)))
+
+  ;; ---- Eviction ----
+
+  ;; Of the oldest slots of classes k and up, the one released first; `best` when none is older.
+  (def- oldest-slot ((raw int) (k i64) (best i64) (best-time i64)) -> i64 !ffi
+    (if (fx>= k (CLASSES))
+      best
+      (let* ((i (rd raw (fx+ (list-off k) 8)))
+             (tm (if (fx< i 0) 0 (rd (slot-at raw i) 24))))
+        (if (and (fx>= i 0) (or (fx< best 0) (fx< tm best-time)))
+          (oldest-slot raw (fx+ k 1) i tm)
+          (oldest-slot raw (fx+ k 1) best best-time)))))
+
+  ;; Free the buffer of slot i, which is no longer live or cached, and make the slot spare.
+  (def- drop-slot! ((raw int) (i i64)) -> i64 !ffi
+    (let* ((s (slot-at raw i)) (p (ffi-read-ptr s 0)))
+      (table-remove! raw p)
+      (free-memory! raw p)
+      (bump! raw 112 1)
+      (ffi-write-ptr s 0 0)
+      (wr! s 16 0)
+      (wr! s 40 (rd raw 40))
+      (wr! raw 40 i)))
+
+  ;; Unlink and free slot i, the oldest cached slot of its class.
+  (def- evict! ((raw int) (i i64)) -> i64 !ffi
+    (let* ((s (slot-at raw i)) (k (rd s 8)) (lo (list-off k)) (newer (rd s 32)))
+      (wr! raw (fx+ lo 8) newer)
+      (if (fx< newer 0) (wr! raw lo -1) (wr! (slot-at raw newer) 40 -1))
+      (bump! raw 72 -1)
+      (bump! raw 80 (fx- 0 (class-bytes k)))
+      (drop-slot! raw i)))
+
+  ;; Evict the oldest cached buffer. There must be one.
+  (def- evict-oldest! ((raw int)) -> i64 !ffi
+    (evict! raw (oldest-slot raw 0 -1 0)))
+
+  ;; Evict the oldest buffers until at most `keep` bytes are cached.
+  (def- evict-to! ((raw int) (keep i64)) -> i64 !ffi
+    (if (fx<= (rd raw 80) keep)
+      0
+      (progn
+        (evict-oldest! raw)
+        (evict-to! raw keep))))
+
+  ;; ---- Allocation ----
+
+  ;; Error of a call on a destroyed arena or from the wrong thread.
+  (def- closed () -> (pair sym any)
+    (rt/err-val "ERR_ARENA_CLOSED" "arena is destroyed or belongs to another thread"))
+
+  ;; Make sure that a slot is free. When the slots are full and cannot grow, evicting the oldest
+  ;; cached buffer frees its slot. False when nothing is cached either.
+  (def- reserve-slot! ((raw int)) -> bool !ffi
+    (let ((cap (rd raw 24)))
+      (cond
+        ((or (fx>= (rd raw 40) 0) (fx< (rd raw 32) cap)) t)
+        ((grow-slots! raw cap) t)
+        ((fx= (rd raw 72) 0) nil)
+        (t (progn (evict-oldest! raw) t)))))
+
+  ;; Memory for a buffer, or 0. When the host refuses, give it the cached buffers and ask again.
+  (def- host-alloc! ((raw int) (n i64)) -> int !ffi
+    (let ((p (get-memory! raw (ALIGN) n)))
+      (if (or (not (= p 0)) (fx= (rd raw 72) 0))
+        p
+        (progn (evict-to! raw 0) (host-alloc! raw n)))))
+
+  ;; Record a new live buffer of class k at p.
+  (def- adopt! ((raw int) (k i64) (p int)) -> int !ffi
+    (let* ((i (take-slot! raw)) (s (slot-at raw i)))
+      (ffi-write-ptr s 0 p)
+      (wr! s 8 k)
+      (wr! s 16 1)
+      (table-add! raw i)
+      (bump! raw 56 1)
+      (bump! raw 64 (class-bytes k))
+      (bump! raw 104 1)
+      (let ((held (fx+ (rd raw 64) (rd raw 80))))
+        (if (fx> held (rd raw 88)) (wr! raw 88 held) 0))
+      p))
+
+  ;; Allocate a new buffer of class k. A request over the limit is refused before anything is
+  ;; evicted. A slot is secured before the buffer, so failing leaves no half-registered buffer.
+  (def- alloc-new! ((raw int) (k i64)) -> (pair sym any) !ffi
+    (let* ((n (class-bytes k)) (room (fx- (fx- (rd raw 0) (rd raw 64)) n)))
+      (if (fx< room 0)
+        (rt/err-val "ERR_OOM" "buffer exceeds the arena limit")
+        (progn
+          (evict-to! raw room)
+          (if (not (reserve-slot! raw))
+            (rt/err-val "ERR_OOM" "arena table growth failed")
+            (let ((p (host-alloc! raw n)))
+              (if (= p 0)
+                (rt/err-val "ERR_OOM" "host allocation failed")
+                (rt/ok-val (adopt! raw k p)))))))))
+
+  ;; Get a buffer of at least nbytes with arbitrary contents, as (ok . address). Zero bytes give
+  ;; a valid 64-byte buffer.
+  (def arena-alloc ((a BufArena) (nbytes int)) -> (pair sym any) !ffi
+    (let ((raw (ffi-handle-get (bufarena-handle a))))
+      (cond
+        ((null raw) (closed))
+        ((< nbytes 0) (rt/err-val "ERR_INVALID_ARG" "negative buffer size"))
+        ((> nbytes (MAX-BUFFER)) (rt/err-val "ERR_OOM" "buffer exceeds 64 GiB"))
+        (t
+         (let* ((k (class-of (to-i64 nbytes) 0)) (i (rd raw (list-off k))))
+           (if (fx< i 0) (alloc-new! raw k) (rt/ok-val (cache-pop! raw k i))))))))
+
+  ;; As arena-alloc, with the first nbytes set to zero.
+  (def arena-alloc-zeroed ((a BufArena) (nbytes int)) -> (pair sym any) !ffi
+    (let ((r (arena-alloc a nbytes)))
+      (if (eq (car r) 'ok) (progn (c-memset (cdr r) 0 nbytes) r) r)))
+
+  ;; Cache live slot i, first evicting older buffers to make room. A buffer larger than the whole
+  ;; cache is freed instead and leaves the others alone.
+  (def- retire! ((raw int) (i i64) (n i64)) -> i64 !ffi
+    (let ((limit (rd raw 8)))
+      (if (fx> n limit)
+        (progn
+          (bump! raw 56 -1)
+          (bump! raw 64 (fx- 0 n))
+          (drop-slot! raw i))
+        (progn
+          (evict-to! raw (fx- limit n))
+          (cache-push! raw i)))))
+
+  ;; Give a buffer back for reuse. Returns (ok . rounded size).
+  (def arena-release ((a BufArena) (p int)) -> (pair sym any) !ffi
+    (let* ((raw (ffi-handle-get (bufarena-handle a)))
+           (i (if (or (null raw) (<= p 0) (> p (MAX-ADDRESS))) -1 (find-slot raw p))))
+      (cond
+        ((null raw) (closed))
+        ((fx< i 0) (rt/err-val "ERR_INVALID_ARG" "address is not a buffer of this arena"))
+        ((fx= (rd (slot-at raw i) 16) 2) (rt/err-val "ERR_DOUBLE_FREE" "buffer was already released"))
+        (t
+         (let ((n (class-bytes (rd (slot-at raw i) 8))))
+           (retire! raw i n)
+           (rt/ok-val n))))))
+
+  ;; ---- Lifecycle ----
+
+  ;; Empty every class list.
+  (def- init-lists! ((raw int) (k i64)) -> i64 !ffi
+    (if (fx>= k (CLASSES))
+      0
+      (progn
+        (wr! raw (list-off k) -1)
+        (wr! raw (fx+ (list-off k) 8) -1)
+        (init-lists! raw (fx+ k 1)))))
+
+  ;; Free the slots, the table and the header of an arena; slots and table may be 0.
+  (def- free-blocks! ((raw int) (slots int) (table int)) -> i64 !ffi
+    (progn (free-memory! raw table) (free-memory! raw slots) (c-free raw) 0))
+
+  ;; Fill in a zeroed header, which already names its functions, and wrap it in a handle.
+  (def- init-arena! ((raw int) (max-bytes i64) (cache-bytes i64)) -> (pair sym any) !ffi
+    (let* ((slots (get-words! raw (fx* (INIT-SLOTS) (SLOT-BYTES))))
+           (table (get-words! raw (fx* (INIT-SLOTS) 16)))
+           (h (if (or (= slots 0) (= table 0)) 0 (ffi-handle-new raw))))
+      (if (= h 0)
+        (progn (free-blocks! raw slots table) (rt/err-val "ERR_OOM" "arena creation failed"))
+        (progn
+          (wr! raw 0 max-bytes)
+          (wr! raw 8 cache-bytes)
+          (ffi-write-ptr raw 16 slots)
+          (wr! raw 24 (INIT-SLOTS))
+          (wr! raw 40 -1)
+          (ffi-write-ptr raw 48 table)
+          (init-lists! raw 0)
+          (rt/ok-val (make-bufarena h))))))
+
+  ;; As arena-create, taking memory from alloc-fn and returning it to free-fn, C functions with
+  ;; the signatures of posix_memalign and free. Buffers are requested with alignment 64 and the
+  ;; arena's own tables with 16. The arena never reads or writes a buffer, except to zero it in
+  ;; arena-alloc-zeroed. Two zeros select the C library's functions.
+  (def arena-create-via! ((max-bytes int) (cache-bytes int) (alloc-fn int) (free-fn int)) -> (pair sym any) !ffi
+    (cond
+      ((or (< max-bytes (ALIGN)) (> max-bytes (MAX-FIXNUM)) (< cache-bytes 0) (> cache-bytes max-bytes))
+       (rt/err-val "ERR_INVALID_ARG" "arena limits must satisfy 64 <= max-bytes and 0 <= cache-bytes <= max-bytes"))
+      ((not (equal (= alloc-fn 0) (= free-fn 0)))
+       (rt/err-val "ERR_INVALID_ARG" "alloc and free functions must be given together"))
+      (t
+       (let ((raw (c-calloc 1 (HDR-BYTES))))
+         (if (= raw 0)
+           (rt/err-val "ERR_OOM" "arena creation failed")
+           (progn
+             (ffi-write-ptr raw 632 alloc-fn)
+             (ffi-write-ptr raw 640 free-fn)
+             (init-arena! raw (to-i64 max-bytes) (to-i64 cache-bytes))))))))
+
+  ;; Create an arena that holds at most max-bytes, of which at most cache-bytes idle.
+  (def arena-create ((max-bytes int) (cache-bytes int)) -> (pair sym any) !ffi
+    (arena-create-via! max-bytes cache-bytes 0 0))
+
+  ;; Evict the oldest cached buffers until at most keep-bytes remain. Returns (ok . bytes freed).
+  (def arena-trim! ((a BufArena) (keep-bytes i64)) -> (pair sym any) !ffi
+    (let ((raw (ffi-handle-get (bufarena-handle a))))
+      (cond
+        ((null raw) (closed))
+        ((fx< keep-bytes 0) (rt/err-val "ERR_INVALID_ARG" "negative cache size"))
+        (t
+         (let ((before (rd raw 80)))
+           (evict-to! raw keep-bytes)
+           (rt/ok-val (fx- before (rd raw 80))))))))
+
+  ;; Free the buffer of every slot below n; a spare slot holds a null address.
+  (def- free-all! ((raw int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (free-memory! raw (slot-buffer raw i)) (free-all! raw (fx+ i 1) n))))
+
+  ;; Free every buffer, including those never released, and the arena itself. Returns (ok . number
+  ;; of buffers that were still live). A second call returns ERR_ARENA_CLOSED.
+  (def arena-destroy! ((a BufArena)) -> (pair sym any) !ffi
+    (let ((raw (ffi-handle-get (bufarena-handle a))))
+      (if (null raw)
+        (closed)
+        (let ((live (rd raw 56)))
+          (ffi-handle-free (bufarena-handle a))
+          (free-all! raw 0 (rd raw 32))
+          (free-blocks! raw (ffi-read-ptr raw 16) (ffi-read-ptr raw 48))
+          (rt/ok-val live)))))
+
+  ;; Current counters, as (ok . ArenaStats).
+  (def arena-stats ((a BufArena)) -> (pair sym any) !ffi
+    (let ((raw (ffi-handle-get (bufarena-handle a))))
+      (if (null raw)
+        (closed)
+        (rt/ok-val
+          (make-arenastats (rd raw 56) (rd raw 64) (rd raw 72) (rd raw 80) (rd raw 88)
+                           (rd raw 96) (rd raw 104) (rd raw 112))))))
+
+  ;; ---- Parallel file reads ----
+
+  ;; Reads below this size run on the calling thread: 4 MiB.
+  (def- PARALLEL-MIN () -> i64 4194304)
+
+  ;; Bytes a thread claims at a time: 1 MiB.
+  (def- BLOCK () -> i64 1048576)
+
+  ;; Linux and macOS values of EINTR and EIO.
+  (def- EINTR () -> i64 4)
+  (def- EIO () -> i64 5)
+
+  ;; Job shared by the threads of one read, in bytes: +0 fd, +8 destination, +16 file offset,
+  ;; +24 length, +32 next block (atomic), +40 bytes read (atomic), +48 lowest failure (atomic),
+  ;; +56 pread function or 0 for the C library's, +64 function that returns errno's address.
+  ;; A failure is 4096*position + errno, where errno 0 means end of file; -1 means none.
+  (def- JOB-BYTES () -> i64 72)
+
+  ;; True on macOS and iOS.
+  (def- darwin-host? () -> bool !ffi
+    (let* ((b (c-calloc 1 2048))
+           (yes (and (not (= b 0)) (fx= (c-uname b) 0) (equal (ffi-read-str b 6) "Darwin"))))
+      (c-free b)
+      yes))
+
+  ;; Function that returns the address of this thread's errno, or 0. Darwin calls it __error and
+  ;; its RTLD_DEFAULT is -2. On 64-bit Linux and Android RTLD_DEFAULT is 0; glibc and musl call
+  ;; the function __errno_location, and Android's Bionic __errno.
+  (def- errno-fn () -> int !ffi
+    (if (darwin-host?)
+      (c-dlsym 18446744073709551614 "__error")
+      (let ((f (c-dlsym 0 "__errno_location")))
+        (if (= f 0) (c-dlsym 0 "__errno") f))))
+
+  ;; errno of the call that just failed on this thread; EIO when the host cannot say.
+  (def- last-errno ((job int)) -> i64 !ffi
+    (let ((f (ffi-read-ptr job 64)))
+      (if (= f 0) (EIO) (ffi-read-i32 (call-c-fn (c-fn () -> c-ptr) f) 0))))
+
+  ;; One pread of [pos, end) of the job.
+  (def- pread-once ((job int) (pos i64) (end i64)) -> i64 !ffi
+    (let ((f (ffi-read-ptr job 56))
+          (fd (rd job 0))
+          (dst (+ (ffi-read-ptr job 8) pos))
+          (off (fx+ (rd job 16) pos)))
+      (if (= f 0)
+        (c-pread fd dst (fx- end pos) off)
+        (call-c-fn (c-fn (i32 c-ptr u64 i64) -> i64) f fd dst (fx- end pos) off))))
+
+  ;; Record a failure at pos unless an earlier position already failed. Returns false.
+  (def- fail-at! ((job int) (pos i64) (code i64)) -> bool !ffi
+    (let ((new (fx+ (fx* pos 4096) code)) (old (to-i64 (ffi-atomic-load-acq-i64 job 48))))
+      (cond
+        ((and (fx>= old 0) (fx<= old new)) nil)
+        ((= (ffi-atomic-cas-i64! job 48 old new) old) nil)
+        (t (fail-at! job pos code)))))
+
+  ;; Read [pos, end) completely: continue after a short read and repeat an interrupted one.
+  (def- read-range! ((job int) (pos i64) (end i64)) -> bool !ffi
+    (if (fx>= pos end)
+      t
+      (let ((n (pread-once job pos end)))
+        (cond
+          ((fx> n (fx- end pos)) (fail-at! job pos (EIO)))
+          ((fx> n 0) (read-range! job (fx+ pos n) end))
+          ((fx= n 0) (fail-at! job pos 0))
+          (t
+           (let ((e (last-errno job)))
+             (if (fx= e (EINTR)) (read-range! job pos end) (fail-at! job pos e))))))))
+
+  ;; Claim and read blocks until none is left or one has failed. Blocks are claimed in order and
+  ;; a claimed block is always finished, so the lowest failure does not depend on timing.
+  (def- read-blocks! ((job int)) -> i64 !ffi
+    (if (not (= (ffi-atomic-load-acq-i64 job 48) -1))
+      1
+      (let ((lo (fx* (to-i64 (ffi-atomic-xadd-i64! job 32 1)) (BLOCK))) (n (rd job 24)))
+        (if (fx>= lo n)
+          1
+          (let ((hi (if (fx> (fx- n lo) (BLOCK)) (fx+ lo (BLOCK)) n)))
+            (if (read-range! job lo hi) (ffi-atomic-xadd-i64! job 40 (fx- hi lo)) 0)
+            (read-blocks! job))))))
+
+  ;; Kernel of one thread. Its index range only starts it: the blocks come from the job.
+  (def- read-kernel ((_lo i64) (_hi i64) (job int)) -> i64 !ffi (read-blocks! job))
+
+  ;; Result of a finished job, given the dispatcher's own result r.
+  (def- job-result ((job int) (r (pair sym any))) -> (pair sym any) !ffi
+    (let ((f (to-i64 (ffi-atomic-load-acq-i64 job 48))) (n (rd job 24)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((fx>= f 0)
+         (rt/err-val "ERR_IO"
+           (cat (if (fx= (fxand f 4095) 0) "unexpected end of file" (cat "pread errno " (str (fxand f 4095))))
+                " at file offset " (str (fx+ (rd job 16) (fxshr f 12))))))
+        ((not (= (ffi-atomic-load-acq-i64 job 40) n))
+         (rt/err-val "ERR_IO" "parallel read did not cover the range"))
+        (t (rt/ok-val n)))))
+
+  ;; Threads worth starting for n bytes.
+  (def- read-width ((pool tp/CpuPool) (n i64)) -> i64
+    (let ((blocks (fx/ (fx+ n (fx- (BLOCK) 1)) (BLOCK))) (width (tp/cpu-pool-threads pool)))
+      (cond
+        ((fx< n (PARALLEL-MIN)) 1)
+        ((fx< blocks width) blocks)
+        (t width))))
+
+  ;; Run a validated read.
+  (def- run-read! ((pool tp/CpuPool) (fd i64) (off i64) (dst int) (n i64) (pread-fn int)) -> (pair sym any) (!actors !ffi !try !dyn)
+    (let ((job (c-calloc 1 (JOB-BYTES))))
+      (if (= job 0)
+        (rt/err-val "ERR_OOM" "read job allocation failed")
+        (progn
+          (wr! job 0 fd)
+          (ffi-write-ptr job 8 dst)
+          (wr! job 16 off)
+          (wr! job 24 n)
+          (wr! job 48 -1)
+          (ffi-write-ptr job 56 pread-fn)
+          (ffi-write-ptr job 64 (errno-fn))
+          (let* ((k (ffi-callback read-kernel ((lo i64) (hi i64) (job c-ptr)) -> i64))
+                 (r (job-result job (tp/cpu-parallel-for-c! pool (read-width pool n) 1 k job))))
+            (c-free job)
+            r)))))
+
+  ;; Error for a file that cannot supply [off, off+n), given the fd-fstat result; else nil.
+  (def- file-error ((st any) (off int) (n int)) -> any
+    (cond
+      ((integerp st) (rt/err-val "ERR_IO" (cat "fstat errno " (str (- 0 st)))))
+      ((not (fx= (fxand (at st 3) 61440) 32768)) (rt/err-val "ERR_INVALID_ARG" "not a regular file"))
+      ((> (+ off n) (at st 4))
+       (rt/err-val "ERR_IO" (cat "range ends at " (str (+ off n)) " but the file has " (str (at st 4)) " bytes")))
+      (t nil)))
+
+  ;; Why a request can never be read, or nil. Every offset it needs, including the end of the
+  ;; range, must be an i64; the subtractions keep the checks themselves exact.
+  (def- request-error ((offset int) (dst int) (nbytes int)) -> any
+    (cond
+      ((or (< nbytes 0) (> nbytes (MAX-BUFFER))) (rt/err-val "ERR_INVALID_ARG" "read size must be 0 to 64 GiB"))
+      ((or (< offset 0) (> offset (- (MAX-FIXNUM) nbytes)))
+       (rt/err-val "ERR_INVALID_ARG" "read range must lie within 0 and 2^60 - 1"))
+      ((or (<= dst 0) (> dst (- (MAX-ADDRESS) nbytes))) (rt/err-val "ERR_INVALID_ARG" "bad read destination"))
+      (t nil)))
+
+  ;; As pread-parallel!, reading through pread-fn, a C function with the signature of pread that
+  ;; reports errors in errno. 0 selects the C library's. Any thread of the pool may call it.
+  (def pread-parallel-via! ((pool tp/CpuPool) (fd i64) (offset int) (dst int) (nbytes int) (pread-fn int)) -> (pair sym any) (!actors !ffi !fs-ro !try !dyn)
+    (let* ((bad (request-error offset dst nbytes))
+           (early (if (null bad) (file-error (fd-fstat fd) offset nbytes) bad)))
+      (cond
+        ((not (null early)) early)
+        ((= nbytes 0) (rt/ok-val 0))
+        (t
+         (let* ((r (run-read! pool fd (to-i64 offset) dst (to-i64 nbytes) pread-fn))
+                (late (if (eq (car r) 'ok) (file-error (fd-fstat fd) offset nbytes) nil)))
+           (if (null late) r late))))))
+
+  ;; Read exactly nbytes at `offset` of the regular file fd into dst, on the pool's threads when
+  ;; there are at least 4 MiB. The range must end at or below 2^60 - 1. The file position of fd is
+  ;; neither used nor moved. Returns (ok . nbytes). A file that is too short is refused before
+  ;; anything is written. The size is checked again after the last byte, so a file that has shrunk
+  ;; into the range by then gives ERR_IO. This is not a snapshot: see the notes on parallel reads
+  ;; at the top of this file.
+  (def pread-parallel! ((pool tp/CpuPool) (fd i64) (offset int) (dst int) (nbytes int)) -> (pair sym any) (!actors !ffi !fs-ro !try !dyn)
+    (pread-parallel-via! pool fd offset dst nbytes 0)))

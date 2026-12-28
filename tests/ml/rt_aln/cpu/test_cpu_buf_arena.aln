@@ -1,0 +1,805 @@
+;;; Standalone compiled test for cpu.buf_arena: link with --lib-dir lib --lib-dir ext/ml/rt_aln
+;;; and --link-lib dl --link-lib pthread --link-lib m, then run the binary. With no argument it
+;;; checks correctness only. --serial runs the arena and read tests on one thread, for Valgrind.
+;;; --bench runs only the timings, and is the only mode that requires any speed.
+(import cpu.rt_iface :as rt)
+(import cpu.thread_pool :as tp)
+(import cpu.buf_arena :as ba)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+(extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-memfd-create "memfd_create" ((name c-str) (flags u32)) -> i32)
+(extern-c c-ftruncate "ftruncate" ((fd i32) (n i64)) -> i32)
+(extern-c c-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+(extern-c c-getrlimit "getrlimit" ((what i32) (lim c-ptr)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((what i32) (lim c-ptr)) -> i32)
+
+;; Report the exact comparison that failed.
+(def- check-eq ((label str) (want any) (got any)) -> i64
+  (if (equal want got) 0
+    (error (cat label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+
+;; Reduce a runtime result to comparable data: the value, or the error code.
+(def- outcome ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (list 'ok (cdr r)) (list 'err (rt/rterr-code (cdr r)))))
+
+;; Code and text of a call that must fail.
+(def- failure ((r (pair sym any))) -> any
+  (if (eq (car r) 'err) (list (rt/rterr-code (cdr r)) (rt/rterr-msg (cdr r))) 'no-error))
+
+;; Value of a call that must succeed.
+(def- must ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (format-sexp (outcome r))))))
+
+;; New arena.
+(def- arena ((max-bytes int) (cache-bytes int)) -> ba/BufArena !ffi
+  (must "arena-create" (ba/arena-create max-bytes cache-bytes)))
+
+;; New buffer, which must be aligned to a cache line.
+(def- buffer ((a ba/BufArena) (n int)) -> int !ffi
+  (let ((p (must "arena-alloc" (ba/arena-alloc a n))))
+    (check-eq "alignment" 0 (mod p 64))
+    p))
+
+;; Counters as (live-count live-bytes cached-count cached-bytes peak hits misses evictions).
+(def- counters ((a ba/BufArena)) -> (list i64) !ffi
+  (let ((s (must "arena-stats" (ba/arena-stats a))))
+    (list (ba/arenastats-live-count s) (ba/arenastats-live-bytes s) (ba/arenastats-cached-count s)
+          (ba/arenastats-cached-bytes s) (ba/arenastats-peak-bytes s) (ba/arenastats-hits s)
+          (ba/arenastats-misses s) (ba/arenastats-evictions s))))
+
+;; ---- Arena: sizes, reuse and rejection ----
+
+;; Allocate just below, at and just above 2^k and check the rounded sizes that releases report.
+(def- check-classes ((a ba/BufArena) (k i64)) -> i64 !ffi
+  (if (fx> k 24) 0
+    (let ((n (fxshl 1 k)))
+      (check-eq "below" (list 'ok n) (outcome (ba/arena-release a (buffer a (fx- n 1)))))
+      (check-eq "exact" (list 'ok n) (outcome (ba/arena-release a (buffer a n))))
+      (check-eq "above" (list 'ok (fx* 2 n)) (outcome (ba/arena-release a (buffer a (fx+ n 1)))))
+      (check-classes a (fx+ k 1)))))
+
+;; Every size class, the smallest sizes, and sizes that must be refused, including big integers.
+(def- test-sizes () -> i64 !ffi
+  (let ((a (arena 68719476736 268435456)))
+    (check-classes a 7)
+    (check-eq "zero bytes" '(ok 64) (outcome (ba/arena-release a (buffer a 0))))
+    (check-eq "one byte" '(ok 64) (outcome (ba/arena-release a (buffer a 1))))
+    (let ((before (counters a)))
+      (check-eq "negative" '(err "ERR_INVALID_ARG") (outcome (ba/arena-alloc a -1)))
+      (check-eq "huge negative" '(err "ERR_INVALID_ARG") (outcome (ba/arena-alloc a -1180591620717411303424)))
+      (check-eq "over 64 GiB" '(err "ERR_OOM") (outcome (ba/arena-alloc a 68719476737)))
+      (check-eq "largest i64" '(err "ERR_OOM") (outcome (ba/arena-alloc a 1152921504606846975)))
+      (check-eq "beyond 64 bits" '(err "ERR_OOM") (outcome (ba/arena-alloc a 18446744073709551617)))
+      (check-eq "zeroed over 64 GiB" '(err "ERR_OOM") (outcome (ba/arena-alloc-zeroed a 68719476737)))
+      (check-eq "refusals change nothing" before (counters a)))
+    (check-eq "nothing live" '(ok 0) (outcome (ba/arena-destroy! a)))))
+
+;; Limits that make no sense are refused.
+(def- test-limits () -> i64 !ffi
+  (let ((bad '(err "ERR_INVALID_ARG")))
+    (check-eq "max too small" bad (outcome (ba/arena-create 63 0)))
+    (check-eq "negative cache" bad (outcome (ba/arena-create 64 -1)))
+    (check-eq "cache over max" bad (outcome (ba/arena-create 64 65)))
+    (check-eq "max over i64" bad (outcome (ba/arena-create 1152921504606846976 0)))
+    (check-eq "smallest arena" '(ok 0) (outcome (ba/arena-destroy! (arena 64 64))))))
+
+;; The newest buffer of a class comes back first; other classes never serve a request.
+(def- test-reuse () -> i64 !ffi
+  (let* ((a (arena 1048576 1048576)) (p (buffer a 4096)) (q (buffer a 3000)))
+    (check-eq "two live" '(2 8192 0 0 8192 0 2 0) (counters a))
+    (ba/arena-release a p)
+    (ba/arena-release a q)
+    (check-eq "two cached" '(0 0 2 8192 8192 0 2 0) (counters a))
+    (check-eq "newest first" q (buffer a 2049))
+    (check-eq "then older" p (buffer a 4096))
+    (check-eq "hits" '(2 8192 0 0 8192 2 2 0) (counters a))
+    (ba/arena-release a p)
+    (buffer a 2048)
+    (check-eq "other class is new" '(2 6144 1 4096 10240 2 3 0) (counters a))
+    (check-eq "still live at destroy" '(ok 2) (outcome (ba/arena-destroy! a)))))
+
+;; Releases of anything but a live buffer fail and leave the arena as it was.
+(def- test-bad-release () -> i64 !ffi
+  (let* ((a (arena 1048576 1048576)) (b (arena 1048576 1048576)) (p (buffer a 100)) (q (buffer a 100))
+         (bad '(err "ERR_INVALID_ARG")))
+    (ba/arena-release a p)
+    (let ((before (counters a)))
+      (check-eq "double release" '(err "ERR_DOUBLE_FREE") (outcome (ba/arena-release a p)))
+      (check-eq "null" bad (outcome (ba/arena-release a 0)))
+      (check-eq "negative" bad (outcome (ba/arena-release a -64)))
+      (check-eq "big integer" bad (outcome (ba/arena-release a 18446744073709551616)))
+      (check-eq "interior address" bad (outcome (ba/arena-release a (+ q 64))))
+      (check-eq "misaligned address" bad (outcome (ba/arena-release a (+ q 1))))
+      (check-eq "buffer of another arena" bad (outcome (ba/arena-release b q)))
+      (check-eq "failures change nothing" before (counters a)))
+    (ba/arena-destroy! b)
+    (check-eq "destroy" '(ok 1) (outcome (ba/arena-destroy! a)))))
+
+;; Every call on a destroyed arena is an error, and so is a second destroy.
+(def- test-closed () -> i64 !ffi
+  (let* ((a (arena 4096 4096)) (p (buffer a 64)) (gone '(err "ERR_ARENA_CLOSED")))
+    (check-eq "destroy frees live buffers" '(ok 1) (outcome (ba/arena-destroy! a)))
+    (check-eq "alloc" gone (outcome (ba/arena-alloc a 64)))
+    (check-eq "alloc zeroed" gone (outcome (ba/arena-alloc-zeroed a 64)))
+    (check-eq "release" gone (outcome (ba/arena-release a p)))
+    (check-eq "trim" gone (outcome (ba/arena-trim! a 0)))
+    (check-eq "stats" gone (outcome (ba/arena-stats a)))
+    (check-eq "destroy twice" gone (outcome (ba/arena-destroy! a)))))
+
+;; Create arenas until the thread has no handle left, then destroy them.
+(def- exhaust-handles ((n i64)) -> i64 !ffi
+  (let ((r (ba/arena-create 4096 0)))
+    (if (or (eq (car r) 'err) (fx> n 100))
+      (progn (check-eq "handles exhausted" '(err "ERR_OOM") (outcome r)) n)
+      (let ((total (exhaust-handles (fx+ n 1))))
+        (check-eq "destroy one of many" '(ok 0) (outcome (ba/arena-destroy! (cdr r))))
+        total))))
+
+;; Every byte of [i, n) must be v.
+(def- check-bytes ((label str) (p int) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n) 0)
+    ((fx= (ffi-read-u8 p i) v) (check-bytes label p (fx+ i 1) n v))
+    (t (error (cat label ": byte " (str i) " is " (str (ffi-read-u8 p i)))))))
+
+;; A dirty reused buffer comes back dirty from arena-alloc and zero from arena-alloc-zeroed.
+(def- test-zeroed () -> i64 !ffi
+  (let* ((a (arena 1048576 1048576)) (p (buffer a 5000)))
+    (ffi-memset p 171 8192)
+    (ba/arena-release a p)
+    (check-eq "same buffer" p (buffer a 5000))
+    (check-bytes "contents kept" p 0 8192 171)
+    (ba/arena-release a p)
+    (check-eq "same buffer zeroed" (list 'ok p) (outcome (ba/arena-alloc-zeroed a 5000)))
+    (check-bytes "zeroed" p 0 5000 0)
+    (check-bytes "past the request" p 5000 8192 171)
+    (check-bytes "new buffer zeroed" (must "zeroed" (ba/arena-alloc-zeroed a 300)) 0 300 0)
+    (check-eq "destroy" '(ok 2) (outcome (ba/arena-destroy! a)))))
+
+;; ---- Arena: limits and eviction ----
+
+;; Going over cache-bytes evicts in release order across classes, and only as much as needed.
+(def- test-eviction () -> i64 !ffi
+  (let* ((a (arena 1048576 16384))
+         (p (buffer a 4096)) (q (buffer a 8192)) (r (buffer a 4096)) (s (buffer a 4096)) (big (buffer a 32768)))
+    (ba/arena-release a p)
+    (ba/arena-release a q)
+    (ba/arena-release a r)
+    (check-eq "cache exactly full" '(2 36864 3 16384 53248 0 5 0) (counters a))
+    (ba/arena-release a s)
+    (check-eq "one evicted" '(1 32768 3 16384 53248 0 5 1) (counters a))
+    (check-eq "the oldest went" '(err "ERR_INVALID_ARG") (outcome (ba/arena-release a p)))
+    (check-eq "the next one stayed" '(err "ERR_DOUBLE_FREE") (outcome (ba/arena-release a q)))
+    (check-eq "larger than the cache" '(ok 32768) (outcome (ba/arena-release a big)))
+    (check-eq "it went alone" '(0 0 3 16384 53248 0 5 2) (counters a))
+    (check-eq "trim to a target" '(ok 8192) (outcome (ba/arena-trim! a 8192)))
+    (check-eq "trim took the oldest" '(0 0 2 8192 53248 0 5 3) (counters a))
+    (check-eq "trim below target" '(ok 0) (outcome (ba/arena-trim! a 8192)))
+    (check-eq "trim negative" '(err "ERR_INVALID_ARG") (outcome (ba/arena-trim! a -1)))
+    (check-eq "reuse after eviction" s (buffer a 4096))
+    (check-eq "trim all" '(ok 4096) (outcome (ba/arena-trim! a 0)))
+    (check-eq "live buffer kept" '(1 4096 0 0 53248 1 5 4) (counters a))
+    (check-eq "destroy" '(ok 1) (outcome (ba/arena-destroy! a)))))
+
+;; max-bytes counts live and cached memory; cached memory yields to a new request.
+(def- test-max-bytes () -> i64 !ffi
+  (let* ((a (arena 1048576 1048576)) (p (buffer a 524288)) (q (buffer a 524288)))
+    (check-eq "full" '(err "ERR_OOM") (outcome (ba/arena-alloc a 1)))
+    (ba/arena-release a p)
+    (check-eq "still too large" '(err "ERR_OOM") (outcome (ba/arena-alloc a 524289)))
+    (check-eq "a refusal evicts nothing" '(1 524288 1 524288 1048576 0 2 0) (counters a))
+    (let ((r (buffer a 64)))
+      (check-eq "cached buffer yielded" '(2 524352 0 0 1048576 0 3 1) (counters a))
+      (ba/arena-release a r)
+      (ba/arena-release a q)
+      (check-eq "destroy" '(ok 0) (outcome (ba/arena-destroy! a))))))
+
+;; ---- Arena: random use against a model ----
+
+;; Next pseudorandom state.
+(def- next-rand ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Row i of the model, two words: the buffer or 0, and its size.
+(def- row ((rows int) (i i64)) -> int (+ rows (fx* i 16)))
+
+;; Mark both ends of a buffer, so that any overlap with another live buffer shows.
+(def- mark! ((p int) (n i64) (tag i64)) -> i64 !ffi
+  (progn (ffi-write-i64 p 0 tag) (ffi-write-i64 p (fx- n 8) tag) 0))
+
+;; Allocate into an empty row or verify and release a used one, `steps` times.
+(def- random-steps ((a ba/BufArena) (rows int) (steps i64) (x i64) (live i64)) -> i64 !ffi
+  (if (fx= steps 0) live
+    (let* ((i (fxmod (fxshr x 8) 300)) (r (row rows i)) (p (ffi-read-ptr r 0)) (y (next-rand x)))
+      (if (= p 0)
+        (let* ((n (fx+ 16 (fxand (fxshr y 8) (fx- (fxshl 8 (fxand x 13)) 1)))) (q (buffer a n)))
+          (mark! q n (fx+ i 1))
+          (ffi-write-ptr r 0 q)
+          (ffi-write-i64 r 8 n)
+          (random-steps a rows (fx- steps 1) (next-rand y) (fx+ live 1)))
+        (progn
+          (check-eq "start mark" (fx+ i 1) (ffi-read-i64-fx p 0))
+          (check-eq "end mark" (fx+ i 1) (ffi-read-i64-fx p (fx- (ffi-read-i64-fx r 8) 8)))
+          (must "random release" (ba/arena-release a p))
+          (ffi-write-ptr r 0 0)
+          (random-steps a rows (fx- steps 1) (next-rand y) (fx- live 1)))))))
+
+;; Rounds of random steps with the counters checked after each. The 300 rows outgrow the first
+;; 64 slots, and the small cache keeps evicting, so the address table grows and shrinks.
+(def- random-rounds ((a ba/BufArena) (rows int) (rounds i64) (live i64)) -> i64 !ffi
+  (if (fx= rounds 0) live
+    (let* ((now (random-steps a rows 200 (fx+ 7 (fx* rounds 7919)) live)) (c (counters a)))
+      (check-eq "live count" now (nth 0 c))
+      (check-eq "cache limit" t (fx<= (nth 3 c) 262144))
+      (check-eq "every slot accounted for" (nth 6 c) (fx+ (fx+ now (nth 2 c)) (nth 7 c)))
+      (random-rounds a rows (fx- rounds 1) now))))
+
+;; Random use of 300 buffers.
+(def- test-random ((rounds i64)) -> i64 !ffi
+  (let* ((a (arena 268435456 262144)) (rows (c-calloc 300 16)) (live (random-rounds a rows rounds 0)))
+    (check-eq "table grew and evictions ran" t (and (fx> live 64) (fx> (nth 7 (counters a)) 100)))
+    (c-free rows)
+    (check-eq "destroy" (list 'ok live) (outcome (ba/arena-destroy! a)))))
+
+;; ---- Arena: tagged addresses and refused memory, through injected allocators ----
+
+;; The byte 0xb4 on top of an address, as Android's allocator tags it on ARM64. The result is
+;; above 2^63. x86-64 cannot access such an address, so these tests only pass it around.
+(def- TAG () -> int 12970366926827028480)
+
+;; posix_memalign that tags buffers, which are requested with alignment 64, but not tables.
+(def- tagging-alloc ((out int) (align i64) (n i64)) -> i64 !ffi
+  (let ((rc (c-posix-memalign out align n)))
+    (if (and (fx= rc 0) (fx= align 64))
+      (progn (ffi-write-ptr out 0 (+ (ffi-read-ptr out 0) (TAG))) 0)
+      rc)))
+
+;; posix_memalign for buffers and for the tables of a new arena, but not for larger tables.
+(def- no-growth-alloc ((out int) (align i64) (n i64)) -> i64 !ffi
+  (if (and (fx= align 16) (fx> n 3072)) 12 (c-posix-memalign out align n)))
+
+;; posix_memalign on a host with no memory at all.
+(def- refusing-alloc ((_out int) (_align i64) (_n i64)) -> i64 12)
+
+;; free for tagged and untagged addresses.
+(def- untagging-free ((p int)) -> i64 !ffi
+  (progn (c-free (if (> p (TAG)) (- p (TAG)) p)) 0))
+
+;; New arena on an injected allocator, given as a C function.
+(def- arena-on ((alloc-fn int) (max-bytes int) (cache-bytes int)) -> (pair sym any) !ffi
+  (ba/arena-create-via! max-bytes cache-bytes alloc-fn (ffi-callback untagging-free ((p c-ptr)) -> i64)))
+
+;; n new buffers of the given size, newest first.
+(def- buffers ((a ba/BufArena) (size i64) (n i64) (acc (list int))) -> (list int) !ffi
+  (if (fx= n 0) acc (buffers a size (fx- n 1) (cons (buffer a size) acc))))
+
+;; Release every buffer of a list.
+(def- release-all ((a ba/BufArena) (ps (list int))) -> i64 !ffi
+  (if (null ps) 0
+    (progn (must "release" (ba/arena-release a (car ps))) (release-all a (cdr ps)))))
+
+;; Addresses above 2^63 survive allocation, lookup, reuse, table growth, eviction and destroy.
+;; Under Valgrind, an address that was changed on the way shows as an invalid free or a leak.
+(def- test-tagged () -> i64 !ffi
+  (let* ((alloc-fn (ffi-callback tagging-alloc ((out c-ptr) (align i64) (n i64)) -> i32))
+         (a (must "tagged arena" (arena-on alloc-fn 1048576 16384)))
+         (p (buffer a 4096)) (q (buffer a 4096)) (bad '(err "ERR_INVALID_ARG")))
+    (check-eq "tag kept" '(180 180) (list (/ p 72057594037927936) (/ q 72057594037927936)))
+    (check-eq "tagged release" '(ok 4096) (outcome (ba/arena-release a p)))
+    (check-eq "tagged double release" '(err "ERR_DOUBLE_FREE") (outcome (ba/arena-release a p)))
+    (check-eq "tagged reuse" p (buffer a 4096))
+    (check-eq "without its tag" bad (outcome (ba/arena-release a (- q (TAG)))))
+    (check-eq "tagged interior address" bad (outcome (ba/arena-release a (+ q 64))))
+    (check-eq "largest address" bad (outcome (ba/arena-release a 18446744073709551615)))
+    (let ((many (buffers a 64 200 nil)))
+      (check-eq "table grew" '(202 20992 0 0 20992 1 202 0) (counters a))
+      (release-all a many)
+      (check-eq "found after growth" '(2 8192 200 12800 20992 1 202 0) (counters a)))
+    (ba/arena-release a p)
+    (check-eq "tagged eviction" '(1 4096 193 16384 20992 1 202 8) (counters a))
+    (check-eq "tagged trim" '(ok 16384) (outcome (ba/arena-trim! a 0)))
+    (check-eq "tagged destroy" '(ok 1) (outcome (ba/arena-destroy! a)))))
+
+;; With every slot in use and no memory for more, a cached buffer gives up its slot. Only when
+;; none is cached does the request fail.
+(def- test-no-growth () -> i64 !ffi
+  (let* ((alloc-fn (ffi-callback no-growth-alloc ((out c-ptr) (align i64) (n i64)) -> i32))
+         (a (must "arena" (arena-on alloc-fn 1048576 1048576)))
+         (p (buffer a 64)) (q (buffer a 64)) (rest (buffers a 64 62 nil)))
+    (check-eq "slots full" (list "ERR_OOM" "arena table growth failed") (failure (ba/arena-alloc a 128)))
+    (check-eq "failure changes nothing" '(64 4096 0 0 4096 0 64 0) (counters a))
+    (ba/arena-release a p)
+    (ba/arena-release a q)
+    (buffer a 128)
+    (check-eq "one cached buffer yielded" '(63 4096 1 64 4160 0 65 1) (counters a))
+    (check-eq "it was the oldest" '((err "ERR_INVALID_ARG") (err "ERR_DOUBLE_FREE"))
+      (list (outcome (ba/arena-release a p)) (outcome (ba/arena-release a q))))
+    (release-all a rest)
+    (check-eq "destroy" '(ok 1) (outcome (ba/arena-destroy! a)))))
+
+;; Creation on a host without memory, and with only one of the two functions.
+(def- test-create-via () -> i64 !ffi
+  (let ((alloc-fn (ffi-callback refusing-alloc ((out c-ptr) (align i64) (n i64)) -> i32)))
+    (check-eq "no memory" (list "ERR_OOM" "arena creation failed") (failure (arena-on alloc-fn 4096 0)))
+    (check-eq "alloc without free" '(err "ERR_INVALID_ARG") (outcome (ba/arena-create-via! 4096 0 alloc-fn 0)))
+    (check-eq "free without alloc" '(err "ERR_INVALID_ARG") (outcome (arena-on 0 4096 0)))))
+
+;; ---- Arena: host allocation failure ----
+
+;; Current size of the address space in bytes.
+(def- address-space () -> i64 (!fs-ro !ffi)
+  (let ((s (read-file "/proc/self/statm")))
+    (fx* 4096 (int (sub s 0 (find-space s 0))))))
+
+;; Index of the first space.
+(def- find-space ((s str) (i i64)) -> i64
+  (if (fx= (byte s i) 32) i (find-space s (fx+ i 1))))
+
+;; Call f while the address space may grow by at most `extra` bytes.
+(def- with-limit ((extra i64) (f any)) -> any (!fs-ro !ffi !dyn)
+  (let ((old (c-malloc 16)) (new (c-malloc 16)) (size (address-space)))
+    (check-eq "getrlimit" 0 (c-getrlimit 9 old))
+    (ffi-write-i64 new 0 (fx+ size extra))
+    (ffi-write-u64 new 8 (ffi-read-u64 old 8))
+    (check-eq "setrlimit" 0 (c-setrlimit 9 new))
+    (let ((r (f)))
+      (check-eq "restore limit" 0 (c-setrlimit 9 old))
+      (c-free old)
+      (c-free new)
+      r)))
+
+;; When the host refuses memory the arena gives up its cache and tries again, then reports.
+(def- test-host-failure () -> i64 (!fs-ro !ffi !dyn)
+  (let* ((a (arena 1073741824 1073741824)) (p (buffer a 67108864)))
+    (check-eq "host refuses" (list "ERR_OOM" "host allocation failed")
+      (failure (with-limit 1048576 (lambda () (ba/arena-alloc a 134217728)))))
+    (check-eq "nothing registered" '(1 67108864 0 0 67108864 0 1 0) (counters a))
+    (ba/arena-release a p)
+    (check-eq "cache makes room" 'ok (car (with-limit 1048576 (lambda () (ba/arena-alloc a 33554432)))))
+    (check-eq "after the retry" '(1 33554432 0 0 67108864 0 2 1) (counters a))
+    (check-eq "destroy" '(ok 1) (outcome (ba/arena-destroy! a)))))
+
+;; Another thread is refused rather than racing with the owner.
+(def- test-other-thread () -> i64 (!actors !ffi)
+  (let ((a (arena 4096 4096)) (me (self)))
+    (spawn (lambda () (send me (list 'got (outcome (ba/arena-alloc a 64)) (outcome (ba/arena-destroy! a))))) nil)
+    (check-eq "other thread" '((err "ERR_ARENA_CLOSED") (err "ERR_ARENA_CLOSED"))
+      (recv-match ((list 'got x y) (list x y)) ((:after 20000) (error "no answer from the other thread"))))
+    (check-eq "owner unaffected" '(ok 0) (outcome (ba/arena-destroy! a)))))
+
+;; ---- Test files ----
+
+;; Size of the main test file: 64 MiB and an odd tail.
+(def- FILE-BYTES () -> i64 67112963)
+
+;; Fill whole words with a pattern in which every 8-byte word differs.
+(def- fill-pattern! ((p int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-i64 p (fx* i 8) (fxxor (fx* i 2654435761) 1234567890123)) (fill-pattern! p (fx+ i 1) n))))
+
+;; Write n bytes at p to fd.
+(def- write-all ((fd i64) (p int) (n i64)) -> i64 !ffi
+  (if (fx= n 0) 0
+    (let ((r (c-write fd p n)))
+      (if (fx< r 1) (error "cannot write the test file") (write-all fd (+ p r) (fx- n r))))))
+
+;; Open a new file holding the first n bytes at p. It is unlinked at once, so that no outcome of
+;; the test can leave it behind.
+(def- temp-file ((p int) (n i64)) -> i64 (!ffi !fs !io)
+  (let* ((path (cat (or (ffi-read-cstr (c-getenv "TMPDIR") 4096) "/tmp") "/buf_arena_" (str (sys-time-ns)) ".bin"))
+         (fd (fd-open path 14 384)))
+    (if (fx< fd 0) (error (cat "cannot create " path)) 0)
+    (sys-unlink path)
+    (write-all fd p n)
+    fd))
+
+;; The main file and its contents, as (fd . address of the byte at offset 0).
+(def- main-file () -> (pair i64 int) (!ffi !fs !io)
+  (let ((src (c-malloc (fx+ (FILE-BYTES) 8))))
+    (fill-pattern! src 0 (fx/ (fx+ (FILE-BYTES) 7) 8))
+    (cons (temp-file src (FILE-BYTES)) src)))
+
+;; Write all n bytes at p to fd at an offset.
+(def- pwrite-all ((fd i64) (p int) (n i64) (off i64)) -> i64 !ffi
+  (if (fx= n 0) 0
+    (let ((r (c-pwrite fd p n off)))
+      (if (fx< r 1) (error "cannot write the test file")
+        (pwrite-all fd (+ p r) (fx- n r) (fx+ off r))))))
+
+;; New sparse file of any size below 2^63. It lives in memory, because many file systems stop at
+;; 16 TiB, and only the pages written take space.
+(def- sparse-file ((size int)) -> i64 !ffi
+  (let ((fd (c-memfd-create "buf_arena" 1)))
+    (check-eq "sparse file" '(t 0) (list (fx>= fd 0) (c-ftruncate fd size)))
+    fd))
+
+;; Plain single-threaded read, as the serial loader does it: one call, repeated when interrupted.
+(def- serial-pread ((fd i64) (dst int) (off i64) (n i64)) -> i64 !ffi
+  (if (fx= n 0) 0
+    (let ((r (c-pread fd dst n off)))
+      (cond
+        ((fx> r 0) (serial-pread fd (+ dst r) (fx+ off r) (fx- n r)))
+        ((and (fx< r 0) (fx= (ffi-read-i32 (c-errno) 0) 4)) (serial-pread fd dst off n))
+        (t (error "serial pread failed"))))))
+
+;; ---- Reads ----
+
+;; Read one range in parallel and serially. Both must match the source, and the 64 guard bytes on
+;; each side of the destination must survive.
+(def- check-read ((pool tp/CpuPool) (file (pair i64 int)) (off i64) (n i64) (pread-fn int)) -> i64 (!actors !ffi !fs-ro !try !dyn)
+  (let* ((label (cat "read off=" (str off) " n=" (str n) " w=" (str (tp/cpu-pool-threads pool))))
+         (buf (c-malloc (fx+ n 129))) (dst (+ buf 65)) (ref (c-malloc (fx+ n 1))))
+    (ffi-memset buf 170 (fx+ n 129))
+    (serial-pread (car file) ref off n)
+    (check-eq label (list 'ok n) (outcome (ba/pread-parallel-via! pool (car file) off dst n pread-fn)))
+    (check-eq (cat label " against serial") 0 (c-memcmp dst ref n))
+    (check-eq (cat label " against source") 0 (c-memcmp dst (+ (cdr file) off) n))
+    (check-bytes (cat label " guard before") buf 0 65 170)
+    (check-bytes (cat label " guard after") (+ dst n) 0 64 170)
+    (c-free buf)
+    (c-free ref)
+    1))
+
+;; Check every size at one offset.
+(def- check-sizes ((pool tp/CpuPool) (file (pair i64 int)) (off i64) (sizes (list i64)) (fns int) (done i64)) -> i64 (!actors !ffi !fs-ro !try !dyn)
+  (if (null sizes) done
+    (check-sizes pool file off (cdr sizes) fns (fx+ done (check-read pool file off (car sizes) fns)))))
+
+;; Tiny and odd sizes, both sides of the 4 MiB parallel threshold and of block edges, and 64 MiB,
+;; at aligned and odd offsets, plus the last bytes of the file.
+(def- check-ranges ((pool tp/CpuPool) (file (pair i64 int))) -> i64 (!actors !ffi !fs-ro !try !dyn)
+  (let ((small (list 0 1 7 4095 4097 1048577 4194303 4194304 4194305 5242879 9437191)))
+    (fx+ (check-sizes pool file 0 (append small (list 67108864 (FILE-BYTES))) 0 0)
+      (fx+ (check-sizes pool file 4093 (append small (list 67108864)) 0 0)
+        (check-sizes pool file (fx- (FILE-BYTES) 6291459) (list 6291459 5242881 1) 0 0)))))
+
+;; Reads near and beyond 2^32, and up to the largest offset, below and above the 4 MiB parallel
+;; threshold. Elsewhere the file reads as zeros, so an offset cut to 32 bits gives wrong bytes.
+(def- check-far-ranges ((pool tp/CpuPool) (src int)) -> i64 (!actors !ffi !fs-ro !try !dyn)
+  (let* ((two32 4294967296) (base (fx- two32 2097152)) (end 1152921504606846975)
+         (fd (sparse-file 1152921504606851072)) (low (cons fd (- src base)))
+         (high (cons fd (- src (fx- end 8388608)))))
+    (pwrite-all fd src 16777216 base)
+    (pwrite-all fd src 8388608 (fx- end 8388608))
+    (let ((done (fx+ (check-sizes pool low (fx+ two32 4093) (list 1 300007 4194303 4194304 9437191) 0 0)
+                  (fx+ (check-sizes pool low (fx- two32 1048577) (list 1048577 1048578 6291459) 0 0)
+                    (fx+ (check-read pool high (fx- end 4095) 4095 0)
+                      (check-read pool high (fx- end 6291459) 6291459 0))))))
+      (c-close fd)
+      done)))
+
+;; Ranges that pass 2^60 - 1 are refused although the file has the bytes. One that ends there is
+;; read, so the bound is exact.
+(def- test-offset-limit ((pool tp/CpuPool)) -> i64 (!actors !ffi !fs-ro !try !dyn)
+  (let* ((fd (sparse-file 1152921504623624192)) (buf (c-malloc 8388608)) (top 1152921504606846976)
+         (bad (list "ERR_INVALID_ARG" "read range must lie within 0 and 2^60 - 1"))
+         (try (lambda ((off int) (n int)) (failure (ba/pread-parallel! pool fd off buf n)))))
+    (ffi-memset buf 170 8388608)
+    (check-eq "offset 2^60" bad (try top 8))
+    (check-eq "offset 2^60, parallel size" bad (try top 8388608))
+    (check-eq "offset 2^60, empty" bad (try top 0))
+    (check-eq "range across 2^60" bad (try (- top 4) 8))
+    (check-eq "range across 2^60, parallel size" bad (try (- top 4194304) 8388608))
+    (check-eq "range ending at 2^60" bad (try (- top 8) 8))
+    (check-eq "offset 2^63" bad (try 9223372036854775808 8))
+    (check-eq "offset 2^64" bad (try 18446744073709551616 8))
+    (check-bytes "destination untouched" buf 0 8388608 170)
+    (check-eq "range ending at 2^60 - 1" '(ok 7) (outcome (ba/pread-parallel! pool fd (- top 8) buf 7)))
+    (check-bytes "sparse bytes" buf 0 7 0)
+    (check-bytes "after them" buf 7 64 170)
+    (c-free buf)
+    (c-close fd)))
+
+;; Run the ranges at each width and close each pool. Returns the number of reads.
+(def- check-widths ((file (pair i64 int)) (widths (list i64)) (done i64)) -> i64 (!actors !ffi !fs-ro !try !dyn)
+  (if (null widths) done
+    (let* ((pool (tp/cpu-pool-create (car widths))) (n (fx+ (check-ranges pool file) (check-far-ranges pool (cdr file)))))
+      (test-offset-limit pool)
+      (tp/cpu-pool-destroy! pool)
+      (check-widths file (cdr widths) (fx+ done n)))))
+
+;; Requests that must be refused without touching the destination or the file position.
+(def- test-bad-reads ((pool tp/CpuPool) (file (pair i64 int))) -> i64 (!actors !ffi !fs !fs-ro !try !dyn)
+  (let* ((fd (car file)) (size (FILE-BYTES)) (buf (c-malloc 64)) (bad '(err "ERR_INVALID_ARG"))
+         (dir (fd-open "/tmp" 512 0))
+         (try (lambda ((fd i64) (off int) (dst int) (n int)) (outcome (ba/pread-parallel! pool fd off dst n)))))
+    (ffi-memset buf 170 64)
+    (check-eq "negative offset" bad (try fd -1 buf 8))
+    (check-eq "negative size" bad (try fd 0 buf -8))
+    (check-eq "null destination" bad (try fd 0 0 8))
+    (check-eq "size over 64 GiB" bad (try fd 0 buf 68719476737))
+    (check-eq "destination past 2^64" bad (try fd 0 18446744073709551612 8))
+    (check-eq "directory" bad (try dir 0 buf 8))
+    (check-eq "closed descriptor" (list "ERR_IO" "fstat errno 9") (failure (ba/pread-parallel! pool 1000000 0 buf 8)))
+    (check-eq "one byte too many"
+      (list "ERR_IO" (cat "range ends at " (str (fx+ size 1)) " but the file has " (str size) " bytes"))
+      (failure (ba/pread-parallel! pool fd (fx- size 7) buf 8)))
+    (check-eq "offset past the end" '(err "ERR_IO") (try fd (fx+ size 1) buf 8))
+    (check-eq "offset beyond 64 bits" bad (try fd 1180591620717411303424 buf 8))
+    (check-eq "empty read at the end" '(ok 0) (try fd size buf 0))
+    (check-eq "pipe" 0 (c-pipe buf))
+    (check-eq "pipe is not a file" bad (try (ffi-read-i32 buf 0) 0 (+ buf 8) 8))
+    (c-close (ffi-read-i32 buf 0))
+    (c-close (ffi-read-i32 buf 4))
+    (check-bytes "destination untouched" buf 8 64 170)
+    (c-close dir)
+    (c-free buf)
+    (check-eq "file position kept" size (c-lseek fd 0 1))))
+
+;; ---- Injected read faults ----
+
+;; Position at which the failing readers below stop: in the sixth block, at an odd byte.
+(def- FAULT-AT () -> i64 5767171)
+
+;; Interrupt the first attempt at every position, then return at most 65521 bytes. The first
+;; attempt is known by the destination's fill byte, which it changes.
+(def- choppy-pread ((fd i64) (buf int) (n i64) (off i64)) -> i64 !ffi
+  (if (fx= (ffi-read-u8 buf 0) 170)
+    (progn
+      (ffi-write-u8 buf 0 171)
+      (ffi-write-i32 (c-errno) 0 4)
+      -1)
+    (c-pread fd buf (if (fx> n 65521) 65521 n) off)))
+
+;; Read up to the fault, then behave as `at-fault` says: 0 for end of file, -1 for an error.
+(def- faulty ((fd i64) (buf int) (n i64) (off i64) (at-fault i64)) -> i64 !ffi
+  (let ((room (fx- (FAULT-AT) off)))
+    (cond
+      ((fx>= room n) (c-pread fd buf n off))
+      ((fx> room 0) (c-pread fd buf room off))
+      (t (progn (ffi-write-i32 (c-errno) 0 28) at-fault)))))
+
+;; A file that is truncated during the read.
+(def- eof-pread ((fd i64) (buf int) (n i64) (off i64)) -> i64 !ffi (faulty fd buf n off 0))
+
+;; A device that fails with errno 28.
+(def- error-pread ((fd i64) (buf int) (n i64) (off i64)) -> i64 !ffi (faulty fd buf n off -1))
+
+;; A reader that claims more bytes than it was asked for.
+(def- long-pread ((_fd i64) (_buf int) (n i64) (_off i64)) -> i64 (fx+ n 1))
+
+;; Read, and once the last byte of the file has been read, cut that byte off the file.
+(def- shrinking-pread ((fd i64) (buf int) (n i64) (off i64)) -> i64 !ffi
+  (let ((r (c-pread fd buf n off)) (size (c-lseek fd 0 2)))
+    (if (and (fx> r 0) (fx= (fx+ off r) size)) (c-ftruncate fd (fx- size 1)) 0)
+    r))
+
+;; pread into an address that carries a tag, which x86-64 needs removed first.
+(def- untagging-pread ((fd i64) (buf int) (n i64) (off i64)) -> i64 !ffi
+  (if (> buf (TAG)) (c-pread fd (- buf (TAG)) n off) -1))
+
+;; Every read of a shrinking file delivers all its bytes, so only the final size check can tell.
+(def- test-shrink ((pool tp/CpuPool) (src int)) -> i64 (!actors !ffi !fs-ro !try !dyn)
+  (let* ((fd (sparse-file 6291459)) (dst (c-malloc 6291459))
+         (f (ffi-callback shrinking-pread ((fd i32) (buf c-ptr) (n i64) (off i64)) -> i64))
+         (try (lambda ((off i64) (n i64)) (failure (ba/pread-parallel-via! pool fd off dst n f)))))
+    (pwrite-all fd src 6291459 0)
+    (check-eq "shrunk, parallel size" (list "ERR_IO" "range ends at 6291459 but the file has 6291458 bytes")
+      (try 0 6291459))
+    (check-eq "shrunk, small read" (list "ERR_IO" "range ends at 6291458 but the file has 6291457 bytes")
+      (try 6290458 1000))
+    (check-eq "all bytes had arrived" 0 (c-memcmp (+ src 6290458) dst 1000))
+    (check-eq "other parts unaffected" 'no-error (try 0 6291456))
+    (c-free dst)
+    (c-close fd)))
+
+;; A destination above 2^63 reaches pread intact, on one thread and on several.
+(def- test-tagged-read ((pool tp/CpuPool) (file (pair i64 int))) -> i64 (!actors !ffi !fs-ro !try !dyn)
+  (let* ((dst (c-calloc 1 5242881))
+         (f (ffi-callback untagging-pread ((fd i32) (buf c-ptr) (n i64) (off i64)) -> i64))
+         (try (lambda ((n i64)) (outcome (ba/pread-parallel-via! pool (car file) 77 (+ dst (TAG)) n f)))))
+    (check-eq "tagged destination, small" '(ok 4095) (try 4095))
+    (check-eq "small contents" 0 (c-memcmp dst (+ (cdr file) 77) 4095))
+    (check-eq "tagged destination, parallel size" '(ok 5242881) (try 5242881))
+    (check-eq "contents" 0 (c-memcmp dst (+ (cdr file) 77) 5242881))
+    (c-free dst)
+    0))
+
+;; Short and interrupted reads must still deliver every byte. Failures must name the lowest
+;; failing byte on every run, whatever the thread timing.
+(def- fault-rounds ((pool tp/CpuPool) (file (pair i64 int)) (dst int) (rounds i64)) -> i64 (!actors !ffi !fs-ro !try !dyn)
+  (if (fx= rounds 0) 0
+    (let ((run (lambda ((off i64) (f int)) (failure (ba/pread-parallel-via! pool (car file) off dst 16777216 f)))))
+      (check-eq "truncated" (list "ERR_IO" (cat "unexpected end of file at file offset " (str (FAULT-AT))))
+        (run 0 (ffi-callback eof-pread ((fd i32) (buf c-ptr) (n i64) (off i64)) -> i64)))
+      (check-eq "device error" (list "ERR_IO" (cat "pread errno 28 at file offset " (str (FAULT-AT))))
+        (run 1001 (ffi-callback error-pread ((fd i32) (buf c-ptr) (n i64) (off i64)) -> i64)))
+      (check-eq "impossible count" (list "ERR_IO" "pread errno 5 at file offset 0")
+        (run 0 (ffi-callback long-pread ((fd i32) (buf c-ptr) (n i64) (off i64)) -> i64)))
+      (fault-rounds pool file dst (fx- rounds 1)))))
+
+;; All injected faults on one pool, which must stay usable, then a closed pool.
+(def- test-faults ((width i64) (file (pair i64 int)) (rounds i64)) -> i64 (!actors !ffi !fs-ro !try !dyn)
+  (let ((pool (tp/cpu-pool-create width)) (dst (c-malloc 16777216))
+        (choppy (ffi-callback choppy-pread ((fd i32) (buf c-ptr) (n i64) (off i64)) -> i64)))
+    (check-read pool file 0 300007 choppy)
+    (check-read pool file 4093 9437191 choppy)
+    (fault-rounds pool file dst rounds)
+    (test-shrink pool (cdr file))
+    (test-tagged-read pool file)
+    (check-read pool file 1 5242881 0)
+    (tp/cpu-pool-destroy! pool)
+    (if (fx> width 1)
+      (check-eq "closed pool" '(err "ERR_POOL_CLOSED") (outcome (ba/pread-parallel! pool (car file) 0 dst 16777216)))
+      0)
+    (c-free dst)
+    0))
+
+;; Four threads read through one pool at once. One gets its workers; the others read alone.
+(def- test-shared-pool ((file (pair i64 int))) -> i64 (!actors !ffi !fs-ro !try !dyn)
+  (let ((outer (tp/cpu-pool-create 4)) (pool (tp/cpu-pool-create 4)))
+    (check-eq "four readers" '(ok 4)
+      (outcome (tp/cpu-parallel-for! outer 4 1
+                 (lambda ((lo i64) (hi i64)) (check-read pool file (fx* lo 1000003) 12582917 0)))))
+    (tp/cpu-pool-destroy! outer)
+    (tp/cpu-pool-destroy! pool)))
+
+;; ---- Timings, only with --bench ----
+
+;; Write one word in each page of a buffer.
+(def- touch-pages ((p int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i64 p i 1) (touch-pages p (fx+ i 4096) n))))
+
+;; Get a buffer of n bytes, write to every page if asked, and give it back, `rounds` times. The C
+;; library supplies it when there is no arena. With `zero` its contents must be zero.
+(def- cycle-buffers ((a (? ba/BufArena)) (zero bool) (n i64) (touch bool) (rounds i64)) -> i64 !ffi
+  (if (fx= rounds 0) 0
+    (let ((p (cond
+               ((null a) (if zero (c-calloc 1 n) (c-malloc n)))
+               (zero (cdr (ba/arena-alloc-zeroed a n)))
+               (t (cdr (ba/arena-alloc a n))))))
+      (if touch (touch-pages p 0 n) 0)
+      (if (null a) (c-free p) (ba/arena-release a p))
+      (cycle-buffers a zero n touch (fx- rounds 1)))))
+
+;; Best average time in nanoseconds of one cycle over `tries` batches.
+(def- time-cycles ((a (? ba/BufArena)) (zero bool) (n i64) (touch bool) (rounds i64) (tries i64) (best i64)) -> i64 (!ffi !io)
+  (if (fx= tries 0) best
+    (let* ((t0 (sys-time-ns)) (_ (cycle-buffers a zero n touch rounds)) (ns (fx/ (fx- (sys-time-ns) t0) rounds)))
+      (time-cycles a zero n touch rounds (fx- tries 1) (if (fx< ns best) (if (fx< ns 1) 1 ns) best)))))
+
+;; a/b with two decimals.
+(def- ratio ((a i64) (b i64)) -> str
+  (let* ((x (fx/ (fx* a 100) (if (fx< b 1) 1 b))) (cents (fxmod x 100)))
+    (cat (str (fx/ x 100)) (if (fx< cents 10) ".0" ".") (str cents) "x")))
+
+;; Compare the arena with the C library for one kind of contents. Returns the gain x100.
+(def- bench-pair ((a ba/BufArena) (zero bool) (n i64) (touch bool)) -> i64 (!ffi !io)
+  (let ((c (time-cycles nil zero n touch 40 7 1000000000)) (mine (time-cycles a zero n touch 40 7 1000000000)))
+    (print (cat "  " (str (fxshr n 20)) " MiB, " (if touch "every page written: " "not touched: ")
+                (if zero "calloc " "malloc ") (str c) " ns, " (if zero "zeroed arena " "arena ") (str mine)
+                " ns, " (ratio c mine)))
+    (fx/ (fx* c 100) mine)))
+
+;; Like for like at one size: malloc against arena-alloc, and calloc against arena-alloc-zeroed.
+;; An untouched calloc buffer is not a fair measure of zeroing, because the kernel puts off that
+;; work until a page is used; it is printed for completeness. Returns the malloc gain x100 for
+;; buffers that are written.
+(def- bench-alloc ((n i64)) -> i64 (!ffi !io)
+  (let* ((a (arena 1073741824 268435456)) (_ (bench-pair a nil n nil)) (gain (bench-pair a nil n t)))
+    (bench-pair a t n nil)
+    (bench-pair a t n t)
+    (ba/arena-destroy! a)
+    gain))
+
+;; Time of one 64 MiB read of the file. Without dst the buffer is new: from the arena, or from
+;; malloc when there is no arena. Without a pool the read is a plain pread on this thread.
+(def- time-read ((pool (? tp/CpuPool)) (a (? ba/BufArena)) (fd i64) (dst int)) -> i64 (!actors !ffi !fs-ro !io !try !dyn)
+  (let* ((n 67108864)
+         (t0 (sys-time-ns))
+         (p (cond ((not (= dst 0)) dst) ((null a) (c-malloc n)) (t (buffer a n)))))
+    (if (null pool) (serial-pread fd p 0 n) (must "parallel read" (ba/pread-parallel! pool fd 0 p n)))
+    (cond ((not (= dst 0)) 0) ((null a) (c-free p)) (t (ba/arena-release a p)))
+    (fx- (sys-time-ns) t0)))
+
+;; Smaller of each pair.
+(def- each-min ((xs (list i64)) (ys (list i64))) -> (list i64)
+  (if (null xs) nil
+    (cons (if (fx< (car xs) (car ys)) (car xs) (car ys)) (each-min (cdr xs) (cdr ys)))))
+
+;; Best times over `tries` rounds with the arms interleaved: warm buffer with 1 thread and with
+;; the pool, new malloc buffer with both, and arena buffer with both.
+(def- time-reads ((pool tp/CpuPool) (a ba/BufArena) (fd i64) (dst int) (tries i64) (best (list i64))) -> (list i64) (!actors !ffi !fs-ro !io !try !dyn)
+  (if (fx= tries 0) best
+    (let* ((w1 (time-read nil nil fd dst)) (wn (time-read pool nil fd dst))
+           (m1 (time-read nil nil fd 0)) (mn (time-read pool nil fd 0))
+           (a1 (time-read nil a fd 0)) (an (time-read pool a fd 0)))
+      (time-reads pool a fd dst (fx- tries 1) (each-min best (list w1 wn m1 mn a1 an))))))
+
+;; Rate of a 64 MiB read in GB/s with one decimal.
+(def- rate ((ns i64)) -> str
+  (let ((x (fx/ 671088640 ns))) (cat (str (fx/ x 10)) "." (str (fxmod x 10)) " GB/s")))
+
+;; Compare a pool of 8 with 1 thread on the page-cached 64 MiB file, and the arena with malloc at
+;; each width. Returns the gain x100 of the pool into warm memory, or 0 if it is too small to say.
+(def- bench-read ((file (pair i64 int))) -> i64 (!actors !ffi !fs-ro !io !try !dyn)
+  (let* ((pool (tp/cpu-pool-create 8)) (width (tp/cpu-pool-threads pool)) (many (cat (str width) " threads "))
+         (a (arena 1073741824 268435456)) (dst (buffer a 67108864)) (big 1000000000000)
+         (r (time-reads pool a (car file) dst 15 (list big big big big big big)))
+         (line (lambda ((what str) (i i64) (left str) (j i64) (right str)) -> any
+                 (print (cat "  64 MiB read, " what ": " left (rate (nth i r)) ", " right (rate (nth j r)) ", "
+                             (ratio (nth i r) (nth j r)))))))
+    (line "warm buffer" 0 "1 thread " 1 many)
+    (line "1 thread" 2 "malloc " 4 "arena ")
+    (line (cat (str width) " threads") 3 "malloc " 5 "arena ")
+    (line "both changes" 2 "malloc and 1 thread " 5 (cat "arena and " many))
+    (tp/cpu-pool-destroy! pool)
+    (ba/arena-destroy! a)
+    (if (fx< width 8) 0 (fx/ (fx* (nth 0 r) 100) (nth 1 r)))))
+
+;; Print the timings and require clear gains where the host has the CPUs for them.
+(def- run-bench ((file (pair i64 int))) -> i64 (!actors !ffi !fs-ro !io !try !dyn)
+  (let* ((_ (bench-alloc 8388608)) (_ (bench-alloc 16777216)) (g64 (bench-alloc 67108864)) (gr (bench-read file)))
+    (check-eq "64 MiB arena buffer at least 2x faster than malloc" t (fx>= g64 200))
+    (if (or (fx= gr 0) (fx< (tp/cpu-hw-threads) 8))
+      (progn (print "[SKIP] parallel read gain: fewer than 8 usable CPUs") 0)
+      (check-eq "8 threads at least 1.5x faster" t (fx>= gr 150)))))
+
+;; ---- Entry ----
+
+;; Arena tests that need only this thread.
+(def- arena-tests ((rounds i64)) -> i64 (!ffi !io)
+  (progn
+    (test-sizes)
+    (test-limits)
+    (test-reuse)
+    (test-bad-release)
+    (test-closed)
+    (check-eq "most of the 62 handles were free" t (fx> (exhaust-handles 0) 50))
+    (test-zeroed)
+    (test-eviction)
+    (test-max-bytes)
+    (test-tagged)
+    (test-no-growth)
+    (test-create-via)
+    (test-random rounds)
+    (print "  arena checks passed")
+    0))
+
+;; Single-threaded subset for Valgrind.
+(def- serial-tests ((file (pair i64 int))) -> i64 (!actors !ffi !fs !fs-ro !io !try !dyn)
+  (let ((pool (tp/cpu-pool-create 1)))
+    (arena-tests 20)
+    (test-bad-reads pool file)
+    (test-faults 1 file 1)
+    (test-offset-limit pool)
+    (print (cat "  serial reads compared: " (str (fx+ (check-ranges pool file) (check-far-ranges pool (cdr file))))))
+    (tp/cpu-pool-destroy! pool)))
+
+;; Everything but the timings.
+(def- full-tests ((file (pair i64 int))) -> i64 (!actors !ffi !fs !fs-ro !io !try !dyn)
+  (let ((pool (tp/cpu-pool-create 4)))
+    (arena-tests 300)
+    (test-host-failure)
+    (test-other-thread)
+    (test-bad-reads pool file)
+    (tp/cpu-pool-destroy! pool)
+    (test-faults 1 file 1)
+    (test-faults 8 file 50)
+    (test-shared-pool file)
+    (print (cat "  reads compared at widths 1, 2, 3 and 8: " (str (check-widths file (list 1 2 3 8) 0))))
+    0))
+
+;; Run the selected mode; a failed check raises and exits nonzero.
+(def main () -> i64 (!actors !ffi !fs !fs-ro !io !try !dyn)
+  (let* ((args (cdr (sys-argv))) (mode (if (null args) "" (car args))) (file (main-file)))
+    (cond
+      ((equal mode "--serial") (serial-tests file))
+      ((equal mode "--bench") (run-bench file))
+      ((equal mode "") (full-tests file))
+      (t (error (cat "unknown mode " mode))))
+    (c-close (car file))
+    (c-free (cdr file))
+    (print "CPU_BUF_ARENA_ALL_PASSED")
+    0))
