@@ -719,19 +719,22 @@
           (leaf-exit-plain (if (fx> cb 0) (i32-vec-set o1 (fx+ n (wlg/vp8l-color-cache-hash v cb)) v) o1) tb p i-end)))))
 
   ;; @opt-hot Strictly self-tail-recursive tile dispatcher (O(1) stack under --wasm-no-tail-call across arbitrary matches/tiles).
-  (def- dispatch-tile ((m Model) (p i64) (i i64) (x i64) (y i64) (out !i32-vec)) -> !i32-vec
+  ;; The current FlatGroup arrives as a parameter and the next lookup runs only on the continue path, after the
+  ;; leaf returns: the boxed groups read keeps group-at-xy out of ro-fns, so keeping that call off the paths to
+  ;; the trailer writes is what preserves the FBIP ownership proof for out.
+  (def- dispatch-tiles! ((m Model) (p i64) (i i64) (x i64) (y i64) (fg FlatGroup) (out !i32-vec)) -> !i32-vec
     (let ((n (model-stop m))
           (tb (model-tbase m)))
       (cond
         ((fx>= i n) (finish-owned out tb 0 p (model-third m i)))
-        ((and (fx> p (model-safe-end m)) (not (fx= (flatgroup-kind (group-at-xy m x y)) 4))) (tail-loop m p i x y out))
+        ((and (fx> p (model-safe-end m)) (not (fx= (flatgroup-kind fg) 4)))
+         (tail-loop m p i x y out))
         (t
          (let* ((w (model-width m))
                 (shift (model-shift m))
                 (i-end (if (fx= shift 0) n
                          (let ((te (fxshl (fx+ (fxshr x shift) 1) shift)))
                            (fx+ i (fx- (if (fx< te w) te w) x)))))
-                (fg (group-at-xy m x y))
                 ((o1 !i32-vec) (if (fx= (flatgroup-kind fg) 4) (free-run! m fg p i i-end out) (resume-after-leaf m fg p i i-end out)))
                 (tag (i32-vec-ref o1 (fx+ tb 2))))
            (if (fx< tag 0)
@@ -739,7 +742,13 @@
              (let ((p1 (i32-vec-ref o1 tb))
                    (i1 (i32-vec-ref o1 (fx+ tb 1))))
                (bind ((nx i64) (ny i64)) (advance-xy x y (fx- i1 i) w)
-                 (dispatch-tile m p1 i1 nx ny o1)))))))))
+                 (dispatch-tiles! m p1 i1 nx ny (if (fx>= i1 n) fg (group-at-xy m nx ny)) o1)))))))))
+
+  ;; Entry to the tile loop: it finishes an already-complete image and looks up the first group otherwise.
+  (def- dispatch-tile ((m Model) (p i64) (i i64) (x i64) (y i64) (out !i32-vec)) -> !i32-vec
+    (if (fx>= i (model-stop m))
+      (finish-owned out (model-tbase m) 0 p (model-third m i))
+      (dispatch-tiles! m p i x y (group-at-xy m x y) out)))
 
   ;; Checked symbol read for tail-loop using FlatGroup fields (exact truncation down to the final bit).
   (def- tail-read-sym ((in h/BitInput) (p i64) (one i64) (mask i64) (tab i32-vec)) -> i64
