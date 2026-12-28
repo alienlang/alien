@@ -1,0 +1,168 @@
+;;; tests/ml/ffi/w58_pure_drivers/ckpt_files.aln
+;;; Checkpoint files of a session on the CPU. A file is verified before its first slice, so a changed byte in its header, its
+;;; descriptors or its data is an error, and so is one that changes after the check. Files of the first version still load.
+
+(module w58_pure_drivers.ckpt_files
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.c_runtime :as c)
+  (import w58_pure_drivers.guard_kit :as g)
+  (import w58_pure_drivers.ckpt_kit :as t)
+  (export check-files)
+
+  (extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
+  (extern-c c-creat "creat" ((path c-str) (mode u32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-pread "pread" ((fd i32) (p c-ptr) (n u64) (at i64)) -> i64)
+  (extern-c c-pwrite "pwrite" ((fd i32) (p c-ptr) (n u64) (at i64)) -> i64)
+  (extern-c c-digest "w58_digest" ((h u64) (p c-ptr) (n i64)) -> u64)
+  (extern-c c-find-pack "gemm_as_wpack_find" ((reg c-ptr) (n i64) (st u64) (seed u64) (h u64)) -> i64)
+
+  ;; Changes the bits of mask in the byte at offset at of the file.
+  (def- flip! ((path str) (at i64) (mask i64)) -> bool !ffi
+    (k/scope
+      (let ((fd (c-open path 2)) (b (k/zbuf 1)))
+        (k/chk! (cat "open " path) (fx>= fd 0))
+        (a/same! "read a byte" (c-pread fd b 1 at) 1)
+        (ffi-write-u8 b 0 (fxxor (ffi-read-u8 b 0) mask))
+        (a/same! "write a byte" (c-pwrite fd b 1 at) 1)
+        (a/same! "close" (c-close fd) 0))))
+
+  ;; A new tensor of n floats in host memory: its handle as text and its data.
+  (def- floats! ((st int) (n i64)) -> (pair str int) !ffi
+    (k/scope
+      (let* ((out (k/i64s '(0))) (msg (k/dirty 256 90))
+             (i (call-c-fn (c-fn (c-ptr i32 i64 bool c-ptr c-ptr u64) -> i32) (c/address "rt_alloc_slot_ex") st (g/const "DT_F32") n nil out msg 256)))
+        (k/chk! "new tensor" (fx>= i 0))
+        (cons (str (ffi-read-u64 out 0)) (c/get (c/item st "RtState.slots" i) "RtSlot.host_ptr")))))
+  (def- slot-of ((st int) (h str)) -> int !ffi
+    (call-c-fn (c-fn (c-ptr u64) -> c-ptr) (c/address "rt_lookup_handle") st (string-to-number h)))
+  (def- free-floats! ((st int) (hs (list str))) -> bool !ffi
+    (k/each (h hs)
+      (let ((i (k/low32 (/ (- (slot-of st h) (c/item st "RtState.slots" 0)) (c/size "RtState.slots")))))
+        (call-c-fn (c-fn (c-ptr i32) -> void) (c/address "rt_free_slot_idx") st i))))
+
+  ;; ---- Broadcast ----
+
+  ;; NCCL functions that count their calls: group starts in tally 0, ends in 1, broadcasts in 2 and aborts in 3.
+  (def- count! ((i i64)) -> i64 !ffi (k/tally! i (+ (k/tally i) 1)) 0)
+  (def- on-start () -> i64 !ffi (count! 0))
+  (def- on-end () -> i64 !ffi (count! 1))
+  (def- on-broadcast ((from int) (to int) (n int) (type int) (root int) (comm int) (_s int)) -> i64 !ffi
+    (k/hook-chk! "broadcast of 32 bytes in place"
+      (and (= from (+ (a/tag) 4096)) (= to from) (= n 32) (= type 1) (= root 0) (= comm (+ (a/tag) 1))))
+    (count! 2)
+    2)
+  (def- on-abort ((comm int)) -> i64 !ffi (k/hook-chk! "communicator" (= comm (+ (a/tag) 1))) (count! 3))
+  (def- on-query ((_s int)) -> i64 !ffi 0)
+
+  ;; A failed broadcast still ends its group, and then aborts the communicator.
+  (def- check-broadcast ((st int) (h str)) -> int !ffi
+    (let ((group (c/address "g_dist_groups")) (slot (slot-of st h)))
+      (c/put! (c/address "g_nccl_p2p") "RtNcclP2pApi"
+        (list "tried" 1 "p2p_ok" 1 "ncclGroupStart" (ffi-callback on-start () -> i32) "ncclGroupEnd" (ffi-callback on-end () -> i32)
+              "ncclCommAbort" (ffi-callback on-abort ((comm u64)) -> i32) "cuStreamQuery" (ffi-callback on-query ((s u64)) -> i32)))
+      (c/put! (c/address "g_nccl") "RtNcclApi"
+        (list "ncclBroadcast" (ffi-callback on-broadcast ((from u64) (to u64) (n u64) (type i32) (root i32) (comm u64) (s u64)) -> i32)))
+      (ffi-memset group 0 (c/size "RtDistGroup"))
+      (c/put! group "RtDistGroup" (list "active" 1 "owner" 0 "is_nccl" 1 "world_size" 2 "nccl_comm" (+ (a/tag) 1)))
+      (c/put! slot "RtSlot" (list "is_cuda" 1 "dev_ptr" (+ (a/tag) 4096)))
+      (t/fails! st (list "NCCL_BCAST_BATCH" "0" "0" "1" h) "ERR_DIST_NCCL" "grouped ncclBroadcast failed")
+      (a/same! "starts, ends, broadcasts, aborts" (k/listing (lambda ((i i64)) -> any (k/tally i)) 4) '(1 1 1 1))
+      (c/put! slot "RtSlot" '("is_cuda" 0 "dev_ptr" 0))
+      (c/put! group "RtDistGroup" '("active" 0))))
+
+  ;; ---- Files ----
+
+  ;; Saves tensor h of n floats as name in file.
+  (def- save! ((st int) (file str) (name str) (h str) (n i64)) -> str !ffi
+    (let ((job (t/first-word (t/does! st (list "CKPT_ASYNC_BEGIN" file "1" "0" "1" "1" "0")))))
+      (t/does! st (list "CKPT_ASYNC_ADD" job name h (str n) "0"))
+      (t/does! st (list "CKPT_ASYNC_COMMIT" job))
+      (t/does! st (list "CKPT_ASYNC_WAIT" job))))
+  ;; Opens the file and returns its number.
+  (def- load! ((st int) (file str)) -> str !ffi (t/first-word (t/does! st (list "CKPT_LOAD_OPEN" file))))
+  (def- verify! ((st int) (id str)) -> str !ffi (t/does! st (list "CKPT_LOAD_VERIFY" id)))
+  (def- end! ((st int) (id str)) -> bool !ffi (progn (t/does! st (list "CKPT_LOAD_CLOSE" id)) t))
+  ;; The request for the first n floats of tensor name.
+  (def- slice ((id str) (name str) (h str) (n i64)) -> (list str) (list "CKPT_LOAD_SLICE" id name h "0" "0" (str n)))
+  ;; Floats i to n - 1 at p must be zeros.
+  (def- zeros! ((what str) (p int) (i i64) (n i64)) -> bool !ffi (k/chk! what (k/filled? p 0 (fx* 4 i) (fx* 4 n))))
+
+  ;; A small file: the first slice verifies it. A changed byte is found in the step (24), in a name (64) and in the data (196), before
+  ;; or after a check of the whole file. h1 has the data at p1, and h2 takes them at p2.
+  (def- check-changes ((st int) (path str) (h1 str) (h2 str) (p1 int) (p2 int)) -> bool !ffi
+    (save! st "w2c.ckpt" "w" h1 8)
+    (let ((id (load! st "w2c.ckpt")))
+      (t/does! st (slice id "w" h2 8))
+      (k/chk! "slice without a check first" (k/same-bytes? p1 p2 32))
+      (end! st id))
+    (k/each (at '(24 64 196))
+      (flip! path at 85)
+      (let ((id (load! st "w2c.ckpt")))
+        (t/fails! st (if (= at 196) (slice id "w" h2 8) (list "CKPT_LOAD_VERIFY" id)) "ERR_IO" "checksum mismatch")
+        (end! st id))
+      (flip! path at 85))
+    (k/fill-byte! p2 0 32)
+    (let ((id (load! st "w2c.ckpt")))
+      (verify! st id)
+      (flip! path 196 51)
+      (t/fails! st (slice id "w" h2 8) "ERR_IO" "TOCTOU")
+      (zeros! "nothing was copied" p2 0 8)
+      (flip! path 196 51)
+      (end! st id)))
+
+  ;; 128 KiB of data, whose second half changes after the check: the first 64 KiB arrive and nothing else. A packed copy of the target
+  ;; is out of date from then on.
+  (def- check-late-change ((st int) (dir str)) -> bool !ffi
+    (let* ((from (floats! st 32768)) (to (floats! st 32768)) (packed (floats! st 64)) (p1 (cdr from)) (p2 (cdr to)) (target (string-to-number (car to)))
+           (find (lambda () -> int
+                   (c-find-pack (c/address "rt_wpack_reg") (c/size "RtWPackReg") st (c/get st "RtState.handle_seed") target))))
+      (k/times (i 0 32768) (ffi-write-f32 p1 (fx* 4 i) (f64 (fx+ i 1))))
+      (k/fill-byte! p2 0 131072)
+      (a/same! "register a packed copy"
+               (call-c-fn (c-fn (c-ptr u64 c-ptr c-ptr u64 i32 i64 i64) -> bool) (c/address "rt_wpack_register")
+                          st target p2 0 (string-to-number (car packed)) 1 64 512) t)
+      (k/chk! "packed copy" (>= (find) 0))
+      (save! st "big2c.ckpt" "bw" (car from) 32768)
+      (let ((id (load! st "big2c.ckpt")))
+        (verify! st id)
+        (flip! (cat dir "/big2c.ckpt") 65732 119)
+        (t/fails! st (slice id "bw" (car to) 32768) "ERR_IO" "TOCTOU")
+        (k/chk! "first chunk" (k/same-bytes? p1 p2 65536))
+        (zeros! "second chunk" p2 16384 32768)
+        (k/chk! "no packed copy" (< (find) 0))
+        (end! st id))
+      (free-floats! st (list (car from) (car to) (car packed)))))
+
+  ;; A file of version 1, whose digest covers the data alone.
+  (def- check-version-1 ((st int) (path str) (h2 str) (p1 int) (p2 int)) -> bool !ffi
+    (let ((fd (c-creat path 384)) (h (c/new "RtCkptHeader")) (d (c/new "RtCkptTensorDesc")))
+      (k/chk! "create a file" (fx>= fd 0))
+      (ffi-write-bytes (c/item h "RtCkptHeader.magic" 0) 8 "ACPT0001")
+      (c/put! h "RtCkptHeader"
+        (list "version" 1 "n_tensors" 1 "step" 1 "rank" 0 "world_size" 1 "total_data_bytes" 32 "payload_hash" (c-digest (a/hx "cbf29ce484222325") p1 32)))
+      (ffi-write-bytes (c/item d "RtCkptTensorDesc.name" 0) 1 "w")
+      (c/put! d "RtCkptTensorDesc" '("dtype" 0 "global_numel" 8 "shard_numel" 8 "nbytes" 32))
+      (a/same! "written bytes" (list (c-pwrite fd h 64 0) (c-pwrite fd d 128 64) (c-pwrite fd p1 32 192) (c-close fd)) '(64 128 32 0))
+      (k/fill-byte! p2 0 32)
+      (let ((id (load! st "v1.ckpt")))
+        (verify! st id)
+        (t/does! st (slice id "w" h2 8))
+        (k/chk! "slice of version 1" (k/same-bytes? p1 p2 32))
+        (end! st id))))
+
+  ;; Every check, with files in dir.
+  (def check-files ((dir str)) -> bool (!io !ffi)
+    (let* ((st (t/open-dir! (c/new "RtState") dir)) (a (floats! st 8)) (b (floats! st 8)))
+      (k/times (i 0 8) (ffi-write-f32 (cdr a) (fx* 4 i) (f64 (fx- (fx* 3 i) 5))))
+      (k/fill-byte! (cdr b) 0 32)
+      (check-broadcast st (car a))
+      (check-changes st (cat dir "/w2c.ckpt") (car a) (car b) (cdr a) (cdr b))
+      (check-late-change st dir)
+      (check-version-1 st (cat dir "/v1.ckpt") (car b) (cdr a) (cdr b))
+      (free-floats! st (list (car a) (car b)))
+      (k/each (fn '("rt_host_pool_drain" "rt_async_ckpt_shutdown")) (call-c-fn (c-fn (c-ptr) -> void) (c/address fn) st))
+      (t/end-session! st)
+      (print "[OK] ACPT0002/0001, verify-before-slice, header/desc/payload tamper, mock NCCL groupEnd")
+      t)))

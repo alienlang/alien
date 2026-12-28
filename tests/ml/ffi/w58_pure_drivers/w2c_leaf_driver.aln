@@ -1,0 +1,182 @@
+;;; tests/ml/ffi/w58_pure_drivers/w2c_leaf_driver.aln
+;;; Calls the leaves of rt_path_wire_leaves.aln and rt_ckpt_e2e_leaves.aln through the C ABI: path guard, FP8, checkpoint
+;;; planning and the RecSys configuration. m18_w2c_ckpt_wire_fs_test.aln runs it, also under Memcheck.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w46_pure_drivers.leaf_abi :as a)
+
+;; Each leaf takes an address and a length for a buffer, and integers.
+(a/leaves "pg_as_" (normalize pipi) (precheck pipiii) (next-comp pipiii) (try-root pipipi) (match-extra-roots pipipi)
+  (check-comp piii) (reserved-leaf pii) (fmt-tmp-name pipiii) (sess-slab-bytes ii) (sess-init piii) (sess-find-owner pii)
+  (sess-rehash pipiii) (sess-remove-owner pii) (sess-op pipiii))
+(a/leaves "fp8_as_" (encode-f64-bits i) (pack-row pipipi))
+(a/leaves "ckpt_as_" (init-header pipi) (validate-header piipi) (validate-and-index-descs pipiii) (reader-find pipipi)
+  (stage-plan-add pipipi) (plan-slice pipipi) (hist-find piiii))
+(a/leaves "rse_as_" (cfg-parse-json pipi) (shard-plan-counts pipi))
+
+;; Copies text to p, without a NUL, and returns its length.
+(def- text! ((p int) (text str)) -> i64 !ffi (progn (ffi-write-bytes p (len text) text) (len text)))
+;; The leaf must refuse, which each does with a negative number.
+(def- refused! ((what str) (rc int)) -> bool !ffi (k/chk! (cat what ", not " (str rc)) (< rc 0)))
+;; Stores v in every word of size bytes from p to p + n.
+(def- fill-words! ((p int) (n i64) (step i64) (v int)) -> bool !ffi (k/times (i 0 n) (a/word! (+ p (fx* i step)) 0 v)))
+
+;; ---- Path guard ----
+
+;; Paths that normalize or not, the longest directory name, and roots that end at a slash.
+(def- check-paths () -> bool !ffi
+  (let ((in (k/zbuf 512)) (out (k/dirty 512 90)) (work (k/zbuf 8240)) (path (k/zbuf 64)) (root (k/zbuf 128)))
+    (a/same! "norm len==8" (normalize in (text! in "//tmp/./a//b/") out 512) 8)
+    (a/same! "normalized path" (list (k/cstr-at out 512) (ffi-read-u8 out 8)) '("/tmp/a/b" 0))
+    (refused! "norm rejects .." (normalize in (text! in "/tmp/../etc/passwd") out 512))
+    (text! in (cat "/tmp" (bytes-byte 0) "x"))
+    (refused! "precheck rejects NUL" (precheck in 6 (k/zbuf 32) 32 4096 255))
+    (k/fill-byte! in 97 256)
+    (text! (+ in 255) "/x")
+    (a/same! "next_comp allows 255B dir" (next-comp in 257 (k/fill-byte! out 90 512) 260 0 255) 256)
+    (k/chk! "component" (and (k/filled? out 97 0 255) (fx= (ffi-read-u8 out 255) 0) (k/filled? out 90 260 512)))
+    (text! (+ in 255) "a/x")
+    (refused! "next_comp rejects 256B dir" (next-comp in 258 out 260 0 255))
+    (a/word! work 1 1)
+    (a/same! "/tmp rejects /tmpfoo/x" (try-root path (text! path "/tmpfoo/x") root (text! root "/tmp") work 8240) 0)
+    (a/word! work 0 0)
+    (a/word! work 1 0)
+    (a/same! "extra roots /data/sub/"
+             (match-extra-roots path (text! path "/data/sub/f") root (text! root "rel:/:/data:/data/sub") work 8240) 10)
+    (a/same! "foreign session denied" (check-comp in (text! in "alien-ml-99999-1-x") 99999 0) 1)
+    (a/same! "rpc.shm reserved" (reserved-leaf out (text! out "rpc.shm") 1) 1)
+    (a/same! "fmt_tmp neg leaf -> -1" (fmt-tmp-name in -1 out 256 1 0) -1)
+    (a/same! "fmt_tmp neg out -> -1" (fmt-tmp-name in 2 out -1 1 0) -1)
+    (a/word! work 0 0)
+    (a/same! "try_root neg norm -> 0" (try-root in -1 out 4 work 8240) 0)))
+
+;; Reserves and commits 64 files of owner 202, and is refused the next one.
+(def- check-quota ((slab int) (size i64) (name int)) -> bool !ffi
+  (k/times (i 0 64)
+    (let ((n (text! name (cat "f" (str (fx/ i 10)) (str (fxmod i 10))))))
+      (a/same! (cat "quota reserve " (str i)) (sess-op slab size name n 202 2) 0)
+      (a/same! (cat "quota commit " (str i)) (sess-op slab size name n 202 5) 0)))
+  (a/same! "65th file exceeds 64-file quota -> -1" (sess-op slab size name (text! name "f64") 202 2) -1))
+
+;; Damaged owner slots and leaf links must be found, not followed. big is a slab that takes the rehash.
+(def- check-damage ((slab int) (size i64) (big int) (big-size i64) (name int)) -> bool !ffi
+  (a/same! "init slb" (sess-init slab size 4 64) 0)
+  (a/same! "slb reserve 77" (sess-op slab size name 2 77 2) 0)
+  (let* ((owners (+ slab (a/small slab 9))) (leaf-table (+ slab (a/small slab 10))) (leaves (+ slab (a/small slab 11))) (head (a/word owners 1))
+         (both! (lambda ((what str)) -> bool
+                  (a/same! (cat what " rehash -> -1") (sess-rehash slab size big big-size 8 128) -1)
+                  (a/same! (cat what " remove -> -1") (sess-remove-owner slab size 77) -1))))
+    (a/word! owners 1 999999)
+    (both! "corrupt leaf_head")
+    (a/word! owners 1 head)
+    (ffi-write-i32 leaves 20 1)
+    (both! "cyclic own_next")
+    (ffi-write-i32 leaves 20 0)
+    (k/times (i 0 128) (ffi-write-i32 leaf-table (fx* 4 i) 99999))
+    (a/same! "corrupt leaf_ht has_leaf -> -1" (sess-op slab size name 2 77 7) -1)
+    (fill-words! (+ slab 104) 8 16 77)
+    (fill-words! (+ slab 112) 8 16 9999)
+    (a/same! "corrupt owner slot find -> -1" (sess-find-owner slab size 77) -1)
+    (a/same! "corrupt owner slot op -> -1" (sess-op slab size name 2 77 6) -1)
+    (a/same! "corrupt owner slot remove -> -1" (sess-remove-owner slab size 77) -1)))
+
+;; The table of session files: reservations, growth and shrinking, and lengths that are too short.
+(def- check-sessions () -> bool !ffi
+  (let* ((n4 (k/low32 (sess-slab-bytes 4 64))) (n8 (k/low32 (sess-slab-bytes 8 128))) (s4 (k/zbuf n4)) (s8 (k/zbuf n8)) (name (k/zbuf 512)))
+    (a/same! "slab init 4/64" (sess-init s4 n4 4 64) 0)
+    (text! name "f0")
+    (k/each (r '(("op=2 reserve 101" 2) ("op=3 release_res 101" 3) ("op=2 re-reserve 101" 2) ("op=5 commit_res 101" 5)))
+      (a/same! (car r) (sess-op s4 n4 name 2 101 (nth 1 r)) 0))
+    (k/chk! "find 101" (>= (sess-find-owner s4 n4 101) 0))
+    (a/same! "grow rehash 4->8" (sess-rehash s4 n4 s8 n8 8 128) 0)
+    (check-quota s8 n8 name)
+    (a/same! "remove 202 -> 1 owner remains" (sess-remove-owner s8 n8 202) 1)
+    (a/same! "shrink rehash 8->4" (sess-rehash s8 n8 s4 n4 4 64) 0)
+    (k/chk! "101 survives shrink" (>= (sess-find-owner s4 n4 101) 0))
+    (a/same! "202 gone after remove" (sess-find-owner s4 n4 202) -1)
+    (a/same! "sfind truncated slab -> -1" (sess-find-owner s4 128 101) -1)
+    (a/same! "sop neg leaf -> -1" (sess-op s4 n4 name -1 101 2) -1)
+    (a/same! "srehash truncated old -> -1" (sess-rehash s4 128 s8 n8 8 128) -1)
+    (text! name "f0")
+    (check-damage (k/zbuf n4) n4 s8 n8 name)))
+
+;; ---- FP8 and checkpoints ----
+
+;; Lengths that are negative, the largest finite code, and halves between two codes, which go to the even one.
+(def- check-fp8 () -> bool !ffi
+  (let ((scale (k/zbuf 128)) (in (k/zbuf 64)) (out (k/zbuf 64)))
+    (a/same! "fp8 pack_row neg src -> -1" (pack-row in -1 out 4 scale 4) -1)
+    (a/same! "fp8 pack_row neg dst -> -1" (pack-row in 16 out -1 scale 4) -1)
+    (a/same! "fp8 encode 448.0->0x7E" (encode-f64-bits (a/hx "407c000000000000")) 126)
+    (a/same! "fp8 encode 1.0625, 1.1875" (list (encode-f64-bits (f64->bits 1.0625)) (encode-f64-bits (f64->bits 1.1875))) '(56 58))))
+
+;; Counts and flags that do not fit the 32-bit members of a header.
+(def- check-headers () -> bool !ffi
+  (let* ((header (k/zbuf 64)) (init (lambda ((rank int) (world int) (flags int)) -> int (init-header header 64 (k/i64s (list 0 0 7 rank world flags)) 48))))
+    (a/same! "ckpt init rejects world_size >= 2^32" (init 0 (a/bit 32) 0) -1)
+    (a/same! "ckpt init rejects rank >= 2^32" (init (a/bit 32) 2 0) -1)
+    (a/same! "ckpt init rejects flags >= 2^32" (init 0 2 (a/bit 32)) -1)
+    (a/same! "ckpt init header ok" (init 0 2 0) 64)
+    (a/same! "ckpt validate header ok" (validate-header header 64 64 (k/zbuf 16) 8) 0)))
+
+;; Descriptor i of a tensor of four floats at byte at of the data.
+(def- descriptor! ((ds int) (i i64) (name str) (at int)) -> i64 !ffi
+  (let ((d (+ ds (fx* 128 i))))
+    (text! d name)
+    (ffi-write-i32 d 64 0)
+    (k/each (r (list (cons 9 4) (cons 10 0) (cons 11 4) (cons 12 at) (cons 13 16))) (a/word! d (car r) (cdr r)))
+    0))
+
+;; An index of two tensors, then a repeated name, data past the end, and an index with a damaged count.
+(def- check-descriptors () -> bool !ffi
+  (let* ((ds (k/zbuf 256)) (index (k/zbuf 196624)) (name (k/zbuf 64)) (plan (k/zbuf 256)) (n 196624)
+         (validate (lambda ((size int)) -> int (validate-and-index-descs ds size index n 2 32))))
+    (descriptor! ds 0 "t0" 0)
+    (descriptor! ds 1 "t1" 16)
+    (a/same! "vdesc valid 2 tensors" (validate 256) 0)
+    (a/same! "rfind t1==1" (reader-find ds 256 index n name (text! name "t1")) 1)
+    (descriptor! ds 1 "t0" 16)
+    (refused! "vdesc rejects dup name" (validate 256))
+    (descriptor! ds 1 "t1" 20)
+    (refused! "vdesc rejects data OOB" (validate 256))
+    (refused! "vdesc neg descs -> <0" (validate -1))
+    (ffi-write-i32 index 8 1)
+    (ffi-write-i32 index 12 99999)
+    (a/same! "rfind corrupt hi>16384 -> -1" (reader-find ds 256 index n name (text! name "t0")) -1)
+    (a/same! "plan_slice neg descs -> -1" (plan-slice plan 152 ds -1 index n) -1)
+    (a/word! plan 0 1)
+    (a/word! plan 10 2)
+    (text! (+ plan 88) "x0")
+    (refused! "stage_plan_add neg items -> <0" (stage-plan-add plan 152 ds -1 index n))
+    (refused! "stage_plan_add short items -> <0" (stage-plan-add plan 152 ds 10 index n))))
+
+;; Job j is in row j modulo 32 of the history, whose rows have 64 bytes here.
+(def- check-history () -> bool !ffi
+  (let ((h (k/zbuf 2048)))
+    (a/word! h 40 37)
+    (ffi-write-i32 h 328 1)
+    (a/same! "hist_find job 37 -> slot 5" (hist-find h 2048 37 64 8) 5)
+    (a/same! "hist_find job 69 -> -1" (hist-find h 2048 69 64 8) -1)
+    (a/same! "hist_find neg hist -> -1" (hist-find h -1 37 64 8) -1)
+    (a/same! "hist_find state_off ovf -> -1" (hist-find h 2048 37 64 (k/imax)) -1)))
+
+;; A configuration in JSON and the counts of a shard plan.
+(def- check-recsys () -> bool !ffi
+  (let ((in (k/zbuf 256)) (config (k/zbuf 256)) (counts (k/zbuf 64)))
+    (a/same! "rse json ok" (list (cfg-parse-json in (text! in "{\"dense\": 16, \"tables\": 4, \"seed\": 0}") config 256) (a/word config 1)) '(1 16))
+    (a/same! "rse shard plan ok" (list (shard-plan-counts (k/i64s '(16 4 3 2 1 1)) 48 counts 32) (a/word counts 0)) '(1 48))))
+
+;; Every group.
+(def main () -> i64 (!io !ffi)
+  (k/scope (check-paths))
+  (k/scope (check-sessions))
+  (print "[OK] direct C-ABI path guard (255B dir, op=2/3/5, 64-file quota, grow+shrink rehash)")
+  (k/scope (check-fp8))
+  (k/scope (check-headers))
+  (k/scope (check-descriptors))
+  (k/scope (check-history))
+  (k/scope (check-recsys))
+  (print "[OK] direct C-ABI FP8 + async ckpt (u32 bounds, desc mutants, hist%32) + RecSys E2E")
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat "W2C_DIRECT_CABI_OK " (str (k/checks)) " checks"))
+  0)

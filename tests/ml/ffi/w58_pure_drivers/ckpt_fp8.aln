@@ -1,0 +1,48 @@
+;;; tests/ml/ffi/w58_pure_drivers/ckpt_fp8.aln
+;;; The FP8 format E4M3FN: every code survives decoding and encoding, and packed rows equal their elements encoded one by one.
+
+(module w58_pure_drivers.ckpt_fp8
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.c_runtime :as c)
+  (import w58_pure_drivers.ckpt_kit :as t)
+  (export check-fp8)
+
+  (a/leaves "fp8_as_" (encode-f64-bits i))
+
+  ;; The code of x.
+  (def- encode ((x f64)) -> i64 !ffi (k/low8 (encode-f64-bits (f64->bits x))))
+
+  ;; All 256 codes. The largest magnitude is a NaN and the smallest a zero, both with their sign.
+  (def- check-codes () -> bool !ffi
+    (k/times (code 0 256)
+      (let* ((v (call-c-fn (c-fn (u8) -> f32) (c/address "rt_fp8_decode") code)) (size (fxand code 127)) (sign (if (fx> code 127) (a/bit 63) 0)))
+        (cond ((fx= size 127) (a/same! (cat "NaN " (str code)) (f64->bits v) (+ sign (a/hx "7ff8000000000000"))))
+              ((fx= size 0) (a/same! (cat "zero " (str code)) (f64->bits v) sign))
+              (t nil))
+        (a/same! (cat "code " (str code)) (encode v) code))))
+
+  ;; Next state of a 32-bit xorshift generator.
+  (def- next ((x0 i64)) -> i64
+    (let* ((x (fxand (fxor x0 (fxshl x0 13)) 4294967295)) (y (fxor x (fxshr x 17)))) (fxand (fxor y (fxshl y 5)) 4294967295)))
+  ;; Fills xs with n random floats of at most 449. The product of a small integer and a float is exact before it is stored.
+  (def- fill! ((xs int) (i i64) (n i64) (x0 i64) (unit f64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let ((x (next x0))) (ffi-write-f32 xs (fx* 4 i) (f64* (f64 (fx- (fxand x 65535) 32768)) unit)) (fill! xs (fx+ i 1) n x unit))))
+
+  ;; Whether elements i to n - 1 of the row at xs, divided by scale, have the codes at qs.
+  (def- same-row? ((xs int) (qs int) (scale f64) (i i64) (n i64)) -> bool !ffi
+    (or (fx>= i n) (and (fx= (ffi-read-u8 qs i) (encode (f64/ (ffi-read-f32 xs (fx* 4 i)) scale))) (same-row? xs qs scale (fx+ i 1) n))))
+
+  ;; Packs 2000 rows of 512 floats, and compares the first 64.
+  (def- check-rows () -> bool (!io !ffi)
+    (let* ((rows 2000) (cols 512) (n (fx* rows cols)) (xs (k/buf (fx* 4 n))) (qs (k/buf n)) (scale (k/f32s '(0.0))) (unit (k/f32s '(0.0137)))
+           (_f (fill! xs 0 n 2654435769 (ffi-read-f32 unit 0))) (start (t/now-us)))
+      (k/times (r 0 rows)
+        (let ((x (+ xs (fx* 4 (fx* r cols)))) (q (+ qs (fx* r cols))))
+          (call-c-fn (c-fn (c-ptr i64 c-ptr c-ptr) -> void) (c/address "rt_fp8_pack_row") x cols q scale)
+          (if (fx< r 64) (k/chk! (cat "codes of row " (str r)) (same-row? x q (ffi-read-f32 scale 0) 0 cols)) nil)))
+      (t/within! "FP8 2000x512 bit-exact parity & timing" start 150)))
+
+  ;; Both.
+  (def check-fp8 () -> bool (!io !ffi) (check-codes) (k/scope (check-rows))))

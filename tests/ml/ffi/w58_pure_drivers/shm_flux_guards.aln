@@ -1,0 +1,232 @@
+;;; tests/ml/ffi/w58_pure_drivers/shm_flux_guards.aln
+;;; Guards of the shared-memory channels between ranks, of the FLUX kernels and of the embedding history. The driver behind them
+;;; counts its calls, so a refused request is one that also moved nothing.
+
+(module w58_pure_drivers.shm_flux_guards
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.c_runtime :as c)
+  (import w58_pure_drivers.guard_kit :as g)
+  (export check-shm-flux-guards)
+
+  (extern-c c-thread-create "pthread_create" ((out c-ptr) (attr c-ptr) (body c-ptr) (arg c-ptr)) -> i32)
+  (extern-c c-thread-join "pthread_join" ((thread u64) (result c-ptr)) -> i32)
+
+  ;; ---- Driver functions. Tallies 0 to 3 count uploads, downloads, launches and copies for the embedding history, and tallies 4
+  ;; and 5 hold the 32-bit words that those copies return. ----
+
+  ;; Counts one more in tally i and succeeds.
+  (def- count! ((i i64)) -> i64 !ffi (k/tally! i (+ (k/tally i) 1)) 0)
+  ;; Handles and device addresses have the top byte 0xb4 here.
+  (def- tagged! ((what str) (p int)) -> bool !ffi (k/hook-chk! (cat what " " (str p)) (= (u64-shr p 56) 180)))
+  (def- on-download ((_to int) (from int) (n int) (_s int)) -> i64 !ffi (tagged! "download from" from) (k/hook-chk! "download size" (> n 0)) (count! 1))
+  (def- on-upload ((to int) (_from int) (n int) (_s int)) -> i64 !ffi (tagged! "upload to" to) (k/hook-chk! "upload size" (> n 0)) (count! 0))
+  (def- on-word ((_s int) (_p int) (_v int) (_flags int)) -> i64 !ffi 0)
+  (def- on-sync ((_s int)) -> i64 !ffi 0)
+  (def- on-destroy ((comm int)) -> i64 !ffi (tagged! "communicator" comm) 0)
+  (def- on-launch ((f int) (_gx int) (_gy int) (_gz int) (_bx int) (_by int) (_bz int) (_shared int) (_s int) (args int) (_extra int)) -> i64 !ffi
+    (tagged! "kernel" f)
+    (tagged! "first parameter" (ffi-read-u64 (ffi-read-ptr args 0) 0))
+    (count! 2))
+  ;; The step of the optimizer is at 1000 and the base of the history at 2000, in hexadecimal digits.
+  (def- on-read ((to int) (from int) (n int)) -> i64 !ffi
+    (let ((i (cond ((= from (+ (a/tag) 4096)) 4) ((= from (+ (a/tag) 8192)) 5) (t -1))))
+      (k/hook-chk! "read of one word of the history" (and (fx> i 0) (= n 4)))
+      (k/w32! to 0 (k/low32 (k/tally i)))
+      (count! 3)))
+
+  ;; A session with this driver, also in the globals of the runtime.
+  (def- session! () -> int !ffi
+    (let ((st (g/session)) (word (ffi-callback on-word ((s u64) (p u64) (v u64) (flags u32)) -> i32)))
+      (c/put! (c/address "g_hrg") "g_hrg" (list "wait64" word "write64" word))
+      (c/put! (c/address "g_nccl") "RtNcclApi" (list "loaded" 1 "ncclCommDestroy" (ffi-callback on-destroy ((comm u64)) -> i32)))
+      (c/put! st "RtState"
+        (list "cu.cuMemcpyDtoHAsync_v2" (ffi-callback on-download ((to u64) (from u64) (n u64) (s u64)) -> i32)
+              "cu.cuMemcpyHtoDAsync_v2" (ffi-callback on-upload ((to u64) (from u64) (n u64) (s u64)) -> i32)
+              "cu.cuStreamSynchronize" (ffi-callback on-sync ((s u64)) -> i32)
+              "cu.cuMemcpyDtoH_v2" (ffi-callback on-read ((to u64) (from u64) (n u64)) -> i32)
+              "cu.cuLaunchKernel" (ffi-callback on-launch ((f u64) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32)
+                                                           (s u64) (args u64) (extra u64)) -> i32)))))
+
+  ;; ---- Host reductions ----
+
+  ;; The sum of -0.0 and -0.0 in 16-bit floats is -0.0, in the vector loop and in the elements behind it.
+  (def- check-reduction () -> bool !ffi
+    (let* ((ch (c/new "RtHrChan")) (n (fx* 3 (fx* (g/const "RT_HR_DEPTH") (g/const "RT_HR_MAX_CHUNK")))) (map (k/zbuf (fx+ (g/const "RT_HR_CTL") n))))
+      (c/put! ch "RtHrChan" (list "W" 2 "map" map))
+      (k/each (rank '(0 1))
+        (let ((p (+ map (call-c-fn (c-fn (c-ptr i32 u64) -> u64) (c/address "rt_hr_slot_off") ch rank 0))))
+          (k/times (i 0 24) (ffi-write-u16 p (fx* 2 i) 32768))))
+      (call-c-fn (c-fn (c-ptr u64 bool f32 u64 u64) -> void) (c/address "rt_hr_reduce") ch 0 t 1.0 0 24)
+      (let ((out (+ map (call-c-fn (c-fn (c-ptr u64) -> u64) (c/address "rt_hr_out_off") ch 0))))
+        (k/times (i 0 24) (a/same! (cat "sum " (str i) " of negative zeros") (ffi-read-u16 out (fx* 2 i)) 32768)))))
+
+  ;; A wait of at most 500 ms ends soon after another thread reports a fault.
+  (def- check-wait () -> bool !ffi
+    (let* ((flags (k/zbuf 2)) (thread (k/buf 8)) (now (lambda () -> int (call-c-fn (c-fn () -> i64) (c/address "rt_fx_now_ns")))))
+      (a/same! "fault thread" (c-thread-create thread 0 (c/address "w58_late_fault") (+ flags 1)) 0)
+      (let* ((start (now))
+             (done (call-c-fn (c-fn (c-ptr u64 u64 c-ptr c-ptr) -> bool) (c/address "rt_dma_wait_u64") (k/zbuf 8) 1 (+ start 500000000) flags (+ flags 1)))
+             (ns (- (now) start)))
+        (a/same! "fault thread ends" (c-thread-join (ffi-read-u64 thread 0) 0) 0)
+        (a/same! "wait for a word that never changes" done nil)
+        (k/chk! (cat "fault seen after " (str ns) " ns") (< ns 250000000)))))
+
+  ;; Names of shared memory that another rank may send.
+  (def- check-names () -> bool !ffi
+    (k/each (r '(("/alien-ok" t) ("noslash" nil) ("/alien-a/b" nil) ("/alien-//x" nil) ("/a/b" nil) ("/" nil) ("" nil) ("//x" nil)))
+      (a/same! (cat "name " (car r))
+               (call-c-fn (c-fn (c-str c-str) -> bool) (c/address "rt_dma_shm_name_ok") (car r) "/alien-") (nth 1 r))))
+
+  ;; ---- Context-parallel transfers ----
+
+  ;; Channel 0, whose maps are ready, and process group 0 of four ranks. This is rank 1.
+  (def- channel () -> int !ffi (c/address "g_dma"))
+  (def- group () -> int !ffi (c/address "g_dist_groups"))
+  (def- revive! () -> int !ffi (c/put! (group) "RtDistGroup" (list "aborted" 0 "nccl_comm" (+ (a/tag) 4660))))
+  (def- open-channel! ((st int)) -> int !ffi
+    (let ((ready (g/const "RT_DMA_READY")) (ch (channel)))
+      (ffi-memset ch 0 (c/size "RtDmaChan"))
+      (ffi-memset (group) 0 (c/size "RtDistGroup"))
+      (c/put! (group) "RtDistGroup"
+        '("active" 1 "owner" 0 "pg_id" 0 "rank" 1 "world_size" 4 "is_nccl" 1 "timeout_ms" 2000 "send_fd" -1 "recv_fd" -1))
+      (revive!)
+      (c/put! ch "RtDmaChan"
+        (list "state" ready "cp_state" ready "st" st "W" 4 "rank" 1 "cp_kv_stride" 4096 "cp_dkv_stride" 4096
+              "map" (k/zbuf (g/const "RT_DMA_CTL_BYTES")) "cp_map" (k/zbuf 81920)))))
+
+  ;; Asks for a transfer of the tensors hs.
+  (def- transfer ((st int) (op i64) (slot i64) (step i64) (hs (list int))) -> (list any) !ffi
+    (g/reply
+      (lambda ((code int) (msg int)) -> any
+        (call-c-fn (c-fn (c-ptr i32 i32 i32 i32 i32 i32 i32 c-ptr c-str c-ptr c-ptr u64) -> bool) (c/address "rt_dma_cp_xfer")
+                   st op 0 slot step 0 0 (len hs) (if (null hs) 0 (k/i64s hs)) "CP" code msg 256))))
+  ;; Steps of the gradient channel, uploads and downloads so far.
+  (def- moved () -> (list int) !ffi (list (c/get (channel) "RtDmaChan.cp_dkv_seq") (k/tally 0) (k/tally 1)))
+  ;; The transfer must fail with this code and message, and move nothing.
+  (def- stays! ((st int) (what str) (op i64) (slot i64) (step i64) (hs (list int)) (code str) (part str)) -> bool !ffi
+    (let ((before (moved)))
+      (g/refused! what (transfer st op slot step hs) nil code part)
+      (a/same! (cat what " moves nothing") (moved) before)))
+
+  ;; Operations 0 to 4 put, get and finish keys and values, and put and get their gradients. h is a tensor of 64 bytes of floats.
+  (def- check-transfers ((st int) (h int) (stale int) (half int)) -> bool !ffi
+    (let ((bad "ERR_INVALID_ARG") (two (list h h)))
+      (stays! st "put with a stale second tensor" 3 0 1 (list h stale) "ERR_STALE_HANDLE" "bad tensor slot 1")
+      (stays! st "gradient for this rank" 3 1 1 two bad "invalid src/dst/step")
+      (stays! st "gradient for rank 2 in step 1" 3 2 1 two bad "invalid src/dst/step")
+      (stays! st "gradient in step 4 of 3" 3 0 4 two bad "invalid src/dst/step")
+      (stays! st "gradient with a 16-bit tensor" 3 0 1 (list h half) bad "bad tensor slot 1")
+      (c/put! (channel) "RtDmaChan" '("cp_dkv_stride" 96))
+      (stays! st "gradients larger than their slot" 3 0 1 two bad "bad tensor slot 1")
+      (c/put! (channel) "RtDmaChan" '("cp_dkv_stride" 4096))
+      (stays! st "keys with a stale second tensor" 0 0 0 (list h stale) "ERR_STALE_HANDLE" "bad tensor slot 1")
+      (stays! st "get before any put" 1 0 0 two bad "missing prerequisite")
+      (stays! st "finish before any put" 2 0 0 nil bad "missing prerequisite")
+      (g/refused! "gradient sum without its thread"
+        (g/reply (lambda ((code int) (msg int)) -> any
+                   (call-c-fn (c-fn (c-ptr i32 i32 u64 c-ptr c-ptr u64) -> bool) (c/address "rt_dma_cp_dkv_start") st 0 1 0 code msg 256)))
+        nil bad "SHM_CP_DKV_START")
+      (stays! st "gradient get before its sum" 4 0 0 two bad "missing prerequisite")
+      (g/accepted! "gradients of four tensors" (transfer st 3 2 1 (list h h h h)) t)
+      (a/same! "one step, four copies" (moved) '(1 0 4))
+      (g/accepted! "keys and values" (transfer st 0 0 0 two) t)
+      (a/same! "two more copies" (moved) '(1 0 6))
+      (g/accepted! "finish" (transfer st 2 0 0 nil) t)))
+
+  ;; A channel that saw a fault refuses everything and aborts its group.
+  (def- check-faults ((st int) (h int) (out int)) -> bool !ffi
+    (let ((prepare (lambda ((kv i64)) -> any
+                     (let ((ready (k/i32s '(1))))
+                       (g/refused! (cat "prepare " (str kv) " bytes after a fault")
+                         (g/reply (lambda ((code int) (msg int)) -> any
+                                    (call-c-fn (c-fn (c-ptr i32 u64 u64 c-ptr c-ptr c-ptr u64) -> bool) (c/address "rt_dma_cp_prepare")
+                                               st 0 kv 4096 ready code msg 256)))
+                         nil "ERR_DIST_TIMEOUT" "faulted")
+                       (a/same! "not ready" (k/i32-at ready 0) 0)))))
+      (c/put! (channel) "RtDmaChan" '("ag_fault" 1))
+      (a/same! "sync after a fault" (call-c-fn (c-fn (c-ptr c-ptr) -> bool) (c/address "rt_dma_sync_chan") st (channel)) nil)
+      (g/refused! "gather after a fault"
+        (g/reply (lambda ((code int) (msg int)) -> any
+                   (call-c-fn (c-fn (c-ptr i32 u64 u64 i32 i32 c-ptr c-ptr u64) -> bool) (c/address "rt_dma_ag_async") st 0 h out 0 0 code msg 256)))
+        nil "ERR_DIST_TIMEOUT" "faulted")
+      (revive!)
+      (c/put! (channel) "RtDmaChan" '("ag_fault" 0 "cp_fault" 1))
+      (prepare 4096)
+      (prepare 8192)
+      (c/put! (channel) "RtDmaChan" '("cp_fault" 0))
+      (revive!)
+      t))
+
+  ;; ---- FLUX ----
+
+  ;; Kernels and scratch memory of the FLUX verbs.
+  (def- open-flux! ((st int)) -> int !ffi
+    (let ((fx (c/new "RtFlxState")))
+      (k/times (i 0 (g/const "RT_FLX_NFN")) (ffi-write-u64 (c/item fx "RtFlxState.fn" i) 0 (+ (a/tag) (fx+ 262144 i))))
+      (c/put! fx "RtFlxState" (list "attn_fn_bm128" (+ (a/tag) 327680) "attn_fn_bm64" (+ (a/tag) 327681) "scratch" (+ (a/tag) 9437184) "scratch_bytes" 1048576))
+      (c/put! st "RtState" (list "cu.flux" fx))))
+
+  ;; A verb must launch n kernels, or be refused for the text x of its last number.
+  (def- launches! ((st int) (fn str) (words (list str)) (n i64)) -> bool !ffi
+    (let ((before (k/tally 2)))
+      (g/accepted! (cat fn " " (str words)) (g/ask-verb fn st words) 1)
+      (a/same! (cat "launches of " fn) (- (k/tally 2) before) n)))
+  (def- stops! ((st int) (fn str) (words (list str)) (x str)) -> bool !ffi
+    (let ((before (k/tally 2)))
+      (g/invalid! (cat fn " with " x) (g/ask-verb fn st (append words (list x))) "bad args")
+      (a/same! (cat "launches of " fn) (k/tally 2) before)))
+
+  ;; Scales and epsilons without a finite 32-bit value. h is a list of tensors from slot 2 on.
+  (def- check-flux ((st int) (h (list str))) -> bool !ffi
+    (let* ((h2 (nth 0 h)) (h3 (nth 1 h)) (h6 (nth 2 h)) (h7 (nth 3 h)) (h8 (nth 4 h)) (h9 (nth 5 h)) (h10 (nth 6 h)) (h11 (nth 7 h))
+           (attention (list h2 "384" h3 "128" "1" "1")) (norm (list h2 "64" h3 "64" h8 h9 h10 h11 "64" "1" "64"))
+           (group-norm (list h2 h3 h8 h9 "32" "32" "32" "0" "0")))
+      (stops! st "rt_flx_attn_qkv" attention "1e300")
+      (stops! st "rt_flx_attn_qkv" attention "2.36e38")
+      (launches! st "rt_flx_attn_qkv" (append attention '("0.125")) 1)
+      (k/each (x '("1e39" "1e300"))
+        (stops! st "rt_flx_qknorm_rope_inplace" (list h2 "256" h8 h9 h6 h7 "1" "1" "4" "0") x)
+        (stops! st "rt_flx_qknorm_rope" (list h2 "384" h8 h9 h6 h7 h10 h11 h3 "1" "1" "4" "0") x)
+        (stops! st "rt_flx_ln_mod" norm x)
+        (stops! st "rt_flx_gn" group-norm x))
+      (launches! st "rt_flx_ln_mod" (append norm '("1e-6")) 1)
+      (launches! st "rt_flx_gn" (append group-norm '("1e-6")) 3)))
+
+  ;; ---- Embedding history ----
+
+  ;; Checks the bounds of a history of 16 steps, whose optimizer has made step steps since base. positive asks for a first step.
+  (def- check-history ((st int)) -> bool !ffi
+    (k/each (r (list (list 1.0e30 0 t nil) (list 10.0 -2147483648 t nil) (list (k/nan) 0 t nil) (list -1.0 0 nil nil)
+                     (list 2147483648.0 0 t nil) (list 10.0 -1 t nil) (list 20.0 4 t nil) (list 5.0 4 t t)))
+      (let* ((bits (k/f32s (list (car r)))) (what (cat "history from " (str (nth 1 r)) " at step " (str (car r)))) (before (k/tally 3)))
+        (k/tally! 4 (k/w32 bits 0))
+        (k/tally! 5 (k/low32 (nth 1 r)))
+        (let ((got (g/reply (lambda ((code int) (msg int)) -> any
+                              (call-c-fn (c-fn (c-ptr u64 u64 i32 bool c-str c-ptr c-ptr u64) -> bool) (c/address "rt_pt_emb_check_hist_eager")
+                                         st (+ (a/tag) 4096) (+ (a/tag) 8192) 16 (if (nth 2 r) t nil) "T" code msg 256)))))
+          (if (nth 3 r) (g/accepted! what got t) (g/refused! what got nil "ERR_INVALID_ARG" "history overflow"))
+          (a/same! "both words read" (- (k/tally 3) before) 2)))))
+
+  ;; Puts a tensor of n elements into slot i, at i times gap. Returns its handle.
+  (def- tensor! ((st int) (i i64) (dtype str) (n i64) (gap i64)) -> str !ffi (g/tensor! st i dtype n (+ (a/tag) (fx* gap i)) nil))
+
+  ;; Every guard. The session's pool of streams is the only block that the runtime allocates.
+  (def check-shm-flux-guards () -> bool !ffi
+    (k/scope (check-reduction))
+    (k/scope (check-wait))
+    (check-names)
+    (let* ((st (session!)) (_c (open-channel! st)) (h (g/handle 1)))
+      (k/each (r '((1 "DT_F32" 16) (4 "DT_BF16" 32) (5 "DT_F32" 64))) (tensor! st (car r) (nth 1 r) (nth 2 r) 65536))
+      (check-transfers st h (g/handle 2) (g/handle 4))
+      (check-faults st h (g/handle 5))
+      (open-flux! st)
+      (check-flux st
+        (k/listing (lambda ((i i64)) -> any
+                     (let ((r (nth i '((2 "DT_BF16" 524288) (3 "DT_BF16" 524288) (6 "DT_F32" 262144) (7 "DT_F32" 262144) (8 "DT_BF16" 524288)
+                                       (9 "DT_BF16" 524288) (10 "DT_BF16" 524288) (11 "DT_BF16" 524288)))))
+                       (tensor! st (car r) (nth 1 r) (nth 2 r) 1048576))) 8))
+      (check-history st)
+      (ffi-memset (channel) 0 (c/size "RtDmaChan"))
+      (k/take-back! (c/get st "RtState.streams_state"))
+      t)))

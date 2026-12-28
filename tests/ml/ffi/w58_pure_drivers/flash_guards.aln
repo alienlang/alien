@@ -1,0 +1,195 @@
+;;; tests/ml/ffi/w58_pure_drivers/flash_guards.aln
+;;; Guards of the FP4 kernels, of FlashAttention with 128-row blocks on Blackwell, and of the norms in the BF16 transformer kernels:
+;;; sizes whose products wrap, outputs inside inputs, misaligned tensors, and scales without a usable 32-bit value. Good requests
+;;; must launch.
+
+(module w58_pure_drivers.flash_guards
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.c_runtime :as c)
+  (import w46_pure_drivers.fake_cuda :as cuda)
+  (import w58_pure_drivers.guard_kit :as g)
+  (export check-flash-guards)
+
+  ;; ---- A driver whose handles and addresses all have the top byte 0xb4. Tally 0 counts kernels, 1 is the last one launched,
+  ;; 2 counts launches, 3 the modules that are loaded and 4 the blocks that the runtime holds. ----
+
+  (def- module-handle () -> int (cuda/handle "1234"))
+  (def- kernel ((i int)) -> int (+ (cuda/handle "400000") i))
+
+  ;; A GPU with compute capability 10.3 and 64 KiB for every other question.
+  (def- on-attribute ((out int) (what int) (_dev int)) -> i64 !ffi
+    (ffi-write-i32 out 0 (cond ((= what 75) 10) ((= what 76) 3) (t 65536)))
+    0)
+  (def- on-load ((out int) (image int) (_n int) (_keys int) (_values int)) -> i64 !ffi
+    (k/hook-chk! "module text" (not (= image 0)))
+    (ffi-write-u64 out 0 (module-handle))
+    (k/tally! 3 (+ (k/tally 3) 1))
+    0)
+  (def- on-unload ((m int)) -> i64 !ffi (cuda/one-of! "module" m (list (module-handle))) (k/tally! 3 (- (k/tally 3) 1)) 0)
+  (def- on-function ((out int) (m int) (name int)) -> i64 !ffi
+    (cuda/one-of! "module" m (list (module-handle)))
+    (k/hook-chk! "kernel name" (fx> (len (k/cstr-at name 256)) 0))
+    (ffi-write-u64 out 0 (kernel (k/tally! 0 (+ (k/tally 0) 1))))
+    0)
+  (def- on-launch ((f int) (gx int) (gy int) (gz int) (_bx int) (_by int) (_bz int) (_shared int) (s int) (args int) (extra int)) -> i64 !ffi
+    (k/hook-chk! "known kernel" (and (> f (kernel 0)) (<= f (kernel (k/tally 0)))))
+    (k/hook-chk! "launch geometry" (and (> gx 0) (> gy 0) (> gz 0) (= extra 0)))
+    (cuda/one-of! "launch stream" s (list (cuda/handle "2")))
+    (cuda/owned! "first parameter" (ffi-read-u64 (ffi-read-ptr args 0) 0) 1)
+    (k/tally! 1 (- f (kernel 0)))
+    (k/tally! 2 (+ (k/tally 2) 1))
+    0)
+  (def- on-alloc ((out int) (n int)) -> i64 !ffi (ffi-write-u64 out 0 (cuda/allocate! n)) (k/tally! 4 (+ (k/tally 4) 1)) 0)
+  (def- on-free ((p int)) -> i64 !ffi (cuda/release! p) (k/tally! 4 (- (k/tally 4) 1)) 0)
+  (def- on-sync ((s int)) -> i64 !ffi (cuda/one-of! "stream" s (list (cuda/handle "2"))) 0)
+
+  ;; A session with this driver.
+  (def- session! () -> int !ffi
+    (cuda/reset!)
+    (c/put! (g/session) "RtState"
+      (list "cu.stream" (cuda/handle "2") "cu.max_smem_per_block_optin" 227328
+            "cu.cuDeviceGetAttribute" (ffi-callback on-attribute ((out u64) (what i32) (dev i32)) -> i32)
+            "cu.cuModuleLoadDataEx" (ffi-callback on-load ((out u64) (image u64) (n u32) (keys u64) (values u64)) -> i32)
+            "cu.cuModuleGetFunction" (ffi-callback on-function ((out u64) (m u64) (name u64)) -> i32)
+            "cu.cuModuleUnload" (ffi-callback on-unload ((m u64)) -> i32)
+            "cu.cuLaunchKernel" (ffi-callback on-launch ((f u64) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32)
+                                                         (s u64) (args u64) (extra u64)) -> i32)
+            "cu.cuMemAlloc_v2" (ffi-callback on-alloc ((out u64) (n u64)) -> i32)
+            "cu.cuMemFree_v2" (ffi-callback on-free ((p u64)) -> i32)
+            "cu.cuStreamSynchronize" (ffi-callback on-sync ((s u64)) -> i32))))
+
+  ;; ---- Requests ----
+
+  ;; Launches since the last question.
+  (def- launches! () -> int !ffi (let ((n (k/tally 2))) (k/tally! 2 0) n))
+  ;; The reply r must be good after a launch, or a refusal without one.
+  (def- runs! ((what str) (r (list any)) (good any)) -> bool !ffi
+    (g/accepted! what r good)
+    (k/chk! (cat what " launches") (> (launches!) 0)))
+  (def- stops! ((what str) (r (list any)) (bad any) (code str) (part str)) -> bool !ffi
+    (g/refused! what r bad code part)
+    (a/same! (cat what " launches nothing") (launches!) 0))
+  (def- wrong! ((what str) (r (list any)) (part str)) -> bool !ffi (stops! what r -1 "ERR_INVALID_ARG" part))
+  ;; The reply r must leave the request to other kernels.
+  (def- declines! ((what str) (r (list any))) -> bool !ffi
+    (g/accepted! what r 0)
+    (a/same! (cat what " launches nothing") (launches!) 0))
+
+  ;; Asks fn, a handler with the arguments (session, number, words, count, code, message, size).
+  (def- ask-fp4 ((st int) (op i64) (words (list str))) -> (list any) !ffi
+    (g/reply (lambda ((code int) (msg int)) -> any
+               (call-c-fn (c-fn (c-ptr i32 c-ptr i32 c-ptr c-ptr u64) -> i32) (c/address "rt_fp4_kernel_verb") st op (c/argv words) (len words)
+                          code msg 256))))
+  (def- ask-norm ((st int) (kind i64) (words (list str))) -> (list any) !ffi
+    (let ((line (append '("V1" "1") words)))
+      (g/reply (lambda ((code int) (msg int)) -> any
+                 (call-c-fn (c-fn (c-ptr i32 c-ptr i32 c-ptr c-ptr u64) -> bool) (c/address "rt_xf_norm_fwd") st kind (c/argv line) (len line)
+                            code msg 256)))))
+  (def- ask-fp8 ((st int) (words (list str))) -> (list any) !ffi
+    (g/reply (lambda ((code int) (msg int)) -> any
+               (call-c-fn (c-fn (c-ptr c-ptr i32 c-ptr c-ptr u64) -> i32) (c/address "rt_flash_b128_fp8_fwd_verb") st (c/argv words) (len words)
+                          code msg 256))))
+
+  ;; h1 to h7 are 16 by 32 BF16 floats, their packed values and scales, and four places for the second scale: in the values, in the
+  ;; scales, misaligned, and good.
+  (def- check-fp4 ((st int) (h (list str))) -> bool !ffi
+    (let* ((h1 (nth 0 h)) (h2 (nth 1 h)) (h3 (nth 2 h))
+           (quantize (lambda ((i i64) (rows str) (cols str)) -> (list str) (list h1 h2 h3 (str (nth i h)) rows cols)))
+           (gemm (lambda ((m str) (alpha str) (beta str)) -> (list str)
+                   (list "nvfp4" h2 h2 h3 h3 "0" h1 m "16" "32" alpha beta))))
+      (wrong! "second scale inside the values" (ask-fp4 st 3 (quantize 3 "16" "32")) "size, align or alias")
+      (wrong! "second scale inside the scales" (ask-fp4 st 3 (quantize 4 "16" "32")) "size, align or alias")
+      (wrong! "misaligned second scale" (ask-fp4 st 3 (quantize 5 "16" "32")) "size, align or alias")
+      (wrong! "quantize 2000000000 by 16384" (ask-fp4 st 3 (quantize 6 "2000000000" "16384")) "grid overflow")
+      (runs! "quantize 16 by 32" (ask-fp4 st 3 (quantize 6 "16" "32")) 1)
+      (wrong! "swizzle 2000000000 by 16384" (ask-fp4 st 2 (list "nvfp4" h2 h3 "2000000000" "16384")) "grid overflow")
+      (wrong! "product of 2147483640 rows" (g/ask-verb "rt_fp4_lt_gemm_verb" st (gemm "2147483640" "1.0" "0.0")) "bad args/dims")
+      (wrong! "product with alpha 1e39" (g/ask-verb "rt_fp4_lt_gemm_verb" st (gemm "16" "1e39" "0.0")) "bad args/dims")
+      (wrong! "product with beta 1e39" (g/ask-verb "rt_fp4_lt_gemm_verb" st (gemm "16" "1.0" "1e39")) "bad args/dims")))
+
+  ;; Words of an FP8 attention of 128 queries on the tensors h8 to h11, with the log-sums in tensor sums.
+  (def- attention ((h (list str)) (sums i64) (scale str) (v-scale str)) -> (list str)
+    (list (nth 7 h) (nth 8 h) (nth 9 h) (nth 10 h) (nth (fx- sums 1) h) "1" "1" "1" "128" "128" "128" scale v-scale "1"))
+
+  ;; Tensor 12 is good for the log-sums, and tensor 13 is misaligned.
+  (def- check-fp8 ((st int) (h (list str))) -> bool !ffi
+    (k/each (scale '("0.0" "-0.1" "1e-300" "3e38" "1e39"))
+      (wrong! (cat "attention scale " scale) (ask-fp8 st (attention h 12 scale "1.0")) "positive finite f32 qk_scale"))
+    (wrong! "value scale 1e39" (ask-fp8 st (attention h 12 "0.088388" "1e39")) "finite f32 v_scale")
+    (wrong! "misaligned log-sums" (ask-fp8 st (attention h 13 "0.088388" "1.0")) "alignment or alias")
+    (runs! "FP8 attention" (ask-fp8 st (attention h 12 "0.088388" "1.0")) 1))
+
+  ;; A shape for BF16 attention with these members.
+  (def- shape ((scale f64) (members (list any))) -> int !ffi
+    (let ((p (c/put! (c/new "RtFlashShape") "RtFlashShape" members)))
+      (ffi-write-f32 (c/item p "RtFlashShape.scale" 0) 0 scale)
+      p))
+  ;; Asks fn, a handler with the arguments (session, addresses, shape by value, code, message, size). x86-64 copies a struct of 40
+  ;; bytes behind the arguments that it passes on the stack, and the unused 0 is the last one in a register. AArch64 passes its address.
+  (def- ask-shape ((fn str) (st int) (ptrs int) (sh int)) -> (list any) !ffi
+    (a/same! "size of the shape" (c/size "RtFlashShape") 40)
+    (g/reply (lambda ((code int) (msg int)) -> any
+               (if (fx= (g/const "__aarch64__") 1)
+                 (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr u64) -> i32) (c/address fn) st ptrs sh code msg 256)
+                 (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr u64 u64 u64 u64 u64 u64 u64) -> i32) (c/address fn) st ptrs code msg 256 0
+                            (a/word sh 0) (a/word sh 1) (a/word sh 2) (a/word sh 3) (a/word sh 4))))))
+
+  ;; BF16 attention and its decoding step, which return 0 for a shape that other kernels must handle.
+  (def- check-bf16 ((st int) (ps (list int))) -> bool !ffi
+    (let* ((bs (c/get st "RtState.flash_b128_state")) (ptrs (k/i64s (append ps (list 0)))) (mine (k/tally 0)) (_k (k/tally! 0 (+ mine 4)))
+           (forward '("b" 1 "hq" 1 "hkv" 1 "sq" 128 "sk" 128 "d" 128 "causal" 1)) (decode '("sq" 1 "sk" 64 "d" 128))
+           (last! (lambda ((what str) (i i64)) -> bool (a/same! what (k/tally 1) (+ mine i)))))
+      (k/tally! 3 (+ (k/tally 3) 1))
+      (c/put! bs "RtFlashB128State"
+        (list "bf16_mod" (module-handle) "fn_bf16_bhsd" (kernel (+ mine 1)) "fn_bf16_bshd" (kernel (+ mine 2)) "fn_decode_gqa8" (kernel (+ mine 3))
+              "fn_decode_gqa16" (kernel (+ mine 4)) "cc_major" 10))
+      (k/each (scale (list 0.0 -0.1 3.0e38))
+        (declines! (cat "BF16 attention scale " (str scale)) (ask-shape "rt_flash_b128_try_bf16_fwd" st ptrs (shape scale forward))))
+      (runs! "BF16 attention" (ask-shape "rt_flash_b128_try_bf16_fwd" st ptrs (shape 0.088388 forward)) 1)
+      (last! "kernel for heads before rows" 1)
+      (declines! "decoding of 4096000000 heads"
+        (ask-shape "rt_flash_b128_try_gqa_decode" st ptrs (shape 0.088388 (append '("b" 1000000 "hq" 4096 "hkv" 512) decode))))
+      (runs! "decoding" (ask-shape "rt_flash_b128_try_gqa_decode" st ptrs (shape 0.088388 (append '("b" 4 "hq" 64 "hkv" 8) decode))) 1)
+      (last! "kernel for eight queries" 3)))
+
+  ;; Norms of 16384 floats. h14 to h17 are the input, the output, a residual and weights of 4096 floats.
+  (def- check-norms ((st int) (h (list str))) -> bool !ffi
+    (let* ((x (nth 13 h)) (y (nth 14 h)) (bad "ERR_INVALID_ARG")
+           (rms (lambda ((rows str) (cols str) (eps str)) -> (list str) (list "RMSNORM_FWD" x "0" y "0" rows cols eps))))
+      (stops! "epsilon 1e39 in 16384 columns" (ask-norm st 0 (rms "1" "16384" "1e39")) nil bad "out of f32 range")
+      (runs! "norm of 16384 columns" (ask-norm st 0 (rms "1" "16384" "1e-6")) t)
+      (stops! "epsilon 1e39" (ask-norm st 0 (rms "4" "4096" "1e39")) nil bad "out of f32 range")
+      (stops! "infinite epsilon" (ask-norm st 0 (rms "4" "4096" "inf")) nil "ERR_PARSE" "bad float arg")
+      (stops! "layer norm with epsilon 1e39"
+        (ask-norm st 2 (list "LN_FWD" x "0" "0" "0" "0" "0" y "4" "4096" "1e39")) nil bad "out of f32 range")
+      (stops! "residual norm with epsilon 1e39"
+        (ask-norm st 1 (list "RMS_RES" x (nth 15 h) "0" (nth 16 h) "0" y "0" "4" "4096" "1e39")) nil bad "out of f32 range")
+      (runs! "largest epsilon" (ask-norm st 0 (rms "4" "4096" "3.4e38")) t)))
+
+  ;; Handles of the 17 tensors, in the 13 blocks at ps.
+  (def- tensors! ((st int) (ps (list int))) -> (list any) !ffi
+    (let ((rows '((0 0 "DT_BF16" 512) (1 0 "DT_U8" 256) (2 0 "DT_U8" 512) (1 16 "DT_F32" 1) (2 16 "DT_F32" 1) (3 2 "DT_F32" 1) (3 0 "DT_F32" 1)
+                  (4 0 "DT_U8" 16384) (5 0 "DT_U8" 16384) (6 0 "DT_U8" 16384) (7 0 "DT_BF16" 16384) (8 0 "DT_F32" 128) (8 2 "DT_F32" 128)
+                  (9 0 "DT_BF16" 16384) (10 0 "DT_BF16" 16384) (11 0 "DT_BF16" 16384) (12 0 "DT_BF16" 4096))))
+      (k/listing (lambda ((i i64)) -> any
+                   (let ((r (nth i rows))) (g/tensor! st (fx+ i 1) (nth 2 r) (nth 3 r) (+ (nth (car r) ps) (nth 1 r)) t)))
+                 17)))
+
+  ;; Every guard, and then the end of its states. They must give back all that they took, and only the module of the transformer
+  ;; kernels, which belongs to the session itself, stays.
+  (def check-flash-guards () -> bool !ffi
+    (let* ((st (session!)) (sizes '(1024 256 512 16 16384 16384 16384 32768 520 32768 32768 32768 8192))
+           (ps (k/listing (lambda ((i i64)) -> any (cuda/allocate! (nth i sizes))) 13)) (h (tensors! st ps)))
+      (k/each (fn '("rt_fp4_lt_ensure_ptx" "rt_flash_b128_ensure_fp8"))
+        (g/accepted! fn (g/reply (lambda ((code int) (msg int)) -> any
+                                   (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64) -> bool) (c/address fn) st code msg 256))) t))
+      (check-fp4 st h)
+      (check-fp8 st h)
+      (check-bf16 st (c/pick ps '(4 5 6 7 8)))
+      (check-norms st h)
+      (k/each (fn '("rt_flash_b128_shutdown" "rt_fp4_lt_shutdown" "rt_cublaslt_shutdown"))
+        (call-c-fn (c-fn (c-ptr) -> void) (c/address fn) st))
+      (a/same! "modules and memory left" (list (k/tally 3) (k/tally 4)) '(1 0))
+      (k/each (p ps) (cuda/release! p))
+      t)))

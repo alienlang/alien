@@ -1,0 +1,131 @@
+;;; tests/ml/ffi/w58_pure_drivers/probe_build.aln
+;;; Builds the Alien drivers of this directory. A driver that calls static functions of the C runtime links the unmodified runtime,
+;;; compiled with every static function kept under the calling convention of the C ABI, and finds them and the struct members
+;;; through a file of facts that c_facts.aln reads from the linked program.
+
+(module w58_pure_drivers.probe_build
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+  (import ml.cabi_harness :as ch)
+  (export must-run! host-target compiler-flags objects Runtime runtime! program! leaf-program! facts! probe! memcheck-argv)
+
+  (def- here () -> str "tests/ml/ffi/w58_pure_drivers")
+
+  ;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+  (def must-run! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (str (at r 1)) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; The compiler's name for the host.
+  (def host-target () -> str !exec
+    (let ((host (s/trim (must-run! "uname" (list "uname" "-sm")))))
+      (cond
+        ((equal host "Linux x86_64") "x86-64-linux")
+        ((equal host "Linux aarch64") "aarch64-linux")
+        ((equal host "Darwin arm64") "aarch64-apple-darwin")
+        (t (error (cat "[REFUSED] no Alien object target for " host))))))
+  (def- darwin? () -> bool !exec (s/ends-with (host-target) "-darwin"))
+
+  ;; The Alien compiler.
+  (def- alien () -> str (!fs-ro !exec)
+    (str (or (sh/getenv "ALIEN_BIN") (if (sh/file-p "build/alien") "build/alien" nil) (sh/which "alien") "alien")))
+  (def- alien-run () -> str (!fs-ro !exec) (str (or (if (sh/file-p "build/alien-run") "build/alien-run" nil) (sh/which "alien-run") "alien-run")))
+
+  ;; The compiler flags, or the objects, among what the leaf builder returned.
+  (def compiler-flags ((xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((s/ends-with (car xs) ".o") (compiler-flags (cdr xs))) (t (cons (car xs) (compiler-flags (cdr xs))))))
+  (def objects ((xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((s/ends-with (car xs) ".o") (cons (car xs) (objects (cdr xs)))) (t (objects (cdr xs)))))
+
+  ;; Compiles Typed Alien-S file src to obj, which it returns.
+  (def- leaf-object! ((src str) (obj str) (flags (list str))) -> str (!fs-ro !exec)
+    (must-run! (cat "compile " src)
+      (append (list (alien) "--target" (host-target) "-O2" "--allow-static-mut" "--verify-ir") flags (list "--file" src "--out-obj" obj)))
+    obj)
+
+  ;; Linker flags for the signature that an Alien-S object expects of an imported leaf. C functions have none.
+  (def- signature-flags ((lines (list str))) -> (list str) !exec
+    (if (null lines) nil
+      (let* ((k (string-find (car lines) "xa_leafsig_" 0)) (more (signature-flags (cdr lines))))
+        (if (fx< k 0) more
+          (let ((nm (s/trim (sub (car lines) k (len (car lines))))))
+            (cons (if (darwin?) (cat "-Wl,-U,_" nm) (cat "-Wl,--defsym=" nm "=0")) more))))))
+
+  ;; A C function that returns a struct takes its address in rdi on x86-64, where it is the first argument, but in x8 on AArch64,
+  ;; which no Alien call can set. w58_struct_return(address, argument, function) hides that.
+  (def- struct-return! ((cc (list str)) (dir str)) -> str (!fs !exec)
+    (let ((base (sh/path-join dir "w58_struct_return")) (nm (if (darwin?) "_w58_struct_return" "w58_struct_return")))
+      (write-file (cat base ".s")
+        (cat "\t.text\n\t.globl " nm "\n\t.p2align 4\n" nm ":\n"
+             (if (equal (host-target) "x86-64-linux") "\tjmp *%rdx\n\t.section .note.GNU-stack,\"\",@progbits\n" "\tmov x8, x0\n\tmov x0, x1\n\tbr x2\n")))
+      (must-run! "assemble the struct return" (append cc (list "-c" (cat base ".s") "-o" (cat base ".o"))))
+      (cat base ".o")))
+
+  ;; Link inputs that every driver of the runtime needs: the state of the driver kit, that of its C layouts, and native.als.
+  (def- support! ((cc (list str)) (dir str)) -> (list str) (!fs !fs-ro !exec)
+    (let* ((leaves "tests/ml/runtime_leaves/") (native (leaf-object! (sh/path-join (here) "native.als") (sh/path-join dir "w58_native.o")
+                                                                     (list "--allow-extern-leaf" "usleep:1"))))
+      (append (list (leaf-object! (cat leaves "w18_pure_drivers/driver_state.als") (sh/path-join dir "w58_state.o") nil)
+                    (leaf-object! (cat leaves "w46_pure_drivers/fuzz_state.als") (sh/path-join dir "w58_fuzz.o") nil)
+                    native (struct-return! cc dir))
+              (signature-flags (s/split-lines (must-run! "nm -u" (list "nm" "-u" native)))))))
+
+  ;; Links driver name.aln of this directory with link, which are objects and linker flags, to dir/name-tag, which it returns.
+  (def program! ((cc (list str)) (dir str) (name str) (tag str) (link (list str))) -> str (!fs-ro !exec)
+    (let ((exe (sh/path-join dir (cat name "-" tag))))
+      (must-run! (cat "compile " name)
+        (list (alien) "--target" (host-target) "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/runtime_leaves"
+              "--file" (sh/path-join (here) (cat name ".aln")) "--out-obj" (cat exe ".o")))
+      (must-run! (cat "link " name) (append cc (list (cat exe ".o")) link (list "-o" exe "-pthread" "-ldl" "-lm")))
+      exe))
+
+  ;; Links driver name with the leaf objects leaves.
+  (def leaf-program! ((cc (list str)) (dir str) (name str) (leaves (list str))) -> str (!fs !fs-ro !exec)
+    (program! cc dir name "abi" (append leaves (support! cc dir))))
+
+  ;; The compiled runtime with what its drivers link and the text of the macros it saw.
+  (struct Runtime (obj str) (link (list str)) (macros str))
+
+  ;; xs without -march=native, with which Clang 21 cannot emit all functions of <immintrin.h>.
+  (def- without-native ((xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((equal (car xs) "-march=native") (without-native (cdr xs))) (t (cons (car xs) (without-native (cdr xs))))))
+
+  ;; Compiles runtime source src with the preprocessor flags pp and the compiler flags flags, and prepares its drivers. leaves are
+  ;; objects and linker flags.
+  (def runtime! ((cc (list str)) (dir str) (tag str) (src str) (pp (list str)) (flags (list str)) (leaves (list str))) -> Runtime (!fs !fs-ro !exec)
+    (let* ((obj (sh/path-join dir (cat "w58_runtime-" tag ".o")))
+           (from (append cc (list "-std=c11" "-I." "-Iext/ml") pp))
+           (clang (s/contains (must-run! "compiler version" (append cc (list "--version"))) "clang"))
+           (cf (if clang (without-native flags) flags))
+           (keep (if clang
+                   (ch/clang-emit-all-decls-flags cc cf)
+                   (list "-fkeep-static-functions" "-fkeep-inline-functions" "-fno-toplevel-reorder" "-fno-ipa-sra" "-fno-ipa-ra" "-fno-ipa-cp"))))
+      (must-run! (cat "compile " src)
+        (append from (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function") cf
+                keep (list "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-c" src "-o" obj)))
+      (make-Runtime obj (append (cons obj leaves) (support! cc dir)) (must-run! "list macros" (append from (list "-E" "-dM" src))))))
+
+  ;; The facts names of a linked image, one a line, as c_facts.aln describes them. debug is the file with the DWARF, and macros is
+  ;; the text of cc -E -dM.
+  (def- read-facts! ((image str) (debug str) (macros str) (names (list str))) -> str (!fs !fs-ro !exec)
+    (let ((given (cat image ".macros")) (wanted (cat image ".names")) (out (cat image ".facts")))
+      (write-file given macros)
+      (write-file wanted (string-join names "\n"))
+      (must-run! (cat "facts of " image)
+        (list (alien-run) "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers" (sh/path-join (here) "c_facts.aln") image debug given wanted out))
+      out))
+  ;; The same as text.
+  (def facts! ((image str) (macros str) (names (list str))) -> str (!fs !fs-ro !exec) (read-file (read-facts! image image macros names)))
+
+  ;; Links driver name with runtime rt, which needs the facts names. Returns the program and the file of facts.
+  (def probe! ((cc (list str)) (dir str) (name str) (tag str) (rt Runtime) (names (list str)) (ldf (list str))) -> (list str) (!fs !fs-ro !exec)
+    (let ((exe (program! cc dir name tag (append (Runtime-link rt) (if (darwin?) nil (list "-Wl,--export-dynamic")) ldf))))
+      (list exe (read-facts! exe (if (darwin?) (Runtime-obj rt) exe) (Runtime-macros rt) names))))
+
+  ;; argv under the Valgrind binary vg: no error may occur, and no block of any kind may be left. A thread that waits for another one
+  ;; in a loop needs the fair scheduler. The child of a fork reports nothing, since it still has all blocks of its parent.
+  (def memcheck-argv ((vg str) (dir str) (argv (list str))) -> (list str) (!fs-ro !exec)
+    (vgs/valgrind-argv vg dir
+      (append (list "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all" "--fair-sched=try"
+                    "--child-silent-after-fork=yes" "--quiet") argv))))

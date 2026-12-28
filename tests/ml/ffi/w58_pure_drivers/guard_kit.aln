@@ -1,0 +1,52 @@
+;;; tests/ml/ffi/w58_pure_drivers/guard_kit.aln
+;;; Sessions with made-up CUDA tensors for the guard drivers, and requests whose refusal is checked in full. Every request gets
+;;; reply buffers of its own that hold 0x5a bytes, so a code or message that the runtime did not write cannot pass.
+
+(module w58_pure_drivers.guard_kit
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.c_runtime :as c)
+  (export const session tensor! handle text reply ask-verb invalid! refused! accepted!)
+
+  ;; Value of a macro or enumerator of the runtime.
+  (def const ((nm str)) -> i64 !ffi (c/size nm))
+
+  ;; A zeroed session that claims a loaded CUDA driver without any function.
+  (def session () -> int !ffi (c/put! (c/new "RtState") "RtState" '("is_cuda" 1 "cu.loaded" 1)))
+
+  ;; Handle of generation 1 of slot i.
+  (def handle ((i i64)) -> int !ffi (call-c-fn (c-fn (i32 u64) -> u64) (c/address "rt_make_handle") i 1))
+
+  ;; Puts a CUDA tensor of n elements at device address p into slot i, and returns its handle as text. Its allocation has room for
+  ;; it, or an unknown size when that is nil.
+  (def tensor! ((st int) (i i64) (dtype str) (n i64) (p int) (sized bool)) -> str !ffi
+    (let* ((code (const dtype)) (size (fx* n (call-c-fn (c-fn (i32) -> u64) (c/address "rt_dtype_size") code))))
+      (c/put! (c/item st "RtState.slots" i) "RtSlot"
+        (list "in_use" 1 "is_cuda" 1 "gen" 1 "dtype" code "numel" n "nbytes" size "alloc_bytes" (if sized size 0) "dev_ptr" p))
+      (str (handle i))))
+
+  ;; The text in the n bytes at p, which must end there, or "" when nobody wrote them.
+  (def text ((what str) (p int) (n i64)) -> str !ffi
+    (if (k/filled? p 90 0 n) ""
+      (let ((v (k/cstr-at p n))) (if (and (< (len v) n) (= (ffi-read-u8 p (len v)) 0)) v (error (cat what " without an end: " v))))))
+
+  ;; Calls f with fresh buffers of 64 bytes for a code and 256 for a message. Returns its result and both texts.
+  (def reply ((f (fn (int int) any !ffi))) -> (list any) !ffi
+    (k/scope
+      (let* ((code (k/dirty 64 90)) (msg (k/dirty 256 90)) (r (f code msg)))
+        (list r (text "code" code 64) (text "message" msg 256)))))
+
+  ;; Asks fn, a handler with the arguments (session, words, code, message, size), for words.
+  (def ask-verb ((fn str) (st int) (words (list str))) -> (list any) !ffi
+    (reply (lambda ((code int) (msg int)) -> any
+             (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr u64) -> i32) (c/address fn) st (c/argv words) code msg 256))))
+
+  ;; The reply r must be the result bad with this code and a message that has these words.
+  (def refused! ((what str) (r (list any)) (bad any) (code str) (part str)) -> bool !ffi
+    (a/same! what (list (car r) (nth 1 r)) (list bad code))
+    (k/chk! (cat what " says " part ", not: " (str (nth 2 r))) (and (fx> (len (nth 2 r)) 0) (s/contains (str (nth 2 r)) part))))
+  ;; A refusal with -1 and ERR_INVALID_ARG.
+  (def invalid! ((what str) (r (list any)) (part str)) -> bool !ffi (refused! what r -1 "ERR_INVALID_ARG" part))
+  ;; The reply r must be the result good without a code or message.
+  (def accepted! ((what str) (r (list any)) (good any)) -> bool !ffi (a/same! what r (list good "" ""))))

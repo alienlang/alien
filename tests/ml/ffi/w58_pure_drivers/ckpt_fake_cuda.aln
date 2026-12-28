@@ -1,0 +1,160 @@
+;;; tests/ml/ffi/w58_pure_drivers/ckpt_fake_cuda.aln
+;;; A CUDA driver with queued streams for the checkpoint tests. A copy runs only when its own stream is drained, directly or through
+;;; an event, so a fence on the wrong stream or event leaves stale bytes behind. A wait first drains what its event had recorded.
+;;; Any call can be made to fail. All handles and device addresses have the top byte 0xb4, and device memory is host memory behind
+;;; such an address. The runtime calls the driver only on the thread of the test.
+
+(module w58_pure_drivers.ckpt_fake_cuda
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.c_runtime :as c)
+  (export reset! fail-at! calls compute install! install-host! copy! pending reclaim!)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; The block of tally 50. Word 0 counts the calls that can fail, 1 is the one that does, and 2 tells whether all later ones do too.
+  ;; Words 3 and 4 count operations and handles, and 5 and 6 are the host address and the size of the device memory. From word 8 on
+  ;; there are 16 objects of 2 words, a handle or address and a kind, and from word 64 on 1024 operations of 7 words: stream, event,
+  ;; how many operations a wait covers, whether a copy still has to run, and its target, source and size.
+  (def- state ((i i64)) -> int !ffi (a/word (k/tally 50) i))
+  (def- state! ((i i64) (v int)) -> i64 !ffi (a/word! (k/tally 50) i v))
+  (def- count! ((i i64)) -> i64 !ffi (let ((n (a/small (k/tally 50) i))) (state! i (fx+ n 1)) n))
+  (def- op ((i i64)) -> int !ffi (+ (k/tally 50) (fx+ 512 (fx* 56 i))))
+  (def- op-count () -> i64 !ffi (a/small (k/tally 50) 3))
+
+  ;; Starts over with device memory of n bytes behind host address p.
+  (def reset! ((p int) (n i64)) -> i64 !ffi (k/tally! 50 (k/zbuf 57856)) (state! 5 p) (state! 6 n))
+  ;; Makes call number i fail, and with sticky all later ones too. 0 makes none fail.
+  (def fail-at! ((i i64) (sticky bool)) -> i64 !ffi (state! 1 i) (state! 2 (if sticky 1 0)))
+  (def calls () -> i64 !ffi (a/small (k/tally 50) 0))
+  ;; Counts a call. Returns CUDA_ERROR_LAUNCH_FAILED or a neighbour of it when this call must fail, and else 0.
+  (def- step! () -> i64 !ffi
+    (let* ((n (fx+ (count! 0) 1)) (f (state 1))) (if (and (> f 0) (if (= (state 2) 1) (>= n f) (= n f))) 700 0)))
+
+  ;; ---- Objects: streams (1), events (2) and host memory (3) ----
+
+  (def- row ((i i64)) -> int !ffi (+ (k/tally 50) (fx+ 64 (fx* 16 i))))
+  ;; Row of object h of this kind, from i on, or -1.
+  (def- find ((h int) (kind int) (i i64)) -> i64 !ffi
+    (cond ((fx= i 16) -1) ((and (= (a/word (row i) 0) h) (= (a/word (row i) 1) kind)) i) (t (find h kind (fx+ i 1)))))
+  (def- keep! ((h int) (kind i64)) -> int !ffi
+    (let ((i (find 0 0 0)))
+      (k/hook-chk! "room for objects" (fx>= i 0))
+      (a/word! (row i) 0 h)
+      (a/word! (row i) 1 kind)
+      h))
+  (def- drop! ((what str) (h int) (kind i64)) -> i64 !ffi
+    (let ((i (find h kind 0)))
+      (k/hook-chk! (cat what " " (str h)) (and (fx>= i 0) (not (= h 0))))
+      (a/word! (row i) 0 0)
+      (a/word! (row i) 1 0)
+      0))
+  ;; Stores a new handle at out, or 0 when the call must fail.
+  (def- create! ((out int) (kind i64)) -> i64 !ffi
+    (let ((rc (step!)))
+      (ffi-write-u64 out 0 (if (fx= rc 0) (keep! (+ (a/tag) (fx* 65536 (fx+ (count! 4) 1))) kind) 0))
+      rc))
+
+  ;; The compute stream of the session, which is always there.
+  (def compute () -> int (+ (a/tag) 64))
+  (def- stream! ((s int)) -> bool !ffi (k/hook-chk! (cat "stream " (str s)) (or (= s (compute)) (fx>= (find s 1 0) 0))))
+  (def- event! ((e int)) -> bool !ffi (k/hook-chk! (cat "event " (str e)) (fx>= (find e 2 0) 0)))
+
+  ;; ---- Streams ----
+
+  ;; Appends an operation with these words.
+  (def- add! ((words (list int))) -> i64 !ffi
+    (let* ((i (count! 3)) (o (op i)))
+      (k/hook-chk! "room for operations" (fx< i 1024))
+      (k/times (j 0 7) (a/word! o j (nth j words)))
+      0))
+  ;; Runs the first end operations as far as they are on stream s.
+  (def- drain! ((s int) (end i64)) -> bool !ffi
+    (k/times (i 0 end)
+      (let ((o (op i)))
+        (if (= (a/word o 0) s)
+          (let ((covered (a/small o 2)) (live (a/word o 3)))
+            (a/word! o 2 0)
+            (a/word! o 3 0)
+            (if (fx> covered 0) (drain! (a/word (op (fx- covered 1)) 0) covered) nil)
+            (if (= live 1) (ffi-memcpy (a/word o 4) (a/word o 5) (a/small o 6)) nil))
+          nil))))
+  ;; How many of the first i operations end with the last record of event e.
+  (def- recorded ((e int) (i i64)) -> i64 !ffi (if (or (fx= i 0) (= (a/word (op (fx- i 1)) 1) e)) i (recorded e (fx- i 1))))
+
+  ;; Queues a copy of n bytes between host addresses.
+  (def copy! ((s int) (to int) (from int) (n int)) -> i64 !ffi (add! (list s 0 0 1 to from n)))
+  ;; Copies on stream s that still have to run.
+  (def pending ((s int)) -> i64 !ffi (pending-from s 0))
+  (def- pending-from ((s int) (i i64)) -> i64 !ffi
+    (if (fx= i (op-count)) 0 (fx+ (if (and (= (a/word (op i) 0) s) (= (a/word (op i) 3) 1)) 1 0) (pending-from s (fx+ i 1)))))
+
+  ;; Host address behind the n bytes at device address p.
+  (def- behind ((p int) (n int)) -> int !ffi
+    (let ((at (- p (a/tag))))
+      (k/hook-chk! (cat "device memory at " (str p)) (and (= (u64-shr p 56) 180) (>= at (state 5)) (<= (+ at n) (+ (state 5) (state 6)))))
+      at))
+
+  ;; ---- Entry points ----
+
+  (def- on-upload ((to int) (from int) (n int) (s int)) -> i64 !ffi
+    (stream! s)
+    (let ((rc (step!))) (if (fx= rc 0) (copy! s (behind to n) from n) rc)))
+  (def- on-download ((to int) (from int) (n int) (s int)) -> i64 !ffi
+    (stream! s)
+    (let ((rc (step!))) (if (fx= rc 0) (copy! s to (behind from n) n) rc)))
+  (def- on-create-stream ((out int) (_flags int)) -> i64 !ffi (create! out 1))
+  (def- on-create-event ((out int) (_flags int)) -> i64 !ffi (create! out 2))
+  (def- on-destroy-stream ((s int)) -> i64 !ffi (drop! "own stream" s 1))
+  ;; A destroyed event covers nothing any more.
+  (def- on-destroy-event ((e int)) -> i64 !ffi
+    (k/times (i 0 (op-count)) (if (= (a/word (op i) 1) e) (a/word! (op i) 1 0) nil))
+    (drop! "event" e 2))
+  (def- on-sync-stream ((s int)) -> i64 !ffi (stream! s) (let ((rc (step!))) (if (fx= rc 0) (drain! s (op-count)) nil) rc))
+  (def- on-sync-event ((e int)) -> i64 !ffi
+    (event! e)
+    (let ((rc (step!)) (n (recorded e (op-count)))) (if (and (fx= rc 0) (fx> n 0)) (drain! (a/word (op (fx- n 1)) 0) n) nil) rc))
+  (def- on-record ((e int) (s int)) -> i64 !ffi (event! e) (stream! s) (let ((rc (step!))) (if (fx= rc 0) (add! (list s e 0 0 0 0 0)) rc)))
+  (def- on-wait ((s int) (e int) (_flags int)) -> i64 !ffi
+    (stream! s)
+    (event! e)
+    (let ((rc (step!)) (n (recorded e (op-count)))) (if (and (fx= rc 0) (fx> n 0)) (add! (list s 0 n 0 0 0 0)) rc)))
+
+  ;; Host memory, which must not be freed while a copy into it may still run.
+  (def- on-host-alloc ((out int) (n int) (_flags int)) -> i64 !ffi
+    (let ((p (c-malloc n))) (k/hook-chk! "host memory" (not (= p 0))) (ffi-write-u64 out 0 (keep! p 3)) 0))
+  (def- on-host-free ((p int)) -> i64 !ffi
+    (k/times (i 0 (op-count)) (k/hook-chk! "no copy in flight" (or (= (a/word (op i) 3) 0) (= (a/word (op i) 0) (compute)))))
+    (drop! "host memory" p 3)
+    (c-free p)
+    0)
+
+  ;; Forgets all objects and frees their host memory. Returns how many there were.
+  (def reclaim! () -> i64 !ffi (reclaim-from 0))
+  (def- reclaim-from ((i i64)) -> i64 !ffi
+    (if (fx= i 16) 0
+      (let ((h (a/word (row i) 0)))
+        (if (= (a/word (row i) 1) 3) (c-free h) nil)
+        (a/word! (row i) 0 0)
+        (a/word! (row i) 1 0)
+        (fx+ (if (= h 0) 0 1) (reclaim-from (fx+ i 1))))))
+
+  ;; Puts the driver into session st, and its host memory into the checkpoint state ck.
+  (def install! ((st int)) -> int !ffi
+    (c/put! st "RtState"
+      (list "is_cuda" 1 "cu.loaded" 1 "cu.stream" (compute) "has_user_streams" 1
+            "cu.cuMemcpyDtoHAsync_v2" (ffi-callback on-download ((to u64) (from u64) (n u64) (s u64)) -> i32)
+            "cu.cuMemcpyHtoDAsync_v2" (ffi-callback on-upload ((to u64) (from u64) (n u64) (s u64)) -> i32)
+            "cu.cuStreamCreate" (ffi-callback on-create-stream ((out u64) (flags u32)) -> i32)
+            "cu.cuStreamDestroy_v2" (ffi-callback on-destroy-stream ((s u64)) -> i32)
+            "cu.cuStreamSynchronize" (ffi-callback on-sync-stream ((s u64)) -> i32)
+            "cu.cuEventCreate" (ffi-callback on-create-event ((out u64) (flags u32)) -> i32)
+            "cu.cuEventDestroy_v2" (ffi-callback on-destroy-event ((e u64)) -> i32)
+            "cu.cuEventRecord" (ffi-callback on-record ((e u64) (s u64)) -> i32)
+            "cu.cuEventSynchronize" (ffi-callback on-sync-event ((e u64)) -> i32)
+            "cu.cuStreamWaitEvent" (ffi-callback on-wait ((s u64) (e u64) (flags u32)) -> i32))))
+  (def install-host! ((ck int)) -> int !ffi
+    (c/put! ck "RtAsyncCkptState"
+      (list "cuMemHostAlloc" (ffi-callback on-host-alloc ((out u64) (n u64) (flags u32)) -> i32)
+            "cuMemFreeHost" (ffi-callback on-host-free ((p u64)) -> i32)))))

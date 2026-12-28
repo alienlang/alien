@@ -1,0 +1,175 @@
+;;; tests/ml/ffi/w58_pure_drivers/ckpt_cuda.aln
+;;; Checkpoints of a CUDA session on the driver of ckpt_fake_cuda.aln, with every driver call failing once, and the promise that the
+;;; writer thread is idle as soon as a job looks finished.
+
+(module w58_pure_drivers.ckpt_cuda
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.c_runtime :as c)
+  (import w58_pure_drivers.guard_kit :as g)
+  (import w58_pure_drivers.ckpt_kit :as t)
+  (import w58_pure_drivers.ckpt_fake_cuda :as cuda)
+  (export check-cuda check-idle)
+
+  (extern-c c-fill "w58_fill" ((p c-ptr) (n i64)) -> i64)
+  (extern-c c-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c c-trylock "pthread_mutex_trylock" ((m c-ptr)) -> i32)
+  (extern-c c-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+  (extern-c c-mutex-init "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
+  (extern-c c-mutex-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+  (extern-c c-fork "fork" () -> i32)
+  (extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+  (extern-c c-getpid "getpid" () -> i32)
+  (extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+
+  ;; The checkpoint state of session st, and its mutex.
+  (def- saver ((st int)) -> int !ffi (c/get st "RtState.ackpt_state"))
+  (def- mutex ((st int)) -> int !ffi (c/item (saver st) "RtAsyncCkptState.mu" 0))
+  (def- busy? ((st int)) -> bool !ffi (= (c/get (saver st) "RtAsyncCkptState.writer_busy") 1))
+  (def- poisoned? ((st int)) -> bool !ffi (= (c/get st "RtState.poisoned") 1))
+
+  ;; Asks for words, which may fail. Tally 21 counts the failures. Returns the reply, or nil, and the code.
+  (def- try! ((st int) (words (list str))) -> (list any) !ffi
+    (let* ((r (t/ask st words)) (ok (equal (car r) 1)))
+      (if ok nil (k/tally! 21 (+ (k/tally 21) 1)))
+      (list (if ok (nth 1 r) nil) (nth 2 r))))
+
+  ;; A session with three tensors of n bytes on the device at host address mem. Two of them are still being made from the bytes at
+  ;; made when it starts.
+  (def- session! ((dir str) (n i64) (mem int) (made int)) -> int !ffi
+    (let ((st (t/open-dir! (c/new "RtState") dir)))
+      (cuda/reset! mem (fx* 3 n))
+      (cuda/copy! (cuda/compute) mem made (fx* 2 n))
+      (cuda/install! st)
+      (k/times (i 1 4) (g/tensor! st i "DT_U8" n (+ (a/tag) mem (fx* (fx- i 1) n)) nil))
+      st))
+
+  ;; Loads b whole into the third tensor, and then 7 bytes of a over it. The bytes must be those at made.
+  (def- check-load ((st int) (n i64) (mem int) (made int)) -> bool !ffi
+    (let* ((id (t/first-word (t/does! st '("CKPT_LOAD_OPEN" "fc.ckpt")))) (h (str (g/handle 3))) (third (+ mem (fx* 2 n)))
+           (r (try! st (list "CKPT_LOAD_SLICE_MANY" id "2" "b" h "0" "0" "0" "a" h "3" "5" "7"))))
+      (if (null (car r)) t
+        (progn
+          (k/chk! "seven bytes of a" (k/same-bytes? (+ third 3) (+ made 5) 7))
+          (k/copy! (+ third 3) (+ made n 3) 7)
+          (k/chk! "all other bytes of b" (k/same-bytes? third (+ made n) n))))))
+
+  ;; Saves both tensors with pinned bytes of staging memory, in the calling thread when sync is "1". A copy left in flight must poison
+  ;; the session and say so, and one that was drained must do neither. Then waits and loads.
+  (def- save-and-load ((st int) (n i64) (pinned str) (sync str) (mem int) (made int)) -> bool !ffi
+    (try! st '("CKPT_ASYNC_STAT"))
+    (cuda/install-host! (saver st))
+    (try! st (list "CKPT_ASYNC_INIT" pinned))
+    (let* ((job (t/first-word (str (or (car (try! st (list "CKPT_ASYNC_BEGIN" "fc.ckpt" "5" "0" "1" sync "0"))) "1"))))
+           (_a (try! st (list "CKPT_ASYNC_ADD_MANY" job "2" "a" (str (g/handle 1)) "0" "0" "b" (str (g/handle 2)) "0" "0")))
+           (saved (try! st (list "CKPT_ASYNC_COMMIT" job))) (lost (null (car saved)))
+           (flying (fx> (cuda/pending (c/get (saver st) "RtAsyncCkptState.copy_stream")) 0)))
+      (a/same! "poisoned by a copy in flight" (list (poisoned? st) (and lost (equal (nth 1 saved) "ERR_SESSION_POISONED"))) (list flying flying))
+      (k/chk! "no success with a copy in flight" (or lost (not flying)))
+      (if (null (car (try! st (list "CKPT_ASYNC_WAIT" job "60000")))) nil
+        (progn
+          (c-lock (mutex st))
+          (k/chk! "idle writer after a wait" (not (busy? st)))
+          (c-unlock (mutex st))))
+      (if lost t (check-load st n mem made))))
+
+  ;; What a session can do afterwards: nothing when it is poisoned, and else another checkpoint.
+  (def- check-after ((st int)) -> bool !ffi
+    (if (poisoned? st) (t/fails! st '("CKPT_ASYNC_STAT") "ERR_SESSION_POISONED" "session is poisoned")
+      (progn (t/does! st (list "CKPT_ASYNC_COMMIT" (t/first-word (t/does! st '("CKPT_ASYNC_BEGIN" "fc2.ckpt" "6" "0" "1" "1" "0"))))) t)))
+
+  ;; Ends the state of the checkpoints as the child of a fork does, which calls no driver, or as the session does. Only a poisoned one
+  ;; may keep objects of the driver.
+  (def- close! ((st int) (forked bool)) -> bool !ffi
+    (let ((dirty (or forked (poisoned? st))))
+      (call-c-fn (c-fn (c-ptr) -> void) (c/address (if forked "rt_async_ckpt_fork_drop" "rt_async_ckpt_shutdown")) st)
+      (a/same! "no checkpoint state" (saver st) 0)
+      (k/chk! "every object given back" (or (fx= (cuda/reclaim!) 0) dirty))
+      (t/end-session! st)))
+
+  ;; One round of case c = (size pinned sync), in which driver call number bad fails. Returns how many calls there were, and whether
+  ;; the session was poisoned.
+  (def- round! ((dir str) (c (list any)) (made int) (bad i64) (sticky bool)) -> (pair i64 bool) !ffi
+    (k/scope
+      (let* ((n (car c)) (mem (k/zbuf (fx* 3 n))) (st (session! dir n mem made)) (sync (str (nth 2 c))))
+        (k/tally! 21 0)
+        (cuda/fail-at! bad sticky)
+        (save-and-load st n (str (nth 1 c)) sync mem made)
+        (a/same! (cat "failures reported in round " (str bad) " of " (str c)) (> (k/tally 21) 0) (fx> bad 0))
+        (let ((n-calls (cuda/calls)) (dirty (poisoned? st)))
+          (cuda/fail-at! 0 nil)
+          (check-after st)
+          (close! st (and (equal sync "1") (fx= bad 0)))
+          (cons n-calls dirty)))))
+  ;; Rounds bad to last. Returns how many sessions they poisoned.
+  (def- rounds! ((dir str) (c (list any)) (made int) (bad i64) (last i64) (sticky bool)) -> i64 !ffi
+    (if (fx> bad last) 0 (fx+ (if (cdr (round! dir c made bad sticky)) 1 0) (rounds! dir c made (fx+ bad 1) last sticky))))
+
+  ;; Pinned, synchronous and bounced staging: a good round, and one for each of its driver calls. Memcheck gets no failures with the
+  ;; 65 MiB that need two bounces.
+  (def- cases! ((dir str) (sticky bool)) -> i64 !ffi (cases-of! dir '((1000 "65536" "0") (1000 "0" "1") (68157440 "0" "0")) sticky))
+  (def- cases-of! ((dir str) (cs (list (list any))) (sticky bool)) -> i64 !ffi
+    (if (null cs) 0
+      (fx+ (k/scope
+             (let* ((c (car cs)) (n (fx* 2 (car c))) (made (k/buf n)) (_f (c-fill made n)) (good (round! dir c made 0 sticky)))
+               (k/chk! "enough driver calls to fail" (fx> (car good) 8))
+               (a/same! "a good round" (cdr good) nil)
+               (if (and (t/memcheck?) (fx> n 2000)) 0 (rounds! dir c made 1 (car good) sticky))))
+           (cases-of! dir (cdr cs) sticky))))
+
+  ;; Every call failing alone, and then with all calls after it. Only the second kind can keep a stream from draining so often.
+  (def check-cuda ((dir str)) -> bool (!io !ffi)
+    (let ((once (cases! dir nil)) (stuck (cases! dir t)))
+      (k/chk! (cat "sessions poisoned: " (str once) " and " (str stuck)) (fx> stuck once))
+      (print "[OK] async ckpt fake-CUDA pinned/sync/bounced staging, per-call and sticky faults, idle writer after WAIT")
+      t))
+
+  ;; ---- Idle writer ----
+
+  ;; Polls a job without a pause until it is no longer being written, and returns whether its writer then still holds the mutex mu or
+  ;; is busy, as 0 or 1. That window is short, so all arguments are ready: line is the request, pay gets the reply, notes has room
+  ;; for a code and a message, flag is the address of the busy flag, and writing that of the word.
+  (def- poll! ((ask int) (st int) (line int) (pay int) (notes int) (mu int) (flag int) (writing int)) -> i64 !ffi
+    (let ((rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32 c-ptr u64 c-ptr c-ptr u64) -> i32) ask st (ffi-read-ptr line 16) line 4 pay 256
+                         notes (+ notes 64) 256)))
+      (cond
+        ((not (fx= rc 1)) (error (cat "poll gave " (str rc))))
+        ((k/same-bytes? pay writing 7) (poll! ask st line pay notes mu flag writing))
+        ((not (fx= (c-trylock mu) 0)) 1)
+        (t (let ((busy (ffi-read-u8 flag 0))) (c-unlock mu) busy)))))
+  ;; Saves an empty checkpoint in the background and polls it.
+  (def- held-after-save ((st int)) -> i64 !ffi
+    (k/scope
+      (let* ((job (t/first-word (t/does! st '("CKPT_ASYNC_BEGIN" "idle.ckpt" "1" "0" "1" "0" "0"))))
+             (line (c/argv (list "V1" "1" "CKPT_ASYNC_POLL" job))) (pay (k/dirty 256 90)) (notes (k/dirty 320 90)) (mu (mutex st))
+             (flag (c/item (saver st) "RtAsyncCkptState.writer_busy" 0)) (ask (c/address "rt_cuda_async_ckpt_try_dispatch"))
+             (writing (k/cstr "writing"))
+             (_c (t/does! st (list "CKPT_ASYNC_COMMIT" job))) (held (poll! ask st line pay notes mu flag writing)))
+        (a/same! (cat "job " job) (t/first-word (g/text "reply" pay 256)) "done")
+        held)))
+  ;; The same question from the child of a fork, which gets a copy of the mutex at fresh when the old one is held. The child answers
+  ;; with the signal that ends it, SIGKILL for an idle writer, because Memcheck replaces the status of an exit.
+  (def- held-in-child ((st int) (fresh int)) -> i64 !ffi
+    (let ((pid (c-fork)))
+      (k/chk! "fork" (fx>= pid 0))
+      (if (fx= pid 0)
+        (c-kill (c-getpid) (if (call-c-fn (c-fn (c-ptr c-ptr) -> bool) (c/address "rt_async_ckpt_fork_check_busy") st fresh) 15 9))
+        (k/scope
+          (let ((status (k/i32s '(0))))
+            (a/same! "wait for the child" (c-waitpid pid status 0) pid)
+            (if (fx= (fxand (k/i32-at status 0) 127) 9) 0 1))))))
+
+  ;; Once a poll shows that a job is finished, neither the flag nor the mutex may still be held by the writer: the child of a fork at
+  ;; that moment would inherit it.
+  (def check-idle ((dir str)) -> bool (!io !ffi)
+    (let ((st (t/open-dir! (c/new "RtState") dir)) (fresh (k/buf (c/size "RtAsyncCkptState.mu"))))
+      (a/same! "fresh mutex" (c-mutex-init fresh 0) 0)
+      (k/tally! 22 0)
+      (k/times (i 0 (if (t/memcheck?) 400 20000))
+        (k/tally! 22 (+ (k/tally 22) (held-after-save st) (if (fx= (fxmod i 100) 0) (held-in-child st fresh) 0))))
+      (a/same! "finished jobs with a busy writer" (k/tally 22) 0)
+      (c-mutex-destroy fresh)
+      (call-c-fn (c-fn (c-ptr) -> void) (c/address "rt_async_ckpt_shutdown") st)
+      (t/end-session! st)
+      (print "[OK] a finished async ckpt job leaves the writer idle and its mutex free")
+      t)))

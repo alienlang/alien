@@ -1,0 +1,28 @@
+;;; tests/ml/ffi/w58_pure_drivers/guard_driver.aln
+;;; Calls static functions of the C runtime ext/ml/alien_ml_rt_lib.c that must refuse a request before it reaches the GPU.
+;;; m15_quant_dist_ffi_test.aln runs one group in a process, because the runtime keeps channels and groups in globals.
+;;; Arguments: the file of facts and the group.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w46_pure_drivers.leaf_abi :as a)
+(import w46_pure_drivers.c_runtime :as c)
+(import w58_pure_drivers.flash_guards :as flash)
+(import w58_pure_drivers.moe_guards :as moe)
+(import w58_pure_drivers.shm_flux_guards :as shm)
+
+;; Runs f with device memory at low addresses, and at some with the top byte 0xb4.
+(def- at-both ((f (fn (int) bool !ffi))) -> bool !ffi (progn (k/scope (f 0)) (k/scope (f (a/tag)))))
+
+;; Runs the group and tells how many checks it made.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (group (nth 2 av)))
+    (k/scope
+      (c/load-facts! (nth 1 av))
+      (cond
+        ((equal group "moe") (at-both moe/check-moe-guards))
+        ((equal group "shm") (shm/check-shm-flux-guards))
+        ((equal group "flash") (flash/check-flash-guards))
+        (t (error (cat "no group " group)))))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat "[PASS] " group " guards: " (str (k/checks)) " checks"))
+    0))

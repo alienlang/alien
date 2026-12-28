@@ -1,0 +1,90 @@
+;;; tests/ml/ffi/w58_pure_drivers/quant_dist_host.aln
+;;; What m15_quant_dist_cabi_test.aln needs from its host: TCP sockets on free ports, and streams of the mock CUDA library, which
+;;; it loads only when asked, so that a run without CUDA does not need it.
+
+(module w58_pure_drivers.quant_dist_host
+  (export ipv6-loopback? free-port! listen! nobody-waits? load-library! unload! create-stream! destroy-stream! begin-capture!
+          end-capture! destroy-graph!)
+
+  (extern-c c-socket "socket" ((family i32) (type i32) (protocol i32)) -> i32)
+  (extern-c c-bind "bind" ((fd i32) (addr c-ptr) (n u32)) -> i32)
+  (extern-c c-listen "listen" ((fd i32) (backlog i32)) -> i32)
+  (extern-c c-getsockname "getsockname" ((fd i32) (addr c-ptr) (n c-ptr)) -> i32)
+  (extern-c c-setsockopt "setsockopt" ((fd i32) (level i32) (name i32) (value c-ptr) (n u32)) -> i32)
+  (extern-c c-poll "poll" ((fds c-ptr) (n u64) (ms i32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-uname "uname" ((name c-ptr)) -> i32)
+  (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+  ;; Calls f with n zeroed bytes.
+  (def- with-bytes ((n i64) (f (fn (int) any !ffi))) -> any !ffi
+    (let ((p (c-calloc 1 n))) (if (= p 0) (error "quant_dist_host: out of memory") (let ((r (f p))) (c-free p) r))))
+
+  ;; Whether this is macOS. The name of the system is the first member of what uname stores in at most 1280 bytes.
+  (def- darwin? () -> bool !ffi
+    (with-bytes 2048 (lambda ((p int)) -> any (and (fx= (c-uname p) 0) (equal (ffi-read-cstr p 256) "Darwin")))))
+
+  ;; ---- Sockets ----
+
+  ;; Opens a TCP socket of family 4 or 6 and binds it to port on the loopback address or on every address. v6-only is 0 or 1 to
+  ;; set that option, or nil to leave it. Returns the descriptor and the port, or nil.
+  (def- bound ((family i64) (loopback bool) (port i64) (v6-only (? i64))) -> (? (pair i64 i64)) !ffi
+    (let* ((mac (darwin?)) (six (fx= family 6)) (af (cond ((not six) 2) (mac 30) (t 10))) (n (if six 28 16)) (fd (c-socket af 1 0)))
+      (if (fx< fd 0) nil
+        (with-bytes 40
+          (lambda ((p int)) -> any
+            (if mac (progn (ffi-write-u8 p 0 n) (ffi-write-u8 p 1 af)) (ffi-write-u16 p 0 af))
+            (ffi-write-u8 p 2 (fxshr port 8))
+            (ffi-write-u8 p 3 (fxand port 255))
+            (cond ((not loopback) nil) (six (ffi-write-u8 p 23 1)) (t (ffi-write-u8 p 4 127) (ffi-write-u8 p 7 1)))
+            (ffi-write-i32 p 28 (or v6-only 0))
+            (ffi-write-i32 p 32 n)
+            (if (and (or (null v6-only) (fx= (c-setsockopt fd 41 (if mac 27 26) (+ p 28) 4) 0)) (fx= (c-bind fd p n) 0)
+                     (fx= (c-getsockname fd p (+ p 32)) 0))
+              (cons fd (fx+ (fx* 256 (ffi-read-u8 p 2)) (ffi-read-u8 p 3)))
+              (progn (c-close fd) nil)))))))
+
+  ;; Port of such a socket, which is closed again, or -1.
+  (def- port-of! ((s (? (pair i64 i64)))) -> i64 !ffi (if (null s) -1 (progn (c-close (car s)) (cdr s))))
+
+  ;; Whether the host can bind the address ::1.
+  (def ipv6-loopback? () -> bool !ffi (fx>= (port-of! (bound 6 t 0 nil)) 0))
+
+  ;; A free port, or -1. With v6 it is free for IPv6 and IPv4 at once when the host has IPv6.
+  (def free-port! ((v6 bool)) -> i64 !ffi
+    (let ((port (if v6 (port-of! (bound 6 nil 0 0)) -1))) (if (fx>= port 0) port (port-of! (bound 4 t 0 nil)))))
+
+  ;; Listens on port, or on a free one when that is 0. Returns the descriptor, -1 for none, and the port.
+  (def listen! ((v6 bool) (loopback bool) (port i64)) -> (pair i64 i64) !ffi
+    (let ((s (bound (if v6 6 4) loopback port (if v6 1 nil))))
+      (cond ((null s) (cons -1 0)) ((fx= (c-listen (car s) 16) 0) s) (t (c-close (car s)) (cons -1 0)))))
+
+  ;; Whether no connection waits on fd, and no error either.
+  (def nobody-waits? ((fd i64)) -> bool !ffi
+    (with-bytes 8
+      (lambda ((p int)) -> any
+        (ffi-write-i32 p 0 fd)
+        (ffi-write-u16 p 4 1)
+        (fx= (c-poll p 1 0) 0))))
+
+  ;; ---- Mock CUDA ----
+
+  ;; Loads the library at path with RTLD_NOW and RTLD_LOCAL, which is 0 on Linux and 4 on macOS. Returns 0 for an error.
+  (def load-library! ((path str)) -> int !ffi (c-dlopen path (if (darwin?) 6 2)))
+  (def unload! ((lib int)) -> i64 !ffi (c-dlclose lib))
+
+  ;; Function nm of library lib.
+  (def- entry ((lib int) (nm str)) -> int !ffi
+    (let ((f (c-dlsym lib nm))) (if (= f 0) (error (cat "the mock CUDA library has no " nm)) f)))
+
+  ;; Each returns the status of its call. The first and the fourth store a handle at out.
+  (def create-stream! ((lib int) (out int) (flags i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32) -> i32) (entry lib "cuStreamCreate") out flags))
+  (def destroy-stream! ((lib int) (s int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (entry lib "cuStreamDestroy_v2") s))
+  (def begin-capture! ((lib int) (s int) (mode i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr i32) -> i32) (entry lib "cuStreamBeginCapture_v2") s mode))
+  (def end-capture! ((lib int) (s int) (out int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (entry lib "cuStreamEndCapture") s out))
+  (def destroy-graph! ((lib int) (g int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (entry lib "cuGraphDestroy") g)))
