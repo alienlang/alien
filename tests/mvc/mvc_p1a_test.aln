@@ -571,6 +571,13 @@
                                                                  (list (core/make-fielderr "f" "c" "m"))))))
          (chk "required-blank" (and (not (cs/cs-valid-p c1)) (cs/cs-has-error-p c1 "name" "required")))
          (chk "required-ok" (cs/cs-valid-p (cs/validate-required c0 "name" " x ")))
+         (chk "required-nonblank-right-after-four-spaces"
+           (cs/cs-valid-p (cs/validate-required c0 "name" "    x")))
+         (chk "required-long-blank-with-vt-and-ff"
+           (equal (cs/cs-errors-for (cs/validate-required c0 "name" (cat (rep " \t\n\r" 32) (bytes-str (list 11 12)) (rep " " 32))) "name")
+             (list "can't be blank")))
+         (chk "required-long-prefix-before-nonblank"
+           (cs/cs-valid-p (cs/validate-required c0 "name" (cat (rep " \t" 64) (bytes-byte 0) (rep " " 8)))))
          (chk "length-bounds" (and (cs/cs-valid-p (cs/validate-length c0 "f" "abc" 3 3))
                                    (cs/cs-has-error-p (cs/validate-length c0 "f" "ab" 3 5) "f" "length")
                                    (cs/cs-has-error-p (cs/validate-length c0 "f" "abcdef" 3 5) "f" "length")))
@@ -580,6 +587,12 @@
                                   (cs/cs-has-error-p (cs/validate-utf8-length c0 "f" bad-utf8 0 9) "f" "utf8")
                                   (fx= (cs/utf8-length (bytes-str (list 237 160 128))) -1)
                                   (fx= (cs/utf8-length (bytes-str (list 240 159 152 128))) 1)))
+         (chk "utf8-mixed-widths-and-ascii-tail"
+           (fx= (cs/utf8-length (cat "a" (bytes-str (list 194 128 224 160 128 244 143 191 191)) "z")) 5))
+         (chk "utf8-bad-last-continuation-or-truncated-scalar"
+           (and (fx= (cs/utf8-length (cat cafe (bytes-str (list 224 160 64)))) -1)
+                (fx= (cs/utf8-length (cat cafe (bytes-str (list 244 143 191 64)))) -1)
+                (fx= (cs/utf8-length (cat cafe (bytes-str (list 244 143 191)))) -1)))
          (chk "range-i64" (and (cs/cs-valid-p (cs/validate-range-i64 c0 "n" 5 5 5))
                                (cs/cs-has-error-p (cs/validate-range-i64 c0 "n" 4 5 9) "n" "range")
                                (cs/cs-has-error-p (cs/validate-range-i64 c0 "n" 10 5 9) "n" "range")))

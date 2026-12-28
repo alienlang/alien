@@ -53,21 +53,36 @@
   ;; Shared empty capture map avoiding a fresh map allocation on every static route hit.
   (def- empty-captures () -> (map str str) (map))
 
-  ;; Single-pass ASCII slug validator (rejects '/', '\', NUL; falls back to full UTF-8 only on byte >= 128).
-  (def- slug-scan ((s str) (i i64) (n i64) (non-ascii bool)) -> bool
-    (if (fx>= i n)
-      (or (not non-ascii) (scan/valid-utf8-p s))
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 47) (fx= b 92) (fx= b 0)) nil)
-          ((fx>= b 128) (slug-scan s (fx+ i 1) n t))
-          (t (slug-scan s (fx+ i 1) n non-ascii))))))
+  ;; XOR with 7 puts percent and slash below 41, leaving plus, hyphen and dot above it.
+  ;; Clear the high bits before lane arithmetic, and flag high bytes only before UTF-8 validation.
+  (defmacro capture-word-bad-lanes (word unchecked)
+    `(let* ((w# ,word)
+            (low# (fxand w# 2139062143))
+            (above# (fx+ (fxxor low# 117901063) 1465341783))
+            (not-backslash# (fx+ (fxxor low# 1549556828) 2139062143))
+            (bad-ascii# (fxor (fxxor (fxand above# not-backslash#) -1) (fx+ low# 16843009))))
+       (fxand (fxor (fxand bad-ascii# (fxxor w# -1)) (fxand w# ,unchecked)) 2155905152)))
+
+  ;; After validation, skip words containing any mix of safe ASCII and high bytes.
+  (def- skip-slug-high ((s str) (i i64) (n i64) (raw bool) (unchecked i64)) -> bool
+    (if (fx>= i n) t
+      (let ((bad (if (fx<= (fx+ i 4) n) (capture-word-bad-lanes (bytes-u32-at s i) unchecked) 128)))
+        (if (fx= bad 0) (skip-slug-high s (fx+ i 4) n raw unchecked)
+          (let* ((j (fx+ i (fxshr (i64-ctz bad) 3))) (b (byte s j)))
+            (cond
+              ((fx>= b 128)
+               (and (or (fx= unchecked 0) (fx= (scan/scan-utf8 s j n) n))
+                    (skip-slug-high s (if (fx= unchecked 0) (fx+ j 1) j) n raw 0)))
+              ((or (fx= b 47) (fx= b 92)
+                   (if raw (or (fx< b 32) (fx= b 37) (fx= b 127)) (fx= b 0))) nil)
+              (t (skip-slug-high s (fx+ j 1) n raw unchecked))))))))
+
+  ;; Both raw and decoded slugs reject a path's dot segments.
+  (def- slug-shape-p ((s str) (n i64)) -> bool
+    (and (fx> n 0) (not (and (fx= (byte s 0) 46) (or (fx= n 1) (and (fx= n 2) (fx= (byte s 1) 46)))))))
 
   (def- slug-p ((s str)) -> bool
-    (let ((n (len s)))
-      (and (fx> n 0)
-           (not (and (fx= (byte s 0) 46) (or (fx= n 1) (and (fx= n 2) (fx= (byte s 1) 46)))))
-           (slug-scan s 0 n nil))))
+    (let ((n (len s))) (and (slug-shape-p s n) (skip-slug-high s 0 n nil 2155905152))))
 
   (def- collision-p ((s str) (siblings (list str))) -> bool
     (and (not (null siblings)) (or (equal s (car siblings)) (collision-p s (cdr siblings)))))
@@ -94,22 +109,9 @@
 
   (def mvc__no-route () -> mvc/MvcResp (mvc/mvc-resp-of (wt/resp-text 500 "Invalid route id")))
 
-  ;; Single-pass safe capture check: rejects '%', C0 (<32), DEL (127), '/', '\', and falls back to UTF-8 if >=128.
-  (def- fast-capture-scan ((s str) (i i64) (n i64) (non-ascii bool)) -> bool
-    (if (fx>= i n)
-      (or (not non-ascii) (scan/valid-utf8-p s))
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx< b 32) (fx= b 37) (fx= b 47) (fx= b 92) (fx= b 127)) nil)
-          ((fx>= b 128) (fast-capture-scan s (fx+ i 1) n t))
-          (t (fast-capture-scan s (fx+ i 1) n non-ascii))))))
-
-  ;; True iff raw needs no URI decoding and is already a valid slug (1..65536 bytes, no '%'/C0/DEL/'/'/'\', not '.'/'..').
+  ;; A valid raw slug can be used directly, including valid UTF-8.
   (def- fast-capture-ok-p ((s str)) -> bool
-    (let ((n (len s)))
-      (and (fx> n 0) (fx<= n 65536)
-           (not (and (fx= (byte s 0) 46) (or (fx= n 1) (and (fx= n 2) (fx= (byte s 1) 46)))))
-           (fast-capture-scan s 0 n nil))))
+    (let ((n (len s))) (and (fx<= n 65536) (slug-shape-p s n) (not (fx= (byte s 0) 37)) (skip-slug-high s 0 n t 2155905152))))
 
   (def- decode-captures ((xs (vec (pair str str))) (i i64) (n i64) (acc (map str str)) (policy mvc/RoutePolicy)) -> MvcRouteOutcome
     (if (fx>= i n) (MvcRouteHit policy acc)

@@ -367,13 +367,72 @@
   (cons "Cookie" (cat "__Host-session=" (get-or (tc/mvctestclient-cookies c) "__Host-session" ""))))
 (def- response ((r tc/TestReply)) -> w/WebResp (tc/testreply-response r))
 
+;; Check both raw and decoded capture validation after a multibyte scalar.
+(def- capture-after-scalar-tests ((r rt/MvcRoutes) (slug str) (label str)) -> bool
+  (let ((backslash
+          (check (cat label " followed by backslash")
+            (match (rt/mvc-route-match r "GET" (cat "/s/" slug "\\abcd"))
+              ((rt/MvcRouteBad msg) (equal msg "Invalid path parameter")) (_ nil))))
+        (slash
+          (check (cat label " followed by escaped slash")
+            (match (rt/mvc-route-match r "GET" (cat "/s/" slug "%2Fabcd"))
+              ((rt/MvcRouteBad msg) (equal msg "Invalid path parameter")) (_ nil)))))
+    (and backslash slash)))
+
+;; Check the capture errors at and across the four-byte scan boundary.
+(def- capture-word-tests () -> bool
+  (let ((r (ok (rt/mvc__build-routes
+                 (list (core/make-routedoc "GET" "/s/:slug<str>" "show" 'session 'html "slug-path"))
+                 (rt/mvc__bearer-scopes nil)))))
+    (and
+      (capture-after-scalar-tests r (cat (bytes-byte 230) (bytes-byte 151) (bytes-byte 165)) "Three-byte UTF-8")
+      (capture-after-scalar-tests r (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)) "Four-byte UTF-8")
+      (let ((japan (cat (bytes-byte 230) (bytes-byte 151) (bytes-byte 165)
+                        (bytes-byte 230) (bytes-byte 156) (bytes-byte 172)))
+            (accent (cat (bytes-byte 195) (bytes-byte 169))))
+        (and (capture-after-scalar-tests r japan "U+65E5 U+672C")
+             (capture-after-scalar-tests r (rep accent 2) "Two U+00E9 scalars")
+             (capture-after-scalar-tests r (rep accent 7) "Fourteen UTF-8 bytes")))
+      (check "capture backslash right after a word"
+        (match (rt/mvc-route-match r "GET" "/s/abcd\\efgh")
+          ((rt/MvcRouteBad msg) (equal msg "Invalid path parameter")) (_ nil)))
+      (check "capture backslash inside a word"
+        (match (rt/mvc-route-match r "GET" "/s/ab\\defg")
+          ((rt/MvcRouteBad msg) (equal msg "Invalid path parameter")) (_ nil)))
+      (check "capture DEL inside a word"
+        (match (rt/mvc-route-match r "GET" (cat "/s/ab" (bytes-byte 127) "defg"))
+          ((rt/MvcRouteBad msg) (equal msg "Invalid path escape")) (_ nil)))
+      (check "capture DEL right after a word"
+        (match (rt/mvc-route-match r "GET" (cat "/s/abcd" (bytes-byte 127) "efgh"))
+          ((rt/MvcRouteBad msg) (equal msg "Invalid path escape")) (_ nil)))
+      (check "capture invalid UTF-8 inside a word"
+        (match (rt/mvc-route-match r "GET" (cat "/s/ab" (bytes-byte 255) "d"))
+          ((rt/MvcRouteBad msg) (equal msg "Invalid path parameter")) (_ nil)))
+      (check "capture backslash in the tail after UTF-8"
+        (match (rt/mvc-route-match r "GET" (cat "/s/" (bytes-byte 195) (bytes-byte 169)
+                                               (bytes-byte 230) (bytes-byte 151) (bytes-byte 165) "\\"))
+          ((rt/MvcRouteBad msg) (equal msg "Invalid path parameter")) (_ nil)))
+      (check "raw UTF-8 capture with hyphen and dot"
+        (match (rt/mvc-route-match r "GET" (cat "/s/a-.z" (cat (bytes-byte 195) (bytes-byte 169))))
+          ((rt/MvcRouteHit _ captures) (equal (get captures "slug") (cat "a-.z" (cat (bytes-byte 195) (bytes-byte 169))))) (_ nil)))
+      (check "raw UTF-8 capture with adjacent three- and four-byte scalars"
+        (let ((slug (cat (bytes-byte 233) (bytes-byte 155) (bytes-byte 170)
+                         (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) "-end")))
+          (match (rt/mvc-route-match r "GET" (cat "/s/" slug))
+            ((rt/MvcRouteHit _ captures) (equal (get captures "slug") slug)) (_ nil))))
+      (check "raw UTF-8 capture still checks bytes after Unicode"
+        (match (rt/mvc-route-match r "GET" (cat "/s/" (cat (bytes-byte 195) (bytes-byte 169)) "\\abcd"))
+          ((rt/MvcRouteBad msg) (equal msg "Invalid path parameter")) (_ nil))))))
+
 (def- route-tests () -> bool
   (let* ((r (ok (app-routes))) (c (client)) (scopes (app-routes-bearer-scopes))
          (sample "a+☃ %20") (path (ok (slug-path sample)))
+         (long-slug (rep "alpha" 64))
          (head (response (tc/test-request c "HEAD" "/posts" nil (w/ReqEmpty))))
          (unknown (response (tc/test-request c "CONNECT" "/posts" nil (w/ReqEmpty))))
          (trace (response (tc/test-request c "TRACE" "/posts" (list (cons "Content-Type" (form-ct))) (w/ReqBytes "%")))))
     (and
+      (capture-word-tests)
       (check "route docs count" (fx= (len (app-routes-table)) 20))
       (check "route helper hygiene" (equal (ok (list-demo-path "x")) "/lists/x"))
       (check "route docs function uses -routes-table suffix" (fx= (len (collision-demo-routes-table)) 1))
@@ -390,6 +449,14 @@
       (check "id negative" (err-p (post-path -1)))
       (check "id too long" (err-p (post-path 1000000000000000000)))
       (check "slug percent roundtrip" (equal (tc/test-body (response (tc/test-get c path))) sample))
+      (check "long raw slug capture"
+        (match (rt/mvc-route-match r "GET" (cat "/slugs/" long-slug))
+          ((rt/MvcRouteHit _ captures) (equal (get captures "slug") long-slug))
+          (_ nil)))
+      (check "long slug still rejects raw DEL at the end"
+        (match (rt/mvc-route-match r "GET" (cat "/slugs/" long-slug (bytes-byte 127)))
+          ((rt/MvcRouteBad msg) (equal msg "Invalid path escape"))
+          (_ nil)))
       (check "slug empty" (err-p (slug-path "")))
       (check "slug ." (err-p (slug-path ".")))
       (check "slug .." (err-p (slug-path "..")))

@@ -66,26 +66,22 @@
   (def- shell-op ((tag sym) (key str) (attrs (list lc/LiveAttr))) -> (? lc/LiveOp)
     (match (lc/live-shell-frag tag key attrs) ((res/Ok f) (lc/PatchSetAttr key f)) ((res/Err _) nil)))
 
-  ;; Region update of r (its full children), or nil when the content does not fit a fragment.
-  (def- region-op ((r lc/SnapRegion)) -> (? lc/LiveOp)
-    (match (lc/live-region-content-frag r) ((res/Ok f) (lc/PatchRegion (lc/snapregion-key r) f)) ((res/Err _) nil)))
-
   ;; Single-slot diff between old o and new n (same key): Ok (op or nil), or Err when a needed shell fails to render.
-  (def- diff-slot ((o lc/SnapSlot) (n lc/SnapSlot)) -> (res/Result (? lc/LiveOp) str)
+  (def- diff-slot ((o lc/SnapSlot) (n lc/SnapSlot)) -> (res/Result (? lc/LiveOp) bool)
     (let ((k (lc/snapslot-key n)))
       (cond
         ((or (not (eq (lc/snapslot-tag o) (lc/snapslot-tag n))) (not (same-str-p (lc/snapslot-body o) (lc/snapslot-body n))))
          (res/Ok (lc/PatchReplace k (lc/snapslot-frag n))))
         ((not (same-str-p (lc/snapslot-shell o) (lc/snapslot-shell n)))
-         (let ((op (shell-op (lc/snapslot-tag n) k (lc/snapslot-attrs n)))) (if (null op) (res/Err "slot shell") (res/Ok op))))
+         (let ((op (shell-op (lc/snapslot-tag n) k (lc/snapslot-attrs n)))) (if (null op) (res/Err t) (res/Ok op))))
         (t (res/Ok nil)))))
 
   ;; Diff shared keys in order, or return nil on a key mismatch. Before the move check, even a pure append or
   ;; truncation is a mismatch: a key can move from one region's tail to another's without reordering either.
   (def- lockstep-ops ((os (list lc/SnapSlot)) (ns (list lc/SnapSlot)) (rk str) (exact bool) (acc (list lc/LiveOp)))
-      -> (? (res/Result (list lc/LiveOp) str))
+      -> (? (res/Result (list lc/LiveOp) bool))
     (cond
-      ((null os) (cond ((null ns) (res/Ok (reverse acc))) (exact nil) (t (res/Ok (append (reverse acc) (append-ops ns rk nil))))))
+      ((null os) (cond ((null ns) (res/Ok (reverse acc))) (exact nil) (t (res/Ok (append-ops ns rk acc)))))
       ((null ns) (if exact nil (res/Ok (append (remove-ops (slot-keys os nil) nil) (reverse acc)))))
       ((eq (car os) (car ns)) (lockstep-ops (cdr os) (cdr ns) rk exact acc))
       ((not (same-str-p (lc/snapslot-key (car os)) (lc/snapslot-key (car ns)))) nil)
@@ -99,7 +95,7 @@
 
   ;; In-place ops of kept keys ks, in new order, using O(1) map lookups; Err when a needed shell fails to render.
   (def- kept-ops ((ks (list str)) (om (map str lc/SnapSlot)) (nm (map str lc/SnapSlot)) (acc (list lc/LiveOp)))
-      -> (res/Result (list lc/LiveOp) str)
+      -> (res/Result (list lc/LiveOp) bool)
     (if (null ks) (res/Ok (reverse acc))
       (let ((o (get om (car ks))) (n (get nm (car ks))))
         (if (or (null o) (null n)) (kept-ops (cdr ks) om nm acc)
@@ -118,19 +114,23 @@
         (insert-ops (cdr ks) nm rk append
           (if (null n) acc (cons (if append (lc/PatchAppend rk (lc/snapslot-frag n)) (lc/PatchPrepend rk (lc/snapslot-frag n))) acc))))))
 
-  ;; One region update of n as an op list, or Err when its content does not render.
-  (def- region-update ((n lc/SnapRegion)) -> (res/Result (list lc/LiveOp) str)
-    (let ((op (region-op n))) (if (null op) (res/Err "region content") (res/Ok (list op)))))
+  ;; A region update contains all of the new children when they fit in one fragment.
+  (def- region-update ((n lc/SnapRegion)) -> (? lc/LiveOp)
+    (match (lc/live-region-content-frag n)
+      ((res/Ok f) (lc/PatchRegion (lc/snapregion-key n) f))
+      ((res/Err _) nil)))
 
   ;; General O(N) child diff when keys were added, removed or reordered (avoids building per-slot ops on reorders).
-  (def- child-ops-general ((o lc/SnapRegion) (n lc/SnapRegion)) -> (res/Result (list lc/LiveOp) str)
+  (def- child-ops-general ((o lc/SnapRegion) (n lc/SnapRegion)) -> (res/Result (list lc/LiveOp) bool)
     (let* ((os (lc/snapregion-slots o)) (ns (lc/snapregion-slots n)) (om (slot-map os (map))) (nm (slot-map ns (map)))
            (ok (slot-keys os nil)) (nk (slot-keys ns nil))
            (kept-old (filter-map ok nm t nil)) (kept-new (filter-map nk om t nil)) (news (filter-map nk om nil nil))
            (rk (lc/snapregion-key n)))
       (cond
-        ((not (equal kept-old kept-new)) (region-update n))
-        ((and (not (null news)) (not (prefix-p kept-new nk)) (not (prefix-p news nk))) (region-update n))
+        ((or (not (equal kept-old kept-new))
+             (and (not (null news)) (not (prefix-p kept-new nk)) (not (prefix-p news nk))))
+         (let ((op (region-update n)))
+           (if (null op) (res/Err t) (res/Ok (list op)))))
         (t (match (kept-ops kept-new om nm nil)
              ((res/Err e) (res/Err e))
              ((res/Ok kops)
@@ -141,61 +141,53 @@
                   (t (res/Ok (append base (insert-ops news nm rk nil nil))))))))))))
 
   ;; ss without its first n slots.
-  (def- drop-slots ((ss (list lc/SnapSlot)) (n i64)) -> (list lc/SnapSlot) (if (or (null ss) (fx<= n 0)) ss (drop-slots (cdr ss) (fx- n 1))))
+  (def- drop-slots ((ss (list lc/SnapSlot)) (n i64)) -> (list lc/SnapSlot) (if (fx= n 0) ss (drop-slots (cdr ss) (fx- n 1))))
 
-  ;; True iff as and bs carry the same keys in the same order.
-  (def- same-keys-p ((as (list lc/SnapSlot)) (bs (list lc/SnapSlot))) -> bool
-    (cond ((null as) (null bs)) ((null bs) nil)
-          ((equal (lc/snapslot-key (car as)) (lc/snapslot-key (car bs))) (same-keys-p (cdr as) (cdr bs)))
-          (t nil)))
+  ;; Emit the edited prefix in reverse. A nil region key selects removes.
+  (def- edge-prefix ((ss (list lc/SnapSlot)) (n i64) (rk (? str)) (acc (list lc/LiveOp))) -> (list lc/LiveOp)
+    (if (fx= n 0) acc
+      (let ((s (car ss)))
+        (edge-prefix (cdr ss) (fx- n 1) rk
+          (cons (if (null rk) (lc/PatchRemove (lc/snapslot-key s)) (lc/PatchPrepend rk (lc/snapslot-frag s))) acc)))))
 
-  ;; Prepends of slots ns to region rk in the general diff's order (last new slot first).
-  (def- prepend-ops ((ns (list lc/SnapSlot)) (rk str) (acc (list lc/LiveOp))) -> (list lc/LiveOp)
-    (if (null ns) acc (prepend-ops (cdr ns) rk (cons (lc/PatchPrepend rk (lc/snapslot-frag (car ns))) acc))))
-
-  ;; First n slots of ss.
-  (def- take-slots ((ss (list lc/SnapSlot)) (n i64) (acc (list lc/SnapSlot))) -> (list lc/SnapSlot)
-    (if (or (null ss) (fx<= n 0)) (reverse acc) (take-slots (cdr ss) (fx- n 1) (cons (car ss) acc))))
-
-  ;; Pure head insertion (new = fresh slots ++ old keys) or pure head removal (old = removed slots ++ new keys) as
-  ;; the general diff would emit it, else nil.
-  (def- edge-ops ((os (list lc/SnapSlot)) (ns (list lc/SnapSlot)) (rk str)) -> (? (res/Result (list lc/LiveOp) str))
-    (let ((lo (len os)) (ln (len ns)))
-      (cond
-        ((and (fx> ln lo) (same-keys-p os (drop-slots ns (fx- ln lo))))
-         (match (lockstep-ops os (drop-slots ns (fx- ln lo)) rk nil nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok kops) (res/Ok (append kops (prepend-ops (take-slots ns (fx- ln lo) nil) rk nil))))))
-        ((and (fx> lo ln) (same-keys-p (drop-slots os (fx- lo ln)) ns))
-         (match (lockstep-ops (drop-slots os (fx- lo ln)) ns rk nil nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok kops) (res/Ok (append (remove-ops (slot-keys (take-slots os (fx- lo ln) nil) nil) nil) kops)))))
-        (t nil))))
-
-  ;; After a non-tail mismatch, try a pure head edit before constructing the per-region maps.
-  (def- mismatched-ops ((o lc/SnapRegion) (n lc/SnapRegion)) -> (res/Result (list lc/LiveOp) str)
-    (let ((edge (edge-ops (lc/snapregion-slots o) (lc/snapregion-slots n) (lc/snapregion-key n))))
+  ;; Try a head edit in one pass. A failed shell needs the general diff if the suffix also mismatches.
+  (def- mismatched-ops ((o lc/SnapRegion) (n lc/SnapRegion)) -> (res/Result (list lc/LiveOp) bool)
+    (let* ((os (lc/snapregion-slots o))
+           (ns (lc/snapregion-slots n))
+           (rk (lc/snapregion-key n))
+           (delta (fx- (len ns) (len os)))
+           (edge
+             (cond
+               ((fx> delta 0)
+                (match (lockstep-ops os (drop-slots ns delta) rk nil nil)
+                  ((res/Ok kops) (res/Ok (append kops (edge-prefix ns delta rk nil))))
+                  (_ nil)))
+               ((fx< delta 0)
+                (let* ((removed (fx- 0 delta))
+                       (ops (lockstep-ops (drop-slots os removed) ns rk nil (edge-prefix os removed nil nil))))
+                  (match ops ((res/Ok _) ops) (_ nil))))
+               (t nil))))
       (if (null edge) (child-ops-general o n) edge)))
 
   ;; Diff same-key regions, deferring the global move check until the first key mismatch. An Err needs a top update.
   (def- region-diffs ((os (list lc/SnapRegion)) (ns (list lc/SnapRegion))
                      (homes (? (pair (list lc/SnapRegion) (list lc/SnapRegion)))) (acc (list RDiff)))
-      -> (res/Result (list RDiff) str)
+      -> (res/Result (list RDiff) bool)
     (if (or (null os) (null ns)) (res/Ok (reverse acc))
       (let* ((o (car os)) (n (car ns)) (rk (lc/snapregion-key n))
              (fast (lockstep-ops (lc/snapregion-slots o) (lc/snapregion-slots n) rk (not (null homes)) nil)))
         (cond
           ((and (null fast) (not (null homes)))
-           (if (moved-p (cdr homes) (slot-homes (car homes) (map))) (res/Err "cross-region move")
+           (if (moved-p (cdr homes) (slot-homes (car homes) (map))) (res/Err t)
              (region-diffs os ns nil acc)))
           (t (match (if (null fast) (mismatched-ops o n) fast)
                ((res/Err e) (res/Err e))
                ((res/Ok kids)
-                (if (same-str-p (lc/snapregion-shell o) (lc/snapregion-shell n))
-                  (region-diffs (cdr os) (cdr ns) homes (cons (make-rdiff nil kids n) acc))
-                  (let ((attr (shell-op (lc/snapregion-tag n) rk (lc/snapregion-attrs n))))
-                    (if (null attr) (res/Err "region shell")
-                      (region-diffs (cdr os) (cdr ns) homes (cons (make-rdiff attr kids n) acc))))))))))))
+                (let* ((same (same-str-p (lc/snapregion-shell o) (lc/snapregion-shell n)))
+                       (attr (if same nil (shell-op (lc/snapregion-tag n) rk (lc/snapregion-attrs n)))))
+                  (if (and (not same) (null attr)) (res/Err t)
+                    (region-diffs (cdr os) (cdr ns) homes
+                      (if (and (null attr) (null kids)) acc (cons (make-rdiff attr kids n) acc))))))))))))
 
   ;; Push xs onto reversed accumulator acc in order.
   (def- push-rev ((xs (list lc/LiveOp)) (acc (list lc/LiveOp))) -> (list lc/LiveOp)
@@ -209,13 +201,12 @@
 
   ;; Collapsed op list: per region its attribute op, then one region update when its children changed; Err when a
   ;; region update does not render.
-  (def- collapsed-ops ((ds (list RDiff)) (acc (list lc/LiveOp))) -> (res/Result (list lc/LiveOp) str)
+  (def- collapsed-ops ((ds (list RDiff)) (acc (list lc/LiveOp))) -> (res/Result (list lc/LiveOp) bool)
     (if (null ds) (res/Ok (reverse acc))
       (let* ((d (car ds)) (a (rdiff-attr d)) (acc1 (if (null a) acc (cons a acc))))
         (if (null (rdiff-kids d)) (collapsed-ops (cdr ds) acc1)
-          (match (region-update (rdiff-region d))
-            ((res/Err e) (res/Err e))
-            ((res/Ok u) (collapsed-ops (cdr ds) (push-rev u acc1))))))))
+          (let ((op (region-update (rdiff-region d))))
+            (if (null op) (res/Err t) (collapsed-ops (cdr ds) (cons op acc1))))))))
 
   ;; Ops as a patch when within LIVE-MAX-PATCH-OPS and LIVE-MAX-PATCH-BYTES framed, else nil.
   (def- within ((ops (list lc/LiveOp))) -> (? lc/LivePatch)
