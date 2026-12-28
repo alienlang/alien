@@ -239,8 +239,8 @@
        "- (void)setBytes:(const void *)b length:(NSUInteger)n atIndex:(NSUInteger)i;\n"
        "- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t;\n@end\n"
        "static MTLSize MTLSizeMake(NSUInteger x, NSUInteger y, NSUInteger z) { return (MTLSize){x, y, z}; }\n"
-       "typedef struct { id<MTLComputePipelineState> pipes[AMPK_MTL_PIPELINE_COUNT]; } ampk_metal_ctx;\n" encode
-       "static char out[512]; static const void *args; static char objs[AMPK_MTL_PIPELINE_COUNT];\n"
+       "#define PTR(w) ((void *)(uintptr_t)(w))\n" encode
+       "static char out[512]; static const void *args; static char objs[12];\n"
        "#define SAY(...) snprintf(out + strlen(out), sizeof(out) - strlen(out), __VA_ARGS__)\n"
        "static int at(id p) { return (int)((char *)(__bridge void *)p - objs); }\n"
        "static void on_pipe(id s, SEL c, id p) { (void)s; (void)c; SAY(\"P%d \", at(p)); }\n"
@@ -252,13 +252,13 @@
        "void *objc_msg_lookup(id s, SEL c) { const char *n = *(const char *const *)(const void *)c; (void)s;\n"
        "  return !strcmp(n, \"setComputePipelineState:\") ? (void *)on_pipe : !strcmp(n, \"setBuffer:offset:atIndex:\") ? (void *)on_buf\n"
        "       : !strcmp(n, \"setBytes:length:atIndex:\") ? (void *)on_bytes : (void *)on_run; }\n"
-       "int main(void) { ampk_metal_ctx ctx; id<MTLBuffer> bufs[3];\n"
+       "int main(void) { uint64_t pipes[12], bufs[3];\n"
        "  ampk_mtl_packet p = {.pipe = 5, .gx = 7, .gy = 3, .tx = 64, .weights = 2, .aux = 1};\n"
        "  ampk_mtl_packet q = {.pipe = 11, .gx = 2, .gy = 33, .tx = 128, .weights = UINT32_MAX, .aux = UINT32_MAX};\n"
-       "  for (unsigned i = 0; i < AMPK_MTL_PIPELINE_COUNT; i++) ctx.pipes[i] = (id)(void *)&objs[i];\n"
-       "  for (int i = 0; i < 3; i++) bufs[i] = (id)(void *)&objs[i];\n"
-       "  args = &p.args; mtl_encode(&ctx, (id)(void *)objs, bufs, &p);\n"
-       "  args = &q.args; mtl_encode(&ctx, (id)(void *)objs, bufs, &q);\n"
+       "  for (int i = 0; i < 12; i++) pipes[i] = (uintptr_t)&objs[i];\n"
+       "  for (int i = 0; i < 3; i++) bufs[i] = (uintptr_t)&objs[i];\n"
+       "  args = &p.args; mtl_encode(pipes, (id)(void *)objs, bufs, &p);\n"
+       "  args = &q.args; mtl_encode(pipes, (id)(void *)objs, bufs, &q);\n"
        "  fputs(out, stdout); return 0; }\n"))
 
 ;; Compile the shipping mtl_encode for this host and check every value that it hands to Metal, including the height of

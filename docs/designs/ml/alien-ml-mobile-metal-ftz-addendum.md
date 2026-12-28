@@ -171,7 +171,7 @@ Before ANY physical `(device_model_prefix, os_build, msl_hash, compile_opts_tag)
 4. **Class 3 full matrix bounds:** decode and `simdgroup_float8x8` prefill across `Q4_0`, `Q8_0`, `Q4_K`, `Q6_K` (Layouts `0..3`), including v38's cancellation case (`2^24, 1, -2^24, 1`), `Q4_K` scale-min subnormal difference, biased midpoint, and subnormal-bias cases on identical serialized `A8` blocks, satisfying Section 5.3's full bound.
 5. **Fault injection, memory contract, & model parity:** multi-SIMD-group fault injection leaving dependent consumers untouched, real `mmap` read-only no-copy spans, `maxBufferLength` rejection, Section 7.4 Apple cold charged-memory gate (first-submission footprint included), and `>= 99%` teacher-forced top-1 agreement vs CPU on pinned text models (plus [`alien-ml-mobile-bench-design.md`](alien-ml-mobile-bench-design.md) before publishing comparisons).
 
-### 6.2 Open-Time Compact Probe (`ext/ml_mobile/ampk_metal.m`)
+### 6.2 Open-Time Compact Probe (`ext/ml_mobile/metal/ampk_metal_s.als`)
 
 Every Metal open runs the profile-specific compact probe across all 12 compiled pipelines (zero caching, all operands buffer-loaded):
 

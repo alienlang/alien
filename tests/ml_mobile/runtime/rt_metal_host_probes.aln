@@ -3,6 +3,7 @@
 (module rt_metal_host_probes
   (import rt_ffi_common :as fc)
   (import mlm_metal_probe_inputs :as probe)
+  (import mlm_metal_bridge :as mb)
   (import rt_metal_host_abi :as ma)
 
   (export check-e3-metal-probe-and-views)
@@ -959,6 +960,15 @@
           (fc/xfree buf)
           ok))))
 
+  ;; Run every scripted open, command and close of the bridge that ampk_metal.m drives.
+  (def- check-metal-bridge () -> bool (!io !ffi)
+    (let ((mem (fc/xalloc (mb/memory-bytes))))
+      (if (= mem 0)
+        nil
+        (let ((bad (progn (ffi-memset mem 0 (mb/memory-bytes)) (mb/check mem))))
+          (fc/xfree mem)
+          (or (equal bad "") (progn (print-err (cat "[FAIL] metal bridge: " bad)) nil))))))
+
   ;; Check the function names of the pipelines from pipe on.
   (def- fn-names-p ((buf int) (pipe i64) (names (list str))) -> bool !ffi
     (or (null names)
@@ -971,7 +981,7 @@
   ;; Wave E3-E6 direct unit tests for metal_e3_native.o and the shipped Metal runtime:
   ;; fp_over_limit, FTZ/prims/class2-mul/argmax
   ;; probe verifiers, buffer view resolver, full 176-byte STEP oracle, 288-byte LOGITS oracles, and shipped fills.
-  (def check-e3-metal-probe-and-views ((sp (vec int))) -> bool (!ffi)
+  (def check-e3-metal-probe-and-views ((sp (vec int))) -> bool (!io !ffi)
     (let* ((qe (fc/xalloc 120)) (ou (fc/xalloc 48)) (ib (fc/xalloc 1408))
            (lg (fc/xalloc 256)) (am (fc/xalloc 16)) (io (fc/xalloc 72))
            (exp (fc/xalloc 288)) (views (fc/xalloc 160)) (mp (fc/xalloc 160))
@@ -1034,7 +1044,7 @@
                           (check-e3-op-part2 views mp ten dsc exp)
                           (check-e3-op-rej views mp ten dsc)
                           (check-metal-command views mp ten exp) (check-command-kv views mp ten exp) (check-command-spans views mp exp)
-                          (check-metal-init-tables)
+                          (check-metal-init-tables) (check-metal-bridge)
                           (check-e6-metal-host-leaves views ten exp)
                           (check-e7-metal-leaves) (check-e11-ftz-leaves))))
             (fc/xfree dsc) (fc/xfree ten) (fc/xfree mp)

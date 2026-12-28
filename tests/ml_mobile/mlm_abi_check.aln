@@ -1,6 +1,7 @@
 ;;; tests/ml_mobile/mlm_abi_check.aln -- Compile the rows of mlm_abi_pins.aln against the ext/ml_mobile headers, with
 ;;; every compiler and target the harnesses are built for. The abi suite calls check-specs and dispatches run-check.
 ;;; Scripts that build harnesses call layouts-ok-p first to catch stale literals.
+;;; The ios and macos rows are cross-compiled probes: they check the Apple arm64 ABI on any host, without an SDK or a device.
 
 (module mlm_abi_check
   (import common.mlm_harness :as h)
@@ -29,6 +30,8 @@
               (c "gcc" gc "host" "ampk.h" jni) (c "gcc" gc "host" "ampk_numerics.h" nil)
               (c "clang" cl (car (tc/host-os-arch)) "os" nil) (c "gcc" gc (car (tc/host-os-arch)) "os" nil)
               (c "clang" cl "a64" "ampk.h" nil) (c "clang" cl "a64" "ampk_numerics.h" nil)
+              (c "clang" cl "ios" "ampk.h" nil) (c "clang" cl "ios" "ampk_numerics.h" nil)
+              (c "clang" cl "macos" "ampk.h" nil) (c "clang" cl "macos" "ampk_numerics.h" nil)
               (c "clang" wcl "wasm32" "ampk.h" nil) (c "clang" wcl "wasm32" "ampk_numerics.h" nil))
         (if (equal (car (tc/host-os-arch)) "Darwin") (list (c "clang" (if (equal (ios-sdk) "") nil cl) "iOS" "os" nil)) nil)
         (if cxx
@@ -56,6 +59,21 @@
            (r (if (null xc) (vec 1 "" "") (sh/exec-cmd (list xc "--sdk" "iphoneos" "--show-sdk-path") ""))))
       (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
 
+  ;; The Clang triple of an Apple probe target, or nil for any other target.
+  (def- apple-triple ((target str)) -> (? str)
+    (cond ((equal target "ios") "arm64-apple-ios15.0") ((equal target "macos") "arm64-apple-macos14.0") (t nil)))
+
+  ;; Flags of an Apple probe, which needs no SDK. On a Mac, /usr/bin/clang sets SDKROOT to the macOS SDK by itself, so an
+  ;; explicit root keeps it from calling that SDK incompatible with an iOS triple.
+  (def- apple-flags ((triple str)) -> (list str) !exec
+    (append (list (cat "--target=" triple) "-ffreestanding" "-nostdlibinc")
+            (if (equal (car (tc/host-os-arch)) "Darwin") (list "-isysroot" "/") nil)))
+
+  ;; The command that runs cc for a target. A macOS shell exports SDKROOT, and Clang rejects an iOS triple with a macOS
+  ;; SDK there, so Apple probes drop it.
+  (def- compiler-argv ((cc str) (target str)) -> (list str)
+    (if (null (apple-triple target)) (list cc) (list "env" "-u" "SDKROOT" cc)))
+
   ;; Compiler flags that select a probe's target and language; jni-dir holds jni.h.
   (def- probe-flags ((p ap/Probe) (jni-dir str)) -> (list str) (!io !fs-ro !exec)
     (append
@@ -65,6 +83,7 @@
         ((equal (ap/probe-order p) "os") (list "-D_DEFAULT_SOURCE"))
         ((equal (ap/probe-target p) "a64")
          (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-nostdlibinc"))
+        ((apple-triple (ap/probe-target p)) (apple-flags (or (apple-triple (ap/probe-target p)) "")))
         ((equal (ap/probe-target p) "wasm32") (list "--target=wasm32-unknown-unknown" "-ffreestanding"))
         ((ap/probe-jni p) (cons (cat "-I" jni-dir) (tc/host-isa nil)))
         (t (tc/host-isa nil)))))
@@ -73,7 +92,7 @@
   (def- compile-probe ((cc str) (flags (list str)) (p ap/Probe) (negate bool) (dir str)) -> (vec any) (!io !fs !exec)
     (let ((src (cat dir "/abi_probe." (if (equal (ap/probe-lang p) "c++") "cpp" "c"))))
       (write-file src (ap/probe-text p negate))
-      (sh/exec-cmd (cons cc (append flags (list "-O0" "-fsyntax-only" src))) "")))
+      (sh/exec-cmd (append (compiler-argv cc (ap/probe-target p)) (append flags (list "-O0" "-fsyntax-only" src))) "")))
 
   ;; How many diagnostics report a failed static assertion.
   (def- count-failed ((lines (list str)) (n i64)) -> i64
@@ -88,12 +107,13 @@
       (cat "abi pins " (ap/probe-target p) " " (job-name j) ", " (ap/probe-order p) " first:")))
 
   ;; Every row must match, and the negated probe must fail on each of its lines: a row the compiler never judged, or a
-  ;; compiler that judges nothing, would pass both ways. With strict, report each run and each missing compiler.
+  ;; compiler that judges nothing, would pass both ways. With strict, report each run and each missing compiler. A missing
+  ;; Apple check is reported even without it, because no harness runs on an Apple device to notice a wrong layout.
   (def- check ((j Job) (dir str) (jni-dir str) (strict bool)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((cc (job-cc j)) (p (job-probe j)) (n (ap/row-count p))
            (label (probe-label j)))
       (if (null cc)
-        (if strict (tc/skip (cat label " compiler not found")) 0)
+        (if (or strict (not (null (apple-triple (ap/probe-target p))))) (tc/skip (cat label " compiler not found")) 0)
         (let* ((flags (probe-flags p jni-dir)) (r (compile-probe cc flags p nil dir))
                (limit (if (s/starts-with (job-name j) "clang") "-ferror-limit=0" "-fmax-errors=0"))
                (failed (if (fx= (at r 0) 0)
@@ -406,6 +426,124 @@
             (progn (print (cat "[PASS] " label ": the Alien-S definitions have the pinned types")) 0)
             (progn (print-err (cat "[FAIL] " label ": " (at r 2))) 1))))))
 
+  ;; The source text of the top-level form that starts at i.
+  (def- form-text ((src str) (i i64) (j i64) (depth i64)) -> str
+    (let ((c (byte src j)))
+      (cond ((fx= c 40) (form-text src i (fx+ j 1) (fx+ depth 1)))
+            ((and (fx= c 41) (fx= depth 1)) (sub src i (fx+ j 1)))
+            ((fx= c 41) (form-text src i (fx+ j 1) (fx- depth 1)))
+            (t (form-text src i (fx+ j 1) depth)))))
+
+  ;; Every struct-layout form of an Alien-S source from i on.
+  (def- layout-forms ((src str) (i i64)) -> (list str)
+    (let ((at (string-find src "\n(struct-layout " i)))
+      (if (fx< at 0) nil (cons (form-text src (fx+ at 1) (fx+ at 1) 0) (layout-forms src (fx+ at 1))))))
+
+  ;; The Metal records that ampk_metal_s.als mirrors: the layout, its C type, and the fields as name or name=path. The
+  ;; compiler lowers a layout's name to lower case.
+  (def- bridge-structs () -> (list (list str))
+    (list (list "metalrun" "ampk_mtl_run"
+                (cat "pc a b c d got got2 model host qe shader shader_len packet made valid plan contract hash_ok pos rows "
+                     "flags token reason created maps"))
+          (list "metalpacket" "ampk_mtl_packet" "args pipe gx gy tx weights aux")
+          (list "m3opargs" "ampk_mtl_op_args"
+                (cat "status_off in0_off in1_off out_off wq_off ws_off aux_off kv_base_off kv_side_stride kv_head_stride "
+                     "in0_stride in1_stride out_stride op flags n_rows pos dim0 dim1 dim2 dt layout kv_row_bytes f0_bits=f0"))
+          (list "m3qualent" "ampk_metal_qual_entry"
+                (cat "msl_hash allowance=allowance_bytes profile fam=highest_apple_gpu_family p7=mtl_device_name "
+                     "idaz=ftz.input_daz tiny=ftz.tininess_rule cdaz=ftz.compare_daz dsgn=ftz.daz_sign fsgn=ftz.ftz_sign"))
+          (list "metalmodel" "ampk_model"
+                (cat "weights_mode slab_base slab_size weights_base weights_size sec=pi.sec sec[2].size=pi.sec[2].size "
+                     "idx[2]=pi.idx[2] idx[6]=pi.idx[6] meta=pi.meta lay.r0_off lay.gpu_off=lay.r0_gpu_off lay.r2_off "
+                     "lay.r3_off lay.r4_off lay.r5_off lay.kv_row_bytes lay.kv_head_stride lay.kv_side_stride "
+                     "lay.kv_layer_stride tensors=tensors_sec plan=plan_sec memplan=memplan_sec roles=role_ptr "
+                     "roles[4]=role_ptr[4] roles[13]=role_ptr[13] first_op=step_first_op op_count=step_op_count metal_ctx "
+                     "step_bytes=metal_stats.step_metal_bytes"))))
+
+  ;; One SAME row for each field of a mirrored record.
+  (def- bridge-fields ((fields (list str)) (ty str) (c str)) -> (list str)
+    (if (null fields) nil
+      (let* ((f (car fields)) (eq (s/index-of f "=")) (name (if (< eq 0) f (sub f 0 eq))) (path (if (< eq 0) f (sub f (+ eq 1) (len f)))))
+        (cons (cat "SAME(" ty ", " name ", " c ", " path ");\n") (bridge-fields (cdr fields) ty c)))))
+
+  ;; The rows of every mirrored record: its size, then its fields.
+  (def- bridge-rows ((records (list (list str)))) -> (list str)
+    (if (null records)
+      (list "CHECK(sizeof(metalhost) == AMPK_MTL_HOST_BYTES);\n" "CHECK(offsetof(mtl_work, scratch) == sizeof(metalpacket));\n"
+            "CHECK(offsetof(mtl_work, x) == 448);\n")
+      (let* ((r (car records)) (ty (car r)) (c (cadr r)))
+        (cons (cat "CHECK(sizeof(" ty ") == sizeof(" c "));\n")
+              (append (bridge-fields (s/split-ws (nth 2 r)) ty c) (bridge-rows (cdr records)))))))
+
+  ;; The qualification state of ampk_metal.m and its layout assertion. No SDK header is here to compile the whole file.
+  (def- work-lines ((lines (list str))) -> (list str)
+    (cond ((null lines) nil)
+          ((or (s/ends-with (car lines) "} mtl_work;") (s/starts-with (car lines) "_Static_assert(")) (cons (car lines) (work-lines (cdr lines))))
+          (t (work-lines (cdr lines)))))
+
+  ;; Compare the layouts of ampk_metal_s.als, as the compiler lays them out for tgt, with the C records that ampk_metal.m
+  ;; hands over. Negated, every row must fail.
+  (def- check-bridge ((dir str) (cc (? str)) (tgt str) (c-target str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((label (cat "abi pins metal bridge " c-target)) (stem (cat dir "/metal_bridge_" c-target)))
+      (if (null cc)
+        (tc/skip (cat label ": clang not found"))
+        (let* ((forms (append (layout-forms (read-file "ext/ml_mobile/metal/ampk_metal_helpers.als") 0)
+                              (layout-forms (read-file "ext/ml_mobile/metal/ampk_metal_s.als") 0)))
+               (rows (bridge-rows (bridge-structs)))
+               (_ (write-file (cat stem ".als") (cat (string-join forms "\n") "\n(def metal_bridge_layouts () -> i64 (return 0))\n")))
+               (_1 (write-file (cat stem ".c")
+                     (cat "#include \"ampk_rt_internal.h\"\n#include \"" stem ".h\"\n#ifndef WANT\n#define WANT\n#endif\n"
+                          "#define CHECK(E) _Static_assert(WANT(E), #E)\n"
+                          "#define SAME(S, F, T, C) CHECK(offsetof(S, F) == offsetof(T, C) && sizeof(((S *)0)->F) == sizeof(((T *)0)->C))\n"
+                          (string-join (work-lines (s/split-lines (read-file "ext/ml_mobile/ampk_metal.m"))) "\n") "\n"
+                          (string-join rows ""))))
+               (b (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--target" tgt "--file" (cat stem ".als")
+                                     "--emit-header" (cat stem ".h") "--emit-struct-defs" "--out-obj" (cat stem ".o")) ""))
+               (argv (append (compiler-argv cc c-target)
+                             (append (probe-flags (ap/make-probe c-target "c" "ampk.h" nil) "") (list "-fsyntax-only" (cat stem ".c")))))
+               (r (if (fx= (at b 0) 0) (sh/exec-cmd argv "") b))
+               (failed (if (fx= (at r 0) 0)
+                         (count-failed (s/split-lines (at (sh/exec-cmd (append argv (list "-DWANT=!" "-ferror-limit=0")) "") 2)) 0) 0)))
+          (cond
+            ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] " label ": " (at r 1) (at r 2))) 1)
+            ((not (fx= failed (len rows)))
+             (print-err (cat "[FAIL] " label ": the negated probe fails " (str failed) " of " (str (len rows)) " rows")) 1)
+            (t (print (cat "[PASS] " label ": " (str failed) " layout rows of ampk_metal_s.als match the headers")) 0))))))
+
+  ;; Prove that an exported macOS SDKROOT cannot reach the iOS probe. Clang ignores a root that does not exist, so point
+  ;; it at a real directory with a macOS SDK's name, and require that it breaks a run that keeps it.
+  (def- check-sdkroot ((dir str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
+    (let ((label "abi pins ios SDKROOT") (sdk (cat dir "/MacOSX.sdk")) (src (cat dir "/sdkroot.c")))
+      (cond
+        ((null cc) (tc/skip (cat label ": clang not found")))
+        ((not (equal (car (tc/host-os-arch)) "Linux")) (tc/skip (cat label ": the macOS clang launcher picks its own SDK")))
+        (t
+         (sh/mkdir-p sdk)
+         (write-file src "int ok;\n")
+         (let* ((tail (append (apple-flags "arm64-apple-ios15.0") (list "-Werror" "-fsyntax-only" src))) (hostile (list "env" (cat "SDKROOT=" sdk)))
+                (kept (sh/exec-cmd (append hostile (cons cc tail)) ""))
+                (dropped (sh/exec-cmd (append hostile (append (compiler-argv cc "ios") tail)) "")))
+           (cond
+             ((fx= (at kept 0) 0) (print-err (cat "[FAIL] " label ": this clang accepts a macOS SDK for iOS, so nothing is tested")) 1)
+             ((not (fx= (at dropped 0) 0)) (print-err (cat "[FAIL] " label ": " (at dropped 2))) 1)
+             (t (print (cat "[PASS] " label ": a hostile SDKROOT breaks a plain run and not the probe")) 0)))))))
+
+  ;; One Metal bridge layout job for the Alien target tgt.
+  (def- bridge-job ((exe str) (root str) (cc str) (tgt str) (c-target str)) -> (vec any) !fs
+    (h/worker-job exe root (cat "bridge-" c-target) (list cc tgt c-target) 1 1 (cat "abi pins metal bridge " c-target ":")))
+
+  ;; The SDKROOT check, then the bridge layouts on every 64-bit target that links ampk_metal_s.als.
+  (def- bridge-specs ((exe str) (root str)) -> (list (vec any)) (!io !fs !fs-ro !exec)
+    (let ((cc (or (tc/find-clang) "")))
+      (list (h/worker-job exe root "sdkroot" (list cc) 1 1 "abi pins ios SDKROOT:")
+            (bridge-job exe root cc "x86-64-none" "host") (bridge-job exe root cc "aarch64-apple-ios" "ios")
+            (bridge-job exe root cc "aarch64-apple-darwin" "macos"))))
+
+  ;; Clang resolves an #include from the folder of the C file and ignores a relative SDKROOT, so the bridge checks need an
+  ;; absolute scratch directory.
+  (def- absolute ((dir str)) -> str !fs-ro
+    (if (s/starts-with dir "/") dir (sh/path-join (sh/cwd) dir)))
+
   ;; Schedule probes in their report order, each with its own source and object paths.
   (def- probe-specs ((js (list Job)) (exe str) (root str) (jni-dir str) (i i64)) -> (list (vec any)) !fs
     (if (null js) nil
@@ -426,9 +564,9 @@
             (cons (h/worker-job exe root "text-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins text leaf wasm32:")
               (cons (h/worker-job exe root "open-steps" (list (or (tc/find-clang) "")) 1 1 "abi pins native open steps:")
                 (cons (h/worker-job exe root "harness-jobs" (list jni-dir) 1 1 "abi pins: only this suite")
-                  (probe-specs (jobs root t t) exe root jni-dir 0)))))))))
+                  (append (bridge-specs exe root) (probe-specs (jobs root t t) exe root jni-dir 0))))))))))
 
-  ;; Resolve one model or header probe and publish its verdict after the compiler checks.
+  ;; Resolve one model, bridge or header probe and publish its verdict after the compiler checks.
   (def run-check ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
     (let ((r (cond
                ((and (equal id "harness-jobs") (fx= (len args) 1))
@@ -439,6 +577,10 @@
                 (check-text-leaf dir (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
                ((and (equal id "open-steps") (fx= (len args) 1))
                 (check-open-steps dir (if (equal (car args) "") nil (car args))))
+               ((and (equal id "sdkroot") (fx= (len args) 1))
+                (check-sdkroot (absolute dir) (if (equal (car args) "") nil (car args))))
+               ((and (member id (list "bridge-host" "bridge-ios" "bridge-macos")) (fx= (len args) 3))
+                (check-bridge (absolute dir) (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
                ((and (s/starts-with id "probe-") (fx= (len args) 7))
                 (let* ((cc (nth 2 args))
                        (probe (ap/make-probe (nth 3 args) (nth 4 args) (nth 5 args) (equal (nth 6 args) "jni"))))
@@ -447,12 +589,12 @@
       (if (null r) 2
         (h/finish-worker dir (list (cons (tc/fails-of r) (tc/skips-of r)))))))
 
-  ;; Whether every row matches under each compiler present. Silent unless a row differs. jni-dir is "" for a script that
-  ;; does not use the JNI rows.
+  ;; Whether every row matches under each compiler present. Silent unless a row differs or an Apple check is skipped. jni-dir is "" for a script that
+  ;; does not use the JNI rows. A check without its compiler does not fail.
   (def layouts-ok-p ((jni-dir str)) -> bool (!io !fs !fs-ro !exec)
     (let ((d (sh/mktemp-dir "mlm-abi")))
       (if (null d)
         (progn (print-err "[FAIL] abi pins: no temporary directory") nil)
         (let ((r (check-jobs (harness-jobs d jni-dir) d jni-dir nil 0)))
           (sh/rm-rf d)
-          (fx= r 0))))))
+          (fx= (tc/fails-of r) 0))))))

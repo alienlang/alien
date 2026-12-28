@@ -79,7 +79,7 @@ included.
 - **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{cpu,fenv,ops_text,run,pool,tok,wasm,wasi}.c`, `ampk_tier_{neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
   - Metal is opt-in at link time. `libampk.a` holds no Objective-C or Metal object, and its weak stubs report the
     backend as unsupported. `ext/ml_mobile/metal/build_metal.aln` builds `ampk_metal_s.o`, which holds the Metal qualification
-    probes, the STEP scheduler and the shader emitted from `lib/ml_mobile/metal_kernels_gpu.aln`. It also builds the
+    probes, the STEP scheduler, the bridge that sequences the SDK calls of `ampk_metal.m` and the shader emitted from `lib/ml_mobile/metal_kernels_gpu.aln`. It also builds the
     scalar and math leaves with the link signatures that `ampk_metal_s.o` imports. A Metal app links these three objects,
     `ampk_metal.m`, `ampk_apple.m` and the Metal and Foundation frameworks ahead of `libampk.a`.
   - 11 zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero

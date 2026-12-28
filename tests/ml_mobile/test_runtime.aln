@@ -48,6 +48,7 @@
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
         (cons "a64-aln" (list "tests/ml_mobile/harness/rt_runtime_a64.aln"))
         (cons "tagged-a64" (list "tests/ml_mobile/harness/rt_tagged_heap.aln"))
+        (cons "metal-bridge" (list "tests/ml_mobile/common/mlm_metal_bridge.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
         (cons "open-native" (list "ext/ml_mobile/open/ampk_open_layout_s.als"))
@@ -182,7 +183,7 @@
                                   llama-p llama2-p q8kv-p kq3-p g5f-p g5q-p merge-p
                                   sig-a sig-b sig-k (car (cdr rg5)) (cdr (cdr rg5)) dir)
                      0))
-             (ftag (tagged/run (input-of "tagged-a64") (input-of "mem") (input-of "io") (cat dir "/tagged-a64")))
+             (ftag (tagged/run (input-of "tagged-a64") (sh/dirname (input-of "metal-bridge")) (input-of "mem") (input-of "io") (cat dir "/tagged-a64")))
              (fcg (if has-al (run-cgroup-evidence abin llama-p) 0))
              (fxh (xh/runtime dir (input-of "mem") (input-of "io") (input-of "xxh-probe")))
              (f-sealed-skip
