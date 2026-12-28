@@ -163,6 +163,8 @@
 ;;;            200k objects, 120k operators, 16 MiB inflate), the reader and writer fuzzers at -O2 and -O2 GC64K, and the
 ;;;            bidirectional pypdf/fpdf2 oracle at -O1, -O2 and -O2 GC64K plus its kept corpus re-checked on AArch64
 ;;;            ([SKIP] without python3 + pypdf + fpdf2 + Pillow; Python from ALIEN_PYTHON_BIN or PATH, packages via PYTHONPATH).
+;;;   deflate_a/b, zstd_a/b, dw_hot_a/b, dw_core_a/b, dw_lake_a/b, dw_gpu_a/b
+;;;            Halves of the longest suites (see split-suites). The suite name runs both; parallel runs dispatch them apart.
 ;;;   dw       Umbrella alias for the 7 AlienDW sub-suites below (dw_hot, dw_suite, dw_core, dw_gpu, dw_lake, dw_regress, dw_codec).
 ;;;   dw_hot   18 dual-arch x86-64/AArch64 --fail-on-opt-fallback @opt-hot checks for lib/dw and lib/db/dw_htap_delta.
 ;;;   dw_suite AlienDW M1a-W12 suite (tests/dw/run_dw_tests.aln) across all native modes.
@@ -2149,6 +2151,7 @@
     (if (sh/file-p bin) (run-zstd-oracle "zstd_rfc8878_parity" 10 bin ran) ran)))
 
 ;; Drives the Zstandard or LZ4 gates, including a successful scale decode, capped bomb rejection, and checked codecs.
+;; The Zstandard compressor has its own row (run-zstd-compress, sub-suite zstd_b).
 (def run-compression (repo-dir alien tmp-dir kind tally) (!io !fs !fs-ro !exec !try)
   (let* ((name kind)
          (file (cat "tests/stdlib/codec/" name "_test.aln"))
@@ -2197,7 +2200,6 @@
            "ZSTD_JOINED_BOUNDS_OK" (mem-limits 16777216 260000000 0) (all-modes))
          (run-zstd-fse-enc repo-dir alien tmp-dir)
          (run-zstd-rfc8878-parity repo-dir alien tmp-dir)
-         (run-zstd-compress repo-dir alien tmp-dir)
          (run-named-checked-codec repo-dir alien tmp-dir "zstd_checked")
          (run-line-check repo-dir "zstd Huffman encoder literal and allocation matrix"
            (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib"
@@ -3234,10 +3236,8 @@
 ;; The one ordered media mapping, (section runner --part) in dispatch order. Section rows, valid and
 ;; individual selectors, the umbrella expansion and the usage text all build from this list, and
 ;; media-mapping-problem verifies it before any dispatch, so deleting an entry or routing two sections to one
-;; part cannot quietly drop work. Putting five sections at the old "media" index adds four (zero mod 4),
-;; while the earlier split of "crypto" into four sections shifts every index after "crypto" by three (mod 4).
-;; Suites-a and sdk remain four apart and share a shard;
-;; measured parts run about 360 to 440 CPU-seconds each, with suites-a the lightest.
+;; part cannot quietly drop work. Measured parts run about 360 to 440 CPU-seconds each, with suites-a the
+;; lightest; long-suites places the others in the sharded `all` order.
 (def- media-parts () -> (list (list str))
   (list (list "media_suites_a" "suites-a") (list "media_wasm_a" "wasm-a") (list "media_suites_b" "suites-b")
         (list "media_wasm_b" "wasm-b") (list "media_sdk" "sdk")))
@@ -4579,6 +4579,7 @@
         (pair "sjson-sibling-long-keys" (mem 100663296 30000000 0)))
       "JSON_MEM_OK" (mem 100663296 536870912 0)
       (o1gc o2gc))
+    (rt run-startup-faults)
     (rat run-peak-live-cases "sse_mem" "tests/stdlib/net/sse_mem_test.aln" ("--caps" "none")
       ("ff-events" "alt-events" "ff-chunk" "ff-line" "held-tail" "data-lines" "data-empty" "chunk-lines") "SSE_MEM_OK" (mem 100663296 1073741824 0)
       (o1 o2)))))
@@ -4709,13 +4710,13 @@
       (rat run-peak-live-cases "regex_mem" "tests/stdlib/text/regex_mem_test.aln" strict
         ("regex-replace-bytes" "regex-replace-groups" "regex-escape-meta") "REGEX_MEM_OK" (mem 100663296 1073741824 0) (o1 o2))))))
 
-;; Section rows, part 2 of 12, in `all` execution order (see section-table).
-(def- section-rows-2 () (!io !fs !exec !dyn !try)
-  (append
-    (list
-      ;; Section deflate: zero-caps compile check of deflate, its pure suite in every mode and on AArch64, ratios on
-      ;; real source, JSON and prose files, the 100 MiB bomb rejected at a 64 KiB cap in under 5 ms, and gzip_checked.
-      (sec "deflate" '((rat run-pdf-compiles ("deflate"))
+;; Section deflate, cut into two sub-suites: deflate_a holds the native suites and the stream module, deflate_b the
+;; boundary matrix, ratios, AArch64 deflate, bombs, heap gates and gzip_checked.
+(def- deflate-section-rows () (!io !fs !exec !dyn !try)
+  (list
+    ;; Section deflate: zero-caps compile check of deflate, its pure suite in every mode and on AArch64, ratios on
+    ;; real source, JSON and prose files, the 100 MiB bomb rejected at a 64 KiB cap in under 5 ms, and gzip_checked.
+    (sec (list "deflate" "deflate_a") '((rat run-pdf-compiles ("deflate"))
       (ra run-modes "deflate --strict-types --caps none" "tests/stdlib/codec/compression/deflate_test.aln" strict "ALL_TESTS_PASSED" all)
       (ra run-modes "deflate_w7o --strict-types --caps none" "tests/stdlib/codec/compression/deflate_w7o_test.aln" strict "ALL_TESTS_PASSED" all)
       (ra run-modes "deflate_w7q --strict-types --caps none" "tests/stdlib/codec/compression/deflate_w7q_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -4734,8 +4735,8 @@
       (rat run-reject-check "deflate_stream_replay_reject.aln" "deflate_stream consumed ZlibStream replay rejected at compile time"
         "(import deflate_stream :as ds)\n(def main () -> i64\n  (let* (((s0 ds/ZlibStream) (ds/zlib-stream-init \"\" 0 0 16))\n         ((s1 ds/ZlibStream) (ds/zlib-stream-step! s0 16 16))\n         ((s2 ds/ZlibStream) (ds/zlib-stream-step! s0 16 16)))\n    (fx+ (ds/zlibstep-status (ds/zlib-stream-out s1)) (ds/zlibstep-status (ds/zlib-stream-out s2)))))\n"
         "Uniqueness error")
-      (rat run-pure-a64 "deflate_stream" "tests/stdlib/codec/compression/deflate_stream_test.aln")
-      (r run-line-check "deflate/gzip streaming boundary and hostile-input matrix (-O1/-O2/-Os, GC64K, compact Wasm32, gzip -dc and Python zlib oracle)"
+      (rat run-pure-a64 "deflate_stream" "tests/stdlib/codec/compression/deflate_stream_test.aln")))
+    (sec (list "deflate" "deflate_b") '((r run-line-check "deflate/gzip streaming boundary and hostile-input matrix (-O1/-O2/-Os, GC64K, compact Wasm32, gzip -dc and Python zlib oracle)"
         ((repo "build/alien-run") "--lib-dir" "lib" "tests/stdlib/codec/compression/run_deflate_stream_matrix.aln" alien (tmp "deflate_stream_matrix"))
         nil "DEFLATE_STREAM_MATRIX_RUNNER_OK")
       (ra run-modes "inflate_stream_boundary --strict-types --caps none"
@@ -4762,9 +4763,11 @@
         "COMPRESSION_R54_OK" (mem 25165824 3200000000 0) all)
       (rat run-a64-cases "compression_r54_gzip" "tests/stdlib/codec/compression/compression_r54_regress_test.aln" ("gzip-many") "COMPRESSION_R54_OK")
       (rat run-deflate-oom) (rat run-deflate-wasm32-1024p) (rat run-named-checked-codec "gzip_checked")))
-    (only "gzip_checked" '((rat run-named-checked-codec "gzip_checked"))))
-    (append (section-crypto-rows)
-      (list
+    (only "gzip_checked" '((rat run-named-checked-codec "gzip_checked")))))
+
+;; Section rows, part 2 of 12, in `all` execution order (see section-table).
+(def- section-rows-2 () (!io !fs !exec !dyn !try)
+  (append (deflate-section-rows) (append (section-crypto-rows) (list
     ;; Section wasm: wasm compiles with zero caps, its pure suite in every mode and on AArch64, the live wasm32
     ;; end-to-end test (real wasm32 binaries interpreted and compared with native runs), the wall-clock scale guard, the
     ;; round-50 local-run regressions (10,000 x 50,000 declared locals compile in < 1 s) and the pathological-module heap
@@ -5251,7 +5254,7 @@
       (rat run-pure-a64 "mime" "tests/stdlib/net/mime_test.aln")
       (ra run-modes "mime 50k ops in <250 ms and bombs rejected in <1 ms" "tests/stdlib/net/mime_scale_test.aln" ("--strict-types" "--caps" "io")
         "MIME_SCALE_OK" (o2))))
-    (sec "zstd" '((rat run-compression "zstd"))) (only "zstd_checked" '((rat run-named-checked-codec "zstd_checked")))
+    (sec (list "zstd" "zstd_a") '((rat run-compression "zstd"))) (sec (list "zstd" "zstd_b") '((rat run-zstd-compress))) (only "zstd_checked" '((rat run-named-checked-codec "zstd_checked")))
     (sec "lz4" '((rat run-compression "lz4"))) (only "lz4_checked" '((rat run-named-checked-codec "lz4_checked")))
     (sec "bzip2xz" run-bzip2xz)
     (only "bzip2_checked" '((rat run-named-checked-codec "bzip2_checked")))
@@ -5379,7 +5382,7 @@
 
 ;; The callers of the proved zone-map rules (bench/verify/dw/DwZonePruneProofs.lean), run as part of section dw.
 (def- dw-zone-row () (!io !fs !exec !dyn !try)
-  (sec (list "dw" "dw_core") '((ra run-modes "dw zone pruning at its boundaries --strict-types --caps none" "tests/dw/dw_zone_prune_boundary_test.aln" strict
+  (sec (list "dw" "dw_core" "dw_core_a") '((ra run-modes "dw zone pruning at its boundaries --strict-types --caps none" "tests/dw/dw_zone_prune_boundary_test.aln" strict
       "PASS dw_zone_prune_boundary_test 2851530 predicates, 748 spans" all)
     (ra run-modes "dw fast paths over the whole integer domain --strict-types" "tests/dw/dw_wide_domain_test.aln" ("--strict-types")
       "PASS dw_wide_domain_test 224 queries, 11629 answers at zone edges" all))))
@@ -5388,8 +5391,9 @@
 (def- section-rows-6 () (!io !fs !exec !dyn !try)
   (list (dw-zone-row)
     ;; Sections dw_hot/dw_suite/dw_core/dw_regress/dw_lake/dw_gpu/dw_codec (all selectable together via umbrella alias "dw"):
-    ;; split into 7 sub-suites so parallel CI shards stay well below the 1500s per-suite timeout while preserving exact order.
-    (sec (list "dw" "dw_hot") '((ra run-opt-fallback-dual "dw.htap_delta (15 @opt-hot)" "lib/dw/htap_delta.aln")
+    ;; split into 7 sub-suites, the four longest cut once more (see split-suites), so parallel CI shards stay well below
+    ;; the 1500s per-suite timeout.
+    (sec (list "dw" "dw_hot" "dw_hot_a") '((ra run-opt-fallback-dual "dw.htap_delta (15 @opt-hot)" "lib/dw/htap_delta.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_ext (27 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_ext.aln")
       (ra run-opt-fallback-dual "dw.column (12 @opt-hot)" "lib/dw/column.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_agg (26 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_agg.aln")
@@ -5398,8 +5402,8 @@
       (ra run-opt-fallback-dual "dw.aql_exec_util (16 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_util.aln")
       (ra run-opt-fallback-dual "dw.format_core (8 @opt-hot)" "lib/dw/format_core.aln")
       (ra run-opt-fallback-dual "dw.exec_agg (21 @opt-hot)" "lib/dw/exec_agg.aln")
-      (ra run-opt-fallback-dual "dw.codec_parquet (15 @opt-hot)" "lib/dw/codec_parquet.aln")
-      (ra run-opt-fallback-dual "dw.exec_window (19 @opt-hot)" "lib/dw/exec_window.aln")
+      (ra run-opt-fallback-dual "dw.codec_parquet (15 @opt-hot)" "lib/dw/codec_parquet.aln")))
+    (sec (list "dw" "dw_hot" "dw_hot_b") '((ra run-opt-fallback-dual "dw.exec_window (19 @opt-hot)" "lib/dw/exec_window.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_semi (19 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_semi.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_fast (21 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_fast.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_fused_join (14 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_fused_join.aln")
@@ -5408,17 +5412,17 @@
       (ra run-opt-fallback-dual "dw.codec_arrow (8 @opt-hot)" "lib/dw/codec_arrow.aln")
       (ra run-opt-fallback-dual "dw.exec_join (15 @opt-hot)" "lib/dw/exec_join.aln")))
     (sec (list "dw" "dw_suite") '((ra run-modes "dw M1a-W12 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W12 TEST SUITE: 35 / 35 PASS" all)))
-    (sec (list "dw" "dw_core") '((ra run-modes "dw_par_q3 parity & edge --strict-types" "tests/dw/dw_par_q3_test.aln" ("--strict-types") "DW_PAR_Q3_OK ALL_TESTS_PASSED" all)
-      (ra run-modes "dw_q4_lut adversarial stress --strict-types" "tests/dw/dw_q4_lut_stress_test.aln" ("--strict-types") "DW_Q4_LUT_STRESS_OK ALL_TESTS_PASSED" all)
+    (sec (list "dw" "dw_core" "dw_core_a") '((ra run-modes "dw_q4_lut adversarial stress --strict-types" "tests/dw/dw_q4_lut_stress_test.aln" ("--strict-types") "DW_Q4_LUT_STRESS_OK ALL_TESTS_PASSED" all)
       (ra run-modes "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln" strict "DW_R54_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_r54" "tests/dw/dw_r54_regress_test.aln")
-      (ra run-modes "dw_w2q opt-notes regressions --strict-types --caps none" "tests/dw/dw_w2q_optnotes_regress_test.aln" strict
-        "DW_W2Q_OPTNOTES_OK ALL_TESTS_PASSED" all)
-      (rat run-pure-a64 "dw_w2q_optnotes" "tests/dw/dw_w2q_optnotes_regress_test.aln")
       (ra run-modes "dw GPU slab --strict-types --caps none" "tests/dw/dw_gpu_dlpack_slab_test.aln" strict "DW_GPU_DLPACK_SLAB_OK ALL_TESTS_PASSED" all)
       (ra run-modes "dw GPU slab --acr --strict-types --caps none" "tests/dw/dw_gpu_dlpack_slab_test.aln" ("--acr" "--strict-types" "--caps" "none")
         "DW_GPU_DLPACK_SLAB_OK ALL_TESTS_PASSED" (o2))
-      (rat run-pure-a64 "dw_gpu_dlpack_slab" "tests/dw/dw_gpu_dlpack_slab_test.aln")
+      (rat run-pure-a64 "dw_gpu_dlpack_slab" "tests/dw/dw_gpu_dlpack_slab_test.aln")))
+    (sec (list "dw" "dw_core" "dw_core_b") '((ra run-modes "dw_par_q3 parity & edge --strict-types" "tests/dw/dw_par_q3_test.aln" ("--strict-types") "DW_PAR_Q3_OK ALL_TESTS_PASSED" all)
+      (ra run-modes "dw_w2q opt-notes regressions --strict-types --caps none" "tests/dw/dw_w2q_optnotes_regress_test.aln" strict
+        "DW_W2Q_OPTNOTES_OK ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "dw_w2q_optnotes" "tests/dw/dw_w2q_optnotes_regress_test.aln")
       (ra run-modes "dw_r56 regressions --strict-types --caps none" "tests/dw/dw_r56_regress_test.aln" strict "DW_R56_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_r56" "tests/dw/dw_r56_regress_test.aln")))
     (sec (list "dw" "dw_regress") '((ra run-modes "dw_w5b_r62 regressions --strict-types --caps try" "tests/dw/dw_w5b_r62_regress_test.aln" ("--strict-types" "--caps" "try")
@@ -5430,7 +5434,7 @@
       (ra run-modes "dw_r60 regressions --strict-types" "tests/dw/dw_r60_regress_test.aln" ("--strict-types")
         "ALIEN-DW R60 REGRESSION SUITE: 15 / 15 PASS" all)
       (rat run-dw-r60-a64)))
-    (sec (list "dw" "dw_lake") '((ra run-modes "dw_w6d_r56 Iceberg regressions --strict-types --caps none" "tests/dw/dw_w6d_r56_regress_test.aln" strict
+    (sec (list "dw" "dw_lake" "dw_lake_a") '((ra run-modes "dw_w6d_r56 Iceberg regressions --strict-types --caps none" "tests/dw/dw_w6d_r56_regress_test.aln" strict
         "DW_W6D_R56_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_w6d_r56" "tests/dw/dw_w6d_r56_regress_test.aln")
       (ra run-modes "dw_w6d_r56 spill regressions" "tests/dw/dw_w6d_r56_spill_test.aln" nil "DW_W6D_R56_SPILL_OK ALL_TESTS_PASSED" all)
@@ -5439,19 +5443,20 @@
       (rat run-pure-a64 "dw_w6d_r58" "tests/dw/dw_w6d_r58_regress_test.aln")
       (ra run-modes "dw_w6d_r58 spill regressions" "tests/dw/dw_w6d_r58_spill_test.aln" nil "DW_W6D_R58_SPILL_OK ALL_TESTS_PASSED" all)
       (ra run-modes "dw_w8b footer-trust regressions --strict-types" "tests/dw/dw_w8b_footer_trust_test.aln" ("--strict-types")
-        "DW_W8B_FOOTER_OK ALL_TESTS_PASSED" all)
-      (rat run-dw-a64 "dw_w8b_footer" "tests/dw/dw_w8b_footer_trust_test.aln" "DW_W8B_FOOTER_OK ALL_TESTS_PASSED")
+        "DW_W8B_FOOTER_OK ALL_TESTS_PASSED" all)))
+    (sec (list "dw" "dw_lake" "dw_lake_b") '((rat run-dw-a64 "dw_w8b_footer" "tests/dw/dw_w8b_footer_trust_test.aln" "DW_W8B_FOOTER_OK ALL_TESTS_PASSED")
       (ra run-modes "dw_w8d wasm32 edge OLAP (Node+Bun)" "tests/dw/dw_w8d_wasm32_test.aln" nil "DW_W8D_WASM32_OK ALL_TESTS_PASSED" (o2))
       (ra run-modes "dw_w9d lite <200KiB wasm32 + AArch64 --lib (Node+Bun)" "tests/dw/dw_w9d_lite_wasm_test.aln" nil
         "DW_W9D_LITE_WASM32_OK ALL_TESTS_PASSED" (o2))
       (ra run-modes "dw_hashstr2_having Mode 5 HashStr2 + PlanFilter :having + format_core --strict-types" "tests/dw/dw_hashstr2_having_test.aln"
         ("--strict-types") "DW_HASHSTR2_HAVING_OK ALL_TESTS_PASSED" all)))
-    (sec (list "dw" "dw_gpu") '((ra run-modes "dw_r78 dw.gpu_plan compiles and routes plans" "tests/dw/dw_r78_gpu_plan_route_test.aln" nil "DW_R78_ROUTE_OK ALL_TESTS_PASSED" all)
+    ;; Both steps of dw_gpu_a build the runtime daemon under ext/ml/build, so they stay in one worker.
+    (sec (list "dw" "dw_gpu" "dw_gpu_a") '((ra run-modes "dw_r78 dw.gpu_plan drivers on the CPU backend" "tests/dw/dw_r78_gpu_plan_cpu_test.aln" nil "DW_R78_CPU_OK ALL_TESTS_PASSED" all)
+      (rat run-dw-a64-default "dw_r78_cpu" "tests/dw/dw_r78_gpu_plan_cpu_test.aln" "DW_R78_CPU_OK ALL_TESTS_PASSED")))
+    (sec (list "dw" "dw_gpu" "dw_gpu_b") '((ra run-modes "dw_r78 dw.gpu_plan compiles and routes plans" "tests/dw/dw_r78_gpu_plan_route_test.aln" nil "DW_R78_ROUTE_OK ALL_TESTS_PASSED" all)
       (rat run-dw-a64-default "dw_r78_route" "tests/dw/dw_r78_gpu_plan_route_test.aln" "DW_R78_ROUTE_OK ALL_TESTS_PASSED")
       (ra run-modes "dw_gpu_ptx_pure i61 overflow and bounds" "tests/dw/dw_gpu_exec_bounds_test.aln" nil "DW_GPU_EXEC_BOUNDS_OK ALL_TESTS_PASSED" all)
       (rat run-dw-a64-default "dw_gpu_exec_bounds" "tests/dw/dw_gpu_exec_bounds_test.aln" "DW_GPU_EXEC_BOUNDS_OK ALL_TESTS_PASSED")
-      (ra run-modes "dw_r78 dw.gpu_plan drivers on the CPU backend" "tests/dw/dw_r78_gpu_plan_cpu_test.aln" nil "DW_R78_CPU_OK ALL_TESTS_PASSED" all)
-      (rat run-dw-a64-default "dw_r78_cpu" "tests/dw/dw_r78_gpu_plan_cpu_test.aln" "DW_R78_CPU_OK ALL_TESTS_PASSED")
       (ra run-modes "dw.gpu_plan bounds and multi-GPU guards" "tests/dw/dw_gpu_plan_bounds_test.aln" nil "DW_GPU_PLAN_BOUNDS_OK ALL_TESTS_PASSED" all)
       (rat run-dw-a64-default "dw_gpu_plan_bounds" "tests/dw/dw_gpu_plan_bounds_test.aln" "DW_GPU_PLAN_BOUNDS_OK ALL_TESTS_PASSED")
       (ra run-modes "dw.gpu_exec and dw.gpu_ml_bridge bounds and checked-launch guards" "tests/dw/dw_gpu_exec_ml_bounds_test.aln" nil
@@ -6696,7 +6701,7 @@
     "yaml" "uri" "msgpack" "protobuf" "dns" "graphql" "asn1" "quic" "sketch" "mime"
     "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "dw_hot" "dw_suite" "dw_core" "dw_regress" "dw_lake" "dw_gpu" "dw_codec" "png" "png_checked" "jpeg"
     "image" "gif" "gif_checked" "webp" "webp_checked" "media")
-   (append (media-sections)
+   (append (append (media-sections) (split-names (split-suites)))
            (list "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
@@ -6745,6 +6750,34 @@
 (def- dw-sections () -> (list str)
   (list "dw_hot" "dw_suite" "dw_core" "dw_gpu" "dw_lake" "dw_regress" "dw_codec"))
 
+;; The suites cut into sub-suites, (suite sub-suite ...). Every section row of a listed suite also carries exactly one of
+;; its sub-suite names. The suite name still selects all of its rows, and expands to its sub-suites for parallel dispatch.
+(def- split-suites () -> (list (list str))
+  (list (list "deflate" "deflate_a" "deflate_b") (list "zstd" "zstd_a" "zstd_b")
+        (list "dw_hot" "dw_hot_a" "dw_hot_b") (list "dw_core" "dw_core_a" "dw_core_b")
+        (list "dw_lake" "dw_lake_a" "dw_lake_b") (list "dw_gpu" "dw_gpu_a" "dw_gpu_b")))
+
+;; Sub-suites of suite x in rows, or nil when x is not split.
+(def- split-parts ((x str) (rows (list (list str)))) -> (list str)
+  (cond ((null rows) nil) ((equal (car (car rows)) x) (cdr (car rows))) (t (split-parts x (cdr rows)))))
+
+;; Every sub-suite name of rows, in order.
+(def- split-names ((rows (list (list str)))) -> (list str)
+  (if (null rows) nil (append (cdr (car rows)) (split-names (cdr rows)))))
+
+;; The slowest suites, by CI time where it is known and by scaled local time otherwise. They go longest first in groups
+;; of six, one per CI shard, and every second group is reversed, so no shard gets the longest suite of each group. `all`
+;; dispatches them first, so no worker ends on a long suite alone. The list only sets the order: its names repeat in
+;; all-individual-sections, and the expansion drops the second occurrence.
+(def- long-suites () -> (list str)
+  (list
+    "dw_gpu_a" "x509" "deflate_b" "dw_suite" "pdf" "dw_core_b" "os" "html5" "xlsx" "deflate_a" "dw_hot_b" "gif"
+    "audio_rt" "dw_hot_a" "dw_core_a" "media_sdk" "http2" "jsonschema" "parquet" "dw_regress" "dw_lake_b" "zstd_a"
+    "media_wasm_a" "graph_comm" "peg" "media_wasm_b" "zstd_b" "vision" "bzip2xz" "dw_lake_a" "tsdb" "ropecrdt"
+    "binfmt" "arrow" "scicomp" "dsp" "autodiff" "search" "media_suites_b" "pure" "raster" "dw_gpu_b" "audio"
+    "crypto_guard_o1" "crypto_guard_o1gc" "crypto_pqc" "pkg" "ann" "crypto_core" "os_svc" "wasm" "ml" "bpe"
+    "media_suites_a"))
+
 ;; Ordered media section selectors, read from the one mapping: the umbrella expansion, the valid selectors
 ;; and the individual selectors all share this list.
 (def- media-sections () -> (list str)
@@ -6770,22 +6803,192 @@
     "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))))
 
-;; Expand umbrella aliases ("all", "crypto", "dw", "media") into individual section names, deduplicating in deterministic order.
+;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,
+;; deduplicating in deterministic order.
 (def- expand-sections-loop ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
   (if (null xs)
     (reverse acc)
     (let ((x (car xs)))
       (cond
         ((equal x "all")
-         (expand-sections-loop (append (all-individual-sections) (cdr xs)) seen acc))
+         (expand-sections-loop (append (long-suites) (append (all-individual-sections) (cdr xs))) seen acc))
         ((equal x "crypto")
          (expand-sections-loop (append (crypto-sections) (cdr xs)) seen acc))
         ((equal x "dw")
          (expand-sections-loop (append (dw-sections) (cdr xs)) seen acc))
         ((equal x "media")
          (expand-sections-loop (append (media-sections) (cdr xs)) seen acc))
+        ((pairp (split-parts x (split-suites)))
+         (expand-sections-loop (append (split-parts x (split-suites)) (cdr xs)) seen acc))
         ((has seen x) (expand-sections-loop (cdr xs) seen acc))
         (t (expand-sections-loop (cdr xs) (put seen x t) (cons x acc)))))))
+
+;; seen with every name of xs added.
+(def- add-names ((xs (list str)) (seen (map str bool))) -> (map str bool)
+  (if (null xs) seen (add-names (cdr xs) (put seen (car xs) t))))
+
+;; How many of names are in the set parts.
+(def- count-in-parts ((names (list str)) (parts (map str bool)) (n i64)) -> i64
+  (cond ((null names) n)
+        ((has parts (car names)) (count-in-parts (cdr names) parts (fx+ n 1)))
+        (t (count-in-parts (cdr names) parts n))))
+
+;; "" when the set parts partitions the rows of selector: each of its rows carries exactly one part, and no other row
+;; carries any. The rows of `all` are the rows built by sec. Each name of a row takes one map lookup.
+(def- partition-problem (rows (selector str) (parts (map str bool))) -> str
+  (if (null rows)
+    ""
+    (let* ((r (car rows))
+           (names (at r 0))
+           (in-p (if (equal selector "all") (at r 1) (member selector names)))
+           (n (count-in-parts names parts 0)))
+      (if (fx= n (if in-p 1 0))
+        (partition-problem (cdr rows) selector parts)
+        (cat "a row of " (string-join names "|") " runs " (str n) " times in the parts of " selector)))))
+
+;; The first problem among selectors: a part without a row, or parts that do not partition their selector's rows.
+(def- selectors-problem ((selectors (list str)) rows idx) -> str
+  (if (null selectors)
+    ""
+    (let* ((x (car selectors))
+           (parts (expand-sections-loop (list x) (map) nil))
+           (bad (if (valid-sections-in-idx-p parts idx nil) (partition-problem rows x (add-names parts (map))) (cat x " expands to a section without a row"))))
+      (if (equal bad "") (selectors-problem (cdr selectors) rows idx) bad))))
+
+;; First column of the split-suites rows, in order.
+(def- split-parents ((rows (list (list str)))) -> (list str)
+  (if (null rows) nil (cons (car (car rows)) (split-parents (cdr rows)))))
+
+;; The first name of xs that is in the set ys, or "".
+(def- first-shared ((xs (list str)) (ys (map str bool))) -> str
+  (cond ((null xs) "") ((has ys (car xs)) (car xs)) (t (first-shared (cdr xs) ys))))
+
+;; The first name of xs that is not in the set ys, or "".
+(def- first-missing ((xs (list str)) (ys (map str bool))) -> str
+  (cond ((null xs) "") ((has ys (car xs)) (first-missing (cdr xs) ys)) (t (car xs))))
+
+;; The first name of xs that seen or an earlier place in xs holds, or "".
+(def- first-repeat ((xs (list str)) (seen (map str bool))) -> str
+  (cond ((null xs) "") ((has seen (car xs)) (car xs)) (t (first-repeat (cdr xs) (put seen (car xs) t)))))
+
+;; The sub-suites of every row whose suite is in the set singles.
+(def- listed-parts ((rows (list (list str))) (singles (map str bool))) -> (list str)
+  (cond ((null rows) nil)
+        ((has singles (car (car rows))) (append (cdr (car rows)) (listed-parts (cdr rows) singles)))
+        (t (listed-parts (cdr rows) singles))))
+
+;; "" when the split table and the order list are safe to expand. No name of splits repeats or is an umbrella, so no suite
+;; reaches itself or names a sub-suite twice. No umbrella is in singles (what `all` expands to) or in parts (what `crypto`,
+;; `dw` and `media` expand to), so no umbrella reaches itself. And singles holds every suite of longs, directly or as a sub-suite.
+;; Every lookup is in a map, so the work grows with the number of names, not its square.
+(def- split-shape-problem ((splits (list (list str))) (longs (list str)) (singles (list str)) (parts (list str))) -> str
+  (let* ((names (append (split-parents splits) (split-names splits)))
+         (twice (first-repeat names (map)))
+         (umbrellas (add-names (list "all" "crypto" "dw" "media") (map)))
+         (listed (add-names singles (map)))
+         (umbrella (first-shared names umbrellas))
+         (loop-all (first-shared singles umbrellas))
+         (loop-part (first-shared parts umbrellas))
+         (lost (first-missing longs (add-names (listed-parts splits listed) listed))))
+    (cond ((fx> (len twice) 0) (cat "split-suites names " twice " more than once (a repeated sub-suite or a cycle)"))
+          ((fx> (len umbrella) 0) (cat "split-suites names the umbrella " umbrella))
+          ((fx> (len loop-all) 0) (cat "all-individual-sections names the umbrella " loop-all))
+          ((fx> (len loop-part) 0) (cat "crypto-sections, dw-sections or media-sections names the umbrella " loop-part))
+          ((fx> (len lost) 0) (cat "long-suites names " lost ", which all-individual-sections lacks"))
+          (t ""))))
+
+;; The first planted fault that split-shape-problem accepts, or "". Each case is (splits longs singles parts).
+(def- accepted-shape-fault ((cases (list (list any)))) -> str
+  (cond ((null cases) "")
+        ((equal (split-shape-problem (nth 0 (car cases)) (nth 1 (car cases)) (nth 2 (car cases)) (nth 3 (car cases))) "") (str (car cases)))
+        (t (accepted-shape-fault (cdr cases)))))
+
+;; "" when the real tables have a safe shape and the check still rejects each planted fault: a suite inside itself, a
+;; longer cycle, a repeated sub-suite, an umbrella as a sub-suite, unlisted suites in the order list, and an umbrella
+;; inside `all`, `crypto`, `dw` or `media`. Runs before any expansion, because a cycle would expand forever.
+(def- split-shape-gate () -> str
+  (let ((missed (accepted-shape-fault
+                  '(((("x" "x_a" "x")) () ("x" "y") ()) ((("x" "x_a" "y") ("y" "y_a" "x")) () ("x" "y") ())
+                    ((("x" "x_a" "x_a")) () ("x" "y") ()) ((("x" "x_a" "all")) () ("x" "y") ())
+                    ((("x" "x_a" "x_b")) ("x_a" "z") ("x" "y") ()) ((("z" "z_a" "z_b")) ("z_a") ("x" "y") ())
+                    (() () ("x" "all") ()) (() () ("dw" "x") ()) (() () ("x" "media" "y") ())
+                    (() () ("x" "crypto") ()) (() () ("x") ("crypto" "y"))
+                    (() () ("x") ("y" "all")) (() () ("x") ("dw")) (() () ("x") ("y" "media"))))))
+    (if (equal missed "")
+      (split-shape-problem (split-suites) (long-suites) (all-individual-sections) (append (crypto-sections) (append (dw-sections) (media-sections))))
+      (cat "the shape check accepts the planted fault " missed))))
+
+;; "" when no row carries a selector name twice, which would run the row twice for that name.
+(def- row-names-problem (rows) -> str
+  (if (null rows)
+    ""
+    (let ((twice (first-repeat (at (car rows) 0) (map))))
+      (if (fx> (len twice) 0)
+        (cat "the row " (string-join (at (car rows) 0) "|") " names " twice " more than once")
+        (row-names-problem (cdr rows))))))
+
+;; "" when no row repeats a name and `all`, `crypto`, `dw` and every split suite dispatch each of their rows exactly once in
+;; parallel, so a sharded run cannot drop or repeat a check.
+(def- split-mapping-problem () -> str (!io !fs !exec !dyn !try)
+  (let* ((rows (section-table)) (twice (row-names-problem rows)))
+    (cond ((fx> (len twice) 0) twice)
+          ((equal (row-names-problem (list (vec (list "y") t nil) (vec (list "x" "x_a" "x") t nil))) "")
+           "the row check accepts a planted row with a repeated name")
+          (t (selectors-problem (append (list "all" "crypto" "dw") (split-parents (split-suites))) rows (index-section-rows rows))))))
+
+;; "" when the suite tables are sound, else the first problem. Every run starts with it, the --inner and --inner-chunk
+;; workers too, so a bad table cannot run even when a worker is started by hand.
+(def- startup-problem () -> str (!io !fs !exec !dyn !try)
+  (let ((shape (split-shape-gate)))
+    (if (fx> (len shape) 0)
+      (cat "suite split mapping: " shape)
+      (let ((media (media-mapping-problem)))
+        (if (fx> (len media) 0)
+          (cat "media section mapping: " media)
+          (let ((split (split-mapping-problem)))
+            (if (fx> (len split) 0) (cat "suite split mapping: " split) "")))))))
+
+;; Faults planted in a copy of this file, (text replacement error): an umbrella inside `all`, which would expand forever,
+;; a row that names its suite twice, and a row that both halves of its suite would run.
+(def- startup-faults () -> (list (list str))
+  '(("\"xlsx\" \"raster\" \"x509\" \"gif\")" "\"xlsx\" \"raster\" \"x509\" \"gif\" \"all\")"
+     "suite split mapping: all-individual-sections names the umbrella all")
+    ("(sec (list \"zstd\" \"zstd_b\")" "(sec (list \"zstd\" \"zstd\" \"zstd_b\")"
+     "suite split mapping: the row zstd|zstd|zstd_b names zstd more than once")
+    ("(sec (list \"zstd\" \"zstd_b\")" "(sec (list \"zstd\" \"zstd_a\" \"zstd_b\")"
+     "suite split mapping: a row of zstd|zstd_a|zstd_b runs 2 times in the parts of all")))
+
+;; Runs cmd, which starts a faulty copy of this file, with each argument list of modes. Requires exit 1 and the
+;; [FAIL] line alone on stderr.
+(def- run-startup-modes ((cmd (list str)) (modes (list (list str))) (line str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
+  (if (null modes)
+    tally
+    (let* ((r (sh/exec-timeout 120 nil (append cmd (car modes)) ""))
+           (ok (and (fx= (at r 0) 1) (equal (s/trim (at r 2)) (cat "[FAIL] " line))))
+           (what (cat "startup check stops " (string-join (car modes) " ") " on: " line)))
+      (print (cat (if ok "[PASS] " "[FAIL] ") what (if ok "" (cat " (rc=" (str (at r 0)) ", stderr: " (s/trim (at r 2)) ")"))))
+      (run-startup-modes cmd (cdr modes) line (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))))
+
+;; Plants each fault of faults in a copy of this file and starts it as a parallel run and as both kinds of worker. The
+;; suite name does not exist, so a copy that misses the fault stops with a usage error (or the time limit) instead.
+(def- run-startup-fault-list ((repo str) (tmp str) (faults (list (list str))) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (if (null faults)
+    tally
+    (let* ((src (read-file (sh/path-join repo "tests/run_pkg_test.aln")))
+           (from (nth 0 (car faults)))
+           (i (s/index-of src from))
+           (copy (sh/path-join tmp "pkg_startup_fault.aln"))
+           (planted (and (fx>= i 0) (write-file copy (cat (sub src 0 i) (nth 1 (car faults)) (sub src (fx+ i (len from)) (len src)))))))
+      (if (not planted)
+        (progn (print (cat "[FAIL] startup check: cannot plant a fault at " from)) (cons (car tally) (fx+ (cdr tally) 1)))
+        (run-startup-fault-list repo tmp (cdr faults)
+          (run-startup-modes (list (sh/path-join repo "build/alien-run") "--lib-dir" (sh/path-join repo "lib") copy)
+            '(("--jobs" "2" "all" "no-such-suite") ("--inner" "no-such-suite") ("--inner-chunk" "3" "no-such-suite"))
+            (nth 2 (car faults)) tally))))))
+
+;; Checks that a fault in the suite tables stops every way to start this runner.
+(def run-startup-faults (repo-dir tmp-dir tally) (!io !fs !exec)
+  (run-startup-fault-list repo-dir tmp-dir (startup-faults) tally))
 
 ;; Select every section whose 0-based index satisfies `idx mod n == k` (deterministic round-robin sharding).
 (def- shard-sections-loop ((xs (list str)) (idx i64) (k i64) (n i64) (acc (list str))) -> (list str)
@@ -7031,6 +7234,42 @@
         2)
       (run-inner (cdr args) cid))))
 
+;; Runs the suites that the command line argv selects: parses the flags, applies --shard and dispatches in parallel when
+;; more than one job is allowed.
+(def- run-selected ((argv (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try !dyn)
+  (let* ((env-jobs-s (or (sh/getenv "PKG_TEST_JOBS") ""))
+         (env-jobs-v (parse-small-uint env-jobs-s 1 64))
+         (def-jobs (if (null env-jobs-v) 1 env-jobs-v))
+         (def-fast (equal (or (sh/getenv "PKG_TEST_FAST") "") "1"))
+         (parsed (parse-pkg-flags argv def-jobs def-fast 0 1))
+         (jobs (at parsed 0))
+         (fast (at parsed 1))
+         (sk (at parsed 2))
+         (sn (at parsed 3))
+         (secs0 (at parsed 4))
+         (err (at parsed 5))
+         (secs-raw (if (pairp secs0) secs0 (list "all"))))
+    (if (not (equal err ""))
+      (progn (print-err (cat "Error: " err)) 2)
+      (let* ((indexed (index-chunks-down (section-chunk-count) (map) (map)))
+             (idx (car indexed))
+             (cmap (cdr indexed))
+             (valid-raw (valid-sections-in-idx-p secs-raw idx t))
+             (secs (if (and valid-raw (fx> sn 1))
+                     (shard-sections-loop (expand-sections-loop secs-raw (map) nil) 0 sk sn nil)
+                     secs-raw)))
+        (cond
+          ((not valid-raw) (run-inner secs-raw 0))
+          ((null secs)
+           (progn (print-err (cat "Error: shard " (str sk) "/" (str sn) " selected 0 sections")) 2))
+          ((fx> jobs 1)
+           (let ((exp (expand-sections-loop secs (map) nil)))
+             (if (or (fx> sn 1) (fx> (len secs) 1) (fx> (len exp) 1))
+               (run-parallel-sections exp jobs fast cmap)
+               (run-counted exp fast cmap))))
+          (t
+           (run-counted (if (fx> (len secs) 1) (expand-sections-loop secs (map) nil) secs) fast cmap)))))))
+
 ;; Entry point: supports --fast/--full/--jobs N/--shard K N (0 <= K < N <= 64; round-robin over expanded sections,
 ;; failing closed with exit 2 on invalid args or empty shard) and PKG_TEST_JOBS / PKG_TEST_FAST env defaults;
 ;; dispatches multi-suite runs in parallel via sh/run-parallel when jobs > 1.
@@ -7039,46 +7278,13 @@
     (cond
       ((and (pairp argv) (equal (car argv) "--watch-section"))
        (watch-section (cdr argv)))
-      ((and (pairp argv) (equal (car argv) "--inner"))
-       (run-inner (cdr argv) 0))
-      ((and (pairp argv) (equal (car argv) "--inner-chunk"))
-       (run-inner-chunk (cdr argv)))
       (t
-       (let* ((env-jobs-s (or (sh/getenv "PKG_TEST_JOBS") ""))
-              (env-jobs-v (parse-small-uint env-jobs-s 1 64))
-              (def-jobs (if (null env-jobs-v) 1 env-jobs-v))
-              (def-fast (equal (or (sh/getenv "PKG_TEST_FAST") "") "1"))
-              (parsed (parse-pkg-flags argv def-jobs def-fast 0 1))
-              (jobs (at parsed 0))
-              (fast (at parsed 1))
-              (sk (at parsed 2))
-              (sn (at parsed 3))
-              (secs0 (at parsed 4))
-              (err (at parsed 5))
-              (secs-raw (if (pairp secs0) secs0 (list "all"))))
-         (if (not (equal err ""))
-           (progn (print-err (cat "Error: " err)) 2)
-           (let* ((indexed (index-chunks-down (section-chunk-count) (map) (map)))
-                  (idx (car indexed))
-                  (cmap (cdr indexed))
-                  (valid-raw (valid-sections-in-idx-p secs-raw idx t))
-                  (secs (if (and valid-raw (fx> sn 1))
-                          (shard-sections-loop (expand-sections-loop secs-raw (map) nil) 0 sk sn nil)
-                          secs-raw))
-                  (media-bad (media-mapping-problem)))
-             (cond
-               ((fx> (len media-bad) 0)
-                (progn (print-err (cat "[FAIL] media section mapping: " media-bad)) 1))
-               ((not valid-raw) (run-inner secs-raw 0))
-               ((null secs)
-                (progn (print-err (cat "Error: shard " (str sk) "/" (str sn) " selected 0 sections")) 2))
-               ((fx> jobs 1)
-                (let ((exp (expand-sections-loop secs (map) nil)))
-                  (if (or (fx> sn 1) (fx> (len secs) 1) (fx> (len exp) 1))
-                    (run-parallel-sections exp jobs fast cmap)
-                    (run-counted exp fast cmap))))
-               (t
-                (run-counted (if (fx> (len secs) 1) (expand-sections-loop secs (map) nil) secs) fast cmap))))))))))
+       (let ((bad (startup-problem)))
+         (cond
+           ((fx> (len bad) 0) (progn (print-err (cat "[FAIL] " bad)) 1))
+           ((and (pairp argv) (equal (car argv) "--inner")) (run-inner (cdr argv) 0))
+           ((and (pairp argv) (equal (car argv) "--inner-chunk")) (run-inner-chunk (cdr argv)))
+           (t (run-selected argv))))))))
 
 ;; Runs the requested library suite section(s) and prints the summary; returns 0 when nothing failed, 1 on a failure and 2
 ;; on a usage error. When cid > 0, only the requested chunk is constructed for O(1) worker setup.
@@ -7091,7 +7297,7 @@
     (cond
       ((not (valid-sections-in-idx-p sections idx (fx= cid 0)))
        (progn
-         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (media-sections) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn

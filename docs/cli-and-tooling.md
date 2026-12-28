@@ -124,7 +124,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make test-air-m5a`:** Runs [`tests/air/run_air_m5a_selftest.aln`](../tests/air/run_air_m5a_selftest.aln) (`air-m5a-selftest`): verifies all 79 AArch64 AIR M5A checks including the 34 offline parity fixtures under [`tests/air_m5a_parity/`](../tests/air_m5a_parity/) and NEON execution fixture under [`tests/air_m5a_neon/`](../tests/air_m5a_neon/).
 - **`make test-darwin-full`:** On Apple Silicon macOS hosts, runs a cold bootstrap verifying byte-exact Stage-2 == Stage-3 Mach-O objects, `alien-test --only 0`, `make render-src`, and portable `build/alien-test` suites.
 - **`make test-lib` / `test-lib-fast`:**
-  - Runs the [`lib/`](../lib/) package, scripting, and cross-library suites ([`./tests/run_pkg_test.aln`](../tests/run_pkg_test.aln) `all`: full mode runs `-O1`, `-O2`, and 64 KiB heap; `test-lib-fast` runs parallel `--fast` omitting `-O1` duplicates; pass `--shard K N` with `0 <= K < N <= 64` for deterministic round-robin section sharding), plus Lean 4 extraction of [`path`](api-reference.md#path-libpathaln).
+  - Runs the [`lib/`](../lib/) package, scripting, and cross-library suites ([`./tests/run_pkg_test.aln`](../tests/run_pkg_test.aln) `all`: full mode runs `-O1`, `-O2`, and 64 KiB heap; `test-lib-fast` runs parallel `--fast` omitting `-O1` duplicates; pass `--shard K N` with `0 <= K < N <= 64` for deterministic round-robin section sharding, longest suites first), plus Lean 4 extraction of [`path`](api-reference.md#path-libpathaln).
   - The opt-in ML suites have their own [test runner](../tests/ml/run_ml_tests.aln).
 - **`make test-web`:** Runs the AlienWeb test suite (`tests/web/run_web_tests.aln $(WEB_TEST_ARGS)`).
 - **`make test-mvc` / `test-mvc-fast`:** Runs the AlienMVC core, full-stack, and `alien-mvc` CLI test suites ([`tests/mvc/run_mvc_tests.aln`](../tests/mvc/run_mvc_tests.aln); `test-mvc-fast` runs the parallel `--fast` tier).
@@ -3181,7 +3181,7 @@ the kernel's companion-policy bindings (`AOSP1`, `AOSN1`, `AOSD1`, `AOSH1`):
 All major subsystem and formal-verification runners support parallel execution and fast/full optimization tiers:
 
 - **`make test-lib` / `make test-lib-fast`:**
-  - **Runner / Behavior:** `tests/run_pkg_test.aln` (201 library suites including `audio_rt`; `--fast` runs `-O2` + `-O2 GC64K` and omits `-O1` & QEMU `aarch64`)
+  - **Runner / Behavior:** `tests/run_pkg_test.aln` (144 library suites including `audio_rt`; long suites such as `deflate` are cut into `deflate_a` and `deflate_b`, and the suite name runs both; `--fast` runs `-O2` + `-O2 GC64K` and omits `-O1` & QEMU `aarch64`)
   - **Parallelism & Tier Knobs:** `PKG_TEST_JOBS=16`, `PKG_TEST_FAST=1`, `PKG_TEST_ARGS='--fast\|--full --jobs N'`
 - **`make test-mvc` / `make test-mvc-fast`:**
   - **Runner / Behavior:** `tests/mvc/run_mvc_tests.aln` (parallel pure/negative/wasm32/ACR/AlienPic suites; `--fast` omits `-O1` duplicates, QEMU, and slow CLI scaffold)
