@@ -15,7 +15,7 @@
           whole-binary-size-metric-p compiler-self-size-metric-p priced-raise-needs-tf-p report-row compiler-size-amendment-err
           int-le-eps-bp-p f64-le-eps-bp-p designated-panel-bit designated-panel-p
           family-mask-count family-mask-names reviewer-token-bits parse-one-review-trailer
-          eval-review-trailers check-review-tier
+          eval-review-trailers check-review-tier check-commit-review-tier eval-commit-reviews validated-trailer-lines
           has-ctl-ws-p raw-review-ctl-err raw-log-has-modify-p
           move-bag-key
           release-path-p template-hook-p bench-data-doc-p review-tier-for-path classify-review-paths
@@ -1350,6 +1350,46 @@
   ;; Validates ALL raw lines of `%B` commit message `msg` BEFORE `git interpret-trailers` / `s/trim`.
   (def raw-review-ctl-err ((msg str)) -> str
     (scan-raw-review-lines (split-byte-tf msg 10 0 (len msg) nil)))
+  ;; Maps an exact lowercase blocked family to its review mask bit.
+  (def- blocked-family-bit ((family str)) -> i64
+    (cond ((equal family "gemini") 1) ((equal family "claude") 2)
+          ((equal family "openai") 4) ((equal family "muse") 8) (t 0)))
+  ;; Rejects empty fields, unknown families and duplicate bits in a canonical comma-space list.
+  (def- blocked-families ((families (list str)) (mask i64)) -> i64
+    (if (null families)
+      mask
+      (let ((bit (blocked-family-bit (car families))))
+        (if (or (fx= bit 0) (not (fx= (fxand mask bit) 0)))
+          -1
+          (blocked-families (cdr families) (fxor mask bit))))))
+  ;; Locates the fallback key even if Git would normalize the spaces around it.
+  (def- fallback-colon ((line str)) -> i64
+    (let ((colon (bytes-find-byte-in line 0 (len line) 58)))
+      (if (and (fx>= colon 0) (equal (lower-ascii (trim-sp-tab (sub line 0 colon))) "provider-block-fallback"))
+        colon -1)))
+  ;; Returns zero when absent, a family mask for one valid record, or -1 on any syntax error.
+  (def- fallback-mask ((lines (list str)) (mask i64)) -> i64
+    (if (null lines)
+      mask
+      (let* ((line (car lines)) (rest (cdr lines)) (colon (fallback-colon line)) (start (fx+ colon 2)))
+        (cond
+          ((fx< colon 0) (fallback-mask rest mask))
+          ((or (not (fx= mask 0)) (not (fx= colon (len "provider-block-fallback"))) (fx>= start (len line))
+               (not (fx= (at line (fx+ colon 1)) 32))
+               (and (pairp rest) (fx> (len (car rest)) 0)
+                    (let ((b (at (car rest) 0))) (or (fx<= b 32) (fx= b 127)))))
+           -1)
+          (t (let ((bits (blocked-families (split-str (sub line start (len line)) ", ") 0)))
+               (if (fx<= bits 0) -1 (fallback-mask rest bits))))))))
+  ;; Keeps malformed raw review records visible after Git normalizes or discards them.
+  (def validated-trailer-lines ((msg str) (lines (list str))) -> (list str)
+    (let* ((raw (fallback-mask (split-byte-tf msg 10 0 (len msg) nil) 0))
+           (review-err (raw-review-ctl-err msg))
+           (checked (if (or (fx< raw 0) (not (fx= raw (fallback-mask lines 0))))
+                      (cons "Provider-Block-Fallback:" lines) lines)))
+      (if (fx> (len review-err) 0)
+        (cons (cat "Reviewed-By:" (s/hex-to-bytes "09") review-err) checked)
+        checked)))
   ;; Validates exact outcome token inside `(...)` without trimming: strictly `0C/0H/0M` or
   ;; `0C/0H/0M/<N>L` (case-insensitive) with bounded 61-bit non-negative integer `N`.
   (def- valid-pass-outcome-p ((inside str)) -> bool
@@ -1417,13 +1457,19 @@
   ;; Evaluates RS-separated (0x1E) `Reviewed-By:` records into `#(ok seen any-mask panel-mask err)`.
   (def eval-review-trailers ((trailer-raw str)) -> (vec any)
     (eval-review-recs (split-byte-tf trailer-raw 30 0 (len trailer-raw) nil) 0 0 0))
-  ;; Validates RS-separated `Reviewed-By:` trailers against the required tier.
-  ;; The trigger describes the path or policy that set the tier.
-  (def check-review-tier ((sha str) (trailer-raw str) (tier i64) (trigger str)) -> str
-    (if (fx<= tier 0)
-      ""
-      (let* ((res (eval-review-trailers trailer-raw))
-             (ok (at res 0))
+  ;; Collects real reviews from Git trailers, or retains bare review values for the RS API.
+  (def- select-review-records ((lines (list str)) (git bool) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let* ((line (car lines))
+             (keep (if git (s/starts-with (lower-ascii line) "reviewed-by:") (fx< (fallback-colon line) 0))))
+        (select-review-records (cdr lines) git (if keep (cons line acc) acc)))))
+  ;; Evaluates actual review records independently of the optional fallback.
+  (def eval-commit-reviews ((lines (list str))) -> (vec any)
+    (eval-review-recs (select-review-records lines t nil) 0 0 0))
+  ;; Checks a commit's review tier and optional provider fallback from Git trailer records.
+  (def check-commit-review-tier ((sha str) (lines (list str)) (res (vec any)) (tier i64) (trigger str)) -> str
+    (let* ((ok (at res 0))
              (seen (at res 1))
              (amask (at res 2))
              (pmask (at res 3))
@@ -1431,20 +1477,36 @@
              (trig (if (fx> (len trigger) 0) trigger "<policy>"))
              (req (if (fx> tier 3) 3 tier))
              (eff-mask (if (fx= req 3) pmask amask))
-             (got (family-mask-count eff-mask)))
+             (got (family-mask-count eff-mask))
+             (blocked (fallback-mask lines 0)))
         (cond
+          ((fx< blocked 0)
+           (cat "commit " sha ": malformed or duplicate Provider-Block-Fallback: trailer"))
+          ((and (fx> blocked 0) (not (fx= req 3)))
+           (cat "commit " sha ": Provider-Block-Fallback: requires Tier 3"))
+          ((fx<= tier 0) "")
           ((not ok)
            (cat "commit " sha ": Tier " (str req) " (trigger: " trig ") requires " (str req)
                 " distinct reviewer families; invalid or failing Reviewed-By: trailer (" bad ")"))
           ((fx= seen 0)
            (cat "commit " sha ": missing git Reviewed-By: trailer -- Tier " (str req)
                 " (trigger: " trig ") requires " (str req) " distinct reviewer families, matched 0 (none)"))
+          ((and (fx> blocked 0) (not (fx= (fxand amask blocked) 0)))
+           (cat "commit " sha ": Provider-Block-Fallback: overlaps Reviewed-By:"))
+          ((and (fx> blocked 0) (or (fx< got 2) (fx< (fx+ got (family-mask-count blocked)) 3)))
+           (cat "commit " sha ": Provider-Block-Fallback: requires two designated reviewer families and three families total"))
+          ((fx> blocked 0) "")
           ((fx< got req)
            (cat "commit " sha ": Tier " (str req) " (trigger: " trig ") requires " (str req)
                 (if (fx= req 3) " distinct designated panel families" " distinct reviewer families")
                 " from {Gemini, Claude, OpenAI, Muse} (bare 'muse' only), matched "
                 (str got) " (" (family-mask-names eff-mask) ") in Reviewed-By:"))
-          (t "")))))
+          (t ""))))
+  ;; Checks RS-separated records, also accepting bare reviewer values used by existing callers.
+  (def check-review-tier ((sha str) (trailer-raw str) (tier i64) (trigger str)) -> str
+    (let* ((lines (split-byte-tf trailer-raw 30 0 (len trailer-raw) nil))
+           (reviews (select-review-records lines nil nil)))
+      (check-commit-review-tier sha lines (eval-review-recs reviews 0 0 0) tier trigger)))
   ;; Validates comma-separated distinct reviewer list in Perf-Exempt-Confirmed:,
   ;; returning (vec ok count panel-fam-count canon-rev-list err).
   (def- validate-confirm-reviewers ((rs (list str)) (seen (map str bool))

@@ -1040,6 +1040,43 @@
               (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By: muse" (s/hex-to-bytes "0c") " (0C/0H/0M)\n"))) 0))
          "R3/R4 raw control-byte validation and 61-bit L bound failed" f2)))
 
+;; Reports each fallback fixture independently so failures identify the input.
+(def- check-provider-fallback-cases ((cases (list any)) (fails i64)) -> i64 !io
+  (if (null cases)
+    fails
+    (let* ((fixture (car cases))
+           (review (at fixture 1)) (fallback (at fixture 2)) (want (at fixture 3))
+       (rs (s/hex-to-bytes "1e"))
+       (records (if (equal fallback "") review (cat review rs (string-join (s/split-lines fallback) rs))))
+       (got (pgt/check-review-tier "c1" records 3 "src/a.aln")))
+      (check-provider-fallback-cases (cdr cases)
+        (chk (if (equal want "") (equal got "") (s/contains got want)) (cat (at fixture 0) ": " got) fails)))))
+
+;; Exercises the provider fallback with accepted and rejected Tier 3 review records.
+(def- test-provider-fallback ((fails i64)) -> i64 !io
+  (let* ((prefix "Reviewed-By: ")
+         (two (cat prefix "claude-opus-5-6, muse (0C/0H/0M/0L)"))
+         (fixtures (list
+           (vec "two reviews without fallback" two "" "Tier 3")
+           (vec "one blocked family with a low finding" (cat prefix "claude-opus-5-6, muse (0C/0H/0M/1L)") "Provider-Block-Fallback: gemini" "")
+           (vec "two blocked families" two "Provider-Block-Fallback: gemini, openai" "")
+           (vec "reviewer overlap" two "Provider-Block-Fallback: muse" "overlaps")
+           (vec "unknown family" two "Provider-Block-Fallback: llama" "malformed or duplicate")
+           (vec "suffixed family" two "Provider-Block-Fallback: muse-example" "malformed or duplicate")
+           (vec "uppercase family" two "Provider-Block-Fallback: Gemini" "malformed or duplicate")
+           (vec "too few reviewer families" (cat prefix "claude-opus-5-6 (0C/0H/0M/0L)") "Provider-Block-Fallback: gemini, openai" "requires two designated")
+           (vec "non-panel model" (cat prefix "claude-sonnet-5, muse (0C/0H/0M/0L)") "Provider-Block-Fallback: gemini" "requires two designated")
+           (vec "nonzero critical verdict" (cat prefix "claude-opus-5-6, muse (1C/0H/0M/0L)") "Provider-Block-Fallback: gemini" "non-passing")
+           (vec "nonzero high verdict" (cat prefix "claude-opus-5-6, muse (0C/1H/0M/0L)") "Provider-Block-Fallback: gemini" "non-passing")
+           (vec "nonzero medium verdict" (cat prefix "claude-opus-5-6, muse (0C/0H/1M/0L)") "Provider-Block-Fallback: gemini" "non-passing")
+           (vec "empty trailer" two "Provider-Block-Fallback:" "malformed or duplicate")
+           (vec "repeated family" two "Provider-Block-Fallback: gemini, gemini" "malformed or duplicate")
+           (vec "duplicate trailers" two "Provider-Block-Fallback: gemini\nProvider-Block-Fallback: openai" "malformed or duplicate")
+           (vec "trailing comma" two "Provider-Block-Fallback: gemini," "malformed or duplicate")
+           (vec "missing comma space" two "Provider-Block-Fallback: gemini,openai" "malformed or duplicate")
+           (vec "double colon space" two "Provider-Block-Fallback:  gemini" "malformed or duplicate"))))
+    (check-provider-fallback-cases fixtures fails)))
+
 ;; Run all perf_guard_tradeoff regression checks and return failure count.
 (def- run-all-tradeoff-checks () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((pt (if (sh/file-p "bench/perf_guard/tradeoff.json")
@@ -1064,7 +1101,8 @@
         test-invalid-log-ratio
         (test-compiler-self-size-policy pol)
         test-size-tier-split
-        test-r3-crypto-move-and-trailer-hardening))))
+        test-r3-crypto-move-and-trailer-hardening
+        test-provider-fallback))))
 
 ;; Entry point for tests/run_pkg_test.aln and --run main invocations.
 (def main () -> str (!io !fs-ro !fs !exec !try)

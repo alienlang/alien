@@ -40,7 +40,10 @@ lives in [`AGENTS.md`](../AGENTS.md), the [role briefs](../AGENTS.md#role-playbo
   (`>= 2` distinct families) for standard `lib/` (including non-auth `lib/web/`), leaf [`ext/`](../ext/), `tools/`,
   [`tests/`](../tests/), `examples/`, non-crypto `*.lean` proofs and non-exempt `bench/`; and
   Tier 1 (`>= 1` distinct family) for `docs/`, non-benchmark Markdown/SVGs and verified same-tier/same-area/same-extension
-  byte-identical non-Tier-3 mechanical moves. Round 2+ uses delta-only re-review of `REQUEST_CHANGES`
+  byte-identical non-Tier-3 mechanical moves. A Tier 3 provider block can use the
+  [provider fallback trailer](agents/review.md#5-reviewed-by-commit-trailers--mechanical-git-hooks)
+  with two distinct clean designated reviewer families and at least three families across the two trailers.
+  Round 2+ uses delta-only re-review of `REQUEST_CHANGES`
   seats unless new files outside prior scope were touched. Staged commit hygiene and non-`.aln` freeze
   checks run at commit time via `.githooks/pre-commit` (`--staged`), while `Reviewed-By:` commit trailers
   (exempting only regular `100644` generated benchmark result/summary/chart/README refreshes under

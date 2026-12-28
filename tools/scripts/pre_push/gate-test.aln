@@ -246,6 +246,87 @@
     (vec "a pull request that updates the pins passes" "new d1; echo z >> a/extra.txt; X=a/extra.txt; pair; ci a" (to-pr "d1" (skip)) 0 "0 violations")
     (vec "deleting the D2 helper fails" "new m0; g rm -q tools/scripts/pre_push/check-os-d2.aln; ci a" (topic "m0") 1 "forbidden deletion of tools/scripts/pre_push/check-os-d2.aln")))
 
+;; Runs fallback records through real commit messages and the range gate.
+(def- fallback-cases () -> (list any)
+  (let ((setup "new m0; mkdir -p src; echo '(def g () -> i64 1)' > src/g.aln; ")
+        (two "Reviewed-By: claude-opus-5-6, muse (0C/0H/0M/0L)"))
+    (list
+      (vec "two reviews without fallback" (cat setup "ci f '" two "'") (to-pr "m0" nil) 1 "Tier 3")
+      (vec "one blocked family with a low finding" (cat setup "ci f '" "Reviewed-By: claude-opus-5-6, muse (0C/0H/0M/1L)" "\nProvider-Block-Fallback: gemini" "'") (to-pr "m0" nil) 0 "0 violations")
+      (vec "two blocked families" (cat setup "ci f '" two "\nProvider-Block-Fallback: gemini, openai" "'") (to-pr "m0" nil) 0 "0 violations")
+      (vec "two blocked families cannot make a secondary Claude model count"
+           (cat setup "ci f 'Reviewed-By: claude-sonnet-5-5, muse (0C/0H/0M)\nProvider-Block-Fallback: gemini, openai'") (to-pr "m0" nil) 1 "requires two designated")
+      (vec "a blocked family overlaps even a secondary reviewer model"
+           (cat setup "ci f 'Reviewed-By: claude-opus-5-6, muse, gemini-4-carbon (0C/0H/0M)\nProvider-Block-Fallback: gemini'") (to-pr "m0" nil) 1 "overlaps")
+      (vec "Claude can be the blocked family on Tier 3"
+           (cat setup "ci f 'Reviewed-By: muse, gemini-4-neon (0C/0H/0M)\nProvider-Block-Fallback: claude'") (to-pr "m0" nil) 0 "0 violations")
+      (vec "reviewer overlap" (cat setup "ci f '" two "\nProvider-Block-Fallback: muse" "'") (to-pr "m0" nil) 1 "overlaps")
+      (vec "unknown family" (cat setup "ci f '" two "\nProvider-Block-Fallback: llama" "'") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "suffixed family" (cat setup "ci f '" two "\nProvider-Block-Fallback: muse-example" "'") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "uppercase family" (cat setup "ci f '" two "\nProvider-Block-Fallback: Gemini" "'") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "too few reviewer families" (cat setup "ci f '" "Reviewed-By: claude-opus-5-6 (0C/0H/0M/0L)" "\nProvider-Block-Fallback: gemini, openai" "'") (to-pr "m0" nil) 1 "requires two designated")
+      (vec "non-panel model" (cat setup "ci f '" "Reviewed-By: claude-sonnet-5, muse (0C/0H/0M/0L)" "\nProvider-Block-Fallback: gemini" "'") (to-pr "m0" nil) 1 "requires two designated")
+      (vec "nonzero critical verdict" (cat setup "ci f '" "Reviewed-By: claude-opus-5-6, muse (1C/0H/0M/0L)" "\nProvider-Block-Fallback: gemini" "'") (to-pr "m0" nil) 1 "non-passing")
+      (vec "nonzero high verdict" (cat setup "ci f '" "Reviewed-By: claude-opus-5-6, muse (0C/1H/0M/0L)" "\nProvider-Block-Fallback: gemini" "'") (to-pr "m0" nil) 1 "non-passing")
+      (vec "nonzero medium verdict" (cat setup "ci f '" "Reviewed-By: claude-opus-5-6, muse (0C/0H/1M/0L)" "\nProvider-Block-Fallback: gemini" "'") (to-pr "m0" nil) 1 "non-passing")
+      (vec "empty trailer" (cat setup "ci f '" two "\nProvider-Block-Fallback:" "'") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "repeated family" (cat setup "ci f '" two "\nProvider-Block-Fallback: gemini, gemini" "'") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "duplicate trailers" (cat setup "ci f '" two "\nProvider-Block-Fallback: gemini\nProvider-Block-Fallback: openai" "'") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "trailing comma" (cat setup "ci f '" two "\nProvider-Block-Fallback: gemini," "'") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "missing comma space" (cat setup "ci f '" two "\nProvider-Block-Fallback: gemini,openai" "'") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "double colon space" (cat setup "ci f '" two "\nProvider-Block-Fallback:  gemini" "'") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "folded fallback is rejected even when Git could unfold it"
+           (cat setup "ci f '" two "\nProvider-Block-Fallback: gemini,\n openai'") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "a fallback in the commit body cannot fill a seat"
+           (cat setup "ci 'f\n\nProvider-Block-Fallback: gemini\n\nMore prose.' '" two "'") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "a malformed raw duplicate cannot hide in the commit body"
+           (cat setup "ci 'f\n\nProvider-Block-Fallback :\n\nMore prose.' '" two "\nProvider-Block-Fallback: gemini'") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "three designated reviews cannot excuse malformed fallback"
+           (cat setup "ci f \"$three\nProvider-Block-Fallback: OPENAI\"") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "a valid fallback is scoped to its own commit"
+           (cat setup "ci f '" two "\nProvider-Block-Fallback: gemini'; cp src/g.aln src/h.aln; ci h '" two "'") (to-pr "m0" nil) 1 "requires 3 distinct designated panel families")
+      (vec "a tab immediately after the fallback colon fails"
+           (cat setup "ci f '" two "\nProvider-Block-Fallback:\\topenai'") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "a letter immediately after the fallback colon fails"
+           (cat setup "ci f '" two "\nProvider-Block-Fallback:openai'") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "a whitespace-only fallback continuation fails"
+           (cat setup "g add -A; printf '%s\\n' f '' '" two "' 'Provider-Block-Fallback: openai' ' ' | g commit -q --cleanup=verbatim -F -")
+           (to-pr "m0" nil) 1 "malformed or duplicate"))))
+
+;; Lower-tier commits include enough actual reviews for their own tier.
+(def- fallback-lower-tier-cases () -> (list any)
+  (let ((tier1 "new m0; printf '# Notes\\n' > docs/note.md; ")
+        (tier2 "new m0; echo '(def g () -> i64 1)' > tests/g.aln; "))
+    (list
+      (vec "valid fallback fails on Tier 0"
+           "new m0; mkdir -p bench/example; echo '{}' > bench/example/results.json; ci f \"$two\nProvider-Block-Fallback: claude\""
+           (to-pr "m0" nil) 1 "requires Tier 3")
+      (vec "valid fallback fails on Tier 1" (cat tier1 "ci f \"$two\nProvider-Block-Fallback: claude\"") (to-pr "m0" nil) 1 "requires Tier 3")
+      (vec "valid fallback fails on Tier 2" (cat tier2 "ci f \"$two\nProvider-Block-Fallback: claude\"") (to-pr "m0" nil) 1 "requires Tier 3")
+      (vec "forced Tier 3 accepts the same fallback" "true" (to-pr "m0" (list "--require-3-llm")) 0 "0 violations")
+      (vec "malformed fallback fails on Tier 1" (cat tier1 "ci f \"$two\nProvider-Block-Fallback: CLAUDE\"") (to-pr "m0" nil) 1 "malformed or duplicate")
+      (vec "malformed fallback fails on Tier 2" (cat tier2 "ci f \"$two\nProvider-Block-Fallback: CLAUDE\"") (to-pr "m0" nil) 1 "malformed or duplicate"))))
+
+;; Each Perf-Guard rule still requires three actual reviews after fallback satisfies Tier 3.
+(def- fallback-perf-cases ((root str)) -> (list any)
+  (let ((setup (cat "new m0; p=bench/perf_guard/tradeoff.json; cp '" root "/bench/perf_guard/tradeoff.json' $p; ci policy; g tag -f policy; "))
+        (fallback "ci f \"$two\nProvider-Block-Fallback: claude\n"))
+    (list
+      (vec "fallback cannot authorize a compiler-size budget raise"
+           (cat setup "old=$(sed -n 's/.*\"size.compiler.data\": \\([0-9][0-9]*\\),.*/\\1/p' bench/perf_guard/budgets.json | head -n 1); "
+                "new=$((old + 1)); sed -i \"s/\\\"size.compiler.data\\\": $old,/\\\"size.compiler.data\\\": $new,/\" bench/perf_guard/budgets.json; " fallback
+                "Perf-Budget-Raise: size.compiler.data $old->$new compiler-size-policy: fixture\"")
+           (to-pr "policy" nil) 1 "compiler-size-policy: budget raise on size.compiler.data requires unanimous 3-LLM")
+      (vec "fallback cannot authorize Perf-Exempt"
+           (cat setup "mkdir -p src; echo '(def g () -> i64 1)' > src/g.aln; " fallback
+                "Perf-Exempt: compiler_size correctness: fixture\nPerf-Exempt-Confirmed: compiler_size gemini-4-neon, muse\"")
+           (to-pr "policy" nil) 1 "Perf-Exempt: requires unanimous 3-LLM")
+      (vec "fallback cannot authorize Perf-Policy-Change"
+           (cat setup "old=$(sed -n 's/.*\"epsilon_gain_bp\": \\([0-9][0-9]*\\),.*/\\1/p' $p | head -n 1); "
+                "new=$((old + 1)); sed -i \"s/\\\"epsilon_gain_bp\\\": $old,/\\\"epsilon_gain_bp\\\": $new,/\" $p; " fallback
+                "Perf-Policy-Change: promote epsilon_gain_bp $old->$new fixture\"")
+           (to-pr "policy" nil) 1 "change on epsilon_gain_bp requires unanimous 3-LLM"))))
+
 ;; Pull requests: `--pr` compares the merged result and leaves the review check to its own flags.
 (def- pr-cases () -> (list any)
   (list
@@ -592,7 +673,8 @@
     (if (or (not (fx= (len a) 4)) (not (stringp td)) (not (stringp root)))
       (progn (print-err "Usage: gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB") 2)
       (let* ((env (child-env (car a) (nth 1 a))) (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (history root) "; " (old-hook root (sh/dirname (car a))))) ""))
-             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (tradeoff-cases) (append (d2-cases) (append (doc-link-cases root) (append (doc-link-edge-cases root) (append (pr-cases) (append (docs-cases) (coauthor-cases)))))))))))))
+             (fallbacks (append (fallback-cases) (append (fallback-lower-tier-cases) (fallback-perf-cases root))))
+             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (tradeoff-cases) (append (d2-cases) (append (doc-link-cases root) (append (doc-link-edge-cases root) (append fallbacks (append (pr-cases) (append (docs-cases) (coauthor-cases))))))))))))))
              (fails (if (fx= (at e 0) 0) (run-cases env td (list (car a) "--lib-dir" (nth 3 a) (nth 2 a)) cases 0)
                       (progn (print (cat "  [FAIL] gate: history: " (at e 2))) 1)))
              (_rm (sh/rm-rf td)))
