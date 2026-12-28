@@ -1008,8 +1008,8 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
 
 ### 120 Hz Physics, Layout Engine v2, Primitives & `AlienPic` Ecosystem
 
-- **120 Hz Interruptible Physics & Hero Engine (`ext/touch/core/am_anim.{h,c}`, `lib/touch/runtime_mods/anim.aln`)**:
-  - Freestanding 0-malloc 0-libc `7,192 B` 64-slot engine supporting analytical under-/critically-/over-damped springs, velocity-preserving retargeting, fling decay, Apple rubber-band overscroll, detent snapping, and `AmHeroRect` transitions.
+- **120 Hz Interruptible Physics & Hero Engine (`ext/touch/core/am_anim_abi.als`, `lib/touch/runtime_mods/anim.aln`)**:
+  - Freestanding 0-malloc 0-libc `7,192 B` 64-slot engine in Typed Alien-S, supporting analytical under-/critically-/over-damped springs, velocity-preserving retargeting, fling decay, Apple rubber-band overscroll, detent snapping, and `AmHeroRect` transitions.
   - Throughput: **0.194 us** for 1 spring, and **5.91-9.99 us** for 64 simultaneous springs (**0.071%-0.15%** of the 8.33 ms 120 Hz budget).
   - On iOS, ProMotion `CADisplayLink` calls the host through a weak
     [`AMUIKitCallbackProxy`](../../ext/touch/ios/AMUIKitHost.m) to avoid retain cycles. It stops when physics settles.

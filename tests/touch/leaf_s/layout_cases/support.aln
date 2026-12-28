@@ -33,7 +33,7 @@
   ;; Compile and verify the production leaf used by all C ABI checks.
   (def compile-leaf ((src str) (target str) (opt str) (obj str) (hdr str)) -> str (!io !exec !fs-ro)
     (oa/need-absent (list obj hdr))
-    (let ((out (need-run (list "build/alien" "--alien-s" "--target" target opt "--hidden" "--verify-ir"
+    (let ((out (need-run (list "build/alien" "--alien-s" "--target" target opt "--hidden" "--allow-fp-simd" "--verify-ir"
                                "--file" src "--out-obj" obj "--emit-header" hdr) 0)))
       (need-written (list obj hdr))
       out))

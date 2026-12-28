@@ -1,0 +1,85 @@
+;;; tests/touch/c11/touch_anim_ffi.aln -- The native animation engine as the Touch tests call it.
+;;;
+;;; The C ABI takes the size in bytes of every record and array. These wrappers pass the sizes that touch_abi.aln
+;;; pins, and counts of detents and records where the tests count them. A handle is slot | generation << 16.
+
+(module touch_anim_ffi
+  (import touch_abi :only (abi-size extern-abi))
+  (export c-anim-sizeof c-anim-init c-anim-active-cnt c-anim-is-active c-anim-cancel c-anim-get-state
+          c-anim-sp-preset c-anim-dc-def c-anim-rubber c-anim-proj c-anim-pick-det c-anim-to-fixed c-anim-hero-eval
+          c-anim-sp-start c-anim-retarget c-anim-dc-start c-anim-snap-det c-anim-hero-start c-anim-hero-rect c-anim-tick
+          c-anim-tick-spring
+          c-anim-init-sized c-anim-sp-start-sized c-anim-cnt-sized c-anim-is-active-sized c-anim-cancel-sized
+          c-anim-tick-sized c-anim-hero-eval-sized c-anim-sp-preset-sized c-anim-dc-def-sized c-anim-hero-rect-sized)
+
+  (extern-abi x-init "am_anim_s_init")
+  (extern-abi x-active-count "am_anim_s_active_count")
+  (extern-abi x-is-active "am_anim_s_is_active")
+  (extern-abi x-cancel "am_anim_s_cancel")
+  (extern-abi x-get-state "am_anim_s_get_state")
+  (extern-abi x-spring-preset "am_anim_s_spring_preset")
+  (extern-abi x-decay-default "am_anim_s_decay_default")
+  (extern-abi x-rubber-band "am_anim_rubber_band")
+  (extern-abi x-project "am_anim_project_resting")
+  (extern-abi x-pick "am_anim_s_pick_detent")
+  (extern-abi x-hero-eval "am_anim_s_hero_eval")
+  (extern-abi x-to-fixed "am_anim_s_to_fixed")
+  (extern-abi x-spring-start "am_anim_s_spring_start")
+  (extern-abi x-retarget "am_anim_s_spring_retarget")
+  (extern-abi x-decay-start "am_anim_s_decay_start")
+  (extern-abi x-snap "am_anim_s_snap_detent")
+  (extern-abi x-hero-start "am_anim_s_hero_start")
+  (extern-abi x-hero-rect "am_anim_s_hero_get_rect")
+  (extern-abi x-tick "am_anim_s_tick")
+  (extern-abi x-tick-spring "am_anim_s_tick_spring")
+
+  ;; Size of an engine.
+  (def c-anim-sizeof () -> i64 (abi-size "AmAnimEngine"))
+  ;; Lifecycle and queries. The flags are 1 and 0.
+  (def c-anim-init ((e int)) -> i64 !ffi (x-init e (c-anim-sizeof)))
+  (def c-anim-active-cnt ((e int)) -> i64 !ffi (x-active-count e (c-anim-sizeof)))
+  (def c-anim-is-active ((e int) (h i64)) -> i64 !ffi (x-is-active e (c-anim-sizeof) h))
+  (def c-anim-cancel ((e int) (h i64)) -> i64 !ffi (x-cancel e (c-anim-sizeof) h))
+  (def c-anim-get-state ((e int) (h i64) (pos int) (vel int)) -> i64 !ffi (x-get-state e (c-anim-sizeof) h pos vel))
+  ;; Presets and stateless physics.
+  (def c-anim-sp-preset ((preset i64) (cfg int)) -> i64 !ffi (x-spring-preset preset cfg (abi-size "AmSpringConfig")))
+  (def c-anim-dc-def ((decel f64) (cfg int)) -> i64 !ffi (x-decay-default decel cfg (abi-size "AmDecayConfig")))
+  (def c-anim-rubber ((offset f64) (dim f64) (coeff f64)) -> f64 !ffi (x-rubber-band offset dim coeff))
+  (def c-anim-proj ((pos f64) (vel f64) (decel f64)) -> f64 !ffi (x-project pos vel decel))
+  (def c-anim-pick-det ((pos f64) (vel f64) (decel f64) (ds int) (n i64)) -> i64 !ffi
+    (x-pick pos vel decel ds (fx* n 8)))
+  (def c-anim-to-fixed ((v f64) (fmt i64)) -> i64 !ffi (x-to-fixed v fmt))
+  (def c-anim-hero-eval ((from int) (to int) (p f64) (out int)) -> i64 !ffi
+    (let ((n (abi-size "AmHeroRect"))) (x-hero-eval from n to n p out n)))
+  ;; Starts, which give a handle or 65535.
+  (def c-anim-sp-start ((e int) (nid i64) (pk i64) (fmt i64) (pos f64) (vel f64) (target f64) (cfg int)) -> i64 !ffi
+    (x-spring-start e (c-anim-sizeof) nid pk fmt pos vel target cfg (abi-size "AmSpringConfig")))
+  (def c-anim-dc-start ((e int) (nid i64) (pk i64) (fmt i64) (pos f64) (vel f64) (cfg int)) -> i64 !ffi
+    (x-decay-start e (c-anim-sizeof) nid pk fmt pos vel cfg (abi-size "AmDecayConfig")))
+  (def c-anim-snap-det ((e int) (nid i64) (pk i64) (fmt i64) (pos f64) (vel f64) (decel f64) (ds int) (n i64)
+                        (cfg int) (idx int)) -> i64 !ffi
+    (x-snap e (c-anim-sizeof) nid pk fmt pos vel decel ds (fx* n 8) cfg (abi-size "AmSpringConfig") idx))
+  (def c-anim-hero-start ((e int) (nid i64) (from int) (to int) (p f64) (vel f64) (target f64) (cfg int)) -> i64 !ffi
+    (let ((n (abi-size "AmHeroRect")))
+      (x-hero-start e (c-anim-sizeof) nid from n to n p vel target cfg (abi-size "AmSpringConfig"))))
+  ;; Steering and output. `cap` counts records.
+  (def c-anim-retarget ((e int) (h i64) (target f64)) -> i64 !ffi (x-retarget e (c-anim-sizeof) h target))
+  (def c-anim-hero-rect ((e int) (h i64) (out int)) -> i64 !ffi
+    (x-hero-rect e (c-anim-sizeof) h out (abi-size "AmHeroRect")))
+  (def c-anim-tick ((e int) (dt i64) (out int) (cap i64)) -> i64 !ffi
+    (x-tick e (c-anim-sizeof) dt out (fx* cap (abi-size "AmAnimOut"))))
+  (def c-anim-tick-spring ((e int) (dt i64) (out int) (cap i64)) -> i64 !ffi
+    (x-tick-spring e (c-anim-sizeof) dt out (fx* cap (abi-size "AmAnimOut"))))
+  ;; The same calls with sizes from the test, for records that are too short.
+  (def c-anim-init-sized ((e int) (n i64)) -> i64 !ffi (x-init e n))
+  (def c-anim-sp-start-sized ((e int) (n i64) (cfg int) (cfg-n i64)) -> i64 !ffi
+    (x-spring-start e n 1 24 0 0.0 0.0 100.0 cfg cfg-n))
+  (def c-anim-cnt-sized ((e int) (n i64)) -> i64 !ffi (x-active-count e n))
+  (def c-anim-is-active-sized ((e int) (n i64) (h i64)) -> i64 !ffi (x-is-active e n h))
+  (def c-anim-cancel-sized ((e int) (n i64) (h i64)) -> i64 !ffi (x-cancel e n h))
+  (def c-anim-tick-sized ((e int) (n i64) (dt i64) (out int) (out-n i64)) -> i64 !ffi (x-tick e n dt out out-n))
+  (def c-anim-sp-preset-sized ((preset i64) (cfg int) (n i64)) -> i64 !ffi (x-spring-preset preset cfg n))
+  (def c-anim-dc-def-sized ((decel f64) (cfg int) (n i64)) -> i64 !ffi (x-decay-default decel cfg n))
+  (def c-anim-hero-rect-sized ((e int) (h i64) (out int) (n i64)) -> i64 !ffi (x-hero-rect e (c-anim-sizeof) h out n))
+  (def c-anim-hero-eval-sized ((from int) (from-n i64) (to int) (to-n i64) (p f64) (out int) (out-n i64)) -> i64 !ffi
+    (x-hero-eval from from-n to to-n p out out-n)))

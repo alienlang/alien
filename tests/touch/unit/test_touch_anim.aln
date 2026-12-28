@@ -1,11 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch/unit/test_touch_anim.aln -- Pure-Alien lib/touch/runtime_mods/anim.aln unit tests,
-;;; C11 UBSan test_anim_engine.aln execution, and freestanding zero-libc audit.
+;;; the native engine under test_anim_engine.aln, its symbols, registers and ABI on every target, and the engine at work
+;;; on Wasm32, on AArch64 under QEMU and inside alien_touch_vm.wasm.
 
-(import ml.cabi_harness :as ch)
 (import touch.anim :as a)
 (import sh :as sh)
 (import str :as s)
+(import leaf_obj_audit :as oa)
 
 ;; Fail immediately with a clear diagnostic when an assertion does not hold.
 (def- check ((ok bool) (label str)) -> i64
@@ -197,7 +198,7 @@
     (let ((st-huge (a/spring-step (a/spring-start 0.0 0.0 100.0) (a/spring-snappy) 4294967295)))
       (check (a/springstate-settled st-huge) "extreme dt settles cleanly")
       (check-near (a/springstate-pos st-huge) 100.0 1e-12 "extreme dt lands on target"))
-    ;; Numerical/edge hardening regressions matching C11 am_anim.
+    ;; Numerical/edge hardening regressions matching the native engine.
     (let* ((hm-cfg (a/make-springconfig 1.0e308 1.0e308 1.0e308 0.01 0.01))
            (hm-s (a/spring-step (a/spring-start 0.0 0.0 100.0) hm-cfg 1000000))
            (uf-cfg (a/make-springconfig 1.0e-300 0.0 1.0e100 0.01 0.01))
@@ -256,16 +257,6 @@
       (check-near xi-ext -25.0 1e-9 "interp-piecewise wide inputs extend")
       (check-near nan1 0.0 0.0 "interp-piecewise count=1 rejects NaN input"))))
 
-;; Discover the host compiler's freestanding builtin-header directory.
-(def- compiler-resource-include ((cc (list str))) -> str !exec
-  (let* ((r (sh/exec-cmd (append cc (list "-print-resource-dir")) ""))
-         (raw (s/trim (at r 1))))
-    (if (and (= (at r 0) 0) (not (equal raw "")))
-      (cat raw "/include")
-      (let* ((g (sh/exec-cmd (append cc (list "-print-file-name=include")) ""))
-             (inc (s/trim (at g 1))))
-        (if (and (= (at g 0) 0) (not (equal inc "")) (not (equal inc "include"))) inc "/usr/include")))))
-
 ;; Resolve host --target triple for native Alien --out-obj compiles.
 (def- anim-host-target () -> str !exec
   (let ((os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
@@ -276,65 +267,375 @@
       ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
       (t "x86-64-linux"))))
 
-;; Compile and run Pure-Alien tests/touch/c11/test_anim_engine.aln under UBSan + verify freestanding zero-libc symbols.
-;; The 120 Hz benchmark isn't built here: run_touch_bench.aln --self-check builds its Alien driver and runs it.
-(def- run-c11-checks () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((host-cc (ch/ubsan-cc-command)))
-    (if (null host-cc)
+;; Source of the engine, and the functions that am_anim.h declares.
+(def- engine-src () -> str "ext/touch/core/am_anim_abi.als")
+(def- entry-points () -> (list str)
+  (list "am_anim_s_init" "am_anim_s_active_count" "am_anim_s_is_active" "am_anim_s_cancel" "am_anim_s_get_state" "am_anim_s_spring_preset"
+        "am_anim_s_decay_default" "am_anim_rubber_band" "am_anim_project_resting" "am_anim_s_pick_detent" "am_anim_s_hero_eval"
+        "am_anim_s_to_fixed" "am_anim_s_spring_start" "am_anim_s_spring_retarget" "am_anim_s_decay_start" "am_anim_s_snap_detent"
+        "am_anim_s_hero_start" "am_anim_s_hero_get_rect" "am_anim_s_tick" "am_anim_s_tick_spring"))
+
+;; Run a command that must succeed, and return its output.
+(def- must ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (check (= (at r 0) 0) (cat label " failed (exit " (str (at r 0)) "): " (at r 1) (at r 2)))
+    (at r 1)))
+
+;; ---- ABI of the shipped targets ----
+
+;; Remove the parameter identifier but retain qualifiers, integer width/signedness and pointer type.
+(def- param-type ((p str)) -> str
+  (let* ((text (s/trim p)) (star (s/last-index-of text "*")) (space (s/last-index-of text " ")))
+    (cond (star (s/replace-all (sub text 0 (+ star 1)) " " "")) (space (sub text 0 space)) (t text))))
+
+;; The only substitutions from the pinned host types to the compiler's byte-slice ABI.
+(def- leaf-type ((ty str)) -> str
+  (cond
+    ((equal ty "AmAnimHandle") "int64_t")
+    ((member ty '("constAmAnimEngine*" "constAmHeroRect*" "constAmSpringConfig*" "constAmDecayConfig*" "constdouble*")) "constuint8_t*")
+    ((member ty '("AmAnimEngine*" "AmSpringConfig*" "AmDecayConfig*" "AmHeroRect*" "AmAnimOut*")) "uint8_t*")
+    (t ty)))
+
+;; Read types in source order from the comma-delimited parameter declarations.
+(def- param-types ((ps (list str))) -> (list str)
+  (if (null ps) nil (cons (param-type (car ps)) (param-types (cdr ps)))))
+
+;; Normalize the host spellings across the entire signature.
+(def- leaf-types ((ts (list str))) -> (list str)
+  (if (null ts) nil (cons (leaf-type (car ts)) (leaf-types (cdr ts)))))
+
+;; Read the full result and ordered parameter types of the named declaration.
+(def- signature ((txt str) (name str)) -> (list str)
+  (let ((a (string-find txt (cat " " name "(") 0)))
+    (if (< a 0) nil
+      (let* ((p (+ a (+ (len name) 2))) (start (+ 1 (or (s/last-index-of (sub txt 0 a) "\n") -1))))
+        (cons (s/trim (sub txt start a)) (param-types (s/split-str (sub txt p (string-find txt ")" p)) ",")))))))
+
+;; Compare the exact types after accounting for the documented C convenience types, pinned by _Generic below.
+(def- check-signatures ((label str) (want str) (got str) (names (list str))) -> i64
+  (if (null names) 0
+    (let ((a (leaf-types (signature want (car names)))) (b (signature got (car names))))
+      (check (and (not (null a)) (equal a b)) (cat label ": " (car names) " is " (str b) ", expected " (str a)))
+      (check-signatures label want got (cdr names)))))
+
+;; The compiler-checked typed declarations and layout assertions live in the checked-in C ABI test.
+(def- abi-test-c () -> str "tests/touch/touch_test_abi.c")
+(def- abi-test-flags () -> (list str) (list "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM" "-Iext/touch/core"))
+
+;; Check the syntax of `file` with each set of flags.
+(def- check-syntax ((cc str) (flags (list (list str))) (file str)) -> i64 !exec
+  (if (null flags) 0
+    (progn
+      (must (append (list cc "-fsyntax-only" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core") (append (car flags) (list file))) file)
+      (check-syntax cc (cdr flags) file))))
+
+;; Check the emitted declarations for each target at this optimization level.
+(def- check-target-headers ((dir str) (cc str) (stem str) (specs (list (tuple str (list str) i64 i64))) (want str)) -> i64 (!exec !fs-ro)
+  (if (null specs) 0
+    (let* ((target (at (car specs) 0)) (hdr (cat dir "/" stem "_" target ".h")))
+      (check-signatures (cat stem " " target) want (read-file hdr) (entry-points))
+      (check-syntax cc (list (list "-std=c11" "-Wpedantic" "-x" "c")) hdr)
+      (check-target-headers dir cc stem (cdr specs) want))))
+
+;; Symbols, headers and reserved registers on the 8 shipped targets. Returns the number of skipped checks.
+(def- check-profile ((dir str) (cc str) (opt str)) -> i64 (!io !fs-ro !exec)
+  (let* ((specs (oa/target-specs)) (stem (cat "anim" opt)) (want (read-file "ext/touch/core/am_anim.h")))
+    (check (= (oa/run-targets "build/alien" (vec (engine-src) stem (vec "am_anim_" (entry-points))
+                       (list opt "--allow-fp-simd" "--verify-ir")) dir specs 0) 0) (cat opt " engine objects"))
+    (check-target-headers dir cc stem specs want)
+    (print (cat "[PASS] animation engine " opt ": 20 hidden entry points, zero undefined symbols and exact headers on 8 targets"))
+    (let ((r (oa/check-a64-regs dir stem))) (check (>= r 0) "reserved registers") r)))
+
+;; Compile the shared C assertions on all three ABIs and co-include the actual XCFramework header.
+(def- check-targets ((dir str) (cc str)) -> i64 (!io !fs-ro !exec)
+  (let* ((hdr (cat dir "/am_core_leaf_s.h")) (flags (append (list "-std=c11" "-Wpedantic") (abi-test-flags))))
+    (must (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/touch/ios/build_leaf_xcframework.aln" "--headers-only" hdr)
+          "XCFramework header generator")
+    (check-syntax cc (list (append flags (list "-include" hdr))
+                           (append flags (list "--target=wasm32" "-ffreestanding"))
+                           (append flags (list "--target=aarch64-linux-gnu" "-ffreestanding"))) (abi-test-c))
+    (print "[PASS] animation C11 layout and function types on 3 ABIs; XCFramework and animation headers co-include")
+    (+ (check-profile dir cc "-O2") (check-profile dir cc "-Os"))))
+
+;; ---- The same work on each target ----
+
+;; A leaf that joins the engine's module, calls all of its functions `steps` times at random and returns a hash of every
+;; answer, record and engine byte. `in` holds a configuration at 0, two rects at 56 and 80 and three detents at 104,
+;; and `buf` a fetched rect at 0, 16 handles at 24 and the records at 88.
+(def- mix-leaf () -> any
+  '(def am_anim_mix ((eng (slice u8 mut) :borrowed) (in (slice u8 mut) :borrowed) (buf (slice u8 mut) :borrowed) (pos (ptr f64 mut)) (vel (ptr f64 mut))
+                    (index (ptr u32 mut)) (steps i64)) -> i64
+     (let ((i i64 0) (s i64 88172645463325252) (h i64 0) (r i64 0) (k i64 0))
+       (slice-sub cfg in 0 56) (slice-sub a in 56 24) (slice-sub b in 80 24) (slice-sub ds in 104 24)
+       (slice-sub c buf 0 24) (slice-sub out buf 88 768) (slice-sub few buf 88 100)
+       (while (< k 6)
+         (put-f32! a (* k 4) (f64->f32 (i64->f64 (* k 7))))
+         (put-f32! b (* k 4) (f64->f32 (i64->f64 (- 300 (* k 59)))))
+         (set! k (+ k 1)))
+       (put-f64! ds 0 -700.5) (put-f64! ds 8 20.25) (put-f64! ds 16 900.0)
+       (call-leaf am_anim_s_init eng)
+       (while (< i steps)
+         (set! s (bit-xor s (shl s 13))) (set! s (bit-xor s (shr s 7))) (set! s (bit-xor s (shl s 17)))
+         (let* ((op i64 (bit-and s 15)) (x f64 (i64->f64 (- (bit-and (shr s 8) 4095) 2048)))
+                (v f64 (i64->f64 (- (bit-and (shr s 20) 4095) 2048))) (node i64 (shr s 32)) (prop i64 (bit-and (shr s 24) 255))
+                (fmt i64 (bit-and (shr s 40) 1)) (keep i64 (+ 24 (* 4 (bit-and (shr s 41) 15)))) (old i64 (load-u32 buf keep)))
+           ;; Defaults first, then a spring with limits that differ. Some are very stiff and light, or much overdamped.
+           (if (= fmt 1) (call-leaf am_anim_s_decay_default v cfg) (call-leaf am_anim_s_spring_preset (- (bit-and (shr s 44) 7) 2) cfg))
+           (set! k 0)
+           (while (< k 56)
+             (set! h (* (bit-xor h (load-u64 cfg k)) 1099511628211))
+             (set! k (+ k 8)))
+           (call-leaf am_anim_s_spring_preset (bit-and (shr s 44) 3) cfg)
+           (put-f64! cfg 24 0.02) (put-f64! cfg 32 0.3)
+           (if (= (bit-and (shr s 47) 3) 0) (put-f64! cfg 8 (f64* 4.0 (load-f64 cfg 8))))
+           (if (= (bit-and (shr s 49) 15) 0) (progn (put-f64! cfg 0 (f64* 1.0e13 (load-f64 cfg 0))) (put-f64! cfg 16 0.001)))
+           (if (= (bit-and (shr s 49) 15) 1) (put-f64! cfg 8 (f64* 1.0e10 (load-f64 cfg 8))))
+           (if (= (bit-and (shr s 49) 15) 2) (progn (put-f64! cfg 0 400.0) (put-f64! cfg 8 40.0)))
+           (set! r 0)
+           (if (< op 3) (set! r (call-leaf am_anim_s_spring_start eng node prop fmt x v (f64* v 0.5) cfg)))
+           (if (= op 3) (set! r (call-leaf am_anim_s_snap_detent eng node prop fmt x v 0.99 ds cfg index)))
+           (if (and (= op 4) (= fmt 1)) (progn (put-f64! cfg 24 0.0) (put-f64! cfg 32 0.0)))
+           (if (= op 4) (set! r (call-leaf am_anim_s_hero_start eng node a b (f64* x 0.0005) (f64* v 0.001) 1.0 cfg)))
+           (if (or (= op 5) (= op 6))
+             (progn
+               (call-leaf am_anim_s_decay_default (if (= fmt 1) 0.998 0.9999999) cfg)
+               (put-f64! cfg 8 0.7) (put-f64! cfg 16 -500.0) (put-f64! cfg 24 400.0) (put-f64! cfg 32 300.0) (put-f64! cfg 40 0.6)
+               (put! cfg 48 (bit-and (shr s 49) 1)) (put! cfg 49 (bit-and (shr s 50) 1))
+               (set! r (call-leaf am_anim_s_decay_start eng node prop fmt x v cfg))))
+           (if (and (!= r 0) (!= r 65535)) (put-u32! buf keep r))
+           (if (= op 7) (set! r (call-leaf am_anim_s_cancel eng old)))
+           (if (= op 8) (set! r (call-leaf am_anim_s_spring_retarget eng old x)))
+           (if (= op 9) (set! r (+ (call-leaf am_anim_s_hero_get_rect eng old c) (call-leaf am_anim_s_is_active eng old))))
+           (if (= op 10)
+             (progn
+               (set! r (f64->bits (call-leaf am_anim_rubber_band x 400.0 0.55)))
+               (set! r (bit-xor (* r 31) (f64->bits (call-leaf am_anim_project_resting x v (f64* (i64->f64 (+ prop 1)) 0.0039)))))
+               (set! r (bit-xor (* r 31) (call-leaf am_anim_s_to_fixed (f64* x 0.37) fmt)))
+               (set! r (bit-xor (* r 31) (call-leaf am_anim_s_pick_detent x v 0.998 ds)))
+               (call-leaf am_anim_s_hero_eval a b (f64* x 0.001) c)))
+           (if (= op 11) (set! r (call-leaf am_anim_s_tick eng 16667 few)))
+           (if (> op 11) (set! r (call-leaf am_anim_s_tick eng (if (= op 12) (shr s (+ 32 (bit-and prop 31))) 8333) out)))
+           (set! h (* (bit-xor h r) 1099511628211))
+           (set! h (* (bit-xor h (call-leaf am_anim_s_active_count eng)) 1099511628211))
+           (if (= (call-leaf am_anim_s_get_state eng old pos vel) 1)
+             (set! h (* (bit-xor h (bit-xor (* 31 (f64->bits (ptr-load-f64 pos 0))) (f64->bits (ptr-load-f64 vel 0)))) 1099511628211)))
+           (set! h (* (bit-xor h (ptr-load-u32 index 0)) 1099511628211))
+           (set! k 0)
+           (while (<= (+ k 8) (len buf))
+             (set! h (* (bit-xor h (load-u64 buf k)) 1099511628211))
+             (set! k (+ k 8)))
+           (set! k 0)
+           (while (and (= (bit-and i 15) 0) (< k 7192))
+             (set! h (* (bit-xor h (load-u64 eng k)) 1099511628211))
+             (set! k (+ k 8))))
+         (set! i (+ i 1)))
+       (return h))))
+
+;; Shared edge oracle for the freestanding Wasm32 and AArch64 objects. Return the first failed check, or zero.
+(def- edge-leaf () -> any
+  '(def am_anim_edges ((eng (slice u8 mut) :borrowed) (in (slice u8 mut) :borrowed) (buf (slice u8 mut) :borrowed)) -> i64
+     (slice-sub cfg in 0 56) (slice-sub a in 56 24) (slice-sub b in 80 24) (slice-sub ds in 104 24)
+     (slice-sub out buf 0 24) (slice-sub ref buf 24 24)
+     (slice-sub short buf 0 23) (slice-sub sc cfg 0 39) (slice-sub dc cfg 0 55)
+     (put! cfg 0 165)
+     (if (or (!= (call-leaf am_anim_s_spring_preset 0 sc) -1) (!= (call-leaf am_anim_s_decay_default 0.998 dc) -1)
+             (!= (at cfg 0) 165)) (return 1))
+     (call-leaf am_anim_s_spring_preset 0 cfg)
+     (let ((i i64 0))
+       (while (< i 24)
+         (put-f32! a i (f32 0.25)) (put-f32! b i (f32 0.75)) (put-f32! ref i (f32 0.5))
+         (set! i (+ i 4))))
+     (put! out 0 165)
+     (if (or (!= (call-leaf am_anim_s_hero_eval a b 0.5 short) 0) (!= (at out 0) 165)) (return 2))
+     (call-leaf am_anim_s_init eng)
+     (let ((h i64 (call-leaf am_anim_s_hero_start eng 1 a b 0.5 0.0 1.0 cfg)))
+       (if (or (= h 65535) (!= (call-leaf am_anim_s_hero_get_rect eng h short) 0) (!= (at out 0) 165)) (return 3))
+       (if (or (!= (call-leaf am_anim_s_hero_get_rect eng h out) 1) (!= (slice-memcmp out 0 ref 0 24) 0)) (return 4)))
+     ;; On the same spring both ticks write the same record. The spring-only one then frees a hero without a record.
+     (call-leaf am_anim_s_init eng)
+     (call-leaf am_anim_s_spring_start eng 7 24 0 0.0 0.0 100.0 cfg)
+     (if (!= (call-leaf am_anim_s_tick eng 8333 ref) 1) (return 5))
+     (call-leaf am_anim_s_init eng)
+     (call-leaf am_anim_s_spring_start eng 7 24 0 0.0 0.0 100.0 cfg)
+     (if (or (!= (call-leaf am_anim_s_tick_spring eng 8333 out) 1) (!= (slice-memcmp out 0 ref 0 12) 0)) (return 5))
+     (call-leaf am_anim_s_hero_start eng 1 a b 0.5 0.0 1.0 cfg)
+     (if (or (!= (call-leaf am_anim_s_tick_spring eng 8333 out) 1) (!= (call-leaf am_anim_s_active_count eng) 1)) (return 6))
+     (put-u64! ds 0 0x7ff0000000000001) (put-f64! ds 8 -4.0) (put-f64! ds 16 4.0)
+     (if (!= (call-leaf am_anim_s_pick_detent 0.0 0.0 0.998 ds) 1) (return 7))
+     (if (or (!= (call-leaf am_anim_s_decay_default (load-f64 ds 0) cfg) 0)
+             (= (f64-eq (load-f64 cfg 0) 0.998) 0)
+             (= (f64-eq (call-leaf am_anim_project_resting 7.0 1.0 (load-f64 ds 0)) 7.0) 0)) (return 8))
+     (put-u64! cfg 0 0x7ff0000000000001)
+     (if (!= (call-leaf am_anim_s_decay_start eng 1 31 0 0.0 1.0 cfg) 65535) (return 9))
+     (slice-memset! in 0 0 128) (slice-memset! buf 0 0 856)
+     (return 0)))
+
+;; Linux AArch64 entry with no cross libc: use anonymous memory for the three scalar out-pointers.
+(def- a64-mix-entry () -> any
+  '((static-buf eng 7192) (static-buf in 128) (static-buf buf 856)
+    (extern-leaf am_anim_edges ((eng (slice u8 mut) :borrowed) (in (slice u8 mut) :borrowed) (buf (slice u8 mut) :borrowed)) -> i64)
+    (extern-leaf am_anim_mix ((eng (slice u8 mut) :borrowed) (in (slice u8 mut) :borrowed) (buf (slice u8 mut) :borrowed)
+                              (pos (ptr f64 mut)) (vel (ptr f64 mut)) (index (ptr u32 mut)) (steps i64)) -> i64)
+    (def- mix-state ((addr i64)) -> (values (ptr f64 mut) (ptr f64 mut))
+      (return (values addr (+ addr 8))))
+    (def- mix-index ((addr i64)) -> (values (ptr u32 mut) i64)
+      (return (values (+ addr 16) 0)))
+    (def am_anim_a64_entry () -> i64
+      (let ((edge i64 (call-leaf am_anim_edges eng in buf)))
+        (if (!= edge 0) (return (linux-syscall 93 edge))))
+      (let ((addr i64 (linux-syscall 222 0 4096 3 34 -1 0)))
+        (if (<= addr 0) (return (linux-syscall 93 10)))
+        (let-mv ((pos (ptr f64 mut)) (vel (ptr f64 mut))) (call-leaf mix-state addr)
+          (let-mv ((index (ptr u32 mut)) (ignored i64)) (call-leaf mix-index addr)
+            (let ((h i64 (call-leaf am_anim_mix eng in buf pos vel index 20000)))
+              (return (linux-syscall 93 (if (= h 0xa6009a3cf26b382d) 0 11))))))))))
+
+;; Serialize the small list of quoted Typed Alien-S entry definitions.
+(def- leaf-source ((forms (list any))) -> str
+  (if (null forms) "" (cat (str (car forms)) "\n" (leaf-source (cdr forms)))))
+
+;; Build the test entry separately so the verifier checks the engine against caller-provided slices as shipped.
+(def- a64-entry-obj ((dir str)) -> str (!fs !exec)
+  (let ((src (cat dir "/a64_entry.als")) (obj (cat dir "/a64_entry.o")))
+    (write-file src (leaf-source (a64-mix-entry)))
+    (must (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--allow-syscall" "--allow-static-mut"
+                "--target" "aarch64-linux" "-O2" "--verify-ir" "--allow-extern-leaf"
+                "am_anim_edges:6:gpr:0:b21,am_anim_mix:10:gpr:0:b469" "--file" src "--out-obj" obj) "AArch64 mix entry")
+    obj))
+
+;; Compile the engine together with the mix and edge probes for a target.
+(def- mix-obj ((dir str) (target str) (opt str) (emit-sigs bool)) -> str (!fs !fs-ro !exec)
+  (let* ((stem (cat dir "/mix_" target (if emit-sigs "_sigs" ""))) (src (cat stem ".als")) (obj (cat stem ".o")))
+    (write-file src (cat (read-file (engine-src)) "\n" (str (mix-leaf)) "\n" (str (edge-leaf)) "\n"))
+    (must (append (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" target opt "--verify-ir")
+                  (append (if emit-sigs (list "--emit-leaf-sigs") nil) (list "--file" src "--out-obj" obj)))
+          (cat "mix for " target))
+    obj))
+
+;; Require a skip to surface in the caller's final status, and make strict mode fail closed.
+(def- skipped ((reason str)) -> i64 !io
+  (print (cat "[SKIP] " reason))
+  1)
+
+;; The signed decimal representation of pinned hash a6009a3cf26b382d, computed before the slice guards changed.
+(def- mix-hash () -> str "-6485013876857685971")
+
+;; Wasm host glue passes byte views, including the ABI values a well-typed leaf cannot construct internally.
+(def- wasm-mix-js () -> str
+  (cat "const x = new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[1])), {}).exports;\n"
+       "const need = (ok, label) => { if (!ok) throw Error(label); };\n"
+       "const a = 139320, b = 139344, o = 143360, e = 131072, n = 7192n, mem = new Uint8Array(x.memory.buffer);\n"
+       "mem[o] = 165;\n"
+       "for (const [ptr, len] of [[0, 56n], [o, -1n]]) {\n"
+       "  need(x.am_anim_s_spring_preset(0n, ptr, len) === -1n, 'spring invalid output');\n"
+       "  need(x.am_anim_s_decay_default(.998, ptr, len) === -1n, 'decay invalid output');\n"
+       "  need(x.am_anim_s_hero_eval(a, 24n, b, 24n, .5, ptr, len) === 0n, 'eval invalid output');\n"
+       "  x.am_anim_s_init(e, n); x.am_anim_s_spring_preset(0n, 139264, 40n);\n"
+       "  const h = x.am_anim_s_hero_start(e, n, 1n, a, 24n, b, 24n, .5, 0, 1, 139264, 40n);\n"
+       "  need(h !== 65535n && x.am_anim_s_hero_get_rect(e, n, h, ptr, len) === 0n, 'get rect invalid output');\n"
+       "  need(mem[o] === 165, 'invalid output changed sentinel');\n"
+       "}\n"
+       "const d = new DataView(mem.buffer);\n"
+       "const reset = () => { for (let i = 0; i < 24; i += 4) { d.setFloat32(a+i, .25, true); d.setFloat32(b+i, .75, true); } };\n"
+       "const mid = p => [0,4,8,12,16,20].every(i => d.getFloat32(p+i, true) === .5);\n"
+       "for (const p of [a, b]) { reset(); need(x.am_anim_s_hero_eval(a, 24n, b, 24n, .5, p, 24n) === 1n && mid(p), 'eval alias'); }\n"
+       "reset(); x.am_anim_s_init(e, n);\n"
+       "const h = x.am_anim_s_hero_start(e, n, 1n, a, 24n, b, 24n, .5, 0, 1, 139264, 40n);\n"
+       "need(x.am_anim_s_hero_get_rect(e, n, h, e+64, 24n) === 1n && mid(e+64), 'get rect alias');\n"
+       "const rc = x.am_anim_edges(e, n, 139264, 128n, o, 856n); need(rc === 0n, 'ABI edge ' + rc);\n"
+       "console.log(x.am_anim_mix(e, n, 139264, 128n, o, 856n, 147456, 147464, 147472, 20000n).toString());\n"))
+
+;; Exercise freestanding objects in their actual ABI, including the Wasm32 host/BigInt argument boundary.
+(def- check-mix ((dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((runner (cat dir "/mix_runner.o")) (bin (cat dir "/mix")) (target (anim-host-target))
+         (qemu (sh/find-qemu-aarch64)) (ld (oa/find-tool "ld.lld")) (wld (oa/find-tool "wasm-ld")) (node (sh/which "node")))
+    (must (list "build/alien" "--target" target "--no-macro-cache" "--strict-types" "--caps" "ffi,io" "-O2"
+                "--file" "tests/touch/c11/test_anim_mix.aln" "--out-obj" runner) "native mix driver")
+    (must (list cc runner (mix-obj dir target "-O2" nil) "-o" bin) "native mix link")
+    (check (equal (s/trim (must (list bin) "native mix")) (mix-hash)) "native random-call hash changed")
+    (print "[PASS] animation engine native: 20,000 random calls match the pinned hash")
+    (+ (if (or (null qemu) (null ld)) (skipped "animation engine on AArch64: qemu-aarch64 or ld.lld not found")
+         (let ((exe (cat dir "/mix_a64")))
+           (must (list ld "-static" "-e" "am_anim_a64_entry" (mix-obj dir "aarch64-linux" "-O2" t) (a64-entry-obj dir) "-o" exe) "AArch64 mix link")
+           (must (list qemu exe) "AArch64 mix or ABI edge")
+           (print "[PASS] animation engine on AArch64 (QEMU): ABI edges and 20,000 random calls") 0))
+       (if (or (null node) (null wld)) (skipped "animation engine on Wasm32: node or wasm-ld not found")
+         (let ((exe (cat dir "/mix.wasm")))
+           (must (list wld "--no-entry" "--initial-memory=196608" "--export=am_anim_mix" "--export=am_anim_edges"
+                       "--export=am_anim_s_init" "--export=am_anim_s_spring_preset" "--export=am_anim_s_decay_default"
+                       "--export=am_anim_s_hero_eval" "--export=am_anim_s_hero_start" "--export=am_anim_s_hero_get_rect"
+                       (mix-obj dir "wasm32-none" "-Os" nil) "-o" exe) "Wasm32 mix link")
+           (check (equal (s/trim (must (list node "-e" (wasm-mix-js) exe) "Wasm32 mix and ABI edges")) (mix-hash))
+                  "Wasm32 random-call hash changed")
+           (print "[PASS] animation engine on Wasm32 (Node): ABI edges and 20,000 random calls") 0)))))
+
+;; Make the calls of the --trace run of test_anim_engine.aln through the exports of alien_touch_vm.wasm.
+(def- vm-trace-js () -> str
+  (cat "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));\n"
+       "const x = new WebAssembly.Instance(m, {}).exports;\nconst L = [];\n"
+       "const st = (...a) => x.am_wasm_anim_start_spring(...a) >>> 0;\nconst cnt = () => x.am_wasm_anim_active_count() >>> 0;\n"
+       "const tick = (t, us) => {\n  const n = x.am_wasm_anim_tick(us) >>> 0;\n  const d = new DataView(x.memory.buffer);\n"
+       "  for (let i = 0, p = x.am_wasm_anim_out_ptr() >>> 0; i < n; i++, p += 12)\n"
+       "    L.push(['t', t, d.getUint32(p, true), d.getUint8(p + 4), d.getUint8(p + 5), d.getUint8(p + 6), d.getUint8(p + 7),\n"
+       "            d.getInt32(p + 8, true)].join(' '));\n};\n"
+       "const h1 = st(7, 24, 0, 0, 0, 100, 400, 36), h2 = st(8, 8, 1, 1, 0, 0, 300, 16), bad = st(9, 256, 0, 0, 0, 0, 1, 1);\n"
+       "L.push(`h ${h1} ${h2} ${bad} n ${cnt()}`);\n"
+       "const rc = [x.am_wasm_anim_retarget_spring(h1, 50), x.am_wasm_anim_retarget_spring(h2 + 65536, 5),\n"
+       "            x.am_wasm_anim_cancel(h2), x.am_wasm_anim_cancel(h2)];\nL.push(`rc ${rc.join(' ')} n ${cnt()}`);\n"
+       "for (let t = 0; t < 600 && cnt() > 0; t++) tick(t, 8333);\nlet ok = 0, last = 0;\n"
+       "for (let i = 0; i < 65; i++) { last = st(100 + i, 30, i & 1, i, -10 * i, 0, 600, 48); ok += last ? 1 : 0; }\n"
+       "L.push(`fill ${ok} ${last}`);\ntick(600, 16666);\nconsole.log(L.join('\\n'));\n"))
+
+;; The release browser engine does what the native one did in `test-bin`. Returns 1 if it can't be built or run here.
+(def- check-vm ((dir str) (test-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((node (oa/find-tool "node")) (out (cat dir "/vm"))
+         (b (sh/exec-cmd (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/touch/web/build_wasm.aln" "--release" "--out-dir" out) "")))
+    (if (or (null node) (s/contains (at b 2) "[SKIP]"))
+      (progn (print "[SKIP] animations of alien_touch_vm.wasm: node or a Wasm tool not found") 1)
+      (let ((want (s/trim (must (list test-bin "--trace") "native trace"))))
+        (check (= (at b 0) 0) (cat "build_wasm.aln failed: " (at b 1) (at b 2)))
+        (check (and (s/contains want "rc 1 0 1 0 n 1") (s/contains want "fill 64 0")) "native trace")
+        (check (equal (s/trim (must (list node "-e" (vm-trace-js) (cat out "/alien_touch_vm.wasm")) "browser trace")) want)
+               "alien_touch_vm.wasm animates differently")
+        (print (cat "[PASS] animations of alien_touch_vm.wasm: " (str (len (s/split-lines want))) " lines as on this host"))
+        0))))
+
+;; Link, run and check the native C ABI suite under the chosen C compiler's UBSan instrumentation.
+(def- check-native-bin ((cc str) (engine str) (obj str) (bin str)) -> i64 (!exec !io)
+  (must (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-undefined-trap-on-error")
+                (append (abi-test-flags) (list (abi-test-c) obj engine "-lm" "-o" bin))) "C ABI link")
+  (let ((out (s/trim (must (list bin) "test_anim_engine"))))
+    (check (equal out "[PASS] test_anim_engine: all native physics checks passed (sizeof(AmAnimEngine)=7192 B)")
+           (cat "unexpected test_anim_engine output: " out))
+    (print out))
+  0)
+
+;; GCC must also compile the C ABI assertions, link the objects and run the suite.
+(def- check-gcc ((dir str) (engine str) (obj str)) -> i64 (!io !fs-ro !exec)
+  (let ((gcc (sh/which "gcc")))
+    (if (or (null gcc) (s/contains (must (list gcc "--version") "GCC identification") "clang"))
+      (skipped "animation C ABI GCC compile/link/run: GCC not found")
       (progn
-        (print "[SKIP] C11 am_anim UBSan and freestanding checks: host C compiler not found")
-        0)
+        (check-native-bin gcc engine obj (cat dir "/test_anim_gcc"))
+        (print "[PASS] animation C ABI GCC compile, link and run")
+        0))))
+
+;; Run the host C ABI and platform suites in an isolated workspace.
+(def- run-native-checks () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/which "clang")))
+    (if (null cc) (skipped "native animation engine checks: clang not found")
       (sh/with-temp-dir "touch-anim"
         (lambda ((dir str)) -> i64
-          (let* ((cc host-cc)
-                 (res-inc (compiler-resource-include cc))
-                 (fs-obj (cat dir "/am_anim_fs.o"))
-                 (leaf-o (cat dir "/am_anim_leaf_s.o"))
-                 (fs-all (cat dir "/am_anim_fs_all.o"))
-                 (test-o (cat dir "/test_anim_engine.o"))
-                 (test-bin (cat dir "/test_anim_engine"))
-                 (r-fs (sh/exec-cmd
-                         (append cc (list "-ffreestanding" "-nostdinc" "-isystem" res-inc
-                               "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                               "-Iext/touch/core" "-c" "ext/touch/core/am_anim.c" "-o" fs-obj))
-                         ""))
-                 (_ (check (= (at r-fs 0) 0)
-                           (cat "freestanding compile failed: " (at r-fs 2))))
-                 (r-leaf (sh/exec-cmd
-                           (list "build/alien" "--alien-s" "--hidden" "--target" (anim-host-target) "-O2" "--verify-ir"
-                                 "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" leaf-o)
-                           ""))
-                 (_ (check (= (at r-leaf 0) 0) (cat "am_anim_leaf_s compile failed: " (at r-leaf 2))))
-                 ;; Relocatable-link am_anim.c with its Typed Alien-S leaf: the pair must have 0 undefined symbols.
-                 (r-rl (sh/exec-cmd (append cc (list "-r" "-nostdlib" fs-obj leaf-o "-o" fs-all)) ""))
-                 (_ (check (= (at r-rl 0) 0) (cat "am_anim + leaf relocatable link failed: " (at r-rl 2))))
-                 (nm-opt (sh/sys-which "nm"))
-                 (_ (if (null nm-opt)
-                      (progn (print "[SKIP] nm -u freestanding symbol audit: nm not found") 0)
-                      (let ((r-nm (sh/exec-cmd (list nm-opt "-u" fs-all) "")))
-                        (check (and (= (at r-nm 0) 0) (= (len (s/trim (at r-nm 1))) 0))
-                               (cat "unexpected undefined libc symbols: " (at r-nm 1))))))
-                 (r-aln (sh/exec-cmd
-                          (list "build/alien" "--target" (anim-host-target) "--strict-types" "--caps" "ffi,io"
-                                "-O2" "--file" "tests/touch/c11/test_anim_engine.aln" "--out-obj" test-o)
-                          ""))
-                 (_ (check (= (at r-aln 0) 0)
-                           (cat "Pure-Alien test_anim_engine.aln compile failed: " (at r-aln 2))))
-                 (r-cc (sh/exec-cmd
-                         (append cc (ch/ubsan-trap-flags) (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                               "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM"
-                               "-Iext/touch/core" "ext/touch/core/am_anim.c" leaf-o
-                               "tests/touch/touch_test_abi.c" test-o "-lm" "-o" test-bin))
-                         ""))
-                 (_ (check (= (at r-cc 0) 0)
-                           (cat "C11 UBSan test compile failed: " (at r-cc 2))))
-                 (r-run (sh/exec-cmd (list test-bin) ""))
-                 (_ (if (> (len (at r-run 1)) 0) (print (s/trim (at r-run 1))) nil))
-                 (_ (check (= (at r-run 0) 0)
-                           (cat "test_anim_engine failed: " (at r-run 2)))))
-            0))))))
+          (let* ((target (anim-host-target)) (eng (cat dir "/am_anim_abi.o"))
+                 (obj (cat dir "/test_anim_engine.o")) (bin (cat dir "/test_anim_engine")))
+            (must (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" target "-O2"
+                        "--verify-ir" "--file" (engine-src) "--out-obj" eng) "native engine object")
+            (must (list "build/alien" "--target" target "--no-macro-cache" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io"
+                        "-O2" "--file" "tests/touch/c11/test_anim_engine.aln" "--out-obj" obj) "native suite object")
+            (check-native-bin cc eng obj bin)
+            (+ (check-gcc dir eng obj) (check-targets dir cc) (check-mix dir cc) (check-vm dir bin))))))))
 
-;; Entry point: verify pure-Alien lib/touch/runtime_mods/anim.aln and C11 am_anim.{h,c} end-to-end.
+;; Entry point: verify pure-Alien lib/touch/runtime_mods/anim.aln and the native engine.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (progn
     (test-springs)
@@ -352,6 +653,8 @@
       (if (not (f64> (a/springstate-pos od-s) 0.0))
         (error "extreme overdamped zeta=1e8 spring failed to move")
         (print "[PASS] lib/touch/runtime_mods/anim.aln: all pure-Alien physics checks passed")))
-    (run-c11-checks)
-    (print "[PASS] test_touch_anim: pure-Alien + C11 UBSan + freestanding checks passed")
-    0))
+    (let ((skips (run-native-checks)))
+      (cond
+        ((= skips 0) (print "[PASS] test_touch_anim: pure-Alien and native engine checks passed") 0)
+        ((equal (sh/getenv "ALIEN_NO_SKIP") "1") (print-err "[FAIL] test_touch_anim: ALIEN_NO_SKIP=1 forbids skips") 1)
+        (t (print (cat "[PASSED-WITH-SKIPS] test_touch_anim: " (str skips) " skips")) 0)))))

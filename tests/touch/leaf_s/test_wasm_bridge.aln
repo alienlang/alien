@@ -92,8 +92,8 @@
          "am_app_provide_measures(app, token, input(AM_WASM_BUF_AMEV)")
     (vec "wrong delta output buffer" "dev" 2 "rc, 0, buf.ptrs[AM_WASM_BUF_BC], len"
          "rc, 0, buf.ptrs[AM_WASM_BUF_AMEV], len")
-    (vec "wrong animation slot passed to encoder" "release" 2 "am_wasm_s_handle(h.slot, h.generation)"
-         "am_wasm_s_handle(0, h.generation)")
+    (vec "wrong animation slot passed to encoder" "release" 2 "am_wasm_s_handle(h & 0xFFFF, h >> 16)"
+         "am_wasm_s_handle(0, h >> 16)")
     (vec "shifted window overscan" "release" 2 "viewport_h_q4, overscan, win" "viewport_h_q4, overscan + 1U, win")
     (vec "measures admitted during patch" "release" 0 "0xf78a428885c4105" "0xf78a428885c4305")
     (vec "delta admitted without code" "dev" 0 "0xf78a428885c4105" "0xf78a628885c4105")

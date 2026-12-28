@@ -1,0 +1,20 @@
+;;; Native hosted driver for the freestanding animation mix leaf.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-mix "am_anim_mix" ((eng c-ptr) (eng-n i64) (in c-ptr) (in-n i64) (buf c-ptr) (buf-n i64)
+                              (pos c-ptr) (vel c-ptr) (index c-ptr) (steps i64)) -> i64)
+
+;; Call through the same host ABI as the engine, then print the pinned 64-bit hash for comparison with Wasm.
+(def main () -> i64 (!ffi !io)
+  (let* ((eng (c-calloc 1 7192))
+         (in (c-calloc 1 128))
+         (buf (c-calloc 1 856))
+         (out (c-calloc 1 24))
+         (h (c-mix eng 7192 in 128 buf 856 out (ffi-ptr-add out 8) (ffi-ptr-add out 16) 20000)))
+    (c-free out)
+    (c-free buf)
+    (c-free in)
+    (c-free eng)
+    (print (str h))
+    0))

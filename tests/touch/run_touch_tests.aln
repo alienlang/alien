@@ -252,12 +252,12 @@
                              (if (sh/file-p aot-ios)
                                (audit-object "iOS core AOT leaf Mach-O format" aot-ios "Mach-O 64-bit" "arm64")
                                1)))))))
-         (anim-ios (cat cross-dir "/am_anim_leaf_s_ios.o"))
-         (f13 (+ (run "iOS arm64 Typed Alien-S anim leaf cross-compile"
-                   (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
-                         "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" anim-ios))
+         (anim-ios (cat cross-dir "/am_anim_abi_ios.o"))
+         (f13 (+ (run "iOS arm64 animation engine cross-compile"
+                   (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" "aarch64-apple-ios" "--minos" "17.0"
+                         "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_abi.als" "--out-obj" anim-ios))
                  (if (sh/file-p anim-ios)
-                   (audit-object "iOS anim leaf Mach-O format" anim-ios "Mach-O 64-bit" "arm64")
+                   (audit-object "iOS animation engine Mach-O format" anim-ios "Mach-O 64-bit" "arm64")
                    1)))
          (layout-ios (cat cross-dir "/am_layout_leaf_s_ios.o"))
          (f14 (+ (layout-leaf-build "iOS arm64 Typed Alien-S layout leaf cross-compile" "aarch64-apple-ios" "-O2"
@@ -389,28 +389,28 @@
          (cross-dir (cat dir "/cross")) (_ (sh/mkdir-p cross-dir))
          (leaf-a64 (cat cross-dir "/am_jni_leaf_s_a64.o"))
          (host-a64 (cat cross-dir "/am_android_leaf_s_a64.o"))
-         (anim-a64 (cat cross-dir "/am_anim_leaf_s_a64.o"))
+         (anim-a64 (cat cross-dir "/am_anim_abi_a64.o"))
          (layout-a64 (cat cross-dir "/am_layout_leaf_s_a64.o"))
          (f9 (+ (cross-loop "Android aarch64 PIC cross-compile"
                   "aarch64-linux-android29" "-DALIEN_TOUCH_ANDROID_SHIM" t
                   (cons "ext/touch/android/am_jni_bridge.c"
-                        (cons host-jni-c (jni-core-srcs))) cross-dir 0 0)
+                        (cons host-jni-c (core-srcs))) cross-dir 0 0)
                 (run "Android aarch64 Typed Alien-S JNI leaf cross-compile"
                   (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
                         "-O2" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-a64))
                 (run "Android aarch64 Typed Alien-S host leaf cross-compile"
                   (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
                         "-O2" "--verify-ir" "--file" "ext/touch/android/am_android_leaf_s.aln" "--out-obj" host-a64))
-                (run "Android aarch64 Typed Alien-S anim leaf cross-compile"
-                  (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29"
-                        "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" anim-a64))
+                (run "Android aarch64 animation engine cross-compile"
+                  (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" "aarch64-linux-android" "--android-api" "29"
+                        "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_abi.als" "--out-obj" anim-a64))
                 (layout-leaf-build "Android aarch64 Typed Alien-S layout leaf cross-compile" "aarch64-linux-android"
                   "-O2" (list "--android-api" "29") layout-a64)))
          (f10 (if (= f9 0)
                 (+ (audit-object "Android JNI object format" (cat cross-dir "/obj-0.o") "ELF 64-bit" "ARM aarch64")
                    (+ (audit-object "Android JNI Alien-S leaf object format" leaf-a64 "ELF 64-bit" "ARM aarch64")
                       (+ (audit-object "Android host Alien-S leaf object format" host-a64 "ELF 64-bit" "ARM aarch64")
-                         (+ (audit-object "Android anim Alien-S leaf object format" anim-a64 "ELF 64-bit" "ARM aarch64")
+                         (+ (audit-object "Android animation engine object format" anim-a64 "ELF 64-bit" "ARM aarch64")
                             (audit-object "Android layout Alien-S leaf object format" layout-a64 "ELF 64-bit"
                               "ARM aarch64")))))
                 1))
@@ -699,7 +699,7 @@
       "lib/touch/am_core_aot_leaf_s.aln"
       "lib/touch/am_core_reload_leaf_s.aln"
       "ext/touch/core/am_reload_leaf_s.als"
-      "ext/touch/core/am_anim_leaf_s.aln"
+      "ext/touch/core/am_anim_abi.als"
       "ext/touch/core/am_codec_leaf_s.als"
       "ext/touch/core/am_layout_leaf_s.aln"
       "ext/touch/core/am_reconcile_leaf_s.aln"
@@ -743,7 +743,6 @@
       "tests/touch/leaf_s/pure_drivers/wasm/codec_host.aln"
       "tests/touch/leaf_s/pure_drivers/wasm/probe_host.aln"
       "tests/touch/leaf_s/pure_drivers/wasm/wasm_memory.als"
-      "tests/touch/leaf_s/test_anim_leaf_s.aln"
       "tests/touch/leaf_s/test_wasm_bridge.aln"
       "tests/touch/leaf_s/wasm_bridge_trace.aln"
       "tests/touch/leaf_s/leaf_obj_audit.aln"
@@ -910,6 +909,7 @@
       "tests/touch/c11/test_wave1b_core.aln"
       "tests/touch/c11/test_phase1_diff_fuzz_c.aln"
       "tests/touch/c11/test_anim_engine.aln"
+      "tests/touch/c11/test_anim_mix.aln"
       "tests/touch/c11/errpaths/errpaths_common.aln"
       "tests/touch/c11/errpaths/test_errpaths_wire.aln"
       "tests/touch/c11/errpaths/test_errpaths_state.aln"
@@ -920,6 +920,7 @@
       "tests/touch/allocfail/no_asan.als"
       "tests/touch/allocfail/test_allocfail.aln"
       "tests/touch/c11/touch_vnode_helper.aln"
+      "tests/touch/c11/touch_anim_ffi.aln"
       "tests/touch/c11/touch_ios_ffi.aln"
       "tests/touch/c11/test_alienpic_ios_host.aln"
       "tests/touch/c11/test_ambp_stream_c.aln"
@@ -1184,7 +1185,7 @@
 ;; which sees the first byte past the exact-size buffers that the tests pass. Returns the number of failures.
 (def- errpaths-run ((dir str) (clang str) (name str) (file (list str))) -> i64 (!io !exec !fs-ro)
   (let* ((label (cat "Touch core error paths " name)) (obj (cat dir "/errpaths_" name ".o"))
-         (srcs (append (list obj "tests/touch/touch_test_abi.c" "ext/touch/core/am_anim.c" (anim-leaf-obj dir))
+         (srcs (append (list obj "tests/touch/touch_test_abi.c" (anim-obj dir))
                        (core-link dir)))
          (built (run (cat label " Alien .o compile")
                   (append (list "build/alien" "--target" (dbm-host-alien-target) "--lib-dir" "lib"
@@ -1215,7 +1216,7 @@
       (let* ((_ (sh/mkdir-p d)) (tgt (dbm-host-alien-target)) (obj (cat d "/test.o")) (stub (cat d "/no_asan.o"))
              (bin (cat d "/ubsan"))
              (srcs (append (list "-DAM_TEST_WITH_ANIM" "-DAM_TEST_VTABLES=V(app)" obj (cat d "/app.c")
-                                 "tests/touch/touch_test_abi.c" "ext/touch/core/am_anim.c" (anim-leaf-obj dir))
+                                 "tests/touch/touch_test_abi.c" (anim-obj dir))
                            (append (core-link dir) (list "-lm" "-pthread"))))
              (f1 (run (cat label " app and reload targets")
                    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/allocfail/emit.aln" d)))
@@ -1781,17 +1782,6 @@
                  (os-ok (aot-only-os-gate dir cc core-ios)))
             (+ c-ok (+ a-ok (+ par (+ san os-ok))))))))))
 
-;; Run the animation suite from a GCC -Os build. GCC compares floats with instructions that raise FE_INVALID on
-;; NaN where Clang picks quiet ones, so only this build catches a finiteness check that compares.
-(def- anim-gcc-suite ((dir str) (srcs (list str))) -> i64 (!io !exec !fs-ro)
-  (if (null (sh/sys-which "gcc"))
-    (progn (print "[SKIP] Touch am_anim GCC -Os: gcc not found") 0)
-    (let* ((bin (cat dir "/anim-gcc"))
-           (f (run "Touch am_anim GCC -Os compile"
-                (append (list "gcc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-Os" "-DAM_TEST_ONLY_ANIM"
-                              "-DAM_TEST_WITH_ANIM" "-Iext/touch/core" "-o" bin) srcs))))
-      (if (= f 0) (run "Touch am_anim GCC -Os run" (list bin)) f))))
-
 ;; Run Wave 14C checked VarList + Primitives host E2E (including UBSan/Valgrind/ASan) and CLI a11y-lint.
 (def- varlist-prim-e2e-suite ((dir str)) -> i64 (!io !exec !fs-ro)
   (let ((cc (or (find-clang) (sh/sys-which "cc"))))
@@ -2058,8 +2048,6 @@
                              "--lib-dir" "tests/tooling" "tests/touch/leaf_s/test_runtime_leaf_s.aln")))
          (fcodec (run "Codec leaf parity and exact-exit mutants"
                    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_codec_leaf_s.aln")))
-         (f7d (run "am_anim slot-pool Typed Alien-S leaf 8-target/ABI/sanitizer/qemu/Wasm32 suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_anim_leaf_s.aln")))
          (f9 (hygiene pure))
          (f10 (c11-warning-gate r15))
          (f11 (r15-sanitizer-suite r15 assets))
@@ -2070,7 +2058,7 @@
          (f26 (diff-reload-suite r15))
          (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
                 (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
-    (+ f4 f5 f7c fruntime fcodec f7d f9 f10 f11 f14 f24 f26 f28)))
+    (+ f4 f5 f7c fruntime fcodec f9 f10 f11 f14 f24 f26 f28)))
 
 ;; Shard 8 (private scratch): Wasm bridge, layout, reload, reconcile and VM leaves with their mutants.
 (def- run-shard-8 () -> i64 (!io !exec)
@@ -2128,13 +2116,11 @@
          (f30 (run "Mobile pillar bridge contracts (touch.bridges)"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_touch_bridges.aln")))
          (anim-o (cat s4 "/test_anim_engine.o"))
-         (f31 (+ (run "120 Hz interruptible physics & hero animation engine (touch.anim + am_anim)"
-                   (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_touch_anim.aln"))
-                 (if (= (build-aln-obj "Touch am_anim Pure-Alien" "tests/touch/c11/test_anim_engine.aln" "ffi,io" anim-o) 0)
-                   (let ((srcs (list "ext/touch/core/am_anim.c" (anim-leaf-obj s4) "tests/touch/touch_test_abi.c"
-                                     anim-o "-lm")))
-                     (+ (c11-sanitize s4 "Touch am_anim C11" "anim" (list "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM") srcs)
-                        (anim-gcc-suite s4 srcs)))
+         (f31 (+ (run "120 Hz interruptible physics & hero animation engine (touch.anim + am_anim_abi.als)"
+                   (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/leaf_s" "tests/touch/unit/test_touch_anim.aln"))
+                 (if (= (build-aln-obj "Touch animation engine test" "tests/touch/c11/test_anim_engine.aln" "ffi,io" anim-o) 0)
+                   (let ((srcs (list (anim-obj s4) "tests/touch/touch_test_abi.c" anim-o "-lm")))
+                     (c11-sanitize s4 "Touch animation engine" "anim" (list "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM") srcs))
                    1)))
          (f32 (primitives-suite s4))
          (f33 (layout-v2-suite s4))

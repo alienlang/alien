@@ -66,8 +66,7 @@
                     "void bench_abi_mock_ops(AMUIKitOps *out) { *out = am_mock_uikit_ops(); }"
                     "int64_t bench_abi_mock_ops_bytes(void) { return (int64_t)sizeof(AMUIKitOps); }")))))))
 
-  ;; Boundary of anim_bench.aln: the spring, decay and hero starts take their configs by value, and the presets return
-  ;; them by value.
+  ;; Boundary of anim_bench.aln, which calls am_anim_abi.als directly: only layouts, constants and the clock.
   (def anim-abi-c () -> str
     (c-lines
       (append (list "#define _POSIX_C_SOURCE 200809L" "#include \"am_anim.h\"")
@@ -79,32 +78,12 @@
                   "AT(AmHeroRect, x, 0, 4); AT(AmHeroRect, y, 4, 4); AT(AmHeroRect, w, 8, 4); AT(AmHeroRect, h, 12, 4);"
                   "AT(AmHeroRect, radius, 16, 4); AT(AmHeroRect, opacity, 20, 4); AT(AmAnimOut, value, 8, 4);"
                   "_Static_assert(sizeof(AmAnimEngine) == 7192 && sizeof(AmAnimOut) == 12 && AM_ANIM_MAX_SLOTS == 64 &&"
-                  "               sizeof(AmSpringConfig) == 40 && sizeof(AmDecayConfig) == 56 && sizeof(AmHeroRect) == 24,"
-                  "               \"anim_bench.aln workspace slots\");"
+                  "               sizeof(AmSpringConfig) == 40 && sizeof(AmDecayConfig) == 56 && sizeof(AmHeroRect) == 24 &&"
+                  "               sizeof(AmAnimHandle) == 4, \"anim_bench.aln record sizes\");"
                   "_Static_assert(AM_SPRING_SNAPPY == 0 && AM_ANIM_FMT_Q4 == 0 && AM_ANIM_PROP_TRANSLATE_Y_Q4 == 25 &&"
                   "               AM_ANIM_PROP_SCROLL_Y_Q4 == 31, \"anim_bench.aln constants\");"
                   "_Static_assert(AM_ANIM_DECEL_FAST == 0.990 && AM_ANIM_DECEL_NORMAL == 0.998 &&"
-                  "               AM_ANIM_HERO_POS_EPS == 0.001 && AM_ANIM_HERO_VEL_EPS == 0.001, \"anim_bench.aln config values\");"
-                  "void anim_abi_preset(int32_t preset, AmSpringConfig *out) {"
-                  "    *out = am_anim_spring_preset((AmSpringPreset)preset);"
-                  "}"
-                  "void anim_abi_decay_default(double decel, AmDecayConfig *out) { *out = am_anim_decay_default(decel); }"
-                  "void anim_abi_spring(AmAnimEngine *e, uint32_t id, uint8_t prop, uint8_t fmt, double pos, double vel,"
-                  "                     double target, const AmSpringConfig *c) {"
-                  "    am_anim_spring_start(e, id, prop, fmt, pos, vel, target, *c);"
-                  "}"
-                  "void anim_abi_decay(AmAnimEngine *e, uint32_t id, uint8_t prop, uint8_t fmt, double pos, double vel,"
-                  "                    const AmDecayConfig *c) {"
-                  "    am_anim_decay_start(e, id, prop, fmt, pos, vel, *c);"
-                  "}"
-                  "void anim_abi_snap(AmAnimEngine *e, uint32_t id, uint8_t prop, uint8_t fmt, double pos, double vel,"
-                  "                   double decel, const double *detents, uint32_t count, const AmSpringConfig *c) {"
-                  "    am_anim_snap_detent(e, id, prop, fmt, pos, vel, decel, detents, count, *c, NULL);"
-                  "}"
-                  "void anim_abi_hero(AmAnimEngine *e, uint32_t id, const AmHeroRect *from, const AmHeroRect *to,"
-                  "                   double pos, double vel, double target, const AmSpringConfig *c) {"
-                  "    am_anim_hero_start(e, id, *from, *to, pos, vel, target, *c);"
-                  "}"))))))
+                  "               AM_ANIM_HERO_POS_EPS == 0.001 && AM_ANIM_HERO_VEL_EPS == 0.001, \"anim_bench.aln config values\");"))))))
 
   ;; Boundary of app_host.aln: the address of the slab preset, and a weak getter for the links that carry no AOT module.
   (def app-abi-c () -> str

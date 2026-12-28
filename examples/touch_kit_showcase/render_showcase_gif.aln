@@ -81,7 +81,7 @@
 
 ;; Remaining C/H headers and companion files under ext/touch/core/ hashed into the freshness signature.
 (def- core-extra-files () -> (list str)
-  (list "am_ambp_stream.h" "am_anim.c" "am_anim.h" "am_aot_rt.h" "am_arena.h"
+  (list "am_ambp_stream.h" "am_anim_abi.als" "am_anim.h" "am_aot_rt.h" "am_arena.h"
         "am_bc_spec.h" "am_layout_leaf_s.aln" "am_reconcile_leaf_s.aln"
         "am_layout_v2.h" "am_mem.h"
         "am_primitives.h" "am_protocol.h" "am_rt_gc.h" "am_rt_slab.h"

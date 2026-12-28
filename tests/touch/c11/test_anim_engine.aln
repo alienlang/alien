@@ -1,7 +1,13 @@
 ;;; tests/touch/c11/test_anim_engine.aln -- Pure-Alien + UBSan/ASan/Valgrind verification
-;;; suite for ext/touch/core/am_anim.{h,c} (retires tests/touch/test_anim_engine.c).
+;;; suite for ext/touch/core/am_anim_abi.als. With --trace it prints the run that test_touch_anim.aln compares with
+;;; the exports of the browser engine.
 
-(import touch_abi :only (abi-size extern-abi))
+(import touch_anim_ffi :only (c-anim-sizeof c-anim-init c-anim-active-cnt c-anim-is-active c-anim-cancel c-anim-get-state
+                              c-anim-sp-preset c-anim-dc-def c-anim-rubber c-anim-proj c-anim-pick-det c-anim-to-fixed
+                              c-anim-hero-eval c-anim-sp-start c-anim-retarget c-anim-dc-start c-anim-snap-det
+                              c-anim-hero-start c-anim-hero-rect c-anim-tick c-anim-tick-spring c-anim-init-sized c-anim-sp-start-sized
+                              c-anim-cnt-sized c-anim-is-active-sized c-anim-cancel-sized c-anim-tick-sized
+                              c-anim-hero-eval-sized c-anim-sp-preset-sized c-anim-dc-def-sized c-anim-hero-rect-sized))
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -10,38 +16,8 @@
 (extern-c c-pow "pow" ((x f64) (y f64)) -> f64)
 (extern-c c-fe-clear "feclearexcept" ((mask i32)) -> i32)
 (extern-c c-fe-test "fetestexcept" ((mask i32)) -> i32)
-(extern-c c-anim-init "am_anim_init" ((e c-ptr)) -> void)
-(extern-c c-anim-active-cnt "am_anim_active_count" ((e c-ptr)) -> u32)
-(extern-c c-anim-tick "am_anim_tick" ((e c-ptr) (dt u32) (out c-ptr) (cap u32)) -> u32)
-(extern-c c-anim-rubber "am_anim_rubber_band" ((off f64) (dim f64) (coeff f64)) -> f64)
-(extern-c c-anim-proj "am_anim_project_resting" ((pos f64) (vel f64) (dec f64)) -> f64)
-(extern-c c-anim-pick-det "am_anim_pick_detent" ((pos f64) (vel f64) (dec f64) (ds c-ptr) (cnt u32)) -> u32)
-(extern-c c-anim-to-fixed "am_anim_to_fixed" ((v f64) (fmt u32)) -> i32)
-(extern-c c-anim-sp-preset "am_t_anim_spring_preset" ((pr i32) (out c-ptr)) -> void)
-(extern-c c-anim-dc-def "am_t_anim_decay_default" ((d f64) (out c-ptr)) -> void)
-(extern-c c-anim-hero-eval "am_t_anim_hero_eval" ((a c-ptr) (b c-ptr) (p f64) (out c-ptr)) -> void)
-(extern-c c-anim-sp-start "am_t_anim_spring_start"
-  ((e c-ptr) (nid u32) (pk u32) (fmt u32) (pos f64) (vel f64) (tgt f64) (cfg c-ptr)) -> u32)
-(extern-c c-anim-dc-start "am_t_anim_decay_start"
-  ((e c-ptr) (nid u32) (pk u32) (fmt u32) (pos f64) (vel f64) (cfg c-ptr)) -> u32)
-(extern-c c-anim-snap-det "am_t_anim_snap_detent"
-  ((e c-ptr) (nid u32) (pk u32) (fmt u32) (pos f64) (vel f64) (dec f64) (ds c-ptr) (dc u32) (cfg c-ptr) (oidx c-ptr)) -> u32)
-(extern-c c-anim-hero-start "am_t_anim_hero_start"
-  ((e c-ptr) (nid u32) (fr c-ptr) (to c-ptr) (ip f64) (iv f64) (tp f64) (cfg c-ptr)) -> u32)
-(extern-abi r-anim-is-active "am_anim_is_active")
-(extern-abi r-anim-cancel "am_anim_cancel")
-(extern-abi r-anim-retarget "am_anim_spring_retarget")
-(extern-abi r-anim-get-state "am_anim_get_state")
-(extern-abi r-anim-hero-rect "am_anim_hero_get_rect")
-
-;; Size of an AmAnimEngine, and the calls that answer yes (1) or no (0) for a handle.
-(def- c-anim-sizeof () -> i64 (abi-size "AmAnimEngine"))
-(def- c-anim-is-active ((e int) (h i64)) -> i64 !ffi (if (r-anim-is-active e h) 1 0))
-(def- c-anim-cancel ((e int) (h i64)) -> i64 !ffi (if (r-anim-cancel e h) 1 0))
-(def- c-anim-retarget ((e int) (h i64) (tgt f64)) -> i64 !ffi (if (r-anim-retarget e h tgt) 1 0))
-(def- c-anim-get-state ((e int) (h i64) (p int) (v int)) -> i64 !ffi (if (r-anim-get-state e h p v) 1 0))
-(def- c-anim-hero-rect ((e int) (h i64) (r int)) -> i64 !ffi (if (r-anim-hero-rect e h r) 1 0))
-
+(extern-c c-fe-overflow "am_t_anim_fe_overflow" () -> i32)
+(extern-c c-overflow-probe "am_t_anim_overflow_probe" ((v f64)) -> f64)
 ;; Helpers for packed AmAnimHandle ((gen << 16) | slot), failure counter in fp, and float checks.
 (def- h-slot ((h i64)) -> i64 (fxand h 65535))
 (def- h-gen ((h i64)) -> i64 (fxand (fxshr h 16) 65535))
@@ -279,6 +255,7 @@
       (check! fp (and (fx= (c-anim-is-active eng hcl) 0) (fx= (ffi-read-i32 out 8) 8000) (fx= (ffi-read-u8 out 6) 1)) "hard clamp"))
     ;; Detents
     (ffi-write-f64 det 0 100.0) (ffi-write-f64 det 8 420.0) (ffi-write-f64 det 16 780.0)
+    (check! fp (fx= (c-anim-pick-det 260.0 0.0 0.998 det 3) 0) "tie rejects last-detent-wins")
     (c-anim-sp-preset 0 sc) (ffi-write-i32 idxp 0 99)
     (let ((d0 (c-anim-snap-det eng 200 25 0 420.0 -1200.0 0.998 det 3 sc idxp)))
       (c-anim-get-state eng d0 pv (ffi-ptr-add pv 8))
@@ -353,6 +330,26 @@
     (let ((h (c-anim-sp-start eng i 23 1 1.0 0.0 2.0 cfg)))
       (check! fp (and (h-valid? h) (not (fx= (c-anim-cancel eng h) 0))) "churn")
       (churn-500-loop fp eng cfg (fx+ i 1)))))
+
+;; Start and cancel in slot 0 i times. Returns how many handles had generation 1, or -1 for one without a generation.
+(def- wrap-loop ((eng int) (cfg int) (i i64) (wraps i64)) -> i64 !ffi
+  (if (fx= i 0) wraps
+    (let ((h (c-anim-sp-start eng 1 24 0 0.0 0.0 1.0 cfg)))
+      (c-anim-cancel eng h)
+      (if (h-valid? h) (wrap-loop eng cfg (fx- i 1) (if (fx= (h-gen h) 1) (fx+ wraps 1) wraps)) -1))))
+
+;; Generations wrap past 0, which no handle has, and a record that is too short is refused before any write.
+(def- test-wrap-and-sizes ((fp int)) -> i64 (!io !ffi)
+  (let* ((n (c-anim-sizeof)) (eng (c-calloc 1 n)) (cfg (c-calloc 1 40)))
+    (check! fp (and (fx= (c-anim-init-sized eng (fx- n 1)) -1) (fx= (ffi-read-u32 eng 16) 0)
+                    (fx= (c-anim-init-sized 0 n) -1) (fx= (c-anim-init eng) 0) (fx= (ffi-read-u32 eng 16) 1)) "init size")
+    (c-anim-sp-preset 0 cfg)
+    ;; Claiming and freeing each advance the generation, so 65,535 pairs give each of the 65,535 values once.
+    (check! fp (fx= (wrap-loop eng cfg 65535 0) 1) "generation wrap")
+    (check! fp (and (fx= (c-anim-sp-start-sized eng (fx- n 1) cfg 40) 65535)
+                    (fx= (c-anim-sp-start-sized eng n cfg 39) 65535) (fx= (c-anim-active-cnt eng) 0)) "start sizes")
+    (c-free cfg) (c-free eng)
+    0))
 
 ;; Test 3: 64-slot saturation, generation ABA churn, NaN/Inf/saturation hardening, dt=0/MAX.
 (def- test-64-slots-and-hardening ((fp int)) -> i64 (!io !ffi)
@@ -502,15 +499,347 @@
     (c-free pv) (c-free o) (c-free dc) (c-free sc) (c-free eng)
     0))
 
-;; CLI entrypoint.
-(def main () -> i64 (!io !ffi)
+;; True when bytes i up to n at p are all v.
+(def- filled? ((p int) (i i64) (n i64) (v i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u8 p i) v) (filled? p (fx+ i 1) n v))))
+
+;; Sizes that are too short, by a byte or by a sign, stop every call before it reads or writes. The buffers are exact, so
+;; Valgrind and ASan see an access past them.
+(def- test-short-records ((fp int)) -> i64 (!io !ffi)
+  (let* ((n (c-anim-sizeof)) (eng (c-calloc 1 n)) (cfg (c-calloc 1 40)) (out (c-calloc 1 23)) (short (c-calloc 1 23))
+         (rect (c-calloc 1 24)) (o (c-calloc 1 24)))
+    (c-anim-init eng) (c-anim-sp-preset 0 cfg)
+    (let ((h (c-anim-sp-start eng 1 24 0 5.0 0.0 5.0 cfg)))
+      (check! fp (and (fx= (c-anim-cnt-sized eng (fx- n 1)) 0) (fx= (c-anim-cnt-sized eng -1) 0)
+                      (fx= (c-anim-is-active-sized eng (fx- n 1) h) 0) (fx= (c-anim-cancel-sized eng (fx- n 1) h) 0)
+                      (fx= (c-anim-tick-sized eng (fx- n 1) 8333 out 12) 0) (fx= (c-anim-is-active 0 h) 0)
+                      (fx= (c-anim-cancel 0 h) 0) (fx= (c-anim-get-state 0 h 0 0) 0) (fx= (c-anim-retarget 0 h 1.0) 0)
+                      (fx= (c-anim-is-active eng h) 1)) "a short or missing engine")
+      (check! fp (and (fx= (c-anim-tick-sized eng n 8333 out 11) 0) (fx= (ffi-read-u8 out 6) 0)
+                      (fx= (c-anim-is-active eng h) 1) (fx= (c-anim-tick-sized eng n 8333 out 23) 1)
+                      (fx= (ffi-read-u8 out 6) 1) (fx= (c-anim-active-cnt eng) 0)) "room for less than a record"))
+    ;; The count stays at 0 if it was wrong, instead of wrapping. A free slot has kind 0, at byte 30 of the slot.
+    (let ((h (c-anim-sp-start eng 1 24 0 5.0 0.0 5.0 cfg)) (kind (ffi-read-u8 eng 54)))
+      (ffi-write-i32 eng 20 0)
+      (check! fp (and (fx= (c-anim-cancel eng h) 1) (fx= (c-anim-active-cnt eng) 0) (fx= kind 1) (fx= (ffi-read-u8 eng 54) 0)) "count at 0"))
+    (ffi-memset eng 165 n)
+    (check! fp (and (fx= (c-anim-init eng) 0) (fx= (ffi-read-u32 eng 16) 1) (filled? eng 0 16 0) (filled? eng 20 n 0)) "init clears it all")
+    (wr-hero! rect 1.0 2.0 3.0 4.0 5.0 1.0)
+    (check! fp (and (fx= (c-anim-hero-eval-sized short 0 rect 24 0.5 o 24) 0) (fx= (c-anim-hero-eval-sized short 4 rect 24 0.5 o 24) 0)
+                    (fx= (c-anim-hero-eval-sized short 23 rect 24 0.5 o 24) 0) (fx= (c-anim-hero-eval-sized short -1 rect 24 0.5 o 24) 0)
+                    (fx= (c-anim-hero-eval-sized rect 24 short 23 0.5 o 24) 0) (f64= (ffi-read-f32 o 20) 0.0)
+                    (fx= (c-anim-hero-eval-sized rect 24 rect 24 0.5 o 24) 1) (f64= (ffi-read-f32 o 20) 1.0)) "short rects")
+    (check! fp (and (fx= (c-anim-hero-eval 0 rect 0.5 o) 0) (filled? o 0 24 0)) "NULL from with nominal length")
+    (ffi-memset o 165 24)
+    (check! fp (and (fx= (c-anim-hero-eval rect 0 0.5 o) 0) (filled? o 0 24 0)) "NULL to with nominal length")
+    (c-free o) (c-free rect) (c-free short) (c-free out) (c-free cfg) (c-free eng)
+    0))
+
+;; Compare the bits of all six fields, including signed zero.
+(def- same-rect-at? ((a int) (b int) (off i64)) -> bool !ffi
+  (or (fx= off 24) (and (fx= (ffi-read-u32 a off) (ffi-read-u32 b off)) (same-rect-at? a b (fx+ off 4)))))
+(def- same-rect? ((a int) (b int)) -> bool !ffi (same-rect-at? a b 0))
+
+;; Invalid output slices return without touching a sentinel; successful rect writers allow overlapping storage.
+(def- test-output-views ((fp int)) -> i64 (!io !ffi)
+  (let ((e (c-calloc 1 (c-anim-sizeof))) (o (c-calloc 1 56)) (a (c-calloc 1 24)) (b (c-calloc 1 24))
+        (ref (c-calloc 1 24)) (cfg (c-calloc 1 40)))
+    (ffi-memset o 165 56)
+    (check! fp (and (fx= (c-anim-sp-preset-sized 0 0 40) -1) (fx= (c-anim-sp-preset-sized 0 o 39) -1)
+                    (fx= (c-anim-sp-preset-sized 0 o -1) -1) (filled? o 0 56 165)) "spring output: NULL/short/negative")
+    (check! fp (and (fx= (c-anim-dc-def-sized 0.998 0 56) -1) (fx= (c-anim-dc-def-sized 0.998 o 49) -1)
+                    (fx= (c-anim-dc-def-sized 0.998 o 50) -1) (fx= (c-anim-dc-def-sized 0.998 o 55) -1)
+                    (fx= (c-anim-dc-def-sized 0.998 o -1) -1) (filled? o 0 56 165)) "decay output: NULL/short/negative")
+    (wr-hero! a 2.0 4.0 6.0 8.0 10.0 0.25) (wr-hero! b 4.0 8.0 12.0 16.0 20.0 0.75)
+    (wr-hero! ref 3.0 6.0 9.0 12.0 15.0 0.5)
+    (check! fp (and (fx= (c-anim-hero-eval a b 0.5 0) 0) (fx= (c-anim-hero-eval-sized a 24 b 24 0.5 o 23) 0)
+                    (fx= (c-anim-hero-eval-sized a 24 b 24 0.5 o -1) 0) (filled? o 0 56 165)) "hero eval: NULL/short/negative")
+    (check! fp (and (fx= (c-anim-hero-eval a b 0.5 a) 1) (same-rect? a ref)) "hero eval: out == from")
+    (wr-hero! a 2.0 4.0 6.0 8.0 10.0 0.25)
+    (check! fp (and (fx= (c-anim-hero-eval a b 0.5 b) 1) (same-rect? b ref)) "hero eval: out == to")
+    (wr-hero! b 4.0 8.0 12.0 16.0 20.0 0.75)
+    (ffi-memcpy o a 24)
+    (let ((shifted (ffi-ptr-add o 4)))
+      (check! fp (and (fx= (c-anim-hero-eval o b 0.5 shifted) 1) (same-rect? shifted ref)) "hero eval: partial overlap"))
+    (ffi-memset o 165 56)
+    (c-anim-init e) (c-anim-sp-preset 0 cfg)
+    (let ((h (c-anim-hero-start e 1 a b 0.5 0.0 1.0 cfg)) (alias (ffi-ptr-add e 64)))
+      (check! fp (and (h-valid? h) (fx= (c-anim-hero-rect e h 0) 0) (fx= (c-anim-hero-rect-sized e h o 23) 0)
+                      (fx= (c-anim-hero-rect-sized e h o -1) 0) (filled? o 0 56 165)) "hero get: NULL/short/negative")
+      (check! fp (and (fx= (c-anim-hero-rect e h alias) 1) (same-rect? alias ref)) "hero get: out aliases engine rect"))
+    (c-free cfg) (c-free ref) (c-free b) (c-free a) (c-free o) (c-free e)
+    0))
+
+;; Reject signaling NaNs without FE_INVALID and do no projection for a detent view with no full element.
+(def- test-projection-fenv ((fp int)) -> i64 (!io !ffi)
+  (let ((e (c-calloc 1 (c-anim-sizeof))) (cfg (c-calloc 1 56)) (ds (c-calloc 3 8)) (huge 1.7976931348623157e308)
+        (overflow (c-fe-overflow)))
+    (c-anim-init e)
+    (ffi-write-i32 ds 0 1) (ffi-write-i32 ds 4 2146435072)
+    (ffi-write-f64 ds 8 -4.0) (ffi-write-f64 ds 16 4.0)
+    (let ((snan (ffi-read-f64 ds 0)))
+      (c-fe-clear 1)
+      (check! fp (and (fx= (c-anim-dc-def snan cfg) 0) (f64= (ffi-read-f64 cfg 0) 0.998) (fx= (c-fe-test 1) 0))
+              "decay default sNaN: no invalid exception")
+      (ffi-memcpy cfg ds 8)
+      (check! fp (and (not (h-valid? (c-anim-dc-start e 1 31 0 0.0 1.0 cfg))) (fx= (c-fe-test 1) 0))
+              "decay start sNaN: no invalid exception")
+      (check! fp (and (f64= (c-anim-proj 7.0 1.0 snan) 7.0) (fx= (c-fe-test 1) 0)) "projection sNaN: no invalid exception"))
+    (check! fp (and (fx= (c-anim-pick-det 0.0 0.0 0.998 ds 3) 1) (fx= (c-fe-test 1) 0))
+            "skip sNaN before detent math and prefer first finite tie")
+    (c-fe-clear overflow)
+    (check! fp (and (fx= (c-anim-pick-det huge huge 0.99999 ds 0) 0) (fx= (c-anim-pick-det huge huge 0.99999 0 3) 0)
+                    (fx= (c-fe-test overflow) 0)) "empty detents do not project")
+    (c-free ds) (c-free cfg) (c-free e)
+    0))
+
+;; Put the f32 `bits` into each of the six fields of a rect in turn. A hero must start from and to it only if `ok`.
+(def- rect-field-loop ((fp int) (eng int) (cfg int) (bad int) (good int) (o int) (bits i64) (ok i64) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 6) 0
+    (progn
+      (wr-hero! bad 1.0 2.0 3.0 4.0 5.0 1.0)
+      (ffi-write-i32 bad (fx* i 4) bits)
+      (let ((h1 (c-anim-hero-start eng 1 bad good 0.0 0.0 1.0 cfg)) (h2 (c-anim-hero-start eng 1 good bad 0.0 0.0 1.0 cfg)))
+        (check! fp (and (fx= (if (h-valid? h1) 1 0) ok) (fx= (if (h-valid? h2) 1 0) ok)
+                        (fx= (c-anim-hero-eval bad good 0.5 o) ok) (fx= (c-anim-hero-eval good bad 0.5 o) ok))
+                (cat "rect field " (str i) " with bits " (str bits)))
+        (c-anim-cancel eng h1) (c-anim-cancel eng h2))
+      (rect-field-loop fp eng cfg bad good o bits ok (fx+ i 1)))))
+
+;; A tick without room for a record converts nothing, so it raises no overflow, and keeps the animation at rest until
+;; there is room. Check the flag when the host sets it; Valgrind can produce infinity without setting FE_OVERFLOW.
+(def- test-rects-and-late-record ((fp int)) -> i64 (!io !ffi)
+  (let* ((eng (c-calloc 1 (c-anim-sizeof))) (cfg (c-calloc 1 40)) (bad (c-calloc 1 24)) (good (c-calloc 1 24)) (o (c-calloc 1 24)))
+    (c-anim-init eng) (c-anim-sp-preset 0 cfg) (wr-hero! good 1.0 2.0 3.0 4.0 5.0 1.0)
+    (rect-field-loop fp eng cfg bad good o 2143289344 0 0)
+    (rect-field-loop fp eng cfg bad good o 2139095040 0 0)
+    (rect-field-loop fp eng cfg bad good o -8388608 0 0)
+    (rect-field-loop fp eng cfg bad good o 2139095039 1 0)
+    (let* ((max-f64 1.7976931348623157e308) (overflow (c-fe-overflow))
+           (h (c-anim-sp-start eng 1 0 1 max-f64 0.0 max-f64 cfg))
+           (_ (c-fe-clear overflow)) (_ (c-overflow-probe max-f64)) (sets-overflow (c-fe-test overflow)))
+      (c-fe-clear overflow)
+      (check! fp (and (fx= (c-anim-tick eng 8333 o 0) 0) (fx= (c-fe-test overflow) 0) (fx= (c-anim-is-active eng h) 1)) "no room, no overflow")
+      (let* ((n (c-anim-tick eng 8333 o 1)) (ov1 (c-fe-test overflow)))
+        (check! fp (and (fx= n 1) (or (fx= sets-overflow 0) (not (fx= ov1 0))) (fx= (ffi-read-i32 o 8) 2147483520)
+                        (fx= (ffi-read-u8 o 6) 1) (fx= (c-anim-active-cnt eng) 0)) "late record emits and signals overflow if supported")))
+    (c-free o) (c-free good) (c-free bad) (c-free cfg) (c-free eng)
+    0))
+
+;; A fling whose next position overflows stops where it was, and one with hard bounds needs no rubber band.
+(def- test-fling-edges ((fp int)) -> i64 (!io !ffi)
+  (let* ((eng (c-calloc 1 (c-anim-sizeof))) (dc (c-calloc 1 56)) (o (c-calloc 1 12)))
+    (c-anim-init eng) (c-anim-dc-def 0.9999 dc)
+    (c-anim-dc-start eng 1 31 0 100.0 1.5e308 dc)
+    (check! fp (and (fx= (c-anim-tick eng 60000000 o 1) 1) (fx= (ffi-read-i32 o 8) 1600) (fx= (ffi-read-u8 o 6) 1)) "an overflowing fling")
+    (ffi-write-u8 dc 48 1) (ffi-write-u8 dc 49 0) (ffi-write-f64 dc 24 200.0) (ffi-write-f64 dc 32 0.0)
+    (check! fp (h-valid? (c-anim-dc-start eng 1 31 0 100.0 50.0 dc)) "hard bounds without a rubber band")
+    (c-free o) (c-free dc) (c-free eng)
+    0))
+
+;; True when bytes i up to n are the same at a and b.
+(def- same-bytes? ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u8 a i) (ffi-read-u8 b i)) (same-bytes? a b (fx+ i 1) n))))
+
+;; Start springs i to 63 in both formats, with a speed limit apart from the position limit.
+(def- fill-64-springs ((fp int) (eng int) (sc int) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 64) 0
+    (progn
+      (c-anim-sp-preset (fxand i 3) sc) (ffi-write-f64 sc 32 0.5)
+      (check! fp (h-valid? (c-anim-sp-start eng i 25 (fxand (fxshr i 2) 1) 0.0 (f64 (fx* i 15)) (f64 (fx+ 100 i)) sc)) "spring tick: start")
+      (fill-64-springs fp eng sc (fx+ i 1)))))
+
+;; Tick f to 299 of two engines with the same springs, one by each entry. Ticks have room for every record, for three or
+;; for none, or no output at all. Results, records and engines must match in every byte.
+(def- spring-tick-loop ((fp int) (e1 int) (e2 int) (o1 int) (o2 int) (f i64)) -> i64 (!io !ffi)
+  (if (or (fx= f 300) (fx> (ffi-read-i32 fp 0) 0)) 0
+    (let* ((m (fxand f 7)) (cap (cond ((fx= m 1) 3) ((fx= m 2) 0) (t 64))) (null (fx= m 3)))
+      (ffi-memset o1 165 768) (ffi-memset o2 165 768)
+      (let ((n1 (c-anim-tick e1 8333 (if null 0 o1) cap)) (n2 (c-anim-tick-spring e2 8333 (if null 0 o2) cap)))
+        (check! fp (and (fx= n1 n2) (same-bytes? o1 o2 0 768) (same-bytes? e1 e2 0 (c-anim-sizeof))) "spring tick: same as the full tick"))
+      (spring-tick-loop fp e1 e2 o1 o2 (fx+ f 1)))))
+
+;; The spring-only tick does what the full one does to springs, and frees a fling and a hero without a record.
+(def- test-spring-tick ((fp int)) -> i64 (!io !ffi)
+  (let* ((n (c-anim-sizeof)) (e1 (c-calloc 1 n)) (e2 (c-calloc 1 n)) (o1 (c-calloc 64 12)) (o2 (c-calloc 64 12))
+         (sc (c-calloc 1 40)) (dc (c-calloc 1 56)) (rect (c-calloc 1 24)))
+    (c-anim-init e1) (c-anim-init e2)
+    (fill-64-springs fp e1 sc 0) (fill-64-springs fp e2 sc 0)
+    (spring-tick-loop fp e1 e2 o1 o2 0)
+    (check! fp (and (fx= (c-anim-active-cnt e2) 0) (fx= (c-anim-tick-spring e2 8333 o2 64) 0)
+                    (fx= (c-anim-tick-spring 0 8333 o2 64) 0)) "spring tick: all at rest, or no engine")
+    (c-anim-dc-def 0.998 dc) (c-anim-sp-preset 0 sc) (wr-hero! rect 1.0 2.0 3.0 4.0 5.0 1.0)
+    (let ((fling (c-anim-dc-start e2 1 31 0 0.0 100.0 dc)) (hero (c-anim-hero-start e2 2 rect rect 0.0 0.0 1.0 sc))
+          (spring (c-anim-sp-start e2 3 24 0 5.0 0.0 5.0 sc)))
+      (check! fp (and (h-valid? fling) (h-valid? hero) (fx= (c-anim-tick-spring e2 0 o2 64) 1) (fx= (ffi-read-u32 o2 0) 3)
+                      (fx= (c-anim-active-cnt e2) 0) (fx= (c-anim-is-active e2 fling) 0) (fx= (c-anim-is-active e2 hero) 0)
+                      (fx= (c-anim-is-active e2 spring) 0)) "spring tick: other kinds"))
+    (c-free rect) (c-free dc) (c-free sc) (c-free o2) (c-free o1) (c-free e2) (c-free e1)
+    0))
+
+;; ---- Slots against a model ----
+
+;; The model keeps 7 i32 cells for each of the 64 slots: generation, kind (0 when free), node, property, format, the
+;; fixed-point value, and 1 for an animation at rest. Ticks take no time here, so nothing else moves.
+(def- cell ((m int) (i i64) (k i64)) -> i64 !ffi (ffi-read-i32 m (fx+ (fx* i 28) (fx* k 4))))
+(def- cell! ((m int) (i i64) (k i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 m (fx+ (fx* i 28) (fx* k 4)) v) 0))
+(def- rnd ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+(def- next-gen ((g i64)) -> i64 (if (fx= g 65535) 1 (fx+ g 1)))
+
+;; First free slot of the model from i on, or 64.
+(def- model-free ((m int) (i i64)) -> i64 !ffi
+  (if (or (fx= i 64) (fx= (cell m i 1) 0)) i (model-free m (fx+ i 1))))
+
+;; Running slots of the model from i on.
+(def- model-count ((m int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i 64) n (model-count m (fx+ i 1) (if (fx= (cell m i 1) 0) n (fx+ n 1)))))
+
+;; Free slot i of the model.
+(def- model-release ((m int) (i i64)) -> i64 !ffi
+  (progn (cell! m i 1 0) (cell! m i 0 (next-gen (cell m i 0)))))
+
+;; Start a spring, fling or hero in both, at rest or moving. An undamped spring never comes to rest. fix holds that
+;; spring, then a fling and a rect.
+(def- model-start ((fp int) (eng int) (m int) (fix int) (a i64) (b i64)) -> i64 (!io !ffi)
+  (let* ((kind (fx+ 1 (mod (fxshr a 4) 3))) (rest (fxand (fxshr a 8) 1)) (hero (fx= kind 3))
+         (prop (if hero 32 (fxand (fxshr a 12) 255))) (fmt (if hero 1 (fxand (fxshr a 20) 1)))
+         (at (fx- (mod (fxshr b 6) 4001) 2000)) (pos (f64 at)) (node (fx+ (fx* b 2) (fxand a 1)))
+         (target (if (fx= rest 1) pos (f64+ pos 50.0))) (rect (ffi-ptr-add fix 96)) (i (model-free m 0))
+         (h (cond ((fx= kind 1) (c-anim-sp-start eng node prop fmt pos 0.0 target fix))
+                  ((fx= kind 2) (c-anim-dc-start eng node prop fmt pos (if (fx= rest 1) 0.0 100.0) (ffi-ptr-add fix 40)))
+                  (t (c-anim-hero-start eng node rect rect pos 0.0 target fix)))))
+    (if (fx= i 64)
+      (check! fp (fx= h 65535) "model: a full engine")
+      (progn
+        (cell! m i 0 (next-gen (cell m i 0))) (cell! m i 1 kind) (ffi-write-i32 m (fx+ (fx* i 28) 8) (int (fxand node 4294967295)))
+        (cell! m i 3 prop) (cell! m i 4 fmt) (cell! m i 5 (fx* at (if (fx= fmt 1) 256 16))) (cell! m i 6 rest)
+        (check! fp (fx= h (fx+ (fx* (cell m i 0) 65536) i)) "model: handle of the lowest free slot")))))
+
+;; Use a handle that may be stale in both: cancel it if `drop`, or ask about it. It may name no generation, the next one,
+;; one that differs by 256, slot 65535, or a slot past the last one with the generation of the slot that it wraps to.
+(def- model-use ((fp int) (eng int) (m int) (o int) (a i64) (drop bool)) -> i64 (!io !ffi)
+  (let* ((i (mod (fxshr a 4) 70)) (sel (fxand (fxshr a 12) 7)) (real (fx< i 64)) (g (cell m (fxand i 63) 0))
+         (used (cond ((fx= sel 0) 0) ((fx= sel 1) (next-gen g)) ((fx= sel 3) (if (fx< g 256) (fx+ g 256) (fx- g 256))) (t g)))
+         (h (fx+ (fx* used 65536) (if (fx= sel 2) 65535 i))) (kind (if real (cell m i 1) 0))
+         (live (if (and real (fx> sel 3) (not (fx= kind 0))) 1 0)))
+    (if drop
+      (progn
+        (check! fp (fx= (c-anim-cancel eng h) live) "model: cancel")
+        (if (fx= live 1) (model-release m i) 0))
+      (let ((pos (if real (f64/ (f64 (cell m i 5)) (if (fx= (cell m i 4) 1) 256.0 16.0)) 0.0)))
+        (check! fp (and (fx= (c-anim-is-active eng h) live) (fx= (c-anim-get-state eng h o 0) live)
+                        (or (fx= live 0) (f64= (ffi-read-f64 o 0) pos))
+                        (fx= (c-anim-hero-rect eng h o) (if (fx= kind 3) live 0))
+                        (fx= (c-anim-retarget eng h pos) (if (fx= kind 1) live 0))) "model: state")
+        ;; The new target is where the spring stands, and the spring has no speed.
+        (if (and (fx= live 1) (fx= kind 1)) (cell! m i 6 1) 0)))))
+
+;; True when the record at r is the one that slot i of the model gives.
+(def- model-record? ((m int) (i i64) (r int)) -> bool !ffi
+  (and (fx= (ffi-read-i32 r 0) (cell m i 2)) (fx= (ffi-read-u8 r 4) (cell m i 3)) (fx= (ffi-read-u8 r 5) (cell m i 4))
+       (fx= (ffi-read-u8 r 6) (cell m i 6)) (fx= (ffi-read-u8 r 7) i) (fx= (ffi-read-i32 r 8) (cell m i 5))))
+
+;; Compare the records of a tick with room for `cap` of them, from slot i and record n on, and free what came to rest.
+;; Returns their number, or -1 at a difference. Without `out` they are only counted.
+(def- model-records ((m int) (out int) (cap i64) (i i64) (n i64)) -> i64 !ffi
+  (cond
+    ((fx= i 64) n)
+    ((fx= (cell m i 1) 0) (model-records m out cap (fx+ i 1) n))
+    ((and (not (= out 0)) (fx>= n cap)) (model-records m out cap (fx+ i 1) n))
+    (t
+     (let ((same (or (= out 0) (model-record? m i (ffi-ptr-add out (fx* n 12))))))
+       (if (fx= (cell m i 6) 1) (model-release m i) 0)
+       (if same (model-records m out cap (fx+ i 1) (fx+ n 1)) -1)))))
+
+;; Tick both with room for 0 to 69 records or without `out`.
+(def- model-tick ((fp int) (eng int) (m int) (out int) (a i64)) -> i64 (!io !ffi)
+  (let* ((c (mod (fxshr a 4) 80)) (o (if (fx< c 70) out 0)))
+    (ffi-memset out 165 840)
+    (let ((n (c-anim-tick eng 0 o (if (fx< c 70) c 0))))
+      (check! fp (and (fx= (model-records m o c 0 0) n) (or (= o 0) (filled? out (fx* n 12) 840 165))) "model: records"))))
+
+(def- model-loop ((fp int) (eng int) (m int) (fix int) (out int) (s i64) (n i64)) -> i64 (!io !ffi)
+  (if (or (fx= n 0) (fx> (ffi-read-i32 fp 0) 0)) 0
+    (let* ((a (rnd s)) (b (rnd a)) (op (fxand (fxshr a 24) 7)))
+      (cond
+        ((fx< op 4) (model-start fp eng m fix (rnd b) b))
+        ((fx= op 4) (model-tick fp eng m out b))
+        (t (model-use fp eng m out b (fx= op 5))))
+      (check! fp (fx= (c-anim-active-cnt eng) (model-count m 0 0)) "model: count")
+      (model-loop fp eng m fix out b (fx- n 1)))))
+
+;; 30,000 random calls give the handles, answers and records of the model.
+(def- test-slot-model ((fp int)) -> i64 (!io !ffi)
+  (let ((eng (c-calloc 1 (c-anim-sizeof))) (m (c-calloc 64 28)) (fix (c-calloc 1 120)) (out (c-calloc 70 12)))
+    (c-anim-init eng)
+    (wr-spring! fix 100.0 0.0 1.0 0.01 0.01)
+    (c-anim-dc-def 0.998 (ffi-ptr-add fix 40))
+    (wr-hero! (ffi-ptr-add fix 96) 1.0 2.0 3.0 4.0 5.0 1.0)
+    (model-loop fp eng m fix out 2027 30000)
+    (c-free out) (c-free fix) (c-free m) (c-free eng)
+    0))
+
+;; ---- Trace ----
+
+;; Start a spring as am_wasm_anim_start_spring does: 0 instead of a handle that names nothing.
+(def- trace-start ((eng int) (cfg int) (node i64) (prop i64) (fmt i64) (pos f64) (vel f64) (target f64) (k f64) (c f64)) -> i64 !ffi
+  (progn
+    (wr-spring! cfg k c 1.0 0.01 0.01)
+    (let ((h (c-anim-sp-start eng node prop fmt pos vel target cfg))) (if (h-valid? h) h 0))))
+
+;; Print records i up to n of tick t.
+(def- trace-records ((out int) (t0 i64) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx= i n) 0
+    (let ((r (ffi-ptr-add out (fx* i 12))))
+      (print (cat "t " (str t0) " " (str (ffi-read-u32 r 0)) " " (str (ffi-read-u8 r 4)) " " (str (ffi-read-u8 r 5)) " "
+                  (str (ffi-read-u8 r 6)) " " (str (ffi-read-u8 r 7)) " " (str (ffi-read-i32 r 8))))
+      (trace-records out t0 (fx+ i 1) n))))
+(def- trace-ticks ((eng int) (out int) (i i64)) -> i64 (!io !ffi)
+  (if (or (fx= i 600) (fx= (c-anim-active-cnt eng) 0)) 0
+    (progn (trace-records out i 0 (c-anim-tick eng 8333 out 64)) (trace-ticks eng out (fx+ i 1)))))
+
+;; Start springs 0 to 64 and print how many started, and the last handle.
+(def- trace-fill ((eng int) (cfg int) (i i64) (ok i64) (last i64)) -> i64 (!io !ffi)
+  (if (fx= i 65) (progn (print (cat "fill " (str ok) " " (str last))) 0)
+    (let ((h (trace-start eng cfg (fx+ 100 i) 30 (fxand i 1) (f64 i) (f64* -10.0 (f64 i)) 0.0 600.0 48.0)))
+      (trace-fill eng cfg (fx+ i 1) (if (fx= h 0) ok (fx+ ok 1)) h))))
+
+;; Print what the browser engine must do with the calls of vm-trace-js in test_touch_anim.aln.
+(def- trace () -> i64 (!io !ffi)
+  (let ((eng (c-calloc 1 (c-anim-sizeof))) (out (c-calloc 64 12)) (cfg (c-calloc 1 40)))
+    (c-anim-init eng)
+    (let* ((h1 (trace-start eng cfg 7 24 0 0.0 0.0 100.0 400.0 36.0)) (h2 (trace-start eng cfg 8 8 1 1.0 0.0 0.0 300.0 16.0)))
+      (print (cat "h " (str h1) " " (str h2) " 0 n " (str (c-anim-active-cnt eng))))
+      (let* ((r1 (c-anim-retarget eng h1 50.0)) (r2 (c-anim-retarget eng (fx+ h2 65536) 5.0))
+             (c1 (c-anim-cancel eng h2)) (c2 (c-anim-cancel eng h2)))
+        (print (cat "rc " (str r1) " " (str r2) " " (str c1) " " (str c2) " n " (str (c-anim-active-cnt eng))))))
+    (trace-ticks eng out 0)
+    (trace-fill eng cfg 0 0 0)
+    (trace-records out 600 0 (c-anim-tick eng 16666 out 64))
+    (c-free cfg) (c-free out) (c-free eng)
+    0))
+
+;; Run every test.
+(def- run-tests () -> i64 (!io !ffi)
   (let ((fp (c-calloc 1 4)))
     (test-review-regressions fp)
     (test-spring-regimes-and-retarget fp)
     (test-decay-detent-and-hero fp)
     (test-64-slots-and-hardening fp)
+    (test-wrap-and-sizes fp)
+    (test-short-records fp)
+    (test-output-views fp)
+    (test-projection-fenv fp)
+    (test-rects-and-late-record fp)
+    (test-fling-edges fp)
+    (test-spring-tick fp)
+    (test-slot-model fp)
     (let ((fails (ffi-read-i32 fp 0)) (sz (c-anim-sizeof)))
       (c-free fp)
       (if (fx= fails 0)
-        (progn (print (cat "[PASS] test_anim_engine: all C11/UBSan physics checks passed (sizeof(AmAnimEngine)=" (str sz) " B)")) 0)
+        (progn (print (cat "[PASS] test_anim_engine: all native physics checks passed (sizeof(AmAnimEngine)=" (str sz) " B)")) 0)
         (progn (print-err (cat "[FAIL] test_anim_engine: " (str fails) " failure(s)")) 1)))))
+
+;; CLI entrypoint. --trace prints the trace instead.
+(def main () -> i64 (!io !ffi)
+  (if (equal (cdr (sys-argv)) (list "--trace")) (trace) (run-tests)))

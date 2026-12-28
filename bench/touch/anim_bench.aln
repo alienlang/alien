@@ -1,15 +1,14 @@
-;;; bench/touch/anim_bench.aln -- 120 Hz benchmark for ext/touch/core/am_anim.c.
+;;; bench/touch/anim_bench.aln -- 120 Hz benchmark for ext/touch/core/am_anim_abi.als.
 ;;;
 ;;; Runs 1, 16 and 64 simultaneous slots in bursts of 20 ticks at 8333 us, reseeding before every
 ;;; burst so the slots stay active, and prints ns and us per frame with the share of the 8.333 ms
 ;;; frame budget as JSON. The clock covers 20 ticks and their checksums and nothing else. The C file
-;;; of bench_abi.aln passes the spring, decay and hero configs by value; engine_stats.aln has the
-;;; sorting and percentiles that the engine benches share.
+;;; of bench_abi.aln checks the record layouts; engine_stats.aln has the sorting and percentiles that
+;;; the engine benches share.
 ;;;
-;;; Every tick crosses from Alien into C inside the timed loop, and every number includes that. Next to
-;;; the C loop this replaced, a frame reads about 25 ns longer at 1 slot (143 against 118 ns), 38 ns at
-;;; 16 (2.3%) and 25 ns at 64 (0.4%). ffi_ns_per_frame reports the fixed part on the current host: the
-;;; median of the same loop over an engine with no active slot, whose tick returns at once.
+;;; Every tick crosses the C ABI inside the timed loop, and every number includes that.
+;;; ffi_ns_per_frame reports the fixed part on the current host: the median of the same loop over an
+;;; engine with no active slot, whose tick returns at once.
 ;;;
 ;;; Usage:
 ;;;   bench-anim-120hz [warmup-bursts sample-bursts]
@@ -26,23 +25,30 @@
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-clock "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
 (extern-c c-clock-id "bench_abi_clock_id" () -> i32)
-(extern-c c-init "am_anim_init" ((eng c-ptr)) -> void)
-(extern-c c-tick "am_anim_tick" ((eng c-ptr) (dt u32) (out c-ptr) (cap u32)) -> u32)
-(extern-c c-preset "anim_abi_preset" ((preset i32) (out c-ptr)) -> void)
-(extern-c c-decay-default "anim_abi_decay_default" ((decel f64) (out c-ptr)) -> void)
-(extern-c c-spring "anim_abi_spring"
-  ((eng c-ptr) (id u32) (prop u32) (fmt u32) (pos f64) (vel f64) (target f64) (cfg c-ptr)) -> void)
-(extern-c c-decay "anim_abi_decay"
-  ((eng c-ptr) (id u32) (prop u32) (fmt u32) (pos f64) (vel f64) (cfg c-ptr)) -> void)
-(extern-c c-snap "anim_abi_snap"
-  ((eng c-ptr) (id u32) (prop u32) (fmt u32) (pos f64) (vel f64) (decel f64) (detents c-ptr) (n u32) (cfg c-ptr))
-  -> void)
-(extern-c c-hero "anim_abi_hero"
-  ((eng c-ptr) (id u32) (from c-ptr) (to c-ptr) (pos f64) (vel f64) (target f64) (cfg c-ptr)) -> void)
+(extern-c c-init "am_anim_s_init" ((eng c-ptr) (eng-len i64)) -> i64)
+(extern-c c-tick "am_anim_s_tick" ((eng c-ptr) (eng-len i64) (dt i64) (out c-ptr) (out-len i64)) -> i64)
+(extern-c c-preset "am_anim_s_spring_preset" ((preset i64) (cfg c-ptr) (cfg-len i64)) -> i64)
+(extern-c c-decay-default "am_anim_s_decay_default" ((decel f64) (cfg c-ptr) (cfg-len i64)) -> i64)
+;; A start returns its handle in an integer register, or 65535 without starting anything.
+(extern-c c-spring "am_anim_s_spring_start"
+  ((eng c-ptr) (eng-len i64) (id i64) (prop i64) (fmt i64) (pos f64) (vel f64) (target f64) (cfg c-ptr) (cfg-len i64))
+  -> u32)
+(extern-c c-decay "am_anim_s_decay_start"
+  ((eng c-ptr) (eng-len i64) (id i64) (prop i64) (fmt i64) (pos f64) (vel f64) (cfg c-ptr) (cfg-len i64)) -> u32)
+(extern-c c-snap "am_anim_s_snap_detent"
+  ((eng c-ptr) (eng-len i64) (id i64) (prop i64) (fmt i64) (pos f64) (vel f64) (decel f64)
+   (detents c-ptr) (detents-len i64) (cfg c-ptr) (cfg-len i64) (index c-ptr)) -> u32)
+(extern-c c-hero "am_anim_s_hero_start"
+  ((eng c-ptr) (eng-len i64) (id i64) (from c-ptr) (from-len i64) (to c-ptr) (to-len i64)
+   (progress f64) (vel f64) (target f64) (cfg c-ptr) (cfg-len i64)) -> u32)
 
-;; Engine capacity and size, which the C file of bench_abi.aln checks.
+;; Engine capacity and the sizes of the records, which the C file of bench_abi.aln checks.
 (def- max-slots () -> i64 64)
 (def- engine-bytes () -> i64 7192)
+(def- out-bytes () -> i64 768)
+(def- spring-bytes () -> i64 40)
+(def- decay-bytes () -> i64 56)
+(def- rect-bytes () -> i64 24)
 
 ;; Bench state: the engine, its 64 output records, the two clock readings, the clock id, and the
 ;; blocks that seeding reads: spring config, hero spring config, decay config, card and full
@@ -63,7 +69,7 @@
 
 ;; Allocate the bench. The engine and its output stay uninitialized until the first seeding.
 (def- bench-new () -> Bench !ffi
-  (let* ((eng (c-malloc (fx+ (engine-bytes) (fx* (max-slots) 12))))
+  (let* ((eng (c-malloc (fx+ (engine-bytes) (out-bytes))))
          (_ (e/check (not (= eng 0)) "bench_anim_120hz: cannot allocate the workspace"))
          (p (ffi-alloc-buf 256))
          (detents (ffi-ptr-add p 224)))
@@ -79,12 +85,12 @@
 ;; Bounded fling decay with rubber-band bounce-back, at the fast deceleration for odd slots.
 (def- seed-decay! ((b Bench) (i i64) (dir f64)) -> i64 !ffi
   (let ((c (Bench-decay b)))
-    (c-decay-default (if (fx= (fxand i 1) 1) 0.990 0.998) c)
+    (c-decay-default (if (fx= (fxand i 1) 1) 0.990 0.998) c (decay-bytes))
     (ffi-write-u8 c 48 1)
     (ffi-write-u8 c 49 1)
     (ffi-write-f64 c 16 0.0)
     (ffi-write-f64 c 24 600.0)
-    (c-decay (Bench-eng b) (fx+ 100 i) 31 0 250.0 (f64* 2400.0 dir) c)
+    (c-decay (Bench-eng b) (engine-bytes) (fx+ 100 i) 31 0 250.0 (f64* 2400.0 dir) c (decay-bytes))
     0))
 
 ;; Start slot i of a mix of springs, flings, detent snaps and shared-element hero transitions. A
@@ -95,19 +101,22 @@
         (snappy (Bench-snappy b)))
     (cond
       ((fx<= role 1)
-       (c-preset (fxand (fx+ i phase) 3) (Bench-spring b))
-       (c-spring (Bench-eng b) (fx+ i 1) 25 0 0.0 (f64* 400.0 dir) (f64* 300.0 dir) (Bench-spring b))
+       (c-preset (fxand (fx+ i phase) 3) (Bench-spring b) (spring-bytes))
+       (c-spring (Bench-eng b) (engine-bytes) (fx+ i 1) 25 0 0.0 (f64* 400.0 dir) (f64* 300.0 dir)
+         (Bench-spring b) (spring-bytes))
        0)
       ((fx= role 2) (seed-decay! b i dir))
       ((fx= (fxand i 4) 0)
-       (c-preset 0 snappy)
-       (c-snap (Bench-eng b) (fx+ 200 i) 25 0 420.0 (f64* 900.0 dir) 0.998 (Bench-detents b) 3 snappy)
+       (c-preset 0 snappy (spring-bytes))
+       (c-snap (Bench-eng b) (engine-bytes) (fx+ 200 i) 25 0 420.0 (f64* 900.0 dir) 0.998
+         (Bench-detents b) 24 snappy (spring-bytes) 0)
        0)
       (t
-        (c-preset 0 snappy)
+        (c-preset 0 snappy (spring-bytes))
         (ffi-write-f64 snappy 24 0.001)
         (ffi-write-f64 snappy 32 0.001)
-        (c-hero (Bench-eng b) (fx+ 300 i) (Bench-card b) (Bench-full b) 0.0 0.0 1.0 snappy)
+        (c-hero (Bench-eng b) (engine-bytes) (fx+ 300 i) (Bench-card b) (rect-bytes) (Bench-full b) (rect-bytes)
+          0.0 0.0 1.0 snappy (spring-bytes))
         0))))
 
 ;; Start slots i..n-1.
@@ -116,7 +125,7 @@
 
 ;; Populate exactly `slots` active animations with a realistic mix.
 (def- seed! ((b Bench) (slots i64) (phase i64)) -> i64 !ffi
-  (progn (c-init (Bench-eng b)) (seed-slots! b slots 0 phase)))
+  (progn (c-init (Bench-eng b) (engine-bytes)) (seed-slots! b slots 0 phase)))
 
 ;; Add the values of output records i..n-1, as unsigned words, to acc.
 (def- add-values ((out int) (i i64) (n i64) (acc i64)) -> i64 !ffi
@@ -126,13 +135,13 @@
 (def- burst! ((eng int) (out int) (f i64) (acc i64)) -> i64 !ffi
   (if (fx>= f 20)
     acc
-    (burst! eng out (fx+ f 1) (add-values out 0 (c-tick eng 8333 out 64) acc))))
+    (burst! eng out (fx+ f 1) (add-values out 0 (c-tick eng (engine-bytes) 8333 out (out-bytes)) acc))))
 
 ;; Warm-up ticks f..19, folding only the last record of each tick into the checksum acc.
 (def- warm! ((eng int) (out int) (f i64) (acc i64)) -> i64 !ffi
   (if (fx>= f 20)
     acc
-    (let ((n (c-tick eng 8333 out 64)))
+    (let ((n (c-tick eng (engine-bytes) 8333 out (out-bytes))))
       (warm! eng out (fx+ f 1) (if (fx> n 0) (fx+ acc (ffi-read-u32 out (fx- (fx* n 12) 4))) acc)))))
 
 ;; True for an integer that fits i64.
@@ -238,7 +247,7 @@
 ;; Median cost of the calls in one frame, after the scenarios so that it can't disturb them.
 (def- ffi-ns! ((b Bench) (n i64)) -> str !ffi
   (progn
-    (c-init (Bench-eng b))
+    (c-init (Bench-eng b) (engine-bytes))
     (fixed (f64/ (f64 (st/percentile (st/sorted (idle-loop! b n nil)) 50)) 20.0) 2)))
 
 ;; Measured bursts i..n-1 at phases i + warm, as (samples . checksum). Samples end up reversed,

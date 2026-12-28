@@ -25,7 +25,7 @@
     (if (null specs) (reverse acc)
       (let* ((o (cat dir "/" (at (car specs) 1) ".o"))
              (tgt (dbm-host-alien-target))
-             (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+             (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt "-O2" "--verify-ir"
                                    "--file" (at (car specs) 0) "--out-obj" o) "")))
         (ios-test-leaves dir (cdr specs) (if (= (at r 0) 0) (cons o acc) acc)))))
 
@@ -49,7 +49,7 @@
                                         "(void *)am_vm_invoke); return 0; }\n")))
                (leaves (ios-test-leaves dir
                          (list (vec "lib/touch/am_core_leaf_s.aln" "core") (vec "lib/touch/am_core_aot_leaf_s.aln" "aot")
-                               (vec "ext/touch/core/am_anim_leaf_s.aln" "anim")
+                               (vec "ext/touch/core/am_anim_abi.als" "anim")
                                (vec "ext/touch/core/am_layout_leaf_s.aln" "layout")
                                (vec "ext/touch/core/am_reconcile_leaf_s.aln" "rec")
                                (vec "ext/touch/core/am_vm_leaf_s.aln" "vm")
@@ -185,8 +185,7 @@
                            (s/contains published ".headerSearchPath(\"core\")")
                            (s/contains published "dependencies: [\"AlienTouchCoreLeafS\", \"AlienTouchIosLeafS\"]")
                            (equal (manifest-sources published)
-                                  (list "core/am_ambp_stream.c" "core/am_anim.c" "core/am_codec.c" "core/am_layout.c"
-                                        "core/am_reconcile.c"
+                                  (list "core/am_ambp_stream.c" "core/am_codec.c" "core/am_layout.c" "core/am_reconcile.c"
                                         "core/am_reload.c" "core/am_runtime.c" "core/am_vm.c"
                                         "ios/AMUIKitHost.m" "ios/am_ios_reconciler.c"))
                            (s/contains (read-file "ext/touch/ios/am_ios_reconciler.h") "__building_module(AlienTouchUIKit)"))
