@@ -2043,7 +2043,7 @@
   (let ((venv (verify-env-pairs)))
     (->> tally
       (run-m13-core repo-dir alien tmp-dir)
-      (run-marker-check repo-dir "Pure Alien ML runtime (ext/ml/rt_aln)" (list "build/alien-run" "--lib-dir" "lib" "tests/ml/rt_aln/run_rt_aln_tests.aln") nil "RT_ALN_TESTS_PASSED")
+      (run-marker-check repo-dir "Pure Alien ML runtime (ext/ml/rt_aln)" (append (list "build/alien-run" "--lib-dir" "lib" "tests/ml/rt_aln/run_rt_aln_tests.aln") (rt-aln-matrix-names)) nil "RT_ALN_TESTS_PASSED")
       (run-m13-leaves repo-dir)
       (run-gpu-plan-perf repo-dir alien
         (list (cons "ALIEN_ML_SKIP_GPU" "1") (cons "ALIEN_ML_M13_GPU_ONLY" "0") (cons "ALIEN_ML_REQUIRE_GPU" "0")) (ml-modes))
@@ -2159,13 +2159,32 @@
     nil "CPU_FUZZ_PASSED" tally))
 
 ;; True when filename matches one of the Pure-Alien rt_aln test suite patterns:
-;; test_*.aln, *_test.aln, or *_suite.aln (excluding helper libraries and runners).
+;; test_*.aln, *_test.aln, *_suite.aln, or the runner that builds the Phase 1 ABI fixtures.
 (def- rt-aln-test-name? ((name str)) -> bool
   (and (not (s/contains name "/"))
        (s/ends-with name ".aln")
        (or (s/starts-with name "test_")
            (s/ends-with name "_test.aln")
-           (s/ends-with name "_suite.aln"))))
+           (s/ends-with name "_suite.aln")
+           (equal name "run_rt_aln_tests.aln"))))
+
+;; The only tests run_rt_aln_tests.aln owns, in its sorted order: it builds each in three modes beside the shared ABI
+;; fixtures, but with no names it would also claim standalone p1_*_test.aln suites that need their own --lib-dir set
+;; and banners, so every caller here pins this list. A renamed member fails closed, because the runner rejects it.
+(def- rt-aln-matrix-names () -> (list str)
+  '("all_modules" "p1_bridge_so_test" "p1_core_dev_test" "p1_core_ptx_test" "p1_core_tensor_test"
+    "p1_ffi_cublaslt_test" "p1_ffi_cuda_test" "p1_ffi_cuda_vmm_test" "p1_ffi_dl_test" "p1_ffi_nccl_test"))
+
+;; Drop the pinned top-level matrix members, since their runner replaces them. Every other suite stays, including
+;; standalone top-level p1_*_test.aln files and p1_* tests in subdirectories.
+(def- rt-aln-without-matrix-members ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (let* ((name (car names))
+           (stem (if (s/ends-with name ".aln") (sub name 0 (fx- (len name) 4)) name)))
+      (rt-aln-without-matrix-members (cdr names)
+        (if (and (not (s/contains name "/")) (not (null (member stem (rt-aln-matrix-names))))) acc
+          (cons name acc))))))
 
 ;; Collect sorted immediate subdirectory names under dir (skipping dotfiles);
 ;; when exclude-cpu-io is true, omit cpu and io so unqualified names cannot shadow across them.
@@ -2254,7 +2273,8 @@
              (rt-aln-collect-dir root prefix depth (cdr names) suites errs))))))))
 
 ;; Auto-discover all Pure-Alien rt_aln test suites under tests/ml/rt_aln and its immediate subdirectories.
-;; Returns (sorted-suites . sorted-discovery-errors).
+;; Returns (sorted-suites . sorted-discovery-errors), with the pinned Phase 1 matrix collapsed to its one runner
+;; entry when that runner is present, so suite counting, part slicing and execution all see the same list.
 (def- discover-rt-aln-suites ((repo-dir str)) -> (pair (list str) (list str)) !fs-ro
   (let* ((root (sh/path-join repo-dir "tests/ml/rt_aln"))
          (st (sys-lstat root)))
@@ -2268,8 +2288,10 @@
        (let ((ents (sys-readdir-result root)))
          (if (integerp ents)
            (cons nil (list "tests/ml/rt_aln (unreadable directory)"))
-           (let ((res (rt-aln-collect-dir root "" 0 (s/sort-strings ents) nil nil)))
-             (cons (s/sort-strings (car res)) (s/sort-strings (cdr res))))))))))
+           (let* ((res (rt-aln-collect-dir root "" 0 (s/sort-strings ents) nil nil))
+                  (suites (s/sort-strings (car res))))
+             (cons (if (member "run_rt_aln_tests.aln" suites) (rt-aln-without-matrix-members suites nil) suites)
+                   (s/sort-strings (cdr res))))))))))
 
 ;; Build --lib-dir arguments only for directories that actually exist on disk.
 (def- rt-aln-sub-lib-flags ((rt-dir str) (subs (list str)) (acc (list str))) -> (list str)
@@ -2313,12 +2335,20 @@
       (rt-aln-wants-alien-run-lines? (s/split-lines (at tr 1)) 20)
       nil)))
 
-;; Wrap argv with timeout/gtimeout (via sh/find-timeout) when available, using --foreground so
-;; outer termination signals propagate cleanly without stranding child processes.
-(def- rt-aln-wrap-timeout ((tbin (? str)) (secs str) (cmd (list str))) -> (list str)
-  (if (stringp tbin)
-    (cons tbin (cons "--foreground" (cons "-k" (cons "10" (cons secs cmd)))))
+;; Pin the matrix members on the discovered alien-run command for run_rt_aln_tests.aln, the only rt_aln argv that
+;; ends with that path and carries no names of its own. Compile and execute argv never end there, so they pass through.
+(def- rt-aln-pinned-matrix-argv ((cmd (list str))) -> (list str)
+  (if (and (pairp cmd) (equal (car (reverse cmd)) "tests/ml/rt_aln/run_rt_aln_tests.aln"))
+    (append cmd (rt-aln-matrix-names))
     cmd))
+
+;; Finalize argv as above, then wrap it with timeout/gtimeout (via sh/find-timeout) when available, using
+;; --foreground so outer termination signals propagate cleanly without stranding child processes.
+(def- rt-aln-wrap-timeout ((tbin (? str)) (secs str) (cmd (list str))) -> (list str)
+  (let ((argv (rt-aln-pinned-matrix-argv cmd)))
+    (if (stringp tbin)
+      (cons tbin (cons "--foreground" (cons "-k" (cons "10" (cons secs argv)))))
+      argv)))
 
 ;; ASCII lowercase for one byte (A..Z -> a..z).
 (def- rt-aln-ascii-lc ((b i64)) -> i64

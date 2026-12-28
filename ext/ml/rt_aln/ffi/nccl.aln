@@ -1,0 +1,497 @@
+;;; Hosted Linux NCCL 2 bindings. Pointers are borrowed raw addresses, counts are in elements,
+;;; and a zero stream denotes the CUDA default stream. The caller owns device buffers and communicators.
+;;; Scalar calls use the native C FFI. Rank initialization additionally needs libffi.so.8 for its by-value ID.
+
+(module ffi.nccl
+  (export NcclApi make-ncclapi ncclapi-p
+          nccl-null-api nccl-load! nccl-load-from! nccl-unload! nccl-get-version nccl-get-unique-id
+          nccl-comm-init-rank nccl-comm-init-all nccl-comm-destroy nccl-comm-abort nccl-comm-async-error
+          nccl-comm-count nccl-comm-user-rank nccl-comm-cu-device nccl-comm-split
+          nccl-all-reduce nccl-broadcast nccl-reduce nccl-all-gather nccl-reduce-scatter nccl-all-to-all
+          nccl-send nccl-recv nccl-group-start nccl-group-end nccl-error-string
+          nccl-mem-alloc nccl-mem-free nccl-comm-register nccl-comm-deregister rt-dtype->nccl-dtype
+          NCCL-INT8 NCCL-UINT8 NCCL-INT32 NCCL-UINT32 NCCL-INT64 NCCL-UINT64
+          NCCL-FLOAT16 NCCL-FLOAT32 NCCL-FLOAT64 NCCL-BFLOAT16
+          NCCL-SUM NCCL-PROD NCCL-MAX NCCL-MIN NCCL-AVG NCCL-UNIQUE-ID-BYTES NCCL-SPLIT-NOCOLOR)
+  (import core.error :as e)
+  (import ffi.dl_loader :as dl)
+
+  (extern-c c-uname "uname" ((out c-ptr)) -> i32)
+
+  ;; One DSO reference and its resolved entry points. Zero function pointers denote unavailable symbols.
+  (struct NcclApi
+    (handle i64)
+    (get-version i64) (get-unique-id i64) (comm-init-rank i64) (comm-init-all i64)
+    (comm-destroy i64) (comm-abort i64) (comm-async-error i64)
+    (comm-count i64) (comm-user-rank i64) (comm-cu-device i64) (comm-split i64)
+    (all-reduce i64) (broadcast i64) (reduce i64) (all-gather i64) (reduce-scatter i64)
+    (send i64) (recv i64) (group-start i64) (group-end i64) (error-string i64)
+    (mem-alloc i64) (mem-free i64) (comm-register i64) (comm-deregister i64))
+
+  ;; Signed byte wire type.
+  (def NCCL-INT8 () -> i64 0)
+  ;; Unsigned byte wire type.
+  (def NCCL-UINT8 () -> i64 1)
+  ;; Signed 32-bit wire type.
+  (def NCCL-INT32 () -> i64 2)
+  ;; Unsigned 32-bit wire type.
+  (def NCCL-UINT32 () -> i64 3)
+  ;; Signed 64-bit wire type.
+  (def NCCL-INT64 () -> i64 4)
+  ;; Unsigned 64-bit wire type.
+  (def NCCL-UINT64 () -> i64 5)
+  ;; IEEE half-precision wire type.
+  (def NCCL-FLOAT16 () -> i64 6)
+  ;; IEEE single-precision wire type.
+  (def NCCL-FLOAT32 () -> i64 7)
+  ;; IEEE double-precision wire type.
+  (def NCCL-FLOAT64 () -> i64 8)
+  ;; Brain floating-point wire type.
+  (def NCCL-BFLOAT16 () -> i64 9)
+
+  ;; Sum reduction.
+  (def NCCL-SUM () -> i64 0)
+  ;; Product reduction.
+  (def NCCL-PROD () -> i64 1)
+  ;; Maximum reduction.
+  (def NCCL-MAX () -> i64 2)
+  ;; Minimum reduction.
+  (def NCCL-MIN () -> i64 3)
+  ;; Average reduction; availability depends on the NCCL version and dtype.
+  (def NCCL-AVG () -> i64 4)
+  ;; Size of ncclUniqueId.internal, including any embedded NUL bytes.
+  (def NCCL-UNIQUE-ID-BYTES () -> i64 128)
+  ;; Color that excludes this rank from a communicator split.
+  (def NCCL-SPLIT-NOCOLOR () -> i64 -1)
+
+  ;; Maps the legacy RtDtype ordinal to NCCL's wire dtype; bool and unknown dtypes have no mapping.
+  (def rt-dtype->nccl-dtype ((dtype i64)) -> i64
+    (case dtype
+      (0 (NCCL-FLOAT32)) (1 (NCCL-FLOAT64)) (2 (NCCL-INT32)) (3 (NCCL-UINT32))
+      (4 (NCCL-INT64)) (5 (NCCL-UINT64)) (7 (NCCL-FLOAT16)) (8 (NCCL-BFLOAT16))
+      (9 (NCCL-UINT8)) (else -1)))
+
+  ;; Gets the element width, or zero for a dtype outside the supported ABI range.
+  (def- dtype-bytes ((dtype i64)) -> i64
+    (case dtype
+      ((0 1) 1) ((6 9) 2) ((2 3 7) 4) ((4 5 8) 8) (else 0)))
+
+  ;; Resolves all known symbols once. Older NCCL releases may omit optional entries.
+  (def- load-symbols ((h i64)) -> NcclApi !ffi
+    (make-ncclapi h
+      (dl/dl-sym h "ncclGetVersion") (dl/dl-sym h "ncclGetUniqueId")
+      (dl/dl-sym h "ncclCommInitRank") (dl/dl-sym h "ncclCommInitAll")
+      (dl/dl-sym h "ncclCommDestroy") (dl/dl-sym h "ncclCommAbort") (dl/dl-sym h "ncclCommGetAsyncError")
+      (dl/dl-sym h "ncclCommCount") (dl/dl-sym h "ncclCommUserRank") (dl/dl-sym h "ncclCommCuDevice")
+      (dl/dl-sym h "ncclCommSplit") (dl/dl-sym h "ncclAllReduce") (dl/dl-sym h "ncclBroadcast")
+      (dl/dl-sym h "ncclReduce") (dl/dl-sym h "ncclAllGather") (dl/dl-sym h "ncclReduceScatter")
+      (dl/dl-sym h "ncclSend") (dl/dl-sym h "ncclRecv") (dl/dl-sym h "ncclGroupStart") (dl/dl-sym h "ncclGroupEnd")
+      (dl/dl-sym h "ncclGetErrorString") (dl/dl-sym h "ncclMemAlloc") (dl/dl-sym h "ncclMemFree")
+      (dl/dl-sym h "ncclCommRegister") (dl/dl-sym h "ncclCommDeregister")))
+
+  ;; Returns the first missing baseline entry, matching the legacy loader's required set.
+  (def- missing-baseline ((api NcclApi)) -> str
+    (cond
+      ((fx= (ncclapi-get-unique-id api) 0) "ncclGetUniqueId")
+      ((fx= (ncclapi-comm-init-rank api) 0) "ncclCommInitRank")
+      ((fx= (ncclapi-comm-destroy api) 0) "ncclCommDestroy")
+      ((fx= (ncclapi-all-reduce api) 0) "ncclAllReduce")
+      ((fx= (ncclapi-broadcast api) 0) "ncclBroadcast")
+      ((fx= (ncclapi-all-gather api) 0) "ncclAllGather")
+      ((fx= (ncclapi-reduce-scatter api) 0) "ncclReduceScatter")
+      (t "")))
+
+  ;; Api of a session without NCCL: every wrapper answers ERR_NOT_FOUND.
+  (def nccl-null-api () -> NcclApi
+    (make-ncclapi 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+
+  ;; Opens an explicitly chosen trusted NCCL DSO. Use RTLD_NOW | RTLD_LOCAL to reject unresolved dependencies.
+  (def nccl-load-from! ((path str)) -> (pair sym any) !ffi
+    (let ((opened (dl/dl-open-first (list path) 2)))
+      (if (not (e/rt-ok? opened)) opened
+        (let* ((h (cdr opened)) (api (load-symbols h)) (missing (missing-baseline api)))
+          (if (equal missing "") (e/rt-ok api)
+            (progn
+              (dl/dl-close h)
+              (e/rt-err (e/ERR-NOT-FOUND) (cat path ": missing required " missing))))))))
+
+  ;; Opens the system NCCL 2 soname without a build-time NCCL dependency.
+  (def nccl-load! () -> (pair sym any) !ffi
+    (nccl-load-from! "libnccl.so.2"))
+
+  ;; Drops the owning DSO reference once, after all NCCL work and communicators finish. All aliases become invalid.
+  (def nccl-unload! ((api NcclApi)) -> nil !ffi
+    (dl/dl-close (ncclapi-handle api)))
+
+  ;; Reports an unavailable API entry without attempting an indirect call.
+  (def- unavailable ((name str)) -> (pair sym any)
+    (e/rt-err (e/ERR-NOT-FOUND) (cat name ": unavailable")))
+
+  ;; Formats invalid input consistently for entry points that narrow Alien arguments.
+  (def- invalid ((name str)) -> (pair sym any)
+    (e/rt-err (e/ERR-INVALID-ARG) (cat name ": invalid argument")))
+
+  ;; Reads NCCL's bounded diagnostic text, or reports an unavailable diagnostic function.
+  (def nccl-error-string ((api NcclApi) (status i64)) -> (pair sym any) !ffi
+    (let ((fp (ncclapi-error-string api)))
+      (cond
+        ((fx= fp 0) (unavailable "ncclGetErrorString"))
+        ((or (fx< status 0) (fx> status 2147483647)) (invalid "ncclGetErrorString"))
+        (t (let* ((p (call-c-fn (c-fn (i32) -> c-ptr) fp status))
+                  (msg (if (fx= p 0) nil (ffi-read-cstr p 4096))))
+             (if (stringp msg) (e/rt-ok msg)
+               (e/rt-err "ERR_DIST_NCCL" "ncclGetErrorString returned no text")))))))
+
+  ;; Keeps the operation and numeric status even if an older DSO has no diagnostic entry.
+  (def- nccl-result ((api NcclApi) (name str) (rc i64) (value any)) -> (pair sym any) !ffi
+    (if (fx= rc 0) (e/rt-ok value)
+      (let ((text (nccl-error-string api rc)))
+        (e/rt-err "ERR_DIST_NCCL"
+          (cat name ": NCCL status " (str rc) (if (e/rt-ok? text) (cat ": " (cdr text)) ""))))))
+
+  ;; Reports failure to allocate short-lived host ABI scratch.
+  (def- scratch-oom ((name str)) -> (pair sym any)
+    (e/rt-err (e/ERR-OOM) (cat name ": host scratch allocation failed")))
+
+  ;; Reads a version number written into a C int, not a pointer-sized result.
+  (def nccl-get-version ((api NcclApi)) -> (pair sym any) !ffi
+    (let ((fp (ncclapi-get-version api)) (name "ncclGetVersion"))
+      (if (fx= fp 0) (unavailable name)
+        (let ((out (dl/c-calloc 1 4)))
+          (if (fx= out 0) (scratch-oom name)
+            (let* ((rc (call-c-fn (c-fn (c-ptr) -> i32) fp out)) (n (ffi-read-i32 out 0)))
+              (dl/c-free out)
+              (nccl-result api name rc n)))))))
+
+  ;; Returns exactly 128 bytes, including embedded NULs and non-UTF-8 bytes.
+  (def nccl-get-unique-id ((api NcclApi)) -> (pair sym any) !ffi
+    (let ((fp (ncclapi-get-unique-id api)) (name "ncclGetUniqueId") (n (NCCL-UNIQUE-ID-BYTES)))
+      (if (fx= fp 0) (unavailable name)
+        (let ((out (dl/c-calloc 1 n)))
+          (if (fx= out 0) (scratch-oom name)
+            (let* ((rc (call-c-fn (c-fn (c-ptr) -> i32) fp out))
+                   (uid (if (fx= rc 0) (ffi-read-str out n) nil)))
+              (dl/c-free out)
+              (nccl-result api name rc uid)))))))
+
+  ;; Selects libffi 3.x's default ELF ABI for supported LP64 Linux machines, or zero if unknown.
+  (def- rank-ffi-abi ((out i64)) -> i64 !ffi
+    (if (not (fx= (c-uname out) 0)) 0
+      (let ((os (ffi-read-cstr out 65)) (machine (ffi-read-cstr (ffi-ptr-add out 260) 65)))
+        (cond
+          ((not (equal os "Linux")) 0)
+          ((equal machine "x86_64") 2) ;; FFI_UNIX64
+          ((equal machine "aarch64") 1) ;; FFI_SYSV
+          (t 0)))))
+
+  ;; Builds libffi's NULL-terminated field descriptor for char internal[128] (each byte has alignment 1).
+  (def- id-field-types! ((fields i64) (ty-byte i64) (i i64)) -> nil !ffi
+    (if (fx= i (NCCL-UNIQUE-ID-BYTES)) nil
+      (progn
+        (ffi-write-ptr fields (fx* i 8) ty-byte)
+        (id-field-types! fields ty-byte (fx+ i 1)))))
+
+  ;; Prepares ffi_type and ffi_cif using libffi.so.8's public LP64 ABI, not a forged NCCL scalar signature.
+  (def- rank-prepare! ((h i64) (prep i64) (abi i64) (scratch i64)) -> bool !ffi
+    (let ((ty-ptr (dl/dl-sym h "ffi_type_pointer")) (ty-int (dl/dl-sym h "ffi_type_sint32"))
+          (ty-byte (dl/dl-sym h "ffi_type_uint8")) (ty-id (ffi-ptr-add scratch 64))
+          (types (ffi-ptr-add scratch 88)) (fields (ffi-ptr-add scratch 120)))
+      (and (not (or (fx= ty-ptr 0) (fx= ty-int 0) (fx= ty-byte 0)))
+           (progn
+             (id-field-types! fields ty-byte 0)
+             ;; ffi_type: size_t size; ushort alignment, type; ffi_type **elements.
+             (ffi-write-u16 ty-id 10 13) ;; FFI_TYPE_STRUCT; libffi computes size and alignment.
+             (ffi-write-ptr ty-id 16 fields)
+             (ffi-write-ptr types 0 ty-ptr)
+             (ffi-write-ptr types 8 ty-int)
+             (ffi-write-ptr types 16 ty-id)
+             (ffi-write-ptr types 24 ty-int)
+             (and (fx= (call-c-fn (c-fn (c-ptr u32 u32 c-ptr c-ptr) -> i32) prep scratch abi 4 ty-int types) 0)
+                  (fx= (ffi-read-i64-fx ty-id 0) (NCCL-UNIQUE-ID-BYTES))
+                  (fx= (ffi-read-u16 ty-id 8) 1))))))
+
+  ;; An included rank needs a real communicator pointer even when the foreign call claims success.
+  (def- comm-result ((api NcclApi) (name str) (rc i64) (comm int)) -> (pair sym any) !ffi
+    (if (and (fx= rc 0) (= comm 0)) (e/rt-err "ERR_DIST_NCCL" (cat name ": returned a null communicator"))
+      (nccl-result api name rc comm)))
+
+  ;; Passes [out**, nranks, uid-by-value, rank] as addresses of the four argument values to ffi_call.
+  (def- rank-call! ((api NcclApi) (fp i64) (call i64) (sc i64) (world i64) (uid str) (rank i64))
+    -> (pair sym any) !ffi
+    (let* ((args (ffi-ptr-add sc 1152)) (out (ffi-ptr-add sc 1184)) (id (ffi-ptr-add sc 1216)))
+      (ffi-write-ptr sc 1192 out)
+      (ffi-write-i32 sc 1200 world)
+      (ffi-write-i32 sc 1204 rank)
+      (ffi-write-bytes id (NCCL-UNIQUE-ID-BYTES) uid)
+      (ffi-write-ptr args 0 (ffi-ptr-add sc 1192))
+      (ffi-write-ptr args 8 (ffi-ptr-add sc 1200))
+      (ffi-write-ptr args 16 id)
+      (ffi-write-ptr args 24 (ffi-ptr-add sc 1204))
+      ;; ffi_call may store an ffi_arg-sized result even for a 32-bit integer.
+      (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> void) call sc fp (ffi-ptr-add sc 1208) args)
+      (comm-result api "ncclCommInitRank" (ffi-read-i32 sc 1208) (ffi-read-ptr out 0))))
+
+  ;; Scratch layout: cif [0,64), struct type [64,88), four arg types [88,120), 129 field types [120,1152),
+  ;; four arg addresses [1152,1184), comm/arg/return cells [1184,1216), and ID [1216,1344).
+  (def- rank-init! ((api NcclApi) (h i64) (world i64) (uid str) (rank i64)) -> (pair sym any) !ffi
+    (let ((sc (dl/c-calloc 1 1344)) (name "ncclCommInitRank"))
+      (if (fx= sc 0) (scratch-oom name)
+        (let ((abi (rank-ffi-abi sc)) (prep (dl/dl-sym h "ffi_prep_cif")) (call (dl/dl-sym h "ffi_call")))
+          ;; uname used the first 390 bytes; reset them before treating the block as zeroed descriptors.
+          (dl/c-memset! sc 0 390)
+          (let ((res (if (or (fx= abi 0) (fx= prep 0) (fx= call 0) (not (rank-prepare! h prep abi sc)))
+                       (unavailable "ncclCommInitRank by-value ABI")
+                       (rank-call! api (ncclapi-comm-init-rank api) call sc world uid rank))))
+            (dl/c-free sc)
+            res)))))
+
+  ;; Initializes this rank with a binary ncclUniqueId. Unsupported by-value ABIs fail before entering NCCL.
+  (def nccl-comm-init-rank ((api NcclApi) (world i64) (uid str) (rank i64)) -> (pair sym any) !ffi
+    (cond
+      ((fx= (ncclapi-comm-init-rank api) 0) (unavailable "ncclCommInitRank"))
+      ((or (fx<= world 0) (fx> world 2147483647) (fx< rank 0) (fx>= rank world)
+           (not (fx= (len uid) (NCCL-UNIQUE-ID-BYTES)))) (invalid "ncclCommInitRank"))
+      (t (let ((opened (dl/dl-open-first (list "libffi.so.8") 2)))
+           (if (not (e/rt-ok? opened)) opened
+             (let* ((h (cdr opened)) (res (rank-init! api h world uid rank)))
+               (dl/dl-close h)
+               res))))))
+
+  ;; Initializes n local devices. The caller supplies ncclComm_t[n] and optionally const int[n] (zero = default).
+  (def nccl-comm-init-all ((api NcclApi) (out i64) (n i64) (devices i64)) -> (pair sym any) !ffi
+    (let ((fp (ncclapi-comm-init-all api)) (name "ncclCommInitAll"))
+      (cond
+        ((fx= fp 0) (unavailable name))
+        ((or (fx= out 0) (fx<= n 0) (fx> n 2147483647)) (invalid name))
+        (t (nccl-result api name (call-c-fn (c-fn (c-ptr i32 c-ptr) -> i32) fp out n devices) nil)))))
+
+  ;; Calls a one-pointer NCCL entry after ensuring the symbol and argument are non-null.
+  (def- pointer-op ((api NcclApi) (name str) (fp i64) (p i64)) -> (pair sym any) !ffi
+    (cond
+      ((fx= fp 0) (unavailable name))
+      ((fx= p 0) (invalid name))
+      (t (nccl-result api name (call-c-fn (c-fn (c-ptr) -> i32) fp p) nil))))
+
+  ;; Destroys a communicator after its work has completed.
+  (def nccl-comm-destroy ((api NcclApi) (comm i64)) -> (pair sym any) !ffi
+    (pointer-op api "ncclCommDestroy" (ncclapi-comm-destroy api) comm))
+
+  ;; Aborts a communicator; does not substitute destroy if abort is unavailable.
+  (def nccl-comm-abort ((api NcclApi) (comm i64)) -> (pair sym any) !ffi
+    (pointer-op api "ncclCommAbort" (ncclapi-comm-abort api) comm))
+
+  ;; Calls a communicator query and separates its call status from its int out value.
+  (def- comm-int ((api NcclApi) (name str) (fp i64) (comm i64)) -> (pair sym any) !ffi
+    (cond
+      ((fx= fp 0) (unavailable name))
+      ((fx= comm 0) (invalid name))
+      (t (let ((out (dl/c-calloc 1 4)))
+           (if (fx= out 0) (scratch-oom name)
+             (let* ((rc (call-c-fn (c-fn (c-ptr c-ptr) -> i32) fp comm out)) (n (ffi-read-i32 out 0)))
+               (dl/c-free out)
+               (nccl-result api name rc n)))))))
+
+  ;; Returns the async NCCL status as the success payload, even when that status reports a failed operation.
+  (def nccl-comm-async-error ((api NcclApi) (comm i64)) -> (pair sym any) !ffi
+    (comm-int api "ncclCommGetAsyncError" (ncclapi-comm-async-error api) comm))
+
+  ;; Returns the number of ranks in the communicator.
+  (def nccl-comm-count ((api NcclApi) (comm i64)) -> (pair sym any) !ffi
+    (comm-int api "ncclCommCount" (ncclapi-comm-count api) comm))
+
+  ;; Returns this rank's ordinal within the communicator.
+  (def nccl-comm-user-rank ((api NcclApi) (comm i64)) -> (pair sym any) !ffi
+    (comm-int api "ncclCommUserRank" (ncclapi-comm-user-rank api) comm))
+
+  ;; Returns the CUDA device ordinal of this communicator.
+  (def nccl-comm-cu-device ((api NcclApi) (comm i64)) -> (pair sym any) !ffi
+    (comm-int api "ncclCommCuDevice" (ncclapi-comm-cu-device api) comm))
+
+  ;; Splits a communicator; config is a borrowed ncclConfig_t* or zero for the default. NOCOLOR returns zero.
+  (def nccl-comm-split ((api NcclApi) (comm i64) (color i64) (key i64) (config i64)) -> (pair sym any) !ffi
+    (let ((fp (ncclapi-comm-split api)) (name "ncclCommSplit"))
+      (cond
+        ((fx= fp 0) (unavailable name))
+        ((or (fx= comm 0) (fx< color (NCCL-SPLIT-NOCOLOR)) (fx> color 2147483647)
+             (fx< key -2147483648) (fx> key 2147483647)) (invalid name))
+        (t (let ((out (dl/c-calloc 1 8)))
+             (if (fx= out 0) (scratch-oom name)
+               (let* ((rc (call-c-fn (c-fn (c-ptr i32 i32 c-ptr c-ptr) -> i32) fp comm color key out config))
+                      (child (ffi-read-ptr out 0)))
+                 (dl/c-free out)
+                 (if (fx= color (NCCL-SPLIT-NOCOLOR)) (nccl-result api name rc child)
+                   (comm-result api name rc child)))))))))
+
+  ;; A native Linux size_t holds this nonnegative count or length without truncation.
+  (def- size-p ((n int)) -> bool
+    (and (>= n 0) (<= n 18446744073709551615)))
+
+  ;; Checks shared collective arguments before narrowing the NCCL dtype or passing an unsigned count.
+  (def- transfer-p ((count int) (dtype i64) (comm i64)) -> bool
+    (and (not (fx= comm 0)) (size-p count) (fx> (dtype-bytes dtype) 0)))
+
+  ;; Checks the five built-in NCCL reduction operators.
+  (def- redop-p ((op i64)) -> bool
+    (and (fx>= op (NCCL-SUM)) (fx<= op (NCCL-AVG))))
+
+  ;; Checks an ordinal before passing it as a C int. NCCL checks rank membership.
+  (def- peer-p ((peer i64)) -> bool
+    (and (fx>= peer 0) (fx<= peer 2147483647)))
+
+  ;; Enqueues a reduction without a root: all-reduce or reduce-scatter.
+  (def- unrooted-reduction ((api NcclApi) (name str) (fp i64) (src i64) (dst i64) (count int)
+                            (dtype i64) (op i64) (comm i64) (stream i64)) -> (pair sym any) !ffi
+    (cond
+      ((fx= fp 0) (unavailable name))
+      ((not (and (transfer-p count dtype comm) (redop-p op))) (invalid name))
+      (t (nccl-result api name
+           (call-c-fn (c-fn (c-ptr c-ptr u64 i32 i32 c-ptr c-ptr) -> i32) fp src dst count dtype op comm stream) nil))))
+
+  ;; Reduces count elements from every rank into every destination.
+  (def nccl-all-reduce ((api NcclApi) (src i64) (dst i64) (count int) (dtype i64) (op i64) (comm i64) (stream i64))
+    -> (pair sym any) !ffi
+    (unrooted-reduction api "ncclAllReduce" (ncclapi-all-reduce api) src dst count dtype op comm stream))
+
+  ;; Reduces count * nranks input elements, returning count elements per rank.
+  (def nccl-reduce-scatter ((api NcclApi) (src i64) (dst i64) (count int) (dtype i64) (op i64) (comm i64) (stream i64))
+    -> (pair sym any) !ffi
+    (unrooted-reduction api "ncclReduceScatter" (ncclapi-reduce-scatter api) src dst count dtype op comm stream))
+
+  ;; Enqueues count elements from the root to all ranks.
+  (def nccl-broadcast ((api NcclApi) (src i64) (dst i64) (count int) (dtype i64) (root i64) (comm i64) (stream i64))
+    -> (pair sym any) !ffi
+    (let ((fp (ncclapi-broadcast api)) (name "ncclBroadcast"))
+      (cond
+        ((fx= fp 0) (unavailable name))
+        ((not (and (transfer-p count dtype comm) (peer-p root))) (invalid name))
+        (t (nccl-result api name
+             (call-c-fn (c-fn (c-ptr c-ptr u64 i32 i32 c-ptr c-ptr) -> i32) fp src dst count dtype root comm stream) nil)))))
+
+  ;; Enqueues count reduced elements into the root's destination (other ranks may pass a null destination).
+  (def nccl-reduce ((api NcclApi) (src i64) (dst i64) (count int) (dtype i64) (op i64) (root i64) (comm i64) (stream i64))
+    -> (pair sym any) !ffi
+    (let ((fp (ncclapi-reduce api)) (name "ncclReduce"))
+      (cond
+        ((fx= fp 0) (unavailable name))
+        ((not (and (transfer-p count dtype comm) (redop-p op) (peer-p root))) (invalid name))
+        (t (nccl-result api name
+             (call-c-fn (c-fn (c-ptr c-ptr u64 i32 i32 i32 c-ptr c-ptr) -> i32)
+               fp src dst count dtype op root comm stream) nil)))))
+
+  ;; Enqueues an all-gather of count input elements per rank in rank order.
+  (def nccl-all-gather ((api NcclApi) (src i64) (dst i64) (count int) (dtype i64) (comm i64) (stream i64))
+    -> (pair sym any) !ffi
+    (let ((fp (ncclapi-all-gather api)) (name "ncclAllGather"))
+      (cond
+        ((fx= fp 0) (unavailable name))
+        ((not (transfer-p count dtype comm)) (invalid name))
+        (t (nccl-result api name
+             (call-c-fn (c-fn (c-ptr c-ptr u64 i32 c-ptr c-ptr) -> i32) fp src dst count dtype comm stream) nil)))))
+
+  ;; Enqueues a validated point-to-point operation without consulting NCCL error strings inside a group.
+  (def- p2p-status ((fp i64) (buf i64) (count int) (dtype i64) (peer i64) (comm i64) (stream i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u64 i32 i32 c-ptr c-ptr) -> i32) fp buf count dtype peer comm stream))
+
+  ;; Validates the scalar arguments for a standalone point-to-point operation.
+  (def- p2p ((api NcclApi) (name str) (fp i64) (buf i64) (count int) (dtype i64) (peer i64) (comm i64) (stream i64))
+    -> (pair sym any) !ffi
+    (cond
+      ((fx= fp 0) (unavailable name))
+      ((not (and (transfer-p count dtype comm) (peer-p peer))) (invalid name))
+      (t (nccl-result api name (p2p-status fp buf count dtype peer comm stream) nil))))
+
+  ;; Enqueues a send to peer; group with its matching operations when needed for progress.
+  (def nccl-send ((api NcclApi) (buf i64) (count int) (dtype i64) (peer i64) (comm i64) (stream i64)) -> (pair sym any) !ffi
+    (p2p api "ncclSend" (ncclapi-send api) buf count dtype peer comm stream))
+
+  ;; Enqueues a receive from peer.
+  (def nccl-recv ((api NcclApi) (buf i64) (count int) (dtype i64) (peer i64) (comm i64) (stream i64)) -> (pair sym any) !ffi
+    (p2p api "ncclRecv" (ncclapi-recv api) buf count dtype peer comm stream))
+
+  ;; Calls a parameterless NCCL group boundary.
+  (def- group-op ((api NcclApi) (name str) (fp i64)) -> (pair sym any) !ffi
+    (if (fx= fp 0) (unavailable name)
+      (nccl-result api name (call-c-fn (c-fn () -> i32) fp) nil)))
+
+  ;; Starts a group on this host thread.
+  (def nccl-group-start ((api NcclApi)) -> (pair sym any) !ffi
+    (group-op api "ncclGroupStart" (ncclapi-group-start api)))
+
+  ;; Ends the group on this host thread and submits its queued operations.
+  (def nccl-group-end ((api NcclApi)) -> (pair sym any) !ffi
+    (group-op api "ncclGroupEnd" (ncclapi-group-end api)))
+
+  ;; Enqueues one pair per peer (including self), deferring diagnostics until the group closes.
+  (def- all-to-all-loop ((send i64) (recv i64) (src i64) (dst i64) (step i64) (count int) (dtype i64)
+                         (comm i64) (stream i64) (peer i64) (world i64)) -> (pair str i64) !ffi
+    (if (fx= peer world) (cons "" 0)
+      (let ((sent (p2p-status send src count dtype peer comm stream)))
+        (if (not (fx= sent 0)) (cons "ncclSend" sent)
+          (let ((received (p2p-status recv dst count dtype peer comm stream)))
+            (if (not (fx= received 0)) (cons "ncclRecv" received)
+              (all-to-all-loop send recv (fx+ src step) (fx+ dst step) step count dtype comm stream (fx+ peer 1) world)))))))
+
+  ;; NCCL's grouped P2P implementation needs disjoint buffers. Widen before checking products and end addresses.
+  (def- all-to-all-extent-p ((src i64) (dst i64) (total int)) -> bool
+    (let ((src-end (+ src total)) (dst-end (+ dst total)))
+      (and (fx> src 0) (fx> dst 0) (<= src-end 1152921504606846975) (<= dst-end 1152921504606846975)
+           (or (<= src-end dst) (<= dst-end src)))))
+
+  ;; Exchanges count elements per peer, in rank order. Always attempts group-end after a successful start.
+  (def nccl-all-to-all ((api NcclApi) (src i64) (dst i64) (count int) (dtype i64) (comm i64) (stream i64))
+    -> (pair sym any) !ffi
+    (let ((name "ncclAllToAll"))
+      (cond
+        ((not (transfer-p count dtype comm)) (invalid name))
+        ((or (fx= (ncclapi-send api) 0) (fx= (ncclapi-recv api) 0)
+             (fx= (ncclapi-group-start api) 0) (fx= (ncclapi-group-end api) 0))
+         (unavailable "ncclSend/ncclRecv/ncclGroupStart/ncclGroupEnd"))
+        ((= count 0) (e/rt-ok nil))
+        (t (let ((size (nccl-comm-count api comm)))
+             (if (not (e/rt-ok? size)) size
+               (let* ((world (cdr size)) (step (* count (dtype-bytes dtype))))
+                 (if (not (and (fixnump step) (fx> world 0) (all-to-all-extent-p src dst (* step world)))) (invalid name)
+                   (let ((start (nccl-group-start api)))
+                     (if (not (e/rt-ok? start)) start
+                       (let* ((transfers (all-to-all-loop (ncclapi-send api) (ncclapi-recv api)
+                                           src dst (fx+ step 0) count dtype comm stream 0 world))
+                              (end (call-c-fn (c-fn () -> i32) (ncclapi-group-end api))))
+                         (if (fx= (cdr transfers) 0) (nccl-result api "ncclGroupEnd" end nil)
+                           (nccl-result api (car transfers) (cdr transfers) nil)))))))))))))
+
+  ;; Allocates device memory with NCCL's allocator, returning the raw device address.
+  (def nccl-mem-alloc ((api NcclApi) (bytes int)) -> (pair sym any) !ffi
+    (let ((fp (ncclapi-mem-alloc api)) (name "ncclMemAlloc"))
+      (cond
+        ((fx= fp 0) (unavailable name))
+        ((not (size-p bytes)) (invalid name))
+        (t (let ((out (dl/c-calloc 1 8)))
+             (if (fx= out 0) (scratch-oom name)
+               (let* ((rc (call-c-fn (c-fn (c-ptr u64) -> i32) fp out bytes)) (p (ffi-read-ptr out 0)))
+                 (dl/c-free out)
+                 (nccl-result api name rc p))))))))
+
+  ;; Frees device memory obtained from nccl-mem-alloc.
+  (def nccl-mem-free ((api NcclApi) (buf i64)) -> (pair sym any) !ffi
+    (pointer-op api "ncclMemFree" (ncclapi-mem-free api) buf))
+
+  ;; Registers a device buffer with a communicator and returns the registration handle.
+  (def nccl-comm-register ((api NcclApi) (comm i64) (buf i64) (bytes int)) -> (pair sym any) !ffi
+    (let ((fp (ncclapi-comm-register api)) (name "ncclCommRegister"))
+      (cond
+        ((fx= fp 0) (unavailable name))
+        ((or (fx= comm 0) (fx= buf 0) (not (size-p bytes))) (invalid name))
+        (t (let ((out (dl/c-calloc 1 8)))
+             (if (fx= out 0) (scratch-oom name)
+               (let* ((rc (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr) -> i32) fp comm buf bytes out))
+                      (reg (ffi-read-ptr out 0)))
+                 (dl/c-free out)
+                 (nccl-result api name rc reg))))))))
+
+  ;; Releases the registration before its communicator or backing buffer is destroyed.
+  (def nccl-comm-deregister ((api NcclApi) (comm i64) (reg i64)) -> (pair sym any) !ffi
+    (let ((fp (ncclapi-comm-deregister api)) (name "ncclCommDeregister"))
+      (cond
+        ((fx= fp 0) (unavailable name))
+        ((or (fx= comm 0) (fx= reg 0)) (invalid name))
+        (t (nccl-result api name (call-c-fn (c-fn (c-ptr c-ptr) -> i32) fp comm reg) nil))))))

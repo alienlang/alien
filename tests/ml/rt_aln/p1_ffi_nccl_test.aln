@@ -1,0 +1,359 @@
+;;; Native CPU-only NCCL ABI tests. Scalar mocks are ffi-callbacks and never touch CUDA.
+;;; The runner sets ALIEN_TEST_NCCL_RANK_DSO to the compiled by-value fixture.
+
+(import core.error :as e)
+(import ffi.dl_loader :as dl)
+(import ffi.nccl :as n)
+(import str :as s)
+
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+
+;; Fails without printing the suite marker; prints one line per successful assertion.
+(def- check ((label str) (ok bool)) -> nil (!io !try)
+  (if ok (progn (print (cat "[PASS] " label)) nil) (error (cat "[FAIL] " label))))
+
+;; Distinguishes recoverable runtime errors from raw NCCL statuses or FFI traps.
+(def- err-has ((r (pair sym any)) (code str) (needle str)) -> bool
+  (and (not (e/rt-ok? r)) (e/RtErr-p (cdr r)) (equal (e/rt-err-code r) code)
+       (s/contains (e/rt-err-msg r) needle)))
+
+;; Writes the test ID with embedded NULs and arbitrary bytes.
+(def- mock-id-loop ((out int) (i i64)) -> i64 !ffi
+  (if (fx= i 128) 0
+    (progn (ffi-write-u8 out i (fxand (fx* i 197) 255)) (mock-id-loop out (fx+ i 1)))))
+
+;; NCCL writes this ID to one 128-byte output cell.
+(def mock-id ((out int)) -> i64 !ffi (mock-id-loop out 0))
+
+;; The checker compares all positions, including the leading zero byte.
+(def- id-matches ((uid str) (i i64)) -> bool
+  (or (fx= i 128) (and (fx= (byte uid i) (fxand (fx* i 197) 255)) (id-matches uid (fx+ i 1)))))
+
+;; Writes only 4 bytes; a sign-extended 32-bit result must not be confused with a pointer.
+(def mock-version ((out int)) -> i64 !ffi (ffi-write-i32 out 0 22304) 0)
+
+;; Returns the borrowed C string for known statuses only after the group has closed.
+(def mock-text ((rc i64)) -> int !ffi
+  (if (and (or (fx= rc 4) (fx= rc 5)) (equal (group-state) "closed"))
+    (c-getenv "ALIEN_TEST_NCCL_TEXT") 0))
+
+;; Checks the optional device-list pointer and writes two opaque handles.
+(def mock-init-all ((out int) (count i64) (devs int)) -> i64 !ffi
+  (if (and (fx= count 2) (not (= devs 0)) (fx= (ffi-read-i32 devs 4) 3))
+    (progn (ffi-write-ptr out 0 101) (ffi-write-ptr out 8 202) 0)
+    4))
+
+;; The two lifecycle calls recognize distinct handles so swapping them fails the test.
+(def mock-destroy ((comm int)) -> i64 (if (= comm 101) 0 4))
+
+;; Distinct input handle makes abort distinguishable from destroy.
+(def mock-abort ((comm int)) -> i64 (if (= comm 202) 0 4))
+
+;; Tests nonzero async status in the output cell and a separate call failure.
+(def mock-async ((comm int) (out int)) -> i64 !ffi
+  (if (= comm 101) (progn (ffi-write-i32 out 0 7) 0) 4))
+
+;; The communicator used for grouped mocks has three ranks.
+(def mock-count ((comm int) (out int)) -> i64 !ffi (ffi-write-i32 out 0 3) 0)
+
+;; Writes a distinct rank to catch misordered symbol slots.
+(def mock-rank ((comm int) (out int)) -> i64 !ffi (ffi-write-i32 out 0 2) 0)
+
+;; Writes a distinct device ordinal to catch misordered symbol slots.
+(def mock-device ((comm int) (out int)) -> i64 !ffi (ffi-write-i32 out 0 9) 0)
+
+;; Verifies the signed split key and caller-supplied config pointer, including exclusion and malformed success.
+(def mock-split ((comm int) (color i64) (key i64) (out int) (config int)) -> i64 !ffi
+  (cond
+    ((not (and (= comm 101) (= key -2147483648) (= config 55))) 4)
+    ((fx= color 17) (ffi-write-ptr out 0 303) 0)
+    ((or (fx= color -1) (fx= color 16)) 0)
+    (t 4)))
+
+;; These values catch pointer, enum, stack argument and full-width size_t marshalling mistakes.
+(def- coll-args-p ((src int) (dst int) (count int) (dtype i64) (comm int) (stream int)) -> bool
+  (and (= src 1001) (= dst 2001) (= count 4294967301) (fx= dtype 9) (= comm 101) (= stream 401)))
+
+;; All-reduce and reduce-scatter expect distinct counts and operators.
+(def mock-all-reduce ((src int) (dst int) (count int) (dtype i64) (op i64) (comm int) (stream int)) -> i64
+  (if (and (coll-args-p src dst count dtype comm stream) (fx= op 4)) 0 4))
+
+;; Verifies that scatter forwards its per-rank count without multiplying it.
+(def mock-scatter ((src int) (dst int) (count int) (dtype i64) (op i64) (comm int) (stream int)) -> i64
+  (if (and (coll-args-p src dst count dtype comm stream) (fx= op 3)) 0 4))
+
+;; Verifies that broadcast forwards a root, not a reduction enum.
+(def mock-broadcast ((src int) (dst int) (count int) (dtype i64) (root i64) (comm int) (stream int)) -> i64
+  (if (and (coll-args-p src dst count dtype comm stream) (fx= root 11)) 0 4))
+
+;; Reduce puts both communicator and stream beyond the first six SysV argument registers.
+(def mock-reduce ((src int) (dst int) (count int) (dtype i64) (op i64) (root i64) (comm int) (stream int)) -> i64
+  (if (and (coll-args-p src dst count dtype comm stream) (fx= op 2) (fx= root 12)) 0 4))
+
+;; Verifies gather's shorter signature.
+(def mock-gather ((src int) (dst int) (count int) (dtype i64) (comm int) (stream int)) -> i64
+  (if (coll-args-p src dst count dtype comm stream) 0 4))
+
+;; Uses a process-local test cell for parameterless GroupStart/GroupEnd and their P2P callbacks.
+(def- group-state () -> str !ffi
+  (or (ffi-read-cstr (c-getenv "ALIEN_TEST_NCCL_GROUP") 64) ""))
+
+;; Enters the mock group only when no other group is open.
+(def mock-start () -> i64 !ffi
+  (if (equal (group-state) "closed") (c-setenv "ALIEN_TEST_NCCL_GROUP" "open" 1) 4))
+
+;; Records the group end after a successful start.
+(def mock-end () -> i64 !ffi
+  (if (equal (group-state) "open") (c-setenv "ALIEN_TEST_NCCL_GROUP" "closed" 1) 4))
+
+;; Group start fails without opening a group.
+(def mock-start-fail () -> i64 4)
+
+;; Reports a group flush error while recording that the close was attempted.
+(def mock-end-fail () -> i64 !ffi (mock-end) 5)
+
+;; Grouped operations must alternate send/recv, visit every peer, and take count * dtype-width strides.
+(def- p2p-mock ((buf int) (count int) (dtype i64) (peer i64) (comm int) (stream int) (recv bool)) -> i64 !ffi
+  (if (= stream 0)
+    (if (and (= comm 101) (= count 18446744073709551615) (fx= dtype 0) (fx= peer 7)
+             (= buf (if recv 2001 1001))) 0 4)
+    (let* ((base (if recv 8192 4096)) (index (fx+ (fx* peer 2) (if recv 1 0)))
+           (expected (fx+ base (fx* peer 12))))
+      (if (and (equal (group-state) "open") (= count 3) (fx= dtype 7) (= expected buf) (<= 0 peer) (< peer 3)
+               (fx= (ffi-read-i32 comm 0) index))
+        (if (or (and (= stream 42) (fx= index 2)) (and (= stream 43) (fx= index 3))) 4
+          (progn (ffi-write-i32 comm 0 (fx+ index 1)) 0))
+        4))))
+
+;; Adapts the send signature to the state-checking callback.
+(def mock-send ((buf int) (count int) (dtype i64) (peer i64) (comm int) (stream int)) -> i64 !ffi
+  (p2p-mock buf count dtype peer comm stream nil))
+
+;; Adapts the recv signature to the state-checking callback.
+(def mock-recv ((buf int) (count int) (dtype i64) (peer i64) (comm int) (stream int)) -> i64 !ffi
+  (p2p-mock buf count dtype peer comm stream t))
+
+;; The allocator must forward more than 32 bits of size and read a pointer-sized result.
+(def mock-alloc ((out int) (count int)) -> i64 !ffi
+  (if (= count 4294967303) (progn (ffi-write-ptr out 0 4294967311) 0) 4))
+
+;; Accepts only the pointer produced by the allocator.
+(def mock-free ((ptr int)) -> i64 (if (= ptr 4294967311) 0 4))
+
+;; Produces a separate registration handle.
+(def mock-register ((comm int) (ptr int) (count int) (out int)) -> i64 !ffi
+  (if (and (= comm 101) (= ptr 4294967311) (= count 4294967303))
+    (progn (ffi-write-ptr out 0 4294967323) 0) 4))
+
+;; Deregistration uses the registration, not the device pointer.
+(def mock-deregister ((comm int) (reg int)) -> i64
+  (if (and (= comm 101) (= reg 4294967323)) 0 4))
+
+;; Constructs a non-owning API from native callback pointers. Rank init uses the independent DSO fixture.
+(def- mock-api ((start i64) (end i64)) -> n/NcclApi !ffi
+  (n/make-ncclapi 0
+    (ffi-callback mock-version ((out c-ptr)) -> i32)
+    (ffi-callback mock-id ((out c-ptr)) -> i32) 0
+    (ffi-callback mock-init-all ((out c-ptr) (count i32) (devs c-ptr)) -> i32)
+    (ffi-callback mock-destroy ((comm c-ptr)) -> i32)
+    (ffi-callback mock-abort ((comm c-ptr)) -> i32)
+    (ffi-callback mock-async ((comm c-ptr) (out c-ptr)) -> i32)
+    (ffi-callback mock-count ((comm c-ptr) (out c-ptr)) -> i32)
+    (ffi-callback mock-rank ((comm c-ptr) (out c-ptr)) -> i32)
+    (ffi-callback mock-device ((comm c-ptr) (out c-ptr)) -> i32)
+    (ffi-callback mock-split ((comm c-ptr) (color i32) (key i32) (out c-ptr) (config c-ptr)) -> i32)
+    (ffi-callback mock-all-reduce ((src c-ptr) (dst c-ptr) (count u64) (dtype i32) (op i32) (comm c-ptr) (stream c-ptr)) -> i32)
+    (ffi-callback mock-broadcast ((src c-ptr) (dst c-ptr) (count u64) (dtype i32) (root i32) (comm c-ptr) (stream c-ptr)) -> i32)
+    (ffi-callback mock-reduce ((src c-ptr) (dst c-ptr) (count u64) (dtype i32) (op i32) (root i32) (comm c-ptr)
+                               (stream c-ptr)) -> i32)
+    (ffi-callback mock-gather ((src c-ptr) (dst c-ptr) (count u64) (dtype i32) (comm c-ptr) (stream c-ptr)) -> i32)
+    (ffi-callback mock-scatter ((src c-ptr) (dst c-ptr) (count u64) (dtype i32) (op i32) (comm c-ptr) (stream c-ptr)) -> i32)
+    (ffi-callback mock-send ((buf c-ptr) (count u64) (dtype i32) (peer i32) (comm c-ptr) (stream c-ptr)) -> i32)
+    (ffi-callback mock-recv ((buf c-ptr) (count u64) (dtype i32) (peer i32) (comm c-ptr) (stream c-ptr)) -> i32)
+    start end (ffi-callback mock-text ((rc i32)) -> c-ptr)
+    (ffi-callback mock-alloc ((out c-ptr) (count u64)) -> i32)
+    (ffi-callback mock-free ((ptr c-ptr)) -> i32)
+    (ffi-callback mock-register ((comm c-ptr) (ptr c-ptr) (count u64) (out c-ptr)) -> i32)
+    (ffi-callback mock-deregister ((comm c-ptr) (reg c-ptr)) -> i32)))
+
+;; NCCL 2 ABI constants and legacy RtDtype ordinals.
+(def- test-enums () -> nil (!io !try)
+  (check "NCCL datatype constants"
+    (equal (list (n/NCCL-INT8) (n/NCCL-UINT8) (n/NCCL-INT32) (n/NCCL-UINT32) (n/NCCL-INT64) (n/NCCL-UINT64)
+                 (n/NCCL-FLOAT16) (n/NCCL-FLOAT32) (n/NCCL-FLOAT64) (n/NCCL-BFLOAT16)) '(0 1 2 3 4 5 6 7 8 9)))
+  (check "NCCL reduction constants" (equal (list (n/NCCL-SUM) (n/NCCL-PROD) (n/NCCL-MAX) (n/NCCL-MIN) (n/NCCL-AVG)) '(0 1 2 3 4)))
+  (check "RT dtype mapping and unsupported bool"
+    (equal (list (n/rt-dtype->nccl-dtype -1) (n/rt-dtype->nccl-dtype 0) (n/rt-dtype->nccl-dtype 1)
+                 (n/rt-dtype->nccl-dtype 2) (n/rt-dtype->nccl-dtype 3) (n/rt-dtype->nccl-dtype 4)
+                 (n/rt-dtype->nccl-dtype 5) (n/rt-dtype->nccl-dtype 6) (n/rt-dtype->nccl-dtype 7)
+                 (n/rt-dtype->nccl-dtype 8) (n/rt-dtype->nccl-dtype 9) (n/rt-dtype->nccl-dtype 10))
+           '(-1 7 8 2 3 4 5 -1 6 9 1 -1)))
+  (check "UID and split ABI constants" (and (fx= (n/NCCL-UNIQUE-ID-BYTES) 128) (fx= (n/NCCL-SPLIT-NOCOLOR) -1))))
+
+;; Shows normal soname loading and forced fail-closed behavior without calling a real GPU driver.
+(def- test-loader () -> nil (!io !ffi !try)
+  (let ((system (n/nccl-load!)))
+    (check "system soname loads or returns a structured loader failure"
+      (if (e/rt-ok? system) (progn (n/nccl-unload! (cdr system)) t) (err-has system "ERR_NOT_FOUND" "libnccl.so.2"))))
+  (check "missing DSO fails closed" (err-has (n/nccl-load-from! "/dev/null/alien-nccl-missing.so")
+                                            "ERR_NOT_FOUND" "alien-nccl-missing.so"))
+  (check "incomplete DSO fails closed" (err-has (n/nccl-load-from! "libc.so.6") "ERR_NOT_FOUND" "ncclGetUniqueId"))
+  (check "loader rejects embedded NUL" (err-has (n/nccl-load-from! (cat "libc.so.6" (bytes-byte 0) "x"))
+                                               "ERR_INVALID_ARG" "NUL")))
+
+;; Each fixture export has a unique return code, including those with the same real NCCL signature.
+(def- verify-slots ((slots (list i64)) (id i64)) -> bool !ffi
+  (if (null slots) t
+    (let ((fp (car slots)))
+      (if (and (fx> fp 0) (fx= (call-c-fn (c-fn () -> i32) fp) id))
+        (verify-slots (cdr slots) (fx+ id 1))
+        (error (cat "wrong NCCL binding for stub " (str id)))))))
+
+;; Load the full symbol surface through the production loader, not the callback constructor.
+(def- test-loaded-api () -> nil (!io !ffi !try)
+  (let* ((dir (or (ffi-read-cstr (c-getenv "ALIEN_TEST_FFI_FIXTURES") 4096) (error "missing FFI fixtures")))
+         (api (e/rt-val (n/nccl-load-from! (cat dir "/nccl.so")))))
+    (match api
+      ((n/NcclApi h version uid init-rank init-all destroy abort async count rank device split all-reduce broadcast reduce
+                  gather scatter send recv start end err alloc free register deregister)
+       (let ((init (e/rt-val (dl/dl-sym-req h "alien_lib_init")))
+             (detach (e/rt-val (dl/dl-sym-req h "alien_lib_thread_detach")))
+             (shutdown (e/rt-val (dl/dl-sym-req h "alien_lib_shutdown"))))
+         (check "all 25 NCCL slots bind in exact order"
+           (and (fx= (call-c-fn (c-fn () -> i32) init) 0)
+                (verify-slots (list version uid init-rank init-all destroy abort async count rank device split all-reduce broadcast
+                                     reduce gather scatter send recv start end err alloc free register deregister) 36)))
+         (check "NCCL stub runtime shuts down"
+           (and (fx= (call-c-fn (c-fn () -> i32) detach) 0) (fx= (call-c-fn (c-fn () -> i32) shutdown) 0)))
+         (n/nccl-unload! api))))))
+
+;; Crosses a genuinely by-value C ABI and exercises successful loading of an older, baseline-only DSO.
+(def- test-rank-oracle () -> nil (!io !ffi !try)
+  (let ((p (c-getenv "ALIEN_TEST_NCCL_RANK_DSO")))
+    (if (= p 0)
+      (progn (print "[SKIP] rank ABI: ALIEN_TEST_NCCL_RANK_DSO not set") nil)
+      (let* ((path (or (ffi-read-cstr p 4096) "")) (h (e/rt-val (dl/dl-open-first (list path) 2)))
+             (init (e/rt-val (dl/dl-sym-req h "alien_lib_init")))
+             (detach (e/rt-val (dl/dl-sym-req h "alien_lib_thread_detach")))
+             (shutdown (e/rt-val (dl/dl-sym-req h "alien_lib_shutdown")))
+             (api (e/rt-val (n/nccl-load-from! path))))
+        (check "baseline NCCL DSO accepted" (fx= (call-c-fn (c-fn () -> i32) init) 0))
+        (check "optional symbol rejected without a call"
+          (err-has (n/nccl-send api 1001 1 0 0 101 0) "ERR_NOT_FOUND" "ncclSend"))
+        (check "all-to-all requires every group entry before doing work"
+          (err-has (n/nccl-all-to-all api 1001 2001 1 0 101 0) "ERR_NOT_FOUND" "ncclGroupEnd"))
+        (let ((uid (e/rt-val (n/nccl-get-unique-id api))))
+          (check "UID from loaded DSO" (and (fx= (len uid) 128) (id-matches uid 0)))
+          (check "invalid rank request rejected before ABI call"
+            (and (err-has (n/nccl-comm-init-rank api 37 "short" 29) "ERR_INVALID_ARG" "ncclCommInitRank")
+                 (err-has (n/nccl-comm-init-rank api 37 uid 37) "ERR_INVALID_ARG" "ncclCommInitRank")))
+          (let ((result (n/nccl-comm-init-rank api 37 uid 29)))
+            (if (err-has result "ERR_NOT_FOUND" "libffi.so.8")
+              (print "[SKIP] rank ABI: libffi.so.8 not found")
+              (progn
+                (check "by-value rank initialization" (equal result '(ok . 305419896)))
+                (check "destroy real ABI oracle handle" (equal (n/nccl-comm-destroy api 305419896) '(ok)))
+                (check "rank ABI forwards distinct result on corrupt UID"
+                  (err-has (n/nccl-comm-init-rank api 37 (cat (sub uid 0 127) (bytes-byte 0)) 29)
+                           "ERR_DIST_NCCL" "ncclCommInitRank: NCCL status 4"))))))
+        (n/nccl-unload! api)
+        (check "rank DSO shutdown"
+          (and (fx= (call-c-fn (c-fn () -> i32) detach) 0)
+               (fx= (call-c-fn (c-fn () -> i32) shutdown) 0)))
+        (dl/dl-close h)))))
+
+;; Exercises communicator lifecycle, outputs and optional memory APIs via callbacks.
+(def- test-comm ((api n/NcclApi)) -> nil (!io !ffi !try)
+  (let ((uid (e/rt-val (n/nccl-get-unique-id api))) (out (dl/c-calloc 1 24)))
+    (check "version" (equal (n/nccl-get-version api) '(ok . 22304)))
+    (check "binary UID callback" (and (fx= (len uid) 128) (id-matches uid 0)))
+    (check "test init-all allocation" (not (fx= out 0)))
+    (ffi-write-i32 out 20 3)
+    (check "init all writes two output handles" (and (equal (n/nccl-comm-init-all api out 2 (ffi-ptr-add out 16)) '(ok))
+                                                   (= (ffi-read-ptr out 0) 101) (= (ffi-read-ptr out 8) 202)))
+    (dl/c-free out)
+    (check "destroy callback" (equal (n/nccl-comm-destroy api 101) '(ok)))
+    (check "abort callback" (equal (n/nccl-comm-abort api 202) '(ok)))
+    (check "async status is the success payload" (equal (n/nccl-comm-async-error api 101) '(ok . 7)))
+    (check "async query call error is not an async status payload"
+      (err-has (n/nccl-comm-async-error api 202) "ERR_DIST_NCCL" "NCCL status 4: callback error"))
+    (check "comm count" (equal (n/nccl-comm-count api 101) '(ok . 3)))
+    (check "comm rank" (equal (n/nccl-comm-user-rank api 101) '(ok . 2)))
+    (check "comm device" (equal (n/nccl-comm-cu-device api 101) '(ok . 9)))
+    (check "comm split passes signed key and config" (equal (n/nccl-comm-split api 101 17 -2147483648 55) '(ok . 303)))
+    (check "comm split no-color is a successful NULL" (equal (n/nccl-comm-split api 101 -1 -2147483648 55) '(ok . 0)))
+    (check "comm split rejects null included handle"
+      (err-has (n/nccl-comm-split api 101 16 -2147483648 55) "ERR_DIST_NCCL" "null communicator"))
+    (check "error string" (equal (n/nccl-error-string api 4) '(ok . "callback error")))
+    (check "error string NULL" (err-has (n/nccl-error-string api 7) "ERR_DIST_NCCL" "no text"))
+    (check "mem alloc" (equal (n/nccl-mem-alloc api 4294967303) '(ok . 4294967311)))
+    (check "mem free" (equal (n/nccl-mem-free api 4294967311) '(ok)))
+    (check "comm register" (equal (n/nccl-comm-register api 101 4294967311 4294967303) '(ok . 4294967323)))
+    (check "comm deregister" (equal (n/nccl-comm-deregister api 101 4294967323) '(ok)))))
+
+;; Exercises every collective and both P2P signatures, with a count beyond 32 bits.
+(def- test-collectives ((api n/NcclApi)) -> nil (!io !ffi !try)
+  (check "all-reduce" (equal (n/nccl-all-reduce api 1001 2001 4294967301 9 4 101 401) '(ok)))
+  (check "broadcast" (equal (n/nccl-broadcast api 1001 2001 4294967301 9 11 101 401) '(ok)))
+  (check "reduce" (equal (n/nccl-reduce api 1001 2001 4294967301 9 2 12 101 401) '(ok)))
+  (check "all-gather" (equal (n/nccl-all-gather api 1001 2001 4294967301 9 101 401) '(ok)))
+  (check "reduce-scatter" (equal (n/nccl-reduce-scatter api 1001 2001 4294967301 9 3 101 401) '(ok)))
+  (check "send uses full size_t and the default stream" (equal (n/nccl-send api 1001 18446744073709551615 0 7 101 0) '(ok)))
+  (check "recv uses full size_t and the default stream" (equal (n/nccl-recv api 2001 18446744073709551615 0 7 101 0) '(ok)))
+  (check "reject count beyond size_t" (err-has (n/nccl-send api 1001 18446744073709551616 0 7 101 0) "ERR_INVALID_ARG" "ncclSend"))
+  (check "reject negative count" (err-has (n/nccl-all-gather api 1001 2001 -1 9 101 401) "ERR_INVALID_ARG" "ncclAllGather"))
+  (check "reject invalid dtype/op/root before C narrowing"
+    (and (err-has (n/nccl-broadcast api 1001 2001 1 10 1 101 401) "ERR_INVALID_ARG" "ncclBroadcast")
+         (err-has (n/nccl-all-reduce api 1001 2001 1 9 5 101 401) "ERR_INVALID_ARG" "ncclAllReduce")
+         (err-has (n/nccl-reduce api 1001 2001 1 9 2 2147483648 101 401) "ERR_INVALID_ARG" "ncclReduce"))))
+
+;; Checks group ordering, exact buffer strides, error precedence and close-on-error.
+(def- test-groups ((api n/NcclApi) (start i64) (end i64) (cell i64)) -> nil (!io !ffi !try)
+  (check "group start opens group" (and (equal (n/nccl-group-start api) '(ok)) (equal (group-state) "open")))
+  (check "group end closes group" (and (equal (n/nccl-group-end api) '(ok)) (equal (group-state) "closed")))
+  (check "all-to-all submits send/recv pairs for all peers before closing"
+    (and (equal (n/nccl-all-to-all api 4096 8192 3 7 cell 41) '(ok))
+         (fx= (ffi-read-i32 cell 0) 6) (equal (group-state) "closed")))
+  (ffi-write-i32 cell 0 0)
+  (check "zero all-to-all does not submit work" (and (equal (n/nccl-all-to-all api 0 0 0 7 cell 41) '(ok))
+                                                     (fx= (ffi-read-i32 cell 0) 0) (equal (group-state) "closed")))
+  (check "all-to-all rejects overlapping buffers and overflow"
+    (and (err-has (n/nccl-all-to-all api 4096 4112 3 7 cell 41) "ERR_INVALID_ARG" "ncclAllToAll")
+         (err-has (n/nccl-all-to-all api 4096 8192 18446744073709551615 8 cell 41) "ERR_INVALID_ARG" "ncclAllToAll")
+         (err-has (n/nccl-all-to-all api 1152921504606846970 8192 3 7 cell 41) "ERR_INVALID_ARG" "ncclAllToAll")
+         (fx= (ffi-read-i32 cell 0) 0) (equal (group-state) "closed")))
+  (let ((bad-start (mock-api (ffi-callback mock-start-fail () -> i32) end))
+        (bad-end (mock-api start (ffi-callback mock-end-fail () -> i32))))
+    (check "all-to-all does not send or end after group-start failure"
+      (and (err-has (n/nccl-all-to-all bad-start 4096 8192 3 7 cell 41) "ERR_DIST_NCCL" "ncclGroupStart: NCCL status 4")
+           (fx= (ffi-read-i32 cell 0) 0) (equal (group-state) "closed")))
+    (check "all-to-all closes on first transfer failure and keeps its error despite end failure"
+      (and (err-has (n/nccl-all-to-all bad-end 4096 8192 3 7 cell 42) "ERR_DIST_NCCL" "ncclSend: NCCL status 4: callback error")
+           (fx= (ffi-read-i32 cell 0) 2) (equal (group-state) "closed")))
+    (ffi-write-i32 cell 0 0)
+    (check "all-to-all closes after a receive failure"
+      (and (err-has (n/nccl-all-to-all api 4096 8192 3 7 cell 43) "ERR_DIST_NCCL" "ncclRecv: NCCL status 4: callback error")
+           (fx= (ffi-read-i32 cell 0) 3) (equal (group-state) "closed")))
+    (ffi-write-i32 cell 0 0)
+    (check "all-to-all reports group-end failure after successful submissions"
+      (and (err-has (n/nccl-all-to-all bad-end 4096 8192 3 7 cell 41) "ERR_DIST_NCCL" "ncclGroupEnd: NCCL status 5")
+           (fx= (ffi-read-i32 cell 0) 6) (equal (group-state) "closed")))))
+
+;; Runs all native CPU checks. The exact marker is also checked by the ML runner.
+(def main () -> i64 (!io !ffi !try)
+  (test-enums)
+  (test-loader)
+  (test-loaded-api)
+  (test-rank-oracle)
+  (let* ((start (ffi-callback mock-start () -> i32)) (end (ffi-callback mock-end () -> i32))
+         (api (mock-api start end)) (cell (dl/c-calloc 1 4)))
+    (check "mock fixture initialized"
+      (and (not (fx= cell 0)) (fx= (c-setenv "ALIEN_TEST_NCCL_TEXT" "callback error" 1) 0)
+           (fx= (c-setenv "ALIEN_TEST_NCCL_GROUP" "closed" 1) 0)))
+    (test-comm api)
+    (test-collectives api)
+    (test-groups api start end cell)
+    (dl/c-free cell))
+  (print "P1_FFI_NCCL_TEST_PASSED")
+  0)

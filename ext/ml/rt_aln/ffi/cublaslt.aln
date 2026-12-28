@@ -1,0 +1,565 @@
+;;; Native Linux LP64 cuBLAS/cuBLASLt boundary. Link with --link-exe and --link-lib dl.
+;;; No CUDA SDK or NVIDIA link dependency. Raw handles, device pointers and host buffers are caller-owned.
+(module ffi.cublaslt
+  (export CublasLtApi make-cublasltapi cublasltapi-p
+          cublasltapi-cb-create cublasltapi-cb-destroy cublasltapi-cb-set-stream cublasltapi-cb-set-math-mode
+          cublasltapi-cb-set-workspace cublasltapi-cb-gemm-ex cublasltapi-cb-gemm-strided-batched-ex
+          cublasltapi-cb-sgemm cublasltapi-cb-dgemm cublasltapi-cb-sgemm-strided-batched cublasltapi-cb-dgemm-strided-batched
+          cublasltapi-get-version cublasltapi-transform-create cublasltapi-transform-destroy
+          cublasltapi-transform-set cublasltapi-transform cublasltapi-algo-check cublasltapi-algo-config-get
+          cublasltapi-algo-config-set cublasltapi-algo-get-ids cublasltapi-algo-init cublasltapi-algo-cap-get
+          CUDA_R_32F CUDA_R_64F CUDA_R_16F CUDA_R_8I CUDA_R_32I CUDA_R_16BF CUDA_R_8F_E4M3 CUDA_R_8F_E5M2 CUDA_R_4F_E2M1
+          CUBLAS_OP_N CUBLAS_OP_T CUBLAS_OP_C CUBLAS_COMPUTE_32F CUBLAS_COMPUTE_32F_PEDANTIC CUBLAS_COMPUTE_64F
+          CUBLAS_COMPUTE_32I CUBLAS_COMPUTE_32F_FAST_TF32 CUBLAS_DEFAULT_MATH CUBLAS_PEDANTIC_MATH
+          CUBLAS_GEMM_DEFAULT CUBLAS_GEMM_DEFAULT_TENSOR_OP
+          CUBLASLT_MATMUL_DESC_TRANSA CUBLASLT_MATMUL_DESC_TRANSB CUBLASLT_MATMUL_DESC_EPILOGUE
+          CUBLASLT_MATMUL_DESC_BIAS_POINTER CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD
+          CUBLASLT_MATMUL_DESC_A_SCALE_POINTER CUBLASLT_MATMUL_DESC_B_SCALE_POINTER CUBLASLT_MATMUL_DESC_C_SCALE_POINTER
+          CUBLASLT_MATMUL_DESC_D_SCALE_POINTER CUBLASLT_MATMUL_DESC_AMAX_D_POINTER CUBLASLT_MATMUL_DESC_FAST_ACCUM
+          CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE CUBLASLT_MATMUL_DESC_A_SCALE_MODE CUBLASLT_MATMUL_DESC_B_SCALE_MODE
+          CUBLASLT_MATRIX_SCALE_SCALAR_32F CUBLASLT_MATRIX_SCALE_VEC16_UE4M3 CUBLASLT_MATRIX_SCALE_VEC32_UE8M0
+          CUBLASLT_MATRIX_SCALE_OUTER_VEC_32F
+          CUBLASLT_MATRIX_LAYOUT_TYPE CUBLASLT_MATRIX_LAYOUT_ORDER CUBLASLT_MATRIX_LAYOUT_ROWS CUBLASLT_MATRIX_LAYOUT_COLS
+          CUBLASLT_MATRIX_LAYOUT_LD CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET
+          CUBLASLT_MATRIX_LAYOUT_PLANE_OFFSET CUBLASLT_ORDER_COL CUBLASLT_ORDER_ROW
+          CUBLASLT_EPILOGUE_DEFAULT CUBLASLT_EPILOGUE_RELU CUBLASLT_EPILOGUE_BIAS CUBLASLT_EPILOGUE_RELU_BIAS
+          CUBLASLT_EPILOGUE_RELU_AUX_BIAS CUBLASLT_EPILOGUE_GELU CUBLASLT_EPILOGUE_GELU_BIAS
+          CUBLASLT_EPILOGUE_GELU_AUX_BIAS CUBLASLT_EPILOGUE_DRELU_BGRAD CUBLASLT_EPILOGUE_DGELU_BGRAD
+          CUBLASLT_EPILOGUE_BGRADB CUBLASLT_EPILOGUE_BGRADA CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES
+          CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK CUBLASLT_MATRIX_TRANSFORM_DESC_TRANSA
+          cublaslt-heuristic-bytes cublaslt-heuristic-workspace-offset cublaslt-heuristic-state-offset
+          cublaslt-null-api cublaslt-load! cublaslt-load-for-driver! cublaslt-load-from! cublaslt-unload!
+          cublaslt-create cublaslt-destroy cublaslt-matmul-desc-create cublaslt-matmul-desc-destroy
+          cublaslt-matmul-desc-set-i8! cublaslt-matmul-desc-set-i32! cublaslt-matmul-desc-set-i64! cublaslt-matmul-desc-set-ptr!
+          cublaslt-layout-create cublaslt-layout-destroy cublaslt-layout-set-i32! cublaslt-layout-set-i64!
+          cublaslt-pref-create cublaslt-pref-destroy cublaslt-pref-set-u64! cublaslt-pref-set-u32!
+          cublaslt-algo-get-heuristic cublaslt-matmul cublaslt-gemm-f32! cublaslt-gemm-typed!)
+  (import core.error :as rt)
+  (import ffi.dl_loader :as dl)
+
+  ;; Keep the close status for explicit unload; lookup and host allocation use the shared boundary.
+  (extern-c lt-dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+  ;; Loaded libraries and their function addresses. Zero denotes an absent optional export.
+  (struct CublasLtApi
+    (lt-lib i64) (cb-lib i64)
+    (create i64) (destroy i64) (matmul i64)
+    (desc-create i64) (desc-destroy i64) (desc-set i64)
+    (layout-create i64) (layout-destroy i64) (layout-set i64)
+    (pref-create i64) (pref-destroy i64) (pref-set i64) (heuristic i64)
+    (transform-create i64) (transform-destroy i64) (transform-set i64) (transform i64)
+    (algo-check i64) (algo-config-get i64) (algo-config-set i64) (algo-get-ids i64)
+    (algo-init i64) (algo-cap-get i64) (get-version i64)
+    (cb-create i64) (cb-destroy i64) (cb-set-stream i64) (cb-set-math-mode i64)
+    (cb-sgemm i64) (cb-dgemm i64) (cb-sgemm-strided-batched i64) (cb-dgemm-strided-batched i64)
+    (cb-set-workspace i64) (cb-gemm-ex i64) (cb-gemm-strided-batched-ex i64))
+
+  ;; CUDA binary32 element or scale type.
+  (def CUDA_R_32F () -> i64 0)
+  ;; CUDA binary64 element type.
+  (def CUDA_R_64F () -> i64 1)
+  ;; CUDA binary16 element type.
+  (def CUDA_R_16F () -> i64 2)
+  ;; CUDA signed byte element type.
+  (def CUDA_R_8I () -> i64 3)
+  ;; CUDA signed int element type.
+  (def CUDA_R_32I () -> i64 10)
+  ;; CUDA bfloat16 element type.
+  (def CUDA_R_16BF () -> i64 14)
+  ;; CUDA FP8 E4M3 element type.
+  (def CUDA_R_8F_E4M3 () -> i64 28)
+  ;; CUDA FP8 E5M2 element type.
+  (def CUDA_R_8F_E5M2 () -> i64 29)
+  ;; CUDA packed FP4 E2M1 element type.
+  (def CUDA_R_4F_E2M1 () -> i64 33)
+
+  ;; Leave the operand untransposed.
+  (def CUBLAS_OP_N () -> i64 0)
+  ;; Transpose the operand.
+  (def CUBLAS_OP_T () -> i64 1)
+  ;; Conjugate-transpose the operand.
+  (def CUBLAS_OP_C () -> i64 2)
+  ;; Accumulate in binary32.
+  (def CUBLAS_COMPUTE_32F () -> i64 68)
+  ;; Require pedantic binary32 compute.
+  (def CUBLAS_COMPUTE_32F_PEDANTIC () -> i64 69)
+  ;; Accumulate in binary64.
+  (def CUBLAS_COMPUTE_64F () -> i64 70)
+  ;; Accumulate in int32.
+  (def CUBLAS_COMPUTE_32I () -> i64 72)
+  ;; Permit TF32 inputs for binary32 accumulation.
+  (def CUBLAS_COMPUTE_32F_FAST_TF32 () -> i64 77)
+  ;; Classic cuBLAS default math mode.
+  (def CUBLAS_DEFAULT_MATH () -> i64 0)
+  ;; Classic cuBLAS pedantic math mode.
+  (def CUBLAS_PEDANTIC_MATH () -> i64 2)
+  ;; Classic cuBLAS default algorithm.
+  (def CUBLAS_GEMM_DEFAULT () -> i64 -1)
+  ;; Classic cuBLAS legacy tensor-op algorithm selector.
+  (def CUBLAS_GEMM_DEFAULT_TENSOR_OP () -> i64 99)
+
+  ;; Matmul A transpose attribute (i32).
+  (def CUBLASLT_MATMUL_DESC_TRANSA () -> i64 3)
+  ;; Matmul B transpose attribute (i32).
+  (def CUBLASLT_MATMUL_DESC_TRANSB () -> i64 4)
+  ;; Matmul epilogue selector (i32).
+  (def CUBLASLT_MATMUL_DESC_EPILOGUE () -> i64 7)
+  ;; Bias device address, passed by reference.
+  (def CUBLASLT_MATMUL_DESC_BIAS_POINTER () -> i64 8)
+  ;; Auxiliary epilogue device address, passed by reference.
+  (def CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER () -> i64 11)
+  ;; Auxiliary epilogue leading dimension (i64).
+  (def CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD () -> i64 12)
+  ;; Device scale address for A.
+  (def CUBLASLT_MATMUL_DESC_A_SCALE_POINTER () -> i64 17)
+  ;; Device scale address for B.
+  (def CUBLASLT_MATMUL_DESC_B_SCALE_POINTER () -> i64 18)
+  ;; Device scale address for C.
+  (def CUBLASLT_MATMUL_DESC_C_SCALE_POINTER () -> i64 19)
+  ;; Device scale address for D.
+  (def CUBLASLT_MATMUL_DESC_D_SCALE_POINTER () -> i64 20)
+  ;; Device address for D absolute maximum output.
+  (def CUBLASLT_MATMUL_DESC_AMAX_D_POINTER () -> i64 21)
+  ;; Fast FP8 accumulation switch (i8).
+  (def CUBLASLT_MATMUL_DESC_FAST_ACCUM () -> i64 25)
+  ;; Bias element type (i32).
+  (def CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE () -> i64 26)
+  ;; A scale geometry selector (i32).
+  (def CUBLASLT_MATMUL_DESC_A_SCALE_MODE () -> i64 31)
+  ;; B scale geometry selector (i32).
+  (def CUBLASLT_MATMUL_DESC_B_SCALE_MODE () -> i64 32)
+
+  ;; One binary32 scale per tensor.
+  (def CUBLASLT_MATRIX_SCALE_SCALAR_32F () -> i64 0)
+  ;; An unsigned E4M3 scale for each block of 16 elements.
+  (def CUBLASLT_MATRIX_SCALE_VEC16_UE4M3 () -> i64 1)
+  ;; An unsigned E8M0 scale for each block of 32 elements.
+  (def CUBLASLT_MATRIX_SCALE_VEC32_UE8M0 () -> i64 2)
+  ;; Binary32 scales along the outer dimension.
+  (def CUBLASLT_MATRIX_SCALE_OUTER_VEC_32F () -> i64 3)
+
+  ;; CUDA element type attribute (i32).
+  (def CUBLASLT_MATRIX_LAYOUT_TYPE () -> i64 0)
+  ;; Matrix storage order attribute (i32).
+  (def CUBLASLT_MATRIX_LAYOUT_ORDER () -> i64 1)
+  ;; Stored row count attribute (u64).
+  (def CUBLASLT_MATRIX_LAYOUT_ROWS () -> i64 2)
+  ;; Stored column count attribute (u64).
+  (def CUBLASLT_MATRIX_LAYOUT_COLS () -> i64 3)
+  ;; Leading dimension attribute (i64).
+  (def CUBLASLT_MATRIX_LAYOUT_LD () -> i64 4)
+  ;; Strided batch count attribute (i32).
+  (def CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT () -> i64 5)
+  ;; Stride between matrices in a batch (i64).
+  (def CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET () -> i64 6)
+  ;; Byte separation between complex planes (i64).
+  (def CUBLASLT_MATRIX_LAYOUT_PLANE_OFFSET () -> i64 7)
+  ;; Standard column-major storage, the layout constructor's default.
+  (def CUBLASLT_ORDER_COL () -> i64 0)
+  ;; Standard row-major storage.
+  (def CUBLASLT_ORDER_ROW () -> i64 1)
+
+  ;; No postprocessing after accumulation.
+  (def CUBLASLT_EPILOGUE_DEFAULT () -> i64 1)
+  ;; ReLU activation.
+  (def CUBLASLT_EPILOGUE_RELU () -> i64 2)
+  ;; Bias addition.
+  (def CUBLASLT_EPILOGUE_BIAS () -> i64 4)
+  ;; Bias then ReLU.
+  (def CUBLASLT_EPILOGUE_RELU_BIAS () -> i64 6)
+  ;; Bias then ReLU, saving its auxiliary mask.
+  (def CUBLASLT_EPILOGUE_RELU_AUX_BIAS () -> i64 134)
+  ;; GELU activation.
+  (def CUBLASLT_EPILOGUE_GELU () -> i64 32)
+  ;; Bias then GELU.
+  (def CUBLASLT_EPILOGUE_GELU_BIAS () -> i64 36)
+  ;; Bias then GELU, saving its input for backward.
+  (def CUBLASLT_EPILOGUE_GELU_AUX_BIAS () -> i64 164)
+  ;; ReLU backward with bias gradient.
+  (def CUBLASLT_EPILOGUE_DRELU_BGRAD () -> i64 152)
+  ;; GELU backward with bias gradient.
+  (def CUBLASLT_EPILOGUE_DGELU_BGRAD () -> i64 208)
+  ;; The legacy row-major runtime swaps A and B; these names describe the vendor operands.
+  ;; Bias gradient for the B operand in vendor ABI (bit 9).
+  (def CUBLASLT_EPILOGUE_BGRADB () -> i64 512)
+  ;; Bias gradient for the A operand in vendor ABI (bit 8).
+  (def CUBLASLT_EPILOGUE_BGRADA () -> i64 256)
+  ;; Maximum permitted scratch in bytes (u64).
+  (def CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES () -> i64 1)
+  ;; Allowed split-K reduction schemes (u32).
+  (def CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK () -> i64 3)
+  ;; Matrix transform A transpose selector (i32).
+  (def CUBLASLT_MATRIX_TRANSFORM_DESC_TRANSA () -> i64 2)
+
+  ;; Native heuristic entry: uint64_t algo[8], size_t workspace, i32 state, f32 waves, i32 reserved[4].
+  (def cublaslt-heuristic-bytes () -> i64 96)
+  ;; Byte offset of the required workspace size.
+  (def cublaslt-heuristic-workspace-offset () -> i64 64)
+  ;; Byte offset of the candidate's CUBLAS_STATUS, distinct from the query's status.
+  (def cublaslt-heuristic-state-offset () -> i64 72)
+
+  ;; Only successful calls may return a value; preserve the original vendor error status.
+  (def- lt-status ((name str) (status i64) (value any)) -> (pair sym any)
+    (if (= status 0) (rt/rt-ok value) (rt/rt-err (rt/ERR-CUDA) (cat name " failed: status=" (str status)))))
+
+  ;; Check ABI narrowing before it can trap inside call-c-fn or a memory write.
+  (def- fits-i32? ((value i64)) -> bool (and (>= value -2147483648) (<= value 2147483647)))
+
+  ;; Distinguish argument rejection from a vendor call error.
+  (def- bad-arg ((name str)) -> (pair sym any) (rt/rt-err (rt/ERR-INVALID-ARG) (cat name ": invalid argument")))
+
+  ;; Missing optional or mock functions must never be called through a null address.
+  (def- missing-symbol ((name str)) -> (pair sym any) (rt/rt-err "ERR_NO_SYMBOL" (cat "missing " name)))
+
+  ;; Only the first required entries in each list gate availability; the rest are extensions.
+  (def- lt-symbols () -> (list str)
+    '("cublasLtCreate" "cublasLtDestroy" "cublasLtMatmul"
+      "cublasLtMatmulDescCreate" "cublasLtMatmulDescDestroy" "cublasLtMatmulDescSetAttribute"
+      "cublasLtMatrixLayoutCreate" "cublasLtMatrixLayoutDestroy" "cublasLtMatrixLayoutSetAttribute"
+      "cublasLtMatmulPreferenceCreate" "cublasLtMatmulPreferenceDestroy" "cublasLtMatmulPreferenceSetAttribute"
+      "cublasLtMatmulAlgoGetHeuristic"
+      "cublasLtMatrixTransformDescCreate" "cublasLtMatrixTransformDescDestroy"
+      "cublasLtMatrixTransformDescSetAttribute" "cublasLtMatrixTransform"
+      "cublasLtMatmulAlgoCheck" "cublasLtMatmulAlgoConfigGetAttribute" "cublasLtMatmulAlgoConfigSetAttribute"
+      "cublasLtMatmulAlgoGetIds" "cublasLtMatmulAlgoInit" "cublasLtMatmulAlgoCapGetAttribute" "cublasLtGetVersion"))
+
+  ;; Classic cuBLAS may be absent independently; legacy and extended exports are kept distinct.
+  (def- cb-symbols () -> (list str)
+    '("cublasCreate_v2" "cublasDestroy_v2" "cublasSetStream_v2" "cublasSetMathMode"
+      "cublasSgemm_v2" "cublasDgemm_v2" "cublasSgemmStridedBatched" "cublasDgemmStridedBatched"
+      "cublasSetWorkspace_v2" "cublasGemmEx" "cublasGemmStridedBatchedEx"))
+
+  ;; Resolve in ABI table order and report the first absent mandatory export.
+  (def- resolve-symbols ((lib i64) (names (list str)) (required i64) (acc (list i64))) -> (pair sym any) !ffi
+    (if (null names)
+      (cons 'ok (reverse acc))
+      (let ((fp (dl/dl-sym lib (car names))))
+        (if (and (= fp 0) (> required 0))
+          (missing-symbol (car names))
+          (resolve-symbols lib (cdr names) (- required 1) (cons fp acc))))))
+
+  ;; RTLD_NOW | RTLD_NODELETE on Linux: CUDA teardown hooks can run after our last dlclose.
+  (def- open-api ((path str) (names (list str)) (required i64)) -> (pair sym any) !ffi
+    (let ((opened (dl/dl-open-first (list path) 4098)))
+      (if (eq (car opened) 'err)
+        (if (equal (rt/rt-err-code opened) (rt/ERR-NOT-FOUND))
+          (rt/rt-err "ERR_DLOPEN" (rt/rt-err-msg opened)) opened)
+        (let* ((lib (cdr opened)) (r (resolve-symbols lib names required nil)))
+          (if (eq (car r) 'ok)
+            (rt/rt-ok (cons lib (cdr r)))
+            (progn (dl/dl-close lib) r))))))
+
+  ;; Try each soname until one provides the required API.
+  (def- open-first ((paths (list str)) (names (list str)) (required i64) (previous (pair sym any))) -> (pair sym any) !ffi
+    (if (null paths)
+      previous
+      (let ((r (open-api (car paths) names required)))
+        (if (eq (car r) 'ok) r
+          (open-first (cdr paths) names required
+            (if (equal (rt/rt-err-code r) "ERR_NO_SYMBOL") r previous))))))
+
+  ;; Pack exactly the slots above into the typed record. An absent classic library has no live addresses.
+  (def- assemble-api ((lt (list i64)) (cb (list i64))) -> (pair sym any)
+    (let ((l (apply vec lt))
+          (b (if (null cb) (vec 0 0 0 0 0 0 0 0 0 0 0 0) (apply vec cb))))
+      (cons 'ok (make-cublasltapi (at l 0) (at b 0)
+        (at l 1) (at l 2) (at l 3) (at l 4) (at l 5) (at l 6) (at l 7) (at l 8) (at l 9)
+        (at l 10) (at l 11) (at l 12) (at l 13) (at l 14) (at l 15) (at l 16) (at l 17)
+        (at l 18) (at l 19) (at l 20) (at l 21) (at l 22) (at l 23) (at l 24)
+        (at b 1) (at b 2) (at b 3) (at b 4) (at b 5) (at b 6) (at b 7) (at b 8) (at b 9) (at b 10) (at b 11)))))
+
+  ;; Api of a session without cuBLASLt: no library, and every wrapper answers ERR_NO_SYMBOL.
+  (def cublaslt-null-api () -> CublasLtApi
+    (make-cublasltapi 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+
+  ;; Load exactly the trusted paths supplied, with an empty classic path meaning Lt-only.
+  (def cublaslt-load-from! ((lt-path str) (cb-path str)) -> (pair sym any) !ffi
+    (let ((lt (open-api lt-path (lt-symbols) 13)))
+      (cond
+        ((eq (car lt) 'err) lt)
+        ((= (len cb-path) 0) (assemble-api (cdr lt) nil))
+        (t (let ((cb (open-api cb-path (cb-symbols) 8)))
+             (if (eq (car cb) 'ok) (assemble-api (cdr lt) (cdr cb))
+               (progn (dl/dl-close (cadr lt)) cb)))))))
+
+  ;; Resolve vendor libraries only; this does not create or test a CUDA context.
+  ;; Pass the CUDA driver's encoded version to prefer the matching supported major.
+  (def cublaslt-load-for-driver! ((version i64)) -> (pair sym any) !ffi
+    (let* ((v13 (>= version 13000))
+           (lt-paths '("libcublasLt.so.12" "libcublasLt.so.11" "libcublasLt.so"))
+           (cb-paths '("libcublas.so.12" "libcublas.so.11" "libcublas.so"))
+           (lt (open-first (if v13 (cons "libcublasLt.so.13" lt-paths) lt-paths) (lt-symbols) 13
+                 (rt/rt-err "ERR_NO_CUBLASLT" "could not load libcublasLt"))))
+      (if (eq (car lt) 'err) lt
+        (let ((cb (open-first (if v13 (cons "libcublas.so.13" cb-paths) cb-paths) (cb-symbols) 8
+                    (rt/rt-err "ERR_NO_CUBLAS" "could not load libcublas"))))
+          (assemble-api (cdr lt) (if (eq (car cb) 'ok) (cdr cb) nil))))))
+
+  ;; Probe the default sonames when the caller has not queried the driver yet.
+  (def cublaslt-load! () -> (pair sym any) !ffi (cublaslt-load-for-driver! 13000))
+
+  ;; Drop both loader references after destroying handles and completing work. All API copies become invalid,
+  ;; but the vendor code stays mapped for CUDA context and process teardown.
+  (def cublaslt-unload! ((api CublasLtApi)) -> (pair sym any) !ffi
+    (let* ((cb (cublasltapi-cb-lib api)) (lt (cublasltapi-lt-lib api))
+           (sc (if (= cb 0) 0 (lt-dlclose cb))) (sl (if (= lt 0) 0 (lt-dlclose lt))))
+      (if (and (= sc 0) (= sl 0)) (rt/rt-ok nil) (rt/rt-err "ERR_DLCLOSE" "could not close cuBLAS libraries"))))
+
+  ;; Allocate a zeroed out-cell so a success that omits its output fails closed.
+  (def- lt-out-cell () -> i64 !ffi (dl/c-calloc 1 8))
+
+  ;; Consume the out-cell even when the driver fails; its output is valid only on success.
+  (def- finish-create ((name str) (cell i64) (status i64)) -> (pair sym any) !ffi
+    (let ((handle (if (= status 0) (ffi-read-ptr cell 0) 0)))
+      (dl/c-free cell)
+      (if (and (= status 0) (= handle 0))
+        (rt/rt-err (rt/ERR-CUDA) (cat name " returned a null handle"))
+        (lt-status name status handle))))
+
+  ;; A failed allocation cannot be passed to the vendor as an out parameter.
+  (def- oom () -> (pair sym any) (rt/rt-err (rt/ERR-OOM) "could not allocate cuBLASLt host scratch"))
+
+  ;; Shared constructor ABI for handle and preference creation.
+  (def- create-one ((name str) (fp i64)) -> (pair sym any) !ffi
+    (if (= fp 0) (missing-symbol name)
+      (let ((cell (lt-out-cell)))
+        (if (= cell 0) (oom) (finish-create name cell (call-c-fn (c-fn (c-ptr) -> i32) fp cell))))))
+
+  ;; Shared destructor ABI for an opaque handle, layout, descriptor or preference.
+  (def- destroy-one ((name str) (fp i64) (handle int)) -> (pair sym any) !ffi
+    (cond
+      ((= fp 0) (missing-symbol name))
+      ((= handle 0) (bad-arg name))
+      (t (lt-status name (call-c-fn (c-fn (c-ptr) -> i32) fp handle) nil))))
+
+  ;; Create a cuBLASLt handle in the caller's CUDA context.
+  (def cublaslt-create ((api CublasLtApi)) -> (pair sym any) !ffi
+    (create-one "cublasLtCreate" (cublasltapi-create api)))
+
+  ;; Release a handle; caller owns stream and workspace lifetimes.
+  (def cublaslt-destroy ((api CublasLtApi) (handle int)) -> (pair sym any) !ffi
+    (destroy-one "cublasLtDestroy" (cublasltapi-destroy api) handle))
+
+  ;; Create an operation descriptor with explicit accumulation and alpha/beta types.
+  (def cublaslt-matmul-desc-create ((api CublasLtApi) (compute i64) (scale-type i64)) -> (pair sym any) !ffi
+    (let ((name "cublasLtMatmulDescCreate") (fp (cublasltapi-desc-create api)))
+      (cond
+        ((= fp 0) (missing-symbol name))
+        ((not (and (fits-i32? compute) (fits-i32? scale-type))) (bad-arg name))
+        (t (let ((cell (lt-out-cell)))
+             (if (= cell 0) (oom)
+               (finish-create name cell (call-c-fn (c-fn (c-ptr i32 i32) -> i32) fp cell compute scale-type))))))))
+
+  ;; Destroy the operation descriptor independently of matrix layouts.
+  (def cublaslt-matmul-desc-destroy ((api CublasLtApi) (desc int)) -> (pair sym any) !ffi
+    (destroy-one "cublasLtMatmulDescDestroy" (cublasltapi-desc-destroy api) desc))
+
+  ;; Pass a correctly sized native value slot, never the attribute's value as a void pointer.
+  (def- set-attribute ((name str) (fp i64) (obj int) (attr i64) (value int) (width i64)) -> (pair sym any) !ffi
+    (cond
+      ((= fp 0) (missing-symbol name))
+      ((or (= obj 0) (not (fits-i32? attr))) (bad-arg name))
+      (t (let ((cell (dl/c-alloc width)))
+           (if (= cell 0) (oom)
+             (progn
+               (cond
+                 ((= width 1) (ffi-write-u8 cell 0 (if (< value 0) (+ value 256) value)))
+                 ((= width 4) (ffi-write-i32 cell 0 (if (> value 2147483647) (- value 4294967296) value)))
+                 (t (if (< value 0) (ffi-write-i64 cell 0 value) (ffi-write-u64 cell 0 value))))
+               (let ((status (call-c-fn (c-fn (c-ptr i32 c-ptr u64) -> i32) fp obj attr cell width)))
+                 (dl/c-free cell)
+                 (lt-status name status nil))))))))
+
+  ;; Set a signed byte descriptor attribute, such as FAST_ACCUM.
+  (def cublaslt-matmul-desc-set-i8! ((api CublasLtApi) (desc int) (attr i64) (value i64)) -> (pair sym any) !ffi
+    (let ((name "cublasLtMatmulDescSetAttribute"))
+      (if (and (>= value -128) (<= value 127)) (set-attribute name (cublasltapi-desc-set api) desc attr value 1)
+        (bad-arg name))))
+
+  ;; Set a signed 32-bit descriptor attribute, such as transpose or epilogue.
+  (def cublaslt-matmul-desc-set-i32! ((api CublasLtApi) (desc int) (attr i64) (value i64)) -> (pair sym any) !ffi
+    (let ((name "cublasLtMatmulDescSetAttribute"))
+      (if (fits-i32? value) (set-attribute name (cublasltapi-desc-set api) desc attr value 4) (bad-arg name))))
+
+  ;; Set a signed 64-bit descriptor attribute, such as auxiliary leading dimension.
+  (def cublaslt-matmul-desc-set-i64! ((api CublasLtApi) (desc int) (attr i64) (value i64)) -> (pair sym any) !ffi
+    (set-attribute "cublasLtMatmulDescSetAttribute" (cublasltapi-desc-set api) desc attr value 8))
+
+  ;; Set a pointer-valued descriptor attribute, including null to clear a binding.
+  (def cublaslt-matmul-desc-set-ptr! ((api CublasLtApi) (desc int) (attr i64) (ptr int)) -> (pair sym any) !ffi
+    (let ((name "cublasLtMatmulDescSetAttribute"))
+      (if (and (>= ptr 0) (<= ptr 18446744073709551615))
+        (set-attribute name (cublasltapi-desc-set api) desc attr ptr 8) (bad-arg name))))
+
+  ;; Create a layout in vendor default column-major order; rows/cols describe storage before transpose.
+  (def cublaslt-layout-create ((api CublasLtApi) (dtype i64) (rows i64) (cols i64) (ld i64)) -> (pair sym any) !ffi
+    (let ((name "cublasLtMatrixLayoutCreate") (fp (cublasltapi-layout-create api)))
+      (cond
+        ((= fp 0) (missing-symbol name))
+        ((or (not (fits-i32? dtype)) (< rows 0) (< cols 0)) (bad-arg name))
+        (t (let ((cell (lt-out-cell)))
+             (if (= cell 0) (oom)
+               (finish-create name cell (call-c-fn (c-fn (c-ptr i32 u64 u64 i64) -> i32) fp cell dtype rows cols ld))))))))
+
+  ;; Release the matrix layout, not the device buffer it describes.
+  (def cublaslt-layout-destroy ((api CublasLtApi) (layout int)) -> (pair sym any) !ffi
+    (destroy-one "cublasLtMatrixLayoutDestroy" (cublasltapi-layout-destroy api) layout))
+
+  ;; Set a 32-bit matrix layout attribute, such as order or batch count.
+  (def cublaslt-layout-set-i32! ((api CublasLtApi) (layout int) (attr i64) (value i64)) -> (pair sym any) !ffi
+    (let ((name "cublasLtMatrixLayoutSetAttribute"))
+      (if (fits-i32? value) (set-attribute name (cublasltapi-layout-set api) layout attr value 4) (bad-arg name))))
+
+  ;; Set a signed 64-bit matrix layout attribute, such as batch stride.
+  (def cublaslt-layout-set-i64! ((api CublasLtApi) (layout int) (attr i64) (value i64)) -> (pair sym any) !ffi
+    (set-attribute "cublasLtMatrixLayoutSetAttribute" (cublasltapi-layout-set api) layout attr value 8))
+
+  ;; Create preferences for algorithm selection.
+  (def cublaslt-pref-create ((api CublasLtApi)) -> (pair sym any) !ffi
+    (create-one "cublasLtMatmulPreferenceCreate" (cublasltapi-pref-create api)))
+
+  ;; Release preferences after the heuristic query returns.
+  (def cublaslt-pref-destroy ((api CublasLtApi) (pref int)) -> (pair sym any) !ffi
+    (destroy-one "cublasLtMatmulPreferenceDestroy" (cublasltapi-pref-destroy api) pref))
+
+  ;; Set an unsigned 64-bit preference, for example the workspace budget.
+  (def cublaslt-pref-set-u64! ((api CublasLtApi) (pref int) (attr i64) (value int)) -> (pair sym any) !ffi
+    (let ((name "cublasLtMatmulPreferenceSetAttribute"))
+      (if (and (>= value 0) (<= value 18446744073709551615))
+        (set-attribute name (cublasltapi-pref-set api) pref attr value 8) (bad-arg name))))
+
+  ;; Set an unsigned 32-bit preference, for example the reduction mask.
+  (def cublaslt-pref-set-u32! ((api CublasLtApi) (pref int) (attr i64) (value i64)) -> (pair sym any) !ffi
+    (let ((name "cublasLtMatmulPreferenceSetAttribute"))
+      (if (and (>= value 0) (<= value 4294967295))
+        (set-attribute name (cublasltapi-pref-set api) pref attr value 4) (bad-arg name))))
+
+  ;; Write up to capacity entries to a caller-owned, 8-byte aligned host buffer and return the actual count.
+  (def cublaslt-algo-get-heuristic ((api CublasLtApi) (handle int) (desc int) (la int) (lb int) (lc int) (ld int)
+                                    (pref int) (capacity i64) (out int) (out-bytes i64)) -> (pair sym any) !ffi
+    (let ((name "cublasLtMatmulAlgoGetHeuristic") (fp (cublasltapi-heuristic api)))
+      (cond
+        ((= fp 0) (missing-symbol name))
+        ((or (= handle 0) (= desc 0) (= la 0) (= lb 0) (= lc 0) (= ld 0) (= pref 0) (= out 0) (not (= (mod out 8) 0))
+             (<= capacity 0) (> capacity 2147483647) (< out-bytes (* capacity (cublaslt-heuristic-bytes)))) (bad-arg name))
+        (t (let ((cell (lt-out-cell)))
+             (if (= cell 0) (oom)
+               (let* ((status (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr i32 c-ptr c-ptr) -> i32)
+                                fp handle desc la lb lc ld pref capacity out cell))
+                      (count (if (= status 0) (ffi-read-i32 cell 0) 0)))
+                 (dl/c-free cell)
+                 (if (or (< count 0) (> count capacity)) (rt/rt-err (rt/ERR-CUDA) (cat name " returned an invalid count"))
+                   (lt-status name status count)))))))))
+
+  ;; Enqueue D = alpha*op(A)*op(B) + beta*C. Scalar pointers must match the descriptor's pointer mode.
+  ;; Raw matrix, stream, algorithm and workspace pointers must remain valid for the vendor's required lifetime.
+  (def cublaslt-matmul ((api CublasLtApi) (handle int) (desc int) (alpha int) (a int) (la int) (b int) (lb int)
+                        (beta int) (c int) (lc int) (d int) (ld int) (algo int) (ws int) (ws-bytes int) (stream int))
+    -> (pair sym any) !ffi
+    (let ((name "cublasLtMatmul") (fp (cublasltapi-matmul api)))
+      (cond
+        ((= fp 0) (missing-symbol name))
+        ((or (= handle 0) (= desc 0) (= alpha 0) (= beta 0) (= a 0) (= b 0) (= d 0)
+             (= la 0) (= lb 0) (= lc 0) (= ld 0) (< ws-bytes 0) (> ws-bytes 18446744073709551615)
+             (and (> ws-bytes 0) (= ws 0))) (bad-arg name))
+        (t (lt-status name
+             (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr u64 c-ptr) -> i32)
+               fp handle desc alpha a la b lb beta c lc d ld algo ws ws-bytes stream) nil)))))
+
+  ;; One synchronous setup/launch request; GPU buffers and stream are never owned by the wrapper.
+  (struct LtGemm (handle int) (alpha f64) (a int) (b int) (beta f64) (c int) (d int) (ws int) (bytes i64) (stream int))
+
+  ;; Preserve the initial failure while still attempting all teardown calls in reverse order.
+  (def- after-cleanup ((r (pair sym any)) (cleanup (pair sym any))) -> (pair sym any)
+    (if (eq (car r) 'err) r cleanup))
+
+  ;; Launch only when the returned candidate is usable within the caller's workspace budget.
+  (def- launch-candidate ((api CublasLtApi) (g LtGemm) (desc int) (layouts (list int)) (pref int) (scratch int)) -> (pair sym any) !ffi
+    (ffi-write-i32 scratch (cublaslt-heuristic-state-offset) -1)
+    (let* ((la (nth 0 layouts))
+           (lb (nth 1 layouts))
+           (lc (nth 2 layouts))
+           (ld (nth 3 layouts))
+           (r (cublaslt-algo-get-heuristic api (ltgemm-handle g) desc la lb lc ld pref 1 scratch (cublaslt-heuristic-bytes))))
+      (cond
+        ((eq (car r) 'err) r)
+        ((or (= (cdr r) 0) (not (= (ffi-read-i32 scratch (cublaslt-heuristic-state-offset)) 0)))
+         (rt/rt-err (rt/ERR-UNSUPPORTED) "cuBLASLt found no usable matmul algorithm"))
+        (t
+         (let ((needed (ffi-read-u64 scratch (cublaslt-heuristic-workspace-offset)))
+               (scalars (cublaslt-heuristic-bytes)))
+           (if (> needed (ltgemm-bytes g))
+             (rt/rt-err (rt/ERR-CUDA) "cuBLASLt heuristic exceeded the workspace budget")
+             (progn
+               (ffi-write-f32 scratch scalars (ltgemm-alpha g))
+               (ffi-write-f32 scratch (+ scalars 4) (ltgemm-beta g))
+               (cublaslt-matmul api (ltgemm-handle g) desc (ffi-ptr-add scratch scalars) (ltgemm-a g) la (ltgemm-b g) lb
+                 (ffi-ptr-add scratch (+ scalars 4)) (ltgemm-c g) lc (ltgemm-d g) ld scratch
+                 (if (= needed 0) 0 (ltgemm-ws g)) needed (ltgemm-stream g)))))))))
+
+  ;; Use a separate preference per launch so the workspace limit cannot leak across requests.
+  (def- launch-gemm ((api CublasLtApi) (g LtGemm) (desc int) (layouts (list int))) -> (pair sym any) !ffi
+    (let ((r (cublaslt-pref-create api)))
+      (if (eq (car r) 'err) r
+        (let* ((pref (cdr r))
+               (budget (cublaslt-pref-set-u64! api pref (CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES) (ltgemm-bytes g)))
+               (res (if (eq (car budget) 'err) budget
+                      (let ((scratch (dl/c-calloc 1 (+ (cublaslt-heuristic-bytes) 8))))
+                        (if (= scratch 0) (oom)
+                          (let ((launched (launch-candidate api g desc layouts pref scratch)))
+                            (dl/c-free scratch) launched))))))
+          (after-cleanup res (cublaslt-pref-destroy api pref))))))
+
+  ;; Each acquired layout is destroyed even if a later allocation or the launch fails.
+  (def- gemm-layouts ((api CublasLtApi) (g LtGemm) (desc int) (specs (list (tuple i64 i64 i64 i64))) (layouts (list int)))
+    -> (pair sym any) !ffi
+    (if (null specs) (launch-gemm api g desc (reverse layouts))
+      (let* ((s (car specs)) (r (cublaslt-layout-create api (at s 0) (at s 1) (at s 2) (at s 3))))
+        (if (eq (car r) 'err) r
+          (let ((layout (cdr r)))
+            (after-cleanup (gemm-layouts api g desc (cdr specs) (cons layout layouts)) (cublaslt-layout-destroy api layout)))))))
+
+  ;; Follow descriptor creation with transpose binding, four layouts, and the launch.
+  (def- gemm-desc ((api CublasLtApi) (g LtGemm) (trans-a i64) (trans-b i64) (specs (list (tuple i64 i64 i64 i64))))
+    -> (pair sym any) !ffi
+    (let ((r (cublaslt-matmul-desc-create api (CUBLAS_COMPUTE_32F) (CUDA_R_32F))))
+      (if (eq (car r) 'err) r
+        (let* ((desc (cdr r))
+               (a (cublaslt-matmul-desc-set-i32! api desc (CUBLASLT_MATMUL_DESC_TRANSA) trans-a))
+               (b (if (eq (car a) 'err) a (cublaslt-matmul-desc-set-i32! api desc (CUBLASLT_MATMUL_DESC_TRANSB) trans-b)))
+               (res (if (eq (car b) 'err) b (gemm-layouts api g desc specs nil))))
+          (after-cleanup res (cublaslt-matmul-desc-destroy api desc))))))
+
+  ;; Recognize the real-valued element types supported by the f32-scale convenience path.
+  (def- gemm-type? ((dtype i64)) -> bool
+    (or (= dtype (CUDA_R_32F)) (= dtype (CUDA_R_16F)) (= dtype (CUDA_R_16BF))
+        (= dtype (CUDA_R_8F_E4M3)) (= dtype (CUDA_R_8F_E5M2))))
+
+  ;; Column-major GEMM with f32 accumulation and host alpha/beta; transpose flags are CUBLAS_OP_N or _T.
+  ;; FP8 uses implicit unit scales; use the raw wrappers for non-unit scales, custom epilogues or prebuilt algorithms.
+  ;; Call outside graph capture. The caller keeps GPU pointers alive until the stream completes.
+  ;; Operand/type combinations and device pointer alignment must satisfy the vendor's requirements.
+  (def cublaslt-gemm-typed! ((api CublasLtApi) (handle int) (m i64) (n i64) (k i64) (trans-a i64) (trans-b i64)
+                             (a-type i64) (b-type i64) (c-type i64) (d-type i64)
+                             (alpha-f32 f64) (a int) (lda i64) (b int) (ldb i64) (beta-f32 f64)
+                             (c int) (ldc i64) (d int) (ldd i64) (ws int) (ws-bytes i64) (stream int))
+    -> (pair sym any) !ffi
+    (let* ((ta (= trans-a (CUBLAS_OP_T))) (tb (= trans-b (CUBLAS_OP_T)))
+           (ar (if ta k m)) (ac (if ta m k)) (br (if tb n k)) (bc (if tb k n)))
+      (cond
+        ((or (not (or ta (= trans-a (CUBLAS_OP_N)))) (not (or tb (= trans-b (CUBLAS_OP_N))))
+             (<= m 0) (<= n 0) (<= k 0) (< lda ar) (< ldb br) (< ldc m) (< ldd m)
+             (not (and (gemm-type? a-type) (gemm-type? b-type) (gemm-type? c-type) (gemm-type? d-type)))
+             (= handle 0) (= a 0) (= b 0) (= d 0) (and (= c 0) (not (f64= beta-f32 0.0)))
+             (< ws-bytes 0) (and (> ws-bytes 0) (= ws 0))) (bad-arg "cuBLASLt GEMM"))
+        (t (gemm-desc api (make-ltgemm handle alpha-f32 a b beta-f32 c d ws ws-bytes stream) trans-a trans-b
+             (list (vec a-type ar ac lda) (vec b-type br bc ldb) (vec c-type m n ldc) (vec d-type m n ldd)))))))
+
+  ;; Column-major binary32 convenience entry; no TF32 compute mode is requested.
+  (def cublaslt-gemm-f32! ((api CublasLtApi) (handle int) (m i64) (n i64) (k i64) (trans-a i64) (trans-b i64)
+                           (alpha-f32 f64) (a int) (lda i64) (b int) (ldb i64) (beta-f32 f64)
+                           (c int) (ldc i64) (d int) (ldd i64) (ws int) (ws-bytes i64) (stream int))
+    -> (pair sym any) !ffi
+    (let ((dt (CUDA_R_32F)))
+      (cublaslt-gemm-typed! api handle m n k trans-a trans-b dt dt dt dt alpha-f32 a lda b ldb beta-f32 c ldc d ldd
+        ws ws-bytes stream))))

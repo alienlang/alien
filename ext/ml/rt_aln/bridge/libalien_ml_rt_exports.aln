@@ -1,0 +1,438 @@
+;;; Linux Phase 1 CPU bridge for the core ABI in rt_ffi_api.h and rt_dlpack.h.
+;;; The native storage leaf is linked into this DSO, not loaded as a separate dependency.
+;;; No legacy runtime is linked. CUDA/Vulkan creation and unported V1 verbs fail closed.
+;;; Quiesce hosted library calls before fork. A child starts with no live sessions.
+;;; For unload, quiesce all callers, destroy sessions, then call alien_ml_bridge_dispose,
+;;; alien_lib_thread_detach, and alien_lib_shutdown before dlclose.
+(module bridge.libalien_ml_rt_exports
+  (import str :as s)
+
+  (extern-c root-load "ml_bridge_root_load" () -> u64)
+  (extern-c root-cas "ml_bridge_root_cas" ((old u64) (new u64)) -> u64)
+  (extern-c c-message "ml_bridge_message" ((idx i64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-malloc "malloc" ((size u64)) -> c-ptr)
+  (extern-c c-free "free" ((ptr c-ptr)) -> void)
+  (extern-c c-move "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-strnlen "strnlen" ((ptr c-ptr) (n u64)) -> u64)
+  (extern-c c-getpid "getpid" () -> i32)
+  (extern-c c-getentropy "getentropy" ((dst c-ptr) (n u64)) -> i32)
+  (extern-c c-yield "sched_yield" () -> i32)
+  (extern-c c-key-create "pthread_key_create" ((key c-ptr) (destructor c-ptr)) -> i32)
+  (extern-c c-key-delete "pthread_key_delete" ((key u32)) -> i32)
+  (extern-c c-get-specific "pthread_getspecific" ((key u32)) -> c-ptr)
+  (extern-c c-set-specific "pthread_setspecific" ((key u32) (value c-ptr)) -> i32)
+
+  ;; Registry: lock/key/pid/pad, session id, tensor generation, singleton pointer, token salt,
+  ;; and 64 session pointers. Diagnostic strings live separately in the DSO's read-only storage.
+  (def- registry-size () -> i64 560)
+
+  ;; Allocates one TSD key per registry. Each thread stores only an index, not a heap allocation.
+  (def- new-registry ((pid i64)) -> int !ffi
+    (let ((r (c-calloc 1 (registry-size))))
+      (cond
+        ((= r 0) 0)
+        ((or (not (fx= (c-getentropy (ffi-ptr-add r 40) 8) 0))
+             (not (fx= (c-key-create (ffi-ptr-add r 4) 0) 0))) (c-free r) 0)
+        (t
+         (let* ((lo (ffi-read-u32 r 40)) (hi (ffi-read-u32 r 44))
+                (salt (fx+ (fx* (fxand hi 268435455) 4294967296) lo)))
+           (ffi-write-i64 r 40 (fxand salt 137438953471))
+           (ffi-write-i64 r 24 (fxand salt 1099511627775)))
+         (ffi-write-i32 r 8 pid)
+         r))))
+
+  ;; Publishes an empty registry for this PID without taking an inherited lock or walking its sessions.
+  (def- registry-for ((pid i64)) -> int !ffi
+    (let ((old (root-load)))
+      (cond
+        ((= old 1) 0)
+        ((and (not (= old 0)) (fx= (ffi-read-i32 old 8) pid)) old)
+        (t
+         (let ((r (new-registry pid)))
+           (cond
+             ((= r 0) 0)
+             ((= (root-cas old r) old)
+              (progn
+                ;; Only the winner retires the child's copy of the key. Racing readers can still see old.
+                (if (= old 0) nil (c-key-delete (ffi-read-u32 old 4)))
+                r))
+             (t
+              (progn (c-key-delete (ffi-read-u32 r 4)) (c-free r) (registry-for pid)))))))))
+
+  ;; Linux PIDs fit in 22 bits; reject anything outside the token's PID field.
+  (def- registry () -> int !ffi
+    (let ((pid (c-getpid)))
+      (if (and (fx> pid 0) (fx< pid 4194304)) (registry-for pid) 0)))
+
+  ;; Records the calling thread's diagnostic and returns the ABI status.
+  (def- status ((r int) (rc i64)) -> i64 !ffi
+    (c-set-specific (ffi-read-u32 r 4) (fx- 0 rc))
+    rc)
+
+  ;; Serializes state changes and foreign copies, including destroy racing with an upload.
+  (def- lock-registry ((r int)) -> nil !ffi
+    (if (fx= (ffi-atomic-cas-u32! r 0 0 1) 0) nil
+      (progn (c-yield) (lock-registry r))))
+
+  ;; Does not enter the parent's lock from a fork child.
+  (def- registry-owned? ((r int)) -> bool !ffi
+    (and (not (= r 0)) (fx= (ffi-read-i32 r 8) (c-getpid))))
+
+  ;; Releases the registry after a normal return or caught trap.
+  (def- unlock-registry ((r int)) -> nil !ffi (ffi-atomic-store-rel-u32! r 0 0))
+
+  ;; Runs a body with the registry held, always unlocking on a managed trap.
+  (defmacro with-registry (r fallback &rest body)
+    `(let ((,r (registry)))
+       (if (= ,r 0) ,fallback
+         (progn (lock-registry ,r)
+           (unwind-protect (progn ,@body) (unlock-registry ,r))))))
+
+  ;; Returns an offset in the fixed, 64-entry session table, or zero on a miss.
+  (def- find-entry ((r int) (token int) (off i64)) -> i64 !ffi
+    (if (fx= off 560) 0
+      (let ((st (ffi-read-ptr r off)))
+        (if (if (= token 0) (= st 0) (and (not (= st 0)) (= token (ffi-read-i64 st 0)))) off
+          (find-entry r token (fx+ off 8))))))
+
+  ;; Resolves a token without ever treating caller-supplied bits as an address.
+  (def- lookup-session ((r int) (token int)) -> int !ffi
+    (if (= token 0) 0
+      (let ((off (find-entry r token 48)))
+        (if (fx= off 0) 0 (ffi-read-ptr r off)))))
+
+  ;; Tests the operational liveness flag only after lookup validated the backing pointer.
+  (def- usable-session? ((st int) (allow-closed bool)) -> bool !ffi
+    (and (not (= st 0)) (or allow-closed (fx= (ffi-read-i64 st 8) 0))))
+
+  ;; Executes a session operation with the lock held and honors SHUTDOWN liveness rules.
+  (defmacro with-session (session &rest body)
+    (let ((r (nth 0 session)) (st (nth 1 session)) (token (nth 2 session)) (allow-closed (nth 3 session)))
+      `(with-registry ,r -12
+         (let ((,st (lookup-session ,r ,token)))
+           (if (not (usable-session? ,st ,allow-closed))
+             (status ,r -3)
+             (progn (status ,r 0) ,@body))))))
+
+  ;; Selects a backend without reading more than the longest valid NUL-terminated name.
+  (def- backend-status ((backend int) (device i64)) -> i64 !ffi
+    (let ((name (if (= backend 0) "auto" (ffi-read-str backend (c-strnlen backend 7)))))
+      (cond
+        ((equal name "cpu") 0)
+        ((equal name "auto") (if (fx< device 0) 0 -9))
+        ((or (equal name "cuda") (equal name "vulkan")) -9)
+        (t -1))))
+
+  ;; Session header: token, closed flag, pool cap, tensor count/bytes, next slot, free slot, session id.
+  ;; Tensor records are (full generation-tagged handle, data pointer, element count, dtype).
+  (def- create-session ((r int) (singleton bool)) -> int !ffi
+    (let ((off (find-entry r 0 48))
+          (sid (ffi-read-i64 r 16)))
+      (cond
+        ((or (fx= off 0) (and singleton (not (= (ffi-read-ptr r 32) 0)))) (status r -2) 0)
+        ((fx>= sid 137438953471) (status r -12) 0)
+        (t
+         (let ((st (c-calloc 1 (fx+ 64 (fx* 32768 32))))
+               (id (fx+ sid 1)))
+           (if (= st 0) (progn (status r -6) 0)
+             ;; The odd 60-bit token has a PID field and a salted 37-bit serial. A child cannot
+             ;; issue any token in its live parent's PID field, even if their salts match.
+             (let* ((salt (ffi-read-i64-fx r 40))
+                    (serial (fxand (fx+ id salt) 137438953471))
+                    (pid (ffi-read-i32 r 8))
+                    (token (fx+ (fx* pid 274877906944) (fx+ (fx* serial 2) 1))))
+               (ffi-write-i64 st 0 token)
+               (ffi-write-i64 st 40 1)
+               (ffi-write-i64 st 56 id)
+               (ffi-write-i64 r 16 id)
+               (ffi-write-ptr r off st)
+               (if singleton (ffi-write-ptr r 32 st) nil)
+               token)))))))
+
+  ;; Shares create rules between the singleton API and the per-context entry point.
+  (def- create ((backend int) (device i64) (singleton bool)) -> int !ffi
+    (with-registry r 0
+      (let ((rc (backend-status backend device)))
+        (status r rc)
+        (if (fx= rc 0) (create-session r singleton) 0))))
+
+  ;; Creates the singleton CPU session; this port does not start a CPU worker pool.
+  (def- ffi-create ((backend int) (_threads i64)) -> int !ffi (create backend -1 t))
+
+  ;; Creates an independent CPU context or reports an unavailable accelerator.
+  (def- ffi-gpu-create ((backend int) (device i64) (_threads i64)) -> int !ffi (create backend device nil))
+
+  ;; Returns the opaque singleton backing state for bridge white-box callers only.
+  (def- ffi-live-state () -> int !ffi
+    (with-registry r 0 (ffi-read-ptr r 32)))
+
+  ;; Returns the session id until destroy; unlike operational calls, does not clear last error.
+  (def- ffi-session-id ((token int)) -> int !ffi
+    (with-registry r 0
+      (let ((st (lookup-session r token)))
+        (if (= st 0) 0 (ffi-read-i64 st 56)))))
+
+  ;; Returns a borrowed static C string, even if the registry is disposed or cannot be allocated.
+  (def- ffi-last-error () -> int !ffi
+    (let* ((r (registry)) (idx (if (= r 0) 12 (c-get-specific (ffi-read-u32 r 4)))))
+      (c-message (if (fixnump idx) idx 0))))
+
+  ;; Returns the byte offset of one tensor record, never using unvalidated caller indices.
+  (def- tensor-offset ((i i64)) -> i64 (fx+ 64 (fx* i 32)))
+
+  ;; Frees all live payloads, including on SHUTDOWN followed by destroy.
+  (def- free-tensors ((st int) (i i64) (end i64)) -> nil !ffi
+    (if (fx>= i end) nil
+      (progn (c-free (ffi-read-ptr st (fx+ (tensor-offset i) 8)))
+        (free-tensors st (fx+ i 1) end))))
+
+  ;; Revokes the token before releasing session memory; stale tokens cannot name future sessions.
+  (def- ffi-destroy ((token int)) -> i64 !ffi
+    (with-session (r st token t)
+      (ffi-write-ptr r (find-entry r token 48) 0)
+      (if (= st (ffi-read-ptr r 32)) (ffi-write-ptr r 32 0) nil)
+      (free-tensors st 1 (ffi-read-i64 st 40))
+      (c-free st)
+      0))
+
+  ;; Releases bridge-specific resources before the host detaches and shuts down Alien's native runtime.
+  ;; The host must quiesce all threads first, and a live session prevents release. Disposal is terminal.
+  (def- ffi-bridge-dispose () -> i64 !ffi
+    (let ((r (root-load)))
+      (cond
+        ((= r 1) 0)
+        ((= r 0) (root-cas 0 1) 0)
+        ((and (registry-owned? r) (registry-live? r 48)) -2)
+        (t
+         ;; After fork, inherited sessions are not live in this PID. Retire only the local
+         ;; copy of the registry and its key; do not walk or destroy the parent's sessions.
+         (root-cas r 1)
+         (c-key-delete (ffi-read-u32 r 4))
+         (c-free r)
+         0))))
+
+  ;; Reports whether disposal would invalidate any live session.
+  (def- registry-live? ((r int) (off i64)) -> bool !ffi
+    (and (fx< off 560)
+      (or (not (= (ffi-read-ptr r off) 0)) (registry-live? r (fx+ off 8)))))
+
+  ;; Byte width for the ten public dtype codes, or zero for an unknown code.
+  (def- dtype-size ((dtype i64)) -> i64
+    (cond
+      ((or (fx= dtype 0) (fx= dtype 2) (fx= dtype 3)) 4)
+      ((or (fx= dtype 1) (fx= dtype 4) (fx= dtype 5)) 8)
+      ((or (fx= dtype 6) (fx= dtype 9)) 1)
+      ((or (fx= dtype 7) (fx= dtype 8)) 2)
+      (t 0)))
+
+  ;; Increments both live tensor counters while maintaining a session-local freelist.
+  (def- install-tensor ((r int) (st int) (i i64) (generation i64) (data int) (dtype i64) (n i64) (bytes i64) (out int)) -> i64 !ffi
+    (let* ((off (tensor-offset i)) (h (fx+ (fx* generation 32768) i))
+           (free (ffi-read-i64 st 48)))
+      (if (fx= free 0) (ffi-write-i64 st 40 (fx+ i 1))
+        (ffi-write-i64 st 48 (ffi-read-i64 st off)))
+      (ffi-write-i64 r 24 generation)
+      (ffi-write-i64 st off h)
+      (ffi-write-ptr st (fx+ off 8) data)
+      (ffi-write-i64 st (fx+ off 16) n)
+      (ffi-write-i64 st (fx+ off 24) dtype)
+      (ffi-write-i64 st 24 (fx+ (ffi-read-i64 st 24) 1))
+      (ffi-write-i64 st 32 (fx+ (ffi-read-i64 st 32) bytes))
+      (ffi-write-u64 out 0 h)
+      0))
+
+  ;; Copies the caller's bytes only after checking the allocation limit and reserving a slot.
+  (def- upload-checked ((r int) (st int) (dtype i64) (src int) (n i64) (bytes i64) (out int)) -> i64 !ffi
+    (let* ((free (ffi-read-i64 st 48)) (i (if (fx= free 0) (ffi-read-i64 st 40) free))
+           (gen (fx+ (ffi-read-i64 r 24) 1)))
+      (if (or (fx>= i 32768) (fx>= gen 35184372088832)) (status r -6)
+        (let ((data (c-malloc (if (fx= bytes 0) 1 bytes))))
+          (if (= data 0) (status r -6)
+            (progn
+              (if (fx> bytes 0) (c-move data src bytes) 0)
+              (install-tensor r st i gen data dtype n bytes out)))))))
+
+  ;; Uploads one compact tensor; the caller's memory is not retained.
+  (def- ffi-upload ((token int) (dtype i64) (src int) (n int) (out int)) -> i64 !ffi
+    (with-session (r st token nil)
+      (let ((width (dtype-size dtype)))
+        (cond
+          ((or (< n 0) (= out 0) (and (> n 0) (= src 0))) (status r -1))
+          ((fx= width 0) (status r -8))
+          ((> n (fx/ 68719476736 width))
+           (status r (if (> n (/ 18446744073709551615 width)) -1 -6)))
+          ((fixnump n) (upload-checked r st dtype src n (fx* n width) out))
+          (t (status r -1))))))
+
+  ;; Checks the complete tensor handle, preventing both slot-reuse and cross-session aliases.
+  (def- lookup-tensor ((st int) (h int)) -> i64 !ffi
+    (if (and (fixnump h) (fx>= h 32769))
+      (let ((i (fxand h 32767)))
+        (if (and (fx> i 0) (fx< i (ffi-read-i64 st 40)))
+          (let ((off (tensor-offset i)))
+            (if (fx= (ffi-read-i64 st off) h) off 0)) 0)) 0))
+
+  ;; Optional output cells may be omitted by passing NULL.
+  (def- store-count ((out int) (value i64)) -> nil !ffi
+    (if (= out 0) nil (ffi-write-i64 out 0 value)))
+
+  ;; Copies bytes or f32 elements with the legacy count and overflow precedence.
+  (def- download ((r int) (st int) (h int) (dst int) (cap int) (out int) (f32-only bool)) -> i64 !ffi
+    (store-count out 0)
+    (let ((off (lookup-tensor st h)))
+      (if (fx= off 0) (status r -7)
+        (let* ((n (ffi-read-i64 st (fx+ off 16))) (dt (ffi-read-i64 st (fx+ off 24)))
+               (bytes (fx* n (dtype-size dt))) (required (if f32-only n bytes)))
+          (if (and f32-only (not (fx= dt 0))) (status r -8)
+            (progn
+              (store-count out required)
+              (cond
+                ((< cap required) (status r -4))
+                ((and (fx> bytes 0) (= dst 0)) (status r -1))
+                (t (if (fx> bytes 0) (c-move dst (ffi-read-ptr st (fx+ off 8)) bytes) 0) 0))))))))
+
+  ;; Returns raw tensor bytes and the required byte count.
+  (def- ffi-download ((token int) (h int) (dst int) (cap int) (out int)) -> i64 !ffi
+    (with-session (r st token nil) (download r st h dst cap out nil)))
+
+  ;; Reads a compact f32 tensor, reporting capacity and count in elements.
+  (def- ffi-download-f32 ((token int) (h int) (dst int) (cap int) (out int)) -> i64 !ffi
+    (with-session (r st token nil) (download r st h dst cap out t)))
+
+  ;; Revokes the handle and returns its index to the freelist without reusing its generation.
+  (def- ffi-free ((token int) (h int)) -> i64 !ffi
+    (with-session (r st token nil)
+      (let ((off (lookup-tensor st h)))
+        (if (fx= off 0) (status r -7)
+          (let ((bytes (fx* (ffi-read-i64 st (fx+ off 16)) (dtype-size (ffi-read-i64 st (fx+ off 24))))))
+            (c-free (ffi-read-ptr st (fx+ off 8)))
+            (ffi-write-ptr st (fx+ off 8) 0)
+            (ffi-write-i64 st off (ffi-read-i64 st 48))
+            (ffi-write-i64 st 48 (fx/ (fx- off 64) 32))
+            (ffi-write-i64 st 24 (fx- (ffi-read-i64 st 24) 1))
+            (ffi-write-i64 st 32 (fx- (ffi-read-i64 st 32) bytes))
+            0)))))
+
+  ;; Reports live tensors and bytes even after SHUTDOWN, until destroy revokes the session.
+  (def- ffi-stats ((token int) (handles int) (bytes int) (blobs int)) -> i64 !ffi
+    (with-session (r st token t)
+      (store-count handles (ffi-read-i64 st 24))
+      (store-count bytes (ffi-read-i64 st 32))
+      (store-count blobs 0)
+      0))
+
+  ;; CPU contexts have no CUDA work or active CUDA backend.
+  (def- ffi-gpu-is-cuda ((token int)) -> i64 !ffi (with-session (r st token t) 0))
+
+  ;; Checks the session before acknowledging synchronization on the synchronous CPU backend.
+  (def- ffi-cuda-sync ((token int)) -> i64 !ffi (with-session (r st token nil) 0))
+
+  ;; The CPU context keeps the configured cap but owns no idle device blocks.
+  (def- ctx-set-pool-cap ((token int) (mb int)) -> i64 !ffi
+    (if (or (not (fixnump mb)) (fx> mb 16777216)) (let ((r (registry))) (if (= r 0) -1 (status r -1)))
+      (with-session (r st token nil) (ffi-write-u64 st 16 (fx* mb 1048576)) 0)))
+
+  ;; Mirrors the legacy API's zeroed optional trim count, including failure paths.
+  (def- ctx-trim-pool ((token int) (_target int) (out int)) -> i64 !ffi
+    (store-count out 0)
+    (with-session (r st token nil) 0))
+
+  ;; Writes the seven native uint64_t RtDlPoolStats fields, in declaration order.
+  (def- ctx-pool-stats ((token int) (out int)) -> i64 !ffi
+    (if (= out 0) (let ((r (registry))) (if (= r 0) -1 (status r -1)))
+      (with-session (r st token t)
+        (ffi-memset out 0 56)
+        (ffi-write-u64 out 8 (ffi-read-u64 st 16))
+        0)))
+
+  ;; A CPU context always reports the default stream (0).
+  (def- dlpack-get-stream ((token int) (out int)) -> i64 !ffi
+    (if (= out 0) (let ((r (registry))) (if (= r 0) -1 (status r -1)))
+      (with-session (r st token t) (ffi-write-u64 out 0 0) 0)))
+
+  ;; Stream selection is a no-op on CPU, including the unsigned restore sentinel.
+  (def- dlpack-set-stream ((token int) (_stream int)) -> i64 !ffi (with-session (r st token nil) 0))
+
+  ;; ABI versions are the published versions of the underlying C declarations.
+  (def- abi-version () -> i64 1)
+
+  ;; Appends a terminator only when the exact reply does not fill the caller's buffer.
+  (def- emit-reply ((r int) (dst int) (cap int) (reply str)) -> i64 !ffi
+    (let ((n (len reply)))
+      (if (< cap n)
+        (let* ((fallback "ERR 0 0 ERR_INTERNAL response exceeds out_cap\n") (m (len fallback)))
+          (if (>= cap m) (ffi-write-bytes dst m fallback) 0)
+          (status r -4))
+        (progn (ffi-write-bytes dst n reply)
+          (if (> cap n) (ffi-write-u8 dst n 0) nil)
+          n))))
+
+  ;; Finds the end of one whitespace or non-whitespace span; the framing check has rejected CR/LF.
+  (def- word-boundary ((line str) (i i64) (space bool)) -> i64
+    (if (fx>= i (len line)) i
+      (let* ((c (byte line i)) (ws (or (fx= c 9) (fx= c 32))))
+        (if (eq ws space) (word-boundary line (fx+ i 1) space) i))))
+
+  ;; Parses only the V1 id and verb; ignored arguments never allocate token lists.
+  (def- dispatch ((r int) (st int) (line str) (v1 bool) (dst int) (cap int)) -> i64 !ffi
+    (let* ((id-start (if v1 (word-boundary line 2 t) 0))
+           (id-end (if v1 (word-boundary line id-start nil) 0))
+           (start (word-boundary line id-end t))
+           (end (word-boundary line start nil))
+           (req (if v1 (s/parse-uint (sub line id-start id-end)) 1)))
+      (cond
+        ((fx= start end) (emit-reply r dst cap "ERR 0 0 ERR_PARSE expected V1 <req_id> <VERB>\n"))
+        ((or (null req) (> req 18446744073709551615))
+         (emit-reply r dst cap "ERR 0 0 ERR_PARSE invalid req_id\n"))
+        ((and (fx= (fx- end start) 4) (string-eq-at line start "PING"))
+         (emit-reply r dst cap (cat "OK " (str req) " PONG\n")))
+        ((and (fx= (fx- end start) 4) (string-eq-at line start "SYNC"))
+         (emit-reply r dst cap (cat "OK " (str req) "\n")))
+        ((and (fx= (fx- end start) 8) (string-eq-at line start "SHUTDOWN"))
+         (ffi-write-i64 st 8 1)
+         (emit-reply r dst cap (cat "OK " (str req) " BYE\n")))
+        (t (emit-reply r dst cap (cat "ERR " (str req) " 0 ERR_UNSUPPORTED verb unavailable in this bridge\n"))))))
+
+  ;; Matches exec_cmd's exact recognition of an already-framed request.
+  (def- explicit-v1? ((raw str)) -> bool
+    (or (equal raw "V1") (s/starts-with raw "V1 ") (s/starts-with raw "V1\t")))
+
+  ;; Handles framing and small CPU control verbs without a transport or separate daemon.
+  (def- ffi-exec ((token int) (cmd int) (n int) (dst int) (cap int)) -> i64 !ffi
+    (if (or (and (= cmd 0) (> n 0)) (= dst 0) (= cap 0))
+      (let ((r (registry))) (if (= r 0) -1 (status r -1)))
+      (with-session (r st token nil)
+        (if (or (not (fixnump n)) (fx> n 16777216)) (emit-reply r dst cap "ERR 0 0 ERR_PARSE line exceeds max bytes\n")
+          (let* ((raw (if (= n 0) "" (ffi-read-str cmd n)))
+                 (v1 (explicit-v1? raw))
+                 (line (if (s/ends-with raw "\n") (sub raw 0 (fx- n 1)) raw)))
+            (cond
+              ((and (not v1) (fx> n 16777211)) (emit-reply r dst cap "ERR 0 0 ERR_PARSE line exceeds max bytes\n"))
+              ((s/contains line (bytes-byte 0)) (emit-reply r dst cap "ERR 0 0 ERR_PARSE NUL byte not allowed\n"))
+              ((s/contains line "\r") (emit-reply r dst cap "ERR 0 0 ERR_PARSE CR not allowed\n"))
+              ((s/contains line "\n") (emit-reply r dst cap "ERR 0 0 ERR_PARSE embedded LF not allowed\n"))
+              (t (dispatch r st line v1 dst cap))))))))
+
+  (export-c "alien_ml_ffi_abi_version" abi-version () -> u32)
+  (export-c "alien_ml_ffi_create" ffi-create ((backend c-ptr) (threads i32)) -> c-ptr)
+  (export-c "alien_ml_ffi_gpu_create" ffi-gpu-create ((backend c-ptr) (device i32) (threads i32)) -> c-ptr)
+  (export-c "alien_ml_ffi_destroy" ffi-destroy ((st c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_session_id" ffi-session-id ((st c-ptr)) -> u64)
+  (export-c "alien_ml_ffi_live_state" ffi-live-state () -> c-ptr)
+  (export-c "alien_ml_ffi_gpu_is_cuda" ffi-gpu-is-cuda ((st c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_last_error" ffi-last-error () -> c-ptr)
+  (export-c "alien_ml_ffi_upload" ffi-upload ((st c-ptr) (dtype i32) (src c-ptr) (numel i64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_download" ffi-download ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_download_f32" ffi-download-f32 ((st c-ptr) (h u64) (dst c-ptr) (cap i64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_free" ffi-free ((st c-ptr) (h u64)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_stats" ffi-stats ((st c-ptr) (handles c-ptr) (bytes c-ptr) (blobs c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ctx_pool_stats" ctx-pool-stats ((st c-ptr) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ctx_set_pool_cap_mb" ctx-set-pool-cap ((st c-ptr) (mb u64)) -> i32 :on-error -12)
+  (export-c "alien_ml_ctx_trim_pool" ctx-trim-pool ((st c-ptr) (target u64) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_ffi_exec_cmd" ffi-exec ((st c-ptr) (cmd c-ptr) (n u64) (dst c-ptr) (cap u64)) -> i64 :on-error -12)
+  (export-c "alien_ml_ffi_cuda_sync" ffi-cuda-sync ((st c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_dlpack_abi_version" abi-version () -> u32)
+  (export-c "alien_ml_dlpack_get_stream" dlpack-get-stream ((st c-ptr) (out c-ptr)) -> i32 :on-error -12)
+  (export-c "alien_ml_dlpack_set_stream" dlpack-set-stream ((st c-ptr) (stream u64)) -> i32 :on-error -12)
+  (export-c "alien_ml_bridge_dispose" ffi-bridge-dispose () -> i32 :on-error -12))
