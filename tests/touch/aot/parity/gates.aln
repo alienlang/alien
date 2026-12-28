@@ -182,6 +182,22 @@
   (def- eject-argv ((script str) (extra (list str))) -> (list str)
     (append (list "build/alien-run" "--lib-dir" "lib" script "bench/touch/workloads/w1_flex500.aln") extra))
 
+  ;; Hold a real exclusive lock until the emitter exits, without a timed lock-holder process.
+  (def- check-eject-lock ((d str) (script str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((target (cat d "/LockTarget"))
+           (fd (fd-open (cat d "/.LockTarget.eject.lock") 6 384))
+           (args (eject-argv script (list "--out" target "--app-name" "FlexDemo" "--mode" "eject"))))
+      (need (>= fd 0) "could not open the eject lock fixture")
+      (let* ((locked (fd-flock fd 6))
+             (r (if (= locked 0) (sh/exec-timeout 60 nil args "") (vec -1 "" "")))
+             (closed (fd-close fd)))
+        (need (and (= locked 0) (= closed 0)) "could not hold and close the eject lock fixture")
+        (need (and (= (at r 0) 1) (s/contains (at r 2) "lock .LockTarget.eject.lock failed: Device or resource busy"))
+              (cat "active .eject.lock contention was not rejected: " (at r 2)))
+        (need (not (sh/dir-p target)) "lock-contended eject still published target")
+        (run-ok args "eject after releasing the lock")
+        (need (sh/dir-p target) "unlocked eject did not publish target"))))
+
   ;; Verify atomic eject, determinism, no-replace default, --force swap, and symlink/FIFO asset defense.
   (def check-eject-security ((work-dir str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((d (cat work-dir "/eject_sec"))
@@ -228,28 +244,8 @@
            (_ (need-cmd-fail (eject-argv kt-scr (list "--out" (cat d "/BadFifo") "--app-name" "FlexDemo"
                                                       "--package" "com.example.flexdemo" "--mode" "eject" "--assets-dir" assets))
                              "FIFO in --assets-dir was not rejected"))
-           ;; 5. Active .eject.lock contention refusal (non-blocking flock held by sibling process)
-           (lk-c (lines!
-                   "#include <fcntl.h>"
-                   "#include <sys/file.h>"
-                   "#include <unistd.h>"
-                   "#include <stdio.h>"
-                   "int main(int c, char **v){ if(c<3) return 2; int fd=open(v[1],O_CREAT|O_RDWR,0600);"
-                   "if(fd<0||flock(fd,LOCK_EX|LOCK_NB)!=0) return 3;"
-                   "FILE *f=fopen(v[2],\"w\"); if(f){fputs(\"L\",f);fclose(f);} sleep(3); return 0; }"))
-           (_ (write-file (cat d "/hold_lock.c") lk-c))
-           (_ (run-ok (list "cc" "-std=c11" (cat d "/hold_lock.c") "-o" (cat d "/hold_lock")) "compile hold_lock"))
-           (lk-tgt (cat d "/LockTarget"))
-           (_ (need-cmd-fail
-                (list "sh" "-c"
-                      (cat "\"$1\" \"$4\" \"$3\" & pid=$!; "
-                           "i=0; while [ ! -f \"$3\" ] && [ $i -lt 50 ]; do sleep 0.05; i=$((i+1)); done; "
-                           "build/alien-run --lib-dir lib examples/touch/emit_swift.aln bench/touch/workloads/w1_flex500.aln "
-                           "--out \"$2\" --app-name FlexDemo --mode eject >/dev/null 2>&1; rc=$?; "
-                           "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true; exit $rc")
-                      "_" (cat d "/hold_lock") lk-tgt (cat d "/lock_ready") (cat d "/.LockTarget.eject.lock"))
-                "active .eject.lock contention was not rejected"))
-           (_ (need (not (sh/dir-p lk-tgt)) "lock-contended eject still published target"))
+           ;; 5. An active .eject.lock must block a competing publisher.
+           (_ (check-eject-lock d sw-scr))
            ;; 6. Sol M9: atomic openat(O_NOFOLLOW) rejects symlink --assets-dir leaf (both bare and trailing-slash!)
            (_ (run-ok (list "rm" "-f" (cat assets "/evil_fifo")) "rm evil_fifo"))
            (_ (run-ok (list "ln" "-s" assets (cat d "/AssetsSym")) "ln -s AssetsSym"))

@@ -378,7 +378,7 @@
       t))
 
   ;; Find ARM64 AOT runner (cc . qemu-bin) for ELF64 aarch64 objects, preflighting cross-QEMU linkage.
-  (def find-arm64-runner ((work-dir str)) -> (? (pair str str)) (!fs !exec !fs-ro)
+  (def find-arm64-runner ((work-dir str)) -> (? (pair str str)) (!io !exec !fs-ro)
     (let* ((os-r (sh/exec-cmd (list "uname" "-s") ""))
            (os (if (= (at os-r 0) 0) (s/trim (at os-r 1)) ""))
            (arch-r (sh/exec-cmd (list "uname" "-m") ""))
@@ -388,12 +388,12 @@
         (let ((xgcc (sh/which "aarch64-linux-gnu-gcc"))
               (qemu (sh/which "qemu-aarch64")))
           (if (and (equal os "Linux") (not (null xgcc)) (not (null qemu)))
-            (let* ((pd (cat work-dir "/arm64_preflight"))
-                   (_ (sh/exec-cmd (list "mkdir" "-p" pd) ""))
-                   (src (cat pd "/probe.c"))
-                   (bin (cat pd "/probe"))
-                   (_ (write-file src "int main(void){return 0;}\n"))
-                   (c-r (sh/exec-cmd (list xgcc "-static" src "-o" bin) ""))
+            (let* ((bin (cat work-dir "/arm64_preflight"))
+                   (obj (cat bin ".o"))
+                   (_ (run-ok (list "build/alien" "--target" "aarch64-linux" "--verify-ir" "--file"
+                                    "tests/touch/aot/parity/arm64_runner_probe.aln" "--out-obj" obj)
+                              "compile ARM64 preflight"))
+                   (c-r (sh/exec-cmd (list xgcc "-static" obj "-o" bin) ""))
                    (ok (if (= (at c-r 0) 0) (= (at (sh/exec-cmd (list qemu bin) "") 0) 0) nil)))
               (if ok (cons xgcc qemu) nil))
             nil))))))
