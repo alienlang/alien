@@ -2,7 +2,7 @@
 ;;; bench/ml/bench_a100_recsys.aln -- OSS A100 GPU RecSys & 16-bit sequence-op benchmark.
 ;;;
 ;;; Measures batched steady-state GPU latency (median over windows of K synchronized replays)
-;;; on deterministic seeded random data (bit-identical to bench/ml/bench_a100_recsys_pt.py) for:
+;;; on deterministic seeded random data (bit-identical to bench/ml/a100/bench_a100_recsys_pt.py) for:
 ;;;   1. DLRM fused infer & train (B=4096, 26 tables x 64, f32 / bf16 / f16)
 ;;;   2. DCN-V2 fused infer & train (B=4096, D=512, 4 cross layers, f32 / bf16 / f16)
 ;;;   3. MMoE packed fused infer & train (B=4096, D_in=1024, E_dim=512, TW=256, E=8, T=4, f32 / bf16 / f16)

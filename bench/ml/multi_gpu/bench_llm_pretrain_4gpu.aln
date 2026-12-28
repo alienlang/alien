@@ -1,4 +1,4 @@
-;;; bench/ml/bench_llm_pretrain_4gpu.aln -- 4x A100 LLM pretraining throughput / MFU benchmark
+;;; bench/ml/multi_gpu/bench_llm_pretrain_4gpu.aln -- 4x A100 LLM pretraining throughput / MFU benchmark
 ;;;
 ;;; Benchmarks ml.llm_pretrain_4gpu (bf16 AMP, FA2, cuBLASLt epilogues, S14 SwiGLU, S9 multi-tensor
 ;;; AdamW, S11 async bucketed NCCL overlap, CUDA Graphs) on 4 GPUs over real NCCL:
@@ -14,7 +14,7 @@
 ;;; Rank 0 appends one JSON object per run to --json; --pt-json merges PyTorch 2.17 results
 ;;; (bench/ml/bench_llm_pretrain_4gpu_pt.py --json) into a speedup table.
 ;;;
-;;; Usage: build/alien --lib-dir lib --file bench/ml/bench_llm_pretrain_4gpu.aln --run main --
+;;; Usage: build/alien --lib-dir lib --file bench/ml/multi_gpu/bench_llm_pretrain_4gpu.aln --run main --
 ;;;          [--runs all|<config>:<S>:<B>:<strategy>[:ckpt][,...]] [--warmup 3] [--iters 10]
 ;;;          [--json OUT.jsonl] [--pt-json PT.jsonl] [--port 29911] [--rt build/alien-ml-rt] [--compare-only]
 

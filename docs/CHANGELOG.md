@@ -91,6 +91,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   standalone files changed only the paths in their usage text and commands, and the rest did not change a byte. The H100 certs and collectors now find each source by its recorded name, scan `bench/ml/` and
   every direct subfolder, hash the file on disk, and fail when it is missing, misplaced, linked or has a second copy. New tests
   put a source in each of these states to prove it.
+- Moved five more benchmark files from `bench/ml/` into its `a100/`, `multi_gpu/` and `standalone/` folders. Two
+  changed only the paths in their header comments, and the three that result files pin by hash did not change a
+  byte. The other 24 scripts reviewed with them stay, because their own code, a script they import from, or a
+  recorded hash check still expects them in `bench/ml/`. The RecSys merge script writes the new paths into its
+  reproduce commands, and a test checks that every `bench/ml/` file those commands name exists.
 - Touch browser exports now share verified Typed Alien-S turn, buffer, animation handle, and AOT metadata checks.
   The Wasm engines grew 1.5% to 1.8% gzipped, and a small full turn took about 3% longer.
 
