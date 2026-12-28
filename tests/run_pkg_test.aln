@@ -3046,7 +3046,7 @@
 (def run-media-part ((repo-dir str) (alien str) (tmp-dir str) (part str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((wopt (equal (or (sh/getenv "MEDIA_WASM_OPT") "") "1"))
          (argv (append (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "--lib-dir" "tools/scripts" "tests/media/run_media_tests.aln" "--fast")
-                       (append (if wopt nil (list "--require-wasm-rt"))
+                       (append (if wopt nil (list "--require-one-wasm-rt"))
                                (list "--part" part (sh/path-join tmp-dir (cat "media-" part)) alien))))
          (_ (write-media-step (cat "media " part ": starting the media runner")))
          (res (sh/exec-in-dir repo-dir nil argv ""))

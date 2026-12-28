@@ -51,10 +51,11 @@
 
   ;; Runs one selection of the Wave 5 Wasm32 promoted parity suite in its own scratch directory and validates
   ;; its exact terminal record. Returns (failures skips).
-  (def run-wasm-parity ((alien str) (tmp str) (req-rt bool) (part str)) -> (list i64) (!io !fs-ro !exec)
+  (def run-wasm-parity ((alien str) (tmp str) (rt-flag str) (part str)) -> (list i64) (!io !fs-ro !exec)
     (let* ((wdir (sh/path-join tmp "wasm_parity"))
+           (req-rt (fx> (len rt-flag) 0))
            (argv (append (list (alien-run) "--lib-dir" "lib" "tests/media/wasm_parity_test.aln")
-                         (append (if req-rt (list "--require-wasm-rt") nil)
+                         (append (if req-rt (list rt-flag) nil)
                                  (append (if (fx> (len part) 0) (list "--part" part) nil) (list wdir alien)))))
            (r (sh/exec-cmd argv ""))
            (rec (terminal-record (at r 1))))
