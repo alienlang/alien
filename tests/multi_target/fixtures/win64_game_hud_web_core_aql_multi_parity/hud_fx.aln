@@ -1,0 +1,420 @@
+;;; Parity fixture for game.hud (lib/game/hud.aln): constants, permille and byte formatting, the touch-target
+;;; rule, and for each widget its key and text tree, labels, buttons, badge colors and progress bar.
+(import game.hud :as h)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch_kit.theme :as th)
+(import gw_check :as w)
+
+;; Return a single row pairing label with its stringified value.
+(def- row ((k str) (v str)) -> (pair str str)
+  (cons k v))
+
+;; Build a style that passes hud-touch-target-ok? via min dimensions only.
+(def- base-min-style () -> ui/Style
+  (ui/style-with-min (ui/style-with-size (ui/default-style) -1 -1) 704 704))
+
+;; Build a style that passes hud-touch-target-ok? via fixed explicit dimensions only.
+(def- base-fixed-style () -> ui/Style
+  (ui/style-with-flex (ui/style-with-size (ui/default-style) 704 704) 0 0 -1))
+
+;; Wrap a style into a minimal test button VNode.
+(def- btn-with-style ((st ui/Style)) -> ui/VNode
+  (ui/v-button 1 st "OK" 99))
+
+;; Find the first VNode in subtree matching AM-PROP-TEST-ID == tid.
+(def- find-tid-list ((nodes (list ui/VNode)) (tid str)) -> (? ui/VNode)
+  (if (null nodes)
+    nil
+    (let ((hit (find-tid (car nodes) tid)))
+      (if (not (null hit)) hit (find-tid-list (cdr nodes) tid)))))
+
+;; Search vn and descendants for AM-PROP-TEST-ID == tid.
+(def- find-tid ((vn ui/VNode) (tid str)) -> (? ui/VNode)
+  (let ((cur (ui/vnode-get-str vn (p/AM-PROP-TEST-ID))))
+    (if (and (not (null cur)) (equal cur tid))
+      vn
+      (find-tid-list (ui/vnode-children vn) tid))))
+
+;; Collect all VNodes with AM-VIEW-BUTTON in subtree.
+(def- collect-btns-list ((nodes (list ui/VNode)) (acc (list ui/VNode))) -> (list ui/VNode)
+  (if (null nodes)
+    acc
+    (collect-btns-list (cdr nodes) (collect-btns (car nodes) acc))))
+
+;; Prepend button VNodes found under vn onto acc.
+(def- collect-btns ((vn ui/VNode) (acc (list ui/VNode))) -> (list ui/VNode)
+  (let ((a1 (if (fx= (ui/vnode-kind vn) (p/AM-VIEW-BUTTON)) (cons vn acc) acc)))
+    (collect-btns-list (ui/vnode-children vn) a1)))
+
+;; Verify sibling keys are distinct and return count of nodes visited.
+(def- count-unique-keys-list ((nodes (list ui/VNode)) (seen (map i64 bool)) (n i64)) -> (pair bool (pair (map i64 bool) i64))
+  (if (null nodes)
+    (cons t (cons seen n))
+    (let ((r (count-unique-keys (car nodes) seen n)))
+      (if (car r)
+        (count-unique-keys-list (cdr nodes) (car (cdr r)) (cdr (cdr r)))
+        r))))
+
+;; Verify unique VNode keys recursively across a widget subtree.
+(def- count-unique-keys ((vn ui/VNode) (seen (map i64 bool)) (n i64)) -> (pair bool (pair (map i64 bool) i64))
+  (let ((k (ui/vnode-key vn)))
+    (if (has seen k)
+      (cons nil (cons seen n))
+      (count-unique-keys-list (ui/vnode-children vn) (put seen k t) (fx+ n 1)))))
+
+;; Collect all nodes in subtree matching a VNode kind.
+(def- find-kind-list ((nodes (list ui/VNode)) (kind i64)) -> (? ui/VNode)
+  (if (null nodes)
+    nil
+    (let ((hit (find-kind (car nodes) kind)))
+      (if (not (null hit)) hit (find-kind-list (cdr nodes) kind)))))
+
+;; Find first descendant with the requested kind.
+(def- find-kind ((vn ui/VNode) (kind i64)) -> (? ui/VNode)
+  (if (fx= (ui/vnode-kind vn) kind)
+    vn
+    (find-kind-list (ui/vnode-children vn) kind)))
+
+;; Format i32 property value or "none" if absent.
+(def- prop-i32-s ((vn ui/VNode) (prop i64)) -> str
+  (let ((v (ui/vnode-get-i32 vn prop)))
+    (if (null v) "none" (str v))))
+
+;; Format string property value or "none" if absent.
+(def- prop-str-s ((vn ui/VNode) (prop i64)) -> str
+  (let ((v (ui/vnode-get-str vn prop)))
+    (if (null v) "none" v)))
+
+;; Inspect a progress bar fill flex-grow weight and track max-w inside a widget.
+(def- find-bar-stats-list ((nodes (list ui/VNode))) -> str
+  (if (null nodes)
+    "none"
+    (let ((s (find-bar-stats (car nodes))))
+      (if (equal s "none") (find-bar-stats-list (cdr nodes)) s))))
+
+;; Identify the clipped hstack progress bar track and summarize its max-w, fill grow, and danger color match.
+(def- find-bar-stats ((vn ui/VNode)) -> str
+  (let ((clip (ui/vnode-get-i32 vn (p/AM-PROP-CLIP)))
+        (kids (ui/vnode-children vn)))
+    (if (and (not (null clip)) (fx= clip 1) (fx= (len kids) 2))
+      (let* ((fill (car kids))
+             (rest (car (cdr kids)))
+             (fg (ui/style-flex-grow (ui/vnode-style fill)))
+             (rg (ui/style-flex-grow (ui/vnode-style rest)))
+             (mw (ui/style-max-w-q4 (ui/vnode-style vn)))
+             (bg (prop-i32-s fill (p/AM-PROP-BG-RGBA))))
+        (cat (str mw) ":" (str fg) ":" (str rg) ":" bg))
+      (find-bar-stats-list kids))))
+
+;; Summarize a badge's danger color match by searching for a text label.
+(def- badge-bg-for-list ((nodes (list ui/VNode)) (txt str)) -> str
+  (if (null nodes)
+    "none"
+    (let ((s (badge-bg-for (car nodes) txt)))
+      (if (equal s "none") (badge-bg-for-list (cdr nodes) txt) s))))
+
+;; Locate a text VNode matching txt inside a badge wrapper and inspect parent BG-RGBA.
+(def- badge-bg-for ((vn ui/VNode) (txt str)) -> str
+  (let ((kids (ui/vnode-children vn)))
+    (if (and (fx= (len kids) 1)
+             (equal (prop-str-s (car kids) (p/AM-PROP-TEXT)) txt))
+      (prop-i32-s vn (p/AM-PROP-BG-RGBA))
+      (badge-bg-for-list kids txt))))
+
+;; Key of a node with its text if it has one, then its children in parentheses, so that moving a node changes the string.
+(def- tree-s ((vn ui/VNode)) -> str
+  (let ((txt (prop-str-s vn (p/AM-PROP-TEXT))) (kids (ui/vnode-children vn)))
+    (cat (str (ui/vnode-key vn)) (if (or (equal txt "") (equal txt "none")) "" (cat "=" txt))
+         (if (null kids) "" (cat "(" (tree-s (car kids)) (trees-s (cdr kids)) ")")))))
+
+;; The same for each later sibling, with a comma before each.
+(def- trees-s ((nodes (list ui/VNode))) -> str
+  (if (null nodes) "" (cat "," (tree-s (car nodes)) (trees-s (cdr nodes)))))
+
+;; Test id, accessibility label, tap handler and text color of a button.
+(def- btn-s ((vn ui/VNode)) -> str
+  (let ((bs (ui/vnode-binds vn)))
+    (cat (prop-str-s vn (p/AM-PROP-TEST-ID)) "|" (prop-str-s vn (p/AM-PROP-A11Y-LABEL)) "|"
+         (if (null bs) "none" (str (ui/eventbind-handler-id (car bs)))) "|" (prop-i32-s vn (p/AM-PROP-FG-RGBA)))))
+
+;; Expected rows: permille values are exact integer arithmetic, trees and labels are read off the widget source.
+(def- expected-rows ((tok th/ThemeTokens)) -> (list (pair str str))
+  (let ((accent (str (th/themetokens-accent tok)))
+        (danger (str (th/themetokens-danger tok)))
+        (chip (str (th/themetokens-chip tok)))
+        (on-fg (str (th/themetokens-accent-fg tok)))
+        (muted (str (th/themetokens-fg-muted tok)))
+        (max-q4 (str (p/AM-Q4-COORD-MAX))))
+    (list
+      (row "hud.const.min_touch" "704")
+      (row "hud.const.bar_height" "160")
+      (row "hud.struct.preds" "t:t:t:t:t")
+      (row "hud.pm.hi_zero" "0")
+      (row "hud.pm.hi_neg" "0")
+      (row "hud.pm.cur_zero" "0")
+      (row "hud.pm.cur_neg" "0")
+      (row "hud.pm.cur_eq_hi" "1000")
+      (row "hud.pm.cur_gt_hi" "1000")
+      (row "hud.pm.quarter" "250")
+      (row "hud.pm.third" "333")
+      (row "hud.pm.direct_max" "500")
+      (row "hud.pm.large_min" "500")
+      (row "hud.pm.large_adj_yes" "998")
+      (row "hud.pm.large_adj_no" "999")
+      (row "hud.pm.large_rem_1000" "500")
+      (row "hud.pm.large_q1000_adj" "999")
+      (row "hud.pm.large_q1000_noadj" "1000")
+      (row "hud.pm.huge_safe" "500")
+      (row "hud.fill.neg_track" "0")
+      (row "hud.fill.zero_track" "0")
+      (row "hud.fill.normal" "500")
+      (row "hud.fill.max_track" max-q4)
+      (row "hud.fill.over_max_track" max-q4)
+      (row "hud.bytes.neg" "0 B")
+      (row "hud.bytes.zero" "0 B")
+      (row "hud.bytes.last_b" "1023 B")
+      (row "hud.bytes.first_kb" "1 KB")
+      (row "hud.bytes.last_kb" "1023 KB")
+      (row "hud.bytes.first_mb" "1 MB")
+      (row "hud.bytes.five_mb" "5 MB")
+      (row "hud.touch.max_h_704" "t")
+      (row "hud.touch.max_w_704" "t")
+      (row "hud.bytes.last_1mb" "1 MB")
+      (row "hud.touch.min_ok" "t")
+      (row "hud.touch.min_h_703" "nil")
+      (row "hud.touch.min_w_703" "nil")
+      (row "hud.touch.fixed_ok" "t")
+      (row "hud.touch.fixed_basis_704" "t")
+      (row "hud.touch.fixed_basis_703" "nil")
+      (row "hud.touch.fixed_shrink_1" "nil")
+      (row "hud.touch.fixed_shrink_neg1" "nil")
+      (row "hud.touch.fixed_h_703" "nil")
+      (row "hud.touch.fixed_w_703" "nil")
+      (row "hud.touch.max_h_703" "nil")
+      (row "hud.touch.max_w_703" "nil")
+      (row "hud.bar.normal_a11y" "hud-bar|SCORE 1200 W3 x4 HP 80/100 SH 15 G 50")
+      (row "hud.bar.normal_combo_bg" accent)
+      (row "hud.bar.danger_combo_bg" danger)
+      (row "hud.bar.unique_keys" "t")
+      (row "hud.boss.at_300" (cat "2240:300:700:" accent))
+      (row "hud.boss.at_299" (cat "2240:299:701:" danger))
+      (row "hud.boss.track_clamped_lo" (cat "160:500:500:" accent))
+      (row "hud.boss.track_clamped_hi" (cat max-q4 ":500:500:" accent))
+      (row "hud.boss.a11y" "boss-gauge|Hydra P2/3")
+      (row "hud.boss.unique_keys" "t")
+      (row "hud.upg.afford" (cat "1:t:" accent "|Hydra Lv.2/5"))
+      (row "hud.upg.unafford" (cat "0:t:" chip "|Upgrade 50 G"))
+      (row "hud.upg.maxed" (cat "0:t:" chip "|MAXED"))
+      (row "hud.upg.zero_hid" (cat "0:t:" chip "|Upgrade 50 G"))
+      (row "hud.upg.unique_keys" "t")
+      (row "hud.lb.full" "leaderboard-row-1|#1 Ada [PRO] 900  01:12 VERIFIED|1:t")
+      (row "hud.lb.plain" "leaderboard-row-2|#2 Bob 400 LOCAL|0:none")
+      (row "hud.lb.zero_hid" "0:none")
+      (row "hud.lb.unique_keys" "t")
+      (row "hud.sync.online" (cat "sync-pill|ONLINE Pending: 3 | WAL: 1 KB | Seq: 42|1:t:" accent "|Sync Now"))
+      (row "hud.sync.offline" (cat "sync-pill|OFFLINE Pending: 3 | WAL: 1 KB | Seq: 42|0:t:" chip "|Offline"))
+      (row "hud.sync.zero_hid" (cat "0:t:" chip "|Sync now"))
+      (row "hud.sync.unique_keys" "t")
+      (row "hud.pm.direct_floor" "999")
+      (row "hud.bar.tree" "100(110(101(102=SCORE 1200,103(104=W3),105(106=x4)),107(108=HP 80/100 SH 15,109=G 50)))")
+      (row "hud.boss.tree" "200(201(202=Hydra,203(204=P2/3)),205(206,208),207=300 / 1000 HP)")
+      (row "hud.upg.tree" "300(307(301(302=Hydra Lv.2/5,303=Fast),306=Upgrade 50 G),304(305,308))")
+      (row "hud.lb.tree" "400(409(404(405(406=#1),401(402=Ada [PRO],403=900  01:12)),411(407(408=VERIFIED),410=Replay)))")
+      (row "hud.lb.plain_tree" "400(409(404(405(406=#2),401(402=Bob,403=400)),407(408=LOCAL)))")
+      (row "hud.sync.tree" "500(510(502(503(504=ONLINE),501=Sync Now),505=Pending: 3 | WAL: 1 KB | Seq: 42))")
+      (row "hud.upg.ids" "card-upgrade-blade")
+      (row "hud.upg.bar" (cat "2240:400:600:" accent))
+      (row "hud.upg.btn" (cat "upgrade-blade|Hydra Upgrade 50 G|10|" on-fg))
+      (row "hud.upg.btn_off" (cat "upgrade-blade|Hydra Upgrade 50 G|none|" muted))
+      (row "hud.upg.hid_one" "1")
+      (row "hud.lb.btn" (cat "leaderboard-action-1|Replay Ada [PRO]|21|" on-fg))
+      (row "hud.lb.no_label" "0")
+      (row "hud.lb.short" "#3 Cy [T] 7  d LOCAL|1")
+      (row "hud.sync.btn" (cat "btn-sync-now|Sync now|31|" on-fg))
+      (row "hud.sync.btn_off" (cat "btn-sync-now|Sync unavailable while offline|none|" muted))
+      (row "hud.sync.badges" (cat accent ":" danger)))))
+
+;; Evaluate all actual rows against game.hud exports.
+(def- actual-rows ((tok th/ThemeTokens)) -> (list (pair str str))
+  (let* ((bar-pr (h/make-hudbarprops 1200 3 4 80 100 15 "G" 50))
+         (bar-hi (h/make-hudbarprops 1200 3 5 80 100 15 "G" 50))
+         (boss-300 (h/make-bossgaugeprops "Hydra" 2 3 300 1000 2240))
+         (boss-299 (h/make-bossgaugeprops "Hydra" 2 3 299 1000 2240))
+         (boss-lo (h/make-bossgaugeprops "Hydra" 2 3 500 1000 159))
+         (boss-hi (h/make-bossgaugeprops "Hydra" 2 3 500 1000 (fx+ (p/AM-Q4-COORD-MAX) 1)))
+         (upg-ok (h/make-upgradecardprops "blade" "Hydra" "Fast" 2 5 50 "G" t 10))
+         (upg-no (h/make-upgradecardprops "blade" "Hydra" "Fast" 2 5 50 "G" nil 10))
+         (upg-mx (h/make-upgradecardprops "blade" "Hydra" "Fast" 5 5 50 "G" t 10))
+         (upg-z  (h/make-upgradecardprops "blade" "Hydra" "Fast" 2 5 50 "G" t 0))
+         (lb-full (h/make-leaderboardrowprops 1 "Ada" "PRO" 900 "01:12" t "Replay" 21))
+         (lb-plain (h/make-leaderboardrowprops 2 "Bob" "" 400 "" nil "Replay" 0))
+         (lb-zero (h/make-leaderboardrowprops 3 "Cy" "" 100 "" nil "Ghost" 0))
+         (sp-on (h/make-syncpillprops t 3 1024 42 31))
+         (sp-off (h/make-syncpillprops nil 3 1024 42 31))
+         (sp-z (h/make-syncpillprops t 3 1024 42 0))
+         (vn-bar (h/game-hud-bar 100 tok bar-pr))
+         (vn-bar-hi (h/game-hud-bar 100 tok bar-hi))
+         (vn-b300 (h/game-boss-gauge 200 tok boss-300))
+         (vn-b299 (h/game-boss-gauge 200 tok boss-299))
+         (vn-blo (h/game-boss-gauge 200 tok boss-lo))
+         (vn-bhi (h/game-boss-gauge 200 tok boss-hi))
+         (vn-uok (h/game-upgrade-card 300 tok upg-ok))
+         (vn-uno (h/game-upgrade-card 300 tok upg-no))
+         (vn-umx (h/game-upgrade-card 300 tok upg-mx))
+         (vn-uz (h/game-upgrade-card 300 tok upg-z))
+         (vn-lf (h/game-leaderboard-row 400 tok lb-full))
+         (vn-lp (h/game-leaderboard-row 400 tok lb-plain))
+         (vn-lz (h/game-leaderboard-row 400 tok lb-zero))
+         (vn-son (h/game-sync-pill 500 tok sp-on))
+         (vn-soff (h/game-sync-pill 500 tok sp-off))
+         (vn-sz (h/game-sync-pill 500 tok sp-z))
+         (vn-short (h/game-leaderboard-row 400 tok (h/make-leaderboardrowprops 3 "Cy" "T" 7 "d" nil "R" 1)))
+         (uok-btns (collect-btns vn-uok nil))
+         (uno-btns (collect-btns vn-uno nil))
+         (umx-btns (collect-btns vn-umx nil))
+         (uz-btns (collect-btns vn-uz nil))
+         (lf-btns (collect-btns vn-lf nil))
+         (lp-btns (collect-btns vn-lp nil))
+         (lz-btns (collect-btns vn-lz nil))
+         (son-btns (collect-btns vn-son nil))
+         (soff-btns (collect-btns vn-soff nil))
+         (sz-btns (collect-btns vn-sz nil))
+         (uok-b (car uok-btns))
+         (uno-b (car uno-btns))
+         (umx-b (car umx-btns))
+         (uz-b (car uz-btns))
+         (lf-b (car lf-btns))
+         (son-b (car son-btns))
+         (soff-b (car soff-btns))
+         (sz-b (car sz-btns)))
+    (list
+      (row "hud.const.min_touch" (str (h/HUD-MIN-TOUCH-Q4)))
+      (row "hud.const.bar_height" (str (h/HUD-BAR-HEIGHT-Q4)))
+      (row "hud.struct.preds"
+           (cat (w/bool-s (h/hudbarprops-p bar-pr)) ":"
+                (w/bool-s (h/bossgaugeprops-p boss-300)) ":"
+                (w/bool-s (h/upgradecardprops-p upg-ok)) ":"
+                (w/bool-s (h/leaderboardrowprops-p lb-full)) ":"
+                (w/bool-s (h/syncpillprops-p sp-on))))
+      (row "hud.pm.hi_zero" (str (h/hud-permille 5 0)))
+      (row "hud.pm.hi_neg" (str (h/hud-permille 5 -5)))
+      (row "hud.pm.cur_zero" (str (h/hud-permille 0 100)))
+      (row "hud.pm.cur_neg" (str (h/hud-permille -1 100)))
+      (row "hud.pm.cur_eq_hi" (str (h/hud-permille 100 100)))
+      (row "hud.pm.cur_gt_hi" (str (h/hud-permille 101 100)))
+      (row "hud.pm.quarter" (str (h/hud-permille 1 4)))
+      (row "hud.pm.third" (str (h/hud-permille 1 3)))
+      (row "hud.pm.direct_max" (str (h/hud-permille 1000000000000000 2000000000000000)))
+      (row "hud.pm.large_min" (str (h/hud-permille 1000000000000001 2000000000000002)))
+      (row "hud.pm.large_adj_yes" (str (h/hud-permille 1998000000000998 2000000000000999)))
+      (row "hud.pm.large_adj_no" (str (h/hud-permille 1998000000000999 2000000000000999)))
+      (row "hud.pm.large_rem_1000" (str (h/hud-permille 1000000000001000 2000000000000999)))
+      (row "hud.pm.large_q1000_adj" (str (h/hud-permille 2000000000000998 2000000000000999)))
+      (row "hud.pm.large_q1000_noadj" (str (h/hud-permille 2000000000000999 2000000000000999)))
+      (row "hud.pm.huge_safe" (str (h/hud-permille 10000000000000000 20000000000000000)))
+      (row "hud.fill.neg_track" (str (h/hud-bar-fill-q4 1000 1000 -50)))
+      (row "hud.fill.zero_track" (str (h/hud-bar-fill-q4 1000 1000 0)))
+      (row "hud.fill.normal" (str (h/hud-bar-fill-q4 250 1000 2000)))
+      (row "hud.fill.max_track" (str (h/hud-bar-fill-q4 1000 1000 (p/AM-Q4-COORD-MAX))))
+      (row "hud.fill.over_max_track" (str (h/hud-bar-fill-q4 1000 1000 (fx+ (p/AM-Q4-COORD-MAX) 1))))
+      (row "hud.bytes.neg" (h/hud-format-bytes -1))
+      (row "hud.bytes.zero" (h/hud-format-bytes 0))
+      (row "hud.bytes.last_b" (h/hud-format-bytes 1023))
+      (row "hud.bytes.first_kb" (h/hud-format-bytes 1024))
+      (row "hud.bytes.last_kb" (h/hud-format-bytes 1048575))
+      (row "hud.bytes.first_mb" (h/hud-format-bytes 1048576))
+      (row "hud.touch.max_h_704" (w/bool-s (h/hud-touch-target-ok? (btn-with-style (ui/style-with-max (base-min-style) 1000 704)))))
+      (row "hud.touch.max_w_704" (w/bool-s (h/hud-touch-target-ok? (btn-with-style (ui/style-with-max (base-min-style) 704 1000)))))
+      (row "hud.bytes.last_1mb" (h/hud-format-bytes 2097151))
+      (row "hud.bytes.five_mb" (h/hud-format-bytes 5242880))
+      (row "hud.touch.min_ok" (w/bool-s (h/hud-touch-target-ok? (btn-with-style (base-min-style)))))
+      (row "hud.touch.min_h_703"
+           (w/bool-s (h/hud-touch-target-ok? (btn-with-style (ui/style-with-min (ui/style-with-size (ui/default-style) -1 -1) 704 703)))))
+      (row "hud.touch.min_w_703"
+           (w/bool-s (h/hud-touch-target-ok? (btn-with-style (ui/style-with-min (ui/style-with-size (ui/default-style) -1 -1) 703 704)))))
+      (row "hud.touch.fixed_ok" (w/bool-s (h/hud-touch-target-ok? (btn-with-style (base-fixed-style)))))
+      (row "hud.touch.fixed_basis_704"
+           (w/bool-s (h/hud-touch-target-ok? (btn-with-style (ui/style-with-flex (ui/style-with-size (ui/default-style) 704 704) 0 0 704)))))
+      (row "hud.touch.fixed_basis_703"
+           (w/bool-s (h/hud-touch-target-ok? (btn-with-style (ui/style-with-flex (ui/style-with-size (ui/default-style) 704 704) 0 0 703)))))
+      (row "hud.touch.fixed_shrink_1"
+           (w/bool-s (h/hud-touch-target-ok? (btn-with-style (ui/style-with-flex (ui/style-with-size (ui/default-style) 704 704) 0 1 -1)))))
+      (row "hud.touch.fixed_shrink_neg1"
+           (w/bool-s (h/hud-touch-target-ok? (btn-with-style (ui/style-with-flex (ui/style-with-size (ui/default-style) 704 704) 0 -1 -1)))))
+      (row "hud.touch.fixed_h_703"
+           (w/bool-s (h/hud-touch-target-ok? (btn-with-style (ui/style-with-flex (ui/style-with-size (ui/default-style) 704 703) 0 0 -1)))))
+      (row "hud.touch.fixed_w_703"
+           (w/bool-s (h/hud-touch-target-ok? (btn-with-style (ui/style-with-flex (ui/style-with-size (ui/default-style) 703 704) 0 0 -1)))))
+      (row "hud.touch.max_h_703"
+           (w/bool-s (h/hud-touch-target-ok? (btn-with-style (ui/style-with-max (base-min-style) 1000 703)))))
+      (row "hud.touch.max_w_703"
+           (w/bool-s (h/hud-touch-target-ok? (btn-with-style (ui/style-with-max (base-min-style) 703 1000)))))
+      (row "hud.bar.normal_a11y"
+           (cat (prop-str-s vn-bar (p/AM-PROP-TEST-ID)) "|" (prop-str-s vn-bar (p/AM-PROP-A11Y-LABEL))))
+      (row "hud.bar.normal_combo_bg" (badge-bg-for vn-bar "x4"))
+      (row "hud.bar.danger_combo_bg" (badge-bg-for vn-bar-hi "x5"))
+      (row "hud.bar.unique_keys" (w/bool-s (car (count-unique-keys vn-bar (map) 0))))
+      (row "hud.boss.at_300" (find-bar-stats vn-b300))
+      (row "hud.boss.at_299" (find-bar-stats vn-b299))
+      (row "hud.boss.track_clamped_lo" (find-bar-stats vn-blo))
+      (row "hud.boss.track_clamped_hi" (find-bar-stats vn-bhi))
+      (row "hud.boss.a11y"
+           (cat (prop-str-s vn-b300 (p/AM-PROP-TEST-ID)) "|" (prop-str-s vn-b300 (p/AM-PROP-A11Y-LABEL))))
+      (row "hud.boss.unique_keys" (w/bool-s (car (count-unique-keys vn-b300 (map) 0))))
+      (row "hud.upg.afford"
+           (cat (prop-i32-s uok-b (p/AM-PROP-ENABLED)) ":" (w/bool-s (h/hud-touch-target-ok? uok-b)) ":"
+                (prop-i32-s uok-b (p/AM-PROP-BG-RGBA)) "|" (prop-str-s vn-uok (p/AM-PROP-A11Y-LABEL))))
+      (row "hud.upg.unafford"
+           (cat (prop-i32-s uno-b (p/AM-PROP-ENABLED)) ":" (w/bool-s (h/hud-touch-target-ok? uno-b)) ":"
+                (prop-i32-s uno-b (p/AM-PROP-BG-RGBA)) "|" (prop-str-s uno-b (p/AM-PROP-TEXT))))
+      (row "hud.upg.maxed"
+           (cat (prop-i32-s umx-b (p/AM-PROP-ENABLED)) ":" (w/bool-s (h/hud-touch-target-ok? umx-b)) ":"
+                (prop-i32-s umx-b (p/AM-PROP-BG-RGBA)) "|" (prop-str-s umx-b (p/AM-PROP-TEXT))))
+      (row "hud.upg.zero_hid"
+           (cat (prop-i32-s uz-b (p/AM-PROP-ENABLED)) ":" (w/bool-s (h/hud-touch-target-ok? uz-b)) ":"
+                (prop-i32-s uz-b (p/AM-PROP-BG-RGBA)) "|" (prop-str-s uz-b (p/AM-PROP-TEXT))))
+      (row "hud.upg.unique_keys" (w/bool-s (car (count-unique-keys vn-uok (map) 0))))
+      (row "hud.lb.full"
+           (cat (prop-str-s vn-lf (p/AM-PROP-TEST-ID)) "|" (prop-str-s vn-lf (p/AM-PROP-A11Y-LABEL))
+                "|" (str (len lf-btns)) ":" (w/bool-s (h/hud-touch-target-ok? lf-b))))
+      (row "hud.lb.plain"
+           (cat (prop-str-s vn-lp (p/AM-PROP-TEST-ID)) "|" (prop-str-s vn-lp (p/AM-PROP-A11Y-LABEL))
+                "|" (str (len lp-btns)) ":none"))
+      (row "hud.lb.zero_hid" (cat (str (len lz-btns)) ":none"))
+      (row "hud.lb.unique_keys" (w/bool-s (car (count-unique-keys vn-lf (map) 0))))
+      (row "hud.sync.online"
+           (cat (prop-str-s vn-son (p/AM-PROP-TEST-ID)) "|" (prop-str-s vn-son (p/AM-PROP-A11Y-LABEL))
+                "|" (prop-i32-s son-b (p/AM-PROP-ENABLED)) ":" (w/bool-s (h/hud-touch-target-ok? son-b)) ":"
+                (prop-i32-s son-b (p/AM-PROP-BG-RGBA)) "|" (prop-str-s son-b (p/AM-PROP-TEXT))))
+      (row "hud.sync.offline"
+           (cat (prop-str-s vn-soff (p/AM-PROP-TEST-ID)) "|" (prop-str-s vn-soff (p/AM-PROP-A11Y-LABEL))
+                "|" (prop-i32-s soff-b (p/AM-PROP-ENABLED)) ":" (w/bool-s (h/hud-touch-target-ok? soff-b)) ":"
+                (prop-i32-s soff-b (p/AM-PROP-BG-RGBA)) "|" (prop-str-s soff-b (p/AM-PROP-TEXT))))
+      (row "hud.sync.zero_hid"
+           (cat (prop-i32-s sz-b (p/AM-PROP-ENABLED)) ":" (w/bool-s (h/hud-touch-target-ok? sz-b)) ":"
+                (prop-i32-s sz-b (p/AM-PROP-BG-RGBA)) "|" (prop-str-s sz-b (p/AM-PROP-A11Y-LABEL))))
+      (row "hud.sync.unique_keys" (w/bool-s (car (count-unique-keys vn-son (map) 0))))
+      (row "hud.pm.direct_floor" (str (h/hud-permille 999999 1000000)))
+      (row "hud.bar.tree" (tree-s vn-bar))
+      (row "hud.boss.tree" (tree-s vn-b300))
+      (row "hud.upg.tree" (tree-s vn-uok))
+      (row "hud.lb.tree" (tree-s vn-lf))
+      (row "hud.lb.plain_tree" (tree-s vn-lp))
+      (row "hud.sync.tree" (tree-s vn-son))
+      (row "hud.upg.ids" (prop-str-s vn-uok (p/AM-PROP-TEST-ID)))
+      (row "hud.upg.bar" (find-bar-stats vn-uok))
+      (row "hud.upg.btn" (btn-s uok-b))
+      (row "hud.upg.btn_off" (btn-s uno-b))
+      (row "hud.upg.hid_one" (prop-i32-s (car (collect-btns (h/game-upgrade-card 300 tok (h/make-upgradecardprops "blade" "Hydra" "Fast" 2 5 50 "G" t 1)) nil)) (p/AM-PROP-ENABLED)))
+      (row "hud.lb.btn" (btn-s lf-b))
+      (row "hud.lb.no_label" (str (len (collect-btns (h/game-leaderboard-row 400 tok (h/make-leaderboardrowprops 1 "Ada" "" 9 "" t "" 21)) nil))))
+      (row "hud.lb.short" (cat (prop-str-s vn-short (p/AM-PROP-A11Y-LABEL)) "|" (str (len (collect-btns vn-short nil)))))
+      (row "hud.sync.btn" (btn-s son-b))
+      (row "hud.sync.btn_off" (btn-s soff-b))
+      (row "hud.sync.badges" (cat (badge-bg-for vn-son "ONLINE") ":" (badge-bg-for vn-soff "OFFLINE"))))))
+
+;; Entry point: verify all game.hud rows strictly and emit canonical output.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((tok (th/theme-light)))
+    (w/emit-verified (expected-rows tok) (actual-rows tok))))

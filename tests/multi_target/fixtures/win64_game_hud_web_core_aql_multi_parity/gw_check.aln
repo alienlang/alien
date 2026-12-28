@@ -1,0 +1,98 @@
+;;; Strict row checker and byte helpers for win64_game_hud_web_core_aql_multi_parity.
+;;; Rejects duplicate expected labels, duplicate actual labels, missing labels,
+;;; unknown labels, and wrong values loudly.
+(module gw_check
+  (import result :as r)
+  (import str :as s)
+  (export check-rows verify-rows verify-neg-controls emit-verified hex-bytes bool-s)
+
+  ;; Format a boolean canonically as "t" or "nil".
+  (def bool-s ((v bool)) -> str
+    (if v "t" "nil"))
+
+  ;; Decode hex string into raw bytes, failing loudly on invalid hex.
+  (def hex-bytes ((hex str)) -> str
+    (let ((value (s/hex-to-bytes hex)))
+      (if (stringp value) value (error (cat "invalid hex fixture: " hex)))))
+
+  ;; Insert expected (label . value) rows into a map, returning Err on duplicate expected labels.
+  (def- build-expected ((xs (list (pair str str))) (m (map str str))) -> (r/Result (map str str) str)
+    (if (null xs)
+      (r/Ok m)
+      (let* ((k (car (car xs)))
+             (v (cdr (car xs))))
+        (if (has m k)
+          (r/Err (cat "duplicate expected label: " k))
+          (build-expected (cdr xs) (put m k v))))))
+
+  ;; Verify actual rows against expected map: Err at once on a duplicate or unknown label, else Err naming every wrong value.
+  (def- check-actual ((xs (list (pair str str))) (exp (map str str)) (seen (map str bool)) (bad str)) -> (r/Result (map str bool) str)
+    (if (null xs)
+      (if (equal bad "") (r/Ok seen) (r/Err bad))
+      (let* ((k (car (car xs)))
+             (v (cdr (car xs))))
+        (cond
+          ((has seen k) (r/Err (cat "duplicate label: " k)))
+          ((not (has exp k)) (r/Err (cat "unknown label: " k)))
+          ((not (equal v (get-or exp k "")))
+           (check-actual (cdr xs) exp (put seen k t)
+             (cat bad (if (equal bad "") "" "\n") "wrong " k ": got " v ", expected " (get-or exp k ""))))
+          (t (check-actual (cdr xs) exp (put seen k t) bad))))))
+
+  ;; Verify every expected label appeared in seen, returning Err on the first missing label.
+  (def- check-missing ((xs (list (pair str str))) (seen (map str bool))) -> (r/Result bool str)
+    (if (null xs)
+      (r/Ok t)
+      (let ((k (car (car xs))))
+        (if (has seen k)
+          (check-missing (cdr xs) seen)
+          (r/Err (cat "missing label: " k))))))
+
+  ;; Strictly validate expected vs actual (label . value) rows without raising.
+  (def check-rows ((expected (list (pair str str))) (actual (list (pair str str)))) -> (r/Result bool str)
+    (match (build-expected expected (map))
+      ((r/Err e) (r/Err e))
+      ((r/Ok exp)
+       (match (check-actual actual exp (map) "")
+         ((r/Err e) (r/Err e))
+         ((r/Ok seen) (check-missing expected seen))))))
+
+  ;; Strictly validate expected vs actual (label . value) rows, raising on any mismatch.
+  (def verify-rows ((expected (list (pair str str))) (actual (list (pair str str)))) -> bool
+    (match (check-rows expected actual)
+      ((r/Ok _) t)
+      ((r/Err e) (error e))))
+
+  ;; Check that check-rows returns Err with the expected substring prefix.
+  (def- err-has? ((res (r/Result bool str)) (want str)) -> bool
+    (match res
+      ((r/Ok _) nil)
+      ((r/Err e) (s/starts-with e want))))
+
+  ;; Self-test proving check-rows rejects duplicate, missing, unknown, and wrong-value rows.
+  (def verify-neg-controls () -> bool
+    (let ((base (list (cons "a" "1") (cons "b" "2"))))
+      (and (match (check-rows base base) ((r/Ok _) t) ((r/Err _) nil))
+           (err-has? (check-rows (list (cons "a" "1") (cons "a" "1")) base) "duplicate expected label: a")
+           (err-has? (check-rows base (list (cons "a" "1") (cons "b" "2") (cons "a" "1"))) "duplicate label: a")
+           (err-has? (check-rows base (list (cons "a" "1"))) "missing label: b")
+           (err-has? (check-rows base (list (cons "a" "1") (cons "b" "2") (cons "c" "3"))) "unknown label: c")
+           (err-has? (check-rows base (list (cons "a" "1") (cons "b" "9"))) "wrong b: got 9, expected 2")
+           (err-has? (check-rows base (list (cons "a" "8") (cons "b" "9")))
+             "wrong a: got 8, expected 1\nwrong b: got 9, expected 2"))))
+
+  ;; Format verified rows in order as "label = value\n" lines.
+  (def- fmt-rows ((xs (list (pair str str))) (acc str)) -> str
+    (if (null xs)
+      acc
+      (let ((r (car xs)))
+        (fmt-rows (cdr xs) (cat acc (car r) " = " (cdr r) "\n")))))
+
+  ;; Strictly verify rows, write canonical transcript to stdout, and emit terminal marker.
+  (def emit-verified ((expected (list (pair str str))) (actual (list (pair str str)))) -> i64 (!io !exec)
+    (let ((_neg (if (verify-neg-controls) t (error "row checker negative controls failed")))
+          (_ok (verify-rows expected actual)))
+      (progn
+        (write-stdout (fmt-rows actual ""))
+        (write-stdout "complete\n")
+        0))))
