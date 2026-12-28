@@ -491,6 +491,28 @@
       (need (gg/close-verb st (list id)) "close truncated stream")
       0)))
 
+;; All direct GGUF work is gated, but an already-open descriptor can still be closed.
+(def- poisoned ((st rt/RtState) (path str)) -> i64 (!ffi !fs-ro)
+  (let* ((h (tensor st (rt/DT-F32) (list 1) (bytes-u32 1065353216)))
+         (out (cat path ".new")) (code "ERR_SESSION_POISONED"))
+    (need (gg/save-verb st (list path "x" h)) "prepare poisoned GGUF test")
+    (let* ((id (str (need (gg/open-verb st (list path)) "open before poisoning")))
+           (args (list id "x")))
+      (unwind-protect
+        (progn
+          (rt/rt-set-poisoned! st)
+          (expect-error (gg/open-verb st nil) code "poisoned open before argument validation")
+          (let ((saved (gg/save-verb st (list out "x" h))))
+            (check (not (sys-lstat out)) "poisoned save creates no file")
+            (expect-error saved code "poisoned save"))
+          (expect-error (gg/list-verb st (list id)) code "poisoned list")
+          (expect-error (gg/meta-verb st (list id)) code "poisoned metadata")
+          (expect-error (gg/info-verb st args) code "poisoned info")
+          (expect-error (gg/load-verb st args) code "poisoned load")
+          (expect-error (gg/dequant-verb st args) code "poisoned dequant"))
+        (need (gg/close-verb st (list id)) "close while poisoned"))
+      0)))
+
 ;; Keep temporary artifacts in one fresh directory and run the same binary in CI.
 (def- run-gguf-tests ((dir str)) -> i64 (!ffi !fs !fs-ro)
   (let ((st (rt/rt-state-new 1)) (path (cat dir "/fixture.gguf")))
@@ -501,6 +523,7 @@
     (malformed st path)
     (save-errors st path)
     (streaming st path)
+    (poisoned st path)
     (rt/rt-state-destroy! st)
     0))
 

@@ -324,13 +324,20 @@
           (let ((id (ffi-handle-new (make-gguffile (rt/rtstate-raw st) fd dir))))
             (if (fx> id 0) (rt/ok-val id) (rt/err-val "ERR_OOM" "GGUF handle table full")))))))
 
+  ;; Direct work handlers must enforce the dispatcher gate; close is teardown.
+  (defmacro with-live-state (st body)
+    `(if (rt/rt-poisoned? ,st)
+       (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned")
+       ,body))
+
   ;; GGUF_OPEN path -> GGUF handle.
   (def open-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
-    (if (not (fx= (length args) 1)) (bad-arg "GGUF_OPEN path")
-      (with-ok fd (pg/path-guard-open-read (car args))
-        (let ((r (open-dir st fd)))
-          (if (eq (car r) 'err) (gg-close fd) 0)
-          r))))
+    (with-live-state st
+      (if (not (fx= (length args) 1)) (bad-arg "GGUF_OPEN path")
+        (with-ok fd (pg/path-guard-open-read (car args))
+          (let ((r (open-dir st fd)))
+            (if (eq (car r) 'err) (gg-close fd) 0)
+            r)))))
 
   ;; An arbitrary runtime handle must not alias an open GGUF file in this state.
   (def- get-file ((st rt/RtState) (id i64)) -> (pair sym any) !ffi
@@ -348,18 +355,20 @@
 
   ;; GGUF_LIST handle -> tensor names in file order.
   (def list-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
-    (if (not (fx= (length args) 1)) (bad-arg "GGUF_LIST handle")
-      (with-ok id (rt/arg-u64 args 0 "GGUF handle")
-        (with-ok file (get-file st id) (rt/ok-val (directory-names (gguffile-dir file)))))))
+    (with-live-state st
+      (if (not (fx= (length args) 1)) (bad-arg "GGUF_LIST handle")
+        (with-ok id (rt/arg-u64 args 0 "GGUF handle")
+          (with-ok file (get-file st id) (rt/ok-val (directory-names (gguffile-dir file))))))))
 
   ;; GGUF_META handle [key] -> metadata map or one typed GgufMeta.
   (def meta-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
-    (let ((n (length args)))
-      (if (or (fx< n 1) (fx> n 2)) (bad-arg "GGUF_META handle [key]")
-        (with-ok id (rt/arg-u64 args 0 "GGUF handle")
-          (with-ok file (get-file st id)
-            (let* ((m (directory-meta (gguffile-dir file))) (x (if (fx= n 2) (map-get-or m (cadr args) nil) m)))
-              (if (null x) (rt/err-val "ERR_NOT_FOUND" "unknown GGUF metadata key") (rt/ok-val x))))))))
+    (with-live-state st
+      (let ((n (length args)))
+        (if (or (fx< n 1) (fx> n 2)) (bad-arg "GGUF_META handle [key]")
+          (with-ok id (rt/arg-u64 args 0 "GGUF handle")
+            (with-ok file (get-file st id)
+              (let* ((m (directory-meta (gguffile-dir file))) (x (if (fx= n 2) (map-get-or m (cadr args) nil) m)))
+                (if (null x) (rt/err-val "ERR_NOT_FOUND" "unknown GGUF metadata key") (rt/ok-val x)))))))))
 
   ;; The two load verbs and INFO share the same indexed name resolution.
   (def- find-info ((file GgufFile) (name str)) -> (pair sym any)
@@ -368,9 +377,10 @@
 
   ;; GGUF_INFO handle name -> GgufTensor directory entry.
   (def info-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
-    (if (not (fx= (length args) 2)) (bad-arg "GGUF_INFO handle name")
-      (with-ok id (rt/arg-u64 args 0 "GGUF handle")
-        (with-ok file (get-file st id) (find-info file (cadr args))))))
+    (with-live-state st
+      (if (not (fx= (length args) 2)) (bad-arg "GGUF_INFO handle name")
+        (with-ok id (rt/arg-u64 args 0 "GGUF handle")
+          (with-ok file (get-file st id) (find-info file (cadr args)))))))
 
   ;; Map scalars to host dtypes, widening I8/I16 because the runtime has no narrow signed slots.
   (def- runtime-type ((ty i64)) -> i64
@@ -630,19 +640,20 @@
 
   ;; Resolve and check the tensor before allocating any host storage.
   (def- load ((st rt/RtState) (args (list str)) (dequant bool)) -> (pair sym any) !ffi
-    (if (not (fx= (length args) 2)) (bad-arg "GGUF_LOAD or GGUF_LOAD_DEQUANT_F32 handle name")
-      (with-ok id (rt/arg-u64 args 0 "GGUF handle")
-        (with-ok file (get-file st id)
-          (with-ok ti (find-info file (cadr args))
-            (let ((ty (gguftensor-type ti)) (off (fx+ (directory-base (gguffile-dir file)) (gguftensor-offset ti))))
-              (cond
-                ((not dequant)
-                 (if (or (fx= ty 24) (fx= ty 25)) (load-widen st file ti off (rt/DT-I32))
-                   (load-raw st file ti off)))
-                ((fx= ty 0) (load-raw st file ti off))
-                ((or (fx= ty 1) (fx= ty 30) (fx> (car (geometry ty)) 1))
-                 (load-widen st file ti off (rt/DT-F32)))
-                (t (rt/err-val "ERR_DTYPE" "GGUF tensor type cannot be dequantized to f32")))))))))
+    (with-live-state st
+      (if (not (fx= (length args) 2)) (bad-arg "GGUF_LOAD or GGUF_LOAD_DEQUANT_F32 handle name")
+        (with-ok id (rt/arg-u64 args 0 "GGUF handle")
+          (with-ok file (get-file st id)
+            (with-ok ti (find-info file (cadr args))
+              (let ((ty (gguftensor-type ti)) (off (fx+ (directory-base (gguffile-dir file)) (gguftensor-offset ti))))
+                (cond
+                  ((not dequant)
+                   (if (or (fx= ty 24) (fx= ty 25)) (load-widen st file ti off (rt/DT-I32))
+                     (load-raw st file ti off)))
+                  ((fx= ty 0) (load-raw st file ti off))
+                  ((or (fx= ty 1) (fx= ty 30) (fx> (car (geometry ty)) 1))
+                   (load-widen st file ti off (rt/DT-F32)))
+                  (t (rt/err-val "ERR_DTYPE" "GGUF tensor type cannot be dequantized to f32"))))))))))
 
   ;; GGUF_LOAD handle name -> packed quants in U8; I8/I16 are sign-extended into I32.
   (def load-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (load st args nil))
@@ -867,11 +878,12 @@
   ;; Types: u8 i8 u16 i16 u32 i32 f32 bool str u64 i64 f64 and array:<type>.
   ;; An array's value is its element count followed by that many element values.
   (def save-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
-    (if (or (null args) (not (pg/path-validate (car args)))) (bad-arg "GGUF_SAVE requires an output path")
-      (with-ok plan (collect-save st (cdr args) (map) nil nil 32 24 (count-limit))
-        (let ((base (aligned (saveplan-header-bytes plan) (saveplan-align plan))))
-          (if (not (fits? (max-safe) base (saveplan-data-bytes plan))) (bad-arg "GGUF output size overflow")
-            (save-file st (car args) plan base))))))
+    (with-live-state st
+      (if (or (null args) (not (pg/path-validate (car args)))) (bad-arg "GGUF_SAVE requires an output path")
+        (with-ok plan (collect-save st (cdr args) (map) nil nil 32 24 (count-limit))
+          (let ((base (aligned (saveplan-header-bytes plan) (saveplan-align plan))))
+            (if (not (fits? (max-safe) base (saveplan-data-bytes plan))) (bad-arg "GGUF output size overflow")
+              (save-file st (car args) plan base)))))))
 
   ;; Register handlers as a function so callers share the same resolved names and effects.
   (def register-gguf-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)

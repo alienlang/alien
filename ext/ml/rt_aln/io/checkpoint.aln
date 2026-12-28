@@ -268,24 +268,26 @@
 
   ;; Complete a registered checkpoint command with explicit filesystem capabilities.
   (def run-checkpoint! ((st rt/RtState) (cmd io/IoCommand)) -> (pair sym any) (!ffi !fs !fs-ro !io !try)
-    (let ((verb (io/iocommand-verb cmd)) (args (io/iocommand-args cmd)))
-      (cond
-        ((equal verb "CKPT_SAVE")
-         (if (fx< (length args) 4)
-           (rt/err-val "ERR_INVALID_ARG" "expected path step epoch optimizer-metadata [handle ...]")
-           (let ((step (rt/arg-u64 args 1 "step")) (epoch (rt/arg-u64 args 2 "epoch")))
-             (cond
-               ((eq (car step) 'err) step)
-               ((eq (car epoch) 'err) epoch)
-               (t (save! (car args) (cdr step) (cdr epoch) (nth 3 args) st (cdr (cdr (cdr (cdr args))))))))))
-        ((or (equal verb "CKPT_LOAD") (equal verb "CKPT_VERIFY") (equal verb "CKPT_MANIFEST"))
-         (if (not (fx= (length args) 1))
-           (rt/err-val "ERR_INVALID_ARG" "expected a checkpoint path")
-           (let ((opened (pg/path-guard-open-read (car args))))
-             (if (eq (car opened) 'err) opened
-               (let ((fd (cdr opened)))
-                 (unwind-protect (read-checkpoint st fd verb) (pg/path-guard-close-fd! fd)))))))
-        (t (rt/err-val "ERR_UNKNOWN_VERB" verb)))))
+    (if (rt/rt-poisoned? st)
+      (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned")
+      (let ((verb (io/iocommand-verb cmd)) (args (io/iocommand-args cmd)))
+        (cond
+          ((equal verb "CKPT_SAVE")
+           (if (fx< (length args) 4)
+             (rt/err-val "ERR_INVALID_ARG" "expected path step epoch optimizer-metadata [handle ...]")
+             (let ((step (rt/arg-u64 args 1 "step")) (epoch (rt/arg-u64 args 2 "epoch")))
+               (cond
+                 ((eq (car step) 'err) step)
+                 ((eq (car epoch) 'err) epoch)
+                 (t (save! (car args) (cdr step) (cdr epoch) (nth 3 args) st (cdr (cdr (cdr (cdr args))))))))))
+          ((or (equal verb "CKPT_LOAD") (equal verb "CKPT_VERIFY") (equal verb "CKPT_MANIFEST"))
+           (if (not (fx= (length args) 1))
+             (rt/err-val "ERR_INVALID_ARG" "expected a checkpoint path")
+             (let ((opened (pg/path-guard-open-read (car args))))
+               (if (eq (car opened) 'err) opened
+                 (let ((fd (cdr opened)))
+                   (unwind-protect (read-checkpoint st fd verb) (pg/path-guard-close-fd! fd)))))))
+          (t (rt/err-val "ERR_UNKNOWN_VERB" verb))))))
 
   ;; Install the checkpoint planners in the frozen registry.
   (def register-checkpoint-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry
