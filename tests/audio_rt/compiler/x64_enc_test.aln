@@ -8,56 +8,40 @@
 (import audio_rt.x64_dec :as dec)
 (import audio_rt.x64_obj_elf :as oe)
 (import audio_rt.x64_obj_dec :as od)
+(import compiler.check_helpers :only (bool-cases fields= must-ok bytes-of patch-bytes u16-at))
 
-;; Compare byte string `bs` against expected byte list `want`.
-(def- bytes-eq-p ((bs str) (want (list i64))) -> bool
-  (and (fx= (len bs) (len want)) (bytes-eq-loop bs want 0)))
-
-;; Loop helper for `bytes-eq-p`.
-(def- bytes-eq-loop ((bs str) (want (list i64)) (i i64)) -> bool
-  (cond
-    ((null want) t)
-    ((fx= (byte bs i) (car want)) (bytes-eq-loop bs (cdr want) (fx+ i 1)))
-    (t nil)))
-
-;; Build raw byte string from list of byte values `0..255`.
-(def- mk-bytes ((xs (list i64)) (sb !strbuf)) -> str
-  (if (null xs) (strbuf-to-str sb) (mk-bytes (cdr xs) (strbuf-push-byte! sb (car xs)))))
+;; Decode `bs` in direct mode and run `f` only when the span holds exactly one instruction.
+(def- with-one-insn ((bs str) (f (fn (dec/DecInsn) bool))) -> bool
+  (must-ok (dec/decode-span bs 0 (len bs) (dec/MODE-DIRECT))
+           (lambda ((insns (list dec/DecInsn))) -> bool
+             (and (fx= (len insns) 1) (funcall f (car insns))))))
 
 ;; Finalize a single-instruction `X64Buf` and verify exact bytes + clean `MODE-DIRECT` decode.
 (def- check-insn ((b enc/X64Buf) (want (list i64)) (want-op i64)) -> bool
-  (let* ((fin (enc/buf-finish b 0))
-         (bs (car fin)))
-    (and (bytes-eq-p bs want)
-         (match (dec/decode-span bs 0 (len bs) (dec/MODE-DIRECT))
-           ((res/Err _) nil)
-           ((res/Ok insns)
-            (and (fx= (len insns) 1)
-                 (fx= (dec/decinsn-op (car insns)) want-op)
-                 (fx= (dec/decinsn-len (car insns)) (len want))))))))
+  (let ((bs (car (enc/buf-finish b 0))))
+    (and (equal bs (bytes-of want))
+         (with-one-insn bs (lambda ((ins dec/DecInsn)) -> bool
+                             (fields= ((dec/decinsn-op ins) want-op) ((dec/decinsn-len ins) (len want))))))))
 
 ;; Finalize a RIP-relative instruction and verify exact bytes, exact reloc offset/addend, and decode.
 (def- check-rip-insn ((b enc/X64Buf) (want (list i64)) (want-off i64) (want-addend i64) (want-sym str)) -> bool
-  (let* ((fin (enc/buf-finish b 0))
-         (bs (car fin))
-         (rels (cdr fin)))
-    (and (bytes-eq-p bs want)
-         (fx= (len rels) 1)
-         (fx= (oe/objreloc-offset (car rels)) want-off)
-         (fx= (oe/objreloc-rtype (car rels)) (oe/R-X86-64-PC32))
-         (fx= (oe/objreloc-addend (car rels)) want-addend)
+  (let* ((fin (enc/buf-finish b 0)) (bs (car fin)) (rels (cdr fin)))
+    (and (equal bs (bytes-of want))
+         ;; The length row comes first, so the short-circuiting table never touches `(car rels)` on a bad count.
+         (fields= ((len rels) 1) ((oe/objreloc-offset (car rels)) want-off)
+                  ((oe/objreloc-rtype (car rels)) (oe/R-X86-64-PC32))
+                  ((oe/objreloc-addend (car rels)) want-addend))
          (equal (oe/objreloc-sym (car rels)) want-sym)
-         (match (dec/decode-span bs 0 (len bs) (dec/MODE-DIRECT))
-           ((res/Err _) nil)
-           ((res/Ok insns)
-            (and (fx= (len insns) 1)
-                 (fx= (dec/decinsn-mem-base (car insns)) -2)
-                 (fx= (dec/decinsn-disp-off (car insns)) want-off)))))))
+         (with-one-insn bs (lambda ((ins dec/DecInsn)) -> bool
+                             (fields= ((dec/decinsn-mem-base ins) -2) ((dec/decinsn-disp-off ins) want-off)))))))
 
 ;; Verify raw byte sequence `xs` is REJECTED by `decode-span` under `mode`.
 (def- check-reject ((xs (list i64)) (mode i64)) -> bool
-  (let ((bs (mk-bytes xs (strbuf-new (len xs)))))
-    (match (dec/decode-span bs 0 (len bs) mode) ((res/Err _) t) ((res/Ok _) nil))))
+  (res/err-p (dec/decode-span (bytes-of xs) 0 (len xs) mode)))
+
+;; Decode one raw instruction with `decode-one` and run `f` on it, failing the check on Err.
+(def- with-dec-one ((xs (list i64)) (mode i64) (f (fn (dec/DecInsn) bool))) -> bool
+  (must-ok (dec/decode-one (bytes-of xs) 0 (len xs) mode) f))
 
 ;; 1. Golden bytes for `r12` SIB, `r13` disp8=0, `movabs`, `bsr`, `setcc`, `movzx`, `movsx`.
 (def- t-gpr-golden () -> bool
@@ -128,145 +112,110 @@
 (def- t-rip-relocs () -> bool
   (and
     ;; `vcmpps xmm2, xmm4, [rip + Lc], 0` -> c5 d8 c2 15 00 00 00 00 00, reloc @ 4, addend -5!
-    (check-rip-insn (enc/x-vcmp-rip (enc/buf-new) 0 2 4 "Lc" 0)
-                    (list 197 216 194 21 0 0 0 0 0) 4 -5 "Lc")
+    (check-rip-insn (enc/x-vcmp-rip (enc/buf-new) 0 2 4 "Lc" 0) (list 197 216 194 21 0 0 0 0 0) 4 -5 "Lc")
     ;; `vblendvps xmm4, xmm5, [rip + Lc], xmm2` -> c4 e3 51 4a 25 00 00 00 00 20, reloc @ 5, addend -5!
-    (check-rip-insn (enc/x-vblendv-rip (enc/buf-new) nil 4 5 "Lc" 2)
-                    (list 196 227 81 74 37 0 0 0 0 32) 5 -5 "Lc")
+    (check-rip-insn (enc/x-vblendv-rip (enc/buf-new) nil 4 5 "Lc" 2) (list 196 227 81 74 37 0 0 0 0 32) 5 -5 "Lc")
     ;; `vpmaddwd xmm2, xmm4, [rip + Lc]` -> c5 d9 f5 15 00 00 00 00, reloc @ 4, addend -4!
-    (check-rip-insn (enc/x-vpmaddwd-rip (enc/buf-new) 2 4 "Lc")
-                    (list 197 217 245 21 0 0 0 0) 4 -4 "Lc")
+    (check-rip-insn (enc/x-vpmaddwd-rip (enc/buf-new) 2 4 "Lc") (list 197 217 245 21 0 0 0 0) 4 -4 "Lc")
     ;; `vldmxcsr [rip + Lc]` -> c5 f8 ae 15 00 00 00 00, reloc @ 4, addend -4!
-    (check-rip-insn (enc/x-vldmxcsr-rip (enc/buf-new) "Lc")
-                    (list 197 248 174 21 0 0 0 0) 4 -4 "Lc")))
+    (check-rip-insn (enc/x-vldmxcsr-rip (enc/buf-new) "Lc") (list 197 248 174 21 0 0 0 0) 4 -4 "Lc")))
 
 ;; 4. Closed decoder negative tests across direct AVX2/FMA and baseline SSE2 modes.
 (def- t-dec-rejects () -> bool
-  (and
-    (check-reject (list 15 5) (dec/MODE-DIRECT))                     ;; syscall
-    (check-reject (list 15 52) (dec/MODE-DIRECT))                    ;; sysenter
-    (check-reject (list 204) (dec/MODE-DIRECT))                      ;; int3
-    (check-reject (list 205 128) (dec/MODE-DIRECT))                  ;; int 0x80
-    (check-reject (list 15 11) (dec/MODE-DIRECT))                    ;; ud2
-    (check-reject (list 15 162) (dec/MODE-DIRECT))                   ;; cpuid
-    (check-reject (list 15 49) (dec/MODE-DIRECT))                    ;; rdtsc
-    (check-reject (list 15 1 208) (dec/MODE-DIRECT))                 ;; xgetbv
-    (check-reject (list 232 0 0 0 0) (dec/MODE-DIRECT))              ;; direct call rel32
-    (check-reject (list 255 208) (dec/MODE-DIRECT))                  ;; indirect call rax
-    (check-reject (list 255 224) (dec/MODE-DIRECT))                  ;; indirect jmp rax
-    (check-reject (list 217 232) (dec/MODE-DIRECT))                  ;; x87 fld1
-    (check-reject (list 243 15 16 193) (dec/MODE-DIRECT))            ;; non-VEX SSE movss
-    (check-reject (list 15 43 7) (dec/MODE-DIRECT))                  ;; movntps
-    (check-reject (list 102 15 231 7) (dec/MODE-DIRECT))             ;; movntdq
-    (check-reject (list 253) (dec/MODE-DIRECT))                      ;; std
-    (check-reject (list 240 1 7) (dec/MODE-DIRECT))                  ;; lock add
-    (check-reject (list 15 174 240) (dec/MODE-DIRECT))               ;; mfence
-    (check-reject (list 243 15 189 193) (dec/MODE-DIRECT))           ;; lzcnt eax, ecx
-    (check-reject (list 98 241 124 72 88 193) (dec/MODE-DIRECT))     ;; EVEX AVX-512
-    (check-reject (list 197 254 88 193) (dec/MODE-DIRECT))           ;; VEX.256 scalar vaddss (L=1 forbidden)
-    (check-reject (list 197 252 119) (dec/MODE-DIRECT))              ;; VEX.256 vzeroupper (#UD)
-    (check-reject (list 197 252 174 20 36) (dec/MODE-DIRECT))        ;; VEX.256 vldmxcsr (#UD)
-    (check-reject (list 196 227 117 25 224 1) (dec/MODE-DIRECT))     ;; vextractf128 non-zero vvvv (#UD)
-    (check-reject (list 196 226 117 24 224) (dec/MODE-DIRECT))       ;; vbroadcastss ymm non-zero vvvv (#UD)
-    (check-reject (list 197 244 16 193) (dec/MODE-DIRECT))           ;; vmovups ymm non-zero vvvv (#UD)
-    (check-reject (list 197 244 40 193) (dec/MODE-DIRECT))           ;; vmovaps ymm non-zero vvvv (#UD)
-    (check-reject (list 197 245 111 193) (dec/MODE-DIRECT))          ;; vmovdqa ymm non-zero vvvv (#UD)
-    (check-reject (list 197 244 81 193) (dec/MODE-DIRECT))           ;; vsqrtps ymm non-zero vvvv (#UD)
-    (check-reject (list 197 252 88 193) (dec/MODE-SSE2))             ;; VEX.256 YMM rejected in SSE2 mode
-    (check-reject (list 72 137 68 36 248) (dec/MODE-DIRECT))         ;; red-zone [rsp - 8]
-    ;; Baseline SSE2 mode rejects SSE4.1 `roundss`, VEX, `cpuid`, `mfence`, `lock`!
-    (check-reject (list 102 15 58 10 192 0) (dec/MODE-SSE2))         ;; roundss xmm0, xmm0, 0
-    (check-reject (list 197 240 88 194) (dec/MODE-SSE2))             ;; VEX vaddps
-    (check-reject (list 15 162) (dec/MODE-SSE2))                     ;; cpuid
-    (check-reject (list 15 162) (dec/MODE-WRAP))                     ;; cpuid in always-fallback wrapper
-    (check-reject (list 15 174 240) (dec/MODE-SSE2))                 ;; mfence
-    (check-reject (list 240 1 7) (dec/MODE-SSE2))                    ;; lock
-    ;; `REX.B + 0x90` is `xchg r8, rax` (NOT `nop`!) -- rejected in both direct & SSE2 modes!
-    (check-reject (list 65 144) (dec/MODE-DIRECT))                   ;; 41 90 = xchg r8d, eax
-    (check-reject (list 73 144) (dec/MODE-DIRECT))                   ;; 49 90 = xchg r8, rax
-    (check-reject (list 73 144) (dec/MODE-SSE2))                     ;; 49 90 in SSE2 mode
-    ;; VEX subop / memory `#UD` validation (`vpsrad` only `/4` reg-reg, `vpextrw` reg-reg, 3B VEX `vzeroupper`)
-    (check-reject (list 197 217 114 213 31) (dec/MODE-DIRECT))       ;; vpsrld (/2)
-    (check-reject (list 197 217 114 245 31) (dec/MODE-DIRECT))       ;; vpslld (/6)
-    (check-reject (list 197 217 114 32 31) (dec/MODE-DIRECT))        ;; vpsrad [rax], 31 (#UD)
-    (check-reject (list 197 249 197 0 0) (dec/MODE-DIRECT))          ;; vpextrw eax, [rax], 0 (#UD)
-    (check-reject (list 196 193 120 119) (dec/MODE-DIRECT))          ;; malformed 3B VEX vzeroupper (rx-b=1)
-    ;; 4-byte 3-byte-VEX `vzeroupper` (`C4 E1 78 77`) decodes with exact length 4!
-    (match (dec/decode-one (mk-bytes (list 196 225 120 119) (strbuf-new 4)) 0 4 (dec/MODE-DIRECT))
-      ((res/Ok ins) (and (fx= (dec/decinsn-op ins) (dec/OP-VZEROUPPER)) (fx= (dec/decinsn-len ins) 4)))
-      (_ nil))
-    ;; `vpextrd [rsp+40], xmm0, 0` MUST decode as a memory WRITE (`has-mem=t, mem-write=t`)!
-    (match (dec/decode-one (mk-bytes (list 196 227 121 22 68 36 40 0) (strbuf-new 8)) 0 8 (dec/MODE-DIRECT))
-      ((res/Ok ins) (and (dec/decinsn-has-mem ins) (dec/decinsn-mem-write ins)
-                         (fx= (dec/decinsn-mem-base ins) 4) (fx= (dec/decinsn-mem-disp ins) 40)))
-      (_ nil))
-    ;; `vmovd eax, xmm0` (`mod=3`) MUST have `has-mem=nil, mem-write=nil, dst=0`!
-    (match (dec/decode-one (mk-bytes (list 197 249 126 192) (strbuf-new 4)) 0 4 (dec/MODE-DIRECT))
-      ((res/Ok ins) (and (not (dec/decinsn-has-mem ins)) (not (dec/decinsn-mem-write ins))
-                         (fx= (dec/decinsn-dst ins) 0)))
-      (_ nil))
-    ;; SSE2 GCC alignment NOP: valid 10-byte accepted, 16-byte (`> 15B` x86-64 limit) rejected!
-    (match (dec/decode-one (mk-bytes (list 102 46 15 31 132 0 0 0 0 0) (strbuf-new 10)) 0 10 (dec/MODE-SSE2))
-      ((res/Ok ins) (and (fx= (dec/decinsn-op ins) (dec/OP-NOP)) (fx= (dec/decinsn-len ins) 10)))
-      (_ nil))
-    (check-reject (list 102 102 102 102 102 102 102 46 15 31 132 0 0 0 0 0) (dec/MODE-SSE2))))
-
-;; Replace byte range `[off, off + len(patch))` in `bs` with `patch`.
-(def- patch-bs ((bs str) (off i64) (patch str)) -> str
-  (cat (sub bs 0 off) (cat patch (sub bs (fx+ off (len patch)) (len bs)))))
+  (let ((d (dec/MODE-DIRECT)) (s (dec/MODE-SSE2)) (w (dec/MODE-WRAP)))
+    (and (bool-cases check-reject
+           ((list 15 5) d) ((list 15 52) d) ;; syscall | sysenter
+           ((list 204) d) ((list 205 128) d) ;; int3 | int 0x80
+           ((list 15 11) d) ((list 15 162) d) ;; ud2 | cpuid
+           ((list 15 49) d) ((list 15 1 208) d) ;; rdtsc | xgetbv
+           ((list 232 0 0 0 0) d) ((list 255 208) d) ;; direct call rel32 | indirect call rax
+           ((list 255 224) d) ((list 217 232) d) ;; indirect jmp rax | x87 fld1
+           ((list 243 15 16 193) d) ((list 15 43 7) d) ;; non-VEX SSE movss | movntps
+           ((list 102 15 231 7) d) ((list 253) d) ;; movntdq | std
+           ((list 240 1 7) d) ((list 15 174 240) d) ;; lock add | mfence
+           ((list 243 15 189 193) d) ((list 98 241 124 72 88 193) d) ;; lzcnt eax, ecx | EVEX AVX-512
+           ((list 197 254 88 193) d) ;; VEX.256 scalar vaddss (L=1 forbidden)
+           ((list 197 252 119) d) ((list 197 252 174 20 36) d) ;; VEX.256 vzeroupper (#UD) | VEX.256 vldmxcsr (#UD)
+           ((list 196 227 117 25 224 1) d) ;; vextractf128 non-zero vvvv (#UD)
+           ((list 196 226 117 24 224) d) ;; vbroadcastss ymm non-zero vvvv (#UD)
+           ((list 197 244 16 193) d) ;; vmovups ymm non-zero vvvv (#UD)
+           ((list 197 244 40 193) d) ;; vmovaps ymm non-zero vvvv (#UD)
+           ((list 197 245 111 193) d) ;; vmovdqa ymm non-zero vvvv (#UD)
+           ((list 197 244 81 193) d) ;; vsqrtps ymm non-zero vvvv (#UD)
+           ((list 197 252 88 193) s) ;; VEX.256 YMM rejected in SSE2 mode
+           ((list 72 137 68 36 248) d) ;; red-zone [rsp - 8]
+           ;; Baseline SSE2 mode rejects SSE4.1 `roundss`, VEX, `cpuid`, `mfence`, `lock`!
+           ((list 102 15 58 10 192 0) s) ((list 197 240 88 194) s) ;; roundss xmm0, xmm0, 0 | VEX vaddps
+           ((list 15 162) s) ((list 15 162) w) ;; cpuid | cpuid in always-fallback wrapper
+           ((list 15 174 240) s) ((list 240 1 7) s) ;; mfence | lock
+           ;; `REX.B + 0x90` is `xchg r8, rax` (NOT `nop`!) -- rejected in both direct & SSE2 modes!
+           ((list 65 144) d) ((list 73 144) d) ;; 41 90 = xchg r8d, eax | 49 90 = xchg r8, rax
+           ((list 73 144) s) ;; 49 90 in SSE2 mode
+           ;; VEX subop / memory `#UD` validation (`vpsrad` only `/4` reg-reg, `vpextrw` reg-reg, 3B VEX `vzeroupper`)
+           ((list 197 217 114 213 31) d) ((list 197 217 114 245 31) d) ;; vpsrld (/2) | vpslld (/6)
+           ((list 197 217 114 32 31) d) ;; vpsrad [rax], 31 (#UD)
+           ((list 197 249 197 0 0) d) ;; vpextrw eax, [rax], 0 (#UD)
+           ((list 196 193 120 119) d)) ;; malformed 3B VEX vzeroupper (rx-b=1)
+         ;; 4-byte 3-byte-VEX `vzeroupper` (`C4 E1 78 77`) decodes with exact length 4!
+         (with-dec-one (list 196 225 120 119) d
+           (lambda ((ins dec/DecInsn)) -> bool
+             (fields= ((dec/decinsn-op ins) (dec/OP-VZEROUPPER)) ((dec/decinsn-len ins) 4))))
+         ;; `vpextrd [rsp+40], xmm0, 0` MUST decode as a memory WRITE (`has-mem=t, mem-write=t`)!
+         (with-dec-one (list 196 227 121 22 68 36 40 0) d
+           (lambda ((ins dec/DecInsn)) -> bool
+             (and (dec/decinsn-has-mem ins) (dec/decinsn-mem-write ins)
+                  (fields= ((dec/decinsn-mem-base ins) 4) ((dec/decinsn-mem-disp ins) 40)))))
+         ;; `vmovd eax, xmm0` (`mod=3`) MUST have `has-mem=nil, mem-write=nil, dst=0`!
+         (with-dec-one (list 197 249 126 192) d
+           (lambda ((ins dec/DecInsn)) -> bool
+             (and (not (dec/decinsn-has-mem ins)) (not (dec/decinsn-mem-write ins))
+                  (fx= (dec/decinsn-dst ins) 0))))
+         ;; SSE2 GCC alignment NOP: valid 10-byte accepted, 16-byte (`> 15B` x86-64 limit) rejected!
+         (with-dec-one (list 102 46 15 31 132 0 0 0 0 0) s
+           (lambda ((ins dec/DecInsn)) -> bool
+             (fields= ((dec/decinsn-op ins) (dec/OP-NOP)) ((dec/decinsn-len ins) 10))))
+         (check-reject (list 102 102 102 102 102 102 102 46 15 31 132 0 0 0 0 0) s))))
 
 ;; 5. ELF64 `x64_obj_elf` -> `x64_obj_dec` round-trip, addend-overflow rejection, and `SHT_NOBITS` guard.
 (def- t-elf-roundtrip () -> bool
-  (let* ((b0 (enc/x-ret (enc/x-vldmxcsr-rip (enc/buf-new) "Lc")))
-         (fin (enc/buf-finish b0 0))
-         (text (car fin))
-         (rels (cdr fin))
-         (ro (enc/ro-pack-u32s (list 8064 0 0 0)))
+  (let* ((fin (enc/buf-finish (enc/x-ret (enc/x-vldmxcsr-rip (enc/buf-new) "Lc")) 0))
+         (text (car fin)) (rels (cdr fin)) (ro (enc/ro-pack-u32s (list 8064 0 0 0)))
          (syms (list (oe/make-objsym "Lc" (oe/SEC-RODATA) 0 16 nil)
                      (oe/make-objsym "fn_test" (oe/SEC-TEXT) 0 (len text) t))))
-    (match (oe/emit-x64-elf64-reloc text ro 16 syms rels)
-      ((res/Err _) nil)
-      ((res/Ok bs)
-       (match (od/decode-x64-elf64 bs)
-         ((res/Err _) nil)
-         ((res/Ok obj)
-          (let* ((shoff (fxor (byte bs 40) (fxor (fxshl (byte bs 41) 8)
-                                                 (fxor (fxshl (byte bs 42) 16) (fxshl (byte bs 43) 24)))))
-                 ;; Patch `.rela.text` addend from `-4` to `0x7FFFFFFF_FFFFFFFC` (61-bit fixnum truncation trap!)
-                 (s-rel (nth (fx- (len (od/decobj-secs obj)) 1) (od/decobj-secs obj)))
-                 (bad-add (patch-bs bs (fx+ (od/decsec-off s-rel) 20) (mk-bytes (list 255 255 255 127) (strbuf-new 4))))
-                 ;; Patch `.text` (sec 1) `sh_type` to `SHT_NOBITS` (8) + huge `sh_size` (must return Err, never crash!)
-                 (bad-nb0 (patch-bs bs (fx+ shoff 68) (mk-bytes (list 8 0 0 0) (strbuf-new 4))))
-                 (bad-nb (patch-bs bad-nb0 (fx+ shoff 96) (mk-bytes (list 0 0 0 16 0 0 0 0) (strbuf-new 8))))
-                 ;; Patch `.rodata` (sec 2) and `.shstrtab` (sec 6) `sh_type` to `SHT_NOBITS` (8) (must return Err!)
-                 (bad-ro (patch-bs bs (fx+ shoff (fx+ (fx* 2 64) 4)) (mk-bytes (list 8 0 0 0) (strbuf-new 4))))
-                 (bad-shs (patch-bs bs (fx+ shoff (fx+ (fx* 6 64) 4)) (mk-bytes (list 8 0 0 0) (strbuf-new 4)))))
-            (and (equal (od/decobj-text obj) text)
-                 (equal (od/decobj-rodata obj) ro)
-                 (fx= (od/decobj-rodata-align obj) 16)
-                 (fx= (len (od/decobj-relocs obj)) 1)
-                 (fx= (od/decreloc-addend (car (od/decobj-relocs obj))) -4)
-                 (match (od/decode-x64-elf64 bad-add) ((res/Err _) t) (_ nil))
-                 (match (od/decode-x64-elf64 bad-nb) ((res/Err _) t) (_ nil))
-                 (match (od/decode-x64-elf64 bad-ro) ((res/Err _) t) (_ nil))
-                 (match (od/decode-x64-elf64 bad-shs) ((res/Err _) t) (_ nil))
-                 ;; Negative: bad rodata align (<16) and duplicate reloc rejected
-                 (match (oe/emit-x64-elf64-reloc text ro 8 syms rels) ((res/Err _) t) (_ nil))
-                 (match (oe/emit-x64-elf64-reloc text ro 16 syms (append rels rels)) ((res/Err _) t) (_ nil))))))))))
+    (must-ok (oe/emit-x64-elf64-reloc text ro 16 syms rels)
+      (lambda ((bs str)) -> bool
+        (must-ok (od/decode-x64-elf64 bs)
+          (lambda ((obj od/DecObj)) -> bool
+            (let* ((shoff (fxor (u16-at bs 40) (fxshl (u16-at bs 42) 16)))
+                   (nobits (lambda ((idx i64)) -> str
+                             (patch-bytes bs (fx+ shoff (fx+ (fx* idx 64) 4)) (bytes-of (list 8 0 0 0)))))
+                   ;; Patch `.rela.text` addend from `-4` to `0x7FFFFFFF_FFFFFFFC` (61-bit fixnum truncation trap!)
+                   (s-rel (nth (fx- (len (od/decobj-secs obj)) 1) (od/decobj-secs obj)))
+                   (bad-add (patch-bytes bs (fx+ (od/decsec-off s-rel) 20) (bytes-of (list 255 255 255 127))))
+                   ;; Patch `.text` (sec 1) `sh_type` to `SHT_NOBITS` (8) + huge `sh_size` (must return Err, never crash!)
+                   (bad-nb (patch-bytes (funcall nobits 1) (fx+ shoff 96) (bytes-of (list 0 0 0 16 0 0 0 0))))
+                   ;; Patch `.rodata` (sec 2) and `.shstrtab` (sec 6) `sh_type` to `SHT_NOBITS` (8) (must return Err!)
+                   (bad-ro (funcall nobits 2)) (bad-shs (funcall nobits 6)))
+              (and (equal (od/decobj-text obj) text) (equal (od/decobj-rodata obj) ro)
+                   ;; The relocation count row guards `(car ...)` in the addend row after it.
+                   (fields= ((od/decobj-rodata-align obj) 16) ((len (od/decobj-relocs obj)) 1)
+                            ((od/decreloc-addend (car (od/decobj-relocs obj))) -4))
+                   (bool-cases res/err-p ((od/decode-x64-elf64 bad-add)) ((od/decode-x64-elf64 bad-nb))
+                              ((od/decode-x64-elf64 bad-ro)) ((od/decode-x64-elf64 bad-shs))
+                              ;; Negative: bad rodata align (<16) and duplicate reloc rejected
+                              ((oe/emit-x64-elf64-reloc text ro 8 syms rels))
+                              ((oe/emit-x64-elf64-reloc text ro 16 syms (append rels rels))))))))))))
 
 ;; 6. VEX memory-operand encoder + decoder round-trip (`[rsp+d]`, `[r12+0]`, `[r13+0]`, `[rip+sym]`).
 (def- check-dec-ok ((b enc/X64Buf) (want-op i64) (want-w i64) (want-base i64) (want-disp i64)) -> bool
-  (let* ((fin (enc/buf-finish b 0))
-         (code (car fin)))
-    (match (dec/decode-one code 0 (len code) (dec/MODE-DIRECT))
-      ((res/Ok ins)
-       (and (fx= (dec/decinsn-len ins) (len code))
-            (fx= (dec/decinsn-op ins) want-op)
-            (fx= (dec/decinsn-width ins) want-w)
-            (dec/decinsn-has-mem ins)
-            (fx= (dec/decinsn-mem-base ins) want-base)
-            (fx= (dec/decinsn-mem-disp ins) want-disp)))
-      (_ nil))))
+  (let ((code (car (enc/buf-finish b 0))))
+    (must-ok (dec/decode-one code 0 (len code) (dec/MODE-DIRECT))
+             (lambda ((ins dec/DecInsn)) -> bool
+               (and (fields= ((dec/decinsn-len ins) (len code)) ((dec/decinsn-op ins) want-op)
+                             ((dec/decinsn-width ins) want-w))
+                    (dec/decinsn-has-mem ins)
+                    (fields= ((dec/decinsn-mem-base ins) want-base)
+                             ((dec/decinsn-mem-disp ins) want-disp)))))))
 
 ;; Verify all memory-operand VEX encoders decode cleanly with exact width/base/disp and relocation addends.
 (def- t-vex-mem-roundtrip () -> bool
@@ -309,9 +258,7 @@
     (check-insn (enc/x-vcvttps2dq256-rr (enc/buf-new) 2 12) (list 196 193 126 91 212) (dec/OP-VCVT))
     (check-insn (enc/x-vcvtdq2ps256-rr (enc/buf-new) 3 2) (list 197 252 91 218) (dec/OP-VCVT))
     ;; Reject `#UD` non-zero `vvvv` on 256-bit `vcvttps2dq` (`C5 F6 5B DA`, vvvv=1 != 0)
-    (match (dec/decode-one (mk-bytes (list 197 246 91 218) (strbuf-new 4)) 0 4 (dec/MODE-DIRECT))
-      ((res/Err _) t)
-      (_ nil))))
+    (res/err-p (dec/decode-one (bytes-of (list 197 246 91 218)) 0 4 (dec/MODE-DIRECT)))))
 
 ;; Entry point: returns 0 on full pass, or bitmask of failed tests.
 (def main () -> i64

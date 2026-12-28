@@ -22,36 +22,62 @@
 (import audio_rt.manifest :as man)
 (import audio_rt_test_helpers :only (first-fail u32-at))
 (import audio_rt_lower_helpers :only (must-lower))
+(import compiler.check_helpers :only (bool-cases fields= must-ok))
 
 ;; Count exported text symbols in `syms`.
 (def- count-exp ((syms (list oe/ObjSym)) (acc i64)) -> i64
   (if (null syms) acc
     (count-exp (cdr syms) (if (oe/objsym-exported (car syms)) (fx+ acc 1) acc))))
 
-;; Verify `p` emits valid A64Parts (18 exported ABI symbols), valid ELF64 ET_REL, and valid Mach-O MH_OBJECT
+;; Build one fused frame step.
+(def- fstep ((nm str) (nin i64) (body (list ir/Stmt))) -> ir/Step (ir/make-step nm (ir/SKFrame) nin 1 body))
+
+;; Build the standard fused one-step program around `st`, with explicit input wires.
+(def- frame-prog ((nm str) (mf i64) (nin i64) (regs (list ir/Region)) (st ir/Step) (ins (list sc/Wire))) -> sc/Program
+  (sc/program-build (ir/make-kernel nm mf nin 1 (list 48000) 4 8 4 t 16384 regs (list st))
+                    0 nil nil nil nil (list ins) (list (sc/WireOut 0 0)) nil nil nil))
+
+;; Build the standard fused program with one wired input.
+(def- prog1 ((nm str) (mf i64) (regs (list ir/Region)) (st ir/Step)) -> sc/Program
+  (frame-prog nm mf 1 regs st (list (sc/WireIn 0))))
+
+;; Build the standard fused program with no inputs.
+(def- prog0 ((nm str) (mf i64) (regs (list ir/Region)) (st ir/Step)) -> sc/Program
+  (frame-prog nm mf 0 regs st nil))
+
+;; Build a 16-byte-aligned state region.
+(def- st-reg ((nm str) (el ir/Elem) (n i64) (owner str)) -> ir/Region (ir/make-region nm el n 16 (ir/KState) owner))
+
+;; Build an f32 addition, the expression shape these fixtures use most.
+(def- fadd ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) (ir/TF32) a b))
+
+;; True when a Mach-O result carries exactly this platform and minimum OS at the usual offsets.
+(def- macho-plat-p ((r (res/Result str str)) (plat i64) (minos i64)) -> bool
+  (must-ok r (lambda ((mb str)) -> bool (fields= ((u32-at mb 272) plat) ((u32-at mb 276) minos)))))
+
+;; True when the ELF emitter accepts `p`.
+(def- elf-ok ((p sc/Program)) -> bool (res/ok-p (ea/emit-a64-elf p)))
+
+;; True when the ELF emitter accepts `p` and the object audit finds no errors.
+(def- elf-audit-ok ((p sc/Program)) -> bool
+  (must-ok (ea/emit-a64-elf p) (lambda ((eb str)) -> bool (null (au/audit-a64-elf p eb)))))
+
+;; Verify `p` emits valid A64Parts (18 exported ABI symbols), ELF64 ET_REL, and Mach-O MH_OBJECT
 ;; across macOS 11.0, iOS 12.0, and iOS 14.0 Simulator freestanding defaults.
 (def- check-prog-emit ((p sc/Program)) -> bool
-  (match (ea/emit-a64-parts p)
-    ((res/Err _) nil)
-    ((res/Ok pt)
-     (and (fx= (count-exp (ea/a64parts-syms pt) 0) 18)
-          (fx> (len (ea/a64parts-text pt)) 0)
-          (match (ea/emit-a64-elf p)
-            ((res/Ok eb) (and (fx>= (len eb) 64) (fx= (byte eb 0) 127) (equal (sub eb 1 4) "ELF")))
-            (_ nil))
-          (match (ea/emit-a64-macho p (om/PLAT-MACOS))
-            ((res/Ok mb) (and (fx>= (len mb) 392) (fx= (u32-at mb 0) 4277009103)
-                              (fx= (u32-at mb 272) (om/PLAT-MACOS))
-                              (fx= (u32-at mb 276) (om/MINOS-MACOS-11))))
-            (_ nil))
-          (match (ea/emit-a64-macho p (om/PLAT-IOS))
-            ((res/Ok mb) (and (fx= (u32-at mb 272) (om/PLAT-IOS))
-                              (fx= (u32-at mb 276) (om/MINOS-IOS-12))))
-            (_ nil))
-          (match (ea/emit-a64-macho p (om/PLAT-IOSSIM))
-            ((res/Ok mb) (and (fx= (u32-at mb 272) (om/PLAT-IOSSIM))
-                              (fx= (u32-at mb 276) (om/MINOS-IOS-14))))
-            (_ nil))))))
+  (must-ok (ea/emit-a64-parts p)
+    (lambda ((pt ea/A64Parts)) -> bool
+      (and (fx= (count-exp (ea/a64parts-syms pt) 0) 18)
+           (fx> (len (ea/a64parts-text pt)) 0)
+           (must-ok (ea/emit-a64-elf p)
+             (lambda ((eb str)) -> bool (and (fx>= (len eb) 64) (fx= (byte eb 0) 127) (equal (sub eb 1 4) "ELF"))))
+           (must-ok (ea/emit-a64-macho p (om/PLAT-MACOS))
+             (lambda ((mb str)) -> bool
+               (and (fx>= (len mb) 392)
+                    (fields= ((u32-at mb 0) 4277009103) ((u32-at mb 272) (om/PLAT-MACOS))
+                             ((u32-at mb 276) (om/MINOS-MACOS-11))))))
+           (macho-plat-p (ea/emit-a64-macho p (om/PLAT-IOS)) (om/PLAT-IOS) (om/MINOS-IOS-12))
+           (macho-plat-p (ea/emit-a64-macho p (om/PLAT-IOSSIM)) (om/PLAT-IOSSIM) (om/MINOS-IOS-14))))))
 
 ;; 1. All 6 certified Wave 1 + Wave 2 kernels emit clean ELF64 & Mach-O objects with 18 C ABI symbols.
 (def- t-emit-certified () -> bool
@@ -71,19 +97,13 @@
 (def- t-reject-unfused () -> bool
   (let* ((pu (kw1/w2-svf16 nil))
          (fused-leaf (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) (ir/XIn 0) (ir/XF32 0))))
-         ;; 240 right-nested FAdd + fused FFlush(XGuard(XIn(0), 0)) -> exact 240 eval slots = 3840B + 256B = 4096B (fits!).
-         (k-fit (ir/make-kernel "adsp_fitstk" 16 1 1 (list 48000) 4 8 4 t 16384 nil
-                  (list (ir/make-step "n0" (ir/SKFrame) 1 1 (list (ir/SOut 0 (deep-add 240 fused-leaf)))))))
-         (p-fit (sc/program-build k-fit 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-         ;; 266 live `SLet` locals -> >= 241 stack spill slots -> >4096B frame (must reject fail-closed!).
-         (k-big (ir/make-kernel "adsp_bigstk" 16 1 1 (list 48000) 4 8 4 t 16384 nil
-                  (list (ir/make-step "n0" (ir/SKFrame) 1 1
-                          (append (mk-live-lets 266 nil) (list (ir/SOut 0 (sum-live-lets 266 fused-leaf))))))))
-         (p-big (sc/program-build k-big 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
-    (and (match (ea/emit-a64-elf pu) ((res/Err _) t) (_ nil))
-         (match (ea/emit-a64-macho pu (om/PLAT-MACOS)) ((res/Err _) t) (_ nil))
-         (match (ea/emit-a64-elf p-fit) ((res/Ok _) t) (_ nil))
-         (match (ea/emit-a64-elf p-big) ((res/Err _) t) (_ nil)))))
+         ;; 240 FAdds plus the fused leaf take 240 eval slots, or 3840B + 256B = 4096B exactly.
+         (p-fit (prog1 "adsp_fitstk" 16 nil (fstep "n0" 1 (list (ir/SOut 0 (deep-add 240 fused-leaf))))))
+         ;; 266 live locals need at least 241 spill slots, so the frame exceeds 4096B and must fail closed.
+         (p-big (prog1 "adsp_bigstk" 16 nil
+                  (fstep "n0" 1 (append (mk-live-lets 266 nil) (list (ir/SOut 0 (sum-live-lets 266 fused-leaf))))))))
+    (and (res/err-p (ea/emit-a64-elf pu)) (res/err-p (ea/emit-a64-macho pu (om/PLAT-MACOS)))
+         (elf-ok p-fit) (res/err-p (ea/emit-a64-elf p-big)))))
 
 ;; Build `n`-deep right-nested fused scalar `XSelect(XFCmp(...))` chain (regression for Sol HIGH select-depth).
 (def- mk-deep-select ((n i64)) -> ir/Expr
@@ -117,68 +137,52 @@
 
 ;; Regression test: 32-deep select, 30-deep IAdd, 6-deep Horner XFma, 22-local+4-deep XFma, 10-deep neg-a IAdd, and neg IConst.
 (def- t-regalloc-regressions () -> bool
-  (let* ((st-sel (ir/make-step "sel32" (ir/SKFrame) 1 1 (list (ir/SOut 0 (mk-deep-select 32)))))
-         (k-sel (ir/make-kernel "adsp_sel32_reg" 64 1 1 (list 48000) 4 8 4 t 16384 nil (list st-sel)))
-         (p-sel (sc/program-build k-sel 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-         (regs-i (list (ir/make-region "arr" (ir/EF32) 32 16 (ir/KState) "j30")))
-         (st-i (ir/make-step "j30" (ir/SKFrame) 1 1
-                             (list (ir/SLet "acc" (ir/TF32) (ir/XF32 0))
-                                   (ir/SFor "i" 2
-                                     (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "acc")
-                                                                    (ir/XLoad (ir/TF32) "arr" (mk-deep-iadd 30))))))
-                                   (ir/SOut 0 (ir/XVar "acc")))))
-         (k-i (ir/make-kernel "adsp_j30_reg" 64 1 1 (list 48000) 4 8 4 t 16384 regs-i (list st-i)))
-         (p-i (sc/program-build k-i 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-         ;; Regression: pinned `SFor` region base pointers + pinned `TF32x4` vector constants emit & audit cleanly!
-         (st-sh (ir/make-step "sh_ap" (ir/SKFrame) 1 1
+  (let* ((p-sel (prog1 "adsp_sel32_reg" 64 nil (fstep "sel32" 1 (list (ir/SOut 0 (mk-deep-select 32))))))
+         (arr (lambda ((n i64) (owner str)) -> (list ir/Region) (list (st-reg "arr" (ir/EF32) n owner))))
+         (st-i (fstep "j30" 1
+                 (list (ir/SLet "acc" (ir/TF32) (ir/XF32 0))
+                       (ir/SFor "i" 2
+                         (list (ir/SSet "acc" (fadd (ir/XVar "acc") (ir/XLoad (ir/TF32) "arr" (mk-deep-iadd 30))))))
+                       (ir/SOut 0 (ir/XVar "acc")))))
+         (p-i (prog1 "adsp_j30_reg" 64 (arr 32 "j30") st-i))
+         ;; Pinned SFor region bases and pinned TF32x4 vector constants must emit and audit cleanly.
+         (st-sh (fstep "sh_ap" 1
                   (list (ir/SLet "acc" (ir/TF32) (ir/XF32 0))
                         (ir/SFor "i" 2
-                          (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "acc")
-                                                 (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XLoad (ir/TF32) "arr" (ir/IVar "i"))
-                                                           (ir/XLoad (ir/TF32) "arr" (ir/IAdd (ir/IVar "i") (ir/IConst 2))))))
+                          (list (ir/SSet "acc" (fadd (ir/XVar "acc")
+                                                 (fadd (ir/XLoad (ir/TF32) "arr" (ir/IVar "i"))
+                                                       (ir/XLoad (ir/TF32) "arr" (ir/IAdd (ir/IVar "i") (ir/IConst 2))))))
                                 (ir/SIf (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XIdx (ir/IVar "i")) (ir/XInt (ir/TI32) 1))
                                   (list (ir/SLet "j" (ir/TI32) (ir/XInt (ir/TI32) 0))
-                                        (ir/SSet "acc" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "acc")
-                                                                 (ir/XLoad (ir/TF32) "arr" (ir/IClamp 0 31 (ir/IVar "j"))))))
+                                        (ir/SSet "acc" (fadd (ir/XVar "acc")
+                                                             (ir/XLoad (ir/TF32) "arr" (ir/IClamp 0 31 (ir/IVar "j"))))))
                                   nil)))
                         (ir/SOut 0 (ir/XVar "acc")))))
-         (k-sh (ir/make-kernel "adsp_sh_ap" 64 1 1 (list 48000) 4 8 4 t 16384
-                               (list (ir/make-region "arr" (ir/EF32) 32 16 (ir/KState) "sh_ap")) (list st-sh)))
-         (p-sh (sc/program-build k-sh 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-         (st-fma (ir/make-step "fma6" (ir/SKFrame) 1 1 (list (ir/SOut 0 (mk-horner-fma 6 (ir/XIn 0))))))
-         (k-fma (ir/make-kernel "adsp_fma6_reg" 16 1 1 (list 48000) 4 8 4 t 16384 nil (list st-fma)))
-         (p-fma (sc/program-build k-fma 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-         (st-fsp (ir/make-step "f4sp" (ir/SKFrame) 1 1
-                               (append (mk-live-lets 22 nil) (list (ir/SOut 0 (sum-live-lets 22 (mk-horner-fma 4 (ir/XIn 0))))))))
-         (k-fsp (ir/make-kernel "adsp_f4sp_reg" 16 1 1 (list 48000) 4 8 4 t 16384 nil (list st-fsp)))
-         (p-fsp (sc/program-build k-fsp 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-         (st-na (ir/make-step "nega10" (ir/SKFrame) 1 1
-                              (list (ir/SLet "acc" (ir/TI32) (ir/XInt (ir/TI32) 0))
-                                    (ir/SFor "i" 2
-                                      (list (ir/SFor "j" 2
-                                              (list (ir/SSet "acc" (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "acc")
-                                                                             (ir/XIdx (mk-deep-nega 10))))))))
-                                    (ir/SOut 0 (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar "acc"))))))
-         (k-na (ir/make-kernel "adsp_nega10_reg" 16 1 1 (list 48000) 4 8 4 t 16384 nil (list st-na)))
-         (p-na (sc/program-build k-na 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
-         (regs-nc (list (ir/make-region "arr" (ir/EF32) 16 16 (ir/KState) "negc")))
-         (st-nc (ir/make-step "negc" (ir/SKFrame) 1 1
-                              (list (ir/SLet "acc" (ir/TF32) (ir/XF32 0))
-                                    (ir/SFor "i" 4
-                                      (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "acc")
-                                                                     (ir/XLoad (ir/TF32) "arr"
-                                                                               (ir/IAdd (ir/IAdd (ir/IVar "i") (ir/IConst -1)) (ir/IConst 5)))))))
-                                    (ir/SOut 0 (ir/XVar "acc")))))
-         (k-nc (ir/make-kernel "adsp_negc_reg" 16 1 1 (list 48000) 4 8 4 t 16384 regs-nc (list st-nc)))
-         (p-nc (sc/program-build k-nc 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
-    (and (match (ea/emit-a64-elf p-sel) ((res/Ok _) t) (_ nil))
-         (match (ea/emit-a64-elf p-i) ((res/Ok _) t) (_ nil))
-         (match (ea/emit-a64-elf p-sh) ((res/Ok _) t) (_ nil))
-         (match (ea/emit-a64-elf p-fma) ((res/Ok _) t) (_ nil))
-         (match (ea/emit-a64-macho p-fma (om/PLAT-MACOS)) ((res/Ok _) t) (_ nil))
-         (match (ea/emit-a64-elf p-fsp) ((res/Ok _) t) (_ nil))
-         (match (ea/emit-a64-elf p-na) ((res/Ok _) t) (_ nil))
-         (match (ea/emit-a64-elf p-nc) ((res/Ok _) t) (_ nil)))))
+         (p-sh (prog1 "adsp_sh_ap" 64 (arr 32 "sh_ap") st-sh))
+         (p-fma (prog1 "adsp_fma6_reg" 16 nil (fstep "fma6" 1 (list (ir/SOut 0 (mk-horner-fma 6 (ir/XIn 0)))))))
+         (st-fsp (fstep "f4sp" 1
+                   (append (mk-live-lets 22 nil) (list (ir/SOut 0 (sum-live-lets 22 (mk-horner-fma 4 (ir/XIn 0))))))))
+         (p-fsp (prog1 "adsp_f4sp_reg" 16 nil st-fsp))
+         (st-na (fstep "nega10" 1
+                  (list (ir/SLet "acc" (ir/TI32) (ir/XInt (ir/TI32) 0))
+                        (ir/SFor "i" 2
+                          (list (ir/SFor "j" 2
+                                  (list (ir/SSet "acc" (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "acc")
+                                                                 (ir/XIdx (mk-deep-nega 10))))))))
+                        (ir/SOut 0 (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar "acc"))))))
+         (p-na (prog1 "adsp_nega10_reg" 16 nil st-na))
+         (st-nc (fstep "negc" 1
+                  (list (ir/SLet "acc" (ir/TF32) (ir/XF32 0))
+                        (ir/SFor "i" 4
+                          (list (ir/SSet "acc" (fadd (ir/XVar "acc")
+                                                 (ir/XLoad (ir/TF32) "arr"
+                                                           (ir/IAdd (ir/IAdd (ir/IVar "i") (ir/IConst -1)) (ir/IConst 5)))))))
+                        (ir/SOut 0 (ir/XVar "acc")))))
+         (p-nc (prog1 "adsp_negc_reg" 16 (arr 16 "negc") st-nc)))
+    ;; The Mach-O leg stays between the same ELF legs, so check order doesn't move.
+    (and (bool-cases elf-ok (p-sel) (p-i) (p-sh) (p-fma))
+         (res/ok-p (ea/emit-a64-macho p-fma (om/PLAT-MACOS)))
+         (bool-cases elf-ok (p-fsp) (p-na) (p-nc)))))
 
 ;; 4. AArch64 NEON soundness regressions: `fold-mul2-body` must invalidate mutated `2.0` locals across
 ;;    `SIf`/`SFor` (never folding post-mutation `two * x -> x + x`), and `eval-xfma` / `fin-vars` emit cleanly.
@@ -198,232 +202,167 @@
          (if-ok (equal (eaex/fold-mul2-body hs bd-if) bd-if))
          (for-ok (equal (eaex/fold-mul2-body hs bd-for) bd-for))
          ;; `fin-vars` across `SIf` mutation of `b` before `pmax(denan(in1, b), b)` emits and audits cleanly
-         (p-fv (let* ((body (list (ir/SLet "b" f32 (ir/XF32 0))
-                                  (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XF32 0) (ir/XIn 1))
-                                    (list (ir/SSet "b" (ir/XIn 0))) nil)
-                                  (ir/SOut 0 (ir/XFBin (ir/FPmax) f32
-                                                       (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 (ir/XIn 1) (ir/XIn 1))
-                                                                   (ir/XIn 1) (ir/XVar "b"))
-                                                       (ir/XVar "b")))))
-                      (st (ir/make-step "n0" (ir/SKFrame) 2 1 body))
-                      (k (ir/make-kernel "adsp_a64_fv" 16 2 1 (list 48000) 4 8 4 t 16384 nil (list st))))
-                 (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
-                                   (list (sc/WireOut 0 0)) nil nil nil))))
+         (p-fv (frame-prog "adsp_a64_fv" 16 2 nil
+                 (fstep "n0" 2
+                   (list (ir/SLet "b" f32 (ir/XF32 0))
+                         (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XF32 0) (ir/XIn 1)) (list (ir/SSet "b" (ir/XIn 0))) nil)
+                         (ir/SOut 0 (ir/XFBin (ir/FPmax) f32
+                                              (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 (ir/XIn 1) (ir/XIn 1))
+                                                          (ir/XIn 1) (ir/XVar "b"))
+                                              (ir/XVar "b")))))
+                 (list (sc/WireIn 0) (sc/WireIn 1)))))
     (and if-ok for-ok (check-prog-emit p-fv))))
 
-;; 5. Configurable Mach-O `--minos`: verify `encode-minos`, `parse-minos` positive & negative controls,
-;;    explicit `emit-a64-macho-minos` & `build-a64-bundle-minos` per-platform overrides, and fail-closed floor rejection.
+;; 5. Configurable Mach-O `--minos`: encoding, parser controls, per-platform overrides, and floor rejection.
 (def- t-minos-config () -> bool
   (let* ((p (kw1/w1-biquad8 t))
          (mdl "namespace AdspCertificates\ntheorem stub_ok : True := by\n  trivial\nend AdspCertificates\n")
-         (m14 (om/encode-minos 14 0 0))
-         (m15 (om/encode-minos 15 0 0))
-         (m16 (om/encode-minos 16 0 0))
-         (m1542 (om/encode-minos 15 4 2))
-         (enc-ok (and (fx= (om/MINOS-MACOS-11) 720896)
-                      (fx= (om/MINOS-IOS-12) 786432)
-                      (fx= (om/MINOS-IOS-14) 917504)
-                      (fx= m15 983040)
-                      (fx= m1542 984066)))
-         (pos-ok (and (match (om/parse-minos "11.0") ((res/Ok v) (fx= v (om/MINOS-MACOS-11))) (_ nil))
-                      (match (om/parse-minos "12.0") ((res/Ok v) (fx= v (om/MINOS-IOS-12))) (_ nil))
-                      (match (om/parse-minos "14.0") ((res/Ok v) (fx= v (om/MINOS-IOS-14))) (_ nil))
-                      (match (om/parse-minos "15.0") ((res/Ok v) (fx= v m15)) (_ nil))
-                      (match (om/parse-minos "15.4.2") ((res/Ok v) (fx= v m1542)) (_ nil))
-                      (match (om/parse-minos "65535.255.255") ((res/Ok v) (fx= v (om/encode-minos 65535 255 255))) (_ nil))))
-         (neg-ok (and (match (om/parse-minos "") ((res/Err _) t) (_ nil))
-                      (match (om/parse-minos "15") ((res/Err _) t) (_ nil))
-                      (match (om/parse-minos "15.") ((res/Err _) t) (_ nil))
-                      (match (om/parse-minos ".0") ((res/Err _) t) (_ nil))
-                      (match (om/parse-minos "15.0.") ((res/Err _) t) (_ nil))
-                      (match (om/parse-minos "15.0.0.1") ((res/Err _) t) (_ nil))
-                      (match (om/parse-minos "15.256") ((res/Err _) t) (_ nil))
-                      (match (om/parse-minos "15.0.256") ((res/Err _) t) (_ nil))
-                      (match (om/parse-minos "65536.0") ((res/Err _) t) (_ nil))
-                      (match (om/parse-minos "abc") ((res/Err _) t) (_ nil))
-                      (match (om/parse-minos "15.-1") ((res/Err _) t) (_ nil))
-                      (match (om/parse-minos " 15.0") ((res/Err _) t) (_ nil))))
-         (ovr-ok (and (match (ea/emit-a64-macho-minos p (om/PLAT-MACOS) m15)
-                        ((res/Ok mb) (and (fx= (u32-at mb 272) (om/PLAT-MACOS)) (fx= (u32-at mb 276) m15)))
-                        (_ nil))
-                      (match (ea/emit-a64-macho-minos p (om/PLAT-IOS) m15)
-                        ((res/Ok mb) (and (fx= (u32-at mb 272) (om/PLAT-IOS)) (fx= (u32-at mb 276) m15)))
-                        (_ nil))
-                      (match (ea/emit-a64-macho-minos p (om/PLAT-IOSSIM) m1542)
-                        ((res/Ok mb) (and (fx= (u32-at mb 272) (om/PLAT-IOSSIM)) (fx= (u32-at mb 276) m1542)))
-                        (_ nil))
-                      ;; L8: obj_macho + emit_a64 reject below-floor minos for every platform.
-                      (match (ea/emit-a64-macho-minos p (om/PLAT-MACOS) 0) ((res/Err _) t) (_ nil))
-                      (match (ea/emit-a64-macho-minos p (om/PLAT-MACOS) (om/encode-minos 10 15 0)) ((res/Err _) t) (_ nil))
-                      (match (ea/emit-a64-macho-minos p (om/PLAT-IOS) (om/encode-minos 1 0 0)) ((res/Err _) t) (_ nil))
-                      (match (ea/emit-a64-macho-minos p (om/PLAT-IOS) (om/encode-minos 11 0 0)) ((res/Err _) t) (_ nil))
-                      (match (ea/emit-a64-macho-minos p (om/PLAT-IOSSIM) (om/MINOS-IOS-12)) ((res/Err _) t) (_ nil))
-                      (match (om/emit-macho64-reloc-minos (om/PLAT-IOS) (om/encode-minos 1 0 0) "" "" 16 nil nil)
-                        ((res/Err _) t) (_ nil))
-                      (match (om/emit-macho64-reloc-minos (om/PLAT-IOSSIM) (om/MINOS-IOS-12) "" "" 16 nil nil)
-                        ((res/Err _) t) (_ nil))))
-         ;; M8: per-platform bundle minos overrides + negative floor check.
-         (bnd-ok (and (match (man/build-a64-bundle-minos p mdl m14 m16 m15)
-                        ((res/Ok b)
-                         (and (fx= (u32-at (man/abundle-macos b) 276) m14)
-                              (fx= (u32-at (man/abundle-ios b) 276) m16)
-                              (fx= (u32-at (man/abundle-iossim b) 276) m15)))
-                        (_ nil))
-                      (match (man/build-a64-bundle-minos p mdl nil nil (om/MINOS-IOS-12))
-                        ((res/Err _) t) (_ nil)))))
+         (m14 (om/encode-minos 14 0 0)) (m15 (om/encode-minos 15 0 0))
+         (m16 (om/encode-minos 16 0 0)) (m1542 (om/encode-minos 15 4 2))
+         (enc-ok (fields= ((om/MINOS-MACOS-11) 720896) ((om/MINOS-IOS-12) 786432) ((om/MINOS-IOS-14) 917504)
+                          (m15 983040) (m1542 984066)))
+         (pos-ok (bool-cases (lambda ((txt str) (want i64)) -> bool
+                               (must-ok (om/parse-minos txt) (lambda ((v i64)) -> bool (fx= v want))))
+                   ("11.0" (om/MINOS-MACOS-11)) ("12.0" (om/MINOS-IOS-12)) ("14.0" (om/MINOS-IOS-14))
+                   ("15.0" m15) ("15.4.2" m1542) ("65535.255.255" (om/encode-minos 65535 255 255))))
+         ;; Empty, missing parts, extra parts, overflowed fields, junk, negatives, and leading space all fail.
+         (neg-ok (bool-cases (lambda ((txt str)) -> bool (res/err-p (om/parse-minos txt)))
+                   ("") ("15") ("15.") (".0") ("15.0.") ("15.0.0.1") ("15.256")
+                   ("15.0.256") ("65536.0") ("abc") ("15.-1") (" 15.0")))
+         (ovr-ok (and (bool-cases (lambda ((plat i64) (m i64)) -> bool
+                                    (macho-plat-p (ea/emit-a64-macho-minos p plat m) plat m))
+                        ((om/PLAT-MACOS) m15) ((om/PLAT-IOS) m15) ((om/PLAT-IOSSIM) m1542))
+                      ;; L8: both emitters reject a below-floor minos for every platform.
+                      (bool-cases (lambda ((plat i64) (m i64)) -> bool (res/err-p (ea/emit-a64-macho-minos p plat m)))
+                        ((om/PLAT-MACOS) 0) ((om/PLAT-MACOS) (om/encode-minos 10 15 0))
+                        ((om/PLAT-IOS) (om/encode-minos 1 0 0)) ((om/PLAT-IOS) (om/encode-minos 11 0 0))
+                        ((om/PLAT-IOSSIM) (om/MINOS-IOS-12)))
+                      (bool-cases (lambda ((plat i64) (m i64)) -> bool
+                                    (res/err-p (om/emit-macho64-reloc-minos plat m "" "" 16 nil nil)))
+                        ((om/PLAT-IOS) (om/encode-minos 1 0 0)) ((om/PLAT-IOSSIM) (om/MINOS-IOS-12)))))
+         ;; M8: per-platform bundle overrides, plus the same floor check on the bundle path.
+         (bnd-ok (and (must-ok (man/build-a64-bundle-minos p mdl m14 m16 m15)
+                        (lambda ((b man/A64Bundle)) -> bool
+                          (fields= ((u32-at (man/abundle-macos b) 276) m14) ((u32-at (man/abundle-ios b) 276) m16)
+                                   ((u32-at (man/abundle-iossim b) 276) m15))))
+                      (res/err-p (man/build-a64-bundle-minos p mdl nil nil (om/MINOS-IOS-12))))))
     (and enc-ok pos-ok neg-ok ovr-ok bnd-ok)))
 
 ;; 6. Review regressions (M1 cursor+const-only fallback, M2 clamp-mode host-writable cursor rejection,
 ;;    L1 inverted IClamp bounds, L2 mutated SFor loop-var bounds).
 (def- t-r1-review-regressions () -> bool
-  (let* (;; M1: cursor mode with ONLY `RCConst` channels (zero `RCRing` channels) must NOT match bulk readout
-         ;; (would leave `w4` uninitialized and corrupt `idx`), and must fall back cleanly to audited scalar emission.
-         (r-idx (ir/make-region "idx" (ir/EI32) 1 16 (ir/KState) "n0"))
-         (r-kv (ir/make-region "kv" (ir/EF32) 1 16 (ir/KState) "n0"))
+  (let* (;; M1: const-only cursor channels must not match bulk readout, which would corrupt idx.
          (m1-body (list (ir/SLet "ri" (ir/TI32) (ir/XLoad (ir/TI32) "idx" (ir/IConst 0)))
                         (ir/SOut 0 (ir/XLoad (ir/TF32) "kv" (ir/IConst 0)))
                         (ir/SStore (ir/TI32) "idx" (ir/IConst 0)
                                    (ir/XIBin (ir/IAnd) (ir/TI32)
                                              (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "ri") (ir/XInt (ir/TI32) 1))
                                              (ir/XInt (ir/TI32) 7)))))
-         (k-m1 (ir/make-kernel "adsp_m1_cc" 16 0 1 (list 48000) 4 8 4 t 16384
-                               (list r-idx r-kv) (list (ir/make-step "n0" (ir/SKFrame) 0 1 m1-body))))
-         (p-m1 (sc/program-build k-m1 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))
+         (p-m1 (prog0 "adsp_m1_cc" 16 (list (st-reg "idx" (ir/EI32) 1 "n0") (st-reg "kv" (ir/EF32) 1 "n0"))
+                 (fstep "n0" 0 m1-body)))
          (m1-ok (and (null (vec/try-bulk-readout p-m1)) (check-prog-emit p-m1)))
-         ;; M2: clamp-mode cursor in host-writable `KParam` or `KTable` must be rejected by `try-bulk-readout`.
-         (mk-m2
-           (lambda ((nm str) (kd ir/RKind)) -> sc/Program
-             (let* ((ri (ir/make-region "cidx" (ir/EI32) 1 16 kd "n0"))
-                    (rr (ir/make-region "ring" (ir/EF32) 8 16 (ir/KState) "n0"))
-                    (bd (list (ir/SLet "ri" (ir/TI32) (ir/XLoad (ir/TI32) "cidx" (ir/IConst 0)))
-                              (ir/SOut 0 (ir/XLoad (ir/TF32) "ring" (ir/IClamp 0 7 (ir/IVar "ri"))))
-                              (ir/SLet "nri" (ir/TI32)
-                                       (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "ri") (ir/XInt (ir/TI32) 1)))
-                              (ir/SStore (ir/TI32) "cidx" (ir/IConst 0)
-                                         (ir/XSelect (ir/TI32)
-                                                     (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar "nri") (ir/XInt (ir/TI32) 8))
-                                                     (ir/XVar "nri") (ir/XInt (ir/TI32) 0)))))
-                    (kn (ir/make-kernel nm 16 0 1 (list 48000) 4 8 4 t 16384
-                                        (list ri rr) (list (ir/make-step "n0" (ir/SKFrame) 0 1 bd)))))
-               (sc/program-build kn 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))))
+         ;; M2: a clamp-mode cursor in host-writable KParam or KTable must be rejected by try-bulk-readout.
+         (mk-m2 (lambda ((nm str) (kd ir/RKind)) -> sc/Program
+                  (prog0 nm 16 (list (ir/make-region "cidx" (ir/EI32) 1 16 kd "n0") (st-reg "ring" (ir/EF32) 8 "n0"))
+                    (fstep "n0" 0
+                      (list (ir/SLet "ri" (ir/TI32) (ir/XLoad (ir/TI32) "cidx" (ir/IConst 0)))
+                            (ir/SOut 0 (ir/XLoad (ir/TF32) "ring" (ir/IClamp 0 7 (ir/IVar "ri"))))
+                            (ir/SLet "nri" (ir/TI32) (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "ri") (ir/XInt (ir/TI32) 1)))
+                            (ir/SStore (ir/TI32) "cidx" (ir/IConst 0)
+                                       (ir/XSelect (ir/TI32)
+                                                   (ir/XICmp (ir/ILtS) (ir/TI32) (ir/XVar "nri") (ir/XInt (ir/TI32) 8))
+                                                   (ir/XVar "nri") (ir/XInt (ir/TI32) 0))))))))
          (p-m2p (funcall mk-m2 "adsp_m2_param" (ir/KParam)))
          (p-m2t (funcall mk-m2 "adsp_m2_table" (ir/KTable)))
          (p-m2s (funcall mk-m2 "adsp_m2_state" (ir/KState)))
-         (m2-ok (and (null (vec/try-bulk-readout p-m2p))
-                     (null (vec/try-bulk-readout p-m2t))
-                     (not (null (vec/try-bulk-readout p-m2s)))
-                     (check-prog-emit p-m2s)))
-         ;; L1: `iexpr-bounds` returns `nil` for inverted `IClamp lo hi` (`lo > hi`).
+         (m2-ok (and (null (vec/try-bulk-readout p-m2p)) (null (vec/try-bulk-readout p-m2t))
+                     (not (null (vec/try-bulk-readout p-m2s))) (check-prog-emit p-m2s)))
+         ;; L1: iexpr-bounds returns nil for an inverted IClamp.
          (l1-ok (and (null (vec/iexpr-bounds (map) (ir/IClamp 5 2 (ir/IConst 3))))
                      (equal (vec/iexpr-bounds (map) (ir/IClamp 2 5 (ir/IConst 3))) (cons 3 3))))
-         ;; L2: `cse-for-enter` omits `vn -> [0, n-1]` when `vn` is mutated in the loop body.
+         ;; L2: cse-for-enter omits vn -> [0, n-1] when the body mutates vn.
          (cs0 (vec/cse-new p-m1))
          (cs-mut (vec/cse-for-enter cs0 "i" 8 (list "i") (map) (map) (map)))
          (cs-imm (vec/cse-for-enter cs0 "i" 8 nil (map) (map) (map)))
          (l2-ok (and (null (map-get (vec/csestate-ib cs-mut) "i"))
                      (equal (map-get (vec/csestate-ib cs-imm) "i") (cons 0 7))))
-         ;; MED-3: `ix-nonneg-p` must NOT accept signed-32-bit overflowing `IMulc` / `IAdd` of `IMask 30`.
-         (m3-ok (and (not (vec/ix-nonneg-p (map) (ir/IMulc 4 (ir/IMask 30 (ir/IVar "x")))))
-                     (not (vec/ix-nonneg-p (map) (ir/IAdd (ir/IMask 30 (ir/IVar "x"))
-                                                          (ir/IAdd (ir/IMask 30 (ir/IVar "y"))
-                                                                   (ir/IMask 30 (ir/IVar "z"))))))
-                     (not (vec/ix-nonneg-p (map) (ir/IClamp 5 2 (ir/IConst 3))))
-                     (vec/ix-nonneg-p (map) (ir/IAdd (ir/IMask 30 (ir/IVar "x")) (ir/IMask 30 (ir/IVar "y"))))))
-         ;; MED-4: injective `iexpr-key` distinguishes `a + b,$c` from `a,$b + c`, exact `prune-ixc` avoids
-         ;; prefix over-pruning (`i` vs `i0`), and a kernel with those bindings compiles + passes audit cleanly!
+         ;; MED-3: overflowing masked sums and an inverted clamp aren't nonnegative, but two masks still are.
+         (mask (lambda ((nm str)) -> ir/IExpr (ir/IMask 30 (ir/IVar nm))))
+         (m3-ok (and (bool-cases (lambda ((e ir/IExpr)) -> bool (not (vec/ix-nonneg-p (map) e)))
+                       ((ir/IMulc 4 (mask "x"))) ((ir/IAdd (mask "x") (ir/IAdd (mask "y") (mask "z"))))
+                       ((ir/IClamp 5 2 (ir/IConst 3))))
+                     (vec/ix-nonneg-p (map) (ir/IAdd (mask "x") (mask "y")))))
+         ;; MED-4: injective keys distinguish a + b,$c from a,$b + c, and pruning i must not prune i0.
          (k-ab (vec/iexpr-key (ir/IAdd (ir/IVar "a") (ir/IVar "b,$c"))))
          (k-ba (vec/iexpr-key (ir/IAdd (ir/IVar "a,$b") (ir/IVar "c"))))
          (k-i (vec/iexpr-key (ir/IAdd (ir/IVar "i") (ir/IConst 1))))
          (k-i0 (vec/iexpr-key (ir/IAdd (ir/IVar "i0") (ir/IConst 1))))
          (pr-m (vec/prune-ixc (list k-i k-i0) (map-put (map-put (map) k-i 10) k-i0 11) (vec/iexpr-var-tok "i") (map)))
-         (r-buf (ir/make-region "buf" (ir/EF32) 16 16 (ir/KState) "n0"))
          (ix1 (ir/IAdd (ir/IMask 2 (ir/IVar "a")) (ir/IMask 2 (ir/IVar "b,$c"))))
          (ix2 (ir/IAdd (ir/IMask 2 (ir/IVar "a,$b")) (ir/IMask 2 (ir/IVar "c"))))
-         (m4-body (list (ir/SLet "a" (ir/TI32) (ir/XInt (ir/TI32) 1))
-                        (ir/SLet "b,$c" (ir/TI32) (ir/XInt (ir/TI32) 2))
-                        (ir/SLet "a,$b" (ir/TI32) (ir/XInt (ir/TI32) 3))
-                        (ir/SLet "c" (ir/TI32) (ir/XInt (ir/TI32) 0))
+         (ilet (lambda ((nm str) (v i64)) -> ir/Stmt (ir/SLet nm (ir/TI32) (ir/XInt (ir/TI32) v))))
+         (vlet (lambda ((nm str) (ix ir/IExpr)) -> ir/Stmt (ir/SLet nm (ir/TF32) (ir/XLoad (ir/TF32) "buf" ix))))
+         (m4-body (list (ilet "a" 1) (ilet "b,$c" 2) (ilet "a,$b" 3) (ilet "c" 0)
                         (ir/SFor "k" 2
-                          (list (ir/SLet "v1" (ir/TF32) (ir/XLoad (ir/TF32) "buf" ix1))
-                                (ir/SLet "v2" (ir/TF32) (ir/XLoad (ir/TF32) "buf" ix1))
-                                (ir/SLet "v3" (ir/TF32) (ir/XLoad (ir/TF32) "buf" ix2))
-                                (ir/SLet "v4" (ir/TF32) (ir/XLoad (ir/TF32) "buf" ix2))
+                          (list (vlet "v1" ix1) (vlet "v2" ix1) (vlet "v3" ix2) (vlet "v4" ix2)
                                 (ir/SStore (ir/TF32) "buf" (ir/IVar "k")
                                            (ir/XGuard (ir/TF32)
-                                                      (ir/XFBin (ir/FAdd) (ir/TF32)
-                                                                (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "v1") (ir/XVar "v2"))
-                                                                (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "v3") (ir/XVar "v4")))
+                                                      (fadd (fadd (ir/XVar "v1") (ir/XVar "v2"))
+                                                            (fadd (ir/XVar "v3") (ir/XVar "v4")))
                                                       (ir/XF32 0)))))
                         (ir/SOut 0 (ir/XLoad (ir/TF32) "buf" (ir/IConst 0)))))
-         (k-m4 (ir/make-kernel "adsp_m4_key" 16 0 1 (list 48000) 4 8 4 t 16384
-                               (list r-buf) (list (ir/make-step "n0" (ir/SKFrame) 0 1 m4-body))))
-         (p-m4 (sc/program-build k-m4 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))
-         (m4-ok (and (not (equal k-ab k-ba))
-                     (null (map-get pr-m k-i))
-                     (equal (map-get pr-m k-i0) 11)
-                     (match (ea/emit-a64-elf p-m4) ((res/Ok eb) (null (au/audit-a64-elf p-m4 eb))) (_ nil))))
-         ;; Deep nested SIf emission regression: 20 nested SIfs must lower in O(1) stack on Wasm32 --wasm-no-tail-call.
-         (deep-sif-ok (let* ((body (append (cons (ir/SLet "acc" (ir/TF32) (ir/XIn 0))
-                                                 (wrap-sif-n 20 (list (ir/SSet "acc" (ir/XVar "acc")))))
-                                           (list (ir/SOut 0 (ir/XVar "acc")))))
-                             (k-ds (ir/make-kernel "adsp_deep_sif" 16 1 1 (list 48000) 4 8 4 t 16384 nil
-                                                   (list (ir/make-step "n0" (ir/SKFrame) 1 1 body))))
-                             (p-ds (sc/program-build k-ds 0 nil nil nil nil (list (list (sc/WireIn 0)))
-                                                     (list (sc/WireOut 0 0)) nil nil nil)))
-                        (match (ea/emit-a64-elf p-ds) ((res/Ok eb) (null (au/audit-a64-elf p-ds eb))) (_ nil))))
-         ;; W2-5 NEON loop matchers: `try-emit-dot4x4-for` and `try-emit-xcorr4-pair-for` must match directly and pass audit.
+         (p-m4 (prog0 "adsp_m4_key" 16 (list (st-reg "buf" (ir/EF32) 16 "n0")) (fstep "n0" 0 m4-body)))
+         (m4-ok (and (not (equal k-ab k-ba)) (null (map-get pr-m k-i)) (equal (map-get pr-m k-i0) 11)
+                     (elf-audit-ok p-m4)))
+         ;; Twenty nested SIfs must lower in O(1) stack on Wasm32 without tail calls.
+         (deep-sif-ok (elf-audit-ok
+                        (prog1 "adsp_deep_sif" 16 nil
+                          (fstep "n0" 1 (append (cons (ir/SLet "acc" (ir/TF32) (ir/XIn 0))
+                                                      (wrap-sif-n 20 (list (ir/SSet "acc" (ir/XVar "acc")))))
+                                                (list (ir/SOut 0 (ir/XVar "acc"))))))))
+         ;; W2-5 loop matchers must match directly and pass audit.
          (gemv-w25-ok (t-w25-gemv-matchers)))
     (and m1-ok m2-ok l1-ok l2-ok m3-ok m4-ok deep-sif-ok gemv-w25-ok)))
+
+;; Assign consecutive vector registers starting at `i` to `names`, lowest name first.
+(def- vec-slots ((names (list str)) (i i64) (m (map str ra/LocSlot))) -> (map str ra/LocSlot)
+  (if (null names) m (vec-slots (cdr names) (fx+ i 1) (map-put m (car names) (ra/make-locslot t i (ir/TF32x4))))))
 
 ;; Verify W2-5 `try-emit-dot4x4-for` (cross-dot & self-dot) and `try-emit-xcorr4-pair-for` match directly and pass audit.
 (def- t-w25-gemv-matchers () -> bool
   (let* ((v4 (ir/TF32x4)) (z4 (ir/XSplat v4 (ir/XF32 0)))
-         (rgx (ir/make-region "gx" (ir/EF32) 32 16 (ir/KState) "n0"))
-         (rgy (ir/make-region "gy" (ir/EF32) 32 16 (ir/KState) "n0"))
-         (rgz (ir/make-region "gz" (ir/EF32) 32 16 (ir/KState) "n0"))
+         (regs (list (st-reg "gx" (ir/EF32) 32 "n0") (st-reg "gy" (ir/EF32) 32 "n0") (st-reg "gz" (ir/EF32) 32 "n0")))
          (ix16 (lambda ((c i64)) -> ir/IExpr (ir/IAdd (ir/IMulc 16 (ir/IVar "k")) (ir/IConst c))))
          (ix8 (lambda ((c i64)) -> ir/IExpr (ir/IAdd (ir/IMulc 8 (ir/IVar "j")) (ir/IConst c))))
-         (dot4x4-body
-           (list (ir/SSet "d0" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 0)) (ir/XLoad v4 "gy" (funcall ix16 0)) (ir/XVar "d0")))
-                 (ir/SSet "d1" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 4)) (ir/XLoad v4 "gy" (funcall ix16 4)) (ir/XVar "d1")))
-                 (ir/SSet "d2" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 8)) (ir/XLoad v4 "gy" (funcall ix16 8)) (ir/XVar "d2")))
-                 (ir/SSet "d3" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 12)) (ir/XLoad v4 "gy" (funcall ix16 12)) (ir/XVar "d3")))))
-         (dot4x4-self-body
-           (list (ir/SSet "d0" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 0)) (ir/XLoad v4 "gx" (funcall ix16 0)) (ir/XVar "d0")))
-                 (ir/SSet "d1" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 4)) (ir/XLoad v4 "gx" (funcall ix16 4)) (ir/XVar "d1")))
-                 (ir/SSet "d2" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 8)) (ir/XLoad v4 "gx" (funcall ix16 8)) (ir/XVar "d2")))
-                 (ir/SSet "d3" (ir/XFma v4 (ir/XLoad v4 "gx" (funcall ix16 12)) (ir/XLoad v4 "gx" (funcall ix16 12)) (ir/XVar "d3")))))
-         (xc8-body
-           (list (ir/SLet "x0" v4 (ir/XLoad v4 "gx" (funcall ix8 0)))
-                 (ir/SLet "x1" v4 (ir/XLoad v4 "gx" (funcall ix8 4)))
-                 (ir/SSet "a0" (ir/XFma v4 (ir/XVar "x0") (ir/XLoad v4 "gy" (funcall ix8 0)) (ir/XVar "a0")))
-                 (ir/SSet "a1" (ir/XFma v4 (ir/XVar "x0") (ir/XLoad v4 "gz" (funcall ix8 0)) (ir/XVar "a1")))
-                 (ir/SSet "b0" (ir/XFma v4 (ir/XVar "x1") (ir/XLoad v4 "gy" (funcall ix8 4)) (ir/XVar "b0")))
-                 (ir/SSet "b1" (ir/XFma v4 (ir/XVar "x1") (ir/XLoad v4 "gz" (funcall ix8 4)) (ir/XVar "b1")))))
+         (ld (lambda ((nm str) (ix ir/IExpr)) -> ir/Expr (ir/XLoad v4 nm ix)))
+         (fset (lambda ((nm str) (a ir/Expr) (b ir/Expr)) -> ir/Stmt (ir/SSet nm (ir/XFma v4 a b (ir/XVar nm)))))
+         ;; The cross-dot reads gy as the second operand, and the self-dot repeats gx.
+         (dot (lambda ((other str)) -> (list ir/Stmt)
+                (let ((row (lambda ((nm str) (c i64)) -> ir/Stmt
+                             (fset nm (ld "gx" (funcall ix16 c)) (ld other (funcall ix16 c))))))
+                  (list (row "d0" 0) (row "d1" 4) (row "d2" 8) (row "d3" 12)))))
+         (dot4x4-body (dot "gy"))
+         (dot4x4-self-body (dot "gx"))
+         (xc8-body (list (ir/SLet "x0" v4 (ld "gx" (funcall ix8 0))) (ir/SLet "x1" v4 (ld "gx" (funcall ix8 4)))
+                         (fset "a0" (ir/XVar "x0") (ld "gy" (funcall ix8 0)))
+                         (fset "a1" (ir/XVar "x0") (ld "gz" (funcall ix8 0)))
+                         (fset "b0" (ir/XVar "x1") (ld "gy" (funcall ix8 4)))
+                         (fset "b1" (ir/XVar "x1") (ld "gz" (funcall ix8 4)))))
+         (vadd (lambda ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) v4 a b)))
          (g-body (list (ir/SLet "d0" v4 z4) (ir/SLet "d1" v4 z4) (ir/SLet "d2" v4 z4) (ir/SLet "d3" v4 z4)
                        (ir/SLet "a0" v4 z4) (ir/SLet "a1" v4 z4) (ir/SLet "b0" v4 z4) (ir/SLet "b1" v4 z4)
-                       (ir/SFor "k" 2 dot4x4-body)
-                       (ir/SFor "k" 2 dot4x4-self-body)
-                       (ir/SFor "j" 2 xc8-body)
-                       (ir/SLet "s" v4 (ir/XFBin (ir/FAdd) v4
-                                         (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "d0") (ir/XVar "d1"))
-                                                   (ir/XFBin (ir/FAdd) v4 (ir/XVar "d2") (ir/XVar "d3")))
-                                         (ir/XFBin (ir/FAdd) v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "a0") (ir/XVar "a1"))
-                                                   (ir/XFBin (ir/FAdd) v4 (ir/XVar "b0") (ir/XVar "b1")))))
+                       (ir/SFor "k" 2 dot4x4-body) (ir/SFor "k" 2 dot4x4-self-body) (ir/SFor "j" 2 xc8-body)
+                       (ir/SLet "s" v4 (vadd (vadd (vadd (ir/XVar "d0") (ir/XVar "d1"))
+                                                   (vadd (ir/XVar "d2") (ir/XVar "d3")))
+                                             (vadd (vadd (ir/XVar "a0") (ir/XVar "a1"))
+                                                   (vadd (ir/XVar "b0") (ir/XVar "b1")))))
                        (ir/SOut 0 (ir/XExtract v4 0 (ir/XVar "s")))))
-         (kg (ir/make-kernel "adsp_gemv_w25" 16 0 1 (list 48000) 4 8 4 t 16384
-                             (list rgx rgy rgz) (list (ir/make-step "n0" (ir/SKFrame) 0 1 g-body))))
-         (pg (sc/program-build kg 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil nil nil))
-         (env (map-put (map-put (map-put (map-put
-                (map-put (map-put (map-put (map-put (map)
-                  "d0" (ra/make-locslot t 16 v4)) "d1" (ra/make-locslot t 17 v4))
-                  "d2" (ra/make-locslot t 18 v4)) "d3" (ra/make-locslot t 19 v4))
-                  "a0" (ra/make-locslot t 20 v4)) "a1" (ra/make-locslot t 21 v4))
-                  "b0" (ra/make-locslot t 22 v4)) "b1" (ra/make-locslot t 23 v4)))
-         (noop-ix (lambda ((b buf/A64Buf) (_ix ir/IExpr) (_r i64)) -> buf/A64Buf b)))
-    (and (not (null (gemv/try-emit-gemv-for (buf/buf-new) pg nil env t t "k" 2 dot4x4-body noop-ix)))
-         (not (null (gemv/try-emit-gemv-for (buf/buf-new) pg nil env t t "k" 2 dot4x4-self-body noop-ix)))
-         (not (null (gemv/try-emit-gemv-for (buf/buf-new) pg nil env t t "j" 2 xc8-body noop-ix)))
+         (pg (prog0 "adsp_gemv_w25" 16 regs (fstep "n0" 0 g-body)))
+         (env (vec-slots (list "d0" "d1" "d2" "d3" "a0" "a1" "b0" "b1") 16 (map)))
+         (matches (lambda ((vn str) (body (list ir/Stmt))) -> bool
+                    (not (null (gemv/try-emit-gemv-for (buf/buf-new) pg nil env t t vn 2 body
+                                 (lambda ((b buf/A64Buf) (_ix ir/IExpr) (_r i64)) -> buf/A64Buf b)))))))
+    (and (bool-cases matches ("k" dot4x4-body) ("k" dot4x4-self-body) ("j" xc8-body))
          (check-prog-emit pg))))
 
 ;; Wrap statement list `ss` in `n` nested `SIf` frames (tests O(1)-stack `emit-stmts-loop` continuation stack).

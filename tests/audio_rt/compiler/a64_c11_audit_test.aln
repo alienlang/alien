@@ -17,113 +17,112 @@
 (import audio_rt_host_helpers :only (find-root-at find-tool))
 (import audio_rt_test_helpers :only (any-has))
 
+;; Print a failure message and return the failing exit code.
+(def- suite-fail ((m str)) -> i64 (!io !fs !fs-ro !exec)
+  (progn (print-err m) 1))
+
+;; Sum exit codes that were already produced, so every check in a list still runs.
+(def- sum-ints ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (sum-ints (cdr xs)))))
+
 ;; Compile `c-path` to `o-path` with the exact section 7.2 freestanding AArch64 flags for `triple`.
 (def- clang-compile-a64 ((clang str) (inc-dir str) (triple str) (extra (list str))
                          (c-path str) (o-path str)) -> (res/Result str str) (!exec !fs-ro)
   (let* ((base (list clang (cat "--target=" triple) "-std=c11" "-O2" "-ffreestanding"
                      "-fno-builtin" "-fno-math-errno" "-fno-fast-math" "-ffp-contract=off"
                      "-fno-strict-aliasing" "-fno-unwind-tables" "-fno-asynchronous-unwind-tables"
-                     "-fno-stack-protector" "-ffixed-x18" "-fvisibility=hidden"
-                     (cat "-I" inc-dir)))
-         (cmd (append base (append extra (list "-c" c-path "-o" o-path))))
-         (r (sh/exec-cmd cmd "")))
-    (if (not (fx= (at r 0) 0))
-      (res/Err (cat "clang failed (" triple "): " (at r 2)))
-      (res/Ok (read-file o-path)))))
+                     "-fno-stack-protector" "-ffixed-x18" "-fvisibility=hidden" (cat "-I" inc-dir)))
+         (r (sh/exec-cmd (append base (append extra (list "-c" c-path "-o" o-path))) "")))
+    (if (not (fx= (at r 0) 0)) (res/Err (cat "clang failed (" triple "): " (at r 2))) (res/Ok (read-file o-path)))))
+
+;; Compile one source and audit the object, keeping compile failure distinct from audit errors.
+(def- compile-audit ((clang str) (inc str) (tr str) (plat i64) (extra (list str)) (cp str) (op str) (p sc/Program))
+    -> (res/Result (list str) str) (!exec !fs-ro)
+  (match (clang-compile-a64 clang inc tr extra cp op)
+    ((res/Err m) (res/Err m))
+    ((res/Ok bs) (res/Ok (if (fx= plat 0) (au/audit-a64-c11-elf p bs) (au/audit-a64-c11-macho p plat bs))))))
 
 ;; Compile `p`'s C11 source across all 5 section 7.2 AArch64 triples and audit every resulting object.
 (def- check-kernel-5-triples ((clang str) (inc-dir str) (tmp str) (stem str) (p sc/Program)) -> i64 (!io !fs !fs-ro !exec)
   (match (c11/emit-c11 p)
-    ((res/Err m) (progn (print-err (cat "[FAIL] emit-c11 " stem ": " m)) 1))
+    ((res/Err m) (suite-fail (cat "[FAIL] emit-c11 " stem ": " m)))
     ((res/Ok csrc)
      (let ((cpath (sh/path-join tmp (cat stem ".c"))))
-       (progn
-         (write-file cpath csrc)
-         (check-triples-loop clang inc-dir tmp stem cpath p
-           (list (cons "aarch64-linux-gnu" 0)
-                 (cons "aarch64-linux-android29" 0)
-                 (cons "arm64-apple-macos14.0" (om/PLAT-MACOS))
-                 (cons "arm64-apple-ios17.0" (om/PLAT-IOS))
+       (progn (write-file cpath csrc)
+              (check-triples-loop clang inc-dir tmp stem cpath p
+           (list (cons "aarch64-linux-gnu" 0) (cons "aarch64-linux-android29" 0)
+                 (cons "arm64-apple-macos14.0" (om/PLAT-MACOS)) (cons "arm64-apple-ios17.0" (om/PLAT-IOS))
                  (cons "arm64-apple-ios17.0-simulator" (om/PLAT-IOSSIM)))))))))
 
-;; Loop over `(triple . plat)` pairs (`plat == 0` -> ELF64, else Mach-O platform).
+;; Loop over `(triple . plat)` pairs (`plat == 0` -> ELF64, else Mach-O platform), stopping at the first failure.
 (def- check-triples-loop ((clang str) (inc-dir str) (tmp str) (stem str) (cpath str) (p sc/Program)
                           (ts (list (pair str i64)))) -> i64 (!io !fs !fs-ro !exec)
   (if (null ts) 0
-    (let* ((tp (car ts)) (tr (car tp)) (plat (cdr tp))
-           (opath (sh/path-join tmp (cat stem "_" tr ".o"))))
-      (match (clang-compile-a64 clang inc-dir tr nil cpath opath)
-        ((res/Err m) (progn (print-err (cat "[FAIL] " m)) 1))
-        ((res/Ok bs)
-         (let ((errs (if (fx= plat 0) (au/audit-a64-c11-elf p bs) (au/audit-a64-c11-macho p plat bs))))
-           (if (not (null errs))
-             (progn (print-err (cat "[FAIL] c11 audit " stem " (" tr "): " (car errs))) 1)
-             (check-triples-loop clang inc-dir tmp stem cpath p (cdr ts)))))))))
+    (let ((tr (car (car ts))))
+      (match (compile-audit clang inc-dir tr (cdr (car ts)) nil cpath (sh/path-join tmp (cat stem "_" tr ".o")) p)
+        ((res/Err m) (suite-fail (cat "[FAIL] " m)))
+        ((res/Ok errs) (if (not (null errs))
+                         (suite-fail (cat "[FAIL] c11 audit " stem " (" tr "): " (car errs)))
+                         (check-triples-loop clang inc-dir tmp stem cpath p (cdr ts))))))))
 
 ;; Compile `csrc` with `extra` flags for `triple` and verify `audit-a64-c11-*` rejects it with `want`.
 (def- check-c11-neg ((clang str) (inc-dir str) (tmp str) (p sc/Program) (target (pair str i64))
                      (tag str) (extra (list str)) (csrc str) (want str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cp (sh/path-join tmp (cat tag ".c")))
-        (op (sh/path-join tmp (cat tag ".o"))))
-    (progn
-      (write-file cp csrc)
-      (match (clang-compile-a64 clang inc-dir (car target) extra cp op)
-        ((res/Err m) (progn (print-err (cat "[FAIL] neg compile " tag ": " m)) 1))
-        ((res/Ok bs)
-         (let ((errs (if (fx= (cdr target) 0) (au/audit-a64-c11-elf p bs) (au/audit-a64-c11-macho p (cdr target) bs))))
-           (if (any-has errs want)
-             0
-             (progn
-               (print-err (cat "[FAIL] neg " tag " expected '" want "', got: "
-                               (if (null errs) "<PASS>" (car errs))))
-               1))))))))
+  (let ((cp (sh/path-join tmp (cat tag ".c"))))
+    (progn (write-file cp csrc)
+           (match (compile-audit clang inc-dir (car target) (cdr target) extra cp (sh/path-join tmp (cat tag ".o")) p)
+             ((res/Err m) (suite-fail (cat "[FAIL] neg compile " tag ": " m)))
+             ((res/Ok errs) (if (any-has errs want) 0
+                              (suite-fail (cat "[FAIL] neg " tag " expected '" want "', got: "
+                                          (if (null errs) "<PASS>" (car errs))))))))))
 
 ;; Require all 15 live Clang mutations to trigger their specific ELF or Mach-O audit errors.
 (def- run-c11-negatives ((clang str) (inc-dir str) (tmp str) (p sc/Program)) -> i64 (!io !fs !fs-ro !exec)
   (match (c11/emit-c11 p)
     ((res/Err _) 1)
     ((res/Ok base)
-     (let* ((n-undef (cat base "\nextern void *adsp_forbidden_alloc(size_t);\n"
+     (let* ((hid (lambda ((decl str)) -> str
+                   (cat base "\n__attribute__((visibility(\"hidden\"))) " decl "\n")))
+            (used (lambda ((decl str)) -> str (cat base "\n__attribute__((used)) static " decl "\n")))
+            (n-undef (cat base "\nextern void *adsp_forbidden_alloc(size_t);\n"
                           "__attribute__((visibility(\"hidden\"))) void *adsp_bad_u(void) { return adsp_forbidden_alloc(16); }\n"))
             (n-svc (cat base "\nstatic void adsp_bad_svc(void) { __asm__ volatile(\"svc #0\"); }\n"
                         "__attribute__((visibility(\"hidden\"))) void adsp_bad_svc_e(void) { adsp_bad_svc(); }\n"))
-            (n-sys (cat base "\n__attribute__((visibility(\"hidden\"))) uint64_t adsp_bad_sys(void) {"
-                        " uint64_t v; __asm__ volatile(\"mrs %0, tpidr_el0\" : \"=r\"(v)); return v; }\n"))
-            (n-x18 (cat base "\n__attribute__((visibility(\"hidden\"))) void adsp_bad_x18(void) {"
-                        " __asm__ volatile(\"add x18, x18, #1\"); }\n"))
-            (n-rmw (cat base "\n__attribute__((visibility(\"hidden\"))) uint32_t adsp_bad_rmw(uint32_t *p) {"
-                        " return __atomic_fetch_add(p, 1u, __ATOMIC_RELAXED); }\n"))
+            (n-sys (hid (cat "uint64_t adsp_bad_sys(void) {"
+                             " uint64_t v; __asm__ volatile(\"mrs %0, tpidr_el0\" : \"=r\"(v)); return v; }")))
+            (n-x18 (hid "void adsp_bad_x18(void) { __asm__ volatile(\"add x18, x18, #1\"); }"))
+            (n-rmw (hid "uint32_t adsp_bad_rmw(uint32_t *p) { return __atomic_fetch_add(p, 1u, __ATOMIC_RELAXED); }"))
             (n-sec-elf (cat base "\n__attribute__((section(\".text.evil\"), used)) static void adsp_evil(void) {"
                             " __asm__ volatile(\"svc #0\"); }\n"))
             (n-sec-mac (cat base "\n__attribute__((section(\"__TEXT,__evil,regular,pure_instructions\"), used))"
                             " static void adsp_evil(void) { __asm__ volatile(\"svc #0\"); }\n"))
-            (n-dc (cat base "\n__attribute__((visibility(\"hidden\"))) void adsp_bad_dc(void *p) {"
-                       " __asm__ volatile(\"dc zva, %0\" :: \"r\"(p)); }\n"))
-            (n-pstate (cat base "\n__attribute__((used)) static void adsp_bad_pstate(void) {"
-                           " __asm__ volatile(\"msr daifset, #1\"); }\n"))
-            (n-eret (cat base "\n__attribute__((used)) static void adsp_bad_eret(void) {"
-                         " __asm__ volatile(\"eret\"); }\n"))
+            (n-dc (hid "void adsp_bad_dc(void *p) { __asm__ volatile(\"dc zva, %0\" :: \"r\"(p)); }"))
+            (n-pstate (used "void adsp_bad_pstate(void) { __asm__ volatile(\"msr daifset, #1\"); }"))
+            (n-eret (used "void adsp_bad_eret(void) { __asm__ volatile(\"eret\"); }"))
             (android (cons "aarch64-linux-android29" 0))
-            (macos (cons "arm64-apple-macos14.0" (om/PLAT-MACOS))))
-       (+ (check-c11-neg clang inc-dir tmp p android "neg_undef_elf" nil n-undef "undefined symbol")
-          (check-c11-neg clang inc-dir tmp p macos "neg_undef_mac" nil n-undef "undefined symbol")
-          (check-c11-neg clang inc-dir tmp p android "neg_svc_elf" nil n-svc "forbidden exception")
-          (check-c11-neg clang inc-dir tmp p macos "neg_sys_mac" nil n-sys "system-register")
-          (check-c11-neg clang inc-dir tmp p android "neg_x18_elf" nil n-x18 "x18")
-          (check-c11-neg clang inc-dir tmp p android "neg_rmw_elf" (list "-mno-outline-atomics") n-rmw "exclusive")
-          (check-c11-neg clang inc-dir tmp p android "neg_rmw_out_elf" (list "-moutline-atomics") n-rmw "undefined symbol")
-          (check-c11-neg clang inc-dir tmp p macos "neg_rmw_mac" nil n-rmw "LSE atomic")
-          (check-c11-neg clang inc-dir tmp p android "neg_sec_elf" nil n-sec-elf ".text.evil")
-          (check-c11-neg clang inc-dir tmp p macos "neg_sec_mac" nil n-sec-mac "__TEXT,__evil")
-          (check-c11-neg clang inc-dir tmp p android "neg_dc_elf" nil n-dc "SYS/SYSL")
-          (check-c11-neg clang inc-dir tmp p android "neg_pstate_elf" nil n-pstate "system-register")
-          (check-c11-neg clang inc-dir tmp p android "neg_eret_elf" nil n-eret "eret")
-          (check-c11-neg clang inc-dir tmp p android "neg_uw_elf"
-                         (list "-funwind-tables" "-fasynchronous-unwind-tables") base ".eh_frame")
-          (check-c11-neg clang inc-dir tmp p android "neg_vis_elf" (list "-fvisibility=default")
-                         (cat base "\nint adsp_bad_public(void) { return 1; }\n") "unexpected external"))))))
+            (macos (cons "arm64-apple-macos14.0" (om/PLAT-MACOS)))
+            (elf (lambda ((tag str) (extra (list str)) (src str) (want str)) -> i64
+                   (check-c11-neg clang inc-dir tmp p android tag extra src want)))
+            (mac (lambda ((tag str) (src str) (want str)) -> i64
+                   (check-c11-neg clang inc-dir tmp p macos tag nil src want))))
+       ;; The list is eager, so one failed negative doesn't skip the compiles after it.
+       (sum-ints (list (elf "neg_undef_elf" nil n-undef "undefined symbol")
+                       (mac "neg_undef_mac" n-undef "undefined symbol")
+                       (elf "neg_svc_elf" nil n-svc "forbidden exception")
+                       (mac "neg_sys_mac" n-sys "system-register")
+                       (elf "neg_x18_elf" nil n-x18 "x18")
+                       (elf "neg_rmw_elf" (list "-mno-outline-atomics") n-rmw "exclusive")
+                       (elf "neg_rmw_out_elf" (list "-moutline-atomics") n-rmw "undefined symbol")
+                       (mac "neg_rmw_mac" n-rmw "LSE atomic")
+                       (elf "neg_sec_elf" nil n-sec-elf ".text.evil")
+                       (mac "neg_sec_mac" n-sec-mac "__TEXT,__evil")
+                       (elf "neg_dc_elf" nil n-dc "SYS/SYSL")
+                       (elf "neg_pstate_elf" nil n-pstate "system-register")
+                       (elf "neg_eret_elf" nil n-eret "eret")
+                       (elf "neg_uw_elf" (list "-funwind-tables" "-fasynchronous-unwind-tables") base ".eh_frame")
+                       (elf "neg_vis_elf" (list "-fvisibility=default")
+                            (cat base "\nint adsp_bad_public(void) { return 1; }\n") "unexpected external")))))))
 
-;; Verify `examples/audio_rt/emit_kernel.aln biquad8 <dir> a64` produces 7 valid audited artifacts with matching SHA-256.
+;; Verify `examples/audio_rt/emit_kernel.aln biquad8 <dir> a64` produces valid audited artifacts with matching SHA-256.
 (def- test-cli-a64-bundle ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((abs-tmp (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
          (outd (sh/path-join abs-tmp "cli_a64"))
@@ -132,24 +131,17 @@
                                   (sh/path-join root "examples/audio_rt/emit_kernel.aln") "biquad8" outd "a64")
                             "")))
     (if (not (fx= (at r 0) 0))
-      (progn (print-err (cat "[FAIL] emit_kernel a64 failed: " (at r 2))) 1)
+      (suite-fail (cat "[FAIL] emit_kernel a64 failed: " (at r 2)))
       (let* ((p (kw1/w1-biquad8 t))
-             (ef (read-file (sh/path-join outd "adsp_w1_biquad8.android.arm64.o")))
-             (mf (read-file (sh/path-join outd "adsp_w1_biquad8.macos.arm64.o")))
-             (if-b (read-file (sh/path-join outd "adsp_w1_biquad8.ios.arm64.o")))
-             (sf (read-file (sh/path-join outd "adsp_w1_biquad8.iossim.arm64.o")))
-             (mt (read-file (sh/path-join outd "adsp_w1_biquad8.a64.manifest.json")))
-             (ok-aud (and (null (au/audit-a64-elf p ef))
-                          (null (au/audit-a64-macho p (om/PLAT-MACOS) mf))
-                          (null (au/audit-a64-macho p (om/PLAT-IOS) if-b))
-                          (null (au/audit-a64-macho p (om/PLAT-IOSSIM) sf))))
-             (ok-sha (and (s/contains mt (man/sha256-hex ef))
-                          (s/contains mt (man/sha256-hex mf))
-                          (s/contains mt (man/sha256-hex if-b))
-                          (s/contains mt (man/sha256-hex sf)))))
-        (if (and ok-aud ok-sha)
-          0
-          (progn (print-err "[FAIL] cli a64 bundle audit or SHA-256 verification failed") 1))))))
+             (rd (lambda ((nm str)) -> str (read-file (sh/path-join outd (cat "adsp_w1_biquad8" nm)))))
+             (ef (rd ".android.arm64.o")) (mf (rd ".macos.arm64.o"))
+             (if-b (rd ".ios.arm64.o")) (sf (rd ".iossim.arm64.o")) (mt (rd ".a64.manifest.json"))
+             (mach (lambda ((plat i64) (bs str)) -> bool (null (au/audit-a64-macho p plat bs))))
+             (ok-aud (and (null (au/audit-a64-elf p ef)) (mach (om/PLAT-MACOS) mf)
+                          (mach (om/PLAT-IOS) if-b) (mach (om/PLAT-IOSSIM) sf)))
+             (sha (lambda ((bs str)) -> bool (s/contains mt (man/sha256-hex bs))))
+             (ok-sha (and (sha ef) (sha mf) (sha if-b) (sha sf))))
+        (if (and ok-aud ok-sha) 0 (suite-fail "[FAIL] cli a64 bundle audit or SHA-256 verification failed"))))))
 
 ;; Entry point: test CLI `a64` bundle + 5-triple Clang C11 section 6.5 positive and negative audits.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -161,14 +153,13 @@
           (if (not (fx= rc-cli 0))
             rc-cli
             (if-some (clang (find-tool "clang"))
-              (let ((r1 (check-kernel-5-triples clang inc-dir tmp "w1_gain_mix" (kw1/w1-gain-mix t)))
-                    (r2 (check-kernel-5-triples clang inc-dir tmp "w1_biquad8" (kw1/w1-biquad8 t)))
-                    (r3 (check-kernel-5-triples clang inc-dir tmp "w2_svf16" (kw1/w2-svf16 t)))
-                    (r4 (check-kernel-5-triples clang inc-dir tmp "w1_delay" (kw1/w1-delay t)))
-                    (r5 (check-kernel-5-triples clang inc-dir tmp "w3_synth64" (kw2/w3-synth64 t)))
-                    (r6 (check-kernel-5-triples clang inc-dir tmp "w6_comp_lim" (kw2/w6-comp-lim t)))
-                    (rn (run-c11-negatives clang inc-dir tmp (kw1/w1-gain-mix t))))
-                (fx+ r1 (fx+ r2 (fx+ r3 (fx+ r4 (fx+ r5 (fx+ r6 rn)))))))
+              (let ((chk (lambda ((stem str) (p sc/Program)) -> i64
+                           (check-kernel-5-triples clang inc-dir tmp stem p))))
+                ;; Every kernel and the negatives run, even when an earlier exit code is nonzero.
+                (sum-ints (list (chk "w1_gain_mix" (kw1/w1-gain-mix t)) (chk "w1_biquad8" (kw1/w1-biquad8 t))
+                                (chk "w2_svf16" (kw1/w2-svf16 t)) (chk "w1_delay" (kw1/w1-delay t))
+                                (chk "w3_synth64" (kw2/w3-synth64 t)) (chk "w6_comp_lim" (kw2/w6-comp-lim t))
+                                (run-c11-negatives clang inc-dir tmp (kw1/w1-gain-mix t)))))
               (progn
                 (print "[SKIP] a64_c11_audit: clang not found")
                 0))))))))

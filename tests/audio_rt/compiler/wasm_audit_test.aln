@@ -22,6 +22,8 @@
 (import audio_rt_test_helpers :only (first-fail mini-model has any-has))
 (import audio_rt_lower_helpers :only (must-lower))
 (import compiler.fixture_bytes :only (push-repeat-byte!))
+(import macros :only (->))
+(import compiler.check_helpers :only (bool-cases must-ok bytes-of has-all))
 
 ;; Unwrap an emitted wasm32 binary.
 (def- must-emit ((p sc/Program) (shared bool)) -> str
@@ -39,6 +41,9 @@
 (def- patch-func-body ((bin str) (fidx i64) (extra-prefix str)) -> str
   ;; Locate Code section (id=10) by scanning top-level sections from offset 8.
   (patch-in-sections bin 8 (len bin) fidx extra-prefix))
+
+;; Inject builder-produced instructions at the start of a function body.
+(def- inj ((bin str) (fidx i64) (sb !strbuf)) -> str (patch-func-body bin fidx (strbuf-to-str sb)))
 
 ;; Read u32 LEB128 at `p`, returning `(val . next-p)`.
 (def- rd-u32-simple ((s str) (p i64) (shift i64) (acc i64)) -> (pair i64 i64)
@@ -107,6 +112,24 @@
           (cat (sub s 0 p) rep (sub s en n)))
         (patch-section s en n target-sid insert-before rep)))))
 
+;; Replace or insert a whole section in a complete module.
+(def- patch-sec ((bin str) (sid i64) (before bool) (rep str)) -> str (patch-section bin 8 (len bin) sid before rep))
+
+;; Build the encoded function-export entry for `nm` at index `i`.
+(def- export-ref ((nm str) (i i64)) -> str (cat (we/wasm-name nm) (bytes-of (list 0 i))))
+
+;; Swap two function exports through unused index 99, exactly as a retargeting attacker would.
+(def- swap-exports ((bin str) (a str) (ia i64) (b str) (ib i64)) -> str
+  (let* ((s1 (replace-once bin (export-ref a ia) (export-ref a 99)))
+         (s2 (replace-once s1 (export-ref b ib) (export-ref b ia))))
+    (replace-once s2 (export-ref a 99) (export-ref a ib))))
+
+;; Build one all-zero v128 constant.
+(def- v128-zero () -> str (strbuf-to-str (we/sb-v128-c-u32x4! (strbuf-new 24) 0 0 0 0)))
+
+;; Build a memory section whose one memory declares these minimum and maximum pages.
+(def- mem-sec ((lo i64) (hi i64)) -> str (we/wasm-sec 5 (cat (bytes-of (list 1 1)) (we/u32-leb lo) (we/u32-leb hi))))
+
 ;; Build a minimal unfused kernel containing a guarded `i32.div_s` and `v128.load` for Section 6.6 negative controls.
 (def- div-simd-program () -> sc/Program
   (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (f32x4 (ir/TF32x4))
@@ -128,71 +151,50 @@
   (and (fx> (len mutated) 8)
        (any-has (wa/audit-wasm p shared mutated) want)))
 
-;; Run negative controls 1..9 (section 6.5 object rules).
+;; Run negative controls 1..11 (section 6.5 object rules). Mutants stay eager in the let* below.
 (def- test-neg-s65 ((p sc/Program) (bu str) (bs str) (wml wl/WasmMemLayout)) -> bool
-  (let* ((pgs (wl/wasmmemlayout-pages wml))
-         (sbase (wl/wasmmemlayout-slab-base wml))
-         ;; 1. Shrunk memory pages (0 when pgs=1)
-         (m-shrunk (patch-section bu 8 (len bu) 5 nil (we/wasm-sec 5 (cat (bytes-byte 1) (bytes-byte 1) (we/u32-leb 0) (we/u32-leb 0)))))
-         ;; 2. Mismatched max != min pages
-         (m-max (patch-section bu 8 (len bu) 5 nil (we/wasm-sec 5 (cat (bytes-byte 1) (bytes-byte 1) (we/u32-leb pgs) (we/u32-leb (fx+ pgs 1))))))
-         ;; 3. Wrong shared flag (unshared checked as shared, shared checked as unshared)
-         ;; 4. Injected memory.grow (0x41 0x00 0x40 0x00 0x1A = i32.const 0; memory.grow; drop) into process (#20)
-         (m-grow (patch-func-body bu 20 (cat (bytes-byte 65) (bytes-byte 0) (bytes-byte 64) (bytes-byte 0) (bytes-byte 26))))
-         ;; 5. Injected unreachable (0x00) into process (#20)
-         (m-unr (patch-func-body bu 20 (bytes-byte 0)))
-         ;; 6. Injected trapping i32.trunc_f32_s (0x43 0 0 0 0 0xA8 0x1A) into process (#20)
-         (m-trunc (patch-func-body bu 20 (cat (bytes-byte 67) (we/u32-le-bytes 0) (bytes-byte 168) (bytes-byte 26))))
-         ;; 7. Injected call 0 (0x10 0x00 0x1A) into process (#20)
-         (m-call (patch-func-body bu 20 (cat (bytes-byte 16) (bytes-byte 0) (bytes-byte 26))))
-         ;; 8. Injected Import section (id=2, 0 entries) right before Function section (id=3)
-         (m-imp (patch-section bu 8 (len bu) 3 t (we/wasm-sec 2 (bytes-byte 0))))
-         ;; 9. Injected Table section (id=4, 0 entries) right before Memory section (id=5)
-         (m-tbl (patch-section bu 8 (len bu) 5 t (we/wasm-sec 4 (bytes-byte 0))))
-         ;; 10. Retargeted export: swap "process" export index 20 -> 14 (init)
-         (m-retarget (replace-once bu (cat (we/wasm-name "process") (bytes-byte 0) (bytes-byte 20))
-                                   (cat (we/wasm-name "process") (bytes-byte 0) (bytes-byte 14))))
-         ;; 11. Active data segment overlapping slab (at offset = sbase)
-         (m-data (cat bu (we/wasm-sec 11 (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 65) (we/s32-leb sbase)
-                                              (bytes-byte 11) (bytes-byte 4) (we/u32-le-bytes 0))))))
-    (and (neg-rejects p nil m-shrunk "memory declaration mismatch")
-         (neg-rejects p nil m-max "memory declaration mismatch")
-         (neg-rejects p t bu "memory declaration mismatch")
-         (neg-rejects p nil bs "memory declaration mismatch")
-         (neg-rejects p nil m-grow "memory.grow")
-         (neg-rejects p nil m-unr "unreachable")
-         (neg-rejects p nil m-trunc "forbidden core opcode")
-         (neg-rejects p nil m-call "forbidden 'call' instruction")
-         (neg-rejects p nil m-imp "forbidden section id 2")
-         (neg-rejects p nil m-tbl "forbidden section id 4")
-         (neg-rejects p nil m-retarget "aliases")
-         (neg-rejects p nil m-data "active data segments"))))
+  (let* ((pgs (wl/wasmmemlayout-pages wml)) (sbase (wl/wasmmemlayout-slab-base wml))
+         (inj20 (lambda ((xs (list i64))) -> str (patch-func-body bu 20 (bytes-of xs))))
+         (m-shrunk (patch-sec bu 5 nil (mem-sec 0 0)))              ;; 1. shrunk memory pages
+         (m-max (patch-sec bu 5 nil (mem-sec pgs (fx+ pgs 1))))    ;; 2. max pages differ from min
+         ;; 3 checks each module with the wrong shared flag. Then grow, unreachable, trapping trunc, and call.
+         (m-grow (inj20 (list 65 0 64 0 26)))
+         (m-unr (inj20 (list 0)))
+         (m-trunc (patch-func-body bu 20 (cat (bytes-of (list 67)) (we/u32-le-bytes 0) (bytes-of (list 168 26)))))
+         (m-call (inj20 (list 16 0 26)))
+         (m-imp (patch-sec bu 3 t (we/wasm-sec 2 (bytes-of (list 0)))))   ;; 8. import section
+         (m-tbl (patch-sec bu 5 t (we/wasm-sec 4 (bytes-of (list 0)))))   ;; 9. table section
+         (m-retarget (replace-once bu (export-ref "process" 20) (export-ref "process" 14))) ;; 10. init alias
+         ;; 11. An active data segment overlaps the slab.
+         (m-data (cat bu (we/wasm-sec 11 (cat (bytes-of (list 1 0 65)) (we/s32-leb sbase)
+                                              (bytes-of (list 11 4)) (we/u32-le-bytes 0))))))
+    (bool-cases neg-rejects
+      (p nil m-shrunk "memory declaration mismatch") (p nil m-max "memory declaration mismatch")
+      (p t bu "memory declaration mismatch") (p nil bs "memory declaration mismatch")
+      (p nil m-grow "memory.grow") (p nil m-unr "unreachable") (p nil m-trunc "forbidden core opcode")
+      (p nil m-call "forbidden 'call' instruction") (p nil m-imp "forbidden section id 2")
+      (p nil m-tbl "forbidden section id 4") (p nil m-retarget "aliases")
+      (p nil m-data "active data segments"))))
 
 ;; Run negative controls 12..18 (section 6.6 atomics, division guard, alignment, read-only write, backward branch).
 (def- test-neg-s66 ((p sc/Program) (bu str) (bs str) (wml wl/WasmMemLayout)) -> bool
   (let* ((sbase (wl/wasmmemlayout-slab-base wml))
          ;; 12. Atomic load in unshared module (inject i32.const 0; i32.atomic.load align=2 off=pos; drop into position #18)
-         (m-at-unsh (patch-func-body bu 18
-                      (strbuf-to-str (we/sb-drop! (we/sb-i32-at-ld! (we/sb-i32-c! (strbuf-new 16) 0) (fx+ sbase 260))))))
+         (m-at-unsh (inj bu 18 (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-i32-at-ld! (fx+ sbase 260)) (we/sb-drop!))))
          ;; 13. Non-header atomic offset (slab_base + 64) in shared module (#18 position)
-         (m-at-bad (patch-func-body bs 18
-                     (strbuf-to-str (we/sb-drop! (we/sb-i32-at-ld! (we/sb-i32-c! (strbuf-new 16) 0) (fx+ sbase 64))))))
+         (m-at-bad (inj bs 18 (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-i32-at-ld! (fx+ sbase 64)) (we/sb-drop!))))
          ;; 14. Unguarded i32.div_s (i32.const 10; i32.const 2; i32.div_s; drop) into process (#20)
-         (m-div (patch-func-body bu 20
-                  (strbuf-to-str (we/sb-drop! (we/sb-op! (we/sb-i32-c! (we/sb-i32-c! (strbuf-new 16) 10) 2)
-                                                         (we/OP-I32-DIV-S))))))
+         (m-div (inj bu 20 (-> (strbuf-new 16) (we/sb-i32-c! 10) (we/sb-i32-c! 2) (we/sb-op! (we/OP-I32-DIV-S))
+                    (we/sb-drop!))))
          ;; 15. Over-aligned v128.load (align=5 > 4) into process (#20)
-         (m-overal (patch-func-body bu 20
-                     (strbuf-to-str (we/sb-drop! (we/sb-v128-ld! (we/sb-i32-c! (strbuf-new 16) 0) 5 sbase)))))
+         (m-overal (inj bu 20 (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-v128-ld! 5 sbase) (we/sb-drop!))))
          ;; 16. Unaligned static f32.load (align=2, off=sbase+1) into process (#20)
-         (m-unal (patch-func-body bu 20
-                   (strbuf-to-str (we/sb-drop! (we/sb-f32-ld! (we/sb-i32-c! (strbuf-new 16) 0) 2 (fx+ sbase 1))))))
+         (m-unal (inj bu 20 (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-f32-ld! 2 (fx+ sbase 1)) (we/sb-drop!))))
          ;; 17. Static write to read-only constant area (offset 16 < sbase) inside process (#20)
-         (m-ro-wr (patch-func-body bu 20
-                    (strbuf-to-str (we/sb-i32-st! (we/sb-i32-c! (we/sb-i32-c! (strbuf-new 16) 0) 42) 2 16))))
+         (m-ro-wr (inj bu 20 (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-i32-c! 42) (we/sb-i32-st! 2 16))))
          ;; 18. Conditional backward branch (loop; i32.const 0; br_if 0; end) inside process (#20)
-         (m-bwd (patch-func-body bu 20
-                  (strbuf-to-str (we/sb-end! (we/sb-br-if! (we/sb-i32-c! (we/sb-loop! (strbuf-new 16) (we/WT-VOID)) 0) 0))))))
+         (m-bwd (inj bu 20 (-> (strbuf-new 16) (we/sb-loop! (we/WT-VOID)) (we/sb-i32-c! 0) (we/sb-br-if! 0)
+                    (we/sb-end!)))))
     (and (neg-rejects p nil m-at-unsh "atomic load present in unshared")
          (neg-rejects p t m-at-bad "outside the 3 header atomic words")
          (neg-rejects p nil m-div "unguarded or altered i32.div_s")
@@ -209,145 +211,64 @@
                         (bq sc/Program) (bq-u str)) -> bool
   (let* ((sbase (wl/wasmmemlayout-slab-base wml))
          ;; 19. Multi-memory alignment bit-6 (al=0x40) hidden instruction payload
-         (m-mm (patch-func-body bu 20
-                 (cat (bytes-byte 65) (bytes-byte 0)
-                      (bytes-byte 253) (bytes-byte 7) (bytes-byte 64) (bytes-byte 0)
-                      (bytes-byte 253) (bytes-byte 12) (bytes-byte 26)
-                      (bytes-byte 65) (bytes-byte 0) (bytes-byte 64) (bytes-byte 0)
-                      (bytes-byte 26) (bytes-byte 16) (bytes-byte 0) (bytes-byte 26)
-                      (bytes-byte 0) (bytes-byte 1) (bytes-byte 1) (bytes-byte 1)
-                      (bytes-byte 1) (bytes-byte 1) (bytes-byte 1))))
+         (m-mm (patch-func-body bu 20 (bytes-of (list 65 0 253 7 64 0 253 12 26 65 0 64 0
+                                                        26 16 0 26 0 1 1 1 1 1 1))))
          ;; 20. Disallowed v128.store32_lane (0xFD 0x5A) writing read-only address 16 inside position (#18)
-         (m-lane-st (patch-func-body bu 18
-                      (cat (bytes-byte 65) (bytes-byte 0)
-                           (strbuf-to-str (we/sb-v128-c-u32x4! (strbuf-new 24) 0 0 0 0))
-                           (bytes-byte 253) (bytes-byte 90) (bytes-byte 2) (bytes-byte 16) (bytes-byte 0))))
+         (m-lane-st (patch-func-body bu 18 (cat (bytes-of (list 65 0)) (v128-zero) (bytes-of (list 253 90 2 16 0)))))
          ;; 21. Relaxed SIMD f32x4.relaxed_madd (0xFD 0x85 0x02 = sub 261)
          (m-relsimd (patch-func-body bu 20
-                      (cat (strbuf-to-str (we/sb-v128-c-u32x4! (strbuf-new 24) 0 0 0 0))
-                           (strbuf-to-str (we/sb-v128-c-u32x4! (strbuf-new 24) 0 0 0 0))
-                           (strbuf-to-str (we/sb-v128-c-u32x4! (strbuf-new 24) 0 0 0 0))
-                           (bytes-byte 253) (we/u32-leb 261) (bytes-byte 26))))
+                      (cat (v128-zero) (v128-zero) (v128-zero) (bytes-of (list 253)) (we/u32-leb 261) (bytes-of (list 26)))))
          ;; 22. Non-leaf computed value store to read-only address 16 (`i32.const 0; 41+1; i32.store off=16`)
-         (m-nonleaf (patch-func-body bu 20
-                      (strbuf-to-str
-                        (we/sb-i32-st!
-                          (we/sb-op! (we/sb-i32-c! (we/sb-i32-c! (we/sb-i32-c! (strbuf-new 24) 0) 41) 1) (we/OP-I32-ADD))
-                          2 16))))
+         (m-nonleaf (inj bu 20 (-> (strbuf-new 24) (we/sb-i32-c! 0) (we/sb-i32-c! 41) (we/sb-i32-c! 1)
+                        (we/sb-op! (we/OP-I32-ADD)) (we/sb-i32-st! 2 16))))
          ;; 23. Negative i32.const -16 load (unsigned address 0xFFFFFFF0 >= mem_end)
-         (m-negbase (patch-func-body bu 20
-                      (strbuf-to-str (we/sb-drop! (we/sb-i32-ld! (we/sb-i32-c! (strbuf-new 16) -16) 2 0)))))
+         (m-negbase (inj bu 20 (-> (strbuf-new 16) (we/sb-i32-c! -16) (we/sb-i32-ld! 2 0) (we/sb-drop!))))
          ;; 24. Interval-straddling store8 into byte 1 of HDR-PROD-OFF (sbase + 129) inside process (#20)
-         (m-straddle (patch-func-body bu 20
-                       (strbuf-to-str
-                         (we/sb-i32-st8! (we/sb-i32-c! (we/sb-i32-c! (strbuf-new 16) 0) 9) 0 (fx+ sbase 129)))))
+         (m-straddle (inj bu 20 (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-i32-c! 9)
+                         (we/sb-i32-st8! 0 (fx+ sbase 129)))))
          ;; 25. Plain non-atomic load of HDR-PROD-OFF in shared module (#20)
-         (m-plain-sh (patch-func-body bs 20
-                       (strbuf-to-str
-                         (we/sb-drop! (we/sb-i32-ld! (we/sb-i32-c! (strbuf-new 16) 0) 2 (fx+ sbase 128))))))
+         (m-plain-sh (inj bs 20 (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-i32-ld! 2 (fx+ sbase 128)) (we/sb-drop!))))
          ;; 26. Unauthorized atomic store inside param_set (#15)
-         (m-at-param (patch-func-body bs 15
-                       (strbuf-to-str
-                         (we/sb-i32-at-st! (we/sb-i32-c! (we/sb-i32-c! (strbuf-new 16) 0) 0) (fx+ sbase 260)))))
+         (m-at-param (inj bs 15 (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-i32-c! 0)
+                         (we/sb-i32-at-st! (fx+ sbase 260)))))
          ;; 27. Unbounded infinite loop `(loop (br 0))` inside process (#20)
-         (m-infloop (patch-func-body bu 20
-                      (strbuf-to-str (we/sb-end! (we/sb-br! (we/sb-loop! (strbuf-new 16) (we/WT-VOID)) 0)))))
+         (m-infloop (inj bu 20 (-> (strbuf-new 16) (we/sb-loop! (we/WT-VOID)) (we/sb-br! 0) (we/sb-end!))))
          ;; 28. Trailing instruction after function closing `end` inside position (#18)
-         (m-trail (patch-func-body bu 18 (cat (bytes-byte 65) (bytes-byte 0) (bytes-byte 11) (bytes-byte 1))))
+         (m-trail (patch-func-body bu 18 (bytes-of (list 65 0 11 1))))
          ;; 29. Swapped `io_in_offset` (10) <-> `io_out_offset` (11)
-         (m-swap-io
-           (let* ((s1 (replace-once bu (cat (we/wasm-name "io_in_offset") (bytes-byte 0) (bytes-byte 10))
-                                    (cat (we/wasm-name "io_in_offset") (bytes-byte 0) (bytes-byte 99))))
-                  (s2 (replace-once s1 (cat (we/wasm-name "io_out_offset") (bytes-byte 0) (bytes-byte 11))
-                                    (cat (we/wasm-name "io_out_offset") (bytes-byte 0) (bytes-byte 10)))))
-             (replace-once s2 (cat (we/wasm-name "io_in_offset") (bytes-byte 0) (bytes-byte 99))
-                           (cat (we/wasm-name "io_in_offset") (bytes-byte 0) (bytes-byte 11)))))
+         (m-swap-io (swap-exports bu "io_in_offset" 10 "io_out_offset" 11))
          ;; 30. Swapped `table_commit` (16) <-> `bank_commit` (17) on biquad8 (has 1 bank)
-         (m-swap-tb
-           (let* ((s1 (replace-once bq-u (cat (we/wasm-name "table_commit") (bytes-byte 0) (bytes-byte 16))
-                                    (cat (we/wasm-name "table_commit") (bytes-byte 0) (bytes-byte 99))))
-                  (s2 (replace-once s1 (cat (we/wasm-name "bank_commit") (bytes-byte 0) (bytes-byte 17))
-                                    (cat (we/wasm-name "bank_commit") (bytes-byte 0) (bytes-byte 16)))))
-             (replace-once s2 (cat (we/wasm-name "table_commit") (bytes-byte 0) (bytes-byte 99))
-                           (cat (we/wasm-name "table_commit") (bytes-byte 0) (bytes-byte 17)))))
+         (m-swap-tb (swap-exports bq-u "table_commit" 16 "bank_commit" 17))
          ;; 31. Constant+constant i32.add targeting read-only address 16 (`(16 - evs_lo) + evs_lo = 16`)
          (evs-lo (wl/wasm-region-addr p wml (sc/program-event-stage p)))
-         (m-add-ro (patch-func-body bu 20
-                     (strbuf-to-str
-                       (we/sb-i32-st!
-                         (we/sb-i32-c!
-                           (we/sb-op! (we/sb-i32-c! (we/sb-i32-c! (strbuf-new 32) (fx- 16 evs-lo)) evs-lo) (we/OP-I32-ADD))
-                           42)
-                         2 0))))
+         (m-add-ro (inj bu 20 (-> (strbuf-new 32) (we/sb-i32-c! (fx- 16 evs-lo)) (we/sb-i32-c! evs-lo)
+                       (we/sb-op! (we/OP-I32-ADD)) (we/sb-i32-c! 42) (we/sb-i32-st! 2 0))))
          ;; 32. Control-flow local provenance poisoning (`if (frames) l1=16 else l1=sbase+384 end; store l1`)
-         (m-if-lp (patch-func-body bu 20
-                    (strbuf-to-str
-                      (we/sb-i32-st!
-                        (we/sb-i32-c!
-                          (we/sb-lget!
-                            (we/sb-end!
-                              (we/sb-lset!
-                                (we/sb-i32-c!
-                                  (we/sb-else!
-                                    (we/sb-lset!
-                                      (we/sb-i32-c! (we/sb-if! (we/sb-lget! (strbuf-new 64) 0) (we/WT-VOID)) 16)
-                                      1))
-                                  (fx+ sbase 384))
-                                1))
-                            1)
-                          0)
-                        2 0))))
+         (m-if-lp (inj bu 20 (-> (strbuf-new 64) (we/sb-lget! 0) (we/sb-if! (we/WT-VOID)) (we/sb-i32-c! 16)
+                      (we/sb-lset! 1) (we/sb-else!) (we/sb-i32-c! (fx+ sbase 384)) (we/sb-lset! 1) (we/sb-end!)
+    (we/sb-lget! 1) (we/sb-i32-c! 0) (we/sb-i32-st! 2 0))))
          ;; 33. Shared-mode plain dynamic-base store targeting HDR-POS-OFF (`local.get 0; i32.const 0; i32.store off=sbase+260`)
-         (m-dyn-hdr (patch-func-body bs 20
-                      (strbuf-to-str
-                        (we/sb-i32-st! (we/sb-i32-c! (we/sb-lget! (strbuf-new 24) 0) 0) 2 (fx+ sbase 260)))))
+         (m-dyn-hdr (inj bs 20 (-> (strbuf-new 24) (we/sb-lget! 0) (we/sb-i32-c! 0)
+                        (we/sb-i32-st! 2 (fx+ sbase 260)))))
          ;; 34. Shared-mode partial-overlap load straddling HDR-PROD-OFF (`i32.const 0; i32.load16_u align=0 off=sbase+127; drop`)
-         (m-sh-ov (patch-func-body bs 20
-                    (strbuf-to-str
-                      (we/sb-drop! (we/sb-i32-ld16u! (we/sb-i32-c! (strbuf-new 16) 0) 0 (fx+ sbase 127))))))
+         (m-sh-ov (inj bs 20 (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-i32-ld16u! 0 (fx+ sbase 127)) (we/sb-drop!))))
          ;; 35. Crossfade copy-loop off-by-one (`ge_u` -> `gt_u` with count = 40 on bq8 target bank) -> exceeds region!
          (bq-wml (wl/wasm-layout-of bq))
          (bq-taddr (wl/wasm-region-addr bq bq-wml "bk_0_tgt"))
-         (m-xf-oob (patch-func-body bq-u 20
-                     (strbuf-to-str
-                       (we/sb-end! (we/sb-end! (we/sb-br!
-                         (we/sb-lset! (we/sb-op! (we/sb-i32-c! (we/sb-lget!
-                           (we/sb-f32-st!
-                             (we/sb-f32-c! (we/sb-op! (we/sb-i32-c! (we/sb-lget!
-                               (we/sb-br-if!
-                                 (we/sb-op! (we/sb-i32-c! (we/sb-lget!
-                                   (we/sb-loop! (we/sb-block! (we/sb-lset! (we/sb-i32-c! (strbuf-new 64) 0) 1) (we/WT-VOID))
-                                                (we/WT-VOID))
-                                   1) 40) (we/OP-I32-GT-U))
-                                 1)
-                               1) 2) (we/OP-I32-SHL)) 0)
-                             2 bq-taddr)
-                           1) 1) (we/OP-I32-ADD)) 1)
-                         0))))))
+         (m-xf-oob (inj bq-u 20 (-> (strbuf-new 64) (we/sb-i32-c! 0) (we/sb-lset! 1) (we/sb-block! (we/WT-VOID))
+                       (we/sb-loop! (we/WT-VOID)) (we/sb-lget! 1) (we/sb-i32-c! 40) (we/sb-op! (we/OP-I32-GT-U))
+    (we/sb-br-if! 1) (we/sb-lget! 1) (we/sb-i32-c! 2) (we/sb-op! (we/OP-I32-SHL)) (we/sb-f32-c! 0)
+    (we/sb-f32-st! 2 bq-taddr) (we/sb-lget! 1) (we/sb-i32-c! 1) (we/sb-op! (we/OP-I32-ADD)) (we/sb-lset! 1)
+    (we/sb-br! 0) (we/sb-end!) (we/sb-end!))))
          ;; 36. Crossfade history store with dropped `& 63` mask (unproven dynamic offset into `hist_bq8`)!
          (bq-haddr (wl/wasm-region-addr bq bq-wml "hist_bq8"))
-         (m-xf-nomask (patch-func-body bq-u 20
-                        (strbuf-to-str
-                          (we/sb-f32-st! (we/sb-f32-c! (we/sb-lget! (strbuf-new 24) 0) 0) 2 bq-haddr))))
+         (m-xf-nomask (inj bq-u 20 (-> (strbuf-new 24) (we/sb-lget! 0) (we/sb-f32-c! 0) (we/sb-f32-st! 2 bq-haddr))))
          ;; 37. Unbounded dynamic addend added to slab region base (`i32.add (i32.const bk_0_tgt) (local.get 0)`).
-         (m-add-unb (patch-func-body bq-u 20
-                      (strbuf-to-str
-                        (we/sb-f32-st!
-                          (we/sb-f32-c!
-                            (we/sb-op! (we/sb-lget! (we/sb-i32-c! (strbuf-new 32) bq-taddr) 0) (we/OP-I32-ADD))
-                            0)
-                          2 0))))
+         (m-add-unb (inj bq-u 20 (-> (strbuf-new 32) (we/sb-i32-c! bq-taddr) (we/sb-lget! 0)
+                        (we/sb-op! (we/OP-I32-ADD)) (we/sb-f32-c! 0) (we/sb-f32-st! 2 0))))
          ;; 38. Bounded dynamic addend exceeding slab region size (`i32.add bk_0_tgt (local.get 0 & 255)`, 255 >= 160).
-         (m-add-oob (patch-func-body bq-u 20
-                      (strbuf-to-str
-                        (we/sb-f32-st!
-                          (we/sb-f32-c!
-                            (we/sb-op!
-                              (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-i32-c! (strbuf-new 32) bq-taddr) 0) 255)
-                                         (we/OP-I32-AND))
-                              (we/OP-I32-ADD))
-                            0)
-                          2 0)))))
+         (m-add-oob (inj bq-u 20 (-> (strbuf-new 32) (we/sb-i32-c! bq-taddr) (we/sb-lget! 0) (we/sb-i32-c! 255)
+                        (we/sb-op! (we/OP-I32-AND)) (we/sb-op! (we/OP-I32-ADD)) (we/sb-f32-c! 0) (we/sb-f32-st! 2 0)))))
     (and (neg-rejects p nil m-mm "decode failed")
          (neg-rejects p nil m-lane-st "unknown or disallowed opcode")
          (neg-rejects p nil m-relsimd "unknown or disallowed opcode")
@@ -371,27 +292,19 @@
 
 ;; Verify WasmBundle build, SHA-256 verification, tampered rejection, and fused rejection.
 (def- test-wasm-bundle ((bq-u sc/Program) (bq-f sc/Program)) -> bool
-  (match (man/build-wasm-bundle bq-u (mini-model))
-    ((res/Err _) nil)
-    ((res/Ok wb)
-     (let* ((m (man/wbundle-manifest wb))
-            (bad-wb (man/make-WasmBundle (man/wbundle-prefix wb) (man/wbundle-stem wb)
-                                         (cat (man/wbundle-unshared wb) "X") (man/wbundle-shared wb)
-                                         (man/wbundle-cert wb) m
-                                         (man/wbundle-unshared-sha wb) (man/wbundle-shared-sha wb)
-                                         (man/wbundle-cert-sha wb)))
-            (fused-rej (match (man/build-wasm-bundle bq-f (mini-model)) ((res/Err s) (has s "unfused")) (_ nil))))
-       (and (man/verify-wasm-bundle wb)
-            (not (man/verify-wasm-bundle bad-wb))
-            fused-rej
-            (has m "\"schema\": \"adsp-wasm32-bundle-v1\"")
-            (has m "\"fp_profile\": \"unfused\"")
-            (has m "\"wasm_pages\":")
-            (has m "\"header_offsets\":")
-            (has m "\"wasm_offsets\":")
-            (has m "\"tables\":")
-            (has m "\"banks\":")
-            (has m "\"event_kinds\":"))))))
+  (must-ok (man/build-wasm-bundle bq-u (mini-model))
+    (lambda ((wb man/WasmBundle)) -> bool
+      (let* ((m (man/wbundle-manifest wb))
+             (bad-wb (man/make-WasmBundle (man/wbundle-prefix wb) (man/wbundle-stem wb)
+                                          (cat (man/wbundle-unshared wb) "X") (man/wbundle-shared wb)
+                                          (man/wbundle-cert wb) m
+                                          (man/wbundle-unshared-sha wb) (man/wbundle-shared-sha wb)
+                                          (man/wbundle-cert-sha wb)))
+             (fused-rej (match (man/build-wasm-bundle bq-f (mini-model)) ((res/Err e) (has e "unfused")) (_ nil))))
+        (and (man/verify-wasm-bundle wb) (not (man/verify-wasm-bundle bad-wb)) fused-rej
+             (has-all m (list "\"schema\": \"adsp-wasm32-bundle-v1\"" "\"fp_profile\": \"unfused\""
+                              "\"wasm_pages\":" "\"header_offsets\":" "\"wasm_offsets\":"
+                              "\"tables\":" "\"banks\":" "\"event_kinds\":")))))))
 
 ;; Negative controls for cross-region APtr select widening and bounded APtr dyn-hi slack accounting.
 (def- test-neg-aptr-select ((bq sc/Program) (bq-u str)) -> bool
@@ -400,48 +313,18 @@
          (raddr (wl/wasm-region-addr bq wml (sc/program-ring bq)))
          (eaddr (wl/wasm-region-addr bq wml (sc/program-event-stage bq)))
          ;; 39. Cross-region select widening (`select(bk_0_tgt + (l0 & 156), ring + 0, l0); f32.store off=16`).
-         (m-sel-wide (patch-func-body bq-u 20
-                       (strbuf-to-str
-                         (we/sb-f32-st!
-                           (we/sb-f32-c!
-                             (we/sb-select!
-                               (we/sb-lget!
-                                 (we/sb-op! (we/sb-i32-c! (we/sb-i32-c!
-                                   (we/sb-op!
-                                     (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-i32-c! (strbuf-new 64) taddr) 0) 156)
-                                                (we/OP-I32-AND))
-                                     (we/OP-I32-ADD))
-                                   raddr) 0) (we/OP-I32-ADD))
-                                 0))
-                             0)
-                           2 16))))
+         (m-sel-wide (inj bq-u 20 (-> (strbuf-new 64) (we/sb-i32-c! taddr) (we/sb-lget! 0) (we/sb-i32-c! 156)
+                         (we/sb-op! (we/OP-I32-AND)) (we/sb-op! (we/OP-I32-ADD)) (we/sb-i32-c! raddr)
+    (we/sb-i32-c! 0) (we/sb-op! (we/OP-I32-ADD)) (we/sb-lget! 0) (we/sb-select!) (we/sb-f32-c! 0)
+    (we/sb-f32-st! 2 16))))
          ;; 40. Cross-region select on two runtime base pointers (`select(ring, ev_stage, l0); f32.store off=16`).
-         (m-sel-base (patch-func-body bq-u 20
-                       (strbuf-to-str
-                         (we/sb-f32-st!
-                           (we/sb-f32-c!
-                             (we/sb-select!
-                               (we/sb-lget! (we/sb-i32-c! (we/sb-i32-c! (strbuf-new 48) raddr) eaddr) 0))
-                             0)
-                           2 16))))
+         (m-sel-base (inj bq-u 20 (-> (strbuf-new 48) (we/sb-i32-c! raddr) (we/sb-i32-c! eaddr) (we/sb-lget! 0)
+                         (we/sb-select!) (we/sb-f32-c! 0) (we/sb-f32-st! 2 16))))
          ;; 41. Same-region bounded select taking max dyn-hi (`select(tgt+(l0&156), tgt+(l0&12), l0); f32.store off=8`).
-         (m-sel-same (patch-func-body bq-u 20
-                       (strbuf-to-str
-                         (we/sb-f32-st!
-                           (we/sb-f32-c!
-                             (we/sb-select!
-                               (we/sb-lget!
-                                 (we/sb-op!
-                                   (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-i32-c!
-                                     (we/sb-op!
-                                       (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-i32-c! (strbuf-new 64) taddr) 0) 156)
-                                                  (we/OP-I32-AND))
-                                       (we/OP-I32-ADD))
-                                     taddr) 0) 12) (we/OP-I32-AND))
-                                   (we/OP-I32-ADD))
-                                 0))
-                             0)
-                           2 8)))))
+         (m-sel-same (inj bq-u 20 (-> (strbuf-new 64) (we/sb-i32-c! taddr) (we/sb-lget! 0) (we/sb-i32-c! 156)
+                         (we/sb-op! (we/OP-I32-AND)) (we/sb-op! (we/OP-I32-ADD)) (we/sb-i32-c! taddr)
+    (we/sb-lget! 0) (we/sb-i32-c! 12) (we/sb-op! (we/OP-I32-AND)) (we/sb-op! (we/OP-I32-ADD)) (we/sb-lget! 0)
+    (we/sb-select!) (we/sb-f32-c! 0) (we/sb-f32-st! 2 8)))))
     (and (neg-rejects bq nil m-sel-wide "unproven dynamic store")
          (neg-rejects bq nil m-sel-base "unproven dynamic store")
          (neg-rejects bq nil m-sel-same "exceeds target region bounds"))))
@@ -459,42 +342,13 @@
   (let* ((wml (wl/wasm-layout-of sv))
          (pm-o (wl/wasmmemlayout-param-meta-off wml))
          ;; 42. Non-zero dyn-hi=7 (`(l0 & 7) + pm_o`) load must NOT promote to AParamDst.
-         (m-pm-dyn7 (patch-func-body sv-u 20
-                      (strbuf-to-str
-                        (we/sb-i32-st!
-                          (we/sb-i32-c!
-                            (we/sb-i32-ld!
-                              (we/sb-op!
-                                (we/sb-i32-c!
-                                  (we/sb-op! (we/sb-i32-c! (we/sb-lget! (strbuf-new 64) 0) 7) (we/OP-I32-AND))
-                                  pm-o)
-                                (we/OP-I32-ADD))
-                              2 0)
-                            16706)
-                          2 0))))
+         (m-pm-dyn7 (inj sv-u 20 (-> (strbuf-new 64) (we/sb-lget! 0) (we/sb-i32-c! 7) (we/sb-op! (we/OP-I32-AND))
+                        (we/sb-i32-c! pm-o) (we/sb-op! (we/OP-I32-ADD)) (we/sb-i32-ld! 2 0) (we/sb-i32-c! 16706)
+    (we/sb-i32-st! 2 0))))
          ;; 43. Stride-multiple ABound 32 (`br_if (l0 >= 33); l0 + pm_o`) can equal +4 and must NOT promote to AParamDst.
-         (m-pm-dyn32 (patch-func-body sv-u 20
-                       (strbuf-to-str
-                         (we/sb-end!
-                           (we/sb-i32-st!
-                             (we/sb-i32-c!
-                               (we/sb-i32-ld!
-                                 (we/sb-op!
-                                   (we/sb-i32-c!
-                                     (we/sb-lget!
-                                       (we/sb-br-if!
-                                         (we/sb-op!
-                                           (we/sb-i32-c!
-                                             (we/sb-lget! (we/sb-block! (strbuf-new 64) (we/WT-VOID)) 0)
-                                             33)
-                                           (we/OP-I32-GE-U))
-                                         0)
-                                       0)
-                                     pm-o)
-                                   (we/OP-I32-ADD))
-                                 2 0)
-                               16706)
-                             2 0)))))
+         (m-pm-dyn32 (inj sv-u 20 (-> (strbuf-new 64) (we/sb-block! (we/WT-VOID)) (we/sb-lget! 0) (we/sb-i32-c! 33)
+                         (we/sb-op! (we/OP-I32-GE-U)) (we/sb-br-if! 0) (we/sb-lget! 0) (we/sb-i32-c! pm-o)
+    (we/sb-op! (we/OP-I32-ADD)) (we/sb-i32-ld! 2 0) (we/sb-i32-c! 16706) (we/sb-i32-st! 2 0) (we/sb-end!))))
          ;; 44. Non-zero dyn-hi (7 and 32) param_meta load must NOT satisfy saw-pm completeness tracker.
          (v-pm7 (insns->vec
                   (list (wd/WiLocalGet 0) (wd/WiI32Const 7 7) (wd/WiOp (we/OP-I32-AND))
@@ -518,21 +372,11 @@
   (let* ((wml (wl/wasm-layout-of p))
          (sbase (wl/wasmmemlayout-slab-base wml))
          ;; 45. Prepend `(block (return 0))` to `init` (#14): makes HDR-INIT-OFF release write & magic write dead!
-         (m-blk-ret (patch-func-body bu 14
-                      (strbuf-to-str
-                        (we/sb-end! (we/sb-ret! (we/sb-i32-c! (we/sb-block! (strbuf-new 16) (we/WT-VOID)) 0))))))
+         (m-blk-ret (inj bu 14 (-> (strbuf-new 16) (we/sb-block! (we/WT-VOID)) (we/sb-i32-c! 0) (we/sb-ret!)
+                        (we/sb-end!))))
          ;; 46. Prepend `(if (local.get 0) (return 0) (else (return 0)))` to `process` (#20): makes pos publish dead!
-         (m-if-ret (patch-func-body bu 20
-                     (strbuf-to-str
-                       (we/sb-end!
-                         (we/sb-ret!
-                           (we/sb-i32-c!
-                             (we/sb-else!
-                               (we/sb-ret!
-                                 (we/sb-i32-c!
-                                   (we/sb-if! (we/sb-lget! (strbuf-new 32) 0) (we/WT-VOID))
-                                   0)))
-                             0))))))
+         (m-if-ret (inj bu 20 (-> (strbuf-new 32) (we/sb-lget! 0) (we/sb-if! (we/WT-VOID)) (we/sb-i32-c! 0)
+                       (we/sb-ret!) (we/sb-else!) (we/sb-i32-c! 0) (we/sb-ret!) (we/sb-end!))))
          ;; 47. Direct flow check: dead-code magic + HDR-INIT-OFF writes after `(block (return 0))` must not set saw-magic/saw-init.
          (v-dead (insns->vec
                    (list (wd/WiBlock (we/WT-VOID)) (wd/WiI32Const 0 0) (wd/WiReturn) (wd/WiEnd)
@@ -545,32 +389,17 @@
          (not (null (waf/flowres-errs fr-dead)))
          (not (waf/flowres-saw-magic fr-dead)))))
 
-;; Helper packing a byte list into a string for wasm_dec negative tests.
-(def- pack-bytes ((sb !strbuf) (xs (list i64))) -> str
-  (if (null xs) (strbuf-to-str sb) (pack-bytes (strbuf-push-byte! sb (car xs)) (cdr xs))))
-
 ;; Verifies wasm_dec rejects non-zero reserved memory index bytes in memory.size (0x3F) and memory.grow (0x40).
 (def- test-neg-memidx-reserved () -> bool
   (let* ((mk (lambda ((op i64) (mi i64)) -> str
-               (pack-bytes (strbuf-new 32)
-                 (list 0 97 115 109 1 0 0 0
-                       1 5 1 96 0 1 127
-                       3 2 1 0
-                       5 3 1 0 1
-                       10 6 1 4  0 op mi 11))))
+               (bytes-of (list 0 97 115 109 1 0 0 0 1 5 1 96 0 1 127 3 2 1 0 5 3 1 0 1 10 6 1 4 0 op mi 11))))
          (ok-sz (res/ok-p (wd/decode-module (mk 63 0))))
-         (bad-sz (res/err-p (wd/decode-module (mk 63 1))))
-         (bad-sz-leb (res/err-p (wd/decode-module (mk 63 128))))
-         (bad-gr (res/err-p (wd/decode-module (mk 64 1)))))
-    (and ok-sz bad-sz bad-sz-leb bad-gr)))
+         (bad (lambda ((op i64) (mi i64)) -> bool (res/err-p (wd/decode-module (mk op mi))))))
+    (and ok-sz (bool-cases bad (63 1) (63 128) (64 1)))))
 
 ;; Repeat `n` identical Wasm instructions onto `acc`.
 (def- rep-winsns ((n i64) (ins wd/WInsn) (acc (list wd/WInsn))) -> (list wd/WInsn)
   (if (fx<= n 0) acc (rep-winsns (fx- n 1) ins (cons ins acc))))
-
-;; Fill `!vec` of `WInsn` from list `xs` in O(N).
-(def- mk-winsn-vec ((xs (list wd/WInsn)) (v (!vec wd/WInsn)) (i i64)) -> (vec wd/WInsn)
-  (if (null xs) v (mk-winsn-vec (cdr xs) (vec-set v i (car xs)) (fx+ i 1))))
 
 ;; Build `n` pairs of `i32.const 1; local.set i` for sparse `lprov` stress testing.
 (def- rep-local-sets ((i i64) (n i64) (acc (list wd/WInsn))) -> (list wd/WInsn)
@@ -581,15 +410,15 @@
 (def- test-hostile-o1-stack-and-linear-flow ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
   (let* ((ins-a (append (rep-winsns 5000 (wd/WiBlock (we/WT-VOID)) nil)
                         (cons (wd/WiReturn) (rep-winsns 5001 (wd/WiEnd) nil))))
-         (va (mk-winsn-vec ins-a (vec-make (len ins-a) (wd/WiNop)) 0))
+         (va (insns->vec ins-a))
          (ra (waf/audit-fn-flow "process" va (len ins-a) 1 p wml nil))
          (ins-b (append (rep-winsns 10000 (wd/WiLoop (we/WT-VOID)) nil)
                         (rep-winsns 10001 (wd/WiEnd) nil)))
-         (vb (mk-winsn-vec ins-b (vec-make (len ins-b) (wd/WiNop)) 0))
+         (vb (insns->vec ins-b))
          (rb (waf/audit-fn-flow "process" vb (len ins-b) 1 p wml nil))
          (ins-c (append (list (wd/WiI32Const 1 1) (wd/WiIf (we/WT-VOID)))
                         (append (rep-local-sets 0 2000 nil) (list (wd/WiEnd) (wd/WiEnd)))))
-         (vc (mk-winsn-vec ins-c (vec-make (len ins-c) (wd/WiNop)) 0))
+         (vc (insns->vec ins-c))
          (rc (waf/audit-fn-flow "process" vc (len ins-c) 50000 p wml nil))
          ;; Dead write inside `if` followed by real loop write must still havoc local 0 (blocking unproven store)!
          (waddr (fx+ (wl/wasmmemlayout-slab-base wml) 384))
@@ -600,7 +429,7 @@
                       (wd/WiLocalGet 0) (wd/WiI32Const 0 0) (wd/WiMemStore 54 2 0 4)
                       (wd/WiI32Const 0 0) (wd/WiLocalSet 0)
                       (wd/WiEnd) (wd/WiEnd)))
-         (vd (mk-winsn-vec ins-d (vec-make (len ins-d) (wd/WiNop)) 0))
+         (vd (insns->vec ins-d))
          (rd (waf/audit-fn-flow "process" vd (len ins-d) 4 p wml nil)))
     (and (null (waf/flowres-errs ra))
          (null (waf/flowres-errs rb))
@@ -613,17 +442,23 @@
 
 ;; Verify cumulative 50,000-local module ceiling rejects 64 x 50,000-local expansion bombs before OOM.
 (def- test-wasm-dec-locals-bomb () -> bool
-  (let* ((body (cat (bytes-byte 6) (bytes-byte 1) (bytes-byte 208) (bytes-byte 134) (bytes-byte 3) (bytes-byte 127) (bytes-byte 11)))
+  (let* ((body (bytes-of (list 6 1 208 134 3 127 11)))
          (nf 64)
          (csec-len (fx+ 1 (fx* nf 7)))
-         ((s0 !strbuf) (strbuf-push-str! (strbuf-new 600) (cat (bytes-byte 0) "asm" (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
-         ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s0 1) 4) 1) 96) 0) 0))
-         ((s2 !strbuf) (push-repeat-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s1 3) (fx+ nf 1)) nf) 0 nf))
-         ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! s2 10) (fxor (fxand csec-len 127) 128)) (fxshr csec-len 7)) nf))
+         ((s0 !strbuf) (strbuf-push-str! (strbuf-new 600) (cat (bytes-of (list 0)) "asm" (bytes-of (list 1 0 0 0)))))
+         ((s1 !strbuf) (-> s0 (strbuf-push-byte! 1) (strbuf-push-byte! 4) (strbuf-push-byte! 1)
+                            (strbuf-push-byte! 96) (strbuf-push-byte! 0) (strbuf-push-byte! 0)))
+         ((s2 !strbuf) (-> s1 (strbuf-push-byte! 3) (strbuf-push-byte! (fx+ nf 1)) (strbuf-push-byte! nf)
+                            (push-repeat-byte! 0 nf)))
+         ((s3 !strbuf) (-> s2 (strbuf-push-byte! 10) (strbuf-push-byte! (fxor (fxand csec-len 127) 128))
+                            (strbuf-push-byte! (fxshr csec-len 7)) (strbuf-push-byte! nf)))
          (bomb (strbuf-to-str (push-n-s! s3 body nf))))
     (match (wd/decode-module bomb)
       ((res/Err e) (has e "50000"))
       ((res/Ok _) nil))))
+
+;; True when a freshly emitted module passes the full audit.
+(def- audit-ok ((p sc/Program) (shared bool)) -> bool (null (wa/audit-wasm p shared (must-emit p shared))))
 
 ;; Run all positive audits, negative controls, and WasmBundle checks.
 (def main () -> i64
@@ -635,19 +470,19 @@
          (dv (div-simd-program))
          (dv-u (must-emit dv nil))
          (dv-s (must-emit dv t))
-         (pat-div (cat (bytes-byte 32) (bytes-byte 1) (bytes-byte 32) (bytes-byte 2) (bytes-byte 109)))
-         (rep-div (cat (bytes-byte 32) (bytes-byte 2) (bytes-byte 32) (bytes-byte 2) (bytes-byte 109)))
+         (pat-div (bytes-of (list 32 1 32 2 109)))
+         (rep-div (bytes-of (list 32 2 32 2 109)))
          (dv-bad-div (replace-once dv-u pat-div rep-div)))
     (first-fail
       (list
-        (null (wa/audit-wasm gm nil (must-emit gm nil)))
-        (null (wa/audit-wasm gm t (must-emit gm t)))
-        (null (wa/audit-wasm bq nil (must-emit bq nil)))
-        (null (wa/audit-wasm bq t (must-emit bq t)))
-        (null (wa/audit-wasm sv nil (must-emit sv nil)))
-        (null (wa/audit-wasm sv t (must-emit sv t)))
-        (null (wa/audit-wasm dl nil (must-emit dl nil)))
-        (null (wa/audit-wasm dl t (must-emit dl t)))
+        (audit-ok gm nil)
+        (audit-ok gm t)
+        (audit-ok bq nil)
+        (audit-ok bq t)
+        (audit-ok sv nil)
+        (audit-ok sv t)
+        (audit-ok dl nil)
+        (audit-ok dl t)
         (null (wa/audit-wasm dv nil dv-u))
         (null (wa/audit-wasm dv t dv-s))
         (test-neg-s65 dv dv-u dv-s (wl/wasm-layout-of dv))

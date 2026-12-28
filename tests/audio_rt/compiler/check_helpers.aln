@@ -1,0 +1,69 @@
+;;; Shared checks and byte fixtures for the audio runtime compiler suites.
+;;; The macros expand to short-circuiting `and` forms, so table rows keep their original order and a
+;;; failed guard still stops later rows from running.
+
+(module compiler.check_helpers
+  (export check-cases bool-cases fields= with-ok must-ok u16-at u64-at bytes-of byte-str patch-bytes patch-u32-le
+          has-all has-none all-true)
+
+  (import result :as res)
+  (import audio_rt_test_helpers :only (u32-at has))
+
+  ;; Expand rows of call arguments plus an expected value into ordered comparisons.
+  (defmacro check-cases (cmp fn &rest rows)
+    (if (null rows) t
+      (let ((rev (reverse (car rows))))
+        `(and (,cmp (,fn ,@(reverse (cdr rev))) ,(car rev)) (check-cases ,cmp ,fn ,@(cdr rows))))))
+
+  ;; Expand rows of call arguments into ordered calls that must each return true.
+  (defmacro bool-cases (fn &rest rows)
+    (if (null rows) t `(and (,fn ,@(car rows)) (bool-cases ,fn ,@(cdr rows)))))
+
+  ;; Expand (actual expected) rows into ordered exact integer comparisons.
+  (defmacro fields= (&rest rows)
+    (if (null rows) t `(and (fx= ,(car (car rows)) ,(car (cdr (car rows)))) (fields= ,@(cdr rows)))))
+
+  ;; Run f on an Ok payload, or return the fallback without calling f on Err.
+  (def (with-ok ok err b !e) ((r (res/Result ok err)) (f (fn (ok) b !e)) (fallback b)) -> b !e
+    (match r ((res/Ok v) (f v)) ((res/Err _) fallback)))
+
+  ;; Run f on an Ok payload and fail the check on Err.
+  (def (must-ok ok err !e) ((r (res/Result ok err)) (f (fn (ok) bool !e))) -> bool !e
+    (with-ok r f nil))
+
+  ;; Read an unsigned 16-bit little-endian integer.
+  (def u16-at ((bs str) (off i64)) -> i64 (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8)))
+
+  ;; Read an unsigned 64-bit little-endian integer that fits in i64.
+  (def u64-at ((bs str) (off i64)) -> i64 (fxor (u32-at bs off) (fxshl (u32-at bs (fx+ off 4)) 32)))
+
+  ;; Append listed bytes to a buffer in order.
+  (def- push-bytes! ((xs (list i64)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (push-bytes! (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+  ;; Build a byte string from a list of byte values.
+  (def bytes-of ((xs (list i64))) -> str (strbuf-to-str (push-bytes! xs (strbuf-new (len xs)))))
+
+  ;; Append n copies of a byte to a buffer.
+  (def- push-repeat! ((b i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx<= n 0) sb (push-repeat! b (fx- n 1) (strbuf-push-byte! sb b))))
+
+  ;; Build n copies of one byte.
+  (def byte-str ((b i64) (n i64)) -> str (strbuf-to-str (push-repeat! b n (strbuf-new n))))
+
+  ;; Replace the byte range starting at off with patch, keeping the total length.
+  (def patch-bytes ((bs str) (off i64) (patch str)) -> str
+    (cat (sub bs 0 off) patch (sub bs (fx+ off (len patch)) (len bs))))
+
+  ;; Replace one little-endian u32 field.
+  (def patch-u32-le ((bs str) (off i64) (v i64)) -> str
+    (patch-bytes bs off (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) v))))
+
+  ;; Require every listed fragment in s.
+  (def has-all ((s str) (xs (list str))) -> bool (or (null xs) (and (has s (car xs)) (has-all s (cdr xs)))))
+
+  ;; Forbid every listed fragment in s.
+  (def has-none ((s str) (xs (list str))) -> bool (or (null xs) (and (not (has s (car xs))) (has-none s (cdr xs)))))
+
+  ;; Require every already-computed check in a list.
+  (def all-true ((xs (list bool))) -> bool (or (null xs) (and (car xs) (all-true (cdr xs))))))

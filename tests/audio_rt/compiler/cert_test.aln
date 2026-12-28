@@ -1,8 +1,8 @@
-;;; tests/audio_rt/compiler/cert_test.aln -- audio_rt.cert renderer tests (pure: passes --caps none --strict-types)
-;;; Run with: build/alien --lib-dir lib --file tests/audio_rt/compiler/cert_test.aln --run main -O2 --caps none --strict-types
-;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+;;; Pure certificate renderer checks: source rules, theorem names, rendering, paths, and statement contracts.
 
 (import audio_rt.cert :as cert)
+(import audio_rt_test_helpers :only (first-fail))
+(import compiler.check_helpers :only (check-cases))
 
 ;; A small certificate source that follows every rule.
 (def- clean-model () -> str
@@ -13,115 +13,102 @@
        "end AdspCertificates\n"))
 
 ;; A kernel section that follows every rule.
-(def- clean-section () -> str
-  "namespace AdspCertificates\n\ntheorem k_layout_ok : 2 ≤ 3 := by decide\n\nend AdspCertificates\n")
+(def- clean-section () -> str "namespace AdspCertificates\n\ntheorem k_layout_ok : 2 ≤ 3 := by decide\n\nend AdspCertificates\n")
 
 ;; Group 1: theorem names are the line-initial `theorem` declarations, in order.
 (def- t-names () -> bool
-  (let ((text (cat "theorem a : True := trivial\n  theorem indented : True := trivial\n"
-                   "-- theorem commented : True := trivial\ntheorem d (x : Nat) : x = x := rfl\ntheorem e\n")))
-    (and (equal (cert/cert-theorem-names text) (list "a" "d" "e"))
-         (equal (cert/cert-theorem-names "theorem foo: True := trivial\ntheorem bar(x : Nat) : x = x := rfl\n")
-                (list "foo" "bar"))
-         (equal (cert/cert-theorem-names (clean-model)) (list "one_eq" "two_le"))
-         (equal (cert/cert-theorem-names "/--/\ntheorem fake : True := by\n  trivial -/\ntheorem real : True := trivial\n")
-                (list "real"))
-         (equal (cert/cert-theorem-names "/---/\ntheorem a : True := trivial\n/-!-/\ntheorem b : True := trivial\n")
-                (list "a" "b"))
-         (equal (cert/cert-theorem-names "/-/- -/\ntheorem a : True := trivial\n-- -/\n/-/-/\ntheorem b : True := trivial\n-- -/\n")
-                (list "a" "b"))
-         (null (cert/cert-theorem-names "")))))
+  (check-cases equal cert/cert-theorem-names
+    ((cat "theorem a : True := trivial\n  theorem indented : True := trivial\n"
+          "-- theorem commented : True := trivial\ntheorem d (x : Nat) : x = x := rfl\ntheorem e\n") (list "a" "d" "e"))
+    ("theorem foo: True := trivial\ntheorem bar(x : Nat) : x = x := rfl\n" (list "foo" "bar"))
+    ((clean-model) (list "one_eq" "two_le"))
+    ("/--/\ntheorem fake : True := by\n  trivial -/\ntheorem real : True := trivial\n" (list "real"))
+    ("/---/\ntheorem a : True := trivial\n/-!-/\ntheorem b : True := trivial\n" (list "a" "b"))
+    ("/-/- -/\ntheorem a : True := trivial\n-- -/\n/-/-/\ntheorem b : True := trivial\n-- -/\n" (list "a" "b"))
+    ("" nil)))
 
 ;; True when the violations of text are exactly n in number.
-(def- violations-n ((text str) (n i64)) -> bool
-  (fx= (len (cert/cert-source-violations text)) n))
+(def- violations-n ((text str) (n i64)) -> bool (fx= (len (cert/cert-source-violations text)) n))
 
 ;; True when text breaks at least one source rule.
-(def- rejects ((text str)) -> bool
-  (not (null (cert/cert-source-violations text))))
+(def- rejects ((text str)) -> bool (not (null (cert/cert-source-violations text))))
+;; Require zero violations for every comment fragment placed after the model.
+(def- clean-after ((m str) (xs (list str))) -> bool
+  (or (null xs) (and (violations-n (cat m (car xs)) 0) (clean-after m (cdr xs)))))
 
-;; Group 2: the source rules accept a clean model and section and reject each forbidden construct, and every
-;; declaration keyword that does not start a top-level line; comments (a `/--/` doc comment included) are not code.
+;; Reject every text built by placing a fragment before the model.
+(def- rejects-before ((m str) (xs (list str))) -> bool
+  (or (null xs) (and (rejects (cat (car xs) m)) (rejects-before m (cdr xs)))))
+;; Reject every text built by placing a fragment after the model.
+(def- rejects-after ((m str) (xs (list str))) -> bool
+  (or (null xs) (and (rejects (cat m (car xs))) (rejects-after m (cdr xs)))))
+;; Reject every text built by inserting a fragment inside the model namespace.
+(def- rejects-inside ((m str) (xs (list str))) -> bool
+  (or (null xs) (and (rejects (inside m (car xs))) (rejects-inside m (cdr xs)))))
+
+;; Group 2: clean sources pass, while forbidden constructs and hidden declarations fail; comments are not code.
 (def- t-violations () -> bool
   (let ((m (clean-model)))
     (and (violations-n m 0)
          (violations-n (clean-section) 0)
-         (rejects (cat "import Std\n" m))
-         (rejects (cat "  import Init\n" m))
-         (rejects (cat "import\tStd\n" m))
-         (rejects (cat "import\n" m))
-         (rejects (cat "/- a note -/ import Std\n" m))
-         (rejects (cat "axiom\tbad : False\n" m))
-         (rejects (cat m "namespace\tOther\nend Other\n"))
-         (rejects (cat m "axiom bad : False\n"))
-         (rejects (cat m "theorem s : 1 = 2 := by sorry\n"))
-         (rejects (cat m "example : True := by native_decide\n"))
-         (rejects (cat m "set_option maxHeartbeats 0\n"))
-         (rejects (cat m "namespace Other\nend Other\n"))
-         (rejects (cat m "section\nend\n"))
+         (rejects-before m (list "import Std\n" "  import Init\n" "import\tStd\n" "import\n"
+           "/- a note -/ import Std\n" "axiom\tbad : False\n"))
+         (rejects-after m (list "namespace\tOther\nend Other\n" "axiom bad : False\n"
+           "theorem s : 1 = 2 := by sorry\n" "example : True := by native_decide\n" "set_option maxHeartbeats 0\n"
+           "namespace Other\nend Other\n" "section\nend\n"))
          (rejects "theorem t : True := trivial\n")
-         (rejects (cat m "namespace AdspCertificates\nend AdspCertificates\n"))
-         (rejects (cat m "abbrev z : Nat := 1\n"))
-         (rejects (cat m "@[simp] theorem h : True := trivial\n"))
-         (rejects (cat m "#eval 1\n"))
+         (rejects-after m (list "namespace AdspCertificates\nend AdspCertificates\n" "abbrev z : Nat := 1\n"
+           "@[simp] theorem h : True := trivial\n" "#eval 1\n"))
          (violations-n (inside m "  theorem hidden : True := trivial\n") 1)
-         (rejects (inside m "  variable (hFalse : False)\n"))
-         (rejects (inside m "variable (hFalse : False)\n"))
-         (rejects (inside m "  @[simp] theorem h : True := trivial\n"))
-         (rejects (inside m "theorem s : True := by\n  let _x := \"/-\"\n  trivial\nvariable (h : False)\n-- -/\n"))
-         (rejects (inside m "theorem r : True := by\n  let _x : String := \"x\"\n  trivial\n"))
+         (rejects-inside m (list "  variable (hFalse : False)\n" "variable (hFalse : False)\n"
+           "  @[simp] theorem h : True := trivial\n"
+           "theorem s : True := by\n  let _x := \"/-\"\n  trivial\nvariable (h : False)\n-- -/\n"
+           "theorem r : True := by\n  let _x : String := \"x\"\n  trivial\n"))
          (violations-n (inside m "theorem p : True := by\n  trivial theorem q : True := trivial\n") 1)
-         (rejects (inside m "theorem p : True := by\n  exact trivial def min (a b : Nat) : Nat := a\n"))
-         (rejects (inside m "theorem p : True := trivial theorem q : True := trivial\n"))
-         (rejects (inside m "theorem p : True := by\n  trivial\n  structure S where\n"))
-         (rejects (inside m "theorem p : True := by\n  trivial coinductive S : Prop where\n"))
-         (rejects (inside m "theorem p : True := by\n  trivial unif_hint h where\n"))
-         (rejects (inside m "theorem p : True := by\n  trivial with_weak_namespace X\n"))
-         (rejects (inside m "theorem p : True := by\n  trivial assert_not_exists NonExistentFoo\n"))
-         (rejects (inside m "theorem p : True := by\n  trivial grind_pattern Nat.add_comm => x + y\n"))
-         (rejects (inside m "theorem p : True := by\n  trivial init_grind_norm\n"))
-         (rejects (inside m "theorem p : True := by\n  trivial norm_cast_add_elim\n"))
-         (rejects (inside m "theorem p : True := by\n  trivial declare_int_theorems Int\n"))
-         (rejects (inside m "theorem p : True := by\n  trivial register_sym_simp\n"))
-         (rejects (inside m "theorem p : True := by\n  trivial set_library_suggestions\n"))
-         (rejects (inside m "theorem p : True := by\n  trivial deprecated_syntax\n"))
-         (rejects (inside m "/-/- -/\naxiom bogus : False\n-- -/\n"))
-         (rejects (inside m "/-/-/\naxiom bogus : False\n-- -/\n"))
-         (rejects (inside m "/-/- -/\n  def hidden_def (x : Nat) : Nat := x\n-- -/\n"))
-         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'def hidden_char_def (n : Nat) : Nat := n\n"))
-         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'/- -/def hidden_char_cmt_def (n : Nat) : Nat := n\n"))
-         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'/- -/theorem hidden_thm : True := trivial\n"))
-         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'axiom hidden_ax : False\n"))
-         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'variable (h : False)\n"))
-         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'namespace Foo\n"))
-         (rejects (inside m "theorem p : True := by\n  have _ : Bool := !sorry\n  trivial\n"))
-         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Nat) => trivial) 1def hidden_num_def (n : Nat) : Nat := n\n"))
-         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Nat) => trivial) 0b1def hidden_bin_def (n : Nat) : Nat := n\n"))
-         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Nat) => trivial) 0x1theorem hidden_hex_thm : True := trivial\n"))
-         (rejects (inside m "theorem p : True := by\n  exact (fun (_ : Float) => trivial) 1e2def hidden_sci_def (n : Nat) : Nat := n\n"))
-         (rejects (inside m "theorem p : True := by\n  omega/- -/def hidden_cmt_def (n : Nat) : Nat := n\n"))
-         (rejects (inside m "theorem p : True := by\n  have _hs : Type := { z : Int //-z = 0 }\n  trivial\ninstance hiddenInst : Inhabited Nat := ⟨7⟩\n-- -/\n"))
-         (rejects (inside m "theorem p : True := by\n  have _h : Prop := True \\/-False\n  trivial\ninstance hiddenOr : Inhabited Nat := ⟨7⟩\n-- -/\n"))
-         (rejects (inside m "theorem p : True := by\n  let _ : Nat := 0 <-- sorry\n  trivial\n"))
-         (rejects (inside m "theorem p : True := by\n  exact sorryAx _ false\n"))
-         (rejects (inside m "/-- doc -/ tactic_extension simp\n"))
-         (rejects (inside m "theorem p : True := by\n  trivial register_try?_tactic foo\n"))
+         (rejects-inside m (list "theorem p : True := by\n  exact trivial def min (a b : Nat) : Nat := a\n"
+           "theorem p : True := trivial theorem q : True := trivial\n"
+           "theorem p : True := by\n  trivial\n  structure S where\n"
+           "theorem p : True := by\n  trivial coinductive S : Prop where\n"
+           "theorem p : True := by\n  trivial unif_hint h where\n"
+           "theorem p : True := by\n  trivial with_weak_namespace X\n"
+           "theorem p : True := by\n  trivial assert_not_exists NonExistentFoo\n"
+           "theorem p : True := by\n  trivial grind_pattern Nat.add_comm => x + y\n"
+           "theorem p : True := by\n  trivial init_grind_norm\n"
+           "theorem p : True := by\n  trivial norm_cast_add_elim\n"
+           "theorem p : True := by\n  trivial declare_int_theorems Int\n"
+           "theorem p : True := by\n  trivial register_sym_simp\n"
+           "theorem p : True := by\n  trivial set_library_suggestions\n"
+           "theorem p : True := by\n  trivial deprecated_syntax\n" "/-/- -/\naxiom bogus : False\n-- -/\n"
+           "/-/-/\naxiom bogus : False\n-- -/\n" "/-/- -/\n  def hidden_def (x : Nat) : Nat := x\n-- -/\n"
+           "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'def hidden_char_def (n : Nat) : Nat := n\n"
+           "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'/- -/def hidden_char_cmt_def (n : Nat) : Nat := n\n"
+           "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'/- -/theorem hidden_thm : True := trivial\n"
+           "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'axiom hidden_ax : False\n"
+           "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'variable (h : False)\n"
+           "theorem p : True := by\n  exact (fun (_ : Char) => trivial) 'a'namespace Foo\n"
+           "theorem p : True := by\n  have _ : Bool := !sorry\n  trivial\n"
+           "theorem p : True := by\n  exact (fun (_ : Nat) => trivial) 1def hidden_num_def (n : Nat) : Nat := n\n"
+           "theorem p : True := by\n  exact (fun (_ : Nat) => trivial) 0b1def hidden_bin_def (n : Nat) : Nat := n\n"
+           "theorem p : True := by\n  exact (fun (_ : Nat) => trivial) 0x1theorem hidden_hex_thm : True := trivial\n"
+           "theorem p : True := by\n  exact (fun (_ : Float) => trivial) 1e2def hidden_sci_def (n : Nat) : Nat := n\n"
+           "theorem p : True := by\n  omega/- -/def hidden_cmt_def (n : Nat) : Nat := n\n"
+           "theorem p : True := by\n  have _hs : Type := { z : Int //-z = 0 }\n  trivial\ninstance hiddenInst : Inhabited Nat := ⟨7⟩\n-- -/\n"
+           "theorem p : True := by\n  have _h : Prop := True \\/-False\n  trivial\ninstance hiddenOr : Inhabited Nat := ⟨7⟩\n-- -/\n"
+           "theorem p : True := by\n  let _ : Nat := 0 <-- sorry\n  trivial\n"
+           "theorem p : True := by\n  exact sorryAx _ false\n" "/-- doc -/ tactic_extension simp\n"
+           "theorem p : True := by\n  trivial register_try?_tactic foo\n"))
          (violations-n (inside m "/- a -/-- trailing comment\n/- b -//- c -/\n") 0)
          (violations-n (inside m "/--/\ntheorem fake : True := by\n  trivial -/\ntheorem real : True := trivial\n") 0)
-         (rejects (inside m "/- an unterminated comment\n"))
-         (rejects (inside m "theorem  spaced : True := trivial\n"))
-         (rejects (inside m "def «odd» : Nat := 1\n"))
-         (rejects (inside m "  local notation \"x\" => 1\n"))
-         (rejects (cat m "theorem late : True := trivial\n"))
-         (rejects (cat "theorem early : True := trivial\n" m))
-         (violations-n (cat m "-- importance and axiomatic words are fine\n") 0)
-         (violations-n (cat m "-- admit, sorry, import, and axiom in a comment\n") 0)
-         (violations-n (cat m "/- import Std\n   axiom x : False -/\n") 0)
-         (violations-n (cat m "-- sorryless and admitted words are fine\n") 0))))
+         (rejects-inside m (list "/- an unterminated comment\n" "theorem  spaced : True := trivial\n"
+           "def «odd» : Nat := 1\n" "  local notation \"x\" => 1\n"))
+         (rejects-after m (list "theorem late : True := trivial\n"))
+         (rejects-before m (list "theorem early : True := trivial\n"))
+         (clean-after m (list "-- importance and axiomatic words are fine\n"
+           "-- admit, sorry, import, and axiom in a comment\n" "/- import Std\n   axiom x : False -/\n"
+           "-- sorryless and admitted words are fine\n")))))
 
 ;; Insert lines just before the closing namespace line of a model.
-(def- inside ((m str) (lines str)) -> str
-  (s-replace m "end AdspCertificates\n" (cat lines "end AdspCertificates\n")))
+(def- inside ((m str) (lines str)) -> str (s-replace m "end AdspCertificates\n" (cat lines "end AdspCertificates\n")))
 
 ;; Group 3: the axiom audit block has a comment line and one report per name, in order.
 (def- t-axioms () -> bool
@@ -132,10 +119,7 @@
 
 ;; Group 4: rendering is banner, model, sections, then the audit of every theorem, byte for byte.
 (def- t-render () -> bool
-  (let* ((m (clean-model))
-         (k (clean-section))
-         (r0 (cert/cert-render m nil))
-         (r1 (cert/cert-render m (list k))))
+  (let* ((m (clean-model)) (k (clean-section)) (r0 (cert/cert-render m nil)) (r1 (cert/cert-render m (list k))))
     (and (equal r0 (cat (cert/cert-banner) "\n" m "\n" (cert/cert-axioms-block (list "one_eq" "two_le"))))
          (equal r1 (cat (cert/cert-banner) "\n" m "\n" k "\n"
                         (cert/cert-axioms-block (list "one_eq" "two_le" "k_layout_ok"))))
@@ -149,8 +133,7 @@
 
 ;; Group 5: the fixed paths, the six checked-in Wave 1 & Wave 2 kernel sections, and the required theorems.
 (def- t-paths () -> bool
-  (let* ((secs (cert/cert-kernel-sections))
-         (rall (cert/cert-render (clean-model) secs)))
+  (let* ((secs (cert/cert-kernel-sections)) (rall (cert/cert-render (clean-model) secs)))
     (and (equal (cert/cert-model-path) "bench/verify/audio_rt/AdspModel.lean.in")
          (equal (cert/cert-file-path) "bench/verify/audio_rt/AdspCertificates.lean")
          (equal (cert/cert-contract-path) "bench/verify/audio_rt/AdspContract.txt")
@@ -208,12 +191,6 @@
   (let* ((many (cat "theorem ok : True := " (rep-str-sb (strbuf-new 60000) "/- -/ " 10000) "trivial\n"))
          (sp (cert/cert-spec many)))
     (equal sp "theorem ok : True\n")))
-
-;; Return the 1-based index of the first false result, or 0 when all are true.
-(def- first-fail ((rs (list bool)) (i i64)) -> i64
-  (cond ((null rs) 0)
-        ((car rs) (first-fail (cdr rs) (fx+ i 1)))
-        (t i)))
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
