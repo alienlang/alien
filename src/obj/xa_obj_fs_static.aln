@@ -513,11 +513,11 @@
            (ix (cond ((equal sym "") (let ((tnm (get ro-names add))) (if (stringp tnm) (get sym-ix tnm) nil)))
                      ((not (null le)) (get lbl-ix sym))
                      (t (get sym-ix sym))))
-           ;; 283 is a call and 282 the unreachable signature branch; Mach-O spells both BRANCH26.
-           (mt (cond ((or (fx= rt 282) (fx= rt 283)) 2) ((fx= rt 275) 3) ((fx= rt 277) 4) (t -1))))
+           ;; 283 is a call and 282 the unreachable signature branch; Mach-O spells both BRANCH26. 311/312 are GOT_LOAD PAGE21/PAGEOFF12.
+           (mt (cond ((or (fx= rt 282) (fx= rt 283)) 2) ((fx= rt 275) 3) ((fx= rt 277) 4) ((fx= rt 311) 5) ((fx= rt 312) 6) (t -1))))
       (if (or (null ix) (fx< mt 0) (and (not (equal sym "")) (not (= add 0))))
         (error (cat "freestanding: unsupported static Mach-O relocation " (format-sexp r)))
-        (xa-fs-s3-macho-rels (cdr r4s) sym-ix lbl-ix lbl-m ro-names (cons (list off mt (if (fx= mt 4) 0 1) ix) acc))))))
+        (xa-fs-s3-macho-rels (cdr r4s) sym-ix lbl-ix lbl-m ro-names (cons (list off mt (if (or (fx= mt 4) (fx= mt 6)) 0 1) ix) acc))))))
 
 ;; Serialize Mach-O relocation_info entries (`r_length = 2`, `r_extern = 1`).
 (def- xa-fs-s3-macho-rel-bytes (rs acc)
@@ -622,14 +622,18 @@
     (list unds seen nr)
     (let* ((sym (nth 2 (car r4s)))
            (ex (if (and (mapp ext-set) (stringp sym)) (get ext-set sym) nil)))
-      (if (pairp ex)
-        (let* ((r1 (xa-fs-s3-add-und sym unds seen))
-               (sig (xa-fs-leaf-sig-sym-stbl sym (nth 2 ex) (nth 4 ex) stbl))
-               (had-sig (has (cdr r1) sig))
-               (r2 (xa-fs-s3-add-und sig (car r1) (cdr r1))))
-          (xa-fs-s3-add-extleaf-unds is-x64 (cdr r4s) ext-set stbl (car r2) (cdr r2)
-            (if (or had-sig (not is-x64)) nr (cons (list 0 0 sig 0) nr))))
-        (xa-fs-s3-add-extleaf-unds is-x64 (cdr r4s) ext-set stbl unds seen nr)))))
+      (cond
+        ((pairp ex)
+         (let* ((r1 (xa-fs-s3-add-und sym unds seen))
+                (sig (xa-fs-leaf-sig-sym-stbl sym (nth 2 ex) (nth 4 ex) stbl))
+                (had-sig (has (cdr r1) sig))
+                (r2 (xa-fs-s3-add-und sig (car r1) (cdr r1))))
+           (xa-fs-s3-add-extleaf-unds is-x64 (cdr r4s) ext-set stbl (car r2) (cdr r2)
+             (if (or had-sig (not is-x64)) nr (cons (list 0 0 sig 0) nr)))))
+        ((eq ex 'ext-d)
+         (let ((r1 (xa-fs-s3-add-und sym unds seen)))
+           (xa-fs-s3-add-extleaf-unds is-x64 (cdr r4s) ext-set stbl (car r1) (cdr r1) nr)))
+        (t (xa-fs-s3-add-extleaf-unds is-x64 (cdr r4s) ext-set stbl unds seen nr))))))
 
 ;; Collect `extern-object` `UND` symbols and their non-`:linker` `xa_dsig_*` companions, which the code already references
 ;; (`xa-fs-s3-inject-dsigs`).
@@ -782,7 +786,7 @@
     (cond
       ((or (pairp pts) (pairp eos))
        (error "freestanding: const-ptr-table / extern-object is not supported on Mach-O targets"))
-      ((and (null ext-leaves) (not emit-sigs-p))
+      ((and (null ext-leaves) (not emit-sigs-p) (not (xa-fs-ec-has-data-p sctx)))
        (xa-fs-s3-build-macho-core td code-bytes r4s oob-off trap-sym ext-p lay leaf-align hidden-p ro-bytes ro-ldefs secs minos-v sdk-v
          (reverse (xa-fs-s3-macho-dsig-secs secs nil nil))))
       (t

@@ -1405,21 +1405,21 @@
   (if (and (pairp tail) (pairp (car tail)) (xa-air-proper-list-p (car tail)) (eq (car (car tail)) 'attrs))
     (let* ((as (cdr (car tail))) (body (cdr tail))
            (_b (if (pairp body) t (error "Alien-S: missing body statements after (attrs ...)")))
-           (pr (xa-fs-p3-check-def-attrs as nil nil)))
-      (if (and (car pr) (not (null (cdr pr))))
+           (pr (xa-fs-p3-check-def-attrs as nil nil nil)))
+      (if (and (nth 0 pr) (not (null (nth 1 pr))))
         (error "Alien-S: (attrs isr) cannot be combined with (max-depth N)")
-        (list (car pr) (cdr pr) body)))
-    (list nil nil tail)))
+        (list (nth 0 pr) (nth 1 pr) body (nth 2 pr))))
+    (list nil nil tail nil)))
 
 ;; Compatibility wrapper returning `(isr-p . body-stmts)` for callers (e.g. `src/comp/xa_fs_s3_static.aln`).
 (def xa-air-rt-s-parse-def-attrs (tail)
   (let ((r (xa-fs-p3-parse-def-attrs tail)))
     (cons (nth 0 r) (nth 2 r))))
 
-;; Validate leaf attribute list `as`, returning `(cons isr-p max-depth)`.
-(def- xa-fs-p3-check-def-attrs (as isr-p md)
+;; Validate leaf attribute list `as`, returning `(list isr-p max-depth link-name)`.
+(def- xa-fs-p3-check-def-attrs (as isr-p md lnm)
   (if (null as)
-    (cons isr-p md)
+    (list isr-p md lnm)
     (let ((a (car as)))
       (cond
         ((and (pairp a) (xa-air-proper-list-p a) (fx= (xa-list-len a) 2) (eq (car a) 'max-depth))
@@ -1428,8 +1428,14 @@
              ((not (null md)) (error "Alien-S: duplicate (max-depth N) attribute"))
              ((not (and (numberp n) (not (f64p n)) (>= n 1) (<= n 64)))
               (error "Alien-S: (max-depth N) requires compile-time integer 1 <= N <= 64"))
-             (t (xa-fs-p3-check-def-attrs (cdr as) isr-p n)))))
-        (t (xa-fs-p3-check-def-attrs (cdr as) (xa-fs-s3-check-def-attrs (list a) isr-p) md))))))
+             (t (xa-fs-p3-check-def-attrs (cdr as) isr-p n lnm)))))
+        ((and (pairp a) (xa-air-proper-list-p a) (fx= (xa-list-len a) 2) (eq (car a) 'link-name))
+         (let ((s (nth 1 a)))
+           (cond
+             ((not (null lnm)) (error "Alien-S: duplicate (link-name ...) attribute"))
+             ((not (stringp s)) (error "Alien-S: (link-name \"Sym\") expects a string literal"))
+             (t (xa-fs-p3-check-def-attrs (cdr as) isr-p md s)))))
+        (t (xa-fs-p3-check-def-attrs (cdr as) (xa-fs-s3-check-def-attrs (list a) isr-p) md lnm))))))
 
 ;; Pop nodes from Tarjan stack `tstk` up to and including `v`, returning `(list comp tstk' on-stk')`.
 (def- xa-fs-p3-tarjan-pop (v tstk on-stk acc)

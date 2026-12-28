@@ -527,11 +527,12 @@
          (eo-r (xa-fs-s3-collect-ext-objs forms stbl ptr-bytes allow-eo-m okind cfg rm leaves))
          (eos (car eo-r)) (eom (cdr eo-r))
          (pt-r (xa-fs-s3-collect-ptr-tables forms okind cfg rm eom leaves ro-res (vec-ref cfg 11)))
-         (pts (car pt-r)) (ptm (cdr pt-r)))
+         (pts (car pt-r)) (ptm (cdr pt-r))
+         (ec (xa-fs-ec-prepare forms cfg okind leaves urs pts eos ro-res)))
     (vec rs rm is-wasm (not (null (vec-ref cfg 31))) has-st okind (vec-ref cfg 24) isa (vec-ref cfg 30)
          (and is-wasm (xa-fs-s3-mentions-p forms 'wasm-heap-base)) nil tsan-p wasm-at-p
          (not (null (vec-ref cfg 17))) pts ptm eos eom allow-eo-m
-         (vec stbl hosted-p emit-sigs-p structs forms) has-prof)))
+         (vec stbl hosted-p emit-sigs-p structs forms) has-prof ec)))
 (def xa-fs-s3-prepare (forms cfg leaves) (xa-fs-s3-prepare-ex forms cfg leaves nil nil))
 
 ;; True when `sctx` carries static storage, relocated pointer tables, or external objects requiring the S3 object writer.
@@ -625,7 +626,7 @@
 (def xa-fs-s3-expr-op-p (op)
   (xa-air-rt-in-list-p op '(static-get static-atomic-load static-atomic-load-acq static-atomic-cas! static-atomic-xchg!
                             static-atomic-xadd! static-atomic-fetch-or! static-atomic-fetch-and!
-                            wasm-heap-base wasm-memory-size wasm-memory-grow)))
+                            wasm-heap-base wasm-memory-size wasm-memory-grow extern-addr)))
 
 ;; True when `op` is a static statement form handled by `xa-fs-s3-expand-stmt`.
 (def xa-fs-s3-stmt-op-p (op)
@@ -714,6 +715,7 @@
 (def xa-fs-s3-expand-expr (x env fs)
   (let* ((op (car x)) (n (fx- (xa-list-len x) 1)) (sctx (xa-sb-get-val "xa-s-sctx" env)))
     (cond
+      ((eq op 'extern-addr) (xa-fs-ec-expand-addr x env sctx))
       ((xa-air-rt-in-list-p op '(wasm-heap-base wasm-memory-size wasm-memory-grow))
        (cond
          ((or (null sctx) (not (vec-ref sctx 2)))
@@ -1072,7 +1074,8 @@
       (vec (vec-ref sctx 0) (vec-ref sctx 1) (vec-ref sctx 2) (vec-ref sctx 3) (vec-ref sctx 4)
            (vec-ref sctx 5) (vec-ref sctx 6) (vec-ref sctx 7) (vec-ref sctx 8) (vec-ref sctx 9) psums
            (vec-ref sctx 11) (vec-ref sctx 12) (vec-ref sctx 13) (vec-ref sctx 14) (vec-ref sctx 15)
-           (vec-ref sctx 16) (vec-ref sctx 17) (vec-ref sctx 18) (vec-ref sctx 19) (vec-ref sctx 20)))))
+           (vec-ref sctx 16) (vec-ref sctx 17) (vec-ref sctx 18) (vec-ref sctx 19) (vec-ref sctx 20)
+           (if (fx> (vec-len sctx) 21) (vec-ref sctx 21) nil)))))
 
 ;;; ============================================================================
 ;;; 4. Section planning, MIR `(sdata-table ...)`, TLS encode-time expansion, and object dispatch
@@ -1141,24 +1144,26 @@
 ;; Extend the freestanding `ro-pack` with static, `const-ptr-table`, and `extern-object` labels and section plan
 ;; (unchanged when none of those exist; wasm32-none admits `__heap_base`).
 (def xa-fs-s3-ro-pack (ro-pack sctx)
-  (cond
-    ((null sctx) ro-pack)
-    ((not (xa-fs-s3-needs-obj-p sctx))
-     (if (vec-ref sctx 2) (list (nth 0 ro-pack) (nth 1 ro-pack) (nth 2 ro-pack) (xa-fs-s3-wasm-set (nth 3 ro-pack))) ro-pack))
-    (t
-     (let* ((rs (vec-ref sctx 0))
-            (pts (if (fx> (vec-len sctx) 14) (vec-ref sctx 14) nil))
-            (eos (if (fx> (vec-len sctx) 16) (vec-ref sctx 16) nil))
-            (hosted-p (and (fx> (vec-len sctx) 19) (vec-ref (vec-ref sctx 19) 1)))
-            (ro-len (len (nth 0 ro-pack)))
-            (g (xa-fs-s3-group rs (if (fx> ro-len 0) (list ".rodata") nil)
-                 (if (fx> ro-len 0) (put (map) ".rodata" (list 'ro nil)) (map))))
-            (secs0 (xa-fs-s3-plan-secs (nth 0 g) (nth 1 g) ro-len (equal (vec-ref sctx 7) "aarch64") nil))
-            (secs (if (null pts) secs0 (xa-append-fast secs0 (list (xa-fs-s3-plan-ptrs-sec pts hosted-p)))))
-            (mp0 (xa-fs-s3-ext-maps rs (nth 2 ro-pack) (nth 3 ro-pack)))
-            (mp1 (xa-fs-s3-ext-8a-maps pts eos (car mp0) (cdr mp0)))
-            (set1 (if (vec-ref sctx 2) (xa-fs-s3-wasm-set (cdr mp1)) (cdr mp1))))
-       (list (nth 0 ro-pack) (nth 1 ro-pack) (car mp1) set1 (vec sctx secs ro-len))))))
+  (let ((rp1
+          (cond
+            ((null sctx) ro-pack)
+            ((not (xa-fs-s3-needs-obj-p sctx))
+             (if (vec-ref sctx 2) (list (nth 0 ro-pack) (nth 1 ro-pack) (nth 2 ro-pack) (xa-fs-s3-wasm-set (nth 3 ro-pack))) ro-pack))
+            (t
+             (let* ((rs (vec-ref sctx 0))
+                    (pts (if (fx> (vec-len sctx) 14) (vec-ref sctx 14) nil))
+                    (eos (if (fx> (vec-len sctx) 16) (vec-ref sctx 16) nil))
+                    (hosted-p (and (fx> (vec-len sctx) 19) (vec-ref (vec-ref sctx 19) 1)))
+                    (ro-len (len (nth 0 ro-pack)))
+                    (g (xa-fs-s3-group rs (if (fx> ro-len 0) (list ".rodata") nil)
+                         (if (fx> ro-len 0) (put (map) ".rodata" (list 'ro nil)) (map))))
+                    (secs0 (xa-fs-s3-plan-secs (nth 0 g) (nth 1 g) ro-len (equal (vec-ref sctx 7) "aarch64") nil))
+                    (secs (if (null pts) secs0 (xa-append-fast secs0 (list (xa-fs-s3-plan-ptrs-sec pts hosted-p)))))
+                    (mp0 (xa-fs-s3-ext-maps rs (nth 2 ro-pack) (nth 3 ro-pack)))
+                    (mp1 (xa-fs-s3-ext-8a-maps pts eos (car mp0) (cdr mp0)))
+                    (set1 (if (vec-ref sctx 2) (xa-fs-s3-wasm-set (cdr mp1)) (cdr mp1))))
+               (list (nth 0 ro-pack) (nth 1 ro-pack) (car mp1) set1 (vec sctx secs ro-len)))))))
+    (xa-fs-ec-enrich-ro-pack rp1 sctx)))
 
 ;; Format one `(sdata-table ...)` row `(label "section" size align (flags... (off N) (sym "emitted")))`.
 (def- xa-fs-s3-sdata-row (r sec off)
@@ -2446,3 +2451,268 @@
            (parts (if (null sp) parts (cons (cat "\n (slice-params " (cat (xa-fs-s3-join-sp sp "") ")")) parts)))
            (parts (if (null pp) parts (cons (cat "\n (ptr-params " (cat (xa-fs-s3-join-sp pp "") ")")) parts))))
       (if (null parts) "" (bytes-concat (cons "\n(s3-8a-meta" (xa-append-fast parts (list ")"))))))))
+
+;;; ============================================================================
+;;; 9. Wave S3-1c-pre: `--allow-extern-c` host data symbols (`extern-data` / `extern-addr`) and `(attrs (link-name ...))`
+;;; ============================================================================
+;;; `ec` vector layout: 0 allow-ec  1 ed-map (local-name -> link-sym)  2 ed-list ((local . link-sym) ...)  3 okind
+
+;; Validate `--allow-extern-c` CLI option against target, output mode, and `--verify-ir`; returns boolean.
+(def xa-fs-ec-validate-opt (opts _td is-wasm has-obj has-elf has-bin)
+  (let ((allow-ec (not (null (get opts "allow-extern-c")))))
+    (cond
+      ((not allow-ec) nil)
+      (is-wasm (error "freestanding: --allow-extern-c is not supported on wasm32-none"))
+      ((or (not has-obj) has-elf has-bin)
+       (error "freestanding: --allow-extern-c requires --out-obj (not --out-elf or --out-bin)"))
+      ((not (null (get opts "verify-ir")))
+       (error "freestanding: --allow-extern-c cannot be combined with --verify-ir"))
+      (t t))))
+
+;; Check strict C linker symbol identifier `[A-Za-z_][A-Za-z0-9_]*` (1..128) and reject reserved prefixes/names.
+(def- xa-fs-ec-ident-ok-loop (s i n)
+  (if (fx>= i n)
+    t
+    (let ((c (char-code-at s i)))
+      (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+              (fx= c 95) (and (fx> i 0) (fx>= c 48) (fx<= c 57)))
+        (xa-fs-ec-ident-ok-loop s (fx+ i 1) n)
+        nil))))
+
+;; Reserved C/Alien symbol prefixes matching Wave S3-1a (`s3-1-r10`) fail-closed policy.
+(def- xa-fs-ec-reserved-pfx-p (s)
+  (xa-fs-s3-any-pfx-p s
+    '("rt_" "_rt_" "__rt_" "xa_" "_xa_" "__xa_" "xfn_" "_xfn_" "xfn:" "m4b_" "acr_"
+      "alien_" "_alien_" "__alien_" "xclo_" "xstr_" "xsym_" "xbig_" "xen_" "xq_"
+      "xjtbl_" "xjta_" "xjtb_" "xjtd_" "xglb_" "xbx_" "xba_" "xsd_" "xpc_"
+      "xf64_" "xdbg_" "xrt_" "l_xa_" "__tsan_")))
+
+;; Validate a C link symbol for `extern-data` or `(attrs (link-name ...))`.
+(def xa-fs-ec-check-csym (s kind)
+  (cond
+    ((or (not (stringp s)) (fx< (len s) 1) (fx> (len s) 128) (not (xa-fs-ec-ident-ok-loop s 0 (len s))))
+     (error (cat "Alien-S: invalid " (cat kind (cat " C symbol (expected [A-Za-z_][A-Za-z0-9_]*, <=128): " (str s))))))
+    ((or (equal s "_start") (equal s "main") (xa-fs-ec-reserved-pfx-p s))
+     (error (cat "Alien-S: reserved " (cat kind (cat " C symbol: " s)))))
+    (t s)))
+
+;; Resolve emitted symbol name for a leaf during `xa-fs-scan-src-meta`, validating `(attrs (link-name ...))`.
+(def xa-fs-ec-leaf-emit-nm (raw-nm sym-pfx link-nm is-priv isr-p allow-ec)
+  (cond
+    ((null link-nm) (cat sym-pfx raw-nm))
+    ((not allow-ec)
+     (error (cat "Alien-S: (attrs (link-name ...)) requires --allow-extern-c in " raw-nm)))
+    (is-priv
+     (error (cat "Alien-S: (attrs (link-name ...)) is only valid on exported def (not def-) in " raw-nm)))
+    (isr-p
+     (error (cat "Alien-S: (attrs (link-name ...)) is forbidden on (attrs isr)/fpu-state-transfer leaf " raw-nm)))
+    (t (xa-fs-ec-check-csym link-nm "link-name"))))
+
+;; Scan `let`/`let*` binding tuples' init expressions only (never binder names) for `(extern-addr ...)`.
+(def- xa-fs-ec-scan-let-bs (bs stk)
+  (if (not (pairp bs))
+    stk
+    (let ((b (car bs)))
+      (xa-fs-ec-scan-let-bs (cdr bs)
+        (if (and (pairp b) (fx>= (xa-list-len b) 3)) (cons (nth 2 b) stk) stk)))))
+
+;; Scan expression/statement worklist for genuine `(extern-addr ...)` operator sites (ignoring binder names).
+(def- xa-fs-ec-scan-exprs (stk)
+  (if (null stk)
+    nil
+    (let ((x (car stk)) (rest (cdr stk)))
+      (cond
+        ((not (pairp x)) (xa-fs-ec-scan-exprs rest))
+        ((eq (car x) 'extern-addr) t)
+        ((or (eq (car x) 'let) (eq (car x) 'let*))
+         (let ((bs (if (pairp (cdr x)) (nth 1 x) nil))
+               (bd (if (and (pairp (cdr x)) (pairp (cdr (cdr x)))) (cdr (cdr x)) nil)))
+           (xa-fs-ec-scan-exprs (xa-fs-ec-scan-let-bs bs (xa-append-fast bd rest)))))
+        ((eq (car x) 'let-mv)
+         (let ((rhs (if (fx>= (xa-list-len x) 3) (nth 2 x) nil))
+               (bd (if (fx>= (xa-list-len x) 4) (cdr (cdr (cdr x))) nil)))
+           (xa-fs-ec-scan-exprs (cons rhs (xa-append-fast bd rest)))))
+        ((or (eq (car x) 'local-buf) (eq (car x) 'field-slice) (eq (car x) 'slice-sub))
+         (xa-fs-ec-scan-exprs (xa-append-fast (if (pairp (cdr x)) (cdr (cdr x)) nil) rest)))
+        (t (xa-fs-ec-scan-exprs (xa-append-fast (cdr x) rest)))))))
+
+;; Scan top-level module forms for `extern-data` or body `(extern-addr ...)` usage without false positives on binders.
+(def- xa-fs-ec-uses-data-p (forms)
+  (if (null forms)
+    nil
+    (let ((f (car forms)))
+      (cond
+        ((and (pairp f) (eq (car f) 'extern-data)) t)
+        ((and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6))
+         (let ((ap (xa-fs-p3-parse-def-attrs (cdr (cdr (cdr (cdr (cdr f))))))))
+           (if (xa-fs-ec-scan-exprs (nth 2 ap)) t (xa-fs-ec-uses-data-p (cdr forms)))))
+        (t (xa-fs-ec-uses-data-p (cdr forms)))))))
+
+;; Parse all top-level `(extern-data local-name ["link_sym"])` declarations into `(cons ed-map ed-list)`.
+(def- xa-fs-ec-collect-data (forms ed-m sym-m acc)
+  (if (null forms)
+    (cons ed-m (reverse acc))
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'extern-data))
+        (let* ((n (xa-list-len f))
+               (_ar (if (or (fx= n 2) (and (fx= n 3) (stringp (nth 2 f)))) t
+                      (error "Alien-S: expected (extern-data local-name [\"link_sym\"])")))
+               (lnm (xa-air-rt-s-name (nth 1 f)))
+               (csym (xa-fs-ec-check-csym (if (fx= n 3) (nth 2 f) lnm) "extern-data"))
+               (_dl (if (has ed-m lnm) (error (cat "Alien-S: duplicate extern-data local name " lnm)) t))
+               (_ds (if (has sym-m csym) (error (cat "Alien-S: duplicate extern-data link symbol " csym)) t)))
+          (xa-fs-ec-collect-data (cdr forms) (put ed-m lnm csym) (put sym-m csym lnm) (cons (cons lnm csym) acc)))
+        (xa-fs-ec-collect-data (cdr forms) ed-m sym-m acc)))))
+
+;; Insert leaf raw and emitted names into collision map `m` and verify no `(link-name ...)` aliases another leaf's raw name.
+(def- xa-fs-ec-leaf-names (leaves raw-m emit-m)
+  (if (null leaves)
+    (cons raw-m emit-m)
+    (let* ((lf (car leaves)) (raw (nth 0 lf)) (emit (nth 1 lf)))
+      (xa-fs-ec-leaf-names (cdr leaves) (put raw-m raw emit) (put emit-m emit raw)))))
+
+;; Verify no explicit `(attrs (link-name S))` collides with a different leaf's raw label (preserves `--sym-prefix` compatibility).
+(def- xa-fs-ec-chk-link-raw (forms raw-m)
+  (if (null forms)
+    t
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'def) (fx>= (xa-list-len f) 6))
+        (let* ((raw (xa-air-rt-s-name (nth 1 f)))
+               (ap (xa-fs-p3-parse-def-attrs (cdr (cdr (cdr (cdr (cdr f)))))))
+               (lnm (nth 3 ap)))
+          (if (and (not (null lnm)) (has raw-m lnm) (not (equal raw lnm)))
+            (error (cat "Alien-S: (link-name \"" (cat lnm (cat "\") on " (cat raw " collides with raw leaf name in module")))))
+            (xa-fs-ec-chk-link-raw (cdr forms) raw-m)))
+        (xa-fs-ec-chk-link-raw (cdr forms) raw-m)))))
+
+;; Collect all static, ptr-table, and extern-object emitted/local symbol names into collision map `m`.
+(def- xa-fs-ec-static-names (urs pts eos m)
+  (cond
+    ((pairp urs)
+     (let ((r (car urs))) (xa-fs-ec-static-names (cdr urs) pts eos (put (put m (at r 1) t) (at r 13) t))))
+    ((pairp pts)
+     (let ((p (car pts))) (xa-fs-ec-static-names nil (cdr pts) eos (put (put m (at p 0) t) (at p 2) t))))
+    ((pairp eos)
+     (let ((e (car eos))) (xa-fs-ec-static-names nil nil (cdr eos) (put (put m (at e 0) t) (at e 1) t))))
+    (t m)))
+
+;; Verify `extern-data` entries against all leaves (raw & emitted), statics/tables/extern-objects, `.rodata` consts, and trap symbol.
+(def- xa-fs-ec-chk-data-cols (eds raw-m emit-m st-m ctbl trap-mode trap-sym)
+  (if (null eds)
+    t
+    (let* ((e (car eds)) (lnm (car e)) (csym (cdr e)))
+      (cond
+        ((or (has raw-m csym) (has emit-m csym))
+         (error (cat "Alien-S: extern-data link symbol collides with module leaf: " csym)))
+        ((has st-m csym)
+         (error (cat "Alien-S: extern-data link symbol collides with static/table/extern-object symbol: " csym)))
+        ((or (equal csym "rt_prim_oob") (and (not (eq trap-mode 'inline)) (equal csym trap-sym)))
+         (error (cat "Alien-S: extern-data link symbol collides with trap symbol: " csym)))
+        ((or (not (null (xa-sb-get lnm ctbl))) (has st-m lnm) (has raw-m lnm))
+         (error (cat "Alien-S: extern-data local name collides with module declaration: " lnm)))
+        (t (xa-fs-ec-chk-data-cols (cdr eds) raw-m emit-m st-m ctbl trap-mode trap-sym))))))
+
+;; Prepare `S3-1c-pre` `extern-data` / `link-name` context `ec = #(allow-ec ed-map ed-list okind)`.
+(def xa-fs-ec-prepare (forms cfg okind leaves urs pts eos ro-res)
+  (let* ((allow-ec (and (fx> (vec-len cfg) 48) (not (null (vec-ref cfg 48)))))
+         (used-p (xa-fs-ec-uses-data-p forms))
+         (_gate (if (and used-p (not allow-ec))
+                  (error "Alien-S: extern-data / extern-addr requires --allow-extern-c") t))
+         (lm (xa-fs-ec-leaf-names leaves (map) (map)))
+         (_lr (xa-fs-ec-chk-link-raw forms (car lm)))
+         (dc (if used-p (xa-fs-ec-collect-data forms (map) (map) nil) (cons (map) nil)))
+         (st-m (if used-p (xa-fs-ec-static-names urs pts eos (map)) (map)))
+         (ctbl (if (and (pairp ro-res) (pairp (cdr ro-res))) (nth 1 ro-res) (map)))
+         (_dc (if used-p (xa-fs-ec-chk-data-cols (cdr dc) (car lm) (cdr lm) st-m ctbl (vec-ref cfg 13) (vec-ref cfg 14)) t)))
+    (vec allow-ec (car dc) (cdr dc) okind)))
+
+;; True when `sctx` declares at least one `extern-data` symbol.
+(def xa-fs-ec-has-data-p (sctx)
+  (and (vecp sctx) (fx> (vec-len sctx) 21) (vecp (vec-ref sctx 21)) (pairp (vec-ref (vec-ref sctx 21) 2))))
+
+;; Merge `extern-data` link symbols into `ext-set` as `'ext-d`, failing closed on any collision with `extern-leaf` or `'sig`.
+(def- xa-fs-ec-merge-loop (eds ext-set)
+  (if (null eds)
+    ext-set
+    (let ((csym (cdr (car eds))))
+      (if (has ext-set csym)
+        (error (cat "Alien-S: extern-data symbol collides with extern-leaf/companion symbol: " csym))
+        (xa-fs-ec-merge-loop (cdr eds) (put ext-set csym 'ext-d))))))
+
+;; Public entry to merge `sctx`'s `extern-data` symbols into `ext-set`.
+(def xa-fs-ec-merge-ext-set (ext-set sctx)
+  (if (not (xa-fs-ec-has-data-p sctx))
+    ext-set
+    (xa-fs-ec-merge-loop (vec-ref (vec-ref sctx 21) 2) (if (mapp ext-set) ext-set (map)))))
+
+;; Insert `"xextd:<local>" -> (list 'got csym okind)` entries into `(cons ro-off-m ro-set)` (`:` cannot occur in any leaf name).
+(def- xa-fs-ec-ro-loop (eds okind om rs)
+  (if (null eds)
+    (cons (put om "__xa_ec_got" t) rs)
+    (let* ((e (car eds)) (lbl (cat "xextd:" (car e))))
+      (xa-fs-ec-ro-loop (cdr eds) okind (put om lbl (list 'got (cdr e) okind)) (put rs lbl t)))))
+
+;; Enrich `ro-pack` (stateless or static-bearing) with `extern-data` GOT/REL32 placeholder labels.
+(def xa-fs-ec-enrich-ro-pack (ro-pack sctx)
+  (if (not (xa-fs-ec-has-data-p sctx))
+    ro-pack
+    (let* ((ec (vec-ref sctx 21))
+           (mp (xa-fs-ec-ro-loop (vec-ref ec 2) (vec-ref ec 3) (nth 2 ro-pack) (nth 3 ro-pack))))
+      (if (fx> (xa-list-len ro-pack) 4)
+        (list (nth 0 ro-pack) (nth 1 ro-pack) (car mp) (cdr mp) (nth 4 ro-pack))
+        (list (nth 0 ro-pack) (nth 1 ro-pack) (car mp) (cdr mp))))))
+
+;; Expand `(extern-addr local-name)` into `(cons 'i64 (list 'sym-addr "xextd_<local>"))`, failing closed in ISR leaves.
+(def xa-fs-ec-expand-addr (x env sctx)
+  (let* ((ec (if (and (vecp sctx) (fx> (vec-len sctx) 21)) (vec-ref sctx 21) nil))
+         (ed-m (if (vecp ec) (vec-ref ec 1) (map))))
+    (cond
+      ((not (and (vecp ec) (vec-ref ec 0)))
+       (error "Alien-S: (extern-addr ...) requires --allow-extern-c"))
+      ((or (xa-sb-get-val "xa-s-isr" env) (eq (xa-sb-get-val "xa-s-fn-kind" env) 'fpu-xfer))
+       (error "Alien-S: (extern-addr ...) is forbidden inside (attrs isr)/fpu-state-transfer leaf"))
+      ((not (fx= (xa-list-len x) 2))
+       (error "Alien-S: expected (extern-addr name)"))
+      (t
+       (let ((nm (xa-air-rt-s-name (nth 1 x))))
+         (if (not (has ed-m nm))
+           (error (cat "Alien-S: unknown extern-data name in extern-addr: " nm))
+           (cons 'i64 (list 'sym-addr (cat "xextd:" nm)))))))))
+
+;; Encode x86-64 `(extern-addr ...)` site: ELF64 `mov r64, [rip+0]` (`R_X86_64_GOTPCREL=9`), Win64 COFF `lea r64, [rip+0]` (`REL32`).
+(def xa-fs-ec-x64-enc (reg ent pos)
+  (let* ((sym (nth 1 ent)) (coff-p (eq (nth 2 ent) 'coff))
+         (r (fxand reg 15)) (rex (if (fx>= r 8) 76 72)) (modrm (fxor 5 (fxshl (fxand r 7) 3)))
+         (off (fx+ pos 3)))
+    (if coff-p
+      (list (bytes-concat (list (bytes-byte rex) (bytes-byte 141) (bytes-byte modrm) (bytes-u32 0)))
+            (xa-obj-mk-treloc off 'x64-pc32 'ext sym 0 (fx+ pos 7)) (list off 2 sym -4))
+      (list (bytes-concat (list (bytes-byte rex) (bytes-byte 139) (bytes-byte modrm) (bytes-u32 0)))
+            (xa-obj-mk-treloc off 'x64-gotpcrel 'ext sym 0 (fx+ pos 7)) (list off 9 sym -4)))))
+
+;; Encode AArch64 `(extern-addr ...)` site (`adrp rd, 0; ldr rd, [rd, #0]`) for ELF64 (`311/312`) and Mach-O64 (`GOT_LOAD_PAGE21/PAGEOFF12`).
+(def xa-fs-ec-a64-enc (rd ent pos)
+  (let* ((sym (nth 1 ent))
+         (w0 (bytes-u32 (fxor 2415919104 rd)))
+         (w1 (bytes-u32 (fxor 4181721088 (fxor (fxshl rd 5) rd)))))
+    (list (cat w0 w1) (list pos 311 sym 0) (list (fx+ pos 4) 312 sym 0)
+          (xa-obj-mk-treloc pos 'a64-adr-got-page 'ext sym 0 (fx+ pos 4))
+          (xa-obj-mk-treloc (fx+ pos 4) 'a64-ld64-got-lo12 'ext sym 0 (fx+ pos 8)))))
+
+;; Verify x86-64 `R_X86_64_GOTPCREL` (`mov r64, [rip+0]`) site bytes at relocation offset `off`.
+(def xa-fs-ec-x64-site-ok-p (code off)
+  (and (fx>= off 3) (fx<= (fx+ off 4) (len code))
+       (let ((rex (char-code-at code (fx- off 3)))) (or (fx= rex 72) (fx= rex 76)))
+       (fx= (char-code-at code (fx- off 2)) 139)
+       (fx= (fxand (char-code-at code (fx- off 1)) 199) 5)
+       (fx= (char-code-at code off) 0) (fx= (char-code-at code (fx+ off 1)) 0)
+       (fx= (char-code-at code (fx+ off 2)) 0) (fx= (char-code-at code (fx+ off 3)) 0)))
+
+;; Verify AArch64 GOT `adrp rd, 0` (`rt=311`) or `ldr rd, [rd, #0]` (`rt=312`) site bytes at `off`.
+(def xa-fs-ec-a64-site-ok-p (code rt off)
+  (and (fx>= off 0) (fx<= (fx+ off 4) (len code))
+       (let ((w (xa-macho-u32-at code off)))
+         (if (fx= rt 311)
+           (fx= (fxand w 4294967264) 2415919104)
+           (and (fx= (fxand w 4294966272) 4181721088)
+                (fx= (fxand w 31) (fxand (fxshr w 5) 31)))))))

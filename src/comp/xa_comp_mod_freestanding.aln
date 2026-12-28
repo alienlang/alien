@@ -168,7 +168,7 @@
          (if (null rest) (error "freestanding: missing value for --allow-extern-object")
            (xa-fs-parse-cli (cdr rest) (put opts "allow-extern-object-rev"
              (cons (car rest) (if (has opts "allow-extern-object-rev") (get opts "allow-extern-object-rev") nil))))))
-        ((or (equal a "--allow-static-mut") (equal a "--allow-tls") (equal a "--allow-wasm-grow") (equal a "--allow-wasm-atomics") (equal a "--tsan-atomics") (equal a "--emit-leaf-sigs"))
+        ((or (equal a "--allow-static-mut") (equal a "--allow-tls") (equal a "--allow-wasm-grow") (equal a "--allow-wasm-atomics") (equal a "--tsan-atomics") (equal a "--emit-leaf-sigs") (equal a "--allow-extern-c"))
          (xa-fs-parse-cli rest (put opts (sub a 2 (len a)) t)))
         ((equal a "--verify-ir") (xa-fs-parse-cli rest (put opts "verify-ir" t)))
         ((equal a "--hidden") (xa-fs-parse-cli rest (put opts "hidden" t)))
@@ -351,7 +351,7 @@
         (xa-fs-extract-qdefs-loop stk (car ix) (cdr ix) nq nil)))))
 
 ;; Scan Typed Alien-S module forms for popcnt policy, struct metadata, and leaf metadata (`(structs . leaves)`).
-(def- xa-fs-scan-src-meta (forms sym-pfx allow-fp-simd is-wasm stbl structs-acc leaves-acc)
+(def- xa-fs-scan-src-meta (forms sym-pfx allow-fp-simd is-wasm allow-ec stbl structs-acc leaves-acc)
   (if (null forms)
     (cons (reverse structs-acc) (reverse leaves-acc))
     (let ((f (car forms)))
@@ -362,22 +362,20 @@
                 (after (if packed-p (cdr rest) rest))
                 (snm (xa-fs-p3-check-struct-name (xa-air-rt-s-name (car after))))
                 (fm (xa-fs-p3-parse-struct-meta (cdr after) packed-p 0 1 stbl (if is-wasm 4 8) nil)))
-           (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm
+           (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm allow-ec
              (xa-sb-put snm (list (nth 0 fm) (nth 1 fm) (map) (nth 3 fm)) stbl)
              (cons (list snm (nth 0 fm) (nth 2 fm) packed-p (nth 1 fm) (nth 3 fm)) structs-acc) leaves-acc)))
         ((and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6))
          (let* ((raw-nm (xa-air-rt-s-name (nth 1 f)))
-                (emit-nm (cat sym-pfx raw-nm))
-                (ret-ty (nth 4 f))
-                (is-priv (eq (car f) 'def-))
+                (ret-ty (nth 4 f)) (is-priv (eq (car f) 'def-))
                 (ap (xa-fs-p3-parse-def-attrs (cdr (cdr (cdr (cdr (cdr f)))))))
-                (isr-p (nth 0 ap))
+                (isr-p (nth 0 ap)) (emit-nm (xa-fs-ec-leaf-emit-nm raw-nm sym-pfx (nth 3 ap) is-priv isr-p allow-ec))
                 (_rp (xa-fs-p3-check-ret-policy raw-nm ret-ty is-priv is-wasm isr-p allow-fp-simd))
                 (_fp (xa-fs-check-leaf-fp raw-nm (nth 2 f) ret-ty (nth 2 ap) isr-p allow-fp-simd))
                 (pm (xa-fs-p3-parse-params-meta-s (nth 2 f) stbl nil 0)))
-           (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm stbl structs-acc
+           (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm allow-ec stbl structs-acc
              (cons (list raw-nm emit-nm (car pm) (cdr pm) isr-p is-priv ret-ty) leaves-acc))))
-        (t (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm stbl structs-acc leaves-acc))))))
+        (t (xa-fs-scan-src-meta (cdr forms) sym-pfx allow-fp-simd is-wasm allow-ec stbl structs-acc leaves-acc))))))
 
 ;; True when `s` is non-empty NUL-free printable ASCII matching `[A-Za-z0-9_.-]+`.
 (def- xa-fs-elf-sym-ok-p (s) (and (stringp s) (fx> (len s) 0) (xa-fs-chars-ok-loop s 0 (len s) 'sym)))
@@ -2095,7 +2093,7 @@
          (get opts "rodata-addr") eb-specs (get opts "rodata-phys-addr") (not (null (get opts "smap")))
          (not (null (get opts "tsan-atomics"))) (not (null (get opts "allow-wasm-atomics")))
          (not (null (get opts "emit-leaf-sigs")))
-         (reverse (if (has opts "allow-extern-object-rev") (get opts "allow-extern-object-rev") nil)) (xa-fs-coff-parse-exports (get opts "export-dll")) (get opts "a64-dotprod"))))
+         (reverse (if (has opts "allow-extern-object-rev") (get opts "allow-extern-object-rev") nil)) (xa-fs-coff-parse-exports (get opts "export-dll")) (get opts "a64-dotprod") (xa-fs-ec-validate-opt opts td is-wasm has-obj has-elf has-bin))))
 
 ;; Compile AArch64 AIR-L functions sequentially without IPRA so every `call-leaf` preserves strict AAPCS64 call-clobbers.
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
@@ -2582,7 +2580,7 @@
          (qdefs (vec-ref cfg 18)) (opt-size (vec-ref cfg 26)) (hw (vec-ref cfg 27))
          (raw-forms (xa-std-parse-lisp (read-file fpath)))
          (forms (if (null qdefs) raw-forms (xa-fs-extract-qdefs raw-forms qdefs)))
-         (meta (xa-fs-scan-src-meta forms sym-pfx allow-fp is-wasm (map) nil nil))
+         (meta (xa-fs-scan-src-meta forms sym-pfx allow-fp is-wasm (vec-ref cfg 48) (map) nil nil))
          (structs (car meta))
          (leaves (cdr meta))
          (ext-leaves (xa-fs-scan-ext-leaves-stbl forms allow-fp (xa-fs-structs-to-stbl structs (map)) (xa-w64-td-p td) nil))
@@ -2600,7 +2598,7 @@
          (sctx (xa-fs-s3-prepare-ex forms cfg leaves structs ro-res))
          (_exst (if (and (xa-w64-td-p td) (pairp ext-leaves) (xa-fs-s3-has-p sctx)) (xa-fs-s3-w64-reject "static storage in a module with extern-leaf") t))
          (ro-pack (xa-fs-s3-ro-pack (xa-fs-pack-rodata ro-raw) sctx))
-         (ext-set (xa-fs-validate-ext-syms ext-leaves leaves (nth 3 ro-pack) trap-mode trap-sym))
+         (ext-set (xa-fs-ec-merge-ext-set (xa-fs-validate-ext-syms ext-leaves leaves (nth 3 ro-pack) trap-mode trap-sym) sctx))
          (allow-br (vec-ref cfg 35)) (max-stk (vec-ref cfg 36)) (check-stk (or allow-br (vec-ref cfg 37)))
          (exp-r (xa-air-rt-s-expand-mod-ro-st-p3 forms
                   (cond (is-wasm (if opt-size 'w32-os 'w32)) (opt-size (if is-x64 'x64-os 'a64-os)) (t nil)) ro-res allow-br (cdr hw) sctx (xa-w64-td-p td)))

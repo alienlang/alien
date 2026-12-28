@@ -302,8 +302,8 @@
        (list 0 (xa-obj-elf-resolve-ext sname ext-idx-m) 0 0))
       ((or (< off 0) (> (+ off 4) text-sz))
        (error (cat "xa-obj-elf-emit: x86-64 text reloc offset out of bounds: " (str off))))
-      ((or (eq kind 'x64-plt32) (equal kind "x64-plt32") (eq kind 'x64-pc32) (equal kind "x64-pc32"))
-       (let ((rt (if (or (eq kind 'x64-plt32) (equal kind "x64-plt32")) 4 2)))
+      ((or (eq kind 'x64-plt32) (equal kind "x64-plt32") (eq kind 'x64-pc32) (equal kind "x64-pc32") (eq kind 'x64-gotpcrel) (equal kind "x64-gotpcrel"))
+       (let ((rt (cond ((or (eq kind 'x64-plt32) (equal kind "x64-plt32")) 4) ((or (eq kind 'x64-gotpcrel) (equal kind "x64-gotpcrel")) 9) (t 2))))
          (if (or (eq skind 'ext) (equal skind "ext"))
            (let ((sidx (xa-obj-elf-resolve-ext sname ext-idx-m)) (ra (fx- addend delta)))
              (xa-obj-elf-chk-pic-addend ra sname) (list off sidx rt ra))
@@ -941,7 +941,7 @@
           ((equal k "a64-jump26") (cons 282 t)) ((equal k "a64-adrp") (cons 275 t))
           ((equal k "a64-add-lo12") (cons 277 t)) ((equal k "a64-ldst64-lo12") (cons 286 t))
           ((equal k "a64-ldst32-lo12") (cons 285 t)) ((equal k "a64-ldst16-lo12") (cons 284 t))
-          ((equal k "a64-ldst8-lo12") (cons 278 t))
+          ((equal k "a64-ldst8-lo12") (cons 278 t)) ((equal k "a64-adr-got-page") (cons 311 t)) ((equal k "a64-ld64-got-lo12") (cons 312 t))
           (t (error (cat "xa-obj-elf-emit: unsupported AArch64 text reloc kind: " k))))))
 
 ;; ============================================================================
@@ -1871,7 +1871,7 @@
            (lo (if (null gc) off (fx- off (i64-vec-ref (at gc 5) k))))
            (ki (if is-x64
                  (cond (none-p (cons 0 t)) ((or (eq kind 'x64-plt32) (equal kind "x64-plt32")) (cons 4 t))
-                       ((or (eq kind 'x64-pc32) (equal kind "x64-pc32")) (cons 2 t))
+                       ((or (eq kind 'x64-pc32) (equal kind "x64-pc32")) (cons 2 t)) ((or (eq kind 'x64-gotpcrel) (equal kind "x64-gotpcrel")) (cons 9 t))
                        (t (error (cat "xa-obj-elf-emit: unsupported x86-64 text reloc kind: " (str kind)))))
                  (xa-obj-elf-a64-kind-info kind)))
            (sname (xa-obj-tr-sname r)) (rt0 (car ki))
