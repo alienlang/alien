@@ -2,6 +2,7 @@
 (module ios_scalar.host_driver
   (import sh :as sh)
   (import str :as s)
+  (import valgrind_support :as vgs)
   (import ios_leaf_s_common)
   (import ios_scalar.receipt_lowering :as receipt)
   (export compile-driver compile-parity host-driver run-oom-check)
@@ -62,7 +63,7 @@
                                san (wraps linux oom) (list drv protocol) sources objects (list "-lpthread" "-lm" "-o" bin)) "")))))
 
   ;; Run the same OOM driver under Memcheck so failed-patch cleanup is observable.
-  (def run-oom-check ((bin str)) -> i64 (!io !exec)
+  (def run-oom-check ((bin str)) -> i64 (!io !exec !fs-ro)
     (if (equal (host-target) "aarch64-apple-darwin")
       (progn (print "[SKIP] test_ios_leaf_s (realloc OOM wrap): -Wl,--wrap requires GNU/ELF linker") 1)
       (let ((want (cat "[OK] test_ios_leaf_s (patch BUSY -> deferred result + failure quarantine, pending=0)\n"
@@ -71,8 +72,9 @@
         (if (not (and (= (at er 0) 0) (equal (at er 1) want)))
           (progn (print-err (cat "[FAIL] OOM wrap run:\n" (at er 1) (at er 2))) -1)
           (progn (print (s/trim (at er 1)))
-                 (if-some (vg (find-tool "valgrind"))
-                   (let ((r (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" bin "oom") "")))
+                 (if-some (vg (sh/which "valgrind"))
+                   (let ((r (sh/exec-cmd (vgs/valgrind-argv vg (sh/dirname bin)
+                                           (list "--error-exitcode=99" "--leak-check=full" "-q" bin "oom")) "")))
                      (if (and (= (at r 0) 0) (equal (at r 1) want))
                        (progn (print "[OK] test_ios_leaf_s (OOM wrap Valgrind Memcheck: 0 errors, 0 leaks)") 0)
                        (progn (print-err (cat "[FAIL] OOM wrap Valgrind:\n" (at r 1) (at r 2))) -1)))

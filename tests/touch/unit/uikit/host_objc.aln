@@ -3,6 +3,7 @@
 (module uikit.host_objc
   (import sh :as sh)
   (import str :as s)
+  (import valgrind_support :as vgs)
   (import uikit.objc_faults :as f)
   (import uikit.objc_sdk :as sdk)
   (import uikit.tally :as tally)
@@ -141,6 +142,14 @@
           ((s/ends-with (car xs) "/am_uikit_leaf_s.o") (cons obj (cdr xs)))
           (t (cons (car xs) (swap-leaf (cdr xs) obj)))))
 
+  ;; Single-quote one literal argument for POSIX /bin/sh.
+  (def- sh-quote ((x str)) -> str
+    (cat "'" (s/replace-all x "'" "'\\''") "'"))
+
+  ;; Single-quote every argument in xs for POSIX /bin/sh.
+  (def- sh-quote-list ((xs (list str))) -> (list str)
+    (if (null xs) nil (cons (sh-quote (car xs)) (sh-quote-list (cdr xs)))))
+
   ;; Build a probe in `dir` from the sources `src` and run it through `runner`. Status 255 means that it did not build. A header in
   ;; `changed` comes before the shipped one, also for the reconciler, which is copied next to it.
   (def- job ((dir str) (id str) (cc (list str)) (inputs (list str)) (src Sources) (changed str) (runner (list str)))
@@ -163,7 +172,7 @@
       (vec id
         (append (if leaf?
                   (list "/bin/sh" "-c" "ALIEN_POOL_MAX_WORKERS=1 build/alien --alien-s --hidden -O2 --allow-fp-simd --file \"$1\" --out-obj \"$2\" || exit 255; shift 2; exec \"$@\"" "sh" path obj) nil)
-          (list "/bin/sh" "-c" (cat "exe=$1; shift; \"$@\" -o \"$exe\" || exit 255; exec " (string-join (append runner (list "\"$exe\"")) " ")) "sh" (cat d "/probe"))
+          (list "/bin/sh" "-c" (cat "exe=$1; shift; \"$@\" -o \"$exe\" || exit 255; exec " (string-join (append (sh-quote-list runner) (list "\"$exe\"")) " ")) "sh" (cat d "/probe"))
           (append cc
             (append (list "-std=gnu11" "-w" "-pthread" "-fobjc-arc" "-fblocks" "-fexceptions" "-fobjc-exceptions" "-fobjc-runtime=gnustep-1.9" "-Xclang" "-fobjc-dispatch-method=legacy"
                           (cat "-I" d) "-Iext/touch/core" "-Iext/touch/ios")
@@ -209,7 +218,10 @@
           (if (and san (not (can-sanitize? cc dir)))
             (progn (print "[SKIP] UIKit host Objective-C ASan+UBSan: this clang cannot link the sanitizers") 0)
             (let* ((rows (if faults (f/objc-faults) nil))
-                   (memcheck (if (null vg) nil (list vg "-q" "--error-exitcode=253" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all")))
+                   (memcheck (if (null vg) nil
+                               (vgs/valgrind-argv vg dir
+                                 (list "-q" "--error-exitcode=253" "--leak-check=full"
+                                       "--show-leak-kinds=all" "--errors-for-leak-kinds=all"))))
                    (jobs (if faults (fault-jobs rows dir cc inputs src 0) (list (job dir "shipped" (append (list cc "-O1" "-g") (if san (san-flags) nil)) inputs src "" memcheck))))
                    (rs (sh/run-parallel 8 jobs))
                    (bad (tally/problems (if faults (wanted rows 0) (list (cons "shipped" 0))) (seen rs))))

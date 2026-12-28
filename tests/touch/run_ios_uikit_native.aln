@@ -2,6 +2,7 @@
 ;;; Run the native UIKit probes or just the iOS smoke tests without starting the other Touch shards.
 (import sh :as sh)
 (import str :as s)
+(import valgrind_support :as vgs)
 (import touch_native_support)
 
 ;; Build one hosted Typed Alien-S object, with options for that leaf's ABI.
@@ -60,7 +61,9 @@
       (+ (run-to-line "UIKit native baseline" (list bin) (last-line))
          (if-some (vg (sh/which "valgrind"))
            (run-to-line "UIKit native Memcheck"
-             (list vg "--error-exitcode=1" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all" "-q" bin) (last-line))
+             (vgs/valgrind-argv vg dir
+               (list "--error-exitcode=1" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all" "-q" bin))
+             (last-line))
            (progn (print "[SKIP] UIKit native Memcheck: valgrind not found") 0))
          (ios-asan-to-line "UIKit native" (cat dir "/asan")
            (append (list wrap obj owner cases leaf) bridge (core-srcs) core-os adapter (list "-lm")) nil (last-line))
