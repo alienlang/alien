@@ -157,7 +157,7 @@
   (def- hex-range-p ((s str) (i i64) (end i64)) -> bool
     (cond
       ((fx>= i end) t)
-      ((not (lower-hex-p (char-code-at s i))) nil)
+      ((not (lower-hex-p (byte s i))) nil)
       (t (hex-range-p s (fx+ i 1) end))))
 
   ;; True iff s is a valid 16-byte lowercase hex edition identifier.
@@ -172,11 +172,11 @@
     (cond
       ((fx> dec-len 120) nil)
       ((fx>= i n) (fx>= dec-len 1))
-      (t (let ((c (char-code-at s i)))
+      (t (let ((c (byte s i)))
            (cond
              ((fx= c 43)
               (if (and (fx< (fx+ i 1) n)
-                       (let ((c2 (char-code-at s (fx+ i 1)))) (and (fx>= c2 97) (fx<= c2 122))))
+                       (let ((c2 (byte s (fx+ i 1)))) (and (fx>= c2 97) (fx<= c2 122))))
                 (enc-name-loop s (fx+ i 2) n (fx+ dec-len 1))
                 nil))
              ((or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 45))
@@ -192,7 +192,7 @@
   (def- boot-id-loop ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
-      (let ((c (char-code-at s i)))
+      (let ((c (byte s i)))
         (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
                 (fx= c 45) (fx= c 46) (fx= c 58) (fx= c 95))
           (boot-id-loop s (fx+ i 1) n)
@@ -217,8 +217,8 @@
   (def- all-digits-p ((s str) (i i64) (end i64)) -> bool
     (cond
       ((fx>= i end) t)
-      ((or (fx< (char-code-at s i) 48) (fx> (char-code-at s i) 57)) nil)
-      (t (all-digits-p s (fx+ i 1) end))))
+      (t (let ((c (byte s i)))
+           (and (fx>= c 48) (fx<= c 57) (all-digits-p s (fx+ i 1) end))))))
 
   ;; True iff s[off..end) is a valid canonical positive decimal u60 (`>= 1`).
   (def- pos-u60-dec-p ((s str) (off i64) (end i64)) -> bool
@@ -241,43 +241,42 @@
     (or (equal fname "manifest.0") (equal fname "manifest.1") (equal fname "genesis.adms")
         (any-log-filename-p fname) (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) fname)))
 
-  ;; True iff fname is an engine file that initial creation NEVER writes (evidence of use).
+  ;; Only logs other than log-1 and row segments are evidence of use.
   (def- post-create-engine-file-p ((fname str)) -> bool
-    (and (engine-file-name-p fname)
-         (not (equal fname "manifest.0"))
-         (not (equal fname "manifest.1"))
-         (not (equal fname "genesis.adms"))
-         (not (equal fname "log-1.adml"))))
+    (let ((n (len fname)))
+      (and (fx>= n 10)
+           (let ((prefix (bytes-u32-at fname 0)))
+             (cond
+               ((fx= prefix (bytes-u32-at "log-" 0))
+                (and (not (and (fx= n 10) (fx= (byte fname 4) 49))) (any-log-filename-p fname)))
+               ((fx= prefix (bytes-u32-at "seg-" 0)) (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) fname))
+               (t nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Adapter Binary Record Codecs (ADMK, ADMT, ADMD, ADMF) & Intent Markers
   ;; ---------------------------------------------------------------------------
-
-  ;; Read u16 little-endian at off.
-  (def- u16-at ((s str) (off i64)) -> i64
-    (fxor (char-code-at s off) (fxshl (char-code-at s (fx+ off 1)) 8)))
-
-  ;; Push u16 little-endian into sb.
-  (def- push-u16! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
 
   ;; Append the CRC32C of the finished record body in sb.
   (def- seal-rec! ((sb !strbuf)) -> str
     (let ((body (strbuf-to-str sb)))
       (strbuf-to-str (strbuf-push-u32! sb (bytes-crc32c body 0 (len body))))))
 
-  ;; Start a record of n bytes with its magic and format version.
-  (def- open-rec! ((magic str) (n i64)) -> !strbuf
-    (strbuf-push-u32! (strbuf-push-str! (strbuf-new n) magic) (STORE-REC-VERSION)))
+  ;; Start a record of n bytes with its little-endian magic and format version.
+  (def- open-rec! ((magic i64) (n i64)) -> !strbuf
+    (strbuf-push-u64! (strbuf-new n) (fxor magic (fxshl (STORE-REC-VERSION) 32))))
 
   ;; True iff record b has exactly n bytes, the expected magic and version, and a matching CRC32C trailer.
-  (def- rec-frame-ok-p ((b str) (n i64) (magic str)) -> bool
-    (and (fx= (len b) n) (string-eq-at b 0 magic) (fx= (bytes-u32-at b 4) (STORE-REC-VERSION))
+  (def- rec-frame-ok-p ((b str) (n i64) (magic i64)) -> bool
+    (and (fx= (len b) n) (fx= (bytes-u32-at b 0) magic) (fx= (bytes-u32-at b 4) (STORE-REC-VERSION))
          (fx= (bytes-u32-at b (fx- n 4)) (bytes-crc32c b 0 (fx- n 4)))))
 
-  ;; True iff ed and nm are valid and equal the expected edition id and encoded name.
-  (def- rec-owner-ok-p ((ed str) (nm str) (exp-ed str) (exp-name str)) -> bool
-    (and (edition-id-valid-p ed) (enc-name-valid-p nm) (equal ed exp-ed) (equal nm exp-name)))
+  ;; After framing bounds both fields and gives nl >= 1, compare owner lengths and bytes before validating
+  ;; the matching caller strings. Decoders can then return those strings without copying out substrings.
+  (def- rec-owner-ok-p ((b str) (off i64) (nl i64) (exp-ed str) (exp-name str)) -> bool
+    (let ((name-off (fx+ off 16)))
+      (and (fx<= nl (STORE-MAX-ENC-NAME-BYTES)) (fx= (len exp-ed) 16) (fx= (len exp-name) nl)
+           (string-eq-at b off exp-ed) (string-eq-at b name-off exp-name)
+           (edition-id-valid-p exp-ed) (enc-name-valid-p exp-name))))
 
   ;; Wrap an encoder result, reporting nil as StoreBadArg.
   (def- (or-bad-arg a) ((v (? a))) -> (res/Result a StoreErr)
@@ -287,8 +286,8 @@
   (def- (or-bad-rec a) ((v (? a))) -> (res/Result a StoreErr)
     (if (null v) (res/Err (StoreBadRecord)) (res/Ok v)))
 
-  ;; Magic of a creation record: ADMT for .stable, ADMK for .created. A bool selector leaves no invalid magic to pass.
-  (def- creation-magic ((stable bool)) -> str (if stable "ADMT" "ADMK"))
+  ;; Little-endian magic: ADMT for .stable, ADMK for .created.
+  (def- creation-magic ((stable bool)) -> i64 (if stable (bytes-u32-at "ADMT" 0) (bytes-u32-at "ADMK" 0)))
 
   ;; Encode a .stable (ADMT) or .created (ADMK) record, or nil when a field is invalid:
   ;; magic(4) ver(4) mode(1) cls(1) pad(2) heap-budget(8) name-len(2) ed-id(16) enc-name(name-len) crc32c(4).
@@ -300,21 +299,20 @@
         nil
         (let* ((nl (len nm))
                ((s0 !strbuf) (open-rec! (creation-magic stable) (fx+ 42 nl)))
-               ((s1 !strbuf) (push-u16! (strbuf-push-byte! (strbuf-push-byte! s0 m) c) 0))
-               ((s2 !strbuf) (push-u16! (strbuf-push-u64! s1 hb) nl)))
+               ((s1 !strbuf) (strbuf-push-u32! s0 (fxor m (fxshl c 8))))
+               ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-u64! s1 hb) nl)))
           (seal-rec! (strbuf-push-str! (strbuf-push-str! s2 ed) nm))))))
 
   ;; Decode and validate a .stable or .created record against expected ed-id and enc-name (nil if invalid).
   (def dec-creation-rec ((stable bool) (b str) (exp-ed str) (exp-name str)) -> (? CreationRec)
-    (let ((nl (if (fx< (len b) 43) 0 (u16-at b 20))))
+    (let ((nl (if (fx< (len b) 43) 0 (bytes-u16-at b 20))))
       (if (or (fx< nl 1) (not (rec-frame-ok-p b (fx+ 42 nl) (creation-magic stable)))
-              (not (fx= (u16-at b 10) 0)))
+              (not (fx= (bytes-u16-at b 10) 0)))
         nil
-        (let ((m (char-code-at b 8)) (c (char-code-at b 9)) (hb (sg/read-u60 b 12))
-              (ed (sub b 22 38)) (nm (sub b 38 (fx+ 38 nl))))
-          (if (or (not (sg/durability-valid-p m c)) (fx< hb 1) (not (rec-owner-ok-p ed nm exp-ed exp-name)))
+        (let ((m (byte b 8)) (c (byte b 9)) (hb (sg/read-u60 b 12)))
+          (if (or (not (sg/durability-valid-p m c)) (fx< hb 1) (not (rec-owner-ok-p b 22 nl exp-ed exp-name)))
             nil
-            (CreationRec m c hb ed nm))))))
+            (CreationRec m c hb exp-ed exp-name))))))
 
   ;; Encode a `.created` record (magic ADMK).
   (def admk-encode ((rec CreationRec)) -> (res/Result str StoreErr) (or-bad-arg (enc-creation-rec nil rec)))
@@ -338,20 +336,19 @@
       (if (or (not (sg/durability-valid-p m c)) (not (edition-id-valid-p ed)) (not (enc-name-valid-p nm)))
         nil
         (let* ((nl (len nm))
-               ((s0 !strbuf) (open-rec! "ADMD" (fx+ 34 nl)))
-               ((s1 !strbuf) (push-u16! (push-u16! (strbuf-push-byte! (strbuf-push-byte! s0 m) c) 0) nl)))
+               ((s0 !strbuf) (open-rec! (bytes-u32-at "ADMD" 0) (fx+ 34 nl)))
+               ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u32! s0 (fxor m (fxshl c 8))) nl)))
           (seal-rec! (strbuf-push-str! (strbuf-push-str! s1 ed) nm))))))
 
   ;; Decode and validate .destroying (ADMD) against expected ed-id and enc-name (nil if invalid).
   (def dec-destroy-rec ((b str) (exp-ed str) (exp-name str)) -> (? DestroyRec)
-    (let ((nl (if (fx< (len b) 35) 0 (u16-at b 12))))
-      (if (or (fx< nl 1) (not (rec-frame-ok-p b (fx+ 34 nl) "ADMD")) (not (fx= (u16-at b 10) 0)))
+    (let ((nl (if (fx< (len b) 35) 0 (bytes-u16-at b 12))))
+      (if (or (fx< nl 1) (not (rec-frame-ok-p b (fx+ 34 nl) (bytes-u32-at "ADMD" 0))) (not (fx= (bytes-u16-at b 10) 0)))
         nil
-        (let ((m (char-code-at b 8)) (c (char-code-at b 9))
-              (ed (sub b 14 30)) (nm (sub b 30 (fx+ 30 nl))))
-          (if (or (not (sg/durability-valid-p m c)) (not (rec-owner-ok-p ed nm exp-ed exp-name)))
+        (let ((m (byte b 8)) (c (byte b 9)))
+          (if (or (not (sg/durability-valid-p m c)) (not (rec-owner-ok-p b 14 nl exp-ed exp-name)))
             nil
-            (DestroyRec m c ed nm))))))
+            (DestroyRec m c exp-ed exp-name))))))
 
   ;; Result form of enc-destroy-rec.
   (def admd-encode ((rec DestroyRec)) -> (res/Result str StoreErr) (or-bad-arg (enc-destroy-rec rec)))
@@ -369,20 +366,20 @@
               (if bk (not (boot-id-valid-p bid)) (not (fx= (len bid) 0))))
         nil
         (let* ((nl (len nm)) (bl (len bid))
-               ((s0 !strbuf) (open-rec! "ADMF" (fx+ 36 (fx+ nl bl))))
-               ((s1 !strbuf) (push-u16! (push-u16! (strbuf-push-u32! s0 (if bk 1 0)) nl) bl)))
+               ((s0 !strbuf) (open-rec! (bytes-u32-at "ADMF" 0) (fx+ 36 (fx+ nl bl))))
+               ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s0 (if bk 1 0)) (fxor nl (fxshl bl 16)))))
           (seal-rec! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 ed) nm) bid))))))
 
   ;; Decode and validate .write-failed (ADMF) against expected ed-id and enc-name (nil if invalid).
   (def dec-failed-rec ((b str) (exp-ed str) (exp-name str)) -> (? WriteFailedRec)
-    (let* ((n (len b)) (nl (if (fx< n 37) 0 (u16-at b 12))) (bl (if (fx< n 37) 0 (u16-at b 14))))
-      (if (or (fx< nl 1) (not (rec-frame-ok-p b (fx+ 36 (fx+ nl bl)) "ADMF")) (not (sg/all-zero-p b 9 12)))
+    (let* ((lens (if (fx< (len b) 37) 0 (bytes-u32-at b 12))) (nl (fxand lens 65535)) (bl (fxshr lens 16)))
+      (if (or (fx< nl 1) (not (rec-frame-ok-p b (fx+ 36 (fx+ nl bl)) (bytes-u32-at "ADMF" 0)))
+              (not (fx= (fxshr (bytes-u32-at b 8) 8) 0))
+              (not (rec-owner-ok-p b 16 nl exp-ed exp-name)))
         nil
-        (let ((bkb (char-code-at b 8)) (ed (sub b 16 32)) (nm (sub b 32 (fx+ 32 nl)))
-              (bid (sub b (fx+ 32 nl) (fx+ 32 (fx+ nl bl)))))
-          (if (and (rec-owner-ok-p ed nm exp-ed exp-name)
-                   (or (and (fx= bkb 0) (fx= bl 0)) (and (fx= bkb 1) (boot-id-valid-p bid))))
-            (WriteFailedRec (fx= bkb 1) bid ed nm)
+        (let* ((bkb (byte b 8)) (off (fx+ 32 nl)) (bid (sub b off (fx+ off bl))))
+          (if (or (and (fx= bkb 0) (fx= bl 0)) (and (fx= bkb 1) (boot-id-valid-p bid)))
+            (WriteFailedRec (fx= bkb 1) bid exp-ed exp-name)
             nil)))))
 
   ;; Result form of enc-failed-rec.
@@ -455,12 +452,25 @@
   ;; True iff a ReadVal is ReadUnreadable.
   (def- read-unreadable-p ((rv ReadVal)) -> bool (match rv ((ReadUnreadable) t) (_ nil)))
 
+  ;; Only a structurally valid slot is evidence: any generation in slot 1, at least 2 in slot 0.
+  (def- slot-used-p ((rv ReadVal) (min-gen i64)) -> bool
+    (match rv
+      ((ReadOk b)
+       (match (sg/admn-slot-header b) ((res/Ok h) (fx>= (sg/slotheader-generation h) min-gen)) ((res/Err _) nil)))
+      (_ nil)))
+
+  ;; Check evidence of use after the record pair, stopping once one source proves it.
+  (def- edition-used-p ((slot0-rv ReadVal) (slot1-rv ReadVal) (log1-st StatVal) (files-lv ListVal)) -> bool
+    (or (slot-used-p slot0-rv 2) (slot-used-p slot1-rv 1)
+        (match log1-st ((StatSize sz) (fx> sz (lg/ADML-HEADER-BYTES))) (_ nil))
+        (match files-lv ((ListOk fs) (any-post-create-file-p fs)) ((ListUnreadable) nil))))
+
   ;; Classify one edition in exact storage design section 3.2 priority order:
   ;; destroying > unreadable-metadata > stable > unstable > corrupt > garbage.
   (def classify-edition ((exp-ed str) (exp-name str) (dest-rv ReadVal) (cre-rv ReadVal) (stb-rv ReadVal)
                          (slot0-rv ReadVal) (slot1-rv ReadVal) (log1-st StatVal) (files-lv ListVal)) -> EdState
     (let ((dest-ok (match dest-rv
-                     ((ReadOk b) (match (admd-decode b exp-ed exp-name) ((res/Ok r) r) ((res/Err _) nil)))
+                     ((ReadOk b) (dec-destroy-rec b exp-ed exp-name))
                      (_ nil))))
       (if (not (null dest-ok))
         (EdDestroying dest-ok)
@@ -471,28 +481,17 @@
           (if unr
             (EdUnreadableMeta)
             (let* ((cre-ok (match cre-rv
-                             ((ReadOk b) (match (admk-decode b exp-ed exp-name) ((res/Ok r) r) ((res/Err _) nil)))
+                             ((ReadOk b) (dec-creation-rec nil b exp-ed exp-name))
                              (_ nil)))
                    (stb-ok (match stb-rv
-                             ((ReadOk b) (match (admt-decode b exp-ed exp-name) ((res/Ok r) r) ((res/Err _) nil)))
-                             (_ nil)))
-                   (s0-hdr (match slot0-rv
-                             ((ReadOk b) (match (sg/admn-slot-header b) ((res/Ok h) h) ((res/Err _) nil)))
-                             (_ nil)))
-                   (s1-hdr (match slot1-rv
-                             ((ReadOk b) (match (sg/admn-slot-header b) ((res/Ok h) h) ((res/Err _) nil)))
-                             (_ nil)))
-                   (log1-used (match log1-st ((StatSize sz) (fx> sz (lg/ADML-HEADER-BYTES))) (_ nil)))
-                   (extra-files (match files-lv ((ListOk fs) (any-post-create-file-p fs)) ((ListUnreadable) nil)))
-                   (ev-use (or (not (null s1-hdr))
-                               (and (not (null s0-hdr)) (fx>= (sg/slotheader-generation s0-hdr) 2))
-                               log1-used
-                               extra-files)))
+                             ((ReadOk b) (dec-creation-rec t b exp-ed exp-name))
+                             (_ nil))))
               (cond
                 ((and (not (null cre-ok)) (not (null stb-ok)))
                  (if (creation-rec-eq-p cre-ok stb-ok) (EdStable cre-ok) (EdCorrupt)))
-                ((and (not (null cre-ok)) (not ev-use)) (EdUnstable cre-ok))
-                ((or (not (null cre-ok)) (not (null stb-ok)) ev-use) (EdCorrupt))
+                ((edition-used-p slot0-rv slot1-rv log1-st files-lv) (EdCorrupt))
+                ((not (null cre-ok)) (EdUnstable cre-ok))
+                ((not (null stb-ok)) (EdCorrupt))
                 (t (EdGarbage)))))))))
 
   ;; Strengthen two (mode, cls) pairs under `none (0) < term-safe (1) < power-safe (2)` (taking max class and,
