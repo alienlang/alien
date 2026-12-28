@@ -152,30 +152,6 @@
         "ext/touch/core/am_vm.c"
         "ext/touch/ios/am_ios_reconciler.c"))
 
-;; Minimal standalone iOS UIKit AOT app entry point linking app_vtable.
-(def- ios-uikit-main-m () -> str
-  (cat "#import <UIKit/UIKit.h>\n"
-       "#import \"AMUIKitHost.h\"\n"
-       "extern const AmAotVTable app_vtable;\n"
-       "@interface CleanAotAppDelegate : UIResponder <UIApplicationDelegate>\n"
-       "@property(nonatomic, strong) UIWindow *window;\n"
-       "@property(nonatomic, strong) AMUIKitViewController *hostVC;\n"
-       "@end\n"
-       "@implementation CleanAotAppDelegate\n"
-       "- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)opts {\n"
-       "  (void)application; (void)opts;\n"
-       "  self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];\n"
-       "  self.hostVC = [[AMUIKitViewController alloc] initWithProfile:AM_PROFILE_UI_V1 policyMask:(AM_CAP_TIMER | AM_CAP_HAPTIC) slabConfig:&AM_SLAB_FEED];\n"
-       "  [self.hostVC registerAotModule:&app_vtable];\n"
-       "  self.window.rootViewController = self.hostVC;\n"
-       "  [self.window makeKeyAndVisible];\n"
-       "  return YES;\n"
-       "}\n"
-       "@end\n"
-       "int main(int argc, char *argv[]) {\n"
-       "  @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass([CleanAotAppDelegate class])); }\n"
-       "}\n"))
-
 ;; Handwritten Jetpack Compose build.gradle.kts (matched BOM/minSdk/AGP/Kotlin/deps).
 (def- hw-compose-build-gradle ((pkg str)) -> str
   (cat "plugins {\n"
@@ -284,13 +260,15 @@
 (def- must-exec ((argv (list str)) (label str)) -> str (!exec !io)
   (must-exec-input argv "" label))
 
-;; Run app-only programs once, outside every timer. A size or link-time
-;; row for a program that can't commit its first frame would measure nothing.
-(def- run-measured-apps ((id str) (bins (list str))) -> i64 (!exec !io)
+;; Run app-only programs once, outside every timer, to require a committed first frame.
+(def- run-apps ((id str) (bins (list str)) (args (list str))) -> i64 (!exec !io)
   (if (null bins)
     0
-    (progn (must-exec (list (car bins)) (cat id " measured app runs " (car bins)))
-           (run-measured-apps id (cdr bins)))))
+    (progn (must-exec (cons (car bins) args) (cat id " measured app runs " (car bins)))
+           (run-apps id (cdr bins) args))))
+
+;; Run the same entry path a user runs, without extra checks or flags.
+(def- run-measured-apps ((id str) (bins (list str))) -> i64 (!exec !io) (run-apps id bins nil))
 
 ;; Resolve optional host tools before starting trials, and never publish a partial row.
 (def- require-tool ((name str)) -> str (!fs-ro !exec !io)
@@ -905,15 +883,18 @@
              "alien app_first_frame")
   0)
 
-;; Link the inputs of all four measured C11 programs again with the Alien host and commit a first frame in each, outside
-;; every timer. A size or link-time row for inputs that can't commit their first frame would measure nothing.
-(def- run-c11-hosts ((id str) (clang str) (work-dir str) (d str) (c-file str)) -> i64 (!exec !io)
+;; Link the inputs of all four measured C11 programs again, with the untimed Alien first-frame host.
+(def- link-c11-hosts ((id str) (clang str) (work-dir str) (d str) (c-file str)) -> (list str) (!exec !io)
   (let ((app-o0 (cat d "/host_o0")) (app-o2 (cat d "/host_o2")) (full-o0 (cat d "/host_full_o0")) (full-o2 (cat d "/host_full_o2")))
     (must-exec (linux-app-link clang work-dir c-file app-o0 nil t) (cat id " c11 -O0 host link"))
     (must-exec (linux-app-link clang work-dir c-file app-o2 t t) (cat id " c11 -O2 host link"))
     (must-exec (linux-full-link clang work-dir d c-file full-o0 nil t) (cat id " c11 -O0 full host link"))
     (must-exec (linux-full-link clang work-dir d c-file full-o2 t t) (cat id " c11 -O2 full host link"))
-    (run-measured-apps id (list app-o0 app-o2 full-o0 full-o2))))
+    (list app-o0 app-o2 full-o0 full-o2)))
+
+;; Reject a benchmark row if any companion executable cannot commit its first frame.
+(def- run-c11-hosts ((id str) (clang str) (work-dir str) (d str) (c-file str)) -> i64 (!exec !io)
+  (run-measured-apps id (link-c11-hosts id clang work-dir d c-file)))
 
 ;; Assemble each configuration from the same sources as the full link trials.
 (def- build-linux-c11-libs ((work-dir str) (clang str)) -> i64 (!exec !fs !io)
@@ -1632,30 +1613,38 @@
                  (cat "ios clang -Oz AOT-only " s))
       (build-macos-ios-rel-c-objs (cdr srcs) d-rel (+ idx 1)))))
 
+;; Files produced by the two Alien entry-point compiles, for clean trials and archives alike.
+(def- ios-entry-objs ((dir str)) -> (list str)
+  (list (cat dir "/clean_aot_uikit_main.o") (cat dir "/sdk_symbols.o")))
+
+;; Use the same entry source in every iOS row. The freestanding address leaf has no -O0 mode.
+(def- ios-entry-cmds ((dir str) (opt str)) -> (list (list str))
+  (let* ((common (list "build/alien" "--target" "aarch64-apple-ios" "--minos" "17.0"))
+         (objs (ios-entry-objs dir)))
+    (list (append common (list opt "--lib" "--function-sections" "--strict-types" "--strict-c-abi" "--no-macro-cache")
+                  (if (equal opt "-O0") nil (list "--caps" "ffi,try"))
+                  (list "--lib-dir" "lib" "--lib-dir" "ext/touch/ios/sdk"
+                        "--file" "bench/touch/clean_aot_uikit_main.aln" "--out-obj" (car objs)))
+          (append common (list (if (equal opt "-Os") "-Os" "-O2") "--hidden" "--allow-extern-c"
+                               "--file" "ext/touch/ios/sdk/sdk_symbols.als" "--out-obj" (cadr objs))))))
+
 ;; Build both UIKit archives before timing the per-app links.
-(def- build-macos-ios-libs ((work-dir str) (main-m str)) -> i64 (!exec !io)
+(def- build-macos-ios-libs ((work-dir str)) -> i64 (!exec !io)
   (let* ((d-dbg (cat work-dir "/ios_rt_dbg"))
          (d-rel (cat work-dir "/ios_rt_rel"))
          (_ (must-exec (list "mkdir" "-p" d-dbg d-rel) "mkdir ios rt libs")))
     (build-macos-ios-dbg-c-objs (core-ios-uikit-dbg-srcs) d-dbg 0)
     (build-macos-ios-rel-c-objs (core-ios-uikit-aot-srcs) d-rel 0)
-    ;; Compile AMUIKitHost.m and minimal UIKit AOT main.m for debug (-O1) and AOT-only size release.
+    (run-steps (ios-entry-cmds d-dbg "-O1") "ios Alien debug entry")
+    (run-steps (ios-entry-cmds d-rel "-Os") "ios Alien release entry")
     (must-exec (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
                      "-fobjc-arc" "-O1" "-Iext/touch/core" "-Iext/touch/ios"
                      "-c" "ext/touch/ios/AMUIKitHost.m" "-o" (cat d-dbg "/AMUIKitHost.o"))
                "ios clang -O1 AMUIKitHost.m")
-    (must-exec (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
-                     "-fobjc-arc" "-O1" "-Iext/touch/core" "-Iext/touch/ios"
-                     "-c" main-m "-o" (cat d-dbg "/main.o"))
-               "ios clang -O1 main.m")
-    (let ((cmd (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
-                             "-fobjc-arc" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
-                             "-Iext/touch/core" "-Iext/touch/ios")
-                       (ios-size-flags))))
-      (must-exec (append cmd (list "-c" "ext/touch/ios/AMUIKitHost.m" "-o" (cat d-rel "/AMUIKitHost.o")))
-                 "ios clang -Oz AOT-only AMUIKitHost.m")
-      (must-exec (append cmd (list "-c" main-m "-o" (cat d-rel "/main.o")))
-                 "ios clang -Oz AOT-only main.m"))
+    (must-exec (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0"
+                             "-fobjc-arc" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "-Iext/touch/core" "-Iext/touch/ios")
+                 (ios-size-flags) (list "-c" "ext/touch/ios/AMUIKitHost.m" "-o" (cat d-rel "/AMUIKitHost.o")))
+               "ios clang -Oz AOT-only AMUIKitHost.m")
     (let ((leaf-o (cat work-dir "/am_ios_leaf_s_ios_arm64.o"))
           (core-o (cat work-dir "/am_core_leaf_s_ios_arm64.o"))
           (aot-o (cat work-dir "/am_core_aot_leaf_s_ios_arm64.o"))
@@ -1700,12 +1689,12 @@
                  "alien-s am_codec_leaf_s ios arm64")
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_dbg.a")
         d-dbg "c_" (len (core-ios-uikit-dbg-srcs))
-        (list (cat d-dbg "/AMUIKitHost.o") (cat d-dbg "/main.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
-          rl-o delta-o codec-o vm-o))
+        (append (ios-entry-objs d-dbg) (list (cat d-dbg "/AMUIKitHost.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
+                                         rl-o delta-o codec-o vm-o)))
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_rel.a")
         d-rel "c_" (len (core-ios-uikit-aot-srcs))
-        (list (cat d-rel "/AMUIKitHost.o") (cat d-rel "/main.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
-          codec-o)))
+        (append (ios-entry-objs d-rel) (list (cat d-rel "/AMUIKitHost.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
+                                         codec-o))))
     0))
 
 ;; Compile an integer-only leaf for a device link.
@@ -1713,25 +1702,24 @@
   (list "build/alien" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0" "-O2" "--verify-ir"
         "--file" src "--out-obj" obj))
 
-;; Common iOS UIKit link frameworks.
-(def- ios-frameworks () -> (list str)
-  (list "-framework" "UIKit" "-framework" "Foundation"
+;; Keep the UIKit class that the Alien entry finds by name, including when it is an archive member.
+(def- ios-uikit-link-flags () -> (list str)
+  (list "-Wl,-e,_am_clean_aot_uikit_main" "-Wl,-u,_am_uikit_host_ops"
+        "-framework" "UIKit" "-framework" "Foundation"
         "-framework" "CoreGraphics" "-framework" "QuartzCore" "-framework" "ImageIO"))
 
-;; Build the full UIKit engine and app in one Clang invocation without shell parsing.
-(def- ios-full-link ((opt str) (input str) (main-m str) (out str) (release bool)
-                     (leaf-objs (list str))) -> (list str)
+;; Compile the C/Objective-C engine and link it with the Alien entry and app in one Clang invocation.
+(def- ios-full-link ((opt str) (input str) (out str) (release bool) (objs (list str))) -> (list str)
   (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64" "-miphoneos-version-min=17.0" "-fobjc-arc")
     (if (equal opt "-Os") (ios-size-flags) (list opt))
     (list "-Iext/touch/core" "-Iext/touch/ios" input)
     (if release
       (append (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "-Wl,-dead_strip") (core-ios-uikit-aot-srcs))
       (core-ios-uikit-dbg-srcs))
-    leaf-objs (list "ext/touch/ios/AMUIKitHost.m" main-m) (ios-frameworks) (list "-o" out)))
+    objs (list "ext/touch/ios/AMUIKitHost.m") (ios-uikit-link-flags) (list "-o" out)))
 
 ;; Benchmark full from-scratch engine + app build on Apple Silicon macOS (AlienPic & PulseFeed).
-(def- bench-macos-from-scratch ((id str) (src str) (d str) (bdir str) (main-m str)
-                                (quick bool)) -> str (!exec !fs-ro !io)
+(def- bench-macos-from-scratch ((id str) (src str) (d str) (bdir str) (quick bool)) -> str (!exec !fs-ro !io)
   (let* ((warm 1)
          (reps (if quick 2 5))
          (emit-arm64 (cat bdir "/emit_arm64"))
@@ -1750,8 +1738,8 @@
          (layout-o (cat d "/am_layout_leaf_s.o"))
          (rec-o (cat d "/am_reconcile_leaf_s.o"))
          (codec-o (cat d "/am_codec_leaf_s.o"))
-         (rel-leaf-objs (list leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o codec-o))
-         (dbg-leaf-objs (append rel-leaf-objs (list rl-o delta-o vm-o)))
+         (rel-objs (append (ios-entry-objs d) (list leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o codec-o)))
+         (dbg-objs (append rel-objs (list rl-o delta-o vm-o)))
          (leaf-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                          "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o))
          (uk-cmd (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" "aarch64-apple-ios" "--minos"
@@ -1782,18 +1770,18 @@
          (b-c-o2 (cat d "/fs_c_o2"))
          (arm (list emit-arm64 src ios-o "app" "ios" "wave3"))
          (c11 (list emit-aot src c-file "app"))
-         (st-arm-o1 (measure-steps (cons ios-o (cons b-arm-o1 dbg-leaf-objs))
-                      (append (list arm) dbg-cmds (list (ios-full-link "-O1" ios-o main-m b-arm-o1 nil dbg-leaf-objs)))
+         (st-arm-o1 (measure-steps (cons ios-o (cons b-arm-o1 dbg-objs))
+                      (append (list arm) dbg-cmds (ios-entry-cmds d "-O1") (list (ios-full-link "-O1" ios-o b-arm-o1 nil dbg-objs)))
                       b-arm-o1 warm reps (cat id " full arm64 -O1")))
-         (st-arm-os (measure-macho-release (cons ios-o (cons b-arm-os rel-leaf-objs))
-                      (append (list arm) rel-cmds (list (ios-full-link "-Os" ios-o main-m b-arm-os t rel-leaf-objs)))
+         (st-arm-os (measure-macho-release (cons ios-o (cons b-arm-os rel-objs))
+                      (append (list arm) rel-cmds (ios-entry-cmds d "-Os") (list (ios-full-link "-Os" ios-o b-arm-os t rel-objs)))
                       b-arm-os warm reps (cat id " full arm64 -Os")))
          (tx-arm-os (macho-text-bytes b-arm-os (cat id " full arm64 -Os")))
-         (st-c-o0 (measure-steps (cons c-file (cons b-c-o0 dbg-leaf-objs))
-                    (append (list c11) dbg-cmds (list (ios-full-link "-O0" c-file main-m b-c-o0 nil dbg-leaf-objs)))
+         (st-c-o0 (measure-steps (cons c-file (cons b-c-o0 dbg-objs))
+                    (append (list c11) dbg-cmds (ios-entry-cmds d "-O0") (list (ios-full-link "-O0" c-file b-c-o0 nil dbg-objs)))
                     b-c-o0 warm reps (cat id " full C11 -O0")))
-         (st-c-o2 (measure-macho-release (cons c-file (cons b-c-o2 rel-leaf-objs))
-                    (append (list c11) rel-cmds (list (ios-full-link "-O2" c-file main-m b-c-o2 t rel-leaf-objs)))
+         (st-c-o2 (measure-macho-release (cons c-file (cons b-c-o2 rel-objs))
+                    (append (list c11) rel-cmds (ios-entry-cmds d "-O2") (list (ios-full-link "-O2" c-file b-c-o2 t rel-objs)))
                     b-c-o2 warm reps (cat id " full C11 -O2")))
          (tx-c-o2 (macho-text-bytes b-c-o2 (cat id " full c11 -O2"))))
     (print (cat "  [macos-ios from-scratch " id "] arm64(-O1/-Os)="
@@ -1807,8 +1795,7 @@
          "      \"c11_clang_full_from_scratch_o2\": " (stat-with-text-json st-c-o2 tx-c-o2))))
 
 ;; Benchmark one AlienTouch workload on Apple Silicon macOS (Xcode iphoneos ARM64 SDK).
-(def- bench-macos-one ((w Workload) (work-dir str) (bdir str) (main-m str)
-                       (quick bool)) -> str (!exec !fs-ro !io)
+(def- bench-macos-one ((w Workload) (work-dir str) (bdir str) (quick bool)) -> str (!exec !fs-ro !io)
   (let* ((id (workload-id w))
          (app (workload-app-name w))
          (src (workload-src-path w))
@@ -1825,6 +1812,7 @@
          (emit-sw (cat bdir "/emit_swift"))
          (lib-dbg (cat work-dir "/libalien_uikit_dbg.a"))
          (lib-rel (cat work-dir "/libalien_uikit_rel.a"))
+         (uikit-flags (ios-uikit-link-flags))
          ;; 1. Alien Direct ARM64 AOT (.o + linked AOT-only iphoneos ARM64 UIKit Mach-O)
          (ios-o (cat d "/app_ios.o"))
          (bin-o1 (cat d "/app_arm64_o1"))
@@ -1838,7 +1826,7 @@
                       (list (list emit-arm64 src ios-o "app" "ios" "wave3")
                             (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64"
                                           "-miphoneos-version-min=17.0" "-O1" ios-o lib-dbg)
-                                    (append (ios-frameworks) (list "-o" bin-o1))))
+                                    uikit-flags (list "-o" bin-o1)))
                       bin-o1 fast-w fast-n (cat id " arm64 link -O1")))
          ;; Note: _linked_release_o2 and _linked_release_os link the same Direct ARM64 .o against
          ;; the same size-optimized UIKit archive (separate v1 schema keys; link-time -O2/-Os is equivalent).
@@ -1846,14 +1834,14 @@
                       (list (list emit-arm64 src ios-o "app" "ios" "wave3")
                             (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64"
                                           "-miphoneos-version-min=17.0" "-O2" "-Wl,-dead_strip" ios-o lib-rel)
-                                    (append (ios-frameworks) (list "-o" bin-o2))))
+                                    uikit-flags (list "-o" bin-o2)))
                       bin-o2 fast-w fast-n (cat id " arm64 link -O2")))
          (sz-arm-o2 (macho-size bin-o2 (cat id " arm64 link -O2")))
          (st-arm-os (measure-macho-release (list ios-o bin-os)
                       (list (list emit-arm64 src ios-o "app" "ios" "wave3")
                             (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64"
                                           "-miphoneos-version-min=17.0" "-Os" "-Wl,-dead_strip" ios-o lib-rel)
-                                    (append (ios-frameworks) (list "-o" bin-os))))
+                                    uikit-flags (list "-o" bin-os)))
                       bin-os fast-w fast-n (cat id " arm64 link -Os")))
          (sz-arm-os (macho-size bin-os (cat id " arm64 link -Os")))
          ;; 2. C11 lowered (emit_aot + iphoneos clang -O0 debug and -O2 AOT-only release)
@@ -1868,7 +1856,7 @@
                           (append (list "xcrun" "--sdk" "iphoneos" "clang" "-arch" "arm64"
                                         "-miphoneos-version-min=17.0" "-std=c11" "-O0" "-Iext/touch/core"
                                         c-file lib-dbg)
-                                  (append (ios-frameworks) (list "-o" c-bin-o0))))
+                                  uikit-flags (list "-o" c-bin-o0)))
                     c-bin-o0 c-w c-n (cat id " c11 -O0 link")))
          (st-c-o2 (measure-macho-release (list c-file c-bin-o2)
                     (list (list emit-aot src c-file "app")
@@ -1876,7 +1864,7 @@
                                         "-miphoneos-version-min=17.0" "-std=c11" "-O2"
                                         "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
                                         "-Wl,-dead_strip" "-Iext/touch/core" c-file lib-rel)
-                                  (append (ios-frameworks) (list "-o" c-bin-o2))))
+                                  uikit-flags (list "-o" c-bin-o2)))
                     c-bin-o2 c-w c-n (cat id " c11 -O2 link")))
          (sz-c-o2 (macho-size c-bin-o2 (cat id " c11 -O2 link")))
          ;; 3. Swift 6 + SwiftUI (eject + iphoneos swiftc -Onone, -O, -Osize + strip -x)
@@ -1910,7 +1898,7 @@
                       sw-b-osz sw-w sw-n (cat id " swiftc -Osize")))
          (sz-sw-osz (macho-size sw-b-osz (cat id " swiftc -Osize stripped")))
          (fs-extra (if (or (equal id "alienpic") (equal id "pulse_feed"))
-                     (bench-macos-from-scratch id src d bdir main-m quick)
+                     (bench-macos-from-scratch id src d bdir quick)
                      "")))
     (print (cat "  [macos-ios " id "] arm64(.o/link-O1/link-Os)="
                 (fmt-ms (benchstat-median-us st-arm-o)) "/"
@@ -1943,12 +1931,11 @@
          "    }")))
 
 ;; Run the iOS build and size benchmark for each selected workload.
-(def- bench-macos-list ((ws (list Workload)) (work-dir str) (bdir str) (main-m str)
-                        (quick bool) (acc (list str))) -> (list str) (!exec !fs-ro !io)
+(def- bench-macos-list ((ws (list Workload)) (work-dir str) (bdir str) (quick bool) (acc (list str))) -> (list str) (!exec !fs-ro !io)
   (if (null ws)
     (reverse acc)
-    (bench-macos-list (cdr ws) work-dir bdir main-m quick
-                      (cons (bench-macos-one (car ws) work-dir bdir main-m quick) acc))))
+    (bench-macos-list (cdr ws) work-dir bdir quick
+      (cons (bench-macos-one (car ws) work-dir bdir quick) acc))))
 
 ;; Execute full Apple Silicon macOS (Xcode iphoneos ARM64 SDK) clean AOT compile-time + size suite.
 (def- run-macos-ios ((opts CliOpts)) -> i64 (!exec !fs !fs-ro !io)
@@ -1956,9 +1943,7 @@
          (bdir (cliopts-bin-dir opts))
          (_ (if (equal bdir "") (error "macos-ios mode requires --bin-dir <dir with native arm64 emit_arm64/emit_aot/emit_swift>") 0))
          (_ (must-exec (list "mkdir" "-p" work-dir) "mkdir work-dir"))
-         (main-m (cat work-dir "/clean_aot_uikit_main.m"))
-         (_ (write-file main-m (ios-uikit-main-m)))
-         (_ (require-tools (list "xcrun" "xcodebuild" "awk" "strip" "gzip" "sysctl" "rm" "mkdir"
+         (_ (require-tools (list (sh/abs-path "./build/alien") "xcrun" "xcodebuild" "awk" "strip" "gzip" "sysctl" "rm" "mkdir"
                                 (cat bdir "/emit_arm64") (cat bdir "/emit_aot") (cat bdir "/emit_swift"))))
          (xcode-ver (chomp (must-exec (list "xcodebuild" "-version") "Xcode version")))
          (swift-ver (version-line (list "xcrun" "--sdk" "iphoneos" "swiftc" "--version") "/Swift version /" "iOS Swift version"))
@@ -1966,8 +1951,8 @@
          (cpu-brand (chomp (must-exec (list "sysctl" "-n" "machdep.cpu.brand_string") "Mac CPU")))
          (ws (selected-workloads (cliopts-workload-filter opts)))
          (_ (print "=== Clean AOT Compile-Time + Stripped Size Benchmark (Apple Silicon macOS / Xcode iphoneos ARM64) ==="))
-         (_ (build-macos-ios-libs work-dir main-m))
-         (w-rows (bench-macos-list ws work-dir bdir main-m (cliopts-quick opts) nil))
+         (_ (build-macos-ios-libs work-dir))
+         (w-rows (bench-macos-list ws work-dir bdir (cliopts-quick opts) nil))
          ;; Handwritten SwiftUI PulseFeedApp.swift comparator
          (hw-src "bench/touch/comparators/ios-swiftui/PulseFeedApp.swift")
          (hw-w (if (cliopts-quick opts) 1 2))
@@ -2126,6 +2111,31 @@
       (progn (print "[PASS] clean AOT parser fixtures") 0)
       (error "clean AOT parser fixture accepted invalid measurement output"))))
 
+;; Check the Linux C11 compile/link plans and untimed frame parity without Swift, Kotlin or perf.
+(def- self-check-linux-hosts () -> i64 (!fs !fs-ro !exec !io !try)
+  (let ((clang (require-tool (sh/getenv-or "CLANG" "clang"))))
+    (require-tools (list "ar" "uname" "rm" "mkdir" (sh/abs-path "./build/alien")))
+    (sh/with-temp-dir "clean-aot-hosts"
+      (lambda ((dir str)) -> i64
+        (let* ((emit (cat dir "/emit_aot"))
+               (src "bench/touch/workloads/w5_chat60.aln")
+               (c-file (cat dir "/app.c"))
+               (target (linux-host-target))
+               (dbg (linux-full-plan target dir dir emit src c-file clang (cat dir "/full_o0") nil))
+               (rel (linux-full-plan target dir dir emit src c-file clang (cat dir "/full_o2") t)))
+          (must-exec (list "build/alien" "--lib-dir" "lib" "--strict-types" "-O2" "--no-macro-cache"
+                           "--file" "examples/touch/emit_aot.aln" "--bin" emit) "compile emit_aot")
+          (build-linux-c11-libs dir clang)
+          (one-trial-us (at dbg 0) (at dbg 1) "C11 full -O0 check")
+          (one-trial-us (at rel 0) (at rel 1) "C11 full -O2 check")
+          (must-exec (linux-app-link clang dir c-file (cat dir "/app_o0") nil nil) "C11 prebuilt -O0 check")
+          (must-exec (linux-app-link clang dir c-file (cat dir "/app_o2") t nil) "C11 prebuilt -O2 check")
+          (let ((hosts (link-c11-hosts "w5_chat60" clang dir dir c-file)))
+            (run-measured-apps "w5_chat60" hosts)
+            (run-apps "first-frame packet and patch parity" hosts (list "--check")))
+          (print "[PASS] clean AOT Linux C11 hosts: 4 links, first-frame packet and patch parity")
+          0)))))
+
 ;; Check whether a CLI --mode value names a supported benchmark mode.
 (def- valid-mode? ((m str)) -> bool
   (or (equal m "linux") (equal m "linux-perf") (equal m "linux-gradle") (equal m "macos-ios")))
@@ -2158,5 +2168,6 @@
   (let ((args (cdr (sys-argv))))
     (cond
       ((equal args (list "--self-check")) (self-check))
+      ((equal args (list "--self-check-linux-hosts")) (self-check-linux-hosts))
       ((equal args (list "--emit-sample-json")) (emit-sample-json))
       (t (cli-run args)))))

@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The Touch clean AOT benchmark uses a shared Pure Alien UIKit entry point for both iOS backends and adds a host-only
+  Linux C11 link and first-frame parity self-check. The Swift and Kotlin compiler comparators remain unchanged.
 - **Open-FD permissions (`fd-fchmod`) and opt-in process-group subprocess lifecycle (`proc-spawn-pgrp`, `proc-kill-pgrp`):**
   Added `(fd-fchmod fd mode) -> i64 !fs` for TOCTOU-free permission updates on already-open descriptors (`-EBADF`/`-EINVAL`
   range validation, `EINTR` retry, `-ENOSYS` on Win64, compile-time rejection on Wasm), plus POSIX opt-in process-group spawning `(proc-spawn-pgrp argv)`

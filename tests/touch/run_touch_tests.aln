@@ -1019,6 +1019,8 @@
       "bench/touch/app_host.aln"
       "bench/touch/app_first_frame.aln"
       "bench/touch/app_turns.aln"
+      "bench/touch/bench_clean_aot_compile.aln"
+      "bench/touch/clean_aot_uikit_main.aln"
       "bench/touch/compile/pulse_feed_main.aln"
       "bench/touch/compile/pulse_feed_jni_s.als"
       "bench/touch/workloads/w1_flex500.aln"
@@ -1530,8 +1532,14 @@
          (c (alien-regress-checked r48 "AlienTouch benchmark chart renderer" "tooling/test_touch_bench_charts" "fs,fs-ro,io,exec,actors,try" "0"))
          (d (alien-regress-checked r48 "AlienTouch Direct Wasm32 AOT emitter/stubs" "aot/test_aot_wasm32" "io" "0"))
          (e (alien-regress-checked r48 "App-only benchmark host first frame" "tooling/test_app_host_frame" "fs,fs-ro,io,exec,try" "0"))
-         (f (alien-regress-checked r48 "APK in-place library rules (touch.apk_check)" "leaf_s/test_apk_check" "fs,fs-ro,io,exec" "0")))
-    (+ a (+ b (+ c (+ d (+ e f)))))))
+         (f (alien-regress-checked r48 "APK in-place library rules (touch.apk_check)" "leaf_s/test_apk_check" "fs,fs-ro,io,exec" "0"))
+         (clang (find-clang))
+         (g (if (null clang)
+              (progn (print "[SKIP] Clean AOT first-frame host links: clang not found") 0)
+              (run "Clean AOT first-frame host links"
+                (list "env" (cat "CLANG=" clang) "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                      "bench/touch/bench_clean_aot_compile.aln" "--self-check-linux-hosts")))))
+    (+ a b c d e f g)))
 
 ;; Use one strict invocation for both regression and differential modes.
 (def- primitives-alien () -> (list str)
