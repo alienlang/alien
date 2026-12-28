@@ -1,0 +1,61 @@
+;;; The eleven structure-aware VP8L mutators and their container-size fixups for vp8l_mutants_test.
+
+(module vp8l_mutants_mods.mutators
+  (import media_mutant_helpers :as mh)
+  (export mutate mutators)
+
+  ;; A 4-byte little-endian string.
+  (def- le32 ((v i64)) -> str
+    (cat (mh/byte-str v) (mh/byte-str (fxshr v 8)) (mh/byte-str (fxshr v 16)) (mh/byte-str (fxshr v 24))))
+
+  ;; Replaces the 4 bytes at i (i + 4 <= len s) with the little-endian value v.
+  (def- set-le32 ((s str) (i i64) (v i64)) -> str
+    (cat (sub s 0 i) (le32 v) (sub s (fx+ i 4) (len s))))
+
+  ;; Rewrites the VP8L chunk size to the payload length and the RIFF size to the file length, adding the RIFF pad
+  ;; byte after an odd-length payload.
+  (def- fix-sizes ((s str)) -> str
+    (if (fx< (len s) 20)
+      s
+      (let* ((plen (fx- (len s) 20))
+             (padded (if (fx= (fxand plen 1) 1) (cat s (mh/byte-str 0)) s)))
+        (set-le32 (set-le32 padded 4 (fx- (len padded) 8)) 16 plen))))
+
+  ;; Random bytes of length n.
+  (def- random-bytes ((n i64) (st i64) (acc str)) -> str
+    (if (fx<= n 0) acc (random-bytes (fx- n 1) (mh/lcg st) (cat acc (mh/byte-str (mh/pick st 256))))))
+
+  ;; Applies mutator k (0..10) to s using random state st. Offset 20 is the VP8L signature byte, 21..24 hold the
+  ;; 14-bit width and height, the alpha hint, and the version, and the transform section follows.
+  (def mutate ((s str) (k i64) (st i64)) -> str
+    (let* ((n (len s))
+           (s1 (mh/lcg st))
+           (s2 (mh/lcg s1))
+           (s3 (mh/lcg s2)))
+      (cond
+        ((fx< n 26) s)
+        ((fx= k 0) (mh/flip-bits s (fx+ 1 (mh/pick s1 4)) 21 n s2))
+        ((fx= k 1) (mh/flip-bits s (fx+ 1 (mh/pick s1 3)) 21 (if (fx< n 45) n 45) s2))
+        ((fx= k 2) (set-le32 s 4 (mh/pick s1 4294967295)))
+        ((fx= k 3) (set-le32 s 16 (mh/pick s1 (fx+ n 64))))
+        ((fx= k 4) (let ((v (fxor (mh/pick s1 16384) (fxor (fxshl (mh/pick s2 16384) 14) (fxshl (fxand (byte s 24) 240) 24)))))
+                     (set-le32 s 21 v)))
+        ((fx= k 5) (fix-sizes (sub s 0 (fx+ 21 (mh/pick s1 (fx- n 21))))))
+        ((fx= k 6) (let ((at (fx+ 21 (mh/pick s1 (fx- n 21)))))
+                     (fix-sizes (cat (sub s 0 at) (random-bytes (fx+ 1 (mh/pick s2 8)) s3 "") (sub s at n)))))
+        ((fx= k 7) (mh/set-byte s (fx+ 21 (mh/pick s1 (fx- n 21))) (mh/pick s2 256)))
+        ((fx= k 8) (fix-sizes (cat s (random-bytes (fx+ 1 (mh/pick s1 16)) s2 ""))))
+        ((fx= k 9) (if (fx= (mh/pick s1 2) 0)
+                     (mh/set-byte s 20 (mh/pick s2 256))
+                     (mh/set-byte s 24 (fxor (fxand (byte s 24) 31) (fxshl (fx+ 1 (mh/pick s2 7)) 5)))))
+        (t (cache-header s s1)))))
+
+  ;; Mutator 10, a random header edit: the first bitstream byte declares no transforms and a color cache of 11 bits, 1
+  ;; bit, or 12 to 15 bits. It reframes whatever follows, so it is not counted as table coverage; the deterministic
+  ;; table-limit cases below edit the fields of a vector whose layout is known.
+  (def- cache-header ((s str) (st i64)) -> str
+    (let* ((mode (mh/pick st 4)) (bits (cond ((fx= mode 0) 11) ((fx= mode 1) 11) ((fx= mode 2) 1) (t (fx+ 12 (mh/pick (mh/lcg st) 4))))))
+      (mh/set-byte s 25 (fxor (fxand (byte s 25) 192) (fxor 2 (fxshl bits 2))))))
+
+  ;; The number of mutators.
+  (def mutators () -> i64 11))

@@ -1,0 +1,73 @@
+;;; Lossless pictures longer than the pixel ring, and far references outside the picture.
+
+(module lossless_mods.ring
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_image :as mi)
+  (import webp_rows_common :only (check unwrap rnd pick bits bits-str tree-one tree-full sym8 sym9 sub-image up
+            ll-head chunk riff by-rows wide-lim whole same-size err-of))
+  (export test-ring)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Ring: back-references of up to 1,048,456 pixels that start before and end behind the end of the ring
+  ;; ---------------------------------------------------------------------------
+  ;; Fields of a match of ml in 3073..4096 pixels at distance dist > 786312, with the 9-bit symbol 279 (the second one).
+  (def- far-ref ((ml i64) (dist i64) (acc (list i64))) -> (list i64) (bits (fx- (fx+ dist 119) 786432) 18 (bits (fx- ml 3073) 10 (sym9 1 acc))))
+
+  ;; Pixels from i to n: literals, then far matches, and now and then a literal or a color-cache symbol. When col is not 0, the
+  ;; matches have 4,096 pixels and start at the last pixel of every eighth col-wide row, which runs as far ahead of the rows as
+  ;; possible. The last match ends with the picture.
+  (def- ring-body ((i i64) (n i64) (col i64) (s i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) acc
+      (let ((s1 (rnd s)) (left (fx- n i)))
+        (cond
+          ((and (fx>= i 1048500) (fx> left 3072) (fx<= left 4096)) (far-ref left (fx- 1048456 (pick s1 5000)) acc))
+          ((or (fx< i 1048500) (fx< left 8192)) (ring-body (fx+ i 1) n col s1 (sym8 (pick s1 254) acc)))
+          ((fx> col 0) (if (fx< (fxmod i (fx* 8 col)) (fx- (fx* 8 col) 1)) (ring-body (fx+ i 1) n col s1 (sym8 (pick s1 254) acc))
+                         (ring-body (fx+ i 4096) n col s1 (far-ref 4096 (fx- 1048456 (pick (rnd s1) 5000)) acc))))
+          ((fx= (pick s1 4) 0) (ring-body (fx+ i 1) n col s1 (sym9 (fx+ 2 (pick (rnd s1) 2)) acc)))
+          ((fx= (pick s1 4) 1) (ring-body (fx+ i 1) n col s1 (sym8 (pick (rnd s1) 254) acc)))
+          (t (let ((ml (fx+ 3073 (pick (rnd s1) 1024)))) (ring-body (fx+ i ml) n col s1 (far-ref ml (fx- 1048456 (pick (rnd (rnd s1)) 5000)) acc))))))))
+
+  ;; A w x h image with a 2-entry color cache, one prefix group and far matches (col as in ring-body), with a predictor and a colour
+  ;; transform when tr.
+  (def- ring-file ((w i64) (h i64) (tr bool) (col i64)) -> str
+    (let* ((hd (if tr (sub-image (fx* (up w 5) (up h 5)) 256 t 9 (bits 3 3 (bits 1 2 (bits 1 1 (sub-image (fx* (up w 4) (up h 4)) 14 nil 8 (bits 2 3 (bits 0 2 (bits 1 1 (ll-head w h))))))))) (ll-head w h)))
+           (a (bits 0 1 (bits 1 4 (bits 1 1 (bits 0 1 hd))))) (g (tree-full 282 254 (list 254 279 280 281) a))
+           (d (bits 39 8 (bits 5 3 (tree-one 255 (tree-one 9 (tree-one 40 g)))))))
+      (riff (chunk "VP8L" (bits-str (ring-body 0 (fx* w h) col 5 d))))))
+
+  ;; Pictures longer than the ring, whose later rows come from the previous lap.
+  (def test-ring () -> i64 (!io)
+    (progn
+      (ring-same (ring-file 1000 1300 nil 0) 1000)
+      (ring-same (ring-file 1000 1300 t 0) 1000)
+      (ring-same (ring-file 1100 1180 t 1100) 1100)
+      (test-far-errors)))
+
+  ;; Compares a file longer than the ring at two sizes.
+  (def- ring-same ((s str) (w i64)) -> i64 (!io)
+    (let* ((im (unwrap (whole s) "ring")) (f (unwrap (mi/image-to-frame im (wide-lim)) "frame")))
+      (same-size "ring" s im f 1 97 (mf/frame-height f))
+      (same-size "ring" s im f 1 w 71)))
+
+  ;; One distance before the first pixel and one match behind the last one.
+  (def- test-far-errors () -> i64 (!io)
+    (progn
+      (let* ((a (bits 0 1 (bits 0 1 (bits 0 1 (ll-head 1000 1300))))) (g (tree-full 280 254 (list 254 255 278 279) a))
+             (tr (tree-one 39 (tree-one 255 (tree-one 9 (tree-one 40 g)))))
+             (lit (ring-lits 800000 3 tr))
+             (bad (riff (chunk "VP8L" (bits-str (bits (fx- 800121 786433) 18 (bits 0 10 (sym9 3 lit)))))))
+             (end (riff (chunk "VP8L" (bits-str (long-end 1300000 lit))))))
+        (check (equal (err-of (by-rows bad 1000 1300 10 10 1)) "webp: invalid backward reference") "a distance before the first pixel is refused")
+        (check (equal (err-of (by-rows end 1000 1300 10 10 1)) "webp: invalid backward reference") "a match behind the last pixel is refused")
+        (check (res/err-p (whole bad)) "full decode refuses it too")
+        (check (res/err-p (whole end)) "full decode refuses it too"))))
+
+  ;; n literals.
+  (def- ring-lits ((n i64) (s i64) (acc (list i64))) -> (list i64)
+    (if (fx= n 0) acc (ring-lits (fx- n 1) (rnd s) (sym8 (pick s 254) acc))))
+
+  ;; Matches of 4096 pixels at distance 790,000 from pixel 800,000 past the last pixel n.
+  (def- long-end ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx< n 795904) acc (long-end (fx- n 4096) (bits (fx- 790120 786433) 18 (bits 1023 10 (sym9 3 acc)))))))

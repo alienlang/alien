@@ -1,0 +1,64 @@
+;;; Movement, warp, swipe, spawn and procgen regression checks for test_kepler_dash.
+
+(module kepler_dash_mods.regressions
+  (import game.procgen :as gproc)
+  (import kepler_dash :as kd)
+  (import kepler_dash_mods.packets :only (make-agin make-agin-touch make-agov-spawn make-agin-touch-ph))
+  (import kepler_dash_mods.crafted_states :only (crafted moved-to warp-sector))
+  (import kepler_dash_mods.sector_rules :only (sectors-ok?))
+  (export check-regressions)
+
+  ;; Corner cutting, sector cap, a legal 60 px swipe, and procgen-find-open fallbacks the random sampler misses.
+  (def- check-regressions-2 ((st0 kd/KdState)) -> i64
+    (let* ((g1 (u8-vec-set (u8-vec-make 187 1) (fx+ (fx* 2 11) 2) 0))
+           (g2 (u8-vec-set g1 (fx+ (fx* 8 11) 5) 0))
+           (g3 (u8-vec-set g1 (fx+ (fx* 13 11) 7) 0))
+           (sw0 (cdr (kd/kd-step st0 (make-agin-touch-ph 180.0 320.0 0) "" 16667)))
+           (sw1 (cdr (kd/kd-step sw0 (make-agin-touch-ph 240.0 320.0 1) "" 16667))))
+      (mv-let (ax ay _) (gproc/procgen-find-open g1 2 5 8)
+        (mv-let (bx by _) (gproc/procgen-find-open g1 2 1 15)
+          (mv-let (cx cy _) (gproc/procgen-find-open g2 2 5 8)
+            (mv-let (dx dy _) (gproc/procgen-find-open g3 0 2 2)
+              (cond
+                ((not (fx= (moved-to (crafted 5 0 2 2 25 35) 10) 202)) 21)
+                ((not (fx= (moved-to (crafted 5 0 2 2 25 -1) 10) 202)) 22)
+                ((not (fx= (moved-to (crafted 5 0 2 2 35 -1) 10) 202)) 23)
+                ((not (fx= (moved-to (crafted 5 0 2 2 -1 -1) 10) 303)) 24)
+                ((not (fx= (warp-sector 10000) 10000)) 25)
+                ((not (fx= (warp-sector 9999) 10000)) 26)
+                ((not (fx= (kd/kd-state-px sw1) (fx+ (kd/kd-state-px st0) 1))) 27)
+                ((not (and (fx= ax 2) (fx= ay 2))) 28)
+                ((not (and (fx= bx 2) (fx= by 2))) 29)
+                ((not (and (fx= cx 2) (fx= cy 2))) 30)
+                ((not (and (fx= dx 7) (fx= dy 13))) 31)
+                ;; Regression: procgen-find-open avoids 61-bit fixnum wraparound when ax/ay is min/max fixnum.
+                ((mv-let (sc0 sr0) (gproc/procgen-sector 42 1)
+                   (mv-let (ex ey _) (gproc/procgen-find-open sc0 sr0 -1152921504606846976 8)
+                     (mv-let (fx0 fy0 _) (gproc/procgen-find-open sc0 sr0 576460752303423488 576460752303423488)
+                       (not (and (fx= ex fx0) (fx= ey fy0) (gproc/procgen-tile-open? sc0 ex ey)))))) 32)
+                (t 0))))))))
+
+  ;; Regression checks for huge finite AGIN/AGOV coords, procgen OOB/short-vec, and blocked-center fallback.
+  (def check-regressions ((st0 kd/KdState)) -> i64
+    (let* ((rt (kd/kd-step st0 (make-agin-touch 1.0e30 -1.0e30) "" 16667))
+           (rs (kd/kd-step (cdr rt) (make-agin 0 0) (make-agov-spawn 1.0e300 -1.0e300) 16667))
+           ;; Grid where only (2, 2) is open and center (5, 8) is blocked: procgen-find-open must not return a wall!
+           (g1 (u8-vec-set (u8-vec-make 187 1) (fx+ (fx* 2 11) 2) 0))
+           (oob-ok (and (not (gproc/procgen-tile-open? g1 -1 2))
+                        (not (gproc/procgen-tile-open? g1 11 2))
+                        (not (gproc/procgen-tile-open? g1 2 -1))
+                        (not (gproc/procgen-tile-open? g1 2 17)))))
+      (mv-let (sx sy _) (gproc/procgen-find-open (u8-vec-make 10 0) 99 1 1)
+        (mv-let (big-cells _) (gproc/procgen-sector 7777 1000000000000)
+          (mv-let (neg-cells _) (gproc/procgen-sector 7777 -5)
+            (mv-let (fx fy _) (gproc/procgen-find-open g1 12345 5 8)
+              (cond
+                ((not (fx= (car rt) 1)) 11)
+                ((not (fx= (car rs) 1)) 12)
+                ((fx< (len (kd/kd-snapshot (cdr rs))) 530) 13)
+                ((not (and oob-ok (fx= sx 5) (fx= sy 8))) 14)
+                ((not (fx= (len big-cells) 187)) 15)
+                ((not (fx= (len neg-cells) 187)) 16)
+                ((not (and (fx= fx 2) (fx= fy 2))) 17)
+                ((not (sectors-ok? 0 0)) 18)
+                (t (check-regressions-2 st0))))))))))

@@ -1,0 +1,63 @@
+;;; Deterministic color-cache and Huffman table-limit cases for vp8l_mutants_test.
+
+(module vp8l_mutants_mods.table_limits
+  (import result :as res)
+  (import golden_paths :as gp)
+  (import image :as img)
+  (import media_mutant_helpers :as mh)
+  (import webp_lossless :as webp)
+  (export limit-cases)
+
+  ;; The deterministic table-limit cases, run in every tier on the table-limit vector (vp8l_cache11_len15.webp: no
+  ;; transforms, an 11-bit color cache, so the green alphabet has its largest size of 2,328 symbols, and a complete green
+  ;; code of lengths 1 to 15): the four modes edit the fields at the bit offsets its manifest row records. 0 keeps the
+  ;; valid boundary vector; 1 sets the cache size to 12 bits (one past the limit); 2 shortens one 15-bit code to 14 bits
+  ;; (an oversubscribed code); 3 removes one 15-bit code (an incomplete code).
+  (def- table-limit ((s str) (lab (list i64)) (mode i64)) -> str
+    (cond ((fx= mode 1) (set-bits s (nth 0 lab) 12 4 0))
+          ((fx= mode 2) (set-code s (nth 1 lab) 14))
+          ((fx= mode 3) (set-code s (nth 1 lab) 0))
+          (t s)))
+
+  ;; s with n bits from bit offset at replaced by value v, least significant first, starting with bit j of v.
+  (def- set-bits ((s str) (at i64) (v i64) (n i64) (j i64)) -> str
+    (if (fx>= j n)
+      s
+      (let* ((p (fx+ at j)) (k (fxshr p 3)) (m (fxshl 1 (fxand p 7)))
+             (b (if (fx= (fxand (fxshr v j) 1) 1) (fxor (byte s k) m) (fxand (byte s k) (fxxor m 255)))))
+        (set-bits (mh/set-byte s k b) at v n (fx+ j 1)))))
+
+  ;; s with the 4-bit code-length field at bit offset at set to len, written most significant bit first (a Huffman code
+  ;; of the code-length code whose 16 literal lengths all have 4-bit codes).
+  (def- set-code ((s str) (at i64) (len i64)) -> str
+    (set-bits (set-bits (set-bits (set-bits s at (fxshr len 3) 1 0) (fx+ at 1) (fxshr len 2) 1 0) (fx+ at 2) (fxshr len 1) 1 0) (fx+ at 3) len 1 0))
+
+  ;; "" when a table-limit mutant has its designed outcome (mode 0 decodes; 1 is a color-cache rejection; 2 and 3 are
+  ;; Huffman-table rejections), else the reason.
+  (def- limit-outcome ((mode i64) (r (res/Result img/Image str))) -> str
+    (match r
+      ((res/Ok _) (if (fx= mode 0) "" "a table-limit edit decoded"))
+      ((res/Err e) (cond ((fx= mode 0) (cat "the valid table-limit vector was rejected: " e))
+                         ((and (fx= mode 1) (contains-at e "color cache" 0)) "")
+                         ((and (fx>= mode 2) (contains-at e "Huffman" 0)) "")
+                         (t (cat "table-limit mode " (str mode) " was rejected outside the table builder: " e))))))
+
+  ;; True when x occurs in s at or after index i.
+  (def- contains-at ((s str) (x str) (i i64)) -> bool
+    (cond ((fx> (fx+ i (len x)) (len s)) nil) ((string-eq-at s i x) t) (t (contains-at s x (fx+ i 1)))))
+
+  ;; Runs the four table-limit modes on every labeled vector (names with their labels): (parsed rejected total failure)
+  ;; and the transcript lines (prefixed "limit") consed onto lines.
+  (def limit-cases ((vs (list (list str))) (labs (list (list i64))) (mode i64) (acc (list i64)) (lines (list str)))
+    -> (pair (list str) (list str)) (!io !fs-ro)
+    (cond
+      ((null vs) (cons (list (str (nth 0 acc)) (str (nth 1 acc)) (str (nth 2 acc)) "") lines))
+      ((fx> mode 3) (limit-cases (cdr vs) (cdr labs) 0 acc lines))
+      (t (let* ((src (read-file (gp/golden-path (nth 0 (car vs))))) (r (webp/webp-lossless-decode (table-limit src (car labs) mode)))
+                (why (limit-outcome mode r)) (ln (cat "limit " (nth 0 (car vs)) "." (str mode) " " (mh/outcome-line 0 r))))
+           (if (fx> (len why) 0)
+             (cons (list "0" "0" "0" (cat (nth 0 (car vs)) " mode " (str mode) ": " why)) lines)
+             (limit-cases vs labs (fx+ mode 1)
+                          (list (if (fx= mode 0) (fx+ (nth 0 acc) 1) (nth 0 acc)) (if (fx> mode 0) (fx+ (nth 1 acc) 1) (nth 1 acc))
+                                (fx+ (nth 2 acc) 1))
+                          (cons ln lines))))))))

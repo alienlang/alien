@@ -1,0 +1,46 @@
+;;; SVG stroke and gradient review pins, and scan safety on short tables and wide spans.
+
+(module raster.fill_mods.review_pins
+  (import raster_scan :as sc)
+  (import raster :as r)
+  (import svg :as svg)
+  (import media_stdlib_helpers :only (assert!))
+  (import raster.common :only (ok-cv))
+  (export test-review-correctness test-scan-safety)
+
+  ;; Regressions for post-close strokes (M1) and SVG gradient spec details (monotonic stops, href attrs, zero-bbox OBB).
+  (def test-review-correctness () -> bool
+    (let* ((m1-line (ok-cv (svg/svg-render "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\"><path d=\"M2 2 L30 2 L30 30 Z L2 30\" fill=\"none\" stroke=\"red\" stroke-width=\"2\"/></svg>") "m1-line"))
+           (m1-quad (ok-cv (svg/svg-render "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"40\"><path d=\"M2 2 L30 2 L30 30 Z Q2 16 2 30\" fill=\"none\" stroke=\"red\" stroke-width=\"2\"/></svg>") "m1-quad"))
+           ;; Out-of-order stop 0.2 after 0.8 clamps monotonically to 0.8 per SVG spec -> midpoint x=16 stays red.
+           (mono-cv (ok-cv (svg/svg-render "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"8\"><defs><linearGradient id=\"m\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"0%\"><stop offset=\"0.8\" stop-color=\"red\"/><stop offset=\"0.2\" stop-color=\"blue\"/></linearGradient></defs><rect width=\"32\" height=\"8\" fill=\"url(#m)\"/></svg>") "mono-grad"))
+           (mp (r/canvas-pixel-at mono-cv 16 4))
+           ;; objectBoundingBox gradient on zero-height horizontal line is ignored per SVG 1.1 section 13.2.2.
+           (zbb-cv (ok-cv (svg/svg-render "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"16\"><defs><linearGradient id=\"zb\"><stop offset=\"0\" stop-color=\"red\"/><stop offset=\"1\" stop-color=\"blue\"/></linearGradient></defs><line x1=\"2\" y1=\"8\" x2=\"30\" y2=\"8\" stroke=\"url(#zb)\" stroke-width=\"4\"/></svg>") "zbb-grad"))
+           ;; href inherits coordinates x1/y1/x2/y2 (vertical gradient) as well as stops.
+           (href-cv (ok-cv (svg/svg-render "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"32\"><defs><linearGradient id=\"p\" x1=\"0%\" y1=\"0%\" x2=\"0%\" y2=\"100%\"><stop offset=\"0\" stop-color=\"red\"/><stop offset=\"1\" stop-color=\"blue\"/></linearGradient><linearGradient id=\"c\" href=\"#p\"/></defs><rect width=\"16\" height=\"32\" fill=\"url(#c)\"/></svg>") "href-grad"))
+           (hp-top (r/canvas-pixel-at href-cv 8 1))
+           (hp-bot (r/canvas-pixel-at href-cv 8 30)))
+      (assert! (fx= (r/color-a (r/canvas-pixel-at m1-line 2 16)) 255) "M1 stroke after Z line paints (2,16)")
+      (assert! (fx= (r/color-a (r/canvas-pixel-at m1-quad 2 4)) 255) "M1 stroke after Z quad paints (2,4)")
+      (assert! (and (fx> (r/color-r mp) 240) (fx< (r/color-b mp) 15)) "SVG spec monotonic stop clamping at midpoint")
+      (assert! (fx= (r/color-a (r/canvas-pixel-at zbb-cv 16 8)) 0) "objectBoundingBox ignored on zero-height bbox")
+      (assert! (and (fx> (r/color-r hp-top) 200) (fx> (r/color-b hp-bot) 200)) "href inherits gradient coordinates")))
+
+  ;; Verifies short-LUT safety in grad-lut-scale-alpha and O(1)-stack wide semi-transparent spans over transparent canvases.
+  (def test-scan-safety () -> bool
+    (let* ((short-lut (i64-vec-make 4 0))
+           (scaled-short (sc/grad-lut-scale-alpha short-lut 0.5))
+           (c0 (ok-cv (r/canvas-new 2500 2) "wide-cv"))
+           (p (r/path-rect (r/path-empty) 0.0 0.0 2500.0 2.0))
+           (c1 (ok-cv (r/canvas-fill-path c0 p 'nonzero (r/paint-solid (r/rgba 255 0 0 128))) "wide-semi"))
+           (gl (r/paint-linear 0.0 0.0 2500.0 0.0
+                 (list (r/grad-stop 0.0 (r/rgba 255 0 0 128)) (r/grad-stop 1.0 (r/rgba 0 0 255 128))) 'pad))
+           (c2 (ok-cv (r/canvas-fill-path c0 p 'nonzero gl) "wide-lin"))
+           (gr (r/paint-radial 1250.0 1.0 1250.0 1250.0 1.0
+                 (list (r/grad-stop 0.0 (r/rgba 255 0 0 128)) (r/grad-stop 1.0 (r/rgba 0 0 255 128))) 'pad))
+           (c3 (ok-cv (r/canvas-fill-path c0 p 'nonzero gr) "wide-rad")))
+      (assert! (fx= (i64-vec-len scaled-short) 4) "grad-lut-scale-alpha returns short LUT safely without OOB")
+      (assert! (fx= (r/color-a (r/canvas-pixel-at c1 2499 0)) 128) "wide semi-transparent solid span paints tail")
+      (assert! (fx> (r/color-b (r/canvas-pixel-at c2 2499 0)) 200) "wide semi-transparent linear span paints tail")
+      (assert! (fx> (r/color-b (r/canvas-pixel-at c3 2499 0)) 200) "wide semi-transparent radial span paints tail"))))

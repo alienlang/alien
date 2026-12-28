@@ -1,0 +1,32 @@
+;;; Matches that end behind the last pixel of a small picture are refused, with and without code bits.
+
+(module lossless_mods.long_match
+  (import media_tile :as mt)
+  (import webp_rows_common :only (check bits bits-str tree-one tree-full sym8 sym9 ll-head chunk riff by-rows
+            whole err-of limits refused one-colour))
+  (import webp_rows_lossy :only (tiny-lossy with-alpha))
+  (import lossless_mods.single_code :only (tree-single))
+  (export test-long-match)
+
+  ;; One literal and one match of 4,096 pixels at distance 1 in a 10x10 picture, behind acc.
+  (def- long-match ((cc bool) (tail bool) (acc (list i64))) -> str
+    (let* ((a (bits 0 1 (if cc (bits 1 4 (bits 1 1 acc)) (bits 0 1 acc)))) (g (tree-full (if cc 282 280) 254 (if cc (list 254 265 279 281) (list 254 265 278 279)) a))
+           (r (bits-str (bits 24 5 (bits 1023 10 (sym9 (if cc 2 3) (sym8 77 (tree-one 13 (tree-one 255 (tree-one 9 (tree-one 40 g)))))))))))
+      (if tail (sub r 0 (fx- (len r) 40)) r)))
+
+  ;; The same through the public call: alpha at the default limits, VP8L at limits that only the rows meet, and matches of 4 pixels
+  ;; from a group that takes no bits.
+  (def test-long-match ((k i64)) -> i64 (!io)
+    (if (fx= k 4) (test-free-end)
+      (let ((cc (fx= (fxand k 1) 1)) (tail (fx> k 1)) (e "webp: invalid backward reference"))
+        (refused (riff (chunk "VP8L" (long-match cc tail (bits 0 1 (ll-head 10 10))))) (limits 100000 536870912) e (cat "a match over the end of a small picture " (str k)))
+        (refused (with-alpha (tiny-lossy) 10 10 1 (long-match cc tail (bits 0 1 nil)) "") (mt/tile-default-limits) e (cat "a match over the end of a small alpha plane " (str k)))
+        (test-long-match (fx+ k 1)))))
+
+  ;; A 5x1 picture: one colour in the first 4x4 tile, then a match of 4 pixels, with a color cache.
+  (def- test-free-end () -> i64 (!io)
+    (let* ((hd (bits 0 1 (bits 0 3 (bits 1 1 (bits 1 4 (bits 1 1 (bits 0 1 (ll-head 5 1))))))))
+           (meta (sym8 1 (sym8 0 (tree-one 0 (tree-one 0 (tree-one 0 (tree-one 0 (tree-full 280 256 nil hd))))))))
+           (s (riff (chunk "VP8L" (bits-str (tree-one 1 (tree-one 0 (tree-one 0 (tree-one 0 (tree-single 282 259 (one-colour 77 3 200 meta)))))))))))
+      (check (equal (err-of (whole s)) "webp: invalid backward reference") "full decode refuses a free match over the end")
+      (check (equal (err-of (by-rows s 5 1 5 1 1)) "webp: invalid backward reference") "rows refuse a free match over the end"))))

@@ -1,0 +1,37 @@
+;;; Golden manifest rows for vp8l_mutants_test: corpus names, table-limit vectors and integer labels.
+
+(module vp8l_mutants_mods.manifest_rows
+  (import media_mutant_helpers :as mh)
+  (export corpus-names limit-rows)
+
+  ;; Golden WebP file names from the manifest, in manifest order.
+  (def corpus-names ((lines (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null lines) (reverse acc))
+      ((and (fx> (len (car lines)) 5) (string-eq-at (car lines) 0 "webp ") (fx< (label-int (car lines) "cache_at=") 0))
+       (let ((sp (bytes-find-byte (car lines) 5 32)))
+         (corpus-names (cdr lines) (cons (sub (car lines) 5 (if (fx< sp 0) (len (car lines)) sp)) acc))))
+      (t (corpus-names (cdr lines) acc))))
+
+  ;; The rows with table-limit labels: ((name) ...) and their ((cache_at len15_at) ...).
+  (def limit-rows ((lines (list str)) (vs (list (list str))) (labs (list (list i64)))) -> (pair (list (list str)) (list (list i64)))
+    (cond
+      ((null lines) (cons (reverse vs) (reverse labs)))
+      ((and (fx> (len (car lines)) 5) (string-eq-at (car lines) 0 "webp ") (fx>= (label-int (car lines) "cache_at=") 0))
+       (let ((sp (bytes-find-byte (car lines) 5 32)))
+         (limit-rows (cdr lines) (cons (list (sub (car lines) 5 sp)) vs)
+                     (cons (list (label-int (car lines) "cache_at=") (label-int (car lines) "len15_at=")) labs))))
+      (t (limit-rows (cdr lines) vs labs))))
+
+  ;; The decimal value of the key= label of a manifest row, or -1.
+  (def- label-int ((row str) (key str)) -> i64
+    (let ((at (mh/find-from row key 0)))
+      (if (fx< at 0) -1 (digits-of row (fx+ at (len key)) 0 nil))))
+
+  ;; The decimal number starting at i (-1 when none).
+  (def- digits-of ((s str) (i i64) (acc i64) (seen bool)) -> i64
+    (cond
+      ((and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+       (digits-of s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)) t))
+      (seen acc)
+      (t -1))))
