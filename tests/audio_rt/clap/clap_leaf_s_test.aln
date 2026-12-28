@@ -58,7 +58,7 @@
 
 ;; Short-slice faults that reach a checked load/store trap in the leaf.
 (def- bounds-trap-p ((name str)) -> bool
-  (or (equal name "short-drain") (equal name "short-slot") (equal name "short-times")))
+  (or (equal name "short-push") (equal name "short-times")))
 
 ;; An exit caused by a crash or runtime error never counts as a failed assertion.
 (def- rejected ((bin str) (name str) (tgt str)) -> bool (!io !exec)
@@ -76,18 +76,34 @@
   (let ((i (string-find text needle pos)))
     (if (fx< i 0) acc (count-text text needle (fx+ i 1) (fx+ acc 1)))))
 
-;; One planted fault per decision the harness covers: a cap, the drain budget and its mask clearing,
-;; the group refusal, slot and chunk bounds, the velocity and suffix rules, and the scalar classifiers.
+;; One planted fault per decision the harness covers: a cap, the drain budget, group sizes and mask
+;; settlement of a voice push, slot and chunk bounds, the velocity and suffix rules, and the classifiers.
 (def- mutants () -> (list (list str))
   (list (list "cap" "(if (< a b) a b)" "(if (< a b) b a)")
-        (list "drain-budget" "(load-u64 st 32) 16" "(load-u64 st 32) 15")
-        (list "drain-clear" "(set! pending (bit-and pending (bit-not (shl 1 cur))))" "(set! pending pending)")
-        (list "gate-stride" "(* v (load-u32 nm 8))" "(* v (load-u32 nm 12))")
+        (list "drain-budget" "(field-get VoicePush ring_cap st 0) 16)" "(field-get VoicePush ring_cap st 0) 15)")
+        (list "drain-count" "(+ (field-get VoicePush landed st 0) 1)" "(+ (field-get VoicePush landed st 0) 0)")
+        (list "drain-stop" "(field-put! VoicePush todo st 0 0)" "(field-put! VoicePush todo st 0 (field-get VoicePush todo st 0))")
+        (list "drain-uncovered" "(bit-not todo)" "(bit-not 0)")
+        (list "drain-covered" "(>= vc 64)" "(> vc 64)")
+        (list "drain-group" "(left i64 (bit-and valid (- valid 1)))" "(left i64 (bit-and (bit-and valid (- valid 1)) (- (bit-and valid (- valid 1)) 1)))")
+        (list "fresh-group" "(progn\n        (set! left (bit-and left (- left 1)))" "(progn")
+        (list "landed-pending" "(bit-and pending keep)" "pending")
+        (list "landed-active" "(bit-and active keep)" "active")
+        (list "landed-volume" "(!= (field-get VoicePush mode st 0) 1)" "(!= (field-get VoicePush mode st 0) 3)")
+        (list "refused-off" "(bit-or (atomic-load-acq-u64 vs (offsetof ClapVoices pending_off_mask)) group)"
+              "(atomic-load-acq-u64 vs (offsetof ClapVoices pending_off_mask))")
+        (list "refused-volume" "(= mode 0)" "(!= mode 2)")
+        (list "retry-one" "(set! group (bit-and retry (neg retry)))" "(set! group retry)")
+        (list "retry-advance" "(bit-xor retry group)" "retry")
+        (list "retry-single" "(!= (bit-and group (- group 1)) 0)" "(!= group 0)")
+        (list "gate-stride" "(field-get NoteMap param_stride nm 0)" "(field-get NoteMap gate_off nm 0)")
+        (list "gate-voices" "(>= v (field-get NoteMap voice_count nm 0))" "(> v (field-get NoteMap voice_count nm 0))")
         (list "batch-retry" "(= rc -2)" "(= rc -3)")
-        (list "slot-bound" "(if (< v np)" "(if (<= v np)")
+        (list "slot-bound" "(< v np)" "(<= v np)")
+        (list "slot-empty" "(and (!= mask 0) (< v np))" "(< v np)")
         (list "prefix-clamp" "(- frames 1)" "frames")
         (list "prefix-end" "(< ev chunk)" "(<= ev chunk)")
-        (list "velocity-none" "(!= (load-u32 nm 20) 4294967295)" "(= (load-u32 nm 20) 4294967295)")
+        (list "velocity-none" "(!= (field-get NoteMap vel_off nm 0) 4294967295)" "(= (field-get NoteMap vel_off nm 0) 4294967295)")
         (list "suffix-overflow" "(if (> n 2048) 4294967296 0)" "(if (> n 4096) 4294967296 0)")
         (list "finite" "9218868437227405312) 0 1" "9218868437227405312) 1 0")
         (list "extension" "\"clap.state\"" "\"clap.stats\"")
@@ -98,11 +114,9 @@
         (list "prefix-limit" "(if (> n 256) 256 n)" "(if (> n 255) 255 n)")
         (list "missing-prefix-limit" "(if (> n 256) 256 n)" "n")
         (list "activate-32" "(> (bit-and ch_out 4294967295) 32)" "(>= (bit-and ch_out 4294967295) 32)")
-        (list "single-j" "(> j 7)" "(> j 8)")
-        (list "drain-cur" "(>= cur 64)" "(> cur 64)")
-        (list "short-drain" "(< (len st) 48)" "(< (len st) 47)")
-        (list "short-batch" "(< (len st) 16)" "(< (len st) 15)")
-        (list "short-slot" "(< (len mask) 8)" "(< (len mask) 7)")
+        (list "short-push" "(< (len st) (sizeof VoicePush))" "(< (len st) 47)")
+        (list "short-voices" "(< (len vs) (sizeof ClapVoices))" "(< (len vs) 1047)")
+        (list "short-map" "(if (< (len nm) (sizeof NoteMap)) (return 0))" "(if (< (len nm) 27) (return 0))")
         (list "short-times" "(< (len times) (shl lim 2))" "(< (len times) (- (shl lim 2) 1))")
         (list "short-queue" "(< (len queue) (shl lim 3))" "(< (len queue) (- (shl lim 3) 1))")
         (list "skip-last-word" "(while (< i n)" "(while (and (< i n) (< i 192))")
@@ -230,23 +244,36 @@
     "#endif\n"
     "  return 0;\n"
     "}\n"
+    "/* A voice push over a voices record whose other fields must come through untouched. */\n"
+    "static uint64_t vs_rec[131], vs_ref[131];\n"
+    "static void vs_seed(uint64_t active,uint64_t pending) {\n"
+    "  for (int i=2;i<131;i++) vs_rec[i]=rnd();\n"
+    "  vs_rec[0]=active; vs_rec[1]=pending; memcpy(vs_ref,vs_rec,sizeof vs_rec);\n"
+    "}\n"
+    "static int64_t vs_step(uint64_t st[6],int64_t vc,int64_t rc) {\n"
+    "  return adsp_s_clap_voice_step((uint8_t*)st,48,(uint8_t*)vs_rec,sizeof vs_rec,vc,rc);\n"
+    "}\n"
+    "static int vs_same(uint64_t active,uint64_t pending) {\n"
+    "  return vs_rec[0]==active && vs_rec[1]==pending && !memcmp(vs_rec+2,vs_ref+2,sizeof vs_rec-16);\n"
+    "}\n"
     "static int drain_case(uint64_t pending,uint64_t active,uint32_t ring,uint32_t nm[7],int fail_at) {\n"
-    "  /* The C loop the adapter used before the leaf, with a push that refuses at one chosen index. */\n"
+    "  /* The C loop the adapter used before the leaves, with a push that refuses at one chosen index. */\n"
     "  uint64_t rp=pending, ra=active; uint32_t pushed[64]; int np=0;\n"
     "  uint32_t budget=ring>16?16:ring, max_v=nm[0]>64?64:nm[0], drained=0;\n"
     "  for (uint64_t scan=pending; scan && drained<budget;) {\n"
     "    uint32_t v=(uint32_t)__builtin_ctzll(scan); scan&=scan-1;\n"
     "    if (v>=max_v) { rp&=~(1ull<<v); continue; }\n"
-    "    pushed[np]=nm[1]+v*nm[2]+nm[3];\n"
+    "    pushed[np]=v;\n"
     "    if (np++==fail_at) break;\n"
     "    rp&=~(1ull<<v); ra&=~(1ull<<v); drained++;\n"
     "  }\n"
-    "  uint64_t st[6]={pending,active,pending,0,ring,(uint64_t)-1}; int rc=0, n=0; int64_t pid;\n"
-    "  while ((pid=adsp_s_clap_drain_step((uint8_t*)st,sizeof st,(const uint8_t*)nm,28,rc))>=0) {\n"
-    "    CHK(n<np && (uint32_t)pid==pushed[n]);\n"
-    "    rc=(n++==fail_at)?-3:0;\n"
+    "  uint64_t st[6]={2,pending,0,0,0,ring}; int rc=0, n=0; int64_t g;\n"
+    "  vs_seed(active,pending);\n"
+    "  while ((g=vs_step(st,nm[0],rc))!=0) {\n"
+    "    CHK(n<np && (uint64_t)g==1ull<<pushed[n]);\n"
+    "    rc=(n==fail_at)?((n&1)?-2:-3):0; n++;\n"
     "  }\n"
-    "  CHK(n==np && st[0]==rp && st[1]==ra);\n"
+    "  CHK(n==np && vs_same(ra,rp));\n"
     "  return 0;\n"
     "}\n"
     "static int drains(void) {\n"
@@ -254,40 +281,49 @@
     "  /* Budget, refusal and voices past the map, in the combinations that change the masks. */\n"
     "  uint64_t masks[]={0,1,~0ull,0xFFFFFFFFull,1ull<<63,(1ull<<16)-1,((1ull<<16)-1)|(1ull<<40),((1ull<<17)-1)|(1ull<<40),\n"
     "                    0x8000000000000001ull,0xAAAAAAAAAAAAAAAull,0x5555555555555555ull};\n"
-    "  for (unsigned i=0;i<11;i++) for (int ring=0;ring<5;ring++) for (int f=-1;f<4;f++) {\n"
-    "    mk_nm(nm,(uint32_t[]){0,1,16,64,65}[i%5],0xFFFFFFF0u,3,2,1);\n"
+    "  for (unsigned i=0;i<11;i++) for (int ring=0;ring<5;ring++) for (int f=-1;f<4;f++) for (int m=0;m<5;m++) {\n"
+    "    mk_nm(nm,(uint32_t[]){0,1,16,64,65}[m],0xFFFFFFF0u,3,2,1);\n"
     "    if (drain_case(masks[i],~masks[(i+3)%11],(uint32_t[]){0,1,15,16,4096}[ring],nm,f)) return 1;\n"
     "  }\n"
     "  for (int i=0;i<500;i++) {\n"
     "    mk_nm(nm,(uint32_t)(rnd()%80),(uint32_t)rnd(),(uint32_t)(rnd()%8),(uint32_t)(rnd()%8),1);\n"
     "    if (drain_case(rnd(),rnd(),(uint32_t)(rnd()%40),nm,(int)(rnd()%20)-1)) return 1;\n"
-    "    uint32_t v=(uint32_t)(rnd()%70);\n"
-    "    CHK(adsp_s_clap_gate_id((const uint8_t*)nm,28,v)==(v>=64?-1:(int64_t)(uint32_t)(nm[1]+v*nm[2]+nm[3])));\n"
+    "    for (uint32_t v=0;v<70;v++)\n"
+    "      CHK(adsp_s_clap_gate_id((const uint8_t*)nm,28,v)==((v>=64||v>=nm[0])?-1:(int64_t)(uint32_t)(nm[1]+v*nm[2]+nm[3])));\n"
     "  }\n"
     "  CHK(adsp_s_clap_gate_id((const uint8_t*)nm,27,0)==-1);\n"
     "  return 0;\n"
     "}\n"
+    "/* Settle one push the way the adapter's C did: volume never touches a mask. */\n"
+    "static void settle(uint64_t *a,uint64_t *p,uint64_t m,int vel,int rc) {\n"
+    "  if (vel) return;\n"
+    "  if (rc==0) { *a&=~m; *p&=~m; } else *p|=m;\n"
+    "}\n"
     "static int dispatch(void) {\n"
-    "  int rcs[]={0,-1,-2,-3,-4,7};\n"
-    "  for (int i=0;i<600;i++) {\n"
-    "    uint64_t a=rnd(), p=rnd(), bm=rnd(), pvs=rnd(); int vel=i&1, rc=rcs[rnd()%6]; int64_t cnt=1+rnd()%4, j=rnd()%4;\n"
-    "    uint64_t st[2]={a,p}, ra=a, rp=p;\n"
-    "    int retry=0;\n"
-    "    if (!vel && rc==0) { ra&=~bm; rp&=~bm; }\n"
-    "    else if (rc==-2 && cnt>1) retry=1;\n"
-    "    else if (!vel) rp|=bm;\n"
-    "    CHK(adsp_s_clap_batch_rc((uint8_t*)st,16,vel,rc,cnt,(int64_t)bm)==retry && st[0]==ra && st[1]==rp);\n"
-    "    uint64_t bit=1ull<<((pvs>>(j*8))&63);\n"
-    "    if (!vel) { if (rc==0) { ra&=~bit; rp&=~bit; } else rp|=bit; }\n"
-    "    CHK(adsp_s_clap_single_rc((uint8_t*)st,16,(int64_t)pvs,j,vel,rc)==0 && st[0]==ra && st[1]==rp);\n"
-    "    uint64_t m=rnd(), orig=m; int64_t np=rnd()%70;\n"
-    "    int64_t want=-1; uint64_t rm=m;\n"
-    "    while (rm) { int64_t v=__builtin_ctzll(rm); rm&=rm-1; if (v<np) { want=v; break; } }\n"
-    "    CHK(adsp_s_clap_slot_next((uint8_t*)&m,8,np)==want && m==rm);\n"
-    "    (void)orig;\n"
+    "  const int rcs[]={0,-1,-2,-3,-4,7,0,-2};\n"
+    "  for (int i=0;i<900;i++) {\n"
+    "    uint64_t a=rnd(), p=rnd(), seq[160]; int answer[160], n=0, vel=i&1;\n"
+    "    int64_t vc=i%5?1+(int64_t)(rnd()%64):64;\n"
+    "    uint64_t todo=(i%7?rnd():~0ull)&(vc==64?~0ull:(1ull<<vc)-1), ra=a, rp=p;\n"
+    "    for (int k=0;k<160;k++) answer[k]=i%11==0?-2:rcs[rnd()%8];\n"
+    "    /* The original dispatch: groups of four, and singles only after a refused group. */\n"
+    "    for (uint64_t rem=todo;rem;) {\n"
+    "      uint64_t g=0; int cnt=0;\n"
+    "      for (;rem && cnt<4;cnt++) { g|=rem&-rem; rem&=rem-1; }\n"
+    "      int rc=answer[n]; seq[n++]=g;\n"
+    "      if (rc!=-2 || cnt<2) { settle(&ra,&rp,g,vel,rc); continue; }\n"
+    "      for (;g;g&=g-1) { rc=answer[n]; seq[n++]=g&-g; settle(&ra,&rp,g&-g,vel,rc); }\n"
+    "    }\n"
+    "    uint64_t st[6]={(uint64_t)vel,todo,0,0,0,(uint64_t)(i%3)};\n"
+    "    vs_seed(a,p);\n"
+    "    for (int k=0;k<n;k++) CHK((uint64_t)vs_step(st,vc,k?answer[k-1]:-3)==seq[k]);\n"
+    "    CHK(vs_step(st,vc,n?answer[n-1]:0)==0 && vs_same(ra,rp));\n"
+    "    uint64_t m=i%9?rnd()&rnd():0; int64_t np=rnd()%70, want=-1;\n"
+    "    for (int64_t v=0;v<64 && v<np;v++) if (m>>v&1) { want=v; break; }\n"
+    "    CHK(adsp_s_clap_slot_next((int64_t)m,np)==want);\n"
     "  }\n"
-    "  uint64_t m=1ull<<10; CHK(adsp_s_clap_slot_next((uint8_t*)&m,8,10)==-1 && m==0);\n"
-    "  m=(1ull<<10)|(1ull<<40); CHK(adsp_s_clap_slot_next((uint8_t*)&m,8,64)==10 && m==(1ull<<40));\n"
+    "  CHK(adsp_s_clap_slot_next(0,70)==-1 && adsp_s_clap_slot_next(1ll<<10,10)==-1);\n"
+    "  CHK(adsp_s_clap_slot_next((1ll<<10)|(1ll<<40),64)==10 && adsp_s_clap_slot_next(INT64_MIN,64)==63);\n"
     "  return 0;\n"
     "}\n"
     "static int prefix(void) {\n"
@@ -350,34 +386,21 @@
     "static int guards(void) {\n"
     "  uint32_t nm[7]; mk_nm(nm,64,1000,10,2,1);\n"
     "  /* Short slices refuse before they read, with the caller's words left alone. */\n"
-    "  uint64_t st[6]={~0ull,~0ull,1,0,16,(uint64_t)-1};\n"
-    "  CHK(adsp_s_clap_drain_step((uint8_t*)st,47,(const uint8_t*)nm,28,0)==-1 && st[2]==1);\n"
-    "  CHK(adsp_s_clap_drain_step((uint8_t*)st,48,(const uint8_t*)nm,27,0)==-1 && st[2]==1);\n"
-    "  uint64_t pair[2]={5,9};\n"
-    "  CHK(adsp_s_clap_batch_rc((uint8_t*)pair,15,0,-2,4,3)==0 && pair[0]==5 && pair[1]==9);\n"
-    "  uint64_t m=1;\n"
-    "  CHK(adsp_s_clap_slot_next((uint8_t*)&m,7,64)==-1 && m==1);\n"
+    "  static uint64_t vs[131]; vs[0]=5; vs[1]=9;\n"
+    "  uint64_t st[6]={2,1,0,0,0,16};\n"
+    "  CHK(adsp_s_clap_voice_step((uint8_t*)st,47,(uint8_t*)vs,1048,64,0)==0 && st[1]==1 && st[2]==0);\n"
+    "  CHK(adsp_s_clap_voice_step((uint8_t*)st,48,(uint8_t*)vs,1047,64,0)==0 && st[1]==1 && st[2]==0);\n"
+    "  CHK(vs[0]==5 && vs[1]==9);\n"
     "  CHK(adsp_s_clap_ev_action(2,(const uint8_t*)nm,27)==0);\n"
     "  CHK(adsp_s_clap_suffix_plan(5000,(const uint8_t*)nm,27)==0);\n"
     "  CHK(adsp_s_clap_gate_id((const uint8_t*)nm,28,-1)==-1);\n"
     "  CHK(adsp_s_clap_gate_id((const uint8_t*)nm,28,64)==-1);\n"
-    "  /* A batch entry outside the packed voice word changes nothing. */\n"
-    "  const int64_t bad_j[]={-1,8,9,99};\n"
-    "  for (unsigned i=0;i<4;i++) {\n"
-    "    uint64_t b[2]={0,0};\n"
-    "    CHK(adsp_s_clap_single_rc((uint8_t*)b,16,0x0706050403020100ll,bad_j[i],0,-3)==0 && b[0]==0 && b[1]==0);\n"
-    "  }\n"
-    "  uint64_t b[2]={0,0};\n"
-    "  CHK(adsp_s_clap_single_rc((uint8_t*)b,16,(int64_t)(7ull<<56),7,0,-3)==0 && b[1]==(1ull<<7));\n"
-    "  /* The drain settles voice 63, refuses a current voice past the mask, and doesn't wrap a\n"
-    "     drained count that arrived at the largest signed value. */\n"
-    "  uint64_t d[6]={1ull<<63,1ull<<63,0,0,16,63};\n"
-    "  CHK(adsp_s_clap_drain_step((uint8_t*)d,48,(const uint8_t*)nm,28,0)==-1 && d[0]==0 && d[1]==0 && d[3]==1);\n"
-    "  uint64_t c[6]={~0ull,~0ull,1,0,16,64};\n"
-    "  CHK(adsp_s_clap_drain_step((uint8_t*)c,48,(const uint8_t*)nm,28,0)==-1);\n"
-    "  uint64_t h[6]={3,3,2,(uint64_t)INT64_MAX,16,0};\n"
-    "  CHK(adsp_s_clap_drain_step((uint8_t*)h,48,(const uint8_t*)nm,28,0)==-1);\n"
-    "  CHK(h[0]==2 && h[1]==2 && h[2]==2 && h[3]==(uint64_t)INT64_MAX);\n"
+    "  /* The drain settles voice 63, and a landed count that arrives at the largest signed value\n"
+    "     still ends the drain instead of wrapping into a fresh budget. */\n"
+    "  uint64_t d[6]={2,0,1ull<<63,0,0,16}; vs[0]=vs[1]=1ull<<63;\n"
+    "  CHK(adsp_s_clap_voice_step((uint8_t*)d,48,(uint8_t*)vs,1048,64,0)==0 && vs[0]==0 && vs[1]==0 && d[4]==1);\n"
+    "  uint64_t h[6]={2,2,1,0,(uint64_t)INT64_MAX,16}; vs[0]=vs[1]=3;\n"
+    "  CHK(adsp_s_clap_voice_step((uint8_t*)h,48,(uint8_t*)vs,1048,64,0)==0 && vs[0]==2 && vs[1]==2);\n"
     "  return 0;\n"
     "}\n"
     "static int actions(void) {\n"

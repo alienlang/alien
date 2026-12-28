@@ -6,9 +6,9 @@
 (extern-c compare "memcmp" ((a c-ptr) (b c-ptr) (size u64)) -> i32)
 
 (extern-c aa-init "adsp_s_sh_aa_ctx_init"
-  ((ctx c-ptr) (size i64) (vt c-ptr) (vs i64) (hs i64) (io i64) (vr i64) (slab i64) (mf i64) (stats i64)) -> i64)
+  ((ctx c-ptr) (size i64) (vt c-ptr) (vs i64) (hs i64) (io i64) (vr u64) (slab i64) (mf i64) (stats i64)) -> i64)
 (extern-c ca-init "adsp_s_sh_ca_ctx_init"
-  ((ctx c-ptr) (size i64) (vt c-ptr) (vs i64) (hs i64) (io i64) (vr i64) (slab i64) (mf i64) (stats i64)) -> i64)
+  ((ctx c-ptr) (size i64) (vt c-ptr) (vs i64) (hs i64) (io i64) (vr u64) (slab i64) (mf i64) (stats i64)) -> i64)
 (extern-c aa-mgr "adsp_s_sh_aa_mgr_init" ((mgr c-ptr) (n i64) (ops c-ptr) (os i64) (hs i64) (v i64) (q i64) (w i64)) -> i64)
 (extern-c ca-mgr "adsp_s_sh_ca_mgr_init" ((mgr c-ptr) (n i64) (ops c-ptr) (os i64) (hs i64) (v i64) (q i64)) -> i64)
 (extern-c aa-dup-init "adsp_s_sh_aa_dup_ctx_init"
@@ -34,9 +34,9 @@
 (extern-c send-account "adsp_s_sh_ca_dup_send_acct" ((v c-ptr) (st c-ptr) (n i64) (done i64)) -> i64)
 (extern-c default-info "adsp_s_sh_aa_default_info" ((info c-ptr) (n i64) (rs i64) (h i64)) -> i64)
 
-;; Pack fixtures that fit Alien i64. The runner's C caller covers bit 31 of the high word.
-(def- pack ((lo i64) (hi i64)) -> i64
-  (fx+ lo (fxshl hi 32)))
+;; Pass the two packed words as raw C ABI bits, including bit 63.
+(def- pack ((lo i64) (hi i64)) -> int
+  (+ lo (* hi 4294967296)))
 
 ;; Write or compare sequential words, including the sentinels beyond each output.
 (def- write32 ((p int) (xs (list i64))) -> i64 !ffi
@@ -78,6 +78,15 @@
         (ffi-memset (+ ref 40) 37 144)
         (fx+ aa (check (and (= (ca-init ctx 280 vt 144 hs io vr 111 32 222) 0)
                             (= (compare ctx ref 288) 0)) "CoreAudio core init and extra outputs"))))))
+
+;; Check a high-word sign bit through the packed i64 C ABI.
+(def- packed-high-word ((ctx int) (vt int)) -> i64 (!ffi !io)
+  (let ((rate 2147579648) (hs (pack 64 2)) (io (pack 3 4)))
+    (check (and (= (aa-init ctx 264 vt 144 hs io (pack 1 rate) 111 32 222) 0)
+                (= (ffi-read-u32 ctx 196) rate)
+                (= (ca-init ctx 280 vt 144 hs io (pack 1 rate) 111 32 222) 0)
+                (= (ffi-read-u32 ctx 32) rate))
+           "sample rate with high bit set in packed C arguments")))
 
 ;; AAudio and CoreAudio manager defaults, explicit timeouts, copy extent and absent ops.
 (def- managers ((mgr int) (ref int) (ops int)) -> i64 (!ffi !io)
@@ -312,11 +321,11 @@
   (let* ((ref (+ p 512)) (vt (+ p 1024)) (ops (+ p 1280)) (ptrs (+ p 1408))
          (st (+ p 1536)) (ilv (+ p 1664)) (pl (+ p 1792)) (last (+ p 1920)) (val (+ p 1952))
          (ins (+ p 2048)) (outs (+ p 2368)) (ib (+ p 2496)) (ob (+ p 3072))
-         (a (core-inits p ref vt)) (b (managers p ref ops)) (c (duplex-inits p ref vt ops ptrs))
+         (a (core-inits p ref vt)) (packed (packed-high-word p vt)) (b (managers p ref ops)) (c (duplex-inits p ref vt ops ptrs))
          (d (gates-and-validity p st ilv)) (e (aa-chunks p ins outs pl ilv))
          (f (ca-chunks p ins outs ib ob)) (g (duplex-chunks p ins outs ob))
          (h (finish-blocks ilv pl st last val)) (i (account-and-info st val p ref)))
-    (+ a b c d e f g h i)))
+    (+ a packed b c d e f g h i)))
 
 (def main () -> i64 (!ffi !io)
   (let ((p (alloc 1 3200)))

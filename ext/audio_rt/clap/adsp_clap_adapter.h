@@ -488,41 +488,31 @@ static inline int64_t adsp_s_clap_param_bytes(int64_t has, int64_t pc) { return 
 static inline int64_t adsp_s_clap_activate_ok(int64_t ci, int64_t co, int64_t mf) { return (uint32_t)ci <= 32u && (uint32_t)co <= 32u && (uint32_t)mf; }
 static inline int64_t adsp_s_clap_scratch_floats(int64_t ch, int64_t mf) { return (int64_t)((uint64_t)(uint32_t)ch * (uint32_t)mf); }
 static inline int64_t adsp_s_clap_gate_id(const uint8_t *nm, int64_t nl, int64_t v) {
-  if (nl < 28 || v < 0 || v >= 64) return -1;
+  if (nl < 28 || v < 0 || v >= 64 || v >= (int64_t)adsp_s_w32_ru32(nm, 0)) return -1;
   return (uint32_t)(adsp_s_w32_ru32(nm, 4) + (uint32_t)v * adsp_s_w32_ru32(nm, 8) + adsp_s_w32_ru32(nm, 12));
 }
-static inline int64_t adsp_s_clap_drain_step(uint8_t *st, int64_t sl, const uint8_t *nm, int64_t nl, int64_t rc) {
-  if (sl < 48 || nl < 28) return -1;
-  uint64_t pnd = adsp_s_w32_ru64(st, 0), act = adsp_s_w32_ru64(st, 8), scan = adsp_s_w32_ru64(st, 16);
-  int64_t drained = (int64_t)adsp_s_w32_ru64(st, 24), cur = (int64_t)adsp_s_w32_ru64(st, 40), answer = -1;
-  if (cur >= 0) {
-    if (rc != 0 || cur >= 64) return -1;
-    pnd &= ~(1ull << cur); act &= ~(1ull << cur); drained += drained < INT64_MAX; cur = -1;
+static inline int64_t adsp_s_clap_voice_step(uint8_t *st, int64_t sl, uint8_t *vs, int64_t vl, int64_t vc, int64_t rc) {
+  uint64_t w[6], mode, last, valid, left; /* {mode, todo, group, retry, landed, ring capacity} */
+  if (sl < 48 || vl < 1048) return 0;
+  memcpy(w, st, 48); mode = w[0]; last = w[2]; w[2] = 0u;
+  if (last && rc == 0) {
+    ++w[4];
+    if (mode != 1u) { adsp_s_w32_as64(vs, 0, adsp_s_w32_al64(vs, 0) & ~last); adsp_s_w32_as64(vs, 8, adsp_s_w32_al64(vs, 8) & ~last); }
+  } else if (last && mode == 2u) w[1] = 0u;
+  else if (last && rc == -2 && (last & (last - 1u))) w[3] = last;
+  else if (last && mode == 0u) adsp_s_w32_as64(vs, 8, adsp_s_w32_al64(vs, 8) | last);
+  if (w[3]) { w[2] = w[3] & (0u - w[3]); w[3] &= w[3] - 1u; }
+  else if (mode != 2u || w[4] < (uint64_t)adsp_s_clap_cap_u32((int64_t)w[5], 16)) {
+    valid = w[1] & (vc >= 64 ? ~0ull : (vc <= 0 ? 0u : (1ull << vc) - 1u));
+    if (mode == 2u && !valid && w[1]) adsp_s_w32_as64(vs, 8, adsp_s_w32_al64(vs, 8) & ~w[1]);
+    left = valid & (valid - 1u);
+    if (mode != 2u) { left &= left - 1u; left &= left - 1u; left &= left - 1u; }
+    w[2] = valid ^ left; w[1] = w[2] ? w[1] ^ w[2] : 0u;
   }
-  int64_t budget = adsp_s_clap_cap_u32((int64_t)adsp_s_w32_ru64(st, 32), 16), vc = adsp_s_clap_cap_u32(adsp_s_w32_ru32(nm, 0), 64);
-  while (scan && drained < budget && answer < 0) {
-    int64_t v = adsp_s_clap_ctz64((int64_t)scan); scan &= scan - 1u;
-    if (v >= vc) pnd &= ~(1ull << v); else { cur = v; answer = adsp_s_clap_gate_id(nm, nl, v); }
-  }
-  adsp_s_w32_wu64(st, 0, pnd); adsp_s_w32_wu64(st, 8, act); adsp_s_w32_wu64(st, 16, scan);
-  adsp_s_w32_wu64(st, 24, (uint64_t)drained); adsp_s_w32_wu64(st, 40, (uint64_t)cur); return answer;
+  memcpy(st, w, 48); return (int64_t)w[2];
 }
-static inline int64_t adsp_s_clap_batch_rc(uint8_t *st, int64_t sl, int64_t is_vel, int64_t rc, int64_t cnt, int64_t bm) {
-  if (sl < 16) return 0;
-  if (rc == -2 && cnt > 1) return 1;
-  if (!is_vel && rc == 0) { adsp_s_w32_wu64(st, 0, adsp_s_w32_ru64(st, 0) & ~(uint64_t)bm); adsp_s_w32_wu64(st, 8, adsp_s_w32_ru64(st, 8) & ~(uint64_t)bm); }
-  else if (!is_vel) adsp_s_w32_wu64(st, 8, adsp_s_w32_ru64(st, 8) | (uint64_t)bm);
-  return 0;
-}
-static inline int64_t adsp_s_clap_single_rc(uint8_t *st, int64_t sl, int64_t pvs, int64_t j, int64_t is_vel, int64_t rc) {
-  if (j < 0 || j > 7) return 0;
-  return adsp_s_clap_batch_rc(st, sl, is_vel, rc, 1, (int64_t)(1ull << (((uint64_t)pvs >> (j * 8)) & 63u)));
-}
-static inline int64_t adsp_s_clap_slot_next(uint8_t *mask, int64_t ml, int64_t np) {
-  if (ml < 8) return -1;
-  uint64_t m = adsp_s_w32_ru64(mask, 0); int64_t answer = -1;
-  while (m && answer < 0) { int64_t v = adsp_s_clap_ctz64((int64_t)m); m &= m - 1u; if (v < np) answer = v; }
-  adsp_s_w32_wu64(mask, 0, m); return answer;
+static inline int64_t adsp_s_clap_slot_next(int64_t mask, int64_t np) {
+  int64_t v = adsp_s_clap_ctz64(mask); return mask && v < np ? v : -1;
 }
 static inline int64_t adsp_s_clap_first_event(int64_t time, int64_t frames, int64_t chunk) {
   if (time < 0 || !frames) return -1;

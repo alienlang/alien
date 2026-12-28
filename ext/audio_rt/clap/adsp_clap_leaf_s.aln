@@ -2,12 +2,44 @@
 ;;; CLAP v1.2 adapter in `adsp_clap_adapter.c`. Parameter clamping, the parameter hash table, voice
 ;;; allocation, event decode and descriptor packing already live in `lib/audio_rt/adsp_native_leaf_s.aln`
 ;;; and `ext/audio_rt/native/adsp_plugin_leaf_s.aln`; this module owns what was left between those leaves:
-;;; count and channel bounds, pending note-off drain, note-batch result transitions, dirty slots,
-;;; event scheduling, suffix planning, and extension and port classification. C keeps the vtable and
-;;; host callbacks, allocation, shared atomics, buffer copies, and text conversion.
+;;; count and channel bounds, voice push scheduling with its atomic mask updates, dirty slots, event
+;;; scheduling, suffix planning, and extension and port classification. C keeps the vtable and host
+;;; callbacks, allocation, the active-context and dirty-mask atomics, buffer copies, and text conversion.
 ;;; Objects compile with `--alien-s --hidden -O2 --verify-ir`, and the verifier inside `--verify-ir` runs
 ;;; its strict unprivileged policy. `--emit-header adsp_clap_leaf_s.h` generates the only C declaration;
-;;; `_WIN32`, which has no Typed Alien-S object yet, uses the inline copies in the adapter header.
+;;; default `_WIN32` builds use the inline copies in the adapter header. Records are named layouts read with
+;;; `field-get`, not `(ptr S)` or `field-at`, because the Windows COFF target rejects those two.
+
+;; `struct adsp_note_map` from `adsp_abi.h`: where each voice's parameters sit in the kernel's id space.
+(struct-layout NoteMap
+  (voice_count u32)
+  (base_param_id u32)
+  (param_stride u32)
+  (gate_off u32)
+  (freq_off u32)
+  (vel_off u32)
+  (pitch_unit u32))
+
+;; `struct adsp_clap_voices` from the adapter. Both masks are shared with diagnostic readers on other
+;; threads, so only atomics touch them; the audio thread is their one writer.
+(struct-layout ClapVoices
+  (active_mask u64)
+  (pending_off_mask u64)
+  (age_counter u64)
+  (age (array u64 64))
+  (note_id (array i32 64))
+  (key (array i16 64))
+  (ch (array i16 64)))
+
+;; One voice push in progress, six words the caller seeds as {mode, todo, 0, 0, 0, ring capacity}.
+;; Mode 0 ends notes, 1 changes their volume, and 2 drains note-offs an earlier call left pending.
+(struct-layout VoicePush
+  (mode u64)
+  (todo u64)
+  (group u64)
+  (retry u64)
+  (landed u64)
+  (ring_cap u64))
 
 ;; The smaller of two counts, each taken at its C `uint32_t` width. Every adapter ceiling goes through
 ;; this leaf, from 64 parameters or voices to a chunk of at most `max_frames`.
@@ -34,77 +66,86 @@
 (def adsp_s_clap_scratch_floats ((ch i64) (max_frames i64)) -> i64
   (return (* (bit-and ch 4294967295) (bit-and max_frames 4294967295))))
 
-;; Gate parameter id of voice `v` in a 28-byte note map, with the C code's 32-bit wraparound, or -1
-;; when there is no note map to read.
+;; Gate parameter id of voice `v` in a note map, with the C code's 32-bit wraparound, or -1 past the
+;; map's voices, past 64, or when there is no note map to read. Callers count up from 0 until -1.
 (def adsp_s_clap_gate_id ((nm (slice u8)) (v i64)) -> i64
-  (if (or (< (len nm) 28) (< v 0) (>= v 64)) (return -1))
-  (return (bit-and (+ (+ (load-u32 nm 4) (* v (load-u32 nm 8))) (load-u32 nm 12)) 4294967295)))
+  (if (or (< (len nm) (sizeof NoteMap)) (< v 0) (>= v 64) (>= v (field-get NoteMap voice_count nm 0))) (return -1))
+  (return (bit-and (+ (+ (field-get NoteMap base_param_id nm 0) (* v (field-get NoteMap param_stride nm 0)))
+                      (field-get NoteMap gate_off nm 0))
+                   4294967295)))
 
-;; One step of the pending note-off drain, which runs before ordinary events in every chunk. The state
-;; is six words the caller seeds as pending, active, scan = pending, drained = 0, ring capacity, and
-;; current = -1. Each call first settles the previous push: success clears that voice from both masks,
-;; while a refusal ends the drain with the rest still pending. The step then drops voices the note map
-;; doesn't cover and returns the next gate id to push, or -1 when the scan or the budget of
-;; min(ring capacity, 16) runs out. Voices past the map keep their pending bit when the budget stops
-;; the scan first, exactly as the C loop left them.
-(def adsp_s_clap_drain_step ((st (slice u8 mut)) (nm (slice u8)) (rc i64)) -> i64
-  (if (or (< (len st) 48) (< (len nm) 28)) (return -1))
-  (let ((pending i64 (load-u64 st 0)) (active i64 (load-u64 st 8)) (scan i64 (load-u64 st 16))
-        (drained i64 (load-u64 st 24)) (cur i64 (load-u64 st 40)) (answer i64 -1))
-    (if (>= cur 0)
+;; Settle a group the kernel refused with `rc`. A group refused as an argument error (-2) is retried voice
+;; by voice, any other refused note-off stays pending, a refused drain stops with the rest still
+;; pending, and volume just moves on. This path is rare, so the landed one stays inline in the step.
+(def- clap-voice-refused ((st (slice u8 mut)) (vs (slice u8 mut)) (group i64) (rc i64)) -> i64
+  (let ((mode i64 (field-get VoicePush mode st 0)))
+    (if (= mode 2)
+      (progn (field-put! VoicePush todo st 0 0) (return 0)))
+    (if (and (= rc -2) (!= (bit-and group (- group 1)) 0))
+      (progn (field-put! VoicePush retry st 0 group) (return 0)))
+    (if (= mode 0)
+      (atomic-store-rel-u64! vs (offsetof ClapVoices pending_off_mask)
+                             (bit-or (atomic-load-acq-u64 vs (offsetof ClapVoices pending_off_mask)) group)))
+    (return 0)))
+
+;; Take the next fresh group from `todo`: up to four voices, or one for a drain, whose pushes stop at
+;; min(ring capacity, 16). A drain that still has budget once the voices the note map covers are done
+;; also forgets pending voices past the map, since no gate id exists for them. Clearing the lowest set
+;; bit of 0 gives 0, so a group of fewer than four voices needs no test.
+(def- clap-voice-take ((st (slice u8 mut)) (vs (slice u8 mut)) (vc i64)) -> i64
+  (let* ((drain i64 (if (= (field-get VoicePush mode st 0) 2) 1 0))
+         (todo i64 (field-get VoicePush todo st 0))
+         (valid i64 (if (>= vc 64) todo (if (<= vc 0) 0 (bit-and todo (- (shl 1 vc) 1)))))
+         (left i64 (bit-and valid (- valid 1))))
+    (if (= drain 0)
       (progn
-        (if (or (!= rc 0) (>= cur 64)) (return -1))
-        (set! pending (bit-and pending (bit-not (shl 1 cur))))
-        (set! active (bit-and active (bit-not (shl 1 cur))))
-        (set! drained (if (< drained 9223372036854775807) (+ drained 1) drained))
-        (set! cur -1)))
-    (let ((budget i64 (call-leaf adsp_s_clap_cap_u32 (load-u64 st 32) 16))
-          (vc i64 (call-leaf adsp_s_clap_cap_u32 (load-u32 nm 0) 64)))
-      (while (and (!= scan 0) (< drained budget) (< answer 0))
-        (let ((v i64 (ctz scan)))
-          (set! scan (bit-and scan (- scan 1)))
-          (if (>= v vc)
-            (set! pending (bit-and pending (bit-not (shl 1 v))))
-            (progn (set! cur v) (set! answer (call-leaf adsp_s_clap_gate_id nm v)))))))
-    (put-u64! st 0 pending)
-    (put-u64! st 8 active)
-    (put-u64! st 16 scan)
-    (put-u64! st 24 drained)
-    (put-u64! st 40 cur)
-    (return answer)))
+        (set! left (bit-and left (- left 1)))
+        (set! left (bit-and left (- left 1)))
+        (set! left (bit-and left (- left 1))))
+      (progn
+        (if (u>= (field-get VoicePush landed st 0)
+                 (call-leaf adsp_s_clap_cap_u32 (field-get VoicePush ring_cap st 0) 16))
+          (return 0))
+        (if (and (= valid 0) (!= todo 0))
+          (atomic-store-rel-u64! vs (offsetof ClapVoices pending_off_mask)
+                                 (bit-and (atomic-load-acq-u64 vs (offsetof ClapVoices pending_off_mask))
+                                          (bit-not todo))))))
+    (let ((group i64 (bit-xor valid left)))
+      (field-put! VoicePush todo st 0 (if (= group 0) 0 (bit-xor todo group)))
+      (return group))))
 
-;; Settle one note-mask batch push in the two-word active and pending state. The result is 1 only when
-;; the caller must retry the batch as singles, which happens when the kernel refuses a multi-event
-;; group as an argument error. A refused note-off stays pending, a landed one leaves both masks, and
-;; note-expression volume never touches either mask.
-(def adsp_s_clap_batch_rc ((st (slice u8 mut)) (is_vel i64) (rc i64) (cnt i64) (bmask i64)) -> i64
-  (if (< (len st) 16) (return 0))
-  (if (and (= rc -2) (> cnt 1)) (return 1))
-  (if (= is_vel 0)
-    (if (= rc 0)
-      (progn (put-u64! st 0 (bit-and (load-u64 st 0) (bit-not bmask)))
-             (put-u64! st 8 (bit-and (load-u64 st 8) (bit-not bmask))))
-      (put-u64! st 8 (bit-or (load-u64 st 8) bmask))))
-  (return 0))
+;; One step of a voice push. Settles the group the last call returned with the kernel's `rc`, then
+;; returns the mask of voices to push next, or 0 when the push is done. A landed note-off leaves both
+;; masks. A refused group's voices come back one at a time, lowest first, before any fresh group.
+;; `rc` is ignored on the first call.
+(def adsp_s_clap_voice_step ((st (slice u8 mut)) (vs (slice u8 mut)) (vc i64) (rc i64)) -> i64
+  (if (or (< (len st) (sizeof VoicePush)) (< (len vs) (sizeof ClapVoices))) (return 0))
+  (let ((last i64 (field-get VoicePush group st 0)))
+    (if (!= last 0)
+      (if (!= rc 0)
+        (call-leaf clap-voice-refused st vs last rc)
+        (progn
+          (field-put! VoicePush landed st 0 (+ (field-get VoicePush landed st 0) 1))
+          (if (!= (field-get VoicePush mode st 0) 1)
+            (let ((keep i64 (bit-not last))
+                  (active i64 (atomic-load-acq-u64 vs (offsetof ClapVoices active_mask)))
+                  (pending i64 (atomic-load-acq-u64 vs (offsetof ClapVoices pending_off_mask))))
+              (atomic-store-rel-u64! vs (offsetof ClapVoices active_mask) (bit-and active keep))
+              (atomic-store-rel-u64! vs (offsetof ClapVoices pending_off_mask) (bit-and pending keep))))))))
+  (let ((retry i64 (field-get VoicePush retry st 0)) (group i64 0))
+    (if (= retry 0)
+      (set! group (call-leaf clap-voice-take st vs vc))
+      (progn
+        (set! group (bit-and retry (neg retry)))
+        (field-put! VoicePush retry st 0 (bit-xor retry group))))
+    (field-put! VoicePush group st 0 group)
+    (return group)))
 
-;; Settle entry `j` of a batch the caller retried as singles. The packed voice word carries one voice
-;; per byte, and the transition matches the batch one: landed note-offs leave both masks, refused
-;; ones stay pending, and volume changes neither.
-(def adsp_s_clap_single_rc ((st (slice u8 mut)) (pvs i64) (j i64) (is_vel i64) (rc i64)) -> i64
-  (if (or (< j 0) (> j 7)) (return 0))
-  (return (call-leaf adsp_s_clap_batch_rc st is_vel rc 1 (shl 1 (bit-and (shr pvs (shl j 3)) 63)))))
-;; Pop the lowest dirty parameter slot below `np` from a one-word mask, or -1 when none remains. Bits
-;; at or past `np` stay in the mask while a lower slot is returned, because a refused push puts the
-;; whole remainder back; they fall away only once no lower slot is left.
-(def adsp_s_clap_slot_next ((mask (slice u8 mut)) (np i64)) -> i64
-  (if (< (len mask) 8) (return -1))
-  (let ((m i64 (load-u64 mask 0)) (answer i64 -1))
-    (while (and (!= m 0) (< answer 0))
-      (let ((v i64 (ctz m)))
-        (set! m (bit-and m (- m 1)))
-        (if (< v np) (set! answer v))))
-    (put-u64! mask 0 m)
-    (return answer)))
+;; Lowest dirty parameter slot below `np` in a mask, or -1 when none is left. The caller clears the bit
+;; only after the push lands, so a refusal still holds the refused slot and the whole remainder.
+(def adsp_s_clap_slot_next ((mask i64) (np i64)) -> i64
+  (let ((v i64 (ctz mask)))
+    (return (if (and (!= mask 0) (< v np)) v -1))))
 
 ;; Clamp a host timestamp to the block and flag it if it belongs to chunk zero.
 ;; -1 records an absent header. The low 32 bits are the cache entry for a split block.
@@ -172,15 +213,20 @@
         (set! next (+ next 1)))
       (return (bit-or (shl count 32) (bit-or (shl next 16) start))))))
 
+;; Whether a slice holds a note map with at least one voice. An absent map arrives as an empty slice.
+(def- clap-has-voices ((nm (slice u8))) -> i64
+  (if (< (len nm) (sizeof NoteMap)) (return 0))
+  (return (if (= (field-get NoteMap voice_count nm 0) 0) 0 1)))
+
 ;; What a decoded host event asks for, given the note map (an empty slice when the plugin has none):
 ;; 1 sets a parameter, 2 starts a note, 3 ends the matched voices, and 4 changes their volume. Notes
 ;; need a note map with voices, volume also needs a velocity parameter, and everything else is 0.
 (def adsp_s_clap_ev_action ((kind i64) (nm (slice u8))) -> i64
   (if (= kind 1) (return 1))
-  (if (or (< (len nm) 28) (= (load-u32 nm 0) 0)) (return 0))
+  (if (= (call-leaf clap-has-voices nm) 0) (return 0))
   (if (= kind 2) (return 2))
   (if (= kind 3) (return 3))
-  (if (and (= kind 4) (!= (load-u32 nm 20) 4294967295)) (return 4))
+  (if (and (= kind 4) (!= (field-get NoteMap vel_off nm 0) 4294967295)) (return 4))
   (return 0))
 
 ;; Plan the note-off scan past the 256-event prefix as a limit plus an overflow bit at 2^32, or 0 when
@@ -188,7 +234,7 @@
 ;; 2048 a note-off may hide anywhere, so the overflow bit tells the caller to arm every active voice.
 (def adsp_s_clap_suffix_plan ((in_count i64) (nm (slice u8))) -> i64
   (let ((n i64 (bit-and in_count 4294967295)))
-    (if (or (<= n 256) (< (len nm) 28) (= (load-u32 nm 0) 0)) (return 0))
+    (if (or (<= n 256) (= (call-leaf clap-has-voices nm) 0)) (return 0))
     (return (bit-or (call-leaf adsp_s_clap_cap_u32 n 2048) (if (> n 2048) 4294967296 0)))))
 
 ;; Advance a state stream by the `n` bytes a host callback reports, or -1 when it reports no progress

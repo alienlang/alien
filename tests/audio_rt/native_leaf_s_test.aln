@@ -189,90 +189,406 @@
                     (progn (print "[SKIP] native_leaf_s_test (AArch64 disasm): no AArch64-capable objdump found") 1)))))
     (if (or (fx< x64-r 0) (fx< a64-r 0)) -1 (fx+ x64-r a64-r))))
 
-;; Emit the exact 0.5-ULP 128-entry MIDI Hz golden check. The AUv3 machine carries the same
-;; formula in the plugin leaf module, and plugin_shim_test pins that copy against this table.
-(def- midi-golden-c () -> str
-  (cat
-    "static int test_midi_golden_128(void) {\n"
-    "  static const uint64_t b12[12] = {\n"
-    "    0x40205a0250c2b956ull, 0x402152ec0e758e6full, 0x40225aa2e3af0b21ull, 0x4023720820155764ull,\n"
-    "    0x40249a0a791e127bull, 0x4025d3a6d600cabcull, 0x40271fe927ca0de9ull, 0x40287fed4e47adffull,\n"
-    "    0x4029f4e00a91d08eull, 0x402b800000000000ull, 0x402d229ec465c8a2ull, 0x402ede22007f791aull};\n"
-    "  CHK(adsp_s_clap_midi_hz_bits(-50) == (int64_t)b12[0] && adsp_s_clap_midi_hz_bits(999) == (int64_t)(b12[7] + (10ull << 52)), 70);\n"
-    "  for (int k = 0; k < 128; k++) {\n"
-    "    uint64_t want = b12[k % 12] + ((uint64_t)(k / 12) << 52);\n"
-    "    uint64_t got = (uint64_t)adsp_s_clap_midi_hz_bits(k);\n"
-    "    CHK(got == want, 71);\n"
-    "    double hz = b2f(got), ref = 440.0 * pow(2.0, ((double)k - 69.0) / 12.0);\n"
-    "    CHK(fabs(hz - ref) <= 1e-11 * ref, 72);\n"
-    "    if (k < 116) CHK(b2f((uint64_t)adsp_s_clap_midi_hz_bits(k + 12)) == 2.0 * hz, 73);\n"
-    "  }\n"
-    "  return 0;\n"
-    "}\n"))
+;; Transform fixture declarations in source order.
+(def- (map-list a b) ((f (fn (a) b !pure)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
 
-;; Emit C11 CLAP leaf edge-case test function `test_clap_leaves(void)` covering all 23 Typed Alien-S CLAP leaves
-;; (ctz64, NaN/Inf/-0.0/subnormal clamp, 128-note exact MIDI golden, O(1) LUT + dup first-match, local clamped return,
-;; voice steal + u64 age wrap, fail-closed note_mask_evs, state pack/apply, and CLAP 1.2 param flags == 32).
+;; Call the generated prototypes on native hosts and the original static-inline
+;; definitions under _WIN32. These signatures also declare the Alien FFI imports.
+(def- leaf-ffi-signatures () -> (list (list sym))
+  '(
+    (clap_ctz64 bits bits)
+    (clap_clamp_bits bits bits bits bits bits)
+    (clap_midi_hz_bits bits i64)
+    (clap_param_lut_build bits ro-bytes i64 bytes i64)
+    (clap_find_param_slot bits ro-bytes i64 i64)
+    (clap_param_store_slot bits ro-bytes i64 bytes i64 i64 bits)
+    (clap_state_pack bits bytes i64 ro-bytes i64 ro-bytes i64)
+    (clap_state_hdr_ok bits i64 i64 i64 i64)
+    (clap_state_apply bits ro-bytes i64 ro-bytes i64 bytes i64)
+    (clap_voices_reset bits bytes i64)
+    (clap_alloc_voice bits ro-bytes i64 i64)
+    (clap_voice_commit_on bits bytes i64 i64 i64 i64)
+    (clap_match_note bits ro-bytes i64 i64 i64 i64)
+    (clap_suffix_note_off bits bytes i64 i64 i64 i64)
+    (clap_note_on_evs bits ro-bytes i64 bytes i64 ro-words i64)
+    (clap_note_mask_evs bits ro-bytes i64 bytes i64 words i64)
+    (clap_validate_create bits i64 i64 i64 i64 i64)
+    (fifo_init signed bytes i64 i64 i64 i64)
+    (fifo_plan signed ro-bytes i64 i64 i64 i64 signed-words)
+    (swap_proc_validate signed bytes i64 ro-words ro-words i64)
+    (swap_proc_xfade_step bits bytes i64 i64 i64 bits)
+    (swap_proc_xfade_done signed bytes i64 bits)))
+
+;; Match the pointer types in the C headers, including const on the input spans.
+(def- leaf-c-type ((ty sym)) -> str
+  (case ty
+    (ro-bytes "const uint8_t *") (bytes "uint8_t *") (ro-words "const uint64_t *") (words "uint64_t *")
+    (signed-words "int64_t *")
+    (t "int64_t ")))
+
+;; Emit C parameters for a thin wrapper around a static-inline entry point.
+(def- leaf-c-params ((tys (list sym)) (i i64)) -> str
+  (if (null tys) ""
+    (cat (if (fx= i 0) "" ", ") (leaf-c-type (car tys)) "a" (str i)
+         (leaf-c-params (cdr tys) (fx+ i 1)))))
+
+;; Pass each wrapper argument through in C-ABI order.
+(def- leaf-c-args ((tys (list sym)) (i i64)) -> str
+  (if (null tys) ""
+    (cat (if (fx= i 0) "" ", ") "a" (str i) (leaf-c-args (cdr tys) (fx+ i 1)))))
+
+;; The Win32 implementations only exist in the C headers.
+(def- leaf-inline-thunks () -> str
+  (bytes-concat (map-list (lambda ((sig (list sym))) -> str
+    (let ((name (str (car sig))) (tys (cdr (cdr sig))))
+      (cat "int64_t leaf_test_" name "(" (leaf-c-params tys 0) ") { return adsp_s_" name
+           "(" (leaf-c-args tys 0) "); }\n"))) (leaf-ffi-signatures))))
+
+;; Check the exact C declarations even for entry points called directly from Alien.
+(def- leaf-c-prototype-checks () -> str
+  (bytes-concat (map-list (lambda ((sig (list sym))) -> str
+    (let ((name (cat "adsp_s_" (str (car sig)))) (tys (cdr (cdr sig))))
+      (cat "_Static_assert(_Generic(&" name ", int64_t (*)(" (leaf-c-params tys 0)
+           "): 1, default: 0), \"" name " C prototype\");\n"))) (leaf-ffi-signatures))))
+
+;; Construct matching FFI argument declarations.
+(def- leaf-ffi-args ((tys (list sym)) (i i64)) -> str
+  (if (null tys) ""
+    (cat "(a" (str i) " " (case (car tys) (i64 "i64") (bits "u64") (t "c-ptr")) ") "
+         (leaf-ffi-args (cdr tys) (fx+ i 1)))))
+
+;; Use the real object symbols on POSIX and the C header thunks for Win32 parity.
+(def- leaf-ffi-imports ((win32 bool)) -> (list str)
+  (map-list (lambda ((sig (list sym))) -> str
+    (let ((name (str (car sig))))
+      (cat "(extern-c " name " \"" (if win32 "leaf_test_" "adsp_s_") name
+           "\" (" (leaf-ffi-args (cdr (cdr sig)) 0) ") -> " (if (eq (cadr sig) 'bits) "u64" "i64") ")")))
+    (leaf-ffi-signatures)))
+
+;; Shared compiled driver for the arithmetic, state, and event-buffer checks.
+(def- clap-driver-forms () -> list
+  '(
+    (extern-c power "pow" ((base f64) (exponent f64)) -> f64)
+
+    ;; Return the first failing check, retaining the C fixture's failure codes.
+    (defmacro check (predicate code)
+      `(if (not ,predicate) (return-val ,code)))
+
+    ;; Compare the next MIDI entry to the independent octave table and libm.
+    (def- midi-keys ((golden (vec int)) (key i64)) -> i64 !ffi
+      (if (fx= key 128)
+        0
+        (let* ((want (+ (at golden (fxmod key 12)) (fxshl (fx/ key 12) 52)))
+               (bits (clap_midi_hz_bits key))
+               (hz (bits->f64 bits))
+               (ref (f64* 440.0 (power 2.0 (f64/ (f64- (f64 key) 69.0) 12.0))))
+               (delta (f64- hz ref))
+               (tol (f64* 1e-11 ref)))
+          (check (= bits want) 71)
+          (check (and (<= (f64- 0.0 tol) delta) (<= delta tol)) 72)
+          (check (or (fx>= key 116) (= (bits->f64 (clap_midi_hz_bits (fx+ key 12))) (f64* 2.0 hz))) 73)
+          (midi-keys golden (fx+ key 1)))))
+
+    ;; Pin the low and high key clamps as well as every in-range MIDI entry.
+    (def- midi-golden () -> i64 !ffi
+      (let ((golden (vec 4620792183673502038 4621065866467184239 4621355823286651681
+                        4621663021835835236 4621988487361335931 4622333306074090172
+                        4622698628774497769 4623085674693111295 4623495735559704718
+                        4623930179914301440 4624390457674549410 4624878104974686490)))
+        (check (and (= (clap_midi_hz_bits -50) (at golden 0))
+                    (= (clap_midi_hz_bits 999) (+ (at golden 7) (fxshl 10 52)))) 70)
+        (midi-keys golden 0)))
+
+    ;; Check exact IEEE encodings, including signed zero and signaling NaN.
+    (def- clap-numbers () -> i64 !ffi
+      (let ((one 4607182418800017408) (half 4602678819172646912)
+            (top 9223372036854775808))
+        (check (and (= (clap_ctz64 0) 64) (= (clap_ctz64 1) 0) (= (clap_ctz64 top) 63)) 60)
+        (check (= (clap_clamp_bits 4598175219545276416 0 one half) 4598175219545276416) 61)
+        (check (= (clap_clamp_bits 18442240474082181120 0 one half) 0) 62)
+        (check (= (clap_clamp_bits 9218868437227405312 0 one half) one) 63)
+        (check (= (clap_clamp_bits 9221120237041090561 0 one half) half) 64)
+        (check (= (clap_clamp_bits 18442240474082181121 0 one half) half) 65)
+        (check (= (clap_clamp_bits top 0 one half) top) 66)
+        (let ((lo 13845191154443747328) (hi 13835058055282163712) (default 13837309855095848960))
+          (check (= (clap_clamp_bits 13840687554816376832 lo hi default) 13840687554816376832) 67)
+          (check (= (clap_clamp_bits 13849694754071117824 lo hi default) lo) 68))
+        (check (= (clap_clamp_bits 1 0 one half) 1) 69)
+        (midi-golden)))
+
+    ;; Keep the parameter descriptors in the C caller so this also checks their ABI.
+    (def- clap-state ((pds int) (n i64) (pt int) (sbuf int)) -> i64 !ffi
+      (check (and (= (clap_param_lut_build 0 0 pt 1536) 0) (= (clap_find_param_slot pt 1536 0) 64)) 74)
+      (check (= (clap_param_lut_build pds n pt 1536) 0) 75)
+      (check (and (= (clap_find_param_slot pt 1536 0) 0) (= (clap_find_param_slot pt 1536 1000) 1)
+                  (= (clap_find_param_slot pt 1536 4294967294) 2) (= (clap_find_param_slot pt 1536 777) 64)) 76)
+      (let ((c0 (clap_param_store_slot pds n pt 1536 1 4636666922610458624))
+            (c1 (clap_param_store_slot pds n pt 1536 2 9221120237041090560)))
+        (check (and (= (bits->f64 c0) 24.0) (= (bits->f64 c1) 0.5)) 77))
+      (ffi-memset sbuf 0 60)
+      (ffi-write-i32 sbuf 4 3)
+      (ffi-write-i32 sbuf 8 3)
+      (check (= (clap_state_pack sbuf 60 pds n pt 1536) 48) 78)
+      (let ((magic (ffi-read-u32 sbuf 0)) (version (ffi-read-u32 sbuf 4)))
+        (check (and (= (clap_state_hdr_ok magic version (ffi-read-u32 sbuf 8) 3) 1)
+                    (= (clap_state_hdr_ok magic version 65 3) 0)) 79))
+      (ffi-memset pt 0 512)
+      (check (= (clap_state_apply (+ sbuf 12) 36 pds n pt 1536) 7) 80)
+      (check (and (= (ffi-read-f64 pt 0) 0.25) (= (ffi-read-f64 pt 8) 24.0)
+                  (= (ffi-read-f64 pt 16) 0.5)) 81)
+      0)
+
+    ;; Fill every voice in allocation order with distinct packed note metadata.
+    (def- fill-voices ((vs int) (voice i64)) -> i64 !ffi
+      (if (fx= voice 64)
+        0
+        (let ((key-channel (fxor (fx+ 60 (fxand voice 7)) (fxshl (fxand voice 3) 16))))
+          (check (and (= (clap_alloc_voice vs 1048 64) voice)
+                      (= (clap_voice_commit_on vs 1048 voice key-channel (fx+ 100 voice)) 0)) 83)
+          (fill-voices vs (fx+ voice 1)))))
+
+    ;; Exercise 64-bit wraparound, stealing, and wildcard matching.
+    (def- clap-voices ((vs int)) -> i64 !ffi
+      (check (and (= (clap_voices_reset vs 1048) 0) (= (clap_alloc_voice vs 1048 64) 0)) 82)
+      (ffi-write-i64 vs 16 -3)
+      (let ((rc (fill-voices vs 0)))
+        (if (not (= rc 0)) (return-val rc)))
+      (check (and (= (clap_alloc_voice vs 1048 64) 2)
+                  (= (clap_match_note vs 1048 64 0 163) 9223372036854775808)) 84)
+      (check (and (= (clap_match_note vs 1048 64 4294967295 -1) 18446744073709551615)
+                  (= (clap_suffix_note_off vs 1048 64 0 105) 0)) 85)
+      (check (= (ffi-read-i64 vs 8) 32) 86)
+      0)
+
+    ;; A rejected map or output span must clear exactly the three metadata words.
+    (def- mask-early-exits ((nm int) (ev int) (meta int)) -> i64 !ffi
+      (ffi-memset meta 255 24)
+      (check (and (= (clap_note_mask_evs nm 27 ev 96 meta 0) 0)
+                  (= (ffi-read-u64 meta 0) 0) (= (ffi-read-u64 meta 8) 0) (= (ffi-read-u64 meta 16) 0)
+                  (= (ffi-read-u64 meta 24) 6510615555426900570)) 106)
+      (ffi-memset meta 255 24)
+      (check (and (= (clap_note_mask_evs nm 28 ev 95 meta 0) 0)
+                  (= (ffi-read-u64 meta 0) 0) (= (ffi-read-u64 meta 8) 0) (= (ffi-read-u64 meta 16) 0)) 107)
+      (ffi-memset meta 255 24)
+      (check (and (= (clap_note_mask_evs 0 0 ev 96 meta 0) 0)
+                  (= (ffi-read-u64 meta 0) 0) (= (ffi-read-u64 meta 8) 0) (= (ffi-read-u64 meta 16) 0)) 108)
+      0)
+
+    ;; The C caller supplies an ABI note map, event array and value/metadata words.
+    (def- clap-events ((nm int) (nl i64) (ev int) (el i64) (vals int) (meta int)) -> i64 !ffi
+      (check (= (clap_note_on_evs nm nl ev el vals -4294967291) 3) 89)
+      (check (and (= (ffi-read-u32 ev 4) 25) (= (ffi-read-u32 ev 28) 26)
+                  (= (ffi-read-f64 ev 40) 0.0) (= (ffi-read-u32 ev 52) 27)
+                  (= (ffi-read-f64 ev 64) 1.0) (= (ffi-read-u32 ev 8) 4294967295)) 90)
+      (check (and (= (clap_note_mask_evs nm nl ev 8 meta 77) 0) (= (ffi-read-u64 meta 0) 0)) 91)
+      (ffi-write-i64 meta 0 63)
+      (ffi-write-i64 meta 8 0)
+      (check (and (= (clap_note_mask_evs nm nl ev el meta 77) 4)
+                  (= (ffi-read-u64 meta 0) 48) (= (ffi-read-u64 meta 8) 15)) 92)
+      (ffi-write-i64 meta 8 0)
+      (check (and (= (clap_note_mask_evs nm nl ev el meta 77) 2) (= (ffi-read-u64 meta 0) 0)) 93)
+      (check (and (= (clap_validate_create 1 64 1 1 64) 1)
+                  (= (clap_validate_create 1 65 1 0 0) 0) (= (clap_validate_create 1 1 0 0 0) 0)) 94)
+      0)))
+
+;; Shared rack and FIFO tests use offsets from the C fixtures.
+(def- rack-driver-forms () -> list
+  '(
+    ;; Read and write fixture fields using offsets from the actual C declarations.
+    (def- write-field32 ((p int) (fields int) (i i64) (v i64)) -> i64 !ffi
+      (ffi-write-i32 p (ffi-read-u32 fields (fx* i 4)) v))
+
+    (def- get-field32 ((p int) (fields int) (i i64)) -> i64 !ffi
+      (ffi-read-u32 p (ffi-read-u32 fields (fx* i 4))))
+
+    (def- get-field64 ((p int) (fields int) (i i64)) -> int !ffi
+      (ffi-read-u64 p (ffi-read-u32 fields (fx* i 4))))
+
+    ;; Set 256 non-null entries, with distinct values to expose a short scan.
+    (def- fill-pointers ((ins int) (outs int) (i i64)) -> i64 !ffi
+      (if (fx= i 256)
+        0
+        (let ((value (fx+ 4096 i)) (off (fx* 8 i)))
+          (ffi-write-i64 ins off value)
+          (ffi-write-i64 outs off value)
+          (fill-pointers ins outs (fx+ i 1)))))
+
+    ;; Only the last entry is invalid. Check both input and output scans and their tallies.
+    (def- validate-wide ((r int) (n i64) (ins int) (outs int) (fields int) (code i64)) -> i64 !ffi
+      (fill-pointers ins outs 0)
+      (ffi-write-i64 outs 2040 0)
+      (check (and (= (swap_proc_validate r n 0 outs 32) -1)
+                  (= (get-field64 r fields 1) 1) (= (get-field64 r fields 2) 0)) code)
+      (ffi-write-i64 outs 2040 8192)
+      (ffi-write-i64 ins 2040 0)
+      (write-field32 r fields 0 256)
+      (check (and (= (swap_proc_validate r n ins outs 32) -1)
+                  (= (get-field64 r fields 1) 2) (= (get-field64 r fields 2) 0)) (fx+ code 1))
+      (ffi-write-i64 ins 2040 8192)
+      (check (and (= (swap_proc_validate r n ins outs 32) 0)
+                  (= (get-field64 r fields 1) 2) (= (get-field64 r fields 2) 1)) (fx+ code 2))
+      0)
+
+    ;; Bits of the return word carry the frame count and state across the signed boundary.
+    (def- pack32 ((lo i64) (hi i64)) -> int
+      (+ lo (* hi 4294967296)))
+
+    ;; Run the same xfade step and completion tests against the real leaf and C inline body.
+    (def- xfade-edges ((r int) (n i64) (fields int) (code i64)) -> i64 !ffi
+      (write-field32 r fields 0 4294967295)
+      (write-field32 r fields 1 4294967280)
+      (ffi-write-i64 r (ffi-read-u32 fields 8) 0)
+      (ffi-write-i64 r (ffi-read-u32 fields 12) 0)
+      (ffi-write-i64 r (ffi-read-u32 fields 16) 0)
+      (check (and (= (swap_proc_xfade_step r n 0 0 18446744073709551615) 0)
+                  (= (get-field64 r fields 2) 0) (= (get-field64 r fields 3) 0)) code)
+      (write-field32 r fields 0 100)
+      (write-field32 r fields 1 0)
+      (check (= (swap_proc_xfade_step r n 0 0 4294967301) (pack32 16 100)) (fx+ code 1))
+      (write-field32 r fields 0 2147483664)
+      (write-field32 r fields 1 2147483648)
+      (check (= (swap_proc_xfade_step r n 0 0 4) (pack32 2147483664 4)) (fx+ code 2))
+      (write-field32 r fields 0 10)
+      (write-field32 r fields 1 10)
+      (check (= (swap_proc_xfade_step r n 0 0 5) 26) (fx+ code 3))
+      (write-field32 r fields 0 4294967295)
+      (write-field32 r fields 1 4294967281)
+      (check (and (= (swap_proc_xfade_step r n 0 0 5) (pack32 1 5))
+                  (= (get-field64 r fields 2) 0) (= (get-field64 r fields 3) 0)) (fx+ code 4))
+      (write-field32 r fields 0 4294967281)
+      (check (and (= (swap_proc_xfade_step r n 0 0 5) 3)
+                  (= (get-field64 r fields 2) 1) (= (get-field64 r fields 3) 1)
+                  (= (get-field64 r fields 4) 0)) (fx+ code 5))
+      (write-field32 r fields 0 4294967282)
+      (write-field32 r fields 1 4294967282)
+      (check (and (= (swap_proc_xfade_step r n 0 0 0) 3)
+                  (= (get-field64 r fields 2) 2) (= (get-field64 r fields 3) 2)) (fx+ code 6))
+      (write-field32 r fields 0 4294967283)
+      (write-field32 r fields 1 4294967283)
+      (check (and (= (swap_proc_xfade_step r n 0 0 0) 3)
+                  (= (get-field64 r fields 2) 3) (= (get-field64 r fields 3) 3)) (fx+ code 7))
+      (write-field32 r fields 0 4294967295)
+      (write-field32 r fields 1 4294967280)
+      (ffi-write-i64 r (ffi-read-u32 fields 20) 50)
+      (ffi-write-i64 r (ffi-read-u32 fields 16) 0)
+      (check (and (= (swap_proc_xfade_done r 495 1) 0)
+                  (= (get-field64 r fields 5) 50)) (fx+ code 8))
+      (check (and (= (swap_proc_xfade_done r n 16) 0)
+                  (= (get-field64 r fields 5) 50) (= (get-field32 r fields 1) 4294967280)) (fx+ code 9))
+      (check (and (= (swap_proc_xfade_done r n 9223372036854775807) 0)
+                  (= (get-field64 r fields 5) 50) (= (get-field32 r fields 1) 4294967280)) (fx+ code 10))
+      (check (and (= (swap_proc_xfade_done r n 15) 1)
+                  (= (get-field32 r fields 1) 4294967295) (= (get-field64 r fields 5) 65)
+                  (= (get-field64 r fields 4) 1)) (fx+ code 11))
+      (check (and (= (swap_proc_xfade_done r n 0) 1) (= (get-field64 r fields 4) 2)) (fx+ code 12))
+      (write-field32 r fields 1 0)
+      (write-field32 r fields 0 16)
+      (check (and (= (swap_proc_xfade_done r n 4294967297) 0)
+                  (= (get-field32 r fields 1) 0) (= (get-field64 r fields 5) 65)) (fx+ code 13))
+      (check (and (= (swap_proc_xfade_done r n 5) 0)
+                  (= (get-field32 r fields 1) 5) (= (get-field64 r fields 5) 70)
+                  (= (get-field64 r fields 4) 2)) (fx+ code 14))
+      0)))
+
+;; Shared FIFO plan tests run against both the compiled leaf and the inline body.
+(def- fifo-driver-forms () -> list
+  '(
+    ;; Cover exact capacity and invalid FIFO field combinations with the original fixture.
+    (def- fifo-limits ((f int) (n i64) (plan int) (cap-off i64) (ch-off i64) (mask-off i64) (code i64)) -> i64 !ffi
+      (check (and (= (fifo_plan f n 16 0 (pack32 16 1) plan) 1)
+                  (= (ffi-read-u32 plan 0) 16)) code)
+      (check (= (fifo_plan f n 17 0 (pack32 16 1) plan) 0) (fx+ code 1))
+      (check (= (fifo_plan f n 100 0 (pack32 4 1) plan) 0) (fx+ code 2))
+      (ffi-write-i32 f cap-off 2) (ffi-write-i32 f ch-off 1) (ffi-write-i32 f mask-off 1)
+      (check (= (fifo_plan f n 1 0 (pack32 1 1) plan) 1) (fx+ code 3))
+      (ffi-write-i32 f cap-off 1)
+      (check (= (fifo_plan f n 1 0 (pack32 1 1) plan) 0) (fx+ code 4))
+      (ffi-write-i32 f cap-off 16) (ffi-write-i32 f ch-off 0) (ffi-write-i32 f mask-off 15)
+      (check (= (fifo_plan f n 4 0 (pack32 4 1) plan) 0) (fx+ code 5))
+      (ffi-write-i32 f ch-off 2) (ffi-write-i32 f mask-off 31)
+      (check (= (fifo_plan f n 18 16 (pack32 2 1) plan) 0) (fx+ code 6))
+      (check (and (= (fifo_plan f n 17 15 (pack32 2 1) plan) 1)
+                  (= (fifo_plan f n 0 0 (pack32 1 1) plan) 0)) (fx+ code 7))
+      0)
+
+    ;; Cross 0x7fffffff in the inline FIFO plan and inspect both halves of the packed result.
+    (def- fifo-sign-bit ((f int) (n i64) (ring int) (plan int)) -> i64 !ffi
+      (check (= (fifo_init f n ring 16 2) 0) 1)
+      (check (= (fifo_plan f n 2147483646 2147483646 4 plan) 1) 2)
+      (check (= (ffi-read-u64 plan 0) (pack32 4 2147483650)) 3)
+      (check (= (fifo_plan f n 2147483650 2147483646 (pack32 4 1) plan) 1) 4)
+      (check (= (ffi-read-u64 plan 0) (pack32 4 2147483650)) 5)
+      0)))
+
+;; Export the Alien checks as C-callable functions with stable failure codes.
+(def- leaf-driver-exports () -> list
+  '(
+    ;; Every check reports a small integer; unexpected error values fail closed.
+    (defmacro result-code (body)
+      `(let ((rc (catch-return ,body))) (if (fixnump rc) rc 255)))
+
+    ;; Catch failing checks before crossing back into the C harness.
+    (def- test-numbers () -> i64 !ffi
+      (result-code (clap-numbers)))
+    (def- test-state ((pds int) (n i64) (pt int) (sbuf int)) -> i64 !ffi
+      (result-code (clap-state pds n pt sbuf)))
+    (def- test-voices ((vs int)) -> i64 !ffi
+      (result-code (clap-voices vs)))
+    (def- test-events ((nm int) (nl i64) (ev int) (el i64) (vals int) (meta int)) -> i64 !ffi
+      (result-code (clap-events nm nl ev el vals meta)))
+
+    (def- test-validate-wide ((r int) (n i64) (ins int) (outs int) (fields int) (code i64)) -> i64 !ffi
+      (result-code (validate-wide r n ins outs fields code)))
+    (def- test-xfade-edges ((r int) (n i64) (fields int) (code i64)) -> i64 !ffi
+      (result-code (xfade-edges r n fields code)))
+    (def- test-fifo-sign-bit ((f int) (n i64) (ring int) (plan int)) -> i64 !ffi
+      (result-code (fifo-sign-bit f n ring plan)))
+
+    (def- test-mask-early-exits ((nm int) (ev int) (meta int)) -> i64 !ffi
+      (result-code (mask-early-exits nm ev meta)))
+
+    (export-c "leaf_test_mask_early_exits" test-mask-early-exits ((nm c-ptr) (ev c-ptr) (meta c-ptr)) -> i32)
+    (def- test-fifo-limits ((f int) (n i64) (plan int) (cap i64) (ch i64) (mask i64) (code i64)) -> i64 !ffi
+      (result-code (fifo-limits f n plan cap ch mask code)))
+
+    (export-c "leaf_test_fifo_limits" test-fifo-limits ((f c-ptr) (n i64) (plan c-ptr) (cap i32) (ch i32) (mask i32) (code i32)) -> i32)
+    (export-c "leaf_test_validate_wide" test-validate-wide ((r c-ptr) (n i64) (ins c-ptr) (outs c-ptr) (fields c-ptr) (code i32)) -> i32)
+    (export-c "leaf_test_xfade_edges" test-xfade-edges ((r c-ptr) (n i64) (fields c-ptr) (code i32)) -> i32)
+    (export-c "leaf_test_fifo_sign_bit" test-fifo-sign-bit ((f c-ptr) (n i64) (ring c-ptr) (plan c-ptr)) -> i32)
+    (export-c "leaf_test_clap_numbers" test-numbers () -> i32)
+    (export-c "leaf_test_clap_state" test-state ((pds c-ptr) (n i64) (pt c-ptr) (sbuf c-ptr)) -> i32)
+    (export-c "leaf_test_clap_voices" test-voices ((vs c-ptr)) -> i32)
+    (export-c "leaf_test_clap_events" test-events ((nm c-ptr) (nl i64) (ev c-ptr) (el i64) (vals c-ptr) (meta c-ptr)) -> i32)))
+
+;; Build the same Alien checks for both sets of genuine C ABI entry points.
+(def- build-leaf-driver ((root str) (wd str) (tgt str) (obj str) (win32 bool)) -> bool (!io !fs !exec)
+  (let* ((src (cat obj ".aln"))
+         (_ (write-file src (s/join-nonempty (append (leaf-ffi-imports win32) (map-list (lambda (form) (format-sexp form)) (append (clap-driver-forms) (rack-driver-forms) (fifo-driver-forms) (leaf-driver-exports)))) "\n")))
+         (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                               "-O2" "--lib" "--lib-prefix" "nlt_" "--strict-types" "--verify-ir" "--caps" "ffi"
+                               "--target" tgt "--file" src "--out-obj" obj) "")))
+    (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] native leaf driver compile:\n" (at r 1) (at r 2))) nil))))
+
+;; Provide native C struct fixtures and retain checks that require C effective types.
 (def- clap-leaf-tests-c () -> str
   (cat
-    "static uint64_t f2b(double v) { uint64_t b = 0u; memcpy(&b, &v, 8u); return b; }\n"
-    "static double b2f(uint64_t b) { double v = 0.0; memcpy(&v, &b, 8u); return v; }\n"
-    (midi-golden-c)
+    "int32_t leaf_test_clap_numbers(void);\n"
+    "int32_t leaf_test_clap_state(const void *, int64_t, void *, void *);\n"
+    "int32_t leaf_test_clap_voices(void *);\n"
+    "int32_t leaf_test_clap_events(const void *, int64_t, void *, int64_t, const void *, void *);\n"
+    "#define CHECK_ALIEN(call) do { int rc = (call); if (rc != 0) { fprintf(stderr, \"Alien driver FAIL %s %d\\n\", #call, rc); return rc; } } while (0)\n"
     "static int test_clap_leaves(void) {\n"
-    "  CHK(adsp_s_clap_ctz64(0) == 64 && adsp_s_clap_ctz64(1) == 0 && adsp_s_clap_ctz64((int64_t)(1ull << 63)) == 63, 60);\n"
-    "  uint64_t lo0 = f2b(0.0), hi1 = f2b(1.0), df05 = f2b(0.5);\n"
-    "  CHK(adsp_s_clap_clamp_bits((int64_t)f2b(0.25), (int64_t)lo0, (int64_t)hi1, (int64_t)df05) == (int64_t)f2b(0.25), 61);\n"
-    "  CHK(adsp_s_clap_clamp_bits((int64_t)f2b(-INFINITY), (int64_t)lo0, (int64_t)hi1, (int64_t)df05) == (int64_t)lo0, 62);\n"
-    "  CHK(adsp_s_clap_clamp_bits((int64_t)f2b(INFINITY), (int64_t)lo0, (int64_t)hi1, (int64_t)df05) == (int64_t)hi1, 63);\n"
-    "  CHK(adsp_s_clap_clamp_bits((int64_t)0x7FF8000000000001ull, (int64_t)lo0, (int64_t)hi1, (int64_t)df05) == (int64_t)df05, 64);\n"
-    "  CHK(adsp_s_clap_clamp_bits((int64_t)0xFFF0000000000001ull, (int64_t)lo0, (int64_t)hi1, (int64_t)df05) == (int64_t)df05, 65);\n"
-    "  CHK(adsp_s_clap_clamp_bits((int64_t)f2b(-0.0), (int64_t)lo0, (int64_t)hi1, (int64_t)df05) == (int64_t)f2b(-0.0), 66);\n"
-    "  CHK(adsp_s_clap_clamp_bits((int64_t)f2b(-5.0), (int64_t)f2b(-10.0), (int64_t)f2b(-2.0), (int64_t)f2b(-3.0)) == (int64_t)f2b(-5.0), 67);\n"
-    "  CHK(adsp_s_clap_clamp_bits((int64_t)f2b(-20.0), (int64_t)f2b(-10.0), (int64_t)f2b(-2.0), (int64_t)f2b(-3.0)) == (int64_t)f2b(-10.0), 68);\n"
-    "  CHK(adsp_s_clap_clamp_bits((int64_t)1ll, (int64_t)lo0, (int64_t)hi1, (int64_t)df05) == 1ll, 69);\n"
-    "  int mrc = test_midi_golden_128(); if (mrc != 0) return mrc;\n"
-    "  /* O(1) param LUT build (incl. id==0, 0xFFFFFFFE, duplicate first-match) + param_store_slot local clamped return + state */\n"
+    "  CHECK_ALIEN(leaf_test_clap_numbers());\n"
     "  struct adsp_param_desc pds[4] = {{0u, \"zero\", 0.0, 1.0, 0.25}, {1000u, \"gain\", -24.0, 24.0, 0.0},\n"
     "    {0xFFFFFFFEu, \"mix\", 0.0, 1.0, 0.5}, {1000u, \"dup_gain\", -1.0, 1.0, 0.0}};\n"
-    "  _Alignas(8) uint8_t pt[1536];\n"
-    "  CHK(adsp_s_clap_param_lut_build(NULL, 0, pt, sizeof(pt)) == 0 && adsp_s_clap_find_param_slot(pt, sizeof(pt), 0) == 64, 74);\n"
-    "  CHK(adsp_s_clap_param_lut_build((const uint8_t *)pds, sizeof(pds), pt, sizeof(pt)) == 0, 75);\n"
-    "  CHK(adsp_s_clap_find_param_slot(pt, sizeof(pt), 0) == 0 && adsp_s_clap_find_param_slot(pt, sizeof(pt), 1000) == 1 && adsp_s_clap_find_param_slot(pt, sizeof(pt), 0xFFFFFFFEll) == 2 && adsp_s_clap_find_param_slot(pt, sizeof(pt), 777) == 64, 76);\n"
-    "  int64_t cl0 = adsp_s_clap_param_store_slot((const uint8_t *)pds, sizeof(pds), pt, sizeof(pt), 1, (int64_t)f2b(99.0));\n"
-    "  int64_t cl1 = adsp_s_clap_param_store_slot((const uint8_t *)pds, sizeof(pds), pt, sizeof(pt), 2, (int64_t)0x7FF8000000000000ull);\n"
-    "  CHK(b2f((uint64_t)cl0) == 24.0 && b2f((uint64_t)cl1) == 0.5, 77);\n"
-    "  uint8_t sbuf[12 + 48]; memset(sbuf, 0, sizeof(sbuf)); uint32_t sv = 3u, sc = 3u;\n"
-    "  memcpy(sbuf + 4, &sv, 4u); memcpy(sbuf + 8, &sc, 4u);\n"
-    "  CHK(adsp_s_clap_state_pack(sbuf, sizeof(sbuf), (const uint8_t *)pds, sizeof(pds), pt, sizeof(pt)) == 48, 78);\n"
-    "  uint32_t hdr[3]; memcpy(hdr, sbuf, 12u);\n"
-    "  CHK(adsp_s_clap_state_hdr_ok(hdr[0], hdr[1], hdr[2], 3) == 1 && adsp_s_clap_state_hdr_ok(hdr[0], hdr[1], 65, 3) == 0, 79);\n"
-    "  memset(pt, 0, 512);\n"
-    "  CHK(adsp_s_clap_state_apply(sbuf + 12, 36, (const uint8_t *)pds, sizeof(pds), pt, sizeof(pt)) == 7, 80);\n"
-    "  uint64_t b0 = 0u, b1 = 0u, b2 = 0u; memcpy(&b0, pt, 8u); memcpy(&b1, pt + 8, 8u); memcpy(&b2, pt + 16, 8u);\n"
-    "  CHK(b2f(b0) == 0.25 && b2f(b1) == 24.0 && b2f(b2) == 0.5, 81);\n"
-    "  /* voices_reset, O(1) alloc_voice, 64-voice steal + u64 age wrap, match_note, suffix_note_off */\n"
-    "  _Alignas(8) uint8_t vs[1048];\n"
-    "  CHK(adsp_s_clap_voices_reset(vs, sizeof(vs)) == 0 && adsp_s_clap_alloc_voice(vs, sizeof(vs), 64) == 0, 82);\n"
-    "  uint64_t near_wrap = UINT64_MAX - 2ull; memcpy(vs + 16, &near_wrap, 8u);\n"
-    "  for (int v = 0; v < 64; v++) {\n"
-    "    int64_t kch = (int64_t)((uint64_t)(uint16_t)(60 + (v & 7)) | ((uint64_t)(uint16_t)(v & 3) << 16));\n"
-    "    CHK(adsp_s_clap_alloc_voice(vs, sizeof(vs), 64) == v && adsp_s_clap_voice_commit_on(vs, sizeof(vs), v, kch, 100 + v) == 0, 83);\n"
-    "  }\n"
-    "  CHK(adsp_s_clap_alloc_voice(vs, sizeof(vs), 64) == 2 && (uint64_t)adsp_s_clap_match_note(vs, sizeof(vs), 64, 0, 163) == (1ull << 63), 84);\n"
-    "  int64_t wild = (int64_t)((uint64_t)(uint16_t)(int16_t)-1 | ((uint64_t)(uint16_t)(int16_t)-1 << 16));\n"
-    "  CHK((uint64_t)adsp_s_clap_match_note(vs, sizeof(vs), 64, wild, -1) == ~0ull && adsp_s_clap_suffix_note_off(vs, sizeof(vs), 64, 0, 105) == 0, 85);\n"
-    "  uint64_t pnd = 0u; memcpy(&pnd, vs + 8, 8u); CHK(pnd == (1ull << 5), 86);\n"
-    "  /* note_on_evs, fail-closed note_mask_evs, validate_create/io_buf/scratch, port/param pack (CLAP 1.2 flags==32) */\n"
+    "  _Alignas(8) uint8_t pt[1536], vs[1048]; uint8_t sbuf[60];\n"
+    "  CHECK_ALIEN(leaf_test_clap_state(pds, sizeof(pds), pt, sbuf));\n"
+    "  CHECK_ALIEN(leaf_test_clap_voices(vs));\n"
     "  struct adsp_note_map nm = {64u, 10u, 3u, 2u, 0u, 1u, ADSP_PITCH_HZ};\n"
-    "  struct adsp_event evs[4]; uint64_t nv[2] = {f2b(440.0), 0x7FF8000000000001ull};\n"
-    "  CHK(adsp_s_clap_note_on_evs((const uint8_t *)&nm, sizeof(nm), (uint8_t *)evs, sizeof(evs), nv, (int64_t)(5ull | (0xFFFFFFFFull << 32))) == 3, 89);\n"
-    "  CHK(evs[0].target == 25u && evs[1].target == 26u && evs[1].value == 0.0 && evs[2].target == 27u && evs[2].value == 1.0 && evs[0].when == 0xFFFFFFFFu, 90);\n"
-    "  uint64_t meta[3] = {0x3Full, 0ull, 0ull};\n"
-    "  CHK(adsp_s_clap_note_mask_evs((const uint8_t *)&nm, sizeof(nm), (uint8_t *)evs, 8, meta, 77) == 0 && meta[0] == 0ull, 91);\n"
-    "  meta[0] = 0x3Full; meta[1] = 0ull;\n"
-    "  CHK(adsp_s_clap_note_mask_evs((const uint8_t *)&nm, sizeof(nm), (uint8_t *)evs, sizeof(evs), meta, 77) == 4 && meta[0] == 0x30ull && meta[1] == 0x0Full, 92);\n"
-    "  meta[1] = 0ull; CHK(adsp_s_clap_note_mask_evs((const uint8_t *)&nm, sizeof(nm), (uint8_t *)evs, sizeof(evs), meta, 77) == 2 && meta[0] == 0ull, 93);\n"
-    "  CHK(adsp_s_clap_validate_create(1, 64, 1, 1, 64) == 1 && adsp_s_clap_validate_create(1, 65, 1, 0, 0) == 0 && adsp_s_clap_validate_create(1, 1, 0, 0, 0) == 0, 94);\n"
+    "  struct adsp_event evs[4]; uint64_t nv[2] = {0x407b800000000000ull, 0x7ff8000000000001ull};\n"
+    "  uint64_t meta[3] = {63, 0, 0};\n"
+    "  CHECK_ALIEN(leaf_test_clap_events(&nm, sizeof(nm), evs, sizeof(evs), nv, meta));\n"
     "  float fb[8] = {0}; float *fps[2] = {fb, fb + 4}; float *bad_fps[2] = {fb, NULL}; float *sc_ptrs[2] = {NULL, NULL};\n"
     "  CHK(adsp_s_clap_validate_io_buf((const uint64_t *)fps, 2, 2) == 1 && adsp_s_clap_validate_io_buf((const uint64_t *)bad_fps, 2, 2) == 0, 95);\n"
     "  CHK(adsp_s_clap_init_scratch((uint64_t *)sc_ptrs, (int64_t)(uintptr_t)fb, 2, 4) == 1 && sc_ptrs[0] == fb && sc_ptrs[1] == fb + 4, 96);\n"
@@ -285,6 +601,7 @@
     "  CHK(adsp_s_clap_pack_param_info((uint8_t *)&pmi, sizeof(pmi), (const uint8_t *)&pds[2], sizeof(pds[2]), NULL, 2) == 1 && pmi.flags == 32u && pmi.name[0] == 0 && pmi.default_value == 0.5, 101);\n"
     "  return 0;\n"
     "}\n"))
+
 
 ;; Emit C11 end-to-end CLAP adapter regressions for M1 (local clamped event value), M2 (reset gate-before-param precedence),
 ;; and M3 (descriptor-first validation invokes 0 kernel callbacks).
@@ -412,21 +729,25 @@
     "    CHK(adsp_swap_rack_destroy(&nr) == ADSP_OK, 198);\n"
     "    g_test_ci = 2u; g_test_co = 2u; }\n"))
 
-;; Pin 256-entry pointer-table scans where only the last outs or ins entry is null.
-(def- validate-256-pins-c ((c1 str) (c2 str) (c3 str)) -> str
+;; Describe native layout with the C declarations used by the caller.
+(def- rack-check-boundary () -> str
   (cat
-    "  { struct adsp_swap_rack qr = {0}; uint8_t *qb = (uint8_t *)&qr;\n"
-    "    uint64_t qo[256], qi[256];\n"
-    "    for (int q = 0; q < 256; q++) { qo[q] = 0x1000u + (uint64_t)q; qi[q] = qo[q]; }\n"
-    "    qo[255] = 0u; qr.max_frames = 32u; qr.ch_in = 0u; qr.ch_out = 256u;\n"
-    "    CHK(adsp_s_swap_proc_validate(qb, sizeof(qr), NULL, qo, 32) == -1 &&\n"
-    "        qr.process_errors == 1ull && qr.process_calls == 0ull, " c1 ");\n"
-    "    qo[255] = 0x2000u; qi[255] = 0u; qr.ch_in = 256u;\n"
-    "    CHK(adsp_s_swap_proc_validate(qb, sizeof(qr), qi, qo, 32) == -1 &&\n"
-    "        qr.process_errors == 2ull && qr.process_calls == 0ull, " c2 ");\n"
-    "    qi[255] = 0x2000u;\n"
-    "    CHK(adsp_s_swap_proc_validate(qb, sizeof(qr), qi, qo, 32) == 0 &&\n"
-    "        qr.process_errors == 2ull && qr.process_calls == 1ull, " c3 "); }\n"))
+    "int32_t leaf_test_fifo_limits(void *, int64_t, int64_t *, int32_t, int32_t, int32_t, int32_t);\n"
+    "#define CHECK_FIFO_LIMITS(f, plan, code) CHECK_ALIEN(leaf_test_fifo_limits(&(f), sizeof(f), (plan), \\\n"
+    "  offsetof(struct adsp_spsc_fifo, cap_frames), offsetof(struct adsp_spsc_fifo, chans), \\\n"
+    "  offsetof(struct adsp_spsc_fifo, mask), (code)))\n"
+    "int32_t leaf_test_validate_wide(void *, int64_t, uint64_t *, uint64_t *, const uint32_t *, int32_t);\n"
+    "int32_t leaf_test_xfade_edges(void *, int64_t, const uint32_t *, int32_t);\n"
+    "#define RACK_OFF(field) ((uint32_t)offsetof(struct adsp_swap_rack, field))\n"
+    "static const uint32_t validate_offsets[] = {RACK_OFF(ch_in), RACK_OFF(process_errors), RACK_OFF(process_calls)};\n"
+    "static const uint32_t xfade_offsets[] = {RACK_OFF(xfade_total), RACK_OFF(xfade_pos), RACK_OFF(process_errors),\n"
+    "  RACK_OFF(swap_errors), RACK_OFF(swaps_completed), RACK_OFF(xfade_samples_rendered)};\n"
+    "#undef RACK_OFF\n"
+    "static int32_t test_validate_wide(int32_t code) {\n"
+    "  struct adsp_swap_rack r = {0}; uint64_t ins[256], outs[256];\n"
+    "  r.max_frames = 32; r.ch_out = 256;\n"
+    "  return leaf_test_validate_wide(&r, sizeof(r), ins, outs, validate_offsets, code);\n"
+    "}\n"))
 
 ;; Pin producer-pause ownership in prepare_param() and free_standby(), one rack each.
 (def- unit-c-source-pause-pins () -> str
@@ -466,7 +787,7 @@
 ;; Pin 256-channel validation, wide control-query rates and frames, and post-reclaim rates.
 (def- unit-c-source-seal-pins () -> str
   (cat
-    (validate-256-pins-c "199" "200" "201")
+    "  CHECK_ALIEN(test_validate_wide(199));\n"
     "  { struct adsp_kernel_vtable svt = {\n"
     "      ok_abi_v, bad_hash, bad_u32, bad_u32, test_mf_fn, test_ci_fn, test_co_fn,\n"
     "      bad_u32, bad_u32, bad_init, bad_ps, bad_ts, bad_bs, bad_pf, bad_pos,\n"
@@ -514,7 +835,9 @@
     "#include \"native/adsp_swap_rack.h\"\n"
     "#include \"clap/adsp_clap_adapter.h\"\n\n"
     "#define CHK(c, code) do { if (!(c)) { fprintf(stderr, \"FAIL %d line %d\\n\", (code), __LINE__); return (code); } } while (0)\n\n"
+    (leaf-c-prototype-checks)
     (clap-leaf-tests-c)
+    (rack-check-boundary)
     "static int g_bad_vt_calls = 0;\n"
     "static uint32_t bad_abi_v(void) { return 99u; }\n"
     "static uint32_t ok_abi_v(void) { g_bad_vt_calls++; return 1u; }\n"
@@ -681,29 +1004,7 @@
     "  /* 9. Exact FIFO, standby, warm-commit, xfade, and swap-rack boundary pins */\n"
     "  { struct adsp_spsc_fifo bf; float br[512] = {0}; int64_t bp[4] = {0};\n"
     "    CHK(adsp_fifo_init(&bf, br, 16u, 32u) == 0, 142);\n"
-    "    CHK(adsp_s_fifo_plan((const uint8_t *)&bf, sizeof(bf),\n"
-    "                         16, 0, 16ll | (1ll << 32), bp) == 1 &&\n"
-    "        (uint32_t)(bp[0] & 0xFFFFFFFFll) == 16u, 143);\n"
-    "    CHK(adsp_s_fifo_plan((const uint8_t *)&bf, sizeof(bf),\n"
-    "                         17, 0, 16ll | (1ll << 32), bp) == 0, 144);\n"
-    "    CHK(adsp_s_fifo_plan((const uint8_t *)&bf, sizeof(bf),\n"
-    "                         100, 0, 4ll | (1ll << 32), bp) == 0, 145);\n"
-    "    bf.cap_frames = 2u; bf.chans = 1u; bf.mask = 1u;\n"
-    "    CHK(adsp_s_fifo_plan((const uint8_t *)&bf, sizeof(bf),\n"
-    "                         1, 0, 1ll | (1ll << 32), bp) == 1, 146);\n"
-    "    bf.cap_frames = 1u;\n"
-    "    CHK(adsp_s_fifo_plan((const uint8_t *)&bf, sizeof(bf),\n"
-    "                         1, 0, 1ll | (1ll << 32), bp) == 0, 147);\n"
-    "    bf.cap_frames = 16u; bf.chans = 0u; bf.mask = 15u;\n"
-    "    CHK(adsp_s_fifo_plan((const uint8_t *)&bf, sizeof(bf),\n"
-    "                         4, 0, 4ll | (1ll << 32), bp) == 0, 148);\n"
-    "    bf.chans = 2u; bf.mask = 31u;\n"
-    "    CHK(adsp_s_fifo_plan((const uint8_t *)&bf, sizeof(bf),\n"
-    "                         18, 16, 2ll | (1ll << 32), bp) == 0, 149);\n"
-    "    CHK(adsp_s_fifo_plan((const uint8_t *)&bf, sizeof(bf),\n"
-    "                         17, 15, 2ll | (1ll << 32), bp) == 1 &&\n"
-    "        adsp_s_fifo_plan((const uint8_t *)&bf, sizeof(bf),\n"
-    "                         0, 0, 1ll | (1ll << 32), bp) == 0, 150); }\n"
+    "    CHECK_FIFO_LIMITS(bf, bp, 143); }\n"
     "  { struct adsp_swap_rack pr; memset(&pr, 0, sizeof(pr));\n"
     "    pr.max_frames = 128u; pr.ch_in = 2u; pr.ch_out = 2u;\n"
     "    pr.slots[0].sample_rate = 48000u; pr.slots[0].initialized = 1;\n"
@@ -726,55 +1027,7 @@
     "    CHK(adsp_swap_rack_commit_warm(&pr, 64u) == ADSP_OK &&\n"
     "        pr.swap_state == ADSP_SWAP_PENDING && pr.ctrl_active_idx == 1u &&\n"
     "        pr.standby_ready == 0 && pr.req_xfade_frames == 64u, 155);\n"
-    "    pr.xfade_total = 0xFFFFFFFFu; pr.xfade_pos = 0xFFFFFFF0u;\n"
-    "    pr.process_errors = 0ull; pr.swap_errors = 0ull; pr.swaps_completed = 0ull;\n"
-    "    int64_t x1 = adsp_s_swap_proc_xfade_step((uint8_t *)&pr, sizeof(pr), 0, 0, -1);\n"
-    "    CHK(x1 == 0 && pr.process_errors == 0ull && pr.swap_errors == 0ull, 156);\n"
-    "    pr.xfade_total = 100u; pr.xfade_pos = 0u;\n"
-    "    int64_t x2 = adsp_s_swap_proc_xfade_step((uint8_t *)&pr, sizeof(pr),\n"
-    "                                             0, 0, (1ll << 32) + 5ll);\n"
-    "    CHK((uint32_t)((uint64_t)x2 >> 32) == 100u &&\n"
-    "        (uint32_t)(x2 & 0xFFFFFFFFll) == 16u, 157);\n"
-    "    pr.xfade_total = 0x80000010u; pr.xfade_pos = 0x80000000u;\n"
-    "    int64_t x3 = adsp_s_swap_proc_xfade_step((uint8_t *)&pr, sizeof(pr), 0, 0, 4);\n"
-    "    CHK((uint32_t)((uint64_t)x3 >> 32) == 4u &&\n"
-    "        (uint32_t)(x3 & 0xFFFFFFFFll) == 0x80000010u, 158);\n"
-    "    pr.xfade_total = 10u; pr.xfade_pos = 10u;\n"
-    "    CHK(adsp_s_swap_proc_xfade_step((uint8_t *)&pr, sizeof(pr), 0, 0, 5) == 26, 159);\n"
-    "    pr.xfade_total = 0xFFFFFFFFu; pr.xfade_pos = 0xFFFFFFF1u;\n"
-    "    int64_t x4 = adsp_s_swap_proc_xfade_step((uint8_t *)&pr, sizeof(pr), 0, 0, 5);\n"
-    "    CHK((uint32_t)((uint64_t)x4 >> 32) == 5u && (uint32_t)(x4 & 0xFFFFFFFFll) == 1u &&\n"
-    "        pr.process_errors == 0ull && pr.swap_errors == 0ull, 160);\n"
-    "    pr.xfade_total = 0xFFFFFFF1u;\n"
-    "    CHK(adsp_s_swap_proc_xfade_step((uint8_t *)&pr, sizeof(pr), 0, 0, 5) == 3 &&\n"
-    "        pr.process_errors == 1ull && pr.swap_errors == 1ull &&\n"
-    "        pr.swaps_completed == 0ull, 161);\n"
-    "    pr.xfade_pos = 0xFFFFFFF2u; pr.xfade_total = 0xFFFFFFF2u;\n"
-    "    CHK(adsp_s_swap_proc_xfade_step((uint8_t *)&pr, sizeof(pr), 0, 0, 0) == 3 &&\n"
-    "        pr.process_errors == 2ull && pr.swap_errors == 2ull, 162);\n"
-    "    pr.xfade_pos = 0xFFFFFFF3u; pr.xfade_total = 0xFFFFFFF3u;\n"
-    "    CHK(adsp_s_swap_proc_xfade_step((uint8_t *)&pr, sizeof(pr), 0, 0, 0) == 3 &&\n"
-    "        pr.process_errors == 3ull && pr.swap_errors == 3ull, 163);\n"
-    "    pr.xfade_total = 0xFFFFFFFFu; pr.xfade_pos = 0xFFFFFFF0u;\n"
-    "    pr.xfade_samples_rendered = 50ull; pr.swaps_completed = 0ull;\n"
-    "    CHK(adsp_s_swap_proc_xfade_done((uint8_t *)&pr, 495, 1) == 0 &&\n"
-    "        pr.xfade_samples_rendered == 50ull, 164);\n"
-    "    CHK(adsp_s_swap_proc_xfade_done((uint8_t *)&pr, sizeof(pr), 16) == 0 &&\n"
-    "        pr.xfade_samples_rendered == 50ull && pr.xfade_pos == 0xFFFFFFF0u, 165);\n"
-    "    CHK(adsp_s_swap_proc_xfade_done((uint8_t *)&pr, sizeof(pr), INT64_MAX) == 0 &&\n"
-    "        pr.xfade_samples_rendered == 50ull && pr.xfade_pos == 0xFFFFFFF0u, 166);\n"
-    "    CHK(adsp_s_swap_proc_xfade_done((uint8_t *)&pr, sizeof(pr), 15) == 1 &&\n"
-    "        pr.xfade_pos == 0xFFFFFFFFu && pr.xfade_samples_rendered == 65ull &&\n"
-    "        pr.swaps_completed == 1ull, 167);\n"
-    "    CHK(adsp_s_swap_proc_xfade_done((uint8_t *)&pr, sizeof(pr), 0) == 1 &&\n"
-    "        pr.swaps_completed == 2ull, 168);\n"
-    "    pr.xfade_pos = 0u; pr.xfade_total = 16u;\n"
-    "    CHK(adsp_s_swap_proc_xfade_done((uint8_t *)&pr, sizeof(pr),\n"
-    "                                    (1ll << 32) + 1ll) == 0 &&\n"
-    "        pr.xfade_pos == 0u && pr.xfade_samples_rendered == 65ull, 169);\n"
-    "    CHK(adsp_s_swap_proc_xfade_done((uint8_t *)&pr, sizeof(pr), 5) == 0 &&\n"
-    "        pr.xfade_pos == 5u && pr.xfade_samples_rendered == 70ull &&\n"
-    "        pr.swaps_completed == 2ull, 170); }\n"
+    "  CHECK_ALIEN(leaf_test_xfade_edges(&pr, sizeof(pr), xfade_offsets, 156)); }\n"
     "  { struct adsp_kernel_vtable mvt4 = {\n"
     "      ok_abi_v, bad_hash, bad_u32, bad_u32, test_mf_fn, test_ci_fn, test_co_fn,\n"
     "      bad_u32, bad_u32, bad_init, bad_ps, bad_ts, bad_bs, bad_pf, bad_pos,\n"
@@ -887,15 +1140,8 @@
     "    CHK(adsp_s_swap_proc_xfade_step(cb, sizeof(cr), 0, 0, 0) == 3 &&\n"
     "        cr.process_errors == 1ull && cr.swap_errors == 1ull, 105); }\n"
     "  { uint8_t nm[28] = {0}, ev[96] = {0};\n"
-    "    uint64_t mm[4] = {~0ull, ~0ull, ~0ull, 0x5A5A5A5A5A5A5A5Aull};\n"
-    "    CHK(adsp_s_clap_note_mask_evs(nm, 27, ev, 96, mm, 0) == 0 && mm[0] == 0u &&\n"
-    "        mm[1] == 0u && mm[2] == 0u && mm[3] == 0x5A5A5A5A5A5A5A5Aull, 106);\n"
-    "    mm[0] = mm[1] = mm[2] = ~0ull;\n"
-    "    CHK(adsp_s_clap_note_mask_evs(nm, 28, ev, 95, mm, 0) == 0 && mm[0] == 0u &&\n"
-    "        mm[1] == 0u && mm[2] == 0u, 107);\n"
-    "    mm[0] = mm[1] = mm[2] = ~0ull;\n"
-    "    CHK(adsp_s_clap_note_mask_evs(NULL, 0, ev, 96, mm, 0) == 0 && mm[0] == 0u &&\n"
-    "        mm[1] == 0u && mm[2] == 0u, 108); }\n"))
+    "    uint64_t mm[4] = {0, 0, 0, 0x5A5A5A5A5A5A5A5Aull};\n"
+    "    CHECK_ALIEN(leaf_test_mask_early_exits(nm, ev, mm)); }\n"))
 
 ;; Exercise the _WIN32 header fallback under UBSan, including wraparound and aliasing.
 (def- win32-fallback-c-source () -> str
@@ -906,15 +1152,15 @@
     "#include \"native/adsp_swap_rack.h\"\n"
     "#include \"clap/adsp_clap_adapter.h\"\n"
     "#define CHK(c, code) do { if (!(c)) { fprintf(stderr, \"WIN32 FAIL %d line %d\\n\", (code), __LINE__); return (code); } } while (0)\n"
+    "int32_t leaf_test_mask_early_exits(const uint8_t *, uint8_t *, uint64_t *);\n"
+    "int32_t leaf_test_fifo_sign_bit(void *, int64_t, float *, int64_t *);\n"
+    (leaf-inline-thunks)
+    (leaf-c-prototype-checks)
     (clap-leaf-tests-c)
+    (rack-check-boundary)
     "int main(void) {\n"
     "  struct adsp_spsc_fifo f; float ring[512]; int64_t plan[4] = {0, 0, 0, 0};\n"
-    "  CHK(adsp_s_fifo_init((uint8_t *)&f, (int64_t)sizeof(f), (int64_t)(uintptr_t)ring, 16, 2) == 0, 1);\n"
-    "  /* Cross 0x7FFFFFFF -> 0x80000000 sign boundary with zero signed-shift UB */\n"
-    "  CHK(adsp_s_fifo_plan((const uint8_t *)&f, (int64_t)sizeof(f), 0x7FFFFFFEll, 0x7FFFFFFEll, 4ll, plan) == 1, 2);\n"
-    "  CHK((uint32_t)(plan[0] & 0xFFFFFFFFll) == 4u && (uint32_t)((uint64_t)plan[0] >> 32) == 0x80000002u, 3);\n"
-    "  CHK(adsp_s_fifo_plan((const uint8_t *)&f, (int64_t)sizeof(f), 0x80000002ll, 0x7FFFFFFEll, 4ll | (1ll << 32), plan) == 1, 4);\n"
-    "  CHK((uint32_t)(plan[0] & 0xFFFFFFFFll) == 4u && (uint32_t)((uint64_t)plan[0] >> 32) == 0x80000002u, 5);\n"
+    "  CHECK_ALIEN(leaf_test_fifo_sign_bit(&f, sizeof(f), ring, plan));\n"
     "  /* Exercise strict-aliasing-clean float* pointer array access in swap_finish_init & swap_proc_validate */\n"
     "  struct adsp_swap_rack r; memset(&r, 0, sizeof(r));\n"
     "  float xbuf[256] = {0}; float *xptrs[2] = {NULL, NULL};\n"
@@ -959,7 +1205,7 @@
     (win32-fallback-c-pins)
     (win32-fallback-c-state-pins)
     (win32-fallback-c-leaf-pins)
-    (validate-256-pins-c "109" "110" "111")
+    "  CHECK_ALIEN(test_validate_wide(109));\n"
     "  return test_clap_leaves();\n"
     "}\n"))
 
@@ -967,29 +1213,8 @@
 (def- win32-fallback-c-pins () -> str
   (cat
     "  f.cap_frames = 16u; f.chans = 32u; f.mask = 15u;\n"
-    "  CHK(adsp_s_fifo_plan((const uint8_t *)&f, sizeof(f),\n"
-    "                       16, 0, 16ll | (1ll << 32), plan) == 1 &&\n"
-    "      (uint32_t)(plan[0] & 0xFFFFFFFFll) == 16u, 21);\n"
-    "  CHK(adsp_s_fifo_plan((const uint8_t *)&f, sizeof(f),\n"
-    "                       17, 0, 16ll | (1ll << 32), plan) == 0, 22);\n"
-    "  CHK(adsp_s_fifo_plan((const uint8_t *)&f, sizeof(f),\n"
-    "                       100, 0, 4ll | (1ll << 32), plan) == 0, 23);\n"
-    "  f.cap_frames = 2u; f.chans = 1u; f.mask = 1u;\n"
-    "  CHK(adsp_s_fifo_plan((const uint8_t *)&f, sizeof(f),\n"
-    "                       1, 0, 1ll | (1ll << 32), plan) == 1, 24);\n"
-    "  f.cap_frames = 1u;\n"
-    "  CHK(adsp_s_fifo_plan((const uint8_t *)&f, sizeof(f),\n"
-    "                       1, 0, 1ll | (1ll << 32), plan) == 0, 25);\n"
-    "  f.cap_frames = 16u; f.chans = 0u; f.mask = 15u;\n"
-    "  CHK(adsp_s_fifo_plan((const uint8_t *)&f, sizeof(f),\n"
-    "                       4, 0, 4ll | (1ll << 32), plan) == 0, 26);\n"
-    "  f.chans = 2u; f.mask = 31u;\n"
-    "  CHK(adsp_s_fifo_plan((const uint8_t *)&f, sizeof(f),\n"
-    "                       18, 16, 2ll | (1ll << 32), plan) == 0, 27);\n"
-    "  CHK(adsp_s_fifo_plan((const uint8_t *)&f, sizeof(f),\n"
-    "                       17, 15, 2ll | (1ll << 32), plan) == 1 &&\n"
-    "      adsp_s_fifo_plan((const uint8_t *)&f, sizeof(f),\n"
-    "                       0, 0, 1ll | (1ll << 32), plan) == 0, 28);\n"
+    "  f.cap_frames = 16u; f.chans = 32u; f.mask = 15u;\n"
+    "  CHECK_FIFO_LIMITS(f, plan, 21);\n"
     "  int64_t f0 = (int64_t)(3ull << 8), f1 = (int64_t)(1ull | (3ull << 8));\n"
     "  int64_t f3 = (int64_t)(3ull | (3ull << 8));\n"
     "  int64_t f2b = (int64_t)(2ull | (2ull << 16) | (2ull << 32));\n"
@@ -1011,55 +1236,7 @@
     "  CHK(adsp_s_swap_commit_prep((uint8_t *)&r, sizeof(r), 64, 1, 3, 1) == 0 &&\n"
     "      r.ctrl_active_idx == 1u && r.standby_ready == 0 &&\n"
     "      r.req_xfade_frames == 64u, 32);\n"
-    "  r.xfade_total = 0xFFFFFFFFu; r.xfade_pos = 0xFFFFFFF0u;\n"
-    "  r.process_errors = 0ull; r.swap_errors = 0ull; r.swaps_completed = 0ull;\n"
-    "  int64_t x1 = adsp_s_swap_proc_xfade_step((uint8_t *)&r, sizeof(r), 0, 0, -1);\n"
-    "  CHK(x1 == 0 && r.process_errors == 0ull && r.swap_errors == 0ull, 33);\n"
-    "  r.xfade_total = 100u; r.xfade_pos = 0u;\n"
-    "  int64_t x2 = adsp_s_swap_proc_xfade_step((uint8_t *)&r, sizeof(r),\n"
-    "                                           0, 0, (1ll << 32) + 5ll);\n"
-    "  CHK((uint32_t)((uint64_t)x2 >> 32) == 100u &&\n"
-    "      (uint32_t)(x2 & 0xFFFFFFFFll) == 16u, 34);\n"
-    "  r.xfade_total = 0x80000010u; r.xfade_pos = 0x80000000u;\n"
-    "  int64_t x3 = adsp_s_swap_proc_xfade_step((uint8_t *)&r, sizeof(r), 0, 0, 4);\n"
-    "  CHK((uint32_t)((uint64_t)x3 >> 32) == 4u &&\n"
-    "      (uint32_t)(x3 & 0xFFFFFFFFll) == 0x80000010u, 35);\n"
-    "  r.xfade_total = 10u; r.xfade_pos = 10u;\n"
-    "  CHK(adsp_s_swap_proc_xfade_step((uint8_t *)&r, sizeof(r), 0, 0, 5) == 26, 36);\n"
-    "  r.xfade_total = 0xFFFFFFFFu; r.xfade_pos = 0xFFFFFFF1u;\n"
-    "  int64_t x4 = adsp_s_swap_proc_xfade_step((uint8_t *)&r, sizeof(r), 0, 0, 5);\n"
-    "  CHK((uint32_t)((uint64_t)x4 >> 32) == 5u && (uint32_t)(x4 & 0xFFFFFFFFll) == 1u &&\n"
-    "      r.process_errors == 0ull && r.swap_errors == 0ull, 37);\n"
-    "  r.xfade_total = 0xFFFFFFF1u;\n"
-    "  CHK(adsp_s_swap_proc_xfade_step((uint8_t *)&r, sizeof(r), 0, 0, 5) == 3 &&\n"
-    "      r.process_errors == 1ull && r.swap_errors == 1ull &&\n"
-    "      r.swaps_completed == 0ull, 38);\n"
-    "  r.xfade_pos = 0xFFFFFFF2u; r.xfade_total = 0xFFFFFFF2u;\n"
-    "  CHK(adsp_s_swap_proc_xfade_step((uint8_t *)&r, sizeof(r), 0, 0, 0) == 3 &&\n"
-    "      r.process_errors == 2ull && r.swap_errors == 2ull, 39);\n"
-    "  r.xfade_pos = 0xFFFFFFF3u; r.xfade_total = 0xFFFFFFF3u;\n"
-    "  CHK(adsp_s_swap_proc_xfade_step((uint8_t *)&r, sizeof(r), 0, 0, 0) == 3 &&\n"
-    "      r.process_errors == 3ull && r.swap_errors == 3ull, 40);\n"
-    "  r.xfade_total = 0xFFFFFFFFu; r.xfade_pos = 0xFFFFFFF0u;\n"
-    "  r.xfade_samples_rendered = 50ull; r.swaps_completed = 0ull;\n"
-    "  CHK(adsp_s_swap_proc_xfade_done((uint8_t *)&r, 495, 1) == 0 &&\n"
-    "      r.xfade_samples_rendered == 50ull, 41);\n"
-    "  CHK(adsp_s_swap_proc_xfade_done((uint8_t *)&r, sizeof(r), 16) == 0 &&\n"
-    "      r.xfade_samples_rendered == 50ull && r.xfade_pos == 0xFFFFFFF0u, 42);\n"
-    "  CHK(adsp_s_swap_proc_xfade_done((uint8_t *)&r, sizeof(r), INT64_MAX) == 0 &&\n"
-    "      r.xfade_samples_rendered == 50ull && r.xfade_pos == 0xFFFFFFF0u, 43);\n"
-    "  CHK(adsp_s_swap_proc_xfade_done((uint8_t *)&r, sizeof(r), 15) == 1 &&\n"
-    "      r.xfade_pos == 0xFFFFFFFFu && r.xfade_samples_rendered == 65ull &&\n"
-    "      r.swaps_completed == 1ull, 44);\n"
-    "  CHK(adsp_s_swap_proc_xfade_done((uint8_t *)&r, sizeof(r), 0) == 1 &&\n"
-    "      r.swaps_completed == 2ull, 45);\n"
-    "  r.xfade_pos = 0u; r.xfade_total = 16u;\n"
-    "  CHK(adsp_s_swap_proc_xfade_done((uint8_t *)&r, sizeof(r),\n"
-    "                                  (1ll << 32) + 1ll) == 0 &&\n"
-    "      r.xfade_pos == 0u && r.xfade_samples_rendered == 65ull, 46);\n"
-    "  CHK(adsp_s_swap_proc_xfade_done((uint8_t *)&r, sizeof(r), 5) == 0 &&\n"
-    "      r.xfade_pos == 5u && r.xfade_samples_rendered == 70ull &&\n"
-    "      r.swaps_completed == 2ull, 47);\n"
+    "  CHECK_ALIEN(leaf_test_xfade_edges(&r, sizeof(r), xfade_offsets, 33));\n"
     "  r.ctrl_active_idx = 1u; r.standby_ready = 1; r.req_xfade_frames = 0u;\n"
     "  int64_t w48c0 = adsp_s_swap_commit_prep((uint8_t *)&r, sizeof(r), 64, 0, 3, 0);\n"
     "  int64_t w48m = adsp_s_swap_commit_prep((uint8_t *)&r, sizeof(r), 64, 1, 3, 2);\n"
@@ -1081,7 +1258,7 @@
     "  CHK(s50a == 1 && s50b == -6 && s50c == 0 && s50d == -6, 50);\n"))
 
 ;; Build and run the -D_WIN32 fallback harness under strict C11 -Wall -Wextra -Werror (+ UBSan when available).
-(def- run-win32-fallback-check ((cc str) (inc str) (wd str)) -> i64 (!io !fs !exec)
+(def- run-win32-fallback-check ((cc str) (inc str) (wd str) (driver str)) -> i64 (!io !fs !exec)
   (let* ((src (sh/path-join wd "win32_fallback_unit.c"))
          (bin (sh/path-join wd "win32_fallback_unit"))
          (_ (write-file src (win32-fallback-c-source)))
@@ -1089,7 +1266,7 @@
          (has-ub (probe-san cc wd ub-fl))
          (flags (if has-ub ub-fl nil))
          (cmd (append (list cc "-D_WIN32" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
-                      (append flags (list src "-lm" "-o" bin))))
+                      (append flags (list src driver "-lm" "-o" bin))))
          (cr (sh/exec-cmd cmd "")))
     (if (not (fx= (at cr 0) 0))
       (progn (print-err (cat "[FAIL] _WIN32 fallback build:\n" (at cr 2))) -1)
@@ -1176,6 +1353,28 @@
           ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
           (t ""))))
 
+;; Run the mobile driver against the same compiled shim leaf object used by native builds.
+(def- run-mobile-leaf-check ((root str) (cc str) (wd str) (tgt str)) -> i64 (!io !exec)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (leaf (sh/path-join wd "adsp_shim_leaf_s.o"))
+         (driver (sh/path-join wd "mobile_leaf_driver.o"))
+         (bin (sh/path-join wd "mobile_leaf_unit"))
+         (compile-leaf (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                                         "--target" tgt "--file" (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln")
+                                         "--out-obj" leaf) ""))
+         (compile-driver (sh/exec-cmd (list alien "--lib-dir" (sh/path-join root "lib") "-O2"
+                                           "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" tgt
+                                           "--file" (sh/path-join root "tests/audio_rt/bridges/native_mobile_leaf_driver.aln")
+                                           "--out-obj" driver) ""))
+         (result (cond
+                   ((not (fx= (at compile-leaf 0) 0)) compile-leaf)
+                   ((not (fx= (at compile-driver 0) 0)) compile-driver)
+                   (t (let ((link (sh/exec-cmd (list cc driver leaf "-o" bin) "")))
+                        (if (fx= (at link 0) 0) (sh/exec-cmd (list bin) "") link))))))
+    (if (and (fx= (at result 0) 0) (equal (s/trim (at result 1)) "[OK] mobile shim leaf ABI and behavior"))
+      (progn (print (s/trim (at result 1))) 0)
+      (progn (print-err (cat "[FAIL] mobile shim leaf ABI:\n" (at result 1) (at result 2))) -1))))
+
 ;; Build and run C11 unit + ASan/UBSan + strict C99 generated-header checks; returns -1 on fail else skips (>=0).
 (def- run-unit-checks ((root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((htgt (host-target)))
@@ -1199,7 +1398,11 @@
                (r-clap (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" htgt
                                           "--file" (sh/path-join root "ext/audio_rt/clap/adsp_clap_leaf_s.aln")
                                           "--out-obj" clap-obj "--emit-header" (sh/path-join wd "adsp_clap_leaf_s.h")) ""))
-               (cfiles (list src
+               (driver (sh/path-join wd "leaf_driver.o"))
+               (w-driver (sh/path-join wd "win32_driver.o"))
+               (driver-ok (build-leaf-driver root wd htgt driver nil))
+               (w-driver-ok (build-leaf-driver root wd htgt w-driver t))
+               (cfiles (list src driver
                              (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                              (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                              (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c")
@@ -1230,16 +1433,18 @@
                            (progn (print "[OK] native_leaf_s_test (Valgrind 0 errors, 0 leaks)") 0)
                            (progn (print-err (cat "[FAIL] native_leaf_s_test Valgrind:\n" (at vr 1) (at vr 2))) -1)))
                        (progn (print "[SKIP] native_leaf_s_test (Valgrind): valgrind not found") 1)))
-               (r-w32 (run-win32-fallback-check cc inc wd))
+               (r-w32 (if w-driver-ok (run-win32-fallback-check cc inc wd w-driver) -1))
                (r-cxx (run-cxx-header-check inc wd))
+               (r-mobile (run-mobile-leaf-check root cc wd htgt))
                (r-coff (run-coff-switch-check root cc inc wd)))
           (cond
             ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
             ((not (fx= (at r-plg 0) 0)) (progn (print-err (cat "[FAIL] compile adsp_plugin_leaf_s.aln:\n" (at r-plg 1) (at r-plg 2))) -1))
             ((not (fx= (at r-clap 0) 0)) (progn (print-err (cat "[FAIL] compile adsp_clap_leaf_s.aln:\n" (at r-clap 1) (at r-clap 2))) -1))
             ((not (fx= (at r-core 0) 0)) (progn (print-err (cat "[FAIL] compile adsp_native_core_leaf_s.aln:\n" (at r-core 1) (at r-core 2))) -1))
+            ((not driver-ok) -1)
             ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
-            ((or (fx< r-san 0) (fx< r-vg 0) (fx< r-w32 0) (fx< r-cxx 0) (fx< r-coff 0)) -1)
+            ((or (fx< r-mobile 0) (fx< r-san 0) (fx< r-vg 0) (fx< r-w32 0) (fx< r-cxx 0) (fx< r-coff 0)) -1)
             (t (progn (print (s/trim (at e-o2 1))) (fx+ r-san (fx+ r-vg (fx+ r-w32 (fx+ r-cxx r-coff))))))))
         (progn (print "[SKIP] native_leaf_s_test (unit+ASan): no C compiler found") 1)))))
 

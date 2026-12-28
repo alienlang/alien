@@ -26,16 +26,9 @@
 (def- patch-bytes ((bs str) (off i64) (patch str)) -> str
   (cat (sub bs 0 off) (cat patch (sub bs (fx+ off (len patch)) (len bs)))))
 
-;; Encode a 32-bit LE integer as a 4-byte string.
+;; Encode the low 32 bits of a relocation addend or instruction operand.
 (def- pack-u32 ((v i64)) -> str
-  (strbuf-to-str
-    (strbuf-push-byte!
-      (strbuf-push-byte!
-        (strbuf-push-byte!
-          (strbuf-push-byte! (strbuf-new 4) (fxand v 255))
-          (fxand (fxshr v 8) 255))
-        (fxand (fxshr v 16) 255))
-      (fxand (fxshr v 24) 255))))
+  (bytes-u32 (fxand v 4294967295)))
 
 ;; Encode byte list into a raw string.
 (def- mk-bs ((xs (list i64)) (sb !strbuf)) -> str
@@ -570,7 +563,7 @@
             (must-reject p (patch-text bs obj (cd/coffdecrel-vaddr r4) (pack-u32 -5)))
             nil)))))))
 
-;; ---- 4. Optional `lld-link` / `clang --target=x86_64-pc-windows-msvc` Cross-Link Check ----
+;; ---- 4. Optional `lld-link` Cross-Link Check ----
 
 ;; Cross-link a generated COFF `.obj` via `lld-link` if available, else print `[SKIP]`.
 (def- t-optional-lld-link () -> i64 (!io !fs !fs-ro !exec !try)
@@ -600,6 +593,12 @@
 (def- push-pad8 ((sb !strbuf) (s str)) -> !strbuf
   (push-rep-b (strbuf-push-str! sb s) 0 (fx- 8 (len s))))
 
+;; Start a Win64 COFF fixture with its section count and symbol table location.
+(def- start-coff ((capacity i64) (nsec i64) (sym-off i64) (nsyms i64)) -> !strbuf
+  (let* (((sb !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-new capacity) 34404) nsec))
+         ((syms !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb 0) sym-off) nsyms)))
+    (strbuf-push-u16! (strbuf-push-u16! syms 0) 0)))
+
 ;; Emit `n` synthetic COFF section headers for hostile bomb regressions.
 (def- push-hostile-coff-secs ((sb !strbuf) (i i64) (n i64) (rptr i64) (rsz i64) (relp i64) (nrel i64)) -> !strbuf
   (if (fx>= i n) sb
@@ -628,11 +627,8 @@
          (str-off (fx+ sym-off (fx* nsyms 18)))
          (tot (fx+ str-off (fx+ 4 (fx+ strsz 1))))
          (rsz (if overlap-raw tot 0))
-         ((s0 !strbuf) (strbuf-new tot))
-         ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s0 34404) nsec))
-         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 0) sym-off) nsyms))
-         ((s3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s2 0) 0))
-         ((s4 !strbuf) (push-hostile-coff-secs s3 0 nsec 0 rsz rel-off nrel))
+         ((hdr !strbuf) (start-coff tot nsec sym-off nsyms))
+         ((s4 !strbuf) (push-hostile-coff-secs hdr 0 nsec 0 rsz rel-off nrel))
          ((s5 !strbuf) (push-rep-b s4 0 rel-bytes))
          ((s6 !strbuf) (push-hostile-coff-syms s5 0 nsyms step 1))
          ((s7 !strbuf) (strbuf-push-byte! (push-rep-b (strbuf-push-u32! s6 (fx+ strsz 5)) 65 strsz) 0)))
@@ -693,7 +689,7 @@
 
 ;; Append one 40-byte COFF section header onto `sb`.
 (def- push-one-coff-sec ((sb !strbuf) (nm str) (rsz i64) (rptr i64) (relp i64) (nrel i64) (ch i64)) -> !strbuf
-  (let* (((s1 !strbuf) (push-rep-b (strbuf-push-str! sb nm) 0 (fx- 8 (len nm))))
+  (let* (((s1 !strbuf) (push-pad8 sb nm))
          ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s1 0) 0))
          ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 rsz) rptr))
          ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 relp) 0))
@@ -710,11 +706,8 @@
          (sym-off (fx+ rel-off rel-bytes))
          (str-off (fx+ sym-off 18))
          (tot (fx+ str-off 4))
-         ((s0 !strbuf) (strbuf-new tot))
-         ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s0 34404) nsec))
-         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 0) sym-off) 1))
-         ((s3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s2 0) 0))
-         ((s4 !strbuf) (push-one-coff-sec s3 ".text" 4 text-off 0 0 1610612768))
+         ((hdr !strbuf) (start-coff tot nsec sym-off 1))
+         ((s4 !strbuf) (push-one-coff-sec hdr ".text" 4 text-off 0 0 1610612768))
          ((s5 !strbuf) (push-one-coff-sec s4 ".rdata" 0 0 0 0 1073741888))
          ((s6 !strbuf) (push-one-coff-sec s5 ".pdata" 0 0 0 0 1073741888))
          ((s7 !strbuf) (push-one-coff-sec s6 ".xdata" 0 0 0 0 1073741888))
@@ -740,11 +733,8 @@
          (sym-off (fx+ pay-off (len payload)))
          (str-off (fx+ sym-off 18))
          (tot (fx+ str-off 4))
-         ((s0 !strbuf) (strbuf-new tot))
-         ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s0 34404) nsec))
-         ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s1 0) sym-off) 1))
-         ((s3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s2 0) 0))
-         ((s4 !strbuf) (push-one-coff-sec s3 ".text" 4 text-off 0 0 1610612768))
+         ((hdr !strbuf) (start-coff tot nsec sym-off 1))
+         ((s4 !strbuf) (push-one-coff-sec hdr ".text" 4 text-off 0 0 1610612768))
          ((s5 !strbuf) (push-one-coff-sec s4 ".rdata" 0 0 0 0 1073741888))
          ((s6 !strbuf) (push-one-coff-sec s5 ".pdata" 0 0 0 0 1073741888))
          ((s7 !strbuf) (push-one-coff-sec s6 ".xdata" 0 0 0 0 1073741888))
@@ -754,12 +744,6 @@
          ((s11 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u16!
                           (strbuf-push-u16! (strbuf-push-u32! s10 0) 1) 32) 2) 0)))
     (strbuf-to-str (strbuf-push-u32! s11 4))))
-
-;; Locate a decoded COFF section by exact name.
-(def- find-coff-sec ((secs (list cd/CoffDecSec)) (nm str)) -> (? cd/CoffDecSec)
-  (cond ((null secs) nil)
-        ((equal (cd/CoffDecSec-name (car secs)) nm) (car secs))
-        (t (find-coff-sec (cdr secs) nm))))
 
 ;; True when `decode-x64-coff` rejects `bs` as overlapping COFF headers.
 (def- coff-err-hdr-ov? ((bs str)) -> bool
@@ -771,7 +755,7 @@
 (def- coff-sec5-data-eq? ((bs str) (want str)) -> bool
   (match (cd/decode-x64-coff bs)
     ((res/Ok o)
-     (if-some (sc (find-coff-sec (cd/coffdecobj-secs o) ".sec5"))
+     (if-some (sc (find-sec (cd/coffdecobj-secs o) ".sec5"))
        (and (fx= (len (cd/coffdecsec-data sc)) (len want))
             (equal (cd/coffdecsec-data sc) want))
        nil))
@@ -782,7 +766,7 @@
 (def- t-coff-bss-sections () -> bool
   (let* ((ok-small (match (cd/decode-x64-coff (mk-bss-coff 16 nil nil))
                      ((res/Ok o)
-                      (if-some (bs (find-coff-sec (cd/coffdecobj-secs o) ".bss"))
+                      (if-some (bs (find-sec (cd/coffdecobj-secs o) ".bss"))
                         (and (fx= (cd/coffdecsec-raw-sz bs) 16)
                              (fx= (cd/coffdecsec-raw-ptr bs) 0)
                              (fx= (len (cd/coffdecsec-data bs)) 0))
@@ -790,15 +774,15 @@
                      (_ nil)))
          (ok-large (match (cd/decode-x64-coff (mk-bss-coff 4096 nil nil))
                      ((res/Ok o)
-                      (if-some (bs (find-coff-sec (cd/coffdecobj-secs o) ".bss"))
+                      (if-some (bs (find-sec (cd/coffdecobj-secs o) ".bss"))
                         (and (fx= (cd/coffdecsec-raw-sz bs) 4096)
                              (fx= (len (cd/coffdecsec-data bs)) 0))
                         nil))
                      (_ nil)))
          (ok-two (match (cd/decode-x64-coff (mk-bss-coff 32 t nil))
                    ((res/Ok o)
-                    (and (not (null (find-coff-sec (cd/coffdecobj-secs o) ".bss")))
-                         (not (null (find-coff-sec (cd/coffdecobj-secs o) ".bss$2")))))
+                    (and (not (null (find-sec (cd/coffdecobj-secs o) ".bss")))
+                         (not (null (find-sec (cd/coffdecobj-secs o) ".bss$2")))))
                    (_ nil)))
          (ok-rel (match (cd/decode-x64-coff (mk-bss-coff 16 nil t))
                    ((res/Err m) (fx>= (string-find m "relocation vaddr out of section bounds" 0) 0))

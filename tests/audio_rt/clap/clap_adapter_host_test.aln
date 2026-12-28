@@ -68,25 +68,30 @@
               "adsp_apply_shadow(ad, ctx->slab, 0ull); adsp_zero_voice_gates")
         (list "mono-stereo" "{ NULL, CLAP_PORT_MONO, CLAP_PORT_STEREO }"
               "{ NULL, CLAP_PORT_STEREO, CLAP_PORT_MONO }")
-        (list "activation-guard" "if (!adsp_s_clap_activate_ok" "if (0 && !adsp_s_clap_activate_ok")
+        (list "activation-guard" "!adsp_s_clap_activate_ok(ctx->channels_in, ctx->channels_out, ctx->max_frames) ||" "")
+        (list "failed-init" "ad->vt.init(ctx->slab, sr) != ADSP_OK || " "")
         (list "missing-header" "hdr ? (int64_t)hdr->time : -1" "hdr ? (int64_t)hdr->time : 4294967295")
-        (list "batch-entry" "&batch[j], 1u" "&batch[0], 1u")
-        (list "volume" "act == 4 ? (uint64_t)f[2] : 0ull" "0ull")
-        (list "flush-dirty" "dirty_add |= (1ull << (uint32_t)slot);" "dirty_add |= 0ull;")
+        (list "batch-entry" "{ group, mode == ADSP_PUSH_VOLUME" "{ st[2] | st[3], mode == ADSP_PUSH_VOLUME")
+        (list "volume" "matched, f[2], when" "matched, 0, when")
+        (list "flush-dirty" "if (slot >= 0) dirty_add |= 1ull << slot;" "(void)slot;")
         (list "load-dirty" "if (dirty != 0ull) adsp_dirty_or(ad, dirty);"
               "if (dirty != 0ull) adsp_dirty_or(ad, 0ull);")
-        (list "refused-dirty" "adsp_dirty_or(ad, dirty_mask | (1ull << slot));" "adsp_dirty_or(ad, 0ull);")
-        (list "refused-dirty-remainder" "adsp_dirty_or(ad, dirty_mask | (1ull << slot));"
+        (list "refused-dirty" "adsp_dirty_or(ad, dirty_mask);" "adsp_dirty_or(ad, 0ull);")
+        (list "refused-dirty-slot" "adsp_dirty_or(ad, dirty_mask);" "adsp_dirty_or(ad, dirty_mask & (dirty_mask - 1u));")
+        (list "refused-dirty-remainder" "adsp_dirty_or(ad, dirty_mask);"
               "adsp_dirty_or(ad, 1ull << slot);")
-        (list "refused-single" "j, (int64_t)is_vel,\n                                    ad->vt.ring_push_n(ctx->slab, &batch[j], 1u)"
-              "j, (int64_t)is_vel,\n                                    (ad->vt.ring_push_n(ctx->slab, &batch[j], 1u), ADSP_OK)")
-        (list "refused-drain" "ADSP_RO(nm), rc))" "ADSP_RO(nm), ((void)rc, ADSP_OK)))")
+        (list "refused-single" "rc = ad->vt.ring_push_n(ctx->slab, ev, (uint32_t)n);"
+              "rc = ad->vt.ring_push_n(ctx->slab, ev, (uint32_t)n); if (mode == ADSP_PUSH_OFF && n == 1) rc = ADSP_OK;")
+        (list "refused-drain" "rc = ad->vt.ring_push_n(ctx->slab, ev, (uint32_t)n);"
+              "rc = ad->vt.ring_push_n(ctx->slab, ev, (uint32_t)n); if (mode == ADSP_PUSH_DRAIN) rc = ADSP_OK;")
         (list "ring-capacity" "ctx->ring_cap = ad->vt.ring_capacity();" "ctx->ring_cap = 16u;")
         (list "prefix-capacity" "adsp_cap(in_count, ADSP_SHIM_MAX_EVENTS_PER_CALL)" "adsp_cap(in_count, 255u)")
         (list "reset-voices" "ad->vt.init(ctx->slab, ctx->sample_rate);\n  (void)adsp_s_clap_voices_reset(ADSP_OBJ(ctx->voices));"
               "ad->vt.init(ctx->slab, ctx->sample_rate);")
         (list "dirty-position" "pd->id, (uint64_t)cb, pos)" "pd->id, (uint64_t)cb, 0u)")
         (list "input-buffer" "!adsp_io_ok(ctx->channels_in, ab_in) || " "")
+        (list "suffix-overflow" "if ((suffix >> 32) != 0)" "if (suffix < 0)")
+        (list "suffix-every-voice" "0xFFFFFFFFll, -1)" "0xFFFFFFFFll, 10)")
         (list "suffix-choke" " || hdr->type == CLAP_EVENT_NOTE_CHOKE" "")
         (list "write-offset" "os->write(os, p + off, sz - off)" "os->write(os, p, sz - off)")
         (list "read-offset" "is->read(is, p + off, sz - off)" "is->read(is, p, sz - off)")))
