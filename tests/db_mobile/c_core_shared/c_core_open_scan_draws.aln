@@ -1,0 +1,113 @@
+;;; tests/db_mobile/c_core_shared/c_core_open_scan_draws.aln -- Random outcomes of the requests of
+;;; adm_s_open_scan_walk.
+
+(module c_core_shared.c_core_open_scan_draws
+  (import c_core_shared.walk_block :only (sfx put put4 claim look))
+  (import c_core_shared.c_core_open_scan_block :only (rnd sealed tab-slot entry))
+  (export draw)
+
+  ;; Suspect count of an inspect header: round 0 (sk 0) draws 0, 1..6, 33..40, or rarely 2^32 - 1; rounds 1..3 mostly
+  ;; shrink below the previous count ps (0 half the time) and rarely repeat it; later rounds report none.
+  (def- draw-susp ((m int) (sk i64) (ps i64)) -> i64 !ffi
+    (let ((x (fxmod (rnd m) 40)))
+      (cond
+        ((fx= sk 0)
+         (cond
+           ((fx< x 16) 0)
+           ((fx< x 34) (fx+ 1 (fxmod (rnd m) 6)))
+           ((fx< x 39) (fx+ 33 (fxmod (rnd m) 8)))
+           (t 4294967295)))
+        ((or (fx>= (sfx m 13) 4) (fx< ps 1)) 0)
+        ((fx= x 0) ps)
+        ((fx< x 20) 0)
+        (t (fxmod (rnd m) ps)))))
+
+  ;; Inspect header outcome (op 3) {rc, seen log, seen checkpoint, obsolete n, position, required n, position, suspect
+  ;; n, position, has more} within the reply body: rc 1, 0 (malformed), or -2 (513.. required names).
+  (def- draw-parse ((m int) (e i64) (sk i64) (r i64)) -> i64 !ffi
+    (let* ((x (fxmod r 64))
+           (rc (cond ((fx= x 0) 0) ((fx= x 1) -2) (t 1)))
+           (ob (if (or (fx= sk 1) (fx= (fxmod (rnd m) 3) 0)) 0 (fx+ 1 (fxmod (rnd m) 3))))
+           (rn (if (fx= rc -2) (fx+ 513 (fxmod (rnd m) 50)) (fxmod (rnd m) 5)))
+           (sc (draw-susp m sk (sfx m 15)))
+           (hm (if (fx= sc 0) (fx- (fxmod (rnd m) 3) 1) -1)))
+      (entry m e rc (fxmod (rnd m) 1000) (fxmod (rnd m) 40))
+      (put m (fx+ e 3) ob)
+      (put4 m (fx+ e 4) (if (fx= ob 0) 0 (fxmod (rnd m) 200)) rn (fxmod (rnd m) 200) sc)
+      (put m (fx+ e 8) (fxmod (rnd m) 200)) (put m (fx+ e 9) hm)
+      e))
+
+  ;; Open-end parse outcome (op 19): rc 0 (one in 32), else 1 with mostly writable, rarely degraded, slot 0..1,
+  ;; manifest 0 or 65536 bytes, a 0..63-byte name at 8..107, a 36-byte log header, and fence one in 4.
+  (def- draw-oe ((m int) (e i64) (x i64)) -> i64 !ffi
+    (if (fx= x 0)
+      (entry m e 0 0 0)
+      (progn
+        (entry m e 1 (if (fx= (fxmod (rnd m) 4) 0) 0 1) (if (fx= (fxmod (rnd m) 8) 0) 1 0))
+        (put4 m (fx+ e 3) (fxmod (rnd m) 2) 0 (if (fx= (fxmod (rnd m) 2) 0) 0 65536) (fx+ 8 (fxmod (rnd m) 100)))
+        (put4 m (fx+ e 7) (fxmod (rnd m) 64) 0 36 (if (fx= (fxmod (rnd m) 4) 0) 1 0))
+        e)))
+
+  ;; Send draws a 600..4099-byte reply body only on success, so failures consume no random word.
+  (def- send-entry ((m int) (e i64) (st i64)) -> i64 !ffi
+    (entry m e st (if (fx= st 0) (fx+ 600 (fxmod (rnd m) 3500)) 0) 0))
+
+  ;; Frame and trailer outcomes are positions limited by batch bytes minus 4, with a synthetic failure at draw 0.
+  (def- frame-position ((m int) (x i64) (pos i64)) -> i64 !ffi
+    (if (or (fx= x 0) (fx> pos (fx- (sfx m 19) 4))) -1 pos))
+
+  ;; Claim a slot for the current request and draw only that outcome. A bad op or a full table returns -1.
+  (def draw ((m int) (op i64)) -> i64 !ffi
+    (let ((c (claim m op 28 104 192)))
+      (if (fx< c 0) -1
+        (let* ((e (tab-slot op c)) (r (rnd m)) (x (fxmod r 32)) (a (sfx m 97)) (b (sfx m 98)))
+          (case op
+            ;; List: capacity retry with a partial count, IO, allocation failure (1), exactly cap or 0..min(cap, 40).
+            (0 (let* ((i (fxmod r 16))
+                      (st (cond ((fx< i 4) -11) ((fx= i 4) -16) ((fx= i 5) 1) (t 0)))
+                      (n (cond ((fx= st -11) (fxmod (rnd m) 5))
+                               ((not (fx= st 0)) 0)
+                               ((fx= i 6) a)
+                               (t (fxmod (rnd m) (if (fx< a 41) (fx+ a 1) 41))))))
+                 (entry m e st n 0)))
+            ;; Message: allocation/encoding failure, directory framing (17..a-4 or short 9), 31-byte batch header, or a-4 definitions.
+            (1 (entry m e (cond ((fx< x 2) (look (vec -11 -1) x -1))
+                                 ((fx= b 0) (if (fx= x 2) 9 (fx+ 17 (fxmod (rnd m) (fx- a 20)))))
+                                 ((fx= b 1) 31) (t (fx- a 4))) 0 0))
+            ;; Directory/batch send: IO, BAD_RECORD, BUSY, CORRUPT, else OK; the open-end send can return BUSY only when deferred.
+            (2 (send-entry m e (look (vec -16 -2 -20 -6) x 0)))
+            (3 (draw-parse m e a r))
+            ;; Obsolete names, then the name copies (next position b + 10, -1, or -11 for required names).
+            (4 (entry m e (look (vec -2 -11) x 0) 0 0))
+            ((5 6) (entry m e (cond ((fx= x 0) -1) ((and (fx= x 1) (fx= op 5)) -11) (t (fx+ b 10))) 0 0))
+            ;; Size: IO, NOT_FOUND, oversize (CORRUPT) or negative; plaintext near the 16 MiB - 1 KiB scan threshold or
+            ;; several MiB (batch fit breaks). Otherwise small logs, 0..299 bytes if sealed.
+            (7 (let* ((i (fxmod r 64)) (sl (sealed m)) (st (look (vec -16 -3) i 0))
+                      (n (cond ((fx< i 2) 0) ((fx= i 2) (if (fx= sl 1) 28311553 16777217)) ((fx= i 3) -5)
+                               ((fx= sl 1) (if (fx< i 24) (fxmod (rnd m) 101) (fx+ 100 (fxmod (rnd m) 200))))
+                               ((fx< i 7) (fx+ 16776100 (fxmod (rnd m) 1117)))
+                               ((fx< i 10) (fx+ 6000000 (fxmod (rnd m) 4000000))) (t (fxmod (rnd m) 4096)))))
+                 (entry m e st n 0)))
+            ;; Read {status, seq, got}: IO, CORRUPT, short or full. Unseal {status, got}: AUTH_FAILED, a 35-byte header,
+            ;; CORRUPT, UNSUPPORTED_PROFILE, else 36. Scan returns {rc, header verdict}, then frame, register and trailer.
+            (8 (let ((st (look (vec -16 0 -6) x 0)))
+                 (if (fx= st 0) (entry m e 0 (fxmod (rnd m) 1000) (if (fx= x 1) (fxshr a 1) a)) (entry m e st 0 0))))
+            (9 (entry m e (look (vec -18 0 -6 -6 -17 -17) x 0) (look (vec 0 35 0 0 0 0) x 36) 0))
+            (10 (entry m e (if (fx= x 0) 0 1) (if (fx= x 0) 0 (fxmod (rnd m) 2)) 0))
+            (11 (entry m e (frame-position m x (fx+ a (fx+ 14 (sfx m 99)))) 0 0))
+            (12 (entry m e (if (fx= x 0) 0 1) 0 0))
+            (13 (entry m e (if (fx= x 1) 9 (frame-position m x (fx+ a 9))) 0 0))
+            ;; Load with any non-inline flag, finalize, then the open-end defer verdict and nonce.
+            (14 (entry m e (if (fx= x 0) -6 0) (fxmod (rnd m) 2) 0))
+            (15 (entry m e (if (fx= x 0) -2 0) 0 0))
+            (16 (entry m e (if (fx< x 12) 1 0) 0 0))
+            ((17 22 25) (entry m e (look (vec -16 -6) x 0) 0 0)) ; nonce, rotate, notice
+            (18 (send-entry m e (if (and (fx= b 1) (fx< x 4)) -20 (look (vec 0 0 0 0 -16 -9) x 0))))
+            (19 (draw-oe m e x))
+            ;; Flow verdict {rc, sequence}: -2, -9, 2, 1 or 0. Publish includes the obsolete set size; deletion includes any failure.
+            (20 (let ((st (cond ((fx< x 3) -2) ((fx= x 3) -9) ((fx< x 14) 2) ((fx< x 26) 1) (t 0))))
+                  (entry m e st (if (fx= st 1) (fx+ 1 (fxmod (rnd m) 1000)) 0) 0)))
+            (23 (entry m e (if (fx= x 0) -2 0) (fxmod (rnd m) 3) 0))
+            (24 (entry m e 0 (if (fx< x 8) 1 0) 0))
+            (27 (entry m e (look (vec -20 -6) x 0) 0 0)) ; fence
+            (else (entry m e 0 0 0)))))))) ; state and commit

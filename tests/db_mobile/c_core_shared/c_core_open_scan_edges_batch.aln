@@ -1,0 +1,104 @@
+;;; tests/db_mobile/c_core_shared/c_core_open_scan_edges_batch.aln -- Edge scripts 55..116: suspect batch, definitions
+;;; and loads.
+
+(module c_core_shared.c_core_open_scan_edges_batch
+  (import c_core_shared.c_core_open_scan_setups :only (e-parse e-susp e-read e-tail sized first-read registered-frame
+          e-scan e-end))
+  (import c_core_shared.c_core_open_scan_edge_run :only (scan-cases))
+  (export edge-scripts-b)
+
+  ;; Edge scripts 55..116: suspect names, sizing and batch fit, reads, unseals, plaintext scans, frames, registration,
+  ;; the trailer and batch send, the next round, OP-OPEN-DEFS, OP-LOAD, and the finalize.
+  (def edge-scripts-b () -> (list (vec i64))
+    (scan-cases 62
+      ;; 55..59: a failed suspect copy is BAD_RECORD; a tampered take, parse result, round limit, or previous count at
+      ;; an outstanding request rejects.
+      ((e-susp 0) 2 -1 -2
+        :next 1 16 2 2 90 -1)
+      ((e-parse 0 0) 1 24 2 1 25 40 2 1 1 1 29 -2 2 50 -1
+        :next 1 14 16 2 1 -1
+        :next 1 15 0 2 1 -1)
+      ;; 60..70: a size failure passes through; 16 MiB + 1 plaintext, 27 MiB + 1 sealed, or negative sizes are CORRUPT
+      ;; while 16 MiB plaintext (68 bytes) and 27 MiB sealed fit; a later 7 MiB log breaks the fit after a 10 MiB one;
+      ;; 16 MiB - 1 KiB adds size + 32 and stops the next suspect; sealed suspects add 68 each; a tampered sizing index
+      ;; or batch bytes rejects.
+      ((e-susp 0) 2 90 1 2 -16 -16
+        :next 2 90 1 1 7 16777217 2 0 -6
+        :next 2 90 1 1 7 16777216 2 0 1 3 0 7 3 1 1 4 19 324 4 32 16777216)
+      ((e-susp 1) 2 90 1 1 7 28311553 2 0 -6
+        :next 2 90 1 1 7 28311552 2 0 1 4 19 324 4 32 28311552)
+      ((e-susp 0) 2 90 1 1 7 -5 2 0 -6
+        :next 2 90 1 1 7 10485760 2 0 1 1 7 7340032 2 0 1 3 0 1 3 1 10486048 3 3 1 4 17 0
+        :next 2 90 1 1 7 16776192 2 0 1 1 7 0 2 0 1 3 1 16776480 3 3 1)
+      ((e-read 1) 4 19 460 4 18 3 4 30 31)
+      ((e-susp 0) 2 90 1 1 17 1 2 0 -1)
+      ((e-read 0) 1 19 255 2 0 -1)
+      ;; 71..76: a batch header allocation failure is CAPACITY_EXCEEDED while positions 30 and 32 reject; a read failure
+      ;; passes through, and a read past the fitted size or with a negative sequence rejects.
+      ((sized 0) 2 -11 -11
+        :next 2 30 -1
+        :next 2 32 -1)
+      ((e-read 0) 2 -16 -16
+        :next 1 9 101 1 8 5 2 0 -1
+        :next 1 9 100 1 8 -1 2 0 -1)
+      ;; 77..82: a small plaintext suspect frames all 100 bytes; sealed suspects unseal sequence 5 to exactly 36 bytes
+      ;; (35 is CORRUPT, AUTH_FAILED passes through, and a tampered 37 at the outstanding frame rejects); a short read
+      ;; frames only the bytes read.
+      ((first-read 0) 3 0 11 3 1 31 3 2 5 3 3 100)
+      ((first-read 1) 3 0 9 3 1 5 1 9 36 2 0 1 3 0 11 3 2 5 3 3 36
+        :next 1 9 35 2 0 -6
+        :next 2 -18 -18
+        :next 1 9 36 2 0 1 1 9 37 2 81 -1)
+      ((e-read 0) 1 8 5 1 9 50 2 0 1 3 3 50)
+      ;; 83..88: a scanned plaintext log frames 36 (clean header) or 0 bytes, a dirty scan is CORRUPT, rc 2 or a
+      ;; verdict of 2 rejects; exactly 16 MiB - 1 KiB read bytes frame without a scan.
+      ((e-scan) 1 10 1 2 1 1 3 0 11 3 2 9 3 3 36
+        :next 1 10 0 2 1 1 3 0 11 3 3 0
+        :next 2 0 -6
+        :next 2 2 -1
+        :next 1 10 2 2 1 -1)
+      ((e-susp 0) 2 90 1 1 7 16776192 2 0 1 1 7 0 2 0 1 2 31 1 1 8 3 1 9 16776192 2 0 1 3 0 11
+        3 3 16776192)
+      ;; 89..95: frame failure is CAPACITY_EXCEEDED, a position not past the previous one or beyond bytes - 4 rejects;
+      ;; a refused registration is CAPACITY_EXCEEDED, 2 rejects, and 1 reads the next suspect; a tampered frame index
+      ;; past the fitted count rejects.
+      ((first-read 0) 2 -1 -11
+        :next 2 31 -1
+        :next 2 949 -1)
+      ((registered-frame) 3 0 12 3 1 0 2 0 -11
+        :next 2 2 -1
+        :next 2 1 1 3 0 8 3 1 200 3 2 1 4 17 1)
+      ((e-read 0) 1 17 3 2 0 -1)
+      ;; 96..101: trailer failures (-1, 16) are CAPACITY_EXCEEDED, a trailer not past the last frame or beyond bytes - 4
+      ;; rejects; the batch send failure passes through; the send starts round 1 (no obsolete names), whose 3 or more
+      ;; suspects are CORRUPT; a tampered round 16 below limit 17 is CORRUPT at the send.
+      ((e-end) 2 -1 -11
+        :next 2 16 -11
+        :next 2 673 -1
+        :next 2 682 1 3 0 2 3 1 682 3 2 0 2 -16 -16
+        :next 2 682 1 2 0 1 3 0 3 3 1 1 4 13 1 1 22 2 1 26 3 2 1 1 3 0 5 2 50 -6
+        :next 2 682 1 1 13 16 2 0 -6)
+      ;; 102..109: loads (any non-inline last load finalizes; an inline last load completes without it), a load
+      ;; failure passing through, definitions framed and sent (sensitive when sealed) before the loads, a definitions
+      ;; length other than 16 + length rejecting, a tampered any or load index rejecting, and a finished scan latching.
+      ((e-tail 0 0) 3 0 14 3 1 0 3 2 0 1 11 1 2 0 1 3 0 14 3 1 1 3 2 1 1 11 1 2 0 1 3 0 15 2 0 1
+        3 0 16 3 1 10 4 3 9
+        4 4 4 4 28 1
+        :next 1 11 1 2 0 1 1 11 0 2 0 1 3 0 16
+        :next 2 -6 -6)
+      ((e-tail 2 5) 3 0 1 3 1 25 3 2 2 2 21 1 3 0 2 3 1 21 3 2 0 2 0 1 3 0 14 3 1 0)
+      ((e-tail 3 5) 2 21 1 3 2 1 2 -16 -16)
+      ((e-tail 2 5) 2 20 -1)
+      ((e-tail 0 0) 1 11 2 2 0 -1
+        :next 1 17 2 2 0 -1)
+      ;; 110..116: a round at its limit minus 1 with suspects is CORRUPT; 16 MiB - 1 KiB + 1 adds 68 bytes; any
+      ;; non-inline without required files, suspects at an outstanding load, a tampered definitions length at the
+      ;; outstanding send, a tampered round at the outstanding obsolete names, or 513 required names at the outstanding
+      ;; copy reject.
+      ((e-parse 0 0) 1 13 16 1 26 3 1 27 80 2 1 -6)
+      ((e-susp 0) 2 90 1 1 7 16776193 2 0 1 4 19 324)
+      ((e-parse 0 0) 1 11 1 2 1 -1)
+      ((e-tail 0 0) 1 26 1 2 0 -1)
+      ((e-tail 2 5) 2 21 1 1 30 20 2 0 -1)
+      ((e-parse 0 0) 1 22 2 1 23 30 2 1 1 1 13 1 2 0 -1
+        :next 1 24 2 1 25 40 1 26 3 1 27 80 2 1 1 1 24 513 2 50 -1))))

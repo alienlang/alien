@@ -1,0 +1,68 @@
+;;; tests/db_mobile/c_core_shared/c_core_open_scan_edge_run.aln -- Table macro and interpreter of the edge scripts.
+
+(module c_core_shared.c_core_open_scan_edge_run
+  (import c_core_shared.walk_block :only (slot put sp zero-slots))
+  (export scan-cases run-edges)
+
+  (extern-c c-walk "adm_s_open_scan_walk" ((ws c-ptr) (rc i64) (rq c-ptr)) -> i64)
+
+  ;; Fail-closed edge scripts of (code a b) triples over ws/rq: code 0 zeroes ws and sets flags ws[1] = a and the
+  ;; definitions length ws[2] = b; 1 sets ws[a] = b; 2 steps with rc a expecting result b; 3 expects rq[a] = b; 4 expects
+  ;; ws[a] = b; 5 steps with rc a ignoring the result; 6 steps with a null ws expecting b; 7 steps with a null rq
+  ;; expecting b. A script is the concatenation of its setup prefix and tail.
+  ;; Signed word of the walker's block, including boxed literals at the range boundaries.
+  (def- edge-word-p (x) (and (integerp x) (>= x -9223372036854775808) (<= x 9223372036854775807)))
+
+  ;; A row shares an optional setup call across the cases separated by :next. Scan once, expanding each case
+  ;; to its own vector so its edge number, triple numbers and use of the same mutable block do not change.
+  (def- scan-row (xs prefix steps acc)
+    (cond
+      ((or (null xs) (and (pairp xs) (eq (car xs) ':next)))
+       (if (null steps) (error "scan-cases: empty case")
+         (let* ((v (cons 'vec (reverse steps)))
+                (out (cons (if prefix `(vec-append ,prefix ,v) v) acc)))
+           (if (null xs) out (scan-row (cdr xs) prefix nil out)))))
+      ((and (pairp xs) (fixnump (car xs)) (fx>= (car xs) 0) (fx<= (car xs) 7)
+            (pairp (cdr xs)) (edge-word-p (cadr xs)) (pairp (cddr xs)) (edge-word-p (car (cddr xs))))
+       (scan-row (cdr (cddr xs)) prefix (cons (car (cddr xs)) (cons (cadr xs) (cons (car xs) steps))) acc))
+      (t (error "scan-cases: expected (code a b) triples"))))
+
+  ;; Collect scripts in reverse for one flat list. A setup is a function call with signed word arguments.
+  (def- setup-args-p (xs)
+    (or (null xs) (and (pairp xs) (edge-word-p (car xs)) (setup-args-p (cdr xs)))))
+  (def- scan-rows (rows acc)
+    (if (null rows) (reverse acc)
+      (let* ((r (car rows)) (head (and (pairp r) (car r))))
+        (cond ((not (pairp r)) (error "scan-cases: expected a nonempty row"))
+              ((not (pairp head)) (scan-rows (cdr rows) (scan-row r nil nil acc)))
+              ((and (symbolp (car head)) (not (null (car head))) (setup-args-p (cdr head)))
+               (scan-rows (cdr rows) (scan-row (cdr r) head nil acc)))
+              (t (error "scan-cases: expected a setup call with literal signed words"))))))
+
+  ;; Reject a missing or extra edge during expansion, before the suite can run.
+  (defmacro scan-cases (expected &rest rows)
+    (let* ((scripts (scan-rows rows nil)) (actual (len scripts)))
+      (if (and (pairp rows) (fixnump expected) (fx= actual expected))
+        (cons 'list scripts)
+        (error (cat "scan-cases: expected " (str expected) " edges, got " (str actual))))))
+
+  ;; Run one edge script from triple i; returns 0 or the 1-based failing triple.
+  (def- edge-run ((m int) (xs (vec i64)) (i i64)) -> i64 !ffi
+    (if (fx>= i (len xs))
+      0
+      (let* ((c (at xs i)) (a (at xs (fx+ i 1))) (b (at xs (fx+ i 2)))
+             (ok (case c
+                   (0 (zero-slots m 0 100) (put m 1 a) (put m 2 b) t)
+                   (1 (put m a b) t)
+                   ((2 5 6 7)
+                    (let ((r (c-walk (if (fx= c 6) 0 (sp m 0)) a (if (fx= c 7) 0 (sp m 96)))))
+                      (or (fx= c 5) (= r b))))
+                   (else (= (slot m (if (fx= c 3) (fx+ 96 a) a)) b)))))
+        (if ok (edge-run m xs (fx+ i 3)) (fx+ (fx/ i 3) 1)))))
+
+  ;; Run every edge script; prints a diagnostic and returns 1 at the first failure, else 0.
+  (def run-edges ((m int) (xs (list (vec i64))) (id i64)) -> i64 (!io !ffi)
+    (if (null xs) 0
+      (let ((r (edge-run m (car xs) 0)))
+        (if (fx= r 0) (run-edges m (cdr xs) (fx+ id 1))
+          (progn (print (cat "[FAIL] core_s open scan edge " (str id) " step " (str r))) 1))))))
