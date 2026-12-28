@@ -271,7 +271,7 @@
          (_st1 (git-in wt (list "add" "lib/checked_mods/wasm_checked.aln" "bench/verify/check-lean-extraction.aln")))
          (r-tr (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (tr-out (combined-out r-tr))
-         (f1 (chk (and (not (fx= (at r-tr 0) 0)) (not (s/contains tr-out "PWNED")))
+         (f1 (chk (and (rejected-with-p r-tr "Lean extraction-drift check failed") (not (s/contains tr-out "PWNED")))
                "check_pre_push --staged rejects candidate check-lean-extraction.aln tamper in --trusted-mode (zero PWNED)" fails))
          ;; Hand-edited WireCheckedExtracted.lean fails closed
          (_r2 (git-in wt (list "reset" "--hard" "-q" base-sha)))
@@ -311,7 +311,7 @@
          (r-x (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (f6 (chk (and (fx= (at r-r 0) 0) (s/contains (at r-r 1) "1 staged file(s), 0 violations"))
                "check_pre_push --staged accepts docs/agent-roles/ playbooks" f5))
-         (f7 (chk (rejected-with-p r-x "unrecognized docs/ subfolder (use docs/designs/<domain>/ for design specs, docs/reports/ for reports, or docs/<kebab>.md for canonical guides): docs/agent-roles-x/probe-role.md")
+         (f7 (chk (rejected-with-p r-x "unrecognized docs/ subfolder (use docs/designs/<domain>/ for design specs, docs/reports/ for reports, docs/{internals,os,ml}/<kebab>.md for topic guides, or docs/<kebab>.md for canonical guides): docs/agent-roles-x/probe-role.md")
                "check_pre_push --staged rejects lookalike docs/agent-roles-x/ subfolder" f6)))
     f7))
 
@@ -332,7 +332,7 @@
          (_so (git-in wt (list "add" "tools/os_unified_extract.aln" "bench/verify/os/extract/ExtractedOsNetFreestanding.lean")))
          (r-ou (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (ou-out (combined-out r-ou))
-         (f1 (chk (and (not (fx= (at r-ou 0) 0)) (not (s/contains ou-out "PWNED_OS")))
+         (f1 (chk (and (rejected-with-p r-ou "ExtractedOsNetFreestanding.lean is stale or hand-edited") (not (s/contains ou-out "PWNED_OS")))
                "check_pre_push --staged rejects candidate tools/os_unified_extract.aln tamper in --trusted-mode (zero PWNED_OS)" fails))
          ;; 2. Staged unguarded check-foo-extraction.aln fails closed via check_pre_push --staged
          (_r2 (git-in wt (list "reset" "--hard" "-q" base-sha)))
@@ -379,13 +379,37 @@
          (row (if bind (cat p " support:generated @surface " (crypto/sha256-hex (read-file (sh/path-join wt p)))) "")))
     (write-file lk (cat (string-join (if bind (s/sort-strings (cons row rows)) rows) "\n") "\n"))))
 
-;; Register the generated file at p as the extracted module nm of run_verify.aln in wt, and bind it in the lockfile. A new
-;; Lean file needs both: the proof ratchet rejects one that only a comment mentions.
+;; Files besides bench/verify/ that a change to run_verify.aln or the Lean file count must update to pass the pre-push gate.
+(def- d2-runner () -> str "tests/run_alienfs_hw_storage_test.aln")
+(def- inventory-doc () -> str "docs/verification-and-security.md")
+
+;; Pin the edited run_verify.aln of wt, whose text was `old`, in the OS flash D2 manifest, and pin that manifest in its runner. The gate
+;; rejects a stale pin before it reads the proofs, so without this a rejected fixture would prove nothing about extraction.
+(def- repin-d2 ((wt str) (old str)) -> any (!io !fs !fs-ro)
+  (let* ((rel "bench/verify/run_verify.aln") (man (sh/path-join wt "bench/verify/os/flash_journal_d2_manifest.json")) (rp (sh/path-join wt (d2-runner)))
+         (row (lambda ((text str)) -> str (cat "\"" rel "\":\"" (crypto/sha256-hex text) "\"")))
+         (m0 (read-file man)) (m1 (replace-once m0 (row old) (row (read-file (sh/path-join wt rel))))))
+    (write-file man m1)
+    (write-file rp (replace-once (read-file rp) (crypto/sha256-hex m0) (crypto/sha256-hex m1)))))
+
+;; Count one more Lean file without theorems in directory dir of bench/verify/ in the documented inventory of wt.
+(def- count-lean-file ((wt str) (dir str)) -> any (!io !fs !fs-ro)
+  (let* ((path (sh/path-join wt (inventory-doc))) (doc (read-file path)) (total "- **Total:**\n  - **Directory / Files:** `bench/verify/**/*.lean`\n  - **Files:** **")
+         (i (fx+ (string-find doc total 0) (len total))) (n (sub doc i (string-find doc "**" i))) (n1 (str (fx+ (or (s/parse-int-strict n) 0) 1)))
+         (row (cat "- **Fixture:**\n  - **Directory / Files:** `" dir "`\n  - **Files:** 1\n  - **Public Theorems:** 0\n  - **Total Theorems:** 0\n"))
+         (d1 (replace-once doc (cat total n "**") (cat row total n1 "**"))))
+    (write-file path (replace-once d1 (cat "**" n "** Lean 4 proof files prove") (cat "**" n1 "** Lean 4 proof files prove")))))
+
+;; Register the generated file at p as the extracted module nm of run_verify.aln in wt, bind it in the lockfile, and update the D2 pins
+;; and the documented inventory. A new Lean file needs all of it: the proof ratchet rejects one that only a comment mentions.
 (def- wire-module ((wt str) (nm str) (p str)) -> any (!io !fs !fs-ro)
   (let* ((rv (sh/path-join wt "bench/verify/run_verify.aln"))
          (anchor "    (vec \"WireCheckedExtracted\" 'extracted-typed ")
-         (_rv (write-file rv (replace-once (read-file rv) anchor
+         (old (read-file rv))
+         (_rv (write-file rv (replace-once old anchor
                 (cat "    (vec \"" nm "\" 'extracted \"" p "\" \"lib/checked_net_mods/hpack_checked.aln\" nil)\n" anchor)))))
+    (repin-d2 wt old)
+    (if (s/starts-with p "bench/verify/") (count-lean-file wt (cat (sh/dirname p) "/")) nil)
     (relock wt p t)))
 
 ;; Round-4 hardening tests (part 1): candidate run_verify + removed domain [TRUST-DEFER], local Lean dep scan,
@@ -401,12 +425,14 @@
          (nd-rel "bench/verify/wire_checked/NewDemoExtracted.lean")
          (_wnd (write-file (sh/path-join wt nd-rel) "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"))
          (rv-p (sh/path-join wt "bench/verify/run_verify.aln"))
-         (_wrv (write-file rv-p (cat (sh/read-file-or rv-p "") "\n;; (list \"demo\" 'extracted \"" nd-rel "\")\n")))
+         (rv0 (read-file rv-p))
+         (_wrv (write-file rv-p (cat rv0 "\n;; (list \"demo\" 'extracted \"" nd-rel "\")\n")))
+         (_pin1 (repin-d2 wt rv0))
          (mf-orig (sh/read-file-or ext-sc ""))
          (_wmf-cmt (write-file ext-sc (cat mf-orig "\n;; comment-only \"" nd-rel "\"\n")))
-         (_s1a (git-in wt (list "add" nd-rel "bench/verify/run_verify.aln" "bench/verify/check-lean-extraction.aln")))
+         (_s1a (git-in wt (list "add" "bench/verify" (d2-runner))))
          (r-cmt (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
-         (f0 (chk (not (fx= (at r-cmt 0) 0))
+         (f0 (chk (rejected-with-p r-cmt (cat "uncovered mechanically-extracted Lean file (add to check-lean-extraction.aln): " nd-rel))
                "check_pre_push --staged rejects comment-only manifest mention under One-Reader AST parity" fails))
          ;; 1b. A manifest entry and a lockfile row for a module that run_verify.aln only names in a comment stay rejected
          (_wmf (write-file ext-sc (add-registration mf-orig (cat "(rv-entry \"demo\" \"NewDemoExtracted\" \"" nd-rel "\" nil nil \"\")"))))
@@ -417,7 +443,7 @@
                 "check_pre_push --staged rejects a new module that run_verify only names in a comment" f0))
          ;; 1c. A reachable registration in the candidate manifest + run_verify -> [TRUST-DEFER], rc=0
          (_wm1 (wire-module wt "NewDemoExtracted" nd-rel))
-         (_s1 (git-in wt (list "add" "bench/verify/run_verify.aln" "bench/verify/proof_value.lock")))
+         (_s1 (git-in wt (list "add" "bench/verify" (d2-runner) (inventory-doc))))
          (r-nd (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (nd-out (combined-out r-nd))
          (f1 (chk (and (fx= (at r-nd 0) 0) (s/contains nd-out "[TRUST-DEFER]"))
@@ -543,8 +569,7 @@
          (mf10 (sh/read-file-or ext-sc ""))
          (_wmf10 (write-file ext-sc (add-registration mf10 (cat "(rv-entry \"demo\" \"LiteralNameExtracted\" \"" lit-rel "\" nil nil \"\")"))))
          (_wm10 (wire-module wt "LiteralNameExtracted" lit-rel))
-         (_slt2 (git-in wt (list "--literal-pathspecs" "add" "--force" "--" lit-rel "bench/verify/check-lean-extraction.aln"
-                                 "bench/verify/run_verify.aln" "bench/verify/proof_value.lock")))
+         (_slt2 (git-in wt (list "--literal-pathspecs" "add" "--force" "--" lit-rel "bench/verify" (d2-runner))))
          (r-lt2 (gate-run wt no-lean-env runner lib-dir pp-sc (list "--staged" "--trusted-ref" base-sha)))
          (f6 (chk (and (fx= (at r-lt1 0) 0) (fx= (at r-lt2 0) 0) (s/contains (combined-out r-lt2) (cat "[OK] added " lit-rel)))
                "staged leading-colon :LiteralName.lean with dirty tree passes both standalone --staged and check_pre_push --staged (--literal-pathspecs)" f5)))
@@ -2129,7 +2154,7 @@
 ;; Run the real detached-snapshot gate against the pre-edit runner, not the candidate's scripts.
 (def- suite-commit-check ((wt str) (base str) (env (list (pair str (? str)))) (label str) (expected str) (fails i64))
   -> i64 (!io !fs-ro !exec !try)
-  (let* ((add (git-in wt (list "add" "-A" "--" "bench/verify")))
+  (let* ((add (git-in wt (list "add" "-A" "--" "bench/verify" (d2-runner) (inventory-doc))))
          (commit (git-commit wt "1+test@users.noreply.github.com" (cat "test: " label)))
          (r (gate-run wt env (sh/path-join wt "build/alien-run") (sh/path-join wt "lib")
               (sh/path-join wt "tools/scripts/check_pre_push.aln")
@@ -2244,7 +2269,7 @@
          (_wire0 (wire-module wt "ExtraExtracted" out))
          (f1 (suite-commit-check wt base env "add registered suite" "" f0a))
          (added (s/trim (at (git-in wt (list "rev-parse" "HEAD")) 1)))
-         (_restore (git-in wt (list "restore" "--source" base "--staged" "--worktree" "--" "bench/verify")))
+         (_restore (git-in wt (list "restore" "--source" base "--staged" "--worktree" "--" "bench/verify" (d2-runner) (inventory-doc))))
          (f2 (suite-commit-check wt added env "remove suite and registration" "" f1))
          (_reset (git-in wt (list "reset" "--hard" "-q" base)))
          (wire (sh/path-join wt "bench/verify/wire_checked/wire_roots.txt")) (raw (read-file wire))
