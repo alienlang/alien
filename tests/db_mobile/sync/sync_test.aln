@@ -11,6 +11,8 @@
 ;;; 8. The last stamp of the clock, a flood of delete markers, and logs of more than 4,096 rows.
 ;;; 9. Merge stamps: only changed columns may block a merge, partial cell rows and whole-row ties join to their
 ;;;    winners, pushes are acknowledged in input order, and far, limit, zero and overflowing stamps fold exactly.
+;;; 10. Heap-total accounting after populated-row tombstone replacement (cell and row granularity, local and across
+;;;     sync steps) and exact responder heap budget boundary (charge accepted, charge - 1 refused with unchanged state).
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes; a failed check stops with its name.
 
 (import result :as res)
@@ -51,6 +53,7 @@
 (def- put2 ((r sy/SyncReplica) (tid i64) (pk i64) (tag str) (pt i64)) -> sy/SyncReplica
   (f/must "local row write" (sy/sync-local-upsert-row r tid (row2 pk tag) pt)))
 (def- del1 ((r sy/SyncReplica) (pk i64) (pt i64)) -> sy/SyncReplica (f/must "local delete" (sy/sync-local-delete-cell r 1 pk pt)))
+(def- del2 ((r sy/SyncReplica) (pk i64) (pt i64)) -> sy/SyncReplica (f/must "local row delete" (sy/sync-local-delete-row r 2 pk pt)))
 
 ;; Rows i..n of table 1 named by prefix and key, at one time; and rows named "v", each a millisecond after the last.
 (def- put-range ((r sy/SyncReplica) (i i64) (n i64) (pref str) (pt i64)) -> sy/SyncReplica
@@ -778,6 +781,133 @@
          (reply (merge-test-request rep (list (sy/ReqPush 1 (list row))) pt)))
     (merge-test-clock-p reply nil 0 0)))
 
+;; ---------------------------------------------------------------------------
+;; Group 10: heap-total accounting and exact responder budget boundary
+;; ---------------------------------------------------------------------------
+
+;; Sum sync-row-heap-bytes across all stored CellRows in m (tail-rec).
+(def- sum-cell-heap ((pks (list i64)) (m (map i64 rg/CellRow)) (acc i64)) -> i64
+  (if (null pks)
+    acc
+    (sum-cell-heap (cdr pks) m (fx+ acc (sy/sync-row-heap-bytes (sy/SyncRowCell (get m (car pks))))))))
+
+;; Sum sync-row-heap-bytes across all stored RowGranRows in m (tail-rec).
+(def- sum-gran-heap ((pks (list i64)) (m (map i64 rg/RowGranRow)) (acc i64)) -> i64
+  (if (null pks)
+    acc
+    (sum-gran-heap (cdr pks) m (fx+ acc (sy/sync-row-heap-bytes (sy/SyncRowGran (get m (car pks))))))))
+
+;; Recompute replica heap bytes independently over all stored registers and fingerprint tree nodes.
+(def- recompute-heap-bytes ((tids (list i64)) (tbls (map i64 sy/SyncTable)) (acc i64)) -> i64
+  (if (null tids)
+    acc
+    (let* ((st (get tbls (car tids)))
+           (cm (sy/synctable-cell-rows st))
+           (rm (sy/synctable-row-rows st))
+           (rb (sum-gran-heap (map-keys rm) rm (sum-cell-heap (map-keys cm) cm 0)))
+           (tb (fx+ rb (fx* (ft/fptree-node-count (sy/synctable-fp-tree st)) 128))))
+      (recompute-heap-bytes (cdr tids) tbls (fx+ acc tb)))))
+
+;; Verify sync-replica-est-bytes matches a fresh recompute over every stored register and tree node.
+(def- heap-total-ok-p ((name str) (r sy/SyncReplica)) -> bool
+  (f/want name (recompute-heap-bytes (sy/syncreplica-table-ids r) (sy/syncreplica-tables r) 0)
+          (sy/sync-replica-est-bytes r)))
+
+;; Check cached heap totals across local updates, cell/row tombstone deletes, responder merges and full sync steps.
+(def- g-heap-total-tombstones () -> bool
+  (let* ((empty (peer 9101))
+         (c1 (put1 empty 1 "populated-cell-value-0123456789" 42.5 1000))
+         (c2 (put1 c1 1 "shorter" 1.0 1010))
+         (c-del (del1 c2 1 1020))
+         (r1 (put2 c-del 2 2 "populated-row-value-0123456789ab" 1030))
+         (r2 (put2 r1 2 2 "short" 1040))
+         (r-del (del2 r2 2 1050))
+         ;; Remote responder push replacing live rows with newer tombstones at both granularities.
+         (live-pair (put2 (put1 (peer 9102) 10 "sync-live-cell-0123456789abcdef" 9.5 2000) 2 20 "sync-live-row-0123456789abcdef" 2010))
+         (tomb-c (f/cell-row 10 (f/version 2050 9103) (rg/LiveDeleted)
+                             (map 2 (rg/make-cellreg (f/version 2050 9103) (rg/CellValErased))
+                                  3 (rg/make-cellreg (f/version 2050 9103) (rg/CellValErased)))))
+         (tomb-r (f/gran-dead 20 (f/version 2060 9103)))
+         (push-c (ask live-pair (list (sy/ReqPush 1 (list tomb-c))) 2100 10))
+         (after-c (sy/respondresult-replica push-c))
+         (push-r (ask after-c (list (sy/ReqPush 2 (list tomb-r))) 2110 10))
+         (after-r (sy/respondresult-replica push-r))
+         ;; Full requester/responder sync of live rows followed by deletes at both granularities.
+         (src-live (put2 (put1 (peer 9104) 30 "remote-cell-payload-0123456789" 3.25 3000) 2 40 "remote-row-payload-0123456789" 3010))
+         (e-live (drive (peer 9105) src-live (start (peer 9105) 10) 3100 100 10))
+         (src-del (del2 (del1 src-live 30 3200) 40 3210))
+         (e-del (drive (end-a e-live) src-del (start (end-a e-live) 10) 3300 100 10))
+         ;; Direct merge-rows replacement with tombstones at both granularities.
+         (tomb-c2 (f/cell-row 30 (f/version 3400 9106) (rg/LiveDeleted)
+                              (map 2 (rg/make-cellreg (f/version 3400 9106) (rg/CellValErased))
+                                   3 (rg/make-cellreg (f/version 3400 9106) (rg/CellValErased)))))
+         (m-c (sy/syncmergeresult-replica (f/must "merge cell tomb" (sy/sync-replica-merge-rows (end-a e-live) 1 (list tomb-c2) 3500))))
+         (m-r (sy/syncmergeresult-replica (f/must "merge row tomb" (sy/sync-replica-merge-rows m-c 2 (list (f/gran-dead 40 (f/version 3410 9106))) 3510)))))
+    (and (heap-total-ok-p "empty" empty)
+         (heap-total-ok-p "cell insert" c1)
+         (heap-total-ok-p "cell update" c2)
+         (heap-total-ok-p "cell local delete" c-del)
+         (f/chk "cell local delete lowers heap" (fx< (sy/sync-replica-est-bytes c-del) (sy/sync-replica-est-bytes c2)))
+         (heap-total-ok-p "row insert" r1)
+         (heap-total-ok-p "row update" r2)
+         (heap-total-ok-p "row local delete" r-del)
+         (f/chk "row local delete lowers heap" (fx< (sy/sync-replica-est-bytes r-del) (sy/sync-replica-est-bytes r2)))
+         (heap-total-ok-p "live pair" live-pair)
+         (f/want "push cell tomb status" 0 (status push-c))
+         (f/chk "push cell tomb changed" (sy/respondresult-changed push-c))
+         (heap-total-ok-p "push cell tomb" after-c)
+         (f/chk "push cell tomb lowers heap" (fx< (sy/sync-replica-est-bytes after-c) (sy/sync-replica-est-bytes live-pair)))
+         (f/want "push row tomb status" 0 (status push-r))
+         (f/chk "push row tomb changed" (sy/respondresult-changed push-r))
+         (heap-total-ok-p "push row tomb" after-r)
+         (f/chk "push row tomb lowers heap" (fx< (sy/sync-replica-est-bytes after-r) (sy/sync-replica-est-bytes after-c)))
+         (converged "heap live sync" e-live)
+         (heap-total-ok-p "heap live sync dst" (end-a e-live))
+         (converged "heap delete sync" e-del)
+         (heap-total-ok-p "heap delete sync src" (end-b e-del))
+         (heap-total-ok-p "heap delete sync dst" (end-a e-del))
+         (f/want "converged heap matches" (sy/sync-replica-est-bytes (end-b e-del)) (sy/sync-replica-est-bytes (end-a e-del)))
+         (f/chk "delete sync lowers heap" (fx< (sy/sync-replica-est-bytes (end-a e-del)) (sy/sync-replica-est-bytes (end-a e-live))))
+         (heap-total-ok-p "merge-rows cell tomb" m-c)
+         (f/chk "merge-rows cell tomb lowers heap" (fx< (sy/sync-replica-est-bytes m-c) (sy/sync-replica-est-bytes (end-a e-live))))
+         (heap-total-ok-p "merge-rows row tomb" m-r)
+         (f/chk "merge-rows row tomb lowers heap" (fx< (sy/sync-replica-est-bytes m-r) (sy/sync-replica-est-bytes m-c))))))
+
+;; Verify exact responder heap budget boundary: charge is accepted, charge - 1 is refused with unchanged replica state.
+(def- check-budget-boundary ((name str) (base sy/SyncReplica) (tid i64) (row sy/SyncRow) (pt i64)) -> bool
+  (let* ((req (sy/make-syncreq (hdr base) (list (sy/ReqPush tid (list row)))))
+         (probe (sy/sync-respond-budget base req pt 10 -1))
+         (charge (sy/sync-replica-est-bytes (sy/respondresult-replica probe)))
+         (at-cap (sy/sync-respond-budget base req pt 10 charge))
+         (under-cap (sy/sync-respond-budget base req pt 10 (fx- charge 1)))
+         (pk (sy/sync-row-pk row))
+         (before-row (f/must "read before" (sy/sync-replica-read-row base tid pk)))
+         (under-row (f/must "read under" (sy/sync-replica-read-row (sy/respondresult-replica under-cap) tid pk))))
+    (and (f/want (cat name ": probe status") 0 (status probe))
+         (f/chk (cat name ": probe changed") (sy/respondresult-changed probe))
+         (f/chk (cat name ": charge above base") (fx> charge (sy/sync-replica-est-bytes base)))
+         (heap-total-ok-p (cat name ": probe heap") (sy/respondresult-replica probe))
+         (f/want (cat name ": exact budget status") 0 (status at-cap))
+         (f/chk (cat name ": exact budget changed") (sy/respondresult-changed at-cap))
+         (f/want (cat name ": exact budget charge") charge (sy/sync-replica-est-bytes (sy/respondresult-replica at-cap)))
+         (heap-total-ok-p (cat name ": exact budget heap") (sy/respondresult-replica at-cap))
+         (f/want (cat name ": under budget status") 9 (status under-cap))
+         (f/chk (cat name ": under budget unchanged flag") (not (sy/respondresult-changed under-cap)))
+         (f/chk (cat name ": under budget empty items") (null (items under-cap)))
+         (f/chk (cat name ": under budget replica equal") (equal (sy/respondresult-replica under-cap) base))
+         (f/chk (cat name ": under budget roots equal") (replicas-roots-eq-p base (sy/respondresult-replica under-cap) (list 1 2)))
+         (f/want (cat name ": under budget heap") (sy/sync-replica-est-bytes base) (sy/sync-replica-est-bytes (sy/respondresult-replica under-cap)))
+         (f/chk (cat name ": under budget hlc equal") (equal (sy/syncreplica-hlc (sy/respondresult-replica under-cap)) (sy/syncreplica-hlc base)))
+         (f/chk (cat name ": under budget row unchanged") (equal under-row before-row)))))
+
+;; Run exact responder heap budget boundary checks on both cell and row granularity tables.
+(def- g-responder-budget-exact () -> bool
+  (let* ((base (put1 (peer 9201) 1 "existing" 1.0 4000))
+         (cell-row (f/cell-row 2 (f/version 4100 9202) (rg/LiveAlive) (map 2 (f/text-reg 4100 9202 "exact-budget-cell"))))
+         (gran-row (f/gran-row 3 (f/version 4100 9202) (vec (dbt/DbText "exact-budget-row")))))
+    (and (check-budget-boundary "cell push" base 1 cell-row 4200)
+         (check-budget-boundary "row push" base 2 gran-row 4200))))
+
 ;; Return 0 when all groups pass; a failed check stops the run before that.
 (def main () -> i64
   (if (and (g-binding) (g-receive-once) (g-reconcile) (g-limits) (g-malformed) (g-paused) (g-manager) (g-wide-rows)
@@ -789,5 +919,7 @@
            (f/chk "far liveness, new row and added column quarantine" (g-cell-quarantine-sources))
            (f/chk "skew limit boundary" (g-at-skew-limit))
            (f/chk "zero accepted stamp" (g-zero-accepted-stamp))
-           (f/chk "overflowing skew limit" (g-skew-limit-overflow)))
+           (f/chk "overflowing skew limit" (g-skew-limit-overflow))
+           (f/chk "heap total tombstones" (g-heap-total-tombstones))
+           (f/chk "responder exact budget boundary" (g-responder-budget-exact)))
     0 1))

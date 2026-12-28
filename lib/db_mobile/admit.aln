@@ -162,47 +162,40 @@
           (b (add-u60 (storageledger-ckpt-in-flight sl) (storageledger-abandoned-in-flight sl))))
       (if (or (fx< a 0) (fx< b 0)) -1 (add-u60 a b))))
 
-  ;; True iff every numeric field of sl is non-negative and consistent.
+  ;; True iff every numeric field of sl is non-negative and consistent. The sign bit of an OR is that of any operand.
   (def- storage-ledger-valid-p ((sl StorageLedger)) -> bool
-    (and (fx>= (storageledger-staged-unappended sl) 0)
-         (fx>= (storageledger-writes-in-flight sl) 0)
-         (fx>= (storageledger-ckpt-in-flight sl) 0)
-         (fx>= (storageledger-abandoned-in-flight sl) 0)
-         (fx>= (storageledger-ckpt-unwritten sl) 0)
-         (fx>= (storageledger-ckpt-written-partial sl) 0)
-         (or (storageledger-ckpt-active sl)
-             (and (fx= (storageledger-ckpt-in-flight sl) 0)
-                  (fx= (storageledger-ckpt-unwritten sl) 0)
-                  (fx= (storageledger-ckpt-written-partial sl) 0)))
-         (fx>= (storageledger-max-recoverable-ckpt sl) 0)
-         (fx>= (storageledger-active-log-bytes sl) 0)
-         (fx>= (storageledger-listed-logs sl) 1)
-         (fx<= (storageledger-listed-logs sl) (ADMIT-MAX-TOTAL-LOGS))
-         (fx>= (storageledger-listed-segs sl) 1)
-         (fx<= (storageledger-listed-segs sl) (ADMIT-MAX-SEGS))
-         (fx>= (storageledger-known-obsolete-bytes sl) 0)
-         (fx>= (storageledger-reclaimable-log-bytes sl) 0)
-         (fx>= (storageledger-replaceable-seg-bytes sl) 0)))
+    (let ((ckpt (fxor (fxor (storageledger-ckpt-in-flight sl) (storageledger-ckpt-unwritten sl))
+                      (storageledger-ckpt-written-partial sl)))
+          (logs (storageledger-listed-logs sl))
+          (segs (storageledger-listed-segs sl)))
+      (and (fx>= (fxor (fxor (fxor (fxor (storageledger-staged-unappended sl) (storageledger-writes-in-flight sl))
+                                   (fxor (storageledger-abandoned-in-flight sl) (storageledger-max-recoverable-ckpt sl)))
+                             (fxor (storageledger-active-log-bytes sl) (storageledger-known-obsolete-bytes sl)))
+                       (fxor (fxor (storageledger-reclaimable-log-bytes sl) (storageledger-replaceable-seg-bytes sl)) ckpt))
+                 0)
+           (or (storageledger-ckpt-active sl) (fx= ckpt 0))
+           (fx>= logs 1) (fx<= logs (ADMIT-MAX-TOTAL-LOGS))
+           (fx>= segs 1) (fx<= segs (ADMIT-MAX-SEGS)))))
+
+  ;; Committed bytes of a valid ledger beside non-negative free-bytes, or -1 on invalid/overflow.
+  (def- checked-committed ((sl StorageLedger) (free-bytes i64)) -> i64
+    (if (or (fx< free-bytes 0) (not (storage-ledger-valid-p sl))) -1 (committed-bytes sl)))
 
   ;; Available free space after deducting staged frames and all in-flight writes, floored at 0; -1 on invalid/overflow.
   (def available-space ((sl StorageLedger) (free-bytes i64)) -> i64
-    (if (or (not (storage-ledger-valid-p sl)) (fx< free-bytes 0))
-      -1
-      (let ((committed (committed-bytes sl)))
-        (cond
-          ((fx< committed 0) -1)
-          ((fx>= committed free-bytes) 0)
-          (t (fx- free-bytes committed))))))
+    (let ((committed (checked-committed sl free-bytes)))
+      (cond
+        ((fx< committed 0) -1)
+        ((fx>= committed free-bytes) 0)
+        (t (fx- free-bytes committed)))))
 
   ;; Uncovered deficit `max(0, committed - free-bytes)`, or -1 on invalid/overflow.
   (def storage-deficit ((sl StorageLedger) (free-bytes i64)) -> i64
-    (if (or (not (storage-ledger-valid-p sl)) (fx< free-bytes 0))
-      -1
-      (let ((committed (committed-bytes sl)))
-        (cond
-          ((fx< committed 0) -1)
-          ((fx> committed free-bytes) (fx- committed free-bytes))
-          (t 0)))))
+    (let ((committed (checked-committed sl free-bytes)))
+      (cond
+        ((fx< committed 0) -1)
+        ((fx> committed free-bytes) (fx- committed free-bytes))
+        (t 0))))
 
   ;; Reserve for a validated ledger (unwritten is zero when inactive), without credit for future reclamation.
   (def- storage-reserve-valid ((sl StorageLedger) (resulting-ckpt-bytes i64)) -> i64
@@ -346,10 +339,9 @@
     (if (or (not (storage-ledger-valid-p sl)) (storageledger-ckpt-active sl) (fx< free-bytes 0) (fx< est-ckpt-bytes 0)
             (fx< new-listed-segs 1) (fx> new-listed-segs (ADMIT-MAX-SEGS)))
       (res/Err (AdmitBadInput))
-      (let ((avail (available-space sl free-bytes))
-            (def (storage-deficit sl free-bytes)))
+      (let ((committed (committed-bytes sl)))
         (cond
-          ((or (fx< avail 0) (fx< def 0) (fx> def 0) (fx> est-ckpt-bytes avail)) (res/Err (AdmitStorageFull)))
+          ((or (fx< committed 0) (fx> est-ckpt-bytes (fx- free-bytes committed))) (res/Err (AdmitStorageFull)))
           (t (res/Ok (sl-upd-ckpt sl (storageledger-staged-unappended sl) 0 (storageledger-abandoned-in-flight sl)
                                   t est-ckpt-bytes 0
                                   (_cu/max-i64 (storageledger-max-recoverable-ckpt sl) est-ckpt-bytes))))))))
@@ -358,12 +350,11 @@
   (def admit-continue-ckpt ((sl StorageLedger) (free-bytes i64)) -> (res/Result i64 AdmitErr)
     (if (or (not (storage-ledger-valid-p sl)) (not (storageledger-ckpt-active sl)) (fx< free-bytes 0))
       (res/Err (AdmitBadInput))
-      (let ((avail (available-space sl free-bytes))
-            (def (storage-deficit sl free-bytes)))
-        (cond
-          ((or (fx< avail 0) (fx< def 0) (fx> def 0) (fx> (storageledger-ckpt-unwritten sl) avail))
-           (res/Err (AdmitStorageFull)))
-          (t (res/Ok (fx- avail (storageledger-ckpt-unwritten sl))))))))
+      (let* ((committed (committed-bytes sl)) (space (fx- free-bytes committed)))
+        ;; Compare first: a deficit minus a huge remainder would leave the 61-bit range.
+        (if (or (fx< committed 0) (fx> (storageledger-ckpt-unwritten sl) space))
+          (res/Err (AdmitStorageFull))
+          (res/Ok (fx- space (storageledger-ckpt-unwritten sl)))))))
 
   ;; Ledger transition: stage a frame (adds to staged-unappended and active-log-bytes).
   (def ledger-stage-frame ((sl StorageLedger) (frame-bytes i64) (resulting-ckpt-bytes i64))
@@ -476,7 +467,14 @@
   (def ledger-complete-ckpt ((sl StorageLedger) (new-listed-logs i64) (new-listed-segs i64)
                              (newly-obsolete-bytes i64) (new-reclaimable-logs i64) (new-replaceable-segs i64))
       -> (res/Result StorageLedger AdmitErr)
-    (if (or (not (storage-ledger-valid-p sl)) (not (storageledger-ckpt-active sl))
+    (complete-ckpt sl new-listed-logs new-listed-segs newly-obsolete-bytes new-reclaimable-logs new-replaceable-segs
+                   (storageledger-active-log-bytes sl)))
+
+  ;; Shared body of the two checkpoint completions; new-active-log-bytes < 0 is refused.
+  (def- complete-ckpt ((sl StorageLedger) (new-listed-logs i64) (new-listed-segs i64) (newly-obsolete-bytes i64)
+                       (new-reclaimable-logs i64) (new-replaceable-segs i64) (new-active-log-bytes i64))
+      -> (res/Result StorageLedger AdmitErr)
+    (if (or (fx< new-active-log-bytes 0) (not (storage-ledger-valid-p sl)) (not (storageledger-ckpt-active sl))
             (not (fx= (storageledger-ckpt-unwritten sl) 0)) (not (fx= (storageledger-ckpt-in-flight sl) 0))
             (fx< new-listed-logs 1) (fx> new-listed-logs (ADMIT-MAX-OP-LOGS))
             (fx< new-listed-segs 1) (fx> new-listed-segs (ADMIT-MAX-SEGS))
@@ -488,7 +486,7 @@
           (res/Ok (sl-upd-lay (sl-upd-ckpt sl (storageledger-staged-unappended sl) 0
                                            (storageledger-abandoned-in-flight sl) nil 0 0
                                            (storageledger-max-recoverable-ckpt sl))
-                              (storageledger-active-log-bytes sl) new-listed-logs new-listed-segs obs
+                              new-active-log-bytes new-listed-logs new-listed-segs obs
                               (storageledger-has-more-obsolete sl) new-reclaimable-logs new-replaceable-segs))))))
 
   ;; Complete checkpoint while simultaneously rotating the active log to a fresh header-only file (new-active-log-bytes).
@@ -496,16 +494,8 @@
                                       (newly-obsolete-bytes i64) (new-reclaimable-logs i64)
                                       (new-replaceable-segs i64) (new-active-log-bytes i64))
       -> (res/Result StorageLedger AdmitErr)
-    (if (fx< new-active-log-bytes 0)
-      (res/Err (AdmitBadInput))
-      (match (ledger-complete-ckpt sl new-listed-logs new-listed-segs newly-obsolete-bytes
-                                   new-reclaimable-logs new-replaceable-segs)
-        ((res/Err e) (res/Err e))
-        ((res/Ok sl1)
-         (res/Ok (sl-upd-lay sl1 new-active-log-bytes (storageledger-listed-logs sl1)
-                             (storageledger-listed-segs sl1) (storageledger-known-obsolete-bytes sl1)
-                             (storageledger-has-more-obsolete sl1) (storageledger-reclaimable-log-bytes sl1)
-                             (storageledger-replaceable-seg-bytes sl1)))))))
+    (complete-ckpt sl new-listed-logs new-listed-segs newly-obsolete-bytes new-reclaimable-logs new-replaceable-segs
+                   new-active-log-bytes))
 
   ;; Ledger transition: obsolete files finished deleting on disk (reduces known-obsolete-bytes; clears
   ;; has-more-obsolete only when the caller confirms the directory listing found no further obsolete files).
@@ -538,25 +528,21 @@
 
   ;; True iff every field of hl is non-negative and gc-headroom <= budget.
   (def- heap-ledger-valid-p ((hl HeapLedger)) -> bool
-    (and (fx>= (heapledger-budget hl) 0)
-         (fx>= (heapledger-gc-headroom hl) 0)
-         (fx<= (heapledger-gc-headroom hl) (heapledger-budget hl))
-         (fx>= (heapledger-live-bytes hl) 0)
-         (fx>= (heapledger-retained-snap-bytes hl) 0)
-         (fx>= (heapledger-shard-peak-bytes hl) 0)
-         (fx>= (heapledger-query-transient-bytes hl) 0)
-         (fx>= (heapledger-sync-bytes hl) 0)
-         (fx>= (heapledger-exchange-bytes hl) 0)))
+    (and (fx<= (heapledger-gc-headroom hl) (heapledger-budget hl))
+         (fx>= (fxor (fxor (fxor (heapledger-gc-headroom hl) (heapledger-live-bytes hl))
+                           (fxor (heapledger-retained-snap-bytes hl) (heapledger-shard-peak-bytes hl)))
+                     (fxor (heapledger-query-transient-bytes hl)
+                           (fxor (heapledger-sync-bytes hl) (heapledger-exchange-bytes hl))))
+               0)))
 
   ;; Total estimated heap bytes currently charged in hl, or -1 on invalid/overflow.
   (def heap-used ((hl HeapLedger)) -> i64
-    (if (not (heap-ledger-valid-p hl))
-      -1
-      (let ((a (add3-u60 (heapledger-live-bytes hl) (heapledger-retained-snap-bytes hl)
-                         (heapledger-shard-peak-bytes hl)))
-            (b (add3-u60 (heapledger-query-transient-bytes hl) (heapledger-sync-bytes hl)
-                         (heapledger-exchange-bytes hl))))
-        (if (or (fx< a 0) (fx< b 0)) -1 (add-u60 a b)))))
+    (if (heap-ledger-valid-p hl) (heap-sum hl) -1))
+
+  ;; Sum of the charges of hl, or -1 on overflow (add-u60 refuses the -1 of either half).
+  (def- heap-sum ((hl HeapLedger)) -> i64
+    (add-u60 (add3-u60 (heapledger-live-bytes hl) (heapledger-retained-snap-bytes hl) (heapledger-shard-peak-bytes hl))
+             (add3-u60 (heapledger-query-transient-bytes hl) (heapledger-sync-bytes hl) (heapledger-exchange-bytes hl))))
 
   ;; Check whether adding delta-bytes fits `budget - gc-headroom`; when exceeded, returns AdmitMaintenanceRequired
   ;; iff maintenance-freeable-bytes (<= used) can close the shortfall, else AdmitCapacityExceeded (section 6.11).
@@ -564,7 +550,7 @@
       -> (res/Result i64 AdmitErr)
     (if (or (not (heap-ledger-valid-p hl)) (fx< delta-bytes 0) (fx< maintenance-freeable-bytes 0))
       (res/Err (AdmitBadInput))
-      (let ((used (heap-used hl))
+      (let ((used (heap-sum hl))
             (usable (fx- (heapledger-budget hl) (heapledger-gc-headroom hl))))
         (cond
           ((fx< used 0) (res/Err (AdmitCapacityExceeded)))
@@ -583,8 +569,7 @@
   (def admit-rebuild-migration ((hl HeapLedger) (sl StorageLedger) (free-bytes i64) (rebuild-peak-heap-delta i64)
                                 (migrate-frame-bytes i64) (post-migrate-ckpt-bytes i64))
       -> (res/Result i64 AdmitErr)
-    (if (or (not (heap-ledger-valid-p hl)) (not (storage-ledger-valid-p sl)) (fx< free-bytes 0)
-            (fx< rebuild-peak-heap-delta 0) (fx< migrate-frame-bytes 0)
+    (if (or (not (storage-ledger-valid-p sl)) (fx< free-bytes 0) (fx< migrate-frame-bytes 0)
             (fx> migrate-frame-bytes (ADMIT-MAX-FRAME-BYTES)) (fx< post-migrate-ckpt-bytes 0))
       (res/Err (AdmitBadInput))
       (match (heap-admit-delta hl rebuild-peak-heap-delta 0)
@@ -599,15 +584,11 @@
     (if (or (not (storage-ledger-valid-p sl)) (fx< free-bytes 0) (fx< mandatory-writes-bytes 0)
             (fx< post-open-ckpt-bytes 0))
       (res/Err (AdmitBadInput))
-      (let ((avail (available-space sl free-bytes))
-            (def (storage-deficit sl free-bytes))
-            (rsv (storage-reserve sl post-open-ckpt-bytes)))
-        (if (or (fx< avail 0) (fx< def 0) (fx> def 0) (fx< rsv 0))
+      (let ((committed (committed-bytes sl))
+            (need (add-u60 mandatory-writes-bytes (storage-reserve-valid sl post-open-ckpt-bytes))))
+        (if (or (fx< committed 0) (fx< need 0) (fx> need (fx- free-bytes committed)))
           (res/Err (AdmitStorageFull))
-          (let ((need (add-u60 mandatory-writes-bytes rsv)))
-            (if (or (fx< need 0) (fx> need avail))
-              (res/Err (AdmitStorageFull))
-              (res/Ok (fx- avail need))))))))
+          (res/Ok (fx- (fx- free-bytes committed) need))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Staging Queue, Normal-Mode Loss Window, Row Count, and Search Delta Limits
@@ -615,27 +596,29 @@
 
   ;; True iff every counter in st is non-negative and zero-count implies zero-bytes.
   (def- stage-state-valid-p ((st StageState)) -> bool
-    (and (fx>= (stagestate-staged-txns st) 0)
-         (fx>= (stagestate-staged-bytes st) 0)
+    (and (fx>= (fxor (fxor (stagestate-staged-txns st) (stagestate-staged-bytes st))
+                     (fxor (stagestate-unflushed-txns st) (stagestate-unflushed-bytes st)))
+               0)
          (or (fx> (stagestate-staged-txns st) 0) (fx= (stagestate-staged-bytes st) 0))
-         (fx>= (stagestate-unflushed-txns st) 0)
-         (fx>= (stagestate-unflushed-bytes st) 0)
          (or (fx> (stagestate-unflushed-txns st) 0) (fx= (stagestate-unflushed-bytes st) 0))))
+
+  ;; True iff the staging queue of valid st, which already holds a transaction, has no room for another frame.
+  (def- stage-full-p ((st StageState) (frame-bytes i64)) -> bool
+    (and (fx> (stagestate-staged-txns st) 0)
+         (or (fx>= (stagestate-staged-txns st) (ADMIT-MAX-STAGED-TXNS))
+             (fx> (stagestate-staged-bytes st) (fx- (ADMIT-MAX-STAGED-BYTES) frame-bytes)))))
 
   ;; Admit staging one transaction of frame-bytes (<= 3.5 MiB): beyond one transaction, staging is capped at 64
   ;; transactions or 4 MiB of frames (else AdmitPersistBacklog, section 6.4).
   (def admit-stage-txn ((st StageState) (frame-bytes i64)) -> (res/Result StageState AdmitErr)
-    (if (or (not (stage-state-valid-p st)) (fx< frame-bytes 0) (fx> frame-bytes (ADMIT-MAX-FRAME-BYTES)))
-      (res/Err (AdmitBadInput))
-      (let ((nt (add-u60 (stagestate-staged-txns st) 1))
-            (nb (add-u60 (stagestate-staged-bytes st) frame-bytes)))
-        (cond
-          ((or (fx< nt 0) (fx< nb 0)) (res/Err (AdmitPersistBacklog)))
-          ((and (fx> (stagestate-staged-txns st) 0)
-                (or (fx> nt (ADMIT-MAX-STAGED-TXNS)) (fx> nb (ADMIT-MAX-STAGED-BYTES))))
-           (res/Err (AdmitPersistBacklog)))
-          (t (res/Ok (make-stagestate nt nb (stagestate-unflushed-txns st) (stagestate-unflushed-bytes st)
-                                      (stagestate-flush-barrier-pending st))))))))
+    (cond
+      ((or (not (stage-state-valid-p st)) (fx< frame-bytes 0) (fx> frame-bytes (ADMIT-MAX-FRAME-BYTES)))
+       (res/Err (AdmitBadInput)))
+      ((stage-full-p st frame-bytes) (res/Err (AdmitPersistBacklog)))
+      (t
+       (res/Ok (make-stagestate (fx+ (stagestate-staged-txns st) 1) (fx+ (stagestate-staged-bytes st) frame-bytes)
+                                (stagestate-unflushed-txns st) (stagestate-unflushed-bytes st)
+                                (stagestate-flush-barrier-pending st))))))
 
   ;; Stage transition: published frames leave the staging queue (unflushed counters still hold them until flushed).
   (def stage-published ((st StageState) (pub-txns i64) (pub-bytes i64)) -> (res/Result StageState AdmitErr)
@@ -680,20 +663,18 @@
             (and (fx= (stagestate-unflushed-txns st) (stagestate-staged-txns st))
                  (not (fx= (stagestate-unflushed-bytes st) (stagestate-staged-bytes st)))))
       (res/Err (AdmitBadInput))
-      (match (admit-stage-txn st frame-bytes)
-        ((res/Err e) (res/Err e))
-        ((res/Ok st1)
-         (let ((ut (add-u60 (stagestate-unflushed-txns st) 1))
-               (ub (add-u60 (stagestate-unflushed-bytes st) frame-bytes)))
-           (if (or (fx< ut 0) (fx< ub 0))
-             (res/Err (AdmitPersistBacklog))
-             (let ((can-fast (and (not (stagestate-flush-barrier-pending st))
-                                  (fx<= frame-bytes (ADMIT-NORMAL-MAX-FRAME))
-                                  (fx< (stagestate-unflushed-bytes st) (ADMIT-NORMAL-WINDOW-BYTES))
-                                  (fx< (stagestate-unflushed-txns st) (ADMIT-NORMAL-WINDOW-TXNS)))))
-               (res/Ok (make-normaldecision (not can-fast)
-                         (make-stagestate (stagestate-staged-txns st1) (stagestate-staged-bytes st1) ut ub
-                                          (or (stagestate-flush-barrier-pending st) (not can-fast))))))))))))
+      (let ((ut (add-u60 (stagestate-unflushed-txns st) 1))
+            (ub (add-u60 (stagestate-unflushed-bytes st) frame-bytes)))
+        (if (or (fx< ut 0) (fx< ub 0) (stage-full-p st frame-bytes))
+          (res/Err (AdmitPersistBacklog))
+          ;; A pending barrier always forces the next flush too, so one flag serves both outputs.
+          (let ((flush (or (stagestate-flush-barrier-pending st)
+                           (fx> frame-bytes (ADMIT-NORMAL-MAX-FRAME))
+                           (fx>= (stagestate-unflushed-bytes st) (ADMIT-NORMAL-WINDOW-BYTES))
+                           (fx>= (stagestate-unflushed-txns st) (ADMIT-NORMAL-WINDOW-TXNS)))))
+            (res/Ok (make-normaldecision flush
+                      (make-stagestate (fx+ (stagestate-staged-txns st) 1) (fx+ (stagestate-staged-bytes st) frame-bytes)
+                                       ut ub flush))))))))
 
   ;; Admit a table row count transition (sections 6.1 and 6.11: capped at 2^31 - 1 rows).
   (def admit-table-rows ((current-rows i64) (added-rows i64)) -> (res/Result i64 AdmitErr)
