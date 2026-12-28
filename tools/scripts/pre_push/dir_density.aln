@@ -12,7 +12,7 @@
 
   ;; Directories over the limit that people still have to add files to: growth there is only a warning. Entries are exact
   ;; names, so folders below them are not covered. An entry stops applying by itself once the directory is at or under
-  ;; the limit on the comparison commit. This list can only get shorter, and any change to it needs three reviews.
+  ;; the limit on the comparison commit. This list can only get shorter, and any change to it requires Tier 3 review.
   (def- split-exceptions () -> (list (pair str str))
     (list
       (cons "ext/ml" "the kernel split has not started, so new kernels have nowhere else to go")

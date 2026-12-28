@@ -27,8 +27,8 @@
 ;;;      candidate code!), external 4-binary toolchain isolation (`ALIEN_TRUSTED_BIN_DIR`), and hook-disabled
 ;;;      env-isolated detached-worktree checks (`env -u` over all `git rev-parse --local-env-vars`)
 ;;;   7. Strict per-trailer git `Reviewed-By:` validation on every introduced commit (including merges): unified 4-family allowlist
-;;;      {Gemini:1, Claude:2, OpenAI:4, Muse:8} (exact bare `muse` only) + fail-closed Tiered 3 / 2 / 1 path classification (>=3 designated
-;;;      panel, >=2 distinct or >=1 families) + exact `(0C/0H/0M[/<N>L])`. Every push also checks `Co-authored-by:` (pre_push/coauthor.aln)
+;;;      {Gemini:1, Claude:2, OpenAI:4, Muse:8} (exact bare `muse` only) + fail-closed Tiered 3 / 2 / 1 path classification (Tier 3
+;;;      review or valid `Provider-Block-Fallback:`, >=2 distinct or >=1 families) + exact `(0C/0H/0M[/<N>L])`. Every push also checks `Co-authored-by:` (pre_push/coauthor.aln)
 ;;;   8. Targeted zero-Lean extraction-drift enforcement (`bench/verify/check-lean-extraction.aln`) whenever any
 ;;;      extracted .aln source, *Extracted.lean, *roots*.txt, check-*-extraction.aln, or tools/lean/** changes
 ;;;      (zero overhead on non-verified pushes; opt-in --verify-affected-lean or ALIEN_PRE_PUSH_VERIFY_LEAN=1)
@@ -1553,22 +1553,17 @@
   (if (null recs) (vec t m) (let* ((r (car recs)) (nl (bytes-find-byte-in r 0 (len r) 10)) (msg (if (fx< nl 0) "" (sub r (fx+ nl 1) (len r)))))
       (if (not (s/contains (ascii-lower msg) key)) (parse-messages (cdr recs) key m)
         (let ((p (sh/exec-in-dir "/" (list (cons "GIT_DIR" nil) (cons "GIT_CONFIG_PARAMETERS" nil) (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_CONFIG_GLOBAL" "/dev/null"))
-                   (list "git" "-c" "core.commentChar=#" "-c" "trailer.separators=:" "interpret-trailers" "--parse" "--no-divider") msg))
-              (rce (pgt/raw-review-ctl-err msg)))
+                   (list "git" "-c" "core.commentChar=#" "-c" "trailer.separators=:" "interpret-trailers" "--parse" "--no-divider") msg)))
           (if (fx= (at p 0) 0)
-            (let ((ls (s/split-lines (at p 1))))
-              (parse-messages (cdr recs) key (put m (sub r 0 nl) (if (fx> (len rce) 0) (cons (cat "Reviewed-By:" (s/hex-to-bytes "09") rce) ls) ls))))
+            (parse-messages (cdr recs) key (put m (sub r 0 nl) (pgt/validated-trailer-lines msg (s/split-lines (at p 1)))))
             (vec nil m)))))))
 (def- read-trailers ((range (list str)) (key str)) -> (vec any) (!fs-ro !exec)
   (let ((r (sh/exec-cmd (append (list "git" "-c" "core.hooksPath=/dev/null" "log" "-z" "--no-show-signature" "--encoding=UTF-8" "--format=%H%n%B") (append range (list "--"))) "")))
     (if (fx= (at r 0) 0) (parse-messages (split-nul (at r 1)) key (make-map)) (vec nil (make-map)))))
-;; Keeps the commits that carry `Dir-Density-Revert`, as commit -> values. It both requires the three reviews and tells the density check about the split, so the two cannot disagree.
+;; Maps commits with `Dir-Density-Revert` to their trailer values for both Tier 3 review enforcement and the directory-density check.
 (def- splits-of ((trailers (map str (list str)))) -> (map str (list str))
   (map-fold (lambda ((m (map str (list str))) (sha str) (ls (list str))) -> (map str (list str))
               (let ((kv (parse-kv-trailers-loop ls (make-map)))) (if (has kv "dir-density-revert") (put m sha (get kv "dir-density-revert")) m))) (make-map) trailers))
-;; The `Reviewed-By:` lines among `ls`, joined by ASCII RS 0x1E for the review checks.
-(def- review-lines ((ls (list str)) (acc str)) -> str
-  (cond ((null ls) acc) ((s/starts-with (ascii-lower (car ls)) "reviewed-by:") (review-lines (cdr ls) (cat acc (if (equal acc "") "" (s/hex-to-bytes "1e")) (car ls)))) (t (review-lines (cdr ls) acc))))
 ;; `--split COMMIT VALUE` arguments for the density check.
 (def- split-args ((splits (map str (list str)))) -> (list str)
   (map-fold (lambda ((a (list str)) (sha str) (vs (list str))) -> (list str) (split-values-onto sha vs a)) nil splits))
@@ -1603,10 +1598,9 @@
                                    ((and (has splits sha) (not (fx= eff-tier 3))) "Dir-Density-Revert")
                                    (t eff-trig)))
                    (need-3 (fx= req-tier 3))
-                   (tls (if (has trailers sha) (get trailers sha) nil)) (rvs (review-lines tls ""))
-                   (tmsg (if (and skip-review (not force-3)) "" (pgt/check-review-tier sha rvs req-tier req-trig)))
+                   (tls (if (has trailers sha) (get trailers sha) nil)) (rev-ev (pgt/eval-commit-reviews tls))
+                   (tmsg (if (and skip-review (not force-3)) "" (pgt/check-commit-review-tier sha tls rev-ev req-tier req-trig)))
                    (e2a (if (fx> (len tmsg) 0) (cons tmsg e1b) e1b))
-                   (rev-ev (pgt/eval-review-trailers rvs))
                    (has-3llm (and (at rev-ev 0) (fx>= (pgt/family-mask-count (at rev-ev 3)) 3)))
                    (has-rev (and (at rev-ev 0) (fx> (at rev-ev 2) 0)))
                    (cm (parse-commit-meta-lines (split-byte-loop (at r2b 1) 10 0 (len (at r2b 1)) nil)))

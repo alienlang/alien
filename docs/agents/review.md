@@ -99,6 +99,16 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
   - `Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)` (Tier 3: 3 distinct designated panel families)
   - `Reviewed-By: gemini-4-neon, muse (0C/0H/0M)` (Tier 2: 2 distinct families on standard `lib/`/`ext/`/`tools/`/`tests/`/`*.lean`)
   - `Reviewed-By: muse (0C/0H/0M)` (Tier 1: 1 distinct family on `docs/`/`*.svg`/non-Tier-3 mechanical moves)
+- **Tier 3 provider blocks.** When a provider blocks the review, record the unavailable families once in
+  `Provider-Block-Fallback: <family>[, <family>]` in the same commit trailer block. Use exact lowercase
+  `claude`, `gemini`, `openai`, or `muse`, separated by a comma and one ASCII space. Empty, duplicate, folded,
+  or malformed records fail the gate.
+  - Keep at least two distinct designated panel families in `Reviewed-By:`, each with a clean `0C/0H/0M`
+    verdict (an optional low count is allowed). Reviewer and blocked families must be disjoint and must
+    total at least three. For example, `Reviewed-By: claude-opus-5-6, muse (0C/0H/0M/1L)` can accompany
+    `Provider-Block-Fallback: gemini`.
+  - Tier 3 requires at least three distinct designated reviewer families when the fallback trailer is absent.
+    Count actual reviews for separate Perf-Guard rules that explicitly require three reviewers.
 - **Install & Run Mechanical Hooks (`make install-hooks`, `make check-pre-push`):** `make install-hooks` installs immutable hook copies, the full 4-binary toolchain (`alien-compiler`/`alien`/`alien-run`/`alien-fmt`), and a trusted `lib/`+`tools/scripts/` snapshot outside the working tree under the absolute path `$(cd "$(git rev-parse --git-common-dir)" && pwd)/alien-trusted-hooks.d/v-*`, smoke-tests under `PATH=/usr/bin:/bin`, and sets `--worktree`-aware `core.hooksPath` there.
   - `.githooks/pre-commit` (`--staged`): immediately blocks convertible non-`.aln` net LOC and net byte
     growth per tree/subtree bucket (`ext/<subdir>/`, `examples/<app>/`, `tests/<suite>/`, `lib/`, `tools/`,
@@ -118,7 +128,7 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
     50. Folders below them are not covered. That list can only get shorter.
   - A commit fails only for directories that end with more files than its parent has. A merge fails when that holds for any of its parents.
     Other growth on the branch warns, and the push may fail. A shallow clone that lacks the comparison commit fails too: run `git fetch --unshallow`.
-  - To undo a split, push one commit alone to `main`, with one parent, all three reviews and `Dir-Density-Revert: <full id of the split commit>`.
+  - To undo a split, push one commit alone to `main`, with one parent, Tier 3 review and `Dir-Density-Revert: <full id of the split commit>`.
     - Each directory may then grow back to its count just before the split, but not further. Put files added since then in a topic folder.
     - Nothing checks which files come back. Reviewers must confirm that the commit only undoes the split.
     - For `git commit`, set `ALIEN_DIR_DENSITY_REVERT` to the same id if Git is not already in a revert.
@@ -147,6 +157,8 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
   ([`pure-moves.aln`](../../tools/scripts/pre_push/pure-moves.aln)). One deleted file covers one added file. Any edit needs a formatted file.
 - **3-LLM Enforcement, Narrow Exemption & CI Template:** External PRs and wave consolidations pass
   `--require-3-llm` to [`tools/scripts/check_pre_push.aln`](../../tools/scripts/check_pre_push.aln).
+  The flag selects Tier 3, where the gate accepts a valid `Provider-Block-Fallback:` trailer.
+  External PRs still require three actual reviews under the policy in section 7.
   Regular `100644` text-only generated benchmark refreshes under `bench/` matching the explicit positive
   allowlist (`README.md`, `*.svg`, `results.json`, `*_results.json`, `*_summary.json`, `*_report.json`,
   `*_measurements.json`, `*_timings*.json` outside `bench/perf_guard/` and `bench/verify/`, excluding specs
@@ -190,8 +202,9 @@ Before declaring any workstream, subsystem, or pillar mature, ALL 4 gates must p
   (preserving full contributor attribution via git authorship / `Co-authored-by:` and `docs/CHANGELOG.md`
   credit), pass a fresh unanimous 3-LLM `APPROVE (0C/0H/0M)` re-audit plus local verification and CI, and
   merge rather than bouncing easy fixes back to the author (summarizing the polish fixes warmly in the merge
-  reply). Still request changes from the author when the PR needs major redesign, is oversized and needs
-  splitting, or requires the author's design intent.
+  reply). External PRs require unanimous approval from three designated reviewer families even when
+  `--require-3-llm` passes with `Provider-Block-Fallback:`. Still request changes from the author when
+  the PR needs major redesign, is oversized and needs splitting, or requires the author's design intent.
 - **Direct Merge for Internal Agent Changes:** Internal agent-authored changes merge directly to `main`, without opening GitHub PRs, after passing required adversarial review and verification gates.
 - **Small Issues Autonomous; Escalate Bloating Feature Proposals:** Triage and fix clear bugs, regressions, CI flakes, doc gaps, and usage questions autonomously, linking the fixing commit when closing. Escalate large feature requests or language/type-system changes risking core bloat to the maintainer with a concise tradeoff assessment first.
 - **Warm, Transparent Contributor Communication:** Always thank PR/issue authors, follow up on originating issues/PRs with a concise link whenever a fix, design doc, or requested feature lands on `main` (crediting contributors in `docs/CHANGELOG.md` and daily changelogs), avoid em/en dashes and Markdown tables, and stay strictly pure OSS. Disclose AI-agent authorship on public comments and reviews. The `alienlang-bot[bot]` identity supplies that disclosure, so do not add a second disclaimer.

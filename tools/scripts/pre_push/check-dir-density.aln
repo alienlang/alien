@@ -12,7 +12,7 @@
 ;;; A shallow clone that lacks the history to find the merge base fails.
 ;;; Undoing a split: the limit of each directory rises to its count just before the split, and never further. Nothing checks
 ;;; which files come back, so the reviewers judge that. This script reads no commit messages: check_pre_push.aln passes each
-;;; `Dir-Density-Revert: VALUE` trailer as `--split COMMIT VALUE`, from the same read that makes it ask for three reviews.
+;;; `Dir-Density-Revert: VALUE` trailer as `--split COMMIT VALUE`, from the same read that triggers Tier 3 review.
 ;;; A push to main must then be that one commit, with one parent and one trailer. A topic push accepts any valid one, and
 ;;; --pr accepts none. Before the commit exists, --staged takes the id from REVERT_HEAD or ALIEN_DIR_DENSITY_REVERT.
 ;;; Usage: tools/scripts/pre_push/check-dir-density.aln (--main | --topic | --pr) --base REV --head REV --trusted REV
