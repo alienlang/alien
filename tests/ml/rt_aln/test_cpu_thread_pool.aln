@@ -2,8 +2,10 @@
 ;;; ext/ml/rt_aln and --link-lib dl --link-lib pthread --link-lib m, then run the binary.
 (import cpu.rt_iface :as rt)
 (import cpu.thread_pool :as tp)
+(import str :as s)
 
 (extern-c c-setenv "setenv" ((name c-str) (val c-str) (overwrite i32)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
 (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
 (extern-c c-sched-yield "sched_yield" () -> i32)
 (extern-c c-usleep "usleep" ((us u32)) -> i32)
@@ -467,7 +469,10 @@
       (outcome (tp/cpu-parallel-for! pool 9 1 (lambda ((lo i64) (hi i64)) 0))))
     (check-eq "kernel on closed pool" '(err "ERR_POOL_CLOSED")
       (outcome (tp/cpu-parallel-for-c! pool 9 1 1 0)))
+    (ffi-memset p 0 (fx* 64 8))
+    (ffi-write-i64 p (fx* 64 8) -1)
     (cycle-pools 50 p)
+    (check-counters "cycled pools" p 0 64 50)
     (check-eq "no stray notices" nil (recv-timeout 0))
     (c-free p)
     0))
@@ -560,6 +565,10 @@
   (let* ((t0 (sys-time-ns)) (_ (repeat-dispatch c-path pool p 8 1 n)))
     (fx/ (fx- (sys-time-ns) t0) (fx* n 1000))))
 
+;; True under Valgrind, which preloads its own library and runs only one thread at a time.
+(def- under-valgrind? () -> bool !ffi
+  (s/contains (or (ffi-read-cstr (c-getenv "LD_PRELOAD") 65536) "") "/vgpreload_"))
+
 ;; Require a clear gain from 8 threads where the host has them, and report the figures.
 (def- test-speed () -> i64 (!actors !ffi !try !dyn !io)
   (let* ((n 4000000)
@@ -572,9 +581,10 @@
            (us8 (time-axpy p8 x y n 5 1000000000)))
       (print (cat "  axpy 4M f32 x8: 1 thread " (str us1) " us, 8 threads " (str us8) " us, gain x100 = "
                   (str (fx/ (fx* us1 100) us8))))
-      (if (fx< (tp/cpu-hw-threads) 8)
-        (print "[SKIP] speedup check: fewer than 8 usable CPUs")
-        (check-eq "8 threads at least 2x faster" t (fx>= us1 (fx* us8 2)))))
+      (cond
+        ((fx< (tp/cpu-hw-threads) 8) (print "[SKIP] speedup check: fewer than 8 usable CPUs"))
+        ((under-valgrind?) (print "[SKIP] speedup check: Valgrind runs one thread at a time"))
+        (t (check-eq "8 threads at least 2x faster" t (fx>= us1 (fx* us8 2))))))
     (ffi-memset y 0 64)
     (print (cat "  empty dispatch, 8 threads: closure " (str (time-empty nil p8 y 200))
                 " us, kernel " (str (time-empty t p8 y 2000)) " us"))

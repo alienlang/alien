@@ -204,7 +204,9 @@
   (if (null pools) acc
     (let* ((pool (car pools)) (w (tp/cpu-pool-threads pool)) (ns '(0 1 2 3 4 5 7 8 9 31 1009 8209 65537)))
       (check-eq "silu chunks" w (ew-case pool 100003))
-      (check-eq "add chunks" w (ok "add" (let ((p (rand-f32 400009 1))) (mt/mt-ew-add-f32 pool p p p 400009))))
+      (let* ((p (rand-f32 400009 1)) (r (mt/mt-ew-add-f32 pool p p p 400009)))
+        (c-free p)
+        (check-eq "add chunks" w (ok "add" r)))
       (check-eq "add negative" '(err "ERR_INVALID_ARG") (outcome (mt/mt-ew-add-f32 pool 0 0 0 -1)))
       (check-eq "silu negative" '(err "ERR_INVALID_ARG") (outcome (mt/mt-ew-silu-f32 pool 0 0 -1)))
       (each-shape (lambda ((n i64) (_a i64) (_b i64)) (ew-case pool n))
