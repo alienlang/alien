@@ -197,12 +197,12 @@
   ;; A decoded message: its code (operation or status) and its body.
   (struct Msg (code i64) (body Mv))
 
-  ;; Encoded size of the values xs[i..], added to acc, or the first negative code of mv-size.
-  (def- items-size ((xs (vec Mv)) (i i64) (depth i64) (acc i64) (room i64)) -> i64
-    (if (fx>= i (vec-len xs))
-      acc
-      (let ((n (mv-size (vec-ref xs i) depth (fx- room acc))))
-        (if (fx< n 0) n (items-size xs (fx+ i 1) depth (fx+ acc n) room)))))
+  ;; Remaining wire space after xs[i..end), or the first negative code from mv-size.
+  (def- items-size ((xs (vec Mv)) (i i64) (end i64) (depth i64) (room i64)) -> i64
+    (if (fx= i end)
+      room
+      (let ((n (mv-size (vec-ref xs i) depth room)))
+        (if (fx< n 0) n (items-size xs (fx+ i 1) end depth (fx- room n))))))
 
   ;; Size or error: -1 invalid scalar, -2 out of room, -3 too deep, -4 too many list items.
   ;; Each visit consumes room even when subtrees share storage, bounding traversal work.
@@ -212,14 +212,19 @@
                (t (match v
                     ((MvNull) 1)
                     ((MvBool _) 1)
-                    ((MvInt n) (if (sc/dbm-i61-valid-p n) 9 -1))
+                    ((MvInt n) (if (or (fixnump n) (sc/dbm-i61-valid-p n)) 9 -1))
                     ((MvReal r) (if (sc/dbm-f64-finite-p r) 9 -1))
-                    ((MvStr s) (cond ((fx> (fx+ 5 (len s)) room) -2) ((sc/dbm-utf8-valid-p s) (fx+ 5 (len s))) (t -1)))
-                    ((MvBytes b) (if (fx> (fx+ 5 (len b)) room) -2 (fx+ 5 (len b))))
-                    ((MvList xs) (cond
-                                   ((fx> (vec-len xs) (ADMP-MAX-LIST-ITEMS)) -4)
-                                   ((fx> 5 room) -2)
-                                   (t (items-size xs 0 (fx+ depth 1) 5 room)))))))))
+                    ((MvStr s)
+                     (let ((n (fx+ 5 (len s))))
+                       (cond ((fx> n room) -2) ((sc/dbm-utf8-valid-p s) n) (t -1))))
+                    ((MvBytes b) (fx+ 5 (len b)))
+                    ((MvList xs)
+                     (let ((count (vec-len xs)))
+                       (cond
+                         ((fx> count (ADMP-MAX-LIST-ITEMS)) -4)
+                         ((fx> 5 room) -2)
+                         (t (let ((left (items-size xs 0 count (fx+ depth 1) (fx- room 5))))
+                              (if (fx< left 0) left (fx- room left))))))))))))
       (if (fx> n room) -2 n)))
 
   ;; Encoded size of v as a message body: -1 if it cannot be encoded, -2 if it does not fit a request, -3 if it
@@ -227,29 +232,25 @@
   (def mv-encoded-size ((v Mv)) -> i64
     (mv-size v 1 (fx- (ADMQ-MAX-BYTES) 20)))
 
-  ;; Charge xs[i..] beyond the parent's reservations; return the balance or -1 on overflow or excess depth.
+  ;; Charge xs[i..] beyond the parent's reservations, stopping at the first negative balance.
   (def- items-rem ((xs (vec Mv)) (i i64) (rem i64) (depth i64)) -> i64
     (if (or (fx< rem 0) (fx>= i (vec-len xs)))
       rem
       (items-rem xs (fx+ i 1) (extra-rem (vec-ref xs i) rem depth) depth)))
 
-  ;; Remaining heap budget after charging v beyond its own reservation, or -1 if budget is exhausted, depth exceeds
-  ;; ADMP-MAX-DEPTH, or a list exceeds ADMP-MAX-LIST-ITEMS. Counting down avoids signed overflow for any cap.
+  ;; Charge v beyond its own reservation. Return a negative balance on budget, depth or list length failure.
+  ;; Counting down avoids signed overflow for any cap.
   (def- extra-rem ((v Mv) (rem i64) (depth i64)) -> i64
     (cond
       ((or (fx< rem 0) (fx> depth (ADMP-MAX-DEPTH))) -1)
       (t (match v
-           ((MvStr s) (let ((bc (blob-charge (len s)))) (if (fx> bc rem) -1 (fx- rem bc))))
-           ((MvBytes b) (let ((bc (blob-charge (len b)))) (if (fx> bc rem) -1 (fx- rem bc))))
+           ((MvStr s) (fx- rem (blob-charge (len s))))
+           ((MvBytes b) (fx- rem (blob-charge (len b))))
            ((MvList xs)
             (let ((n (vec-len xs)))
-              (cond
-                ((fx> n (ADMP-MAX-LIST-ITEMS)) -1)
-                ((fx> (ADMP-SLOT-CHARGE) rem) -1)
-                (t (let ((r1 (fx- rem (ADMP-SLOT-CHARGE))))
-                     (if (fx> n (fx/ r1 (ADMP-VALUE-CHARGE)))
-                       -1
-                       (items-rem xs 0 (fx- r1 (fx* n (ADMP-VALUE-CHARGE))) (fx+ depth 1))))))))
+              (if (fx> n (ADMP-MAX-LIST-ITEMS))
+                -1
+                (items-rem xs 0 (fx- rem (fx+ (ADMP-SLOT-CHARGE) (fx* n (ADMP-VALUE-CHARGE)))) (fx+ depth 1)))))
            (_ rem)))))
 
   ;; The heap charge of a string or byte string's payload: its length plus one, rounded up to 8.
@@ -269,11 +270,11 @@
                ((fx< cap 1152921504606846975) (fx+ cap 1))
                (t -1)))))))
 
-  ;; Append the values xs[i..] to sb.
-  (def- push-items! ((sb !strbuf) (xs (vec Mv)) (i i64)) -> !strbuf
-    (if (fx>= i (vec-len xs))
+  ;; Append the values xs[i..end) to sb.
+  (def- push-items! ((sb !strbuf) (xs (vec Mv)) (i i64) (end i64)) -> !strbuf
+    (if (fx= i end)
       sb
-      (push-items! (push-mv! sb (vec-ref xs i)) xs (fx+ i 1))))
+      (push-items! (push-mv! sb (vec-ref xs i)) xs (fx+ i 1) end)))
 
   ;; Append the encoding of v (already validated by mv-size) to sb.
   (def- push-mv! ((sb !strbuf) (v Mv)) -> !strbuf
@@ -284,19 +285,19 @@
       ((MvReal r) (strbuf-push-f64! (strbuf-push-byte! sb 4) r))
       ((MvStr s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 5) (len s)) s))
       ((MvBytes b) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 6) (len b)) b))
-      ((MvList xs) (push-items! (strbuf-push-u32! (strbuf-push-byte! sb 7) (vec-len xs)) xs 0))))
+      ((MvList xs)
+       (let ((n (vec-len xs)))
+         (push-items! (strbuf-push-u32! (strbuf-push-byte! sb 7) n) xs 0 n)))))
 
   ;; Append the CRC in place after one snapshot of the header and body (about 8 MiB total for a 4 MiB response).
-  (def- encode-msg ((magic str) (code i64) (body Mv) (limit i64)) -> (res/Result str ProtoErr)
+  (def- encode-msg ((magic i64) (code i64) (body Mv) (limit i64)) -> (res/Result str ProtoErr)
     (let ((bsize (mv-size body 1 (fx- limit 20))))
       (cond
         ((fx>= bsize 0)
          (let* ((total (fx+ bsize 20))
                 ((sb0 !strbuf) (strbuf-new total))
-                ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! sb0 magic)
-                                                                                       (ADMP-VERSION))
-                                                                     total)
-                                                 code))
+                ((sb1 !strbuf) (strbuf-push-u64! (strbuf-push-u64! sb0 (fxor magic (fxshl (ADMP-VERSION) 32)))
+                                 (fxor total (fxshl code 32))))
                 ((sb2 !strbuf) (push-mv! sb1 body))
                 (crc (let ((unsealed (strbuf-to-str sb2))) (bytes-crc32c unsealed 0 (fx- total 4)))))
            (res/Ok (strbuf-to-str (strbuf-push-u32! sb2 crc)))))
@@ -305,16 +306,15 @@
         ((fx= bsize -4) (res/Err (ProtoListTooLong)))
         (t (res/Err (ProtoUnencodable))))))
 
+  ;; The magic words are little-endian ADMQ (1364018241) and ADMR (1380795457).
+
   ;; Encode a request for operation op; fails on an unknown operation or an unencodable or oversized body.
   (def admq-encode ((op i64) (body Mv)) -> (res/Result str ProtoErr)
-    (if (admq-op-valid-p op) (encode-msg "ADMQ" op body (ADMQ-MAX-BYTES)) (res/Err (ProtoBadCode))))
+    (if (admq-op-valid-p op) (encode-msg 1364018241 op body (ADMQ-MAX-BYTES)) (res/Err (ProtoBadCode))))
 
   ;; Encode a response with status (0 for success); fails on an invalid status or an unencodable or oversized body.
   (def admr-encode ((status i64) (body Mv)) -> (res/Result str ProtoErr)
-    (if (admr-status-valid-p status) (encode-msg "ADMR" status body (ADMR-MAX-BYTES)) (res/Err (ProtoBadCode))))
-
-  ;; Shared immutable scalar singletons allocated once per decode so null/bool elements need no per-element box.
-  (struct Consts (v-null Mv) (v-false Mv) (v-true Mv))
+    (if (admr-status-valid-p status) (encode-msg 1380795457 status body (ADMR-MAX-BYTES)) (res/Err (ProtoBadCode))))
 
   ;; Map a nonzero decode error code (7..14) back to its ProtoErr variant (binary-split if avoids .data jump table).
   (def- err-of-code ((code i64)) -> ProtoErr
@@ -328,77 +328,70 @@
       ((fx= code 13) (ProtoTooDeep))
       (t (ProtoOverBudget))))
 
-  ;; Reserve one byte per pending sibling across all enclosing lists so nested counts cannot reuse their space.
-  (def- scan-items ((raw str) (end i64) (off i64) (depth i64) (i i64) (count i64) (left i64) (rsv i64)) -> i64
-    (if (fx>= i count)
-      (fxor (fxshl off 26) left)
-      (let ((r (scan-mv raw end off depth left (fx+ rsv (fx- (fx- count i) 1)))))
-        (if (fx< r 0)
-          r
-          (scan-items raw end (fxshr r 26) depth (fx+ i 1) count (fxand r 67108863) rsv)))))
+  ;; Keep one byte reserved per pending sibling. Release one byte after each scanned item.
+  (def- scan-items ((raw str) (lim i64) (off i64) (depth i64) (count i64) (left i64)) -> i64
+    (let ((r (scan-mv raw lim off depth left)))
+      (if (or (fx= count 1) (fx< r 0))
+        r
+        (scan-items raw (fx+ lim 1) (fxshr r 26) depth (fx- count 1) (fxand r 67108863)))))
 
   ;; Check bounds, UTF-8 and numeric bits in place, charging each list's vector and elements before allocation.
   ;; Return packed `(next << 26) | left` or `-err` (7..14) without boxing.
-  (def- scan-mv ((raw str) (end i64) (off i64) (depth i64) (left i64) (rsv i64)) -> i64
-    (let ((lim (fx- end rsv)))
-      (if (fx>= off lim)
-        -7
-        (let ((tag (byte raw off)) (p (fx+ off 1)))
-          (cond
-            ((fx<= tag 2) (fxor (fxshl p 26) left))
-            ((or (fx= tag 3) (fx= tag 4))
-             (cond
-               ((fx> (fx+ p 8) lim) -7)
-               ((fx= tag 4)
-                (if (not (fx= (fxand (bytes-u32-at raw (fx+ p 4)) 2146435072) 2146435072))
-                  (fxor (fxshl (fx+ p 8) 26) left)
-                  -10))
-               (t (let ((top4 (fxand (bytes-u32-at raw (fx+ p 4)) 4026531840)))
-                    (if (or (fx= top4 0) (fx= top4 4026531840)) (fxor (fxshl (fx+ p 8) 26) left) -9)))))
-            ((or (fx= tag 5) (fx= tag 6))
-             (if (fx> (fx+ p 4) lim)
+  (def- scan-mv ((raw str) (lim i64) (off i64) (depth i64) (left i64)) -> i64
+    (if (fx>= off lim)
+      -7
+      (let ((tag (byte raw off)) (p (fx+ off 1)))
+        (cond
+          ((fx<= tag 2) (fxor (fxshl p 26) left))
+          ((fx<= tag 4)
+           (let ((next (fx+ p 8)))
+             (if (fx> next lim)
                -7
-               (let* ((n (bytes-u32-at raw p)) (start (fx+ p 4)) (bc (blob-charge n)))
+               (let ((hi (bytes-u32-at raw (fx+ p 4))))
                  (cond
-                   ((fx> n (fx- lim start)) -7)
-                   ((fx> bc left) -14)
-                   ((and (fx= tag 5) (not (sc/dbm-utf8-range-p raw start (fx+ start n)))) -11)
-                   (t (fxor (fxshl (fx+ start n) 26) (fx- left bc)))))))
-            ((fx= tag 7)
-             (if (fx> (fx+ p 4) lim)
+                   ((fx= tag 3)
+                    (let ((top4 (fxshr hi 28)))
+                      (if (or (fx= top4 0) (fx= top4 15)) (fxor (fxshl next 26) left) -9)))
+                   ((fx= (fxand hi 2146435072) 2146435072) -10)
+                   (t (fxor (fxshl next 26) left)))))))
+          ((fx> tag 7) -8)
+          (t
+           (let ((start (fx+ p 4)))
+             (if (fx> start lim)
                -7
-               (let* ((count (bytes-u32-at raw p))
-                      (start (fx+ p 4))
-                      (need (fx+ (ADMP-SLOT-CHARGE) (fx* count (ADMP-VALUE-CHARGE)))))
-                 (cond
-                   ((fx> count (ADMP-MAX-LIST-ITEMS)) -12)
-                   ((fx> count (fx- lim start)) -7)
-                   ((fx> need left) -14)
-                   ((fx= count 0) (fxor (fxshl start 26) (fx- left need)))
-                   ((fx>= depth (ADMP-MAX-DEPTH)) -13)
-                   (t (scan-items raw end start (fx+ depth 1) 0 count (fx- left need) rsv))))))
-            (t -8))))))
+               (let ((n (bytes-u32-at raw p)))
+                 (if (fx= tag 7)
+                   (let ((need (fx+ (ADMP-SLOT-CHARGE) (fx* n (ADMP-VALUE-CHARGE)))))
+                     (cond
+                       ((fx> n (ADMP-MAX-LIST-ITEMS)) -12)
+                       ((fx> n (fx- lim start)) -7)
+                       ((fx> need left) -14)
+                       ((fx= n 0) (fxor (fxshl start 26) (fx- left need)))
+                       ((fx>= depth (ADMP-MAX-DEPTH)) -13)
+                       (t (scan-items raw (fx- (fx+ lim 1) n) start (fx+ depth 1) n (fx- left need)))))
+                   (let ((end (fx+ start n)) (bc (blob-charge n)))
+                     (cond
+                       ((fx> end lim) -7)
+                       ((fx> bc left) -14)
+                       ((and (fx= tag 5) (not (sc/dbm-utf8-range-p raw start end))) -11)
+                       (t (fxor (fxshl end 26) (fx- left bc))))))))))))))
 
   ;; Materialize count already-pre-scanned list elements starting at off into items (zero redundant checks or _rmv).
-  (def- dec-items-ok ((raw str) (off i64) (items (!vec Mv)) (i i64) (count i64) (cs Consts)) -> (pair Mv i64)
+  (def- dec-items-ok ((raw str) (off i64) (items (!vec Mv)) (i i64) (count i64) (v-false Mv) (v-true Mv)) -> (pair Mv i64)
     (if (fx>= i count)
       (cons (MvList items) off)
-      (let ((pr (dec-mv-ok raw off cs)))
-        (dec-items-ok raw (cdr pr) (vec-set items i (car pr)) (fx+ i 1) count cs))))
+      (let ((item (dec-mv-ok raw off v-false v-true)))
+        (dec-items-ok raw (cdr item) (vec-set items i (car item)) (fx+ i 1) count v-false v-true))))
 
   ;; Materialize one already-pre-scanned Mv value at off (scan-mv already proved bounds, UTF-8, finiteness & budget).
-  (def- dec-mv-ok ((raw str) (off i64) (cs Consts)) -> (pair Mv i64)
+  (def- dec-mv-ok ((raw str) (off i64) (v-false Mv) (v-true Mv)) -> (pair Mv i64)
     (let ((tag (byte raw off)) (p (fx+ off 1)))
       (cond
-        ((fx= tag 0) (cons (consts-v-null cs) p))
-        ((fx= tag 1) (cons (consts-v-false cs) p))
-        ((fx= tag 2) (cons (consts-v-true cs) p))
-        ((fx= tag 3)
-         (let* ((lo (bytes-u32-at raw p)) (hi (bytes-u32-at raw (fx+ p 4)))
-                (n (if (fx= (fxand hi 4026531840) 0)
-                     (fxor lo (fxshl hi 32))
-                     (fx+ (sc/DBM-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))))))
-           (cons (MvInt n) (fx+ p 8))))
+        ((fx= tag 0) (cons (MvNull) p))
+        ((fx= tag 1) (cons v-false p))
+        ((fx= tag 2) (cons v-true p))
+        ;; The pre-scan already checked that the signed word fits an i61.
+        ((fx= tag 3) (cons (MvInt (fx+ (bytes-i64-at raw p) 0)) (fx+ p 8)))
         ((fx= tag 4) (cons (MvReal (bytes-f64-at raw p)) (fx+ p 8)))
         ((or (fx= tag 5) (fx= tag 6))
          (let* ((n (bytes-u32-at raw p)) (start (fx+ p 4)) (s (sub raw start (fx+ start n))))
@@ -406,16 +399,16 @@
         (t (let ((count (bytes-u32-at raw p)))
              (if (fx= count 0)
                (cons (MvList (vec)) (fx+ p 4))
-               (dec-items-ok raw (fx+ p 4) (vec-make count (consts-v-null cs)) 0 count cs)))))))
+               (dec-items-ok raw (fx+ p 4) (vec-make count (MvNull)) 0 count v-false v-true)))))))
 
   ;; Decode one message with the given magic and size limit; request? selects the operation or status check.
-  (def- decode-msg ((raw str) (magic str) (limit i64) (request? bool) (budget i64)) -> (res/Result Msg ProtoErr)
+  (def- decode-msg ((raw str) (magic i64) (limit i64) (request? bool) (budget i64)) -> (res/Result Msg ProtoErr)
     (let ((n (len raw)))
       (cond
         ((fx> n limit) (res/Err (ProtoTooLarge)))
         ((fx< n (ADMP-MIN-BYTES)) (res/Err (ProtoBadLength)))
         ((not (fx= (bytes-u32-at raw 8) n)) (res/Err (ProtoBadLength)))
-        ((not (string-eq-at raw 0 magic)) (res/Err (ProtoBadMagic)))
+        ((not (fx= (bytes-u32-at raw 0) magic)) (res/Err (ProtoBadMagic)))
         ((not (fx= (bytes-u32-at raw 4) (ADMP-VERSION))) (res/Err (ProtoBadVersion)))
         ((not (fx= (bytes-crc32c raw 0 (fx- n 4)) (bytes-u32-at raw (fx- n 4)))) (res/Err (ProtoBadCrc)))
         (t (let* ((code (bytes-u32-at raw 12))
@@ -426,18 +419,17 @@
                ((not (if request? (admq-op-valid-p code) (admr-status-valid-p code))) (res/Err (ProtoBadCode)))
                ((fx< eff (ADMP-VALUE-CHARGE)) (res/Err (ProtoOverBudget)))
                (t (let* ((body-end (fx- n 4))
-                         (sr (scan-mv raw body-end (ADMP-HEADER-BYTES) 1 (fx- eff (ADMP-VALUE-CHARGE)) 0)))
+                         (sr (scan-mv raw body-end (ADMP-HEADER-BYTES) 1 (fx- eff (ADMP-VALUE-CHARGE)))))
                     (cond
                       ((fx< sr 0) (res/Err (err-of-code (fx- 0 sr))))
                       ((not (fx= (fxshr sr 26) body-end)) (res/Err (ProtoTrailing)))
-                      (t (let* ((cs (make-consts (MvNull) (MvBool nil) (MvBool t)))
-                                (pr (dec-mv-ok raw (ADMP-HEADER-BYTES) cs)))
-                           (res/Ok (make-msg code (car pr))))))))))))))
+                      (t (let ((item (dec-mv-ok raw (ADMP-HEADER-BYTES) (MvBool nil) (MvBool t))))
+                           (res/Ok (make-msg code (car item))))))))))))))
 
   ;; Decode a request; budget bounds, in bytes, the heap its body may materialize (the caller's admitted budget).
   (def admq-decode ((raw str) (budget i64)) -> (res/Result Msg ProtoErr)
-    (decode-msg raw "ADMQ" (ADMQ-MAX-BYTES) t budget))
+    (decode-msg raw 1364018241 (ADMQ-MAX-BYTES) t budget))
 
   ;; Decode a response; budget bounds, in bytes, the heap its body may materialize.
   (def admr-decode ((raw str) (budget i64)) -> (res/Result Msg ProtoErr)
-    (decode-msg raw "ADMR" (ADMR-MAX-BYTES) nil budget)))
+    (decode-msg raw 1380795457 (ADMR-MAX-BYTES) nil budget)))
