@@ -77,13 +77,26 @@
       "const w1 = C.planSealLogWindow(true, 5n, 6n, 3n), w0 = C.planSealLogWindow(false, 0n, 0n, 3n);\n"
       "chk(keys(w1) === 'reqLsn,endLsn,endRec' && w1.endLsn === 5n && w1.endRec === true\n"
       "  && w0.endLsn === -1n && w0.reqLsn === 3n, 'W10N: seal log window MvRec');\n"
-      "const huge = 'x'.repeat(8 << 20), memA = C.webCodecMemoryBytes(), t0 = performance.now();\n"
-      "let encErr = ''; try { C.admkEncode({ ...kRec, edId: huge }); } catch (e) { encErr = e.code; }\n"
-      "chk(encErr === 'bad-argument' && C.admkDecode(C.admkEncode(kRec), huge, 'db') === null\n"
-      "  && !C.checkSyncPolicy(true, null, huge).ok && C.checkCkptChunk(huge, 1, 1, 1, 1, false) === -1\n"
-      "  && C.wcCtlIn(32, [huge]) === null && C.wcCtlIn(30, [huge]) === null && C.wcCtlIn(10, [huge]) === null\n"
-      "  && C.webCodecMemoryBytes() === memA && performance.now() - t0 < 100,\n"
-      "  'R2: 8 MiB bogus string args reject in O(1) without growing Wasm memory');\n"))
+      "const r2Parts = (huge) => { let encErr = ''; try { C.admkEncode({ ...kRec, edId: huge }); } catch (e) { encErr = e.code; }\n"
+      "  return [encErr === 'bad-argument', C.admkDecode(C.admkEncode(kRec), huge, 'db') === null,\n"
+      "    !C.checkSyncPolicy(true, null, huge).ok, C.checkCkptChunk(huge, 1, 1, 1, 1, false) === -1,\n"
+      "    C.wcCtlIn(32, [huge]) === null, C.wcCtlIn(30, [huge]) === null, C.wcCtlIn(10, [huge]) === null]; };\n"
+      "const r2Names = ['encode-bad-argument', 'decode-null', 'sync-policy-reject', 'ckpt-chunk--1',\n"
+      "  'ctl-32-null', 'ctl-30-null', 'ctl-10-null'];\n"
+      "const r2Mem0 = C.webCodecMemoryBytes(), r2Reps = 8;\n"
+      "const r2Chk = (p, lbl) => { const bad = p.findIndex((b) => !b);\n"
+      "  if (bad >= 0) chk(false, `R2: ${lbl} bogus string args reject (${r2Names[bad]})`);\n"
+      "  const m = C.webCodecMemoryBytes();\n"
+      "  if (m !== r2Mem0) chk(false, `R2: ${lbl} Wasm memory unchanged (${r2Mem0} -> ${m})`); };\n"
+      "const r2Run = (n, lbl) => { let bt = Infinity;\n"
+      "  for (let i = 0; i < 3; i++) { const huge = 'x'.repeat(n), t0 = performance.now();\n"
+      "    for (let r = 0; r < r2Reps; r++) r2Chk(r2Parts(huge), lbl);\n"
+      "    bt = Math.min(bt, performance.now() - t0); }\n"
+      "  return bt; };\n"
+      "r2Run(64 << 10, '64 KiB warmup');\n"
+      "const t64 = r2Run(64 << 10, '64 KiB'), t8 = r2Run(8 << 20, '8 MiB');\n"
+      "chk(t8 < 8 * t64 + 25 && t8 < 1000 && t64 < 1000,\n"
+      "  `R2: bogus string args reject in O(1) across 64 KiB to 8 MiB (${r2Reps}x: ${t64.toFixed(1)}ms vs ${t8.toFixed(1)}ms)`);\n"))
 
   ;; JS for Suite 37 part B: op 30 schema validation plus live get/stats/poll, durability-lost & checkpoint shaping.
   (def- w10n-probe-live-js () -> str
