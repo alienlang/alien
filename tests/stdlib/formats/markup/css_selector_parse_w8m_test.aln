@@ -466,11 +466,98 @@
          (_ (assert-matching-chain doc (cat (rep-str "div " 500 (strbuf-new 2000)) "i") "matching-descendant-chain")))
     (assert-matching-chain sibling-doc (cat (rep-str "b + " 500 (strbuf-new 2000)) "i") "matching-adjacent-chain")))
 
+;; Checks leaf-only list branches, nested continuations and document-order first matches.
+(def- check-match-list () -> i64
+  (let* ((doc (match (html/html-parse (cat "<!doctype html><main><i id=early class='tag late skip'></i>"
+                                         "<i id=plain class=tag></i><i id=nested class='tag late'><b></b></i>"
+                                         "<em id=other></em></main>"))
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (early (match (css/css-query-one doc "#early") ((res/Ok id) id) ((res/Err e) (error e))))
+         (plain (match (css/css-query-one doc "#plain") ((res/Ok id) id) ((res/Err e) (error e))))
+         (nested (match (css/css-query-one doc "#nested") ((res/Ok id) id) ((res/Err e) (error e))))
+         (_ (assert-eq (and (fx>= early 0) (fx>= plain 0) (fx>= nested 0)) "match-list fixture handles"))
+         (_ (assert-eq (equal (css/css-query-one doc "i[flag], i.tag:not(.skip)") (res/Ok plain)) "leaf miss then hit"))
+         (_ (assert-eq (equal (css/css-query-one doc "main > i[flag], i#plain") (res/Ok plain)) "chain miss then hit"))
+         (_ (assert-eq (equal (css/css-query-one doc "i.tag:has(> b).late, #other") (res/Ok nested)) "nested predicate not skipped"))
+         (_ (assert-eq (equal (css/css-query-one doc "i.tag:has(> b).late, #plain") (res/Ok plain)) "nested failure resumes list"))
+         (_ (assert-eq (equal (css/css-query-one doc "i.tag:has(> b), i.tag") (res/Ok early)) "list retry keeps class bloom"))
+         (_ (assert-eq (equal (css/css-query-all doc "i:not(.tag:has(> b), .tag)") (res/Ok nil)) "negated list retry keeps class bloom"))
+         (_ (assert-eq (equal (css/css-query-all doc "i:nth-child(2 of [flag], .tag:not(.skip))")
+                             (res/Ok (list nested))) "forward nth of leaves"))
+         (_ (assert-eq (equal (css/css-query-all doc "i:nth-last-child(2 of [flag], .tag:not(.skip))")
+                             (res/Ok (list plain))) "reverse nth of leaves")))
+    (assert-eq (and (css/css-matches? doc nested "i[flag], i.tag:has(> b).late")
+                    (not (css/css-matches? doc early "i[flag], i.tag:has(> b).late"))) "matches list")))
+
+;; Checks the VM's leaf predicates and the required tag prefilter on first and later list branches.
+(def- check-vm-prefilters () -> i64
+  (let* ((doc (match (html/html-parse "<!doctype html><main><i id=early flag></i><i id=plain></i><b id=last></b></main>")
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (early (match (css/css-query-one doc "#early") ((res/Ok id) id) ((res/Err e) (error e))))
+         (plain (match (css/css-query-one doc "#plain") ((res/Ok id) id) ((res/Err e) (error e))))
+         (last (match (css/css-query-one doc "#last") ((res/Ok id) id) ((res/Err e) (error e))))
+         (_ (assert-eq (and (fx>= early 0) (fx>= plain 0) (fx>= last 0)) "VM fixture handles"))
+         (_ (assert-eq (equal (css/css-query-one doc "b, i[missing]") (res/Ok last)) "first branch needs tag prefilter"))
+         (_ (assert-eq (equal (css/css-query-one doc "i[missing], b") (res/Ok last)) "leaf retry needs tag prefilter"))
+         (_ (assert-eq (equal (css/css-query-one doc "main[missing] > i, b") (res/Ok last)) "chain retry needs tag prefilter"))
+         (_ (assert-eq (equal (css/css-query-one doc "i:has(> em), b") (res/Ok last)) "nested retry needs tag prefilter"))
+         (_ (assert-eq (not (css/css-matches? doc early "i:not([flag])")) "VM not attr rejects present"))
+         (_ (assert-eq (css/css-matches? doc plain "i:not([flag])") "VM not attr accepts absent"))
+         (_ (assert-eq (css/css-matches? doc last "b:nth-last-child(1)") "VM nth-last child includes last"))
+         (_ (assert-eq (css/css-matches? doc plain "i:nth-last-child(2)") "VM nth-last child includes second from end")))
+    (assert-eq (not (css/css-matches? doc early "i:nth-last-child(2)")) "VM nth-last child excludes third from end")))
+
+;; Checks relative combinators, including a suffix to resume inside a nested predicate.
+(def- check-nested-routing () -> i64
+  (let* ((doc (match (html/html-parse (cat "<!doctype html><main><article id=first class=card><div><i class=leaf></i></div></article>"
+                                         "<!-- gap --><article id=second class=card flag><i class=leaf></i></article>"
+                                         "<span></span><article id=third class=card><b></b></article></main>"))
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (first (match (css/css-query-one doc "#first") ((res/Ok id) id) ((res/Err e) (error e))))
+         (second (match (css/css-query-one doc "#second") ((res/Ok id) id) ((res/Err e) (error e))))
+         (third (match (css/css-query-one doc "#third") ((res/Ok id) id) ((res/Err e) (error e))))
+         (_ (assert-eq (and (fx>= first 0) (fx>= second 0) (fx>= third 0)) "nested routing fixture handles"))
+         (_ (assert-eq (equal (css/css-query-one doc "article.card:has(.leaf), #third") (res/Ok first)) "has descendant"))
+         (_ (assert-eq (equal (css/css-query-one doc "article.card:has(> .leaf), #third") (res/Ok second)) "has child"))
+         (_ (assert-eq (equal (css/css-query-one doc "article.card:has(+ article > .leaf), #third") (res/Ok first)) "has adjacent chain"))
+         (_ (assert-eq (equal (css/css-query-one doc "article.card:has(~ article > b), #third") (res/Ok first)) "has sibling chain"))
+         (_ (assert-eq (equal (css/css-query-one doc "article.card:has(+ article > b), #third") (res/Ok third)) "has adjacent bound"))
+         (_ (assert-eq (equal (css/css-query-all doc "article.card:not(:has(> :is(.leaf, b):not(.missing)))")
+                             (res/Ok (list first))) "nested not has is"))
+         (_ (assert-eq (equal (css/css-query-all doc "main > article.card:is(:not([flag]):has(.leaf), section)")
+                             (res/Ok (list first))) "nested is not has with child continuation"))
+         (_ (assert-eq (equal (css/css-query-all doc "main article.card:is([flag]):has(> .leaf) + span ~ article")
+                             (res/Ok (list third))) "resume descendant adjacent and sibling combinators")))
+    (assert-spec "article.card:not(:has(> :is(.leaf, #id):not(.missing)))" 1 2 1 "nested routing specificity")))
+
+;; Checks that a list resumes the whole selector and keeps its prefilters and relative anchor.
+(def- check-list-resume () -> i64
+  (let* ((doc (match (html/html-parse (cat "<!doctype html><div class=k><div class=outer>"
+                                         "<i id=early class=tag><b></b></i><b class='c a'></b></div></div>"
+                                         "<div class=zz><b class='c a'></b></div>"
+                                         "<main><div><i class=tag><b></b></i></div><i id=inside class=tag><b></b></i></main>"
+                                         "<article class=card><div><div class=bridge><span></span></div></div></article>"
+                                         "<article class=card id=direct><div class=bridge><span></span></div></article><em id=fallback></em>"))
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (early (css/css-query-one doc "#early"))
+         (inside (css/css-query-one doc "#inside"))
+         (direct (css/css-query-one doc "#direct"))
+         (fallback (css/css-query-one doc "#fallback"))
+         (_ (assert-eq (equal (css/css-query-one doc "main > i, em") inside) "plain chain must check parent"))
+         (_ (assert-eq (equal (css/css-query-one doc "b.c:not(.k .a):not(.zz .a), em") fallback) "resume second negation"))
+         (_ (assert-eq (equal (css/css-query-one doc "main > i.tag:has(> b), em") inside) "resume chain after has"))
+         (_ (assert-eq (equal (css/css-query-one doc "article:has(> .bridge:is(.card .bridge) span), em") direct) "nested relative anchor")))
+    (assert-eq (equal (css/css-query-one doc ".k > i.tag, .outer i.tag") early) "chain retry keeps bloom words")))
+
 ;; Entrypoint executing all Wave-8M differential, SWAR, carry-trap, O(1)-stack, and golden-digest assertions.
 (def main () -> str
   (let* ((_ (check-o1-stack))
          (_ (check-r2-regressions))
-         (_ (check-match-stack)))
+         (_ (check-match-stack))
+         (_ (check-match-list))
+         (_ (check-vm-prefilters))
+         (_ (check-nested-routing))
+         (_ (check-list-resume)))
     (bind (dg cnt) (compute-golden)
       (let* ((_ (assert-eq (fx>= cnt 1000) (cat "expected >= 1000 cases, got " (str cnt))))
              (_ (assert-eq (equal dg "d3665668af36e75a277d6c9cbceceabe35eb2fd330e3bf5b68e9f7e1dc005484")
