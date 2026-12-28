@@ -56,6 +56,8 @@
   (def- preflight-routing-selftest ((rt str)) -> bool (!io !fs !fs-ro !exec)
     (let* ((empty (sh/path-join rt "empty"))
            (engines (sh/path-join rt "engines"))
+           (pinned (sh/path-join rt "pinned"))
+           (both (sh/path-join rt "both"))
            (node (sh/path-join engines "node"))
            (loop (sh/path-join rt "loop"))
            (noexec (sh/path-join rt "noexec"))
@@ -66,7 +68,10 @@
            (bad (lambda ((bin str)) -> bool
                   (expect-policy-result (cat "invalid NODE_BIN: " bin)
                     (preflight-child rt engines bin nil nil req) 1 (cat bad-diag bin)))))
-      (if (not (and (sh/mkdir-p empty) (sh/mkdir-p engines)
+      (if (not (and (sh/mkdir-p empty) (sh/mkdir-p engines) (sh/mkdir-p pinned) (sh/mkdir-p both)
+                    (write-exec-script (sh/path-join pinned "node") (cat "#!/bin/sh\necho " (pinned-node-ver) "\n"))
+                    (write-exec-script (sh/path-join both "node") (cat "#!/bin/sh\necho " (pinned-node-ver) "\n"))
+                    (write-exec-script (sh/path-join both "bun") (cat "#!/bin/sh\necho " (pinned-bun-ver) "\n"))
                     (write-exec-script node "#!/bin/sh\necho v22.23.4\n")
                     (write-exec-script (sh/path-join engines "bun") (cat "#!/bin/sh\necho " (pinned-bun-ver) "\n"))
                     (write-file noexec "#!/bin/sh\necho v22.23.4\n") (sh/chmod "600" noexec)
@@ -83,6 +88,11 @@
                (preflight-child rt engines node "1" nil req) 1 pin-diag)
              (expect-policy-result "Node 22, strict CI with MEDIA_WASM_OPT=1"
                (preflight-child rt engines node "1" "1" nil) 1 pin-diag)
+             (expect-policy-result "pinned Node alone, strict CI"
+               (preflight-child rt pinned nil "1" nil req) 1
+               "[FAIL] wasm32 engine bun: not found (pinned runtime required)")
+             (expect-policy-result "pinned Node and Bun, strict CI"
+               (preflight-child rt both nil "1" nil req) 0 "")
              (bad (sh/path-join empty "missing-node")) (bad "") (bad loop) (bad noexec) (bad noread)))))
 
   ;; Checks the real package runner's default and MEDIA_WASM_OPT=1 argument forwarding.

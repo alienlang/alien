@@ -1,6 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_pkg_test.aln -- Test runner for the lib library package tier
 ;;; Usage: tests/run_pkg_test.aln [all|<section> ...]  (default: all)
+;;;   Leading flags include --jobs N, --shard K N and repeatable --exclude SECTION. Exclusions apply
+;;;   after sharding and select the same expanded sections at every job count.
 ;;;   Run 'tests/run_pkg_test.aln --help' or see valid-sections for all core sections.
 ;;;   (default: all)
 ;;;   eccqr  Pure Reed-Solomon and QR Model 2 transcript oracles, all native modes plus AArch64; 50k malformed cases on -O2 and GC64K.
@@ -3246,10 +3248,6 @@
 (def- media-column ((rows (list (list str))) (k i64)) -> (list str)
   (if (null rows) nil (cons (nth k (car rows)) (media-column (cdr rows) k))))
 
-;; True when xs has no duplicate.
-(def- unique-strs? ((xs (list str))) -> bool
-  (cond ((null xs) t) ((member (car xs) (cdr xs)) nil) (t (unique-strs? (cdr xs)))))
-
 ;; Section rows of the media mapping: each row answers to "media" and to its own section, and its one spec
 ;; step runs exactly the part the mapping names. This is the form `(sec (list "media" NAME) '((rat
 ;; run-media-part PART)))` expands to, built from the mapping instead of copied by hand -- the sec macro is
@@ -3284,14 +3282,15 @@
         ((member (car xs) (media-column (media-parts) 0)) (media-names-in (cdr xs) (cons (car xs) acc)))
         (t (media-names-in (cdr xs) acc))))
 
-;; "" when the media mapping is exactly five unique sections routed to five unique parts, and the section
+;; "" when the media mapping is exactly the five sections and parts below, and the section
 ;; table, the umbrella expansion, the individual selectors and the valid selectors all carry exactly those
 ;; five in mapping order. Anything else names the problem, because then `media` or `all` would run some
 ;; other set of parts than the five that partition the runner.
 (def- media-mapping-problem () -> str (!io !fs !exec !dyn !try)
   (let* ((parts (media-parts)) (secs (media-column parts 0)) (ps (media-column parts 1)))
-    (cond ((not (fx= (length parts) 5)) "the media mapping does not hold exactly five parts")
-          ((not (and (unique-strs? secs) (unique-strs? ps))) "the media mapping repeats a section or routes two sections to one part")
+    (cond ((not (and (strs-equal? secs (list "media_suites_a" "media_wasm_a" "media_suites_b" "media_wasm_b" "media_sdk"))
+                     (strs-equal? ps (list "suites-a" "wasm-a" "suites-b" "wasm-b" "sdk"))))
+           "the media mapping isn't suites-a, wasm-a, suites-b, wasm-b and sdk in that order")
           ((not (equal (media-rows-in-table (section-table) nil) parts)) "the section table media rows differ from the mapping")
           ((not (strs-equal? (expand-sections-loop (list "media") (map) nil) secs)) "the media umbrella does not expand to the five sections")
           ((not (strs-equal? (media-names-in (all-individual-sections) nil) secs)) "all-individual-sections does not carry the five media sections in order")
@@ -3312,9 +3311,12 @@
 ;; `MEDIA_TIER=full make test-media`, and that target still runs the whole runner in one process). The five
 ;; parts partition the runner because the whole media suite is roughly 2,000 CPU-seconds of mostly Alien
 ;; compiles: as one section it hit the 1,500 s per-section limit on a hosted 4-CPU machine that it shared
-;; with three other sections, while each part keeps its own section well inside the limit. It passes only
-;; when the runner exits 0 and its last nonempty stdout line is exactly MEDIA_PART_OK <part>; anything else,
-;; a whole-part skip included, is a failure.
+;; with three other sections, while each part keeps its own section well inside the limit. Locally the
+;; wasm parts keep --require-one-wasm-rt, so Node 22 without Bun still works. CI sets ALIEN_STRICT_CI=1
+;; on its test-lib shards instead, and the runner reads that before the flag, so those shards need both
+;; pinned Node and Bun exactly as `make test-media` does. It passes only when the runner exits
+;; 0 and its last nonempty stdout line is exactly MEDIA_PART_OK <part>; anything else, a whole-part skip
+;; included, is a failure.
 (def run-media-part ((repo-dir str) (alien str) (tmp-dir str) (part str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((wopt (equal (or (sh/getenv "MEDIA_WASM_OPT") "") "1"))
          (argv (append (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "--lib-dir" "tools/scripts" "tests/media/run_media_tests.aln" "--fast")
@@ -4481,6 +4483,23 @@
     (run-steps repo alien tmp (car (at r 2)) (cdr (at r 2)) tally)
     (funcall (at r 2) repo alien tmp tally)))
 
+;; Map from each string in xs to t, for O(1) exclusion lookups.
+(def- str-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+  (if (null xs) m (str-set (cdr xs) (put m (car xs) t))))
+
+;; True when any name on a row is excluded. A row answers to each of its names, so excluding brotli
+;; drops the row brotli_checked runs, while the jpeg row alone survives --exclude jpeg_checked.
+(def- any-excluded-p ((ns (list str)) (bad (map str bool))) -> bool
+  (and (pairp ns) (or (has bad (car ns)) (any-excluded-p (cdr ns) bad))))
+
+(def- row-excluded-p (r (bad (map str bool))) -> bool (any-excluded-p (at r 0) bad))
+
+;; Rows that aren't excluded, in order.
+(def- keep-rows (rows (bad (map str bool)) acc)
+  (cond ((null rows) (reverse acc))
+        ((row-excluded-p (car rows) bad) (keep-rows (cdr rows) bad acc))
+        (t (keep-rows (cdr rows) bad (cons (car rows) acc)))))
+
 ;; Runs every row in rows in order, threading the (pass . fail) tally.
 (def- run-row-list ((repo str) (alien str) (tmp str) rows (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !dyn)
   (if (null rows)
@@ -4488,33 +4507,33 @@
     (run-row-list repo alien tmp (cdr rows) (run-row repo alien tmp (car rows) tally))))
 
 ;; Ordered table scan reserved strictly for sequential "all": runs every row with all-enabled flag set.
-(def- run-all-rows ((repo str) (alien str) (tmp str) rows (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !dyn)
+(def- run-all-rows ((repo str) (alien str) (tmp str) rows (bad (map str bool)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !dyn)
   (if (null rows)
     tally
     (let ((r (car rows)))
-      (run-all-rows repo alien tmp (cdr rows)
-        (if (at r 1) (run-row repo alien tmp r tally) tally)))))
+      (run-all-rows repo alien tmp (cdr rows) bad
+        (if (and (at r 1) (not (row-excluded-p r bad))) (run-row repo alien tmp r tally) tally)))))
 
 ;; Dispatches one section via O(1) indexed lookup, reserving the ordered table scan for sequential "all".
-(def- run-section-with ((repo str) (alien str) (tmp str) (section str) rows idx (tally (pair i64 i64)))
+(def- run-section-with ((repo str) (alien str) (tmp str) (section str) rows idx (bad (map str bool)) (tally (pair i64 i64)))
     -> (pair i64 i64) (!io !fs !exec !dyn)
   (cond
-    ((equal section "all") (run-all-rows repo alien tmp rows tally))
-    ((has idx section) (run-row-list repo alien tmp (get idx section) tally))
+    ((equal section "all") (run-all-rows repo alien tmp rows bad tally))
+    ((has idx section) (run-row-list repo alien tmp (keep-rows (get idx section) bad nil) tally))
     (t tally)))
 
 ;; Runs each section in xs using pre-built rows and idx in O(A) dispatch overhead.
-(def- run-sections-with (repo-dir alien tmp-dir xs rows idx tally) (!io !fs !exec !dyn)
+(def- run-sections-with (repo-dir alien tmp-dir xs rows idx bad tally) (!io !fs !exec !dyn)
   (if (null xs)
     tally
-    (run-sections-with repo-dir alien tmp-dir (cdr xs) rows idx
-      (run-section-with repo-dir alien tmp-dir (car xs) rows idx tally))))
+    (run-sections-with repo-dir alien tmp-dir (cdr xs) rows idx bad
+      (run-section-with repo-dir alien tmp-dir (car xs) rows idx bad tally))))
 
 ;; Runs the selected section (or every `all` row) and returns the updated (pass . fail) tally.
 (def run-suite-into (repo-dir alien tmp-dir section t0) (!io !fs !exec !dyn !try)
   (let* ((rows (section-table))
          (idx (if (equal section "all") (map) (index-section-rows rows))))
-    (run-section-with repo-dir alien tmp-dir section rows idx t0)))
+    (run-section-with repo-dir alien tmp-dir section rows idx (map) t0)))
 
 ;; Section pkg row split out of section-rows-1 to keep every section builder strictly <= 150 LOC.
 (def- section-pkg-row () (!io !fs !exec !dyn !try)
@@ -6385,6 +6404,8 @@
       (ra run-modes "vector_r57 regressions" "tests/core/vector_r57_regress_test.aln" ("--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "vector_r57" "tests/core/vector_r57_regress_test.aln" "io,try")))
     ;; Dependency-light pure audio_rt suites covering lib/audio_rt/ (docs/ALIEN-AUDIO-DSP-DESIGN.md section 11).
+    ;; This list is pure-suites in tests/audio_rt/run_audio_rt_tests.aln, which `make test-audio-rt` runs with
+    ;; the same flags. CI passes --exclude audio_rt to test-lib because its shard 6 runs that target.
     (sec "audio_rt" '((ra run-audio-rt-list
                         ("compiler/cert_test.aln" "compiler/ir_test.aln" "compiler/layout_test.aln" "compiler/bounds_test.aln" "compiler/check_test.aln" "compiler/work_test.aln" "compiler/f32_exact_test.aln"
                           "compiler/eval_test.aln" "compiler/sched_test.aln" "compiler/c11_test.aln" "compiler/lower_test.aln" "dsp/voice_alloc_test.aln" "compiler/manifest_test.aln" "compiler/wasm_test.aln"
@@ -6718,7 +6739,7 @@
 (def run-sections (repo-dir alien tmp-dir xs tally) (!io !fs !exec !dyn !try)
   (let* ((rows (section-table))
          (idx (index-section-rows rows)))
-    (run-sections-with repo-dir alien tmp-dir xs rows idx tally)))
+    (run-sections-with repo-dir alien tmp-dir xs rows idx (map) tally)))
 
 ;; Pass count from the inner run's "=== Test Summary: P passed, F failed ===" line, or -1 when it is malformed.
 (def- summary-pass-count ((ln str)) -> i64
@@ -6997,6 +7018,28 @@
     (shard-sections-loop (cdr xs) (fx+ idx 1) k n
       (if (fx= (fxmod idx n) k) (cons (car xs) acc) acc))))
 
+;; Sections of xs that still have a row to run. Exclusions drop rows rather than selectors, so a
+;; section goes only when every row it runs answered to an excluded name. Both sides arrive expanded,
+;; which is what makes --exclude all drop brotli (its row also answers to brotli_checked, and that name
+;; is in "all"), and filtering after sharding leaves every other section on its own shard.
+(def- sections-with-rows ((xs (list str)) idx (bad (map str bool)) (acc (list str))) -> (list str)
+  (cond ((null xs) (reverse acc))
+        ((pairp (keep-rows (if (has idx (car xs)) (get idx (car xs)) nil) bad nil))
+         (sections-with-rows (cdr xs) idx bad (cons (car xs) acc)))
+        (t (sections-with-rows (cdr xs) idx bad acc))))
+
+(def- remove-excluded ((xs (list str)) (excl (list str)) idx) -> (list str)
+  (sections-with-rows xs idx (str-set excl (map)) nil))
+;; Leading --exclude flags of an inner worker's arguments, as (exclusions . sections), or nil when a
+;; flag has no section after it.
+(def- inner-excludes ((args (list str)) (acc (list str))) -> (? (pair (list str) (list str)))
+  (cond ((or (null args) (not (equal (car args) "--exclude"))) (cons (reverse acc) args))
+        ((null (cdr args)) nil)
+        (t (inner-excludes (cddr args) (cons (cadr args) acc)))))
+
+;; Arguments carrying exclusions to an inner worker, so its rows match the parent's selection.
+(def- exclude-args ((excl (list str)) (acc (list str))) -> (list str)
+  (if (null excl) (reverse acc) (exclude-args (cdr excl) (cons (car excl) (cons "--exclude" acc)))))
 ;; Parse a strictly bounded small unsigned decimal integer (`lo <= v <= hi`) without BigInt overflow (`nil` on bad input).
 (def- parse-small-uint ((s str) (lo i64) (hi i64)) -> (? i64)
   (if (or (fx= (len s) 0) (fx> (len s) 4) (not (s/digits-p s)))
@@ -7004,28 +7047,34 @@
     (let ((v (s/parse-uint s)))
       (if (and (not (null v)) (fx>= v lo) (fx<= v hi)) v nil))))
 
-;; Parse leading --fast, --full, --jobs N / -j N, --shard K N flags -> #(jobs fast shard-k shard-n sections err).
-(def- parse-pkg-flags ((args (list str)) (jobs i64) (fast bool) (sk i64) (sn i64)) -> (tuple i64 bool i64 i64 (list str) str)
+;; Parse leading --fast, --full, --jobs N / -j N, --shard K N and repeatable --exclude SECTION flags.
+;; Returns #(jobs fast shard-k shard-n sections excludes err), with excludes reversed while parsing.
+(def- parse-pkg-flags ((args (list str)) (jobs i64) (fast bool) (sk i64) (sn i64) (excl (list str)))
+    -> (tuple i64 bool i64 i64 (list str) (list str) str)
   (cond
-    ((null args) (vec jobs fast sk sn nil ""))
-    ((equal (car args) "--fast") (parse-pkg-flags (cdr args) jobs t sk sn))
-    ((equal (car args) "--full") (parse-pkg-flags (cdr args) jobs nil sk sn))
+    ((null args) (vec jobs fast sk sn nil (reverse excl) ""))
+    ((equal (car args) "--fast") (parse-pkg-flags (cdr args) jobs t sk sn excl))
+    ((equal (car args) "--full") (parse-pkg-flags (cdr args) jobs nil sk sn excl))
     ((or (equal (car args) "--jobs") (equal (car args) "-j"))
      (if (null (cdr args))
-       (vec jobs fast sk sn nil "missing integer argument for --jobs")
+       (vec jobs fast sk sn nil (reverse excl) "missing integer argument for --jobs")
        (let ((n (parse-small-uint (cadr args) 1 64)))
          (if (null n)
-           (vec jobs fast sk sn nil "invalid --jobs value (expected 1..64)")
-           (parse-pkg-flags (cddr args) n fast sk sn)))))
+           (vec jobs fast sk sn nil (reverse excl) "invalid --jobs value (expected 1..64)")
+           (parse-pkg-flags (cddr args) n fast sk sn excl)))))
     ((equal (car args) "--shard")
      (if (or (null (cdr args)) (null (cddr args)))
-       (vec jobs fast sk sn nil "missing K N integer arguments for --shard")
+       (vec jobs fast sk sn nil (reverse excl) "missing K N integer arguments for --shard")
        (let ((nv (parse-small-uint (nth 2 args) 1 64))
              (kv (parse-small-uint (cadr args) 0 63)))
          (if (or (null nv) (null kv) (fx>= kv nv))
-           (vec jobs fast sk sn nil "invalid --shard K N (expected 1 <= N <= 64 and 0 <= K < N)")
-           (parse-pkg-flags (cdr (cddr args)) jobs fast kv nv)))))
-    (t (vec jobs fast sk sn args ""))))
+           (vec jobs fast sk sn nil (reverse excl) "invalid --shard K N (expected 1 <= N <= 64 and 0 <= K < N)")
+           (parse-pkg-flags (cdr (cddr args)) jobs fast kv nv excl)))))
+    ((equal (car args) "--exclude")
+     (if (null (cdr args))
+       (vec jobs fast sk sn nil (reverse excl) "missing section argument for --exclude")
+       (parse-pkg-flags (cddr args) jobs fast sk sn (cons (cadr args) excl))))
+    (t (vec jobs fast sk sn args (reverse excl) ""))))
 
 ;; Parse "=== Test Summary: P passed, F failed ===" from captured output, returning (pass . fail) or (-1 . 1).
 (def- parse-summary-counts ((lines (list str)) (res (pair i64 i64))) -> (pair i64 i64)
@@ -7099,16 +7148,17 @@
 ;; the outer limit only backstops it. Without a private directory there's no step reporting at all, since
 ;; a shared or current directory could hand the parent a stale file from another run.
 (def- build-par-jobs ((self-bin str) (env (list (pair str str))) (cwd str) (step-dir str) (tsecs i64)
-                      (secs (list str)) cmap
+                      (secs (list str)) (excl (list str)) cmap
                       (acc (list (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))))
     -> (list (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))
   (if (null secs)
     (reverse acc)
     (let* ((sec (car secs))
            (cid (if (has cmap sec) (get cmap sec) 0))
+           (tail (append (exclude-args excl nil) (list sec)))
            (inner (if (fx> cid 0)
-                    (list self-bin "--inner-chunk" (str cid) sec)
-                    (list self-bin "--inner" sec)))
+                    (append (list self-bin "--inner-chunk" (str cid)) tail)
+                    (cons self-bin (cons "--inner" tail))))
            (watch (and (fx> (len step-dir) 0) (if (member sec (media-sections)) t nil)))
            (cmd (if watch
                   (append (list self-bin "--watch-section" (sh/path-join step-dir sec)
@@ -7116,7 +7166,7 @@
                           inner)
                   inner))
            (job-env (append env (list (cons "ALIEN_PKG_STEP_DIR" (if watch (sh/path-join step-dir sec) nil))))))
-      (build-par-jobs self-bin env cwd step-dir tsecs (cdr secs) cmap
+      (build-par-jobs self-bin env cwd step-dir tsecs (cdr secs) excl cmap
                       (cons (vec (vec sec "") cmd job-env cwd (if watch (fx+ tsecs 30) tsecs)) acc)))))
 
 ;; Collect and print distinct [SKIP] lines from a child's output, updating the seen-skip map and count. With checks,
@@ -7167,13 +7217,13 @@
 
 ;; Run multiple sections concurrently via sh/run-parallel and report aggregated pass/fail/skip summary. With
 ;; PKG_TEST_LIST_CHECKS=1 the report also lists every check of the suites that passed.
-(def- run-parallel-sections ((sections (list str)) (jobs i64) (fast bool) cmap) -> i64 (!io !fs !fs-ro !exec !actors !try)
+(def- run-parallel-sections ((sections (list str)) (excl (list str)) (jobs i64) (fast bool) cmap) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((start (sys-time-ns))
          (expanded (expand-sections-loop sections (map) nil))
          (env (list (cons "ALIEN_PKG_FAST" (if fast "1" "0"))))
          (cwd (or (sh/cwd) "."))
          (step-dir (or (sh/mktemp-dir "pkg_steps") ""))
-         (job-list (build-par-jobs (car (sys-argv)) env cwd step-dir (section-timeout-s) expanded cmap nil))
+         (job-list (build-par-jobs (car (sys-argv)) env cwd step-dir (section-timeout-s) expanded excl cmap nil))
          (_ (print (cat "=== Running " (str (len expanded)) " library suites in parallel (jobs="
                         (str jobs) (if fast ", --fast: -O2 + GC64K" ", --full") ") ===")))
          (results (sh/run-parallel jobs job-list))
@@ -7193,15 +7243,16 @@
       (t (progn (print "All library tests PASSED!") 0)))))
 
 ;; Runs the sections in a single child (this binary with --inner or --inner-chunk) streamed through stream-inner.
-(def- run-counted ((sections (list str)) (fast bool) cmap) -> i64 (!io !fs-ro !exec)
+(def- run-counted ((sections (list str)) (excl (list str)) (fast bool) cmap) -> i64 (!io !fs-ro !exec)
   (let* ((env-bin (or (sh/sys-which "env") "/usr/bin/env"))
          (flag-env (if fast "ALIEN_PKG_FAST=1" "ALIEN_PKG_FAST=0"))
          (cid (if (and (pairp sections) (null (cdr sections)) (has cmap (car sections)))
                 (get cmap (car sections))
                 0))
+         (tail (append (exclude-args excl nil) sections))
          (inner-args (if (fx> cid 0)
-                       (cons "--inner-chunk" (cons (str cid) sections))
-                       (cons "--inner" sections)))
+                       (cons "--inner-chunk" (cons (str cid) tail))
+                       (cons "--inner" tail)))
          (h (proc-spawn (cons env-bin (cons flag-env (cons (car (sys-argv)) inner-args)))))
          (res (stream-inner h (map) -1 0))
          (rc (proc-wait h)))
@@ -7241,13 +7292,14 @@
          (env-jobs-v (parse-small-uint env-jobs-s 1 64))
          (def-jobs (if (null env-jobs-v) 1 env-jobs-v))
          (def-fast (equal (or (sh/getenv "PKG_TEST_FAST") "") "1"))
-         (parsed (parse-pkg-flags argv def-jobs def-fast 0 1))
+         (parsed (parse-pkg-flags argv def-jobs def-fast 0 1 nil))
          (jobs (at parsed 0))
          (fast (at parsed 1))
          (sk (at parsed 2))
          (sn (at parsed 3))
          (secs0 (at parsed 4))
-         (err (at parsed 5))
+         (excl0 (at parsed 5))
+         (err (at parsed 6))
          (secs-raw (if (pairp secs0) secs0 (list "all"))))
     (if (not (equal err ""))
       (progn (print-err (cat "Error: " err)) 2)
@@ -7255,20 +7307,32 @@
              (idx (car indexed))
              (cmap (cdr indexed))
              (valid-raw (valid-sections-in-idx-p secs-raw idx t))
-             (secs (if (and valid-raw (fx> sn 1))
-                     (shard-sections-loop (expand-sections-loop secs-raw (map) nil) 0 sk sn nil)
-                     secs-raw)))
+             (valid-excl (valid-sections-in-idx-p excl0 idx t))
+             (sharded (if (and valid-raw (fx> sn 1))
+                        (shard-sections-loop (expand-sections-loop secs-raw (map) nil) 0 sk sn nil)
+                        secs-raw))
+             ;; An exclusion always runs the expanded individual sections, whichever job count the
+             ;; caller asked for. Sequential "all" would otherwise scan the section table directly,
+             ;; and that scan has no place to drop a section the parallel path had already dropped.
+             (excl (expand-sections-loop excl0 (map) nil))
+             (secs (if (and valid-raw valid-excl (pairp excl0))
+                     (remove-excluded (expand-sections-loop sharded (map) nil) excl idx)
+                     sharded)))
         (cond
           ((not valid-raw) (run-inner secs-raw 0))
+          ((not valid-excl)
+           (progn (print-err "Error: --exclude names a section that doesn't exist") 2))
           ((null secs)
-           (progn (print-err (cat "Error: shard " (str sk) "/" (str sn) " selected 0 sections")) 2))
+           (progn (print-err (if (pairp excl0)
+                               "Error: --exclude removed every selected section"
+                               (cat "Error: shard " (str sk) "/" (str sn) " selected 0 sections"))) 2))
           ((fx> jobs 1)
            (let ((exp (expand-sections-loop secs (map) nil)))
              (if (or (fx> sn 1) (fx> (len secs) 1) (fx> (len exp) 1))
-               (run-parallel-sections exp jobs fast cmap)
-               (run-counted exp fast cmap))))
+               (run-parallel-sections exp excl jobs fast cmap)
+               (run-counted exp excl fast cmap))))
           (t
-           (run-counted (if (fx> (len secs) 1) (expand-sections-loop secs (map) nil) secs) fast cmap)))))))
+           (run-counted (if (fx> (len secs) 1) (expand-sections-loop secs (map) nil) secs) excl fast cmap)))))))
 
 ;; Entry point: supports --fast/--full/--jobs N/--shard K N (0 <= K < N <= 64; round-robin over expanded sections,
 ;; failing closed with exit 2 on invalid args or empty shard) and PKG_TEST_JOBS / PKG_TEST_FAST env defaults;
@@ -7289,15 +7353,18 @@
 ;; Runs the requested library suite section(s) and prints the summary; returns 0 when nothing failed, 1 on a failure and 2
 ;; on a usage error. When cid > 0, only the requested chunk is constructed for O(1) worker setup.
 (def- run-inner ((args (list str)) (cid i64)) (!io !fs !exec !dyn !try)
-  (let* ((sections (if (pairp args) args (list "all")))
+  (let* ((split (inner-excludes args nil))
+         (excl (if (null split) nil (car split)))
+         (rest (if (null split) nil (cdr split)))
+         (sections (if (pairp rest) rest (list "all")))
          (rows (if (fx> cid 0) (section-rows-chunk cid) (section-table)))
          (idx (index-section-rows rows))
          (label (string-join sections ","))
          (repo-dir (resolve-repo-dir)))
     (cond
-      ((not (valid-sections-in-idx-p sections idx (fx= cid 0)))
+      ((or (null split) (not (valid-sections-in-idx-p sections idx (fx= cid 0))))
        (progn
-         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn
@@ -7315,7 +7382,7 @@
                  (print-err "Error: failed to create temporary directory")
                  1)
                (let* ((_h (print (cat "=== Running library test suites (" label ") with " alien " ===")))
-                      (tally (run-sections-with repo-dir alien tmp-dir sections rows idx (cons 0 0)))
+                      (tally (run-sections-with repo-dir alien tmp-dir sections rows idx (str-set excl (map)) (cons 0 0)))
                       (_rm (sh/rm-rf tmp-dir))
                       (p-cnt (car tally))
                       (f-cnt (cdr tally)))

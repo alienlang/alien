@@ -241,6 +241,7 @@
       "tests/tooling/lib_dir_search_test.aln"
       "tests/tooling/topic_folders_test.aln"
       "tests/tooling/test_tree_test.aln"
+      "tests/tooling/pkg_exclude_test.aln"
       "tests/rt3_tls_check.aln"
       "tests/tooling/dwarf_debuginfo_test.aln"
       "tests/compiler/debug_info/p3_dwarf_a64_macho_test.aln"

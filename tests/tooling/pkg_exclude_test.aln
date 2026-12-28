@@ -1,0 +1,67 @@
+;;; tests/tooling/pkg_exclude_test.aln -- --exclude in tests/run_pkg_test.aln resolves aliases and
+;;; selects the same sections at every job count.
+;;; Usage: build/alien-run --lib-dir lib tests/tooling/pkg_exclude_test.aln
+;;; The cases run the real runner on two light sections, because the selection only means anything
+;;; against the real section table: brotli and brotli_checked share their only row, jpeg owns a row
+;;; of its own beside the one it shares with jpeg_checked, and media is an umbrella over five sections.
+
+(import sh :as sh)
+(import str :as s)
+
+;; One runner call, as (exit-code . combined output). The timeout keeps a selection that wrongly
+;; keeps a heavy section from turning this test into that section's full run.
+(def- runner ((args (list str))) -> (pair i64 str) (!fs-ro !exec)
+  (let ((r (sh/exec-timeout "900" nil
+             (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tools/scripts"
+                           "tests/run_pkg_test.aln" "--full")
+                     args)
+             "")))
+    (cons (at r 0) (cat (at r 1) "\n" (at r 2)))))
+
+;; Print one check and return its failure count.
+(def- chk ((ok bool) (label str) (seen (pair i64 str))) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": exit " (str (car seen)) "\n" (cdr seen))) 1)))
+
+;; Alias, umbrella, sharding and error cases, each against the real section table.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((sel (list "brotli_checked" "diag_json" "image_qa"))
+         (j1 (runner (append (list "--jobs" "1" "--exclude" "brotli") sel)))
+         (j2 (runner (append (list "--jobs" "2" "--exclude" "brotli") sel)))
+         (all (runner (list "--exclude" "all" "all" "brotli")))
+         (media (runner (list "--exclude" "media" "media" "diag_json")))
+         (shard (runner (list "--jobs" "2" "--shard" "1" "4" "--exclude" "audio_rt"
+                              "audio_rt" "diag_json" "proc_group" "image_qa")))
+         (bad (runner (list "--exclude" "nosuch_section" "diag_json")))
+         (jpg1 (runner (list "--jobs" "1" "--exclude" "jpeg_checked" "jpeg")))
+         (jpg4 (runner (list "--jobs" "4" "--exclude" "jpeg_checked" "jpeg" "diag_json")))
+         (fails (+ (chk (and (fx= (car j1) 0) (s/contains (cdr j1) "(diag_json,image_qa)")
+                             (not (s/contains (cdr j1) "brotli")))
+                        "--exclude brotli drops brotli_checked at --jobs 1" j1)
+                   (+ (chk (and (fx= (car j2) 0) (s/contains (cdr j2) "Running 2 library suites")
+                                (s/contains (cdr j2) "suite diag_json") (s/contains (cdr j2) "suite image_qa")
+                                (not (s/contains (cdr j2) "brotli")))
+                           "--jobs 2 selects the same two sections" j2)
+                      (+ (chk (and (fx= (car all) 2)
+                                   (s/contains (cdr all) "removed every selected section"))
+                              "--exclude all drops brotli along with all" all)
+                         (+ (chk (and (fx= (car media) 0) (s/contains (cdr media) "(diag_json)"))
+                                 "--exclude media drops the whole umbrella" media)
+                            (+ (chk (and (fx= (car shard) 0) (s/contains (cdr shard) "suite diag_json"))
+                                    "exclusion after sharding leaves the other shards alone" shard)
+                               (+ (chk (fx= (car bad) 2) "an unknown exclusion fails closed" bad)
+                                  (+ (chk (and (fx= (car jpg1) 0) (s/contains (cdr jpg1) "jpeg --strict-types")
+                                               (not (s/contains (cdr jpg1) "jpeg_checked")))
+                                          "--exclude jpeg_checked still runs the jpeg row at --jobs 1" jpg1)
+                                     (chk (and (fx= (car jpg4) 0) (s/contains (cdr jpg4) "Running 2 library suites in parallel")
+                                               (s/contains (cdr jpg4)
+                                                 (if (s/contains (cdr jpg4) "jpeg aarch64 -O2: qemu-aarch64 not found")
+                                                   "suite jpeg: 10 passed"
+                                                   "suite jpeg: 12 passed"))
+                                               (not (s/contains (cdr jpg4) "jpeg_checked")))
+                                          "--exclude jpeg_checked still runs the jpeg row at --jobs 4" jpg4))))))))))
+    (print (if (fx= fails 0)
+             "[PASS] pkg_exclude_test: aliases, umbrellas and shards resolve alike"
+             (cat "[FAIL] pkg_exclude_test: " (str fails) " check(s)")))
+    (if (fx= fails 0) 0 1)))
