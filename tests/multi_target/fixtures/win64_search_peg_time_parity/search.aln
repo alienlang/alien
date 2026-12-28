@@ -1,4 +1,4 @@
-;;; Text, vector and hybrid search cases for win64_search_peg_time_parity_test.aln.
+;;; Text, vector and hybrid search cases for platforms/win64_search_time_parity_test.aln.
 
 (import ann.ann :as ann)
 (import ann.hnsw :as hnsw)

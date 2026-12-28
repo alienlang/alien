@@ -1,4 +1,4 @@
-;;; JPEG, GIF, BMP and PNM encode and decode cases for win64_media_audio_image_parity_test.aln.
+;;; JPEG, GIF, BMP and PNM encode and decode cases for win64_parity/win64_jpeg_containers_parity_test.aln.
 
 (import bmp :as bmp)
 (import gif :as gif)

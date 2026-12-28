@@ -1,4 +1,4 @@
-;;; View, motion, style and page layout cases for win64_search_peg_time_parity_test.aln.
+;;; View, motion, style and page layout cases for win64_parity/win64_graph_layout_parity_test.aln.
 
 (import browser.a11y :as a11y)
 (import browser.aml_parse :as aml)

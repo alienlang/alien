@@ -1,4 +1,4 @@
-;;; Query language and document parser cases for win64_search_peg_time_parity_test.aln.
+;;; Query language and document parser cases for win64_parity/win64_peg_query_parity_test.aln.
 
 (import data.yaml :as yaml)
 (import doc.markdown :as md)

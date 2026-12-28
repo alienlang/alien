@@ -123,13 +123,13 @@
       (append (list path) (if (or (lld? path) (lld? (or (sh/realpath path) ""))) (list "-flavor" "link") nil)
               (list "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608"))))
 
-  ;; The Wine server that WINESERVER names or that belongs to a runner, or "".
+  ;; The Wine server that WINESERVER names or that belongs to a runner, else wineserver on PATH or /usr/lib/wine/wineserver, or "".
   (def- wine-server ((runner str)) -> str (!fs-ro !exec)
     (let ((given (sh/getenv-or "WINESERVER" "")))
       (cond ((equal runner "") "")
         ((not (equal given "")) (tool given))
         (t (first-exe (list (cat (sh/dirname runner) "/wineserver") (cat (sh/dirname (or (sh/realpath runner) runner)) "/wineserver")
-                        (which-or-empty "wineserver")))))))
+                        (which-or-empty "wineserver") "/usr/lib/wine/wineserver"))))))
 
   ;; Import libraries for lld: given files, those of a given directory, or those of MinGW.
   (def- find-libs () -> (list str) (!fs-ro !exec)
@@ -342,15 +342,16 @@
         (and (fx>= sec -2) (fx<= sec n) (or (not (fx= sec 0)) (api-name? name))
              (symbols-ok? syms (fx+ i 1) n (or found (and (fx> sec 0) (equal name "main"))))))))
 
-  ;; True for a complete COFF object for AMD64 (machine 0x8664) with code and `main` in it that needs only Windows. The parser
-  ;; accepts an object without symbols, a string table that is not the rest of the file, and relocations outside the file.
+  ;; True for a complete COFF object for AMD64 (machine 0x8664) with code and `main` in it that needs only Windows, with at most
+  ;; 96 sections, the limit of a COFF object file. The parser accepts an object without symbols, a string table that is not the
+  ;; rest of the file, and relocations outside the file.
   (def amd64-coff? ((obj str)) -> bool
     (match (pe/pe-parse-coff-obj obj)
       ((res/Err _) nil)
       ((res/Ok f)
        (let* ((h (pe/pefile-coff f)) (secs (pe/pefile-sections f)) (syms (pe/pecoffheader-symtab-ptr h)) (nsyms (pe/pecoffheader-num-syms h))
               (strs (fx+ syms (fx* nsyms 18))))
-         (and (fx= (pe/pecoffheader-machine h) 34404) (fx> syms 0) (fx<= (fx+ strs 4) (len obj)) (fx= (fx+ strs (rd-u32 obj strs)) (len obj))
+         (and (fx= (pe/pecoffheader-machine h) 34404) (fx<= (len secs) 96) (fx> syms 0) (fx<= (fx+ strs 4) (len obj)) (fx= (fx+ strs (rd-u32 obj strs)) (len obj))
               (symbols-ok? (pe/pefile-coff-syms f) 0 (len secs) nil) (sections-ok? obj secs 0 syms nsyms nil))))))
 
   ;; n rounded up to a multiple of the power of two unit.

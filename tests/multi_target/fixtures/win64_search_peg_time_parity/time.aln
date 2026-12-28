@@ -1,4 +1,4 @@
-;;; Calendar, schedule, identifier and version cases for win64_search_peg_time_parity_test.aln.
+;;; Calendar, schedule, identifier and version cases for platforms/win64_search_time_parity_test.aln.
 
 (import binfmt_wire :as wire)
 (import cron :as cron)
