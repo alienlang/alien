@@ -2,7 +2,7 @@
 ;;; Budgeted search merges next to the 64 MiB limit of the stored segment format: segments that encode must still encode
 ;;; after every merge call. The segments need more memory than the 256 MiB of a wasm32 program, so this is a host script;
 ;;; search_test.aln checks the same prices on small segments, natively and as wasm32. The large term sort is also native-only.
-;;; The overlong-term rewrite that search_test used to run as Group 22 also runs here in its own process.
+;;; The overlong-term rewrite over 66 docs with 1 MiB front-coded terms also runs here in its own process.
 
 (import result :as res)
 (import macros :as m)
@@ -240,7 +240,7 @@
          (smg/search-merge-done-p m 65) (eq (smg/search-merge-budgeted m 65) m))))
 
 ;; Compact and plain segments with long front-coded terms can be rewritten after the overlong term dies.
-;; This is search_test Group 22, moved here so search_test runs with Wasm32 headroom.
+;; Moved to this host script so search_test keeps Wasm32 linear-memory headroom.
 (def- dead-overlong-ok-p () -> bool
   (let* ((sd (search-def)) (base (mk-repeat-a 1048490 (strbuf-new 1048490)))
          (longer (mk-repeat-a 1048577 (strbuf-new 1048577))))

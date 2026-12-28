@@ -325,13 +325,40 @@
   (def- mask-cont! ((n i64) (sb !strbuf)) -> !strbuf
     (if (fx<= n 0) sb (mask-cont! (fx- n 1) (strbuf-push-byte! sb 128))))
 
-  ;; True iff the walk counts terms up to 1 MiB and refuses a live overlong term on either side, even with a dead copy opposite.
+  ;; Delete the 1 MiB + 1 byte term from a 2-doc compact and plain segment, and pair dead overlong segments on either side.
+  (def- dead-overlong-drop-p ((sd sr/SearchDef) (overlong str) (dead sr/SearchSeg) (other sr/SearchSeg)) -> bool
+    (with-arena
+      (h/with-ok ((c-idx (sr/search-bulk-load sd (list (h/fixture-row 1 overlong nil 1) (h/fixture-row 2 "aa b" nil 1))))
+                  (c-only (sr/search-bulk-load sd (list (h/fixture-row 1 overlong nil 1)))))
+        (let* ((p-del-idx (sr/search-delete (sr/search-merge-all c-idx) 1))
+               (c-del-idx (sr/search-delete c-idx 1))
+               (c-dead-pair (car (sr/search-index-segs c-del-idx)))
+               (p-dead-pair (car (sr/search-index-segs p-del-idx)))
+               (c-dead (car (sr/search-index-segs (sr/search-delete c-only 1))))
+               (want (c/payload-bytes (sr/search-merge-all c-del-idx))))
+          (and (not (null (sr/searchseg-compact c-dead-pair))) (null (sr/searchseg-compact p-dead-pair))
+               (not (null (sr/searchseg-compact c-dead))) (fx> want 0)
+               (fx= want (c/payload-bytes (sr/search-merge-all p-del-idx)))
+               (h/all-cases-p (list (make-MergeCase c-dead-pair nil) (make-MergeCase p-dead-pair nil)
+                                    (make-MergeCase c-dead other) (make-MergeCase other c-dead)
+                                    (make-MergeCase dead other) (make-MergeCase other dead))
+                              (lambda ((entry MergeCase)) -> bool
+                                (let ((a (MergeCase-first entry)) (b (MergeCase-second entry)))
+                                  (and (fx= (sme/search-merged-bytes sd a b 67108772) want)
+                                       (fx= (sme/search-merged-bytes sd a b want) want)
+                                       (fx= (sme/search-merged-bytes sd a b (fx- want 1)) want)
+                                       (fx= (sme/search-merged-bytes sd a b 40) 41))))))))))
+
+  ;; True iff the walk counts terms up to 1 MiB, drops a dead overlong term in compact and plain segments, and refuses a
+  ;; live overlong term on either side, even with a dead copy opposite.
   (def- long-term-ok-p ((sd sr/SearchDef) (e sr/SearchIndex)) -> bool
     (let* ((max-term (car (sr/search-index-segs (flush-docs-2 e (h/repeat-a 1048576)))))
-           (idx (flush-docs-2 e (h/repeat-a 1048577))) (longer (car (sr/search-index-segs idx)))
+           (overlong (h/repeat-a 1048577))
+           (idx (flush-docs-2 e overlong)) (longer (car (sr/search-index-segs idx)))
            (dead (car (sr/search-index-segs (sr/search-delete idx 1))))
            (other (car (sr/search-index-segs (flush-rows e (list (h/fixture-row 2 "aa b" nil 1)))))))
       (and (measured-ok-p sd max-term nil)
+           (dead-overlong-drop-p sd overlong dead other)
            (h/all-cases-p (list (make-MergeCase longer nil) (make-MergeCase other longer) (make-MergeCase longer other)
                                 (make-MergeCase dead longer) (make-MergeCase longer dead))
                           (lambda ((entry MergeCase)) -> bool
