@@ -1,0 +1,510 @@
+;;; lib/binary_mods/wasm_code.aln -- Editable form of validated Wasm function bodies, with the analyses rewriters need
+;;;
+;;; Used by `wasm_diet`. A body becomes one packed i64 word per instruction, so passes can index, compare and move
+;;; instructions; `code-encode` writes it back. `code-decode` returns nil for any body it does not fully understand,
+;;; and the caller must then keep the original bytes. Input must already be validated (`wasm-compile`): the decoder
+;;; checks what it reads, but relies on the validator for types and stack heights.
+
+(module wasm_code
+  (export Sigs make-sigs sigs-np sigs-nr sigs-ft
+          Fun make-fun fun-np fun-nres fun-types fun-w fun-tabs fun-with-w fun-with-tabs fun-with-types
+          w-op w-a w-b mk-w
+          op-local? op-open? op-term? op-flags arity code-decode code-encode
+          Cfg cfg-mate cfg-els cfg-tgt cfg-uses cfg-ttabs make-cfg-of nth-or
+          live-words live-rows live? pure-span? pinned-locals
+          Flow flow-prod flow-start flow-sval flow-vals make-flow-of uleb-str)
+  (import wasm_bin)
+  (import wasm_comp)
+
+  ;; Parameter and result counts of every type, and the type index of every function (imports first).
+  (struct Sigs (np i64-vec) (nr i64-vec) (ft i64-vec))
+
+  ;; One function: parameter and result counts, the type byte of every local (parameters first), instruction words
+  ;; (the closing end included), and the label lists of its br_table instructions (default last).
+  (struct Fun (np i64) (nres i64) (types i64-vec) (w i64-vec) (tabs (vec (list i64))))
+
+  ;; An instruction word: opcode in bits 0..7, first immediate in 8..39, second in 40..51. The immediates are: a local,
+  ;; global, function, type or label index; a memory offset and alignment; for a constant the source offset and byte
+  ;; count of its first equal occurrence, so equal constants have equal words; for br_table an index into tabs; for a
+  ;; block its type plus 64 (64 is s33 0x40 = -64, so an empty type is 0); for a 0xfc prefix the sub-opcode.
+  (def mk-w ((op i64) (a i64) (b i64)) -> i64 (fxor op (fxor (fxshl a 8) (fxshl b 40))))
+  ;; Opcode of a word.
+  (def w-op ((w i64)) -> i64 (fxand w 255))
+  ;; First immediate of a word.
+  (def w-a ((w i64)) -> i64 (fxand (fxshr w 8) 4294967295))
+  ;; Second immediate of a word.
+  (def w-b ((w i64)) -> i64 (fxshr w 40))
+
+  ;; local.get, local.set, local.tee.
+  (def op-local? ((op i64)) -> bool (and (fx>= op 32) (fx<= op 34)))
+  ;; block, loop, if.
+  (def op-open? ((op i64)) -> bool (and (fx>= op 2) (fx<= op 4)))
+  ;; Instructions that never continue with the next one: unreachable, br, br_table, return.
+  (def op-term? ((op i64)) -> bool (or (fx= op 0) (fx= op 12) (fx= op 14) (fx= op 15)))
+
+  ;; Effects of a non-control instruction as flags: 1 reads memory, 2 writes memory or calls out, 4 may trap, 8 reads a
+  ;; global, 16 writes a global (nothing may move across that one: it is the stack pointer in linked modules).
+  (def op-flags ((w i64)) -> i64
+    (let ((op (w-op w)))
+      (cond
+        ((fx= op 35) 8)
+        ((fx= op 36) 31)
+        ((or (fx= op 16) (fx= op 17)) 7)
+        ((and (fx>= op 40) (fx<= op 53)) 5)
+        ((and (fx>= op 54) (fx<= op 62)) 6)
+        ((fx= op 63) 1)
+        ((fx= op 64) 3)
+        ((fx= op 252) (if (fx< (w-a w) 8) 0 7))
+        ((or (and (fx>= op 109) (fx<= op 112)) (and (fx>= op 127) (fx<= op 130))
+             (and (fx>= op 168) (fx<= op 171)) (and (fx>= op 174) (fx<= op 177))) 4)
+        (t 0))))
+
+  ;; Operands popped and results pushed by any instruction except control flow (block, loop, if, else, end, branches).
+  (def arity ((sg Sigs) (w i64)) -> (values i64 i64)
+    (let ((op (w-op w)))
+      (cond
+        ((fx= op 16) (let ((ty (i64-vec-ref (sigs-ft sg) (w-a w)))) (values (i64-vec-ref (sigs-np sg) ty) (i64-vec-ref (sigs-nr sg) ty))))
+        ((fx= op 17) (values (fx+ 1 (i64-vec-ref (sigs-np sg) (w-a w))) (i64-vec-ref (sigs-nr sg) (w-a w))))
+        ((fx= op 1) (values 0 0))
+        ((or (fx= op 26) (fx= op 33) (fx= op 36)) (values 1 0))
+        ((fx= op 27) (values 3 1))
+        ((or (fx= op 32) (fx= op 35) (fx= op 63) (and (fx>= op 65) (fx<= op 68))) (values 0 1))
+        ((or (fx= op 34) (fx= op 64) (and (fx>= op 40) (fx<= op 53))) (values 1 1))
+        ((and (fx>= op 54) (fx<= op 62)) (values 2 0))
+        ((fx= op 252) (if (fx< (w-a w) 8) (values 1 1) (values 3 0)))
+        (t (bind ((_a i64) (b i64) (_r i64)) (numsig op) (values (if (fx= b 0) 1 2) 1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Decoding and encoding
+  ;; ---------------------------------------------------------------------------
+
+  ;; Most locals and instructions of a body that is worth analysing (analyses keep a row of locals per instruction).
+  (def- max-locals () -> i64 2000)
+  (def- max-cells () -> i64 4000000)
+  ;; Deepest nesting: rewriters recurse over the block structure.
+  (def- max-depth () -> i64 400)
+
+  ;; Adds the declared locals to the reversed type list; -1 for a bad or oversized declaration.
+  (def- rd-locals ((s str) (p i64) (end i64) (k i64) (n i64) (acc (list i64))) -> (values (list i64) i64)
+    (if (fx= k 0)
+      (values acc p)
+      (bind ((c i64) (q i64)) (rd-u32 s p end)
+        (if (or (fx< q 0) (fx> (fx+ n c) (max-locals)))
+          (values acc -1)
+          (bind ((ty i64) (q2 i64)) (rd-valtype s q end)
+            (if (fx< q2 0) (values acc -1) (rd-locals s q2 end (fx- k 1) (fx+ n c) (repeat-type c ty acc))))))))
+
+  ;; Prepends c copies of ty.
+  (def- repeat-type ((c i64) (ty i64) (acc (list i64))) -> (list i64)
+    (if (fx= c 0) acc (repeat-type (fx- c 1) ty (cons ty acc))))
+
+  ;; Reads n label indexes, reversed.
+  (def- rd-labels ((s str) (p i64) (end i64) (n i64) (acc (list i64))) -> (values (list i64) i64)
+    (if (fx= n 0)
+      (values (reverse acc) p)
+      (bind ((d i64) (q i64)) (rd-u32 s p end)
+        (if (fx< q 0) (values nil -1) (rd-labels s q end (fx- n 1) (cons d acc))))))
+
+  ;; End of the constant immediate at p, or -1.
+  (def- const-end ((s str) (op i64) (p i64) (end i64)) -> i64
+    (case op
+      (65 (bind ((_v i64) (q i64)) (rd-s32 s p end) q))
+      (66 (bind ((_l i64) (_h i64) (q i64)) (rd-s64 s p end) q))
+      (67 (if (fx<= (fx+ p 4) end) (fx+ p 4) -1))
+      (else (if (fx<= (fx+ p 8) end) (fx+ p 8) -1))))
+
+  ;; One u32 immediate below 2^32 as the word of op; -1 as the next offset on failure.
+  (def- rd-1 ((s str) (op i64) (p i64) (end i64)) -> (values i64 i64)
+    (bind ((a i64) (q i64)) (rd-u32 s p end) (values (mk-w op a 0) q)))
+
+  ;; Word and next offset of an instruction with plain immediates; the offset is -1 for anything unknown.
+  (def- rd-plain ((s str) (op i64) (p i64) (end i64)) -> (values i64 i64)
+    (cond
+      ((or (fx= op 0) (fx= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 26) (fx= op 27) (and (fx>= op 69) (fx<= op 196)))
+       (values op p))
+      ((op-open? op)
+       (bind ((bt i64) (q i64)) (rd-s33 s p end)
+         (if (or (fx< q 0) (fx< bt -64) (fx> bt 1000000)) (values 0 -1) (values (mk-w op (fx+ bt 64) 0) q))))
+      ((or (fx= op 12) (fx= op 13) (fx= op 16) (and (fx>= op 32) (fx<= op 36))) (rd-1 s op p end))
+      ;; A table or memory other than 0 and a memory index in the alignment flags are left alone.
+      ((or (fx= op 63) (fx= op 64)) (if (and (fx< p end) (fx= (byte s p) 0)) (values op (fx+ p 1)) (values 0 -1)))
+      ((fx= op 17)
+       (bind ((w i64) (q i64)) (rd-1 s op p end)
+         (if (and (fx>= q 0) (fx< q end) (fx= (byte s q) 0)) (values w (fx+ q 1)) (values 0 -1))))
+      ((and (fx>= op 40) (fx<= op 62))
+       (bind ((al i64) (q i64)) (rd-u32 s p end)
+         (if (or (fx< q 0) (fx> al 3))
+           (values 0 -1)
+           (bind ((off i64) (q2 i64)) (rd-u32 s q end) (values (mk-w op off al) q2)))))
+      ((fx= op 252)
+       (bind ((so i64) (q i64)) (rd-u32 s p end)
+         (cond
+           ((fx< q 0) (values 0 -1))
+           ((fx< so 8) (values (mk-w op so 0) q))
+           ((and (fx= so 10) (fx<= (fx+ q 2) end) (fx= (byte s q) 0) (fx= (byte s (fx+ q 1)) 0)) (values (mk-w op so 0) (fx+ q 2)))
+           ((and (fx= so 11) (fx< q end) (fx= (byte s q) 0)) (values (mk-w op so 0) (fx+ q 1)))
+           (t (values 0 -1)))))
+      (t (values 0 -1))))
+
+  ;; Decodes instructions until the end that closes the body, which must be its last byte. consts maps the bytes of each
+  ;; constant instruction to its first word. Returns nil as soon as something is unknown.
+  (def- rd-code ((s str) (p i64) (end i64) (depth i64) (consts (map str i64)) (nt i64) (tabs (list (list i64))) (acc (list i64)))
+      -> (? (pair (list i64) (list (list i64))))
+    (if (fx>= p end)
+      nil
+      (let ((op (byte s p)))
+        (cond
+          ((and (fx>= op 65) (fx<= op 68))
+           (let ((q (const-end s op (fx+ p 1) end)))
+             (if (fx< q 0)
+               nil
+               (let* ((key (sub s p q))
+                      (w (get-or consts key (mk-w op (fx+ p 1) (fx- (fx- q p) 1)))))
+                 (rd-code s q end depth (if (has consts key) consts (put consts key w)) nt tabs (cons w acc))))))
+          ((fx= op 14)
+           (bind ((n i64) (q i64)) (rd-u32 s (fx+ p 1) end)
+             (if (or (fx< q 0) (fx> n (fx- end q)))
+               nil
+               (bind ((ls (list i64)) (q2 i64)) (rd-labels s q end (fx+ n 1) nil)
+                 (if (fx< q2 0) nil (rd-code s q2 end depth consts (fx+ nt 1) (cons ls tabs) (cons (mk-w 14 nt 0) acc)))))))
+          (t
+           (bind ((w i64) (q i64)) (rd-plain s op (fx+ p 1) end)
+             (cond
+               ((fx< q 0) nil)
+               ((and (fx= op 11) (fx= depth 0)) (if (fx= q end) (cons (reverse (cons w acc)) (reverse tabs)) nil))
+               ((op-open? op) (if (fx>= depth (max-depth)) nil (rd-code s q end (fx+ depth 1) consts nt tabs (cons w acc))))
+               (t (rd-code s q end (if (fx= op 11) (fx- depth 1) depth) consts nt tabs (cons w acc))))))))))
+
+  ;; Decodes the body s[p, end) of a function with the given parameter types and result count, or returns nil when it
+  ;; holds an instruction, a type or a size this module does not handle.
+  (def code-decode ((s str) (p i64) (end i64) (params (list i64)) (nres i64)) -> (? Fun)
+    (bind ((g i64) (q i64)) (rd-u32 s p end)
+      (if (fx< q 0)
+        nil
+        (bind ((tys (list i64)) (q2 i64)) (rd-locals s q end g (len params) (reverse params))
+          (if (fx< q2 0)
+            nil
+            (let ((r (rd-code s q2 end 0 (map) 0 nil nil)))
+              (if (null r)
+                nil
+                (let ((w (i64-vec-from-list (car r))) (types (i64-vec-from-list (reverse tys))))
+                  (if (fx> (fx* (fx+ (len w) 1) (fx+ (len types) 1)) (max-cells))
+                    nil
+                    (make-fun (len params) nres types w (apply vec (cdr r))))))))))))
+
+  ;; Appends v as an unsigned LEB128.
+  (def- uleb! ((sb !strbuf) (v i64)) -> !strbuf
+    (if (fx< v 128) (strbuf-push-byte! sb v) (uleb! (strbuf-push-byte! sb (fxor 128 (fxand v 127))) (fxshr v 7))))
+  ;; Unsigned LEB128 of v.
+  (def uleb-str ((v i64)) -> str (strbuf-to-str (uleb! (strbuf-new 8) v)))
+  ;; Appends the labels of a br_table.
+  (def- labels! ((sb !strbuf) (ls (list i64))) -> !strbuf
+    (if (null ls) sb (labels! (uleb! sb (car ls)) (cdr ls))))
+  ;; Appends a block type. One-byte forms are the void and value types; the others are s33 type indexes.
+  (def- blocktype! ((sb !strbuf) (a i64)) -> !strbuf
+    (if (fx< a 64)
+      (strbuf-push-byte! sb (fx+ a 64))
+      (type-index! sb (fx- a 64))))
+  ;; Appends a nonnegative signed LEB128.
+  (def- type-index! ((sb !strbuf) (v i64)) -> !strbuf
+    (if (fx< v 64) (strbuf-push-byte! sb v) (type-index! (strbuf-push-byte! sb (fxor 128 (fxand v 127))) (fxshr v 7))))
+
+  ;; Appends one instruction.
+  (def- put-ins! ((sb !strbuf) (s str) (tabs (vec (list i64))) (w i64)) -> !strbuf
+    (let ((op (w-op w)) (a (w-a w)) ((sb1 !strbuf) (strbuf-push-byte! sb (w-op w))))
+      (cond
+        ((op-open? op) (blocktype! sb1 a))
+        ((or (fx= op 12) (fx= op 13) (fx= op 16) (and (fx>= op 32) (fx<= op 36))) (uleb! sb1 a))
+        ((fx= op 14) (let ((ls (vec-ref tabs a))) (labels! (uleb! sb1 (fx- (len ls) 1)) ls)))
+        ((fx= op 17) (strbuf-push-byte! (uleb! sb1 a) 0))
+        ((and (fx>= op 40) (fx<= op 62)) (uleb! (uleb! sb1 (w-b w)) a))
+        ((or (fx= op 63) (fx= op 64)) (strbuf-push-byte! sb1 0))
+        ((and (fx>= op 65) (fx<= op 68)) (strbuf-push-str! sb1 (sub s a (fx+ a (w-b w)))))
+        ((fx= op 252) (let (((sb2 !strbuf) (uleb! sb1 a))) (cond ((fx= a 10) (strbuf-push-byte! (strbuf-push-byte! sb2 0) 0)) ((fx= a 11) (strbuf-push-byte! sb2 0)) (t sb2))))
+        (t sb1))))
+
+  ;; Appends instructions k..n-1.
+  (def- put-all! ((sb !strbuf) (s str) (f Fun) (k i64) (n i64)) -> !strbuf
+    (if (fx>= k n) sb (put-all! (put-ins! sb s (fun-tabs f) (i64-vec-ref (fun-w f) k)) s f (fx+ k 1) n)))
+
+  ;; Length of the run of equal types from i.
+  (def- run-end ((ty &i64-vec) (i i64) (n i64) (v i64)) -> i64
+    (if (and (fx< i n) (fx= (i64-vec-ref ty i) v)) (run-end ty (fx+ i 1) n v) i))
+  ;; Number of runs of declared locals.
+  (def- count-runs ((ty &i64-vec) (i i64) (n i64) (c i64)) -> i64
+    (if (fx>= i n) c (count-runs ty (run-end ty i n (i64-vec-ref ty i)) n (fx+ c 1))))
+  ;; Appends the declarations of locals i..n-1.
+  (def- put-runs! ((sb !strbuf) (ty &i64-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((v (i64-vec-ref ty i)) (e (run-end ty i n v)))
+        (put-runs! (strbuf-push-byte! (uleb! sb (fx- e i)) v) ty e n))))
+
+  ;; Body bytes (without the size prefix). s is the module that constants point into.
+  (def code-encode ((s str) (f Fun)) -> str
+    (let* ((ty (fun-types f)) (n (len ty)) (np (fun-np f)))
+      (strbuf-to-str (put-all! (put-runs! (uleb! (strbuf-new 512) (count-runs ty np n 0)) ty np n) s f 0 (len (fun-w f))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Structure
+  ;; ---------------------------------------------------------------------------
+
+  ;; Structure of a body. mate: the end of a block, loop, if or else, and the start of an end (-1 for the last). els: the
+  ;; else of an if, or -1. tgt: the start of the block that a br or br_if leaves or repeats (-1: the function).
+  ;; uses: branches to the label of a block start. ttabs: like tgt, for every label of every br_table.
+  (struct Cfg (mate i64-vec) (els i64-vec) (tgt i64-vec) (uses i64-vec) (ttabs (vec (list i64))))
+
+  ;; Element d of xs, or alt past its end.
+  (def nth-or ((xs (list i64)) (d i64) (alt i64)) -> i64
+    (cond ((null xs) alt) ((fx= d 0) (car xs)) (t (nth-or (cdr xs) (fx- d 1) alt))))
+
+  ;; Block starts named by label depths ls.
+  (def- label-starts ((ls (list i64)) (open (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ls) (reverse acc) (label-starts (cdr ls) open (cons (nth-or open (car ls) -1) acc))))
+  ;; Counts one use of every listed block start.
+  (def- add-uses ((ls (list i64)) (uses !i64-vec)) -> !i64-vec
+    (cond ((null ls) uses)
+          ((fx< (car ls) 0) (add-uses (cdr ls) uses))
+          (t (add-uses (cdr ls) (i64-vec-set uses (car ls) (fx+ 1 (i64-vec-ref uses (car ls))))))))
+
+  (def- cfg-loop ((w i64-vec) (tabs (vec (list i64))) (k i64) (n i64) (open (list i64)) (mate !i64-vec) (els !i64-vec) (tgt !i64-vec)
+                  (uses !i64-vec) (tt (list (list i64)))) -> Cfg
+    (if (fx>= k n)
+      (make-cfg mate els tgt uses (apply vec (reverse tt)))
+      (let* ((x (i64-vec-ref w k)) (op (w-op x)))
+        (cond
+          ((op-open? op) (cfg-loop w tabs (fx+ k 1) n (cons k open) mate els tgt uses tt))
+          ((fx= op 5) (cfg-loop w tabs (fx+ k 1) n open mate (i64-vec-set els (car open) k) tgt uses tt))
+          ((and (fx= op 11) (null open)) (cfg-loop w tabs (fx+ k 1) n nil (i64-vec-set mate k -1) els tgt uses tt))
+          ((fx= op 11)
+           (let* ((b (car open)) (e (i64-vec-ref els b)) ((m1 !i64-vec) (i64-vec-set (i64-vec-set mate k b) b k)))
+             (cfg-loop w tabs (fx+ k 1) n (cdr open) (if (fx< e 0) m1 (i64-vec-set m1 e k)) els tgt uses tt)))
+          ((or (fx= op 12) (fx= op 13))
+           (let ((b (nth-or open (w-a x) -1)))
+             (cfg-loop w tabs (fx+ k 1) n open mate els (i64-vec-set tgt k b) (add-uses (list b) uses) tt)))
+          ((fx= op 14)
+           (let ((bs (label-starts (vec-ref tabs (w-a x)) open nil)))
+             (cfg-loop w tabs (fx+ k 1) n open mate els tgt (add-uses bs uses) (cons bs tt))))
+          (t (cfg-loop w tabs (fx+ k 1) n open mate els tgt uses tt))))))
+
+  ;; Structure of f. br_table instructions must appear in the order of tabs, as code-decode and the rewriters leave them.
+  (def make-cfg-of ((f Fun)) -> Cfg
+    (let ((n (len (fun-w f))))
+      (cfg-loop (fun-w f) (fun-tabs f) 0 n nil (i64-vec-make n -1) (i64-vec-make n -1) (i64-vec-make n -1) (i64-vec-make n 0) nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Liveness of locals
+  ;; ---------------------------------------------------------------------------
+
+  ;; Words per bit row for the locals of f (60 bits each).
+  (def live-words ((f Fun)) -> i64 (fx+ 1 (/ (len (fun-types f)) 60)))
+  ;; True when local x is in row r of the bit matrix.
+  (def live? ((m &i64-vec) (nw i64) (r i64) (x i64)) -> bool
+    (not (fx= 0 (fxand (fxshr (i64-vec-ref m (fx+ (fx* r nw) (/ x 60))) (mod x 60)) 1))))
+  ;; Row d := row a.
+  (def- row-copy ((m !i64-vec) (nw i64) (d i64) (a i64) (i i64)) -> !i64-vec
+    (if (fx>= i nw) m (row-copy (i64-vec-set m (fx+ (fx* d nw) i) (i64-vec-ref m (fx+ (fx* a nw) i))) nw d a (fx+ i 1))))
+  ;; Row d := row d or row a.
+  (def- row-or ((m !i64-vec) (nw i64) (d i64) (a i64) (i i64)) -> !i64-vec
+    (if (fx>= i nw) m
+      (let ((j (fx+ (fx* d nw) i))) (row-or (i64-vec-set m j (fxor (i64-vec-ref m j) (i64-vec-ref m (fx+ (fx* a nw) i)))) nw d a (fx+ i 1)))))
+  ;; Row d := empty.
+  (def- row-zero ((m !i64-vec) (nw i64) (d i64) (i i64)) -> !i64-vec
+    (if (fx>= i nw) m (row-zero (i64-vec-set m (fx+ (fx* d nw) i) 0) nw d (fx+ i 1))))
+  ;; Row d with every listed row added.
+  (def- rows-or ((m !i64-vec) (nw i64) (d i64) (rs (list i64)) (w i64-vec) (cfg Cfg)) -> !i64-vec
+    (if (null rs) m (rows-or (row-or m nw d (label-row w cfg (car rs)) 0) nw d (cdr rs) w cfg)))
+
+  ;; Row that is live when control reaches the label of block start b: a loop repeats its body, a block ends.
+  (def- label-row ((w i64-vec) (cfg Cfg) (b i64)) -> i64
+    (cond ((fx< b 0) (len w))
+          ((fx= (w-op (i64-vec-ref w b)) 3) (fx+ b 1))
+          (t (i64-vec-ref (cfg-mate cfg) b))))
+
+  ;; Instructions i..e-1 only compute a value: no effect, no trap, no store to a local and no control flow.
+  (def pure-span? ((w i64-vec) (i i64) (e i64)) -> bool
+    (if (fx>= i e) t
+      (let* ((x (i64-vec-ref w i)) (op (w-op x)))
+        (if (and (fx= (op-flags x) 0) (not (fx= op 33)) (not (fx= op 34)) (or (fx= op 1) (fx> op 17)))
+          (pure-span? w (fx+ i 1) e)
+          nil))))
+  ;; Rows k..i := row k + 1.
+  (def- rows-fill ((m !i64-vec) (nw i64) (k i64) (i i64)) -> !i64-vec
+    (if (fx< k i) m (rows-fill (row-copy m nw k (fx+ k 1) 0) nw (fx- k 1) i)))
+
+  ;; One backward pass over instructions k..0; row k is what is live before instruction k. skip k is where the operand of
+  ;; a local.set starts if that operand is a pure-span, else -1 (skip may be empty): what a dead store reads is not live.
+  (def- live-pass ((w i64-vec) (cfg Cfg) (skip i64-vec) (nw i64) (k i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< k 0)
+      m
+      (let* ((x (i64-vec-ref w k)) (op (w-op x)) (a (w-a x))
+             (s (if (and (fx= op 33) (fx> (len skip) 0) (not (live? m nw (fx+ k 1) a))) (i64-vec-ref skip k) -1)))
+        (live-pass w cfg skip nw (fx- (if (fx>= s 0) s k) 1)
+          (cond
+            ((fx>= s 0) (rows-fill m nw k s))
+            ((fx= op 32)
+             (let* (((m1 !i64-vec) (row-copy m nw k (fx+ k 1) 0)) (j (fx+ (fx* k nw) (/ a 60))))
+               (i64-vec-set m1 j (fxor (i64-vec-ref m1 j) (fxshl 1 (mod a 60))))))
+            ((or (fx= op 33) (fx= op 34))
+             (let* (((m1 !i64-vec) (row-copy m nw k (fx+ k 1) 0)) (j (fx+ (fx* k nw) (/ a 60))) (bit (fxshl 1 (mod a 60))))
+               (i64-vec-set m1 j (fx- (i64-vec-ref m1 j) (fxand (i64-vec-ref m1 j) bit)))))
+            ((fx= op 5) (row-copy m nw k (i64-vec-ref (cfg-mate cfg) k) 0))
+            ((fx= op 4)
+             (let ((e (i64-vec-ref (cfg-els cfg) k)))
+               (row-or (row-copy m nw k (fx+ k 1) 0) nw k (if (fx< e 0) (i64-vec-ref (cfg-mate cfg) k) (fx+ e 1)) 0)))
+            ((fx= op 12) (row-copy m nw k (label-row w cfg (i64-vec-ref (cfg-tgt cfg) k)) 0))
+            ((fx= op 13) (row-or (row-copy m nw k (fx+ k 1) 0) nw k (label-row w cfg (i64-vec-ref (cfg-tgt cfg) k)) 0))
+            ((fx= op 14) (rows-or (row-zero m nw k 0) nw k (vec-ref (cfg-ttabs cfg) a) w cfg))
+            ((or (fx= op 0) (fx= op 15)) (row-zero m nw k 0))
+            (t (row-copy m nw k (fx+ k 1) 0)))))))
+
+  ;; True when some loop is repeated, so that one backward pass is not enough.
+  (def- has-loop ((w i64-vec) (k i64)) -> bool
+    (cond ((fx>= k (len w)) nil) ((fx= (w-op (i64-vec-ref w k)) 3) t) (t (has-loop w (fx+ k 1)))))
+  ;; Copy of v.
+  (def- clone ((v &i64-vec) (out !i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i (len v)) out (clone v (i64-vec-set out i (i64-vec-ref v i)) (fx+ i 1))))
+  (def- same-from ((a &i64-vec) (b &i64-vec) (i i64)) -> bool
+    (cond ((fx>= i (len a)) t) ((fx= (i64-vec-ref a i) (i64-vec-ref b i)) (same-from a b (fx+ i 1))) (t nil)))
+  ;; Repeats the backward pass until the rows of loop bodies stop growing.
+  (def- live-fix ((w i64-vec) (cfg Cfg) (skip i64-vec) (nw i64) (m !i64-vec)) -> i64-vec
+    (let* (((old !i64-vec) (clone m (i64-vec-make (len m) 0) 0)) ((m1 !i64-vec) (live-pass w cfg skip nw (fx- (len w) 1) m)))
+      (if (same-from old m1 0) m1 (live-fix w cfg skip nw m1))))
+
+  ;; Bit matrix with one row per instruction (live before it) and an empty last row. After instruction k, row k + 1 is live.
+  ;; skip: see live-pass; pass an empty vector for plain liveness.
+  (def live-rows ((f Fun) (cfg Cfg) (skip i64-vec)) -> i64-vec
+    (let* ((w (fun-w f)) (nw (live-words f)) ((m !i64-vec) (live-pass w cfg skip nw (fx- (len w) 1) (i64-vec-make (fx* nw (fx+ 1 (len w))) 0))))
+      (if (has-loop w 0) (live-fix w cfg skip nw m) m)))
+
+  ;; Marks locals that receive a value computed from a global within three instructions of reading it. In linked modules
+  ;; these hold the stack pointer. They keep their own slot, so that frame setup and restore stay recognizable.
+  (def pinned-locals ((f Fun)) -> i64-vec (pin-loop (fun-w f) 0 (i64-vec-make (fx+ 1 (len (fun-types f))) 0)))
+  (def- pin-loop ((w i64-vec) (k i64) (out !i64-vec)) -> i64-vec
+    (cond ((fx>= k (len w)) out)
+          ((fx= (w-op (i64-vec-ref w k)) 35) (pin-loop w (fx+ k 1) (pin-next w (fx+ k 1) (fx+ k 4) out)))
+          (t (pin-loop w (fx+ k 1) out))))
+  (def- pin-next ((w i64-vec) (k i64) (e i64) (out !i64-vec)) -> !i64-vec
+    (if (or (fx>= k e) (fx>= k (len w)))
+      out
+      (let ((x (i64-vec-ref w k)))
+        (pin-next w (fx+ k 1) e (if (or (fx= (w-op x) 33) (fx= (w-op x) 34)) (i64-vec-set out (w-a x) 1) out)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Operand producers and local values
+  ;; ---------------------------------------------------------------------------
+
+  ;; Data flow of a body. prod: the instruction that produced the top operand of instruction k (-1 unknown). start: the
+  ;; first instruction of the contiguous expression that computes all operands of k (and k itself), or -1. sval: a number
+  ;; for the value local.set or local.tee k stores. vals: a row of value numbers per instruction, one per local, before
+  ;; it runs. Two equal numbers in one row, or a number in sval k and row k, mean equal values on every execution.
+  (struct Flow (prod i64-vec) (start i64-vec) (sval i64-vec) (vals i64-vec))
+
+  ;; Operand: producing instruction, start of its expression, value number (-1 for a value of its own).
+  (struct Ent (p i64) (s i64) (v i64))
+  ;; Open block: start instruction, start of its whole expression, and the operands below it.
+  (struct Fr (b i64) (s i64) (st (list Ent)))
+
+  ;; Top n operands dropped.
+  (def- drop-ents ((st (list Ent)) (n i64)) -> (list Ent) (if (or (fx= n 0) (null st)) st (drop-ents (cdr st) (fx- n 1))))
+  ;; Start of the contiguous expression formed by the top n operands, the last of which must end at pos; else -1.
+  (def- span-of ((st (list Ent)) (n i64) (pos i64)) -> i64
+    (cond ((fx= n 0) (fx+ pos 1))
+          ((null st) -1)
+          ((or (fx< (ent-s (car st)) 0) (not (fx= (ent-p (car st)) pos))) -1)
+          (t (span-of (cdr st) (fx- n 1) (fx- (ent-s (car st)) 1)))))
+  ;; Pushes n operands of unknown origin.
+  (def- push-unknown ((n i64) (st (list Ent))) -> (list Ent)
+    (if (fx= n 0) st (push-unknown (fx- n 1) (cons (make-ent -1 -1 -1) st))))
+
+  ;; Value number that nothing else has: one per instruction k and slot x (x = nl for a result).
+  (def- fresh ((nl i64) (k i64) (x i64)) -> i64 (fx+ (fx* (fx+ k 1) (fx+ nl 2)) x))
+
+  ;; Copies the value row of instruction a to row d.
+  (def- vrow ((m !i64-vec) (nl i64) (d i64) (a i64) (i i64)) -> !i64-vec
+    (if (fx>= i nl) m (vrow (i64-vec-set m (fx+ (fx* d nl) i) (i64-vec-ref m (fx+ (fx* a nl) i))) nl d a (fx+ i 1))))
+  ;; Gives every local assigned in instructions i..e a new number in row k + 1.
+  (def- forget ((w i64-vec) (m !i64-vec) (nl i64) (k i64) (i i64) (e i64)) -> !i64-vec
+    (if (fx> i e)
+      m
+      (let* ((x (i64-vec-ref w i)) (op (w-op x)))
+        (forget w (if (or (fx= op 33) (fx= op 34)) (i64-vec-set m (fx+ (fx* (fx+ k 1) nl) (w-a x)) (fresh nl k (w-a x))) m)
+                nl k (fx+ i 1) e))))
+  ;; Row 0: parameters have their own numbers, other locals hold the zero of their type.
+  (def- vrow-entry ((f Fun) (m !i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i (len (fun-types f))) m
+      (vrow-entry f (i64-vec-set m i (if (fx< i (fun-np f)) i (fx- 0 (i64-vec-ref (fun-types f) i)))) (fx+ i 1))))
+
+  ;; Number of parameters and results of a block type.
+  (def- bt-arity ((sg Sigs) (a i64)) -> (values i64 i64)
+    (cond ((fx= a 0) (values 0 0)) ((fx< a 64) (values 0 1))
+          (t (values (i64-vec-ref (sigs-np sg) (fx- a 64)) (i64-vec-ref (sigs-nr sg) (fx- a 64))))))
+
+  ;; Values that a branch to the label of block start b carries (-1: the function).
+  (def- label-arity ((sg Sigs) (f Fun) (b i64)) -> i64
+    (if (fx< b 0) (fun-nres f)
+      (let ((x (i64-vec-ref (fun-w f) b)))
+        (bind ((np i64) (nr i64)) (bt-arity sg (w-a x)) (if (fx= (w-op x) 3) np nr)))))
+  ;; The top n operands with their values but without producers: a br_if that carries them needs them too.
+  (def- pin-ents ((st (list Ent)) (n i64)) -> (list Ent)
+    (if (or (fx= n 0) (null st)) st (cons (make-ent -1 -1 (ent-v (car st))) (pin-ents (cdr st) (fx- n 1)))))
+
+  ;; Forward walk that fills every table of Flow. Joins forget what the construct assigned.
+  (def- flow-loop ((sg Sigs) (f Fun) (cfg Cfg) (nl i64) (k i64) (st (list Ent)) (frs (list Fr))
+                   (prod !i64-vec) (start !i64-vec) (sval !i64-vec) (m !i64-vec)) -> Flow
+    (let ((w (fun-w f)))
+      (if (fx>= k (len w))
+        (make-flow prod start sval m)
+        (let* ((x (i64-vec-ref w k))
+               (op (w-op x))
+               (a (w-a x))
+               (top (if (null st) -1 (ent-p (car st))))
+               (nx (fx+ k 1)))
+          (cond
+            ((op-open? op)
+             (bind ((np i64) (_nr i64)) (bt-arity sg a)
+               (let* ((below (drop-ents (if (fx= op 4) (drop-ents st 1) st) np))
+                      (s
+                        (cond
+                          ((fx> np 0) -1)
+                          ((fx= op 4) (span-of st 1 (fx- k 1)))
+                          (t k)))
+                      ((m1 !i64-vec) (vrow m nl nx k 0))
+                      ((m2 !i64-vec) (if (fx= op 3) (forget w m1 nl k k (i64-vec-ref (cfg-mate cfg) k)) m1)))
+                 (flow-loop sg f cfg nl nx (push-unknown np below) (cons (make-fr k s below) frs)
+                            (if (fx= op 4) (i64-vec-set prod k top) prod) start sval m2))))
+            ((fx= op 5)
+             (let ((fr (car frs)))
+               (bind ((np i64) (_nr i64)) (bt-arity sg (w-a (i64-vec-ref w (fr-b fr))))
+                 (flow-loop sg f cfg nl nx (push-unknown np (fr-st fr)) frs prod start sval (vrow m nl nx (fr-b fr) 0)))))
+            ((and (fx= op 11) (null frs)) (flow-loop sg f cfg nl nx nil nil prod start sval (vrow m nl nx k 0)))
+            ((fx= op 11)
+             (let* ((fr (car frs)) (b (fr-b fr)) (bx (i64-vec-ref w b)) (join (and (not (fx= (w-op bx) 3)) (or (fx= (w-op bx) 4) (fx> (i64-vec-ref (cfg-uses cfg) b) 0))))
+                    ((m1 !i64-vec) (if join (forget w (vrow m nl nx b 0) nl k b k) (vrow m nl nx k 0))))
+               (bind ((_np i64) (nr i64)) (bt-arity sg (w-a bx))
+                 (flow-loop sg f cfg nl nx
+                            (if (fx= nr 1) (cons (make-ent k (fr-s fr) (fresh nl k nl)) (fr-st fr)) (push-unknown nr (fr-st fr)))
+                            (cdr frs) prod (if (fx= nr 1) (i64-vec-set start k (fr-s fr)) start) sval m1))))
+            ((fx= op 13) (flow-loop sg f cfg nl nx (pin-ents (drop-ents st 1) (label-arity sg f (i64-vec-ref (cfg-tgt cfg) k))) frs (i64-vec-set prod k top) start sval (vrow m nl nx k 0)))
+            ((op-term? op) (flow-loop sg f cfg nl nx st frs (if (fx= op 14) (i64-vec-set prod k top) prod) start sval (vrow m nl nx k 0)))
+            (t
+             (bind ((np i64) (nr i64)) (arity sg x)
+               (let* ((s (span-of st np (fx- k 1))) (below (drop-ents st np)) ((start1 !i64-vec) (i64-vec-set start k s))
+                      ((prod1 !i64-vec) (if (fx> np 0) (i64-vec-set prod k top) prod)) ((m1 !i64-vec) (vrow m nl nx k 0)))
+                 (cond
+                   ((or (fx= op 33) (fx= op 34))
+                    (let* ((v0 (if (null st) -1 (ent-v (car st)))) (v (if (fx= v0 -1) (fresh nl k a) v0))
+                           ((m2 !i64-vec) (i64-vec-set m1 (fx+ (fx* nx nl) a) v)))
+                      (flow-loop sg f cfg nl nx (if (fx= op 34) (cons (make-ent k s v) below) below) frs prod1 start1 (i64-vec-set sval k v) m2)))
+                   ((fx= nr 1)
+                    (let ((v (cond ((fx= op 32) (i64-vec-ref m1 (fx+ (fx* k nl) a)))
+                                   ((and (fx>= op 65) (fx<= op 68)) (fx- -1000 x))
+                                   (t (fresh nl k nl)))))
+                      (flow-loop sg f cfg nl nx (cons (make-ent k s v) below) frs prod1 start1 sval m1)))
+                   (t (flow-loop sg f cfg nl nx (push-unknown nr below) frs prod1 start1 sval m1)))))))))))
+
+  ;; Data flow of f. Dead code after branches must already be gone.
+  (def make-flow-of ((sg Sigs) (f Fun) (cfg Cfg)) -> Flow
+    (let ((n (len (fun-w f))) (nl (len (fun-types f))))
+      (flow-loop sg f cfg nl 0 nil nil (i64-vec-make n -1) (i64-vec-make n -1) (i64-vec-make n 0)
+                 (vrow-entry f (i64-vec-make (fx+ 1 (fx* nl (fx+ n 1))) 0) 0)))))

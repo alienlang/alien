@@ -79,7 +79,8 @@
 ;;;         qemu-aarch64), the live wasm32 end-to-end test (tests/stdlib/codec/wasm_e2e_test.aln, -O1/-O2 drivers), the
 ;;;         table and nesting scale guard (tests/stdlib/codec/wasm_scale_test.aln, --caps io, -O1/-O2), the round-50 local-run
 ;;;         regressions (tests/stdlib/codec/wasm_r50_regress_test.aln, --caps io, -O1/-O2) and the pathological-module heap bound
-;;;         (tests/stdlib/codec/wasm_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2)
+;;;         (tests/stdlib/codec/wasm_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2),
+;;;         and the optimizer wasm_diet (tests/stdlib/codec/wasm_diet_test.aln: written cases and random modules run before and after)
 ;;;   wasm_checked Pure checked Wasm32 LEB128, UTF-8 and section-envelope adversarial/parity suite,
 ;;;         strict zero-caps module check, all native modes, AArch64 and compact Wasm32 (512 MiB
 ;;;         memory ceiling for the isolated >64 MiB payload-cap rejection with valid source/destination spans).
@@ -5025,7 +5026,8 @@
     ;; end-to-end test (real wasm32 binaries interpreted and compared with native runs), the wall-clock scale guard, the
     ;; round-50 local-run regressions (10,000 x 50,000 declared locals compile in < 1 s) and the pathological-module heap
     ;; bound (tests/stdlib/codec/wasm_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2).
-    (sec "wasm" '((rat run-pdf-compiles ("wasm"))
+    (sec "wasm" '((rat run-pdf-compiles ("wasm" "wasm_diet"))
+      (ra run-modes "wasm_diet --strict-types --caps none" "tests/stdlib/codec/wasm_diet_test.aln" strict "ALL_TESTS_PASSED" all)
       (ra run-modes "wasm --strict-types --caps none" "tests/stdlib/codec/wasm_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-a64-file nil "[SKIP] wasm aarch64 -O2: qemu-aarch64 not found" "wasm_a64" "wasm build aarch64 -O2"
         ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/codec/wasm_test.aln" "wasm aarch64 -O2 (qemu-aarch64)"

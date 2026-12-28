@@ -1,0 +1,230 @@
+;;; lib/binary_mods/wasm_diet_ctl.aln -- Smaller control flow for `wasm_diet`
+;;;
+;;; Rewrites the block structure of one function as a tree: code after branches, branches to where control goes anyway,
+;;; unused labels, and blocks that are really an `if`.
+
+(module wasm_diet_ctl
+  (export shrink-control)
+  (import wasm_code :as c)
+
+  ;; A plain instruction word, a br_table with its labels, or a block, loop or if (els only counts when has-else).
+  (data Node
+    (Ins (w i64))
+    (Tbl (ls (list i64)))
+    (Blk (op i64) (bt i64) (body (list Node)) (els (list Node)) (has-else bool)))
+
+  ;; What a rewrite needs to know about the function.
+  (struct Cx (sg c/Sigs) (nres i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tree form
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reads nodes from instruction k to the else or end that closes the sequence; returns them with its index.
+  (def- read-seq ((f c/Fun) (k i64) (acc (list Node))) -> (values (list Node) i64)
+    (let* ((x (i64-vec-ref (c/fun-w f) k)) (op (c/w-op x)))
+      (cond
+        ((or (fx= op 5) (fx= op 11)) (values (reverse acc) k))
+        ((c/op-open? op)
+         (bind ((body (list Node)) (e i64)) (read-seq f (fx+ k 1) nil)
+           (if (fx= (c/w-op (i64-vec-ref (c/fun-w f) e)) 5)
+             (bind ((els (list Node)) (e2 i64)) (read-seq f (fx+ e 1) nil)
+               (read-seq f (fx+ e2 1) (cons (Blk op (c/w-a x) body els t) acc)))
+             (read-seq f (fx+ e 1) (cons (Blk op (c/w-a x) body nil nil) acc)))))
+        ((fx= op 14) (read-seq f (fx+ k 1) (cons (Tbl (vec-ref (c/fun-tabs f) (c/w-a x))) acc)))
+        (t (read-seq f (fx+ k 1) (cons (Ins x) acc))))))
+
+  ;; Flattens nodes onto the reversed words ws and the reversed label lists tabs (nt of them).
+  (def- write-seq ((ns (list Node)) (ws (list i64)) (tabs (list (list i64))) (nt i64)) -> (values (list i64) (list (list i64)) i64)
+    (if (null ns)
+      (values ws tabs nt)
+      (match (car ns)
+        ((Ins w) (write-seq (cdr ns) (cons w ws) tabs nt))
+        ((Tbl ls) (write-seq (cdr ns) (cons (c/mk-w 14 nt 0) ws) (cons ls tabs) (fx+ nt 1)))
+        ((Blk op bt body els he)
+         (bind ((w1 (list i64)) (t1 (list (list i64))) (n1 i64)) (write-seq body (cons (c/mk-w op bt 0) ws) tabs nt)
+           (if he
+             (bind ((w2 (list i64)) (t2 (list (list i64))) (n2 i64)) (write-seq els (cons 5 w1) t1 n1)
+               (write-seq (cdr ns) (cons 11 w2) t2 n2))
+             (write-seq (cdr ns) (cons 11 w1) t1 n1)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Queries
+  ;; ---------------------------------------------------------------------------
+
+  ;; Opcode of a plain instruction, 14 for a br_table, -1 for a block.
+  (def- node-op ((n Node)) -> i64 (match n ((Ins w) (c/w-op w)) ((Tbl _ls) 14) (_ -1)))
+  ;; True for the plain instruction word w.
+  (def- word? ((n Node) (w i64)) -> bool (match n ((Ins x) (fx= x w)) (_ nil)))
+  ;; br and br_if to depth d.
+  (def- br-w ((d i64)) -> i64 (c/mk-w 12 d 0))
+  (def- brif-w ((d i64)) -> i64 (c/mk-w 13 d 0))
+  ;; True when nothing after the first node of the reversed sequence r can run.
+  (def- ends-dead? ((r (list Node))) -> bool
+    (and (not (null r)) (let ((op (node-op (car r)))) (and (fx>= op 0) (c/op-term? op)))))
+
+  ;; How often d is in ls.
+  (def- count-in ((ls (list i64)) (d i64) (n i64)) -> i64
+    (cond ((null ls) n) ((fx= (car ls) d) (count-in (cdr ls) d (fx+ n 1))) (t (count-in (cdr ls) d n))))
+  ;; Branches in ns to the label d levels out.
+  (def- uses ((ns (list Node)) (d i64) (n i64)) -> i64
+    (if (null ns) n (uses (cdr ns) d (fx+ n (node-uses (car ns) d)))))
+  (def- node-uses ((n Node) (d i64)) -> i64
+    (match n
+      ((Ins w) (if (or (fx= w (br-w d)) (fx= w (brif-w d))) 1 0))
+      ((Tbl ls) (count-in ls d 0))
+      ((Blk _op _bt body els _he) (uses els (fx+ d 1) (uses body (fx+ d 1) 0)))))
+
+  ;; Adds by to the labels in ls that are at least d.
+  (def- shift-labels ((ls (list i64)) (d i64) (by i64) (acc (list i64))) -> (list i64)
+    (if (null ls) (reverse acc) (shift-labels (cdr ls) d by (cons (if (fx>= (car ls) d) (fx+ (car ls) by) (car ls)) acc))))
+  ;; ns after its enclosing labels from depth d on moved by by levels.
+  (def- shift ((ns (list Node)) (d i64) (by i64) (acc (list Node))) -> (list Node)
+    (if (null ns) (reverse acc) (shift (cdr ns) d by (cons (shift-node (car ns) d by) acc))))
+  (def- shift-node ((n Node) (d i64) (by i64)) -> Node
+    (match n
+      ((Ins w) (let ((op (c/w-op w))) (if (and (or (fx= op 12) (fx= op 13)) (fx>= (c/w-a w) d)) (Ins (c/mk-w op (fx+ (c/w-a w) by) 0)) n)))
+      ((Tbl ls) (Tbl (shift-labels ls d by nil)))
+      ((Blk op bt body els he) (Blk op bt (shift body (fx+ d 1) by nil) (shift els (fx+ d 1) by nil) he))))
+
+  ;; Operands that ns leaves on an empty stack, or -1 when it does not end normally or has a block type with operands.
+  (def- height ((cx Cx) (ns (list Node)) (h i64)) -> i64
+    (if (null ns)
+      h
+      (match (car ns)
+        ((Tbl _ls) -1)
+        ((Blk op bt _b _e _he)
+         (if (fx>= bt 64) -1 (height cx (cdr ns) (fx+ (if (fx= op 4) (fx- h 1) h) (if (fx= bt 0) 0 1)))))
+        ((Ins w)
+         (let ((op (c/w-op w)))
+           (cond ((c/op-term? op) -1)
+                 ((fx= op 13) (height cx (cdr ns) (fx- h 1)))
+                 (t (bind ((p i64) (q i64)) (c/arity (cx-sg cx) w) (height cx (cdr ns) (fx+ (fx- h p) q))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Conditions
+  ;; ---------------------------------------------------------------------------
+
+  ;; The comparison that is true exactly when integer comparison op is false (float equality included), or -1.
+  (def- inverse ((op i64)) -> i64
+    (case op
+      (70 71) (71 70) (72 78) (78 72) (73 79) (79 73) (74 76) (76 74) (75 77) (77 75)
+      (81 82) (82 81) (83 89) (89 83) (84 90) (90 84) (85 87) (87 85) (86 88) (88 86)
+      (91 92) (92 91) (97 98) (98 97) (else -1)))
+
+  ;; Shortens the condition on top of the reversed sequence r, which only a br_if or if consumes.
+  (def- tidy-cond ((r (list Node))) -> (list Node)
+    (if (or (null r) (not (word? (car r) 69)) (null (cdr r)))
+      r
+      (let* ((below (cdr r)) (op (node-op (car below))) (inv (if (fx< op 0) -1 (inverse op))))
+        (cond ((fx= op 69) (tidy-cond (cdr below)))
+              ((fx>= inv 0) (cons (Ins inv) (cdr below)))
+              (t r)))))
+  ;; r with its top condition negated.
+  (def- negate ((r (list Node))) -> (list Node)
+    (if (and (not (null r)) (word? (car r) 69))
+      (cdr r)
+      (let ((inv (if (or (null r) (fx< (node-op (car r)) 0)) -1 (inverse (node-op (car r))))))
+        (if (fx>= inv 0) (cons (Ins inv) (cdr r)) (cons (Ins 69) r)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Rules
+  ;; ---------------------------------------------------------------------------
+
+  ;; Drops branches to depth d at the end of an empty-typed body, also inside the empty-typed blocks that end it. A block
+  ;; with operands starts with them on its stack, and there the br also discards them.
+  (def- trim-tail ((cx Cx) (ns (list Node)) (d i64)) -> (list Node)
+    (if (null ns)
+      nil
+      (let* ((r (reverse ns)) (last (car r)))
+        (match last
+          ((Ins w) (if (and (fx= w (br-w d)) (fx= (height cx (reverse (cdr r)) 0) 0)) (trim-tail cx (reverse (cdr r)) d) ns))
+          ((Blk op bt body els he)
+           (if (fx= bt 0)
+             (reverse (cons (Blk op bt (trim-tail cx body (fx+ d 1)) (trim-tail cx els (fx+ d 1)) he) (cdr r)))
+             ns))
+          (_ ns)))))
+
+  ;; Last word of ns, or -1.
+  (def- last-word ((ns (list Node))) -> i64
+    (cond ((null ns) -1) ((null (cdr ns)) (match (car ns) ((Ins w) w) (_ -1))) (t (last-word (cdr ns)))))
+
+  ;; Splits a block body before the first node that branches to its label; returns the reversed front and the rest.
+  (def- split-use ((ns (list Node)) (acc (list Node))) -> (values (list Node) (list Node))
+    (if (or (null ns) (fx> (node-uses (car ns) 0) 0)) (values acc ns) (split-use (cdr ns) (cons (car ns) acc))))
+
+  ;; Reversed nodes of ns on top of r.
+  (def- onto ((ns (list Node)) (r (list Node))) -> (list Node) (if (null ns) r (onto (cdr ns) (cons (car ns) r))))
+
+  ;; An `if` without else: nothing to do, a single branch (never to its own end, trim-tail has removed that), or a body.
+  (def- put-if ((body (list Node)) (r (list Node))) -> (list Node)
+    (cond
+      ((null body) (cons (Ins 26) r))
+      ((and (null (cdr body)) (fx= (node-op (car body)) 12))
+       (cons (Ins (brif-w (fx- (match (car body) ((Ins w) (c/w-a w)) (_ 0)) 1))) r))
+      (t (cons (Blk 4 0 body nil nil) r))))
+
+  ;; Appends an empty-typed if with an else to r.
+  (def- put-if-else ((cx Cx) (body (list Node)) (els (list Node)) (r (list Node))) -> (list Node)
+    (cond
+      ((null els) (put-if body r))
+      ((null body) (put-if els (negate r)))
+      ((and (null (cdr body)) (fx= (node-op (car body)) 12) (fx= (uses els 0 0) 0))
+       (onto (shift els 0 -1 nil) (put-if body r)))
+      (t (cons (Blk 4 0 body els t) r))))
+
+  ;; Appends an empty-typed block to r. Code before the first use of its label moves out. A leading `br_if 0` turns the
+  ;; rest into an if, and a leading `if` that ends in a branch to the label takes the rest as its else.
+  (def- put-block ((cx Cx) (body (list Node)) (r (list Node))) -> (list Node)
+    (bind ((front (list Node)) (rest (list Node))) (split-use body nil)
+      (if (null rest)
+        (onto (shift body 0 -1 nil) r)
+        (let* ((lead (and (or (word? (car rest) (brif-w 0)) (fx= (node-op (car rest)) -1)) (fx= (height cx (reverse front) 0) 1)))
+               (r1 (if lead (onto (shift (reverse front) 0 -1 nil) r) nil))
+               (alt (if lead (block-as-if cx (car rest) (cdr rest) r1) nil)))
+          (if (null alt) (cons (Blk 2 0 body nil nil) r) alt)))))
+
+  ;; The block whose condition is on top of r1, whose first exit is n and whose other code is rest; nil when neither form fits.
+  (def- block-as-if ((cx Cx) (n Node) (rest (list Node)) (r1 (list Node))) -> (list Node)
+    (match n
+      ((Ins _w) (put-if rest (negate r1)))
+      ((Blk op bt body _els he)
+       (if (or he (not (fx= op 4)) (not (fx= bt 0)) (not (fx= (last-word body) (br-w 1))))
+         nil
+         (let ((then (reverse (cdr (reverse body)))))
+           (if (and (fx= (height cx then 0) 0) (fx= (uses then 1 0) 0) (fx= (uses then 0 0) 0))
+             (put-if-else cx (shift then 1 -1 nil) rest r1)
+             nil))))
+      (_ nil)))
+
+  ;; Rewrites ns onto the reversed sequence r, dropping what follows an unconditional branch. level counts the labels
+  ;; around ns, so a br with that depth leaves the function and becomes the shorter return.
+  (def- rewrite ((cx Cx) (ns (list Node)) (level i64) (r (list Node))) -> (list Node)
+    (if (or (null ns) (ends-dead? r))
+      r
+      (rewrite cx (cdr ns) level
+        (match (car ns)
+          ((Ins w)
+           (cond ((fx= (c/w-op w) 13) (cons (car ns) (tidy-cond r)))
+                 ((and (fx= w (br-w level)) (fx>= level 0)) (cons (Ins 15) r))
+                 (t (cons (car ns) r))))
+          ((Tbl _ls) (cons (car ns) r))
+          ((Blk op bt body els he)
+           (let* ((b0 (reverse (rewrite cx body (fx+ level 1) nil))) (e0 (reverse (rewrite cx els (fx+ level 1) nil)))
+                  (r0 (if (fx= op 4) (tidy-cond r) r)))
+             (cond
+               ((and (not (fx= op 4)) (fx< bt 64) (fx= (uses b0 0 0) 0)) (onto (shift b0 0 -1 nil) r0))
+               ((or (fx= op 3) (not (fx= bt 0))) (cons (Blk op bt b0 e0 he) r0))
+               ((fx= op 2) (put-block cx (trim-tail cx b0 0) r0))
+               (t (put-if-else cx (trim-tail cx b0 0) (trim-tail cx e0 0) r0)))))))))
+
+  ;; Drops a return that ends the function when exactly its results are on the stack.
+  (def- trim-return ((cx Cx) (r (list Node))) -> (list Node)
+    (if (and (not (null r)) (word? (car r) 15) (fx= (height cx (reverse (cdr r)) 0) (cx-nres cx))) (cdr r) r))
+
+  ;; f with smaller control flow.
+  (def shrink-control ((sg c/Sigs) (f c/Fun)) -> c/Fun
+    (bind ((ns (list Node)) (_k i64)) (read-seq f 0 nil)
+      (let* ((cx (make-cx sg (c/fun-nres f))) (out (reverse (trim-return cx (rewrite cx ns 0 nil)))))
+        (bind ((ws (list i64)) (tabs (list (list i64))) (_n i64)) (write-seq out nil nil 0)
+          (c/fun-with-tabs (c/fun-with-w f (i64-vec-from-list (reverse (cons 11 ws)))) (apply vec (reverse tabs))))))))

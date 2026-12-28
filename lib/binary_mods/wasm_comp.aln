@@ -9,7 +9,7 @@
   (import common_util :as _cu)
   (import wasm_bin)
   (import wasm_opt)
-  (export compile-module-raw)
+  (export compile-module-raw numsig)
 
   ;; Module-wide compile context (cbounds interleaves [start0, end0, ...] in 1 i64-vec).
   (struct Mv (bytes str) (tparams (vec (list i64))) (tresults (vec (list i64))) (canon i64-vec) (ftypes i64-vec)
@@ -635,7 +635,7 @@
                            (emit2-live lv cs4 (mem-op op) off)))))))))))))
 
   ;; Operand and result types of a numeric opcode 69..196 (b is 0 for unary operators).
-  (def- numsig ((op i64)) -> (values i64 i64 i64)
+  (def numsig ((op i64)) -> (values i64 i64 i64)
     (cond
       ((fx= op 69) (values 127 0 127)) ((fx<= op 79) (values 127 127 127))
       ((fx= op 80) (values 126 0 127)) ((fx<= op 90) (values 126 126 127))
