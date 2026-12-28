@@ -89,20 +89,90 @@
         (map-dbrows-loop (cdr rows) (pvec-push acc (map-dbrow-vals vs 0 (len vs) (pvec-empty)))))))
 
   ;; Shared baseline PK validator (Section 6.1): rejects NULL PK, > 4,096 B, AND duplicate baseline PKs!
-  (def- validate-pks-loop ((sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (i i64) (n i64) (seen (map str bool)))
+  (def- validate-pks-loop ((sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (i i64) (n i64) (seen (!map str bool)))
                           -> (res/Result bool s/DwErr)
     (if (fx>= i n)
       (res/Ok t)
       (match (f/dw-pk-encode-canonical sc (pvec-ref rows i))
         ((res/Err e) (res/Err e))
         ((res/Ok pk)
-         (if (map-has seen pk)
+         (if (has seen pk)
            (res/Err (s/DwErrInvalidArg "duplicate PK in baseline snapshot"))
-           (validate-pks-loop sc rows (fx+ i 1) n (map-put seen pk t)))))))
+           (validate-pks-loop sc rows (fx+ i 1) n (put seen pk t)))))))
 
   ;; Validate every baseline row's PK against canonical ALNDVD1 rules & uniqueness before publishing.
   (def dw-cdc-validate-baseline-pks ((sc s/DwSchema) (rows (pvec (pvec s/DwVal)))) -> (res/Result bool s/DwErr)
     (validate-pks-loop sc rows 0 (pvec-len rows) (make-map)))
+
+  ;; Do rows all have nc values and, in column c, strictly ascending integers above prev (any when first)?
+  (def- pks-ascend-p ((rows (list dbt/DbRow)) (c i64) (nc i64) (first bool) (prev i64)) -> bool
+    (or (null rows)
+        (let ((vs (dbt/dbrow-vals (car rows))))
+          (and (fx= (len vs) nc)
+               (match (vec-ref vs c)
+                 ((dbt/DbInt x) (and (or first (fx> x prev)) (pks-ascend-p (cdr rows) c nc nil x)))
+                 (_ nil))))))
+
+  ;; Index of the PK column of a mapped schema when it is a DwI64, else -1.
+  (def- int-pk-col ((sc s/DwSchema)) -> i64
+    (let ((c (pvec-ref (s/dwschema-pk-cols sc) 0)))
+      (match (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) c)) (s/DwI64 c) (_ -1))))
+
+  ;; Value of column c in the first of rows.
+  (defmacro cell-of (rows c) `(vec-ref (dbt/dbrow-vals (car ,rows)) ,c))
+
+  ;; Is x a NULL?
+  (defmacro db-null-p (x) `(match ,x (dbt/DbNull t) (_ nil)))
+
+  ;; Generate a loop that builds column c of the first rows, where clauses match a cell. A value of another type stores
+  ;; the default that `dw-build-table-from-rows` uses for it.
+  (defmacro def-snap-col (name mty lenfn setfn ctor &rest clauses)
+    `(c/dw-def-col-loop ,name ((rows (list dbt/DbRow)) (c i64) (nl bool)) ((cdr rows) c nl) ,mty ,lenfn ,setfn ,ctor
+       (cell-of rows c) (and nl (db-null-p x)) (match x ,@clauses) t))
+
+  (def-snap-col snap-col-i64 !i64-vec i64-vec-len i64-vec-set c/ChunkI64 ((dbt/DbInt y) y) (_ 0))
+  (def-snap-col snap-col-f64 !f64-vec f64-vec-len f64-vec-set c/ChunkF64 ((dbt/DbReal y) y) ((dbt/DbInt y) (f64 y)) (_ 0.0))
+  (def-snap-col snap-col-bool !u8-vec u8-vec-len u8-vec-set c/ChunkBool ((dbt/DbBool b) (if b 1 0)) (_ 0))
+
+  ;; Build a string column, or a bytes column when bin, collecting the cells, k bytes so far, in acc.
+  (def- fill-str ((rows (list dbt/DbRow)) (c i64) (nl bool) (bin bool) (i i64) (n i64) (k i64) (offs !i64-vec)
+                  (pfx !i64-vec) (acc (list str)) (bm !i64-vec)) -> c/DwColChunk
+    (if (fx>= i n)
+      (let ((os (i64-vec-set offs n k)) (bs (bytes-concat (reverse acc))) (v (c/dw-validity bm)))
+        (if bin (c/ChunkBytes os bs v) (c/ChunkStrView os bs pfx v)))
+      (let* ((x (cell-of rows c)) (y (match x ((dbt/DbText y) y) ((dbt/DbBytes y) y) (_ ""))))
+        (fill-str (cdr rows) c nl bin (fx+ i 1) n (fx+ k (len y)) (i64-vec-set offs i k) (i64-vec-set pfx i (s/dw-str-prefix7 y))
+          (cons y acc) (if (and nl (db-null-p x)) (c/dw-valid-clear bm i n) bm)))))
+
+  ;; Build columns c.. of a chunk of n rows.
+  (def- chunk-cols ((cols (pvec s/DwColDef)) (rows (list dbt/DbRow)) (n i64) (c i64) (acc (pvec c/DwColChunk)))
+                   -> (pvec c/DwColChunk)
+    (if (fx>= c (pvec-len cols))
+      acc
+      (let* ((cd (pvec-ref cols c)) (ty (s/dwcoldef-type cd)) (nl (s/dwcoldef-nullable cd)) ((bm !i64-vec) (i64-vec-make 0 0))
+             (col (match ty
+                    (s/DwI64 (snap-col-i64 rows c nl 0 (i64-vec-make n 0) bm))
+                    (s/DwF64 (snap-col-f64 rows c nl 0 (f64-vec-make n 0.0) bm))
+                    (s/DwBool (snap-col-bool rows c nl 0 (u8-vec-make n 0) bm))
+                    (_ (fill-str rows c nl (match ty (s/DwBytes t) (_ nil)) 0 n 0 (i64-vec-make (fx+ n 1) 0) (i64-vec-make n 0) nil bm)))))
+        (chunk-cols cols rows n (fx+ c 1) (pvec-push acc col)))))
+
+  ;; The list rows without its first n elements.
+  (def- drop-rows ((rows (list dbt/DbRow)) (n i64)) -> (list dbt/DbRow)
+    (if (fx<= n 0) rows (drop-rows (cdr rows) (fx- n 1))))
+
+  ;; Build a table from left rows in stripes of 32 chunks of 2,048 rows, like `dw-build-table-from-rows` with 4 bloom
+  ;; blocks but without materializing DwVal rows.
+  (def- build-table ((tbl i64-vec) (sc s/DwSchema) (rows (list dbt/DbRow)) (left i64) (chs (pvec c/DwChunk))
+                     (sts (pvec c/DwStripe))) -> c/DwTable
+    (let ((k (pvec-len chs)))
+      (cond
+        ((or (fx= k 32) (and (fx<= left 0) (fx> k 0)))
+         (build-table tbl sc rows left (pvec-empty) (pvec-push sts (c/dw-stripe-from-chunks tbl sc chs 4))))
+        ((fx<= left 0) (c/dw-table-from-stripes sc sts))
+        (t
+         (let* ((n (if (fx> left 2048) 2048 left)) (ch (c/make-dwchunk n (chunk-cols (s/dwschema-cols sc) rows n 0 (pvec-empty)))))
+           (build-table tbl sc (drop-rows rows n) (fx- left n) (pvec-push chs ch) sts))))))
 
   ;; Ingest an immutable AlienDB DbSnap table into a DwTable with baseline PK validation & atomic snap.tx_id!
   (def dw-db-ingest-snap ((sbbf-t i64-vec) (snap dbst/DbSnap) (table-name str))
@@ -114,11 +184,14 @@
          ((res/Err e) (res/Err e))
          ((res/Ok dw-sc)
           (let* ((db-rows (dbst/db-snap-all-rows snap (dbt/tableschema-id (dbst/tabledata-schema td))))
-                 (dw-rows (map-dbrows-loop db-rows (pvec-empty))))
-            (match (dw-cdc-validate-baseline-pks dw-sc dw-rows)
+                 (pk (int-pk-col dw-sc)))
+            ;; Ascending integer keys, the usual order of a snapshot, are valid and unique without being encoded.
+            (match (if (and (fx>= pk 0) (pks-ascend-p db-rows pk (s/dw-schema-col-count dw-sc) t 0))
+                     (res/Ok t)
+                     (dw-cdc-validate-baseline-pks dw-sc (map-dbrows-loop db-rows (pvec-empty))))
               ((res/Err e) (res/Err e))
               ((res/Ok _)
-               (res/Ok (cons (c/dw-build-table-from-rows sbbf-t dw-sc dw-rows 4)
+               (res/Ok (cons (build-table sbbf-t dw-sc db-rows (length db-rows) (pvec-empty) (pvec-empty))
                              (dbst/dbsnap-tx-id snap)))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -266,7 +339,7 @@
 
   ;; Collapse events of one complete transaction by PK, validating all columns and rejecting repeated seq!
   (def- collapse-tx-events ((sc s/DwSchema) (tx-id i64) (evs (list DwCdcEvent))
-                            (seen-seq (map i64 bool)) (by-pk (map str (pair i64 DwCdcOp))))
+                            (seen-seq (!map i64 bool)) (by-pk (!map str (pair i64 DwCdcOp))))
                             -> (res/Result (map str (pair i64 DwCdcOp)) s/DwErr)
     (if (null evs)
       (res/Ok by-pk)
@@ -276,7 +349,7 @@
         (cond
           ((or (not (fx= (dwcdcevent-tx-id ev) tx-id)) (fx< sq 1) (fx> sq (s/DW-U56-MAX)))
            (res/Err (s/DwErrOverflow "CDC event tx_id/seq invalid")))
-          ((map-has seen-seq sq)
+          ((has seen-seq sq)
            (res/Err (s/DwErrInvalidArg "duplicate CDC seq within transaction")))
           (t
            (let ((pk-res (match op
@@ -296,10 +369,9 @@
              (match pk-res
                ((res/Err e) (res/Err e))
                ((res/Ok pk)
-                (let* ((seen2 (map-put seen-seq sq t))
-                       (prev (map-get-or by-pk pk (cons -1 op)))
-                       (by-pk2 (if (fx> sq (car prev)) (map-put by-pk pk (cons sq op)) by-pk)))
-                  (collapse-tx-events sc tx-id (cdr evs) seen2 by-pk2))))))))))
+                (let ((prev (get by-pk pk)))
+                  (collapse-tx-events sc tx-id (cdr evs) (put seen-seq sq t)
+                    (if (or (null prev) (fx> sq (car prev))) (put by-pk pk (cons sq op)) by-pk)))))))))))
 
   ;; Emit final delta rows + sorted ALNDVD1 delete entries from collapsed PK map (in map-keys sorted order!).
   ;; Put at (tx, max_seq) emits BOTH delta row (tx, max_seq) AND supersession tombstone (tx, max_seq - 1)!
@@ -335,7 +407,7 @@
            (res/Ok (emit-collapsed-loop (map-keys by-pk) tx-id by-pk nil (pvec-empty))))))))
 
   ;; Build max-tombstone watermark map (pk -> (del_tx . del_seq)) across all active delete entries.
-  (def- build-del-map ((dels (pvec f/DwDelEntry)) (i i64) (n i64) (m (map str (pair i64 i64))))
+  (def- build-del-map ((dels (pvec f/DwDelEntry)) (i i64) (n i64) (m (!map str (pair i64 i64))))
                       -> (map str (pair i64 i64))
     (if (fx>= i n)
       m
@@ -343,9 +415,9 @@
              (pk (f/dwdelentry-pk-bytes d))
              (tx (f/dwdelentry-tx-id d))
              (sq (f/dwdelentry-seq d))
-             (prev (map-get-or m pk (cons -1 -1)))
+             (prev (or (get m pk) (cons -1 -1)))
              (newer (or (fx> tx (car prev)) (and (fx= tx (car prev)) (fx> sq (cdr prev))))))
-        (build-del-map dels (fx+ i 1) n (if newer (map-put m pk (cons tx sq)) m)))))
+        (build-del-map dels (fx+ i 1) n (if newer (put m pk (cons tx sq)) m)))))
 
   ;; Filter base + delta rows suppressing any row r with delete entry (del_tx, del_seq) > (r.tx, r.seq)!
   (def- merge-on-read-loop ((sc s/DwSchema) (rows (list DwCdcRow)) (dmap (map str (pair i64 i64)))
@@ -359,11 +431,9 @@
         (match (f/dw-pk-encode-canonical sc r)
           ((res/Err e) (res/Err e))
           ((res/Ok pk)
-           (if (map-has dmap pk)
-             (let* ((wm (map-get-or dmap pk (cons -1 -1)))
-                    (suppressed (or (fx> (car wm) rtx) (and (fx= (car wm) rtx) (fx> (cdr wm) rsq)))))
-               (merge-on-read-loop sc (cdr rows) dmap (if suppressed acc (cons r acc))))
-             (merge-on-read-loop sc (cdr rows) dmap (cons r acc))))))))
+           (let* ((wm (get dmap pk))
+                  (suppressed (and (not (null wm)) (or (fx> (car wm) rtx) (and (fx= (car wm) rtx) (fx> (cdr wm) rsq))))))
+             (merge-on-read-loop sc (cdr rows) dmap (if suppressed acc (cons r acc)))))))))
 
   ;; Apply lossless CDC merge-on-read suppression across base+delta rows and active ALNDVD1 tombstones.
   (def dw-cdc-merge-on-read ((sc s/DwSchema) (rows (list DwCdcRow)) (dels (pvec f/DwDelEntry)))

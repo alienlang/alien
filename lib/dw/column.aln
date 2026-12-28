@@ -11,6 +11,7 @@
     ZM-FLAG-SORTED-ASC ZM-FLAG-SORTED-DESC ZM-FLAG-ALL-NOT-NULL
     ZM-FLAG-HAS-NEG-ZERO ZM-FLAG-HAS-POS-INF ZM-FLAG-HAS-NEG-INF ZM-FLAG-HAS-NAN
     dw-valid-words dw-valid-make-all dw-valid-make-none dw-valid-get dw-valid-set
+    dw-valid-clear dw-validity dw-def-col-loop
     dw-valid-count dw-valid-all-set-p
     DwColChunk
     ChunkI64 ChunkI32 ChunkF64 ChunkF32 ChunkBool ChunkStrDict ChunkStrView
@@ -68,7 +69,7 @@
     (if (fx<= n 0) 0 (fx+ (fx/ (fx- n 1) 56) 1)))
 
   ;; Build an n-bit validity bitmap with all bits set (1 = non-null).
-  (def dw-valid-make-all ((n i64)) -> i64-vec
+  (def dw-valid-make-all ((n i64)) -> !i64-vec
     (let ((w (dw-valid-words n)))
       (if (fx= w 0)
         (i64-vec-make 0 0)
@@ -99,6 +100,35 @@
            (w (i64-vec-ref bm wi))
            (nw (if ok (fxor w bit) (fxand w (fxxor 72057594037927935 bit)))))
       (i64-vec-set bm wi nw)))
+
+  ;; Clear the bit of NULL row i in a bitmap over n rows. A zero-length bm means all valid: the words are allocated at the
+  ;; first NULL only, with zero padding.
+  (def dw-valid-clear ((bm !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx> (i64-vec-len bm) 0)
+      (dw-valid-set bm i nil)
+      (dw-valid-clear (dw-valid-make-all n) i n)))
+
+  ;; Chunk bitmap for a bm built by `dw-valid-clear`: nil when no row is NULL. Evaluates bm once.
+  (defmacro dw-validity (bm)
+    `(let ((bm# ,bm)) (if (fx= (i64-vec-len bm#) 0) nil bm#)))
+
+  ;; Generate a loop that builds one column of a chunk. params are its own parameters and args their values for the next
+  ;; row. The generated function takes params, the first row, the vector to fill and a bitmap (see `dw-valid-clear`).
+  ;; Row i, whose cell is x, is NULL when null-p holds. The loop stores v = val, where a NULL has the default value. With a
+  ;; check ok other than t, val is only taken from other cells, and the first v that fails ok returns nil.
+  ;; The interface names, which params must not use, are i (the row), visible to every inserted expression, x (its cell), to
+  ;; all but cell, and v (its value), to ok and to the args that follow a checked value. All other bindings are hygienic.
+  (defmacro dw-def-col-loop (name params args mty lenfn setfn ctor cell null-p val ok)
+    `(def- ,name (,@params (i i64) (out# ,mty) (bm# !i64-vec)) -> ,(if (eq ok t) `DwColChunk `(? DwColChunk))
+       (let ((n# (,lenfn out#)))
+         (if (fx>= i n#)
+           (,ctor out# (dw-validity bm#))
+           (let ((x ,cell))
+             ,(if (eq ok t)
+                `(,name ,@args (fx+ i 1) (,setfn out# i ,val) (if ,null-p (dw-valid-clear bm# i n#) bm#))
+                `(if ,null-p
+                   (,name ,@args (fx+ i 1) out# (dw-valid-clear bm# i n#))
+                   (let ((v ,val)) (if ,ok (,name ,@args (fx+ i 1) (,setfn out# i v) bm#) nil)))))))))
 
   ;; Sum set bits over words [wi..nw) of validity bitmap bm.
   ;; @opt-hot
@@ -985,18 +1015,6 @@
   (def dw-table-from-stripes ((sc s/DwSchema) (stripes (pvec DwStripe))) -> DwTable
     (make-dwtable sc stripes (sum-stripe-rows stripes 0 (pvec-len stripes) 0) nil))
 
-  ;; Clear the bit of NULL row i in a bitmap over n rows. A zero-length bm means all valid: the words are allocated at the
-  ;; first NULL only, with zero padding.
-  (def- clear-null ((bm !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx> (i64-vec-len bm) 0)
-      (dw-valid-set bm i nil)
-      (let* ((w (dw-valid-words n)) (r (fxmod n 56))
-             ((v !i64-vec) (i64-vec-make w 72057594037927935)))
-        (clear-null (if (fx= r 0) v (i64-vec-set v (fx- w 1) (fx- (fxshl 1 r) 1))) i n))))
-
-  (defmacro validity (bm)
-    `(if (fx= (i64-vec-len ,bm) 0) nil ,bm))
-
   ;; Coerce DwVal cell to string (DwValStr / DwValBytes -> payload, else "").
   (def- val->str ((v s/DwVal)) -> str
     (match v ((s/DwValStr st) st) ((s/DwValBytes st) st) (_ "")))
@@ -1014,11 +1032,12 @@
          (let ((i0 (if (and nullable (not (null sdict)) (fx= (pvec-len (car sdict)) 0)) n 0)))
            (fill-i32 rows col-idx nullable start i0 sdict (i32-vec-make n 0) mask)))
         (t (match ty
-             (s/DwF64 (fill-f64 rows col-idx nullable start 0 (f64-vec-make n 0.0) mask))
-             (s/DwF32 (fill-f32 rows col-idx nullable start 0 (f32-vec-make n 0.0) mask))
-             (s/DwBool (fill-bool rows col-idx nullable start 0 (u8-vec-make n 0) mask))
-             (_ (let ((scalar (match ty (s/DwI64 t) (s/DwTsUs t) ((s/DwDec64 _) t) (_ nil))))
-                  (fill-i64 rows col-idx nullable scalar start 0 (i64-vec-make n 0) mask))))))))
+             (s/DwF64 (rows-col-f64 rows col-idx nullable start 0 (f64-vec-make n 0.0) mask))
+             (s/DwF32 (rows-col-f32 rows col-idx nullable start 0 (f32-vec-make n 0.0) mask))
+             (s/DwBool (rows-col-bool rows col-idx nullable start 0 (u8-vec-make n 0) mask))
+             ((s/DwFixedF32 _) (rows-col-zero rows col-idx nullable start 0 (i64-vec-make n 0) mask))
+             (s/DwListI64 (rows-col-zero rows col-idx nullable start 0 (i64-vec-make n 0) mask))
+             (_ (rows-col-i64 rows col-idx nullable start 0 (i64-vec-make n 0) mask)))))))
 
   ;; Collect one stripe-level bijective string dictionary across rows[i..end) for a DwStrDict column.
   (def- build-stripe-dict-col ((rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (i i64) (end i64)
@@ -1045,16 +1064,18 @@
                    (_ nil))))
         (build-stripe-dicts sc rows start end (fx- c 1) (cons sd acc)))))
 
-  ;; Scalar integer columns accept numeric inputs; unsupported column types retain zero payloads.
-  (def- fill-i64 ((rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (scalar bool) (start i64) (i i64)
-                  (out !i64-vec) (bm !i64-vec)) -> DwColChunk
-    (let ((n (i64-vec-len out)))
-      (if (fx>= i n)
-        (ChunkI64 out (validity bm))
-        (let* ((v (pvec-ref (pvec-ref rows (fx+ start i)) c))
-               (x (match v ((s/DwValI64 y) y) ((s/DwValI32 y) y) ((s/DwValDec64 y _) y) (_ 0))))
-          (fill-i64 rows c nullable scalar start (fx+ i 1) (put-i64 out i (if scalar x 0))
-                    (if (and nullable (s/dw-val-null-p v)) (clear-null bm i n) bm))))))
+  ;; Generate a loop that builds column c from rows start, start + 1, and so on, where clauses match a cell.
+  (defmacro def-rows-col (name mty lenfn setfn ctor &rest clauses)
+    `(dw-def-col-loop ,name ((rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (start i64)) (rows c nullable start)
+       ,mty ,lenfn ,setfn ,ctor (pvec-ref (pvec-ref rows (fx+ start i)) c) (and nullable (s/dw-val-null-p x)) (match x ,@clauses) t))
+
+  (def-rows-col rows-col-i64 !i64-vec i64-vec-len put-i64 ChunkI64 ((s/DwValI64 y) y) ((s/DwValI32 y) y) ((s/DwValDec64 y _) y) (_ 0))
+  (def-rows-col rows-col-f64 !f64-vec f64-vec-len put-f64 ChunkF64
+    ((s/DwValF64 y) y) ((s/DwValF32 y) y) ((s/DwValI64 y) (f64 y)) ((s/DwValI32 y) (f64 y)) (_ 0.0))
+  (def-rows-col rows-col-f32 !f32-vec f32-vec-len put-f32 ChunkF32 ((s/DwValF32 y) y) ((s/DwValF64 y) y) (_ 0.0))
+  (def-rows-col rows-col-bool !u8-vec u8-vec-len put-u8 ChunkBool ((s/DwValBool b) (if b 1 0)) (_ 0))
+  ;; A column of an unsupported type holds zeros.
+  (def-rows-col rows-col-zero !i64-vec i64-vec-len put-i64 ChunkI64 (_ 0))
 
   ;; I32, date and stripe dictionary codes share one packed output loop.
   (def- fill-i32 ((rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (start i64) (i i64)
@@ -1062,57 +1083,26 @@
     (let ((n (i32-vec-len out)))
       (if (fx>= i n)
         (if (null sd)
-          (ChunkI32 out (validity bm))
+          (ChunkI32 out (dw-validity bm))
           (ChunkStrDict out (car sd)
-            (if (and nullable (fx> n 0) (fx= (pvec-len (car sd)) 0)) (dw-valid-make-none n) (validity bm))))
+            (if (and nullable (fx> n 0) (fx= (pvec-len (car sd)) 0)) (dw-valid-make-none n) (dw-validity bm))))
         (let ((v (pvec-ref (pvec-ref rows (fx+ start i)) c)))
           (if (and nullable (s/dw-val-null-p v))
-            (fill-i32 rows c nullable start (fx+ i 1) sd out (clear-null bm i n))
+            (fill-i32 rows c nullable start (fx+ i 1) sd out (dw-valid-clear bm i n))
             (let ((x (if (null sd) (match v ((s/DwValI32 y) y) ((s/DwValI64 y) y) (_ 0))
                        (or (map-get (cdr sd) (val->str v)) 0))))
               (fill-i32 rows c nullable start (fx+ i 1) sd (put-i32 out i x) bm)))))))
-
-  ;; Single-loop f64 chunk filler with lazy NULL bitmap.
-  (def- fill-f64 ((rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (start i64) (i i64)
-                  (out !f64-vec) (bm !i64-vec)) -> DwColChunk
-    (let ((n (f64-vec-len out)))
-      (if (fx>= i n)
-        (ChunkF64 out (validity bm))
-        (let ((v (pvec-ref (pvec-ref rows (fx+ start i)) c)))
-          (if (and nullable (s/dw-val-null-p v))
-            (fill-f64 rows c nullable start (fx+ i 1) out (clear-null bm i n))
-            (let ((x (match v ((s/DwValF64 y) y) ((s/DwValF32 y) y) ((s/DwValI64 y) (f64 y)) ((s/DwValI32 y) (f64 y)) (_ 0.0))))
-              (fill-f64 rows c nullable start (fx+ i 1) (put-f64 out i x) bm)))))))
-
-  ;; Float and boolean columns share the same optional bitmap policy.
-  (def- fill-f32 ((rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (start i64) (i i64)
-                  (out !f32-vec) (bm !i64-vec)) -> DwColChunk
-    (let ((n (f32-vec-len out)))
-      (if (fx>= i n) (ChunkF32 out (validity bm))
-        (let* ((v (pvec-ref (pvec-ref rows (fx+ start i)) c))
-               (x (match v ((s/DwValF32 y) y) ((s/DwValF64 y) y) (_ 0.0))))
-          (fill-f32 rows c nullable start (fx+ i 1) (put-f32 out i x)
-                    (if (and nullable (s/dw-val-null-p v)) (clear-null bm i n) bm))))))
-
-  (def- fill-bool ((rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (start i64) (i i64)
-                   (out !u8-vec) (bm !i64-vec)) -> DwColChunk
-    (let ((n (u8-vec-len out)))
-      (if (fx>= i n) (ChunkBool out (validity bm))
-        (let* ((v (pvec-ref (pvec-ref rows (fx+ start i)) c))
-               (x (match v ((s/DwValBool b) (if b 1 0)) (_ 0))))
-          (fill-bool rows c nullable start (fx+ i 1) (put-u8 out i x)
-                     (if (and nullable (s/dw-val-null-p v)) (clear-null bm i n) bm))))))
 
   ;; Gather bytes directly into the final offsets and prefix buffers. No intermediate pvec of strings.
   (def- fill-str ((is-bytes bool) (rows (pvec (pvec s/DwVal))) (c i64) (nullable bool) (start i64)
                   (i i64) (n i64) (off i64) (offs !i64-vec) (pfx !i64-vec) (acc (list str)) (bm !i64-vec)) -> DwColChunk
     (if (fx>= i n)
-      (let ((os (i64-vec-set offs n off)) (bs (bytes-concat (reverse acc))) (valid (validity bm)))
+      (let ((os (i64-vec-set offs n off)) (bs (bytes-concat (reverse acc))) (valid (dw-validity bm)))
         (if is-bytes (ChunkBytes os bs valid) (ChunkStrView os bs pfx valid)))
       (let* ((v (pvec-ref (pvec-ref rows (fx+ start i)) c)) (st (val->str v)))
         (fill-str is-bytes rows c nullable start (fx+ i 1) n (fx+ off (len st))
                   (put-i64 offs i off) (put-i64 pfx i (s/dw-str-prefix7 st)) (cons st acc)
-                  (if (and nullable (s/dw-val-null-p v)) (clear-null bm i n) bm)))))
+                  (if (and nullable (s/dw-val-null-p v)) (dw-valid-clear bm i n) bm)))))
 
   ;; Build all columns [c..ncols) for a single chunk covering rows[start..start+n).
   (def- build-chunk-cols ((sc s/DwSchema) (rows (pvec (pvec s/DwVal))) (sdicts (list (? (pair (pvec str) (map str i64)))))

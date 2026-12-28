@@ -31,6 +31,9 @@
 (import dw.ref_eval :as re)
 (import dw.aql_exec_vec :as av)
 (import dw.db_bridge :as dwb)
+(import dw.codec_csv :as csv)
+;; Unused here. The names of macro-generated definitions are global, so this checks that all three load together.
+(import dw.codec_nimble)
 (import dw.db_cdc_actor :as cdc)
 (import dw.exec_window :as ew)
 (import dw_test_helpers :as th)
@@ -1586,6 +1589,166 @@
               (and cdc-ok dist-ok win-part-ok dec-join-ok win-big-ok bs-big-err bs-ok hll-big-ok
                    mlb-oob-ok mlb-nonfix-ok mlb-ivf-ok mlb-ivf-nonfix-ok dex-sh-ok))))
 
+;; Rows i..n of table (id, v real nullable, t text, b bool nullable, x bytes) with primary keys k0 + step * i, as the
+;; stored row and as the values the warehouse must hold.
+(def- brow ((i i64) (id i64)) -> (pair (vec dbt/DbVal) (list s/DwVal))
+  (let* ((z (fxmod i 13)) (r (f64* 0.5 (f64 i))) (tx (cat "t" (str (fxmod i 97)))) (bs (cat (bytes-u32 i) "z")) (b (fx= (fxand i 3) 1)))
+    (cons (vec (dbt/DbInt id) (case z (4 (dbt/DbNull)) (5 (dbt/DbInt i)) (else (dbt/DbReal r))) (dbt/DbText tx) (if (fx= z 7) (dbt/DbNull) (dbt/DbBool b)) (dbt/DbBytes bs))
+          (list (s/DwValI64 id) (case z (4 (s/DwValNull)) (5 (s/DwValI64 i)) (else (s/DwValF64 r))) (s/DwValStr tx) (if (fx= z 7) (s/DwValNull) (s/DwValBool b)) (s/DwValBytes bs)))))
+
+;; Ingest n rows whose stored id column is k0 + step * i. The rows are keyed by 1..n, so a negative step gives a snapshot
+;; whose primary keys do not ascend.
+(def- ingest-n ((n i64) (k0 i64) (step i64)) -> (pair (res/Result c/DwTable s/DwErr) (pvec (pvec s/DwVal)))
+  (let* ((sch (dbt/make-tableschema 1 "o" 1 "id"
+                (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'real t "") (dbt/make-coldef "t" 'text nil "")
+                      (dbt/make-coldef "b" 'bool t "") (dbt/make-coldef "x" 'bytes nil "")) nil 'local))
+         (s0 (match (dbst/db-create-table (dbst/db-empty-snap "u") sch) ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (pr (ingest-rows s0 0 n k0 step (pvec-empty))))
+    (cons (match (dwb/dw-db-ingest-snap (s/dw-sbbf-make-table) (car pr) "o") ((res/Err e) (res/Err e)) ((res/Ok r) (res/Ok (car r)))) (cdr pr))))
+
+;; Store rows i..n of `ingest-n` in snap and collect their expected values.
+(def- ingest-rows ((snap dbst/DbSnap) (i i64) (n i64) (k0 i64) (step i64) (acc (pvec (pvec s/DwVal)))) -> (pair dbst/DbSnap (pvec (pvec s/DwVal)))
+  (if (fx>= i n)
+    (cons snap acc)
+    (let* ((r (brow i (fx+ k0 (fx* step i)))))
+      (match (dbst/db-snap-put snap 1 (dbt/make-dbrow (fx+ i 1) (car r)))
+        ((res/Ok s1) (ingest-rows s1 (fx+ i 1) n k0 step (pvec-push acc (s/dw-pvec-from-list (cdr r)))))
+        ((res/Err e) (error (dbt/db-err-msg e)))))))
+
+;; Snapshot ingest builds the stripes that the row-major table builder makes of the expected values, for ascending keys
+;; and for keys that need the full validation, and rejects repeated keys.
+(def- ingest-parity ((ns (list i64)) (step i64)) -> bool
+  (cond
+    ((null ns) (or (fx< step 0) (ingest-parity (list 0 1 2 56 2049) -2)))
+    (t
+     (let* ((pr (ingest-n (car ns) 9 step)) (got (th/ok-or-err (car pr))))
+       (and (equal (c/dwtable-stripes got) (c/dwtable-stripes (c/dw-build-table-from-rows (s/dw-sbbf-make-table) (c/dwtable-schema got) (cdr pr) 4)))
+            (fx= (c/dwtable-total-rows got) (car ns))
+            (ingest-parity (cdr ns) step))))))
+
+;; Repeated keys fail with the error of the full validation.
+(def- ingest-dup () -> bool
+  (match (car (ingest-n 3 9 0)) ((res/Err e) (equal (s/dw-err-msg e) "invalid-arg: duplicate PK in baseline snapshot")) (_ nil)))
+
+;; Table of n rows (id i64, emb f32[1]) in chunks of 100 rows with ids below mi and scores below ms. The scores include
+;; NaNs for an odd ms > 2 and ascend for ms = 40000000.
+(def- emb-table ((n i64) (mi i64) (ms i64)) -> c/DwTable
+  (let ((sc (th/schema-or-die "e" (list (s/make-dwcoldef "id" (s/DwI64) nil) (s/make-dwcoldef "emb" (s/DwFixedF32 1) nil)) "e")))
+    (c/dw-table-from-stripes sc (pvec-push (pvec-empty) (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (emb-chunks 0 n mi ms (pvec-empty)) 0)))))
+
+;; Chunks of `emb-table` from row i on.
+(def- emb-chunks ((i i64) (n i64) (mi i64) (ms i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= i n)
+    acc
+    (let ((m (if (fx> (fx- n i) 100) 100 (fx- n i))))
+      (emb-chunks (fx+ i m) n mi ms
+        (pvec-push acc (c/make-dwchunk m (s/dw-pvec-from-list
+          (list (c/ChunkI64 (emb-ids i 0 m mi (i64-vec-make m 0)) nil) (c/ChunkFixedF32 1 (emb-scores i 0 m ms (f32-vec-make m 0.0)) nil)))))))))
+(def- emb-ids ((o i64) (i i64) (m i64) (mi i64) (d !i64-vec)) -> i64-vec
+  (if (fx>= i m) d (emb-ids o (fx+ i 1) m mi (i64-vec-set d i (fxmod (fx* (fx+ o i) 7919) mi)))))
+(def- emb-scores ((o i64) (i i64) (m i64) (ms i64) (d !f32-vec)) -> f32-vec
+  (if (fx>= i m) d
+    (let ((x (fxmod (fx* (fx+ o i) 48271) ms)))
+      (emb-scores o (fx+ i 1) m ms (f32-vec-set d i (case x (0 -0.0) (1 0.0) (2 (if (fx= (fxand ms 1) 1) (f64/ 0.0 0.0) 2.0)) (3 (f64/ 1.0 0.0)) (else (f64 x))))))))
+
+;; First k entries of xs.
+(def- (firstn a) ((xs (list a)) (k i64)) -> (list a) (if (or (fx<= k 0) (null xs)) nil (cons (car xs) (firstn (cdr xs) (fx- k 1)))))
+
+;; Every bounded top-k equals the prefix of the top-33, which sorts all rows. str tells -0.0 from 0.0.
+(def- topk-prefix ((tbl c/DwTable) (k i64)) -> bool
+  (let* ((q (f32-vec-make 1 1.0)) (top (lambda ((k i64)) -> (list (pair i64 f64)) (th/ok-or-err (mb/dw-ann-topk-filtered tbl 0 1 q nil k)))))
+    (or (fx> k 32) (and (equal (str (funcall top k)) (str (firstn (funcall top 33) k))) (topk-prefix tbl (fx+ k 1))))))
+
+;; `topk-prefix` over 700 rows with scores below each of mss, for unique and for repeated ids.
+(def- topk-tables ((mss (list i64))) -> bool
+  (or (null mss) (and (topk-prefix (emb-table 700 1000003 (car mss)) 1) (topk-prefix (emb-table 700 39 (car mss)) 1) (topk-tables (cdr mss)))))
+
+;; NaNs of one id differ in their bits only, so compare the bits of the top-k scores with those of the full sort.
+(def- topk-nan-bits ((k i64)) -> bool
+  (let* ((sc (th/schema-or-die "e" (list (s/make-dwcoldef "id" (s/DwI64) nil) (s/make-dwcoldef "emb" (s/DwFixedF32 1) nil)) "e"))
+         (tbl (th/one-chunk-table sc 300 (list (c/ChunkI64 (i64-vec-make 300 7) nil) (c/ChunkFixedF32 1 (nan-vec 0 (f32-vec-make 300 0.0)) nil))))
+         (bits (lambda ((n i64)) -> str
+                 (let ((xs (firstn (th/ok-or-err (mb/dw-ann-topk-filtered tbl 0 1 (f32-vec-make 1 1.0) nil n)) k)))
+                   (bytes-from-tvec (f64-vec-from-list (map-snd xs)) 0 k)))))
+    (equal (funcall bits k) (funcall bits 300))))
+(def- nan-vec ((i i64) (d !f32-vec)) -> f32-vec
+  (if (fx>= i 300) d (nan-vec (fx+ i 1) (f32-vec-set d i (bytes-f32-at (bytes-u32 (fx+ 2143289344 (fx* i 64))) 0)))))
+(def- map-snd ((xs (list (pair i64 f64)))) -> (list f64) (if (null xs) nil (cons (cdr (car xs)) (map-snd (cdr xs)))))
+
+;; Numeric value of a cell as `dw-table-export-f32-matrix` defines it.
+(def- cell-num ((v s/DwVal)) -> f64
+  (match v ((s/DwValI64 x) (f64 x)) ((s/DwValI32 x) (f64 x)) ((s/DwValF64 x) x) ((s/DwValBool b) (if b 1.0 0.0)) (_ 0.0)))
+
+;; Compare the matrix cells from i on with the rows, column (i mod 131 * 3) mod 5 being feature i mod 131.
+(def- export-cells-ok ((m f32-vec) (rows (pvec (pvec s/DwVal))) (i i64)) -> bool
+  (or (fx>= i (f32-vec-len m))
+      (and (f64= (f32-vec-ref m i) (cell-num (pvec-ref (pvec-ref rows (fx/ i 131)) (fxmod (fx* (fxmod i 131) 3) 5)))) (export-cells-ok m rows (fx+ i 1)))))
+(def- feat-131 ((i i64) (acc (pvec i64))) -> (pvec i64) (if (fx>= i 131) acc (feat-131 (fx+ i 1) (pvec-push acc (fxmod (fx* i 3) 5)))))
+
+;; Columnar snapshot ingest, bounded top-k and columnar matrix export against their references.
+(def- test-bridge-kernels () -> bool
+  (let* ((pr (ingest-n 2300 0 1)) (m (mb/dw-table-export-f32-matrix (th/ok-or-err (car pr)) (feat-131 0 (pvec-empty)))))
+    (and (ingest-parity (list 0 1 2 55 56 57 2048 2049 5000) 3) (ingest-dup)
+         (topk-tables (list 1000 1001 9 10 2 40000000))
+         (topk-prefix (emb-table 5 100 50) 1) (topk-nan-bits 3) (topk-nan-bits 20)
+         (fx= (mb/dwmltensor-dim m) 131) (fx= (f32-vec-len (mb/dwmltensor-data m)) 301300) (export-cells-ok (mb/dwmltensor-data m) (cdr pr) 0))))
+
+;; A tombstone at (5, 7) hides the rows of its key written strictly before it, by transaction and then by sequence, and
+;; keeps those at the watermark and after it, and other keys. A row is (id, 100 * tx + seq).
+(def- test-merge-watermark () -> bool
+  (let* ((sc (th/ok-or-err (s/dw-make-schema "m" (s/dw-pvec-from-list (list (s/make-dwcoldef "id" (s/DwI64) nil) (s/make-dwcoldef "v" (s/DwI64) nil)))
+               (s/dw-pvec-from-list (list 0)))))
+         (row (lambda ((id i64) (tx i64) (sq i64)) -> dwb/DwCdcRow
+                (dwb/make-dwcdcrow (s/dw-pvec-from-list (list (s/DwValI64 id) (s/DwValI64 (fx+ (fx* tx 100) sq)))) tx sq)))
+         (pk (th/ok-or-err (f/dw-pk-encode-canonical sc (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI64 0))))))
+         (rows (list (funcall row 1 4 8) (funcall row 1 5 6) (funcall row 1 5 7) (funcall row 1 5 8) (funcall row 1 6 0) (funcall row 2 1 1))))
+    (th/expect-got "merge-watermark" "" (th/rows-str (th/ok-or-err (dwb/dw-cdc-merge-on-read sc rows (s/dw-pvec-from-list (list (f/make-dwdelentry pk 5 7))))) "")
+      "[1,507][1,508][1,600][2,101]")))
+
+;; Check the outcome of parsing CSV records of (i64, text) with n cells of 4 MiB between the records before and after them:
+;; the row count, the error or the raised message.
+(def- csv-big-text ((before str) (n i64) (after str) (want str)) -> bool !try
+  (let* ((sc (th/schema-or-die "b" (list (s/make-dwcoldef "a" (s/DwI64) nil) (s/make-dwcoldef "t" (s/DwStrView) nil)) "b"))
+         (cell (cat "1," (th/repeat-str "0123456789abcdef" 262144) "\n"))
+         (txt (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-new 64) before) (th/repeat-str cell n)) after)))
+         (r (res/from-try (xa-try (lambda () -> (res/Result c/DwTable s/DwErr) (csv/dw-csv-parse-table (s/dw-sbbf-make-table) sc txt nil 44))))))
+    (th/expect-got "csv-text-cap" (cat (str (len before)) " " (str n) " " (str (len after)))
+      (match r
+        ((res/Err e) (cat "raise " e))
+        ((res/Ok r1) (match r1 ((res/Err e) (s/dw-err-msg e)) ((res/Ok tbl) (str (c/dwtable-total-rows tbl))))))
+      want)))
+
+;; One column chunk holds at most 64 MiB of text. More raises an error, but only when no record of the file is bad, in the
+;; same chunk or in a later one. Later chunks are free to hold more.
+(def- test-csv-text-cap () -> bool !try
+  (let ((cap "raise String length limit exceeded (limit 67108864 bytes)\n") (bad "type-error: non-digit in integer: x")
+        (fill (th/repeat-str "2,\n" 2048)))
+    (and (csv-big-text "" 16 "" "16") (csv-big-text "" 16 "2,\n" "17") (csv-big-text "" 16 "2,b\n" cap)
+         (csv-big-text "" 16 "2,\"\"\"\"\n" cap) (csv-big-text "" 17 "" cap) (csv-big-text fill 16 "" "2064")
+         (csv-big-text "x,\n" 17 "y,\n" bad) (csv-big-text "" 17 "x,b\n" bad) (csv-big-text "" 17 fill cap)
+         (csv-big-text "" 17 (cat fill "x,b\n") bad) (csv-big-text "" 17 (cat fill "2\n") "corrupt: CSV column count mismatch"))))
+
+;; Column loops without and with a check, whose parameters share the names that the loop binds for itself.
+(c/dw-def-col-loop col-loop-names ((n i64) (out i64) (bm i64)) (n out bm) !i64-vec i64-vec-len i64-vec-set c/ChunkI64 n (fx= out i) (fx+ x (fx- out bm)) t)
+(c/dw-def-col-loop col-loop-names-ok ((n i64) (out i64) (bm i64)) (n out bm) !i64-vec i64-vec-len i64-vec-set c/ChunkI64 n (fx= out i)
+  (fx+ x (fx- out bm)) (fx= v (fx+ n (fx- out bm))))
+
+;; Count an evaluation of the argument bm by a byte in the file log.
+(def- counted-bm ((log str) (bm i64-vec)) -> i64-vec (!fs) (progn (append-file log ".") bm))
+
+;; Values of a column of two integers without NULLs.
+(def- two-cells ((ch (? c/DwColChunk))) -> str
+  (match ch ((c/ChunkI64 d nil) (cat (str (i64-vec-len d)) ":" (str (i64-vec-ref d 0)) "," (str (i64-vec-ref d 1)))) (_ "other")))
+
+;; The macros of dw.column hide none of the caller's names and evaluate the bitmap once, whether it is empty or full.
+(def- test-column-macros ((wdir str)) -> bool (!fs !fs-ro)
+  (let* ((full (c/dw-valid-make-all 60))
+         (l0 (cat wdir "/bm0")) (l1 (cat wdir "/bm1")) (v0 (c/dw-validity (counted-bm l0 (i64-vec-make 0 0)))) (v1 (c/dw-validity (counted-bm l1 full))))
+    (and (th/expect-got "col-loop" "unchecked" (two-cells (col-loop-names 99 7 7 0 (i64-vec-make 2 0) (i64-vec-make 0 0))) "2:99,99")
+         (th/expect-got "col-loop" "checked" (two-cells (col-loop-names-ok 99 7 7 0 (i64-vec-make 2 0) (i64-vec-make 0 0))) "2:99,99")
+         (th/expect-got "dw-validity" "empty" (cat (str (null v0)) (read-file l0)) "t.")
+         (th/expect-got "dw-validity" "full" (cat (str (equal v1 full)) (read-file l1)) "t."))))
+
 ;; Run all 15 adversarial regression suites inside a TMPDIR-aware temp warehouse cleaned up on exit.
 (def main () -> i64 (!io !fs !fs-ro !actors !try !exec)
   (sh/with-temp-dir "alien_dw_r60"
@@ -1596,7 +1759,7 @@
              (p4 (test-stream-q1-and-topn wdir))
              (p4b (test-stream-stale-zonemap wdir))
              (p5 (test-htap-cdc-regressions wdir))
-             (p6 (test-m1c-simd-edges))
+             (p6 (if (and (test-column-macros wdir) (test-bridge-kernels) (test-merge-watermark) (test-csv-text-cap)) (test-m1c-simd-edges) 0))
              (p7 (test-r67-fifo-nonblocking wdir))
              (p8 (test-r67-htap-unique-token wdir))
              (p9 (test-r67-dense-worker-error-lease wdir))
