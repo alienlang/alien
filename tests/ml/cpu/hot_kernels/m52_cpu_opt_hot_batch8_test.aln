@@ -152,11 +152,22 @@
   (golden "colsum" (dl/dlrm-relu-bwd-colsum-ptx-for "sm_80" 'f32) 6765 475763704309602806 205825746996215888)
   (golden "dot" (dl/dlrm-dot-interact-bwd-ptx-for "sm_90" 'bf16) 21264 557353186309329182 912374749802741476))
 
-;; The runner checks both this marker and the returned zero.
-(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+;; The checks that execute inside this process.
+(def- in-process () -> bool (!io !try)
   (test-ir)
   (test-fusion)
-  (test-ptx)
+  (test-ptx))
+
+;; The runner checks both this marker and the returned zero.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (in-process)
   (opt-gate)
   (print "M52_CPU_OPT_HOT_BATCH8_OK")
+  0)
+
+;; Runs only the in-process checks, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 (!io !try)
+  (print "[SKIP] m52 compiler checks: 8 @opt-hot gates not run by this entry, only by main")
+  (in-process)
+  (print "M52_CPU_OPT_HOT_BATCH8_IN_PROCESS_OK")
   0)

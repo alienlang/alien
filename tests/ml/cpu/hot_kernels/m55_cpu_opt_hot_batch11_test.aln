@@ -132,32 +132,51 @@
     (check "image grid" (equal (om/omni-rope-index (oe/omni-config-tiny) '(504 503 503 503 503 500) 2 2)
                                '((0 1 1 1 1 3 0 1 1 2 2 3 0 1 2 1 2 3) (5) (1 2 3 4) -2)))))
 
-;; Compile the real split binding and private planner without the following distributed barrier.
+;; The real split binding and private planner without the following distributed barrier, as a program of its own.
 ;; The public balancing policy alone cannot exercise arbitrary move counts.
-(def- split-pairs ((dir str)) -> bool (!io !fs !fs-ro !exec)
+(def- split-program () -> str !fs-ro
   (let* ((src (read-file "lib/ml/serve_mods/cluster_migrate_70b.aln"))
          (call (string-find src "(take-p " (string-find src "(def mig-rebalance-split! " 0)))
          (barrier (string-find src "(wb0 " call))
          (plan (string-find src "(def- plan-pairs-go " 0))
-         (end (string-find src "\n\n" plan))
-         (file (sh/path-join dir "split.aln")))
+         (end (string-find src "\n\n" plan)))
     (check "split source" (and (fx>= call 0) (fx> barrier call) (fx>= plan 0) (fx> end plan)))
-    (write-file file
-      (cat (sub src plan end) "\n(def- split ((b-total i64) (k-move i64)) (let* (" (sub src call barrier) ") take-p))\n"
-           "(def main () (and (equal (split 8 4) '((4 . 0) (5 . 1) (6 . 2) (7 . 3)))\n"
-           " (equal (split 8 1) '((7 . 0))) (equal (split 4 3) '((1 . 0) (2 . 1) (3 . 2)))\n"
-           " (equal (split 10 3) '((7 . 0) (8 . 1) (9 . 2)))))\n"))
+    (cat (sub src plan end) "\n(def- split ((b-total i64) (k-move i64)) (let* (" (sub src call barrier) ") take-p))\n"
+         "(def main () (and (equal (split 8 4) '((4 . 0) (5 . 1) (6 . 2) (7 . 3)))\n"
+         " (equal (split 8 1) '((7 . 0))) (equal (split 4 3) '((1 . 0) (2 . 1) (3 . 2)))\n"
+         " (equal (split 10 3) '((7 . 0) (8 . 1) (9 . 2)))))\n")))
+
+;; Compile and run the split program.
+(def- split-pairs ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((file (sh/path-join dir "split.aln")))
+    (write-file file (split-program))
     (let* ((r (sh/exec-cmd (list "./build/alien" "--file" file "-O2" "--run" "main" "--json") ""))
            (doc (j/decode (at r 1))))
       (check (cat "split order: " (at r 1) (at r 2))
              (and (fx= (at r 0) 0) (eq (car doc) 'ok) (equal (get (cdr doc) "stdout") "t\n"))))))
 
-;; Run all CPU checks and the standalone optimization gate.
-(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+;; The checks that execute inside this process.
+(def- in-process () -> bool (!io !fs-ro)
   (rows)
   (plans)
-  (sh/with-temp-dir "m55-split" (lambda (dir) (split-pairs dir)))
   (sweep 1)
-  (verify (targets) (sh/run-parallel 4 (jobs (targets))))
+  (check "split program" (fx> (len (split-program)) 0)))
+
+;; Runs the compiler processes, whose flags do not depend on the mode of this file, and checks what they report.
+(def- compiler-checks () -> bool (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "m55-split" (lambda (dir) (split-pairs dir)))
+  (verify (targets) (sh/run-parallel 4 (jobs (targets)))))
+
+;; Run all CPU checks and the standalone optimization gate.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (in-process)
+  (compiler-checks)
   (print "M55_CPU_OPT_HOT_BATCH11_OK")
+  0)
+
+;; Runs only the in-process checks, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 (!io !fs-ro)
+  (print "[SKIP] m55 compiler checks: 8 @opt-hot gates and the split-order probe not run by this entry, only by main")
+  (in-process)
+  (print "M55_CPU_OPT_HOT_BATCH11_IN_PROCESS_OK")
   0)

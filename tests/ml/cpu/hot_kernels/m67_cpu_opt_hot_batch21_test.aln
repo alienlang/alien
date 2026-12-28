@@ -394,9 +394,8 @@
 ;; Exact wire log for the graph, cuBLASLt and checkpoint calls, in order.
 (def- wire-expected () -> (list str) '("PING" "CGRAPH_BEGIN" "CGRAPH_END" "ALLOC f32 12" "ALLOC bool 0" "ALLOC u64 3" "CGRAPH_RUN 4242 1 3" "CGRAPH_RUN 4242 0 2" "CGRAPH_RUN_MANY 4242 0 5" "COPY_INTO 1 2" "GEMM_INTO 1 2 3 4 5 6 1 0" "BMM_INTO 1 2 3 7 4 5 6 0 1" "TBE_FWD 1 2 3 4 5 64 7 128 256 9 1" "TBE_BWD_ADAGRAD 1 2 3 4 5 6 7 8 9 10 11 12 64 7 128 256 9 0 1024 500 0.5 0.001" "DLRM_INTERACT_FWD 1 2 3 4 64 7 128 21" "DLRM_INTERACT_BWD 1 2 3 64 7 128 21" "BIAS_RELU_FWD 1 2 3 64 128 1" "RELU_BIAS_BWD 1 2 3 4 64 128 0" "BCE_FWD_BWD 1 2 3 4 64 2.5" "HINGE_FWD_BWD 1 2 3 4 5 64 0.25" "ADAM_ADVANCE 9 0.9 0.999" "ADAM_STEP 1 2 3 4 9 0.001 0.9 0.999 1.0e-8 0.01 0" "COPY_2D_TO_3D 1 2 64 7 128 3" "COPY_3D_TO_2D 2 1 64 7 128 3" "COPY_2D_SLICE 1 2 64 256 8 128 4 32" "COPY_2D_SLICE 1 2 64 256 8 128 4 32 0.75" "CGRAPH_FREE 4242" "CGRAPH_FREE 999901" "CGRAPH_FREE 999902" "CGRAPH_FREE 999903" "ALLOC f32 999904" "ALLOC f32 999905" "ALLOC f32 999906" "LT_GEMM_PREPARE bias_tf32 1 2 3 4 5 6 1 0 7 0" "LT_GEMM_PREPARE bgrada 1 2 3 4 5 6 0 1 7 0" "LT_GEMM none 1 2 3 4 5 6 1 0 0 0" "LT_GEMM bias 1 2 3 4 5 6 0 0 7 0" "LT_GEMM relu_bias 1 2 3 4 5 6 0 0 7 0" "LT_GEMM gelu_bias 1 2 3 4 5 6 0 0 7 0" "LT_GEMM relu_aux_bias 1 2 3 4 5 6 1 1 7 8" "LT_GEMM gelu_aux_bias 1 2 3 4 5 6 1 1 7 8" "LT_GEMM bgradb 1 2 3 4 5 6 0 1 7 0" "LT_GEMM bgrada 1 2 3 4 5 6 1 0 7 0" "LT_GEMM drelu_bgrad 1 2 3 4 5 6 0 0 7 8" "LT_GEMM dgelu_bgrad 1 2 3 4 5 6 0 0 7 8" "LT_GEMM_ACC_PREPARE silu_bias 1 2 3 4 5 6 7 1 0 8" "LT_GEMM_ACC none 1 2 3 4 5 6 7 0 1 0" "LT_GEMM_ACC bias 1 2 3 4 5 6 7 0 0 8" "LT_GEMM_ACC relu_bias 1 2 3 4 5 6 7 0 0 8" "LT_GEMM_ACC gelu_bias 1 2 3 4 5 6 7 0 0 8" "LT_GEMM none 999901 2 3 4 5 6 0 0 0 0" "LT_GEMM none 999902 2 3 4 5 6 0 0 0 0" "LT_GEMM none 999903 2 3 4 5 6 0 0 0 0" "LT_GEMM_ACC none 999901 2 3 4 5 6 7 0 0 0" "LT_GEMM_ACC none 999903 2 3 4 5 6 7 0 0 0" "EPOCH_PUSH" "EPOCH_POP 0" "EPOCH_PUSH" "EPOCH_POP 0" "EPOCH_PUSH" "EPOCH_POP 0" "EPOCH_PUSH" "EPOCH_POP 0" "EPOCH_PUSH" "EPOCH_POP 0" "EPOCH_PUSH" "EPOCH_POP 0" "EPOCH_PUSH" "EPOCH_POP 0" "EPOCH_PUSH" "EPOCH_POP 0"))
 
-;; Run every check. Hashes cover the whole corpus; the readable checks pin
-;; plans, wire lines, guards and error order directly where a mutant would hide.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+;; The checks that execute inside this process.
+(def- in-process () -> bool (!io !fs !fs-ro !net !exec !actors !try)
   (let ((xs (ptxs)))
     (check "ptx substrings" (ptx-substrings-ok xs))
     (check "sm_90 f32 reduce" (has-all (fd/ffd-reduce-ptx "sm_90" 'f32)
@@ -408,7 +407,10 @@
     '(t ("ALLOC f32 8192 UNINIT" "ALLOC f32 64 UNINIT" "ALLOC bf16 2048 UNINIT" "ALLOC f32 16 UNINIT" "KERNEL_LAUNCH 3 4 2 2 128 1 1 0 13 r:bf16:h:1 r:bf16:h:2 r:bf16:h:3 r:i32:h:4 w:f32:r:0 w:f32:r:1 s:u32:2 s:u32:8 s:u32:2 s:u32:1024 s:u32:4 s:u32:16 s:f32:0.08838834764831845" "KERNEL_LAUNCH 7 8 2 1 256 1 1 0 8 r:f32:r:0 r:f32:r:1 w:bf16:r:2 w:f32:r:3 s:u32:2 s:u32:8 s:u32:128 s:u32:4") (2 3) ("out" "lse") 2 3)))
   (let ((rpc (with-mock! rpc-calls!)) (ckp (with-mock! ckpt-calls!)))
     (check "rpc results" (equal (hs (format-sexp (list (car rpc) (car ckp)))) '(1657 1426609867765656)))
-    (check "wire" (equal (append (cadr rpc) (cadr ckp)) (wire-expected))))
+    (check "wire" (equal (append (cadr rpc) (cadr ckp)) (wire-expected)))))
+
+;; Runs the compiler processes, whose flags do not depend on the mode of this file, and checks what they report.
+(def- compiler-checks () -> bool (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "m67"
     (lambda ((dir str)) -> bool
       (let ((out (run-fp8! dir)))
@@ -419,6 +421,19 @@
         (check "fp8 upload guards" (or (equal out "skipped") (has-in out "((err . \"fp8-lt-upload-bytes: byte length mismatch\") (err . \"fp8-lt-upload-bytes: byte length mismatch\") nil (err . \"fp8-lt-upload-bytes: session is closed\") (ok . 500226))")))
         (check "fp8 open bounds" (or (equal out "skipped") (has-in out "((ok 12345 7 t) (err . \"fp8-lt-open: device-id out of i32 range\") (ok 12345 7 t) (err . \"fp8-lt-open: device-id out of i32 range\") (ok 12345 7 t) (err . \"fp8-lt-open: threads out of i32 range\") (ok 12345 7 t) (err . \"fp8-lt-open: threads out of i32 range\"))")))
         (check "fp8" (or (equal out "skipped") (equal (hs out) '(3090 3615664547955448))))
-        (verify (targets) (sh/run-parallel 2 (jobs dir (targets)))))))
+        (verify (targets) (sh/run-parallel 2 (jobs dir (targets))))))))
+
+;; Run every check. Hashes cover the whole corpus; the readable checks pin
+;; plans, wire lines, guards and error order directly where a mutant would hide.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (in-process)
+  (compiler-checks)
   (print "M67_CPU_OPT_HOT_BATCH21_OK")
+  0)
+
+;; Runs only the in-process checks, for a runner that has already seen main pass in another mode in the same run.
+(def main-in-process () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (print "[SKIP] m67 compiler checks: 8 @opt-hot gates and the FP8 stub library probe not run by this entry, only by main")
+  (in-process)
+  (print "M67_CPU_OPT_HOT_BATCH21_IN_PROCESS_OK")
   0)

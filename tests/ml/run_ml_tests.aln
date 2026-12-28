@@ -504,7 +504,14 @@
     "m45_cpu_opt_hot_batch2_test"
     "m46_cpu_opt_hot_batch3_test"
     "m47_cpu_opt_hot_batch4_test"
-    "m51_cpu_opt_hot_batch7_test"))
+    "m48_cpu_opt_hot_batch5_test"
+    "m50_cpu_opt_hot_batch6_test"
+    "m51_cpu_opt_hot_batch7_test"
+    "m52_cpu_opt_hot_batch8_test"
+    "m53_cpu_opt_hot_batch9_test"
+    "m54_cpu_opt_hot_batch10_test"
+    "m55_cpu_opt_hot_batch11_test"
+    "m67_cpu_opt_hot_batch21_test"))
 
 ;; The name of a suite file: its base name without ".aln".
 (def- suite-name ((file str)) -> str
