@@ -1,0 +1,377 @@
+;;; tests/ml/ffi/cuda_leaves/pure_drivers/bd10_mocks.aln -- Fake CUDA driver of the BD10 suite. It counts calls, records
+;;; launches with the values behind their parameter arrays, and fails calls on request. Module, kernel and device addresses are
+;;; numbers that belong to no host block. A handle that this driver did not return ends the program with status 97.
+
+(module pure_drivers.bd10_mocks
+  (import str :as s)
+  (export mocks-open! mocks-close! reset-mocks! num num! launch-num arm! seen-num attr-value kernel-name? kernel-count-reset! missing! mock mocks-ok?
+          N-LAUNCHES N-LAUNCH-FAIL N-LOADS N-UNLOADS N-ALLOCS N-FREES N-SYNCS N-TMAPS N-ATTRS N-DEV-ATTRS N-ALLOC-FAIL N-FREE-FAIL
+          N-TMAP-FAIL N-ATTR-FAIL N-SMS N-ATTR-SEEN N-HIT N-FAIL N-STREAM N-JIT-OPTS N-BAD N-TAG N-TAG-NULL
+          L-FN L-GX L-BX L-SMEM L-EX L-CLUSTER L-ARGC L-ARGS S-FN S-GRID S-BX S-SMEM S-CLUSTER S-EX S-TMAPS S-TMAP S-ARGS
+          F-DEV-ATTR F-LOAD F-UNLOAD F-GET-FN F-SET-ATTR F-ALLOC F-FREE F-SYNC F-TMAP F-LAUNCH F-LAUNCH-PA F-LAUNCH-EX F-PIN-LAUNCH
+          F-PIN-LAUNCH-EX F-PIN-ATTR F-PIN2-LAUNCH F-PIN2-LAUNCH-EX F-PIN2-LOAD F-PIN2-LOAD-FAIL F-PIN3-LAUNCH F-PIN3-ATTR-FAIL)
+
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-ptr)) -> c-ptr)
+  (extern-c c-write "write" ((fd i32) (s c-str) (n u64)) -> i64)
+  (extern-c c-exit "_exit" ((status i32)) -> void)
+  (extern-c cell-set "bd10_cell_set" ((p c-ptr)) -> c-ptr)
+  (extern-c cell-get "bd10_cell_get" () -> c-ptr)
+
+  ;; ---- State: 64-bit words, then records ----
+
+  ;; Launches so far, and the one that fails.
+  (def N-LAUNCHES () -> i64 0)
+  (def N-LAUNCH-FAIL () -> i64 1)
+  ;; Calls of each kind.
+  (def N-LOADS () -> i64 2)
+  (def N-UNLOADS () -> i64 3)
+  (def N-ALLOCS () -> i64 4)
+  (def N-FREES () -> i64 5)
+  (def N-SYNCS () -> i64 6)
+  (def N-TMAPS () -> i64 7)
+  (def N-ATTRS () -> i64 8)
+  (def N-DEV-ATTRS () -> i64 9)
+  (def- N-FNS () -> i64 10)
+  ;; The call of each kind that fails, counted from 0, or -1.
+  (def N-ALLOC-FAIL () -> i64 11)
+  (def N-FREE-FAIL () -> i64 12)
+  (def N-TMAP-FAIL () -> i64 13)
+  (def N-ATTR-FAIL () -> i64 14)
+  ;; Compute units of the device, and the next address to allocate.
+  (def N-SMS () -> i64 15)
+  (def- N-NEXT () -> i64 16)
+  ;; Attribute values that the pin mocks have seen. They are at R-ATTR.
+  (def N-ATTR-SEEN () -> i64 17)
+  ;; The pinned launch: launches since arm!, the one to record, and whether pinned launches fail.
+  (def N-HIT () -> i64 18)
+  (def- N-SLOT () -> i64 19)
+  (def N-FAIL () -> i64 20)
+  ;; Its stream, the options of the last module load, and launches with a wrong block or extra options.
+  (def N-STREAM () -> i64 21)
+  (def N-JIT-OPTS () -> i64 22)
+  (def N-BAD () -> i64 23)
+  ;; Library handles that dlsym answers itself: one with this driver's functions and one with none.
+  (def N-TAG () -> i64 24)
+  (def N-TAG-NULL () -> i64 25)
+  ;; Callbacks that began, and that returned.
+  (def- N-ENTERED () -> i64 26)
+  (def- N-LEFT () -> i64 27)
+
+  ;; Record areas, as word offsets: 16 launches, the pinned launch, attribute values, function pointers, then texts of 48 bytes:
+  ;; 16 kernel names, the missing kernel, and the parameter kinds of the pinned launch.
+  (def- R-LAUNCH () -> i64 32)
+  (def- R-SEEN () -> i64 480)
+  (def- R-ATTR () -> i64 512)
+  (def- R-MOCK () -> i64 528)
+  (def- R-NAMES () -> i64 560)
+  (def- R-MISSING () -> i64 656)
+  (def- R-KINDS () -> i64 662)
+  (def- WORDS () -> i64 668)
+
+  ;; Words of a recorded launch: kernel, grid, block, shared memory, launched by cuLaunchKernelEx, cluster width, parameters.
+  (def L-FN () -> i64 0)
+  (def L-GX () -> i64 1)
+  (def L-BX () -> i64 4)
+  (def L-SMEM () -> i64 5)
+  (def L-EX () -> i64 7)
+  (def L-CLUSTER () -> i64 8)
+  (def L-ARGC () -> i64 9)
+  (def L-ARGS () -> i64 10)
+  ;; Words of the pinned launch. Its parameters are split into tensor maps and values.
+  (def S-FN () -> i64 0)
+  (def S-GRID () -> i64 1)
+  (def S-BX () -> i64 4)
+  (def S-SMEM () -> i64 5)
+  (def S-CLUSTER () -> i64 6)
+  (def S-EX () -> i64 7)
+  (def S-TMAPS () -> i64 8)
+  (def S-TMAP () -> i64 9)
+  (def S-ARGS () -> i64 14)
+
+  ;; An integer that fits in a fixnum. A larger one is an error.
+  (def- small ((v any)) -> i64 (fx+ v 0))
+  (def- w-get ((w int) (i i64)) -> int !ffi (ffi-read-u64 w (fx* i 8)))
+  (def- w-set! ((w int) (i i64) (v int)) -> bool !ffi (ffi-write-u64 w (fx* i 8) (if (< v 0) (+ v 18446744073709551616) v)) t)
+  ;; Add 1 to word i and return what it was.
+  (def- post-inc! ((w int) (i i64)) -> int !ffi (let ((v (w-get w i))) (w-set! w i (+ v 1)) v))
+  ;; Whether word i, which may be -1, is v.
+  (def- word-is? ((w int) (i i64) (v int)) -> bool !ffi (= (w-get w i) v))
+
+  ;; Read and write a counter from the checks. A failing call number of -1 reads as 2^64 - 1.
+  (def num ((i i64)) -> int !ffi (w-get (cell-get) i))
+  (def num! ((i i64) (v int)) -> bool !ffi (w-set! (cell-get) i v))
+  ;; Word i of recorded launch n, and of the pinned launch.
+  (def launch-num ((n i64) (i i64)) -> int !ffi (w-get (cell-get) (fx+ (R-LAUNCH) (fx+ (fx* n 28) i))))
+  (def seen-num ((i i64)) -> int !ffi (w-get (cell-get) (fx+ (R-SEEN) i)))
+  ;; Attribute value number i that a pin mock saw.
+  (def attr-value ((i i64)) -> int !ffi (w-get (cell-get) (fx+ (R-ATTR) i)))
+  (def- text-at ((w int) (i i64)) -> int (+ w (fx* i 8)))
+  (def- put-text! ((p int) (x str)) -> bool !ffi
+    (if (fx> (len x) 47) (error "bd10 mocks: text too long") nil)
+    (if (fx> (len x) 0) (ffi-write-bytes p (len x) x) nil)
+    (ffi-write-u8 p (len x) 0)
+    t)
+  (def- get-text ((p int)) -> str !ffi (str (or (ffi-read-cstr p 4096) "")))
+  ;; Name of kernel number i of the 16 first lookups.
+  (def- name-of ((w int) (i int)) -> str !ffi (if (and (>= i 0) (< i 16)) (get-text (text-at w (fx+ (R-NAMES) (fx* 6 (small i))))) "?"))
+  ;; Whether the kernel with handle fn was looked up as x.
+  (def kernel-name? ((fn int) (x str)) -> bool !ffi (equal (name-of (cell-get) (- fn 8193)) x))
+  ;; Start counting kernels again.
+  (def kernel-count-reset! () -> bool !ffi (num! (N-FNS) 0))
+  ;; Make the lookup of one kernel fail, or none for "".
+  (def missing! ((x str)) -> bool !ffi (put-text! (text-at (cell-get) (R-MISSING)) x))
+  ;; Record launch number slot from now on, whose parameters have the kinds T tensor map, Q 64 bits and D 32 bits.
+  (def arm! ((kinds str) (slot i64)) -> bool !ffi
+    (let ((w (cell-get)))
+      (put-text! (text-at w (R-KINDS)) kinds)
+      (w-set! w (N-SLOT) slot)
+      (w-set! w (N-HIT) 0)))
+
+  ;; ---- Inside a callback ----
+
+  ;; An error inside a callback would only become its result, so a failure ends the program.
+  (def- hook-check! ((ok bool) (msg str)) -> bool !ffi
+    (if ok t
+      (let ((line (cat "FAIL: fake CUDA driver: " msg "\n"))) (c-write 2 line (len line)) (c-exit 97) nil)))
+  (def- enter! () -> int !ffi (let ((w (cell-get))) (post-inc! w (N-ENTERED)) w))
+  (def- leave! ((w int) (rc i64)) -> i64 !ffi (post-inc! w (N-LEFT)) rc)
+  ;; Whether every callback returned without an error.
+  (def mocks-ok? () -> bool !ffi (= (num (N-ENTERED)) (num (N-LEFT))))
+  ;; rc when call n is the one that word i names.
+  (def- fails ((w int) (i i64) (n int) (rc i64)) -> i64 !ffi (if (word-is? w i n) rc 0))
+
+  ;; ---- Device, modules and kernels ----
+
+  (def- m-dev-attr ((v int) (attr i64) (d i64)) -> i64 !ffi
+    (let ((w (enter!)))
+      (post-inc! w (N-DEV-ATTRS))
+      (ffi-write-i32 v 0 (cond ((fx= attr 75) 10) ((fx= attr 16) (small (w-get w (N-SMS)))) (t 0)))
+      (leave! w 0)))
+  (def- m-load ((m int) (img int) (n i64) (opt int) (val int)) -> i64 !ffi
+    (let ((w (enter!)))
+      (if (= img 0) (leave! w 1)
+        (progn (ffi-write-u64 m 0 (+ 4097 (post-inc! w (N-LOADS)))) (leave! w 0)))))
+  ;; A module that was loaded since the last reset.
+  (def- check-module! ((w int) (m int)) -> bool !ffi
+    (hook-check! (and (> m 4096) (<= m (+ 4096 (w-get w (N-LOADS))))) (cat "unknown module " (str m))))
+  (def- m-unload ((m int)) -> i64 !ffi
+    (let ((w (enter!))) (check-module! w m) (post-inc! w (N-UNLOADS)) (leave! w 0)))
+  (def- m-get-fn ((f int) (m int) (name int)) -> i64 !ffi
+    (let* ((w (enter!)) (x (get-text name)) (n (w-get w (N-FNS))))
+      (check-module! w m)
+      (if (equal x (get-text (text-at w (R-MISSING)))) (leave! w 500)
+        (progn
+          (if (< n 16) (put-text! (text-at w (fx+ (R-NAMES) (fx* 6 (small n)))) x) nil)
+          (w-set! w (N-FNS) (+ n 1))
+          (ffi-write-u64 f 0 (+ 8193 n))
+          (leave! w 0)))))
+  (def- m-set-attr ((f int) (attr i64) (val i64)) -> i64 !ffi
+    (let* ((w (enter!)) (n (post-inc! w (N-ATTRS)))) (check-kernel! w f) (leave! w (fails w (N-ATTR-FAIL) n 1))))
+  ;; A kernel that was looked up since the last reset.
+  (def- check-kernel! ((w int) (fn int)) -> bool !ffi
+    (hook-check! (and (> fn 8192) (<= fn (+ 8192 (w-get w (N-FNS))))) (cat "unknown kernel " (str fn))))
+
+  ;; ---- Memory and streams ----
+
+  (def- m-alloc ((p int) (n int)) -> i64 !ffi
+    (let* ((w (enter!)) (k (post-inc! w (N-ALLOCS))) (at-p (w-get w (N-NEXT))))
+      (if (word-is? w (N-ALLOC-FAIL) k)
+        (progn (ffi-write-u64 p 0 0) (leave! w 2))
+        (progn
+          (ffi-write-u64 p 0 at-p)
+          (w-set! w (N-NEXT) (+ at-p (+ (* 256 (/ (+ n 255) 256)) 256)))
+          (leave! w 0)))))
+  (def- m-free ((p int)) -> i64 !ffi
+    (let* ((w (enter!)) (k (post-inc! w (N-FREES)))) (leave! w (fails w (N-FREE-FAIL) k 1))))
+  (def- m-sync ((s int)) -> i64 !ffi (let ((w (enter!))) (post-inc! w (N-SYNCS)) (leave! w 0)))
+
+  ;; cuTensorMapEncodeTiled: the descriptor keeps the address, then type, rank, swizzle and promotion.
+  (def- m-tmap ((o int) (dt i64) (r i64) (p int) (gd int) (gs int) (bx int) (es int) (il i64) (sw i64) (l2 i64) (oob i64)) -> i64 !ffi
+    (let* ((w (enter!)) (n (post-inc! w (N-TMAPS))))
+      (if (word-is? w (N-TMAP-FAIL) n) (leave! w 1)
+        (progn
+          (ffi-memset o 0 128)
+          (ffi-write-u64 o 0 p)
+          (ffi-write-u64 o 8 (+ (* dt 4294967296) (+ (* r 65536) (+ (* sw 256) l2))))
+          (leave! w 0)))))
+
+  ;; ---- Launch records ----
+
+  ;; Store n values from word at-w of the launch record on: 8 bytes behind each parameter from number i.
+  (def- store-params! ((w int) (at-w i64) (p int) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n) t
+      (progn (w-set! w (fx+ at-w i) (ffi-read-u64 (ffi-read-ptr p (fx* i 8)) 0)) (store-params! w at-w p (fx+ i 1) n))))
+  ;; Record launch number n of n-params parameters. A tensor map counts as the address that it starts with.
+  (def- record! ((w int) (n int) (vals (list int)) (p int) (n-params i64)) -> bool !ffi
+    (if (>= n 16) t
+      (let ((r (fx+ (R-LAUNCH) (fx* 28 (small n)))))
+        (ffi-memset (+ w (fx* r 8)) 0 224)
+        (put-words! w r vals)
+        (if (= p 0) t (progn (w-set! w (fx+ r (L-ARGC)) n-params) (store-params! w (fx+ r (L-ARGS)) p 0 n-params))))))
+  (def- put-words! ((w int) (i i64) (vals (list int))) -> bool !ffi
+    (if (null vals) t (progn (w-set! w i (car vals)) (put-words! w (fx+ i 1) (cdr vals)))))
+
+  ;; The launches of FA4: 5 tensor maps and 11 values for the backward kernels, which have the most shared memory, else 3 and 10.
+  (def- m-launch ((fn int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64) (s int) (p int) (e int)) -> i64 !ffi
+    (let* ((w (enter!)) (n (post-inc! w (N-LAUNCHES))))
+      (check-kernel! w fn)
+      (record! w n (list fn gx gy gz bx sm s 0 0) p (if (fx= sm 232448) 16 13))
+      (leave! w (fails w (N-LAUNCH-FAIL) n 700))))
+  ;; The launches of paged attention: the grid and the block tell the number of parameters.
+  (def- m-launch-pa ((fn int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64) (s int) (p int) (e int)) -> i64 !ffi
+    (let* ((w (enter!)) (n (post-inc! w (N-LAUNCHES))))
+      (check-kernel! w fn)
+      (record! w n (list fn gx gy gz bx sm s 0 0) p
+               (cond ((and (fx= bx 64) (fx= gy 1) (fx= gz 1)) 16) ((and (fx> gz 0) (or (fx= bx 64) (fx= bx 128))) 18) (t 10)))
+      (leave! w (fails w (N-LAUNCH-FAIL) n 701))))
+
+  ;; Fields of the configuration of cuLaunchKernelEx, whose layout the runtime asserts: grid, block, shared memory, stream,
+  ;; attributes and their number. The first attribute holds the cluster width at byte 8.
+  (def- cluster-width ((c int)) -> i64 !ffi
+    (let ((attrs (ffi-read-ptr c 40))) (if (and (not (= attrs 0)) (fx= (ffi-read-u32 c 48) 1)) (ffi-read-u32 attrs 8) 0)))
+  (def- m-launch-ex ((c int) (fn int) (p int) (e int)) -> i64 !ffi
+    (let* ((w (enter!)) (n (post-inc! w (N-LAUNCHES))))
+      (check-kernel! w fn)
+      (record! w n (list fn (ffi-read-u32 c 0) (ffi-read-u32 c 4) (ffi-read-u32 c 8) (ffi-read-u32 c 12) (ffi-read-u32 c 24)
+                         (ffi-read-ptr c 32) 1 (cluster-width c)) p 16)
+      (leave! w (fails w (N-LAUNCH-FAIL) n 702))))
+
+  ;; ---- The pinned launch ----
+
+  ;; Split the parameters from number i on by their kinds: tensor map number nt, and value number nv.
+  (def- split-params! ((w int) (kinds str) (p int) (i i64) (nt i64) (nv i64)) -> bool !ffi
+    (if (fx>= i (len kinds)) (w-set! w (fx+ (R-SEEN) (S-TMAPS)) nt)
+      (let ((c (byte kinds i)) (a (ffi-read-ptr p (fx* i 8))))
+        (cond
+          ((fx= c 84)
+           (if (fx< nt 5) (w-set! w (fx+ (fx+ (R-SEEN) (S-TMAP)) nt) (ffi-read-u64 a 0)) nil)
+           (split-params! w kinds p (fx+ i 1) (if (fx< nt 5) (fx+ nt 1) nt) nv))
+          (t (if (fx< nv 18) (w-set! w (fx+ (fx+ (R-SEEN) (S-ARGS)) nv) (if (fx= c 81) (ffi-read-u64 a 0) (ffi-read-u32 a 0))) nil)
+             (split-params! w kinds p (fx+ i 1) nt (fx+ nv 1)))))))
+  ;; Record the launch when it is the armed one. with-stream also keeps its stream.
+  (def- pin! ((w int) (vals (list int)) (p int) (s int) (with-stream bool)) -> bool !ffi
+    (check-kernel! w (car vals))
+    (let ((hit (word-is? w (N-SLOT) (w-get w (N-HIT)))))
+      (if (and hit with-stream) (w-set! w (N-STREAM) s) nil)
+      (post-inc! w (N-HIT))
+      (if hit
+        (progn
+          (ffi-memset (+ w (fx* (R-SEEN) 8)) 0 256)
+          (put-words! w (R-SEEN) vals)
+          (split-params! w (get-text (text-at w (R-KINDS))) p 0 0 0))
+        t)))
+  (def- pin-result ((w int)) -> i64 !ffi (leave! w (if (= (w-get w (N-FAIL)) 0) 0 7)))
+  (def- p-launch ((fn int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64) (s int) (p int) (e int)) -> i64 !ffi
+    (let ((w (enter!))) (pin! w (list fn gx gy gz bx sm 0 0) p s nil) (pin-result w)))
+  (def- p2-launch ((fn int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64) (s int) (p int) (e int)) -> i64 !ffi
+    (let ((w (enter!))) (pin! w (list fn gx gy gz bx sm 0 0) p s t) (pin-result w)))
+  ;; Also counts launches with another block than one row and layer, or with extra options.
+  (def- p3-launch ((fn int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64) (s int) (p int) (e int)) -> i64 !ffi
+    (let ((w (enter!)))
+      (if (and (fx= by 1) (fx= bz 1) (= e 0)) nil (post-inc! w (N-BAD)))
+      (pin! w (list fn gx gy gz bx sm 0 0) p s t)
+      (pin-result w)))
+  (def- pin-ex! ((w int) (c int) (fn int) (p int) (with-stream bool)) -> i64 !ffi
+    (pin! w (list fn (ffi-read-u32 c 0) (ffi-read-u32 c 4) (ffi-read-u32 c 8) (ffi-read-u32 c 12) (ffi-read-u32 c 24) (cluster-width c) 1)
+          p (ffi-read-ptr c 32) with-stream)
+    (pin-result w))
+  (def- p-launch-ex ((c int) (fn int) (p int) (e int)) -> i64 !ffi (pin-ex! (enter!) c fn p nil))
+  (def- p2-launch-ex ((c int) (fn int) (p int) (e int)) -> i64 !ffi (pin-ex! (enter!) c fn p t))
+  ;; Keeps the first 16 attribute values.
+  (def- p-attr ((f int) (a i64) (v i64)) -> i64 !ffi
+    (let* ((w (enter!)) (n (w-get w (N-ATTR-SEEN))))
+      (check-kernel! w f)
+      (if (< n 16) (progn (w-set! w (fx+ (R-ATTR) (small n)) v) (w-set! w (N-ATTR-SEEN) (+ n 1))) nil)
+      (leave! w (fails w (N-ATTR-FAIL) n 1))))
+
+  ;; ---- Loads and lookups of the later pins ----
+
+  (def- p2-load ((m int) (img int) (n i64) (opt int) (val int)) -> i64 !ffi (num! (N-JIT-OPTS) n) (m-load m img n opt val))
+  ;; Fails with a log of the JIT compiler, whose buffer is the first of the two options.
+  (def- p2-load-fail ((m int) (img int) (n i64) (opt int) (val int)) -> i64 !ffi
+    (let ((w (enter!)))
+      (if (and (fx= n 2) (fx= (ffi-read-i32 opt 0) 5)) (put-text! (ffi-read-ptr val 0) "LOG7") nil)
+      (leave! w 218)))
+  (def- p3-attr-fail ((v int) (a i64) (d i64)) -> i64 !ffi (let ((w (enter!))) (ffi-write-i32 v 0 0) (leave! w 3)))
+
+  ;; dlsym as the runtime sees it: two handles belong to this driver, and libdl answers for the others.
+  (def- fake-dlsym ((h int) (name int)) -> int !ffi
+    (let ((w (cell-get)))
+      (cond
+        ((= h (w-get w (N-TAG-NULL))) 0)
+        ((= h (w-get w (N-TAG)))
+         (let ((x (get-text name)))
+           (cond ((equal x "cuTensorMapEncodeTiled") (mock (F-TMAP)))
+                 ((equal x "cuFuncSetAttribute") (mock (F-PIN-ATTR)))
+                 ((equal x "cuLaunchKernelEx") (mock (F-PIN2-LAUNCH-EX)))
+                 (t 0))))
+        (t (c-dlsym h name)))))
+  (export-c "bd10_dlsym" fake-dlsym ((h c-ptr) (name c-ptr)) -> c-ptr)
+
+  ;; ---- Function pointers ----
+
+  (def F-DEV-ATTR () -> i64 0)
+  (def F-LOAD () -> i64 1)
+  (def F-UNLOAD () -> i64 2)
+  (def F-GET-FN () -> i64 3)
+  (def F-SET-ATTR () -> i64 4)
+  (def F-ALLOC () -> i64 5)
+  (def F-FREE () -> i64 6)
+  (def F-SYNC () -> i64 7)
+  (def F-TMAP () -> i64 8)
+  (def F-LAUNCH () -> i64 9)
+  (def F-LAUNCH-PA () -> i64 10)
+  (def F-LAUNCH-EX () -> i64 11)
+  (def F-PIN-LAUNCH () -> i64 12)
+  (def F-PIN-LAUNCH-EX () -> i64 13)
+  (def F-PIN-ATTR () -> i64 14)
+  (def F-PIN2-LAUNCH () -> i64 15)
+  (def F-PIN2-LAUNCH-EX () -> i64 16)
+  (def F-PIN2-LOAD () -> i64 17)
+  (def F-PIN2-LOAD-FAIL () -> i64 18)
+  (def F-PIN3-LAUNCH () -> i64 19)
+  (def F-PIN3-ATTR-FAIL () -> i64 20)
+
+  ;; The C function pointer of mock i.
+  (def mock ((i i64)) -> int !ffi (w-get (cell-get) (fx+ (R-MOCK) i)))
+
+  ;; cuLaunchKernel has the same type in every mock.
+  (defmacro launch-ptr (f)
+    `(ffi-callback ,f ((fn c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (s c-ptr) (p c-ptr) (e c-ptr)) -> i32))
+  (defmacro launch-ex-ptr (f) `(ffi-callback ,f ((c c-ptr) (fn c-ptr) (p c-ptr) (e c-ptr)) -> i32))
+  (defmacro load-ptr (f) `(ffi-callback ,f ((m c-ptr) (img c-ptr) (n u32) (opt c-ptr) (val c-ptr)) -> i32))
+  (defmacro attr-ptr (f) `(ffi-callback ,f ((f c-ptr) (a i32) (v i32)) -> i32))
+  (def- all-mocks () -> (list int) !ffi
+    (list
+      (ffi-callback m-dev-attr ((v c-ptr) (attr i32) (d i32)) -> i32) (load-ptr m-load) (ffi-callback m-unload ((m c-ptr)) -> i32)
+      (ffi-callback m-get-fn ((f c-ptr) (m c-ptr) (name c-ptr)) -> i32) (attr-ptr m-set-attr)
+      (ffi-callback m-alloc ((p c-ptr) (n u64)) -> i32) (ffi-callback m-free ((p u64)) -> i32) (ffi-callback m-sync ((s c-ptr)) -> i32)
+      (ffi-callback m-tmap ((o c-ptr) (dt i32) (r u32) (p c-ptr) (gd c-ptr) (gs c-ptr) (bx c-ptr) (es c-ptr) (il i32) (sw i32) (l2 i32)
+                            (oob i32)) -> i32)
+      (launch-ptr m-launch) (launch-ptr m-launch-pa) (launch-ex-ptr m-launch-ex) (launch-ptr p-launch) (launch-ex-ptr p-launch-ex)
+      (attr-ptr p-attr) (launch-ptr p2-launch) (launch-ex-ptr p2-launch-ex) (load-ptr p2-load) (load-ptr p2-load-fail)
+      (launch-ptr p3-launch) (ffi-callback p3-attr-fail ((v c-ptr) (a i32) (d i32)) -> i32)))
+
+  ;; ---- Setup ----
+
+  ;; Forget every call, and let every call succeed on a device with 148 compute units. Only the two library handles stay.
+  (def reset-mocks! () -> bool !ffi
+    (let ((w (cell-get)))
+      (if (mocks-ok?) nil (error "bd10 mocks: a fake driver function failed before the reset"))
+      (ffi-memset w 0 (fx* 8 (N-TAG)))
+      (ffi-memset (+ w (fx* 8 (N-ENTERED))) 0 (fx* 8 (fx- (R-LAUNCH) (N-ENTERED))))
+      (ffi-memset (+ w (fx* 8 (R-LAUNCH))) 0 (fx* 8 (fx- (R-SEEN) (R-LAUNCH))))
+      (put-words! w (N-ALLOC-FAIL) (list -1 -1 -1 -1 148 687200010240))
+      (w-set! w (N-LAUNCH-FAIL) -1)
+      (missing! "")))
+  (def mocks-open! () -> bool !ffi
+    (let ((w (c-calloc (WORDS) 8)) (tags (c-calloc 2 1)))
+      (if (or (= w 0) (= tags 0)) (error "bd10 mocks: out of memory") nil)
+      (cell-set w)
+      (w-set! w (N-TAG) tags)
+      (w-set! w (N-TAG-NULL) (+ tags 1))
+      (put-words! w (R-MOCK) (all-mocks))
+      (reset-mocks!)))
+  (def mocks-close! () -> bool !ffi (c-free (num (N-TAG))) (c-free (cell-get)) (cell-set 0) t))

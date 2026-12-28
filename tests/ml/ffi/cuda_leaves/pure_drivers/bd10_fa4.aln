@@ -1,0 +1,519 @@
+;;; tests/ml/ffi/cuda_leaves/pure_drivers/bd10_fa4.aln -- FlashAttention-4 part of the BD10 driver for sm_100: when the kernels
+;;; load, which kernel, grid and shared memory a request gets, every parameter of each launch, and fallbacks
+;;; (ext/ml/rt_cuda_flash_fa4_sm100.h and rt_w10_flash_leaves.aln).
+
+(module pure_drivers.bd10_fa4
+  (import str :as s)
+  (import pure_drivers.bd10_mocks :as m)
+  (import pure_drivers.bd10_kit :as k)
+  (export test-prepare test-launch test-pins test-pins2 test-pins3)
+
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c kernel-name "w10_fl_fa4_kernel_name" ((i i64) (out c-ptr) (n i64)) -> i64)
+  (extern-c finalize "w10_fl_fa4_finalize_prepare" ((flags i64) (fns i64) (attrs i64)) -> i64)
+  (extern-c precheck "w10_fl_fa4_precheck" ((in c-ptr) (n i64) (det i64)) -> i64)
+  (extern-c state-bits "w10_fl_fa4_pack_state_bits"
+    ((flags i64) (e0 c-ptr) (n0 i64) (e1 c-ptr) (n1 i64) (e2 c-ptr) (n2 i64)) -> i64)
+  (extern-c prepare-gate "w10_fl_fa4_prepare_gate" ((flags i64) (env c-ptr) (n i64)) -> i64)
+  (extern-c fa4-prepare "bd10_fa4_prepare" ((st c-ptr)) -> bool)
+  (extern-c fa4-state "bd10_fa4_get_state" ((st c-ptr) (create bool)) -> c-ptr)
+  (extern-c fa4-shutdown "bd10_fa4_shutdown" ((st c-ptr) (fs c-ptr)) -> void)
+  (extern-c b128-shutdown "bd10_flash_b128_shutdown" ((st c-ptr)) -> void)
+  (extern-c fa4-info "bd10_fa4_info" ((st c-ptr) (ready c-ptr) (bf c-ptr) (fp8 c-ptr) (bwd c-ptr) (b256 c-ptr)) -> void)
+  (extern-c cg2-launches "bd10_fa4_cg2_launches" ((st c-ptr)) -> u64)
+  (extern-c fp8-cg2-launches "bd10_fa4_fp8_cg2_launches" ((st c-ptr)) -> u64)
+  (extern-c try-bf16-fwd "bd10_fa4_try_bf16_fwd"
+    ((st c-ptr) (q u64) (k u64) (v u64) (o u64) (lse u64) (norm u64) (b i32) (hq i32) (hkv i32) (sq i32) (sk i32) (d i32) (scale f32)
+     (causal i32) (bshd i32) (ec c-ptr) (eb c-ptr) (n u64)) -> i32)
+  (extern-c try-fp8-fwd "bd10_fa4_try_fp8_fwd"
+    ((st c-ptr) (q u64) (k u64) (v u64) (o u64) (lse u64) (b i32) (hq i32) (hkv i32) (sq i32) (sk i32) (d i32) (qk f32) (vs f32)
+     (causal i32) (ec c-ptr) (eb c-ptr) (n u64)) -> i32)
+  (extern-c try-bf16-bwd "bd10_fa4_try_bf16_bwd"
+    ((st c-ptr) (q u64) (k u64) (v u64) (dout u64) (norm u64) (delta u64) (dq u64) (dk u64) (dv u64) (b i32) (hq i32) (hkv i32) (sq i32)
+     (sk i32) (d i32) (scale f32) (causal i32) (bshd i32) (ec c-ptr) (eb c-ptr) (n u64)) -> i32)
+
+  ;; ---- Requests ----
+
+  ;; Device address of operand i: 0x100001000, 0x200002000, ...
+  (def- fp ((i i64)) -> int (+ (* (fx+ i 1) 4294967296) (* (fx+ i 1) 4096)))
+  ;; Bits of the scales 0.1 and 0.5.
+  (def- s1 () -> int (k/f32-bits 0.1))
+  (def- s2 () -> int (k/f32-bits 0.5))
+
+  ;; BF16 forward of b sequences and 8 query heads: sq queries, 512 keys.
+  (def- bf16-fwd ((x k/Kit) (b i64) (causal i64) (bshd i64)) -> i64 !ffi
+    (try-bf16-fwd (k/kit-st x) (fp 0) (fp 1) (fp 2) (fp 3) (fp 4) (fp 5) b 8 4 1024 512 128 0.1 causal bshd (k/kit-ec x) (k/kit-eb x) 256))
+  ;; FP8 forward with scales 0.1 and vs.
+  (def- fp8-fwd ((x k/Kit) (b i64) (sq i64) (sk i64) (vs f64) (causal i64)) -> i64 !ffi
+    (try-fp8-fwd (k/kit-st x) (fp 0) (fp 1) (fp 2) (fp 3) (fp 4) b 8 4 sq sk 128 0.1 vs causal (k/kit-ec x) (k/kit-eb x) 256))
+  ;; BF16 backward of 2 sequences: 256 queries and 512 keys.
+  (def- bf16-bwd ((x k/Kit) (causal i64) (bshd i64)) -> i64 !ffi
+    (try-bf16-bwd (k/kit-st x) (fp 0) (fp 1) (fp 2) (fp 3) (fp 4) (fp 5) (fp 6) (fp 7) (fp 8) 2 8 4 256 512 128 0.1 causal bshd (k/kit-ec x)
+                  (k/kit-eb x) 256))
+  ;; BF16 backward of one query and one key, without operand number miss.
+  (def- small-bwd ((x k/Kit) (miss i64)) -> i64 !ffi
+    (try-bf16-bwd (k/kit-st x) (fp 0) (fp 1) (fp 2) (fp 3) (fp-unless 4 miss) (fp-unless 5 miss) (fp-unless 6 miss) (fp-unless 7 miss)
+                  (fp-unless 8 miss) 2 8 4 1 1 128 0.1 1 1 (k/kit-ec x) (k/kit-eb x) 256))
+  (def- fp-unless ((i i64) (miss i64)) -> int (if (fx= i miss) 0 (fp i)))
+
+  ;; ---- State ----
+
+  (def- prepare ((x k/Kit)) -> bool !ffi (fa4-prepare (k/kit-st x)))
+  (def- fs-get ((x k/Kit) (fs int) (q str)) -> int !ffi (k/get x fs (cat "RtFlashFa4State." q)))
+  (def- fs-put! ((x k/Kit) (fs int) (q str) (v int)) -> bool !ffi (k/put! x fs (cat "RtFlashFa4State." q) v))
+  (def- on? ((x k/Kit) (fs int) (q str)) -> bool !ffi (not (= (fs-get x fs q) 0)))
+  ;; Handle of kernel i.
+  (def- fn-at ((x k/Kit) (fs int) (i i64)) -> int !ffi (ffi-read-ptr fs (fx+ (k/off x "RtFlashFa4State.fns") (fx* i 8))))
+  (def- launches-at ((x k/Kit) (fs int) (i i64)) -> int !ffi (ffi-read-u64 fs (fx+ (k/off x "RtFlashFa4State.launches") (fx* i 8))))
+  (def- shutdown! ((x k/Kit)) -> bool !ffi (b128-shutdown (k/kit-st x)) t)
+
+  ;; A new session whose state already has the three driver functions that dlsym would find.
+  (def- fresh! ((x k/Kit) (dl int) (launch i64) (attr i64) (launch-ex int)) -> int !ffi
+    (if (= (k/st-get x "flash_b128_state") 0) nil (shutdown! x))
+    (k/init-session! x)
+    (m/reset-mocks!)
+    (m/num! (m/N-ATTR-SEEN) 0)
+    (k/st-put! x "cu.dl_handle" dl)
+    (k/hook! x "cuLaunchKernel" launch)
+    (let ((fs (fa4-state (k/kit-st x) t)))
+      (fs-put! x fs "fn_tmap_encode" (m/mock (m/F-TMAP)))
+      (fs-put! x fs "fn_set_attr" (m/mock attr))
+      (fs-put! x fs "fn_launch_ex" launch-ex)
+      fs))
+
+  ;; Launch counters: ready, then BF16 forward, FP8 forward, BF16 backward and Br=256 launches. ready is -1 when it isn't asked for.
+  (def- info ((x k/Kit) (with-ready bool)) -> (list int) !ffi
+    (let ((r (if with-ready (k/raw x 4) 0)) (a (k/raw x 8)) (b (k/raw x 8)) (c (k/raw x 8)) (d (k/raw x 8)))
+      (fa4-info (k/kit-st x) r a b c d)
+      (list (if with-ready (ffi-read-i32 r 0) -1) (ffi-read-u64 a 0) (ffi-read-u64 b 0) (ffi-read-u64 c 0) (ffi-read-u64 d 0))))
+
+  (def- seen-fn? ((x k/Kit) (fs int) (i i64)) -> bool !ffi (= (m/seen-num (m/S-FN)) (fn-at x fs i)))
+  (def- seen? ((i i64) (v int)) -> bool !ffi (= (m/seen-num i) v))
+  ;; Grid, block and shared memory of the pinned launch.
+  (def- shape? ((x int) (y int) (z int) (b int) (smem int)) -> bool !ffi (and (k/grid? x y z b) (seen? (m/S-SMEM) smem)))
+  (def- fps ((is (list i64))) -> (list int) (if (null is) nil (cons (fp (car is)) (fps (cdr is)))))
+
+  (def- names () -> (list str)
+    (list "fa4_fwd_bf16_bhsd_d128" "fa4_fwd_bf16_bshd_d128" "fa4_fwd_bf16_bhsd_b256_d128" "fa4_fwd_bf16_bshd_b256_d128"
+          "fa4_fwd_fp8_bhsd_d128" "fa4_fwd_fp8_bhsd_b256_d128" "fa4_bwd_bf16_bhsd_d128" "fa4_bwd_bf16_bshd_d128"
+          "fa4_fwd_cg2_bf16_bhsd_d128" "fa4_fwd_cg2_bf16_bshd_d128" "fa4_fwd_cg2_fp8_bhsd_d128"))
+  ;; Parameter kinds: T tensor map, Q 64 bits, D 32 bits.
+  (def- fwd-kinds () -> str "TTTQQQDDDDDDD")
+  (def- fp8-kinds () -> str "TTTQQDDDDDDDD")
+  (def- bwd-kinds () -> str "TTTTTQQQQDDDDDDD")
+  (def- cg2-kinds () -> str "TTTQQQQQQDDDDDDD")
+  (def- cg2-fp8-kinds () -> str "TTTQQQQQDDDDDDDD")
+
+  ;; ---- Part 1: when the kernels load ----
+
+  (def- check-names ((x k/Kit) (buf int) (i i64) (ns (list str))) -> bool !ffi
+    (if (null ns) t
+      (progn
+        (k/ck! x (cat "name of kernel " (str i))
+          (and (fx= (kernel-name i buf 32) (len (car ns))) (equal (str (or (ffi-read-cstr buf 32) "")) (car ns))))
+        (check-names x buf (fx+ i 1) (cdr ns)))))
+  ;; Which kernels are usable, from the kernels found (one bit each) and those whose shared memory the driver accepted.
+  (def- check-ready-bits ((x k/Kit)) -> bool !ffi
+    (k/ck! x "ready without CG2 FP8" (fx= (finalize 7 1023 1023) 7))
+    (k/ck! x "ready with all kernels" (fx= (finalize 7 2047 2047) 15))
+    (k/ck! x "ready without attribute 7" (fx= (finalize 7 2047 1919) 13))
+    (k/ck! x "ready without attribute 6" (fx= (finalize 7 2047 1983) 13))
+    (k/ck! x "ready without attribute 9" (fx= (finalize 7 2047 1535) 3))
+    (k/ck! x "ready without attribute 8" (fx= (finalize 7 2047 1791) 3)))
+
+  (def test-prepare ((x k/Kit)) -> bool !ffi
+    (let ((st (k/kit-st x)))
+      (k/setenv! "ALIEN_ML_FA4_SM100" "0")
+      (k/ck! x "turned off by the environment" (and (not (prepare x)) (= (m/num (m/N-DEV-ATTRS)) 0)))
+      (let ((fs (fa4-state st nil))) (k/ck! x "tried and not ready" (and (not (= fs 0)) (on? x fs "tried") (not (on? x fs "ready")))))
+      (shutdown! x)
+      (k/unsetenv! "ALIEN_ML_FA4_SM100")
+      (check-names x (k/raw x 32) 0 (names))
+      (check-ready-bits x)
+      (let ((dl (k/self-library)))
+        (k/ck! x "library of the program" (not (= dl 0)))
+        (let ((fs (fresh! x dl (m/F-LAUNCH-PA) (m/F-SET-ATTR) (m/mock (m/F-LAUNCH-EX)))))
+          (m/missing! "fa4_fwd_cg2_bf16_bshd_d128")
+          (k/ck! x "one CG2 kernel missing unloads the CG2 module"
+            (and (prepare x) (on? x fs "ready") (on? x fs "bwd_ready") (not (on? x fs "cg2_ready")) (= (fs-get x fs "cg2_mod") 0)
+                 (= (m/num (m/N-LOADS)) 2) (= (m/num (m/N-UNLOADS)) 1))))
+        (let ((fs (fresh! x dl (m/F-LAUNCH-PA) (m/F-SET-ATTR) (m/mock (m/F-LAUNCH-EX)))))
+          (m/missing! "fa4_fwd_cg2_fp8_bhsd_d128")
+          (k/ck! x "a missing FP8 CG2 kernel keeps the BF16 ones"
+            (and (prepare x) (on? x fs "ready") (on? x fs "cg2_ready") (not (= (fs-get x fs "cg2_mod") 0)) (= (fn-at x fs 10) 0)
+                 (= (m/num (m/N-UNLOADS)) 0))))
+        (shutdown! x)
+        (k/init-session! x)
+        (m/reset-mocks!)
+        (k/st-put! x "deterministic" 1)
+        (k/ck! x "no backward in deterministic mode"
+          (fx= (try-bf16-bwd st (fp 0) (fp 1) (fp 2) (fp 3) (fp 4) (fp 5) (fp 6) (fp 7) (fp 8) 1 4 4 128 128 128 0.1 0 0 (k/kit-ec x) (k/kit-eb x) 256)
+               0))
+        (k/ck! x "and no state" (and (= (fa4-state st nil) 0) (= (m/num (m/N-DEV-ATTRS)) 0)))
+        (k/init-session! x)
+        (m/reset-mocks!)
+        (k/ck! x "no forward of 127 queries"
+          (fx= (try-bf16-fwd st (fp 0) (fp 1) (fp 2) (fp 3) (fp 4) (fp 5) 1 4 4 127 128 128 0.1 0 0 (k/kit-ec x) (k/kit-eb x) 256) 0))
+        (k/ck! x "and no state for it" (and (= (fa4-state st nil) 0) (= (m/num (m/N-DEV-ATTRS)) 0)))
+        (k/close-library dl))))
+
+  ;; ---- Part 2: recorded launches ----
+
+  (def- check-looked-up ((x k/Kit) (i i64) (ns (list str))) -> bool !ffi
+    (if (null ns) t
+      (progn (k/ck! x (cat "lookup " (str i)) (m/kernel-name? (fx+ 8193 i) (car ns))) (check-looked-up x (fx+ i 1) (cdr ns)))))
+  (def- count? ((i i64) (v int)) -> bool !ffi (= (m/num i) v))
+  ;; Whether the only launch is kernel i of the state, by cuLaunchKernelEx or not, with this shared memory and n parameters.
+  (def- one-launch? ((x k/Kit) (fs int) (i i64) (ex i64) (smem i64) (n i64)) -> bool !ffi
+    (and (count? (m/N-LAUNCHES) 1) (k/launch? 0 (m/L-EX) ex) (k/launch? 0 (m/L-FN) (fn-at x fs i)) (k/launch? 0 (m/L-SMEM) smem)
+         (k/launch? 0 (m/L-ARGC) n)))
+
+  ;; Forward launches by CG2 kernels, and the fallback when the driver refuses a tensor map.
+  (def- check-cg2 ((x k/Kit) (fs int)) -> bool !ffi
+    (m/num! (m/N-LAUNCHES) 0)
+    (let ((before (k/st-get x "cuda_launches")))
+      (k/ck! x "CG2 BF16 forward" (fx= (bf16-fwd x 4 1 1) 1))
+      (k/ck! x "CG2 BF16 launch" (and (one-launch? x fs 9 1 231424 16) (k/launch? 0 (m/L-CLUSTER) 2) (k/launch? 0 (m/L-BX) 384)))
+      (k/ck! x "CG2 BF16 parameters"
+        (k/launch-args? 0 0 (append (fps (list 0 1 2 0 1 2 3 4 5)) (list 4 8 4 1024 512 (s1) 1))))
+      (k/ck! x "CG2 BF16 counters" (and (= (cg2-launches (k/kit-st x)) 1) (= (k/st-get x "cuda_launches") (+ before 1)))))
+    (m/num! (m/N-LAUNCHES) 0)
+    (m/num! (m/N-TMAPS) 0)
+    (m/num! (m/N-TMAP-FAIL) 0)
+    (k/ck! x "forward after a refused tensor map" (fx= (bf16-fwd x 4 0 0) 1))
+    (k/ck! x "by a kernel without a cluster"
+      (and (count? (m/N-LAUNCHES) 1) (k/launch? 0 (m/L-EX) 0) (k/launch? 0 (m/L-ARGC) 13)
+           (or (k/launch? 0 (m/L-FN) (fn-at x fs 0)) (k/launch? 0 (m/L-FN) (fn-at x fs 2)))))
+    (m/num! (m/N-TMAP-FAIL) -1)
+    (m/num! (m/N-LAUNCHES) 0)
+    (k/ck! x "CG2 FP8 forward" (fx= (fp8-fwd x 4 1024 512 0.5 1) 1))
+    (k/ck! x "CG2 FP8 launch" (and (one-launch? x fs 10 1 165888 16) (= (fp8-cg2-launches (k/kit-st x)) 1)))
+    (k/ck! x "CG2 FP8 parameters"
+      (k/launch-args? 0 0 (append (fps (list 0 1 2 0 1 2 3 4)) (list 4 8 4 1024 512 (s1) (s2) 1)))))
+
+  (def- check-plain ((x k/Kit) (fs int)) -> bool !ffi
+    (m/num! (m/N-LAUNCHES) 0)
+    (k/ck! x "FP8 forward" (fx= (fp8-fwd x 1 128 256 0.5 0) 1))
+    (k/ck! x "FP8 launch" (one-launch? x fs 4 0 149504 13))
+    (k/ck! x "FP8 parameters" (k/launch-args? 0 0 (append (fps (list 0 1 2 3 4)) (list 1 8 4 128 256 (s1) (s2) 0))))
+    (m/num! (m/N-LAUNCHES) 0)
+    (m/num! (m/N-TMAPS) 0)
+    (k/ck! x "BF16 backward" (fx= (bf16-bwd x 1 1) 1))
+    (k/ck! x "BF16 backward launch" (and (one-launch? x fs 7 0 232448 16) (count? (m/N-TMAPS) 5) (k/launch? 0 (m/L-BX) 320)))
+    (k/ck! x "BF16 backward parameters"
+      (k/launch-args? 0 0 (append (fps (list 0 1 2 3 6 4 5 7 8)) (list 2 8 4 256 512 (s1) 1))))
+    (k/setenv! "ALIEN_ML_FA4_CG2" "0")
+    (k/setenv! "ALIEN_ML_FA4_B256" "1")
+    (m/num! (m/N-LAUNCHES) 0)
+    (k/ck! x "BF16 forward of 256 rows" (fx= (bf16-fwd x 64 1 0) 1))
+    (k/ck! x "BF16 launch of 256 rows"
+      (and (count? (m/N-LAUNCHES) 1) (k/launch? 0 (m/L-FN) (fn-at x fs 2)) (k/launch? 0 (m/L-SMEM) 199680)))
+    (k/unsetenv! "ALIEN_ML_FA4_CG2")
+    (k/unsetenv! "ALIEN_ML_FA4_B256")
+    (let ((c (info x t)))
+      (k/ck! x "launch counters" (and (= (nth 0 c) 1) (= (nth 1 c) 3) (= (nth 2 c) 2) (= (nth 3 c) 1) (>= (nth 4 c) 1))))
+    (k/setenv! "ALIEN_ML_FA4_BWD" "0")
+    (m/num! (m/N-LAUNCHES) 0)
+    (k/ck! x "backward turned off" (fx= (bf16-bwd x 1 1) 0))
+    (k/ck! x "backward turned off launches nothing" (count? (m/N-LAUNCHES) 0))
+    (k/unsetenv! "ALIEN_ML_FA4_BWD"))
+
+  (def test-launch ((x k/Kit)) -> bool !ffi
+    (let ((dl (k/self-library)))
+      (k/ck! x "library of the program" (not (= dl 0)))
+      (let ((fs (fresh! x dl (m/F-LAUNCH) (m/F-SET-ATTR) (m/mock (m/F-LAUNCH-EX))))
+            (g (+ (k/kit-st x) (+ (k/off x "RtState.cgraphs") (k/size x "RtCudaGraph")))))
+        (k/ck! x "all kernels"
+          (and (prepare x) (on? x fs "ready") (on? x fs "bwd_ready") (on? x fs "cg2_ready") (not (= (fn-at x fs 10) 0))))
+        (check-looked-up x 0 (names))
+        (k/setenv! "ALIEN_ML_FA4_SM100" "0")
+        (let ((n (m/num (m/N-DEV-ATTRS)))) (k/ck! x "ready is remembered" (and (prepare x) (count? (m/N-DEV-ATTRS) n))))
+        (k/unsetenv! "ALIEN_ML_FA4_SM100")
+        (k/unsetenv! "ALIEN_ML_FA4_CG2")
+        (k/unsetenv! "ALIEN_ML_FA4_B256")
+        (k/unsetenv! "ALIEN_ML_FA4_BWD")
+        (check-cg2 x fs)
+        (check-plain x fs)
+        (k/st-put! x "cu.is_capturing" 1)
+        (k/st-put! x "cu.capturing_gid" 1)
+        (k/put! x g "RtCudaGraph.in_use" 1)
+        (k/put! x g "RtCudaGraph.failed_capture" 0)
+        (m/num! (m/N-LAUNCHES) 0)
+        (m/num! (m/N-LAUNCH-FAIL) 0)
+        (k/ck! x "failed backward launch in a capture" (fx= (bf16-bwd x 0 0) -1))
+        (k/ck! x "failed capture and unchanged counter"
+          (and (k/ec=? x "ERR_CUDA") (k/eb-has? x "BF16 bwd") (= (k/get x g "RtCudaGraph.failed_capture") 1) (= (launches-at x fs 2) 1)))
+        (m/num! (m/N-LAUNCH-FAIL) -1)
+        (m/num! (m/N-UNLOADS) 0)
+        (fa4-shutdown (k/kit-st x) fs)
+        (let ((b128 (k/st-get x "flash_b128_state")))
+          (k/put! x b128 "RtFlashB128State.fa4_state" 0)
+          (k/ck! x "shutdown in a capture unloads nothing" (count? (m/N-UNLOADS) 0))
+          (c-free b128)
+          (k/st-put! x "flash_b128_state" 0))
+        (k/close-library dl))))
+
+  ;; ---- Part 3: every parameter by its width ----
+
+  ;; Shared memory that the driver was asked to allow, in kernel order.
+  (def- check-smem ((x k/Kit) (i i64) (vals (list i64))) -> bool !ffi
+    (if (null vals) t
+      (progn (k/ck! x (cat "shared memory of kernel " (str i)) (= (m/attr-value i) (car vals))) (check-smem x (fx+ i 1) (cdr vals)))))
+
+  ;; The leaves that check a request, pack the environment and gate the load.
+  (def- check-leaves ((x k/Kit)) -> bool !ffi
+    (let* ((n (k/size x "W10Fa4TryIn")) (ti (k/zeros x n)) (zero (k/raw x 1)))
+      (fill-operands! ti (k/off x "W10Fa4TryIn.p") 1)
+      (k/put! x ti "W10Fa4TryIn.b" 1)
+      (k/put! x ti "W10Fa4TryIn.hq" 4)
+      (k/put! x ti "W10Fa4TryIn.hkv" 4)
+      (k/put! x ti "W10Fa4TryIn.sq" 127)
+      (k/put! x ti "W10Fa4TryIn.sk" 128)
+      (k/put! x ti "W10Fa4TryIn.d" 128)
+      (k/ck! x "127 queries are too few" (fx= (precheck ti n 0) 0))
+      (k/put! x ti "W10Fa4TryIn.mode" 1)
+      (k/put! x ti "W10Fa4TryIn.sq" 1)
+      (k/put! x ti "W10Fa4TryIn.sk" 15)
+      (k/ck! x "15 keys are too few" (fx= (precheck ti n 0) 0))
+      (ffi-write-u8 zero 0 48)
+      (k/ck! x "state bits with backward turned off" (fx= (state-bits 31 0 0 0 0 zero 1) 4127))
+      (k/ck! x "gate of a tried state" (and (fx= (prepare-gate 7 zero 1) 1) (fx= (prepare-gate 9 zero 1) 0)))
+      (k/ck! x "ready without attribute 7" (fx= (finalize 7 2047 1919) 13))
+      (k/ck! x "ready without attribute 9" (fx= (finalize 7 2047 1535) 3))
+      (k/init-session! x)
+      (k/ck! x "FP8 forward of 15 keys keeps no state"
+        (and (fx= (try-fp8-fwd (k/kit-st x) 1 2 3 4 5 1 4 4 128 15 128 0.1 1.0 0 (k/kit-ec x) (k/kit-eb x) 256) 0)
+             (= (k/st-get x "flash_b128_state") 0)))))
+  (def- fill-operands! ((p int) (o i64) (i i64)) -> bool !ffi
+    (if (fx> i 9) t (progn (ffi-write-u64 p (fx+ o (fx* 8 (fx- i 1))) i) (fill-operands! p o (fx+ i 1)))))
+
+  (def- new! ((x k/Kit) (dl int) (launch-ex int)) -> int !ffi (fresh! x dl (m/F-PIN-LAUNCH) (m/F-PIN-ATTR) launch-ex))
+  ;; Each kernel or attribute that fails takes the kernels that need it out of use.
+  (def- check-failures ((x k/Kit) (dl int)) -> bool !ffi
+    (let* ((ex (m/mock (m/F-PIN-LAUNCH-EX))) (_a (new! x dl ex)) (_b (m/missing! "fa4_bwd_bf16_bshd_d128")))
+      (k/ck! x "missing backward kernel" (and (not (prepare x)) (count? (m/N-UNLOADS) 1)))
+      (let ((fs (new! x dl ex)))
+        (m/num! (m/N-ATTR-FAIL) 5)
+        (k/ck! x "refused attribute 5" (and (not (prepare x)) (count? (m/N-UNLOADS) 1) (not (on? x fs "ready")))))
+      (let ((fs (new! x dl ex)))
+        (m/num! (m/N-ATTR-FAIL) 6)
+        (k/ck! x "refused attribute 6" (and (prepare x) (not (on? x fs "bwd_ready")))))
+      (let ((fs (new! x dl ex)))
+        (m/num! (m/N-ATTR-FAIL) 7)
+        (k/ck! x "refused attribute 7" (and (prepare x) (not (on? x fs "bwd_ready")))))
+      (let ((fs (new! x dl 0))) (k/ck! x "no cuLaunchKernelEx" (and (prepare x) (not (on? x fs "cg2_ready")))))
+      (let ((fs (new! x dl ex)))
+        (k/st-put! x "cu.max_smem_per_block_optin" 232447)
+        (k/ck! x "shared memory one byte short of the backward kernels"
+          (and (prepare x) (not (on? x fs "bwd_ready")) (count? (m/N-ATTR-SEEN) 9)
+               (fx= (try-bf16-bwd (k/kit-st x) (fp 0) (fp 1) (fp 2) (fp 3) (fp 4) (fp 5) (fp 6) (fp 7) (fp 8) 1 4 4 128 128 128 0.1 0 0 (k/kit-ec x)
+                                  (k/kit-eb x) 256) 0))))))
+
+  ;; Launches of the kernels for 256 rows and of the backward kernel, and an error text.
+  (def- pin-plain ((x k/Kit) (fs int)) -> bool !ffi
+    (k/setenv! "ALIEN_ML_FA4_CG2" "0")
+    (k/setenv! "ALIEN_ML_FA4_B256" "1")
+    (m/arm! (fwd-kinds) 0)
+    (k/ck! x "BF16 forward of 256 rows"
+      (and (fx= (bf16-fwd x 64 1 0) 1) (seen-fn? x fs 2) (seen? (m/S-GRID) 148) (seen? (m/S-SMEM) 199680) (seen? (m/S-BX) 320)))
+    (k/ck! x "its tensor maps" (k/tmaps? (fps (list 0 1 2))))
+    (k/ck! x "its parameters" (k/pinned? (append (fps (list 3 4 5)) (list 64 8 4 1024 512 (s1) 1))))
+    (let ((c (info x t))) (k/ck! x "its counters" (and (= (nth 1 c) 1) (= (nth 4 c) 1))))
+    (m/arm! (fp8-kinds) 0)
+    (k/ck! x "FP8 forward of 256 rows"
+      (and (fx= (fp8-fwd x 64 1024 512 0.5 1) 1) (seen-fn? x fs 5) (seen? (m/S-SMEM) 166912) (seen? (m/S-BX) 320)))
+    (k/ck! x "its tensor maps" (k/tmaps? (fps (list 0 1 2))))
+    (k/ck! x "its parameters" (k/pinned? (append (fps (list 3 4)) (list 64 8 4 1024 512 (s1) (s2) 1))))
+    (m/num! (m/N-FAIL) 1)
+    (k/ck! x "failed FP8 launch" (and (fx= (fp8-fwd x 64 1024 512 0.5 1) -1) (k/eb-has? x "sm_100 FP8 fwd launch failed")))
+    (m/num! (m/N-FAIL) 0)
+    (k/unsetenv! "ALIEN_ML_FA4_B256")
+    (k/setenv! "ALIEN_ML_FA4_BWD" "0")
+    (m/arm! (bwd-kinds) 0)
+    (k/ck! x "backward turned off" (and (fx= (bf16-bwd x 1 1) 0) (count? (m/N-HIT) 0)))
+    (k/unsetenv! "ALIEN_ML_FA4_BWD")
+    (m/arm! (bwd-kinds) 0)
+    (k/ck! x "BF16 backward" (and (fx= (bf16-bwd x 1 1) 1) (seen-fn? x fs 7) (seen? (m/S-SMEM) 232448) (seen? (m/S-BX) 320)))
+    (k/ck! x "its tensor maps" (k/tmaps? (fps (list 0 1 2 3 6))))
+    (k/ck! x "its parameters" (k/pinned? (append (fps (list 4 5 7 8)) (list 2 8 4 256 512 (s1) 1))))
+    (k/unsetenv! "ALIEN_ML_FA4_CG2"))
+
+  (def- pin-cg2 ((x k/Kit) (fs int)) -> bool !ffi
+    (m/arm! (cg2-kinds) 0)
+    (k/ck! x "CG2 BF16 forward"
+      (and (fx= (bf16-fwd x 4 1 1) 1) (seen? (m/S-EX) 1) (seen? (m/S-CLUSTER) 2) (seen-fn? x fs 9) (seen? (m/S-SMEM) 231424)))
+    (k/ck! x "its tensor maps" (k/tmaps? (fps (list 0 1 2))))
+    (k/ck! x "its parameters" (k/pinned? (append (fps (list 0 1 2 3 4 5)) (list 4 8 4 1024 512 (s1) 1))))
+    (m/arm! (cg2-fp8-kinds) 0)
+    (k/ck! x "CG2 FP8 forward"
+      (and (fx= (fp8-fwd x 4 1024 512 0.5 1) 1) (seen? (m/S-EX) 1) (seen? (m/S-CLUSTER) 2) (seen-fn? x fs 10) (seen? (m/S-SMEM) 165888)))
+    (k/ck! x "its tensor maps" (k/tmaps? (fps (list 0 1 2))))
+    (k/ck! x "its parameters" (k/pinned? (append (fps (list 0 1 2 3 4)) (list 4 8 4 1024 512 (s1) (s2) 1)))))
+
+  (def test-pins ((x k/Kit)) -> bool !ffi
+    (let ((dl (k/self-library)))
+      (check-leaves x)
+      (check-failures x dl)
+      (let ((fs (fresh! x dl (m/F-PIN-LAUNCH) (m/F-PIN-ATTR) (m/mock (m/F-PIN-LAUNCH-EX)))))
+        (k/ck! x "eleven kernels" (and (prepare x) (count? (m/N-ATTR-SEEN) 11)))
+        (check-smem x 0 (list 165888 165888 199680 199680 149504 166912 232448 232448 231424 231424 165888))
+        (pin-plain x fs)
+        (pin-cg2 x fs))
+      (m/num! (m/N-UNLOADS) 0)
+      (shutdown! x)
+      (k/ck! x "shutdown unloads both modules" (count? (m/N-UNLOADS) 2))
+      (k/close-library dl)))
+
+  ;; ---- Part 4: states that load nothing, streams, error texts and fallbacks ----
+
+  (def- new2! ((x k/Kit) (dl int)) -> int !ffi (fresh! x dl (m/F-PIN2-LAUNCH) (m/F-PIN-ATTR) (m/mock (m/F-PIN2-LAUNCH-EX))))
+
+  (def- check-not-loaded ((x k/Kit) (dl int)) -> bool !ffi
+    (let ((fs (new2! x dl)))
+      (k/st-put! x "cu.is_mock" 1)
+      (k/ck! x "nothing loads on the mock device" (and (not (prepare x)) (not (on? x fs "tried")))))
+    (let ((fs (new2! x dl)))
+      (k/st-put! x "cu.is_capturing" 1)
+      (k/ck! x "nothing loads in a capture" (and (not (prepare x)) (not (on? x fs "tried")))))
+    (let ((fs (new2! x dl)))
+      (fs-put! x fs "fn_set_attr" 0)
+      (k/st-put! x "cu.cuFuncSetAttribute" 0)
+      (k/ck! x "nothing loads without cuFuncSetAttribute" (and (not (prepare x)) (count? (m/N-LOADS) 0) (not (on? x fs "ready"))))
+      (let ((c (info x t)))
+        (k/ck! x "and nobody asks the device again" (and (= (nth 0 c) 0) (not (prepare x)) (count? (m/N-DEV-ATTRS) 3)))))
+    (let ((fs (new2! x dl)))
+      (m/num! (m/N-ATTR-FAIL) 10)
+      (k/ck! x "refused attribute 10" (and (prepare x) (on? x fs "cg2_ready") (= (fn-at x fs 10) 0)))
+      (m/arm! "T" 0)
+      (k/ck! x "FP8 forward without its CG2 kernel" (and (fx= (fp8-fwd x 4 1024 512 0.5 1) 1) (seen? (m/S-EX) 0)))))
+
+  ;; A request with a missing operand is refused before anything loads.
+  (def- check-missing ((x k/Kit) (fs int)) -> bool !ffi
+    (k/ck! x "missing operands"
+      (and (fx= (small-bwd x 4) 0) (fx= (small-bwd x 5) 0) (fx= (small-bwd x 6) 0) (fx= (small-bwd x 7) 0) (fx= (small-bwd x 8) 0) (not (on? x fs "tried"))
+           (fx= (try-bf16-fwd (k/kit-st x) 0 1 1 1 1 1 1 8 4 128 1 128 0.1 1 0 (k/kit-ec x) (k/kit-eb x) 256) 0) (not (on? x fs "tried"))))
+    (k/ck! x "backward of one query" (and (fx= (small-bwd x 0) 1) (on? x fs "tried"))))
+
+  ;; The error text of a failed launch names the kernel.
+  (def- check-tag ((x k/Kit) (tag str) (call (fn () i64 !ffi))) -> bool !ffi
+    (m/arm! "T" 0)
+    (m/num! (m/N-FAIL) 1)
+    (k/ck! x (cat "error text of " tag) (and (fx= (call) -1) (k/eb-has? x (cat "sm_100 " tag " launch failed: 7"))))
+    (m/num! (m/N-FAIL) 0))
+  (def- own-stream? ((x k/Kit)) -> bool !ffi (= (m/num (m/N-STREAM)) (k/st-get x "cu.stream")))
+
+  (def- check-counters ((x k/Kit) (fs int)) -> bool !ffi
+    (m/arm! "T" 0)
+    (k/ck! x "stream of a CG2 launch" (and (fx= (bf16-fwd x 4 1 1) 1) (seen? (m/S-EX) 1) (own-stream? x)))
+    (check-tag x "CG2 BF16 fwd" (lambda () -> i64 (bf16-fwd x 4 1 1)))
+    (check-tag x "CG2 FP8 fwd" (lambda () -> i64 (fp8-fwd x 4 1024 512 0.5 1)))
+    (k/ck! x "CG2 counters"
+      (and (fx= (fp8-fwd x 4 1024 512 0.5 1) 1) (fx= (bf16-fwd x 4 1 1) 1) (= (fp8-cg2-launches (k/kit-st x)) 1) (= (cg2-launches (k/kit-st x)) 2)))
+    (let ((c (info x t)))
+      (k/ck! x "all counters" (and (not (= (nth 0 c) 0)) (= (nth 1 c) 2) (= (nth 2 c) 1) (= (nth 3 c) 1) (= (nth 4 c) 0))))
+    (k/setenv! "ALIEN_ML_FA4_CG2" "0")
+    (m/arm! "T" 0)
+    (k/ck! x "stream of a launch of 256 rows" (and (fx= (bf16-fwd x 64 1 1) 1) (seen-fn? x fs 3) (own-stream? x)))
+    (k/ck! x "FP8 forward of 256 and of 128 rows" (and (fx= (fp8-fwd x 64 1024 512 0.5 1) 1) (fx= (fp8-fwd x 1 128 512 0.5 1) 1)))
+    (let ((c (info x t))) (k/ck! x "counters without CG2" (and (= (nth 1 c) 3) (= (nth 2 c) 3) (= (nth 4 c) 2))))
+    (check-tag x "BF16 fwd" (lambda () -> i64 (bf16-fwd x 64 1 1)))
+    (check-tag x "FP8 fwd" (lambda () -> i64 (fp8-fwd x 64 1024 512 0.5 1)))
+    (check-tag x "BF16 bwd" (lambda () -> i64 (small-bwd x 0)))
+    (k/setenv! "ALIEN_ML_FA4_B256" "0")
+    (m/arm! "T" 0)
+    (k/ck! x "kernels for 256 rows turned off" (and (fx= (bf16-fwd x 64 1 1) 1) (seen-fn? x fs 1)))
+    (k/unsetenv! "ALIEN_ML_FA4_B256")
+    (k/unsetenv! "ALIEN_ML_FA4_CG2")
+    (m/num! (m/N-LAUNCHES) 0)
+    (k/st-put! x "deterministic" 1)
+    (m/arm! "T" 0)
+    (k/ck! x "forward in deterministic mode" (fx= (bf16-fwd x 4 1 1) 1))
+    (k/ck! x "uses no cluster" (seen? (m/S-EX) 0))
+    (k/st-put! x "deterministic" 0))
+
+  ;; A refused attribute of a BF16 CG2 kernel unloads the CG2 module, and requests fall back.
+  (def- check-fallbacks ((x k/Kit) (dl int)) -> bool !ffi
+    (let ((fs (new2! x dl)))
+      (m/num! (m/N-ATTR-FAIL) 8)
+      (k/ck! x "refused attribute 8"
+        (and (prepare x) (on? x fs "ready") (not (on? x fs "cg2_ready")) (= (fs-get x fs "cg2_mod") 0) (count? (m/N-UNLOADS) 1)))
+      (m/arm! "T" 0)
+      (k/ck! x "forward without CG2" (and (fx= (bf16-fwd x 4 1 1) 1) (seen? (m/S-EX) 0) (= (cg2-launches (k/kit-st x)) 0))))
+    (let ((fs (new2! x dl)))
+      (m/num! (m/N-ATTR-FAIL) 9)
+      (k/ck! x "refused attribute 9"
+        (and (prepare x) (on? x fs "ready") (on? x fs "bwd_ready") (not (on? x fs "cg2_ready")) (= (fs-get x fs "cg2_mod") 0) (count? (m/N-UNLOADS) 1)
+             (= (fn-at x fs 8) 0) (= (fn-at x fs 9) 0) (= (fn-at x fs 10) 0)))
+      (m/arm! "T" 0)
+      (k/ck! x "forward by a kernel without a cluster"
+        (and (fx= (bf16-fwd x 4 1 1) 1) (seen? (m/S-EX) 0) (or (seen-fn? x fs 1) (seen-fn? x fs 3)) (= (cg2-launches (k/kit-st x)) 0)))))
+
+  (def test-pins2 ((x k/Kit)) -> bool !ffi
+    (let ((dl (k/self-library)))
+      (check-not-loaded x dl)
+      (let ((fs (new2! x dl)))
+        (check-missing x fs)
+        (check-counters x fs))
+      (check-fallbacks x dl)
+      (shutdown! x)
+      (k/close-library dl)))
+
+  ;; ---- Part 5: functions found by dlsym, and grids ----
+
+  (def test-pins3 ((x k/Kit)) -> bool !ffi
+    (m/num! (m/N-ATTR-SEEN) 0)
+    (m/num! (m/N-BAD) 0)
+    (k/hook! x "cuLaunchKernel" (m/F-PIN3-LAUNCH))
+    (k/st-put! x "cu.dl_handle" (m/num (m/N-TAG-NULL)))
+    (let ((fs (fa4-state (k/kit-st x) t)))
+      (k/ck! x "library without the functions"
+        (and (not (prepare x)) (= (fs-get x fs "fn_set_attr") (m/mock (m/F-SET-ATTR))) (= (fs-get x fs "fn_tmap_encode") 0)
+             (= (fs-get x fs "fn_launch_ex") 0))))
+    (shutdown! x)
+    (k/st-put! x "cu.dl_handle" (m/num (m/N-TAG)))
+    (k/st-put! x "cu.cuFuncSetAttribute" 0)
+    (let ((fs (fa4-state (k/kit-st x) t)))
+      (k/ck! x "library with the functions"
+        (and (prepare x) (= (fs-get x fs "fn_tmap_encode") (m/mock (m/F-TMAP))) (= (fs-get x fs "fn_set_attr") (m/mock (m/F-PIN-ATTR)))
+             (= (fs-get x fs "fn_launch_ex") (m/mock (m/F-PIN2-LAUNCH-EX))) (on? x fs "cg2_ready") (on? x fs "bwd_ready")))
+      (check-backward-grids x fs)
+      (check-forward-grids x fs))
+    (shutdown! x)
+    (k/ck! x "one block row and layer, and no extra options" (count? (m/N-BAD) 0)))
+
+  ;; causal and the layout are separate: causal reaches the kernel, and the layout selects it.
+  (def- check-backward-grids ((x k/Kit) (fs int)) -> bool !ffi
+    (m/arm! (bwd-kinds) 0)
+    (k/ck! x "causal backward, heads first" (and (fx= (bf16-bwd x 1 0) 1) (seen-fn? x fs 6)))
+    (k/ck! x "its grid" (shape? 4 16 1 320 232448))
+    (k/ck! x "its tensor maps" (k/tmaps? (fps (list 0 1 2 3 6))))
+    (k/ck! x "its parameters" (k/pinned? (append (fps (list 4 5 7 8)) (list 2 8 4 256 512 (s1) 1))))
+    (m/arm! (bwd-kinds) 0)
+    (k/ck! x "backward, sequence first" (and (fx= (bf16-bwd x 0 1) 1) (seen-fn? x fs 7)))
+    (k/ck! x "its grid" (shape? 4 16 1 320 232448))
+    (k/ck! x "its tensor maps" (k/tmaps? (fps (list 0 1 2 3 6))))
+    (k/ck! x "its parameters" (k/pinned? (append (fps (list 4 5 7 8)) (list 2 8 4 256 512 (s1) 0)))))
+
+  (def- check-forward-grids ((x k/Kit) (fs int)) -> bool !ffi
+    (m/arm! (cg2-kinds) 0)
+    (k/ck! x "CG2 forward, sequence first" (and (fx= (bf16-fwd x 1 0 1) 1) (seen-fn? x fs 9) (seen? (fx+ (m/S-ARGS) 12) 0)))
+    (k/ck! x "its grid" (shape? 32 1 1 384 231424))
+    (k/setenv! "ALIEN_ML_FA4_CG2" "0")
+    (k/setenv! "ALIEN_ML_FA4_B256" "0")
+    (m/arm! (fwd-kinds) 0)
+    (k/ck! x "forward, sequence first" (and (fx= (bf16-fwd x 1 0 1) 1) (seen-fn? x fs 1)))
+    (k/ck! x "its grid" (shape? 64 1 1 192 165888))
+    (k/ck! x "its parameters" (k/pinned? (append (fps (list 3 4 5)) (list 1 8 4 1024 512 (s1) 0))))
+    (m/arm! (fwd-kinds) 0)
+    (k/ck! x "causal forward, heads first" (and (fx= (bf16-fwd x 1 1 0) 1) (seen-fn? x fs 0) (seen? (fx+ (m/S-ARGS) 9) 1)))
+    (m/arm! (fp8-kinds) 0)
+    (k/ck! x "FP8 forward" (and (fx= (fp8-fwd x 1 1024 512 0.1 0) 1) (seen-fn? x fs 4)))
+    (k/ck! x "its grid" (shape? 64 1 1 192 149504))
+    (k/ck! x "its tensor maps" (k/tmaps? (fps (list 0 1 2))))
+    (let ((c (info x nil))) (k/ck! x "counters" (and (= (nth 1 c) 3) (= (nth 2 c) 1) (= (nth 3 c) 2) (= (nth 4 c) 0))))
+    (k/setenv! "ALIEN_ML_FA4_B256" "1")
+    (m/arm! (fwd-kinds) 0)
+    (k/ck! x "forward of 256 rows" (fx= (bf16-fwd x 1 0 0) 1))
+    (k/ck! x "its grid" (shape? 32 1 1 320 199680))
+    (k/unsetenv! "ALIEN_ML_FA4_CG2")
+    (k/unsetenv! "ALIEN_ML_FA4_B256")))

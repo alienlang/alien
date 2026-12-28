@@ -1,0 +1,33 @@
+;;; tests/ml/ffi/cuda_leaves/pure_drivers/bd10_driver.aln -- Main program of the BD10 driver.
+;;; Usage: bd10_driver LAYOUT. LAYOUT is a file of "NAME OFFSET BYTES" lines for the C records of ext/ml/alien_ml_rt.c. The last
+;;; line of the output tells that every check passed, and the line before it how many there were.
+
+(import pure_drivers.bd10_mocks :as m)
+(import pure_drivers.bd10_kit :as k)
+(import pure_drivers.bd10_paged :as p)
+(import pure_drivers.bd10_fa4 :as f)
+
+;; Run a part, and print how many checks have passed so far.
+(def- part! ((x k/Kit) (name str) (body (fn (k/Kit) bool !ffi))) -> bool (!io !ffi)
+  (k/with-session x body)
+  (print (cat name " " (str (k/checks-made x))))
+  t)
+
+(def main () -> i64 (!io !fs-ro !ffi)
+  (m/mocks-open!)
+  (let ((x (k/kit-open (read-file (nth 1 (sys-argv))))))
+    (part! x "paged_attn" (lambda ((y k/Kit)) -> bool (p/test-paged-attn y)))
+    (part! x "fa4_sm100_prep" (lambda ((y k/Kit)) -> bool (f/test-prepare y)))
+    (part! x "fa4_sm100_launch" (lambda ((y k/Kit)) -> bool (f/test-launch y)))
+    (part! x "pins_pa" (lambda ((y k/Kit)) -> bool (p/test-pins y)))
+    (part! x "pins_fa4" (lambda ((y k/Kit)) -> bool (f/test-pins y)))
+    (part! x "pins2_pa" (lambda ((y k/Kit)) -> bool (p/test-pins2 y)))
+    (part! x "pins2_fa4" (lambda ((y k/Kit)) -> bool (f/test-pins2 y)))
+    (part! x "pins3_fa4" (lambda ((y k/Kit)) -> bool (f/test-pins3 y)))
+    (part! x "pins3_pa" (lambda ((y k/Kit)) -> bool (p/test-pins3 y)))
+    (let ((n (k/checks-made x)))
+      (k/kit-close! x)
+      (m/mocks-close!)
+      (print (cat "checks " (str n)))
+      (print "PASS: M18_BD10_PAGED_FA4_ABI_OK")
+      0)))

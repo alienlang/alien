@@ -1,0 +1,534 @@
+;;; tests/ml/ffi/cuda_leaves/pure_drivers/bd10_paged.aln -- PagedAttention part of the BD10 driver: PTX slices, module and
+;;; workspace lifecycle, requests and their refusals, and every parameter of each kernel (ext/ml/rt_cuda_paged_attn.h and
+;;; rt_w10_paged_mla_leaves.aln).
+
+(module pure_drivers.bd10_paged
+  (import str :as s)
+  (import pure_drivers.bd10_mocks :as m)
+  (import pure_drivers.bd10_kit :as k)
+  (export test-paged-attn test-pins test-pins2 test-pins3)
+
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c ptx-slice "w10_pm_pa_ptx_slice" ((s c-ptr) (n i64) (header i64)) -> i64)
+  (extern-c var-idx "w10_pm_pa_decode_var_idx" ((bf16 i64) (d i64) (gc i64) (mma i64)) -> i64)
+  (extern-c bind-decode "w10_pm_pa_bind_decode" ((ex c-ptr) (n i64) (ws i64) (scale i64)) -> i64)
+  (extern-c ws-action "w10_pm_pa_ws_action"
+    ((t c-ptr) (tn i64) (n i64) (cap i64) (flags i64) (gid i64) (max i64) (stream i64) (need i64) (ix c-ptr) (ixn i64)) -> i64)
+  (extern-c gen-ptx "bd10_pa_gen_decode_ptx" ((b c-ptr) (bf16 i32) (d i32) (gc i32) (header bool)) -> bool)
+  (extern-c gen-mma-ptx "bd10_pa_gen_decode_mma_ptx" ((b c-ptr) (d i32) (header bool)) -> bool)
+  (extern-c pa-ensure "bd10_pa_ensure" ((st c-ptr) (ec c-ptr) (eb c-ptr) (n u64)) -> c-ptr)
+  (extern-c pa-ensure-decode "bd10_pa_ensure_decode"
+    ((st c-ptr) (pa c-ptr) (bf16 i32) (d i32) (gc i32) (ec c-ptr) (eb c-ptr) (n u64)) -> c-ptr)
+  (extern-c pa-ensure-ws "bd10_pa_ensure_ws" ((st c-ptr) (pa c-ptr) (need u64) (ec c-ptr) (eb c-ptr) (n u64)) -> u64)
+  (extern-c pa-kv-write "bd10_paged_kv_write"
+    ((st c-ptr) (kn c-ptr) (vn c-ptr) (kc c-ptr) (vc c-ptr) (sl c-ptr) (hkv i32) (d i32) (bs i32) (ec c-ptr) (eb c-ptr) (n u64)) -> bool)
+  (extern-c pa-decode "bd10_paged_attn_decode"
+    ((st c-ptr) (out c-ptr) (q c-ptr) (kc c-ptr) (vc c-ptr) (bt c-ptr) (cl c-ptr) (b i32) (hq i32) (hkv i32) (d i32) (bs i32) (mbps i32)
+     (scale f32) (pb i32) (ec c-ptr) (eb c-ptr) (n u64)) -> bool)
+  (extern-c pa-teardown "bd10_pa_teardown" ((st c-ptr)) -> void)
+  (extern-c pa-make-plan "bd10_pa_make_plan"
+    ((bf16 i32) (b i32) (hq i32) (hkv i32) (d i32) (mbps i32) (sms i32) (pb i32) (pl c-ptr)) -> bool)
+  (extern-c pa-query-sms "bd10_pa_query_sms" ((st c-ptr)) -> i32)
+  (extern-c ws-capacity "bd10_cg_ws_capacity" ((n u64)) -> u64)
+  (extern-c pa-dispatch "bd10_pa_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (n i32) (pay c-ptr) (paysz u64) (ec c-ptr) (eb c-ptr) (ebsz u64)) -> i32)
+
+  ;; ---- Calls with the session's buffers ----
+
+  (def- ensure ((x k/Kit)) -> int !ffi (pa-ensure (k/kit-st x) (k/kit-ec x) (k/kit-eb x) 256))
+  (def- ensure-decode ((x k/Kit) (pa int)) -> int !ffi (pa-ensure-decode (k/kit-st x) pa 1 128 8 (k/kit-ec x) (k/kit-eb x) 256))
+  (def- ensure-ws ((x k/Kit) (pa int) (need int)) -> int !ffi (pa-ensure-ws (k/kit-st x) pa need (k/kit-ec x) (k/kit-eb x) 256))
+  ;; Tensors: new keys and values, their pools, and slot numbers. 4 heads of 64 with blocks of 16.
+  (def- kv-write ((x k/Kit) (kn int) (vn int) (kc int) (vc int) (sl int)) -> bool !ffi
+    (pa-kv-write (k/kit-st x) kn vn kc vc sl 4 64 16 (k/kit-ec x) (k/kit-eb x) 256))
+  ;; ts: output, queries, key pool, value pool, block tables and context lengths. dims: B, Hq, Hkv, D, block size, blocks.
+  (def- decode ((x k/Kit) (ts (list int)) (dims (list i64)) (scale f64) (pb i64)) -> bool !ffi
+    (pa-decode (k/kit-st x) (nth 0 ts) (nth 1 ts) (nth 2 ts) (nth 3 ts) (nth 4 ts) (nth 5 ts) (nth 0 dims) (nth 1 dims) (nth 2 dims) (nth 3 dims)
+               (nth 4 dims) (nth 5 dims) scale pb (k/kit-ec x) (k/kit-eb x) 256))
+  ;; Whether a request to load a module, kernel or workspace is refused with this code and text.
+  (def- refused? ((x k/Kit) (r int) (code str) (text str)) -> bool !ffi (and (= r 0) (k/ec=? x code) (k/eb-has? x text)))
+
+  ;; Fill slots 1, 2, ... with tensors (dtype numel), 0x110000000 bytes apart, and return their handles.
+  (def- handles! ((x k/Kit) (i i64) (ts (list (pair str i64)))) -> (list str) !ffi
+    (if (null ts) nil
+      (cons (k/reg-slot! x i (car (car ts)) (cdr (car ts)) (* i (k/hx "110000000"))) (handles! x (fx+ i 1) (cdr ts)))))
+  (def- words ((x str)) -> (list str) (s/split-ws x))
+  ;; "VERB HANDLE ... WORD ..."
+  (def- line ((verb str) (hs (list str)) (rest str)) -> (list str) (cons verb (append hs (words rest))))
+  ;; vals with v in place of element i.
+  (def- with-word ((i i64) (v str) (vals (list str))) -> (list str)
+    (if (fx= i 0) (cons v (cdr vals)) (cons (car vals) (with-word (fx- i 1) v (cdr vals)))))
+
+  (def- pa-get ((x k/Kit) (pa int) (q str)) -> int !ffi (k/get x pa (cat "RtPagedAttnState." q)))
+  ;; Address of workspace row i of the state, and its member q.
+  (def- ws-row ((x k/Kit) (pa int) (i i64)) -> int (+ pa (+ (k/off x "RtPagedAttnState.sws") (* i (k/size x "RtPaStreamWs")))))
+  (def- ws-bytes ((x k/Kit) (pa int)) -> int !ffi (k/get x (ws-row x pa 0) "RtPaStreamWs.ws_bytes"))
+  ;; Graph i of the session.
+  (def- graph ((x k/Kit) (i i64)) -> int (+ (k/kit-st x) (+ (k/off x "RtState.cgraphs") (* i (k/size x "RtCudaGraph")))))
+  (def- capture! ((x k/Kit) (on i64)) -> bool !ffi (k/st-put! x "cu.is_capturing" on))
+  ;; Open a capture into graph 1.
+  (def- capture-graph! ((x k/Kit)) -> bool !ffi
+    (capture! x 1)
+    (k/st-put! x "cu.capturing_gid" 1)
+    (k/put! x (graph x 1) "RtCudaGraph.failed_capture" 0))
+
+  ;; ---- Part 1 ----
+
+  (def- check-slices ((x k/Kit)) -> bool !ffi
+    (let ((hdr (k/text! x "L1\nL2\nL3\n\nBODY")) (lz (k/raw x 3)) (b (k/zeros x (k/size x "RtPaBuf"))))
+      (k/ck! x "PTX without its header" (fx= (ptx-slice hdr 14 0) 10))
+      (k/ck! x "PTX with its header" (fx= (ptx-slice hdr 14 1) 0))
+      (ffi-write-u8 lz 0 127)
+      (ffi-write-u8 lz 1 88)
+      (ffi-write-u8 lz 2 0)
+      (k/ck! x "packed PTX is refused" (fx= (ptx-slice lz 3 1) -1))
+      (k/ck! x "no f32 kernel for 8 heads of 128" (fx= (var-idx 0 128 8 0) -1))
+      (k/ck! x "tensor core kernel for 128" (fx= (var-idx 1 128 8 1) 15))
+      (k/ck! x "f32 kernel for 4 heads of 64" (fx= (var-idx 0 64 4 0) 2))
+      (k/ck! x "bf16 kernel for 8 heads of 64" (fx= (var-idx 1 64 8 0) 11))
+      (k/ck! x "no PTX for the f32 kernel" (and (not (gen-ptx b 0 128 8 t)) (= (k/get x b "RtPaBuf.p") 0)))
+      (k/ck! x "no PTX for the bf16 kernel" (and (not (gen-ptx b 1 128 8 t)) (= (k/get x b "RtPaBuf.p") 0)))))
+
+  ;; Module and decode kernel: refused without CUDA and in a capture, then loaded once. Returns the state.
+  (def- check-modules ((x k/Kit)) -> int !ffi
+    (k/st-put! x "is_cuda" 0)
+    (k/ck! x "module without CUDA" (refused? x (ensure x) "ERR_NO_CUDA" ""))
+    (k/st-put! x "is_cuda" 1)
+    (capture! x 1)
+    (k/ck! x "module in a capture" (refused? x (ensure x) "ERR_INVALID_ARG" "CGRAPH_BEGIN"))
+    (capture! x 0)
+    (let ((pa (ensure x)))
+      (k/ck! x "module" (and (not (= pa 0)) (not (= (pa-get x pa "base_mod") 0)) (= (pa-get x pa "num_sms") 148) (= (m/num (m/N-LOADS)) 1)))
+      (capture! x 1)
+      (k/ck! x "decode kernel in a capture" (refused? x (ensure-decode x pa) "ERR_INVALID_ARG" "JIT-compiled"))
+      (capture! x 0)
+      (let ((fn (ensure-decode x pa)))
+        (k/ck! x "decode kernel" (and (not (= fn 0)) (= (m/num (m/N-LOADS)) 2)))
+        (k/ck! x "decode kernel again" (and (= (ensure-decode x pa) fn) (= (m/num (m/N-LOADS)) 2))))
+      pa))
+
+  ;; Workspaces: reuse at the exact size, growth, a failed release, a capture and a poisoned session.
+  (def- check-workspaces ((x k/Kit) (pa int)) -> bool !ffi
+    (let* ((w1 (ensure-ws x pa 4096))
+           (_a (k/ck! x "workspace" (and (not (= w1 0)) (= (m/num (m/N-ALLOCS)) 1) (= (pa-get x pa "n_sws") 1))))
+           (n (ws-bytes x pa)))
+      (k/ck! x "workspace of the exact size" (and (= (ensure-ws x pa n) w1) (= (m/num (m/N-ALLOCS)) 1) (= (m/num (m/N-FREES)) 0)))
+      (m/num! (m/N-FREE-FAIL) 0)
+      (k/st-put! x "poisoned" 0)
+      (k/ck! x "release that fails" (and (= (ensure-ws x pa (+ n 1024)) 0) (= (k/st-get x "poisoned") 1) (k/ec=? x "ERR_CUDA")))
+      (m/num! (m/N-FREE-FAIL) -1)
+      (k/st-put! x "poisoned" 0)
+      (let ((w2 (ensure-ws x pa (+ n 1024))))
+        (k/ck! x "larger workspace"
+          (and (not (= w2 0)) (not (= w2 w1)) (= (m/num (m/N-FREES)) 2) (>= (m/num (m/N-SYNCS)) 2)))
+        (capture! x 1)
+        (k/st-put! x "cu.capturing_gid" 0)
+        (k/ck! x "workspace in a capture of graph 0" (= (ensure-ws x pa (+ n 1024)) w2)))
+      (k/st-put! x "poisoned" 1)
+      (k/ck! x "workspace of a poisoned session" (refused? x (ensure-ws x pa (+ (ws-bytes x pa) 1)) "ERR_SESSION_POISONED" ""))
+      (capture! x 0)
+      (k/st-put! x "poisoned" 0)))
+
+  ;; PAGED_KV_WRITE without tokens and with 4. Pages hold 8 rows of 16 bytes, not 16.
+  (def- check-kv-write ((x k/Kit) (pa int)) -> bool !ffi
+    (let ((kn (k/slot! x "DT_BF16" 0 (k/hx "110010000"))) (vn (k/slot! x "DT_BF16" 0 (k/hx "110010000")))
+          (kc (k/slot! x "DT_BF16" 40960 (k/hx "330030000"))) (vc (k/slot! x "DT_BF16" 40960 (k/hx "440050000")))
+          (sl (k/slot! x "DT_I32" 4 (k/hx "550070000"))))
+      (m/num! (m/N-LAUNCHES) 0)
+      (k/ck! x "write of no tokens" (and (kv-write x kn vn kc vc sl) (= (m/num (m/N-LAUNCHES)) 0)))
+      (k/put! x kn "RtSlot.numel" 1024)
+      (k/put! x vn "RtSlot.numel" 1024)
+      (k/put! x vn "RtSlot.dev_ptr" (k/hx "220020000"))
+      (k/ck! x "write of 4 tokens" (and (kv-write x kn vn kc vc sl) (= (m/num (m/N-LAUNCHES)) 1)))
+      (k/ck! x "write parameters"
+        (and (k/launch? 0 (m/L-FN) (pa-get x pa "fn_kv_write")) (k/launch? 0 (m/L-BX) 256)
+             (k/launch-args? 0 0 (list (k/hx "110010000") (k/hx "220020000") (k/hx "330030000") (k/hx "440050000") (k/hx "550070000") 4 4 8 16 160))))))
+
+  ;; Parameter i of recorded launch n.
+  (def- arg ((n i64) (i i64)) -> int !ffi (m/launch-num n (fx+ (m/L-ARGS) i)))
+
+  ;; PAGED_ATTN_DECODE in two launches: the kernel for the parts of a sequence, then the one that merges them.
+  (def- check-decode ((x k/Kit) (pa int)) -> bool !ffi
+    (let ((ts (list (k/slot! x "DT_BF16" 4096 (k/hx "110010000")) (k/slot! x "DT_BF16" 4096 (k/hx "220020000"))
+                    (k/slot! x "DT_BF16" 40960 (k/hx "330030000")) (k/slot! x "DT_BF16" 40960 (k/hx "440050000"))
+                    (k/slot! x "DT_I32" 128 (k/hx "550070000")) (k/slot! x "DT_I32" 2 (k/hx "660080000"))))
+          (dims (list 2 16 4 128 16 64)))
+      (m/num! (m/N-LAUNCHES) 0)
+      (let ((l0 (k/st-get x "cuda_launches")))
+        (k/ck! x "decode" (decode x ts dims 0.0883883 9))
+        (k/ck! x "decode launches"
+          (and (= (m/num (m/N-LAUNCHES)) 2) (= (k/st-get x "cuda_launches") (+ l0 2)) (k/launch? 0 (m/L-GX) 8) (k/launch? 0 (m/L-BX) 64)
+               (k/launch? 1 (m/L-FN) (pa-get x pa "fn_reduce_bf16")))))
+      (k/ck! x "decode addresses, and one workspace for both launches"
+        (and (k/launch-args? 0 0 (list (k/hx "110010000") (k/hx "220020000") (k/hx "330030000") (k/hx "440050000") (k/hx "550070000") (k/hx "660080000")))
+             (= (/ (arg 0 6) 4294967296) 160)
+             (= (arg 0 6) (arg 1 1)) (= (arg 0 7) (arg 1 2)) (= (arg 0 8) (arg 1 3))))
+      (k/ck! x "decode and merge shapes"
+        (and (k/launch-args? 0 13 (list 64 5 9 8)) (k/launch-args? 1 0 (list (k/hx "110010000"))) (k/launch-args? 1 4 (list (k/hx "660080000") 16 128 8 9 64))))
+      (k/ck! x "decode with a scale that overflows" (not (decode x ts dims 3.0e38 9)))
+      (k/ck! x "error of that scale" (and (k/ec=? x "ERR_INVALID_ARG") (k/eb-has? x "scale out of range")))))
+
+  ;; Tensors of a ROPE_PAGED_KV_WRITE request.
+  (def- rope-tensors () -> (list (pair str i64))
+    (list (cons "DT_BF16" 4096) (cons "DT_BF16" 2048) (cons "DT_BF16" 16384) (cons "DT_BF16" 16384) (cons "DT_F32" 1536) (cons "DT_F32" 1536)
+          (cons "DT_I32" 2) (cons "DT_I32" 2)))
+  ;; ROPE_PAGED_KV_WRITE, then the same in a capture with a failing launch. Returns the handles.
+  (def- check-rope ((x k/Kit) (pa int)) -> (list str) !ffi
+    (let* ((hs (handles! x 1 (rope-tensors))) (req (line "ROPE_PAGED_KV_WRITE" hs "2 8 4 128 2048 16 1")))
+      (m/num! (m/N-LAUNCHES) 0)
+      (k/ck! x "rotated write" (fx= (k/request x "1" req) 1))
+      (k/ck! x "rotated write parameters"
+        (and (= (m/num (m/N-LAUNCHES)) 1) (k/launch? 0 (m/L-FN) (pa-get x pa "fn_rope_write")) (k/launch? 0 (m/L-GX) 24) (k/launch? 0 (m/L-BX) 64)
+             (k/launch-args? 0 0 (list (k/hx "110000000"))) (k/launch-args? 0 7 (list (k/hx "880000000"))) (k/launch-args? 0 11 (list 2048 16 32 24 3))))
+      (capture-graph! x)
+      (k/put! x (graph x 1) "RtCudaGraph.in_use" 1)
+      (m/num! (m/N-LAUNCHES) 0)
+      (m/num! (m/N-LAUNCH-FAIL) 0)
+      (k/ck! x "failed launch in a capture" (fx= (k/request x "1" req) -1))
+      (k/ck! x "failed capture" (and (k/ec=? x "ERR_CUDA") (= (k/get x (graph x 1) "RtCudaGraph.failed_capture") 1)))
+      (capture! x 0)
+      (k/put! x (graph x 1) "RtCudaGraph.in_use" 0)
+      (m/num! (m/N-LAUNCH-FAIL) -1)
+      hs))
+
+  (def- put-words! ((x k/Kit) (p int) (i i64) (ws (list str))) -> bool !ffi
+    (if (null ws) t (progn (ffi-write-ptr p (fx* i 8) (k/text! x (car ws))) (put-words! x p (fx+ i 1) (cdr ws)))))
+  ;; Request number id for a plan of this type, with its reply in the 128 bytes at pay.
+  (def- plan-into! ((x k/Kit) (id str) (type str) (pay int)) -> i64 !ffi
+    (let ((toks (k/raw x 72)))
+      (put-words! x toks 0 (list "V1" id "PAGED_ATTN_PLAN" type "2" "16" "4" "128" "64"))
+      (pa-dispatch (k/kit-st x) (ffi-read-ptr toks 16) toks 9 pay 128 (k/kit-ec x) (k/kit-eb x) 256)))
+  (def- plan-starts? ((pay int) (x str)) -> bool !ffi (s/starts-with (str (or (ffi-read-cstr pay 128) "")) x))
+
+  ;; Plans, each with a cleared buffer of its own, and which parse error of a request is reported first.
+  (def- check-plans ((x k/Kit) (hs (list str))) -> bool !ffi
+    (let ((bf-pay (k/zeros x 128)) (f3-pay (k/zeros x 128)))
+      (k/ck! x "bf16 plan" (fx= (plan-into! x "2" "bf16" bf-pay) 1))
+      (k/ck! x "f32 plan" (fx= (plan-into! x "3" "f32" f3-pay) 1))
+      (k/ck! x "heads per block of the plans" (and (plan-starts? bf-pay "8 1 ") (plan-starts? f3-pay "4 1 ")))
+      (k/ck! x "plan with a negative part size" (and (fx= (k/request x "4" (words "PAGED_ATTN_PLAN bf16 2 16 4 128 64 -1")) -1) (k/ec=? x "ERR_PARSE")))
+      (let ((six (list (nth 0 hs) (nth 1 hs) (nth 2 hs) (nth 3 hs) (nth 4 hs) (nth 5 hs))))
+        (k/ck! x "bad scale before a bad part size"
+          (and (fx= (k/request x "5" (line "PAGED_ATTN_DECODE" six "2 16 4 128 16 64 badscale badpb")) -1) (k/ec=? x "ERR_PARSE") (k/eb-has? x "bad scale")))
+        (k/ck! x "bad part size"
+          (and (fx= (k/request x "5" (line "PAGED_ATTN_DECODE" six "2 16 4 128 16 64 0.1 badpb")) -1) (k/ec=? x "ERR_PARSE")
+               (k/eb-has? x "bad part_blocks"))))))
+
+  (def test-paged-attn ((x k/Kit)) -> bool !ffi
+    (check-slices x)
+    (let ((pa (check-modules x)))
+      (check-workspaces x pa)
+      (check-kv-write x pa)
+      (check-decode x pa)
+      (check-plans x (check-rope x pa)))
+    (pa-teardown (k/kit-st x))
+    (k/ck! x "teardown" (and (= (k/st-get x "cu.paged_attn") 0) (= (m/num (m/N-UNLOADS)) 2))))
+
+  ;; ---- Part 2: every parameter, with large shapes ----
+
+  (def- write-kinds () -> str "QQQQQDDDDD")
+  (def- decode-kinds () -> str "QQQQQQQQQDDDDDDDDD")
+  (def- rope-kinds () -> str "QQQQQQQQDDDDDDDD")
+  ;; First address of the fake allocator, and the scale 0.125 * log2(e) of the kernels.
+  (def- ws-base () -> int (k/hx "A000500000"))
+  (def- scale-bits () -> int (k/f32-bits (f64* 0.125 1.4426950408889634)))
+
+  (def- pin-kv-write ((x k/Kit) (pa int)) -> bool !ffi
+    (let ((kn (k/slot! x "DT_BF16" 25600000 (k/hx "110000000"))) (vn (k/slot! x "DT_BF16" 25600000 (k/hx "230000000")))
+          (kc (k/slot! x "DT_BF16" 36864 (k/hx "350000000"))) (vc (k/slot! x "DT_BF16" 36864 (k/hx "460000000")))
+          (sl (k/slot! x "DT_I32" 100000 (k/hx "570000000"))))
+      (m/arm! (write-kinds) 0)
+      (k/ck! x "write of 100,000 tokens"
+        (and (kv-write x kn vn kc vc sl) (= (m/seen-num (m/S-FN)) (pa-get x pa "fn_kv_write")) (= (m/seen-num (m/S-GRID)) 4736)
+             (= (m/seen-num (m/S-BX)) 256)))
+      (k/ck! x "its parameters"
+        (k/pinned? (list (k/hx "110000000") (k/hx "230000000") (k/hx "350000000") (k/hx "460000000") (k/hx "570000000") 100000 4 8 16 144)))
+      (k/put! x sl "RtSlot.dtype" (k/const x "DT_F32"))
+      (k/ck! x "slot numbers that are no integers" (and (not (kv-write x kn vn kc vc sl)) (k/eb-has? x "slot_mapping must be i32")))))
+
+  ;; Both launches of a decode with 9 parts, whose first workspace allocation fails, so that the second asks for the exact size.
+  (def- pin-decode ((x k/Kit) (pa int)) -> bool !ffi
+    (let ((ts (list (k/slot! x "DT_F32" 4608 (k/hx "110000000")) (k/slot! x "DT_F32" 4608 (k/hx "220000000"))
+                    (k/slot! x "DT_F32" 20480 (k/hx "330000000")) (k/slot! x "DT_F32" 20480 (k/hx "440000000"))
+                    (k/slot! x "DT_I32" 300 (k/hx "570000000")) (k/slot! x "DT_I32" 3 (k/hx "680000000"))))
+          (dims (list 3 24 4 64 16 100)) (w (ws-base)) (rows (* 3 (* 24 9))))
+      (m/num! (m/N-ALLOC-FAIL) 0)
+      (m/arm! (decode-kinds) 0)
+      (k/ck! x "decode in 9 parts" (and (decode x ts dims 0.125 12) (= (m/num (m/N-HIT)) 2)))
+      (k/ck! x "decode grid" (k/grid? 9 4 3 128))
+      (k/ck! x "decode parameters"
+        (k/pinned? (list (k/hx "110000000") (k/hx "220000000") (k/hx "330000000") (k/hx "440000000") (k/hx "570000000") (k/hx "680000000")
+                         w (+ w (* rows 256)) (+ w (* rows 260)) 24 4 6 1 100 5 12 9 (scale-bits))))
+      (k/ck! x "workspace of the exact size" (= (ws-bytes x pa) (* rows 264)))
+      (m/arm! (write-kinds) 1)
+      (k/ck! x "decode in 9 parts again" (and (decode x ts dims 0.125 12) (= (m/num (m/N-HIT)) 2)))
+      (k/ck! x "merge kernel and grid" (and (= (m/seen-num (m/S-FN)) (pa-get x pa "fn_reduce_f32")) (k/grid? 24 3 1 256)))
+      (k/ck! x "merge parameters"
+        (k/pinned? (list (k/hx "110000000") w (+ w (* rows 256)) (+ w (* rows 260)) (k/hx "680000000") 24 64 9 12 100)))))
+
+  ;; The leaf that binds workspace and scale refuses NaN and infinities.
+  (def- pin-bind ((x k/Kit)) -> bool !ffi
+    (let* ((n (k/size x "RtPaExec")) (ex (k/zeros x n)) (w (ws-base)) (sb (scale-bits))
+           (args (+ ex (k/off x "RtPaExec.step.a"))))
+      (k/put! x ex "RtPaExec.nsteps" 2)
+      (k/put! x ex "RtPaExec.mp_off" 256)
+      (k/put! x ex "RtPaExec.lp_off" 512)
+      (k/ck! x "scale NaN" (fx= (bind-decode ex n w (k/hx "7FC00000")) -2))
+      (k/ck! x "scale -infinity" (fx= (bind-decode ex n w (k/hx "FF800000")) -2))
+      (k/ck! x "scale infinity" (fx= (bind-decode ex n w (k/hx "7F800000")) -2))
+      (k/ck! x "scale -NaN" (fx= (bind-decode ex n w (k/hx "FFC00000")) -2))
+      (k/ck! x "finite scale" (and (fx= (bind-decode ex n w sb) 0) (= (ffi-read-u64 args 48) w) (= (ffi-read-u64 args 136) sb)))))
+
+  ;; A second stream whose workspace grows: a release that fails, then one that works.
+  (def- pin-workspace ((x k/Kit) (pa int)) -> bool !ffi
+    (k/st-put! x "cu.stream" (k/hx "BB02"))
+    (m/num! (m/N-ALLOC-FAIL) -1)
+    (m/num! (m/N-FREE-FAIL) 0)
+    (k/ck! x "release that fails on another stream" (and (refused? x (ensure-ws x pa 4096) "ERR_CUDA" "") (= (k/st-get x "poisoned") 1)))
+    (k/st-put! x "poisoned" 0)
+    (m/num! (m/N-FREE-FAIL) -1)
+    (k/ck! x "workspace with room to grow"
+      (and (not (= (ensure-ws x pa 5000) 0)) (= (ws-bytes x pa) (ws-capacity 5000)) (> (ws-capacity 5000) 5000))))
+
+  (def- pin-rope ((x k/Kit)) -> bool !ffi
+    (let ((req (line "ROPE_PAGED_KV_WRITE" (handles! x 1 (rope-tensors)) "2 8 4 128 2048 16 1")))
+      (m/arm! (rope-kinds) 0)
+      (k/ck! x "rotated write" (fx= (k/request x "1" req) 1))
+      (k/ck! x "rotated write parameters"
+        (k/pinned? (list (k/hx "110000000") (k/hx "220000000") (k/hx "330000000") (k/hx "440000000") (k/hx "550000000") (k/hx "660000000") (k/hx "770000000")
+                         (k/hx "880000000") 8 4 128 2048 16 32 24 3)))
+      (k/ck! x "bad shape before a bad handle"
+        (and (fx= (k/request x "1" (with-word 1 "0" (with-word 12 "7" req))) -1) (k/eb-has? x "bad shape/layout")))))
+
+  (def test-pins ((x k/Kit)) -> bool !ffi
+    (k/hook! x "cuLaunchKernel" (m/F-PIN-LAUNCH))
+    (m/missing! "alien_paged_attn_reduce_bf16")
+    (k/ck! x "module without one kernel" (and (= (ensure x) 0) (= (m/num (m/N-LOADS)) 1) (= (m/num (m/N-UNLOADS)) 1)))
+    (m/missing! "")
+    (let ((pa (ensure x)))
+      (k/ck! x "module" (not (= pa 0)))
+      (pin-kv-write x pa)
+      (pin-decode x pa)
+      (pin-bind x)
+      (pin-workspace x pa))
+    (pin-rope x)
+    (k/ck! x "plan of 9 parts"
+      (and (fx= (k/request x "2" (words "PAGED_ATTN_PLAN f32 3 24 4 64 100 12")) 1) (equal (k/pay-text x) "8 1 12 9 171072 108")))
+    (m/num! (m/N-UNLOADS) 0)
+    (m/num! (m/N-FREES) 0)
+    (capture! x 1)
+    (pa-teardown (k/kit-st x))
+    (k/ck! x "teardown in a capture" (and (= (m/num (m/N-UNLOADS)) 0) (= (m/num (m/N-FREES)) 0)))
+    (capture! x 0))
+
+  ;; ---- Part 3: kernels by name, requests and JIT errors ----
+
+  (def- seen-kernel? ((name str)) -> bool !ffi (m/kernel-name? (m/seen-num (m/S-FN)) name))
+
+  ;; A plan depends on the number of compute units.
+  (def- check-plan-units ((x k/Kit)) -> bool !ffi
+    (let* ((req (words "PAGED_ATTN_PLAN bf16 1 8 8 128 4096")) (_u (m/num! (m/N-SMS) 148)) (rc (k/request x "2" req)) (p148 (k/pay-text x)))
+      (k/ck! x "plan for 148 compute units" (fx= rc 1))
+      (m/num! (m/N-SMS) 72)
+      (k/ck! x "another plan for 72" (and (fx= (k/request x "2" req) 1) (not (equal (k/pay-text x) p148))))
+      (m/num! (m/N-SMS) 148)))
+
+  (def- check-write-request ((x k/Kit)) -> bool !ffi
+    (let* ((hs (handles! x 1 (list (cons "DT_F32" 1280) (cons "DT_F32" 1280) (cons "DT_F32" 12288) (cons "DT_F32" 12288) (cons "DT_I32" 5)))))
+      (m/arm! (write-kinds) 0)
+      (k/ck! x "write request" (and (fx= (k/request x "1" (line "PAGED_KV_WRITE" hs "4 64 16")) 1) (= (m/num (m/N-HIT)) 1)))
+      (k/ck! x "write kernel" (seen-kernel? "alien_paged_kv_write"))
+      (k/ck! x "write grid" (k/grid? 2 1 1 256))
+      (k/ck! x "write stream and load options"
+        (and (= (m/num (m/N-STREAM)) (k/st-get x "cu.stream")) (= (m/num (m/N-JIT-OPTS)) 0)))
+      (k/ck! x "write parameters"
+        (k/pinned? (list (k/hx "110000000") (k/hx "220000000") (k/hx "330000000") (k/hx "440000000") (k/hx "550000000") 5 4 16 16 48)))
+      (k/ck! x "write request without its last word"
+        (and (fx= (k/request x "1" (line "PAGED_KV_WRITE" hs "4 64")) -1) (k/ec=? x "ERR_PARSE") (k/eb-has? x "PAGED_KV_WRITE expects")))))
+
+  (def- decode-req ((x k/Kit) (hs (list str)) (rest str)) -> i64 !ffi
+    (k/request x "1" (line "PAGED_ATTN_DECODE" hs (cat "3 24 4 64 16 8 " rest))))
+  ;; A decode request in one part, in two, with a bad scale and with a failing launch in a capture.
+  (def- check-decode-request ((x k/Kit)) -> bool !ffi
+    (let* ((hs (handles! x 1 (list (cons "DT_F32" 4608) (cons "DT_F32" 4608) (cons "DT_F32" 20480) (cons "DT_F32" 20480) (cons "DT_I32" 24)
+                                   (cons "DT_I32" 3))))
+           (w (ws-base)))
+      (m/arm! (decode-kinds) 0)
+      (k/ck! x "decode in one part" (and (fx= (decode-req x hs "0.125") 1) (= (m/num (m/N-HIT)) 1) (= (m/num (m/N-ALLOCS)) 0)))
+      (k/ck! x "decode kernel" (seen-kernel? "alien_paged_attn_decode_f32_d64_g8"))
+      (k/ck! x "decode grid" (k/grid? 1 4 3 128))
+      (k/ck! x "decode load options" (= (m/num (m/N-JIT-OPTS)) 2))
+      (k/ck! x "decode parameters"
+        (k/pinned? (list (k/hx "110000000") (k/hx "220000000") (k/hx "330000000") (k/hx "440000000") (k/hx "550000000") (k/hx "660000000") 0 0 0
+                         24 4 6 1 8 5 8 1 (scale-bits))))
+      (m/arm! (write-kinds) 1)
+      (k/ck! x "decode in two parts" (and (fx= (decode-req x hs "0.125 4") 1) (= (m/num (m/N-HIT)) 2)))
+      (k/ck! x "merge kernel" (seen-kernel? "alien_paged_attn_reduce_f32"))
+      (k/ck! x "merge grid" (k/grid? 24 3 1 256))
+      (k/ck! x "merge parameters"
+        (k/pinned? (list (k/hx "110000000") w (+ w 36864) (+ w 37440) (k/hx "660000000") 24 64 2 4 8)))
+      (k/ck! x "scale with a letter" (and (fx= (decode-req x hs "0.1x") -1) (k/eb-has? x "bad scale")))
+      (capture-graph! x)
+      (m/arm! (decode-kinds) 0)
+      (m/num! (m/N-FAIL) 1)
+      (k/ck! x "failed decode launch leaves the capture alone"
+        (and (fx= (decode-req x hs "0.125") -1) (= (k/get x (graph x 1) "RtCudaGraph.failed_capture") 0) (k/eb-has? x "PAGED_ATTN_DECODE launch failed: 7")))
+      (m/num! (m/N-FAIL) 0)
+      (capture! x 0)))
+
+  (def- check-jit-errors ((x k/Kit)) -> bool !ffi
+    (let ((pa (k/st-get x "cu.paged_attn")))
+      (k/hook! x "cuModuleLoadDataEx" (m/F-PIN2-LOAD-FAIL))
+      (k/ck! x "log of a failed compile" (and (= (ensure-decode x pa) 0) (k/eb-has? x "JIT failed: 218 LOG7")))
+      (k/hook! x "cuModuleLoadDataEx" (m/F-PIN2-LOAD))
+      (m/missing! "alien_paged_attn_decode_bf16_mma_d128")
+      (k/ck! x "compiled module without its kernel" (and (= (ensure-decode x pa) 0) (k/eb-has? x "decode) failed")))
+      (m/missing! "")))
+
+  ;; 4,000 blocks: the number of parts follows the plan for 148 compute units, and differs from that for 108.
+  (def- check-parts ((x k/Kit)) -> bool !ffi
+    (let* ((ts (list (k/slot! x "DT_BF16" 1024 (k/hx "110000000")) (k/slot! x "DT_BF16" 1024 (k/hx "220000000"))
+                     (k/slot! x "DT_BF16" 20480 (k/hx "330000000")) (k/slot! x "DT_BF16" 20480 (k/hx "440000000"))
+                     (k/slot! x "DT_I32" 8000 (k/hx "550000000")) (k/slot! x "DT_I32" 2 (k/hx "660000000"))))
+           (dims (list 2 8 4 64 16 4000)) (pl (k/raw x (k/size x "RtPagedAttnPlan"))) (_a (m/arm! (decode-kinds) 0)))
+      (k/ck! x "decode of 4,000 blocks" (and (decode x ts dims 0.125 0) (= (m/seen-num (m/S-BX)) 128)))
+      (let ((np (m/seen-num (fx+ (m/S-ARGS) 16))))
+        (k/ck! x "number of parts"
+          (and (pa-make-plan 1 2 8 4 64 4000 148 0 pl) (= (k/get x pl "RtPagedAttnPlan.NP") np)
+               (pa-make-plan 1 2 8 4 64 4000 108 0 pl) (not (= (k/get x pl "RtPagedAttnPlan.NP") np)))))
+      (m/arm! (write-kinds) 1)
+      (k/ck! x "decode of 4,000 blocks again" (decode x ts dims 0.125 0))
+      (k/ck! x "bf16 merge kernel" (seen-kernel? "alien_paged_attn_reduce_bf16"))))
+
+  (def- check-rope-request ((x k/Kit)) -> bool !ffi
+    (let* ((hs (handles! x 1 (list (cons "DT_F32" 4096) (cons "DT_F32" 2048) (cons "DT_F32" 16384) (cons "DT_F32" 16384) (cons "DT_F32" 1536)
+                                   (cons "DT_F32" 1536) (cons "DT_I32" 1) (cons "DT_I32" 2)))))
+      (m/arm! (rope-kinds) 0)
+      (k/ck! x "f32 rotated write" (fx= (k/request x "1" (line "ROPE_PAGED_KV_WRITE" hs "2 8 4 128 2048 16 0")) 1))
+      (k/ck! x "f32 rotated write kernel" (seen-kernel? "alien_rope_paged_kv_write"))
+      (k/ck! x "f32 rotated write grid" (k/grid? 24 1 1 64))
+      (k/ck! x "f32 rotated write flags" (= (m/seen-num (fx+ (m/S-ARGS) 15)) 4))
+      (k/ck! x "rotated write with a letter for a number"
+        (and (fx= (k/request x "1" (line "ROPE_PAGED_KV_WRITE" hs "2 x 4 128 2048 16 0")) -1) (k/eb-has? x "ROPE_PAGED_KV_WRITE expects")))))
+
+  (def- new-buffer ((x k/Kit)) -> int !ffi (k/zeros x (k/size x "RtPaBuf")))
+  (def- buffer-bytes ((x k/Kit) (b int)) -> int !ffi (k/get x b "RtPaBuf.n"))
+  (def- buffer-text ((x k/Kit) (b int)) -> str !ffi (ffi-read-str (k/get x b "RtPaBuf.p") (buffer-bytes x b)))
+  ;; Whether the text of b ends with a zero byte right behind its reported length, as cuModuleLoadDataEx needs.
+  (def- terminated? ((x k/Kit) (b int)) -> bool !ffi (fx= (ffi-read-u8 (k/get x b "RtPaBuf.p") (buffer-bytes x b)) 0))
+  ;; PTX with and without its header, and the tensor core kernels under both names.
+  (def- check-generated-ptx ((x k/Kit)) -> bool !ffi
+    (let* ((a (new-buffer x)) (b (new-buffer x)) (c (new-buffer x)) (d (new-buffer x)) (e (new-buffer x)))
+      (k/ck! x "PTX without its header is the end of the whole"
+        (and (gen-ptx a 0 64 1 t) (gen-ptx b 0 64 1 nil) (terminated? x a) (terminated? x b) (< (buffer-bytes x b) (buffer-bytes x a))
+             (s/ends-with (buffer-text x a) (buffer-text x b))))
+      (k/ck! x "tensor core PTX of 64" (and (gen-mma-ptx c 64 t) (gen-ptx d 1 64 8 t) (terminated? x c) (terminated? x d) (equal (buffer-text x c) (buffer-text x d))))
+      (k/ck! x "tensor core PTX of 128"
+        (and (gen-mma-ptx e 128 t) (> (buffer-bytes x e) 0) (terminated? x e) (s/contains (buffer-text x e) "alien_paged_attn_decode_bf16_mma_d128")))
+      (free-buffers! x (list a b c d e))))
+  (def- free-buffers! ((x k/Kit) (bs (list int))) -> bool !ffi
+    (if (null bs) t (progn (c-free (k/get x (car bs) "RtPaBuf.p")) (free-buffers! x (cdr bs)))))
+
+  (def test-pins2 ((x k/Kit)) -> bool !ffi
+    (k/hook! x "cuLaunchKernel" (m/F-PIN2-LAUNCH))
+    (k/hook! x "cuModuleLoadDataEx" (m/F-PIN2-LOAD))
+    (check-plan-units x)
+    (check-write-request x)
+    (check-decode-request x)
+    (check-jit-errors x)
+    (check-parts x)
+    (check-rope-request x)
+    (pa-teardown (k/kit-st x))
+    (check-generated-ptx x))
+
+  ;; ---- Part 4: other head counts, handles, workspaces of a graph and a stuck teardown ----
+
+  ;; f32 tensors of a decode: queries of q-numel elements and pools of pool.
+  (def- f32-tensors ((x k/Kit) (q-numel i64) (pool i64)) -> (list int) !ffi
+    (list (k/slot! x "DT_F32" q-numel (k/hx "110000000")) (k/slot! x "DT_F32" q-numel (k/hx "220000000"))
+          (k/slot! x "DT_F32" pool (k/hx "330000000")) (k/slot! x "DT_F32" pool (k/hx "440000000"))
+          (k/slot! x "DT_I32" 16 (k/hx "550000000")) (k/slot! x "DT_I32" 2 (k/hx "660000000"))))
+  (def- check-head-chunks ((x k/Kit)) -> bool !ffi
+    (m/kernel-count-reset!)
+    (m/arm! (decode-kinds) 0)
+    (k/ck! x "decode with 32 heads of 128" (decode x (f32-tensors x 8192 40960) (list 2 32 4 128 16 8) 0.125 8))
+    (k/ck! x "kernel for 4 heads" (seen-kernel? "alien_paged_attn_decode_f32_d128_g4"))
+    (k/ck! x "grid for 4 heads" (and (k/grid? 1 8 2 128) (= (m/seen-num (m/S-SMEM)) 0)))
+    (k/ck! x "heads and chunks" (chunks? (list 32 4 8 2)))
+    (m/arm! (decode-kinds) 0)
+    (k/ck! x "decode with 4 heads of 64" (decode x (f32-tensors x 512 20480) (list 2 4 4 64 16 8) 0.125 8))
+    (k/ck! x "kernel for one head" (seen-kernel? "alien_paged_attn_decode_f32_d64_g1"))
+    (k/ck! x "grid for one head" (and (k/grid? 1 4 2 128) (= (m/seen-num (m/S-SMEM)) 0))))
+  ;; Whether values 9 to 12 of the pinned launch are vals.
+  (def- chunks? ((vals (list int))) -> bool !ffi
+    (and (= (m/seen-num (fx+ (m/S-ARGS) 9)) (nth 0 vals)) (= (m/seen-num (fx+ (m/S-ARGS) 10)) (nth 1 vals))
+         (= (m/seen-num (fx+ (m/S-ARGS) 11)) (nth 2 vals)) (= (m/seen-num (fx+ (m/S-ARGS) 12)) (nth 3 vals))))
+
+  (def- rope-req ((x k/Kit) (hs (list str)) (rest str)) -> i64 !ffi
+    (k/request x "1" (line "ROPE_PAGED_KV_WRITE" hs (cat "2 8 4 80 1280 16 0" rest))))
+  (def- check-rope-refusals ((x k/Kit)) -> bool !ffi
+    (let* ((hs (handles! x 1 (list (cons "DT_F32" 2560) (cons "DT_F32" 1280) (cons "DT_F32" 10240) (cons "DT_F32" 10240) (cons "DT_F32" 960)
+                                   (cons "DT_F32" 960) (cons "DT_I32" 2) (cons "DT_I32" 2))))
+           (cos (+ (k/kit-st x) (+ (k/off x "RtState.slots") (* 5 (k/size x "RtSlot"))))))
+      (m/arm! (rope-kinds) 0)
+      (k/ck! x "rotated write with 80 per head" (fx= (rope-req x hs "") 1))
+      (k/ck! x "its grid" (and (k/grid? 24 1 1 64) (= (m/seen-num (m/S-SMEM)) 0)))
+      (k/ck! x "its flags" (= (m/seen-num (fx+ (m/S-ARGS) 15)) 0))
+      (k/ck! x "rotated write with a word too many" (and (fx= (rope-req x hs " 0") -1) (k/ec=? x "ERR_PARSE")))
+      (k/put! x cos "RtSlot.is_cuda" 0)
+      (k/ck! x "rotated write with a CPU tensor" (and (fx= (rope-req x hs "") -1) (k/eb-has? x "bad CUDA handle")))
+      (k/put! x cos "RtSlot.is_cuda" 1)
+      (k/ck! x "plan for type f3x" (fx= (k/request x "2" (words "PAGED_ATTN_PLAN f3x 1 8 8 128 4096")) -1))
+      (k/ck! x "plan for type bf16x" (fx= (k/request x "2" (words "PAGED_ATTN_PLAN bf16x 1 8 8 128 4096")) -1))))
+
+  ;; A capture takes the workspace that its graph holds for the stream.
+  (def- check-graph-workspace ((x k/Kit) (pa int)) -> bool !ffi
+    (let ((table (+ (graph x 1) (k/off x "RtCudaGraph.paged_attn_ws"))) (ix (k/zeros x 8)))
+      (capture-graph! x)
+      (k/put! x (graph x 1) "RtCudaGraph.in_use" 1)
+      (k/put! x table "RtCgStreamWsTable.entries.stream" (k/st-get x "cu.stream"))
+      (k/put! x table "RtCgStreamWsTable.count" 1)
+      (k/put! x table "RtCgStreamWsTable.entries.ws.dev_ptr" (k/hx "B00009000"))
+      (k/put! x table "RtCgStreamWsTable.entries.ws.alloc_bytes" 8192)
+      (k/ck! x "workspace of the graph" (= (ensure-ws x pa 4096) (k/hx "B00009000")))
+      (capture! x 0)
+      (k/ck! x "capture into a graph past the last"
+        (let ((max (k/const x "RT_MAX_CGRAPHS"))) (fx= (ws-action 0 0 0 20 1 max max 1 1 ix 8) -1)))))
+
+  ;; Every row of the workspace table belongs to a live stream.
+  (def- fill-rows! ((x k/Kit) (pa int) (i i64) (n i64)) -> bool !ffi
+    (if (fx= i n) t
+      (let ((row (ws-row x pa i)))
+        (ffi-memset row 0 (k/size x "RtPaStreamWs"))
+        (k/put! x row "RtPaStreamWs.stream" (k/st-get x "cu.aux_stream"))
+        (fill-rows! x pa (fx+ i 1) n))))
+  (def- put-count! ((x k/Kit) (pa int) (n i64)) -> bool !ffi (k/put! x pa "RtPagedAttnState.n_sws" n))
+  (def- check-full-table ((x k/Kit) (pa int)) -> bool !ffi
+    (let ((cap (fx/ (fx- (k/off x "RtPagedAttnState.n_sws") (k/off x "RtPagedAttnState.sws")) (k/size x "RtPaStreamWs"))))
+      (k/st-put! x "cu.aux_stream" (k/hx "CC03"))
+      (fill-rows! x pa 0 cap)
+      (put-count! x pa cap)
+      (k/ck! x "workspace when the table is full"
+        (and (= (ensure-ws x pa 4096) 0) (= (pa-get x pa "n_sws") cap) (k/eb-has? x "table full")))
+      (put-count! x pa 1)
+      (k/put! x (ws-row x pa 0) "RtPaStreamWs.ws" (ws-base))))
+
+  (def test-pins3 ((x k/Kit)) -> bool !ffi
+    (m/num! (m/N-BAD) 0)
+    (k/hook! x "cuLaunchKernel" (m/F-PIN3-LAUNCH))
+    (check-head-chunks x)
+    (check-rope-refusals x)
+    (k/hook! x "cuDeviceGetAttribute" (m/F-PIN3-ATTR-FAIL))
+    (k/ck! x "compute units of a device that doesn't tell" (fx= (pa-query-sms (k/kit-st x)) 108))
+    (k/hook! x "cuDeviceGetAttribute" (m/F-DEV-ATTR))
+    (k/ck! x "one block row and layer, and no extra options" (= (m/num (m/N-BAD)) 0))
+    (let ((pa (k/st-get x "cu.paged_attn")) (stuck (k/exported x "bd10_stuck_total")))
+      (check-graph-workspace x pa)
+      (check-full-table x pa)
+      (m/num! (m/N-UNLOADS) 0)
+      (m/num! (m/N-FREES) 0)
+      (k/st-put! x "cu.capture_stuck" 1)
+      (let ((d0 (ffi-read-u64 stuck 0)))
+        (pa-teardown (k/kit-st x))
+        (k/ck! x "teardown after a stuck capture"
+          (and (= (m/num (m/N-UNLOADS)) 0) (= (m/num (m/N-FREES)) 0) (= (ffi-read-u64 stuck 0) (+ d0 3))))))))
