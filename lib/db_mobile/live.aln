@@ -167,22 +167,24 @@
         (res/Err (LiveNotFound))
         (res/Ok (reg-with-subs reg (fx- (liveregistry-count reg) 1) (del subs sub-id))))))
 
-  ;; Mark subscriptions matching either struct sid (when sid > 0) or table list wtids as dirty at pub-lsn (tail-rec).
+  ;; Mark matching subscriptions dirty when an invalidation changes their state.
   (def- mark-dirty-loop ((ks (list i64)) (pub-lsn i64) (wtids (list i64)) (sid i64) (subs (map i64 Subscription)))
       -> (map i64 Subscription)
     (if (null ks)
       subs
-      (let* ((id (car ks)) (s (get subs id))
-             (hit (if (fx> sid 0)
-                    (mem-sorted-p sid (subscription-target-structs s))
-                    (sorted-intersects-p (subscription-target-tids s) wtids))))
-        (if (not hit)
-          (mark-dirty-loop (cdr ks) pub-lsn wtids sid subs)
-          (let* ((cur (subscription-dirty-since-lsn s))
-                 (s1 (make-subscription id (subscription-target-tids s) (subscription-target-structs s) t
-                                        (if (fx> cur pub-lsn) cur pub-lsn)
-                                        (subscription-last-digest s) (subscription-last-snap-lsn s))))
-            (mark-dirty-loop (cdr ks) pub-lsn wtids sid (put subs id s1)))))))
+      (let* ((id (car ks))
+             (s (get subs id))
+             (cur (subscription-dirty-since-lsn s))
+             (hit (and (or (fx> pub-lsn cur) (not (subscription-dirty s)))
+                       (if (fx> sid 0)
+                         (mem-sorted-p sid (subscription-target-structs s))
+                         (sorted-intersects-p (subscription-target-tids s) wtids))))
+             (next (if hit
+                     (put subs id (make-subscription id (subscription-target-tids s) (subscription-target-structs s)
+                                                    t (if (fx> cur pub-lsn) cur pub-lsn)
+                                                    (subscription-last-digest s) (subscription-last-snap-lsn s)))
+                     subs)))
+        (mark-dirty-loop (cdr ks) pub-lsn wtids sid next))))
 
   ;; Conservative table invalidation on publication at pub-lsn (local commit or sync merge, section 6.12).
   (def live-invalidate-tables ((reg LiveRegistry) (pub-lsn i64) (written-tids (list i64))) -> LiveRegistry
