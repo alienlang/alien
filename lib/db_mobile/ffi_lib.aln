@@ -4,7 +4,7 @@
 (module db_mobile.ffi_lib
   (export
     wasm-adm-open wasm-adm-exec wasm-adm-read-response wasm-adm-close
-    r1-adm-open r1-adm-step r1-adm-read r1-adm-exec-into r1-adm-exec-into-open r1-adm-exec-into-fast r1-adm-get-pk r1-adm-range-pk
+    r1-adm-open r1-adm-step r1-adm-read r1-adm-exec-into-open r1-adm-exec-into-fast r1-adm-get-pk r1-adm-range-pk
     r1-adm-get-pk-v2 r1-adm-range-pk-v2 r1-adm-get-pk-arena r1-adm-range-pk-arena r1-adm-close
     r1-vp-err r1-take-idle crc32c-mul crc32c-slot-frame)
 
@@ -275,15 +275,6 @@
             (values nil (r1-exec-error h ec) 0 0)
             (values slot ec len-rc cap-rc)))
         (values nil (r1-exec-error h span-err) 0 0))))
-
-  ;; Execute one ADMQ request and write the reply directly when it fits. Queue a short reply for r1-adm-read.
-  (def (r1-adm-exec-into s) ((h int) (req-ptr int) (req-len int) (dst int) (cap int)
-                             (step-fn (fn (s str) (pair s (pair str bool))))) -> i64 !ffi
-    (if (not (fixnump h)) (sl/ADM-ABI-ERR-RANGE)
-      (bind (slot ec len-rc cap-rc) (r1-preflight-exec h req-ptr req-len cap)
-        (if (null slot) ec
-          (let ((out (funcall step-fn (sl/ffislot-payload slot) (ffi-read-str req-ptr len-rc))))
-            (r1-finish-exec-into h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out))))))))
 
   ;; Execute one ADMQ request on per-thread R1 handle h into dst[0..cap), with zero-64KiB-copy OP-OPEN-SELECT fast path.
   (def (r1-adm-exec-into-open s) ((h int) (req-ptr int) (req-len int) (dst int) (cap int)
