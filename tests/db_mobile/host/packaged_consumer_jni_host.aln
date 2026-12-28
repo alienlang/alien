@@ -19,6 +19,7 @@
   (extern-c c-strlen "strlen" ((s c-ptr)) -> u64)
   (extern-c c-strcmp "strcmp" ((a c-ptr) (b c-ptr)) -> i32)
   (extern-c c-exit "_exit" ((rc i32)) -> void)
+  (extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
   (extern-c mu-init "pthread_mutex_init" ((m c-ptr) (a c-ptr)) -> i32)
   (extern-c mu-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
   (extern-c mu-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
@@ -50,8 +51,14 @@
       sync-x sync-y ckpt-entered oom-size oom-hits resp-mallocs live-mallocs live-pins kept
       sh st fl sp req defs))
 
-  ;; Stop the process with one exact code. Callbacks can't raise through C, so faults end here.
-  (def die ((rc i64)) -> i64 !ffi (progn (c-exit rc) rc))
+  ;; Stop the process with one exact code, after printing it. Callbacks can't raise through C, so faults end here. The
+  ;; line tells the smoke test that a check chose the code. _exit doesn't flush stdio, so it goes straight to stdout.
+  (def die ((rc i64)) -> i64 !ffi
+    (let* ((line (abi/exit-line rc)) (n (len line)) (p (c-calloc 1 n)))
+      (ffi-write-bytes p n line)
+      (c-write 1 p n)
+      (c-exit rc)
+      rc))
 
   ;; Byte offset of a state word. An unknown name is a bug in the driver.
   (def- off-in ((ws (list sym)) (w sym) (o i64)) -> i64 !ffi

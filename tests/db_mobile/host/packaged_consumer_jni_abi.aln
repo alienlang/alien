@@ -4,7 +4,7 @@
 ;;; packaged_consumer_jni_check.aln compares them with the shipped C headers.
 (module host.packaged_consumer_jni_abi
   (export slot-names slot-off jni-prefix jni-owner c-only hooks st-ok st-bad-arg st-locked st-corrupt st-capacity
-          st-unknown st-lost st-io st-bad-profile st-auth st-busy class-power mode-full)
+          st-unknown st-lost st-io st-bad-profile st-auth st-busy class-power mode-full exit-line)
 
   ;; Symbol prefix of the native methods that AlienDBNative declares.
   (def jni-prefix () -> str "Java_com_alien_dbmobile_AlienDBNative_")
@@ -54,4 +54,8 @@
 
   ;; Durability class that the mock core reports, and the mode of every create.
   (def class-power () -> i64 2)
-  (def mode-full () -> i64 2))
+  (def mode-full () -> i64 2)
+
+  ;; Line that the driver prints when a failed check ends it with this exit code. A crash, a sanitizer abort or a pool
+  ;; error can share the code but not the line.
+  (def exit-line ((rc i64)) -> str (cat "JNI_DRIVER_EXIT " (str rc) "\n")))
