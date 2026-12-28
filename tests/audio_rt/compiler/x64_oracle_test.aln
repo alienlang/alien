@@ -1,18 +1,6 @@
-;;; tests/audio_rt/compiler/x64_oracle_test.aln -- end-to-end live Linux x86-64 AVX2/FMA differential oracle suite
-;;; (docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md sections 2.1, 2.2, 2.3, and 2.4).
-;;; Emits freestanding ELF64 `.o` objects via `audio_rt.emit_x64/emit-x64-elf` across W1 (`biquad8`),
-;;; W2 (`svf16`), W3 (`synth64`), W5 (`freeverb`), W6 (`comp_lim`), W7 (`vad_16k`), W8 (`ns_16k`),
-;;; W9 (`aec_16k`), and `adsp_x64_ops` (exhaustive `FPmin`/`FPmax` NaN/`+/-0`, `CvtFI32`, `CvtU(2^64-1)`,
-;;; `IAddSatS`/`ISubSatS`, `IMulhi`/`IMul64`, `IDivS`/`IRemS`, `IClz`, shift-by-33, `XHadd` including
-;;; `TI16x8` all `-1 -> -8`, `TMask8`, mixed-width `XSelect TF64 (XFCmp LT TF32 ...)`, `BitsFI`/`BitsIF`,
-;;; NaN branches), links them with the Pure-Alien oracle_x64_driver.aln in mode 1, and verifies:
-;;; - 0-ULP bit-exact parity vs `audio_rt.sched` (`fused`) on planar & interleaved entries
-;;; - 64-bit `_layout_hash`, `_position` & null/misaligned rejection, 4B-aligned I/O, dirty upper u32 args
-;;; - hostile MXCSR (both sticky-only and trap-enabled `#XM` isolation) and callee-save preservation
-;;; - `adsp_x64_has_usable_avx2_fma()` probe, baseline-SSE2 C11 fallback + `audit-x64-c11-elf` +
-;;;   `emit-x64-fallback-wrapper-elf` + combined `ld -r` + `objcopy` mode, `readelf` `PT_GNU_STACK`/`DT_TEXTREL`
-;;; - GNU `as` golden-byte cross-check (`[SKIP]` if absent) and timing comparison vs C11 `-O2 -march=x86-64-v3`.
-;;; Prints 0 on pass.
+;;; Run direct x86-64 AVX2/FMA kernels against the scheduler and C11 reference objects.
+;;; Exercise the C ABI, dispatch and race probes, hostile MXCSR, and ELF audits.
+;;; Also cross-check encoder bytes with GNU as and time direct and C11 biquad objects.
 
 (import result :as res)
 (import sh :as sh)
@@ -41,8 +29,10 @@
 (import audio_rt.x64_obj_dec :as od)
 (import audio_rt.x64_dec :as dec)
 (import audio_rt.x64_audit :as au)
-(import audio_rt_test_helpers :only (hex32 hex64 take-n))
-(import audio_rt_host_helpers :only (repo-root))
+(import audio_rt_test_helpers :only (hex32 hex64 take-n rep-f))
+(import audio_rt_ref_helpers :only (section-events))
+(import audio_rt_host_helpers :only (repo-root fmt-f32-line))
+(import compiler.oracle_helpers :as oh)
 (import audio_rt_oracle_programs :only (r1-sound-program xf-safe-program))
 (import bridges.oracle_elf_table :as elftab)
 
@@ -52,18 +42,6 @@
     (let* ((m (fx- (fx* 2 (mod (fx+ (fx* (fx+ i off) 5) 1) 16)) 15))
            (v (fe/f32-round (* (fe/int-to-f64 m) 0.05))))
       (gen-sig n off (fx+ i 1) (cons v acc)))))
-
-;; Format `f64` list as space-separated 8-char binary32 hex words prefixed with `tag`.
-(def- fmt-f32s ((xs (list f64)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (fmt-f32s (cdr xs) (cons (hex32 (fe/f32-bits (car xs))) acc))))
-
-;; Build one expected output line `"TAG h0 h1 ..."`.
-(def- fmt-line ((tag str) (xs (list f64))) -> str
-  (s/join-nonempty (cons tag (fmt-f32s xs nil)) " "))
-
-;; Unwrap `sched-*` `(rc . state)` pair.
-(def- ok-st ((pr (pair i64 sc/SchedState)) (lbl str)) -> sc/SchedState
-  (if (fx= (car pr) (sc/ADSP-OK)) (cdr pr) (error (cat lbl " failed rc=" (str (car pr))))))
 
 ;; ---- Exhaustive Op-Torture Kernel (`adsp_x64_ops`) ----
 
@@ -79,37 +57,92 @@
 ;; Helper: i64 constant expression.
 (def- i64c ((v int)) -> ir/Expr (ir/XInt (ir/TI64) v))
 
-;; M5-1 adversarial regression statements for `adsp_x64_ops`: H1 (`eval-gpr-icmp-select` `a` in `dst`)
-;; and H2 (`FNeg(XVar)` FMA `v` in `dst`).
-(def- x64-m5-regress-stmts () -> (list ir/Stmt)
-  (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
-    (list
-      ;; H1: `SSet "c" (XSelect TI32 (XICmp ILtS TI32 (XVar "k") (XInt 10)) (XVar "c") (XInt 0))` (both true & false!)
-      (ir/SLet "c_t" i32 (i32c 77))
-      (ir/SLet "k_t" i32 (i32c 3))
-      (ir/SSet "c_t" (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "k_t") (i32c 10)) (ir/XVar "c_t") (i32c 0)))
-      (ir/SStore i32 "o32" (ir/IConst 22) (ir/XVar "c_t"))
-      (ir/SLet "c_f" i32 (i32c 99))
-      (ir/SLet "k_f" i32 (i32c 12))
-      (ir/SSet "c_f" (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "k_f") (i32c 10)) (ir/XVar "c_f") (i32c 0)))
-      (ir/SStore i32 "o32" (ir/IConst 23) (ir/XVar "c_f"))
-      ;; H2: `SSet s (XFma (FNeg s) g (x*0.5))` and `SSet s (XFma g (FNeg s) (x*0.5))` where `s` lives in `dst`!
-      (ir/SLet "g_h2" f32 (f32b 1077936128))
-      (ir/SLet "s_h2a" f32 (f32b 1073741824))
-      (ir/SSet "s_h2a" (ir/XFma f32 (ir/XFUn (ir/FNeg) f32 (ir/XVar "s_h2a")) (ir/XVar "g_h2")
-                                (ir/XFBin (ir/FMul) f32 (ir/XVar "x") (f32b 1056964608))))
-      (ir/SStore i32 "o32" (ir/IConst 24)
-                 (ir/XCvt (ir/BitsFI) f32 i32
-                          (ir/XFUn (ir/FCanon) f32 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XVar "s_h2a") (f32b 0))))))
-      (ir/SLet "s_h2b" f32 (f32b 1084227584))
-      (ir/SSet "s_h2b" (ir/XFma f32 (ir/XVar "g_h2") (ir/XFUn (ir/FNeg) f32 (ir/XVar "s_h2b"))
-                                (ir/XFBin (ir/FMul) f32 (ir/XVar "x") (f32b 1056964608))))
-      (ir/SStore i32 "o32" (ir/IConst 25)
-                 (ir/XCvt (ir/BitsFI) f32 i32
-                          (ir/XFUn (ir/FCanon) f32 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XVar "s_h2b") (f32b 0)))))))))
+;; Build a scalar binary32 literal without changing the encoded bits.
+(def- kf ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v)))
 
-;; M6-4 x86-64 codegen regression statements: `SSet` invalidating `IAnd` bounds & loop-cached `IExpr` across back-edge,
-;; lane-0 `XExtract` from `MSSib` `XLoad`, `vfnmadd` with `MSSib`, `n==1` `SFor` fold with outer-var shadow, and odd-tail bulk copy.
+;; Insert each lane into a zero splat in the same order as the original stores.
+(def- pack4 ((a ir/Expr) (b ir/Expr) (c ir/Expr) (d ir/Expr)) -> ir/Expr
+  (let ((v4 (ir/TF32x4)))
+    (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (f32b 0)) a) b) c) d)))
+
+;; Extract and convert each lane, then look up all the converted indices.
+(def- lut-lanes ((input str) (table str) (mask i64) (lanes (list i64))) -> (list ir/Stmt)
+  (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)))
+    (append
+      (oh/list-map (lambda ((i i64)) -> ir/Stmt
+        (ir/SLet (cat "i" (str i)) i32 (as-i32 (ir/XExtract v4 i (ir/XVar input))))) lanes)
+      (oh/list-map (lambda ((i i64)) -> ir/Stmt
+        (ir/SLet (cat "t" (str i)) f32 (load-f32 table (ir/IMask mask (ir/IVar (cat "i" (str i))))))) lanes))))
+
+;; Read the selected index slots before the regression statements touch their derived values.
+(def- r1c-indices ((names (list str)) (slots (list i64))) -> (list ir/Stmt)
+  (if (null names) nil
+    (let ((i32 (ir/TI32)))
+      (cons (ir/SLet (car names) i32 (ir/XLoad i32 "r1c_idx" (ir/IConst (car slots))))
+            (r1c-indices (cdr names) (cdr slots))))))
+
+;; Build a ramp of positive binary32 constants at eighth-sample intervals.
+(def- lut-eighths ((n i64) (acc (list ev/Val))) -> (list ev/Val)
+  (if (fx= n 0) acc (lut-eighths (fx- n 1) (cons (ev/VF (f64* (f64 n) 0.125)) acc))))
+
+;; Build consecutive output wires, varying the step or the channel as requested.
+(def- output-wires ((n i64) (by-step bool) (acc (list sc/Wire))) -> (list sc/Wire)
+  (if (fx= n 0) acc
+    (let ((i (fx- n 1)))
+      (output-wires i by-step (cons (if by-step (sc/WireOut i 0) (sc/WireOut 0 i)) acc)))))
+
+;; Use the identical expression tree for the paired eviction cases' integer updates.
+(def- iadd ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XIBin (ir/IAddW) (ir/TI32) a b))
+
+;; Form typed f32 and i32 operations without obscuring which IR operation they test.
+(def- add-f32 ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) (ir/TF32) a b))
+(def- mul-f32 ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FMul) (ir/TF32) a b))
+(def- as-i32 ((e ir/Expr)) -> ir/Expr (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) e))
+(def- as-f32 ((e ir/Expr)) -> ir/Expr (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) e))
+(def- load-f32 ((r str) (i ir/IExpr)) -> ir/Expr (ir/XLoad (ir/TF32) r i))
+
+;; Construct a binary integer operation with two i32 literal operands.
+(def- i32-bin ((op ir/IBin) (a i64) (b i64)) -> ir/Expr (ir/XIBin op (ir/TI32) (i32c a) (i32c b)))
+
+;; Store an integer observation in the ops fixture's output slab.
+(def- store-op32 ((i i64) (v ir/Expr)) -> ir/Stmt (ir/SStore (ir/TI32) "o32" (ir/IConst i) v))
+
+;; Reassign a select's true operand in place, for a true and a false predicate.
+(def- in-place-select ((tag str) (c i64) (k i64) (out i64)) -> (list ir/Stmt)
+  (let ((dst (cat "c_" tag)) (test (cat "k_" tag)) (i32 (ir/TI32)))
+    (list (ir/SLet dst i32 (i32c c)) (ir/SLet test i32 (i32c k))
+          (ir/SSet dst (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar test) (i32c 10)) (ir/XVar dst) (i32c 0)))
+          (store-op32 out (ir/XVar dst)))))
+
+;; Store the raw f32 observation after the same guard, flush and canonicalization.
+(def- safe-bits ((v ir/Expr)) -> ir/Expr
+  (let ((f32 (ir/TF32)))
+    (ir/XCvt (ir/BitsFI) f32 (ir/TI32) (ir/XFUn (ir/FCanon) f32 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 v (f32b 0)))))))
+
+;; Update the negated destination in each of the two possible FMA operand positions.
+(def- in-place-fma ((dst str) (initial i64) (neg-first bool) (out i64)) -> (list ir/Stmt)
+  (let ((f32 (ir/TF32)) (g (ir/XVar "g_h2")) (neg (ir/XFUn (ir/FNeg) (ir/TF32) (ir/XVar dst))))
+    (list (ir/SLet dst f32 (f32b initial))
+          (ir/SSet dst (ir/XFma f32 (if neg-first neg g) (if neg-first g neg) (mul-f32 (ir/XVar "x") (f32b 1056964608))))
+          (store-op32 out (safe-bits (ir/XVar dst))))))
+
+;; Cover both in-place select outcomes and both negated FMA operand positions.
+(def- x64-m5-regress-stmts () -> (list ir/Stmt)
+  (append (in-place-select "t" 77 3 22) (in-place-select "f" 99 12 23)
+          (list (ir/SLet "g_h2" (ir/TF32) (f32b 1077936128)))
+          (in-place-fma "s_h2a" 1073741824 t 24) (in-place-fma "s_h2b" 1084227584 nil 25)))
+
+;; Build the six-statement correlation loop with matched or cross-paired accumulators.
+(def- xcorr-loop ((idx str) (a str) (b str) (last-a str) (last-b str)) -> ir/Stmt
+  (let* ((v4 (ir/TF32x4)) (lo (ir/IMulc 8 (ir/IVar idx))) (hi (ir/IAdd lo (ir/IConst 4)))
+         (update (lambda ((acc str) (src str) (reg str) (index ir/IExpr)) -> ir/Stmt
+                   (ir/SSet acc (ir/XFma v4 (ir/XVar src) (ir/XLoad v4 reg index) (ir/XVar acc))))))
+    (ir/SFor idx 2
+      (list (ir/SLet a v4 (ir/XLoad v4 "y_in" lo)) (ir/SLet b v4 (ir/XLoad v4 "y_in" hi))
+            (funcall update "xc_a" a "y_in" lo) (funcall update "xc_b" a "m4_buf" lo)
+            (funcall update last-a b "y_in" hi) (funcall update last-b b "m4_buf" hi)))))
+
+;; Cover invalidated index bounds, lane extraction, vfnmadd, loop folding and odd-tail copying.
 (def- m64-x64-regress-stmts () -> (list ir/Stmt)
   (let ((f32 (ir/TF32)) (f32x4 (ir/TF32x4)) (i32 (ir/TI32)))
     (list
@@ -122,7 +155,7 @@
       ;; CRIT 1b: `SFor` body mutating `j_l` via `SSet` MUST invalidate pre-loop `IAnd` bounds & loop CSE across back-edge.
       (ir/SLet "j_l" i32 (ir/XIBin (ir/IAnd) i32 (i32c 1) (i32c 3)))
       (ir/SFor "k" 3
-        (list (ir/SLet "ixv" f32 (ir/XLoad f32 "m4_buf" (ir/IClamp 0 7 (ir/IAdd (ir/IVar "j_l") (ir/IVar "k")))))
+        (list (ir/SLet "ixv" f32 (load-f32 "m4_buf" (ir/IClamp 0 7 (ir/IAdd (ir/IVar "j_l") (ir/IVar "k")))))
               (ir/SStore f32 "m4_buf" (ir/IAdd (ir/IVar "k") (ir/IConst 8)) (ir/XVar "ixv"))
               (ir/SSet "j_l" (i32c 50))))
       ;; HIGH: lane-0 `XExtract` from `MSSib` `XLoad` + `vfnmadd` with `MSSib` operand.
@@ -131,40 +164,32 @@
         (list (ir/SLet "ex0" f32 (ir/XExtract f32x4 0 (ir/XLoad f32x4 "y_in" (ir/IMulc 4 (ir/IVar "ei")))))
               (ir/SSet "ex_acc"
                        (ir/XFma f32 (ir/XFUn (ir/FNeg) f32 (ir/XVar "ex0"))
-                                (ir/XLoad f32 "m4_buf" (ir/IAdd (ir/IVar "ei") (ir/IConst 8)))
+                                (load-f32 "m4_buf" (ir/IAdd (ir/IVar "ei") (ir/IConst 8)))
                                 (ir/XVar "ex_acc")))))
       ;; `n==1` `SFor` fold (`i_one = 0`, writes `m4_buf[12]=5.0`).
       (ir/SFor "i_one" 1 (list (ir/SStore f32 "m4_buf" (ir/IAdd (ir/IVar "i_one") (ir/IConst 12)) (f32b 1084227584))))
       ;; Non-multiple-of-8 bulk copy (`n=11`, exercises 8-wide YMM + 3-element scalar tail).
-      (ir/SFor "ci" 11 (list (ir/SStore f32 "m4_cp" (ir/IVar "ci") (ir/XLoad f32 "m4_buf" (ir/IAdd (ir/IVar "ci") (ir/IConst 2))))))
+      (ir/SFor "ci" 11 (list (ir/SStore f32 "m4_cp" (ir/IVar "ci") (load-f32 "m4_buf" (ir/IAdd (ir/IVar "ci") (ir/IConst 2))))))
       ;; M6-6 HIGH regression: 6-stmt xcorr with same acc (`ca==ca`) AND cross-paired (`ca,cb` vs `cb,ca`) MUST NOT miscompile!
       (ir/SLet "xc_a" f32x4 (ir/XSplat f32x4 (f32b 1065353216)))
       (ir/SLet "xc_b" f32x4 (ir/XSplat f32x4 (f32b 1073741824)))
-      (ir/SFor "xj" 2
-        (let ((j8 (ir/IMulc 8 (ir/IVar "xj"))))
-          (list (ir/SLet "x0" f32x4 (ir/XLoad f32x4 "y_in" j8))
-                (ir/SLet "x1" f32x4 (ir/XLoad f32x4 "y_in" (ir/IAdd j8 (ir/IConst 4))))
-                (ir/SSet "xc_a" (ir/XFma f32x4 (ir/XVar "x0") (ir/XLoad f32x4 "y_in" j8) (ir/XVar "xc_a")))
-                (ir/SSet "xc_b" (ir/XFma f32x4 (ir/XVar "x0") (ir/XLoad f32x4 "m4_buf" j8) (ir/XVar "xc_b")))
-                (ir/SSet "xc_a" (ir/XFma f32x4 (ir/XVar "x1") (ir/XLoad f32x4 "y_in" (ir/IAdd j8 (ir/IConst 4))) (ir/XVar "xc_a")))
-                (ir/SSet "xc_b" (ir/XFma f32x4 (ir/XVar "x1") (ir/XLoad f32x4 "m4_buf" (ir/IAdd j8 (ir/IConst 4))) (ir/XVar "xc_b"))))))
-      (ir/SFor "xk" 2
-        (let ((k8 (ir/IMulc 8 (ir/IVar "xk"))))
-          (list (ir/SLet "z0" f32x4 (ir/XLoad f32x4 "y_in" k8))
-                (ir/SLet "z1" f32x4 (ir/XLoad f32x4 "y_in" (ir/IAdd k8 (ir/IConst 4))))
-                (ir/SSet "xc_a" (ir/XFma f32x4 (ir/XVar "z0") (ir/XLoad f32x4 "y_in" k8) (ir/XVar "xc_a")))
-                (ir/SSet "xc_b" (ir/XFma f32x4 (ir/XVar "z0") (ir/XLoad f32x4 "m4_buf" k8) (ir/XVar "xc_b")))
-                (ir/SSet "xc_b" (ir/XFma f32x4 (ir/XVar "z1") (ir/XLoad f32x4 "y_in" (ir/IAdd k8 (ir/IConst 4))) (ir/XVar "xc_b")))
-                (ir/SSet "xc_a" (ir/XFma f32x4 (ir/XVar "z1") (ir/XLoad f32x4 "m4_buf" (ir/IAdd k8 (ir/IConst 4))) (ir/XVar "xc_a"))))))
+      (xcorr-loop "xj" "x0" "x1" "xc_a" "xc_b")
+      (xcorr-loop "xk" "z0" "z1" "xc_b" "xc_a")
       (ir/SLet "m4_sum" f32
         (ir/XFBin (ir/FAdd) f32
           (ir/XFBin (ir/FAdd) f32
-            (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "m4_cp" (ir/IConst 5)) (ir/XLoad f32 "m4_cp" (ir/IConst 7)))
-            (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "m4_cp" (ir/IConst 10)) (ir/XVar "ex_acc")))
+            (add-f32 (load-f32 "m4_cp" (ir/IConst 5)) (load-f32 "m4_cp" (ir/IConst 7)))
+            (add-f32 (load-f32 "m4_cp" (ir/IConst 10)) (ir/XVar "ex_acc")))
           (ir/XHadd f32x4 (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "xc_a") (ir/XVar "xc_b"))))))))
 
-;; Build `adsp_x64_m1`: M5-1 M1 (`IAdd (IClamp -4 10 d) (IConst 4)` with negative `d = -4`),
-;; M6-1 MEDIUM regression (32B YMM eval spills inside widened `SKBlock` `SFor`), and M6-4 codegen regressions.
+;; Hold each vector splat live in its own register across the widened block.
+(def- ir-splats ((bits (list i64)) (i i64)) -> (list ir/Stmt)
+  (if (null bits) nil
+    (let ((v4 (ir/TF32x4)))
+      (cons (ir/SLet (cat "p" (str i)) v4 (ir/XSplat v4 (f32b (car bits))))
+            (ir-splats (cdr bits) (fx+ i 1))))))
+
+;; Exercise signed clamps, widened YMM spills and M6-4 codegen in the same kernel.
 (def- x64-m1-program () -> sc/Program
   (let* ((f32 (ir/TF32)) (f32x4 (ir/TF32x4)) (i32 (ir/TI32))
          (regs (list (ir/make-region "m1_st" (ir/EI32) 20 16 (ir/KState) "n0")
@@ -182,31 +207,26 @@
            (ir/XFBin (ir/FAdd) f32x4
                      (ir/XFBin (ir/FMul) f32x4 (funcall mk-pair 0 4 8 12) (funcall mk-pair 4 8 12 16))
                      (ir/XFBin (ir/FMul) f32x4 (funcall mk-pair 8 12 16 0) (funcall mk-pair 12 16 0 4))))
+         (splat-bits '(1065353216 1073741824 1077936128 1082130432
+                        1084227584 1086324736 1088421888 1090519040))
+         (pair-sum (lambda ((a str) (b str) (c str) (d str)) -> ir/Expr
+                     (ir/XFBin (ir/FAdd) f32x4
+                       (ir/XFBin (ir/FAdd) f32x4 (ir/XVar a) (ir/XVar b))
+                       (ir/XFBin (ir/FAdd) f32x4 (ir/XVar c) (ir/XVar d)))))
          ;; 8 live outer `TF32x4` splats leave exactly 4 spare vregs so `deep-tree` (need 5) MUST spill 32B YMM!
          (b-blk
-           (list
-             (ir/SLet "jf" f32 (f32b 1048576000))
+           (append
+             (list (ir/SLet "jf" f32 (f32b 1048576000))
              (ir/SFor "j" 32
                (list (ir/SStore f32 "y_in" (ir/IVar "j") (ir/XVar "jf"))
-                     (ir/SSet "jf" (ir/XFBin (ir/FAdd) f32 (ir/XVar "jf") (f32b 1040187392)))))
-             (ir/SLet "p0" f32x4 (ir/XSplat f32x4 (f32b 1065353216)))
-             (ir/SLet "p1" f32x4 (ir/XSplat f32x4 (f32b 1073741824)))
-             (ir/SLet "p2" f32x4 (ir/XSplat f32x4 (f32b 1077936128)))
-             (ir/SLet "p3" f32x4 (ir/XSplat f32x4 (f32b 1082130432)))
-             (ir/SLet "p4" f32x4 (ir/XSplat f32x4 (f32b 1084227584)))
-             (ir/SLet "p5" f32x4 (ir/XSplat f32x4 (f32b 1086324736)))
-             (ir/SLet "p6" f32x4 (ir/XSplat f32x4 (f32b 1088421888)))
-             (ir/SLet "p7" f32x4 (ir/XSplat f32x4 (f32b 1090519040)))
-             (ir/SFor "i" 4
-               (list (ir/SStore f32x4 "y_out" (ir/IMulc 4 (ir/IVar "i"))
-                                (ir/XFBin (ir/FAdd) f32x4 deep-tree
-                                          (ir/XFBin (ir/FAdd) f32x4
-                                                    (ir/XFBin (ir/FAdd) f32x4
-                                                              (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "p0") (ir/XVar "p1"))
-                                                              (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "p2") (ir/XVar "p3")))
-                                                    (ir/XFBin (ir/FAdd) f32x4
-                                                              (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "p4") (ir/XVar "p5"))
-                                                              (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "p6") (ir/XVar "p7"))))))))))
+                     (ir/SSet "jf" (add-f32 (ir/XVar "jf") (f32b 1040187392))))))
+             (ir-splats splat-bits 0)
+             (list (ir/SFor "i" 4
+                     (list (ir/SStore f32x4 "y_out" (ir/IMulc 4 (ir/IVar "i"))
+                             (ir/XFBin (ir/FAdd) f32x4 deep-tree
+                               (ir/XFBin (ir/FAdd) f32x4
+                                 (funcall pair-sum "p0" "p1" "p2" "p3")
+                                 (funcall pair-sum "p4" "p5" "p6" "p7")))))))))
          (b-fr (append
                  (list (ir/SStore i32 "m1_st" (ir/IConst 0) (i32c 101))
                        (ir/SStore i32 "m1_st" (ir/IConst 4) (i32c 505))
@@ -222,32 +242,24 @@
                                              (ir/XHadd f32x4 (ir/XLoad f32x4 "y_out" (ir/IConst 12)))))))
                  (append
                    (m64-x64-regress-stmts)
-                   (list (ir/SOut 0 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "a")))
+                   (list (ir/SOut 0 (as-f32 (ir/XVar "a")))
                          (ir/SOut 1 (ir/XFBin (ir/FAdd) f32
-                                      (ir/XFBin (ir/FAdd) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "b")) (ir/XVar "ys"))
+                                      (add-f32 (as-f32 (ir/XVar "b")) (ir/XVar "ys"))
                                       (ir/XVar "m4_sum")))))))
          (st0 (ir/make-step "n0" (ir/SKFrame) 0 2 b-fr))
          (st1 (ir/make-step "n0" (ir/SKBlock 1) 0 0 b-blk))
          (k (ir/make-kernel "adsp_x64_m1" 16 0 2 (list 48000) 4 4 4 t 16384 regs (list st0 st1))))
     (sc/program-build k 0 nil nil nil nil (list nil nil) (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
 
-;; Build `adsp_x64_r1b`: R1-B regressions covering (1) YMM widening with `XExtract`/`XInsert` + `KConst` LUT,
-;; (2) `denan(safe32(x))` folding AND negative control `denan(non_safe32_nan, 7.5) == 7.5`, and
-;; (3) 3-operand FMA memory-operand folding + `f32 -> i32` bounded `IClamp` elimination (`f0 in [0,7]`, `f1 in [1,8]`).
+;; Cover YMM widening, denan folding, FMA memory operands and bounded conversion.
 (def- x64-r1b-program () -> sc/Program
   (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (i32 (ir/TI32))
-         (kf (lambda ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v))))
          (denan-f (lambda ((x ir/Expr) (fb f64)) -> ir/Expr
-                    (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 x x) x (funcall kf fb))))
-         (safe-f (lambda ((x ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 x (funcall kf 0.0)))))
-         (pack4 (lambda ((a ir/Expr) (b ir/Expr) (c ir/Expr) (d ir/Expr)) -> ir/Expr
-                  (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (funcall kf 0.0)) a) b) c) d)))
+                    (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 x x) x (kf fb))))
+         (safe-f (lambda ((x ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 x (kf 0.0)))))
          (regs (list (ir/make-region "r1b_lut" (ir/EF32) 16 16 (ir/KConst) "")
                      (ir/make-region "r1b_st" (ir/EF32) 8 16 (ir/KState) "n0")))
-         (lut-vals (list (ev/VF 0.125) (ev/VF 0.25) (ev/VF 0.375) (ev/VF 0.5)
-                         (ev/VF 0.625) (ev/VF 0.75) (ev/VF 0.875) (ev/VF 1.0)
-                         (ev/VF 1.125) (ev/VF 1.25) (ev/VF 1.375) (ev/VF 1.5)
-                         (ev/VF 1.625) (ev/VF 1.75) (ev/VF 1.875) (ev/VF 2.0)))
+         (lut-vals (lut-eighths 16 nil))
          (st-vals (list (ev/VF 0.0) (ev/VF 1.0) (ev/VF 2.0) (ev/VF 3.0)
                         (ev/VF 4.0) (ev/VF 5.0) (ev/VF 6.0) (ev/VF 7.0)))
          (vg4 (ir/IMulc 4 (ir/IVar "vg")))
@@ -263,34 +275,26 @@
              (ir/SLet "m_sm" f32
                (funcall safe-f
                  (ir/XFBin (ir/FPmin) f32
-                   (ir/XFBin (ir/FPmax) f32 (funcall denan-f (ir/XVar "x_raw") 2.0) (funcall kf 0.0))
-                   (funcall kf 7.0))))
-             (ir/SLet "f0" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "m_sm")))
+                   (ir/XFBin (ir/FPmax) f32 (funcall denan-f (ir/XVar "x_raw") 2.0) (kf 0.0))
+                   (kf 7.0))))
+             (ir/SLet "f0" i32 (as-i32 (ir/XVar "m_sm")))
              (ir/SLet "f1" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "f0") (i32c 1)))
              (ir/SLet "l_bd" f32
                (ir/XFBin (ir/FAdd) f32
-                 (ir/XLoad f32 "r1b_lut" (ir/IClamp 0 7 (ir/IVar "f0")))
-                 (ir/XLoad f32 "r1b_lut" (ir/IClamp 0 7 (ir/IVar "f1")))))
+                 (load-f32 "r1b_lut" (ir/IClamp 0 7 (ir/IVar "f0")))
+                 (load-f32 "r1b_lut" (ir/IClamp 0 7 (ir/IVar "f1")))))
              ;; Hoisted spilled YMM splats to force `[rsp+disp]` memory-operand folding in `XFma`.
-             (ir/SLet "c0" v4 (ir/XSplat v4 (funcall kf 1.5)))
-             (ir/SLet "c1" v4 (ir/XSplat v4 (funcall kf 0.25)))
-             (ir/SLet "acc" f32 (funcall kf 0.0))
+             (ir/SLet "c0" v4 (ir/XSplat v4 (kf 1.5)))
+             (ir/SLet "c1" v4 (ir/XSplat v4 (kf 0.25)))
+             (ir/SLet "acc" f32 (kf 0.0))
              ;; 2-iter `TF32x4` loop -> widens to 8-wide YMM with `XExtract` + `KConst` LUT + `XInsert` + `XFma`!
              (ir/SFor "vg" 2
-               (list
-                 (ir/SLet "v_in" v4 (ir/XLoad v4 "r1b_st" vg4))
-                 (ir/SLet "i0" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XExtract v4 0 (ir/XVar "v_in"))))
-                 (ir/SLet "i1" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XExtract v4 1 (ir/XVar "v_in"))))
-                 (ir/SLet "i2" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XExtract v4 2 (ir/XVar "v_in"))))
-                 (ir/SLet "i3" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XExtract v4 3 (ir/XVar "v_in"))))
-                 (ir/SLet "t0" f32 (ir/XLoad f32 "r1b_lut" (ir/IMask 4 (ir/IVar "i0"))))
-                 (ir/SLet "t1" f32 (ir/XLoad f32 "r1b_lut" (ir/IMask 4 (ir/IVar "i1"))))
-                 (ir/SLet "t2" f32 (ir/XLoad f32 "r1b_lut" (ir/IMask 4 (ir/IVar "i2"))))
-                 (ir/SLet "t3" f32 (ir/XLoad f32 "r1b_lut" (ir/IMask 4 (ir/IVar "i3"))))
-                 (ir/SLet "pk" v4 (funcall pack4 (ir/XVar "t0") (ir/XVar "t1") (ir/XVar "t2") (ir/XVar "t3")))
+               (append (list (ir/SLet "v_in" v4 (ir/XLoad v4 "r1b_st" vg4)))
+                       (lut-lanes "v_in" "r1b_lut" 4 '(0 1 2 3))
+                       (list (ir/SLet "pk" v4 (pack4 (ir/XVar "t0") (ir/XVar "t1") (ir/XVar "t2") (ir/XVar "t3")))
                  (ir/SLet "fm" v4 (ir/XFma v4 (ir/XVar "pk") (ir/XVar "c0") (ir/XVar "c1")))
-                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XHadd v4 (ir/XVar "fm"))))))
-             (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "dn_pos") (ir/XVar "l_bd")) (ir/XVar "acc")))
+                 (ir/SSet "acc" (add-f32 (ir/XVar "acc") (ir/XHadd v4 (ir/XVar "fm")))))))
+             (ir/SOut 0 (add-f32 (add-f32 (ir/XVar "dn_pos") (ir/XVar "l_bd")) (ir/XVar "acc")))
              (ir/SOut 1 (ir/XVar "dn_neg"))))
          (st0 (ir/make-step "n0" (ir/SKFrame) 1 2 b-fr))
          (k (ir/make-kernel "adsp_x64_r1b" 16 1 2 (list 48000) 4 4 4 t 16384 regs (list st0))))
@@ -300,275 +304,170 @@
                       (list (sc/make-constinit "r1b_lut" lut-vals))
                       nil)))
 
-;; Build C1 negative (`ILtS` with `kv=40`) + positive (`IGeS` with `kv=10`) `SLoopExit` regression step.
+;; Reuse the same scalar accumulator tree without changing its variable or operand order.
+(def- accumulate-f32 ((name str) (rhs ir/Expr)) -> ir/Stmt (ir/SSet name (add-f32 (ir/XVar name) rhs)))
+
+;; Accumulate from a clamped sum of two loop indices. The sum must remain visible to the optimizer.
+(def- clamped-load ((table str) (max i64) (a str) (b str)) -> ir/Expr
+  (load-f32 table (ir/IClamp 0 max (ir/IAdd (ir/IVar a) (ir/IVar b)))))
+
+;; Bind an index derived from a clamped IR variable, keeping it distinct from the raw binding.
+(def- bind-clamped ((name str) (raw str) (hi i64)) -> ir/Stmt
+  (ir/SLet name (ir/TI32) (ir/XIdx (ir/IClamp 0 hi (ir/IVar raw)))))
+
+;; 32 - kv, in i32 arithmetic rather than compile-time arithmetic on the fixture.
+(def- loop-limit ((n i64) (var str)) -> ir/Expr (ir/XIBin (ir/ISubW) (ir/TI32) (i32c n) (ir/XVar var)))
+
+;; C1 checks both a never-exiting and a provably bounded loop with identical loads.
 (def- r1b-sec-c1-step () -> ir/Step
-  (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (kf (lambda ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v))))
-         (body
-           (list
-             (ir/SLet "kv_r" i32 (ir/XLoad i32 "sec_kv" (ir/IConst 0)))
-             (ir/SLet "kv" i32 (ir/XIdx (ir/IClamp 0 40 (ir/IVar "kv_r"))))
-             (ir/SLet "kv2_r" i32 (ir/XLoad i32 "sec_kv" (ir/IConst 1)))
-             (ir/SLet "kv2" i32 (ir/XIdx (ir/IClamp 0 32 (ir/IVar "kv2_r"))))
-             (ir/SLet "s0" f32 (funcall kf 0.0))
-             ;; C1 negative control: exit when `j < 32 - kv` (`kv=40` -> never exits, `j+kv = 40..103`, MUST stay clamped!).
-             (ir/SLoopExit "j" 64
-               (ir/XICmp (ir/ILtS) i32 (ir/XIdx (ir/IVar "j")) (ir/XIBin (ir/ISubW) i32 (i32c 32) (ir/XVar "kv")))
-               (list (ir/SSet "s0" (ir/XFBin (ir/FAdd) f32 (ir/XVar "s0")
-                                     (ir/XLoad f32 "sec_lut" (ir/IClamp 0 31 (ir/IAdd (ir/IVar "j") (ir/IVar "kv"))))))))
-             ;; C1 positive control: exit when `32 - kv2 <= j2` (`kv2=10` -> `j2=0..21`, `j2+kv2=10..31` in-bounds).
-             (ir/SLoopExit "j2" 64
-               (ir/XICmp (ir/ILeS) i32 (ir/XIBin (ir/ISubW) i32 (i32c 32) (ir/XVar "kv2")) (ir/XIdx (ir/IVar "j2")))
-               (list (ir/SSet "s0" (ir/XFBin (ir/FAdd) f32 (ir/XVar "s0")
-                                     (ir/XLoad f32 "sec_lut" (ir/IClamp 0 31 (ir/IAdd (ir/IVar "j2") (ir/IVar "kv2"))))))))
-             (ir/SOut 0 (ir/XVar "s0")))))
-    (ir/make-step "c1" (ir/SKFrame) 0 1 body)))
+  (let ((i32 (ir/TI32)) (f32 (ir/TF32)))
+    (ir/make-step "c1" (ir/SKFrame) 0 1
+      (list (ir/SLet "kv_r" i32 (ir/XLoad i32 "sec_kv" (ir/IConst 0))) (bind-clamped "kv" "kv_r" 40)
+            (ir/SLet "kv2_r" i32 (ir/XLoad i32 "sec_kv" (ir/IConst 1))) (bind-clamped "kv2" "kv2_r" 32)
+            (ir/SLet "s0" f32 (kf 0.0))
+            ;; kv=40, so j+kv reaches 103 and the load must remain clamped.
+            (ir/SLoopExit "j" 64 (ir/XICmp (ir/ILtS) i32 (ir/XIdx (ir/IVar "j")) (loop-limit 32 "kv"))
+              (list (accumulate-f32 "s0" (clamped-load "sec_lut" 31 "j" "kv"))))
+            ;; kv2=10, so j2+kv2 stops at 31 and the load is already in bounds.
+            (ir/SLoopExit "j2" 64 (ir/XICmp (ir/ILeS) i32 (loop-limit 32 "kv2") (ir/XIdx (ir/IVar "j2")))
+              (list (accumulate-f32 "s0" (clamped-load "sec_lut" 31 "j2" "kv2"))))
+            (ir/SOut 0 (ir/XVar "s0"))))))
 
-;; Build C2 trigger step: `SFor` scalar body reads outer `osc` accumulator `ph` updated by `SSet ph (ph + 1)`.
+;; Build a two-iteration LUT frame with the same accumulator, optional initialization and single output.
+(def- lut-frame ((name str) (pre (list ir/Stmt)) (body (list ir/Stmt))) -> ir/Step
+  (ir/make-step name (ir/SKFrame) 0 1
+    (append pre (list (ir/SLet "acc" (ir/TF32) (kf 0.0)) (ir/SFor "vg" 2 body) (ir/SOut 0 (ir/XVar "acc"))))))
+
+;; C2 reads the loop-carried phase inside a scalar load before incrementing it.
 (def- r1b-sec-c2-step () -> ir/Step
-  (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (i32 (ir/TI32))
-         (kf (lambda ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v))))
-         (pack4 (lambda ((a ir/Expr) (b ir/Expr) (c ir/Expr) (d ir/Expr)) -> ir/Expr
-                  (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (funcall kf 0.0)) a) b) c) d)))
-         (body
-           (list
-             (ir/SLet "ph" f32 (funcall kf 0.0))
-             (ir/SLet "acc" f32 (funcall kf 0.0))
-             (ir/SFor "vg" 2
-               (list
-                 (ir/SLet "pi" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "ph")))
-                 (ir/SLet "l0" f32 (ir/XLoad f32 "sec_lut" (ir/IMask 5 (ir/IVar "pi"))))
-                 (ir/SLet "pk" v4 (funcall pack4 (ir/XVar "l0") (ir/XVar "l0") (ir/XVar "l0") (ir/XVar "l0")))
-                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XHadd v4 (ir/XVar "pk"))))
-                 (ir/SSet "ph" (ir/XFBin (ir/FAdd) f32 (ir/XVar "ph") (funcall kf 1.0)))))
-             (ir/SOut 0 (ir/XVar "acc")))))
-    (ir/make-step "c2" (ir/SKFrame) 0 1 body)))
+  (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (l0 (ir/XVar "l0")))
+    (lut-frame "c2" (list (ir/SLet "ph" f32 (kf 0.0)))
+      (list (ir/SLet "pi" (ir/TI32) (as-i32 (ir/XVar "ph")))
+            (ir/SLet "l0" f32 (load-f32 "sec_lut" (ir/IMask 5 (ir/IVar "pi"))))
+            (ir/SLet "pk" v4 (pack4 l0 l0 l0 l0))
+            (accumulate-f32 "acc" (ir/XHadd v4 (ir/XVar "pk")))
+            (accumulate-f32 "ph" (kf 1.0))))))
 
-;; Build C3(a)+(b) multi-flush scalar chain + acc-reads-scalar step, and C3(c) `XSplat` scalar-capture step.
+;; C3 tests a multi-flush scalar chain and a loop-local scalar captured by a splat.
 (def- r1b-sec-c3-steps () -> (list ir/Step)
-  (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (i32 (ir/TI32))
-         (kf (lambda ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v))))
-         (pack4 (lambda ((a ir/Expr) (b ir/Expr) (c ir/Expr) (d ir/Expr)) -> ir/Expr
-                  (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (funcall kf 0.0)) a) b) c) d)))
-         (vg4 (ir/IMulc 4 (ir/IVar "vg")))
-         (b-multi
-           (list
-             (ir/SLet "acc" f32 (funcall kf 0.0))
-             (ir/SFor "vg" 2
-               (list
-                 (ir/SLet "vin" v4 (ir/XLoad v4 "sec_st" vg4))
-                 (ir/SLet "i0" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XExtract v4 0 (ir/XVar "vin"))))
-                 (ir/SLet "i1" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XExtract v4 1 (ir/XVar "vin"))))
-                 (ir/SLet "i2" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XExtract v4 2 (ir/XVar "vin"))))
-                 (ir/SLet "i3" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XExtract v4 3 (ir/XVar "vin"))))
-                 (ir/SLet "t0" f32 (ir/XLoad f32 "sec_lut" (ir/IMask 5 (ir/IVar "i0"))))
-                 (ir/SLet "t1" f32 (ir/XLoad f32 "sec_lut" (ir/IMask 5 (ir/IVar "i1"))))
-                 (ir/SLet "t2" f32 (ir/XLoad f32 "sec_lut" (ir/IMask 5 (ir/IVar "i2"))))
-                 (ir/SLet "t3" f32 (ir/XLoad f32 "sec_lut" (ir/IMask 5 (ir/IVar "i3"))))
-                 (ir/SLet "pk0" v4 (funcall pack4 (ir/XVar "t0") (ir/XVar "t1") (ir/XVar "t2") (ir/XVar "t3")))
-                 (ir/SLet "u0" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "t0") (ir/XVar "t0")))
-                 (ir/SLet "pk1" v4 (funcall pack4 (ir/XVar "u0") (ir/XVar "t1") (ir/XVar "t2") (ir/XVar "t3")))
-                 (ir/SLet "fm" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "pk0") (ir/XVar "pk1")))
-                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc")
-                                  (ir/XFBin (ir/FAdd) f32 (ir/XHadd v4 (ir/XVar "fm")) (ir/XVar "t0"))))))
-             (ir/SOut 0 (ir/XVar "acc"))))
-         (b-splat
-           (list
-             (ir/SLet "acc" f32 (funcall kf 0.0))
-             (ir/SFor "vg" 2
-               (list
-                 (ir/SLet "vin" v4 (ir/XLoad v4 "sec_st" vg4))
-                 (ir/SLet "i0" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XExtract v4 0 (ir/XVar "vin"))))
-                 (ir/SLet "t0" f32 (ir/XLoad f32 "sec_lut" (ir/IMask 5 (ir/IVar "i0"))))
-                 (ir/SLet "vs" v4 (ir/XSplat v4 (ir/XVar "t0")))
-                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XHadd v4 (ir/XVar "vs"))))))
-             (ir/SOut 0 (ir/XVar "acc")))))
-    (list (ir/make-step "c3a" (ir/SKFrame) 0 1 b-multi)
-          (ir/make-step "c3c" (ir/SKFrame) 0 1 b-splat))))
+  (let* ((v4 (ir/TF32x4))
+         (vin (ir/SLet "vin" v4 (ir/XLoad v4 "sec_st" (ir/IMulc 4 (ir/IVar "vg")))))
+         (t0 (ir/XVar "t0")) (t1 (ir/XVar "t1")) (t2 (ir/XVar "t2")) (t3 (ir/XVar "t3")))
+    (list
+      (lut-frame "c3a" nil
+        (append (list vin) (lut-lanes "vin" "sec_lut" 5 '(0 1 2 3))
+          (list (ir/SLet "pk0" v4 (pack4 t0 t1 t2 t3))
+                (ir/SLet "u0" (ir/TF32) (add-f32 t0 t0))
+                (ir/SLet "pk1" v4 (pack4 (ir/XVar "u0") t1 t2 t3))
+                (ir/SLet "fm" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "pk0") (ir/XVar "pk1")))
+                (accumulate-f32 "acc" (add-f32 (ir/XHadd v4 (ir/XVar "fm")) t0)))))
+      (lut-frame "c3c" nil
+        (append (list vin) (lut-lanes "vin" "sec_lut" 5 '(0))
+          (list (ir/SLet "vs" v4 (ir/XSplat v4 t0)) (accumulate-f32 "acc" (ir/XHadd v4 (ir/XVar "vs")))))))))
 
-;; Build 32-entry non-zero `KConst` LUT `(0.125, 0.25, ..., 4.0)` for `adsp_x64_r1b_sec`.
-(def- r1b-sec-mk-lut ((i i64) (acc (list ev/Val))) -> (list ev/Val)
-  (if (fx>= i 32) (reverse acc)
-    (r1b-sec-mk-lut (fx+ i 1) (cons (ev/VF (f64* (f64 (fx+ i 1)) 0.125)) acc))))
-
-;; Build `r1c` Step 0: `RDI` scratch-cache clobber regressions for `SStore`, `XFBin FAdd`, and `XFma`.
+;; Step 0 checks that a large clamped load cannot steal RDI from a pending small-region access.
 (def- r1c-rdi-step () -> ir/Step
-  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-         (kf (lambda ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v))))
-         (body
-           (list
-             (ir/SLet "i" i32 (ir/XIdx (ir/IClamp 0 3 (ir/IVar "i_r"))))
-             (ir/SLet "j" i32 (ir/XIdx (ir/IClamp 0 3 (ir/IVar "j_r"))))
-             (ir/SLet "p" i32 (ir/XIdx (ir/IClamp 0 31 (ir/IVar "p_r"))))
-             (ir/SLet "q" i32 (ir/XIdx (ir/IClamp 0 31 (ir/IVar "q_r"))))
-             (ir/SLet "s0" f32 (ir/XLoad f32 "r1c_sm" (ir/IClamp 0 3 (ir/IAdd (ir/IVar "i") (ir/IVar "j")))))
-             ;; `v` loads `r1c_big[p+q]` (clobbering `RDI` to 50) before storing into `r1c_sm[i+j]`.
-             (ir/SStore f32 "r1c_sm" (ir/IClamp 0 3 (ir/IAdd (ir/IVar "i") (ir/IVar "j")))
-               (ir/XFUn (ir/FFlush) f32
-                 (ir/XGuard f32
-                   (ir/XFBin (ir/FAdd) f32
-                     (ir/XLoad f32 "r1c_big" (ir/IClamp 0 63 (ir/IAdd (ir/IVar "p") (ir/IVar "q"))))
-                     (ir/XVar "s0"))
-                   (funcall kf 0.0))))
-             ;; `XFBin FAdd`: LHS loads `r1c_big[p+q]` (clobbering `RDI`) before folding RHS `r1c_sm[i+j]`.
-             (ir/SLet "s1" f32 (ir/XLoad f32 "r1c_sm" (ir/IClamp 0 3 (ir/IAdd (ir/IVar "i") (ir/IVar "j")))))
-             (ir/SLet "fb" f32
-               (ir/XFBin (ir/FAdd) f32
-                 (ir/XLoad f32 "r1c_big" (ir/IClamp 0 63 (ir/IAdd (ir/IVar "p") (ir/IVar "q"))))
-                 (ir/XLoad f32 "r1c_sm" (ir/IClamp 0 3 (ir/IAdd (ir/IVar "i") (ir/IVar "j"))))))
-             ;; `XFma`: operand 1 loads `r1c_big[p+q]` (clobbering `RDI`) before folding operand 3 `r1c_sm[i+j]`.
-             (ir/SLet "s2" f32 (ir/XLoad f32 "r1c_sm" (ir/IClamp 0 3 (ir/IAdd (ir/IVar "i") (ir/IVar "j")))))
-             (ir/SLet "fm" f32
-               (ir/XFma f32
-                 (ir/XLoad f32 "r1c_big" (ir/IClamp 0 63 (ir/IAdd (ir/IVar "p") (ir/IVar "q"))))
-                 (funcall kf 2.0)
-                 (ir/XLoad f32 "r1c_sm" (ir/IClamp 0 3 (ir/IAdd (ir/IVar "i") (ir/IVar "j"))))))
-             (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "s1") (ir/XVar "fb"))
-                                  (ir/XFBin (ir/FAdd) f32 (ir/XVar "s2") (ir/XVar "fm"))))))
-         (pre (list (ir/SLet "i_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 0)))
-                    (ir/SLet "j_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 1)))
-                    (ir/SLet "p_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 2)))
-                    (ir/SLet "q_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 3))))))
-    (ir/make-step "r1c_rdi" (ir/SKFrame) 0 1 (append pre body))))
+  (let ((f32 (ir/TF32))
+        (small (clamped-load "r1c_sm" 3 "i" "j"))
+        (big (clamped-load "r1c_big" 63 "p" "q")))
+    (ir/make-step "r1c_rdi" (ir/SKFrame) 0 1
+      (append (r1c-indices '("i_r" "j_r" "p_r" "q_r") '(0 1 2 3))
+        (list (bind-clamped "i" "i_r" 3) (bind-clamped "j" "j_r" 3)
+              (bind-clamped "p" "p_r" 31) (bind-clamped "q" "q_r" 31)
+              ;; Clobber before SStore, before folding the RHS, and before folding FMA operand 3.
+              (ir/SLet "s0" f32 small)
+              (ir/SStore f32 "r1c_sm" (ir/IClamp 0 3 (ir/IAdd (ir/IVar "i") (ir/IVar "j")))
+                (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (add-f32 big (ir/XVar "s0")) (kf 0.0))))
+              (ir/SLet "s1" f32 small) (ir/SLet "fb" f32 (add-f32 big small))
+              (ir/SLet "s2" f32 small) (ir/SLet "fm" f32 (ir/XFma f32 big (kf 2.0) small))
+              (ir/SOut 0 (add-f32 (add-f32 (ir/XVar "s1") (ir/XVar "fb"))
+                                  (add-f32 (ir/XVar "s2") (ir/XVar "fm")))))))))
 
-;; Build `r1c` Step 1: `SLoopExit` shadowing (`SLet "kv" 100`), key collision (`i`+`k+p` vs `i+k`+`p`), and inverted `IClamp 10 5`.
+;; Step 1 checks bounds after a loop-local mutation and distinct keys for i+k+p with different names.
 (def- r1c-sloop-clamp-step () -> ir/Step
-  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-         (kf (lambda ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v))))
-         (body
-           (list
-             (ir/SLet "kv" i32 (ir/XIdx (ir/IClamp 0 31 (ir/IVar "i_r"))))
-             (ir/SLet "k+p" i32 (ir/XIdx (ir/IClamp 0 3 (ir/IVar "i_r"))))
-             (ir/SLet "i+k" i32 (ir/XIdx (ir/IClamp 0 63 (ir/IVar "p_r"))))
-             (ir/SLet "p" i32 (ir/XIdx (ir/IClamp 0 63 (ir/IVar "q_r"))))
-             (ir/SLet "acc" f32 (funcall kf 0.0))
-             ;; Mutation test: `SSet "kv" 100` inside `SLoopExit` MUST NOT elide `IClamp 0 31`!
-             (ir/SLoopExit "j" 4
-               (ir/XICmp (ir/ILeS) i32 (ir/XIBin (ir/ISubW) i32 (i32c 32) (ir/XVar "kv")) (ir/XIdx (ir/IVar "j")))
-               (list
-                 (ir/SSet "kv" (i32c 100))
-                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc")
-                                  (ir/XLoad f32 "r1c_big" (ir/IClamp 0 31 (ir/IAdd (ir/IVar "j") (ir/IVar "kv"))))))))
-             ;; Key collision test: `("i","k+p")` vs `("i+k","p")` MUST NOT collide!
-             (ir/SLoopExit "i" 4
-               (ir/XICmp (ir/ILeS) i32 (ir/XIBin (ir/ISubW) i32 (i32c 4) (ir/XVar "k+p")) (ir/XIdx (ir/IVar "i")))
-               (list
-                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc")
-                                  (ir/XLoad f32 "r1c_big" (ir/IClamp 0 3 (ir/IAdd (ir/IVar "i+k") (ir/IVar "p"))))))))
-             (ir/SOut 0 (ir/XVar "acc"))))
-         (pre (list (ir/SLet "i_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 0)))
-                    (ir/SLet "p_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 2)))
-                    (ir/SLet "q_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 3))))))
-    (ir/make-step "r1c_sloop" (ir/SKFrame) 0 1 (append pre body))))
+  (let ((i32 (ir/TI32)))
+    (ir/make-step "r1c_sloop" (ir/SKFrame) 0 1
+      (append (r1c-indices '("i_r" "p_r" "q_r") '(0 2 3))
+        (list (bind-clamped "kv" "i_r" 31) (bind-clamped "k+p" "i_r" 3)
+              (bind-clamped "i+k" "p_r" 63) (bind-clamped "p" "q_r" 63)
+              (ir/SLet "acc" (ir/TF32) (kf 0.0))
+              (ir/SLoopExit "j" 4 (ir/XICmp (ir/ILeS) i32 (loop-limit 32 "kv") (ir/XIdx (ir/IVar "j")))
+                (list (ir/SSet "kv" (i32c 100)) (accumulate-f32 "acc" (clamped-load "r1c_big" 31 "j" "kv"))))
+              (ir/SLoopExit "i" 4 (ir/XICmp (ir/ILeS) i32 (loop-limit 4 "k+p") (ir/XIdx (ir/IVar "i")))
+                (list (accumulate-f32 "acc" (clamped-load "r1c_big" 3 "i+k" "p"))))
+              (ir/SOut 0 (ir/XVar "acc")))))))
 
-;; Build `r1c` Steps 2..6: all 5 negative LUT-widener safety guards (rejected by `step-try-widen-vec8`, exact on XMM).
+;; Build the same two-iteration frame around each LUT widener guard.
+(def- lut-guard-step ((name str) (prefix (list ir/Stmt)) (init ir/Expr) (loop (list ir/Stmt)) (out ir/Expr)) -> ir/Step
+  (ir/make-step name (ir/SKFrame) 0 1
+    (append prefix (list (ir/SLet "acc" (ir/TF32) init) (ir/SFor "vg" 2 loop) (ir/SOut 0 out)))))
+
+;; Check all five negative LUT-widener guards on XMM.
 (def- r1c-lut-neg-steps () -> (list ir/Step)
-  (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (i32 (ir/TI32))
-         (kf (lambda ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v))))
-         (pack4 (lambda ((a ir/Expr) (b ir/Expr) (c ir/Expr) (d ir/Expr)) -> ir/Expr
-                  (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (funcall kf 0.0)) a) b) c) d)))
-         (vg4 (ir/IMulc 4 (ir/IVar "vg")))
-         (base-loop
-           (list
-             (ir/SLet "v_in" v4 (ir/XLoad v4 "r1c_st" vg4))
-             (ir/SLet "q" f32 (ir/XLoad f32 "r1c_big" (ir/IMask 4 (ir/IVar "vg"))))
-             (ir/SLet "pk" v4 (funcall pack4 (ir/XVar "q") (ir/XVar "q") (ir/XVar "q") (ir/XVar "q")))
-             (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "v_in") (ir/XVar "pk")))))))
-         ;; 4a: `post` `SOut` containing `XHadd(XLoad TF32x4 "r1c_tail4" 0)` -> MUST reject!
-         (st-4a (ir/make-step "r1c_4a" (ir/SKFrame) 0 1
-                  (list (ir/SLet "acc" f32 (funcall kf 0.0))
-                        (ir/SFor "vg" 2 base-loop)
-                        (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc")
-                                     (ir/XHadd v4 (ir/XLoad v4 "r1c_tail4" (ir/IConst 0))))))))
-         ;; 4b: `pre` scalar `SLet` containing `XExtract(XLoad TF32x4 "r1c_tail4" 0)` -> MUST reject!
-         (st-4b (ir/make-step "r1c_4b" (ir/SKFrame) 0 1
-                  (list (ir/SLet "acc" f32 (ir/XExtract v4 0 (ir/XLoad v4 "r1c_tail4" (ir/IConst 0))))
-                        (ir/SFor "vg" 2 base-loop)
-                        (ir/SOut 0 (ir/XVar "acc")))))
-         ;; 4c: `pack4` with varying `XGuard` reset `XSplat(float(vg))` -> MUST reject!
-         (st-4c (ir/make-step "r1c_4c" (ir/SKFrame) 0 1
-                  (list (ir/SLet "acc" f32 (funcall kf 0.0))
-                        (ir/SFor "vg" 2
-                          (list
-                            (ir/SLet "q" f32 (ir/XLoad f32 "r1c_big" (ir/IMask 4 (ir/IVar "vg"))))
-                            (ir/SLet "pk" v4
-                              (ir/XFUn (ir/FFlush) v4
-                                (ir/XGuard v4
-                                  (funcall pack4 (ir/XVar "q") (ir/XVar "q") (ir/XVar "q") (ir/XVar "q"))
-                                  (ir/XSplat v4 (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx (ir/IVar "vg")))))))
-                            (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XHadd v4 (ir/XVar "pk"))))))
-                        (ir/SOut 0 (ir/XVar "acc")))))
-         ;; 4d: consecutive dependent packs `pk1` reading `pk0` -> MUST reject!
-         (st-4d (ir/make-step "r1c_4d" (ir/SKFrame) 0 1
-                  (list (ir/SLet "acc" f32 (funcall kf 0.0))
-                        (ir/SFor "vg" 2
-                          (list
-                            (ir/SLet "q" f32 (ir/XLoad f32 "r1c_big" (ir/IMask 4 (ir/IVar "vg"))))
-                            (ir/SLet "pk0" v4 (funcall pack4 (ir/XVar "q") (ir/XVar "q") (ir/XVar "q") (ir/XVar "q")))
-                            (ir/SLet "pk1" v4
-                              (funcall pack4 (ir/XExtract v4 0 (ir/XVar "pk0")) (ir/XVar "q") (ir/XVar "q") (ir/XVar "q")))
-                            (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XHadd v4 (ir/XVar "pk1"))))))
-                        (ir/SOut 0 (ir/XVar "acc")))))
-         ;; 4e: outer `q__hi` colliding with loop-local `q`'s generated `q__hi` -> MUST reject!
-         (st-4e (ir/make-step "r1c_4e" (ir/SKFrame) 0 1
-                  (list (ir/SLet "q__hi" f32 (funcall kf 3.25))
-                        (ir/SLet "acc" f32 (funcall kf 0.0))
-                        (ir/SFor "vg" 2 base-loop)
-                        (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "q__hi")))))))
-    (list st-4a st-4b st-4c st-4d st-4e)))
+  (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+         (acc (ir/XVar "acc")) (q (ir/XVar "q")) (zero (kf 0.0))
+         (tail4 (ir/XLoad v4 "r1c_tail4" (ir/IConst 0)))
+         (load-q (ir/SLet "q" f32 (load-f32 "r1c_big" (ir/IMask 4 (ir/IVar "vg")))))
+         (pack-q (pack4 q q q q))
+         (base-loop (list (ir/SLet "v_in" v4 (ir/XLoad v4 "r1c_st" (ir/IMulc 4 (ir/IVar "vg"))))
+                          load-q (ir/SLet "pk" v4 pack-q)
+                          (ir/SSet "acc" (add-f32 acc (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "v_in") (ir/XVar "pk")))))))
+         (varying (ir/XSplat v4 (as-f32 (ir/XIdx (ir/IVar "vg")))))
+         (guarded (ir/XFUn (ir/FFlush) v4 (ir/XGuard v4 pack-q varying)))
+         (dependent (pack4 (ir/XExtract v4 0 (ir/XVar "pk0")) q q q)))
+    (list
+      ;; 4a: Vector load in the trailing output.
+      (lut-guard-step "r1c_4a" nil zero base-loop (add-f32 acc (ir/XHadd v4 tail4)))
+      ;; 4b: Vector load used by the scalar initializer.
+      (lut-guard-step "r1c_4b" nil (ir/XExtract v4 0 tail4) base-loop acc)
+      ;; 4c: Lane reset varies with vg.
+      (lut-guard-step "r1c_4c" nil zero
+        (list load-q (ir/SLet "pk" v4 guarded) (ir/SSet "acc" (add-f32 acc (ir/XHadd v4 (ir/XVar "pk"))))) acc)
+      ;; 4d: A second pack depends on the first.
+      (lut-guard-step "r1c_4d" nil zero
+        (list load-q (ir/SLet "pk0" v4 pack-q) (ir/SLet "pk1" v4 dependent)
+              (ir/SSet "acc" (add-f32 acc (ir/XHadd v4 (ir/XVar "pk1"))))) acc)
+      ;; 4e: A live outer definition collides with the candidate's generated name.
+      (lut-guard-step "r1c_4e" (list (ir/SLet "q__hi" f32 (kf 3.25))) zero base-loop (add-f32 acc (ir/XVar "q__hi"))))))
 
-;; Build 64-entry non-zero `KConst` LUT `(0.125, 0.25, ..., 8.0)` for `adsp_x64_r1c`.
-(def- r1c-mk-big ((i i64) (acc (list ev/Val))) -> (list ev/Val)
-  (if (fx>= i 64) (reverse acc)
-    (r1c-mk-big (fx+ i 1) (cons (ev/VF (f64* (f64 (fx+ i 1)) 0.125)) acc))))
-
-;; Build `r1c` Step 7: injective `iexpr-key` regression (`a + "b,$c"` on 64-elem `r1c_big` then `"a,$b" + c` on 4-elem `r1c_tail4`).
+;; Step 7 checks token delimiters in index names cannot alias the large and small loads.
 (def- r1c-key-tok-step () -> ir/Step
-  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-         (body
-           (list
-             (ir/SLet "a" i32 (ir/XIdx (ir/IClamp 0 31 (ir/IVar "p_r"))))
-             (ir/SLet "b,$c" i32 (ir/XIdx (ir/IClamp 0 31 (ir/IVar "q_r"))))
-             (ir/SLet "a,$b" i32 (ir/XIdx (ir/IClamp 0 1 (ir/IVar "i_r"))))
-             (ir/SLet "c" i32 (ir/XIdx (ir/IClamp 0 1 (ir/IVar "j_r"))))
-             ;; Loads `r1c_big[50]` into `RDI` under key `(+$(1:a),$(4:b,$c))`; MUST NOT collide with `(+$(4:a,$b),$(1:c))`!
-             (ir/SLet "v1" f32 (ir/XLoad f32 "r1c_big" (ir/IClamp 0 63 (ir/IAdd (ir/IVar "a") (ir/IVar "b,$c")))))
-             (ir/SLet "v2" f32 (ir/XLoad f32 "r1c_tail4" (ir/IClamp 0 3 (ir/IAdd (ir/IVar "a,$b") (ir/IVar "c")))))
-             (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "v1") (ir/XVar "v2")))))
-         (pre (list (ir/SLet "i_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 0)))
-                    (ir/SLet "j_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 1)))
-                    (ir/SLet "p_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 2)))
-                    (ir/SLet "q_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 3))))))
-    (ir/make-step "r1c_ktok" (ir/SKFrame) 0 1 (append pre body))))
+  (let ((f32 (ir/TF32)))
+    (ir/make-step "r1c_ktok" (ir/SKFrame) 0 1
+      (append (r1c-indices '("i_r" "j_r" "p_r" "q_r") '(0 1 2 3))
+        (list (bind-clamped "a" "p_r" 31) (bind-clamped "b,$c" "q_r" 31)
+              (bind-clamped "a,$b" "i_r" 1) (bind-clamped "c" "j_r" 1)
+              (ir/SLet "v1" f32 (clamped-load "r1c_big" 63 "a" "b,$c"))
+              (ir/SLet "v2" f32 (clamped-load "r1c_tail4" 3 "a,$b" "c"))
+              (ir/SOut 0 (add-f32 (ir/XVar "v1") (ir/XVar "v2"))))))))
 
 ;; Build `r1c` Step 8: `SFor` counter named `"__sum_1:i+1:k"` (`n=1` nested in `SIf` using `IVar` directly, and `n=2`)
 ;; MUST NOT poison `ib`, elide `IClamp 0 3`, or crash with unbound IExpr var in `emit-sfor`.
 (def- r1c-sfor-ns-step () -> ir/Step
   (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-         (kf (lambda ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v))))
-         (ld (ir/XLoad f32 "r1c_big" (ir/IClamp 0 3 (ir/IAdd (ir/IVar "i") (ir/IVar "k")))))
-         (ld-iv (ir/XLoad f32 "r1c_big" (ir/IVar "__sum_1:i+1:k")))
-         (upd1 (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc")
-                                      (ir/XFBin (ir/FAdd) f32 ld ld-iv)))))
-         (upd2 (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") ld))))
+         (ld (load-f32 "r1c_big" (ir/IClamp 0 3 (ir/IAdd (ir/IVar "i") (ir/IVar "k")))))
+         (ld-iv (load-f32 "r1c_big" (ir/IVar "__sum_1:i+1:k")))
+         (upd1 (list (ir/SSet "acc" (add-f32 (ir/XVar "acc")
+                                      (add-f32 ld ld-iv)))))
+         (upd2 (list (ir/SSet "acc" (add-f32 (ir/XVar "acc") ld))))
          (body
            (list
              (ir/SLet "i" i32 (ir/XIdx (ir/IClamp 0 31 (ir/IVar "p_r"))))
              (ir/SLet "k" i32 (ir/XIdx (ir/IClamp 0 31 (ir/IVar "q_r"))))
-             (ir/SLet "acc" f32 (funcall kf 0.0))
+             (ir/SLet "acc" f32 (kf 0.0))
              ;; Nested inside SIf so LICM top-level unroller does NOT remove the n=1 SFor before emit-sfor!
              (ir/SIf (ir/XICmp (ir/ILeS) i32 (ir/XInt i32 0) (ir/XVar "i"))
                      (list (ir/SFor "__sum_1:i+1:k" 1 upd1)
                            (ir/SFor "__sum_1:i+1:k" 2 upd2))
                      nil)
              ;; `__i32_xn` MUST NOT poison `nn` lookup for `xn` (NaN -> `XGuard` yields 2.5, `CvtFI32` yields 0).
-             (ir/SLet "__i32_xn" f32 (funcall kf 1.0))
-             (ir/SLet "xn" f32 (ir/XFBin (ir/FDiv) f32 (funcall kf 0.0) (funcall kf 0.0)))
-             (ir/SLet "xg" f32 (ir/XGuard f32 (ir/XVar "xn") (funcall kf 2.5)))
-             (ir/SLet "xi" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "xn")))
-             (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc")
-                          (ir/XFBin (ir/FAdd) f32 (ir/XVar "xg") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "xi")))))))
-         (pre (list (ir/SLet "p_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 2)))
-                    (ir/SLet "q_r" i32 (ir/XLoad i32 "r1c_idx" (ir/IConst 3))))))
+             (ir/SLet "__i32_xn" f32 (kf 1.0))
+             (ir/SLet "xn" f32 (ir/XFBin (ir/FDiv) f32 (kf 0.0) (kf 0.0)))
+             (ir/SLet "xg" f32 (ir/XGuard f32 (ir/XVar "xn") (kf 2.5)))
+             (ir/SLet "xi" i32 (as-i32 (ir/XVar "xn")))
+             (ir/SOut 0 (add-f32 (ir/XVar "acc")
+                          (add-f32 (ir/XVar "xg") (as-f32 (ir/XVar "xi")))))))
+         (pre (r1c-indices '("p_r" "q_r") '(2 3))))
     (ir/make-step "r1c_sfns" (ir/SKFrame) 0 1 (append pre body))))
 
 ;; Build `adsp_x64_r1c`: 0-ULP oracle regressions for all 3-LLM audit findings (RDI clobber, SLoopExit, inverted clamp, LUT guards, R2 fixes).
@@ -587,11 +486,9 @@
                   (append (r1c-lut-neg-steps) (list (r1c-key-tok-step) (r1c-sfor-ns-step))))))
          (k (ir/make-kernel "adsp_x64_r1c" 16 0 9 (list 48000) 4 4 4 t 32768 regs steps)))
     (sc/program-build k 0 nil nil nil nil (list nil nil nil nil nil nil nil nil nil)
-                      (list (sc/WireOut 0 0) (sc/WireOut 1 0) (sc/WireOut 2 0) (sc/WireOut 3 0)
-                            (sc/WireOut 4 0) (sc/WireOut 5 0) (sc/WireOut 6 0) (sc/WireOut 7 0)
-                            (sc/WireOut 8 0))
+                      (output-wires 9 t nil)
                       (list (sc/make-resetinit "r1c_sm" sm-vals))
-                      (list (sc/make-constinit "r1c_big" (r1c-mk-big 0 nil))
+                      (list (sc/make-constinit "r1c_big" (lut-eighths 64 nil))
                             (sc/make-constinit "r1c_idx" idx-vals)
                             (sc/make-constinit "r1c_st" st-vals)
                             (sc/make-constinit "r1c_tail4" tail-vals))
@@ -647,14 +544,14 @@
   (let* ((regs (list (ir/make-region "sec_lut" (ir/EF32) 32 16 (ir/KConst) "")
                      (ir/make-region "sec_st" (ir/EF32) 8 16 (ir/KConst) "")
                      (ir/make-region "sec_kv" (ir/EI32) 4 16 (ir/KState) "c1")))
-         (lut-vals (r1b-sec-mk-lut 0 nil))
+         (lut-vals (lut-eighths 32 nil))
          (st-vals (list (ev/VF 1.0) (ev/VF 2.0) (ev/VF 3.0) (ev/VF 4.0)
                         (ev/VF 5.0) (ev/VF 6.0) (ev/VF 7.0) (ev/VF 8.0)))
          (kv-vals (list (ev/VI 40) (ev/VI 10) (ev/VI 0) (ev/VI 0)))
          (steps (cons (r1b-sec-c1-step) (cons (r1b-sec-c2-step) (r1b-sec-c3-steps))))
          (k (ir/make-kernel "adsp_x64_r1b_sec" 16 0 4 (list 48000) 4 4 4 t 32768 regs steps)))
     (sc/program-build k 0 nil nil nil nil (list nil nil nil nil)
-                      (list (sc/WireOut 0 0) (sc/WireOut 1 0) (sc/WireOut 2 0) (sc/WireOut 3 0))
+                      (output-wires 4 t nil)
                       (list (sc/make-resetinit "sec_kv" kv-vals))
                       (list (sc/make-constinit "sec_lut" lut-vals) (sc/make-constinit "sec_st" st-vals))
                       nil)))
@@ -674,14 +571,9 @@
          (m0 (f32b 2147483648))        ;; -0.0f
          (pinf (f32b 2139095040))      ;; +Inf
          (minf (f32b 4286578688))      ;; -Inf
-         (regs (list (ir/make-region "o32" (ir/EI32) 26 16 (ir/KState) "n0")
-                     (ir/make-region "o64" (ir/EI64) 4 16 (ir/KState) "n0")
-                     (ir/make-region "d0" (ir/EI64) 1 16 (ir/KState) "n0")
-                     (ir/make-region "d1" (ir/EI64) 1 16 (ir/KState) "n0")
-                     (ir/make-region "d2" (ir/EI64) 1 16 (ir/KState) "n0")
-                     (ir/make-region "d3" (ir/EI64) 1 16 (ir/KState) "n0")
-                     (ir/make-region "b_snan" (ir/EI32) 1 16 (ir/KState) "n0")
-                     (ir/make-region "b_nanop" (ir/EI32) 1 16 (ir/KState) "n0")))
+         (regs (oh/regions16 (ir/KState) "n0" (list (vec "o32" (ir/EI32) 26) (vec "o64" (ir/EI64) 4) (vec "d0" (ir/EI64) 1)
+                                 (vec "d1" (ir/EI64) 1) (vec "d2" (ir/EI64) 1) (vec "d3" (ir/EI64) 1)
+                                 (vec "b_snan" (ir/EI32) 1) (vec "b_nanop" (ir/EI32) 1))))
          (b64 (lambda ((e ir/Expr)) -> ir/Expr (ir/XCvt (ir/BitsFI) f64 i64 (ir/XFUn (ir/FCanon) f64 e))))
          (s1
            (list
@@ -698,10 +590,10 @@
              (ir/SLet "f4" f32x4 (ir/XInsert f32x4 2 (ir/XSplat f32x4 (f32b 1065353216)) (f32b 1077936128)))
              (ir/SOut 7 (ir/XHadd f32x4 (ir/XVar "f4")))
              ;; CvtFI32 saturation: NaN->0, +Inf->INT32_MAX, -Inf->INT32_MIN, 2147483647.999->MAX
-             (ir/SStore i32 "o32" (ir/IConst 0) (ir/XCvt (ir/CvtFI32) f32 i32 snan))
-             (ir/SStore i32 "o32" (ir/IConst 1) (ir/XCvt (ir/CvtFI32) f32 i32 pinf))
-             (ir/SStore i32 "o32" (ir/IConst 2) (ir/XCvt (ir/CvtFI32) f32 i32 minf))
-             (ir/SStore i32 "o32" (ir/IConst 3) (ir/XCvt (ir/CvtFI32) f64 i32 (f64c 2147483647.999)))
+             (store-op32 0 (as-i32 snan))
+             (store-op32 1 (as-i32 pinf))
+             (store-op32 2 (as-i32 minf))
+             (store-op32 3 (ir/XCvt (ir/CvtFI32) f64 i32 (f64c 2147483647.999)))
              ;; CvtU(2^64-1)->f64, Mixed-width `XSelect TF64 (XFCmp LT TF32 ...)`, `FPmax TF64 +-0`, `XHadd(TF64x2)`
              (ir/SStore i64 "d0" (ir/IConst 0) (funcall b64 (ir/XCvt (ir/CvtU) i64 f64 (i64c -1))))
              (ir/SLet "m_lt" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (ir/XVar "x") (f32b 1065353216)))
@@ -714,32 +606,31 @@
          (s2
            (list
              ;; `IAddSatS`/`ISubSatS` on `TI32` and `TI32x4`
-             (ir/SStore i32 "o32" (ir/IConst 4) (ir/XIBin (ir/IAddSatS) i32 (i32c 2147483640) (i32c 100)))
-             (ir/SStore i32 "o32" (ir/IConst 5) (ir/XIBin (ir/ISubSatS) i32 (i32c -2147483640) (i32c 100)))
+             (store-op32 4 (ir/XIBin (ir/IAddSatS) i32 (i32c 2147483640) (i32c 100)))
+             (store-op32 5 (ir/XIBin (ir/ISubSatS) i32 (i32c -2147483640) (i32c 100)))
              (ir/SLet "v4a" i32x4 (ir/XInsert i32x4 1 (ir/XSplat i32x4 (i32c 2147483640)) (i32c -2147483640)))
              (ir/SLet "v4b" i32x4 (ir/XInsert i32x4 1 (ir/XSplat i32x4 (i32c 100)) (i32c -100)))
              (ir/SLet "v4s" i32x4 (ir/XIBin (ir/IAddSatS) i32x4 (ir/XVar "v4a") (ir/XVar "v4b")))
-             (ir/SStore i32 "o32" (ir/IConst 6) (ir/XExtract i32x4 0 (ir/XVar "v4s")))
-             (ir/SStore i32 "o32" (ir/IConst 7) (ir/XExtract i32x4 1 (ir/XVar "v4s")))
+             (store-op32 6 (ir/XExtract i32x4 0 (ir/XVar "v4s")))
+             (store-op32 7 (ir/XExtract i32x4 1 (ir/XVar "v4s")))
              ;; `XHadd(TI16x8)` all -1 -> -8, AND all -32768 -> -262144 (no 16-bit wrap!)
-             (ir/SStore i32 "o32" (ir/IConst 8) (ir/XHadd i16x8 (ir/XSplat i16x8 (i32c -1))))
-             (ir/SStore i32 "o32" (ir/IConst 9) (ir/XHadd i16x8 (ir/XSplat i16x8 (i32c -32768))))
+             (store-op32 8 (ir/XHadd i16x8 (ir/XSplat i16x8 (i32c -1))))
+             (store-op32 9 (ir/XHadd i16x8 (ir/XSplat i16x8 (i32c -32768))))
              ;; `TMask8` splat/insert/extract/select on `TI16x8`
              (ir/SLet "mk8" m8 (ir/XInsert m8 3 (ir/XSplat m8 (ir/XICmp (ir/IEqI) i32 (i32c 0) (i32c 1)))
                                            (ir/XICmp (ir/IEqI) i32 (i32c 1) (i32c 1))))
              (ir/SLet "sel16" i16x8 (ir/XSelect i16x8 (ir/XVar "mk8") (ir/XSplat i16x8 (i32c 77)) (ir/XSplat i16x8 (i32c -5))))
-             (ir/SStore i32 "o32" (ir/IConst 10) (ir/XExtract i16x8 3 (ir/XVar "sel16")))
-             (ir/SStore i32 "o32" (ir/IConst 11) (ir/XExtract i16x8 2 (ir/XVar "sel16")))
-             ;; `IDivS`/`IRemS` guards (div0 & INT32_MIN/-1)
-             (ir/SStore i32 "o32" (ir/IConst 12) (ir/XIBin (ir/IDivS) i32 (i32c 42) (i32c 0)))
-             (ir/SStore i32 "o32" (ir/IConst 13) (ir/XIBin (ir/IDivS) i32 (i32c -2147483648) (i32c -1)))
-             (ir/SStore i32 "o32" (ir/IConst 14) (ir/XIBin (ir/IRemS) i32 (i32c -2147483648) (i32c -1)))
-             ;; `IMulhiS`/`IMulhiU`, `IClz`, shift-by-33, `IMul64S`/`IMul64U`
-             (ir/SStore i32 "o32" (ir/IConst 15) (ir/XIBin (ir/IMulhiS) i32 (i32c -1000000) (i32c 1000000)))
-             (ir/SStore i32 "o32" (ir/IConst 16) (ir/XIBin (ir/IMulhiU) i32 (i32c -1) (i32c -1)))
-             (ir/SStore i32 "o32" (ir/IConst 17) (ir/XIUn (ir/IClz) i32 (i32c 0)))
-             (ir/SStore i32 "o32" (ir/IConst 18) (ir/XIUn (ir/IClz) i32 (i32c 16)))
-             (ir/SStore i32 "o32" (ir/IConst 19) (ir/XIBin (ir/IShl) i32 (i32c 1) (i32c 33)))
+             (store-op32 10 (ir/XExtract i16x8 3 (ir/XVar "sel16")))
+             (store-op32 11 (ir/XExtract i16x8 2 (ir/XVar "sel16")))
+             ;; Guard div0 and MIN/-1; cover mulhi, clz and shift-by-33 in the neighboring slots.
+             (store-op32 12 (i32-bin (ir/IDivS) 42 0))
+             (store-op32 13 (i32-bin (ir/IDivS) -2147483648 -1))
+             (store-op32 14 (i32-bin (ir/IRemS) -2147483648 -1))
+             (store-op32 15 (i32-bin (ir/IMulhiS) -1000000 1000000))
+             (store-op32 16 (i32-bin (ir/IMulhiU) -1 -1))
+             (store-op32 17 (ir/XIUn (ir/IClz) i32 (i32c 0)))
+             (store-op32 18 (ir/XIUn (ir/IClz) i32 (i32c 16)))
+             (store-op32 19 (i32-bin (ir/IShl) 1 33))
              (ir/SStore i64 "o64" (ir/IConst 0) (ir/XIBin (ir/IMul64S) i32 (i32c -1000000) (i32c 1000000)))
              (ir/SStore i64 "o64" (ir/IConst 1) (ir/XIBin (ir/IMul64U) i32 (i32c -1) (i32c -1)))
              (ir/SStore i64 "o64" (ir/IConst 2) (ir/XIUn (ir/IClz) i64 (i64c 0)))
@@ -750,26 +641,24 @@
              (ir/SIf (ir/XFCmp (ir/FLt) f32 qnan (f32b 1065353216)) (list (ir/SSet "nb" (i32c 1))) nil)
              (ir/SIf (ir/XFCmp (ir/FLe) f32 qnan (f32b 1065353216)) (list (ir/SSet "nb" (i32c 2))) nil)
              (ir/SIf (ir/XFCmp (ir/FEq) f32 qnan qnan) (list (ir/SSet "nb" (i32c 4))) nil)
-             (ir/SStore i32 "o32" (ir/IConst 19) (ir/XIBin (ir/IAddW) i32 (ir/XVar "nb") (ir/XIBin (ir/IShl) i32 (i32c 1) (i32c 33))))
+             (store-op32 19 (ir/XIBin (ir/IAddW) i32 (ir/XVar "nb") (ir/XIBin (ir/IShl) i32 (i32c 1) (i32c 33))))
              ;; Regression for `eval-bin-ops-for` `t1`-clobber when `t0-safe-rhs-p` LHS (`reg op leaf`) pairs with complex RHS!
-             (ir/SLet "x10" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (f32b 1092616192)))
+             (ir/SLet "x10" f32 (add-f32 (ir/XVar "x") (f32b 1092616192)))
              (ir/SLet "cl_f" f32
                       (ir/XFBin (ir/FAdd) f32
-                                (ir/XFBin (ir/FMul) f32 (ir/XVar "x10") (f32b 1073741824))
+                                (mul-f32 (ir/XVar "x10") (f32b 1073741824))
                                 (ir/XFBin (ir/FAdd) f32
-                                          (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (f32b 1077936128))
-                                          (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (f32b 1084227584)))))
-             (ir/SStore i32 "o32" (ir/IConst 20)
-                        (ir/XCvt (ir/BitsFI) f32 i32
-                                 (ir/XFUn (ir/FCanon) f32 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XVar "cl_f") (f32b 0))))))
-             (ir/SLet "ix10" i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x10")))
+                                          (mul-f32 (ir/XIn 0) (f32b 1077936128))
+                                          (mul-f32 (ir/XIn 0) (f32b 1084227584)))))
+             (store-op32 20 (safe-bits (ir/XVar "cl_f")))
+             (ir/SLet "ix10" i32 (as-i32 (ir/XVar "x10")))
              (ir/SLet "cl_i" i32
                       (ir/XIBin (ir/IAddW) i32
                                 (ir/XIBin (ir/IMulW) i32 (ir/XVar "ix10") (i32c 3))
                                 (ir/XIBin (ir/IAddW) i32
-                                          (ir/XIBin (ir/IMulW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x10")) (i32c 5))
-                                          (ir/XIBin (ir/IMulW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x10")) (i32c 7)))))
-             (ir/SStore i32 "o32" (ir/IConst 21) (ir/XVar "cl_i"))
+                                          (ir/XIBin (ir/IMulW) i32 (as-i32 (ir/XVar "x10")) (i32c 5))
+                                          (ir/XIBin (ir/IMulW) i32 (as-i32 (ir/XVar "x10")) (i32c 7)))))
+             (store-op32 21 (ir/XVar "cl_i"))
              (ir/SLet "ix64" i64 (ir/XIBin (ir/IMul64S) i32 (ir/XVar "ix10") (i32c 1000)))
              (ir/SLet "cl_64" i64
                       (ir/XIBin (ir/IAddW) i64
@@ -784,8 +673,7 @@
          (step (ir/make-step "n0" (ir/SKFrame) 1 8 (append s1 (append s2 (x64-m5-regress-stmts)))))
          (k (ir/make-kernel "adsp_x64_ops" 64 1 8 (list 48000) 5 8 4 t 32768 regs (list step))))
     (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0)))
-                      (list (sc/WireOut 0 0) (sc/WireOut 0 1) (sc/WireOut 0 2) (sc/WireOut 0 3)
-                            (sc/WireOut 0 4) (sc/WireOut 0 5) (sc/WireOut 0 6) (sc/WireOut 0 7))
+                      (output-wires 8 nil nil)
                       nil nil nil)))
 
 ;; Build `adsp_x64_bif`: dedicated `BitsIF` (`i32 -> f32` and `i64 -> f64`) raw bit-cast verification kernel.
@@ -803,7 +691,7 @@
 
 ;; Run `p` on `nframes` of planar `ins` via `audio_rt.sched`, returning `(final-state . outputs-per-ch)`.
 (def- run-ref ((p sc/Program) (sr i64) (ins (list (list f64))) (nframes i64)) -> (pair sc/SchedState (list (list f64)))
-  (let* ((st0 (ok-st (sc/sched-init p (sc/sched-empty p) sr) "ref-init"))
+  (let* ((st0 (oh/boot p sr "ref-init"))
          (pr (sc/sched-process p st0 ins nframes)))
     (if (fx= (sc/schedout-status pr) (sc/ADSP-OK))
       (cons (sc/schedout-state pr) (sc/schedout-outs pr))
@@ -824,9 +712,9 @@
            (h (match el
                 ((ir/EF32) (hex32 (fe/f32-bits (match v ((ev/VF x) x) (_ 0.0)))))
                 ((ir/EF64) (hex64 (fe/f64-bits-u (match v ((ev/VF x) x) (_ 0.0)))))
-                ((ir/EI32) (hex32 (fxand (match v ((ev/VI k) (if (fixnump k) k 0)) (_ 0)) 4294967295)))
+                ((ir/EI32) (hex32 (fxand (match v ((ev/VI k) (oh/to-fx k)) (_ 0)) 4294967295)))
                 ((ir/EI64) (hex64 (mod (match v ((ev/VI k) k) (_ 0)) 18446744073709551616)))
-                (_ (hex32 (fxand (match v ((ev/VI k) (if (fixnump k) k 0)) (_ 0)) 65535))))))
+                (_ (hex32 (fxand (match v ((ev/VI k) (oh/to-fx k)) (_ 0)) 65535))))))
       (fmt-vals el vs (fx+ i 1) n (cons h acc)))))
 
 ;; Emit ELF64 `.o` file for `p` into `dir/<name>.o`.
@@ -837,11 +725,9 @@
       ((res/Err m) (error (cat "emit-x64-elf failed for " nm ": " m)))
       ((res/Ok bs) (write-file path bs) path))))
 
-;; Extract byte offset of named region `rn` from `p`'s slab layout (or 0 if absent).
-(def- region-off ((p sc/Program) (rn str)) -> i64
-  (if-some (pl (lay/layout-find (sc/program-layout p) rn))
-    (lay/placed-offset pl)
-    0))
+;; Keep the assembly observations in the driver's slot order.
+(def- ops-observations () -> (list str) '("d0" "d1" "d2" "d3" "b_snan" "b_nanop"))
+(def- gpr-observations () -> (list str) '("gc0" "gc1" "gc2" "gc3"))
 
 ;; ---- The Alien driver, its kernel pointer table, and the encoded probes ----
 ;; The driver itself is tests/audio_rt/oracle_x64_driver.aln in mode 1, and
@@ -864,29 +750,11 @@
         "adsp_c11_biquad8" "adsp_c11_w7_rnn_vad_16k" "adsp_c11_w10b_full_16k"
         "adsp_rv_trace_f" "adsp_c11_rv_trace_f"))
 
-;; The 18 ABI suffixes, in slot order.
-(def- drv-suffixes () -> (list str)
-  (list "abi_version" "layout_hash" "slab_bytes" "slab_align" "max_frames" "channels_in"
-        "channels_out" "latency_frames" "ring_capacity" "init" "param_set" "table_set"
-        "bank_set" "prefault" "position" "ring_push_n" "process" "process_interleaved"))
-
-;; Every kernel symbol, kernel-major.
-(def- drv-symbols ((ks (list str))) -> (list str)
-  (if (null ks) nil
-    (append (drv-sym-one (car ks) (drv-suffixes)) (drv-symbols (cdr ks)))))
-
-;; One kernel's symbols, in slot order.
-(def- drv-sym-one ((k str) (sufs (list str))) -> (list str)
-  (if (null sufs) nil (cons (cat k "_" (car sufs)) (drv-sym-one k (cdr sufs)))))
-
 ;; Compare callee-save `r` against its sentinel and branch to `fail` on a clobber.
 (def- drv-check-sentinel ((b enc/X64Buf) (r i64) (lo i64) (hi i64) (fail i64)) -> enc/X64Buf
   (enc/x-jcc (enc/x-alu-rr (enc/x-movabs b (enc/R8) lo hi) 7 1 r (enc/R8)) (enc/CC-NE) fail))
 
-;; Encode the checked-call probe over the driver's 64-byte block: the function,
-;; slab, channel arrays, the dirtied frame count, the ok flag and hostile MXCSR,
-;; then room for the original and observed MXCSR. Installing the hostile state
-;; here keeps even a trap-enabled MXCSR away from any Alien floating point.
+;; Install hostile MXCSR around a raw call and compare the saved-register sentinels.
 (def- drv-checked-code () -> str
   (let* ((b0 (enc/x-alu-ri (enc/x-push (enc/x-push (enc/x-push (enc/x-push
               (enc/x-push (enc/x-push (enc/buf-new) (enc/RBX)) (enc/R12)) (enc/R13))
@@ -917,11 +785,7 @@
               (enc/x-pop b16 (enc/R10)) (enc/R15)) (enc/R14)) (enc/R13)) (enc/R12)) (enc/RBX))))
     (car (enc/buf-finish (enc/x-ret b17) 0))))
 
-;; Encode the dispatcher-race worker over the driver's argument block: atomically
-;; count this thread ready, spin on the shared go flag, and only then call the
-;; dispatcher's init and process 64 frames. Init has to wait for the flag too, not
-;; just process, because init is a dispatcher entry in its own right and would
-;; otherwise settle the cached probe before the other thread is even released.
+;; Release both workers before init so the first cached dispatcher probe races.
 (def- drv-worker-code () -> str
   (let* ((b0 (enc/x-mov-rr (enc/x-push (enc/buf-new) (enc/RBX)) 1 (enc/RBX) (enc/RDI)))
          (ls (enc/buf-new-lbl b0)) (spin (car ls)) (b1 (cdr ls))
@@ -943,49 +807,23 @@
                          (enc/RBX))))
     (car (enc/buf-finish (enc/x-ret b11) 0))))
 
-;; Emit the object holding `ox_vt_ptr`, both probes, and the 32 by 18 table. The probes take
-;; the first two slots of the last row, so the driver reaches them like any kernel entry.
+;; Place both probes in the first two slots of the last table row.
 (def- drv-table-object () -> str
-  (let ((syms (drv-symbols (drv-kernels))))
+  (let ((syms (oh/oracle-symbols (drv-kernels) (oh/abi-suffixes))))
     (if (not (fx= (len syms) 558)) (error "x86-64 kernel table doesn't hold 31 kernels of 18 slots")
       (elftab/kernel-table-object syms 32 (list (drv-checked-code) (drv-worker-code))))))
 
-;; Join layout values with spaces for the offsets module.
-(def- drv-vals-str ((xs (list i64)) (acc str)) -> str
-  (if (null xs) acc (drv-vals-str (cdr xs) (cat acc " " (str (car xs))))))
-
-;; Build the Alien driver object, the table, and the real MXCSR and ISA-probe
-;; wrapper compiled out of line from adsp_oracle_x64.h itself, after adsp_abi.h
-;; so the compiler still evaluates its layout assertions. Defining `static` and
-;; `inline` away is what gives the header's functions external symbols.
+;; Build the driver, relocated table and actual MXCSR wrapper, including adsp_abi.h assertions.
 (def- build-x64-driver ((p-bq sc/Program) (p-ops sc/Program) (p-go sc/Program)
                         (dir str) (cc str) (root str)) -> (? (list str)) (!io !fs !exec)
-  (let* ((vals (list (lay/layout-hash (sc/program-layout p-bq))
-                     (region-off p-ops "o32") (region-off p-ops "o64") (region-off p-ops "d0")
-                     (region-off p-ops "d1") (region-off p-ops "d2") (region-off p-ops "d3")
-                     (region-off p-ops "b_snan") (region-off p-ops "b_nanop")
-                     (region-off p-go "gc0") (region-off p-go "gc1")
-                     (region-off p-go "gc2") (region-off p-go "gc3")))
+  (let* ((vals (append (list (lay/layout-hash (sc/program-layout p-bq)))
+                       (oh/region-offsets p-ops (append '("o32" "o64") (ops-observations)))
+                       (oh/region-offsets p-go (gpr-observations))))
          (drv-o (cat dir "/driver.o")) (vt-o (cat dir "/driver_vt.o")) (fp-o (cat dir "/driver_fp.o"))
-         (_m (write-file (cat dir "/oracle_x64_offsets.aln")
-                         (cat "(module oracle_x64_offsets\n  (export vals fault mode)\n"
-                              "  ;; Certified layout values for this oracle build.\n"
-                              "  (def vals () -> (list i64) (list" (drv-vals-str vals "") "))\n"
-                              "  ;; MXCSR bit a planted fault flips, or zero.\n"
-                              "  (def fault () -> i64 0)\n"
-                              "  ;; One selects the direct x86-64 oracle.\n"
-                              "  (def mode () -> i64 1))\n")))
+         (_m (write-file (cat dir "/oracle_x64_offsets.aln") (oh/offsets-module vals 0 1)))
          (_t (write-file vt-o (drv-table-object)))
-         (r-drv (sh/exec-cmd (list (cat root "/build/alien") "--lib-dir" (cat root "/lib")
-                                   "--lib-dir" dir "-O2" "--strict-types" "--verify-ir"
-                                   "--caps" "ffi,io" "--target" "x86-64-linux"
-                                   "--file" (cat root "/tests/audio_rt/oracle_x64_driver.aln")
-                                   "--out-obj" drv-o) ""))
-         (r-fp (sh/exec-cmd (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                  "-ffp-contract=off" "-fno-fast-math" "-fno-math-errno"
-                                  "-Dstatic=" "-Dinline=" (cat "-I" root "/ext/audio_rt")
-                                  "-include" "adsp_abi.h" "-include" "adsp_oracle_x64.h"
-                                  "-x" "c" "-c" "/dev/null" "-o" fp-o) "")))
+         (r-drv (oh/compile-x64-driver root dir drv-o))
+         (r-fp (oh/compile-x64-wrapper cc root fp-o (list "-include" "adsp_abi.h"))))
     (cond
       ((not (fx= (at r-drv 0) 0))
        (progn (print (cat "DRIVER_COMPILE_FAIL: " (at r-drv 1) (at r-drv 2))) nil))
@@ -1006,204 +844,149 @@
                      (sc/program-io-in p) (sc/program-io-out p) (sc/program-ring p) (sc/program-event-stage p)
                      (sc/program-stats p) (sc/program-sched p) (sc/program-block-bufs p))))
 
-;; Build expected Phase 2 kernel reference lines from `audio_rt.sched` (`fused` profile).
+;; Format the first 16 samples from each selected channel after running a phase 2 fixture.
+(def- phase2-lines ((p sc/Program) (rate i64) (ins (list (list f64))) (frames i64) (tags (list str))) -> (list str)
+  (channel-lines tags (cdr (run-ref p rate ins frames)) 16))
+
+;; Label one line per requested channel, with a sample limit for the truncated traces.
+(def- channel-lines ((tags (list str)) (outs (list (list f64))) (samples i64)) -> (list str)
+  (if (null tags) nil
+    (cons (fmt-f32-line (car tags) (take-n (car outs) samples nil))
+          (channel-lines (cdr tags) (cdr outs) samples))))
+
+;; Keep both complete channels in these full-width traces.
+(def- channel-pair ((tags (list str)) (outs (list (list f64)))) -> (list str)
+  (list (fmt-f32-line (car tags) (nth 0 outs)) (fmt-f32-line (nth 1 tags) (nth 1 outs))))
+
+;; The pitch-shift case runs last in the printed trace.
 (def- build-phase2-expected ((p-r7 sc/Program) (p-10 sc/Program) (p-hr sc/Program) (p-pv sc/Program)
-                             (p-mb sc/Program) (p-ch sc/Program) (p-fl sc/Program)) -> (list str)
-  (let* ((v7i (gen-sig 160 3 0 nil))
-         (b0 (gen-sig 128 2 0 nil))
-         (b1 (gen-sig 128 9 0 nil))
-         (pi0 (gen-sig 256 2 0 nil))
-         (pi1 (gen-sig 256 9 0 nil))
-         (r-r7 (run-ref p-r7 16000 (list v7i) 160))
-         (r-10 (run-ref p-10 16000 (list v7i) 160))
-         (r-hr (run-ref p-hr 48000 (list b0) 128))
-         (r-mb (run-ref p-mb 48000 (list b0 b1) 128))
-         (r-ch (run-ref p-ch 48000 (list b0 b1) 128))
-         (r-fl (run-ref p-fl 48000 (list b0 b1) 128))
-         (r-pv (run-ref p-pv 48000 (list pi0 pi1) 256)))
-    (list (fmt-line "P2_RNNVAD" (take-n (nth 0 (cdr r-r7)) 16 nil))
-          (fmt-line "P2_W10B_0" (take-n (nth 0 (cdr r-10)) 16 nil))
-          (fmt-line "P2_W10B_1" (take-n (nth 1 (cdr r-10)) 16 nil))
-          (fmt-line "P2_HRTF_L" (take-n (nth 0 (cdr r-hr)) 16 nil))
-          (fmt-line "P2_HRTF_R" (take-n (nth 1 (cdr r-hr)) 16 nil))
-          (fmt-line "P2_MB3_L" (take-n (nth 0 (cdr r-mb)) 16 nil))
-          (fmt-line "P2_MB3_R" (take-n (nth 1 (cdr r-mb)) 16 nil))
-          (fmt-line "P2_CH_L" (take-n (nth 0 (cdr r-ch)) 16 nil))
-          (fmt-line "P2_CH_R" (take-n (nth 1 (cdr r-ch)) 16 nil))
-          (fmt-line "P2_FL_L" (take-n (nth 0 (cdr r-fl)) 16 nil))
-          (fmt-line "P2_FL_R" (take-n (nth 1 (cdr r-fl)) 16 nil))
-          (fmt-line "P2_PV_L" (take-n (nth 0 (cdr r-pv)) 16 nil))
-          (fmt-line "P2_PV_R" (take-n (nth 1 (cdr r-pv)) 16 nil)))))
+                            (p-mb sc/Program) (p-ch sc/Program) (p-fl sc/Program)) -> (list str)
+  (let* ((voice (list (gen-sig 160 3 0 nil)))
+         (left (gen-sig 128 2 0 nil))
+         (stereo (list left (gen-sig 128 9 0 nil))))
+    (append
+      (phase2-lines p-r7 16000 voice 160 '("P2_RNNVAD"))
+      (phase2-lines p-10 16000 voice 160 '("P2_W10B_0" "P2_W10B_1"))
+      (phase2-lines p-hr 48000 (list left) 128 '("P2_HRTF_L" "P2_HRTF_R"))
+      (phase2-lines p-mb 48000 stereo 128 '("P2_MB3_L" "P2_MB3_R"))
+      (phase2-lines p-ch 48000 stereo 128 '("P2_CH_L" "P2_CH_R"))
+      (phase2-lines p-fl 48000 stereo 128 '("P2_FL_L" "P2_FL_R"))
+      (phase2-lines p-pv 48000 (list (gen-sig 256 2 0 nil) (gen-sig 256 9 0 nil)) 256 '("P2_PV_L" "P2_PV_R")))))
 
-;; Format channel range `i..n-1` of `outs` with prefix `pfx`.
-(def- fmt-r1-lines ((pfx str) (outs (list (list f64))) (i i64) (n i64) (acc (list str))) -> (list str)
-  (if (fx>= i n) (reverse acc)
-    (fmt-r1-lines pfx outs (fx+ i 1) n (cons (fmt-line (cat pfx (str i)) (nth i outs)) acc))))
+;; Add an immediate to the named integer variable in a fixture.
+(def- offset-var ((v str) (n i64)) -> ir/Expr (iadd (ir/XVar v) (i32c n)))
 
-;; Build stale-counter nested-loop steps (frame `SFor`/`SLoopExit`) and `SKControl` (`r15`, GPR cap 5) steps.
-(def- x64-gowners-extra-steps () -> (list ir/Step)
-  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-         (iadd (lambda ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XIBin (ir/IAddW) i32 a b)))
-         (inn-f (list (ir/SFor "j" 3
-                        (list (ir/SSet "acc"
-                                (iadd (ir/XVar "acc")
-                                  (iadd (iadd (ir/XIdx (ir/IVar "i")) (ir/XIdx (ir/IVar "j")))
-                                    (iadd (ir/XVar "g1") (ir/XVar "g2")))))))))
-         (mk-st-f (lambda ((nm str) (exit-p bool)) -> ir/Step
-                    (ir/make-step nm (ir/SKFrame) 1 1
-                      (list (ir/SLet "x" f32 (ir/XIn 0))
-                            (ir/SLet "acc" i32 (ir/XInt i32 0))
-                            (ir/SLet "g1" i32 (iadd (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x")) (ir/XInt i32 10)))
-                            (ir/SLet "g2" i32 (iadd (ir/XVar "g1") (ir/XInt i32 2)))
-                            (ir/SLet "d" i32 (iadd (ir/XVar "g1") (ir/XInt i32 3)))
-                            (ir/SLet "g3" i32 (iadd (ir/XVar "d") (ir/XVar "g1")))
-                            (if exit-p
-                              (ir/SLoopExit "i" 4 (ir/XICmp (ir/ILeS) i32 (ir/XInt i32 99) (ir/XIdx (ir/IVar "i"))) inn-f)
-                              (ir/SFor "i" 4 inn-f))
-                            (ir/SOut 0 (ir/XCvt (ir/CvtS) i32 f32 (iadd (ir/XVar "acc") (ir/XVar "g3"))))))))
-         (inn-c (list (ir/SFor "j" 3
-                        (list (ir/SSet "acc"
-                                (iadd (ir/XVar "acc")
-                                  (iadd (iadd (ir/XIdx (ir/IVar "i")) (ir/XIdx (ir/IVar "j")))
-                                    (iadd (ir/XVar "g1") (iadd (ir/XVar "g2") (ir/XVar "g3"))))))))))
-         (mk-st-c (lambda ((nm str) (rn str) (exit-p bool)) -> ir/Step
-                    (ir/make-step nm (ir/SKControl 4) 0 0
-                      (list (ir/SLet "acc" i32 (ir/XInt i32 5))
-                            (ir/SLet "g1" i32 (ir/XInt i32 11))
-                            (ir/SLet "g2" i32 (iadd (ir/XVar "g1") (ir/XInt i32 2)))
-                            (ir/SLet "g3" i32 (iadd (ir/XVar "g1") (ir/XInt i32 3)))
-                            (ir/SLet "d" i32 (iadd (ir/XVar "g1") (ir/XInt i32 4)))
-                            (ir/SLet "g4" i32 (iadd (ir/XVar "d") (ir/XVar "g1")))
-                            (if exit-p
-                              (ir/SLoopExit "i" 4 (ir/XICmp (ir/ILeS) i32 (ir/XInt i32 99) (ir/XIdx (ir/IVar "i"))) inn-c)
-                              (ir/SFor "i" 4 inn-c))
-                            (ir/SStore i32 rn (ir/IConst 0) (iadd (ir/XVar "acc") (ir/XVar "g4")))))))
-         (c0 (ir/make-step "c0" (ir/SKControl 4) 0 0
-               (list (ir/SLet "g0" i32 (ir/XInt i32 13))
-                     (ir/SLet "g1" i32 (iadd (ir/XVar "g0") (ir/XInt i32 1)))
-                     (ir/SLet "g2" i32 (iadd (ir/XVar "g0") (ir/XInt i32 2)))
-                     (ir/SLet "g3" i32 (iadd (ir/XVar "g0") (ir/XInt i32 3)))
-                     (ir/SLet "g4" i32 (iadd (ir/XVar "g0") (ir/XInt i32 4)))
-                     (ir/SLet "a4" i32 (ir/XVar "g4"))
-                     (ir/SLet "acc" i32 (ir/XInt i32 0))
-                     (ir/SFor "i" 7
-                       (list (ir/SSet "acc"
-                               (iadd (ir/XVar "acc")
-                                 (iadd (iadd (ir/XVar "g0") (ir/XVar "g1"))
-                                   (iadd (ir/XVar "g2") (iadd (ir/XVar "g3") (ir/XVar "g4"))))))))
-                     (ir/SStore i32 "gc0" (ir/IConst 0) (iadd (ir/XVar "acc") (iadd (ir/XVar "a4") (ir/XVar "g4")))))))
-         (c1 (ir/make-step "c1" (ir/SKControl 4) 0 0
-               (list (ir/SLet "g0" i32 (ir/XInt i32 0))
-                     (ir/SLet "g1" i32 (ir/XInt i32 21))
-                     (ir/SLet "g2" i32 (iadd (ir/XVar "g1") (ir/XInt i32 2)))
-                     (ir/SLet "g3" i32 (iadd (ir/XVar "g1") (ir/XInt i32 3)))
-                     (ir/SLet "g4" i32 (iadd (ir/XVar "g1") (ir/XInt i32 4)))
-                     (ir/SLet "tmp" i32 (iadd (ir/XVar "g1") (ir/XInt i32 9)))
-                     (ir/SSet "g0" (ir/XVar "tmp"))
-                     (ir/SLet "acc" i32 (ir/XInt i32 0))
-                     (ir/SFor "i" 7
-                       (list (ir/SSet "acc"
-                               (iadd (ir/XVar "acc")
-                                 (iadd (iadd (ir/XVar "g0") (ir/XVar "g1"))
-                                   (iadd (ir/XVar "g2") (iadd (ir/XVar "g3") (ir/XVar "g4"))))))))
-                     (ir/SStore i32 "gc1" (ir/IConst 0) (ir/XVar "acc"))))))
-    (list (mk-st-f "n4" nil) (mk-st-f "n5" t) c0 c1 (mk-st-c "c2" "gc2" nil) (mk-st-c "c3" "gc3" t))))
+;; Build consecutive locals g<first> ... g<last> computed from the same source register.
+(def- gpr-offsets ((source str) (i i64) (last i64)) -> (list ir/Stmt)
+  (if (fx> i last) nil
+    (cons (ir/SLet (cat "g" (str i)) (ir/TI32) (offset-var source i))
+          (gpr-offsets source (fx+ i 1) last))))
 
-;; Live x86-64 GPR eviction soundness oracle (`adsp_gowners_ev`): tests copy-alias (`src-alias`),
-;; dest-coalesce (`coal-dnm`), `SLoopExit` + nested `SFor`, post-loop restore, stale outer counters, and `SKControl` (`r15`).
+;; Accumulate the given tree without re-associating its additions.
+(def- accum ((rhs ir/Expr)) -> ir/Stmt (ir/SSet "acc" (iadd (ir/XVar "acc") rhs)))
+
+;; Force the same nested counter to survive either a counted loop or an early-exit loop.
+(def- gpr-outer-loop ((exit-p bool) (rhs ir/Expr)) -> ir/Stmt
+  (let ((body (list (ir/SFor "j" 3 (list (accum (iadd (iadd (ir/XIdx (ir/IVar "i")) (ir/XIdx (ir/IVar "j"))) rhs)))))))
+    (if exit-p (ir/SLoopExit "i" 4 (ir/XICmp (ir/ILeS) (ir/TI32) (i32c 99) (ir/XIdx (ir/IVar "i"))) body)
+      (ir/SFor "i" 4 body))))
+
+;; Frame version of the stale-counter regression, with a live value to use after the loop.
+(def- gpr-nested-frame ((name str) (exit-p bool)) -> ir/Step
+  (let ((i32 (ir/TI32)))
+    (ir/make-step name (ir/SKFrame) 1 1
+      (list (ir/SLet "x" (ir/TF32) (ir/XIn 0)) (ir/SLet "acc" i32 (i32c 0))
+            (ir/SLet "g1" i32 (iadd (as-i32 (ir/XVar "x")) (i32c 10)))
+            (ir/SLet "g2" i32 (offset-var "g1" 2)) (ir/SLet "d" i32 (offset-var "g1" 3))
+            (ir/SLet "g3" i32 (iadd (ir/XVar "d") (ir/XVar "g1")))
+            (gpr-outer-loop exit-p (iadd (ir/XVar "g1") (ir/XVar "g2")))
+            (ir/SOut 0 (as-f32 (iadd (ir/XVar "acc") (ir/XVar "g3"))))))))
+
+;; Control version uses r15 and has a different live-register budget.
+(def- gpr-nested-control ((name str) (region str) (exit-p bool)) -> ir/Step
+  (let ((i32 (ir/TI32)))
+    (ir/make-step name (ir/SKControl 4) 0 0
+      (list (ir/SLet "acc" i32 (i32c 5)) (ir/SLet "g1" i32 (i32c 11))
+            (ir/SLet "g2" i32 (offset-var "g1" 2)) (ir/SLet "g3" i32 (offset-var "g1" 3))
+            (ir/SLet "d" i32 (offset-var "g1" 4)) (ir/SLet "g4" i32 (iadd (ir/XVar "d") (ir/XVar "g1")))
+            (gpr-outer-loop exit-p (iadd (ir/XVar "g1") (iadd (ir/XVar "g2") (ir/XVar "g3"))))
+            (ir/SStore i32 region (ir/IConst 0) (iadd (ir/XVar "acc") (ir/XVar "g4")))))))
+
+;; Drive copy aliasing and destination coalescing with the same loop and different live values.
+(def- gpr-control-pair () -> (list ir/Step)
+  (let* ((i32 (ir/TI32)) (g0 (ir/XVar "g0")) (g4 (ir/XVar "g4")) (acc (ir/XVar "acc"))
+         (sum (iadd (iadd g0 (ir/XVar "g1")) (iadd (ir/XVar "g2") (iadd (ir/XVar "g3") g4))))
+         (loop (list (ir/SLet "acc" i32 (i32c 0)) (ir/SFor "i" 7 (list (accum sum))))))
+    (list
+      (ir/make-step "c0" (ir/SKControl 4) 0 0
+        (append (list (ir/SLet "g0" i32 (i32c 13))) (gpr-offsets "g0" 1 4)
+                (list (ir/SLet "a4" i32 g4)) loop
+                (list (ir/SStore i32 "gc0" (ir/IConst 0) (iadd acc (iadd (ir/XVar "a4") g4))))))
+      (ir/make-step "c1" (ir/SKControl 4) 0 0
+        (append (list (ir/SLet "g0" i32 (i32c 0)) (ir/SLet "g1" i32 (i32c 21))) (gpr-offsets "g1" 2 4)
+                (list (ir/SLet "tmp" i32 (offset-var "g1" 9)) (ir/SSet "g0" (ir/XVar "tmp"))) loop
+                (list (ir/SStore i32 "gc1" (ir/IConst 0) acc)))))))
+
+;; Assign each frame case its original tree, preserving aliases and loop-exit comparisons.
+(def- gpr-frame-cases () -> (list ir/Step)
+  (let* ((i32 (ir/TI32)) (x (ir/SLet "x" (ir/TF32) (ir/XIn 0))) (acc (ir/XVar "acc"))
+         (g0 (ir/XVar "g0")) (g1 (ir/XVar "g1")) (g2 (ir/XVar "g2")) (g3 (ir/XVar "g3"))
+         (sum01 (iadd g0 g1)) (sum23 (iadd g2 g3)) (sum123 (iadd g1 sum23))
+         (zero (ir/SLet "acc" i32 (i32c 0)))
+         (input-plus (lambda ((n i64)) -> ir/Expr (iadd (as-i32 (ir/XVar "x")) (i32c n))))
+         (alias (lambda ((n i64)) -> (list ir/Stmt)
+            (append (list x (ir/SLet "g0" i32 (input-plus n))) (gpr-offsets "g0" 1 3))))
+         (coalesce (lambda ((n i64) (delta i64)) -> (list ir/Stmt)
+            (append (list x (ir/SLet "g0" i32 (i32c 0)) (ir/SLet "g1" i32 (input-plus n)))
+                    (gpr-offsets "g1" 2 3)
+                    (list (ir/SLet "tmp" i32 (offset-var "g1" delta)) (ir/SSet "g0" (ir/XVar "tmp")) zero)))))
+    (list
+      (ir/make-step "n0" (ir/SKFrame) 1 1
+        (append (alias 10)
+          (list (ir/SLet "a0" i32 g0) zero (ir/SFor "i" 9 (list (accum (iadd sum01 sum23))))
+                (ir/SLet "tot" i32 (iadd (iadd acc (ir/XVar "a0")) g0)) (ir/SOut 0 (as-f32 (ir/XVar "tot"))))))
+      (ir/make-step "n1" (ir/SKFrame) 1 1
+        (append (coalesce 20 5) (list (ir/SFor "i" 9 (list (accum (iadd sum01 sum23)))) (ir/SOut 0 (as-f32 acc)))))
+      (ir/make-step "n2" (ir/SKFrame) 1 1
+        (append (alias 5)
+          (list (ir/SLet "a1" i32 g1) zero
+                (ir/SLoopExit "i" 9 (ir/XICmp (ir/ILeS) i32 g1 (ir/XIdx (ir/IVar "i")))
+                  (list (ir/SFor "j" 2 (list (accum sum01)))))
+                (ir/SLet "tot" i32 (iadd (iadd acc (ir/XVar "a1")) sum123)) (ir/SOut 0 (as-f32 (ir/XVar "tot"))))))
+      (ir/make-step "n3" (ir/SKFrame) 1 1
+        (append (coalesce 30 7) (list (ir/SFor "i" 9 (list (accum sum123))) (ir/SOut 0 (as-f32 (iadd acc g0)))))))))
+
+;; Live x86-64 GPR eviction oracle: aliasing, coalescing, nested and early-exit loops, and r15 in control steps.
 (def- x64-gowners-ev-program () -> sc/Program
-  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-         (st0 (ir/make-step "n0" (ir/SKFrame) 1 1
-                (list (ir/SLet "x" f32 (ir/XIn 0))
-                      (ir/SLet "g0" i32 (ir/XIBin (ir/IAddW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x")) (ir/XInt i32 10)))
-                      (ir/SLet "g1" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "g0") (ir/XInt i32 1)))
-                      (ir/SLet "g2" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "g0") (ir/XInt i32 2)))
-                      (ir/SLet "g3" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "g0") (ir/XInt i32 3)))
-                      (ir/SLet "a0" i32 (ir/XVar "g0"))
-                      (ir/SLet "acc" i32 (ir/XInt i32 0))
-                      (ir/SFor "i" 9
-                        (list (ir/SSet "acc"
-                                (ir/XIBin (ir/IAddW) i32 (ir/XVar "acc")
-                                  (ir/XIBin (ir/IAddW) i32
-                                    (ir/XIBin (ir/IAddW) i32 (ir/XVar "g0") (ir/XVar "g1"))
-                                    (ir/XIBin (ir/IAddW) i32 (ir/XVar "g2") (ir/XVar "g3")))))))
-                      (ir/SLet "tot" i32 (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "acc") (ir/XVar "a0")) (ir/XVar "g0")))
-                      (ir/SOut 0 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "tot"))))))
-         (st1 (ir/make-step "n1" (ir/SKFrame) 1 1
-                (list (ir/SLet "x" f32 (ir/XIn 0))
-                      (ir/SLet "g0" i32 (ir/XInt i32 0))
-                      (ir/SLet "g1" i32 (ir/XIBin (ir/IAddW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x")) (ir/XInt i32 20)))
-                      (ir/SLet "g2" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "g1") (ir/XInt i32 2)))
-                      (ir/SLet "g3" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "g1") (ir/XInt i32 3)))
-                      (ir/SLet "tmp" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "g1") (ir/XInt i32 5)))
-                      (ir/SSet "g0" (ir/XVar "tmp"))
-                      (ir/SLet "acc" i32 (ir/XInt i32 0))
-                      (ir/SFor "i" 9
-                        (list (ir/SSet "acc"
-                                (ir/XIBin (ir/IAddW) i32 (ir/XVar "acc")
-                                  (ir/XIBin (ir/IAddW) i32
-                                    (ir/XIBin (ir/IAddW) i32 (ir/XVar "g0") (ir/XVar "g1"))
-                                    (ir/XIBin (ir/IAddW) i32 (ir/XVar "g2") (ir/XVar "g3")))))))
-                      (ir/SOut 0 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "acc"))))))
-         (st2 (ir/make-step "n2" (ir/SKFrame) 1 1
-                (list (ir/SLet "x" f32 (ir/XIn 0))
-                      (ir/SLet "g0" i32 (ir/XIBin (ir/IAddW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x")) (ir/XInt i32 5)))
-                      (ir/SLet "g1" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "g0") (ir/XInt i32 1)))
-                      (ir/SLet "g2" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "g0") (ir/XInt i32 2)))
-                      (ir/SLet "g3" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "g0") (ir/XInt i32 3)))
-                      (ir/SLet "a1" i32 (ir/XVar "g1"))
-                      (ir/SLet "acc" i32 (ir/XInt i32 0))
-                      (ir/SLoopExit "i" 9
-                        (ir/XICmp (ir/ILeS) i32 (ir/XVar "g1") (ir/XIdx (ir/IVar "i")))
-                        (list (ir/SFor "j" 2
-                                (list (ir/SSet "acc" (ir/XIBin (ir/IAddW) i32 (ir/XVar "acc")
-                                                       (ir/XIBin (ir/IAddW) i32 (ir/XVar "g0") (ir/XVar "g1"))))))))
-                      (ir/SLet "tot" i32 (ir/XIBin (ir/IAddW) i32
-                                           (ir/XIBin (ir/IAddW) i32 (ir/XVar "acc") (ir/XVar "a1"))
-                                           (ir/XIBin (ir/IAddW) i32 (ir/XVar "g1") (ir/XIBin (ir/IAddW) i32 (ir/XVar "g2") (ir/XVar "g3")))))
-                      (ir/SOut 0 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "tot"))))))
-         (st3 (ir/make-step "n3" (ir/SKFrame) 1 1
-                (list (ir/SLet "x" f32 (ir/XIn 0))
-                      (ir/SLet "g0" i32 (ir/XInt i32 0))
-                      (ir/SLet "g1" i32 (ir/XIBin (ir/IAddW) i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "x")) (ir/XInt i32 30)))
-                      (ir/SLet "g2" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "g1") (ir/XInt i32 2)))
-                      (ir/SLet "g3" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "g1") (ir/XInt i32 3)))
-                      (ir/SLet "tmp" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "g1") (ir/XInt i32 7)))
-                      (ir/SSet "g0" (ir/XVar "tmp"))
-                      (ir/SLet "acc" i32 (ir/XInt i32 0))
-                      (ir/SFor "i" 9
-                        (list (ir/SSet "acc" (ir/XIBin (ir/IAddW) i32 (ir/XVar "acc")
-                                               (ir/XIBin (ir/IAddW) i32 (ir/XVar "g1") (ir/XIBin (ir/IAddW) i32 (ir/XVar "g2") (ir/XVar "g3")))))))
-                      (ir/SOut 0 (ir/XCvt (ir/CvtS) i32 f32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "acc") (ir/XVar "g0")))))))
-         (regs (list (ir/make-region "gc0" (ir/EI32) 1 16 (ir/KState) "c0")
-                     (ir/make-region "gc1" (ir/EI32) 1 16 (ir/KState) "c1")
-                     (ir/make-region "gc2" (ir/EI32) 1 16 (ir/KState) "c2")
-                     (ir/make-region "gc3" (ir/EI32) 1 16 (ir/KState) "c3")))
-         (k (ir/make-kernel "adsp_gowners_ev" 16 1 6 (list 48000) 4 4 4 t 65536 regs
-                            (append (list st0 st1 st2 st3) (x64-gowners-extra-steps)))))
-    (sc/program-build k 0 nil nil nil nil
-      (list (list (sc/WireIn 0)) (list (sc/WireIn 0)) (list (sc/WireIn 0)) (list (sc/WireIn 0))
-            (list (sc/WireIn 0)) (list (sc/WireIn 0)) nil nil nil nil)
-      (list (sc/WireOut 0 0) (sc/WireOut 1 0) (sc/WireOut 2 0) (sc/WireOut 3 0)
-            (sc/WireOut 4 0) (sc/WireOut 5 0)) nil nil nil)))
+  (let* ((steps (append (gpr-frame-cases) (list (gpr-nested-frame "n4" nil) (gpr-nested-frame "n5" t))
+                        (gpr-control-pair) (list (gpr-nested-control "c2" "gc2" nil) (gpr-nested-control "c3" "gc3" t))))
+         (regs (oh/list-map (lambda ((i i64)) -> ir/Region
+                 (ir/make-region (cat "gc" (str i)) (ir/EI32) 1 16 (ir/KState) (cat "c" (str i)))) '(0 1 2 3)))
+         (k (ir/make-kernel "adsp_gowners_ev" 16 1 6 (list 48000) 4 4 4 t 65536 regs steps))
+         (input (list (sc/WireIn 0))))
+    (sc/program-build k 0 nil nil nil nil (list input input input input input input nil nil nil nil)
+      (output-wires 6 t nil) nil nil nil)))
+
+;; Format one sample from each of the required output channels.
+(def- first-output-samples ((tag str) (outs (list (list f64))) (n i64)) -> str
+  (fmt-f32-line tag (oh/list-map (lambda ((i i64)) -> f64 (car (nth i outs))) (indices n nil))))
+
+;; Build the explicitly requested ascending channel indices.
+(def- indices ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) acc (indices (fx- n 1) (cons (fx- n 1) acc))))
 
 ;; Build all expected output lines from `audio_rt.sched` (`fused` profile).
 (def- build-expected-lines ((p-bq sc/Program) (p-sv sc/Program) (p-sy sc/Program) (p-fv sc/Program)
                             (p-cl sc/Program) (p-v7 sc/Program) (p-v8 sc/Program) (p-v9 sc/Program)
                             (p2-lines (list str))
-                            (p-ops sc/Program) (p-bif sc/Program) (p-gm sc/Program)) -> (list str)
+                            (p-ops sc/Program) (p-bif sc/Program) (p-gm sc/Program) (regressions (list sc/Program))) -> (list str)
   (let* ((i0 (gen-sig 64 0 0 nil))
          (i1 (gen-sig 64 7 0 nil))
          (r-bq (run-ref p-bq 48000 (list i0 i1) 64))
-         (bev (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 64 6 0.0)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 64 0 0.06745527)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 64 0 0.13491054)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 64 0 0.06745527)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 64 0 -1.1429805)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 64 0 0.4128016)))
-         (st-bq1 (ok-st (sc/sched-ring-push-n p-bq (car r-bq) bev) "ref-bq-push"))
+         (bev (section-events 0 0 64 '(0.06745527 0.13491054 0.06745527 -1.1429805 0.4128016)))
+         (st-bq1 (oh/ok-st (sc/sched-ring-push-n p-bq (car r-bq) bev) "ref-bq-push"))
          (r-bq-xf (sc/sched-process p-bq st-bq1 (list i0 i1) 64))
-         (st-sv0 (ok-st (sc/sched-param-set p-sv (ok-st (sc/sched-init p-sv (sc/sched-empty p-sv) 48000) "sv-init") 0 0.25) "sv-p"))
+         (st-sv0 (oh/ok-st (sc/sched-param-set p-sv (oh/boot p-sv 48000 "sv-init") 0 0.25) "sv-p"))
          (r-sv-out (sc/sched-process p-sv st-sv0 (list i0) 64))
          (r-sy (run-ref p-sy 48000 nil 64))
          (r-fv (run-ref p-fv 48000 (list i0 i1) 64))
@@ -1213,92 +996,59 @@
          (r-v8 (run-ref p-v8 16000 (list v7i) 160))
          (a0 (gen-sig 128 1 0 nil))
          (a1 (gen-sig 128 5 0 nil))
-         (a2 (make-ones 128 nil))
+         (a2 (rep-f 128 1.0 nil))
          (r-v9 (run-ref p-v9 16000 (list a0 a1 a2) 128))
          (r-ops (run-ref p-ops 48000 (list (take-n i0 1 nil)) 1))
          (r-bif (run-ref p-bif 48000 nil 1))
-         (r-m1 (run-ref (x64-m1-program) 48000 nil 2))
-         (r-r1b (run-ref (x64-r1b-program) 48000 (list (list (fe/nan-c) 1.25 10.0)) 3))
-         (r-sec (run-ref (x64-r1b-sec-program) 48000 nil 1))
-         (r-r1c (run-ref (x64-r1c-program) 48000 nil 1))
-         (p-r1s (r1-sound-program t))
-         (r1s-in1 (list (list (fe/f32-of-bits 2143289344) (fe/f32-of-bits 2147483648) 0.0
-                              (fe/f32-of-bits 4286578688) (fe/f32-of-bits 2139095040) 0.5)))
-         (r1s-in2 (list (list -0.5 (fe/f32-of-bits 1) 1.0 -1.0 0.25 -0.25)))
-         (st-r1s0 (ok-st (sc/sched-init p-r1s (sc/sched-empty p-r1s) 48000) "r1s-init"))
-         (r1sa (sc/sched-process p-r1s st-r1s0 r1s-in1 6))
-         (r1sb (sc/sched-process p-r1s (sc/schedout-state r1sa) r1s-in2 6))
-         (r1s-oa (sc/schedout-outs r1sa))
-         (r1s-ob (sc/schedout-outs r1sb))
-         (p-xfs (xf-safe-program t))
-         (st-xfs0 (ok-st (sc/sched-init p-xfs (sc/sched-empty p-xfs) 48000) "xfs-init"))
-         (xfs-ev (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 2 2 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 2 0 0.0)))
-         (st-xfs1 (ok-st (sc/sched-ring-push-n p-xfs st-xfs0 xfs-ev) "xfs-push"))
+         (r-m1 (run-ref (nth 0 regressions) 48000 nil 2))
+         (r-r1b (run-ref (nth 1 regressions) 48000 (list (list (fe/nan-c) 1.25 10.0)) 3))
+         (r-sec (run-ref (nth 2 regressions) 48000 nil 1))
+         (r-r1c (run-ref (nth 3 regressions) 48000 nil 1))
+         (p-r1s (nth 4 regressions))
+         (r1-inputs (oh/r1-inputs))
+         (st-r1s0 (oh/boot p-r1s 48000 "r1s-init"))
+         (r1sa (sc/sched-process p-r1s st-r1s0 (car r1-inputs) 6))
+         (r1sb (sc/sched-process p-r1s (sc/schedout-state r1sa) (nth 1 r1-inputs) 6))
+         (p-xfs (nth 5 regressions))
+         (st-xfs0 (oh/boot p-xfs 48000 "xfs-init"))
+         (xfs-ev (section-events 0 0 2 '(0.0)))
+         (st-xfs1 (oh/ok-st (sc/sched-ring-push-n p-xfs st-xfs0 xfs-ev) "xfs-push"))
          (r-xfs (sc/sched-process p-xfs st-xfs1 (list (list 0.0 0.0 0.0 0.0 0.0 0.0)) 6))
-         (p-go (x64-gowners-ev-program))
-         (st-go0 (ok-st (sc/sched-init p-go (sc/sched-empty p-go) 48000) "go-init"))
-         (r-go (sc/sched-process p-go st-go0 (list (list 1.0 2.0 3.0 4.0)) 4))
-         (go-os (sc/schedout-outs r-go))
+         (p-go (nth 6 regressions))
+         (go-init (oh/boot p-go 48000 "go-init"))
+         (r-go (sc/sched-process p-go go-init '((1.0 2.0 3.0 4.0)) 4))
          (r-gm (run-ref p-gm 48000 (list i0 i1 i0 i1) 64)))
     (append
-      (list (fmt-line "W1_L" (nth 0 (cdr r-bq)))
-            (fmt-line "W1_R" (nth 1 (cdr r-bq)))
-            (fmt-line "W1_XF" (take-n (nth 0 (sc/schedout-outs r-bq-xf)) 16 nil))
-            (fmt-line "W2_0" (nth 0 (sc/schedout-outs r-sv-out)))
-            (fmt-line "W3_L" (nth 0 (cdr r-sy)))
-            (fmt-line "W3_R" (nth 1 (cdr r-sy)))
-            (fmt-line "W5_L" (nth 0 (cdr r-fv)))
-            (fmt-line "W6_L" (nth 0 (cdr r-cl)))
-            (fmt-line "W7_0" (take-n (nth 0 (cdr r-v7)) 16 nil))
-            (fmt-line "W8_0" (take-n (nth 0 (cdr r-v8)) 16 nil))
-            (fmt-line "W9_S" (take-n (nth 1 (cdr r-v9)) 16 nil)))
-      (append
-        p2-lines
-        (list (fmt-line "OPS_OUT" (list (car (nth 0 (cdr r-ops))) (car (nth 1 (cdr r-ops))) (car (nth 2 (cdr r-ops)))
-                                        (car (nth 3 (cdr r-ops))) (car (nth 4 (cdr r-ops))) (car (nth 5 (cdr r-ops)))
-                                        (car (nth 6 (cdr r-ops))) (car (nth 7 (cdr r-ops)))))
-              (fmt-line "OPS_BIF" (nth 0 (cdr r-bif)))
-              (fmt-line "OPS_BIF64" (nth 1 (cdr r-bif)))
-              (fmt-line "OPS_M1A" (nth 0 (cdr r-m1)))
-              (fmt-line "OPS_M1B" (nth 1 (cdr r-m1)))
-              (fmt-line "OPS_R1BA" (nth 0 (cdr r-r1b)))
-              (fmt-line "OPS_R1BB" (nth 1 (cdr r-r1b)))
-              (fmt-line "OPS_R1B_SEC" (list (car (nth 0 (cdr r-sec))) (car (nth 1 (cdr r-sec)))
-                                            (car (nth 2 (cdr r-sec))) (car (nth 3 (cdr r-sec)))))
-              (fmt-line "OPS_R1C" (list (car (nth 0 (cdr r-r1c))) (car (nth 1 (cdr r-r1c)))
-                                        (car (nth 2 (cdr r-r1c))) (car (nth 3 (cdr r-r1c)))
-                                        (car (nth 4 (cdr r-r1c))) (car (nth 5 (cdr r-r1c)))
-                                        (car (nth 6 (cdr r-r1c))) (car (nth 7 (cdr r-r1c)))
-                                        (car (nth 8 (cdr r-r1c))))))
-            (append (fmt-r1-lines "R1A_" r1s-oa 0 16 nil)
-            (append (fmt-r1-lines "R1B_" r1s-ob 0 16 nil)
-            (list
-              (fmt-line "XF_SAFE" (car (sc/schedout-outs r-xfs)))
-              (fmt-line "GO_EV0" (nth 0 go-os))
-              (fmt-line "GO_EV1" (nth 1 go-os))
-              (fmt-line "GO_EV2" (nth 2 go-os))
-              (fmt-line "GO_EV3" (nth 3 go-os))
-              (fmt-line "GO_EV4" (nth 4 go-os))
-              (fmt-line "GO_EV5" (nth 5 go-os))
-              (fmt-region-hex p-go (sc/schedout-state r-go) "gc0" 1)
-              (fmt-region-hex p-go (sc/schedout-state r-go) "gc1" 1)
-              (fmt-region-hex p-go (sc/schedout-state r-go) "gc2" 1)
-              (fmt-region-hex p-go (sc/schedout-state r-go) "gc3" 1)
-              (fmt-region-hex p-ops (car r-ops) "o32" 26)
+      (channel-pair '("W1_L" "W1_R") (cdr r-bq))
+      (list (fmt-f32-line "W1_XF" (take-n (nth 0 (sc/schedout-outs r-bq-xf)) 16 nil))
+            (fmt-f32-line "W2_0" (nth 0 (sc/schedout-outs r-sv-out))))
+      (channel-pair '("W3_L" "W3_R") (cdr r-sy))
+      (list (fmt-f32-line "W5_L" (nth 0 (cdr r-fv)))
+            (fmt-f32-line "W6_L" (nth 0 (cdr r-cl)))
+            (fmt-f32-line "W7_0" (take-n (nth 0 (cdr r-v7)) 16 nil))
+            (fmt-f32-line "W8_0" (take-n (nth 0 (cdr r-v8)) 16 nil))
+            (fmt-f32-line "W9_S" (take-n (nth 1 (cdr r-v9)) 16 nil)))
+      p2-lines
+        (list (first-output-samples "OPS_OUT" (cdr r-ops) 8))
+        (channel-pair '("OPS_BIF" "OPS_BIF64") (cdr r-bif))
+        (channel-pair '("OPS_M1A" "OPS_M1B") (cdr r-m1))
+        (channel-pair '("OPS_R1BA" "OPS_R1BB") (cdr r-r1b))
+        (list (first-output-samples "OPS_R1B_SEC" (cdr r-sec) 4)
+              (first-output-samples "OPS_R1C" (cdr r-r1c) 9))
+        (oh/indexed-lines "R1A_" (sc/schedout-outs r1sa) 0 16)
+        (oh/indexed-lines "R1B_" (sc/schedout-outs r1sb) 0 16)
+        (list (fmt-f32-line "XF_SAFE" (car (sc/schedout-outs r-xfs))))
+        (oh/indexed-lines "GO_EV" (sc/schedout-outs r-go) 0 6)
+        (oh/list-map (lambda ((name str)) -> str (fmt-region-hex p-go (sc/schedout-state r-go) name 1))
+                     (gpr-observations))
+        (list (fmt-region-hex p-ops (car r-ops) "o32" 26)
               (fmt-region-hex p-ops (car r-ops) "o64" 4)
-              (cat "REG_d "
-                   (sub (fmt-region-hex p-ops (car r-ops) "d0" 1) 7 23) " "
-                   (sub (fmt-region-hex p-ops (car r-ops) "d1" 1) 7 23) " "
-                   (sub (fmt-region-hex p-ops (car r-ops) "d2" 1) 7 23) " "
-                   (sub (fmt-region-hex p-ops (car r-ops) "d3" 1) 7 23) " "
-                   (sub (fmt-region-hex p-ops (car r-ops) "b_snan" 1) 11 19) " "
-                   (sub (fmt-region-hex p-ops (car r-ops) "b_nanop" 1) 12 20))
-              (fmt-line "GM_WRAP" (take-n (nth 0 (cdr r-gm)) 16 nil)))))))))
-
-;; Build a list of `n` `1.0` floats.
-(def- make-ones ((n i64) (acc (list f64))) -> (list f64)
-  (if (fx<= n 0) acc (make-ones (fx- n 1) (cons 1.0 acc))))
+              (cat "REG_d " (s/join-nonempty
+                (oh/list-map (lambda ((name str)) -> str
+                  (let ((line (fmt-region-hex p-ops (car r-ops) name 1)) (from (fx+ 5 (len name))))
+                    (sub line from (len line))))
+                  (ops-observations)) " "))
+              (fmt-f32-line "GM_WRAP" (take-n (nth 0 (cdr r-gm)) 16 nil))))))
 
 ;; Cross-check `x64_enc` bytes against GNU `as` (`[SKIP]` if `as` absent).
 (def- check-gnu-as ((dir str)) -> bool (!io !fs !exec)
@@ -1357,6 +1107,13 @@
         ((res/Ok _) (check-emit-a64-parity (cdr ps)))
         ((res/Err m) (progn (print (cat "A64_PARITY_FAIL: " m)) nil))))))
 
+;; Compile the generated C11 dispatcher target at the fallback's exact SSE2 baseline.
+(def- compile-sse2 ((cc str) (root str) (src str) (obj str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (list cc "-c" "-O2" "-std=c11" "-ffreestanding" "-fno-asynchronous-unwind-tables"
+                     "-fno-unwind-tables" "-fno-ident" "-fno-stack-protector"
+                     "-march=x86-64" "-mno-sse3" "-mno-ssse3" "-mno-sse4.1" "-mno-sse4.2"
+                     "-mno-avx" "-mno-avx2" "-mno-fma" (cat "-I" root "/ext/audio_rt") src "-o" obj) ""))
+
 ;; Emit cached-dispatcher trio (`adsp_disp_gm`) for live 2-thread first-entry stress testing.
 (def- build-disp-race-objs ((p-gm sc/Program) (dir str) (cc str) (root str)) -> (? (list str)) (!io !fs !exec)
   (let* ((p-d (rename-prog p-gm "adsp_disp_gm"))
@@ -1368,11 +1125,7 @@
          (o-dx (cat dir "/dgm_x64.o"))
          (o-dd (cat dir "/dgm_disp.o"))
          (_ (write-file c-p c-src))
-         (rc (sh/exec-cmd (list cc "-c" "-O2" "-std=c11" "-ffreestanding" "-fno-asynchronous-unwind-tables"
-                                "-fno-unwind-tables" "-fno-ident" "-fno-stack-protector"
-                                "-march=x86-64" "-mno-sse3" "-mno-ssse3" "-mno-sse4.1" "-mno-sse4.2"
-                                "-mno-avx" "-mno-avx2" "-mno-fma"
-                                (cat "-I" root "/ext/audio_rt") c-p "-o" o-dc) "")))
+         (rc (compile-sse2 cc root c-p o-dc)))
     (if (not (fx= (at rc 0) 0)) nil
       (let ((d-bs (match (ex64/emit-x64-dispatcher-elf p-d) ((res/Ok bs) bs) ((res/Err m) (error m))))
             (x-bs (match (ex64/emit-x64-elf p-dx) ((res/Ok bs) bs) ((res/Err m) (error m)))))
@@ -1392,11 +1145,7 @@
          (o-disp (cat dir "/gm_disp.o"))
          (o-comb (cat dir "/gm_comb.o"))
          (_ (write-file c-path c-src))
-         (rc (sh/exec-cmd (list cc "-c" "-O2" "-std=c11" "-ffreestanding" "-fno-asynchronous-unwind-tables"
-                                "-fno-unwind-tables" "-fno-ident" "-fno-stack-protector"
-                                "-march=x86-64" "-mno-sse3" "-mno-ssse3" "-mno-sse4.1" "-mno-sse4.2"
-                                "-mno-avx" "-mno-avx2" "-mno-fma"
-                                (cat "-I" root "/ext/audio_rt") c-path "-o" o-c11) "")))
+         (rc (compile-sse2 cc root c-path o-c11)))
     (if (not (fx= (at rc 0) 0))
       (progn (print (cat "C11_SSE2_COMPILE_FAIL: " (at rc 2))) nil)
       (let* ((e-k (au/audit-x64-c11-elf p-c11 (read-file o-c11) (au/C11-MODE-KERNEL) "adsp_w1_gain_mix_c11"))
@@ -1421,8 +1170,7 @@
                   o-wrap))
               o-wrap)))))))
 
-;; Compile one C11 fused reference `.o` for `p` under renamed symbol prefix `cnm`, with
-;; `-fPIE` so its constant tables don't keep the final link from asking for a PIE.
+;; Compile a renamed C11 reference as PIE-compatible input for the live driver.
 (def- emit-rnn-c11-obj ((p sc/Program) (cnm str) (tag str) (dir str) (cc str) (root str)) -> (? str) (!io !fs !exec)
   (let* ((pc (rename-prog p cnm))
          (cp (cat dir "/" tag ".c"))
@@ -1442,6 +1190,16 @@
          (c-tr (emit-rnn-c11-obj p-tr "adsp_c11_rv_trace_f" "c_tr" dir cc root)))
     (if (or (null c-rv7) (null c-w10) (null c-tr)) nil
       (list o-tr c-rv7 c-w10 c-tr))))
+
+;; Check each vectorization decision for the indexed step, including all five LUT guard negatives.
+(def- widen-matches ((p sc/Program) (i i64) (want (list bool))) -> bool
+  (or (null want)
+      (and (equal (not (null (vec/step-try-widen-vec8 (nth i (ir/kernel-steps (sc/program-kernel p)))))) (car want))
+           (widen-matches p (fx+ i 1) (cdr want)))))
+
+;; Emit one object for each scheduled program while keeping linker input order.
+(def- write-x64-objs ((ps (list sc/Program)) (dir str)) -> (list str) !fs
+  (if (null ps) nil (cons (write-x64-obj (car ps) dir) (write-x64-objs (cdr ps) dir))))
 
 ;; Run full live x86-64 oracle suite inside an isolated temp directory.
 (def- run-oracle ((dir str)) -> i64 (!io !fs !exec)
@@ -1475,17 +1233,10 @@
               (p-r1s (r1-sound-program t))
               (p-xfs (xf-safe-program t))
               (p-go (x64-gowners-ev-program))
-              (sec-steps (ir/kernel-steps (sc/program-kernel p-sec)))
-              (r1c-steps (ir/kernel-steps (sc/program-kernel p-r1c)))
-              (widen-ok (and (not (null (vec/step-try-widen-vec8 (car (ir/kernel-steps (sc/program-kernel p-r1b))))))
-                             (null (vec/step-try-widen-vec8 (nth 1 sec-steps)))
-                             (not (null (vec/step-try-widen-vec8 (nth 2 sec-steps))))
-                             (null (vec/step-try-widen-vec8 (nth 3 sec-steps)))
-                             (null (vec/step-try-widen-vec8 (nth 2 r1c-steps)))
-                             (null (vec/step-try-widen-vec8 (nth 3 r1c-steps)))
-                             (null (vec/step-try-widen-vec8 (nth 4 r1c-steps)))
-                             (null (vec/step-try-widen-vec8 (nth 5 r1c-steps)))
-                             (null (vec/step-try-widen-vec8 (nth 6 r1c-steps)))))
+              (regressions (list p-m1 p-r1b p-sec p-r1c p-r1s p-xfs p-go))
+              (widen-ok (and (widen-matches p-r1b 0 (list t))
+                             (widen-matches p-sec 1 (list nil t nil))
+                             (widen-matches p-r1c 2 (list nil nil nil nil nil))))
               (r1b-elf (match (ex64/emit-x64-elf p-r1b) ((res/Ok bs) bs) ((res/Err m) (error m))))
               (vins-ok (elf-has-vinsertf128-p r1b-elf))
               (ib-test0 (map-put (map-put (map) (ops/sum-ib-key "j" "kv") (cons 0 31))
@@ -1500,27 +1251,9 @@
               (clamp-ok (equal (car (enc/buf-finish (fold/emit-clamp-gpr-bd (enc/buf-new) 6 6 10 5 (cons 3 3)) 0))
                                (car (enc/buf-finish (ops/emit-clamp-gpr (enc/buf-new) 6 6 10 5) 0))))
               (p-gm (kw1/w1-gain-mix t))
-              (o-bq (write-x64-obj p-bq dir))
-              (o-sv (write-x64-obj p-sv dir))
-              (o-sy (write-x64-obj p-sy dir))
-              (o-fv (write-x64-obj p-fv dir))
-              (o-cl (write-x64-obj p-cl dir))
-              (o-v7 (write-x64-obj p-v7 dir))
-              (o-v8 (write-x64-obj p-v8 dir))
-              (o-v9 (write-x64-obj p-v9 dir))
-              (o-p2 (list (write-x64-obj p-r7 dir) (write-x64-obj p-10 dir)
-                          (write-x64-obj p-hr dir) (write-x64-obj p-pv dir)
-                          (write-x64-obj p-mb dir) (write-x64-obj p-ch dir)
-                          (write-x64-obj p-fl dir)))
-              (o-ops (write-x64-obj p-ops dir))
-              (o-bif (write-x64-obj p-bif dir))
-              (o-m1 (write-x64-obj p-m1 dir))
-              (o-r1b (write-x64-obj p-r1b dir))
-              (o-sec (write-x64-obj p-sec dir))
-              (o-r1c (write-x64-obj p-r1c dir))
-              (o-r1s (write-x64-obj p-r1s dir))
-              (o-xfs (write-x64-obj p-xfs dir))
-              (o-go (write-x64-obj p-go dir))
+              (early-objs (write-x64-objs (list p-bq p-sv p-sy p-fv p-cl p-v7 p-v8 p-v9) dir))
+              (o-p2 (write-x64-objs (list p-r7 p-10 p-hr p-pv p-mb p-ch p-fl) dir))
+              (direct-objs (append early-objs (write-x64-objs (cons p-ops (cons p-bif regressions)) dir)))
               (o-wrap (build-and-audit-fallback p-gm dir cc root))
               (o-race (build-disp-race-objs p-gm dir cc root))
               (o-rnn (build-rnn-c11-objs p-r7 p-10 dir cc root)))
@@ -1544,12 +1277,11 @@
                    (drv-bin (cat dir "/oracle_bin"))
                    (r-lnk (if (null drv-objs)
                             (vec -1 "" "Alien driver build failed")
-                            (sh/exec-cmd (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIE" "-pie"
-                                                       (cat "-I" root "/ext/audio_rt")
-                                                       o-bq o-sv o-sy o-fv o-cl o-v7 o-v8 o-v9 o-ops o-bif o-m1 o-r1b o-sec o-r1c o-r1s o-xfs o-go
-                                                       o-wrap (cat dir "/gm_c11.o") cbq-o)
-                                                 (append drv-objs
-                                                         (append o-p2 (append o-race (append o-rnn (list "-lpthread" "-lm" "-o" drv-bin)))))) ""))))
+                            (sh/exec-cmd
+                              (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIE" "-pie"
+                                            (cat "-I" root "/ext/audio_rt"))
+                                      direct-objs (list o-wrap (cat dir "/gm_c11.o") cbq-o)
+                                      drv-objs o-p2 o-race o-rnn (list "-lpthread" "-lm" "-o" drv-bin)) ""))))
               (cond
                 ((not (fx= (at r-cbq 0) 0)) (progn (print (at r-cbq 2)) 3))
                 ((not (fx= (at r-lnk 0) 0)) (progn (print (cat "LINK_FAIL: " (at r-lnk 2))) 4))
@@ -1557,7 +1289,7 @@
                 (t
                  (let* ((run (sh/exec-cmd (list drv-bin) ""))
                         (p2-lines (build-phase2-expected p-r7 p-10 p-hr p-pv p-mb p-ch p-fl))
-                        (want (build-expected-lines p-bq p-sv p-sy p-fv p-cl p-v7 p-v8 p-v9 p2-lines p-ops p-bif p-gm))
+                        (want (build-expected-lines p-bq p-sv p-sy p-fv p-cl p-v7 p-v8 p-v9 p2-lines p-ops p-bif p-gm regressions))
                         (got (s/split-lines (s/trim (at run 1)))))
                    (if (not (equal (at run 2) "")) (print (at run 2)) nil)
                    (cond

@@ -1,0 +1,231 @@
+;;; Shared scaffolding for the live audio compiler oracles.
+
+(module compiler.oracle_helpers
+  (import result :as res)
+  (import audio_rt.obj_common :as oc)
+  (import audio_rt.obj_elf :as elf)
+  (import compiler.fixture_bytes :only (push-elf-section!))
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt_host_helpers :only (fmt-f32-line))
+  (import audio_rt.layout :as lay)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (export rd64-u cstr-at to-fx list-map r1-inputs indexed-lines abi-suffixes abi-sym-list oracle-symbols
+          offsets-module compile-x64-driver compile-x64-wrapper compile-a64-driver
+          regions16 region-offset region-offsets pack-offsets pack-offsets!
+          clang-header-ast first-missing-fragment interleave2 boot ok-st run-a64-oracle)
+
+  ;; Read a little-endian word without narrowing it to a fixnum.
+  (def rd64-u ((s str) (o i64)) -> int (+ (bytes-u32-at s o) (* (bytes-u32-at s (fx+ o 4)) 4294967296)))
+
+  ;; Narrow an object offset or masked word to a fixnum.
+  (def to-fx ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Find the end of a symbol name without reading past the string table.
+  (def- cstr-scan ((tab str) (start i64) (i i64)) -> str
+    (if (or (fx>= i (len tab)) (fx= (byte tab i) 0)) (sub tab start i) (cstr-scan tab start (fx+ i 1))))
+
+  ;; Read a NUL-terminated name from an ELF string table.
+  (def cstr-at ((tab str) (off i64)) -> str (cstr-scan tab off off))
+
+  ;; Apply a pure constructor to each fixture value in order.
+  (def (list-map a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+    (if (null xs) nil (cons (f (car xs)) (list-map f (cdr xs)))))
+
+  ;; The two hostile six-frame inputs for the R1 soundness cases on both backends.
+  (def r1-inputs () -> (list (list (list f64)))
+    (list (list (list (fe/f32-of-bits 2143289344) (fe/f32-of-bits 2147483648) 0.0
+                      (fe/f32-of-bits 4286578688) (fe/f32-of-bits 2139095040) 0.5))
+          (list (list -0.5 (fe/f32-of-bits 1) 1.0 -1.0 0.25 -0.25))))
+
+  ;; Keep the expected channel count explicit so a missing channel cannot shorten the expected trace.
+  (def indexed-lines ((prefix str) (outs (list (list f64))) (i i64) (n i64)) -> (list str)
+    (if (fx= i n) nil
+      (cons (fmt-f32-line (cat prefix (str i)) (nth i outs)) (indexed-lines prefix outs (fx+ i 1) n))))
+
+  ;; Append the NUL-terminated names without losing their symbol-table order.
+  (def- write-names! ((out !strbuf) (names (list str))) -> !strbuf
+    (if (null names) out (write-names! (strbuf-push-byte! (strbuf-push-str! out (car names)) 0) (cdr names))))
+
+  ;; Define the launcher symbol in .text and leave its referenced symbols undefined for the linker.
+  (def- write-symbols! ((out !strbuf) (names (list str)) (name-off i64) (section i64)) -> !strbuf
+    (if (null names) out
+      (let (((sym !strbuf) (oc/push-u16! (oc/push-u16! (oc/push-u32! out name-off) 16) section)))
+        (write-symbols! (oc/push-zeros! sym 16) (cdr names) (fx+ name-off (fx+ (len (car names)) 1)) 0))))
+
+  ;; Let the normal linker resolve every requested address with R_AARCH64_ABS64.
+  (def- write-address-relocs! ((out !strbuf) (slot i64) (count i64)) -> !strbuf
+    (if (fx= slot count) out
+      (let* (((a !strbuf) (oc/push-u64! out (fx* 8 slot)))
+             ((b !strbuf) (oc/push-u32! (oc/push-u32! a 257) (fx+ 2 slot))))
+        (write-address-relocs! (oc/push-u64! b 0) (fx+ slot 1) count))))
+
+  ;; Write the ELF64 ET_REL header for the five sections in the launcher fixture.
+  (def- entry-header! ((out !strbuf) (sections i64)) -> !strbuf
+    (let* (((ident !strbuf) (oc/push-zeros! (oc/push-u32! (strbuf-push-str! (strbuf-push-byte! out 127) "ELF") 65794) 8))
+           ((machine !strbuf) (oc/push-u32! (oc/push-u16! (oc/push-u16! ident 1) 183) 1))
+           ((offsets !strbuf) (oc/push-u32! (oc/push-u64! (oc/push-zeros! machine 16) sections) 0))
+           ((sizes !strbuf) (oc/push-zeros! (oc/push-u16! offsets 64) 4)))
+      (oc/push-u16! (oc/push-u16! (oc/push-u16! sizes 64) 5) 4)))
+
+  ;; Reserve the launcher's full text page, initially using it to read back the linked symbol addresses.
+  (def- entry-object ((entry-size i64) (names (list str))) -> str
+    (let* ((all (cons "oracle_fixture_start" names))
+           (names-bytes (strbuf-to-str (write-names! (strbuf-push-byte! (strbuf-new 1024) 0) all)))
+           (nm (len names-bytes))
+           (strings (strbuf-to-str (write-names! (strbuf-push-str! (strbuf-new (fx+ nm 32)) names-bytes)
+                                     '(".text" ".rela.text" ".symtab" ".strtab"))))
+           (rela-off (fx+ 64 entry-size)) (rela-size (fx* 24 (len names)))
+           (sym-off (fx+ rela-off rela-size)) (sym-size (fx* 24 (fx+ 1 (len all))))
+           (str-off (fx+ sym-off sym-size)) (sections (oc/align-up (fx+ str-off (len strings)) 8))
+           ((header !strbuf) (entry-header! (strbuf-new (fx+ sections 320)) sections))
+           ((relas !strbuf) (write-address-relocs! (oc/pad-to! header rela-off) 0 (len names)))
+           ((syms !strbuf) (write-symbols! (oc/push-zeros! relas 24) all 1 1))
+           ((null-section !strbuf) (oc/push-zeros! (oc/pad-to! (strbuf-push-str! syms strings) sections) 64))
+           ((text !strbuf) (push-elf-section! null-section nm 1 6 64 entry-size 0 0 4 0))
+           ((rela !strbuf) (push-elf-section! text (fx+ nm 6) 4 0 rela-off rela-size 3 1 8 24))
+           ((symtab !strbuf) (push-elf-section! rela (fx+ nm 17) 2 0 sym-off sym-size 4 1 8 24)))
+      (strbuf-to-str (push-elf-section! symtab (fx+ nm 25) 3 0 str-off (len strings) 0 0 1 0))))
+
+  ;; Recover the addresses provided by the linker in the order of the relocation slots.
+  (def- linked-addresses ((img str) (off i64) (names (list str)) (out (map str i64))) -> (map str i64)
+    (if (null names) out
+      (linked-addresses img (fx+ off 8) (cdr names) (map-put out (car names) (to-fx (rd64-u img off))))))
+
+  ;; Replace only the reserved entry page with the suite's encoded launcher, leaving linked inputs intact.
+  (def- link-a64-elf ((objs (list str)) (entry-size i64) (names (list str))
+                    (emit-entry (fn (i64 (map str i64)) (res/Result str str)))) -> (res/Result str str)
+    (if (fx> (fx* 8 (len names)) entry-size) (res/Err "AArch64 launcher address slots exceed entry size")
+      (match (elf/link-elf64-exec (cons (entry-object entry-size names) objs) "oracle_fixture_start")
+        ((res/Err msg) (res/Err msg))
+        ((res/Ok img)
+         ;; The static linker writes the executable PT_LOAD first, after the 64-byte ELF header.
+         (let* ((base (to-fx (rd64-u img 24)))
+                (off (fx+ (to-fx (rd64-u img 72)) (fx- base (to-fx (rd64-u img 80)))))
+                (end (fx+ off entry-size)))
+           (if (or (fx< off 64) (fx> end (len img))) (res/Err "AArch64 launcher outside linked image")
+             (match (emit-entry base (linked-addresses img off names (map)))
+               ((res/Err msg) (res/Err msg))
+               ((res/Ok code)
+                (if (fx= (len code) entry-size) (res/Ok (cat (sub img 0 off) code (sub img end (len img))))
+                  (res/Err "AArch64 launcher size differs from its reserved entry"))))))))))
+
+  ;; The 18 required section 5.6 ABI suffixes.
+  (def abi-suffixes () -> (list str)
+    (list "abi_version" "layout_hash" "slab_bytes" "slab_align" "max_frames" "channels_in" "channels_out"
+          "latency_frames" "ring_capacity" "init" "param_set" "table_set" "bank_set" "prefault" "position"
+          "ring_push_n" "process" "process_interleaved"))
+
+  ;; Build full expected ABI symbol list with prefix `pre` (e.g. `"adsp_gm_f_"` or `"_adsp_gm_f_"`).
+  (def abi-sym-list ((pre str) (sufs (list str)) (acc (list str))) -> (list str)
+    (if (null sufs) (reverse acc) (abi-sym-list pre (cdr sufs) (cons (cat pre (car sufs)) acc))))
+
+  ;; Name each slot of `kernels` in kernel-major order.
+  (def oracle-symbols ((kernels (list str)) (slots (list str))) -> (list str)
+    (if (null kernels) nil
+      (append (abi-sym-list (cat (car kernels) "_") slots nil) (oracle-symbols (cdr kernels) slots))))
+
+  ;; A reference run must succeed before its state can seed the next operation.
+  (def ok-st ((pr (pair i64 sc/SchedState)) (lbl str)) -> sc/SchedState
+    (if (fx= (car pr) (sc/ADSP-OK)) (cdr pr) (error (cat lbl " failed rc=" (str (car pr))))))
+
+  ;; Initialize the reference at the fixture's rate and preserve its diagnostic label.
+  (def boot ((p sc/Program) (rate i64) (label str)) -> sc/SchedState
+    (ok-st (sc/sched-init p (sc/sched-empty p) rate) label))
+
+  ;; Interleave stereo samples until either channel ends.
+  (def interleave2 ((left (list f64)) (right (list f64)) (acc (list f64))) -> (list f64)
+    (if (or (null left) (null right)) (reverse acc)
+      (interleave2 (cdr left) (cdr right) (cons (car right) (cons (car left) acc)))))
+
+  ;; Require every exact fragment in an AST dump.
+  (def first-missing-fragment ((ast str) (want (list str))) -> str
+    (cond ((null want) "")
+          ((s/contains ast (car want)) (first-missing-fragment ast (cdr want)))
+          (t (car want))))
+
+  ;; Build equally aligned fixture regions from name, element type and count rows.
+  (def regions16 ((kind ir/RKind) (owner str) (rows (list (tuple str ir/Elem i64)))) -> (list ir/Region)
+    (list-map (lambda ((row (tuple str ir/Elem i64))) -> ir/Region
+                (ir/make-region (at row 0) (at row 1) (at row 2) 16 kind owner)) rows))
+
+  ;; Layout slots use zero when the named region is absent.
+  (def region-offset ((p sc/Program) (name str)) -> i64
+    (if-some (pl (lay/layout-find (sc/program-layout p) name))
+      (lay/placed-offset pl)
+      0))
+
+  ;; Emit a contiguous group of layout slots in the driver's order.
+  (def region-offsets ((p sc/Program) (names (list str))) -> (list i64)
+    (list-map (lambda ((name str)) -> i64 (region-offset p name)) names))
+
+  ;; Serialize layout words for the Typed Alien-S driver.
+  (def pack-offsets ((xs (list i64))) -> str
+    (strbuf-to-str (pack-offsets! xs (strbuf-new (fx* 8 (len xs))))))
+
+  ;; Append the remaining layout words in little-endian order.
+  (def pack-offsets! ((xs (list i64)) (sb !strbuf)) -> !strbuf
+    (if (null xs) sb (pack-offsets! (cdr xs) (strbuf-push-u64! sb (car xs)))))
+
+  ;; Render the driver's mode, layout values, and optional MXCSR observation fault.
+  (def offsets-module ((xs (list i64)) (fault i64) (mode i64)) -> str
+    (cat "(module oracle_x64_offsets\n  (export vals fault mode)\n"
+         "  (def vals () -> (list i64) (list" (vals-str xs "") "))\n"
+         "  (def fault () -> i64 " (str fault) ")\n"
+         "  (def mode () -> i64 " (str mode) "))\n"))
+
+  ;; Render space-delimited integers as Alien source.
+  (def- vals-str ((xs (list i64)) (acc str)) -> str
+    (if (null xs) acc (vals-str (cdr xs) (cat acc " " (str (car xs))))))
+
+  ;; Compile the shared x86-64 driver with the caller's generated offsets module.
+  (def compile-x64-driver ((root str) (libdir str) (obj str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                       "--lib-dir" libdir "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                       "--target" "x86-64-linux" "--file" (sh/path-join root "tests/audio_rt/oracle_x64_driver.aln")
+                       "--out-obj" obj) ""))
+
+  ;; Materialize the actual header wrapper out of line. The direct oracle also preincludes the ABI header.
+  (def compile-x64-wrapper ((cc str) (root str) (obj str) (extra (list str))) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
+                              "-fno-fast-math" "-fno-math-errno" "-Dstatic=" "-Dinline="
+                              (cat "-I" (sh/path-join root "ext/audio_rt")))
+                         (append extra (list "-include" "adsp_oracle_x64.h" "-x" "c" "-c" "/dev/null" "-o" obj))) ""))
+
+  ;; Compile a freestanding AArch64 driver with the layout blob for that oracle.
+  (def compile-a64-driver ((root str) (source str) (blob str) (obj str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "aarch64-linux" "--alien-s"
+                       "--hidden" "-O2" "--verify-ir" "--allow-syscall" "--embed-blob" blob
+                       "--file" (sh/path-join root (cat "tests/audio_rt/" source)) "--out-obj" obj) ""))
+
+  ;; Preinclude all generated C API headers in the same translation unit.
+  (def- header-args ((dir str) (prefixes (list str))) -> (list str)
+    (if (null prefixes) nil
+      (cons "-include" (cons (sh/path-join dir (cat (car prefixes) ".h")) (header-args dir (cdr prefixes))))))
+
+  ;; Syntax-check the headers and return Clang's declaration dump for the suite's ABI assertions.
+  (def clang-header-ast ((cc str) (root str) (dir str) (triple str) (prefixes (list str)) (extra (list str)))
+      -> (tuple i64 str str) !exec
+    (sh/exec-cmd
+      (append (list cc (cat "--target=" triple) "-std=c11" "-ffreestanding" "-Wall" "-Wextra"
+                    "-Werror" "-fsyntax-only" "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter" "-Xclang" "adsp_"
+                    (cat "-I" (sh/path-join root "ext/audio_rt")))
+              (append extra (append (header-args dir prefixes) (list "-x" "c" "/dev/null")))) ""))
+
+  ;; Run the exact linked image under QEMU with a bound on execution time.
+  (def- run-linked-a64 ((qemu str) (bin str) (elf str) (chmod str)) -> (tuple i64 str str) (!fs !exec)
+    (write-file bin elf)
+    (let ((ch (sh/exec-cmd (list chmod "+x" bin) "")))
+      (if (fx= (at ch 0) 0)
+        (sh/exec-timeout 60 nil (list qemu bin) "")
+        (vec -1 "" (cat "chmod failed on " bin ": " (at ch 2))))))
+
+  ;; Link and run the caller's own entry, using its diagnostic prefix on link failure.
+  (def run-a64-oracle ((qemu str) (bin str) (chmod str) (error-prefix str)
+                       (objs (list str)) (entry-size i64) (names (list str))
+                       (emit-entry (fn (i64 (map str i64)) (res/Result str str)))) -> (tuple i64 str str) (!fs !exec)
+    (match (link-a64-elf objs entry-size names emit-entry)
+      ((res/Err m) (vec -1 "" (cat error-prefix m)))
+      ((res/Ok elf) (run-linked-a64 qemu bin elf chmod)))))
