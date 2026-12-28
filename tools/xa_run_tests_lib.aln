@@ -1819,7 +1819,8 @@
       "tests/touch/leaf_s/pure_drivers/layout_probe.als"
       "tests/touch/leaf_s/pure_drivers/native/layout_host.aln"
       "tests/touch/leaf_s/pure_drivers/native/layout_main.aln"
-      "tests/touch/leaf_s/pure_drivers/wasm/layout_host.aln"))
+      "tests/touch/leaf_s/pure_drivers/wasm/layout_host.aln"
+      "tests/db_mobile/sync/admq_device_fixtures.aln"))
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)

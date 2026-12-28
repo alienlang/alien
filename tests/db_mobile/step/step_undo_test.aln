@@ -176,28 +176,19 @@
 ;; Table ids lo to hi.
 (def- val-tids ((lo i64) (hi i64) (acc (list i64))) -> (list i64) (if (fx> lo hi) acc (val-tids (fx+ lo 1) hi (cons lo acc))))
 
-;; Decode the same wire request before exercising the decoded entry point, and name a profile by its entry point.
+;; Decode a wire request for decoded entry points, and build raw/decoded profiles.
 (def- request-msg ((raw str)) -> pr/Msg
   (match (pr/admq-decode raw (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok msg) msg) ((res/Err _) (error "request decode"))))
-(def- entry-name ((base str) (decoded? bool)) -> str (cat base (if decoded? " decoded" " raw")))
-
-;; The four profiles, with raw and decoded entry points where applicable.
-(def- p-local ((decoded? bool)) -> (Prof loc/LocalState)
-  (make-prof (entry-name "local" decoded?) (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES))
-             (lambda ((st loc/LocalState) (raw str)) -> (pair loc/LocalState str)
-               (let ((o (if decoded? (loc/local-step-msg st (request-msg raw)) (loc/local-step-raw st raw)))) (cons (loc/local-stepout-state o) (loc/local-stepout-resp o))))))
+(def- (mk-prof s o) ((base str) (dec? bool) (st0 s) (raw (fn (s str) o)) (msg (fn (s pr/Msg) o)) (st (fn (o) s)) (rs (fn (o) str))) -> (Prof s)
+  (make-prof (cat base (if dec? " decoded" " raw")) st0
+             (lambda ((s0 s) (wire str)) -> (pair s str)
+               (let ((r (if dec? (funcall msg s0 (request-msg wire)) (funcall raw s0 wire)))) (cons (funcall st r) (funcall rs r))))))
+(def- p-local ((d bool)) -> (Prof loc/LocalState) (mk-prof "local" d (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)) loc/local-step-raw loc/local-step-msg loc/local-stepout-state loc/local-stepout-resp))
 (def- p-core () -> (Prof core/CoreState)
   (make-prof "core" (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES))
-             (lambda ((st core/CoreState) (raw str)) -> (pair core/CoreState str)
-               (let ((o (core/core-step-raw st raw))) (cons (core/stepout-state o) (core/stepout-resp o))))))
-(def- p-search ((decoded? bool)) -> (Prof srch/SearchState)
-  (make-prof (entry-name "search" decoded?) (srch/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES))
-             (lambda ((st srch/SearchState) (raw str)) -> (pair srch/SearchState str)
-               (let ((o (if decoded? (srch/search-step-msg st (request-msg raw)) (srch/search-step-raw st raw)))) (cons (srch/searchstepout-state o) (srch/searchstepout-resp o))))))
-(def- p-full ((decoded? bool)) -> (Prof full/FullState)
-  (make-prof (entry-name "full" decoded?) (full/full-state-new (pr/ADMP-MAX-HEAP-BYTES))
-             (lambda ((st full/FullState) (raw str)) -> (pair full/FullState str)
-               (let ((o (if decoded? (full/full-step-msg st (request-msg raw)) (full/full-step-raw st raw)))) (cons (full/fullstepout-state o) (full/fullstepout-resp o))))))
+             (lambda ((s core/CoreState) (w str)) -> (pair core/CoreState str) (let ((o (core/core-step-raw s w))) (cons (core/stepout-state o) (core/stepout-resp o))))))
+(def- p-search ((d bool)) -> (Prof srch/SearchState) (mk-prof "search" d (srch/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES)) srch/search-step-raw srch/search-step-msg srch/searchstepout-state srch/searchstepout-resp))
+(def- p-full ((d bool)) -> (Prof full/FullState) (mk-prof "full" d (full/full-state-new (pr/ADMP-MAX-HEAP-BYTES)) full/full-step-raw full/full-step-msg full/fullstepout-state full/fullstepout-resp))
 
 (def main () -> i64
   (if (and (rule-cases) (read-cases (p-core))

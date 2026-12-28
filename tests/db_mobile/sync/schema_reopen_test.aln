@@ -11,16 +11,16 @@
 (import db_mobile.segment :as sg)
 (import db_mobile.validate :as val)
 (import db_mobile.codec :as cd)
-(import db_mobile.recover :as rc)
 (import db_mobile.store :as st)
 (import db_mobile.engine :as en)
 (import db_mobile.registers :as rg)
-(import db_mobile.sync_tree :as ft)
 (import db_mobile.sync :as sy)
 (import db_mobile.sync_persist :as sp)
 (import db_mobile.sim :as sm)
 (import db_mobile.step_codec :as sc)
 (import db_mobile.step_core :as core)
+(import admq_device_fixtures :as fx)
+(import admq_device_fixtures :only (chk))
 
 ;;; A device: files on the simulated store, plus the last core state
 ;; `nseq` is the next unused log sequence and checkpoint id; `err` names the operation that failed.
@@ -42,91 +42,40 @@
   (SMigHere (tid i64) (cid i64))
   (SEngine (tid i64) (pk i64) (txt str) (ckpt bool))
   (SEngineDel (tid i64) (pk i64)))
-;; Typed constructors for the protocol and migration scenario literals.
-(defmacro mv-list (&rest fields) `(pr/MvList (vec ,@fields)))
-;; Add the given (table . column) pairs in one engine session.
+;; Add the given (table . column) pairs in one engine session, or one column to one table.
 (defmacro mig (column &rest more) `(SMig (list ,column ,@more)))
-;; Add one column to one table.
 (def- add-col ((tid i64) (cid i64)) -> Step (mig (cons tid cid)))
-;; Bind the value of an Ok result, or return the Err unchanged.
-(defmacro try-ok (name expr body)
-  `(match ,expr ((res/Err e#) (res/Err e#)) ((res/Ok ,name) ,body)))
-;; Require a successful fixture operation and keep its failure label.
-(def- (need-ok a b) ((r (res/Result a b)) (name str)) -> a
-  (match r ((res/Ok x) x) ((res/Err _) (error name))))
-;; Database name on the store.
-(def- DB () -> str "db")
-;; Edition id on the store.
-(def- ED () -> str "0000000000000001")
-;; Free space reported to the engine.
-(def- FREE () -> i64 67108864)
 ;; Fail a device operation with a label.
 (def- fail ((d Dev) (why str)) -> DevR (res/Err (make-dev (dev-fs d) (dev-cs d) (dev-nseq d) why)))
-;; Device with another store.
+;; Device with another store, another core state, or the next sequence number.
 (def- with-fs ((d Dev) (fs st/SimFs)) -> Dev (make-dev fs (dev-cs d) (dev-nseq d) ""))
-;; Device with another core state.
 (def- with-cs ((d Dev) (cs core/CoreState)) -> Dev (make-dev (dev-fs d) cs (dev-nseq d) ""))
-;; Device whose current sequence number is used up.
 (def- bump ((d Dev)) -> Dev (make-dev (dev-fs d) (dev-cs d) (fx+ (dev-nseq d) 1) ""))
-;; Eight-byte log salt of a sequence number.
-(def- salt ((n i64)) -> str (let ((s (cat "S0000000" (cd/u60-to-dec n)))) (cat "S" (sub s (fx- (len s) 7) (len s)))))
 ;; File bytes as the running process sees them ("" when absent).
-(def- file ((d Dev) (nm str)) -> str (st/sim-get-pending (dev-fs d) (DB) (ED) nm))
-;; Name of a log file.
-(def- log-name ((n i64)) -> str (cat "log-" (cd/u60-to-dec n) ".adml"))
+(def- file ((d Dev) (nm str)) -> str (fx/sim-file (dev-fs d) nm))
 ;; Apply one store mutation and retain its file state even on failure.
 (def- store-result ((d Dev) (r (res/Result st/SimFs (pair st/SimFs st/StoreErr)))) -> DevR
   (match r ((res/Ok fs) (res/Ok (with-fs d fs))) ((res/Err e) (fail (with-fs d (car e)) "store"))))
-;; Write one file.
+;; Write one file, flush all written files, or both.
 (def- put-file ((d Dev) (nm str) (bs str)) -> DevR
-  (store-result d (st/sim-write (dev-fs d) (DB) (ED) nm bs)))
-;; Flush all written files.
+  (store-result d (st/sim-write (dev-fs d) (fx/DB) (fx/ED) nm bs)))
 (def- flush ((d Dev)) -> DevR
-  (store-result d (st/sim-flush-data (dev-fs d) (DB) (ED) (sg/DUR-MODE-FULL))))
-;; Write one file and flush it.
-(def- put-flush ((d Dev) (nm str) (bs str)) -> DevR (try-ok d1 (put-file d nm bs) (flush d1)))
+  (store-result d (st/sim-flush-data (dev-fs d) (fx/DB) (fx/ED) (sg/DUR-MODE-FULL))))
+(def- put-flush ((d Dev) (nm str) (bs str)) -> DevR (fx/try-ok d1 (put-file d nm bs) (flush d1)))
 ;; Delete the obsolete files in xs.
 (def- drop-files ((d Dev) (xs (list str))) -> DevR
   (if (null xs) (flush d)
-    (try-ok d1 (store-result d (st/sim-unlink-step (dev-fs d) (DB) (ED) (car xs)))
+    (fx/try-ok d1 (store-result d (st/sim-unlink-step (dev-fs d) (fx/DB) (fx/ED) (car xs)))
       (drop-files d1 (cdr xs)))))
 
-;;; ADMQ calls and reply fields
-;; Reply of one ADMQ operation with the state after it.
-(struct Reply (cs core/CoreState) (code i64) (xs (vec pr/Mv)))
-;; Run an ADMQ operation, returning its decoded response and updated device state.
-(def- call ((cs core/CoreState) (op i64) (args (vec pr/Mv))) -> Reply
-  (let* ((raw (need-ok (pr/admq-encode op (pr/MvList args)) "admq-encode"))
-         (o (core/core-step-raw cs raw))
-         (m (need-ok (pr/admr-decode (core/stepout-resp o) (pr/ADMP-MAX-HEAP-BYTES)) "admr-decode"))
-         (xs (sc/mv-as-list (pr/msg-body m))))
-    (make-reply (core/stepout-state o) (pr/msg-code m) (if (null xs) (vec) xs))))
-;; Integer field i of a reply.
-(def- r-int ((r Reply) (i i64)) -> i64
-  (match (vec-ref (reply-xs r) i) ((pr/MvInt n) n) (_ (error "r-int"))))
-;; Bytes or text field i of a reply ("" for null).
-(def- r-str ((r Reply) (i i64)) -> str
-  (match (vec-ref (reply-xs r) i) ((pr/MvBytes b) b) ((pr/MvStr s) s) ((pr/MvNull) "") (_ (error "r-str"))))
-;; Boolean field i of a reply.
-(def- r-bool ((r Reply) (i i64)) -> bool
-  (match (vec-ref (reply-xs r) i) ((pr/MvBool b) b) (_ (error "r-bool"))))
-;; Text list field i of a reply.
-(def- r-strs ((r Reply) (i i64)) -> (list str)
-  (need-ok (sc/mv-to-str-list (vec-ref (reply-xs r) i)) "r-strs"))
+;;; ADMQ calls and device handle accessors
 ;; Continue with the reply when the operation succeeded, else fail the device operation with its status code.
 (defmacro step-ok (r d expr body)
   `(let ((,r ,expr))
-     (if (fx= (reply-code ,r) (sc/STATUS-OK)) ,body
-       (fail (with-cs ,d (reply-cs ,r)) (status-label (reply-code ,r))))))
-;; A protocol error is always positive; keep its diagnostic tag.
-(def- status-label ((code i64)) -> str
-  (if (fx> code 0) (cat "status " (cd/u60-to-dec code)) (error "expected positive status")))
-;; Engine of an open device.
-(def- eng ((d Dev)) -> en/Engine
-  (let ((e (core/corestate-eng (dev-cs d)))) (if (null e) (error "no engine") e)))
-;; Register store of an open device.
-(def- rep ((d Dev)) -> sy/SyncReplica
-  (let ((r (core/corestate-sync-rep (dev-cs d)))) (if (null r) (error "no register store") r)))
+     (if (fx= (fx/reply-code ,r) (sc/STATUS-OK)) ,body
+       (fail (with-cs ,d (fx/reply-cs ,r)) (fx/status-label (fx/reply-code ,r))))))
+(def- eng ((d Dev)) -> en/Engine (fx/eng (dev-cs d)))
+(def- rep ((d Dev)) -> sy/SyncReplica (fx/rep (dev-cs d)))
 
 ;;; Create, write, checkpoint, rotate
 ;; A column with its id and limit.
@@ -148,17 +97,16 @@
 (def- new-dev ((rid i64)) -> Dev (new-dev-of rid (tables 1 1 1)))
 ;; The same with other tables; the database version is 1 in any case.
 (def- new-dev-of ((rid i64) (ts (list val/MobileTable))) -> Dev
-  (match (sm/sim-db-create (st/sim-fs-new 2 2 nil t "boot-1") (DB) (ED) ts 1 (sg/DUR-MODE-FULL)
-                           (sg/DUR-CLASS-TERM) 16777216 1048576 rid (salt 1) (FREE))
+  (match (fx/sim-create-db ts (sg/DUR-MODE-FULL) rid)
     ((res/Err e) (error (cat "create " (cd/u60-to-dec (sm/sim-err-code (sm/simfail-err e))))))
-    ((res/Ok db) (make-dev (sm/simdb-fs db) (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) 2 ""))))
+    ((res/Ok db) (make-dev (sm/simdb-fs db) (fx/new-core-state) 2 ""))))
 ;; Append a staged frame to the active log, flush it and report it persisted and flushed.
-(def- commit-frame ((d Dev) (r Reply) (lsn i64) (frame str)) -> DevR
-  (let* ((nm (log-name (en/engine-active-log-seq (eng d)))) (lv (vec (pr/MvInt lsn))))
-    (try-ok d1 (put-flush d nm (cat (file d nm) frame))
-      (step-ok p d1 (call (reply-cs r) (pr/OP-PERSISTED) lv)
-        (step-ok f d1 (call (reply-cs p) (pr/OP-FLUSHED) lv)
-          (res/Ok (with-cs d1 (reply-cs f))))))))
+(def- commit-frame ((d Dev) (r fx/Reply) (lsn i64) (frame str)) -> DevR
+  (let* ((nm (fx/log-name (en/engine-active-log-seq (eng d)))) (lv (vec (pr/MvInt lsn))))
+    (fx/try-ok d1 (put-flush d nm (cat (file d nm) frame))
+      (step-ok p d1 (fx/call (fx/reply-cs r) (pr/OP-PERSISTED) lv)
+        (step-ok f d1 (fx/call (fx/reply-cs p) (pr/OP-FLUSHED) lv)
+          (res/Ok (with-cs d1 (fx/reply-cs f))))))))
 ;; Values for the columns a migration added: text naming the row.
 (def- extra-cols ((i i64) (n i64) (txt str) (v (!vec pr/Mv))) -> (vec pr/Mv)
   (if (fx>= i n) v (extra-cols (fx+ i 1) n txt (vec-set v i (pr/MvStr (cat txt "+" (cd/u60-to-dec i)))))))
@@ -168,97 +116,72 @@
              (en/tablesnap-table (get (en/dbsnap-tables (en/engine-pub-snap (eng d))) tid)))))
 ;; Run one write item at wall clock 1000 + nseq and commit its frame.
 (def- write-item ((d Dev) (item (vec pr/Mv))) -> DevR
-  (step-ok w d (call (dev-cs d) (pr/OP-WRITE)
-                     (vec (mv-list (pr/MvList item)) (pr/MvInt (FREE)) (pr/MvInt (fx+ 1000 (dev-nseq d)))))
-    (commit-frame d w (r-int w 0) (r-str w 1))))
+  (step-ok w d (fx/call (dev-cs d) (pr/OP-WRITE)
+                        (vec (fx/mv-list (pr/MvList item)) (pr/MvInt (fx/FREE)) (pr/MvInt (fx+ 1000 (dev-nseq d)))))
+    (commit-frame d w (fx/r-int w 0) (fx/r-str w 1))))
 ;; Upsert a row that fills every column of the engine's schema.
 (def- put-row ((d Dev) (tid i64) (pk i64) (txt str)) -> DevR
   (let* ((n (ncols d tid))
          (vals (extra-cols 3 n txt (vec-set (vec-make n (pr/MvInt pk)) 1 (pr/MvStr txt)))))
-    (write-item d (vec (pr/MvInt 2) (pr/MvInt tid) (mv-list (pr/MvInt pk) (pr/MvList vals))))))
+    (write-item d (vec (pr/MvInt 2) (pr/MvInt tid) (fx/mv-list (pr/MvInt pk) (pr/MvList vals))))))
 ;; Flush the new manifest slot, acknowledge publication and delete the obsolete files.
-(def- publish ((d Dev) (r Reply) (slot i64) (bytes str) (gen i64)) -> DevR
-  (try-ok d1 (put-flush d (cat "manifest." (cd/u60-to-dec slot)) bytes)
-    (step-ok p d1 (call (reply-cs r) (pr/OP-MANIFEST-PUBLISHED) (vec (pr/MvInt gen)))
-      (drop-files (with-cs d1 (reply-cs p)) (r-strs p 0)))))
+(def- publish ((d Dev) (r fx/Reply) (slot i64) (bytes str) (gen i64)) -> DevR
+  (fx/try-ok d1 (put-flush d (fx/manifest-name slot) bytes)
+    (step-ok p d1 (fx/call (fx/reply-cs r) (pr/OP-MANIFEST-PUBLISHED) (fx/pub-args gen))
+      (drop-files (with-cs d1 (fx/reply-cs p)) (fx/r-strs p 0)))))
 ;; Write a checkpoint with its register segment, publish it and delete what it replaces.
 (def- ckpt ((d Dev)) -> DevR
-  (step-ok c d (call (dev-cs d) (pr/OP-MAINTAIN) (vec (pr/MvInt 1) (pr/MvInt (dev-nseq d)) (pr/MvInt (FREE))))
-    (try-ok d1 (put-flush (bump d) (r-str c 0) (r-str c 1))
-      (try-ok d2 (if (equal (r-str c 5) "") (res/Ok d1) (put-flush d1 (r-str c 5) (r-str c 6)))
-        (step-ok w d2 (call (reply-cs c) (pr/OP-WRITTEN) (vec))
-          (publish d2 w (r-int c 2) (r-str c 4) (r-int c 3)))))))
+  (step-ok c d (fx/call (dev-cs d) (pr/OP-MAINTAIN) (fx/ckpt-args (dev-nseq d)))
+    (fx/try-ok* ((d1 (put-flush (bump d) (fx/r-str c 0) (fx/r-str c 1)))
+                 (d2 (if (equal (fx/r-str c 5) "") (res/Ok d1) (put-flush d1 (fx/r-str c 5) (fx/r-str c 6)))))
+      (step-ok w d2 (fx/call (fx/reply-cs c) (pr/OP-WRITTEN) (vec))
+        (publish d2 w (fx/r-int c 2) (fx/r-str c 4) (fx/r-int c 3))))))
 ;; Start a new log without closing the database.
 (def- rotate ((d Dev)) -> DevR
   (let ((n (dev-nseq d)))
-    (step-ok c d (call (dev-cs d) (pr/OP-MAINTAIN) (vec (pr/MvInt 2) (pr/MvInt n) (pr/MvBytes (salt n))))
-      (try-ok d1 (put-flush (bump d) (r-str c 0) (r-str c 1))
-        (publish d1 c (r-int c 2) (r-str c 4) (r-int c 3))))))
+    (step-ok c d (fx/call (dev-cs d) (pr/OP-MAINTAIN) (vec (pr/MvInt 2) (pr/MvInt n) (pr/MvBytes (fx/salt n))))
+      (fx/try-ok d1 (put-flush (bump d) (fx/r-str c 0) (fx/r-str c 1))
+        (publish d1 c (fx/r-int c 2) (fx/r-str c 4) (fx/r-int c 3))))))
 
 ;;; Open through the core state machine
-;; Show the unlisted higher logs to the inspection one by one until it asks for none.
-(def- inspect-higher ((d Dev) (r Reply)) -> DevR
-  (step-ok i d r
-    (if (null (r-strs i 4)) (res/Ok (with-cs d (reply-cs i)))
-      (let* ((nm (car (r-strs i 4))) (sample (mv-list (pr/MvInt (rc/parse-log-seq nm)) (pr/MvBytes (file d nm)))))
-        (inspect-higher d (call (reply-cs i) (pr/OP-INSPECT)
-                                (vec (pr/MvNull) (mv-list sample) (pr/MvInt 64))))))))
-;; Load one log in pieces of `size` bytes from offset `off`.
-(def- load-chunks ((d Dev) (nm str) (bs str) (off i64) (size i64)) -> DevR
-  (if (fx>= off (len bs)) (res/Ok d)
-    (let ((end (if (fx> (fx+ off size) (len bs)) (len bs) (fx+ off size))))
-      (step-ok r d (call (dev-cs d) (pr/OP-LOAD-CHUNK)
-                         (vec (pr/MvStr nm) (pr/MvInt off) (pr/MvInt (len bs)) (pr/MvBytes (sub bs off end)) (pr/MvBool nil)))
-        (load-chunks (with-cs d (reply-cs r)) nm bs end size)))))
 ;; Load the files (kind 0 segment, 1 log) in the given order: whole, or logs in pieces of `size` bytes when size > 0.
 (def- load-all ((d Dev) (xs (list (pair i64 str))) (size i64)) -> DevR
   (if (null xs)
-    (step-ok r d (call (dev-cs d) (pr/OP-LOAD) (vec (pr/MvInt 1) (pr/MvStr "") (pr/MvBytes "") (pr/MvBool t)))
-      (res/Ok (with-cs d (reply-cs r))))
+    (step-ok r d (fx/load-end-call (dev-cs d)) (res/Ok (with-cs d (fx/reply-cs r))))
     (let* ((kind (car (car xs))) (nm (cdr (car xs))) (bs (file d nm)))
-      (if (and (fx= kind 1) (fx> size 0))
-        (try-ok d1 (load-chunks d nm bs 0 size) (load-all d1 (cdr xs) size))
-        (step-ok r d (call (dev-cs d) (pr/OP-LOAD) (vec (pr/MvInt kind) (pr/MvStr nm) (pr/MvBytes bs) (pr/MvBool nil)))
-          (load-all (with-cs d (reply-cs r)) (cdr xs) size))))))
+      (step-ok r d (if (and (fx= kind 1) (fx> size 0))
+                     (fx/load-chunks-cs (dev-cs d) nm bs 0 size)
+                     (fx/call (dev-cs d) (pr/OP-LOAD) (vec (pr/MvInt kind) (pr/MvStr nm) (pr/MvBytes bs) (pr/MvBool nil))))
+        (load-all (with-cs d (fx/reply-cs r)) (cdr xs) size)))))
 ;; Prepend manifest files of one kind in their listing order.
 (def- (listed-files a) ((xs (list a)) (name (fn (a) str)) (kind i64) (rest (list (pair i64 str))))
     -> (list (pair i64 str))
   (if (null xs) rest (cons (cons kind (name (car xs))) (listed-files (cdr xs) name kind rest))))
-;; Load orders. Hosts load the segments and then the logs, oldest first; the protocol also allows every other order.
+;; Load orders: segments first (host), logs first, or newest log first.
 (def- SEGS-FIRST () -> i64 0)
-;; Logs, oldest first, and then the segments: all logs replay as one batch.
 (def- LOGS-FIRST () -> i64 1)
-;; Segments, and then the logs, newest first: all logs replay when the oldest one arrives.
 (def- NEWEST-FIRST () -> i64 2)
 ;; Select, inspect and load the database. A size below 0 stops before the first file.
 (def- open-load ((d0 Dev) (size i64) (order i64)) -> DevR
-  (let ((d (with-cs d0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))))
-    (step-ok s d (call (dev-cs d) (pr/OP-OPEN-SELECT)
-                       (vec (pr/MvBytes (file d "manifest.0")) (pr/MvBytes (file d "manifest.1"))))
-      (step-ok b d (call (reply-cs s) (pr/OP-OPEN-BEGIN)
-                         (vec (pr/MvInt 99) (pr/MvBool t) (pr/MvBool t) (pr/MvInt (sg/DUR-CLASS-TERM))
-                              (pr/MvInt (FREE)) (pr/MvInt 1048576) (pr/MvInt 7)))
-        (let ((files (match (st/sim-list (dev-fs d) (DB) (ED)) ((st/ListOk xs) xs) (_ (error "list")))))
-          (try-ok d1 (inspect-higher d (call (reply-cs b) (pr/OP-INSPECT)
-                                             (vec (sc/str-list-to-mv files) (sc/mv-list-0) (pr/MvInt 64))))
-            (let ((m (core/corestate-sel-manifest (dev-cs d1))))
-              (if (null m) (fail d1 "no manifest")
-                (let ((segs (sg/manifest-segs m)) (logs (sg/manifest-logs m)))
-                  (if (fx< size 0) (res/Ok d1)
-                    (load-all d1 (cond ((fx= order (LOGS-FIRST)) (listed-files logs sg/logentry-name 1 (listed-files segs sg/segentry-name 0 nil)))
-                                     ((fx= order (NEWEST-FIRST)) (listed-files segs sg/segentry-name 0 (reverse (listed-files logs sg/logentry-name 1 nil))))
-                                     (t (listed-files segs sg/segentry-name 0 (listed-files logs sg/logentry-name 1 nil))))
-                            size)))))))))))
+  (step-ok i d0 (fx/open-select-inspect (dev-fs d0) t nil)
+    (let* ((d1 (with-cs d0 (fx/reply-cs i))) (m (core/corestate-sel-manifest (dev-cs d1))))
+      (if (null m) (fail d1 "no manifest")
+        (let ((segs (sg/manifest-segs m)) (logs (sg/manifest-logs m)))
+          (if (fx< size 0) (res/Ok d1)
+            (load-all d1 (cond ((fx= order (LOGS-FIRST)) (listed-files logs sg/logentry-name 1 (listed-files segs sg/segentry-name 0 nil)))
+                               ((fx= order (NEWEST-FIRST)) (listed-files segs sg/segentry-name 0 (reverse (listed-files logs sg/logentry-name 1 nil))))
+                               (t (listed-files segs sg/segentry-name 0 (listed-files logs sg/logentry-name 1 nil))))
+                      size)))))))
 ;; Open for writing: load, publish the open-end manifest, and run the rebuild-fence checkpoint when `fence` allows it.
 (def- open-in ((d0 Dev) (size i64) (order i64) (fence bool)) -> DevR
-  (try-ok d (open-load d0 size order)
+  (fx/try-ok d (open-load d0 size order)
     (let ((n (dev-nseq d)))
-      (step-ok e d (call (dev-cs d) (pr/OP-OPEN-END) (vec (pr/MvInt n) (pr/MvBytes (salt n))))
-        (try-ok d1 (put-flush (with-cs (bump d) (reply-cs e)) (r-str e 4) (r-str e 5))
-          (try-ok d2 (put-flush d1 (cat "manifest." (cd/u60-to-dec (r-int e 2))) (r-str e 3))
-            (step-ok p d2 (call (reply-cs e) (pr/OP-MANIFEST-PUBLISHED) (vec (pr/MvInt (en/engine-manifest-gen (eng d2)))))
-              (try-ok d3 (drop-files (with-cs d2 (reply-cs p)) (r-strs p 0))
-                (if (and fence (r-bool e 7)) (ckpt d3) (res/Ok d3))))))))))
+      (step-ok e d (fx/call (dev-cs d) (pr/OP-OPEN-END) (fx/open-end-args n n))
+        (fx/try-ok* ((d1 (put-flush (with-cs (bump d) (fx/reply-cs e)) (fx/r-str e 4) (fx/r-str e 5)))
+                     (d2 (put-flush d1 (fx/manifest-name (fx/r-int e 2)) (fx/r-str e 3))))
+          (step-ok p d2 (fx/call (fx/reply-cs e) (pr/OP-MANIFEST-PUBLISHED) (fx/pub-args (en/engine-manifest-gen (eng d2))))
+            (fx/try-ok d3 (drop-files (with-cs d2 (fx/reply-cs p)) (fx/r-strs p 0))
+              (if (and fence (fx/r-bool e 7)) (ckpt d3) (res/Ok d3)))))))))
 ;; Open like a host: whole files, with the fence checkpoint.
 (def- open ((d Dev)) -> DevR (open-in d 0 (SEGS-FIRST) t))
 
@@ -267,16 +190,16 @@
 (def- add-cols ((db sm/SimDb) (cols (list (pair i64 i64)))) -> (res/Result sm/SimDb sm/SimFail)
   (if (null cols) (res/Ok db)
     (let* ((col (car cols)) (cid (cdr col)))
-      (try-ok db1 (sm/sim-db-migrate-add-col db (car col) (dbt/make-coldef (cat "c" (cd/u60-to-dec cid)) 'str t "") cid
-                                             (val/col-limit-bytes 64))
+      (fx/try-ok db1 (sm/sim-db-migrate-add-col db (car col) (dbt/make-coldef (cat "c" (cd/u60-to-dec cid)) 'str t "") cid
+                                                (val/col-limit-bytes 64))
         (add-cols db1 (cdr cols))))))
 ;; Reopen with the next log in an engine-level session.
 (def- reopen-engine ((d Dev)) -> (res/Result sm/SimDb sm/SimFail)
-  (sm/sim-db-reopen (dev-fs d) (DB) (FREE) (dev-nseq d) (salt (dev-nseq d)) 1048576 nil t))
+  (sm/sim-db-reopen (dev-fs d) (fx/DB) (fx/FREE) (dev-nseq d) (fx/salt (dev-nseq d)) 1048576 nil t))
 ;; The engine session migrates in a newer log than every earlier frame.
 (def- migrated ((d Dev) (cols (list (pair i64 i64)))) -> (res/Result sm/SimDb sm/SimFail)
   (if (null cols) (error "expected migration columns")
-    (try-ok db (reopen-engine d) (add-cols db cols))))
+    (fx/try-ok db (reopen-engine d) (add-cols db cols))))
 ;; Close, migrate in a later log, and close again.
 (def- migrate ((d Dev) (cols (list (pair i64 i64)))) -> DevR
   (match (migrated d cols)
@@ -287,7 +210,7 @@
   (match (lg/adml-frame-encode (en/engine-active-log-salt e) op (fx+ (en/engine-published-lsn e) 1) pay)
     ((res/Err _) (fail d "frame"))
     ((res/Ok fr)
-     (let ((nm (log-name (en/engine-active-log-seq e)))) (put-flush (bump d) nm (cat (file d nm) fr))))))
+     (let ((nm (fx/log-name (en/engine-active-log-seq e)))) (put-flush (bump d) nm (cat (file d nm) fr))))))
 ;; Append to the open device's active log.
 (def- append-frame ((d Dev) (op i64) (pay str)) -> DevR (append-to-log d (eng d) op pay))
 ;; Close and append the same migration to the log that already holds the register data.
@@ -334,8 +257,8 @@
     ((SPut tid pk txt) (put-row d tid pk txt))
     ((SDel tid pk) (write-item d (vec (pr/MvInt 4) (pr/MvInt tid) (pr/MvInt pk))))
     ((SGroup gid)
-     (step-ok g d (call (dev-cs d) (pr/OP-SYNC-JOIN) (vec (pr/MvInt gid) (pr/MvInt (FREE))))
-       (commit-frame d g (r-int g 1) (r-str g 2))))
+     (step-ok g d (fx/call (dev-cs d) (pr/OP-SYNC-JOIN) (fx/join-args gid))
+       (commit-frame d g (fx/r-int g 1) (fx/r-str g 2))))
     ((SCkpt) (ckpt d))
     ((SRotate) (rotate d))
     ((SOpen) (open d))
@@ -348,7 +271,7 @@
     ((SEngineDel tid pk) (engine-write d tid pk nil nil))))
 ;; Run the steps in order, stopping at the first failure.
 (def- run ((d Dev) (ss (list Step))) -> DevR
-  (if (null ss) (res/Ok d) (try-ok d1 (run-step d (car ss)) (run d1 (cdr ss)))))
+  (if (null ss) (res/Ok d) (fx/try-ok d1 (run-step d (car ss)) (run d1 (cdr ss)))))
 
 ;;; Complete logical state of an open database
 ;; Every register (`regs`), group binding with row count and digest of every synced table (`roots`), packed clock, every
@@ -373,16 +296,9 @@
     (let ((m (snap-rows (get tbls (car tids)))))
       (tables-text (cdr tids) tbls (rows-text (map-keys m) m (cat acc "|" (cd/u60-to-dec (car tids)) ":"))))))
 ;; A row count and 120-bit digest are part of both the current and legacy root summaries.
-(def- root-text ((acc str) (count i64) (x rg/RowDigest)) -> str
-  (cat acc "/" (cd/u60-to-dec count) "." (cd/u60-to-dec (rg/rowdigest-hi60 x)) "." (cd/u60-to-dec (rg/rowdigest-lo60 x))))
+(def- root-text ((acc str) (count i64) (x rg/RowDigest)) -> str (fx/root-text acc count x t))
 ;; Row count and digest of every synced table.
-(def- roots-text ((r sy/SyncReplica) (tids (list i64)) (acc str)) -> str
-  (if (null tids) acc
-    (match (sy/sync-replica-root-summary r (car tids))
-      ((res/Err _) (error "root"))
-      ((res/Ok s)
-       (let ((x (ft/fpsummary-xor s)))
-         (roots-text r (cdr tids) (root-text acc (ft/fpsummary-count s) x)))))))
+(def- roots-text ((r sy/SyncReplica) (tids (list i64)) (acc str)) -> str (fx/roots-digest r tids acc t))
 ;; Text of the group binding.
 (def- bind-text ((r sy/SyncReplica)) -> str
   (match (sy/syncreplica-bind r)
@@ -391,9 +307,9 @@
 ;; Re-encode register rows at a fixed fingerprint so the schemas can be compared independently.
 (def- state-of ((d Dev)) -> State
   (let* ((r (rep d)) (snap (en/engine-pub-snap (eng d))) (tbls (en/dbsnap-tables snap)) (bind (bind-text r))
-         (b (need-ok (sp/adrg-encode r) "adrg")) (ck (need-ok (sp/adrg-decode b) "adrg-decode"))
-         (regs (need-ok (sp/adsm-encode 0 "" (sp/regckptpayload-rows ck) "00000000000000000000000000000000") "regs"))
-         (clock (need-ok (rg/hlc-pack (sy/syncreplica-hlc r)) "clock")))
+         (b (fx/need-ok (sp/adrg-encode r) "adrg")) (ck (fx/need-ok (sp/adrg-decode b) "adrg-decode"))
+         (regs (fx/need-ok (sp/adsm-encode 0 "" (sp/regckptpayload-rows ck) "00000000000000000000000000000000") "regs"))
+         (clock (fx/need-ok (rg/hlc-pack (sy/syncreplica-hlc r)) "clock")))
     (make-state regs (roots-text r (sy/syncreplica-table-ids r) bind) clock (tables-text (map-keys tbls) tbls "")
                 (en/dbsnap-schema-version snap))))
 ;; True when both states have the same registers, binding, digests and rows, and b's schema is `migs` migrations newer. Two
@@ -432,31 +348,27 @@
 ;; Outcome of a sync pass: 0 when it completed, else the status code that ended it, and both devices.
 (struct Synced (code i64) (a Dev) (b Dev))
 ;; Commit the frame an operation staged, if any (lsn and frame at reply fields 3 and 4).
-(def- commit-step ((d Dev) (r Reply)) -> Dev
-  (if (fx<= (r-int r 3) 0) (with-cs d (reply-cs r))
-    (match (commit-frame d r (r-int r 3) (r-str r 4)) ((res/Ok d1) d1) ((res/Err e) (error (cat "sync commit " (dev-err e)))))))
+(def- commit-step ((d Dev) (r fx/Reply)) -> Dev
+  (if (fx<= (fx/r-int r 3) 0) (with-cs d (fx/reply-cs r))
+    (match (commit-frame d r (fx/r-int r 3) (fx/r-str r 4)) ((res/Ok d1) d1) ((res/Err e) (error (cat "sync commit " (dev-err e)))))))
 ;; Continue a pass with the requester's last reply r.
-(def- sync-loop ((a Dev) (b Dev) (r Reply) (n i64)) -> Synced
-  (if (not (fx= (reply-code r) (sc/STATUS-OK))) (make-synced (reply-code r) (with-cs a (reply-cs r)) b)
+(def- sync-loop ((a Dev) (b Dev) (r fx/Reply) (n i64)) -> Synced
+  (if (not (fx= (fx/reply-code r) (sc/STATUS-OK))) (make-synced (fx/reply-code r) (with-cs a (fx/reply-cs r)) b)
     (let ((a1 (commit-step a r)))
       (cond
-        ((fx= (r-int r 0) 2) (make-synced 0 a1 b))
+        ((fx= (fx/r-int r 0) 2) (make-synced 0 a1 b))
         ((fx<= n 0) (error "sync does not finish"))
         (t
-         (let ((q (call (dev-cs b) (pr/OP-SYNC-STEP)
-                        (vec (pr/MvInt 0) (pr/MvStr "a") (pr/MvBytes (r-str r 1)) (pr/MvInt 9000) (pr/MvInt 100) (pr/MvInt (FREE))))))
-           (if (not (fx= (reply-code q) (sc/STATUS-OK))) (make-synced (fx+ 10000 (reply-code q)) a1 (with-cs b (reply-cs q)))
+         (let ((q (fx/call (dev-cs b) (pr/OP-SYNC-STEP) (fx/step-args 0 "a" (fx/r-str r 1) 9000 100))))
+           (if (not (fx= (fx/reply-code q) (sc/STATUS-OK))) (make-synced (fx+ 10000 (fx/reply-code q)) a1 (with-cs b (fx/reply-cs q)))
              (sync-loop a1 (commit-step b q)
-               (call (dev-cs a1) (pr/OP-SYNC-STEP)
-                     (vec (pr/MvInt 1) (pr/MvStr "b") (pr/MvBytes (r-str q 0)) (pr/MvInt 9000) (pr/MvInt 100) (pr/MvInt (FREE))))
+               (fx/call (dev-cs a1) (pr/OP-SYNC-STEP) (fx/step-args 1 "b" (fx/r-str q 0) 9000 100))
                (fx- n 1)))))))))
 ;; One complete pass started by a.
 (def- sync ((a Dev) (b Dev)) -> Synced
-  (sync-loop a b (call (dev-cs a) (pr/OP-SYNC-PASS) (vec (pr/MvStr "b") (pr/MvInt 77) (pr/MvInt 50))) 60))
+  (sync-loop a b (fx/call (dev-cs a) (pr/OP-SYNC-PASS) (fx/pass-args "b" 77 50)) 60))
 
 ;;; Groups 1-3: migration placement and controls
-;; Fail the test with the name of the case.
-(def- chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
 ;; Device after the steps, which must all succeed.
 (def- must ((name str) (d Dev) (ss (list Step))) -> Dev
   (match (run d ss) ((res/Ok d1) d1) ((res/Err e) (error (cat "FAIL: " name ": " (dev-err e))))))
@@ -543,39 +455,42 @@
          (same-loads "table versions" d (state-of (must "table versions 1" (new-dev 11) (append pre (list (SOpen))))) (loads)))))
 ;; Migrations of table tid (1 or 2) and of the empty table 4 around its register data.
 (def- place-cases ((g str) (tid i64)) -> bool
-  (let ((m (add-col tid 4)) (m4 (add-col 4 4)) (d (data)) (w (SPut tid 3 "l")))
+  (let* ((m (add-col tid 4)) (m4 (add-col 4 4)) (d (data)) (w (SPut tid 3 "l"))
+         (all (lambda ((lbl str) (pre (list Step))) -> bool (reopen-all (cat g " " lbl) pre))))
     (and (same-however-loaded (cat g " new values between two migrations") tid)
          (engine-however-loaded (cat g " engine-level only") tid nil)
          (engine-however-loaded (cat g " engine-level only, checkpoint between") tid t)
          (reopen-any (cat g " engine-level row") (append d (list (SEngine tid 4 "n" nil) m)) (loads))
          (if (fx= tid 1) (reopen-any (cat g " engine-level delete") (append d (list (SEngineDel tid 1) m)) (loads))
-           (reopen-all (cat g " engine-level delete") (append d (list (SEngineDel tid 1) m))))
+           (all "engine-level delete" (append d (list (SEngineDel tid 1) m))))
          (reopen-ok (cat "control: same log: " g) (append d (list (SMigHere tid 4))) (SOpen))
          (reopen-ok (cat g " same log in pieces") (append d (list (SMigHere tid 4))) (SLoad 90 (SEGS-FIRST)))
-         (reopen-all (cat g " later log") (append d (list m)))
-         (reopen-all (cat g " after a rotation") (append d (list (SRotate) w m)))
-         (reopen-all (cat g " after an empty rotation") (append d (list (SRotate) m)))
-         (reopen-all (cat g " two in one log") (append d (list (mig (cons 4 4) (cons tid 4)))))
-         (reopen-all (cat g " two in different logs") (append d (list m4 m)))
-         (reopen-all (cat g " two with an open between") (append d (list m4 (SOpen) w m)))
-         (reopen-all (cat g " checkpoint before") (append d (list (SCkpt) w m)))
-         (reopen-all (cat g " checkpoint before two") (append d (list (SCkpt) w m4 m)))
-         (reopen-all (cat g " checkpoint between") (append d (list m4 (SOpen) (SCkpt) w m)))
-         (reopen-all (cat g " fence checkpoint between")
-                     (append d (list m (SOpenBare) (SCkpt) (SPut 3 3 "m") (add-col tid 5)))))))
+         (fx/cases all 2
+           ("later log" (append d (list m)))
+           ("after a rotation" (append d (list (SRotate) w m)))
+           ("after an empty rotation" (append d (list (SRotate) m)))
+           ("two in one log" (append d (list (mig (cons 4 4) (cons tid 4)))))
+           ("two in different logs" (append d (list m4 m)))
+           ("two with an open between" (append d (list m4 (SOpen) w m)))
+           ("checkpoint before" (append d (list (SCkpt) w m)))
+           ("checkpoint before two" (append d (list (SCkpt) w m4 m)))
+           ("checkpoint between" (append d (list m4 (SOpen) (SCkpt) w m)))
+           ("fence checkpoint between" (append d (list m (SOpenBare) (SCkpt) (SPut 3 3 "m") (add-col tid 5))))))))
 ;; Migrations of tables without rows, after data that is not register data, and controls that have none to upgrade.
 (def- other-cases () -> bool
   (let ((d (data)) (m4 (add-col 4 4)) (m1 (add-col 1 4)))
     (and (own-versions)
-         (reopen-all "empty table" (append d (list m4)))
-         (reopen-all "empty table, two columns" (append d (list (mig (cons 4 4) (cons 4 5)))))
-         (reopen-all "only tombstones" (list (SOpen) (SPut 1 1 "a") (SDel 1 1) (SPut 2 1 "b") (SDel 2 1) m1))
-         (reopen-all "only local data" (list (SOpen) (SPut 5 1 "a") m1))
+         (fx/cases reopen-all 2
+           ("empty table" (append d (list m4)))
+           ("empty table, two columns" (append d (list (mig (cons 4 4) (cons 4 5)))))
+           ("only tombstones" (list (SOpen) (SPut 1 1 "a") (SDel 1 1) (SPut 2 1 "b") (SDel 2 1) m1))
+           ("only local data" (list (SOpen) (SPut 5 1 "a") m1)))
          (reopen-any "engine-level rows" (list (SEngine 1 1 "a" nil) (SEngine 2 1 "b" nil) m1) (loads))
          (reopen-any "engine-level checkpoint" (list (SEngine 1 1 "a" nil) (SEngine 2 1 "b" t) m1) (loads))
-         (reopen-all "control: no migration" d)
-         (reopen-all "control: local table" (append d (list (add-col 5 4))))
-         (reopen-all "control: checkpoint just before" (append d (list (SCkpt) m1))))))
+         (fx/cases reopen-all 2
+           ("control: no migration" d)
+           ("control: local table" (append d (list (add-col 5 4))))
+           ("control: checkpoint just before" (append d (list (SCkpt) m1)))))))
 
 ;;; Logs that must be refused, in every load order
 ;; Open in each listed way and require the exact positive status.
@@ -584,13 +499,13 @@
        (let ((label (cat name (load-name (car hows)))))
          (match (run d (list (car hows)))
            ((res/Ok _) (error (cat "FAIL: " label " was accepted")))
-           ((res/Err e) (chk (cat label ": " (dev-err e)) (equal (dev-err e) (status-label code))))))
+           ((res/Err e) (chk (cat label ": " (dev-err e)) (equal (dev-err e) (fx/status-label code))))))
        (or (null (cdr hows)) (refused name d code (cdr hows)))))
 ;; Encode a register frame whose row uses an added column.
 (def- early-row ((tid i64)) -> str
   (let* ((d (must "early row" (new-dev 12) (list (SOpen) (add-col tid 4) (SOpen) (SPut tid 9 "x"))))
-         (b (need-ok (sp/adrg-encode (rep d)) "adrg")) (ck (need-ok (sp/adrg-decode b) "adrg-decode")))
-    (need-ok (sp/adsm-encode 2000 "" (sp/regckptpayload-rows ck) (sy/syncreplica-schema-fp (rep d))) "adsm")))
+         (b (fx/need-ok (sp/adrg-encode (rep d)) "adrg")) (ck (fx/need-ok (sp/adrg-decode b) "adrg-decode")))
+    (fx/need-ok (sp/adsm-encode 2000 "" (sp/regckptpayload-rows ck) (sy/syncreplica-schema-fp (rep d))) "adsm")))
 ;; A register frame that uses a column before the migration that adds it is refused as damage, also when the
 ;; migration is in the same batch. As a control the same frame is accepted after the migration.
 (def- early-column ((name str) (tid i64)) -> bool
@@ -605,12 +520,12 @@
     ((res/Ok x) x) ((res/Err _) (error name))))
 ;; Closed device whose first log has the bytes at `off` replaced by `bs`.
 (def- patched ((d Dev) (off i64) (bs str)) -> Dev
-  (let* ((nm (log-name 2)) (raw (file d nm)))
+  (let* ((nm (fx/log-name 2)) (raw (file d nm)))
     (match (put-flush d nm (cat (sub raw 0 off) bs (sub raw (fx+ off (len bs)) (len raw))))
       ((res/Ok x) x) ((res/Err _) (error "patched")))))
 ;; A log of another database (other salt, 409) and a damaged frame before the migration (409) stay refused.
 (def- refused-cases () -> bool
-  (let* ((d (must "refused" (new-dev 11) (append (data) (list (add-col 1 4))))) (n (len (file d (log-name 2)))))
+  (let* ((d (must "refused" (new-dev 11) (append (data) (list (add-col 1 4))))) (n (len (file d (fx/log-name 2)))))
     (and (early-column "cells: value before its column" 1) (early-column "rows: value before its column" 2)
          (refused "control: foreign log" (patched d 16 "FOREIGN!") 409 (cons (SOpen) (loads)))
          (refused "control: damaged frame" (patched d (fx- n 20) "BAD!") 409 (cons (SOpen) (loads))))))
@@ -627,25 +542,30 @@
                 (match (append-frame d op pay)
                   ((res/Ok x) (refused (cat "bad frames: " name) x 914 (cons (SOpen) (loads))))
                   ((res/Err e) (error (cat name (dev-err e))))))))
-    (and (bad "row of no table" (lg/ADML-OP-WRITE) (put 9 3)) (bad "delete in no table" (lg/ADML-OP-WRITE) (wr (cd/OpDel 9 1)))
-         (bad "row with 9 values" (lg/ADML-OP-WRITE) (put 1 9)) (bad "write" (lg/ADML-OP-WRITE) "ADMW")
-         (bad "group" (lg/ADML-OP-GROUP) "ADGP") (bad "merge" (lg/ADML-OP-SYNC-MERGE) "ADSM")
+    (and (fx/cases bad 3
+           ("row of no table" (lg/ADML-OP-WRITE) (put 9 3))
+           ("delete in no table" (lg/ADML-OP-WRITE) (wr (cd/OpDel 9 1)))
+           ("row with 9 values" (lg/ADML-OP-WRITE) (put 1 9))
+           ("write" (lg/ADML-OP-WRITE) "ADMW")
+           ("group" (lg/ADML-OP-GROUP) "ADGP")
+           ("merge" (lg/ADML-OP-SYNC-MERGE) "ADSM"))
          (chk "bad frames: the database without them" (match (run d (list (SOpen))) ((res/Ok _) t) (_ nil))))))
 ;; Status of the first OP-LOAD-CHUNK of an open of d, for a file of tot bytes.
 (def- chunk-code ((d Dev) (nm str) (tot i64)) -> i64
   (match (open-load d -1 (SEGS-FIRST))
     ((res/Err e) (error (cat "chunk-code: " (dev-err e))))
-    ((res/Ok l) (reply-code (call (dev-cs l) (pr/OP-LOAD-CHUNK)
-                                  (vec (pr/MvStr nm) (pr/MvInt 0) (pr/MvInt tot) (pr/MvBytes "12345678") (pr/MvBool nil)))))))
+    ((res/Ok l) (fx/reply-code (fx/call (dev-cs l) (pr/OP-LOAD-CHUNK)
+                                        (vec (pr/MvStr nm) (pr/MvInt 0) (pr/MvInt tot) (pr/MvBytes "12345678") (pr/MvBool nil)))))))
 ;; The host streams a large file and names its size first. A segment that is shorter or longer than the manifest says, or
 ;; a log above 16 MiB, is damage (914). A file that the manifest does not list is a mistake of the host (901).
 (def- bad-sizes () -> bool
   (let* ((d (must "bad sizes" (new-dev 11) (append (data) (list (SCkpt))))) (nm "genesis.adms") (n (len (file d nm)))
-         (lg (log-name (en/engine-active-log-seq (eng d)))))
-    (and (chk "bad sizes: right" (fx= (chunk-code d nm n) 0)) (chk "bad sizes: short" (fx= (chunk-code d nm (fx- n 1)) 914))
-         (chk "bad sizes: long" (fx= (chunk-code d nm (fx+ n 1)) 914)) (chk "bad sizes: log over the budget" (fx= (chunk-code d lg 16777216) 111))
-         (chk "bad sizes: long log" (fx= (chunk-code d lg 16777217) 914))
-         (chk "bad sizes: no such file" (fx= (chunk-code d "genesis.admz" n) 901)))))
+         (lg (fx/log-name (en/engine-active-log-seq (eng d))))
+         (want (lambda ((lbl str) (file-nm str) (tot i64) (code i64)) -> bool
+                 (chk (cat "bad sizes: " lbl) (fx= (chunk-code d file-nm tot) code)))))
+    (fx/cases want 4
+      ("right" nm n 0) ("short" nm (fx- n 1) 914) ("long" nm (fx+ n 1) 914)
+      ("log over the budget" lg 16777216 111) ("long log" lg 16777217 914) ("no such file" "genesis.admz" n 901))))
 
 ;;; sync-replica-extend refuses every schema that is not an extension, and shares the registers
 ;; Build a fixture table with explicit column IDs, limits and sync granularity.
@@ -695,61 +615,63 @@
          (cell (val/SyncCell)) (a (table-of 1 "a" 1 "id" cell base))
          (b (table-of 2 "b" 1 "id" (val/SyncRow) base)) (a2 (table-of 1 "a" 2 "id" cell (append base (list k2))))
          (row (dbt/make-dbrow 7 (vec (dbt/DbInt 7) (dbt/DbText "x") (dbt/DbInt 1))))
-         (r0 (need-ok (sy/sync-replica-new 5 (list a b) nil nil 1000) "replica"))
-         (r1 (need-ok (sy/sync-create-group r0 3) "group"))
-         (r2 (need-ok (sy/sync-local-upsert-cell r1 1 row 50) "cell"))
-         (r (need-ok (sy/sync-local-upsert-row r2 2 row 60) "row"))
-         (x (need-ok (sy/sync-replica-extend r 1 2 (list a2 b)) "FAIL: extend"))
+         (r0 (fx/need-ok (sy/sync-replica-new 5 (list a b) nil nil 1000) "replica"))
+         (r1 (fx/need-ok (sy/sync-create-group r0 3) "group"))
+         (r2 (fx/need-ok (sy/sync-local-upsert-cell r1 1 row 50) "cell"))
+         (r (fx/need-ok (sy/sync-local-upsert-row r2 2 row 60) "row"))
+         (x (fx/need-ok (sy/sync-replica-extend r 1 2 (list a2 b)) "FAIL: extend"))
          (o1 (get (sy/syncreplica-tables r) 1)) (n1 (get (sy/syncreplica-tables x) 1)) (o2 (get (sy/syncreplica-tables r) 2))
+         (t1 (lambda ((cs (list Col))) -> val/MobileTable (table-of 1 "a" 2 "id" cell cs)))
+         (t2 (lambda ((cs (list Col))) -> val/MobileTable (table-of 2 "b" 2 "id" (val/SyncRow) cs)))
          (n2 (get (sy/syncreplica-tables x) 2)))
-    (and (chk "extend: registers and digests are shared"
-              (and (eq (sy/synctable-cell-rows o1) (sy/synctable-cell-rows n1)) (eq (sy/synctable-fp-tree o1) (sy/synctable-fp-tree n1))
-                   (eq (sy/synctable-row-rows o2) (sy/synctable-row-rows n2)) (eq (sy/synctable-fp-tree o2) (sy/synctable-fp-tree n2))))
-         (chk "extend: binding, clock and id are kept, schema is new"
-              (and (equal (sy/syncreplica-bind r) (sy/syncreplica-bind x)) (equal (sy/syncreplica-hlc r) (sy/syncreplica-hlc x))
-                   (fx= (sy/syncreplica-replica-id x) 5) (cd/mt-exact-eq-p (sy/synctable-mt n1) a2)
-                   (match (val/schema-fingerprint (list a2 b)) ((res/Ok fp) (equal fp (sy/syncreplica-schema-fp x))) (_ nil))))
-         (chk "extend: the added column reads as null"
-              (match (sy/sync-replica-read-row x 1 7)
-                ((res/Ok v) (and (not (null v)) (equal (vec-ref (dbt/dbrow-vals v) 3) (dbt/DbNull)))) (_ nil)))
-         (chk "extend: any version of the table before it" (and (extends-from base k2 1 2) (extends-from base k2 2 2) (extends-from base k2 4 2)))
-         (chk "extend: not the version of the database"
-              (and (fx= (extend-to r 1 3 (list a2 b)) 9) (fx= (extend-to r 1 1 (list a2 b)) 9)))
-         (chk "extend: no column" (fx= (extend-code r (list a b)) 9))
-         (chk "extend: a local table migrated" (and (fx= (extend-to r 5 2 (list a b)) 0) (fx= (extend-to r 5 2 (list a2 b)) 9)))
-         (chk "extend: column in the other table" (fx= (extend-to r 2 2 (list a2 b)) 9))
-         (chk "extend: a column in both tables" (fx= (extend-code r (list a2 (table-of 2 "b" 2 "id" (val/SyncRow) (append base (list k2))))) 9))
-         (chk "extend: other table changed"
-              (and (fx= (extend-code r (list a2 (table-of 2 "b" 2 "id" (val/SyncRow) base))) 9)
-                   (fx= (extend-code r (list a2 (with-index b))) 9) (fx= (extend-code r (list a2 (with-structs b 1))) 9)))
-         (chk "extend: back to the older schema" (fx= (extend-code x (list a b)) 9))
-         (chk "extend: other key"
-              (let* ((cs (list id ti (col 3 "rank" 'i64 nil 0))) (old (table-of 1 "a" 1 "id" cell cs)))
-                (match (sy/sync-replica-new 5 (list old) nil nil 1000) ((res/Err _) nil)
-                  ((res/Ok k) (and (fx= (extend-code k (list (table-of 1 "a" 2 "id" cell (append cs (list k2))))) 0)
-                                   (fx= (extend-code k (list (table-of 1 "a" 2 "rank" cell (append cs (list k2))))) 9))))))
-         (chk "extend: a schema that is not valid in itself is a bad argument (1)"
-              (and (fx= (extend-code r (list (table-of 1 "a" 2 "none" cell (append base (list k2))) b)) 1)
-                   (fx= (extend-code r (list a2 a2 b)) 1)))
-         (chk "extend: dropped table" (fx= (extend-code r (list a2)) 9))
-         (chk "extend: added table" (fx= (extend-code r (list a2 b (table-of 3 "c" 1 "id" cell base))) 9))
+    (and (fx/chk-table
+           ("extend: registers and digests are shared"
+            (and (eq (sy/synctable-cell-rows o1) (sy/synctable-cell-rows n1)) (eq (sy/synctable-fp-tree o1) (sy/synctable-fp-tree n1))
+                 (eq (sy/synctable-row-rows o2) (sy/synctable-row-rows n2)) (eq (sy/synctable-fp-tree o2) (sy/synctable-fp-tree n2))))
+           ("extend: binding, clock and id are kept, schema is new"
+            (and (equal (sy/syncreplica-bind r) (sy/syncreplica-bind x)) (equal (sy/syncreplica-hlc r) (sy/syncreplica-hlc x))
+                 (fx= (sy/syncreplica-replica-id x) 5) (cd/mt-exact-eq-p (sy/synctable-mt n1) a2)
+                 (match (val/schema-fingerprint (list a2 b)) ((res/Ok fp) (equal fp (sy/syncreplica-schema-fp x))) (_ nil))))
+           ("extend: the added column reads as null"
+            (match (sy/sync-replica-read-row x 1 7)
+              ((res/Ok v) (and (not (null v)) (equal (vec-ref (dbt/dbrow-vals v) 3) (dbt/DbNull)))) (_ nil)))
+           ("extend: any version of the table before it" (and (extends-from base k2 1 2) (extends-from base k2 2 2) (extends-from base k2 4 2)))
+           ("extend: not the version of the database" (and (fx= (extend-to r 1 3 (list a2 b)) 9) (fx= (extend-to r 1 1 (list a2 b)) 9)))
+           ("extend: no column" (fx= (extend-code r (list a b)) 9))
+           ("extend: a local table migrated" (and (fx= (extend-to r 5 2 (list a b)) 0) (fx= (extend-to r 5 2 (list a2 b)) 9)))
+           ("extend: column in the other table" (fx= (extend-to r 2 2 (list a2 b)) 9))
+           ("extend: a column in both tables" (fx= (extend-code r (list a2 (t2 (append base (list k2))))) 9))
+           ("extend: other table changed"
+            (and (fx= (extend-code r (list a2 (t2 base))) 9)
+                 (fx= (extend-code r (list a2 (with-index b))) 9) (fx= (extend-code r (list a2 (with-structs b 1))) 9)))
+           ("extend: back to the older schema" (fx= (extend-code x (list a b)) 9))
+           ("extend: other key"
+            (let* ((cs (list id ti (col 3 "rank" 'i64 nil 0))) (old (table-of 1 "a" 1 "id" cell cs)))
+              (match (sy/sync-replica-new 5 (list old) nil nil 1000) ((res/Err _) nil)
+                ((res/Ok k) (and (fx= (extend-code k (list (t1 (append cs (list k2))))) 0)
+                                 (fx= (extend-code k (list (table-of 1 "a" 2 "rank" cell (append cs (list k2))))) 9))))))
+           ("extend: a schema that is not valid in itself is a bad argument (1)"
+            (and (fx= (extend-code r (list (table-of 1 "a" 2 "none" cell (append base (list k2))) b)) 1)
+                 (fx= (extend-code r (list a2 a2 b)) 1)))
+           ("extend: dropped table" (fx= (extend-code r (list a2)) 9))
+           ("extend: added table" (fx= (extend-code r (list a2 b (table-of 3 "c" 1 "id" cell base))) 9)))
          (all-refused r b
-           (list (table-of 1 "a" 2 "id" cell (list id ti))                                   ; 0 dropped column
-                 (table-of 1 "a" 2 "id" cell (list id ti k2))                                ; 1 replaced column
-                 (table-of 1 "a" 2 "id" cell (list id ti (col 3 "score" 'f64 t 0) k2))       ; 2 other type
-                 (table-of 1 "a" 2 "id" cell (list id ti (col 3 "points" 'i64 t 0) k2))      ; 3 renamed column
-                 (table-of 1 "a" 2 "id" cell (list id ti (col 9 "score" 'i64 t 0) k2))       ; 4 other column id
-                 (table-of 1 "a" 2 "id" cell (list id ti (col 3 "score" 'i64 nil 0) k2))     ; 5 no longer nullable
-                 (table-of 1 "a" 2 "id" cell (list id (col 2 "title" 'str nil 8) sc0 k2))    ; 6 smaller limit
-                 (table-of 1 "a" 2 "id" cell (list id sc0 ti k2))                            ; 7 other order
-                 (table-of 1 "a" 2 "id" cell (append base (list (col 4 "n" 'i64 nil 0))))    ; 8 required new column
-                 (table-of 1 "a" 2 "id" cell (append base (list k2 (col 5 "m" 'i64 t 0))))   ; 9 two columns at once
-                 (table-of 1 "a" 2 "id" (val/SyncRow) (append base (list k2)))               ; 10 other granularity
-                 (table-of 1 "z" 2 "id" cell (append base (list k2)))                        ; 11 other table name
-                 (table-of 1 "a" 1 "id" cell (append base (list k2)))                        ; 12 same version
-                 (table-of 1 "a" 2 "id" (val/SyncLocal) (append base (list k2)))             ; 13 no longer synced
-                 (with-index a2)                                                             ; 14 index beside the column
-                 (with-structs a2 1))                                                        ; 15 other local structures
+           (list (t1 (list id ti))                                           ; 0 dropped column
+                 (t1 (list id ti k2))                                        ; 1 replaced column
+                 (t1 (list id ti (col 3 "score" 'f64 t 0) k2))               ; 2 other type
+                 (t1 (list id ti (col 3 "points" 'i64 t 0) k2))              ; 3 renamed column
+                 (t1 (list id ti (col 9 "score" 'i64 t 0) k2))               ; 4 other column id
+                 (t1 (list id ti (col 3 "score" 'i64 nil 0) k2))             ; 5 no longer nullable
+                 (t1 (list id (col 2 "title" 'str nil 8) sc0 k2))            ; 6 smaller limit
+                 (t1 (list id sc0 ti k2))                                    ; 7 other order
+                 (t1 (append base (list (col 4 "n" 'i64 nil 0))))            ; 8 required new column
+                 (t1 (append base (list k2 (col 5 "m" 'i64 t 0))))           ; 9 two columns at once
+                 (table-of 1 "a" 2 "id" (val/SyncRow) (append base (list k2)))   ; 10 other granularity
+                 (table-of 1 "z" 2 "id" cell (append base (list k2)))            ; 11 other table name
+                 (table-of 1 "a" 1 "id" cell (append base (list k2)))            ; 12 same version
+                 (table-of 1 "a" 2 "id" (val/SyncLocal) (append base (list k2))) ; 13 no longer synced
+                 (with-index a2)                                             ; 14 index beside the column
+                 (with-structs a2 1))                                        ; 15 other local structures
            0))))
 
 ;;; Group 4: sync with an upgraded and an older peer
@@ -777,8 +699,10 @@
 ;; Migrations of the cell table, the row table, and both, one after the other.
 (def- sync-cases () -> bool
   (let ((c (mig (cons 4 4) (cons 1 4))) (r (mig (cons 4 4) (cons 2 4))))
-    (and (sync-case "sync cells" (list c)) (sync-case "sync rows" (list r))
-         (sync-case "sync both" (list c (SOpen) (add-col 2 4))))))
+    (fx/cases sync-case 2
+      ("sync cells" (list c))
+      ("sync rows" (list r))
+      ("sync both" (list c (SOpen) (add-col 2 4))))))
 
 ;;; Group 5: a crash after every storage step
 ;; Use the replayed clock of y with the contents of x.
@@ -841,12 +765,12 @@
 ;; Replace files of a closed device.
 (def- overlay ((d Dev) (xs (list (pair str str)))) -> Dev
   (if (null xs) d
-    (overlay (with-fs d (st/sim-put-raw (dev-fs d) (DB) (ED) (car (car xs)) (unhex (cdr (car xs)) 0 (strbuf-new 1024)) t))
+    (overlay (with-fs d (fx/put-raw (dev-fs d) (car (car xs)) (unhex (cdr (car xs)) 0 (strbuf-new 1024)) t))
              (cdr xs))))
 ;; Session ids that replica r0 gives to its opens with logs n, n - 1, ... 2, each with the replica's own id.
 (def- sessions ((r0 sy/SyncReplica) (n i64) (acc (map i64 i64))) -> (map i64 i64)
   (if (fx< n 2) acc
-    (sessions r0 (fx- n 1) (put acc (sy/syncreplica-replica-id (sy/sync-start-session r0 n (salt n))) (sy/syncreplica-replica-id r0)))))
+    (sessions r0 (fx- n 1) (put acc (sy/syncreplica-replica-id (sy/sync-start-session r0 n (fx/salt n))) (sy/syncreplica-replica-id r0)))))
 ;; Version v as the old version wrote it, which gave every write the replica's own id.
 (def- old-ver ((ids (map i64 i64)) (v rg/RegVer)) -> rg/RegVer
   (rg/make-regver (rg/regver-hlc v) (get-or ids (rg/regver-replica v) (rg/regver-replica v))))
@@ -883,7 +807,7 @@
          (w (must name d (more))) (z (must name w (list (SOpen))))
          (c (if (null again) z (must name z (list (SMig again) (SOpen)))))
          (b (must name (new-dev 12) (list (SOpen) (SGroup 5) (SMig (append done again)) (SOpen) (SPut 1 1 "p") (SPut 4 9 "q"))))
-         (r0 (need-ok (sy/sync-replica-new 11 (list (table 1 1 (val/SyncCell))) nil nil 1000) "replica"))
+         (r0 (fx/need-ok (sy/sync-replica-new 11 (list (table 1 1 (val/SyncCell))) nil nil 1000) "replica"))
          (ids (sessions r0 (dev-nseq d) (map))) (s1 (sync c b)) (s2 (sync (synced-b s1) (synced-a s1))))
     (and (chk (cat name ": state kept")
               (and (coherent d) (equal (old-roots (map) (rep d) (sy/syncreplica-table-ids (rep d)) (bind-text (rep d))) (state-roots x))
@@ -1028,14 +952,13 @@
   (and (damaged-fence) (damaged-oldpeer) (damaged-forced) (damaged-joined) (damaged-twice)))
 ;; Run every group.
 (def main () -> i64
-  (cond ((not (place-cases "cells" 1)) 1)
-        ((not (place-cases "rows" 2)) 2)
-        ((not (other-cases)) 3)
-        ((not (refused-cases)) 7)
-        ((not (extend-cases)) 8)
-        ((not (sync-cases)) 4)
-        ((not (crash-cases)) 5)
-        ((not (damaged-cases)) 6)
-        ((not (bad-frames)) 10)
-        ((not (bad-sizes)) 11)
-        (t 0)))
+  (fx/groups (1 (place-cases "cells" 1))
+             (2 (place-cases "rows" 2))
+             (3 (other-cases))
+             (7 (refused-cases))
+             (8 (extend-cases))
+             (4 (sync-cases))
+             (5 (crash-cases))
+             (6 (damaged-cases))
+             (10 (bad-frames))
+             (11 (bad-sizes))))

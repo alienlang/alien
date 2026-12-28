@@ -1,0 +1,137 @@
+;;; Shared ADMQ device, protocol, open/load and flat table-macro fixtures for sync_power_test and schema_reopen_test.
+;;; Pure (--caps none --strict-types).
+(module admq_device_fixtures
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.store :as st)
+  (import db_mobile.engine :as en)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sim :as sm)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_core :as core)
+  (export Reply make-reply reply-cs reply-code reply-xs DB ED FREE salt log-name manifest-name sim-file put-raw
+          sim-list-files new-core-state sim-create-db call r-int r-str r-bool r-strs eng rep join-args pass-args
+          step-args open-end-args load-end-call ckpt-args pub-args inspect-higher-cs load-chunks-cs open-select-inspect
+          chk need-ok dec status-label status-msg mv-list roots-digest root-text try-ok try-ok* cases chk-table groups)
+
+  ;; Reply of one ADMQ operation with the core state after it.
+  (struct Reply (cs core/CoreState) (code i64) (xs (vec pr/Mv)))
+  ;; Shared store name, edition id, free space, salts and generated file names.
+  (def DB () -> str "db")
+  (def ED () -> str "0000000000000001")
+  (def FREE () -> i64 67108864)
+  (def salt ((n i64)) -> str (let ((s (cat "S0000000" (cd/u60-to-dec n)))) (cat "S" (sub s (fx- (len s) 7) (len s)))))
+  (def log-name ((n i64)) -> str (cat "log-" (cd/u60-to-dec n) ".adml"))
+  (def manifest-name ((slot i64)) -> str (cat "manifest." (cd/u60-to-dec slot)))
+  ;; Simulated store operations, fresh core state and database creation.
+  (def sim-file ((fs st/SimFs) (nm str)) -> str (st/sim-get-pending fs (DB) (ED) nm))
+  (def put-raw ((fs st/SimFs) (nm str) (bs str) (sync bool)) -> st/SimFs (st/sim-put-raw fs (DB) (ED) nm bs sync))
+  (def sim-list-files ((fs st/SimFs)) -> (list str) (match (st/sim-list fs (DB) (ED)) ((st/ListOk xs) xs) (_ (error "list"))))
+  (def new-core-state () -> core/CoreState (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+  (def sim-create-db ((ts (list val/MobileTable)) (dur-mode i64) (rid i64)) -> (res/Result sm/SimDb sm/SimFail)
+    (sm/sim-db-create (st/sim-fs-new 2 2 nil t "boot-1") (DB) (ED) ts 1 dur-mode
+                      (sg/DUR-CLASS-TERM) 16777216 1048576 rid (salt 1) (FREE)))
+  ;; Shared ADMQ argument builders and terminal load call.
+  (def join-args ((gid i64)) -> (vec pr/Mv) (vec (pr/MvInt gid) (pr/MvInt (FREE))))
+  (def pass-args ((peer str) (now i64) (budget i64)) -> (vec pr/Mv) (vec (pr/MvStr peer) (pr/MvInt now) (pr/MvInt budget)))
+  (def step-args ((role i64) (peer str) (wire str) (ts i64) (limit i64)) -> (vec pr/Mv)
+    (vec (pr/MvInt role) (pr/MvStr peer) (pr/MvBytes wire) (pr/MvInt ts) (pr/MvInt limit) (pr/MvInt (FREE))))
+  (def open-end-args ((seq i64) (n i64)) -> (vec pr/Mv) (vec (pr/MvInt seq) (pr/MvBytes (salt n))))
+  (def ckpt-args ((ck i64)) -> (vec pr/Mv) (vec (pr/MvInt 1) (pr/MvInt ck) (pr/MvInt (FREE))))
+  (def pub-args ((gen i64)) -> (vec pr/Mv) (vec (pr/MvInt gen)))
+  (def load-end-call ((cs core/CoreState)) -> Reply
+    (call cs (pr/OP-LOAD) (vec (pr/MvInt 1) (pr/MvStr "") (pr/MvBytes "") (pr/MvBool t))))
+  ;; Run one ADMQ operation through the binary protocol and decode its reply.
+  (def call ((cs core/CoreState) (op i64) (args (vec pr/Mv))) -> Reply
+    (let* ((raw (need-ok (pr/admq-encode op (pr/MvList args)) "admq-encode"))
+           (o (core/core-step-raw cs raw))
+           (m (need-ok (pr/admr-decode (core/stepout-resp o) (pr/ADMP-MAX-HEAP-BYTES)) "admr-decode"))
+           (xs (sc/mv-as-list (pr/msg-body m))))
+      (make-reply (core/stepout-state o) (pr/msg-code m) (if (null xs) (vec) xs))))
+  ;; Typed reply field extractors and core handle accessors.
+  (def r-int ((r Reply) (i i64)) -> i64 (match (vec-ref (reply-xs r) i) ((pr/MvInt n) n) (_ (error "r-int"))))
+  (def r-str ((r Reply) (i i64)) -> str
+    (match (vec-ref (reply-xs r) i) ((pr/MvBytes b) b) ((pr/MvStr s) s) ((pr/MvNull) "") (_ (error "r-str"))))
+  (def r-bool ((r Reply) (i i64)) -> bool (match (vec-ref (reply-xs r) i) ((pr/MvBool b) b) (_ (error "r-bool"))))
+  (def r-strs ((r Reply) (i i64)) -> (list str) (need-ok (sc/mv-to-str-list (vec-ref (reply-xs r) i)) "r-strs"))
+  (def eng ((cs core/CoreState)) -> en/Engine (let ((e (core/corestate-eng cs))) (if (null e) (error "no engine") e)))
+  (def rep ((cs core/CoreState)) -> sy/SyncReplica
+    (let ((r (core/corestate-sync-rep cs))) (if (null r) (error "no register store") r)))
+  ;; Feed unlisted higher logs to OP-INSPECT until none remain; returns the final reply (Ok or failing).
+  (def inspect-higher-cs ((fs st/SimFs) (r Reply)) -> Reply
+    (if (or (not (fx= (reply-code r) 0)) (null (r-strs r 4))) r
+      (let* ((nm (car (r-strs r 4)))
+             (one (pr/MvList (vec (pr/MvInt (rc/parse-log-seq nm)) (pr/MvBytes (sim-file fs nm))))))
+        (inspect-higher-cs fs (call (reply-cs r) (pr/OP-INSPECT) (vec (pr/MvNull) (pr/MvList (vec one)) (pr/MvInt 64)))))))
+  (def open-select-inspect ((fs st/SimFs) (writable bool) (verify (? i64))) -> Reply
+    (let ((s (call (new-core-state) (pr/OP-OPEN-SELECT)
+                   (vec (pr/MvBytes (sim-file fs "manifest.0")) (pr/MvBytes (sim-file fs "manifest.1"))))))
+      (if (not (fx= (reply-code s) 0)) s
+        (let* ((base (vec (pr/MvInt 99) (pr/MvBool writable) (pr/MvBool (or writable (and (not (null verify)) (fx= verify 3))))
+                          (pr/MvInt (sg/DUR-CLASS-TERM)) (pr/MvInt (FREE)) (pr/MvInt 1048576) (pr/MvInt 7)))
+               (b (call (reply-cs s) (pr/OP-OPEN-BEGIN)
+                        (if (null verify) base (vec-push (vec-push base (pr/MvInt verify)) (pr/MvInt 0))))))
+          (cond ((not (fx= (reply-code b) 0)) b)
+                ((and (not (null verify)) (fx= verify 3) (r-bool b 0)) (error "a rescue may write"))
+                (t (inspect-higher-cs fs (call (reply-cs b) (pr/OP-INSPECT)
+                                               (vec (sc/str-list-to-mv (sim-list-files fs)) (sc/mv-list-0) (pr/MvInt 64))))))))))
+  ;; Stream one file via OP-LOAD-CHUNK in pieces of `size` bytes; returns the final reply (Ok or failing).
+  (def load-chunks-cs ((cs core/CoreState) (nm str) (bs str) (off i64) (size i64)) -> Reply
+    (if (fx>= off (len bs)) (make-reply cs 0 (vec))
+      (let* ((end (if (fx> (fx+ off size) (len bs)) (len bs) (fx+ off size)))
+             (r (call cs (pr/OP-LOAD-CHUNK)
+                      (vec (pr/MvStr nm) (pr/MvInt off) (pr/MvInt (len bs)) (pr/MvBytes (sub bs off end)) (pr/MvBool nil)))))
+        (if (or (not (fx= (reply-code r) 0)) (fx>= end (len bs))) r
+          (load-chunks-cs (reply-cs r) nm bs end size)))))
+  ;; Assertions, signed decimal formatting, status labels and list value shorthand.
+  (def chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
+  (def (need-ok a b) ((r (res/Result a b)) (name str)) -> a (match r ((res/Ok x) x) ((res/Err _) (error name))))
+  (def dec ((n i64)) -> str (if (fx< n 0) (cat "-" (cd/u60-to-dec (fx- 0 n))) (cd/u60-to-dec n)))
+  (def status-label ((code i64)) -> str (if (fx> code 0) (cat "status " (cd/u60-to-dec code)) (error "expected positive status")))
+  (def status-msg ((code i64)) -> str (cat "status " (dec code)))
+  (defmacro mv-list (&rest fields) `(pr/MvList (vec ,@fields)))
+  ;; Append one table's digest (with optional row count) and collect digests across synced tables.
+  (def root-text ((acc str) (count i64) (x rg/RowDigest) (with-count? bool)) -> str
+    (cat acc "/" (if with-count? (cat (cd/u60-to-dec count) ".") "")
+         (cd/u60-to-dec (rg/rowdigest-hi60 x)) "." (cd/u60-to-dec (rg/rowdigest-lo60 x))))
+  (def roots-digest ((r sy/SyncReplica) (tids (list i64)) (acc str) (with-count? bool)) -> str
+    (if (null tids) acc
+      (let* ((s (need-ok (sy/sync-replica-root-summary r (car tids)) "root")) (x (ft/fpsummary-xor s)))
+        (roots-digest r (cdr tids) (root-text acc (ft/fpsummary-count s) x with-count?) with-count?))))
+  ;; Flat single-pass macros: validate shapes at expansion time and never recurse at macro level.
+  (def- row-n? (r n) (cond ((fx= n 0) (null r)) ((pairp r) (row-n? (cdr r) (fx- n 1))) (t nil)))
+  (defmacro try-ok (name expr body) `(match ,expr ((res/Err e#) (res/Err e#)) ((res/Ok ,name) ,body)))
+  (defmacro try-ok* (binds body)
+    (if (null binds) (error "try-ok*: empty bindings")
+      (let ((go (lambda (loop rs acc)
+                  (cond ((null rs) acc)
+                        ((not (and (row-n? (car rs) 2) (symbolp (car (car rs))))) (error "try-ok*: need (sym expr)"))
+                        (t (loop loop (cdr rs) `(match ,(cadr (car rs)) ((res/Err e#) (res/Err e#)) ((res/Ok ,(car (car rs))) ,acc))))))))
+        (go go (reverse binds) body))))
+  (def- fold-and (rows check wrap err)
+    (if (null rows) (error err)
+      (let ((go (lambda (loop rs acc) (cond ((null rs) (cons 'and (reverse acc)))
+                                            ((not (funcall check (car rs))) (error err))
+                                            (t (loop loop (cdr rs) (cons (funcall wrap (car rs)) acc)))))))
+        (go go rows nil))))
+  (defmacro cases (head arity &rest rows)
+    (if (not (and (symbolp head) (fixnump arity) (fx> arity 0))) (error "cases: bad header")
+      (fold-and rows (lambda (r) (row-n? r arity)) (lambda (r) (cons head r)) "cases: empty or bad row arity")))
+  (defmacro chk-table (&rest rows)
+    (fold-and rows (lambda (r) (row-n? r 2)) (lambda (r) `(chk ,(car r) ,(cadr r))) "chk-table: empty or need (label expr)"))
+  (defmacro groups (&rest rows)
+    (if (null rows) (error "groups: empty table")
+      (let* ((onto (lambda (loop xs tail) (if (null xs) tail (loop loop (cdr xs) (cons (car xs) tail)))))
+             (go (lambda (loop rs acc)
+                   (cond ((null rs) (cons 'cond (onto onto acc (list '(t 0)))))
+                         ((not (and (row-n? (car rs) 2) (fixnump (car (car rs))) (fx> (car (car rs)) 0)))
+                          (error "groups: need (positive-code expr)"))
+                         (t (loop loop (cdr rs) (cons `((not ,(cadr (car rs))) ,(car (car rs))) acc)))))))
+        (go go rows nil))))
+)
