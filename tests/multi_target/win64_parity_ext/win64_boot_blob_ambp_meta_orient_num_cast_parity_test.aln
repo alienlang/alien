@@ -1,0 +1,71 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity_ext/win64_boot_blob_ambp_meta_orient_num_cast_parity_test.aln -- blob identifiers, chunked patch
+;;; streams, EXIF orientation and packed-vector casts give the same bytes on Linux and Windows x64
+;;; The programs in fixtures/win64_boot_blob_ambp_meta_orient_num_cast_parity call four pure modules that no other Win64 suite imports:
+;;;   - blob_ids: os.boot_blob, every export. Three of its refusals cannot be reached through the exports and have no check: an empty
+;;;     chunk, a tree deeper than four levels, and an incomplete tree. A negative size has none either, because it breaks two rules.
+;;;   - ambp_frames: touch.ambp_stream, every export but the type tests ambschunk-p, ambsreader-p and aotlineentry-p. Rules that another
+;;;     rule always covers have no check: a frame of fewer than one chunk, and a damaged reader whose room is negative or whose bytes or
+;;;     operations are above their limits.
+;;;   - exif_orient: media_meta_orient, whose only export is apply-orient-policy. The callers in media_meta are not covered.
+;;;   - vec_casts: ml.num_cast, all five conversions, but not the type tests f32vec-p, f64vec-p, i32vec-p and i64vec-p, NaN lanes or
+;;;     empty vectors.
+;;; Each value is checked against an answer from Python (hashlib, struct, exact fractions and a separate state machine), which is not
+;;; needed to run this. A wrong value fails the program under its own label, so a fault that both targets share fails too. The suite
+;;; then compares Linux at -O1 with Linux at -O2 and with stock Windows programs at -O1 and -O2. For each of these outputs the
+;;; comparison must also refuse changed copies.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext/win64_boot_blob_ambp_meta_orient_num_cast_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, shares the compilers, checks objects, programs and their DLLs, and stops Wine. Leave
+;;; WINEPREFIX unset, so that the suite gets a prefix of its own.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Name of the suite and of its fixture directory.
+(def- suite-name () -> str "win64_boot_blob_ambp_meta_orient_num_cast_parity")
+
+;; Commands that run the built programs, each with 60 seconds and output files of its own.
+(def- run-jobs ((env h/Env) (vars h/Vars) (runner (list str)) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (cons (cons "ALIEN_POOL_MAX_WORKERS" nil) vars) 60 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (run-jobs env vars runner (cdr bs))))))
+
+;; Output of a run that passed and wrote no error, else "" after printing what it said.
+(def- clean-output ((b h/Build) (r h/Run)) -> str !io
+  (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
+    (progn (print (cat "    " (h/label b) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+
+;; Compare each build with the reference output of its program. A Linux -O1 output, whose checks have all passed, is that reference
+;; itself. Each output also has a negative control: the same comparison must refuse its changed copies, and one with a byte more.
+(def- compared ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (out (clean-output b (car rs))) (first (not (has refs (h/title b)))) (want (if first out (get-or refs (h/title b) "")))
+           (st1 (tally3-check st (cat (h/label b) (if first " gives the known answers" " prints the same bytes")) (h/same? want out)))
+           (st2 (tally3-check st1 (cat (h/label b) " is refused when its output is changed") (and (h/tampering-refused? out) (not (h/same? out (cat out "x")))))))
+      (compared st2 (cdr bs) (cdr rs) (if first (put refs (h/title b) out) refs)))))
+
+;; Run the Windows programs. The first one runs alone, because it sets up the new prefix.
+(def- windows-runs ((env h/Env) (tools h/Tools) (wins (list h/Build))) -> (list h/Run) (!io !fs-ro !exec !actors !try)
+  (let ((jobs (run-jobs env (h/wine-vars env tools) (list (h/tools-runner tools)) wins)))
+    (append (h/run-files env 1 (list (car jobs))) (h/run-files env (h/compilers) (cdr jobs)))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow. When a tool is
+;; missing, the harness counts the skip. `h/link-all` checks each program and its DLLs before anything runs it.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (list "ambp_frames" "vec_casts" "blob_ids" "exif_orient")) (linux (append (h/builds names "-O1" nil) (h/builds names "-O2" nil)))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t))) (all (append linux wins))
+         (st (h/check-compiled (list 0 0 0) env all (h/compile-all env (cat "tests/multi_target/fixtures/" (suite-name)) all))))
+    (if (fx> (nth 1 st) 0) st
+      (let* ((r (compared st linux (h/run-files env (h/compilers) (run-jobs env nil nil linux)) (map))) (st1 (car r)))
+        (if (or (fx> (nth 1 st1) 0) (not (equal (h/tools-no-linker tools) ""))) st1
+          (let ((st2 (h/link-all st1 env wins tools)))
+            (if (or (fx> (nth 1 st2) 0) (not (equal (h/tools-no-runner tools) ""))) st2
+              (car (compared st2 wins (windows-runs env tools wins) (cdr r))))))))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "") (h/suite-main (suite-name) (cdr (sys-argv)) 520 suite)
+    (progn (print-err (cat "[FAIL] " (suite-name) ": unset WINEPREFIX, so that the suite gets a prefix of its own")) 1)))

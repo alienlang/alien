@@ -1,0 +1,70 @@
+;;; The EXIF orientation policies of media_meta_orient: keep the bytes, drop them, or set the orientation in the first directory to 1.
+;;; Python's struct module built each TIFF file and its wanted copy from a list of directory entries.
+(import bamn_check :as w)
+(import media_meta_orient :as o)
+(import result :as res)
+
+;; What a policy leaves of an EXIF block, or the reason of a refusal.
+(def- outcome ((r (res/Result (? str) str))) -> str
+  (match r ((res/Err e) (cat "refused: " e)) ((res/Ok x) (if (null x) "ok nothing" (cat "ok " (w/hex x))))))
+
+;; Outcome of normalizing a file given in hexadecimal.
+(def- normal ((file str)) -> str (outcome (o/apply-orient-policy (w/unhex file) 'normalize-to-1)))
+
+;; Name a refusal of the normalizer.
+(def- refused ((name str) (file str) (why str)) -> i64 (!io !try) (w/check name (cat "refused: meta: " why) (lambda () -> str (normal file))))
+
+;; Little-endian entries i to n of a directory, all of tag 1000 + i, except that entry `at` has the orientation 7.
+(def- entries ((out !strbuf) (i i64) (n i64) (at i64)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (entries (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! out (if (fx= i at) 274 (fx+ 1000 i))) 3) 1) (if (fx= i at) 7 i)) (fx+ i 1) n at)))
+
+;; A little-endian file with n entries. Entry 700 has the orientation, at byte 8 + 2 + 700 * 12 + 8.
+(def- big ((n i64)) -> str
+  (entries (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new (fx+ 14 (fx* 12 n))) 2771273) 8) n) 0 n 700))
+(def- big-normal ((n i64)) -> str
+  (match (o/apply-orient-policy (cat (big n) (w/unhex "00000000")) 'normalize-to-1)
+    ((res/Err e) (cat "refused: " e))
+    ((res/Ok x) (let ((s (or x ""))) (cat "ok " (str (len s)) " bytes, entry " (w/hex (sub s 8410 8422)) ", sha256 " (w/hex (sha256 s)))))))
+
+;; The three policies, both byte orders, a directory away from the header, and entries around the orientation.
+(def- policies () -> i64 (!io !try)
+  (w/total (list
+    (w/check "policy.verbatim" "ok 4a554e4b21" (lambda () -> str (outcome (o/apply-orient-policy "JUNK!" 'verbatim))))
+    (w/check "policy.strip" "ok nothing"
+      (lambda () -> str (outcome (o/apply-orient-policy (w/unhex "49492a0008000000030000010400010000008002000012010300010000000600000031010200040000006162630000000000") 'strip-exif))))
+    (w/check "policy.normalize-nothing" "ok nothing" (lambda () -> str (outcome (o/apply-orient-policy nil 'normalize-to-1))))
+    (w/check "policy.unknown" "refused: meta: invalid orient-policy"
+      (lambda () -> str (outcome (o/apply-orient-policy (w/unhex "49492a0008000000030000010400010000008002000012010300010000000600000031010200040000006162630000000000") 'rotate))))
+    (w/check "normalize.little-endian" "ok 49492a0008000000030000010400010000008002000012010300010000000100000031010200040000006162630000000000"
+      (lambda () -> str (normal "49492a0008000000030000010400010000008002000012010300010000000600000031010200040000006162630000000000")))
+    (w/check "normalize.big-endian" "ok 4d4d002a000000080003010f0002000000037879000001120003000000010001000001280003000000010002000000000000"
+      (lambda () -> str (normal "4d4d002a000000080003010f0002000000037879000001120003000000010008000001280003000000010002000000000000")))
+    (w/check "normalize.far-directory" "ok 49492a000d000000a1a2a3a4a503000001030001000000800200000101030001000000e001000012010300010000000100efbe00000000"
+      (lambda () -> str (normal "49492a000d000000a1a2a3a4a503000001030001000000800200000101030001000000e001000012010300010000000503efbe00000000")))
+    (w/check "normalize.no-orientation" "ok 49492a0008000000020011010300010000000600000013010300010000000300000000000000"
+      (lambda () -> str (normal "49492a0008000000020011010300010000000600000013010300010000000300000000000000"))))))
+
+;; Headers with one fault each. Eight bytes pass the length rule, so the next rule refuses them.
+(def- headers () -> i64 (!io !try)
+  (w/total (list
+    (refused "header.7-bytes" "49492a00080000" "malformed TIFF EXIF header")
+    (refused "header.8-bytes" "49492a0008000000" "malformed TIFF IFD0 offset")
+    (refused "header.byte-order" "494a2a0008000000020000010400010000008002000012010300010000000600000000000000" "malformed TIFF byte order")
+    (refused "header.magic-43" "49492b0008000000020000010400010000008002000012010300010000000600000000000000" "malformed TIFF magic")
+    (refused "header.offset-7" "49492a0007000000020000010400010000008002000012010300010000000600000000000000" "malformed TIFF IFD0 offset")
+    (refused "header.offset-of-last-two-bytes" "49492a0024000000020000010400010000008002000012010300010000000600000000000100" "malformed TIFF IFD0 entry bounds")
+    (refused "header.offset-of-last-byte" "49492a0025000000020000010400010000008002000012010300010000000600000000000100" "malformed TIFF IFD0 offset"))))
+
+;; Directories at their limits, and orientation entries with one fault each.
+(def- directories () -> i64 (!io !try)
+  (w/total (list
+    (w/check "directory.1024-entries" "ok 12302 bytes, entry 120103000100000001000000, sha256 32c6f65f01269291b44c92c468565425f8b7f96196d539c1d51ab5b3f13443cd"
+      (lambda () -> str (big-normal 1024)))
+    (w/check "directory.1025-entries" "refused: meta: malformed TIFF IFD0 entry bounds" (lambda () -> str (big-normal 1025)))
+    (refused "directory.one-byte-short" "49492a00080000000200000104000100000080020000120103000100000006000000000000" "malformed TIFF IFD0 entry bounds")
+    (refused "orientation.twice" "49492a0008000000030000010400010000008002000012010300010000000600000012010300010000000300000000000000" "duplicate EXIF orientation tag")
+    (refused "orientation.type-4" "49492a0008000000020000010400010000008002000012010400010000000600000000000000" "invalid EXIF orientation tag type or count")
+    (refused "orientation.count-2" "49492a0008000000020000010400010000008002000012010300020000000600060000000000" "invalid EXIF orientation tag type or count"))))
+
+(def xa-cli-main () -> i64 (!io !try) (w/finish (w/total (list (policies) (headers) (directories)))))

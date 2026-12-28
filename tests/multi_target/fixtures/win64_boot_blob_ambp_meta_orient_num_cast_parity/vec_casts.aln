@@ -1,0 +1,101 @@
+;;; The five conversions between packed vectors in ml.num_cast, shown bit by bit. Python's struct module and exact fractions gave
+;;; the rounded values: nearest binary32 or binary64, ties to the even one.
+(import bamn_check :as w)
+(import ml.num_cast :as nc)
+
+;; ---- Vectors and text ----
+
+;; A binary64 vector from the bits of its lanes.
+(def- f64s ((xs (list int)) (i i64) (out !f64-vec)) -> f64-vec (if (null xs) out (f64s (cdr xs) (fx+ i 1) (f64-vec-set out i (bits->f64 (car xs))))))
+(def- doubles ((xs (list int))) -> nc/F64Vec (nc/make-f64vec (f64s xs 0 (f64-vec-make (len xs) 0.0))))
+
+;; A binary32 vector from the bits of its lanes.
+(def- f32s ((xs (list i64)) (i i64) (out !f32-vec)) -> f32-vec (if (null xs) out (f32s (cdr xs) (fx+ i 1) (f32-vec-set out i (bytes-f32-at (bytes-u32 (car xs)) 0)))))
+(def- singles ((xs (list i64))) -> nc/F32Vec (nc/make-f32vec (f32s xs 0 (f32-vec-make (len xs) 0.0))))
+
+;; Signed vectors of both widths.
+(def- longs ((xs (list i64))) -> nc/I64Vec (nc/make-i64vec (i64-vec-from-list xs)))
+(def- i32s ((xs (list i64)) (i i64) (out !i32-vec)) -> i32-vec (if (null xs) out (i32s (cdr xs) (fx+ i 1) (i32-vec-set out i (car xs)))))
+(def- ints ((xs (list i64))) -> nc/I32Vec (nc/make-i32vec (i32s xs 0 (i32-vec-make (len xs) 0))))
+
+;; Bits of binary64 lanes i to the end.
+(def- bits64 ((v f64-vec) (i i64)) -> str (if (fx>= i (f64-vec-len v)) "" (cat " " (str (f64->bits (f64-vec-ref v i))) (bits64 v (fx+ i 1)))))
+
+;; Bits of binary32 lanes i to the end, read from the bytes of each lane.
+(def- bits32 ((v f32-vec) (i i64)) -> str
+  (if (fx>= i (f32-vec-len v)) "" (cat " " (str (bytes-u32-at (strbuf-to-str (strbuf-push-f32! (strbuf-new 4) (f32-vec-ref v i))) 0)) (bits32 v (fx+ i 1)))))
+
+;; Integer lanes i to the end.
+(def- lanes64 ((v i64-vec) (i i64)) -> str (if (fx>= i (i64-vec-len v)) "" (cat " " (str (i64-vec-ref v i)) (lanes64 v (fx+ i 1)))))
+(def- lanes32 ((v i32-vec) (i i64)) -> str (if (fx>= i (i32-vec-len v)) "" (cat " " (str (i32-vec-ref v i)) (lanes32 v (fx+ i 1)))))
+
+;; Number of lanes and the lanes of each conversion.
+(def- widened ((xs (list i64))) -> str
+  (let* (((o nc/F64Vec) (nc/cast-vec (singles xs)))
+         (v (nc/f64vec-data o)))
+    (cat (str (f64-vec-len v)) ":" (bits64 v 0))))
+(def- narrowed ((xs (list int))) -> str
+  (let* (((o nc/F32Vec) (nc/cast-vec (doubles xs)))
+         (v (nc/f32vec-data o)))
+    (cat (str (f32-vec-len v)) ":" (bits32 v 0))))
+(def- int-widened ((xs (list i64))) -> str
+  (let* (((o nc/I64Vec) (nc/cast-vec (ints xs)))
+         (v (nc/i64vec-data o)))
+    (cat (str (i64-vec-len v)) ":" (lanes64 v 0))))
+(def- int-narrowed ((xs (list i64))) -> str
+  (let* (((o nc/I32Vec) (nc/cast-vec (longs xs)))
+         (v (nc/i32vec-data o)))
+    (cat (str (i32-vec-len v)) ":" (lanes32 v 0))))
+(def- int-to-double ((xs (list i64))) -> str
+  (let* (((o nc/F64Vec) (nc/cast-vec (longs xs)))
+         (v (nc/f64vec-data o)))
+    (cat (str (f64-vec-len v)) ":" (bits64 v 0))))
+
+;; ---- Checks ----
+
+;; Name the lanes that a conversion f makes of the lanes xs, given as integers or as the bits of binary32 numbers.
+(def- cast-case ((name str) (f (fn ((list i64)) str)) (xs (list i64)) (want str)) -> i64 (!io !try) (w/check name want (lambda () -> str (funcall f xs))))
+
+;; The same for binary64 numbers, whose bits may need all of 64 bits.
+(def- narrow-case ((name str) (xs (list int)) (want str)) -> i64 (!io !try) (w/check name want (lambda () -> str (narrowed xs))))
+
+;; Binary32 to binary64 keeps every value, also subnormal ones, a negative zero and infinities.
+(def- widening () -> i64 (!io !try)
+  (w/total (list
+    (cast-case "f32-f64.normal" widened (list 1036831949 3270961529 2139095039 8388608 3198855851)
+      "5: 4591870180174331904 13861759897563037696 5183643170566569984 4039728865751334912 13823048456454799360")
+    (cast-case "f32-f64.subnormal" widened (list 1 8388607 2151677955)
+      "3: 3936146074321813504 4039728864677593088 13258597306199965696")
+    (cast-case "f32-f64.signs-and-infinities" widened (list 2147483648 2139095040 4286578688 3214934016)
+      "4: 9223372036854775808 9218868437227405312 18442240474082181120 13831680355561635840"))))
+
+;; Binary64 to binary32 on both sides of a tie, of the largest finite value, and of the smallest subnormal one.
+(def- narrowing () -> i64 (!io !try)
+  (w/total (list
+    (narrow-case "f64-f32.ordinary" (list 4591870180066957722 13837631540783518281 4749280914287798955 13530955820972524067)
+      "4: 1036831949 3226018962 1330032289 2654790920")
+    (narrow-case "f64-f32.ties" (list 4607182419068452864 4607182419605323776 4607182419068452865 13830554455923228672 13840687555621683200 4607182419068452863)
+      "6: 1065353216 1065353218 1065353217 3212836864 3231711234 1065353216")
+    (narrow-case "f64-f32.overflow-edge" (list 5183643170566569984 5183643170835005439 5183643170835005440 14407015207689781247 14407015207689781248)
+      "5: 2139095039 2139095039 2139095040 4286578687 4286578688")
+    (narrow-case "f64-f32.subnormal-edge" (list 3938397874135498752 3931642474694443009 3931642474694443008 13170214160291594240 4039728865214464000 4039728864543375360)
+      "6: 2 1 0 2147483654 8388608 8388607"))))
+
+;; Integers of both widths up to their limits, and one past each limit.
+(def- integers () -> i64 (!io !try)
+  (let ((past "raised: i32 element out of range (expected -2147483648..2147483647)"))
+    (w/total (list
+      (cast-case "i32-i64.signs-and-limits" int-widened (list -2147483648 -70001 305419896 -2 2147483647) "5: -2147483648 -70001 305419896 -2 2147483647")
+      (cast-case "i64-i32.limits" int-narrowed (list 2147483647 -40503 77 -2147483648) "4: 2147483647 -40503 77 -2147483648")
+      (cast-case "i64-i32.one-above" int-narrowed (list 12 2147483648 -9) past)
+      (cast-case "i64-i32.one-below" int-narrowed (list 12 -2147483649 -9) past)))))
+
+;; Integers to binary64: exact ones, and those above 2^53 that must be rounded.
+(def- to-doubles () -> i64 (!io !try)
+  (w/total (list
+    (cast-case "i64-f64.exact" int-to-double (list -1048583 3 9007199254740992 -9007199254740991 576460752303423488)
+      "5: 13920626478266974208 4613937818241073152 4845873199050653696 14069245235905429503 4872894796814876672")
+    (cast-case "i64-f64.rounded" int-to-double (list 9007199254740993 9007199254740995 -9007199254740993 -36028797018963974 1152921504606846975 576460752303423455)
+      "6: 4845873199050653696 4845873199050653698 14069245235905429504 14078252435160170497 4877398396442247168 4872894796814876671"))))
+
+(def xa-cli-main () -> i64 (!io !try) (w/finish (w/total (list (widening) (narrowing) (integers) (to-doubles)))))

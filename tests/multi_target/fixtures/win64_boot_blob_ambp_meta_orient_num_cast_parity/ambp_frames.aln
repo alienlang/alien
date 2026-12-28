@@ -1,0 +1,153 @@
+;;; Patch streams of touch.ambp_stream that come in several chunks, and the source line of a program address.
+;;; A state machine in Python, written from the rules of the format, gave the fields after every step.
+(import bamn_check :as w)
+(import touch.ambp_stream :as a)
+
+;; ---- Inputs and text ----
+
+;; A chunk: flags, epoch, frame, index, number of chunks, operations, payload bytes.
+(def- chunk ((fl i64) (ep i64) (sq i64) (i i64) (n i64) (ops i64) (bytes i64)) -> a/AmbsChunk (a/make-ambschunk fl ep sq i n ops bytes))
+(def- chunk-text ((c a/AmbsChunk)) -> str
+  (w/joined (list (a/ambschunk-flags c) (a/ambschunk-view-epoch c) (a/ambschunk-frame-seq c) (a/ambschunk-chunk-idx c) (a/ambschunk-total-chunks c) (a/ambschunk-op-count c) (a/ambschunk-payload-bytes c))))
+
+;; Every field of a reader, with the four marks as letters or dashes: started, complete, aborted, reset.
+(def- mark ((on bool) (letter str)) -> str (if on letter "-"))
+(def- reader-text ((r a/AmbsReader)) -> str
+  (cat (w/joined (list (a/ambsreader-dst-used r) (a/ambsreader-dst-cap r) (a/ambsreader-view-epoch r) (a/ambsreader-frame-seq r) (a/ambsreader-total-ops r) (a/ambsreader-expected-idx r) (a/ambsreader-total-chunks r)))
+       " " (mark (a/ambsreader-started r) "S") (mark (a/ambsreader-complete r) "C") (mark (a/ambsreader-aborted r) "A") (mark (a/ambsreader-full-reset r) "R")))
+
+;; Feed chunks in order, also after a refusal, which must stay.
+(def- feed ((r a/AmbsReader) (cs (list a/AmbsChunk))) -> a/AmbsReader (if (null cs) r (feed (a/ambs-reader-feed r (car cs)) (cdr cs))))
+
+;; Frame 41 of epoch 9 in three chunks of 300, 250 and 77 bytes.
+(def- c0 () -> a/AmbsChunk (chunk 3 9 41 0 3 12 300))
+(def- c1 () -> a/AmbsChunk (chunk 2 9 41 1 3 7 250))
+(def- c2 () -> a/AmbsChunk (chunk 0 9 41 2 3 5 77))
+
+;; Reader with 1000 bytes of room, fed with cs.
+(def- after ((cs (list a/AmbsChunk))) -> str (reader-text (feed (a/ambs-reader-init 1000) cs)))
+
+;; Whether a chunk is valid, beside its fields.
+(def- valid ((c a/AmbsChunk)) -> str (cat (if (a/ambs-validate-chunk c) "valid " "invalid ") (chunk-text c)))
+
+;; ---- Checks ----
+
+;; Constants of the format, as in the C header of the same stream. The magic number is `AMBS` as a little-endian word.
+(def- constants () -> i64 (!io !try)
+  (w/total (list
+    (w/check "constant.magic" "1396854081" (lambda () -> str (str (a/AM-MAGIC-AMBS))))
+    (w/check "constant.version" "2" (lambda () -> str (str (a/AM-AMBS-VERSION))))
+    (w/check "constant.header-bytes" "28" (lambda () -> str (str (a/AM-AMBS-HDR-SIZE))))
+    (w/check "constant.most-chunks" "64" (lambda () -> str (str (a/AM-AMBS-MAX-CHUNKS))))
+    (w/check "constant.full-reset" "1" (lambda () -> str (str (a/AMBS-FLAG-FULL-RESET))))
+    (w/check "constant.continues" "2" (lambda () -> str (str (a/AMBS-FLAG-CONTINUES))))
+    (w/check "constant.flag-mask" "3" (lambda () -> str (str (a/AMBS-FLAG-MASK)))))))
+
+;; Number of chunks for a payload: rounded up, one for none, and 0 for a refusal. At most 64 chunks are allowed.
+(def- counts () -> i64 (!io !try)
+  (let ((n (lambda ((bytes i64) (most i64)) -> str (str (a/ambs-chunk-count bytes most)))))
+    (w/total (list
+      (w/check "count.rounded-up" "4" (lambda () -> str (funcall n 1000 300)))
+      (w/check "count.exact-multiple" "3" (lambda () -> str (funcall n 900 300)))
+      (w/check "count.64-chunks" "64" (lambda () -> str (funcall n 2368 37)))
+      (w/check "count.65-chunks-refused" "0" (lambda () -> str (funcall n 2369 37)))
+      (w/check "count.empty-payload" "1" (lambda () -> str (funcall n 0 300)))
+      (w/check "count.negative-payload-refused" "0" (lambda () -> str (funcall n -5 300)))
+      (w/check "count.no-room-refused" "0" (lambda () -> str (funcall n 5 0)))))))
+
+;; Flags of a chunk by its place.
+(def- flags () -> i64 (!io !try)
+  (let ((f (lambda ((i i64) (n i64) (reset bool)) -> str (str (a/ambs-flags-for i n reset)))))
+    (w/total (list
+      (w/check "flags.reset-and-more" "3" (lambda () -> str (funcall f 0 4 t)))
+      (w/check "flags.next-to-last" "2" (lambda () -> str (funcall f 2 4 nil)))
+      (w/check "flags.last" "0" (lambda () -> str (funcall f 3 4 nil)))
+      (w/check "flags.negative-index" "0" (lambda () -> str (funcall f -2 4 nil)))))))
+
+;; Name the verdict on a chunk beside the fields that it has.
+(def- verdict ((name str) (want str) (c a/AmbsChunk)) -> i64 (!io !try) (w/check name want (lambda () -> str (valid c))))
+
+;; Valid chunks at the limits, and chunks that break one rule each.
+(def- validity () -> i64 (!io !try)
+  (w/total (list
+    (verdict "valid.first-of-many" "valid 3 9 41 0 5 6 700" (chunk 3 9 41 0 5 6 700))
+    (verdict "valid.64th-of-64" "valid 0 9 41 63 64 6 700" (chunk 0 9 41 63 64 6 700))
+    (verdict "invalid.65th-of-65" "invalid 0 9 41 64 65 6 700" (chunk 0 9 41 64 65 6 700))
+    (verdict "invalid.negative-flags" "invalid -2 9 41 4 5 6 700" (chunk -2 9 41 4 5 6 700))
+    (verdict "invalid.flag-4" "invalid 6 9 41 3 5 6 700" (chunk 6 9 41 3 5 6 700))
+    (verdict "invalid.negative-index" "invalid 2 9 41 -1 5 6 700" (chunk 2 9 41 -1 5 6 700))
+    (verdict "invalid.index-past-end" "invalid 0 9 41 5 5 6 700" (chunk 0 9 41 5 5 6 700))
+    (verdict "invalid.inner-without-more" "invalid 0 9 41 3 5 6 700" (chunk 0 9 41 3 5 6 700))
+    (verdict "invalid.last-with-more" "invalid 2 9 41 4 5 6 700" (chunk 2 9 41 4 5 6 700))
+    (verdict "invalid.late-reset" "invalid 3 9 41 2 5 6 700" (chunk 3 9 41 2 5 6 700))
+    (verdict "valid.65536-operations" "valid 2 9 41 2 5 65536 700" (chunk 2 9 41 2 5 65536 700))
+    (verdict "invalid.65537-operations" "invalid 2 9 41 2 5 65537 700" (chunk 2 9 41 2 5 65537 700))
+    (verdict "invalid.negative-operations" "invalid 2 9 41 2 5 -1 700" (chunk 2 9 41 2 5 -1 700))
+    (verdict "invalid.negative-payload" "invalid 2 9 41 2 5 6 -1" (chunk 2 9 41 2 5 6 -1)))))
+
+;; Reader fields: used, room, epoch, frame, operations, next index, chunks, marks.
+(def- reading () -> i64 (!io !try)
+  (let ((done (lambda ((cs (list a/AmbsChunk))) -> str (let ((r (feed (a/ambs-reader-init 1000) cs))) (cat "complete " (str (a/ambs-reader-complete? r)) " aborted " (str (a/ambs-reader-aborted? r)))))))
+    (w/total (list
+      (w/check "reader.new" "0 1000 0 0 0 0 0 ----" (lambda () -> str (reader-text (a/ambs-reader-init 1000))))
+      (w/check "reader.negative-room" "0 0 0 0 0 0 0 ----" (lambda () -> str (reader-text (a/ambs-reader-init -8))))
+      (w/check "reader.first-chunk" "300 1000 9 41 12 1 3 S--R" (lambda () -> str (after (list (c0)))))
+      (w/check "reader.second-chunk" "550 1000 9 41 19 2 3 S--R" (lambda () -> str (after (list (c0) (c1)))))
+      (w/check "reader.last-chunk" "627 1000 9 41 24 3 3 SC-R" (lambda () -> str (after (list (c0) (c1) (c2)))))
+      (w/check "reader.without-reset" "550 1000 9 41 19 2 3 S---" (lambda () -> str (after (list (chunk 2 9 41 0 3 12 300) (c1)))))
+      (w/check "verdict.whole-frame" "complete t aborted nil" (lambda () -> str (funcall done (list (c0) (c1) (c2)))))
+      (w/check "verdict.broken-frame" "complete nil aborted t" (lambda () -> str (funcall done (list (c0) (c2)))))))))
+
+;; Name the reader with some room that chunks leave behind.
+(def- streamed ((name str) (want str) (room i64) (cs (list a/AmbsChunk))) -> i64 (!io !try)
+  (w/check name want (lambda () -> str (reader-text (feed (a/ambs-reader-init room) cs)))))
+
+;; Streams that break one rule each, and the last valid step at each limit. A refusal drops the bytes and operations but keeps the place.
+(def- breaking () -> i64 (!io !try)
+  (w/total (list
+    (streamed "break.skipped-chunk" "0 1000 9 41 0 1 3 S-AR" 1000 (list (c0) (c2)))
+    (streamed "break.starts-with-second" "0 1000 0 0 0 0 0 --A-" 1000 (list (c1)))
+    (streamed "break.other-chunk-count" "0 1000 9 41 0 1 3 S-AR" 1000 (list (c0) (chunk 2 9 41 1 4 7 250)))
+    (streamed "break.other-epoch" "0 1000 9 41 0 1 3 S-AR" 1000 (list (c0) (chunk 2 8 41 1 3 7 250)))
+    (streamed "break.other-frame" "0 1000 9 41 0 1 3 S-AR" 1000 (list (c0) (chunk 2 9 42 1 3 7 250)))
+    (streamed "break.invalid-chunk" "0 1000 9 41 0 1 3 S-AR" 1000 (list (c0) (chunk 0 9 41 1 3 7 250)))
+    (streamed "room.550-bytes-in-550" "550 550 9 41 19 2 3 S--R" 550 (list (c0) (c1)))
+    (streamed "room.550-bytes-in-549" "0 549 9 41 0 1 3 S-AR" 549 (list (c0) (c1)))
+    (streamed "operations.65536-in-frame" "550 1000 9 41 65536 2 3 S--R" 1000 (list (c0) (chunk 2 9 41 1 3 65524 250)))
+    (streamed "operations.65537-in-frame" "0 1000 9 41 0 1 3 S-AR" 1000 (list (c0) (chunk 2 9 41 1 3 65525 250)))
+    (streamed "break.stays-broken" "0 1000 0 0 0 0 0 --A-" 1000 (list (chunk 2 9 41 0 3 -4 300) (c0))))))
+
+;; Name what the second chunk makes of a reader with these bytes, operations and mark `complete`.
+(def- resumed ((name str) (want str) (used i64) (ops i64) (complete bool)) -> i64 (!io !try)
+  (w/check name want (lambda () -> str (reader-text (a/ambs-reader-feed (a/make-ambsreader used 900 9 41 ops 1 3 t complete nil nil) (c1))))))
+
+;; Reader fields that no stream can give, one broken at a time.
+(def- damaged () -> i64 (!io !try)
+  (w/total (list
+    (resumed "damaged.none" "550 900 9 41 19 2 3 S---" 300 12 nil)
+    (resumed "damaged.negative-bytes" "0 900 9 41 0 1 3 S-A-" -1 12 nil)
+    (resumed "damaged.negative-operations" "0 900 9 41 0 1 3 S-A-" 300 -1 nil)
+    (resumed "damaged.already-complete" "0 900 9 41 0 1 3 S-A-" 300 12 t))))
+
+;; ---- Source lines ----
+
+;; Entries in no order: function, address, file, line, column. Two of function 3 have the address 40.
+(def- table () -> (list a/AotLineEntry)
+  (list (a/make-aotlineentry 3 40 2 118 9) (a/make-aotlineentry 7 12 5 31 4) (a/make-aotlineentry 3 16 2 102 5) (a/make-aotlineentry 3 40 2 121 13)
+        (a/make-aotlineentry 7 48 6 77 2) (a/make-aotlineentry 3 96 4 140 1)))
+(def- line-of ((fun i64) (pc i64)) -> str
+  (match (a/aot-lookup-line (table) fun pc)
+    ((a/LineNone) "none")
+    ((a/LineHit e) (w/joined (list (a/aotlineentry-fn-id e) (a/aotlineentry-pc-offset e) (a/aotlineentry-file-idx e) (a/aotlineentry-line e) (a/aotlineentry-col e))))))
+
+;; The nearest entry at or before an address, the later of two equal ones, and nothing before the first or for another function.
+(def- source-lines () -> i64 (!io !try)
+  (w/total (list
+    (w/check "line.between" "7 12 5 31 4" (lambda () -> str (line-of 7 47)))
+    (w/check "line.at-its-address" "7 48 6 77 2" (lambda () -> str (line-of 7 48)))
+    (w/check "line.two-at-one-address" "3 40 2 121 13" (lambda () -> str (line-of 3 95)))
+    (w/check "line.before-the-first" "none" (lambda () -> str (line-of 3 15)))
+    (w/check "line.unknown-function" "none" (lambda () -> str (line-of 5 60))))))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (w/finish (w/total (list (constants) (counts) (flags) (validity) (reading) (breaking) (damaged) (source-lines)))))
