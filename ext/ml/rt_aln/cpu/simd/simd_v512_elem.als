@@ -1,7 +1,7 @@
-;;; ext/ml/rt_aln/cpu/simd_v512_elem.als -- AVX-512F (f32x16) elementwise and fused RMSNorm kernels
+;;; ext/ml/rt_aln/cpu/simd/simd_v512_elem.als -- AVX-512F (f32x16) elementwise and fused RMSNorm kernels
 ;;;
 ;;; Freestanding Typed Alien-S: zero heap, zero libc (only a weak environment pointer for CPU dispatch). Build with:
-;;;   build/alien --file ext/ml/rt_aln/cpu/simd_v512_elem.als --target x86-64-linux -O2 --allow-fp-simd \
+;;;   build/alien --file ext/ml/rt_aln/cpu/simd/simd_v512_elem.als --target x86-64-linux -O2 --allow-fp-simd \
 ;;;     --verify-ir --out-obj simd_v512_elem.o
 ;;;
 ;;; Runtime dispatch: every public kernel validates all arguments first, then selects the (attrs avx512) f32x16

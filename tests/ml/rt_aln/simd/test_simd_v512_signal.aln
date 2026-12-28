@@ -1,4 +1,4 @@
-;;; Tests cpu/simd_v512_signal.als through its actual C ABI, including fused dispatch witnesses,
+;;; Tests ext/ml/rt_aln/cpu/simd/simd_v512_signal.als through its actual C ABI, including fused dispatch witnesses,
 ;;; f64 oracles, IEEE special values, guard pages, fenv and unsigned byte-range arithmetic.
 ;;; Each child gets a fresh CPU probe; the parent preserves ALIEN_NO_AVX512 byte for byte.
 

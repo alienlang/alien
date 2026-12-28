@@ -1,5 +1,5 @@
 ;;; Build and run:
-;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/test_io_safetensors_w4.aln \
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/io/test_io_safetensors_w4.aln \
 ;;;     --link-exe /tmp/test_st_w4 --link-lib dl --link-lib pthread --link-lib m && /tmp/test_st_w4
 
 (import cpu.rt_iface :as rt)

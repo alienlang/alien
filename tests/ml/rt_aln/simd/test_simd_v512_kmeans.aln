@@ -1,4 +1,4 @@
-;;; Accuracy, safety and speed of cpu/simd_v512_kmeans.als: k-means assignment,
+;;; Accuracy, safety and speed of ext/ml/rt_aln/cpu/simd/simd_v512_kmeans.als: k-means assignment,
 ;;; batched squared L2, batched cosine similarity and the PQ table scan.
 ;;;
 ;;; Builds the Typed Alien-S source at -O1 and -O2 for x86-64-linux and

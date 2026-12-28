@@ -1,5 +1,5 @@
 ;;; Standalone suite for cpu.fast_lowbit_gemm: parity with the reference verbs, then a single-thread timing report.
-;;; build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/test_cpu_fast_lowbit_gemm.aln \
+;;; build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/cpu/test_cpu_fast_lowbit_gemm.aln \
 ;;;   --link-exe <test-bin> --link-lib dl --link-lib pthread --link-lib m
 ;;; Timings are printed, never asserted: the host is shared and the process is not pinned.
 

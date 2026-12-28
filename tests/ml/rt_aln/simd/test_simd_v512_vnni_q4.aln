@@ -1,4 +1,4 @@
-;;; tests/ml/rt_aln/parity/test_simd_v512_vnni_q4.aln -- AVX-512 VNNI Q4_0 and Q8_0 kernels against scalar models
+;;; tests/ml/rt_aln/simd/test_simd_v512_vnni_q4.aln -- AVX-512 VNNI Q4_0 and Q8_0 kernels against scalar models
 ;;;
 ;;; Compiles ext/ml/rt_aln/cpu/simd/simd_v512_vnni_q4.als with --verify-ir at -O1 and -O2, links each object into two shared
 ;;; libraries and loads both. ALIEN_NO_AVX512=1 is set during the first call into the second one, so one process runs the
@@ -15,7 +15,7 @@
 (import sh :as sh)
 (import str :as s)
 
-(extern-c c-mmap "mmap" ((addr u64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
 (extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
 (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
 (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)

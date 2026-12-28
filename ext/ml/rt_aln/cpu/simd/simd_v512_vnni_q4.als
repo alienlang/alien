@@ -1,4 +1,4 @@
-;;; ext/ml/rt_aln/cpu/simd_v512_vnni_q4.als -- AVX-512 VNNI GEMM and GEMV over GGML Q4_0 and Q8_0 weights
+;;; ext/ml/rt_aln/cpu/simd/simd_v512_vnni_q4.als -- AVX-512 VNNI GEMM and GEMV over GGML Q4_0 and Q8_0 weights
 ;;;
 ;;; Freestanding Typed Alien-S for x86-64 ELF: no heap, no libc and no constant pool. Build with --allow-fp-simd.
 ;;;

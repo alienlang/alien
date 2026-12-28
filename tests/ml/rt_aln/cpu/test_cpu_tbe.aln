@@ -1,4 +1,4 @@
-;;; tests/ml/rt_aln/test_cpu_tbe.aln -- Verb-level tests of the Pure-Alien CPU TBE runtime
+;;; tests/ml/rt_aln/cpu/test_cpu_tbe.aln -- Verb-level tests of the Pure-Alien CPU TBE runtime
 ;;;
 ;;; Expected values come from hand-computed dyadic cases, a list-based Adagrad reference below, the pure
 ;;; ml.tbe quantizer, and CRC-32 digests of the C runtime's output for the same inputs.

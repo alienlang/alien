@@ -1,8 +1,8 @@
-;;; ext/ml/rt_aln/cpu/simd_v512_tbe.als -- AVX-512 embedding-table kernels of the Pure-Alien CPU runtime
+;;; ext/ml/rt_aln/cpu/simd/simd_v512_tbe.als -- AVX-512 embedding-table kernels of the Pure-Alien CPU runtime
 ;;;
 ;;; Embedding-bag pooling of f32 and BF16 tables, row-wise Adagrad and row scatter-add in freestanding Typed Alien-S: no
 ;;; heap, no libc and one undefined symbol, a weak environ for the CPU check. Build with
-;;;   build/alien --file ext/ml/rt_aln/cpu/simd_v512_tbe.als --target x86-64-linux -O2 --allow-fp-simd --verify-ir \
+;;;   build/alien --file ext/ml/rt_aln/cpu/simd/simd_v512_tbe.als --target x86-64-linux -O2 --allow-fp-simd --verify-ir \
 ;;;     --out-obj simd_v512_tbe.o
 ;;;
 ;;; Dispatch: each kernel takes its 16-lane f32x16 path when (cpu-has-avx512) holds. Without AVX-512, or with
