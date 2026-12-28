@@ -3124,6 +3124,327 @@
                      (_ nil)))))
     (and ok1 ok2)))
 
+;; n pseudo-random bytes from state h.
+(def- cat-rand ((n i64) (h i64) (b !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str b)
+    (let ((h1 (fxand (fx+ (fx* h 1103515245) 12345) 1073741823))) (cat-rand (fx- n 1) h1 (strbuf-push-byte! b (fxand (fxshr h1 11) 255))))))
+
+;; Set bits among the first n of s.
+(def- cat-ones ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (cat-ones s (fx+ i 1) n (fx+ acc (fxand (fxshr (byte s (fxshr i 3)) (fxand i 7)) 1)))))
+
+;; A view of x behind 3 bytes and before 2 bytes of other data.
+(def- cat-view ((x str)) -> m/Buf (m/make-buf (cat "abc" x "de") 3 (len x)))
+
+;; Validity for n entries: none (kind 0), random (1), all set although one null is declared (2) or none set (3).
+(def- cat-valid ((n i64) (h i64) (kind i64)) -> (pair m/Buf i64)
+  (let ((nb (fxshr (fx+ n 7) 3)))
+    (case (if (fx= n 0) 0 kind)
+      ((0) (cons (m/empty-buf) 0))
+      ((1) (let ((s (cat-rand nb h (strbuf-new (fx+ nb 1))))) (cons (cat-view s) (fx- n (cat-ones s 0 n 0)))))
+      ((2) (cons (cat-view (bytes-from-tvec (u8-vec-make nb 255) 0 nb)) 1))
+      (else (cons (cat-view (bytes-from-tvec (u8-vec-make nb 0) 0 nb)) n)))))
+
+;; Offsets of n entries of 0 to 6 units each from x on, ow bytes wide; returns them and the end.
+(def- cat-offs ((n i64) (x i64) (h i64) (ow i64) (b !strbuf)) -> (pair str i64)
+  (let (((b1 !strbuf) (if (fx= ow 4) (strbuf-push-u32! b x) (strbuf-push-u64! b x))))
+    (if (fx<= n 0) (cons (strbuf-to-str b1) x)
+      (let ((h1 (fxand (fx+ (fx* h 1103515245) 12345) 1073741823))) (cat-offs (fx- n 1) (fx+ x (fxmod (fxshr h1 9) 7)) h1 ow b1)))))
+
+;; A chunk of n entries whose buffers start inside their strings: bool (kind 0), int16 (1), utf8 (2), large binary (3),
+;; list of bool (4), large list of utf8 (5), fixed-size list of 3 bools (6) or a struct of kinds 0, 2 and 4 (7).
+(def- cat-chunk ((kind i64) (n i64) (h i64) (vk i64)) -> m/Array
+  (let* ((e (m/empty-buf)) (v (cat-valid n (fx+ h 7) vk)) (rnd (lambda ((k i64)) -> m/Buf (cat-view (cat-rand k h (strbuf-new (fx+ k 1))))))
+         (ow (if (or (fx= kind 3) (fx= kind 5)) 8 4)) (o (cat-offs n (fxand h 3) h ow (strbuf-new 64))) (end (cdr o))
+         (mk (lambda ((ty m/DType) (b1 m/Buf) (b2 m/Buf) (cs (vec m/Array))) -> m/Array (m/make-array ty n (cdr v) (car v) b1 b2 cs nil))))
+    (case kind
+      ((0) (funcall mk (m/TBool) (funcall rnd (fxshr (fx+ n 7) 3)) e (vec)))
+      ((1) (funcall mk (m/TInt 16 t) (funcall rnd (fx* 2 n)) e (vec)))
+      ((2) (funcall mk (m/TUtf8) (cat-view (car o)) (funcall rnd end) (vec)))
+      ((3) (funcall mk (m/TLargeBinary) (cat-view (car o)) (funcall rnd end) (vec)))
+      ((4) (funcall mk (m/TList) (cat-view (car o)) e (vec (cat-chunk 0 end (fx+ h 1) vk))))
+      ((5) (funcall mk (m/TLargeList) (cat-view (car o)) e (vec (cat-chunk 2 end (fx+ h 1) vk))))
+      ((6) (funcall mk (m/TFixedList 3) e e (vec (cat-chunk 0 (fx* 3 n) (fx+ h 1) vk))))
+      (else (funcall mk (m/TStruct) e e (vec (cat-chunk 0 n (fx+ h 1) 1) (cat-chunk 2 n (fx+ h 2) vk) (cat-chunk 4 n (fx+ h 3) 0)))))))
+
+;; True when entry i of x and entry j of y hold the same value, read one at a time through the public accessors.
+(def- cat-entry-eq? ((x m/Array) (i i64) (y m/Array) (j i64)) -> bool
+  (if (not (a/valid? x i)) (not (a/valid? y j))
+    (and (a/valid? y j) (eq (a/bool-at x i) (a/bool-at y j)) (= (a/int-at x i) (a/int-at y j)) (equal (a/bytes-at x i) (a/bytes-at y j))
+         (let ((s (a/list-span x i)) (u (a/list-span y j)))
+           (and (fx= (fx- (cdr s) (car s)) (fx- (cdr u) (car u)))
+                (match (m/array-type x)
+                  ((m/TStruct) (cat-kids-eq? x i y j 0))
+                  (_ (cat-span-eq? x (car s) (cdr s) y (car u)))))))))
+
+;; True when list elements [i, e) of x equal those of y from j on.
+(def- cat-span-eq? ((x m/Array) (i i64) (e i64) (y m/Array) (j i64)) -> bool
+  (or (fx>= i e) (and (cat-entry-eq? (a/child x 0) i (a/child y 0) j) (cat-span-eq? x (fx+ i 1) e y (fx+ j 1)))))
+
+;; True when struct entries i of x and j of y agree in every child from c on.
+(def- cat-kids-eq? ((x m/Array) (i i64) (y m/Array) (j i64) (c i64)) -> bool
+  (or (fx>= c (len (m/array-children x)))
+      (and (cat-entry-eq? (a/child x c) i (a/child y c) j) (cat-kids-eq? x i y j (fx+ c 1)))))
+
+;; True when chunks cs from chunk c, entry i on are entries k.. of out; returns whether all of out was matched.
+(def- cat-all-eq? ((cs (vec m/Array)) (c i64) (i i64) (out m/Array) (k i64)) -> bool
+  (cond ((fx>= c (len cs)) (fx= k (m/array-length out)))
+        ((fx>= i (m/array-length (at cs c))) (cat-all-eq? cs (fx+ c 1) 0 out k))
+        (t (and (cat-entry-eq? (at cs c) i out k) (cat-all-eq? cs c (fx+ i 1) out (fx+ k 1))))))
+
+;; True when x is in the zero-offset layout: exact buffer lengths, clear bits past the last entry, first offset 0, a
+;; bitmap only with nulls and a null count that counts its clear bits.
+(def- cat-layout-ok? ((x m/Array)) -> bool
+  (let* ((n (m/array-length x)) (v (m/array-validity x)) (b1 (m/array-b1 x)) (b2 (m/array-b2 x)) (nb (fxshr (fx+ n 7) 3))
+         (bits? (lambda ((b m/Buf)) -> bool (and (fx= (m/buf-len b) nb) (fx= (cat-ones (m/buf-src b) 0 n 0) (cat-ones (m/buf-src b) 0 (fx* nb 8) 0)))))
+         (whole? (lambda ((b m/Buf)) -> bool (and (fx= (m/buf-off b) 0) (fx= (m/buf-len b) (len (m/buf-src b))))))
+         (offs? (lambda ((w i64)) -> bool (and (fx= (m/buf-len b1) (fx* w (fx+ n 1))) (fx= (rd/offset-at b1 0 w) 0)))))
+    (and (funcall whole? v) (funcall whole? b1) (funcall whole? b2)
+         (if (fx= (m/array-nulls x) 0) (fx= (m/buf-len v) 0)
+           (and (funcall bits? v) (fx= (m/array-nulls x) (fx- n (cat-ones (m/buf-src v) 0 n 0)))))
+         (match (m/array-type x)
+           ((m/TBool) (funcall bits? b1)) ((m/TInt _b _s) (fx= (m/buf-len b1) (fx* 2 n)))
+           ((m/TUtf8) (and (funcall offs? 4) (fx= (rd/offset-at b1 n 4) (m/buf-len b2))))
+           ((m/TLargeBinary) (and (funcall offs? 8) (fx= (rd/offset-at b1 n 8) (m/buf-len b2))))
+           ((m/TList) (funcall offs? 4)) ((m/TLargeList) (funcall offs? 8)) (_ (fx= (m/buf-len b1) 0)))
+         (cat-kids-ok? (m/array-children x) 0))))
+
+;; True when children cs from i on are in the zero-offset layout.
+(def- cat-kids-ok? ((cs (vec m/Array)) (i i64)) -> bool (or (fx>= i (len cs)) (and (cat-layout-ok? (at cs i)) (cat-kids-ok? cs (fx+ i 1)))))
+
+;; Chunks of the given lengths; validity kinds rotate from vk.
+(def- cat-chunks ((kind i64) (ns (list i64)) (h i64) (vk i64) (acc (list m/Array))) -> (vec m/Array)
+  (if (null ns) (apply vec (reverse acc))
+    (cat-chunks kind (cdr ns) (fxand (fx+ (fx* h 69069) 5) 1073741823) (fx+ vk 1) (cons (cat-chunk kind (car ns) h (fxand vk 3)) acc))))
+
+;; True when concatenating every kind over the chunk lengths of each case matches an entry-by-entry reading.
+(def- cat-cases? ((cases (list (list i64))) (kind i64)) -> bool
+  (cond ((null cases) t)
+        ((fx> kind 7) (cat-cases? (cdr cases) 0))
+        (t (and (cat-vk? kind (car cases) 0) (cat-cases? cases (fx+ kind 1))))))
+
+;; The same for one kind and case with every rotation of the validity kinds.
+(def- cat-vk? ((kind i64) (ns (list i64)) (vk i64)) -> bool
+  (or (fx> vk 3)
+      (let ((cs (cat-chunks kind ns (fx+ 77 (fx+ vk (fx* 13 kind))) vk nil)))
+        (and (match (cc/concat-chunks cs) ((r/Ok x) (and (cat-layout-ok? x) (cat-all-eq? cs 0 0 x 0))) (_ nil))
+             (cat-vk? kind ns (fx+ vk 1))))))
+
+;; Concatenation moves bitmaps by words and whole bytes and shifts offsets in groups: chunk lengths around each step
+;; (7 to 9, 55 to 57, 63 to 65, 119 to 121) at every output bit position, sources that start inside a byte, empty
+;; chunks, mixed validity (none, random, declared but unused, all null) and every layout against single entries.
+(def- concat-bit-steps? () -> bool
+  (cat-cases? (list (list 0 0) (list 0 1 0) (list 1 1) (list 7 1 8) (list 8 8 1) (list 3 64 64) (list 64 5 63) (list 1 55 56 57)
+                    (list 2 65 7 119) (list 120 121 4 0 72) (list 5 128 1 200) (list 6 70 9 71) (list 4 4 4 4 130) (list 16 17 15 1)) 0))
+
+;; Concatenation keeps its limits and odd but valid inputs: 64-bit list offsets past 2^32 rebase to 0, a leaf array with
+;; children loses them, and value bytes or offsets past the 64 MiB string limit are refused.
+(def- concat-limits? () -> bool
+  (let* ((e (m/empty-buf)) (none (vec)) (g 8589934592)
+         (u64s (lambda ((x i64) (y i64) (z i64)) -> m/Buf (m/make-buf (cat (bytes-u64 x) (bytes-u64 y) (bytes-u64 z)) 0 24)))
+         (nul (m/make-array (m/TNull) (fx+ g 9) (fx+ g 9) e e e none nil))
+         (big (m/make-array (m/TLargeList) 2 0 e (funcall u64s g (fx+ g 2) (fx+ g 3)) e (vec nul) nil))
+         (leaf (m/make-array (m/TInt 16 t) 1 0 e (m/make-buf "ab" 0 2) e (vec nul) nil))
+         (mb (bytes-from-tvec (u8-vec-make 41943040 0) 0 41943040))
+         (long (m/make-array (m/TBinary) 1 0 e (m/make-buf (cat (bytes-u32 0) (bytes-u32 41943040)) 0 8) (m/make-buf mb 0 41943040) none nil))
+         (many (m/make-array (m/TLargeBinary) 4194304 0 e (m/make-buf mb 0 33554440) e none nil))
+         (err (lambda ((x m/Array)) -> str (match (cc/concat-chunks (vec x x)) ((r/Err s) s) (_ "")))))
+    (and (match (cc/concat-chunks (vec big big))
+           ((r/Ok x) (and (equal (m/buf-src (m/array-b1 x)) (cat (bytes-u64 0) (bytes-u64 2) (bytes-u64 3) (bytes-u64 5) (bytes-u64 6)))
+                          (fx= (m/array-length (a/child x 0)) 6)))
+           (_ nil))
+         (match (cc/concat-chunks (vec leaf leaf)) ((r/Ok x) (and (equal (m/buf-src (m/array-b1 x)) "abab") (fx= (len (m/array-children x)) 0))) (_ nil))
+         (equal (funcall err long) "arrow: concatenated buffer exceeds its limit")
+         (equal (funcall err many) "arrow: concatenated buffer exceeds its limit"))))
+
+;; A fixed-size list of n entries of size s over child c, without checking them.
+(def- raw-fixed-list ((s i64) (n i64) (c m/Array)) -> m/Array
+  (m/make-array (m/TFixedList s) n 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec c) nil))
+
+;; Child ranges below a fixed-size list of negative size can end before they start or, two such lists down, lie past
+;; their array. With rows they are an invalid length, never an out-of-bounds read; without rows they concatenate.
+(def- concat-negative-sizes? () -> bool
+  (let* ((e (m/empty-buf)) (b0 (m/make-array (m/TBool) 0 0 e e e (vec) nil)) (n0 (m/make-array (m/TNull) 0 0 e e e (vec) nil))
+         (nul1 (m/make-array (m/TNull) 1 1 e e e (vec) nil)) (o32 (m/make-buf (bytes-u32 0) 0 4)) (o64 (m/make-buf (bytes-u64 0) 0 8))
+         (lst (lambda ((ty m/DType) (o m/Buf) (c m/Array)) -> m/Array (m/make-array ty 0 0 e o e (vec c) nil)))
+         (l0 (funcall lst (m/TList) o32 n0)) (lb (funcall lst (m/TList) o32 b0)) (ll (funcall lst (m/TLargeList) o64 n0))
+         (nb (m/make-array (m/TBool) 1 1 (m/make-buf "a" 0 1) (m/make-buf "a" 0 1) e (vec) nil))
+         (over (lambda ((s i64) (n1 i64) (n2 i64) (c m/Array)) -> (r/Result m/Array str)
+                 (cc/concat-chunks (vec (raw-fixed-list s n1 c) (raw-fixed-list s n2 c)))))
+         (bad? (lambda ((x (r/Result m/Array str))) -> bool (match x ((r/Err s) (equal s "arrow: invalid length or null count")) (_ nil))))
+         (empty? (lambda ((x (r/Result m/Array str)) (s i64)) -> bool
+                   (match x ((r/Ok a) (and (fx= (m/array-length a) 0) (equal (m/array-type a) (m/TFixedList s)) (fx= (m/array-length (a/child a 0)) 0))) (_ nil)))))
+    (and (funcall bad? (funcall over -1 1 0 l0)) (funcall bad? (funcall over -1 1 0 lb)) (funcall bad? (funcall over -1 0 1 ll))
+         (funcall bad? (funcall over -100 1 1 (raw-fixed-list -1 0 b0))) (funcall bad? (funcall over -100 1 1 (raw-fixed-list -1 0 nb)))
+         (funcall bad? (funcall over -1 1 0 nul1))
+         (funcall empty? (funcall over -1 0 0 l0) -1) (funcall empty? (funcall over -1 0 0 ll) -1) (funcall empty? (funcall over -100 0 0 b0) -100)
+         (funcall empty? (funcall over -100 0 0 (raw-fixed-list -1 0 nb)) -100))))
+
+;; Concatenates a large list of the entries [a, b) of nested fixed-size lists of the given negative sizes, over one null
+;; struct without children, with one of the entries [0, 0): the struct range is [a, b) times the sizes in 61-bit
+;; arithmetic. Error text, or "ok" and the length, null count and validity byte of the concatenated structs.
+(def- edge-concat ((sizes (list i64)) (a i64) (b i64)) -> str
+  (let* ((e (m/empty-buf)) (nul (m/make-array (m/TStruct) 1 1 (m/make-buf (bytes-u32 0) 0 1) e e (vec) nil))
+         (kid (if (null (cdr sizes)) nul (raw-fixed-list (car (cdr sizes)) 0 nul)))
+         (lst (lambda ((x i64) (y i64)) -> m/Array
+                (m/make-array (m/TLargeList) 1 0 e (m/make-buf (cat (bytes-u64 x) (bytes-u64 y)) 0 16) e
+                              (vec (raw-fixed-list (car sizes) 1152921504606846975 kid)) nil))))
+    (match (cc/concat-chunks (vec (funcall lst a b) (funcall lst 0 0)))
+      ((r/Err x) x)
+      ((r/Ok x) (let* ((s (a/child (a/child x 0) 0)) (v (m/buf-src (m/array-validity s))))
+                  (cat "ok " (str (m/array-length s)) " " (str (m/array-nulls s)) " " (if (fx= (len v) 1) (str (byte v 0)) "-")))))))
+
+;; The child range [2^60 - 2, 2^60 - 1) ends at the largest fixnum: the walk over its bits stops there instead of going
+;; on from the smallest one. Two lists of size -1 make the outer length negative; one size that maps the range alone
+;; leaves one entry, null because it lies outside the child.
+(def- concat-largest-end? () -> bool
+  (let* ((s -1085102592571150095) (a 1152921504606846942) (b 1152921504606846959))
+    (and (fx= (fx* a s) 1152921504606846974) (fx= (fx* b s) 1152921504606846975)
+         (equal (edge-concat (list -1 -1) 1152921504606846974 1152921504606846975) "arrow: invalid length or null count")
+         (equal (edge-concat (list s) a b) "ok 1 1 0"))))
+
+;; The child range from 2^60 - 2 down to -2^60 is empty although its end minus its start wraps to 2: no bit of it is
+;; read. Sizes -1 and -2 make the outer length negative; one size that maps the range alone declares 2 entries.
+(def- concat-reversed-wrap? () -> bool
+  (let* ((s -768614336404564650) (a 576460752303423485) (b 576460752303423488))
+    (and (fx= (fx* a s) 1152921504606846974) (fx< (fx* b s) 0) (fx= (fx- (fx* b s) (fx* a s)) 2)
+         (equal (edge-concat (list -1 -2) 576460752303423487 b) "arrow: invalid length or null count")
+         (equal (edge-concat (list s) a b) "ok 2 0 -"))))
+
+;; A view of x inside 160 bytes of offsets-like and other data, so that reads past its end find bytes.
+(def- wide-view ((x str)) -> m/Buf
+  (let ((pad (cat (cat-rand 40 (len x) (strbuf-new 48)) (bytes-u64 1) (bytes-u64 3) (bytes-u32 4) (bytes-u32 9) (bytes-u32 9) (bytes-u32 12))))
+    (m/make-buf (cat pad x pad pad) (len pad) (len x))))
+
+;; An array of n entries whose nested types follow from sh alone and whose contents follow from h: a leaf, a list, a
+;; struct or a fixed-size list, most of negative size, over a child that can be far shorter than the entries ask for.
+(def- neg-tree ((sh i64) (n i64) (h i64) (depth i64)) -> m/Array
+  (let* ((e (m/empty-buf)) (next (lambda ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 1073741823))) (s1 (funcall next (fx+ sh 7))) (h1 (funcall next (fx+ h 3)))
+         (k (cond ((fx< depth 1) 0) ((fx> depth 4) (fx+ 4 (fxmod (fxshr sh 9) 6))) (t (fxmod (fxshr sh 9) 10))))
+         (size (at (vec -1 -1 -2 -3 -100 -7 0 2) (fxmod (fxshr s1 11) 8))) (short (at (vec 0 0 1 2 9 70) (fxmod (fxshr h1 9) 6)))
+         (v0 (cat-valid n h1 (fxmod (fxshr h1 13) 4)))
+         (v (cons (if (fx= (m/buf-len (car v0)) 0) e (wide-view (sub (m/buf-src (car v0)) 3 (fx+ 3 (m/buf-len (car v0)))))) (cdr v0))) (ow (if (or (fx= k 3) (fx= k 5)) 8 4)) (o (cat-offs n (fxand h 3) h1 ow (strbuf-new 64)))
+         (rnd (lambda ((c i64)) -> m/Buf (wide-view (cat-rand c h1 (strbuf-new (fx+ c 1))))))
+         (mk (lambda ((ty m/DType) (b1 m/Buf) (b2 m/Buf) (cs (vec m/Array))) -> m/Array (m/make-array ty n (cdr v) (car v) b1 b2 cs nil))))
+    (case k
+      ((0) (funcall mk (m/TFixedList size) e e (vec (neg-tree s1 (if (fx> size 0) (fx* n size) short) h1 (fx+ depth 1)))))
+      ((1) (funcall mk (m/TStruct) e e (vec (neg-tree s1 n h1 (fx+ depth 1)) (neg-tree (fx+ s1 5) n (fx+ h1 5) (fx+ depth 1)))))
+      ((2) (funcall mk (m/TList) (wide-view (car o)) e (vec (neg-tree s1 (cdr o) h1 (fx+ depth 1)))))
+      ((3) (funcall mk (m/TLargeList) (wide-view (car o)) e (vec (neg-tree s1 (cdr o) h1 (fx+ depth 1)))))
+      ((4) (funcall mk (m/TUtf8) (wide-view (car o)) (funcall rnd (cdr o)) (vec)))
+      ((5) (funcall mk (m/TLargeUtf8) (wide-view (car o)) (funcall rnd (cdr o)) (vec)))
+      ((6) (funcall mk (m/TInt 16 t) (funcall rnd (fx* 2 n)) e (vec)))
+      ((7) (m/make-array (m/TNull) n n e e e (vec) nil))
+      (else (funcall mk (m/TBool) (funcall rnd (fxshr (fx+ n 7) 3)) e (vec))))))
+
+;; h extended by the bytes of a view.
+(def- mix-buf ((b m/Buf) (i i64) (h i64)) -> i64
+  (if (fx>= i (m/buf-len b)) h (mix-buf b (fx+ i 1) (fxand (fx+ (fx* h 31) (byte (m/buf-src b) (fx+ (m/buf-off b) i))) 1152921504606846))))
+
+;; h extended by the lengths, null counts and buffers of cs from i on and their children.
+(def- mix-arrays ((cs (vec m/Array)) (i i64) (h i64)) -> i64
+  (if (fx>= i (len cs)) h
+    (let* ((x (at cs i)) (h1 (fxand (fx+ (fx* h 131) (fx+ (m/array-length x) (fx* 3 (m/array-nulls x)))) 1152921504606846)))
+      (mix-arrays cs (fx+ i 1) (mix-arrays (m/array-children x) 0 (mix-buf (m/array-b2 x) 0 (mix-buf (m/array-b1 x) 0 (mix-buf (m/array-validity x) 0 h1))))))))
+
+;; Digest and number of Ok results, errors and raises when 2 or 3 generated chunks of one shape are concatenated, k times.
+(def- neg-digest ((k i64) (h i64) (d i64) (ok i64) (bad i64) (raised i64)) -> (list i64) !try
+  (if (fx<= k 0) (list d ok bad raised)
+    (let* ((h1 (fxand (fx+ (fx* h 1103515245) 12345) 1073741823)) (n (lambda ((s i64)) -> i64 (at (vec 0 0 1 3 12 65) (fxmod (fxshr h1 s) 6))))
+           (a (neg-tree h1 (funcall n 5) (fx+ h1 1) 0)) (b (neg-tree h1 (funcall n 11) (fx+ h1 2) 0)) (c (neg-tree h1 (funcall n 17) (fx+ h1 3) 0))
+           (r0 (xa-try (lambda () (match (cc/concat-chunks (if (fx= (fxand (fxshr h1 23) 1) 0) (vec a b) (vec a b c)))
+                                    ((r/Ok x) (mix-arrays (vec x) 0 1)) ((r/Err e) (fx- -1 (mix-buf (m/make-buf e 0 (len e)) 0 2))))))))
+      (if (eq (at r0 0) 'ok)
+        (let ((x (at r0 1)))
+          (neg-digest (fx- k 1) h1 (fxand (fx+ (fx* d 31) x) 1152921504606846) (if (fx>= x 0) (fx+ ok 1) ok) (if (fx< x 0) (fx+ bad 1) bad) raised))
+        (neg-digest (fx- k 1) h1 (fxand (fx+ (fx* d 31) 5) 1152921504606846) ok bad (fx+ raised 1))))))
+
+;; Generated trees below fixed-size lists of negative size give the results, errors and raises recorded before
+;; concatenation moved words and unchecked offsets.
+(def- concat-negative-trees? () -> bool !try (equal (neg-digest 40000 1 7 0 0 0) (list 1125977225979990 11801 4788 23411)))
+
+;; The error text of a stream read whole and through the cursor when both agree ("differ" when they do not).
+(def- stream-err ((s str)) -> str
+  (let ((e1 (match (a/read-stream s) ((r/Err e) e) (_ ""))) (e2 (match (a/stream-open s) ((r/Ok st) (drain-stream-err st)) ((r/Err e) e))))
+    (if (equal e1 e2) e1 "differ")))
+
+;; Entry 0 of the dictionary column of batch b.
+(def- dict-entry ((b m/Batch)) -> str
+  (let ((dv (a/dict-value (at (m/batch-columns b) 0) 0))) (if (null dv) "null" (a/bytes-at (car dv) (cdr dv)))))
+
+;; Those entries for the batches of a cursor; nil when it fails or does not stay finished at its end.
+(def- cursor-entries ((st a/Stream) (acc (list str))) -> (list str)
+  (match (a/stream-next st)
+    ((r/Ok x) (let ((b (car x)))
+                (if (null b) (match (a/stream-next (cdr x)) ((r/Ok y) (if (null (car y)) (reverse acc) nil)) (_ nil))
+                  (cursor-entries (cdr x) (cons (dict-entry b) acc)))))
+    (_ nil)))
+
+;; Those entries for a list of batches.
+(def- table-entries ((bs (list m/Batch)) (acc (list str))) -> (list str)
+  (if (null bs) (reverse acc) (table-entries (cdr bs) (cons (dict-entry (car bs)) acc))))
+
+;; The error text of a limited read, whole and through the cursor; "differ" when they do not agree.
+(def- limited-err ((s str) (batches i64) (bytes i64)) -> str
+  (let* ((lim (a/make-limits batches 9 9 99 bytes 9999)) (e1 (match (a/read-stream-limited s lim) ((r/Err e) e) (_ "")))
+         (e2 (match (a/stream-open-limited s lim) ((r/Ok st) (drain-stream-err st)) ((r/Err e) e))))
+    (if (equal e1 e2) e1 "differ")))
+
+;; An LZ4_FRAME record batch, or the batch of dictionary 1 when dict? holds, of 2 utf8 values with offsets 0, 3 and o2:
+;; 16 bytes once decompressed.
+(def- lz-utf8-frame ((o2 i64) (dict? bool)) -> str
+  (let* ((pack (lambda ((s str)) -> str (cat (bytes-u64 (len s)) (th/ok-or-raise (z4/frame s)))))
+         (o (funcall pack (th/pack-u32s (list 0 3 o2) (strbuf-new 16)))) (b (funcall pack "abcd")) (p (fxand (fx+ (len o) 7) -8))
+         (rb (m/record-batch-fb 2 (list (cons 2 0)) (list (cons 0 0) (cons 0 (len o)) (cons p (len b))) 0)))
+    (frame (if dict? 2 3) (if dict? (m/dictionary-batch-fb 1 rb nil) rb) (cat (sub (cat o "        ") 0 p) b))))
+
+;; Every message counts against the batch limit and every decompressed buffer against the byte limit in both readers;
+;; an exceeded byte limit wins over a bad batch before it in a whole read; a dictionary that fails to load is reported
+;; after a bad batch before it.
+(def- stream-budgets? () -> bool
+  (let* ((fs (list (w/field "s" (m/TUtf8) t nil))) (smsg (schema-frame fs)) (eos (th/arrow-eos)) (z (lz-utf8-frame 4 nil)) (zd (lz-utf8-frame 4 t)) (e-n "arrow: stream exceeds the batch limit")
+         (e-b "arrow: read exceeds the materialized byte limit") (e-off "arrow: utf8 offsets are decreasing or out of range")
+         (dfs (list (w/field "s" (m/TUtf8) t nil) (w/dict-field "d" (m/TUtf8) (m/TInt 8 t) 1 t nil))) (dmsg (schema-frame dfs))
+         (dict (lambda ((rows i64)) -> str
+                 (frame 2 (m/dictionary-batch-fb 1 (m/record-batch-fb rows (list (cons 1 0)) (list (cons 0 0) (cons 0 8) (cons 8 1)) -1) nil)
+                        (cat (th/pack-u32s (list 0 1) (strbuf-new 8)) "x       "))))
+         (bat (lambda ((o2 i64)) -> str
+                (rb-frame 2 (list (cons 2 0) (cons 2 0)) (list (cons 0 0) (cons 0 12) (cons 16 4) (cons 0 0) (cons 24 2)) -1
+                          (cat (th/pack-u32s (list 0 3 o2 0) (strbuf-new 16)) "abcd    " (bytes-u64 0)))))
+         (ds (cat dmsg (funcall dict 1) (funcall bat 4) (funcall dict 1) (funcall bat 4) eos)))
+    (and (equal (limited-err ds 4 99) "") (equal (limited-err ds 3 99) e-n) (equal (limited-err ds 2 99) e-n) (equal (limited-err ds 1 99) e-n)
+         (equal (limited-err (cat dmsg zd zd eos) 9 32) "") (equal (limited-err (cat dmsg zd zd eos) 9 31) e-b)
+         (equal (limited-err (cat smsg z z eos) 9 32) "") (equal (limited-err (cat smsg z z eos) 9 31) e-b)
+         (equal (match (a/read-stream-limited (cat smsg (lz-utf8-frame 2 nil) z eos) (a/make-limits 9 9 9 99 31 9999)) ((r/Err e) e) (_ "")) e-b)
+         (equal (limited-err (cat smsg (lz-utf8-frame 2 nil) z eos) 9 32) e-off)
+         (equal (stream-err (cat dmsg (funcall dict 1) (funcall bat 4) (funcall dict 2) eos)) "arrow: dictionary length differs from its batch length")
+         (equal (stream-err (cat dmsg (funcall dict 1) (funcall bat 4) (funcall bat 2) (funcall dict 2) eos)) e-off))))
+
+;; Stream messages are decoded once and applied in order: a schema message inside a stream is refused only after the
+;; batches before it, a bad header before any batch, a batch sees the dictionaries before it (first, extended and
+;; replaced), both readers agree, and a finished cursor stays finished.
+(def- stream-once? () -> bool
+  (let* ((fs (list (w/field "s" (m/TUtf8) t nil))) (smsg (schema-frame fs)) (eos (th/arrow-eos))
+         (u32s (lambda ((xs (list i64))) -> str (th/pack-u32s xs (strbuf-new 16))))
+         (bat (lambda ((o2 i64)) -> str (rb-frame 2 (list (cons 2 0)) (list (cons 0 0) (cons 0 12) (cons 16 4)) -1 (cat (funcall u32s (list 0 3 o2 0)) "abcd    "))))
+         (good (funcall bat 4)) (bad (funcall bat 2)) (big (rb-frame -1 (list (cons 2 0)) nil -1 ""))
+         (e-off "arrow: utf8 offsets are decreasing or out of range") (e-sc "arrow: unexpected schema message inside a stream")
+         (dsc (w/schema (list (w/dict-field "d" (m/TUtf8) (m/TInt 8 t) 1 t nil)) nil))
+         (dic (lambda ((xs (list str))) -> m/Array (arr (w/binary-array (m/TUtf8) xs nil))))
+         (d1 (funcall dic (list "p" "q"))) (d2 (funcall dic (list "r"))) (d3 (funcall dic (list "z")))
+         (db (lambda ((i i64) (cs (list m/Array))) -> m/Batch (w/batch 1 (list (arr (w/dict-array 1 (m/TInt 8 t) (list i) nil cs))))))
+         (ds (th/ok-or-raise (w/write-stream dsc (list (funcall db 1 (list d1)) (funcall db 2 (list d1 d2)) (funcall db 0 (list d3)) (funcall db 0 (list d3))) (w/default-options)))))
+    (and (equal (stream-err (cat smsg good good eos)) "")
+         (equal (stream-err (cat smsg good smsg good eos)) e-sc)
+         (equal (stream-err (cat smsg smsg)) e-sc)
+         (equal (stream-err (cat smsg good bad smsg eos)) e-off)
+         (equal (stream-err (cat smsg bad smsg eos)) e-off)
+         (equal (match (a/read-stream (cat smsg bad big)) ((r/Err e) e) (_ "")) "arrow: invalid record batch length")
+         (equal (match (a/read-stream-limited (cat smsg good good eos) (a/make-limits 1 9 9 9 99 9999)) ((r/Err e) e) (_ "")) "arrow: stream exceeds the batch limit")
+         (match (a/read-stream-limited (cat smsg good good eos) (a/make-limits 2 9 9 9 99 9999)) ((r/Ok tb) (fx= (len (a/table-batches tb)) 2)) (_ nil))
+         (equal (match (a/stream-open ds) ((r/Ok st) (cursor-entries st nil)) (_ nil)) (list "q" "r" "z" "z"))
+         (equal (match (a/read-stream ds) ((r/Ok tb) (table-entries (a/table-batches tb) nil)) (_ nil)) (list "q" "r" "z" "z")))))
+
 ;; Entry point.
 (def main () -> str (!io !try)
   (let* ((pure (run-all (list (cons "H2a nested dictionary replacement" (lambda () (nested-replacement?)))
@@ -3179,8 +3500,16 @@
                               (cons "W3E-4 R5/R6 1-batch uncompressed read-ipc mixed-error column order (GPT/Opus M1)" (lambda () (w3e4-r5-mixed-error-col-order-check?)))
                               (cons "W3E-4 R6 L1 mutants (raw ZSTD decl mismatch, >128MiB window, dec-flat-loop short)" (lambda () (w3e4-r6-l1-mutant-kills-check?)))
                               (cons "R5 H1 shared-backing UTF-8 validation (ASCII, sparse, JSON/TSV, hostile 64q+UTF-8)" (lambda () (r5-h1-utf8-shared-check?)))
-                              (cons "R5 M1 unbalanced oversized non-whole slice + small slices write-parts" (lambda () (r5-m1-unbalanced-write-check?))))
+                              (cons "R5 M1 unbalanced oversized non-whole slice + small slices write-parts" (lambda () (r5-m1-unbalanced-write-check?)))
+                              (cons "concat bitmap words, byte copies and offset groups vs single entries" (lambda () (concat-bit-steps?)))
+                              (cons "concat 64-bit offsets, leaf children and string limits" (lambda () (concat-limits?)))
+                              (cons "concat fixed-size lists of negative size" (lambda () (concat-negative-sizes?)))
+                              (cons "concat child range ending at the largest fixnum" (lambda () (concat-largest-end?)))
+                              (cons "concat reversed child range whose length wraps positive" (lambda () (concat-reversed-wrap?)))
+                              (cons "stream messages decoded once: order of errors, dictionaries, finished cursor" (lambda () (stream-once?)))
+                              (cons "stream batch and byte limits in both readers" (lambda () (stream-budgets?))))
                         t))
          (h6 (report "H6 builder raises" (builder-raises?))) (h7 (report "H7 vector shapes" (vector-shapes?)))
-         (m2 (report "M2 decimal precision" (decimal-precision?))) (m3 (report "M3 list offsets" (list-offsets?))))
-    (if (and pure h6 h7 m2 m3) (progn (print "ALL_TESTS_PASSED") "ALL_TESTS_PASSED") "FAIL: arrow regressions")))
+         (m2 (report "M2 decimal precision" (decimal-precision?))) (m3 (report "M3 list offsets" (list-offsets?)))
+         (nt (report "concat generated trees of negative size" (concat-negative-trees?))))
+    (if (and pure h6 h7 m2 m3 nt) (progn (print "ALL_TESTS_PASSED") "ALL_TESTS_PASSED") "FAIL: arrow regressions")))
