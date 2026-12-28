@@ -1,0 +1,2172 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln --lib-dir ext/ml/kernels --lib-dir ext/ml
+;;; tests/ml/rt_aln/cuda/cuda_kv_test.aln -- The CUDA KV, SSM, streams, graph
+;;; and serve-ext verbs against a strict mock runtime, without a GPU.
+;;; Runner: alien-run
+;;;
+;;; An actor owns the mock, because the modules under test store no effectful
+;;; closures and a mock shouldn't teach them to. The mock isn't permissive.
+;;; It refuses an unknown driver call, hook or runtime op, a wrong argument
+;;; count, handle 0, a dead or mistyped handle, a copy or fill that leaves its
+;;; allocation, a launch whose entry isn't in the PTX the emitter really
+;;; produced, parameters that don't match that entry in number or width, a
+;;; block that isn't one-dimensional, that passes .maxntid or that differs from
+;;; .reqntid, more shared memory than the function was allowed, and any driver
+;;; work at all on a poisoned session. Every address, tensor handle and driver
+;;; handle starts above 2^62, and some addresses above 2^63, so no path may
+;;; assume that one fits a 61-bit fixnum or a signed 64-bit integer.
+;;;
+;;; A test can also plan failures by call name, which is how each resource
+;;; regression runs: fail one call, check what's left alive, then retry.
+;;;
+;;; Device memory is real enough to matter here: uploads, downloads, copies
+;;; and fills move words, and a mock peer writes the header and footer that a
+;;; KV receive expects. Happy paths cover all 99 verbs. The rest pins exact
+;;; verb ownership, duplicate registration, LLAMA3_CLOSE staying with
+;;; cuda_llm, poison refusal for every verb, handle 0, full-width parsing and
+;;; overflow. What the kernels compute isn't checked.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --lib-dir ext/ml/kernels --lib-dir ext/ml \
+;;;     tests/ml/rt_aln/cuda/cuda_kv_test.aln
+
+(import cuda.cuda_kv :as k)
+(import cuda.cuda_kv_ctx :as c)
+(import cuda.cuda_kv_graph :as graph)
+(import cuda.cuda_kv_streams :as streams)
+(import cuda.cuda_kv_xfer :as xfer)
+
+;; ---- the mock runtime ----
+
+;; Every mock address and handle clears this, which no 61-bit fixnum can hold.
+(def- base () 4611686018427387904)
+;; Tensor region.
+(def- tensor-base () (+ (base) 16777216))
+;; Allocation region.
+(def- alloc-base () (+ (base) 4294967296))
+;; Model pool region.
+(def- model-base () (+ (base) 8589934592))
+;; Graph buffer region.
+(def- graph-base () (+ (base) 17179869184))
+;; Driver handle region.
+(def- handle-base () (+ (base) 1099511627776))
+;; Tensor handle region.
+(def- tensor-id-base () (+ (base) 1125899906842624))
+;; Addresses for tensors too big for the other regions, above 2^63.
+(def- wide-base () 9223372041149743104)
+
+;; State field.
+(def- g (st k) (get st k))
+;; Records a mock violation. The final check fails the test if any exist.
+(def- bad (st msg) (put st "violations" (cons msg (get st "violations"))))
+;; Logs one runtime call.
+(def- log! (st x) (put st "log" (cons x (get st "log"))))
+;; True when x appears in xs.
+(def- in-p (x xs) (and xs (or (equal x (car xs)) (in-p x (cdr xs)))))
+;; Larger integer.
+(def- max2 (a b) (if (> a b) a b))
+
+;; Fresh handle of a kind, returning (state handle).
+(def- new-handle (st kind)
+  (let ((h (+ (handle-base) (* (get st "handles-next") 16))))
+    (list (put (put st "handles-next" (+ (get st "handles-next") 1))
+               "handles" (put (get st "handles") (str h) (list kind t))) h)))
+
+;; True when h is a live handle of the kind.
+(def- live-p (st h kind)
+  (and (integerp h) (> h 0)
+       (let ((r (get (get st "handles") (str h))))
+         (and r (equal (nth 0 r) kind) (nth 1 r)))))
+
+;; Kills a handle.
+(def- kill (st h)
+  (let ((r (get (get st "handles") (str h))))
+    (put st "handles" (put (get st "handles") (str h) (list (nth 0 r) nil)))))
+
+;; Registers a device or host range.
+(def- add-alloc (st lo bytes kind)
+  (put st "allocs" (cons (list lo bytes kind t) (get st "allocs"))))
+
+;; True when [lo, lo+bytes) sits inside one live allocation of the kind. An
+;; empty range at the end of an allocation counts, because an optional slot
+;; can legitimately point there.
+(def- range-ok-p (st lo bytes kind)
+  (and (integerp lo) (integerp bytes) (> lo 0) (>= bytes 0)
+       (range-go (get st "allocs") lo bytes kind)))
+
+;; Worker for range-ok-p.
+(def- range-go (xs lo bytes kind)
+  (and xs (or (and (nth 3 (car xs)) (equal (nth 2 (car xs)) kind)
+                   (>= lo (nth 0 (car xs)))
+                   (<= (+ lo bytes) (+ (nth 0 (car xs)) (nth 1 (car xs)))))
+              (range-go (cdr xs) lo bytes kind))))
+
+;; The live allocation that starts exactly at lo, or nil. Freeing an interior
+;; pointer is a bug the mock should catch, not accept.
+(def- alloc-at (xs lo kind)
+  (cond ((null xs) nil)
+        ((and (nth 3 (car xs)) (equal (nth 2 (car xs)) kind) (= (nth 0 (car xs)) lo))
+         (car xs))
+        (t (alloc-at (cdr xs) lo kind))))
+
+;; Marks an allocation dead.
+(def- free-alloc (st lo)
+  (put st "allocs" (free-go (get st "allocs") lo)))
+;; Worker for free-alloc.
+(def- free-go (xs lo)
+  (cond ((null xs) nil)
+        ((= (nth 0 (car xs)) lo)
+         (cons (list (nth 0 (car xs)) (nth 1 (car xs)) (nth 2 (car xs)) nil) (cdr xs)))
+        (t (cons (car xs) (free-go (cdr xs) lo)))))
+
+;; Writes u32 words at a byte address.
+(def- mem-write (st addr words)
+  (if (null words)
+    st
+    (mem-write (put st "mem" (put (get st "mem") (str addr) (mod (car words) 4294967296)))
+               (+ addr 4) (cdr words))))
+
+;; Writes host values, which arrive as u32 words or as u64 words depending on
+;; how many bytes the caller said they occupy.
+(def- mem-write-host (st addr vals bytes)
+  (cond ((null vals) st)
+        ((= bytes (* (len vals) 8))
+         (mem-write-host (mem-write st addr (list (mod (car vals) 4294967296)
+                                                  (/ (car vals) 4294967296)))
+                         (+ addr 8) (cdr vals) (- bytes 8)))
+        (t (mem-write st addr vals))))
+
+;; Reads n u32 words, with unwritten memory reading as zero.
+(def- mem-read (st addr n)
+  (if (<= n 0) nil
+      (cons (or (get (get st "mem") (str addr)) 0) (mem-read st (+ addr 4) (- n 1)))))
+
+;; Clears n bytes.
+(def- mem-clear (st addr n)
+  (if (<= n 0) st (mem-clear (mem-write st addr (list 0)) (+ addr 4) (- n 4))))
+
+;; Model record used by KV transfer, with live layer pools.
+(def- mock-model ()
+  (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+    "batch" 1) "spec" 0) "layers" 2) "blocks" 4) "capacity" 64) "dh" 64)
+    "dim" 128) "vocab" 256) "kv-dtype" 0) "kv" 2) "pg-id" 0) "rank" 0) "world" 2)
+    "tokens-ptr" (+ (model-base) 1048576)) "logits-handle" (+ (tensor-id-base) 1)))
+
+;; One layer pool at a predictable address.
+(def- mock-layer (i)
+  (let ((b (+ (model-base) (* i 262144))))
+    (put (put (put (put (put (put (put (put (map)
+      "keys" b) "values" (+ b 65536)) "kscale" (+ b 131072)) "vscale" (+ b 135168))
+      "keys-nbytes" 65536) "values-nbytes" 65536)
+      "kscale-nbytes" 4096) "vscale-nbytes" 4096)))
+
+;; Process group record. Communicators are live handles, created on demand.
+(def- mock-group (st id)
+  (put (put (put (put (put (put (put (map) "pg-id" id) "active" t)
+    "is-nccl" t) "nccl-comm" (get st "comm")) "world-size" 2) "rank" 0)
+    "timeout-ms" 5000))
+
+;; Safetensors expert.
+(def- mock-exp (kind)
+  (put (put (put (put (map) "name"
+    (cat "model.layers.0.mlp.experts.0." kind ".weight")) "rank" 2)
+    "shape" (list 128 128)) "float-code" 1))
+
+;; Safetensors file with one expert.
+(def- mock-file ()
+  (put (map) "tensors" (list (mock-exp "gate_proj") (mock-exp "up_proj")
+                             (mock-exp "down_proj"))))
+
+;; Fresh mock: a live default stream, a communicator, a CUDA context, and the
+;; model pools the transfer verbs read.
+(def- mock-new ()
+  (let* ((st (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+               "tensors" (map)) "subsys" (map)) "next" 1) "ptr" (tensor-base))
+               "alloc-ptr" (alloc-base)) "log" nil) "violations" nil)
+               "handles" (map)) "handles-next" 1) "allocs" nil) "mem" (map))
+               "mods" (map)) "fns" (map)))
+         (a (new-handle st "stream")) (b (new-handle (nth 0 a) "comm"))
+         (d (new-handle (put (nth 0 b) "wide-ptr" (wide-base)) "context")))
+    (mock-model-allocs (put (put (put (nth 0 d) "stream" (nth 1 a))
+                                 "comm" (nth 1 b)) "ctx" (nth 1 d)) 0)))
+
+;; Registers the two layer pools and the token buffer.
+(def- mock-model-allocs (st i)
+  (if (= i 2)
+    (add-alloc st (+ (model-base) 1048576) 65536 "dev")
+    (let ((b (+ (model-base) (* i 262144))))
+      (mock-model-allocs (add-alloc (add-alloc (add-alloc (add-alloc st b 65536 "dev")
+                                                (+ b 65536) 65536 "dev")
+                                               (+ b 131072) 4096 "dev")
+                                              (+ b 135168) 4096 "dev") (+ i 1)))))
+
+;; Actor loop.
+(def- mock (st) (!io !dyn !ffi !actors)
+  (let* ((m (recv)) (r (mock-handle st (cdr m))))
+    (send (car m) (nth 1 r)) (mock (nth 0 r))))
+
+;; One request, returning (state reply). A planned failure answers before
+;; the mock does any work, but it still shows up in the log.
+(def- mock-handle (st req) (!io !dyn !ffi !actors)
+  (let* ((op (nth 0 req)) (args (nth 1 req))
+         (name (cond ((in-p op (list "cu" "nccl" "hook")) (nth 0 args))
+                     ((equal op "ptx-load-fn!") "ptx-load") (t nil)))
+         (f (if (and name (get st "fail")) (plan-step (get st "fail") name nil) nil)))
+    (cond ((not f) (mock-serve st req))
+          ((not (nth 1 f)) (mock-serve (put st "fail" (nth 0 f)) req))
+          (t (list (log! (put st "fail" (nth 0 f))
+                         (if (equal name "ptx-load") (list "ptx-load" (nth 0 args) (nth 1 args))
+                             (cons op args)))
+                   (failure-reply name (nth 1 f)))))))
+
+;; Advances the failure plan for one call, as (plan rc-or-nil). An entry is
+;; (name skip times rc): it lets skip calls through and then fails the next
+;; times calls with rc.
+(def- plan-step (xs name acc)
+  (cond ((null xs) (list (reverse acc) nil))
+        ((not (equal (nth 0 (car xs)) name)) (plan-step (cdr xs) name (cons (car xs) acc)))
+        (t (let* ((e (car xs)) (skip (nth 1 e)) (n (nth 2 e)) (rest (append (reverse acc) (cdr xs))))
+             (cond ((> skip 0) (list (cons (list name (- skip 1) n (nth 3 e)) rest) nil))
+                   ((> n 1) (list (cons (list name 0 (- n 1) (nth 3 e)) rest) (nth 3 e)))
+                   (t (list rest (nth 3 e))))))))
+
+;; What a failed call answers. Calls with outputs answer a list.
+(def- failure-reply (name rc)
+  (cond ((equal name "ptx-load") (c/kv-err "ERR_CUDA" (cat "injected load failure " (str rc))))
+        ((in-p name (list "cuMemAlloc_v2" "cuMemHostAlloc" "cuEventCreate" "cuStreamCreate"
+                          "cuStreamCreateWithPriority" "cuMemcpyDtoH_v2"
+                          "cuMemcpyDtoHAsync_v2")) (list rc 0))
+        (t rc)))
+
+;; Serves one request. An op the mock doesn't know is a violation, because a
+;; permissive default would hide exactly the drift this test exists to catch.
+(def- mock-serve (st req) (!io !dyn !ffi !actors)
+  (let ((op (nth 0 req)) (args (nth 1 req)))
+    (cond ((equal op "cu") (mock-cu (log! st (cons "cu" args)) (nth 0 args) (nth 1 args)))
+          ((equal op "nccl") (mock-nccl (log! st (cons "nccl" args)) (nth 0 args) (nth 1 args)))
+          ((equal op "hook") (mock-hook (log! st (cons "hook" args)) (nth 0 args) (nth 1 args)))
+          ((equal op "ptx-lookup!") (mock-ptx-lookup (log! st (list "ptx-lookup" args)) args))
+          ((equal op "ptx-load-fn!") (mock-ptx-load (log! st (list "ptx-load" (nth 0 args) (nth 1 args))) args))
+          ((equal op "launch-ptx!") (mock-launch (log! st (cons "launch" args)) args))
+          ((c/starts-with-p op "test-") (mock-test st op args))
+          ((equal op "rt-poisoned?") (list st (get st "poisoned")))
+          (t (mock-ctx (log! st (list "ctx" op args)) op args)))))
+
+;; Argument count check shared by driver calls and hooks.
+(def- argc-ok (st what name args want)
+  (if (or (not (integerp want)) (= (len args) want))
+    (and (integerp want) t)
+    nil))
+
+;; Refuses a call and records why.
+(def- refuse (st msg reply) (list (bad st msg) reply))
+
+;; Runtime queries and local records.
+(def- mock-ctx (st op args) (!io !dyn !ffi !actors)
+  (cond ((equal op "rt-is-cuda") (list st (not (get st "no-cuda"))))
+        ((equal op "rt-sm-arch") (list st "sm_90"))
+        ((equal op "rt-stream") (list st (get st "stream")))
+        ((equal op "rt-capturing?") (list st (get st "capturing")))
+        ((equal op "rt-poison!") (list (put st "poisoned" t) t))
+        ((equal op "rt-mock?") (list st (get st "mock")))
+        ((equal op "rt-device-id") (list st 0))
+        ((equal op "rt-session-id") (list st 42))
+        ((equal op "rt-now-us") (list (put st "now" (+ (or (get st "now") 1000) 7)) (or (get st "now") 1000)))
+        ((equal op "rt-now-ms") (list st (or (get st "now-ms") 1000)))
+        ((equal op "rt-env") (list st (get (or (get st "env") (map)) (nth 0 args))))
+        ((equal op "rt-sleep-us") (list st nil))
+        ((equal op "rt-tensor-get")
+         (if (and (= (len args) 1) (integerp (nth 0 args)) (> (nth 0 args) 0))
+           (list st (get (get st "tensors") (str (nth 0 args))))
+           (refuse st "tensor-get with a bad handle" nil)))
+        ((equal op "rt-subsys-get") (list st (get (get st "subsys") (nth 0 args))))
+        ((equal op "rt-subsys-put!")
+         (list (put st "subsys" (put (get st "subsys") (nth 0 args) (nth 1 args)))
+               (nth 1 args)))
+        ((equal op "rt-ws-acquire!") (mock-ws st args))
+        ((equal op "rt-ws-release!") (list st 0))
+        (t (refuse st (cat "unknown runtime op " op) nil))))
+
+;; Workspace acquisition, sized and registered like an allocation.
+(def- mock-ws (st args)
+  (cond ((get st "poisoned") (refuse st "workspace on a poisoned session" 0))
+        ((or (not (= (len args) 3)) (not (integerp (nth 1 args))) (<= (nth 1 args) 0)
+             (not (live-p st (nth 2 args) "stream")))
+         (refuse st "bad workspace request" 0))
+        ((and (get (or (get st "ws") (map)) (nth 0 args))
+              (>= (nth 1 (get (get st "ws") (nth 0 args))) (nth 1 args)))
+         (list st (nth 0 (get (get st "ws") (nth 0 args)))))
+        (t (let ((p (get st "alloc-ptr")))
+             (list (put (put (add-alloc st p (nth 1 args) "dev")
+                             "alloc-ptr" (+ p (* (+ (/ (nth 1 args) 65536) 1) 65536)))
+                        "ws" (put (or (get st "ws") (map)) (nth 0 args) (list p (nth 1 args)))) p)))))
+
+;; Test-only requests, which never appear in the runtime log.
+(def- mock-test (st op args) (!io !dyn !ffi !actors)
+  (cond ((equal op "test-tensor") (mock-tensor st args "ptr"))
+        ((equal op "test-wide-tensor") (mock-tensor st args "wide-ptr"))
+        ((equal op "test-fail") (list (put st "fail" (append (get st "fail") (list args))) t))
+        ((equal op "test-live") (list st (live-count st (nth 0 args))))
+        ((equal op "test-mem") (list st (mem-read st (nth 0 args) (nth 1 args))))
+        ((equal op "test-graph-spec") (mock-graph-spec st args))
+        ((equal op "test-set") (list (put st (nth 0 args) (nth 1 args)) t))
+        ((equal op "test-get") (list st (get st (nth 0 args))))
+        ((equal op "test-log") (list st (reverse (get st "log"))))
+        ((equal op "test-clear-log") (list (put st "log" nil) t))
+        ((equal op "test-graph") (mock-graph st args))
+        ((equal op "test-driver-count") (list st (driver-count (get st "log") 0)))
+        (t (refuse st (cat "unknown test op " op) nil))))
+
+;; Driver calls in the log: CUDA, NCCL, launches and module loads.
+(def- driver-count (xs n)
+  (if (null xs) n
+      (driver-count (cdr xs)
+                    (if (in-p (car (car xs)) (list "cu" "nccl" "launch" "ptx-load"))
+                      (+ n 1) n))))
+
+;; Live allocations of the kind dev or host, or live handles of a kind.
+(def- live-count (st kind)
+  (if (in-p kind (list "dev" "host"))
+    (live-allocs (get st "allocs") kind 0)
+    (live-handles (get st "handles") (map-keys (get st "handles")) kind 0)))
+;; Worker for allocations.
+(def- live-allocs (xs kind n)
+  (if (null xs) n
+      (live-allocs (cdr xs) kind
+                   (if (and (nth 3 (car xs)) (equal (nth 2 (car xs)) kind)) (+ n 1) n))))
+;; Worker for handles.
+(def- live-handles (hs ks kind n)
+  (if (null ks) n
+      (let ((h (get hs (car ks))))
+        (live-handles hs (cdr ks) kind
+                      (if (and (equal (nth 0 h) kind) (nth 1 h)) (+ n 1) n)))))
+
+;; A tensor with a fresh aligned address from one region's cursor.
+(def- mock-tensor (st args cursor)
+  (let* ((k (get st "next")) (id (+ (tensor-id-base) k)) (dt (nth 0 args)) (n (nth 1 args))
+         (ptr (get st cursor)) (bytes (* n (c/dtype-size dt)))
+         (slot (c/make-tensorslot id dt n bytes (list n) t 0 ptr nil)))
+    (list (put (put (put (add-alloc st ptr (max2 bytes 16) "dev") "next" (+ k 1))
+                    cursor (+ ptr (max2 65536 (* (+ (/ bytes 65536) 1) 65536))))
+               "tensors" (put (get st "tensors") (str id) slot)) id)))
+
+;; A graph with kernel, copy and memset nodes over one buffer, plus an
+;; executable graph. Returns (graph exec buffer).
+(def- mock-graph (st args)
+  (let* ((a (new-handle st "graph"))
+         (b (new-handle (nth 0 a) "exec"))
+         (n1 (new-handle (nth 0 b) "node"))
+         (n2 (new-handle (nth 0 n1) "node"))
+         (n3 (new-handle (nth 0 n2) "node"))
+         (f (new-handle (nth 0 n3) "fn"))
+         (buf (graph-base))
+         (st2 (add-alloc (nth 0 f) buf 65536 "dev"))
+         (nodes (list (list (nth 1 n1) 0 (nth 1 f)) (list (nth 1 n2) 1 nil)
+                      (list (nth 1 n3) 2 nil))))
+    (list (put (put st2 "graph-nodes"
+                    (put (or (get st2 "graph-nodes") (map)) (str (nth 1 a)) nodes))
+               "graph-all" (cons nodes (get st2 "graph-all")))
+          (list (nth 1 a) (nth 1 b) buf))))
+
+;; A graph from node specs: (0 words) for a kernel with one u64 parameter per
+;; word, and (1 fields) or (2 fields) for a copy or a memset. Returns
+;; (graph exec node-handles).
+(def- mock-graph-spec (st specs)
+  (let* ((a (new-handle st "graph")) (b (new-handle (nth 0 a) "exec"))
+         (r (spec-nodes (nth 0 b) specs nil)) (nodes (nth 1 r)) (st2 (nth 0 r)))
+    (list (put (put st2 "graph-nodes"
+                    (put (or (get st2 "graph-nodes") (map)) (str (nth 1 a)) nodes))
+               "graph-all" (cons nodes (get st2 "graph-all")))
+          (list (nth 1 a) (nth 1 b) (map-nodes nodes)))))
+
+;; Node records for the specs, in order.
+(def- spec-nodes (st specs acc)
+  (if (null specs)
+    (list st (reverse acc))
+    (let* ((ty (nth 0 (car specs))) (body (nth 1 (car specs)))
+           (n (new-handle st "node"))
+           (f (if (= ty 0) (new-handle (nth 0 n) "fn") (list (nth 0 n) nil))))
+      (spec-nodes (if (= ty 0)
+                    (put (nth 0 f) "fn-words"
+                         (put (or (get st "fn-words") (map)) (str (nth 1 f)) (len body)))
+                    (nth 0 f))
+                  (cdr specs) (cons (list (nth 1 n) ty (nth 1 f) body) acc)))))
+
+;; One parameter per word.
+(def- word-params (xs) (if (null xs) nil (cons (list (car xs)) (word-params (cdr xs)))))
+
+;; ---- PTX ----
+
+;; Entries of a PTX module: name to (parameter kinds, .maxntid, .reqntid).
+(def- ptx-entries (text i acc)
+  (let ((at (string-find text ".entry " i)))
+    (if (< at 0)
+      acc
+      (let* ((ns (+ at 7)) (open (string-find text "(" ns))
+             (brace (string-find text "{" open))
+             (name (sub text ns open)))
+        (ptx-entries text brace
+                     (put acc name (list (ptx-params text open brace nil)
+                                         (or (ptx-dims text ".maxntid " open brace)
+                                             (list 1024 1024 64))
+                                         (ptx-dims text ".reqntid " open brace))))))))
+
+;; Parameter kinds of one entry, in order.
+(def- ptx-params (text i end acc)
+  (let ((at (string-find text ".param ." i)))
+    (if (or (< at 0) (>= at end))
+      (reverse acc)
+      (let* ((ks (+ at 8)) (sp (string-find text " " ks)))
+        (ptx-params text sp end (cons (sub text ks sp) acc))))))
+
+;; The three dimensions of a block directive, or nil when the entry doesn't
+;; have it. PTX lets y and z default to 1. A malformed one gives zeros, which
+;; no block can satisfy.
+(def- ptx-dims (text mark i end)
+  (let ((at (string-find text mark i)))
+    (if (or (< at 0) (>= at end))
+      nil
+      (let* ((a (+ at (len mark))) (nl (string-find text "\n" a))
+             (ds (dims-go (c/csv-split (sub text a (if (or (< nl 0) (> nl end)) end nl))) nil)))
+        (if (and ds (<= (len ds) 3)) (c/list-pad ds 3 1) (list 0 0 0))))))
+;; Worker for ptx-dims.
+(def- dims-go (xs acc)
+  (if (null xs) (reverse acc)
+      (let ((v (c/parse-u64 (trim-spaces (car xs)))))
+        (if (integerp v) (dims-go (cdr xs) (cons v acc)) nil))))
+;; Drops spaces around a token.
+(def- trim-spaces (s)
+  (cond ((= (len s) 0) s)
+        ((= (byte s 0) 32) (trim-spaces (sub s 1 (len s))))
+        ((= (byte s (- (len s) 1)) 32) (trim-spaces (sub s 0 (- (len s) 1))))
+        (t s)))
+
+;; True when CUDA would accept a block for the entry: every dimension within
+;; .maxntid, at most 1,024 threads, and exactly .reqntid when it's declared.
+(def- block-ok-p (entry block)
+  (let ((mx (nth 1 entry)) (rq (nth 2 entry)))
+    (and (>= (nth 0 block) 1) (>= (nth 1 block) 1) (>= (nth 2 block) 1)
+         (<= (nth 0 block) (nth 0 mx)) (<= (nth 1 block) (nth 1 mx))
+         (<= (nth 2 block) (nth 2 mx))
+         (<= (* (nth 0 block) (nth 1 block) (nth 2 block)) 1024)
+         (or (not rq) (equal block rq)))))
+
+;; A handle for one entry of a loaded module, or nil.
+(def- ptx-handle (st mod name)
+  (let ((entries (get (get st "mods") mod)))
+    (if (or (not entries) (not (get entries name)))
+      (list st nil)
+      (let ((key (cat mod ":" name)))
+        (if (get (get st "fns") key)
+          (list st (get (get st "fns") key))
+          (let ((h (new-handle st "fn")))
+            (list (put (put (nth 0 h) "fns" (put (get (nth 0 h) "fns") key (nth 1 h)))
+                       "fn-info" (put (or (get (nth 0 h) "fn-info") (map)) (str (nth 1 h))
+                                      (list mod name (get entries name))))
+                  (nth 1 h))))))))
+
+;; Lookup answers a handle for any entry of a loaded module, and nil only
+;; when the module itself is absent.
+(def- mock-ptx-lookup (st args)
+  (if (get (get st "mods") (nth 0 args))
+    (let ((r (ptx-handle st (nth 0 args) (nth 1 args))))
+      (if (nth 1 r) r
+          (refuse (nth 0 r) (cat "PTX entry not in module: " (nth 0 args) " " (nth 1 args)) nil)))
+    (list st nil)))
+
+;; Loading parses the real PTX and refuses an entry it doesn't contain.
+(def- mock-ptx-load (st args)
+  (cond ((get st "poisoned") (refuse st "PTX load on a poisoned session" (c/kv-err "ERR_CUDA" "poisoned")))
+        ((get st "capturing") (refuse st "PTX load during capture" (c/kv-err "ERR_CUDA" "capture")))
+        (t (let* ((entries (ptx-entries (nth 2 args) 0 (map)))
+                  (st2 (put st "mods" (put (get st "mods") (nth 0 args) entries)))
+                  (r (ptx-handle st2 (nth 0 args) (nth 1 args))))
+             (if (nth 1 r)
+               (list (nth 0 r) (c/kv-ok (nth 1 r)))
+               (refuse (nth 0 r) (cat "PTX entry not in module: " (nth 0 args) " " (nth 1 args))
+                       (c/kv-err "ERR_CUDA" "no such entry")))))))
+
+;; True when one launch argument matches its PTX parameter in width and range.
+;; A pointer may be 0 where a verb allows an absent slot, but a live pointer
+;; has to sit inside a live allocation.
+(def- param-ok-p (st arg kind)
+  (let ((tag (nth 0 arg)) (v (nth 1 arg)))
+    (cond ((equal kind "u64")
+           (cond ((eq tag 'ptr) (or (= v 0) (range-ok-p st v 0 "dev")))
+                 ((eq tag 'u64) (and (integerp v) (>= v 0) (< v 18446744073709551616)))
+                 ((eq tag 'i64) (and (integerp v) (>= v -9223372036854775808)
+                                     (<= v 9223372036854775807)))
+                 (t nil)))
+          ((equal kind "u32") (and (eq tag 'u32) (integerp v) (>= v 0) (< v 4294967296)))
+          ((equal kind "s32")
+           (or (and (eq tag 'i32) (integerp v) (>= v -2147483648) (<= v 2147483647))
+               (and (eq tag 'u32) (integerp v) (>= v 0) (< v 4294967296))))
+          ((equal kind "f32") (and (eq tag 'f32) (f64p v)))
+          ((equal kind "f64") (and (eq tag 'f64) (f64p v)))
+          ((or (equal kind "u16") (equal kind "s16") (equal kind "u8") (equal kind "s8"))
+           (and (integerp v) (>= v 0) (< v 65536)))
+          (t nil))))
+
+;; Every parameter matches.
+(def- params-ok-p (st args kinds)
+  (cond ((and (null args) (null kinds)) t)
+        ((or (null args) (null kinds)) nil)
+        (t (and (param-ok-p st (car args) (car kinds))
+                (params-ok-p st (cdr args) (cdr kinds))))))
+
+;; A launch, checked against the entry the emitter produced.
+(def- mock-launch (st args)
+  (let* ((fn (nth 0 args)) (info (get (or (get st "fn-info") (map)) (str fn)))
+         (gx (nth 1 args)) (gy (nth 2 args)) (gz (nth 3 args))
+         (bx (nth 4 args)) (by (nth 5 args)) (bz (nth 6 args))
+         (stream (nth 8 args)) (params (nth 9 args)))
+    (cond ((get st "poisoned") (refuse st "launch on a poisoned session" 999))
+          ((not (= (len args) 10)) (refuse st "launch argument count" 400))
+          ((or (not info) (not (live-p st fn "fn"))) (refuse st "launch of a dead function" 400))
+          ((not (live-p st stream "stream")) (refuse st "launch on a dead stream" 400))
+          ((or (not (= by 1)) (not (= bz 1))) (refuse st "block isn't one-dimensional" 400))
+          ((or (<= gx 0) (<= gy 0) (<= gz 0) (> gy 65535) (> gz 65535) (> gx 2147483647))
+           (refuse st (cat "grid CUDA would refuse: " (nth 1 info)) 400))
+          ((not (block-ok-p (nth 2 info) (list bx by bz)))
+           (refuse st (cat "block breaks .maxntid or .reqntid: " (nth 1 info) " " (str bx)) 400))
+          ((or (< (nth 7 args) 0)
+               (> (nth 7 args) (or (get (or (get st "fn-smem") (map)) (str fn)) 49152)))
+           (refuse st (cat "more shared memory than allowed: " (nth 1 info)) 400))
+          ((not (params-ok-p st params (nth 0 (nth 2 info))))
+           (refuse st (cat "parameters don't match PTX: " (nth 1 info) " "
+                           (str (len params)) " vs " (str (len (nth 0 (nth 2 info))))
+                           " " (str params) " " (str (nth 0 (nth 2 info)))) 400))
+          (t (list st 0)))))
+
+;; ---- the mock driver ----
+
+;; Argument count of one driver call, or nil for a name the mock doesn't know.
+(def- cu-argc (name)
+  (let ((row (assoc name
+               (list (cons "cuCtxGetStreamPriorityRange" 0) (cons "cuDeviceGetAttribute" 2)
+                     (cons "cuEventCreate" 1) (cons "cuEventDestroy_v2" 1)
+                     (cons "cuEventElapsedTime" 2) (cons "cuEventQuery" 1)
+                     (cons "cuEventRecord" 2) (cons "cuEventSynchronize" 1)
+                     (cons "cuFuncGetParamInfo" 2) (cons "cuFuncSetAttribute" 3)
+                     (cons "cuGraphDestroy" 1) (cons "cuGraphExecKernelNodeSetParams_v2" 3)
+                     (cons "cuGraphExecMemcpyNodeSetParams" 4)
+                     (cons "cuGraphExecMemsetNodeSetParams" 4) (cons "cuGraphGetNodes" 1)
+                     (cons "cuGraphKernelNodeGetParams_v2" 1)
+                     (cons "cuGraphMemcpyNodeGetParams" 1)
+                     (cons "cuGraphMemsetNodeGetParams" 1) (cons "cuGraphNodeGetType" 1)
+                     (cons "cuKernelGetParamInfo" 2) (cons "cuMemAlloc_v2" 1)
+                     (cons "cuMemFreeHost" 1) (cons "cuMemFree_v2" 1)
+                     (cons "cuMemHostAlloc" 2) (cons "cuMemcpyDtoDAsync_v2" 4)
+                     (cons "cuMemcpyDtoHAsync_v2" 3) (cons "cuMemcpyDtoH_v2" 2)
+                     (cons "cuMemcpyHtoDAsync_v2" 4) (cons "cuMemcpyHtoD_v2" 3)
+                     (cons "cuMemsetD32Async" 4) (cons "cuMemsetD8Async" 4)
+                     (cons "cuPointerGetAttribute" 2) (cons "cuStreamCreate" 1)
+                     (cons "cuStreamCreateWithPriority" 2) (cons "cuStreamDestroy_v2" 1)
+                     (cons "cuStreamEndCapture" 1) (cons "cuStreamGetCaptureInfo_v2" 1)
+                     (cons "cuStreamQuery" 1) (cons "cuStreamSynchronize" 1)
+                     (cons "cuStreamWaitEvent" 3)))))
+    (if row (cdr row) nil)))
+
+;; One CUDA driver call.
+(def- mock-cu (st name args)
+  (cond ((get st "poisoned") (refuse st (cat "driver call on a poisoned session: " name) 999))
+        ((not (integerp (cu-argc name))) (refuse st (cat "unknown driver call " name) 400))
+        ((not (= (len args) (cu-argc name)))
+         (refuse st (cat "driver argument count: " name) 400))
+        ((and (get st "zero-next-create")
+              (in-p name (list "cuEventCreate" "cuMemAlloc_v2" "cuStreamCreate"
+                               "cuStreamCreateWithPriority")))
+         (list (put st "zero-next-create" nil) (list 0 0)))
+        (t (mock-cu2 st name args))))
+
+;; Driver calls that create, destroy or query handles.
+(def- mock-cu2 (st name args)
+  (cond ((equal name "cuCtxGetStreamPriorityRange") (list st (list 0 0 -5)))
+        ((equal name "cuDeviceGetAttribute")
+         (if (and (integerp (nth 1 args)) (>= (nth 1 args) 0))
+           (list st (list 0 (if (= (nth 0 args) 97) 228352 108)))
+           (refuse st "bad device ordinal" 400)))
+        ((in-p name (list "cuEventCreate" "cuStreamCreate" "cuStreamCreateWithPriority"))
+         (let ((h (new-handle st (if (equal name "cuEventCreate") "event" "stream"))))
+           (list (nth 0 h) (list 0 (nth 1 h)))))
+        ((in-p name (list "cuMemAlloc_v2" "cuMemHostAlloc"))
+         (if (or (not (integerp (nth 0 args))) (<= (nth 0 args) 0))
+           (refuse st "allocation of no bytes" (list 400 0))
+           (let ((p (get st "alloc-ptr")))
+             (list (put (add-alloc st p (nth 0 args)
+                                   (if (equal name "cuMemHostAlloc") "host" "dev"))
+                        "alloc-ptr" (+ p (* (+ (/ (nth 0 args) 65536) 1) 65536)))
+                   (list 0 p)))))
+        ((in-p name (list "cuMemFree_v2" "cuMemFreeHost"))
+         (let ((kind (if (equal name "cuMemFreeHost") "host" "dev")))
+           (if (alloc-at (get st "allocs") (nth 0 args) kind)
+             (list (free-alloc st (nth 0 args)) 0)
+             (refuse st (cat "free of a dead or interior pointer: " (str (nth 0 args))) 400))))
+        ((in-p name (list "cuEventDestroy_v2" "cuStreamDestroy_v2" "cuGraphDestroy"))
+         (let ((kind (cond ((equal name "cuEventDestroy_v2") "event")
+                           ((equal name "cuStreamDestroy_v2") "stream") (t "graph"))))
+           (if (live-p st (nth 0 args) kind)
+             (list (kill st (nth 0 args)) 0)
+             (refuse st (cat "destroy of a dead handle: " name) 400))))
+        ((or (c/starts-with-p name "cuMemcpy") (c/starts-with-p name "cuMemset"))
+         (mock-copy st name args))
+        ((c/starts-with-p name "cuGraph") (mock-graph-cu st name args))
+        (t (mock-cu3 st name args))))
+
+;; Stream, event and function calls.
+(def- mock-cu3 (st name args)
+  (cond ((in-p name (list "cuEventRecord" "cuStreamWaitEvent"))
+         (let ((ev (if (equal name "cuEventRecord") (nth 0 args) (nth 1 args)))
+               (s (if (equal name "cuEventRecord") (nth 1 args) (nth 0 args))))
+           (if (and (live-p st ev "event") (live-p st s "stream"))
+             (list st 0) (refuse st (cat "dead event or stream: " name) 400))))
+        ((equal name "cuEventElapsedTime")
+         (if (and (live-p st (nth 0 args) "event") (live-p st (nth 1 args) "event"))
+           (list st (list 0 1.25)) (refuse st "elapsed time of a dead event" 400)))
+        ((in-p name (list "cuEventQuery" "cuEventSynchronize"))
+         (if (live-p st (nth 0 args) "event")
+           (list st (or (get st "event-rc") 0)) (refuse st "dead event" 400)))
+        ((equal name "cuStreamSynchronize")
+         (cond ((= (nth 0 args) 0) (list st 0))
+               ((live-p st (nth 0 args) "stream") (list st 0))
+               (t (refuse st "sync of a dead stream" 400))))
+        ((equal name "cuStreamQuery")
+         (if (live-p st (nth 0 args) "stream")
+           (list st (or (get st "stream-query-rc") 0)) (refuse st "dead stream" 400)))
+        ((equal name "cuStreamGetCaptureInfo_v2")
+         (if (live-p st (nth 0 args) "stream")
+           (list st (list 0 (if (get st "capturing") 1 0) 7))
+           (refuse st "dead stream" 400)))
+        ((equal name "cuStreamEndCapture")
+         (if (live-p st (nth 0 args) "stream")
+           (let ((h (new-handle (put st "capturing" nil) "graph")))
+             (list (nth 0 h) (list 0 (nth 1 h))))
+           (refuse st "dead stream" 400)))
+        ((equal name "cuFuncSetAttribute")
+         (if (and (live-p st (nth 0 args) "fn") (= (nth 1 args) 8) (> (nth 2 args) 0)
+                  (<= (nth 2 args) 228352))
+           (list (put st "fn-smem" (put (or (get st "fn-smem") (map)) (str (nth 0 args))
+                                        (nth 2 args))) 0)
+           (refuse st "bad function attribute" 400)))
+        ((in-p name (list "cuFuncGetParamInfo" "cuKernelGetParamInfo"))
+         (cond ((not (live-p st (nth 0 args) "fn")) (refuse st "dead function" 400))
+               ((< (nth 1 args) (or (get (or (get st "fn-words") (map)) (str (nth 0 args))) 2))
+                (list st (list 0 (* (nth 1 args) 8) 8)))
+               (t (list st (list 1)))))
+        ((equal name "cuPointerGetAttribute") (mock-ptr-attr st args))
+        (t (refuse st (cat "unhandled driver call " name) 400))))
+
+;; Pointer attributes, answered from the allocation that holds the address.
+(def- mock-ptr-attr (st args)
+  (let ((a (alloc-holding (get st "allocs") (nth 1 args))))
+    (if (not a)
+      (list st (list 1))
+      (list st (list 0 (cond ((= (nth 0 args) 2) 2) ((= (nth 0 args) 9) 0)
+                             ((= (nth 0 args) 11) (nth 0 a)) (t (nth 1 a))))))))
+
+;; The live device allocation holding an address.
+(def- alloc-holding (xs p)
+  (cond ((null xs) nil)
+        ((and (nth 3 (car xs)) (equal (nth 2 (car xs)) "dev")
+              (>= p (nth 0 (car xs))) (< p (+ (nth 0 (car xs)) (nth 1 (car xs)))))
+         (car xs))
+        (t (alloc-holding (cdr xs) p))))
+
+;; Copies and fills, each bounded by the allocations it touches.
+(def- mock-copy (st name args)
+  (cond ((in-p name (list "cuMemcpyHtoD_v2" "cuMemcpyHtoDAsync_v2"))
+         (if (and (range-ok-p st (nth 0 args) (nth 2 args) "dev")
+                  (or (= (len args) 3) (live-p st (nth 3 args) "stream")))
+           (list (mem-write-host st (nth 0 args) (nth 1 args) (nth 2 args)) 0)
+           (refuse st (cat "upload leaves its allocation: " name " " (str args)) 400)))
+        ((in-p name (list "cuMemcpyDtoH_v2" "cuMemcpyDtoHAsync_v2"))
+         (if (and (range-ok-p st (nth 0 args) (nth 1 args) "dev")
+                  (or (= (len args) 2) (live-p st (nth 2 args) "stream")))
+           (list st (list 0 (mem-read st (nth 0 args) (/ (nth 1 args) 4))))
+           (refuse st (cat "download leaves its allocation: " name) 400)))
+        ((equal name "cuMemcpyDtoDAsync_v2")
+         (if (and (range-ok-p st (nth 0 args) (nth 2 args) "dev")
+                  (range-ok-p st (nth 1 args) (nth 2 args) "dev")
+                  (live-p st (nth 3 args) "stream"))
+           (list (mem-write st (nth 0 args) (mem-read st (nth 1 args) (/ (nth 2 args) 4))) 0)
+           (refuse st "device copy leaves its allocation" 400)))
+        (t (let ((bytes (if (equal name "cuMemsetD32Async") (* (nth 2 args) 4) (nth 2 args))))
+             (if (and (range-ok-p st (nth 0 args) bytes "dev")
+                      (live-p st (nth 3 args) "stream"))
+               (list (mem-clear st (nth 0 args) bytes) 0)
+               (refuse st (cat "fill leaves its allocation: " name " " (str args)) 400))))))
+
+;; Graph node queries and executable-graph updates.
+(def- mock-graph-cu (st name args)
+  (cond ((equal name "cuGraphGetNodes")
+         (if (live-p st (nth 0 args) "graph")
+           (list st (list 0 (map-nodes (get (or (get st "graph-nodes") (map))
+                                            (str (nth 0 args))))))
+           (refuse st "nodes of a dead graph" 400)))
+        ((c/starts-with-p name "cuGraphExec")
+         (if (and (live-p st (nth 0 args) "exec") (live-p st (nth 1 args) "node")
+                  (or (= (len args) 3) (live-p st (nth 3 args) "context")))
+           (list st 0) (refuse st (cat "dead graph exec or node: " name) 400)))
+        (t (let ((node (find-node st (nth 0 args))))
+             (cond ((or (not node) (not (live-p st (nth 0 args) "node")))
+                    (refuse st "dead graph node" 400))
+                   ((equal name "cuGraphNodeGetType") (list st (list 0 (nth 1 node))))
+                   ((and (not (equal name "cuGraphNodeGetType")) (nth-or4 node))
+                    (list st (list 0 (if (= (nth 1 node) 0)
+                                       (put (put (map) "func" (nth 2 node))
+                                            "params" (word-params (nth 3 node)))
+                                       (nth 3 node)))))
+                   ((equal name "cuGraphKernelNodeGetParams_v2")
+                    (list st (list 0 (put (put (map) "func" (nth 2 node))
+                                          "params" (list (list (+ (graph-base) 8))
+                                                         (list 3))))))
+                   ((equal name "cuGraphMemcpyNodeGetParams")
+                    (list st (list 0 (put (put (put (put (put (map) "src-type" 2)
+                                                         "dst-type" 2)
+                                                    "src-dev" (graph-base))
+                                                   "dst-dev" (+ (graph-base) 32768))
+                                          "width-bytes" 64))))
+                   ((equal name "cuGraphMemsetNodeGetParams")
+                    (list st (list 0 (put (put (put (put (put (map) "dst" (graph-base))
+                                                        "width" 16) "element-size" 4)
+                                                   "height" 1) "pitch" 64))))
+                   (t (refuse st (cat "unhandled graph call " name) 400)))))))
+
+;; Scripted body of a node record, or nil for the fixed nodes.
+(def- nth-or4 (node) (c/nth-or node 3))
+
+;; Node handles of a graph, in order.
+(def- map-nodes (xs) (if (null xs) nil (cons (nth 0 (car xs)) (map-nodes (cdr xs)))))
+
+;; A node record by handle, across the graphs the mock made.
+(def- find-node (st h)
+  (find-node-in (get st "graph-all") h))
+;; Worker for find-node.
+(def- find-node-in (gs h)
+  (if (null gs) nil (or (find-node-one (car gs) h) (find-node-in (cdr gs) h))))
+;; One graph's node list.
+(def- find-node-one (xs h)
+  (cond ((null xs) nil) ((= (nth 0 (car xs)) h) (car xs)) (t (find-node-one (cdr xs) h))))
+
+;; ---- NCCL and hooks ----
+
+;; Argument count of one NCCL call, or nil.
+(def- nccl-argc (name)
+  (let ((row (assoc name (list (cons "ncclGroupStart" 0) (cons "ncclGroupEnd" 0)
+                               (cons "ncclCommGetAsyncError" 1) (cons "ncclSend" 6)
+                               (cons "ncclRecv" 6) (cons "ncclAllGather" 6)
+                               (cons "ncclAllReduce" 7) (cons "ncclReduceScatter" 7)
+                               (cons "ncclBroadcast" 7)))))
+    (if row (cdr row) nil)))
+
+;; Bytes an NCCL count occupies. The mock's dtype-to-nccl keeps the wire dtype
+;; code, and point to point counts bytes directly.
+(def- nccl-bytes (count ndt) (* count (max2 1 (c/dtype-size ndt))))
+
+;; One NCCL call. A receive writes what a peer would have sent, so header and
+;; footer checks read real words rather than a canned download.
+(def- mock-nccl (st name args)
+  (cond ((get st "poisoned") (refuse st (cat "NCCL on a poisoned session: " name) 999))
+        ((not (integerp (nccl-argc name))) (refuse st (cat "unknown NCCL call " name) 400))
+        ((not (= (len args) (nccl-argc name))) (refuse st (cat "NCCL argument count: " name) 400))
+        ((in-p name (list "ncclGroupStart" "ncclGroupEnd")) (list st 0))
+        ((equal name "ncclCommGetAsyncError")
+         (if (live-p st (nth 0 args) "comm") (list st (list 0 0))
+             (refuse st "async error of a dead communicator" 400)))
+        ((in-p name (list "ncclSend" "ncclRecv"))
+         (if (and (range-ok-p st (nth 0 args) (nth 1 args) "dev") (> (nth 1 args) 0)
+                  (>= (nth 3 args) 0) (live-p st (nth 4 args) "comm")
+                  (live-p st (nth 5 args) "stream"))
+           (list (if (equal name "ncclRecv") (peer-write st (nth 0 args) (nth 1 args)) st) 0)
+           (refuse st (cat "point to point leaves its allocation: " (str args)) 400)))
+        (t (let* ((gather (equal name "ncclAllGather"))
+                  (comm (nth (if gather 4 5) args)) (s (nth (if gather 5 6) args))
+                  (bytes (nccl-bytes (nth 2 args) (nth 3 args))))
+             (if (and (range-ok-p st (nth 0 args) bytes "dev")
+                      (range-ok-p st (nth 1 args) bytes "dev")
+                      (live-p st comm "comm") (live-p st s "stream"))
+               (list st 0)
+               (refuse st (cat "collective leaves its allocation: " name " " (str args)) 400))))))
+
+;; What the peer sends: a transfer header for 32 bytes, a footer for 16.
+(def- peer-write (st addr bytes)
+  (cond ((= bytes 32) (mem-write st addr (list 1263949873 2 1 16 3 0 1 64)))
+        ((= bytes 16) (mem-write st addr (list 1263945265 3 16 0)))
+        (t st)))
+
+;; Hook argument counts. A hook that isn't listed here is a violation.
+(def- hook-argc (name)
+  (let ((row (assoc name
+               (list (cons "aux-forked?" 0) (cons "aux-saved-stream" 0) (cons "aux-stream" 0)
+                     (cons "can-drain" 0) (cons "cap-origin-id" 0) (cons "cap-origin-sid" 0)
+                     (cons "cap-origin-stream" 0) (cons "cap-rejoin-event" 0)
+                     (cons "capture-check-poison" 1) (cons "capture-stuck?" 0)
+                     (cons "cg-patch-node-set" 0) (cons "cu-context" 0)
+                     (cons "cu-has-priority-streams?" 0) (cons "cublas-set-stream" 1)
+                     (cons "cuda-capture-slots" 1) (cons "cuda-sync" 0)
+                     (cons "defer-stuck-handle" 1) (cons "dist-fence" 2)
+                     (cons "dist-get-group" 1) (cons "dist-groups" 0)
+                     (cons "dist-nccl-launch" 9) (cons "dist-nccl-preflight" 7)
+                     (cons "dist-p2p-group" 1) (cons "dlpack-active?" 0)
+                     (cons "dlpack-saved-stream" 0) (cons "dma-cap-ar-rmsnorm" 6)
+                     (cons "dma-cap-coll" 6) (cons "dma-cap-rmsnorm-fallback" 10)
+                     (cons "dma-rmsnorm-ready?" 1) (cons "dma-sync-all" 0)
+                     (cons "dtype-to-nccl" 1) (cons "has-user-streams!" 1)
+                     (cons "has-user-streams?" 0) (cons "llama3-ar-exact" 3)
+                     (cons "llama3-compute" 2) (cons "llama3-default-splits" 3)
+                     (cons "llama3-embed" 1) (cons "llama3-ensure-module" 0)
+                     (cons "llama3-final-head" 3) (cons "llama3-gemm-launch" 5)
+                     (cons "llama3-metadata-step" 1) (cons "llama3-model" 0)
+                     (cons "llama3-model-put!" 1) (cons "nccl-abort-comm" 1)
+                     (cons "nccl-abort-groups" 1) (cons "nccl-before-launch" 1)
+                     (cons "nccl-p2p-ready" 0) (cons "nccl-track-fallback" 1)
+                     (cons "nvfp4-aux-stream" 0) (cons "os-error" 1)
+                     (cons "p2p-ar-eligible?" 3) (cons "p2p-ar-launch" 5)
+                     (cons "p2p-poll-cu" 2) (cons "paged-attn-on-stream-free" 1)
+                     (cons "plan-join-async-all" 0) (cons "query-sms" 0)
+                     (cons "rt-stream-set!" 1) (cons "safetensors-ensure-module" 0)
+                     (cons "safetensors-file" 1) (cons "safetensors-loaded-add" 1)
+                     (cons "safetensors-quant" 10) (cons "safetensors-upload" 2)
+                     (cons "side-streams" 0) (cons "stream-freeing" 2)
+                     (cons "streams-on-sync" 1) (cons "stream-synced" 1)
+                     (cons "track-detach" 1) (cons "track-done" 1) (cons "track-stream" 2)
+                     (cons "w4t-ensure-module" 0) (cons "w4t-pack" 6)))))
+    (if row (cdr row) nil)))
+
+;; One cross-module hook. Streams a hook names have to be live, and the
+;; collective hook checks both ranges the way the driver would.
+(def- mock-hook (st name args)
+  (cond ((not (integerp (hook-argc name))) (refuse st (cat "unknown hook " name) nil))
+        ((not (= (len args) (hook-argc name)))
+         (refuse st (cat "hook argument count: " name " " (str (len args))) nil))
+        ((equal name "llama3-model")
+         (list st (current-model st)))
+        ((in-p name (list "dist-get-group" "dist-p2p-group"))
+         (if (and (integerp (nth 0 args)) (>= (nth 0 args) 0) (< (nth 0 args) 16))
+           (list st (mock-group st (nth 0 args)))
+           (list st (c/kv-err "ERR_INVALID_ARG" "invalid process group"))))
+        ((equal name "dist-groups") (list st (list (mock-group st 0))))
+        ((equal name "dtype-to-nccl")
+         (list st (if (and (>= (nth 0 args) 0) (<= (nth 0 args) 9)) (nth 0 args) -1)))
+        ((equal name "query-sms") (list st 108))
+        ((equal name "llama3-default-splits") (list st 2))
+        ((equal name "safetensors-file") (list st (mock-file)))
+        ((equal name "cu-context") (list st (get st "ctx")))
+        ((equal name "can-drain")
+         (list st (and (not (get st "poisoned")) (not (get st "capturing"))
+                       (not (get st "capture-stuck")))))
+        ((equal name "capture-stuck?") (list st (get st "capture-stuck")))
+        ((equal name "cap-origin-stream") (list st (get st "stream")))
+        ((equal name "cap-origin-id") (list st 7))
+        ((equal name "cap-origin-sid") (list st 0))
+        ;; Queued kernel writes land when the stream drains, not before.
+        ((equal name "cuda-sync")
+         (let ((w (get st "pending")))
+           (list (if w (put (mem-write st (car w) (cdr w)) "pending" nil) st) 0)))
+        ((in-p name (list "os-error" "paged-attn-on-stream-free")) (list st 0))
+        ((equal name "llama3-model-put!") (mock-model-put st (nth 0 args)))
+        ;; The head's argmax leaves token 9 where the step reads its result.
+        ((equal name "llama3-final-head")
+         (list (mem-write st (+ (model-base) 1048576) (list 9)) (c/kv-ok "")))
+        ((equal name "has-user-streams!") (list (put st "user-streams" t) t))
+        ((equal name "has-user-streams?") (list st (get st "user-streams")))
+        ((equal name "rt-stream-set!")
+         (if (live-p st (nth 0 args) "stream")
+           (list (put st "stream" (nth 0 args)) t)
+           (refuse st "activating a dead stream" nil)))
+        ((equal name "dist-nccl-launch") (mock-dist-launch st args))
+        ((equal name "p2p-poll-cu")
+         (if (live-p st (nth 0 args) "stream") (list st (get st "poll-fails"))
+             (refuse st "polling a dead stream" t)))
+        ((in-p name (list "llama3-gemm-launch" "dist-nccl-preflight"
+                          "nccl-before-launch" "llama3-ensure-module"
+                          "w4t-ensure-module" "safetensors-ensure-module"
+                          "safetensors-upload" "safetensors-quant" "w4t-pack"
+                          "llama3-compute" "llama3-embed"
+                          "llama3-metadata-step" "cuda-capture-slots"))
+         (list st (c/kv-ok "")))
+        ((in-p name (list "nccl-p2p-ready" "dma-sync-all" "dma-rmsnorm-ready?"
+                          "plan-join-async-all" "dist-fence" "dma-cap-rmsnorm-fallback"
+                          "cu-has-priority-streams?"))
+         (list st t))
+        ((in-p name (list "dma-cap-coll" "dma-cap-ar-rmsnorm")) (list st 0))
+        (t (list st nil))))
+
+;; The model as the Llama-3 module would report it.
+(def- current-model (st)
+  (or (get st "model") (put (mock-model) "layer" (list (mock-layer 0) (mock-layer 1)))))
+
+;; Merges fields into the model and keeps the update for the test to read.
+(def- mock-model-put (st fields)
+  (list (put (put st "model" (map-merge (current-model st) fields))
+             "model-puts" (append (get st "model-puts") (list fields))) nil))
+
+;; The distribution module's collective, bounded on both sides. Kind decides
+;; which side carries the whole tensor.
+(def- mock-dist-launch (st args)
+  (let* ((pg (nth 0 args)) (kind (nth 1 args)) (bytes (nccl-bytes (nth 4 args) (nth 5 args)))
+         (world (c/mget pg "world-size" 0))
+         (in (if (= kind 3) (* bytes world) bytes))
+         (out (if (= kind 2) (* bytes world) bytes)))
+    (if (and (> (nth 4 args) 0) (range-ok-p st (nth 2 args) in "dev")
+             (range-ok-p st (nth 3 args) out "dev") (live-p st (nth 8 args) "stream"))
+      (list st (c/kv-ok ""))
+      (refuse st (cat "distribution collective leaves its allocation: " (str args))
+              (c/kv-err "ERR_DIST_NCCL" "bad range")))))
+
+;; Starts a mock and returns its context.
+(def- start-mock () (!io !dyn !ffi !actors)
+  (put (map) "__pid" (spawn mock (list (mock-new)))))
+
+;; Direct mock request.
+(def- ask (ctx op args) (!io !dyn !ffi !actors)
+  (send (get ctx "__pid") (cons (self) (list op args))) (recv))
+
+;; New tensor as a wire string.
+(def- tensor! (ctx dt n) (!io !dyn !ffi !actors)
+  (str (ask ctx "test-tensor" (list dt n))))
+
+;; Several tensors.
+(def- tensors! (ctx dt n count) (!io !dyn !ffi !actors)
+  (if (= count 0) nil (cons (tensor! ctx dt n) (tensors! ctx dt n (- count 1)))))
+
+;; Tensors from (dtype numel) specs.
+(def- specs! (ctx xs) (!io !dyn !ffi !actors)
+  (if (null xs) nil
+      (cons (tensor! ctx (nth 0 (car xs)) (nth 1 (car xs))) (specs! ctx (cdr xs)))))
+
+;; Records a failure by name.
+(def- check (ctx name ok) (!io !dyn !ffi !actors)
+  (if ok t (progn (print (cat "FAIL " name)) (ask ctx "test-set" (list "failed" t)) nil)))
+
+;; Dispatch and check success.
+(def- ok! (ctx verb args) (!io !dyn !ffi !actors)
+  (let ((r (k/cuda-kv-try-dispatch ctx verb args)))
+    (if (and (pairp r) (eq (car r) 'ok)) r
+        (progn (print (cat "FAIL ok " verb " " (str r)))
+               (ask ctx "test-set" (list "failed" t)) r))))
+
+;; Dispatch and check an error, optionally by code.
+(def- err! (ctx verb args) (!io !dyn !ffi !actors)
+  (let ((r (k/cuda-kv-try-dispatch ctx verb args)))
+    (check ctx (cat "err " verb) (and (pairp r) (eq (car r) 'err))) r))
+
+;; Spaces to commas, so a reply can be split with the CSV helper.
+(def- join-csv (s) (join-csv-go s 0 ""))
+;; Worker for join-csv.
+(def- join-csv-go (s i acc)
+  (if (>= i (len s)) acc
+      (join-csv-go s (+ i 1) (cat acc (if (= (byte s i) 32) "," (sub s i (+ i 1)))))))
+
+;; Error code of a result.
+(def- code (r) (if (c/kv-err-p r) (c/rterr-code (cdr r)) ""))
+
+;; Names of the kernels launched so far, in order.
+(def- launched (ctx) (!io !dyn !ffi !actors)
+  (launched-go (ask ctx "test-log" nil) nil))
+
+;; Worker for launched. Launch records hold handles, so names come from the
+;; load and lookup records that preceded them is unreliable; the mock logs
+;; the function handle and the test resolves it through test-get.
+(def- launched-go (xs acc)
+  (if (null xs) (reverse acc)
+      (launched-go (cdr xs) (if (equal (car (car xs)) "launch")
+                              (cons (car xs) acc) acc))))
+
+;; Last launch record.
+(def- last-launch (ctx) (!io !dyn !ffi !actors)
+  (let ((xs (launched ctx))) (if (null xs) nil (nth (- (len xs) 1) xs))))
+
+;; Entry name of a launch record.
+(def- launch-name (ctx rec) (!io !dyn !ffi !actors)
+  (let ((info (get (or (ask ctx "test-get" (list "fn-info")) (map)) (str (nth 1 rec)))))
+    (if info (nth 1 info) "")))
+;; Runs an attention verb for each (scale . bits) row and checks the scale
+;; that launch argument i carries, against the bits the C handler computes.
+(def- check-scales (ctx verb before after i rows) (!io !dyn !ffi !actors)
+  (if (null rows) t
+      (let ((s (car (car rows))))
+        (ok! ctx verb (append before (cons s after)))
+        (check ctx (cat verb " scale " s)
+               (= (f64->f32-bits (nth 1 (nth i (nth 10 (last-launch ctx))))) (cdr (car rows))))
+        (check-scales ctx verb before after i (cdr rows)))))
+;; Quantized KV happy paths, geometry and errors.
+(def- test-kvq (ctx) (!io !dyn !ffi !actors)
+  (let ((w (specs! ctx (list (list 8 256) (list 8 256) (list 9 4096) (list 9 4096)
+                             (list 0 64) (list 0 64) (list 2 4)))))
+    (ok! ctx "PAGED_KV_WRITE_INT8" (append w (list "1" "64" "16")))
+    (check ctx "kvq write launch"
+           (and (equal (launch-name ctx (last-launch ctx)) "alien_paged_kv_write_int8_d64")
+                (= (nth 2 (last-launch ctx)) 1) (= (nth 5 (last-launch ctx)) 128)))
+    (ok! ctx "PAGED_KV_WRITE_FP8" (append w (list "1" "64" "16"))))
+  (let ((d (specs! ctx (list (list 8 128) (list 8 128) (list 9 4096) (list 9 4096)
+                             (list 0 64) (list 0 64) (list 2 64) (list 2 1)))))
+    (ok! ctx "PAGED_ATTN_DECODE_INT8"
+         (append d (list "1" "2" "1" "64" "16" "4" "0.125")))
+    (check ctx "kvq decode entry"
+           (equal (launch-name ctx (last-launch ctx)) "alien_kvq_decode_int8_bf16_sf32_mma_d64"))
+    (ok! ctx "PAGED_ATTN_DECODE_FP8"
+         (append d (list "1" "2" "1" "64" "16" "4" "0.125" "1" "32")))
+    ;; Single times single: 0.001 catches a double constant, 0.01 a double scale.
+    (let ((xs (append d (list "1" "2" "1" "64" "16" "4")))
+          (rows (list (cons "0.001" 985471184) (cons "0.01" 1013735171))))
+      (check-scales ctx "PAGED_ATTN_DECODE_INT8" xs nil 20 rows)
+      (check-scales ctx "PAGED_ATTN_DECODE_FP8" xs nil 20 rows)))
+  (let ((d (specs! ctx (list (list 0 256) (list 0 256) (list 9 8192) (list 9 8192)
+                             (list 7 64) (list 7 64) (list 2 64) (list 2 1)))))
+    (ok! ctx "PAGED_ATTN_DECODE_INT8"
+         (append d (list "1" "2" "1" "128" "16" "4" "0.125" "1")))
+    (check ctx "kvq split reduce"
+           (equal (launch-name ctx (last-launch ctx)) "alien_kvq_reduce_f32")))
+  (let ((r (ok! ctx "PAGED_KV_QUANT_PLAN" (list "fp8" "bf16" "2" "8" "2" "128" "64"))))
+    (check ctx "kvq plan reply" (stringp (cdr r))))
+  (err! ctx "PAGED_KV_QUANT_PLAN" (list "fp8" "bf16" "0" "8" "2" "128" "64"))
+  (err! ctx "PAGED_KV_WRITE_INT8" nil))
+
+;; Stream pool, events, collectives and capture state.
+(def- test-streams (ctx) (!io !dyn !ffi !actors)
+  (let ((s (cdr (ok! ctx "STREAM_CREATE" (list "-1"))))
+        (e (cdr (ok! ctx "EVENT_CREATE" (list "2"))))
+        (e2 (cdr (ok! ctx "EVENT_CREATE" nil))))
+    (ok! ctx "STREAM_SET" (list s))
+    (check ctx "active stream" (equal (cdr (ok! ctx "STREAM_GET" nil)) s))
+    (ok! ctx "EVENT_RECORD" (list e s))
+    (ok! ctx "STREAM_WAIT_EVENT" (list "0" e))
+    (ok! ctx "EVENT_RECORD" (list e2 "0"))
+    (ok! ctx "EVENT_SYNC" (list e))
+    (check ctx "elapsed" (equal (cdr (ok! ctx "EVENT_ELAPSED_MS" (list e e2))) "1.250000"))
+    (ok! ctx "STREAM_SYNC" (list s))
+    (test-collectives ctx)
+    (ok! ctx "NCCL_COMM_SYNC" nil)
+    (ask ctx "test-set" (list "capturing" t))
+    (ok! ctx "STREAM_CAP_SET" (list s))
+    (err! ctx "NCCL_ALLREDUCE_ASYNC" (list "0" "1" "1" "sum" "0" "0"))
+    (ask ctx "test-set" (list "capturing" nil))
+    (ok! ctx "EVENT_FREE" (list e))
+    (ok! ctx "STREAM_FREE" (list s)))
+  (err! ctx "STREAM_SET" (list "15"))
+  (err! ctx "EVENT_SYNC" (list "63")))
+
+;; Single, bucket and capture collectives.
+(def- test-collectives (ctx) (!io !dyn !ffi !actors)
+  (let* ((a (tensor! ctx 0 16)) (b (tensor! ctx 0 16)) (c32 (tensor! ctx 0 32))
+         (d (tensor! ctx 0 16)) (e (tensor! ctx 0 16)))
+    (ok! ctx "NCCL_ALLREDUCE_ASYNC" (list "0" a b "sum" "0" "0"))
+    (ok! ctx "NCCL_ALLGATHER_ASYNC" (list "0" a c32 "0" "0"))
+    (ok! ctx "NCCL_REDUCESCATTER_ASYNC" (list "0" c32 b "max" "0" "0"))
+    (ok! ctx "NCCL_BROADCAST_ASYNC" (list "0" a b "1" "0" "0"))
+    (ok! ctx "NCCL_BUCKET_ALLREDUCE_ASYNC"
+         (list "0" "sum" "0" "0" "2" (cat a "," d)))
+    (check ctx "bucket pack geometry"
+           (let ((l (last-launch ctx)))
+             (or (equal (launch-name ctx l) "alien_bucket_unpack_u64")
+                 (equal (launch-name ctx l) "alien_bucket_unpack_u32"))))
+    (ok! ctx "NCCL_BUCKET_ALLREDUCE_OUT_ASYNC"
+         (list "0" "sum" "0" "0" "2" a d b e))
+    (ok! ctx "NCCL_BUCKET_ALLGATHER_ASYNC" (list "0" "0" "0" "1" a c32))
+    (ok! ctx "NCCL_BUCKET_REDUCESCATTER_ASYNC"
+         (list "0" "sum" "0" "0" "1" c32 b))
+    (check ctx "capture nccl"
+           (equal (cdr (ok! ctx "NCCL_ALLREDUCE_CAPTURE" (list "0" a b "sum"))) "nccl"))
+    (ok! ctx "NCCL_ALLGATHER_CAPTURE" (list "0" a c32))
+    (ok! ctx "NCCL_REDUCESCATTER_CAPTURE" (list "0" c32 b "sum"))
+    (err! ctx "NCCL_ALLREDUCE_ASYNC" (list "0" a c32 "sum" "0" "0"))
+    (err! ctx "NCCL_BUCKET_ALLREDUCE_ASYNC" (list "0" "bad" "0" "0" "1" a)))
+  (let ((xs (specs! ctx (list (list 8 128) (list 8 64) (list 8 128)))))
+    (ok! ctx "NCCL_ALLREDUCE_RMSNORM_CAPTURE"
+         (list "0" (nth 0 xs) "0" (nth 1 xs) (nth 2 xs) "2" "64" "0.001"))
+    ;; C checks errno here, so an epsilon that underflows is a parse error.
+    (fails! ctx "rmsnorm epsilon underflow"
+            (k/cuda-kv-try-dispatch ctx "NCCL_ALLREDUCE_RMSNORM_CAPTURE"
+              (list "0" (nth 0 xs) "0" (nth 1 xs) (nth 2 xs) "2" "64" "1e-400"))
+            "ERR_PARSE" "invalid eps")))
+
+;; Graph scan, retarget, commit and the refusals around them.
+(def- test-graph (ctx) (!io !dyn !ffi !actors)
+  (let* ((g (ask ctx "test-graph" nil)) (buf (nth 2 g))
+         (d (list (put (put (put (put (map) "base" buf) "span" 65536)
+                         "limit" 65536) "cand" t)))
+         (p (graph/cuda-cg-patch-create ctx (nth 0 g) d)))
+    (check ctx "graph patch" (mapp p))
+    (if p (progn
+      (check ctx "graph sites" (= (len (get p "sites")) 4))
+      (check ctx "graph ptr" (graph/cuda-cg-patch-ptr-device-p ctx p buf 64))
+      (check ctx "graph ptr past end" (not (graph/cuda-cg-patch-ptr-device-p ctx p buf 65537)))
+      (check ctx "graph ptr zero" (not (graph/cuda-cg-patch-ptr-device-p ctx p 0 64)))
+      (check ctx "graph retarget zero" (not (graph/cuda-cg-patch-retarget p 0 0)))
+      (let ((q (graph/cuda-cg-patch-retarget p 0 (+ buf 4096))))
+        (check ctx "graph retarget" (and q (= (pvec-ref (get q "cur") 0) (+ buf 4096))))
+        (check ctx "graph commit needs an exec"
+               (not (nth 1 (graph/cuda-cg-patch-commit! ctx q 0))))
+        (if q (check ctx "graph commit"
+                     (nth 1 (graph/cuda-cg-patch-commit! ctx q (nth 1 g))))))
+      (graph/cuda-cg-patch-free! ctx p)))
+  (check ctx "graph refusal" (not (graph/cuda-cg-patch-create ctx 0 nil)))))
+
+;; Mamba-2 verbs.
+(def- test-m2 (ctx) (!io !dyn !ffi !actors)
+  (ok! ctx "M2_PREPARE" nil)
+  (ok! ctx "M2_CONV1D_SILU_PREFILL"
+       (append (tensors! ctx 8 8192 5) (list "1" "64" "64" "64" "0" "0")))
+  (check ctx "m2 conv entry"
+         (equal (launch-name ctx (last-launch ctx)) "m2_conv1d_silu_prefill_z0"))
+  (ok! ctx "M2_CONV1D_SILU_STEP"
+       (append (tensors! ctx 8 8192 5) (list "1" "64" "64" "0")))
+  (ok! ctx "M2_SSD_SCAN_PREFILL"
+       (append (specs! ctx (list (list 8 8192) (list 8 8192) (list 8 64) (list 8 64)
+                                 (list 8 64) (list 0 8192) (list 8 8192)))
+               (list "1" "2" "2" "16" "16" "1" "2" "0" "0")))
+  (ok! ctx "M2_GROUP_RMSNORM_GATED"
+       (append (tensors! ctx 8 4096 4) (list "2" "64" "2" "64" "0" "0.001")))
+  (err! ctx "M2_GROUP_RMSNORM_GATED"
+        (append (tensors! ctx 8 4096 4) (list "2" "64" "2" "64" "0" "1e-400")))
+  (ok! ctx "M2_SSD_STEP"
+       (append (specs! ctx (list (list 8 8192) (list 8 8192) (list 8 64) (list 8 64)
+                                 (list 8 64) (list 8 64) (list 0 8192) (list 8 8192)))
+               (list "0" "0" "1" "2" "16" "16" "1" "64" "0" "0" "0.001")))
+  (ok! ctx "M2_RELU2_BF16" (append (tensors! ctx 8 64 2) (list "16")))
+  (ok! ctx "M2_NOPE_KV_WRITE_BF16"
+       (append (specs! ctx (list (list 8 8192) (list 2 64) (list 8 8192)
+                                 (list 8 8192) (list 8 8192)))
+               (list "1" "2" "1" "64" "16")))
+  (ok! ctx "M2_NOPE_PREFILL_QKV_BF16"
+       (append (specs! ctx (list (list 8 8192) (list 2 64) (list 8 8192) (list 8 8192)
+                                 (list 8 8192) (list 8 8192) (list 8 8192)))
+               (list "1" "2" "2" "1" "64" "16")))
+  (ok! ctx "M2_BHSD_TO_BSD_BF16"
+       (append (tensors! ctx 8 4096 2) (list "1" "2" "2" "64")))
+  (ok! ctx "M2_STEP_PREP"
+       (append (tensors! ctx 2 64 4) (list "2" "4" (tensor! ctx 2 4))))
+  (ok! ctx "M2_BF16_GEMV" (append (tensors! ctx 8 8192 3) (list "8" "64")))
+  (err! ctx "M2_BF16_GEMV" (append (tensors! ctx 8 8192 3) (list "8" "63"))))
+
+;; Grammar and direct conv1d.
+(def- test-grammar-c1d (ctx) (!io !dyn !ffi !actors)
+  (ok! ctx "GRAMMAR_PREPARE" nil)
+  (let ((xs (specs! ctx (list (list 0 4096) (list 2 64) (list 3 4096)
+                              (list 2 64) (list 2 4)))))
+    (ok! ctx "GRAMMAR_APPLY_MASK_F32"
+         (list (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) "2" "256" "4" "8" (nth 4 xs))))
+  (let ((xs (specs! ctx (list (list 8 4096) (list 2 64) (list 3 4096)
+                              (list 2 64) (list 2 4)))))
+    (ok! ctx "GRAMMAR_APPLY_MASK_BF16"
+         (list (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) "2" "256" "4" "8" (nth 4 xs))))
+  (let ((xs (tensors! ctx 2 8192 5)))
+    (ok! ctx "GRAMMAR_ADVANCE_STATE"
+         (list (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) "2" "256" "4" "8" (nth 4 xs)))
+    (ok! ctx "GRAMMAR_DECODE_FEED" (append xs (list "2" "16")))
+    (ok! ctx "GRAMMAR_SET_STATES" (list (nth 0 xs) "0,1,2" "4"))
+    (ok! ctx "GRAMMAR_CHECK_ERR" (list (nth 4 xs))))
+  (err! ctx "GRAMMAR_SET_STATES" (list "1" "9" "4"))
+  (ok! ctx "C1D_PREPARE" nil)
+  (let ((xs (tensors! ctx 0 262144 12)))
+    (ok! ctx "C1D_CONV"
+         (append xs (list "64" "64" "64" "64" "3" "1" "1" "64" "1" "3"))))
+  (let ((xs (tensors! ctx 0 262144 11)))
+    (ok! ctx "C1D_RES" (append xs (list "64" "96" "3" "1" "1"))))
+  (let ((xs (tensors! ctx 0 262144 2)))
+    (ok! ctx "C1D_WATTN" (append xs (list "16" "2" "8" "0.125"))))
+  (let ((xs (tensors! ctx 0 65536 4)))
+    (ok! ctx "C1D_FINAL" (list (nth 0 xs) (nth 1 xs) "16" "64" (nth 2 xs) (nth 3 xs))))
+  (test-c1d-scale ctx))
+
+;; C1D_WATTN takes any finite positive single as its scale.
+(def- test-c1d-scale (ctx) (!io !dyn !ffi !actors)
+  (let ((xs (tensors! ctx 0 262144 2)))
+    (err! ctx "C1D_WATTN" (append xs (list "0" "2" "8" "0.125")))
+    (ok! ctx "C1D_WATTN" (append xs (list "16" "2" "8" "3.2e38")))
+    (ok! ctx "C1D_WATTN" (append xs (list "16" "2" "8" "3.4028234663852886e38")))
+    (check ctx "c1d scale stays FLT_MAX"
+           (= (f64->f32-bits (nth 1 (nth 5 (nth 10 (last-launch ctx))))) 2139095039))
+    (err! ctx "C1D_WATTN" (append xs (list "16" "2" "8" "3.4028234663852889e38")))
+    (err! ctx "C1D_WATTN" (append xs (list "16" "2" "8" "1e39")))
+    (err! ctx "C1D_WATTN" (append xs (list "16" "2" "8" "1e-400")))
+    (err! ctx "C1D_WATTN" (append xs (list "16" "2" "8" "0")))))
+
+;; DeltaNet norms, attention and MoE.
+(def- test-dn (ctx) (!io !dyn !ffi !actors)
+  (ok! ctx "DN_PREPARE" nil)
+  (ok! ctx "DN_ADD_ZCRMSNORM_BF16"
+       (append (tensors! ctx 8 8192 5) (list "2" "64" "0.001")))
+  (ok! ctx "DN_ADD_GATED_SHARED_ZCRMSNORM_BF16"
+       (append (tensors! ctx 8 8192 8) (list "2" "64" "0.001")))
+  (ok! ctx "DN_CONV1D_SILU_DECODE"
+       (append (specs! ctx (list (list 8 8192) (list 8 8192) (list 8 8192)
+                                 (list 8 8192) (list 2 64)))
+               (list "1" "1" "2" "32" "32" "4")))
+  (ok! ctx "DN_CONV1D_SILU_PREFILL"
+       (append (tensors! ctx 8 32768 4) (list "1" "2" "1" "2" "32" "32" "4" "0")))
+  (ok! ctx "DN_RECURRENCE_STEP"
+       (append (specs! ctx (list (list 8 8192) (list 8 8192) (list 8 64) (list 8 64)
+                                 (list 0 32768) (list 8 8192) (list 2 64)))
+               (list "1" "1" "1" "2" "32" "32" "0")))
+  (ok! ctx "DN_GATED_RMSNORM_BF16"
+       (append (tensors! ctx 8 8192 4) (list "2" "1" "2" "32" "32" "0.001")))
+  (test-dn-attn ctx)
+  (test-dn-moe ctx)
+  (err! ctx "DN_RECURRENCE_STEP" nil))
+
+;; DeltaNet attention verbs.
+(def- test-dn-attn (ctx) (!io !dyn !ffi !actors)
+  (let ((xs (specs! ctx (list (list 8 8192) (list 8 64) (list 8 64) (list 0 64)
+                              (list 0 64) (list 2 64) (list 8 8192)
+                              (list 8 4096) (list 8 4096)))))
+    (ok! ctx "DN_GATED_QKNORM_PROPE_KV_DECODE"
+         (append xs (list "1" "2" "1" "64" "32" "16" "0.001"))))
+  (let ((xs (specs! ctx (list (list 8 16384) (list 8 64) (list 8 64) (list 0 64)
+                              (list 0 64) (list 2 64) (list 8 8192)
+                              (list 8 4096) (list 8 4096)))))
+    (ok! ctx "DN_GATED_QKNORM_PROPE_KV_PREFILL"
+         (append xs (list "1" "2" "2" "1" "64" "32" "16" "0.001"))))
+  (let ((xs (specs! ctx (list (list 8 8192) (list 8 8192) (list 8 4096) (list 8 4096)
+                              (list 2 64) (list 2 64) (list 0 8192) (list 0 64)
+                              (list 0 64) (list 8 8192)))))
+    (ok! ctx "DN_PAGED_ATTN_GATED_DECODE"
+         (append xs (list "1" "2" "1" "64" "16" "4" "2" "0.125")))
+    (check ctx "dn reduce" (equal (launch-name ctx (last-launch ctx)) "dn_pa_reduce_gate_bf16")))
+  (let ((xs (specs! ctx (list (list 8 16384) (list 8 16384) (list 8 4096)
+                              (list 8 4096) (list 2 64) (list 8 16384)))))
+    (ok! ctx "DN_CAUSAL_ATTN_GATED_PREFILL"
+         (append xs (list "1" "16" "2" "1" "64" "16" "4" "0.125")))))
+
+;; DeltaNet routing, W4 experts and loading.
+(def- test-dn-moe (ctx) (!io !dyn !ffi !actors)
+  (ok! ctx "DN_MOE_ROUTER_GEMV_BF16"
+       (append (specs! ctx (list (list 8 8192) (list 8 8192) (list 0 64)))
+               (list "2" "4" "64")))
+  (ok! ctx "DN_MOE_ROUTE_TOPK"
+       (append (specs! ctx (list (list 0 64) (list 2 64) (list 0 64)))
+               (list "2" "4" "2" "1")))
+  (ok! ctx "DN_MOE_GROUP" (append (tensors! ctx 2 64 3) (list "2" "4" "2")))
+  (ok! ctx "DN_MOE_W4_GATE_UP_SILU"
+       (append (specs! ctx (list (list 8 8192) (list 3 65536) (list 0 4096)
+                                 (list 2 64)))
+               (list "0" "0" (tensor! ctx 8 8192) "2" "128" "128" "2" "2")))
+  (ok! ctx "DN_MOE_W4_DOWN_ACC"
+       (append (specs! ctx (list (list 8 8192) (list 3 65536) (list 0 4096)
+                                 (list 2 64) (list 0 64)))
+               (list "0" "0" "0" (tensor! ctx 8 8192) "2" "128" "128" "2" "2")))
+  (ok! ctx "DN_LOAD_MOE_LAYER_W4"
+       (append (list "1" "0" "1" "128" "128")
+               (specs! ctx (list (list 3 65536) (list 0 4096)
+                                 (list 3 65536) (list 0 4096))))))
+
+;; Serving preparation and attention.
+(def- test-sv (ctx) (!io !dyn !ffi !actors)
+  (ok! ctx "SV_PREPARE" nil)
+  (let ((x (specs! ctx (list (list 2 64) (list 2 64) (list 2 64) (list 2 64)
+                             (list 2 64) (list 2 64) (list 2 64) (list 2 64)
+                             (list 2 64) (list 2 64) (list 2 4096) (list 0 4096)
+                             (list 0 4096) (list 2 64) (list 2 64) (list 0 4096)
+                             (list 0 4096) (list 2 64) (list 2 64) (list 2 4096)
+                             (list 2 64)))))
+    (ok! ctx "SV_PREP"
+         (append (list "0" "16" "2" "2" "0" "0") (c/take-n x 11)
+                 (list "16" "8") (list (nth 11 x) (nth 12 x)) (list "32" "64")
+                 (c/take-n (c/drop-n x 13) 7) (list "16" (nth 20 x)))))
+  (ok! ctx "SV_RMSNORM"
+       (append (specs! ctx (list (list 8 4096) (list 2 64) (list 8 64) (list 8 4096)))
+               (list "2" "64" "0.001")))
+  (let ((x (specs! ctx (list (list 0 4096) (list 0 4096) (list 2 64) (list 8 4096)
+                             (list 8 4096) (list 8 4096) (list 8 4096) (list 8 4096)))))
+    (ok! ctx "SV_ROPE_KV"
+         (append (list (tensor! ctx 8 8192) "2" "2" "1" "64") x)))
+  (test-sv-attn ctx)
+  (test-sv-rest ctx))
+
+;; Serving attention, sampling and acceptance.
+(def- test-sv-attn (ctx) (!io !dyn !ffi !actors)
+  (let ((q (tensor! ctx 8 128)) (k (tensor! ctx 8 4096)) (v (tensor! ctx 8 4096))
+        (bt (tensor! ctx 2 64)) (a (tensor! ctx 2 64)) (b (tensor! ctx 2 64))
+        (ws (tensor! ctx 0 65536)) (n (tensor! ctx 2 64)) (o (tensor! ctx 8 128)))
+    (ok! ctx "SV_ATTN"
+         (list "bf16" q k v "0" "0" bt "4" a b "2" "1" "64" "0.125" "4" "1" "2"
+               ws n o))
+    (check ctx "sv attn entry" (equal (launch-name ctx (last-launch ctx)) "sv_attn_bf16_d64"))
+    ;; Double times double: 0.001 catches a single scale, 0.1 a single constant
+    ;; and 0.01 both together.
+    (check-scales ctx "SV_ATTN" (list "bf16" q k v "0" "0" bt "4" a b "2" "1" "64")
+                  (list "4" "1" "2" ws n o) 11
+                  (list (cons "0.001" 985471184) (cons "0.1" 1041480547)
+                        (cons "0.01" 1013735172))))
+  (ok! ctx "SV_SAMPLE"
+       (list (tensor! ctx 0 4096) "2" "256" "0" "0" "0" "0" "0" "0" "0" "256" "0"
+             (tensor! ctx 2 64) "1" "0"))
+  (let ((x (tensors! ctx 2 4096 12)))
+    (ok! ctx "SV_SPEC_ACCEPT"
+         (append (list "0" "2" "2" "256") (c/take-n x 5) (list "0" "0" "0")
+                 (list (nth 5 x) "16") (c/take-n (c/drop-n x 6) 3)))))
+
+;; W4, host transfers, argmax and LoRA.
+(def- test-sv-rest (ctx) (!io !dyn !ffi !actors)
+  (ok! ctx "SV_W4_GEMM"
+       (append (specs! ctx (list (list 8 4096) (list 3 2048) (list 0 128)))
+               (list "0" (tensor! ctx 8 4096) "0" "0" "1" "128" "128" "1")))
+  (check ctx "sv w4 plan" (equal (cdr (ok! ctx "SV_W4_PLAN" (list "128" "128"))) "2 256"))
+  (ok! ctx "SV_W4_MODE" (list "gemv"))
+  (ok! ctx "SV_ROPE_TABLE"
+       (list (tensor! ctx 0 4096) (tensor! ctx 0 4096) "16" "32" "500000.0" "1.0"
+             "1.0" "32.0" "8192.0"))
+  (let ((i (tensor! ctx 2 64)) (f (tensor! ctx 0 64)) (j (tensor! ctx 2 64)))
+    (ok! ctx "SV_SET_I32" (list i "1,-2,3"))
+    (ok! ctx "SV_SET_F32" (list f "1.5,-2.25"))
+    (check ctx "sv get" (equal (cdr (ok! ctx "SV_GET_I32" (list i "3"))) "1,-2,3"))
+    (ok! ctx "SV_SET_I32" (list j "7,8,9"))
+    (ok! ctx "SV_COPY" (list j i "16"))
+    (check ctx "sv copy writes its first operand"
+           (and (equal (cdr (ok! ctx "SV_GET_I32" (list j "3"))) "1,-2,3")
+                (equal (cdr (ok! ctx "SV_GET_I32" (list i "3"))) "1,-2,3")))
+    (ok! ctx "SV_ZERO" (list j "16")))
+  (ok! ctx "SV_ARGMAX"
+       (append (list (tensor! ctx 0 4096) "2" "256")
+               (specs! ctx (list (list 0 64) (list 2 64) (list 2 64) (list 2 64)))
+               (list "1" "0" "4")))
+  (ok! ctx "SV_LORA_FIN"
+       (append (specs! ctx (list (list 0 4096) (list 8 4096) (list 8 4096)))
+               (list "256")))
+  (ok! ctx "SV_LORA_PLAN"
+       (list (tensor! ctx 2 64) "16" "4" (tensor! ctx 2 4096) "16"))
+  (ok! ctx "SV_LORA_SGMV"
+       (append (specs! ctx (list (list 8 8192) (list 8 1024) (list 8 4096)
+                                 (list 2 64) (list 2 4096) (list 0 8192)
+                                 (list 8 8192) (list 8 8192) (list 0 8192)
+                                 (list 2 64)))
+               (list "16" "128" "128" "8" "1" "0" "128" "16")))
+  (err! ctx "SV_COPY" (list "1" "1" "4"))
+  (err! ctx "SV_W4_MODE" (list "bad")))
+
+;; KV transfer in every mode.
+(def- test-kvx (ctx) (!io !dyn !ffi !actors)
+  (ok! ctx "LLAMA3_KV_INFO" nil)
+  (check ctx "kvx poll empty" (equal (cdr (ok! ctx "LLAMA3_KV_RECV_POLL" nil)) "0"))
+  (ok! ctx "LLAMA3_KV_SEND" (list "0" "1" "0" "16" "3" "bulk"))
+  (ok! ctx "LLAMA3_KV_SEND" (list "0" "1" "0" "16" "3" "layer"))
+  (ok! ctx "LLAMA3_KV_SEND" (list "0" "1" "0" "16" "3" "bulk_fp8"))
+  (ok! ctx "LLAMA3_KV_RECV" (list "0" "1" "0" "1" "bulk"))
+  (ok! ctx "LLAMA3_KV_RECV_ASYNC" (list "0" "1" "16" "0"))
+  (check ctx "kvx poll done" (equal (cdr (ok! ctx "LLAMA3_KV_RECV_POLL" nil)) "1"))
+  (err! ctx "LLAMA3_KV_SEND" (list "0" "1" "0" "16" "3" "bulk"))
+  (ok! ctx "LLAMA3_KV_RECV_COMMIT" (list "0" "1"))
+  (ok! ctx "LLAMA3_KV_PREFILL_PIPE" (list "0" "1" "0" "15" "1" "7"))
+  (ok! ctx "LLAMA3_KV_RECV_PIPE" (list "0" "1" "0" "1"))
+  (check ctx "kvx close falls through" (not (k/cuda-kv-try-dispatch ctx "LLAMA3_CLOSE" nil)))
+  (check ctx "close helper releases staging" (not (k/cuda-kv-on-llama3-close! ctx)))
+  (check ctx "staging is gone after close"
+         (equal (nth 2 (c/csv-split (cat (join-csv (cdr (ok! ctx "LLAMA3_KV_INFO" nil)))))) "0"))
+)
+;; ---- ownership, poison and width ----
+
+;; Exact names only, duplicate registration, and LLAMA3_CLOSE staying with
+;; cuda_llm while its KV-transfer half remains callable.
+(def- test-ownership (ctx) (!io !dyn !ffi !actors)
+  (let ((names (k/cuda-kv-verb-names)))
+    (check ctx "verb count" (= (len names) 99))
+    (check ctx "no duplicate names" (= (len names) (len (dedup names nil))))
+    (check ctx "close isn't ours" (not (k/cuda-kv-verb-p "LLAMA3_CLOSE")))
+    (check ctx "close dispatch falls through"
+           (not (k/cuda-kv-try-dispatch ctx "LLAMA3_CLOSE" nil)))
+    (check-prefixes ctx (list "SV_UNKNOWN" "DN_UNKNOWN" "M2_UNKNOWN" "GRAMMAR_UNKNOWN"
+                              "C1D_UNKNOWN" "LLAMA3_KV_UNKNOWN" "NCCL_P2P_ASYNC"
+                              "PAGED_ATTN_DECODE" "STREAM_UNKNOWN" "SV" "sv_prep"
+                              "LLAMA3_CLOSE_EXTRA" ""))
+    (let ((r (k/cuda-kv-register-verbs! (put (map) "LLAMA3_CLOSE" 'cuda-llm))))
+      (check ctx "registration beside cuda_llm"
+             (and (eq (car r) 'ok) (= (len (cdr r)) 100)
+                  (eq (get (cdr r) "LLAMA3_CLOSE") 'cuda-llm)
+                  (eq (get (cdr r) "LLAMA3_KV_SEND") 'cuda-kv)))
+      (check ctx "duplicate registration refused"
+             (eq (car (k/cuda-kv-register-verbs! (cdr r))) 'err)))
+    (check ctx "one taken verb refuses the map"
+           (eq (car (k/cuda-kv-register-verbs! (put (map) "SV_PREP" 'other))) 'err))
+    (check ctx "close helper lets the model close"
+           (not (k/cuda-kv-on-llama3-close! ctx)))))
+
+;; Distinct strings, in order.
+(def- dedup (xs acc)
+  (if (null xs) (reverse acc)
+      (dedup (cdr xs) (if (in-p (car xs) acc) acc (cons (car xs) acc)))))
+
+;; Names this module doesn't own, including prefixes it shares.
+(def- check-prefixes (ctx xs) (!io !dyn !ffi !actors)
+  (if (null xs) t
+      (progn (check ctx (cat "not ours " (car xs))
+                    (and (not (k/cuda-kv-verb-p (car xs)))
+                         (not (k/cuda-kv-try-dispatch ctx (car xs) (list "bad")))))
+             (check-prefixes ctx (cdr xs)))))
+
+;; Every verb on a poisoned session: ERR_SESSION_POISONED, and not one
+;; runtime call beyond the gate's own question. Malformed arguments prove the
+;; gate runs before parsing.
+(def- test-poison (ctx) (!io !dyn !ffi !actors)
+  (ask ctx "test-set" (list "poisoned" t))
+  (ask ctx "test-clear-log" nil)
+  (poison-all ctx (k/cuda-kv-verb-names))
+  (check ctx "poisoned session made no calls" (null (ask ctx "test-log" nil)))
+  (check ctx "close helper reports poison"
+         (equal (code (k/cuda-kv-on-llama3-close! ctx)) "ERR_SESSION_POISONED"))
+  (ask ctx "test-clear-log" nil)
+  (k/cuda-kv-teardown! ctx)
+  (check ctx "poisoned teardown reached no hook"
+         (not (any-log-p (ask ctx "test-log" nil) "hook")))
+  (check ctx "poisoned teardown made no driver calls"
+         (= (ask ctx "test-driver-count" nil) 0))
+  (check ctx "poisoned teardown dropped records"
+         (let ((ss (ask ctx "test-get" (list "subsys"))))
+           (and (not (get ss "streams")) (not (get (or (get ss "kvx") (map)) "ready")))))
+  (ask ctx "test-set" (list "poisoned" nil)))
+
+;; True when the log holds one kind of call.
+(def- any-log-p (xs kind)
+  (and xs (or (equal (car (car xs)) kind) (any-log-p (cdr xs) kind))))
+
+;; Poison refusal for each remaining verb.
+(def- poison-all (ctx xs) (!io !dyn !ffi !actors)
+  (if (null xs) t
+      (progn (check ctx (cat "poisoned " (car xs))
+                    (equal (code (k/cuda-kv-try-dispatch ctx (car xs)
+                                                         (list "bad" "bad" "bad")))
+                           "ERR_SESSION_POISONED"))
+             (poison-all ctx (cdr xs)))))
+
+;; Full-width parsing, handle 0, negative and overflowing dimensions.
+(def- test-width (ctx) (!io !dyn !ffi !actors)
+  (check ctx "u64 maximum" (= (c/parse-u64 "18446744073709551615") 18446744073709551615))
+  (check ctx "u64 overflow" (not (c/parse-u64 "18446744073709551616")))
+  (check ctx "u64 sign" (and (not (c/parse-u64 "+1")) (not (c/parse-u64 "-1"))))
+  (check ctx "u64 zero" (= (c/parse-u64 "0") 0))
+  (check ctx "i64 minimum" (= (c/parse-i64 "-9223372036854775808") -9223372036854775808))
+  (check ctx "i64 overflow"
+         (and (not (c/parse-i64 "9223372036854775808"))
+              (not (c/parse-i64 "-9223372036854775809")) (not (c/parse-i64 "+7"))))
+  (check ctx "i32 bounds"
+         (and (= (c/parse-i32 "-2147483648") -2147483648)
+              (not (c/parse-i32 "2147483648"))))
+  (check ctx "hostile digit run" (not (c/parse-u64 "99999999999999999999999999999")))
+  (check ctx "fingerprint wraps at 64 bits"
+         (= (xfer/cuda-kv-xfer-fingerprint 14695981039346656037 15 1 (list 7 8))
+            7650406473623182339))
+  (err! ctx "SV_ZERO" (list "0" "16"))
+  (err! ctx "SV_COPY" (list "0" "1" "4"))
+  (err! ctx "GRAMMAR_CHECK_ERR" (list "0"))
+  (err! ctx "GRAMMAR_CHECK_ERR" (list "0+5"))
+  (err! ctx "PAGED_KV_QUANT_PLAN" (list "fp8" "bf16" "-1" "8" "2" "128" "64"))
+  (err! ctx "PAGED_KV_QUANT_PLAN" (list "fp8" "bf16" "2147483647" "8" "2" "128" "64"))
+  (err! ctx "M2_BF16_GEMV" (list "1" "1" "1" "-8" "64"))
+  (err! ctx "DN_MOE_GROUP" (list "1" "2" "3" "0" "4" "2"))
+  (let ((t1 (tensor! ctx 2 64)))
+    (err! ctx "SV_ZERO" (list t1 "18446744073709551615"))
+    (err! ctx "SV_ZERO" (list (cat t1 "+18446744073709551615") "1"))
+    (err! ctx "GRAMMAR_SET_STATES" (list t1 "0,-1" "4"))
+    (err! ctx "GRAMMAR_SET_STATES" (list t1 "4" "4"))
+    (err! ctx "STREAM_SET" (list "18446744073709551615")))
+  (check ctx "lane range refuses a negative count"
+         (c/kv-err-p (streams/cuda-streams-lane-allreduce-range ctx 0 (base) -1 0 0 0 0 nil)))
+  (check ctx "lane range refuses address zero"
+         (c/kv-err-p (streams/cuda-streams-lane-allreduce-range ctx 0 0 16 0 0 0 0 nil)))
+  (check ctx "stream zero isn't live" (not (streams/cuda-stream-live-p ctx 0)))
+  (let ((n (ask ctx "test-driver-count" nil)))
+    (check ctx "driver gate refuses handle zero"
+           (and (= (c/cu! ctx "cuStreamSynchronize" (list 0)) 400)
+                (equal (c/cu! ctx "cuMemAlloc_v2" (list 0)) (list 400 0))
+                (= (c/cu! ctx "cuNotARealCall" nil) 400)
+                (= (ask ctx "test-driver-count" nil) n)))))
+
+;; A create call that reports success with handle 0 is a failure, and the
+;; pool slot it would have taken stays free.
+(def- test-create-zero (ctx) (!io !dyn !ffi !actors)
+  (ask ctx "test-set" (list "zero-next-create" t))
+  (err! ctx "EVENT_CREATE" (list "2"))
+  (let ((a (cdr (ok! ctx "EVENT_CREATE" (list "2")))))
+    (ask ctx "test-set" (list "zero-next-create" t))
+    (err! ctx "STREAM_CREATE" (list "-1"))
+    (ok! ctx "EVENT_FREE" (list a))))
+
+;; Capture still refuses the verbs C refused, without claiming foreign names.
+(def- test-capture (ctx) (!io !dyn !ffi !actors)
+  (ask ctx "test-set" (list "capturing" t))
+  (err! ctx "NCCL_ALLREDUCE_ASYNC" (list "0" "1" "1" "sum" "0" "0"))
+  (err! ctx "LLAMA3_KV_INFO" nil)
+  (check ctx "foreign NCCL name during capture"
+         (not (k/cuda-kv-try-dispatch ctx "NCCL_P2P_ASYNC" nil)))
+  (ask ctx "test-set" (list "capturing" nil)))
+
+;; ---- float tokens ----
+
+;; Tokens with the double bits, the single bits and the ERANGE flag that glibc
+;; strtod and strtof give for them on x86-64.
+(def- float-table ()
+  (list
+    (list "1" 4607182418800017408 1065353216 nil)
+    (list "-1.5" 13832806255468478464 3217031168 nil)
+    (list "+2.25" 4612248968380809216 1074790400 nil)
+    (list ".5" 4602678819172646912 1056964608 nil)
+    (list "5." 4617315517961601024 1084227584 nil)
+    (list "-0" 9223372036854775808 2147483648 nil)
+    (list "-0.0" 9223372036854775808 2147483648 nil)
+    (list "0e999999999999999999999" 0 0 nil)
+    (list "1E5" 4681608360884174848 1203982336 nil)
+    (list "1e+5" 4681608360884174848 1203982336 nil)
+    (list "\t 1.5" 4609434218613702656 1069547520 nil)
+    (list "1.000000059604644775390625" 4607182419068452864 1065353216 nil)
+    (list "1.0000000596046447753906250000001" 4607182419068452864 1065353217 nil)
+    (list "1.0000000596046447" 4607182419068452864 1065353216 nil)
+    (list "1.000000178813934326171875" 4607182419605323776 1065353218 nil)
+    (list "9007199254740993" 4845873199050653696 1509949440 nil)
+    (list "9007199254740992.99999999999999999999" 4845873199050653696 1509949440 nil)
+    (list "9007199254740993.00000000000000000001" 4845873199050653697 1509949440 nil)
+    (list "0.1" 4591870180066957722 1036831949 nil)
+    (list "123456789012345678901234567890" 5042042089369253694 1875342472 nil)
+    (list "1.7976931348623157e308" 9218868437227405311 2139095040 nil)
+    (list "1.7976931348623158079372897140530e308" 9218868437227405311 2139095040 nil)
+    (list "1.7976931348623158079372897140531e308" 9218868437227405312 2139095040 t)
+    (list "1e309" 9218868437227405312 2139095040 t)
+    (list "-1e400" 18442240474082181120 4286578688 t)
+    (list "1e99999999999999999999" 9218868437227405312 2139095040 t)
+    (list "2.2250738585072014e-308" 4503599627370496 0 nil)
+    (list "2.2250738585072011e-308" 4503599627370495 0 t)
+    (list "4.9406564584124654e-324" 1 0 t)
+    (list "2.4703282292062327e-324" 0 0 t)
+    (list "2.4703282292062328e-324" 1 0 t)
+    (list "1e-400" 0 0 t)
+    (list "1e-99999999999999999999" 0 0 t)
+    (list "3.4028234663852886e38" 5183643170566569984 2139095039 nil)
+    (list "3.4028235677973366e38" 5183643170835005440 2139095039 nil)
+    (list "3.4028235677973367e38" 5183643170835005440 2139095040 nil)
+    (list "1e39" 5190260616003865117 2139095040 nil)
+    (list "1.1754943508222875e-38" 4039728865751334912 8388608 nil)
+    (list "1.4012984643248171e-45" 3936146074321813504 1 nil)
+    (list "7.0064923216240853e-46" 3931642474694443008 0 nil)
+    (list "7.0064923216240854e-46" 3931642474694443008 1 nil)
+    (list "0x1p-10" 4562146422526312448 981467136 nil)
+    (list "0X1.8P3" 4622945017495814144 1094713344 nil)
+    (list "0x.8" 4602678819172646912 1056964608 nil)
+    (list "0x1.p3" 4620693217682128896 1090519040 nil)
+    (list "0xAbC" 4658261330979979264 1160495104 nil)
+    (list "-0x0" 9223372036854775808 2147483648 nil)
+    (list "0x1.fffffffffffff8p0" 4611686018427387904 1073741824 nil)
+    (list "0x1.00000000000008p0" 4607182418800017408 1065353216 nil)
+    (list "0x1.000000000000080000000000000000000001p0" 4607182418800017409 1065353216 nil)
+    (list "0x1.000001p0" 4607182419068452864 1065353216 nil)
+    (list "0x1.0000010000000000000001p0" 4607182419068452864 1065353217 nil)
+    (list "0x1p1024" 9218868437227405312 2139095040 t)
+    (list "0x1p-1074" 1 0 nil)
+    (list "0x1p-1075" 0 0 t)
+    (list "0x1.8p-1075" 1 0 t)
+    (list "0x1p99999999999999999999" 9218868437227405312 2139095040 t)
+    (list "0x1.fffffffffffffcp-1023" 4503599627370496 0 nil)
+    (list "inf" 9218868437227405312 2139095040 nil)
+    (list "-Infinity" 18442240474082181120 4286578688 nil)
+    (list "INF" 9218868437227405312 2139095040 nil)
+    (list "nan" 9221120237041090560 2143289344 nil)
+    (list "-NaN" 18444492273895866368 4290772992 nil)
+    (list "nan()" 9221120237041090560 2143289344 nil)
+    (list "nan(0x5)" 9221120237041090565 2143289349 nil)
+    (list "nan(017)" 9221120237041090575 2143289359 nil)
+    (list "nan(08)" 9221120237041090560 2143289344 nil)
+    (list "nan(x_1)" 9221120237041090560 2143289344 nil)
+    ;; ERANGE from the payload alone, as glibc sets it before its bug 32045 fix.
+    (list "nan(18446744073709551615)" 9223372036854775807 2147483647 nil)
+    (list "nan(18446744073709551615x)" 9221120237041090560 2143289344 nil)
+    (list "nan(18446744073709551616)" 9223372036854775807 2147483647 t)
+    (list "nan(18446744073709551616x)" 9221120237041090560 2143289344 t)
+    (list "-nan(0x10000000000000000g)" 18444492273895866368 4290772992 t)))
+
+;; Every row parses to exactly the bits libc gave.
+(def- check-floats (ctx rows) (!io !dyn !ffi !actors)
+  (if (null rows) t
+      (let* ((r (car rows)) (s (nth 0 r)) (d (c/parse-f64 s)))
+        (check ctx (cat "float " s)
+               (and (f64p d) (= (f64->bits d) (nth 1 r)) (= (c/parse-f32-bits s) (nth 2 r))
+                    (if (nth 3 r) (not (c/parse-f64-strict s))
+                        (= (f64->bits (c/parse-f64-strict s)) (nth 1 r)))))
+        (check-floats ctx (cdr rows)))))
+
+;; Tokens strtod wouldn't consume whole.
+(def- check-bad-floats (ctx xs) (!io !dyn !ffi !actors)
+  (if (null xs) t
+      (progn (check ctx (cat "bad float '" (car xs) "'")
+                    (and (not (c/parse-f64 (car xs))) (not (c/parse-f32-bits (car xs)))))
+             (check-bad-floats ctx (cdr xs)))))
+
+;; s repeated 2^k times.
+(def- repeat2 (s k) (if (= k 0) s (repeat2 (cat s s) (- k 1))))
+
+;; The parser against libc, long tokens, and SV_SET_F32 down to device memory.
+(def- test-floats (ctx) (!io !dyn !ffi !actors)
+  (check-floats ctx (float-table))
+  (check-bad-floats ctx (list "" "+" "-" "." "+-1" "1e" "1e+" "1e5." "1.2.3" "0x"
+                                "0x." "0x.p1" "0x1p" "0x1p+" "1_0" "1 " "infinit"
+                                "infx" "nan(" "nan(1" "nan(1)x" "nan(-1)" "abc" "1f"))
+  (let ((zeros (repeat2 "0" 11)) (many (repeat2 "0" 17)))
+    ;; The digit that breaks the tie sits past the 800 kept digits.
+    (check ctx "sticky digit rounds a double up"
+           (and (= (f64->bits (c/parse-f64 (cat "9007199254740993." zeros))) 4845873199050653696)
+                (= (f64->bits (c/parse-f64 (cat "9007199254740993." zeros "1")))
+                   4845873199050653697)))
+    (check ctx "sticky digit rounds a single up"
+           (and (= (c/parse-f32-bits (cat "1.000000059604644775390625" zeros)) 1065353216)
+                (= (c/parse-f32-bits (cat "1.000000059604644775390625" zeros "1")) 1065353217)
+                (= (c/parse-f32-bits (cat "0x1.000001" zeros "1p0")) 1065353217)))
+    (check ctx "exponent cancels a long mantissa"
+           (and (f64= (c/parse-f64 (cat "1" many "e-131072")) 1.0)
+                (f64= (c/parse-f64 (cat "0." many "1e131073")) 1.0)
+                (f64= (c/parse-f64 (cat "0x1" many "p-524288")) 1.0))))
+  (let ((f (tensor! ctx 0 16)))
+    (ok! ctx "SV_SET_F32" (list f "1.0000000596046447753906250000001,0x1p-10,-0.0,1e39,-nan(5)"))
+    (check ctx "sv set f32 rounds once"
+           (equal (ask ctx "test-mem" (list (dev-ptr ctx f) 5))
+                  (list 1065353217 981467136 2147483648 2139095040 4290772997)))
+    (fails! ctx "sv set f32 malformed" (k/cuda-kv-try-dispatch ctx "SV_SET_F32" (list f "1,2x"))
+            "ERR_INVALID_ARG" "SV_SET: malformed value 1")))
+
+;; ---- regressions ----
+
+;; Checks that a result is the error with this code and this text in it.
+(def- fails! (ctx name r want text) (!io !dyn !ffi !actors)
+  (let ((ok (and (c/kv-err-p r) (equal (code r) want)
+                 (>= (string-find (c/rterr-msg (cdr r)) text 0) 0))))
+    (if ok nil (print (cat "GOT " (str r))))
+    (check ctx name ok)))
+
+;; Device address of a tensor given its wire handle.
+(def- dev-ptr (ctx h) (!io !dyn !ffi !actors)
+  (c/tensorslot-dev-ptr (c/tensor-get ctx (c/parse-u64 h))))
+
+;; Argument lists of every logged call of one kind and name, in order.
+(def- calls (ctx kind name) (!io !dyn !ffi !actors)
+  (calls-go (ask ctx "test-log" nil) kind name nil))
+;; Worker for calls.
+(def- calls-go (xs kind name acc)
+  (if (null xs) (reverse acc)
+      (calls-go (cdr xs) kind name
+                (if (and (equal (car (car xs)) kind) (equal (c/nth-or (car xs) 1) name))
+                  (cons (c/nth-or (car xs) 2) acc) acc))))
+
+;; How often a call was made.
+(def- ncalls (ctx kind name) (!io !dyn !ffi !actors) (len (calls ctx kind name)))
+
+;; Position of the last logged call of a name, or -1.
+(def- last-pos (ctx name) (!io !dyn !ffi !actors)
+  (last-pos-go (ask ctx "test-log" nil) name 0 -1))
+;; Worker for last-pos.
+(def- last-pos-go (xs name i at)
+  (if (null xs) at
+      (last-pos-go (cdr xs) name (+ i 1) (if (equal (c/nth-or (car xs) 1) name) i at))))
+
+;; Plans failures: skip calls of a name succeed, then the next times fail.
+(def- plan! (ctx name skip times rc) (!io !dyn !ffi !actors)
+  (ask ctx "test-fail" (list name skip times rc)))
+
+;; One field of the stream pool's record.
+(def- pool (ctx k) (!io !dyn !ffi !actors)
+  (get (or (get (ask ctx "test-get" (list "subsys")) "streams") (map)) k))
+
+;; Reports a scenario's own mock into the main one. A failure the scenario
+;; planned but never reached counts too, since it would test nothing.
+(def- settle (main ctx name) (!io !dyn !ffi !actors)
+  (let ((v (ask ctx "test-get" (list "violations"))))
+    (if v (print (cat "violations in " name ": " (str (reverse v)))) nil)
+    (check main (cat name " kept the mock's rules") (not v))
+    (check main (cat name " used every planned failure") (not (ask ctx "test-get" (list "fail"))))
+    (check main (cat name " passed") (not (ask ctx "test-get" (list "failed"))))))
+
+;; One regression group per area, each with its own mock runtimes.
+(def- test-regressions (main) (!io !dyn !ffi !actors)
+  (test-mock-blocks main)
+  (test-flat-oom main)
+  (test-ring-oom main "cuMemAlloc_v2" 3 1 "ERR_OOM" "failed to alloc bucket device metadata" 2)
+  (test-ring-oom main "cuEventCreate" 5 2 "ERR_CUDA" "failed to create bucket ring event" 5)
+  (test-ring-pageable main)
+  (test-wait-once main)
+  (test-lane-events main)
+  (test-grammar-order main)
+  (test-grammar-states main)
+  (test-c1d-attrs main)
+  (test-dn-limits main)
+  (test-kvq-load main)
+  (test-pipe-token main)
+  (test-graph-kill main)
+  (test-graph-ranges main)
+  (test-graph-scale main)
+  (test-mulok main))
+
+;; The mock's own block rules, on a module written for the purpose.
+(def- test-mock-blocks (main) (!io !dyn !ffi !actors)
+  (let* ((ctx (start-mock)) (s (ask ctx "test-get" (list "stream")))
+         (f (cdr (c/ptx-fn ctx "probe"
+                   (lambda () ".visible .entry probe(\n)\n.maxntid 256, 1, 1\n.reqntid 64, 1, 1\n{\n}\n")
+                   "probe"))))
+    (check main "reqntid block runs" (= (c/launch-rc ctx f 1 1 1 64 0 s nil) 0))
+    (check main "mock accepted the good block"
+           (null (ask ctx "test-get" (list "violations"))))
+    (check main "smaller block breaks reqntid" (= (c/launch-rc ctx f 1 1 1 32 0 s nil) 400))
+    (check main "larger block breaks maxntid" (= (c/launch-rc ctx f 1 1 1 512 0 s nil) 400))
+    (check main "shared memory needs the attribute"
+           (= (c/launch-rc ctx f 1 1 1 64 49153 s nil) 400))
+    (check main "mock recorded each refusal"
+           (= (len (ask ctx "test-get" (list "violations"))) 3))))
+
+;; C1: a failed growth of the bucket staging buffer.
+(def- test-flat-oom (main) (!io !dyn !ffi !actors)
+  (let* ((ctx (start-mock)) (small (tensors! ctx 0 16 2)) (big (tensors! ctx 0 4096 2))
+         (dev0 (ask ctx "test-live" (list "dev")))
+         (go-small (list "0" "sum" "0" "0" "2" (cat (nth 0 small) "," (nth 1 small)))))
+    (ok! ctx "NCCL_BUCKET_ALLREDUCE_ASYNC" go-small)
+    (let ((old (pool ctx "flat")))
+      (plan! ctx "cuMemAlloc_v2" 0 1 2)
+      (fails! ctx "flat growth fails"
+              (k/cuda-kv-try-dispatch ctx "NCCL_BUCKET_ALLREDUCE_ASYNC"
+                (list "0" "sum" "0" "0" "2" (cat (nth 0 big) "," (nth 1 big))))
+              "ERR_OOM" "NCCL bucket staging buffer (err=2)")
+      (check ctx "freed buffer is forgotten"
+             (and (> old 0) (= (pool ctx "flat") 0) (= (pool ctx "flat-cap") 0)))
+      (ok! ctx "NCCL_BUCKET_ALLREDUCE_ASYNC" go-small)
+      (check ctx "smaller bucket got a new buffer"
+             (and (> (pool ctx "flat") 0) (not (= (pool ctx "flat") old)))))
+    (k/cuda-kv-teardown! ctx)
+    (check ctx "shutdown freed the staging and the ring once"
+           (and (= (ask ctx "test-live" (list "dev")) dev0)
+                (= (ask ctx "test-live" (list "host")) 0)))
+    ;; The same failure right before shutdown, with nothing allocated since.
+    (ok! ctx "NCCL_BUCKET_ALLREDUCE_ASYNC" go-small)
+    (plan! ctx "cuMemAlloc_v2" 0 1 2)
+    (err! ctx "NCCL_BUCKET_ALLREDUCE_ASYNC"
+          (list "0" "sum" "0" "0" "2" (cat (nth 0 big) "," (nth 1 big))))
+    (k/cuda-kv-teardown! ctx)
+    (check ctx "shutdown after a failed growth"
+           (= (ask ctx "test-live" (list "dev")) dev0))
+    (settle main ctx "flat oom")))
+
+;; H3: a metadata ring slot that can't be completed, then a retry. The first
+;; device allocation is the staging buffer, so skip counts it.
+(def- test-ring-oom (main call skip times want text good) (!io !dyn !ffi !actors)
+  (let* ((ctx (start-mock)) (xs (tensors! ctx 0 16 2)) (dev0 (ask ctx "test-live" (list "dev")))
+         (args (list "0" "sum" "0" "0" "2" (cat (nth 0 xs) "," (nth 1 xs)))))
+    (plan! ctx call skip times 2)
+    (fails! ctx (cat "ring slot fails on " call)
+            (k/cuda-kv-try-dispatch ctx "NCCL_BUCKET_ALLREDUCE_ASYNC" args) want text)
+    (let ((hosts (pool ctx "meta-host")) (devs (pool ctx "meta-dev")) (evs (pool ctx "meta-ev")))
+      (check ctx "failed slot was released"
+             (and (= (ask ctx "test-live" (list "host")) good)
+                  (= (ask ctx "test-live" (list "event")) good)
+                  (= (ask ctx "test-live" (list "dev")) (+ dev0 good 1))))
+      (check ctx "finished slots were kept"
+             (and (= (len hosts) good) (= (len devs) good) (= (len evs) good)
+                  (= (len (pool ctx "meta-pinned")) good) (not (pool ctx "meta-ready"))))
+      (ok! ctx "NCCL_BUCKET_ALLREDUCE_ASYNC" args)
+      (check ctx "retry resumed at the missing slot"
+             (and (= (ask ctx "test-live" (list "host")) 16)
+                  (= (ask ctx "test-live" (list "event")) 16)
+                  (= (ask ctx "test-live" (list "dev")) (+ dev0 17))
+                  (equal (c/take-n (pool ctx "meta-host") good) hosts)
+                  (equal (c/take-n (pool ctx "meta-dev") good) devs)
+                  (equal (c/take-n (pool ctx "meta-ev") good) evs)
+                  (= (len (dedup (pool ctx "meta-dev") nil)) 16)
+                  (= (len (dedup (pool ctx "meta-ev") nil)) 16))))
+    (k/cuda-kv-teardown! ctx)
+    (check ctx "shutdown freed the whole ring"
+           (and (= (ask ctx "test-live" (list "host")) 0) (= (ask ctx "test-live" (list "event")) 0)
+                (= (ask ctx "test-live" (list "dev")) dev0)))
+    (settle main ctx (cat "ring oom " call))))
+
+;; A slot whose host memory can't be pinned still works with sync uploads, and
+;; an event that needs its default flags still completes a slot, as in C.
+(def- test-ring-pageable (main) (!io !dyn !ffi !actors)
+  (let* ((ctx (start-mock)) (xs (tensors! ctx 0 16 2)))
+    (plan! ctx "cuMemHostAlloc" 0 1 2)
+    (plan! ctx "cuEventCreate" 0 1 2)
+    (ok! ctx "NCCL_BUCKET_ALLREDUCE_ASYNC"
+         (list "0" "sum" "0" "0" "2" (cat (nth 0 xs) "," (nth 1 xs))))
+    (check ctx "pageable slot uploads synchronously"
+           (and (= (nth 0 (pool ctx "meta-host")) 0) (not (nth 0 (pool ctx "meta-pinned")))
+                (= (ncalls ctx "cu" "cuMemcpyHtoD_v2") 1)
+                (= (ncalls ctx "cu" "cuMemcpyHtoDAsync_v2") 0)))
+    (settle main ctx "pageable ring slot")))
+
+;; H5: a failed event wait is reported from its first and only call.
+(def- test-wait-once (main) (!io !dyn !ffi !actors)
+  (let* ((ctx (start-mock)) (a (tensor! ctx 0 16)) (b (tensor! ctx 0 32))
+         (e (cdr (ok! ctx "EVENT_CREATE" (list "2")))) (args (list "0" e "0" "1" a b)))
+    (plan! ctx "cuStreamWaitEvent" 0 1 700)
+    (fails! ctx "bucket wait fails"
+            (k/cuda-kv-try-dispatch ctx "NCCL_BUCKET_ALLGATHER_ASYNC" args)
+            "ERR_CUDA" "cuStreamWaitEvent failed: 700")
+    (check ctx "bucket wait ran once"
+           (and (= (ncalls ctx "cu" "cuStreamWaitEvent") 1)
+                (= (ncalls ctx "nccl" "ncclAllGather") 0)))
+    (ok! ctx "NCCL_BUCKET_ALLGATHER_ASYNC" args)
+    (check ctx "bucket wait ran once more" (= (ncalls ctx "cu" "cuStreamWaitEvent") 2))
+    (plan! ctx "cuStreamWaitEvent" 0 1 700)
+    (fails! ctx "lane wait fails"
+            (streams/cuda-streams-lane-allreduce-range ctx 0 (dev-ptr ctx a) 16 0 0
+                                                       (c/parse-i32 e) 0 nil)
+            "ERR_CUDA" "cuStreamWaitEvent failed: 700")
+    (check ctx "lane wait ran once"
+           (and (= (ncalls ctx "cu" "cuStreamWaitEvent") 3)
+                (= (ncalls ctx "nccl" "ncclAllReduce") 0)))
+    (settle main ctx "event wait")))
+
+;; L1: both handoff events exist before the lane collective is queued.
+(def- test-lane-events (main) (!io !dyn !ffi !actors)
+  (let* ((ctx (start-mock)) (p (dev-ptr ctx (tensor! ctx 0 16))))
+    (plan! ctx "cuEventCreate" 1 1 2)
+    (fails! ctx "post-join event fails"
+            (streams/cuda-streams-lane-allreduce-range ctx 0 p 16 0 0 0 0 t)
+            "ERR_CUDA_OP" "range_post_ev event create failed: 2")
+    (check ctx "nothing was queued"
+           (and (= (ncalls ctx "nccl" "ncclAllReduce") 0) (= (ncalls ctx "cu" "cuEventRecord") 0)
+                (= (ncalls ctx "cu" "cuStreamWaitEvent") 0)))
+    (check ctx "lane range retry"
+           (c/kv-ok-p (streams/cuda-streams-lane-allreduce-range ctx 0 p 16 0 0 0 0 t)))
+    (check ctx "events came before the collective"
+           (and (= (ncalls ctx "nccl" "ncclAllReduce") 1) (= (ask ctx "test-live" (list "event")) 2)
+                (< (last-pos ctx "cuEventCreate") (last-pos ctx "ncclAllReduce"))
+                (= (ncalls ctx "cu" "cuEventRecord") 2)))
+    (k/cuda-kv-teardown! ctx)
+    (check ctx "shutdown freed both events" (= (ask ctx "test-live" (list "event")) 0))
+    (settle main ctx "lane events")))
+
+;; H1: the fault mask is read only after the stream drained.
+(def- test-grammar-order (main) (!io !dyn !ffi !actors)
+  (let* ((ctx (start-mock)) (e (tensor! ctx 2 4)) (p (dev-ptr ctx e)))
+    (ask ctx "test-set" (list "pending" (cons p (list 5))))
+    (fails! ctx "a queued fault is seen" (k/cuda-kv-try-dispatch ctx "GRAMMAR_CHECK_ERR" (list e))
+            "ERR_INVALID_ARG" "(mask=0x5: oob_state_or_seq invalid_transition)")
+    (check ctx "drain came first"
+           (< (last-pos ctx "cuda-sync") (last-pos ctx "cuMemcpyDtoH_v2")))
+    (ok! ctx "GRAMMAR_CHECK_ERR" (list e))
+    (plan! ctx "cuda-sync" 0 1 719)
+    (fails! ctx "failed drain" (k/cuda-kv-try-dispatch ctx "GRAMMAR_CHECK_ERR" (list e))
+            "ERR_CUDA" "GRAMMAR_CHECK_ERR DtoH failed")
+    (check ctx "failed drain reads nothing" (= (ncalls ctx "cu" "cuMemcpyDtoH_v2") 2))
+    (settle main ctx "grammar order")))
+
+;; M4: GRAMMAR_SET_STATES reports the first bad token with C's words. The
+;; expected texts come from running the C leaf on the same lists.
+(def- test-grammar-states (main) (!io !dyn !ffi !actors)
+  (let* ((ctx (start-mock)) (d (tensor! ctx 2 16)))
+    (check-states ctx d
+      (list (cons "0,abc" "state_id 0 out of range [0, 4)")
+            (cons "abc" "state_id 0 out of range [0, 4)")
+            (cons "0,+1" "state_id 0 out of range [0, 4)")
+            (cons "x," "state_id 0 out of range [0, 4)")
+            (cons "9,,1" "state_id 9 out of range [0, 4)")
+            (cons "0,-1" "state_id -1 out of range [0, 4)")
+            (cons "0,99999999999999999999" "state_id 0 out of range [0, 4)")
+            (cons "1,,2" "malformed integer") (cons "1," "malformed integer")
+            (cons ",9" "malformed integer")
+            (cons "00000000000000000000000000000001" "malformed integer")))
+    (check ctx "nothing was uploaded" (= (ncalls ctx "cu" "cuMemcpyHtoD_v2") 0))
+    (ok! ctx "GRAMMAR_SET_STATES" (list d "0,0000000000000000000000003,-0,2" "4"))
+    (check ctx "states landed"
+           (equal (ask ctx "test-mem" (list (dev-ptr ctx d) 4)) (list 0 3 0 2)))
+    (settle main ctx "grammar states")))
+
+;; Each state list with the message it must produce.
+(def- check-states (ctx d xs) (!io !dyn !ffi !actors)
+  (if (null xs) t
+      (progn (fails! ctx (cat "states " (car (car xs)))
+                     (k/cuda-kv-try-dispatch ctx "GRAMMAR_SET_STATES" (list d (car (car xs)) "4"))
+                     "ERR_INVALID_ARG" (cat "GRAMMAR_SET_STATES: " (cdr (car xs))))
+             (check-states ctx d (cdr xs)))))
+
+;; H4: the shared memory attribute goes on exactly the twelve kernels that
+;; need it, and a refusal fails the setup.
+(def- test-c1d-attrs (main) (!io !dyn !ffi !actors)
+  (let ((ctx (start-mock)))
+    (plan! ctx "cuFuncSetAttribute" 11 1 1)
+    (fails! ctx "attribute refusal" (k/cuda-kv-try-dispatch ctx "C1D_PREPARE" nil)
+            "ERR_CUDA" "c1d module setup (c1d_res_64x96k32_x3) failed: 1")
+    (plan! ctx "cuFuncSetAttribute" 0 1 1)
+    (fails! ctx "first attribute refusal" (k/cuda-kv-try-dispatch ctx "C1D_PREPARE" nil)
+            "ERR_CUDA" "c1d module setup (c1d_conv_128x96_x3) failed: 1")
+    (check ctx "failed setup left no limits"
+           (let ((ss (ask ctx "test-get" (list "subsys"))))
+             (and (not (get ss "c1d-ready")) (not (get ss "c1d-smem")))))
+    (ask ctx "test-clear-log" nil)
+    (ok! ctx "C1D_PREPARE" nil)
+    (let ((names (attr-names (or (ask ctx "test-get" (list "fn-info")) (map))
+                             (calls ctx "cu" "cuFuncSetAttribute") nil)))
+      (check ctx "twelve kernels took the attribute"
+             (and (= (len names) 12) (= (len (dedup names nil)) 12)
+                  (in-p "c1d_res_64x96k32_x3" names) (in-p "c1d_conv_64x128k32_x3" names)
+                  (not (in-p "c1d_splitk_epi" names)) (not (in-p "c1d_final_conv" names))
+                  (not (in-p "c1d_window_attn" names)))))
+    (let ((xs (tensors! ctx 0 262144 11)))
+      (ok! ctx "C1D_RES" (append xs (list "64" "96" "3" "1" "1")))
+      (check ctx "residual kernel needs more than 48 KiB" (> (nth 8 (last-launch ctx)) 49152)))
+    (settle main ctx "c1d attributes")))
+
+;; Kernel names behind the attribute calls.
+(def- attr-names (info xs acc)
+  (if (null xs) (reverse acc)
+      (attr-names info (cdr xs)
+                  (cons (nth 1 (get info (str (nth 0 (car xs))))) acc))))
+
+;; A tensor too big for the ordinary region.
+(def- wide! (ctx dt n) (!io !dyn !ffi !actors)
+  (str (ask ctx "test-wide-tensor" (list dt n))))
+
+;; M1 and M2: a cache block count past 32 bits and a grid past 2^31 - 1 are
+;; refused before anything loads.
+(def- test-dn-limits (main) (!io !dyn !ffi !actors)
+  (let* ((ctx (start-mock)) (blk 1024) (over (* 4294967296 blk)) (k (wide! ctx 8 over))
+         (v (wide! ctx 8 over)) (q (tensor! ctx 8 16384)) (h (tensor! ctx 8 16384))
+         (i1 (tensor! ctx 2 64)) (i2 (tensor! ctx 2 64)) (o (tensor! ctx 8 16384))
+         (ws (specs! ctx (list (list 0 8192) (list 0 64) (list 0 64))))
+         (dec (list "1" "2" "1" "64" "16" "4" "2" "0.125"))
+         (pre (list "1" "16" "2" "1" "64" "16" "4" "0.125")))
+    (fails! ctx "decode block count"
+            (k/cuda-kv-try-dispatch ctx "DN_PAGED_ATTN_GATED_DECODE"
+              (append (list q h k v i1 i2) ws (list o) dec))
+            "ERR_INVALID_ARG" "DN_PAGED_ATTN_GATED_DECODE: grid or cache count overflow")
+    (fails! ctx "prefill block count"
+            (k/cuda-kv-try-dispatch ctx "DN_CAUSAL_ATTN_GATED_PREFILL"
+              (append (list q h k v i1 o) pre))
+            "ERR_INVALID_ARG" "DN_CAUSAL_ATTN_GATED_PREFILL: grid or cache count overflow")
+    (test-dn-grid ctx)
+    (check ctx "refusals loaded no PTX" (null (loads ctx)))
+    (let ((k2 (wide! ctx 8 (- over blk))) (v2 (wide! ctx 8 (- over blk))))
+      (ok! ctx "DN_CAUSAL_ATTN_GATED_PREFILL" (append (list q h k2 v2 i1 o) pre))
+      (check ctx "largest block count reaches the kernel whole"
+             (in-p (list 'u32 4294967295) (nth 10 (last-launch ctx)))))
+    (settle main ctx "deltanet limits")))
+
+;; The QKNORM prefill grid at and past the limit. 2^28 tokens with 8 + 2 * 8
+;; heads fit, and with 128 + 2 * 128 heads they need 1.5 * 2^34 / 4 blocks.
+(def- test-dn-grid (ctx) (!io !dyn !ffi !actors)
+  (let* ((nt 268435456) (n1 (tensor! ctx 8 64)) (n2 (tensor! ctx 8 64))
+         (cs (tensor! ctx 0 262144)) (sn (tensor! ctx 0 262144)) (sl (wide! ctx 2 nt))
+         (kc (tensor! ctx 8 4096)) (vc (tensor! ctx 8 4096))
+         (big (append (list (wide! ctx 8 (* nt 512 32)) n1 n2 cs sn sl (wide! ctx 8 (* nt 128 32)))
+                      (list kc vc))))
+    (fails! ctx "qknorm grid"
+            (k/cuda-kv-try-dispatch ctx "DN_GATED_QKNORM_PROPE_KV_PREFILL"
+              (append big (list "1024" "262144" "128" "128" "32" "2" "1" "0.001")))
+            "ERR_INVALID_ARG" "DN_GATED_QKNORM_PROPE_KV_PREFILL: grid or cache count overflow")
+    (check ctx "qknorm refusal loaded no PTX" (null (loads ctx)))
+    (ok! ctx "DN_GATED_QKNORM_PROPE_KV_PREFILL"
+         (append big (list "1024" "262144" "8" "8" "32" "2" "1" "0.001")))
+    (check ctx "qknorm grid below the limit" (= (nth 2 (last-launch ctx)) 1610612736))
+    (ask ctx "test-clear-log" nil)))
+
+;; Module loads in the log.
+(def- loads (ctx) (!io !dyn !ffi !actors) (loads-go (ask ctx "test-log" nil)))
+;; Worker for loads.
+(def- loads-go (xs)
+  (cond ((null xs) nil) ((equal (car (car xs)) "ptx-load") (cons (car xs) (loads-go (cdr xs))))
+        (t (loads-go (cdr xs)))))
+
+;; M3: a decode variant whose load failed isn't recorded as loaded.
+(def- test-kvq-load (main) (!io !dyn !ffi !actors)
+  (let* ((ctx (start-mock))
+         (args (append (specs! ctx (list (list 8 128) (list 8 128) (list 9 4096) (list 9 4096)
+                                         (list 0 64) (list 0 64) (list 2 64) (list 2 1)))
+                       (list "1" "2" "1" "64" "16" "4" "0.125")))
+         (refusal "must be JIT-compiled before CGRAPH_BEGIN"))
+    (plan! ctx "ptx-load" 1 1 218)
+    (fails! ctx "variant load fails" (k/cuda-kv-try-dispatch ctx "PAGED_ATTN_DECODE_INT8" args)
+            "ERR_CUDA" "injected load failure 218")
+    (ask ctx "test-set" (list "capturing" t))
+    (fails! ctx "capture refuses the variant"
+            (k/cuda-kv-try-dispatch ctx "PAGED_ATTN_DECODE_INT8" args) "ERR_INVALID_ARG" refusal)
+    (ask ctx "test-set" (list "capturing" nil))
+    (ok! ctx "PAGED_ATTN_DECODE_INT8" args)
+    (ask ctx "test-set" (list "capturing" t))
+    (ok! ctx "PAGED_ATTN_DECODE_INT8" args)
+    (fails! ctx "capture refuses another variant"
+            (k/cuda-kv-try-dispatch ctx "PAGED_ATTN_DECODE_FP8" args) "ERR_INVALID_ARG" refusal)
+    (check ctx "one failed load, two good ones" (= (len (loads ctx)) 3))
+    (settle main ctx "kvq variant load")))
+
+;; M5: the prefill pipe's token upload. Three table uploads come before it.
+(def- test-pipe-token (main) (!io !dyn !ffi !actors)
+  (let ((ctx (start-mock)) (args (list "0" "1" "0" "15" "1" "7")))
+    (tensor! ctx 0 64)
+    (plan! ctx "cuMemcpyHtoD_v2" 3 1 700)
+    (fails! ctx "token upload fails" (k/cuda-kv-try-dispatch ctx "LLAMA3_KV_PREFILL_PIPE" args)
+            "ERR_CUDA" "Llama-3 pipe token failed: 700")
+    (check ctx "a local failure leaves the transfer alone"
+           (and (= (ncalls ctx "hook" "nccl-abort-comm") 0) (= (ncalls ctx "nccl" "ncclSend") 0)
+                (= (ncalls ctx "cu" "cuMemcpyHtoDAsync_v2") 0)))
+    (check ctx "failed upload keeps the old tokens"
+           (not (any-key-p (ask ctx "test-get" (list "model-puts")) "input-tokens")))
+    (ask ctx "test-set" (list "model-puts" nil))
+    (ok! ctx "LLAMA3_KV_PREFILL_PIPE" args)
+    (check ctx "input token follows the step"
+           (equal (token-puts (ask ctx "test-get" (list "model-puts")) nil)
+                  (list (list 7) (list 9))))
+    ;; Past the header, a failure does abort.
+    (plan! ctx "cuMemcpyHtoDAsync_v2" 0 1 700)
+    (fails! ctx "header upload fails" (k/cuda-kv-try-dispatch ctx "LLAMA3_KV_PREFILL_PIPE" args)
+            "ERR_DIST_NCCL" "pipelined prefill header send failed")
+    (check ctx "header failure aborts" (= (ncalls ctx "hook" "nccl-abort-comm") 1))
+    (test-pipe-spec ctx args)
+    (settle main ctx "pipe token")))
+
+;; The speculative path uploads a record and leaves input-tokens alone.
+(def- test-pipe-spec (ctx args) (!io !dyn !ffi !actors)
+  (let ((m (ask ctx "test-get" (list "model"))) (out (+ (model-base) 1048576)))
+    (ask ctx "test-set" (list "model" (put (put (put m "spec" 1) "spec-bc" (+ out 4096))
+                                           "spec-out-ptr" out)))
+    (ask ctx "test-set" (list "model-puts" nil))
+    (plan! ctx "cuMemcpyHtoD_v2" 3 1 700)
+    (fails! ctx "spec upload fails" (k/cuda-kv-try-dispatch ctx "LLAMA3_KV_PREFILL_PIPE" args)
+            "ERR_CUDA" "Llama-3 pipe spec rec failed: 700")
+    (check ctx "spec failure leaves the transfer alone"
+           (= (ncalls ctx "hook" "nccl-abort-comm") 1))
+    (ok! ctx "LLAMA3_KV_PREFILL_PIPE" args)
+    (check ctx "spec record holds p and the token"
+           (equal (ask ctx "test-mem" (list (+ out 4096) 2))
+                  (list (f64->f32-bits 15.0) (f64->f32-bits 7.0))))
+    (check ctx "spec keeps input tokens"
+           (not (any-key-p (ask ctx "test-get" (list "model-puts")) "input-tokens")))))
+
+;; True when some map has the key.
+(def- any-key-p (xs key) (and xs (or (has (car xs) key) (any-key-p (cdr xs) key))))
+;; The input-tokens values among model updates, in order.
+(def- token-puts (xs acc)
+  (cond ((null xs) (reverse acc))
+        ((has (car xs) "input-tokens") (token-puts (cdr xs) (cons (get (car xs) "input-tokens") acc)))
+        (t (token-puts (cdr xs) acc))))
+
+;; A candidate buffer description.
+(def- buf (base span) (put (put (put (put (map) "base" base) "span" span) "limit" span) "cand" t))
+;; A memset node spec of n bytes.
+(def- fill (dst n)
+  (list 2 (put (put (put (put (put (map) "dst" dst) "width" n) "element-size" 1) "height" 1) "pitch" n)))
+
+;; Parameters of the last kernel update a commit sent.
+(def- last-kernel-set (ctx) (!io !dyn !ffi !actors)
+  (let ((xs (calls ctx "cu" "cuGraphExecKernelNodeSetParams_v2")))
+    (if (null xs) nil (get (nth 2 (nth (- (len xs) 1) xs)) "params"))))
+
+;; H2: the scan records a site for buffer 0 and then kills that buffer. A
+;; retarget of buffer 1 has to move buffer 1's word and nothing else.
+(def- test-graph-kill (main) (!io !dyn !ffi !actors)
+  (let* ((ctx (start-mock)) (a (graph-base)) (b (+ a 1048576)) (d (+ a 2097152))
+         (g (ask ctx "test-graph-spec"
+              (list (list 0 (list (+ a 8) (+ b 16) (+ d 24) 12345)) (list 0 (list (+ a 32)))
+                    (fill (+ a 65520) 32) (list 0 (list (+ d 40) (+ b 48))))))
+         (p (graph/cuda-cg-patch-create ctx (nth 0 g) (list (buf a 65536) (buf b 65536) (buf d 65536))))
+         (q (graph/cuda-cg-patch-retarget p 1 (+ b 262144))))
+    (check ctx "killed buffer can't move" (not (graph/cuda-cg-patch-retarget p 0 (+ b 262144))))
+    (check ctx "only used nodes stay" (= (pvec-len (get p "nodes")) 2))
+    (check ctx "retarget works" (and q t))
+    (let ((r (graph/cuda-cg-patch-commit! ctx q (nth 1 g))))
+      (check ctx "commit works" (nth 1 r))
+      (check ctx "buffer 1 moved alone"
+             (equal (map-params (calls ctx "cu" "cuGraphExecKernelNodeSetParams_v2") nil)
+                    (list (list (list (+ a 8)) (list (+ b 262160)) (list (+ d 24)) (list 12345))
+                          (list (list (+ d 40)) (list (+ b 262192))))))
+      (check ctx "clean patch commits nothing"
+             (and (nth 1 (graph/cuda-cg-patch-commit! ctx (nth 0 r) (nth 1 g)))
+                  (= (ncalls ctx "cu" "cuGraphExecKernelNodeSetParams_v2") 2)))
+      (graph/cuda-cg-patch-commit! ctx (graph/cuda-cg-patch-retarget (nth 0 r) 2 (+ d 524288))
+                                   (nth 1 g))
+      (check ctx "buffer 2 moved after buffer 1"
+             (equal (last-kernel-set ctx) (list (list (+ d 524328)) (list (+ b 262192))))))
+    (check ctx "retarget can't wrap"
+           (not (graph/cuda-cg-patch-retarget p 1 18446744073709551600)))
+    (settle main ctx "graph kill")))
+
+;; Kernel parameters of the update calls.
+(def- map-params (xs acc)
+  (if (null xs) (reverse acc) (map-params (cdr xs) (cons (get (nth 2 (car xs)) "params") acc))))
+
+;; Which buffers survive a scan, as a list of t and nil, or nil for a refusal.
+(def- survivors (ctx specs desc) (!io !dyn !ffi !actors)
+  (let* ((g (ask ctx "test-graph-spec" specs)) (n (ask ctx "test-live" (list "graph")))
+         (p (graph/cuda-cg-patch-create ctx (nth 0 g) desc)))
+    (if p (flags (get p "ok") 0)
+        (progn (check ctx "refusal destroys the graph" (= (ask ctx "test-live" (list "graph")) (- n 1)))
+               nil))))
+;; Vector of flags as a list.
+(def- flags (v i)
+  (if (= i (len v)) nil (cons (if (at v i) t nil) (flags v (+ i 1)))))
+
+;; M7: poison ranges at the top of the address space, nesting and ties. In C
+;; a range may end exactly at 2^64 and wraps only past that.
+(def- test-graph-ranges (main) (!io !dyn !ffi !actors)
+  (let* ((ctx (start-mock)) (a (graph-base)) (top 18446744073709551616) (w (list 0 (list (+ a 8))))
+         (desc (list (buf a 256))))
+    (check ctx "range ends at 2^64"
+           (equal (survivors ctx (list w (fill (- top 16) 16)) desc) (list t)))
+    (check ctx "range wraps past 2^64"
+           (null (survivors ctx (list w (fill (- top 16) 17)) desc)))
+    (check ctx "span ends at 2^64"
+           (equal (survivors ctx (list (list 0 (list (- top 8)))) (list (buf (- top 256) 256))) (list t)))
+    (check ctx "span wraps past 2^64"
+           (null (survivors ctx (list w) (list (buf a 256) (buf (- top 256) 257)))))
+    ;; Buffer 1 starts first and reaches over buffer 0, so it wins the match
+    ;; and the fill poisons buffer 0. Buffers 2 and 3 tie on the start, so the
+    ;; shorter one wins. The fill in buffer 4 runs past its limit.
+    (check ctx "nested buffers"
+           (equal (survivors ctx
+                    (list (fill (+ a 4112) 16) (list 0 (list (+ a 131072 64) (+ a 262144)))
+                          (fill (+ a 262144 240) 32))
+                    (list (buf (+ a 4096) 256) (buf a 65536) (buf (+ a 131072) 512)
+                          (buf (+ a 131072) 256) (buf (+ a 262144) 256)))
+                  (list nil t nil t nil)))
+    (check ctx "identical buffers go to the lower index"
+           (equal (survivors ctx (list (list 0 (list (+ a 8)))) (list (buf a 256) (buf a 256)))
+                  (list t nil)))
+    ;; A long early buffer still matches behind many short ones, and a fill
+    ;; between live buffers touches neither neighbor.
+    (check ctx "long buffer behind short ones"
+           (equal (survivors ctx
+                    (list (list 0 (list (+ a 60000) (+ a 256) (+ a 70000))) (fill (+ a 66000) 512))
+                    (list (buf a 65536) (buf (+ a 256) 16) (buf (+ a 512) 16) (buf (+ a 1024) 16)
+                          (buf (+ a 66512) 4096) (buf (+ a 65536) 464)))
+                  (list t nil nil nil t nil)))
+    (settle main ctx "graph ranges")))
+
+;; n scattered buffers in an order that isn't sorted either way, plus two
+;; words for each of the first k.
+(def- scattered (n i acc)
+  (if (= i n) acc
+      (scattered n (+ i 1) (cons (buf (+ (graph-base) (* (mod (* i 40503) n) 4096)) 4096) acc))))
+;; Words inside the first k buffers of a list.
+(def- words-in (ds k acc)
+  (if (or (= k 0) (null ds)) acc
+      (words-in (cdr ds) (- k 1) (cons (+ (get (car ds) "base") 8) acc))))
+
+;; Nanoseconds to build a patch over n buffers and retarget half of them.
+(def- graph-time (ctx n) (!io !dyn !ffi !actors)
+  (let* ((ds (scattered n 0 nil)) (ws (words-in ds 512 nil))
+         (g (ask ctx "test-graph-spec" (list (list 0 ws) (list 0 ws) (fill (+ (graph-base) 4) 4))))
+         (t0 (sys-time-ns)) (p (graph/cuda-cg-patch-create ctx (nth 0 g) ds)) (t1 (sys-time-ns)))
+    (check ctx (cat "patch over " (str n))
+           (and p (= (pvec-ref (get (graph/cuda-cg-patch-retarget p 3 4096) "cur") 3) 4096)))
+    (- t1 t0)))
+
+;; M7: patch creation stays near linear in the buffer count. Growing it 32
+;; times costs about 50 times as much with a merge sort and a tree, and about
+;; 1,000 times as much with an insertion sort or a scan. The bound sits
+;; between the two with room for a loaded machine.
+(def- test-graph-scale (main) (!io !dyn !ffi !actors)
+  (let* ((ctx (start-mock)) (a (graph-time ctx 2048)) (b (graph-time ctx 65536)))
+    (check ctx (cat "graph scaling " (str a) " to " (str b)) (< b (* 250 (max2 a 2000000))))
+    (settle main ctx "graph scale")))
+
+;; Size products refuse any negative factor.
+(def- test-mulok (main) (!io !dyn !ffi !actors)
+  (check main "mulok"
+         (and (= (c/mulok 3 4 5) 60) (= (c/mulok -3 -4) -1) (= (c/mulok -3 4) -1)
+              (= (c/mulok 0 -1) -1) (= (c/mulok 3037000500 3037000500) -1)
+              (= (c/mulok 4294967296 2147483647) 9223372032559808512)
+              (= (c/mulok 4294967296 2147483648) -1))))
+
+;; Main test.
+(def xa-cli-main () (!io !dyn !ffi !actors)
+  (let ((ctx (start-mock)))
+    (tensor! ctx 0 64)
+    (test-kvq ctx) (test-streams ctx) (test-graph ctx) (test-m2 ctx)
+    (test-grammar-c1d ctx) (test-dn ctx) (test-sv ctx) (test-kvx ctx)
+    (test-create-zero ctx) (test-capture ctx) (test-width ctx) (test-floats ctx)
+    (test-regressions ctx)
+    (test-ownership ctx) (test-poison ctx)
+    (let ((v (ask ctx "test-get" (list "violations"))))
+      (if v (print (cat "FAIL mock violations " (str (reverse v)))) nil)
+      (if (or v (ask ctx "test-get" (list "failed"))) 1
+          (progn (print "cuda_kv_test: PASS (99 verbs, strict mock, poison gate)") 0)))))

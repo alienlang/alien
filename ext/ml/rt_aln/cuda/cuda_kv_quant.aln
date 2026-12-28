@@ -1,0 +1,363 @@
+;;; ext/ml/rt_aln/cuda/cuda_kv_quant.aln -- Quantized paged KV cache verbs.
+;;;
+;;; INT8 and FP8-E4M3FN paged writes, split-KV decode and its planner, replacing
+;;; rt_cuda_kv_quant.h. The module owns five verbs. Kernel PTX comes from the
+;;; emit_kv_quant emitters, and every driver effect goes through the gated
+;;; actor context in cuda_kv_ctx.
+
+(module cuda.cuda_kv_quant
+  (import cuda.cuda_kv_ctx :as c)
+  (import cuda.cuda_kv_ctx :only (map-list any-p max min sdt snum sptr parg))
+  (import emit_kv_quant :as kvq-emit)
+  (export kv-quant-verb-names kv-quant-try-dispatch cuda-kv-quant-on-stream-free!)
+
+  ;; PTX thunk for the six base kv-quant kernels.
+  (def- kvq-ptx () (kvq-emit/emit-kv-quant-ptx))
+
+  ;; SM count for planning, with the old 108 fallback.
+  (def- kvq-sms (st) (!io !dyn !ffi !actors)
+    (let ((r (c/cu! st "cuDeviceGetAttribute" (list 16 (c/ctx0 st "rt-device-id" 0)))))
+      (if (and (pairp r) (= (car r) 0) (> (c/nth-or r 1) 0) (< (c/nth-or r 1) 4096))
+        (c/nth-or r 1) 108)))
+
+  ;; Split-KV partition size, exactly as the old planner chose it.
+  (def- kvq-plan-pb (bf16 d mbps sms pbo units)
+    (let* ((pb (cond ((> pbo 0) (if (> pbo mbps) mbps pbo))
+                     ((and (< units (* (if (= bf16 1) 4 3) sms)) (> mbps 8))
+                      (kvq-plan-pb-auto bf16 d mbps sms units))
+                     (t mbps)))
+           (pb2 (if (> pb mbps) mbps pb)))
+      (if (> mbps (* pb2 1024)) (/ (+ mbps 1023) 1024) pb2)))
+
+  ;; Automatic partition size: enough partitions to fill a few waves of SMs.
+  (def- kvq-plan-pb-auto (bf16 d mbps sms units)
+    (if (and (= bf16 1) (= d 128))
+      (let* ((wave (* 10 sms)) (npw (max 1 (/ wave units)))
+             (pb0 (c/ceil-div mbps npw))
+             (minpb (if (and (<= units 16) (<= mbps 128)) 4 8)))
+        (max minpb pb0))
+      (let* ((wave (* (if (= bf16 1) 5 3) sms))
+             (npw0 (/ wave units))
+             (npw1 (if (or (< npw0 1) (and (< (* units npw0 10) (* wave 8)) (>= mbps 64)))
+                     (/ (* wave 2) units) npw0))
+             (npw (max 1 npw1)) (pb1 (max 8 (c/ceil-div mbps npw))))
+        (u64-and (+ pb1 3) -4))))
+
+
+
+  ;; Group chunking for decode: tensor cores take 8 query heads, f32 a power of two.
+  (def- kvq-gc (bf16 d g)
+    (if (= bf16 1) 8
+        (let ((gm (min g (if (= d 128) 4 8))))
+          (if (<= gm 1) 1 (c/pow2-ceil gm)))))
+
+  ;; Decode plan as a map, or nil for a bad shape. Shared by PLAN and decode.
+  (def- kvq-make-plan (bf16 b hq hkv d mbps sms pbo)
+    (cond ((or (<= b 0) (> b 65535) (<= hq 0) (> hq 2147483647) (<= hkv 0) (> hkv 65535)
+               (<= mbps 0) (> mbps 134217727) (and (not (= d 64)) (not (= d 128)))
+               (< pbo 0) (<= sms 0) (> sms 2147483647) (not (= (mod hq hkv) 0))) nil)
+          ((or (> (* b hq) 2147483647) (> (* b mbps) 2147483647)) nil)
+          (t (let* ((g (/ hq hkv)) (gc (kvq-gc bf16 d g)) (nc (c/ceil-div g gc))
+                    (hnc (* hkv nc)))
+               (if (or (<= nc 0) (> hnc 65535)) nil
+                   (let* ((units (* b hnc))
+                          (pb0 (kvq-plan-pb bf16 d mbps sms pbo units))
+                          (np (if (>= pb0 mbps) 1 (c/ceil-div mbps pb0)))
+                          (pb (if (= np 1) mbps pb0)))
+                     (put (put (put (put (put (put (put (map)
+                       "g" g) "gc" gc) "nc" nc) "pb" pb) "np" np)
+                       "ws" (if (> np 1) (* b hq np (+ d 2) 4) 0))
+                       "ctas" (* units np))))))))
+
+  ;; Decode variant index in the emitter's 40-entry table.
+  (def- kvq-variant (fp8 bf16 sc-f16 d gc)
+    (let ((base (+ (* fp8 4) (* sc-f16 2) (if (= d 128) 1 0))))
+      (if (= bf16 1) base (+ 8 (* base 4) (kvq-log2 gc)))))
+
+  ;; Ceiling log2 capped at 30.
+  (def- kvq-log2 (x)
+    (cond ((<= x 1) 0) ((> x 1073741824) 30) (t (- 64 (i64-clz (- x 1))))))
+
+  ;; Decode kernel entry name for a variant.
+  (def- kvq-kernel-name (fp8 bf16 sc-f16 d gc)
+    (let ((qm (if (= fp8 1) "fp8" "int8")) (sm (if (= sc-f16 1) "sf16" "sf32")))
+      (if (= bf16 1)
+        (cat "alien_kvq_decode_" qm "_bf16_" sm "_mma_d" (str d))
+        (cat "alien_kvq_decode_" qm "_f32_" sm "_d" (str d) "_g" (str gc)))))
+
+  ;; Loads the base module once; capture may not load modules.
+  (def- kvq-ensure (st) (!io !dyn !ffi !actors)
+    (cond ((not (c/rt-is-cuda st)) (c/kv-err "ERR_NO_CUDA" "CUDA not initialized"))
+          ((c/subsys-get st "kvq-ready" nil) (c/kv-ok ""))
+          ((c/rt-capturing-p st)
+           (c/kv-err "ERR_INVALID_ARG"
+                     "kv_quant module must be loaded before CGRAPH_BEGIN (run one eager step first)"))
+          (t (let ((r (c/ptx-fn st "kv_quant" kvq-ptx "alien_paged_kv_write_int8_d64")))
+               (if (c/kv-err-p r) r
+                   (progn (c/subsys-put! st "kvq-ready" t)
+                          (c/subsys-put! st "kvq-sms" (kvq-sms st)) (c/kv-ok "")))))))
+
+  ;; Slot list for handle tokens, keeping nil where a handle is bad.
+  (def- kvq-slots (st args n) (!io !dyn !ffi !actors)
+    (if (= n 0) nil
+        (cons (let ((h (c/parse-u64 (car args))))
+                (if h (c/tensor-get st h) nil))
+              (kvq-slots st (cdr args) (- n 1)))))
+
+  ;; Write validation; returns a plan map or a negative code in the old order.
+  (def- kvq-write-plan (ss hkv d bs sms)
+    (let ((kn (nth 0 ss)) (vn (nth 1 ss)) (kc (nth 2 ss)) (vc (nth 3 ss))
+          (ks (nth 4 ss)) (vs (nth 5 ss)) (sl (nth 6 ss)))
+      (cond ((or (not (= (sdt kn) (sdt vn))) (and (not (= (sdt kn) 0)) (not (= (sdt kn) 8)))
+                 (not (= (sdt kc) 9)) (not (= (sdt vc) 9))
+                 (not (= (sdt ks) (sdt vs))) (and (not (= (sdt ks) 7)) (not (= (sdt ks) 0)))
+                 (not (= (sdt sl) 2))) -1)
+            ((or (<= hkv 0) (and (not (= d 64)) (not (= d 128))) (<= bs 0)
+                 (> hkv 65536) (> bs 65536) (<= sms 0)) -2)
+            ((or (< (snum kn) 0) (< (snum kc) 0) (not (= (snum vn) (snum kn)))
+                 (not (= (snum vc) (snum kc)))
+                 (not (= (mod (snum kn) (* hkv d)) 0))
+                 (not (= (mod (snum kc) (* hkv d bs)) 0))) -3)
+            (t (kvq-write-plan2 ss hkv d bs sms (/ (snum kn) (* hkv d))
+                                (/ (snum kc) (* hkv d bs)))))))
+
+  ;; Scale shape, aliasing and overflow checks for a quantized write.
+  (def- kvq-write-plan2 (ss hkv d bs sms ntok nblocks)
+    (cond ((or (not (= (snum (nth 4 ss)) (* nblocks hkv bs)))
+               (not (= (snum (nth 5 ss)) (* nblocks hkv bs)))) -4)
+          ((kvq-write-alias-p ss) -5)
+          ((or (< (snum (nth 6 ss)) ntok) (> (* ntok hkv) 2147483647)
+               (> (* nblocks hkv) 2147483647) (> (* nblocks bs) 2147483647)) -6)
+          (t (put (put (put (put (put (map) "ntok" ntok) "nblocks" nblocks)
+                    "nslots" (* nblocks bs))
+                    "gx" (if (= ntok 0) 0 (min (c/ceil-div (* ntok hkv) 4) (* sms 32))))
+                    "in-bf16" (if (= (sdt (nth 0 ss)) 8) 1 0)))))
+
+  ;; Pointer equality aliasing for writes, exactly the pairs the old code checked.
+  (def- kvq-write-alias-p (ss)
+    (let ((p (map-list (lambda (s) (sptr s)) ss)))
+      (any-p (lambda (pr) (= (nth (car pr) p) (nth (cdr pr) p)))
+               (list (cons 0 2) (cons 0 3) (cons 0 4) (cons 0 5) (cons 1 2) (cons 1 3)
+                     (cons 1 4) (cons 1 5) (cons 6 2) (cons 6 3) (cons 6 4) (cons 6 5)
+                     (cons 2 3) (cons 4 5) (cons 4 2) (cons 4 3) (cons 5 2) (cons 5 3)))))
+
+  ;; PAGED_KV_WRITE_INT8 and PAGED_KV_WRITE_FP8.
+  (def- kvq-write (st fp8 args) (!io !dyn !ffi !actors)
+    (let ((vname (if (= fp8 1) "PAGED_KV_WRITE_FP8" "PAGED_KV_WRITE_INT8"))
+          (v (c/ints-at args 7 3)))
+      (cond ((or (not (= (len args) 10)) (not v))
+             (c/kv-err "ERR_PARSE"
+               "PAGED_KV_WRITE_{INT8,FP8} expects k_new v_new k_cache v_cache k_scales v_scales slot_mapping H_kv D block_size"))
+            (t (let ((e (kvq-ensure st)) (ss (kvq-slots st args 7)))
+                 (cond ((c/kv-err-p e) e)
+                       ((any-p (lambda (s) (or (not s) (not (c/tensorslot-is-cuda s)))) ss)
+                        (c/kv-err "ERR_INVALID_ARG" "PAGED_KV_WRITE_{INT8,FP8}: bad handle"))
+                       (t (kvq-write2 st fp8 vname ss v))))))))
+
+  ;; Plans and launches a quantized write.
+  (def- kvq-write2 (st fp8 vname ss v) (!io !dyn !ffi !actors)
+    (let ((pl (kvq-write-plan ss (nth 0 v) (nth 1 v) (nth 2 v)
+                              (c/subsys-get st "kvq-sms" 108))))
+      (cond ((integerp pl) (kvq-write-err vname pl))
+            ((= (get pl "ntok") 0) (c/kv-ok ""))
+            (t (c/launch! st "kv_quant" kvq-ptx
+                 (cat "alien_paged_kv_write_" (if (= fp8 1) "fp8" "int8")
+                      "_d" (str (nth 1 v)))
+                 (get pl "gx") 1 1 128 0 (c/rt-stream st)
+                 (append (map-list (lambda (s) (parg s)) ss)
+                         (list (c/u32-arg (get pl "ntok")) (c/u32-arg (nth 0 v))
+                               (c/u32-arg (nth 2 v)) (c/u32-arg (get pl "nslots"))
+                               (c/u32-arg (get pl "in-bf16"))
+                               (c/u32-arg (if (= (sdt (nth 4 ss)) 7) 1 0))))
+                 vname)))))
+
+  ;; Write plan error messages in code order.
+  (def- kvq-write-err (vname rc)
+    (c/kv-err "ERR_INVALID_ARG"
+      (if (= rc -1)
+        (cat vname ": k/v_new must be f32|bf16, k/v_cache u8, k/v_scales f16|f32, slot_mapping i32")
+        (c/nth-or (list "PAGED_KV_WRITE_{INT8,FP8}: requires D in {64,128}, H_kv/bs > 0"
+                        "PAGED_KV_WRITE_{INT8,FP8}: KV shape mismatch"
+                        "PAGED_KV_WRITE_{INT8,FP8}: scale shape mismatch (need num_blocks*H_kv*block_size)"
+                        "PAGED_KV_WRITE_{INT8,FP8}: input/cache/scale/slot buffers must be distinct"
+                        "PAGED_KV_WRITE_{INT8,FP8}: slot_mapping too short or sizes overflow")
+                  (- (- 0 rc) 2)))))
+
+  ;; Decode validation; returns a plan map or a negative code.
+  (def- kvq-decode-plan (ss v pbo win sms scale)
+    (let ((b (nth 0 v)) (hq (nth 1 v)) (hkv (nth 2 v)) (d (nth 3 v))
+          (bs (nth 4 v)) (mbps (nth 5 v)))
+      (cond ((or (not (= (sdt (nth 1 ss)) (sdt (nth 0 ss))))
+                 (and (not (= (sdt (nth 1 ss)) 0)) (not (= (sdt (nth 1 ss)) 8)))
+                 (not (= (sdt (nth 2 ss)) 9)) (not (= (sdt (nth 3 ss)) 9))
+                 (not (= (sdt (nth 4 ss)) (sdt (nth 5 ss))))
+                 (and (not (= (sdt (nth 4 ss)) 7)) (not (= (sdt (nth 4 ss)) 0)))
+                 (not (= (sdt (nth 6 ss)) 2)) (not (= (sdt (nth 7 ss)) 2))) -1)
+            ((or (not (= bs 16)) (and (not (= d 64)) (not (= d 128))) (<= b 0) (> b 65535)
+                 (<= hkv 0) (<= hq 0) (<= mbps 0) (< pbo 0) (< win 0) (> win 2147483647)
+                 (<= sms 0) (not (c/finite-f64-p (c/f32-of scale)))
+                 (not (= (mod hq hkv) 0))) -2)
+            ((any-p (lambda (s) (= (sptr s) (sptr (nth 0 ss)))) (cdr ss)) -3)
+            ((or (not (= (snum (nth 1 ss)) (* b hq d))) (not (= (snum (nth 0 ss)) (* b hq d)))
+                 (<= (snum (nth 2 ss)) 0) (not (= (snum (nth 3 ss)) (snum (nth 2 ss))))
+                 (< (snum (nth 6 ss)) (* b mbps)) (< (snum (nth 7 ss)) b)
+                 (not (= (mod (snum (nth 2 ss)) (* hkv 16 d)) 0))) -4)
+            (t (kvq-decode-plan2 ss v pbo sms (/ (snum (nth 2 ss)) (* hkv 16 d)))))))
+
+  ;; Scale shape and final decode geometry.
+  (def- kvq-decode-plan2 (ss v pbo sms nblocks)
+    (let ((b (nth 0 v)) (hq (nth 1 v)) (hkv (nth 2 v)) (d (nth 3 v)) (mbps (nth 5 v))
+          (bf16 (if (= (sdt (nth 1 ss)) 8) 1 0)))
+      (cond ((or (not (= (snum (nth 4 ss)) (* nblocks hkv 16)))
+                 (not (= (snum (nth 5 ss)) (* nblocks hkv 16)))) -5)
+            ((or (> (* nblocks hkv) 2147483647) (> (* b mbps) 2147483647)
+                 (> mbps 134217727)) -6)
+            (t (let ((pl (kvq-make-plan bf16 b hq hkv d mbps sms pbo)))
+                 (if (not pl) -7
+                     (let ((np (get pl "np")) (nml (* b hq (get pl "np"))))
+                       (put (put (put (put (put pl "nblocks" nblocks) "bf16" bf16)
+                                 "threads" (if (and (= bf16 1) (= d 128)) 64 128))
+                                 "mp" (if (> np 1) (* nml d 4) 0))
+                                 "lp" (if (> np 1) (+ (* nml d 4) (* nml 4)) 0)))))))))
+
+  ;; PAGED_ATTN_DECODE_INT8 and PAGED_ATTN_DECODE_FP8.
+  (def- kvq-decode (st fp8 args) (!io !dyn !ffi !actors)
+    (let ((v (c/ints-at args 8 6)) (n (len args)))
+      (cond ((or (< n 15) (> n 17) (not v))
+             (c/kv-err "ERR_PARSE"
+               "PAGED_ATTN_DECODE_{INT8,FP8} expects out q k_cache v_cache k_scales v_scales block_tables context_lens B H_q H_kv D block_size max_blocks scale [part_blocks] [window_size]"))
+            ((not (c/parse-f64 (nth 14 args)))
+             (c/kv-err "ERR_PARSE" "PAGED_ATTN_DECODE_{INT8,FP8}: bad scale"))
+            ((and (>= n 16) (not (integerp (c/parse-i32 (nth 15 args)))))
+             (c/kv-err "ERR_PARSE" "PAGED_ATTN_DECODE_{INT8,FP8}: bad part_blocks"))
+            ((and (>= n 17) (not (integerp (c/parse-i32 (nth 16 args)))))
+             (c/kv-err "ERR_PARSE" "PAGED_ATTN_DECODE_{INT8,FP8}: bad window_size"))
+            (t (kvq-decode2 st fp8 args v (c/parse-f64 (nth 14 args))
+                            (if (>= n 16) (c/parse-i32 (nth 15 args)) 0)
+                            (if (>= n 17) (c/parse-i32 (nth 16 args)) 0))))))
+
+  ;; Validates slots, then launches decode and, when split, the reduce.
+  (def- kvq-decode2 (st fp8 args v scale pbo win) (!io !dyn !ffi !actors)
+    (let ((vname (if (= fp8 1) "PAGED_ATTN_DECODE_FP8" "PAGED_ATTN_DECODE_INT8"))
+          (e (kvq-ensure st)) (ss (kvq-slots st args 8)))
+      (cond ((c/kv-err-p e) e)
+            ((any-p (lambda (s) (or (not s) (not (c/tensorslot-is-cuda s)))) ss)
+             (c/kv-err "ERR_INVALID_ARG" "PAGED_ATTN_DECODE_{INT8,FP8}: bad handle"))
+            (t (let ((pl (kvq-decode-plan ss v pbo win (c/subsys-get st "kvq-sms" 108) scale)))
+                 (if (integerp pl) (kvq-decode-err vname pl)
+                     (kvq-decode3 st fp8 vname ss v pl scale win)))))))
+
+  ;; Decode plan error messages in code order.
+  (def- kvq-decode-err (vname rc)
+    (c/kv-err "ERR_INVALID_ARG"
+      (if (= rc -1)
+        (cat vname ": out/q must share f32|bf16; k/v_cache u8; k/v_scales f16|f32; tables/lens i32")
+        (or (c/nth-or (list "PAGED_ATTN_DECODE_{INT8,FP8}: requires block_size=16, D in {64,128}, H_q%H_kv==0, window>=0"
+                            "PAGED_ATTN_DECODE_{INT8,FP8}: out must not alias an input"
+                            "PAGED_ATTN_DECODE_{INT8,FP8}: shape mismatch"
+                            "PAGED_ATTN_DECODE_{INT8,FP8}: scale shape mismatch"
+                            "PAGED_ATTN_DECODE_{INT8,FP8}: sizes overflow 32-bit block/seq indexing"
+                            "PAGED_ATTN_DECODE_{INT8,FP8}: bad plan")
+                      (- (- 0 rc) 2))
+            "PAGED_ATTN_DECODE_{INT8,FP8}: bad plan"))))
+
+  ;; PTX of one decode variant, or an empty string for a bad index.
+  (def- kvq-dec-ptx (vi)
+    (let ((x (kvq-emit/emit-kv-quant-dec-result vi))) (if (eq (car x) 'ok) (cdr x) "")))
+
+  ;; Loads a decode variant once. Only a load that succeeded is recorded, so
+  ;; after a failed one a capture still gets the refusal it should get instead
+  ;; of a module load inside the capture.
+  (def- kvq-ensure-variant (st vi name) (!io !dyn !ffi !actors)
+    (cond ((get (c/subsys-get st "kvq-variants" (map)) (str vi)) (c/kv-ok ""))
+          ((c/rt-capturing-p st)
+           (c/kv-err "ERR_INVALID_ARG"
+             "kv_quant decode variant must be JIT-compiled before CGRAPH_BEGIN (run one eager step first)"))
+          (t (let ((r (c/ptx-fn st (cat "kv_quant_dec_" (str vi)) (lambda () (kvq-dec-ptx vi))
+                                name)))
+               (if (c/kv-err-p r) r
+                   (progn (c/subsys-put! st "kvq-variants"
+                            (put (c/subsys-get st "kvq-variants" (map)) (str vi) t))
+                          (c/kv-ok "")))))))
+
+  ;; Workspace, variant JIT and the two launches. The C handler multiplies two
+  ;; floats, so the log2(e) constant is rounded to single before the product.
+  (def- kvq-decode3 (st fp8 vname ss v pl scale win) (!io !dyn !ffi !actors)
+    (let* ((bf16 (get pl "bf16")) (sc (if (= (sdt (nth 4 ss)) 7) 1 0)) (d (nth 3 v))
+           (vi (kvq-variant fp8 bf16 sc d (get pl "gc")))
+           (name (kvq-kernel-name fp8 bf16 sc d (get pl "gc")))
+           (sl2 (c/f32-of (f64* (c/f32-of scale) (c/f32-of 1.4426950408889634))))
+           (ev (kvq-ensure-variant st vi name)))
+      (cond ((c/kv-err-p ev) ev)
+            ((not (c/finite-f64-p sl2))
+             (c/kv-err "ERR_INVALID_ARG" "PAGED_ATTN_DECODE_{INT8,FP8}: scale out of range"))
+            (t (let ((ws (if (> (get pl "np") 1)
+                           (c/ctx3 st "rt-ws-acquire!" (cat "kv_quant:" (str (c/rt-stream st)))
+                                   (get pl "ws") (c/rt-stream st) 0) 0)))
+                 (if (and (> (get pl "np") 1) (= ws 0))
+                   (c/kv-err "ERR_OOM" "kv_quant workspace cuMemAlloc failed")
+                   (kvq-decode4 st vname ss v pl win vi name sl2 ws)))))))
+
+  ;; Runs decode plus reduce on a loaded variant.
+  (def- kvq-decode4 (st vname ss v pl win vi name sl2 ws) (!io !dyn !ffi !actors)
+    (let ((r (c/launch! st (cat "kv_quant_dec_" (str vi)) (lambda () (kvq-dec-ptx vi))
+               name (get pl "np") (* (nth 2 v) (get pl "nc")) (nth 0 v) (get pl "threads")
+               0 (c/rt-stream st)
+               (append (map-list (lambda (s) (parg s)) ss)
+                       (list (c/ptr-arg ws)
+                             (c/ptr-arg (if (= ws 0) 0 (+ ws (get pl "mp"))))
+                             (c/ptr-arg (if (= ws 0) 0 (+ ws (get pl "lp"))))
+                             (c/u32-arg (nth 1 v)) (c/u32-arg (nth 2 v)) (c/u32-arg (get pl "g"))
+                             (c/u32-arg (get pl "nc")) (c/u32-arg (nth 5 v))
+                             (c/u32-arg (get pl "nblocks")) (c/u32-arg (get pl "pb"))
+                             (c/u32-arg (get pl "np")) (c/u32-arg win) (c/f32-arg sl2)))
+               vname)))
+      (if (or (c/kv-err-p r) (<= (get pl "np") 1)) r
+          (let ((rr (c/launch! st "kv_quant" kvq-ptx
+                      (if (= (get pl "bf16") 1) "alien_kvq_reduce_bf16" "alien_kvq_reduce_f32")
+                      (nth 1 v) (nth 0 v) 1 256 0 (c/rt-stream st)
+                      (list (parg (nth 0 ss)) (c/ptr-arg ws) (c/ptr-arg (+ ws (get pl "mp")))
+                            (c/ptr-arg (+ ws (get pl "lp"))) (parg (nth 7 ss))
+                            (c/u32-arg (nth 1 v)) (c/u32-arg (nth 3 v)) (c/u32-arg (get pl "np"))
+                            (c/u32-arg (get pl "pb")) (c/u32-arg (nth 5 v)) (c/u32-arg win))
+                      (cat vname " reduce"))))
+            rr))))
+
+  ;; PAGED_KV_QUANT_PLAN, which needs no module and no tensors.
+  (def- kvq-plan-verb (st args) (!io !dyn !ffi !actors)
+    (let ((v (c/ints-at args 2 5)) (n (len args)))
+      (cond ((or (and (not (= n 7)) (not (= n 8)))
+                 (and (not (equal (c/nth-or args 0) "int8")) (not (equal (c/nth-or args 0) "fp8")))
+                 (and (not (equal (c/nth-or args 1) "f32")) (not (equal (c/nth-or args 1) "bf16")))
+                 (not v)
+                 (and (= n 8) (or (not (integerp (c/parse-i32 (nth 7 args))))
+                                  (< (c/parse-i32 (nth 7 args)) 0))))
+             (c/kv-err "ERR_PARSE"
+               "PAGED_KV_QUANT_PLAN expects int8|fp8 f32|bf16 B H_q H_kv D max_blocks [part_blocks]"))
+            (t (let ((pl (kvq-make-plan (if (equal (nth 1 args) "bf16") 1 0)
+                                        (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v) (nth 4 v)
+                                        (c/subsys-get st "kvq-sms" (kvq-sms st))
+                                        (if (= n 8) (c/parse-i32 (nth 7 args)) 0))))
+                 (if (not pl)
+                   (c/kv-err "ERR_INVALID_ARG" "PAGED_KV_QUANT_PLAN: bad shape")
+                   (c/kv-ok (c/i64s-str (get pl "gc") (get pl "nc") (get pl "pb")
+                                        (get pl "np") (get pl "ws") (get pl "ctas")))))))))
+
+  ;; Releases eager kv-quant scratch owned by a stream that is going away.
+  (def cuda-kv-quant-on-stream-free! (st stream) (!io !dyn !ffi !actors)
+    (c/ctx2 st "rt-ws-release!" (cat "kv_quant:" (str stream)) stream 0))
+
+  ;; Dispatches the PAGED_ kv-quant verbs, or nil.
+  (def kv-quant-try-dispatch (st verb args) (!io !dyn !ffi !actors)
+    (cond ((equal verb "PAGED_KV_WRITE_INT8") (kvq-write st 0 args))
+          ((equal verb "PAGED_KV_WRITE_FP8") (kvq-write st 1 args))
+          ((equal verb "PAGED_ATTN_DECODE_INT8") (kvq-decode st 0 args))
+          ((equal verb "PAGED_ATTN_DECODE_FP8") (kvq-decode st 1 args))
+          ((equal verb "PAGED_KV_QUANT_PLAN") (kvq-plan-verb st args))
+          (t nil)))
+
+  ;; The five verbs this module owns.
+  (def kv-quant-verb-names ()
+    (list "PAGED_KV_WRITE_INT8" "PAGED_KV_WRITE_FP8" "PAGED_ATTN_DECODE_INT8"
+          "PAGED_ATTN_DECODE_FP8" "PAGED_KV_QUANT_PLAN"))
+)

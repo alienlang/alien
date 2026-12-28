@@ -1,0 +1,1065 @@
+;;; ext/ml/rt_aln/cuda/cuda_kv_xfer.aln -- Disaggregated KV-cache transfer.
+;;;
+;;; The eight LLAMA3_KV_* verbs from rt_cuda_kv_xfer.h: bulk, layer and FP8
+;;; send, synchronous and asynchronous receive, and layer-pipelined prefill
+;;; over NCCL point to point. LLAMA3_CLOSE belongs to cuda_llm, so this file
+;;; only exposes cuda-kv-on-llama3-close! for the owner of that verb.
+
+(module cuda.cuda_kv_xfer
+  (import cuda.cuda_kv_ctx :as c)
+  (import cuda.cuda_kv_ctx :only (find-idx map-list any-p max min mf i64-ctz))
+  (import emit_kv_xfer :as kvx-emit)
+  (export kv-xfer-verb-names kv-xfer-try-dispatch cuda-kv-on-llama3-close!
+          cuda-kv-xfer-release-staging! cuda-kv-xfer-cleanup!
+          cuda-kv-xfer-fingerprint)
+
+  ;; PTX thunk for the three transfer kernels.
+  (def- kvx-ptx () (kvx-emit/emit-kv-xfer-ptx))
+
+  ;; Transfer engine state, owned by core under one key.
+  (def- kvx-st (st) (!io !dyn !ffi !actors) (c/subsys-get st "kvx" (map)))
+
+  ;; Stores one field of the transfer state.
+  (def- kvx-put! (st k v) (!io !dyn !ffi !actors)
+    (c/subsys-put! st "kvx" (put (kvx-st st) k v)))
+
+  ;; Field of the transfer state with a default.
+  (def- kvx-get (st k d) (!io !dyn !ffi !actors) (c/mget (kvx-st st) k d))
+
+  ;; Active Llama-3 model record, or nil. A record without a sane shape or
+  ;; without live layer pools counts as no model, because the planners divide
+  ;; by its world size and put its layer addresses straight into kernels.
+  (def- kvx-model (st) (!io !dyn !ffi !actors)
+    (let ((m (c/hook! st "llama3-model" nil)))
+      (if (and (mapp m) (> (mf m "world" 0) 0) (> (mf m "kv" 0) 0)
+               (= (mod (mf m "kv" 0) (mf m "world" 0)) 0) (> (mf m "dh" 0) 0)
+               (>= (mf m "layers" 0) 1) (<= (mf m "layers" 0) 80)
+               (> (mf m "blocks" 0) 0) (> (mf m "capacity" 0) 0)
+               (> (mf m "vocab" 0) 0) (>= (mf m "batch" 0) 0) (>= (mf m "spec" 0) 0)
+               (= (len (mf m "layer" nil)) (mf m "layers" 0))
+               (kvx-layers-ok-p (mf m "layer" nil)))
+        m nil)))
+
+  ;; Every layer carries live key and value pools with room in them.
+  (def- kvx-layers-ok-p (xs)
+    (or (null xs)
+        (and (> (mf (car xs) "keys" 0) 0) (> (mf (car xs) "values" 0) 0)
+             (> (mf (car xs) "keys-nbytes" 0) 0) (> (mf (car xs) "values-nbytes" 0) 0)
+             (kvx-layers-ok-p (cdr xs)))))
+
+  ;; True when this session may use the engine.
+  (def- kvx-owns-p (st) (!io !dyn !ffi !actors)
+    (let ((o (kvx-get st "owner" nil)))
+      (or (not o) (equal o (c/ctx0 st "rt-session-id" 0)))))
+
+  ;; Busy error for a foreign owner.
+  (def- kvx-owner-err ()
+    (c/kv-err "ERR_BUSY" "KV transfer engine is currently owned by another live session"))
+
+  ;; Geometry for one sequence slice, or a negative code.
+  (def- kvx-geom (m seq nb wkv)
+    (let* ((seqs (if (> (mf m "spec" 0) 0) 1 (mf m "batch" 0)))
+           (blocks (mf m "blocks" 0)) (layers (mf m "layers" 0))
+           (world (mf m "world" 0)) (skv (mf m "kv" 0)) (dh (mf m "dh" 0))
+           (lkv (mf m "kv-dtype" 0)))
+      (cond ((or (<= seqs 0) (< seq 0) (>= seq seqs) (<= blocks 0) (< nb 1) (> nb blocks)
+                 (< layers 1) (> layers 80)) -1)
+            ((or (< wkv 0) (> wkv 2) (< lkv 0) (> lkv 2)) -2)
+            ((or (< world 1) (<= skv 0) (<= dh 0) (not (= (mod skv world) 0))) -3)
+            (t (kvx-geom2 m seq nb wkv (/ skv world))))))
+
+  ;; Byte sizes, alignment and pool bounds once the shape is sane.
+  (def- kvx-geom2 (m seq nb wkv hkv)
+    (let* ((lkv (mf m "kv-dtype" 0)) (dh (mf m "dh" 0)) (blocks (mf m "blocks" 0))
+           (hd16 (* hkv 16 dh)) (lbk (* hd16 (if (= lkv 0) 2 1)))
+           (wbk (* hd16 (if (= wkv 0) 2 1))) (bsc (* hkv 16 2))
+           (s-kv (* seq blocks lbk)) (s-sc (* seq blocks bsc))
+           (l-kv (* nb wbk)) (l-sc (if (= wkv 0) 0 (* nb bsc)))
+           (l0 (c/nth-or (mf m "layer" nil) 0)))
+      (cond ((or (not (= (u64-and s-kv 15) 0)) (not (= (u64-and l-kv 15) 0))
+                 (not (= (u64-and l-sc 15) 0))
+                 (and (not (= lkv 0)) (not (= (u64-and s-sc 15) 0)))) -4)
+            ((or (> (+ s-kv (* nb lbk)) (mf l0 "keys-nbytes" 0))
+                 (> (+ s-kv (* nb lbk)) (mf l0 "values-nbytes" 0))) -5)
+            ((and (not (= lkv 0))
+                  (or (> (+ s-sc (* nb bsc)) (mf l0 "kscale-nbytes" 0))
+                      (> (+ s-sc (* nb bsc)) (mf l0 "vscale-nbytes" 0)))) -6)
+            ((or (> (* (+ (* l-kv 2) (* l-sc 2)) (mf m "layers" 0)) 9223372036854771712)) -7)
+            (t (let ((tot (+ (* l-kv 2) (* l-sc 2))))
+                 (put (put (put (put (put (put (put (map)
+                   "seq-kv" s-kv) "seq-sc" s-sc) "l-kv" l-kv) "l-sc" l-sc)
+                   "l-tot" tot) "payload" (* tot (mf m "layers" 0))) "pipe" (* tot 4)))))))
+
+  ;; Geometry error with the old wording.
+  (def- kvx-geom-err (m seq nb wkv rc)
+    (c/kv-err "ERR_INVALID_ARG"
+      (cond ((= rc -1) (cat "KV transfer seq=" (str seq) " or n_blocks=" (str nb)
+                            " out of range (seqs="
+                            (str (if (> (mf m "spec" 0) 0) 1 (mf m "batch" 0)))
+                            " blocks=" (str (mf m "blocks" 0)) ")"))
+            ((= rc -2) (cat "KV transfer unsupported wire dtype " (str wkv)))
+            ((= rc -3) (cat "KV transfer invalid TP world " (str (mf m "world" 0))))
+            (t (or (c/nth-or (list "KV transfer slice is not 16-byte aligned"
+                                   "KV transfer exceeds layer KV pool bounds"
+                                   "KV transfer exceeds layer scale pool bounds"
+                                   "KV transfer byte size overflow")
+                             (- (- 0 rc) 4))
+                   "KV transfer byte size overflow")))))
+
+  ;; Creates the stream, events and metadata buffers once. A new CUDA
+  ;; context invalidates every handle the engine holds, so an engine that was
+  ;; ready under another context gets torn down and rebuilt, as it did in C.
+  (def- kvx-ensure (st) (!io !dyn !ffi !actors)
+    (let ((ctx (c/hook! st "cu-context" nil)))
+      (cond ((and (kvx-get st "ready" nil) (kvx-owns-p st)
+                  (equal (kvx-get st "ctx" nil) ctx))
+             (c/kv-ok ""))
+            ((not (kvx-owns-p st)) (kvx-owner-err))
+            ((not (c/rt-is-cuda st))
+             (c/kv-err "ERR_UNSUPPORTED" "KV transfer requires an active CUDA session"))
+            ((not (c/hook! st "nccl-p2p-ready" nil))
+             (c/kv-err "ERR_UNSUPPORTED"
+                       "KV transfer requires NCCL P2P and CUDA query symbols"))
+            (t (if (kvx-get st "ready" nil) (cuda-kv-xfer-cleanup! st) nil)
+               (let ((r (c/ptx-fn st "kv_xfer" kvx-ptx "alien_kvx_copy_segs")))
+                 (if (c/kv-err-p r)
+                   (c/kv-err "ERR_CUDA" "KV transfer PTX function lookup failed")
+                   (kvx-ensure2 st ctx)))))))
+
+  ;; A partial engine goes away before the error comes back, so the next
+  ;; attempt doesn't leak the stream and events this one created.
+  (def- kvx-init-fail (st code msg) (!io !dyn !ffi !actors)
+    (cuda-kv-xfer-cleanup! st) (c/kv-err code msg))
+
+  ;; Stream and layer events for the engine.
+  (def- kvx-ensure2 (st ctx) (!io !dyn !ffi !actors)
+    (let* ((pr (c/cu! st "cuCtxGetStreamPriorityRange" nil))
+           (hi (if (and (pairp pr) (integerp (c/nth-or pr 2))) (c/nth-or pr 2) 0))
+           (sr (c/cu! st "cuStreamCreateWithPriority" (list 1 hi))))
+      (cond ((or (not (pairp sr)) (not (= (car sr) 0)) (<= (c/nth-or sr 1) 0))
+             (c/kv-err "ERR_CUDA" "KV transfer non-blocking stream creation failed"))
+            (t (kvx-put! st "owner" (c/ctx0 st "rt-session-id" 0))
+               (kvx-put! st "stream" (c/nth-or sr 1))
+               (let ((evs (kvx-make-events st 80 nil)))
+                 (kvx-put! st "layer-ev" evs)
+                 (if (any-p (lambda (e) (or (not (integerp e)) (<= e 0))) evs)
+                   (kvx-init-fail st "ERR_CUDA" "KV transfer layer event creation failed")
+                   (let ((ae (c/cu! st "cuEventCreate" (list 2))))
+                     (if (or (not (pairp ae)) (not (= (car ae) 0)) (<= (c/nth-or ae 1) 0))
+                       (kvx-init-fail st "ERR_CUDA"
+                                      "KV transfer async event creation failed")
+                       (progn (kvx-put! st "async-ev" (c/nth-or ae 1))
+                              (kvx-ensure3 st ctx))))))))))
+
+  ;; n timing-disabled events.
+  (def- kvx-make-events (st n acc) (!io !dyn !ffi !actors)
+    (if (= n 0) (reverse acc)
+        (kvx-make-events st (- n 1)
+          (cons (c/nth-or (c/cu! st "cuEventCreate" (list 2)) 1) acc))))
+
+  ;; Metadata buffers: three segment tables and a 64 byte header slot. Each
+  ;; allocation lands in the record as it succeeds, so cleanup can free the
+  ;; ones that came before a failure.
+  (def- kvx-ensure3 (st ctx) (!io !dyn !ffi !actors)
+    (if (kvx-alloc-keys! st (list (cons "dev-ptrs" 2560) (cons "dev-offs" 2560)
+                                  (cons "dev-lens" 2560) (cons "dev-hdr" 64)))
+      (progn (kvx-put! st "ctx" ctx) (kvx-put! st "ready" t) (c/kv-ok ""))
+      (kvx-init-fail st "ERR_OOM" "KV transfer metadata allocation failed")))
+
+  ;; Allocates each (key . bytes) buffer in order, stopping at the first failure.
+  (def- kvx-alloc-keys! (st xs) (!io !dyn !ffi !actors)
+    (if (null xs)
+      t
+      (let ((r (c/cu! st "cuMemAlloc_v2" (list (cdr (car xs))))))
+        (and (pairp r) (= (car r) 0) (> (c/nth-or r 1) 0)
+             (progn (kvx-put! st (car (car xs)) (c/nth-or r 1))
+                    (kvx-alloc-keys! st (cdr xs)))))))
+
+  ;; Staging buffer of at least need bytes, rounded to 4 KiB.
+  (def- kvx-stage! (st need) (!io !dyn !ffi !actors)
+    (cond ((= need 0) (c/kv-ok ""))
+          ((or (< need 0) (> need 9223372036854771712))
+           (c/kv-err "ERR_INVALID_ARG" "KV staging buffer size overflow"))
+          (t (let ((al (u64-and (+ need 4095) -4096)))
+               (if (and (not (= (kvx-get st "stage" 0) 0)) (>= (kvx-get st "stage-cap" 0) al))
+                 (c/kv-ok "")
+                 (kvx-stage2! st al))))))
+
+  ;; Drains and reallocates staging.
+  (def- kvx-stage2! (st al) (!io !dyn !ffi !actors)
+    (if (not (= (kvx-get st "stage" 0) 0))
+      (let ((x (c/cu! st "cuStreamSynchronize" (list (kvx-get st "stream" 0)))))
+        (c/cu! st "cuStreamSynchronize" (list (c/rt-stream st)))
+        (c/cu! st "cuMemFree_v2" (list (kvx-get st "stage" 0)))
+        (kvx-put! st "stage" 0) (kvx-put! st "stage-cap" 0))
+      nil)
+    (let ((r (c/cu! st "cuMemAlloc_v2" (list al))))
+      (if (or (not (pairp r)) (not (= (car r) 0)) (= (c/nth-or r 1) 0))
+        (c/kv-errf "ERR_OOM" "KV staging allocation failed (" (str al) " bytes)")
+        (let ((x (kvx-put! st "stage" (c/nth-or r 1))))
+          (kvx-put! st "stage-cap" al) (c/kv-ok "")))))
+
+  ;; Segment tables for every layer: pointers, staging offsets and lengths.
+  (def- kvx-tables (m g wkv per-layer)
+    (let ((lkv (mf m "kv-dtype" 0)))
+      (cond ((and (not (= wkv lkv)) (not (and (= lkv 0) (= wkv 2)))) nil)
+            (t (let ((spl (if (and (= wkv lkv) (not (= wkv 0))) 4 2)))
+                 (cons spl (kvx-tables-go m g wkv per-layer 0 0 nil nil nil)))))))
+
+  ;; Walks layers building the three tables.
+  (def- kvx-tables-go (m g wkv per-layer i cur ps os ls)
+    (if (= i (mf m "layers" 0))
+      (list (reverse ps) (reverse os) (reverse ls))
+      (let* ((cur0 (if per-layer 0 cur)) (l (nth i (mf m "layer" nil)))
+             (rows (kvx-layer-rows m g wkv l cur0)))
+        (kvx-tables-go m g wkv per-layer (+ i 1) (car rows)
+                       (append (reverse (map-list (lambda (r) (nth 0 r)) (cdr rows))) ps)
+                       (append (reverse (map-list (lambda (r) (nth 1 r)) (cdr rows))) os)
+                       (append (reverse (map-list (lambda (r) (nth 2 r)) (cdr rows))) ls)))))
+
+  ;; Rows for one layer plus the next staging cursor.
+  (def- kvx-layer-rows (m g wkv l cur)
+    (let ((lkv (mf m "kv-dtype" 0)) (lk (get g "l-kv")) (lsc (get g "l-sc"))
+          (kp (+ (mf l "keys" 0) (get g "seq-kv")))
+          (vp (+ (mf l "values" 0) (get g "seq-kv"))))
+      (cond ((and (= wkv lkv) (= wkv 0))
+             (cons (+ cur (* lk 2)) (list (list kp cur lk) (list vp (+ cur lk) lk))))
+            ((= wkv lkv)
+             (cons (+ cur (* lk 2) (* lsc 2))
+                   (list (list kp cur lk) (list vp (+ cur lk) lk)
+                         (list (+ (mf l "kscale" 0) (get g "seq-sc")) (+ cur (* lk 2)) lsc)
+                         (list (+ (mf l "vscale" 0) (get g "seq-sc"))
+                               (+ cur (* lk 2) lsc) lsc))))
+            (t (cons (+ cur (* lk 2) (* lsc 2))
+                     (list (list kp cur (+ cur (* lk 2)))
+                           (list vp (+ cur lk) (+ cur (* lk 2) lsc))))))))
+
+  ;; Uploads the segment tables and returns segments per layer.
+  (def- kvx-upload-tables! (st m g wkv per-layer) (!io !dyn !ffi !actors)
+    (let ((tb (kvx-tables m g wkv per-layer)))
+      (cond ((not tb)
+             (c/kv-errf "ERR_INVALID_ARG" "KV transfer dtype mismatch: local="
+                        (str (mf m "kv-dtype" 0)) " wire=" (str wkv)))
+            (t (let ((mb (* (mf m "layers" 0) (car tb) 8)) (xs (cdr tb)))
+                 (if (any-p (lambda (rc) (not (= rc 0)))
+                       (list (c/cu! st "cuMemcpyHtoD_v2"
+                               (list (kvx-get st "dev-ptrs" 0) (nth 0 xs) mb))
+                             (c/cu! st "cuMemcpyHtoD_v2"
+                               (list (kvx-get st "dev-offs" 0) (nth 1 xs) mb))
+                             (c/cu! st "cuMemcpyHtoD_v2"
+                               (list (kvx-get st "dev-lens" 0) (nth 2 xs) mb))))
+                   (c/kv-err "ERR_CUDA" "KV transfer metadata table upload failed")
+                   (c/kv-ok (car tb))))))))
+
+  ;; Geometry, staging and tables for one transfer.
+  (def- kvx-setup (st m seq nb wkv is-layer) (!io !dyn !ffi !actors)
+    (let ((g (kvx-geom m seq nb wkv)))
+      (cond ((integerp g) (kvx-geom-err m seq nb wkv g))
+            (t (let ((s (kvx-stage! st (if is-layer (get g "pipe") (get g "payload")))))
+                 (if (c/kv-err-p s) s
+                     (let ((u (kvx-upload-tables! st m g wkv is-layer)))
+                       (if (c/kv-err-p u) u (c/kv-ok (cons g (cdr u)))))))))))
+
+  ;; Launch geometry for a layer range.
+  (def- kvx-launch-plan (m nb l0 nl spl wkv)
+    (let ((hkv (/ (mf m "kv" 0) (mf m "world" 0))) (nsegs (* nl spl))
+          (meta (* l0 spl 8)) (lkv (mf m "kv-dtype" 0)))
+      (if (= wkv lkv)
+        (let* ((l-kv (* nb hkv 16 (mf m "dh" 0) (if (= wkv 0) 2 1)))
+               (t0 (cond ((>= nsegs 64) 2) ((>= nsegs 16) 8) (t 32)))
+               (nt (max 1 (c/ceil-div (/ l-kv 16) 256))))
+          (list nsegs meta (min t0 nt) 0 256))
+        (let ((nrows (* nb hkv 16)))
+          (list nsegs meta (max 1 (min 32 (c/ceil-div nrows 4))) nrows 128)))))
+
+  ;; Packs or unpacks layers [l0, l0+nl) from the pre-uploaded tables.
+  (def- kvx-launch-layers! (st m nb l0 nl spl wkv unpack buf stream) (!io !dyn !ffi !actors)
+    (if (or (< l0 0) (< nl 1) (> (+ l0 nl) (mf m "layers" 0)))
+      (c/kv-errf "ERR_INVALID_ARG" "KV transfer layer range [" (str l0) ", "
+                 (str (+ l0 nl)) ") out of bounds")
+      (let* ((pl (kvx-launch-plan m nb l0 nl spl wkv))
+             (nat (= wkv (mf m "kv-dtype" 0)))
+             (name
+               (cond
+                 (nat "alien_kvx_copy_segs")
+                 (unpack "alien_kvx_fp8_to_bf16")
+                 (t "alien_kvx_bf16_to_fp8"))))
+        (c/launch! st "kv_xfer" kvx-ptx name (nth 0 pl) (nth 2 pl) 1 (nth 4 pl) 0 stream
+          (append (list (c/ptr-arg (+ (kvx-get st "dev-ptrs" 0) (nth 1 pl)))
+                        (c/ptr-arg (+ (kvx-get st "dev-offs" 0) (nth 1 pl)))
+                        (c/ptr-arg (+ (kvx-get st "dev-lens" 0) (nth 1 pl)))
+                        (c/ptr-arg buf) (c/u32-arg (nth 0 pl)))
+                  (if nat (list (c/u32-arg (if unpack 1 0)))
+                      (list (c/u32-arg (nth 3 pl)) (c/u32-arg (mf m "dh" 0)))))
+          (if nat "alien_kvx_copy_segs" "KV wire-FP8 kernel")))))
+
+  ;; Fences a previous group's tail before another group queues work.
+  (def- kvx-handoff! (st bit) (!io !dyn !ffi !actors)
+    (let ((pm (u64-and (kvx-get st "pending-mask" 0) 65535)))
+      (cond ((or (= pm 0) (= pm (u64-and bit 65535))) (c/kv-ok ""))
+            (t (let ((prev (i64-ctz pm)))
+                 (if (= (c/cu! st "cuStreamQuery" (list (kvx-get st "stream" 0))) 0)
+                   (progn (kvx-put! st "pending-mask" 0) (c/kv-ok ""))
+                   (let* ((tails (kvx-get st "tails" (c/list-pad nil 16 0)))
+                          (ev (if (> (nth prev tails) 0)
+                                (nth prev tails)
+                                (c/nth-or (c/cu! st "cuEventCreate" (list 2)) 1))))
+                     (cond ((or (not (integerp ev)) (<= ev 0))
+                            (c/kv-err "ERR_CUDA" "KV stream handoff failed"))
+                           ((not (= (c/cu! st "cuEventRecord"
+                                      (list ev (kvx-get st "stream" 0))) 0))
+                            (kvx-put! st "tails" (c/list-set tails prev ev))
+                            (c/kv-err "ERR_CUDA" "KV stream handoff failed"))
+                           (t (kvx-put! st "tails" (c/list-set tails prev ev))
+                              (kvx-put! st "pending-mask" 0) (c/kv-ok ""))))))))))
+
+  ;; One grouped NCCL send or receive, aborting the communicator on failure.
+  (def- kvx-p2p! (st pg ptr nb peer stream recv layer msg) (!io !dyn !ffi !actors)
+    (let ((h (kvx-handoff! st (u64-shl 1 (mf pg "pg-id" 0)))))
+      (if (c/kv-err-p h)
+        h
+        (let* ((nr (c/nccl! st "ncclGroupStart" nil))
+               (nr2 (if (not (= nr 0)) nr
+                        (let ((x (kvx-put! st "pending-mask" (u64-shl 1 (mf pg "pg-id" 0)))))
+                          (let ((fe (c/nccl! st (if recv "ncclRecv" "ncclSend")
+                                      (list ptr nb 0 peer (mf pg "nccl-comm" 0) stream)))
+                                (ee (c/nccl! st "ncclGroupEnd" nil)))
+                            (if (not (= fe 0)) fe ee))))))
+          (if (= nr2 0) (c/kv-ok "")
+              (let ((x (c/hook! st "nccl-abort-comm" (list (mf pg "pg-id" 0)))))
+                (c/kv-err "ERR_DIST_NCCL"
+                  (if (>= layer 0) (cat msg " (layer " (str layer) ")") msg))))))))
+
+  ;; Transfer timeout, honoring the environment override.
+  (def- kvx-timeout (st pg) (!io !dyn !ffi !actors)
+    (let* ((base (if (> (mf pg "timeout-ms" 0) 0) (mf pg "timeout-ms" 0) 15000))
+           (ov (c/ctx1 st "rt-env" "ALIEN_ML_NCCL_TIMEOUT_MS" nil))
+           (v (if ov (c/parse-i64 ov) nil)))
+      (cond ((not (integerp v)) base) ((< v 0) base) ((> v 2147483647) 2147483647) (t v))))
+
+  ;; Bounded wait on a stream, with NCCL async error detection.
+  (def- kvx-wait! (st pg stream what) (!io !dyn !ffi !actors)
+    (let ((to (kvx-timeout st pg)))
+      (kvx-wait-go st pg stream what to (+ (c/ctx0 st "rt-now-ms" 0) to) -1 0)))
+
+  ;; Poll loop: a fault poisons, an async error gets a one second grace.
+  (def- kvx-wait-go (st pg stream what to deadline err-since it) (!io !dyn !ffi !actors)
+    (let ((r (c/cu! st "cuStreamQuery" (list stream))))
+      (cond ((= r 0) (if (and (> stream 0) (= stream (kvx-get st "stream" 0))
+                              (kvx-owns-p st))
+                       (kvx-retire! st) nil)
+                     (c/kv-ok ""))
+            ((not (= r 600))
+             (let ((x (c/ctx0 st "rt-poison!" nil)))
+               (c/hook! st "nccl-abort-comm" (list (mf pg "pg-id" 0)))
+               (c/kv-errf "ERR_SESSION_POISONED" "CUDA fault (" (str r) ") during " what)))
+            ((not (= (u64-and it 63) 63))
+             (if (> it 2048) (c/ctx1 st "rt-sleep-us" 20 nil) nil)
+             (kvx-wait-go st pg stream what to deadline err-since (+ it 1)))
+            (t (kvx-wait-step st pg stream what to deadline err-since it)))))
+
+  ;; Deadline and async error decision, checked every 64 polls.
+  (def- kvx-wait-step (st pg stream what to deadline err-since it) (!io !dyn !ffi !actors)
+    (let* ((ae (c/nccl! st "ncclCommGetAsyncError" (list (mf pg "nccl-comm" 0))))
+           (async (and (pairp ae) (= (car ae) 0) (not (= (c/nth-or ae 1) 0))))
+           (now (c/ctx0 st "rt-now-ms" 0))
+           (es (if (and async (< err-since 0)) now err-since))
+           (expired (and (> to 0) (>= now deadline)))
+           (fire (and async (or (>= now (+ es 1000)) expired))))
+      (cond
+        ((or fire expired)
+         (c/hook! st "nccl-abort-comm" (list (mf pg "pg-id" 0)))
+         (cond
+           ((c/hook! st "p2p-poll-cu" (list stream 10000))
+            (c/ctx0 st "rt-poison!" nil))
+           ((and (> stream 0) (= stream (kvx-get st "stream" 0)) (kvx-owns-p st))
+            (kvx-retire! st))
+           (t nil))
+         (let ((x nil))
+           (c/kv-err (cond ((c/ctx0 st "rt-poisoned?" nil) "ERR_SESSION_POISONED")
+                           (fire "ERR_DIST_NCCL") (t "ERR_DIST_TIMEOUT"))
+                     (cat what " " (if fire "hit NCCL async error"
+                                       "timed out (peer unreachable)")
+                          " after " (str to) " ms; transfer lane aborted"))))
+        (t (kvx-wait-go st pg stream what to deadline es (+ it 1))))))
+
+  ;; Destroys tail events after a proved drain, then forgets them.
+  (def- kvx-retire! (st) (!io !dyn !ffi !actors)
+    (kvx-put! st "pending-mask" 0)
+    (kvx-destroy-evs! st (kvx-get st "tails" nil))
+    (kvx-put! st "tails" (c/list-pad nil 16 0)))
+
+  ;; Validated communicator and peer.
+  (def- kvx-group (st pg-id peer) (!io !dyn !ffi !actors)
+    (let ((pg (c/hook! st "dist-p2p-group" (list pg-id))))
+      (cond ((c/kv-err-p pg) pg)
+            ((not pg) (c/kv-errf "ERR_INVALID_ARG" "invalid process group " (str pg-id)))
+            ((or (<= (mf pg "world-size" 0) 0) (< peer 0) (>= peer (mf pg "world-size" 0))
+                 (= peer (mf pg "rank" 0)))
+             (c/kv-errf "ERR_INVALID_ARG" "KV transfer peer " (str peer) " invalid for pg "
+                        (str pg-id) " (rank " (str (mf pg "rank" 0)) ", world "
+                        (str (mf pg "world-size" 0)) ")"))
+            (t (let ((h (if (kvx-owns-p st) (kvx-handoff! st (u64-shl 1 pg-id)) (c/kv-ok ""))))
+                 (if (c/kv-err-p h) h (c/kv-ok pg)))))))
+
+  ;; Wire header words.
+  (def- kvx-hdr (layers nb nt ft wkv hkv dh)
+    (list 1263949873 layers nb nt ft wkv hkv dh))
+
+  ;; Checks a received header against the local model.
+  (def- kvx-check-hdr (m h allow-zero)
+    (let ((hkv (/ (mf m "kv" 0) (mf m "world" 0))))
+      (cond ((or (not (= (nth 0 h) 1263949873)) (not (= (nth 1 h) (mf m "layers" 0)))
+                 (not (= (nth 6 h) hkv)) (not (= (nth 7 h) (mf m "dh" 0))))
+             (c/kv-errf "ERR_INVALID_ARG" "KV header mismatch (magic=" (c/hex-str (nth 0 h))
+                        " layers=" (str (nth 1 h)) " hkv=" (str (nth 6 h))
+                        " dh=" (str (nth 7 h)) ")"))
+            ((or (< (nth 3 h) 1) (> (nth 3 h) (mf m "capacity" 0)))
+             (c/kv-errf "ERR_INVALID_ARG" "KV header n_tokens=" (str (nth 3 h))
+                        " outside capacity " (str (mf m "capacity" 0))))
+            ((or (not (= (nth 2 h) (c/ceil-div (nth 3 h) 16))) (> (nth 2 h) (mf m "blocks" 0)))
+             (c/kv-errf "ERR_INVALID_ARG" "KV header n_blocks=" (str (nth 2 h))
+                        " inconsistent (expected " (str (c/ceil-div (nth 3 h) 16))
+                        ", cap " (str (mf m "blocks" 0)) ")"))
+            ((and (not allow-zero) (>= (nth 4 h) (mf m "vocab" 0)))
+             (c/kv-errf "ERR_INVALID_ARG" "KV header first_tok=" (str (nth 4 h))
+                        " outside vocab " (str (mf m "vocab" 0))))
+            ((or (< (nth 5 h) 0) (> (nth 5 h) 2))
+             (c/kv-errf "ERR_INVALID_ARG" "KV header unsupported wire_kv=" (str (nth 5 h))))
+            (t (c/kv-ok "")))))
+
+  ;; Bounded integers for one RPC, or an error result.
+  (def- kvx-rpc-ints (st m vid args argc) (!io !dyn !ffi !actors)
+    (let ((pending (kvx-get st "async-pending" nil))
+          (b (if (> (mf m "spec" 0) 0) (mf m "spec" 0) (mf m "batch" 0))))
+      (cond
+        ((and (= vid 7) (not pending)) (kvx-pending-err vid))
+        ((and (not (= vid 7)) pending) (kvx-pending-err vid))
+        ((and (= vid 8) (or (and (= (mf m "spec" 0) 0) (not (= (mf m "batch" 0) 1)))
+                            (<= b 0) (> b 64) (not (= argc (+ 5 b)))))
+         (c/kv-errf "ERR_INVALID_ARG" "LLAMA3_KV_PREFILL_PIPE requires B=1 or spec=R and "
+                    (str (+ 5 b)) " args"))
+        (t
+         (let* ((bd (kvx-bounds m vid b))
+                (vs (kvx-bounded args bd nil)))
+           (if vs (c/kv-ok vs)
+               (c/kv-err "ERR_INVALID_ARG"
+                 (nth (- vid 4)
+                   (list "invalid LLAMA3_KV_SEND arguments"
+                         "invalid LLAMA3_KV_RECV arguments"
+                         "invalid LLAMA3_KV_RECV_ASYNC arguments"
+                         "invalid LLAMA3_KV_RECV_COMMIT arguments"
+                         "invalid LLAMA3_KV_PREFILL_PIPE arguments"
+                         "invalid LLAMA3_KV_RECV_PIPE arguments")))))))))
+
+  ;; Async pending conflict messages.
+  (def- kvx-pending-err (vid)
+    (c/kv-err "ERR_INVALID_ARG"
+      (nth (- vid 4)
+        (list "KV transfer cannot send while an async receive is pending"
+              "KV transfer cannot recv while an async receive is pending"
+              "an async KV receive is already pending"
+              "no pending async KV receive to commit"
+              "cannot run pipelined prefill while async receive is pending"
+              "cannot run pipelined recv while async receive is pending"))))
+
+  ;; Integer bounds per RPC.
+  (def- kvx-bounds (m vid b)
+    (let ((cap (mf m "capacity" 0)) (vocab (mf m "vocab" 0)))
+      (cond ((= vid 7) (list (cons 0 63) (cons 0 1)))
+            ((= vid 4) (list (cons 0 15) (cons 0 255) (cons 0 63) (cons 1 cap)
+                             (cons 0 (- vocab 1))))
+            ((or (= vid 5) (= vid 9)) (list (cons 0 15) (cons 0 255) (cons 0 63) (cons 0 1)))
+            ((= vid 6) (list (cons 0 15) (cons 0 255) (cons 1 cap) (cons 0 2)))
+            (t (list (cons 0 15) (cons 0 255) (cons 0 0) (cons 0 (- cap b)) (cons 1 b))))))
+
+  ;; Parses tokens against bounds, or nil.
+  (def- kvx-bounded (args bd acc)
+    (if (null bd) (reverse acc)
+        (let ((v (c/parse-i32 (car args))))
+          (if (and (integerp v) (>= v (caar bd)) (<= v (cdar bd)))
+            (kvx-bounded (cdr args) (cdr bd) (cons v acc)) nil))))
+
+  ;; Transfer mode: (is-layer . wire-kv) or a negative code.
+  (def- kvx-mode (s lkv allow-fp8)
+    (cond ((equal s "bulk") (cons nil lkv))
+          ((equal s "layer") (cons t lkv))
+          ((and allow-fp8 (equal s "bulk_fp8")) (if (= lkv 1) -2 (cons nil 2)))
+          (t -1)))
+
+  ;; Order the transfer stream after compute.
+  (def- kvx-fence! (st what) (!io !dyn !ffi !actors)
+    (let ((ev (nth 0 (kvx-get st "layer-ev" (list 0)))))
+      (if (and (= (c/cu! st "cuEventRecord" (list ev (c/rt-stream st))) 0)
+               (= (c/cu! st "cuStreamWaitEvent" (list (kvx-get st "stream" 0) ev 0)) 0))
+        (c/kv-ok "") (c/kv-err "ERR_CUDA" what))))
+
+  ;; Send or receive the payload, in one bulk step or layer by layer.
+  (def- kvx-body! (st pg m peer nb wkv spl is-layer recv g msg) (!io !dyn !ffi !actors)
+    (kvx-body-go st pg m peer nb wkv spl is-layer recv g msg 0
+                 (if is-layer (mf m "layers" 0) 1)))
+
+  ;; One transfer step at a time, rotating four pipe slots.
+  (def- kvx-body-go (st pg m peer nb wkv spl is-layer recv g msg i n) (!io !dyn !ffi !actors)
+    (if (= i n) (c/kv-ok "")
+        (let* ((ptr (if is-layer (+ (kvx-get st "stage" 0) (* (mod i 4) (get g "l-tot")))
+                        (kvx-get st "stage" 0)))
+               (bytes (if is-layer (get g "l-tot") (get g "payload")))
+               (l0 (if is-layer i 0)) (nl (if is-layer 1 (mf m "layers" 0)))
+               (ks (kvx-get st "stream" 0))
+               (a (if recv (kvx-p2p! st pg ptr bytes peer ks t (if is-layer i -1) msg)
+                      (kvx-launch-layers! st m nb l0 nl spl wkv nil ptr ks))))
+          (if (c/kv-err-p a) a
+              (let ((b (if recv (kvx-launch-layers! st m nb l0 nl spl wkv t ptr ks)
+                           (kvx-p2p! st pg ptr bytes peer ks nil (if is-layer i -1) msg))))
+                (if (c/kv-err-p b) b
+                    (kvx-body-go st pg m peer nb wkv spl is-layer recv g msg (+ i 1) n)))))))
+
+  ;; Applies the decode step and pending token after a receive.
+  (def- kvx-apply-step! (st m dst nt ft) (!io !dyn !ffi !actors)
+    (cond ((or (<= (mf m "batch" 0) 0) (> (mf m "batch" 0) 64) (< dst 0)
+               (>= dst (mf m "batch" 0)) (< ft 0) (>= ft (mf m "vocab" 0))
+               (< nt 1) (> nt (mf m "capacity" 0)))
+           (c/kv-errf "ERR_INVALID_ARG" "KV apply_step invalid dst_seq=" (str dst)
+                      " n_tokens=" (str nt) " first_tok=" (str ft)))
+          (t (let* ((toks (c/list-set (c/list-pad (mf m "input-tokens" nil) (mf m "batch" 0) 0)
+                                      dst ft))
+                    (rc (c/cu! st "cuMemcpyHtoD_v2"
+                          (list (mf m "tokens-ptr" 0) toks (* (mf m "batch" 0) 4)))))
+               (if (not (= rc 0))
+                 (c/kv-err "ERR_CUDA" "KV apply_step token upload failed")
+                 (let ((x (c/hook! st "llama3-model-put!"
+                            (list (put (put (put (put (put (map)
+                              "input-tokens" toks) "step" nt) "ready" t)
+                              "have-logits" nil) "control-due" nil)))))
+                   (c/kv-ok "")))))))
+
+  ;; Telemetry for a finished transfer.
+  (def- kvx-count! (st bytes) (!io !dyn !ffi !actors)
+    (kvx-put! st "xfer-count" (+ (kvx-get st "xfer-count" 0) 1))
+    (kvx-put! st "total-bytes" (+ (kvx-get st "total-bytes" 0) bytes)))
+
+  ;; LLAMA3_KV_SEND.
+  (def- kvx-send (st m args) (!io !dyn !ffi !actors)
+    (let ((iv (kvx-rpc-ints st m 4 args 6)))
+      (if (c/kv-err-p iv) iv
+          (let ((md (kvx-mode (nth 5 args) (mf m "kv-dtype" 0) t)))
+            (if (integerp md)
+              (c/kv-err "ERR_INVALID_ARG"
+                (if (= md -2) "LLAMA3_KV_SEND bulk_fp8 requires bf16 or fp8 local KV"
+                    "LLAMA3_KV_SEND mode must be bulk, bulk_fp8, or layer"))
+              (kvx-send2 st m (cdr iv) (car md) (cdr md)))))))
+
+  ;; Group, setup, header, payload and drain for a send.
+  (def- kvx-send2 (st m iv is-layer wkv) (!io !dyn !ffi !actors)
+    (let* ((pg (kvx-group st (nth 0 iv) (nth 1 iv))) (nb (c/ceil-div (nth 3 iv) 16))
+           (e (if (c/kv-err-p pg) pg (kvx-ensure st)))
+           (su (if (c/kv-err-p e) e (kvx-setup st m (nth 2 iv) nb wkv is-layer)))
+           (f (if (c/kv-err-p su) su (kvx-fence! st "KV send stream fence failed"))))
+      (if (c/kv-err-p f) f
+          (kvx-send3 st m iv is-layer wkv (cdr pg) nb (car (cdr su)) (cdr (cdr su))))))
+
+  ;; Queues the header and body, then waits.
+  (def- kvx-send3 (st m iv is-layer wkv pg nb g spl) (!io !dyn !ffi !actors)
+    (let* ((t0 (c/ctx0 st "rt-now-us" 0)) (ks (kvx-get st "stream" 0))
+           (hdr (kvx-hdr (mf m "layers" 0) nb (nth 3 iv) (nth 4 iv) wkv
+                         (/ (mf m "kv" 0) (mf m "world" 0)) (mf m "dh" 0)))
+           (rc (c/cu! st "cuMemcpyHtoDAsync_v2" (list (kvx-get st "dev-hdr" 0) hdr 32 ks))))
+      (cond ((not (= rc 0)) (c/kv-err "ERR_CUDA" "KV send header HtoD failed"))
+            (t (let* ((a (kvx-p2p! st pg (kvx-get st "dev-hdr" 0) 32 (nth 1 iv) ks nil -1
+                                   "KV send header ncclSend failed"))
+                      (b (if (c/kv-err-p a) a
+                             (kvx-body! st pg m (nth 1 iv) nb wkv spl is-layer nil g
+                                        (if is-layer "KV layer ncclSend failed"
+                                            "KV bulk ncclSend failed"))))
+                      (w (if (c/kv-err-p b) b (kvx-wait! st pg ks "LLAMA3_KV_SEND"))))
+                 (if (c/kv-err-p w) w
+                     (let ((tot (+ (get g "payload") 32)))
+                       (kvx-count! st tot)
+                       (c/kv-ok (c/i64s-str (- (c/ctx0 st "rt-now-us" 0) t0) tot nb wkv)))))))))
+
+  ;; LLAMA3_KV_RECV and LLAMA3_KV_RECV_PIPE.
+  (def- kvx-recv (st m args pipe) (!io !dyn !ffi !actors)
+    (let ((iv (kvx-rpc-ints st m (if pipe 9 5) args (if pipe 4 5))))
+      (cond ((c/kv-err-p iv) iv)
+            ((and (not pipe) (integerp (kvx-mode (nth 4 args) (mf m "kv-dtype" 0) nil)))
+             (c/kv-err "ERR_INVALID_ARG" "LLAMA3_KV_RECV mode must be bulk or layer"))
+            (t (kvx-recv2 st m (cdr iv) pipe
+                          (if pipe t (car (kvx-mode (nth 4 args) (mf m "kv-dtype" 0) nil))))))))
+
+  ;; Header first, because the payload shape comes from the peer.
+  (def- kvx-recv2 (st m iv pipe is-layer) (!io !dyn !ffi !actors)
+    (let* ((pg (kvx-group st (nth 0 iv) (nth 1 iv)))
+           (e (if (c/kv-err-p pg) pg (kvx-ensure st))))
+      (if (c/kv-err-p e) e
+          (let* ((pg2 (cdr pg)) (ks (kvx-get st "stream" 0)) (t0 (c/ctx0 st "rt-now-us" 0))
+                 (a (kvx-p2p! st pg2 (kvx-get st "dev-hdr" 0) 32 (nth 1 iv) ks t -1
+                              (if pipe "pipelined recv header failed"
+                                  "KV recv header ncclRecv failed")))
+                 (w (if (c/kv-err-p a) a
+                        (kvx-wait! st pg2 ks (if pipe "LLAMA3_KV_RECV_PIPE(hdr)"
+                                                 "LLAMA3_KV_RECV(hdr)")))))
+            (if (c/kv-err-p w) w (kvx-recv3 st m iv pipe is-layer pg2 ks t0))))))
+
+  ;; Reads the header back and receives the payload.
+  (def- kvx-recv3 (st m iv pipe is-layer pg ks t0) (!io !dyn !ffi !actors)
+    (let ((hr (c/cu! st "cuMemcpyDtoH_v2" (list (kvx-get st "dev-hdr" 0) 32))))
+      (cond ((or (not (pairp hr)) (not (= (car hr) 0)))
+             (c/kv-err "ERR_CUDA" (if pipe "pipelined recv header DtoH failed"
+                                      "KV recv header DtoH failed")))
+            (t (let* ((h (c/list-pad (c/nth-or hr 1) 8 0)) (chk (kvx-check-hdr m h pipe))
+                      (su (if (c/kv-err-p chk) chk
+                              (kvx-setup st m (nth 2 iv) (nth 2 h) (nth 5 h) is-layer))))
+                 (if (c/kv-err-p su) su
+                     (kvx-recv4 st m iv pipe is-layer pg ks t0 h
+                                (car (cdr su)) (cdr (cdr su)))))))))
+
+  ;; Body, optional footer, drain and step application.
+  (def- kvx-recv4 (st m iv pipe is-layer pg ks t0 h g spl) (!io !dyn !ffi !actors)
+    (let* ((a (kvx-body! st pg m (nth 1 iv) (nth 2 h) (nth 5 h) spl is-layer t g
+                         (cond (pipe "pipelined recv layer failed")
+                               (is-layer "KV layer ncclRecv failed")
+                               (t "KV bulk ncclRecv failed"))))
+           (b (if (or (c/kv-err-p a) (not pipe)) a
+                  (kvx-p2p! st pg (+ (kvx-get st "dev-hdr" 0) 32) 16 (nth 1 iv) ks t -1
+                            "pipelined recv footer failed")))
+           (w (if (c/kv-err-p b) b
+                  (kvx-wait! st pg ks (if pipe "LLAMA3_KV_RECV_PIPE(kv)" "LLAMA3_KV_RECV")))))
+      (if (c/kv-err-p w) w (kvx-recv5 st m iv pipe t0 h g))))
+
+  ;; Footer carries the first token for a pipelined receive.
+  (def- kvx-recv5 (st m iv pipe t0 h g) (!io !dyn !ffi !actors)
+    (let ((fr (if pipe (c/cu! st "cuMemcpyDtoH_v2" (list (+ (kvx-get st "dev-hdr" 0) 32) 16))
+                  (list 0 (list 0 (nth 4 h) (nth 3 h) 0)))))
+      (cond
+        ((or (not (pairp fr)) (not (= (car fr) 0)))
+         (c/kv-err "ERR_CUDA" "pipelined recv footer DtoH failed"))
+        (t
+         (let ((f (c/list-pad (c/nth-or fr 1) 4 0)))
+           (cond
+             ((and pipe (or (not (= (nth 0 f) 1263945265))
+                            (not (= (nth 2 f) (nth 3 h)))
+                            (>= (nth 1 f) (mf m "vocab" 0))))
+              (c/kv-errf "ERR_INVALID_ARG" "pipelined KV footer invalid (magic="
+                         (c/hex-str (nth 0 f)) " n_tok=" (str (nth 2 f))
+                         " first=" (str (nth 1 f)) ")"))
+             (t
+              (let* ((ft (if pipe (nth 1 f) (nth 4 h)))
+                     (ap (if (= (nth 3 iv) 1)
+                           (kvx-apply-step! st m (nth 2 iv) (nth 3 h) ft)
+                           (c/kv-ok ""))))
+                (if (c/kv-err-p ap) ap
+                    (let ((tot (+ (get g "payload") 32 (if pipe 16 0))))
+                      (kvx-count! st tot)
+                      (c/kv-ok (c/i64s-str (- (c/ctx0 st "rt-now-us" 0) t0)
+                                           tot (nth 3 h) ft (nth 5 h)))))))))))))
+
+  ;; LLAMA3_KV_RECV_ASYNC: posts header and bulk payload, then returns.
+  (def- kvx-recv-async (st m args) (!io !dyn !ffi !actors)
+    (let ((iv (kvx-rpc-ints st m 6 args 4)))
+      (if (c/kv-err-p iv) iv
+          (let* ((iv2 (cdr iv)) (pg (kvx-group st (nth 0 iv2) (nth 1 iv2)))
+                 (nb (c/ceil-div (nth 2 iv2) 16))
+                 (e (if (c/kv-err-p pg) pg (kvx-ensure st)))
+                 (g (if (c/kv-err-p e) e (kvx-geom m 0 nb (nth 3 iv2)))))
+            (cond ((c/kv-err-p g) g)
+                  ((integerp g) (kvx-geom-err m 0 nb (nth 3 iv2) g))
+                  (t (let ((s (kvx-stage! st (get g "payload"))))
+                       (if (c/kv-err-p s) s (kvx-recv-async2 st iv2 (cdr pg) nb g)))))))))
+
+  ;; Posts both receives and records the completion event.
+  (def- kvx-recv-async2 (st iv pg nb g) (!io !dyn !ffi !actors)
+    (kvx-put! st "async-start" (c/ctx0 st "rt-now-us" 0))
+    (let* ((ks (kvx-get st "stream" 0))
+           (a (kvx-p2p! st pg (kvx-get st "dev-hdr" 0) 32 (nth 1 iv) ks t -1
+                        "LLAMA3_KV_RECV_ASYNC enqueue failed"))
+           (b (if (c/kv-err-p a) a
+                  (kvx-p2p! st pg (kvx-get st "stage" 0) (get g "payload") (nth 1 iv) ks t -1
+                            "LLAMA3_KV_RECV_ASYNC enqueue failed"))))
+      (cond ((c/kv-err-p b) b)
+            ((not (= (c/cu! st "cuEventRecord" (list (kvx-get st "async-ev" 0) ks)) 0))
+             (let ((x (c/hook! st "nccl-abort-comm" (list (nth 0 iv)))))
+               (c/kv-err "ERR_DIST_NCCL" "LLAMA3_KV_RECV_ASYNC enqueue failed")))
+            (t (kvx-put! st "async-pending" t) (kvx-put! st "async-pg" (nth 0 iv))
+               (kvx-put! st "async-peer" (nth 1 iv)) (kvx-put! st "async-nblocks" nb)
+               (kvx-put! st "async-wire" (nth 3 iv))
+               (kvx-put! st "async-bytes" (+ (get g "payload") 32))
+               (c/kv-ok (c/i64s-str (+ (get g "payload") 32) nb))))))
+
+  ;; LLAMA3_KV_RECV_POLL.
+  (def- kvx-recv-poll (st) (!io !dyn !ffi !actors)
+    (cond ((not (kvx-owns-p st)) (kvx-owner-err))
+          ((not (kvx-get st "async-pending" nil)) (c/kv-ok "0"))
+          (t (let ((r (c/cu! st "cuEventQuery" (list (kvx-get st "async-ev" 0)))))
+               (cond ((= r 0) (c/kv-ok "1"))
+                     ((= r 600) (c/kv-ok "0"))
+                     (t (let ((x (c/ctx0 st "rt-poison!" nil)))
+                          (kvx-put! st "async-pending" nil)
+                          (c/kv-errf "ERR_SESSION_POISONED"
+                                     "CUDA fault (" (str r) ") polling async KV receive"))))))))
+
+  ;; LLAMA3_KV_RECV_COMMIT: drains, checks the header and unpacks on compute.
+  (def- kvx-recv-commit (st m args) (!io !dyn !ffi !actors)
+    (let ((iv (if (kvx-owns-p st) (kvx-rpc-ints st m 7 args 2) (kvx-owner-err))))
+      (if (c/kv-err-p iv) iv
+          (let ((pg (c/hook! st "dist-get-group" (list (kvx-get st "async-pg" 0)))))
+            (kvx-put! st "async-pending" nil)
+            (cond ((c/kv-err-p pg) pg)
+                  ((not pg) (c/kv-err "ERR_INVALID_ARG" "invalid process group"))
+                  (t (let ((w (kvx-wait! st pg (kvx-get st "stream" 0) "LLAMA3_KV_RECV_COMMIT")))
+                       (if (c/kv-err-p w) w (kvx-commit2 st m (cdr iv))))))))))
+
+  ;; Header readback, consistency and unpack for a commit.
+  (def- kvx-commit2 (st m iv) (!io !dyn !ffi !actors)
+    (let ((hr (c/cu! st "cuMemcpyDtoH_v2" (list (kvx-get st "dev-hdr" 0) 32))))
+      (cond ((or (not (pairp hr)) (not (= (car hr) 0)))
+             (c/kv-err "ERR_CUDA" "KV commit header readback failed"))
+            (t (let* ((h (c/list-pad (c/nth-or hr 1) 8 0)) (chk (kvx-check-hdr m h nil)))
+                 (cond ((c/kv-err-p chk) chk)
+                       ((or (not (= (nth 2 h) (kvx-get st "async-nblocks" 0)))
+                            (not (= (nth 5 h) (kvx-get st "async-wire" 0))))
+                        (c/kv-errf "ERR_INVALID_ARG" "KV async commit header (" (str (nth 2 h))
+                                   " blocks, kv=" (str (nth 5 h)) ") differs from posted ("
+                                   (str (kvx-get st "async-nblocks" 0)) ", "
+                                   (str (kvx-get st "async-wire" 0)) ")"))
+                       (t (kvx-commit3 st m iv h))))))))
+
+  ;; Unpack launch and reply for a commit.
+  (def- kvx-commit3 (st m iv h) (!io !dyn !ffi !actors)
+    (let* ((u0 (c/ctx0 st "rt-now-us" 0)) (g (kvx-geom m (nth 0 iv) (nth 2 h) (nth 5 h))))
+      (if (integerp g) (kvx-geom-err m (nth 0 iv) (nth 2 h) (nth 5 h) g)
+          (let* ((u (kvx-upload-tables! st m g (nth 5 h) nil))
+                 (l (if (c/kv-err-p u) u
+                        (kvx-launch-layers! st m (nth 2 h) 0 (mf m "layers" 0) (cdr u)
+                                            (nth 5 h) t (kvx-get st "stage" 0)
+                                            (c/rt-stream st)))))
+            (cond ((c/kv-err-p l) l)
+                  ((not (= (c/hook! st "cuda-sync" nil) 0))
+                   (c/kv-err "ERR_CUDA" "KV commit unpack sync failed"))
+                  (t (let ((unpack (- (c/ctx0 st "rt-now-us" 0) u0))
+                           (ap (if (= (nth 1 iv) 1)
+                                 (kvx-apply-step! st m (nth 0 iv) (nth 3 h) (nth 4 h))
+                                 (c/kv-ok ""))))
+                       (if (c/kv-err-p ap) ap
+                           (let ((x (kvx-count! st (kvx-get st "async-bytes" 0))))
+                             (c/kv-ok (c/i64s-str
+                                        (- (c/ctx0 st "rt-now-us" 0) (kvx-get st "async-start" 0))
+                                        unpack (kvx-get st "async-bytes" 0)
+                                        (nth 3 h) (nth 4 h) (nth 5 h))))))))))))
+
+  ;; FNV-1a style preflight fingerprint over position, count and tokens.
+  ;; The fold wraps at 64 bits exactly as the C leaf does, and only the final
+  ;; value loses its sign bit. Reducing each step modulo 2^62, as an earlier
+  ;; draft did, would make the two peers disagree about the same transfer.
+  (def cuda-kv-xfer-fingerprint (sig p vc toks)
+    (u64-and (kvx-fp-go (u64-xor (u64-xor sig (u64-shl (u64-and p 4294967295) 16))
+                                 (u64-and vc 4294967295))
+                        toks)
+             9223372036854775807))
+
+  ;; Fingerprint fold over tokens, wrapping like the old 64-bit code.
+  (def- kvx-fp-go (fp toks)
+    (if (null toks)
+      fp
+      (kvx-fp-go (u64* (u64-xor fp (u64-and (car toks) 4294967295)) 1099511628211)
+                 (cdr toks))))
+
+  ;; LLAMA3_KV_PREFILL_PIPE: layer pipelined prefill that ships KV as it computes.
+  (def- kvx-prefill-pipe (st m args) (!io !dyn !ffi !actors)
+    (let ((iv (kvx-rpc-ints st m 8 args (len args))))
+      (if (c/kv-err-p iv) iv
+          (let* ((b (if (> (mf m "spec" 0) 0) (mf m "spec" 0) (mf m "batch" 0)))
+                 (toks (kvx-pipe-toks args b (mf m "vocab" 0) 0 nil)))
+            (if (c/kv-err-p toks) toks
+                (kvx-pipe2 st m (cdr iv) b (cdr toks)))))))
+
+  ;; Token arguments, each inside the vocabulary.
+  (def- kvx-pipe-toks (args b vocab j acc)
+    (cond ((= j b) (c/kv-ok (reverse acc)))
+          (t (let ((v (c/parse-i32 (nth (+ 5 j) args))))
+               (if (and (integerp v) (>= v 0) (< v vocab))
+                 (kvx-pipe-toks args b vocab (+ j 1) (cons v acc))
+                 (c/kv-errf "ERR_INVALID_ARG" "LLAMA3_KV_PREFILL_PIPE token " (str j)
+                            " outside vocabulary"))))))
+
+  ;; Groups, setup and the cross-rank preflight for a pipelined prefill.
+  (def- kvx-pipe2 (st m iv b toks) (!io !dyn !ffi !actors)
+    (let* ((tp (c/hook! st "dist-get-group" (list (mf m "pg-id" 0))))
+           (xp (kvx-group st (nth 0 iv) (nth 1 iv)))
+           (e (if (c/kv-err-p xp) xp (kvx-ensure st)))
+           (nt (+ (nth 3 iv) (nth 4 iv))) (nb (c/ceil-div nt 16)))
+      (cond ((c/kv-err-p tp) tp)
+            ((c/kv-err-p e) e)
+            ((or (not (mf tp "is-nccl" nil)) (not (= (mf tp "world-size" 0) (mf m "world" 0)))
+                 (not (= (mf tp "rank" 0) (mf m "rank" 0))))
+             (c/kv-err "ERR_INVALID_ARG" "Llama-3 TP group mismatch in LLAMA3_KV_PREFILL_PIPE"))
+            ((not (c/tensor-get st (mf m "logits-handle" 0)))
+             (c/kv-err "ERR_INTERNAL" "Llama-3 logits handle missing"))
+            (t (let ((su (kvx-setup st m (nth 2 iv) nb (mf m "kv-dtype" 0) t)))
+                 (if (c/kv-err-p su) su
+                     (let ((pf (c/hook! st "dist-nccl-preflight"
+                                 (list tp (mf m "pg-id" 0) 74 (mf m "next-run" 0)
+                                       (cuda-kv-xfer-fingerprint (mf m "input-signature" 0)
+                                                        (nth 3 iv) (nth 4 iv) toks)
+                                       b (nth 3 iv)))))
+                       (if (c/kv-err-p pf) pf
+                           (kvx-pipe3 st m iv b toks tp (cdr xp) nt nb
+                                      (car (cdr su)) (cdr (cdr su)))))))))))
+
+  ;; Uploads the step's tokens. Nothing has reached the peer yet, so a failed
+  ;; upload is a local error that leaves the transfer communicator alone.
+  (def- kvx-pipe-tokens! (st m p b toks) (!io !dyn !ffi !actors)
+    (let* ((spec (> (mf m "spec" 0) 0))
+           (up (if spec
+                 (c/cu! st "cuMemcpyHtoD_v2"
+                   (list (mf m "spec-bc" 0)
+                         (map-list (lambda (x) (f64->f32-bits (f64 x))) (cons p toks))
+                         (* (+ b 1) 4)))
+                 (c/cu! st "cuMemcpyHtoD_v2" (list (mf m "tokens-ptr" 0) (list (car toks)) 4)))))
+      (cond ((not (= up 0))
+             (c/kv-errf "ERR_CUDA" "Llama-3 pipe " (if spec "spec rec" "token") " failed: " (str up)))
+            (t (if spec nil
+                   (c/hook! st "llama3-model-put!"
+                     (list (put (map) "input-tokens" (kvx-first-token m (car toks))))))
+               (c/kv-ok "")))))
+
+  ;; The model's pending tokens with sequence 0 replaced.
+  (def- kvx-first-token (m tok)
+    (c/list-set (c/list-pad (mf m "input-tokens" nil) (mf m "batch" 0) 0) 0 tok))
+
+  ;; Token upload, header send, embedding and the layer loop. Once the header
+  ;; goes out, an error aborts the transfer group.
+  (def- kvx-pipe3 (st m iv b toks tp xp nt nb g spl) (!io !dyn !ffi !actors)
+    (c/hook! st "llama3-model-put!" (list (put (map) "next-run" (+ (mf m "next-run" 0) 1))))
+    (let ((up (kvx-pipe-tokens! st m (nth 3 iv) b toks)))
+      (if (c/kv-err-p up) up (kvx-pipe-hdr st m iv b toks tp xp nt nb g spl))))
+
+  ;; Header upload and send, then the compute pipeline.
+  (def- kvx-pipe-hdr (st m iv b toks tp xp nt nb g spl) (!io !dyn !ffi !actors)
+    (let* ((t0 (c/ctx0 st "rt-now-us" 0)) (ks (kvx-get st "stream" 0))
+           (hdr (kvx-hdr (mf m "layers" 0) nb nt 0 (mf m "kv-dtype" 0)
+                         (/ (mf m "kv" 0) (mf m "world" 0)) (mf m "dh" 0)))
+           (rc (c/cu! st "cuMemcpyHtoDAsync_v2" (list (kvx-get st "dev-hdr" 0) hdr 32 ks))))
+      (cond ((not (= rc 0))
+             (kvx-abort st xp (c/kv-err "ERR_DIST_NCCL" "pipelined prefill header send failed")))
+            (t (let ((a (kvx-p2p! st xp (kvx-get st "dev-hdr" 0) 32 (nth 1 iv) ks nil -1
+                                  "pipelined prefill header send failed")))
+                 (if (c/kv-err-p a) a (kvx-pipe4 st m iv b toks tp xp nt nb g spl t0)))))))
+
+  ;; Aborts the transfer communicator and returns the error.
+  (def- kvx-abort (st xp e) (!io !dyn !ffi !actors)
+    (let ((x (c/hook! st "nccl-abort-comm" (list (mf xp "pg-id" 0))))) e))
+
+  ;; Metadata, embedding, layer loop and the final head.
+  (def- kvx-pipe4 (st m iv b toks tp xp nt nb g spl t0) (!io !dyn !ffi !actors)
+    (let* ((width (* b (mf m "dim" 0)))
+           (a (c/hook! st "llama3-metadata-step" (list (nth 3 iv))))
+           (d (if (c/kv-err-p a) a (c/hook! st "llama3-embed" (list b))))
+           (e (if (c/kv-err-p d) d
+                  (c/hook! st "llama3-ar-exact" (list tp (mf m "x" 0) width)))))
+      (if (c/kv-err-p e) (kvx-abort st xp e)
+          (let ((r (kvx-pipe-layers st m iv tp xp nb g spl width 0 (cdr-or e))))
+            (if (c/kv-err-p r) r (kvx-pipe5 st m iv b tp xp nt nb g t0 (cdr r)))))))
+
+  ;; Payload of a hook result, or the value itself.
+  (def- cdr-or (r) (if (c/kv-ok-p r) (cdr r) r))
+
+  ;; One layer: attention, event handoff, pack and send, then the feed-forward.
+  (def- kvx-pipe-layers (st m iv tp xp nb g spl width l used-os) (!io !dyn !ffi !actors)
+    (if (= l (mf m "layers" 0)) (c/kv-ok used-os)
+        (let ((a (c/hook! st "llama3-compute" (list l "attn"))))
+          (if (c/kv-err-p a) (kvx-abort st xp a)
+              (kvx-pipe-layer2 st m iv tp xp nb g spl width l used-os)))))
+
+  ;; Event handoff and the layer send, overlapped with the feed-forward.
+  (def- kvx-pipe-layer2 (st m iv tp xp nb g spl width l used-os) (!io !dyn !ffi !actors)
+    (let* ((ks (kvx-get st "stream" 0)) (ev (nth l (kvx-get st "layer-ev" nil)))
+           (slot (+ (kvx-get st "stage" 0) (* (mod l 4) (get g "l-tot")))))
+      (cond ((or (not (= (c/cu! st "cuEventRecord" (list ev (c/rt-stream st))) 0))
+                 (not (= (c/cu! st "cuStreamWaitEvent" (list ks ev 0)) 0)))
+             (kvx-abort st xp (c/kv-err "ERR_CUDA" "pipelined layer event handoff failed")))
+            (t (let ((pk (kvx-launch-layers! st m nb l 1 spl (mf m "kv-dtype" 0) nil slot ks)))
+                 (if (c/kv-err-p pk) (kvx-abort st xp pk)
+                     (let ((sd (kvx-p2p! st xp slot (get g "l-tot") (nth 1 iv) ks nil l
+                                         "pipelined layer ncclSend failed")))
+                       (if (c/kv-err-p sd) sd
+                           (kvx-pipe-layer3 st m iv tp xp nb g spl width l used-os)))))))))
+
+  ;; Attention collective, feed-forward and down collective.
+  (def- kvx-pipe-layer3 (st m iv tp xp nb g spl width l used-os) (!io !dyn !ffi !actors)
+    (let* ((a (c/hook! st "llama3-ar-exact" (list tp (mf m "attn" 0) width)))
+           (d (if (c/kv-err-p a) a (c/hook! st "llama3-compute" (list l "ffn"))))
+           (e (if (c/kv-err-p d) d (c/hook! st "llama3-ar-exact" (list tp (mf m "down" 0) width)))))
+      (if (c/kv-err-p e) (kvx-abort st xp e)
+          (kvx-pipe-layers st m iv tp xp nb g spl width (+ l 1)
+                           (or used-os (cdr-or a) (cdr-or e))))))
+
+  ;; Final norm, head, argmax, footer and reply.
+  (def- kvx-pipe5 (st m iv b tp xp nt nb g t0 used-os) (!io !dyn !ffi !actors)
+    (let* ((a (c/hook! st "llama3-final-head" (list tp b used-os)))
+           (w (if (c/kv-err-p a) a (kvx-wait! st tp (c/rt-stream st) "LLAMA3_KV_PREFILL_PIPE(compute)"))))
+      (cond ((c/kv-err-p w) (kvx-abort st xp w))
+            ((and used-os (not (= (c/hook! st "os-error" (list tp)) 0)))
+             (kvx-abort st xp
+               (c/kv-err "ERR_DIST_TIMEOUT" "pipelined one-shot collective reported device error")))
+            (t (kvx-pipe6 st m iv b xp nt g t0)))))
+
+  ;; Downloads the argmax ids, sends the footer and reports timings.
+  (def- kvx-pipe6 (st m iv b xp nt g t0) (!io !dyn !ffi !actors)
+    (let* ((out (if (> (mf m "spec" 0) 0) (mf m "spec-out-ptr" 0) (mf m "tokens-ptr" 0)))
+           (dr (c/cu! st "cuMemcpyDtoH_v2" (list out (* b 4)))))
+      (if (or (not (pairp dr)) (not (= (car dr) 0)))
+        (kvx-abort st xp (c/kv-err "ERR_CUDA" "pipelined argmax download"))
+        (let* ((ids (c/list-pad (c/nth-or dr 1) b 0)) (t-comp (c/ctx0 st "rt-now-us" 0))
+               (ft (nth (- (nth 4 iv) 1) ids)) (ks (kvx-get st "stream" 0))
+               (ftr (list 1263945265 ft nt 0))
+               (rc (c/cu! st "cuMemcpyHtoDAsync_v2"
+                     (list (+ (kvx-get st "dev-hdr" 0) 32) ftr 16 ks))))
+          (c/hook! st "llama3-model-put!"
+            (list (let ((u (put (put (map) "step" nt) "have-logits" t)))
+                    (if (> (mf m "spec" 0) 0) u
+                        (put u "input-tokens" (kvx-first-token m ft))))))
+          (cond ((not (= rc 0))
+                 (kvx-abort st xp (c/kv-err "ERR_DIST_NCCL" "pipelined footer ncclSend failed")))
+                (t (let* ((a (kvx-p2p! st xp (+ (kvx-get st "dev-hdr" 0) 32) 16 (nth 1 iv) ks
+                                       nil -1 "pipelined footer ncclSend failed"))
+                          (w (if (c/kv-err-p a) a
+                                 (kvx-wait! st xp ks "LLAMA3_KV_PREFILL_PIPE(kv)"))))
+                     (if (c/kv-err-p w) w
+                         (let ((done (c/ctx0 st "rt-now-us" 0))
+                               (bytes (+ (get g "payload") 32 16)))
+                           (kvx-count! st bytes)
+                           (c/kv-ok (c/i64s-str (- done t0) (- t-comp t0)
+                                                (if (> done t-comp) (- done t-comp) 0)
+                                                bytes ft)))))))))))
+
+  ;; Releases staging after a proved drain, for model close and teardown.
+  (def cuda-kv-xfer-release-staging! (st) (!io !dyn !ffi !actors)
+    (cond ((or (not (c/hook! st "can-drain" nil)) (not (kvx-owns-p st))) nil)
+          ((and (not (= (kvx-get st "stream" 0) 0))
+                (c/hook! st "p2p-poll-cu" (list (kvx-get st "stream" 0) 10000)))
+           (c/ctx0 st "rt-poison!" nil))
+          (t (kvx-retire! st) (kvx-put! st "async-pending" nil)
+             (if (not (= (kvx-get st "stage" 0) 0))
+               (let ((x (c/cu! st "cuMemFree_v2" (list (kvx-get st "stage" 0)))))
+                 (kvx-put! st "stage" 0) (kvx-put! st "stage-cap" 0)) nil))))
+
+  ;; Full teardown of the transfer engine. A foreign owner's engine stays
+  ;; untouched. On a poisoned session only the local record goes away, so
+  ;; teardown never synchronizes behind the fault that poisoned it, and a
+  ;; capture that's still open or stuck also keeps the driver out of it.
+  (def cuda-kv-xfer-cleanup! (st) (!io !dyn !ffi !actors)
+    (cond ((not (kvx-owns-p st)) nil)
+          ((c/poisoned-p st) (c/subsys-put! st "kvx" (map)) t)
+          ((or (kvx-get st "ready" nil) (> (kvx-get st "stage" 0) 0)
+               (> (kvx-get st "stream" 0) 0) (> (kvx-get st "pending-mask" 0) 0)
+               (kvx-get st "async-pending" nil))
+           (cuda-kv-xfer-release-staging! st)
+           (if (c/hook! st "can-drain" nil) (kvx-free-all! st) nil)
+           (c/subsys-put! st "kvx" (map)) t)
+          (t nil)))
+
+  ;; Frees metadata, events and the stream.
+  (def- kvx-free-all! (st) (!io !dyn !ffi !actors)
+    (kvx-free-keys! st (list "dev-ptrs" "dev-offs" "dev-lens" "dev-hdr"))
+    (kvx-destroy-evs! st (kvx-get st "layer-ev" nil))
+    (if (> (kvx-get st "async-ev" 0) 0)
+      (c/cu! st "cuEventDestroy_v2" (list (kvx-get st "async-ev" 0))) 0)
+    (if (not (= (kvx-get st "stream" 0) 0))
+      (c/cu! st "cuStreamDestroy_v2" (list (kvx-get st "stream" 0))) 0))
+
+  ;; Frees device allocations named by state keys.
+  (def- kvx-free-keys! (st ks) (!io !dyn !ffi !actors)
+    (if (null ks) nil
+        (progn (if (not (= (kvx-get st (car ks) 0) 0))
+                 (c/cu! st "cuMemFree_v2" (list (kvx-get st (car ks) 0))) nil)
+               (kvx-free-keys! st (cdr ks)))))
+
+  ;; Destroys events in order.
+  (def- kvx-destroy-evs! (st xs) (!io !dyn !ffi !actors)
+    (if (null xs) nil
+        (progn (if (and (integerp (car xs)) (> (car xs) 0)) (c/cu! st "cuEventDestroy_v2" (list (car xs))) nil)
+               (kvx-destroy-evs! st (cdr xs)))))
+
+  ;; Verb id for an exact name, or 0. A known name with the wrong argument
+  ;; count gives -1, which the dispatcher reports the way C did.
+  (def- kvx-verb-id (verb argc)
+    (let ((row (c/nth-or (kvx-table) (find-idx (lambda (r) (equal (car r) verb))
+                                               (kvx-table)))))
+      (cond ((not row) 0)
+            ((if (= (nth 1 row) 8) (>= argc 6) (= argc (nth 2 row))) (nth 1 row))
+            (t -1))))
+
+  ;; Verb name, C classification id and argument count.
+  (def- kvx-table ()
+    (list (list "LLAMA3_KV_INFO" 2 0) (list "LLAMA3_KV_RECV_POLL" 3 0)
+          (list "LLAMA3_KV_SEND" 4 6) (list "LLAMA3_KV_RECV" 5 5)
+          (list "LLAMA3_KV_RECV_ASYNC" 6 4) (list "LLAMA3_KV_RECV_COMMIT" 7 2)
+          (list "LLAMA3_KV_PREFILL_PIPE" 8 6) (list "LLAMA3_KV_RECV_PIPE" 9 4)))
+
+  ;; Dispatches an exact KV transfer verb, or nil for any other name.
+  ;; LLAMA3_CLOSE also returns nil here, because cuda_llm owns it.
+  (def kv-xfer-try-dispatch (st verb args) (!io !dyn !ffi !actors)
+    (let ((vid (kvx-verb-id verb (len args))))
+      (cond ((= vid 0) nil)
+            ((c/rt-capturing-p st)
+             (c/kv-err "ERR_INVALID_ARG"
+                       "LLAMA3_KV_* verbs are not allowed during CUDA Graph capture"))
+            ((= vid -1)
+             (c/kv-err "ERR_INVALID_ARG" "invalid LLAMA3_KV_* verb or argument count"))
+            ((= vid 2) (if (kvx-owns-p st)
+                         (c/kv-ok (c/i64s-str (kvx-get st "xfer-count" 0)
+                                              (kvx-get st "total-bytes" 0)
+                                              (kvx-get st "stage-cap" 0)
+                                              (if (kvx-get st "async-pending" nil) 1 0)))
+                         (kvx-owner-err)))
+            ((= vid 3) (kvx-recv-poll st))
+            (t (let ((m (kvx-model st)))
+                 (cond ((not m)
+                        (c/kv-err "ERR_INVALID_ARG"
+                                  "LLAMA3_KV_* requires an active Llama-3 model"))
+                       ((= vid 4) (kvx-send st m args))
+                       ((= vid 5) (kvx-recv st m args nil))
+                       ((= vid 9) (kvx-recv st m args t))
+                       ((= vid 6) (kvx-recv-async st m args))
+                       ((= vid 7) (kvx-recv-commit st m args))
+                       (t (kvx-prefill-pipe st m args))))))))
+
+  ;; The KV-transfer half of LLAMA3_CLOSE, for the module that owns the verb.
+  ;;
+  ;; In C, rt_kvx_try_dispatch sits right before rt_llama3_try_dispatch in the
+  ;; extension chain. It recognizes LLAMA3_CLOSE with no arguments, waits for
+  ;; the lowest pending process group when the session can drain and owns the
+  ;; lane, releases the staging buffer, and then returns 0 so the Llama-3
+  ;; handler still closes the model. A failed wait, or a drain that poisons
+  ;; the session, stops the chain instead, because the model must not be
+  ;; released behind work that's still in flight.
+  ;;
+  ;; The wire runtime or cuda_llm should therefore call this helper first and
+  ;; close the model only when it answers nil. An error answer is the reply
+  ;; to send, and the staging stays put. On an already poisoned session the
+  ;; helper touches nothing and reports the poison, since the C wire gate
+  ;; refuses LLAMA3_CLOSE there before any dispatcher runs.
+  (def cuda-kv-on-llama3-close! (st) (!io !dyn !ffi !actors)
+    (if (c/poisoned-p st)
+      (c/poisoned-err)
+      (let ((pm (u64-and (kvx-get st "pending-mask" 0) 65535))
+            (stream (kvx-get st "stream" 0)))
+        (if (and (> pm 0) (> stream 0) (c/hook! st "can-drain" nil) (kvx-owns-p st))
+          (let ((pg (c/hook! st "dist-get-group" (list (i64-ctz pm)))))
+            (cond ((not pg) (kvx-close2 st))
+                  (t (let ((w (kvx-wait! st pg stream "LLAMA3_CLOSE")))
+                       (if (c/kv-err-p w) w (kvx-close2 st))))))
+          (kvx-close2 st)))))
+
+  ;; Releases staging and reports poison, else nil so the model close continues.
+  (def- kvx-close2 (st) (!io !dyn !ffi !actors)
+    (cuda-kv-xfer-release-staging! st)
+    (if (c/poisoned-p st)
+      (c/kv-err "ERR_SESSION_POISONED" "KV transfer drain failed") nil))
+
+  ;; The eight verbs this module owns. LLAMA3_CLOSE is not among them.
+  (def kv-xfer-verb-names ()
+    (list "LLAMA3_KV_INFO" "LLAMA3_KV_RECV_POLL" "LLAMA3_KV_SEND" "LLAMA3_KV_RECV"
+          "LLAMA3_KV_RECV_ASYNC" "LLAMA3_KV_RECV_COMMIT" "LLAMA3_KV_PREFILL_PIPE"
+          "LLAMA3_KV_RECV_PIPE")))

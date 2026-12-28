@@ -1,0 +1,110 @@
+;;; ext/ml/rt_aln/cuda/cuda_kv.aln -- CUDA KV-cache, SSM, streams, graph
+;;; patching and serving extension verbs in Pure Alien.
+;;;
+;;; This module owns the wire surface of nine C headers and routes each verb
+;;; to the file that implements its family:
+;;;   cuda_kv_quant       rt_cuda_kv_quant.h, 5 verbs
+;;;   cuda_kv_xfer        rt_cuda_kv_xfer.h, 8 verbs
+;;;   cuda_kv_streams     rt_cuda_streams.h, 25 verbs
+;;;   cuda_kv_serve       rt_cuda_serve_ext.h, 20 verbs
+;;;   cuda_kv_deltanet    rt_cuda_deltanet.h, 17 verbs
+;;;   cuda_kv_ssm         rt_cuda_mamba2.h and rt_cuda_conv1d_direct.h, 17 verbs
+;;;   cuda_kv_grammar     rt_cuda_grammar.h, 7 verbs
+;;;   cuda_kv_graph       rt_cuda_cg_patch.h, a helper API with no verbs
+;;; That comes to 99 verbs. cuda_kv_ctx holds the actor context, the driver
+;;; gate and the planning helpers every family shares, and cuda_kv_float
+;;; parses float tokens the way strtod and strtof do.
+;;;
+;;; LLAMA3_CLOSE isn't one of them, because cuda_llm owns that verb. In C the
+;;; KV-transfer dispatcher runs just before the Llama-3 dispatcher, drains the
+;;; transfer lane, releases staging and then returns 0 so the model still
+;;; closes. cuda-kv-on-llama3-close! keeps that half available to whoever
+;;; dispatches the verb, and cuda_kv_xfer documents the exact contract.
+;;;
+;;; A verb belongs to this module only by an exact name match. The C
+;;; classifiers claimed whole prefixes, which worked there because dispatch
+;;; order settled the overlaps, but other modules own NCCL_ and PAGED_ names
+;;; now. An unknown name returns nil, and registration refuses a duplicate
+;;; instead of letting two modules believe they own the same verb.
+
+(module cuda.cuda_kv
+  (import cuda.cuda_kv_ctx :as c)
+  (import cuda.cuda_kv_quant :as quant)
+  (import cuda.cuda_kv_xfer :as xfer)
+  (import cuda.cuda_kv_streams :as streams)
+  (import cuda.cuda_kv_serve :as serve)
+  (import cuda.cuda_kv_deltanet :as dn)
+  (import cuda.cuda_kv_ssm :as ssm)
+  (import cuda.cuda_kv_grammar :as grammar)
+  (export cuda-kv-verb-names cuda-kv-verb-p cuda-kv-verb-tag cuda-kv-try-dispatch
+          cuda-kv-register-verbs! cuda-kv-on-llama3-close! cuda-kv-teardown!)
+
+  ;; Every verb this module owns, in family order.
+  (def cuda-kv-verb-names ()
+    (append (quant/kv-quant-verb-names) (xfer/kv-xfer-verb-names)
+            (streams/kv-streams-verb-names) (serve/kv-serve-verb-names)
+            (dn/kv-deltanet-verb-names) (ssm/kv-ssm-verb-names)
+            (grammar/kv-grammar-verb-names)))
+
+  ;; True when this module handles verb. The match is exact, so a name that
+  ;; only shares a prefix belongs to another module or to none.
+  (def cuda-kv-verb-p (verb)
+    (and (stringp verb) (c/in-p verb (cuda-kv-verb-names))))
+
+  ;; Dispatch tag of this module in the runtime's verb map. The tag is data
+  ;; rather than a handler, because a stored effectful closure would make the
+  ;; compiler reject the dynamic calls inside the PTX emitters.
+  (def cuda-kv-verb-tag () 'cuda-kv)
+
+  ;; Adds every verb with this module's tag to a verb map. The result is
+  ;; (cons 'ok map), or (cons 'err message) when a verb already has an owner.
+  ;; A duplicate returns no map at all, so a runtime can't start with a verb
+  ;; that two modules claim, which is what stops LLAMA3_CLOSE from acquiring a
+  ;; second owner by accident.
+  (def cuda-kv-register-verbs! (reg)
+    (if (mapp reg) (register-loop reg (cuda-kv-verb-names))
+        (cons 'err "verb registry must be a map")))
+
+  ;; Registers the remaining names.
+  (def- register-loop (reg names)
+    (cond ((null names) (cons 'ok reg))
+          ((has reg (car names)) (cons 'err (cat "duplicate verb " (car names))))
+          (t (register-loop (put reg (car names) (cuda-kv-verb-tag)) (cdr names)))))
+
+  ;; True when args is a list of wire tokens.
+  (def- tokens-p (args)
+    (or (null args) (and (pairp args) (stringp (car args)) (tokens-p (cdr args)))))
+
+  ;; Runs one request, or returns nil for another module's verb.
+  ;;
+  ;; The poison gate comes before anything reads the arguments, exactly as
+  ;; handle_line gates the C runtime, where only SHUTDOWN runs on a poisoned
+  ;; session. A poisoned session therefore refuses all 99 verbs with
+  ;; ERR_SESSION_POISONED and makes no driver call, whatever the arguments
+  ;; look like. Families are tried in a fixed order after that, and each one
+  ;; answers only for its own exact names.
+  (def cuda-kv-try-dispatch (st verb args) (!io !dyn !ffi !actors)
+    (cond ((not (cuda-kv-verb-p verb)) nil)
+          ((c/poisoned-p st) (c/poisoned-err))
+          ((not (tokens-p args))
+           (c/kv-err "ERR_PARSE" "verb arguments must be wire tokens"))
+          (t (or (streams/kv-streams-try-dispatch st verb args)
+                 (quant/kv-quant-try-dispatch st verb args)
+                 (xfer/kv-xfer-try-dispatch st verb args)
+                 (serve/kv-serve-try-dispatch st verb args)
+                 (dn/kv-deltanet-try-dispatch st verb args)
+                 (ssm/kv-ssm-try-dispatch st verb args)
+                 (grammar/kv-grammar-try-dispatch st verb args)))))
+
+  ;; The KV-transfer half of LLAMA3_CLOSE. Call this before closing the model
+  ;; and continue only when it answers nil; see cuda_kv_xfer for the contract.
+  (def cuda-kv-on-llama3-close! (st) (!io !dyn !ffi !actors)
+    (xfer/cuda-kv-on-llama3-close! st))
+
+  ;; Teardown for the state these modules keep. Transfer staging goes first,
+  ;; while its stream can still drain, and the stream pool follows. On a
+  ;; poisoned session both helpers drop their local records only.
+  (def cuda-kv-teardown! (st) (!io !dyn !ffi !actors)
+    (xfer/cuda-kv-xfer-cleanup! st)
+    (streams/cuda-streams-shutdown! st)
+    t))

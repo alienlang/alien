@@ -1,0 +1,876 @@
+;;; ext/ml/rt_aln/cuda/cuda_kv_serve.aln -- Serving extension kernels.
+;;;
+;;; The twenty SV_* verbs from rt_cuda_serve_ext.h: request preparation,
+;;; attention, sampling, speculative acceptance, W4 GEMM, rotary tables,
+;;; host transfers and LoRA. PTX comes from emit_serve_ext, and every driver
+;;; effect goes through the gated actor context in cuda_kv_ctx.
+
+(module cuda.cuda_kv_serve
+  (import cuda.cuda_kv_ctx :as c)
+  (import cuda.cuda_kv_ctx :only (find-byte map-list all-p any-p find-idx min sdt))
+  (import emit_serve_ext :as sv-emit)
+  (import ml.math_pure :as math)
+  (export kv-serve-verb-names kv-serve-try-dispatch cuda-kv-sv-w4-use-tc-p)
+
+  ;; PTX thunk for serve-ext.
+  (def- sv-ptx () (sv-emit/emit-serve-ext-ptx))
+
+  ;; Kernel names in module order.
+  (def- sv-names ()
+    (list "sv_prep" "sv_rmsnorm" "sv_rope_kv" "sv_attn_bf16_d64" "sv_attn_bf16_d128"
+          "sv_attn_int8_d64" "sv_attn_int8_d128" "sv_attn_fp8_d64" "sv_attn_fp8_d128"
+          "sv_sample" "sv_spec_accept" "sv_w4_gemv" "sv_argmax" "sv_w4_gemm_tc"
+          "sv_w4_gemm_tcf" "sv_lora_fin" "sv_lora_plan" "sv_lora_shrink" "sv_lora_expand"))
+
+  ;; Mode flags kept in subsystem state.
+  (def- sv-mode (st k) (!io !dyn !ffi !actors)
+    (c/mget (c/subsys-get st "sv-mode" (map)) k nil))
+
+  ;; Loads serve-ext and sets tensor core shared memory attributes.
+  (def- sv-ensure (st) (!io !dyn !ffi !actors)
+    (cond ((c/subsys-get st "sv-ready" nil) (c/kv-ok ""))
+          ((c/rt-capturing-p st)
+           (c/kv-err "ERR_CAPTURE" "run SV_PREPARE before CUDA Graph capture"))
+          (t (let ((r (c/ptx-fn st "serve_ext" sv-ptx "sv_prep")))
+               (if (c/kv-err-p r) r (sv-ensure2 st))))))
+
+  ;; Tensor-core shared memory opt-in, on resolved function handles. A device
+  ;; that can't grant it simply keeps the slice path, as it did in C.
+  (def- sv-ensure2 (st) (!io !dyn !ffi !actors)
+    (let ((a (sv-func-attr! st "sv_w4_gemm_tc" 138336))
+          (b (sv-func-attr! st "sv_w4_gemm_tcf" 157760)))
+      (c/subsys-put! st "sv-tc-ok" (and (= a 0) (= b 0)))
+      (c/subsys-put! st "sv-ready" t) (c/kv-ok "")))
+
+  ;; One function attribute, or 400 when the entry doesn't resolve.
+  (def- sv-func-attr! (st name bytes) (!io !dyn !ffi !actors)
+    (let ((r (c/ptx-fn st "serve_ext" sv-ptx name)))
+      (if (c/kv-err-p r) 400
+          (c/cu! st "cuFuncSetAttribute" (list (cdr r) 8 bytes)))))
+
+  ;; Tensor argument with optional element offset, or 'bad.
+  (def- sv-slot (st tok) (!io !dyn !ffi !actors)
+    (cond ((or (= (len tok) 0) (>= (len tok) 64)) 'bad)
+          (t (let ((ho (c/off-tok tok)))
+               (cond ((not ho) 'bad)
+                     ((= (car ho) 0) (if (= (cdr ho) 0) (list nil 0 0 nil) 'bad))
+                     (t (let ((s (c/tensor-get st (car ho))))
+                          (if (or (not s) (not (c/tensorslot-is-cuda s))
+                                  (<= (c/tensorslot-dev-ptr s) 0)
+                                  (> (cdr ho) (c/tensorslot-numel s))
+                                  (> (* (cdr ho) (c/dtype-size (c/tensorslot-dtype s)))
+                                     (c/tensorslot-nbytes s))) 'bad
+                              (list t (+ (c/tensorslot-dev-ptr s)
+                                         (* (cdr ho) (c/dtype-size (c/tensorslot-dtype s))))
+                                    (- (c/tensorslot-numel s) (cdr ho)) s)))))))))
+
+
+  ;; Slots at token indices, or 'bad.
+  (def- sv-slots (st args idx) (!io !dyn !ffi !actors) (sv-slots-go st args idx nil))
+
+  ;; Worker for sv-slots.
+  (def- sv-slots-go (st args idx acc) (!io !dyn !ffi !actors)
+    (if (null idx) (reverse acc)
+        (let ((s (sv-slot st (nth (car idx) args))))
+          (if (eq s 'bad) 'bad (sv-slots-go st args (cdr idx) (cons s acc))))))
+
+  ;; Unsigned scalars at token indices.
+  (def- sv-scalars (args idx)
+    (let ((vs (map-list (lambda (i) (c/parse-u64 (nth i args))) idx)))
+      (if (any-p (lambda (v) (not (integerp v))) vs) nil vs)))
+
+  ;; Slot requirement: optional, dtype with i32 and u32 interchangeable, need.
+  (def- sv-ok-p (ss i opt dt need)
+    (let ((s (c/nth-or ss i)))
+      (cond ((not (nth 0 s)) opt)
+            ((and (>= dt 0) (not (= (sdt (nth 3 s)) dt))
+                  (not (or (and (= dt 2) (= (sdt (nth 3 s)) 3))
+                           (and (= dt 3) (= (sdt (nth 3 s)) 2))))) nil)
+            (t (>= (nth 2 s) need)))))
+
+  ;; Every requirement holds.
+  (def- sv-all-p (ss reqs)
+    (all-p (lambda (r) (sv-ok-p ss (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r))) reqs))
+
+  ;; Underlying tensor overlap, as the old checks measured it.
+  (def- sv-ov (ss i j) (c/overlap-p (nth 3 (nth i ss)) (nth 3 (nth j ss))))
+
+  ;; Pointer argument for an offset slot.
+  (def- sparg (s) (c/ptr-arg (nth 1 s)))
+
+  ;; SV_PREP planner.
+  (def- sv-plan-prep (ss p)
+    (let* ((mode (nth 0 p)) (tc (nth 1 p)) (nseg (nth 2 p)) (rc (nth 3 p)) (kc (nth 4 p))
+           (step (nth 5 p)) (mbps (nth 6 p)) (nblk (nth 7 p)) (half (nth 8 p))
+           (pn (nth 9 p)) (maxt (nth 10 p)) (host (= mode 0)) (spec (not (= mode 0))))
+      (cond ((or (< mode 0) (> mode 3) (< tc 1) (> tc 1024) (< nseg 0) (> nseg 256)
+                 (< rc 0) (> rc 4096) (< kc 0) (> kc 64) (< step 0) (> step 65)
+                 (< mbps 1) (> mbps 1048576) (< nblk 1) (> nblk 67108864)
+                 (< half 1) (> half 4096) (< pn 1) (> pn 16777216)
+                 (< maxt 1) (> maxt 65536)
+                 (and (= mode 1) (> (* nseg 2) tc))
+                 (and (= mode 2) (or (> nseg tc) (< step 2) (> step (+ kc 1))))
+                 (and (= mode 3) (> (* nseg (+ kc 1)) tc))) nil)
+            ((not (sv-all-p ss
+                    (list (list 0 spec 2 (if host nseg 0)) (list 1 spec 2 (if host nseg 0))
+                          (list 2 spec 2 (if host nseg 0)) (list 3 spec 2 (if host nseg 0))
+                          (list 4 host 2 (if spec nseg 0))
+                          (list 5 (not (= mode 1)) 2 (if (= mode 1) nseg 0))
+                          (list 6 (or (= mode 2) (= mode 0)) 2 (if (or (= mode 1) (= mode 3)) nseg 0))
+                          (list 7 (< mode 2) 2 (if (>= mode 2) (* nseg kc) 0))
+                          (list 8 nil 2 tc) (list 9 nil 2 rc)
+                          (list 10 nil 2 (* (if (or (= mode 0) (= nseg 0)) 1 nseg) mbps))
+                          (list 11 nil 0 (* pn half)) (list 12 nil 0 (* pn half))
+                          (list 13 nil 2 tc) (list 14 nil 2 tc)
+                          (list 15 nil 0 (* tc half)) (list 16 nil 0 (* tc half))
+                          (list 17 nil 2 rc) (list 18 nil 2 rc)
+                          (list 19 nil 2 (+ 1 (* maxt 4))) (list 20 nil 2 1)))) nil)
+            ((or (and (= mode 3) (< rc (* nseg (+ kc 1))))
+                 (and (or (= mode 1) (= mode 2)) (< rc nseg))
+                 (and host (< (nth 2 (nth 10 ss)) mbps))
+                 (and spec (< (/ (nth 2 (nth 10 ss)) mbps) nseg))) nil)
+            (t (put (put (map) "v0" (/ (nth 2 (nth 10 ss)) mbps))
+                    "v1" (min 1048576 (min (nth 2 (nth 13 ss)) (nth 2 (nth 14 ss)))))))))
+
+  ;; SV_RMSNORM, SV_ROPE_KV and SV_ATTN planners.
+  (def- sv-plan-mid (op ss p)
+    (cond ((= op 1)
+           (let ((rc (nth 0 p)) (dv (nth 1 p)))
+             (cond ((or (< rc 1) (> rc 1048576) (< dv 8) (> dv 8192)
+                        (not (= (u64-and dv 7) 0))) nil)
+                   ((not (sv-all-p ss (list (list 0 nil 8 dv) (list 1 t 2 rc)
+                                            (list 2 nil 8 dv) (list 3 nil 8 (* rc dv))))) nil)
+                   ((and (not (nth 0 (nth 1 ss))) (< (nth 2 (nth 0 ss)) (* rc dv))) nil)
+                   ((not (= (u64-and (u64-or (nth 1 (nth 0 ss))
+                                         (u64-or (nth 1 (nth 2 ss)) (nth 1 (nth 3 ss)))) 15) 0)) nil)
+                   (t (put (map) "gx" rc)))))
+          ((= op 2) (sv-plan-rope ss p))
+          (t (sv-plan-attn ss p))))
+
+  ;; RoPE and KV write plan.
+  (def- sv-plan-rope (ss p)
+    (let* ((tc (nth 0 p)) (hq (nth 1 p)) (hkv (nth 2 p)) (dv (nth 3 p))
+           (wv (* (+ hq (* hkv 2)) dv)) (hd (/ dv 2)) (blk (* hkv 16 dv)))
+      (cond ((or (< tc 1) (> tc 1048576) (< hq 1) (> hq 256) (< hkv 1) (> hkv 256)
+                 (< dv 2) (> dv 512) (not (= (u64-and dv 1) 0))) nil)
+            ((not (sv-all-p ss (list (list 0 nil 8 (* tc wv)) (list 1 nil 0 (* tc hd))
+                                     (list 2 nil 0 (* tc hd)) (list 3 nil 2 tc)
+                                     (list 4 nil 8 (* tc hq dv)) (list 5 t 8 0)
+                                     (list 6 t 8 0) (list 7 t 8 (* tc hkv dv))
+                                     (list 8 t 8 (* tc hkv dv))))) nil)
+            ((or (not (eq (nth 0 (nth 5 ss)) (nth 0 (nth 6 ss))))
+                 (not (eq (nth 0 (nth 7 ss)) (nth 0 (nth 8 ss))))
+                 (and (not (nth 0 (nth 5 ss))) (not (nth 0 (nth 7 ss))))
+                 (and (nth 0 (nth 5 ss))
+                      (or (not (= (nth 2 (nth 5 ss)) (nth 2 (nth 6 ss))))
+                          (not (= (mod (nth 2 (nth 5 ss)) blk) 0))))) nil)
+            (t (put (put (put (map) "gx" tc) "gy" (c/ceil-div (+ hq (* hkv 2)) 8))
+                    "v0" (if (nth 0 (nth 5 ss)) (/ (nth 2 (nth 5 ss)) blk) 0))))))
+
+  ;; Paged attention plan.
+  (def- sv-plan-attn (ss p)
+    (let* ((kvm (nth 0 p)) (mbps (nth 1 p)) (hq (nth 2 p)) (hkv (nth 3 p)) (dv (nth 4 p))
+           (cb (nth 5 p)) (nch (nth 6 p)) (maxt (nth 7 p)) (blk (* hkv 16 dv)))
+      (cond ((or (< kvm 0) (> kvm 2) (< mbps 1) (> mbps 1048576) (< hq 1) (> hq 256)
+                 (< hkv 1) (> hkv 256) (and (not (= dv 64)) (not (= dv 128)))
+                 (< cb 1) (> cb 4096) (< nch 1) (> nch 65536) (< maxt 1) (> maxt 65536)
+                 (not (= (mod hq hkv) 0)) (> (/ hq hkv) 16) (< (* nch cb) mbps)) nil)
+            ((not (sv-all-p ss (list (list 0 nil 8 (* hq dv))
+                                     (list 1 nil (if (= kvm 0) 8 9) blk)
+                                     (list 2 nil (if (= kvm 0) 8 9) blk)
+                                     (list 3 (= kvm 0) 7 (if (= kvm 0) 0 (* hkv 16)))
+                                     (list 4 (= kvm 0) 7 (if (= kvm 0) 0 (* hkv 16)))
+                                     (list 5 nil 2 mbps) (list 6 nil 2 (+ 1 (* maxt 4)))
+                                     (list 7 nil 2 1)
+                                     (list 8 nil 0 (* maxt hq nch 16 (+ dv 2)))
+                                     (list 9 nil 2 (* maxt hkv)) (list 10 nil 8 (* hq dv))))) nil)
+            ((or (not (= (nth 2 (nth 1 ss)) (nth 2 (nth 2 ss))))
+                 (not (= (mod (nth 2 (nth 1 ss)) blk) 0))
+                 (and (not (= kvm 0))
+                      (or (not (= (* (nth 2 (nth 3 ss)) dv) (nth 2 (nth 1 ss))))
+                          (not (= (* (nth 2 (nth 4 ss)) dv) (nth 2 (nth 2 ss))))))
+                 (not (= (nth 2 (nth 0 ss)) (nth 2 (nth 10 ss))))
+                 (< (* (nth 2 (nth 7 ss)) hq dv) (nth 2 (nth 0 ss)))
+                 (sv-ov ss 10 0) (sv-ov ss 8 10) (sv-ov ss 9 8)) nil)
+            (t (put (put (put (put (put (put (map) "gx" maxt) "gy" hkv) "gz" nch)
+                          "bx" (* (/ hq hkv) 32))
+                          "fn" (+ 3 (* kvm 2) (if (= dv 128) 1 0)))
+                    "v0" (/ (nth 2 (nth 1 ss)) blk))))))
+
+  ;; Sample and speculative accept planners.
+  (def- sv-plan-sample (op ss p)
+    (if (= op 4)
+      (let* ((rc (nth 0 p)) (vc (nth 1 p)) (purp (nth 2 p)) (pst (nth 3 p))
+             (poff (nth 4 p)) (ost (nth 5 p)) (ooff (nth 6 p)))
+        (cond ((or (< rc 1) (> rc 65536) (< vc 2) (> vc 16777216) (< purp 0) (> purp 255)
+                   (< ost 0) (> ost 16777216) (< ooff 0) (> ooff 16777216)) nil)
+              ((not (sv-all-p ss (list (list 0 nil 0 (* rc vc)) (list 1 t 2 rc)
+                                       (list 2 t 0 1) (list 3 t 0 1) (list 4 t 3 2)
+                                       (list 5 t 2 rc) (list 6 t 0 0)
+                                       (list 7 nil 2 (+ (* (- rc 1) ost) ooff 1))))) nil)
+              ((or (and (nth 0 (nth 6 ss))
+                        (or (< pst vc)
+                            (< (nth 2 (nth 6 ss)) (+ (* (- rc 1) pst) poff vc))))
+                   (and (nth 0 (nth 2 ss)) (not (nth 0 (nth 6 ss))))
+                   (and (nth 0 (nth 2 ss)) (nth 0 (nth 3 ss))
+                        (< (nth 2 (nth 3 ss)) (nth 2 (nth 2 ss))))
+                   (and (nth 0 (nth 2 ss)) (nth 0 (nth 4 ss))
+                        (< (nth 2 (nth 4 ss)) (* (nth 2 (nth 2 ss)) 2)))
+                   (and (nth 0 (nth 2 ss)) (not (nth 0 (nth 1 ss)))
+                        (< (nth 2 (nth 2 ss)) rc))) nil)
+              (t (put (put (map) "gx" rc)
+                      "v0" (if (nth 0 (nth 2 ss))
+                             (min (nth 2 (nth 2 ss))
+                                  (if (nth 0 (nth 4 ss)) (/ (nth 2 (nth 4 ss)) 2)
+                                      (nth 2 (nth 2 ss)))) 0)))))
+      (let* ((mode (nth 0 p)) (bc (nth 1 p)) (kc (nth 2 p)) (vc (nth 3 p))
+             (sto (= mode 1)) (bkp (* bc (+ kc 1))) (bk (* bc kc)))
+        (cond ((or (< mode 0) (> mode 1) (< bc 1) (> bc 1024) (< kc 1) (> kc 64)
+                   (< vc 2) (> vc 16777216)) nil)
+              ((not (sv-all-p ss (list (list 0 nil 2 bc) (list 1 nil 2 bc) (list 2 nil 2 bc)
+                                       (list 3 nil 2 bk)
+                                       (list 4 sto 2 (if sto 0 bkp))
+                                       (list 5 (not sto) 0 (if sto (* bkp vc) 0))
+                                       (list 6 (not sto) 0 (if sto (* bk vc) 0))
+                                       (list 7 (not sto) 3 (if sto (* bc 2) 0))
+                                       (list 8 nil 2 bc) (list 9 nil 2 (* bc (+ kc 2)))
+                                       (list 10 nil 2 bc) (list 11 nil 2 (* bc 2))))) nil)
+              (t (put (map) "gx" bc))))))
+
+  ;; Split choice with the measured three-way bump.
+  (def- sv-splits (base nv kv sms)
+    (let ((sp (if (and (= base 2) (> (c/ceil-div nv 128) (* sms 2))
+                       (< (c/ceil-div nv 128) (* sms 3)) (>= (/ kv 128) 24)) 3 base)))
+      (if (= sp 0) 1 sp)))
+
+  ;; Tensor core crossover.
+  (def- sv-use-tc (all off mv nv splits)
+    (or all (and (not off) (<= nv 32768) (>= mv (if (> splits 8) 384 256)))))
+
+  ;; W4 GEMM plan.
+  (def- sv-plan-w4 (st ss p) (!io !dyn !ffi !actors)
+    (let* ((mv (nth 0 p)) (nv (nth 1 p)) (kv (nth 2 p)) (spin (nth 3 p))
+           (sms (c/hook! st "query-sms" nil))
+           (defsp (if (and (>= nv 8) (<= nv 16777216) (>= kv 128) (<= kv 1048576))
+                    (c/hook! st "llama3-default-splits" (list 16 nv kv)) 1))
+           (splits (if (not (= spin 0)) spin (sv-splits (or defsp 1) nv kv (or sms 108))))
+           (ctas (c/ceil-div nv 128)))
+      (cond ((or (< mv 1) (> mv 1048576) (< nv 8) (> nv 16777216) (not (= (u64-and nv 7) 0))
+                 (< kv 128) (> kv 1048576) (not (= (u64-and kv 127) 0))
+                 (< spin 0) (> spin (/ kv 128))) nil)
+            ((not (sv-all-p ss (list (list 0 nil 8 (* mv kv)) (list 1 nil 3 0)
+                                     (list 2 nil 0 (* nv (/ kv 128)))
+                                     (list 3 t 8 (* mv nv)) (list 4 nil -1 (* mv nv))
+                                     (list 5 (<= splits 1) 0
+                                           (if (> splits 1) (* splits (min mv 64) nv) 0))
+                                     (list 6 (<= splits 1) 2 (if (> splits 1) ctas 0))))) nil)
+            ((or (not (= (nth 2 (nth 1 ss)) (w4-words2 nv kv)))
+                 (not (= (nth 2 (nth 2 ss)) (* nv (/ kv 128))))
+                 (and (not (= (sdt (nth 3 (nth 4 ss))) 8))
+                      (not (= (sdt (nth 3 (nth 4 ss))) 0)))) nil)
+            ((or (sv-ov ss 4 0) (sv-ov ss 4 1) (sv-ov ss 4 2)
+                 (and (nth 0 (nth 5 ss)) (or (sv-ov ss 4 5) (sv-ov ss 5 0) (sv-ov ss 5 6)))
+                 (and (nth 0 (nth 6 ss)) (sv-ov ss 4 6))
+                 (and (nth 0 (nth 3 ss)) (not (= (nth 1 (nth 3 ss)) (nth 1 (nth 4 ss))))
+                      (sv-ov ss 3 4))
+                 (not (= (u64-and (nth 1 (nth 0 ss)) 15) 0))
+                 (not (= (u64-and (nth 1 (nth 1 ss)) 15) 0))
+                 (and (nth 0 (nth 3 ss)) (not (= (u64-and (nth 1 (nth 3 ss)) 3) 0)))
+                 (not (= (u64-and (nth 1 (nth 4 ss)) 3) 0))) nil)
+            (t (sv-plan-w4-tail st mv nv kv splits ctas (sdt (nth 3 (nth 4 ss))))))))
+
+  ;; Packed W4 words.
+  (def- w4-words2 (n k) (* (* (c/ceil-div n 16) 16) (/ k 8)))
+
+  ;; GEMV, tensor core and sliced choices.
+  (def- sv-plan-w4-tail (st mv nv kv splits ctas odt) (!io !dyn !ffi !actors)
+    (let* ((gemv (and (<= mv 2) (<= nv 4096) (<= kv 8192) (<= splits 16)
+                      (not (sv-mode st "gemv-off")) (not (sv-mode st "tc-all"))))
+           (tc (and (not gemv)
+                    (sv-use-tc (sv-mode st "tc-all") (sv-mode st "tc-off") mv nv splits)))
+           (mt (if (or (sv-mode st "tc-all") (>= (u64-and mv 127) 96)) mv
+                   (* (/ mv 128) 128))))
+      (put (put (put (put (put (put (put (map) "gx" (if gemv (/ nv 8) ctas))
+                        "bx" (if gemv (* splits 32) 256))
+                        "flags" (+ (if gemv 1 0) (if tc 2 0))) "v0" splits)
+                        "v1" ctas) "v2" mt) "v3" (if (= odt 0) 1 0))))
+
+  ;; LoRA planners.
+  (def- sv-plan-lora (op ss p)
+    (cond ((= op 7)
+           (let ((n (nth 0 p)))
+             (cond ((or (<= n 0) (not (= (u64-and n 3) 0)) (> n 68719476736)) nil)
+                   ((not (sv-all-p ss (list (list 0 nil 0 n) (list 1 t 8 n)
+                                            (list 2 nil 8 n)))) nil)
+                   ((or (not (= (u64-and (nth 1 (nth 0 ss)) 15) 0))
+                        (not (= (u64-and (u64-or (nth 1 (nth 2 ss))
+                                             (if (nth 0 (nth 1 ss)) (nth 1 (nth 1 ss)) 0)) 7) 0))
+                        (sv-ov ss 2 0)
+                        (and (nth 0 (nth 1 ss)) (sv-ov ss 1 0))
+                        (and (nth 0 (nth 1 ss))
+                             (not (= (nth 1 (nth 1 ss)) (nth 1 (nth 2 ss)))) (sv-ov ss 1 2))) nil)
+                   (t (put (map) "gx" (c/ceil-div (/ n 4) 256))))))
+          ((= op 8)
+           (let ((tc (nth 0 p)) (ac (nth 1 p)) (maxch (nth 2 p)))
+             (cond ((or (< tc 1) (> tc 65536) (< ac 1) (> ac 4096) (< maxch 1) (> maxch 8191)
+                        (< maxch (+ (/ tc 16) (min (+ ac 1) tc) 1))) nil)
+                   ((or (not (sv-all-p ss (list (list 0 nil 2 tc)
+                                                (list 1 nil 2 (+ 2 (* maxch 4) tc)))))
+                        (sv-ov ss 0 1)) nil)
+                   (t (put (map) "smem" (* (+ ac 1) 8))))))
+          (t (sv-plan-sgmv ss p))))
+
+  ;; Segmented LoRA plan.
+  (def- sv-plan-sgmv (ss p)
+    (let* ((tc (nth 0 p)) (nv (nth 1 p)) (kv (nth 2 p)) (rv (nth 3 p)) (nseg (nth 4 p))
+           (n1 (nth 5 p)) (n2 (nth 6 p)) (maxch (nth 7 p))
+           (ns1 (min (c/ceil-div kv 128) 32))
+           (kcv (* (c/ceil-div (c/ceil-div kv ns1) 32) 32))
+           (nsv (c/ceil-div kv kcv)) (ntv (c/ceil-div nv 1024)) (rsv (* nseg rv)))
+      (cond ((or (< tc 1) (> tc 65536) (< nv 8) (> nv 1048576) (< kv 32) (> kv 1048576)
+                 (not (= (u64-and kv 31) 0))
+                 (and (not (= rv 8)) (not (= rv 16)) (not (= rv 32)))
+                 (< nseg 1) (> nseg 3) (< n1 0) (> n1 nv) (< n2 n1) (> n2 nv)
+                 (< maxch 1) (> maxch 8191)) nil)
+            ((not (sv-all-p ss (list (list 0 nil 8 (* tc kv)) (list 1 nil 8 (* rsv kv))
+                                     (list 2 nil -1 0) (list 3 nil 2 1)
+                                     (list 4 nil 2 (+ 2 (* maxch 4) tc))
+                                     (list 5 nil 0 (* tc nv)) (list 6 t 8 (* tc nv))
+                                     (list 7 nil 8 (* tc nv))
+                                     (list 8 nil 0 (* (+ nsv 1) tc rsv))
+                                     (list 9 nil -1 (+ 2 (* maxch 2)))))) nil)
+            (t (sv-plan-sgmv2 ss tc nv kv rv maxch nsv kcv ntv rsv)))))
+
+  ;; Adapter pools, aliasing andAlignment for segmented LoRA.
+  (def- sv-plan-sgmv2 (ss tc nv kv rv maxch nsv kcv ntv rsv)
+    (let* ((apa (nth 2 (nth 1 ss))) (nsl (/ apa (* rsv kv)))
+           (bdt (sdt (nth 3 (nth 2 ss)))) (cdt (sdt (nth 3 (nth 9 ss)))))
+      (cond ((or (= nsl 0) (> nsl 4096) (not (= apa (* nsl rsv kv)))
+                 (and (not (= bdt 8)) (not (= bdt 0)))
+                 (< (nth 2 (nth 2 ss)) (* nsl nv rv)) (< (nth 2 (nth 3 ss)) nsl)
+                 (and (not (= cdt 2)) (not (= cdt 3)))) nil)
+            ((or (any-p (lambda (i) (and (not (= i 7)) (not (= i 6)) (sv-ov ss 7 i)))
+                        (list 0 1 2 3 4 5 6 7 8 9))
+                 (any-p (lambda (i) (and (not (= i 8)) (not (= i 7)) (not (= i 9))
+                                         (sv-ov ss 8 i))) (list 0 1 2 3 4 5 6 7 8 9))
+                 (any-p (lambda (i) (and (not (= i 9)) (not (= i 7)) (sv-ov ss 9 i)))
+                        (list 0 1 2 3 4 5 6 7 8 9))
+                 (and (nth 0 (nth 6 ss))
+                      (not (= (nth 1 (nth 6 ss)) (nth 1 (nth 7 ss)))) (sv-ov ss 6 7))) nil)
+            ((or (not (= (u64-and (u64-or (nth 1 (nth 0 ss))
+                                      (u64-or (nth 1 (nth 1 ss))
+                                            (u64-or (nth 1 (nth 2 ss)) (nth 1 (nth 5 ss))))) 15) 0))
+                 (not (= (u64-and (u64-or (nth 1 (nth 7 ss))
+                                      (if (nth 0 (nth 6 ss)) (nth 1 (nth 6 ss)) 0)) 7) 0))
+                 (> (* maxch nsv) 2147483647) (> (* maxch ntv) 2147483647)) nil)
+            (t (put (put (put (put (put (put (put (map) "gx" (* maxch nsv))
+                            "gy" (* maxch ntv)) "flags" (if (= bdt 8) 1 0))
+                            "v0" nsv) "v1" kcv) "v2" ntv) "v3" nsl)))))
+
+  ;; Argmax and copy plans.
+  (def- sv-plan-util (op ss p)
+    (if (= op 10)
+      (let ((rc (nth 0 p)) (vc (nth 1 p)) (ost (nth 2 p)) (ooff (nth 3 p)) (cc (nth 4 p)))
+        (cond ((or (< rc 1) (> rc 65536) (< vc 1) (> vc 16777216) (< ost 0)
+                   (> ost 16777216) (< ooff 0) (> ooff 16777216) (< cc 1) (> cc 1024)) nil)
+              ((not (sv-all-p ss (list (list 0 nil 0 (* rc vc)) (list 1 nil 0 (* rc cc))
+                                       (list 2 nil 2 (* rc cc)) (list 3 nil 2 rc)
+                                       (list 4 nil 2 (+ (* (- rc 1) ost) ooff 1))))) nil)
+              ((not (c/slots-distinct-p (map-list (lambda (s) (nth 3 s)) ss))) nil)
+              (t (put (put (map) "gx" rc) "gy" cc))))
+      (let ((n (nth 0 p)))
+        (cond ((or (< n 1) (> n 2147483647)) nil)
+              ((not (sv-all-p ss (list (list 0 nil -1 n) (list 1 nil -1 n)))) nil)
+              (t (let ((ed (c/dtype-size (sdt (nth 3 (nth 0 ss)))))
+                       (es (c/dtype-size (sdt (nth 3 (nth 1 ss))))))
+                   (if (or (= ed 0) (not (= ed es))
+                           (c/ptr-overlap-p (nth 1 (nth 0 ss)) (* n ed)
+                                            (nth 1 (nth 1 ss)) (* n ed))) nil
+                       (put (map) "v0" (* n ed)))))))))
+
+  ;; Planner dispatch.
+  (def- sv-plan (st op ss p) (!io !dyn !ffi !actors)
+    (cond ((= op 0) (sv-plan-prep ss p))
+          ((<= op 3) (sv-plan-mid op ss p))
+          ((<= op 5) (sv-plan-sample op ss p))
+          ((= op 6) (sv-plan-w4 st ss p))
+          ((<= op 9) (sv-plan-lora op ss p))
+          (t (sv-plan-util op ss p))))
+
+  ;; Launch by kernel index.
+  (def- sv-launch (st fn gx gy gz bx smem args) (!io !dyn !ffi !actors)
+    (c/launch! st "serve_ext" sv-ptx (nth fn (sv-names)) gx gy gz bx smem
+               (c/rt-stream st) args (cat "serve kernel " (str fn))))
+
+  ;; Generic planned verb: scalars, slots, plan, module, then a caller launch.
+  (def- sv-planned (st op args sidx tidx bad-scalar bad-tensor bad-plan) (!io !dyn !ffi !actors)
+    (let ((p (sv-scalars args sidx)))
+      (cond ((not p) (c/kv-err "ERR_INVALID_ARG" bad-scalar))
+            (t (let ((ss (sv-slots st args tidx)))
+                 (cond ((eq ss 'bad) (c/kv-err "ERR_INVALID_ARG" bad-tensor))
+                       (t (let ((pl (sv-plan st op ss p)))
+                            (if (not pl) (c/kv-err "ERR_INVALID_ARG" bad-plan)
+                                (c/kv-ok (list ss p pl)))))))))))
+
+  ;; SV_PREP.
+  (def- sv-prep (st args) (!io !dyn !ffi !actors)
+    (let ((r (sv-planned st 0 args (list 0 1 2 3 4 5 17 18 21 22 30)
+                         (list 6 7 8 9 10 11 12 13 14 15 16 19 20 23 24 25 26 27 28 29 31)
+                         "SV_PREP: bad scalar argument" "SV_PREP: invalid tensor argument"
+                         "SV_PREP: invalid scalar or tensor argument")))
+      (if (c/kv-err-p r) r
+          (let* ((ss (nth 0 (cdr r))) (p (nth 1 (cdr r))) (pl (nth 2 (cdr r)))
+                 (e (sv-ensure st)))
+            (if (c/kv-err-p e) e
+                (sv-launch st 0 1 1 1 1024 0
+                  (append (u32s2 (c/take-n p 6))
+                          (map-list (lambda (s) (sparg s)) (c/take-n ss 11))
+                          (list (c/u32-arg (get pl "v0")) (c/u32-arg (nth 6 p))
+                                (c/u32-arg (nth 7 p)) (sparg (nth 11 ss)) (sparg (nth 12 ss))
+                                (c/u32-arg (nth 8 p)) (c/u32-arg (nth 9 p)))
+                          (map-list (lambda (s) (sparg s)) (c/take-n (c/drop-n ss 13) 7))
+                          (list (c/u32-arg (nth 10 p)) (sparg (nth 20 ss))
+                                (c/u32-arg (get pl "v1"))))))))))
+
+  ;; Integer arguments.
+  (def- u32s2 (p) (map-list (lambda (x) (c/u32-arg x)) p))
+
+  ;; SV_RMSNORM.
+  (def- sv-rmsnorm (st args) (!io !dyn !ffi !actors)
+    (let ((eps (c/parse-f64 (nth 6 args))) (p (sv-scalars args (list 4 5))))
+      (cond ((or (not p) (not eps) (not (c/finite-f64-p eps)) (f64< eps 0.0))
+             (c/kv-err "ERR_INVALID_ARG" "SV_RMSNORM expects x rowidx w y R D eps"))
+            (t (let ((ss (sv-slots st args (list 0 1 2 3))))
+                 (cond ((eq ss 'bad)
+                        (c/kv-err "ERR_INVALID_ARG" "SV_RMSNORM expects x rowidx w y R D eps"))
+                       (t (let ((pl (sv-plan st 1 ss p)))
+                            (cond ((not pl)
+                                   (c/kv-err "ERR_INVALID_ARG"
+                                             "SV_RMSNORM: invalid dims / slots / alignment"))
+                                  (t (let ((e (sv-ensure st)))
+                                       (if (c/kv-err-p e) e
+                                           (sv-launch st 1 (get pl "gx") 1 1 256 0
+                                             (append (map-list (lambda (s) (sparg s)) ss)
+                                                     (list (c/u32-arg (nth 1 p))
+                                                           (c/f32-arg eps))))))))))))))))
+
+  ;; SV_ROPE_KV.
+  (def- sv-rope-kv (st args) (!io !dyn !ffi !actors)
+    (let ((r (sv-planned st 2 args (list 1 2 3 4) (list 0 5 6 7 8 9 10 11 12)
+                         "SV_ROPE_KV expects T Hq Hkv D" "SV_ROPE_KV: invalid tensor argument"
+                         "SV_ROPE_KV: invalid dims or tensor arguments")))
+      (if (c/kv-err-p r) r
+          (let* ((ss (nth 0 (cdr r))) (p (nth 1 (cdr r))) (pl (nth 2 (cdr r)))
+                 (e (sv-ensure st)))
+            (if (c/kv-err-p e) e
+                (sv-launch st 2 (get pl "gx") (get pl "gy") 1 256 0
+                  (append (list (sparg (nth 0 ss))) (u32s2 (cdr p))
+                          (map-list (lambda (s) (sparg s)) (cdr ss))
+                          (list (c/u32-arg (get pl "v0"))))))))))
+
+  ;; SV_ATTN.
+  (def- sv-attn (st args) (!io !dyn !ffi !actors)
+    (let* ((kvm (cond ((equal (nth 0 args) "bf16") 0) ((equal (nth 0 args) "int8") 1)
+                      ((equal (nth 0 args) "fp8") 2) (t -1)))
+           (sc (sv-scalars args (list 7 10 11 12 14 15 16)))
+           (scale (c/parse-f64 (nth 13 args))))
+      (cond ((not sc) (c/kv-err "ERR_INVALID_ARG" "SV_ATTN: bad scalar argument"))
+            ((or (not scale) (not (c/finite-f64-p scale)))
+             (c/kv-err "ERR_INVALID_ARG" "SV_ATTN: invalid argument"))
+            (t (let ((ss (sv-slots st args (list 1 2 3 4 5 6 8 9 17 18 19))))
+                 (cond ((eq ss 'bad) (c/kv-err "ERR_INVALID_ARG" "SV_ATTN: invalid argument"))
+                       (t (let* ((p (cons kvm sc)) (pl (sv-plan st 3 ss p)))
+                            (cond ((not pl)
+                                   (c/kv-err "ERR_INVALID_ARG"
+                                             "SV_ATTN: invalid dims / slots / aliasing"))
+                                  (t (let ((e (sv-ensure st)))
+                                       (if (c/kv-err-p e) e
+                                           (sv-attn2 st ss p pl scale)))))))))))))
+
+  ;; Attention launch. Unlike the kv-quant decode, the C handler scales by
+  ;; log2(e) in double here, so only the product is rounded.
+  (def- sv-attn2 (st ss p pl scale) (!io !dyn !ffi !actors)
+    (sv-launch st (get pl "fn") (get pl "gx") (get pl "gy") (get pl "gz") (get pl "bx") 0
+      (append (map-list (lambda (s) (sparg s)) (c/take-n ss 6))
+              (list (c/u32-arg (nth 1 p)) (sparg (nth 6 ss)) (sparg (nth 7 ss))
+                    (c/u32-arg (nth 2 p)) (c/u32-arg (nth 3 p))
+                    (c/f32-arg (f64* scale 1.4426950408889634))
+                    (c/u32-arg (nth 5 p)) (c/u32-arg (nth 6 p)) (c/u32-arg (get pl "v0")))
+              (map-list (lambda (s) (sparg s)) (c/drop-n ss 8)))))
+
+  ;; SV_SAMPLE.
+  (def- sv-sample (st args) (!io !dyn !ffi !actors)
+    (let ((r (sv-planned st 4 args (list 1 2 8 10 11 13 14) (list 0 3 4 5 6 7 9 12)
+                         "SV_SAMPLE: bad scalar argument" "SV_SAMPLE: invalid tensor argument"
+                         "SV_SAMPLE: invalid dims or tensor arguments")))
+      (if (c/kv-err-p r) r
+          (let* ((ss (nth 0 (cdr r))) (p (nth 1 (cdr r))) (pl (nth 2 (cdr r)))
+                 (e (sv-ensure st)))
+            (if (c/kv-err-p e) e
+                (sv-launch st 9 (get pl "gx") 1 1 1024 0
+                  (list (sparg (nth 0 ss)) (c/u32-arg (nth 1 p)) (sparg (nth 1 ss))
+                        (c/u32-arg (get pl "v0")) (sparg (nth 2 ss)) (sparg (nth 3 ss))
+                        (sparg (nth 4 ss)) (sparg (nth 5 ss)) (c/u32-arg (nth 2 p))
+                        (sparg (nth 6 ss)) (c/u64-arg (nth 3 p)) (c/u64-arg (nth 4 p))
+                        (sparg (nth 7 ss)) (c/u32-arg (nth 5 p)) (c/u32-arg (nth 6 p)))))))))
+
+  ;; SV_SPEC_ACCEPT.
+  (def- sv-accept (st args) (!io !dyn !ffi !actors)
+    (let ((cap (c/parse-i32 (nth 13 args))))
+      (cond ((not (integerp cap)) (c/kv-err "ERR_INVALID_ARG" "SV_SPEC_ACCEPT: invalid argument"))
+            (t (let ((r (sv-planned st 5 args (list 0 1 2 3)
+                                    (list 4 5 6 7 8 9 10 11 12 14 15 16)
+                                    "SV_SPEC_ACCEPT: bad scalar argument"
+                                    "SV_SPEC_ACCEPT: invalid argument"
+                                    "SV_SPEC_ACCEPT: invalid dims or tensor arguments")))
+                 (if (c/kv-err-p r) r
+                     (let* ((ss (nth 0 (cdr r))) (p (nth 1 (cdr r))) (pl (nth 2 (cdr r)))
+                            (e (sv-ensure st)))
+                       (if (c/kv-err-p e) e
+                           (sv-launch st 10 (get pl "gx") 1 1 1024 0
+                             (append (u32s2 (list (nth 0 p) (nth 2 p) (nth 3 p)))
+                                     (map-list (lambda (s) (sparg s)) (c/take-n ss 9))
+                                     (list (c/i32-arg cap))
+                                     (map-list (lambda (s) (sparg s)) (c/drop-n ss 9))))))))))))
+
+  ;; SV_W4_GEMM across GEMV, tensor cores and Llama-3 slices.
+  (def- sv-w4 (st args) (!io !dyn !ffi !actors)
+    (let ((r (sv-planned st 6 args (list 7 8 9 10) (list 0 1 2 3 4 5 6)
+                         "SV_W4_GEMM: bad scalar argument" "SV_W4_GEMM: invalid tensor argument"
+                         "SV_W4_GEMM: invalid dims / slots / alignment / aliasing")))
+      (if (c/kv-err-p r) r
+          (let* ((ss (nth 0 (cdr r))) (p (nth 1 (cdr r))) (pl (nth 2 (cdr r))))
+            (cond ((not (= (u64-and (get pl "flags") 1) 0))
+                   (let ((e (sv-ensure st)))
+                     (if (c/kv-err-p e) e
+                         (sv-launch st 11 (get pl "gx") 1 1 (get pl "bx") 0
+                           (append (map-list (lambda (s) (sparg s)) (c/take-n ss 5))
+                                   (u32s2 (list (nth 0 p) (nth 1 p) (nth 2 p)
+                                                (get pl "v3") (get pl "v0"))))))))
+                  (t (sv-w4-tc st ss p pl)))))))
+
+  ;; Tensor core head, then any remaining rows in 64 row slices.
+  (def- sv-w4-tc (st ss p pl) (!io !dyn !ffi !actors)
+    (let* ((mv (nth 0 p)) (nv (nth 1 p)) (kv (nth 2 p)) (splits (get pl "v0"))
+           (want (not (= (u64-and (get pl "flags") 2) 0)))
+           (e (if want (sv-ensure st) (c/kv-ok ""))))
+      (cond ((c/kv-err-p e) e)
+            (t (let* ((mt (if (and want (c/subsys-get st "sv-tc-ok" nil)) (get pl "v2") 0))
+                      (r (if (= mt 0) (c/kv-ok "")
+                             (sv-launch st (if (> splits 1) 14 13) (c/ceil-div nv 128)
+                               (c/ceil-div mt 128) 1 256 (if (> splits 1) 157760 138336)
+                               (append (map-list (lambda (s) (sparg s)) (c/take-n ss 5))
+                                       (u32s2 (list mt nv kv (get pl "v3") splits)))))))
+                 (cond ((c/kv-err-p r) r)
+                       ((= mt mv) (c/kv-ok ""))
+                       (t (let ((m (c/hook! st "llama3-ensure-module" nil)))
+                            (if (c/kv-err-p m) m (sv-w4-slices st ss p pl mt))))))))))
+
+  ;; Remaining rows through the Llama-3 GEMM kernels.
+  (def- sv-w4-slices (st ss p pl m0) (!io !dyn !ffi !actors)
+    (let* ((mv (nth 0 p)) (nv (nth 1 p)) (kv (nth 2 p)) (splits (get pl "v0")))
+      (if (>= m0 mv) (c/kv-ok "")
+          (let* ((mm (min (- mv m0) 64)) (osz (if (= (get pl "v3") 1) 4 2))
+                 (z (if (> splits 1)
+                      (c/cu! st "cuMemsetD32Async"
+                        (list (nth 1 (nth 6 ss)) 0 (get pl "v1") (c/rt-stream st))) 0)))
+            (cond ((not (= z 0))
+                   (c/kv-err "ERR_CUDA" "SV_W4_GEMM: zeroing split-K counters failed"))
+                  (t (let ((r (c/hook! st "llama3-gemm-launch"
+                                (list (cond ((<= mm 16) "m16") ((<= mm 32) "m32") (t "m64"))
+                                      (get pl "v1") splits 256
+                                      (list (c/ptr-arg (+ (nth 1 (nth 0 ss)) (* m0 kv 2)))
+                                            (sparg (nth 1 ss)) (sparg (nth 2 ss))
+                                            (c/ptr-arg (if (nth 0 (nth 3 ss))
+                                                         (+ (nth 1 (nth 3 ss)) (* m0 nv 2)) 0))
+                                            (c/ptr-arg (+ (nth 1 (nth 4 ss)) (* m0 nv osz)))
+                                            (c/ptr-arg (if (> splits 1) (nth 1 (nth 5 ss)) 0))
+                                            (c/ptr-arg (if (> splits 1) (nth 1 (nth 6 ss)) 0))
+                                            (c/u32-arg mm) (c/u32-arg nv) (c/u32-arg kv)
+                                            (c/u32-arg (get pl "v3")) (c/u32-arg splits))))))
+                       (if (c/kv-err-p r) r (sv-w4-slices st ss p pl (+ m0 64))))))))))
+
+  ;; LoRA finish, plan and segmented multiply.
+  (def- sv-lora (st op args) (!io !dyn !ffi !actors)
+    (cond ((= op 7)
+           (let ((r (sv-planned st 7 args (list 3) (list 0 1 2) "SV_LORA_FIN: bad argument"
+                                "SV_LORA_FIN: bad argument"
+                                "SV_LORA_FIN: invalid size / slots / alignment / aliasing")))
+             (sv-lora-launch st r (lambda (ss p pl)
+                                    (list 15 (get pl "gx") 1 1 256 0
+                                          (append (map-list (lambda (s) (sparg s)) ss)
+                                                  (list (c/u64-arg (nth 0 p)))))))))
+          ((= op 8)
+           (let ((r (sv-planned st 8 args (list 1 2 4) (list 0 3) "SV_LORA_PLAN: bad argument"
+                                "SV_LORA_PLAN: bad argument"
+                                "SV_LORA_PLAN: invalid dims / slots / aliasing")))
+             (sv-lora-launch st r (lambda (ss p pl)
+                                    (list 16 1 1 1 256 (get pl "smem")
+                                          (list (sparg (nth 0 ss)) (c/u32-arg (nth 0 p))
+                                                (c/u32-arg (nth 1 p)) (sparg (nth 1 ss))
+                                                (c/u32-arg (nth 2 p))))))))
+          (t (sv-sgmv st args))))
+
+  ;; Shared LoRA launch plumbing. The builder is pure.
+  (def- sv-lora-launch (st r build) (!io !dyn !ffi !actors)
+    (if (c/kv-err-p r) r
+        (let ((e (sv-ensure st)))
+          (if (c/kv-err-p e) e
+              (let ((l (build (nth 0 (cdr r)) (nth 1 (cdr r)) (nth 2 (cdr r)))))
+                (sv-launch st (nth 0 l) (nth 1 l) (nth 2 l) (nth 3 l) (nth 4 l)
+                           (nth 5 l) (nth 6 l)))))))
+
+  ;; SV_LORA_SGMV: shrink then expand with one argument list.
+  (def- sv-sgmv (st args) (!io !dyn !ffi !actors)
+    (let ((r (sv-planned st 9 args (list 10 11 12 13 14 15 16 17)
+                         (list 0 1 2 3 4 5 6 7 8 9)
+                         "SV_LORA_SGMV: bad scalar argument"
+                         "SV_LORA_SGMV: invalid tensor argument"
+                         "SV_LORA_SGMV: invalid dims / pools / alignment / aliasing")))
+      (if (c/kv-err-p r) r
+          (let* ((ss (nth 0 (cdr r))) (p (nth 1 (cdr r))) (pl (nth 2 (cdr r)))
+                 (e (sv-ensure st))
+                 (ka (append (map-list (lambda (s) (sparg s)) ss) (u32s2 p)
+                             (u32s2 (list (get pl "flags") (get pl "v0") (get pl "v2")
+                                          (get pl "v3") (get pl "v1"))))))
+            (cond ((c/kv-err-p e) e)
+                  (t (let ((a (sv-launch st 17 (get pl "gx") 1 1 256 0 ka)))
+                       (if (c/kv-err-p a) a
+                           (sv-launch st 18 (get pl "gy") 1 1 256 0 ka)))))))))
+
+  ;; SV_ARGMAX.
+  (def- sv-argmax (st args) (!io !dyn !ffi !actors)
+    (let ((r (sv-planned st 10 args (list 1 2 7 8 9) (list 0 3 4 5 6)
+                         "SV_ARGMAX: bad scalar argument" "SV_ARGMAX: invalid tensor argument"
+                         "SV_ARGMAX: invalid dims / slots / aliasing")))
+      (if (c/kv-err-p r) r
+          (let* ((ss (nth 0 (cdr r))) (p (nth 1 (cdr r))) (pl (nth 2 (cdr r)))
+                 (e (sv-ensure st)))
+            (if (c/kv-err-p e) e
+                (sv-launch st 12 (get pl "gx") (get pl "gy") 1 256 0
+                  (append (list (sparg (nth 0 ss)) (c/u32-arg (nth 1 p)))
+                          (map-list (lambda (s) (sparg s)) (cdr ss))
+                          (u32s2 (list (nth 2 p) (nth 3 p))))))))))
+
+  ;; Checked offset slot for host transfer verbs.
+  (def- sv-arg (st tok dt need) (!io !dyn !ffi !actors)
+    (let ((s (sv-slot st tok)))
+      (cond ((eq s 'bad) 'bad)
+            ((not (nth 0 s)) 'bad)
+            ((and (>= dt 0) (not (= (sdt (nth 3 s)) dt))
+                  (not (or (and (= dt 2) (= (sdt (nth 3 s)) 3))
+                           (and (= dt 3) (= (sdt (nth 3 s)) 2))))) 'bad)
+            ((< (nth 2 s) need) 'bad)
+            (t s))))
+
+  ;; Bounded unsigned argument.
+  (def- sv-u32 (s lo hi)
+    (let ((v (c/parse-u64 s))) (if (and v (>= v lo) (<= v hi)) v nil)))
+
+  ;; Inverse frequencies with optional YaRN-style scaling.
+  (def- sv-inv-freqs (half theta factor lowf highf orig j acc)
+    (if (= j half) (reverse acc)
+        (let ((f (mpow theta (f64- 0.0 (f64/ (f64 (* 2 j)) (f64 (* 2 half)))))))
+          (sv-inv-freqs half theta factor lowf highf orig (+ j 1)
+            (cons (if (f64< 1.0 factor) (sv-yarn f factor lowf highf orig) f) acc)))))
+
+  ;; Pure libm power.
+  (def- mpow (a b) (math/pow a b))
+
+  ;; YaRN frequency blend.
+  (def- sv-yarn (f factor lowf highf orig)
+    (let* ((wl (f64/ 6.283185307179586 f)) (low (f64/ orig lowf)) (high (f64/ orig highf)))
+      (cond ((f64< low wl) (f64/ f factor))
+            ((not (f64< wl high))
+             (let ((sm (f64/ (f64- (f64/ orig wl) lowf) (f64- highf lowf))))
+               (f64+ (f64/ (f64* (f64- 1.0 sm) f) factor) (f64* sm f))))
+            (t f))))
+
+  ;; Cos and sin words for every position.
+  (def- sv-rope-words (pn inv p cos-a sin-a)
+    (if (= p pn) (list (reverse cos-a) (reverse sin-a))
+        (let ((row (sv-rope-row p inv nil nil)))
+          (sv-rope-words pn inv (+ p 1) (append (reverse (nth 0 row)) cos-a)
+                         (append (reverse (nth 1 row)) sin-a)))))
+
+  ;; One rope row.
+  (def- sv-rope-row (p inv ca sa)
+    (if (null inv) (list (reverse ca) (reverse sa))
+        (let ((ang (f64* (f64 p) (car inv))))
+          (sv-rope-row p (cdr inv) (cons (f64->f32-bits (math/cos ang)) ca)
+                       (cons (f64->f32-bits (math/sin ang)) sa)))))
+
+  ;; SV_ROPE_TABLE.
+  (def- sv-rope-table (st args) (!io !dyn !ffi !actors)
+    (let* ((pn (sv-u32 (nth 2 args) 1 16777216)) (half (sv-u32 (nth 3 args) 1 4096))
+           (fs (map-list (lambda (i) (c/parse-f64 (nth i args))) (list 4 5 6 7 8))))
+      (cond ((or (not pn) (not half) (any-p (lambda (x) (or (not x) (not (c/finite-f64-p x)))) fs)
+                 (not (f64< 1.0 (nth 0 fs)))
+                 (and (f64< 1.0 (nth 1 fs))
+                      (not (and (f64< (nth 2 fs) (nth 3 fs)) (f64< 0.0 (nth 2 fs))
+                                (f64< 0.0 (nth 4 fs))))))
+             (c/kv-err "ERR_INVALID_ARG"
+                       "SV_ROPE_TABLE expects cos sin P half theta>1 factor low_ff high_ff orig_ctx"))
+            (t (let ((cs (sv-arg st (nth 0 args) 0 (* pn half)))
+                     (sn (sv-arg st (nth 1 args) 0 (* pn half))))
+                 (cond ((or (eq cs 'bad) (eq sn 'bad)
+                            (= (c/tensorslot-handle (nth 3 cs))
+                               (c/tensorslot-handle (nth 3 sn))))
+                        (c/kv-err "ERR_INVALID_ARG" "SV_ROPE_TABLE: distinct cos sin f32[P*half]"))
+                       ((c/rt-capturing-p st)
+                        (c/kv-err "ERR_CAPTURE"
+                                  "SV_ROPE_TABLE uploads synchronously; build tables before capture"))
+                       (t (sv-rope-upload st cs sn pn half fs))))))))
+
+  ;; Builds and uploads both tables, poisoning on failure.
+  (def- sv-rope-upload (st cs sn pn half fs) (!io !dyn !ffi !actors)
+    (let* ((inv (sv-inv-freqs half (nth 0 fs) (nth 1 fs) (nth 2 fs) (nth 3 fs) (nth 4 fs) 0 nil))
+           (ws (sv-rope-words pn inv 0 nil nil)) (n (* pn half))
+           (a (c/cu! st "cuMemcpyHtoDAsync_v2" (list (nth 1 cs) (nth 0 ws) (* n 4) (c/rt-stream st))))
+           (b (if (= a 0)
+                (c/cu! st "cuMemcpyHtoDAsync_v2" (list (nth 1 sn) (nth 1 ws) (* n 4) (c/rt-stream st))) 1))
+           (s (if (= a 0) (c/hook! st "cuda-sync" nil) 0)))
+      (if (or (not (= b 0)) (not (= s 0)))
+        (let ((x (c/ctx0 st "rt-poison!" nil)))
+          (c/kv-err "ERR_SESSION_POISONED" "SV_ROPE_TABLE upload failed"))
+        (c/kv-ok ""))))
+
+  ;; SV_SET_I32 and SV_SET_F32.
+  (def- sv-set (st args is-f32) (!io !dyn !ffi !actors)
+    (let* ((csv (nth 1 args)) (parts (if (= (len csv) 0) nil (c/csv-split csv))))
+      (cond ((= (len csv) 0) (c/kv-err "ERR_INVALID_ARG" "SV_SET: empty value list"))
+            (t (let ((d (sv-arg st (nth 0 args) -1 (len parts))))
+                 (cond ((or (eq d 'bad) (not (= (c/dtype-size (sdt (nth 3 d))) 4))
+                            (if is-f32 (not (= (sdt (nth 3 d)) 0))
+                                (and (not (= (sdt (nth 3 d)) 2)) (not (= (sdt (nth 3 d)) 3)))))
+                        (c/kv-errf "ERR_INVALID_ARG" "SV_SET: destination must be a "
+                                   (if is-f32 "f32" "i32|u32") " slot with room for "
+                                   (str (len parts)) " values"))
+                       ((c/rt-capturing-p st)
+                        (c/kv-err "ERR_CAPTURE"
+                                  "SV_SET uploads synchronously; not allowed during capture"))
+                       (t (sv-set2 st d parts is-f32 0 nil))))))))
+
+  ;; Value words and upload for SV_SET. Floats round once, from the token to
+  ;; single precision, because C reads them with strtof.
+  (def- sv-set2 (st d parts is-f32 i acc) (!io !dyn !ffi !actors)
+    (if (null parts)
+      (let ((ok (and (= (c/cu! st "cuMemcpyHtoDAsync_v2"
+                           (list (nth 1 d) (reverse acc) (* i 4) (c/rt-stream st))) 0)
+                     (= (c/hook! st "cuda-sync" nil) 0))))
+        (if ok (c/kv-ok "")
+            (let ((x (c/ctx0 st "rt-poison!" nil)))
+              (c/kv-err "ERR_SESSION_POISONED" "SV_SET upload failed"))))
+      (let ((v (if is-f32 (c/parse-f32-bits (car parts)) (c/parse-i64 (car parts)))))
+        (cond ((or (not v) (and (not is-f32) (or (< v -2147483648) (> v 4294967295))))
+               (c/kv-errf "ERR_INVALID_ARG" "SV_SET: malformed value " (str i)))
+              (t (sv-set2 st d (cdr parts) is-f32 (+ i 1)
+                          (cons (if is-f32 v (mod v 4294967296)) acc)))))))
+
+  ;; SV_GET_I32.
+  (def- sv-get (st args) (!io !dyn !ffi !actors)
+    (let ((n (sv-u32 (nth 1 args) 1 4096)))
+      (cond ((not n) (c/kv-err "ERR_INVALID_ARG" "SV_GET_I32: 1 <= n <= 4096"))
+            (t (let ((s (sv-arg st (nth 0 args) 2 n)))
+                 (cond ((eq s 'bad)
+                        (c/kv-err "ERR_INVALID_ARG" "SV_GET_I32: source must be i32|u32 with n values"))
+                       ((c/rt-capturing-p st)
+                        (c/kv-err "ERR_CAPTURE"
+                                  "SV_GET_I32 is synchronous; not allowed during capture"))
+                       (t (let ((r (c/cu! st "cuMemcpyDtoHAsync_v2"
+                                     (list (nth 1 s) (* n 4) (c/rt-stream st)))))
+                            (if (or (not (pairp r)) (not (= (car r) 0))
+                                    (not (= (c/hook! st "cuda-sync" nil) 0)))
+                              (let ((x (c/ctx0 st "rt-poison!" nil)))
+                                (c/kv-err "ERR_SESSION_POISONED" "SV_GET_I32 download failed"))
+                              (c/kv-ok (c/join-strs
+                                         (map-list (lambda (v)
+                                                     (str (if (>= v 2147483648)
+                                                            (- v 4294967296) v)))
+                                                   (c/list-pad (c/nth-or r 1) n 0)) ",")))))))))))
+
+  ;; SV_COPY and SV_ZERO.
+  (def- sv-copy-zero (st verb args) (!io !dyn !ffi !actors)
+    (if (equal verb "SV_COPY")
+      (let ((r (sv-planned st 11 args (list 2) (list 0 1) "SV_COPY: invalid argument"
+                           "SV_COPY: invalid argument"
+                           "SV_COPY: invalid slots / element size / overlap")))
+        (if (c/kv-err-p r) r
+            (let ((ss (nth 0 (cdr r))) (pl (nth 2 (cdr r))))
+              (if (= (c/cu! st "cuMemcpyDtoDAsync_v2"
+                       (list (nth 1 (nth 0 ss)) (nth 1 (nth 1 ss)) (get pl "v0")
+                             (c/rt-stream st))) 0)
+                (c/kv-ok "") (c/kv-err "ERR_CUDA" "SV_COPY failed")))))
+      (let* ((n (sv-u32 (nth 1 args) 1 2147483647))
+             (d (if n (sv-arg st (nth 0 args) -1 n) 'bad)))
+        (cond ((or (eq d 'bad) (= (c/dtype-size (sdt (nth 3 d))) 0))
+               (c/kv-err "ERR_INVALID_ARG"
+                         "SV_ZERO: slot with n >= 1 elements after offset required"))
+              ((not (= (c/cu! st "cuMemsetD8Async"
+                         (list (nth 1 d) 0 (* n (c/dtype-size (sdt (nth 3 d))))
+                               (c/rt-stream st))) 0))
+               (c/kv-err "ERR_CUDA" "SV_ZERO failed"))
+              (t (c/kv-ok ""))))))
+
+  ;; Verb table.
+  (def- sv-table ()
+    (list (cons "SV_PREPARE" 0) (cons "SV_PREP" 32) (cons "SV_RMSNORM" 7)
+          (cons "SV_ROPE_KV" 13) (cons "SV_ATTN" 20) (cons "SV_SAMPLE" 15)
+          (cons "SV_SPEC_ACCEPT" 17) (cons "SV_W4_GEMM" 11) (cons "SV_W4_PLAN" 2)
+          (cons "SV_ROPE_TABLE" 9) (cons "SV_SET_I32" 2) (cons "SV_SET_F32" 2)
+          (cons "SV_GET_I32" 2) (cons "SV_COPY" 3) (cons "SV_ZERO" 2)
+          (cons "SV_W4_MODE" 1) (cons "SV_ARGMAX" 10) (cons "SV_LORA_FIN" 4)
+          (cons "SV_LORA_PLAN" 5) (cons "SV_LORA_SGMV" 18)))
+
+  ;; SV_W4_PLAN and SV_W4_MODE.
+  (def- sv-plan-mode (st verb args) (!io !dyn !ffi !actors)
+    (if (equal verb "SV_W4_PLAN")
+      (let ((nv (sv-u32 (nth 0 args) 8 16777216)) (kv (sv-u32 (nth 1 args) 128 1048576)))
+        (if (or (not nv) (not kv) (not (= (mod nv 8) 0)) (not (= (mod kv 128) 0)))
+          (c/kv-err "ERR_INVALID_ARG" "SV_W4_PLAN expects N K (N % 8 == 0, K % 128 == 0)")
+          (let ((sp (sv-splits (or (c/hook! st "llama3-default-splits" (list 16 nv kv)) 1)
+                               nv kv (or (c/hook! st "query-sms" nil) 108))))
+            (c/kv-ok (c/i64s-str sp (if (> sp 1) (* sp nv) 0))))))
+      (let* ((m (c/subsys-get st "sv-mode" (map)))
+             (a (nth 0 args))
+             (m2 (cond ((equal a "gemv") (put m "gemv-off" nil))
+                       ((equal a "l3") (put m "gemv-off" t))
+                       ((equal a "tc") (put (put m "tc-off" nil) "tc-all" nil))
+                       ((equal a "tcall") (put m "tc-all" t))
+                       ((equal a "slice") (put (put m "tc-off" t) "tc-all" nil))
+                       (t nil))))
+        (if (not m2) (c/kv-err "ERR_INVALID_ARG" "SV_W4_MODE expects gemv|l3|tc|tcall|slice")
+            (let ((x (c/subsys-put! st "sv-mode" m2))) (c/kv-ok ""))))))
+
+  ;; Tensor core choice for other modules.
+  (def cuda-kv-sv-w4-use-tc-p (st mv nv splits) (!io !dyn !ffi !actors)
+    (sv-use-tc (sv-mode st "tc-all") (sv-mode st "tc-off") mv nv splits))
+
+  ;; Dispatches an exact SV_ verb, or nil when this module doesn't own the name.
+  (def kv-serve-try-dispatch (st verb args) (!io !dyn !ffi !actors)
+    (let ((i (find-idx (lambda (r) (equal (car r) verb)) (sv-table))))
+      (cond ((< i 0) nil)
+            ((not (= (len args) (cdr (nth i (sv-table)))))
+             (c/kv-errf "ERR_PARSE" verb " expects " (str (cdr (nth i (sv-table)))) " arguments"))
+            ((not (c/sm80-p st))
+             (c/kv-err "ERR_UNSUPPORTED"
+                       "SV kernels require a real NVIDIA CUDA device with sm_80 or newer"))
+            ((= i 0) (let* ((a (sv-ensure st))
+                            (b (if (c/kv-err-p a) a (c/hook! st "llama3-ensure-module" nil))))
+                       (if (c/kv-err-p b) b (c/kv-ok ""))))
+            ((= i 1) (sv-prep st args)) ((= i 2) (sv-rmsnorm st args))
+            ((= i 3) (sv-rope-kv st args)) ((= i 4) (sv-attn st args))
+            ((= i 5) (sv-sample st args)) ((= i 6) (sv-accept st args))
+            ((= i 7) (sv-w4 st args))
+            ((or (= i 8) (= i 15)) (sv-plan-mode st verb args))
+            ((= i 9) (sv-rope-table st args))
+            ((= i 10) (sv-set st args nil)) ((= i 11) (sv-set st args t))
+            ((= i 12) (sv-get st args))
+            ((or (= i 13) (= i 14)) (sv-copy-zero st verb args))
+            ((= i 16) (sv-argmax st args))
+            ((= i 17) (sv-lora st 7 args)) ((= i 18) (sv-lora st 8 args))
+            (t (sv-lora st 9 args)))))
+
+  ;; The twenty verbs this module owns.
+  (def kv-serve-verb-names () (map-list (lambda (r) (car r)) (sv-table)))
+)
