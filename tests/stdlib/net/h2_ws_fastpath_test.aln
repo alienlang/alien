@@ -437,6 +437,149 @@
       (th/ck "huff-push-prefixed-str cold 771-lane table matches reference huff-encode across all test strings"
           (and (huff-check-all base cases) (huff-check-hi16-range base 0))))))
 
+;; Oracle for hpack-huffman-decode: the table decoder's text, or "!" and the message of its error code.
+(def- oneshot-ref ((lut i32-vec) (raw str)) -> str
+  (bind ((txt str) (e i64)) (hf/huff-decode-limit32 lut raw 0 (len raw) 65536)
+    (if (fx= e 0) txt (cat "!hpack: " (hf/huff-err-text e)))))
+
+;; True when the one-shot decoder agrees with the table decoder on raw, error text included.
+(def- oneshot-agrees ((lut i32-vec) (raw str)) -> bool
+  (equal (match (hp/hpack-huffman-decode raw) ((r/Ok s) s) ((r/Err e) (cat "!" e))) (oneshot-ref lut raw)))
+
+;; oneshot-agrees for pre followed by every octet pair (a, b) with b stepping by 5 (which reaches 0 and 255), a .. 255.
+(def- oneshot-pairs ((lut i32-vec) (pre str) (a i64) (b i64)) -> bool
+  (cond
+    ((fx> a 255) t)
+    ((fx> b 255) (oneshot-pairs lut pre (fx+ a 1) 0))
+    ((oneshot-agrees lut (cat pre (bytes-byte a) (bytes-byte b))) (oneshot-pairs lut pre a (fx+ b 5)))
+    (t nil)))
+
+;; Every octet alone and repeated 9 times encodes like the table-driven encoder, decodes back, and rejects a wrong last bit.
+(def- oneshot-octets ((lut i32-vec) (tbl i32-vec) (a i64)) -> bool
+  (if (fx> a 255) t
+    (let* ((s1 (bytes-byte a)) (s9 (th/rep s1 9)) (e1 (hp/hpack-huffman-encode s1)) (e9 (hp/hpack-huffman-encode s9))
+           (n (len e9)) (cut (cat (sub e9 0 (fx- n 1)) (bytes-byte (fxxor (byte e9 (fx- n 1)) 1)))))
+      (and (equal e1 (strbuf-to-str (hf/huff-encode-full (strbuf-new 8) tbl s1)))
+           (equal e9 (strbuf-to-str (hf/huff-encode-full (strbuf-new 64) tbl s9)))
+           (match (hp/hpack-huffman-decode e1) ((r/Ok d) (equal d s1)) ((r/Err _) nil))
+           (match (hp/hpack-huffman-decode e9) ((r/Ok d) (equal d s9)) ((r/Err _) nil))
+           (oneshot-agrees lut e1) (oneshot-agrees lut cut)
+           (oneshot-octets lut tbl (fx+ a 1))))))
+
+;; Appends the octets a .. 255 to sb.
+(def- octets ((a i64) (sb !strbuf)) -> str
+  (if (fx> a 255) (strbuf-to-str sb) (octets (fx+ a 1) (strbuf-push-byte! sb a))))
+
+;; Every prefix of s from length k on survives the one-shot encoder and decoder.
+(def- oneshot-prefixes ((s str) (k i64)) -> bool
+  (if (fx> k (len s)) t
+    (match (hp/hpack-huffman-decode (hp/hpack-huffman-encode (sub s 0 k)))
+      ((r/Ok d) (and (equal d (sub s 0 k)) (oneshot-prefixes s (fx+ k 1))))
+      ((r/Err _) nil))))
+
+;; Prefixes of s from k octets on, up to 220 encoded octets: the plain code and every bad ending decode like the table decoder.
+(def- oneshot-tails ((lut i32-vec) (s str) (k i64)) -> bool
+  (let* ((e (hp/hpack-huffman-encode (sub s 0 k))) (n (len e)))
+    (if (or (fx> n 220) (fx>= k (len s))) (fx> n 220)
+      (and (oneshot-agrees lut e) (oneshot-agrees lut (cat e (th/rep (bytes-byte 255) 4))) (oneshot-agrees lut (cat e (bytes-byte 255)))
+           (oneshot-agrees lut (cat e (bytes-byte 0))) (oneshot-agrees lut (sub e 0 (fx- n 1))) (oneshot-tails lut s (fx+ k 1))))))
+
+;; Around the 180-octet switch between the two decoders, n .. hi zeros decode exactly and every bad ending is reported alike.
+(def- oneshot-switch ((lut i32-vec) (n i64) (hi i64)) -> bool
+  (if (fx> n hi) t
+    (let* ((s (th/rep "0" n)) (e (hp/hpack-huffman-encode s)))
+      (and (match (hp/hpack-huffman-decode e) ((r/Ok d) (equal d s)) ((r/Err _) nil))
+           (oneshot-agrees lut (cat e (bytes-byte 255))) (oneshot-agrees lut (cat e (bytes-byte 254)))
+           (oneshot-agrees lut (cat e (th/rep (bytes-byte 255) 4))) (oneshot-agrees lut (sub e 0 (fx- (len e) 1)))
+           (oneshot-switch lut (fx+ n 1) hi)))))
+
+;; Tests the one-shot Huffman codec against the table-driven one: short input, hostile padding, EOS and the size switch.
+(def- t-hpack-huff-oneshot ((tl th/Tally)) -> th/Tally
+  (let* ((lut (hf/huff-lut32-new)) (tbl (hf/huff-enc32-table-new)) (ff (bytes-byte 255)))
+    (->> tl
+      (th/ck "one-shot Huffman: empty, every octet, and its 9-fold run round-trip and match the table encoder"
+          (and (equal (hp/hpack-huffman-encode "") "") (oneshot-agrees lut "") (oneshot-octets lut tbl 0)))
+      (th/ck "one-shot Huffman: huff-encode-into appends exactly the span it is given"
+          (and (equal (strbuf-to-str (hf/huff-encode-into (strbuf-push-str! (strbuf-new 8) "<") "xx/index.html;y" 2 13)) (cat "<" (hp/hpack-huffman-encode "/index.html")))
+               (equal (strbuf-to-str (hf/huff-encode-into (strbuf-push-str! (strbuf-new 8) "<") "abc" 2 2)) "<")
+               (equal (strbuf-to-str (hf/huff-encode-into (strbuf-push-str! (strbuf-new 8) "<") "abc" 2 1)) "<")
+               (equal (strbuf-to-str (hf/huff-encode-into (strbuf-push-str! (strbuf-new 8) "<") "abc" 9 3)) "<")))
+      (th/ck "one-shot Huffman: octet pairs alone and after a 7-octet prefix agree with the table decoder, errors included"
+          (and (oneshot-pairs lut "" 0 0) (oneshot-pairs lut (hp/hpack-huffman-encode "GET /a~") 0 0)))
+      (th/ck "one-shot Huffman: EOS, 8-bit padding and zero padding keep their exact messages"
+          (and (equal (oneshot-ref lut (th/rep ff 4)) "!hpack: Huffman string contains the EOS symbol")
+               (equal (oneshot-ref lut (cat (bytes-byte 0) (bytes-byte 63) (th/rep ff 3))) "!hpack: Huffman string contains the EOS symbol")
+               (oneshot-agrees lut (cat (bytes-byte 0) (bytes-byte 63) (th/rep ff 3)))
+               (equal (oneshot-ref lut (cat (hp/hpack-huffman-encode "a") ff)) "!hpack: Huffman padding longer than 7 bits")
+               (equal (oneshot-ref lut (cat (bytes-byte 248) ff)) "!hpack: Huffman padding longer than 7 bits")
+               (equal (oneshot-ref lut (bytes-byte 24)) "!hpack: Huffman padding is not a prefix of EOS")
+               (oneshot-agrees lut (cat (bytes-byte 248) ff))
+               (oneshot-agrees lut (th/rep ff 4)) (oneshot-agrees lut (cat (hp/hpack-huffman-encode "a") ff))
+               (oneshot-agrees lut (bytes-byte 24)) (oneshot-agrees lut (th/rep ff 3)) (oneshot-agrees lut ff)))
+      (th/ck "one-shot Huffman: 170 to 220 octets of mixed text, then EOS, bad padding or a cut last octet, agree with the table decoder"
+          (oneshot-tails lut (th/rep "GET /a~b?q=[x]&Z" 24) 200))
+      (th/ck "one-shot Huffman: every prefix of text mixing 5 to 30-bit codes round-trips"
+          (oneshot-prefixes (cat (th/rep "e~t0{S" 9) (octets 0 (strbuf-new 256)) "https://api.example.com/v2/items?q=hello+world&limit=200" (th/rep "a@o" 9)) 0))
+      (th/ck "one-shot Huffman: both sides of the 180-octet decoder switch agree" (oneshot-switch lut 280 296)))))
+
+;; Dynamic table model: (name . value) entries, newest first. Section 4.1 size of its entries.
+(def- model-size ((xs (list (pair str str))) (acc i64)) -> i64
+  (if (null xs) acc (model-size (cdr xs) (fx+ acc (fx+ (fx+ (len (car (car xs))) (len (cdr (car xs)))) 32)))))
+
+;; Section 4.4 eviction on the model: drops the oldest entries until its size is at most cap.
+(def- model-evict ((xs (list (pair str str))) (cap i64)) -> (list (pair str str))
+  (if (or (null xs) (fx<= (model-size xs 0) cap)) xs (model-evict (reverse (cdr (reverse xs))) cap)))
+
+;; True when the decoder's dynamic entries from index i equal the model and nothing follows them.
+(def- model-matches ((d hp/HpackDecoder) (xs (list (pair str str))) (i i64)) -> bool
+  (let ((f (hp/hpack-decoder-entry d i)))
+    (cond ((null xs) (null f))
+          ((null f) nil)
+          (t (and (equal (hp/hpackfield-name f) (car (car xs))) (equal (hp/hpackfield-value f) (cdr (car xs)))
+                  (model-matches d (cdr xs) (fx+ i 1)))))))
+
+;; Sends fields k .. n of varied sizes through an encoder and decoder of capacity cap: each block must decode to its field,
+;; and both tables must equal the model after every block (the encoder never inserts an entry larger than the table).
+(def- model-run ((e hp/HpackEncoder) (d hp/HpackDecoder) (xs (list (pair str str))) (cap i64) (k i64) (n i64)) -> bool
+  (if (fx>= k n) t
+    (let* ((nm (cat "x-n" (str (fxmod k 5)))) (v (cat (str k) "-" (th/rep "v" (fxmod (fx* k 37) 90))))
+           (esz (hp/hpack-entry-size nm v))
+           (ys (if (fx> esz cap) xs (cons (cons nm v) (model-evict xs (fx- cap esz))))))
+      (bind ((e2 hp/HpackEncoder) (blk str)) (hp/hpack-encode e (list (hp/hpack-field nm v)))
+        (match (hp/hpack-decode d blk)
+          ((r/Err _) nil)
+          ((r/Ok p)
+           (and (hp-fields-eq (cdr p) (list (hp/hpack-field nm v))) (model-matches (car p) ys 62)
+                (fx= (hp/hpack-decoder-table-size (car p)) (model-size ys 0))
+                (fx= (hp/hpack-encoder-table-size e2) (model-size ys 0))
+                (model-run e2 (car p) ys cap (fx+ k 1) n))))))))
+
+;; An entry larger than the table, sent with incremental indexing, empties the table without an error (Section 4.4).
+(def- oversized-clears ((cap i64)) -> bool
+  (let* ((d0 (hp/hpack-decoder-new-limits (hp/hpack-limits cap 65536 256 65536)))
+         (add (lambda ((n i64)) -> str (cat (bytes-byte 64) (bytes-byte 1) "a" (bytes-byte n) (th/rep "v" n)))))
+    (match (hp/hpack-decode d0 (funcall add 3))
+      ((r/Err _) nil)
+      ((r/Ok p)
+       (match (hp/hpack-decode (car p) (funcall add 100))
+         ((r/Err _) nil)
+         ((r/Ok q) (and (fx= (hp/hpack-decoder-table-count (car p)) 1) (fx= (hp/hpack-decoder-table-count (car q)) 0)
+                        (fx= (hp/hpack-decoder-table-size (car q)) 0) (fx= (length (cdr q)) 1))))))))
+
+;; model-run for each table capacity in caps; both sides start at 4,096 octets at most, and a larger table is announced first.
+(def- model-caps ((caps (list i64))) -> bool
+  (if (null caps) t
+    (let ((cap (car caps)))
+      (and (model-run (hp/hpack-encoder-set-max-table-size (hp/hpack-encoder-new-opts (if (fx< cap 4096) cap 4096) cap 2) cap) (hp/hpack-decoder-new-limits (hp/hpack-limits cap 65536 256 65536)) nil cap 0 150)
+           (model-caps (cdr caps))))))
+
+;; Tests dynamic table contents, sizes and eviction order against a plain list model of RFC 7541 Section 4.
+(def- t-hpack-evict-model ((tl th/Tally)) -> th/Tally
+  (->> tl
+    (th/ck "dynamic table: 150 inserts at capacities 0..4096 and 8192 match a list model entry by entry"
+        (model-caps (list 0 32 37 64 100 128 300 1024 4096 8192)))
+    (th/ck "dynamic table: an entry larger than the table clears it" (and (oversized-clears 64) (oversized-clears 100)))))
+
 ;; Independent scalar byte-by-byte XOR oracle verifying masked[moff+i] == src[soff+i] XOR key[i & 3].
 (def- ws-mask-oracle-eq ((masked u8-vec) (moff i64) (src u8-vec) (soff i64) (n i64) (key i64) (i i64)) -> bool
   (if (fx>= i n) t
@@ -935,6 +1078,8 @@
               (t-h2-headers-span-and-leaf)
               (t-hpack-simd16-and-meta384)
               (t-hpack-huff-inline-fastpaths)
+              (t-hpack-huff-oneshot)
+              (t-hpack-evict-model)
               (t-ws-mask-fastpaths)
               (t-ws-mask-alignments-and-lengths)
               (t-ws-utf8-boundaries-and-splits)

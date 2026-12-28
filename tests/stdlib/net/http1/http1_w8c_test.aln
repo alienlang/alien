@@ -404,6 +404,152 @@
           ((res/Err e) (equal e "http1: Cache-Control directive 'immutable' does not take a value"))
           ((res/Ok _) nil))))))
 
+;; Oracle: position of the first ";" in s[i .. end), or end.
+(def- ref-semi ((s str) (i i64) (end i64)) -> i64
+  (if (or (fx>= i end) (fx= (byte s i) 59)) i (ref-semi s (fx+ i 1) end)))
+
+;; Oracle: first i such that s[i] is not SP or HTAB, or end.
+(def- ref-lskip ((s str) (i i64) (end i64)) -> i64
+  (if (and (fx< i end) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (ref-lskip s (fx+ i 1) end) i))
+
+;; Oracle: end moved back over trailing SP and HTAB, not below i.
+(def- ref-rskip ((s str) (i i64) (end i64)) -> i64
+  (if (and (fx> end i) (or (fx= (byte s (fx- end 1)) 32) (fx= (byte s (fx- end 1)) 9))) (ref-rskip s i (fx- end 1)) end))
+
+;; Oracle: position of the first "=" in s[i .. end), or end.
+(def- ref-eq ((s str) (i i64) (end i64)) -> i64
+  (if (or (fx>= i end) (fx= (byte s i) 61)) i (ref-eq s (fx+ i 1) end)))
+
+;; Oracle: every octet of s[i .. end) satisfies the scalar class k (0 tchar, 1 cookie-octet).
+(def- ref-all? ((s str) (i i64) (end i64) (k i64)) -> bool
+  (cond ((fx>= i end) t)
+        ((if (fx= k 0) (oracle-tchar? (byte s i)) (oracle-cookie? (byte s i))) (ref-all? s (fx+ i 1) end k))
+        (t nil)))
+
+;; Oracle: renders the RFC 6265 parse of s[i .. n) as "name=value" lines or "!<error>", one octet at a time.
+(def- ref-cookies ((s str) (i i64) (n i64) (cnt i64) (sb !strbuf)) -> str
+  (let* ((semi (ref-semi s i n)) (a (ref-lskip s i semi)) (b (ref-rskip s a semi)) (e (ref-eq s a b)) (v (fx+ e 1))
+         (q (and (fx<= (fx+ v 2) b) (fx= (byte s v) 34) (fx= (byte s (fx- b 1)) 34)))
+         (v0 (if q (fx+ v 1) v)) (v1 (if q (fx- b 1) b)))
+    (cond
+      ((fx>= a b) "!http1: empty cookie pair in Cookie header")
+      ((fx>= cnt 4096) "!http1: too many cookies in Cookie header")
+      ((fx>= e b) "!http1: missing '=' in Cookie pair")
+      ((fx= e a) "!http1: empty cookie name")
+      ((not (ref-all? s a e 0)) "!http1: invalid character in cookie name")
+      ((not (ref-all? s v0 v1 1))
+       (if (fx= (byte s v) 34) "!http1: malformed quoted cookie value" "!http1: invalid character in cookie value"))
+      (t (let (((s1 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! sb (sub s a e)) 61) (sub s v0 v1))))
+           (if (fx>= semi n) (strbuf-to-str s1) (ref-cookies s (fx+ semi 1) n (fx+ cnt 1) (strbuf-push-byte! s1 10))))))))
+
+;; Renders parsed cookie pairs like ref-cookies.
+(def- show-pairs ((xs (list (pair str str))) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (let (((s1 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! sb (car (car xs))) 61) (cdr (car xs)))))
+      (show-pairs (cdr xs) (if (null (cdr xs)) s1 (strbuf-push-byte! s1 10))))))
+
+;; True when http-parse-cookies agrees with the oracle on s (values, order, and error text).
+(def- cookies-agree? ((s str)) -> bool
+  (let* ((n (len s)) (a (ref-lskip s 0 n)) (b (ref-rskip s a n)))
+    (equal (match (http/http-parse-cookies s) ((res/Ok xs) (show-pairs xs (strbuf-new 64))) ((res/Err e) (cat "!" e)))
+           (if (fx>= a b) "" (ref-cookies s a b 0 (strbuf-new 64))))))
+
+;; Puts octet b at every position of the header tpl, both replacing and before the octet there, for b in b .. 255.
+(def- cookie-octets-agree? ((tpl str) (p i64) (b i64)) -> bool
+  (cond
+    ((fx> b 255) t)
+    ((fx> p (len tpl)) (cookie-octets-agree? tpl 0 (fx+ b 1)))
+    ((and (cookies-agree? (cat (sub tpl 0 p) (bytes-byte b) (sub tpl p (len tpl))))
+          (or (fx= p (len tpl)) (cookies-agree? (cat (sub tpl 0 p) (bytes-byte b) (sub tpl (fx+ p 1) (len tpl))))))
+     (cookie-octets-agree? tpl (fx+ p 1) b))
+    (t nil)))
+
+;; True when every string of xs parses like the oracle.
+(def- all-cookies-agree? ((xs (list str))) -> bool
+  (if (null xs) t (and (cookies-agree? (car xs)) (all-cookies-agree? (cdr xs)))))
+
+;; Values of n .. 80 letters, plain and quoted, before "; z=w", with OWS after them and with a comma, space, quote or
+;; semicolon put at each position p.
+(def- cookie-lens-agree? ((n i64) (p i64)) -> bool
+  (cond
+    ((fx> n 80) t)
+    ((fx> p n) (cookie-lens-agree? (fx+ n 1) 0))
+    (t (let* ((l (rep-b 118 p (strbuf-new 80))) (r (rep-b 119 (fx- n p) (strbuf-new 80))))
+         (and (all-cookies-agree? (list (cat "k=" l "," r "; z=w") (cat "k=" l " " r "; z=w") (cat "k=" l "\"" r) (cat "k=" l ";" r "=1") (cat "k=" l r " \t; z=w")
+                                        (cat "k=\"" l r "\"; z=w") (cat "k=\"" l "," r "\"") (cat "k=\"" l r "\" \t;z=w") (cat "k=\"" l r) (cat "k=\"" l "\"" r "\"")))
+              (cookie-lens-agree? n (fx+ p 1)))))))
+
+;; Tests the one-pass Cookie reader against a scalar oracle and the 4,096-cookie cap.
+(def- t-cookie-one-pass ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let ((c4095 (cat "a=b" (rep-s "; c=d" 4094 (strbuf-new 25000)))))
+    (->> tl
+      (ck "cookies: every octet at every position agrees with the scalar oracle"
+        (and (cookie-octets-agree? "ab=0123456789; c=\"q r\"; d=" 0 0) (cookie-octets-agree? "a=\"b\";c=d" 0 0)))
+      (ck "cookies: separators, empty parts, quotes and OWS agree with the scalar oracle"
+        (all-cookies-agree? (list "session=0123456789abcdef; theme=dark; _ga=GA1.2.3;lang=en" "" " " "=" ";" "a" "a=" "a=;" "a=;b=" "a=b;" "a=b; " "a=b;;c=d" "a=b ;c=d" "a=b\t; \tc=d" "a=b;  c=d"
+                                  " a=b" "a=b=c" "a==" "=b" "a=b;=c" "a=b; c" "a=\"" "a=\"\"" "a=\"b" "a=b\"" "a=\"b\"c" "a =b" "a= b"
+                                  "a=\"b\" ;c=d" "a=\"b\"\t \t;c=d" "a=\"b\" x;c=d" "a=\"b\"\"" "a=\" \"" "a=\"\";b=\"\"" "a=b x;c" "a=b \t" "a=;=" "a;b=c" ";=b")))
+      (ck "cookies: plain, quoted and invalid values of 1 to 80 octets agree with the scalar oracle in every position of the bad octet"
+        (cookie-lens-agree? 1 0))
+      (ck "cookies: 4,096 pairs parse, and the 4,097th reports the cap before its own errors"
+        (and (cookies-agree? (cat c4095 "; e=f")) (cookies-agree? (cat c4095 "; e=f; g=h")) (cookies-agree? (cat c4095 "; e=f; bad"))
+             (cookies-agree? (cat c4095 "; e=f; ")) (cookies-agree? (cat c4095 "; bad")))))))
+
+;; Oracle: ASCII letter folding of one octet.
+(def- ref-low ((b i64)) -> i64
+  (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+;; Every length n .. 25 and position p: s against itself with octet p set to b compares like a folded octet compare, both
+;; at offset 0 and inside a longer string whose neighbours differ.
+(def- ieq-lens-ok? ((s str) (n i64) (p i64) (b i64)) -> bool
+  (cond
+    ((fx> n 25) t)
+    ((fx>= p n) (ieq-lens-ok? s (fx+ n 1) 0 b))
+    (t (let* ((x (sub s 0 n)) (y (cat (sub s 0 p) (bytes-byte b) (sub s (fx+ p 1) n)))
+              (want (fx= (ref-low (byte s p)) (ref-low b))))
+         (and (eq (h1x/ascii-ieq? x y) want)
+              (eq (h1x/span-ieq-lower? (cat "<<" y ">>") 2 (fx+ n 2) (sub (bytes-ascii-downcase s) 0 n)) want)
+              (ieq-lens-ok? s n (fx+ p 1) b))))))
+
+;; ieq-lens-ok? for every octet b .. 255.
+(def- ieq-octets-ok? ((b i64)) -> bool
+  (if (fx> b 255) t (and (ieq-lens-ok? "Aa@`Zz[{09-_X~mNoPqRsTuVwX" 1 0 b) (ieq-octets-ok? (fx+ b 1)))))
+
+;; The value http-parse-request returns for X-V when the wire holds "X-V:" and then w, or "!" and the error.
+(def- hdr-val ((w str)) -> str
+  (match (http/http-parse-request (cat "GET / HTTP/1.1\r\nHost: a\r\nX-V:" w "\r\n\r\n"))
+    ((res/Err e) (cat "!" e))
+    ((res/Ok o) (match o
+                  ((http/Incomplete _) "!incomplete")
+                  ((http/Complete r) (res/option-unwrap-or (http/http-header-get (http/httprequest-headers r) "x-v") "!none"))))))
+
+;; Every pair of OWS runs (ls before, rs after) around v is trimmed to exactly v.
+(def- ows-trim-ok? ((ls (list str)) (rs (list str)) (all (list str)) (v str)) -> bool
+  (cond ((null ls) t)
+        ((null rs) (ows-trim-ok? (cdr ls) all all v))
+        ((equal (hdr-val (cat (car ls) v (car rs))) v) (ows-trim-ok? ls (cdr rs) all v))
+        (t nil)))
+
+;; A field value starting or ending with octet b is kept, trimmed or rejected as RFC 9110 requires, for b .. 255.
+(def- hdr-edge-octets-ok? ((b i64)) -> bool
+  (if (fx> b 255) t
+    (let* ((c (bytes-byte b)) (ows (or (fx= b 32) (fx= b 9)))
+           (l (hdr-val (cat c "mid"))) (r (hdr-val (cat "mid" c))))
+      (and (cond (ows (and (equal l "mid") (equal r "mid")))
+                 ((oracle-field? b) (and (equal l (cat c "mid")) (equal r (cat "mid" c))))
+                 (t (and (fx= (byte l 0) 33) (fx= (byte r 0) 33))))
+           (hdr-edge-octets-ok? (fx+ b 1))))))
+
+;; Tests length-by-length case-insensitive compares and OWS trimming at both ends of a header value.
+(def- t-ieq-and-ows-edges ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let ((ows (list "" " " "\t" "  " " \t" "\t " "\t\t \t")))
+    (->> tl
+      (ck "ieq: lengths 1..25, every position and every octet agree with the scalar oracle" (ieq-octets-ok? 0))
+      (ck "header value: OWS runs at both ends are trimmed around empty, short, long and obs-text values"
+        (and (ows-trim-ok? ows ows ows "") (ows-trim-ok? ows ows ows "v") (ows-trim-ok? ows ows ows "a b\tc")
+             (ows-trim-ok? ows ows ows (cat (bytes-byte 128) "x" (bytes-byte 255))) (ows-trim-ok? ows ows ows (rep-b 97 300 (strbuf-new 300)))))
+      (ck "header value: every octet at either end is kept, trimmed or rejected" (hdr-edge-octets-ok? 0)))))
+
 ;; Tests O(1) Wasm32 --wasm-no-tail-call stack safety on deep HTAB runs, 500 chunks, 200 cookies, and 200 CC dirs.
 (def- t-wasm-stack-safety ((tl (pair i64 (list str)))) -> (pair i64 (list str))
   (let* ((tabs5k (rep-b 9 5000 (strbuf-new 5000)))
@@ -943,6 +1089,8 @@
                (t-num-len)
                (t-hdr-and-framing)
                (t-structured-w8c)
+               (t-cookie-one-pass)
+               (t-ieq-and-ows-edges)
                (t-wasm-stack-safety)
                (t-hpack-huff-edge)
                (t-hpack-dyn-varint)

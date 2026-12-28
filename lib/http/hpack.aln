@@ -36,6 +36,7 @@
 
   (import result :as res)
   (import http.hpack_huff :as hf)
+  (import http.huff_rfc :as rf)
   (import hpack_checked :as hc)
 
   ;; ---------------------------------------------------------------------------
@@ -281,19 +282,18 @@
 
   ;; Huffman-encodes s with the Appendix B code.
   (def hpack-huffman-encode ((s str)) -> str
-    (hf/huff-encode s))
+    (rf/huff-encode s))
 
   ;; Huffman-encoded length of s in octets.
   (def hpack-huffman-len ((s str)) -> i64
     (hf/huff-encoded-len s 0 (len s)))
 
-  ;; Decodes a complete Huffman string (building a fresh compact i32 decode table), as (res/Ok text) or (res/Err message).
+  ;; Decodes a complete Huffman string, as (res/Ok text) or (res/Err message).
   (def hpack-huffman-decode ((s str)) -> (res/Result str str)
-    (let ((n (len s)))
-      (bind ((txt str) (e i64)) (hf/huff-decode-limit32 (hf/huff-lut32-new) s 0 n (fx+ (fx* n 2) 8))
-        (if (fx= e 0)
-          (res/Ok txt)
-          (res/Err (cat "hpack: " (hf/huff-err-text e)))))))
+    (bind ((txt str) (e i64)) (hf/huff-decode-once s)
+      (if (fx= e 0)
+        (res/Ok txt)
+        (res/Err (cat "hpack: " (hf/huff-err-text e))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Dynamic table: 16x8 chunked ring + flat 128-lane entry sizes + 8-entry batch buffer for <= 4096 B tables,

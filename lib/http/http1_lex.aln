@@ -12,7 +12,7 @@
     pack-hdr-st parse-req-start-fast parse-status-start-fast parse-hdrs-fast parse-hdrs-bounded parse-hdrs-from-bounded
     check-hdr-line-prefix size-and-validate-trailers presize-chunked push-hex write-chunks write-hdr-pairs
     fmt-request-fast fmt-response-fast fmt-request-str fmt-response-str
-    all-cookie-octets-loop scan-qdtext-ascii)
+    all-cookie-octets-loop cookie-pair-raw scan-qdtext-ascii)
 
   ;; Returns t when b is an ASCII decimal digit '0'..'9'.
   (def- digit? ((b i64)) -> bool
@@ -149,32 +149,15 @@
        (fx= (fxand (fxand (fxor (fxor t4--az t4--d45) t4--u95) (fxxor t4--x -1)) 2155905152)
             2155905152)))
 
-  ;; Carry-free 8-byte u64 SWAR classifier for RFC 6265 cookie-octet (0x21..0x7E excluding '"', ',', ';', '\\').
+  ;; 8-byte SWAR classifier for RFC 6265 cookie-octet (0x21..0x7E excluding '"', ',', ';', '\\'), first-bad-lane exact like
+  ;; ascii8-bad.
   (defmacro cookie8-bad (x)
-    `(let* ((c8--x ,x)
-            (c8--lo (u64-and c8--x (h1-u64-splat 127))))
+    `(let ((c8--x ,x))
        (u64-and
-         (u64-or c8--x
-                 (u64-or (u64+ c8--lo (h1-u64-splat 1))
-                         (u64-not (u64-and (u64-and (u64+ c8--lo (h1-u64-splat 95))
-                                                    (u64+ (u64-xor c8--lo (h1-u64-splat 34)) (h1-u64-splat 127)))
-                                           (u64-and (u64+ (u64-xor c8--lo (h1-u64-splat 44)) (h1-u64-splat 127))
-                                                    (u64-and (u64+ (u64-xor c8--lo (h1-u64-splat 59)) (h1-u64-splat 127))
-                                                             (u64+ (u64-xor c8--lo (h1-u64-splat 92)) (h1-u64-splat 127))))))))
+         (u64-or (u64-or (u64-or c8--x (u64+ c8--x (h1-u64-splat 1))) (u64- c8--x (h1-u64-splat 33)))
+                 (u64-or (u64-or (u64- (u64-xor c8--x (h1-u64-splat 34)) (h1-u64-splat 1)) (u64- (u64-xor c8--x (h1-u64-splat 44)) (h1-u64-splat 1)))
+                         (u64-or (u64- (u64-xor c8--x (h1-u64-splat 59)) (h1-u64-splat 1)) (u64- (u64-xor c8--x (h1-u64-splat 92)) (h1-u64-splat 1)))))
          (h1-u64-splat 128))))
-
-  ;; Carry-free 4-byte u32 SWAR classifier for RFC 6265 cookie-octet (0x21..0x7E excluding '"', ',', ';', '\\').
-  (defmacro cookie4-bad (x)
-    `(let* ((c4--x ,x)
-            (c4--lo (fxand c4--x 2139062143)))
-       (fxand
-         (fxor c4--x
-               (fxor (fx+ c4--lo 16843009)
-                     (fxxor (fxand (fxand (fx+ c4--lo 1600085855) (fx+ (fxxor c4--lo 572662306) 2139062143))
-                                   (fxand (fx+ (fxxor c4--lo 741092396) 2139062143)
-                                          (fxand (fx+ (fxxor c4--lo 993737531) 2139062143)
-                                                 (fx+ (fxxor c4--lo 1549556828) 2139062143)))) -1)))
-         2155905152)))
 
   ;; Carry-free 8-byte u64 SWAR classifier for ASCII qdtext (0x20..0x7E excluding '"' 34 and '\\' 92).
   (defmacro qdtext8-bad (x)
@@ -393,26 +376,59 @@
   (def- all-field-bytes-loop ((s str) (i i64) (end i64)) -> bool
     (with-clamped-span s i end lo hi (all-field-bytes-raw s lo hi)))
 
-  ;; Scalar tail validator for RFC 6265 cookie-octet bytes.
-  (def- all-cookie-1 ((s str) (i i64) (end i64)) -> bool
-    (cond ((fx>= i end) t) ((cookie-octet? (byte s i)) (all-cookie-1 s (fx+ i 1) end)) (t nil)))
+  ;; First octet of validated s[i .. end) that is not an RFC 6265 cookie-octet, else end: 8 bytes per step, then
+  ;; single bytes.
+  (def- scan-cookie-raw ((s str) (i i64) (end i64)) -> i64
+    (cond
+      ((fx<= i (fx- end 8))
+       (let ((bad (cookie8-bad (bytes-u64-at s i))))
+         (if (u64= bad 0) (scan-cookie-raw s (fx+ i 8) end) (fx+ i (fxshr (i64-ctz bad) 3)))))
+      ((and (fx< i end) (cookie-octet? (byte s i))) (scan-cookie-raw s (fx+ i 1) end))
+      (t i)))
 
-  ;; Carry-free 8B u64 SWAR loop for RFC 6265 cookie-octet bytes.
-  (def- all-cookie-8 ((s str) (i i64) (lim i64)) -> bool
-    (cond ((fx> i lim) t)
-          ((u64= (cookie8-bad (bytes-u64-at s i)) 0) (all-cookie-8 s (fx+ i 8) lim))
-          (t nil)))
+  ;; Returns t when every byte of validated s[i .. end) is an RFC 6265 cookie-octet, trying the last 8 bytes first.
+  (def- all-cookie-raw ((s str) (i i64) (end i64)) -> bool
+    (and (or (fx< (fx- end i) 8) (u64= (cookie8-bad (bytes-u64-at s (fx- end 8))) 0)) (fx= (scan-cookie-raw s i end) end)))
 
-  ;; Returns t when every byte in s[i .. end) is an RFC 6265 cookie-octet (8B/4B carry-free SWAR).
+  ;; Returns t when every byte in s[i .. end) is an RFC 6265 cookie-octet.
   (def- all-cookie-octets-loop ((s str) (i i64) (end i64)) -> bool
-    (with-clamped-span s i end lo hi
-      (let ((rem (fx- hi lo)))
-        (cond
-          ((fx< rem 4) (all-cookie-1 s lo hi))
-          ((fx< rem 8) (fx= (fxor (cookie4-bad (bytes-u32-at s lo)) (cookie4-bad (bytes-u32-at s (fx- hi 4)))) 0))
-          ((fx<= rem 16) (u64= (u64-or (cookie8-bad (bytes-u64-at s lo)) (cookie8-bad (bytes-u64-at s (fx- hi 8)))) 0))
-          ((u64= (cookie8-bad (bytes-u64-at s (fx- hi 8))) 0) (all-cookie-8 s lo (fx- hi 8)))
-          (t nil)))))
+    (with-clamped-span s i end lo hi (all-cookie-raw s lo hi)))
+
+  ;; Position of the first ";" in validated s[i .. end) with i < end, or end.
+  (defmacro cookie-semi (s i end)
+    `(let ((cs--p (bytes-find-byte-in ,s ,i ,end 59))) (if (fx< cs--p 0) ,end cs--p)))
+
+  ;; Error of the cookie-pair at s[a .. end) whose name scan stopped at e without a name and "=": no octet before e is "="
+  ;; or ";", so only the rest is searched. An empty pair has end-of-pair -1.
+  (def- cookie-name-err ((s str) (a i64) (e i64) (end i64)) -> (values str str i64 (? str))
+    (let* ((semi (if (fx< e end) (cookie-semi s e end) end)) (q (find-byte-in s e semi 61)))
+      (cond
+        ((fx>= a semi) (values "" "" -1 "http1: empty cookie pair in Cookie header"))
+        ((fx< q 0) (values "" "" 0 "http1: missing '=' in Cookie pair"))
+        ((fx= q a) (values "" "" 0 "http1: empty cookie name"))
+        (t (values "" "" 0 "http1: invalid character in cookie name")))))
+
+  ;; Finishes a cookie-pair whose value scan from v0 stopped at p before the end of the value: finds that end, drops OWS and
+  ;; a closing quote (q is 1 for a quoted value, else 0), and checks only the octets from p on.
+  (def- cookie-value-rest ((s str) (a i64) (e i64) (v0 i64) (q i64) (p i64) (end i64)) -> (values str str i64 (? str))
+    (let* ((semi (cookie-semi s a end)) (c (fx- (if (ows? (byte s (fx- semi 1))) (rskip-ows-raw s p (fx- semi 1)) semi) q)))
+      ;; With the opening quote alone, c is p - 1 and all-cookie-raw refuses the reversed span.
+      (if (and (or (fx= q 0) (fx= (byte s c) 34)) (all-cookie-raw s p c))
+        (values (sub s a e) (sub s v0 c) semi nil)
+        (values "" "" 0 (if (fx= q 0) "http1: invalid character in cookie value" "http1: malformed quoted cookie value")))))
+
+  ;; Reads the RFC 6265 cookie-pair at validated s[i .. end) in one pass, as (values name value end-of-pair err). A value
+  ;; that does not end within 16 octets has its end located first, so a bad last octet is found without scanning it all.
+  (def- cookie-pair-raw ((s str) (i i64) (end i64)) -> (values str str i64 (? str))
+    (let* ((i1 (if (and (fx< i end) (fx= (byte s i) 32)) (fx+ i 1) i))
+           (a (if (and (fx< i1 end) (ows? (byte s i1))) (skip-ows-raw s i1 end) i1)) (e (scan-tchars-raw s a end)))
+      (if (and (fx> e a) (fx< e end) (fx= (byte s e) 61))
+        (let* ((v (fx+ e 1)) (q (if (and (fx< v end) (fx= (byte s v) 34)) 1 0)) (v0 (fx+ v q))
+               (p (scan-cookie-raw s v0 (if (fx< (fx+ v0 16) end) (fx+ v0 16) end))) (z (fx+ p q)))
+          (if (and (or (fx= q 0) (and (fx< p end) (fx= (byte s p) 34))) (or (fx>= z end) (fx= (byte s z) 59)))
+            (values (sub s a e) (sub s v0 p) z nil)
+            (cookie-value-rest s a e v0 q p end)))
+        (cookie-name-err s a e end))))
 
   ;; Scalar tail scanner for ASCII qdtext bytes (0x20..0x7E excluding '"' 34 and '\\' 92).
   (def- scan-qdtext-1 ((s str) (i i64) (end i64)) -> i64
