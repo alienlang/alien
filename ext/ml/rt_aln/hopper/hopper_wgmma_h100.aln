@@ -1,0 +1,1284 @@
+;;; ext/ml/rt_aln/hopper/hopper_wgmma_h100.aln -- Hopper Batch 1 and Batch 2
+;;; host entrypoints on the dependency-injected driver context.
+;;;
+;;; This file carries the exact public contracts from alien_h100_batch1.h and
+;;; alien_h100_batch2.h. Batch 1 returns cudaError_t values (0, 1, 801, 999,
+;;; or a positive CUresult), while Batch 2 returns 0, -1, -2, -3, or -10.
+;;; Validation order matters and stays as it was: Batch 1 validates before
+;;; it probes the device, and Batch 2 probes first and reports -2.
+;;;
+;;; Wide entrypoints take their arguments directly here. The old driver
+;;; shim's pointer and dimension arrays existed only for a foreign-function
+;;; arity limit, so nothing in this module rebuilds them.
+
+(module hopper_wgmma_h100
+  (import hopper_wgmma_ctx :as c)
+  (export b1-flash-decode-lse-floats b1-qkv-rope-bwd-workspace-floats
+          b1-swiglu-bwd-workspace-floats b1-kvq-decode-pick-splits
+          b1-flash-decode b1-fp8-quant-tensor b1-fp8-quant-rowwise
+          b1-fp8-quant-transpose b1-fp8-dequant b1-fp8-wgmma-gemm
+          b1-qkv-rope-fwd b1-qkv-rope-bwd b1-swiglu-fwd b1-swiglu-bwd
+          b1-kvq-write b1-kvq-decode
+          b2-moe-workspace-bytes b2-moe-gate-dispatch b2-moe-permute
+          b2-moe-combine b2-embed-varlen-fa b2-embed-pool-l2norm
+          b2-w4a16-gemv b2-w4a16-dequant b2-w8a16-gemv b2-w8a16-dequant
+          b2-qkv-rope-d64 b2-rmsnorm b2-add-rmsnorm)
+
+  ;; H100 streaming multiprocessor count for stripe and split heuristics.
+  (def- sm-count () -> i64 132)
+
+  ;; Rounds a count up to whole tiles. It never adds to n, so it can't wrap.
+  (def- ceil-div ((n i64) (tile i64)) -> i64
+    (if (fx<= n 0) 0 (fx+ (fx/ (fx- n 1) tile) 1)))
+
+  ;; Rows of a fused QKV head axis: one Q part and two KV parts. Counts beyond
+  ;; the 65535-block grid axis give 65536, before the sum could wrap.
+  (def- qkv-heads ((hq i64) (hkv i64)) -> i64
+    (if (or (fx> hq 65535) (fx> hkv 65535)) 65536 (fx+ hq (fx* 2 hkv))))
+
+  ;; Maps an internal driver code to Batch 1's cudaError_t.
+  (def- map-drv-rc ((rc i64)) -> i64 (if (fx>= rc 0) 0 (fx- 0 rc)))
+
+  ;; Batch 1 module keys by pinned module id.
+  (def- b1-ptx-key ((mod-id i64)) -> str
+    (cond ((fx= mod-id 1) "h100_b1_flash_decode")
+          ((fx= mod-id 2) "h100_b1_fp8")
+          ((fx= mod-id 3) "h100_b1_qkv_rope")
+          ((fx= mod-id 4) "h100_b1_swiglu")
+          ((fx= mod-id 6) "h100_b1_swiglu_fast")
+          (t "h100_b1_kvq")))
+
+  ;; Batch 2 module keys by pinned module id.
+  (def- b2-ptx-key ((mod-id i64)) -> str
+    (cond ((fx= mod-id 1) "h100_b2_moe")
+          ((fx= mod-id 2) "h100_b2_embed")
+          ((fx= mod-id 3) "h100_b2_w4a16")
+          (t "h100_b2_w8a16_rms")))
+
+  ;; Pins a module, emitting its PTX only on a cold cache miss.
+  (def- (acquire-mod !e) ((ctx (c/HCtx !e)) (d c/Drv) (mod-id i64) (key str)
+                          (stream int)) -> (pair int c/Drv) !e
+    (let ((t0 (c/h100-cu-pin-mod ctx d mod-id "" stream)))
+      (if (not (= (car t0) 0))
+        t0
+        (c/h100-cu-pin-mod ctx (cdr t0) mod-id (c/hctx-ptx-source ctx key)
+                           stream))))
+
+  ;; Batch 1 launch with a two-dimensional block and optional shared memory.
+  ;; An empty grid or a count beyond int is an invalid value, code 1.
+  (def- (b1-launch-2d !e) ((ctx (c/HCtx !e)) (d c/Drv) (mod-id i64) (name str)
+                           (gx i64) (gy i64) (gz i64) (bx i64) (by i64)
+                           (smem i64) (stream int) (args (list any)))
+      -> (pair i64 c/Drv) !e
+    (if (not (c/launch-ok-p gx gy gz args))
+      (cons 1 d)
+      (let ((pinned (acquire-mod ctx d mod-id (b1-ptx-key mod-id) stream)))
+        (if (<= (car pinned) 0)
+          (cons (map-drv-rc (if (< (car pinned) 0)
+                              (c/int-to-i64 (car pinned))
+                              -999))
+                (cdr pinned))
+          (let ((r (c/drv-launch-named ctx (cdr pinned)
+                                       (c/int-to-i64 (car pinned)) name gx gy gz
+                                       bx by smem stream args)))
+            (cons (map-drv-rc (car r)) (cdr r)))))))
+
+  ;; Batch 1 one-dimensional launch without dynamic shared memory.
+  (def- (b1-launch !e) ((ctx (c/HCtx !e)) (d c/Drv) (mod-id i64) (name str)
+                        (gx i64) (gy i64) (gz i64) (bx i64) (stream int)
+                        (args (list any))) -> (pair i64 c/Drv) !e
+    (b1-launch-2d ctx d mod-id name gx gy gz bx 1 0 stream args))
+
+  ;; Batch 1 device check mapped to cudaError_t.
+  (def- (b1-check !e) ((ctx (c/HCtx !e)) (d c/Drv) (stream int))
+      -> (pair i64 c/Drv) !e
+    (let ((r (c/h100-cu-check-sm90a ctx d stream)))
+      (cons (map-drv-rc (car r)) (cdr r))))
+
+  ;; Batch 1 async memset mapped to cudaError_t.
+  (def- (b1-memset !e) ((ctx (c/HCtx !e)) (d c/Drv) (p int) (nbytes int)
+                        (stream int)) -> (pair i64 c/Drv) !e
+    (let ((r (c/h100-cu-memset-d8-async ctx d p 0 nbytes stream)))
+      (cons (map-drv-rc (car r)) (cdr r))))
+
+  ;; Batch 2 launch. A failed pin is -10, never a driver code, and an empty grid
+  ;; or a count beyond int is -1.
+  (def- (b2-launch !e) ((ctx (c/HCtx !e)) (d c/Drv) (mod-id i64) (name str)
+                        (gx i64) (gy i64) (gz i64) (bx i64) (stream int)
+                        (args (list any))) -> (pair i64 c/Drv) !e
+    (if (not (c/launch-ok-p gx gy gz args))
+      (cons -1 d)
+      (let ((pinned (acquire-mod ctx d mod-id (b2-ptx-key mod-id) stream)))
+        (if (<= (car pinned) 0)
+          (cons -10 (cdr pinned))
+          (c/drv-launch-named ctx (cdr pinned) (c/int-to-i64 (car pinned)) name
+                              gx gy gz bx 1 0 stream args)))))
+
+  ;; Required floats for part_lse[B, Hq, S, 2], or 0 on invalid dimensions.
+  (def b1-flash-decode-lse-floats ((b i64) (hq i64) (s i64)) -> int
+    (if (or (fx<= b 0) (fx> b 65535) (fx<= hq 0) (fx> hq 65535)
+            (fx<= s 0) (fx> s 256))
+      0
+      (* (* (* 2 b) hq) s)))
+
+  ;; Stripes per head for QKV backward weight accumulation.
+  (def- qkv-bwd-stripes ((hq i64) (hkv i64)) -> i64
+    (let ((htot (qkv-heads hq hkv)))
+      (if (or (fx<= htot 0) (fx> htot 65535))
+        0
+        (let* ((raw (ceil-div (fx* (sm-count) 6) htot))
+               (c1 (if (fx< raw 4) 4 raw)))
+          (if (fx> c1 32) 32 c1)))))
+
+  ;; Scratch rows for the 32-way multilevel weight tree reduction.
+  (def- tree-scratch ((n-rows i64) (extra i64)) -> i64
+    (if (fx<= n-rows 32)
+      extra
+      (let ((nxt (ceil-div n-rows 32)))
+        (tree-scratch nxt (fx+ extra nxt)))))
+
+  ;; Required floats for QKV backward partial weights, or 0 when invalid.
+  (def b1-qkv-rope-bwd-workspace-floats ((hq i64) (hkv i64) (d i64)) -> int
+    (if (or (fx<= hq 0) (fx<= hkv 0)
+            (and (not (fx= d 128)) (not (fx= d 256))))
+      0
+      (let ((htot (qkv-heads hq hkv)))
+        (if (or (fx<= htot 0) (fx> htot 65535))
+          0
+          (let ((stripes (qkv-bwd-stripes hq hkv)))
+            (if (fx<= stripes 0)
+              0
+              (let* ((nq (fx* hq stripes)) (nk (fx* hkv stripes))
+                     (scq (tree-scratch nq 0)) (sck (tree-scratch nk 0))
+                     (sc (if (fx> scq sck) scq sck)))
+                (* (+ (+ nq nk) sc) d))))))))
+
+  ;; Stripes for gated-activation backward bias accumulation.
+  (def- swiglu-bwd-stripes ((m i64) (h i64)) -> i64
+    (let ((h8 (fx/ h 8)))
+      (if (or (fx<= h8 0) (fx<= m 0))
+        0
+        (let* ((col-tiles (ceil-div h8 256))
+               (ns (fx/ (fx* (sm-count) 2) col-tiles))
+               (c1 (if (fx< ns 1) 1 ns))
+               (c2 (if (fx> c1 264) 264 c1)))
+          (if (fx> c2 m) m c2)))))
+
+  ;; Required floats for partial bias gradients, or 0 when invalid.
+  (def b1-swiglu-bwd-workspace-floats ((m i64) (h i64)) -> int
+    (if (or (fx<= m 0) (fx<= h 0) (not (fx= (fxmod h 8) 0)))
+      0
+      (let ((stripes (swiglu-bwd-stripes m h)))
+        (if (fx<= stripes 0) 0 (* stripes (* 2 h))))))
+
+  ;; Doubles a split count while it fits the occupancy cap.
+  (def- pick-splits-loop ((s i64) (max-s i64) (base i64) (cap i64)) -> i64
+    (if (and (fx<= (fx* s 2) max-s) (fx<= (fx* (fx* base s) 2) cap))
+      (pick-splits-loop (fx* s 2) max-s base cap)
+      s))
+
+  ;; Power-of-two KV-quant decode split count, or 0 on invalid dimensions.
+  (def b1-kvq-decode-pick-splits ((b i64) (hkv i64) (max-blocks i64)) -> i64
+    (if (or (fx<= b 0) (fx> b 65535) (fx<= hkv 0) (fx> hkv 65535)
+            (fx<= max-blocks 0))
+      0
+      (let* ((tkv (if (fx> max-blocks 134217727) 2147483647 (fx* max-blocks 16)))
+             (raw (fx/ tkv 128))
+             (m1 (if (fx> raw 1) raw 1))
+             (max-s (if (fx> m1 64) 64 m1)))
+        (pick-splits-loop 1 max-s (fx* b hkv) (fx* (sm-count) 8)))))
+
+  ;; Stage-2 split-K decode reducer.
+  (def- (fd-reduce !e) ((ctx (c/HCtx !e)) (d c/Drv) (po int) (pl int) (o int)
+                        (b i64) (hq i64) (s i64) (is-fp16 bool) (stream int))
+      -> (pair i64 c/Drv) !e
+    (b1-launch ctx d 1
+               (if is-fp16 "k_h100_flash_decode_reduce_fp16"
+                   "k_h100_flash_decode_reduce_bf16")
+               hq b 1 128 stream
+               (list (c/kptr po) (c/kptr pl) (c/kptr o)
+                     (c/ki32 b) (c/ki32 hq) (c/ki32 s))))
+
+  ;; alien_h100_flash_decode: dense or paged BF16/FP16 decode, D=128.
+  (def (b1-flash-decode !e) ((ctx (c/HCtx !e)) (d c/Drv) (q int) (k int)
+                             (v int) (bt int) (o int) (po int) (pl int)
+                             (b i64) (hq i64) (hkv i64) (tkv i64) (s i64)
+                             (ps i64) (mp i64) (np i64) (scale f64)
+                             (fp16 i64) (paged i64) (stream int))
+      -> (pair i64 c/Drv) !e
+    (let ((is-fp16 (not (fx= fp16 0))) (is-paged (not (fx= paged 0))))
+      (cond
+        ((or (not (c/aligned-p q 16)) (not (c/aligned-p k 16))
+             (not (c/aligned-p v 16)) (not (c/aligned-p o 8))
+             (not (c/aligned-p po 16)) (not (c/aligned-p pl 8)))
+         (cons 1 d))
+        ((or (fx<= b 0) (fx<= hq 0) (fx<= hkv 0) (fx< tkv 0) (fx<= s 0)
+             (fx> s 256) (fx> b 65535) (fx> hkv 65535) (fx> hq 65535)
+             (not (fx= (fxmod hq hkv) 0)) (fx> (fx/ hq hkv) 8))
+         (cons 1 d))
+        ((and is-paged
+              (or (not (c/aligned-p bt 4)) (fx< ps 16)
+                  (not (fx= (fxmod ps 16) 0)) (fx<= mp 0) (fx<= np 0)
+                  (> tkv (* mp ps))))
+         (cons 1 d))
+        (t
+         (let ((ae (b1-check ctx d stream)))
+           (if (not (fx= (car ae) 0))
+             ae
+             (let* ((kn (cat "k_h100_flash_decode_splitk_"
+                             (if is-fp16 "fp16" "bf16") "_"
+                             (if is-paged "paged" "dense")))
+                    (r1 (b1-launch
+                          ctx (cdr ae) 1 kn s hkv b 64 stream
+                          (list (c/kptr q) (c/kptr k) (c/kptr v)
+                                (c/kptr (if is-paged bt 0)) (c/kptr po)
+                                (c/kptr pl) (c/ki32 b) (c/ki32 hq)
+                                (c/ki32 hkv) (c/ki32 tkv) (c/ki32 s)
+                                (c/ki32 ps) (c/ki32 mp) (c/ki32 np)
+                                (c/kf32 scale)))))
+               (if (not (fx= (car r1) 0))
+                 r1
+                 (fd-reduce ctx (cdr r1) po pl o b hq s is-fp16 stream)))))))))
+
+  ;; Zeroes the amax word and launches FP8 pass 1.
+  (def- (fp8-amax !e) ((ctx (c/HCtx !e)) (d c/Drv) (x int) (dab int) (n int)
+                       (stream int)) -> (pair i64 c/Drv) !e
+    (let ((me (b1-memset ctx d dab 4 stream)))
+      (if (not (fx= (car me) 0))
+        me
+        (let* ((n16 (/ n 16))
+               (raw (if (> n16 0) (+ (/ (- n16 1) 256) 1) 1))
+               (blks (c/int-to-i64 (if (> raw (* (sm-count) 8))
+                                     (* (sm-count) 8) raw))))
+          (b1-launch ctx (cdr me) 2 "k_h100_fp8_amax_bf16" blks 1 1 256 stream
+                     (list (c/kptr x) (c/kptr dab) (c/ki64 n)))))))
+
+  ;; alien_h100_fp8_quant_tensor.
+  (def (b1-fp8-quant-tensor !e) ((ctx (c/HCtx !e)) (d c/Drv) (x int) (q int)
+                                 (dab int) (oa int) (os int) (ois int)
+                                 (n int) (stream int)) -> (pair i64 c/Drv) !e
+    (cond
+      ((< n 0) (cons 1 d))
+      ((and (> n 0)
+            (or (not (c/aligned-p x 16)) (not (c/aligned-p q 16))
+                (not (c/aligned-p dab 4)) (not (c/aligned-p oa 4))
+                (not (c/aligned-p os 4)) (not (c/aligned-p ois 4))))
+       (cons 1 d))
+      (t
+       (let ((ae (b1-check ctx d stream)))
+         (cond
+           ((not (fx= (car ae) 0)) ae)
+           ((= n 0) (cons 0 (cdr ae)))
+           (t
+            (let ((r1 (fp8-amax ctx (cdr ae) x dab n stream)))
+              (if (not (fx= (car r1) 0))
+                r1
+                (let* ((n16 (/ n 16))
+                       (raw (if (> n16 0) (+ (/ (- n16 1) 256) 1) 1))
+                       (blks (c/int-to-i64 (if (> raw (* (sm-count) 32))
+                                             (* (sm-count) 32) raw))))
+                  (b1-launch ctx (cdr r1) 2 "k_h100_fp8_quant_tensor_bf16"
+                             blks 1 1 256 stream
+                             (list (c/kptr x) (c/kptr dab) (c/kptr q)
+                                   (c/kptr oa) (c/kptr os) (c/kptr ois)
+                                   (c/ki64 n))))))))))))
+
+  ;; alien_h100_fp8_quant_rowwise.
+  (def (b1-fp8-quant-rowwise !e) ((ctx (c/HCtx !e)) (d c/Drv) (x int) (q int)
+                                  (is-p int) (m i64) (k i64) (stream int))
+      -> (pair i64 c/Drv) !e
+    (cond
+      ((or (fx< m 0) (fx<= k 0)) (cons 1 d))
+      ((and (fx> m 0)
+            (or (not (c/aligned-p x 2)) (= q 0) (not (c/aligned-p is-p 4))))
+       (cons 1 d))
+      (t
+       (let ((ae (b1-check ctx d stream)))
+         (cond
+           ((not (fx= (car ae) 0)) ae)
+           ((fx= m 0) (cons 0 (cdr ae)))
+           (t
+            (let ((al (and (c/aligned-p x 16) (c/aligned-p q 8)
+                           (fx= (fxmod k 8) 0)))
+                  (args (list (c/kptr x) (c/kptr q) (c/kptr is-p)
+                              (c/ki32 m) (c/ki32 k))))
+              (cond
+                ((and al (fx<= k 1024))
+                 (b1-launch ctx (cdr ae) 2 "k_h100_fp8_quant_rowwise_reg_8_32_4"
+                            (ceil-div m 8) 1 1 256 stream args))
+                ((and al (fx<= k 4096))
+                 (b1-launch ctx (cdr ae) 2 "k_h100_fp8_quant_rowwise_reg_1_256_2"
+                            m 1 1 256 stream args))
+                (t
+                 (b1-launch ctx (cdr ae) 2
+                            "k_h100_fp8_quant_rowwise_general_bf16"
+                            m 1 1 256 stream args))))))))))
+
+  ;; alien_h100_fp8_quant_transpose.
+  (def (b1-fp8-quant-transpose !e) ((ctx (c/HCtx !e)) (d c/Drv) (x int)
+                                    (q int) (qt int) (dab int) (oa int)
+                                    (os int) (ois int) (m i64) (k i64)
+                                    (write-q i64) (stream int))
+      -> (pair i64 c/Drv) !e
+    (let ((gx (ceil-div k 64)) (gy (ceil-div m 64)))
+      (cond
+        ((or (fx< m 0) (fx< k 0) (fx> k 2147483647) (fx> gy 65535))
+         (cons 1 d))
+        ((and (fx> m 0) (fx> k 0)
+              (or (not (c/aligned-p x 16)) (not (c/aligned-p qt 16))
+                  (not (c/aligned-p dab 4)) (not (c/aligned-p oa 4))
+                  (not (c/aligned-p os 4)) (not (c/aligned-p ois 4))
+                  (and (not (fx= write-q 0)) (not (c/aligned-p q 8)))))
+         (cons 1 d))
+        (t
+         (let ((ae (b1-check ctx d stream)))
+           (cond
+             ((not (fx= (car ae) 0)) ae)
+             ((or (fx= m 0) (fx= k 0)) (cons 0 (cdr ae)))
+             (t
+              (let ((r1 (fp8-amax ctx (cdr ae) x dab (* m k) stream)))
+                (if (not (fx= (car r1) 0))
+                  r1
+                  (b1-launch ctx (cdr r1) 2
+                             (if (fx= write-q 0)
+                               "k_h100_fp8_quant_transpose_w0_bf16"
+                               "k_h100_fp8_quant_transpose_w1_bf16")
+                             gx gy 1 256 stream
+                             (list (c/kptr x) (c/kptr dab)
+                                   (c/kptr (if (fx= write-q 0) 0 q))
+                                   (c/kptr qt) (c/kptr oa) (c/kptr os)
+                                   (c/kptr ois) (c/ki32 m) (c/ki32 k))))))))))))
+
+  ;; alien_h100_fp8_dequant.
+  (def (b1-fp8-dequant !e) ((ctx (c/HCtx !e)) (d c/Drv) (q int) (is-p int)
+                            (out int) (n int) (stream int))
+      -> (pair i64 c/Drv) !e
+    (cond
+      ((< n 0) (cons 1 d))
+      ((and (> n 0)
+            (or (not (c/aligned-p q 16)) (not (c/aligned-p is-p 4))
+                (not (c/aligned-p out 16))))
+       (cons 1 d))
+      (t
+       (let ((ae (b1-check ctx d stream)))
+         (cond
+           ((not (fx= (car ae) 0)) ae)
+           ((= n 0) (cons 0 (cdr ae)))
+           (t
+            (let* ((n16 (/ n 16))
+                   (raw (if (> n16 0) (+ (/ (- n16 1) 256) 1) 1))
+                   (blks (c/int-to-i64 (if (> raw 65535) 65535 raw))))
+              (b1-launch ctx (cdr ae) 2 "k_h100_fp8_dequant_bf16" blks 1 1 256
+                         stream
+                         (list (c/kptr q) (c/kptr is-p) (c/kptr out)
+                               (c/ki64 n))))))))))
+
+  ;; alien_h100_fp8_wgmma_gemm with two 2D tensor maps and 196736 bytes of
+  ;; dynamic shared memory.
+  (def (b1-fp8-wgmma-gemm !e) ((ctx (c/HCtx !e)) (d c/Drv) (a int) (b int)
+                               (out int) (sa int) (sb int) (m i64) (n i64)
+                               (k i64) (stream int)) -> (pair i64 c/Drv) !e
+    (cond
+      ((or (not (c/aligned-p a 16)) (not (c/aligned-p b 16))
+           (not (c/aligned-p out 16)) (not (c/aligned-p sa 4))
+           (not (c/aligned-p sb 4)))
+       (cons 1 d))
+      ((or (fx<= m 0) (fx<= n 0) (fx<= k 0)
+           (fx> m 2147483647) (fx> n 2147483647) (fx> k 2147483647)
+           (not (fx= (fxmod m 128) 0)) (not (fx= (fxmod n 256) 0))
+           (not (fx= (fxmod k 128) 0)))
+       (cons 1 d))
+      (t
+       (let ((ae (b1-check ctx d stream)))
+         (if (not (fx= (car ae) 0))
+           ae
+           (let ((e1 (c/h100-cu-tma-encode-2d-u8 ctx (cdr ae) a m k 128 128
+                                                 stream)))
+             (if (not (fx= (car (car e1)) 0))
+               (cons (map-drv-rc (car (car e1))) (cdr e1))
+               (let ((e2 (c/h100-cu-tma-encode-2d-u8 ctx (cdr e1) b n k 128 128
+                                                     stream)))
+                 (if (not (fx= (car (car e2)) 0))
+                   (cons (map-drv-rc (car (car e2))) (cdr e2))
+                   (let* ((tt (* (fx/ m 128) (fx/ n 256)))
+                          (gx (if (< tt (sm-count)) (c/int-to-i64 tt) (sm-count)))
+                          (pinned (acquire-mod ctx (cdr e2) 2 (b1-ptx-key 2)
+                                               stream)))
+                     (if (<= (car pinned) 0)
+                       (cons (map-drv-rc (if (< (car pinned) 0)
+                                           (c/int-to-i64 (car pinned))
+                                           -999))
+                             (cdr pinned))
+                       (let ((r (c/drv-launch-named
+                                  ctx (cdr pinned) (c/int-to-i64 (car pinned))
+                                  "k_h100_fp8_wgmma_gemm" gx 1 1 384 1 196736
+                                  stream
+                                  (list (c/ktmap (cdr (car e1)))
+                                        (c/ktmap (cdr (car e2)))
+                                        (c/kptr out) (c/kptr sa) (c/kptr sb)
+                                        (c/ki32 m) (c/ki32 n) (c/ki32 k)))))
+                         (cons (map-drv-rc (car r)) (cdr r))))))))))))))
+
+  ;; alien_h100_qkv_rope_fwd.
+  (def (b1-qkv-rope-fwd !e) ((ctx (c/HCtx !e)) (d c/Drv) (qkv int) (cs int)
+                             (sn int) (wq int) (wk int) (qo int) (ko int)
+                             (vo int) (qr int) (kr int) (ntok i64) (hq i64)
+                             (hkv i64) (hd i64) (hqk i64) (sr i64)
+                             (stream int)) -> (pair i64 c/Drv) !e
+    (let ((htot (qkv-heads hq hkv)))
+      (cond
+        ((or (fx< ntok 0) (fx<= hq 0) (fx<= hkv 0)
+             (and (not (fx= hd 128)) (not (fx= hd 256))) (fx> htot 65535)
+             (and (not (fx= hqk 0)) (not (fx= hqk 1)))
+             (and (not (fx= sr 0)) (not (fx= sr 1))))
+         (cons 1 d))
+        ((and (fx> ntok 0)
+              (or (not (c/aligned-p qkv 16)) (not (c/aligned-p cs 16))
+                  (not (c/aligned-p sn 16)) (not (c/aligned-p qo 16))
+                  (not (c/aligned-p ko 16)) (not (c/aligned-p vo 16))
+                  (and (fx= hqk 1)
+                       (or (not (c/aligned-p wq 2)) (not (c/aligned-p wk 2))))
+                  (and (fx= hqk 1) (fx= sr 1)
+                       (or (not (c/aligned-p qr 4))
+                           (not (c/aligned-p kr 4))))))
+         (cons 1 d))
+        (t
+         (let ((ae (b1-check ctx d stream)))
+           (cond
+             ((not (fx= (car ae) 0)) ae)
+             ((fx= ntok 0) (cons 0 (cdr ae)))
+             (t
+              (let* ((tpc (if (fx= hd 256) 16 32))
+                     (xb (ceil-div ntok tpc)))
+                (if (fx> xb 2147483647)
+                  (cons 1 (cdr ae))
+                  (b1-launch ctx (cdr ae) 3
+                             (cat "k_h100_qkv_rope_fwd_d" (str hd) "_qkn"
+                                  (if (fx= hqk 1)
+                                    (if (fx= sr 1) "1_s1" "1_s0")
+                                    "0"))
+                             xb htot 1 256 stream
+                             (list (c/kptr qkv) (c/kptr cs) (c/kptr sn)
+                                   (c/kptr wq) (c/kptr wk) (c/kptr qo)
+                                   (c/kptr ko) (c/kptr vo) (c/kptr qr)
+                                   (c/kptr kr) (c/ki32 ntok) (c/ki32 hq)
+                                   (c/ki32 hkv))))))))))))
+
+  ;; Multilevel tree reduction of partial weight rows.
+  (def- (qkv-tree !e) ((ctx (c/HCtx !e)) (d c/Drv) (src int) (sc int)
+                       (dst int) (n-rows i64) (hd i64) (stream int))
+      -> (pair i64 c/Drv) !e
+    (let ((gx (ceil-div hd 32)))
+      (if (fx> n-rows 32)
+        (let* ((nxt (ceil-div n-rows 32))
+               (r (b1-launch-2d ctx d 3 "k_h100_qkv_rope_dw_tree_step" gx nxt 1
+                                32 16 0 stream
+                                (list (c/kptr src) (c/kptr sc) (c/kptr 0)
+                                      (c/ki64 n-rows) (c/ki32 hd)))))
+          (if (not (fx= (car r) 0))
+            r
+            (qkv-tree ctx (cdr r) sc (+ sc (* (* nxt hd) 4)) dst nxt hd
+                      stream)))
+        (b1-launch-2d ctx d 3 "k_h100_qkv_rope_dw_tree_step" gx 1 1 32 16 0
+                      stream
+                      (list (c/kptr src) (c/kptr 0) (c/kptr dst)
+                            (c/ki64 n-rows) (c/ki32 hd))))))
+
+  ;; alien_h100_qkv_rope_bwd.
+  (def (b1-qkv-rope-bwd !e) ((ctx (c/HCtx !e)) (d c/Drv) (qkv int) (cs int)
+                             (sn int) (wq int) (wk int) (qr int) (kr int)
+                             (dq int) (dk int) (dv int) (dqkv int) (dwq int)
+                             (dwk int) (dwp int) (dwp-elems int) (ntok i64)
+                             (hq i64) (hkv i64) (hd i64) (hqk i64)
+                             (stream int)) -> (pair i64 c/Drv) !e
+    (let* ((htot (qkv-heads hq hkv))
+           (req (if (fx= hqk 1)
+                  (b1-qkv-rope-bwd-workspace-floats hq hkv hd)
+                  0)))
+      (cond
+        ((or (fx< ntok 0) (fx<= hq 0) (fx<= hkv 0)
+             (and (not (fx= hd 128)) (not (fx= hd 256))) (fx> htot 65535)
+             (and (not (fx= hqk 0)) (not (fx= hqk 1))))
+         (cons 1 d))
+        ((and (fx= hqk 1)
+              (or (<= req 0) (not (c/aligned-p dwq 2))
+                  (not (c/aligned-p dwk 2)) (not (c/aligned-p dwp 4))
+                  (< dwp-elems req)))
+         (cons 1 d))
+        ((and (fx> ntok 0)
+              (or (not (c/aligned-p cs 16)) (not (c/aligned-p sn 16))
+                  (not (c/aligned-p dq 16)) (not (c/aligned-p dk 16))
+                  (not (c/aligned-p dv 16)) (not (c/aligned-p dqkv 16))
+                  (and (fx= hqk 1)
+                       (or (not (c/aligned-p qkv 16))
+                           (not (c/aligned-p wq 2)) (not (c/aligned-p wk 2))
+                           (not (c/aligned-p qr 4))
+                           (not (c/aligned-p kr 4))))))
+         (cons 1 d))
+        (t
+         (let ((ae (b1-check ctx d stream)))
+           (cond
+             ((not (fx= (car ae) 0)) ae)
+             ((fx= ntok 0)
+              (if (fx= hqk 1)
+                (let ((e0 (b1-memset ctx (cdr ae) dwq (fx* hd 2) stream)))
+                  (if (not (fx= (car e0) 0))
+                    e0
+                    (b1-memset ctx (cdr e0) dwk (fx* hd 2) stream)))
+                (cons 0 (cdr ae))))
+             (t (qkv-bwd-launch ctx (cdr ae) qkv cs sn wq wk qr kr dq dk dv
+                                dqkv dwq dwk dwp ntok hq hkv hd hqk htot
+                                stream))))))))
+
+  ;; QKV backward main kernel and both weight reductions.
+  (def- (qkv-bwd-launch !e) ((ctx (c/HCtx !e)) (d c/Drv) (qkv int) (cs int)
+                             (sn int) (wq int) (wk int) (qr int) (kr int)
+                             (dq int) (dk int) (dv int) (dqkv int) (dwq int)
+                             (dwk int) (dwp int) (ntok i64) (hq i64) (hkv i64)
+                             (hd i64) (hqk i64) (htot i64) (stream int))
+      -> (pair i64 c/Drv) !e
+    (let* ((stripes (qkv-bwd-stripes hq hkv))
+           (r1 (b1-launch ctx d 3
+                          (cat "k_h100_qkv_rope_bwd_d" (str hd) "_qkn"
+                               (if (fx= hqk 1) "1" "0"))
+                          stripes htot 1 256 stream
+                          (list (c/kptr qkv) (c/kptr cs) (c/kptr sn)
+                                (c/kptr wq) (c/kptr wk) (c/kptr qr)
+                                (c/kptr kr) (c/kptr dq) (c/kptr dk)
+                                (c/kptr dv) (c/kptr dqkv) (c/kptr dwp)
+                                (c/ki32 ntok) (c/ki32 hq) (c/ki32 hkv)
+                                (c/ki32 stripes)))))
+      (if (or (not (fx= (car r1) 0)) (fx= hqk 0))
+        r1
+        (let* ((nq (fx* hq stripes)) (nk (fx* hkv stripes))
+               (sc (+ dwp (* (* (+ nq nk) hd) 4)))
+               (r2 (qkv-tree ctx (cdr r1) dwp sc dwq nq hd stream)))
+          (if (not (fx= (car r2) 0))
+            r2
+            (qkv-tree ctx (cdr r2) (+ dwp (* (* nq hd) 4)) sc dwk nk hd
+                      stream))))))
+
+  ;; Activation tag for SwiGLU, GEGLU, and ReGLU kernels.
+  (def- swiglu-tag ((act i64)) -> str
+    (cond ((fx= act 0) "swi") ((fx= act 1) "ge") (t "re")))
+
+  ;; alien_h100_swiglu_fwd.
+  (def (b1-swiglu-fwd !e) ((ctx (c/HCtx !e)) (d c/Drv) (gu int) (bias int)
+                           (y int) (m i64) (h i64) (act i64) (hb i64)
+                           (stream int)) -> (pair i64 c/Drv) !e
+    (cond
+      ((or (fx< m 0) (fx<= h 0) (not (fx= (fxmod h 8) 0)) (fx< act 0)
+           (fx> act 2) (and (not (fx= hb 0)) (not (fx= hb 1))))
+       (cons 1 d))
+      ((and (fx> m 0)
+            (or (not (c/aligned-p gu 16)) (not (c/aligned-p y 16))
+                (and (fx= hb 1) (not (c/aligned-p bias 16)))))
+       (cons 1 d))
+      (t
+       (let ((ae (b1-check ctx d stream)))
+         (cond
+           ((not (fx= (car ae) 0)) ae)
+           ((fx= m 0) (cons 0 (cdr ae)))
+           (t
+            (let* ((fast (and (fx= act 0) (fx= hb 0))) (h8 (fx/ h 8))
+                   (gx (if fast
+                         (if (fx>= m 256) 1 (ceil-div h8 128))
+                         (ceil-div h8 256)))
+                   (gy (if (fx< m 65535) m 65535))
+                   (args (list (c/kptr gu) (c/kptr bias) (c/kptr y)
+                               (c/ki32 m) (c/ki32 h))))
+              (if fast
+                (b1-launch ctx (cdr ae) 6 "k_h100_swiglu_fwd_swi_b0_fast" gx gy
+                           1 128 stream args)
+                (b1-launch ctx (cdr ae) 4
+                           (cat "k_h100_swiglu_fwd_" (swiglu-tag act) "_b"
+                                (if (fx= hb 1) "1" "0"))
+                           gx gy 1 256 stream args)))))))))
+
+  ;; alien_h100_swiglu_bwd.
+  (def (b1-swiglu-bwd !e) ((ctx (c/HCtx !e)) (d c/Drv) (gu int) (bias int)
+                           (dy int) (dgu int) (dbias int) (dbp int)
+                           (dbp-elems int) (m i64) (h i64) (act i64)
+                           (hb i64) (stream int)) -> (pair i64 c/Drv) !e
+    (let ((req (if (and (fx= hb 1) (fx> m 0))
+                 (b1-swiglu-bwd-workspace-floats m h)
+                 0)))
+      (cond
+        ((or (fx< m 0) (fx<= h 0) (not (fx= (fxmod h 8) 0)) (fx< act 0)
+             (fx> act 2) (and (not (fx= hb 0)) (not (fx= hb 1))))
+         (cons 1 d))
+        ((and (fx= hb 1)
+              (or (not (c/aligned-p dbias 8))
+                  (and (fx> m 0)
+                       (or (<= req 0) (not (c/aligned-p bias 16))
+                           (not (c/aligned-p dbp 16)) (< dbp-elems req)))))
+         (cons 1 d))
+        ((and (fx> m 0)
+              (or (not (c/aligned-p gu 16)) (not (c/aligned-p dy 16))
+                  (not (c/aligned-p dgu 16))))
+         (cons 1 d))
+        (t
+         (let ((ae (b1-check ctx d stream)))
+           (cond
+             ((not (fx= (car ae) 0)) ae)
+             ((fx= m 0)
+              (if (fx= hb 1)
+                (b1-memset ctx (cdr ae) dbias (* (* 2 h) 2) stream)
+                (cons 0 (cdr ae))))
+             ((fx= hb 0)
+              (b1-launch ctx (cdr ae) 4
+                         (cat "k_h100_swiglu_bwd_nb_" (swiglu-tag act))
+                         (ceil-div (fx/ h 8) 256)
+                         (if (fx< m 65535) m 65535) 1 256 stream
+                         (list (c/kptr gu) (c/kptr dy) (c/kptr dgu)
+                               (c/ki32 m) (c/ki32 h))))
+             (t (swiglu-bwd-bias ctx (cdr ae) gu bias dy dgu dbias dbp m h
+                                 act stream))))))))
+
+  ;; Bias path of gated-activation backward, including the stripe reducer.
+  (def- (swiglu-bwd-bias !e) ((ctx (c/HCtx !e)) (d c/Drv) (gu int) (bias int)
+                              (dy int) (dgu int) (dbias int) (dbp int)
+                              (m i64) (h i64) (act i64) (stream int))
+      -> (pair i64 c/Drv) !e
+    (let* ((ct (ceil-div (fx/ h 8) 256)) (ns (swiglu-bwd-stripes m h))
+           (r1 (b1-launch ctx d 4 (cat "k_h100_swiglu_bwd_b1_" (swiglu-tag act))
+                          ct ns 1 256 stream
+                          (list (c/kptr gu) (c/kptr bias) (c/kptr dy)
+                                (c/kptr dgu) (c/kptr dbp) (c/ki32 m)
+                                (c/ki32 h) (c/ki32 ns)))))
+      (if (not (fx= (car r1) 0))
+        r1
+        (let* ((th4 (fx/ h 2)) (s2b (ceil-div th4 256)))
+          (if (fx> s2b 2147483647)
+            (cons 1 (cdr r1))
+            (b1-launch ctx (cdr r1) 4 "k_h100_swiglu_dbias_s2" s2b 1 1 256
+                       stream
+                       (list (c/kptr dbp) (c/kptr dbias) (c/ki64 th4)
+                             (c/ki32 ns))))))))
+
+  ;; alien_h100_kvq_write.
+  (def (b1-kvq-write !e) ((ctx (c/HCtx !e)) (d c/Drv) (kn int) (vn int)
+                          (kc int) (vc int) (ks int) (vs int) (sm int)
+                          (ntok i64) (hkv i64) (ps i64) (np i64)
+                          (is-fp8 i64) (stream int)) -> (pair i64 c/Drv) !e
+    (let* ((tp (* ntok hkv)) (blks (/ (+ tp 7) 8)))
+      (cond
+        ((or (fx< ntok 0) (fx<= hkv 0) (not (fx= ps 16)) (fx<= np 0)
+             (> blks 2147483647))
+         (cons 1 d))
+        ((and (fx> ntok 0)
+              (or (not (c/aligned-p kn 4)) (not (c/aligned-p vn 4))
+                  (not (c/aligned-p kc 4)) (not (c/aligned-p vc 4))
+                  (not (c/aligned-p ks 4)) (not (c/aligned-p vs 4))
+                  (not (c/aligned-p sm 4))))
+         (cons 1 d))
+        (t
+         (let ((ae (b1-check ctx d stream)))
+           (cond
+             ((not (fx= (car ae) 0)) ae)
+             ((fx= ntok 0) (cons 0 (cdr ae)))
+             (t
+              (b1-launch ctx (cdr ae) 5
+                         (if (fx= is-fp8 0) "k_h100_kvq_write_i8"
+                             "k_h100_kvq_write_fp8")
+                         (c/int-to-i64 blks) 1 1 256 stream
+                         (list (c/kptr kn) (c/kptr vn) (c/kptr kc)
+                               (c/kptr vc) (c/kptr ks) (c/kptr vs)
+                               (c/kptr sm) (c/ki32 ntok) (c/ki32 hkv)
+                               (c/ki32 ps) (c/ki32 np))))))))))
+
+  ;; alien_h100_kvq_decode.
+  (def (b1-kvq-decode !e) ((ctx (c/HCtx !e)) (d c/Drv) (q int) (kc int)
+                           (vc int) (ks int) (vs int) (bt int) (cl int)
+                           (o int) (po int) (pl int) (b i64) (hq i64)
+                           (hkv i64) (mb i64) (np i64) (s i64) (scale f64)
+                           (fp8 i64) (stream int)) -> (pair i64 c/Drv) !e
+    (let* ((is-fp8 (not (fx= fp8 0)))
+           (use-s (if (fx> s 0) s (b1-kvq-decode-pick-splits b hkv mb))))
+      (cond
+        ((or (not (c/aligned-p q 16)) (not (c/aligned-p kc 16))
+             (not (c/aligned-p vc 16)) (not (c/aligned-p ks 4))
+             (not (c/aligned-p vs 4)) (not (c/aligned-p bt 4))
+             (not (c/aligned-p cl 4)) (not (c/aligned-p o 8))
+             (not (c/aligned-p po 16)) (not (c/aligned-p pl 8)))
+         (cons 1 d))
+        ((or (fx<= b 0) (fx<= hq 0) (fx<= hkv 0) (fx<= mb 0) (fx<= np 0)
+             (fx> b 65535) (fx> hkv 65535) (fx> hq 65535)
+             (not (fx= (fxmod hq hkv) 0)) (fx> (fx/ hq hkv) 8)
+             (fx< s 0) (fx> s 256) (fx<= use-s 0) (fx> use-s 256))
+         (cons 1 d))
+        (t
+         (let ((ae (b1-check ctx d stream)))
+           (if (not (fx= (car ae) 0))
+             ae
+             (let ((r1 (b1-launch
+                         ctx (cdr ae) 5
+                         (if is-fp8 "k_h100_kvq_decode_splitk_fp8"
+                             "k_h100_kvq_decode_splitk_i8")
+                         use-s hkv b 64 stream
+                         (list (c/kptr q) (c/kptr kc) (c/kptr vc) (c/kptr ks)
+                               (c/kptr vs) (c/kptr bt) (c/kptr cl)
+                               (c/kptr po) (c/kptr pl) (c/ki32 b)
+                               (c/ki32 hq) (c/ki32 hkv) (c/ki32 mb)
+                               (c/ki32 np) (c/ki32 use-s) (c/kf32 scale)))))
+               (if (not (fx= (car r1) 0))
+                 r1
+                 (fd-reduce ctx (cdr r1) po pl o b hq use-s nil stream)))))))))
+
+  ;; Exact MoE workspace bytes, or 0 on invalid dimensions.
+  (def b2-moe-workspace-bytes ((n i64) (e i64) (k i64)) -> int
+    (if (or (fx<= n 0) (fx<= e 0) (fx> e 256) (fx<= k 0) (fx> k 8)
+            (fx> k e))
+      0
+      (let ((nk (* n k)))
+        (if (> nk 2147483647)
+          0
+          (let* ((gh (/ (+ nk 255) 256))
+                 (gl2 (if (> gh 256) (/ (+ gh 255) 256) 0))
+                 (gt (/ (+ n 7) 8))
+                 (btc (c/align16 (* (* gh e) 4)))
+                 (bto (c/align16 (* (* gh e) 4)))
+                 (bbs (if (> gl2 0) (c/align16 (* (* gl2 e) 4)) 0))
+                 (bbo (if (> gl2 0) (c/align16 (* (* gl2 e) 4)) 0))
+                 (bps (c/align16 (* (* gt e) 8)))
+                 (bep (c/align16 (* e 8))))
+            (+ (+ (+ btc bto) (+ bbs bbo)) (+ bps bep)))))))
+
+  ;; One- or two-level MoE tile histogram scan.
+  (def- (moe-scan !e) ((ctx (c/HCtx !e)) (d c/Drv) (tc int) (to int) (bs int)
+                       (bo int) (cnt int) (gh i64) (gl2 i64) (e i64)
+                       (stream int)) -> (pair i64 c/Drv) !e
+    (if (fx= gl2 0)
+      (b2-launch ctx d 1 "k_h100_moe_tile_scan" e 1 1 256 stream
+                 (list (c/kptr tc) (c/kptr to) (c/kptr cnt) (c/ki32 gh)
+                       (c/ki32 e)))
+      (let ((r1 (b2-launch ctx d 1 "k_h100_moe_tile_scan_lvl1" gl2 e 1 256
+                           stream
+                           (list (c/kptr tc) (c/kptr to) (c/kptr bs)
+                                 (c/ki32 gh) (c/ki32 e)))))
+        (if (not (fx= (car r1) 0))
+          r1
+          (let ((r2 (b2-launch ctx (cdr r1) 1 "k_h100_moe_tile_scan" e 1 1 256
+                               stream
+                               (list (c/kptr bs) (c/kptr bo) (c/kptr cnt)
+                                     (c/ki32 gl2) (c/ki32 e)))))
+            (if (not (fx= (car r2) 0))
+              r2
+              (b2-launch ctx (cdr r2) 1 "k_h100_moe_tile_scan_add" gl2 e 1 256
+                         stream
+                         (list (c/kptr to) (c/kptr bo) (c/ki32 gh)
+                               (c/ki32 e)))))))))
+
+  ;; MoE expert scan, slot scatter, and optional auxiliary-loss tail.
+  (def- (moe-tail !e) ((ctx (c/HCtx !e)) (d c/Drv) (tidx int) (to int)
+                       (offs int) (smap int) (cnt int) (bps int) (eps int)
+                       (aux int) (gh i64) (gt i64) (nk int) (n i64) (e i64)
+                       (k i64) (stream int)) -> (pair i64 c/Drv) !e
+    (let ((re (b2-launch ctx d 1 "k_h100_moe_expert_scan" 1 1 1 256 stream
+                         (list (c/kptr cnt) (c/kptr offs) (c/ki32 e)))))
+      (if (not (fx= (car re) 0))
+        re
+        (let ((rs (b2-launch ctx (cdr re) 1 "k_h100_moe_scatter_slots" gh 1 1
+                             256 stream
+                             (list (c/kptr tidx) (c/kptr to) (c/kptr offs)
+                                   (c/kptr smap) (c/ki64 nk) (c/ki32 e)))))
+          (if (or (not (fx= (car rs) 0)) (= aux 0))
+            rs
+            (let ((rr (b2-launch ctx (cdr rs) 1 "k_h100_moe_aux_loss_reduce"
+                                 e 1 1 256 stream
+                                 (list (c/kptr bps) (c/kptr eps) (c/ki32 gt)
+                                       (c/ki32 e)))))
+              (if (not (fx= (car rr) 0))
+                rr
+                (b2-launch ctx (cdr rr) 1 "k_h100_moe_aux_loss_finalize" 1 1 1
+                           256 stream
+                           (list (c/kptr eps) (c/kptr cnt) (c/kptr aux)
+                                 (c/ki32 n) (c/ki32 e) (c/ki32 k))))))))))
+
+  ;; alien_h100_moe_gate_dispatch_bf16.
+  (def (b2-moe-gate-dispatch !e) ((ctx (c/HCtx !e)) (d c/Drv) (logits int)
+                                  (n i64) (e i64) (k i64) (tidx int) (tw int)
+                                  (cnt int) (offs int) (smap int) (aux int)
+                                  (ws int) (ws-bytes int) (stream int))
+      -> (pair i64 c/Drv) !e
+    (let ((ae (c/h100-cu-check-sm90a ctx d stream)))
+      (if (not (fx= (car ae) 0))
+        (cons -2 (cdr ae))
+        (let* ((d1 (cdr ae)) (nk (* n k)) (need (b2-moe-workspace-bytes n e k)))
+          (cond
+            ((or (= logits 0) (= tidx 0) (= tw 0) (= cnt 0) (= offs 0)
+                 (= smap 0) (= ws 0) (fx<= n 0) (fx<= e 0) (fx> e 256)
+                 (fx<= k 0) (fx> k 8) (fx> k e) (> nk 2147483647)
+                 (= need 0) (< ws-bytes need))
+             (cons -1 d1))
+            ((or (not (c/aligned-p logits 2)) (not (c/aligned-p tidx 4))
+                 (not (c/aligned-p tw 4)) (not (c/aligned-p cnt 4))
+                 (not (c/aligned-p offs 4)) (not (c/aligned-p smap 4))
+                 (not (c/aligned-p ws 8))
+                 (and (not (= aux 0)) (not (c/aligned-p aux 4))))
+             (cons -3 d1))
+            ((c/outs-bad-p
+               (list (list tidx (* nk 4)) (list tw (* nk 4)) (list cnt (* e 4))
+                     (list offs (* (+ e 1) 4)) (list smap (* nk 4))
+                     (list aux (if (= aux 0) 0 4)) (list ws need))
+               (list (list logits (* (* n e) 2))))
+             (cons -3 d1))
+            (t (moe-gate-launch ctx d1 logits n e k tidx tw cnt offs smap aux
+                                ws nk stream)))))))
+
+  ;; MoE workspace carving and kernel sequence after validation.
+  (def- (moe-gate-launch !e) ((ctx (c/HCtx !e)) (d c/Drv) (logits int) (n i64)
+                              (e i64) (k i64) (tidx int) (tw int) (cnt int)
+                              (offs int) (smap int) (aux int) (ws int)
+                              (nk int) (stream int)) -> (pair i64 c/Drv) !e
+    (let* ((gh (/ (+ nk 255) 256))
+           (gl2 (if (> gh 256) (/ (+ gh 255) 256) 0))
+           (gt (/ (+ n 7) 8))
+           (btc (c/align16 (* (* gh e) 4))) (bto (c/align16 (* (* gh e) 4)))
+           (bbs (if (> gl2 0) (c/align16 (* (* gl2 e) 4)) 0))
+           (bbo (if (> gl2 0) (c/align16 (* (* gl2 e) 4)) 0))
+           (bps (c/align16 (* (* gt e) 8)))
+           (p-tc ws) (p-to (+ p-tc btc)) (p-bs (+ p-to bto))
+           (p-bo (+ p-bs bbs)) (p-ps (+ p-bo bbo)) (p-ep (+ p-ps bps)))
+      (if (or (> gh 2147483647) (> gt 2147483647))
+        (cons -1 d)
+        (let* ((gh-i (c/int-to-i64 gh)) (gl2-i (c/int-to-i64 gl2))
+               (gt-i (c/int-to-i64 gt))
+               (r0 (b2-launch ctx d 1 "k_h100_moe_topk_softmax_bf16" gt-i 1 1
+                              256 stream
+                              (list (c/kptr logits) (c/kptr tidx) (c/kptr tw)
+                                    (c/kptr p-ps) (c/ki32 n) (c/ki32 e)
+                                    (c/ki32 k) (c/ki32 gt-i)
+                                    (c/ki32 (if (= aux 0) 0 1))))))
+          (if (not (fx= (car r0) 0))
+            r0
+            (let ((rh (b2-launch ctx (cdr r0) 1 "k_h100_moe_hist_tiles" gh-i
+                                 1 1 256 stream
+                                 (list (c/kptr tidx) (c/kptr p-tc) (c/ki64 nk)
+                                       (c/ki32 e)))))
+              (if (not (fx= (car rh) 0))
+                rh
+                (let ((rs (moe-scan ctx (cdr rh) p-tc p-to p-bs p-bo cnt gh-i
+                                    gl2-i e stream)))
+                  (if (not (fx= (car rs) 0))
+                    rs
+                    (moe-tail ctx (cdr rs) tidx p-to offs smap cnt p-ps p-ep
+                              aux gh-i gt-i nk n e k stream))))))))))
+
+  ;; alien_h100_moe_permute_bf16.
+  (def (b2-moe-permute !e) ((ctx (c/HCtx !e)) (d c/Drv) (x int) (smap int)
+                            (tw int) (xp int) (wp int) (n i64) (hd i64)
+                            (k i64) (stream int)) -> (pair i64 c/Drv) !e
+    (let ((ae (c/h100-cu-check-sm90a ctx d stream)))
+      (if (not (fx= (car ae) 0))
+        (cons -2 (cdr ae))
+        (let* ((d1 (cdr ae)) (nk (* n k))
+               (bx (c/checked-mul-bytes n hd 2))
+               (bxp (c/checked-mul-bytes nk hd 2))
+               (bnk4 (c/checked-mul-bytes nk 1 4)))
+          (cond
+            ((or (= x 0) (= smap 0) (= tw 0) (= xp 0) (fx<= n 0) (fx<= hd 0)
+                 (fx<= k 0) (fx> k 8) (> nk 2147483647) (< bx 0) (< bxp 0)
+                 (< bnk4 0))
+             (cons -1 d1))
+            ((or (not (c/aligned-p x 2)) (not (c/aligned-p xp 2))
+                 (not (c/aligned-p smap 4)) (not (c/aligned-p tw 4))
+                 (and (not (= wp 0)) (not (c/aligned-p wp 4))))
+             (cons -3 d1))
+            ((c/outs-bad-p (list (list xp bxp) (list wp (if (= wp 0) 0 bnk4)))
+                           (list (list x bx) (list smap bnk4) (list tw bnk4)))
+             (cons -3 d1))
+            (t (b2-launch ctx d1 1 "k_h100_moe_permute_bf16" n 1 1 256 stream
+                          (list (c/kptr x) (c/kptr smap) (c/kptr tw)
+                                (c/kptr xp) (c/kptr wp) (c/ki32 n)
+                                (c/ki32 hd) (c/ki32 k)))))))))
+
+  ;; alien_h100_moe_combine_bf16.
+  (def (b2-moe-combine !e) ((ctx (c/HCtx !e)) (d c/Drv) (yp int) (smap int)
+                            (tw int) (yo int) (n i64) (hd i64) (k i64)
+                            (stream int)) -> (pair i64 c/Drv) !e
+    (let ((ae (c/h100-cu-check-sm90a ctx d stream)))
+      (if (not (fx= (car ae) 0))
+        (cons -2 (cdr ae))
+        (let* ((d1 (cdr ae)) (nk (* n k))
+               (byp (c/checked-mul-bytes nk hd 2))
+               (byo (c/checked-mul-bytes n hd 2))
+               (bnk4 (c/checked-mul-bytes nk 1 4)))
+          (cond
+            ((or (= yp 0) (= smap 0) (= tw 0) (= yo 0) (fx<= n 0)
+                 (fx<= hd 0) (fx<= k 0) (fx> k 8) (> nk 2147483647)
+                 (< byp 0) (< byo 0) (< bnk4 0))
+             (cons -1 d1))
+            ((or (not (c/aligned-p yp 2)) (not (c/aligned-p yo 2))
+                 (not (c/aligned-p smap 4)) (not (c/aligned-p tw 4)))
+             (cons -3 d1))
+            ((c/outs-bad-p (list (list yo byo))
+                           (list (list yp byp) (list smap bnk4) (list tw bnk4)))
+             (cons -3 d1))
+            (t (b2-launch ctx d1 1 "k_h100_moe_combine_bf16" n 1 1 256 stream
+                          (list (c/kptr yp) (c/kptr smap) (c/kptr tw)
+                                (c/kptr yo) (c/ki32 n) (c/ki32 hd)
+                                (c/ki32 k)))))))))
+
+  ;; Replaces one kernel argument by position.
+  (def- args-replace ((args (list any)) (i i64) (v any)) -> (list any)
+    (cond ((null args) nil)
+          ((fx= i 0) (cons v (cdr args)))
+          (t (cons (car args) (args-replace (cdr args) (fx- i 1) v)))))
+
+  ;; Embedding launch with the optional cu_seqlens validation pre-pass. The
+  ;; module stays pinned before the async allocation, and the flag word gets
+  ;; freed on every path after it exists.
+  (def- (cu-prepass !e) ((ctx (c/HCtx !e)) (d c/Drv) (pre bool) (cu int)
+                         (bs i64) (toks i64) (msl i64) (stream int)
+                         (args (list any)) (name str) (gx i64) (gy i64)
+                         (gz i64) (bx i64) (smem i64) (dbad-slot i64))
+      -> (pair i64 c/Drv) !e
+    (let ((pinned (if (c/launch-ok-p gx gy gz args)
+                    (acquire-mod ctx d 2 (b2-ptx-key 2) stream)
+                    (cons -1 d))))
+      (if (<= (car pinned) 0)
+        (cons (if (c/launch-ok-p gx gy gz args) -10 -1) (cdr pinned))
+        (let* ((tok (c/int-to-i64 (car pinned)))
+               (alloc (if pre (c/h100-cu-alloc-async ctx (cdr pinned) 4 stream)
+                          (cons 0 (cdr pinned))))
+               (d-bad (car alloc)) (d1 (cdr alloc)))
+          (if (and pre (= d-bad 0))
+            (cons -10 d1)
+            (let ((vr (if pre
+                        (c/drv-launch-named
+                          ctx d1 tok "k_h100_embed_validate_cu" 1 1 1 256 1 0
+                          stream
+                          (list (c/kptr cu) (c/ki32 bs) (c/ki32 toks)
+                                (c/ki32 msl) (c/kptr d-bad)))
+                        (cons 0 d1))))
+              (if (not (fx= (car vr) 0))
+                (let ((fr (if pre
+                            (c/h100-cu-free-async ctx (cdr vr) d-bad stream tok)
+                            (cons 0 (cdr vr)))))
+                  (cons -10 (cdr fr)))
+                (let* ((args1 (args-replace args dbad-slot (c/kptr d-bad)))
+                       (ar (if (fx> smem 49152)
+                             (c/h100-cu-set-attr ctx (cdr vr) tok name 8 smem
+                                                 stream)
+                             (cons 0 (cdr vr))))
+                       (kr (if (fx= (car ar) 0)
+                             (c/drv-launch-named ctx (cdr ar) tok name gx gy gz
+                                                 bx 1 smem stream args1)
+                             ar))
+                       (fr (if pre
+                             (c/h100-cu-free-async ctx (cdr kr) d-bad stream
+                                                   tok)
+                             (cons 0 (cdr kr)))))
+                  (cons (if (and (fx= (car kr) 0) (fx= (car fr) 0)) 0 -10)
+                        (cdr fr))))))))))
+
+  ;; alien_h100_embed_varlen_fa_bf16 with explicit token strides.
+  (def (b2-embed-varlen-fa !e) ((ctx (c/HCtx !e)) (d c/Drv) (q int) (k int)
+                                (v int) (cu int) (o int) (bs i64) (hq i64)
+                                (hkv i64) (hd i64) (toks i64) (msl i64)
+                                (qst-in int) (kst-in int) (vst-in int)
+                                (scale f64) (causal i64) (stream int))
+      -> (pair i64 c/Drv) !e
+    (let ((ae (c/h100-cu-check-sm90a ctx d stream)))
+      (if (not (fx= (car ae) 0))
+        (cons -2 (cdr ae))
+        (let* ((d1 (cdr ae)) (min-q (* hq hd)) (min-kv (* hkv hd))
+               (qst (if (> qst-in 0) qst-in min-q))
+               (kst (if (> kst-in 0) kst-in min-kv))
+               (vst (if (> vst-in 0) vst-in min-kv))
+               (bq (c/checked-stride-bytes toks qst min-q 2))
+               (bk (c/checked-stride-bytes toks kst min-kv 2))
+               (bv (c/checked-stride-bytes toks vst min-kv 2))
+               (bo (c/checked-stride-bytes toks min-q min-q 2)))
+          (cond
+            ((or (= q 0) (= k 0) (= v 0) (= cu 0) (= o 0)
+                 (fx<= bs 0) (fx> bs 65535) (fx<= hq 0) (fx> hq 65535)
+                 (fx<= hkv 0) (fx> hkv hq) (not (fx= (fxmod hq hkv) 0))
+                 (and (not (fx= hd 64)) (not (fx= hd 128)))
+                 (fx<= toks 0) (fx<= msl 0)
+                 (> msl (- 2147483647 (if (fx= hd 128) 63 127)))
+                 (not (c/f32-bits-finite-p scale))
+                 (< qst-in 0) (< kst-in 0) (< vst-in 0)
+                 (and (> qst-in 0) (< qst-in min-q))
+                 (and (> kst-in 0) (< kst-in min-kv))
+                 (and (> vst-in 0) (< vst-in min-kv))
+                 (< bq 0) (< bk 0) (< bv 0) (< bo 0))
+             (cons -1 d1))
+            ((or (not (c/aligned-p q 2)) (not (c/aligned-p k 2))
+                 (not (c/aligned-p v 2)) (not (c/aligned-p o 2))
+                 (not (c/aligned-p cu 4)))
+             (cons -3 d1))
+            ((c/outs-bad-p (list (list o bo))
+                           (list (list q bq) (list k bk) (list v bv)
+                                 (list cu (* (+ bs 1) 4))))
+             (cons -3 d1))
+            (t
+             (let* ((br (if (fx= hd 128) 64 128))
+                    (bx (if (fx= hd 128) 128 256))
+                    (gx (/ (+ msl (fx- br 1)) br))
+                    (gctas (* (* gx hq) bs))
+                    (pre (or (fx> bs 512) (> gctas (/ 134217728 bs))))
+                    (name (cond
+                            ((and (fx= hd 128) (not (fx= causal 0)))
+                             "k_h100_embed_varlen_fa_bf16_d128_c1")
+                            ((fx= hd 128) "k_h100_embed_varlen_fa_bf16_d128_c0")
+                            ((not (fx= causal 0))
+                             "k_h100_embed_varlen_fa_bf16_d64_c1")
+                            (t "k_h100_embed_varlen_fa_bf16_d64_c0"))))
+               (cu-prepass ctx d1 pre cu bs toks msl stream
+                           (list (c/kptr q) (c/kptr k) (c/kptr v) (c/kptr cu)
+                                 (c/kptr 0) (c/kptr o) (c/ki32 bs)
+                                 (c/ki32 hq) (c/ki32 hkv) (c/ki32 toks)
+                                 (c/ki32 msl) (c/ki64 qst) (c/ki64 kst)
+                                 (c/ki64 vst) (c/kf32 scale))
+                           name (c/int-to-i64 gx) hq bs bx 82944 4))))))))
+
+  ;; alien_h100_embed_pool_l2norm_bf16.
+  (def (b2-embed-pool-l2norm !e) ((ctx (c/HCtx !e)) (d c/Drv) (h int) (cu int)
+                                  (y int) (bs i64) (hd i64) (toks i64)
+                                  (mode i64) (eps f64) (stream int))
+      -> (pair i64 c/Drv) !e
+    (let ((ae (c/h100-cu-check-sm90a ctx d stream)))
+      (if (not (fx= (car ae) 0))
+        (cons -2 (cdr ae))
+        (let* ((d1 (cdr ae)) (bh (c/checked-mul-bytes toks hd 2))
+               (bcu (c/checked-mul-bytes (+ bs 1) 1 4))
+               (by (c/checked-mul-bytes bs hd 2)))
+          (cond
+            ((or (= h 0) (= cu 0) (= y 0) (fx<= bs 0)
+                 (> bs (- 2147483647 1)) (fx<= hd 0) (fx<= toks 0)
+                 (fx< mode 0) (fx> mode 2) (not (c/f32-bits-nonneg-p eps))
+                 (< bh 0) (< bcu 0) (< by 0))
+             (cons -1 d1))
+            ((or (not (c/aligned-p h 2)) (not (c/aligned-p y 2))
+                 (not (c/aligned-p cu 4)))
+             (cons -3 d1))
+            ((c/outs-bad-p (list (list y by)) (list (list h bh) (list cu bcu)))
+             (cons -3 d1))
+            (t (cu-prepass ctx d1 (fx> bs 512) cu bs toks 0 stream
+                           (list (c/kptr h) (c/kptr cu) (c/kptr 0) (c/kptr y)
+                                 (c/ki32 bs) (c/ki32 hd) (c/ki32 toks)
+                                 (c/ki32 mode) (c/kf32 eps))
+                           "k_h100_embed_pool_l2norm_bf16" bs 1 1 256 0
+                           2)))))))
+
+  ;; Shared GEMV and tensor-core geometry for W4A16 and W8A16.
+  (def- (quant-gemv-launch !e) ((ctx (c/HCtx !e)) (d c/Drv) (mod-id i64)
+                                (m1 str) (m2 str) (bm1 str) (bm2 str)
+                                (m i64) (n i64) (stream int)
+                                (args (list any))) -> (pair i64 c/Drv) !e
+    (if (fx<= m 2)
+      (let ((gn (ceil-div n 4)))
+        (if (fx> gn 2147483647)
+          (cons -1 d)
+          (b2-launch ctx d mod-id (if (fx= m 1) m1 m2) gn 1 1 128 stream
+                     args)))
+      (let ((gn (ceil-div n 16)))
+        (cond
+          ((fx> gn 2147483647) (cons -1 d))
+          ((fx<= m 16) (b2-launch ctx d mod-id bm1 gn 1 1 128 stream args))
+          (t
+           (let ((gm (ceil-div m 32)))
+             (if (fx> gm 65535)
+               (cons -1 d)
+               (b2-launch ctx d mod-id bm2 gn gm 1 128 stream args))))))))
+
+  ;; alien_h100_w4a16_gemv_bf16.
+  (def (b2-w4a16-gemv !e) ((ctx (c/HCtx !e)) (d c/Drv) (x int) (wq int)
+                           (sc int) (y int) (m i64) (n i64) (k i64)
+                           (stream int)) -> (pair i64 c/Drv) !e
+    (let ((ae (c/h100-cu-check-sm90a ctx d stream)))
+      (cond
+        ((not (fx= (car ae) 0)) (cons -2 (cdr ae)))
+        ((or (= x 0) (= wq 0) (= sc 0) (= y 0) (fx<= m 0) (fx<= n 0)
+             (fx< k 128) (not (fx= (fxmod k 128) 0)))
+         (cons -1 (cdr ae)))
+        ((or (not (c/aligned-p x 2)) (not (c/aligned-p y 2))
+             (not (c/aligned-p sc 2)) (not (c/aligned-p wq 16)))
+         (cons -3 (cdr ae)))
+        ((c/outs-bad-p
+           (list (list y (* (* m n) 2)))
+           (list (list x (* (* m k) 2)) (list wq (* (* n (/ k 8)) 4))
+                 (list sc (* (* n (/ k 128)) 2))))
+         (cons -3 (cdr ae)))
+        (t (quant-gemv-launch ctx (cdr ae) 3 "k_h100_w4a16_gemv_128b_bf16_m1"
+                              "k_h100_w4a16_gemv_128b_bf16_m2"
+                              "k_h100_w4a16_tc_gemm_bf16_bm1"
+                              "k_h100_w4a16_tc_gemm_bf16_bm2" m n stream
+                              (list (c/kptr x) (c/kptr wq) (c/kptr sc)
+                                    (c/kptr y) (c/ki32 m) (c/ki32 n)
+                                    (c/ki32 k)))))))
+
+  ;; alien_h100_w4a16_dequant_bf16.
+  (def (b2-w4a16-dequant !e) ((ctx (c/HCtx !e)) (d c/Drv) (wq int) (sc int)
+                              (wo int) (n i64) (k i64) (stream int))
+      -> (pair i64 c/Drv) !e
+    (let ((ae (c/h100-cu-check-sm90a ctx d stream)))
+      (cond
+        ((not (fx= (car ae) 0)) (cons -2 (cdr ae)))
+        ((or (= wq 0) (= sc 0) (= wo 0) (fx<= n 0) (fx< k 128)
+             (not (fx= (fxmod k 128) 0)))
+         (cons -1 (cdr ae)))
+        ((or (not (c/aligned-p wq 4)) (not (c/aligned-p sc 2))
+             (not (c/aligned-p wo 16)))
+         (cons -3 (cdr ae)))
+        ((c/outs-bad-p (list (list wo (* (* n k) 2)))
+                       (list (list wq (* (* n (/ k 8)) 4))
+                             (list sc (* (* n (/ k 128)) 2))))
+         (cons -3 (cdr ae)))
+        (t
+         (let* ((tot (* n (/ k 8))) (g (/ (+ tot 255) 256)))
+           (if (> g 2147483647)
+             (cons -1 (cdr ae))
+             (b2-launch ctx (cdr ae) 3 "k_h100_w4a16_dequant_bf16"
+                        (ceil-div (fx* n (fx/ k 8)) 256) 1 1 256 stream
+                        (list (c/kptr wq) (c/kptr sc) (c/kptr wo) (c/ki32 n)
+                              (c/ki32 k)))))))))
+
+  ;; alien_h100_w8a16_gemv_bf16.
+  (def (b2-w8a16-gemv !e) ((ctx (c/HCtx !e)) (d c/Drv) (x int) (wq int)
+                           (sc int) (y int) (m i64) (n i64) (k i64)
+                           (stream int)) -> (pair i64 c/Drv) !e
+    (let ((ae (c/h100-cu-check-sm90a ctx d stream)))
+      (cond
+        ((not (fx= (car ae) 0)) (cons -2 (cdr ae)))
+        ((or (= x 0) (= wq 0) (= sc 0) (= y 0) (fx<= m 0) (fx<= n 0)
+             (fx< k 16) (not (fx= (fxmod k 16) 0)))
+         (cons -1 (cdr ae)))
+        ((or (not (c/aligned-p x 2)) (not (c/aligned-p y 2))
+             (not (c/aligned-p sc 2)) (not (c/aligned-p wq 16)))
+         (cons -3 (cdr ae)))
+        ((c/outs-bad-p (list (list y (* (* m n) 2)))
+                       (list (list x (* (* m k) 2)) (list wq (* n k))
+                             (list sc (* n 2))))
+         (cons -3 (cdr ae)))
+        (t (quant-gemv-launch ctx (cdr ae) 4 "k_h100_w8a16_gemv_smallm_bf16_m1"
+                              "k_h100_w8a16_gemv_smallm_bf16_m2"
+                              "k_h100_w8a16_tc_gemm_bf16_bm1"
+                              "k_h100_w8a16_tc_gemm_bf16_bm2" m n stream
+                              (list (c/kptr x) (c/kptr wq) (c/kptr sc)
+                                    (c/kptr y) (c/ki32 m) (c/ki32 n)
+                                    (c/ki32 k)))))))
+
+  ;; alien_h100_w8a16_dequant_bf16.
+  (def (b2-w8a16-dequant !e) ((ctx (c/HCtx !e)) (d c/Drv) (wq int) (sc int)
+                              (wo int) (n i64) (k i64) (stream int))
+      -> (pair i64 c/Drv) !e
+    (let ((ae (c/h100-cu-check-sm90a ctx d stream)))
+      (cond
+        ((not (fx= (car ae) 0)) (cons -2 (cdr ae)))
+        ((or (= wq 0) (= sc 0) (= wo 0) (fx<= n 0) (fx< k 16)
+             (not (fx= (fxmod k 16) 0)))
+         (cons -1 (cdr ae)))
+        ((or (not (c/aligned-p wq 8)) (not (c/aligned-p sc 2))
+             (not (c/aligned-p wo 16)))
+         (cons -3 (cdr ae)))
+        ((c/outs-bad-p (list (list wo (* (* n k) 2)))
+                       (list (list wq (* n k)) (list sc (* n 2))))
+         (cons -3 (cdr ae)))
+        (t
+         (let* ((tot (* n (/ k 8))) (g (/ (+ tot 255) 256)))
+           (if (> g 2147483647)
+             (cons -1 (cdr ae))
+             (b2-launch ctx (cdr ae) 4 "k_h100_w8a16_dequant_bf16"
+                        (ceil-div (fx* n (fx/ k 8)) 256) 1 1 256 stream
+                        (list (c/kptr wq) (c/kptr sc) (c/kptr wo) (c/ki32 n)
+                              (c/ki32 k)))))))))
+
+  ;; alien_h100_qkv_rope_d64_bf16.
+  (def (b2-qkv-rope-d64 !e) ((ctx (c/HCtx !e)) (d c/Drv) (qkv int) (ct int)
+                             (st int) (pids int) (qo int) (ko int) (vo int)
+                             (ntok i64) (hq i64) (hkv i64) (mpos i64)
+                             (stream int)) -> (pair i64 c/Drv) !e
+    (let ((ae (c/h100-cu-check-sm90a ctx d stream)))
+      (if (not (fx= (car ae) 0))
+        (cons -2 (cdr ae))
+        (let* ((d1 (cdr ae)) (toth (+ hq (* 2 hkv)))
+               (bqkv (c/checked-mul-bytes ntok toth 128))
+               (bcs (c/checked-mul-bytes mpos 1 128))
+               (bpos (c/checked-mul-bytes ntok 1 4))
+               (bqo (c/checked-mul-bytes ntok hq 128))
+               (bko (c/checked-mul-bytes ntok hkv 128)))
+          (cond
+            ((or (= qkv 0) (= ct 0) (= st 0) (= pids 0) (= qo 0) (= ko 0)
+                 (= vo 0) (fx<= ntok 0) (fx<= hq 0) (fx<= hkv 0)
+                 (fx<= mpos 0) (< bqkv 0) (< bcs 0) (< bpos 0) (< bqo 0)
+                 (< bko 0))
+             (cons -1 d1))
+            ((or (not (c/aligned-p qkv 2)) (not (c/aligned-p qo 2))
+                 (not (c/aligned-p ko 2)) (not (c/aligned-p vo 2))
+                 (not (c/aligned-p ct 4)) (not (c/aligned-p st 4))
+                 (not (c/aligned-p pids 4)))
+             (cons -3 d1))
+            ((c/outs-bad-p (list (list qo bqo) (list ko bko) (list vo bko))
+                           (list (list qkv bqkv) (list ct bcs) (list st bcs)
+                                 (list pids bpos)))
+             (cons -3 d1))
+            (t (b2-launch ctx d1 2 "k_h100_qkv_rope_d64_bf16" ntok 1 1 256
+                          stream
+                          (list (c/kptr qkv) (c/kptr ct) (c/kptr st)
+                                (c/kptr pids) (c/kptr qo) (c/kptr ko)
+                                (c/kptr vo) (c/ki32 ntok) (c/ki32 hq)
+                                (c/ki32 hkv) (c/ki32 mpos)))))))))
+
+  ;; alien_h100_rmsnorm_bf16, allowing exact in-place output.
+  (def (b2-rmsnorm !e) ((ctx (c/HCtx !e)) (d c/Drv) (x int) (w int) (y int)
+                        (m i64) (hd i64) (eps f64) (stream int))
+      -> (pair i64 c/Drv) !e
+    (let ((ae (c/h100-cu-check-sm90a ctx d stream)))
+      (if (not (fx= (car ae) 0))
+        (cons -2 (cdr ae))
+        (let* ((d1 (cdr ae)) (bmd (* (* m hd) 2)) (bd (* hd 2)))
+          (cond
+            ((or (= x 0) (= w 0) (= y 0) (fx<= m 0) (fx<= hd 0)
+                 (not (fx= (fxmod hd 8) 0)) (not (c/f32-bits-nonneg-p eps)))
+             (cons -1 d1))
+            ((or (not (c/aligned-p x 16)) (not (c/aligned-p w 16))
+                 (not (c/aligned-p y 16)))
+             (cons -3 d1))
+            ((or (c/any-span-wraps-p (list (list x bmd) (list w bd)
+                                           (list y bmd)))
+                 (c/range-overlap-p y bmd w bd)
+                 (and (not (= y x)) (c/range-overlap-p y bmd x bmd)))
+             (cons -3 d1))
+            (t
+             (let ((args (list (c/kptr x) (c/kptr 0) (c/kptr w) (c/kptr y)
+                               (c/ki32 m) (c/ki32 hd) (c/kf32 eps))))
+               (if (fx<= hd 1280)
+                 (b2-launch ctx d1 4 "k_h100_rmsnorm_bf16_w_add0"
+                            (ceil-div m 8) 1 1 256 stream args)
+                 (b2-launch ctx d1 4 "k_h100_rmsnorm_bf16_add0" m 1 1 256
+                            stream args)))))))))
+
+  ;; alien_h100_add_rmsnorm_bf16, allowing exact in-place output.
+  (def (b2-add-rmsnorm !e) ((ctx (c/HCtx !e)) (d c/Drv) (x int) (r int)
+                            (w int) (y int) (m i64) (hd i64) (eps f64)
+                            (stream int)) -> (pair i64 c/Drv) !e
+    (let ((ae (c/h100-cu-check-sm90a ctx d stream)))
+      (if (not (fx= (car ae) 0))
+        (cons -2 (cdr ae))
+        (let* ((d1 (cdr ae)) (bmd (* (* m hd) 2)) (bd (* hd 2)))
+          (cond
+            ((or (= x 0) (= r 0) (= w 0) (= y 0) (fx<= m 0) (fx<= hd 0)
+                 (not (fx= (fxmod hd 8) 0)) (not (c/f32-bits-nonneg-p eps)))
+             (cons -1 d1))
+            ((or (not (c/aligned-p x 16)) (not (c/aligned-p r 16))
+                 (not (c/aligned-p w 16)) (not (c/aligned-p y 16)))
+             (cons -3 d1))
+            ((or (c/any-span-wraps-p (list (list x bmd) (list r bmd)
+                                           (list w bd) (list y bmd)))
+                 (c/range-overlap-p x bmd r bmd)
+                 (c/range-overlap-p x bmd w bd)
+                 (c/range-overlap-p y bmd w bd)
+                 (c/range-overlap-p y bmd r bmd)
+                 (and (not (= y x)) (c/range-overlap-p y bmd x bmd)))
+             (cons -3 d1))
+            (t
+             (let ((args (list (c/kptr x) (c/kptr r) (c/kptr w) (c/kptr y)
+                               (c/ki32 m) (c/ki32 hd) (c/kf32 eps))))
+               (if (fx<= hd 1280)
+                 (b2-launch ctx d1 4 "k_h100_rmsnorm_bf16_w_add1"
+                            (ceil-div m 8) 1 1 256 stream args)
+                 (b2-launch ctx d1 4 "k_h100_rmsnorm_bf16_add1" m 1 1 256
+                            stream args))))))))))

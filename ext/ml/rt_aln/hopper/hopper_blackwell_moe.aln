@@ -1,0 +1,924 @@
+;;; ext/ml/rt_aln/hopper/hopper_blackwell_moe.aln -- N-rank MoE expert parallelism
+;;; for the Blackwell and 8-GPU scale runtime. See hopper_blackwell_ctx.aln for
+;;; the session operation contract; every EP-N decision lives here.
+
+(module hopper_blackwell_moe
+  (import hopper_blackwell_ctx :only (
+            RtErr make-rterr rterr-p rterr-code rterr-msg TensorSlot make-tensorslot
+            tensorslot-p tensorslot-handle tensorslot-dtype tensorslot-numel
+            tensorslot-nbytes tensorslot-shape tensorslot-is-cuda tensorslot-host-ptr
+            tensorslot-dev-ptr tensorslot-pinned HbGroup make-hbgroup hbgroup-p hbgroup-id
+            hbgroup-rank hbgroup-world hbgroup-is-nccl hbgroup-nccl-comm ok err errp HbCtx
+            call call-or bag bag-put lmap lfilter range-go range-list lany lall lsum set-nth
+            ltake ldrop lchunks join-space ok-steps each-ok parse-uint parse-uint-go arg-u64
+            arg-i64 arg-i32 parse-toks f32-bits
+            f32-finitep parse-aux-grad dtype-size dtype-to-nccl prod-ok grid-1d-capped
+            grid-s8 env-code ctx-env-code cast-kernel-names cast-fn-index
+            hopper-blackwell-cast-enabled module-fns hopper-blackwell-cast-ensure
+            hopper-blackwell-cast-unbind hopper-blackwell-cast-launch tensor imax slot-span
+            slots-overlap any-overlap s8-plan-add s8-plan-merge s8-plan-lse s8-plan-slice
+            s8-kernel-names hopper-blackwell-scale8-ensure s8-load-module s8-load-fns
+            hopper-blackwell-scale8-shutdown s8-launch s8-kargs s8-exec-ptx
+            hopper-blackwell-scale8-add-inplace))
+  (export moe-epn-exec moe-drop)
+  ;; N-rank MoE expert parallelism: validation, counts, spans, and pipelines.
+
+  ;; Reads one field from the current MoE execution record.
+  (def- (mg !e) ((ctx (HbCtx !e)) (k sym)) -> any !e (get (bag ctx 'moe) k))
+
+  ;; Writes one field in the current MoE execution record.
+  (def- (mput !e) ((ctx (HbCtx !e)) (k sym) (v any)) -> any !e
+    (bag-put ctx 'moe (put (bag ctx 'moe) k v)))
+
+  ;; Reads one field from a MoE chunk.
+  (def- (chg !e) ((ctx (HbCtx !e)) (c any) (k sym)) -> any !e
+    (get (nth c (mg ctx 'ch)) k))
+
+  ;; Writes one field in a MoE chunk, leaving the other chunk untouched.
+  (def- (chput !e) ((ctx (HbCtx !e)) (c any) (k sym) (v any)) -> any !e
+    (mput ctx 'ch (set-nth (mg ctx 'ch) c (put (nth c (mg ctx 'ch)) k v))))
+
+  ;; Builds an empty MoE chunk with every owned handle cleared.
+  (def- moe-new-chunk ()
+    (map 'tokens 0 'tok-off 0 'x 0 'logits 0 'dy 0
+         'route (list 0 0 0 0 0 0 0) 'sorted-x 0 'sorted-y 0 'dsorted-y 0
+         'dweights 0 'dsorted-x 0 'send-f 0 'recv-f 0 'local-x 0 'local-y 0
+         'ret-f 0 'send-b 0 'recv-b 0 'local-dy 0 'local-dx 0 'ret-b 0
+         'offs 0 'out 0 'dx 0 'dgate 0 'ddown 0 'counts nil
+         'source-offsets nil 'expert-offsets nil 'capacity 0 'rows 0))
+
+  ;; Checks one MoE input's presence, device, dtype, and exact numel.
+  (def- moe-slot-check (s dt numel floating)
+    (cond ((null s) -4)
+          ((or (not (tensorslot-is-cuda s))
+               (if floating
+                   (and (not (= (tensorslot-dtype s) 0)) (not (= (tensorslot-dtype s) 8)))
+                   (not (= (tensorslot-dtype s) dt)))
+               (not (= (tensorslot-numel s) numel)))
+           -3)
+          (t 0)))
+
+  ;; Validates EP-N shape and inputs in order, deriving weights and chunking.
+  (def- moe-validate ((w any) (shape any) (overlap any) (has-dy any) (ss any)) -> any
+    (let* ((tok (nth 0 shape)) (exp (nth 1 shape)) (topk (nth 2 shape))
+           (dim (nth 3 shape)) (hid (nth 4 shape)))
+      (cond
+        ((or (< w 1) (> w 16) (< tok 0) (< exp 1) (> exp 128) (< topk 1) (> topk 8)
+             (> topk exp) (> (* tok topk) 2147483647) (< dim 1) (< hid 1)
+             (> hid 1073741823) (not (= (mod exp w) 0))
+             (> (* (* (/ exp w) dim) (* hid 2)) 9223372036854775807)
+             (and (> tok 0) (or (> (* tok dim) 9223372036854775807)
+                                (> (* tok exp) 9223372036854775807))))
+         -1)
+        (t
+         (let* ((wts (* (* (/ exp w) dim) (* hid 2)))
+                (nch (if (and (not (= overlap 0)) (>= tok 2)) 2 1))
+                (r0 (moe-slot-check (nth 0 ss) 0 (* tok dim) t)))
+           (cond
+             ((not (= r0 0)) r0)
+             (t
+              (let* ((dt (tensorslot-dtype (nth 0 ss)))
+                     (checks (list (moe-slot-check (nth 1 ss) 0 (* tok exp) t)
+                                   (moe-slot-check (nth 2 ss) dt wts nil)
+                                   (moe-slot-check (nth 3 ss) dt (/ wts 2) nil)
+                                   (if has-dy
+                                       (moe-slot-check (nth 4 ss) dt (* tok dim) nil)
+                                       0)))
+                     (bad (lfilter (lambda (x) (not (= x 0))) checks)))
+                (if bad
+                  (car bad)
+                  (map 'weights wts 'nchunks nch
+                       't0 (if (= nch 2) (/ tok 2) tok) 'dtype dt))))))))))
+
+  ;; Computes a padded EP buffer size, returning nil on signed overflow.
+  (def- moe-padded (w cap dim)
+    (if (or (< w 0) (< cap 0) (< dim 0) (> (* (* w cap) dim) 9223372036854775807))
+      nil
+      (* (* w cap) dim)))
+
+  ;; Sums gathered counts for experts in one half-open range.
+  (def- moe-count-sum ((row any) (lo any) (hi any)) -> any
+    (lsum (lmap (lambda (j) (nth (+ 5 j) row))
+                (lmap (lambda (i) (+ lo i)) (range-list (- hi lo))))))
+
+  ;; Builds prefix offsets from a list of counts.
+  (def- prefix-offsets (xs)
+    (reverse (prefix-go xs 0 (list 0))))
+
+  ;; Accumulates prefix offsets in reverse as a tail loop.
+  (def- prefix-go (xs acc out)
+    (if (null xs) out
+        (prefix-go (cdr xs) (+ acc (car xs)) (cons (+ acc (car xs)) out))))
+
+  ;; Verifies gathered headers and counts, then derives capacity and offsets.
+  ;; Negative results keep the caller's distinction between mismatch and bad data.
+  (def- moe-plan-counts ((counts any) (header any) (w any) (rank any) (exp any)) -> any
+    (let ((local (/ exp w)))
+      (cond
+        ((or (< w 1) (> w 16) (< rank 0) (>= rank w) (< exp 1) (> exp 128)
+             (not (= (mod exp w) 0)) (< (len counts) w))
+         -4)
+        ((lany (lambda (row)
+                 (lany (lambda (f) (not (= (nth f row) (nth f header))))
+                       (range-list 5)))
+               (ltake w counts))
+         -1)
+        ((lany (lambda (row)
+                 (lany (lambda (j) (< (nth (+ 5 j) row) 0)) (range-list exp)))
+               (ltake w counts))
+         -2)
+        (t
+         (let* ((buckets (lmap (lambda (row)
+                                 (lmap (lambda (d)
+                                         (moe-count-sum row (* d local)
+                                                        (* (+ d 1) local)))
+                                       (range-list w)))
+                               (ltake w counts)))
+                (capv (moe-max-nested buckets 0))
+                (src (prefix-offsets (lmap (lambda (j) (nth (+ 5 j) (nth rank counts)))
+                                           (range-list exp))))
+                (exp-offs (prefix-offsets
+                            (lmap (lambda (j)
+                                    (lsum (lmap (lambda (row)
+                                                  (nth (+ 5 (+ (* rank local) j)) row))
+                                                (ltake w counts))))
+                                  (range-list local)))))
+           (if (or (> capv 2147483647) (lany (lambda (x) (> x 2147483647)) src)
+                   (lany (lambda (x) (> x 2147483647)) exp-offs))
+             -3
+             (map 'capacity capv 'source-offsets src 'expert-offsets exp-offs)))))))
+
+  ;; Finds the largest value in a flat list.
+  (def- lmax (xs best)
+    (if (null xs) best (lmax (cdr xs) (imax best (car xs)))))
+
+  ;; Finds the largest bucket in a nested count plan.
+  (def- moe-max-nested (rows best)
+    (if (null rows) best (moe-max-nested (cdr rows) (lmax (car rows) best))))
+
+  ;; Tells whether a copy-span multiplication stays in unsigned 64-bit range.
+  (def- span-prod-ok (a b) (<= (* a b) 18446744073709551615))
+
+  ;; Builds peer-to-expert reorder spans, or nil when counts break a bucket.
+  ;; Reverse mode also emits zero-fill spans, marked by a source of -1.
+  (def- moe-reorder-spans ((w any) (pbuf any) (ebuf any) (first any) (exps any) (cap any) (rb any)
+                           (rev any) (local-offs any) (counts any)) -> any
+    (if (or (< w 1) (> w 16) (< first 0) (> first 128) (< exps 0)
+            (> exps (- 128 first)) (< cap 0) (< rb 0)
+            (> (* w cap) 9223372036854775807))
+      'bad
+      (let ((r (moe-reorder-experts w pbuf ebuf first cap rb rev counts
+                                    (range-list exps) local-offs
+                                    (lmap (lambda (p) (* p cap)) (range-list w)) nil)))
+        (if (null r)
+          'bad
+          (let ((spans (reverse (nth 0 r))) (prows (nth 1 r)))
+            (cond ((> (len spans) 144) 'bad)
+                  ((not rev) spans)
+                  (t (let ((pads (moe-reorder-pads w pbuf cap rb prows)))
+                       (if (or (eq pads 'bad) (> (+ (len spans) (len pads)) 144))
+                         'bad
+                         (append spans pads))))))))))
+
+  ;; Walks local experts while peer row cursors advance through their buckets.
+  (def- moe-reorder-experts (w pbuf ebuf first cap rb rev counts es offs prows acc)
+    (if (null es)
+      (list acc prows)
+      (let ((erow (nth (car es) offs)))
+        (if (< erow 0)
+          nil
+          (let ((r (moe-reorder-peers w pbuf ebuf first cap rb rev counts
+                                      (car es) (range-list w) erow prows acc)))
+            (if (null r)
+              nil
+              (moe-reorder-experts w pbuf ebuf first cap rb rev counts
+                                   (cdr es) offs (nth 1 r) (nth 0 r))))))))
+
+  ;; Copies one expert's rows from each peer bucket in peer order.
+  (def- moe-reorder-peers (w pbuf ebuf first cap rb rev counts e peers erow prows acc)
+    (if (null peers)
+      (list acc prows)
+      (let* ((peer (car peers))
+             (n (nth (+ 5 (+ first e)) (nth peer counts)))
+             (prow (nth peer prows)) (plim (* (+ peer 1) cap)))
+        (if (or (< n 0) (> n (- plim prow))
+                (not (span-prod-ok n rb)) (not (span-prod-ok prow rb))
+                (not (span-prod-ok erow rb)))
+          nil
+          (let* ((bytes (* n rb)) (pa (+ pbuf (* prow rb))) (xa (+ ebuf (* erow rb)))
+                 (acc2 (if (= bytes 0) acc
+                           (cons (list (if rev xa pa) (if rev pa xa) bytes) acc))))
+            (moe-reorder-peers w pbuf ebuf first cap rb rev counts e (cdr peers)
+                               (+ erow n) (set-nth prows peer (+ prow n)) acc2))))))
+
+  ;; Builds zero-fill spans for the unused tail of each peer bucket.
+  (def- moe-reorder-pads ((w any) (pbuf any) (cap any) (rb any) (prows any)) -> any
+    (let ((spans (lmap (lambda (peer)
+                         (let* ((prow (nth peer prows))
+                                (pad (- (* (+ peer 1) cap) prow)))
+                           (if (or (< pad 0) (not (span-prod-ok pad rb))
+                                   (not (span-prod-ok prow rb)))
+                             'bad
+                             (list -1 (+ pbuf (* prow rb)) (* pad rb)))))
+                       (range-list w))))
+      (if (lany (lambda (s) (eq s 'bad)) spans)
+        'bad
+        (lfilter (lambda (s) (not (= (nth 2 s) 0))) spans))))
+
+  ;; Builds sorted-to-peer pack spans, with zero padding in the forward direction.
+  (def- moe-pack-spans (w pbuf sbuf exps cap rb rev offsets)
+    (if (or (< w 1) (> w 16) (< exps 0) (> exps 128) (> (* w exps) 128)
+            (< cap 0) (< rb 0) (> (* w cap) 9223372036854775807))
+      'bad
+      (let ((r (moe-pack-go w pbuf sbuf exps cap rb rev offsets (range-list w) (list 'end))))
+        (if (or (null r) (> (- (len r) 1) 32)) 'bad (reverse (cdr (reverse r)))))))
+
+  ;; Walks destination peers and emits their data and padding spans.
+  (def- moe-pack-go (w pbuf sbuf exps cap rb rev offsets peers acc)
+    (if (null peers)
+      acc
+      (let* ((peer (car peers))
+             (o0 (nth (* peer exps) offsets))
+             (o1 (nth (* (+ peer 1) exps) offsets)) (n (- o1 o0)))
+        (if (or (< o0 0) (< o1 o0) (> n cap) (not (span-prod-ok n rb))
+                (not (span-prod-ok (- cap n) rb))
+                (not (span-prod-ok (* peer cap) rb)) (not (span-prod-ok o0 rb)))
+          nil
+          (let* ((pa (+ pbuf (* (* peer cap) rb))) (xa (+ sbuf (* o0 rb)))
+                 (bytes (* n rb))
+                 (acc1 (if (= bytes 0) acc
+                           (cons (list (if rev pa xa) (if rev xa pa) bytes) acc)))
+                 (pbytes (* (- cap n) rb))
+                 (acc2 (if (or rev (= pbytes 0)) acc1
+                           (cons (list -1 (+ pa bytes) pbytes) acc1))))
+            (moe-pack-go w pbuf sbuf exps cap rb rev offsets (cdr peers) acc2))))))
+
+  ;; Allocates a MoE tensor through the context and returns its handle result.
+  (def- (moe-alloc !e) ((ctx (HbCtx !e)) (dt any) (n any)) -> any !e
+    (call ctx 'moe-alloc (list dt n)))
+
+  ;; Returns a tensor device pointer, or zero for a cleared handle.
+  (def- (moe-dev !e) ((ctx (HbCtx !e)) (h any)) -> any !e
+    (if (= h 0) 0 (tensorslot-dev-ptr (tensor ctx h))))
+
+  ;; Drops a handle when one is present.
+  (def (moe-drop !e) ((ctx (HbCtx !e)) (h any)) -> any !e
+    (if (and h (not (= h 0))) (call ctx 'moe-drop! (list h)) nil))
+
+  ;; Copies spans in batches the MoE copy kernel accepts.
+  (def- (moe-flush-spans !e) ((ctx (HbCtx !e)) (spans any)) -> any !e
+    (cond ((eq spans 'bad) (err "ERR_INVALID_ARG" "MoE EP-N span plan failed"))
+          (t (each-ok (lambda (batch) (call ctx 'moe-copy-spans (list batch)))
+                      (lchunks 132 spans)))))
+
+  ;; Exchanges route counts with every rank and plans one chunk.
+  ;; Temporary count tensors are dropped on every path, success included.
+  (def- (moe-epn-plan !e) ((ctx (HbCtx !e)) (c any) (seq any) (count-h any)) -> any !e
+    (let* ((shape (mg ctx 'shape)) (w (mg ctx 'w)) (exp (nth 1 shape))
+           (header (append (list exp (nth 3 shape) (nth 4 shape) (nth 2 shape)
+                                 (mg ctx 'dt))
+                           (lmap (lambda (i) 0) (range-list 128))))
+           (send-r (moe-alloc ctx 2 133)))
+      (if (errp send-r)
+        send-r
+        (let ((gath-r (moe-alloc ctx 2 (* 133 w))))
+          (if (errp gath-r)
+            (progn (moe-drop ctx (cdr send-r)) gath-r)
+            (let ((r (moe-epn-plan-run ctx c seq count-h header
+                                       (cdr send-r) (cdr gath-r))))
+              (moe-drop ctx (cdr gath-r)) (moe-drop ctx (cdr send-r)) r))))))
+
+  ;; Fills, gathers, reads back, and validates one chunk's route counts.
+  (def- (moe-epn-plan-run !e) ((ctx (HbCtx !e)) (c any) (seq any) (count-h any) (header any)
+                               (send any) (gathered any)) -> any !e
+    (let* ((shape (mg ctx 'shape)) (exp (nth 1 shape))
+           (r (ok-steps
+                (call ctx 'host-to-slot (list send header))
+                (if (= count-h 0)
+                    (ok t)
+                    (call ctx 'moe-ep-copy
+                          (list (+ (moe-dev ctx send) 20)
+                                (moe-dev ctx count-h) (* exp 4))))
+                (call ctx 'dist-allgather-into
+                      (list (mg ctx 'pg-id) seq send gathered)))))
+      (if (errp r)
+        r
+        (let ((back (call ctx 'moe-count-readback
+                          (list (moe-dev ctx gathered) (* 133 (mg ctx 'w))
+                                "MoE EP-N count readback"))))
+          (if (errp back)
+            back
+            (let* ((counts (lchunks 133 (cdr back)))
+                   (pg (mg ctx 'pg))
+                   (plan (moe-plan-counts counts header (mg ctx 'w)
+                                          (hbgroup-rank pg) exp)))
+              (cond
+                ((and (numberp plan) (= plan -1))
+                 (call ctx 'dist-abort-group-consistent! (list (mg ctx 'pg-id)))
+                 (err "ERR_DIST_SCHEDULE_MISMATCH"
+                      "MoE EP-N ranks disagree on layer shape"))
+                ((numberp plan)
+                 (err "ERR_INVALID_ARG" "invalid or overflowing MoE EP-N route counts"))
+                (t
+                 (chput ctx c 'counts counts)
+                 (chput ctx c 'capacity (get plan 'capacity))
+                 (chput ctx c 'source-offsets (get plan 'source-offsets))
+                 (chput ctx c 'expert-offsets (get plan 'expert-offsets))
+                 (ok t)))))))))
+
+  ;; Allocates a temporary non-timing event from the shared event pool.
+  (def- (s8-temp-event-alloc !e) ((ctx (HbCtx !e))) -> any !e
+    (let ((free (lfilter (lambda (i) (not (call ctx 'event-used? (list i))))
+                         (lmap (lambda (i) (+ i 1)) (range-list 63)))))
+      (if (null free)
+        (err "ERR_OOM" "scale8: event pool exhausted")
+        (let ((r (call ctx 'cu-event-create (list 2))))
+          (if (or (errp r) (= (cdr r) 0))
+            (err "ERR_CUDA" "scale8 temp event creation failed")
+            (progn (call ctx 'event-bind! (list (car free) (cdr r)))
+                   (ok (car free))))))))
+
+  ;; Frees a temporary event slot and destroys its CUDA event, unless the session is poisoned.
+  (def- (s8-temp-event-free !e) ((ctx (HbCtx !e)) (eid any)) -> any !e
+    (if (and (>= eid 1) (< eid 64))
+      (let ((old (call ctx 'event-unbind! (list eid))))
+        (if (and old (not (= old 0)) (not (call ctx 'rt-poisoned? nil)))
+          (call ctx 'cu-event-destroy (list old))
+          nil))
+      nil))
+
+  ;; Records an event on the compute stream with its stream dependency.
+  (def- (s8-event-record-compute !e) ((ctx (HbCtx !e)) (eid any)) -> any !e
+    (cond
+      ((or (< eid 0) (>= eid 64)) (err "ERR_INTERNAL" "scale8 invalid event id"))
+      ((not (= (call ctx 'cu-event-record
+                     (list (call ctx 'event-handle (list eid))
+                           (call ctx 'rt-stream nil))) 0))
+       (err "ERR_CUDA" "scale8 cuEventRecord failed"))
+      (t (call ctx 'event-mark-recorded!
+               (list eid (call ctx 'stream-dep (list (call ctx 'rt-stream nil)))))
+         (ok t))))
+
+  ;; Makes one symbolic MoE micro-operation with unused fields cleared.
+  (def- mop (op c a b d e f g) (list op c a b d e f g))
+
+  ;; Plans single-rank forward and backward, or two-chunk input slicing.
+  (def- (moe-plan-prep !e) ((ctx (HbCtx !e)) (mode any)) -> any !e
+    (let* ((shape (mg ctx 'shape)) (tok (nth 0 shape)) (exp (nth 1 shape))
+           (topk (nth 2 shape)) (dim (nth 3 shape)) (nch (mg ctx 'nch)))
+      (cond
+        ((= mode 0)
+         (list (mop 2 0 'logits tok 0 0 0 0)
+               (mop 3 0 0 tok 0 0 0 0)
+               (mop 4 0 0 (* tok topk) 0 0 0 0)
+               (mop 9 0 'sorted-y 1 0 0 0 0)
+               (mop 10 0 0 0 0 0 0 0)
+               (mop 11 0 2 0 0 0 0 0)
+               (mop 12 0 1 0 0 0 0 0)
+               (mop 9 0 'local-dx 0 1 0 0 0)))
+        ((and (= mode 2) (= nch 2))
+         (let* ((t0 (mg ctx 't0)) (dt (mg ctx 'dt))
+                (ldt (tensorslot-dtype (nth 1 (mg ctx 'slots))))
+                (rb (mg ctx 'rb)) (lrb (* exp (dtype-size ldt))))
+           (append (list (mop 2 2 0 tok 0 0 0 0))
+                   (moe-slice-ops 0 t0 0 dt ldt dim exp rb lrb)
+                   (moe-slice-ops 1 (- tok t0) t0 dt ldt dim exp rb lrb))))
+        (t nil))))
+
+  ;; Slices x, logits, and dy for one overlap chunk.
+  (def- moe-slice-ops (c ct to dt ldt dim exp rb lrb)
+    (list (mop 1 c 'x dt (* ct dim) 0 (* to rb) (* ct rb))
+          (mop 1 c 'logits ldt (* ct exp) 1 (* to lrb) (* ct lrb))
+          (mop 1 c 'dy dt (* ct dim) 4 (* to rb) (* ct rb))))
+
+  ;; Returns the synchronous or two-chunk overlap pipeline schedule.
+  (def- moe-pipe-schedule (nch)
+    (if (= nch 1)
+      (list (list 1 0 -1 -1 -1 2) (list 2 0 -1 -1 -1 3) (list 3 0 -1 -1 -1 4)
+            (list 4 0 -1 -1 -1 0) (list 5 0 -1 -1 -1 5) (list 6 0 -1 -1 -1 0))
+      (list (list 1 0 -1 0 1 0) (list 1 1 -1 2 3 0) (list 2 0 1 0 4 0)
+            (list 2 1 3 2 5 0) (list 3 0 4 0 1 0) (list 3 1 5 2 3 0)
+            (list 4 0 -1 -1 -1 0) (list 5 0 1 0 4 0) (list 5 1 3 2 5 1)
+            (list 6 0 4 -1 -1 0) (list 6 1 5 -1 -1 0) (list 7 0 -1 -1 -1 0))))
+
+  ;; Expands one pipeline stage, skipping empty communication and expert work.
+  (def- (moe-expand-stage !e) ((ctx (HbCtx !e)) (stage any)) -> any !e
+    (let* ((op (nth 0 stage)) (c (nth 1 stage)) (ew (nth 2 stage))
+           (er (nth 3 stage)) (ed (nth 4 stage)) (p5 (nth 5 stage))
+           (nch (mg ctx 'nch)) (sseq (if (and (= nch 2) (not (= op 5))) 0 p5))
+           (cap (chg ctx c 'capacity)) (rows (chg ctx c 'rows))
+           (shape (mg ctx 'shape)) (tok (nth 0 shape)) (t0 (mg ctx 't0))
+           (rb (mg ctx 'rb)) (dwr (* (nth 2 shape) 4)) (t1 (- tok t0))
+           (wait (if (>= ew 0) (list (mop 15 c ew 0 0 0 0 0)) nil)))
+      (cond
+        ((= op 1)
+         (if (> cap 0)
+             (list (mop 5 c 'send-f 'sorted-x 0 0 0 0)
+                   (mop 6 c 'send-f 'recv-f er ed sseq 0))
+             nil))
+        ((= op 2)
+         (if (> cap 0)
+             (append wait
+                     (if (> rows 0)
+                         (list (mop 7 c 'recv-f 'local-x 0 0 0 0) (mop 8 c 0 0 0 0 0 0))
+                         nil)
+                     (list (mop 7 c 'send-f (if (> rows 0) 'local-y nil) 1 0 0 0)
+                           (mop 6 c 'send-f 'ret-f er ed sseq 0)))
+             nil))
+        ((= op 3)
+         (append (if (> cap 0)
+                     (append wait (list (mop 5 c 'ret-f 'sorted-y 1 0 0 0)))
+                     nil)
+                 (list (mop 9 c 'sorted-y 1 -1 0 0 0) (mop 10 c 0 0 0 0 0 0))
+                 (if (> cap 0)
+                     (list (mop 5 c 'send-b 'dsorted-y 0 0 0 0)
+                           (mop 6 c 'send-b 'recv-b er ed sseq 0))
+                     nil)))
+        ((= op 4)
+         (list (mop 11 0 (if (= nch 2) 1 0) 0 (* t0 rb) (* t1 rb)
+                    (* t0 dwr) (* t1 dwr))))
+        ((= op 5)
+         (let ((acc (if (and (= nch 2) (not (= sseq 0))) 1 0))
+               (sq (if (= nch 1) sseq 0)))
+           (append (if (and (> cap 0) (>= ew 0)) wait nil)
+                   (cond ((> rows 0)
+                          (list (mop 7 c 'recv-b 'local-dy 0 0 0 0)
+                                (mop 12 c 0 acc 0 0 0 0)))
+                         ((= acc 0) (list (mop 12 c 0 0 1 0 0 0)))
+                         (t nil))
+                   (if (> cap 0)
+                       (list (mop 7 c 'send-b (if (> rows 0) 'local-dx nil) 1 0 0 0)
+                             (mop 6 c 'send-b 'ret-b er ed sq 0))
+                       nil))))
+        ((= op 6)
+         (append (if (> cap 0)
+                     (append wait (list (mop 5 c 'ret-b 'dsorted-x 1 0 0 0)))
+                     nil)
+                 (list (mop 9 c 'dsorted-x 0 -2 0 0 0))))
+        ((= op 7) (list (mop 13 0 (* t0 rb) (* t1 rb) 0 0 0 0)))
+        (t nil))))
+
+  ;; Plans forward-only EP, or expands the forward and backward pipeline.
+  (def- (moe-plan-exec !e) ((ctx (HbCtx !e)) (mode any)) -> any !e
+    (if (= mode 1)
+      (let ((cap (chg ctx 0 'capacity)) (rows (chg ctx 0 'rows))
+            (tok (nth 0 (mg ctx 'shape))))
+        (append
+          (if (> cap 0)
+              (append (list (mop 5 0 'send-f 'sorted-x 0 0 0 0)
+                            (mop 6 0 'send-f 'recv-f -1 -1 1 0))
+                      (if (> rows 0)
+                          (list (mop 7 0 'recv-f 'local-x 0 0 0 0)
+                                (mop 8 0 0 0 0 0 0 0))
+                          nil)
+                      (list (mop 7 0 'send-f (if (> rows 0) 'local-y nil) 1 0 0 0)
+                            (mop 6 0 'send-f 'ret-f -1 -1 2 0)
+                            (mop 5 0 'ret-f 'sorted-x 1 0 0 0)))
+              nil)
+          (list (if (> tok 0) (mop 9 0 'sorted-x 1 0 0 0 0)
+                    (mop 14 0 0 0 0 0 0 0)))))
+      (moe-expand-all ctx (moe-pipe-schedule (mg ctx 'nch)))))
+
+  ;; Expands schedule stages in order.
+  (def- (moe-expand-all !e) ((ctx (HbCtx !e)) (stages any)) -> any !e
+    (if (null stages) nil
+        (append (moe-expand-stage ctx (car stages))
+                (moe-expand-all ctx (cdr stages)))))
+
+  ;; Stores a successful callback value in a chunk field.
+  (def- (moe-store !e) ((ctx (HbCtx !e)) (c any) (k sym) (r any)) -> any !e
+    (if (errp r) r (progn (chput ctx c k (cdr r)) (ok t))))
+
+  ;; Stores a successful callback value in one output position.
+  (def- (moe-store-out !e) ((ctx (HbCtx !e)) (i any) (r any)) -> any !e
+    (if (errp r) r (progn (mput ctx 'outs (set-nth (mg ctx 'outs) i (cdr r))) (ok t))))
+
+  ;; Executes allocation, routing, permutation, and grouped expert operations.
+  (def- (moe-run-basic !e) ((ctx (HbCtx !e)) (o any)) -> any !e
+    (let* ((op (nth 0 o)) (c (if (< (nth 1 o) 2) (nth 1 o) 0)) (a (nth 2 o))
+           (b (nth 3 o)) (shape (mg ctx 'shape)) (ins (mg ctx 'ins)))
+      (cond
+        ((= op 1)
+         (let ((r (moe-alloc ctx b (nth 4 o))))
+           (if (errp r)
+             r
+             (progn (chput ctx c a (cdr r))
+                    (call ctx 'moe-ep-copy
+                          (list (moe-dev ctx (cdr r))
+                                (+ (tensorslot-dev-ptr (nth (nth 5 o) (mg ctx 'slots)))
+                                   (nth 6 o))
+                                (nth 7 o)))))))
+        ((= op 2)
+         (let ((r (call ctx 'moe-route
+                        (list (if (= (nth 1 o) 2) (nth 1 ins) (chg ctx c a))
+                              b (nth 1 shape) (nth 2 shape)))))
+           (cond ((errp r) r)
+                 ((= (nth 1 o) 2) (mput ctx 'full-route (cdr r)) (ok t))
+                 (t (chput ctx c 'route (cdr r)) (ok t)))))
+        ((= op 3)
+         (moe-store ctx c 'sorted-x
+                    (call ctx 'moe-permute
+                          (list (chg ctx c 'x) (nth 5 (chg ctx c 'route)) b
+                                (nth 2 shape) (nth 3 shape)))))
+        ((= op 4)
+         (moe-store ctx c 'sorted-y
+                    (call ctx 'moe-grouped
+                          (list (mg ctx 'dt)
+                                (list (chg ctx c 'sorted-x) (nth 4 (chg ctx c 'route))
+                                      (nth 2 ins) (nth 3 ins))
+                                b (nth 1 shape) (nth 3 shape) (nth 4 shape)))))
+        ((= op 8)
+         (call ctx 'moe-experts
+               (list (mg ctx 'dt) (moe-dev ctx (chg ctx c 'local-x))
+                     (tensorslot-dev-ptr (nth 2 (mg ctx 'slots)))
+                     (tensorslot-dev-ptr (nth 3 (mg ctx 'slots)))
+                     (moe-dev ctx (chg ctx c 'local-y))
+                     (chg ctx c 'expert-offsets) (chg ctx c 'rows)
+                     (mg ctx 'local) (nth 3 shape) (nth 4 shape))))
+        ((= op 14) (moe-store-out ctx 0 (moe-alloc ctx (mg ctx 'dt) 0)))
+        ((= op 15)
+         (if (mg ctx 'streams)
+             (call ctx 'streams-wait-event-on
+                   (list (call ctx 'rt-stream nil) (nth a (mg ctx 'evs))))
+             (ok t)))
+        (t (err "ERR_INTERNAL" "unknown MoE EP-N op")))))
+
+  ;; Executes pack, reorder, and all-to-all communication operations.
+  (def- (moe-run-comm !e) ((ctx (HbCtx !e)) (o any)) -> any !e
+    (let* ((op (nth 0 o)) (c (nth 1 o)) (a (nth 2 o)) (b (nth 3 o)) (d (nth 4 o)))
+      (cond
+        ((= op 5)
+         (moe-flush-spans
+           ctx (moe-pack-spans (mg ctx 'w) (moe-dev ctx (chg ctx c a))
+                               (moe-dev ctx (chg ctx c b)) (mg ctx 'local)
+                               (chg ctx c 'capacity) (mg ctx 'rb) (not (= d 0))
+                               (chg ctx c 'source-offsets))))
+        ((= op 7)
+         (moe-flush-spans
+           ctx (moe-reorder-spans (mg ctx 'w) (moe-dev ctx (chg ctx c a))
+                                  (if b (moe-dev ctx (chg ctx c b)) 0)
+                                  (mg ctx 'first) (mg ctx 'local)
+                                  (chg ctx c 'capacity) (mg ctx 'rb) (not (= d 0))
+                                  (chg ctx c 'expert-offsets) (chg ctx c 'counts))))
+        (t
+         (let ((sh (chg ctx c a)) (rh (chg ctx c b)))
+           (if (and (mg ctx 'streams) (>= d 0))
+               (let ((r (s8-event-record-compute ctx (nth d (mg ctx 'evs)))))
+                 (if (errp r)
+                   r
+                   (call ctx 'nccl-alltoall-async
+                         (list (mg ctx 'pg-id) sh rh (nth d (mg ctx 'evs))
+                               (nth (nth 5 o) (mg ctx 'evs))))))
+               (call ctx 'nccl-alltoall
+                     (list (mg ctx 'pg-id) (+ (mg ctx 'seq) (nth 6 o)) sh rh))))))))
+
+  ;; Executes combine and unpermute-backward operations.
+  (def- (moe-run-combine !e) ((ctx (HbCtx !e)) (o any)) -> any !e
+    (let* ((op (nth 0 o)) (c (nth 1 o)) (shape (mg ctx 'shape)))
+      (if (= op 10)
+        (let ((r (call ctx 'moe-unperm-bwd
+                       (list (list (chg ctx c 'dy) (chg ctx c 'sorted-y)
+                                   (nth 5 (chg ctx c 'route))
+                                   (nth 1 (chg ctx c 'route)))
+                             (chg ctx c 'tokens) (nth 2 shape) (nth 3 shape)))))
+          (if (errp r)
+            r
+            (progn (chput ctx c 'dsorted-y (nth 0 (cdr r)))
+                   (chput ctx c 'dweights (nth 1 (cdr r))) (ok t))))
+        (let* ((d (nth 4 o))
+               (r (call ctx 'moe-combine
+                        (list (chg ctx c (nth 2 o)) (nth 5 (chg ctx c 'route))
+                              (if (not (= (nth 3 o) 0)) (nth 1 (chg ctx c 'route)) 0)
+                              (chg ctx c 'tokens) (nth 2 shape) (nth 3 shape)))))
+          (cond ((errp r) r)
+                ((>= d 0) (moe-store-out ctx d r))
+                (t (chput ctx c (if (= d -1) 'out 'dx) (cdr r)) (ok t)))))))
+
+  ;; Stitches chunk outputs and weights, then runs router backward.
+  (def- (moe-run-router !e) ((ctx (HbCtx !e)) (o any)) -> any !e
+    (let* ((a (nth 2 o)) (shape (mg ctx 'shape))
+           (prep (cond
+                   ((= a 1) (moe-stitch-router ctx o))
+                   ((= a 0)
+                    (mput ctx 'outs (set-nth (mg ctx 'outs) 0 (chg ctx 0 'out)))
+                    (chput ctx 0 'out 0) (ok t))
+                   (t (ok t)))))
+      (if (errp prep)
+        prep
+        (let ((route (if (= a 1) (mg ctx 'full-route) (chg ctx 0 'route)))
+              (dw (if (= a 1) (mg ctx 'full-dw) (chg ctx 0 'dweights))))
+          (moe-store-out
+            ctx 2 (call ctx 'moe-router-bwd
+                        (list (list (nth 2 route) (nth 0 route) (nth 1 route)
+                                    (nth 3 route) dw)
+                              (nth 0 shape) (nth 1 shape) (nth 2 shape)
+                              (mg ctx 'aux-grad))))))))
+
+  ;; Copies both output and destination-weight chunks into full tensors.
+  (def- (moe-stitch-router !e) ((ctx (HbCtx !e)) (o any)) -> any !e
+    (let* ((shape (mg ctx 'shape))
+           (po (moe-alloc ctx (mg ctx 'dt) (* (nth 0 shape) (nth 3 shape)))))
+      (if (errp po)
+        po
+        (progn
+          (mput ctx 'outs (set-nth (mg ctx 'outs) 0 (cdr po)))
+          (let ((pdw (moe-alloc ctx 0 (* (nth 0 shape) (nth 2 shape)))))
+            (if (errp pdw)
+              pdw
+              (progn
+                (mput ctx 'full-dw (cdr pdw))
+                (ok-steps
+                  (call ctx 'moe-ep-copy
+                        (list (moe-dev ctx (cdr po))
+                              (moe-dev ctx (chg ctx 0 'out)) (nth 4 o)))
+                  (call ctx 'moe-ep-copy
+                        (list (+ (moe-dev ctx (cdr po)) (nth 4 o))
+                              (moe-dev ctx (chg ctx 1 'out)) (nth 5 o)))
+                  (call ctx 'moe-ep-copy
+                        (list (moe-dev ctx (cdr pdw))
+                              (moe-dev ctx (chg ctx 0 'dweights)) (nth 6 o)))
+                  (call ctx 'moe-ep-copy
+                        (list (+ (moe-dev ctx (cdr pdw)) (nth 6 o))
+                              (moe-dev ctx (chg ctx 1 'dweights))
+                              (nth 7 o)))))))))))
+
+  ;; Runs expert backward, or creates zero gradients when no rows arrived.
+  ;; A second chunk accumulates into the first chunk's gradients in place.
+  (def- (moe-run-expert-bwd !e) ((ctx (HbCtx !e)) (o any)) -> any !e
+    (let* ((c (nth 1 o)) (a (nth 2 o)) (shape (mg ctx 'shape))
+           (wts (mg ctx 'weights)) (dt (mg ctx 'dt)))
+      (if (not (= (nth 4 o) 0))
+        (let ((dg (moe-alloc ctx dt wts)))
+          (if (errp dg)
+            dg
+            (progn (chput ctx c 'dgate (cdr dg))
+                   (let ((dd (moe-alloc ctx dt (/ wts 2))))
+                     (if (errp dd)
+                       dd
+                       (progn (chput ctx c 'ddown (cdr dd))
+                              (ok-steps
+                                (call ctx 'moe-zero
+                                      (list (moe-dev ctx (cdr dg))
+                                            (* wts (dtype-size dt))))
+                                (call ctx 'moe-zero
+                                      (list (moe-dev ctx (cdr dd))
+                                            (* (/ wts 2) (dtype-size dt))))))))))))
+        (let ((r (call ctx 'moe-grouped-bwd
+                       (list dt
+                             (list (if (not (= a 0)) (chg ctx c 'sorted-x) (chg ctx c 'local-x))
+                                   (if (not (= a 0)) (chg ctx c 'dsorted-y) (chg ctx c 'local-dy))
+                                   (if (not (= a 0)) (nth 4 (chg ctx c 'route)) (chg ctx c 'offs))
+                                   (nth 2 (mg ctx 'ins)) (nth 3 (mg ctx 'ins)))
+                             (if (not (= a 0)) (* (nth 0 shape) (nth 2 shape))
+                                 (chg ctx c 'rows))
+                             (if (not (= a 0)) (nth 1 shape) (mg ctx 'local))
+                             (nth 3 shape) (nth 4 shape)))))
+          (if (errp r)
+            r
+            (progn
+              (chput ctx c 'local-dx (nth 0 (cdr r)))
+              (chput ctx c 'dgate (nth 1 (cdr r)))
+              (chput ctx c 'ddown (nth 2 (cdr r)))
+              (if (not (= (nth 3 o) 0))
+                  (ok-steps
+                    (hopper-blackwell-scale8-add-inplace
+                      ctx (chg ctx 0 'dgate) (chg ctx c 'dgate) wts)
+                    (hopper-blackwell-scale8-add-inplace
+                      ctx (chg ctx 0 'ddown) (chg ctx c 'ddown) (/ wts 2)))
+                  (ok t)))))))
+
+  ;; Stitches both dx chunks into the full gradient tensor.
+  (def- (moe-run-stitch-dx !e) ((ctx (HbCtx !e)) (o any)) -> any !e
+    (let* ((shape (mg ctx 'shape))
+           (r (moe-alloc ctx (mg ctx 'dt) (* (nth 0 shape) (nth 3 shape)))))
+      (if (errp r)
+        r
+        (progn
+          (mput ctx 'outs (set-nth (mg ctx 'outs) 1 (cdr r)))
+          (ok-steps
+            (call ctx 'moe-ep-copy
+                  (list (moe-dev ctx (cdr r))
+                        (moe-dev ctx (chg ctx 0 'dx)) (nth 2 o)))
+            (call ctx 'moe-ep-copy
+                  (list (+ (moe-dev ctx (cdr r)) (nth 2 o))
+                        (moe-dev ctx (chg ctx 1 'dx)) (nth 3 o))))))))
+
+  ;; Dispatches one symbolic MoE micro-operation to its executor.
+  (def- (moe-run-op !e) ((ctx (HbCtx !e)) (o any)) -> any !e
+    (let ((op (nth 0 o)))
+      (cond ((or (= op 5) (= op 6) (= op 7)) (moe-run-comm ctx o))
+            ((or (= op 9) (= op 10)) (moe-run-combine ctx o))
+            ((= op 11) (moe-run-router ctx o))
+            ((= op 12) (moe-run-expert-bwd ctx o))
+            ((= op 13) (moe-run-stitch-dx ctx o))
+            (t (moe-run-basic ctx o)))))
+
+  ;; Runs MoE operations in order and stops at the first failure.
+  (def- (moe-run-ops !e) ((ctx (HbCtx !e)) (ops any)) -> any !e
+    (each-ok (lambda (o) (moe-run-op ctx o)) ops))
+
+  ;; Allocates a field and stores its handle before returning the result.
+  (def- (moe-alloc-field !e) ((ctx (HbCtx !e)) (c any) (k sym) (dt any) (n any)) -> any !e
+    (moe-store ctx c k (moe-alloc ctx dt n)))
+
+  ;; Routes, permutes, exchanges counts, and allocates one EP chunk.
+  (def- (moe-prepare-chunk !e) ((ctx (HbCtx !e)) (mode any) (c any)) -> any !e
+    (let* ((shape (mg ctx 'shape)) (tok (chg ctx c 'tokens))
+           (r (if (= tok 0)
+                  (ok t)
+                  (ok-steps
+                    (moe-run-op ctx (mop 2 c 'logits tok 0 0 0 0))
+                    (moe-run-op ctx (mop 3 c 0 tok 0 0 0 0))))))
+      (if (errp r)
+        r
+        (let ((p (moe-epn-plan ctx c (+ (mg ctx 'seq) c) (nth 3 (chg ctx c 'route)))))
+          (if (errp p)
+            p
+            (progn
+              (chput ctx c 'rows (nth (mg ctx 'local) (chg ctx c 'expert-offsets)))
+              (moe-prepare-chunk-alloc ctx mode c)))))))
+
+  ;; Uploads expert offsets when needed, then allocates EP communication buffers.
+  (def- (moe-prepare-chunk-alloc !e) ((ctx (HbCtx !e)) (mode any) (c any)) -> any !e
+    (let* ((shape (mg ctx 'shape)) (cap (chg ctx c 'capacity))
+           (padded (moe-padded (mg ctx 'w) cap (nth 3 shape)))
+           (offs (if (= mode 2)
+                     (let ((r (moe-alloc-field ctx c 'offs 2 (+ (mg ctx 'local) 1))))
+                       (if (errp r) r
+                           (call ctx 'host-to-slot
+                                 (list (chg ctx c 'offs) (chg ctx c 'expert-offsets)))))
+                     (ok t))))
+      (cond
+        ((errp offs) offs)
+        ((and (or (= mode 2) (> cap 0)) (null padded))
+         (err "ERR_INVALID_ARG" "MoE EP-N padded buffer overflow"))
+        (t (moe-chunk-buffers ctx mode c padded)))))
+
+  ;; Allocates forward-only or forward-and-backward buffers in original order.
+  (def- (moe-chunk-buffers !e) ((ctx (HbCtx !e)) (mode any) (c any) (padded any)) -> any !e
+    (let* ((shape (mg ctx 'shape)) (dt (mg ctx 'dt)) (dim (nth 3 shape))
+           (rows (chg ctx c 'rows)) (tok (chg ctx c 'tokens))
+           (td (* (* tok (nth 2 shape)) dim)) (rd (* rows dim))
+           (specs (cond
+                    ((and (= mode 1) (> (chg ctx c 'capacity) 0))
+                     (append (list (list 'send-f padded) (list 'recv-f padded)
+                                   (list 'ret-f padded))
+                             (if (> rows 0)
+                                 (list (list 'local-x rd) (list 'local-y rd)) nil)))
+                    ((= mode 2)
+                     (append (list (list 'send-f padded) (list 'recv-f padded)
+                                   (list 'ret-f padded) (list 'sorted-y td)
+                                   (list 'dsorted-x td) (list 'send-b padded)
+                                   (list 'recv-b padded) (list 'ret-b padded))
+                             (if (> rows 0)
+                                 (list (list 'local-x rd) (list 'local-y rd)
+                                       (list 'local-dy rd))
+                                 nil)))
+                    (t nil))))
+      (each-ok (lambda (s) (moe-alloc-field ctx c (nth 0 s) dt (nth 1 s))) specs)))
+
+  ;; Collects owned chunk handles; input views belong to cleanup only when sliced.
+  (def- moe-chunk-handles ((ch any) (drop-views any)) -> any
+    (let ((fields (list 'sorted-x 'sorted-y 'dsorted-y 'dweights 'dsorted-x
+                        'send-f 'recv-f 'local-x 'local-y 'ret-f 'send-b 'recv-b
+                        'local-dy 'local-dx 'ret-b 'offs 'out 'dx 'dgate 'ddown)))
+      (append (if drop-views (lmap (lambda (k) (get ch k)) (list 'x 'logits 'dy)) nil)
+              (get ch 'route)
+              (lmap (lambda (k) (get ch k)) fields))))
+
+  ;; Waits for overlap work, frees events and scratch, and drops failed outputs.
+  ;; Once the session is poisoned, nothing here waits on or calls the driver.
+  (def- (moe-cleanup !e) ((ctx (HbCtx !e)) (good any)) -> any !e
+    (if (and (= (mg ctx 'nch) 2) (mg ctx 'streams))
+      (progn
+        (if (call ctx 'rt-poisoned? nil)
+          nil
+          (call ctx 'streams-wait-bounded (list (mg ctx 'pg-id) "moe epn overlap cleanup")))
+        (if (and (not (call ctx 'rt-poisoned? nil))
+                 (not (call ctx 'cu-capturing? nil)))
+            (call ctx 'cu-sync nil) nil)
+        (lmap (lambda (e) (s8-temp-event-free ctx e)) (mg ctx 'evs)))
+      nil)
+    (moe-drop ctx (mg ctx 'full-dw))
+    (lmap (lambda (h) (moe-drop ctx h)) (mg ctx 'full-route))
+    (lmap (lambda (c)
+            (lmap (lambda (h) (moe-drop ctx h))
+                  (moe-chunk-handles (nth c (mg ctx 'ch)) (= (mg ctx 'nch) 2))))
+          (range-list (mg ctx 'nch)))
+    (if good
+      (mg ctx 'outs)
+      (progn (lmap (lambda (h) (moe-drop ctx h)) (mg ctx 'outs))
+             (list 0 0 0 0 0))))
+
+  ;; Creates overlap events and chunk token ranges, or binds the single chunk.
+  (def- (moe-begin-chunks !e) ((ctx (HbCtx !e)) (ins any) (has-dy any) (tok any)) -> any !e
+    (if (= (mg ctx 'nch) 2)
+      (let ((ss (call ctx 'streams-ensure nil)))
+        (if (errp ss)
+          ss
+          (progn (mput ctx 'streams t)
+                 (let ((r (moe-alloc-events ctx 6 nil)))
+                   (if (errp r)
+                     r
+                     (progn (mput ctx 'evs (cdr r))
+                            (chput ctx 0 'tokens (mg ctx 't0))
+                            (chput ctx 1 'tokens (- tok (mg ctx 't0)))
+                            (chput ctx 1 'tok-off (mg ctx 't0))
+                            (ok t)))))))
+      (progn (chput ctx 0 'tokens tok) (chput ctx 0 'x (nth 0 ins))
+             (chput ctx 0 'logits (nth 1 ins))
+             (chput ctx 0 'dy (if has-dy (nth 4 ins) 0))
+             (ok t))))
+
+  ;; Allocates six temporary events, preserving the ones already created on failure.
+  (def- (moe-alloc-events !e) ((ctx (HbCtx !e)) (n any) (acc any)) -> any !e
+    (if (= n 0)
+      (ok (reverse acc))
+      (let ((r (s8-temp-event-alloc ctx)))
+        (if (errp r)
+          (progn (mput ctx 'evs (append (reverse acc)
+                                        (lmap (lambda (i) -1) (range-list n))))
+                 r)
+          (moe-alloc-events ctx (- n 1) (cons (cdr r) acc))))))
+
+  ;; Runs the EP pipeline after validation and always cleans its scratch.
+  (def- (moe-epn-body !e) ((ctx (HbCtx !e)) (mode any) (ins any) (has-dy any)) -> any !e
+    (let* ((tok (nth 0 (mg ctx 'shape)))
+           (begin (moe-begin-chunks ctx ins has-dy tok))
+           (r (if (errp begin)
+                  begin
+                  (let ((prep (moe-run-ops ctx (moe-plan-prep ctx mode))))
+                    (cond
+                      ((errp prep) prep)
+                      ((= mode 0)
+                       (mput ctx 'outs (set-nth (set-nth (mg ctx 'outs) 3 (chg ctx 0 'dgate))
+                                                4 (chg ctx 0 'ddown)))
+                       (chput ctx 0 'dgate 0) (chput ctx 0 'ddown 0) (ok t))
+                      (t
+                       (let ((chunks (each-ok (lambda (c) (moe-prepare-chunk ctx mode c))
+                                              (range-list (mg ctx 'nch)))))
+                         (if (errp chunks)
+                             chunks
+                             (let ((e (moe-run-ops ctx (moe-plan-exec ctx mode))))
+                               (if (errp e) e (moe-finish-outs ctx mode)))))))))))
+      (list r (moe-cleanup ctx (not (errp r))))))
+
+  ;; Moves single-chunk dx and expert gradients into the output vector.
+  (def- (moe-finish-outs !e) ((ctx (HbCtx !e)) (mode any)) -> any !e
+    (if (= mode 2)
+      (progn
+        (if (= (mg ctx 'nch) 1)
+          (progn (mput ctx 'outs (set-nth (mg ctx 'outs) 1 (chg ctx 0 'dx)))
+                 (chput ctx 0 'dx 0))
+          nil)
+        (mput ctx 'outs (set-nth (set-nth (mg ctx 'outs) 3 (chg ctx 0 'dgate))
+                                 4 (chg ctx 0 'ddown)))
+        (chput ctx 0 'dgate 0) (chput ctx 0 'ddown 0) (ok t))
+      (ok t)))
+
+  ;; Validates and runs N-rank MoE EP forward, or forward with backward.
+  ;; The result pairs the status with outputs so finish can drop them if sync fails.
+  (def (moe-epn-exec !e) ((ctx (HbCtx !e)) (pg any) (pg-id any) (seq any) (ins any) (shape any)
+                          (aux any) (overlap any) (has-dy any)) -> any !e
+    (let ((w (if pg (hbgroup-world pg) 1)))
+      (cond
+        ((and has-dy (not (and (f64= aux aux) (f32-finitep (f32-bits aux)))))
+         (list (err "ERR_INVALID_ARG" "invalid MoE EP-N aux_grad") (list 0 0 0 0 0)))
+        (t
+         (let* ((ss (lmap (lambda (h) (tensor ctx h)) ins))
+                (spec (moe-validate w shape (if has-dy overlap 0) has-dy ss)))
+           (cond
+             ((numberp spec)
+              (list (err (if (= spec -4) "ERR_STALE_HANDLE" "ERR_INVALID_ARG")
+                         (if (= spec -4) "stale MoE tensor handle"
+                             "invalid MoE EP-N shape, dtype, or slot size"))
+                    (list 0 0 0 0 0)))
+             ((and (not has-dy) (or (null pg) (= w 1)))
+              (let ((r (call ctx 'moe-layer-forward
+                             (list (get spec 'dtype) ins shape))))
+                (list (if (errp r) r (ok t))
+                      (list (if (errp r) 0 (cdr r)) 0 0 0 0))))
+             ((and has-dy (> w 1) (< (nth 0 shape) 1))
+              (list (err "ERR_INVALID_ARG" "MoE EP-N fwd/bwd requires tokens >= 1")
+                    (list 0 0 0 0 0)))
+             ((and has-dy (> w 1) (not (= overlap 0)) (call ctx 'cu-capturing? nil))
+              (list (err "ERR_INVALID_ARG"
+                         "MoE EP-N overlap is not allowed during CUDA Graph capture")
+                    (list 0 0 0 0 0)))
+             (t
+              (let ((mode (cond ((= w 1) 0) (has-dy 2) (t 1))))
+                (bag-put ctx 'moe
+                         (map 'pg pg 'pg-id pg-id 'seq seq 'w w 'ins ins 'slots ss
+                              'shape shape 'dt (get spec 'dtype)
+                              'weights (get spec 'weights)
+                              'nch (if (= mode 2) (get spec 'nchunks) 1)
+                              't0 (get spec 't0) 'local (/ (nth 1 shape) w)
+                              'first (if pg (* (hbgroup-rank pg) (/ (nth 1 shape) w)) 0)
+                              'rb (* (nth 3 shape) (dtype-size (get spec 'dtype)))
+                              'streams nil 'evs (list -1 -1 -1 -1 -1 -1)
+                              'ch (list (moe-new-chunk) (moe-new-chunk))
+                              'full-route (list 0 0 0 0 0 0 0) 'full-dw 0
+                              'outs (list 0 0 0 0 0) 'aux-grad aux))
+                (moe-epn-body ctx mode ins has-dy)))))))))
+
+)

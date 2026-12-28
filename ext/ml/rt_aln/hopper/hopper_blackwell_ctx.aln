@@ -1,0 +1,622 @@
+;;; ext/ml/rt_aln/hopper/hopper_blackwell_ctx.aln -- Session operations, CUDA cast and scale8 for the Blackwell runtime.
+;;;
+;;; This module replaces the host logic of rt_cuda_flash_fa4_sm100.h,
+;;; rt_cuda_flash_fa4_cg2_sm100.h, rt_cuda_4d_parallel.h, rt_cuda_8gpu_scale.h,
+;;; and rt_cuda_cast.h. It preserves verb names, parsing, validation order,
+;;; launch geometry, kernel arguments, reply payloads, and error text. Planning
+;;; uses native records, maps, lists, and exact integers throughout, because
+;;; overflow checks must not wrap before they can decline a launch.
+;;;
+;;; Context contract:
+;;;   A session is one function (ctx op args) that the wire layer writes as a
+;;;   static case on op, bound to one RtState. It passes that function down as a
+;;;   lambda and never stores it: a stored function with effects makes the
+;;;   compiler reject the closure calls of the PTX emitters, so the two could
+;;;   not link into one program. Operations that can fail return
+;;;   (cons 'ok value) or (cons 'err (make-rterr code msg)), except for raw
+;;;   CUDA and NCCL driver calls, which return the driver status integer so
+;;;   the original messages can include it exactly. A failed operation leaves
+;;;   no new tensor handle behind.
+;;;   - Optional operations: 'has-op? tells whether the session has the named
+;;;     one. They are 'cu-lib-close!, 'tensor-alloc-bytes, which preserves
+;;;     allocation-size overlap checks, and 'cu-memcpy-dtod-async.
+;;;   - State: 'rt-is-cuda, 'cu-loaded?, 'cu-mock?, 'cu-capturing?,
+;;;     'cu-capture-stuck?, 'cu-ctx, 'rt-stream, 'rt-poisoned?,
+;;;     'deterministic?, 'device-attr, 'max-smem-optin, 'env,
+;;;     'state-get, 'state-put!, 'cuda-launches++!, 'cgraph-mark-failed!,
+;;;     'defer-stuck-handle!, and 'cu-sync.
+;;;     The state bag is per session, so module caches cannot cross sessions.
+;;;   - Tensors and groups: 'rt-tensor-get returns a TensorSlot or nil.
+;;;     'dist-get-group and 'p2p-group return an HbGroup result.
+;;;   - Driver: 'ptx-built? tells whether the build has the hopper_ptx_catalog
+;;;     module of a key: "fa4_sm100", "fa4_cg2_sm100", "scale8", or "cuda_cast".
+;;;     'cu-module-load emits and loads that key. Preparation is atomic, so a
+;;;     missing symbol of 'cu-module-get-fn makes this module unload the whole
+;;;     CUDA module with 'cu-module-unload. The remaining
+;;;     calls are 'cu-sym?, 'cu-func-set-attr, 'cu-tensor-map-encode,
+;;;     'launch-ptx!, 'launch-ptx-ex!, 'cu-memcpy-dtod-async, and the CUDA
+;;;     event calls 'cu-event-create, 'cu-event-destroy, and
+;;;     'cu-event-record. Launch arguments are tagged by C type, extended
+;;;     with (tmap handle) for a by-value tensor map and (f32bits bits) where
+;;;     the kernel needs the exact binary32 scale the planner validated.
+;;;   - Streams: 'streams-ensure, 'streams-check-event-opt,
+;;;     'streams-ensure-lane, 'streams-wait-event-on, 'streams-comm-seq++!,
+;;;     'streams-lane-mark!, 'streams-note-group-op!,
+;;;     'streams-record-done-on-lane, 'streams-lane-audit, 'fx-audit-prepare,
+;;;     'streams-wait-bounded, 'event-used?, 'event-handle, 'event-bind!,
+;;;     'event-unbind!, 'event-mark-recorded!, and 'stream-dep.
+;;;   - Collectives: 'nccl-loaded?, 'nccl-p2p-resolve!, 'nccl-p2p-sym?,
+;;;     'nccl-group-start, 'nccl-group-end, 'nccl-send, 'nccl-recv,
+;;;     'nccl-abort-comm!, 'dist-abort-group-consistent!, 'nccl-alltoall,
+;;;     'nccl-alltoall-async, and 'dist-allgather-into.
+;;;   - MoE layer: 'moe-alloc, 'moe-drop!, 'moe-zero, 'moe-ep-copy,
+;;;     'host-to-slot, 'moe-count-readback, 'moe-copy-spans, 'moe-route,
+;;;     'moe-permute, 'moe-grouped, 'moe-experts, 'moe-combine,
+;;;     'moe-unperm-bwd, 'moe-router-bwd, 'moe-grouped-bwd,
+;;;     'moe-layer-forward, and 'moe-finish. Those calls belong to the MoE
+;;;     subsystem, while every EP-N decision and copy span stays here.
+;;;
+;;; Verb handlers take the arguments after the verb. try-dispatch returns nil
+;;; for a verb this subsystem does not own, which lets the wire chain continue.
+
+(module hopper_blackwell_ctx
+  (import hopper_float :only (float-token-ok parse-f32-bits))
+  (export
+          RtErr make-rterr rterr-p rterr-code rterr-msg TensorSlot make-tensorslot
+          tensorslot-p tensorslot-handle tensorslot-dtype tensorslot-numel tensorslot-nbytes
+          tensorslot-shape tensorslot-is-cuda tensorslot-host-ptr tensorslot-dev-ptr
+          tensorslot-pinned HbGroup make-hbgroup hbgroup-p hbgroup-id hbgroup-rank
+          hbgroup-world hbgroup-is-nccl hbgroup-nccl-comm ok err errp HbCtx call call-or
+          bag bag-put lmap lfilter range-go range-list lany lall lsum set-nth ltake ldrop
+          lchunks join-space ok-steps each-ok parse-uint parse-uint-go arg-u64 arg-i64 arg-i32
+          parse-toks f32-bits f32-finitep
+          parse-aux-grad dtype-size dtype-to-nccl prod-ok grid-1d-capped grid-s8 env-code
+          ctx-env-code cast-kernel-names cast-fn-index hopper-blackwell-cast-enabled
+          module-fns hopper-blackwell-cast-ensure hopper-blackwell-cast-unbind
+          hopper-blackwell-cast-launch tensor imax slot-span slots-overlap any-overlap
+          s8-plan-add s8-plan-merge s8-plan-lse s8-plan-slice s8-kernel-names
+          hopper-blackwell-scale8-ensure s8-load-module s8-load-fns
+          hopper-blackwell-scale8-shutdown s8-launch s8-kargs s8-exec-ptx
+          hopper-blackwell-scale8-add-inplace unload-mod)
+
+  ;; One wire error, carrying the exact code and message for the reply.
+  (struct RtErr (code str) (msg str))
+
+  ;; The tensor view of the core runtime, with dtype codes 0..9 in RtDtype order. Handles, sizes and pointers are exact
+  ;; integers, since C has 64 bits for them and an i64 field holds only 61.
+  (struct TensorSlot
+    (handle int) (dtype i64) (numel int) (nbytes int) (shape (list int))
+    (is-cuda bool) (host-ptr int) (dev-ptr int) (pinned bool))
+
+  ;; The process-group facts this subsystem needs, resolved by the dist layer.
+  (struct HbGroup (id i64) (rank i64) (world i64) (is-nccl bool) (nccl-comm int))
+
+  ;; Wraps a successful value in the shared result shape.
+  (def ok (v) (cons 'ok v))
+
+  ;; Wraps an exact wire code and message in the shared result shape.
+  (def err (code msg) (cons 'err (make-rterr code msg)))
+
+  ;; Tells whether a result carries an error.
+  (def errp (r) (eq (car r) 'err))
+
+  ;; The session as one operation function: a name and its arguments in, a value out.
+  ;; It is only ever passed down as a parameter, never stored (see the header).
+  (type (HbCtx !e) (fn (sym (list any)) any !e))
+
+  ;; Runs one session operation with an argument list.
+  (def (call !e) ((ctx (HbCtx !e)) (k sym) (args any)) -> any !e
+    (funcall ctx k args))
+
+  ;; Runs an optional operation when the session has it, and otherwise returns a default.
+  (def (call-or !e) ((ctx (HbCtx !e)) (k sym) (args any) (dflt any)) -> any !e
+    (if (call ctx 'has-op? (list k)) (call ctx k args) dflt))
+
+  ;; Reads one entry from the per-session subsystem bag.
+  (def (bag !e) ((ctx (HbCtx !e)) (k sym)) -> any !e (call ctx 'state-get (list k)))
+
+  ;; Writes one entry to the per-session subsystem bag.
+  (def (bag-put !e) ((ctx (HbCtx !e)) (k sym) (v any)) -> any !e
+    (call ctx 'state-put! (list k v)))
+
+  ;; Maps a function over a list without depending on container internals.
+  (def (lmap !e) ((f (fn (any) any !e)) (xs any)) -> any !e
+    (if (null xs) nil (cons (funcall f (car xs)) (lmap f (cdr xs)))))
+
+  ;; Keeps the list entries a predicate accepts, preserving their order.
+  (def (lfilter !e) ((f (fn (any) any !e)) (xs any)) -> any !e
+    (cond ((null xs) nil)
+          ((funcall f (car xs)) (cons (car xs) (lfilter f (cdr xs))))
+          (t (lfilter f (cdr xs)))))
+
+  ;; Accumulates a range in reverse, so building it stays a tail loop.
+  (def range-go (n i acc)
+    (if (>= i n) (reverse acc) (range-go n (+ i 1) (cons i acc))))
+
+  ;; Builds the integers from zero up to, but not including, n.
+  (def range-list (n) (range-go n 0 nil))
+
+  ;; Tells whether any list entry satisfies a predicate.
+  (def (lany !e) ((f (fn (any) any !e)) (xs any)) -> any !e
+    (and (not (null xs)) (or (funcall f (car xs)) (lany f (cdr xs)))))
+
+  ;; Tells whether every list entry satisfies a predicate.
+  (def (lall !e) ((f (fn (any) any !e)) (xs any)) -> any !e
+    (or (null xs) (and (funcall f (car xs)) (lall f (cdr xs)))))
+
+  ;; Adds a list of exact integers.
+  (def lsum (xs) (if (null xs) 0 (+ (car xs) (lsum (cdr xs)))))
+
+  ;; Replaces one list position, extending with nil only when the list is short.
+  (def set-nth (xs i v)
+    (cond ((= i 0) (cons v (if (null xs) nil (cdr xs))))
+          ((null xs) (cons nil (set-nth nil (- i 1) v)))
+          (t (cons (car xs) (set-nth (cdr xs) (- i 1) v)))))
+
+  ;; Takes up to n entries from the front of a list.
+  (def ltake (n xs)
+    (if (or (<= n 0) (null xs)) nil (cons (car xs) (ltake (- n 1) (cdr xs)))))
+
+  ;; Drops up to n entries from the front of a list.
+  (def ldrop (n xs)
+    (if (or (<= n 0) (null xs)) xs (ldrop (- n 1) (cdr xs))))
+
+  ;; Splits a list into consecutive groups of n entries.
+  (def lchunks (n xs)
+    (if (null xs) nil (cons (ltake n xs) (lchunks n (ldrop n xs)))))
+
+  ;; Joins strings with one space, matching handle-vector reply payloads.
+  (def join-space (xs)
+    (cond ((null xs) "")
+          ((null (cdr xs)) (car xs))
+          (t (cat (car xs) " " (join-space (cdr xs))))))
+
+  ;; Runs steps in order, and gives the first error result or (ok . t). A macro,
+  ;; because a list of closures would store functions with effects.
+  (defmacro ok-steps (&rest steps)
+    (if (null steps)
+      `(ok t)
+      `(let ((r# ,(car steps))) (if (errp r#) r# (ok-steps ,@(cdr steps))))))
+
+  ;; Runs one step per list entry in order, stopping at the first error result.
+  (def (each-ok !e) ((f (fn (any) any !e)) (xs any)) -> any !e
+    (if (null xs)
+      (ok t)
+      (let ((r (funcall f (car xs)))) (if (errp r) r (each-ok f (cdr xs))))))
+
+  ;; Parses strict unsigned decimal digits under a bound, or returns nil.
+  (def parse-uint (s lo-i hi)
+    (if (<= (len s) lo-i) nil (parse-uint-go s lo-i 0 hi)))
+
+  ;; Folds decimal digits into an exact integer, declining once it passes the bound.
+  (def parse-uint-go (s i v hi)
+    (if (>= i (len s))
+      (if (<= v hi) v nil)
+      (let ((d (- (byte s i) 48)))
+        (if (or (< d 0) (> d 9) (> v hi))
+          nil
+          (parse-uint-go s (+ i 1) (+ (* v 10) d) hi)))))
+
+  ;; Parses a protocol u64: ASCII digits only, with no sign or separators.
+  (def arg-u64 (s) (parse-uint s 0 18446744073709551615))
+
+  ;; Parses a protocol i64, accepting one leading minus and the asymmetric bound.
+  (def arg-i64 (s)
+    (let* ((neg (and (> (len s) 0) (= (byte s 0) 45)))
+           (v (parse-uint s (if neg 1 0) (if neg 9223372036854775808 9223372036854775807))))
+      (cond
+        ((null v) nil)
+        (neg (- 0 v))
+        (t v))))
+
+  ;; Parses a protocol int, which is an i64 narrowed to the signed 32-bit range.
+  (def arg-i32 (s)
+    (let ((v (arg-i64 s)))
+      (if (or (null v) (< v -2147483648) (> v 2147483647)) nil v)))
+
+  ;; Parses tokens against u64, i64, and i32 specs, returning nil on any mismatch.
+  (def parse-toks (ss specs)
+    (if (null specs)
+      nil
+      (let* ((s (car ss))
+             (v (cond ((eq (car specs) 'u64) (arg-u64 s))
+                      ((eq (car specs) 'i64) (arg-i64 s))
+                      (t (arg-i32 s))))
+             (rest (if (null (cdr specs)) (list) (parse-toks (cdr ss) (cdr specs)))))
+        (if (or (null v) (and (not (null (cdr specs))) (null rest)))
+          nil
+          (cons v (if (null rest) nil rest))))))
+
+  ;; Converts an f64 to the exact binary32 bits the host planners inspect.
+  (def f32-bits (x)
+    (if (f64= x x) (f64->f32-bits x) 2143289344))
+
+  ;; Tells whether binary32 bits name a finite value.
+  (def f32-finitep (b) (not (= (/ (mod b 2147483648) 8388608) 255)))
+
+  ;; Parses aux_grad as strtof does and gives the binary32 value as an f64, or nil when the token is malformed or its
+  ;; value isn't finite.
+  (def parse-aux-grad (s)
+    (let ((b (parse-f32-bits s)))
+      (if (or (null b) (not (f32-finitep b))) nil (f32-bits->f64 b))))
+
+  ;; Returns the byte size for a dtype code, or zero for an unknown code.
+  (def dtype-size (dt)
+    (cond ((or (= dt 0) (= dt 2) (= dt 3)) 4)
+          ((or (= dt 1) (= dt 4) (= dt 5)) 8)
+          ((or (= dt 7) (= dt 8)) 2)
+          ((or (= dt 6) (= dt 9)) 1)
+          (t 0)))
+
+  ;; Maps a dtype code to its NCCL datatype, returning -1 when unsupported.
+  (def dtype-to-nccl (dt)
+    (cond ((= dt 0) 7) ((= dt 1) 8) ((= dt 2) 2) ((= dt 3) 3) ((= dt 4) 4)
+          ((= dt 5) 5) ((= dt 7) 6) ((= dt 8) 9) ((= dt 9) 1) (t -1)))
+
+  ;; Tells whether a product of nonnegative values still fits in a signed 64-bit field.
+  (def prod-ok (a b) (<= (* a b) 9223372036854775807))
+
+  ;; Computes capped one-dimensional grid blocks, with one block for empty work.
+  (def grid-1d-capped (work bx)
+    (if (or (= work 0) (= bx 0))
+      1
+      (let ((blocks (+ 1 (/ (- work 1) bx))))
+        (cond ((> blocks 131072) 131072) (t blocks)))))
+
+  ;; Caps a scale8 grid at 65535 blocks, as those kernels use a grid-stride loop.
+  (def grid-s8 (n) (if (> n 65535) 65535 n))
+
+  ;; Codes an environment override: exact "0" and "1" count, and nothing else does.
+  (def env-code (s)
+    (cond ((equal s "0") 1) ((equal s "1") 2) (t 0)))
+
+  ;; Reads and codes one environment override through the context.
+  (def (ctx-env-code !e) ((ctx (HbCtx !e)) (name str)) -> any !e
+    (env-code (call ctx 'env (list name))))
+
+  ;; Unloads a module handle when one is present.
+  (def (unload-mod !e) ((ctx (HbCtx !e)) (m any)) -> any !e
+    (if (and m (not (= m 0))) (call ctx 'cu-module-unload (list m)) nil))
+
+  ;; CUDA cast: one module per session context, loaded outside graph capture.
+
+  ;; Lists the six bit-exact cast kernels in function-table order.
+  (def cast-kernel-names ()
+    (list "alien_cr9_cast_f32_bf16" "alien_cr9_cast_f32_f16"
+          "alien_cr9_cast_bf16_f32" "alien_cr9_cast_f16_f32"
+          "alien_cr9_cast_bf16_f16" "alien_cr9_cast_f16_bf16"))
+
+  ;; Maps a source and destination dtype pair to its cast kernel, or -1.
+  (def cast-fn-index (src dst)
+    (cond ((and (= src 0) (= dst 8)) 0) ((and (= src 0) (= dst 7)) 1)
+          ((and (= src 8) (= dst 0)) 2) ((and (= src 7) (= dst 0)) 3)
+          ((and (= src 8) (= dst 7)) 4) ((and (= src 7) (= dst 8)) 5) (t -1)))
+
+  ;; Tells whether the first-class cast kernels are enabled.
+  (def (hopper-blackwell-cast-enabled !e) ((ctx (HbCtx !e))) -> any !e
+    (not (equal (call ctx 'env (list "ALIEN_ML_CUDA_CAST")) "0")))
+
+  ;; Resolves named functions in a module, returning nil at the first miss.
+  (def (module-fns !e) ((ctx (HbCtx !e)) (mod any) (names any) (acc any)) -> any !e
+    (if (null names)
+      (reverse acc)
+      (let ((r (call ctx 'cu-module-get-fn (list mod (car names)))))
+        (if (or (errp r) (= (cdr r) 0))
+          nil
+          (module-fns ctx mod (cdr names) (cons (cdr r) acc))))))
+
+  ;; Loads the cast module for the current context when capture allows it.
+  ;; Failure is quiet here, because callers still own their legacy fallback.
+  (def (hopper-blackwell-cast-ensure !e) ((ctx (HbCtx !e))) -> any !e
+    (let ((st (bag ctx 'cast)))
+      (cond
+        ((not (and (call ctx 'rt-is-cuda nil) (call ctx 'cu-loaded? nil))) nil)
+        ((and st (not (= (get st 'mod) 0)) (= (get st 'ctx) (call ctx 'cu-ctx nil))) t)
+        ((or (call ctx 'cu-capturing? nil)
+             (not (call ctx 'cu-sym? (list "cuModuleLoadDataEx")))
+             (not (call ctx 'cu-sym? (list "cuModuleGetFunction")))
+             (not (call ctx 'cu-sym? (list "cuModuleUnload"))))
+         nil)
+        (t
+         (let ((built (call ctx 'ptx-built? (list "cuda_cast"))))
+           (if (not built)
+             nil
+             (let ((r (call ctx 'cu-module-load (list "cuda_cast"))))
+               (if (or (errp r) (= (cdr r) 0))
+                 nil
+                 (let ((fns (module-fns ctx (cdr r) (cast-kernel-names) nil)))
+                   (if (null fns)
+                     (progn (unload-mod ctx (cdr r)) nil)
+                     (progn
+                       (bag-put ctx 'cast (map 'mod (cdr r) 'ctx (call ctx 'cu-ctx nil)
+                                               'fns fns))
+                       t)))))))))))
+
+  ;; Drops the cast module at shutdown, deferring it if capture is stuck. A poisoned session only forgets it.
+  (def (hopper-blackwell-cast-unbind !e) ((ctx (HbCtx !e))) -> any !e
+    (let ((st (bag ctx 'cast)))
+      (bag-put ctx 'cast nil)
+      (if (and st (not (call ctx 'rt-poisoned? nil)) (not (= (get st 'mod) 0))
+               (= (get st 'ctx) (call ctx 'cu-ctx nil)))
+        (let ((cap (or (call ctx 'cu-capturing? nil) (call ctx 'cu-capture-stuck? nil))))
+          (cond ((and (call ctx 'cu-loaded? nil) (not cap)
+                      (call ctx 'cu-sym? (list "cuModuleUnload")))
+                 (unload-mod ctx (get st 'mod)))
+                (cap (call ctx 'defer-stuck-handle! (list (get st 'mod))))
+                (t nil)))
+        nil)))
+
+  ;; Launches one f32, bf16, or f16 cast, returning ok 1, ok 0, or an error.
+  ;; Eight-element vectors cover aligned work; the scalar tail covers the rest.
+  (def (hopper-blackwell-cast-launch !e) ((ctx (HbCtx !e)) (src any) (dst any) (in-p any)
+                                          (out-p any) (n any)) -> any !e
+    (let ((k (cast-fn-index src dst)))
+      (cond
+        ((or (< k 0) (not (hopper-blackwell-cast-enabled ctx))) (ok 0))
+        ((not (hopper-blackwell-cast-ensure ctx)) (ok 0))
+        ((= n 0) (ok 1))
+        (t
+         (let* ((st (bag ctx 'cast))
+                (aligned (and (= (mod in-p 16) 0) (= (mod out-p 16) 0)))
+                (nvec (if aligned (/ n 8) 0))
+                (rest (- n (* nvec 8)))
+                (work (if (> nvec rest) nvec rest))
+                (rc (call ctx 'launch-ptx!
+                          (list (nth k (get st 'fns)) (grid-1d-capped work 256)
+                                1 1 256 1 1 0 (call ctx 'rt-stream nil)
+                                (list (list 'ptr in-p) (list 'ptr out-p)
+                                      (list 'u64 nvec) (list 'u64 n))))))
+           (if (not (= rc 0))
+             (err "ERR_CUDA" (cat "CUDA cast launch failed: " (str rc)))
+             (progn (call ctx 'cuda-launches++! nil) (ok 1))))))))
+
+  ;; 8-GPU scale kernels: exact slot validation comes before every launch.
+
+  ;; Resolves one tensor handle through the skeleton, or returns nil.
+  (def (tensor !e) ((ctx (HbCtx !e)) (h any)) -> any !e (call ctx 'rt-tensor-get (list h)))
+
+  ;; Returns the larger of two exact integers.
+  (def imax (a b) (if (> a b) a b))
+
+  ;; Computes a slot's byte span from numel, live bytes, and allocation bytes.
+  (def (slot-span !e) ((ctx (HbCtx !e)) (s any)) -> any !e
+    (imax (* (tensorslot-numel s) (dtype-size (tensorslot-dtype s)))
+          (imax (tensorslot-nbytes s)
+                (call-or ctx 'tensor-alloc-bytes (list s) (tensorslot-nbytes s)))))
+
+  ;; Tells whether two live slots overlap, treating bad sizes as overlap.
+  (def (slots-overlap !e) ((ctx (HbCtx !e)) (a any) (b any)) -> any !e
+    (cond
+      ((or (null a) (null b)) nil)
+      ((= (tensorslot-handle a) (tensorslot-handle b)) t)
+      ((or (< (tensorslot-numel a) 0) (< (tensorslot-numel b) 0)
+           (> (* (tensorslot-numel a) (dtype-size (tensorslot-dtype a))) 18446744073709551615)
+           (> (* (tensorslot-numel b) (dtype-size (tensorslot-dtype b))) 18446744073709551615))
+       t)
+      (t
+       (let* ((alen (slot-span ctx a)) (blen (slot-span ctx b))
+              (a0 (tensorslot-dev-ptr a)) (b0 (tensorslot-dev-ptr b))
+              (umax 18446744073709551615)
+              (a1 (if (<= a0 (- umax alen)) (+ a0 alen) umax))
+              (b1 (if (<= b0 (- umax blen)) (+ b0 blen) umax)))
+         (and (not (= alen 0)) (not (= blen 0)) (< a0 b1) (< b0 a1))))))
+
+  ;; Tells whether any named slot pair overlaps.
+  (def (any-overlap !e) ((ctx (HbCtx !e)) (ss any) (pairs any)) -> any !e
+    (lany (lambda (p) (slots-overlap ctx (nth (nth 0 p) ss) (nth (nth 1 p) ss))) pairs))
+
+  ;; Plans SCALE8_ADD_INPLACE, including its vectorized f32 route.
+  (def (s8-plan-add !e) ((ctx (HbCtx !e)) (ss any) (a any)) -> any !e
+    (let ((n (nth 0 a)) (s0 (nth 0 ss)) (s1 (nth 1 ss)))
+      (cond
+        ((< n 0) (map 'rc -2))
+        ((or (null s0) (null s1)) (map 'rc -1))
+        (t
+         (let* ((dt (tensorslot-dtype s0)) (es (dtype-size dt)))
+           (cond
+             ((or (not (tensorslot-is-cuda s0)) (not (tensorslot-is-cuda s1))
+                  (not (= dt (tensorslot-dtype s1))) (and (not (= dt 0)) (not (= dt 8)))
+                  (< (tensorslot-numel s0) n) (< (tensorslot-numel s1) n)
+                  (and (> es 1) (or (not (= (mod (tensorslot-dev-ptr s0) es) 0))
+                                    (not (= (mod (tensorslot-dev-ptr s1) es) 0)))))
+              (map 'rc -2))
+             ((slots-overlap ctx s0 s1) (map 'rc -3))
+             ((= n 0) (map 'rc 0 'empty t))
+             (t
+              (let* ((v4 (and (= dt 0) (= (mod n 4) 0)
+                              (= (mod (tensorslot-dev-ptr s0) 16) 0)
+                              (= (mod (tensorslot-dev-ptr s1) 16) 0)))
+                     (cnt (if v4 (/ n 4) n)))
+                (map 'rc 0 'fn (cond ((= dt 8) 4) (v4 6) (t 3))
+                     'gx (grid-s8 (+ (/ (- cnt 1) 256) 1)) 'bx 256 'cnt cnt)))))))))
+
+  ;; Plans RING_ATTN_MERGE for f32, bf16, and vectorized bf16 blocks.
+  (def (s8-plan-merge !e) ((ctx (HbCtx !e)) (ss any) (a any)) -> any !e
+    (let ((rows (nth 0 a)) (d (nth 1 a)))
+      (cond
+        ((or (<= rows 0) (<= d 0)) (map 'rc -4))
+        ((lany (lambda (s) (null s)) ss) (map 'rc -1))
+        ((or (> (* rows d) 9223372036854775807)
+             (let* ((need (* rows d)) (ob (nth 2 ss)) (odt (tensorslot-dtype ob)))
+               (or (lany (lambda (s) (not (tensorslot-is-cuda s))) ss)
+                   (not (= (tensorslot-dtype (nth 0 ss)) 0))
+                   (not (= (tensorslot-dtype (nth 1 ss)) 0))
+                   (not (= (tensorslot-dtype (nth 3 ss)) 0))
+                   (and (not (= odt 0)) (not (= odt 8)))
+                   (< (tensorslot-numel (nth 0 ss)) need)
+                   (< (tensorslot-numel ob) need)
+                   (< (tensorslot-numel (nth 1 ss)) rows)
+                   (< (tensorslot-numel (nth 3 ss)) rows)
+                   (not (= (mod (tensorslot-dev-ptr (nth 0 ss)) 4) 0))
+                   (not (= (mod (tensorslot-dev-ptr (nth 1 ss)) 4) 0))
+                   (not (= (mod (tensorslot-dev-ptr (nth 3 ss)) 4) 0))
+                   (not (= (mod (tensorslot-dev-ptr ob) (if (= odt 8) 2 4)) 0))
+                   (any-overlap ctx ss (list (list 0 1) (list 0 2) (list 0 3)
+                                             (list 1 2) (list 1 3))))))
+         (map 'rc -2))
+        (t
+         (let* ((odt (tensorslot-dtype (nth 2 ss)))
+                (v4 (and (= odt 8) (= (mod d 4) 0)
+                         (= (mod (tensorslot-dev-ptr (nth 0 ss)) 16) 0)
+                         (= (mod (tensorslot-dev-ptr (nth 2 ss)) 8) 0))))
+           (if v4
+             (map 'rc 0 'fn 7 'gx (grid-s8 (+ (/ (- rows 1) 4) 1)) 'bx 128)
+             (map 'rc 0 'fn (if (= odt 8) 1 0) 'gx (grid-s8 rows)
+                  'bx (cond ((<= d 32) 32) ((<= d 64) 64) (t 128)))))))))
+
+  ;; Plans RING_ATTN_LSE_TO_NORM; the bf16 token is validated, then sent as zero.
+  (def (s8-plan-lse !e) ((ctx (HbCtx !e)) (ss any) (a any)) -> any !e
+    (let ((rows (nth 0 a)) (s0 (nth 0 ss)) (s1 (nth 1 ss)))
+      (cond
+        ((or (<= rows 0) (and (not (= (nth 1 a) 0)) (not (= (nth 1 a) 1)))) (map 'rc -4))
+        ((or (null s0) (null s1)) (map 'rc -1))
+        ((or (> (* rows 2) 9223372036854775807)
+             (not (tensorslot-is-cuda s0)) (not (tensorslot-is-cuda s1))
+             (not (= (tensorslot-dtype s0) 0)) (not (= (tensorslot-dtype s1) 0))
+             (not (= (mod (tensorslot-dev-ptr s0) 4) 0))
+             (not (= (mod (tensorslot-dev-ptr s1) 8) 0))
+             (slots-overlap ctx s0 s1)
+             (< (tensorslot-numel s0) rows) (< (tensorslot-numel s1) (* rows 2)))
+         (map 'rc -2))
+        (t (map 'rc 0 'fn 2 'gx (grid-s8 (+ (/ (- rows 1) 256) 1)) 'bx 256)))))
+
+  ;; Plans RING_ATTN_SLICE_SEQ as 32-bit words across sequence slices.
+  (def (s8-plan-slice !e) ((ctx (HbCtx !e)) (ss any) (a any)) -> any !e
+    (let* ((bh (nth 0 a)) (s-src (nth 1 a)) (s-dst (nth 2 a)) (so (nth 3 a))
+           (do (nth 4 a)) (cnt (nth 5 a)) (d (nth 6 a))
+           (s0 (nth 0 ss)) (s1 (nth 1 ss)))
+      (cond
+        ((or (<= bh 0) (<= s-src 0) (<= s-dst 0) (< so 0) (< do 0) (<= cnt 0) (<= d 0)
+             (> cnt s-src) (> so (- s-src cnt)) (> cnt s-dst) (> do (- s-dst cnt)))
+         (map 'rc -4))
+        ((or (null s0) (null s1)) (map 'rc -1))
+        (t
+         (let ((es (dtype-size (tensorslot-dtype s0))))
+           (cond
+             ((or (not (tensorslot-is-cuda s0)) (not (tensorslot-is-cuda s1))
+                  (slots-overlap ctx s0 s1)
+                  (not (= (tensorslot-dtype s0) (tensorslot-dtype s1))) (= es 0)
+                  (not (= (mod (tensorslot-dev-ptr s0) 4) 0))
+                  (not (= (mod (tensorslot-dev-ptr s1) 4) 0))
+                  (not (= (mod (* d es) 4) 0))
+                  (> (* (* bh s-src) d) 9223372036854775807)
+                  (> (* (* bh s-dst) d) 9223372036854775807)
+                  (< (tensorslot-numel s0) (* (* bh s-src) d))
+                  (< (tensorslot-numel s1) (* (* bh s-dst) d)))
+              (map 'rc -2))
+             ((> (* (* bh cnt) (/ (* d es) 4)) 18446744073709551615) (map 'rc -5))
+             (t
+              (let* ((dw (/ (* d es) 4)) (tot (* (* bh cnt) dw)))
+                (map 'rc 0 'fn 5 'gx (grid-s8 (+ (/ (- tot 1) 256) 1))
+                     'bx 256 'dw dw)))))))))
+
+  ;; Lists scale8 kernels in function-table order.
+  (def s8-kernel-names ()
+    (list "scale8_ring_merge_f32" "scale8_ring_merge_bf16" "scale8_ring_lse_to_norm"
+          "scale8_add_f32" "scale8_add_bf16" "scale8_slice_seq"
+          "scale8_add_f32_v4" "scale8_ring_merge_bf16_v4"))
+
+  ;; Loads the scale8 module for the current context, with exact wire errors.
+  (def (hopper-blackwell-scale8-ensure !e) ((ctx (HbCtx !e))) -> any !e
+    (let ((st (bag ctx 'scale8)))
+      (cond
+        ((not (and (call ctx 'rt-is-cuda nil) (call ctx 'cu-loaded? nil)))
+         (err "ERR_NO_CUDA" "8-GPU scale verbs require a CUDA session"))
+        ((and st (not (= (get st 'mod) 0)) (= (get st 'ctx) (call ctx 'cu-ctx nil)))
+         (ok t))
+        ((call ctx 'cu-capturing? nil)
+         (err "ERR_CAPTURE" "run SCALE8_PREPARE before CUDA Graph capture"))
+        (t
+         (if (and st (call ctx 'cu-sym? (list "cuModuleUnload")))
+           (unload-mod ctx (get st 'mod)) nil)
+         (bag-put ctx 'scale8 nil)
+         (let ((built (call ctx 'ptx-built? (list "scale8"))))
+           (if (not built)
+             (err "ERR_NO_CUDA" "scale8: built without generated PTX overlay")
+             (s8-load-module ctx)))))))
+
+  ;; Loads scale8 PTX and resolves all eight symbols before publishing the module.
+  (def (s8-load-module !e) ((ctx (HbCtx !e))) -> any !e
+    (let ((r (call ctx 'cu-module-load (list "scale8"))))
+      (if (or (errp r) (= (cdr r) 0))
+        (err "ERR_CUDA" (cat "cuModuleLoadDataEx(scale8) failed: "
+                             (str (if (errp r) (cdr r) 0))))
+        (s8-load-fns ctx (cdr r) (s8-kernel-names) nil))))
+
+  ;; Resolves scale8 symbols one by one so a miss can name the exact symbol.
+  (def (s8-load-fns !e) ((ctx (HbCtx !e)) (mod any) (names any) (acc any)) -> any !e
+    (if (null names)
+      (progn (bag-put ctx 'scale8 (map 'mod mod 'ctx (call ctx 'cu-ctx nil)
+                                       'fns (reverse acc)))
+             (ok t))
+      (let ((r (call ctx 'cu-module-get-fn (list mod (car names)))))
+        (if (or (errp r) (= (cdr r) 0))
+          (progn (if (call ctx 'cu-sym? (list "cuModuleUnload"))
+                   (unload-mod ctx mod) nil)
+                 (err "ERR_CUDA" (cat "cuModuleGetFunction(" (car names) ") failed")))
+          (s8-load-fns ctx mod (cdr names) (cons (cdr r) acc))))))
+
+  ;; Releases the scale8 module, deferring it while capture blocks the driver. A poisoned session only forgets it.
+  (def (hopper-blackwell-scale8-shutdown !e) ((ctx (HbCtx !e))) -> any !e
+    (let ((st (bag ctx 'scale8)))
+      (bag-put ctx 'scale8 nil)
+      (if (and st (not (call ctx 'rt-poisoned? nil)) (not (= (get st 'mod) 0)))
+        (let ((cap (or (call ctx 'cu-capturing? nil) (call ctx 'cu-capture-stuck? nil))))
+          (cond ((and (call ctx 'rt-is-cuda nil) (call ctx 'cu-loaded? nil) (not cap)
+                      (call ctx 'cu-sym? (list "cuModuleUnload")))
+                 (unload-mod ctx (get st 'mod)))
+                (cap (call ctx 'defer-stuck-handle! (list (get st 'mod))))
+                (t nil)))
+        nil)))
+
+  ;; Ensures the module, launches one scale8 kernel, and marks graph failure.
+  (def (s8-launch !e) ((ctx (HbCtx !e)) (plan any) (args any) (what any)) -> any !e
+    (let ((e (hopper-blackwell-scale8-ensure ctx)))
+      (if (errp e)
+        e
+        (let* ((st (bag ctx 'scale8))
+               (rc (call ctx 'launch-ptx!
+                         (list (nth (get plan 'fn) (get st 'fns)) (get plan 'gx) 1 1
+                               (get plan 'bx) 1 1 0 (call ctx 'rt-stream nil) args))))
+          (if (not (= rc 0))
+            (progn (call ctx 'cgraph-mark-failed! nil)
+                   (err "ERR_CUDA" (cat what " launch failed: " (str rc))))
+            (progn (call ctx 'cuda-launches++! nil) (ok t)))))))
+
+  ;; Builds kernel arguments for one validated scale8 operation.
+  (def s8-kargs ((op any) (ss any) (a any) (plan any)) -> any
+    (let ((ps (lmap (lambda (s) (list 'ptr (tensorslot-dev-ptr s))) ss)))
+      (cond
+        ((= op 1) (append ps (list (list 'u64 (get plan 'cnt)))))
+        ((= op 2) (append ps (list (list 'u64 (nth 0 a))
+                                   (list 'u32 (mod (nth 1 a) 4294967296)))))
+        ((= op 3) (append ps (list (list 'u64 (nth 0 a)) (list 'u32 0))))
+        (t (append ps (list (list 'u64 (nth 0 a)) (list 'u64 (nth 1 a))
+                            (list 'u64 (nth 2 a)) (list 'u64 (nth 3 a))
+                            (list 'u64 (nth 4 a)) (list 'u64 (nth 5 a))
+                            (list 'u64 (get plan 'dw))))))))
+
+  ;; Validates and launches scale8 operations 1 through 4.
+  ;; An empty in-place add succeeds before module loading, as it always has.
+  (def (s8-exec-ptx !e) ((ctx (HbCtx !e)) (op any) (hs any) (a any) (what any)) -> any !e
+    (let* ((ss (lmap (lambda (h) (tensor ctx h)) hs))
+           (plan (cond ((= op 1) (s8-plan-add ctx ss a))
+                       ((= op 2) (s8-plan-merge ctx ss a))
+                       ((= op 3) (s8-plan-lse ctx ss a))
+                       (t (s8-plan-slice ctx ss a))))
+           (rc (get plan 'rc)))
+      (cond
+        ((< rc 0)
+         (err (cond ((= rc -4) "ERR_PARSE") ((= rc -1) "ERR_STALE_HANDLE")
+                    (t "ERR_INVALID_ARG"))
+              (if (= rc -1)
+                  (cat what ": stale handle")
+                  (cat what ": invalid args, dtype, alignment, or aliasing"))))
+        ((and (= op 1) (get plan 'empty)) (ok t))
+        (t (s8-launch ctx plan (s8-kargs op ss a plan) what)))))
+
+  ;; Adds one tensor into another for MoE gradient accumulation.
+  (def (hopper-blackwell-scale8-add-inplace !e) ((ctx (HbCtx !e)) (dst any) (src any) (n any)) -> any !e
+    (s8-exec-ptx ctx 1 (list dst src) (list n) "SCALE8_ADD_INPLACE"))
+
+)

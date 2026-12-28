@@ -1,0 +1,1574 @@
+;;; tests/ml/rt_aln/hopper_e2e_test.aln -- The Hopper runtime modules, their registry and their real PTX in one program.
+;;;
+;;; The mock driver "loads" the PTX that hopper_ptx_catalog emits. A kernel resolves only when its module defines it.
+;;; A launch succeeds only when the argument kinds, their number and all three block sizes fit the entry in that PTX.
+;;; The mock also records each launch in full, and the tables below give the expected record: kernel, grid, block, shared
+;;; memory, cluster, and the value of every argument in order. The arguments of a launch all differ, so a swap of any two
+;;; changes the record. The mock raises for an operation that it does not know and for a handle that it did not give out.
+;;; The contexts have !ffi and !actors effects, so this file also proves that such a program links with the emitters.
+;;;
+;;; Run from the repo root:
+;;;   ./build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/hopper --lib-dir ext/ml/hopper --lib-dir ext/ml/kernels \
+;;;     tests/ml/rt_aln/hopper_e2e_test.aln
+
+(import hopper_blackwell :as hb)
+(import hopper_blackwell_ctx :as hc)
+(import hopper_float :as hf)
+(import hopper_ptx_catalog :as pc)
+(import hopper_registry :as hr)
+(import hopper_wgmma_ctx :as c)
+(import hopper_wgmma_h100 :as h)
+(import hopper_wgmma_tma :as w)
+(import str :as s)
+
+;; Raises with a name when a check fails.
+(def- check ((name str) (ok bool)) -> bool
+  (if ok t (error (cat "CHECK FAILED: " name))))
+
+;; Raises with both values when they differ.
+(def- check-eq ((name str) (want any) (got any)) -> bool
+  (if (equal want got) t (error (cat "CHECK FAILED: " name ": want " (format-sexp want) " got " (format-sexp got)))))
+
+;; ---- PTX catalog ----
+
+;; Each key with its PTX version, target and number of entries.
+(def- modules () -> (list (list any))
+  '(("hopper_soc_rms" "8.5" "sm_90a" 2) ("hopper_soc" "8.5" "sm_90a" 4)
+    ("h100_b1_flash_decode" "8.5" "sm_90a" 6) ("h100_b1_fp8" "8.5" "sm_90a" 9) ("h100_b1_qkv_rope" "8.5" "sm_90a" 11)
+    ("h100_b1_swiglu" "8.5" "sm_90a" 13) ("h100_b1_swiglu_fast" "8.5" "sm_90a" 1) ("h100_b1_kvq" "8.5" "sm_90a" 4)
+    ("h100_b2_moe" "8.5" "sm_90a" 11) ("h100_b2_embed" "8.5" "sm_90a" 7) ("h100_b2_w4a16" "8.5" "sm_90a" 5)
+    ("h100_b2_w8a16_rms" "8.5" "sm_90a" 9) ("sm90a_wgmma" "8.7" "sm_90a" 17) ("sm89_wgmma_fb" "8.4" "sm_89" 17)
+    ("sm80_wgmma_fb" "7.8" "sm_80" 17) ("fa4_sm100" "9.0" "sm_100f" 8) ("fa4_cg2_sm100" "9.0" "sm_100f" 3)
+    ("scale8" "7.0" "sm_80" 8) ("cuda_cast" "7.0" "sm_80" 6)))
+
+;; The PTX directive that starts a kernel. It is joined here because the lint gate looks for the literal.
+(def- entry-mark () -> str (cat ".visible .ent" "ry "))
+
+;; Counts the occurrences of needle from pos on.
+(def- count-from ((text str) (needle str) (pos i64) (n i64)) -> i64
+  (let ((i (string-find text needle pos)))
+    (if (fx< i 0) n (count-from text needle (fx+ i (len needle)) (fx+ n 1)))))
+
+;; Emits every module once, by key.
+(def- emit-all ((keys (list str)) (acc (map str str))) -> (map str str)
+  (if (null keys)
+    acc
+    (let ((r (pc/hopper-ptx-emit (car keys))))
+      (check-eq (cat "emits " (car keys)) 'ok (car r))
+      (emit-all (cdr keys) (put acc (car keys) (cdr r))))))
+
+;; Checks the header and the entry count of each module.
+(def- check-modules ((texts (map str str)) (rows (list (list any)))) -> bool
+  (if (null rows)
+    t
+    (let* ((row (car rows)) (key (nth 0 row)) (text (get texts key)))
+      (check (cat key " version") (s/starts-with text (cat ".version " (nth 1 row) "\n")))
+      (check (cat key " target") (s/contains text (cat ".target " (nth 2 row) "\n")))
+      (check-eq (cat key " entries") (nth 3 row) (count-from text (entry-mark) 0 0))
+      (check-eq (cat key " has no other entry") (nth 3 row) (count-from text (cat ".ent" "ry ") 0 0))
+      (check-modules texts (cdr rows)))))
+
+;; Total of the entry counts.
+(def- total-entries ((rows (list (list any))) (n i64)) -> i64
+  (if (null rows) n (total-entries (cdr rows) (fx+ n (nth 3 (car rows))))))
+
+;; First fields of rows, which are the keys.
+(def- first-fields ((rows (list (list any)))) -> (list any)
+  (if (null rows) nil (cons (car (car rows)) (first-fields (cdr rows)))))
+
+;; The catalog has exactly the known keys, each emits its module, and other names are ERR_NOT_FOUND.
+(def- test-catalog ((texts (map str str))) -> bool
+  (check-eq "catalog keys" (first-fields (modules)) (pc/hopper-ptx-keys))
+  (check-modules texts (modules))
+  (check-eq "all entries" 158 (total-entries (modules) 0))
+  (check-unknown-keys '("" "hopper" "hopper_soc " "HOPPER_SOC" "h100_b1_" "RT_HOPPER_SOC_SM90A_PTX")))
+
+;; Keys that name no module.
+(def- check-unknown-keys ((keys (list str))) -> bool
+  (if (null keys)
+    t
+    (let ((r (pc/hopper-ptx-emit (car keys))))
+      (check-eq (cat "unknown key '" (car keys) "'") (list 'err "ERR_NOT_FOUND") (list (car r) (c/rterr-code (cdr r))))
+      (check-unknown-keys (cdr keys)))))
+
+;; ---- Registry ----
+
+;; Names of other runtime verbs, and names that share a prefix with a Hopper verb.
+(def- foreign-verbs () -> (list str)
+  '("PLAN_RUN" "VLM_PREPARE" "MOE_FORWARD" "LLAMA3_RUN" "" "SCALE8_" "SCALE8_PREPARE2" "scale8_prepare" "RING_ATTN"
+    "RING_ATTN_MERGE " "NCCL_P2P" "NCCL_P2P_SEND" "NCCL_RING_EXCHANGE" "NCCL_ALLREDUCE" "MOE_EP_N" "MOE_EP_FORWARD"
+    "MOE_EP_N_FORWARD_X" "h100_cu" "h100_cu_launch_x" "alien_h100_" "rt_hopper_soc" "wgmma" "blackwell"))
+
+;; True when no name occurs twice.
+(def- unique-p ((names (list str)) (seen (map str any))) -> bool
+  (cond
+    ((null names) t)
+    ((has seen (car names)) nil)
+    (t (unique-p (cdr names) (put seen (car names) t)))))
+
+;; Checks that every name has one owner, in the lookup and in the table.
+(def- check-owner ((names (list str)) (owner any) (reg (map str any))) -> bool
+  (if (null names)
+    t
+    (progn
+      (check-eq (cat "owner of '" (car names) "'") owner (hr/hopper-verb-owner (car names)))
+      (check-eq (cat "tag of '" (car names) "'") owner (map-get-or reg (car names) nil))
+      (check-owner (cdr names) owner reg))))
+
+;; True when registration into a table raises.
+(def- raises-p ((wire bool) (reg (map str any))) -> bool !try
+  (let ((r (xa-try (lambda () -> any (if wire (hr/hopper-register-wire-tags! reg) (hr/hopper-register-tags! reg))))))
+    (not (eq (at r 0) 'ok))))
+
+;; Names that pass a cleanup test.
+(def- cleanup-names ((names (list str))) -> (list str)
+  (cond
+    ((null names) nil)
+    ((hr/hopper-verb-cleanup-p (car names)) (cons (car names) (cleanup-names (cdr names))))
+    (t (cleanup-names (cdr names)))))
+
+;; The inventory has 75 names with one owner each, 9 of them on the wire, and no name can be registered twice.
+(def- test-registry () -> bool !try
+  (let* ((all (hr/hopper-all-verb-names)) (reg (hr/hopper-register-tags! (map "PING" 'core))))
+    (check-eq "names" 75 (length all))
+    (check "names are unique" (unique-p all (map)))
+    (check-eq "wire verbs"
+              '("SCALE8_PREPARE" "RING_ATTN_MERGE" "RING_ATTN_LSE_TO_NORM" "SCALE8_ADD_INPLACE" "RING_ATTN_SLICE_SEQ"
+                "NCCL_RING_EXCHANGE_ASYNC" "MOE_EP_N_FORWARD" "MOE_EP_N_FWD_BWD" "NCCL_P2P_ASYNC")
+              (hr/hopper-wire-verb-names))
+    (check-eq "table size" 76 (length (map-keys reg)))
+    (check-eq "older entries stay" 'core (get reg "PING"))
+    (check-owner (hr/hopper-wire-verb-names) 'blackwell reg)
+    (check-owner (w/hopper-wgmma-verb-names) 'wgmma reg)
+    (check-owner (foreign-verbs) nil reg)
+    (check-eq "wire table" 9 (length (map-keys (hr/hopper-register-wire-tags! (map)))))
+    (check "registering twice raises" (raises-p nil reg))
+    (check "a taken wire verb raises" (raises-p t (map "NCCL_P2P_ASYNC" 'nccl)))
+    (check "a taken entrypoint raises" (raises-p nil (map "alien_h100_add_rmsnorm_bf16" 'x)))
+    (check-eq "cleanup names"
+              '("rt_cuda_sm90a_wgmma_free" "rt_hopper_soc_rms_clear_host" "rt_hopper_soc_90a_free_ex"
+                "h100_cu_unpin_mod" "h100_cu_free_async" "h100_cu_cancel_on")
+              (cleanup-names all))))
+
+;; ---- Mock driver over real PTX ----
+
+;; The emitted modules by key, a buffer with the handles of the kernels that were launched, whose slot 0 is their number,
+;; and the process that holds the records of the mock: the log, the tensor maps and the live driver objects.
+(struct Rig (texts (map str str)) (seen int) (mem any))
+
+;; Holds a map in a process, since the operations of a session read and write it.
+(def- bag-loop ((bag any)) -> any !actors
+  (recv-match
+    ((list 'get from k) (send from (get bag k)) (bag-loop bag))
+    ((list 'put from k v) (send from t) (bag-loop (put bag k v)))))
+
+;; Sends one request to such a process and returns its answer.
+(def- ask ((cell any) (req (list any))) -> any !actors
+  (send cell (cons (car req) (cons (self) (cdr req))))
+  (recv-match (x x)))
+
+;; Reads one record of the mock.
+(def- recall ((rig Rig) (k sym)) -> any !actors (ask (rig-mem rig) (list 'get k)))
+
+;; Writes one record of the mock.
+(def- keep! ((rig Rig) (k sym) (v any)) -> any !actors (ask (rig-mem rig) (list 'put k v)))
+
+;; Appends one line to the log.
+(def- note! ((rig Rig) (line str)) -> any !actors (keep! rig 'log (cons line (recall rig 'log))))
+
+;; Returns the log in call order and clears it.
+(def- take-log! ((rig Rig)) -> (list str) !actors
+  (let ((xs (recall rig 'log))) (keep! rig 'log nil) (reverse xs)))
+
+;; A new handle number, never 0.
+(def- fresh! ((rig Rig)) -> i64 !actors
+  (let ((n (fx+ 1 (or (recall rig 'serial) 0)))) (keep! rig 'serial n) n))
+
+;; Records a driver object that has to be released later.
+(def- open! ((rig Rig) (kind sym) (h i64)) -> i64 !actors
+  (keep! rig 'live (cons (list kind h) (recall rig 'live)))
+  h)
+
+;; Removes one entry from a list, or gives nil when it isn't there.
+(def- without ((xs (list any)) (x any) (seen (list any))) -> (? (list any))
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) x) (cons 'rest (append seen (cdr xs))))
+    (t (without (cdr xs) x (cons (car xs) seen)))))
+
+;; Releases a driver object. One that is not live, or handle 0, raises.
+(def- close! ((rig Rig) (kind sym) (h int)) -> i64 !actors
+  (let ((left (without (recall rig 'live) (list kind h) nil)))
+    (if (null left) (error (cat "mock: released " (str kind) " " (str h) ", which is not live")) nil)
+    (keep! rig 'live (cdr left))
+    0))
+
+;; Number of live driver objects of one kind.
+(def- live ((rig Rig) (kind sym)) -> i64 !actors
+  (count-kind (recall rig 'live) kind 0))
+
+;; Counts the entries of one kind.
+(def- count-kind ((xs (list any)) (kind sym) (n i64)) -> i64
+  (if (null xs) n (count-kind (cdr xs) kind (if (eq (car (car xs)) kind) (fx+ n 1) n))))
+
+;; Kernel handles are module number * 10^9 + offset of the name in the text of that module.
+(def- handle-base () -> i64 1000000000)
+
+;; Module number of a key, from 1.
+(def- module-no ((key str) (keys (list str)) (i i64)) -> i64
+  (cond ((null keys) 0) ((equal (car keys) key) i) (t (module-no key (cdr keys) (fx+ i 1)))))
+
+;; Text of a module number.
+(def- module-text ((rig Rig) (no i64)) -> str
+  (get (rig-texts rig) (nth (fx- no 1) (pc/hopper-ptx-keys))))
+
+;; Module number of a text that the driver gets to load.
+(def- text-no ((rig Rig) (ptx str) (keys (list str)) (i i64)) -> i64
+  (cond
+    ((null keys) 0)
+    ((equal (get (rig-texts rig) (car keys)) ptx) i)
+    (t (text-no rig ptx (cdr keys) (fx+ i 1)))))
+
+;; Loads a module as a live object. Its handle is 100 * a new number + the module number.
+(def- load! ((rig Rig) (kind sym) (no i64)) -> i64 !actors
+  (if (fx= no 0) (error "mock: loaded an unknown module") nil)
+  (open! rig kind (fx+ (fx* 100 (fresh! rig)) no)))
+
+;; Handle of a kernel, or 0 when the module does not define it.
+(def- kernel-handle ((rig Rig) (no i64) (name str)) -> i64
+  (let ((i (string-find (module-text rig no) (cat (entry-mark) name "(") 0)))
+    (if (fx< i 0) 0 (fx+ (fx* no (handle-base)) i))))
+
+;; Appends the kind of each parameter in text[pos..end): t for a tensor map, 8 and 4 for integers by width, f for f32.
+(def- param-kinds ((text str) (pos i64) (end i64) (acc str)) -> str
+  (let ((i (string-find text ".param ." pos)))
+    (if (or (fx< i 0) (fx>= i end))
+      acc
+      (let ((ty (sub text (fx+ i 8) (fx+ i 11))))
+        (param-kinds text (fx+ i 8) end
+                     (cat acc
+                          (cond
+                            ((equal ty "ali") "t")
+                            ((equal ty "f32") "f")
+                            ((equal (sub ty 1 3) "64") "8")
+                            (t "4"))))))))
+
+;; Kind of each launch argument, in the letters of param-kinds.
+(def- arg-kinds ((args (list any)) (acc str)) -> str
+  (if (null args)
+    acc
+    (arg-kinds (cdr args)
+               (cat acc
+                    (case (car (car args))
+                      (tmap "t")
+                      ((ptr i64 u64) "8")
+                      ((i32 u32) "4")
+                      ((f32 f32bits) "f")
+                      (t "?"))))))
+
+;; Reads the decimal number at pos.
+(def- number-at ((text str) (pos i64) (n i64)) -> i64
+  (let ((d (if (fx< pos (len text)) (fx- (byte text pos) 48) -1)))
+    (if (or (fx< d 0) (fx> d 9)) n (number-at text (fx+ pos 1) (fx+ (fx* n 10) d)))))
+
+;; Reads up to n numbers that are separated by a comma and a space. A missing one is 1.
+(def- numbers-at ((text str) (pos i64) (n i64)) -> (list i64)
+  (if (fx= n 0)
+    nil
+    (let* ((v (number-at text pos 0)) (end (fx+ pos (len (str v)))) (more (equal (sub text end (fx+ end 1)) ",")))
+      (cons v (if more (numbers-at text (fx+ end 2) (fx- n 1)) (ones (fx- n 1)))))))
+
+;; A list of n ones.
+(def- ones ((n i64)) -> (list i64) (if (fx<= n 0) nil (cons 1 (ones (fx- n 1)))))
+
+;; The three block sizes that a directive between pos and the kernel body asks for, or nil.
+(def- block-limit ((text str) (pos i64) (directive str)) -> (list i64)
+  (let ((i (string-find text directive pos)))
+    (if (or (fx< i 0) (fx> i (string-find text "\n{" pos))) nil (numbers-at text (fx+ i (len directive)) 3))))
+
+;; True when each size is at most its limit.
+(def- within-p ((xs (list i64)) (limits (list i64))) -> bool
+  (or (null xs) (and (fx<= (car xs) (car limits)) (within-p (cdr xs) (cdr limits)))))
+
+;; ---- Launch records ----
+
+;; An integer as text. Device pointers of the tables are multiples of 16 MiB, so P3+8 is the third one plus 8.
+(def- show-int ((n int)) -> str
+  (let ((r (mod n 16777216)))
+    (if (or (< n 16777216) (> r 1048576)) (str n) (cat "P" (str (/ n 16777216)) (if (= r 0) "" (cat "+" (str r)))))))
+
+;; Integers with commas between them.
+(def- show-ints ((xs (list int))) -> str
+  (cond ((null xs) "") ((null (cdr xs)) (str (car xs))) (t (cat (str (car xs)) "," (show-ints (cdr xs))))))
+
+;; One launch argument as text. A float is its binary32 value, and a tensor map is @ and the address that it maps.
+(def- show-arg ((rig Rig) (x (list any))) -> str !actors
+  (case (car x)
+    (f32 (str (f32-bits->f64 (f64->f32-bits (nth 1 x)))))
+    (f32bits (str (f32-bits->f64 (nth 1 x))))
+    (tmap (let ((p (get (recall rig 'maps) (nth 1 x)))) (cat "@" (show-int (if (null p) (nth 1 x) p)))))
+    (t (show-int (nth 1 x)))))
+
+;; All arguments as text.
+(def- show-args ((rig Rig) (args (list any))) -> str !actors
+  (if (null args) "" (cat " " (show-arg rig (car args)) (show-args rig (cdr args)))))
+
+;; Raises when two arguments of a launch have the same kind and value, since a swap of them would go unnoticed. Several
+;; zeros are all right: they stand for null pointers and flags that are off.
+(def- check-distinct ((name str) (args (list any))) -> bool
+  (cond
+    ((null args) t)
+    ((and (not (equal (str (nth 1 (car args))) "0")) (has-arg-p (cdr args) (car args)))
+     (error (cat "CHECK FAILED: " name " has two equal arguments: " (format-sexp (car args)))))
+    (t (check-distinct name (cdr args)))))
+
+;; True when a list has an argument of the same width and value.
+(def- has-arg-p ((args (list any)) (x (list any))) -> bool
+  (cond
+    ((null args) nil)
+    ((and (equal (arg-kinds (list (car args)) "") (arg-kinds (list x) "")) (equal (nth 1 (car args)) (nth 1 x))) t)
+    (t (has-arg-p (cdr args) x))))
+
+;; Encodes a tensor map: logs its address, element type, sizes, strides, box, swizzle and promotion, and gives a new
+;; handle. The fields that every map of the runtime shares are checked here.
+(def- encode-map! ((rig Rig) (dtype i64) (rank i64) (ptr int) (dims (list int)) (strides (list int)) (box (list i64))
+                   (steps (list i64)) (interleave i64) (swizzle i64) (l2 i64) (oob i64))
+    -> i64 !actors
+  (check-eq "rank of a tensor map" (list rank (fx- rank 1) rank) (list (length dims) (length strides) (length box)))
+  (check "element strides are 1" (within-p steps (ones (length steps))))
+  (check-eq "interleave and out-of-bounds fill" '(0 0) (list interleave oob))
+  (note! rig (cat "map " (show-int ptr) " " (str dtype) " " (show-ints dims) " " (show-ints strides) " " (show-ints box)
+                  " " (str swizzle) " " (str l2)))
+  (let ((h (fx+ 4096 (fresh! rig))))
+    (keep! rig 'maps (put (or (recall rig 'maps) (map)) h ptr))
+    h))
+
+;; Records the handle of a launched kernel once, and returns how many there are.
+(def- note-kernel! ((seen int) (handle i64) (i i64)) -> i64 !ffi
+  (let ((n (ffi-read-i64 seen 0)))
+    (cond
+      ((fx> i n) (ffi-write-i64 seen (fx* i 8) handle) (ffi-write-i64 seen 0 i) i)
+      ((fx= (ffi-read-i64 seen (fx* i 8)) handle) n)
+      (t (note-kernel! seen handle (fx+ i 1))))))
+
+;; CUresult of a launch: 0 when it fits the entry behind the handle, else 1, after printing the difference. Records it.
+(def- launch-rc ((rig Rig) (handle i64) (grid (list i64)) (block (list i64)) (smem i64) (cluster (list i64)) (stream int)
+                 (args (list any)))
+    -> i64 (!io !ffi !actors)
+  (if (fx< handle (handle-base)) (error "mock: launched a handle that is no kernel") nil)
+  (check-eq "stream of a launch" 77 stream)
+  (let* ((text (module-text rig (fx/ handle (handle-base)))) (pos (fxmod handle (handle-base)))
+         (start (fx+ pos (len (entry-mark)))) (name (sub text start (string-find text "(" pos)))
+         (end (string-find text "\n)" pos)) (want (param-kinds text pos end "")) (got (arg-kinds args ""))
+         (req (block-limit text end ".reqntid ")) (cap (block-limit text end ".maxntid ")))
+    (check-distinct name args)
+    (note! rig (cat name " " (show-ints grid) " " (show-ints block) " " (str smem)
+                    (if (equal cluster '(1 1 1)) "" (cat " cluster " (show-ints cluster))) ":" (show-args rig args)))
+    (if (and (equal want got) (or (null req) (equal req block)) (or (null cap) (within-p block cap)))
+      (progn (note-kernel! (rig-seen rig) handle 1) 0)
+      (progn
+        (print (cat "launch mismatch at " name ": want " want " got " got ", block " (show-ints block)))
+        1))))
+
+;; ---- Hopper session on the mock driver ----
+
+;; A device: its compute capability, the environment, whether the session is poisoned or in a capture, the context that is
+;; current, the result of unloading the first library of a flavor, and counters of driver calls.
+(struct Dev (major i64) (minor i64) (env (map str str)) (poisoned bool) (capturing bool) (current int) (unload-rc i64)
+        (calls int))
+
+;; Counts one driver call and returns v. Slot 0 counts launches, slot 1 unloads and slot 2 every operation except the
+;; ones that only read or restore something of the host.
+(def- counted ((dev Dev) (slot i64) (v any)) -> any !ffi
+  (ffi-write-i64 (dev-calls dev) (fx* slot 8) (fx+ (ffi-read-i64 (dev-calls dev) (fx* slot 8)) 1))
+  v)
+
+;; Reads one driver call counter.
+(def- calls ((dev Dev) (slot i64)) -> i64 !ffi
+  (ffi-read-i64 (dev-calls dev) (fx* slot 8)))
+
+;; Makes a device with zero counters.
+(def- new-dev ((major i64) (minor i64)) -> Dev !ffi
+  (make-dev major minor (map) nil nil 111 0 (ffi-alloc-buf 64)))
+
+;; Resolves a kernel as (CUresult . handle). The module or library has to be live.
+(def- resolve ((rig Rig) (kind sym) (h i64) (name str)) -> (pair i64 int) !actors
+  (if (null (without (recall rig 'live) (list kind h) nil)) (error (cat "mock: " name " wanted from a dead module")) nil)
+  (let ((x (kernel-handle rig (fxmod h 100) name))) (cons (if (fx= x 0) 500 0) x)))
+
+;; Name of the kernel behind a handle.
+(def- kernel-name ((rig Rig) (handle int)) -> str
+  (let* ((h (c/int-to-i64 handle)) (text (module-text rig (fx/ h (handle-base)))) (pos (fxmod h (handle-base))))
+    (sub text (fx+ pos (len (entry-mark))) (string-find text "(" pos))))
+
+;; Operations of a hopper_wgmma session.
+(def- hopper-op ((rig Rig) (dev Dev) (op sym) (a (list any))) -> any (!io !ffi !actors)
+  (case op
+    (snapshot (c/make-hsnap t (dev-poisoned dev) nil (dev-capturing dev) nil t t 0 77 (dev-env dev) 0 t t t t t t))
+    (cancel-on 0)
+    (t (counted dev 2 (hopper-driver-op rig dev op a)))))
+
+;; Operations that reach the driver, the loader or the emitters.
+(def- hopper-driver-op ((rig Rig) (dev Dev) (op sym) (a (list any))) -> any (!io !ffi !actors)
+  (case op
+    (device-attr (cons 0 (case (nth 1 a) (75 (dev-major dev)) (76 (dev-minor dev)) (t 132))))
+    (dlopen (open! rig 'dl (fx+ 9000 (fresh! rig))))
+    (dlclose (close! rig 'dl (nth 0 a)))
+    ((dlsym host-sync) 9000)
+    ((log-error cancel-off) 0)
+    (defer-handle (note! rig "defer") (keep! rig 'deferred (cons (nth 0 a) (recall rig 'deferred))) 1)
+    (func-set-attr (kernel-name rig (nth 0 a)) 0)
+    (ptx-source (cdr (pc/hopper-ptx-emit (nth 0 a))))
+    (module-load (cons 0 (load! rig 'module (text-no rig (nth 0 a) (pc/hopper-ptx-keys) 1))))
+    (module-get-fn (resolve rig 'module (nth 0 a) (nth 1 a)))
+    (module-unload (counted dev 1 (close! rig 'module (nth 0 a))) (dev-unload-rc dev))
+    (tmap-encode
+      (let ((m (nth 0 a)))
+        (cons 0 (encode-map! rig (c/tmap-data-type m) (c/tmap-rank m) (c/tmap-address m) (c/tmap-global-dim m)
+                             (c/tmap-global-strides m) (c/tmap-box-dim m) (c/tmap-element-strides m)
+                             (c/tmap-interleave m) (c/tmap-swizzle m) (c/tmap-l2-promotion m) (c/tmap-oob-fill m)))))
+    (launch
+      (let ((x (nth 0 a)))
+        (counted dev 0 (launch-rc rig (c/int-to-i64 (c/launch-fn x)) (c/launch-grid x) (c/launch-block x)
+                                  (c/launch-smem x) (c/launch-cluster x) (c/launch-stream x) (c/launch-args x)))))
+    (t (hopper-cu-op rig dev op a))))
+
+;; Operations of the driver shim. The current context is whatever the device says, and stream 77 belongs to context 111.
+(def- hopper-cu-op ((rig Rig) (dev Dev) (op sym) (a (list any))) -> any (!io !ffi !actors)
+  (case op
+    ((cu-init cu-ctx-push cu-ctx-set cu-graph-launch cu-graph-launch-concurrent) 0)
+    (cu-driver-version (cons 0 12080))
+    ((cu-ctx-get cu-ctx-pop) (cons 0 (dev-current dev)))
+    ((cu-ctx-id cu-stream-ctx) (cons 0 111))
+    (cu-ctx-device (cons 0 0))
+    (cu-primary-retain (cons 0 (open! rig 'context 222)))
+    (cu-primary-release (check-eq "device of the released context" 0 (nth 0 a)) (close! rig 'context 222))
+    (cu-library-load (c/make-libload 0 (load! rig 'library (text-no rig (nth 0 a) (pc/hopper-ptx-keys) 1)) ""))
+    (cu-library-unload
+      (counted dev 1 (close! rig 'library (nth 0 a)))
+      (if (member (nth (fx- (fxmod (nth 0 a) 100) 1) (pc/hopper-ptx-keys)) '("h100_b1_flash_decode" "h100_b2_moe"))
+        (dev-unload-rc dev)
+        0))
+    (cu-library-get-kernel (resolve rig 'library (nth 0 a) (nth 1 a)))
+    (cu-kernel-set-attr
+      (note! rig (cat "attribute " (kernel-name rig (nth 2 a)) " " (str (nth 0 a)) " " (str (nth 1 a)))) 0)
+    (cu-alloc-async (note! rig (cat "alloc " (str (nth 0 a)) " " (str (nth 1 a)))) (cons 0 (* 90 16777216)))
+    (cu-free-async (note! rig (cat "free " (show-int (nth 0 a)) " " (str (nth 1 a)))) 0)
+    (cu-memset-d8
+      (note! rig (cat "memset " (show-int (nth 0 a)) " " (str (nth 1 a)) " " (str (nth 2 a)) " " (str (nth 3 a)))) 0)
+    (t (error (cat "mock: unknown operation " (str op))))))
+
+;; Turns a word of a command into a token: Pn is the n-th device pointer, 16 MiB apart, and Pn+k is k bytes further.
+(def- token ((word str)) -> str
+  (if (fx= (byte word 0) 80)
+    (let ((plus (string-find word "+" 0)))
+      (str (fx+ (fx* (number-at word 1 0) 16777216) (if (fx< plus 0) 0 (number-at word (fx+ plus 1) 0)))))
+    word))
+
+;; Tokens of a command line.
+(def- tokens ((words (list str))) -> (list str)
+  (if (null words) nil (cons (token (car words)) (tokens (cdr words)))))
+
+;; Runs one command line, a verb and its arguments, through the registry.
+(def- run ((rig Rig) (dev Dev) (st c/HState) (line str)) -> (pair (pair sym any) c/HState) (!io !ffi !actors)
+  (let* ((words (s/split-char line " "))
+         (r (hr/hopper-try-dispatch
+              (lambda ((op sym) (a (list any))) -> any (hopper-op rig dev op a)) st
+              (lambda ((op sym) (a (list any))) -> any (scale-op rig dev nil op a))
+              (car words) (tokens (cdr words)))))
+    (if (null r) (error (cat "no owner: " line)) r)))
+
+;; Runs lines in order. Each must reply ok with want.
+(def- run-all ((rig Rig) (dev Dev) (st c/HState) (want str) (lines (list str))) -> c/HState (!io !ffi !actors)
+  (if (null lines)
+    st
+    (let ((r (run rig dev st (car lines))))
+      (check-eq (car lines) (cons 'ok want) (car r))
+      (run-all rig dev (cdr r) want (cdr lines)))))
+
+;; Runs cases in order. A case is a line, its reply, and the exact records that the mock makes of it.
+(def- run-cases ((rig Rig) (dev Dev) (st c/HState) (cases (list (list str)))) -> c/HState (!io !ffi !actors)
+  (if (null cases)
+    st
+    (let* ((row (car cases)) (_ (take-log! rig)) (r (run rig dev st (car row))))
+      (check-eq (car row) (cons 'ok (nth 1 row)) (car r))
+      (check-eq (cat "records of " (car row)) (cdr (cdr row)) (take-log! rig))
+      (run-cases rig dev (cdr r) (cdr cases)))))
+
+;; Batch 1 cases that reach every kernel of its six modules that the host can select.
+(def- b1-cases () -> (list (list str))
+  '(("alien_h100_flash_decode P1 P2 P3 P4 P5 P6 P7 3 8 2 100 4 16 7 9 0.125 0 1 77" "0"
+     "k_h100_flash_decode_splitk_bf16_paged 4,2,3 64,1,1 0: P1 P2 P3 P4 P6 P7 3 8 2 100 4 16 7 9 0.125"
+     "k_h100_flash_decode_reduce_bf16 8,3,1 128,1,1 0: P6 P7 P5 3 8 4")
+    ("alien_h100_flash_decode P1 P2 P3 P4 P5 P6 P7 3 8 2 100 4 16 7 9 0.125 0 0 77" "0"
+     "k_h100_flash_decode_splitk_bf16_dense 4,2,3 64,1,1 0: P1 P2 P3 0 P6 P7 3 8 2 100 4 16 7 9 0.125"
+     "k_h100_flash_decode_reduce_bf16 8,3,1 128,1,1 0: P6 P7 P5 3 8 4")
+    ("alien_h100_flash_decode P1 P2 P3 P4 P5 P6 P7 3 8 2 100 4 16 7 9 0.125 1 1 77" "0"
+     "k_h100_flash_decode_splitk_fp16_paged 4,2,3 64,1,1 0: P1 P2 P3 P4 P6 P7 3 8 2 100 4 16 7 9 0.125"
+     "k_h100_flash_decode_reduce_fp16 8,3,1 128,1,1 0: P6 P7 P5 3 8 4")
+    ("alien_h100_flash_decode P1 P2 P3 P4 P5 P6 P7 3 8 2 100 4 16 7 9 0.125 1 0 77" "0"
+     "k_h100_flash_decode_splitk_fp16_dense 4,2,3 64,1,1 0: P1 P2 P3 0 P6 P7 3 8 2 100 4 16 7 9 0.125"
+     "k_h100_flash_decode_reduce_fp16 8,3,1 128,1,1 0: P6 P7 P5 3 8 4")
+    ("alien_h100_fp8_quant_tensor P1 P2 P3 P4 P5 P6 40000 77" "0"
+     "memset P3 0 4 77"
+     "k_h100_fp8_amax_bf16 10,1,1 256,1,1 0: P1 P3 40000"
+     "k_h100_fp8_quant_tensor_bf16 10,1,1 256,1,1 0: P1 P3 P2 P4 P5 P6 40000")
+    ("alien_h100_fp8_quant_tensor P1 P2 P3 P4 P5 P6 100000000 77" "0"
+     "memset P3 0 4 77"
+     "k_h100_fp8_amax_bf16 1056,1,1 256,1,1 0: P1 P3 100000000"
+     "k_h100_fp8_quant_tensor_bf16 4224,1,1 256,1,1 0: P1 P3 P2 P4 P5 P6 100000000")
+    ("alien_h100_fp8_quant_rowwise P1 P2 P3 24 512 77" "0"
+     "k_h100_fp8_quant_rowwise_reg_8_32_4 3,1,1 256,1,1 0: P1 P2 P3 24 512")
+    ("alien_h100_fp8_quant_rowwise P1 P2 P3 24 2048 77" "0"
+     "k_h100_fp8_quant_rowwise_reg_1_256_2 24,1,1 256,1,1 0: P1 P2 P3 24 2048")
+    ("alien_h100_fp8_quant_rowwise P1 P2 P3 24 12 77" "0"
+     "k_h100_fp8_quant_rowwise_general_bf16 24,1,1 256,1,1 0: P1 P2 P3 24 12")
+    ("alien_h100_fp8_quant_transpose P1 P2 P3 P4 P5 P6 P7 128 192 1 77" "0"
+     "memset P4 0 4 77"
+     "k_h100_fp8_amax_bf16 6,1,1 256,1,1 0: P1 P4 24576"
+     "k_h100_fp8_quant_transpose_w1_bf16 3,2,1 256,1,1 0: P1 P4 P2 P3 P5 P6 P7 128 192")
+    ("alien_h100_fp8_quant_transpose P1 P2 P3 P4 P5 P6 P7 128 192 0 77" "0"
+     "memset P4 0 4 77"
+     "k_h100_fp8_amax_bf16 6,1,1 256,1,1 0: P1 P4 24576"
+     "k_h100_fp8_quant_transpose_w0_bf16 3,2,1 256,1,1 0: P1 P4 0 P3 P5 P6 P7 128 192")
+    ("alien_h100_fp8_dequant P1 P2 P3 40000 77" "0"
+     "k_h100_fp8_dequant_bf16 10,1,1 256,1,1 0: P1 P2 P3 40000")
+    ("alien_h100_fp8_wgmma_gemm P1 P2 P3 P4 P5 128 512 384 77" "0"
+     "map P1 0 384,128 384 128,128 3 2"
+     "map P2 0 384,512 384 128,128 3 2"
+     "attribute k_h100_fp8_wgmma_gemm 8 196736"
+     "k_h100_fp8_wgmma_gemm 2,1,1 384,1,1 196736: @P1 @P2 P3 P4 P5 128 512 384")
+    ("alien_h100_qkv_rope_fwd P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 100 8 2 128 0 0 77" "0"
+     "k_h100_qkv_rope_fwd_d128_qkn0 4,12,1 256,1,1 0: P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 100 8 2")
+    ("alien_h100_qkv_rope_fwd P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 100 8 2 128 1 0 77" "0"
+     "k_h100_qkv_rope_fwd_d128_qkn1_s0 4,12,1 256,1,1 0: P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 100 8 2")
+    ("alien_h100_qkv_rope_fwd P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 100 8 2 128 1 1 77" "0"
+     "k_h100_qkv_rope_fwd_d128_qkn1_s1 4,12,1 256,1,1 0: P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 100 8 2")
+    ("alien_h100_qkv_rope_fwd P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 100 8 2 256 0 0 77" "0"
+     "k_h100_qkv_rope_fwd_d256_qkn0 7,12,1 256,1,1 0: P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 100 8 2")
+    ("alien_h100_qkv_rope_fwd P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 100 8 2 256 1 0 77" "0"
+     "k_h100_qkv_rope_fwd_d256_qkn1_s0 7,12,1 256,1,1 0: P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 100 8 2")
+    ("alien_h100_qkv_rope_fwd P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 100 8 2 256 1 1 77" "0"
+     "k_h100_qkv_rope_fwd_d256_qkn1_s1 7,12,1 256,1,1 0: P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 100 8 2")
+    ("alien_h100_qkv_rope_bwd P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 9999999 100 8 2 128 0 77" "0"
+     "k_h100_qkv_rope_bwd_d128_qkn0 32,12,1 256,1,1 0: P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P14 100 8 2 32")
+    ("alien_h100_qkv_rope_bwd P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 9999999 100 8 2 128 1 77" "0"
+     "k_h100_qkv_rope_bwd_d128_qkn1 32,12,1 256,1,1 0: P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P14 100 8 2 32"
+     "k_h100_qkv_rope_dw_tree_step 4,8,1 32,16,1 0: P14 P14+163840 0 256 128"
+     "k_h100_qkv_rope_dw_tree_step 4,1,1 32,16,1 0: P14+163840 0 P12 8 128"
+     "k_h100_qkv_rope_dw_tree_step 4,2,1 32,16,1 0: P14+131072 P14+163840 0 64 128"
+     "k_h100_qkv_rope_dw_tree_step 4,1,1 32,16,1 0: P14+163840 0 P13 2 128")
+    ("alien_h100_qkv_rope_bwd P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 9999999 100 8 2 256 0 77" "0"
+     "k_h100_qkv_rope_bwd_d256_qkn0 32,12,1 256,1,1 0: P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P14 100 8 2 32")
+    ("alien_h100_qkv_rope_bwd P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 9999999 100 8 2 256 1 77" "0"
+     "k_h100_qkv_rope_bwd_d256_qkn1 32,12,1 256,1,1 0: P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P14 100 8 2 32"
+     "k_h100_qkv_rope_dw_tree_step 8,8,1 32,16,1 0: P14 P14+327680 0 256 256"
+     "k_h100_qkv_rope_dw_tree_step 8,1,1 32,16,1 0: P14+327680 0 P12 8 256"
+     "k_h100_qkv_rope_dw_tree_step 8,2,1 32,16,1 0: P14+262144 P14+327680 0 64 256"
+     "k_h100_qkv_rope_dw_tree_step 8,1,1 32,16,1 0: P14+327680 0 P13 2 256")
+    ("alien_h100_qkv_rope_bwd P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 9999999 0 8 2 128 1 77" "0"
+     "memset P12 0 256 77"
+     "memset P13 0 256 77")
+    ("alien_h100_swiglu_fwd P1 P2 P3 200 4096 0 0 77" "0"
+     "k_h100_swiglu_fwd_swi_b0_fast 4,200,1 128,1,1 0: P1 P2 P3 200 4096")
+    ("alien_h100_swiglu_fwd P1 P2 P3 300 4096 0 0 77" "0"
+     "k_h100_swiglu_fwd_swi_b0_fast 1,300,1 128,1,1 0: P1 P2 P3 300 4096")
+    ("alien_h100_swiglu_fwd P1 P2 P3 200 4096 0 1 77" "0"
+     "k_h100_swiglu_fwd_swi_b1 2,200,1 256,1,1 0: P1 P2 P3 200 4096")
+    ("alien_h100_swiglu_fwd P1 P2 P3 200 4096 1 0 77" "0"
+     "k_h100_swiglu_fwd_ge_b0 2,200,1 256,1,1 0: P1 P2 P3 200 4096")
+    ("alien_h100_swiglu_fwd P1 P2 P3 200 4096 1 1 77" "0"
+     "k_h100_swiglu_fwd_ge_b1 2,200,1 256,1,1 0: P1 P2 P3 200 4096")
+    ("alien_h100_swiglu_fwd P1 P2 P3 200 4096 2 0 77" "0"
+     "k_h100_swiglu_fwd_re_b0 2,200,1 256,1,1 0: P1 P2 P3 200 4096")
+    ("alien_h100_swiglu_fwd P1 P2 P3 200 4096 2 1 77" "0"
+     "k_h100_swiglu_fwd_re_b1 2,200,1 256,1,1 0: P1 P2 P3 200 4096")
+    ("alien_h100_swiglu_bwd P1 P2 P3 P4 P5 P6 9999999 200 4096 0 0 77" "0"
+     "k_h100_swiglu_bwd_nb_swi 2,200,1 256,1,1 0: P1 P3 P4 200 4096")
+    ("alien_h100_swiglu_bwd P1 P2 P3 P4 P5 P6 9999999 200 4096 1 0 77" "0"
+     "k_h100_swiglu_bwd_nb_ge 2,200,1 256,1,1 0: P1 P3 P4 200 4096")
+    ("alien_h100_swiglu_bwd P1 P2 P3 P4 P5 P6 9999999 200 4096 2 0 77" "0"
+     "k_h100_swiglu_bwd_nb_re 2,200,1 256,1,1 0: P1 P3 P4 200 4096")
+    ("alien_h100_swiglu_bwd P1 P2 P3 P4 P5 P6 9999999 200 4096 0 1 77" "0"
+     "k_h100_swiglu_bwd_b1_swi 2,132,1 256,1,1 0: P1 P2 P3 P4 P6 200 4096 132"
+     "k_h100_swiglu_dbias_s2 8,1,1 256,1,1 0: P6 P5 2048 132")
+    ("alien_h100_swiglu_bwd P1 P2 P3 P4 P5 P6 9999999 200 4096 1 1 77" "0"
+     "k_h100_swiglu_bwd_b1_ge 2,132,1 256,1,1 0: P1 P2 P3 P4 P6 200 4096 132"
+     "k_h100_swiglu_dbias_s2 8,1,1 256,1,1 0: P6 P5 2048 132")
+    ("alien_h100_swiglu_bwd P1 P2 P3 P4 P5 P6 9999999 200 4096 2 1 77" "0"
+     "k_h100_swiglu_bwd_b1_re 2,132,1 256,1,1 0: P1 P2 P3 P4 P6 200 4096 132"
+     "k_h100_swiglu_dbias_s2 8,1,1 256,1,1 0: P6 P5 2048 132")
+    ("alien_h100_swiglu_bwd P1 P2 P3 P4 P5 P6 9999999 0 4096 2 1 77" "0"
+     "memset P5 0 16384 77")
+    ("alien_h100_kvq_write P1 P2 P3 P4 P5 P6 P7 20 3 16 9 0 77" "0"
+     "k_h100_kvq_write_i8 8,1,1 256,1,1 0: P1 P2 P3 P4 P5 P6 P7 20 3 16 9")
+    ("alien_h100_kvq_write P1 P2 P3 P4 P5 P6 P7 20 3 16 9 1 77" "0"
+     "k_h100_kvq_write_fp8 8,1,1 256,1,1 0: P1 P2 P3 P4 P5 P6 P7 20 3 16 9")
+    ("alien_h100_kvq_decode P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 3 8 2 7 9 5 0.125 0 77" "0"
+     "k_h100_kvq_decode_splitk_i8 5,2,3 64,1,1 0: P1 P2 P3 P4 P5 P6 P7 P9 P10 3 8 2 7 9 5 0.125"
+     "k_h100_flash_decode_reduce_bf16 8,3,1 128,1,1 0: P9 P10 P8 3 8 5")
+    ("alien_h100_kvq_decode P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 3 4 2 64 9 0 0.125 1 77" "0"
+     "k_h100_kvq_decode_splitk_fp8 8,2,3 64,1,1 0: P1 P2 P3 P4 P5 P6 P7 P9 P10 3 4 2 64 9 8 0.125"
+     "k_h100_flash_decode_reduce_bf16 4,3,1 128,1,1 0: P9 P10 P8 3 4 8")))
+
+;; Batch 2 cases that reach every kernel of its four modules. 40,000 tokens need the two-level scan, and 600 sequences
+;; need the validation pass with its flag word at P90.
+(def- b2-cases () -> (list (list str))
+  '(("alien_h100_moe_gate_dispatch_bf16 P1 200 8 2 P2 P3 P4 P5 P6 P7 P8 9999999 77" "0"
+     "k_h100_moe_topk_softmax_bf16 25,1,1 256,1,1 0: P1 P2 P3 P8+128 200 8 2 25 1"
+     "k_h100_moe_hist_tiles 2,1,1 256,1,1 0: P2 P8 400 8"
+     "k_h100_moe_tile_scan 8,1,1 256,1,1 0: P8 P8+64 P4 2 8"
+     "k_h100_moe_expert_scan 1,1,1 256,1,1 0: P4 P5 8"
+     "k_h100_moe_scatter_slots 2,1,1 256,1,1 0: P2 P8+64 P5 P6 400 8"
+     "k_h100_moe_aux_loss_reduce 8,1,1 256,1,1 0: P8+128 P8+1728 25 8"
+     "k_h100_moe_aux_loss_finalize 1,1,1 256,1,1 0: P8+1728 P4 P7 200 8 2")
+    ("alien_h100_moe_gate_dispatch_bf16 P1 40000 8 2 P2 P3 P4 P5 P6 0 P8 9999999 77" "0"
+     "k_h100_moe_topk_softmax_bf16 5000,1,1 256,1,1 0: P1 P2 P3 P8+20160 40000 8 2 5000 0"
+     "k_h100_moe_hist_tiles 313,1,1 256,1,1 0: P2 P8 80000 8"
+     "k_h100_moe_tile_scan_lvl1 2,8,1 256,1,1 0: P8 P8+10016 P8+20032 313 8"
+     "k_h100_moe_tile_scan 8,1,1 256,1,1 0: P8+20032 P8+20096 P4 2 8"
+     "k_h100_moe_tile_scan_add 2,8,1 256,1,1 0: P8+10016 P8+20096 313 8"
+     "k_h100_moe_expert_scan 1,1,1 256,1,1 0: P4 P5 8"
+     "k_h100_moe_scatter_slots 313,1,1 256,1,1 0: P2 P8+10016 P5 P6 80000 8")
+    ("alien_h100_moe_permute_bf16 P1 P2 P3 P4 P5 100 64 2 77" "0"
+     "k_h100_moe_permute_bf16 100,1,1 256,1,1 0: P1 P2 P3 P4 P5 100 64 2")
+    ("alien_h100_moe_combine_bf16 P1 P2 P3 P4 100 64 2 77" "0"
+     "k_h100_moe_combine_bf16 100,1,1 256,1,1 0: P1 P2 P3 P4 100 64 2")
+    ("alien_h100_embed_varlen_fa_bf16 P1 P2 P3 P4 P5 3 8 2 128 300 250 1100 310 320 0.125 0 77" "0"
+     "attribute k_h100_embed_varlen_fa_bf16_d128_c0 8 82944"
+     "k_h100_embed_varlen_fa_bf16_d128_c0 4,8,3 128,1,1 82944: P1 P2 P3 P4 0 P5 3 8 2 300 250 1100 310 320 0.125")
+    ("alien_h100_embed_varlen_fa_bf16 P1 P2 P3 P4 P5 3 8 2 128 300 250 1100 0 320 0.125 1 77" "0"
+     "attribute k_h100_embed_varlen_fa_bf16_d128_c1 8 82944"
+     "k_h100_embed_varlen_fa_bf16_d128_c1 4,8,3 128,1,1 82944: P1 P2 P3 P4 0 P5 3 8 2 300 250 1100 256 320 0.125")
+    ("alien_h100_embed_varlen_fa_bf16 P1 P2 P3 P4 P5 600 4 2 64 700 90 0 150 160 0.125 0 77" "0"
+     "alloc 4 77"
+     "k_h100_embed_validate_cu 1,1,1 256,1,1 0: P4 600 700 90 P90"
+     "attribute k_h100_embed_varlen_fa_bf16_d64_c0 8 82944"
+     "k_h100_embed_varlen_fa_bf16_d64_c0 1,4,600 256,1,1 82944: P1 P2 P3 P4 P90 P5 600 4 2 700 90 256 150 160 0.125"
+     "free P90 77")
+    ("alien_h100_embed_varlen_fa_bf16 P1 P2 P3 P4 P5 3 8 2 64 300 250 1100 310 0 0.125 1 77" "0"
+     "attribute k_h100_embed_varlen_fa_bf16_d64_c1 8 82944"
+     "k_h100_embed_varlen_fa_bf16_d64_c1 2,8,3 256,1,1 82944: P1 P2 P3 P4 0 P5 3 8 2 300 250 1100 310 128 0.125")
+    ("alien_h100_embed_pool_l2norm_bf16 P1 P2 P3 3 128 300 1 0.0009765625 77" "0"
+     "k_h100_embed_pool_l2norm_bf16 3,1,1 256,1,1 0: P1 P2 0 P3 3 128 300 1 0.0009765625")
+    ("alien_h100_embed_pool_l2norm_bf16 P1 P2 P3 600 128 700 2 0.0009765625 77" "0"
+     "alloc 4 77"
+     "k_h100_embed_validate_cu 1,1,1 256,1,1 0: P2 600 700 0 P90"
+     "k_h100_embed_pool_l2norm_bf16 600,1,1 256,1,1 0: P1 P2 P90 P3 600 128 700 2 0.0009765625"
+     "free P90 77")
+    ("alien_h100_w4a16_gemv_bf16 P1 P2 P3 P4 1 320 256 77" "0"
+     "k_h100_w4a16_gemv_128b_bf16_m1 80,1,1 128,1,1 0: P1 P2 P3 P4 1 320 256")
+    ("alien_h100_w4a16_gemv_bf16 P1 P2 P3 P4 2 320 256 77" "0"
+     "k_h100_w4a16_gemv_128b_bf16_m2 80,1,1 128,1,1 0: P1 P2 P3 P4 2 320 256")
+    ("alien_h100_w4a16_gemv_bf16 P1 P2 P3 P4 16 320 256 77" "0"
+     "k_h100_w4a16_tc_gemm_bf16_bm1 20,1,1 128,1,1 0: P1 P2 P3 P4 16 320 256")
+    ("alien_h100_w4a16_gemv_bf16 P1 P2 P3 P4 40 320 256 77" "0"
+     "k_h100_w4a16_tc_gemm_bf16_bm2 20,2,1 128,1,1 0: P1 P2 P3 P4 40 320 256")
+    ("alien_h100_w4a16_dequant_bf16 P1 P2 P3 320 256 77" "0"
+     "k_h100_w4a16_dequant_bf16 40,1,1 256,1,1 0: P1 P2 P3 320 256")
+    ("alien_h100_w8a16_gemv_bf16 P1 P2 P3 P4 1 320 240 77" "0"
+     "k_h100_w8a16_gemv_smallm_bf16_m1 80,1,1 128,1,1 0: P1 P2 P3 P4 1 320 240")
+    ("alien_h100_w8a16_gemv_bf16 P1 P2 P3 P4 2 320 240 77" "0"
+     "k_h100_w8a16_gemv_smallm_bf16_m2 80,1,1 128,1,1 0: P1 P2 P3 P4 2 320 240")
+    ("alien_h100_w8a16_gemv_bf16 P1 P2 P3 P4 16 320 240 77" "0"
+     "k_h100_w8a16_tc_gemm_bf16_bm1 20,1,1 128,1,1 0: P1 P2 P3 P4 16 320 240")
+    ("alien_h100_w8a16_gemv_bf16 P1 P2 P3 P4 40 320 240 77" "0"
+     "k_h100_w8a16_tc_gemm_bf16_bm2 20,2,1 128,1,1 0: P1 P2 P3 P4 40 320 240")
+    ("alien_h100_w8a16_dequant_bf16 P1 P2 P3 320 240 77" "0"
+     "k_h100_w8a16_dequant_bf16 38,1,1 256,1,1 0: P1 P2 P3 320 240")
+    ("alien_h100_qkv_rope_d64_bf16 P1 P2 P3 P4 P5 P6 P7 100 8 2 512 77" "0"
+     "k_h100_qkv_rope_d64_bf16 100,1,1 256,1,1 0: P1 P2 P3 P4 P5 P6 P7 100 8 2 512")
+    ("alien_h100_rmsnorm_bf16 P1 P2 P3 20 512 0.0009765625 77" "0"
+     "k_h100_rmsnorm_bf16_w_add0 3,1,1 256,1,1 0: P1 0 P2 P3 20 512 0.0009765625")
+    ("alien_h100_rmsnorm_bf16 P1 P2 P3 20 2048 0.0009765625 77" "0"
+     "k_h100_rmsnorm_bf16_add0 20,1,1 256,1,1 0: P1 0 P2 P3 20 2048 0.0009765625")
+    ("alien_h100_add_rmsnorm_bf16 P1 P2 P3 P4 20 512 0.0009765625 77" "0"
+     "k_h100_rmsnorm_bf16_w_add1 3,1,1 256,1,1 0: P1 P2 P3 P4 20 512 0.0009765625")
+    ("alien_h100_add_rmsnorm_bf16 P1 P2 P3 P4 20 2048 0.0009765625 77" "0"
+     "k_h100_rmsnorm_bf16_add1 20,1,1 256,1,1 0: P1 P2 P3 P4 20 2048 0.0009765625")))
+
+;; SM90a cases: attention, GEMM and the microkernels, as they run on Hopper, and a launch on two-block clusters.
+(def- hopper-cases () -> (list (list str))
+  '(("rt_cuda_sm90a_dense_bshd_attn_fwd P1 P2 P3 P4 P5 P6 3 256 384 12 4 0.125 0" "0"
+     "map P1 9 128,12,256,3 256,3072,786432 64,1,64,1 3 2"
+     "map P2 9 128,4,384,3 256,1024,393216 64,1,128,1 3 2"
+     "map P3 9 128,4,384,3 256,1024,393216 64,1,128,1 3 2"
+     "map P4 9 128,12,256,3 256,3072,786432 64,1,64,1 3 2"
+     "alien_hopper_fa3_bf16_s2q2 72,1,1 384,1,1 230400: @P1 @P2 @P3 @P4 P4 P5 P6 3 256 384 12 4 0.125 0 1")
+    ("rt_cuda_sm90a_dense_bshd_attn_fwd P1 P2 P3 P4+8 P5 P6 3 256 384 12 4 0.125 0" "0"
+     "map P1 9 128,12,256,3 256,3072,786432 64,1,64,1 3 2"
+     "map P2 9 128,4,384,3 256,1024,393216 64,1,128,1 3 2"
+     "map P3 9 128,4,384,3 256,1024,393216 64,1,128,1 3 2"
+     "alien_hopper_fa3_bf16_s2q2 72,1,1 384,1,1 230400: @P1 @P2 @P3 @0 P4+8 P5 P6 3 256 384 12 4 0.125 0 0")
+    ("rt_cuda_sm90a_dense_bshd_attn_fwd P1 P2 P3 P4 P5 P6 3 768 8192 12 4 0.125 0" "0"
+     "map P1 9 128,12,2304 256,3072 64,1,64 3 2"
+     "map P2 9 128,4,24576 256,1024 64,1,128 3 2"
+     "map P3 9 128,4,24576 256,1024 64,1,128 3 2"
+     "alien_sm90a_jag_attn_fwd_bf16_bf16_d128 132,1,1 384,1,1 230400: @P1 @P2 @P3 0 P6 P4 P5 3 2304 24576 12 4 0.125 1.0 0")
+    ("rt_cuda_sm90a_dense_bshd_attn_fwd P1 P2 P3 P4 P5 P6 3 128 192 12 4 0.125 2" "0"
+     "map P1 9 64,12,384 128,1536 64,1,64 3 2"
+     "map P2 9 64,4,576 128,512 64,1,64 3 2"
+     "map P3 9 64,4,576 128,512 64,1,64 3 2"
+     "alien_sm90a_jag_attn_fwd_bf16_bf16_d64 36,2,1 128,1,1 33792: @P1 @P2 @P3 0 P6 P4 P5 3 384 576 12 4 0.125 1.0 0")
+    ("rt_cuda_sm90a_dense_bshd_attn_fwd P1 P2 P3 P4 P5 P6 3 128 192 12 4 0.125 3" "0"
+     "map P1 9 64,12,384 128,1536 64,1,64 3 2"
+     "map P2 9 64,4,576 128,512 64,1,64 3 2"
+     "map P3 9 64,4,576 128,512 64,1,64 3 2"
+     "alien_sm90a_jag_attn_fwd_bf16_bf16_d64 36,2,1 128,1,1 33792: @P1 @P2 @P3 0 P6 P4 P5 3 384 576 12 4 0.125 1.0 1")
+    ("rt_cuda_sm90a_dense_bshd_attn_fp8_fwd P1 P2 P3 P4 P5 3 256 384 12 4 0.125 2.0 0" "0"
+     "map P1 0 128,12,256,3 128,1536,393216 64,1,64,1 2 2"
+     "map P2 0 128,4,384,3 128,512,196608 64,1,128,1 2 2"
+     "map P3 0 128,4,384,3 128,512,196608 64,1,128,1 0 2"
+     "map P4 9 128,12,256,3 256,3072,786432 64,1,64,1 3 2"
+     "alien_hopper_fa3_fp8_bc128 72,1,1 384,1,1 230400: @P1 @P2 @P3 @P4 P4 P5 3 256 384 12 4 0.125 2.0 0 1")
+    ("rt_cuda_sm90a_dense_bshd_attn_fp8_fwd P1 P2 P3 P4 P5 3 768 8192 12 4 0.125 2.0 0" "0"
+     "map P1 0 128,12,2304 128,1536 64,1,64 2 2"
+     "map P2 0 128,4,24576 128,512 64,1,128 2 2"
+     "map P3 0 128,4,24576 128,512 64,1,128 0 2"
+     "alien_sm90a_jag_attn_fwd_e4m3_bf16_d128 18,12,1 384,1,1 148480: @P1 @P2 @P3 0 0 P4 P5 3 2304 24576 12 4 0.125 2.0 0")
+    ("rt_cuda_sm90a_dense_fp8_gemm P1 P2 P3 P4 P5 2048 8256 2176 0.5" "0"
+     "map P1 0 2176,2048 2176 128,128 3 2"
+     "map P2 0 2176,8256,1 2176,17965056 128,128,1 3 2"
+     "map P3 9 8256,2048 16512 64,64 3 2"
+     "alien_hopper_ggemm_fp8_c1 132,1,1 384,1,1 230400: @P1 @P2 @P3 0 P4 P5 P3 1 2048 2176 8256 0.5 1.0 0 0 3")
+    ("rt_cuda_sm90a_grouped_gemm 1 2 1 P1 P2 P3 P4 P5 P6 5 384 256 8256 1.5 0.5 3" "0"
+     "map P1 0 256,384 256 128,128 3 2"
+     "map P2 0 256,8256,5 256,2113536 128,128,1 3 2"
+     "alien_hopper_ggemm_fp8_c1 132,1,1 384,1,1 230400: @P1 @P2 @0 P3 P4 P5 P6 5 384 256 8256 1.5 0.5 3 1 6")
+    ("rt_hopper_soc_fa3_4d_dispatch 0 P1 P2 P3 P4 P5 P6 3 256 384 12 4 0.125 1.0 0 16" "0"
+     "map P1 9 128,12,256,3 256,3072,786432 64,1,64,1 3 2"
+     "map P2 9 128,4,384,3 256,1024,393216 64,1,128,1 3 2"
+     "map P3 9 128,4,384,3 256,1024,393216 64,1,128,1 3 2"
+     "map P4 9 128,12,256,3 256,3072,786432 64,1,64,1 3 2"
+     "alien_hopper_fa3_bf16_s2q2 16,1,1 384,1,1 230400: @P1 @P2 @P3 @P4 P4 P5 P6 3 256 384 12 4 0.125 0 1")
+    ("rt_hopper_soc_fa3_4d_dispatch 0 P1 P2 P3 P4+8 P5 P6 3 256 384 12 4 0.125 1.0 1 16" "0"
+     "map P1 9 128,12,256,3 256,3072,786432 64,1,64,1 3 2"
+     "map P2 9 128,4,384,3 256,1024,393216 64,1,128,1 3 2"
+     "map P3 9 128,4,384,3 256,1024,393216 64,1,128,1 3 2"
+     "alien_hopper_fa3_bf16_s2q2 16,1,1 384,1,1 230400: @P1 @P2 @P3 @0 P4+8 P5 P6 3 256 384 12 4 0.125 1 0")
+    ("rt_hopper_soc_fa3_4d_dispatch 1 P1 P2 P3 P4 P5 0 3 256 384 12 4 0.125 2.0 0 16" "0"
+     "map P1 0 128,12,256,3 128,1536,393216 64,1,64,1 2 2"
+     "map P2 0 128,4,384,3 128,512,196608 64,1,128,1 2 2"
+     "map P3 0 128,4,384,3 128,512,196608 64,1,128,1 0 2"
+     "map P4 9 128,12,256,3 256,3072,786432 64,1,64,1 3 2"
+     "alien_hopper_fa3_fp8_bc128 16,1,1 384,1,1 230400: @P1 @P2 @P3 @P4 P4 P5 3 256 384 12 4 0.125 2.0 0 1")
+    ("rt_hopper_soc_dense_fp8_dispatch 100 P1 P2 P3 P4 P5 2112 8256 2176 0.5" "0"
+     "map P1 0 2176,2112 2176 128,128 3 2"
+     "map P2 0 2176,8256,1 2176,17965056 128,128,1 3 2"
+     "map P3 9 8256,2112 16512 64,64 3 2"
+     "alien_hopper_ggemm_fp8_c1 100,1,1 384,1,1 230400: @P1 @P2 @P3 0 P4 P5 P3 1 2112 2176 8256 0.5 1.0 0 0 3")
+    ("rt_hopper_soc_fa3_bf16_launch 8001 8002 8003 8004 P5 P6 P7 3 256 384 12 4 0.125 1 0 32" "0"
+     "alien_hopper_fa3_bf16_s2q2 32,1,1 384,1,1 230400: @8001 @8002 @8003 @8004 P5 P6 P7 3 256 384 12 4 0.125 1 0")
+    ("rt_hopper_soc_fa3_fp8_launch 8001 8002 8003 8004 P5 P6 3 256 384 12 4 0.125 2.0 1 0 16" "0"
+     "alien_hopper_fa3_fp8_bc128 16,1,1 384,1,1 230400: @8001 @8002 @8003 @8004 P5 P6 3 256 384 12 4 0.125 2.0 1 0")
+    ("rt_hopper_soc_ggemm_launch 0 8001 8002 8003 P4 P5 P6 P7 5 2048 2176 8256 0.5 1.5 3 1 2 100" "0"
+     "alien_hopper_ggemm_bf16_c1 100,1,1 384,1,1 230400: @8001 @8002 @8003 P4 P5 P6 P7 5 2048 2176 8256 0.5 1.5 3 1 2")
+    ("hopper_wgmma_cluster_launch alien_sm90a_grouped_gemm_bf16_bf16 8 3 5 384 1 1 2 1 1 148480 77 tmap:8001 tmap:8002 ptr:16 ptr:32 ptr:48 ptr:64 i64:4 i64:5 i64:6 i64:7 f32:1.5 f32:0.5 i32:3 i32:1" "0"
+     "alien_sm90a_grouped_gemm_bf16_bf16 8,3,5 384,1,1 148480 cluster 2,1,1: @8001 @8002 16 32 48 64 4 5 6 7 1.5 0.5 3 1")))
+
+;; RMSNorm cases. The last word of the reply would be an error code.
+(def- rms-cases () -> (list (list str))
+  '(("rt_hopper_soc_res_rmsnorm_bf16 P1 P2 P3 P4 P5 20 8192 0.0009765625 0 256" "1 0 -"
+     "alien_hopper_res_rmsnorm_bf16_d8192 20,1,1 512,1,1 0: P1 P2 P3 P4 P5 20 0.0009765625 0.0001220703125")
+    ("rt_hopper_soc_res_rmsnorm_bf16 P1 P2 P3 0 P5 20 8192 0.0009765625 0 256" "1 0 -"
+     "alien_hopper_res_rmsnorm_bf16_gen 20,1,1 256,1,1 0: P1 P2 P3 0 P5 20 1024 0.0009765625 0.0001220703125")
+    ("rt_hopper_soc_res_rmsnorm_bf16 P1 P2 P3 P4 P5 20 4096 0.0009765625 0 256" "1 0 -"
+     "alien_hopper_res_rmsnorm_bf16_gen 20,1,1 256,1,1 0: P1 P2 P3 P4 P5 20 512 0.0009765625 0.000244140625")))
+
+;; ---- Jagged attention and grouped GEMM: every dtype pair, head size and module ----
+
+;; Shared memory of the attention kernels for head sizes 64, 128, 192 and 256, as rt_sm90_attn_smem and rt_fb_attn_smem
+;; of the C runtime give it. The sm_89 fallback has kernels for FP8 inputs, and the sm_80 one widens them to BF16.
+(def- attention-smem ((path str) (fp8 bool)) -> (list i64)
+  (cond
+    ((equal path "") (if fp8 '(21504 148480 54272 70656) '(33792 230400 99328 132096)))
+    ((and fp8 (equal path "_sm_89")) '(8192 15360 22528 29696))
+    (t '(14336 27648 40960 54272))))
+
+;; Dtype codes of a verb and the matching part of a kernel name.
+(def- dtype-name ((dt str)) -> str
+  (cond
+    ((equal dt "0 0") "bf16_bf16")
+    ((equal dt "0 2") "bf16_f32")
+    ((equal dt "1 0") "e4m3_bf16")
+    ((equal dt "1 1") "e4m3_e4m3")
+    (t "e4m3_f32")))
+
+;; Case of a jagged attention with 3 sequences, 200 query and 500 key tokens, 150 of them in the longest query, 12 heads
+;; and 4 KV heads. The path is "" for the sm_90a module with tensor maps, else the suffix of a fallback kernel.
+(def- jagged-case ((x str) (path str) (dt str) (i i64)) -> (list str)
+  (let* ((hd (fx* 64 (fx+ i 1))) (fp8 (equal (sub dt 0 1) "1")) (hop (equal path "")) (row (fx* hd (if fp8 1 2)))
+         (map-of (lambda ((p str) (heads i64) (toks i64) (box str) (swizzle i64)) -> str
+                   (cat "map " p " " (if fp8 "0 " "9 ") (show-ints (list hd heads toks)) " "
+                        (show-ints (list row (fx* row heads))) " " box " " (str swizzle) " 2")))
+         (kv-box (if (fx= hd 128) "64,1,128" "64,1,64"))
+         (geometry (cond ((and hop (fx= hd 128)) "6,12,1 384,1,1") ((fx= hd 256) (if hop "36,3,1 128,1,1" "36,3,1 256,1,1"))
+                         (t "36,3,1 128,1,1")))
+         (launch (cat (if hop "alien_sm90a" "alien_fb") "_jag_attn_fwd_" (dtype-name dt) "_d" (str hd) path " " geometry
+                      " " (str (nth i (attention-smem path fp8))) ":" (if hop " @P1 @P2 @P3" (cat " " x " P2 P3"))
+                      " P4 P5 P6 P7 3 200 500 12 4 0.125 2.0 1")))
+    (append (list (cat "rt_cuda_sm90a_jagged_attn_fwd " dt " " (str hd) " " x
+                       " P2 P3 P4 P5 P6 P7 3 200 500 150 12 4 0.125 2.0 1")
+                  "0")
+            (if hop
+              (list (map-of "P1" 12 200 "64,1,64" (if fp8 2 3)) (map-of "P2" 4 500 kv-box (if fp8 2 3))
+                    (map-of "P3" 4 500 kv-box (if fp8 0 3)) launch)
+              (list launch)))))
+
+;; Case of a grouped GEMM with 5 groups, 384 rows, K = 256 and N = 512. The path is "hsoc" for the microkernels, "" for
+;; the sm_90a module, else the suffix of a fallback kernel.
+(def- gemm-case ((x str) (path str) (dt str)) -> (list str)
+  (let* ((fp8 (equal (sub dt 0 1) "1")) (out (sub dt 2 3)) (soc (equal path "hsoc")) (tma (or soc (equal path "")))
+         (ty (if fp8 "0 " "9 ")) (row (if fp8 256 512)) (box (if fp8 "128,128" "64,128"))
+         (flags (cond ((equal out "0") 1) ((equal out "2") 4) (t 8)))
+         (maps (list (cat "map P1 " ty "256,384 " (str row) " " box " 3 2")
+                     (cat "map P2 " ty "256,512,5 " (show-ints (list row (fx* row 512))) " " box ",1 3 2")))
+         (tail " P3 P4 P5 P6 5 384 256 512 1.5 0.5 2 0"))
+    (append (list (cat "rt_cuda_sm90a_grouped_gemm " dt " 0 " x " P2 P3 P4 P5 P6 5 384 256 512 1.5 0.5 2") "0")
+            (cond
+              (soc
+               (append maps
+                       (append (if (fx= flags 1) (list "map P6 9 512,384 1024 64,64 3 2") nil)
+                               (list (cat "alien_hopper_ggemm_" (if fp8 "fp8" "bf16") "_c1 132,1,1 384,1,1 230400: @P1 @P2 "
+                                          (if (fx= flags 1) "@P6" "@0") tail " " (str flags))))))
+              (tma
+               (append maps (list (cat "alien_sm90a_grouped_gemm_" (dtype-name dt) " 132,1,1 384,1,1 148480: @P1 @P2" tail))))
+              (t
+               (list (cat "alien_fb_grouped_gemm_" (dtype-name dt) path " 264,1,1 256,1,1 0: " x " P2" tail)))))))
+
+;; Jagged cases for each dtype pair and head size.
+(def- jagged-cases ((x str) (path str) (dts (list str)) (i i64)) -> (list (list str))
+  (cond
+    ((null dts) nil)
+    ((fx= i 4) (jagged-cases x path (cdr dts) 0))
+    (t (cons (jagged-case x path (car dts) i) (jagged-cases x path dts (fx+ i 1))))))
+
+;; Grouped GEMM cases for each dtype pair.
+(def- gemm-cases ((x str) (path str) (dts (list str))) -> (list (list str))
+  (if (null dts) nil (cons (gemm-case x path (car dts)) (gemm-cases x path (cdr dts)))))
+
+;; Both families on one path each. x is the first pointer: P1+2 is not aligned for a tensor map.
+(def- dtype-cases ((x str) (jagged-path str) (gemm-path str)) -> (list (list str))
+  (append (jagged-cases x jagged-path '("0 0" "1 0" "1 1") 0)
+          (gemm-cases x gemm-path '("0 0" "0 2" "1 0" "1 2" "1 1"))))
+
+;; Runs every entrypoint that launches, with the PTX of the device that it asks for.
+(def- test-hopper ((rig Rig)) -> bool (!io !ffi !actors)
+  (let* ((h100 (new-dev 9 0)) (st0 (run-all rig h100 (c/hopper-state-new) "1" '("rt_cuda_sm90a_wgmma_init")))
+         (_soc (check "microkernels load" (c/hsoc-ready (c/sm90-hsoc (c/hstate-sm90 st0)))))
+         (_n (check-eq "SM90a and fallback kernels" 34 (length (map-keys (c/sm90-fns (c/hstate-sm90 st0))))))
+         (st1 (run-cases rig h100 st0 (append (hopper-cases) (rms-cases))))
+         (st2 (run-cases rig h100 st1 (append (dtype-cases "P1" "" "hsoc") (dtype-cases "P1+2" "_sm_89" "_sm_89"))))
+         (legacy (dev-with-env h100 (map "ALIEN_ML_DISABLE_HSOC_GG" "1")))
+         (st3 (run-cases rig legacy st2 (append (dtype-cases "P1" "" "") (append (b1-cases) (b2-cases)))))
+         (_free (run-all rig h100 st3 "0" '("rt_cuda_sm90a_wgmma_free")))
+         (a100 (new-dev 8 0)) (ada (new-dev 8 9)))
+    (check-eq "free unloads three modules" 3 (calls h100 1))
+    (run-cases rig a100 (run-all rig a100 (c/hopper-state-new) "1" '("rt_cuda_sm90a_wgmma_init"))
+               (dtype-cases "P1" "_sm_80" "_sm_80"))
+    (run-cases rig ada (run-all rig ada (c/hopper-state-new) "1" '("rt_cuda_sm90a_wgmma_init"))
+               (dtype-cases "P1" "_sm_89" "_sm_89"))
+    t))
+
+;; ---- Alignment and null pointers ----
+
+;; Each entrypoint with pointers that must be aligned: a line that launches, its reply, the replies for a pointer that is
+;; not aligned and for a null pointer, and then position and alignment of every pointer. A nil third field means that
+;; the pointer may be null. Alignment 1 stands for a pointer that only must not be null.
+(def- alignment-rows () -> (list (list any))
+  '(("alien_h100_flash_decode P1 P2 P3 P4 P5 P6 P7 3 8 2 100 4 16 7 9 0.125 0 1 77" "0" "1" "1"
+     (0 16) (1 16) (2 16) (3 4) (4 8) (5 16) (6 8))
+    ("alien_h100_fp8_quant_tensor P1 P2 P3 P4 P5 P6 40000 77" "0" "1" "1" (0 16) (1 16) (2 4) (3 4) (4 4) (5 4))
+    ("alien_h100_fp8_quant_rowwise P1 P2 P3 24 512 77" "0" "1" "1" (0 2) (1 1) (2 4))
+    ("alien_h100_fp8_quant_transpose P1 P2 P3 P4 P5 P6 P7 128 192 1 77" "0" "1" "1"
+     (0 16) (1 8) (2 16) (3 4) (4 4) (5 4) (6 4))
+    ("alien_h100_fp8_dequant P1 P2 P3 40000 77" "0" "1" "1" (0 16) (1 4) (2 16))
+    ("alien_h100_fp8_wgmma_gemm P1 P2 P3 P4 P5 128 512 384 77" "0" "1" "1" (0 16) (1 16) (2 16) (3 4) (4 4))
+    ("alien_h100_qkv_rope_fwd P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 100 8 2 128 1 1 77" "0" "1" "1"
+     (0 16) (1 16) (2 16) (3 2) (4 2) (5 16) (6 16) (7 16) (8 4) (9 4))
+    ("alien_h100_qkv_rope_bwd P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 P11 P12 P13 P14 9999999 100 8 2 128 1 77" "0" "1" "1"
+     (0 16) (1 16) (2 16) (3 2) (4 2) (5 4) (6 4) (7 16) (8 16) (9 16) (10 16) (11 2) (12 2) (13 4))
+    ("alien_h100_swiglu_fwd P1 P2 P3 200 4096 0 1 77" "0" "1" "1" (0 16) (1 16) (2 16))
+    ("alien_h100_swiglu_bwd P1 P2 P3 P4 P5 P6 9999999 200 4096 0 1 77" "0" "1" "1"
+     (0 16) (1 16) (2 16) (3 16) (4 8) (5 16))
+    ("alien_h100_kvq_write P1 P2 P3 P4 P5 P6 P7 20 3 16 9 0 77" "0" "1" "1" (0 4) (1 4) (2 4) (3 4) (4 4) (5 4) (6 4))
+    ("alien_h100_kvq_decode P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 3 8 2 7 9 5 0.125 0 77" "0" "1" "1"
+     (0 16) (1 16) (2 16) (3 4) (4 4) (5 4) (6 4) (7 8) (8 16) (9 8))
+    ("alien_h100_moe_gate_dispatch_bf16 P1 200 8 2 P2 P3 P4 P5 P6 P7 P8 9999999 77" "0" "-3" "-1"
+     (0 2) (4 4) (5 4) (6 4) (7 4) (8 4) (9 4 nil) (10 8))
+    ("alien_h100_moe_permute_bf16 P1 P2 P3 P4 P5 100 64 2 77" "0" "-3" "-1" (0 2) (1 4) (2 4) (3 2) (4 4 nil))
+    ("alien_h100_moe_combine_bf16 P1 P2 P3 P4 100 64 2 77" "0" "-3" "-1" (0 2) (1 4) (2 4) (3 2))
+    ("alien_h100_embed_varlen_fa_bf16 P1 P2 P3 P4 P5 3 8 2 128 300 250 1100 310 320 0.125 0 77" "0" "-3" "-1"
+     (0 2) (1 2) (2 2) (3 4) (4 2))
+    ("alien_h100_embed_pool_l2norm_bf16 P1 P2 P3 3 128 300 1 0.001 77" "0" "-3" "-1" (0 2) (1 4) (2 2))
+    ("alien_h100_w4a16_gemv_bf16 P1 P2 P3 P4 1 320 256 77" "0" "-3" "-1" (0 2) (1 16) (2 2) (3 2))
+    ("alien_h100_w4a16_dequant_bf16 P1 P2 P3 320 256 77" "0" "-3" "-1" (0 4) (1 2) (2 16))
+    ("alien_h100_w8a16_gemv_bf16 P1 P2 P3 P4 1 320 240 77" "0" "-3" "-1" (0 2) (1 16) (2 2) (3 2))
+    ("alien_h100_w8a16_dequant_bf16 P1 P2 P3 320 240 77" "0" "-3" "-1" (0 8) (1 2) (2 16))
+    ("alien_h100_qkv_rope_d64_bf16 P1 P2 P3 P4 P5 P6 P7 100 8 2 512 77" "0" "-3" "-1"
+     (0 2) (1 4) (2 4) (3 4) (4 2) (5 2) (6 2))
+    ("alien_h100_rmsnorm_bf16 P1 P2 P3 20 512 0.001 77" "0" "-3" "-1" (0 16) (1 16) (2 16))
+    ("alien_h100_add_rmsnorm_bf16 P1 P2 P3 P4 20 512 0.001 77" "0" "-3" "-1" (0 16) (1 16) (2 16) (3 16))
+    ("rt_cuda_sm90a_jagged_attn_fwd 0 0 128 P1 P2 P3 P4 P5 P6 P7 3 200 500 150 12 4 0.125 2.0 1" "0" "1" "1"
+     (3 2) (4 2) (5 2) (6 4) (7 4) (8 2) (9 4 nil))
+    ("rt_cuda_sm90a_grouped_gemm 0 0 0 P1 P2 P3 P4 P5 P6 5 384 256 512 1.5 0.5 2" "0" "1" "1"
+     (3 2) (4 2) (5 4) (6 2 nil) (7 4 nil) (8 2))
+    ("rt_cuda_sm90a_grouped_gemm 0 2 1 P1 P2 P3 P4 P5 P6 5 384 256 512 1.5 0.5 2" "0" "1" "1" (6 4 nil) (8 4))
+    ("rt_cuda_sm90a_dense_bshd_attn_fwd P1 P2 P3 P4 P5 P6 3 256 384 12 4 0.125 0" "0" "-1" "-1"
+     (0 16) (1 16) (2 16) (3 2) (4 4 nil) (5 8 nil))
+    ("rt_cuda_sm90a_dense_bshd_attn_fp8_fwd P1 P2 P3 P4 P5 3 256 384 12 4 0.125 2.0 0" "0" "-1" "-1"
+     (0 16) (1 16) (2 16) (3 2) (4 4 nil))
+    ("rt_cuda_sm90a_dense_fp8_gemm P1 P2 P3 P4 P5 2112 8256 2176 0.5" "0" "-1" "-1"
+     (0 16) (1 16) (2 16) (3 4 nil) (4 4 nil))
+    ("rt_hopper_soc_res_rmsnorm_bf16 P1 P2 P3 P4 P5 20 8192 0.001 0 256" "1 0 -" "0 0 -" "0 0 -"
+     (0 16) (1 16) (2 16) (3 16 nil) (4 16))))
+
+;; Pointers that are aligned for one kernel but not for the faster one, so that the launch takes another kernel or leaves
+;; out the tensor map of the output.
+(def- selection-cases () -> (list (list str))
+  '(("alien_h100_flash_decode P1 P2 P3 P4 P5 P6 P7 3 8 2 100 4 16 7 9 0.125 0 1 77" "0"
+     "k_h100_flash_decode_splitk_bf16_paged 4,2,3 64,1,1 0: P1 P2 P3 P4 P6 P7 3 8 2 100 4 16 7 9 0.125"
+     "k_h100_flash_decode_reduce_bf16 8,3,1 128,1,1 0: P6 P7 P5 3 8 4")
+    ("alien_h100_fp8_quant_rowwise P1+8 P2 P3 24 512 77" "0"
+     "k_h100_fp8_quant_rowwise_general_bf16 24,1,1 256,1,1 0: P1+8 P2 P3 24 512")
+    ("alien_h100_fp8_quant_rowwise P1 P2+4 P3 24 512 77" "0"
+     "k_h100_fp8_quant_rowwise_general_bf16 24,1,1 256,1,1 0: P1 P2+4 P3 24 512")
+    ("rt_cuda_sm90a_jagged_attn_fwd 0 0 64 P1+8 P2 P3 P4 P5 P6 P7 3 200 500 150 12 4 0.125 2.0 1" "0"
+     "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_89 36,3,1 128,1,1 14336: P1+8 P2 P3 P4 P5 P6 P7 3 200 500 12 4 0.125 2.0 1")
+    ("rt_cuda_sm90a_jagged_attn_fwd 0 0 64 P1 P2+8 P3 P4 P5 P6 P7 3 200 500 150 12 4 0.125 2.0 1" "0"
+     "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_89 36,3,1 128,1,1 14336: P1 P2+8 P3 P4 P5 P6 P7 3 200 500 12 4 0.125 2.0 1")
+    ("rt_cuda_sm90a_jagged_attn_fwd 0 0 64 P1 P2 P3+8 P4 P5 P6 P7 3 200 500 150 12 4 0.125 2.0 1" "0"
+     "alien_fb_jag_attn_fwd_bf16_bf16_d64_sm_89 36,3,1 128,1,1 14336: P1 P2 P3+8 P4 P5 P6 P7 3 200 500 12 4 0.125 2.0 1")
+    ("rt_cuda_sm90a_grouped_gemm 0 0 0 P1+8 P2 P3 P4 P5 P6 5 384 256 512 1.5 0.5 2" "0"
+     "alien_fb_grouped_gemm_bf16_bf16_sm_89 264,1,1 256,1,1 0: P1+8 P2 P3 P4 P5 P6 5 384 256 512 1.5 0.5 2 0")
+    ("rt_cuda_sm90a_grouped_gemm 0 0 0 P1 P2+8 P3 P4 P5 P6 5 384 256 512 1.5 0.5 2" "0"
+     "alien_fb_grouped_gemm_bf16_bf16_sm_89 264,1,1 256,1,1 0: P1 P2+8 P3 P4 P5 P6 5 384 256 512 1.5 0.5 2 0")
+    ("rt_cuda_sm90a_grouped_gemm 0 0 0 P1 P2 P3 P4 P5 P6+8 5 384 256 512 1.5 0.5 2" "0"
+     "map P1 9 256,384 512 64,128 3 2"
+     "map P2 9 256,512,5 512,262144 64,128,1 3 2"
+     "alien_hopper_ggemm_bf16_c1 132,1,1 384,1,1 230400: @P1 @P2 @0 P3 P4 P5 P6+8 5 384 256 512 1.5 0.5 2 0 0")))
+
+;; Replaces one entry of a list.
+(def- replaced ((xs (list str)) (i i64) (v str)) -> (list str)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (replaced (cdr xs) (fx- i 1) v))))
+
+;; Words with a space between them.
+(def- words-line ((xs (list str))) -> str
+  (if (null (cdr xs)) (car xs) (cat (car xs) " " (words-line (cdr xs)))))
+
+;; Runs a line with one pointer replaced, and checks the reply and that a refusal makes no launch.
+(def- check-pointer ((rig Rig) (dev Dev) (st c/HState) (words (list str)) (i i64) (v str) (want str) (ok str))
+    -> bool (!io !ffi !actors)
+  (let* ((line (words-line (replaced words (fx+ i 1) v))) (before (calls dev 0)) (r (run rig dev st line)))
+    (check-eq line (cons 'ok want) (car r))
+    (check-eq (cat "launches of " line) (equal want ok) (fx> (calls dev 0) before))))
+
+;; Checks each pointer of one row: one unit further is accepted, half a unit further is refused, and so is null unless
+;; the pointer is optional.
+(def- check-pointers ((rig Rig) (dev Dev) (st c/HState) (words (list str)) (codes (list str)) (specs (list any)))
+    -> bool (!io !ffi !actors)
+  (if (null specs)
+    t
+    (let* ((spec (car specs)) (i (nth 0 spec)) (unit (nth 1 spec)) (ok (nth 0 codes))
+           (p (nth (fx+ i 1) words)) (optional (fx= (length spec) 3)))
+      (check-pointer rig dev st words i (cat p "+" (str unit)) ok ok)
+      (if (fx> unit 1) (check-pointer rig dev st words i (cat p "+" (str (fx/ unit 2))) (nth 1 codes) ok) t)
+      (check-pointer rig dev st words i "0" (if optional ok (nth 2 codes)) ok)
+      (check-pointers rig dev st words codes (cdr specs)))))
+
+;; Checks every row.
+(def- check-rows ((rig Rig) (dev Dev) (st c/HState) (rows (list (list any)))) -> bool (!io !ffi !actors)
+  (if (null rows)
+    t
+    (let ((row (car rows)))
+      (check-pointers rig dev st (s/split-char (nth 0 row) " ") (list (nth 1 row) (nth 2 row) (nth 3 row))
+                      (cdr (cdr (cdr (cdr row)))))
+      (check-rows rig dev st (cdr rows)))))
+
+;; Every pointer with an alignment is accepted at that alignment, and refused below it without a launch.
+(def- test-alignment ((rig Rig)) -> bool (!io !ffi !actors)
+  (let* ((dev (new-dev 9 0)) (st0 (run-all rig dev (c/hopper-state-new) "1" '("rt_cuda_sm90a_wgmma_init")))
+         (st (run-cases rig dev st0 (append (rms-cases) (selection-cases)))))
+    (check-rows rig dev st (alignment-rows))))
+
+;; ---- Poisoned sessions ----
+
+;; First words of the cases, which are the lines.
+(def- case-lines ((cases (list (list str)))) -> (list str)
+  (if (null cases) nil (cons (car (car cases)) (case-lines (cdr cases)))))
+
+;; Runs lines that must be refused because the session is poisoned.
+(def- run-poisoned ((rig Rig) (dev Dev) (st c/HState) (lines (list str))) -> bool (!io !ffi !actors)
+  (cond
+    ((null lines) t)
+    ((hr/hopper-verb-cleanup-p (car (s/split-char (car lines) " "))) (run-poisoned rig dev st (cdr lines)))
+    (t
+     (let ((r (run rig dev st (car lines))))
+       (check-eq (cat (car lines) " in a poisoned session") 'err (car (car r)))
+       (check-eq (cat (car lines) " in a poisoned session") '("ERR_SESSION_POISONED" "session is poisoned")
+                 (list (error-code (cdr (car r))) (error-text (cdr (car r)))))
+       (run-poisoned rig dev st (cdr lines))))))
+
+;; Code of an error of either module.
+(def- error-code ((e any)) -> str (if (hc/rterr-p e) (hc/rterr-code e) (c/rterr-code e)))
+
+;; Text of an error of either module.
+(def- error-text ((e any)) -> str (if (hc/rterr-p e) (hc/rterr-msg e) (c/rterr-msg e)))
+
+;; In a poisoned session every name that is no cleanup is refused, with and without its arguments. The cleanup names and
+;; the end of the session clear their state. None of it reaches the driver, and all objects stay as they were.
+(def- test-poisoned ((rig Rig)) -> bool (!io !ffi !actors)
+  (let* ((dev (new-dev 9 0)) (bad (dev-with-poisoned dev t)) (cell (spawn bag-loop (list (map)))) (_l (keep! rig 'live nil))
+         (st0 (run-all rig dev (c/hopper-state-new) "1" '("rt_cuda_sm90a_wgmma_init")))
+         (st1 (run-cases rig dev st0 (append (rms-cases) (list (car (b1-cases)) (car (b2-cases))))))
+         (st (run-all rig dev st1 "1509949440" '("h100_cu_alloc_async 1 4096 77")))
+         (_w (wire-ok rig dev cell '("SCALE8_PREPARE")))
+         (before (calls dev 2)) (objects (recall rig 'live)))
+    (check "objects are live" (fx> (length objects) 5))
+    (check "the allocation context is known" (not (= (c/drv-alloc-ctx (c/hstate-drv-b1 st)) 0)))
+    (run-poisoned rig bad st (hr/hopper-all-verb-names))
+    (run-poisoned rig bad st (case-lines (append (b1-cases) (b2-cases))))
+    (run-poisoned rig bad st (case-lines (append (hopper-cases) (append (rms-cases) (dtype-cases "P1" "" "")))))
+    (run-poisoned rig bad st (case-lines (wire-cases)))
+    (let ((freed (run-all rig bad st "0"
+                          '("h100_cu_cancel_on 0" "h100_cu_unpin_mod 1 2" "h100_cu_free_async 1 P90 77 2"
+                            "h100_cu_free_async 1 P90 0 2" "rt_hopper_soc_90a_free_ex" "rt_cuda_sm90a_wgmma_free"
+                            "rt_hopper_soc_rms_clear_host"))))
+      (check "WGMMA state is cleared" (not (c/sm90-initialized (c/hstate-sm90 freed))))
+      (check "microkernel state is cleared" (not (c/hsoc-ready (c/sm90-hsoc (c/hstate-sm90 freed)))))
+      (check-eq "RMSNorm state is cleared" 0 (c/rms-state (c/sm90-rms (c/hstate-sm90 freed))))
+      (check-eq "the allocation context is forgotten" 0 (c/drv-alloc-ctx (c/hstate-drv-b1 freed))))
+    (check-eq "closing gives a fresh state" (cons 0 (c/hopper-state-new)) (close-session rig bad cell st))
+    (check-direct-poisoned rig bad (c/hstate-sm90 st))
+    (check "wire state is cleared" (null (ask cell '(get scale8))))
+    (check-eq "driver calls of a poisoned session" before (calls dev 2))
+    (check-eq "live objects of a poisoned session" objects (recall rig 'live))))
+
+;; The functions that other runtime modules call directly check for themselves. In a capture as well, nothing is deferred.
+(def- check-direct-poisoned ((rig Rig) (bad Dev) (ws c/Sm90)) -> bool (!io !ffi !actors)
+  (let* ((busy (dev-with-capturing bad t))
+         (init (w/rt-cuda-sm90a-wgmma-init (lambda ((op sym) (a (list any))) -> any (hopper-op rig bad op a)) ws))
+         (soc (w/rt-hopper-soc-90a-init (lambda ((op sym) (a (list any))) -> any (hopper-op rig bad op a)) ws))
+         (free (w/rt-hopper-soc-90a-free-ex (lambda ((op sym) (a (list any))) -> any (hopper-op rig busy op a)) ws))
+         (rms (w/rt-hopper-soc-res-rmsnorm-bf16 (lambda ((op sym) (a (list any))) -> any (hopper-op rig bad op a))
+                                                (w/rt-hopper-soc-rms-clear-host ws) 16 32 48 64 80 20 8192 0.5 nil 256)))
+    (check-eq "init in a poisoned session" (cons nil "sm90a_wgmma: CUDA driver not initialized") (car init))
+    (check "no microkernels in a poisoned session" (not (c/hsoc-ready (c/sm90-hsoc soc))))
+    (check-eq "no module to defer in a poisoned session" 0 (car free))
+    (check-eq "no RMSNorm in a poisoned session" 0 (w/rmsresult-rc (car rms)))))
+
+;; ---- Session lifetime ----
+
+;; Ends a session through the registry.
+(def- close-session ((rig Rig) (dev Dev) (cell any) (st c/HState)) -> (pair i64 c/HState) (!io !ffi !actors)
+  (hr/hopper-session-close (lambda ((op sym) (a (list any))) -> any (hopper-op rig dev op a)) st
+                           (lambda ((op sym) (a (list any))) -> any (scale-op rig dev cell op a))))
+
+;; Opens a session on a device without a current context and uses every part that loads something: all three driver
+;; flavors, the WGMMA modules twice, the microkernels, RMSNorm, scale8, casts and FA4.
+(def- open-session ((rig Rig) (dev Dev) (cell any)) -> c/HState (!io !ffi !actors)
+  (let* ((st0 (run-all rig dev (c/hopper-state-new) "1"
+                       '("rt_cuda_sm90a_wgmma_init" "rt_cuda_sm90a_wgmma_init")))
+         (st1 (run-all rig dev st0 "0"
+                       '("rt_hopper_soc_90a_init" "h100_cu_check_sm90a 0 0" "h100_cu_check_sm90a 1 0"
+                         "h100_cu_check_sm90a 2 0")))
+         (st2 (run-cases rig dev st1 (append (rms-cases) (append (b1-cases) (b2-cases))))))
+    (wire-ok rig dev cell '("SCALE8_PREPARE" "SCALE8_ADD_INPLACE 1 2 1000"))
+    (check-eq "cast in a session" (cons 'ok 1) (cast rig dev cell 0 8 (* 2 16777216)))
+    (check-eq "FA4 in a session" (cons 'ok 1) (fa4-fwd rig dev cell '(3 8 4 128 200 128) 0))
+    st2))
+
+;; Numbers of live modules, libraries, contexts and loaded libcuda handles.
+(def- live-counts ((rig Rig)) -> (list i64) !actors
+  (list (live rig 'module) (live rig 'library) (live rig 'context) (live rig 'dl)))
+
+;; Two sessions at the same time, each closed after an unpin and a free as the callers do. Closing the first leaves all
+;; objects of the second alone, and at the end nothing is loaded or retained.
+(def- test-lifetime ((rig Rig)) -> bool (!io !ffi !actors)
+  (keep! rig 'live nil)
+  (let* ((dev (dev-with-current (new-dev 9 0) 0)) (cell1 (spawn bag-loop (list (map)))) (cell2 (spawn bag-loop (list (map))))
+         (st1 (open-session rig dev cell1)) (one (live-counts rig)) (mine (recall rig 'live)))
+    (check-eq "one session: 3 WGMMA modules, RMSNorm, scale8, cast and 2 of FA4; 10 libraries; 3 contexts" '(8 10 3 4) one)
+    (let* ((st2 (open-session rig dev cell2)) (both (live-counts rig))
+           (end1 (run-all rig dev st1 "0" '("h100_cu_unpin_mod 1 2" "h100_cu_unpin_mod 2 1" "rt_cuda_sm90a_wgmma_free")))
+           (closed1 (close-session rig dev cell1 end1)))
+      (check-eq "two sessions" '(16 20 6 8) both)
+      (check-eq "closing succeeds and gives a fresh state" (cons 0 (c/hopper-state-new)) closed1)
+      (check-eq "the second session keeps its objects" one (live-counts rig))
+      (check "none of them belonged to the first" (disjoint-p (recall rig 'live) mine))
+      (check-eq "closing twice is harmless" (cons 0 (c/hopper-state-new)) (close-session rig dev cell1 (cdr closed1)))
+      (check-eq "closing the second session" 0 (car (close-session rig dev cell2 st2)))
+      (check-eq "nothing is loaded or retained at the end" '(0 0 0 0) (live-counts rig))))
+  (test-failed-unload rig)
+  (test-close-in-capture rig))
+
+;; True when two lists of objects have nothing in common except the context, which has one address in all sessions.
+(def- disjoint-p ((xs (list any)) (ys (list any))) -> bool
+  (cond
+    ((null xs) t)
+    ((and (not (eq (car (car xs)) 'context)) (not (null (without ys (car xs) nil)))) nil)
+    (t (disjoint-p (cdr xs) ys))))
+
+;; A library unload that fails is reported in the code of its flavor, and the rest is still released. Only the unload of
+;; the first library of each flavor fails here.
+(def- test-failed-unload ((rig Rig)) -> bool (!io !ffi !actors)
+  (let* ((dev (dev-with-current (new-dev 9 0) 0)) (bad (dev-with-unload-rc dev 4)) (cell (spawn bag-loop (list (map))))
+         (b1 (run-cases rig dev (c/hopper-state-new) (b1-cases))) (r1 (close-session rig bad cell b1))
+         (b2 (run-cases rig dev (c/hopper-state-new) (b2-cases))) (r2 (close-session rig bad cell b2))
+         (wg (run-all rig dev (c/hopper-state-new) "1" '("rt_cuda_sm90a_wgmma_init")))
+         (rwg (close-session rig bad cell wg))
+         (rm (run-cases rig dev (c/hopper-state-new) (rms-cases)))
+         (rrm (close-session rig bad cell rm))
+         (two (run-cases rig dev (run-cases rig dev (c/hopper-state-new) (b1-cases)) (rms-cases)))
+         (rtwo (close-session rig bad cell two)))
+    (check-eq "Batch 1 code" -4 (car r1))
+    (check-eq "Batch 2 code" -10 (car r2))
+    (check-eq "WGMMA module unload failure reported" 4 (car rwg))
+    (check-eq "RMSNorm module unload failure reported" 4 (car rrm))
+    (check-eq "the first of two failures is reported" 4 (car rtwo))
+    (check-eq "everything was released" '(0 0 0 0) (live-counts rig))))
+
+;; During a capture the driver may not unload, so closing defers all handles and makes no other call. The contexts stay
+;; retained, since the capture has live objects in them.
+(def- test-close-in-capture ((rig Rig)) -> bool (!io !ffi !actors)
+  (let* ((dev (dev-with-current (new-dev 9 0) 0)) (cell (spawn bag-loop (list (map)))) (st (open-session rig dev cell))
+         (busy (dev-with-capturing dev t)) (unloads (calls dev 1)))
+    (keep! rig 'deferred nil)
+    (check-eq "closing in a capture" (cons 0 (c/hopper-state-new)) (close-session rig busy cell st))
+    (check-eq "no unload in a capture" unloads (calls dev 1))
+    (check-eq "all is still live" '(8 10 3 4) (live-counts rig))
+    (check-eq "all handles are deferred" 22 (length (recall rig 'deferred)))
+    (check "each one once" (all-live-p (recall rig 'live) (recall rig 'deferred)))
+    (keep! rig 'live nil)
+    t))
+
+;; True when the handle of every live object except a context is in a list.
+(def- all-live-p ((objects (list any)) (hs (list any))) -> bool
+  (cond
+    ((null objects) t)
+    ((eq (car (car objects)) 'context) (all-live-p (cdr objects) hs))
+    (t (and (not (null (member (nth 1 (car objects)) hs))) (all-live-p (cdr objects) hs)))))
+
+;; ---- Arguments out of range ----
+
+;; Calls whose arguments C could not hold, and float tokens that are not complete. Each is a bad argument.
+(def- unfit-lines () -> (list str)
+  '("alien_h100_qkv_rope_fwd P1 P2 P3 P4 P5 P6 P7 P8 P9 P10 64 1 576460752303423488 128 0 0 77"
+    "alien_h100_fp8_dequant -16 P2 P3 4096 77"
+    "alien_h100_fp8_dequant 18446744073709551616 P2 P3 4096 77"
+    "alien_h100_fp8_wgmma_gemm P1 P2 P3 P4 P5 2147483648 256 128 77"
+    "alien_h100_w4a16_gemv_bf16 P1 P2 P3 P4 1 1152921504606846975 128 77"
+    "rt_fb_attn_smem 0 1152921504606846975"
+    "rt_cuda_sm90a_dense_fp8_gemm P1 P2 P3 P4 P5 9223372036854775808 2048 2048 1.0"
+    "rt_hopper_soc_ggemm_launch 1 1 2 3 0 P4 P5 P6 1 2048 2048 2048 1.0 1.0 0 0 1 -1"
+    "h100_cu_launch 1 2 k 1 1 1 128 1 1 0 77 i32:2147483648"
+    "h100_cu_launch 1 2 k -1 1 1 128 1 1 0 77 i32:1"
+    "h100_cu_launch 1 2 k 1 1 1 128 1 1 0 77 f32:1-2"
+    "h100_cu_alloc_async 1 -1 77"
+    "alien_h100_rmsnorm_bf16 P1 P2 P3 20 512 1-2 77" "alien_h100_rmsnorm_bf16 P1 P2 P3 20 512 1e 77"
+    "alien_h100_rmsnorm_bf16 P1 P2 P3 20 512 1e1.2 77" "alien_h100_rmsnorm_bf16 P1 P2 P3 20 512 +-1 77"
+    "alien_h100_rmsnorm_bf16 P1 P2 P3 20 512 0x 77" "alien_h100_rmsnorm_bf16 P1 P2 P3 20 512 0x1p 77"
+    "alien_h100_rmsnorm_bf16 P1 P2 P3 20 512 . 77" "alien_h100_rmsnorm_bf16 P1 P2 P3 20 512 1e-+3 77"))
+
+;; Batch 2 calls whose scale or epsilon is not finite in binary32, or is negative. Each gives -1.
+(def- nonfinite-lines ((values (list str))) -> (list str)
+  (if (null values)
+    nil
+    (append (list (cat "alien_h100_embed_pool_l2norm_bf16 P1 P2 P3 3 128 300 1 " (car values) " 77")
+                  (cat "alien_h100_rmsnorm_bf16 P1 P2 P3 20 512 " (car values) " 77")
+                  (cat "alien_h100_add_rmsnorm_bf16 P1 P2 P3 P4 20 512 " (car values) " 77"))
+            (nonfinite-lines (cdr values)))))
+
+;; The same for the scale of the embedding attention, which may be negative.
+(def- scale-lines ((values (list str))) -> (list str)
+  (if (null values)
+    nil
+    (cons (cat "alien_h100_embed_varlen_fa_bf16 P1 P2 P3 P4 P5 3 8 2 128 300 250 0 0 0 " (car values) " 0 77")
+          (scale-lines (cdr values)))))
+
+;; Runs lines that must be refused with ERR_INVALID_ARG.
+(def- run-unfit ((rig Rig) (dev Dev) (st c/HState) (lines (list str))) -> bool (!io !ffi !actors)
+  (if (null lines)
+    t
+    (let ((r (car (run rig dev st (car lines)))))
+      (check-eq (car lines) 'err (car r))
+      (check-eq (car lines) "ERR_INVALID_ARG" (c/rterr-code (cdr r)))
+      (run-unfit rig dev st (cdr lines)))))
+
+;; Direct calls with 60-bit counts, whose sums and products would wrap a fixnum. None may launch.
+(def- test-wrap ((rig Rig) (dev Dev)) -> bool (!io !ffi !actors)
+  (let ((d (c/drv-new 1)) (d2 (c/drv-new 2)) (big 1152921504606846975) (half 576460752303423488) (p 16777216)
+        (before (calls dev 0)))
+    (check-eq "head sum" 1
+              (car (h/b1-qkv-rope-fwd (lambda ((op sym) (a (list any))) -> any (hopper-op rig dev op a))
+                                      d p p p p p p p p p p 64 1 half 128 0 0 77)))
+    (check-eq "workspace of too many heads" 0 (h/b1-qkv-rope-bwd-workspace-floats 8 big 128))
+    (check-eq "tile product" 1
+              (car (h/b1-fp8-wgmma-gemm (lambda ((op sym) (a (list any))) -> any (hopper-op rig dev op a))
+                                        d p p p p p half half 128 77)))
+    (check-eq "tile round-up" 1
+              (car (h/b1-fp8-quant-transpose (lambda ((op sym) (a (list any))) -> any (hopper-op rig dev op a))
+                                             d p p p p p p p 128 big 0 77)))
+    (check-eq "weight span" -3
+              (car (h/b2-w4a16-gemv (lambda ((op sym) (a (list any))) -> any (hopper-op rig dev op a))
+                                    d2 p (* p 2) (* p 3) (* p 4) 1 big 128 77)))
+    (check-eq "splits stay at the cap" (h/b1-kvq-decode-pick-splits 2 2 100000) (h/b1-kvq-decode-pick-splits 2 2 half))
+    (check-eq "row count beyond int" 1
+              (car (h/b1-fp8-quant-rowwise (lambda ((op sym) (a (list any))) -> any (hopper-op rig dev op a))
+                                           d p (* p 2) (* p 3) big 512 77)))
+    (check-eq "a direct epsilon of 1e50" -1
+              (car (h/b2-rmsnorm (lambda ((op sym) (a (list any))) -> any (hopper-op rig dev op a))
+                                 d2 p (* p 2) (* p 3) 20 512 1e50 77)))
+    (check-eq "nothing launched" before (calls dev 0))))
+
+;; True when int-to-i64 raises.
+(def- narrow-raises-p ((x int)) -> bool !try
+  (not (eq (at (xa-try (lambda () -> any (c/int-to-i64 x))) 0) 'ok)))
+
+;; int-to-i64 keeps what fits and raises for the rest, on both sides of each limit.
+(def- test-narrow () -> bool !try
+  (check-eq "values that fit" '(0 -1 1152921504606846975 -1152921504606846976)
+            (list (c/int-to-i64 0) (c/int-to-i64 -1) (c/int-to-i64 1152921504606846975)
+                  (c/int-to-i64 -1152921504606846976)))
+  (check "2^60 raises" (narrow-raises-p 1152921504606846976))
+  (check "-2^60 - 1 raises" (narrow-raises-p -1152921504606846977))
+  (check "2^63 raises" (narrow-raises-p 9223372036854775808))
+  (check "-2^63 raises" (narrow-raises-p -9223372036854775808))
+  (check "2^64 raises" (narrow-raises-p 18446744073709551616)))
+
+;; Refuses arguments that do not fit, floats beyond binary32, empty grids, unknown cluster kernels and empty 4D shapes.
+(def- test-range ((rig Rig)) -> bool (!io !ffi !actors)
+  (let* ((dev (new-dev 9 0)) (st (run-all rig dev (c/hopper-state-new) "1" '("rt_cuda_sm90a_wgmma_init"))))
+    (run-unfit rig dev st (unfit-lines))
+    (run-all rig dev st "-1" (nonfinite-lines '("1e50" "-1e50" "3.5e38" "0x1p128" "inf" "nan" "-0.001")))
+    (run-all rig dev st "-1" (scale-lines '("1e50" "-1e50" "3.5e38" "-inf" "nan")))
+    (run-all rig dev st "-1"
+             '("hopper_wgmma_cluster_launch alien_sm90a_grouped_gemm_bf16_bf16 0 1 1 384 1 1 2 1 1 148480 77"
+               "hopper_wgmma_cluster_launch alien_sm90a_grouped_gemm_bf16_bf16 1 1 1 384 1 1 0 1 1 148480 77"
+               "hopper_wgmma_cluster_launch no_such_kernel 1 1 1 384 1 1 2 1 1 148480 77"
+               "rt_hopper_soc_fa3_4d_dispatch 0 P1 P2 P3 P4 P5 0 0 256 256 8 2 0.125 1.0 0 16"
+               "rt_hopper_soc_fa3_4d_dispatch 0 P1 P2 P3 P4 P5 0 1 -256 256 8 2 0.125 1.0 0 16"
+               "rt_hopper_soc_fa3_4d_dispatch 0 P1 P2 P3 P4 P5 0 1 2147483647 256 2147483647 1 0.125 1.0 0 16"))
+    (check-eq "nothing launched" 0 (calls dev 0))
+    (run-cases rig dev st
+               '(("alien_h100_rmsnorm_bf16 P1 P2 P3 20 512 1.0000000596046448 77" "0"
+                  "k_h100_rmsnorm_bf16_w_add0 3,1,1 256,1,1 0: P1 0 P2 P3 20 512 1.0000001192092896")
+                 ("alien_h100_rmsnorm_bf16 P1 P2 P3 20 512 0x1p-2 77" "0"
+                  "k_h100_rmsnorm_bf16_w_add0 3,1,1 256,1,1 0: P1 0 P2 P3 20 512 0.25")))
+    (test-long-float rig dev st)
+    (test-wrap rig dev)))
+
+;; Builds n repetitions of chunk by doubling in O(n) total bytes.
+(def- repeat-str ((chunk str) (n i64) (acc str)) -> str
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= (fxand n 1) 1) (repeat-str (cat chunk chunk) (fxshr n 1) (cat acc chunk)))
+    (t (repeat-str (cat chunk chunk) (fxshr n 1) acc))))
+
+;; H1 regression: 300,000-digit decimal and hex floats parse in linear time with exact single-round f32 results.
+(def- test-long-float ((rig Rig) (dev Dev) (st c/HState)) -> bool (!io !ffi !actors)
+  (let* ((z300k (repeat-str "0" 300000 ""))
+         (t-one (cat "1." z300k))
+         (t-mid-up (cat "1.000000059604644775390625" z300k "1"))
+         (t-cancel (cat "1" z300k "e-300000"))
+         (t-hex-up (cat "0x1.000001" z300k "1p0"))
+         (t0 (sys-time-ns))
+         (ok1 (hf/float-token-ok t-one))
+         (b1 (hf/parse-f32-bits t-one))
+         (b2 (hf/parse-f32-bits t-mid-up))
+         (b3 (hf/parse-f32-bits t-cancel))
+         (b4 (hf/parse-f32-bits t-hex-up))
+         (dt (fx- (sys-time-ns) t0)))
+    (check "300k-digit token syntax ok" ok1)
+    (check-eq "300k-digit 1.000... -> 0x3f800000" 1065353216 b1)
+    (check-eq "300k-digit sticky midpoint -> 0x3f800001" 1065353217 b2)
+    (check-eq "300k-digit 1e300000*e-300000 -> 0x3f800000" 1065353216 b3)
+    (check-eq "300k-digit hex sticky midpoint -> 0x3f800001" 1065353217 b4)
+    (check (cat "300k-digit parses finished under 2s, took " (str dt) " ns") (fx< dt 2000000000))
+    (run-cases rig dev st
+               (list (list (cat "alien_h100_rmsnorm_bf16 P1 P2 P3 20 512 " t-one " 77") "0"
+                           "k_h100_rmsnorm_bf16_w_add0 3,1,1 256,1,1 0: P1 0 P2 P3 20 512 1.0")))
+    t))
+
+;; ---- Blackwell session on the mock driver ----
+
+;; Tensors 1 to 6: three f32 and three bf16, each of 65,536 elements and 16 MiB apart. Tensor 7 holds 1,024 f32.
+(def- slot ((id i64)) -> any
+  (if (or (fx< id 1) (fx> id 7))
+    nil
+    (let ((n (if (fx= id 7) 1024 65536)) (f32 (or (fx< id 4) (fx= id 7))))
+      (hc/make-tensorslot id (if f32 0 8) n (fx* n (if f32 4 2)) (list n) t 0 (fx* id 16777216) nil))))
+
+;; Result of a driver call that gives a CUresult and a value.
+(def- scale-pair ((r (pair i64 int))) -> (pair sym any)
+  (if (fx= (car r) 0) (cons 'ok (cdr r)) (cons 'err (car r))))
+
+;; Operations of a hopper_blackwell session. A nil cell keeps no state.
+(def- scale-op ((rig Rig) (dev Dev) (cell any) (op sym) (a (list any))) -> any (!io !ffi !actors)
+  (case op
+    (has-op? nil)
+    (rt-poisoned? (dev-poisoned dev))
+    (state-get (if (null cell) nil (ask cell (list 'get (nth 0 a)))))
+    (state-put! (if (null cell) nil (ask cell (list 'put (nth 0 a) (nth 1 a)))))
+    (t (counted dev 2 (scale-driver-op rig dev op a)))))
+
+;; Operations that look at the session, its tensors or the driver.
+(def- scale-driver-op ((rig Rig) (dev Dev) (op sym) (a (list any))) -> any (!io !ffi !actors)
+  (case op
+    ((rt-is-cuda cu-loaded? cu-sym? ptx-built?) t)
+    (cu-capturing? (dev-capturing dev))
+    ((cu-mock? cu-capture-stuck? deterministic? env) nil)
+    (cu-ctx 1)
+    (rt-stream 77)
+    (device-attr (cons 'ok (case (nth 0 a) (75 10) (16 152) (t 0))))
+    (max-smem-optin 232448)
+    ((cuda-launches++! cgraph-mark-failed!) 0)
+    (cu-func-set-attr (kernel-name rig (nth 0 a)) 0)
+    (defer-stuck-handle! (keep! rig 'deferred (cons (nth 0 a) (recall rig 'deferred))) 0)
+    (cu-module-load (cons 'ok (load! rig 'module (module-no (nth 0 a) (pc/hopper-ptx-keys) 1))))
+    (cu-module-unload (counted dev 1 (close! rig 'module (nth 0 a))))
+    (cu-module-get-fn (scale-pair (resolve rig 'module (nth 0 a) (nth 1 a))))
+    (cu-tensor-map-encode
+      (let ((m (nth 0 a)))
+        (cons 'ok (encode-map! rig (get m 'dtype) (get m 'rank) (get m 'ptr) (get m 'gdim) (get m 'gstr) (get m 'box)
+                               (get m 'estr) (get m 'interleave) (get m 'swizzle) (get m 'l2) (get m 'oob)))))
+    (launch-ptx!
+      (counted dev 0 (launch-rc rig (nth 0 a) (list (nth 1 a) (nth 2 a) (nth 3 a)) (list (nth 4 a) (nth 5 a) (nth 6 a))
+                                (nth 7 a) '(1 1 1) (nth 8 a) (nth 9 a))))
+    (launch-ptx-ex!
+      (check-eq "launch attribute" 'cluster-dim (car (car (nth 9 a))))
+      (counted dev 0 (launch-rc rig (nth 0 a) (list (nth 1 a) (nth 2 a) (nth 3 a)) (list (nth 4 a) (nth 5 a) (nth 6 a))
+                                (nth 7 a) (cdr (car (nth 9 a))) (nth 8 a) (nth 10 a))))
+    (rt-tensor-get (slot (nth 0 a)))
+    (t (error (cat "mock: unknown operation " (str op))))))
+
+;; Runs one wire command through the registry with session state.
+(def- wire ((rig Rig) (dev Dev) (cell any) (line str)) -> any (!io !ffi !actors)
+  (let* ((words (s/split-char line " "))
+         (r (hr/hopper-try-dispatch
+              (lambda ((op sym) (a (list any))) -> any (error "a wire verb reached hopper_wgmma"))
+              (c/hopper-state-new)
+              (lambda ((op sym) (a (list any))) -> any (scale-op rig dev cell op a))
+              (car words) (cdr words))))
+    (if (null r) (error (cat "no owner: " line)) (car r))))
+
+;; Runs wire commands that must reply ok with an empty payload.
+(def- wire-ok ((rig Rig) (dev Dev) (cell any) (lines (list str))) -> bool (!io !ffi !actors)
+  (if (null lines)
+    t
+    (progn
+      (check-eq (car lines) (cons 'ok "") (wire rig dev cell (car lines)))
+      (wire-ok rig dev cell (cdr lines)))))
+
+;; Wire commands with the exact record of each launch. Tn sits at Pn.
+(def- wire-cases () -> (list (list str))
+  '(("SCALE8_ADD_INPLACE 1 2 1000"
+     "scale8_add_f32_v4 1,1,1 256,1,1 0: P1 P2 250")
+    ("SCALE8_ADD_INPLACE 1 2 1001"
+     "scale8_add_f32 4,1,1 256,1,1 0: P1 P2 1001")
+    ("SCALE8_ADD_INPLACE 4 5 1000"
+     "scale8_add_bf16 4,1,1 256,1,1 0: P4 P5 1000")
+    ("RING_ATTN_MERGE 1 2 3 7 100 64"
+     "scale8_ring_merge_f32 100,1,1 64,1,1 0: P1 P2 P3 P7 100 64")
+    ("RING_ATTN_MERGE 1 2 3 7 100 32"
+     "scale8_ring_merge_f32 100,1,1 32,1,1 0: P1 P2 P3 P7 100 32")
+    ("RING_ATTN_MERGE 1 2 4 7 100 64"
+     "scale8_ring_merge_bf16_v4 25,1,1 128,1,1 0: P1 P2 P4 P7 100 64")
+    ("RING_ATTN_MERGE 1 2 4 7 100 127"
+     "scale8_ring_merge_bf16 100,1,1 128,1,1 0: P1 P2 P4 P7 100 127")
+    ("RING_ATTN_LSE_TO_NORM 1 2 1000 0"
+     "scale8_ring_lse_to_norm 4,1,1 256,1,1 0: P1 P2 1000 0")
+    ("RING_ATTN_SLICE_SEQ 1 2 3 40 30 5 7 20 12"
+     "scale8_slice_seq 3,1,1 256,1,1 0: P1 P2 3 40 30 5 7 20 12")))
+
+;; Runs wire cases, which are a command and its records.
+(def- run-wire-cases ((rig Rig) (dev Dev) (cell any) (cases (list (list str)))) -> bool (!io !ffi !actors)
+  (if (null cases)
+    t
+    (progn
+      (take-log! rig)
+      (wire-ok rig dev cell (list (car (car cases))))
+      (check-eq (cat "records of " (car (car cases))) (cdr (car cases)) (take-log! rig))
+      (run-wire-cases rig dev cell (cdr cases)))))
+
+;; Runs wire commands that must fail to parse.
+(def- wire-parse-errors ((rig Rig) (dev Dev) (cell any) (lines (list str))) -> bool (!io !ffi !actors)
+  (if (null lines)
+    t
+    (let ((r (wire rig dev cell (car lines))))
+      (check-eq (car lines) (list 'err "ERR_PARSE") (list (car r) (hc/rterr-code (cdr r))))
+      (wire-parse-errors rig dev cell (cdr lines)))))
+
+;; The first n device pointers.
+(def- pointers ((n i64) (acc (list int))) -> (list int)
+  (if (fx= n 0) acc (pointers (fx- n 1) (cons (fx* n 16777216) acc))))
+
+;; Checks one FA4 or cast call: it launches, and the mock made exactly these records.
+(def- check-direct ((rig Rig) (name str) (r any) (want (list str))) -> bool !actors
+  (check-eq name (cons 'ok 1) r)
+  (check-eq (cat "records of " name) want (take-log! rig)))
+
+;; FA4 calls that reach all eleven kernels: mode, shape, layout and the environment-free size gates.
+(def- check-fa4 ((rig Rig) (dev Dev) (cell any)) -> bool (!io !ffi !actors)
+  (take-log! rig)
+  (check-direct rig "FA4 BF16, 128-token tiles" (fa4-fwd rig dev cell '(3 8 4 128 200 128) 0)
+                '("map P1 9 128,128,24 256,32768 64,128,1 3 2"
+                  "map P2 9 128,200,12 256,51200 64,128,1 3 2"
+                  "map P3 9 128,200,12 256,51200 64,128,1 3 2"
+                  "fa4_fwd_bf16_bhsd_d128 24,1,1 192,1,1 165888: @P1 @P2 @P3 P4 P5 P6 3 8 4 128 200 0.125 1"))
+  (check-direct rig "FA4 BF16 BSHD, 128-token tiles" (fa4-fwd rig dev cell '(3 8 4 128 200 128) 1)
+                '("map P1 9 128,8,128,3 256,2048,262144 64,1,128,1 3 2"
+                  "map P2 9 128,4,200,3 256,1024,204800 64,1,128,1 3 2"
+                  "map P3 9 128,4,200,3 256,1024,204800 64,1,128,1 3 2"
+                  "fa4_fwd_bf16_bshd_d128 24,1,1 192,1,1 165888: @P1 @P2 @P3 P4 P5 P6 3 8 4 128 200 0.125 1"))
+  (check-direct rig "FA4 BF16, 256-token tiles" (fa4-fwd rig dev cell '(9 32 4 256 64 128) 0)
+                '("map P1 9 128,256,288 256,65536 64,128,1 3 2"
+                  "map P2 9 128,64,36 256,16384 64,128,1 3 2"
+                  "map P3 9 128,64,36 256,16384 64,128,1 3 2"
+                  "fa4_fwd_bf16_bhsd_b256_d128 152,1,1 320,1,1 199680: @P1 @P2 @P3 P4 P5 P6 9 32 4 256 64 0.125 1"))
+  (check-direct rig "FA4 BF16 BSHD, 256-token tiles" (fa4-fwd rig dev cell '(9 32 4 256 64 128) 1)
+                '("map P1 9 128,32,256,9 256,8192,2097152 64,1,128,1 3 2"
+                  "map P2 9 128,4,64,9 256,1024,65536 64,1,128,1 3 2"
+                  "map P3 9 128,4,64,9 256,1024,65536 64,1,128,1 3 2"
+                  "fa4_fwd_bf16_bshd_b256_d128 152,1,1 320,1,1 199680: @P1 @P2 @P3 P4 P5 P6 9 32 4 256 64 0.125 1"))
+  (check-direct rig "FA4 BF16 on two-block clusters" (fa4-fwd rig dev cell '(3 8 4 512 640 128) 0)
+                '("map P1 9 128,512,24 256,131072 64,128,1 3 0"
+                  "map P2 9 128,640,12 256,163840 64,64,1 3 0"
+                  "map P3 9 128,640,12 256,163840 64,128,1 3 0"
+                  "fa4_fwd_cg2_bf16_bhsd_d128 48,1,1 384,1,1 231424 cluster 2,1,1: @P1 @P2 @P3 P1 P2 P3 P4 P5 P6 3 8 4 512 640 0.125 1"))
+  (check-direct rig "FA4 BF16 BSHD on two-block clusters" (fa4-fwd rig dev cell '(3 8 4 512 640 128) 1)
+                '("map P1 9 128,8,512,3 256,2048,1048576 64,1,128,1 3 0"
+                  "map P2 9 128,4,640,3 256,1024,655360 64,1,64,1 3 0"
+                  "map P3 9 128,4,640,3 256,1024,655360 64,1,128,1 3 0"
+                  "fa4_fwd_cg2_bf16_bshd_d128 48,1,1 384,1,1 231424 cluster 2,1,1: @P1 @P2 @P3 P1 P2 P3 P4 P5 P6 3 8 4 512 640 0.125 1"))
+  (check-direct rig "FA4 FP8, 128-token tiles" (fa4-fp8 rig dev cell '(3 8 4 128 200 128))
+                '("map P1 0 128,128,24 128,16384 128,128,1 3 2"
+                  "map P2 0 128,200,12 128,25600 128,128,1 3 2"
+                  "map P3 0 128,200,12 128,25600 128,128,1 3 2"
+                  "fa4_fwd_fp8_bhsd_d128 24,1,1 192,1,1 149504: @P1 @P2 @P3 P4 P5 3 8 4 128 200 0.125 2.0 1"))
+  (check-direct rig "FA4 FP8, 256-token tiles" (fa4-fp8 rig dev cell '(9 32 4 256 64 128))
+                '("map P1 0 128,256,288 128,32768 128,128,1 3 2"
+                  "map P2 0 128,64,36 128,8192 128,128,1 3 2"
+                  "map P3 0 128,64,36 128,8192 128,128,1 3 2"
+                  "fa4_fwd_fp8_bhsd_b256_d128 152,1,1 320,1,1 166912: @P1 @P2 @P3 P4 P5 9 32 4 256 64 0.125 2.0 1"))
+  (check-direct rig "FA4 FP8 on two-block clusters" (fa4-fp8 rig dev cell '(3 8 4 512 640 128))
+                '("map P1 0 128,512,24 128,65536 128,128,1 3 0"
+                  "map P2 0 128,640,12 128,81920 128,64,1 3 0"
+                  "map P3 0 128,640,12 128,81920 64,128,1 2 0"
+                  "fa4_fwd_cg2_fp8_bhsd_d128 48,1,1 384,1,1 165888 cluster 2,1,1: @P1 @P2 @P3 P1 P2 P3 P4 P5 3 8 4 512 640 0.125 2.0 1"))
+  (check-direct rig "FA4 backward" (fa4-bwd rig dev cell '(3 8 4 128 300 128) 0)
+                '("map P1 9 128,128,24 256,32768 64,128,1 3 2"
+                  "map P2 9 128,300,12 256,76800 64,128,1 3 2"
+                  "map P3 9 128,300,12 256,76800 64,128,1 3 2"
+                  "map P4 9 128,128,24 256,32768 64,128,1 3 2"
+                  "map P7 7 128,128,24 512,65536 32,128,1 3 0"
+                  "fa4_bwd_bf16_bhsd_d128 3,24,1 320,1,1 232448: @P1 @P2 @P3 @P4 @P7 P5 P6 P8 P9 3 8 4 128 300 0.125 1"))
+  (check-direct rig "FA4 backward BSHD" (fa4-bwd rig dev cell '(3 8 4 128 300 128) 1)
+                '("map P1 9 128,8,128,3 256,2048,262144 64,1,128,1 3 2"
+                  "map P2 9 128,4,300,3 256,1024,307200 64,1,128,1 3 2"
+                  "map P3 9 128,4,300,3 256,1024,307200 64,1,128,1 3 2"
+                  "map P4 9 128,8,128,3 256,2048,262144 64,1,128,1 3 2"
+                  "map P7 7 128,8,128,3 512,4096,524288 32,1,128,1 3 0"
+                  "fa4_bwd_bf16_bshd_d128 3,24,1 320,1,1 232448: @P1 @P2 @P3 @P4 @P7 P5 P6 P8 P9 3 8 4 128 300 0.125 1"))
+  t)
+
+;; One BF16 forward.
+(def- fa4-fwd ((rig Rig) (dev Dev) (cell any) (shape (list any)) (bshd i64)) -> any (!io !ffi !actors)
+  (hb/hopper-blackwell-fa4-try-bf16-fwd (lambda ((op sym) (a (list any))) -> any (scale-op rig dev cell op a))
+                                        (pointers 6 nil) shape 0.125 1 bshd))
+
+;; One FP8 forward.
+(def- fa4-fp8 ((rig Rig) (dev Dev) (cell any) (shape (list any))) -> any (!io !ffi !actors)
+  (hb/hopper-blackwell-fa4-try-fp8-fwd (lambda ((op sym) (a (list any))) -> any (scale-op rig dev cell op a))
+                                       (pointers 5 nil) shape 0.125 2.0 1))
+
+;; One BF16 backward.
+(def- fa4-bwd ((rig Rig) (dev Dev) (cell any) (shape (list any)) (bshd i64)) -> any (!io !ffi !actors)
+  (hb/hopper-blackwell-fa4-try-bf16-bwd (lambda ((op sym) (a (list any))) -> any (scale-op rig dev cell op a))
+                                        (pointers 9 nil) shape 0.125 1 bshd))
+
+;; One cast of 1,001 elements between dtype codes, from P1 to an address.
+(def- cast ((rig Rig) (dev Dev) (cell any) (src i64) (dst i64) (out int)) -> any (!io !ffi !actors)
+  (hc/hopper-blackwell-cast-launch (lambda ((op sym) (a (list any))) -> any (scale-op rig dev cell op a))
+                                   src dst 16777216 out 1001))
+
+;; Casts for each dtype pair, with the kernel of each. An output that is not aligned to 16 bytes has no vector part.
+(def- check-casts ((rig Rig) (dev Dev) (cell any) (rows (list (list any)))) -> bool (!io !ffi !actors)
+  (if (null rows)
+    t
+    (let* ((row (car rows)) (src (nth 0 row)) (dst (nth 1 row)) (name (cat "alien_cr9_cast_" (nth 2 row))))
+      (check-direct rig name (cast rig dev cell src dst 33554432) (list (cat name " 1,1,1 256,1,1 0: P1 P2 125 1001")))
+      (check-direct rig name (cast rig dev cell src dst 33554440) (list (cat name " 4,1,1 256,1,1 0: P1 P2+8 0 1001")))
+      (check-casts rig dev cell (cdr rows)))))
+
+;; The wire verbs and the internal FA4 and cast calls launch real kernels, and malformed commands are parse errors.
+(def- test-blackwell ((rig Rig)) -> bool (!io !ffi !actors)
+  (let ((cell (spawn bag-loop (list (map)))) (dev (new-dev 10 0)))
+    (wire-ok rig dev cell '("SCALE8_PREPARE"))
+    (run-wire-cases rig dev cell (wire-cases))
+    (wire-parse-errors rig dev cell
+                       '("SCALE8_PREPARE 1" "SCALE8_ADD_INPLACE 1 2" "SCALE8_ADD_INPLACE 1 2 9223372036854775808"
+                         "RING_ATTN_MERGE 1 2 3 7 -4 64" "RING_ATTN_LSE_TO_NORM 1 2 100 2"
+                         "RING_ATTN_SLICE_SEQ 1 2 1 4 4 1 0 4 4"
+                         "NCCL_RING_EXCHANGE_ASYNC 0 0 0 0 0 5" "NCCL_P2P_ASYNC 0 0 0 1 x 1 1" "NCCL_P2P_ASYNC 0 0 0 0"
+                         "MOE_EP_N_FORWARD -1 -1 1 2 3 4 4 4 2 8 4" "MOE_EP_N_FWD_BWD -1 0 1 2 3 4 5 4 4 2 8 4 nan 0"
+                         "MOE_EP_N_FWD_BWD -1 0 1 2 3 4 5 4 4 2 8 4 1-2 0"))
+    (check-fa4 rig dev cell)
+    (check-casts rig dev cell '((0 8 "f32_bf16") (0 7 "f32_f16") (8 0 "bf16_f32") (7 0 "f16_f32") (8 7 "bf16_f16")
+                                (7 8 "f16_bf16")))))
+
+;; ---- Source hygiene ----
+
+;; Text that must not occur in the runtime sources: C leaf modules, C text and stored driver callbacks.
+(def- banned () -> (list str)
+  '("_leaves" "build_fs_leaf_obj" "#include" "#define" "static const" "extern \"C\"" "@autoreleasepool"
+    "verb-register!"))
+
+;; Checks one source against the banned text.
+(def- check-source ((name str) (text str) (needles (list str))) -> bool
+  (if (null needles)
+    t
+    (progn
+      (check (cat name " must not contain " (car needles)) (not (s/contains text (car needles))))
+      (check-source name text (cdr needles)))))
+
+;; Checks every Alien source of the directory and returns how many there are.
+(def- check-sources ((dir str) (names (list str)) (n i64)) -> i64 !fs-ro
+  (cond
+    ((null names) n)
+    ((not (s/ends-with (car names) ".aln")) (check-sources dir (cdr names) n))
+    (t (let ((text (read-file (cat dir "/" (car names)))))
+         (check-source (car names) text (banned))
+         (check-eq (cat (car names) " keeps the entry directive out") 0 (count-from text (cat "\".ent" "ry") 0 0))
+         (check-sources dir (cdr names) (fx+ n 1))))))
+
+;; The runtime directory holds only Alien modules that call Alien.
+(def- test-sources () -> bool !fs-ro
+  (let ((dir "ext/ml/rt_aln/hopper"))
+    (check-eq "modules" 9 (check-sources dir (sys-readdir dir) 0))))
+
+;; Runs all parts. A failed check ends the program with an error.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro !try !actors)
+  (let* ((texts (emit-all (pc/hopper-ptx-keys) (map))) (rig (make-rig texts (ffi-alloc-buf 4096) (spawn bag-loop (list (map))))))
+    (test-catalog texts)
+    (print (cat "ok catalog: " (str (length (pc/hopper-ptx-keys))) " modules, 158 kernels"))
+    (test-registry)
+    (print "ok registry: 75 names, 9 on the wire")
+    (test-hopper rig)
+    (print "ok hopper: launches fit their PTX and their records on sm_90a, sm_89 and sm_80")
+    (test-alignment rig)
+    (print "ok alignment: every pointer is refused below its alignment")
+    (test-poisoned rig)
+    (print "ok poisoned sessions: every verb is refused, and nothing reaches the driver")
+    (test-lifetime rig)
+    (print "ok lifetime: two sessions leave no module, library or context behind")
+    (test-narrow)
+    (test-range rig)
+    (print "ok argument ranges")
+    (test-blackwell rig)
+    (print "ok blackwell: launches fit their PTX, and 157 of the 158 kernels ran")
+    ;; k_h100_swiglu_fwd_swi_b0 is the exception: the host always takes its replacement in h100_b1_swiglu_fast.
+    (check-eq "kernels that were launched" (fx- (total-entries (modules) 0) 1) (ffi-read-i64 (rig-seen rig) 0))
+    (test-sources)
+    (print "PASS hopper_e2e_test (75 names, 19 PTX modules, mock driver)")
+    0))

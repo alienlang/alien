@@ -1,0 +1,993 @@
+;;; ext/ml/rt_aln/hopper/hopper_blackwell.aln -- Pure Alien Blackwell SM100 FA4/CG2,
+;;; 4D parallel P2P, 8-GPU scale, and CUDA cast runtime.
+;;;
+;;; This module owns FA4 preparation and launches, grouped NCCL P2P, ring
+;;; exchange, and wire dispatch. hopper_blackwell_ctx.aln holds the session
+;;; operation contract, parsing, cast, and scale8 kernels, while
+;;; hopper_blackwell_moe.aln holds N-rank expert parallelism. Together they
+;;; replace the host logic of rt_cuda_flash_fa4_sm100.h,
+;;; rt_cuda_flash_fa4_cg2_sm100.h, rt_cuda_4d_parallel.h,
+;;; rt_cuda_8gpu_scale.h, and rt_cuda_cast.h, preserving verb names, parsing,
+;;; validation order, launch geometry, kernel arguments, reply payloads, and
+;;; error text. Dispatch takes the arguments after the verb and returns nil for a
+;;; verb another subsystem owns. hopper_registry.aln holds the verb inventory.
+
+(module hopper_blackwell
+  (import hopper_blackwell_ctx :only (
+            RtErr make-rterr rterr-p rterr-code rterr-msg TensorSlot make-tensorslot
+            tensorslot-p tensorslot-handle tensorslot-dtype tensorslot-numel
+            tensorslot-nbytes tensorslot-shape tensorslot-is-cuda tensorslot-host-ptr
+            tensorslot-dev-ptr tensorslot-pinned HbGroup make-hbgroup hbgroup-p hbgroup-id
+            hbgroup-rank hbgroup-world hbgroup-is-nccl hbgroup-nccl-comm ok err errp HbCtx
+            call call-or bag bag-put lmap lfilter range-go range-list lany lall lsum set-nth
+            ltake ldrop lchunks join-space ok-steps each-ok parse-uint parse-uint-go arg-u64
+            arg-i64 arg-i32 parse-toks f32-bits
+            f32-finitep parse-aux-grad dtype-size dtype-to-nccl prod-ok grid-1d-capped
+            grid-s8 env-code ctx-env-code cast-kernel-names cast-fn-index
+            hopper-blackwell-cast-enabled module-fns hopper-blackwell-cast-ensure
+            hopper-blackwell-cast-unbind hopper-blackwell-cast-launch tensor imax slot-span
+            slots-overlap any-overlap s8-plan-add s8-plan-merge s8-plan-lse s8-plan-slice
+            s8-kernel-names hopper-blackwell-scale8-ensure s8-load-module s8-load-fns
+            hopper-blackwell-scale8-shutdown s8-launch s8-kargs s8-exec-ptx
+            hopper-blackwell-scale8-add-inplace unload-mod))
+  (import hopper_blackwell_moe :only (moe-epn-exec moe-drop))
+  (export hopper-blackwell-verb-names hopper-blackwell-try-dispatch
+          hopper-blackwell-fa4-prepare hopper-blackwell-fa4-info
+          hopper-blackwell-fa4-shutdown hopper-blackwell-fa4-try-bf16-fwd
+          hopper-blackwell-fa4-try-fp8-fwd hopper-blackwell-fa4-try-bf16-bwd
+          hopper-blackwell-fa4-cg2-enabled hopper-blackwell-fa4-cg2-half-tmap
+          hopper-blackwell-fa4-checked-nwork hopper-blackwell-fa4-plan-launch
+          hopper-blackwell-session-close)
+  ;; Blackwell FA4: capability preparation, planning, and persistent launches.
+
+  ;; Lists the eleven FA4 entry points in function-table order.
+  (def- fa4-kernel-names ()
+    (list "fa4_fwd_bf16_bhsd_d128" "fa4_fwd_bf16_bshd_d128"
+          "fa4_fwd_bf16_bhsd_b256_d128" "fa4_fwd_bf16_bshd_b256_d128"
+          "fa4_fwd_fp8_bhsd_d128" "fa4_fwd_fp8_bhsd_b256_d128"
+          "fa4_bwd_bf16_bhsd_d128" "fa4_bwd_bf16_bshd_d128"
+          "fa4_fwd_cg2_bf16_bhsd_d128" "fa4_fwd_cg2_bf16_bshd_d128"
+          "fa4_fwd_cg2_fp8_bhsd_d128"))
+
+  ;; Lists the dynamic shared-memory opt-in for each FA4 entry point.
+  (def- fa4-smem-table ()
+    (list 165888 165888 199680 199680 149504 166912 232448 232448 231424 231424 165888))
+
+  ;; Computes checked work tiles, returning zero when any bound would overflow.
+  (def hopper-blackwell-fa4-checked-nwork (b hq seq tile)
+    (if (or (<= b 0) (<= hq 0) (<= seq 0) (<= tile 0) (> (* b hq) 2147483647))
+      0
+      (let* ((nt (/ (+ seq (- tile 1)) tile)) (nw (* (* b hq) nt)))
+        (if (or (= nw 0) (> nw 1073741823)) 0 nw))))
+
+  ;; Applies the CG2 environment and size gate used by the Blackwell cluster path.
+  (def (hopper-blackwell-fa4-cg2-enabled !e) ((ctx (HbCtx !e)) (sq any) (nclusters any)) -> any !e
+    (let ((e (ctx-env-code ctx "ALIEN_ML_FA4_CG2")))
+      (cond ((= e 1) nil)
+            ((or (< sq 256) (<= nclusters 0)) nil)
+            ((= e 2) t)
+            (t (and (>= sq 512) (>= nclusters 8))))))
+
+  ;; Plans one tensor map, or returns nil when alignment or a stride declines it.
+  ;; Kinds are BF16, FP8, and F32 dQ; FP8 always uses the three-dimensional layout.
+  (def- fa4-plan-tmap (r)
+    (let* ((kind (get r 'kind)) (ptr (get r 'ptr)) (b (get r 'b)) (h (get r 'h))
+           (seq (get r 'seq)) (bd (get r 'box-d)) (bs (get r 'box-s))
+           (swz (get r 'swizzle)) (l2 (get r 'l2))
+           (row (cond ((= kind 0) 256) ((= kind 1) 128) (t 512)))
+           (tdt (cond ((= kind 0) 9) ((= kind 1) 0) (t 7))))
+      (cond
+        ((or (> kind 2) (= ptr 0) (not (= (mod ptr 16) 0)) (<= b 0) (<= h 0) (<= seq 0)
+             (< bd 1) (> bd 256) (< bs 1) (> bs 256)
+             (< swz 0) (> swz 4294967295) (< l2 0) (> l2 4294967295))
+         nil)
+        ((or (= (get r 'bshd) 0) (= kind 1))
+         (if (or (> (* b h) 2147483647) (>= (* seq row) 1099511627776))
+           nil
+           (map 'dtype tdt 'rank 3 'ptr ptr 'gdim (list 128 seq (* b h))
+                'gstr (list row (* seq row)) 'box (list bd bs 1)
+                'estr (list 1 1 1) 'interleave 0 'swizzle swz 'l2 l2 'oob 0)))
+        (t
+         (if (>= (* seq (* h row)) 1099511627776)
+           nil
+           (map 'dtype tdt 'rank 4 'ptr ptr 'gdim (list 128 h seq b)
+                'gstr (list row (* h row) (* seq (* h row))) 'box (list bd 1 bs 1)
+                'estr (list 1 1 1 1) 'interleave 0 'swizzle swz 'l2 l2 'oob 0))))))
+
+  ;; Encodes a half-width CG2 BF16 tensor map through the driver.
+  ;; This keeps the standalone helper's looser box check, unlike the launch planner.
+  (def (hopper-blackwell-fa4-cg2-half-tmap !e) ((ctx (HbCtx !e)) (ptr any) (b any) (h any) (seq any)
+                                                (bshd any) (box-s any) (l2 any)) -> any !e
+    (cond
+      ((or (not (call ctx 'cu-sym? (list "cuTensorMapEncodeTiled"))) (= ptr 0)
+           (<= b 0) (<= h 0) (<= seq 0) (= box-s 0) (not (= (mod ptr 16) 0)))
+       nil)
+      ((= bshd 0)
+       (if (or (> (* b h) 2147483647) (>= (* seq 256) 1099511627776))
+         nil
+         (call ctx 'cu-tensor-map-encode
+               (list (map 'dtype 9 'rank 3 'ptr ptr 'gdim (list 128 seq (* b h))
+                          'gstr (list 256 (* seq 256)) 'box (list 64 box-s 1)
+                          'estr (list 1 1 1) 'interleave 0 'swizzle 3 'l2 l2 'oob 0)))))
+      (t
+       (if (>= (* seq (* h 256)) 1099511627776)
+         nil
+         (call ctx 'cu-tensor-map-encode
+               (list (map 'dtype 9 'rank 4 'ptr ptr 'gdim (list 128 h seq b)
+                          'gstr (list 256 (* h 256) (* seq (* h 256)))
+                          'box (list 64 1 box-s 1) 'estr (list 1 1 1 1)
+                          'interleave 0 'swizzle 3 'l2 l2 'oob 0)))))))
+
+  ;; Chooses CG2, B256, B128, or backward geometry for a validated FA4 request.
+  ;; The map carries mode, shape, scale bits, pointer alignment, flags, and SM count.
+  (def hopper-blackwell-fa4-plan-launch (r)
+    (let* ((mode (get r 'mode))
+           (b (get r 'b))
+           (hq (get r 'hq))
+           (hkv (get r 'hkv))
+           (sq (get r 'sq))
+           (sk (get r 'sk))
+           (fl (get r 'flags))
+           (sc (mod (get r 'scale-bits) 4294967296))
+           (vsc (mod (get r 'vscale-bits) 4294967296))
+           (nsms0 (get r 'num-sms))
+           (nsms (if (<= nsms0 0) 152 nsms0))
+           (det (fxand fl 1))
+           (cg2-r (fxand (fxshr fl 1) 1))
+           (cg2-f (fxand (fxshr fl 2) 1))
+           (bwd-r (fxand (fxshr fl 3) 1))
+           (e-cg2 (fxand (fxshr fl 4) 3))
+           (e-256 (fxand (fxshr fl 6) 3))
+           (e-bwd (fxand (fxshr fl 8) 3)))
+      (cond
+        ((or (< mode 0) (> mode 2) (not (= (get r 'd) 128)) (< b 1) (< hq 1) (< hkv 1)
+             (not (= (mod hq hkv) 0)) (= (get r 'ptr-req-nz) 0)
+             (not (= (mod (get r 'ptr-or16) 16) 0))
+             (not (= (mod (get r 'ptr-or4) 4) 0))
+             (< sc 34086122) (> sc 2133946903)
+             (and (= mode 0) (or (< sq 128) (< sk 1)))
+             (and (= mode 1) (or (< sq 1) (< sk 16)
+                                 (>= (mod vsc 2147483648) 2139095040)))
+             (and (= mode 2) (or (< sq 1) (< sk 1))))
+         nil)
+        ((= mode 2)
+         (let ((nkt (/ (+ sk 127) 128)) (bh (* b hq)))
+           (if (or (not (= det 0)) (= e-bwd 1) (= bwd-r 0)
+                   (= (hopper-blackwell-fa4-checked-nwork b hq sk 128) 0)
+                   (<= nkt 0) (> nkt 1073741823) (<= bh 0) (> bh 65535))
+             nil
+             (map 'variant 4 'gx nkt 'gy bh 'bx 320 'smem 232448 'l2 2))))
+        (t
+         (let* ((nw-cg2 (hopper-blackwell-fa4-checked-nwork b hq sq 512))
+                (cg2-ok (if (= mode 0) cg2-r (fxand cg2-r cg2-f)))
+                (use-cg2 (and (= det 0) (not (= cg2-ok 0)) (>= sk 128) (> nw-cg2 0)
+                              (not (= e-cg2 1)) (>= sq 256)
+                              (or (= e-cg2 2) (and (>= sq 512) (>= nw-cg2 8))))))
+           (if use-cg2
+             (let* ((max-cl (if (>= (/ nsms 2) 1) (/ nsms 2) 1))
+                    (gcl (if (< nw-cg2 max-cl) nw-cg2 max-cl)))
+               (map 'variant 1 'gx (* gcl 2) 'gy 1 'bx 384
+                    'smem (if (= mode 0) 231424 165888)
+                    'l2 (if (>= sk 16384) 2 0)))
+             (let* ((nw-256 (hopper-blackwell-fa4-checked-nwork b hq sq 256))
+                    (use-256 (and (> nw-256 0) (not (= e-256 1)) (>= sq 256)
+                                  (or (= e-256 2) (>= nw-256 nsms))))
+                    (nw (if use-256 nw-256
+                            (hopper-blackwell-fa4-checked-nwork b hq sq 128))))
+               (if (= nw 0)
+                 nil
+                 (map 'variant
+                   (if use-256 2 3)
+                   'gx
+                   (if (< nw nsms) nw nsms)
+                   'gy
+                   1
+                   'bx
+                   (if use-256 320 192)
+                   'smem
+                   (cond
+                     ((= mode 0) (if use-256 199680 165888))
+                     (use-256 166912)
+                     (t 149504))
+                   'l2
+                   2)))))))))
+
+  ;; Builds a fresh FA4 state record for the session bag.
+  (def- fa4-new-state ()
+    (map 'tried t 'ready nil 'bwd-ready nil 'cg2-ready nil 'mod 0 'cg2-mod 0
+         'fns (list 0 0 0 0 0 0 0 0 0 0 0) 'cc-major 0 'cc-minor 0
+         'num-sms 0 'max-smem 0 'launches (list 0 0 0 0 0 0)))
+
+  ;; Merges a few fields into an immutable state map.
+  (def- map-merge (m kv)
+    (if (null kv) m (map-merge (put m (car kv) (car (cdr kv))) (cdr (cdr kv)))))
+
+  ;; Resolves FA4 functions in one module, tracking function and attribute masks.
+  ;; Base failures abort preparation, while optional CG2 failures only narrow it.
+  (def- (fa4-load-fns !e) ((ctx (HbCtx !e)) (mod any) (i any) (hi any) (flags any) (acc any)) -> any !e
+    (let ((fns (nth 0 acc)) (fm (nth 1 acc)) (am (nth 2 acc)) (lo (nth 3 acc)))
+      (cond
+        ((>= i hi) acc)
+        ((and (= i 10) (or (not (= (fxand fm 768) 768)) (not (= (fxand am 768) 768))))
+         acc)
+        (t
+         (let ((r (call ctx 'cu-module-get-fn (list mod (nth i (fa4-kernel-names))))))
+           (if (or (errp r) (= (cdr r) 0))
+             (if (= lo 0) nil (fa4-load-fns ctx mod (+ i 1) hi flags acc))
+             (let* ((fm2 (fxor fm (fxshl 1 i)))
+                    (want-attr (or (< i 6) (>= i 8) (not (= (fxand flags 2) 0))))
+                    (am2 (if (and want-attr
+                                  (= (call ctx 'cu-func-set-attr
+                                           (list (cdr r) 8 (nth i (fa4-smem-table)))) 0))
+                             (fxor am (fxshl 1 i))
+                             am)))
+               (fa4-load-fns ctx mod (+ i 1) hi flags
+                             (list (set-nth fns i (cdr r)) fm2 am2 lo)))))))))
+
+  ;; Finalizes FA4 readiness from the loaded modules and their masks.
+  (def- (fa4-finalize !e) ((ctx (HbCtx !e)) (fs any) (flags any) (mod any) (cg2-mod any) (acc any)) -> any !e
+    (let* ((fns (nth 0 acc)) (fm (nth 1 acc)) (am (nth 2 acc))
+           (bwd (and (not (= (fxand flags 2) 0)) (= (fxand am 192) 192)))
+           (cg2 (and (not (= (fxand flags 4) 0)) (= (fxand fm 768) 768)
+                     (= (fxand am 768) 768)))
+           (fp8 (and cg2 (not (= (fxand fm 1024) 0)) (not (= (fxand am 1024) 0)))))
+      (if (or (= (fxand flags 1) 0) (not (= (fxand fm 255) 255))
+              (not (= (fxand am 63) 63)))
+        (progn (unload-mod ctx cg2-mod) (unload-mod ctx mod)
+               (bag-put ctx 'fa4 fs) nil)
+        (let* ((keep-cg2 (if cg2 cg2-mod 0))
+               (fns2 (cond ((not cg2) (set-nth (set-nth (set-nth fns 8 0) 9 0) 10 0))
+                           ((not fp8) (set-nth fns 10 0))
+                           (t fns))))
+          (if (not cg2) (unload-mod ctx cg2-mod) nil)
+          (bag-put ctx 'fa4
+                   (map-merge fs (list 'mod mod 'cg2-mod keep-cg2 'fns fns2
+                                       'bwd-ready bwd 'cg2-ready cg2 'ready t)))
+          t))))
+
+  ;; Loads the optional CG2 module after the base functions pass their attributes.
+  (def- (fa4-load-cg2 !e) ((ctx (HbCtx !e)) (fs any) (flags any) (mod any) (acc any)) -> any !e
+    (let ((built (call ctx 'ptx-built? (list "fa4_cg2_sm100"))))
+      (if (and (= (fxand (nth 2 acc) 63) 63) (not (= (fxand flags 4) 0)) built)
+        (let ((r (call ctx 'cu-module-load (list "fa4_cg2_sm100"))))
+          (if (or (errp r) (= (cdr r) 0))
+            (fa4-finalize ctx fs flags mod 0 acc)
+            (fa4-finalize ctx fs flags mod (cdr r)
+                          (fa4-load-fns ctx (cdr r) 8 11 flags
+                                        (list (nth 0 acc) (nth 1 acc) (nth 2 acc) 8)))))
+        (fa4-finalize ctx fs flags mod 0 acc))))
+
+  ;; Probes a real Blackwell device and loads its FA4 modules once.
+  ;; A decline is remembered, so later calls never reprobe or reload.
+  (def (hopper-blackwell-fa4-prepare !e) ((ctx (HbCtx !e))) -> any !e
+    (let ((fs (bag ctx 'fa4)))
+      (cond
+        ((not (and (call ctx 'rt-is-cuda nil) (call ctx 'cu-loaded? nil)
+                   (not (call ctx 'cu-mock? nil))))
+         nil)
+        ((and fs (get fs 'tried)) (get fs 'ready))
+        ((call ctx 'cu-capturing? nil) nil)
+        (t
+         (let* ((e (call ctx 'env (list "ALIEN_ML_FA4_SM100")))
+                (fs0 (fa4-new-state)))
+           (bag-put ctx 'fa4 fs0)
+           (if (= (env-code e) 1)
+             nil
+             (fa4-prepare-probe ctx fs0 e)))))))
+
+  ;; Reads compute capability and shared-memory limits before any module load.
+  (def- (fa4-prepare-probe !e) ((ctx (HbCtx !e)) (fs any) (e any)) -> any !e
+    (let ((maj (call ctx 'device-attr (list 75))))
+      (if (errp maj)
+        nil
+        (let* ((min-r (call ctx 'device-attr (list 76)))
+               (sms-r (call ctx 'device-attr (list 16)))
+               (sms (if (errp sms-r) 152 (cdr sms-r)))
+               (max-smem (call ctx 'max-smem-optin nil))
+               (fs1 (map-merge fs (list 'cc-major (cdr maj)
+                                        'cc-minor (if (errp min-r) 0 (cdr min-r))
+                                        'max-smem max-smem))))
+          (bag-put ctx 'fa4 fs1)
+          (if (or (< (cdr maj) 10) (< max-smem 199680))
+            nil
+            (let* ((flags (fxor 1 (fxor (if (>= max-smem 232448) 2 0)
+                                        (if (>= max-smem 231424) 4 0))))
+                   (fs2 (put fs1 'num-sms
+                             (if (and (> sms 0) (<= sms 2147483647)) sms 152))))
+              (bag-put ctx 'fa4 fs2)
+              (fa4-prepare-load ctx fs2 flags)))))))
+
+  ;; Checks driver symbols, then loads the base FA4 module atomically.
+  (def- (fa4-prepare-load !e) ((ctx (HbCtx !e)) (fs any) (flags any)) -> any !e
+    (let* ((has-ex (call ctx 'cu-sym? (list "cuLaunchKernelEx")))
+           (flags2 (fxand flags (if has-ex 7 3)))
+           (built (call ctx 'ptx-built? (list "fa4_sm100"))))
+      (cond
+        ((or (not (call ctx 'cu-sym? (list "cuTensorMapEncodeTiled")))
+             (not (call ctx 'cu-sym? (list "cuFuncSetAttribute"))) (not built))
+         nil)
+        (t
+         (let ((r (call ctx 'cu-module-load (list "fa4_sm100"))))
+           (if (or (errp r) (= (cdr r) 0))
+             nil
+             (let ((acc (fa4-load-fns ctx (cdr r) 0 8 flags2
+                                      (list (list 0 0 0 0 0 0 0 0 0 0 0) 0 0 0))))
+               (if (null acc)
+                 (progn (unload-mod ctx (cdr r)) nil)
+                 (fa4-load-cg2 ctx fs flags2 (cdr r) acc)))))))))
+
+  ;; Reports FA4 readiness and launch counters for INFO.
+  (def (hopper-blackwell-fa4-info !e) ((ctx (HbCtx !e))) -> any !e
+    (let* ((fs (bag ctx 'fa4))
+           (ls (if fs (get fs 'launches) (list 0 0 0 0 0 0))))
+      (map 'ready (if (and fs (get fs 'ready)) 1 0)
+           'fwd-bf16 (nth 0 ls) 'fwd-fp8 (nth 1 ls) 'bwd-bf16 (nth 2 ls)
+           'fwd-b256 (nth 3 ls) 'cg2 (nth 4 ls) 'fp8-cg2 (nth 5 ls))))
+
+  ;; Releases FA4 modules, deferring them when graph capture blocks the driver.
+  ;; A poisoned session only forgets them.
+  (def (hopper-blackwell-fa4-shutdown !e) ((ctx (HbCtx !e))) -> any !e
+    (let ((fs (bag ctx 'fa4)))
+      (if (or (null fs) (call ctx 'rt-poisoned? nil))
+        (bag-put ctx 'fa4 nil)
+        (let ((cap (or (call ctx 'cu-capturing? nil) (call ctx 'cu-capture-stuck? nil))))
+          (cond
+            ((and (call ctx 'cu-loaded? nil) (not cap)
+                  (call ctx 'cu-sym? (list "cuModuleUnload")))
+             (unload-mod ctx (get fs 'cg2-mod)) (unload-mod ctx (get fs 'mod)))
+            (cap
+             (if (not (= (get fs 'cg2-mod) 0))
+               (call ctx 'defer-stuck-handle! (list (get fs 'cg2-mod))) nil)
+             (if (not (= (get fs 'mod) 0))
+               (call ctx 'defer-stuck-handle! (list (get fs 'mod))) nil))
+            (t nil))
+          (call-or ctx 'cu-lib-close! nil nil)
+          (bag-put ctx 'fa4 nil)))))
+
+  ;; Ends a session: releases the cast, scale8 and FA4 modules.
+  (def (hopper-blackwell-session-close !e) ((ctx (HbCtx !e))) -> any !e
+    (hopper-blackwell-cast-unbind ctx)
+    (hopper-blackwell-scale8-shutdown ctx)
+    (hopper-blackwell-fa4-shutdown ctx))
+
+  ;; Describes one tensor map for fa4-plan-tmap.
+  (def- fa4-tmap-req (b kind ptr h seq box-s box-d bshd swz l2)
+    (map 'kind kind 'ptr ptr 'b b 'h h 'seq seq 'bshd bshd
+         'box-d box-d 'box-s box-s 'swizzle swz 'l2 l2))
+
+  ;; Lists the tensor maps one FA4 variant needs, in kernel argument order.
+  (def- fa4-tmap-reqs ((r any) (variant any) (l2p any)) -> any
+    (let* ((mode (get r 'mode)) (b (get r 'b)) (hq (get r 'hq)) (hkv (get r 'hkv))
+           (sq (get r 'sq)) (sk (get r 'sk)) (bshd (get r 'bshd)) (p (get r 'ptrs))
+           (l2 (if (= variant 1) l2p 2)) (kbs (if (= variant 1) 64 128)))
+      (cond
+        ((= mode 0)
+         (list (fa4-tmap-req b 0 (nth 0 p) hq sq 128 64 bshd 3 l2)
+               (fa4-tmap-req b 0 (nth 1 p) hkv sk kbs 64 bshd 3 l2)
+               (fa4-tmap-req b 0 (nth 2 p) hkv sk 128 64 bshd 3 l2)))
+        ((= mode 1)
+         (list (fa4-tmap-req b 1 (nth 0 p) hq sq 128 128 0 3 l2)
+               (fa4-tmap-req b 1 (nth 1 p) hkv sk kbs 128 0 3 l2)
+               (fa4-tmap-req b 1 (nth 2 p) hkv sk 128 (if (= variant 1) 64 128)
+                        0 (if (= variant 1) 2 3) l2)))
+        (t
+         (list (fa4-tmap-req b 0 (nth 0 p) hq sq 128 64 bshd 3 2)
+               (fa4-tmap-req b 0 (nth 1 p) hkv sk 128 64 bshd 3 2)
+               (fa4-tmap-req b 0 (nth 2 p) hkv sk 128 64 bshd 3 2)
+               (fa4-tmap-req b 0 (nth 3 p) hq sq 128 64 bshd 3 2)
+               (fa4-tmap-req b 2 (nth 6 p) hq sq 128 32 bshd 3 0))))))
+
+  ;; Encodes every tensor map for a variant, declining as a unit on any failure.
+  (def- (fa4-encode-tmaps !e) ((ctx (HbCtx !e)) (reqs any)) -> any !e
+    (fa4-encode-go ctx reqs nil))
+
+  ;; Accumulates tensor maps in reverse so an empty tail can't look like failure.
+  (def- (fa4-encode-go !e) ((ctx (HbCtx !e)) (reqs any) (acc any)) -> any !e
+    (if (null reqs)
+      (reverse acc)
+      (let ((plan (fa4-plan-tmap (car reqs))))
+        (if (null plan)
+          nil
+          (let ((r (call ctx 'cu-tensor-map-encode (list plan))))
+            (if (errp r) nil (fa4-encode-go ctx (cdr reqs) (cons (cdr r) acc))))))))
+
+  ;; Tags the pointers at the given positions as kernel arguments.
+  (def- fa4-ptr-args (p idxs)
+    (lmap (lambda (i) (list 'ptr (nth i p))) idxs))
+
+  ;; Builds the exact FA4 function, counters, error tag, and kernel arguments.
+  (def- fa4-exec-plan ((r any) (variant any) (tmaps any)) -> any
+    (let* ((mode (get r 'mode))
+           (bshd (get r 'bshd))
+           (p (get r 'ptrs))
+           (cg2 (= variant 1))
+           (tm (lmap (lambda (x) (list 'tmap x)) tmaps))
+           (shape (list (list 'i32 (get r 'b)) (list 'i32 (get r 'hq))
+                        (list 'i32 (get r 'hkv)) (list 'i32 (get r 'sq))
+                        (list 'i32 (get r 'sk)))))
+      (cond
+        ((= mode 0)
+         (map 'fn
+           (cond
+             (cg2 (+ 8 bshd))
+             ((= variant 2) (+ 2 bshd))
+             (t bshd))
+           'cg2
+           cg2
+           'tag
+           (if cg2 "CG2 BF16 fwd" "BF16 fwd")
+           'counters
+           (cond
+             (cg2 17)
+             ((= variant 2) 9)
+             (t 1))
+           'args
+           (append tm (fa4-ptr-args p (if cg2 (list 0 1 2 3 4 5) (list 3 4 5)))
+                   shape (list (list 'f32bits (get r 'scale-bits))
+                               (list 'i32 (get r 'causal))))))
+        ((= mode 1)
+         (map 'fn
+           (cond
+             (cg2 10)
+             ((= variant 2) 5)
+             (t 4))
+           'cg2
+           cg2
+           'tag
+           (if cg2 "CG2 FP8 fwd" "FP8 fwd")
+           'counters
+           (cond
+             (cg2 34)
+             ((= variant 2) 10)
+             (t 2))
+           'args
+           (append tm (fa4-ptr-args p (if cg2 (list 0 1 2 3 4) (list 3 4)))
+                   shape (list (list 'f32bits (get r 'scale-bits))
+                               (list 'f32bits (get r 'vscale-bits))
+                               (list 'i32 (get r 'causal))))))
+        (t
+         (map 'fn (+ 6 bshd) 'cg2 nil 'tag "BF16 bwd" 'counters 4
+              'args (append tm (fa4-ptr-args p (list 4 5 7 8)) shape
+                            (list (list 'f32bits (get r 'scale-bits))
+                                  (list 'i32 (get r 'causal)))))))))
+
+  ;; Performs the cheap FA4 check first, so ineligible work never loads a module.
+  (def- fa4-precheck ((r any) (det any)) -> any
+    (let ((mode (get r 'mode)) (p (get r 'ptrs)))
+      (and (>= mode 0) (<= mode 2) (= (get r 'd) 128)
+           (not (= (nth 0 p) 0)) (not (= (nth 1 p) 0))
+           (not (= (nth 2 p) 0)) (not (= (nth 3 p) 0))
+           (cond ((= mode 0) (and (>= (get r 'sq) 128) (>= (get r 'sk) 1)))
+                 ((= mode 1) (and (>= (get r 'sq) 1) (>= (get r 'sk) 16)))
+                 (t (and (not det) (>= (get r 'sq) 1) (>= (get r 'sk) 1)
+                         (lall (lambda (i) (not (= (nth i p) 0)))
+                               (list 4 5 6 7 8))))))))
+
+  ;; Adds readiness, environment overrides, and pointer alignment for planning.
+  (def- (fa4-launch-req !e) ((ctx (HbCtx !e)) (r any) (fs any)) -> any !e
+    (let* ((mode (get r 'mode)) (p (get r 'ptrs))
+           (det (call ctx 'deterministic? nil))
+           (flags (fxor (if det 1 0)
+                        (fxor (if (get fs 'cg2-ready) 2 0)
+                              (fxor (if (not (= (nth 10 (get fs 'fns)) 0)) 4 0)
+                                    (fxor (if (get fs 'bwd-ready) 8 0)
+                                          (fxor (fxshl (ctx-env-code ctx "ALIEN_ML_FA4_CG2") 4)
+                                                (fxor (fxshl (ctx-env-code ctx "ALIEN_ML_FA4_B256") 6)
+                                                      (fxshl (ctx-env-code ctx "ALIEN_ML_FA4_BWD") 8))))))))
+           )
+      (map-merge r
+                 (list 'flags flags 'num-sms (get fs 'num-sms) 'ptr-req-nz 1
+                       'ptr-or16 (fa4-ptr-or p (if (= mode 2) (list 0 1 2 3 6 7 8) (list 0 1 2 3)))
+                       'ptr-or4 (fa4-ptr-or p (if (= mode 1) (list 4) (list 4 5)))
+                       'vscale-bits (if (= mode 1) (get r 'vscale-bits) 0)
+                       'bshd (if (= mode 1) 0 (get r 'bshd))))))
+
+  ;; Combines low pointer bits for one alignment requirement.
+  (def- fa4-ptr-or (p idxs)
+    (if (null idxs) 0 (fxor (mod (nth (car idxs) p) 16) (fa4-ptr-or p (cdr idxs)))))
+
+  ;; Launches one planned FA4 kernel and records its counters on success.
+  (def- (fa4-launch !e) ((ctx (HbCtx !e)) (r any) (fs any) (lp any) (tmaps any)) -> any !e
+    (let* ((ep (fa4-exec-plan r (get lp 'variant) tmaps))
+           (fn (nth (get ep 'fn) (get fs 'fns)))
+           (stream (call ctx 'rt-stream nil))
+           (rc (if (get ep 'cg2)
+                   (if (or (not (= (get lp 'variant) 1)) (= (get lp 'gx) 0)
+                           (not (= (mod (get lp 'gx) 2) 0)) (= (get lp 'bx) 0)
+                           (= (get lp 'smem) 0))
+                       -999
+                       (call ctx 'launch-ptx-ex!
+                             (list fn (get lp 'gx) 1 1 (get lp 'bx) 1 1
+                                   (get lp 'smem) stream
+                                   (list (list 'cluster-dim 2 1 1)) (get ep 'args))))
+                   (call ctx 'launch-ptx!
+                         (list fn (get lp 'gx) (get lp 'gy) 1 (get lp 'bx) 1 1
+                               (get lp 'smem) stream (get ep 'args))))))
+      (cond
+        ((= rc -999) (ok 0))
+        ((not (= rc 0))
+         (call ctx 'cgraph-mark-failed! nil)
+         (err "ERR_CUDA" (cat "FA4 sm_100 " (get ep 'tag) " launch failed: " (str rc))))
+        (t
+         (bag-put ctx 'fa4
+                  (put fs 'launches
+                       (lmap (lambda (i)
+                               (+ (nth i (get fs 'launches))
+                                  (fxand (fxshr (get ep 'counters) i) 1)))
+                             (range-list 6))))
+         (call ctx 'cuda-launches++! nil)
+         (ok 1)))))
+
+  ;; Tries a planned variant, with one non-CG2 retry when CG2 maps won't encode.
+  (def- (fa4-try-planned !e) ((ctx (HbCtx !e)) (r any) (fs any)) -> any !e
+    (let ((lp (hopper-blackwell-fa4-plan-launch r)))
+      (if (null lp)
+        (ok 0)
+        (let ((tmaps (fa4-encode-tmaps ctx (fa4-tmap-reqs r (get lp 'variant) (get lp 'l2)))))
+          (cond
+            (tmaps (fa4-launch ctx r fs lp tmaps))
+            ((not (= (get lp 'variant) 1)) (ok 0))
+            (t
+             (let* ((r2 (put r 'flags (fxand (get r 'flags) 1021)))
+                    (lp2 (hopper-blackwell-fa4-plan-launch r2)))
+               (if (null lp2)
+                 (ok 0)
+                 (let ((tm2 (fa4-encode-tmaps ctx (fa4-tmap-reqs r2 (get lp2 'variant) (get lp2 'l2)))))
+                   (if tm2 (fa4-launch ctx r2 fs lp2 tm2) (ok 0)))))))))))
+
+  ;; Runs unified FA4 dispatch, returning ok 1, ok 0 for fallback, or an error.
+  (def- (fa4-try !e) ((ctx (HbCtx !e)) (r any)) -> any !e
+    (cond
+      ((not (fa4-precheck r (call ctx 'deterministic? nil))) (ok 0))
+      ((not (hopper-blackwell-fa4-prepare ctx)) (ok 0))
+      (t
+       (let ((fs (bag ctx 'fa4)))
+         (if (or (null fs) (not (get fs 'ready)))
+           (ok 0)
+           (fa4-try-planned ctx (fa4-launch-req ctx r fs) fs))))))
+
+  ;; Builds a normalized FA4 request; bshd collapses to zero or one here.
+  (def- fa4-req (mode ptrs b hq hkv sq sk d scale vscale causal bshd)
+    (map 'mode mode 'ptrs ptrs 'b b 'hq hq 'hkv hkv 'sq sq 'sk sk 'd d
+         'scale-bits (mod (f32-bits scale) 4294967296)
+         'vscale-bits (mod (f32-bits vscale) 4294967296)
+         'causal causal 'bshd (if (= bshd 0) 0 1)))
+
+  ;; Tries persistent BF16 FA4 forward in BHSD or BSHD layout.
+  (def (hopper-blackwell-fa4-try-bf16-fwd !e) ((ctx (HbCtx !e)) (ptrs any) (shape any) (scale any)
+                                               (causal any) (bshd any)) -> any !e
+    (fa4-try ctx (fa4-req 0 (append ptrs (list 0 0 0)) (nth 0 shape) (nth 1 shape)
+                          (nth 2 shape) (nth 3 shape) (nth 4 shape) (nth 5 shape)
+                          scale 0.0 causal bshd)))
+
+  ;; Tries persistent native FP8 FA4 forward, which is always BHSD.
+  (def (hopper-blackwell-fa4-try-fp8-fwd !e) ((ctx (HbCtx !e)) (ptrs any) (shape any) (scale any)
+                                              (vscale any) (causal any)) -> any !e
+    (fa4-try ctx (fa4-req 1 (append ptrs (list 0 0 0 0)) (nth 0 shape) (nth 1 shape)
+                          (nth 2 shape) (nth 3 shape) (nth 4 shape) (nth 5 shape)
+                          scale vscale causal 0)))
+
+  ;; Tries the three-warpgroup BF16 FA4 backward after caller preparation.
+  (def (hopper-blackwell-fa4-try-bf16-bwd !e) ((ctx (HbCtx !e)) (ptrs any) (shape any) (scale any)
+                                               (causal any) (bshd any)) -> any !e
+    (fa4-try ctx (fa4-req 2 ptrs (nth 0 shape) (nth 1 shape) (nth 2 shape)
+                          (nth 3 shape) (nth 4 shape) (nth 5 shape)
+                          scale 0.0 causal bshd)))
+
+  ;; Grouped NCCL point-to-point work on a process group's communication lane.
+
+  ;; Resolves and checks the four grouped P2P symbols a transfer needs.
+  (def- (nccl-p2p-ready !e) ((ctx (HbCtx !e))) -> any !e
+    (call ctx 'nccl-p2p-resolve! nil)
+    (lall (lambda (n) (call ctx 'nccl-p2p-sym? (list n)))
+          (list "ncclGroupStart" "ncclGroupEnd" "ncclSend" "ncclRecv")))
+
+  ;; Checks an optional wait event, then an optional completion event.
+  (def- (check-events !e) ((ctx (HbCtx !e)) (wait any) (done any)) -> any !e
+    (let ((r (call ctx 'streams-check-event-opt (list wait "wait"))))
+      (if (errp r) r (call ctx 'streams-check-event-opt (list done "done")))))
+
+  ;; Validates P2P operations in wire order, returning slots and NCCL dtypes.
+  (def- (p2p-validate !e) ((ctx (HbCtx !e)) (pg any) (ops any) (i any) (acc any)) -> any !e
+    (if (null ops)
+      (ok (reverse acc))
+      (let* ((op (car ops)) (dir (nth 0 op)) (peer (nth 1 op))
+             (s (tensor ctx (nth 2 op))))
+        (cond
+          ((or (and (not (= dir 0)) (not (= dir 1))) (< peer 0)
+               (>= peer (hbgroup-world pg)) (= peer (hbgroup-rank pg)))
+           (err "ERR_INVALID_ARG"
+                (cat "NCCL_P2P_ASYNC invalid dir/peer at op " (str i)
+                     " (peer=" (str peer) " rank=" (str (hbgroup-rank pg))
+                     " world=" (str (hbgroup-world pg)) ")")))
+          ((null s)
+           (err "ERR_STALE_HANDLE" (cat "NCCL_P2P_ASYNC stale handle at op " (str i))))
+          ((not (tensorslot-is-cuda s))
+           (err "ERR_INVALID_ARG" "NCCL_P2P_ASYNC requires CUDA slots"))
+          ((< (dtype-to-nccl (tensorslot-dtype s)) 0)
+           (err "ERR_INVALID_ARG" "NCCL_P2P_ASYNC unsupported NCCL dtype"))
+          ((lany (lambda (q)
+                   (and (= (tensorslot-handle (nth 3 q)) (tensorslot-handle s))
+                        (or (= dir 1) (= (nth 0 q) 1))))
+                 acc)
+           (err "ERR_INVALID_ARG"
+                "NCCL_P2P_ASYNC recv slot aliases another op in same group"))
+          (t (p2p-validate ctx pg (cdr ops) (+ i 1)
+                           (cons (list dir peer (dtype-to-nccl (tensorslot-dtype s)) s)
+                                 acc)))))))
+
+  ;; Sends and receives every nonempty P2P operation, even after one fails.
+  ;; The group still ends cleanly, and the caller aborts the communicator.
+  (def- (p2p-run-ops !e) ((ctx (HbCtx !e)) (pg any) (stream any) (ops any) (ok-so-far any)) -> any !e
+    (if (null ops)
+      ok-so-far
+      (let* ((op (car ops)) (s (nth 3 op)))
+        (p2p-run-ops ctx pg stream (cdr ops)
+                     (if (<= (tensorslot-numel s) 0)
+                         ok-so-far
+                         (and (= (call ctx (if (= (nth 0 op) 0) 'nccl-send 'nccl-recv)
+                                       (list (tensorslot-dev-ptr s) (tensorslot-numel s)
+                                             (nth 2 op) (nth 1 op)
+                                             (hbgroup-nccl-comm pg) stream))
+                                 0)
+                              ok-so-far))))))
+
+  ;; Runs one grouped P2P exchange after streams, group, and slots validate.
+  (def- (p2p-async !e) ((ctx (HbCtx !e)) (pg-id any) (wait any) (done any) (ops any)) -> any !e
+    (cond
+      ((not (and (call ctx 'rt-is-cuda nil) (call ctx 'cu-loaded? nil)))
+       (err "ERR_UNSUPPORTED" "NCCL_P2P_ASYNC requires a CUDA session"))
+      ((call ctx 'cu-capturing? nil)
+       (err "ERR_CAPTURE" "NCCL_P2P_ASYNC is not allowed during CUDA Graph capture"))
+      ((or (< (len ops) 1) (> (len ops) 4))
+       (err "ERR_INVALID_ARG" "NCCL_P2P_ASYNC supports 1..4 ops"))
+      (t
+       (let ((ss (call ctx 'streams-ensure nil)))
+         (if (errp ss)
+           ss
+           (let ((pg-r (call ctx 'dist-get-group (list pg-id))))
+             (if (errp pg-r) pg-r (p2p-async-group ctx pg-id (cdr pg-r) wait done ops))))))))
+
+  ;; Continues P2P validation with a resolved process group.
+  (def- (p2p-async-group !e) ((ctx (HbCtx !e)) (pg-id any) (pg any) (wait any) (done any) (ops any)) -> any !e
+    (cond
+      ((or (not (hbgroup-is-nccl pg)) (= (hbgroup-nccl-comm pg) 0)
+           (not (call ctx 'nccl-loaded? nil)))
+       (err "ERR_INVALID_ARG" "NCCL_P2P_ASYNC requires an active nccl process group"))
+      ((not (nccl-p2p-ready ctx))
+       (err "ERR_UNSUPPORTED" "NCCL P2P symbols unavailable for NCCL_P2P_ASYNC"))
+      (t
+       (let ((ev (check-events ctx wait done)))
+         (if (errp ev)
+           ev
+           (let ((v (p2p-validate ctx pg ops 0 nil)))
+             (if (errp v) v (p2p-async-lane ctx pg-id pg wait done (cdr v)))))))))
+
+  ;; Waits on the communication lane, transfers, then records completion.
+  (def- (p2p-async-lane !e) ((ctx (HbCtx !e)) (pg-id any) (pg any) (wait any) (done any) (ops any)) -> any !e
+    (let ((lane (call ctx 'streams-ensure-lane (list pg-id))))
+      (if (errp lane)
+        lane
+        (let ((w (call ctx 'streams-wait-event-on (list (cdr lane) wait))))
+          (if (errp w)
+            w
+            (progn
+              (call ctx 'streams-comm-seq++! (list pg-id))
+              (let* ((total (lsum (lmap (lambda (o) (tensorslot-numel (nth 3 o))) ops)))
+                     (good (if (> total 0)
+                               (progn
+                                 (call ctx 'streams-lane-mark! (list pg-id))
+                                 (let ((started (= (call ctx 'nccl-group-start nil) 0)))
+                                   (and started
+                                        (let ((a (p2p-run-ops ctx pg (cdr lane) ops t)))
+                                          (and (= (call ctx 'nccl-group-end nil) 0) a)))))
+                               t)))
+                (if (not good)
+                  (progn (call ctx 'nccl-abort-comm! (list pg-id))
+                         (err (if (call ctx 'rt-poisoned? nil)
+                                  "ERR_SESSION_POISONED" "ERR_DIST_NCCL")
+                              "NCCL_P2P_ASYNC grouped send/recv failed"))
+                  (progn
+                    (call ctx 'streams-note-group-op! (list pg-id))
+                    (call ctx 'streams-record-done-on-lane (list pg-id done)))))))))))
+
+  ;; Validates ring pairs, including cross-pair receive aliasing and overflow.
+  (def- ring-plan ((pg any) (send-peer any) (recv-peer any) (pairs any)) -> any
+    (cond
+      ((or (< send-peer 0) (>= send-peer (hbgroup-world pg))
+           (< recv-peer 0) (>= recv-peer (hbgroup-world pg)))
+       (map 'rc -6))
+      (t (ring-plan-go pairs 0 nil 0 nil pg send-peer recv-peer))))
+
+  ;; Folds ring pairs into a plan while keeping earlier pairs for alias checks.
+  (def- ring-plan-go ((pairs any) (i any) (seen any) (total any) (ndts any) (pg any) (sp any) (rp any)) -> any
+    (if (null pairs)
+      (map 'rc 0 'cnt total 'ndts (reverse ndts)
+           'self (or (= (hbgroup-world pg) 1)
+                     (and (= sp (hbgroup-rank pg)) (= rp (hbgroup-rank pg)))))
+      (let* ((s (nth 0 (car pairs))) (r (nth 1 (car pairs))))
+        (cond
+          ((or (null s) (null r)) (map 'rc -1))
+          ((or (not (tensorslot-is-cuda s)) (not (tensorslot-is-cuda r))
+               (= (tensorslot-handle s) (tensorslot-handle r))
+               (not (= (tensorslot-dtype s) (tensorslot-dtype r)))
+               (not (= (tensorslot-numel s) (tensorslot-numel r))))
+           (map 'rc -2))
+          ((< (dtype-to-nccl (tensorslot-dtype s)) 0) (map 'rc -7))
+          ((lany (lambda (q)
+                   (or (= (tensorslot-handle r) (tensorslot-handle (nth 1 q)))
+                       (= (tensorslot-handle s) (tensorslot-handle (nth 1 q)))
+                       (= (tensorslot-handle r) (tensorslot-handle (nth 0 q)))))
+                 seen)
+           (map 'rc -8))
+          ((or (< (tensorslot-numel s) 0)
+               (> (+ total (tensorslot-numel s)) 9223372036854775807))
+           (map 'rc -9))
+          (t (ring-plan-go (cdr pairs) (+ i 1) (cons (car pairs) seen)
+                           (+ total (tensorslot-numel s))
+                           (cons (dtype-to-nccl (tensorslot-dtype s)) ndts)
+                           pg sp rp))))))
+
+  ;; Builds nonempty ring transfers; self copies count bytes, NCCL counts elements.
+  (def- ring-ops ((pairs any) (plan any)) -> any
+    (if (and (not (get plan 'self)) (= (get plan 'cnt) 0))
+      nil
+      (lfilter (lambda (o) (> (nth 2 o) 0))
+               (lmap (lambda (i)
+                       (let ((s (nth 0 (nth i pairs))) (r (nth 1 (nth i pairs))))
+                         (list (tensorslot-dev-ptr s) (tensorslot-dev-ptr r)
+                               (if (get plan 'self)
+                                   (tensorslot-nbytes s) (tensorslot-numel s))
+                               (nth i (get plan 'ndts)))))
+                     (range-list (len pairs))))))
+
+  ;; Copies ring tensors locally when both peers are this rank.
+  (def- (ring-self-copy !e) ((ctx (HbCtx !e)) (stream any) (ops any)) -> any !e
+    (if (null ops)
+      (ok t)
+      (let ((rc (call-or ctx 'cu-memcpy-dtod-async
+                         (list (nth 1 (car ops)) (nth 0 (car ops)) (nth 2 (car ops)) stream)
+                         1)))
+        (if (not (= rc 0))
+          (err "ERR_CUDA" (cat "NCCL_RING_EXCHANGE_ASYNC self-copy failed: " (str rc)))
+          (ring-self-copy ctx stream (cdr ops))))))
+
+  ;; Exchanges ring pairs through NCCL, stopping transfers at the first failure.
+  (def- (ring-nccl-ops !e) ((ctx (HbCtx !e)) (pg any) (stream any) (sp any) (rp any) (ops any)) -> any !e
+    (or (null ops)
+        (and (= (call ctx 'nccl-send
+                      (list (nth 0 (car ops)) (nth 2 (car ops)) (nth 3 (car ops))
+                            sp (hbgroup-nccl-comm pg) stream)) 0)
+             (= (call ctx 'nccl-recv
+                      (list (nth 1 (car ops)) (nth 2 (car ops)) (nth 3 (car ops))
+                            rp (hbgroup-nccl-comm pg) stream)) 0)
+             (ring-nccl-ops ctx pg stream sp rp (cdr ops)))))
+
+  ;; Runs NCCL_RING_EXCHANGE_ASYNC after its capture and pair-count checks.
+  (def- (ring-exchange !e) ((ctx (HbCtx !e)) (pg-id any) (sp any) (rp any) (wait any) (done any) (hs any)) -> any !e
+    (cond
+      ((call ctx 'cu-capturing? nil)
+       (err "ERR_INVALID_ARG"
+            "NCCL_RING_EXCHANGE_ASYNC is not allowed during CUDA Graph capture"))
+      (t
+       (let ((ss (call ctx 'streams-ensure nil)))
+         (if (errp ss)
+           ss
+           (let ((pg-r (call ctx 'dist-get-group (list pg-id))))
+             (if (errp pg-r)
+               pg-r
+               (ring-exchange-group ctx pg-id (cdr pg-r) sp rp wait done hs))))))))
+
+  ;; Validates the ring group, symbols, events, and tensor pairs.
+  (def- (ring-exchange-group !e) ((ctx (HbCtx !e)) (pg-id any) (pg any) (sp any) (rp any) (wait any)
+                                  (done any) (hs any)) -> any !e
+    (cond
+      ((or (not (hbgroup-is-nccl pg)) (= (hbgroup-nccl-comm pg) 0)
+           (not (call ctx 'nccl-loaded? nil)))
+       (err "ERR_INVALID_ARG"
+            "NCCL_RING_EXCHANGE_ASYNC requires an active nccl process group"))
+      ((not (nccl-p2p-ready ctx))
+       (err "ERR_UNSUPPORTED"
+            "NCCL P2P symbols unavailable for NCCL_RING_EXCHANGE_ASYNC"))
+      (t
+       (let ((ev (check-events ctx wait done)))
+         (if (errp ev)
+           ev
+           (let* ((pairs (lmap (lambda (i)
+                                 (list (tensor ctx (nth (* i 2) hs))
+                                       (tensor ctx (nth (+ (* i 2) 1) hs))))
+                               (range-list (/ (len hs) 2))))
+                  (plan (ring-plan pg sp rp pairs)))
+             (if (< (get plan 'rc) 0)
+               (err (if (= (get plan 'rc) -1) "ERR_STALE_HANDLE" "ERR_INVALID_ARG")
+                    (if (= (get plan 'rc) -1)
+                        "stale handle in NCCL_RING_EXCHANGE_ASYNC"
+                        "NCCL_RING_EXCHANGE_ASYNC invalid peer, dtype, aliasing, or overflow"))
+               (ring-exchange-lane ctx pg-id pg sp rp wait done pairs plan))))))))
+
+  ;; Audits, waits, transfers, and records one ring exchange on its lane.
+  (def- (ring-exchange-lane !e) ((ctx (HbCtx !e)) (pg-id any) (pg any) (sp any) (rp any) (wait any)
+                                 (done any) (pairs any) (plan any)) -> any !e
+    (let ((a (call ctx 'fx-audit-prepare (list pg-id))))
+      (if (errp a)
+        a
+        (let ((lane (call ctx 'streams-ensure-lane (list pg-id))))
+          (if (errp lane)
+            lane
+            (let ((w (call ctx 'streams-wait-event-on (list (cdr lane) wait))))
+              (if (errp w)
+                w
+                (progn
+                  (call ctx 'streams-comm-seq++! (list pg-id))
+                  (let ((audit (call ctx 'streams-lane-audit
+                                     (list pg-id (map 'pg pg-id 'kind 262
+                                                      'count (get plan 'cnt)
+                                                      'dtype (tensorslot-dtype (nth 0 (nth 0 pairs)))
+                                                      'n-pairs (len pairs) 'aux 0)))))
+                    (if (errp audit)
+                      audit
+                      (ring-exchange-run ctx pg-id pg sp rp done pairs plan
+                                         (cdr lane))))))))))))
+
+  ;; Performs the self-copy or grouped NCCL portion of a ring exchange.
+  (def- (ring-exchange-run !e) ((ctx (HbCtx !e)) (pg-id any) (pg any) (sp any) (rp any) (done any)
+                                (pairs any) (plan any) (stream any)) -> any !e
+    (let ((ops (ring-ops pairs plan)))
+      (if ops (call ctx 'streams-lane-mark! (list pg-id)) nil)
+      (let ((r (cond
+                 ((get plan 'self) (ring-self-copy ctx stream ops))
+                 ((null ops) (ok t))
+                 (t
+                  (let* ((started (= (call ctx 'nccl-group-start nil) 0))
+                         (good (and started (ring-nccl-ops ctx pg stream sp rp ops)))
+                         (ended (if started (= (call ctx 'nccl-group-end nil) 0) t)))
+                    (if (and good ended)
+                      (ok t)
+                      (progn (call ctx 'nccl-abort-comm! (list pg-id))
+                             (err (if (call ctx 'rt-poisoned? nil)
+                                      "ERR_SESSION_POISONED" "ERR_DIST_NCCL")
+                                  "NCCL_RING_EXCHANGE_ASYNC grouped send/recv failed"))))))))
+        (if (errp r)
+          r
+          (progn (call ctx 'streams-note-group-op! (list pg-id))
+                 (call ctx 'streams-record-done-on-lane (list pg-id done)))))))
+
+  ;; Wire dispatch: exact arity, token widths, payloads, and parse errors.
+
+  ;; Lists every verb this subsystem owns.
+  (def hopper-blackwell-verb-names ()
+    (list "SCALE8_PREPARE" "RING_ATTN_MERGE" "RING_ATTN_LSE_TO_NORM"
+          "SCALE8_ADD_INPLACE" "RING_ATTN_SLICE_SEQ" "NCCL_RING_EXCHANGE_ASYNC"
+          "MOE_EP_N_FORWARD" "MOE_EP_N_FWD_BWD" "NCCL_P2P_ASYNC"))
+
+  ;; Builds the shared scale8 parse error for a verb.
+  (def- s8-parse-err (verb)
+    (err "ERR_PARSE" (cat verb ": invalid argument count or format")))
+
+  ;; Converts a successful empty-payload operation to its wire reply.
+  (def- empty-reply (r) (if (errp r) r (ok "")))
+
+  ;; Parses scale8 tokens, rejecting packed tokens longer than 31 characters.
+  (def- s8-parse ((args any) (specs any)) -> any
+    (if (or (not (= (len args) (len specs)))
+            (lany (lambda (s) (> (len s) 31)) args))
+      nil
+      (parse-toks args specs)))
+
+  ;; Dispatches the four scale8 PTX verbs with their original token widths.
+  (def- (s8-ptx-verb !e) ((ctx (HbCtx !e)) (verb any) (args any)) -> any !e
+    (let* ((spec (cond
+                   ((equal verb "RING_ATTN_MERGE")
+                    (list 2 4 (list 'u64 'u64 'u64 'u64 'i64 'i32)))
+                   ((equal verb "RING_ATTN_LSE_TO_NORM")
+                    (list 3 2 (list 'u64 'u64 'i64 'i32)))
+                   ((equal verb "SCALE8_ADD_INPLACE")
+                    (list 1 2 (list 'u64 'u64 'i64)))
+                   (t (list 4 2 (list 'u64 'u64 'i64 'i64 'i64 'i64 'i64 'i64 'i64)))))
+           (v (s8-parse args (nth 2 spec))))
+      (if (null v)
+        (s8-parse-err verb)
+        (empty-reply (s8-exec-ptx ctx (nth 0 spec) (ltake (nth 1 spec) v)
+                                  (ldrop (nth 1 spec) v) verb)))))
+
+  ;; Parses and runs a ring exchange with one to four tensor pairs.
+  (def- (ring-verb !e) ((ctx (HbCtx !e)) (args any)) -> any !e
+    (let ((head (if (>= (len args) 6)
+                    (s8-parse (ltake 6 args) (list 'i32 'i32 'i32 'i32 'i32 'i32))
+                    nil)))
+      (if (or (null head) (< (nth 5 head) 1) (> (nth 5 head) 4)
+              (not (= (len args) (+ 6 (* 2 (nth 5 head))))))
+        (s8-parse-err "NCCL_RING_EXCHANGE_ASYNC")
+        (let ((hs (s8-parse (ldrop 6 args)
+                            (lmap (lambda (i) 'u64) (range-list (* 2 (nth 5 head)))))))
+          (if (null hs)
+            (s8-parse-err "NCCL_RING_EXCHANGE_ASYNC")
+            (empty-reply (ring-exchange ctx (nth 0 head) (nth 1 head) (nth 2 head)
+                                        (nth 3 head) (nth 4 head) hs)))))))
+
+  ;; Parses MoE integer fields, leaving aux_grad for its direct float parse.
+  (def- moe-parse ((verb any) (args any)) -> any
+    (let* ((fwd (equal verb "MOE_EP_N_FORWARD")) (nh (if fwd 4 5))
+           (want (if fwd 11 14)))
+      (if (not (= (len args) want))
+        nil
+        (let* ((ints (append (ltake 12 args) (if fwd nil (list (nth 13 args)))))
+               (specs (append (list 'i32 'i64)
+                              (lmap (lambda (i) 'u64) (range-list nh))
+                              (list 'i32 'i32 'i32 'i32 'i32)
+                              (if fwd nil (list 'i32))))
+               (v (if (lany (lambda (s) (> (len s) 31)) ints)
+                      nil (parse-toks ints specs))))
+          (if (or (null v) (< (nth 1 v) 0)) nil v)))))
+
+  ;; Runs a MoE EP-N verb, finishing the device work before replying handles.
+  (def- (moe-verb !e) ((ctx (HbCtx !e)) (verb any) (args any)) -> any !e
+    (let* ((fwd (equal verb "MOE_EP_N_FORWARD")) (v (moe-parse verb args)))
+      (if (null v)
+        (s8-parse-err verb)
+        (let* ((pg-id (nth 0 v)) (nh (if fwd 4 5))
+               (pg-r (if (>= pg-id 0) (call ctx 'p2p-group (list pg-id)) (ok nil))))
+          (if (errp pg-r)
+            pg-r
+            (let ((aux (if fwd 0.0 (parse-aux-grad (nth 12 args)))))
+              (if (and (not fwd) (null aux))
+                (err "ERR_PARSE" "MOE_EP_N_FWD_BWD: invalid aux_grad")
+                (let* ((ins (ltake nh (ldrop 2 v)))
+                       (shape (ltake 5 (ldrop (+ 2 nh) v)))
+                       (overlap (if fwd 0 (nth 12 v)))
+                       (r (moe-epn-exec ctx (cdr pg-r) pg-id (nth 1 v) ins shape
+                                        aux overlap (not fwd)))
+                       (fin (call ctx 'moe-finish (list (nth 0 r)))))
+                  (if (errp fin)
+                    (progn (lmap (lambda (h) (moe-drop ctx h))
+                                 (ltake (if fwd 1 5) (nth 1 r)))
+                           fin)
+                    (ok (join-space (lmap (lambda (h) (str h))
+                                          (ltake (if fwd 1 5) (nth 1 r))))))))))))))
+
+  ;; Parses grouped P2P operations with the original direction errors.
+  (def- p2p-parse-ops (args i n acc)
+    (if (= i n)
+      (reverse acc)
+      (let* ((ds (nth (+ 4 (* 3 i)) args))
+             (dir (cond ((equal ds "s") 0) ((equal ds "r") 1) (t -1)))
+             (peer (arg-i32 (nth (+ 5 (* 3 i)) args)))
+             (h (arg-u64 (nth (+ 6 (* 3 i)) args))))
+        (cond
+          ((= dir -1) (err "ERR_PARSE" "NCCL_P2P_ASYNC dir must be 's' or 'r'"))
+          ((or (null peer) (null h))
+           (err "ERR_PARSE" "NCCL_P2P_ASYNC invalid peer or handle"))
+          (t (p2p-parse-ops args (+ i 1) n (cons (list dir peer h) acc)))))))
+
+  ;; Parses and runs NCCL_P2P_ASYNC for 1F1B and interleaved schedules.
+  (def- (p2p-verb !e) ((ctx (HbCtx !e)) (args any)) -> any !e
+    (let ((head (if (>= (len args) 4)
+                    (parse-toks (ltake 4 args) (list 'i32 'i32 'i32 'i32)) nil)))
+      (if (or (null head) (< (nth 3 head) 1) (> (nth 3 head) 4)
+              (not (= (len args) (+ 4 (* 3 (nth 3 head))))))
+        (err "ERR_PARSE"
+             "NCCL_P2P_ASYNC expects pg wait_eid done_eid n_ops (s|r peer h)...")
+        (let ((ops (p2p-parse-ops args 0 (nth 3 head) nil)))
+          (if (and ops (pairp ops) (eq (car ops) 'err))
+            ops
+            (empty-reply (p2p-async ctx (nth 0 head) (nth 1 head)
+                                    (nth 2 head) ops)))))))
+
+  ;; Dispatches one owned verb, returning nil when another subsystem owns it.
+  ;; A poisoned session refuses every owned verb before it looks at the arguments.
+  (def (hopper-blackwell-try-dispatch !e) ((ctx (HbCtx !e)) (verb any) (args any)) -> any !e
+    (cond
+      ((not (lany (lambda (n) (equal n verb)) (hopper-blackwell-verb-names))) nil)
+      ((call ctx 'rt-poisoned? nil) (err "ERR_SESSION_POISONED" "session is poisoned"))
+      ((equal verb "SCALE8_PREPARE")
+       (if (= (len args) 0)
+           (empty-reply (hopper-blackwell-scale8-ensure ctx))
+           (s8-parse-err verb)))
+      ((or (equal verb "RING_ATTN_MERGE") (equal verb "RING_ATTN_LSE_TO_NORM")
+           (equal verb "SCALE8_ADD_INPLACE") (equal verb "RING_ATTN_SLICE_SEQ"))
+       (s8-ptx-verb ctx verb args))
+      ((equal verb "NCCL_RING_EXCHANGE_ASYNC") (ring-verb ctx args))
+      ((or (equal verb "MOE_EP_N_FORWARD") (equal verb "MOE_EP_N_FWD_BWD"))
+       (moe-verb ctx verb args))
+      ((equal verb "NCCL_P2P_ASYNC") (p2p-verb ctx args))
+      (t nil))))

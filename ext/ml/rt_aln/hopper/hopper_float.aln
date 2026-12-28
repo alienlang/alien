@@ -1,0 +1,162 @@
+;;; ext/ml/rt_aln/hopper/hopper_float.aln -- Float tokens of the Hopper and Blackwell verbs, parsed as strtof does.
+;;;
+;;; One syntax scan gives both float-token-ok and the spans for parse-f32-bits, so the two cannot disagree and both run
+;;; in linear time even on 300,000-digit tokens. Leading zeros are skipped and at most 120 significant decimal digits
+;;; (40 hexadecimal) are folded into the exact integer mantissa; any non-zero dropped digit appends a sticky 1 and shifts
+;;; the exponent, preserving exact single-round conversion to binary32 (ties to even).
+
+(module hopper_float
+  (export float-token-ok parse-f32-bits)
+
+  ;; Syntax spans of a validated C float token, without allocating bignums.
+  (struct FloatSpan (neg bool) (hex bool) (int-start i64) (int-end i64) (frac-start i64) (frac-end i64) (exp i64))
+
+  ;; Accumulated significant digits, capped at 120 decimal or 40 hex digits.
+  (struct DigAcc (mant int) (kept i64) (dropped i64) (sticky bool))
+
+  ;; A parsed token: the number is mant * base^exp, where base is 10 or 2.
+  (struct FloatParts (neg bool) (base i64) (mant int) (exp i64))
+
+  ;; Value of a digit byte, or -1 when it is not a digit in this radix.
+  (def- digit-value ((b i64) (radix i64)) -> i64
+    (let ((d (cond
+               ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+               ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+               ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+               (t 99))))
+      (if (fx< d radix) d -1)))
+
+  ;; Byte at i, or 0 past the end.
+  (def- byte-or-0 ((s str) (i i64)) -> i64
+    (if (fx< i (len s)) (byte s i) 0))
+
+  ;; Position after the digits that start at i.
+  (def- skip-digits ((s str) (i i64) (radix i64)) -> i64
+    (if (fx>= (digit-value (byte-or-0 s i) radix) 0) (skip-digits s (fx+ i 1) radix) i))
+
+  ;; Folds s[i..end) in linear time, skipping leading zeros and keeping at most limit significant digits.
+  (def- fold-digits ((s str) (i i64) (end i64) (radix i64) (limit i64) (acc DigAcc)) -> DigAcc
+    (if (fx>= i end)
+      acc
+      (let ((d (digit-value (byte s i) radix)) (k (digacc-kept acc)))
+        (cond
+          ((and (fx= k 0) (fx= d 0)) (fold-digits s (fx+ i 1) end radix limit acc))
+          ((fx< k limit)
+           (fold-digits s (fx+ i 1) end radix limit
+                        (make-digacc (+ (* (digacc-mant acc) radix) d) (fx+ k 1) (digacc-dropped acc)
+                                     (digacc-sticky acc))))
+          (t
+           (fold-digits s (fx+ i 1) end radix limit
+                        (make-digacc (digacc-mant acc) k (fx+ (digacc-dropped acc) 1)
+                                     (or (digacc-sticky acc) (fx> d 0)))))))))
+
+  ;; Folds the exponent digits s[i..end). It stops growing far beyond any exponent that matters.
+  (def- exp-digits ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i end) acc)
+      ((fx> acc 1000000000000) acc)
+      (t (exp-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte s i) 48))))))
+
+  ;; Width of a sign at i: 1 for + or -, else 0.
+  (def- sign-width ((s str) (i i64)) -> i64
+    (let ((b (byte-or-0 s i))) (if (or (fx= b 43) (fx= b 45)) 1 0)))
+
+  ;; Exponent that starts at i and ends the token, 0 when the token ends at i, or nil. The marker is e or p.
+  (def- token-exponent ((s str) (i i64) (marker i64)) -> (? i64)
+    (cond
+      ((fx= i (len s)) 0)
+      ((not (fx= (fxor (byte s i) (fx- 32 (fxand (byte s i) 32))) marker)) nil)
+      (t
+       (let* ((j (fx+ (fx+ i 1) (sign-width s (fx+ i 1)))) (k (skip-digits s j 10)))
+         (cond
+           ((or (fx= k j) (not (fx= k (len s)))) nil)
+           ((fx= (byte s (fx+ i 1)) 45) (fx- 0 (exp-digits s j k 0)))
+           (t (exp-digits s j k 0)))))))
+
+  ;; One-pass syntax check returning the token spans, or nil when s is not a complete C float.
+  (def- float-span ((s str)) -> (? FloatSpan)
+    (let* ((i (sign-width s 0))
+           (hex (and (fx= (byte-or-0 s i) 48)
+                     (or (fx= (byte-or-0 s (fx+ i 1)) 120) (fx= (byte-or-0 s (fx+ i 1)) 88))))
+           (radix (if hex 16 10))
+           (start (if hex (fx+ i 2) i))
+           (a (skip-digits s start radix))
+           (dot (fx= (byte-or-0 s a) 46))
+           (fstart (if dot (fx+ a 1) a))
+           (b (if dot (skip-digits s fstart radix) a))
+           (e (token-exponent s b (if hex 112 101))))
+      (if (or (null e) (fx= (fx+ (fx- a start) (fx- b fstart)) 0))
+        nil
+        (make-floatspan (fx= (byte-or-0 s 0) 45) hex start a fstart b e))))
+
+  ;; Converts validated spans into a capped exact mantissa and adjusted exponent.
+  (def- float-parts ((s str)) -> (? FloatParts)
+    (let ((sp (float-span s)))
+      (if (null sp)
+        nil
+        (let* ((hex (floatspan-hex sp))
+               (radix (if hex 16 10))
+               (limit (if hex 40 120))
+               (a1 (fold-digits s (floatspan-int-start sp) (floatspan-int-end sp) radix limit
+                                (make-digacc 0 0 0 nil)))
+               (a2 (fold-digits s (floatspan-frac-start sp) (floatspan-frac-end sp) radix limit a1))
+               (frac (fx- (floatspan-frac-end sp) (floatspan-frac-start sp)))
+               (mant (if (digacc-sticky a2) (+ (* (digacc-mant a2) radix) 1) (digacc-mant a2)))
+               (eff-drop (if (digacc-sticky a2) (fx- (digacc-dropped a2) 1) (digacc-dropped a2)))
+               (shift (fx- eff-drop frac))
+               (exp (fx+ (floatspan-exp sp) (if hex (fx* 4 shift) shift))))
+          (make-floatparts (floatspan-neg sp) (if hex 2 10) mant exp)))))
+
+  ;; True when the whole token is a decimal or hexadecimal C float. Names such as inf and nan are not accepted.
+  (def float-token-ok ((s str)) -> bool
+    (not (null (float-span s))))
+
+  ;; Number of bits of a positive integer.
+  (def- bit-length ((x int) (acc i64)) -> i64
+    (cond
+      ((>= x 4294967296) (bit-length (/ x 4294967296) (fx+ acc 32)))
+      ((> x 0) (bit-length (/ x 2) (fx+ acc 1)))
+      (t acc)))
+
+  ;; base^n for n of at least 0.
+  (def- int-power ((base int) (n i64) (acc int)) -> int
+    (cond
+      ((fx<= n 0) acc)
+      ((fx= (fxand n 1) 1) (int-power (* base base) (fxshr n 1) (* acc base)))
+      (t (int-power (* base base) (fxshr n 1) acc))))
+
+  ;; Rounds num / den to a multiple of 2^q, ties to even, and packs it. q is -149 or more. The implicit bit of a normal
+  ;; significand adds the missing 1 to the exponent field, and a carry out of the significand goes there as well.
+  (def- pack-f32 ((num int) (den int) (q i64)) -> int
+    (let* ((n (if (fx< q 0) (* num (int-power 2 (fx- 0 q) 1)) num))
+           (d (if (fx< q 0) den (* den (int-power 2 q 1))))
+           (m (/ n d))
+           (twice-rem (* 2 (- n (* m d))))
+           (up (if (or (> twice-rem d) (and (= twice-rem d) (= (mod m 2) 1))) 1 0)))
+      (if (>= m 16777216)
+        (pack-f32 num den (fx+ q 1))
+        (+ (* (+ q 149) 8388608) (+ m up)))))
+
+  ;; Magnitude bits of a parsed number. The first two tests settle values beyond the range of binary32, because
+  ;; base^exp is at least 2^(k * exp) for a positive and at most that for a negative exponent.
+  (def- magnitude-bits ((p FloatParts)) -> i64
+    (let* ((m (floatparts-mant p)) (e (floatparts-exp p)) (k (if (fx= (floatparts-base p) 2) 1 3))
+           (bits (bit-length m 0)))
+      (cond
+        ((= m 0) 0)
+        ((and (fx>= e 0) (fx>= (fx+ (fx- bits 1) (fx* k e)) 128)) 2139095040)
+        ((and (fx< e 0) (fx<= (fx+ bits (fx* k e)) -150)) 0)
+        (t
+         (let* ((num (if (fx< e 0) m (* m (int-power (floatparts-base p) e 1))))
+                (den (if (fx< e 0) (int-power (floatparts-base p) (fx- 0 e) 1) 1))
+                (q (fx- (fx- (bit-length num 0) (bit-length den 0)) 24))
+                (u (pack-f32 num den (if (fx< q -149) -149 q))))
+           (if (and (fixnump u) (fx< u 2139095040)) u 2139095040))))))
+
+  ;; Binary32 bits of a token that float-token-ok accepts, or nil for any other. Too large a number gives infinity.
+  (def parse-f32-bits ((s str)) -> (? i64)
+    (let ((p (float-parts s)))
+      (cond
+        ((null p) nil)
+        ((floatparts-neg p) (fxor (magnitude-bits p) 2147483648))
+        (t (magnitude-bits p))))))

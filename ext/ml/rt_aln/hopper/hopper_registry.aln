@@ -1,0 +1,76 @@
+;;; ext/ml/rt_aln/hopper/hopper_registry.aln -- One inventory, owner lookup and dispatch for ext/ml/rt_aln/hopper.
+;;;
+;;; An owner is a symbol naming the module that answers a name:
+;;;   wgmma       hopper_wgmma_tma    66 entrypoints that other runtime modules call by name
+;;;   blackwell   hopper_blackwell    9 verbs that clients send over the wire
+;;;
+;;; Only hopper-wire-verb-names may be reachable from a client. The 66 entrypoints take raw device pointers and driver
+;;; handles, and the C runtime never put them on the wire either. A wire table takes hopper-register-wire-tags!.
+;;;
+;;; The table holds owner symbols, never handlers, and a static case selects the handler. A stored function with effects
+;;; makes the compiler reject every closure call in pure code, and the PTX emitters make such calls. For the same reason
+;;; a session is an operation function that the caller passes down as a lambda:
+;;;   (hopper-try-dispatch (lambda ((op sym) (a (list any))) -> any (my-hopper-op st op a)) hst
+;;;                        (lambda ((op sym) (a (list any))) -> any (my-blackwell-op st op a)) verb args)
+
+(module hopper_registry
+  (import hopper_blackwell :only (hopper-blackwell-session-close hopper-blackwell-try-dispatch
+                                  hopper-blackwell-verb-names))
+  (import hopper_blackwell_ctx :only (HbCtx))
+  (import hopper_wgmma_ctx :only (HCtx HState))
+  (import hopper_wgmma_tma :only (hopper-wgmma-cleanup-p hopper-wgmma-session-close hopper-wgmma-try-dispatch
+                                  hopper-wgmma-verb-names))
+  (export hopper-all-verb-names hopper-wire-verb-names hopper-verb-owner hopper-verb-cleanup-p
+          hopper-register-tags! hopper-register-wire-tags! hopper-try-dispatch hopper-session-close)
+
+  ;; The verbs that clients send, all answered by hopper_blackwell.
+  (def hopper-wire-verb-names () -> (list str)
+    (hopper-blackwell-verb-names))
+
+  ;; Every name: the wire verbs, then the entrypoints.
+  (def hopper-all-verb-names () -> (list str)
+    (append (hopper-wire-verb-names) (hopper-wgmma-verb-names)))
+
+  ;; Module that answers a name, or nil. Only exact names match, so another module can own an MOE_, NCCL_ or SCALE8_
+  ;; verb that isn't listed here.
+  (def hopper-verb-owner ((verb str)) -> (? sym)
+    (cond
+      ((member verb (hopper-wire-verb-names)) 'blackwell)
+      ((member verb (hopper-wgmma-verb-names)) 'wgmma)
+      (t nil)))
+
+  ;; True for the entrypoints that still answer in a poisoned session. They only release or restore something of the host
+  ;; and make no driver call then. Every other name, and so every wire verb, gives ERR_SESSION_POISONED.
+  (def hopper-verb-cleanup-p ((verb str)) -> bool
+    (hopper-wgmma-cleanup-p verb))
+
+  ;; Adds names with one owner. A name that already has an entry raises, whoever added it.
+  (def- add-tags ((reg (map str any)) (names (list str)) (owner sym)) -> (map str any)
+    (cond
+      ((null names) reg)
+      ((has reg (car names)) (error (cat "verb registered twice: " (car names))))
+      (t (add-tags (put reg (car names) owner) (cdr names) owner))))
+
+  ;; Adds the 9 wire verbs to a table from exact names to owners, and returns the new table.
+  (def hopper-register-wire-tags! ((reg (map str any))) -> (map str any)
+    (add-tags reg (hopper-wire-verb-names) 'blackwell))
+
+  ;; Adds all 75 names to a table from exact names to owners, for calls inside the runtime.
+  (def hopper-register-tags! ((reg (map str any))) -> (map str any)
+    (add-tags (hopper-register-wire-tags! reg) (hopper-wgmma-verb-names) 'wgmma))
+
+  ;; Ends a session, once the core has synchronized its streams: unloads every module and library that Hopper loaded and
+  ;; releases every primary context that it retained. Gives the first failure, or 0, and a fresh state. A poisoned session
+  ;; only forgets its records.
+  (def (hopper-session-close !e) ((hop (HCtx !e)) (hst HState) (bop (HbCtx !e))) -> (pair i64 HState) !e
+    (hopper-blackwell-session-close bop)
+    (hopper-wgmma-session-close hop hst))
+
+  ;; Runs a name in its owner and returns (reply . state), or nil when no Hopper module owns it. hop and hst are the
+  ;; session and state of hopper_wgmma_tma, bop is the session of hopper_blackwell, which keeps its state behind bop.
+  (def (hopper-try-dispatch !e) ((hop (HCtx !e)) (hst HState) (bop (HbCtx !e)) (verb str) (args (list str)))
+    -> (? (pair (pair sym any) HState)) !e
+    (case (hopper-verb-owner verb)
+      (wgmma (hopper-wgmma-try-dispatch hop hst verb args))
+      (blackwell (cons (hopper-blackwell-try-dispatch bop verb args) hst))
+      (t nil))))
