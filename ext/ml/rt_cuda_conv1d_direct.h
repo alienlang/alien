@@ -236,6 +236,7 @@ rt_c1d_exec(RtState *st, int vid, char **a, int *d,
         st->cuda_launches++;
         return 1;
     }
+    if (frsz < 248u) return -1;
     C8bC1dLaunchDesc ld; memcpy(&ld, fr + 1, sizeof(ld)); const C8bC1dLaunchDesc *l = &ld;
     for (int j = 0; j < 26; ++j) params[j] = &fr[5 + j];
     CUresult r = st->cu.cuLaunchKernel(st->cu.c1d_fn[l->fn], l->gx, l->gy, l->gz, 256u, 1u, 1u,
@@ -245,15 +246,6 @@ rt_c1d_exec(RtState *st, int vid, char **a, int *d,
                         : rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "c1d kernel %s launch failed: %d",
                                      k_rt_c1d_names[l->fn], (int)r);
     st->cuda_launches++;
-    if (vid == 2 && fr[0] > 1) {
-        C8bC1dLaunchDesc ed; memcpy(&ed, fr + 31, sizeof(ed)); const C8bC1dLaunchDesc *e = &ed;
-        for (int j = 0; j < 13; ++j) params[j] = &fr[35 + j];
-        r = st->cu.cuLaunchKernel(st->cu.c1d_fn[e->fn], e->gx, 1u, 1u, 256u, 1u, 1u, 0u,
-                                  st->cu.stream, params, NULL);
-        if (r != CUDA_SUCCESS)
-            return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "c1d_splitk_epi launch failed: %d", (int)r);
-        st->cuda_launches++;
-    }
     return 1;
 }
 
@@ -265,10 +257,17 @@ rt_c1d_exec(RtState *st, int vid, char **a, int *d,
  *   f32 scratch, not aliasing anything) enables split-K for under-filled grids; results depend only on the shape. */
 RT_NOINLINE static int rt_c1d_conv(RtState *st, char **a,
                    char *errcode, char *errbuf, size_t errsz) {
-    int d[10];
-    uint64_t fr[48];
+    int d[10]; uint64_t fr[48];
     union { RtTtsSlotDesc ds[12]; uint64_t hs[12]; void *params[26]; } u;
-    return rt_c1d_exec(st, 2, a, d, u.ds, u.hs, u.params, fr, sizeof(fr), errcode, errbuf, errsz);
+    int rc = rt_c1d_exec(st, 2, a, d, u.ds, u.hs, u.params, fr, sizeof(fr), errcode, errbuf, errsz);
+    if (rc <= 0 || fr[0] <= 1) return rc;
+    C8bC1dLaunchDesc ed; memcpy(&ed, fr + 31, sizeof(ed));
+    for (int j = 0; j < 13; ++j) u.params[j] = &fr[35 + j];
+    CUresult r = st->cu.cuLaunchKernel(st->cu.c1d_fn[ed.fn], ed.gx, 1u, 1u, 256u, 1u, 1u, 0u,
+        st->cu.stream, u.params, NULL);
+    if (r != CUDA_SUCCESS)
+        return rt_tts_err(errcode, "ERR_CUDA", errbuf, errsz, "c1d_splitk_epi launch failed: %d", (int)r);
+    st->cuda_launches++; return 1;
 }
 
 /* C1D_FINAL x pcm T C w b: pcm[t] = clamp(b + sum_{k < 7, c} w[c, k] x[t + k - 6, c], -1, 1) over a pre-activated input
