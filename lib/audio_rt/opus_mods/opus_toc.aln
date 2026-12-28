@@ -136,27 +136,22 @@
   (def opus-toc-byte ((cfg i64) (stereo bool) (code i64)) -> i64
     (fxor (fxshl (fxand cfg 31) 3) (fxor (if stereo 4 0) (fxand code 3))))
 
+  ;; Config `b-off + d-idx` of a `name` mode, or an error when either part is -1.
+  (def- mode-config ((name str) (b-off i64) (d-idx i64)) -> (res/Result i64 str)
+    (if (or (fx< d-idx 0) (fx< b-off 0))
+      (res/Err (cat "opus_toc: invalid " name " bandwidth or duration"))
+      (res/Ok (fx+ b-off d-idx))))
+
   ;; Compute TOC config `0..31` for `(mode, bw, frame-dur-half-ms)`, or error on invalid combinations.
   (def opus-config-for ((mode OpusMode) (bw OpusBw) (dur-half-ms i64)) -> (res/Result i64 str)
     (match mode
       ((ModeSilk)
-       (let ((d-idx (case dur-half-ms (20 0) (40 1) (80 2) (120 3) (else -1)))
-             (b-off (match bw ((BwNb) 0) ((BwMb) 4) ((BwWb) 8) (_ -1))))
-         (if (or (fx< d-idx 0) (fx< b-off 0))
-           (res/Err "opus_toc: invalid SILK bandwidth or duration")
-           (res/Ok (fx+ b-off d-idx)))))
-      ((ModeHybrid)
-       (let ((d-idx (case dur-half-ms (20 0) (40 1) (else -1)))
-             (b-off (match bw ((BwSwb) 12) ((BwFb) 14) (_ -1))))
-         (if (or (fx< d-idx 0) (fx< b-off 0))
-           (res/Err "opus_toc: invalid Hybrid bandwidth or duration")
-           (res/Ok (fx+ b-off d-idx)))))
+       (mode-config "SILK" (match bw ((BwNb) 0) ((BwMb) 4) ((BwWb) 8) (_ -1))
+                    (case dur-half-ms (20 0) (40 1) (80 2) (120 3) (else -1))))
+      ((ModeHybrid) (mode-config "Hybrid" (match bw ((BwSwb) 12) ((BwFb) 14) (_ -1)) (case dur-half-ms (20 0) (40 1) (else -1))))
       ((ModeCelt)
-       (let ((d-idx (case dur-half-ms (5 0) (10 1) (20 2) (40 3) (else -1)))
-             (b-off (match bw ((BwNb) 16) ((BwWb) 20) ((BwSwb) 24) ((BwFb) 28) (_ -1))))
-         (if (or (fx< d-idx 0) (fx< b-off 0))
-           (res/Err "opus_toc: invalid CELT bandwidth or duration")
-           (res/Ok (fx+ b-off d-idx)))))))
+       (mode-config "CELT" (match bw ((BwNb) 16) ((BwWb) 20) ((BwSwb) 24) ((BwFb) 28) (_ -1))
+                    (case dur-half-ms (5 0) (10 1) (20 2) (40 3) (else -1))))))
 
   ;; Decode one RFC 6716 section 3.2.1 1- or 2-byte frame length starting at `pos < limit`.
   (def- parse-frame-len ((pkt str) (pos i64) (limit i64)) -> (res/Result (pair i64 i64) str)
@@ -396,13 +391,8 @@
                (cond
                  (use-c3
                   (serialize-code3 cfg stereo frames m all-eq tot-pay pad-bytes))
-                 ((fx= m 1)
-                  (let* ((tot (fx+ 1 tot-pay))
-                         ((s0 !strbuf) (strbuf-push-byte! (strbuf-new tot) (opus-toc-byte cfg stereo 0))))
-                    (res/Ok (strbuf-to-str (push-frames s0 frames)))))
                  (all-eq
-                  (let* ((tot (fx+ 1 tot-pay))
-                         ((s0 !strbuf) (strbuf-push-byte! (strbuf-new tot) (opus-toc-byte cfg stereo 1))))
+                  (let (((s0 !strbuf) (strbuf-push-byte! (strbuf-new (fx+ 1 tot-pay)) (opus-toc-byte cfg stereo (fx- m 1)))))
                     (res/Ok (strbuf-to-str (push-frames s0 frames)))))
                  (t
                   (let* ((sz0 (len (car frames)))

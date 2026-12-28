@@ -27,6 +27,7 @@
   (import audio_rt.opus_silk_dec :as sdec)
   (import audio_rt.opus_silk_enc :as senc)
   (import audio_rt.opus_ogg :as ogg)
+  (import audio_rt.celt_common :only (copy-f64-slice slice-f64))
 
   ;; Pure RFC 6716 Opus 48 kHz decoder state (combines SILK + CELT + mode/redundancy transition tracking).
   (struct OpusDecoder
@@ -84,6 +85,9 @@
     (let ((ch (opusdecoder-channels dec)))
       (make-opusdecoder ch 48000 (sdec/silk-dec-new ch) (cdec/celt-dec-new ch) 0 960 nil)))
 
+  ;; Internal SILK rate in kHz for `bw`.
+  (def- silk-khz ((bw toc/OpusBw)) -> i64 (match bw ((toc/BwNb) 8) ((toc/BwMb) 12) (_ 16)))
+
   ;; Delay of the SILK path without lookahead: 16 in the encoder's downsampler and 37 in the decoder's resampler.
   (def- SILK-PATH-DELAY () -> i64 53)
 
@@ -114,7 +118,7 @@
   ;; `hist` after the `n` input samples of `pcm`.
   (def- next-hist ((hist f64-vec) (pcm f64-vec) (n i64)) -> f64-vec
     (let ((h (f64-vec-len hist)))
-      (if (fx= h 0) hist (copy-f64-slice (f64-vec-make h 0.0) 0 pcm (fx- n h) 0 h))))
+      (if (fx= h 0) hist (slice-f64 pcm (fx- n h) h))))
 
   ;; Total delay of `enc` in 48 kHz samples, from its input to the output of any decoder. This is the pre-skip of an Ogg Opus file.
   ;; `opus-encoder-switch` keeps it. A new encoder with another delay moves the audio in time when its packets continue the stream.
@@ -128,10 +132,9 @@
       ((or (fx< channels 1) (fx> channels 2)) (res/Err "opus: encoder channels must be 1 or 2"))
       ((or (fx< bitrate 6000) (fx> bitrate 510000)) (res/Err "opus: bitrate out of 6000..510000 bps"))
       (t
-       (let ((fs-khz (match bw ((toc/BwNb) 8) ((toc/BwMb) 12) (_ 16))))
-         (res/Ok (make-opusencoder channels mode bw bitrate (senc/silk-enc-new channels fs-khz)
-                                   (cenc/celt-enc-new channels) (start-delay mode bw)
-                                   (hist-new mode bw channels (start-delay mode bw)) (config-20ms mode bw)))))))
+       (res/Ok (make-opusencoder channels mode bw bitrate (senc/silk-enc-new channels (silk-khz bw))
+                                 (cenc/celt-enc-new channels) (start-delay mode bw)
+                                 (hist-new mode bw channels (start-delay mode bw)) (config-20ms mode bw))))))
 
   ;; Reset an `OpusEncoder` preserving configuration and delay.
   (def opus-encoder-reset ((enc OpusEncoder)) -> OpusEncoder
@@ -139,7 +142,7 @@
            (mode (opusencoder-mode enc))
            (bw (opusencoder-bw enc))
            (delay (opusencoder-delay enc))
-           (fs-khz (match bw ((toc/BwNb) 8) ((toc/BwMb) 12) (_ 16)))
+           (fs-khz (silk-khz bw))
            (la (f64-vec-make (fx* (fx- delay (if (fx= fs-khz 8) 48 (SILK-PATH-DELAY))) ch) 0.0)))
       (make-opusencoder ch mode bw (opusencoder-bitrate enc) (senc/silk-enc-with-lookahead (senc/silk-enc-new ch fs-khz) la)
                         (cenc/celt-enc-new ch) delay (hist-new mode bw ch delay) (config-20ms mode bw))))
@@ -207,15 +210,6 @@
       dst
       (sum-f64-vecs a b (f64-vec-set dst i (f64+ (f64-vec-ref a i) (f64-vec-ref b i))) (fx+ i 1) n)))
 
-  ;; Copy `src[0..n)` into `dst[d-off..d-off+n)`.
-  (def- copy-f64-into ((dst !f64-vec) (d-off i64) (src f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst (copy-f64-into (f64-vec-set dst (fx+ d-off i) (f64-vec-ref src i)) d-off src (fx+ i 1) n)))
-
-  ;; Copy slice `src[s-off..s-off+n)` into `dst[d-off..d-off+n)`.
-  (def- copy-f64-slice ((dst !f64-vec) (d-off i64) (src f64-vec) (s-off i64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst (copy-f64-slice (f64-vec-set dst (fx+ d-off i) (f64-vec-ref src (fx+ s-off i)))
-                                       d-off src s-off (fx+ i 1) n)))
-
   ;; Smooth 2.5 ms (`120`-frame) squared-sine crossfade `(1 - w^2)*a + w^2*b` into `dst[d-off..]`.
   (def- smooth-fade-loop ((a f64-vec) (a-off i64) (b f64-vec) (b-off i64) (dst !f64-vec) (d-off i64)
                           (win f64-vec) (i i64) (cc i64)) -> !f64-vec
@@ -251,8 +245,8 @@
   (def- mix-c2s-red ((pcm f64-vec) (rpcm f64-vec) (last-m i64) (prev-red bool) (nsam i64) (cc i64)) -> f64-vec
     (if (or (not (fx= last-m 1)) prev-red)
       (let* ((tot (fx* nsam cc))
-             ((p0 !f64-vec) (copy-f64-into (f64-vec-make tot 0.0) 0 pcm 0 tot))
-             ((p1 !f64-vec) (copy-f64-into p0 0 rpcm 0 (fx* 120 cc))))
+             ((p0 !f64-vec) (slice-f64 pcm 0 tot))
+             ((p1 !f64-vec) (copy-f64-slice p0 0 rpcm 0 0 (fx* 120 cc))))
         (smooth-fade-loop rpcm (fx* 120 cc) pcm (fx* 120 cc) p1 (fx* 120 cc) (ct/celt-window120) 0 cc))
       pcm))
 
@@ -261,7 +255,7 @@
                        (nsam i64) (cc i64) (sch i64) (end-b i64)) -> (values f64-vec cdec/CeltDecState)
     (bind (rpcm celt1) (decode-red-5ms (cdec/celt-dec-reset celt0) pkt red-off red-bytes sch end-b)
       (let* ((tot (fx* nsam cc))
-             ((p0 !f64-vec) (copy-f64-into (f64-vec-make tot 0.0) 0 pcm 0 tot))
+             ((p0 !f64-vec) (slice-f64 pcm 0 tot))
              (tail-off (fx* (fx- nsam 120) cc)))
         (values (smooth-fade-loop pcm tail-off rpcm (fx* 120 cc) p0 tail-off (ct/celt-window120) 0 cc) celt1))))
 
@@ -271,7 +265,7 @@
     (let ((sil2 (cat (bytes-byte 255) (bytes-byte 255))))
       (bind (fade-pcm celt1 _df) (cdec/celt-decode-frame celt-in (rc/ec-dec-init sil2) 2 0 0 end-b sch nil)
         (let* ((tot (fx* nsam cc))
-               ((p0 !f64-vec) (copy-f64-into (f64-vec-make tot 0.0) 0 pcm 0 tot)))
+               ((p0 !f64-vec) (slice-f64 pcm 0 tot)))
           (values (add-prefix-into p0 fade-pcm 0 (fx* 120 cc)) celt1)))))
 
   ;; Conceal one PLC chunk (`nsam in {120, 240, 480, 960}` @ 48 kHz) respecting `prev-redundancy` and `last-mode`.
@@ -290,7 +284,7 @@
         ((fx= eff-m 1)
          (bind (pcm0 silk1 _d1) (sdec/silk-decode-packet-frame silk0 dec0 16 silk-dur cc t)
            (let ((pcm (if (fx< nsam 480)
-                        (copy-f64-into (f64-vec-make (fx* nsam cc) 0.0) 0 pcm0 0 (fx* nsam cc))
+                        (slice-f64 pcm0 0 (fx* nsam cc))
                         pcm0)))
              (values pcm (make-opusdecoder cc 48000 silk1 celt0 1 nsam nil)))))
         ((fx= eff-m 2)
@@ -309,7 +303,7 @@
       (let ((chunk (if (fx> rem 960) 960 rem)))
         (bind (cpcm st1) (decode-plc-chunk st chunk)
           (let ((ns (fx* chunk cc)))
-            (decode-plc-loop st1 (fx- rem chunk) (copy-f64-into out pos cpcm 0 ns) (fx+ pos ns) cc))))))
+            (decode-plc-loop st1 (fx- rem chunk) (copy-f64-slice out pos cpcm 0 0 ns) (fx+ pos ns) cc))))))
 
   ;; Conceal `nsam` samples (`120..2880`) via `decode-plc-chunk` or 20 ms chunked `decode-plc-loop`.
   (def- decode-plc-total ((st OpusDecoder) (nsam i64)) -> (values f64-vec OpusDecoder)
@@ -321,9 +315,9 @@
   ;; Apply PLC-based transition crossfade (RFC 6716 section 4.5) for redundancy-less CELT<->SILK/Hybrid switches.
   (def- apply-transition-fade ((pcm f64-vec) (tr-pcm f64-vec) (nsam i64) (cc i64)) -> f64-vec
     (let* ((tot (fx* nsam cc))
-           ((p0 !f64-vec) (copy-f64-into (f64-vec-make tot 0.0) 0 pcm 0 tot)))
+           ((p0 !f64-vec) (slice-f64 pcm 0 tot)))
       (if (fx>= nsam 240)
-        (let (((p1 !f64-vec) (copy-f64-into p0 0 tr-pcm 0 (fx* 120 cc))))
+        (let (((p1 !f64-vec) (copy-f64-slice p0 0 tr-pcm 0 0 (fx* 120 cc))))
           (smooth-fade-loop tr-pcm (fx* 120 cc) pcm (fx* 120 cc) p1 (fx* 120 cc) (ct/celt-window120) 0 cc))
         (smooth-fade-loop tr-pcm 0 pcm 0 p0 0 (ct/celt-window120) 0 cc))))
 
@@ -337,7 +331,7 @@
            (silk0 (opusdecoder-silk st))
            (last-m (opusdecoder-last-mode st))
            (prev-red (opusdecoder-prev-redundancy st))
-           (bw-end (match (toc/opustoc-bw tc) ((toc/BwNb) 13) ((toc/BwMb) 17) ((toc/BwWb) 17) ((toc/BwSwb) 19) (_ 21))))
+           (bw-end (celt-end-of (toc/opustoc-bw tc))))
       (if (fx<= flen 1)
         (decode-plc-total st nsam)
         (match (toc/opustoc-mode tc)
@@ -355,8 +349,7 @@
                  (values pcm (make-opusdecoder cc 48000 silk0 celt1 3 nsam nil))))))
           ((toc/ModeSilk)
            (let* ((fs-khz (fx/ (toc/opustoc-silk-rate tc) 1000))
-                  (silk-in (if (and (not (fx= last-m 1)) (not (fx= last-m 2)) (not (fx= last-m 0)))
-                             (sdec/silk-dec-reset silk0) silk0))
+                  (silk-in (if (fx= last-m 3) (sdec/silk-dec-reset silk0) silk0))
                   (dec0 (rc/ec-dec-init-slice pkt off flen)))
              (bind (pcm0 silk1 d1)
                (sdec/silk-decode-packet-frame silk-in dec0 fs-khz dur sch nil)
@@ -387,8 +380,7 @@
           ((toc/ModeHybrid)
            (let* ((lm (dur-to-lm dur))
                   (end-b (toc/opustoc-celt-end-band tc))
-                  (silk-in (if (and (not (fx= last-m 1)) (not (fx= last-m 2)) (not (fx= last-m 0)))
-                             (sdec/silk-dec-reset silk0) silk0))
+                  (silk-in (if (fx= last-m 3) (sdec/silk-dec-reset silk0) silk0))
                   (dec0 (rc/ec-dec-init-slice pkt off flen)))
              (bind (pcm-s silk1 d1)
                (sdec/silk-decode-packet-frame silk-in dec0 16 dur sch nil)
@@ -438,7 +430,7 @@
       (let* ((sl (car frames))
              (ns (fx* (toc/opustoc-frame-samples-48k tc) cc)))
         (bind (fpcm st1) (decode-one-frame st pkt (toc/opusframeslice-offset sl) (toc/opusframeslice-length sl) tc)
-          (decode-frames-loop st1 pkt tc (cdr frames) (copy-f64-into out pos fpcm 0 ns) (fx+ pos ns) cc)))))
+          (decode-frames-loop st1 pkt tc (cdr frames) (copy-f64-slice out pos fpcm 0 0 ns) (fx+ pos ns) cc)))))
 
   ;; Decode one complete RFC 6716 Opus packet into 48 kHz interleaved float PCM (`res/Err` on malformed packet).
   (def opus-decode-packet ((st OpusDecoder) (pkt str)) -> (res/Result OpusDecodedPacket str)
