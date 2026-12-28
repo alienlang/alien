@@ -1,0 +1,153 @@
+;;; os.hal_uart: config gates, frozen register tables and poll chains.
+(import os.hal_uart :as u)
+(import os.hal_types :as ht)
+(import result :as res)
+(import str :as s)
+(import w :as w)
+
+;; Project one frozen register entry with offset, width, rw mask and readback.
+(def- reg ((xs (list u/UartRegSpec)) (i i64)) -> str
+  (if (fx>= i (len xs)) ""
+    (let ((r (at xs i)))
+      (cat (str (u/uartregspec-off r)) "," (str (u/uartregspec-width r)) "," (str (u/uartregspec-rw r)) "," (str (u/uartregspec-readback r)) ";" (reg xs (fx+ i 1))))))
+
+;; Join scalar words with commas.
+(def- words ((v (vec i64)) (i i64)) -> str
+  (if (fx>= i (len v)) "" (cat (str (at v i)) (if (fx>= (fx+ i 1) (len v)) "" (cat "," (words v (fx+ i 1)))))))
+
+;; Project DrvState phase, scalar words and accumulator bytes as hex.
+(def- st ((x ht/DrvState)) -> str
+  (cat (str (ht/drvstate-phase x)) "|" (words (ht/drvstate-words x) 0) "|" (s/bytes-to-hex (ht/drvstate-bytes x))))
+
+;; Project one BusOp with every field.
+(def- op ((o ht/BusOp)) -> str
+  (match o
+    ((ht/MmioRd win off wd tg) (cat "rd:" (str win) "," (str off) "," (str wd) "," (str tg)))
+    ((ht/MmioWr win off wd lo hi) (cat "wr:" (str win) "," (str off) "," (str wd) "," (str lo) "," (str hi)))
+    ((ht/Fence k) (cat "fence:" (str k)))
+    ((ht/WaitEvent k d) (cat "wait:" (str k) "," (str d)))
+    ((ht/DelayUs us) (cat "delay:" (str us)))
+    ((ht/DmaSync i l d) (cat "dma:" (str i) "," (str l) "," (str d)))
+    ((ht/FwCall c f a b x tg) (cat "fw:" (str c) "," (str f) "," (str a) "," (str b) "," (str x) "," (str tg)))))
+
+;; Project the op list in emitted order.
+(def- ops ((xs (list ht/BusOp)) (i i64)) -> str
+  (if (fx>= i (len xs)) "" (cat (op (at xs i)) (if (fx>= (fx+ i 1) (len xs)) "" (cat ";" (ops xs (fx+ i 1)))))))
+
+;; Project a success value or none.
+(def- val ((v ht/DevValue)) -> str
+  (match v ((ht/DvNone) "none") ((ht/DvInt x) (cat "int:" (str x))) ((ht/DvBytes b) (cat "bytes:" (s/bytes-to-hex b))) ((ht/DvInterval lo hi) (cat "intv:" (str lo) "," (str hi)))))
+
+;; Project tag, error token, diagnostic and value.
+(def- oc ((o ht/DevOutcome)) -> str
+  (cat (str (ht/dev-outcome-tag o)) ":" (ht/dev-outcome-token o) ":" (str (ht/dev-outcome-diag o)) ":" (val (ht/dev-outcome-value o))))
+
+;; Project the next state, emitted ops, done bit and outcome.
+(def- step ((x ht/DrvStep)) -> str
+  (cat (st (ht/drvstep-state x)) "||" (str (len (ht/drvstep-ops x))) ":" (ops (ht/drvstep-ops x) 0) "||" (str (ht/drvstep-done x)) "||" (oc (ht/drvstep-out x))))
+
+;; Good PL011 and 16550 configurations.
+(def- cfg () -> str
+  (cat
+    (w/check "cfg-pl011-ok" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 48000000 9600 100 100))) "t")
+    (w/check "cfg-16550-ok" (str (u/uart-cfg-ok-p (u/make-uartcfg 2 2 1 24000000 115200 100 100))) "t")
+    (w/check "cfg-16550-w4" (str (u/uart-cfg-ok-p (u/make-uartcfg 2 2 4 24000000 9600 100 100))) "t")
+    (w/check "cfg-win-5" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 5 4 48000000 9600 100 100))) "t")
+    (w/check "cfg-win-6" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 6 4 48000000 9600 100 100))) "nil")
+    (w/check "cfg-width-pl011-1" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 1 48000000 9600 100 100))) "nil")
+    (w/check "cfg-width-16550-2" (str (u/uart-cfg-ok-p (u/make-uartcfg 2 2 2 24000000 9600 100 100))) "nil")
+    (w/check "cfg-clk-max" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 1000000000 9600 100 100))) "t")
+    (w/check "cfg-clk-over" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 1000000001 9600 100 100))) "nil")
+    (w/check "cfg-clk-zero" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 0 9600 100 100))) "nil")
+    (w/check "cfg-baud-min" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 4800000 300 100 100))) "t")
+    (w/check "cfg-baud-under" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 4800000 299 100 100))) "nil")
+    (w/check "cfg-baud-max" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 64000000 4000000 100 100))) "t")
+    (w/check "cfg-baud-over" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 1000000000 5000000 100 100))) "nil")
+    (w/check "cfg-clk-ratio" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 1843200 115200 100 100))) "t")
+    (w/check "cfg-clk-ratio-under" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 1843199 115200 100 100))) "nil")
+    (w/check "cfg-poll-max" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 48000000 9600 1000000 100))) "t")
+    (w/check "cfg-poll-over" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 48000000 9600 1000001 100))) "nil")
+    (w/check "cfg-poll-zero" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 48000000 9600 0 100))) "nil")
+    (w/check "cfg-polls-max" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 48000000 9600 100 4096))) "t")
+    (w/check "cfg-polls-over" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 48000000 9600 100 4097))) "nil")
+    (w/check "cfg-polls-zero" (str (u/uart-cfg-ok-p (u/make-uartcfg 1 3 4 48000000 9600 100 0))) "nil")
+    (w/check "cfg-kind-3" (str (u/uart-cfg-ok-p (u/make-uartcfg 3 3 4 48000000 9600 100 100))) "nil")))
+
+;; Register tables for PL011 and both 16550 widths.
+(def- tables () -> str
+  (cat
+    (w/check "reg-pl011" (reg (u/uart-reg-table 1 4) 0) "0,4,3,nil;24,4,1,nil;36,4,3,nil;40,4,3,nil;44,4,3,nil;48,4,3,t;56,4,3,t;68,4,2,nil;")
+    (w/check "reg-16550-w1" (reg (u/uart-reg-table 2 1) 0) "0,1,3,nil;1,1,3,t;2,1,3,nil;3,1,3,t;4,1,3,nil;5,1,1,nil;")
+    (w/check "reg-16550-w4" (reg (u/uart-reg-table 2 4) 0) "0,4,3,nil;4,4,3,t;8,4,3,nil;12,4,3,t;16,4,3,nil;20,4,1,nil;")
+    (w/check "const-xfer" (cat (str (u/UART-MAX-XFER)) "," (str (u/UART-POLL-MAX)) "," (str (u/UART-POLL-US-DEFAULT))) "4096,4096,100")))
+
+;; Latched RX errors and divisor-bearing start states.
+(def- begins () -> str
+  (let* ((pl (u/make-uartcfg 1 3 4 48000000 9600 100 100))
+         (port (u/uart-port-open pl))
+         (tx (u/uart-port-tx-begin port (w/raw "414203")))
+         (rx-full (u/uart-port-rx-begin port 4096))
+         (cfg16550 (u/make-uartcfg 2 2 1 24000000 115200 100 100))
+         (port16550 (u/uart-port-open cfg16550))
+         (upd-txerr (u/uart-port-update port (ht/make-drvstate 10 (vec 2 1 3 4 1 0 100 100 30) "41") (ht/DevOk (ht/DvInt 3) 30)))
+         (upd-rxquar (u/uart-port-update port (ht/make-drvstate 22 (vec 3 1 3 4 3 0 100 100 6) "") (ht/DevErrIndeterminate "ERR_DEV_FAULT" 6)))
+         (dirty (u/uart-port-update upd-txerr (ht/make-drvstate 22 (vec 3 1 3 4 3 0 100 100 6) "") (ht/DevErrIndeterminate "ERR_DEV_FAULT" 6)))
+         (upd-init (u/uart-port-update dirty (ht/make-drvstate 99 (vec 1 1 3 4 312 32 100 100 0) "") (ht/DevOk (ht/DvNone) 0)))
+         (upd-mismatch (u/uart-port-update dirty (ht/make-drvstate 99 (vec 1 2 2 1 13 0 100 100 0) "") (ht/DevOk (ht/DvNone) 0))))
+    (cat
+      (w/check "rx-err-mask" (str (u/uart-state-rx-err (ht/make-drvstate 0 (vec 2 1 3 4 0 0 100 100 255) ""))) "30")
+      (w/check "rx-err-zero" (str (u/uart-state-rx-err (ht/make-drvstate 0 (vec 2 1 3 4 0 0 100 100 0) ""))) "0")
+      (w/check "rx-err-short" (str (u/uart-state-rx-err (ht/make-drvstate 0 (vec 2 1 3 4) ""))) "0")
+      (w/check "begin-init-pl011" (st (u/uart-port-init-begin port)) "0|1,1,3,4,312,32,100,100,0|")
+      (w/check "begin-tx-3bytes" (st tx) "0|2,1,3,4,0,0,100,100,0|414203")
+      (w/check "begin-rx-4096" (st rx-full) "0|3,1,3,4,4096,0,100,100,0|")
+      (w/check "begin-rx-4097" (st (u/uart-port-rx-begin port 4097)) "0|0,0,0,0,1,0,0,0,0|")
+      (w/check "begin-rx-0" (st (u/uart-port-rx-begin port 0)) "0|0,0,0,0,1,0,0,0,0|")
+      (w/check "begin-tx-empty" (st (u/uart-port-tx-begin port "")) "0|0,0,0,0,1,0,0,0,0|")
+      (w/check "begin-init-16550" (st (u/uart-port-init-begin port16550)) "0|1,2,2,1,13,0,100,100,0|")
+      (w/check "update-dirty" (cat (str (u/uartport-rx-err-latch dirty)) "," (str (u/uartport-rx-quarantined dirty))) "30,t")
+      (w/check "update-init-clear" (cat (str (u/uartport-rx-err-latch upd-init)) "," (str (u/uartport-rx-quarantined upd-init))) "0,nil")
+      (w/check "update-tx-latch" (cat (str (u/uartport-rx-err-latch upd-txerr)) "," (str (u/uartport-rx-quarantined upd-txerr))) "30,nil")
+      (w/check "update-rx-quar" (cat (str (u/uartport-rx-err-latch upd-rxquar)) "," (str (u/uartport-rx-quarantined upd-rxquar))) "6,t")
+      (w/check "update-mismatch" (cat (str (u/uartport-rx-err-latch upd-mismatch)) "," (str (u/uartport-rx-quarantined upd-mismatch)) "," (str (u/uartcfg-kind (u/uartport-cfg upd-mismatch)))) "30,t,1"))))
+
+;; Poll chains from start through the first byte.
+(def- steps () -> str
+  (let* ((pl (u/make-uartcfg 1 3 4 48000000 9600 100 100))
+         (port (u/uart-port-open pl))
+         (i0 (u/uart-port-init-begin port))
+         (i1 (u/uart-step i0 (ht/EvStart)))
+         (i2 (u/uart-step (ht/drvstep-state i1) (ht/EvRead 5 0 0)))
+         (t0 (u/uart-port-tx-begin port (w/raw "414203")))
+         (t1 (u/uart-step t0 (ht/EvStart)))
+         (t2 (u/uart-step (ht/drvstep-state t1) (ht/EvRead 10 0 0)))
+         (r0 (u/uart-port-rx-begin port 3))
+         (r1 (u/uart-step r0 (ht/EvStart)))
+         (r2 (u/uart-step (ht/drvstep-state r1) (ht/EvRead 20 0 0)))
+         (t3 (u/uart-step (ht/drvstep-state t2) (ht/EvRead 10 0 0)))
+         (t4 (u/uart-step (ht/drvstep-state t3) (ht/EvRead 10 0 0)))
+         (t5 (u/uart-step (ht/drvstep-state t4) (ht/EvRead 11 0 0)))
+         (r3 (u/uart-step (ht/drvstep-state r2) (ht/EvRead 21 65 0)))
+         (r4 (u/uart-step (ht/drvstep-state r3) (ht/EvRead 20 0 0)))
+         (r5 (u/uart-step (ht/drvstep-state r4) (ht/EvRead 21 66 0)))
+         (r6 (u/uart-step (ht/drvstep-state r5) (ht/EvRead 20 0 0)))
+         (r7 (u/uart-step (ht/drvstep-state r6) (ht/EvRead 21 67 0)))
+         (bad (u/uart-step (ht/drvstep-state i1) (ht/EvRead 5 8 0))))
+    (cat
+      (w/check "step-init-start" (step i1) "5|1,1,3,4,312,32,100,100,0|||1:rd:3,24,4,5||nil||0::0:none")
+      (w/check "step-init-idle" (step i2) "1|1,1,3,4,312,32,100,100,0|||2:wr:3,48,4,0,0;rd:3,48,4,1||nil||0::0:none")
+      (w/check "step-tx-start" (step t1) "10|2,1,3,4,0,0,100,100,0|414203||1:rd:3,24,4,10||nil||0::0:none")
+      (w/check "step-tx-byte" (step t2) "10|2,1,3,4,1,0,100,100,0|414203||3:wr:3,0,4,65,0;fence:1;rd:3,24,4,10||nil||0::0:none")
+      (w/check "step-rx-start" (step r1) "20|3,1,3,4,3,0,100,100,0|||1:rd:3,24,4,20||nil||0::0:none")
+      (w/check "step-rx-ready" (step r2) "21|3,1,3,4,3,0,100,100,0|||1:rd:3,0,4,21||nil||0::0:none")
+      (w/check "step-tx-byte2" (step t3) "10|2,1,3,4,2,0,100,100,0|414203||3:wr:3,0,4,66,0;fence:1;rd:3,24,4,10||nil||0::0:none")
+      (w/check "step-tx-byte3" (step t4) "11|2,1,3,4,3,0,100,100,0|414203||3:wr:3,0,4,3,0;fence:1;rd:3,24,4,11||nil||0::0:none")
+      (w/check "step-tx-idle-poll" (step t5) "99|2,1,3,4,3,0,100,100,0|||0:||t||0::0:int:3")
+      (w/check "step-tx-done" (step t5) "99|2,1,3,4,3,0,100,100,0|||0:||t||0::0:int:3")
+      (w/check "step-rx-byte1" (step r3) "20|3,1,3,4,3,0,100,100,0|41||1:rd:3,24,4,20||nil||0::0:none")
+      (w/check "step-rx-byte2" (step r5) "20|3,1,3,4,3,0,100,100,0|4142||1:rd:3,24,4,20||nil||0::0:none")
+      (w/check "step-rx-done" (step r7) "99|3,1,3,4,3,0,100,100,0|414243||0:||t||0::0:bytes:414243")
+      (w/check "step-init-busy" (step bad) "5|1,1,3,4,312,32,100,100,1|||2:wait:3,100;rd:3,24,4,5||nil||0::0:none")
+      (w/check "step-init-timeout" (step (u/uart-step i0 (ht/EvTimeout 1))) "0|1,1,3,4,312,32,100,100,0|||0:||t||1:ERR_DEV_TIMEOUT:0:none"))))
+
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (cfg) (tables) (begins) (steps))))

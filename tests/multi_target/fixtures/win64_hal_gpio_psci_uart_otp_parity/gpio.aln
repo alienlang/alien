@@ -1,0 +1,145 @@
+;;; os.hal_gpio: pin grants, frozen register tables and one full config/read chain.
+(import os.hal_gpio :as g)
+(import os.hal_types :as ht)
+(import result :as res)
+(import str :as s)
+(import w :as w)
+
+;; Project one frozen register entry with offset, width, rw mask and readback.
+(def- reg ((xs (list g/GpioRegSpec)) (i i64)) -> str
+  (if (fx>= i (len xs)) ""
+    (let ((r (at xs i)))
+      (cat (str (g/gpioregspec-off r)) "," (str (g/gpioregspec-width r)) "," (str (g/gpioregspec-rw r)) "," (str (g/gpioregspec-readback r)) ";" (reg xs (fx+ i 1))))))
+
+;; Join scalar words with commas.
+(def- words ((v (vec i64)) (i i64)) -> str
+  (if (fx>= i (len v)) "" (cat (str (at v i)) (if (fx>= (fx+ i 1) (len v)) "" (cat "," (words v (fx+ i 1)))))))
+
+;; Project DrvState phase, scalar words and accumulator bytes as hex.
+(def- st ((x ht/DrvState)) -> str
+  (cat (str (ht/drvstate-phase x)) "|" (words (ht/drvstate-words x) 0) "|" (s/bytes-to-hex (ht/drvstate-bytes x))))
+
+;; Project one BusOp with every field.
+(def- op ((o ht/BusOp)) -> str
+  (match o
+    ((ht/MmioRd win off wd tg) (cat "rd:" (str win) "," (str off) "," (str wd) "," (str tg)))
+    ((ht/MmioWr win off wd lo hi) (cat "wr:" (str win) "," (str off) "," (str wd) "," (str lo) "," (str hi)))
+    ((ht/Fence k) (cat "fence:" (str k)))
+    ((ht/WaitEvent k d) (cat "wait:" (str k) "," (str d)))
+    ((ht/DelayUs u) (cat "delay:" (str u)))
+    ((ht/DmaSync i l d) (cat "dma:" (str i) "," (str l) "," (str d)))
+    ((ht/FwCall c f a b x tg) (cat "fw:" (str c) "," (str f) "," (str a) "," (str b) "," (str x) "," (str tg)))))
+
+;; Project the op list in emitted order.
+(def- ops ((xs (list ht/BusOp)) (i i64)) -> str
+  (if (fx>= i (len xs)) "" (cat (op (at xs i)) (if (fx>= (fx+ i 1) (len xs)) "" (cat ";" (ops xs (fx+ i 1)))))))
+
+;; Project a success value or none.
+(def- val ((v ht/DevValue)) -> str
+  (match v ((ht/DvNone) "none") ((ht/DvInt x) (cat "int:" (str x))) ((ht/DvBytes b) (cat "bytes:" (s/bytes-to-hex b))) ((ht/DvInterval lo hi) (cat "intv:" (str lo) "," (str hi)))))
+
+;; Project tag, error token, diagnostic and value.
+(def- oc ((o ht/DevOutcome)) -> str
+  (cat (str (ht/dev-outcome-tag o)) ":" (ht/dev-outcome-token o) ":" (str (ht/dev-outcome-diag o)) ":" (val (ht/dev-outcome-value o))))
+
+;; Project the next state, emitted ops, done bit and outcome.
+(def- step ((x ht/DrvStep)) -> str
+  (cat (st (ht/drvstep-state x)) "||" (str (len (ht/drvstep-ops x))) ":" (ops (ht/drvstep-ops x) 0) "||" (str (ht/drvstep-done x)) "||" (oc (ht/drvstep-out x))))
+
+;; PL061 grant 9 covers pins 0 and 3; BCM 0xFFFF8000/0x200201 covers pins 15..31, 32, 41 and 53.
+(def- cfg-grant () -> str
+  (let* ((pl (g/make-gpiocfg 1 3 9 0 t))
+         (bcm (g/make-gpiocfg 2 2 4294934528 2097665 nil)))
+    (cat
+      (w/check "cfg-pl061-ok" (str (g/gpio-cfg-ok-p pl)) "t")
+      (w/check "cfg-bcm-ok" (str (g/gpio-cfg-ok-p bcm)) "t")
+      (w/check "cfg-win-5" (str (g/gpio-cfg-ok-p (g/make-gpiocfg 1 5 255 0 t))) "t")
+      (w/check "cfg-win-6" (str (g/gpio-cfg-ok-p (g/make-gpiocfg 1 6 255 0 t))) "nil")
+      (w/check "cfg-win-neg" (str (g/gpio-cfg-ok-p (g/make-gpiocfg 1 -1 255 0 t))) "nil")
+      (w/check "cfg-pl061-glo-255" (str (g/gpio-cfg-ok-p (g/make-gpiocfg 1 3 255 0 t))) "t")
+      (w/check "cfg-pl061-glo-256" (str (g/gpio-cfg-ok-p (g/make-gpiocfg 1 3 256 0 t))) "nil")
+      (w/check "cfg-pl061-ghi-1" (str (g/gpio-cfg-ok-p (g/make-gpiocfg 1 3 255 1 t))) "nil")
+      (w/check "cfg-bcm-glo-max" (str (g/gpio-cfg-ok-p (g/make-gpiocfg 2 3 4294967295 4194303 t))) "t")
+      (w/check "cfg-bcm-glo-over" (str (g/gpio-cfg-ok-p (g/make-gpiocfg 2 3 4294967296 4194303 t))) "nil")
+      (w/check "cfg-bcm-ghi-max" (str (g/gpio-cfg-ok-p (g/make-gpiocfg 2 3 4294967295 4194303 t))) "t")
+      (w/check "cfg-bcm-ghi-over" (str (g/gpio-cfg-ok-p (g/make-gpiocfg 2 3 4294967295 4194304 t))) "nil")
+      (w/check "cfg-kind-3" (str (g/gpio-cfg-ok-p (g/make-gpiocfg 3 3 255 0 t))) "nil")
+      (w/check "grant-pl061-p0" (str (g/gpio-pin-granted-p pl 0)) "t")
+      (w/check "grant-pl061-p3" (str (g/gpio-pin-granted-p pl 3)) "t")
+      (w/check "grant-pl061-p7-off" (str (g/gpio-pin-granted-p pl 7)) "nil")
+      (w/check "grant-pl061-p7" (str (g/gpio-pin-granted-p (g/make-gpiocfg 1 3 128 0 t) 7)) "t")
+      (w/check "grant-pl061-p8" (str (g/gpio-pin-granted-p pl 8)) "nil")
+      (w/check "grant-pl061-neg" (str (g/gpio-pin-granted-p pl -1)) "nil")
+      (w/check "grant-bcm-p17" (str (g/gpio-pin-granted-p bcm 17)) "t")
+      (w/check "grant-bcm-p32" (str (g/gpio-pin-granted-p bcm 32)) "t")
+      (w/check "grant-bcm-p53" (str (g/gpio-pin-granted-p bcm 53)) "t")
+      (w/check "grant-bcm-p0-off" (str (g/gpio-pin-granted-p bcm 0)) "nil")
+      (w/check "grant-bcm-p54" (str (g/gpio-pin-granted-p bcm 54)) "nil"))))
+
+;; Frozen tables carry every offset, width, rw mask and readback flag.
+(def- tables () -> str
+  (cat
+    (w/check "reg-pl061" (reg (g/gpio-reg-table (g/GPIO-KIND-PL061)) 0) "4,4,3,t;8,4,3,t;16,4,3,t;32,4,3,t;64,4,3,t;128,4,3,t;256,4,3,t;512,4,3,t;1024,4,3,t;1028,4,3,nil;1040,4,3,t;1052,4,2,nil;1056,4,3,t;")
+    (w/check "reg-bcm" (reg (g/gpio-reg-table (g/GPIO-KIND-BCM2835)) 0) "0,4,3,t;4,4,3,t;8,4,3,t;12,4,3,t;16,4,3,t;20,4,3,t;28,4,2,nil;32,4,2,nil;40,4,2,nil;44,4,2,nil;52,4,1,nil;56,4,1,nil;")
+    (w/check "const-kinds" (cat (str (g/GPIO-KIND-PL061)) "," (str (g/GPIO-KIND-BCM2835)) "," (str (g/PL061-MAX-PINS)) "," (str (g/BCM2835-MAX-PINS)) "," (str (g/PL061-DIR)) "," (str (g/BCM-GPSET0))) "1,2,8,54,1024,28")))
+
+;; Start states carry op, kind, window, pin and dir/val.
+(def- begins () -> str
+  (let* ((pl (g/make-gpiocfg 1 3 9 0 t))
+         (bcm (g/make-gpiocfg 2 2 4294934528 2097665 t)))
+    (cat
+      (w/check "begin-config-pl061" (st (g/gpio-config-begin pl 3 (g/GPIO-DIR-OUT))) "0|1,1,3,3,1,0|")
+      (w/check "begin-config-bcm-in" (st (g/gpio-config-begin bcm 17 (g/GPIO-DIR-IN))) "0|1,2,2,17,0,0|")
+      (w/check "begin-read-bcm" (st (g/gpio-read-begin bcm 41)) "0|2,2,2,41,0,0|")
+      (w/check "begin-write-bcm" (st (g/gpio-write-begin bcm 17 1)) "0|3,2,2,17,1,0|")
+      (w/check "begin-config-ungranted" (st (g/gpio-config-begin (g/make-gpiocfg 1 3 3 0 t) 3 (g/GPIO-DIR-OUT))) "0|0,0,0,0,2,0|")
+      (w/check "begin-config-badcfg" (st (g/gpio-config-begin (g/make-gpiocfg 1 6 255 0 t) 3 (g/GPIO-DIR-OUT))) "0|0,0,0,0,1,0|")
+      (w/check "begin-config-unserialized" (st (g/gpio-config-begin (g/make-gpiocfg 1 3 255 0 nil) 3 (g/GPIO-DIR-OUT))) "0|0,0,0,0,3,0|")
+      (w/check "begin-config-baddir" (st (g/gpio-config-begin pl 3 2)) "0|0,0,0,0,1,0|")
+      (w/check "begin-write-badval" (st (g/gpio-write-begin pl 3 2)) "0|0,0,0,0,1,0|")
+      (w/check "begin-pin-oob" (st (g/gpio-config-begin pl 8 (g/GPIO-DIR-OUT))) "0|0,0,0,0,1,0|"))))
+
+;; Full PL061 config chain with a 255 readback and a 0 readback, plus BCM and read chains.
+(def- steps () -> str
+  (let* ((pl (g/make-gpiocfg 1 3 255 0 t))
+         (bcm (g/make-gpiocfg 2 2 4294967295 4194303 t))
+         (c0 (g/gpio-config-begin pl 3 (g/GPIO-DIR-OUT)))
+         (s1 (g/gpio-step c0 (ht/EvStart)))
+         (s2 (g/gpio-step (ht/drvstep-state s1) (ht/EvRead 3 255 0)))
+         (s3 (g/gpio-step (ht/drvstep-state s2) (ht/EvRead 4 0 0)))
+         (s4 (g/gpio-step (ht/drvstep-state s3) (ht/EvRead 1 0 0)))
+         (s5 (g/gpio-step (ht/drvstep-state s4) (ht/EvRead 2 8 0)))
+         (r0 (g/gpio-read-begin pl 5))
+         (r1 (g/gpio-step r0 (ht/EvStart)))
+         (r2 (g/gpio-step (ht/drvstep-state r1) (ht/EvRead 10 32 0)))
+         (c1 (g/gpio-step (g/gpio-config-begin bcm 13 (g/GPIO-DIR-IN)) (ht/EvStart)))
+         (c2 (g/gpio-step (ht/drvstep-state c1) (ht/EvRead 1 0 0)))
+         (c3 (g/gpio-step (ht/drvstep-state c2) (ht/EvRead 2 0 0)))
+         (w0 (g/gpio-write-begin pl 1 1))
+         (w1 (g/gpio-step w0 (ht/EvStart)))
+         (w2 (g/gpio-step (ht/drvstep-state w1) (ht/EvRead 21 0 0)))
+         (w3 (g/gpio-step (ht/drvstep-state w2) (ht/EvRead 22 2 0)))
+         (w4 (g/gpio-step (ht/drvstep-state w3) (ht/EvRead 20 2 0)))
+         (r0b (g/gpio-read-begin pl 5))
+         (r1b (g/gpio-step r0b (ht/EvStart)))
+         (r2b (g/gpio-step (ht/drvstep-state r1b) (ht/EvRead 10 0 0))))
+    (cat
+      (w/check "step-config-start" (step s1) "3|1,1,3,3,1,0|||1:rd:3,1056,4,3||nil||0::0:none")
+      (w/check "step-config-afsel" (step s2) "4|1,1,3,3,1,0|||3:wr:3,1056,4,247,0;fence:1;rd:3,1056,4,4||nil||0::0:none")
+      (w/check "step-config-dir-read" (step s3) "1|1,1,3,3,1,0|||1:rd:3,1024,4,1||nil||0::0:none")
+      (w/check "step-config-dir-write" (step s4) "2|1,1,3,3,1,0|||3:wr:3,1024,4,8,0;fence:1;rd:3,1024,4,2||nil||0::0:none")
+      (w/check "step-config-done" (step s5) "99|1,1,3,3,1,0|||0:||t||0::0:none")
+      (w/check "step-read-bit1" (step r2) "99|2,1,3,5,0,0|||0:||t||0::0:int:1")
+      (w/check "step-config-bcm-start" (step c1) "1|1,2,2,13,0,0|||1:rd:2,4,4,1||nil||0::0:none")
+      (w/check "step-write-start" (step w1) "21|3,1,3,1,1,0|||1:rd:3,1056,4,21||nil||0::0:none")
+      (w/check "step-timeout" (step (g/gpio-step c0 (ht/EvTimeout 1))) "0|1,1,3,3,1,0|||0:||t||1:ERR_DEV_TIMEOUT:0:none")
+      (w/check "step-bad-tag" (step (g/gpio-step (ht/drvstep-state s1) (ht/EvRead 99 0 0))) "3|1,1,3,3,1,0|||0:||t||3:ERR_STATE:99:none")
+      (w/check "step-config-bcm-write" (step c2) "2|1,2,2,13,0,0|||3:wr:2,4,4,0,0;fence:1;rd:2,4,4,2||nil||0::0:none")
+      (w/check "step-config-bcm-done" (step c3) "99|1,2,2,13,0,0|||0:||t||0::0:none")
+      (w/check "step-write-dir" (step w2) "22|3,1,3,1,1,0|||1:rd:3,1024,4,22||nil||0::0:none")
+      (w/check "step-write-pad" (step w3) "20|3,1,3,1,1,0|||3:wr:3,8,4,2,0;fence:1;rd:3,8,4,20||nil||0::0:none")
+      (w/check "step-write-done" (step w4) "99|3,1,3,1,1,0|||0:||t||0::0:int:1")
+      (w/check "step-read-bit0" (step r2b) "99|2,1,3,5,0,0|||0:||t||0::0:int:0")
+      (w/check "step-config-bad-readback" (step (g/gpio-step (ht/drvstep-state s2) (ht/EvRead 4 255 0))) "4|1,1,3,3,1,0|||0:||t||3:ERR_DEV_FAULT:255:none"))))
+
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (cfg-grant) (tables) (begins) (steps))))

@@ -1,0 +1,27 @@
+;;; Named known-answer checks and byte patches shared by the four fixture programs.
+(module w
+  (import str :as s)
+  (export check raw patch finish)
+
+  ;; One transcript line with the computed value. A mismatch keeps both values and never stops the later checks.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name " = " got "\n") (cat "wrong " name ": got " got ", expected " want "\n")))
+
+  ;; Bytes of a hexadecimal literal of the fixture.
+  (def raw ((hex str)) -> str
+    (or (s/hex-to-bytes hex) (error (cat "invalid fixture hex " hex))))
+
+  ;; Copy b from offset i on, with the bytes of each edit (offset . hex) in place of those there. Offsets ascend.
+  (def- splice ((b str) (i i64) (edits (list (pair i64 str))) (out !strbuf)) -> str
+    (if (null edits) (strbuf-to-str (strbuf-push-str! out (sub b i (len b))))
+      (let* ((at-byte (car (car edits))) (new (raw (cdr (car edits)))))
+        (splice b (fx+ at-byte (len new)) (cdr edits) (strbuf-push-str! (strbuf-push-str! out (sub b i at-byte)) new)))))
+
+  ;; b with edits, at the same length.
+  (def patch ((b str) (edits (list (pair i64 str)))) -> str (splice b 0 edits (strbuf-new (len b))))
+
+  ;; Print the transcript. Only one without a wrong line gets the completion marker and exit code 0.
+  (def finish ((text str)) -> i64 (!io !exec)
+    (write-stdout text)
+    (if (or (s/starts-with text "wrong ") (s/contains text "\nwrong ")) (error "a known answer differs")
+      (progn (write-stdout "complete\n") 0))))
