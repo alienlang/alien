@@ -98,7 +98,9 @@
          (err= (cd/adsc-encode 0 (list t1)) 1) (err= (cd/adsc-decode "short") 3)
          (err= (cd/adsc-decode (cat "BADS" (sub b1 4 (len b1)))) 3) (err= (cd/adsc-decode (set-b b1 4 2)) 3)
          (err= (cd/adsc-decode (cat b1 "X")) 3) (err= (cd/adsc-decode b-dup-tid) 3)
-         (err= (cd/adsc-decode b-bad-flag) 3) (err= (cd/adsc-decode b-bad-idx) 3) (err= (cd/adsc-decode t1-dupname) 2))))
+         (err= (cd/adsc-decode b-bad-flag) 3) (err= (cd/adsc-decode b-bad-idx) 3) (err= (cd/adsc-decode t1-dupname) 2)
+         (err= (cd/admm-encode t 1 t1-dupname) 2) (err= (cd/admm-encode t 1 b-bad-flag) 3)
+         (err= (cd/admm-encode t 0 t1-dupname) 1))))
 
 ;; Group 2: ADMW v1 round-trip, true -0.0 canonicalization + raw -0.0 rejection, MAX-WRITE-BATCH-ROWS, symmetric tid,
 ;; standalone encoder NaN/UTF-8 rejection, and strict RFC 3629 UTF-8 decoder boundary coverage.
@@ -196,6 +198,40 @@
                        (cat (sub adrs-1r 0 (fx+ rows-off 19)) (bytes-byte 9)))
            (lambda (row) (err= (cd/adrs-decode row) 3)))
          (err= (cd/adrs-decode (cat "BADR" (sub adrs 4 (len adrs)))) 3))))
+
+;; Check the rebuild word, target and embedded schema through ADMM encode/decode/re-encode.
+(def- admm-roundtrip-p ((rebuild bool) (tid i64) (adsc str)) -> bool
+  (ok-with (cd/admm-encode rebuild tid adsc)
+    (lambda (raw)
+      (and (fx= (bytes-u32-at raw 8) (if rebuild 1 0))
+           (ok-with (cd/admm-decode raw)
+             (lambda (m)
+               (and (equal (cd/admmpayload-rebuild-flag m) rebuild)
+                    (fx= (cd/admmpayload-target-tid m) tid)
+                    (equal (cd/admmpayload-schema-bytes m) adsc)
+                    (equal (ok-str (cd/admm-encode (cd/admmpayload-rebuild-flag m)
+                                     (cd/admmpayload-target-tid m) (cd/admmpayload-schema-bytes m))) raw))))))))
+
+;; Build distinct local tables for a fully encoded table-count boundary fixture.
+(def- mk-local-tables ((n i64) (acc (list val/MobileTable))) -> (list val/MobileTable)
+  (if (fx= n 0) acc
+    (mk-local-tables (fx- n 1) (cons (mk-local-tbl n (cat "table_" (cd/u60-to-dec n))) acc))))
+
+;; Group 6: direct ADMM encoder header rejections, the exact empty-schema boundary and a false rebuild flag.
+(def- g-admm-header-boundaries () -> bool
+  (let* ((empty (ok-str (cd/adsc-encode 1 nil)))
+         (too-many (cat (sub empty 0 12) (sub (bytes-u32 (fx+ (val/MAX-TABLES) 1)) 0 2)))
+         (at-limit (ok-str (cd/adsc-encode 1 (mk-local-tables 256 nil))))
+         (extra (ok-str (cd/adsc-encode 1 (list (mk-local-tbl 257 "overflow")))))
+         ;; All 257 table bodies are valid; only the wire table count is excessive.
+         (full-too-many (cat (set-b (set-b at-limit 12 1) 13 1) (sub extra 14 (len extra))))
+         (populated (ok-str (cd/adsc-encode 2 (list (mk-synced-tbl 1 "notes" (val/SyncCell) 'cell))))))
+    (and (fx= (len empty) 14) (fx= (bytes-u32-at empty 8) 1) (fx= (bytes-u16-at empty 12) 0)
+         (err= (cd/admm-encode t 1 (set-b empty 8 0)) 3)
+         (all-of (list (cat "BADS" (sub empty 4 14)) (set-b empty 4 2) too-many (cat empty "X")
+                       (sub empty 0 13) (set-b empty 12 1) full-too-many)
+           (lambda (raw) (err= (cd/admm-encode t 1 raw) 3)))
+         (admm-roundtrip-p t 1 empty) (admm-roundtrip-p nil 1 populated))))
 
 ;; Group 4: fast-validate-row-enc-bytes equivalence (+0.0/-0.0/UTF-8) & PackedChunk density/64 KiB bounds.
 (def- g-fast-val-and-chunks () -> bool
@@ -334,4 +370,5 @@
          (bind (v5 ok5) (cd/read-i61 (cat (bytes-u32 42) (bytes-u32 0)) 0) (and ok5 (fx= v5 42))))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
-(def main () -> i64 (run-groups (list g-adsc g-admw g-admm-adrs g-fast-val-and-chunks g-bounds-wrap-guards) 1))
+(def main () -> i64
+  (run-groups (list g-adsc g-admw g-admm-adrs g-fast-val-and-chunks g-bounds-wrap-guards g-admm-header-boundaries) 1))
