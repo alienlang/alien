@@ -1,0 +1,327 @@
+;;; Presentation unit, control plans and UIKit write-log checks, pins and mutants for the UIKit Wave 13T
+;;; fixture facade (ios_uikit_leaf_s_fixtures_c).
+
+(module uikit_fixtures_c.presentation_write
+  (import str :as s)
+  (export presentation-unit presentation-mutants uikit-control-checks uikit-write-checks uikit-write-pins
+          uikit-write-mutants uikit-write-host-mutants)
+  ;; The reconciler must borrow exactly the title span, leave unused slots alone and publish only scalar root ids.
+  (def presentation-unit () -> str
+    (cat
+      "static int test_present(void) {\n"
+      "  uint8_t buf[1 + 8 * 11 + 65535] = {0};\n"
+      "  uint32_t roots[9] = {0}, node[80] = {0};\n"
+      "  AmIosPresentation e[9];\n"
+      "  uint32_t *out = (uint32_t *)(void *)e;\n"
+      "  memset(e, 0, sizeof(e));\n"
+      "  uint32_t ids[9] = {0, 11, 22, 33, 44, 55, 66, UINT32_MAX, 88};\n"
+      "  CHK(!am_ios_s_modal_tag(NULL, 1) && !am_ios_s_modal_tag(ids, INT64_MIN), 114);\n"
+      "  CHK(!am_ios_s_modal_tag(ids, 0) && !am_ios_s_modal_tag(ids, 9), 114);\n"
+      "  for (int i = 0; i < 8; i++)\n"
+      "    CHK(am_ios_s_modal_tag(ids, i + 1) == ((int64_t)ids[i] * 16 + i + 1), 115);\n"
+      "  CHK(am_ios_s_present(NULL, 1, roots, out) == -1 && am_ios_s_present(buf, 0, roots, out) == -1, 101);\n"
+      "  CHK(am_ios_s_present(buf, 1, NULL, out) == -1 && am_ios_s_present(buf, 1, roots, NULL) == -1, 101);\n"
+      "  CHK(am_ios_s_present(buf, 1, roots, out) == 0 && am_ios_s_present(buf, 2, roots, out) == -1, 101);\n"
+      "  buf[0] = 9;\n"
+      "  CHK(am_ios_s_present(buf, 1, roots, out) == -1, 101);\n"
+      "  size_t p = 1;\n"
+      "  for (unsigned i = 0; i < 8; ++i) {\n"
+      "    uint32_t screen = i ? UINT32_MAX - i : 0, root = 0x80402010U + i;\n"
+      "    uint16_t n = i == 1 ? UINT16_MAX : 0;\n"
+      "    buf[0] = (uint8_t)(i + 1);\n"
+      "    memcpy(buf + p, &screen, 4);\n"
+      "    memcpy(buf + p + 4, &root, 4);\n"
+      "    buf[p + 8] = (uint8_t)(1 + i % 3);\n"
+      "    memcpy(buf + p + 9, &n, 2);\n"
+      "    size_t end = p + 11 + n;\n"
+      "    roots[i + 1] = 42;\n"
+      "    e[i + 1].screen_id = 71;\n"
+      "    CHK(am_ios_s_present(buf, end, roots, out) == i + 1, 102);\n"
+      "    CHK(roots[i] == root && e[i].screen_id == screen && e[i].root_node_id == root, 103);\n"
+      "    CHK(e[i].pres_kind == 1 + i % 3 && e[i].title_len == n, 104);\n"
+      "    CHK(e[i].title_utf8 == (n ? buf + p + 11 : NULL), 105);\n"
+      "    CHK(roots[i + 1] == 42 && e[i + 1].screen_id == 71, 106);\n"
+      "    CHK(am_ios_s_check_present(roots, i + 1, root, 2) == 1, 107);\n"
+      "    CHK(am_ios_s_check_present(roots, i, root, 2) == 0, 107);\n"
+      "    CHK(am_ios_s_present(buf, end - 1, roots, out) == -1, 108);\n"
+      "    p = end;\n"
+      "  }\n"
+      "  buf[0] = 2;\n"
+      "  buf[9] = 4;\n"
+      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 109);\n"
+      "  buf[9] = 0;\n"
+      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 113);\n"
+      "  buf[9] = 1;\n"
+      "  memset(buf + 12, 0, 4);\n"
+      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 110);\n"
+      "  buf[12] = 1;\n"
+      "  memcpy(buf + 16, buf + 5, 4);\n"
+      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 110);\n"
+      "  memset(buf + 16, 0, 4);\n"
+      "  CHK(am_ios_s_present(buf, 23 + 65535, roots, out) == -1, 110);\n"
+      "  for (unsigned old = 0; old <= 4; ++old) for (unsigned role = 0; role <= 4; ++role) {\n"
+      "    for (unsigned parent = 0; parent < 2; ++parent) {\n"
+      "      node[1] = parent;\n"
+      "      node[4] = 0xffac0006U | (old << 8);\n"
+      "      int ok = !parent && (role == 1 || role == 3) && (old == 4 || old == role);\n"
+      "      CHK(am_ios_s_node_op(node, NULL, role, 7) == (ok ? 0 : -1), 111);\n"
+      "      CHK(node[4] == (0xffac0006U | ((ok ? role : old) << 8)), 112);\n"
+      "    }\n"
+      "  }\n"
+      "  return 0;\n}\n"))
+
+  ;; Each change must reach the specified unit check, not just fail to link or crash.
+  (def presentation-mutants () -> (list (vec str))
+    (list (vec "modal depth bound" "114" "(< count 1) (> count 8)" "(< count 1) (> count 9)")
+          (vec "modal top id" "115" "(ptr-load-u32 ids (- count 1))" "(ptr-load-u32 ids 0)")
+          (vec "modal tag layout" "115" "(ptr-load-u32 ids (- count 1)) 4" "(ptr-load-u32 ids (- count 1)) 3")
+          (vec "presentation depth eight" "102" "(if (> depth 8) (return -1))" "(if (>= depth 8) (return -1))")
+          (vec "screen byte order" "103" "(shl (at buf (+ p 3)) 24)" "(shl (at buf (+ p 3)) 23)")
+          (vec "presentation kind" "104" "(ptr-put-u32! entries (+ base 2) kind)" "(ptr-put-u32! entries (+ base 2) 0)")
+          (vec "empty title" "105" "(if (= size 0) 0 (+ (ptr-addr buf) title))" "(+ (ptr-addr buf) title)")
+          (vec "title span" "105" "(+ (ptr-addr buf) title)" "(+ (ptr-addr buf) p)")
+          (vec "zero kind" "113" "(if (or (< kind 1) (> kind 3)" "(if (or (< kind 0) (> kind 3)")
+          (vec "invalid kind" "109" "(> kind 3) (> size" "(> kind 4) (> size")
+          (vec "duplicate roots" "110" "(call-leaf am_ios_s_check_present entries depth 0 1)" "0")
+          (vec "root role transition" "111" "(and (!= role 4) (!= role a))" "(!= role 4)")
+          (vec "preserve subtree height" "112" "(bit-and word 4294902015)" "(bit-and word 255)")))
+
+  ;; Compile the actual shared property and animation transform adapter against an argument recorder.
+  (def- transform-adapter () -> str
+    (cat "static CGAffineTransform nodeTransform(AMUIKitNode *n) {\n"
+         "  const uint32_t *xf = n->_ps + AM_PROP_SCALE_Q8;\n"
+         "  return am_uikit_build_transform((int32_t)xf[1], (int32_t)xf[2], (int32_t)xf[3], (int32_t)xf[0]);\n}\n"))
+
+  ;; Compare the new control plans with the former branches and the existing recognizer, wire and press oracles.
+  (def uikit-control-checks () -> str
+    (cat
+      "#ifndef AM_HOSTED_ABI\n#define AM_PROP_SCALE_Q8 23\n#endif\n"
+      "typedef struct { uint32_t _ps[33]; } AMUIKitNode;\n"
+      "typedef struct { int32_t x, y, r, s; } CGAffineTransform;\n"
+      "static CGAffineTransform am_uikit_build_transform(int32_t x, int32_t y, int32_t r, int32_t s) {\n"
+      "  return (CGAffineTransform){x, y, r, s};\n}\n"
+      (transform-adapter)
+      "static int t_controls(void) {\n"
+      "  uint32_t ids[9] = {0, 1, 2, 3, 4, 5, 6, UINT32_MAX, 8};\n"
+      "  CHK(am_uikit_s_dismiss(NULL, 1, 1) == -1 && am_uikit_s_dismiss(ids, 9, 1) == -1, 354);\n"
+      "  CHK(am_uikit_s_dismiss(ids, 8, 0) == -1 && am_uikit_s_dismiss(ids, 8, -1) == -1, 354);\n"
+      "  CHK(am_uikit_s_dismiss(ids, 8, ((int64_t)UINT32_MAX << 4) | 8) == 7, 357);\n"
+      "  for (int count = 0; count <= 8; ++count) for (int i = 0; i <= 8; ++i) {\n"
+      "    int64_t tag = ((int64_t)ids[i] << 4) | (i + 1U);\n"
+      "    CHK(am_uikit_s_dismiss(ids, count, tag) == (i < count ? i : -1), 355);\n"
+      "    CHK(am_uikit_s_dismiss(ids, count, tag ^ 16) == -1, 356);\n"
+      "    CHK(am_uikit_s_dismiss(ids, count, tag | (1LL << 36)) == -1, 356);\n"
+      "  }\n"
+      "  AMUIKitNode node = {._ps = {[23] = 512, [24] = (uint32_t)-17, [25] = 33, [26] = (uint32_t)-75}};\n"
+      "  CGAffineTransform t = nodeTransform(&node);\n"
+      "  CHK(t.x == -17 && t.y == 33 && t.r == -75 && t.s == 512, 342);\n"
+      "  uint32_t ps[33] = {0}, handlers[19] = {0};\n"
+      "  double gc[7];\n"
+      "  CHK(am_uikit_s_bind(19, 0, 0, ps, 0, gc) == -1 && am_uikit_s_bind(-1, 0, 0, ps, 0, gc) == -1, 343);\n"
+      "  CHK(am_uikit_s_bind(4, 6, 1, NULL, 0, gc) == -1 && am_uikit_s_bind(2, 0, 1, ps, 0, NULL) == -1, 343);\n"
+      "  for (int ev = 0; ev <= 18; ++ev) for (int k = 0; k <= 12; ++k) for (int b = 0; b < 16; ++b) {\n"
+      "    uint32_t hd = b & 1 ? UINT32_MAX : 0;\n"
+      "    int has = b & 2;\n"
+      "    ps[11] = b & 4;\n"
+      "    ps[20] = b & 8;\n"
+      "    int64_t gb = am_uikit_s_bind(ev, k, hd, ps, has, gc);\n"
+      "    if (ev == 6) CHK(gb == 1, 344);\n"
+      "    else if (ev == 2 && k == 5) CHK(gb == (hd ? 3 : 2), 345);\n"
+      "    else if (ev == 4 && k == 6) CHK(gb == (hd && ps[11] ? 5 : 4), 346);\n"
+      "    else if (ev == 12 && (k == 8 || k == 9)) {\n"
+      "      int want = hd && !has ? (ps[20] ? 8 : 7) : !hd && has ? 6 : 0;\n"
+      "      CHK(gb == want, 347);\n"
+      "    } else {\n"
+      "      RefBind rb;\n"
+      "      int want = ref_bind(ev, k, &rb);\n"
+      "      CHK(same_bind(gb, gc, want, &rb), 348);\n"
+      "    }\n"
+      "  }\n"
+      "  for (int slot = -1; slot <= 11; ++slot) for (int state = 0; state <= 6; ++state) {\n"
+      "    for (int bound = 0; bound <= 1; ++bound) {\n"
+      "      double gv[8] = {2, -3, 10, -11, -7, 12, 3.25, 1.5};\n"
+      "      int32_t q[4] = {0};\n"
+      "      RefFire e;\n"
+      "      ref_fire(slot, state, gv, &e);\n"
+      "      for (int i = 0; i < 19; ++i) handlers[i] = UINT32_MAX - i;\n"
+      "      if (!bound) handlers[e.ev] = 0;\n"
+      "      int64_t r = am_uikit_s_bound_fire(slot, state, gv, (uint32_t *)(void *)q, handlers);\n"
+      "      CHK(gv[7] == e.start, 349);\n"
+      "      if (!bound || !e.ev) CHK(r == 0, 350);\n"
+      "      else CHK((r >> 24) == handlers[e.ev] && same_fire(r & 0xffffff, q, gv, &e), 351);\n"
+      "    }\n"
+      "  }\n"
+      "  CHK(am_uikit_s_bound_fire(0, 0, NULL, NULL, NULL) == 0, 350);\n"
+      "  for (int phase = 0; phase < 3; ++phase) for (int b = 0; b < 128; ++b) {\n"
+      "    Press e;\n"
+      "    int k = b & 16 ? 7 : 5, cb = b & 32 ? 4096 : 2048;\n"
+      "    ps[0] = b & 4 ? 128 : 64;\n"
+      "    ps[23] = b & 64 ? 255 : 256;\n"
+      "    ref_press(phase, b & 1, b & 66, b & 4, b & 8, b & 48, &e);\n"
+      "    int64_t a = am_uikit_s_feedback(phase, ps, k, cb, b & 11, gc);\n"
+      "    CHK(same_press(a, gc, &e), 352);\n"
+      "  }\n"
+      "  CHK(am_uikit_s_feedback(2, ps, 7, 0, 4, gc) == -1, 353);\n"
+      "  CHK(am_uikit_s_feedback(2, NULL, 7, 0, 0, gc) == -1, 353);\n"
+      "  CHK(am_uikit_s_feedback(2, ps, 7, 0, 0, NULL) == -1, 353);\n"
+      "  return 0;\n}\n"))
+
+  ;; Complement the randomized write log with exact payloads, skipped writes and all raw focus observations.
+  (def uikit-write-checks () -> str
+    (cat
+      "static int t_write_plan(void) {\n"
+      "  for (int bits = 0; bits < 16; ++bits) {\n"
+      "    int want = bits & 1, direct = bits & 2, window = bits & 4, first = bits & 8;\n"
+      "    int expected = 0;\n"
+      "    if (!want && direct && first) expected = 1;\n"
+      "    if (want && window && !first) expected = 2;\n"
+      "    if (want && !window && direct) expected = 3;\n"
+      "    CHK(am_uikit_s_focus(want, direct, window, first) == expected, 338);\n"
+      "  }\n"
+      "  CHK(am_uikit_s_prop_write(1, 0, 0, 0, -1) == -1, 339);\n"
+      "  CHK(am_uikit_s_prop_write(4, 0, 4, 0, 512) == -1, 339);\n"
+      "  CHK(am_uikit_s_prop_write(INT64_MIN, 0, 0, 0, 1) == 0, 339);\n"
+      "  CHK(am_uikit_s_prop_write(INT64_MAX, 0, 6, 0, 1) == 0, 339);\n"
+      "  for (int p = 1; p <= 32; ++p) {\n"
+      "    CHK(am_uikit_s_prop_write(p, -1, 6, 0, 0) == 0, 339);\n"
+      "    if (p >= 23 && p <= 26) CHK(am_uikit_s_prop_write(p, 0, 0, 0, 1) == 23, 340);\n"
+      "  }\n"
+      "  CHK(am_uikit_s_prop_write(4, 400, 4, 0, 1) == 3, 340);\n"
+      "  CHK(am_uikit_s_prop_write(9, -1, 0, 0, 5) == 9 + (2 << 16), 340);\n"
+      "  CHK(am_uikit_s_prop_write(9, 0, 0, 0, 9) == 9, 340);\n"
+      "  CHK(am_uikit_s_prop_write(9, 1, 0, 0, 1) == 9 + (1 << 16), 340);\n"
+      "  for (int x = -256; x <= 256; ++x) {\n"
+      "    CHK(am_uikit_s_prop_write(21, x, 0, 0, 1) == 21 + ((uint8_t)x << 16), 341);\n"
+      "    CHK(am_uikit_s_prop_write(22, x, 0, 0, 1) == 22 + ((x & 4) ? 256 : 0), 341);\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"))
+
+  ;; Require the actual host to consume the same payload, focus snapshot and overlay route as the write logs.
+  (def uikit-write-pins ((m str) (p str)) -> bool
+    (and (s/contains m (transform-adapter))
+         (s/contains m "CGAffineTransform target = nodeTransform(n);")
+         (s/contains m (cat "  BOOL want = PS_VAL(n, AM_PROP_FOCUSED), visible = tf.window && tf.enabled;\n"
+                            "  int64_t action = am_uikit_s_focus(want, direct, visible, tf.isFirstResponder);\n"
+                            "  if (want) vc->_pendingFocus = tf.isFirstResponder ? nil : n;\n"
+                            "  else if (vc->_pendingFocus == n) vc->_pendingFocus = nil;\n"
+                            "  if (action == 1) [tf resignFirstResponder];\n"
+                            "  if (action == 2 && [tf becomeFirstResponder] && vc->_pendingFocus == n) "
+                            "vc->_pendingFocus = nil;\n"
+                            "  if (direct && vc->_pendingFocus == n) {\n    __weak AMUIKitNode *wn = n;\n"
+                            "    __weak AMUIKitViewController *owner = vc;\n"
+                            "    dispatch_async(dispatch_get_main_queue(), ^{ focusIfDesired(owner, wn, NO); });\n"))
+         (s/contains m "  if (r <= 0) return AM_OK;\n  int64_t op = r & 255, arg = r >> 16;")
+         (s/contains m "  BOOL b = (r >> 8) & 1, alt = (r >> 9) & 1;")
+         (s/contains m "  vc.suppressCallbacks = wasSuppressed || (r & 1024);")
+         (s/contains m "  vc.suppressCallbacks = wasSuppressed;\n  return AM_OK;")
+         (s/contains m "else if (op == AM_PROP_FONT_SIZE_Q4)\n    applyFont(vc, n);")
+         (s/contains m "else if (op == AM_PROP_SCALE_Q8)\n    applyTransform(vc, n);")
+         (s/contains m "parent.nonzeroChildZCount += (NSUInteger)arg - 1U;")
+         (s/contains m "[vc.modalViews containsObject:v.superview]) v.superview.tag = arg;")
+         (s/contains p "NSInteger tag = am_ios_s_modal_tag(vc->_presIds, i + 1U);")
+         (s/contains p "vc->_presIds[i] = es[i].screen_id;")
+         (s/contains p "vc->_presEpochs[i] = ep;")
+         (s/contains m "    vc->_presEpochs[vc.modalViews.count] = 0;\n")
+         (s/contains m "  return n && n <= AM_IOS_MAX_PRESENT_DEPTH ? _presEpochs[n - 1] : 0;\n")
+         (s/contains m "  dropModals(v, 0);\n")
+         (s/contains p "button.tag = tag;")
+         (s/contains p "    bindSheetDismissal(sp, vc, ep, i);\n") ;; executed by ios_uikit_leaf_s_sheet.aln
+         (not (s/contains m "presentationControllerDidAttemptToDismiss"))
+         (s/contains m "v.accessibilityElementsHidden = (mask & 4) != 0;")
+         (s/contains m "am_uikit_s_element(n.kind, mask, n.children.count, n->_nested, semantic, n->_bindings)")
+         (s/contains m "v.isAccessibilityElement = plan & 1;")
+         (s/contains p (cat "if (r != 2 || !presentNativeSheet(vc, n, i, ep))\n"
+                            "      pushOverlay(vc, n, &es[i], i, route[i]);"))
+         (s/contains p "BOOL nav = (r & 3) == 1;")
+         (s/contains p "BOOL animate = (r & 4) && (nav || !UIAccessibilityIsReduceMotionEnabled());")
+         (s/contains p (cat "if (!nav || !nodeHasChromeNav(n))\n"
+                            "    card = addPresChrome(vc, overlay, nav ? nil : n, e, i, L);"))
+         (s/contains p (cat "  [vc.view addSubview:overlay];\n  [vc.modalViews addObject:overlay];\n"
+                            "  if (!animate) return;\n  [overlay layoutIfNeeded];"))))
+
+  ;; Focus actions, projection payloads and refusal paths. The write log runs before the raw payload checks.
+  (def uikit-write-mutants () -> (list (vec str))
+    (list (vec "start with retired generation" "358" "(and (!= op 3) (= g 0))" "(= op 0)")
+          (vec "aliased slot reloads generation" "359" "(if (= op 3) 0 g)" "(if (= op 3) 0 (ptr-load-u16 h 1))")
+          (vec "dismiss depth cap" "354" "(>= slot count) (> count 8)" "(>= slot count) (> count 9)")
+          (vec "dismiss stale slot" "355" "(>= slot count) (> count 8)" "(> slot count) (> count 8)")
+          (vec "dismiss reused slot" "356" "(= (ptr-load-u32 ids slot) (shr tag 4))" "(= slot slot)")
+          (vec "dismiss screen high bit" "357" "(shr tag 4)" "(bit-and (shr tag 4) 2147483647)")
+          (vec "bind event upper bound" "343" "(< ev 0) (> ev 18)" "(< ev 0) (> ev 19)")
+          (vec "bind scroll provenance" "344" "((= ev 6) (return 1))" "((= ev 6) (return 0))")
+          (vec "unbind button" "345" "(if (= hd 0) 2 3)" "(if (= hd 0) 3 2)")
+          (vec "bind disabled field" "346" "(!= (ptr-load-u32 ps 11) 0)" "(= (ptr-load-u32 ps 11) 0)")
+          (vec "refresh detach" "347" "(if (= has 0) 0 6)" "(if (= has 0) 6 0)")
+          (vec "refresh rebind" "347" "(if (!= has 0) (return 0))" "(if (!= has 0) (return 7))")
+          (vec "refresh state" "347" "(if (= (ptr-load-u32 ps 20) 0) 7 8)" "(if (= (ptr-load-u32 ps 20) 0) 8 7)")
+          (vec "recognizer class" "348" "(call-leaf am_uikit_s_gesture_bind ev k out)"
+               "(call-leaf am_uikit_s_gesture_bind ev 5 out)")
+          (vec "fire capture pinch begin" "349" "(call-leaf am_uikit_s_gesture_fire_v2 slot state gv q)"
+               "(call-leaf am_uikit_s_gesture_fire_v2 slot (if (= slot 2) 2 state) gv q)")
+          (vec "fire unbound" "350" "(if (= hd 0) 0 (bit-or (shl hd 24) r))" "(bit-or (shl hd 24) r)")
+          (vec "fire full handler" "351" "(shl hd 24)" "(shl hd 23)")
+          (vec "feedback opacity" "352" "(bit-and (ptr-load-u32 ps 0) 128)" "(bit-and (ptr-load-u32 ps 0) 64)")
+          (vec "feedback tap chrome" "352" "(bit-and cb 4096)" "(bit-and cb 2048)")
+          (vec "feedback transform" "352" "(call-leaf am_uikit_s_prop_state ps 3 0 0)" "0")
+          (vec "feedback reserved flags" "353" "(bit-and f -12)" "(bit-and f -16)")
+          (vec "focus retry cannot enqueue" "281" "(if (!= direct 0) 3 0)" "3")
+          (vec "focus inverted responder state" "286" "(if (= first 0) 2 0)" "(if (!= first 0) 2 0)")
+          (vec "focus direct resign" "286" "(and (!= direct 0) (!= first 0))" "(and (= direct 0) (!= first 0))")
+          (vec "focus stale retry resign" "338" "(and (!= direct 0) (!= first 0))" "(!= first 0)")
+          (vec "write invalid flags swallowed" "339" "(if (<= r 0) (return r))" "(if (<= r 0) (return 0))")
+          (vec "write font canonicalization" "280" "((= p 4) (return 3))" "((= p 4) (return 4))")
+          (vec "write rotation omitted" "280" "(<= p 26)) (return 23)" "(< p 26)) (return 23)")
+          (vec "write z delta sign" "280" "(+ 1 (- was now))" "(+ 1 (- now was))")
+          (vec "write nav tag sign bit" "280" "(bit-or 21 (shl (bit-and x 255) 16))"
+               "(bit-or 21 (shl (bit-and x 127) 16))")
+          (vec "write hidden mask" "280" "(bit-or 22 (shl (bit-and x 4) 6))" "(bit-or 22 (shl (bit-and x 2) 6))")))
+
+  ;; Kill host-model mistakes independently of mutations to the leaf source.
+  (def uikit-write-host-mutants () -> (list (vec str))
+    (list (vec "tap without UIKit route" "364" "ev != AM_EV_TAP || gb > 0" "ev != AM_EV_TAP || gb >= 0")
+          (vec "hidden chip caption" "372" "!child->view->accessibilityElementsHidden" "1")
+          (vec "child weight accumulates" "379" "n->parent->_nested += weight - n->_weight;"
+               "n->parent->_nested += weight;")
+          (vec "ancestor misses a stop" "406" "if (weight == n->_weight) break;"
+               "if ((uint32_t)weight == (uint32_t)n->_weight) break;")
+          (vec "hosted own label not saved" "426" "if (op == 3) {" "if (op == 4) {")
+          (vec "hosted computed label frozen" "427" "stored || !sameName(now, hostName(hv)) ? now : NULL" "now")
+          (vec "hosted label equal to its text lost" "427" "stored || !sameName(now, hostName(hv)) ? now : NULL"
+               "!sameName(now, hostName(hv)) ? now : NULL")
+          (vec "hosted subclass label lost" "426" "stored || !sameName(now, hostName(hv)) ? now : NULL"
+               "stored ? now : NULL")
+          (vec "hosted subclass suffix taken for a change" "440" "stored ? stored : hostName(hv)" "hostName(hv)")
+          (vec "hosted own change overwritten" "432" "sameName(n->_appliedLabel, heldLabel(hv, n->_hostBase))"
+               "n->_appliedLabel != NULL")
+          (vec "hosted backup outlives restore" "427" "  if (op < 2) n->_hostLabel = NULL;\n" "")
+          (vec "hosted dispose keeps node label" "437" "hv->accessibilityLabel = own;" ";")
+          (vec "hosted dispose drops own label" "437" "*own = n->_hostLabel;" "*own = NULL;")
+          (vec "hosted dispose overwrites own change" "437" "sameName(applied, heldLabel(hv, base))" "1")
+          (vec "hosted dispose misses subclass suffix" "437" "heldLabel(hv, base))" "hostName(hv))")
+          (vec "hosted cleared label resurrected" "441" "base ? storedLabel(hv) : hostName(hv)"
+               "hv && storedLabel(hv) ? storedLabel(hv) : hostName(hv)")
+          (vec "hosted dispose resurrects cleared label" "442" "sameName(applied, heldLabel(hv, base))"
+               "sameName(applied, storedLabel(hv) ? storedLabel(hv) : hostName(hv))")
+          (vec "hosted applied label not read back" "443" "op & 2 ? heldLabel(hv, n->_hostBase) : NULL;"
+               "op & 2 ? label : NULL;")
+          (vec "hosted read flag never set" "441" "n->_hostBase = op & 2 && storedLabel(hv);" "n->_hostBase = 0;")
+          (vec "hosted label owner swapped" "424" "op & 2 ? label : n->_hostLabel" "op & 2 ? n->_hostLabel : label")
+          (vec "hosted rename forgotten" "426" "n->_appliedLabel = op & 2 ? heldLabel(hv, n->_hostBase) : NULL;"
+               "n->_appliedLabel = NULL;")
+          (vec "hosted label change ignored" "424" "syncAccessibility(n);\n    nameHosted(n, n->_label);"
+               "syncAccessibility(n);")
+          (vec "hosted mount unlabelled" "424" "n->nativeHostedView = hv;\n  nameHosted(n, n->_label);"
+               "n->nativeHostedView = hv;")
+          (vec "hosted update sees node label" "426" "    nameHosted(n, NULL); /* the block" "    /* the block")
+          (vec "hosted update drops node label" "426" "      nameHosted(n, n->_label);\n" "")
+          (vec "hosted destroy keeps node label" "430" "  nameHosted(n, NULL);\n" "")
+          (vec "chip caption refresh" "371" "lb->text = x;" "lb->text = x; return;")
+          (vec "nodeTransform translation order" "342" "(int32_t)xf[1], (int32_t)xf[2], (int32_t)xf[3]"
+               "(int32_t)xf[2], (int32_t)xf[1], (int32_t)xf[3]")
+          (vec "nodeTransform scale rotation order" "342" "(int32_t)xf[3], (int32_t)xf[0]);"
+               "(int32_t)xf[0], (int32_t)xf[3]);")
+          (vec "overlay nav motion gate" "260" "(nav || !env->rm)" "(!env->rm)")
+          (vec "overlay native sheet route" "260" "if (r != 2 || !env->ios16)" "if (r != 2)")
+          (vec "write z bias" "280" "i32_log(m, 10, (r >> 16) - 1);" "i32_log(m, 10, r >> 16);")))
+)

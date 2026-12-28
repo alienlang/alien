@@ -1,0 +1,320 @@
+;;; Live JVM TextField, view pool and Wave 3 image commit checks (parts 16 to 19). Part 19 splices parts 20
+;;; to 25 from the image reentry and fault modules, then the later parts from the shared fixtures.
+
+(module android_sdk_gi.pool_image
+  (import android_sdk_leaf_s_fixture_src :only (jvm-src))
+  (import android_sdk_leaf_s_fixtures_b :as more)
+  (import android_sdk_gi.image_reentry :only (jvm-runner-part-20 jvm-runner-part-21 jvm-runner-part-22))
+  (import android_sdk_gi.image_faults :only (jvm-runner-part-23 jvm-runner-part-24 jvm-runner-part-25))
+  (export jvm-runner-part-16 jvm-runner-part-17 jvm-runner-part-18 jvm-runner-part-19)
+  ;; Return part 16 of the live JVM test runner (TextField enable / submit wiring, PROP_CHECKED suppression, and the
+  ;; image cancel flags of a destroyed IMAGE node).
+  (def jvm-runner-part-16 () -> str
+    (jvm-src
+      (lns 2 "private static void runFieldWiringChecks(AndroidViewBackend b) {"
+        "  final Object[] sub = new Object[4];"
+        "  b.setTextSubmitListener((n, hd, text, ep) -> { sub[0] = n; sub[1] = hd; sub[2] = text; sub[3] = ep; });"
+        "  b.createView(91, AmProtocol.VIEW_TEXT_FIELD);"
+        "  android.widget.EditText et = (android.widget.EditText) b.getMountedView(91);"
+        "  long[] tf = recOf(b, 91).textField.rev;")
+      (ops 4 "b" (bind 91 "TEXT_CHANGE" 3 5)
+        (chk "et.isEnabled() && tf[3] == 3L && tf[4] == 5L" "change bound enables") (prop-i 91 "ENABLED" 0)
+        (chk "!et.isEnabled() && tf[7] == 0L" "PROP_ENABLED 0 disables") (prop-i 91 "ENABLED" 1)
+        (chk "et.isEnabled()" "PROP_ENABLED 1 re-enables") (prop-s 91 "TEXT" "\"x\"") (prop-i 91 "TEXT_REV" 1))
+      (lns 4 "chk(et.editorL.onEditorAction(et, 6, null) && sub[1].equals(0L) && sub[2].equals(\"x\")"
+        "    && sub[3].equals(5L), \"DONE submits with the change epoch\");")
+      (ops 4 "b" (bind 91 "TAP" 8 9))
+      (lns 4 "chk(tf[5] == 8L && tf[6] == 9L && !et.editorL.onEditorAction(et, 5, null)"
+        "    && et.editorL.onEditorAction(et, 5, new android.view.KeyEvent(1, 66)) && sub[1].equals(8L)"
+        "    && sub[3].equals(9L) && !et.editorL.onEditorAction(et, 5, new android.view.KeyEvent(0, 66)),"
+        "    \"submit binding + ENTER up\");")
+      (ops 4 "b" (bind 91 "TEXT_CHANGE" 0 6) (chk "!et.isEnabled()" "unbound change disables"))
+      (lns 4 "final int[] toggles = new int[1];"
+        "b.setToggleListener((n, hd, on, ep) -> toggles[0]++);")
+      (ops 4 "b" (mk 92 "TOGGLE") (bind 92 "TOGGLE" 4 1))
+      (lns 4 "android.widget.Switch sw = (android.widget.Switch) b.getMountedView(92);")
+      (ops 4 "b" (prop-i 92 "CHECKED" 1))
+      (lns 4 "chk(sw.isChecked() && toggles[0] == 0 && recOf(b, 92).toggle.committedChecked"
+        "    && !recOf(b, 92).toggle.suppressCallback, \"PROP_CHECKED suppressed\");"
+        "sw.setChecked(false);"
+        "chk(toggles[0] == 1, \"user toggle still reported\");"
+        "int calls = sw.setCheckedCalls;")
+      (ops 4 "b" (prop-i 92 "CHECKED" 0))
+      (lns 4 "chk(sw.setCheckedCalls == calls + 1 && !sw.isChecked() && !recOf(b, 92).toggle.committedChecked"
+        "    && toggles[0] == 1, \"PROP_CHECKED forces setChecked when already matching\");"
+        "b.restoreCommittedToggle(92);"
+        "chk(sw.setCheckedCalls == calls + 1, \"engine restore skips a matching setChecked\");"
+        "b.setProfile(AmProtocol.PROFILE_WAVE3_V1);"
+        "b.createView(93, AmProtocol.VIEW_IMAGE);"
+        "AndroidViewTypes.NodeRecord im = recOf(b, 93);")
+      (ops 4 "b" (photo 93 1) (frame 93 160 160))
+      (lns 4 "int dirty0 = (Integer) field(b, \"dirtyImageCount\");"
+        "chk((im.state[1] & TextMeasureCache.NF_IMAGE_DIRTY) != 0L && dirty0 >= 1, \"image staged dirty\");"
+        "im.state[1] |= TextMeasureCache.NF_IMAGE_PINNED;")
+      (ops 4 "b" (destroy 93) (commit 1))
+      (lns 4 "chk((Integer) field(b, \"dirtyImageCount\") == 0"
+        "    && ((java.util.Map<?, ?>) field(b, \"committedImageRefCounts\")).isEmpty(),"
+        "    \"the next commit skips the stale id a destroyed staged image left\");"
+        "runPoolCommitChecks();")
+      (ok-log 4 "live JVM gesture 200k vs replaced Java +"
+        " AlienGestureClassifier, gesture / dismiss / text field / toggle / image wiring")
+      (lns 2 "}")))
+
+  ;; Return part 17 of the live JVM test runner (pool ops 4 / 5 vs the replaced destroyView / createView kind dispatch,
+  ;; then backend view pooling and the Wave 3 image commit marks across cache-miss / cache-hit commits).
+  (def jvm-runner-part-17 () -> str
+    (jvm-src
+      (lns 2 "/* The replaced destroyView / createView kind dispatch (TEXT, IMAGE, BUTTON, SPACER, else box pool). */"
+        "static int refPool(int kind, boolean box) {"
+        "  return kind == AmProtocol.VIEW_TEXT ? 1 : kind == AmProtocol.VIEW_IMAGE ? 3"
+        "      : kind == AmProtocol.VIEW_BUTTON ? 4 : kind == AmProtocol.VIEW_SPACER ? 5 : box ? 2 : -1;"
+        "}"
+        "private static void runPoolCommitChecks() {"
+        "  java.util.Random r = new java.util.Random(0x9001L);"
+        "  int[] len = {256, 96, 96, 96, 96, 32, 128, 96}, pseen = new int[3];"
+        "  long[] c = new long[8], ref = new long[8];"
+        "  for (int i = 0; i < 200000; i++) {"
+        "    if (i % 64 == 0) {"
+        "      for (int k = 0; k < 8; k++) {"
+        "        c[k] = ref[k] = r.nextInt(4) != 0 ? r.nextInt(len[k] + 1) : (r.nextBoolean() ? len[k] : 0);"
+        "      }"
+        "    }"
+        "    int kind = r.nextInt(8) != 0 ? r.nextInt(15) - 1 : r.nextInt();"
+        "    boolean eg = r.nextBoolean();"
+        "    if (r.nextBoolean()) {"
+        "      /* The replaced recycleX capacity check: (int) counts[p] >= buckets[p].length refuses. */"
+        "      int p = refPool(kind, eg), want = (p < 0 || (int) ref[p] >= len[p]) ? -1 : p;"
+        "      int got = TextMeasureCache.poolTypoOp(c, 4, kind, eg ? 1 : 0, 0);"
+        "      chk(got == want && java.util.Arrays.equals(c, ref), \"pool recycle #\" + i + \" kind \" + kind);"
+        "      pseen[got < 0 ? 0 : 1]++;"
+        "    } else {"
+        "      /* The replaced obtainX: pop(p) = poolTypoOp op 0 (slot, -1 when empty). */"
+        "      int p = refPool(kind, true), slot = TextMeasureCache.poolTypoOp(ref, 0, p, 0, 0);"
+        "      int got = TextMeasureCache.poolTypoOp(c, 5, kind, 0, 0);"
+        "      chk(got == (p | ((slot < 0 ? 0 : slot + 1) << 3)) && java.util.Arrays.equals(c, ref),"
+        "          \"pool obtain #\" + i + \" kind \" + kind);"
+        "      pseen[2] += slot >= 0 ? 1 : 0;"
+        "    }"
+        "  }"
+        "  chk(pseen[0] > 500 && pseen[1] > 500 && pseen[2] > 500, \"pool coverage\");"
+        "  Context ctx = new Context();"
+        "  AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));"
+        "  int[] kinds = {AmProtocol.VIEW_TEXT, AmProtocol.VIEW_BUTTON, AmProtocol.VIEW_IMAGE,"
+        "      AmProtocol.VIEW_SPACER, AmProtocol.VIEW_BOX, AmProtocol.VIEW_ZSTACK, 99};"
+        "  android.view.View[] first = new android.view.View[kinds.length];"
+        "  for (int i = 0; i < kinds.length; i++) {"
+        "    b.createView(300 + i, kinds[i]);"
+        "    first[i] = b.getMountedView(300 + i);"
+        "  }"
+        "  android.widget.ImageView.ScaleType inside = android.widget.ImageView.ScaleType.CENTER_INSIDE;"
+        "  chk(first[0] instanceof AndroidViewTypes.PooledTextView"
+        "      && first[1] instanceof AndroidViewTypes.PooledButton"
+        "      && ((android.widget.ImageView) first[2]).getScaleType() == inside"
+        "      && first[3].getClass() == android.view.View.class && first[4] instanceof AlienLayoutViewGroup"
+        "      && first[5] instanceof AlienLayoutViewGroup && first[6] instanceof AlienLayoutViewGroup,"
+        "      \"obtain types\");"
+        "  for (int i = kinds.length - 1; i >= 0; i--) b.destroyView(300 + i);"
+        "  long[] counts = (long[]) field(field(b, \"viewPool\"), \"counts\");"
+        "  chk(counts[1] == 1 && counts[2] == 3 && counts[3] == 1 && counts[4] == 1 && counts[5] == 1,"
+        "      \"recycled into the kind pools\");"
+        "  for (int i = 0; i < kinds.length; i++) {"
+        "    b.createView(300 + i, kinds[i]);"
+        "    chk(b.getMountedView(300 + i) == first[i], \"pooled view reused for kind \" + kinds[i]);"
+        "  }"
+        "  chk(counts[1] == 0 && counts[2] == 0 && counts[3] == 0 && counts[4] == 0 && counts[5] == 0,"
+        "      \"pools drained\");"
+        "  b.insertChild(304, 300, 0);")
+      (ops 4 "b" (mk 310 "TEXT_FIELD") (destroy 304) (destroy 310)
+        (chk "counts[1] == 0 && counts[2] == 0" "a box with children and a TEXT_FIELD are not pooled")
+        (mk 312 "BOX") (prop-s 312 "A11Y_ROLE" "\"progress\""))
+      (lns 4 "AlienLayoutViewGroup g312 = (AlienLayoutViewGroup) b.getMountedView(312);"
+        "chk(g312 != first[4] && g312.getChildCount() == 1"
+        "    && recOf(b, 312).hasFlag(TextMeasureCache.NF_HAS_SYNTH_CHILD), \"synthesized progress child\");"
+        "g312.removeAllViews();")
+      (ops 4 "b" (destroy 312) (chk "counts[2] == 0" "a box that synthesized a child is not pooled")
+        (mk 313 "SPACER"))
+      (lns 4 "counts[5] = 32;")
+      (ops 4 "b" (destroy 313) (chk "counts[5] == 32" "a full pool refuses the view"))
+      (lns 4 "counts[5] = 0;"
+        "b.setProfile(AmProtocol.PROFILE_WAVE3_V1);"
+        "AndroidWave3ImageLoader loader = (AndroidWave3ImageLoader) field(b, \"imageLoader\");"
+        "com.alien.touch.AlienImageLruCache cache = loader.getCache();"
+        "java.util.Map<?, ?> refs = (java.util.Map<?, ?>) field(b, \"committedImageRefCounts\");"
+        "long marks = TextMeasureCache.NF_IMAGE_DIRTY | FETCH;"
+        "long pin = TextMeasureCache.NF_IMAGE_PINNED;"
+        "b.createView(320, AmProtocol.VIEW_IMAGE);"
+        "AndroidViewTypes.NodeRecord im = recOf(b, 320);")
+      (ops 4 "b" (frame 320 160 160) (photo 320 1) (photo 320 1))
+      (lns 4 "com.alien.touch.AlienImageLruCache.Key k1 = im.pendingImageKey;")
+      (ops 4 "b" (chk "k1 != null && (Integer) field(b, \"dirtyImageCount\") == 1" "re-staged image counts once")
+        (commit 1))
+      (lns 4 "chk(k1.equals(im.committedImageKey) && im.pendingImageKey == null"
+        "    && (im.state[1] & (marks | pin)) == 0L && refs.size() == 1 && refs.containsKey(k1)"
+        "    && (Integer) field(b, \"dirtyImageCount\") == 0, \"cache-miss commit\");")
+      (ops 4 "b" (photo 320 2))
+      (lns 4 "com.alien.touch.AlienImageLruCache.Key k2 = im.pendingImageKey;")
+      (sync 4
+        (lns 6 "chk(cache.reserveInFlight(k2, 4096L, 0, 0L)"
+          "    && cache.releaseInFlight(k2, true, new android.graphics.Bitmap(8, 8)), \"seed photo_2\");"))
+      (ops 4 "b" (commit 2))
+      (sync 4
+        (lns 6 "chk(k2.equals(im.committedImageKey) && (im.state[1] & marks) == 0L"
+          "    && (im.state[1] & pin) != 0L && refs.size() == 1 && refs.containsKey(k2)"
+          "    && !cache.releaseCacheEntry(k2), \"cache-hit commit pins photo_2 and retires photo_1\");"))
+      (ops 4 "b" (photo 320 3) (commit 3))
+      (sync 4
+        (lns 6 "chk(cache.releaseCacheEntry(k2) && (im.state[1] & (marks | pin)) == 0L"
+          "    && refs.size() == 1 && !refs.containsKey(k2), \"phase 2 unpins the replaced pinned photo_2\");"))
+      (lns 4 "b.destroy();"
+        "runReentrantCommitChecks();")
+      (ok-log 4 "live JVM view pool kind dispatch 200k vs replaced"
+        " Java + pooled reuse, Wave 3 image commit marks across miss / hit commits")
+      (lns 2 "}")))
+
+  ;; Return part 18 of the live JVM test runner (a re-entrant destroyView from setImageBitmap inside a Wave 3 commit
+  ;; still releases the replaced key, imgAssetOp rejections leave out untouched, and a batched bundled-asset load
+  ;; whose bundled flag a definitive miss cleared while queued still resets at endApplyBatch).
+  (def jvm-runner-part-18 () -> str
+    (jvm-src
+      (w3-fn "runReentrantCommitChecks" (:unchecked t :final-cache nil :refs t)
+        (lns 4 "final int[] shown = new int[1];"
+          "b.createView(330, AmProtocol.VIEW_IMAGE);"
+          "AndroidViewTypes.NodeRecord im = recOf(b, 330);"
+          "/* The second bitmap shown (the photo_9 cache hit) synchronously destroys its own node. */")
+        (iv-sub 4 "final android.widget.ImageView hooked ="
+          ("setImageBitmap(android.graphics.Bitmap bm)"
+            (lns 8 "super.setImageBitmap(bm);"
+              "if (bm != null && ++shown[0] == 2) b.destroyView(330);")))
+        (lns 4 "im.view = hooked;"
+          "b.setFrame(330, 0, 0, 160, 160);"
+          "com.alien.touch.AlienImageLruCache.Key[] ks = new com.alien.touch.AlienImageLruCache.Key[2];"
+          "for (int i = 0; i < 2; i++) {"
+          "  b.setPropString(330, AmProtocol.PROP_ASSET_ID, \"photo_\" + (8 + i));"
+          "  ks[i] = im.pendingImageKey;")
+        (sync 6
+          (lns 8 "chk(ks[i] != null && cache.reserveInFlight(ks[i], 4096L, 0, 0L)"
+            "    && cache.releaseInFlight(ks[i], true, new android.graphics.Bitmap(8, 8)), \"seed \" + i);"))
+        (ops 6 "b" (commit "10L + i"))
+        (lns 4 "}")
+        (sync 4
+          (lns 6 "chk(shown[0] == 2 && recOf(b, 330) == null && refs.isEmpty()"
+            "    && (Integer) field(b, \"dirtyImageCount\") == 0 && cache.releaseCacheEntry(ks[0])"
+            "    && cache.releaseCacheEntry(ks[1]), \"re-entrant destroyView still unpins the replaced photo_8\");"))
+        (lns 4 "b.createView(331, AmProtocol.VIEW_IMAGE);"
+          "chk(b.getMountedView(331) == hooked && hooked.getDrawable() == null,"
+          "    \"the view a re-entrant destroyView pooled carries no stale bitmap\");"
+          "long[] keep = {-7L, -9L};"
+          "for (String bad : new String[] {\"photo_4x\", \"photo_\", \"_12\", \"ab\", \"photo_999999\"}) {"
+          "  chk(TextMeasureCache.imgAssetOp(TextMeasureCache.utf8(bad), 5, 0, 0, 0, keep) == 0"
+          "      && keep[0] == -7L && keep[1] == -9L, \"rejected sibling id leaves out untouched: \" + bad);"
+          "}"
+          "chk(TextMeasureCache.imgAssetOp(null, 3, 100, 50, 200, keep) == 0 && keep[0] == -7L && keep[1] == -9L"
+          "    && TextMeasureCache.imgAssetOp(TextMeasureCache.utf8(\"photo_42\"), 5, 0, 0, 0, keep) == 1"
+          "    && keep[0] == 2L && keep[1] == 42L, \"imgAssetOp writes out only on success\");"
+          "AndroidViewBackend c = new AndroidViewBackend(ctx, new FrameLayout(ctx));")
+        (ops 4 "c" (img 340))
+        (lns 4 "AndroidViewTypes.NodeRecord ar = recOf(c, 340);"
+          "AmProtocol.LongSet pend = (AmProtocol.LongSet) field(c, \"pendingAssetNodes\");")
+        (ops 4 "c" (batch-begin) (photo 340 404) (chk "pend.contains(340)" "batched asset load queued"))
+        (lns 4 "/* The async definitive-miss callback (asset op 1, a0 = 1) clears NF_HAS_BUNDLED_ASSET mid-batch. */"
+          "((java.util.Map<String, Boolean>) field(c, \"missingAssetCache\")).put(\"photo_404\", Boolean.TRUE);"
+          "TextMeasureCache.assetOp(ar.state, 1, 1, 0, 0f);"
+          "ar.loadedAssetId = \"stale\";"
+          "long gen = ar.imageRequestGen;"
+          "c.endApplyBatch();"
+          "chk(!pend.contains(340) && ar.loadedAssetId.isEmpty() && ar.imageRequestGen != gen"
+          "    && (ar.state[1] & TextMeasureCache.NF_HAS_BUNDLED_ASSET) == 0L, \"queued miss resets at flush\");"
+          "c.destroy();"
+          "b.destroy();"
+          "runNestedCommitChecks();")
+        (ok-log 4 "live JVM re-entrant destroyView in a Wave 3 commit,"
+          " imgAssetOp out untouched on rejection, queued bundled-asset miss reset"))))
+
+  ;; Return part 19 of the live JVM test runner (a nested onCommitPublished from a phase 3 placeholder callback commits
+  ;; its staged image at once and leaves step 3 to the outer loop, and a restaged visited image is never stranded).
+  (def jvm-runner-part-19 () -> str
+    (jvm-src
+      (lns 2 "/* Reserve `k` in flight (a later fetch only joins its waiters), or cache it as an 8x8 bitmap on a hit,"
+        " * retrying while earlier unseeded fetch workers (missing bundled resources) hold both slots. */"
+        "static com.alien.touch.AlienImageLruCache.Key seed(com.alien.touch.AlienImageLruCache c,"
+        "    com.alien.touch.AlienImageLruCache.Key k, boolean hit) {"
+        "  boolean ok = false;"
+        "  for (int i = 0; i < 5000 && !ok; i++) {"
+        "    if (i > 0) java.util.concurrent.locks.LockSupport.parkNanos(1000000L);"
+        "    synchronized (c) {"
+        "      ok = k != null && c.reserveInFlight(k, 4096L, 0, 0L);"
+        "    }"
+        "  }"
+        "  synchronized (c) {"
+        "    chk(ok && (!hit || c.releaseInFlight(k, true, new android.graphics.Bitmap(8, 8))), \"seed \" + k);"
+        "  }"
+        "  return k;"
+        "}")
+      (w3-fn "runNestedCommitChecks"
+        (:unchecked t :waiters t :refs t :ph t :keys 7 :armed 2 :ids (350 351 352 360 361))
+        (lns 4
+          "/* Node 350's phase 3 placeholder stages node 351 and publishes again from inside the outer commit. */")
+        (iv-sub 4 "recOf(b, 350).view ="
+          ("setImageResource(int res)"
+            (lns 8 "super.setImageResource(res);"
+              "if (!armed[0]) return;")
+            (ops 8 "b" (unarm) (photo 351 31))
+            (lns 8 "k[3] = recOf(b, 351).pendingImageKey;")
+            (ops 8 "b" (commit 21))
+            (lns 8 "k[4] = recOf(b, 351).committedImageKey;")))
+        (ops 4 "b" (prop-s 350 "IMAGE_PLACEHOLDER" "\"photo_ph\"") (photo-seed "k[0]" 350 30 t) (commit 20))
+        (sync 4
+          (lns 6
+            "chk(k[0].equals(recOf(b, 350).committedImageKey) && cache.pin(k[0]), \"photo_30 hit + 1 extra pin\");"))
+        (ops 4 "b" (photo-seed "k[1]" 350 32 nil) (photo-seed "k[2]" 352 33 nil) (arm) (commit 22))
+        (lns 4 "long marks = TextMeasureCache.NF_IMAGE_DIRTY | FETCH;")
+        (sync 4
+          (lns 6 "chk(!armed[0] && k[3] != null && k[3].equals(k[4]) && k[3].equals(recOf(b, 351).committedImageKey)"
+            "    && k[1].equals(recOf(b, 350).committedImageKey) && k[2].equals(recOf(b, 352).committedImageKey)"
+            "    && ((recOf(b, 350).state[1] | recOf(b, 351).state[1] | recOf(b, 352).state[1]) & marks) == 0L"
+            "    && waiters.containsKey(k[1]) && waiters.containsKey(k[2]) && waiters.containsKey(k[3])"
+            "    && refs.size() == 3 && (Integer) field(b, \"dirtyImageCount\") == 0"
+            "    && !cache.releaseCacheEntry(k[0]), \"nested publish commits at once, outer + nested fetches\");"
+            "cache.unpin(k[0]);"
+            "chk(cache.releaseCacheEntry(k[0]), \"phase 2 unpinned the replaced photo_30 exactly once\");"
+            "cache.releaseInFlight(k[1], false, null);"
+            "cache.releaseInFlight(k[2], false, null);"))
+        (lns 4
+          "/* Node 361's cache hit restages 361 (already visited) and destroys the later dirty node 360 (also later"
+          " * in the replaced full-table slot order). */")
+        (iv-sub 4 "recOf(b, 361).view ="
+          ("setImageBitmap(android.graphics.Bitmap bm)"
+            (lns 8 "super.setImageBitmap(bm);"
+              "if (bm == null || !armed[1]) return;"
+              "armed[1] = false;")
+            (ops 8 "b" (photo 361 36))
+            (lns 8 "k[6] = recOf(b, 361).pendingImageKey;"
+              "b.destroyView(360);")))
+        (ops 4 "b" (photo-seed "k[5]" 361 34 t) (photo 360 35))
+        (lns 4 "armed[1] = true;")
+        (ops 4 "b" (commit 23))
+        (lns 4 "AndroidViewTypes.NodeRecord r361 = recOf(b, 361);"
+          "chk(!armed[1] && k[6] != null && recOf(b, 360) == null && k[5].equals(r361.committedImageKey)"
+          "    && k[6].equals(r361.pendingImageKey) && (Integer) field(b, \"dirtyImageCount\") == 1,"
+          "    \"the restaged photo_36 stays in the dirty list\");")
+        (ops 4 "b" (commit 24))
+        (lns 4 "chk(k[6].equals(r361.committedImageKey) && r361.pendingImageKey == null"
+          "    && (r361.state[1] & TextMeasureCache.NF_IMAGE_DIRTY) == 0L"
+          "    && (Integer) field(b, \"dirtyImageCount\") == 0, \"the next commit commits the restaged photo_36\");"
+          "b.destroy();"
+          "runCommitInvariantChecks();"
+          "runPublishBoundaryChecks();"
+          "runStagingFaultChecks();")
+        (ok-log 4 "live JVM nested onCommitPublished commits, one"
+          " unpin, restaged image never stranded behind the O(dirty) phase 1 pass"))
+      (splice (jvm-runner-part-20))
+      (splice (jvm-runner-part-21))
+      (splice (jvm-runner-part-22))
+      (splice (jvm-runner-part-23))
+      (splice (jvm-runner-part-24))
+      (splice (jvm-runner-part-25))
+      (splice (more/jvm-runner-part-26))
+      (splice (more/jvm-runner-part-27))
+      (splice (more/jvm-runner-part-28))
+      (splice (more/jvm-runner-part-29))))
+)
