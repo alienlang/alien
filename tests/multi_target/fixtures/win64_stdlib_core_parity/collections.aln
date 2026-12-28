@@ -1,0 +1,259 @@
+;;; Persistent and mutable collections under garbage, for win64_stdlib_core_parity_test.aln.
+;;; Earlier suites run the Swiss map conformance suite and print compact structures at the default nursery.
+;;; Here old HAMT and persistent-vector versions stay live while later versions, a Swiss table, a heap and
+;;; radix sorts churn beside them. Every snapshot is read again in every round, because a collector that
+;;; rewrote shared structure in place would leave the newest version looking fine and ruin an older one.
+
+(import core_show :as w)
+(import query.pathfind_limits :as pf)
+(import radix_sort :as rs)
+(import result :as res)
+(import str :as s)
+(import swiss_map :as sm)
+
+;; Key of entry i. The padding keeps lexicographic and numeric order apart in a few places on purpose.
+(def- key-of ((i i64)) -> str (cat "k/" (str (fxmod (fx* i 2654435761) 100003)) "/" (str i)))
+
+;; Value of entry i: a small graph, so a snapshot holds more than fixnums.
+(def- val-of ((i i64)) -> any (list i (vec (cat "v" (str i)) (f64* (f64 i) 0.5)) (w/bytes-of (fx+ i 9) 18)))
+
+;; Build HAMT versions, keeping one every 128 entries and deleting a slice before the last version.
+(def- hamt-versions ((i i64) (m any) (acc (list any))) -> (list any)
+  (cond
+    ((fx>= i 1024) (reverse (cons (delete-slice m 0) (cons m acc))))
+    ((and (fx> i 0) (fx= (fxmod i 128) 0))
+     (hamt-versions (fx+ i 1) (put m (key-of i) (val-of i)) (cons m acc)))
+    (t (hamt-versions (fx+ i 1) (put m (key-of i) (val-of i)) acc))))
+
+;; Delete every seventh key, functionally, so the input version must not notice.
+(def- delete-slice ((m any) (i i64)) -> any
+  (if (fx>= i 1024) m (delete-slice (if (fx= (fxmod i 7) 0) (del m (key-of i)) m) (fx+ i 1))))
+
+;; Persistent-vector versions on the same pattern, with a branched update of an early version at the end.
+(def- pvec-versions ((i i64) (v any) (acc (list any))) -> (list any)
+  (cond
+    ((fx>= i 1500) (reverse (cons (pvec-set (nth 1 (reverse acc)) 37 (list "branched" 37)) (cons v acc))))
+    ((and (fx> i 0) (fx= (fxmod i 192) 0))
+     (pvec-versions (fx+ i 1) (pvec-push v (val-of i)) (cons v acc)))
+    (t (pvec-versions (fx+ i 1) (pvec-push v (val-of i)) acc))))
+
+;; A persistent vector as a list, for rendering.
+(def- pvec-list ((v any) (i i64) (acc (list any))) -> (list any)
+  (if (fx>= i (pvec-len v)) (reverse acc) (pvec-list v (fx+ i 1) (cons (pvec-ref v i) acc))))
+
+;; What one HAMT version still says: its size, sampled entries, absences and a digest of its key order.
+(def- hamt-read ((m any) (round i64)) -> any
+  (list (len (map-keys m)) (w/digest (map-keys m))
+        (get-or m (key-of (fxmod (fx* round 131) 1024)) "absent")
+        (get-or m (key-of 0) "absent") (get-or m (key-of 1023) "absent")
+        (has m (key-of 777)) (res/map-get-opt m (key-of 511))
+        (w/digest m)))
+
+;; What one persistent-vector version still says.
+(def- pvec-read ((v any)) -> any
+  (list (pvec-len v) (pvec-get-or v 0 "none") (pvec-get-or v 37 "none")
+        (pvec-get-or v (fx- (pvec-len v) 1) "none") (pvec-get-or v 99999 "none")
+        (w/digest (pvec-list v 0 nil))))
+
+;; Keys for the radix sorts: the signed extremes first, then a deterministic stream with many repeats,
+;; because repeats are where stability shows.
+(def- sort-keys ((v !i64-vec) (i i64) (seed i64)) -> !i64-vec
+  (if (fx>= i (i64-vec-len v)) v
+    (sort-keys
+      (i64-vec-set v i
+        (cond ((fx= i 0) -9223372036854775808) ((fx= i 1) 9223372036854775807)
+              ((fx= i 2) -1) ((fx= i 3) 0) ((fx= i 4) 9223372036854775807)
+              (t (fx- (fxmod seed 977) 488))))
+      (fx+ i 1) (w/lcg seed))))
+
+;; A copy of the keys with one lane nudged by the round, so each sort has new work.
+(def- nudged ((src i64-vec) (dst !i64-vec) (i i64) (round i64)) -> !i64-vec
+  (if (fx>= i (i64-vec-len src)) dst
+    (nudged src (i64-vec-set dst i (if (fx= i (fx+ 10 round)) (fx- round 500) (i64-vec-ref src i)))
+            (fx+ i 1) round)))
+
+;; True when a vector is in nondecreasing order.
+(def- sorted? ((v i64-vec) (i i64)) -> bool
+  (or (fx>= (fx+ i 1) (i64-vec-len v))
+      (and (<= (i64-vec-ref v i) (i64-vec-ref v (fx+ i 1))) (sorted? v (fx+ i 1)))))
+
+;; True when perm names every lane of keys once, in key order, with ties in their original order.
+(def- stable-perm? ((keys i64-vec) (perm i64-vec)) -> bool
+  (and (fx= (i64-vec-len keys) (i64-vec-len perm))
+       (perm-order? keys perm 0)
+       (fx= (len (map-keys (perm-seen perm 0 (map)))) (i64-vec-len perm))))
+
+;; The lanes a permutation names, as a map, to catch a lane used twice.
+(def- perm-seen ((perm i64-vec) (i i64) (m any)) -> any
+  (if (fx>= i (i64-vec-len perm)) m (perm-seen perm (fx+ i 1) (put m (i64-vec-ref perm i) t))))
+
+;; Order and stability from i on.
+(def- perm-order? ((keys i64-vec) (perm i64-vec) (i i64)) -> bool
+  (or (fx>= (fx+ i 1) (i64-vec-len perm))
+      (let* ((a (i64-vec-ref perm i)) (b (i64-vec-ref perm (fx+ i 1)))
+             (ka (i64-vec-ref keys a)) (kb (i64-vec-ref keys b)))
+        (and (or (< ka kb) (and (= ka kb) (< a b))) (perm-order? keys perm (fx+ i 1))))))
+
+;; Key deleted at position j in a round. Seven is coprime with 1600, so a round's 280 deletions name 280
+;; different keys, and the round offset moves that set each time.
+(def- deleted-key ((round i64) (j i64)) -> i64 (fxmod (fx+ (fx* round 337) (fx* j 7)) 1600))
+
+;; Operation i of a round of Swiss work over the dense keys 0..2047, as a delete flag, a key and a value.
+;; Step one puts keys 0..1599, which also regrows the table through several capacities in the first round.
+;; At 1600 entries a 2048-slot table is nearly full, so many keys sit past a full group. The round then
+;; deletes 280 of those keys, puts 40 of them back, and adds 40 high keys. The margin below the 1792-entry
+;; growth bound means no later put rehashes the tombstones away, so a lost tombstone hides a surviving key.
+;; The table and its plain reference map both run this one sequence, which leaves them no way to drift apart.
+(def- swiss-op ((round i64) (i i64)) -> any
+  (cond
+    ((fx< i 1600) (list nil i (fx+ (fx* i 5) round)))
+    ((fx< i 1880) (list t (deleted-key round (fx- i 1600)) 0))
+    ((fx< i 1920) (let ((k (deleted-key round (fx- i 1880)))) (list nil k (fx+ (fx+ 900000 (fx* round 1000)) k))))
+    (t (let ((k (fx+ 1700 (fxmod (fx+ (fx* round 13) (fx- i 1920)) 64))))
+         (list nil k (fx+ (fx+ 800000 (fx* round 1000)) k))))))
+
+;; The round's operations on the Swiss table.
+(def- swiss-round ((m sm/SwissMapI64) (round i64) (i i64)) -> sm/SwissMapI64
+  (if (fx>= i 1960) m
+    (let ((op (swiss-op round i)))
+      (swiss-round (if (car op) (sm/del! m (nth 1 op)) (sm/put! m (nth 1 op) (nth 2 op))) round (fx+ i 1)))))
+
+;; The same operations on the plain reference map, every put and every delete included.
+(def- swiss-reference ((ref any) (round i64) (i i64)) -> any
+  (if (fx>= i 1960) ref
+    (let ((op (swiss-op round i)))
+      (swiss-reference (if (car op) (del ref (nth 1 op)) (put ref (nth 1 op) (nth 2 op))) round (fx+ i 1)))))
+
+;; True when one key agrees with the reference map in both presence and value.
+(def- swiss-key-ok? ((m &sm/SwissMapI64) (ref any) (k i64)) -> bool
+  (and (equal (sm/has? m k) (has ref k)) (equal (sm/get m k) (if (has ref k) (get ref k) nil))))
+
+;; True when every dense key from k on still agrees with the reference.
+(def- swiss-keys-ok? ((m &sm/SwissMapI64) (ref any) (k i64)) -> bool
+  (or (fx> k 2047) (and (swiss-key-ok? m ref k) (swiss-keys-ok? m ref (fx+ k 1)))))
+
+;; The whole table against the reference: its length, then get and has? for every key in 0..2047. That range
+;; covers surviving, deleted and never-inserted keys, where a sampled read over a sparse range saw too little.
+(def- swiss-ok? ((m &sm/SwissMapI64) (ref any)) -> bool
+  (and (fx= (sm/sm-len m) (len (map-keys ref))) (swiss-keys-ok? m ref 0)))
+
+;; What the table says about every dense key, with its shape. The digest keeps hits and misses in the printed
+;; bytes, but swiss-ok? is what decides the case, because both targets could print the same wrong digest.
+(def- swiss-read ((m &sm/SwissMapI64) (k i64) (acc (list any))) -> any
+  (if (fx> k 2047) (list (sm/sm-len m) (sm/sm-cap m) (sm/sm-growth-left m) (w/digest (reverse acc)))
+    (swiss-read m (fx+ k 1) (cons (list k (sm/get m k) (sm/has? m k)) acc))))
+
+;; Size and entry identities for fixed keys in one HAMT snapshot, with -1 where a key is absent.
+(def- hamt-sample ((m any)) -> any
+  (list (len (map-keys m))
+        (w/map-list (lambda ((i i64)) -> i64 (let ((v (get-or m (key-of i) nil))) (if (null v) -1 (car v))))
+          (list 0 127 128 383 511 777 895 1023))))
+
+;; True when a snapshot returns the whole graph stored for i, rather than a value that merely starts alike.
+(def- hamt-full? ((m any) (i i64)) -> bool (equal (get-or m (key-of i) nil) (val-of i)))
+
+;; Fixed samples of every HAMT snapshot: seven partial versions, the full map, and the version with every
+;; seventh key deleted. The representative full entries are the last key of each partial version, then the
+;; last key overall, which the deletion keeps.
+(def- hamt-samples ((ms (list any))) -> any
+  (list (w/map-list hamt-sample ms)
+        (list (hamt-full? (nth 0 ms) 127) (hamt-full? (nth 1 ms) 255) (hamt-full? (nth 2 ms) 383)
+              (hamt-full? (nth 3 ms) 511) (hamt-full? (nth 4 ms) 639) (hamt-full? (nth 5 ms) 767)
+              (hamt-full? (nth 6 ms) 895) (hamt-full? (nth 7 ms) 1023) (hamt-full? (nth 8 ms) 1023))))
+
+;; Push entries i..n-1 with repeating keys.
+(def- heap-push-many ((h !i64-vec) (i i64) (n i64) (seed i64)) -> !i64-vec
+  (if (fx>= i n) h
+    (heap-push-many (pf/heap-push h (fxmod seed 613) i) (fx+ i 1) n (w/lcg seed))))
+
+;; The heap top, borrowed so the caller can still pop it. The library readers take the vector by value,
+;; so this reads the two root lanes its layout names instead.
+(def- heap-top ((h &i64-vec)) -> any (list (i64-vec-ref h 1) (i64-vec-ref h 2)))
+
+;; Pop n entries, keeping each key and payload. The heap itself is spent, because each round builds its
+;; own before the churn and drains it after.
+(def- heap-pops ((h !i64-vec) (n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0) (reverse acc)
+    (let ((top (heap-top h))) (heap-pops (pf/heap-pop h) (fx- n 1) (cons top acc)))))
+
+;; True when popped keys never decrease.
+(def- pops-ordered? ((xs (list any))) -> bool
+  (or (null xs) (null (cdr xs))
+      (and (fx<= (car (car xs)) (car (car (cdr xs)))) (pops-ordered? (cdr xs)))))
+
+;; Rounds of churn beside the collections. Each round builds its heap, rewrites the Swiss table and stores
+;; fresh young values in the old vector before the churn, so the collector has to carry all three across it.
+;; The snapshots are only ever read. The base case is after the last churn, and it checks the Swiss table
+;; against its reference once more before the program prints anything final.
+(def- rounds ((live any) (m sm/SwissMapI64) (ref any) (old (!vec any)) (round i64) (acc (list str))) -> (list str)
+  (if (fx>= round 6)
+    (reverse (cons (cat (w/check "swiss after all churn" (list (swiss-ok? m ref) (sm/sm-len m) (sm/sm-cap m))
+                          (list t 1424 2048))
+                        (w/line "swiss final reads" (swiss-read m 0 nil)))
+                   acc))
+    (let* (((m1 sm/SwissMapI64) (swiss-round m round 0)) (ref1 (swiss-reference ref round 0))
+           ((heap !i64-vec) (heap-push-many (pf/heap-new 16) 0 (fx+ 900 (fx* round 173)) (fx+ 5000 round)))
+             ((old1 (!vec any)) (w/store-young old round))
+             (noise (w/churn (fx+ 3000 (fx* round 104729)) 700))
+             (keys (nudged (nth 2 live) (i64-vec-make (i64-vec-len (nth 2 live)) 0) 0 round))
+             (sorted (rs/radix-sort-i64 keys))
+             (perm (rs/radix-argsort-i64 keys))
+             (desc (rs/radix-argsort-i64-desc keys))
+             (pairs (rs/radix-sort-pairs-i64 keys perm))
+             (pops (heap-pops heap (fx+ 900 (fx* round 173)) nil))
+             (reads (list (w/map-list (lambda ((x any)) -> any (hamt-read x round)) (nth 0 live))
+                          (w/map-list pvec-read (nth 1 live))
+                          (swiss-read m1 0 nil)
+                          (list (w/digest sorted) (w/digest perm) (w/digest desc) (w/digest pairs))
+                          pops
+                          (s/sort-strings (list (key-of (fx* round 17)) (key-of 3) (key-of 1023) "k/9/9" ""))
+                          (s/sort-i64s (list (fx- 0 round) 5 -5 0 5 round))))
+             (ok (and (sorted? sorted 0) (stable-perm? keys perm) (pops-ordered? pops) (swiss-ok? m1 ref1)
+                      (fx= (len (map-keys (car (nth 0 live)))) 128)
+                      (equal (get-or (car (nth 0 live)) (key-of 0) "absent") (val-of 0))
+                      (fx= (pvec-len (car (nth 1 live))) 192)))
+             (text (cat (w/line (cat "round " (str round) " churn") noise)
+                        (w/holds (cat "round " (str round) " invariants") ok t)
+                        (w/holds (cat "round " (str round) " old vector holds young values") (w/young-ok? old1 round)
+                          (w/digest (w/young-values old1)))
+                        (w/line (cat "round " (str round) " reads") reads))))
+        (rounds live m1 ref1 old1 (fx+ round 1) (cons text acc)))))
+
+;; Known answers first: a small map with awkward keys, a known sort and a known heap order.
+(def- cases () -> str
+  (let* (((old (!vec any)) (w/old-vector))
+         (small (put (put (put (put (map) "b" 2) 1 "one") -5 (list 1 2)) "a" 1))
+         (live (list (hamt-versions 0 (map) nil) (pvec-versions 0 (pvec-empty) nil)
+                     (sort-keys (i64-vec-make 2049 0) 0 424242)))
+         (tenure (w/churn 4242 300)))
+    (cat
+      (w/check "small map" (list (get small "b") (get small 1) (len (map-keys small))
+                                 (get-or (del small "b") "b" "gone") (get small "b"))
+        (list 2 "one" 4 "gone" 2))
+      (w/line "small map order" (list (map-keys small) small (map-merge small (map "b" 20 "c" 3))))
+      (w/check "known sort" (s/sort-i64s (list 9 -3 9 0 -100 42)) (list -100 -3 0 9 9 42))
+      (w/holds "extremes sort first and last"
+        (let ((v (rs/radix-sort-i64 (nth 2 live))))
+          (and (= (i64-vec-ref v 0) -9223372036854775808)
+               (= (i64-vec-ref v (fx- (i64-vec-len v) 1)) 9223372036854775807) (sorted? v 0))) t)
+      (w/line "result plumbing"
+        (list (res/option-map (res/Some 3) (lambda ((x i64)) -> i64 (fx* x 7)))
+              (res/result-and-then (res/Ok 4) (lambda ((x i64)) -> any (res/Ok (fx+ x 1))))
+              (res/result-unwrap-or (res/Err "no") 9) (res/vec-get-opt (vec 1 2 3) 7)
+              (res/list-head-opt nil)))
+      (w/line "tenuring churn" tenure)
+      (string-join (rounds live (sm/with-capacity 16) (map) old 0 nil) "")
+      (w/line "snapshot sizes"
+        (list (w/map-list (lambda ((x any)) -> i64 (len (map-keys x))) (nth 0 live))
+              (w/map-list (lambda ((x any)) -> i64 (pvec-len x)) (nth 1 live))))
+      (w/check "hamt snapshots after churn" (hamt-samples (nth 0 live))
+        (list (list (list 128 (list 0 127 -1 -1 -1 -1 -1 -1)) (list 256 (list 0 127 128 -1 -1 -1 -1 -1))
+                    (list 384 (list 0 127 128 383 -1 -1 -1 -1)) (list 512 (list 0 127 128 383 511 -1 -1 -1))
+                    (list 640 (list 0 127 128 383 511 -1 -1 -1)) (list 768 (list 0 127 128 383 511 -1 -1 -1))
+                    (list 896 (list 0 127 128 383 511 777 895 -1))
+                    (list 1024 (list 0 127 128 383 511 777 895 1023))
+                    (list 877 (list -1 127 128 383 -1 -1 895 1023)))
+              (list t t t t t t t t t))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cases)))
