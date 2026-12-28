@@ -7,6 +7,7 @@
 ;;; Every function has a section of its own. The linker drops the unused ones, and with them their undefined symbols.
 
 (module w36_pure_drivers.driver_build
+  (import ml.cabi_harness :as ch)
   (import sh :as sh)
   (import str :as s)
   (import w36_pure_drivers.struct_layout :as sl)
@@ -35,9 +36,9 @@
 
   ;; Flags that keep unused static functions and constants, each in its own section and with the calling convention of
   ;; the C ABI. Clang keeps them only without optimization.
-  (def- keep-flags ((cc (list str))) -> (list str) !exec
+  (def- keep-flags ((cc (list str)) (flags (list str))) -> (list str) !exec
     (append (if (s/contains (must-run! "compiler version" (append cc (list "--version"))) "clang")
-              (list "-O0" "-femit-all-decls" "-fkeep-static-consts")
+              (append (ch/clang-emit-all-decls-flags cc flags) (list "-fkeep-static-consts"))
               (list "-fkeep-static-functions" "-fkeep-inline-functions" "-fno-toplevel-reorder" "-fno-ipa-sra" "-fno-ipa-ra" "-fno-ipa-cp"))
             (list "-ffunction-sections" "-fdata-sections")))
 
@@ -56,7 +57,7 @@
   (def header-object! ((cc (list str)) (flags (list str)) (headers (list str)) (names (list str)) (obj str)) -> str (!fs !fs-ro !exec)
     (let ((asm (cat obj ".s")))
       (must-run! (cat "compile headers for " obj)
-        (append cc (append flags (append (keep-flags cc) (append (includes headers) (list "-S" "-x" "c" "/dev/null" "-o" asm))))))
+        (append cc (append flags (append (keep-flags cc flags) (append (includes headers) (list "-S" "-x" "c" "/dev/null" "-o" asm))))))
       (write-file asm (cat (read-file asm) (globals names (if (darwin?) "_" ""))))
       (must-run! (cat "assemble " obj) (append cc (list "-c" asm "-o" obj)))
       obj))

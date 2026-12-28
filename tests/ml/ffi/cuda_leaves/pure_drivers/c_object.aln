@@ -5,6 +5,7 @@
 (module pure_drivers.c_object
   (import binfmt_wire :as w)
   (import elf :as elf)
+  (import ml.cabi_harness :as ch)
   (import result :as r)
   (import sh :as sh)
   (import str :as s)
@@ -20,7 +21,9 @@
   ;; Optimization flags under which static functions keep their code and the C calling convention, whether or not something calls
   ;; them. Clang only does that without optimization.
   (def static-flags ((cc str) (opt str)) -> (list str) !exec
-    (if (clang-p cc) (list "-O0" "-femit-all-decls") (list opt "-fkeep-static-functions" "-fkeep-inline-functions")))
+    (if (clang-p cc)
+      (ch/clang-emit-all-decls-flags (list cc) nil)
+      (list opt "-fkeep-static-functions" "-fkeep-inline-functions")))
 
   ;; Assembler lines that give each alias "NEW=OLD" the address of the static function or variable OLD.
   (def- alias-lines ((aliases (list str)) (us str)) -> str

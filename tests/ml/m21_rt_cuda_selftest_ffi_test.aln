@@ -288,10 +288,10 @@
 ;; Flags that make every private function callable from outside its translation unit, as if its address had been taken, and that
 ;; keep a variable only the suites write from being folded to its initial value. GCC does both at any optimization level. Clang
 ;; only keeps unused functions, so there the runtime is built at -O0, where it changes neither; an unknown compiler gets -O0 alone.
-(def- whitebox-flags ((family str)) -> (list str)
+(def- whitebox-flags ((cc-cmd (list str)) (extra (list str)) (family str)) -> (list str) !exec
   (cond ((s/starts-with family "gcc ")
          (list "-fno-toplevel-reorder" "-fkeep-static-functions" "-fkeep-inline-functions" "-fno-var-tracking" "-Wno-maybe-uninitialized"))
-        ((s/starts-with family "clang ") (list "-O0" "-femit-all-decls"))
+        ((s/starts-with family "clang ") (ch/clang-emit-all-decls-flags cc-cmd extra))
         (t (list "-O0"))))
 
 ;; Preprocessor view of the runtime: the flags shared by its compile and by the macro dump that the bridge evaluates.
@@ -395,7 +395,9 @@
                       (append pp
                               (append (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
                                             "-Wno-unused-variable" "-gdwarf-4" "-fno-eliminate-unused-debug-types")
-                                      (append (whitebox-flags (cc-family cc-cmd cf)) (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" raw)))))))
+                                      (append (whitebox-flags cc-cmd (append pp (list "-Wall" "-Wextra" "-Werror"))
+                                                              (cc-family cc-cmd cf))
+                                              (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" raw)))))))
     (if (and (dump-macros! cc-cmd pp tmp)
              (ch/run-step! "compile alien_ml_rt_lib.c with its test hooks" cmd)
              (share-fns! objcopy raw (sh/path-join tmp "m21_rt_renamed.o") out))
