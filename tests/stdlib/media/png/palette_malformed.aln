@@ -2,134 +2,25 @@
 ;;; The builders and sweeps live by topic under palette_mods/.
 
 (module png.palette_malformed
-  (export test-tiny-3chunk-and-malformed check-pal8-thresholds test-m3b-pal8-and-enc-regressions test-trns-and-subbyte-unpackers test-plte-rgb-final-pixel)
-  (import result :as res)
-  (import deflate :as z)
-  (import png_geom :as pg)
-  (import png_filter :as pf)
-  (import image :as img)
-  (import png :as png)
-  (import media_stdlib_helpers :only (push-be32))
-  (import png.common :only (bytes-of dec-err? err-eq? fill-pat mk-chunk mk-ihdr ok-dec ok-img ok-str png-sig))
+  (export test-tiny-3chunk-and-malformed check-pal8-thresholds test-m3b-pal8-and-enc-regressions
+          test-trns-and-subbyte-unpackers test-plte-rgb-final-pixel)
+  (import png.palette_mods.tiny_malformed :as tiny)
+  (import png.palette_mods.pal8_checks :as pal8)
+  (import png.palette_mods.plte_final_pixel :as plte)
   (import png.palette_mods.trns_unpackers :as tu)
-  (import png.palette_mods.pal8_rows :only (mk-pal8-mixed-rows check-pal8-parity check-pal8-threshold-lanes check-pal8-odd-widths))
-  (import png.palette_mods.enc_patterns :only (check-enc-rt))
 
-  ;; Tests 3-chunk tiny icon fast path parity vs ancillary-chunk path and exact malformed/truncated error messages.
-  (def test-tiny-3chunk-and-malformed () -> bool
-    (let* ((im32 (ok-img (img/image-make 32 32 4 8 (fill-pat (u8-vec-make 4096 0) 0 4096)) "im32"))
-           (p32 (ok-str (png/png-encode im32) "enc32"))
-           ;; Insert a valid gAMA chunk after IHDR to force the general scan-chunks path for exact parity check.
-           (gama (mk-chunk "gAMA" (strbuf-to-str (push-be32 (strbuf-new 4) 45455))))
-           (p32-gama (cat (sub p32 0 33) (cat gama (sub p32 33 (len p32)))))
-           ;; Flip a bit in IHDR CRC (offset 32), IDAT CRC (n-13), IEND CRC (n-1), and add trailing byte.
-           (n (len p32))
-           (bad-ihdr-crc (cat (sub p32 0 32) (cat (bytes-byte (fxxor (byte p32 32) 1)) (sub p32 33 n))))
-           (bad-idat-crc (cat (sub p32 0 (fx- n 13)) (cat (bytes-byte (fxxor (byte p32 (fx- n 13)) 1)) (sub p32 (fx- n 12) n))))
-           (bad-iend-crc (cat (sub p32 0 (fx- n 1)) (bytes-byte (fxxor (byte p32 (fx- n 1)) 1))))
-           (trailing (cat p32 "X"))
-           ;; Valid 3-chunk framing with an invalid scanline filter byte (ft=7) inside IDAT.
-           (bad-flt-raw (bytes-of (list 7 1 2 3 4) (strbuf-new 5)))
-           (bad-flt-png (cat (png-sig)
-                             (cat (mk-chunk "IHDR" (mk-ihdr 1 1 8 6 0))
-                                  (cat (mk-chunk "IDAT" (z/zlib-compress bad-flt-raw)) (mk-chunk "IEND" "")))))
-           (small-lim (img/image-limits 16 16 256 1024))
-           (ok-p32 (match (png/png-decode-image p32)
-                     ((res/Ok im)
-                      (match (png/png-decode-image p32-gama)
-                        ((res/Ok im2) (and (img/image-equal? im im32) (img/image-equal? im im2)))
-                        ((res/Err _) nil)))
-                     ((res/Err _) nil))))
-      (and ok-p32
-           (err-eq? (png/png-decode bad-ihdr-crc) "png: chunk CRC mismatch")
-           (err-eq? (png/png-decode bad-idat-crc) "png: chunk CRC mismatch")
-           (err-eq? (png/png-decode bad-iend-crc) "png: chunk CRC mismatch")
-           (err-eq? (png/png-decode trailing) "png: trailing data after IEND")
-           (err-eq? (png/png-decode bad-flt-png) "png: invalid scanline filter type")
-           (err-eq? (pf/png-decode-direct-u8 (u8-vec-make 6 0) 6 1 1 5) "png: raw scanline length mismatch")
-           (err-eq? (pf/png-decode-direct-str "012345" 1 1 5) "png: raw scanline length mismatch")
-           (err-eq? (pf/png-decode-direct-u8 (u8-vec-make 6 0) 6 2000000 1 1) "png: raw scanline length mismatch")
-           (dec-err? (png/png-decode-opts p32 small-lim)))))
+  ;; Checks tiny three-chunk PNG parity and exact malformed-file errors.
+  (def test-tiny-3chunk-and-malformed () -> bool (tiny/test-tiny-3chunk-and-malformed))
 
-  ;; Covers every palette size, two seven-byte loads, a scalar tail, and out-of-span bytes.
-  (def check-pal8-thresholds ((pn i64)) -> bool
-    (if (fx= pn 256)
-      (pg/palette-span-valid? (u8-vec-make 18 255) 2 17 pn)
-      (let (((row !u8-vec) (u8-vec-fill (u8-vec-make 18 255) 2 15 (fx- pn 1))))
-        (and (pg/palette-span-valid? row 2 17 pn)
-             (check-pal8-threshold-lanes row pn 2)
-             (check-pal8-thresholds (fx+ pn 1))))))
+  ;; Checks palette index bounds for every palette size from pn through 256.
+  (def check-pal8-thresholds ((pn i64)) -> bool (pal8/check-pal8-thresholds pn))
 
-  ;; Verifies Wave M3B regressions: Pal8 odd widths 1..33 + tRNS + all 5 filters, ui840-like multi-flush lazy-ubuf
-  ;; transition (ft=0 flush -> filtered flush), and all choose-adaptive-mode PNG encoder paths with 0-diff roundtrip.
-  (def test-m3b-pal8-and-enc-regressions () -> bool
-    (let* ((rows-ft0 (mk-pal8-mixed-rows 840 180 248 180 0 0 (strbuf-new (fx* 180 841))))
-           ;; Rows 0..159 are ft=0 (exceeding 128 KiB first flush!), rows 160..179 use filters 0..4 (lazy ubuf upgrade!).
-           (rows-mix (mk-pal8-mixed-rows 840 180 256 160 0 0 (strbuf-new (fx* 180 841)))))
-      (and (check-pal8-odd-widths (list 1 2 3 5 7 8 9 15 16 17 23 31 32 33))
-           (check-pal8-parity 840 180 248 nil rows-ft0)
-           (check-pal8-parity 840 180 248 t rows-ft0)
-           (check-pal8-parity 840 180 256 nil rows-mix)
-           (check-pal8-parity 840 180 256 t rows-mix)
-           (check-enc-rt 96 72 3 0)
-           (check-enc-rt 96 72 3 1)
-           (check-enc-rt 96 72 3 2)
-           (check-enc-rt 96 72 4 2)
-           (check-enc-rt 96 72 1 2)
-           (check-enc-rt 96 72 3 3))))
+  ;; Checks palette-8 odd widths, the lazy unfilter upgrade and adaptive encoder round trips.
+  (def test-m3b-pal8-and-enc-regressions () -> bool (pal8/test-m3b-pal8-and-enc-regressions))
 
-  ;; Verifies exact 3-byte RGB palette stores (zero 4th-byte overwrite) at final pixel of width-3 2-bit and
-  ;; across Adam7 3x3 8-bit neighbors on both flat (unpack-plte-row) and paged (unpack-plte8-direct-row) paths.
-  (def test-plte-rgb-final-pixel () -> bool
-    (let* (;; 4-entry non-zero RGB palette for width-3 2-bit RGB (exact 9-byte output buffer; final pixel at offset 6).
-           (plte4-s (bytes-of (list 11 22 33 44 55 66 77 88 99 111 122 133) (strbuf-new 12)))
-           (plte4-v (u8-vec-copy-str (u8-vec-make 12 0) 0 plte4-s))
-           (raw2 (bytes-of (list 0 108) (strbuf-new 2)))
-           (p2-png (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 3 1 2 3 0))
-                        (mk-chunk "PLTE" plte4-s) (mk-chunk "IDAT" (z/zlib-compress raw2)) (mk-chunk "IEND" "")))
-           (im-p2 (png/pngdecoded-image (ok-dec (png/png-decode p2-png) "plte2-rgb-w3")))
-           (exp2 (u8-vec-copy-str (u8-vec-make 9 0) 0 (bytes-of (list 44 55 66 77 88 99 111 122 133) (strbuf-new 9))))
-           (sp2 (pf/make-pngspec 3 1 2 3 0 3 8 'rgb plte4-v 4 nil (u8-vec-make 0 0) -1 -1 -1))
-           (p2-pg (vec (u8-vec-copy-str (u8-vec-make 2 0) 0 raw2)))
-           (ok-p2-pg (match (pf/png-decode-pixels sp2 p2-pg)
-                       ((res/Ok sto)
-                        (and (fx= (u8-vec-len (vec-ref sto 0)) 9) (u8-vec-eq-range (vec-ref sto 0) 0 exp2 0 9)))
-                       ((res/Err _) nil)))
-           ;; 9-entry distinct non-zero RGB palette for Adam7 3x3 8-bit RGB (exact 27-byte output; neighbors tested!).
-           ;; Layout by (x,y): (0,0)=0, (1,0)=1, (2,0)=2, (0,1)=3, (1,1)=4, (2,1)=5, (0,2)=6, (1,2)=7, (2,2)=8.
-           ;; Pass 0: (0,0)=0; Pass 3: (2,0)=2; Pass 4: (0,2)=6,(2,2)=8 (final px @24);
-           ;; Pass 5: (1,0)=1 (left of (2,0)), (1,2)=7 (left of (2,2)); Pass 6: (0,1)=3,(1,1)=4,(2,1)=5 (left of (0,2)).
-           (plte9-s (bytes-of (list 11 12 13 21 22 23 31 32 33
-                                    41 42 43 51 52 53 61 62 63
-                                    71 72 73 81 82 83 91 92 93) (strbuf-new 27)))
-           (plte9-v (u8-vec-copy-str (u8-vec-make 27 0) 0 plte9-s))
-           (a7-raw (bytes-of (list 0 0 0 2 0 6 8 0 1 0 7 0 3 4 5) (strbuf-new 15)))
-           (a7-png (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 3 3 8 3 1))
-                        (mk-chunk "PLTE" plte9-s) (mk-chunk "IDAT" (z/zlib-compress a7-raw)) (mk-chunk "IEND" "")))
-           (im-a7 (png/pngdecoded-image (ok-dec (png/png-decode a7-png) "plte8-a7-3x3-rgb")))
-           (sp-a7 (pf/make-pngspec 3 3 8 3 1 3 8 'rgb plte9-v 9 nil (u8-vec-make 0 0) -1 -1 -1))
-           (a7-pg (vec (u8-vec-copy-str (u8-vec-make 15 0) 0 a7-raw)))
-           (ok-a7-pg (match (pf/png-decode-pixels sp-a7 a7-pg)
-                       ((res/Ok sto)
-                        (and (fx= (u8-vec-len (vec-ref sto 0)) 27) (u8-vec-eq-range (vec-ref sto 0) 0 plte9-v 0 27)))
-                       ((res/Err _) nil)))
-           ;; Paged 8-bit palette OOB index (9 >= 9) must fail closed on unpack-plte8-direct-row.
-           (a7-oob-pg (vec (u8-vec-set (u8-vec-copy-str (u8-vec-make 15 0) 0 a7-raw) 14 9)))
-           ;; Paged 8-bit palette with has-trns = nil ignores a non-empty trns-alpha field (still writes exact 3-byte RGB).
-           (sp-a7-extra-ta (pf/make-pngspec 3 3 8 3 1 3 8 'rgb plte9-v 9 nil (u8-vec-make 9 128) -1 -1 -1))
-           (ok-a7-extra-ta (match (pf/png-decode-pixels sp-a7-extra-ta a7-pg)
-                             ((res/Ok sto)
-                              (and (fx= (u8-vec-len (vec-ref sto 0)) 27) (u8-vec-eq-range (vec-ref sto 0) 0 plte9-v 0 27)))
-                             ((res/Err _) nil))))
-      (and (fx= (u8-vec-len (img/image-bytes im-p2)) 9)
-           (u8-vec-eq-range (img/image-bytes im-p2) 0 exp2 0 9)
-           ok-p2-pg
-           (fx= (u8-vec-len (img/image-bytes im-a7)) 27)
-           (u8-vec-eq-range (img/image-bytes im-a7) 0 plte9-v 0 27)
-           ok-a7-pg
-           ok-a7-extra-ta
-           (err-eq? (pf/png-decode-pixels sp-a7 a7-oob-pg) "png: palette index out of range"))))
+  ;; Checks exact 3-byte palette stores at the final pixel and across Adam7 neighbors.
+  (def test-plte-rgb-final-pixel () -> bool (plte/test-plte-rgb-final-pixel))
+
   ;; Forward tRNS and sub-byte unpacker checks to palette_mods.trns_unpackers.
   (def test-trns-and-subbyte-unpackers () -> bool
-    (tu/test-trns-and-subbyte-unpackers))
-)
+    (tu/test-trns-and-subbyte-unpackers)))

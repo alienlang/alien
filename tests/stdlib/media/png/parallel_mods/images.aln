@@ -1,0 +1,30 @@
+;;; tests/stdlib/media/png/parallel_mods/images.aln -- deterministic gradient and high-entropy noise images for the PNG parallel checks.
+
+(module png.parallel_mods.images
+  (export mk-par-png-img mk-noise-png-img)
+  (import result :as res)
+  (import image :as img)
+
+  ;; Fills a deterministic gradient pixel buffer for PNG parallel tests.
+  (def- fill-par-png ((v !u8-vec) (i i64) (n i64) (seed i64)) -> u8-vec
+    (if (fx>= i n) v
+      (fill-par-png (u8-vec-set v i (fxand (fx+ (fx* i 7) (fx+ (fxshr i 4) (fx* seed 19))) 255)) (fx+ i 1) n seed)))
+
+  ;; Builds a deterministic vertical+horizontal gradient image for PNG parallel parity tests.
+  (def mk-par-png-img ((w i64) (h i64) (ch i64) (depth i64) (seed i64)) -> img/Image
+    (let* ((bpp (fx* ch (fxshr depth 3))) (n (fx* (fx* w h) bpp)))
+      (match (img/image-make w h ch depth (fill-par-png (u8-vec-make n 0) 0 n seed))
+        ((res/Ok im) im) ((res/Err e) (error e)))))
+
+  ;; Fills deterministic xorshift high-entropy noise into !u8-vec for PNG wave-budget regression checks.
+  (def- fill-noise-png! ((v !u8-vec) (i i64) (n i64) (s i64)) -> u8-vec
+    (if (fx>= i n) v
+      (let* ((s1 (fxxor s (fxshr s 12)))
+             (s2 (fxxor s1 (fxshl (fxand s1 1099511627775) 17)))
+             (s3 (fxxor s2 (fxshr s2 25))))
+        (fill-noise-png! (u8-vec-set v i (fxand s3 255)) (fx+ i 1) n (fx+ s3 2654435769)))))
+
+  ;; Builds a deterministic high-entropy RGBA8 noise image for PNG parallel wave-budget parity checks.
+  (def mk-noise-png-img ((w i64) (h i64) (seed i64)) -> img/Image
+    (match (img/image-make w h 4 8 (fill-noise-png! (u8-vec-make (fx* (fx* w h) 4) 0) 0 (fx* (fx* w h) 4) seed))
+      ((res/Ok im) im) ((res/Err e) (error e)))))

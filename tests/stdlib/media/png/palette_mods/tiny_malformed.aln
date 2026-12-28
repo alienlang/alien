@@ -1,0 +1,47 @@
+;;; tests/stdlib/media/png/palette_mods/tiny_malformed.aln -- tiny three-chunk PNG parity and exact malformed-file errors.
+
+(module png.palette_mods.tiny_malformed
+  (export test-tiny-3chunk-and-malformed)
+  (import result :as res)
+  (import deflate :as z)
+  (import png_filter :as pf)
+  (import image :as img)
+  (import png :as png)
+  (import media_stdlib_helpers :only (push-be32))
+  (import png.common :only (bytes-of dec-err? err-eq? fill-pat mk-chunk mk-ihdr ok-img ok-str png-sig))
+
+  ;; Tests 3-chunk tiny icon fast path parity vs ancillary-chunk path and exact malformed/truncated error messages.
+  (def test-tiny-3chunk-and-malformed () -> bool
+    (let* ((im32 (ok-img (img/image-make 32 32 4 8 (fill-pat (u8-vec-make 4096 0) 0 4096)) "im32"))
+           (p32 (ok-str (png/png-encode im32) "enc32"))
+           ;; Insert a valid gAMA chunk after IHDR to force the general scan-chunks path for exact parity check.
+           (gama (mk-chunk "gAMA" (strbuf-to-str (push-be32 (strbuf-new 4) 45455))))
+           (p32-gama (cat (sub p32 0 33) (cat gama (sub p32 33 (len p32)))))
+           ;; Flip a bit in IHDR CRC (offset 32), IDAT CRC (n-13), IEND CRC (n-1), and add trailing byte.
+           (n (len p32))
+           (bad-ihdr-crc (cat (sub p32 0 32) (cat (bytes-byte (fxxor (byte p32 32) 1)) (sub p32 33 n))))
+           (bad-idat-crc (cat (sub p32 0 (fx- n 13)) (cat (bytes-byte (fxxor (byte p32 (fx- n 13)) 1)) (sub p32 (fx- n 12) n))))
+           (bad-iend-crc (cat (sub p32 0 (fx- n 1)) (bytes-byte (fxxor (byte p32 (fx- n 1)) 1))))
+           (trailing (cat p32 "X"))
+           ;; Valid 3-chunk framing with an invalid scanline filter byte (ft=7) inside IDAT.
+           (bad-flt-raw (bytes-of (list 7 1 2 3 4) (strbuf-new 5)))
+           (bad-flt-png (cat (png-sig)
+                             (cat (mk-chunk "IHDR" (mk-ihdr 1 1 8 6 0))
+                                  (cat (mk-chunk "IDAT" (z/zlib-compress bad-flt-raw)) (mk-chunk "IEND" "")))))
+           (small-lim (img/image-limits 16 16 256 1024))
+           (ok-p32 (match (png/png-decode-image p32)
+                     ((res/Ok im)
+                      (match (png/png-decode-image p32-gama)
+                        ((res/Ok im2) (and (img/image-equal? im im32) (img/image-equal? im im2)))
+                        ((res/Err _) nil)))
+                     ((res/Err _) nil))))
+      (and ok-p32
+           (err-eq? (png/png-decode bad-ihdr-crc) "png: chunk CRC mismatch")
+           (err-eq? (png/png-decode bad-idat-crc) "png: chunk CRC mismatch")
+           (err-eq? (png/png-decode bad-iend-crc) "png: chunk CRC mismatch")
+           (err-eq? (png/png-decode trailing) "png: trailing data after IEND")
+           (err-eq? (png/png-decode bad-flt-png) "png: invalid scanline filter type")
+           (err-eq? (pf/png-decode-direct-u8 (u8-vec-make 6 0) 6 1 1 5) "png: raw scanline length mismatch")
+           (err-eq? (pf/png-decode-direct-str "012345" 1 1 5) "png: raw scanline length mismatch")
+           (err-eq? (pf/png-decode-direct-u8 (u8-vec-make 6 0) 6 2000000 1 1) "png: raw scanline length mismatch")
+           (dec-err? (png/png-decode-opts p32 small-lim))))))
