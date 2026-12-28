@@ -1,0 +1,67 @@
+;;; tests/media/exif/fixtures_mods/webp_gif.aln -- Solid VP8L images in still or animated WebP containers, and 1x1 GIF frames.
+
+(module exif.fixtures_mods.webp_gif
+  (import exif.fixtures_mods.bytes :only (rep-str u16le u24le u32le))
+  (export mk-vp8x-webp mk-anim-webp mk-nframe-gif)
+
+  ;; Writes n low bits of val into affine u8-vec starting at bit offset bitpos.
+  (def- put-bits ((v !u8-vec) (bitpos i64) (val i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0)
+      v
+      (let* ((bi (fxshr bitpos 3))
+             (sh (fxand bitpos 7))
+             (bit (fxand val 1))
+             (cur (u8-vec-ref v bi))
+             (nv (if (fx= bit 1) (fxor cur (fxshl 1 sh)) cur)))
+        (put-bits (u8-vec-set v bi nv) (fx+ bitpos 1) (fxshr val 1) (fx- n 1)))))
+
+  ;; Builds raw VP8L chunk payload (excluding 8-byte RIFF chunk header) for a solid w x h RGBA image.
+  (def- mk-vp8l-payload ((w i64) (h i64) (r i64) (g i64) (b i64) (a i64)) -> str
+    (let* (((v0 !u8-vec) (put-bits (put-bits (u8-vec-make 16 0) 0 47 8) 8
+                                   (fxor (fx- w 1) (fxor (fxshl (fx- h 1) 14) (fxshl 1 28))) 32))
+           ((v1 !u8-vec) (put-bits v0 40 0 3))
+           ((v2 !u8-vec) (put-bits v1 43 (fxor 5 (fxshl g 3)) 11))
+           ((v3 !u8-vec) (put-bits v2 54 (fxor 5 (fxshl r 3)) 11))
+           ((v4 !u8-vec) (put-bits v3 65 (fxor 5 (fxshl b 3)) 11))
+           ((v5 !u8-vec) (put-bits v4 76 (fxor 5 (fxshl a 3)) 11))
+           (v6 (put-bits v5 87 1 4)))
+      (bytes-from-tvec v6 0 12)))
+
+  ;; Wraps FourCC + payload into an even-padded RIFF chunk.
+  (def- mk-riff-chunk ((fourcc str) (payload str)) -> str
+    (let ((n (len payload)))
+      (cat fourcc (u32le n) payload (if (fx= (fxand n 1) 1) (bytes-byte 0) ""))))
+
+  ;; Wraps concatenated WebP chunks inside a RIFF/WEBP container.
+  (def- mk-webp-riff ((body str)) -> str
+    (cat "RIFF" (u32le (fx+ 4 (len body))) "WEBP" body))
+
+  ;; Builds a VP8X + VP8L + optional EXIF WebP image (with configurable VP8X flags byte).
+  (def mk-vp8x-webp ((w i64) (h i64) (flags i64) (exif-payload str) (include-exif bool)) -> str
+    (let* ((vp8x (mk-riff-chunk "VP8X" (cat (bytes-byte flags) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                            (u24le (fx- w 1)) (u24le (fx- h 1)))))
+           (vp8l (mk-riff-chunk "VP8L" (mk-vp8l-payload w h 20 40 60 255)))
+           (exif (if include-exif (mk-riff-chunk "EXIF" exif-payload) "")))
+      (mk-webp-riff (cat vp8x vp8l exif))))
+
+  ;; Builds an n-frame animated VP8X WebP with optional EXIF chunk and canvas dimensions (w, h).
+  (def mk-anim-webp ((w i64) (h i64) (nframes i64) (exif-payload str) (has-exif bool)) -> str
+    (let* ((flags (fxor 18 (if has-exif 8 0)))
+           (vp8x (mk-riff-chunk "VP8X" (cat (bytes-byte flags) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                            (u24le (fx- w 1)) (u24le (fx- h 1)))))
+           (anim (mk-riff-chunk "ANIM" (cat (u32le 0) (u16le 0))))
+           (anmf-hdr (cat (u24le 0) (u24le 0) (u24le (fx- w 1)) (u24le (fx- h 1)) (u24le 10) (bytes-byte 0)))
+           (anmf (mk-riff-chunk "ANMF" (cat anmf-hdr (mk-riff-chunk "VP8L" (mk-vp8l-payload w h 10 20 30 255)))))
+           (frames (rep-str anmf nframes (strbuf-new (fx* nframes (len anmf)))))
+           (exif (if has-exif (mk-riff-chunk "EXIF" exif-payload) "")))
+      (mk-webp-riff (cat vp8x anim frames exif))))
+
+  ;; Builds a valid minimal 1x1 GIF89a with nframes frames (1 or 2).
+  (def mk-nframe-gif ((nframes i64)) -> str
+    (let* ((hdr (cat "GIF89a" (u16le 1) (u16le 1) (bytes-byte 128) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-byte 255) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+           (img-blk (cat (bytes-byte 44) (u16le 0) (u16le 0) (u16le 1) (u16le 1) (bytes-byte 0)
+                         (bytes-byte 2) (bytes-byte 2) (bytes-byte 68) (bytes-byte 1) (bytes-byte 0)))
+           (imgs (rep-str img-blk nframes (strbuf-new (fx* nframes (len img-blk))))))
+      (cat hdr imgs (bytes-byte 59)))))

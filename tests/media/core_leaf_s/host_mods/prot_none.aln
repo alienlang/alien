@@ -1,0 +1,52 @@
+;;; tests/media/core_leaf_s/host_mods/prot_none.aln -- Overlap precedence and EXIF bounds driver run with unreadable decode limits.
+
+(module core_leaf_s.host_mods.prot_none
+  (import sh :as sh)
+  (export check-prot-none-precedence)
+
+  ;; Verify Sol M1 precedence: overlapping in/out with mmap(PROT_NONE) limits returns INVALID_ARG without dereferencing limits.
+  (def check-prot-none-precedence ((cc str) (root str) (wd str) (stub str) (obj str) (prof str)) -> i64 (!io !fs !exec)
+    (let* ((inc (sh/path-join root "ext/media_mobile/core"))
+           (core (sh/path-join root "ext/media_mobile/core/amm_core.c"))
+           (src (sh/path-join wd (cat "amm_prot_none_p" prof ".c")))
+           (bin (sh/path-join wd (cat "amm_prot_none_p" prof)))
+           (_ (write-file src
+                (cat "#define _DEFAULT_SOURCE\n"
+                     "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+                     "#include <sys/mman.h>\n#include <unistd.h>\n#include \"amm_core.h\"\n"
+                     "#ifndef MAP_ANONYMOUS\n#define MAP_ANONYMOUS MAP_ANON\n#endif\n"
+                     "int main(void) {\n"
+                     "  long pg = sysconf(_SC_PAGESIZE); size_t sz = (pg > 0) ? (size_t)pg : 4096u;\n"
+                     "  void *bad = mmap(NULL, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+                     "  if (bad == MAP_FAILED) return 90;\n"
+                     "  const AmmLimits *bad_lim = (const AmmLimits *)bad;\n"
+                     "  AmmImage out; amm_image_init(&out); out.width = 0x12345678u;\n"
+                     "  const uint8_t *in = (const uint8_t *)&out;\n"
+                     "  if (amm_decode(in, sizeof(out), bad_lim, &out) != AMM_ERR_INVALID_ARG) return 91;\n"
+                     "  if (out.width != 0x12345678u || strstr(amm_last_error(), \"overlapping\") == NULL) return 92;\n"
+                     "#if AMM_PROFILE >= 1\n"
+                     "  if (amm_decode_region(in, sizeof(out), 0u, 0u, 4u, 4u, bad_lim, &out) != AMM_ERR_INVALID_ARG) return 93;\n"
+                     "  if (out.width != 0x12345678u || strstr(amm_last_error(), \"overlapping\") == NULL) return 94;\n"
+                     "  if (amm_decode_thumbnail(in, sizeof(out), 64u, 64u, bad_lim, &out) != AMM_ERR_INVALID_ARG) return 95;\n"
+                     "  if (out.width != 0x12345678u || strstr(amm_last_error(), \"overlapping\") == NULL) return 96;\n"
+                     "#endif\n"
+                     "  const uint8_t be8[26] = {0x4d,0x4d,0,42, 0,0,0,8, 0,1, 1,0x12,0,3,0,0,0,1,0,8,0,0, 0,0,0,0};\n"
+                     "  if (amm_exif_tiff_orientation(NULL, 16u) != 1u || amm_exif_tiff_orientation(be8, 0u) != 1u) return 97;\n"
+                     "  if (amm_exif_tiff_orientation(be8, sizeof(be8)) != 8u) return 98;\n"
+                     "  uint8_t *big = (uint8_t *)calloc(1u, 70000u);\n"
+                     "  if (big == NULL) return 99;\n"
+                     "  memcpy(big, be8, sizeof(be8));\n"
+                     "  if (amm_exif_tiff_orientation(big, 70000u) != 8u) { free(big); return 100; }\n"
+                     "  big[4] = 0u; big[5] = 1u; big[6] = 0u; big[7] = 0u;\n"
+                     "  memcpy(big + 65536u, be8 + 8u, sizeof(be8) - 8u);\n"
+                     "  if (amm_exif_tiff_orientation(big, 70000u) != 1u) { free(big); return 101; }\n"
+                     "  free(big);\n"
+                     "  (void)munmap(bad, sz); return 0;\n"
+                     "}\n")))
+           (c (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                 (cat "-DAMM_PROFILE=" prof) (cat "-I" inc) (cat "-I" wd)
+                                 core stub src obj "-lpthread" "-o" bin) ""))
+           (e (if (fx= (at c 0) 0) (sh/exec-cmd (list bin) "") (list 1 "" (at c 2)))))
+      (if (fx= (at e 0) 0)
+        0
+        (progn (print-err (cat "[FAIL] PROT_NONE overlap precedence (profile=" prof "):\n" (at e 1) (at e 2))) -1)))))

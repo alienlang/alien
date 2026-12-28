@@ -1,0 +1,40 @@
+;;; tests/media/core_leaf_s/host_mods/layouts.aln -- Public record fields of amm_core.h asserted against the generated leaf layouts.
+
+(module core_leaf_s.host_mods.layouts
+  (import sh :as sh)
+  (import str :as s)
+  (export check-layouts)
+
+  ;; Public C record that a generated layout name describes, or "" for records that never leave amm_core.c.
+  (def- public-record ((name str)) -> str
+    (cond ((equal name "ammlimits") "AmmLimits") ((equal name "ammimage") "AmmImage") ((equal name "ammprobe") "AmmProbe")
+          ((equal name "ammmeta") "AmmMeta") (t "")))
+
+  ;; Turn the generated `typedef struct` bodies into C assertions on the public records: offset and width of every field.
+  (def- layout-asserts ((lines (list str)) (rec str) (gen str) (n i64) (acc str)) -> (values i64 str)
+    (if (null lines)
+      (values n acc)
+      (let* ((cols (s/split-ws (car lines))) (nc (len cols)))
+        (cond
+          ((and (fx= nc 4) (equal (at cols 0) "typedef") (equal (at cols 1) "struct"))
+           (layout-asserts (cdr lines) (public-record (at cols 2)) (at cols 2) n acc))
+          ((and (fx= nc 2) (equal (at cols 0) "}")) (layout-asserts (cdr lines) "" "" n acc))
+          ((and (fx= nc 2) (fx> (len rec) 0))
+           (let ((f (s/replace-all (at cols 1) ";" "")))
+             (layout-asserts (cdr lines) rec gen (fx+ n 1)
+                             (cat acc "_Static_assert(offsetof(" rec ", " f ") == " gen "_OFF_" f " && sizeof(((" rec " *)0)->" f
+                                  ") == sizeof(" (at cols 0) "), \"" rec "." f "\");\n"))))
+          (t (layout-asserts (cdr lines) rec gen n acc))))))
+
+  ;; Check amm_core.h against the layouts the leaf really uses, so a moved, resized or reordered public field cannot build.
+  (def check-layouts ((alien str) (src str) (cc str) (root str) (wd str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((hdr (sh/path-join wd "amm_layouts.h"))
+           (g (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "--caps" "none" "--emit-struct-defs"
+                                 "--emit-header" hdr "--file" src "--out-obj" (sh/path-join wd "amm_layouts.o")) "")))
+      (bind (n asserts) (layout-asserts (if (fx= (at g 0) 0) (s/split-lines (read-file hdr)) nil) "" "" 0 "")
+        (let ((c (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-I"
+                                    (sh/path-join root "ext/media_mobile/core") "-x" "c" "-")
+                              (cat "#include \"amm_core.h\"\n#include \"" hdr "\"\n" asserts))))
+          (if (and (fx= n 35) (fx= (at c 0) 0))
+            (progn (print "[OK] core_leaf_s_test (35 public record fields match the leaf layouts)") 0)
+            (progn (print-err (cat "[FAIL] amm_core.h layout (" (str n) " fields, expected 35):\n" (at g 2) (at c 2))) -1)))))))

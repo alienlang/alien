@@ -1381,7 +1381,19 @@
       "tests/stdlib/media/image_mods/conversions_pnm_tensor.aln"
       "tests/stdlib/media/raster_hostile/regressions_mods/geometry.aln"
       "tests/stdlib/media/raster_hostile/regressions_mods/scan_bounds.aln"
-      "tests/stdlib/media/raster_hostile/regressions_mods/ttf_flags.aln"))
+      "tests/stdlib/media/raster_hostile/regressions_mods/ttf_flags.aln"
+      "tests/game/v10_wasm_simd/decoder_mods/immediates.aln"
+      "tests/game/v10_wasm_simd/decoder_mods/simd_preds.aln"
+      "tests/media/core_leaf_s/host_mods/layouts.aln"
+      "tests/media/core_leaf_s/host_mods/lifecycle.aln"
+      "tests/media/core_leaf_s/host_mods/prot_none.aln"
+      "tests/media/core_leaf_s/host_mods/run.aln"
+      "tests/media/core_leaf_s/host_mods/shared_so.aln"
+      "tests/media/exif/fixtures_mods/bytes.aln"
+      "tests/media/exif/fixtures_mods/frames.aln"
+      "tests/media/exif/fixtures_mods/progressive.aln"
+      "tests/media/exif/fixtures_mods/tiff_jpeg.aln"
+      "tests/media/exif/fixtures_mods/webp_gif.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.
