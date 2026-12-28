@@ -41,10 +41,15 @@
 
 ;; Compiles an app root with its modules from sdk and links it with the double.
 (def- build-app ((cc str) (tmp str) (sdk str) (root str) (exe str)) -> str !exec
-  (let ((o (lambda ((n str)) -> str (cat tmp "/" n))) (probe (s/contains root "sdk_probe")))
-    (alien (append (app-flags) (list "--lib-dir" sdk "--file" root "--out-obj" (cat exe ".o"))))
+  (let ((o (lambda ((n str)) -> str (cat tmp "/" n))) (probe (s/contains root "sdk_probe"))
+        (apic (s/contains root "alienpic_")))
+    (alien (append (app-flags)
+             (append (if apic (list "--lib-dir" (sh/dirname root)) nil)
+               (list "--lib-dir" sdk "--file" root "--out-obj" (cat exe ".o")))))
     (command (list "timeout" "60" cc (o "double.o") (o "data.o") (cat exe ".o") (o "symbols.o") (o "sim-symbols.o") (o "leaf.o") (o "node.o")
-                   (names (if probe "am_touch_sdk_main" "sdk_probe")) "-lpthread" "-lm" "-o" exe))
+                   (cat (names (if probe "am_touch_sdk_main" "sdk_probe"))
+                        (if apic ",--defsym=am_touch_sdk_main=alienpic_ios_main" ""))
+                   "-lpthread" "-lm" "-o" exe))
     exe))
 
 ;; Trace of a run. A run that crashes or hangs leaves its status in the trace.
@@ -100,6 +105,38 @@
   (cat (launch) (lines (list "log: AlienTouch scene failed: class AMUIKitViewController is not linked into the app" "timers 0"
                              "window property missing" "window property replaced" "leaked 0" "exit 3 pools 0"))))
 
+;; AlienPic class setup shared by successful and failed launches.
+(def- alienpic-delegate () -> str
+  (lines (list "AlienPicAppDelegate adopts UIApplicationDelegate"
+                    "AlienPicAppDelegate application:didFinishLaunchingWithOptions: B@:@@"
+                    "AlienPicAppDelegate window @@:"
+                    "AlienPicAppDelegate setWindow: v@:@"
+                    "AlienPicAppDelegate hostController @@:"
+                    "AlienPicAppDelegate setHostController: v@:@"
+                    "class AlienPicAppDelegate : UIResponder"
+                    "UIApplicationMain 2 777 0 AlienPicAppDelegate")))
+
+;; Teardown checks both strong properties after replacing and clearing them.
+(def- alienpic-properties () -> str
+  (lines (list "window property replaced" "window property cleared" "hostController property replaced"
+               "hostController property cleared" "leaked 0" "exit 3 pools 0")))
+
+;; A normal AlienPic launch, even if loading the app module fails.
+(def- alienpic-run ((load (list str))) -> str
+  (cat (alienpic-delegate)
+       (lines (list "controller profile 2 mask 37 slab 1" "AlienPicNativeBridge registerOn: AMUIKitViewController"))
+       (lines load)
+       (lines (list "root view controller set" "window key and visible" "launch returned 1"
+                    "window property set 0.0 0.0 390.0 844.0" "hostController property set"))
+       (alienpic-properties)))
+
+;; A missing Swift bridge fails before creating the window or loading the app.
+(def- no-native-bridge () -> str
+  (cat (alienpic-delegate)
+       (lines (list "log: AlienTouch launch failed: class AlienPicNativeBridge is not linked into the app"
+                    "launch returned 0" "window property missing" "hostController property missing"))
+       (alienpic-properties)))
+
 ;; A run: name, app root, scenario, process arguments and expected trace.
 (struct Case (name str) (root str) (scenario str) (args str) (want str))
 
@@ -130,9 +167,25 @@
     (make-Case "no check asked" "sim_projection" "bundle-counter" "--bench-scroll" (run-of 2 (counter) (report) 3))
     (make-Case "views replaced" "app_reset" "bundle-counter" "--sim-smoke" (run-of 2 (counter) (cons "list replaced" (written)) 3))
     (make-Case "hooks" "sdk_probe" "probe" "" (probe-trace "(31 7)" "(1 0 -1.0)"))
-    (make-Case "hooks on a faulty host" "sdk_probe" "probe faulty" "" (probe-trace "(27 3)" "(0 0 -1.0)"))))
+    (make-Case "hooks on a faulty host" "sdk_probe" "probe faulty" "" (probe-trace "(27 3)" "(0 0 -1.0)"))
+    (make-Case "alienpic bundle" "alienpic_main" "bundle-alienpic" "" (alienpic-run (list "load /app/alienpic.ambc")))
+    (make-Case "alienpic unknown protocol" "alienpic_main" "bundle-alienpic no-protocol" ""
+      (cat "protocol UIApplicationDelegate registered\n" (alienpic-run (list "load /app/alienpic.ambc"))))
+    (make-Case "alienpic no native bridge" "alienpic_main" "bundle-alienpic no-native-bridge" "" (no-native-bridge))
+    (make-Case "alienpic no bundle" "alienpic_main" "" ""
+      (alienpic-run (list "log: AlienPic: module load failed with status -1")))
+    (make-Case "alienpic unreadable" "alienpic_main" "bundle-alienpic unreadable" ""
+      (alienpic-run (list "log: AlienPic: module load failed with status -1")))
+    (make-Case "alienpic bad bytecode" "alienpic_main" "bundle-alienpic bad-bytecode" ""
+      (alienpic-run (list "load /app/alienpic.ambc" "log: AlienPic: module load failed with status -7")))
+    (make-Case "alienpic aot" "alienpic_aot" "bundle-alienpic" ""
+      (alienpic-run (list "register AOT module 4660")))
+    (make-Case "alienpic bad aot" "alienpic_aot" "bad-aot" ""
+      (alienpic-run (list "register AOT module 4660" "log: AlienPic: module load failed with status -5")))
+    (make-Case "alienpic null aot" "alienpic_aot" "bundle-alienpic null-aot" ""
+      (alienpic-run (list "register AOT module 0" "log: AlienPic: module load failed with status -5")))))
 
-;; Path of a root in the sources at sdk.
+;; Path of a root in the sources at sdk or AlienPicApp.
 (def- root-file ((sdk str) (root str)) -> str
   (cat (if (or (equal root "sdk_probe") (equal root "app_reset")) "tests/touch/ios_sdk" sdk) "/" root ".aln"))
 
@@ -185,21 +238,40 @@
     (vec "hooks" "sim_host.aln" "(ffi-write-f64 b 32 x)" "(ffi-write-f64 b 40 x)")
     (vec "hooks on a faulty host" "sim_host.aln" "(and reset (= left 0) " "(and reset ")
     (vec "hooks on a faulty host" "sim_host.aln" "(if clear-2 4 0)" "4")
-    (vec "hooks" "app_scene.aln" "(if clip 2 0)" "0")))
+    (vec "hooks" "app_scene.aln" "(if clip 2 0)" "0")
+    (vec "alienpic bundle" "alienpic_launch.aln" "\"initWithProfile:policyMask:slabConfig:\" 2 37 (s-slab 0) 0" "\"initWithProfile:policyMask:slabConfig:\" 1 37 (s-slab 0) 0")
+    (vec "alienpic bundle" "alienpic_launch.aln" "\"initWithProfile:policyMask:slabConfig:\" 2 37 (s-slab 0) 0" "\"initWithProfile:policyMask:slabConfig:\" 2 33 (s-slab 0) 0")
+    (vec "alienpic bundle" "alienpic_launch.aln" "\"initWithProfile:policyMask:slabConfig:\" 2 37 (s-slab 0) 0" "\"initWithProfile:policyMask:slabConfig:\" 2 37 (s-slab 1) 0")
+    (vec "alienpic bundle" "alienpic_launch.aln" "\"AlienPicNativeBridge\"" "\"AlienPic.AlienPicNativeBridge\"")
+    (vec "alienpic no native bridge" "alienpic_launch.aln" "(o/linked-cls \"AlienPicNativeBridge\")" "(o/cls \"AlienPicNativeBridge\")")
+    (vec "alienpic bundle" "alienpic_launch.aln" "(o/msg bridge \"registerOn:\" controller)\n      (let ((rc (if use-aot\n                  (c-register-aot (o/msg controller \"alienHost\" 0) aot)\n                  (load-bytecode controller))))" "(let ((rc (if use-aot\n                  (c-register-aot (o/msg controller \"alienHost\" 0) aot)\n                  (load-bytecode controller))))\n      (o/msg bridge \"registerOn:\" controller)")
+    (vec "alienpic bundle" "alienpic_launch.aln" "(o/set-ref! self \"window\" w)" "t")
+    (vec "alienpic bundle" "alienpic_launch.aln" "(o/set-ref! self \"window\" w)" "(if (= w 0) t (o/set-ref! self \"window\" w))")
+    (vec "alienpic bundle" "alienpic_launch.aln" "(o/set-ref! self \"hostController\" c)" "t")
+    (vec "alienpic bundle" "alienpic_launch.aln" "(o/set-ref! self \"hostController\" c)" "(if (= c 0) t (o/set-ref! self \"hostController\" c))")
+    (vec "alienpic unknown protocol" "alienpic_launch.aln" "\"AlienPicAppDelegate\" \"UIApplicationDelegate\"" "\"AlienPicAppDelegate\" \"UIWindowSceneDelegate\"")
+    (vec "alienpic bad bytecode" "alienpic_launch.aln" "\"AlienPic: module load failed with status \"" "\"AlienPic: load failed \"")
+    (vec "alienpic bad bytecode" "alienpic_launch.aln" "(o/i32-of (o/msg controller \"loadBytecodeData:\" data))" "(o/msg controller \"loadBytecodeData:\" data)")
+    (vec "alienpic null aot" "alienpic_launch.aln" "(if use-aot" "(if (and use-aot (not (= aot 0)))")
+    (vec "alienpic bundle" "alienpic_launch.aln" "(h (ffi-read-f64 b 24))" "(h (ffi-read-f64 b 16))")
+    (vec "alienpic bundle" "alienpic_launch.aln" "(o/release controller)" "0")
+    (vec "alienpic bundle" "alienpic_launch.aln" "(o/pool-pop pool)" "nil")))
 
 ;; The case of a name.
 (def- case-named ((name str) (cs (list Case))) -> Case
   (cond ((null cs) (error (cat "no case " name))) ((equal (Case-name (car cs)) name) (car cs)) (t (case-named name (cdr cs)))))
 
-;; Builds the changed source in a copy of the sdk folder; t if the trace of the case changed too.
+;; Builds the changed source in a copy of the sdk (and AlienPicApp) folder; t if the trace of the case changed too.
 (def- killed ((cc str) (tmp str) (m (vec str))) -> bool (!exec !fs !fs-ro !try)
-  (let* ((dir (cat tmp "/mutant")) (c (case-named (at m 0) (cases))) (file (cat dir "/" (at m 1))))
+  (let* ((dir (cat tmp "/mutant")) (c (case-named (at m 0) (cases)))
+         (apic (s/starts-with (Case-root c) "alienpic_"))
+         (file (cat dir "/" (at m 1))))
     (command (list "rm" "-rf" dir))
-    (command (list "cp" "-R" "ext/touch/ios/sdk" dir))
+    (command (list "cp" "-R" (if apic "examples/alienpic/ios/AlienPicApp" "ext/touch/ios/sdk") dir))
     (let ((old (read-file file)))
       (if (not (s/contains old (at m 2))) (error (cat "mutant text not found in " (at m 1) ": " (at m 2))) nil)
       (sh/write-atomic file (s/replace-all old (at m 2) (at m 3)) 420))
-    (build-app cc tmp dir (root-file dir (Case-root c)) (cat tmp "/mutant-app"))
+    (build-app cc tmp (if apic "ext/touch/ios/sdk" dir) (root-file dir (Case-root c)) (cat tmp "/mutant-app"))
     (not (equal (trace (cat tmp "/mutant-app") (Case-scenario c) (Case-args c)) (Case-want c)))))
 
 ;; Returns the number of mutants that live.
@@ -228,32 +300,55 @@
   (let ((i (s/index-of text (car want)))) (and (not (null i)) (>= i 0) (equal (words (sub text i (+ i 200)) 0 0 (len want)) want))))
 
 ;; sim_host.aln reads the host's operations by slot number from byte 592: 144 words of 4 bytes, a pointer and a padded word come
-;; first. UIKit finds the scene delegate by its name.
+;; first. UIKit and Alien find the scene delegate and the AlienPic bridge by name.
 (def- pins () -> i64 (!fs-ro !io)
   (let* ((c (read-file "ext/touch/ios/am_ios_reconciler.c")) (h (read-file "ext/touch/ios/am_ios_reconciler.h")) (at-host (s/index-of c "struct AmIosHost"))
+         (swift (read-file "examples/alienpic/ios/AlienPicApp/AlienPicNativeViews.swift"))
+         (yml (read-file "examples/alienpic/ios/project.yml"))
          (ok (and (goes-on c (list "W_COUNT" "144")) (not (null at-host))
                   (goes-on (sub c at-host (len c)) (list "struct" "AmIosHost" "_Alignas" "8" "uint32_t" "w" "W_COUNT" "AmApp" "app" "uint32_t" "profile" "AMUIKitOps" "ops"))
                   (in-order h (list "reset_all" "create_view" "destroy_view" "set_root" "insert_child" "remove_child" "move_child" "set_frame"
                                     "set_prop_i32" "set_prop_str" "unset_prop" "bind_tap" "measure_text" "bind_event" "present_stack"
                                     "list_window" "scroll_to" "AMUIKitOps"))
-                  (s/contains (read-file "ext/touch/ios/sdk/Info.plist") "<string>AMSceneDelegate</string>"))))
-    (print (if ok "[OK] host table, struct and Info.plist pins" "[FAIL] host table, struct or Info.plist changed"))
+                  (s/contains (read-file "ext/touch/ios/sdk/Info.plist") "<string>AMSceneDelegate</string>")
+                  (s/contains swift "@objc(AlienPicNativeBridge)\npublic final class AlienPicNativeBridge: NSObject")
+                  (s/contains swift "@MainActor @objc public static func register(on hostController: AMUIKitViewController)")
+                  (s/contains yml "        SWIFT_VERSION: \"5\"\n        ENABLE_DEBUG_DYLIB: NO\n")
+                  (s/contains yml "-Wl,-e,_alienpic_ios_main")
+                  (s/contains yml "$(ALIENPIC_AOT_OBJECT)")
+                  (s/contains yml "alienpic_app_ios_arm64.o")
+                  (s/contains yml "alienpic_app_sim_arm64.o")
+                  (s/contains yml "am_sdk_symbols_ios_arm64.o")
+                  (s/contains yml "am_sdk_symbols_sim_arm64.o"))))
+    (print (if ok "[OK] host table, struct, Info.plist, AlienPic bridge and project.yml pins"
+                  "[FAIL] host table, struct, Info.plist, AlienPic bridge or project.yml changed"))
     (if ok 0 1)))
 
 ;; ---- iOS objects ----
 
-;; Compiles the three app roots for a target and links each one at its own entry point.
+;; Compiles the SDK and AlienPic app roots for a target and links each one at its own entry point.
 (def- ios-objects ((tmp str) (target str) (platform str) (ld (? str))) -> i64 (!exec !io)
   (let ((out (lambda ((n str)) -> str (cat tmp "/" n "-" target))))
     (alien (append (list "--alien-s" "--hidden" "--allow-extern-c" "-O2") (append (ios-flags target) (list "--file" "ext/touch/ios/sdk/sdk_symbols.als" "--out-obj" (out "symbols.o")))))
     (alien (append (list "--alien-s" "--hidden" "--allow-extern-c" "-O2") (append (ios-flags target) (list "--file" "ext/touch/ios/sdk/sdk_sim_symbols.als" "--out-obj" (out "sim-symbols.o")))))
+    (command (list "timeout" "60" "build/alien-run" "--lib-dir" "lib" "examples/touch/emit_arm64.aln"
+                   "examples/alienpic/alienpic.aln" (out "module.o") "alien_touch_aot"
+                   (if (equal platform "ios") "ios" "ios-sim") "ui-v1"))
     (let ((one (lambda ((root str)) -> str
                  (alien (append (app-flags) (append (ios-flags target) (list "--file" (cat "ext/touch/ios/sdk/" root ".aln") "--out-obj" (out root)))))
                  (if (null ld) ""
                    (command (append (list "timeout" "60" ld "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-undefined" "dynamic_lookup"
                                           "-dead_strip" "-e" "_am_touch_sdk_main" "-o" (cat (out root) ".app") (out root) (out "symbols.o"))
-                                    (if (equal root "sim_projection") (list (out "sim-symbols.o")) nil)))))))
-      (one "app_main") (one "app_aot") (one "sim_projection"))
+                                    (if (equal root "sim_projection") (list (out "sim-symbols.o")) nil))))))
+          (apic (lambda ((root str)) -> str
+                  (alien (append (app-flags)
+                           (append (list "--lib-dir" "ext/touch/ios/sdk" "--lib-dir" "examples/alienpic/ios/AlienPicApp")
+                             (append (ios-flags target) (list "--file" (cat "examples/alienpic/ios/AlienPicApp/" root ".aln") "--out-obj" (out root))))))
+                  (if (null ld) ""
+                    (command (append (list "timeout" "60" ld "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-undefined" "dynamic_lookup"
+                                           "-dead_strip" "-e" "_alienpic_ios_main" "-o" (cat (out root) ".app") (out root) (out "symbols.o"))
+                                     (if (equal root "alienpic_aot") (list (out "module.o")) nil)))))))
+      (one "app_main") (one "app_aot") (one "sim_projection") (apic "alienpic_main") (apic "alienpic_aot"))
     (print (cat "[OK] " target " objects" (if (null ld) "" " and entry point link")))
     (if (null ld) 0 (from-library ld tmp target platform (out "app_main") (out "symbols.o")))))
 
@@ -274,8 +369,9 @@
       (sh/with-temp-dir "ios-sdk-app"
         (lambda ((tmp str)) -> i64
           (build-shared tmp)
-          (let ((app (lambda ((root str)) -> str (build-app cc tmp "ext/touch/ios/sdk" (root-file "ext/touch/ios/sdk" root) (cat tmp "/" root)))))
-            (app "app_main") (app "app_aot") (app "sim_projection") (app "app_reset") (app "sdk_probe"))
+          (let ((app (lambda ((root str)) -> str (build-app cc tmp "ext/touch/ios/sdk" (root-file "ext/touch/ios/sdk" root) (cat tmp "/" root))))
+                (apic (lambda ((root str)) -> str (build-app cc tmp "ext/touch/ios/sdk" (root-file "examples/alienpic/ios/AlienPicApp" root) (cat tmp "/" root)))))
+            (app "app_main") (app "app_aot") (app "sim_projection") (app "app_reset") (app "sdk_probe") (apic "alienpic_main") (apic "alienpic_aot"))
           (ios-objects tmp "aarch64-apple-ios" "ios" ld)
           (ios-objects tmp "aarch64-apple-ios-sim" "ios-simulator" ld)
           (if (null ld) (print "[SKIP] iOS entry point link: ld64.lld not found") nil)

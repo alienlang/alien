@@ -1,0 +1,17 @@
+;;; examples/alienpic/ios/AlienPicApp/alienpic_aot.aln -- AlienPic iOS entry point for an embedded AOT module.
+;;; Emit the module with the symbol prefix alien_touch_aot. alienpic_main.aln describes the link.
+
+(import alienpic_launch :as a)
+
+(extern-c c-vtable "alien_touch_aot_get_vtable" () -> c-ptr)
+
+;; application:didFinishLaunchingWithOptions: callback for embedded AOT mode.
+(def- on-launch ((self int) (cmd int) (app int) (options int)) -> bool (!ffi !try)
+  (not (= (a/launch self t (c-vtable)) 0)))
+
+;; Entry point invoked by the iOS dynamic linker.
+(def- app-main ((argc i64) (argv int)) -> i64 !ffi
+  (a/run-app argc argv
+    (ffi-callback on-launch ((self c-ptr) (cmd c-ptr) (app c-ptr) (options c-ptr)) -> bool)))
+
+(export-c "alienpic_ios_main" app-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

@@ -24,7 +24,7 @@
 (extern-c queue "am_sdk_s_main_queue" () -> i64)
 
 ;; State words: pool depth 0, live objects 8, clock 16, turns 24, frames 32, timer context 40 and function 48, timers run
-;; 56, selectors 64, classes 72, autoreleased objects 96, host 136, controller 128, window 120.
+;; 56, selectors 64, classes 72, autoreleased objects 96, window 120, controller 128, host 136.
 (def- g ((p int) (at i64)) -> int !ffi (ffi-read-i64 p at))
 (def- p! ((p int) (at i64) (v int)) -> bool !ffi (progn (ffi-write-i64 p at v) t))
 (def- f ((p int) (at i64)) -> f64 !ffi (ffi-read-f64 p at))
@@ -63,7 +63,9 @@
     (p! c 0 1) (p! c 16 (dup n)) (p! c 24 super) (p! c 32 registered) (p! c 176 (g d 72)) (p! d 72 c) c))
 (def- class-named ((n str)) -> int !ffi
   (let ((c (find-class (g (st-get) 72) n)))
-    (cond ((not (= c 0)) c) ((and (equal n "AMUIKitViewController") (case-p "no-host-class")) 0) ((s/starts-with n "AMApp") 0) ((s/starts-with n "AMScene") 0)
+    (cond ((not (= c 0)) c) ((and (equal n "AMUIKitViewController") (case-p "no-host-class")) 0)
+      ((and (equal n "AlienPicNativeBridge") (case-p "no-native-bridge")) 0)
+      ((s/starts-with n "AMApp") 0) ((s/starts-with n "AMScene") 0) ((equal n "AlienPicAppDelegate") 0)
       (t (make-class n (if (equal n "NSObject") 0 (class-named (super-of n))) 1)))))
 (def- on-class ((n int)) -> int !ffi (class-named (cs n)))
 (def- on-protocol ((n int)) -> int !ffi (if (case-p "no-protocol") 0 (dup (cs n))))
@@ -155,7 +157,10 @@
     ((equal name "alpha") (f! out 0 (f o 80)) 8)
     ((equal name "contentSize") (f! out 0 (f o 192)) (f! out 8 (f64+ (f o 200) (rebase o))) 16)
     ((equal name "contentOffset") (f! out 0 (f o 208)) (f! out 8 (f o 216)) 16)
-    ((equal name "bounds") (ffi-memcpy out (+ o 208) 16) (ffi-memcpy (+ out 16) (+ o 64) 16) 32)
+    ((equal name "bounds")
+     (if (is o "UIScreen")
+       (progn (f! out 0 0.0) (f! out 8 0.0) (f! out 16 390.0) (f! out 24 844.0) 32)
+       (progn (ffi-memcpy out (+ o 208) 16) (ffi-memcpy (+ out 16) (+ o 64) 16) 32)))
     ((equal name "frame") (ffi-memcpy out (+ o 48) 32) (f! out 0 (f64+ (f o 48) (f o 184))) 32)
     ((equal name "convertRect:toView:")
      (if (= (g (g inv 80) 104) 0) 0 (bad "convertRect: target is not the root"))
@@ -189,7 +194,7 @@
       ((equal n "isKindOfClass:") (yes (kind-p (g o 0) (cs (g a 16)))))
       ((equal n "methodSignatureForSelector:") (let ((q (make "NSMethodSignature"))) (p! q 16 a) (auto q)))
       ((is o "NSString") (string-send o n a b c e)) ((is o "NSInvocation") (invocation-send o n a b))
-      ((is o "UIView") (view-send o n a x y w h)) ((is o "UIViewController") (controller-send o n a b))
+      ((is o "UIView") (view-send o n a x y w h)) ((is o "UIViewController") (controller-send o n a b c))
       (t (other-send o n a b)))))
 
 ;; Messages to classes. An allocated controller or window prints nothing until its init.
@@ -201,6 +206,9 @@
       ((equal n "invocationWithMethodSignature:")
        (if (= a 0) (bad "nil method signature") (let ((q (make "NSInvocation"))) (p! q 24 (g a 16)) (auto q))))
       ((or (equal n "processInfo") (equal n "mainBundle") (equal n "defaultCenter")) (auto (make name)))
+      ((and (equal name "UIScreen") (equal n "mainScreen")) (auto (make "UIScreen")))
+      ((and (equal name "AlienPicNativeBridge") (equal n "registerOn:"))
+       (print (cat "AlienPicNativeBridge registerOn: " (if (is a "AMUIKitViewController") "AMUIKitViewController" "invalid"))) 0)
       ((equal n "dataWithContentsOfFile:") (if (case-p "unreadable") 0 (let ((q (make "NSData"))) (p! q 16 (g a 16)) (auto q))))
       (t (bad (cat "class " name " has no " n))))))
 
@@ -245,10 +253,13 @@
     (t (bad (cat "UIView has no " n)))))
 
 ;; The controller holds its view in word 2, scroll view in 3 and error label in 4. Its host is always the double's.
-(def- controller-send ((o int) (n str) (a int) (b int)) -> int (!ffi !io)
+(def- controller-send ((o int) (n str) (a int) (b int) (c int)) -> int (!ffi !io)
   (cond
     ((equal n "initWithPolicyMask:slabConfig:")
      (print (cat "controller mask " (str (mod a 4294967296)) " slab " (str (g b 0)))) (p! o 16 (make "UIView")) o)
+    ((equal n "initWithProfile:policyMask:slabConfig:")
+     (print (cat "controller profile " (str (mod a 4294967296)) " mask " (str (mod b 4294967296)) " slab " (str (g c 0))))
+     (p! o 16 (make "UIView")) o)
     ((equal n "alienHost") (g (st-get) 136)) ((equal n "view") (g o 16)) ((equal n "primaryScrollView") (g o 24))
     ((equal n "loadBytecodeData:") (print (cat "load " (cs (g a 16)))) (dirty-i32 (if (case-p "bad-bytecode") -7 0)))
     ((equal n "showDevErrorHud:")
@@ -282,8 +293,9 @@
 (def- on-frame ((host int)) -> i64 !ffi (if (< (g (st-get) 56) 3) 0 (f64->int (f64 (g (st-get) 32)))))
 (def- on-epoch ((host int)) -> i64 !ffi (if (and (case-p "new-epoch") (> (g (st-get) 24) 50)) 10 9))
 (def- on-aot ((host int) (vtable int)) -> i64 (!ffi !io)
-  (progn (print (cat "register AOT module " (str vtable) (if (= host (g (st-get) 136)) "" " on the wrong host"))) (if (case-p "bad-aot") -5 0)))
-(def- on-vtable () -> int 4660)
+  (progn (print (cat "register AOT module " (str vtable) (if (= host (g (st-get) 136)) "" " on the wrong host")))
+         (if (or (= vtable 0) (case-p "bad-aot")) -5 0)))
+(def- on-vtable () -> int !ffi (if (case-p "null-aot") 0 4660))
 
 ;; ---- Run ----
 
@@ -304,33 +316,68 @@
     (f! (g controller 16) 64 390.0) (f! (g controller 16) 72 800.0)
     (add-subview (g controller 16) v) (p! controller 24 v) (drop v) v))
 
-;; Connects a scene, runs the timers, and lets go of the delegate. Everything it owned must go with it.
-(def- on-app-main ((argc i64) (argv int) (principal int) (delegate int)) -> i64 (!ffi !io)
-  (let* ((d (st-get)) (_m (print (cat "UIApplicationMain " (str argc) " " (str argv) " " (str principal) " " (text delegate))))
-         (cl (class-named "NSObject")) (dc (find-class (g d 72) "AMSceneDelegate")) (self (make "NSObject"))
-         (imp (method dc "scene:willConnectToSession:options:" 0)) (before (g d 8)) (pool (on-push)) (scene (make "UIWindowScene"))
-         (other (make "UIScene")))
-    (if (and (not (= cl 0)) (= (g dc 32) 1)) (p! self 0 dc) nil)
-    (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr) -> void) imp self 0 other 0 0)
-    (print "scene connects")
-    (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr) -> void) imp self 0 scene 0 0)
+;; Round-trip a replacement after releasing the caller's reference, then check that setting nil clears it.
+(def- replace-and-clear ((self int) (dc int) (name str) (setter str) (class str)) -> bool (!ffi !io)
+  (let ((get (method dc name 0)) (set (method dc setter 0)) (v (make class)))
+    (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> void) set self 0 v)
+    (drop v)
+    (print (cat name " property "
+                (if (and (= (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) get self 0) v) (is v class)) "replaced" "not replaced")))
+    (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> void) set self 0 0)
+    (print (cat name " property " (if (= (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) get self 0) 0) "cleared" "not cleared")))))
+
+;; Runs AlienPicAppDelegate through application:didFinishLaunchingWithOptions: and checks stored properties and leaks.
+(def- alienpic-main ((d int) (dc int)) -> i64 (!ffi !io)
+  (let* ((self (make "NSObject"))
+         (imp (method dc "application:didFinishLaunchingWithOptions:" 0))
+         (before (g d 8)) (pool (on-push)))
+    (if (= (g dc 32) 1) (p! self 0 dc) (bad "AlienPicAppDelegate not registered"))
+    (let ((ok (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> bool) imp self 0 0 0)))
+      (print (cat "launch returned " (if ok "1" "0"))))
     (on-pop pool)
-    (print (cat "timers " (str (run-timers))))
-    (let* ((pool-2 (on-push)) (get (method dc "window" 0)) (w (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) get self 0)) (w-2 (make "UIWindow")))
-      (print (cat "window property " (if (is w "UIWindow") "set" "missing")))
-      (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> void) (method dc "setWindow:" 0) self 0 w-2)
-      (drop w-2)
-      (print (cat "window property " (if (= (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) get self 0) w-2) "replaced" "not replaced")))
-      (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> void) (method dc "setWindow:" 0) self 0 0)
-      (drop self) (drop scene) (drop other) (on-pop pool-2))
+    (let* ((pool-2 (on-push))
+           (w (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) (method dc "window" 0) self 0))
+           (hc (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) (method dc "hostController" 0) self 0)))
+      (print (cat "window property " (if (is w "UIWindow")
+                                       (cat "set " (str (f w 48)) " " (str (f w 56)) " " (str (f w 64)) " " (str (f w 72)))
+                                       "missing")))
+      (print (cat "hostController property " (if (is hc "AMUIKitViewController") "set" "missing")))
+      (replace-and-clear self dc "window" "setWindow:" "UIWindow")
+      (replace-and-clear self dc "hostController" "setHostController:" "AMUIKitViewController")
+      (drop self) (on-pop pool-2))
     (print (cat "leaked " (str (- (g d 8) (- before 1)))))
     3))
+
+;; Connects a scene, runs the timers, and lets go of the delegate. Everything it owned must go with it.
+(def- on-app-main ((argc i64) (argv int) (principal int) (delegate int)) -> i64 (!ffi !io)
+  (let* ((d (st-get)) (dname (text delegate))
+         (_m (print (cat "UIApplicationMain " (str argc) " " (str argv) " " (str principal) " " dname))))
+    (if (equal dname "AlienPicAppDelegate")
+      (alienpic-main d (find-class (g d 72) "AlienPicAppDelegate"))
+      (let* ((cl (class-named "NSObject")) (dc (find-class (g d 72) "AMSceneDelegate")) (self (make "NSObject"))
+             (imp (method dc "scene:willConnectToSession:options:" 0)) (before (g d 8)) (pool (on-push)) (scene (make "UIWindowScene"))
+             (other (make "UIScene")))
+        (if (and (not (= cl 0)) (= (g dc 32) 1)) (p! self 0 dc) nil)
+        (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr) -> void) imp self 0 other 0 0)
+        (print "scene connects")
+        (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr) -> void) imp self 0 scene 0 0)
+        (on-pop pool)
+        (print (cat "timers " (str (run-timers))))
+        (let* ((pool-2 (on-push)) (get (method dc "window" 0)) (w (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) get self 0)) (w-2 (make "UIWindow")))
+          (print (cat "window property " (if (is w "UIWindow") "set" "missing")))
+          (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> void) (method dc "setWindow:" 0) self 0 w-2)
+          (drop w-2)
+          (print (cat "window property " (if (= (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) get self 0) w-2) "replaced" "not replaced")))
+          (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> void) (method dc "setWindow:" 0) self 0 0)
+          (drop self) (drop scene) (drop other) (on-pop pool-2))
+        (print (cat "leaked " (str (- (g d 8) (- before 1)))))
+        3))))
 
 ;; Window and controller are found by their association, once the app has set both.
 (def- on-set-ref-seen ((o int) (key int) (v int) (policy int)) -> bool (!ffi !io)
   (let ((d (st-get)))
     (if (and (is v "UIWindow") (= (g d 120) 0)) (p! d 120 v) nil)
-    (if (is v "AMUIKitViewController") (progn (p! d 128 v) (list-view v)) 0)
+    (if (and (is o "AMSceneDelegate") (is v "AMUIKitViewController")) (progn (p! d 128 v) (list-view v)) 0)
     (on-set-ref o key v policy)))
 
 ;; Replaces the measured list, as a full reset of the host does. The old one leaves the window and is freed.
