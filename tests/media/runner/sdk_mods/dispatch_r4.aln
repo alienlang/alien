@@ -1,0 +1,55 @@
+;;; tests/media/runner/sdk_mods/dispatch_r4.aln -- R4 env-dispatch cells and sandbox probe source for the media SDK phase.
+
+(module runner.sdk_mods.dispatch_r4
+  (export r4-env-run r4-sandbox-probe-src)
+  (import codec_parity_driver :as dispatch)
+  (import runner.support :only (timeout-path words terminal-record hex64? show))
+
+  ;; Runs one R4 env-dispatch cell (env-val "" for default AVX2, "2" for SSSE3, "1" for scalar); returns 64-hex digest or "".
+  (def r4-env-run ((bin str) (env-val str)) -> str (!io !fs-ro !exec)
+    (let* ((r (dispatch/run-tier (timeout-path) bin env-val))
+           (rec (terminal-record (at r 1)))
+           (ws (words rec 0 nil)))
+      (if (and (= (at r 0) 0) (fx= (length ws) 2) (equal (nth 0 ws) "MEDIA_R4_SIMD_OK") (hex64? (nth 1 ws)))
+        (nth 1 ws)
+        (progn (print (cat "[FAIL] r4_simd_test env ALIEN_NO_HW_MEDIA=" (if (fx= (len env-val) 0) "<unset>" env-val) " (rc=" (str (at r 0)) ")"))
+               (show (at r 1) (at r 2)) ""))))
+
+  ;; Pure sandbox mode-2 probe source (no !try/!io) testing immutability and metered tap-descriptor fuel.
+  (def r4-sandbox-probe-src () -> str
+    (cat
+      "(def- fill-iota ((i i64) (n i64) (v !i64-vec)) -> i64-vec\n"
+      "  (if (fx>= i n) v (fill-iota (fx+ i 1) n (i64-vec-set v i i))))\n"
+      "(def main-sb-ok () -> str\n"
+      "  (let* ((a (u8-vec-make 64 11))\n"
+      "         (b (u8-vec-make 64 22))\n"
+      "         (orig (u8-vec-make 64 170))\n"
+      "         (r-bop (u8-vec-byte-op 0 orig 0 a 0 b 0 64))\n"
+      "         (lut (u8-vec-make 256 7))\n"
+      "         (r-lut (u8-vec-lut256 orig 0 a 0 lut 64))\n"
+      "         (r-swz (u8-vec-swizzle4 orig 0 a 0 1672 16))\n"
+      "         (r-de (u8-vec-deinterleave orig 0 16 a 0 4 16))\n"
+      "         (r-in (u8-vec-interleave orig 0 r-de 0 16 4 16))\n"
+      "         (r-mc (u8-vec-macc-u8 orig 0 a b a b (i64-vec-from-list (list 0 0 0 0))\n"
+      "                 (i64-vec-from-list (list 2 16 128 128 0 0 1 1 0 0 128 8))))\n"
+      "         (h0 (u8-vec-resample-h (i32-vec-make 16 0) 0 a 0 (i64-vec-from-list (list 0 1 1 2 2 3 3 4))\n"
+      "               (i64-vec-from-list (list 8192 8192 8192 8192 8192 8192 8192 8192))\n"
+      "               (i64-vec-from-list (list 0 2 4 6 8)) (i64-vec-from-list (list 4 4 0 32 6))))\n"
+      "         (v0 (u8-vec-resample-v16 orig 0 h0 4 (i64-vec-from-list (list 0 1)) (i64-vec-from-list (list 8192 8192))\n"
+      "               (i64-vec-from-list (list 0 2)) (i64-vec-from-list (list 1 1 4 0 0 4 0 128 14)))))\n"
+      "    (if (and (fx= (u8-vec-ref orig 0) 170) (fx= (u8-vec-ref orig 15) 170)\n"
+      "             (fx= (u8-vec-ref r-bop 0) 33) (fx= (u8-vec-ref r-lut 0) 7)\n"
+      "             (fx= (u8-vec-ref r-swz 0) 11) (u8-vec-eq-range r-in 0 a 0 64)\n"
+      "             (fx= (u8-vec-ref r-mc 0) 17) (fx>= (u8-vec-ref v0 0) 0))\n"
+      "      \"R4_SB_OK\"\n"
+      "      (error \"R4_SB_FAIL\"))))\n"
+      "(def main-sb-fuel () -> str\n"
+      "  (let* ((ocnt 4096)\n"
+      "         (src (u8-vec-make 16 42))\n"
+      "         (tidx (i64-vec-make ocnt 0))\n"
+      "         (tw (i64-vec-make ocnt 1))\n"
+      "         (toff (fill-iota 0 (fx+ ocnt 1) (i64-vec-make (fx+ ocnt 1) 0)))\n"
+      "         (out (u8-vec-resample-h (i32-vec-make (fx* ocnt 4) 0) 0 src 0 tidx tw toff\n"
+      "                (i64-vec-from-list (list ocnt 4 0 0 0)))))\n"
+      "    (str (i32-vec-ref out 0))))\n"))
+)

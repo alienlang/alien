@@ -1,0 +1,42 @@
+;;; Thin JS prelude observer section for web_sdk_suite/observer.aln.
+
+(module web_sdk_suite.observer_mods.prelude
+  (export js-obs-prelude)
+
+  ;; Thin JS prelude: imports index.mjs via pathToFileURL, loads Pure-Alien fixtures, defines call observers.
+  (def js-obs-prelude () -> str
+    (cat "(async () => {\n"
+         "const fs = await import('node:fs'), path = await import('node:path'), vm = await import('node:vm'), { pathToFileURL } = await import('node:url');\n"
+         "const cfg = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+         "const M = await import(pathToFileURL(cfg.sdkPath).href);\n"
+         "const { AlienMediaError, AlienMediaWasm, encodeWireLimits } = M;\n"
+         "const rd = (d, f) => new Uint8Array(fs.readFileSync(path.join(d, f)));\n"
+         "const decB = rd(cfg.distDir, 'alien_media_decode.wasm'), fullB = rd(cfg.distDir, 'alien_media_full.wasm');\n"
+         "const rgbPx = rd(cfg.fxDir, 'rgb8x4.bin'), rgbaPx = rd(cfg.fxDir, 'rgba8x4.bin'), roiExp = rd(cfg.fxDir, 'roi5x3.bin');\n"
+         "const pngFx = rd(cfg.fxDir, 'png.bin'), webpLlFx = rd(cfg.fxDir, 'webp_ll.bin'), webpVp8Fx = rd(cfg.fxDir, 'webp_vp8.bin');\n"
+         "const jpegFx = rd(cfg.fxDir, 'jpeg.bin'), jpegOri6 = rd(cfg.fxDir, 'jpeg_ori6.bin'), jpegXmp = rd(cfg.fxDir, 'jpeg_xmp.bin'), j258 = rd(cfg.fxDir, 'jpeg_258.bin');\n"
+         "const allB = (buf, p, n, v) => new Uint8Array(buf, p, n).every((b) => b === v);\n"
+         "const u8Eq = (a, b) => a instanceof Uint8Array && b instanceof Uint8Array && a.length === b.length && a.every((v, i) => v === b[i]);\n"
+         "const capErr = (fn) => { try { fn(); return { ok: true, isAmm: false, code: 0, msg: '' }; } catch (e) {\n"
+         "  return { ok: false, isAmm: e instanceof AlienMediaError, code: e instanceof AlienMediaError ? e.code : -999, msg: String(e?.message || e) }; } };\n"
+         "const capTrap = (prof, pf, cf, ex = {}) => {\n"
+         "  const s = new AlienMediaWasm(prof ? fullB : decB, { expectedProfile: prof, ...ex });\n"
+         "  s._exports = pf(s._exports);\n"
+         "  return { r1: capErr(() => cf(s)), trapped: s.trapped, disposed: s.disposed, r2: capErr(() => s.decode(pngFx)) };\n"
+         "};\n"
+         "const surf = (bytes) => {\n"
+         "  const mod = new WebAssembly.Module(bytes), exps = WebAssembly.Module.exports(mod), inst = new WebAssembly.Instance(mod, {}), e = inst.exports;\n"
+         "  const initRc = Number(e.alien_lib_init()), prof = Number(e.amm_profile_level()), sp = Number(e.alien_wasm_alloc(128)) >>> 0;\n"
+         "  return { inst, obs: { imports: WebAssembly.Module.imports(mod).length,\n"
+         "    kindsOk: exps.every((x) => x.kind === (x.name === 'memory' ? 'memory' : 'function')),\n"
+         "    names: exps.map((x) => x.name).sort(), initRc, prof,\n"
+         "    gcArity: typeof e.alien_gc_stats === 'function' ? e.alien_gc_stats.length : -1,\n"
+         "    gcRc: Number(e.alien_gc_stats(sp)), gcNullRc: Number(e.alien_gc_stats(0)) } };\n"
+         "};\n"
+         "const sDec = surf(decB), sFull = surf(fullB), fullSdk = new AlienMediaWasm(fullB, { expectedProfile: 1 });\n"
+         "const ePng = fullSdk.encode(rgbaPx, 8, 4, M.AMM_PIX_RGBA8, M.AMM_FMT_PNG, 75);\n"
+         "const eWll = fullSdk.encode(rgbaPx, 8, 4, M.AMM_PIX_RGBA8, M.AMM_FMT_WEBP_LL, 75);\n"
+         "const eVp8 = fullSdk.encode(rgbPx, 8, 4, M.AMM_PIX_RGB8, M.AMM_FMT_WEBP_VP8, 75);\n"
+         "const eJpg = fullSdk.encode(rgbPx, 8, 4, M.AMM_PIX_RGB8, M.AMM_FMT_JPEG, 85);\n"
+         "const encFx = { pngLen: ePng.length, pngM0: ePng[0], pngM1: ePng[1], wllLen: eWll.length, vp8Len: eVp8.length, jpgLen: eJpg.length, jpgM0: eJpg[0], jpgM1: eJpg[1] };\n"))
+)

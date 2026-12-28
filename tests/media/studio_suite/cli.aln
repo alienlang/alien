@@ -1,0 +1,47 @@
+;;; tests/media/studio_suite/cli.aln -- Argument parsing, CLI checks, and engine selection for studio_suite.aln.
+
+(module studio_suite.cli
+  (export parse-args check-cli find-engine)
+  (import sh :as sh)
+  (import str :as s)
+  (import web_test_helpers :as h)
+  (import studio_suite.support :only (chk))
+
+  ;; Parse arguments into (engine-or-nil out-dir-or-nil error-or-nil): --engine BIN and OUT_DIR in any order, each at most
+  ;; once, and nothing else.
+  (def parse-args ((args (list str)) (eng (? str)) (dist (? str))) -> (list (? str))
+    (cond
+      ((null args) (list eng dist nil))
+      ((equal (car args) "--engine")
+       (cond ((not (null eng)) (list eng dist "--engine given twice"))
+             ((or (null (cdr args)) (equal (car (cdr args)) "") (s/starts-with (car (cdr args)) "-")) (list eng dist
+                                                                                                            "--engine needs a path"))
+             (t (parse-args (cdr (cdr args)) (car (cdr args)) dist))))
+      ((or (equal (car args) "") (s/starts-with (car args) "-")) (list eng dist (cat "unknown argument '" (car args) "'")))
+      ((not (null dist)) (list eng dist (cat "unexpected argument '" (car args) "'")))
+      (t (parse-args (cdr args) eng (car args)))))
+
+  ;; Check that parse-args takes the engine in any position and refuses unknown, repeated, extra, and dangling arguments.
+  (def check-cli () -> bool
+    (chk (and (equal (parse-args nil nil nil) (list nil nil nil)) (equal (parse-args (list "d") nil nil) (list nil "d" nil))
+              (equal (parse-args (list "--engine" "/b" "d") nil nil) (list "/b" "d" nil))
+              (equal (parse-args (list "d" "--engine" "/b") nil nil) (list "/b" "d" nil)))
+         "accepted arguments")
+    (check-bad-args (list (list "d" "e") (list "--engine") (list "d" "--engine") (list "--engine" "--x") (list "--bun" "d")
+                          (list "d" "-h")
+                          (list "--engine=/b" "d") (list "--engine" "/a" "--engine" "/b") (list "d" "") (list "--engine" ""))))
+
+  ;; Check that every argument list of argss is refused.
+  (def- check-bad-args ((argss (list (list str)))) -> bool
+    (if (null argss)
+      t
+      (progn (chk (not (null (nth 2 (parse-args (car argss) nil nil))))
+                  (cat "must refuse arguments " (string-join (car argss) " ")))
+             (check-bad-args (cdr argss)))))
+
+  ;; Engine to run: the one named by --engine (nil when it is not an executable), or NODE_BIN, node, or bun.
+  (def find-engine ((eng (? str))) -> (? str) (!fs-ro !exec)
+    (cond ((null eng) (or (h/resolve-node-bin nil) (sh/which "bun")))
+          ((and (sh/file-p eng) (sh/exec-p eng)) (sh/abs-path eng))
+          (t (sh/which eng))))
+)

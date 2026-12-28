@@ -1,0 +1,22 @@
+;;; tests/media/studio_suite/xmp.aln -- Large-XMP PNG fixture builder for studio_suite.aln.
+
+(module studio_suite.xmp
+  (export xmp-png)
+  (import archive_crc :as crc)
+  (import image :as img)
+  (import png :as png)
+  (import result :as res)
+  (import str :as s)
+
+  ;; Big-endian u32 bytes of v.
+  (def- be32 ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand v 255))))
+
+  ;; An 8x8 PNG with an uncompressed "XML:com.adobe.xmp" iTXt chunk holding xmp right after IHDR.
+  (def xmp-png ((xmp str)) -> str
+    (let* ((im (match (img/image-make 8 8 3 8 (u8-vec-make 192 90)) ((res/Ok x) x) ((res/Err e) (error e))))
+           (png (match (png/png-encode im) ((res/Ok x) x) ((res/Err e) (error e))))
+           (body (cat "iTXtXML:com.adobe.xmp" (s/repeat (bytes-byte 0) 5) xmp)))
+      (cat (sub png 0 33) (be32 (fx- (len body) 4)) body (be32 (crc/crc32 body)) (sub png 33 (len png)))))
+)

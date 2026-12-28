@@ -2435,7 +2435,16 @@
       "tests/media/run_media_mods/args.aln"
       "tests/media/run_media_mods/execution.aln"
       "tests/media/run_media_mods/registry.aln"
-      "tests/media/run_media_mods/reporting.aln"))
+      "tests/media/run_media_mods/reporting.aln"
+      "tests/media/runner/hygiene_mods/scanner_kw.aln"
+      "tests/media/runner/hygiene_mods/scanner_scan.aln"
+      "tests/media/runner/sdk_mods/dispatch_r4.aln"
+      "tests/media/runner/sdk_mods/dispatch_r5.aln"
+      "tests/media/studio_suite/cli.aln"
+      "tests/media/studio_suite/engine.aln"
+      "tests/media/studio_suite/xmp.aln"
+      "tests/media/web_sdk_suite/observer_mods/prelude.aln"
+      "tests/media/web_sdk_suite/observer_mods/raw.aln"))
 
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list

@@ -1,0 +1,67 @@
+;;; tests/media/runner/hygiene_mods/scanner_scan.aln -- Single-pass definition span scanner for the line cap.
+
+(module runner.hygiene_mods.scanner_scan
+  (export longest-def-scan)
+  (import runner.hygiene_mods.scanner_kw :only (tok-delim? def-kw-at?))
+
+  ;; True iff '|' at index i starts a quoted symbol token (after BOF, delimiter, ',@', or end of a quoted token).
+  (def- bar-open? ((src str) (i i64) (le i64)) -> bool
+    (or (fx= i 0) (fx= i le) (tok-delim? (byte src (fx- i 1)))
+        (and (fx>= i 2) (fx= (byte src (fx- i 1)) 64) (fx= (byte src (fx- i 2)) 44))))
+
+  ;; Extracts up to 40 chars of a definition header starting at pos (stopping at newline) for error reporting.
+  (def- def-snippet ((src str) (pos i64) (n i64) (i i64)) -> str
+    (if (or (fx>= i n) (fx>= (fx- i pos) 40) (fx= (byte src i) 10))
+      (sub src pos i)
+      (def-snippet src pos n (fx+ i 1))))
+
+  ;; True iff '.' at index i starts a bare-dot token (preceded by whitespace, ')', or end of a quoted token).
+  (def- bare-dot? ((src str) (i i64) (le i64)) -> bool
+    (and (fx> i 0)
+         (or (fx= i le) (let ((p (byte src (fx- i 1))))
+                          (or (fx= p 32) (fx= p 9) (fx= p 10) (fx= p 13) (fx= p 41))))))
+
+  ;; Single-pass paren-depth scanner returning "" when every top-level/module/impl definition in src is <= 150 lines.
+  ;; delim is 0 outside quoted tokens, 34 inside "..." strings, and 124 inside |...| quoted symbols; spliced tracks dotted-tail '('.
+  (def longest-def-scan ((src str) (i i64) (n i64) (line i64) (depth i64) (delim i64) (esc bool)
+                           (in-cmt bool) (le i64) (spliced (list bool)) (adot bool)
+                           (d-start i64) (d-depth i64) (d-name str)) -> str
+    (if (fx>= i n)
+      (if (and (fx>= d-start 0) (fx> (fx- line d-start) 149))
+        (cat d-name " spans " (str (fx+ 1 (fx- line d-start))) " lines")
+        "")
+      (let ((b (byte src i)))
+        (cond
+          (in-cmt (longest-def-scan src (fx+ i 1) n (if (fx= b 10) (fx+ line 1) line) depth 0 nil (not (fx= b 10)) le spliced adot d-start d-depth d-name))
+          ((not (fx= delim 0))
+           (let ((closed (and (not esc) (fx= b delim))))
+             (longest-def-scan src (fx+ i 1) n (if (fx= b 10) (fx+ line 1) line) depth
+                               (if closed 0 delim) (and (not esc) (fx= b 92)) nil (if closed (fx+ i 1) le) spliced nil d-start d-depth d-name)))
+          ((fx= b 59) (longest-def-scan src (fx+ i 1) n line depth 0 nil t le spliced adot d-start d-depth d-name))
+          ((fx= b 34) (longest-def-scan src (fx+ i 1) n line depth 34 nil nil le spliced nil d-start d-depth d-name))
+          ((and (fx= b 124) (bar-open? src i le)) (longest-def-scan src (fx+ i 1) n line depth 124 nil nil le spliced nil d-start d-depth d-name))
+          ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+           (longest-def-scan src (fx+ i 1) n (if (fx= b 10) (fx+ line 1) line) depth 0 nil nil le spliced adot d-start d-depth d-name))
+          ((and (fx= b 46) (bare-dot? src i le))
+           (longest-def-scan src (fx+ i 1) n line depth 0 nil nil le spliced t d-start d-depth d-name))
+          ((fx= b 40)
+           (cond
+             (adot
+              (longest-def-scan src (fx+ i 1) n line depth 0 nil nil le (cons t spliced) nil d-start d-depth d-name))
+             ((and (fx< d-start 0) (fx<= depth 2) (def-kw-at? src (fx+ i 1) n))
+              (longest-def-scan src (fx+ i 1) n line (fx+ depth 1) 0 nil nil le (cons nil spliced) nil line depth (def-snippet src i n i)))
+             (t
+              (longest-def-scan src (fx+ i 1) n line (fx+ depth 1) 0 nil nil le (cons nil spliced) nil d-start d-depth d-name))))
+          ((fx= b 41)
+           (if (null spliced)
+             (longest-def-scan src (fx+ i 1) n line 0 0 nil nil le nil nil d-start d-depth d-name)
+             (let* ((nd (if (car spliced) depth (fx- depth 1)))
+                    (rs (cdr spliced)))
+               (if (and (fx>= d-start 0) (fx= nd d-depth))
+                 (let ((span (fx+ 1 (fx- line d-start))))
+                   (if (fx> span 150)
+                     (cat d-name " spans " (str span) " lines")
+                     (longest-def-scan src (fx+ i 1) n line nd 0 nil nil le rs nil -1 -1 "")))
+                 (longest-def-scan src (fx+ i 1) n line nd 0 nil nil le rs nil d-start d-depth d-name)))))
+          (t (longest-def-scan src (fx+ i 1) n line depth 0 nil nil le spliced nil d-start d-depth d-name))))))
+)
