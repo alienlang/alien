@@ -2215,7 +2215,56 @@
   (print "[PASS] 18. str-to-u8-loop & hex-u8-loop next to an unboxed f64 return slot -> 0 fallbacks, complete effects in TV and PGO dumps")
   t)
 
-;; Run all 18 H3 --opt-notes test suites in an isolated temp workspace.
+;; Source with a `proof_killed` fallback in `hot-pwf-kill`, which a macro emits when `macro-p`. The macro
+;; reads a vector literal, so it can only expand in the JIT sandbox. `main` never calls the kernel and returns 0.
+(def- on-sandbox-kill-src ((macro-p bool)) -> str
+  (let* ((x0 (if macro-p ",(at vals 0)" "11")) (x1 (if macro-p ",(at vals 1)" "22"))
+         (kernel (cat "(def " (if macro-p ",nm" "hot-pwf-kill") " ((v !i64-vec) (n i64)) -> !i64-vec !io\n"
+                      "  (let* (((v1 !i64-vec) (i64-vec-set v 0 " x0 "))\n"
+                      "         (_ (side-effect n))\n"
+                      "         ((v2 !i64-vec) (i64-vec-set v1 1 " x1 ")))\n"
+                      "    v2))")))
+    (cat "(def- side-effect ((x i64)) -> i64 !io (progn (print (str x)) x))\n"
+         (if macro-p
+           (cat "(defmacro def-kill (nm) (let ((vals #(11 22))) `" kernel "))\n(def-kill hot-pwf-kill)\n")
+           (cat kernel "\n"))
+         "(def main () -> i64 0)\n")))
+
+;; Build `p` uncached at `-O2` under the fallback gate with report `rep` and the output arguments `extra`.
+(def- on-gate-build ((p str) (rep str) (extra (list str))) -> (list any) !exec
+  (on-exec (append (list "./build/alien" "--file" p "--no-cache" "--no-shake" "-O2" "--fail-on-opt-fallback"
+                         "--json" "--opt-notes-out" rep) extra)))
+
+;; Assert that building `p` trips the gate on `hot-pwf-kill` (exit 2) and leaves no `out` behind.
+(def- on-gate-trips ((p str) (rep str) (out str) (extra (list str)) (what str)) -> bool (!io !fs !exec)
+  (let ((r (on-gate-build p rep extra)))
+    (on-assert (fx= (nth 0 r) 2)
+      (cat what ": expected exit 2, got " (str (nth 0 r)) " stdout=" (nth 1 r) " stderr=" (nth 2 r)))
+    (on-assert (not (on-file-exists out)) (cat what ": exit 2 must not publish an output"))
+    (on-assert (on-contains (read-file rep) "\"reason_code\":\"proof_killed\"") (cat what ": proof_killed reported"))
+    (on-assert (on-contains (read-file rep) "\"name\":\"hot-pwf-kill\"") (cat what ": hot-pwf-kill reported"))))
+
+;; 19. A definition emitted by a sandboxed macro reaches the gate like the same definition written by hand.
+(def- test-sandboxed-macro-gate ((td str)) -> bool (!io !fs !exec)
+  (let* ((p-dir (cat td "/sbm_direct.aln")) (p-mac (cat td "/sbm_macro.aln")) (p-ok (cat td "/sbm_clean.aln"))
+         (out (cat td "/sbm_out")) (rep (cat td "/sbm_rep.json")))
+    (write-file p-dir (on-sandbox-kill-src nil))
+    (write-file p-mac (on-sandbox-kill-src t))
+    (write-file p-ok
+      (cat "(defmacro def-add (nm) (let ((vals #(1 2))) `(def ,nm ((x i64)) -> i64 (fx+ x ,(at vals 0)))))\n"
+           "(def-add bump)\n(def main () -> i64 (fx- (bump 41) 42))\n"))
+    (on-gate-trips p-dir rep out (list "--bin" out) "direct x86-64")
+    (on-gate-trips p-mac rep out (list "--bin" out) "macro x86-64")
+    (on-gate-trips p-mac rep out (list "--target" "aarch64-linux" "--bin" out) "macro aarch64")
+    (on-gate-trips p-mac rep out (list "--out-obj" out) "macro object")
+    (let ((r (on-gate-build p-ok rep (list "--bin" out))))
+      (on-assert (fx= (nth 0 r) 0) (cat "clean sandboxed macro: expected exit 0, got " (str (nth 0 r)) " stdout=" (nth 1 r)))
+      (on-assert (on-file-exists out) "clean sandboxed macro publishes --bin")
+      (on-assert (fx= (nth 0 (on-exec (list out))) 0) "clean sandboxed macro binary runs"))
+    (print "[PASS] 19. sandboxed macro definitions reach --fail-on-opt-fallback on ELF & object routes, clean ones still build")
+    t))
+
+;; Run all 19 H3 --opt-notes test suites in an isolated temp workspace.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((td (on-mktemp))
          (tr (xa-try (lambda ()
@@ -2238,8 +2287,9 @@
                          (test-licm-target-aware-matrix td)
                          (test-budgeted-priv-inline td)
                          (test-licm-unboxed-return-slot td)
+                         (test-sandboxed-macro-gate td)
                          0)))))
     (on-rmrf td)
     (if (eq (at tr 0) 'ok)
-      (progn (print "[OK] opt_notes_test: ALL 18 suites PASSED") 0)
+      (progn (print "[OK] opt_notes_test: ALL 19 suites PASSED") 0)
       (progn (print (cat "[FAIL] opt_notes_test exception: " (str (at tr 1)))) 1))))

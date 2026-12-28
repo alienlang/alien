@@ -249,10 +249,11 @@
 ;; Normalize compiler opt-level tag (`t`, `nil`, `'size`, `'o0`) into canonical schema string (`O2`/`O1`/`Os`/`O0`).
 (def xa-on-opt-str (o2) (cond ((eq o2 'o0) "O0") ((eq o2 'size) "Os") ((eq o2 t) "O2") (t "O1")))
 ;; Reduce committed event stream `ev-rev` + pre-shake forms + surviving `lfuncs` into the complete framed wire payload.
+;; Macros expand outside `xa-try`: a sandboxed macro cannot run inside one, and trapping its error would drop the
+;; generated owners and pass `--fail-on-opt-fallback`. The compile has already checked host stash ops, so they are allowed.
 (def xa-on-finalize-wire (forms uforms0 orig-path lfuncs ev-rev opt-str tgt-str route-str) (!jit !fs-ro !try) (let* ((orig-info (xa-on-load-origins orig-path))
          (exp-pr (cond ((not (null uforms0)) (cons uforms0 nil)) ((xa-umac-has-defmacro-p forms)
-                        (let ((er (xa-try (lambda () (xa-expand-user-macros-ords forms nil nil)))))
-                          (if (eq (at er 0) 'ok) (cons (nth 0 (at er 1)) (nth 2 (at er 1))) (cons forms nil)))) (t (cons forms nil))))
+                        (let ((er (xa-expand-user-macros-ords forms t nil))) (cons (nth 0 er) (nth 2 er)))) (t (cons forms nil))))
          (pre (xa-on-collect-pre-shake forms (car exp-pr) (cdr exp-pr) orig-info)) (s-recs (nth 0 pre)) (src-m0 (nth 1 pre))
          (lib-pfxs (xa-on-lib-mod-prefixes (map-keys src-m0) src-m0 (map))) (src-m (xa-on-fix-lib-pfx-origs (map-keys src-m0) src-m0 lib-pfxs))
          (st0 (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map) 'nid 1) 'ep 0) 'cinc (map)) 'cep (map))

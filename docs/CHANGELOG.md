@@ -11,6 +11,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **`--opt-notes` accepts Apple clang 21 / `ld-27106.1` (Xcode 27.2, [#57](https://github.com/alienlang/alien/issues/57)):** With no inputs this linker
   exits 1 on an undefined `_main`. The probe takes that exact report after a versioned Apple `ld` banner, its build lines and
   its search paths, and refuses anything else. When the probe refuses a linker, the error now gives the reason and the line.
+- `--fail-on-opt-fallback` and `--opt-notes` see definitions emitted by macros that expand in the JIT sandbox, such as
+  one that reads a vector literal. With `--no-cache`, a fallback in such a definition passed the gate with exit 0 and
+  wrote the output. It now exits 2 and writes nothing, like the same definition written by hand.
 - **`alien-ir-verify` accepts the newest builtins:** `fd-fchmod`, `proc-spawn-pgrp` and `proc-kill-pgrp` verify on
   x86-64 and AArch64 when called right after a user function, which was refused as a stale argument register. The
   tracing builtins (`trace-event` and the rest of the 25 `--otel` closures) verify as first-class values. The reference
