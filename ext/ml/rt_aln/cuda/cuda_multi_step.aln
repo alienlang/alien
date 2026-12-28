@@ -1,0 +1,645 @@
+;;; ext/ml/rt_aln/cuda/cuda_multi_step.aln -- Multi-tensor optimizer, multi-table embedding and KV-pool verbs.
+;;;
+;;; This module owns ten names, and the C runtime does not accept every name everywhere. ADAMW_MULTI_STEP and
+;;; ADAMW_AMP_MULTI_STEP are standalone wire verbs and also plan operations. KV_POOL_ALLOC and KV_POOL_APPLY are wire
+;;; verbs only. GRAD_NORM_MULTI, MUON_GNS_MULTI_STEP, ROWWISE_ADAGRAD_MULTI, EMB_BAG_MULTI, EMB_BAG_BWD_MULTI and
+;;; PAGED_ATTN_APPEND are plan operations only, so the wire entry point answers them the way C answers an unknown verb.
+;;; A plan executor resolves the r:, p: and h: references of an operation and passes this module the resulting handles,
+;;; with none kept for an absent optional tensor. The name of this directory should not mislead anyone about the KV
+;;; verbs: C makes both of them CPU-only, and PAGED_ATTN_APPEND writes through KV_POOL_APPLY, so it is a CPU decode
+;;; step as well.
+;;;
+;;; The checks, their order, and the error codes and messages follow ext/ml/alien_ml_rt.c, ext/ml/rt_plan.h and
+;;; ext/ml/rt_ops.h with the leaves they call. A poisoned session refuses every one of the ten names before this module
+;;; reads an argument or calls the driver, and once a request poisons the session no driver call follows. Plan operations
+;;; refuse an external CUDA Graph capture and accept the plan's own, while a standalone AdamW step refuses any capture.
+;;;
+;;; The boundary is worth stating plainly. This file parses, validates every tensor and index, checks read and write
+;;; spans for overlap, sizes every kernel launch down to its last argument, allocates and rolls back the result tensor,
+;;; and decides the whole call sequence. The driver owns what only a live runtime can own: the tensor table, the
+;;; optimizer state registry with its norm rounds and step ceiling, host i32 contents, module loading, descriptor
+;;; packing and staging, the launch or CPU step itself, and the atomic KV commit with its undo buffer. It receives a
+;;; step only after validation has passed, so a driver never re-checks an argument and a bad request never launches.
+;;;
+;;; Hyperparameters stay binary64 from the token to the launch record. Only a kernel parameter that is itself f32
+;;; narrows, and it narrows there, so a beta of 0.99999999 is still below 1 when the validation looks at it.
+;;;
+;;; No closure is stored anywhere. The runtime implements the trait MultiStepDriver, and its instance decides the
+;;; effects, so the tests run a pure mock and a real driver may use FFI. Handles, addresses and counts are exact
+;;; integers, because an address can exceed the 61-bit fixnum range and a product must be computed before anyone
+;;; compares it with a limit. Alien treats 0 as true, so every test on a handle, pointer or count compares with 0.
+
+(module cuda_multi_step
+  (import cuda_multi_step_common :as c)
+  (import cuda_multi_step_kv :as kv)
+  (import cuda_multi_step_launch :as l)
+  (export cuda-multi-step-verb-names cuda-multi-step-owner-tag cuda-multi-step-register-tags!
+          cuda-multi-step-ptx-keys cuda-multi-step-ptx cuda-multi-step-try-dispatch cuda-multi-step-plan-dispatch)
+
+  ;; ---- verb table ----
+
+  ;; The ten verbs of this module.
+  (def cuda-multi-step-verb-names () -> (list str)
+    '("ADAMW_MULTI_STEP" "ADAMW_AMP_MULTI_STEP" "GRAD_NORM_MULTI" "MUON_GNS_MULTI_STEP" "ROWWISE_ADAGRAD_MULTI"
+      "EMB_BAG_MULTI" "EMB_BAG_BWD_MULTI" "KV_POOL_ALLOC" "KV_POOL_APPLY" "PAGED_ATTN_APPEND"))
+
+  ;; The names that a wire request may use, and the names that a plan operation may use. AdamW is in both.
+  (def- wire-verb-p ((verb str)) -> bool
+    (not (null (member verb '("ADAMW_MULTI_STEP" "ADAMW_AMP_MULTI_STEP" "KV_POOL_ALLOC" "KV_POOL_APPLY")))))
+  (def- plan-verb-p ((verb str)) -> bool (null (member verb '("KV_POOL_ALLOC" "KV_POOL_APPLY"))))
+
+  ;; Dispatch tag of this module.
+  (def cuda-multi-step-owner-tag () -> i64 112)
+
+  ;; Adds the ten verbs to a verb map as integer tags. The result is (ok . map), or (err . message) with no map at
+  ;; all when any verb is taken, so the core cannot start with a verb that reaches the wrong module.
+  (def cuda-multi-step-register-tags! ((reg any)) -> any (register reg (cuda-multi-step-verb-names)))
+
+  ;; Adds the verbs that are left, or refuses the first one that is taken.
+  (def- register ((reg any) (vs (list str))) -> any
+    (cond ((null vs) (cons 'ok reg))
+          ((has reg (car vs)) (cons 'err (cat "duplicate verb " (car vs) ": entry " (format-sexp (get reg (car vs))))))
+          (t (register (put reg (car vs) (cuda-multi-step-owner-tag)) (cdr vs)))))
+
+  ;; Module keys that cuda-multi-step-ptx answers.
+  (def cuda-multi-step-ptx-keys () -> (list str) (c/cuda-multi-step-ptx-keys))
+
+  ;; PTX text from its emitter, an (err . message) pair if Muon emission fails, or nil for an unknown key.
+  (def cuda-multi-step-ptx ((key str)) -> any (c/cuda-multi-step-ptx key))
+
+  ;; ---- ADAMW_MULTI_STEP and ADAMW_AMP_MULTI_STEP ----
+
+  ;; True for AdamW hyperparameters: lr, eps and wd at or above 0, and both betas in [0, 1). They are finite already.
+  (def- adamw-hyper-p ((v any)) -> bool
+    (and (c/f64-ge0 (nth 0 v)) (c/f64-unit (nth 1 v)) (c/f64-unit (nth 2 v)) (c/f64-ge0 (nth 3 v)) (c/f64-ge0 (nth 4 v))))
+
+  ;; True for AdamW flags: only bits of 111, and USE_SCALER only with USE_NORM.
+  (def- adamw-flags-p ((flags int)) -> bool
+    (and (c/flags-in flags 111) (not (and (c/flag-p flags 2) (not (c/flag-p flags 1))))))
+
+  ;; The validation error of an AdamW step. Code -4 is a shape mismatch, and every other code an invalid argument.
+  (def- adamw-fail ((verb str) (code int) (ti i64)) -> any
+    (c/fail (if (= code -4) "SHAPE_MISMATCH" "ERR_INVALID_ARG")
+            (cat verb " validation failed (code=" (str code) " tuple=" (str ti) ")")))
+
+  ;; The first failure of one AdamW tuple as a code, or 0. Every tensor shares the first one's element count, the AMP
+  ;; gradient and model are bf16, and a read-only tensor may only be a gradient that stays unzeroed.
+  (def- adamw-tuple-code ((cuda bool) (amp bool) (zg bool) (slots any)) -> int
+    (cond ((not (adamw-dtypes cuda amp slots 0)) -3)
+          ((not (all-numel slots (c/msslot-numel (car slots)))) -4)
+          ((not (adamw-writable slots 0 zg)) -5)
+          (t (adamw-addr-code cuda amp slots 0))))
+
+  ;; True when the tensor at position j of a tuple is bf16, which only AMP has.
+  (def- bf16-at ((amp bool) (j i64)) -> bool (and amp (or (fx= j 1) (fx= j 4))))
+
+  ;; True when each slot is on the session backend with the dtype its position needs.
+  (def- adamw-dtypes ((cuda bool) (amp bool) (slots any) (j i64)) -> bool
+    (or (null slots)
+        (and (eq (c/msslot-cuda (car slots)) cuda) (= (c/msslot-dtype (car slots)) (if (bf16-at amp j) 8 0))
+             (adamw-dtypes cuda amp (cdr slots) (fx+ j 1)))))
+
+  ;; True when every slot has n elements.
+  (def- all-numel ((slots any) (n int)) -> bool
+    (or (null slots) (and (= (c/msslot-numel (car slots)) n) (all-numel (cdr slots) n))))
+
+  ;; True when no written tensor is read-only. The gradient at 1 is written only with ZERO_GRAD.
+  (def- adamw-writable ((slots any) (j i64) (zg bool)) -> bool
+    (or (null slots)
+        (and (not (and (c/ro-p (car slots)) (or (not (fx= j 1)) zg))) (adamw-writable (cdr slots) (fx+ j 1) zg))))
+
+  ;; The first address failure of a tuple, tensor by tensor: -6 for a null address, -7 for a CUDA address without
+  ;; 16-byte alignment (8 bytes for bf16), -8 for bytes that run to 2^64 or past it, or 0. An empty tensor has none.
+  (def- adamw-addr-code ((cuda bool) (amp bool) (slots any) (j i64)) -> int
+    (if (null slots)
+      0
+      (let* ((s (car slots)) (addr (c/msslot-addr s)))
+        (cond ((= (c/msslot-nbytes s) 0) (adamw-addr-code cuda amp (cdr slots) (fx+ j 1)))
+              ((= addr 0) -6)
+              ((and cuda (not (= (mod addr (if (bf16-at amp j) 8 16)) 0))) -7)
+              ((not (c/span-fits addr (c/msslot-nbytes s))) -8)
+              (t (adamw-addr-code cuda amp (cdr slots) (fx+ j 1)))))))
+
+  ;; Adds the spans of a tuple to acc. Every tensor is written but the gradient, which is written only with ZERO_GRAD.
+  (def- adamw-spans ((slots any) (j i64) (zg bool) (acc any)) -> any
+    (if (null slots)
+      acc
+      (adamw-spans (cdr slots) (fx+ j 1) zg (cons (c/span-of (car slots) (or (not (fx= j 1)) zg)) acc))))
+
+  ;; Checks AdamW tuples in order and then their overlap, and returns an error or nil. C reports a range or overlap
+  ;; failure against tuple 0, whichever tuple it found it in.
+  (def- adamw-tuples-err ((cuda bool) (amp bool) (zg bool) (groups any) (ti i64) (verb str) (spans any)) -> any
+    (if (null groups)
+      (if (c/spans-ok spans) nil (adamw-fail verb -8 0))
+      (let ((code (adamw-tuple-code cuda amp zg (car groups))))
+        (if (= code 0)
+          (adamw-tuples-err cuda amp zg (cdr groups) (fx+ ti 1) verb (adamw-spans (car groups) 0 zg spans))
+          (adamw-fail verb code (if (= code -8) 0 ti))))))
+
+  ;; Validates the state and the tuples of an AdamW step, and returns an error or nil.
+  (def- adamw-err ((cuda bool) (amp bool) (flags int) (state c/MsSlot) (groups any) (verb str)) -> any
+    (cond ((and (not cuda) (not (c/cpu-state-p state t))) (adamw-fail verb -1 0))
+          ((and cuda (or (= (c/msslot-addr state) 0) (not (= (mod (c/msslot-addr state) 16) 0)))) (adamw-fail verb -2 0))
+          ((not (c/span-fits (c/msslot-addr state) (c/msslot-nbytes state))) (adamw-fail verb -8 0))
+          (t (adamw-tuples-err cuda amp (c/flag-p flags 8) groups 0 verb (list (c/span-of state t))))))
+
+  ;; Splits xs into groups of n.
+  (def- groups-of ((xs any) (n i64) (acc any)) -> any
+    (if (null xs) (reverse acc) (groups-of (c/drop-n xs n) n (cons (c/take-n xs n) acc))))
+
+  ;; Element count of the first tensor of each group.
+  (def- numels ((groups any)) -> any
+    (if (null groups) nil (cons (c/msslot-numel (car (car groups))) (numels (cdr groups)))))
+
+  ;; Runs a validated AdamW step, with a status tensor for the plan form and none for the standalone wire form.
+  (def- (adamw-run rt !e :where (c/MultiStepDriver rt !e))
+    ((d rt) (verb str) (amp bool) (v any) (flags int) (k int) (hs any) (groups any) (plan bool)) -> (pair any rt) !e
+    (let* ((cuda (c/ms-cuda-p d)) (ls (if cuda (l/adamw-launches amp k (numels groups) (car hs) flags v) nil)))
+      (if (c/err-p ls)
+        (cons ls d)
+        (let ((s (c/make-step cuda verb "cuda-optim" ls nil v (list flags k) hs)))
+          (if plan (c/run-plan-op d s) (c/run-op d s))))))
+
+  ;; Looks up the state and the tensors of an AdamW step, validates them in the C order and runs it: registration,
+  ;; tensors, norm round and step ceiling, launch geometry. The state image is never read before the tensors pass.
+  (def- (adamw-step rt !e :where (c/MultiStepDriver rt !e))
+    ((d rt) (verb str) (amp bool) (v any) (flags int) (k int) (state-h int) (toks any) (plan bool)) -> (pair any rt) !e
+    (let* ((st (c/lookup-opt d state-h)) (hs (if (car st) (c/parse-u64s toks nil) nil)) (stale (cat "stale " verb " handle")))
+      (cond
+        ((null (car st)) (cons (c/fail "ERR_STALE_HANDLE" "stale state handle") (cdr st)))
+        ((null hs) (cons (c/fail "ERR_STALE_HANDLE" stale) (cdr st)))
+        (t (let ((lk (c/lookup-all (cdr st) hs "ERR_STALE_HANDLE" stale nil)))
+             (if (c/err-p (car lk))
+               lk
+               (let* ((cuda (c/ms-cuda-p d)) (reg (c/state-check-if (cdr lk) cuda state-h))
+                      (groups (groups-of (cdr (car lk)) (if amp 5 4) nil))
+                      (e (or (if plan (c/mmap-err (cons (car st) (cdr (car lk)))) nil)
+                             (car reg) (adamw-err cuda amp flags (car st) groups verb))))
+                 (if e
+                   (cons e (cdr reg))
+                   (let ((rd (c/round-check-if (cdr reg) t state-h flags "adamw")))
+                     (if (car rd) rd (adamw-run (cdr rd) verb amp v flags k (cons state-h hs) groups plan)))))))))))
+
+  ;; ADAMW_MULTI_STEP state lr beta1 beta2 eps wd flags K (w grad m v)... and the five-tuple AMP form on the wire. The
+  ;; whole header is parsed before the capture gate, because C does it that way and a malformed request in a capture
+  ;; answers ERR_PARSE. Tuple handles parse after the state lookup, and a bad one reads as a stale handle.
+  (def- (adamw-wire rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (verb str) (args any)) -> (pair any rt) !e
+    (let* ((amp (equal verb "ADAMW_AMP_MULTI_STEP")) (arity (if amp 5 4)) (n (length args))
+           (bad (c/fail "ERR_PARSE" (cat "bad " verb " arguments"))))
+      (if (fx< n (+ 8 arity))
+        (cons bad d)
+        (let* ((state-h (c/parse-u64 (nth 0 args))) (v (c/parse-f64s (c/take-n (cdr args) 5) nil))
+               (flags (c/parse-u64 (nth 6 args))) (k (c/parse-i64 (nth 7 args))))
+          (cond
+            ((or (null state-h) (null v) (null flags) (null k) (< k 1) (> k 512) (not (= n (+ 8 (* arity k))))
+                 (not (adamw-flags-p flags)) (not (adamw-hyper-p v)))
+             (cons bad d))
+            ((and (c/ms-cuda-p d) (c/ms-capturing-p d))
+             (cons (c/fail "ERR_CAPTURE" "standalone multi-tensor AdamW not allowed during capture") d))
+            (t (adamw-step d verb amp v flags k state-h (c/drop-n args 8) nil)))))))
+
+  ;; The parse error of a plan operation that C numbers: -1 for a token count no request can have, -2 for a bad token,
+  ;; and -3 for a missing state.
+  (def- plan-bad ((verb str) (code str)) -> any (c/fail "ERR_PARSE" (cat "bad plan " verb " (code " code ")")))
+
+  ;; The plan form of the two AdamW operations. The plan parser reads the state, the flags, the count and every handle
+  ;; before it looks at a hyperparameter, and all of that happens before the operation can meet a capture.
+  (def- (adamw-plan rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (verb str) (args any)) -> (pair any rt) !e
+    (let* ((amp (equal verb "ADAMW_AMP_MULTI_STEP")) (arity (if amp 5 4)) (n (length args)))
+      (if (or (fx< n (+ 8 arity)) (fx> n (if amp 2571 2059)))
+        (cons (plan-bad verb "-1") d)
+        (let* ((state-h (c/parse-u64 (nth 0 args))) (flags (c/parse-u64 (nth 6 args))) (k (c/parse-i64 (nth 7 args)))
+               (toks (c/drop-n args 8)) (v (c/parse-f64s (c/take-n (cdr args) 5) nil)))
+          (cond
+            ((or (null state-h) (null flags) (null k) (< k 1) (> k 512) (not (= n (+ 8 (* arity k))))
+                 (not (adamw-flags-p flags)) (null (c/parse-u64s toks nil)))
+             (cons (plan-bad verb "-2") d))
+            ((or (null v) (not (adamw-hyper-p v)))
+             (cons (c/fail "ERR_PARSE" (cat "bad plan " verb " hyperparameters")) d))
+            (t (let ((cap (c/plan-capture-err d (cat "plan " verb " does not support external CGRAPH_BEGIN capture"))))
+                 (if cap (cons cap d) (adamw-step d verb amp v flags k state-h toks t)))))))))
+
+  ;; ---- GRAD_NORM_MULTI ----
+
+  ;; The uniform gradient dtype, or nil. Gradients are all f32 or all bf16 on the session backend, with real aligned
+  ;; addresses that do not touch the state.
+  (def- grad-dtype ((cuda bool) (state c/MsSlot) (slots any) (gdt any)) -> any
+    (if (null slots)
+      gdt
+      (let* ((s (car slots)) (dt (c/msslot-dtype s)) (nb (c/msslot-nbytes s)) (addr (c/msslot-addr s))
+             (sb (c/msslot-addr state)) (se (+ sb (c/msslot-nbytes state))))
+        (if (or (not (eq (c/msslot-cuda s) cuda)) (not (c/in-ints '(0 8) dt)) (and (not (null gdt)) (not (= dt gdt)))
+                (and (> nb 0) (or (= addr 0) (not (c/span-fits addr nb))
+                                  (and cuda (not (= (mod addr (if (= dt 8) 8 16)) 0)))
+                                  (and (< addr se) (< sb (+ addr nb))))))
+          nil
+          (grad-dtype cuda state (cdr slots) dt)))))
+
+  ;; GRAD_NORM_MULTI state max_norm flags K grad... The state must be a handle, which the resolved form guarantees.
+  (def- (grad-norm rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (args any)) -> (pair any rt) !e
+    (let ((bad (c/fail "ERR_PARSE" "bad plan GRAD_NORM_MULTI args")) (n (length args)))
+      (if (fx< n 5)
+        (cons bad d)
+        (let* ((state-h (c/parse-u64 (nth 0 args))) (mn (c/parse-f64 (nth 1 args))) (fl (c/parse-u64 (nth 2 args)))
+               (k (c/parse-i64 (nth 3 args))) (hs (c/parse-u64s (c/drop-n args 4) nil)))
+          (cond
+            ((or (null state-h) (null mn) (null fl) (null k) (< k 1) (> k 512) (not (= n (+ 4 k)))
+                 (not (c/flags-in fl 3)) (not (c/f64-ge0 mn)) (not (c/f32-finite (c/f32-cast mn))))
+             (cons bad d))
+            ((null hs) (cons (c/fail "ERR_PARSE" "bad multi-op table") d))
+            (t (let ((cap (c/plan-capture-err d "requires plan capture")))
+                 (if cap (cons cap d) (grad-norm-step d state-h mn fl k hs)))))))))
+
+  ;; Looks up the state and the gradients of a norm, validates them and runs it.
+  (def- (grad-norm-step rt !e :where (c/MultiStepDriver rt !e))
+    ((d rt) (state-h int) (mn int) (fl int) (k int) (hs any)) -> (pair any rt) !e
+    (let ((st (c/lookup-opt d state-h)) (cuda (c/ms-cuda-p d)))
+      (cond
+        ((null (car st)) (cons (c/fail "ERR_STALE_HANDLE" "stale state") (cdr st)))
+        ((c/mmap-err (list (car st))) (cons (c/mmap-err (list (car st))) (cdr st)))
+        ((and (not cuda) (not (c/cpu-state-p (car st) t)))
+         (cons (c/fail "ERR_INVALID_ARG" "CPU state must be writable f32[64]") (cdr st)))
+        (t (let* ((s (c/state-check-if (cdr st) cuda state-h))
+                  (lk (if (car s) s (c/lookup-all (cdr s) hs "ERR_STALE_HANDLE" "stale grad" nil))))
+             (if (c/err-p (car lk))
+               lk
+               (let* ((slots (cdr (car lk))) (gdt (grad-dtype cuda (car st) slots nil)))
+                 (if (or (c/mmap-err slots) (null gdt))
+                   (cons (or (c/mmap-err slots) (c/fail "ERR_INVALID_ARG" "invalid/mixed/aliased grad")) (cdr lk))
+                   (let ((ls (if cuda (l/gnorm-launches (= gdt 8) k (numels (groups-of slots 1 nil)) state-h fl mn) nil)))
+                     (if (c/err-p ls)
+                       (cons ls (cdr lk))
+                       (c/run-plan-op (cdr lk) (c/make-step cuda "GRAD_NORM_MULTI" "cuda-optim" ls nil (list mn)
+                                                            (list fl k gdt) (cons state-h hs)))))))))))))
+
+  ;; ---- MUON_GNS_MULTI_STEP ----
+
+  ;; True for Muon hyperparameters lr, momentum, step count, eps and wd. Every bound keeps the binary32 value finite,
+  ;; and eps stays normal in it.
+  (def- muon-hyper-p ((v any)) -> bool
+    (and (c/f64-between (nth 0 v) 0.0 1.0e38) (c/f64-unit (nth 1 v)) (not (null (ns-steps (nth 2 v))))
+         (c/f64-between (nth 3 v) 1.0e-37 1.0e38) (c/f64-between (nth 4 v) 0.0 1.0e38)))
+
+  ;; The Newton-Schulz step count of a bit pattern, or nil unless it is a whole binary64 from 1 to 12.
+  (def- ns-steps ((b int)) -> any
+    (if (c/f64-between b 1.0 12.0) (let ((n (f64->int (bits->f64 b)))) (if (= (f64->bits (f64 n)) b) n nil)) nil))
+
+  ;; The first failure of one Muon tensor as a code, or 0: -3 dtype, -2 element count, -4 a read-only tensor that would
+  ;; be written or the wrong backend, -5 a null or misaligned address, and -2 for too few bytes behind it.
+  (def- muon-slot-code ((cuda bool) (s c/MsSlot) (dt int) (n int) (write bool)) -> int
+    (let ((es (c/dtype-size dt)) (addr (c/msslot-addr s)))
+      (cond ((not (= (c/msslot-dtype s) dt)) -3)
+            ((not (= (c/msslot-numel s) n)) -2)
+            ((or (and write (c/ro-p s)) (not (eq (c/msslot-cuda s) cuda))) -4)
+            ((or (= addr 0) (not (= (mod addr es) 0))) -5)
+            ((or (< (c/msslot-nbytes s) (* n es)) (not (c/span-fits addr (* n es)))) -2)
+            (t 0))))
+
+  ;; The first nonzero code of a list, or 0.
+  (def- first-code ((xs any)) -> int (cond ((null xs) 0) ((= (car xs) 0) (first-code (cdr xs))) (t (car xs))))
+
+  ;; The bytes a Muon tensor of n elements uses, which may be fewer than its slot holds.
+  (def- muon-span ((s c/MsSlot) (n int) (write bool)) -> any
+    (list (c/msslot-addr s) (+ (c/msslot-addr s) (* n (c/dtype-size (c/msslot-dtype s)))) write))
+
+  ;; True when a matrix of r by c fits the tile tables. The parser has bounded each side to [1, 2^30].
+  (def- muon-shape-p ((r int) (c int)) -> bool (<= (* r c) 2147483647))
+
+  ;; The sizing pass that a CUDA session makes over the masters of all tuples before it validates any tensor in full.
+  (def- muon-size-code ((groups any) (dims any)) -> int
+    (if (null groups)
+      0
+      (let* ((s (car (car groups))) (r (car dims)) (c (car (cdr dims))) (n (* r c)))
+        (cond ((not (muon-shape-p r c)) -2)
+              ((not (= (c/msslot-dtype s) 0)) -3)
+              ((or (not (= (c/msslot-numel s) n)) (< (c/msslot-nbytes s) (* n 4))) -2)
+              (t (muon-size-code (cdr groups) (cdr (cdr dims))))))))
+
+  ;; Checks Muon tuples in order and then their overlap, and returns a code or 0. The gradient and the model share f32 or
+  ;; bf16, and a model that is the master itself adds no second span.
+  (def- muon-tuples-code ((cuda bool) (zg bool) (groups any) (dims any) (spans any)) -> int
+    (if (null groups)
+      (if (c/spans-ok spans) 0 -6)
+      (let* ((g (car groups)) (ma (nth 0 g)) (gr (nth 1 g)) (bu (nth 2 g)) (mo (nth 3 g)) (r (car dims))
+             (c (car (cdr dims))) (n (* r c)) (gdt (c/msslot-dtype gr)))
+        (cond
+          ((not (muon-shape-p r c)) -2)
+          ((not (c/in-ints '(0 8) gdt)) -3)
+          (t (let ((code (first-code (list (muon-slot-code cuda ma 0 n t) (muon-slot-code cuda gr gdt n zg)
+                                           (muon-slot-code cuda bu 0 n t) (muon-slot-code cuda mo gdt n t))))
+                   (same (and (= gdt 0) (= (c/msslot-addr mo) (c/msslot-addr ma)))))
+               (if (= code 0)
+                 (muon-tuples-code cuda zg (cdr groups) (cdr (cdr dims))
+                                   (append (list (muon-span ma n t) (muon-span gr n zg) (muon-span bu n t)
+                                                 (if same nil (muon-span mo n t)))
+                                           spans))
+                 code)))))))
+
+  ;; Validates the state and the tuples of a Muon step, and returns a code or 0. An OPTIM_STATE_NEW slot is writable
+  ;; as the state and read-only as anything else. Only a CPU step that consumes the norm round writes the state. A state
+  ;; whose address is null counts as absent, which only flags that need no state allow. over says that the tiles exceed
+  ;; the grid, which a CUDA session finds in the sizing pass and a CPU session after everything else.
+  (def- muon-code ((cuda bool) (fl int) (state any) (groups any) (dims any) (over bool)) -> int
+    (let* ((addr (if state (c/msslot-addr state) 0)) (nb (if state (c/msslot-nbytes state) 0))
+           (writes (and (not cuda) (c/flag-p fl 1) (not (c/flag-p fl 64)))) (size (if cuda (muon-size-code groups dims) 0)))
+      (cond ((and (= addr 0) (c/flag-p fl 33)) -1)
+            ((and (not (= addr 0)) (or (not (= (c/msslot-dtype state) 0)) (c/state-ro-p state)
+                                 (not (eq (c/msslot-cuda state) cuda)) (< nb 256) (not (= (mod addr 8) 0))
+                                 (not (c/span-fits addr nb))))
+             -7)
+            ((not (= size 0)) size)
+            ((and cuda over) -2)
+            (t (first-code (list (muon-tuples-code cuda (c/flag-p fl 8) groups dims
+                                                   (if (not (= addr 0)) (list (c/span-of state writes)) nil))
+                                 (if over -2 0)))))))
+
+  ;; Handles and dimensions of Muon tuples as (handles . dims), or nil for a bad token. Each tuple is four handles
+  ;; and then rows and columns, which the parser already bounds to [1, 2^30].
+  (def- muon-args ((xs any) (hs any) (dims any)) -> any
+    (if (null xs)
+      (cons (reverse hs) (reverse dims))
+      (let* ((t6 (c/take-n xs 6)) (h4 (c/parse-u64s (c/take-n t6 4) nil)) (r (c/parse-i64 (nth 4 t6)))
+             (c (c/parse-i64 (nth 5 t6))))
+        (if (or (null h4) (null r) (null c) (< r 1) (< c 1) (> r 1073741824) (> c 1073741824))
+          nil
+          (muon-args (c/drop-n xs 6) (append (reverse h4) hs) (cons c (cons r dims)))))))
+
+  ;; MUON_GNS_MULTI_STEP state|none lr mom ns_steps eps wd flags K (master grad buf model rows cols)...
+  ;; USE_NORM and LR_FROM_STATE need a state, and the parser refuses none with either flag.
+  (def- (muon rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (args any)) -> (pair any rt) !e
+    (let ((n (length args)) (verb "MUON_GNS_MULTI_STEP"))
+      (if (or (fx< n 14) (fx> n 2571))
+        (cons (plan-bad verb "-1") d)
+        (let* ((state-h (c/parse-opt (nth 0 args))) (v (c/parse-f64s (c/take-n (cdr args) 5) nil))
+               (fl (c/parse-u64 (nth 6 args))) (k (c/parse-i64 (nth 7 args))))
+          (cond
+            ((or (null state-h) (null fl) (null k) (< k 1) (> k 427) (not (= n (+ 8 (* 6 k)))) (not (c/flags-in fl 237)))
+             (cons (plan-bad verb "-2") d))
+            ((and (equal (car args) "none") (c/flag-p fl 33)) (cons (plan-bad verb "-3") d))
+            (t (let ((ta (muon-args (c/drop-n args 8) nil nil)))
+                 (cond
+                   ((null ta) (cons (plan-bad verb "-2") d))
+                   ((or (null v) (not (muon-hyper-p v)))
+                    (cons (c/fail "ERR_PARSE" "bad plan MUON_GNS_MULTI_STEP hyperparameters") d))
+                   (t (let ((cap (c/plan-capture-err d "MUON_GNS_MULTI_STEP requires plan capture")))
+                        (if cap
+                          (cons cap d)
+                          (muon-step d (equal (car args) "none") state-h v fl k (car ta) (cdr ta)))))))))))))
+
+  ;; The error of an invalid Muon step.
+  (def- muon-fail ((code int)) -> any
+    (c/fail "ERR_INVALID_ARG" (cat "MUON_GNS_MULTI_STEP invalid tensors or state slot (code " (str code) ")")))
+
+  ;; Looks up the Muon state and tensors, validates them, and runs the step. A CUDA session checks the norm round with
+  ;; the registration, and a CPU session reads it from the state image once the tensors have passed.
+  (def- (muon-step rt !e :where (c/MultiStepDriver rt !e))
+    ((d rt) (none bool) (state-h int) (v any) (fl int) (k int) (hs any) (dims any)) -> (pair any rt) !e
+    (let* ((st (c/lookup-opt d state-h)) (state (car st)) (cuda (c/ms-cuda-p d)) (norm (c/flag-p fl 1)))
+      (if (or (and (null state) (not none)) (c/mmap-err (list state)))
+        (cons (or (c/mmap-err (list state)) (c/fail "ERR_STALE_HANDLE" "stale state")) (cdr st))
+        (let* ((reg (c/state-check-if (cdr st) (and state cuda) state-h))
+               (rd (if (car reg) reg (c/round-check-if (cdr reg) (and state cuda norm) state-h fl "muon")))
+               (lk (if (car rd) rd (c/lookup-all (cdr rd) hs "ERR_STALE_HANDLE" "MUON_GNS_MULTI_STEP stale handle" nil))))
+          (if (c/err-p (car lk))
+            lk
+            (let* ((steps (ns-steps (nth 2 v))) (ls (l/muon-launches k dims steps state-h))
+                   (code (muon-code cuda fl state (groups-of (cdr (car lk)) 4 nil) dims (null ls))))
+              (if (or (c/mmap-err (cdr (car lk))) (not (= code 0)))
+                (cons (or (c/mmap-err (cdr (car lk))) (muon-fail code)) (cdr lk))
+                (let ((late (c/round-check-if (cdr lk) (and state (not cuda) norm) state-h fl "muon")))
+                  (if (car late)
+                    late
+                    (c/run-plan-op (cdr late)
+                                   (c/make-step cuda "MUON_GNS_MULTI_STEP" "plan-muon" ls nil v
+                                                (append (list fl k steps) dims) (cons state-h hs))))))))))))
+
+  ;; ---- multi-table operations ----
+
+  ;; True when a slot is present on the session backend.
+  (def- backend-p ((cuda bool) (s any)) -> bool (and s (eq (c/msslot-cuda s) cuda)))
+
+  ;; True when a nonempty slot has a real address whose bytes end below 2^64.
+  (def- addr-p ((s c/MsSlot)) -> bool
+    (or (= (c/msslot-nbytes s) 0) (and (> (c/msslot-addr s) 0) (c/span-fits (c/msslot-addr s) (c/msslot-nbytes s)))))
+
+  ;; True when every present slot has a usable address.
+  (def- addrs-p ((slots any)) -> bool
+    (or (null slots) (and (or (null (car slots)) (addr-p (car slots))) (addrs-p (cdr slots)))))
+
+  ;; Looks up every handle of one table and returns ((live . slots) . runtime). C resolves the whole table before it
+  ;; reports a stale handle in it, so this walk does not stop early. The position opt may hold -1 for an absent tensor
+  ;; (the emb-args sentinel for "none"), while an explicit handle 0 there is stale, as it is in C.
+  (def- (lookup-table rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (hs any) (opt i64) (j i64) (live bool) (acc any))
+    -> (pair any rt) !e
+    (if (null hs)
+      (cons (cons live (reverse acc)) d)
+      (let* ((h (car hs)) (none (and (fx= j opt) (= h -1)))
+             (r (c/tensor-slot! d (if none 0 h))))
+        (lookup-table (cdr r) (cdr hs) opt (fx+ j 1) (and live (or none (not (null (car r))))) (cons (car r) acc)))))
+
+  ;; Resolves and checks tables one at a time, so an invalid or stale table ends the request before any later handle is
+  ;; looked up and stamped, and then checks the overlap of all of them. check takes the slots of a table and its
+  ;; dimensions and returns its spans or nil. The result is ((ok . slot-groups) . runtime) or (error . runtime).
+  (def- (check-tables rt !e :where (c/MultiStepDriver rt !e))
+    ((d rt) (name str) (groups any) (opt i64) (dims any) (nd i64) (ti i64) (check any) (spans any) (acc any))
+    -> (pair any rt) !e
+    (if (null groups)
+      (cons (if (c/spans-ok spans) (cons 'ok (reverse acc)) (c/fail "ERR_INVALID_ARG" (cat "overlapping " name " buffers"))) d)
+      (let* ((r (lookup-table d (car groups) opt 0 t nil)) (slots (cdr (car r)))
+             (sp (if (car (car r)) (funcall check slots dims) nil)))
+        (cond ((c/mmap-err slots) (cons (c/mmap-err slots) (cdr r)))
+              ((not (car (car r))) (cons (c/fail "ERR_STALE_HANDLE" (cat "stale " name " handle")) (cdr r)))
+              ((null sp) (cons (c/fail "ERR_INVALID_ARG" (cat "invalid " name " table " (str ti))) (cdr r)))
+              (t (check-tables (cdr r) name (cdr groups) opt (c/drop-n dims nd) nd (fx+ ti 1) check (append sp spans)
+                               (cons slots acc)))))))
+
+  ;; Flattens handle groups in argument order.
+  (def- flat ((groups any)) -> any (if (null groups) nil (append (car groups) (flat (cdr groups)))))
+
+  ;; ---- EMB_BAG_MULTI and EMB_BAG_BWD_MULTI ----
+
+  ;; The spans of one embedding table, or nil for an invalid one. Dims are V, D, L or -1 for every index, B and the
+  ;; mode. The output is writable and f32 for a backward, indices and offsets are i32 or i64, offsets hold at least
+  ;; B + 1 entries, and only a sum may carry weights. V * D and B * D are exact here, so a product that C refuses as an
+  ;; overflow is one that matches no element count.
+  (def- emb-table ((cuda bool) (bwd bool) (slots any) (dims any)) -> any
+    (let* ((s0 (nth 0 slots)) (sv (nth 1 slots)) (so (nth 2 slots)) (sw (nth 3 slots)) (su (nth 4 slots))
+           (v (nth 0 dims)) (dm (nth 1 dims)) (b (nth 3 dims)) (md (nth 4 dims)) (vd (* v dm)) (bd (* b dm)))
+      (if (and (backend-p cuda s0) (backend-p cuda sv) (backend-p cuda so) (backend-p cuda su) (not (c/ro-p su))
+               (c/in-ints '(0 7 8) (c/msslot-dtype s0)) (c/in-ints (if bwd '(0) '(0 7 8)) (c/msslot-dtype su))
+               (c/in-ints '(2 4) (c/msslot-dtype sv)) (c/in-ints '(2 4) (c/msslot-dtype so))
+               (= (c/msslot-numel s0) (if bwd bd vd)) (= (c/msslot-numel su) (if bwd vd bd))
+               (>= (c/msslot-numel sv) (emb-length slots dims)) (> (c/msslot-numel so) b)
+               (or (null sw) (and (= md 0) (backend-p cuda sw) (c/in-ints '(0 7 8) (c/msslot-dtype sw))
+                                  (>= (c/msslot-numel sw) (emb-length slots dims))))
+               (addrs-p slots))
+        (list (c/span-of su t) (c/span-of s0 nil) (c/span-of sv nil) (c/span-of so nil) (if sw (c/span-of sw nil) nil))
+        nil)))
+
+  ;; The index count L of a table, which -1 leaves to the index tensor.
+  (def- emb-length ((slots any) (dims any)) -> int
+    (if (< (nth 2 dims) 0) (c/msslot-numel (nth 1 slots)) (nth 2 dims)))
+
+  ;; The dimensions of all tables with every L resolved, as the descriptor holds them.
+  (def- emb-dims ((groups any) (dims any)) -> any
+    (if (null groups)
+      nil
+      (cons (nth 0 dims) (cons (nth 1 dims) (cons (emb-length (car groups) dims) (cons (nth 3 dims) (cons (nth 4 dims)
+        (emb-dims (cdr groups) (c/drop-n dims 5)))))))))
+
+  ;; Handle groups and dimensions of embedding tables as (groups . dims), or nil for a bad token. Each table is a
+  ;; mode, five handles with weights optional, and then V, D, L and B. Both results build in reverse, which keeps the
+  ;; parse linear in the table count.
+  (def- emb-args ((xs any) (groups any) (dims any)) -> any
+    (if (null xs)
+      (cons (reverse groups) (reverse dims))
+      (let* ((t10 (c/take-n xs 10)) (md (cond ((equal (car t10) "sum") 0) ((equal (car t10) "mean") 1) (t nil)))
+             (h3 (c/parse-u64s (c/take-n (cdr t10) 3) nil)) (hw (if (equal (nth 4 t10) "none") -1 (c/parse-u64 (nth 4 t10))))
+             (ho (c/parse-u64 (nth 5 t10)))
+             (ds (c/parse-i64s (c/drop-n t10 6) nil)))
+        (if (or (null md) (null h3) (null hw) (null ho) (null ds) (< (nth 0 ds) 0) (< (nth 1 ds) 0)
+                (< (nth 2 ds) -1) (< (nth 3 ds) 0))
+          nil
+          (emb-args (c/drop-n xs 10) (cons (append h3 (list hw ho)) groups) (cons md (append (reverse ds) dims)))))))
+
+  ;; EMB_BAG_MULTI K (sum|mean table indices offsets weights|none out V D L B)... and the backward form.
+  (def- (emb rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (verb str) (args any)) -> (pair any rt) !e
+    (let* ((n (length args)) (k (if (fx< n 11) nil (c/parse-i64 (car args)))))
+      (if (or (null k) (< k 1) (> k 192) (not (= n (+ 1 (* 10 k)))))
+        (cons (c/fail "ERR_PARSE" (cat "bad plan " verb " args")) d)
+        (let ((ta (emb-args (cdr args) nil nil)))
+          (if (null ta)
+            (cons (c/fail "ERR_PARSE" "bad multi-op table") d)
+            (let ((cap (c/plan-capture-err d "requires plan capture")))
+              (if cap (cons cap d) (emb-step d verb k (car ta) (cdr ta)))))))))
+
+  ;; Handle groups with the absent-weights sentinel of emb-args replaced by 0, as the step record holds 0 for one.
+  (def- zero-weights ((groups any)) -> any
+    (if (null groups) nil (cons (list (nth 0 (car groups)) (nth 1 (car groups)) (nth 2 (car groups))
+                                      (if (= (nth 3 (car groups)) -1) 0 (nth 3 (car groups))) (nth 4 (car groups)))
+                                (zero-weights (cdr groups)))))
+
+  ;; Validates the tables of an embedding step and runs it. Both directions report as EMB_BAG_MULTI, as they do in C.
+  (def- (emb-step rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (verb str) (k int) (hs any) (dims any))
+    -> (pair any rt) !e
+    (let* ((bwd (equal verb "EMB_BAG_BWD_MULTI")) (cuda (c/ms-cuda-p d))
+           (r (check-tables d "EMB_BAG_MULTI" hs 3 dims 5 0 (lambda (slots ds) (emb-table cuda bwd slots ds)) nil nil)))
+      (if (c/err-p (car r))
+        r
+        (let* ((groups (cdr (car r))) (full (emb-dims groups dims))
+               (atom (and cuda bwd (l/emb-atom-p groups full (c/ms-deterministic-p (cdr r)))))
+               (ls (if cuda (l/emb-launches bwd atom k groups full) nil)))
+          (if (c/err-p ls)
+            (cons ls (cdr r))
+            (c/run-plan-op (cdr r) (c/make-step cuda verb "plan-ops-multi" ls (if atom (l/emb-fills hs full) nil) nil
+                                                (cons k full) (flat (zero-weights hs)))))))))
+
+  ;; ---- ROWWISE_ADAGRAD_MULTI ----
+
+  ;; The spans of one rowwise table, or nil for an invalid one. Weights are f32, or f16 with stochastic rounding, and
+  ;; the accumulator holds one f32 per row.
+  (def- rwad-table ((cuda bool) (flags int) (slots any) (dims any)) -> any
+    (let* ((w (nth 0 slots)) (g (nth 1 slots)) (a (nth 2 slots)) (v (car dims)) (vd (* v (nth 1 dims))))
+      (if (and (backend-p cuda w) (backend-p cuda g) (backend-p cuda a)
+               (= (c/msslot-dtype w) (if (c/flag-p flags 2) 7 0)) (not (c/ro-p w))
+               (= (c/msslot-dtype g) 0) (= (c/msslot-dtype a) 0) (not (c/ro-p a))
+               (= (c/msslot-numel w) vd) (= (c/msslot-numel g) vd) (= (c/msslot-numel a) v) (addrs-p slots))
+        (list (c/span-of w t) (c/span-of a t) (c/span-of g nil))
+        nil)))
+
+  ;; Handle groups and dimensions of rowwise tables as (groups . dims), or nil for a bad token, built like emb-args.
+  (def- rwad-args ((xs any) (groups any) (dims any)) -> any
+    (if (null xs)
+      (cons (reverse groups) (reverse dims))
+      (let* ((t5 (c/take-n xs 5)) (h3 (c/parse-u64s (c/take-n t5 3) nil)) (ds (c/parse-i64s (c/drop-n t5 3) nil)))
+        (if (or (null h3) (null ds) (< (car ds) 0) (< (nth 1 ds) 0))
+          nil
+          (rwad-args (c/drop-n xs 5) (cons h3 groups) (append (reverse ds) dims))))))
+
+  ;; True for rowwise hyperparameters lr, eps and wd. C tests the binary32 values that the kernel receives.
+  (def- rwad-hyper-p ((v any)) -> bool
+    (and (c/f64-ge0 (nth 0 v)) (c/f32-finite (c/f32-cast (nth 0 v))) (c/f32-pos-finite (c/f32-cast (nth 1 v)))
+         (c/f64-ge0 (nth 2 v)) (c/f32-finite (c/f32-cast (nth 2 v)))))
+
+  ;; ROWWISE_ADAGRAD_MULTI state|none lr eps wd flags K (w grad acc V D)... Any flag needs a state.
+  (def- (rwad rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (args any)) -> (pair any rt) !e
+    (let ((bad (c/fail "ERR_PARSE" "bad plan ROWWISE_ADAGRAD_MULTI args")) (n (length args)))
+      (if (fx< n 11)
+        (cons bad d)
+        (let* ((none (equal (car args) "none")) (state-h (c/parse-opt (car args)))
+               (v (c/parse-f64s (c/take-n (cdr args) 3) nil)) (fl (c/parse-u64 (nth 4 args))) (k (c/parse-i64 (nth 5 args))))
+          (if (or (null state-h) (null v) (null fl) (null k) (< k 1) (> k 384) (not (= n (+ 6 (* 5 k))))
+                  (not (c/flags-in fl 3)) (not (rwad-hyper-p v)) (and (> fl 0) none))
+            (cons bad d)
+            (let ((ta (rwad-args (c/drop-n args 6) nil nil)))
+              (if (null ta)
+                (cons (c/fail "ERR_PARSE" "bad multi-op table") d)
+                (let ((cap (c/plan-capture-err d "plan ROWWISE_ADAGRAD_MULTI requires plan capture")))
+                  (if cap (cons cap d) (rwad-step d none state-h v fl k (car ta) (cdr ta)))))))))))
+
+  ;; Looks up the rowwise state and tables, validates them, and runs the step. The step only reads the state, for its
+  ;; learning rate and its rounding seed, so a read-only state is fine.
+  (def- (rwad-step rt !e :where (c/MultiStepDriver rt !e))
+    ((d rt) (none bool) (state-h int) (v any) (fl int) (k int) (hs any) (dims any)) -> (pair any rt) !e
+    (let* ((st (c/lookup-opt d state-h)) (state (car st)) (cuda (c/ms-cuda-p d)))
+      (cond
+        ((and (null state) (not none)) (cons (c/fail "ERR_STALE_HANDLE" "stale state") (cdr st)))
+        ((c/mmap-err (list state)) (cons (c/mmap-err (list state)) (cdr st)))
+        ((and state (not cuda) (not (c/cpu-state-p state nil)))
+         (cons (c/fail "ERR_INVALID_ARG" "ROWWISE_ADAGRAD_MULTI CPU state must be f32[64]") (cdr st)))
+        (t (let ((reg (c/state-check-if (cdr st) (and state cuda) state-h)))
+             (cond
+               ((car reg) reg)
+               ((and state (not (addr-p state))) (cons (c/fail "ERR_INVALID_ARG" "bad state span") (cdr reg)))
+               (t (let ((r (check-tables (cdr reg) "ROWWISE_ADAGRAD_MULTI" hs -1 dims 2 0
+                                         (lambda (slots ds) (rwad-table cuda fl slots ds))
+                                         (if state (list (c/span-of state nil)) nil) nil))
+                        (ls (if cuda (l/rwad-launches k dims state-h v) nil)))
+                    (cond ((c/err-p (car r)) r)
+                          ((c/err-p ls) (cons ls (cdr r)))
+                          (t (c/run-plan-op (cdr r) (c/make-step cuda "ROWWISE_ADAGRAD_MULTI" "plan-ops-multi" ls nil v
+                                                                 (append (list fl k) dims) (cons state-h (flat hs))))))))))))))
+
+  ;; ---- dispatch ----
+
+  ;; Reports a session that this request poisoned. The code changes even after a success, and an error keeps its
+  ;; message, because the caller must never read a success out of a dead session.
+  (def- (settle rt !e :where (c/MultiStepDriver rt !e)) ((r (pair any rt))) -> (pair any rt) !e
+    (if (c/ms-poisoned-p (cdr r))
+      (cons (c/fail "ERR_SESSION_POISONED"
+                    (if (c/err-p (car r)) (cdr (cdr (car r))) "CUDA stream synchronization failed; session poisoned"))
+            (cdr r))
+      r))
+
+  ;; Routes one wire verb of this module.
+  (def- (route-wire rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (verb str) (args any)) -> (pair any rt) !e
+    (cond ((not (wire-verb-p verb)) (cons (c/fail "ERR_PARSE" "unknown verb") d))
+          ((equal verb "KV_POOL_ALLOC") (kv/kv-alloc d args))
+          ((equal verb "KV_POOL_APPLY") (kv/kv-apply d args))
+          (t (adamw-wire d verb args))))
+
+  ;; Routes one plan operation of this module.
+  (def- (route-plan rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (verb str) (args any)) -> (pair any rt) !e
+    (cond ((not (plan-verb-p verb)) (cons (c/fail "ERR_PARSE" (cat "unsupported plan op: " verb)) d))
+          ((equal verb "GRAD_NORM_MULTI") (grad-norm d args))
+          ((equal verb "MUON_GNS_MULTI_STEP") (muon d args))
+          ((equal verb "ROWWISE_ADAGRAD_MULTI") (rwad d args))
+          ((or (equal verb "EMB_BAG_MULTI") (equal verb "EMB_BAG_BWD_MULTI")) (emb d verb args))
+          ((equal verb "PAGED_ATTN_APPEND") (kv/paged d args))
+          (t (adamw-plan d verb args))))
+
+  ;; Shared entry point. A poisoned session refuses the verb before its arguments are read or the driver is called.
+  (def- (dispatch rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (verb str) (args any) (plan bool)) -> any !e
+    (cond ((null (member verb (cuda-multi-step-verb-names))) nil)
+          ((c/ms-poisoned-p d) (cons (c/fail "ERR_SESSION_POISONED" "session is poisoned") d))
+          (t (settle (if plan (route-plan d verb args) (route-wire d verb args))))))
+
+  ;; Runs one wire request, where args are the tokens after the verb. Returns nil for the verb of another module,
+  ;; else (reply . runtime). A plan-only name is an unknown verb here.
+  (def (cuda-multi-step-try-dispatch rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (verb str) (args any)) -> any !e
+    (dispatch d verb args nil))
+
+  ;; Runs one resolved plan operation, whose reply is the handle of its result tensor. AdamW allocates a status tensor
+  ;; here and accepts the plan's own capture, which is where the plan form and the standalone wire form part ways.
+  (def (cuda-multi-step-plan-dispatch rt !e :where (c/MultiStepDriver rt !e)) ((d rt) (verb str) (args any)) -> any !e
+    (dispatch d verb args t)))

@@ -1,0 +1,198 @@
+;;; ext/ml/rt_aln/cuda/cuda_multi_step_launch.aln -- Kernel, grid, block and arguments of every multi-step launch.
+;;;
+;;; The C runtime sizes a descriptor and its grid in one leaf per operation and then launches. This file is the sizing
+;;; half: from the element counts and dimensions of a validated request it derives the launches the driver replays, and
+;;; it refuses a request whose grid no launch can express. The driver packs the descriptor, and the offsets below are
+;;; the layout both sides agree on. An optimizer descriptor holds a 64-byte header, one 64-byte entry per tuple and one
+;;; more to end the table, and then one word per block. An embedding table takes 128 bytes, a rowwise table 64, and
+;;; their block words follow the tables. Only CUDA sessions come here, because a CPU step launches nothing.
+
+(module cuda_multi_step_launch
+  (import cuda_multi_step_common :as c)
+  (export adamw-launches gnorm-launches muon-launches emb-atom-p emb-fills emb-launches rwad-launches)
+
+  ;; ---- small helpers ----
+
+  ;; a / b rounded up, for a >= 0 and b > 0.
+  (def- ceil-div ((a int) (b int)) -> int (/ (+ a (- b 1)) b))
+
+  ;; n rounded up to a multiple of 256.
+  (def- align256 ((n int)) -> int (* 256 (ceil-div n 256)))
+
+  ;; Sum of a list of integers.
+  (def- sum-ints ((xs any) (acc int)) -> int (if (null xs) acc (sum-ints (cdr xs) (+ acc (car xs)))))
+
+  ;; The optimizer state argument, which is a null pointer when the operation has none.
+  (def- state-arg ((h int)) -> any (if (= h 0) (cons 'ptr 0) (cons 'slot h)))
+
+  ;; ---- AdamW and gradient norm ----
+
+  ;; Elements per block. A small step takes smaller blocks so that it still fills the GPU.
+  (def- chunk-of ((ns any)) -> int (if (<= (sum-ints ns 0) 262144) 4096 8192))
+
+  ;; Blocks of all tensors, or -1 when one tensor alone needs more blocks than a u32 can index.
+  (def- count-blocks ((ns any) (chunk int) (acc int)) -> int
+    (if (null ns)
+      acc
+      (let ((n (ceil-div (car ns) chunk))) (if (> n 4294967295) -1 (count-blocks (cdr ns) chunk (+ acc n))))))
+
+  ;; Offset of the block words in the descriptor of k tuples.
+  (def- block-offset ((k int)) -> int (* 64 (+ k 2)))
+
+  ;; The AdamW launch for tuples of ns elements each, or an error reply. A step over empty tensors still launches one
+  ;; block, because that block advances the state. The hyperparameters stay binary64 up to the kernel, which declares
+  ;; them as f64.
+  (def adamw-launches ((amp bool) (k int) (ns any) (state-h int) (flags int) (v any)) -> any
+    (let* ((chunk (chunk-of ns)) (n (count-blocks ns chunk 0)) (nblk (if (= n 0) 1 n)))
+      (cond ((and (not amp) (or (< n 0) (> n 2147483647)))
+             (c/fail "ERR_INVALID_ARG" "ADAMW_MULTI_STEP descriptor bounds exceeded"))
+            ((< n 0) (c/fail "ERR_INVALID_ARG" "ADAMW_AMP_MULTI_STEP tensor too large"))
+            ((> n 2147483647) (c/fail "ERR_INVALID_ARG" "ADAMW_AMP_MULTI_STEP exceeds CTA grid limit"))
+            (t (list (c/make-mslaunch
+                       (if amp "alien_optim_adamw_amp_bf16" "alien_optim_adamw_f32") nblk 256 0
+                       (list (cons 'desc (block-offset k)) (cons 'desc 64) (cons 'u64 chunk) (cons 'slot state-h)
+                             (cons 'u32 nblk) (cons 'u32 flags) (cons 'f64 (nth 0 v)) (cons 'f64 (nth 1 v))
+                             (cons 'f64 (nth 2 v)) (cons 'f64 (nth 3 v)) (cons 'f64 (nth 4 v)))))))))
+
+  ;; The gradient norm launch, or an error reply. The partial sums of the blocks follow the block words. The kernel
+  ;; takes max_norm as f32, so it narrows here and nowhere earlier.
+  (def gnorm-launches ((bf16 bool) (k int) (ns any) (state-h int) (flags int) (max-norm int)) -> any
+    (let* ((chunk (chunk-of ns)) (n (count-blocks ns chunk 0)) (nblk (if (= n 0) 1 n)) (boff (block-offset k)))
+      (cond ((< n 0) (c/fail "ERR_INVALID_ARG" "GRAD_NORM_MULTI tensor too large"))
+            ((> n 2147483647) (c/fail "ERR_INVALID_ARG" "GRAD_NORM_MULTI grid overflow"))
+            (t (list (c/make-mslaunch
+                       (if bf16 "alien_optim_gnorm_bf16" "alien_optim_gnorm_f32") nblk 256 0
+                       (list (cons 'desc boff) (cons 'desc 64) (cons 'u64 chunk) (cons 'slot state-h)
+                             (cons 'u32 nblk) (cons 'u32 1) (cons 'f32 (c/f32-cast max-norm)) (cons 'u32 flags)
+                             (cons 'desc (+ boff (* 8 nblk))))))))))
+
+  ;; ---- Muon ----
+
+  ;; Totals of the Muon tuples as (chunks mm-tiles mn-tiles workspace-bytes). A tile is 64 by 64, m is the smaller
+  ;; side, and each tuple has two bf16 images of the matrix and two of its m by m product.
+  (def- muon-totals ((dims any) (nch int) (nmm int) (nmn int) (ws int)) -> any
+    (if (null dims)
+      (list nch nmm nmn ws)
+      (let* ((r (car dims)) (c (car (cdr dims))) (mn (* r c)) (m (if (< r c) r c)) (n (if (< r c) c r))
+             (tm (ceil-div m 64)) (tn (ceil-div n 64)))
+        (muon-totals (cdr (cdr dims)) (+ nch (if (> mn 65536) 256 (ceil-div mn 256))) (+ nmm (* tm tm))
+                     (+ nmn (* tm tn)) (+ ws (* 2 (align256 (* mn 2))) (* 2 (align256 (* (* m m) 2))))))))
+
+  ;; One Muon launch. Every Muon kernel takes the descriptor, its size with the workspaces, the state and one word.
+  (def- muon-launch ((kernel str) (grid int) (block int) (total int) (state-h int) (arg int)) -> any
+    (c/make-mslaunch kernel grid block 0 (list (cons 'desc 0) (cons 'u64 total) (state-arg state-h) (cons 'u32 arg))))
+
+  ;; The three matrix products of each Newton-Schulz step, last to first onto acc. The word holds the phase, and bit 2
+  ;; says which of the two images the step reads.
+  (def- gns-launches ((it int) (mk any) (acc any)) -> any
+    (if (< it 0)
+      acc
+      (let ((par (* 4 (mod it 2))))
+        (gns-launches (- it 1) mk (cons (funcall mk 0 par) (cons (funcall mk 1 par) (cons (funcall mk 2 par) acc)))))))
+
+  ;; The launches of a Muon step over k tuples with the given rows and columns, or nil when the tiles exceed the grid.
+  (def muon-launches ((k int) (dims any) (steps int) (state-h int)) -> any
+    (let* ((x (muon-totals dims 0 0 0 0)) (nch (nth 0 x)) (nmm (nth 1 x)) (nmn (nth 2 x))
+           (key (+ 128 (* k 128) (* 8 (+ nch nmm nmn)))) (desc (align256 (+ key (* 8 (+ 11 (* 18 k))))))
+           (total (+ (align256 (+ desc (* 8 nch))) (nth 3 x))))
+      (if (> (+ nmm nmn) 2147483647)
+        nil
+        (append (list (muon-launch "alien_plan_muon_pre_sum_bf16" nch 256 total state-h 0)
+                      (muon-launch "alien_plan_muon_pre_norm_bf16" nch 256 total state-h 0))
+                (gns-launches (- steps 1)
+                              (lambda (ph par) (muon-launch "alien_plan_muon_gns_gemm_bf16" (if (= ph 2) nmn nmm) 128
+                                                            total state-h (+ ph par)))
+                              (list (muon-launch "alien_plan_muon_post_bf16" nch 256 total state-h 0)))))))
+
+  ;; ---- embedding tables ----
+
+  ;; True when a kernel may index rows * cols elements of size es at p with signed 64-bit arithmetic.
+  (def- emb-span-p ((p int) (rows int) (cols int) (es int)) -> bool
+    (let ((n (* rows cols)))
+      (or (= n 0) (and (<= n (/ 9223372036854775807 es)) (> p 0) (= (mod p es) 0) (c/span-fits p (* n es))))))
+
+  ;; Address and element size of a slot of n elements, checked by emb-span-p.
+  (def- emb-slot-p ((s c/MsSlot) (rows int) (cols int)) -> bool
+    (emb-span-p (c/msslot-addr s) rows cols (c/dtype-size (c/msslot-dtype s))))
+
+  ;; Two-warp blocks of one backward table under atomic scatter, or -1 for a table the atomic kernel cannot index.
+  (def- atom-groups ((slots any) (dims any)) -> int
+    (let* ((p0 (nth 0 slots)) (sv (nth 1 slots)) (so (nth 2 slots)) (sw (nth 3 slots)) (su (nth 4 slots))
+           (v (nth 0 dims)) (d (nth 1 dims)) (l (nth 2 dims)) (b (nth 3 dims)))
+      (cond ((not (emb-slot-p su v d)) -1)
+            ((or (= v 0) (= d 0) (= l 0) (= b 0)) 0)
+            ((or (and (= (c/msslot-dtype sv) 2) (> v 2147483648)) (and (= (c/msslot-dtype so) 2) (> l 2147483647))) -1)
+            ((not (and (emb-slot-p p0 b d) (emb-slot-p sv l 1) (emb-slot-p so (+ b 1) 1)
+                       (or (null sw) (emb-slot-p sw l 1))))
+             -1)
+            (t (ceil-div b 2)))))
+
+  ;; True when a backward step runs the atomic scatter kernel. The strict kernel splits a table by columns, so scatter
+  ;; wins only when every table has at least one bag per column warp and the whole step has bags, rows or indices enough
+  ;; to spread. Atomic adds land in any order, so a deterministic session never takes this path.
+  (def emb-atom-p ((groups any) (dims any) (det bool)) -> bool
+    (and (not det) (atom-walk groups dims 0 0 nil)))
+
+  ;; Walks the tables for emb-atom-p, which decides on the totals at the end. Only a table with blocks adds its bags.
+  (def- atom-walk ((groups any) (dims any) (blocks int) (bags int) (large bool)) -> bool
+    (if (null groups)
+      (and (>= bags 2) (or large (>= bags 32)))
+      (let* ((n (atom-groups (car groups) dims)) (v (nth 0 dims)) (d (nth 1 dims)) (l (nth 2 dims)) (b (nth 3 dims)))
+        (cond ((or (< n 0) (> (+ blocks n) 2147483647)) nil)
+              ((= n 0) (atom-walk (cdr groups) (c/drop-n dims 5) blocks bags large))
+              ((< b (ceil-div d 32)) nil)
+              (t (atom-walk (cdr groups) (c/drop-n dims 5) (+ blocks n) (+ bags b)
+                            (or large (> v 8192) (> l 8192))))))))
+
+  ;; The tables an atomic step must zero first, as (handle . count). The strict kernel zeroes its own columns.
+  (def emb-fills ((hs any) (dims any)) -> any
+    (if (null hs)
+      nil
+      (let ((n (* (nth 0 dims) (nth 1 dims))) (more (emb-fills (cdr hs) (c/drop-n dims 5))))
+        (if (= n 0) more (cons (cons (nth 4 (car hs)) n) more)))))
+
+  ;; Blocks of the forward or strict backward kernel, or -1 for a grid overflow. A block covers 64 columns of one bag
+  ;; forward, and 64 columns of the whole table backward.
+  (def- emb-blocks ((bwd bool) (dims any) (acc int)) -> int
+    (if (null dims)
+      acc
+      (let* ((v (nth 0 dims)) (d (nth 1 dims)) (b (nth 3 dims)) (ct (ceil-div d 64)) (n (if bwd ct (* b ct))))
+        (cond ((or (= d 0) (= (if bwd v b) 0)) (emb-blocks bwd (c/drop-n dims 5) acc))
+              ((and (not bwd) (> ct 65535)) -1)
+              ((> (+ acc n) 2147483647) -1)
+              (t (emb-blocks bwd (c/drop-n dims 5) (+ acc n)))))))
+
+  ;; Blocks of the atomic kernel, whose table validation emb-atom-p has done.
+  (def- atom-blocks ((groups any) (dims any) (acc int)) -> int
+    (if (null groups) acc (atom-blocks (cdr groups) (c/drop-n dims 5) (+ acc (atom-groups (car groups) dims)))))
+
+  ;; The embedding launch, no launch when every table is empty, or an error reply. The atomic kernel finds its table by
+  ;; bisecting K + 1 running totals and so takes K, where the other two take the block count.
+  (def emb-launches ((bwd bool) (atom bool) (k int) (groups any) (dims any)) -> any
+    (let ((n (if atom (atom-blocks groups dims 0) (emb-blocks bwd dims 0))))
+      (cond ((< n 0) (c/fail "ERR_INVALID_ARG" "grid overflow"))
+            ((= n 0) nil)
+            (t (list (c/make-mslaunch
+                       (cond (atom "alien_plan_emb_bag_bwd_atom_f32") (bwd "alien_plan_emb_bag_bwd_multi_f32")
+                             (t "alien_plan_emb_bag_multi_f32"))
+                       n 64 0 (list (cons 'desc 0) (cons 'desc (* k 128)) (cons 'u32 (if atom k n)))))))))
+
+  ;; ---- rowwise tables ----
+
+  ;; Blocks of the rowwise tables, four rows each.
+  (def- rwad-blocks ((dims any) (acc int)) -> int
+    (if (null dims)
+      acc
+      (let ((v (car dims)) (d (car (cdr dims))))
+        (rwad-blocks (cdr (cdr dims)) (if (or (= v 0) (= d 0)) acc (+ acc (ceil-div v 4)))))))
+
+  ;; The rowwise launch, no launch when every table is empty, or an error reply. The kernel takes its scalars as f32.
+  (def rwad-launches ((k int) (dims any) (state-h int) (v any)) -> any
+    (let ((n (rwad-blocks dims 0)))
+      (cond ((> n 2147483647) (c/fail "ERR_INVALID_ARG" "ROWWISE_ADAGRAD_MULTI grid overflow"))
+            ((= n 0) nil)
+            (t (list (c/make-mslaunch
+                       "alien_plan_rwad_multi_f32" n 128 0
+                       (list (cons 'desc 0) (cons 'desc (* k 64)) (state-arg state-h) (cons 'u32 n)
+                             (cons 'f32 (c/f32-cast (nth 0 v))) (cons 'f32 (c/f32-cast (nth 1 v)))
+                             (cons 'f32 (c/f32-cast (nth 2 v)))))))))))

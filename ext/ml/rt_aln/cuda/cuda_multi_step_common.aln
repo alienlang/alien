@@ -1,0 +1,443 @@
+;;; ext/ml/rt_aln/cuda/cuda_multi_step_common.aln -- Driver contract, exact number parsing and span checks.
+;;;
+;;; cuda_multi_step.aln documents the ten verbs and the boundary they run behind. This file is the part every verb
+;;; shares: the MultiStepDriver trait, the tensor and step records, decimal parsing with the rounding and range errors
+;;; of strtod and strtof, the read/write overlap sweep, and the allocation, rollback and poison rules.
+
+(module cuda_multi_step_common
+  (import emit_cuda_optim :as p-opt)
+  (import emit_plan_ops_multi :as p-multi)
+  (export MultiStepDriver ms-poisoned-p ms-cuda-p ms-capturing-p ms-plan-capture-p ms-deterministic-p ms-slot! ms-i32!
+          ms-optim-state! ms-optim-round! ms-alloc! ms-free! ms-execute! MsSlot make-msslot msslot-p msslot-dtype
+          msslot-numel msslot-nbytes msslot-addr msslot-cuda msslot-readonly msslot-mmap msslot-mmap-writable
+          msslot-optim-state msslot-kv MsLaunch make-mslaunch mslaunch-kernel mslaunch-grid mslaunch-block
+          mslaunch-smem mslaunch-args MsStep make-msstep msstep-verb msstep-module msstep-launches msstep-fills
+          msstep-scalars msstep-ints msstep-handles msstep-out make-step cuda-multi-step-ptx-keys cuda-multi-step-ptx
+          fail err-p take-n drop-n nth-int in-ints dtype-size dtype-of ro-p state-ro-p span-fits parse-u64 parse-i64
+          parse-u64s parse-opt parse-i64s parse-f64 parse-f64s parse-f32 f64-ge0 f64-unit f64-between f32-cast
+          f32-finite f32-pos-finite flags-in flag-p span-of spans-ok tensor-slot! lookup-all lookup-opt run-op
+          run-alloc-op run-plan-op plan-capture-err state-check-if round-check-if cpu-state-p mmap-err)
+
+  ;; ---- runtime interface ----
+
+  ;; A live tensor. dtype is the runtime code (0 f32, 1 f64, 2 i32, 3 u32, 4 i64, 5 u64, 6 bool, 7 f16, 8 bf16, 9 u8),
+  ;; addr is the device address on a CUDA session and the host address otherwise, and kv is nil or the pool geometry
+  ;; (num-blocks n-kv-heads block-size head-dim) of a KV_POOL_ALLOC slot. The four flags are those of the C slot.
+  ;; optim-state marks a slot of OPTIM_STATE_NEW, which no tensor operand may name but an optimizer still writes.
+  (struct MsSlot (dtype int) (numel int) (nbytes int) (addr int) (cuda bool) (readonly bool) (mmap bool)
+          (mmap-writable bool) (optim-state bool) (kv any))
+
+  ;; One kernel launch. The grid is (grid 1 1), the block is (block 1 1), and smem is the dynamic shared memory in
+  ;; bytes. args are the kernel parameters in ABI order, each with its width: (desc . offset) points into the uploaded
+  ;; descriptor, (slot . handle) is the device address of a tensor, (ptr . 0) is a null pointer, and (u32 . v),
+  ;; (u64 . v), (f32 . bits) and (f64 . bits) are scalars.
+  (struct MsLaunch (kernel str) (grid int) (block int) (smem int) (args any))
+
+  ;; One validated operation. A CUDA step names its PTX module and its launches in order, and first fills each (handle
+  ;; . count) of fills with binary32 zeros. A CPU step has the module "", no launches and no fills. scalars are the
+  ;; parsed hyperparameters as binary64 bit patterns, ints are the flags, the counts and the dimensions, and handles are
+  ;; the tensors in argument order with 0 for an absent optional one. out is the tensor to write the result to, or 0.
+  (struct MsStep (verb str) (module str) (launches any) (fills any) (scalars any) (ints any) (handles any) (out int))
+
+  ;; The runtime as this module sees it. A step returns its value with the next runtime state, a query only its value.
+  ;; An error from a step is (code . message), and nil means the step succeeded.
+  (trait (MultiStepDriver rt !e)
+    ;; Session queries: poisoned; CUDA backend; a CUDA Graph capture is open; that capture is the plan's own; the
+    ;; session must give deterministic results. A query touches no device state, so it is legal on a poisoned session.
+    (ms-poisoned-p ((d rt)) -> bool !e)
+    (ms-cuda-p ((d rt)) -> bool !e)
+    (ms-capturing-p ((d rt)) -> bool !e)
+    (ms-plan-capture-p ((d rt)) -> bool !e)
+    (ms-deterministic-p ((d rt)) -> bool !e)
+    ;; The live tensor of a handle, stamped as used in this compute epoch, or nil. The handle is never 0.
+    (ms-slot! ((d rt) (handle any)) -> (pair any rt) !e)
+    ;; The host i32 contents of a handle this module has already checked for dtype and length.
+    (ms-i32! ((d rt) (handle any)) -> (pair any rt) !e)
+    ;; Checks that a CUDA optimizer state is registered as an f32 slot of at least 64 lanes.
+    (ms-optim-state! ((d rt) (handle any)) -> (pair any rt) !e)
+    ;; Checks the norm round that USE_NORM needs and, for the kind adamw, the 2^24 step ceiling. The kind is adamw or
+    ;; muon. A CPU session reads the state image. A CUDA session skips the check while a plan warms up or captures.
+    (ms-optim-round! ((d rt) (handle any) (flags any) (kind str)) -> (pair any rt) !e)
+    ;; Allocates a zeroed tensor of numel elements. kv is nil, or a pool geometry that makes the slot a KV pool in
+    ;; the root epoch. The value is (ok . handle) or (err . message), and a handle is never 0.
+    (ms-alloc! ((d rt) (dtype any) (numel any) (kv any)) -> (pair any rt) !e)
+    ;; Frees a handle this module allocated and is rolling back. It is never called on a poisoned session.
+    (ms-free! ((d rt) (handle any)) -> rt !e)
+    ;; Runs one validated operation: loads the module on first use, stages the descriptor of the handles, ints and
+    ;; scalars, zeroes the fills, and launches. A KV commit is atomic: the copies finish before the scatter writes
+    ;; begin, and a paged append keeps its undo entry. The index of the operation in its plan, which seeds stochastic
+    ;; rounding, is the driver's to add.
+    (ms-execute! ((d rt) (step MsStep)) -> (pair any rt) !e))
+
+  ;; Module keys that cuda-multi-step-ptx answers.
+  (def cuda-multi-step-ptx-keys () -> (list str) '("cuda-optim" "plan-ops-multi" "plan-muon"))
+
+  ;; PTX text of a module key from its emitter, or nil for an unknown key. AdamW and the gradient norm share the
+  ;; optimizer module. The embedding and rowwise tables share one module, and Muon has its own. A driver asks for a text
+  ;; once, when it loads the module, because emitting one takes milliseconds and a training step must not pay for that.
+  (def cuda-multi-step-ptx ((key str)) -> any
+    (cond ((equal key "cuda-optim") (p-opt/emit-cuda-optim-ptx))
+          ((equal key "plan-ops-multi") (p-multi/emit-plan-ops-multi-ptx))
+          ((equal key "plan-muon") (let ((r (p-multi/emit-plan-muon-ptx-result))) (if (eq (car r) 'err) r (cdr r))))
+          (t nil)))
+
+  ;; A step with no result tensor yet. The module, the launches and the fills belong to a CUDA session only.
+  (def make-step ((cuda bool) (verb str) (key str) (launches any) (fills any) (scalars any) (ints any) (handles any))
+    -> MsStep
+    (if cuda
+      (make-msstep verb key launches fills scalars ints handles 0)
+      (make-msstep verb "" nil nil scalars ints handles 0)))
+
+  ;; The same step with its result tensor.
+  (def- with-out ((s MsStep) (h int)) -> MsStep
+    (make-msstep (msstep-verb s) (msstep-module s) (msstep-launches s) (msstep-fills s) (msstep-scalars s)
+                 (msstep-ints s) (msstep-handles s) h))
+
+  ;; ---- small helpers ----
+
+  ;; The larger of two exact integers.
+  (def- imax ((a int) (b int)) -> int (if (> a b) a b))
+
+  ;; Builds an error reply.
+  (def fail ((code str) (msg str)) -> any (cons 'err (cons code msg)))
+
+  ;; True for an error reply.
+  (def err-p ((r any)) -> bool (and (pairp r) (eq (car r) 'err)))
+
+  ;; The first n elements of xs.
+  (def take-n ((xs any) (n i64)) -> any (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+
+  ;; xs without its first n elements.
+  (def drop-n ((xs any) (n i64)) -> any (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+
+  ;; Element i of xs, where i is an exact integer.
+  (def nth-int ((xs any) (i int)) -> any (if (= i 0) (car xs) (nth-int (cdr xs) (- i 1))))
+
+  ;; True when v is in xs, compared as an exact integer.
+  (def in-ints ((xs any) (v int)) -> bool (and (not (null xs)) (or (= (car xs) v) (in-ints (cdr xs) v))))
+
+  ;; Bytes of one element of a dtype code, or 0 for an unknown code.
+  (def dtype-size ((dt int)) -> int
+    (cond ((in-ints '(0 2 3) dt) 4) ((in-ints '(1 4 5) dt) 8) ((in-ints '(7 8) dt) 2) ((in-ints '(6 9) dt) 1) (t 0)))
+
+  ;; Dtype code of a wire name, or nil.
+  (def dtype-of ((s str)) -> any
+    (let ((r (assoc s '(("f32" . 0) ("f64" . 1) ("i32" . 2) ("u32" . 3) ("i64" . 4) ("u64" . 5) ("bool" . 6)
+                        ("f16" . 7) ("bf16" . 8) ("u8" . 9)))))
+      (if (null r) nil (cdr r))))
+
+  ;; True when a tensor operand cannot be written: a read-only slot, a mapping that is not writable, or an optimizer state.
+  (def ro-p ((s MsSlot)) -> bool
+    (or (msslot-readonly s) (msslot-optim-state s) (and (msslot-mmap s) (not (msslot-mmap-writable s)))))
+
+  ;; True when an optimizer state cannot be written. OPTIM_STATE_NEW slots are writable here, and no mapping is.
+  (def state-ro-p ((s MsSlot)) -> bool (or (msslot-readonly s) (msslot-mmap s)))
+
+  ;; True when the end address of nbytes at addr is itself a 64-bit address, so a range that ends at 2^64 is refused.
+  (def span-fits ((addr int) (nbytes int)) -> bool
+    (and (>= addr 0) (>= nbytes 0) (< (+ addr nbytes) 18446744073709551616)))
+
+  ;; A plan refuses every mapping, including writable inputs, before consuming its contents.
+  (def mmap-err ((slots any)) -> any
+    (cond ((null slots) nil)
+          ((and (car slots) (msslot-mmap (car slots)))
+           (fail "ERR_INVALID_ARG" "mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD"))
+          (t (mmap-err (cdr slots)))))
+
+  ;; ---- numbers ----
+
+  ;; True for an ASCII digit byte.
+  (def- digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Reads digits from i to n into v, or returns nil for a non-digit or a value above lim. Checking the limit at
+  ;; each digit keeps the accumulator bounded, so a token of any length costs time linear in its length.
+  (def- digits ((s str) (i i64) (n i64) (v int) (lim int)) -> any
+    (cond ((fx>= i n) v)
+          ((not (digit-p (byte s i))) nil)
+          (t (let ((w (+ (* v 10) (- (byte s i) 48)))) (if (> w lim) nil (digits s (fx+ i 1) n w lim))))))
+
+  ;; Unsigned 64-bit decimal without a sign, or nil.
+  (def parse-u64 ((s any)) -> any
+    (if (or (null s) (fx= (len s) 0)) nil (digits s 0 (len s) 0 18446744073709551615)))
+
+  ;; Signed 64-bit decimal with an optional minus sign, or nil.
+  (def parse-i64 ((s any)) -> any
+    (let ((n (if (null s) 0 (len s))))
+      (cond ((fx= n 0) nil)
+            ((not (fx= (byte s 0) 45)) (digits s 0 n 0 9223372036854775807))
+            ((fx= n 1) nil)
+            (t (let ((v (digits s 1 n 0 9223372036854775808))) (if (null v) nil (- 0 v)))))))
+
+  ;; Parses each token with parse-u64, or returns nil when any token is bad.
+  (def parse-u64s ((xs any) (acc any)) -> any
+    (if (null xs)
+      (reverse acc)
+      (let ((v (parse-u64 (car xs)))) (if (null v) nil (parse-u64s (cdr xs) (cons v acc))))))
+
+  ;; An optional handle: none becomes 0, and anything else must be an unsigned decimal.
+  (def parse-opt ((s str)) -> any (if (equal s "none") 0 (parse-u64 s)))
+
+  ;; First index from i on whose byte is not a digit.
+  (def- skip-digits ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (digit-p (byte s i))) (skip-digits s (fx+ i 1) n) i))
+
+  ;; True when s[i..n) is empty or a complete exponent.
+  (def- exponent-p ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx= i n) t)
+          ((or (fx= (byte s i) 101) (fx= (byte s i) 69))
+           (let* ((j (if (and (fx< (fx+ i 1) n) (or (fx= (byte s (fx+ i 1)) 43) (fx= (byte s (fx+ i 1)) 45)))
+                       (fx+ i 2) (fx+ i 1)))
+                  (k (skip-digits s j n)))
+             (and (fx> k j) (fx= k n))))
+          (t nil)))
+
+  ;; Parts of a decimal token as (negative first-digit point end-of-digits), or nil when it is malformed. The point
+  ;; is the index of the decimal point, or of the end of the digits when there is none.
+  (def- decimal-parts ((s str)) -> any
+    (let* ((n (len s)) (neg (and (fx> n 0) (fx= (byte s 0) 45)))
+           (i0 (if (or neg (and (fx> n 0) (fx= (byte s 0) 43))) 1 0))
+           (i1 (skip-digits s i0 n)) (dot (and (fx< i1 n) (fx= (byte s i1) 46)))
+           (i2 (if dot (skip-digits s (fx+ i1 1) n) i1)))
+      (if (and (or (fx> i1 i0) (fx> i2 (fx+ i1 1))) (exponent-p s i2 n)) (list neg i0 i1 i2) nil)))
+
+  ;; Signed exponent digits of a token that decimal-parts accepted, capped well past any binary64 range.
+  (def- signed-digits ((s str) (i i64) (n i64)) -> any
+    (cond ((fx= (byte s i) 45) (- 0 (or (digits s (fx+ i 1) n 0 1000000000) 1000000000)))
+          ((fx= (byte s i) 43) (or (digits s (fx+ i 1) n 0 1000000000) 1000000000))
+          (t (or (digits s i n 0 1000000000) 1000000000))))
+
+  ;; First index from i on whose byte is not 0.
+  (def- skip-zeros ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx= (byte s i) 48)) (skip-zeros s (fx+ i 1)) i))
+
+  ;; True when s holds a nonzero digit.
+  (def- any-nonzero ((s str) (i i64)) -> bool
+    (and (fx< i (len s)) (or (and (fx>= (byte s i) 49) (fx<= (byte s i) 57)) (any-nonzero s (fx+ i 1)))))
+
+  ;; Shortens a decimal token to at most 800 significant digits plus one sticky digit. 800 digits decide every
+  ;; binary64 rounding, and the sticky 1 records that a dropped tail was not zero, so the exact comparison below
+  ;; still sees which side of a midpoint the original token fell on. The work stays linear in the token length.
+  (def- shorten ((s str) (ps any)) -> str
+    (let* ((n (len s)) (i0 (nth 1 ps)) (i1 (nth 2 ps)) (i2 (nth 3 ps))
+           (frac (if (fx> i2 i1) (sub s (fx+ i1 1) i2) ""))
+           (all (cat (sub s i0 i1) frac)) (z (skip-zeros all 0)) (sig (sub all z (len all)))
+           (e10 (- (if (fx= i2 n) 0 (signed-digits s (fx+ i2 1) n)) (len frac))))
+      (cond ((fx= (len sig) 0) (cat (if (car ps) "-" "") "0"))
+            ((fx<= (len sig) 800) (cat (if (car ps) "-" "") sig "e" (str e10)))
+            (t (let* ((dropped (- (len sig) 800)) (tail (sub sig 800 (len sig))))
+                 (cat (if (car ps) "-" "") (sub sig 0 800) (if (any-nonzero tail 0) "1" "0")
+                      "e" (str (+ e10 dropped -1))))))))
+
+  ;; Integer power for n >= 0, by squaring.
+  (def- pow ((b int) (n int)) -> int
+    (cond ((= n 0) 1) ((= (mod n 2) 0) (pow (* b b) (/ n 2))) (t (* b (pow b (- n 1))))))
+
+  ;; Compares the magnitude of a token from shorten, which is digits and an exponent, with the binary number
+  ;; f * 2^e2 by exact integers: -1, 0 or 1.
+  (def- decimal-compare-f ((s str) (f int) (e2 int)) -> i64
+    (let* ((ps (decimal-parts s)) (i1 (nth 2 ps)) (m (digits s (nth 1 ps) i1 0 (pow 10 805)))
+           (e10 (signed-digits s (fx+ i1 1) (len s)))
+           (x (* m (pow 10 (imax 0 e10)) (pow 2 (imax 0 (- 0 e2)))))
+           (y (* f (pow 2 (imax 0 e2)) (pow 10 (imax 0 (- 0 e10))))))
+      (cond ((< x y) -1) ((> x y) 1) (t 0))))
+
+  ;; Compares the magnitude of a token with the binary64 v, by exact integers: -1, 0 or 1.
+  (def- decimal-compare ((s str) (v f64)) -> i64
+    (let* ((b (u64-and (f64->bits v) 9223372036854775807)) (e2 (- (imax 1 (u64-shr b 52)) 1075))
+           (f (+ (u64-and b 4503599627370495) (if (= (u64-shr b 52) 0) 0 4503599627370496))))
+      (decimal-compare-f s f e2)))
+
+  ;; Rounds a binary64 to binary32, as a C cast to float does.
+  (def- f32-of ((v f64)) -> f64 (f32-bits->f64 (f64->f32-bits v)))
+
+  ;; A finite decimal token as (shortened . binary64), or nil for a malformed token, an infinity, a NaN, or a value past
+  ;; the largest binary64. strtod does parse inf and nan, but every verb here refuses them with the same reply.
+  ;; Hexadecimal floats are refused, as no client sends them.
+  (def- parse-decimal ((s any)) -> any
+    (let ((ps (if (null s) nil (decimal-parts s))))
+      (if (null ps)
+        nil
+        (let* ((short (shorten s ps)) (v (f64 short))) (if (f64= (f64- v v) 0.0) (cons short v) nil)))))
+
+  ;; Bit pattern of a decimal token rounded to binary64, or nil. A nonzero token that rounds to zero, or to a subnormal
+  ;; it does not equal, is a range error for strtod and is refused, as is an overflow. A token that rounds up to the
+  ;; smallest normal from below the boundary 2^-1022 - 2^-1076 (the top quarter of a subnormal step) is one too:
+  ;; strtod reports a range error for it while the token above that boundary rounds to the same value silently.
+  ;; 2^54 - 1 is the boundary in units of 2^-1076.
+  (def parse-f64 ((s any)) -> any
+    (let ((d (parse-decimal s)))
+      (if (null d)
+        nil
+        (let* ((b (f64->bits (cdr d))) (mag (f64-mag b)))
+          (cond ((> mag 4503599627370496) b)
+                ((= mag 4503599627370496)
+                 (if (< (decimal-compare-f (car d) 18014398509481983 -1076) 0) nil b))
+                ((= mag 0) (if (any-nonzero (car d) 0) nil b))
+                (t (if (fx= (decimal-compare (car d) (cdr d)) 0) b nil)))))))
+
+  ;; Bit pattern of a decimal token rounded once to binary32, as strtof does, or nil. Rounding a long decimal to
+  ;; binary64 first can put it exactly on the border between two binary32 numbers, so when the neighbours of the
+  ;; binary64 value disagree, the decimal itself decides.
+  (def parse-f32 ((s any)) -> any
+    (let ((d (parse-decimal s)))
+      (cond ((null d) nil)
+            ((f64= (cdr d) 0.0) (f64->f32-bits (cdr d)))
+            (t (let* ((v (cdr d)) (bits (f64->bits v)) (lo (f32-of (bits->f64 (- bits 1))))
+                      (hi (f32-of (bits->f64 (+ bits 1)))))
+                 (f64->f32-bits
+                   (if (f64= lo hi)
+                     lo
+                     (let ((side (decimal-compare (car d) v))) (cond ((fx= side 0) (f32-of v)) ((fx> side 0) hi) (t lo))))))))))
+
+  ;; Parses each token as a binary64 bit pattern, or returns nil when any token is bad.
+  (def parse-f64s ((xs any) (acc any)) -> any
+    (if (null xs) (reverse acc)
+      (let ((v (parse-f64 (car xs)))) (if (null v) nil (parse-f64s (cdr xs) (cons v acc))))))
+
+  ;; Magnitude bits of a binary64 bit pattern. They order finite magnitudes, so a bound is one integer comparison.
+  (def- f64-mag ((b int)) -> int (mod b 9223372036854775808))
+
+  ;; True when a finite binary64 is >= 0, which includes -0.
+  (def f64-ge0 ((b int)) -> bool (<= b 9223372036854775808))
+
+  ;; True when 0 <= v < 1. A beta just below 1 stays below 1 here, while its binary32 rounding would not.
+  (def f64-unit ((b int)) -> bool (and (f64-ge0 b) (< (f64-mag b) 4607182418800017408)))
+
+  ;; True when lo <= v <= hi for bounds that are >= 0.
+  (def f64-between ((b int) (lo f64) (hi f64)) -> bool
+    (and (f64-ge0 b) (>= (f64-mag b) (f64->bits lo)) (<= (f64-mag b) (f64->bits hi))))
+
+  ;; Binary32 bits of a binary64 bit pattern, for the kernels whose parameters are f32.
+  (def f32-cast ((b int)) -> int (f64->f32-bits (bits->f64 b)))
+
+  ;; True for a finite binary32. The mask 0x7f800000 is the exponent field, and infinity and NaN reach it.
+  (def f32-finite ((b int)) -> bool (< (mod b 2147483648) 2139095040))
+
+  ;; True for a finite binary32 above 0.
+  (def f32-pos-finite ((b int)) -> bool (and (> b 0) (< b 2139095040)))
+
+  ;; True when every bit of flags lies inside mask.
+  (def flags-in ((flags int) (mask int)) -> bool (and (<= flags mask) (= (u64-and flags (- 4294967295 mask)) 0)))
+
+  ;; True when a flag bit is set.
+  (def flag-p ((flags int) (bit int)) -> bool (not (= (u64-and flags bit) 0)))
+
+  ;; ---- spans ----
+
+  ;; One byte range as (lo hi write), or nil for an empty range. The caller checks the address first.
+  (def span-of ((s MsSlot) (write bool)) -> any
+    (if (= (msslot-nbytes s) 0) nil (list (msslot-addr s) (+ (msslot-addr s) (msslot-nbytes s)) write)))
+
+  ;; Spans with the empty ones dropped.
+  (def- spans-of ((xs any)) -> any
+    (cond ((null xs) nil) ((null (car xs)) (spans-of (cdr xs))) (t (cons (car xs) (spans-of (cdr xs))))))
+
+  ;; Merges two span lists that are sorted by start address.
+  (def- merge-spans ((a any) (b any)) -> any
+    (cond ((null a) b) ((null b) a)
+          ((<= (car (car a)) (car (car b))) (cons (car a) (merge-spans (cdr a) b)))
+          (t (cons (car b) (merge-spans a (cdr b))))))
+
+  ;; Splits a list into two halves as (left . right).
+  (def- halve ((xs any) (n i64) (acc any)) -> any
+    (if (fx<= n 0) (cons (reverse acc) xs) (halve (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Sorts spans by start address in O(n log n), so a 512-table request never pays a quadratic overlap check.
+  (def- sort-spans ((xs any)) -> any
+    (let ((n (length xs)))
+      (if (fx< n 2)
+        xs
+        (let ((h (halve xs (/ n 2) nil))) (merge-spans (sort-spans (car h)) (sort-spans (cdr h)))))))
+
+  ;; Sweeps sorted spans. max-end is the furthest end of any span and max-write the furthest end of a write, so a
+  ;; write may not start inside anything and a read may not start inside a write. Two reads may share bytes.
+  (def- sweep ((xs any) (max-end int) (max-write int)) -> bool
+    (if (null xs)
+      t
+      (let* ((x (car xs)) (lo (nth 0 x)) (hi (nth 1 x)) (w (nth 2 x)))
+        (and (not (and w (< lo max-end))) (not (and (not w) (< lo max-write)))
+             (sweep (cdr xs) (imax max-end hi) (if w (imax max-write hi) max-write))))))
+
+  ;; True when no write span overlaps another span.
+  (def spans-ok ((xs any)) -> bool (sweep (sort-spans (spans-of xs)) 0 0))
+
+  ;; ---- driver calls shared by the verbs ----
+
+  ;; The live slot of a tensor operand, or nil for 0, a stale handle or an optimizer state. A handle of 0 names no tensor
+  ;; and never reaches the driver.
+  (def (tensor-slot! rt !e :where (MultiStepDriver rt !e)) ((d rt) (h int)) -> (pair any rt) !e
+    (if (= h 0)
+      (cons nil d)
+      (let ((r (ms-slot! d h))) (if (and (car r) (msslot-optim-state (car r))) (cons nil (cdr r)) r))))
+
+  ;; Looks up tensor handles in order and returns ((ok . slots) . runtime) or (error . runtime). A stale handle stops
+  ;; the walk before any later lookup stamps an epoch.
+  (def (lookup-all rt !e :where (MultiStepDriver rt !e)) ((d rt) (hs any) (code str) (msg str) (acc any))
+    -> (pair any rt) !e
+    (if (null hs)
+      (cons (cons 'ok (reverse acc)) d)
+      (let ((r (tensor-slot! d (car hs))))
+        (if (null (car r))
+          (cons (fail code msg) (cdr r))
+          (lookup-all (cdr r) (cdr hs) code msg (cons (car r) acc))))))
+
+  ;; Looks up an optimizer state that may be 0 for an absent one.
+  (def (lookup-opt rt !e :where (MultiStepDriver rt !e)) ((d rt) (h int)) -> (pair any rt) !e
+    (if (= h 0) (cons nil d) (ms-slot! d h)))
+
+  ;; Runs a validated operation and frees its result tensor when the driver refuses it, so a failed request leaks
+  ;; nothing. The one exception is a failure that poisons the session. Work on the device may then still write the
+  ;; tensor, so nothing may recycle it, and this module makes no further driver call. The slot stays in the driver's
+  ;; tensor table, and session teardown owns it from there: it releases the table when the session closes, after it has
+  ;; joined or abandoned the streams, and a daemon that dies instead takes its CUDA context and every allocation along.
+  (def (run-op rt !e :where (MultiStepDriver rt !e)) ((d rt) (s MsStep)) -> (pair any rt) !e
+    (let ((r (ms-execute! d s)) (out (msstep-out s)))
+      (cond ((null (car r)) (cons (cons 'ok (if (= out 0) "" (str out))) (cdr r)))
+            ((or (= out 0) (ms-poisoned-p (cdr r))) (cons (cons 'err (car r)) (cdr r)))
+            (t (cons (cons 'err (car r)) (ms-free! (cdr r) out))))))
+
+  ;; Allocates the result tensor of an operation and runs it. The C runtime allocates after validation, and so does
+  ;; this. The code of a failed allocation is the caller's, as it is in C. An allocation that poisons the session ends
+  ;; the request, and session teardown owns the new slot as it does in run-op.
+  (def (run-alloc-op rt !e :where (MultiStepDriver rt !e)) ((d rt) (s MsStep) (dtype int) (numel int) (oom str))
+    -> (pair any rt) !e
+    (let* ((a (ms-alloc! d dtype numel nil)) (v (car a)))
+      (cond ((eq (car v) 'err) (cons (fail oom (cdr v)) (cdr a)))
+            ((ms-poisoned-p (cdr a)) (cons (fail "ERR_SESSION_POISONED" "session is poisoned") (cdr a)))
+            ((= (cdr v) 0) (cons (fail oom "result allocation failed") (cdr a)))
+            (t (run-op (cdr a) (with-out s (cdr v)))))))
+
+  ;; Runs a plan operation that reports through a one-element u32 status tensor.
+  (def (run-plan-op rt !e :where (MultiStepDriver rt !e)) ((d rt) (s MsStep)) -> (pair any rt) !e
+    (run-alloc-op d s 3 1 "ERR_OOM"))
+
+  ;; The capture error of a plan operation, or nil. The plan's own capture is the whole point of these operations,
+  ;; so only an external capture is refused.
+  (def (plan-capture-err rt !e :where (MultiStepDriver rt !e)) ((d rt) (msg str)) -> any !e
+    (if (and (ms-cuda-p d) (ms-capturing-p d) (not (ms-plan-capture-p d))) (fail "ERR_CAPTURE" msg) nil))
+
+  ;; A driver check as (error-or-nil . runtime). A check that poisons the session has failed, whatever it returned.
+  (def- (checked rt !e :where (MultiStepDriver rt !e)) ((r (pair any rt))) -> (pair any rt) !e
+    (cond ((car r) (cons (cons 'err (car r)) (cdr r)))
+          ((ms-poisoned-p (cdr r)) (cons (fail "ERR_SESSION_POISONED" "session is poisoned") (cdr r)))
+          (t (cons nil (cdr r)))))
+
+  ;; Checks the registration of an optimizer state when needed, and returns (error-or-nil . runtime).
+  (def (state-check-if rt !e :where (MultiStepDriver rt !e)) ((d rt) (needed bool) (h int)) -> (pair any rt) !e
+    (if needed (checked (ms-optim-state! d h)) (cons nil d)))
+
+  ;; Checks the norm round and the step ceiling of an optimizer state when needed.
+  (def (round-check-if rt !e :where (MultiStepDriver rt !e)) ((d rt) (needed bool) (h int) (flags int) (kind str))
+    -> (pair any rt) !e
+    (if needed (checked (ms-optim-round! d h flags kind)) (cons nil d)))
+
+  ;; True for a CPU optimizer state: f32 with at least 64 lanes and a real address. An operation that writes the state
+  ;; also needs it writable, which ROWWISE_ADAGRAD_MULTI does not.
+  (def cpu-state-p ((s MsSlot) (write bool)) -> bool
+    (and (not (msslot-cuda s)) (= (msslot-dtype s) 0) (>= (msslot-numel s) 64) (> (msslot-addr s) 0)
+         (not (and write (state-ro-p s)))))
+
+  ;; Parses each token as a signed 64-bit decimal, or returns nil.
+  (def parse-i64s ((xs any) (acc any)) -> any
+    (if (null xs) (reverse acc)
+      (let ((v (parse-i64 (car xs)))) (if (null v) nil (parse-i64s (cdr xs) (cons v acc)))))))
