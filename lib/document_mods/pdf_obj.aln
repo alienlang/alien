@@ -723,20 +723,31 @@
       ((and (fx< i n) (let ((b (byte s i))) (and (fx>= b 32) (not (fx= b 40)) (not (fx= b 41)) (not (fx= b 92)))))
        (plain-end s (fx+ i 1) n))
       (t i)))
+  ;; The byte after the backslash in a two-byte escape, or -1 when b needs a 3-digit octal escape.
+  (def- esc-ch ((b i64)) -> i64 (case b ((40 41 92) b) ((10) 110) ((13) 114) ((9) 116) ((8) 98) ((12) 102) (else -1)))
   ;; Writes one byte that needs an escape (parentheses, backslash, CR/LF/TAB/BS/FF, or 3-digit octal).
   (def- esc-byte ((sb !strbuf) (b i64)) -> !strbuf
-    (let ((ch (case b ((40 41 92) b) ((10) 110) ((13) 114) ((9) 116) ((8) 98) ((12) 102) (else -1))))
+    (let ((ch (esc-ch b)))
       (if (fx>= ch 0) (strbuf-push-u16! sb (fxor 92 (fxshl ch 8)))
         ;; Insert the octal digit values into the packed bytes for "\\000".
         (strbuf-push-u32! sb (fxor 808464476 (fxor (fxshl (fxshr b 6) 8)
                                           (fxor (fxshl (fxand b 56) 13) (fxshl (fxand b 7) 24))))))))
+  ;; Writes the escape at i (i < n, and the byte there needs one), then the rest of the literal. Eight copies of one
+  ;; two-byte escape go out as two u64 stores, so a long run of parentheses or tabs costs an eighth of the per-byte
+  ;; loop instead of rescanning eight bytes for every one of them; every other byte keeps the scalar path.
+  (def- esc-into ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (let* ((b (byte s i)) (ch (esc-ch b)))
+      (if (and (fx>= ch 0) (fx<= (fx+ i 8) n) (u64= (bytes-u64-at s i) (scan/swar8-u64 b)))
+        (let ((w (u64* (u64 281479271743489) (u64 (fxor 92 (fxshl ch 8))))))
+          (lit-into (strbuf-push-u64! (strbuf-push-u64! sb w) w) s (fx+ i 8) n))
+        (lit-into (esc-byte sb b) s (fx+ i 1) n))))
   ;; Writes literal-string bytes, copying runs that need no escape in one slice; bytes 128..255 stay raw.
   (def- lit-into ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n) sb
       (let ((j (plain-end s i n)))
         (cond ((fx>= j n) (strbuf-push-slice! sb s i j))
-              ((fx> j i) (lit-into (esc-byte (strbuf-push-slice! sb s i j) (byte s j)) s (fx+ j 1) n))
-              (t (lit-into (esc-byte sb (byte s i)) s (fx+ i 1) n))))))
+              ((fx> j i) (esc-into (strbuf-push-slice! sb s i j) s j n))
+              (t (esc-into sb s i n))))))
   ;; Bytes escape-literal writes for byte b: 1 for bytes that need no escape, 2 for letter and backslash escapes, 4 for octal ones (the cases of plain-end and esc-byte).
   (def literal-byte-len ((b i64)) -> i64
     (cond ((or (fx= b 40) (fx= b 41) (fx= b 92) (fx= b 10) (fx= b 13) (fx= b 9) (fx= b 8) (fx= b 12)) 2)
@@ -769,8 +780,8 @@
   (def escape-literal-body-into! ((sb !strbuf) (s str)) -> !strbuf
     (let* ((n (len s)) (j (plain-end s 0 n)))
       (cond ((fx>= j n) (strbuf-push-str! sb s))
-            ((fx> j 0) (lit-into (esc-byte (strbuf-push-slice! sb s 0 j) (byte s j)) s (fx+ j 1) n))
-            (t (lit-into (esc-byte sb (byte s 0)) s 1 n)))))
+            ((fx> j 0) (esc-into (strbuf-push-slice! sb s 0 j) s j n))
+            (t (esc-into sb s 0 n)))))
   (def escape-literal-into! ((sb !strbuf) (s str)) -> !strbuf
     (strbuf-push-byte! (escape-literal-body-into! (strbuf-push-byte! sb 40) s) 41))
   (def escape-literal ((s str)) -> str
