@@ -1,0 +1,1183 @@
+;;; tests/ml/rt_aln/core/p1_dist_io_ops_test.aln -- The scratch gate, ticket ledger, drain and file stamp that the
+;;; distributed and bulk I/O modules attach to a runtime session through.
+;;;
+;;; The contention checks use real processes over a real shared mapping, because an atomic that loses updates only
+;;; shows it when somebody else is genuinely racing, and the file checks set exact modification times rather than
+;;; sleeping and hoping the clock moved. The host session below implements the four RtOps hooks the way a real
+;;; session does -- the first poison reason stays, streams synchronize owned ones first and the default last, and a
+;;; failed synchronization poisons -- because those are the host's part of a drain, and this suite is about what the
+;;; ledger does around them: the streams synchronize only after the tickets retire, a capture refuses the whole
+;;; drain, and a failed synchronization isn't a success.
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;          --file tests/ml/rt_aln/core/p1_dist_io_ops_test.aln --link-exe /tmp/p1_dist_io_ops_test \
+;;;          --link-lib dl --link-lib pthread --link-lib m && /tmp/p1_dist_io_ops_test
+
+(import core.dist_io_ops :as dio)
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-exit-now "_exit" ((rc i32)) -> void)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-sched-yield "sched_yield" () -> i32)
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+(extern-c c-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-rename "rename" ((old c-str) (new c-str)) -> i32)
+(extern-c c-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+(extern-c c-link "link" ((old c-str) (new c-str)) -> i32)
+(extern-c c-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+(extern-c c-utimensat "utimensat" ((dirfd i32) (path c-str) (times c-ptr) (flags i32)) -> i32)
+(extern-c c-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+(extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+(extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+
+;; Checks and failures so far.
+(type Tally (pair i64 i64))
+
+;; Records one check and prints it when it fails.
+(def- chk ((n Tally) (ok any) (label str)) -> Tally !io
+  (if ok
+    (cons (fx+ (car n) 1) (cdr n))
+    (progn (print (cat "[FAIL] " label)) (cons (fx+ (car n) 1) (fx+ (cdr n) 1)))))
+
+;; True when r is an error with this code whose message contains part.
+(def- err? ((r (pair sym any)) (code str) (part str)) -> bool
+  (and (not (dio/rt-ok? r)) (dio/RtErr-p (cdr r)) (equal (dio/rt-err-code r) code)
+       (s/contains (dio/rt-err-msg r) part)))
+
+;; ---- The host session --------------------------------------------------------------------------------------------
+;; What a runtime session owes the ledger, and no more: poison under its first reason, an open capture, the
+;; streams it owns, a log of the synchronizations it was asked for, and the driver result those answer. The state
+;; lives behind an ffi-handle because the RtOps closures have to see each other's changes, exactly as a session's
+;; own live record works.
+
+;; Poison reason, device or CPU, capture, owned streams, synchronization log and driver result.
+(struct HostState (poison (? str)) (cuda bool) (capturing bool) (streams (list i64)) (log str) (sync-rc i64))
+
+;; One session for the checks: its host state, and the DistIo the ledger knows it by.
+(struct Session (host int) (io (dio/DistIo !ffi)))
+
+;; The current host state behind cell.
+(def- host-state ((cell int)) -> HostState !ffi
+  (let ((v (ffi-handle-get cell)))
+    (if (hoststate-p v) v (error "p1_dist_io_ops_test: the host session is closed"))))
+
+;; Stores a changed host state.
+(def- host-put! ((cell int) (st HostState)) -> bool !ffi
+  (ffi-handle-set cell st)
+  t)
+
+;; Whether the host is poisoned, and the first reason it recorded.
+(def- cell-poison-state ((cell int)) -> (pair bool str) !ffi
+  (let ((msg (hoststate-poison (host-state cell))))
+    (if (stringp msg) (cons t msg) (cons nil ""))))
+
+;; Poisons the host. The first message stays, because later failures are usually its consequences.
+(def- cell-poison! ((cell int) (msg str)) -> bool !ffi
+  (let ((st (host-state cell)))
+    (if (stringp (hoststate-poison st))
+      nil
+      (host-put! cell (hoststate-with-poison st msg)))))
+
+;; One synchronization, logged as "sync(handle);" and answering the driver result the test chose.
+(def- cell-sync! ((cell int) (handle i64)) -> i64 !ffi
+  (let ((st (host-state cell)))
+    (host-put! cell (hoststate-with-log st (cat (hoststate-log st) "sync(" (str handle) ");")))
+    (hoststate-sync-rc st)))
+
+;; Synchronizes streams in order and answers the first failure, since draining side streams first keeps work
+;; that feeds the default stream from racing its join.
+(def- cell-sync-streams! ((cell int) (streams (list i64)) (first i64)) -> i64 !ffi
+  (if (null streams)
+    first
+    (let ((rc (cell-sync! cell (car streams))))
+      (cell-sync-streams! cell (cdr streams) (if (fx= first 0) rc first)))))
+
+;; Waits for all work of every stream: (ok . nil), also on the CPU. The driver can't wait during a capture, so
+;; that is an error without a fault, while a failed wait poisons the session and answers ERR_SESSION_POISONED
+;; under the driver's own message.
+(def- cell-sync-all! ((cell int)) -> (pair sym any) !ffi
+  (let* ((st (host-state cell))
+         (poison (hoststate-poison st)))
+    (cond
+      ((not (hoststate-cuda st)) (dio/rt-ok nil))
+      ((stringp poison)
+       (dio/rt-err (dio/ERR-SESSION-POISONED) (cat "session poisoned: " poison)))
+      ((hoststate-capturing st)
+       (dio/rt-err "ERR_CUDA" "cuStreamSynchronize: not possible during a graph capture"))
+      ;; A negative driver result stands for a host that answered no result at all.
+      ((fx< (hoststate-sync-rc st) 0) (cons 'err 5))
+      (t (let ((rc (cell-sync-streams! cell (append (hoststate-streams st) (list 0)) 0)))
+           (if (fx= rc 0)
+             (dio/rt-ok nil)
+             (let ((msg (cat "cuStreamSynchronize failed: " (str rc))))
+               (cell-poison! cell msg)
+               (dio/rt-err (dio/ERR-SESSION-POISONED) msg))))))))
+
+;; A fresh session, on the CPU or on a device with no streams yet.
+(def- open-session ((cuda bool) (pool (? dio/TicketPool))) -> Session (!ffi !fs-ro)
+  (let* ((cell (ffi-handle-new (make-hoststate nil cuda nil nil "" 0)))
+         (ops (dio/make-rtops (lambda () (cell-poison-state cell))
+                              (lambda (msg) (cell-poison! cell msg))
+                              (lambda () (hoststate-capturing (host-state cell)))
+                              (lambda () (cell-sync-all! cell))))
+         (io (dio/rt-dist-io-new ops pool)))
+    (if (and (fx> cell 0) (dio/distio-p io))
+      (make-session cell io)
+      (error "p1_dist_io_ops_test: no ffi-handle slot for a session"))))
+
+;; A fresh CPU session sharing pool.
+(def- open-cpu ((pool (? dio/TicketPool))) -> Session (!ffi !fs-ro)
+  (open-session nil pool))
+
+;; True when the host session is poisoned.
+(def- host-poisoned? ((st Session)) -> bool !ffi
+  (car (cell-poison-state (session-host st))))
+
+;; The first poison reason the host recorded, or "".
+(def- host-poison-msg ((st Session)) -> str !ffi
+  (cdr (cell-poison-state (session-host st))))
+
+;; Poisons the host directly, the way a driver fault does, without the ledger knowing.
+(def- host-poison! ((st Session) (msg str)) -> bool !ffi
+  (cell-poison! (session-host st) msg))
+
+;; Closes a session the way the daemon will, with this module's teardown, and answers what teardown handed back.
+(def- close! ((st Session)) -> (pair sym any) !ffi
+  (let ((r (dio/rt-dist-io-close! (session-io st))))
+    (ffi-handle-free (session-host st))
+    r))
+
+;; Opens, uses and closes count sessions in a row. This thread's ffi-handle table holds 62 slots, so a close
+;; that kept its cell as a tombstone would run the table dry well before the count the checks ask for.
+(def- churn-sessions ((pool (? dio/TicketPool)) (count i64)) -> bool (!ffi !fs-ro)
+  (if (fx<= count 0)
+    t
+    (let* ((st (open-cpu pool))
+           (ok (dio/rt-ok? (dio/rt-ticket-take! (session-io st) 1 1 16))))
+      (close! st)
+      (and ok (churn-sessions pool (fx- count 1))))))
+
+;; Ticket of a successful take, or -1.
+(def- taken ((r (pair sym any))) -> i64
+  (if (and (dio/rt-ok? r) (fixnump (cdr r))) (cdr r) -1))
+
+;; Keys of a ticket list, in the order the ledger answered them.
+(def- keys-of ((xs (list dio/TicketInfo))) -> (list i64)
+  (if (null xs) nil (cons (dio/ticketinfo-key (car xs)) (keys-of (cdr xs)))))
+
+;; Payloads of a ticket list, in the same order.
+(def- payloads-of ((xs (list dio/TicketInfo))) -> (list int)
+  (if (null xs) nil (cons (dio/ticketinfo-payload (car xs)) (payloads-of (cdr xs)))))
+
+;; True when one of the infos carries exactly this 64-bit payload word.
+(def- payload-seen? ((xs (list dio/TicketInfo)) (v int)) -> bool
+  (cond ((null xs) nil)
+        ((= (dio/ticketinfo-payload (car xs)) v) t)
+        (t (payload-seen? (cdr xs) v))))
+
+;; A byte string from byte values, for the NUL a path must never carry.
+(def- bytes-of ((xs (list i64)) (out !strbuf)) -> str
+  (if (null xs) (strbuf-to-str out) (bytes-of (cdr xs) (strbuf-push-byte! out (car xs)))))
+
+;; Monotonic nanoseconds, read here rather than through the module, so the drain's budget gets an outside witness.
+(def- now-ns ((ts int)) -> i64 !ffi
+  (c-clock-gettime 1 ts)
+  (fx+ (fx* (ffi-read-i64-fx ts 0) 1000000000) (ffi-read-i64-fx ts 8)))
+
+;; Counter key of a C block of words.
+(def- count-of ((p int) (key i64)) -> i64 !ffi
+  (ffi-read-i64-fx p (fx* key 8)))
+
+;; Adds one to counter key and answers the new count.
+(def- bump! ((p int) (key i64)) -> i64 !ffi
+  (let ((v (fx+ (count-of p key) 1)))
+    (ffi-write-i64 p (fx* key 8) v)
+    v))
+
+;; ---- 1. The sessionless scratch gate --------------------------------------------------------------------------------
+
+;; Two callers who read the same word, the round trip a plain word couldn't tell apart, and the words that aren't
+;; gates at all. Nothing here opens a session, which is itself one of the checks.
+(def- test-scratch ((n Tally)) -> Tally (!io !ffi)
+  (let* ((w (c-calloc 1 64))
+         (a (dio/rt-scratch-load w))
+         (b (dio/rt-scratch-load w))
+         (won (dio/rt-scratch-cas! w a 1))
+         (lost (dio/rt-scratch-cas! w b 1))
+         (n (chk n (and (fx= a 0) (dio/rt-scratch-cas-swapped? won) (fx= (dio/rt-scratch-cas-old won) 0)
+                        (not (dio/rt-scratch-cas-swapped? lost))
+                        (fx= (dio/rt-scratch-cas-old lost) (dio/rt-scratch-word 1 1))
+                        (fx= (dio/rt-scratch-load w) (dio/rt-scratch-word 1 1)))
+                 "scratch: one of two callers who read the same word claims the gate"))
+         ;; The loser already holds the word its next attempt should expect, and the owner lets go meanwhile. The
+         ;; state is back where it started, so a plain word would now hand the scratch to anybody holding 0.
+         (released (dio/rt-scratch-cas! w (dio/rt-scratch-cas-old lost) 0))
+         (stale (dio/rt-scratch-cas! w a 1))
+         (n (chk n (and (dio/rt-scratch-cas-swapped? released)
+                        (fx= (dio/rt-scratch-load w) (dio/rt-scratch-word 2 0))
+                        (not (dio/rt-scratch-cas-swapped? stale))
+                        (fx= (dio/rt-scratch-cas-old stale) (dio/rt-scratch-word 2 0))
+                        (fx= (dio/rt-scratch-load w) (dio/rt-scratch-word 2 0)))
+                 "scratch: a free, held, free round trip refuses the stale caller"))
+         (same (dio/rt-scratch-cas! w (dio/rt-scratch-load w) 0))
+         (n (chk n (and (dio/rt-scratch-cas-swapped? same)
+                        (fx= (dio/rt-scratch-generation (dio/rt-scratch-load w)) 3)
+                        (fx= (dio/rt-scratch-state (dio/rt-scratch-load w)) 0))
+                 "scratch: even a swap to the same state moves the generation"))
+         (n (chk n (and (fx= (dio/rt-scratch-cas! 0 0 1) -1)
+                        (fx= (dio/rt-scratch-cas! (+ w 4) 0 1) -1)
+                        (fx= (dio/rt-scratch-cas! w -1 1) -1)
+                        (fx= (dio/rt-scratch-cas! w (dio/rt-scratch-load w) 65536) -1)
+                        (fx= (dio/rt-scratch-cas! w (dio/rt-scratch-load w) -1) -1)
+                        (fx= (dio/rt-scratch-load 0) -1)
+                        (fx= (dio/rt-scratch-load (+ w 4)) -1)
+                        (fx= (dio/rt-scratch-cas-old -1) -1)
+                        (not (dio/rt-scratch-cas-swapped? -1))
+                        (fx= (dio/rt-scratch-word -1 0) -1)
+                        (fx= (dio/rt-scratch-state -1) -1)
+                        (fx= (dio/rt-scratch-generation 288230376151711744) -1))
+                 "scratch: a bad address, word or state is refused without a trap"))
+         ;; 65535 is a real state, and the generation beside it has to survive the trip through one packed answer.
+         (wide (dio/rt-scratch-cas! w (dio/rt-scratch-load w) 65535))
+         (n (chk n (and (dio/rt-scratch-cas-swapped? wide)
+                        (fx= (dio/rt-scratch-load w) (dio/rt-scratch-word 4 65535)))
+                 "scratch: the widest state fits beside its generation"))
+         (_0 (ffi-write-i64 w 0 (dio/rt-scratch-word 4398046511103 5)))
+         (spent (dio/rt-scratch-cas! w (dio/rt-scratch-load w) 6))
+         (n (chk n (and (not (dio/rt-scratch-cas-swapped? spent))
+                        (fx= (dio/rt-scratch-cas-old spent) (dio/rt-scratch-word 4398046511103 5))
+                        (fx= (dio/rt-scratch-load w) (dio/rt-scratch-word 4398046511103 5)))
+                 "scratch: a spent generation refuses rather than wrapping"))
+         (_1 (ffi-write-i64 w 0 -7))
+         (n (chk n (and (fx= (dio/rt-scratch-cas! w 0 1) -2) (fx= (dio/rt-scratch-load w) -1))
+                 "scratch: foreign memory isn't treated as a gate"))
+         (_2 (ffi-write-i64 w 0 288230376151711744))
+         (n (chk n (fx= (dio/rt-scratch-cas! w 0 1) -2)
+                 "scratch: and neither is a word past the last generation")))
+    (c-free w)
+    n))
+
+;; The legacy export's word, bit for bit, including the round trip it honestly can't see.
+(def- test-scratch-legacy ((n Tally)) -> Tally (!io !ffi)
+  (let* ((w (c-calloc 1 64))
+         (n (chk n (and (fx= (dio/rt-scratch-cas-u32! w 0 1) 0)
+                        (fx= (dio/rt-scratch-cas-u32! w 0 1) 1)
+                        (fx= (dio/rt-scratch-cas-u32! w 1 0) 1)
+                        ;; Free again means the stale expectation matches. That's the contract clients have, and
+                        ;; it's exactly why the tagged gate exists beside it.
+                        (fx= (dio/rt-scratch-cas-u32! w 0 3) 0)
+                        (fx= (ffi-atomic-load-acq-u32 w 0) 3))
+                 "scratch u32: the legacy states, round trip included"))
+         (n (chk n (and (fx= (dio/rt-scratch-cas-u32! 0 0 1) 4294967295)
+                        (fx= (dio/rt-scratch-cas-u32! (+ w 2) 3 1) 4294967295)
+                        (fx= (dio/rt-scratch-cas-u32! w 3 4294967296) 4294967295)
+                        (fx= (dio/rt-scratch-cas-u32! w -1 1) 4294967295)
+                        (fx= (ffi-atomic-load-acq-u32 w 0) 3))
+                 "scratch u32: a null word answers UINT32_MAX and nothing moves"))
+         (n (chk n (and (fx= (dio/rt-scratch-cas-u32! w 3 4294967295) 3)
+                        (fx= (dio/rt-scratch-cas-u32! w 0 0) 4294967295))
+                 "scratch u32: the widest value is a real value, not a sentinel")))
+    (c-free w)
+    n))
+
+;; Forked claimants over one shared word. Every child waits for the same starting word, then lands its share of
+;; swaps, retrying from the word each loss handed it. A gate that lost an update, or let two callers believe they
+;; held it, ends the run short of the exact generation and state the shares add up to.
+(def- claim-loop ((w int) (expected i64) (left i64) (tries i64)) -> i64 !ffi
+  (cond
+    ((fx<= left 0) 0)
+    ((fx<= tries 0) 1)
+    (t (let ((r (dio/rt-scratch-cas! w expected (fxand (fx+ (dio/rt-scratch-state expected) 1) 65535))))
+         (cond
+           ((fx< r 0) 2)
+           ((dio/rt-scratch-cas-swapped? r)
+            (claim-loop w (dio/rt-scratch-load w) (fx- left 1) (fx- tries 1)))
+           (t (progn
+                (ffi-atomic-xadd-i64! (+ w 128) 0 1)
+                (claim-loop w (dio/rt-scratch-cas-old r) left (fx- tries 1)))))))))
+
+;; One claimant: spin for the starting word, land share swaps, and leave with the result as its exit status.
+(def- claim-child ((w int) (share i64)) -> nil !ffi
+  (if (= (ffi-atomic-load-acq-i64 (+ w 64) 0) 0)
+    (progn (c-sched-yield) (claim-child w share))
+    (c-exit-now (claim-loop w (dio/rt-scratch-load w) share 4000000))))
+
+;; Forks count claimants and answers their process ids, or nil when a fork failed.
+(def- fork-claimants ((w int) (count i64) (share i64) (pids (list i64))) -> (list i64) !ffi
+  (if (fx<= count 0)
+    pids
+    (let ((pid (c-fork)))
+      (cond ((fx< pid 0) nil)
+            ((fx= pid 0) (progn (claim-child w share) pids))
+            (t (fork-claimants w (fx- count 1) share (cons pid pids)))))))
+
+;; True when every claimant exited with status 0.
+(def- reap ((pids (list i64)) (status int)) -> bool !ffi
+  (if (null pids)
+    t
+    (let ((got (c-waitpid (car pids) status 0)))
+      (and (fx= got (car pids)) (fx= (ffi-read-i32 status 0) 0) (reap (cdr pids) status)))))
+
+;; Four processes, three thousand swaps each, on one word in an anonymous shared mapping.
+(def- test-scratch-contention ((n Tally)) -> Tally (!io !ffi)
+  (let* ((w (c-mmap 0 4096 3 33 -1 0))
+         (status (c-calloc 1 8)))
+    (if (or (= w 0) (= w -1))
+      (chk n nil "scratch: a shared mapping for the claimants")
+      (let* ((pids (fork-claimants w 4 3000 nil))
+             (n (chk n (fx= (len pids) 4) "scratch: four claimants forked"))
+             (_0 (ffi-atomic-store-rel-i64! (+ w 64) 0 1))
+             (ok (reap pids status))
+             (word (dio/rt-scratch-load w))
+             (n (chk n ok "scratch: every claimant landed its whole share"))
+             (n (chk n (and (fx= (dio/rt-scratch-generation word) 12000)
+                            (fx= (dio/rt-scratch-state word) 12000)
+                            (>= (ffi-atomic-load-acq-i64 (+ w 128) 0) 0))
+                     "scratch: 12000 racing swaps lost nothing and counted every loss"))
+             ;; The same hot loop on this process, under whatever heap the runner chose. A swap that allocated a
+             ;; pair per claim would still pass here, so this pins the count rather than claiming a measurement.
+             (_1 (ffi-write-i64 w 0 0))
+             (rc (claim-loop w 0 200000 400000))
+             (n (chk n (and (fx= rc 0) (fx= (dio/rt-scratch-generation (dio/rt-scratch-load w)) 200000)
+                            (fx= (dio/rt-scratch-state (dio/rt-scratch-load w)) 3392))
+                     "scratch: 200000 uncontended claims wrap the state, never the generation")))
+        (c-munmap w 4096)
+        (c-free status)
+        n))))
+
+;; ---- 2. The ticket ledger ---------------------------------------------------------------------------------------
+
+;; Takes keys first..last of one kind and answers the tickets in key order.
+(def- take-range! ((st Session) (kind i64) (key i64) (last i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx> key last)
+    (reverse acc)
+    (take-range! st kind (fx+ key 1) last
+                 (cons (taken (dio/rt-ticket-take! (session-io st) kind key (fx* key 16))) acc))))
+
+;; True when the integers of xs all differ.
+(def- distinct? ((xs (list i64))) -> bool
+  (or (null xs) (and (null (member (car xs) (cdr xs))) (distinct? (cdr xs)))))
+
+;; True when xs rises the whole way.
+(def- rising? ((xs (list i64))) -> bool
+  (or (null xs) (null (cdr xs)) (and (fx< (car xs) (cadr xs)) (rising? (cdr xs)))))
+
+;; A full ledger, a recycled slot, and every flavour of stale ticket.
+(def- test-tickets ((n Tally) (pool (? dio/TicketPool))) -> Tally (!io !ffi !fs-ro)
+  (let* ((st (open-cpu pool))
+         (n (chk n (and (fx= (dio/RT-TICKET-SLOTS) 64) (fx= (dio/rt-ticket-live-count (session-io st)) 0)
+                        (null (dio/rt-tickets-live (session-io st))) (null (dio/rt-tickets-swept (session-io st)))
+                        (err? (dio/rt-ticket-forget! (session-io st) 12345) "ERR_STALE_HANDLE" "stale"))
+                 "tickets: a fresh session holds none and forgets nothing"))
+         (n (chk n (and (err? (dio/rt-ticket-take! (session-io st) -1 1 0) "ERR_INVALID_ARG" "kind")
+                        (err? (dio/rt-ticket-take! (session-io st) 65536 1 0) "ERR_INVALID_ARG" "kind")
+                        (err? (dio/rt-ticket-take! (session-io st) 7 0 0) "ERR_INVALID_ARG" "key")
+                        (fx= (dio/rt-ticket-live-count (session-io st)) 0))
+                 "tickets: a bad kind or key starts no work"))
+         (all (take-range! st 7 1 64 nil))
+         (n (chk n (and (fx= (len all) 64) (distinct? all) (rising? all)
+                        (fx= (dio/rt-ticket-live-count (session-io st)) 64)
+                        (equal (keys-of (dio/rt-tickets-live (session-io st))) (take-keys 1 64 nil)))
+                 "tickets: 64 slots fill with distinct, rising tickets"))
+         (n (chk n (and (err? (dio/rt-ticket-take! (session-io st) 7 65 0) "ERR_OOM" "all 64")
+                        (err? (dio/rt-ticket-take! (session-io st) 8 1 0) "ERR_OOM" "all 64")
+                        (err? (dio/rt-ticket-take! (session-io st) 7 1 0) "ERR_INVALID_ARG" "already in flight")
+                        (fx= (dio/rt-ticket-live-count (session-io st)) 64))
+                 "tickets: saturation refuses, and a double-take keeps its own reason"))
+         (one (dio/rt-val (dio/rt-ticket-get (session-io st) (nth 9 all))))
+         (n (chk n (and (dio/ticketinfo-p one) (fx= (dio/ticketinfo-ticket one) (nth 9 all))
+                        (fx= (dio/ticketinfo-kind one) 7) (fx= (dio/ticketinfo-key one) 10)
+                        (= (dio/ticketinfo-payload one) 160) (fx= (dio/rt-ticket-live-count (session-io st)) 64))
+                 "tickets: a lookup answers the work and retires nothing"))
+         (gone (dio/rt-ticket-forget! (session-io st) (nth 9 all)))
+         (again (dio/rt-ticket-take! (session-io st) 9 65 4096))
+         (n (chk n (and (dio/rt-ok? gone) (fx= (dio/ticketinfo-key (cdr gone)) 10)
+                        (fx> (taken again) (nth 63 all))
+                        (not (fx= (taken again) (nth 9 all)))
+                        (fx= (dio/rt-ticket-live-count (session-io st)) 64)
+                        (err? (dio/rt-ticket-forget! (session-io st) (nth 9 all)) "ERR_STALE_HANDLE" "stale")
+                        (err? (dio/rt-ticket-get (session-io st) (nth 9 all)) "ERR_STALE_HANDLE" "stale"))
+                 "tickets: a recycled slot gets a newer ticket and the old one stays stale"))
+         (n (chk n (and (err? (dio/rt-ticket-forget! (session-io st) 0) "ERR_STALE_HANDLE" "stale")
+                        (err? (dio/rt-ticket-forget! (session-io st) -64) "ERR_STALE_HANDLE" "stale")
+                        (err? (dio/rt-ticket-forget! (session-io st) (fx+ (taken again) 64)) "ERR_STALE_HANDLE" "stale")
+                        (err? (dio/rt-ticket-take! (session-io st) 9 65 0) "ERR_INVALID_ARG" "already in flight"))
+                 "tickets: forged tickets retire nothing"))
+         ;; The same kind and key on another session is different work, and neither session can retire the other's.
+         (other (open-cpu pool))
+         (theirs (taken (dio/rt-ticket-take! (session-io other) 7 1 8192)))
+         (n (chk n (and (fx> theirs 0) (not (fx= theirs (nth 0 all)))
+                        (err? (dio/rt-ticket-forget! (session-io other) (nth 0 all)) "ERR_STALE_HANDLE" "stale")
+                        (err? (dio/rt-ticket-forget! (session-io st) theirs) "ERR_STALE_HANDLE" "stale")
+                        (fx= (dio/rt-ticket-live-count (session-io st)) 64)
+                        (fx= (dio/rt-ticket-live-count (session-io other)) 1)
+                        (dio/rt-ok? (dio/rt-ticket-forget! (session-io other) theirs))
+                        (err? (dio/rt-ticket-forget! (session-io other) theirs) "ERR_STALE_HANDLE" "stale"))
+                 "tickets: sessions don't share a ledger, and a double forget says so"))
+         (_o (close! other))
+         ;; Teardown hands back everything nobody retired, then leaves a tombstone.
+         (left (dio/rt-dist-io-close! (session-io st)))
+         (n (chk n (and (dio/rt-ok? left) (fx= (len (cdr left)) 64)
+                        (fx= (dio/rt-ticket-live-count (session-io st)) 0)
+                        (equal (dio/rt-dist-io-close! (session-io st)) (cons 'ok nil))
+                        (err? (dio/rt-ticket-take! (session-io st) 7 100 0) "ERR_INVALID_ARG" "already closed")
+                        (err? (dio/rt-async-drain! (session-io st) 0 (lambda (i) (cons 'ok t))) "ERR_INVALID_ARG" "already closed")
+                        (err? (dio/rt-ticket-forget! (session-io st) (nth 0 all)) "ERR_STALE_HANDLE" "stale"))
+                 "tickets: teardown returns the leftovers once and closes the ledger")))
+    (chk n (and (dio/rt-ok? (close! st)) (churn-sessions pool 80))
+         "tickets: the session still closes cleanly, and closing returns its handle slot")))
+
+;; Takes and forgets count tickets in one session, all in the slot that keeps coming free, and
+;; answers them in the order they were issued. More than 64 of them has to cross a counter
+;; block, which is the only way the claim behind the ledger gets exercised twice.
+(def- cycle-tickets! ((st Session) (count i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx<= count 0)
+    (reverse acc)
+    (let ((ticket (taken (dio/rt-ticket-take! (session-io st) 1 1 16))))
+      (dio/rt-ticket-forget! (session-io st) ticket)
+      (cycle-tickets! st (fx- count 1) (cons ticket acc)))))
+
+;; Opens count identical sessions one after another, takes the same ticket from each and closes
+;; it again. Every session puts that work in the same slot under the same kind and key, so the
+;; counter is the only thing left that can tell their tickets apart.
+(def- reopen-tickets ((pool (? dio/TicketPool)) (count i64) (acc (list i64))) -> (list i64) (!ffi !fs-ro)
+  (if (fx<= count 0)
+    (reverse acc)
+    (let* ((st (open-cpu pool))
+           (ticket (taken (dio/rt-ticket-take! (session-io st) 1 1 16))))
+      (close! st)
+      (reopen-tickets pool (fx- count 1) (cons ticket acc)))))
+
+;; Why two sessions can't collide any more, and where the counter stops. There is no seed left
+;; to get wrong, so these checks give sessions nothing to differ by at all: identical hooks, the
+;; same kind, key and payload, the same slot, and in the reopening case not even a different
+;; lifetime worth of state. The 2^47 generation boundary and its packed counter limit run
+;; through rt-ticket-block-base and rt-ticket-pack, the same checks rt-ticket-take! uses,
+;; because winding the shared pool counter to 2^47 for a boundary check belongs to the
+;; dedicated exhaustion check below, not to the process pool this suite shares.
+(def- test-ticket-counter ((n Tally) (pool (? dio/TicketPool))) -> Tally (!io !ffi !fs-ro)
+  (let* ((a (open-cpu pool))
+         (b (open-cpu pool))
+         (a1 (taken (dio/rt-ticket-take! (session-io a) 1 1 16)))
+         (b1 (taken (dio/rt-ticket-take! (session-io b) 1 1 16)))
+         (a2 (taken (dio/rt-ticket-take! (session-io a) 1 2 16)))
+         (b2 (taken (dio/rt-ticket-take! (session-io b) 1 2 16)))
+         (n (chk n (and (fx> a1 0) (distinct? (list a1 b1 a2 b2))
+                        (fx= (dio/rt-ticket-slot a1) (dio/rt-ticket-slot b1))
+                        (fx= (dio/rt-ticket-slot a2) (dio/rt-ticket-slot b2))
+                        (not (fx= (dio/rt-ticket-counter a1) (dio/rt-ticket-counter b1))))
+                 "tickets: identical live sessions interleaved never share a ticket"))
+         (n (chk n (and (err? (dio/rt-ticket-forget! (session-io a) b1) "ERR_STALE_HANDLE" "stale")
+                        (err? (dio/rt-ticket-forget! (session-io b) a1) "ERR_STALE_HANDLE" "stale")
+                        (fx= (dio/rt-ticket-live-count (session-io a)) 2)
+                        (fx= (dio/rt-ticket-live-count (session-io b)) 2)
+                        (dio/rt-ok? (dio/rt-ticket-get (session-io a) a1))
+                        (dio/rt-ok? (dio/rt-ticket-get (session-io b) b1)))
+                 "tickets: forgetting another session's ticket touches no live work"))
+         (_b (close! b))
+         ;; The reopened session is the closed one's twin, and its ticket still has to miss
+         ;; both the dead session's and the live neighbour's.
+         (c (open-cpu pool))
+         (c1 (taken (dio/rt-ticket-take! (session-io c) 1 1 16)))
+         (n (chk n (and (fx= (dio/rt-ticket-slot c1) (dio/rt-ticket-slot b1))
+                        (distinct? (list a1 a2 b1 b2 c1))
+                        (err? (dio/rt-ticket-forget! (session-io c) b1) "ERR_STALE_HANDLE" "stale")
+                        (err? (dio/rt-ticket-forget! (session-io a) c1) "ERR_STALE_HANDLE" "stale")
+                        (fx= (dio/rt-ticket-live-count (session-io a)) 2)
+                        (fx= (dio/rt-ticket-live-count (session-io c)) 1)
+                        (dio/rt-ok? (dio/rt-ticket-get (session-io c) c1)))
+                 "tickets: closing and reopening a session never reissues its ticket"))
+         (_a (close! a))
+         (_c (close! c))
+         (reopened (reopen-tickets pool 24 nil))
+         (n (chk n (and (fx= (len reopened) 24) (distinct? reopened) (rising? reopened))
+                 "tickets: 24 identical sessions in a row issue 24 rising tickets"))
+         (d (open-cpu pool))
+         (cycled (cycle-tickets! d 130 nil))
+         (n (chk n (and (fx= (len cycled) 130) (distinct? cycled) (rising? cycled)
+                        (fx= (dio/rt-ticket-live-count (session-io d)) 0)
+                        (dio/rt-ok? (dio/rt-ticket-take! (session-io d) 1 1 16)))
+                 "tickets: 130 tickets in one slot cross counter blocks and never repeat"))
+         (_d (close! d))
+         ;; Session A takes 1 ticket (block G), session B takes 1 (block G+1), then A cycles
+         ;; 64 more tickets so ticket 65 claims block G+2 strictly past B's intermediate block.
+         (sa (open-cpu pool))
+         (sb (open-cpu pool))
+         (sa1 (taken (dio/rt-ticket-take! (session-io sa) 1 1 16)))
+         (_sf (dio/rt-ticket-forget! (session-io sa) sa1))
+         (sb1 (taken (dio/rt-ticket-take! (session-io sb) 1 1 32)))
+         (sa-mid (cycle-tickets! sa 63 nil))
+         (sa2 (taken (dio/rt-ticket-take! (session-io sa) 1 2 48)))
+         (n (chk n (and (fx> sb1 sa1) (fx> sa2 sb1) (fx= (len sa-mid) 63)
+                        (fx> (dio/rt-ticket-counter sa2) (dio/rt-ticket-counter sb1))
+                        (err? (dio/rt-ticket-forget! (session-io sa) sb1) "ERR_STALE_HANDLE" "stale")
+                        (err? (dio/rt-ticket-forget! (session-io sb) sa2) "ERR_STALE_HANDLE" "stale"))
+                 "tickets: crossing a 64-ticket block skips past another session's block"))
+         (_sa (close! sa))
+         (_sb (close! sb))
+         ;; Exact 2^47 generation boundary (140737488355327 succeeds, 140737488355328 refuses
+         ;; with ERR_OOM). The pool counter pins at the cap, so the boundary lives here and the
+         ;; exhaustion walk lives in test-ticket-exhausted below.
+         (n (chk n (and (fx= (dio/RT-TICKET-GEN-MAX) 140737488355327)
+                        (equal (dio/rt-ticket-block-base 140737488355327 140737488355326)
+                               (cons 'ok 9007199254740928))
+                        (err? (dio/rt-ticket-block-base 140737488355328 140737488355327) "ERR_OOM" "spent")
+                        (err? (dio/rt-ticket-block-base 140737488355327 140737488355327) "ERR_OOM" "spent")
+                        (err? (dio/rt-ticket-block-base 5 10) "ERR_OOM" "spent")
+                        (err? (dio/rt-ticket-block-base 0 0) "ERR_INTERNAL" "impossible")
+                        (err? (dio/rt-ticket-block-base 281474976710656 0) "ERR_INTERNAL" "impossible"))
+                 "tickets: generation 2^47 - 1 succeeds and 2^47 refuses with ERR_OOM"))
+         ;; Widest counter permitted by RT-TICKET-GEN-MAX: (2^47 - 1) * 64 + 63 = 2^53 - 1
+         ;; (9007199254740991). Packed beside slot 63 it yields 2^59 - 1 (576460752303423487),
+         ;; while 2^47 * 64 (9007199254740992) refuses with ERR_OOM.
+         (top (dio/rt-ticket-pack (dio/RT-TICKET-COUNTER-MAX) 63))
+         (n (chk n (and (fx= (dio/RT-TICKET-COUNTER-MAX) 9007199254740991)
+                        (dio/rt-ok? top) (fixnump (cdr top))
+                        (fx= (cdr top) 576460752303423487)
+                        (fx= (dio/rt-ticket-counter (cdr top)) 9007199254740991)
+                        (fx= (dio/rt-ticket-slot (cdr top)) 63)
+                        (fx= (cdr (dio/rt-ticket-pack 9007199254740991 0)) 576460752303423424)
+                        (fx= (cdr (dio/rt-ticket-pack 1 0)) 64)
+                        (fx= (dio/rt-ticket-counter 64) 1) (fx= (dio/rt-ticket-slot 64) 0))
+                 "tickets: the 53-bit maximum (2^47 * 64 - 1) packs and unpacks cleanly beside slot 63"))
+         (n (chk n (and (err? (dio/rt-ticket-pack 9007199254740992 63) "ERR_OOM" "spent")
+                        (err? (dio/rt-ticket-pack 9007199254740992 0) "ERR_OOM" "spent")
+                        (err? (dio/rt-ticket-pack 0 0) "ERR_INVALID_ARG" "counter")
+                        (err? (dio/rt-ticket-pack -1 0) "ERR_INVALID_ARG" "counter")
+                        (err? (dio/rt-ticket-pack 1 64) "ERR_INVALID_ARG" "slot")
+                        (err? (dio/rt-ticket-pack 1 -1) "ERR_INVALID_ARG" "slot")
+                        (fx= (dio/rt-ticket-counter 63) -1) (fx= (dio/rt-ticket-slot 0) -1)
+                        (fx= (dio/rt-ticket-counter -64) -1))
+                 "tickets: a counter at 2^47 * 64 is spent, never wrapped or truncated")))
+    n))
+
+;; True when a forked child opening its own session on the inherited pool asks for a ticket and is refused.
+(def- fork-child-refused? ((pool (? dio/TicketPool)) (status int)) -> bool (!ffi !fs-ro)
+  (let ((pid (c-fork)))
+    (cond
+      ((fx< pid 0) nil)
+      ((fx= pid 0)
+       (progn
+         (c-exit-now (if (err? (dio/rt-ticket-take! (session-io (open-cpu pool)) 7 1 16) "ERR_OOM" "spent") 0 1))
+         t))
+      (t (let ((got (c-waitpid pid status 0)))
+           (and (fx= got pid) (fx= (ffi-read-i32 status 0) 0)))))))
+
+;; The pool wound one generation short of the cap spends its last block in session A, then refuses in A, in a
+;; brand-new session B and in a forked child alike, with the counter pinned at the cap the whole time.
+(def- test-ticket-exhausted ((n Tally)) -> Tally (!io !ffi !fs-ro)
+  (let ((pool (dio/rt-ticket-pool-new!)))
+    (if (not (dio/ticketpool-p pool))
+      (chk n nil "tickets spent: a dedicated pool for the exhaustion check")
+      (let* ((ptr (dio/ticketpool-ptr pool))
+             (_seed (ffi-atomic-store-rel-i64! ptr 8 (fx- (dio/RT-TICKET-GEN-MAX) 1)))
+             (a (open-cpu pool))
+             (first (taken (dio/rt-ticket-take! (session-io a) 7 1 16)))
+             (rest (take-range! a 7 2 64 nil))
+             (n (chk n (and (fx> first 0) (fx= (len rest) 63)
+                            (fx= (dio/rt-ticket-counter first) 9007199254740928)
+                            (distinct? (cons first rest)) (rising? (cons first rest)))
+                     "tickets spent: the last generation mints its full 64-ticket block"))
+             (_f (dio/rt-ticket-forget! (session-io a) (car rest)))
+             (n (chk n (and (err? (dio/rt-ticket-take! (session-io a) 7 65 16) "ERR_OOM" "spent")
+                            (err? (dio/rt-ticket-take! (session-io a) 7 66 16) "ERR_OOM" "spent")
+                            (err? (dio/rt-ticket-take! (session-io a) 7 67 16) "ERR_OOM" "spent")
+                            (= (ffi-atomic-load-acq-i64 ptr 8) (dio/RT-TICKET-GEN-MAX)))
+                     "tickets spent: session A refuses again and again past the cap, counter pinned"))
+             (b (open-cpu pool))
+             (n (chk n (and (err? (dio/rt-ticket-take! (session-io b) 7 1 16) "ERR_OOM" "spent")
+                            (err? (dio/rt-ticket-take! (session-io b) 7 2 16) "ERR_OOM" "spent")
+                            (= (ffi-atomic-load-acq-i64 ptr 8) (dio/RT-TICKET-GEN-MAX))
+                            (fx= (dio/rt-ticket-live-count (session-io b)) 0))
+                     "tickets spent: a brand-new session B refuses too, never wrapping to generation 1"))
+             (status (c-calloc 1 8))
+             (n (chk n (fork-child-refused? pool status)
+                     "tickets spent: a child forked at the cap refuses too"))
+             (n (chk n (and (err? (dio/rt-ticket-take! (session-io a) 7 68 16) "ERR_OOM" "spent")
+                            (= (ffi-atomic-load-acq-i64 ptr 8) (dio/RT-TICKET-GEN-MAX)))
+                     "tickets spent: the parent refuses after the child, counter still pinned")))
+        (c-free status)
+        (close! a)
+        (close! b)
+        (dio/rt-ticket-pool-free! pool)
+        n))))
+
+;; Takes vals under kind 3 from key on and answers the tickets in value order.
+(def- take-wide ((st Session) (vals (list int)) (key i64) (acc (list i64))) -> (list i64) !ffi
+  (if (null vals)
+    (reverse acc)
+    (take-wide st (cdr vals) (fx+ key 1)
+               (cons (taken (dio/rt-ticket-take! (session-io st) 3 key (car vals))) acc))))
+
+;; True when getting each ticket in order answers its value.
+(def- payloads-get-ok? ((st Session) (tickets (list i64)) (vals (list int))) -> bool !ffi
+  (cond ((null tickets) t)
+        ((null vals) nil)
+        (t (let ((got (dio/rt-ticket-get (session-io st) (car tickets))))
+             (and (dio/rt-ok? got)
+                  (= (dio/ticketinfo-payload (dio/rt-val got)) (car vals))
+                  (payloads-get-ok? st (cdr tickets) (cdr vals)))))))
+
+;; True when forgetting each ticket in order hands its value back.
+(def- payloads-forget-ok? ((st Session) (tickets (list i64)) (vals (list int))) -> bool !ffi
+  (cond ((null tickets) t)
+        ((null vals) nil)
+        (t (let ((gone (dio/rt-ticket-forget! (session-io st) (car tickets))))
+             (and (dio/rt-ok? gone)
+                  (= (dio/ticketinfo-payload (cdr gone)) (car vals))
+                  (payloads-forget-ok? st (cdr tickets) (cdr vals)))))))
+
+;; True when every value of vals appears in the ticket infos.
+(def- payloads-all-seen? ((xs (list dio/TicketInfo)) (vals (list int))) -> bool
+  (if (null vals) t (and (payload-seen? xs (car vals)) (payloads-all-seen? xs (cdr vals)))))
+
+;; Every 64-bit value the ledger can name, round-tripped through take, get, live, swept and forget, including
+;; the ARM64 Android tagged pointer and both ends of each signed and unsigned range. A value wider than its
+;; width is refused before work starts, and no width ever overflows.
+(def- test-ticket-payload-wide ((n Tally) (pool (? dio/TicketPool))) -> Tally (!io !ffi !fs-ro)
+  (let* ((vals (list (int "12970366926827032584") (int "18446744073709551615") (int "9223372036854775808")
+                     (int "0") (int "-1") (int "-9223372036854775808")))
+         (st (open-cpu pool))
+         (tickets (take-wide st vals 1 nil))
+         (n (chk n (and (fx= (len tickets) 6) (distinct? tickets) (rising? tickets))
+                 "tickets wide: all six 64-bit values take a ticket"))
+         (n (chk n (and (fx= (len (dio/rt-tickets-live (session-io st))) 6)
+                        (payloads-all-seen? (dio/rt-tickets-live (session-io st)) vals))
+                 "tickets wide: live answers every value unchanged"))
+         (n (chk n (payloads-get-ok? st tickets vals)
+                 "tickets wide: get answers every value unchanged"))
+         (n (chk n (and (err? (dio/rt-ticket-take! (session-io st) 3 7 (int "18446744073709551616"))
+                              "ERR_INVALID_ARG" "payload")
+                        (err? (dio/rt-ticket-take! (session-io st) 3 8 (int "-9223372036854775809"))
+                              "ERR_INVALID_ARG" "payload")
+                        (fx= (dio/rt-ticket-live-count (session-io st)) 6))
+                 "tickets wide: a value wider than 64 bits starts no work"))
+         (n (chk n (and (payloads-forget-ok? st tickets vals)
+                        (fx= (dio/rt-ticket-live-count (session-io st)) 0))
+                 "tickets wide: forget answers every value unchanged"))
+         (s2 (open-cpu pool))
+         (_t (take-wide s2 vals 1 nil))
+         (_sw (dio/rt-poison! (session-io s2) "wide payload check"))
+         (n (chk n (and (fx= (len (dio/rt-tickets-swept (session-io s2))) 6)
+                        (payloads-all-seen? (dio/rt-tickets-swept (session-io s2)) vals)
+                        (fx= (dio/rt-ticket-live-count (session-io s2)) 0))
+                 "tickets wide: the swept record keeps every value unchanged")))
+    (close! s2)
+    (close! st)
+    n))
+
+;; Keys first..last.
+(def- take-keys ((key i64) (last i64) (acc (list i64))) -> (list i64)
+  (if (fx> key last) (reverse acc) (take-keys (fx+ key 1) last (cons key acc))))
+
+;; ---- 3. Draining and poisoning -----------------------------------------------------------------------------------
+
+;; Work that finishes at different polls, plus a poll that starts new work and retires a neighbour. The drain has to
+;; pick the new ticket up rather than claim the session went quiet around it.
+(def- test-drain ((n Tally) (pool (? dio/TicketPool))) -> Tally (!io !ffi !fs-ro)
+  (let* ((st (open-cpu pool))
+         (counts (c-calloc 16 8))
+         (_a (taken (dio/rt-ticket-take! (session-io st) 1 1 16)))
+         (b (taken (dio/rt-ticket-take! (session-io st) 1 2 32)))
+         (_c (taken (dio/rt-ticket-take! (session-io st) 2 3 48)))
+         (n (chk n (and (err? (dio/rt-async-drain! (session-io st) -1 (lambda (i) (cons 'ok t))) "ERR_INVALID_ARG" "timeout-ms")
+                        (err? (dio/rt-async-drain! (session-io st) 86400001 (lambda (i) (cons 'ok t))) "ERR_INVALID_ARG" "timeout-ms")
+                        (fx= (dio/rt-ticket-live-count (session-io st)) 3) (not (host-poisoned? st)))
+                 "drain: a bad budget touches nothing"))
+         (r (dio/rt-async-drain! (session-io st) 5000
+                                 (lambda (info)
+                                   (let* ((key (dio/ticketinfo-key info))
+                                          (seen (bump! counts key)))
+                                     (cond
+                                       ((and (fx= key 1) (fx= seen 1))
+                                        (dio/rt-ticket-take! (session-io st) 2 4 64)
+                                        (dio/rt-ticket-forget! (session-io st) b)
+                                        (cons 'ok nil))
+                                       ((fx= key 1) (cons 'ok (fx>= seen 3)))
+                                       (t (cons 'ok t)))))))
+         (n (chk n (and (equal r (cons 'ok 4)) (fx= (dio/rt-ticket-live-count (session-io st)) 0)
+                        (null (dio/rt-tickets-swept (session-io st))) (not (host-poisoned? st))
+                        (fx= (count-of counts 1) 3) (fx= (count-of counts 2) 0)
+                        (fx= (count-of counts 3) 1) (fx= (count-of counts 4) 1))
+                 "drain: slow, new and neighbour-retired work all retire, once each"))
+         (n (chk n (and (equal (dio/rt-async-drain! (session-io st) 0 (lambda (i) (progn (bump! counts 9) (cons 'ok t))))
+                               (cons 'ok 0))
+                        (fx= (count-of counts 9) 0))
+                 "drain: a quiet session polls nobody"))
+         ;; A poll that forgets its own ticket and then calls it pending has still retired it.
+         (_d (taken (dio/rt-ticket-take! (session-io st) 3 5 80)))
+         (n (chk n (equal (dio/rt-async-drain! (session-io st) 1000
+                                               (lambda (info)
+                                                 (dio/rt-ticket-forget! (session-io st) (dio/ticketinfo-ticket info))
+                                                 (cons 'ok nil)))
+                          (cons 'ok 1))
+                 "drain: a poll may retire its own ticket"))
+         (_0 (close! st)))
+    (c-free counts)
+    n))
+
+;; A budget that runs out, measured from outside, and the record the owner cancels from afterwards.
+(def- test-drain-timeout ((n Tally) (pool (? dio/TicketPool))) -> Tally (!io !ffi !fs-ro)
+  (let* ((st (open-cpu pool))
+         (ts (c-calloc 1 16))
+         (counts (c-calloc 16 8))
+         (_a (taken (dio/rt-ticket-take! (session-io st) 1 1 12345)))
+         (b (taken (dio/rt-ticket-take! (session-io st) 1 2 67890)))
+         (start (now-ns ts))
+         (r (dio/rt-async-drain! (session-io st) 60 (lambda (info) (bump! counts (dio/ticketinfo-key info)) (cons 'ok nil))))
+         (elapsed (fx- (now-ns ts) start))
+         (n (chk n (and (err? r "ERR_TIMEOUT" "2 ticket(s) still in flight after 60 ms")
+                        (equal (dio/ERR-TIMEOUT) "ERR_TIMEOUT")
+                        (fx>= elapsed 60000000) (fx< elapsed 5000000000)
+                        (fx> (count-of counts 1) 1) (fx> (count-of counts 2) 1))
+                 "drain: the budget is real, and both tickets were really polled"))
+         (n (chk n (and (host-poisoned? st)
+                        (equal (host-poison-msg st)
+                               "ERR_TIMEOUT: rt-async-drain!: 2 ticket(s) still in flight after 60 ms")
+                        (fx= (dio/rt-ticket-live-count (session-io st)) 0)
+                        (equal (keys-of (dio/rt-tickets-swept (session-io st))) '(1 2))
+                        (equal (payloads-of (dio/rt-tickets-swept (session-io st))) '(12345 67890))
+                        (err? (dio/rt-ticket-forget! (session-io st) b) "ERR_STALE_HANDLE" "stale")
+                        (err? (dio/rt-ticket-take! (session-io st) 1 3 0) "ERR_SESSION_POISONED" "ERR_TIMEOUT")
+                        (err? (dio/rt-async-drain! (session-io st) 60 (lambda (i) (cons 'ok t)))
+                              "ERR_SESSION_POISONED" "ERR_TIMEOUT")
+                        (null (dio/rt-poison! (session-io st) "a later fault"))
+                        (s/contains (host-poison-msg st) "ERR_TIMEOUT"))
+                 "drain: a timeout poisons, and the swept payloads stay readable"))
+         (left (dio/rt-dist-io-close! (session-io st)))
+         (n (chk n (and (dio/rt-ok? left) (equal (keys-of (cdr left)) '(1 2)))
+                 "drain: teardown takes the swept record"))
+         (_0 (close! st))
+         ;; A budget of zero still asks once, which is what a caller that only wants finished work retired needs.
+         (s0 (open-cpu pool))
+         (_z (taken (dio/rt-ticket-take! (session-io s0) 1 1 16)))
+         (_y (taken (dio/rt-ticket-take! (session-io s0) 1 2 32)))
+         (r0 (dio/rt-async-drain! (session-io s0) 0 (lambda (info) (bump! counts 7) (cons 'ok (fx= (dio/ticketinfo-key info) 1)))))
+         (n (chk n (and (err? r0 "ERR_TIMEOUT" "1 ticket(s) still in flight after 0 ms")
+                        (fx= (count-of counts 7) 2)
+                        (equal (keys-of (dio/rt-tickets-swept (session-io s0))) '(2)))
+                 "drain: a zero budget polls once and keeps what finished"))
+         (_1 (close! s0)))
+    (c-free ts)
+    (c-free counts)
+    n))
+
+;; A collective that reports its own failure, and a callback that can't be believed.
+(def- test-drain-failure ((n Tally) (pool (? dio/TicketPool))) -> Tally (!io !ffi !fs-ro)
+  (let* ((st (open-cpu pool))
+         (_a (taken (dio/rt-ticket-take! (session-io st) 1 1 16)))
+         (_b (taken (dio/rt-ticket-take! (session-io st) 1 2 32)))
+         (_c (taken (dio/rt-ticket-take! (session-io st) 1 3 48)))
+         (r (dio/rt-async-drain! (session-io st) 5000
+                                 (lambda (info)
+                                   (if (fx= (dio/ticketinfo-key info) 2)
+                                     (dio/rt-err (dio/ERR-IO) "collective 9 failed on rank 3")
+                                     (cons 'ok t)))))
+         (n (chk n (and (err? r "ERR_IO" "collective 9 failed on rank 3")
+                        (host-poisoned? st)
+                        (equal (host-poison-msg st) "ERR_IO: collective 9 failed on rank 3")
+                        (equal (keys-of (dio/rt-tickets-swept (session-io st))) '(2 3)))
+                 "drain: a poll failure keeps its own error and poisons with it"))
+         (_0 (close! st))
+         (s1 (open-cpu pool))
+         (_d (taken (dio/rt-ticket-take! (session-io s1) 1 1 16)))
+         (n (chk n (and (err? (dio/rt-async-drain! (session-io s1) 100 (lambda (i) (cons 'ok 5)))
+                              "ERR_INTERNAL" "(ok . bool)")
+                        (host-poisoned? s1) (equal (keys-of (dio/rt-tickets-swept (session-io s1))) '(1)))
+                 "drain: a truthy non-boolean isn't a finished collective"))
+         (_1 (close! s1))
+         (s2 (open-cpu pool))
+         (_f (taken (dio/rt-ticket-take! (session-io s2) 1 1 16)))
+         (n (chk n (and (err? (dio/rt-async-drain! (session-io s2) 100 (lambda (i) (cons 'err 5)))
+                              "ERR_INTERNAL" "no result")
+                        (host-poisoned? s2))
+                 "drain: an error that isn't an RtErr doesn't crash the drain"))
+         (_2 (close! s2))
+         ;; A poll that poisons the session itself: the fault wins over the finished answer beside it.
+         (s3 (open-cpu pool))
+         (_g (taken (dio/rt-ticket-take! (session-io s3) 1 1 16)))
+         (_h (taken (dio/rt-ticket-take! (session-io s3) 1 2 32)))
+         (r3 (dio/rt-async-drain! (session-io s3) 5000 (lambda (i) (dio/rt-poison! (session-io s3) "peer rank left") (cons 'ok t))))
+         (n (chk n (and (err? r3 "ERR_SESSION_POISONED" "peer rank left")
+                        (equal (keys-of (dio/rt-tickets-swept (session-io s3))) '(1 2)))
+                 "drain: poison during a poll beats the poll's own answer"))
+         (_3 (close! s3))
+         ;; Teardown frees the ledger block. A poll that runs it early must meet an error, never a read of the hole
+         ;; it just left, and the session has to stay closable afterwards.
+         (s4 (open-cpu pool))
+         (_i (taken (dio/rt-ticket-take! (session-io s4) 1 1 16)))
+         (_j (taken (dio/rt-ticket-take! (session-io s4) 1 2 32)))
+         (n (chk n (and (err? (dio/rt-async-drain! (session-io s4) 5000
+                                                   (lambda (i) (dio/rt-dist-io-close! (session-io s4)) (cons 'ok t)))
+                              "ERR_INTERNAL" "closed the ticket ledger")
+                        (host-poisoned? s4) (fx= (dio/rt-ticket-live-count (session-io s4)) 0))
+                 "drain: a poll that closes the ledger is refused, not dereferenced"))
+         (_4 (close! s4))
+         ;; A poll that poisons only the host directly (without rt-poison!) must still sweep all live tickets.
+         (s5 (open-cpu pool))
+         (_k (taken (dio/rt-ticket-take! (session-io s5) 1 1 1111)))
+         (_l (taken (dio/rt-ticket-take! (session-io s5) 1 2 2222)))
+         (r5 (dio/rt-async-drain! (session-io s5) 5000 (lambda (i) (host-poison! s5 "driver context lost") (cons 'ok t))))
+         (n (chk n (and (err? r5 "ERR_SESSION_POISONED" "driver context lost")
+                        (equal (host-poison-msg s5) "driver context lost")
+                        (fx= (dio/rt-ticket-live-count (session-io s5)) 0)
+                        (equal (keys-of (dio/rt-tickets-swept (session-io s5))) '(1 2))
+                        (equal (payloads-of (dio/rt-tickets-swept (session-io s5))) '(1111 2222)))
+                 "drain: host poisoned directly during a poll still sweeps both tickets"))
+         (_5 (close! s5))
+         ;; A host already poisoned directly before drain starts must also sweep live tickets and keep its reason.
+         (s6 (open-cpu pool))
+         (_m (taken (dio/rt-ticket-take! (session-io s6) 1 3 3333)))
+         (_n (taken (dio/rt-ticket-take! (session-io s6) 1 4 4444)))
+         (_p6 (host-poison! s6 "device reset before drain"))
+         (r6 (dio/rt-async-drain! (session-io s6) 5000 (lambda (i) (cons 'ok t))))
+         (n (chk n (and (err? r6 "ERR_SESSION_POISONED" "device reset before drain")
+                        (equal (host-poison-msg s6) "device reset before drain")
+                        (fx= (dio/rt-ticket-live-count (session-io s6)) 0)
+                        (equal (keys-of (dio/rt-tickets-swept (session-io s6))) '(3 4))
+                        (equal (payloads-of (dio/rt-tickets-swept (session-io s6))) '(3333 4444)))
+                 "drain: host poisoned directly before drain still sweeps both tickets"))
+         (_6 (close! s6)))
+    n))
+
+;; Poisoning by hand, twice, and after the driver got there first.
+(def- test-poison ((n Tally) (pool (? dio/TicketPool))) -> Tally (!io !ffi !fs-ro)
+  (let* ((st (open-cpu pool))
+         (a (taken (dio/rt-ticket-take! (session-io st) 4 1 111)))
+         (_b (taken (dio/rt-ticket-take! (session-io st) 4 2 222)))
+         (swept (dio/rt-poison! (session-io st) "nccl async status 7 on rank 3"))
+         (n (chk n (and (equal (keys-of swept) '(1 2)) (host-poisoned? st)
+                        (equal (host-poison-msg st) "nccl async status 7 on rank 3")
+                        (fx= (dio/rt-ticket-live-count (session-io st)) 0)
+                        (err? (dio/rt-ticket-get (session-io st) a) "ERR_STALE_HANDLE" "stale"))
+                 "poison: the exact reason, and the tickets it swept"))
+         (n (chk n (and (null (dio/rt-poison! (session-io st) "later fault"))
+                        (null (dio/rt-poison! (session-io st) ""))
+                        (equal (host-poison-msg st) "nccl async status 7 on rank 3")
+                        (equal (payloads-of (dio/rt-tickets-swept (session-io st))) '(111 222)))
+                 "poison: idempotent, first reason and record intact"))
+         (_0 (close! st))
+         ;; The host poisons on a failed synchronization without knowing this ledger exists. Teardown still has
+         ;; to get the in-flight record out, under the driver's reason rather than its own.
+         (s1 (open-cpu pool))
+         (_c (taken (dio/rt-ticket-take! (session-io s1) 4 1 333)))
+         (_d (host-poison! s1 "cuStreamSynchronize failed: 700"))
+         (n (chk n (and (fx= (dio/rt-ticket-live-count (session-io s1)) 1)
+                        (equal (keys-of (dio/rt-poison! (session-io s1) "teardown")) '(1))
+                        (equal (host-poison-msg s1) "cuStreamSynchronize failed: 700")
+                        (equal (payloads-of (dio/rt-tickets-swept (session-io s1))) '(333)))
+                 "poison: a driver-poisoned session still sweeps, under the driver's reason"))
+         (_1 (close! s1))
+         (s2 (open-cpu pool))
+         (n (chk n (and (null (dio/rt-poison! (session-io s2) ""))
+                        (equal (host-poison-msg s2) "unspecified runtime fault")
+                        (dio/rt-ok? (dio/rt-dist-io-close! (session-io s2))))
+                 "poison: no ledger and no message still poison cleanly"))
+         (_2 (close! s2)))
+    n))
+
+;; ---- 4. A drain in front of a device -----------------------------------------------------------------------------
+
+;; A session on a device with no streams yet. Its host hooks are the ones above, so what the checks below add
+;; is only a stream to synchronize, a capture to refuse behind, and a driver result that fails.
+(def- open-device ((pool (? dio/TicketPool))) -> Session (!ffi !fs-ro)
+  (open-session t pool))
+
+;; Gives the session an owned stream and answers its handle.
+(def- device-stream! ((st Session) (handle i64)) -> i64 !ffi
+  (let ((h (host-state (session-host st))))
+    (host-put! (session-host st) (hoststate-with-streams h (append (hoststate-streams h) (list handle))))
+    handle))
+
+;; The synchronizations the host has been asked for.
+(def- host-log ((st Session)) -> str !ffi
+  (hoststate-log (host-state (session-host st))))
+
+;; Forgets the log.
+(def- log-clear! ((st Session)) -> bool !ffi
+  (host-put! (session-host st) (hoststate-with-log (host-state (session-host st)) "")))
+
+;; Makes synchronization answer rc from here on.
+(def- fail-sync! ((st Session) (rc i64)) -> bool !ffi
+  (host-put! (session-host st) (hoststate-with-sync-rc (host-state (session-host st)) rc)))
+
+;; True while a graph capture is open.
+(def- host-capturing? ((st Session)) -> bool !ffi
+  (hoststate-capturing (host-state (session-host st))))
+
+;; Opens a capture, after the streams synchronize, as a device session does.
+(def- capture-begin! ((st Session)) -> (pair sym any) !ffi
+  (let ((joined (cell-sync-all! (session-host st))))
+    (if (dio/rt-ok? joined)
+      (progn (host-put! (session-host st) (hoststate-with-capturing (host-state (session-host st)) t))
+             (dio/rt-ok nil))
+      joined)))
+
+;; Ends a capture without keeping its graph.
+(def- capture-abort! ((st Session)) -> bool !ffi
+  (host-put! (session-host st) (hoststate-with-capturing (host-state (session-host st)) nil)))
+
+;; Streams wait behind the tickets, a capture refuses the drain whole, and a failed synchronization poisons.
+(def- test-drain-device ((n Tally) (pool (? dio/TicketPool))) -> Tally (!io !ffi !fs-ro)
+  (let* ((st (open-device pool))
+         (s1 (device-stream! st 8192))
+         (_a (taken (dio/rt-ticket-take! (session-io st) 1 1 16)))
+         (_0 (log-clear! st))
+         (seen (c-calloc 4 8))
+         (r (dio/rt-async-drain! (session-io st) 5000
+                                 (lambda (info)
+                                   ;; What the driver had been asked by the time the ticket finished.
+                                   (ffi-write-i64 seen 0 (len (host-log st)))
+                                   (cons 'ok t))))
+         (n (chk n (and (equal r (cons 'ok 1)) (fx= (ffi-read-i64-fx seen 0) 0)
+                        (equal (host-log st) (cat "sync(" (str s1) ");sync(0);")))
+                 "drain device: the ticket retires first, then every stream synchronizes"))
+         (_b (taken (dio/rt-ticket-take! (session-io st) 1 2 32)))
+         (_1 (capture-begin! st))
+         (_2 (log-clear! st))
+         (n (chk n (and (host-capturing? st)
+                        (err? (dio/rt-async-drain! (session-io st) 5000 (lambda (i) (progn (bump! seen 1) (cons 'ok t))))
+                              "ERR_INVALID_ARG" "graph capture")
+                        (fx= (count-of seen 1) 0) (fx= (dio/rt-ticket-live-count (session-io st)) 1)
+                        (not (host-poisoned? st)) (equal (host-log st) ""))
+                 "drain device: an open capture refuses the drain without touching a ticket"))
+         (_3 (capture-abort! st))
+         (n (chk n (and (equal (dio/rt-async-drain! (session-io st) 5000 (lambda (i) (cons 'ok t))) (cons 'ok 1))
+                        (not (host-poisoned? st)))
+                 "drain device: and the same drain works once the capture ends"))
+         ;; The tickets finish and the driver doesn't. That session is poisoned either way, and the drain says why
+         ;; rather than counting the retired ticket as a success.
+         (_c (taken (dio/rt-ticket-take! (session-io st) 1 3 48)))
+         (_4 (fail-sync! st 700))
+         (r2 (dio/rt-async-drain! (session-io st) 5000 (lambda (i) (cons 'ok t))))
+         ;; A host whose synchronization answers no result at all is the same story: nobody knows whether the
+         ;; queued work finished, so the drain can't call the retired ticket a success either.
+         (bad (open-device pool))
+         (_d (taken (dio/rt-ticket-take! (session-io bad) 1 1 16)))
+         (_5 (fail-sync! bad -1))
+         (r3 (dio/rt-async-drain! (session-io bad) 5000 (lambda (i) (cons 'ok t))))
+         (n (chk n (and (err? r2 "ERR_SESSION_POISONED" "700") (host-poisoned? st)
+                        (fx= (dio/rt-ticket-live-count (session-io st)) 0) (null (dio/rt-tickets-swept (session-io st)))
+                        (err? r3 "ERR_INTERNAL" "answered no result") (host-poisoned? bad)
+                        (fx= (dio/rt-ticket-live-count (session-io bad)) 0))
+                 "drain device: a failed synchronization poisons and isn't a success"))
+         (_6 (close! bad))
+         (_7 (close! st)))
+    (c-free seen)
+    n))
+
+;; ---- 5. The file stamp -------------------------------------------------------------------------------------------
+
+;; A C string the caller frees.
+(def- cstr ((s str)) -> int !ffi
+  (let ((p (c-malloc (fx+ (len s) 1))))
+    (ffi-write-bytes p (len s) s)
+    (ffi-write-u8 p (len s) 0)
+    p))
+
+;; Writes len copies of one byte to path, replacing whatever was there, and says whether the whole write landed.
+(def- write-bytes! ((path str) (byte i64) (len i64)) -> bool !ffi
+  (let* ((buf (c-calloc 1 4096))
+         (_0 (ffi-memset buf byte len))
+         (fd (c-open path 577 384))
+         (ok (and (fx>= fd 0) (fx= (c-write fd buf len) len))))
+    (if (fx>= fd 0) (c-close fd))
+    (c-free buf)
+    ok))
+
+;; Sets both times of path to one exact moment. Exact times are what let the checks below isolate a single field:
+;; a replacement can carry the old file's size and time to the nanosecond, so only its inode can give it away.
+(def- set-time! ((path str) (sec i64) (nsec i64)) -> bool !ffi
+  (let ((ts (c-calloc 1 32)))
+    (ffi-write-i64 ts 0 sec)
+    (ffi-write-i64 ts 8 nsec)
+    (ffi-write-i64 ts 16 sec)
+    (ffi-write-i64 ts 24 nsec)
+    (let ((rc (c-utimensat -100 path ts 0)))
+      (c-free ts)
+      (fx= rc 0))))
+
+;; Stamp of a successful stat, or a stamp of zeros a check will notice.
+(def- stamp-of ((r (pair sym any))) -> dio/PathStat
+  (if (and (dio/rt-ok? r) (dio/pathstat-p (cdr r))) (cdr r) (dio/make-pathstat 0 0 0 0 -1)))
+
+;; True on aarch64, from machine at offset 260 of struct utsname.
+(def- host-aarch64? () -> bool !ffi
+  (let* ((ub (ffi-alloc-buf 1024))
+         (rc (c-uname ub))
+         (machine (if (fx= rc 0) (ffi-read-cstr (fx+ ub 260) 65) "")))
+    (ffi-free-buf ub 1024)
+    (equal machine "aarch64")))
+
+;; Opens a directory without following a symlink at the last component, for use as a dir-fd, or -1. The flags
+;; are O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, which x86-64 and aarch64 number differently.
+(def- dir-open-safe ((path str)) -> i64 !ffi
+  (if (or (fx= (len path) 0) (fx>= (bytes-find-byte path 0 0) 0))
+    -1
+    (c-open path (if (host-aarch64?) 573440 720896) 0)))
+
+;; Edits in place, an atomic replacement that copies everything it can, and the names that aren't regular files.
+(def- test-path-stat ((n Tally) (dir str)) -> Tally (!io !ffi)
+  (let* ((path (cat dir "/ckpt.bin"))
+         (dirfd (dir-open-safe dir))
+         (made (and (write-bytes! path 65 100) (set-time! path 1700000000 123456789)))
+         (a (stamp-of (dio/rt-path-stat path)))
+         (n (chk n (and made (fx>= dirfd 0) (> (dio/pathstat-dev a) 0) (> (dio/pathstat-ino a) 0)
+                        (fx= (dio/pathstat-size a) 100)
+                        (fx= (dio/pathstat-mtime-sec a) 1700000000)
+                        (fx= (dio/pathstat-mtime-nsec a) 123456789))
+                 "stamp: the exact size and modification time the kernel holds"))
+         (fd (c-open path 0 0))
+         (n (chk n (and (fx>= fd 0)
+                        (dio/rt-path-stamp-same? a (stamp-of (dio/rt-fd-stat fd)))
+                        (dio/rt-path-stamp-same? a (stamp-of (dio/rt-path-stat-at dirfd "ckpt.bin")))
+                        (dio/rt-path-stamp-same? a (stamp-of (dio/rt-path-stat path))))
+                 "stamp: a held descriptor, a trusted directory and a path all agree"))
+         (_l (c-link path (cat dir "/hard.bin")))
+         (n (chk n (dio/rt-path-stamp-same? a (stamp-of (dio/rt-path-stat (cat dir "/hard.bin"))))
+                 "stamp: a hard link is the same file, because it is"))
+         ;; One field at a time. The time moves while the size is put back, then the size moves while the time is.
+         (_e (and (write-bytes! path 66 100) (set-time! path 1700000001 123456789)))
+         (b (stamp-of (dio/rt-path-stat path)))
+         (n (chk n (and (dio/rt-path-same-file? a b) (not (dio/rt-path-stamp-same? a b))
+                        (fx= (dio/pathstat-size b) 100)
+                        (not (dio/rt-path-stamp-same? a (stamp-of (dio/rt-fd-stat fd)))))
+                 "stamp: an edit in place shows in the time, on the path and on the held descriptor"))
+         (_t (and (write-bytes! path 67 40) (set-time! path 1700000001 123456789)))
+         (d0 (stamp-of (dio/rt-path-stat path)))
+         (n (chk n (and (dio/rt-path-same-file? b d0) (not (dio/rt-path-stamp-same? b d0))
+                        (fx= (dio/pathstat-size d0) 40)
+                        (fx= (dio/pathstat-mtime-sec d0) (dio/pathstat-mtime-sec b))
+                        (fx= (dio/pathstat-mtime-nsec d0) (dio/pathstat-mtime-nsec b)))
+                 "stamp: a truncation with the time put back still shows in the size"))
+         ;; The replacement copies the size and both time fields exactly, so the inode is the only witness left.
+         (stage (cat dir "/stage.tmp"))
+         (_s (and (write-bytes! stage 67 40) (set-time! stage 1700000001 123456789)))
+         (_r (c-rename stage path))
+         (new (stamp-of (dio/rt-path-stat path)))
+         (held (stamp-of (dio/rt-fd-stat fd)))
+         (n (chk n (and (fx= _r 0) (not (dio/rt-path-same-file? d0 new))
+                        (not (dio/rt-path-stamp-same? d0 new))
+                        (= (dio/pathstat-dev d0) (dio/pathstat-dev new))
+                        (fx= (dio/pathstat-size new) 40)
+                        (fx= (dio/pathstat-mtime-sec new) 1700000001)
+                        (fx= (dio/pathstat-mtime-nsec new) 123456789))
+                 "stamp: an atomic rename gives itself away by inode alone"))
+         (n (chk n (and (dio/rt-path-stamp-same? held d0)
+                        (dio/rt-path-stamp-same? (stamp-of (dio/rt-path-stat (cat dir "/hard.bin"))) d0))
+                 "stamp: the confined descriptor still names the file its reader opened"))
+         (_x (c-close fd))
+         ;; A nanosecond on its own, since a stamp that only kept seconds would call these two versions one.
+         (_n (set-time! path 1700000001 123456790))
+         (n (chk n (not (dio/rt-path-stamp-same? new (stamp-of (dio/rt-path-stat path))))
+                 "stamp: one nanosecond is a different version"))
+         (n (test-path-refused n dir dirfd path)))
+    (c-close dirfd)
+    n))
+
+;; Symlinks, FIFOs, directories, missing names and spellings no syscall should see.
+(def- test-path-refused ((n Tally) (dir str) (dirfd i64) (path str)) -> Tally (!io !ffi)
+  (let* ((_s (c-symlink path (cat dir "/link.bin")))
+         (_f (c-mkfifo (cat dir "/pipe") 384))
+         (n (chk n (and (err? (dio/rt-path-stat (cat dir "/link.bin")) "ERR_IO" "symlink")
+                        (err? (dio/rt-path-stat-at dirfd "link.bin") "ERR_IO" "symlink"))
+                 "stamp: a symlink leaf isn't followed to its target"))
+         (n (chk n (and (err? (dio/rt-path-stat (cat dir "/pipe")) "ERR_IO" "not a regular file")
+                        (err? (dio/rt-path-stat dir) "ERR_IO" "not a regular file")
+                        (err? (dio/rt-fd-stat dirfd) "ERR_IO" "not a regular file")
+                        (err? (dio/rt-path-stat "/dev/null") "ERR_IO" "not a regular file"))
+                 "stamp: a FIFO, a directory and a device have no stamp"))
+         (n (chk n (and (err? (dio/rt-path-stat (cat dir "/absent.bin")) "ERR_NOT_FOUND" "errno 2")
+                        (err? (dio/rt-path-stat (cat path "/under.bin")) "ERR_NOT_FOUND" "errno 20")
+                        (err? (dio/rt-path-stat-at dirfd "absent.bin") "ERR_NOT_FOUND" "errno 2"))
+                 "stamp: work that isn't there keeps its own code"))
+         (nul (bytes-of '(47 116 109 112 0 47 120) (strbuf-new 8)))
+         (n (chk n (and (err? (dio/rt-path-stat "") "ERR_INVALID_ARG" "empty")
+                        (err? (dio/rt-path-stat nul) "ERR_INVALID_ARG" "NUL")
+                        (err? (dio/rt-path-stat (cat "/" (repeat-byte 97 4096 nil))) "ERR_INVALID_ARG" "too long")
+                        (err? (dio/rt-fd-stat -1) "ERR_INVALID_ARG" "negative"))
+                 "stamp: an empty, truncated or endless path never reaches the kernel"))
+         (closed (c-open path 0 0))
+         (_c (c-close closed))
+         (n (chk n (err? (dio/rt-fd-stat closed) "ERR_IO" "errno 9")
+                 "stamp: a closed descriptor says so instead of stamping the next file"))
+         (n (chk n (and (err? (dio/rt-path-stat-at dirfd "../ckpt.bin") "ERR_INVALID_ARG" "plain file name")
+                        (err? (dio/rt-path-stat-at dirfd "sub/ckpt.bin") "ERR_INVALID_ARG" "plain file name")
+                        (err? (dio/rt-path-stat-at dirfd "..") "ERR_INVALID_ARG" "plain file name")
+                        (err? (dio/rt-path-stat-at dirfd ".") "ERR_INVALID_ARG" "plain file name")
+                        (err? (dio/rt-path-stat-at dirfd (repeat-byte 97 256 nil)) "ERR_INVALID_ARG" "plain file name")
+                        (err? (dio/rt-path-stat-at -1 "ckpt.bin") "ERR_INVALID_ARG" "plain file name"))
+                 "stamp: a name that could leave its directory is refused outright"))
+         ;; An empty file is a real version of a real file, and a stamp of zeros would lose it.
+         (_e (and (write-bytes! (cat dir "/empty.bin") 65 0) (set-time! (cat dir "/empty.bin") 1700000002 5)))
+         (empty (stamp-of (dio/rt-path-stat (cat dir "/empty.bin"))))
+         (n (chk n (and (fx= (dio/pathstat-size empty) 0) (> (dio/pathstat-ino empty) 0)
+                        (fx= (dio/pathstat-mtime-nsec empty) 5)
+                        (not (dio/rt-path-same-file? empty (stamp-of (dio/rt-path-stat path)))))
+                 "stamp: an empty file still has an identity"))
+         ;; A stamp asks about the file, not for its bytes, so permissions on the file itself don't decide it.
+         (_u (and (write-bytes! (cat dir "/locked.bin") 65 12) (fx= (c-chmod (cat dir "/locked.bin") 0) 0)))
+         (n (chk n (and _u (fx= (dio/pathstat-size (stamp-of (dio/rt-path-stat (cat dir "/locked.bin")))) 12)
+                        (fx= (dio/pathstat-size (stamp-of (dio/rt-path-stat-at dirfd "locked.bin"))) 12))
+                 "stamp: an unreadable regular file still stamps")))
+    n))
+
+;; A string of count copies of one byte.
+(def- repeat-byte ((byte0 i64) (count i64) (acc (list i64))) -> str
+  (if (fx<= count 0)
+    (bytes-of acc (strbuf-new 4096))
+    (repeat-byte byte0 (fx- count 1) (cons byte0 acc))))
+
+;; Removes the fixtures and says whether the directory went too, which is how a leaked name gets noticed.
+(def- cleanup ((dir str)) -> bool !ffi
+  (let ((names (list "ckpt.bin" "hard.bin" "link.bin" "pipe" "empty.bin" "locked.bin" "stage.tmp")))
+    (unlink-all dir names)
+    (fx= (c-rmdir dir) 0)))
+
+;; Unlinks every name in dir that may still be there.
+(def- unlink-all ((dir str) (names (list str))) -> nil !ffi
+  (if (null names)
+    nil
+    (progn (c-unlink (cat dir "/" (car names))) (unlink-all dir (cdr names)))))
+
+;; Runs every group in a fresh directory. An alarm keeps a wedged drain or a lost claimant from hanging the suite.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (c-alarm 180)
+  (let* ((tmpl (cstr "/tmp/alien-p1-dist-io-XXXXXX"))
+         (made (c-mkdtemp tmpl))
+         (raw (if (= made 0) nil (ffi-read-cstr tmpl 256)))
+         (dir (if (stringp raw) raw "")))
+    (c-free tmpl)
+    (if (fx= (len dir) 0)
+      (progn (print "[FAIL] temporary directory") 1)
+      (let* ((pool (dio/rt-ticket-pool-new!))
+             (n (chk (cons 0 0) (dio/ticketpool-p pool) "pool: the process ticket pool exists"))
+             (n (test-scratch n))
+             (n (test-scratch-legacy n))
+             (n (test-scratch-contention n))
+             (n (test-tickets n pool))
+             (n (test-ticket-counter n pool))
+             (n (test-drain n pool))
+             (n (test-drain-timeout n pool))
+             (n (test-drain-failure n pool))
+             (n (test-poison n pool))
+             (n (test-drain-device n pool))
+             (n (test-ticket-exhausted n))
+             (n (test-ticket-payload-wide n pool))
+             (n (test-path-stat n dir))
+             (n (chk n (cleanup dir) "fixtures: the directory is empty and gone"))
+             (_p (dio/rt-ticket-pool-free! pool))
+             (n (chk n (null (dio/rt-ticket-pool-free! nil)) "pool: freeing a nil pool is a no-op")))
+        (print (cat (if (fx= (cdr n) 0) "P1_DIST_IO_OPS_TEST_PASSED" "P1_DIST_IO_OPS_TEST_FAILED")
+                    " (" (str (car n)) " checks, " (str (cdr n)) " failed)"))
+        (if (fx= (cdr n) 0) 0 1)))))
