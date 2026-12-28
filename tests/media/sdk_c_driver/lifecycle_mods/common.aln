@@ -1,0 +1,59 @@
+;;; tests/media/sdk_c_driver/lifecycle_mods/common.aln -- Shared worker op constants, hook flags, thread helpers, and exif call.
+
+(module sdk_c_driver.lifecycle_mods.common
+  (export op-exif op-decode op-shutdown hk-fail-pthread hk-fail-init hk-trap-once hk-fail-teardown hk-start-wait
+          hk-cmd-wait b-spawn b-cancel b-rc b-reset-sync b-wait-reached b-release-after-ms join-all rc-in exif-call)
+  (import sdk_c_driver.support :only (chk zalloc free-all u8@ u8!))
+  (import sdk_c_driver.context :only (b-sync b-thread))
+
+  (extern-c amm-exif "amm_exif_orientation" ((in c-ptr) (n u64) (ori c-ptr)) -> i32)
+  (extern-c c-usleep "usleep" ((us u32)) -> i32)
+
+  ;; Foreign-pthread worker operations and AMM_TESTING hook flag bits.
+  (def op-exif () -> i64 0)
+  (def op-decode () -> i64 1)
+  (def op-shutdown () -> i64 2)
+  (def hk-fail-pthread () -> i64 1)
+  (def hk-fail-init () -> i64 2)
+  (def hk-trap-once () -> i64 4)
+  (def hk-fail-teardown () -> i64 8)
+  (def hk-start-wait () -> i64 16)
+  (def hk-cmd-wait () -> i64 32)
+
+  ;; Start a foreign thread for the chosen SDK operation and optional rendezvous.
+  (def b-spawn ((i i64) (op i64) (in int) (n int) (barrier i64)) -> i64 !ffi
+    (b-thread 0 i op in n barrier))
+
+  ;; Join only started threads; b-thread fails closed for an inactive slot.
+  (def- b-join ((i i64)) -> i64 !ffi (b-thread 1 i 0 0 0 0))
+
+  ;; Request POSIX cancellation on an active SDK caller.
+  (def b-cancel ((i i64)) -> i64 !ffi (b-thread 2 i 0 0 0 0))
+
+  ;; Read the result of an already joined SDK caller.
+  (def b-rc ((i i64)) -> i64 !ffi (b-thread 3 i 0 0 0 0))
+
+  ;; Reset the condition-variable state before the next controlled schedule.
+  (def b-reset-sync () -> i64 !ffi (b-sync 0 0))
+
+  ;; Wait for the SDK hook to enter its rendezvous (the hook itself uses op 1).
+  (def b-wait-reached () -> i64 !ffi (b-sync 2 0))
+
+  ;; Give the queued callers time to enter before releasing the SDK hook.
+  (def b-release-after-ms ((ms i64)) -> i64 (!io !ffi)
+    (chk (= (c-usleep (fx* ms 1000)) 0) "usleep before releasing SDK hook")
+    (b-sync 3 0))
+
+  ;; Joins worker thread slots i..n-1, asserting pthread_join == 0.
+  (def join-all ((i i64) (n i64)) -> i64 (!io !ffi)
+    (if (fx>= i n) 0 (progn (chk (= (b-join i) 0) (cat "pthread_join " (str i))) (join-all (fx+ i 1) n))))
+
+  ;; True when worker slot i finished with one of the two allowed codes.
+  (def rc-in ((i i64) (a i64) (b i64)) -> bool !ffi
+    (let ((rc (b-rc i))) (or (= rc a) (= rc b))))
+
+  ;; Synchronous amm_exif_orientation over the tiny PNG (or an explicit length), returning (rc ori).
+  (def exif-call ((png int) (n i64)) -> (list i64) (!io !ffi)
+    (let* ((ori (u8! (zalloc 1) 0 1)) (rc (amm-exif png n ori)) (o (u8@ ori 0)))
+      (free-all (list ori))
+      (list rc o))))

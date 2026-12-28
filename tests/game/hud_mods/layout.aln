@@ -1,0 +1,87 @@
+;;; tests/game/hud_mods/layout.aln -- Integer Flexbox viewport, long-label wrapping, and flex touch-target checks.
+
+(module hud_mods.layout
+  (export viewport long-labels touch-target-flex)
+  (import result :as res)
+  (import touch.layout :as lay)
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch_kit.theme :as th)
+  (import game.hud :as gh)
+  (import hud_mods.common :only (tree-valid?))
+
+  ;; Check translated children against their own parents, not merely the outer viewport.
+  (def- contained? ((nodes (list lay/LayoutNode)) (width i64)) -> bool
+    (if (null nodes) t
+      (let* ((node (car nodes)) (rect (lay/layoutnode-frame node)) (w (lay/frame-w-q4 rect))
+             (x (lay/frame-x-q4 rect)) (vn (lay/layoutnode-vnode node)))
+        (and (fx>= x 0) (fx<= (fx+ x w) width)
+             (or (not (fx= (ui/vnode-kind vn) (p/AM-VIEW-BUTTON)))
+                 (and (fx>= w 704) (fx>= (lay/frame-h-q4 rect) 704)))
+             (contained? (lay/layoutnode-children node) w) (contained? (cdr nodes) width)))))
+
+  ;; Locate an actual layout node by its unique key.
+  (def- lookup ((nodes (list lay/LayoutNode)) (key i64)) -> (? lay/LayoutNode)
+    (cond
+      ((null nodes) nil)
+      ((fx= (ui/vnode-key (lay/layoutnode-vnode (car nodes))) key) (car nodes))
+      (t (let ((hit (lookup (lay/layoutnode-children (car nodes)) key)))
+           (if (null hit) (lookup (cdr nodes) key) hit)))))
+
+  ;; A badge is intact only when its text occupies at least its intrinsic single-line width.
+  (def- intact? ((nodes (list lay/LayoutNode)) (key i64) (label str)) -> bool
+    (let ((hit (lookup nodes key)))
+      (and (not (null hit))
+           (let* ((vn (lay/layoutnode-vnode hit)) (rect (lay/layoutnode-frame hit))
+                  (size (ui/vnode-get-i32 vn (p/AM-PROP-FONT-SIZE-Q4))))
+             (and (equal (ui/vnode-get-str vn (p/AM-PROP-TEXT)) label) (not (null size))
+                  (fx>= (lay/frame-w-q4 rect) (car (lay/default-measure-text label 0 700 size 0))))))))
+
+  ;; Use one column of widgets so a forced root width cannot mask a child's fixed width.
+  (def viewport ((pt i64)) -> bool
+    (let* ((tok (th/theme-dark)) (width (fx* pt 16))
+           (hud (gh/game-hud-bar 100 tok (gh/make-hudbarprops 12500 4 7 85 100 2 "Credits" 340)))
+           (boss (gh/game-boss-gauge 200 tok (gh/make-bossgaugeprops "Guardian" 2 3 50 100 1000000)))
+           (row (gh/game-leaderboard-row 300 tok (gh/make-leaderboardrowprops 1 "Ada" "AAA" 48200 "W9" t "Replay" 21)))
+           (pill (gh/game-sync-pill 400 tok (gh/make-syncpillprops nil 3 4096 15 31)))
+           (card (gh/game-upgrade-card 500 tok (gh/make-upgradecardprops "arm" "Hull Armor" "+25 HP" 2 5 160 "Pts" t 11)))
+           (root (th/kit-root-box 1 tok (list hud boss row pill card)))
+           (inner (fx- width (fx* 2 (th/themetokens-space-md-q4 tok)))))
+      (match (lay/layout-tree root width 13504 (lay/make-default-layout-ctx 16 t (res/None)))
+        ((res/Err _) nil)
+        ((res/Ok tree)
+         (let* ((nodes (lay/layoutnode-children tree)) (track (lookup nodes 205)) (fill (lookup nodes 206)))
+           (and (tree-valid? root) (contained? nodes width) (not (null track)) (not (null fill))
+                (fx= (lay/frame-w-q4 (lay/layoutnode-frame track)) inner)
+                (fx= (lay/frame-w-q4 (lay/layoutnode-frame fill)) (fx/ inner 2))
+                (intact? nodes 104 "W4") (intact? nodes 106 "x7") (intact? nodes 308 "VERIFIED")
+                (intact? nodes 404 "OFFLINE")))))))
+
+  ;; Long titles and names wrap before the short badges beside them do.
+  (def long-labels () -> bool
+    (let* ((tok (th/theme-dark)) (width (fx* 358 16))
+           (boss (gh/game-boss-gauge 200 tok
+                   (gh/make-bossgaugeprops "Guardian of the Shattered Rift" 12 16 500 1000 3200)))
+           (row (gh/game-leaderboard-row 300 tok
+                  (gh/make-leaderboardrowprops 123 "Alexandria Nightingale" "NIGHT" 98765432 "W128" t "Replay" 21)))
+           (tall (gh/game-leaderboard-row 400 tok
+                   (gh/make-leaderboardrowprops 123 "Alexandria Nightingale of the Broken Rift" "" 1 "" t "Replay" 21)))
+           (root (th/kit-root-box 1 tok (list boss row tall))))
+      (match (lay/layout-tree root width 13504 (lay/make-default-layout-ctx 16 t (res/None)))
+        ((res/Err _) nil)
+        ((res/Ok tree)
+         (let ((nodes (lay/layoutnode-children tree)))
+           (and (tree-valid? root) (contained? nodes width)
+                (intact? nodes 204 "P12/16") (intact? nodes 306 "#123")
+                (intact? nodes 308 "VERIFIED") (intact? nodes 406 "#123")
+                (intact? nodes 408 "VERIFIED")))))))
+
+  ;; An explicit size only counts when flex layout can't shrink or rebase it away.
+  (def touch-target-flex () -> bool
+    (let ((fixed (ui/style-with-size (ui/default-style) 704 704))
+          (floor (ui/style-with-min (ui/default-style) 704 704)))
+      (and (not (gh/hud-touch-target-ok? (ui/v-button 1 fixed "a" 1)))
+           (gh/hud-touch-target-ok? (ui/v-button 2 (ui/style-with-flex fixed 0 0 -1) "b" 2))
+           (not (gh/hud-touch-target-ok? (ui/v-button 3 (ui/style-with-flex fixed 0 0 0) "c" 3)))
+           (gh/hud-touch-target-ok? (ui/v-button 4 (ui/style-with-flex fixed 0 0 704) "d" 4))
+           (gh/hud-touch-target-ok? (ui/v-button 5 (ui/style-with-flex floor 0 1 0) "e" 5))))))

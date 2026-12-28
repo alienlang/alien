@@ -1,0 +1,89 @@
+;;; tests/game/bench_w4/proc_mods/bind_mount.aln -- Main bind-mounted /proc integration scenario for bench_w4_test.aln.
+
+(module bench_w4.proc_mods.bind_mount
+  (import bench_w4_core :as core)
+  (import bench_w4.support :only (check-dir-entries Ctx ctx-mock-worker ctx-node ctx-wasm in-root require skip-check
+                                  tool!))
+  (import bench_w4.preflight :only (Tools tools-unshare))
+  (import bench_w4.proc_mods.runners :only (check-bad-proc-fdinfos check-bad-proc-limits run-empty-proc run-fake-proc))
+  (import bench_w4.proc_mods.spoofed :only (check-host-proc-parsers check-spoofed-macos-marker))
+  (export check-bind-mounted-proc)
+
+  ;; Exercises valid, clamped (soft > INT64_MAX -> 0), high-hard (2^64-2), poisoned, and empty /proc (regular files AND
+  ;; pipes across BOTH ELF and alien-run) under unshare -r -m.
+  (def check-bind-mounted-proc ((c Ctx) (c-run Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+    (check-host-proc-parsers)
+    (let ((unshare-bin (tools-unshare tools)))
+      (if (null unshare-bin)
+        (skip-check "bind-mounted /proc" "unshare -r -m")
+        (let* ((fp (in-root c "fakeproc"))
+               (ep (in-root c "emptyproc"))
+               (nofdi (in-root c "nofdiproc"))
+               (out-f (in-root c "proc_help.out"))
+               (enc-dir (in-root c "proc_enc"))
+               (enc-out (cat enc-dir "/out.json"))
+               (ok-lim "Max file size             unlimited            unlimited            bytes     \n")
+               (hi-hard-lim "Max file size             10000                18446744073709551614 bytes     \n")
+               (clamp-lim "Max file size             9223372036854775808  unlimited            bytes     \n")
+               (ok-fdi "notflags: ok\npos:\t0\nflags:\t02\nscm_fds: 0\n")
+               (base-args (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c) "--worker-script" (ctx-mock-worker c))))
+          (tool! (list "mkdir" "-p" "--" ep (cat nofdi "/self") enc-dir))
+          (write-file (cat nofdi "/self/limits") ok-lim)
+          (write-file enc-out "untouched")
+          ;; Valid synthetic /proc & hard=2^64-2 soft=10000 succeed!
+          (let ((r1 (run-fake-proc c unshare-bin fp ok-lim ok-fdi (list "--help") out-f)))
+            (require (and (fx= (at r1 0) 0) (equal (read-file out-f) (core/help-text)))
+              (cat "fake /proc valid failed: " (at r1 2))))
+          (let ((r2 (run-fake-proc c unshare-bin fp hi-hard-lim ok-fdi (list "--help") out-f)))
+            (require (and (fx= (at r2 0) 0) (equal (read-file out-f) (core/help-text)))
+              (cat "fake /proc hard=2^64-2 failed: " (at r2 2))))
+          ;; Signed loff_t clamp: soft = INT64_MAX + 1 -> effective-fsize 0 -> fails closed with exit 1 & 0 bytes written!
+          (let ((r3 (run-fake-proc c unshare-bin fp clamp-lim ok-fdi (list "--help") out-f)))
+            (require (and (fx= (at r3 0) 1) (equal (read-file out-f) ""))
+              (cat "fake /proc soft=INT64_MAX+1 must clamp to 0 and fail closed: rc=" (str (at r3 0)))))
+          ;; Poisoned limits & fdinfo fail closed.
+          (let ((bad-lims
+                  (list
+                    (cons "indented dup" (cat ok-lim "  Max file size 100 100 bytes\n"))
+                    (cons "unlimited finite" "Max file size unlimited 100 bytes\n")
+                    (cons "hard u64_max" "Max file size 100 18446744073709551615 bytes\n")
+                    (cons "soft u64_max" "Max file size 18446744073709551615 unlimited bytes\n")
+                    (cons "soft > hard" "Max file size 101 100 bytes\n")
+                    (cons "crlf limits" "Max file size 100 100 bytes\r\n")
+                    (cons "missing bytes" "Max file size 100 100\n")
+                    (cons "truncated" "Max file size 100 100 bytes")))
+                (bad-fdis
+                  (list
+                    (cons "pos space" "pos: 0\npos:\t0\nflags:\t02\n")
+                    (cons "flags space" "flags: 02\npos:\t0\nflags:\t02\n")
+                    (cons "dup flags" "pos:\t0\nflags:\t02\nflags:\t02\n")
+                    (cons "flags u32 overflow" "pos:\t0\nflags:\t040000000000\n")
+                    (cons "crlf fdinfo" "pos:\t0\r\nflags:\t02\r\n"))))
+            (check-bad-proc-limits c unshare-bin fp bad-lims ok-fdi out-f)
+            (check-bad-proc-fdinfos c unshare-bin fp ok-lim bad-fdis out-f))
+          ;; Empty-/proc jail under BOTH ELF and alien-run, testing BOTH regular file AND pipe stdout.
+          (let ((re1 (run-empty-proc c unshare-bin ep ">" out-f nil (list "--help")))
+                (re2 (run-empty-proc c unshare-bin nofdi ">" out-f nil (list "--help")))
+                (re3 (run-empty-proc c unshare-bin ep "" "" nil (append base-args (list "--out-json" enc-out))))
+                ;; ELF --help on pipe (S_ISFIFO non-regular stdout exemption) succeeds cleanly.
+                (re-pipe-help (run-empty-proc c unshare-bin ep "" "" nil (list "--help")))
+                ;; ELF benchmark run on pipe (NO --out-json) STILL fails closed because /proc/self/limits is probed!
+                (re-pipe-run (run-empty-proc c unshare-bin ep "" "" nil base-args))
+                ;; alien-run in empty-/proc jail fails closed on regular file, pipe, AND --out-json!
+                (ra1 (run-empty-proc c-run unshare-bin ep ">" out-f nil (list "--help")))
+                (ra2 (run-empty-proc c-run unshare-bin ep "" "" nil (list "--help")))
+                (ra3 (run-empty-proc c-run unshare-bin ep "" "" nil (append base-args (list "--out-json" enc-out)))))
+            (require (and (fx= (at re1 0) 1) (equal (read-file out-f) "")) "ELF empty /proc --help >out rc 1")
+            (require (and (fx= (at re2 0) 1) (equal (read-file out-f) "")) "ELF missing fdinfo/1 --help >out rc 1")
+            (require (and (fx= (at re3 0) 1) (equal (read-file enc-out) "untouched")) "ELF empty /proc out-json rc 1")
+            (require (and (fx= (at re-pipe-help 0) 0) (equal (at re-pipe-help 1) (core/help-text)))
+              (cat "ELF empty /proc --help pipe exemption failed: rc=" (str (at re-pipe-help 0)) " err=" (at re-pipe-help 2)))
+            (require (and (fx= (at re-pipe-run 0) 1) (equal (at re-pipe-run 1) ""))
+              (cat "ELF empty /proc benchmark pipe must fail closed: rc=" (str (at re-pipe-run 0))))
+            (require (and (fx= (at ra1 0) 1) (equal (read-file out-f) "")) "alien-run empty /proc --help >out rc 1")
+            (require (and (fx= (at ra2 0) 1) (equal (at ra2 1) "")) "alien-run empty /proc --help pipe rc 1")
+            (require (and (fx= (at ra3 0) 1) (equal (read-file enc-out) "untouched")) "alien-run empty /proc out-json rc 1")
+            (check-dir-entries enc-dir (list "out.json") "empty /proc out-json zero temps"))
+          (let ((skips (check-spoofed-macos-marker c tools unshare-bin)))
+            (tool! (list "rm" "-rf" "--" fp ep nofdi out-f enc-dir))
+            skips))))))

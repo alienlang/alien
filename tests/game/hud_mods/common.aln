@@ -1,0 +1,45 @@
+;;; tests/game/hud_mods/common.aln -- Tree invariant and test-id lookup helpers for hud_test.aln.
+
+(module hud_mods.common
+  (export tree-valid? find-by-tid)
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import game.hud :as gh)
+
+  ;; Recursively verify that all sibling VNode keys are unique and every AM_VIEW_BUTTON meets >= 44 pt.
+  (def- check-tree-loop ((nodes (list ui/VNode)) (seen (map i64 bool))) -> (pair bool (map i64 bool))
+    (if (null nodes)
+      (cons t seen)
+      (let* ((vn (car nodes))
+             (k (ui/vnode-key vn)))
+        (cond
+          ((has seen k) (cons nil seen))
+          ((and (fx= (ui/vnode-kind vn) (p/AM-VIEW-BUTTON)) (not (gh/hud-touch-target-ok? vn)))
+           (cons nil seen))
+          ((and (fx= (ui/vnode-kind vn) (p/AM-VIEW-BUTTON))
+                (or (null (ui/vnode-get-str vn (p/AM-PROP-TEST-ID)))
+                    (null (ui/vnode-get-str vn (p/AM-PROP-A11Y-LABEL)))))
+           (cons nil seen))
+          (t
+           (let ((sub-res (check-tree-loop (ui/vnode-children vn) (put seen k t))))
+             (if (not (car sub-res))
+               sub-res
+               (check-tree-loop (cdr nodes) (cdr sub-res)))))))))
+
+  ;; Check full VNode subtree for unique keys and button touch-target/a11y invariants.
+  (def tree-valid? ((root ui/VNode)) -> bool
+    (car (check-tree-loop (list root) (map))))
+
+  ;; Recursively search a VNode subtree for the first node matching test-id.
+  (def- find-by-tid-list ((nodes (list ui/VNode)) (tid str)) -> (? ui/VNode)
+    (if (null nodes)
+      nil
+      (let ((hit (find-by-tid (car nodes) tid)))
+        (if (not (null hit)) hit (find-by-tid-list (cdr nodes) tid)))))
+
+  ;; Search VNode vn and its children for AM-PROP-TEST-ID == tid.
+  (def find-by-tid ((vn ui/VNode) (tid str)) -> (? ui/VNode)
+    (let ((cur (ui/vnode-get-str vn (p/AM-PROP-TEST-ID))))
+      (if (and (not (null cur)) (equal cur tid))
+        vn
+        (find-by-tid-list (ui/vnode-children vn) tid)))))

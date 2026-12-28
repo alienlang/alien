@@ -1,0 +1,64 @@
+;;; tests/media/sdk_c_driver/lifecycle_mods/startup_tls.aln -- AMM_TESTING cases S1 to S4 (TLS errors, startup race, teardown fail).
+
+(module sdk_c_driver.lifecycle_mods.startup_tls
+  (export test-s1-tls-and-clean-shutdown test-s2-starting-race test-startup-fail test-s4-teardown-fail)
+  (import sdk_c_driver.support :only (e-ok e-trapped e-shutdown png-n chk free-all hex-buf has-sub last-err))
+  (import sdk_c_driver.context :only (b-set-hooks b-msg))
+  (import sdk_c_driver.lifecycle_mods.common :only (op-exif op-decode op-shutdown hk-fail-init hk-fail-teardown
+          hk-start-wait b-spawn b-rc b-reset-sync b-wait-reached b-release-after-ms join-all rc-in exif-call))
+
+  (extern-c amm-shutdown "amm_shutdown" () -> i32)
+
+  ;; S1: three barrier-synchronized threads leave distinct thread-local errors; clean double shutdown, then SHUTDOWN.
+  (def test-s1-tls-and-clean-shutdown ((png int)) -> i64 (!io !ffi)
+    (let ((bad (hex-buf "01020304" 4)))
+      (b-reset-sync)
+      (chk (= (b-spawn 0 (op-exif) 0 0 3) 0) "s1 spawn 0")
+      (chk (= (b-spawn 1 (op-exif) bad 4 3) 0) "s1 spawn 1")
+      (chk (= (b-spawn 2 (op-decode) png (png-n) 3) 0) "s1 spawn 2")
+      (join-all 0 3)
+      (s1-tls-check 0)
+      (s1-tls-check 1)
+      (s1-tls-check 2)
+      (let ((m0 (b-msg 0)) (m1 (b-msg 1)) (m2 (b-msg 2)))
+        (chk (and (not (equal m0 m1)) (not (equal m1 m2)) (not (equal m0 m2))) "s1 distinct TLS errors"))
+      (chk (and (= (amm-shutdown) (e-ok)) (= (amm-shutdown) (e-ok))) "s1 double shutdown")
+      (chk (and (= (at (exif-call png (png-n)) 0) (e-shutdown)) (equal (last-err) "amm: runtime is shut down")) "s1 post-shutdown")
+      (free-all (list bad))))
+
+  ;; One S1 slot: failing rc plus a non-empty diagnostic.
+  (def- s1-tls-check ((i i64)) -> i64 (!io !ffi)
+    (chk (and (not (= (b-rc i) 0)) (fx> (len (b-msg i)) 0)) (cat "s1 slot " (str i))))
+
+  ;; S2: two first-time callers race two amm_shutdown calls while startup is held, so one shutdown waits for the other.
+  (def test-s2-starting-race ((png int)) -> i64 (!io !ffi)
+    (progn
+      (b-reset-sync)
+      (b-set-hooks (hk-start-wait))
+      (chk (= (b-spawn 0 (op-exif) png (png-n) 0) 0) "s2 spawn 0")
+      (b-wait-reached)
+      (chk (= (b-spawn 1 (op-exif) png (png-n) 0) 0) "s2 spawn 1")
+      (chk (= (b-spawn 2 (op-shutdown) 0 0 0) 0) "s2 spawn shutdown")
+      (chk (= (b-spawn 3 (op-shutdown) 0 0 0) 0) "s2 spawn second shutdown")
+      (b-release-after-ms 5)
+      (join-all 0 4)
+      (chk (and (= (b-rc 2) (e-ok)) (= (b-rc 3) (e-ok)) (rc-in 0 (e-ok) (e-shutdown)) (rc-in 1 (e-ok) (e-shutdown))) "s2 outcomes")))
+
+  ;; S3/S4: forced pthread_create or amm_alien_lib_init startup failure traps permanently.
+  (def test-startup-fail ((png int) (flags i64)) -> i64 (!io !ffi)
+    (progn
+      (b-set-hooks flags)
+      (chk (and (= (at (exif-call png (png-n)) 0) (e-trapped))
+                (equal (last-err) (if (= flags (hk-fail-init)) "amm: alien_lib_init failed" "amm: worker spawn failed")))
+           "startup-fail first call")
+      (chk (and (= (amm-shutdown) (e-trapped)) (fx> (len (last-err)) 0)) "startup-fail shutdown")
+      (chk (= (at (exif-call png (png-n)) 0) (e-trapped)) "startup-fail sticky")))
+
+  ;; S4 teardown: a failing teardown makes shutdown report TRAPPED (sticky) with a diagnostic.
+  (def test-s4-teardown-fail ((png int)) -> i64 (!io !ffi)
+    (progn
+      (chk (= (at (exif-call png (png-n)) 0) (e-ok)) "s4_td warm-up")
+      (b-set-hooks (hk-fail-teardown))
+      (chk (and (= (amm-shutdown) (e-trapped)) (has-sub (last-err) "teardown failed")) "s4_td shutdown")
+      (chk (= (amm-shutdown) (e-trapped)) "s4_td sticky")
+      (chk (and (= (at (exif-call png (png-n)) 0) (e-trapped)) (equal (last-err) "amm: runtime is trapped")) "s4_td latches the trap"))))

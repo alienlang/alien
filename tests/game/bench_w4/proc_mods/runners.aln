@@ -1,0 +1,52 @@
+;;; tests/game/bench_w4/proc_mods/runners.aln -- Bind-mounted /proc runner helpers and poisoned payload loops.
+
+(module bench_w4.proc_mods.runners
+  (import bench_w4.support :only (Ctx ExecRes in-root invoke require StrList tool! under))
+  (export run-fake-proc run-empty-proc check-bad-proc-limits check-bad-proc-fdinfos)
+
+  ;; ---- Runs under another /proc ----
+
+  ;; Runs compiled ELF against a bind-mounted synthetic /proc with custom limits and fdinfo/1.
+  (def run-fake-proc ((c Ctx) (unshare-bin str) (fakeproc str) (limits str) (fdinfo str)
+                      (args StrList) (redir-out str)) -> ExecRes (!fs !exec)
+    (let* ((pdir (cat fakeproc "/self/fdinfo"))
+           (script (cat "set -eu; fp=$1; out=$2; shift 2; "
+                        "mount --bind \"$fp\" /proc; "
+                        "if [ -n \"$out\" ]; then exec \"$@\" >\"$out\"; else exec \"$@\"; fi")))
+      (tool! (list "mkdir" "-p" "--" pdir))
+      (write-file (cat fakeproc "/self/limits") limits)
+      (write-file (cat pdir "/1") fdinfo)
+      (write-file (cat pdir "/2") "pos:\t0\nflags:\t02\n")
+      (invoke (under c (list unshare-bin "-r" "-m" "/bin/sh" "-c" script "sh" fakeproc redir-out))
+        (in-root c "work") args)))
+
+  ;; Runs compiled ELF against a bind-mounted empty/partial /proc with optional prlimit wrapper.
+  (def run-empty-proc ((c Ctx) (unshare-bin str) (empty-proc str) (redir str) (redir-path str)
+                       (pre StrList) (args StrList)) -> ExecRes !exec
+    (let* ((script (cat "set -eu; fp=$1; out=$2; shift 2; "
+                        "mount --bind \"$fp\" /proc; "
+                        (if (equal redir "") "exec \"$@\"" (cat "exec \"$@\" " redir "\"$out\""))))
+           (wrap (append (list unshare-bin "-r" "-m" "/bin/sh" "-c" script "sh" empty-proc redir-path) pre)))
+      (invoke (under c wrap) (in-root c "work") args)))
+
+  ;; Iterates poisoned /proc/self/limits payloads and asserts --help >out fails closed without writing.
+  (def check-bad-proc-limits ((c Ctx) (unshare-bin str) (fp str) (cases (list (pair str str)))
+                              (ok-fdi str) (out-f str)) -> bool (!fs !fs-ro !exec)
+    (if (null cases)
+      t
+      (let* ((item (car cases))
+             (r (run-fake-proc c unshare-bin fp (cdr item) ok-fdi (list "--help") out-f)))
+        (require (and (fx= (at r 0) 1) (equal (read-file out-f) ""))
+          (cat "fake /proc bad limits (" (car item) "): rc=" (str (at r 0))))
+        (check-bad-proc-limits c unshare-bin fp (cdr cases) ok-fdi out-f))))
+
+  ;; Iterates poisoned /proc/self/fdinfo/1 payloads and asserts --help >out fails closed without writing.
+  (def check-bad-proc-fdinfos ((c Ctx) (unshare-bin str) (fp str) (ok-lim str) (cases (list (pair str str)))
+                               (out-f str)) -> bool (!fs !fs-ro !exec)
+    (if (null cases)
+      t
+      (let* ((item (car cases))
+             (r (run-fake-proc c unshare-bin fp ok-lim (cdr item) (list "--help") out-f)))
+        (require (and (fx= (at r 0) 1) (equal (read-file out-f) ""))
+          (cat "fake /proc bad fdinfo (" (car item) "): rc=" (str (at r 0))))
+        (check-bad-proc-fdinfos c unshare-bin fp ok-lim (cdr cases) out-f)))))
