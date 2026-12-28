@@ -15,6 +15,10 @@
 ;;;   - lib/acr_quic_sansio_core.aln (client).
 ;;; Also: messages that straddle a key change, application data before completion, post-handshake messages sent early, and the
 ;;; compatibility ChangeCipherSpec, which may come once before each message and nowhere else.
+;;; Content checks: 7 socket cases all send a valid client Certificate and test a TLS 1.3 server checking client
+;;; CertificateVerify (tampered signature, wrong signature scheme, omitted CertificateVerify) and client Finished
+;;; (tampered MAC). 16 pure sans-I/O cases test a TLS 1.3 client checking an empty server Certificate (the only bad
+;;; server Certificate among the 16), server CertificateVerify (tampered signature, wrong scheme, omitted) and server Finished (tampered MAC), half with client authentication enabled and half without. Sans-I/O checks refusal and wiped slots; socket checks close/alert and no returned connection. New empty-Certificate refusals are client-side.
 ;;;
 ;;; RFC 8446 Section 4 requires the unexpected_message alert for a message out of order. lib/acr_quic.aln reports it as
 ;;; 0x010a, or PROTOCOL_VIOLATION where RFC 9001 wants that, which is checked. lib/acr_tls.aln
@@ -304,6 +308,14 @@
 (def- corrupt ((s str)) -> str
   (let ((n (fx- (len s) 1))) (cat (sub s 0 n) (bytes-byte (fxxor (byte s n) 1)))))
 
+;; Flip the byte of s at offset i, for targeting a signature or verify_data byte.
+(def- flip-at ((s str) (i i64)) -> str
+  (cat (sub s 0 i) (cat (bytes-byte (fxxor (byte s i) 1)) (sub s (fx+ i 1) (len s)))))
+
+;; CertificateVerify message m with its signature scheme replaced, keeping a well-formed body.
+(def- cv-scheme-set ((m str) (scheme i64)) -> str
+  (cat (sub m 0 4) (cat (tc/bytes-u16-be scheme) (sub m 6 (len m)))))
+
 ;; At every encrypted stage: Finished with a wrong MAC is still an order error (the order check runs first), and so
 ;; are application data, even with the right message as its content, and the right message sent in the clear.
 (def- cli-stage-probes ((k Pki) (ss (list Stage)) (n i64)) -> i64
@@ -350,6 +362,101 @@
                  "fatal ERR_NET_PROTO")
       "client: server CertificateVerify with a bad signature (client auth)"))))
 
+;; Server CertificateVerify variants, with and without client auth: a flipped signature byte, a wrong scheme, a
+;; signature over a different transcript and a signature from a different key are each refused at once with wiped
+;; slots, so a bypass of the server check fails here instead of completing the handshake.
+(def- cli-bad-cv-variants ((k Pki)) -> i64
+  (total (list
+    (ran (equal (cli-probe k (make-stage "after Certificate" (list 8 11) (list 15))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (flip-at (msg-of k nil (cli-tr cl) sec 15) 8))))
+                 "fatal ERR_NET_PROTO")
+      "client: server CertificateVerify with a flipped signature byte")
+    (ran (equal (cli-probe k (make-stage "after Certificate (client auth)" (list 8 13 11) (list 15))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (flip-at (msg-of k nil (cli-tr cl) sec 15) 8))))
+                 "fatal ERR_NET_PROTO")
+      "client: server CertificateVerify with a flipped signature byte (client auth)")
+    (ran (equal (cli-probe k (make-stage "after Certificate" (list 8 11) (list 15))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (cv-scheme-set (msg-of k nil (cli-tr cl) sec 15) 1027))))
+                 "fatal ERR_NET_PROTO")
+      "client: server CertificateVerify with a wrong scheme")
+    (ran (equal (cli-probe k (make-stage "after Certificate (client auth)" (list 8 13 11) (list 15))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (cv-scheme-set (msg-of k nil (cli-tr cl) sec 15) 1027))))
+                 "fatal ERR_NET_PROTO")
+      "client: server CertificateVerify with a wrong scheme (client auth)")
+    (ran (equal (cli-probe k (make-stage "after Certificate" (list 8 11) (list 15))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (mk-cv (pki-seed k) (cat (cli-tr cl) "wrong-transcript") nil))))
+                 "fatal ERR_NET_PROTO")
+      "client: server CertificateVerify over a different transcript")
+    (ran (equal (cli-probe k (make-stage "after Certificate (client auth)" (list 8 13 11) (list 15))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (mk-cv (pki-seed k) (cat (cli-tr cl) "wrong-transcript") nil))))
+                 "fatal ERR_NET_PROTO")
+      "client: server CertificateVerify over a different transcript (client auth)")
+    (ran (equal (cli-probe k (make-stage "after Certificate" (list 8 11) (list 15))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (mk-cv (pki-cli-seed k) (cli-tr cl) nil))))
+                 "fatal ERR_NET_PROTO")
+      "client: server CertificateVerify from a different key")
+    (ran (equal (cli-probe k (make-stage "after Certificate (client auth)" (list 8 13 11) (list 15))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (mk-cv (pki-cli-seed k) (cli-tr cl) nil))))
+                 "fatal ERR_NET_PROTO")
+      "client: server CertificateVerify from a different key (client auth)"))))
+
+;; Server Finished variants at the Finished stage, with and without client auth: first and last verify_data byte
+;; flips are refused with a bad-MAC fatal and wiped slots.
+(def- cli-bad-fin-variants ((k Pki)) -> i64
+  (total (list
+    (ran (equal (cli-probe k (make-stage "after CertificateVerify" (list 8 11 15) (list 20))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (flip-at (msg-of k nil (cli-tr cl) sec 20) 4))))
+                 "fatal ERR_TLS_BAD_RECORD_MAC")
+      "client: server Finished with the first verify_data byte flipped")
+    (ran (equal (cli-probe k (make-stage "after CertificateVerify (client auth)" (list 8 13 11 15) (list 20))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (flip-at (msg-of k nil (cli-tr cl) sec 20) 4))))
+                 "fatal ERR_TLS_BAD_RECORD_MAC")
+      "client: server Finished with the first verify_data byte flipped (client auth)")
+    (ran (equal (cli-probe k (make-stage "after CertificateVerify" (list 8 11 15) (list 20))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (corrupt (msg-of k nil (cli-tr cl) sec 20)))))
+                 "fatal ERR_TLS_BAD_RECORD_MAC")
+      "client: server Finished with the last verify_data byte flipped")
+    (ran (equal (cli-probe k (make-stage "after CertificateVerify (client auth)" (list 8 13 11 15) (list 20))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (corrupt (msg-of k nil (cli-tr cl) sec 20)))))
+                 "fatal ERR_TLS_BAD_RECORD_MAC")
+      "client: server Finished with the last verify_data byte flipped (client auth)"))))
+
+;; A flight that skips CertificateVerify or carries an empty Certificate is refused at once with wiped slots.
+(def- cli-skip-cv-empty-cert ((k Pki)) -> i64
+  (total (list
+    (ran (equal (cli-probe k (make-stage "after Certificate" (list 8 11) (list 15))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (msg-of k nil (cli-tr cl) sec 20))))
+                 "fatal ERR_NET_PROTO")
+      "client: Certificate and Finished skipping CertificateVerify")
+    (ran (equal (cli-probe k (make-stage "after Certificate (client auth)" (list 8 13 11) (list 15))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (msg-of k nil (cli-tr cl) sec 20))))
+                 "fatal ERR_NET_PROTO")
+      "client: Certificate and Finished skipping CertificateVerify (client auth)")
+    (ran (equal (cli-probe k (make-stage "after EncryptedExtensions" (list 8) (list 11 13))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (msg-of k nil (cli-tr cl) sec (no-cert-type)))))
+                 "fatal ERR_NET_PROTO")
+      "client: empty Certificate where a certificate is required")
+    (ran (equal (cli-probe k (make-stage "after CertificateRequest" (list 8 13) (list 11))
+                 (lambda ((cl Cli) (sec str) (seq i64)) -> str
+                   (seal sec seq 22 (msg-of k nil (cli-tr cl) sec (no-cert-type)))))
+                 "fatal ERR_NET_PROTO")
+      "client: empty Certificate where a certificate is required (client auth)"))))
+
 ;; Decode a fixed hex fixture to raw bytes.
 (def- hx ((s str)) -> str (must (c/hex-decode s) s))
 
@@ -372,7 +479,7 @@
                    (ran (equal (get ak 'c-iv) (hx civx)) (cat "app secrets KAT c iv " (str cipher)))
                    (ran (equal (get ak 's-key) (hx skeyx)) (cat "app secrets KAT s key " (str cipher)))
                    (ran (equal (get ak 's-iv) (hx sivx)) (cat "app secrets KAT s iv " (str cipher)))
-                   (ran (not (equal (hx capx) (hx sapx))) (cat "app secrets KAT c and s differ " (str cipher))))))))
+                   (ran (not (equal (get ak 'c-ap) (get ak 's-ap))) (cat "app secrets KAT c and s differ " (str cipher))))))))
          (n1 (funcall chk "005cb112fd8eb4ccc623bb88a07c64b3ede1605363fc7d0df8c7ce4ff0fb4ae6"
                       "b0aeffc46a2cfe33114e6fd7d51f9f04b1ca3c497dab08934a774a9d9ad7dbf3" 4865
                       "2abbf2b8e381d23dbebe1dd2a7d16a8bf484cb4950d23fb7fb7fa8547062d9a1"
@@ -396,12 +503,14 @@
       ((core/SansStepFatal _ e) (error (cat "handshake: refused " e)))
       (_ (error "unexpected handshake step")))))
 
-;; Open one app record sealed with exp-s, returning its body and the next context.
-(def- open-s-body ((c core/SansIoCoreCtx) (exp-s str)) -> (pair core/SansIoCoreCtx str)
+;; Open one app record sealed with exp-s, returning its body and the next context. dir names the traffic
+;; direction (server to client) and suffix names the flight (with or without client authentication), so a
+;; failure says which direction and which flight it was.
+(def- open-s-body ((c core/SansIoCoreCtx) (exp-s str) (dir str) (suffix str)) -> (pair core/SansIoCoreCtx str)
   (match (core/sansio-open-app c (seal exp-s 0 23 "hello") 256)
     ((core/SansStepOk c1 body _) (cons c1 body))
-    ((core/SansStepFatal _ e) (error (cat "open-app: refused " e)))
-    (_ (error "unexpected open-app step"))))
+    ((core/SansStepFatal _ e) (error (cat "open-app " dir ", refused " e suffix)))
+    (_ (error (cat "unexpected open-app step " dir suffix)))))
 
 ;; Seal one app plaintext, returning its wire record and the next context.
 (def- seal-c-wire ((c core/SansIoCoreCtx)) -> (pair core/SansIoCoreCtx str)
@@ -431,7 +540,7 @@
          (exp-s (cdr pr))
          (c1 (done-ctx k cl flight))
          (cl2 (cli-hello k nil))
-         (opened (open-s-body c1 exp-s))
+         (opened (open-s-body c1 exp-s "server to client" suffix))
          (c2 (car opened))
          (body (cdr opened))
          (sealed2 (seal-c-wire c2))
@@ -449,7 +558,7 @@
 
 ;; Sans-I/O app-data exchange for both flights: without CertificateRequest and with client authentication.
 (def- cli-app-e2e ((k Pki)) -> i64
-  (fx+ (cli-app-e2e-flight k (list 8 11 15 20) "")
+  (fx+ (cli-app-e2e-flight k (list 8 11 15 20) " (no client auth)")
        (cli-app-e2e-flight k (list 8 13 11 15 20) " (client auth)")))
 
 ;; The application API refuses to seal or open while the handshake is unfinished.
@@ -665,6 +774,9 @@
     (cli-plain-sweep k t (all-types))
     (cli-ready-sweep k (all-types))
     (fx+ (cli-bad-cv k))
+    (fx+ (cli-bad-cv-variants k))
+    (fx+ (cli-bad-fin-variants k))
+    (fx+ (cli-skip-cv-empty-cert k))
     (fx+ (app-secrets-kat))
     (fx+ (cli-app-e2e k))
     (fx+ (cli-ccs k))
@@ -1171,6 +1283,48 @@
          (m (corrupt (msg-of (ep-pki e) (ep-srv e) (raw-tr r1) (if (equal sec "") (sha256 "x") sec) typ))))
     (refuse r1 (raw-hs e r1 m) (hs-rx e (raw-tr r0) r1) 'content what)))
 
+;; Send the client flight prefix, then one message built by build from the transcript and handshake secret.
+(def- tcp-srv-bad-custom ((e Ep) (prefix (list i64)) (build (fn (Pki str str) str)) (kind sym) (what str))
+  -> i64 (!io !fs-ro !actors !try)
+  (let* ((r0 (ep-open e)) (r1 (raw-script e r0 prefix)) (sec (our-secret e r1))
+         (m (funcall build (ep-pki e) (raw-tr r1) sec)))
+    (refuse r1 (raw-hs e r1 m) (hs-rx e (raw-tr r0) r1) kind what)))
+
+;; Server client-auth tamper cases (kind 13, CertificateRequest, required client certificate): a flipped
+;; client CertificateVerify signature byte, a wrong scheme, a signature over a different transcript and a
+;; signature from a different key, plus first/last byte flips of the client Finished verify_data and a
+;; Certificate + Finished flight that skips CertificateVerify, each refused with no accepted handshake.
+(def- tcp-srv-clientauth-bad ((e Ep)) -> i64 (!io !fs-ro !actors !try)
+  (total (list
+    (tcp-srv-bad-custom e (list 11)
+      (lambda ((k Pki) (tr str) (sec str)) -> str
+        (flip-at (msg-of k t tr sec 15) 8))
+      'content "server: client CertificateVerify with a flipped signature byte")
+    (tcp-srv-bad-custom e (list 11)
+      (lambda ((k Pki) (tr str) (sec str)) -> str
+        (cv-scheme-set (msg-of k t tr sec 15) 1027))
+      'content "server: client CertificateVerify with a wrong scheme")
+    (tcp-srv-bad-custom e (list 11)
+      (lambda ((k Pki) (tr str) (sec str)) -> str
+        (mk-cv (pki-cli-seed k) (cat tr "wrong-transcript") t))
+      'content "server: client CertificateVerify over a different transcript")
+    (tcp-srv-bad-custom e (list 11)
+      (lambda ((k Pki) (tr str) (sec str)) -> str
+        (mk-cv (pki-seed k) tr t))
+      'content "server: client CertificateVerify from a different key")
+    (tcp-srv-bad-custom e (list 11 15)
+      (lambda ((k Pki) (tr str) (sec str)) -> str
+        (flip-at (msg-of k t tr sec 20) 4))
+      'content "server: client Finished with the first verify_data byte flipped")
+    (tcp-srv-bad-custom e (list 11 15)
+      (lambda ((k Pki) (tr str) (sec str)) -> str
+        (corrupt (msg-of k t tr sec 20)))
+      'content "server: client Finished with the last verify_data byte flipped")
+    (tcp-srv-bad-custom e (list 11)
+      (lambda ((k Pki) (tr str) (sec str)) -> str
+        (msg-of k t tr sec 20))
+      'order "server: Certificate and Finished skipping CertificateVerify"))))
+
 ;; End-to-end app data with independently derived secrets for the client under test: s ap traffic.
 (def- tcp-app-e2e-client ((e Ep)) -> i64 (!io !fs-ro !actors !try)
   (let* ((v (ep-ready e (list 8 11 15 20)))
@@ -1211,6 +1365,46 @@
           (ran (equal (live-ours v) exp-c) "server: c ap traffic end-to-end")
           (ran (equal (live-theirs v) exp-s) "server: s ap traffic end-to-end")
           (ran (equal got "read hello") (cat "server: app data with independent c ap traffic: " got))))))))
+
+;; Valid mTLS handshake with the server under test: bidirectional app traffic under independently derived
+;; secrets. The server reads two client records, then writes one back.
+(def- tcp-app-e2e-server-mtls ((e Ep)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((m (ep-doing e 2)) (r0 (ep-open m)) (r1 (raw-script m r0 (list 11 15 20)))
+         (v (live-of m r1 (raw-tr r0))) (fd (raw-fd r1))
+         (hs (get (raw-hk r1) 'hs-secret)) (tr (raw-tr r0))
+         (pr (indep-ap hs tr 4865)) (exp-c (car pr)) (exp-s (cdr pr))
+         (rx (ep-settle m v)))
+    (progn
+      (raw-send fd (cat (seal exp-c 0 23 "one") (seal exp-c 1 23 "two")))
+      (let* ((rec (raw-frame fd)) (pt (if (null rec) nil (unseal (rx-secret rx) (rx-seq rx) rec)))
+             (got (report-what (await "server mtls app e2e"))))
+        (net/acr-tcp-close fd)
+        (total (list
+          (ran (equal (live-ours v) exp-c) "server: c ap traffic end-to-end (client auth)")
+          (ran (equal (live-theirs v) exp-s) "server: s ap traffic end-to-end (client auth)")
+          (ran (equal pt (cat "bye" (bytes-byte 23))) "server: app data with independent s ap traffic (client auth)")
+          (ran (equal got "read one, then read two, wrote")
+            (cat "server: app data with independent c ap traffic (client auth): " got))))))))
+
+;; Valid mTLS handshake with the client under test: bidirectional app traffic under independently derived
+;; secrets. The client reads two server records, then writes one back.
+(def- tcp-app-e2e-client-mtls ((e Ep)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((m (ep-doing e 2)) (v (ep-ready m (list 8 13 11 15 20))) (r1 (live-raw v))
+         (fd (raw-fd r1)) (hs (get (raw-hk r1) 'hs-secret)) (tr (raw-tr r1))
+         (pr (indep-ap hs tr 4865)) (exp-c (car pr)) (exp-s (cdr pr))
+         (_fin (raw-flight fd (get (raw-hk r1) 'c-hs) 0 3 nil))
+         (rx (make-rx (live-theirs v) 0)))
+    (progn
+      (raw-send fd (cat (seal exp-s 0 23 "one") (seal exp-s 1 23 "two")))
+      (let* ((rec (raw-frame fd)) (pt (if (null rec) nil (unseal (rx-secret rx) (rx-seq rx) rec)))
+             (got (report-what (await "client mtls app e2e"))))
+        (net/acr-tcp-close fd)
+        (total (list
+          (ran (equal (live-ours v) exp-s) "client: s ap traffic end-to-end (client auth)")
+          (ran (equal (live-theirs v) exp-c) "client: c ap traffic end-to-end (client auth)")
+          (ran (equal pt (cat "bye" (bytes-byte 23))) "client: app data with independent c ap traffic (client auth)")
+          (ran (equal got "read one, then read two, wrote")
+            (cat "client: app data with independent s ap traffic (client auth): " got))))))))
 
 ;; At one stage, every type that is not allowed: a whole valid message, then on a new connection only its first byte,
 ;; which an order check refuses without waiting for content that it could judge instead.
@@ -1556,7 +1750,8 @@
             (tcp-bad e (make-stage "after Certificate (client auth)" (list 8 13 11) (list 15)) 15 "client: server CertificateVerify with a bad signature (client auth)")
             (tcp-bad e (make-stage "after CertificateVerify" (list 8 11 15) (list 20)) 20 "client: server Finished with a bad verify_data")
             (tcp-bad e (make-stage "after CertificateVerify (client auth)" (list 8 13 11 15) (list 20)) 20 "client: server Finished with a bad verify_data (client auth)")
-            (tcp-app-e2e-client e)))))
+            (tcp-app-e2e-client e)
+            (tcp-app-e2e-client-mtls e)))))
     (net/acr-tcp-close (car lp))
     n))
 
@@ -1622,7 +1817,9 @@
             (tcp-ready e done (list 24) (known-types) 0)
             (tcp-ready-odd e done 0 0)
             (tcp-split (ep-doing e 4) done (list 24) 24 "server")
-            (tcp-app-e2e-server e)))))
+            (tcp-app-e2e-server e)
+            (tcp-srv-clientauth-bad auth)
+            (tcp-app-e2e-server-mtls auth)))))
     (net/acr-tcp-close (car lp))
     n))
 
@@ -1701,8 +1898,8 @@
     0))
 
 ;; Markers with the full case counts, so that a sweep that lost cases fails the run. Update them when cases change.
-(def- pure-marker () -> str "ORDER_PURE_OK sans-I/O TLS 5174 cases, QUIC 8238 cases")
-(def- sockets-marker () -> str "ORDER_SOCKETS_OK client 791 cases, server 648 cases")
+(def- pure-marker () -> str "ORDER_PURE_OK sans-I/O TLS 5190 cases, QUIC 8238 cases")
+(def- sockets-marker () -> str "ORDER_SOCKETS_OK client 795 cases, server 659 cases")
 
 ;; Run one built binary's part and require its marker.
 (def- run-part ((label str) (argv (list str)) (marker str)) -> bool (!io !exec)
