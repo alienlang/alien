@@ -65,12 +65,12 @@
   (def query-apply-result ((q QueryState) (req-seq i64) (tx-seq i64) (payload str)) -> QueryState
     (let ((cr (k/page-consume-terminal (querystate-req-active q) 1 (querystate-req-seq q) 1 req-seq)))
       (if (not (k/pageconsumeresult-accepted cr)) q
-        (let ((last-tx (querystate-last-applied-tx-seq q)) (next-act (k/pageconsumeresult-next-req-active cr)))
+        (let ((last-tx (querystate-last-applied-tx-seq q)) (next-act (k/pageconsumeresult-next-req-active cr))
+              (sid (querystate-store-id q)) (qid (querystate-query-id q)) (seq (querystate-req-seq q)))
           (if (fx< tx-seq last-tx)
-            (make-querystate (querystate-store-id q) (querystate-query-id q) (querystate-req-seq q) next-act
+            (make-querystate sid qid seq next-act
               last-tx (if (fx> last-tx 0) (QUERY-READY) (QUERY-IDLE)) (querystate-data q) (querystate-error q))
-            (make-querystate (querystate-store-id q) (querystate-query-id q) (querystate-req-seq q) next-act
-              tx-seq (QUERY-READY) payload ""))))))
+            (make-querystate sid qid seq next-act tx-seq (QUERY-READY) payload ""))))))
 
   ;; Apply a query error or recover from hot reload without losing committed data.
   (def query-apply-error ((q QueryState) (req-seq i64) (err-msg str)) -> QueryState
@@ -228,7 +228,7 @@
               (st/db-txn-put tx3 (CURSOR-TABLE-ID) (cursor-row sync-cursor lseq nack)))))))))
 
   ;; Build pending HAMT + doubly-linked nodes from ascending-PK rows (2 map-puts/row, no map-get, no OutboxState allocs).
-  (def- load-pend-loop ((rows (list dbt/DbRow)) (pbi (map str i64)) (nodes (map i64 PendNode)) (hd i64) (prev i64)
+  (def- load-pend-loop ((rows (list dbt/DbRow)) (pbi (!map str i64)) (nodes (!map i64 PendNode)) (hd i64) (prev i64)
                         (acked (list dbt/DbRow)) (nseq-min i64)) -> OutboxState
     (if (null rows)
       (let* ((nseq0 (if (fx= prev 0) 1 (fx+ prev 1))) (nseq (if (fx> nseq-min nseq0) nseq-min nseq0)))
@@ -242,7 +242,7 @@
                         (if (fx= prev 0) seq hd) seq acked nseq-min))))
 
   ;; Build bounded acked dedup ring directly into maps, allocating the single final OutboxState at termination.
-  (def- load-acked-loop ((rows (list dbt/DbRow)) (pbi (map str i64)) (nodes (map i64 PendNode)) (hd i64) (tl i64)
+  (def- load-acked-loop ((rows (list dbt/DbRow)) (pbi (!map str i64)) (nodes (!map i64 PendNode)) (hd i64) (tl i64)
                          (nseq i64) (ad (map str i64)) (ao (map i64 str)) (ah i64) (at-idx i64)) -> OutboxState
     (if (null rows)
       (make-outboxstate pbi nodes hd tl nseq (OUTBOX-MAX-PENDING) ad ao ah at-idx (OUTBOX-MAX-DEDUP-HISTORY))

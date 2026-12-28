@@ -1,6 +1,6 @@
 ;;; lib/touch_kit/bundle.aln -- Hardened MIR-Mob fragment admission gate and module composer.
 ;;; 100% pure (--strict-types --caps none); parses via touch.fe_sexpr/parse-source-forms and enforces
-;;; full Pass-1 generated symbol collision detection against app_src and sibling fragments.
+;;; full Pass-1 collision detection; the parser case-folds symbols, so scanning never folds a name again.
 
 (module touch_kit.bundle
   (import touch.proto_ids :as p)
@@ -49,7 +49,7 @@
          (if (not (fx= (len pair) 2)) (inv ctx "malformed struct field")
            (match (car pair)
              ((sx/SSym fnm)
-              (match (add-sym seen (cat tlow "-" (sx/ascii-lower fnm)) check-dup ctx)
+              (match (add-sym seen (cat tlow "-" fnm) check-dup ctx)
                 ((res/Err e) (res/Err e)) ((res/Ok s1) (add-fields tlow (cdr specs) s1 check-dup ctx))))
              (_ (inv ctx "field name must be symbol")))))
         (_ (inv ctx "struct field must be list")))))
@@ -63,10 +63,9 @@
          (if (null items) (inv ctx "empty data constructor")
            (match (car items)
              ((sx/SSym cnm)
-              (let ((clow (sx/ascii-lower cnm)))
-                (if (and is-frag (not (tk-type-ok? clow))) (inv ctx (cat "constructor missing Tk prefix: " cnm))
-                  (match (add-type-syms seen clow nil is-frag ctx)
-                    ((res/Err e) (res/Err e)) ((res/Ok s1) (add-ctors (cdr clauses) s1 is-frag ctx))))))
+              (if (and is-frag (not (tk-type-ok? cnm))) (inv ctx (cat "constructor missing Tk prefix: " cnm))
+                (match (add-type-syms seen cnm nil is-frag ctx)
+                  ((res/Err e) (res/Err e)) ((res/Ok s1) (add-ctors (cdr clauses) s1 is-frag ctx)))))
              (_ (inv ctx "ctor name must be symbol")))))
         (_ (inv ctx "data ctor must be list")))))
 
@@ -78,11 +77,11 @@
         (inv ctx (if struct? "struct missing type name" "data requires name and >=1 ctor"))
         (match (car (cdr items))
           ((sx/SSym tnm)
-           (let ((tlow (sx/ascii-lower tnm)) (body (cdr (cdr items))))
-             (if (and is-frag (not (tk-type-ok? tlow))) (inv ctx (cat kind " missing Tk prefix: " tnm))
-               (match (add-type-syms seen tlow struct? is-frag ctx)
+           (let ((body (cdr (cdr items))))
+             (if (and is-frag (not (tk-type-ok? tnm))) (inv ctx (cat kind " missing Tk prefix: " tnm))
+               (match (add-type-syms seen tnm struct? is-frag ctx)
                  ((res/Err e) (res/Err e))
-                 ((res/Ok s1) (if struct? (add-fields tlow body s1 is-frag ctx) (add-ctors body s1 is-frag ctx)))))))
+                 ((res/Ok s1) (if struct? (add-fields tnm body s1 is-frag ctx) (add-ctors body s1 is-frag ctx)))))))
           (_ (inv ctx (cat kind " name must be symbol")))))))
 
   ;; Register one def/def- declaration, enforcing tk- prefix on fragments.
@@ -91,10 +90,9 @@
     (if (fx< (len items) 4) (inv ctx "def requires name, params, body")
       (match (car (cdr items))
         ((sx/SSym fnm)
-         (let ((flow (sx/ascii-lower fnm)))
-           (if (and is-frag (not (and (fx>= (len flow) 4) (sx/str-starts-with? flow "tk-"))))
-             (inv ctx (cat "def missing tk- prefix: " fnm))
-             (add-sym seen flow is-frag ctx))))
+         (if (and is-frag (not (and (fx>= (len fnm) 4) (sx/str-starts-with? fnm "tk-"))))
+           (inv ctx (cat "def missing tk- prefix: " fnm))
+           (add-sym seen fnm is-frag ctx)))
         (_ (inv ctx "def name must be symbol")))))
 
   ;; Scan all top-level forms of app_src or a kit fragment, validating heads and collecting Pass-1 inventory.
@@ -106,18 +104,17 @@
          (if (null items) (inv ctx "empty top-level form")
            (match (car items)
              ((sx/SSym raw-hd)
-              (let ((hd (sx/ascii-lower raw-hd)))
-                (cond
-                  ((equal hd "caps")
-                   (if is-frag (res/Err (make-bundleerr (p/AM-ERR-CAP-DENIED) (cat ctx ": (caps ...) forbidden")))
-                     (scan-forms (cdr forms) seen is-frag ctx)))
-                  ((or (equal hd "struct") (equal hd "data"))
-                   (match (scan-type items seen hd is-frag ctx)
-                     ((res/Err e) (res/Err e)) ((res/Ok s1) (scan-forms (cdr forms) s1 is-frag ctx))))
-                  ((or (equal hd "def") (equal hd "def-"))
-                   (match (scan-def items seen is-frag ctx)
-                     ((res/Err e) (res/Err e)) ((res/Ok s1) (scan-forms (cdr forms) s1 is-frag ctx))))
-                  (t (inv ctx (cat "disallowed top-level head: " hd))))))
+              (cond
+                ((equal raw-hd "caps")
+                 (if is-frag (res/Err (make-bundleerr (p/AM-ERR-CAP-DENIED) (cat ctx ": (caps ...) forbidden")))
+                   (scan-forms (cdr forms) seen is-frag ctx)))
+                ((or (equal raw-hd "struct") (equal raw-hd "data"))
+                 (match (scan-type items seen raw-hd is-frag ctx)
+                   ((res/Err e) (res/Err e)) ((res/Ok s1) (scan-forms (cdr forms) s1 is-frag ctx))))
+                ((or (equal raw-hd "def") (equal raw-hd "def-"))
+                 (match (scan-def items seen is-frag ctx)
+                   ((res/Err e) (res/Err e)) ((res/Ok s1) (scan-forms (cdr forms) s1 is-frag ctx))))
+                (t (inv ctx (cat "disallowed top-level head: " raw-hd)))))
              (_ (inv ctx "top-level head must be symbol")))))
         (_ (inv ctx "top-level form must be list")))))
 

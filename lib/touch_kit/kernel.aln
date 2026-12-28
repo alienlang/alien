@@ -248,22 +248,18 @@
       (make-pageconsumeresult t nil) (make-pageconsumeresult nil req-active)))
 
   ;; True iff byte b is an ASCII hexadecimal digit [0-9A-Fa-f].
-  (def- hex-byte? ((b i64)) -> bool
-    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
-  ;; True iff byte b is an allowed RFC 3986 HTTPS path/query/fragment character.
+  (def- hex-byte? ((b i64)) -> bool (let ((c (fxor b 32))) (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= c 97) (fx<= c 102)))))
+  ;; True iff a non-lowercase b may appear in an HTTPS tail; punctuation is one mask over 33..64 plus _ and ~.
   (def- url-rest-byte? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
-        (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126) (fx= b 33) (fx= b 36) (fx= b 38) (fx= b 39)
-        (fx= b 40) (fx= b 41) (fx= b 42) (fx= b 43) (fx= b 44) (fx= b 59) (fx= b 61) (fx= b 58)
-        (fx= b 64) (fx= b 47) (fx= b 63) (fx= b 35)))
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 126)
+        (and (fx<= (fxand (fx- b 33) 255) 31) (not (fx= (fxand (fxshr 3590356973 (fx- b 33)) 1) 0)))))
   ;; Locate the first '/', '?', or '#' delimiter ending the HTTPS authority segment.
   (def- find-host-end ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (fx= (byte s i) 47) (fx= (byte s i) 63) (fx= (byte s i) 35))
-      i (find-host-end s (fx+ i 1) n)))
+    (if (fx>= i n) i (let ((b (byte s i))) (if (or (fx= b 47) (fx= b 63) (fx= b 35)) i (find-host-end s (fx+ i 1) n)))))
   ;; Validate lowercase LDH HTTPS hostname (>= 2 labels, alphabetic TLD lead, no xn-- A-labels or @:[]\).
   (def- check-https-host ((s str) (i i64) (end i64) (labels i64) (lbl i64) (tld-c i64) (prev-hy bool)) -> bool
     (if (fx>= i end)
-      (and (fx> lbl 0) (not prev-hy) (fx>= (fx+ labels 1) 2) (fx>= tld-c 97) (fx<= tld-c 122))
+      (and (fx> lbl 0) (not prev-hy) (fx>= labels 1) (fx>= tld-c 97) (fx<= tld-c 122))
       (let ((b (byte s i)))
         (cond
           ((and (fx= lbl 0) (fx= b 120) (fx<= (fx+ i 4) end) (string-eq-at s i "xn--")) nil)
@@ -277,6 +273,9 @@
     (if (fx>= i n) t
       (let ((b (byte s i)))
         (cond
+          ((and (fx>= b 97) (fx<= b 122)) (check-url-tail s (if (and (fx<= (fx+ i 4) n)
+               (let ((w (bytes-u32-at s i))) (fx= (fxand (fxand (fx+ w 522133279) (fxxor -1 (fx+ w 84215045))) 2155905152) 2155905152)))
+             (fx+ i 4) (fx+ i 1)) n img?))
           ((and img? (or (fx= b 63) (fx= b 35))) nil)
           ((fx= b 37)
            (if (fx>= (fx+ i 2) n) nil

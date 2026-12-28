@@ -1,5 +1,6 @@
 ;;; lib/touch_kit/media.aln -- Safe async image, plain avatar, media card, and pinch-zoomable image.
 ;;; 100% pure (--strict-types --caps none); validates URIs via touch_kit.kernel and pinch math via touch.dsl.
+;;; The fallback asset is a literal, so media does not pull in the icon table.
 
 (module touch_kit.media
   (import touch.proto_ids :as p)
@@ -7,7 +8,6 @@
   (import touch.dsl :as dsl)
   (import touch_kit.kernel :as k)
   (import touch_kit.theme :as th)
-  (import touch_kit.icons :as ic)
   (export ZoomState make-zoomstate zoomstate-p
           zoomstate-scale-q8 zoomstate-tx-q4 zoomstate-ty-q4 zoomstate-rot-q4
           zoomstate-min-scale-q8 zoomstate-max-scale-q8
@@ -50,7 +50,7 @@
 
   ;; Build sorted string props for an async image node (102 < 103 < 106 < 107).
   (def- async-image-ps ((uri str) (valid-uri bool) (placeholder-asset str) (a11y-label str)) -> (list ui/PropStr)
-    (let* ((safe-ph (if (fx> (len placeholder-asset) 0) placeholder-asset (ic/icon-asset-id (ic/IconSparkles))))
+    (let* ((safe-ph (if (fx> (len placeholder-asset) 0) placeholder-asset "icon:sparkles"))
            (p107 (th/kit-ps (p/AM-PROP-IMAGE-PLACEHOLDER) safe-ph nil))
            (p106 (if valid-uri (th/kit-ps (p/AM-PROP-IMAGE-URI) uri p107) p107))
            (p103 (if (fx> (len a11y-label) 0) (th/kit-ps (p/AM-PROP-A11Y-LABEL) a11y-label p106) p106)))

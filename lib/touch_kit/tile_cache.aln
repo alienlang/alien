@@ -53,7 +53,7 @@
     (if (null a) (make-ages -72057594037927936 used k nil nil)
       (let* ((bit (ages-bit a)) (p (parting a used k)) (late (later? p used k)) (u (if late (ages-used a) used))
              (j (if late (ages-key a) k)))
-        (cond ((fx> p bit) (if late (make-ages p u j a (add nil used k)) (make-ages p u j (add nil used k) a)))
+        (cond ((fx> p bit) (let ((leaf (make-ages -72057594037927936 used k nil nil))) (if late (make-ages p u j a leaf) (make-ages p u j leaf a))))
               ((later? bit used k) (make-ages bit u j (ages-lo a) (add (ages-hi a) used k)))
               (t (make-ages bit u j (add (ages-lo a) used k) (ages-hi a)))))))
   ;; Take out an entry that is in the trie. Its sibling takes the place of their fork.
@@ -73,19 +73,19 @@
            (a (tilecache-ages c)) (rest (if (or (null old) (not free0)) a (prune a (entry-used old) k))))
       (make-tilecache (vec-set v i (if (null new) (map-del m k) (map-put m k new)))
                       (map-put (tilecache-dirty c) i t) (tilecache-cap c)
-                      (fx+ (cache-bytes c) (fx- (if free1 b1 0) (if free0 b0 0)))
-                      (fx+ (cache-pinned-bytes c) (fx- (if free1 0 b1) (if free0 0 b0)))
-                      (fx+ (cache-count c) (fx- (if (null new) 0 1) (if (null old) 0 1)))
+                      (fx+ (tilecache-loose c) (fx- (if free1 b1 0) (if free0 b0 0)))
+                      (fx+ (tilecache-pinned c) (fx- (if free1 0 b1) (if free0 0 b0)))
+                      (fx+ (tilecache-count c) (fx- (if (null new) 0 1) (if (null old) 0 1)))
                       (if (or (null new) (not free1)) rest (add rest (entry-used new) k)))))
   ;; Return victims oldest first. Each removal follows one branch of at most 112 forks, about log n for usual times.
   (def- evict ((c TileCache) (goal i64) (acc (list i64))) -> (values TileCache (list i64))
     (let ((a (tilecache-ages c)))
-      (if (or (null a) (fx<= (cache-bytes c) goal)) (values c (reverse acc))
+      (if (or (null a) (fx<= (tilecache-loose c) goal)) (values c (reverse acc))
         (let ((k (ages-key a))) (evict (set-entry c k (entry-of c k) nil) goal (cons k acc))))))
   ;; On overflow leave a tenth of the cap free to absorb the next burst of writes.
   (def- fit ((c TileCache)) -> (values TileCache (list i64))
     (let ((cap (tilecache-cap c)))
-      (if (fx<= (cache-bytes c) cap) (values c nil) (evict c (fx- cap (fx/ cap 10)) nil))))
+      (if (fx<= (tilecache-loose c) cap) (values c nil) (evict c (fx- cap (fx/ cap 10)) nil))))
 
   ;; Forget a tile whose body is gone.
   (def cache-drop ((c TileCache) (k i64)) -> TileCache
@@ -100,25 +100,25 @@
   ;; Ignore stale or unchanged times to avoid redundant shard writes.
   (def cache-hit ((c TileCache) (k i64) (now i64)) -> TileCache
     (let ((e (entry-of c k)))
-      (if (or (null e) (fx<= now (entry-used e)) (fx> now (MAX-WORD))) c (set-entry c k e (entry-with-used e now)))))
+      (if (or (null e) (fx<= now (entry-used e)) (fx> now (MAX-WORD))) c (set-entry c k e (make-entry (entry-bytes e) now (entry-pins e))))))
   ;; Count owners up to the on-disk limit. The size and timestamp initialize new entries only.
   (def cache-pin ((c TileCache) (k i64) (bytes i64) (now i64)) -> TileCache
     (let ((e (entry-of c k)))
       (cond ((not (in-range? k bytes now)) c)
             ((null e) (set-entry c k nil (make-entry bytes now 1)))
             ((fx>= (entry-pins e) 65535) c)
-            (t (set-entry c k e (entry-with-pins e (fx+ (entry-pins e) 1)))))))
+            (t (set-entry c k e (make-entry (entry-bytes e) (entry-used e) (fx+ (entry-pins e) 1)))))))
   ;; The final unpin returns the tile to the budget, or rejects it alone if it cannot fit.
   (def cache-unpin ((c TileCache) (k i64)) -> (values TileCache (list i64))
     (let ((e (entry-of c k)))
       (cond ((or (null e) (fx= (entry-pins e) 0)) (values c nil))
             ((and (fx= (entry-pins e) 1) (fx> (entry-bytes e) (tilecache-cap c))) (values (cache-drop c k) (list k)))
-            (t (fit (set-entry c k e (entry-with-pins e (fx- (entry-pins e) 1))))))))
+            (t (fit (set-entry c k e (make-entry (entry-bytes e) (entry-used e) (fx- (entry-pins e) 1))))))))
 
   ;; Append one fixed-width record per key in canonical order.
   (def- push-entries ((sb !strbuf) (ks (list i64)) (m (map i64 Entry))) -> !strbuf
     (if (null ks) sb
-      (let* ((e (map-get m (car ks))) ((a !strbuf) (strbuf-push-u32! (strbuf-push-u56! sb (car ks)) (entry-bytes e)))
+      (let* ((k (car ks)) (e (map-get m k)) ((a !strbuf) (strbuf-push-u32! (strbuf-push-u56! sb k) (entry-bytes e)))
              ((b !strbuf) (strbuf-push-u16! (strbuf-push-u56! a (entry-used e)) (entry-pins e))))
         (push-entries b (cdr ks) m))))
   ;; Frame each shard with its number, count and a CRC32C over header and records.
@@ -130,17 +130,24 @@
       (cat s (strbuf-to-str tail))))
   ;; Encode only changed shards, including empty replacements for deleted entries.
   (def- encode-all ((is (list i64)) (v (vec (map i64 Entry))) (acc (list (pair i64 str)))) -> (list (pair i64 str))
-    (if (null is) acc (encode-all (cdr is) v (cons (cons (car is) (encode (car is) (at v (car is)))) acc))))
+    (if (null is) acc (let ((i (car is))) (encode-all (cdr is) v (cons (cons i (encode i (at v i))) acc)))))
   ;; Adopt the clean snapshot only after the host saves the returned shards.
   (def cache-dirty ((c TileCache)) -> (values TileCache (list (pair i64 str)))
     (values (tilecache-with-dirty c (map)) (encode-all (map-keys (tilecache-dirty c)) (tilecache-shards c) nil)))
-  ;; Discard the tentative snapshot if any key repeats or belongs to another shard.
-  (def- decode-go ((s str) (i i64) (p i64) (end i64) (c TileCache)) -> (? TileCache)
-    (if (fx>= p end) c
+  ;; Discard the tentative snapshot if any key repeats or belongs to another shard. One
+  ;; shard builds its map, totals and ages together, and the cache itself changes once.
+  ;; The seen check means the shard was empty, so its map length is the new tile count.
+  (def- decode-go ((s str) (i i64) (p i64) (end i64) (c TileCache) (m (!map i64 Entry))
+                    (ages (? Ages)) (loose i64) (pinned i64)) -> (? TileCache)
+    (if (fx>= p end)
+      (let ((cnt (fx+ (tilecache-count c) (map-len m))))
+        (make-tilecache (vec-set (tilecache-shards c) i m) (map-put (tilecache-dirty c) i t) (tilecache-cap c) loose pinned cnt ages))
       (let ((k (bytes-u56-at s p)))
-        (if (or (not (fx= (shard-of k) i)) (cache-has? c k)) nil
-          (let ((e (make-entry (bytes-u32-at s (fx+ p 7)) (bytes-u56-at s (fx+ p 11)) (bytes-u16-at s (fx+ p 18)))))
-            (decode-go s i (fx+ p (REC)) end (set-entry c k nil e)))))))
+        (if (or (not (fx= (shard-of k) i)) (map-has m k)) nil
+          (let* ((by (bytes-u32-at s (fx+ p 7))) (used (bytes-u56-at s (fx+ p 11))) (pins (bytes-u16-at s (fx+ p 18))))
+            (decode-go s i (fx+ p (REC)) end c (map-put m k (make-entry by used pins))
+              (if (fx= pins 0) (add ages used k) ages)
+              (fx+ loose (if (fx= pins 0) by 0)) (fx+ pinned (if (fx= pins 0) 0 by))))))))
   ;; Validate lengths before reading records. Record even empty shards in the temporary seen set.
   (def- decode ((s str) (i i64) (c TileCache)) -> (? TileCache)
     (let ((n (len s)))
@@ -148,7 +155,7 @@
               (fx< n 13) (not (string-eq-at s 0 "TKC1")) (not (fx= (byte s 4) i))
               (not (fx= n (fx+ 13 (fx* (bytes-u32-at s 5) (REC)))))
               (not (fx= (bytes-u32-at s (fx- n 4)) (bytes-crc32c s 0 (fx- n 4))))) nil
-        (decode-go s i 9 (fx- n 4) (tilecache-with-dirty c (map-put (tilecache-dirty c) i t))))))
+        (decode-go s i 9 (fx- n 4) c (map) (tilecache-ages c) (tilecache-loose c) (tilecache-pinned c)))))
   ;; First valid copy wins. Report malformed or repeated shards in input order.
   (def- load-go ((c TileCache) (xs (list (pair i64 str))) (bad (list i64))) -> (values TileCache (list i64))
     (if (null xs) (values c (reverse bad))

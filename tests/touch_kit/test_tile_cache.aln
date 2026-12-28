@@ -175,6 +175,27 @@
 ;; Shard of a key, as the saved format defines it.
 (def- shard-of ((k i64)) -> i64
   (let* ((a (fxxor k (fxshr k 24))) (b (fxxor a (fxxor (fxshr a 7) (fxshr a 13))))) (fxand (fxxor b (fxshr k 48)) 63)))
+;; One 20-byte record (key 7, bytes 4, used 7, pins 2) appended to a shard body.
+(def- rec-push ((sb !strbuf) (k i64) (by i64) (used i64) (pins i64)) -> !strbuf
+  (strbuf-push-u16! (strbuf-push-u56! (strbuf-push-u32! (strbuf-push-u56! sb k) by) used) pins))
+;; Push n copies of the same record onto sb.
+(def- rec-push-n ((sb !strbuf) (k i64) (n i64)) -> !strbuf
+  (if (fx= n 0) sb (rec-push-n (rec-push sb k 10 100 0) k (fx- n 1))))
+;; A shard with a valid CRC32C framing and checksum, holding n copies of key k, under shard number shard.
+(def- craft-shard ((shard i64) (k i64) (n i64)) -> str
+  (let* (((head !strbuf) (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 100) "TKC1") shard) n))
+         (body (rec-push-n head k n)) (s (strbuf-to-str body))
+         ((tail !strbuf) (strbuf-push-u32! (strbuf-new 4) (bytes-crc32c s 0 (len s)))))
+    (cat s (strbuf-to-str tail))))
+;; Valid-checksum shards with a duplicate key and with a key from another shard must both be named and skipped.
+(def- crafted () -> i64 !io
+  (let* ((k 42) (shard (shard-of k)) (wrong (fxmod (fx+ shard 1) 64)))
+    (bind ((_c tc/TileCache) (_g (list i64)) (bad (list i64)))
+      (tc/cache-load 1000000000 (list (cons shard (craft-shard shard k 2))))
+      (bind ((_c1 tc/TileCache) (_g1 (list i64)) (bad1 (list i64)))
+        (tc/cache-load 1000000000 (list (cons wrong (craft-shard wrong k 1))))
+        (chk (and (equal bad (list shard)) (fx= (tc/cache-count _c) 0) (equal bad1 (list wrong)) (fx= (tc/cache-count _c1) 0))
+             "valid-checksum duplicate and wrong-shard shards are named and skipped")))))
 ;; Time of tile k out of n. Modes 0 and 1 fall and rise from shard to shard and key to key. Mode 2 is one of seven
 ;; times, so that keys break most ties, and mode 3 is any time at all.
 (def- age-of ((mode i64) (k i64) (n i64)) -> i64
@@ -291,7 +312,7 @@
                               3000 0) 0) "damaged shards are named and skipped")
                                 (fx+ (fx+ (fx+ (deletion) (replacements)) (fx+ (fx+ (quiet) (edges)) (fx+ (tiny)
                                        (chk (fx= (bits 0 1 0) 0) "keys and times that differ in any one bit"))))
-                                  (chk (fx= (heaps 0 (sizes) 0) 0) "a loaded heap drains out of order"))))))))
+                                  (fx+ (chk (fx= (heaps 0 (sizes) 0) 0) "a loaded heap drains out of order") (crafted))))))))) 
         (print (if (fx= bad 0) (cat "[PASS] test_tile_cache (" (str n) " operations, "
           (str (tc/cache-count (st-c st))) " tiles at the end, 3000 damaged directories)") "[FAIL] test_tile_cache"))
         (if (fx= bad 0) 0 1)))))

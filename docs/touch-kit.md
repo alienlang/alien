@@ -93,8 +93,8 @@ All measurements come from [`bench/touch/results_touch_kit.json`](../bench/touch
     `make verify-touch-kit`).
   - [`tk_ctrl_3_wcag_contrast_exact_formula`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L1587) certifies all 256 sRGB LUT entries directly from the exact WCAG 2.1 transfer function using Init-only exact integer arithmetic and pure kernel `decide`, proving `< 4 Q8` contrast error.
 - **Cross-Platform Security & Fuel Guarantees ([`test_parity.aln`](../tests/touch_kit/test_parity.aln)):**
-  - All 4 HTTPS validators ([`kit-https-url-valid?`](../lib/touch_kit/kernel.aln#L304), [`tk-image-uri-ok?`](../lib/touch_kit/mob/tk_media.aln#L67), [`tk_device.aln`](../lib/touch_kit/mob/tk_device.aln), [`isSafeImageHttpsUrl`](../ext/touch_kit/web/touch_kit_web.mjs)) enforce one canonical lowercase ASCII DNS host policy (`>= 2` labels, alphabetic TLD lead, rejecting `xn--` A-labels).
-  - All 3 image-URI validators ([`kit-image-uri-valid?`](../lib/touch_kit/kernel.aln#L312), [`tk-image-uri-ok?`](../lib/touch_kit/mob/tk_media.aln#L67), [`isSafeImageHttpsUrl`](../ext/touch_kit/web/touch_kit_web.mjs)) enforce identical URI grammar and decoded-byte rules (`bundle://[a-z0-9_]{1,64}` or query-/fragment-/dot-segment-free `https://`, verified across all 24 parity corpus URIs).
+  - All 4 HTTPS validators ([`kit-https-url-valid?`](../lib/touch_kit/kernel.aln#L303), [`tk-image-uri-ok?`](../lib/touch_kit/mob/tk_media.aln#L67), [`tk_device.aln`](../lib/touch_kit/mob/tk_device.aln), [`isSafeImageHttpsUrl`](../ext/touch_kit/web/touch_kit_web.mjs)) enforce one canonical lowercase ASCII DNS host policy (`>= 2` labels, alphabetic TLD lead, rejecting `xn--` A-labels).
+  - All 3 image-URI validators ([`kit-image-uri-valid?`](../lib/touch_kit/kernel.aln#L311), [`tk-image-uri-ok?`](../lib/touch_kit/mob/tk_media.aln#L67), [`isSafeImageHttpsUrl`](../ext/touch_kit/web/touch_kit_web.mjs)) enforce identical URI grammar and decoded-byte rules (`bundle://[a-z0-9_]{1,64}` or query-/fragment-/dot-segment-free `https://`, verified across all 24 parity corpus URIs).
   - **Precompiled Route Tables ([`tk_nav.aln`](../lib/touch_kit/mob/tk_nav.aln)):** Call
     [`tk-compile-routes`](../lib/touch_kit/mob/tk_nav.aln#L134) once in `init` (`<= 32` patterns, `<= 512 B`
     per pattern, `<= ` [`tk-max-route-table-bytes`](../lib/touch_kit/mob/tk_nav.aln#L129) `640 B` total raw
@@ -153,7 +153,7 @@ cat kit_app.aln lib/touch_kit/mob/tk_theme.aln lib/touch_kit/mob/tk_forms.aln \
 ```
 
 For a build script that tracks fragments separately, use
-[`kit-compose-mob-modules`](../lib/touch_kit/bundle.aln#L163).
+[`kit-compose-mob-modules`](../lib/touch_kit/bundle.aln#L160).
 
 Compile and run the full 4-tab showcase (Feed, Controls Gallery, Sheets/Toasts/Nav, and Device/Offline Data):
 
@@ -374,10 +374,10 @@ Every standard module under [`lib/touch_kit/`](../lib/touch_kit/) compiles under
     [`page-can-consume?`](../lib/touch_kit/kernel.aln#L242) /
     [`page-consume-terminal`](../lib/touch_kit/kernel.aln#L246)
     ([`tk_ctrl_5_pagination_one_shot_consumption`](../bench/verify/touch_kit/TouchKitExtractedProof.lean#L1720)),
-    [`kit-https-url-valid?`](../lib/touch_kit/kernel.aln#L304), and
-    [`kit-image-uri-valid?`](../lib/touch_kit/kernel.aln#L312).
+    [`kit-https-url-valid?`](../lib/touch_kit/kernel.aln#L303), and
+    [`kit-image-uri-valid?`](../lib/touch_kit/kernel.aln#L311).
 - **[`touch_kit.bundle`](../lib/touch_kit/bundle.aln):**
-  - One-Reader `MIR-Mob` fragment admission gate ([`kit-compose-mob-modules`](../lib/touch_kit/bundle.aln#L163), [`kit-compose-mob-sources`](../lib/touch_kit/bundle.aln#L186), [`kit-compile-mob-bundle`](../lib/touch_kit/bundle.aln#L191)) returning [`BundleErr`](../lib/touch_kit/bundle.aln#L14) on `(caps ...)` (`AM_ERR_CAP_DENIED = -23`), `#!`, non-`Tk`/`tk-` symbols, or Pass-1 generated helper collisions while placing `app.aln` at module index `0`.
+  - One-Reader `MIR-Mob` fragment admission gate ([`kit-compose-mob-modules`](../lib/touch_kit/bundle.aln#L160), [`kit-compose-mob-sources`](../lib/touch_kit/bundle.aln#L183), [`kit-compile-mob-bundle`](../lib/touch_kit/bundle.aln#L188)) returning [`BundleErr`](../lib/touch_kit/bundle.aln#L14) on `(caps ...)` (`AM_ERR_CAP_DENIED = -23`), `#!`, non-`Tk`/`tk-` symbols, or Pass-1 generated helper collisions while placing `app.aln` at module index `0`.
   - Compose only the `MIR-Mob` fragments your mobile/Wasm app uses: [`tk_theme.aln`](../lib/touch_kit/mob/tk_theme.aln), [`tk_icons.aln`](../lib/touch_kit/mob/tk_icons.aln), [`tk_nav.aln`](../lib/touch_kit/mob/tk_nav.aln), [`tk_sheet.aln`](../lib/touch_kit/mob/tk_sheet.aln), [`tk_forms.aln`](../lib/touch_kit/mob/tk_forms.aln), [`tk_list.aln`](../lib/touch_kit/mob/tk_list.aln), [`tk_media.aln`](../lib/touch_kit/mob/tk_media.aln), and [`tk_device.aln`](../lib/touch_kit/mob/tk_device.aln).
 
 ---

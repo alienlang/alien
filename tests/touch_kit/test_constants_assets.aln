@@ -8,6 +8,7 @@
 (import touch.ui :as ui)
 (import touch_kit.kernel :as k)
 (import touch_kit.icons :as ic)
+(import touch_kit.media :as md)
 (import touch_kit.theme :as th)
 
 ;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
@@ -444,13 +445,21 @@
                                   (not (th/theme-contrast-ok? (contrast-test-theme gray-bg gray-fg dk lt lt))))
                              "first-pair-only AA failure still rejects the theme")))))))
 
+;; Media must not pull in the icon table, so its fallback is a literal; pin it against the icon table entry.
+(def- test-media-placeholder () -> i64 !io
+  (let* ((st (th/kit-style 100 100 0 0 0 0 0 0))
+         (vn (md/kit-async-image 1 st "not-a-uri" "" 0 0 ""))
+         (got (ui/vnode-get-str vn (p/AM-PROP-IMAGE-PLACEHOLDER)))
+         (want (ic/icon-asset-id (ic/IconSparkles))))
+    (chk (equal got want) (cat "media placeholder " got " must equal icon table sparkles entry " want))))
+
 ;; Entrypoint executing all protocol, icon, chrome, slider, and WCAG checks.
 (def xa-cli-main () -> i64 (!io !fs-ro)
   (let ((fails (fx+ (test-protocol-constants)
                     (fx+ (test-icons-cross-check)
                          (fx+ (test-chrome-roles)
                               (fx+ (test-slider-snap)
-                                   (fx+ (test-wcag-and-themes) (test-contrast-regressions))))))))
+                                   (fx+ (test-wcag-and-themes) (fx+ (test-contrast-regressions) (test-media-placeholder)))))))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_constants_assets (protocol + 27 icons + 11 chrome + slider + WCAG Q8)") 0)
       (progn (print-err (cat "[FAIL] test_constants_assets: " (str fails) " failures")) 1))))

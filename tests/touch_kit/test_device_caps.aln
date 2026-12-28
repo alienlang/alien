@@ -128,6 +128,116 @@
               (chk (and (route-invalid? "/:idx") (not (route-invalid? "/:id")) (route-byte-mutations-ok? 0 0))
                    "route segments reject :idx and every byte outside the grammar at every offset")))))
 
+;; Expected HTTPS tail membership for one non-percent byte, written as explicit ranges (never the production mask).
+(def- url-byte-ok-https? ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
+      (fx= b 95) (fx= b 126)
+      (and (fx>= b 33) (fx<= b 64) (not (or (fx= b 34) (fx= b 60) (fx= b 62))))))
+;; Image URIs additionally forbid query and fragment delimiters in the tail.
+(def- url-byte-ok-img? ((b i64)) -> bool
+  (and (url-byte-ok-https? b) (not (or (fx= b 63) (fx= b 35)))))
+;; Expected validity of byte b at position pos of the 4-byte tail abcd; a percent needs two hex bytes after it.
+(def- url-at-ok? ((b i64) (pos i64) (img? bool)) -> bool
+  (cond
+    ((fx= b 37) (if img? nil (fx<= pos 1)))
+    (img? (url-byte-ok-img? b))
+    (t (url-byte-ok-https? b))))
+;; Every byte at every offset of the 4-byte tail, for both URL modes and the device URL wrapper.
+(def- url-byte-pos-ok? ((b i64) (pos i64)) -> bool
+  (if (fx= pos 4) t
+    (let* ((base "abcd")
+           (tail (cat (sub base 0 pos) (byte-str b) (sub base (fx+ pos 1) 4)))
+           (u (cat "https://a.bc/" tail)))
+      (and (equal (url-at-ok? b pos nil) (k/kit-https-url-valid? u))
+           (equal (url-at-ok? b pos t) (k/kit-image-uri-valid? u))
+           (equal (url-at-ok? b pos nil) (dev/device-https-url-valid? u))
+           (url-byte-pos-ok? b (fx+ pos 1))))))
+;; Outer byte loop for the 4-offset exhaustive URL test.
+(def- url-byte-mutations-ok? ((b i64)) -> bool
+  (if (fx= b 256) t (and (url-byte-pos-ok? b 0) (url-byte-mutations-ok? (fx+ b 1)))))
+;; Every byte at the end of a lowercase run of length len-tail, pinning the 4-byte step bounds at the string end.
+(def- url-tail-end-ok? ((len-tail i64) (b i64)) -> bool
+  (if (fx= b 256) t
+    (let* ((u (cat "https://a.bc/" (repeat-byte 97 len-tail) (byte-str b)))
+           (want-h (if (fx= b 37) nil (url-byte-ok-https? b)))
+           (want-i (if (or (fx= b 37) (and (fx= b 46) (fx= len-tail 0))) nil (url-byte-ok-img? b))))
+      (and (equal want-h (k/kit-https-url-valid? u))
+           (equal want-i (k/kit-image-uri-valid? u))
+           (url-tail-end-ok? len-tail (fx+ b 1))))))
+;; Boundary lowercase tail lengths 0..12 with a trailing byte each, plus pure lowercase tails of those lengths.
+(def- url-tail-lengths-ok? ((len-tail i64)) -> bool
+  (if (fx> len-tail 12) t
+    (let ((u (cat "https://a.bc/" (repeat-byte 97 len-tail))))
+      (and (k/kit-https-url-valid? u) (k/kit-image-uri-valid? u)
+           (url-tail-end-ok? len-tail 0) (url-tail-lengths-ok? (fx+ len-tail 1))))))
+;; Expected ASCII hex membership as explicit ranges for both cases.
+(def- hex-ok? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
+;; Every byte as each percent-escape hex digit; the image check uses escape 3X, whose first digit is allowed and never forbidden.
+(def- hex-mutations-ok? ((b i64)) -> bool
+  (if (fx= b 256) t
+    (let* ((bs (byte-str b)) (want (hex-ok? b)))
+      (and (equal want (k/kit-https-url-valid? (cat "https://a.bc/%" bs "0")))
+           (equal want (k/kit-https-url-valid? (cat "https://a.bc/%0" bs)))
+           (equal want (k/kit-image-uri-valid? (cat "https://a.bc/%3" bs)))
+           (hex-mutations-ok? (fx+ b 1))))))
+;; True when clipboard write accepts x + raw bytes + y.
+(def- clipboard-accepts? ((caps dev/KitCapSet) (bs (list i64))) -> bool
+  (fx> (len (ok-payload (dev/device-clipboard-write caps (cat "x" (raw-bytes bs) "y")))) 0))
+;; True when clipboard write accepts x + raw bytes at the very end (truncated sequences land here).
+(def- clipboard-accepts-end? ((caps dev/KitCapSet) (bs (list i64))) -> bool
+  (fx> (len (ok-payload (dev/device-clipboard-write caps (cat "x" (raw-bytes bs))))) 0))
+;; Reject every wrong continuation byte in wrongs for a fixed lead and position template is chosen by the caller.
+(def- wrong2-ok? ((caps dev/KitCapSet) (wrongs (list i64))) -> bool
+  (if (null wrongs) t
+    (and (not (clipboard-accepts? caps (list 194 (car wrongs)))) (wrong2-ok? caps (cdr wrongs)))))
+;; Wrong second byte of a 3-byte sequence (lead 225, correct third byte 128).
+(def- wrong3-first-ok? ((caps dev/KitCapSet) (wrongs (list i64))) -> bool
+  (if (null wrongs) t
+    (and (not (clipboard-accepts? caps (list 225 (car wrongs) 128))) (wrong3-first-ok? caps (cdr wrongs)))))
+;; Wrong third byte of a 3-byte sequence (lead 225, correct second byte 128).
+(def- wrong3-second-ok? ((caps dev/KitCapSet) (wrongs (list i64))) -> bool
+  (if (null wrongs) t
+    (and (not (clipboard-accepts? caps (list 225 128 (car wrongs)))) (wrong3-second-ok? caps (cdr wrongs)))))
+;; Wrong second byte of a 4-byte sequence (lead 241, correct later bytes 128 128).
+(def- wrong4-first-ok? ((caps dev/KitCapSet) (wrongs (list i64))) -> bool
+  (if (null wrongs) t
+    (and (not (clipboard-accepts? caps (list 241 (car wrongs) 128 128))) (wrong4-first-ok? caps (cdr wrongs)))))
+;; Wrong third byte of a 4-byte sequence (lead 241, correct bytes 128 _ 128).
+(def- wrong4-second-ok? ((caps dev/KitCapSet) (wrongs (list i64))) -> bool
+  (if (null wrongs) t
+    (and (not (clipboard-accepts? caps (list 241 128 (car wrongs) 128))) (wrong4-second-ok? caps (cdr wrongs)))))
+;; Wrong fourth byte of a 4-byte sequence (lead 241, correct bytes 128 128 _).
+(def- wrong4-third-ok? ((caps dev/KitCapSet) (wrongs (list i64))) -> bool
+  (if (null wrongs) t
+    (and (not (clipboard-accepts? caps (list 241 128 128 (car wrongs)))) (wrong4-third-ok? caps (cdr wrongs)))))
+;; Exhaustive URL, percent-escape, and UTF-8 continuation pins for the kernel and device fast paths.
+(def- test-url-and-utf8-exhaustive () -> i64 !io
+  (let* ((caps (dev/kit-cap-set (fxor (p/AM-CAP-NATIVE) (p/AM-CAP-HAPTIC)) 255))
+         (wrongs (list 0 32 65 127 192 255))
+         (breakout (cat "https://a.bc/x" (byte-str 34) "," (byte-str 34) "y" (byte-str 34) ":" (byte-str 34) "z"))
+         (f (fx+ (chk (url-byte-mutations-ok? 0) "URL bytes at 4 offsets both modes")
+                  (fx+ (chk (url-tail-lengths-ok? 0) "URL tail lengths 0..12 both modes")
+                       (fx+ (chk (hex-mutations-ok? 0) "percent hex digits and boundaries")
+                            (chk (and (not (k/kit-https-url-valid? breakout)) (not (k/kit-image-uri-valid? breakout))
+                                        (k/kit-https-url-valid? "https://a.bc/~") (k/kit-image-uri-valid? "https://a.bc/~x")
+                                        (not (k/kit-https-url-valid? "https://a.bc/%2g")) (not (k/kit-image-uri-valid? "https://a.bc/%2g"))
+                                        (k/kit-https-url-valid? "https://a.bc/%2f") (k/kit-https-url-valid? "https://a.bc/%2F")
+                                        (not (k/kit-https-url-valid? "https://a.bc/%2")) (not (k/kit-https-url-valid? "https://a.bc/%")))
+                                 "breakout, tilde, %2g, truncated escapes"))))))
+    (fx+ f
+      (chk (and (clipboard-accepts? caps (list 194 128)) (clipboard-accepts? caps (list 223 191))
+                (clipboard-accepts? caps (list 195 169)) (clipboard-accepts? caps (list 224 160 128))
+                (clipboard-accepts? caps (list 237 159 191)) (clipboard-accepts? caps (list 225 128 191))
+                (clipboard-accepts? caps (list 240 144 128 128)) (clipboard-accepts? caps (list 244 143 191 191))
+                (clipboard-accepts? caps (list 241 128 128 128))
+                (not (clipboard-accepts? caps (list 224 159 128))) (not (clipboard-accepts? caps (list 237 160 128)))
+                (not (clipboard-accepts? caps (list 240 143 128 128))) (not (clipboard-accepts? caps (list 244 144 128 128)))
+                (wrong2-ok? caps wrongs) (wrong3-first-ok? caps wrongs) (wrong3-second-ok? caps wrongs)
+                (wrong4-first-ok? caps wrongs) (wrong4-second-ok? caps wrongs) (wrong4-third-ok? caps wrongs)
+                (not (clipboard-accepts-end? caps (list 194))) (not (clipboard-accepts-end? caps (list 225 128)))
+                (not (clipboard-accepts-end? caps (list 241 128 128))) (clipboard-accepts-end? caps (list 194 128)))
+             "UTF-8 continuation bytes at every position of 2-, 3-, and 4-byte sequences"))))
 ;; Pure Alien tests covering all 6 device services, escaping, size limits, and KitCapSet attenuation.
 (def- test-pure-device-corpus () -> i64 !io
   (let* ((full-caps (dev/kit-cap-set (fxor (p/AM-CAP-NATIVE) (p/AM-CAP-HAPTIC)) 255))
@@ -492,7 +602,8 @@
 ;; Entrypoint executing device service wire corpus, iOS flat-JSON harness, C11 -23 denial, and AM_SLAB_FEED stress checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((fails (fx+ (fx+ (test-pure-device-corpus) (test-scanner-boundaries))
-                    (fx+ (test-ios-adapter-flat-json) (test-c11-runtime-and-stress)))))
+                    (fx+ (test-url-and-utf8-exhaustive)
+                         (fx+ (test-ios-adapter-flat-json) (test-c11-runtime-and-stress))))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_device_caps (native-service leaf + iOS flat-JSON + -23 denial + 255/256/257/258 esc + AM_SLAB_FEED)") 0)
       (progn (print-err (cat "[FAIL] test_device_caps: " (str fails) " failures")) 1))))

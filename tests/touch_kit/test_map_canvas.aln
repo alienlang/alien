@@ -168,6 +168,25 @@
          (chk (equal (play cut (mc/gest-new) 0.0 0.016 3.0 "") "touch hold50,60 hcancel50,60 touch tap9,9")
            (cat "cancelled hold: " (play cut (mc/gest-new) 0.0 0.016 3.0 ""))))))
 
+;; First fling velocities in acts, or (0, 0) when there is none.
+(def- fling-of ((as (list mc/GestAct))) -> (pair f64 f64)
+  (if (null as) (cons 0.0 0.0)
+    (match (car as) ((mc/ActFling vx vy) (cons vx vy)) (_ (fling-of (cdr as))))))
+;; An asymmetric drag (40 points across, 10 down in 20 ms) flings with vx four times vy; a swap would invert them.
+(def- asym-fling () -> i64 !io
+  (bind ((g1 mc/Gest) (_a1 (list mc/GestAct))) (mc/gest-step (mc/gest-new) 0 1 50.0 60.0 0.10)
+    (bind ((g2 mc/Gest) (_a2 (list mc/GestAct))) (mc/gest-step g1 1 1 90.0 70.0 0.12)
+      (bind ((_g3 mc/Gest) (a3 (list mc/GestAct))) (mc/gest-step g2 2 1 90.0 70.0 0.14)
+        (let ((vv (fling-of a3)))
+          (chk (and (near? (car vv) 727.2727 0.01) (near? (cdr vv) 181.8182 0.01) (f64> (car vv) (cdr vv)))
+               (cat "asymmetric drag fling vx/vy: " (str (car vv)) "," (str (cdr vv)))))))))
+;; Both fingers move 9 points outward (spread +18) so a pinch begins while each is still within tap range;
+;; lifting then must spin, never report a two-finger tap, because the tap flag clears when the pinch begins.
+(def- pinch-then-lift () -> i64 !io
+  (script "pinch then lift is not a two-finger tap"
+    (list (e 0 1 100.0 100.0 0.10) (e 0 2 200.0 100.0 0.12) (e 1 1 91.0 100.0 0.16)
+          (e 1 2 209.0 100.0 0.18) (e 2 1 91.0 100.0 0.20) (e 2 2 209.0 100.0 0.21))
+    "touch pinch spin fling" 0))
 ;; After a slow frame the tick may come before the moves that waited behind it. One late tick alone is not a hold.
 (def- late-tick () -> i64 !io
   (bind ((g1 mc/Gest) (_a1 (list mc/GestAct))) (mc/gest-step (mc/gest-new) 0 1 50.0 60.0 0.10)
@@ -1382,7 +1401,8 @@
                         (verdict "clamped views" (clamps 2 20000 0) 20000))
                    (fx+ (chk (fits) "cam-fit") (chk (wraps?) "an endless world"))))
          (start (mc/make-mapcam 0.5 0.5 9.0 0.0 400.0 800.0))
-         (acts (fx+ (fx+ (scripts) (holds)) (fx+ (late-tick) (verdict "anchor" (slips 3 50000 start 0) 50000))))
+         (acts (fx+ (fx+ (scripts) (holds)) (fx+ (fx+ (late-tick) (fx+ (asym-fling) (pinch-then-lift)))
+                      (verdict "anchor" (slips 3 50000 start 0) 50000))))
          (motion (fx+ (fx+ (verdict "motions" (ends 4 4000 0) 4000) (chk (zooms?) "zoom steps"))
                       (fx+ (verdict "flights" (flights 5 1000 0) 1000)
                            (chk (and (short-way? t 0.0) (short-way? nil 0.5)) "the short way round"))))
