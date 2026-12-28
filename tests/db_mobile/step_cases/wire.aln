@@ -1,0 +1,57 @@
+;;; Typed request bodies and response predicates shared by step cases.
+
+(module step_cases.wire
+  (import db_mobile.proto :as pr)
+  (import db_mobile.step_codec :as sc)
+  (import step_cases.fixtures :as fx)
+  (export status-is ok one-int notes-key note-insert note-upsert write-body write-one timed-write-body
+          load-body open-begin-body inspect-body select-body open-end-body)
+
+  ;; Compare the actual response code with the expected wire status.
+  (def status-is ((msg pr/Msg) (expected i64)) -> bool (fx= (pr/msg-code msg) expected))
+
+  ;; True when the response is successful.
+  (def ok ((msg pr/Msg)) -> bool (status-is msg (sc/STATUS-OK)))
+
+  ;; Encode the one-integer bodies used for LSNs, generations and subscription IDs.
+  (def one-int ((n i64)) -> pr/Mv (pr/MvList (vec (pr/MvInt n))))
+
+  ;; Address a row by primary key in notes table 1.
+  (def notes-key ((pk i64)) -> pr/Mv (pr/MvList (vec (pr/MvInt 1) (pr/MvInt pk))))
+
+  ;; Insert a row in notes table 1.
+  (def note-insert ((pk i64) (title str) (score i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (fx/note-row-mv pk title score))))
+
+  ;; Upsert a row in notes table 1.
+  (def note-upsert ((pk i64) (title str) (score i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (fx/note-row-mv pk title score))))
+
+  ;; Write with 64 MiB free space, including batches with intentionally malformed ops.
+  (def write-body ((ops pr/Mv)) -> pr/Mv (pr/MvList (vec ops (pr/MvInt 67108864))))
+
+  ;; Write exactly one operation, including explicit malformed fixtures.
+  (def write-one ((op pr/Mv)) -> pr/Mv (write-body (pr/MvList (vec op))))
+
+  ;; Supply an explicit wall clock for a synced write.
+  (def timed-write-body ((ops pr/Mv) (pt i64)) -> pr/Mv
+    (pr/MvList (vec ops (pr/MvInt 67108864) (pr/MvInt pt))))
+
+  ;; Load the named file with the supplied kind and final-chunk flag.
+  (def load-body ((kind i64) (name str) (bytes str) (final bool)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt kind) (pr/MvStr name) (pr/MvBytes bytes) (pr/MvBool final))))
+
+  ;; Open with a writable adapter and 1 MiB GC headroom.
+  (def open-begin-body ((schema-version i64) (writable bool) (cls i64) (free i64) (handle i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt schema-version) (pr/MvBool writable) (pr/MvBool t) (pr/MvInt cls)
+                    (pr/MvInt free) (pr/MvInt 1048576) (pr/MvInt handle))))
+
+  ;; Inspect without log samples and cap the obsolete-file report at 64 entries.
+  (def inspect-body ((names pr/Mv)) -> pr/Mv
+    (pr/MvList (vec names (sc/mv-list-0) (pr/MvInt 64))))
+
+  ;; Present both manifest slots to OP-OPEN-SELECT.
+  (def select-body ((slot0 str) (slot1 str)) -> pr/Mv (pr/MvList (vec (pr/MvBytes slot0) (pr/MvBytes slot1))))
+
+  ;; Finish open with the supplied next log ID and salt.
+  (def open-end-body ((log-id i64) (salt str)) -> pr/Mv (pr/MvList (vec (pr/MvInt log-id) (pr/MvBytes salt)))))
