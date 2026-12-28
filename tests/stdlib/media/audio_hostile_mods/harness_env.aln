@@ -1,0 +1,20 @@
+;;; tests/stdlib/media/audio_hostile_mods/harness_env.aln -- Peak memory reading and integer command-line arguments.
+
+(module audio_hostile_mods.harness_env
+  (export vmhwm-kb arg-int)
+
+  ;; Peak resident set size in KiB from /proc/self/status (0 when unavailable).
+  (def vmhwm-kb () -> i64 !fs-ro
+    (let* ((s (read-file "/proc/self/status")) (i (string-find s "VmHWM:" 0)))
+      (if (fx< i 0) 0 (digits s (fx+ i 6) 0))))
+
+  ;; Parses the decimal digits after spaces at i.
+  (def- digits ((s str) (i i64) (acc i64)) -> i64
+    (cond ((fx>= i (len s)) acc)
+          ((and (fx= acc 0) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (digits s (fx+ i 1) acc))
+          ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+          (t acc)))
+
+  ;; Integer argument i of the user arguments, or dflt.
+  (def arg-int ((args (list str)) (i i64) (dflt i64)) -> i64
+    (cond ((null args) dflt) ((fx= i 0) (let ((v (int (car args)))) (if (and (fixnump v) (fx> v 0)) v dflt))) (t (arg-int (cdr args) (fx- i 1) dflt)))))

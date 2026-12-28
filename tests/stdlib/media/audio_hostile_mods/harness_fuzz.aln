@@ -1,0 +1,65 @@
+;;; tests/stdlib/media/audio_hostile_mods/harness_fuzz.aln -- Seed mutations, frame CRC repair and the timed mutant decode loop.
+
+(module audio_hostile_mods.harness_fuzz
+  (export fuzz)
+  (import result :as res)
+  (import flac_crc :as fc)
+  (import audio_pcm :as pcm)
+  (import flac_frame :as ff)
+  (import flac :as flac)
+  (import media_stdlib_helpers :only (below bytes-of))
+  (import audio_hostile_mods.fixtures :only (set-byte))
+  (import audio_hostile_mods.harness_runs :only (Stats make-stats stats-ok stats-err stats-raised stats-worst
+          stats-worst-name stats-fails outcome))
+  (import audio_hostile_mods.harness_seeds :only (Seed seed-bytes seed-frames rnd))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Mutation fuzzer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decodes s as FLAC with 2 parallel runs and MD5 verification under xa-try (the run split and wave pipeline
+  ;; paths); 0 Ok, 1 Err, 2 raised.
+  (def- par-outcome ((s str) (lim pcm/AudioLimits)) -> i64 !try
+    (let ((r (xa-try (lambda () (match (flac/flac-decode-opts s (flac/flac-opts lim t 2)) ((res/Ok _) 0) ((res/Err _) 1))))))
+      (if (eq (at r 0) 'ok) (at r 1) 2)))
+
+  ;; Recomputes the CRC-8 and CRC-16 of every frame of fr in s (same-length mutants only).
+  (def- fix-crcs ((s str) (fr (list ff/FrameRec)) (tb16 i64-vec)) -> str
+    (if (null fr) s
+      (let* ((f (car fr)) (o (ff/framerec-offset f)) (hc (fx- (fx+ o (ff/framerec-hlen f)) 1)) (e (ff/framerec-end f)))
+        (if (or (fx> e (len s)) (fx< hc o)) s
+          (let* ((s1 (set-byte s hc (fc/crc8 s o hc))) (c (fc/crc16 tb16 s1 o (fx- e 2)))
+                 (s2 (set-byte (set-byte s1 (fx- e 2) (fxshr c 8)) (fx- e 1) c)))
+            (fix-crcs s2 (cdr fr) tb16))))))
+
+  ;; Applies mutation kind k at a position biased toward the first 96 bytes half of the time.
+  (def- mutate ((s str) (x i64) (k i64)) -> str
+    (let* ((n (len s)) (y (rnd x)) (z (rnd y)) (pos (if (fx= (fxand z 1) 0) (below y n) (below y (if (fx< n 96) n 96)))))
+      (cond
+        ((fx= n 0) (bytes-of (list (below z 256))))
+        ((fx= k 0) (set-byte s pos (fxxor (byte s pos) (fxshl 1 (below z 8)))))
+        ((fx= k 1) (set-byte s pos (case (below z 6) ((0) 0) ((1) 255) ((2) 127) ((3) 128) (else (below (rnd z) 256)))))
+        ((fx= k 2) (sub s 0 (below y n)))
+        ((fx= k 3) (cat (sub s 0 pos) (sub s (fx+ pos 1) n)))
+        ((fx= k 4) (cat (sub s 0 pos) (bytes-byte (below z 256)) (sub s pos n)))
+        ((fx= k 5) (let* ((a (below z n)) (l (below (rnd z) 64)) (b (if (fx> (fx+ a l) n) n (fx+ a l)))) (cat (sub s 0 pos) (sub s a b) (sub s pos n))))
+        (t (set-byte (set-byte s pos 255) (fx+ pos 1) (if (fx= (fxand z 2) 0) 248 249))))))
+
+  ;; Builds mutant i: 1..3 mutations of a corpus item; FLAC same-length mutants get their CRCs recomputed half the time.
+  (def- mutant ((cs (vec Seed)) (x i64) (tb16 i64-vec)) -> str
+    (let* ((sd (at cs (below x (len cs)))) (y (rnd x)) (k1 (below y 7)) (z (rnd y)) (cnt (fx+ 1 (below z 3)))
+           (m1 (mutate (seed-bytes sd) z k1)) (w (rnd z))
+           (m2 (if (fx>= cnt 2) (mutate m1 w (below (rnd w) 7)) m1)) (v (rnd w))
+           (m3 (if (fx>= cnt 3) (mutate m2 v (below (rnd v) 7)) m2)))
+      (if (and (pairp (seed-frames sd)) (fx= (len m3) (len (seed-bytes sd))) (fx= (fxand v 1) 0)) (fix-crcs m3 (seed-frames sd) tb16) m3)))
+
+  ;; Decodes count mutants from state x, timing each.
+  (def fuzz ((cs (vec Seed)) (x i64) (count i64) (lim pcm/AudioLimits) (tb16 i64-vec) (st Stats)) -> Stats (!io !try)
+    (if (fx<= count 0) st
+      (let* ((s (mutant cs x tb16)) (t0 (sys-time-ns)) (o0 (outcome s lim)) (ns (fx- (sys-time-ns) t0))
+             (o (if (and (fx= (fxand x 1) 1) (not (fx= o0 2)) (fx= (par-outcome s lim) 2)) 2 o0))
+             (bad (or (fx= o 2) (fx> ns 1000000000))))
+        (fuzz cs (rnd (fx+ x 7919)) (fx- count 1) lim tb16
+              (make-stats (fx+ (stats-ok st) (if (fx= o 0) 1 0)) (fx+ (stats-err st) (if (fx= o 1) 1 0)) (fx+ (stats-raised st) (if (fx= o 2) 1 0))
+                          (if (fx> ns (stats-worst st)) ns (stats-worst st)) (stats-worst-name st)
+                          (if bad (cons (cat "mutant state=" (str x) " outcome=" (str o) " ns=" (str ns)) (stats-fails st)) (stats-fails st))))))))

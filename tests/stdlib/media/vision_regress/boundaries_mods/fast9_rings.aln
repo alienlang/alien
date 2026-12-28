@@ -1,0 +1,39 @@
+;;; tests/stdlib/media/vision_regress/boundaries_mods/fast9_rings.aln -- FAST-9 on every 16-pixel ring mask against a run reference.
+
+(module vision_regress.boundaries_mods.fast9_rings
+  (export ref-run9? ring-sweep)
+  (import vision.vision :as vis)
+  (import vision_regress.common :only (assert! ok-cs))
+
+  ;; Sets the 16 ring pixels of a 7x7 image from a mask: bright where set, rest elsewhere. ring packs the ring's
+  ;; row-major pixel indices in clockwise order, six bits each for the first ten and then the last six.
+  (def- ring-img ((d !u8-vec) (m i64) (on i64) (off i64) (ring i64) (rest-ring i64) (k i64)) -> !u8-vec
+    (cond
+      ((fx>= k 16) d)
+      ((fx= k 10) (ring-img (u8-vec-set d (fxand rest-ring 63) (if (fx= (fxand m 1) 1) on off)) (fxshr m 1) on off
+                            (fxshr rest-ring 6) 0 11))
+      (t (ring-img (u8-vec-set d (fxand ring 63) (if (fx= (fxand m 1) 1) on off)) (fxshr m 1) on off
+                   (fxshr ring 6) rest-ring (fx+ k 1)))))
+
+  ;; True iff the doubled ring mask m has nine consecutive ones starting at some s < 16, one start at a time.
+  (def ref-run9? ((m i64) (s i64)) -> bool
+    (cond ((fx>= s 16) nil) ((fx= (fxand (fxshr m s) 511) 511) t) (t (ref-run9? m (fx+ s 1)))))
+
+  ;; Number of set bits in a 16-bit mask.
+  (def- ones ((m i64) (acc i64)) -> i64 (if (fx= m 0) acc (ones (fxshr m 1) (fx+ acc (fxand m 1)))))
+
+  ;; FAST-9 on every one of the 65,536 ring masks around one interior pixel of brightness 100. Set pixels read on and
+  ;; clear ones off, so (200, 100) tests bright arcs, (0, 100) dark arcs, and (200, 0) both at once.
+  (def ring-sweep ((m i64) (on i64) (off i64) (nms bool)) -> bool
+    (if (fx>= m 65536)
+      t
+      (let* ((g (vis/make-grayimg 7 7 (ring-img (u8-vec-make 49 100) m on off 805505004253266179 2285459236 0)))
+             (cs (ok-cs (vis/vision-fast9-corners g 20 nms) "ring"))
+             (inv (fxxor m 65535))
+             (hit (or (ref-run9? (fx+ m (fxshl m 16)) 0) (and (fx= off 0) (ref-run9? (fx+ inv (fxshl inv 16)) 0))))
+             (sad (fx* 100 (if (fx= off 0) 16 (ones m 0)))))
+        (assert! (if hit
+                   (and (fx= (vec-len cs) 1) (f64= (vis/corner-response (vec-ref cs 0)) (f64 sad)))
+                   (fx= (vec-len cs) 0))
+                 (cat "fast9 ring mask " (str m)))
+        (ring-sweep (fx+ m 1) on off nms)))))
