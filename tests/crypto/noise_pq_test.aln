@@ -1,4 +1,4 @@
-;;; tests/crypto/noise_pq_test.aln -- Unit, KAT, SecretSlot, and Hostile Tests for lib/noise_pq.aln
+;;; tests/crypto/noise_pq_test.aln -- Unit, KAT, SecretSlot, and Hostile Tests for lib/secret_mods/noise_pq.aln
 ;;;
 ;;; Pure `--caps none --strict-types` suite verifying all 36 hybrid X25519+ML-KEM-{512,768,1024}
 ;;; Noise suites (XX/IK/NK x AESGCM/ChaChaPoly x SHA256/BLAKE2b), SecretSlot zero-residue transport,

@@ -2,6 +2,7 @@
 ;;; Faults in live Alien definitions, not edits to Lean. Use the verifier's real root/slice/expansion recipes.
 (import sh :as sh)
 (import str :as s)
+(import devtools.mod_path :as mp)
 (import probes.core)
 (import probes.p256 :as p256)
 (import probes.tls :as tls)
@@ -299,14 +300,14 @@
 
 ;; Verify every comma-separated probe id listed on one `probed` manifest row.
 (def- verify-probed-id-list ((pids (list str)) (kind str) (owner str) (sym str) (rfile str)
-                             (pmap (map str Probe)) (used (map str bool))) -> (values bool (map str bool) str)
+                             (pmap (map str Probe)) (used (map str bool))) -> (values bool (map str bool) str) !fs-ro
   (if (null pids)
     (values t used "")
     (let ((pid (car pids)))
       (if (not (has pmap pid))
         (values nil used (cat "missing mandatory live probe: " pid))
         (let* ((p (get pmap pid))
-               (want-file (cat "lib/" (probe-file p) ".aln"))
+               (want-file (mp/locate "." (cat "lib/" (probe-file p) ".aln")))
                (want-owner (if (equal kind "export-group") want-file (probe-mod p)))
                (file-ok (or (equal kind "root-group") (equal rfile want-file))))
           (cond
@@ -320,7 +321,7 @@
 
 ;; Check every `probed` manifest entry references real probe(s) with exact matching (id, mod, file, sym).
 (def- verify-probed-reqs ((reqs (list ProbedReq)) (pmap (map str Probe)) (used (map str bool)))
-    -> (values bool (map str bool) str)
+    -> (values bool (map str bool) str) !fs-ro
   (if (null reqs)
     (values t used "")
     (let* ((r (car reqs)) (kind (probedreq-kind r)) (owner (probedreq-owner r))
@@ -572,7 +573,7 @@
 
 ;; The checked-in proof and its imports are frozen. Restore the disposable source before the next fault.
 (def- plant ((dir str) (p Probe)) -> bool (!fs !exec !try)
-  (let* ((id (probe-id p)) (mod (probe-mod p)) (path (cat dir "/lib/" (probe-file p) ".aln"))
+  (let* ((id (probe-id p)) (mod (probe-mod p)) (path (cat dir "/" (mp/locate dir (cat "lib/" (probe-file p) ".aln"))))
          (orig (read-file path)) (out (cat dir "/" id))
          (_ (require-ok (and (not (sh/symlink-p path)) (not (sh/dir-p out)) (sh/mkdir-p out)) id)))
     (bind ((unique bool) (changed str)) (vm/replace-unique orig (probe-before p) (probe-after p))

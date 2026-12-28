@@ -3721,21 +3721,21 @@
     (rv-tls-sansio-extraction)
     (rv-noise-extraction)
     (vec "SlhDsaExtracted" 'extracted-typed "bench/verify/crypto/SlhDsaExtracted.lean"
-         "lib/crypto_slhdsa_hash.aln,lib/crypto_slhdsa.aln,lib/crypto_slhdsa_internal.aln"
+         "lib/secret_mods/crypto_slhdsa_hash.aln,lib/secret_mods/crypto_slhdsa.aln,lib/secret_mods/crypto_slhdsa_internal.aln"
          (cat "adrs-wots-hash,adrs-wots-pk,adrs-tree,adrs-fors-tree,adrs-fors-roots,adrs-wots-prf,adrs-fors-prf,"
               "slh-params,slh-prehash-bits,slh-prehash-ok,tree-idx-step-leaf,tree-idx-step-next,bswap32-fx,"
               "slhdsa-max-msg-bytes,slhdsa-max-hash-msg-bytes,slhdsa-max-mprime-bytes,"
               "pack4,pack4-nib,pack-chain4-sched")
          (cons 'parsed
-               (list (list "lib/crypto_slhdsa_hash.aln" "crypto_slhdsa_hash"
+               (list (list "lib/secret_mods/crypto_slhdsa_hash.aln" "crypto_slhdsa_hash"
                            (list "paramset" "prehash" "slhparams" "treeidx"
                                  "adrs-wots-hash" "adrs-wots-pk" "adrs-tree" "adrs-fors-tree"
                                  "adrs-fors-roots" "adrs-wots-prf" "adrs-fors-prf"
                                  "slh-params" "slh-prehash-bits" "slh-prehash-ok"
                                  "tree-idx-step-leaf" "tree-idx-step-next" "bswap32-fx"))
-                     (list "lib/crypto_slhdsa.aln" "crypto_slhdsa"
+                     (list "lib/secret_mods/crypto_slhdsa.aln" "crypto_slhdsa"
                            (list "slhdsa-max-msg-bytes" "slhdsa-max-hash-msg-bytes"))
-                     (list "lib/crypto_slhdsa_internal.aln" "crypto_slhdsa_internal"
+                     (list "lib/secret_mods/crypto_slhdsa_internal.aln" "crypto_slhdsa_internal"
                            (list "slhdsa-max-mprime-bytes" "pack4" "pack4-nib" "pack-chain4-sched")))))
     (vec "Asn1DerExtracted" 'extracted-typed "bench/verify/crypto/Asn1DerExtracted.lean"
          "lib/asn1.aln" "between?,integer-ok?,bit-string-ok?"
@@ -3949,7 +3949,7 @@
     (vec "PrivacyPolicyExtracted" 'extracted-typed "bench/verify/privacy/PrivacyPolicyExtracted.lean" "lib/privacy/policy.aln"
          (rv-privacy-roots))
     (vec "PrivacySafety" 'proof "bench/verify/privacy/PrivacySafety.lean" nil nil)
-    (vec "P256Extracted" 'extracted-typed "bench/verify/crypto/P256Extracted.lean" "lib/crypto_p256.aln"
+    (vec "P256Extracted" 'extracted-typed "bench/verify/crypto/P256Extracted.lean" "lib/secret_mods/crypto_p256.aln"
          (cat "p256-fe-add,p256-fe-sub,p256-fe-neg,p256-fe-mul,p256-fe-sqr,p256-fe-cond-sel,p256-scalar-add-n,"
               "p256-scalar-mul-n,fe-addl,fe-mulk,fe-one,fe-r2,fe-b,fe-r3,fe-sqrs,fe-pow-x30,fe-pow-x32,fe-sqrt,"
               "fe-from-mont,fe-to-mont,fe-lt-p,fe-eq,limbs-eq,ct-eq-mask,ct-zero-mask,limb-at,odd-digit,divsteps,"
@@ -4775,10 +4775,10 @@
 
 ;; Extract pure Noise Protocol Framework rev 34 (AESGCM + ChaChaPoly, SHA256 + BLAKE2b) constants,
 ;; 64-bit nonce-monotonicity / exhaustion guards, big-endian bswap32, cipher/hash/slot mappings,
-;; and handshake pattern wire-overhead functions directly from lib/noise.aln.
+;; and handshake pattern wire-overhead functions directly from lib/secret_mods/noise.aln.
 (def rv-noise-extraction ()
   (vec "NoiseExtracted" 'extracted-typed "bench/verify/crypto/NoiseExtracted.lean"
-       "lib/noise.aln"
+       "lib/secret_mods/noise.aln"
        (cat "noise-max-message-len,noise-max-transport-plaintext,noise-max-prologue-len,u32-max,"
             "hash-len,cipher-alg-valid?,nonce-halves-valid?,nonce-exhausted?,bswap32,"
             "pattern-msg-count,pattern-tokens,write-overhead,slot-aead-alg,inc-nonce-pair")

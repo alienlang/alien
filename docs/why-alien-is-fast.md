@@ -1216,9 +1216,9 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     `14.13 ns` / inlined constant-folded C `0.76 ns`.)
   - **Resolved (wireless cryptography, 6/6 faster vs maximally pre-bound OpenSSL 3.5.9):** In
     [`bench/alien_os/results/aliennet_wl_crypto_results.json`](../bench/alien_os/results/aliennet_wl_crypto_results.json)
-    ([`lib/crypto_wl.aln`](../lib/crypto_wl.aln) + [`lib/crypto_wl_ecc.aln`](../lib/crypto_wl_ecc.aln),
+    ([`lib/crypto_wl.aln`](../lib/crypto_wl.aln) + [`lib/secret_mods/crypto_wl_ecc.aln`](../lib/secret_mods/crypto_wl_ecc.aln),
     reproduced via [`bench/alien_os/run_wl_crypto_bench.aln`](../bench/alien_os/run_wl_crypto_bench.aln),
-    **64/64** `lib/crypto_wl.aln` + **52/52** `lib/crypto_wl_ecc.aln` dual-ISA `--ct-check-all` PASS,
+    **64/64** `lib/crypto_wl.aln` + **52/52** `lib/secret_mods/crypto_wl_ecc.aln` dual-ISA `--ct-check-all` PASS,
     **8/8** full SHA-256 byte-exact parity across all 5 interleaved ABBA rounds vs OpenSSL 3.5.9), pure
     Alien CT is faster on **6/6** vs OpenSSL and on **2/2** (SAE) vs our own code on OpenSSL's big-number functions: `AES-128-CMAC` **0.13** vs `0.14 us` (**1.08x**), `AES-128-CCM*` (fused
     single-expand AES-NI CBC-MAC+CTR32BE + branchless CT output mask) **0.58** vs `0.69 us` (**1.19x**),

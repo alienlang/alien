@@ -1177,7 +1177,12 @@
                         (equal (pgb/classify-lib-subsys "db/bt.aln") "size.lib_db.loc") (equal (pgb/classify-lib-subsys "mvc/r.aln") "size.lib_mvc.loc")
                         (equal (pgb/classify-lib-subsys "web/h.aln") "size.lib_web.loc") (equal (pgb/classify-lib-subsys "crypto_sha.aln") "size.lib_crypto.loc")
                         (equal (pgb/classify-lib-subsys "crypto.aln") "size.lib_crypto.loc")
-                        (equal (pgb/classify-lib-subsys "ml_mobile/q8.aln") "size.lib_ml_mobile.loc") (equal (pgb/classify-lib-subsys "vec.aln") "")))
+                        (equal (pgb/classify-lib-subsys "ml_mobile/q8.aln") "size.lib_ml_mobile.loc") (equal (pgb/classify-lib-subsys "vec.aln") "")
+                        ;; A topic folder never changes the subsystem of the module inside it.
+                        (equal (pgb/classify-lib-subsys "secret_mods/crypto_p256.aln") "size.lib_crypto.loc")
+                        (equal (pgb/classify-lib-subsys "secret_mods/noise.aln") "") (equal (pgb/classify-lib-subsys "net_mods/os_net.aln") "size.lib_os.loc")
+                        (equal (pgb/classify-lib-subsys "os/boot_mods/boot.aln") "size.lib_os.loc")
+                        (equal (pgb/classify-lib-subsys "ml_mobile_mods/q8.aln") "")))
            (bom (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) 239) 187) 191)))
            (lex-src (cat bom "#include \"after_bom.h\"\n" "/*\n#include \"commented.h\"\n*/\n" "const char *s = \"/* not a comment\";\n"
                          "const char *s2 = \"foo\\\\\n/*\";\n" "#define R\nconst char *c11r = R\"(\";\n"

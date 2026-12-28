@@ -144,7 +144,7 @@ App code (Swift/Kotlin/TS) calls an async typed API -> platform shell (`ext/db_m
 
 Requirements only (zero new primitives designed here):
 
-- At-rest confidentiality/authenticity/anti-splicing and opaque-relay sync sealing, recognizable without key, noting `ADBE` v1 overhead (`64 + 16 * chunks` B, `+72 KiB` Wasm32), GC heap key copies ([`cryptography.md`](../../cryptography.md), [`lib/crypto_secret.aln`](../../../lib/crypto_secret.aln)), and non-exportable platform keystores.
+- At-rest confidentiality/authenticity/anti-splicing and opaque-relay sync sealing, recognizable without key, noting `ADBE` v1 overhead (`64 + 16 * chunks` B, `+72 KiB` Wasm32), GC heap key copies ([`cryptography.md`](../../cryptography.md), [`lib/secret_mods/crypto_secret.aln`](../../../lib/secret_mods/crypto_secret.aln)), and non-exportable platform keystores.
 - Eight owner questions govern sealed object scope, manifest/position AAD binding, rollback anchors, nonce sourcing, default suites, key custody/separation, and suite-pinned builds. All encryption docs carry the audit disclosure linking [`crypto-audit-scope.md`](../crypto/crypto-audit-scope.md).
 
 ## 11. Size Plan

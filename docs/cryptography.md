@@ -13,7 +13,7 @@ Alien ships a self-contained, zero-dependency cryptography stack written directl
 5. [Quickstart Examples & Verification Commands](#5-quickstart-examples--verification-commands)
 6. [The `make verify-crypto` Gate](#6-the-make-verify-crypto-gate)
 7. [Performance Snapshot](#7-performance-snapshot)
-8. [Zero-Copy C-ABI Static Library (`lib/crypto_cabi.aln`)](#8-zero-copy-c-abi-static-library-libcrypto_cabialn)
+8. [Zero-Copy C-ABI Static Library (`lib/secret_mods/crypto_cabi.aln`)](#8-zero-copy-c-abi-static-library-libsecret_modscrypto_cabialn)
 
 Auditors: the self-contained external audit scoping package (primitive inventory, threat model, reproduction commands, and priority checklist) is [`crypto-audit-scope.md`](designs/crypto/crypto-audit-scope.md).
 
@@ -137,10 +137,10 @@ Alien's cryptographic primitives fail closed on non-canonical encodings, malform
   - **SHA-3 & SHAKE (FIPS 202)** ([`lib/crypto_sha3.aln`](../lib/crypto_sha3.aln)): Constant-time Keccak-f[1600] builtins plus 4-lane AVX2 `bytes-keccak-xof4x`.
   - **ML-KEM-512, ML-KEM-768 & ML-KEM-1024 (FIPS 203)** ([`lib/crypto_mlkem.aln`](../lib/crypto_mlkem.aln), [`lib/crypto_mlkem_ntt.aln`](../lib/crypto_mlkem_ntt.aln)): Complete FIPS 203 triad (`k = 2, 3, 4`). Enforces FIPS 203 7.2 modulus checks (`coeff < 3329`), division-free Barrett `Compress_d`, constant-time FO implicit rejection, expanded keys (`mlkem{512,768,1024}-expand-{ek,dk}`), and TLS `X25519MLKEM768` (`0x11EC`).
   - **ML-DSA-44 / 65 / 87 (FIPS 204)** ([`lib/crypto_mldsa.aln`](../lib/crypto_mldsa.aln), [`lib/crypto_mldsa_ntt.aln`](../lib/crypto_mldsa_ntt.aln)): Hedged/deterministic signing with oblivious `O(n log n)` `ExpandS`/`SampleInBall` compaction, combined 4-bound rejection mask, AVX2 NTT/PQMul builtins, strict context-length (`<= 255`) and hint checks, and expanded keys (`mldsa-expand-{sk,pk}`).
-  - **SLH-DSA (FIPS 205)** ([`lib/crypto_slhdsa.aln`](../lib/crypto_slhdsa.aln),
-    [`lib/crypto_slhdsa_hash.aln`](../lib/crypto_slhdsa_hash.aln),
-    [`lib/crypto_slhdsa_internal.aln`](../lib/crypto_slhdsa_internal.aln), opt-in
-    [`lib/crypto_slhdsa_secret.aln`](../lib/crypto_slhdsa_secret.aln)): All 12 standardized `SHA2`/`SHAKE`
+  - **SLH-DSA (FIPS 205)** ([`lib/secret_mods/crypto_slhdsa.aln`](../lib/secret_mods/crypto_slhdsa.aln),
+    [`lib/secret_mods/crypto_slhdsa_hash.aln`](../lib/secret_mods/crypto_slhdsa_hash.aln),
+    [`lib/secret_mods/crypto_slhdsa_internal.aln`](../lib/secret_mods/crypto_slhdsa_internal.aln), opt-in
+    [`lib/secret_mods/crypto_slhdsa_secret.aln`](../lib/secret_mods/crypto_slhdsa_secret.aln)): All 12 standardized `SHA2`/`SHAKE`
     `{128,192,256}{s,f}` sets, Pure + Pre-Hash `HashSLH-DSA`, 4-lane AVX2 Keccak (`PRF4`/`F4`/`H4`), 344/344
     OpenSSL 3.5.9 diff checks, 18 KATs, 20/20 CT-taint checks, and 20 Lean 4 proofs.
   - **HPKE + X-Wing (RFC 9180 / `0x647A`)** ([`lib/crypto_hpke.aln`](../lib/crypto_hpke.aln)): `DHKEM(X25519, HKDF-SHA256)` and `MLKEM768-X25519` across all 4 HPKE modes with AES-128-GCM, AES-256-GCM, and ChaCha20-Poly1305.
@@ -151,7 +151,7 @@ Alien's cryptographic primitives fail closed on non-canonical encodings, malform
 ### Branch-Free, Table-Free Masked Core Paths
 
 - **X25519 & Ed25519:** Fixed 255-step Montgomery ladder (`fp-select`), masked fixed-base comb scans, one leaf for the whole ladder on x86-64 and AArch64 (`rt_x25519_ladder_hw`), BMI2+ADX hardware leaves (`rt_fe25519_ed_{dbl,add}_hw`, `rt_ecc_lookup_hw`), and CT fixed-limb `mod L` scalar reduction (`lib/crypto_scalar25519.aln`).
-- **ECDSA P-256:** 64-table fixed-base comb with masked full-table scans, BMI2+ADX hardware leaves (`rt_p256_{dbl,madd}_hw`), Co-Z Straus verification, constant-time SafeGCD inversions, and fixed-limb Montgomery `mod p` / `mod n` arithmetic (`lib/crypto_p256.aln`).
+- **ECDSA P-256:** 64-table fixed-base comb with masked full-table scans, BMI2+ADX hardware leaves (`rt_p256_{dbl,madd}_hw`), Co-Z Straus verification, constant-time SafeGCD inversions, and fixed-limb Montgomery `mod p` / `mod n` arithmetic (`lib/secret_mods/crypto_p256.aln`).
 - **Symmetric & MAC primitives:** Table-free Boyar-Peralta bitsliced AES (`lib/crypto_aes_ct.aln`), ARX ChaCha20, branch-free 5x26-bit Poly1305, Karatsuba GHASH, and full-length constant-time comparisons (`ct-eq`, `bytes-ct-eq`, `secret-slot-ct-eq`, `secret-ct-eq`).
 
 ### Misuse-Resistant by Construction (`crypto_safe`)
@@ -334,11 +334,11 @@ Alien's cryptography assurance is continuously enforced by [`make verify-crypto`
   [compiler dumps, not the shipped bytes](#constant-time-taint-verification---ct-check). **4,232** checks in
   [`tests/crypto/constant_time/ct_taint_test.aln`](../tests/crypto/constant_time/ct_taint_test.aln) (a suite total that
   also counts hand-written dumps and command-line checks; including end-to-end
-  [`lib/crypto_xeddsa.aln`](../lib/crypto_xeddsa.aln) `xeddsa-sign` with secret key/message/nonce and
-  [`lib/crypto_blake3.aln`](../lib/crypto_blake3.aln) `blake3-keyed`, `blake3-keyed-xof` [48 B + 131 B],
+  [`lib/secret_mods/crypto_xeddsa.aln`](../lib/secret_mods/crypto_xeddsa.aln) `xeddsa-sign` with secret key/message/nonce and
+  [`lib/secret_mods/crypto_blake3.aln`](../lib/secret_mods/crypto_blake3.aln) `blake3-keyed`, `blake3-keyed-xof` [48 B + 131 B],
   `blake3-derive-key` [32 B + 48 B + 131 B], and `blake3-keyed-verify`, extracted
   `pkcs7-scan-ct`/`pkcs7-pad-len-ct`/`ct-slice`/`ct-cat-slice` from
-  [`lib/crypto_stream.aln`](../lib/crypto_stream.aln), `bytes-sha256-compress`,
+  [`lib/secret_mods/crypto_stream.aln`](../lib/secret_mods/crypto_stream.aln), `bytes-sha256-compress`,
   `bytes-aes256-cbc-{encrypt,decrypt}`, Noise rev 34 AESGCM & chained DH+ML-KEM SHA-256 HKDF+AESGCM
   composition probes, QUIC sans-I/O, SHA-512/SHA-384, variable-shift taint, cross-label GPR and stack-slot
   equality tracking, `secret-slot-aead-{seal,open}-into` / `secret-slot-quic-1rtt-{seal,open}-into` /
@@ -425,7 +425,7 @@ Each entry reflects the live state of the repository, distinguishing constant-ti
   - **Modules:** [`src/air/rt/xa_air_rt_w1_data_siv.aln`](../src/air/rt/xa_air_rt_w1_data_siv.aln), [`src/comp/xa_comp_aead_simd_x64.aln`](../src/comp/xa_comp_aead_simd_x64.aln), [`lib/crypto_safe.aln`](../lib/crypto_safe.aln)
   - **CT & Verification:** 16-block ZMM VAES + VPCLMULQDQ Montgomery POLYVAL leaf (`rt_aead_aes256_gcm_siv_hw`, `--ct-leaf` audited) + CT pure fallback (`--ct-check` audited); `SecretSlot`-backed affine streams; 840 OpenSSL diff checks + 12 compile-time misuse rejections.
 - **BLAKE3 (Official Specification 2021-11-02):**
-  - **Modules:** [`lib/crypto_blake3.aln`](../lib/crypto_blake3.aln) (pure `--caps none --strict-types`, imports only `result` and `ct`, zero `src/` changes)
+  - **Modules:** [`lib/secret_mods/crypto_blake3.aln`](../lib/secret_mods/crypto_blake3.aln) (pure `--caps none --strict-types`, imports only `result` and `ct`, zero `src/` changes)
   - **CT & Verification:** ARX-only 7-round compression; one-shot hash, 32-byte keyed MAC (`blake3-keyed`,
     `blake3-keyed-xof`, `blake3-keyed-verify`), `derive_key` KDF, arbitrary XOF + random-access seek
     (`0 <= offset <= 2^60 - 1`, single-call `outlen <= 256 MiB` requiring `~2 * outlen` live heap;
@@ -440,7 +440,7 @@ Each entry reflects the live state of the repository, distinguishing constant-ti
     (`crypto_blake3_test.aln`), 420 top-down recursive Merkle-tree differential checks
     (`diff_crypto_xeddsa_blake3.aln`), AArch64 QEMU, and Wasm32 parity.
 - **X25519, Ed25519 & Signal XEdDSA / XEd25519 (RFC 7748 / RFC 8032 / XEdDSA rev. 2016-10-20):**
-  - **Modules:** [`lib/crypto.aln`](../lib/crypto.aln), [`lib/crypto_xeddsa.aln`](../lib/crypto_xeddsa.aln), [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln), [`lib/crypto_scalar25519.aln`](../lib/crypto_scalar25519.aln), [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln)
+  - **Modules:** [`lib/crypto.aln`](../lib/crypto.aln), [`lib/secret_mods/crypto_xeddsa.aln`](../lib/secret_mods/crypto_xeddsa.aln), [`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln), [`lib/crypto_scalar25519.aln`](../lib/crypto_scalar25519.aln), [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln)
   - **CT & Verification:** Masked ladder & comb + BMI2/ADX hardware leaves (`rt_fe25519_ed_{dbl,add}_hw`,
     `rt_ecc_lookup_hw`, `--ct-leaf` audited); branch-free XEdDSA `calculate_key_pair` sign-bit negation (RFC
     7748 clamping, mandatory fresh secret 64-byte random `nonce64`, `268,435,328 B` API message ceiling
@@ -456,7 +456,7 @@ Each entry reflects the live state of the repository, distinguishing constant-ti
     canonical checks (`u < p - 1`, strict `s < L`, cofactorless non-torsion `A`/`R`), opaque typed keys,
     AArch64 QEMU, and Wasm32 parity. Public verify is vartime.
 - **ECDSA & ECDH P-256 / P-384 + Wireless Crypto Suite (`C-WL1..C-WL6`):**
-  - **Modules:** [`lib/crypto_p256.aln`](../lib/crypto_p256.aln), [`lib/crypto_wl.aln`](../lib/crypto_wl.aln), [`lib/crypto_wl_ecc.aln`](../lib/crypto_wl_ecc.aln), [`lib/x509_crypto.aln`](../lib/x509_crypto.aln), [`lib/acr_tls_crypto.aln`](../lib/acr_tls_crypto.aln), [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln)
+  - **Modules:** [`lib/secret_mods/crypto_p256.aln`](../lib/secret_mods/crypto_p256.aln), [`lib/crypto_wl.aln`](../lib/crypto_wl.aln), [`lib/secret_mods/crypto_wl_ecc.aln`](../lib/secret_mods/crypto_wl_ecc.aln), [`lib/x509_crypto.aln`](../lib/x509_crypto.aln), [`lib/acr_tls_crypto.aln`](../lib/acr_tls_crypto.aln), [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln)
   - **CT & Verification:** Constant-time P-256 signing/keygen (64-table masked comb) and variable-base ECDH
     (5-bit odd-signed affine window, `T_lo` BMI2+ADX `rt_p256_{dbl,madd}_hw`, native x86-64 half-delta
     59-bit `safegcd` inversion in `rt_p256_mont_sq_hw(n=0)` verified against Fermat `a^(p-2) mod p` KATs and
@@ -465,15 +465,15 @@ Each entry reflects the live state of the repository, distinguishing constant-ti
     `--ct-check-all` PASS, faster on **6/6** vs OpenSSL 3.5.9 and on **2/2** (SAE) vs our own code on OpenSSL's big-number functions in
     [`bench/alien_os/results/aliennet_wl_crypto_results.json`](../bench/alien_os/results/aliennet_wl_crypto_results.json));
     Co-Z Straus vartime verify on public inputs; Lean 4 `P256ExtractedProof` (70 thms covering pure-Alien
-    `lib/crypto_p256.aln` including SafeGCD `divsteps_26_invariants`).
+    `lib/secret_mods/crypto_p256.aln` including SafeGCD `divsteps_26_invariants`).
 - **ML-KEM-512/768/1024 (FIPS 203) & ML-DSA-44/65/87 (FIPS 204):**
   - **Modules:** [`lib/crypto_mlkem*.aln`](../lib/crypto_mlkem.aln), [`lib/crypto_mldsa*.aln`](../lib/crypto_mldsa.aln)
   - **CT & Verification:** NTT/PQMul (`k = 1..4` via AVX2/NEON `i64-vec-pqmul`; the AVX2 leaves branch on an [input range test](#3-known-side-channel-gaps-explicitly-tracked--actively-being-closed), which ML-KEM and ML-DSA inputs pass for generated or checked keys), Barrett `Compress_d`, FO implicit rejection, oblivious `ExpandS`/`SampleInBall`, combined reject mask (`--ct-check` + `--ct-leaf` audited across `k = 2, 3`); Lean 4 extracted NTT round-trips + 42,608-check SHA-3 / ML-KEM-512/768/1024 / hybrids driver (`diff_pqc_openssl.aln`) + 1,080 ML-DSA checks (945 OpenSSL).
 - **SLH-DSA (FIPS 205, all 12 SHA2/SHAKE `{128,192,256}{s,f}` sets):**
-  - **Modules:** [`lib/crypto_slhdsa.aln`](../lib/crypto_slhdsa.aln), [`lib/crypto_slhdsa_hash.aln`](../lib/crypto_slhdsa_hash.aln), [`lib/crypto_slhdsa_internal.aln`](../lib/crypto_slhdsa_internal.aln), opt-in [`lib/crypto_slhdsa_secret.aln`](../lib/crypto_slhdsa_secret.aln)
+  - **Modules:** [`lib/secret_mods/crypto_slhdsa.aln`](../lib/secret_mods/crypto_slhdsa.aln), [`lib/secret_mods/crypto_slhdsa_hash.aln`](../lib/secret_mods/crypto_slhdsa_hash.aln), [`lib/secret_mods/crypto_slhdsa_internal.aln`](../lib/secret_mods/crypto_slhdsa_internal.aln), opt-in [`lib/secret_mods/crypto_slhdsa_secret.aln`](../lib/secret_mods/crypto_slhdsa_secret.aln)
   - **CT & Verification:** Pure + Pre-Hash `HashSLH-DSA`, 4-lane AVX2 Keccak (`PRF4`/`F4`/`H4`), 344/344 bit-exact OpenSSL 3.5.9 diff checks, 18 offline KATs, 20/20 CT-taint checks across x86-64 & AArch64, and 11 live-mutant-bound extracted Lean 4 proofs ([`SlhDsaExtractedProof.lean`](../bench/verify/crypto/SlhDsaExtractedProof.lean)).
 - **HPKE + X-Wing (`0x647A`), Noise + Alien-defined Post-Quantum Hybrid Noise (`XX`/`IK`/`NK` over `25519+MLKEM{512,768,1024}`), `age`, X.509 / ML-DSA X.509, JWT/JWKS, RSA Verify:**
-  - **Modules:** [`lib/crypto_hpke.aln`](../lib/crypto_hpke.aln), [`lib/noise.aln`](../lib/noise.aln), [`lib/noise_pq.aln`](../lib/noise_pq.aln), [`lib/age.aln`](../lib/age.aln), [`lib/x509*.aln`](../lib/x509.aln), [`lib/webauth*.aln`](../lib/webauth.aln)
+  - **Modules:** [`lib/crypto_hpke.aln`](../lib/crypto_hpke.aln), [`lib/secret_mods/noise.aln`](../lib/secret_mods/noise.aln), [`lib/secret_mods/noise_pq.aln`](../lib/secret_mods/noise_pq.aln), [`lib/age.aln`](../lib/age.aln), [`lib/x509*.aln`](../lib/x509.aln), [`lib/secret_mods/webauth*.aln`](../lib/secret_mods/webauth.aln)
   - **CT & Verification:** `--caps none` isolation (`0 B` classical Noise bloat), FIPS 203 Section 7.2/7.3
     key validation + X25519 pubkey/all-zero-product validation + `SecretSlot` transport (post-`ekem` flights
     and completed transport keys have PQ confidentiality/forward secrecy; `XX` flight 0 is cleartext and
@@ -485,7 +485,7 @@ Each entry reflects the live state of the repository, distinguishing constant-ti
   - **Modules:** [`lib/acr_tls*.aln`](../lib/acr_tls.aln), [`lib/acr_grpc_tls.aln`](../lib/acr_grpc_tls.aln), [`lib/acr_quic*.aln`](../lib/acr_quic.aln)
   - **CT & Verification:** Default `X25519MLKEM768`, ML-DSA certs, single-owner epochs, `SecretSlot` live traffic keys with abort/EOF wipes, Lean 4 `TlsQuicKeyScheduleExtractedProof` (33) + `TlsQuicHelpersExtractedProof` (13) + `QuicKeyUpdateExtractedProof` (4) + `TlsSansIoExtractedProof` (32) + `Asn1DerExtractedProof` (9), live OpenSSL interop on x86-64 & AArch64.
 - **OS CSPRNG, `SecretSlot` & `SecretBuf`:**
-  - **Modules:** `sys-random-bytes` ([`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)), `secret-slot-*` builtins ([`src/air/rt/xa_air_rt_w1_data_siv.aln`](../src/air/rt/xa_air_rt_w1_data_siv.aln) and [`src/air/rt/xa_air_rt_w1_data_hmac.aln`](../src/air/rt/xa_air_rt_w1_data_hmac.aln)), [`lib/crypto_secret.aln`](../lib/crypto_secret.aln)
+  - **Modules:** `sys-random-bytes` ([`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)), `secret-slot-*` builtins ([`src/air/rt/xa_air_rt_w1_data_siv.aln`](../src/air/rt/xa_air_rt_w1_data_siv.aln) and [`src/air/rt/xa_air_rt_w1_data_hmac.aln`](../src/air/rt/xa_air_rt_w1_data_hmac.aln)), [`lib/secret_mods/crypto_secret.aln`](../lib/secret_mods/crypto_secret.aln)
   - **CT & Verification:** Native `getrandom`/`arc4random_buf`/`BCryptGenRandom` with zero userspace pool; non-moving `MADV_DONTDUMP` + `MADV_WIPEONFORK` storage with DSE-immune `store-rel + fence` wipes; live `/proc/self/mem` zero-residue test (`secret_slot_residue_test.aln`).
 
 ---
@@ -596,8 +596,8 @@ Alien strings (`str`) are immutable and managed by Alien's two-generation copyin
     ([`lib/acr_quic_crypto.aln`](../lib/acr_quic_crypto.aln),
     [`lib/acr_quic_sansio_core.aln`](../lib/acr_quic_sansio_core.aln)).
   - Verified by [`tests/crypto/secret_slot_residue_test.aln`](../tests/crypto/secret_slot_residue_test.aln) and [`tests/crypto/quic_1rtt_zc_test.aln`](../tests/crypto/quic_1rtt_zc_test.aln), which scan live `/proc/self/mem` to confirm zero traffic-key GC residue and zero unauthenticated plaintext residue on authentication failure.
-- **Opt-in `SecretBuf` pages (`!ffi`, [`lib/crypto_secret.aln`](../lib/crypto_secret.aln)):**
-  - Page-aligned private anonymous mappings (`MADV_DONTDUMP`, `MADV_WIPEONFORK`, optional best-effort `mlock` via `secret-new-locked`/`secret-lock!`) with 56-bit generation cookies, RAII `with-secret`, and DSE-immune `rt_ffi_zeroize` wipes (verified by `-O2` `objdump`). Used for arbitrary-size vaults (TLS ticket keys, handshake seeds, QUIC key phases, opt-in `lib/crypto_slhdsa_secret.aln`).
+- **Opt-in `SecretBuf` pages (`!ffi`, [`lib/secret_mods/crypto_secret.aln`](../lib/secret_mods/crypto_secret.aln)):**
+  - Page-aligned private anonymous mappings (`MADV_DONTDUMP`, `MADV_WIPEONFORK`, optional best-effort `mlock` via `secret-new-locked`/`secret-lock!`) with 56-bit generation cookies, RAII `with-secret`, and DSE-immune `rt_ffi_zeroize` wipes (verified by `-O2` `objdump`). Used for arbitrary-size vaults (TLS ticket keys, handshake seeds, QUIC key phases, opt-in `lib/secret_mods/crypto_slhdsa_secret.aln`).
 - **Scope of the guarantee:** Live traffic keys in `crypto_safe`, TLS 1.3, gRPC-TLS, and QUIC avoid the GC heap via `SecretSlot`. However, **handshake ephemeral scalars/transcripts and non-slot `str` callers still pass through the GC heap until vaulted** (`SecretBuf`/`SecretSlot`), and `SIGKILL` skips userspace wipes (the kernel discards pages and `MADV_DONTDUMP` keeps them out of core files).
 
 ### 5. OS Entropy Source Unification
@@ -776,9 +776,9 @@ VERIFY_CRYPTO_STRICT=1 make verify-crypto
 
 ---
 
-## 8. Zero-Copy C-ABI Static Library (`lib/crypto_cabi.aln`)
+## 8. Zero-Copy C-ABI Static Library (`lib/secret_mods/crypto_cabi.aln`)
 
-C and C++ hosts embedding Alien via `--lib` can link [`lib/crypto_cabi.aln`](../lib/crypto_cabi.aln) and include the companion C99 header [`lib/crypto_cabi.h`](../lib/crypto_cabi.h) to call Alien's hardware-dispatched crypto kernels directly on caller-owned buffers with zero copying, zero GC allocation, and zero thread-context access on the hot path.
+C and C++ hosts embedding Alien via `--lib` can link [`lib/secret_mods/crypto_cabi.aln`](../lib/secret_mods/crypto_cabi.aln) and include the companion C99 header [`lib/crypto_cabi.h`](../lib/crypto_cabi.h) to call Alien's hardware-dispatched crypto kernels directly on caller-owned buffers with zero copying, zero GC allocation, and zero thread-context access on the hot path.
 
 - **30 C99 entry points (signed `int64_t` lengths, detached 16-byte AEAD tag pointer and length):**
   - **One-shot AEAD, Hash/MAC, AES-ECB, and ChaCha20 Stream/HP (17):**
@@ -861,7 +861,7 @@ C and C++ hosts embedding Alien via `--lib` can link [`lib/crypto_cabi.aln`](../
 ```bash
 # Build a zero-copy C-ABI static library (supports --lib-tc=gs or --lib-tc=r15)
 ./build/alien -O2 --lib --lib-tc=gs --strict-types --strict-c-abi --verify-ir \
-  --file lib/crypto_cabi.aln --out-obj libalien_crypto.o
+  --file lib/secret_mods/crypto_cabi.aln --out-obj libalien_crypto.o
 ar rcs libalien_crypto.a libalien_crypto.o
 
 # Link from C with lib/crypto_cabi.h

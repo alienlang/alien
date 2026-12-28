@@ -1025,7 +1025,7 @@
 ;; True when repo-relative path p is crypto-owned (Section 0 Hard Boundaries).
 (def- crypto-owned-path-p ((p str)) -> bool
   (any-pat-p p (list "lib/crypto*" "lib/argon2.aln" "lib/acr_tls*" "lib/acr_quic_crypto.aln"
-                     "lib/asn1.aln" "lib/webauth.aln" "tools/ir_verify/xa_irv_ct*" "bench/verify/crypto/*")))
+                     "lib/asn1.aln" "lib/secret_mods/*" "tools/ir_verify/xa_irv_ct*" "bench/verify/crypto/*")))
 
 ;; True when repo-relative path p belongs to the AlienOS Boot, Packages & Keystore (bpk) domain.
 (def- bpk-owned-path-p ((p str)) -> bool

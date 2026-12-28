@@ -8,7 +8,7 @@ AlienKey (`vaultd` domain `18`, `alien-key` domain `19`, TCB consent overlays do
 ## Core Architecture
 
 - **Strict Isolation & Device-Local Boundary:**
-  - `vaultd` (`dom = 18`) has zero ambient network authority (`SINK-LOCAL`) and consumes cryptographic primitives read-only through [`lib/crypto.aln`](../../lib/crypto.aln), [`lib/crypto_safe.aln`](../../lib/crypto_safe.aln), [`lib/crypto_p256.aln`](../../lib/crypto_p256.aln), [`lib/crypto_mlkem.aln`](../../lib/crypto_mlkem.aln), [`lib/crypto_mldsa.aln`](../../lib/crypto_mldsa.aln), [`lib/argon2.aln`](../../lib/argon2.aln), and [`lib/webauth.aln`](../../lib/webauth.aln) (`CRYPTO_HITS = 0`).
+  - `vaultd` (`dom = 18`) has zero ambient network authority (`SINK-LOCAL`) and consumes cryptographic primitives read-only through [`lib/crypto.aln`](../../lib/crypto.aln), [`lib/crypto_safe.aln`](../../lib/crypto_safe.aln), [`lib/secret_mods/crypto_p256.aln`](../../lib/secret_mods/crypto_p256.aln), [`lib/crypto_mlkem.aln`](../../lib/crypto_mlkem.aln), [`lib/crypto_mldsa.aln`](../../lib/crypto_mldsa.aln), [`lib/argon2.aln`](../../lib/argon2.aln), and [`lib/secret_mods/webauth.aln`](../../lib/secret_mods/webauth.aln) (`CRYPTO_HITS = 0`).
   - OS secrets (`CAT-OS`), SSH private keys, and device-bound `BE = 0` passkeys remain strictly device-local and are never exported or synced. Portable kinds (app logins and tokens, site passwords, TOTP seeds, API keys) are eligible only for AEAD-encrypted backup (`AOSVLTBK1`) and sync (`AOSVLTSYNC1`/`AOSVLTSYNC2`).
   - TOTP seeds are never revealed in plaintext via `VLT-OP-REVEAL` (returning only the current-step code).
 - **Container Formats (`AOSVLT1` / `AOSVLT2`) & Desktop Footprint:**

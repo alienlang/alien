@@ -119,7 +119,7 @@
     ((fx= (byte s i) 41) i)
     (t (last-rparen s (fx- i 1)))))
 
-;; Build an injected probe over lib/crypto_wl.aln + lib/crypto_wl_ecc.aln verifying forged MAC struct guards
+;; Build an injected probe over lib/crypto_wl.aln + lib/secret_mods/crypto_wl_ecc.aln verifying forged MAC struct guards
 ;; and P-256 scalar/table/scratch/ecdhx wipes & invalid-curve rejection without loading private scalars.
 (def- p256-wipe-probe-src () -> str !fs-ro
   (let* ((wl-src (read-file "lib/crypto_wl.aln"))
@@ -140,7 +140,7 @@
                         "           (funcall chk-err (hmac-sha384-mac (make-hmacsha384key (zero-bytes 129)) m) eh))))\n"))
          (wl-mod (cat (sub wl-src 0 (fx+ wl-epos (fx- (len wl-exp) 1))) " wl-forged-key-check)"
                       (sub wl-src (fx+ wl-epos (len wl-exp)) wl-end) wl-probe ")\n"))
-         (ecc-src0 (read-file "lib/crypto_wl_ecc.aln"))
+         (ecc-src0 (read-file "lib/secret_mods/crypto_wl_ecc.aln"))
          (ls-needle "  (def- p256-vm-load-scalar ((st !i64-vec) (scalar32 str)) -> !i64-vec\n    (let* ((even-bit")
          (ls-pos (string-find ecc-src0 ls-needle 0))
          (ecc-src (cat (sub ecc-src0 0 ls-pos)

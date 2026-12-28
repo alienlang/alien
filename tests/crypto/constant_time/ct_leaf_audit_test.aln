@@ -787,7 +787,7 @@
             "__xa_a64_tramp_tc_rest")
       nil)))
 
-;; Every AEAD leaf that a `lib/crypto_cabi.aln` object must define. The default audit takes the leaves it finds by symbol name,
+;; Every AEAD leaf that a `lib/secret_mods/crypto_cabi.aln` object must define. The default audit takes the leaves it finds by symbol name,
 ;; so one whose symbol is missing would pass by omission.
 (def- cabi-aead-leaves ((a64-p bool)) -> (list str)
   (append (list "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes256_ecb_hw" "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw"
@@ -806,13 +806,13 @@
 (def- shstr-off ((s str)) -> i64
   (bytes-u64-at s (fx+ (fx+ (bytes-u64-at s 40) (fx* (bytes-u16-at s 62) 64)) 24)))
 
-;; Build `lib/crypto_cabi.aln` as a `--lib -g` `.o` for one target/TC flavor and audit every HW leaf + C-ABI shim. Every shim
+;; Build `lib/secret_mods/crypto_cabi.aln` as a `--lib -g` `.o` for one target/TC flavor and audit every HW leaf + C-ABI shim. Every shim
 ;; and AEAD leaf must be present, and the same object with one AEAD leaf's symbol renamed must fail.
 (def- check-cabi-obj ((alien str) (ivf str) (repo str) (dir str) (tag str) (arch str) (extra (list str)) (a64-p bool)) -> (pair (list str) i64) (!fs !exec)
   (let* ((obj (cat dir "/cabi_" tag ".o"))
          (cb (run (append (list alien "-O2" "--lib" "-g" "--strict-types" "--strict-c-abi"
                             "--lib-dir" (cat repo "/lib") "--out-obj" obj)
-                    (append extra (list "--file" (cat repo "/lib/crypto_cabi.aln"))))))
+                    (append extra (list "--file" (cat repo "/lib/secret_mods/crypto_cabi.aln"))))))
          (shims (append (cabi-aead-leaves a64-p) (cabi-shim-names a64-p)))
          (hid (cat dir "/cabi_" tag "_hidden.o"))
          (hs (if (fx= (cdr cb) 0) (hide-symbol (read-file obj) "rt_aead_aes256_gcm_hw") ""))

@@ -349,8 +349,8 @@ must stay. They do not establish blanket live proof sensitivity.
 4. `MlDsaNttExtracted`: `lib/crypto_mldsa_ntt.aln` `reject-combine`; change the weight equality edge,
     break `reject_combine_typed_accept_iff`.
 5. `MlKemNttExtracted`: require both accessor checks above plus a rounding edit in `compress-d` against `compress_d_eq`.
-6. `NoiseExtracted`: `lib/noise.aln` `inc-nonce-pair`; drop carry and break `aval_inc_nonce_pair_exact_succ`.
-7. `P256Extracted`: `lib/crypto_p256.aln` `borrow52`; shift by the wrong width and break `borrow_spec`.
+6. `NoiseExtracted`: `lib/secret_mods/noise.aln` `inc-nonce-pair`; drop carry and break `aval_inc_nonce_pair_exact_succ`.
+7. `P256Extracted`: `lib/secret_mods/crypto_p256.aln` `borrow52`; shift by the wrong width and break `borrow_spec`.
 8. `Poly1305Extracted`: `lib/crypto.aln` `poly1305-clamp-limb`; change a mask, break `clamp_exact`.
 9. `Scalar25519Extracted`: `lib/crypto_scalar25519.aln` `cond-add-l`; reverse mask selection, break
     `extracted_cond_add_l`.
@@ -1114,9 +1114,9 @@ Its 27 theorems:
 
 **COUPLE-EXTRACT** (657 lines). Anchor: `treeIdx_step_exact_and_fixnum_safe` at line 386.
 
-- Target: `lib/crypto_slhdsa_hash.aln`.
-- Production caller: `ht-sign-loop` at `lib/crypto_slhdsa_internal.aln:839` calls `h/tree-idx-step-leaf`.
-- Production caller: `ht-sign-loop` at `lib/crypto_slhdsa_internal.aln:840` calls `h/tree-idx-step-next`.
+- Target: `lib/secret_mods/crypto_slhdsa_hash.aln`.
+- Production caller: `ht-sign-loop` at `lib/secret_mods/crypto_slhdsa_internal.aln:839` calls `h/tree-idx-step-leaf`.
+- Production caller: `ht-sign-loop` at `lib/secret_mods/crypto_slhdsa_internal.aln:840` calls `h/tree-idx-step-next`.
   `ht-verify-loop` uses both at lines 853-854.
 - Existing check: `tests/crypto/pqc/slhdsa_test.aln`.
 - Parameter and prehash vectors do not prove split-word indexing. Native `tree-idx-step-next` needs a manual

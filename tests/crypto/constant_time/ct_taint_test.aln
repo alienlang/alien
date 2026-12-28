@@ -1919,7 +1919,7 @@
 (def- x509-fixture ((repo str)) -> str (!fs-ro)
   (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
                           "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"))
-       (inject (read-file (cat repo "/lib/crypto_p256.aln")) (cat "p256-digits-probe " (lv/p256-live-exports))
+       (inject (read-file (cat repo "/lib/secret_mods/crypto_p256.aln")) (cat "p256-digits-probe " (lv/p256-live-exports))
                (cat (p256-digits-probe) (lv/p256-live-probes))) "\n"
        (bundle repo (list "lib/x509_crypto.aln"))
        "(import crypto_p256 :as p256)\n(import x509_crypto :as xc)\n"
@@ -1965,8 +1965,8 @@
 (def- p384-fixture ((repo str)) -> str (!fs-ro)
   (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
                           "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"
-                          "lib/crypto_p256.aln" "lib/crypto_aes_ct.aln" "lib/crypto_wl.aln"))
-       (inject (read-file (cat repo "/lib/crypto_wl_ecc.aln")) (lv/wl-live-exports) (lv/wl-live-probes)) "\n"
+                          "lib/secret_mods/crypto_p256.aln" "lib/crypto_aes_ct.aln" "lib/crypto_wl.aln"))
+       (inject (read-file (cat repo "/lib/secret_mods/crypto_wl_ecc.aln")) (lv/wl-live-exports) (lv/wl-live-probes)) "\n"
        "(import crypto_wl :as wl)\n(import crypto_wl_ecc :as ecc)\n(import result :as res)\n"
        "(def ccm-open-dyn-probe (k n a ct tl) (bytes-aes128-ccm-star-open k n a ct tl))\n"
        "(def xa-cli-main () !io\n"
@@ -2084,7 +2084,7 @@
 ;; Mutation fixture: renamed copies of audited library modules, each with one deliberate leak introduced into an
 ;; audited function, plus a driver reaching them.
 (def- mut-fixture ((repo str)) -> str (!fs-ro)
-  (let ((p256 (inject (read-file (cat repo "/lib/crypto_p256.aln")) "p256-digits-probe" (p256-digits-probe)))
+  (let ((p256 (inject (read-file (cat repo "/lib/secret_mods/crypto_p256.aln")) "p256-digits-probe" (p256-digits-probe)))
         (aes (read-file (cat repo "/lib/crypto_aes_ct.aln")))
         (dsa (read-file (cat repo "/lib/crypto_mldsa_ntt.aln"))))
     (cat (bundle repo (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
@@ -2372,8 +2372,8 @@
         (tls (read-file (cat repo "/lib/acr_tls_sansio_core.aln")))
         (qc (read-file (cat repo "/lib/acr_quic_sansio_core.aln")))
         (hp (read-file (cat repo "/lib/crypto_hpke.aln")))
-        (ns (read-file (cat repo "/lib/noise.aln")))
-        (cst (read-file (cat repo "/lib/crypto_stream.aln"))))
+        (ns (read-file (cat repo "/lib/secret_mods/noise.aln")))
+        (cst (read-file (cat repo "/lib/secret_mods/crypto_stream.aln"))))
     (cat
       (extract-defs a2 (list "blake2b-512" "xor-pad128"))
       (extract-defs cs (list "rev-into" "padded" "rev-blocks" "mulx-ghash" "mulx-loop"))
@@ -2521,7 +2521,7 @@
         (list "neg-aes256-cbc-enc-br:0s,1s,2s" "secret branch")
         (list "neg-aes256-cbc-dec-br:0s,1s,2s" "secret branch")))
 
-;; End-to-end live CT-taint audit of secret-bearing one-shot paths in lib/crypto_xeddsa.aln and lib/crypto_blake3.aln
+;; End-to-end live CT-taint audit of secret-bearing one-shot paths in lib/secret_mods/crypto_xeddsa.aln and lib/secret_mods/crypto_blake3.aln
 ;; (x86-64 + AArch64, -O1 + -O2, Level A AIR-L + Level B post-RA MIR):
 ;; xeddsa-sign (secret sk, msg, nonce), blake3-keyed, blake3-keyed-xof (48 B + 131 B), blake3-derive-key (32 B + 48 B + 131 B),
 ;; and blake3-keyed-verify (public output lengths).
@@ -2593,7 +2593,7 @@
   (let* ((path (cat dir "/ct_xb3_all.aln"))
          (_w (write-file path (cat (bundle repo (list "lib/result.aln" "lib/ct.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
                                                       "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"
-                                                      "lib/crypto_xeddsa.aln" "lib/crypto_blake3.aln"))
+                                                      "lib/secret_mods/crypto_xeddsa.aln" "lib/secret_mods/crypto_blake3.aln"))
                                    (xb3-fixture)))))
     path))
 

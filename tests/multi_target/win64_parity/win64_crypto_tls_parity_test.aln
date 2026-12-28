@@ -5,7 +5,7 @@
 ;;; 1. fixtures/leaf_cabi/pc_win64_crypto_parity.aln: published vectors, digests over many sizes, and the system random
 ;;;    source, whose draws must also differ between processes.
 ;;; 2. The same with pc_win64_crypto_abi.aln, on Win64 only: crypto called from machine code that fills the nonvolatile
-;;;    registers, the C interface of lib/crypto_cabi.aln, and a BCryptGenRandom that fails.
+;;;    registers, the C interface of lib/secret_mods/crypto_cabi.aln, and a BCryptGenRandom that fails.
 ;;; 3. fixtures/leaf_cabi/pc_win64_tls_parity.aln: TLS 1.3 client and server on the ACR runtime.
 ;;; 4. The suites under tests/ that need no other process or Linux file: see `suites`.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_crypto_tls_parity_test.aln [--no-skip]
@@ -93,7 +93,7 @@
 ;; Compiler job for the C interface library, which the calling-convention program links.
 (def- lib-job ((e Env) (opt str)) -> Job
   (vec (step "build win64" opt "library")
-    (list "./build/alien" "--lib-dir" "lib" opt "--target" "x86-64-pc-windows-msvc" "--lib" "--strict-c-abi" "--file" "lib/crypto_cabi.aln"
+    (list "./build/alien" "--lib-dir" "lib" opt "--target" "x86-64-pc-windows-msvc" "--lib" "--strict-c-abi" "--file" "lib/secret_mods/crypto_cabi.aln"
           "--out-obj" (cat (env-dir e) "/library" opt ".obj")) nil nil 300))
 
 ;; Linker job for one program at one level.

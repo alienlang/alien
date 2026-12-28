@@ -259,10 +259,10 @@ The unverified claim from the earlier session is **confirmed as real, large, and
 - Extending `c-mut-bytes` with a read-only `c-const-bytes` borrowed slice through the general `--lib` trampoline would eliminate payload `memcpy`, but **would still fail the zero-allocation and `#1` latency goals**:
   - 6 borrowed slices (`key`, `nonce`, `aad`, `src`, `dst`, `tag`) would still allocate `6 x 32 B = 192 B` on the GC nursery, execute 6 global `lock xadd` instructions on `rt_mut_bytes_gen` (~60 to 90 ns), push/pop 6 LIFO cleanup slots (~25 ns), and pay `50.9 ns` (`--lib-tc=gs`) or `15.8 ns` (`--lib-tc=r15`) for `rt_lib_enter` + TC save/restore.
   - At `16 B` to `256 B` SHA-256 (`74-228 ns` kernel vs `87-271 ns` OpenSSL), adding `100-160 ns` of trampoline and descriptor overhead would still lose to OpenSSL 3.5.9.
-- **Recommended architecture:** Portable Alien-S v2 `no-tc` zero-copy runtime kernels (`rt_zc_*`) exposed as `!ffi` builtins (`ffi-aes128-gcm-seal`, etc.) with a thin, verified **TC-free `export-c` C-ABI leaf shim** (same 3-symbol layout `c-sym` / `xa_lf_fast_<c-sym>` / `xa_lf_slow_<c-sym>` as `docs/ALIEN-LEAF-CABI-DESIGN.md`), packaged in a new opt-in library module `lib/crypto_cabi.aln`.
+- **Recommended architecture:** Portable Alien-S v2 `no-tc` zero-copy runtime kernels (`rt_zc_*`) exposed as `!ffi` builtins (`ffi-aes128-gcm-seal`, etc.) with a thin, verified **TC-free `export-c` C-ABI leaf shim** (same 3-symbol layout `c-sym` / `xa_lf_fast_<c-sym>` / `xa_lf_slow_<c-sym>` as `docs/ALIEN-LEAF-CABI-DESIGN.md`), packaged in a new opt-in library module `lib/secret_mods/crypto_cabi.aln`.
   - **Zero heap allocations, zero copies, zero `%gs:` / `r15` / `x28` TC dependency, zero 56-bit pointer tagging limits** (handles full 64-bit `LA57` and ARM64 TBI/PAC pointers natively).
 
-### 3.2 Public C-ABI Surface & Error Contract (`lib/crypto_cabi.aln`)
+### 3.2 Public C-ABI Surface & Error Contract (`lib/secret_mods/crypto_cabi.aln`)
 
 All lengths use signed `int64_t` (`i64` in `export-c` bound to full 64-bit Alien `int` so `--strict-c-abi` passes and negative lengths from C arrive intact rather than trapping on 61-bit bounds). Return values are deterministic signed `int64_t` status codes (zero allocation, zero `alien_last_error()` mutation on expected argument or auth errors):
 
@@ -383,7 +383,7 @@ Every validation runs on **public** pointers and lengths before any cryptographi
 - **`x86-64-pc-windows-msvc --lib` (Win64):** Uses the general Win64 trampoline (`xa_lf_slow_*`) in Wave 1 because Win64 treats `xmm6..xmm15` as callee-saved whereas the x86-64 AES-NI/AVX leaves clobber all XMM/YMM/ZMM registers (the Win64 general trampoline already saves/restores `xmm6..xmm15` with SEH unwind metadata; a dedicated Win64 fast shim saving `xmm6..xmm15` is an easy Phase 2b follow-on if needed).
 - **`wasm32 --lib`:** Uses the Wasm32 export trampoline + `rt_ffi_zc_*` with live linear-memory bounds validation (`rt_ffi_ptr_add_raw`) and zero copies between Wasm linear memory and the portable CT kernels.
 
-#### Library Module (`lib/crypto_cabi.aln`)
+#### Library Module (`lib/secret_mods/crypto_cabi.aln`)
 
 - Opt-in module (`!ffi`) defining the 8 thin forwarding functions and `(export-c "alien_*" ...)` declarations (plus C header generation via `--emit-header` and `--lib-prefix` support for lifecycle symbols). Pure `--caps none` `lib/crypto*.aln` modules remain completely untouched and retain `--caps none --strict-types` isolation.
 
@@ -424,12 +424,12 @@ The goal is **zero unverified exemptions**: every new instruction executed on se
   - Promote raw AEAD/SHA-256/HMAC routines to `(attrs noguard no-tc)` (`load-acq`/`store-rel` lazy HW flags, branchless `select` in `rt_w1d_aead_tag_eq`).
   - Fix AArch64 `--lib` hardware probing (`getauxval(AT_HWCAP)` on Linux/Android, mandatory baseline + `getenv` on Apple) and remove spurious `str-x 31 28 224` from AArch64 AEAD leaves; add x86-64 `--lib` `getenv("ALIEN_NO_HW_AEAD")`.
   - Add `src/air/rt/xa_air_rt_w1_data_zc_crypto.aln` (`rt_zc_*` + `rt_ffi_zc_*`), wire into `Makefile` + all 5 module lists + runtime shaker (`HELLO_WORLD_CRYPTO_SYMS=0`), regenerate templates (`make templates`), verify Stage-2 == Stage-3 fixed point.
-- **Wave 2 (Compiler builtins + TC-free C-ABI leaf shims + `lib/crypto_cabi.aln`, ~1-1.5 days):**
+- **Wave 2 (Compiler builtins + TC-free C-ABI leaf shims + `lib/secret_mods/crypto_cabi.aln`, ~1-1.5 days):**
   - Register the 8 `!ffi` builtins (`arity12` for AEAD, `4`/`6` for SHA-256/HMAC-SHA256) in lowering, word/type/cap/MIR-policy tables, and Wasm32 backend.
   - Add the 3-symbol TC-free leaf emitter for `rt_ffi_zc_*` forwarders in `src/be/x64/xa_be_x64_leaf.aln` (`--lib-tc=gs` and `--lib-tc=r15`) and `src/be/xa_be_leaf_a64.aln` (Linux/Android/Apple arm64) with `.note.alien.leaf` + `-g` DWARF CFI metadata.
-  - Add `lib/crypto_cabi.aln` and docs updates (`docs/CRYPTOGRAPHY.md`, `docs/MULTI-TARGET.md`, `docs/api-reference.md`).
+  - Add `lib/secret_mods/crypto_cabi.aln` and docs updates (`docs/CRYPTOGRAPHY.md`, `docs/MULTI-TARGET.md`, `docs/api-reference.md`).
 - **Wave 3 (Zero-exemption CT verification + C/AArch64/ASan test suite + benchmarks, ~1.5 days):**
   - Add `p` raw-buffer spec, `l.alloca` + `v.load`/`v.store` modeling, and non-exempt leaf summaries to `tools/ir_verify/xa_irv_ct*.aln` + runtime MIR dump support; verify all `rt_zc_*` + SW fallbacks at `-O1`/`-O2` on x86-64 and AArch64 plus `--ct-leaf` on `.o` libraries (`gs`, `r15`, `aarch64`) + negative CT tests.
   - Add `tests/crypto/cabi_zero_copy_test.aln` (linked C harness under ASan/UBSan + `qemu-aarch64` + `--lib-tc=gs` & `--lib-tc=r15` coexistence + 8-thread concurrent stress + OpenSSL 3.5.9 differential parity across 0..64 KiB + NULL/negative/overflow/bad-tag/partial-overlap/in-place/auth-fail-wipe/pre-init/post-error tests), wired into `make verify-crypto` and `tools/xa_run_tests.aln`.
   - Re-run the paired 48-point C benchmark vs OpenSSL 3.5.9 (`bench/crypto/`) and complete 3-LLM adversarial audit (`Gemini 4 Neon` + `Codex` + `Claude Opus`).
-- **Total Estimated Effort:** **4 to 5 engineering days** (~700-950 net LOC across runtime, compiler, CT verifier, `lib/crypto_cabi.aln`, and tests, excluding regenerated templates/assembled compiler), with zero AIR opcode bloat and a proven **1.10x to 2.11x** C-ABI speedup that flips Alien from **25/48** to **48/48 (100% `#1`)** against OpenSSL 3.5.9 EVP.
+- **Total Estimated Effort:** **4 to 5 engineering days** (~700-950 net LOC across runtime, compiler, CT verifier, `lib/secret_mods/crypto_cabi.aln`, and tests, excluding regenerated templates/assembled compiler), with zero AIR opcode bloat and a proven **1.10x to 2.11x** C-ABI speedup that flips Alien from **25/48** to **48/48 (100% `#1`)** against OpenSSL 3.5.9 EVP.
