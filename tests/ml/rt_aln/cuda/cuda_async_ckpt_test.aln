@@ -1,0 +1,1540 @@
+#!/usr/bin/env alien-run
+;;; Runner: alien-run
+;;; Strict mock coverage for asynchronous checkpoints. The mock queues device copies
+;;; until a stream or event wait runs them, so a missing fence yields wrong bytes. It
+;;; rejects any CUDA call after a sticky error, any call during a capture, and any
+;;; release while work is pending. The wire transcript below was recorded from the C
+;;; runtime, and the shard digests are those of the files that it wrote.
+
+(import cuda_async_ckpt_format :as f)
+(import cuda_async_ckpt_core :as c)
+(import cuda_async_ckpt_save :as v)
+(import cuda_async_ckpt_load :as l)
+(import cuda_async_ckpt :as k)
+(import str :as s)
+
+;; A check names its failure and contributes to the printed count.
+(def- ck ((name str) (ok bool)) -> i64 (if ok 1 (error (cat "cuda_async_ckpt_test: " name))))
+;; The mock fails loudly when the runtime breaks a driver or POSIX rule.
+(def- must ((ok bool) (what str)) -> bool (if ok t (error (cat "mock: " what))))
+
+;; ---- Mock world ----
+;; Memory outside data reads as 0xEE. A phantom region stores nothing and reads as zeros.
+(struct Region (size int) (data str) (kind sym))
+;; Queued stream work: copy a<-b, make a<-s, mark event a, or wait for event a.
+(struct Work (kind sym) (a int) (b int) (n int) (s str))
+;; Every call of either trait, in order. who is cuda or host.
+(struct Call (who sym) (op sym) (a int) (b int) (c int) (n int) (s str))
+;; Fire on the matching call after skip others. op any matches every op of who. With
+;; rc 0, value caps the byte count of a read or write.
+(struct Fault (who sym) (op sym) (skip int) (rc int) (value int))
+;; Descriptors are directories, readers or writers. links maps a symlink to its target, and
+;; short caps every transfer of a healthy call when it is positive.
+(struct Fd (kind sym) (name str))
+(struct Mock (log (list Call)) (faults (list Fault))
+  (mem (map int Region)) (next int) (queues (map int (list Work))) (events (map int int))
+  (captures (map int int)) (dead bool) (hit sym) (hit-busy bool)
+  (files (map str str)) (synced (map str bool)) (kinds (map str (pair int int))) (fds (map int Fd)) (next-fd int)
+  (reserved (map str int)) (tracked (map str bool)) (quota int) (in-session bool) (unsafe bool)
+  (clock int) (tick int) (seq int) (optim (map int bool)) (links (map str str)) (short int))
+
+;; Repeat s to n bytes by doubling.
+(def- fill ((s str) (n i64)) -> str (if (fx>= (len s) n) (sub s 0 n) (fill (cat s s) n)))
+;; Uninitialized memory.
+(def- junk ((n i64)) -> str (if (fx<= n 0) "" (fill (bytes-byte 238) n)))
+;; Tensor contents, equal to the buffers that the recorded C run used.
+(def- pattern-go ((i i64) (n i64) (seed i64) (b !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str b)
+    (pattern-go (fx+ i 1) n seed (strbuf-push-byte! b (fxand (fx+ (fx+ (fx* i 7) (fx+ 3 (fx* seed 50))) (fx/ i 256))
+                                                        255)))))
+(def- pattern ((n i64) (seed i64)) -> str (pattern-go 0 n seed (strbuf-new n)))
+;; Compute stream, device memory and host memory of the fixtures.
+(def- main-stream () -> int 9223372036854775872)
+(def- dev () -> int 9223372036854841344)
+(def- host () -> int 4611686018427453440)
+;; The first live-handle generation is 1.
+(def- h ((slot int)) -> int (+ 32768 slot))
+
+;; Region that holds [p, p+n), by base address.
+(def- region-in ((m Mock) (bases (list int)) (p int) (n int)) -> int
+  (if (null bases) (error (cat "mock: access outside live memory at " (str p)))
+    (let* ((b (car bases)) (r (get (Mock-mem m) b)))
+      (if (and (>= p b) (<= (+ p n) (+ b (Region-size r)))) b (region-in m (cdr bases) p n)))))
+(def- region ((m Mock) (p int) (n int)) -> int (region-in m (map-keys (Mock-mem m)) p n))
+;; Read memory, including bytes that nothing wrote.
+(def- peek ((m Mock) (p int) (n i64)) -> str
+  (let* ((b (region m p n)) (r (get (Mock-mem m) b)) (at0 (f/small (- p b))) (d (Region-data r)) (e (fx+ at0 n)))
+    (cond
+      ((eq (Region-kind r) 'phantom) (fill (bytes-byte 0) n))
+      ((fx<= e (len d)) (sub d at0 e))
+      ((fx>= at0 (len d)) (junk n))
+      (t (cat (sub d at0 (len d)) (junk (fx- e (len d))))))))
+;; Write memory.
+(def- poke ((m Mock) (p int) (x str)) -> Mock
+  (let* ((b (region m p (len x))) (r (get (Mock-mem m) b)) (at0 (f/small (- p b))) (d (Region-data r))
+         (e (fx+ at0 (len x))))
+    (if (eq (Region-kind r) 'phantom) m
+      (Mock-with-mem m (put (Mock-mem m) b (Region-with-data r
+        (cat (if (fx< (len d) at0) (cat d (junk (fx- at0 (len d)))) (sub d 0 at0)) x
+          (if (fx< e (len d)) (sub d e (len d)) ""))))))))
+;; Move bytes. A copy that touches phantom memory only checks its ranges.
+(def- move ((m Mock) (dst int) (src int) (n int)) -> Mock
+  (let ((a (get (Mock-mem m) (region m dst n))) (b (get (Mock-mem m) (region m src n))))
+    (if (or (eq (Region-kind a) 'phantom) (eq (Region-kind b) 'phantom)) m (poke m dst (peek m src (f/small n))))))
+;; New region at the next address, 256-byte aligned.
+(def- allocate ((m Mock) (n int) (kind sym)) -> (pair Mock int)
+  (let* ((p (Mock-next m)) (big (> n 67108864)))
+    (cons (Mock-with-next (Mock-with-mem m (put (Mock-mem m) p (make-Region n "" (if big 'phantom kind))))
+            (+ p (* 256 (+ 2 (/ n 256))))) p)))
+;; Remove a region that must exist.
+(def- release ((m Mock) (p int)) -> Mock
+  (let ((ok (must (has (Mock-mem m) p) "free of memory that is not live"))) (Mock-with-mem m (del (Mock-mem m) p))))
+
+;; Append work to a stream.
+(def- enqueue ((m Mock) (stream int) (w Work)) -> Mock
+  (let ((ok (must (has (Mock-queues m) stream) "work on an unknown stream")))
+    (Mock-with-queues m (put (Mock-queues m) stream (append (get (Mock-queues m) stream) (list w))))))
+;; Execute a stream up to one mark, or completely when stop is 0.
+(def- run ((m Mock) (stream int) (stop int)) -> Mock
+  (let ((q (get (Mock-queues m) stream)))
+    (if (null q) m
+      (let* ((w (car q)) (a (Work-a w)) (m (Mock-with-queues m (put (Mock-queues m) stream (cdr q)))))
+        (case (Work-kind w)
+          ((copy) (run (move m a (Work-b w) (Work-n w)) stream stop))
+          ((make) (run (poke m a (Work-s w)) stream stop))
+          ((wait) (run (if (= (Work-b w) 0) m (run m (Work-b w) a)) stream stop))
+          (else (if (= a stop) m (run m stream stop))))))))
+;; Pending work on any stream.
+(def- busy-in ((m Mock) (xs (list int))) -> bool
+  (and (not (null xs)) (or (not (null (get (Mock-queues m) (car xs)))) (busy-in m (cdr xs)))))
+(def- busy ((m Mock)) -> bool (busy-in m (map-keys (Mock-queues m))))
+
+;; Copies that the driver has queued but not finished.
+(def- copy-in ((q (list Work))) -> bool (and (not (null q)) (or (eq (Work-kind (car q)) 'copy) (copy-in (cdr q)))))
+(def- copying-in ((m Mock) (xs (list int))) -> bool
+  (and (not (null xs)) (or (copy-in (get (Mock-queues m) (car xs))) (copying-in m (cdr xs)))))
+(def- copying ((m Mock)) -> bool (copying-in m (map-keys (Mock-queues m))))
+
+;; A queued copy still reads or writes the region at base.
+(def- use-in ((m Mock) (q (list Work)) (base int)) -> bool
+  (and (not (null q))
+       (or (and (eq (Work-kind (car q)) 'copy)
+                (or (= (region m (Work-a (car q)) (Work-n (car q))) base)
+                  (= (region m (Work-b (car q)) (Work-n (car q))) base)))
+           (use-in m (cdr q) base))))
+(def- uses ((m Mock) (xs (list int)) (base int)) -> bool
+  (and (not (null xs)) (or (use-in m (get (Mock-queues m) (car xs)) base) (uses m (cdr xs) base))))
+
+;; ---- Mock CUDA ----
+(def- cu ((m Mock) (rc int) (value int)) -> (pair Mock c/CudaReply) (cons m (c/make-CudaReply rc value)))
+;; Next opaque handle.
+(def- fresh ((m Mock)) -> (pair Mock int) (let ((p (Mock-next m))) (cons (Mock-with-next m (+ p 256)) p)))
+;; Perform one valid CUDA call.
+(def- cuda-op ((m Mock) (op sym) (a int) (b int) (x int) (n int)) -> (pair Mock c/CudaReply)
+  (case op
+    ((capture-state) (let ((ok (must (has (Mock-queues m) a) "probe of an unknown stream")))
+                       (cu m 0 (get-or (Mock-captures m) a 0))))
+    ((stream-create)
+     (let ((ok (must (= a 1) "copy stream must be nonblocking")) (p (fresh m)))
+       (cu (Mock-with-queues (car p) (put (Mock-queues (car p)) (cdr p) nil)) 0 (cdr p))))
+    ((stream-destroy)
+     (let ((ok (must (and (has (Mock-queues m) a) (not (= a (main-stream))) (not (busy m)))
+                 "destroy of a busy or borrowed stream")))
+       (cu (Mock-with-queues m (del (Mock-queues m) a)) 0 0)))
+    ((stream-sync) (let ((ok (must (has (Mock-queues m) a) "sync of an unknown stream"))) (cu (run m a 0) 0 0)))
+    ((event-create)
+     (let ((ok (must (= a 2) "events must disable timing")) (p (fresh m)))
+       (cu (Mock-with-events (car p) (put (Mock-events (car p)) (cdr p) 0)) 0 (cdr p))))
+    ((event-destroy)
+     (let ((ok (must (and (has (Mock-events m) a) (not (busy m))) "destroy of a busy event")))
+       (cu (Mock-with-events m (del (Mock-events m) a)) 0 0)))
+    ((event-record)
+     (let ((ok (must (has (Mock-events m) a) "record of an unknown event")))
+       (cu (enqueue (Mock-with-events m (put (Mock-events m) a b)) b (make-Work 'mark a 0 0 "")) 0 0)))
+    ((event-sync)
+     (let ((ok (must (> (get-or (Mock-events m) a 0) 0) "sync of an unrecorded event")))
+       (cu (run m (get (Mock-events m) a) a) 0 0)))
+    ((stream-wait-event)
+     (let ((ok (must (and (has (Mock-events m) b) (= x 0)) "wait on an unknown event")))
+       (cu (enqueue m a (make-Work 'wait b (get (Mock-events m) b) 0 "")) 0 0)))
+    ((d2h-async h2d-async)
+     (let ((ok (must (and (> n 0) (> (region m a n) 0) (> (region m b n) 0)) "async copy range")))
+       (cu (enqueue m x (make-Work 'copy a b n "")) 0 0)))
+    ((d2h h2d) (let ((ok (must (and (> n 0) (= x 0)) "sync copy arguments"))) (cu (move m a b n) 0 0)))
+    ((host-alloc) (let* ((ok (must (and (> a 0) (= b 0)) "host-alloc arguments")) (p (allocate m a 'pinned)))
+                    (cu (car p) 0 (cdr p))))
+    ((host-free) (let ((ok (must (not (busy m)) "pinned memory freed while a stream is busy")))
+                   (cu (release m a) 0 0)))
+    ((optim-refresh) (cu m 0 0))
+    (else (error (cat "mock: unexpected CUDA op " (str op))))))
+;; Find a fault for this call and count down its skip.
+(def- fire ((fs (list Fault)) (who sym) (op sym) (seen (list Fault))) -> (pair (list Fault) (? Fault))
+  (if (null fs) (cons (reverse seen) nil)
+    (let ((x (car fs)))
+      (cond
+        ((not (and (eq (Fault-who x) who) (or (eq (Fault-op x) op) (eq (Fault-op x) 'any))))
+         (fire (cdr fs) who op (cons x seen)))
+        ((> (Fault-skip x) 0) (fire (cdr fs) who op (cons (Fault-with-skip x (- (Fault-skip x) 1)) seen)))
+        (t (cons (append (reverse seen) (cdr fs)) x))))))
+;; Independent copy of the required sticky list.
+(def- fatal-codes () -> (list int) '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911))
+;; Synchronizing calls leave work in an unknown state when they fail.
+(def- waits ((op sym)) -> bool (or (eq op 'stream-sync) (eq op 'event-sync)))
+(impl (c/CkptCuda Mock)
+  (def ckpt-cuda-call! ((m0 Mock) (op sym) (a int) (b int) (x int) (n int)) -> (pair Mock c/CudaReply)
+    (let* ((ok (must (not (Mock-dead m0)) (cat "CUDA call after a fatal error: " (str op))))
+           (ok (must (or (eq op 'capture-state) (= (len (Mock-captures m0)) 0))
+                 (cat "CUDA call during capture: " (str op))))
+           (p (fire (Mock-faults m0) 'cuda op nil)) (x0 (cdr p))
+           (m (Mock-with-faults (Mock-with-log m0 (cons (make-Call 'cuda op a b x n "") (Mock-log m0))) (car p))))
+      (if (null x0) (cuda-op m op a b x n)
+        (let* ((rc (Fault-rc x0)) (m (Mock-with-hit-busy (Mock-with-hit m op) (copying m)))
+               (m (Mock-with-dead m (or (not (null (member rc (fatal-codes)))) (and (waits op) (not (= rc 0)))))))
+          (cu (if (and (>= rc 900) (<= rc 908)) (Mock-with-captures m (put (Mock-captures m) (main-stream) 1)) m) rc
+            (Fault-value x0)))))))
+
+;; ---- Mock host ----
+(def- ho ((m Mock) (rc int) (value int) (extra int) (data str)) -> (pair Mock c/HostReply)
+  (cons m (c/make-HostReply rc value extra data)))
+;; Next free descriptor at or after n, modulo 64. The first one is 0, which is valid.
+(def- free-fd ((m Mock) (n int)) -> int (if (has (Mock-fds m) n) (free-fd m (mod (+ n 1) 64)) n))
+(def- open-fd ((m Mock) (kind sym) (name str)) -> (pair Mock int)
+  (let ((n (free-fd m (Mock-next-fd m))))
+    (cons (Mock-with-next-fd (Mock-with-fds m (put (Mock-fds m) n (make-Fd kind name))) (mod (+ n 1) 64)) n)))
+;; Descriptor of the expected kind.
+(def- fd-of ((m Mock) (n int) (kind sym)) -> Fd
+  (let ((x (get-or (Mock-fds m) n nil))) (if (and x (eq (Fd-kind x) kind)) x
+                                           (error (cat "mock: bad descriptor " (str n))))))
+;; Drop one quota slot.
+(def- unreserve ((m Mock) (name str)) -> Mock
+  (let* ((n (get-or (Mock-reserved m) name 0)) (ok (must (> n 0) "release of a missing reservation")))
+    (Mock-with-reserved m (if (= n 1) (del (Mock-reserved m) name) (put (Mock-reserved m) name (- n 1))))))
+;; The mock allows plain names, and refuses the three kinds of bad path.
+(def- resolve ((m Mock) (path str) (write bool)) -> (pair Mock c/HostReply)
+  (cond
+    ((s/starts-with path "../") (ho m 1 -1 0 ""))
+    ((s/starts-with path "nodir/") (ho m 2 -1 0 ""))
+    ((and write (s/starts-with path ".")) (ho m 3 -1 0 ""))
+    (t (let ((p (open-fd m 'dir ""))) (ho (car p) 0 (cdr p) (+ (if (Mock-unsafe m) 1 0) (if (Mock-in-session m) 2 0))
+                                        path)))))
+;; Perform one host call. cap limits a transfer when it is positive.
+(def- host-op ((m Mock) (op sym) (a int) (b int) (x int) (t1 str) (t2 str) (cap int)) -> (pair Mock c/HostReply)
+  (case op
+    ((clock) (ho (Mock-with-clock m (+ (Mock-clock m) (Mock-tick m))) 0 (Mock-clock m) 0 ""))
+    ((temp-id) (ho (Mock-with-seq m (+ (Mock-seq m) 1)) 0 4242 (+ (Mock-seq m) 1) ""))
+    ((mem-alloc) (let ((p (allocate m a 'plain))) (ho (car p) 0 (cdr p) 0 "")))
+    ((mem-free) (let ((ok (must (not (uses m (map-keys (Mock-queues m)) a))
+                            "staging memory freed under a queued copy"))) (ho (release m a) 0 0 0 "")))
+    ((mem-copy) (ho (move m a b x) 0 0 0 ""))
+    ((mem-read) (ho m 0 0 0 (peek m a (f/small b))))
+    ((mem-write) (ho (poke m a t1) 0 0 0 ""))
+    ((path-resolve) (resolve m t1 (= a 1)))
+    ((path-reserve)
+     (let ((ok (fd-of m a 'dir)) (used (+ (len (Mock-tracked m)) (len (Mock-reserved m)))))
+       (if (and (>= used (Mock-quota m)) (not (has (Mock-tracked m) t1))) (ho m 1 0 0 "")
+         (ho (Mock-with-reserved m (put (Mock-reserved m) t1 (+ 1 (get-or (Mock-reserved m) t1 0)))) 0 0 0 ""))))
+    ((path-unreserve) (ho (unreserve m t1) 0 0 0 ""))
+    ((path-commit) (let ((m (unreserve m t1))) (ho (Mock-with-tracked m (put (Mock-tracked m) t1 t)) 0 0 0 "")))
+    ((stat-at)
+     (let ((ok (fd-of m a 'dir)) (kind (get-or (Mock-kinds m) t1 nil)))
+       (cond ((has (Mock-links m) t1) (ho m 0 41471 1 "")) (kind (ho m 0 (car kind) (cdr kind) ""))
+         ((has (Mock-files m) t1) (ho m 0 33152 1 ""))
+         (t (ho m 2 0 0 "")))))
+    ((create-temp)
+     (let* ((ok (fd-of m a 'dir)) (ok (must (and (s/starts-with t1 ".") (not (has (Mock-files m) t1)))
+                                        "temp name is visible or reused"))
+            (p (open-fd (Mock-with-files m (put (Mock-files m) t1 "")) 'write t1))) (ho (car p) 0 (cdr p) 0 "")))
+    ((write write-mem)
+     (let* ((name (Fd-name (fd-of m a 'write)))
+            (all (if (eq op 'write) (sub t1 (f/small b) (f/small (+ b x))) (peek m b (f/small x))))
+            (d (if (and (> cap 0) (< cap (len all))) (sub all 0 (f/small cap)) all)))
+       (ho (Mock-with-synced (Mock-with-files m (put (Mock-files m) name (cat (get (Mock-files m) name) d)))
+             (del (Mock-synced m) name))
+         0 (len d) 0 "")))
+    ((fsync) (ho (Mock-with-synced m (put (Mock-synced m) (Fd-name (fd-of m a 'write)) t)) 0 0 0 ""))
+    ((close) (let ((ok (must (has (Mock-fds m) a) "close of a descriptor that is not open")))
+               (ho (Mock-with-fds m (del (Mock-fds m) a)) 0 0 0 "")))
+    ((rename)
+     (let* ((ok (fd-of m a 'dir)) (ok (must (has (Mock-files m) t1) "rename of a missing file"))
+            (d (get (Mock-files m) t1)))
+       (ho (Mock-with-files m (put (del (Mock-files m) t1) t2 d)) 0 0 0 "")))
+    ((unlink)
+     (let ((ok (fd-of m a 'dir))) (if (has (Mock-files m) t1)
+                                    (ho (Mock-with-files m (del (Mock-files m) t1)) 0 0 0 "") (ho m 2 0 0 ""))))
+    ((open-read)
+     (let* ((ok (fd-of m a 'dir))
+            (ok (must (= b (if (Mock-unsafe m) 0 1)) "open-read without the no-follow flag on a confined path"))
+            (link (has (Mock-links m) t1)) (name (get-or (Mock-links m) t1 t1)))
+       (cond ((and link (= b 1)) (ho m 40 -1 0 "")) ((not (has (Mock-files m) name)) (ho m 2 -1 0 ""))
+         (t (let ((p (open-fd m 'read name))) (ho (car p) 0 (cdr p) 0 ""))))))
+    ((fstat) (let ((name (Fd-name (fd-of m a 'read))))
+               (ho m 0 (len (get (Mock-files m) name)) (car (get-or (Mock-kinds m) name (cons 33152 1))) "")))
+    ((pread)
+     (let* ((d (get (Mock-files m) (Fd-name (fd-of m a 'read)))) (at0 (if (> b (len d)) (len d) b))
+            (want (if (and (> cap 0) (< cap x)) cap x)) (e (if (> (+ at0 want) (len d)) (len d) (+ at0 want))))
+       (ho m 0 0 0 (sub d (f/small at0) (f/small e)))))
+    ((optim-invalidate) (ho m 0 (if (has (Mock-optim m) a) 1 0) 0 ""))
+    ((pack-invalidate) (ho m 0 0 0 ""))
+    (else (error (cat "mock: unexpected host op " (str op))))))
+;; Side effects that accompany a failed call: close always consumes the descriptor, and a
+;; failed quota commit consumes the reservation.
+(def- failed-host ((m Mock) (op sym) (a int) (t1 str)) -> Mock
+  (case op
+    ((close) (car (host-op m 'close a 0 0 "" "" 0)))
+    ((path-commit) (unreserve m t1))
+    (else m)))
+(impl (c/CkptHost Mock)
+  (def ckpt-host-call! ((m0 Mock) (op sym) (a int) (b int) (x int) (t1 str) (t2 str)) -> (pair Mock c/HostReply)
+    (let* ((p (fire (Mock-faults m0) 'host op nil)) (x0 (cdr p)) (m0 (if (null x0) m0 (Mock-with-hit m0 op)))
+           (m (Mock-with-faults (Mock-with-log m0 (cons (make-Call 'host op a b x 0 t1) (Mock-log m0))) (car p))))
+      (cond
+        ((null x0) (host-op m op a b x t1 t2 (Mock-short m)))
+        ((not (= (Fault-rc x0) 0)) (ho (failed-host m op a t1) (Fault-rc x0) (Fault-value x0) 0 ""))
+        ((or (eq op 'write) (eq op 'write-mem) (eq op 'pread))
+         (if (> (Fault-value x0) 0) (host-op m op a b x t1 t2 (Fault-value x0)) (ho m 0 0 0 "")))
+        (t (ho m 0 (Fault-value x0) 0 ""))))))
+;; ---- Requests ----
+;; One session on a fresh mock. Sources 1 to 3 hold patterns and 4 to 6 receive loads.
+;; Slot 7 is locked, slot 8 has an inconsistent size and slot 9 is empty.
+(def- slot ((o (c/Outcome Mock)) (i int) (dtype int) (numel int) (bytes int) (cuda bool) (data str)) ->
+  (c/Outcome Mock)
+  (let* ((p (+ (if cuda (dev) (host)) (* i 1048576))) (m (c/Outcome-driver o))
+         (m (Mock-with-mem m (put (Mock-mem m) p (make-Region (if (= bytes 0) 1 bytes) "" 'tensor))))
+         (m (cond ((equal data "") m) (cuda (enqueue m (main-stream) (make-Work 'make p 0 0 data)))
+              (t (poke m p data)))))
+    (c/tensor-put (c/Outcome-with-driver o m) (c/make-Tensor (h i) dtype numel bytes cuda (= i 7) p 0))))
+;; Driver capabilities: CUDA, asynchronous copies and pinned allocation.
+(def- mock () -> Mock
+  (make-Mock nil nil (map) 9223372041149743104 (put (map) (main-stream) nil) (map) (map) nil 'none nil
+    (map) (map) (map) (map) 0 (map) (map) 64 t nil 1000000 1000 0 (map) (map) 0))
+(def- boot-id ((ids c/SessionIds) (cuda bool) (async bool) (pinned bool)) -> (c/Outcome Mock)
+  (let ((x (cdr (c/session-open ids (c/make-Config cuda async pinned) (main-stream)))))
+    (if (null x) (error "session refused")
+      (->> (c/outcome-new x (mock))
+        (with-slot 1 0 2 8 cuda (pattern 8 0)) (with-slot 2 9 13 13 cuda (pattern 13 1))
+        (with-slot 3 8 40000 80000 cuda (pattern 80000 2))
+        (with-slot 4 0 2 8 cuda "") (with-slot 5 9 20 20 cuda (fill (bytes-byte 0) 20))
+        (with-slot 6 8 40000 80000 cuda "")
+        (with-slot 7 9 4 4 cuda "") (with-slot 8 0 3 15 cuda "") (with-slot 9 0 0 0 cuda "")))))
+;; Argument order for threading.
+(def- with-slot ((i int) (dtype int) (numel int) (bytes int) (cuda bool) (data str) (o (c/Outcome Mock))) ->
+  (c/Outcome Mock)
+  (slot o i dtype numel bytes cuda data))
+(def- boot ((cuda bool) (async bool) (pinned bool)) -> (c/Outcome Mock) (boot-id (c/session-ids) cuda async pinned))
+;; Send one wire line as the session's owner.
+(def- ask ((o (c/Outcome Mock)) (line str)) -> (k/WireReply Mock)
+  (let ((ts (s/split-ws line))) (k/dispatch! (k/ckpt-verbs (map)) o (c/Session-id (c/Outcome-session o)) (car ts)
+                                  (cdr ts))))
+;; Error text of a reply, or empty.
+(def- err ((r (k/WireReply Mock))) -> str
+  (let ((o (k/WireReply-outcome r))) (if (fx= (k/WireReply-status r) -1)
+                                       (cat (c/Outcome-code o) " " (c/Outcome-message o)) "")))
+;; Send a line that must succeed.
+(def- go ((o (c/Outcome Mock)) (line str)) -> (c/Outcome Mock)
+  (let ((r (ask o line))) (if (fx= (k/WireReply-status r) 1) (k/WireReply-outcome r)
+                            (error (cat "fixture: " line ": " (err r))))))
+;; Send several lines in order.
+(def- run-lines ((o (c/Outcome Mock)) (xs (list str))) -> (c/Outcome Mock)
+  (if (null xs) o (run-lines (go o (car xs)) (cdr xs))))
+;; Payload of a line that must succeed.
+(def- say ((o (c/Outcome Mock)) (line str)) -> str
+  (let ((r (ask o line))) (if (fx= (k/WireReply-status r) 1) (k/WireReply-payload r)
+                            (error (cat "fixture: " line ": " (err r))))))
+;; Error of a line that must fail.
+(def- fails ((o (c/Outcome Mock)) (line str) (want str)) -> bool
+  (let ((r (ask o line))) (and (fx= (k/WireReply-status r) -1) (equal (k/WireReply-payload r) "")
+                            (equal (err r) want))))
+(def- world ((o (c/Outcome Mock))) -> Mock (c/Outcome-driver o))
+(def- sess ((o (c/Outcome Mock))) -> c/Session (c/Outcome-session o))
+(def- with-world ((o (c/Outcome Mock)) (m Mock)) -> (c/Outcome Mock) (c/Outcome-with-driver o m))
+;; Forget earlier calls.
+(def- quiet ((o (c/Outcome Mock))) -> (c/Outcome Mock) (with-world o (Mock-with-log (world o) nil)))
+;; Inject one fault.
+(def- fault ((o (c/Outcome Mock)) (who sym) (op sym) (skip int) (rc int) (value int)) -> (c/Outcome Mock)
+  (with-world o (Mock-with-faults (world o) (append (Mock-faults (world o))
+                                              (list (make-Fault who op skip rc value))))))
+;; Calls of one trait in order, without capture probes.
+(def- ops ((xs (list Call)) (who sym) (acc (list sym))) -> (list sym)
+  (if (null xs) acc
+    (ops (cdr xs) who (if (and (eq (Call-who (car xs)) who) (not (eq (Call-op (car xs)) 'capture-state)))
+                        (cons (Call-op (car xs)) acc) acc))))
+(def- cuda-ops ((o (c/Outcome Mock))) -> (list sym) (ops (Mock-log (world o)) 'cuda nil))
+(def- host-ops ((o (c/Outcome Mock))) -> (list sym) (ops (Mock-log (world o)) 'host nil))
+;; Number of calls, including probes.
+(def- count-calls ((xs (list Call)) (who sym) (op sym) (n int)) -> int
+  (if (null xs) n
+    (count-calls (cdr xs) who op (if (and (eq (Call-who (car xs)) who) (or (eq op 'any) (eq (Call-op (car xs)) op)))
+                                   (+ n 1) n))))
+(def- calls ((o (c/Outcome Mock)) (who sym) (op sym)) -> int (count-calls (Mock-log (world o)) who op 0))
+;; Arguments of the calls to one operation, in order.
+(def- args-go ((xs (list Call)) (op sym) (acc (list (list int)))) -> (list (list int))
+  (if (null xs) acc
+    (let ((x (car xs))) (args-go (cdr xs) op (if (eq (Call-op x) op)
+                                               (cons (list (Call-a x) (Call-b x) (Call-c x) (Call-n x)) acc) acc)))))
+(def- args ((o (c/Outcome Mock)) (op sym)) -> (list (list int)) (args-go (Mock-log (world o)) op nil))
+(def- file ((o (c/Outcome Mock)) (name str)) -> str (get-or (Mock-files (world o)) name ""))
+;; Lowercase hex of raw bytes.
+(def- hex-go ((x str) (i i64) (b !strbuf)) -> str
+  (if (fx= i (len x)) (strbuf-to-str b)
+    (let* ((v (byte x i)) (d "0123456789abcdef") (hi (fxshr v 4)) (lo (fxand v 15)))
+      (hex-go x (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! b (byte d hi)) (byte d lo))))))
+(def- hex ((x str)) -> str (hex-go x 0 (strbuf-new 64)))
+;; No descriptor, reservation or temp file is left behind.
+(def- no-temps ((names (list str))) -> bool (or (null names)
+                                              (and (not (s/contains (car names) ".alien-tmp."))
+                                                (no-temps (cdr names)))))
+(def- tidy ((o (c/Outcome Mock))) -> bool
+  (let ((m (world o))) (and (= (len (Mock-fds m)) 0) (= (len (Mock-reserved m)) 0)
+                         (no-temps (map-keys (Mock-files m))))))
+;; Only the fixtures' nine tensors and the borrowed stream remain.
+(def- released ((o (c/Outcome Mock))) -> bool
+  (let ((m (world o))) (and (tidy o) (= (len (Mock-mem m)) 9) (= (len (Mock-queues m)) 1)
+                         (= (len (Mock-events m)) 0))))
+(def- close ((o (c/Outcome Mock))) -> (c/Outcome Mock) (k/session-close! o (c/Session-id (sess o))))
+(def- ok ((o (c/Outcome Mock))) -> bool (c/ok-p o))
+(def- code ((o (c/Outcome Mock)) (want str)) -> bool (equal (c/Outcome-code o) want))
+
+;; ---- C runtime transcript ----
+(struct Row (line str) (status i64) (err str) (payload str))
+(def- x ((line str) (status i64) (err str) (payload str)) -> Row (make-Row line status err payload))
+(def- bad-args () -> str "ERR_PARSE invalid arguments for checkpoint/dist verb")
+(def- bad-src () -> str "ERR_INVALID_ARG CKPT_ASYNC_ADD: invalid, mmap, or kv_pool tensor handle")
+(def- bad-shard () -> str "ERR_INVALID_ARG CKPT_ASYNC_ADD: shard_offset + shard_numel exceeds global_numel")
+(def- no-add () -> str "ERR_INVALID_ARG CKPT_ASYNC_ADD: no matching staging job")
+(def- no-abort () -> str "ERR_INVALID_ARG CKPT_ASYNC_ABORT: no matching staging job")
+(def- no-shard () -> str "ERR_INVALID_ARG invalid checkpoint shard id or arguments")
+(def- bad-bounds () -> str "ERR_INVALID_ARG CKPT_LOAD_SLICE: slice bounds overflow for 'b'")
+(def- bad-whole () -> str "ERR_INVALID_ARG CKPT_LOAD_SLICE: whole-tensor size mismatch for 'b'")
+(def- no-job () -> str "ERR_INVALID_ARG unknown job_id")
+;; Recorded replies, without their timing fields. Slots 1 to 9 match the fixtures.
+(def- transcript-save () -> (list Row)
+  (list
+      (x "CKPT_NOPE 1" 0 "" "")
+      (x "CKPT_ASYNC_STAT" 1 "" "0 0 0 0")
+      (x "CKPT_ASYNC_STAT 1" -1 (bad-args) "")
+      (x "CKPT_ASYNC_INIT" -1 (bad-args) "")
+      (x "CKPT_ASYNC_INIT x" -1 (bad-args) "")
+      (x "CKPT_ASYNC_INIT 17179869185" -1 "ERR_INVALID_ARG CKPT_ASYNC_INIT pinned_bytes exceeds limit" "")
+      (x "CKPT_ASYNC_INIT 18446744073709551616" -1 (bad-args) "")
+      (x "CKPT_ASYNC_INIT 100" 1 "" "100 0")
+      (x "CKPT_ASYNC_BEGIN g.ckpt 1 0" -1 (bad-args) "")
+      (x "CKPT_ASYNC_BEGIN g.ckpt 1 1 1" -1 (bad-args) "")
+      (x "CKPT_ASYNC_BEGIN g.ckpt 1 0 0" -1 (bad-args) "")
+      (x "CKPT_ASYNC_BEGIN g.ckpt 1 -1 1" -1 (bad-args) "")
+      (x "CKPT_ASYNC_BEGIN g.ckpt 1 0 1 2" -1 (bad-args) "")
+      (x "CKPT_ASYNC_BEGIN g.ckpt 1 0 1 1 1 1" -1 (bad-args) "")
+      (x "CKPT_ASYNC_BEGIN g.ckpt +1 0 1" -1 (bad-args) "")
+      (x "CKPT_ASYNC_BEGIN ../g.ckpt 1 0 1" -1
+        "ERR_INVALID_ARG path must be relative to the session dir or under an allowed root (session dir, /tmp, $TMPDIR, $ALIEN_ML_PATH_ROOTS), without '..'" "")
+      (x "CKPT_ASYNC_BEGIN .g.ckpt 1 0 1" -1
+        "ERR_INVALID_ARG refusing a daemon-owned location (another session, the kernel cache) or a reserved/dot-file name" "")
+      (x "CKPT_ASYNC_BEGIN nodir/g.ckpt 1 0 1" -1
+        "ERR_IO path is not reachable under its root (missing, inaccessible, or crosses a symlink)" "")
+      (x "CKPT_ASYNC_ADD 1 w 32769" -1 (no-add) "")
+      (x "CKPT_ASYNC_ABORT 1" -1 (no-abort) "")
+      (x "CKPT_ASYNC_ABORT x" -1 (no-abort) "")
+      (x "CKPT_ASYNC_COMMIT 1" -1 "ERR_INVALID_ARG CKPT_ASYNC_COMMIT: no matching staging job" "")
+      (x "CKPT_ASYNC_COMMIT x" -1 (bad-args) "")
+      (x "CKPT_ASYNC_BEGIN g.ckpt 12345678901234567890 1 4 1 1" 1 "" "1")
+      (x "CKPT_ASYNC_BEGIN h.ckpt 1 0 1" -1
+        "ERR_INVALID_ARG CKPT_ASYNC_BEGIN: another checkpoint job is already staging" "")
+      (x "CKPT_ASYNC_ADD 2 w 32769" -1 (no-add) "")
+      (x "CKPT_ASYNC_ADD 1 w" -1 (bad-args) "")
+      (x "CKPT_ASYNC_ADD 1 w 32769 1 0" -1 (bad-shard) "")
+      (x "CKPT_ASYNC_ADD 1 w 32769 4 3" -1 (bad-shard) "")
+      (x "CKPT_ASYNC_ADD 1 w 32769 18446744073709551615 18446744073709551614" -1 (bad-shard) "")
+      (x "CKPT_ASYNC_ADD 1 w 0" -1 (bad-src) "")
+      (x "CKPT_ASYNC_ADD 1 w 1" -1 (bad-src) "")
+      (x "CKPT_ASYNC_ADD 1 w 65537" -1 (bad-src) "")
+      (x "CKPT_ASYNC_ADD 1 w 32775" -1 (bad-src) "")
+      (x "CKPT_ASYNC_ADD 1 w 32776" -1 "ERR_INVALID_ARG CKPT_ASYNC_ADD: slot byte-size overflow or mismatch" "")
+      (x "CKPT_ASYNC_ADD 1 1234567890123456789012345678901234567890123456789012345678901234 32769" -1
+        "ERR_INVALID_ARG CKPT_ASYNC_ADD: tensor name must be 1..63 bytes" "")
+      (x "CKPT_ASYNC_ADD 1 w 32769 10 3" 1 "" "")
+      (x "CKPT_ASYNC_ADD 1 w 32770" -1 "ERR_INVALID_ARG CKPT_ASYNC_ADD: duplicate tensor name" "")
+      (x "CKPT_ASYNC_ADD_MANY 1 0" -1 (bad-args) "")
+      (x "CKPT_ASYNC_ADD_MANY 1 61" -1 (bad-args) "")
+      (x "CKPT_ASYNC_ADD_MANY 1 1 b 32770 0" -1 (bad-args) "")
+      (x "CKPT_ASYNC_ADD_MANY 2 1 b 32770 0 0" -1 (no-add) "")
+      (x "CKPT_ASYNC_ADD_MANY 1 2 b 32770 0 0 c x 0 0" -1
+        "ERR_PARSE CKPT_ASYNC_ADD_MANY: invalid numeric arg at item 1" "")
+      (x "CKPT_ASYNC_ADD_MANY 1 1 123456789012345678901234567890123456789012345678901234567890123 32771 0 0" 1 "" "3")
+      (x "CKPT_ASYNC_ADD_MANY 1 2 z 32777 0 0 b 32770 0 0" -1 "ERR_INVALID_ARG CKPT_ASYNC_ADD: duplicate tensor name"
+        "")
+      (x "CKPT_ASYNC_COMMIT 2" -1 "ERR_INVALID_ARG CKPT_ASYNC_COMMIT: no matching staging job" "")
+      (x "CKPT_ASYNC_COMMIT 1" 1 "" "1 80597")
+      (x "CKPT_ASYNC_POLL 1" 1 "" "done 80597 80597")
+      (x "CKPT_ASYNC_WAIT 1" 1 "" "done 80597")
+      (x "CKPT_ASYNC_WAIT 1 5" 1 "" "done 80597")
+      (x "CKPT_ASYNC_WAIT 1 -1" -1 (bad-args) "")
+      (x "CKPT_ASYNC_WAIT 9" -1 (no-job) "")
+      (x "CKPT_ASYNC_POLL 9" -1 (no-job) "")
+      (x "CKPT_ASYNC_POLL x" -1 (bad-args) "")
+      (x "CKPT_ASYNC_STAT" 1 "" "100 0 1 0")
+      (x "CKPT_ASYNC_BEGIN a.ckpt 1 0 1" 1 "" "2")
+      (x "CKPT_ASYNC_ADD_MANY 2 1 q 32769 0 0" 1 "" "1")
+      (x "CKPT_ASYNC_ABORT 2" 1 "" "")
+      (x "CKPT_ASYNC_WAIT 2" -1 (no-job) "")
+      (x "CKPT_ASYNC_BEGIN e.ckpt 7 0 1 1 0" 1 "" "3")))
+(def- transcript-load () -> (list Row)
+  (list
+      (x "CKPT_ASYNC_COMMIT 3" 1 "" "3 64")
+      (x "CKPT_ASYNC_BEGIN s.ckpt 8 2 3 0 0" 1 "" "4")
+      (x "CKPT_ASYNC_ADD 4 only 32770" 1 "" "")
+      (x "CKPT_ASYNC_COMMIT 4" 1 "" "4 205")
+      (x "CKPT_ASYNC_WAIT 4 60000" 1 "" "done 205")
+      (x "CKPT_ASYNC_STAT" 1 "" "100 0 3 0")
+      (x "CKPT_LOAD_OPEN missing.ckpt" -1
+        "ERR_IO path is not reachable under its root (missing, inaccessible, or crosses a symlink)" "")
+      (x "CKPT_LOAD_OPEN g.ckpt" 1 "" "0 12345678901234567890 1 4 4 80021")
+      (x "CKPT_LOAD_OPEN e.ckpt" 1 "" "1 7 0 1 0 0")
+      (x "CKPT_LOAD_OPEN s.ckpt" 1 "" "2 8 2 3 1 13")
+      (x "CKPT_LOAD_VERIFY 0" 1 "" "verified 80021")
+      (x "CKPT_LOAD_VERIFY 1" 1 "" "verified 0")
+      (x "CKPT_LOAD_VERIFY 5" -1 (no-shard) "")
+      (x "CKPT_LOAD_VERIFY 32" -1 (no-shard) "")
+      (x "CKPT_LOAD_VERIFY x" -1 (no-shard) "")
+      (x "CKPT_LOAD_SLICE 5 w 32772" -1 "ERR_PARSE invalid checkpoint shard id or arguments" "")
+      (x "CKPT_LOAD_SLICE 32 w 32772" -1 (bad-args) "")
+      (x "CKPT_LOAD_SLICE 0 w" -1 (bad-args) "")
+      (x "CKPT_LOAD_SLICE 0 w 0" -1 "ERR_INVALID_ARG CKPT_LOAD_SLICE: invalid, mmap, or kv_pool destination handle"
+        "")
+      (x "CKPT_LOAD_SLICE 0 w 32775" -1
+        "ERR_INVALID_ARG CKPT_LOAD_SLICE: invalid, mmap, or kv_pool destination handle" "")
+      (x "CKPT_LOAD_SLICE 0 nope 32772" -1 "ERR_INVALID_ARG CKPT_LOAD_SLICE: not found in shard for 'nope'" "")
+      (x "CKPT_LOAD_SLICE 0 w 32773" -1 "ERR_INVALID_ARG CKPT_LOAD_SLICE: dtype mismatch for 'w'" "")
+      (x "CKPT_LOAD_SLICE 0 b 32773" -1 (bad-whole) "")
+      (x "CKPT_LOAD_SLICE 0 b 32773 1" -1 (bad-whole) "")
+      (x "CKPT_LOAD_SLICE 0 b 32773 0 5 9" -1 (bad-bounds) "")
+      (x "CKPT_LOAD_SLICE 0 b 32773 15 0 6" -1 (bad-bounds) "")
+      (x "CKPT_LOAD_SLICE 0 b 32773 18446744073709551615 0 6" -1 (bad-bounds) "")
+      (x "CKPT_LOAD_SLICE 0 w 32772 0 0 0" 1 "" "")
+      (x "CKPT_LOAD_SLICE_MANY 0 0" -1 (bad-args) "")
+      (x "CKPT_LOAD_SLICE_MANY 0 49" -1 (bad-args) "")
+      (x "CKPT_LOAD_SLICE_MANY 5 1 b 32773 0 0 1" -1 "ERR_PARSE invalid checkpoint shard id or arguments" "")
+      (x "CKPT_LOAD_SLICE_MANY 0 2 b 32773 3 5 7 b 32773 0 0 2" 1 "" "2")
+      (x "CKPT_LOAD_SLICE_MANY 0 2 b 32773 12 11 2 b 32773 0 0 -1" -1
+        "ERR_PARSE CKPT_LOAD_SLICE_MANY: invalid numeric arg at item 1" "")
+      (x "CKPT_LOAD_SLICE_MANY 0 1 123456789012345678901234567890123456789012345678901234567890123 32774 1 2 39998" 1
+        "" "1")
+      (x "CKPT_LOAD_CLOSE 0" 1 "" "")
+      (x "CKPT_LOAD_CLOSE 0" -1 (no-shard) "")
+      (x "CKPT_LOAD_CLOSE x" -1 (no-shard) "")
+      (x "CKPT_LOAD_OPEN g.ckpt" 1 "" "0 12345678901234567890 1 4 4 80021")
+      (x "CKPT_LOAD_CLOSE 0" 1 "" "")
+      (x "CKPT_LOAD_CLOSE 1" 1 "" "")
+      (x "CKPT_LOAD_CLOSE 2" 1 "" "")))
+;; Timing fields are the only tokens with a decimal point.
+(def- untimed ((xs (list str)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) " ") (untimed (cdr xs)
+                                                  (if (s/contains (car xs) ".") acc (cons (car xs) acc)))))
+(def- replay ((o (c/Outcome Mock)) (xs (list Row)) (n i64)) -> (pair i64 (c/Outcome Mock))
+  (if (null xs) (cons n o)
+    (let* ((w (car xs)) (r (ask o (Row-line w))) (got (cat (str (k/WireReply-status r)) "|" (err r) "|"
+                                                        (untimed (s/split-ws (k/WireReply-payload r)) nil)))
+           (want (cat (str (Row-status w)) "|" (Row-err w) "|" (Row-payload w))))
+      (if (equal got want) (replay (k/WireReply-outcome r) (cdr xs) (fx+ n 1))
+        (error (cat "transcript: " (Row-line w) "\n  got  " got "\n  want " want))))))
+;; SHA-256 of the C runtime's g.ckpt.
+(def- golden () -> str "07b200fc916b613aacef49f7103ce2eeac8aa5619de3e84dcc2a38d1ad8ffb3b")
+(def- transcript-checks () -> i64
+  (let* ((a (replay (boot nil nil nil) (transcript-save) 0)) (b (replay (cdr a) (transcript-load) (car a)))
+         (o (cdr b)) (z (close o)))
+    (+ (car b)
+       (ck "C file g.ckpt" (equal (hex (sha256 (file o "g.ckpt"))) (golden)))
+       (ck "C file s.ckpt" (equal (hex (sha256 (file o "s.ckpt")))
+                             "8ef1f9b1b757e9c45b3325e1a2ea80bdc192ed7a160ba00e954087650cc85ebd"))
+       (ck "C file e.ckpt" (equal (hex (sha256 (file o "e.ckpt")))
+                             "96478c0d31f65ab8737f1c999ee67d242e1f828015c65f703eb806fa220fb253"))
+       (ck "C tensor 4" (equal (peek (world o) (+ (host) 4194304) 8) (pattern 8 0)))
+       (ck "C tensor 5" (equal (hex (peek (world o) (+ (host) 5242880) 20))
+                          "353c00585f666d747b8200008289000000000000"))
+       (ck "C tensor 6" (equal (hex (sha256 (sub (peek (world o) (+ (host) 6291456) 80000) 2 79998)))
+                          "59c2797426f48c999d4de993c0dbd3ae813a8e0f8611656c5c8100f5c73034a0"))
+       (ck "host-only session never calls CUDA" (= (calls z 'cuda 'any) 0))
+       (ck "transcript releases everything" (and (ok z) (released z))))))
+;; Stage and commit the transcript's four tensors.
+(def- save-lines ((name str) (job int) (sync bool)) -> (list str)
+  (let ((j (str job)))
+    (list (cat "CKPT_ASYNC_BEGIN " name " 12345678901234567890 1 4 " (if sync "1" "0") " 1")
+      (cat "CKPT_ASYNC_ADD " j " w 32769 10 3")
+      (cat "CKPT_ASYNC_ADD_MANY " j
+        " 2 b 32770 0 0 123456789012345678901234567890123456789012345678901234567890123 32771 0 0")
+      (cat "CKPT_ASYNC_ADD " j " z 32777"))))
+(def- stage ((o (c/Outcome Mock)) (name str) (job int) (sync bool)) -> (c/Outcome Mock)
+  (run-lines o (save-lines name job sync)))
+(def- save ((o (c/Outcome Mock)) (name str) (job int) (sync bool)) -> (c/Outcome Mock)
+  (go (stage o name job sync) (cat "CKPT_ASYNC_COMMIT " (str job))))
+(def- golden-p ((o (c/Outcome Mock)) (name str)) -> bool (equal (hex (sha256 (file o name))) (golden)))
+;; Compute stream first, then each private handle, as the factories return them.
+(def- copy-stream ((o (c/Outcome Mock))) -> int (c/Session-copy (sess o)))
+
+;; ---- Format ----
+(def- desc ((dtype int) (global int) (offset int) (numel int) (start int) (bytes int)) -> str
+  (f/descs-bytes (list (f/make-Desc "t" dtype global offset numel start bytes))))
+(def- index-is ((x str) (total int) (want i64)) -> bool (fx= (f/Index-status (f/index-descs x total)) want))
+(def- header-is ((h1 f/Header) (size int) (want i64)) -> bool (fx= (f/header-status (f/header-bytes h1) size) want))
+(def- format-checks () -> i64
+  (let* ((g (f/make-Header 2 1 8 5 0 1 1)) (raw (f/header-bytes g)) (d (desc 0 2 0 2 0 8)) (p (pattern 200 3))
+         (seed (f/digest-seed))
+         (w (f/plan-window 65530 100 192 65540)) (nameless (cat (fill "n" 64) (sub d 64 128))))
+    (+ (ck "header fields round trip" (let ((q (f/header-decode raw)))
+         (and (= (len raw) 64) (= (f/Header-tensors q) 1) (= (f/Header-total q) 8) (= (f/Header-step q) 5)
+           (= (f/Header-world q) 1) (= (f/Header-flags q) 1))))
+       (ck "digest matches the reference vector" (= (f/digest "" seed) 14695981039346656037))
+       (ck "digest is chunkable at words" (= (f/digest (sub p 64 200) (f/digest (sub p 0 64) seed))
+                                            (f/digest p seed)))
+       (ck "one-pass digests agree" (equal (f/chunk-digests p 7) (cons (f/digest p 7) (f/digest p seed))))
+       (ck "digest covers a byte tail" (not (= (f/digest (cat (sub p 0 199) "x") seed) (f/digest p seed))))
+       (ck "version 1 digest covers only the payload" (=
+                                                        (f/digest-start (f/header-bytes (f/make-Header 1 1 8 5 0 1 1))
+                                                          d) seed))
+       (ck "stored digest does not feed itself" (= (f/digest-start raw d)
+                                                  (f/digest-start (f/header-with-digest raw 99) d)))
+       (ck "header accepts both versions" (and (header-is g 200 0) (header-is (f/make-Header 1 1 8 5 0 1 1) 200 0)))
+       (ck "header rejects unknown versions" (and (header-is (f/make-Header 3 1 8 5 0 1 1) 200 1)
+                                               (fx= (f/header-status (cat "ACPT0001" (sub raw 8 64)) 200) 1)))
+       (ck "header rejects bad geometry" (and (header-is (f/make-Header 2 16385 8 5 0 1 1) 200 1)
+                                           (header-is (f/make-Header 2 1 8 5 1 1 1) 200 1)
+         (header-is (f/make-Header 2 1 8 5 0 0 1) 200 1) (header-is (f/make-Header 2 1 34359738369 5 0 1 1) 200 1)))
+       (ck "header rejects a wrong file size" (and (header-is g 199 2) (header-is g 201 2)
+                                                (fx= (f/header-status "short" 200) 1)))
+       (ck "descriptor accepted" (and (= (len d) 128) (index-is d 8 0)))
+       (ck "descriptor name problems" (and (index-is nameless 8 1) (index-is (cat (bytes-byte 0) (sub d 1 128)) 8 2)
+                                        (index-is (cat d d) 8 3)))
+       (ck "descriptor geometry problems" (and (index-is (desc 10 2 0 2 0 8) 8 2) (index-is (desc 0 2 0 2 0 7) 8 2)
+                                            (index-is (desc 0 2 0 2 1 8) 8 2)
+         (index-is (desc 0 2 1 2 0 8) 8 2) (index-is (desc 0 2 18446744073709551615 2 0 8) 8 2)
+                                           (index-is (desc 0 2 0 2 18446744073709551615 8) 8 2)
+         (index-is (desc 1 9223372036854775808 0 2305843009213693952 0 0) 8 2)))
+       (ck "dtype widths" (equal (list (f/dtype-bytes 0) (f/dtype-bytes 1) (f/dtype-bytes 6) (f/dtype-bytes 7)
+                                   (f/dtype-bytes 8) (f/dtype-bytes 9) (f/dtype-bytes 10) (f/dtype-bytes -1))
+         '(4 8 1 2 2 1 0 0)))
+       (ck "window stops at the chunk" (and (= (f/Window-chunk w) 0) (= (f/Window-pos w) 192)
+                                         (= (f/Window-bytes w) 65536) (= (f/Window-skip w) 65530)
+                                         (= (f/Window-take w) 6)))
+       (ck "last window is short" (let ((q (f/plan-window 65536 4 192 65540)))
+                                    (and (= (f/Window-chunk q) 1) (= (f/Window-pos q) 65728) (= (f/Window-bytes q) 4)
+                                      (= (f/Window-take q) 4))))
+       (ck "spans stay above null and within 2^64" (and (not (f/span-p 0 1)) (not (f/span-p -1 1))
+                                                     (f/span-p 4611686018427387904 8) (f/span-p 9223372036854775808 8)
+         (f/span-p 18446744073709551608 8) (not (f/span-p 18446744073709551608 9))
+                                                     (not (f/span-p 18446744073709551616 0))
+                                                     (not (f/span-p 1 18446744073709551616))))
+       (ck "times round half to even" (equal (list (f/ms-text 0) (f/ms-text 500) (f/ms-text 1500) (f/ms-text 2501)
+                                               (f/ms-text 1234567890) (f/ms-text -5))
+         '("0.000" "0.000" "0.002" "0.003" "1234.568" "0.000")))
+       (ck "temp name keeps 32 bytes of the target" (equal (f/temp-name (fill "abcdefgh" 40) 7 9)
+                                                      ".abcdefghabcdefghabcdefghabcdefgh.alien-tmp.7.9")))))
+
+;; ---- Snapshots on CUDA ----
+;; Each staging mode must write the C runtime's exact bytes.
+(def- mode-check ((name str) (o (c/Outcome Mock)) (pinned str) (sync bool)) -> i64
+  (let* ((o (run-lines o (list (cat "CKPT_ASYNC_INIT " pinned)))) (o (save o "g.ckpt" 1 sync))
+         (o (go o "CKPT_ASYNC_WAIT 1")) (z (close o)))
+    (+ (ck (cat name ": exact shard bytes") (golden-p o "g.ckpt"))
+      (ck (cat name ": one tracked file, no leftovers") (and (tidy o) (has (Mock-tracked (world o)) "g.ckpt")))
+       (ck (cat name ": teardown releases everything") (and (ok z) (released z) (c/Session-closed (sess z)))))))
+(def- mode-checks () -> i64
+  (+ (mode-check "pinned" (boot t t t) "100000" nil) (mode-check "pinned sync" (boot t t t) "80021" t)
+    (mode-check "bounced" (boot t t t) "0" nil)
+     (mode-check "bounced past a small buffer" (boot t t t) "80020" t)
+    (mode-check "plain staging" (boot t t nil) "100000" nil)
+     (mode-check "no async copies" (boot t nil t) "100000" nil)
+    (mode-check "no async copies, no buffer" (boot t nil t) "0" t)
+     (mode-check "host tensors" (boot nil nil nil) "100000" nil)))
+;; Exact driver sequences and arguments.
+(def- trace-checks () -> i64
+  (let* ((o0 (boot t t t)) (a (go o0 "CKPT_ASYNC_INIT 100000")) (o (quiet (stage a "g.ckpt" 1 nil)))
+         (o1 (go o "CKPT_ASYNC_COMMIT 1")) (cs (copy-stream o1)) (p (c/Session-pinned (sess o1)))
+         (base (if p (c/Buf-ptr p) 0)) (e1 (c/Session-ev-compute (sess o1))) (e2 (c/Session-ev-copy (sess o1)))
+         (b (quiet (stage (go o0 "CKPT_ASYNC_INIT 0") "g.ckpt" 1 nil))) (b1 (go b "CKPT_ASYNC_COMMIT 1"))
+         (n (quiet (stage (go (boot t nil t) "CKPT_ASYNC_INIT 0") "g.ckpt" 1 nil))) (n1 (go n "CKPT_ASYNC_COMMIT 1"))
+         (z (close (quiet (go o1 "CKPT_ASYNC_WAIT 1")))))
+    (+ (ck "first verb creates the lane, then pins" (equal (cuda-ops a)
+                                                      '(stream-create event-create event-create host-alloc)))
+       (ck "factory flags" (and (equal (args a 'stream-create) '((1 0 0 0)))
+                             (equal (args a 'event-create) '((2 0 0 0) (2 0 0 0)))
+                             (equal (args a 'host-alloc) '((100000 0 0 0)))))
+       (ck "pinned commit order" (equal (cuda-ops o1) '(event-record stream-wait-event d2h-async d2h-async d2h-async
+                                                         event-record event-sync)))
+       (ck "copy stream waits on the compute stream" (and (equal (args o1 'stream-wait-event) (list (list cs e1 0 0)))
+                                                       (equal (args o1 'event-record)
+                                                         (list (list e1 (main-stream) 0 0) (list e2 cs 0 0)))))
+       (ck "exact copy ranges above 2^63" (and (> (dev) 9223372036854775808) (> base 9223372036854775808)
+         (equal (args o1 'd2h-async) (list (list base (+ (dev) 1048576) cs 8)
+                                       (list (+ base 8) (+ (dev) 2097152) cs 13)
+                                       (list (+ base 21) (+ (dev) 3145728) cs 80000)))))
+       (ck "commit leaves disk work to the writer" (and (null (args o1 'create-temp)) (v/writer-busy-p (sess o1))
+                                                     (equal (say o "CKPT_ASYNC_COMMIT 1") "1 80597 0.001 0.000")))
+       (ck "commit never synchronizes compute" (= (calls o1 'cuda 'stream-sync) 0))
+       (ck "bounced commit fences each window" (equal (cuda-ops b1)
+                                                 '(event-record stream-wait-event host-alloc d2h-async event-record
+                                                    event-sync d2h-async event-record event-sync d2h-async
+                                                    event-record event-sync)))
+       (ck "without async, sync then copy" (and (equal (cuda-ops n1) '(stream-sync d2h d2h d2h))
+                                             (equal (args n1 'stream-sync) (list (list (main-stream) 0 0 0)))))
+       (ck "epoch stamped on device sources" (let ((x (c/tensor-live
+                                                        (sess (go (c/update o (c/epoch-set (sess o) 77))
+                                                                "CKPT_ASYNC_COMMIT 1")) (h 1))))
+                                               (if x (= (c/Tensor-epoch x) 77) nil)))
+       (ck "teardown drains, then frees, then destroys"
+         (equal (cuda-ops z) '(stream-sync stream-sync host-free event-destroy event-destroy stream-destroy)))
+       (ck "teardown covers both streams" (equal (args z 'stream-sync)
+                                            (list (list (main-stream) 0 0 0) (list cs 0 0 0)))))))
+
+;; A tensor larger than one bounce window, at the very top of the address space.
+(def- big-tensor ((o (c/Outcome Mock)) (n int)) -> (c/Outcome Mock)
+  (let* ((p (- 18446744073709551616 n)) (m (world o)))
+    (c/tensor-put (with-world o (Mock-with-mem m (put (Mock-mem m) p (make-Region n "" 'phantom))))
+      (c/make-Tensor (h 20) 9 n n t nil p 0))))
+(def- window-checks () -> i64
+  (let* ((n 67108869) (o (big-tensor (boot t t t) n)) (p (- 18446744073709551616 n))
+         (o (run-lines o '("CKPT_ASYNC_BEGIN big.ckpt 1 0 1 0 0" "CKPT_ASYNC_ADD 1 big 32788" "CKPT_ASYNC_COMMIT 1")))
+         (cs (copy-stream o)) (b (c/Session-bounce (sess o))) (bp (if b (c/Buf-ptr b) 0))
+         (q (c/Session-queue (sess o))) (data (if (null q) 0 (c/Job-data (car q)))))
+    (+ (ck "64 MiB windows end exactly at 2^64" (equal (args o 'd2h-async)
+                                                  (list (list bp p cs 67108864) (list bp (+ p 67108864) cs 5))))
+       (ck "windows land in order" (equal (args o 'mem-copy)
+                                     (list (list data bp 67108864 0) (list (+ data 67108864) bp 5 0))))
+       (ck "each window is fenced before reuse" (= (calls o 'cuda 'event-sync) 2)))))
+
+;; ---- Two snapshot buffers ----
+(def- queued ((o (c/Outcome Mock))) -> int (len (c/Session-queue (sess o))))
+(def- data-of ((o (c/Outcome Mock))) -> (list int) (datas (c/Session-queue (sess o)) nil))
+(def- datas ((js (list c/Job)) (acc (list int))) -> (list int)
+  (if (null js) (reverse acc) (datas (cdr js) (cons (c/Job-data (car js)) acc))))
+;; Replace tensor 1's contents on the compute stream.
+(def- retrain ((o (c/Outcome Mock)) (seed i64)) -> (c/Outcome Mock)
+  (with-world o (enqueue (world o) (main-stream) (make-Work 'make (+ (dev) 1048576) 0 0 (pattern 8 seed)))))
+(def- one ((name str) (job int)) -> (list str)
+  (list (cat "CKPT_ASYNC_BEGIN " name " 1 0 1 0 0") (cat "CKPT_ASYNC_ADD " (str job) " w 32769")
+    (cat "CKPT_ASYNC_COMMIT " (str job))))
+(def- payload ((o (c/Outcome Mock)) (name str)) -> str
+  (let ((x (file o name))) (if (fx> (len x) 192) (sub x 192 (len x)) "")))
+(def- double-checks () -> i64
+  (let* ((o (go (boot t t t) "CKPT_ASYNC_INIT 4096")) (a (run-lines o (one "a" 1)))
+         (b (run-lines (quiet (retrain a 5)) (one "b" 2))) (d (run-lines (quiet (retrain b 6)) (one "c" 3)))
+         (z (run-lines d '("CKPT_ASYNC_WAIT 3"))) (pa (c/Session-pinned (sess d))) (pb (c/Session-spare (sess d)))
+         (p1 (if pa (c/Buf-ptr pa) 0)) (p2 (if pb (c/Buf-ptr pb) 0))
+         (tight (fault (quiet (retrain a 5)) 'cuda 'host-alloc 0 2 0)) (tight (fault tight 'host 'mem-alloc 0 12 0))
+         (w (run-lines tight (one "b" 2)))
+         (plain (run-lines (fault (quiet (retrain a 5)) 'cuda 'host-alloc 0 2 0) (one "b" 2)))
+         (own (run-lines (go (boot t t t) "CKPT_ASYNC_INIT 0") (append (one "a" 1) (append (one "b" 2) (one "c" 3)))))
+         (y (close z)) (yp (close plain)))
+    (+ (ck "a second commit does not wait for the writer"
+         (and (= (queued b) 2) (= (calls b 'host 'write-mem) 0) (equal (data-of b) (list p1 p2)) (not (= p1 p2))))
+       (ck "a third commit waits for the oldest write only"
+         (and (= (queued d) 2) (equal (data-of d) (list p2 p1)) (golden-size d "a")))
+       (ck "each snapshot keeps its own contents" (and (equal (payload z "a") (pattern 8 0))
+                                                    (equal (payload z "b") (pattern 8 5))
+                                                    (equal (payload z "c") (pattern 8 6))))
+       (ck "jobs end in order and the writer goes idle"
+         (and (= (queued z) 0) (equal (untimed (s/split-ws (say z "CKPT_ASYNC_STAT")) nil) "4096 1 3 0")))
+       (ck "without a spare buffer the commit waits" (and (= (queued w) 1) (null (c/Session-spare (sess w)))
+                                                       (golden-size w "a") (equal
+                                                                             (payload (go w "CKPT_ASYNC_WAIT 2") "b")
+                                                                             (pattern 8 5))))
+       (ck "the spare falls back to plain memory" (let ((q (c/Session-spare (sess plain))))
+                                                    (if q (not (c/Buf-cuda q)) nil)))
+       (ck "owned snapshots are bounded at two" (and (= (queued own) 2) (golden-size own "a")
+                                                  (= (len (Mock-files (world own))) 1)))
+       (ck "teardown finishes writes and frees both buffers"
+         (and (released y) (= (calls y 'cuda 'host-free) 2) (released yp) (equal (payload yp "b") (pattern 8 5))))
+       (ck "INIT finishes writes before it frees" (let ((q (go (quiet b) "CKPT_ASYNC_INIT 0")))
+                                                    (and (equal (payload q "b") (pattern 8 5))
+                                                      (= (calls q 'cuda 'host-free) 2)
+                                                      (= (len (Mock-mem (world q))) 9)))))))
+(def- golden-size ((o (c/Outcome Mock)) (name str)) -> bool (= (len (file o name)) 200))
+
+;; ---- Completion ----
+(def- poll-until ((o (c/Outcome Mock)) (n i64) (seen (list str))) -> (pair (list str) (c/Outcome Mock))
+  (let* ((r (ask o "CKPT_ASYNC_POLL 1")) (p (untimed (s/split-ws (k/WireReply-payload r)) nil)))
+    (if (or (fx= n 0) (s/starts-with p "done")) (cons (reverse (cons p seen)) (k/WireReply-outcome r))
+      (poll-until (k/WireReply-outcome r) (fx- n 1) (cons p seen)))))
+(def- pump ((o (c/Outcome Mock)) (n i64)) -> (c/Outcome Mock) (if (fx= n 0) o (pump (v/pump! o 1) (fx- n 1))))
+(def- lifecycle-checks () -> i64
+  (let* ((o (save (go (boot t t t) "CKPT_ASYNC_INIT 100000") "g.ckpt" 1 nil)) (p (poll-until (quiet o) 20 nil))
+         (late (with-world o (Mock-with-tick (world o) 3000000)))
+         (z (v/quiesce! (quiet o) 1)) (g (c/update o (c/capture-set (sess o) t nil)))
+         (dead (c/update o (c/poison (sess o) 700)))
+         (a (quiet (stage o "h.ckpt" 2 nil))) (a1 (go a "CKPT_ASYNC_ABORT 2")))
+    (+ (ck "poll reports progress, then completion" (and (golden-p (cdr p) "g.ckpt")
+                                                      (equal (car (car p)) "writing 0 80597")
+                                                      (not (null (member "writing 80597 80597" (car p))))
+                                                      (not (null (member "done 80597 80597" (car p))))))
+       (ck "poll never calls CUDA" (= (calls (cdr p) 'cuda 'any) 0))
+       (ck "a timed wait gives up and keeps the job" (let ((r (ask late "CKPT_ASYNC_WAIT 1 5")))
+         (and (equal (err r) "ERR_TIMEOUT CKPT_ASYNC_WAIT timed out after 5 ms")
+           (golden-p (go (k/WireReply-outcome r) "CKPT_ASYNC_WAIT 1 600000") "g.ckpt"))))
+       (ck "quiesce finishes writes and drains both streams"
+         (and (ok z) (golden-p z "g.ckpt") (= (queued z) 0)
+           (equal (args z 'stream-sync) (list (list (main-stream) 0 0 0) (list (copy-stream z) 0 0 0)))))
+       (ck "the writer runs during a capture without CUDA"
+         (let ((q (pump (quiet g) 12))) (and (golden-p q "g.ckpt") (= (calls q 'cuda 'any) 0))))
+       (ck "the writer runs on a poisoned session without CUDA"
+         (let ((q (pump (quiet dead) 12))) (and (golden-p q "g.ckpt") (= (calls q 'cuda 'any) 0))))
+       (ck "pump reports remaining work" (and (= (c/Outcome-value (pump o 1)) 1) (= (c/Outcome-value (pump o 12)) 0)))
+       (ck "abort drops only the staging job" (and (= (queued a1) 1) (= (len (Mock-reserved (world a1))) 1)
+                                                (null (c/Session-staging (sess a1)))
+                                                (golden-p (go a1 "CKPT_ASYNC_WAIT 1") "g.ckpt")
+                                                (equal (file (close a1) "h.ckpt") "")))
+       (ck "an aborted ID is not reused" (equal (say a1 "CKPT_ASYNC_BEGIN i.ckpt 1 0 1") "3")))))
+;; History keeps 32 jobs and never aliases an old ID.
+(def- many ((o (c/Outcome Mock)) (i int) (n int)) -> (c/Outcome Mock)
+  (if (> i n) o (many (run-lines o (list "CKPT_ASYNC_BEGIN r 1 0 1 1 0" (cat "CKPT_ASYNC_COMMIT " (str i)))) (+ i 1)
+                  n)))
+(def- history-checks () -> i64
+  (let ((o (many (boot nil nil nil) 1 33)))
+    (+ (ck "the ring drops the oldest job" (fails o "CKPT_ASYNC_POLL 1" "ERR_INVALID_ARG unknown job_id"))
+       (ck "the ring keeps the last 32 jobs" (and (equal (untimed (s/split-ws (say o "CKPT_ASYNC_WAIT 2")) nil)
+                                                    "done 64") (equal (untimed
+                                                                        (s/split-ws (say o "CKPT_ASYNC_WAIT 33")) nil)
+                                                                 "done 64")))
+       (ck "every job counts" (equal (untimed (s/split-ws (say o "CKPT_ASYNC_STAT")) nil) "0 0 33 0"))
+       (ck "temp names never repeat" (= (Mock-seq (world o)) 33)))))
+;; Every queued job is still on record as writing.
+(def- on-record ((s0 c/Session) (js (list c/Job))) -> bool
+  (or (null js)
+      (let ((r (v/job-record s0 (c/Job-id (car js)))))
+        (and r (eq (c/History-state r) 'writing) (on-record s0 (cdr js))))))
+;; After a commit at most two writes are open, each with only its directory descriptor.
+(def- bounded ((o (c/Outcome Mock))) -> bool
+  (and (<= (queued o) 2) (= (len (Mock-fds (world o))) (queued o)) (on-record (sess o) (c/Session-queue (sess o)))))
+;; Commit empty jobs i to n without a wait and check the bound after each one.
+(def- empties ((o (c/Outcome Mock)) (i int) (n int)) -> (c/Outcome Mock)
+  (if (> i n) o
+    (let* ((q (run-lines o (list "CKPT_ASYNC_BEGIN r 1 0 1 0 0" (cat "CKPT_ASYNC_COMMIT " (str i)))))
+           (held (ck (cat "empty commit " (str i) " keeps two open writes at most") (bounded q))))
+      (empties q (+ i 1) n))))
+;; Use up job IDs i to n without a commit.
+(def- aborts ((o (c/Outcome Mock)) (i int) (n int)) -> (c/Outcome Mock)
+  (if (> i n) o (aborts (run-lines o (list "CKPT_ASYNC_BEGIN x 1 0 1" (cat "CKPT_ASYNC_ABORT " (str i)))) (+ i 1) n)))
+;; State and error of a job, or none once its ring slot was reused.
+(def- job-state ((o (c/Outcome Mock)) (id int)) -> str
+  (let ((r (v/job-record (sess o) id))) (if r (cat (str (c/History-state r)) " " (c/History-error r)) "none")))
+;; Asynchronous commits without a wait. Every queued job must keep its ring slot.
+(def- backlog-checks () -> i64
+  (let* ((o (boot nil nil nil)) (a (empties o 1 33)) (z (go a "CKPT_ASYNC_WAIT 33"))
+         (one-full (fault (run-lines o (one "t" 1)) 'host 'write-mem 0 28 0)) (b (empties one-full 2 32))
+         (c33 (empties b 33 33)) (d (run-lines o (one "t" 1)))
+         (near (empties (aborts d 2 31) 32 32)) (far (empties (aborts d 2 32) 33 33))
+         (lost (aborts one-full 2 32)) (lost (run-lines lost '("CKPT_ASYNC_BEGIN r 1 0 1 0 0" "CKPT_ASYNC_COMMIT 33"))))
+    (+ (ck "33 empty commits finish 31 jobs" (and (= (queued a) 2) (equal (job-state a 31) "done ")
+                                               (equal (job-state a 2) "done ") (equal (job-state a 1) "none")))
+       (ck "33 empty commits leave nothing open" (and (= (queued z) 0) (tidy z) (= (Mock-seq (world z)) 33)
+                                                   (= (len (file z "r")) 64)
+                                                   (equal (untimed (s/split-ws (say z "CKPT_ASYNC_STAT")) nil)
+                                                     "0 0 33 0")))
+       (ck "a full disk under job 1 survives 31 empty commits"
+         (and (= (queued b) 2) (equal (job-state b 1) (cat "error " (io-why)))
+           (fails b "CKPT_ASYNC_WAIT 1" (cat "ERR_IO CKPT_ASYNC_WAIT failed: " (io-why)))
+           (equal (file b "t") "")))
+       (ck "empty commit 32 after data stays bounded" (and (= (queued c33) 2) (equal (job-state c33 33) "writing ")
+                                                        (tidy (go c33 "CKPT_ASYNC_WAIT 33"))))
+       (ck "aborted IDs within the ring keep both writes open" (and (= (queued near) 2)
+                                                                 (equal (job-state near 1) "writing ")))
+       (ck "a queued job ends before its ring slot is reused" (and (= (queued far) 1) (golden-size far "t")
+                                                                (equal (job-state far 33) "writing ")))
+       (ck "a failed job ends before its ring slot is reused" (and (= (queued lost) 1) (bounded lost) (fired lost)
+                                                                (equal (file lost "t") ""))))))
+;; ---- Atomic writes ----
+;; Commit tensor 1 to one file and wait. The old target has other contents.
+(def- with-old ((o (c/Outcome Mock)) (name str)) -> (c/Outcome Mock)
+  (with-world o (Mock-with-files (world o) (put (Mock-files (world o)) name "old"))))
+(def- small-job ((o (c/Outcome Mock)) (fsync str)) -> (c/Outcome Mock)
+  (quiet (run-lines (with-old o "t") (list (cat "CKPT_ASYNC_BEGIN t 1 0 1 0 " fsync) "CKPT_ASYNC_ADD 1 w 32769"
+                                       "CKPT_ASYNC_COMMIT 1"))))
+;; A failed write must keep the old target, remove the temp file and report why.
+(def- write-fails ((name str) (o (c/Outcome Mock)) (why str)) -> i64
+  (let ((r (ask o "CKPT_ASYNC_WAIT 1")))
+    (+ (ck (cat name ": reported") (equal (err r) (cat "ERR_IO CKPT_ASYNC_WAIT failed: " why)))
+       (ck (cat name ": old target kept, nothing left")
+         (and (equal (file (k/WireReply-outcome r) "t") "old") (tidy (k/WireReply-outcome r))
+           (= (queued (k/WireReply-outcome r)) 0)))
+       (ck (cat name ": session stays usable") (golden-p
+                                                 (go (save (k/WireReply-outcome r) "g.ckpt" 2 nil)
+                                                   "CKPT_ASYNC_WAIT 2") "g.ckpt")))))
+(def- io-why () -> str "checkpoint write or fsync failed")
+(def- replace-why () -> str "refusing to replace an existing non-regular, symlinked or foreign-owned file")
+(def- walk-why () -> str "path is not reachable under its root (missing, inaccessible, or crosses a symlink)")
+(def- atomic-checks () -> i64
+  (let* ((o (small-job (boot nil nil nil) "1")) (a (go o "CKPT_ASYNC_WAIT 1"))
+         (b (go (small-job (boot nil nil nil) "0") "CKPT_ASYNC_WAIT 1"))
+         (part (fault (fault o 'host 'write-mem 0 0 3) 'host 'write-mem 0 28 0)) (pr (ask part "CKPT_ASYNC_WAIT 1"))
+         (sync (ask (fault (run-lines (with-old (boot nil nil nil) "t")
+                             '("CKPT_ASYNC_BEGIN t 1 0 1 1" "CKPT_ASYNC_ADD 1 w 32769")) 'host 'write 0 28 0)
+                 "CKPT_ASYNC_COMMIT 1"))
+         (kind (lambda ((m int) (own int)) -> (c/Outcome Mock)
+                 (with-world o (Mock-with-kinds (world o) (put (map) "t" (cons m own))))))
+         (free (with-world (boot nil nil nil) (Mock-with-unsafe
+                                                (Mock-with-kinds (mock-of (boot nil nil nil))
+                                                  (put (map) "t" (cons 40960 0))) t))))
+    (+ (ck "write, fsync, close, recheck, rename, register" (equal (host-ops a)
+         '(clock temp-id create-temp mem-read write write-mem fsync close stat-at rename clock path-commit close
+            mem-free)))
+       (ck "fsync is optional" (equal (host-ops b) '(clock temp-id create-temp mem-read write write-mem close stat-at
+                                                      rename clock path-commit close mem-free)))
+       (ck "the renamed file was durable" (and (has (Mock-synced (world a)) ".t.alien-tmp.4242.1")
+                                            (= (len (file a "t")) 200)))
+       (ck "a target is replaced only at the end" (equal (file (pump o 3) "t") "old"))
+       (ck "partial writes resume" (golden-p (go (fault
+                                                   (fault (save (boot nil nil nil) "g.ckpt" 1 nil) 'host 'write 0 0 5)
+                                                   'host 'write-mem 0 0 4097) "CKPT_ASYNC_WAIT 1") "g.ckpt"))
+       (ck "EINTR repeats a write" (golden-p (go (fault
+                                                   (fault (save (boot nil nil nil) "g.ckpt" 1 nil) 'host 'write 0 4 0)
+                                                   'host 'write-mem 0 4 0) "CKPT_ASYNC_WAIT 1") "g.ckpt"))
+       (ck "ENOSPC keeps the partial count" (equal (untimed
+                                                     (s/split-ws (say (k/WireReply-outcome pr) "CKPT_ASYNC_POLL 1"))
+                                                     nil) "error 195 200"))
+       (write-fails "ENOSPC after a partial write" part (io-why))
+      (write-fails "ENOSPC on the header" (fault o 'host 'write 0 28 0) (io-why))
+       (write-fails "zero-length write" (fault o 'host 'write-mem 0 0 0) (io-why))
+      (write-fails "fsync error" (fault o 'host 'fsync 0 5 0) (io-why))
+       (write-fails "close error" (fault o 'host 'close 0 5 0) (io-why))
+      (write-fails "rename error" (fault o 'host 'rename 0 18 0) (replace-why))
+       (write-fails "create error" (fault o 'host 'create-temp 0 13 0) "failed to create checkpoint temp file")
+       (write-fails "negative temp descriptor" (fault o 'host 'create-temp 0 0 -1)
+         "failed to create checkpoint temp file")
+       (write-fails "snapshot read error" (fault o 'host 'mem-read 0 5 0) (io-why))
+      (write-fails "final stat error" (fault o 'host 'stat-at 0 13 0) (walk-why))
+       (write-fails "target became a symlink" (funcall kind 40960 1) (replace-why))
+      (write-fails "target became foreign" (funcall kind 33152 0) (replace-why))
+       (ck "a target removed meanwhile is fine" (= (len
+                                                     (file (go (with-world o
+                                                                 (Mock-with-files (world o)
+                                                                   (del (Mock-files (world o)) "t")))
+                                                             "CKPT_ASYNC_WAIT 1") "t")) 200))
+       (ck "failed registration removes the file" (let
+                                                    ((r (ask (fault o 'host 'path-commit 0 12 0)
+                                                          "CKPT_ASYNC_WAIT 1")))
+         (and (equal (err r) "ERR_IO CKPT_ASYNC_WAIT failed: failed to register session directory checkpoint")
+           (equal (file (k/WireReply-outcome r) "t") "") (tidy (k/WireReply-outcome r)))))
+       (ck "a synchronous commit reports the write error"
+         (and (equal (err sync) (cat "ERR_IO CKPT_ASYNC_COMMIT (sync): " (io-why)))
+           (equal (file (k/WireReply-outcome sync) "t") "old") (tidy (k/WireReply-outcome sync))
+         (equal (untimed (s/split-ws (say (k/WireReply-outcome sync) "CKPT_ASYNC_POLL 1")) nil) "error 0 200")))
+       (ck "unrestricted paths skip the target check" (let ((q (run-lines free (one "t" 1))))
+                                                        (and (= (calls (go q "CKPT_ASYNC_WAIT 1") 'host 'stat-at) 0)
+                                                          (= (len (file (go q "CKPT_ASYNC_WAIT 1") "t")) 200)))))))
+(def- mock-of ((o (c/Outcome Mock))) -> Mock (world o))
+;; BEGIN must give back whatever it acquired.
+(def- begin-fails ((name str) (o (c/Outcome Mock)) (want str)) -> i64
+  (let ((r (ask o "CKPT_ASYNC_BEGIN t 1 0 1"))) (ck name
+                                                  (and (equal (err r) want) (tidy (k/WireReply-outcome r))
+                                                    (null (c/Session-staging (sess (k/WireReply-outcome r))))))))
+(def- begin-checks () -> i64
+  (let* ((o (boot nil nil nil)) (full (with-world o (Mock-with-quota (world o) 0)))
+         (odd (with-world o (Mock-with-kinds (world o) (put (map) "t" (cons 16877 1))))))
+    (+ (begin-fails "quota" full "ERR_INVALID_ARG too many files in the session directory (64)")
+       (begin-fails "quota memory" (fault o 'host 'path-reserve 0 2 0)
+         "ERR_OOM CKPT_ASYNC_BEGIN: out of memory tracking session directory files")
+       (begin-fails "directory target" odd (cat "ERR_INVALID_ARG " (replace-why)))
+       (begin-fails "symlink target" (with-world o (Mock-with-links (world o) (put (map) "t" "real")))
+         (cat "ERR_INVALID_ARG " (replace-why)))
+       (begin-fails "negative directory descriptor" (fault o 'host 'path-resolve 0 0 -1) (cat "ERR_IO " (walk-why)))
+       (ck "outside the session directory nothing is reserved"
+         (let ((q (run-lines (with-world o (Mock-with-in-session (Mock-with-quota (world o) 0) nil)) (one "t" 1))))
+           (and (= (calls (go q "CKPT_ASYNC_WAIT 1") 'host 'path-commit) 0) (tidy (go q "CKPT_ASYNC_WAIT 1"))))))))
+
+;; ---- Fault sweeps ----
+;; A whole save and load, continuing past failures like a client would.
+(def- script ((pinned str) (sync bool)) -> (list str)
+  (append (list (cat "CKPT_ASYNC_INIT " pinned)) (append (save-lines "g.ckpt" 1 sync)
+    (list "CKPT_ASYNC_COMMIT 1" "CKPT_ASYNC_WAIT 1" (cat "CKPT_ASYNC_INIT " pinned) "CKPT_LOAD_OPEN g.ckpt"
+      "CKPT_LOAD_VERIFY 0" "CKPT_LOAD_SLICE 0 w 32772"
+      "CKPT_LOAD_SLICE_MANY 0 1 b 32773 0 0 13" "CKPT_LOAD_CLOSE 0"))))
+;; First failure of a script: its code and status, with the final outcome.
+(struct Trail (o (c/Outcome Mock)) (code str) (rc int) (bad i64))
+(def- follow ((t0 Trail) (xs (list str))) -> Trail
+  (if (null xs) t0
+    (let* ((r (ask (Trail-o t0) (car xs))) (o (k/WireReply-outcome r))
+           (first (and (fx= (k/WireReply-status r) -1) (fx= (Trail-bad t0) 0))))
+      (follow (if first (make-Trail o (c/Outcome-code o) (c/Outcome-rc o) 1) (Trail-with-o t0 o)) (cdr xs)))))
+(def- attempt ((o (c/Outcome Mock)) (xs (list str))) -> Trail (follow (make-Trail o "" 0 0) xs))
+;; Every buffer that is still allocated is on record.
+(def- accounted ((o (c/Outcome Mock))) -> bool (= (len (Mock-mem (world o)))
+                                                 (+ 9 (len (c/Session-retained (sess o))))))
+(def- fired ((o (c/Outcome Mock))) -> bool (null (Mock-faults (world o))))
+(def- thaw ((o (c/Outcome Mock))) -> (c/Outcome Mock) (with-world o
+                                                        (Mock-with-captures (Mock-with-faults (world o) nil) (map))))
+;; One CUDA fault. The mock rejects illegal later calls by itself.
+(def- cuda-fault-check ((t0 Trail) (rc int) (k int)) -> i64
+  (let* ((o (Trail-o t0)) (m (world o)) (x0 (sess o)) (fatal (not (null (member rc (fatal-codes)))))
+         (want (or fatal (waits (Mock-hit m)) (and (>= rc 900) (<= rc 908) (Mock-hit-busy m))))
+         (z (close (quiet (thaw o)))) (g (file o "g.ckpt"))
+         (name (cat "CUDA fault " (str rc) " at call " (str k) " (" (str (Mock-hit m)) "): ")))
+    (+ (ck (cat name "poison exactly when required") (if want
+                                                       (and (c/Session-poisoned x0) (= (c/Session-poison-rc x0) rc))
+                                                       (not (c/Session-poisoned x0))))
+       (ck (cat name "the first status is reported") (or (and (fx= (Trail-bad t0) 0) (not want))
+                                                       (= (Trail-rc t0) rc)))
+       (ck (cat name "fatal errors name the poison") (or (not fatal) (equal (Trail-code t0) "ERR_SESSION_POISONED")))
+       (ck (cat name "target is absent or exact") (or (equal g "") (golden-p o "g.ckpt")))
+       (ck (cat name "teardown accounts for all memory")
+         (and (ok z) (c/Session-closed (sess z)) (tidy z) (accounted z)
+           (if want (= (calls z 'cuda 'any) 0) (= (len (Mock-events (world z))) 0)))))))
+(def- sweep-codes ((o (c/Outcome Mock)) (xs (list str)) (k int) (rcs (list int)) (n i64)) -> i64
+  (if (null rcs) n
+    (sweep-codes o xs k (cdr rcs) (fx+ n (cuda-fault-check (attempt (fault o 'cuda 'any k (car rcs) 0) xs) (car rcs)
+                                           k)))))
+;; Move the fault to every call until it no longer fires.
+(def- sweep-cuda ((o (c/Outcome Mock)) (xs (list str)) (rcs (list int)) (k int) (n i64)) -> i64
+  (if (not (fired (Trail-o (attempt (fault o 'cuda 'any k 2 0) xs)))) n
+    (sweep-cuda o xs rcs (+ k 1) (sweep-codes o xs k rcs n))))
+(def- all-codes () -> (list int) (append (fatal-codes) '(1 2 400 704 713 999 900 901 906)))
+;; One host fault. value limits a transfer when rc is 0.
+(def- host-fault-check ((t0 Trail) (rc int) (value int) (k int)) -> i64
+  (let* ((o (Trail-o t0))
+         (z (close (thaw o)))
+         (hit (Mock-hit (world o)))
+         (g (file o "g.ckpt"))
+         (retry
+           (and (= rc 4)
+             (or (eq hit 'write) (eq hit 'write-mem) (eq hit 'pread))))
+         (name (cat "host fault " (str rc) "/" (str value) " at call " (str k) " (" (str hit) "): ")))
+    (+ (ck (cat name "never poisons") (not (c/Session-poisoned (sess o))))
+      (ck (cat name "target is old or exact")
+        (or (equal g "old")
+          (golden-p o "g.ckpt")
+          (and (eq hit 'path-commit) (equal g ""))))
+      (ck (cat name "interrupted I/O repeats") (or (not retry) (and (fx= (Trail-bad t0) 0) (golden-p o "g.ckpt"))))
+      (ck (cat name "nothing leaks") (and (ok z) (tidy z) (or (eq hit 'mem-free) (accounted z)))))))
+(def- sweep-host ((o (c/Outcome Mock)) (xs (list str)) (rc int) (value int) (k int) (n i64)) -> i64
+  (let ((t0 (attempt (fault o 'host 'any k rc value) xs)))
+    (if (not (fired (Trail-o t0))) n (sweep-host o xs rc value (+ k 1) (fx+ n (host-fault-check t0 rc value k))))))
+(def- host-sweeps ((o (c/Outcome Mock)) (xs (list str))) -> i64
+  (+ (sweep-host o xs 5 0 0 0) (sweep-host o xs 28 0 0 0) (sweep-host o xs 4 0 0 0)))
+(def- sweep-checks () -> i64
+  (let ((a (boot t t t)) (b (boot t nil t)))
+    (+ (sweep-cuda a (script "100000" nil) (all-codes) 0 0) (sweep-cuda a (script "0" nil) (all-codes) 0 0)
+      (sweep-cuda b (script "0" t) (all-codes) 0 0)
+       (host-sweeps (with-old a "g.ckpt") (script "100000" nil))
+      (host-sweeps (with-old (boot nil nil nil) "g.ckpt") (script "0" t)))))
+;; ---- Gates ----
+;; Each verb with malformed and with plausible arguments.
+(def- verbs () -> (list str)
+  '("CKPT_ASYNC_INIT" "CKPT_ASYNC_INIT 4096" "CKPT_ASYNC_BEGIN" "CKPT_ASYNC_BEGIN t 1 0 1" "CKPT_ASYNC_ABORT x"
+     "CKPT_ASYNC_ABORT 1" "CKPT_ASYNC_ADD 1" "CKPT_ASYNC_ADD 1 w 0"
+    "CKPT_ASYNC_ADD_MANY 1 x" "CKPT_ASYNC_ADD_MANY 1 1 w 32769 0 0" "CKPT_ASYNC_COMMIT" "CKPT_ASYNC_COMMIT 1"
+     "CKPT_ASYNC_POLL x" "CKPT_ASYNC_POLL 1" "CKPT_ASYNC_WAIT 1 x" "CKPT_ASYNC_WAIT 1"
+    "CKPT_ASYNC_STAT 1" "CKPT_ASYNC_STAT" "CKPT_LOAD_OPEN" "CKPT_LOAD_OPEN g.ckpt" "CKPT_LOAD_VERIFY 99"
+     "CKPT_LOAD_VERIFY 0" "CKPT_LOAD_SLICE 0" "CKPT_LOAD_SLICE 0 w 32772"
+    "CKPT_LOAD_SLICE_MANY 0 0" "CKPT_LOAD_SLICE_MANY 0 1 w 32772 0 0 0" "CKPT_LOAD_CLOSE -" "CKPT_LOAD_CLOSE 0"))
+;; Every verb is refused with one text and without a single call of either trait.
+(def- refused ((name str) (o (c/Outcome Mock)) (owner int) (xs (list str)) (code0 str) (tail str) (n i64)) -> i64
+  (if (null xs) n
+    (let* ((ts (s/split-ws (car xs))) (r (k/dispatch! (k/ckpt-verbs (map)) (quiet o) owner (car ts) (cdr ts)))
+           (q (k/WireReply-outcome r)))
+      (refused name o owner (cdr xs) code0 tail
+        (fx+ n (ck (cat name ": " (car xs)) (and (equal (err r) (cat code0 " " (car ts) tail))
+                                              (null (Mock-log (world q))) (equal (k/WireReply-payload r) ""))))))))
+(def- gate-sets ((label str) (o (c/Outcome Mock))) -> i64
+  (let ((bad (c/update o (c/poison (sess o) 719))))
+    (+ (refused (cat label ": wrong owner") o 2 (verbs) "ERR_INVALID_ARG"
+         " refused: the session belongs to another owner" 0)
+       (refused (cat label ": owner 0") o 0 (verbs) "ERR_INVALID_ARG" " refused: the session belongs to another owner"
+         0)
+       (refused (cat label ": wrong owner of a poisoned session") bad 2 (verbs) "ERR_INVALID_ARG"
+         " refused: the session belongs to another owner" 0)
+       (refused (cat label ": poisoned") bad 1 (verbs) "ERR_SESSION_POISONED" " refused: session is poisoned" 0)
+       (refused (cat label ": capture flag") (c/update o (c/capture-set (sess o) t nil)) 1 (verbs) "ERR_INVALID_ARG"
+         " is not allowed during CUDA Graph capture" 0)
+       (refused (cat label ": stuck capture") (c/update o (c/capture-set (sess o) nil t)) 1 (verbs) "ERR_INVALID_ARG"
+         " is not allowed during CUDA Graph capture" 0)
+       (refused (cat label ": closed") (close o) 1 (verbs) "ERR_INVALID_ARG" " refused: session is closed" 0)
+       (ck (cat label ": refusal keeps the first poison status")
+         (= (c/Outcome-rc (k/WireReply-outcome (ask (c/update bad (c/poison (sess bad) 3)) "CKPT_ASYNC_STAT")))
+           719)))))
+;; An idle probe that finds a capture ends the request before any other CUDA call.
+(def- capture-on ((o (c/Outcome Mock)) (stream int) (state int)) -> (c/Outcome Mock)
+  (quiet (with-world o (Mock-with-captures (world o) (put (map) stream state)))))
+(def- live-refusal ((name str) (o (c/Outcome Mock)) (line str)) -> i64
+  (let* ((r (ask o line)) (q (k/WireReply-outcome r)))
+    (ck (cat name ": " line) (and (equal (err r) (cat "ERR_INVALID_ARG " (car (s/split-ws line))
+                                                   " is not allowed during CUDA Graph capture"))
+      (> (calls q 'cuda 'capture-state) 0) (null (cuda-ops q)) (null (host-ops q))
+                               (not (c/Session-poisoned (sess q)))))))
+(def- capture-checks () -> i64
+  (let* ((lane (- 18446744073709551616 4096)) (o (boot t t t))
+         (o (with-world o (Mock-with-queues (world o) (put (Mock-queues (world o)) lane nil))))
+         (o (c/stream-watch o lane))
+         (o (stage (go (go (save o "g.ckpt" 1 t) "CKPT_ASYNC_INIT 100000") "CKPT_LOAD_OPEN g.ckpt") "h.ckpt" 2 nil))
+         (all (list (main-stream) (copy-stream o) lane)) (on (capture-on o lane 2)) (z (close on))
+         (each (lambda ((st int) (n i64)) -> i64
+                 (fx+ n (+ (live-refusal "live capture" (capture-on o st 1) "CKPT_ASYNC_INIT 8")
+                          (live-refusal "live capture" (capture-on o st 1) "CKPT_ASYNC_COMMIT 2")
+                          (live-refusal "live capture" (capture-on o st 1) "CKPT_LOAD_SLICE 0 w 32772")
+                           (live-refusal "invalidated capture" (capture-on o st 2) "CKPT_ASYNC_COMMIT 2")))))
+          (fresh0 (capture-on (boot t t t) (main-stream) 1))
+          (probe (ask (quiet (fault o 'cuda 'capture-state 1 400 0)) "CKPT_ASYNC_COMMIT 2"))
+         (sticky (ask (quiet (fault o 'cuda 'capture-state 1 719 0)) "CKPT_ASYNC_COMMIT 2"))
+         (status (ask (quiet (fault o 'cuda 'capture-state 0 906 0)) "CKPT_ASYNC_COMMIT 2")))
+    (+ (ck "three live streams are probed" (= (calls (k/WireReply-outcome (ask (quiet o) "CKPT_ASYNC_COMMIT 2")) 'cuda
+                                                'capture-state) 3))
+       (fold-int each all 0)
+       (live-refusal "first verb" fresh0 "CKPT_ASYNC_STAT")
+      (live-refusal "first verb" fresh0 "CKPT_ASYNC_BEGIN t 1 0 1")
+       (ck "a refused commit keeps its staging job" (golden-p
+                                                      (go (go (thaw (k/WireReply-outcome
+                                                                      (ask on "CKPT_ASYNC_COMMIT 2")))
+                                                            "CKPT_ASYNC_COMMIT 2") "CKPT_ASYNC_WAIT 2") "h.ckpt"))
+       (ck "a failed probe refuses without poison" (and
+                                                     (equal (err probe) "ERR_CUDA failed to query CUDA capture state")
+                                                     (not (c/Session-poisoned (sess (k/WireReply-outcome probe))))
+                                                     (null (cuda-ops (k/WireReply-outcome probe)))))
+       (ck "a sticky probe poisons" (and (= (c/Session-poison-rc (sess (k/WireReply-outcome sticky))) 719)
+                                      (= (calls (k/WireReply-outcome sticky) 'cuda 'any) 2)))
+       (ck "an implicit-capture status is a capture" (and (s/ends-with (err status) "during CUDA Graph capture")
+                                                       (= (calls (k/WireReply-outcome status) 'cuda 'any) 1)
+                                                       (not (c/Session-poisoned
+                                                              (sess (k/WireReply-outcome status))))))
+       (ck "teardown during a capture keeps CUDA resources"
+         (and (code z "ERR_INVALID_ARG") (not (c/Session-closed (sess z))) (null (cuda-ops z)) (tidy z)
+           (not (null (c/Session-pinned (sess z))))))
+       (ck "teardown can be retried after the capture"
+         (let ((y (close (thaw z)))) (and (ok y) (c/Session-closed (sess y)) (= (len (Mock-mem (world y))) 9)
+                                       (= (calls y 'cuda 'stream-sync) 3) (has (Mock-queues (world y)) lane))))
+       (ck "quiesce refuses a capture and keeps the queue"
+         (let ((y (v/quiesce! on 1))) (and (code y "ERR_INVALID_ARG") (null (cuda-ops y)))))
+       (ck "watched streams are validated" (and (code (c/stream-watch o 0) "ERR_INVALID_ARG")
+                                             (code (c/stream-watch o lane) "ERR_INVALID_ARG")
+                                             (code (c/stream-watch o 18446744073709551616) "ERR_INVALID_ARG")
+                                             (code (c/stream-watch (boot nil nil nil) 5) "ERR_INVALID_ARG"))))))
+;; Sum a check over streams.
+(def- fold-int ((g (fn (int i64) i64)) (xs (list int)) (n i64)) -> i64
+  (if (null xs) n (fold-int g (cdr xs) (funcall g (car xs) n))))
+
+;; ---- Handles from another session ----
+(def- foreign-p ((o (c/Outcome Mock))) -> bool (and (code o "ERR_INVALID_ARG")
+                                                 (s/ends-with (c/Outcome-message o) "belongs to another owner")
+                                                 (null (Mock-log (world o)))))
+(def- kind-p ((o (c/Outcome Mock))) -> bool (and (code o "ERR_INVALID_ARG")
+                                              (s/ends-with (c/Outcome-message o) "wrong handle kind")
+                                              (null (Mock-log (world o)))))
+(def- owner-checks () -> i64
+  (let* ((ids (c/session-ids)) (cfg (c/make-Config t t t)) (p1 (c/session-open ids cfg (main-stream)))
+         (p0 (c/session-open (car p1) cfg 0)) (px (c/session-open (car p0) cfg 18446744073709551616))
+         (p2 (c/session-open (car px) cfg (main-stream)))
+         (a (save (boot-id ids t t t) "g.ckpt" 1 t)) (b
+                                                       (quiet (stage (go (save (boot-id (car px) t t t) "g.ckpt" 1 t)
+                                                                       "CKPT_LOAD_OPEN g.ckpt") "h.ckpt" 2 nil)))
+         (ref (lambda ((o (c/Outcome Mock)) (kind sym) (id int)) -> c/Ref (c/own-ref (sess o) kind id)))
+         (aj (funcall ref a 'job 2)) (at0 (funcall ref a 'tensor (h 1))) (as (funcall ref a 'shard 0))
+         (bj (funcall ref b 'job 2)) (bt (funcall ref b 'tensor (h 4))) (bs (funcall ref b 'shard 0)))
+    (+ (ck "session IDs are monotonic and never reused"
+         (let ((x1 (cdr p1)) (x2 (cdr p2))) (and x1 x2 (= (c/Session-id x1) 1) (= (c/Session-id x2) 4)
+                                              (= (c/Session-id (sess b)) 4))))
+       (ck "a null or oversized compute stream is refused" (and (null (cdr p0)) (null (cdr px))))
+       (ck "typed handles work in their own session" (and (ok (v/commit! b bj)) (ok (l/slice! b bs "w" bt 0 0 0))
+                                                       (ok (l/verify! b bs))))
+       (ck "foreign job handles" (and (foreign-p (v/commit! b aj)) (foreign-p (v/abort! b aj))
+                                   (foreign-p (v/poll! b aj)) (foreign-p (v/await! b aj 5))
+                                   (foreign-p (v/add! b aj "x" bt 0 0))))
+       (ck "foreign tensor handles" (and (foreign-p (v/add! b bj "x" at0 0 0))
+                                      (foreign-p (l/slice! b bs "w" at0 0 0 0))))
+       (ck "foreign shard handles" (and (foreign-p (l/verify! b as)) (foreign-p (l/slice! b as "w" bt 0 0 0))
+                                     (foreign-p (l/close! b as))))
+       (ck "foreign owners" (and (foreign-p (v/init! b 1 8)) (foreign-p (v/begin! b 1 "t" 0 0 1 nil nil))
+                              (foreign-p (l/open! b 1 "g.ckpt")) (foreign-p (v/quiesce! b 1))
+                              (foreign-p (v/pump! b 1)) (foreign-p (k/session-close! b 1))))
+       (ck "handle kinds do not mix" (and (kind-p (v/commit! b bs)) (kind-p (l/close! b bj))
+                                       (kind-p (v/add! b bj "x" bs 0 0)) (kind-p (l/slice! b bs "w" bj 0 0 0))))
+       (ck "typed BEGIN validates ranks" (and (code (v/begin! b 4 "t" -1 0 1 nil nil) "ERR_INVALID_ARG")
+                                           (code (v/begin! b 4 "t" 18446744073709551616 0 1 nil nil)
+                                             "ERR_INVALID_ARG") (code (v/begin! b 4 "t" 0 1 1 nil nil)
+                                                                  "ERR_INVALID_ARG")))
+       (ck "negative typed arguments" (and (code (v/init! b 4 -1) "ERR_INVALID_ARG")
+                                        (code (l/slice! b bs "w" bt -1 0 1) "ERR_INVALID_ARG")
+                                        (code (v/add! b bj "x" (funcall ref b 'tensor (h 1)) 0 -1)
+                                          "ERR_INVALID_ARG"))))))
+
+;; ---- Handles and addresses ----
+;; Register tensor 1 again at another address.
+(def- at-address ((o (c/Outcome Mock)) (i int) (p int) (bytes int) (cuda bool)) -> (c/Outcome Mock)
+  (let* ((m (world o)) (m (if (f/span-p p bytes) (Mock-with-mem m (put (Mock-mem m) p (make-Region bytes "" 'tensor)))
+                            m)))
+    (c/tensor-put (with-world o m) (c/make-Tensor (h i) 9 bytes bytes cuda nil p 0))))
+(def- staged ((o (c/Outcome Mock))) -> (c/Outcome Mock) (quiet (go o "CKPT_ASYNC_BEGIN t 1 0 1 1 0")))
+(def- no-work ((o (c/Outcome Mock)) (line str) (want str)) -> bool
+  (let ((r (ask (quiet o) line))) (and (equal (err r) want) (null (cuda-ops (k/WireReply-outcome r))))))
+(def- bad-address ((o (c/Outcome Mock)) (p int) (n int)) -> i64
+  (+ (ck (cat "save source refused at " (str p)) (no-work (at-address o 1 p n t) "CKPT_ASYNC_ADD 1 w 32769"
+                                                   (bad-src)))
+     (ck (cat "load target refused at " (str p)) (no-work (at-address o 1 p n t) "CKPT_LOAD_SLICE 0 b 32769"
+                                                   "ERR_INVALID_ARG CKPT_LOAD_SLICE: invalid, mmap, or kv_pool destination handle"))
+     (ck (cat "commit rechecks the source at " (str p))
+       (let ((q (go (at-address o 1 (dev) n t) "CKPT_ASYNC_ADD 1 w 32769")))
+       (no-work (at-address q 1 p n t) "CKPT_ASYNC_COMMIT 1"
+         "ERR_INVALID_ARG CKPT_ASYNC_COMMIT: handle changed or freed before commit")))))
+(def- good-address ((o (c/Outcome Mock)) (p int)) -> i64
+  (let* ((q (run-lines (at-address o 1 p 13 t) '("CKPT_ASYNC_ADD 1 w 32769" "CKPT_ASYNC_COMMIT 1"
+                                                  "CKPT_LOAD_SLICE 0 b 32769"))) (m (world q)))
+    (+ (ck (cat "exact copy from " (str p)) (= (nth 1 (car (args q 'd2h-async))) p))
+      (ck (cat "exact copy to " (str p)) (and (= (car (car (args q 'h2d-async))) p)
+                                           (equal (peek m p 13) (pattern 13 1)))))))
+;; Host allocations and factories with impossible results.
+(def- broken ((name str) (op sym) (value int) (poisons bool) (why str)) -> i64
+  (let* ((r (ask (fault (boot t t t) 'cuda op 0 0 value) "CKPT_ASYNC_INIT 4096")) (q (k/WireReply-outcome r)))
+    (ck name (and (equal (err r) why) (if poisons (c/Session-poisoned (sess q)) (not (c/Session-poisoned (sess q))))
+               (= (calls q 'cuda 'host-free) 0)))))
+(def- address-checks () -> i64
+  (let* ((base (run-lines (save (go (boot t t t) "CKPT_ASYNC_INIT 64") "g.ckpt" 1 t)
+                 '("CKPT_LOAD_OPEN g.ckpt" "CKPT_LOAD_VERIFY 0")))
+         (o (c/update base (c/Session-with-next-job (sess base) 0))) (o (staged o))
+         (hosted (at-address (staged (boot nil nil nil)) 1 0 13 nil)) (null-host (at-address o 1 0 13 nil))
+         (tensor (lambda ((id int)) -> bool (code (c/tensor-put o (c/make-Tensor id 0 1 4 t nil (dev) 0))
+                                              "ERR_INVALID_ARG"))) (why-lane
+                                                                     "ERR_CUDA failed to create async checkpoint copy stream") (why-event "ERR_CUDA failed to create async checkpoint events"))
+    (+ (bad-address o 0 13) (bad-address o -4096 13) (bad-address o 18446744073709551616 13)
+      (bad-address o 18446744073709551604 13) (bad-address o 18446744073709551615 2)
+       (good-address o 4611686018427387904) (good-address o 4611686018427387917) (good-address o 9223372036854775795)
+      (good-address o 9223372036854775808) (good-address o 18446744073709551603)
+       (ck "tensor handles need a slot and a generation"
+         (and (funcall tensor 0) (funcall tensor -1) (funcall tensor 32768) (funcall tensor 5)
+           (funcall tensor 18446744073709551616)))
+       (ck "a full-width tensor handle works" (let ((q
+                                                      (c/tensor-put o (c/make-Tensor 18446744073709551615 9 13 13 t
+                                                                        nil (+ (dev) 2097152) 0))))
+                                                (golden-size-p (go q "CKPT_ASYNC_ADD 1 w 18446744073709551615"))))
+       (ck "handle 0 is refused before CUDA" (and (no-work o "CKPT_ASYNC_ADD 1 w 0" (bad-src))
+                                               (no-work o "CKPT_LOAD_SLICE 0 w 0"
+                                                 "ERR_INVALID_ARG CKPT_LOAD_SLICE: invalid, mmap, or kv_pool destination handle")))
+       (ck "a null host source is refused" (no-work hosted "CKPT_ASYNC_ADD 1 w 32769" (bad-src)))
+       (ck "a null host target is refused" (no-work null-host "CKPT_LOAD_SLICE 0 b 32769"
+                                             "ERR_INVALID_ARG CKPT_LOAD_SLICE: missing host buffer for 'b'"))
+       (ck "a freed slot fails the commit and drops the job"
+         (let* ((q (go o "CKPT_ASYNC_ADD 1 w 32769")) (r
+                                                        (ask (quiet (c/update q (c/tensor-drop (sess q) (h 1))))
+                                                          "CKPT_ASYNC_COMMIT 1")))
+         (and (equal (err r) "ERR_INVALID_ARG CKPT_ASYNC_COMMIT: handle changed or freed before commit")
+           (null (cuda-ops (k/WireReply-outcome r))) (null (c/Session-staging (sess (k/WireReply-outcome r))))
+           (= (len (Mock-reserved (world (k/WireReply-outcome r)))) 0))))
+       (ck "a resized slot fails the commit" (fails (at-address (go o "CKPT_ASYNC_ADD 1 w 32769") 1 (dev) 12 t)
+                                               "CKPT_ASYNC_COMMIT 1"
+                                               "ERR_INVALID_ARG CKPT_ASYNC_COMMIT: handle changed or freed before commit"))
+       (broken "null pinned memory falls back" 'host-alloc 0 nil "")
+      (broken "wrapping pinned memory poisons" 'host-alloc 18446744073709551000 t
+        "ERR_CUDA CKPT_ASYNC_INIT host allocation failed (4096 bytes)")
+       (broken "null stream" 'stream-create 0 t why-lane)
+      (broken "aliased stream" 'stream-create (main-stream) t why-lane)
+      (broken "oversized stream" 'stream-create 18446744073709551616 t why-lane)
+       (broken "null event" 'event-create 0 t why-event)
+      (broken "event aliases a stream" 'event-create (main-stream) t why-event)
+       (ck "plain memory is validated" (and (fails (fault (boot nil nil nil) 'host 'mem-alloc 0 0 0)
+                                              "CKPT_ASYNC_INIT 8" "ERR_OOM CKPT_ASYNC_INIT host allocation failed (8 bytes)")
+         (fails (fault (stage (boot nil nil nil) "g.ckpt" 1 nil) 'host 'mem-alloc 0 0 18446744073709551615)
+           "CKPT_ASYNC_COMMIT 1" "ERR_OOM CKPT_ASYNC_COMMIT: host staging malloc failed (80021 bytes)"))))))
+(def- golden-size-p ((o (c/Outcome Mock))) -> bool (equal (payload (go o "CKPT_ASYNC_COMMIT 1") "t") (pattern 13 1)))
+;; ---- Loads ----
+;; Flip one byte of a stored file.
+(def- tamper ((o (c/Outcome Mock)) (name str) (i i64)) -> (c/Outcome Mock)
+  (let ((d (file o name))) (with-world o (Mock-with-files (world o)
+                                           (put (Mock-files (world o)) name
+                                             (cat (sub d 0 i) (bytes-byte (fxxor 85 (byte d i)))
+                                               (sub d (fx+ i 1) (len d))))))))
+(def- put-file ((o (c/Outcome Mock)) (name str) (d str)) -> (c/Outcome Mock)
+  (with-world o (Mock-with-files (world o) (put (Mock-files (world o)) name d))))
+(def- target ((o (c/Outcome Mock)) (i int) (n i64) (cuda bool)) -> str
+  (peek (world o) (+ (if cuda (dev) (host)) (* i 1048576)) n))
+(def- open-fails ((name str) (o (c/Outcome Mock)) (want str)) -> i64
+  (let ((r (ask o "CKPT_LOAD_OPEN g.ckpt"))) (ck (cat "open: " name)
+                                               (and (equal (err r) want) (tidy (k/WireReply-outcome r))
+                                                 (= (len (c/Session-readers (sess (k/WireReply-outcome r)))) 0)))))
+(def- load-checks ((label str) (o0 (c/Outcome Mock)) (cuda bool)) -> i64
+  (let* ((big "123456789012345678901234567890123456789012345678901234567890123 32774")
+         (saved (save (go o0 "CKPT_ASYNC_INIT 100000") "g.ckpt" 1 t)) (o (quiet (go saved "CKPT_LOAD_OPEN g.ckpt")))
+         (a (go o (cat "CKPT_LOAD_SLICE 0 " big)))
+         (seen (go o "CKPT_LOAD_VERIFY 0")) (moved (ask (tamper seen "g.ckpt" 70000) (cat "CKPT_LOAD_SLICE 0 " big)))
+         (q (k/WireReply-outcome moved)) (zero (target seen 6 80000 cuda))
+         (short (fault (fault (fault seen 'host 'pread 0 0 100) 'host 'pread 0 4 0) 'host 'pread 0 0 1)))
+    (+ (ck (cat label ": first slice verifies the whole shard")
+         (and (equal (target a 6 80000 cuda) (pattern 80000 2)) (= (calls a 'host 'pread) 4)))
+       (ck (cat label ": verified slices read only their chunks")
+         (= (calls (go (quiet seen) "CKPT_LOAD_SLICE 0 w 32772") 'host 'pread) 1))
+       (ck (cat label ": offsets cross a chunk") (equal
+                                                   (sub (target (go seen
+                                                                  (cat "CKPT_LOAD_SLICE 0 " big " 100 32700 200")) 6
+                                                          80000 cuda) 200 600) (sub (pattern 80000 2) 65400 65800)))
+       (ck (cat label ": a change after verification is detected")
+         (and (s/contains (err moved)
+                "ERR_IO CKPT_LOAD_SLICE: checkpoint modified after verification (TOCTOU) for '123")
+           (not (c/Session-poisoned (sess q)))))
+       (ck (cat label ": the changed chunk never reaches the target")
+         (equal (sub (target q 6 80000 cuda) 65515 80000) (sub zero 65515 80000)))
+       (ck (cat label ": short and interrupted reads resume")
+         (equal (target (go short (cat "CKPT_LOAD_SLICE 0 " big)) 6 80000 cuda) (pattern 80000 2)))
+       (ck (cat label ": an unreadable chunk fails") (fails (fault seen 'host 'pread 0 5 0)
+                                                       "CKPT_LOAD_SLICE 0 w 32772"
+                                                       "ERR_IO CKPT_LOAD_SLICE: pread failed for 'w'"))
+       (ck (cat label ": reverification reads the file again")
+         (fails (tamper seen "g.ckpt" 70000) "CKPT_LOAD_VERIFY 0" "ERR_IO CKPT_LOAD_VERIFY: checksum mismatch"))
+       (ck (cat label ": a failed reverification keeps the old guards")
+         (let ((r (ask (tamper seen "g.ckpt" 70000) "CKPT_LOAD_VERIFY 0")))
+           (equal (target (go (k/WireReply-outcome r) "CKPT_LOAD_SLICE 0 w 32772") 4 8 cuda) (pattern 8 0))))
+       (tampered label saved "step" 24) (tampered label saved "stored digest" 48)
+      (tampered label saved "reserved word" 56) (tampered label saved "tensor name" 64)
+      (tampered label saved "descriptor padding" 180) (tampered label saved "last payload byte" 80596)
+       (ck (cat label ": a truncated file fails verification")
+         (fails (put-file (go saved "CKPT_LOAD_OPEN g.ckpt") "g.ckpt" (sub (file saved "g.ckpt") 0 70000))
+           "CKPT_LOAD_VERIFY 0" "ERR_IO CKPT_LOAD_VERIFY: read failed")))))
+;; A bad digest stops both VERIFY and an unverified slice, which leaves its target alone.
+(def- tampered ((label str) (o (c/Outcome Mock)) (what str) (i i64)) -> i64
+  (let* ((q (quiet (go (tamper o "g.ckpt" i) "CKPT_LOAD_OPEN g.ckpt"))) (r (ask q "CKPT_LOAD_SLICE 0 b 32773 0 0 13"))
+         (z (k/WireReply-outcome r)) (bad "ERR_IO CKPT_LOAD_VERIFY: checksum mismatch"))
+    (ck (cat label ": tampered " what) (and (fails q "CKPT_LOAD_VERIFY 0" bad) (equal (err r) bad)
+                                         (= (calls z 'host 'mem-write) 0) (= (calls z 'cuda 'h2d-async) 0)))))
+;; ACPT0001 shards remain readable. Their digest covers only the payload.
+(def- old-shard () -> str
+  (let ((d (pattern 8 0))) (cat (f/header-with-digest (f/header-bytes (f/make-Header 1 1 8 1 0 1 0))
+                                  (f/digest d (f/digest-seed))) (f/descs-bytes (list (f/make-Desc "w" 0 8 0 2 0 8)))
+                             d)))
+(def- cycle ((o (c/Outcome Mock)) (i i64)) -> (c/Outcome Mock)
+  (if (fx= i 0) o (cycle (go o "CKPT_LOAD_OPEN g.ckpt") (fx- i 1))))
+(def- open-checks () -> i64
+  (let* ((o (save (boot nil nil nil) "g.ckpt" 1 t)) (d (file o "g.ckpt"))
+         (v1 (go (put-file o "g.ckpt" (old-shard)) "CKPT_LOAD_OPEN g.ckpt")) (full (cycle o 32))
+         (link (put-file (with-world o (Mock-with-links (world o) (put (map) "g.ckpt" "real"))) "real" d))
+         (bad-file "ERR_IO CKPT_LOAD_OPEN: not a valid checkpoint regular file")
+         (bad-size "ERR_INVALID_ARG CKPT_LOAD_OPEN: checkpoint file size mismatch or truncated")
+         (bad-head "ERR_INVALID_ARG CKPT_LOAD_OPEN: bad checkpoint header"))
+    (+ (open-fails "symlink" link (cat "ERR_IO " (walk-why)))
+       (ck "unrestricted loads follow a symlink"
+         (equal (say (go (with-world link (Mock-with-unsafe (world link) t)) "CKPT_LOAD_OPEN g.ckpt")
+                  "CKPT_LOAD_VERIFY 0") "verified 80021"))
+       (open-fails "directory" (with-world o (Mock-with-kinds (world o) (put (map) "g.ckpt" (cons 16877 1))))
+         bad-file) (open-fails "too short" (put-file o "g.ckpt" (sub d 0 63)) bad-file)
+       (open-fails "fstat error" (fault o 'host 'fstat 0 5 0) bad-file)
+      (open-fails "truncated" (put-file o "g.ckpt" (sub d 0 80596)) bad-size)
+      (open-fails "extended" (put-file o "g.ckpt" (cat d "x")) bad-size)
+       (open-fails "magic" (tamper o "g.ckpt" 0) bad-head) (open-fails "version" (tamper o "g.ckpt" 8) bad-head)
+      (open-fails "header read" (fault o 'host 'pread 0 5 0) bad-head)
+       (open-fails "table read" (fault o 'host 'pread 1 5 0)
+         "ERR_IO CKPT_LOAD_OPEN: failed reading tensor descriptors")
+      (open-fails "dtype" (tamper o "g.ckpt" 128) "ERR_INVALID_ARG CKPT_LOAD_OPEN: corrupt descriptor")
+       (open-fails "unterminated name" (put-file o "g.ckpt" (cat (sub d 0 64) (fill "n" 64) (sub d 128 (len d))))
+         "ERR_INVALID_ARG CKPT_LOAD_OPEN: unterminated tensor name")
+       (open-fails "duplicate name" (put-file o "g.ckpt" (cat (sub d 0 192) (sub d 64 128) (sub d 256 (len d))))
+         "ERR_INVALID_ARG CKPT_LOAD_OPEN: duplicate tensor name")
+       (open-fails "negative descriptor" (fault o 'host 'open-read 0 0 -1) (cat "ERR_IO " (walk-why)))
+      (open-fails "negative directory" (fault o 'host 'path-resolve 0 0 -1) (cat "ERR_IO " (walk-why)))
+       (ck "version 1 shards verify and load" (and (equal (say v1 "CKPT_LOAD_VERIFY 0") "verified 8")
+                                                (equal (target (go v1 "CKPT_LOAD_SLICE 0 w 32772") 4 8 nil)
+                                                  (pattern 8 0))))
+       (ck "version 1 payloads are still checked" (fails (tamper v1 "g.ckpt" 192) "CKPT_LOAD_VERIFY 0"
+                                                    "ERR_IO CKPT_LOAD_VERIFY: checksum mismatch"))
+       (ck "32 shards can be open" (and (= (len (Mock-fds (world full))) 32)
+                                     (fails full "CKPT_LOAD_OPEN g.ckpt"
+                                       "ERR_OOM CKPT_LOAD_OPEN: too many open shards")))
+       (ck "the lowest free slot is reused" (equal (untimed
+                                                     (s/split-ws (say (go full "CKPT_LOAD_CLOSE 7")
+                                                                   "CKPT_LOAD_OPEN g.ckpt")) nil)
+                                              "7 12345678901234567890 1 4 4 80021"))
+       (ck "descriptor 0 is a valid shard and temp file"
+         (let* ((q (go (with-world o (Mock-with-next-fd (world o) 63)) "CKPT_LOAD_OPEN g.ckpt"))
+                (w (go (save (quiet (with-world o (Mock-with-next-fd (world o) 63))) "h.ckpt" 2 nil) "CKPT_ASYNC_WAIT 2")))
+           (and (has (Mock-fds (world q)) 0) (equal (say q "CKPT_LOAD_VERIFY 0") "verified 80021") (golden-p w "h.ckpt")
+             (equal (car (args w 'create-temp)) '(63 0 0 0)) (equal (car (args w 'fsync)) '(0 0 0 0)) (tidy w))))
+       (ck "teardown closes every shard" (released (close full))))))
+;; Caches of a load target are dropped before its first byte changes.
+(def- hook-checks () -> i64
+  (let* ((o (go (save (boot t t t) "g.ckpt" 1 t) "CKPT_LOAD_OPEN g.ckpt")) (o (go o "CKPT_LOAD_VERIFY 0"))
+         (o (quiet (with-world o (Mock-with-optim (world o) (put (map) (h 4) t)))))
+         (a (go o "CKPT_LOAD_SLICE 0 w 32772"))
+         (hosted (quiet (go (go (save (boot nil nil nil) "g.ckpt" 1 t) "CKPT_LOAD_OPEN g.ckpt")
+                          "CKPT_LOAD_VERIFY 0"))) (r (ask (fault o 'cuda 'optim-refresh 0 700 0)
+                                                       "CKPT_LOAD_SLICE 0 w 32772"))
+          (bad (ask (fault o 'cuda 'h2d-async 0 704 0) "CKPT_LOAD_SLICE 0 w 32772")))
+    (+ (ck "optimizer state is invalidated before the upload"
+         (and (equal (host-ops a) '(optim-invalidate pread mem-write))
+           (equal (cuda-ops a) '(h2d-async stream-sync optim-refresh))
+           (equal (args a 'optim-refresh) (list (list (h 4) 0 0 0)))))
+       (ck "unregistered targets are not reread" (= (calls (go o "CKPT_LOAD_SLICE 0 b 32773 0 0 13") 'cuda
+                                                      'optim-refresh) 0))
+       (ck "uploads run on the compute stream" (equal (nth 2 (car (args a 'h2d-async))) (main-stream)))
+       (ck "packed weights are invalidated before a host write"
+         (equal (host-ops (go hosted "CKPT_LOAD_SLICE 0 w 32772")) '(pack-invalidate pread mem-write)))
+       (ck "an empty slice touches nothing" (null (Mock-log
+                                                    (world (go (quiet (go
+                                                                        (run-lines (boot nil nil nil)
+                                                                          '("CKPT_ASYNC_BEGIN e 1 0 1 1"
+                                                                             "CKPT_ASYNC_ADD 1 z 32777"
+                                                                             "CKPT_ASYNC_COMMIT 1"
+                                                                             "CKPT_LOAD_OPEN e")) "CKPT_LOAD_VERIFY 0")) "CKPT_LOAD_SLICE 0 z 32777")))))
+       (ck "a sticky reread error poisons" (and (equal (err r)
+                                                  "ERR_SESSION_POISONED CKPT_LOAD_SLICE: optimizer state refresh failed") (= (c/Session-poison-rc (sess (k/WireReply-outcome r))) 700)))
+       (ck "an ordinary reread error is ignored" (ok (go (fault o 'cuda 'optim-refresh 0 400 0)
+                                                       "CKPT_LOAD_SLICE 0 w 32772")))
+       (ck "a failed upload reports its status" (and (equal (err bad)
+                                                       "ERR_CUDA CKPT_LOAD_SLICE: H2D copy failed (704)")
+                                                  (= (calls (k/WireReply-outcome bad) 'cuda 'optim-refresh) 0)
+                                                  (not (c/Session-poisoned (sess (k/WireReply-outcome bad)))))))))
+
+;; ---- Error policy and teardown ----
+(def- commit-with ((faults (list Fault))) -> (k/WireReply Mock)
+  (let ((o (quiet (stage (go (boot t t t) "CKPT_ASYNC_INIT 100000") "g.ckpt" 1 nil))))
+    (ask (with-world o (Mock-with-faults (world o) faults)) "CKPT_ASYNC_COMMIT 1")))
+(def- cf ((op sym) (n int) (rc int)) -> Fault (make-Fault 'cuda op n rc 0))
+;; Fatal and ordinary codes on the second of three queued copies.
+(def- code-check ((rc int) (fatal bool)) -> i64
+  (let* ((r (commit-with (list (cf 'd2h-async 1 rc)))) (q (k/WireReply-outcome r)))
+    (+ (ck (cat "classifier " (str rc)) (if fatal (c/sticky-p rc) (not (c/sticky-p rc))))
+       (ck (cat "copy error " (str rc)) (if fatal (and
+                                                    (equal (err r) (cat "ERR_SESSION_POISONED CKPT_ASYNC_COMMIT: cuMemcpyDtoHAsync failed (" (str rc) ")")) (c/Session-poisoned (sess q)) (= (calls q 'cuda 'stream-sync) 0))
+         (and (equal (err r) (cat "ERR_CUDA CKPT_ASYNC_COMMIT: cuMemcpyDtoHAsync failed (" (str rc) ")"))
+           (not (c/Session-poisoned (sess q))) (equal (args q 'stream-sync) (list (list (copy-stream q) 0 0 0)))))))))
+(def- each-code ((xs (list int)) (fatal bool) (n i64)) -> i64
+  (if (null xs) n (each-code (cdr xs) fatal (fx+ n (code-check (car xs) fatal)))))
+;; Count sticky codes over the whole CUresult range.
+(def- sticky-count ((i int) (n int)) -> int (if (= i 1100) n (sticky-count (+ i 1) (if (c/sticky-p i) (+ n 1) n))))
+(def- policy-checks () -> i64
+  (let* ((w (commit-with (list (cf 'event-sync 0 900)))) (q (k/WireReply-outcome w)) (z (close (quiet (thaw q))))
+         (e (commit-with (list (cf 'd2h-async 1 704) (cf 'stream-sync 0 999)))) (eo (k/WireReply-outcome e))
+         (g (commit-with (list (cf 'd2h-async 1 713) (cf 'stream-sync 0 700))))
+         (mid (commit-with (list (cf 'd2h-async 1 900)))) (first (commit-with (list (cf 'd2h-async 0 900))))
+         (rec (commit-with (list (cf 'event-record 1 400))))
+         (keep (c/Session-retained (sess z))) (order (commit-with (list (cf 'stream-wait-event 0 400))))
+         (lone (commit-with (list (cf 'event-sync 0 1)))))
+    (+ (each-code (fatal-codes) t 0) (each-code '(1 2 100 400 600 701 703 704 705 708 711 712 713 720 800 801 802 804
+                                                   809 811 912 999) nil 0)
+      (ck "exactly 18 sticky codes" (= (sticky-count 0 0) 18))
+       (ck "status 900 from a wait poisons at once" (and
+                                                      (equal (err w) "ERR_SESSION_POISONED CKPT_ASYNC_COMMIT: D2H copy event sync failed") (= (c/Session-poison-rc (sess q)) 900) (= (calls q 'cuda 'stream-sync) 0)))
+       (ck "status 900 keeps the in-flight buffer" (and (= (calls q 'cuda 'host-free) 0)
+                                                     (not (null (c/Session-pinned (sess q)))) (copying (world q))))
+       (ck "teardown keeps it too, without a CUDA call"
+         (and (ok z) (= (calls z 'cuda 'any) 0) (= (len keep) 1) (has (Mock-mem (world z)) (ptr-of keep)) (tidy z)))
+       (ck "any failed wait poisons" (and (c/Session-poisoned (sess (k/WireReply-outcome lone)))
+                                       (= (calls (k/WireReply-outcome lone) 'cuda 'stream-sync) 0)))
+       (ck "cleanup errors keep the first error" (and (equal (err e)
+                                                        "ERR_CUDA CKPT_ASYNC_COMMIT: cuMemcpyDtoHAsync failed (704)")
+                                                   (= (c/Outcome-rc eo) 704) (= (c/Session-poison-rc (sess eo)) 999)))
+       (ck "a sticky cleanup error keeps the first error"
+         (and (equal (err g) "ERR_CUDA CKPT_ASYNC_COMMIT: cuMemcpyDtoHAsync failed (713)")
+           (= (c/Session-poison-rc (sess (k/WireReply-outcome g))) 700)))
+       (ck "a capture status with queued copies poisons without a drain"
+         (and (s/starts-with (err mid) "ERR_CUDA ") (= (c/Session-poison-rc (sess (k/WireReply-outcome mid))) 900)
+           (= (calls (k/WireReply-outcome mid) 'cuda 'stream-sync) 0)))
+       (ck "a capture status without queued copies does not"
+         (and (not (c/Session-poisoned (sess (k/WireReply-outcome first))))
+           (= (calls (k/WireReply-outcome first) 'cuda 'stream-sync) 0)))
+       (ck "a failed fence record drains and recovers"
+         (and (equal (err rec) "ERR_CUDA CKPT_ASYNC_COMMIT: D2H copy event sync failed")
+           (not (c/Session-poisoned (sess (k/WireReply-outcome rec))))
+           (golden-p (go (save (k/WireReply-outcome rec) "g.ckpt" 2 nil) "CKPT_ASYNC_WAIT 2") "g.ckpt")))
+       (ck "a failed ordering call copies nothing" (and
+                                                     (equal (err order) "ERR_CUDA CKPT_ASYNC_COMMIT: copy-stream event ordering failed") (null (args (k/WireReply-outcome order) 'd2h-async)))))))
+;; Address of the first retained buffer.
+(def- ptr-of ((xs (list c/Buf))) -> int (if (null xs) 0 (c/Buf-ptr (car xs))))
+(def- teardown-checks () -> i64
+  (let* ((o (go (boot t t t) "CKPT_ASYNC_INIT 4096")) (two
+                                                        (quiet (stage (run-lines o
+                                                                        (append (one "a" 1) (append (one "b" 2)
+                                                                                              '("CKPT_ASYNC_WAIT 1"
+                                                                                                 "CKPT_LOAD_OPEN a")))) "c" 3 nil))) (z (close two)) (one-bad (close (fault two 'cuda 'host-free 0 400 0))) (both (close (fault (fault two 'cuda 'host-free 0 400 0) 'cuda 'host-free 0 713 0)))
+         (stuck (close (fault two 'cuda 'stream-sync 1 1 0))) (sticky (close (fault two 'cuda 'host-free 0 719 0)))
+         (lane (close (fault two 'cuda 'event-destroy 1 400 0)))
+         (dead (close (quiet (c/update two (c/poison (sess two) 46)))))
+         (fork (k/session-fork-drop! (quiet (v/writer-step! (v/writer-step! two)))))
+         (partial (k/WireReply-outcome (ask (fault (boot t t t) 'cuda 'event-create 1 2 0) "CKPT_ASYNC_STAT")))
+         (resumed (go (quiet partial) "CKPT_ASYNC_STAT")))
+    (+ (ck "teardown finishes writes, then drains, then frees"
+         (and (ok z) (released z) (equal (payload z "b") (pattern 8 0)) (equal (file z "c") "")
+           (= (calls z 'cuda 'host-free) 2)))
+       (ck "teardown is idempotent" (let ((y (close (quiet z)))) (and (ok y) (null (Mock-log (world y))))))
+       (ck "one failed free still frees the other buffer"
+         (and (code one-bad "ERR_CUDA") (= (c/Outcome-rc one-bad) 400) (= (calls one-bad 'cuda 'host-free) 2)
+           (accounted one-bad) (not (c/Session-closed (sess one-bad)))))
+       (ck "two failed frees report the first" (and (= (c/Outcome-rc both) 400)
+                                                 (= (len (c/Session-retained (sess both))) 2)))
+       (ck "teardown resumes after an ordinary error" (let ((y (close (quiet one-bad))))
+                                                        (and (ok y) (c/Session-closed (sess y))
+                                                          (= (calls y 'cuda 'host-free) 0) (accounted y))))
+       (ck "a failed drain frees nothing" (and (code stuck "ERR_SESSION_POISONED")
+                                            (= (calls stuck 'cuda 'host-free) 0) (accounted (close stuck))
+                                            (c/Session-closed (sess (close stuck)))
+                                            (= (len (c/Session-retained (sess (close stuck)))) 2)))
+       (ck "a sticky free stops teardown" (and (code sticky "ERR_SESSION_POISONED")
+                                            (= (calls sticky 'cuda 'host-free) 1)
+                                            (= (calls sticky 'cuda 'event-destroy) 0) (accounted sticky)))
+       (ck "a failed destroy can be retried" (and (code lane "ERR_CUDA") (released (close lane))
+                                               (= (calls (close (quiet lane)) 'cuda 'event-destroy) 1)))
+       (ck "a session survives a failed destroy without null handles"
+         (let ((q (save (quiet lane) "g.ckpt" 4 t)))
+           (and (golden-p q "g.ckpt") (equal (cuda-ops (go (quiet lane) "CKPT_ASYNC_STAT")) '(event-create)) (released (close q)))))
+       (ck "null operands never reach CUDA"
+         (let ((n1 (c/cu! (c/clean (quiet two)) 'event-record 0 5 0 0)) (n2 (c/cu! (c/clean (quiet two)) 'd2h-async 5 0 0 8)))
+           (and (code n1 "ERR_INVALID_ARG") (code n2 "ERR_INVALID_ARG") (= (calls n1 'cuda 'any) 0) (= (calls n2 'cuda 'any) 0))))
+       (ck "a poisoned teardown finishes files without CUDA"
+         (and (ok dead) (= (calls dead 'cuda 'any) 0) (tidy dead) (equal (payload dead "b") (pattern 8 0))
+           (= (len (c/Session-retained (sess dead))) 2)))
+       (ck "a fork child touches no driver, file or reservation"
+         (and (ok fork) (c/Session-closed (sess fork)) (= (calls fork 'cuda 'any) 0)
+           (= (len (Mock-fds (world fork))) 0) (= (calls fork 'host 'unlink) 0)
+           (= (calls fork 'host 'path-unreserve) 0) (= (calls fork 'host 'path-commit) 0)))
+       (ck "a partial lane is finished later" (and (not (c/Session-poisoned (sess partial)))
+                                                (> (copy-stream partial) 0) (equal (cuda-ops resumed) '(event-create))
+                                                (released (close resumed))))
+       (ck "a partial lane is released by teardown" (let ((y (close (quiet partial))))
+                                                      (and (released y) (equal (cuda-ops y)
+                                                                          '(stream-sync stream-sync event-destroy
+                                                                             stream-destroy))))))))
+
+;; ---- Short header writes ----
+;; Each write call must get the whole text and continue at the next offset. A runtime that
+;; copied the remaining text would hand over a shorter one.
+(def- resumed-p ((xs (list Call)) (from int) (total int)) -> bool
+  (cond
+    ((null xs) (= from total))
+    ((not (eq (Call-op (car xs)) 'write)) (resumed-p (cdr xs) from total))
+    (t (let ((w (car xs)))
+         (and (= (Call-b w) from) (= (Call-c w) (- total from)) (= (len (Call-s w)) total)
+           (resumed-p (cdr xs) (if (< (Call-c w) 4096) total (+ from 4096)) total))))))
+;; Save a table of n empty tensors in 4 KiB writes.
+(def- short-check ((n int) (writes int)) -> i64
+  (let* ((o (quiet (add-many (staged (boot nil nil nil)) 0 n))) (total (+ 64 (* 128 n)))
+         (whole (go o "CKPT_ASYNC_COMMIT 1"))
+         (q (go (with-world o (Mock-with-short (world o) 4096)) "CKPT_ASYNC_COMMIT 1")))
+    (+ (ck (cat "short writes of " (str n) " headers are exact")
+         (and (= (len (file q "t")) total) (equal (file q "t") (file whole "t"))))
+       (ck (cat "short writes of " (str n) " headers take one call per 4 KiB")
+         (and (= (calls whole 'host 'write) 1) (= (calls q 'host 'write) writes)))
+       (ck (cat "short writes of " (str n) " headers copy nothing")
+         (resumed-p (reverse (Mock-log (world q))) 0 total)))))
+(def- short-checks () -> i64 (+ (short-check 2000 63) (short-check 4000 126) (short-check 8000 251)))
+
+;; ---- Limits and registry ----
+(def- add-many ((o (c/Outcome Mock)) (i int) (n int)) -> (c/Outcome Mock)
+  (if (= i n) o (add-many (v/add! o (c/own-ref (sess o) 'job 1) (cat "t" (str i)) (c/own-ref (sess o) 'tensor (h 9)) 0
+                            0) (+ i 1) n)))
+(def- raises ((g (fn () any))) -> bool !try (eq (at (xa-try g) 0) 'err))
+(def- limit-checks () -> i64 !try
+  (let* ((o (staged (boot nil nil nil))) (full (add-many o 0 16384)) (m (world o)) (n 34359738368) (p 1099511627776)
+         (wide (with-world o (Mock-with-mem m (put (Mock-mem m) p (make-Region n "" 'phantom)))))
+         (wide (c/tensor-put wide (c/make-Tensor (h 11) 9 n n nil nil p 0)))
+         (packed (go wide "CKPT_ASYNC_ADD 1 all 32779")))
+    (+ (ck "16384 tensors fit" (and (ok full) (= (c/Outcome-value full) 16384)))
+       (ck "tensor 16385 does not" (let ((q (add-many full 16384 16385)))
+                                     (equal (c/Outcome-message q) "CKPT_ASYNC_ADD: tensor limit exceeded")))
+       (ck "a full table round trips" (let ((q (run-lines full '("CKPT_ASYNC_COMMIT 1" "CKPT_LOAD_OPEN t"))))
+                                        (and (= (len (file q "t")) 2097216)
+                                          (equal (say q "CKPT_LOAD_VERIFY 0") "verified 0"))))
+       (ck "32 GiB fits and one more byte does not" (fails packed "CKPT_ASYNC_ADD 1 more 32770"
+                                                      "ERR_INVALID_ARG CKPT_ASYNC_ADD: checkpoint byte size exceeds limit"))
+       (ck "a verb has one owner" (raises (lambda () -> any (k/ckpt-verbs (k/ckpt-verbs (map))))))
+       (ck "fourteen verbs are registered" (= (len (k/ckpt-verbs (map))) 14))
+       (ck "other verbs are left alone" (let ((r (ask (quiet o) "DIST_ABORT_EPOCH")))
+                                          (and (fx= (k/WireReply-status r) 0)
+                                            (null (Mock-log (world (k/WireReply-outcome r))))))))))
+;; Sum every group. alien-run and native builds print the same count.
+(def main () -> i64 !try
+  (+ (format-checks) (transcript-checks) (mode-checks) (trace-checks) (window-checks) (double-checks)
+    (lifecycle-checks) (history-checks) (backlog-checks) (short-checks) (atomic-checks) (begin-checks)
+     (gate-sets "fresh session" (boot t t t)) (gate-sets "busy session"
+                                                (stage (go (save (boot t t t) "g.ckpt" 1 nil) "CKPT_ASYNC_WAIT 1") "h"
+                                                  2 nil)) (capture-checks) (owner-checks) (address-checks)
+     (load-checks "device" (boot t t t) t) (load-checks "device without async" (boot t nil t) t)
+    (load-checks "host" (boot nil nil nil) nil) (open-checks) (hook-checks) (policy-checks) (teardown-checks)
+    (limit-checks)
+     (sweep-checks)))
+(def xa-cli-main () -> any (!io !try) (print (cat "CUDA_ASYNC_CKPT_TEST_PASS checks=" (str (main)))))
