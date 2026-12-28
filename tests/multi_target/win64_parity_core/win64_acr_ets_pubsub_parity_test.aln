@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_acr_ets_pubsub_parity_test.aln -- ETS, pub/sub and gen-server stress prints the
+;;; tests/multi_target/win64_parity_core/win64_acr_ets_pubsub_parity_test.aln -- ETS, pub/sub and gen-server stress prints the
 ;;; same bytes on Linux and Windows x64
 ;;; The actor programs in fixtures/win64_acr_ets_pubsub_parity put the sharded ETS tables, the pub/sub broker and the
 ;;; gen-server under far more actors than there are workers, then check answers that were worked out outside the programs:
@@ -13,7 +13,7 @@
 ;;; its race and crash program runs on Linux at both levels and on both schedules, while both Win64 builds must refuse it
 ;;; by the known missing runtime calls and write no object. The day the runtime grows a listener, that check fails and
 ;;; whoever lands it moves the program into the shared list.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_acr_ets_pubsub_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_acr_ets_pubsub_parity_test.aln [--no-skip]
 ;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a
 ;;; signal. Its header has the variables, the exit codes and when a missing tool is a skip. The Linux programs and the
 ;;; Win64 refusal always run, and the Windows objects are always compiled and checked.

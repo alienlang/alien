@@ -1,6 +1,6 @@
 ;;; tests/multi_target/fixtures/win64_acr_dead_hooks/live.aln -- the calls of dead.aln, alive, beside dead calls of the same hooks
 ;;; Every call here must reach its runtime routine, and removing the dead twin must not take the live one with it.
-;;; Usage: compile with alien --acr; the suite win64_parity/win64_acr_dead_hooks_parity_test.aln runs it on both targets.
+;;; Usage: compile with alien --acr; the suite win64_parity_core/win64_acr_dead_hooks_parity_test.aln runs it on both targets.
 
 (import acr_linear :as lin)
 (import acr_net :as net)

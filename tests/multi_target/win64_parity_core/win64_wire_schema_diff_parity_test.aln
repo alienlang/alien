@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_wire_schema_diff_parity_test.aln -- the wire, schema, configuration and
+;;; tests/multi_target/win64_parity_core/win64_wire_schema_diff_parity_test.aln -- the wire, schema, configuration and
 ;;; diff libraries print the same bytes on Linux and Windows x64
 ;;; The programs in fixtures/win64_wire_schema_diff_parity cover CBOR and MessagePack with their checked validators,
 ;;; Protocol Buffers wire and schema-guided messages, ASN.1 DER, PEM, Thrift Compact, FlatBuffers and the shared
@@ -10,7 +10,7 @@
 ;;; Byte-for-byte parity compares Linux at -O1 with Linux at -O2 and stock Windows at -O1 and -O2 to catch target or
 ;;; optimization differences, while known-answer assertions and library unit suites check for bugs shared by both targets.
 ;;; A tampered copy of a real reference output must not compare equal.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_wire_schema_diff_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_wire_schema_diff_parity_test.aln [--no-skip]
 ;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
 ;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
 ;;; objects are always compiled and checked.

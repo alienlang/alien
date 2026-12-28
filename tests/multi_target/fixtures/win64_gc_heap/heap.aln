@@ -1,5 +1,5 @@
 ;;; tests/multi_target/fixtures/win64_gc_heap/heap.aln -- runs the shared heap scenarios on one thread and prints a
-;;; checksum after each. platforms/win64_gc_arena_heap_parity_test.aln compares the output of every build.
+;;; checksum after each. win64_parity_core/win64_gc_arena_heap_parity_test.aln compares the output of every build.
 ;;; Usage: heap -- <scale> [checksum|exit|cut], or heap -- limit under a small ALIEN_MAX_HEAP. The three faults spoil
 ;;; the transcript, for the comparison's own test. Scale 0 is a quick run.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_crypto_tls_parity_test.aln -- crypto, random numbers and TLS on Linux and Win64
+;;; tests/multi_target/win64_parity_core/win64_crypto_tls_parity_test.aln -- crypto, random numbers and TLS on Linux and Win64
 ;;; Builds each program for both targets at -O1 and -O2. The Linux run proves the expected output, and given a linker
 ;;; and a runner the Win64 program must print the same. Programs:
 ;;; 1. fixtures/leaf_cabi/pc_win64_crypto_parity.aln: published vectors and digests over many sizes for SHA-256 and
@@ -22,7 +22,7 @@
 ;;; Only the Windows runs get a Wine prefix, and it is the one the harness chose; every other command has WINEPREFIX unset,
 ;;; so no compiler, linker or Linux program can inherit a caller's prefix. ALIEN_NO_SKIP counts on hosted CI too when it
 ;;; has one Windows tool, and CI on its own counts as well: only the lack of both a linker and a runner is a skip there.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_crypto_tls_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_crypto_tls_parity_test.aln [--no-skip]
 ;;; Env: the variables of the harness, plus JOBS (parallel processes, default half the cores and at most 8) and
 ;;; ALIEN_MT_JOBS (how many suites run-mt-ci runs at once; more than one caps this suite at two processes, JOBS included).
 

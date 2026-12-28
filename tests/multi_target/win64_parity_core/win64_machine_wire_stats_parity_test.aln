@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_machine_wire_stats_parity_test.aln -- the WebAssembly
+;;; tests/multi_target/win64_parity_core/win64_machine_wire_stats_parity_test.aln -- the WebAssembly
 ;;; machine, binary inspectors, capture framing, erasure coding and statistics print the same
 ;;; bytes on Linux and Windows x64
 ;;; Earlier suites already cover the compiler, codecs, data formats, storage, graphs, sketches,
@@ -22,7 +22,7 @@
 ;;; byte with Linux at -O2 and with a stock Windows program at -O1 and -O2, and the comparison
 ;;; itself must refuse damaged copies of each real reference output. No program reads a clock or
 ;;; a file, because every timestamp, seed and address in it is spelled out.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_machine_wire_stats_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_machine_wire_stats_parity_test.aln [--no-skip]
 ;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and
 ;;; cleans up, also after a signal. Its header has the variables, the exit codes and when a
 ;;; missing tool is a skip. The Linux programs always run, and the Windows objects are always

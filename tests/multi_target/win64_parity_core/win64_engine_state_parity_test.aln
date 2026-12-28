@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_engine_state_parity_test.aln -- the interpreter, query and
+;;; tests/multi_target/win64_parity_core/win64_engine_state_parity_test.aln -- the interpreter, query and
 ;;; client-state libraries print the same bytes on Linux and Windows x64
 ;;; The programs in fixtures/win64_engine_state_parity run the fuel-bounded JavaScript interpreter
 ;;; over a fixed page, AlienQL over columnar tables that include 4000 generated rows, the client
@@ -17,7 +17,7 @@
 ;;; is then compared byte for byte with Linux at -O2 and with a stock Windows program at both
 ;;; levels, and a damaged copy of every real transcript has to fail the same comparison the suite
 ;;; itself uses.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_engine_state_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_engine_state_parity_test.aln [--no-skip]
 ;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
 ;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
 ;;; objects are always compiled and checked.

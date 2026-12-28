@@ -1,11 +1,11 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_gc_arena_heap_parity_test.aln -- the heap behaves the same on Linux and Windows x64
+;;; tests/multi_target/win64_parity_core/win64_gc_arena_heap_parity_test.aln -- the heap behaves the same on Linux and Windows x64
 ;;; The programs in fixtures/win64_gc_heap allocate and drop gigabytes: waves of 180 MiB, objects over 16 MiB, deep and
 ;;; shared graphs, symbols, futures, arenas, raw memory pools, a full heap and, with --acr, actors that exchange messages
 ;;; while they collect. Each checks every survivor and prints checksums. All builds (stock, stock with a 64 KiB nursery,
 ;;; ACR; -O1 and -O2; Linux and Windows) must print the same bytes below a limit on heap and peak memory. A watcher also
 ;;; counts the address space of stock and ACR Windows programs after each of 20 rounds, which must not grow.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_gc_arena_heap_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_gc_arena_heap_parity_test.aln [--no-skip]
 ;;; win64_parity_harness.aln finds the tools, builds, links and runs, stops Wine and cleans up, also after a signal. Its header has
 ;;; the variables, the exit codes and when a missing tool is a skip. Without a runner or linker the Linux programs run on a smaller
 ;;; scale and the Windows objects are compiled and checked. Here a missing tool is also an error when a variable asks for another

@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/win64_parity/win64_db_wal_parity_test.aln -- AlienDB commits, recovers and reads
+;;; tests/multi_target/win64_parity_core/win64_db_wal_parity_test.aln -- AlienDB commits, recovers and reads
 ;;; back the same bytes on Linux and Windows x64, on a Windows drive
 ;;; The older storage suite compares the database codecs and opens a buffered database through Wine's Z:
 ;;; mapping of the host temporary directory. That leaves the part an application actually depends on
@@ -24,7 +24,7 @@
 ;;; compared byte for byte with Linux at -O2 and with a stock Windows program at -O1 and -O2. The shared
 ;;; harness in win64_parity_harness.aln finds the tools, checks the objects and programs, and cleans up
 ;;; its scratch directory and any private prefix after a signal. Its own test covers all of that.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_db_wal_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity_core/win64_db_wal_parity_test.aln [--no-skip]
 ;;; Env: as for the harness. Temporary files of the Windows programs go on drive C: too.
 
 (import sh :as sh)

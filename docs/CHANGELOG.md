@@ -273,7 +273,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   x86-64 and Wasm32 use packed SIMD for dot products, widening, and widening conversions.
 
 - **Windows ACR reads across many sockets:** A new parity suite,
-  [`win64_multi_socket_parity_test.aln`](../tests/multi_target/win64_parity/win64_multi_socket_parity_test.aln), checks one
+  [`win64_multi_socket_parity_test.aln`](../tests/multi_target/win64_parity_core/win64_multi_socket_parity_test.aln), checks one
   actor that holds up to 80 sockets while data and stream ends arrive on those it is not waiting on. Reads that timed out
   in such programs under Wine 11.22 came from a Wine defect that loses the event for an `accept`, not from the runtime.
 - **Standalone `export-c` and `ffi-callback` stack-range thread-context check (`--out-obj`):** `rt_lib_enter` now
