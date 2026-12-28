@@ -5,7 +5,7 @@
   (import leaf_obj_audit :as oa)
   (export find-root-up find-tool expected-leaf-names ios-targets host-target probe-san ensure-core-leaves
           mock-lib-obj mock-host-srcs prefix-paths c-span c-fn-body proto-lines leaf-targets audit-targets leaf-mutant-loop
-          run-raw check-elf-hi-bit-reject receipt-loop dead-strip-flag)
+          run-raw check-elf-hi-bit-reject dead-strip-flag)
 
   ;; Walk upward from `dir` looking for `lib/touch/am_ios_leaf_s.aln`.
   (def find-root-up ((dir (? str))) -> str (!fs-ro)
@@ -243,26 +243,4 @@
   (def c-fn-body ((text str) (head str)) -> str
     (c-span text head "\n}\n"))
 
-  ;; Substitute the two object getters and capture dispatch_async arguments in a one-turn C queue. Exercise the
-  ;; extracted loop with both injected failures and the live reconciler; a second outstanding retry is a test error.
-  (def receipt-loop ((host str)) -> str
-    (let* ((body (c-fn-body host "static void deliverReceipt("))
-           (a (s/replace-all body "vc.alienHost" "vc"))
-           (b (s/replace-all a "data.bytes" "data"))
-           (c (s/replace-all b "__weak " ""))
-           (d (s/replace-all c "dispatch_async(dispatch_get_main_queue(), ^{\n        deliverReceipt(" "enqueue("))
-           (e (s/replace-all d "\n      });" "")))
-      (cat
-        "typedef AmIosHost AMUIKitViewController; typedef const uint8_t NSData;\n"
-        "static struct Retry { AmIosHost *h; int kind; uint32_t id, ep; int32_t status; const uint8_t *p;\n"
-        "  uint16_t len; int flags; unsigned retries; } queued;\n"
-        "static int drains;\n"
-        "static void enqueue(AmIosHost *h, int kind, uint32_t id, uint32_t ep, int32_t status, const uint8_t *p,\n"
-        "                    uint16_t len, int flags, unsigned retries) {\n"
-        "  if (queued.h) abort();\n"
-        "  queued = (struct Retry){h,kind,id,ep,status,p,len,flags,retries};\n}\n"
-        (s/replace-all e "[vc dispatchCommittedEffects]" "++drains") "\n}\n"
-        "static void nextTurn(void) {\n"
-        "  struct Retry r=queued; queued.h=NULL;\n"
-        "  deliverReceipt(r.h,r.kind,r.id,r.ep,r.status,r.p,r.len,r.flags,r.retries);\n}\n")))
 )

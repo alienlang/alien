@@ -1,5 +1,4 @@
-/* Shared C ABI boundary for the Alien Touch tests. c11/touch_abi_check.aln
- * compares these compiler assertions against the table in c11/touch_abi.aln. */
+/* C ABI assertions checked against c11/touch_abi.aln by c11/touch_abi_check.aln. */
 #ifdef AM_TEST_WITH_POSIX
 #define _GNU_SOURCE
 #else
@@ -410,6 +409,7 @@ AmTFn am_t_fn(const char *name) {
     AM_T_FN(am_rd_u32, u32, const u8 *)
     AM_T_FN(am_wr_i64, void, u8 *, i64)
     AM_T_FN(am_rd_i64, i64, const u8 *)
+    AM_T_FN(am_arena_init, void, AmArena *, u8 *, size_t, u8)
     AM_T_FN(am_arena_alloc_raw, void *, AmArena *, size_t)
     AM_T_FN(am_arena_alloc_obj, AmObjHdr *, AmArena *, u8, u32)
     AM_T_FN(am_arena_alloc_obj_uninit, AmObjHdr *, AmArena *, u8, u32)
