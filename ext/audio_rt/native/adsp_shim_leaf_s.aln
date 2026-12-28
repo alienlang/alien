@@ -3,6 +3,79 @@
 ;;; Compiled via `--alien-s --hidden --allow-fp-simd -O2 --verify-ir` (unboxed f32/f64 leaves, zero libm).
 ;;; `--emit-header adsp_shim_leaf_s.h` generates the only C declaration of these leaves.
 
+;; Native layouts pinned by the C shims' sizeof and offsetof assertions.
+(struct-layout ShimGate
+  (word u32) (ready u32) (ever_opened u32))
+
+(struct-layout ShimStats
+  (callbacks_admitted u64) (callbacks_rejected_unready u64) (callbacks_rejected_closed u64)
+  (callbacks_rejected_held u64) (callbacks_oversized u64) (callbacks_bad_buffers u64)
+  (chunk_errors u64) (ts_discontinuities u64) (gap_frames_marked u64)
+  (frames_rendered u64) (restarts u64) (min_callback_frames u32) (max_callback_frames u32))
+
+(struct-layout ShimFifo
+  (buf u64) (cap_frames u32) (chans u32) (mask u32)
+  (wr_idx u32 :align 128) (rd_idx u32 :align 128))
+
+(struct-layout ShimAaInfo
+  (format u32) (sample_rate u32) (channel_count u32) (performance_mode i32)
+  (sharing_mode i32) (frames_per_burst i32) (buffer_capacity u32)
+  (buffer_size i32) (xrun_probe_result i32))
+
+(struct-layout ShimCaBuffer
+  (num_channels u32) (data_byte_size u32) (data u64))
+
+(struct-layout ShimAaCtx
+  (gate ShimGate) (teardown_req u32) (h_max u32) (speaker_chans u32)
+  (input_chans u32) (output_chans u32) (has_validity_bus u32)
+  (vt (array u64 18)) (slab u64) (max_frames u32) (sample_rate u32)
+  (zero_in_buf u64) (validity_buf u64) (planar_in_buf u64) (planar_out_buf u64)
+  (last_frame0_gap u32) (stats u64) (test_hook u64) (test_hook_user u64))
+
+(struct-layout ShimCaCtx
+  (gate ShimGate) (h_max u32) (speaker_chans u32) (input_chans u32)
+  (output_chans u32) (has_validity_bus u32) (sample_rate u32)
+  (vt (array u64 18)) (slab u64) (max_frames u32)
+  (zero_in_buf u64) (validity_buf u64) (extra_out_buf u64) (extra_out_chans u32)
+  (last_sample_time f64) (last_frames u32) (ts_baseline_valid u32)
+  (last_frame0_gap u32) (stats u64) (test_hook u64) (test_hook_user u64))
+
+(struct-layout ShimAaManager
+  (ops (array u64 8)) (prod_gate (array u32 2)) (stats ShimStats) (last_info ShimAaInfo)
+  (active_ctx u64) (active_stream u64) (retired_ctx u64) (slab u64)
+  (slab_bytes u32) (slab_align u32) (slab_mlocked i32) (h_max u32)
+  (speaker_chans u32) (has_validity_bus u32) (quiesce_timeout_ns u64)
+  (stop_wait_timeout_ns u64) (failed u32))
+
+(struct-layout ShimCaManager
+  (ops (array u64 4)) (prod_gate (array u32 2)) (stats ShimStats)
+  (active_ctx u64) (active_unit u64) (retired_ctx u64) (slab u64)
+  (slab_bytes u32) (slab_align u32) (slab_mlocked i32) (h_max u32)
+  (speaker_chans u32) (has_validity_bus u32) (quiesce_timeout_ns u64) (failed u32))
+
+(struct-layout ShimAaDuplexCtx
+  (gate ShimGate) (teardown_req u32) (h_max u32) (cap_chans u32) (far_chans u32)
+  (spk_chans u32) (send_chans u32) (input_capacity u32) (fifo_low_water u32) (fifo_high_water u32)
+  (vt (array u64 18)) (slab u64) (max_frames u32) (sample_rate u32)
+  (in_stream u64) (in_ops (array u64 4)) (cap_fifo u64) (far_fifo u64) (send_fifo u64)
+  (read_ilv_buf u64) (cap_ilv_buf u64) (cap_buf u64) (far_ilv_buf u64) (far_buf u64)
+  (val_buf u64) (spk_buf u64) (send_buf u64) (send_ilv_buf u64) (last_cap_fr u64)
+  (last_xrun_count i32) (have_xrun_baseline u32) (pending_next_gap u32) (has_last_cap_fr u32)
+  (stats u64) (acct u64) (test_hook u64) (test_hook_user u64))
+
+(struct-layout ShimCaDuplexCtx
+  (gate ShimGate) (h_max u32) (cap_chans u32) (far_chans u32) (spk_chans u32) (send_chans u32)
+  (sample_rate u32) (vt (array u64 18)) (slab u64) (max_frames u32)
+  (pull_capture u64) (pull_user u64) (far_fifo u64) (send_fifo u64)
+  (cap_buf u64) (far_buf u64) (far_ilv_buf u64) (val_buf u64) (send_buf u64) (send_ilv_buf u64)
+  (last_sample_time f64) (last_frames u32) (ts_baseline_valid u32) (last_frame0_valid u32)
+  (stats u64) (dstats u64))
+
+;; CoreAudio duplex telemetry record from adsp_coreaudio_duplex.h.
+(struct-layout ShimCaDuplexStats
+  (capture_pull_errors u64) (far_end_underflows u64) (send_drops u64)
+  (ts_discontinuities u64) (valid_frames u64) (invalid_frames u64))
+
 ;; Validate core AAudio/CoreAudio context dimensions and sample rate; returns 1 iff valid.
 (def adsp_s_sh_core_cfg_ok ((ci i64) (co i64) (spk i64) (has_val i64) (sr i64)) -> i64
   (if (or (<= sr 0) (< ci 0) (> ci 32) (< co 0) (> co 32) (<= spk 0) (> spk co)) (return 0))
@@ -22,9 +95,9 @@
 
 ;; Validate SPSC FIFO layout, occupancy (`wr_rd = wr|(rd<<32)`), and optional watermarks; returns 1 iff valid.
 (def adsp_s_sh_fifo_ok ((f (slice u8)) (chans i64) (wr_rd i64) (lo i64) (hi i64)) -> i64
-  (if (< (len f) 384) (return 0))
-  (let* ((buf i64 (load-u64 f 0)) (cap i64 (load-u32 f 8))
-         (fch i64 (load-u32 f 12)) (mask i64 (load-u32 f 16))
+  (if (< (len f) (sizeof ShimFifo)) (return 0))
+  (let* ((buf i64 (field-get ShimFifo buf f 0)) (cap i64 (field-get ShimFifo cap_frames f 0))
+         (fch i64 (field-get ShimFifo chans f 0)) (mask i64 (field-get ShimFifo mask f 0))
          (used i64 (bit-and (- (bit-and wr_rd 4294967295) (shr wr_rd 32)) 4294967295)))
     (if (or (= buf 0) (< cap 2) (!= (bit-and cap (- cap 1)) 0) (!= mask (- cap 1)) (!= fch chans)) (return 0))
     (if (or (u> used cap) (u> lo cap) (u> hi cap) (and (> hi 0) (u> lo hi))) (return 0))
@@ -43,9 +116,9 @@
 
 ;; Validate negotiated `struct adsp_aa_stream_info` (36 B) against `spk_chans` and `h_max`; returns 1 iff ok.
 (def adsp_s_sh_aa_stream_info_ok ((info (slice u8)) (spk_chans i64) (h_max i64)) -> i64
-  (if (< (len info) 36) (return 0))
-  (let ((fmt i64 (load-u32 info 0)) (sr i64 (load-u32 info 4))
-        (ch i64 (load-u32 info 8)) (bcap i64 (load-u32 info 24)))
+  (if (< (len info) (sizeof ShimAaInfo)) (return 0))
+  (let ((fmt i64 (field-get ShimAaInfo format info 0)) (sr i64 (field-get ShimAaInfo sample_rate info 0))
+        (ch i64 (field-get ShimAaInfo channel_count info 0)) (bcap i64 (field-get ShimAaInfo buffer_capacity info 0)))
     (if (or (!= fmt 2) (<= sr 0) (>= sr 2147483648) (!= ch spk_chans)
             (<= bcap 0) (>= bcap 2147483648) (> bcap h_max))
       (return 0))
@@ -82,11 +155,11 @@
   (let ((need i64 (shl frames 2)))
     (if (= mode 0)
       (progn
-        (if (or (!= num_bufs want_chans) (< want_chans 0) (< (len bufs) (shl want_chans 4))) (return -50))
+        (if (or (!= num_bufs want_chans) (< want_chans 0) (< (len bufs) (* want_chans (sizeof ShimCaBuffer)))) (return -50))
         (let ((c i64 0))
           (while (< c want_chans)
-            (let* ((off i64 (shl c 4)) (nc i64 (load-u32 bufs off))
-                   (bsz i64 (load-u32 bufs (+ off 4))) (dp i64 (load-u64 bufs (+ off 8))))
+            (let* ((off i64 (* c (sizeof ShimCaBuffer))) (nc i64 (field-get ShimCaBuffer num_channels bufs off))
+                   (bsz i64 (field-get ShimCaBuffer data_byte_size bufs off)) (dp i64 (field-get ShimCaBuffer data bufs off)))
               (if (or (!= nc 1) (= dp 0) (!= (bit-and dp 3) 0) (u< bsz need)) (return -50)))
             (set! c (+ c 1))))
         (return 0)))
@@ -94,11 +167,11 @@
       (progn
         (if (< num_bufs 0) (return 0))
         (if (<= want_chans 0) (return 1))
-        (if (or (< num_bufs want_chans) (< (len bufs) (shl want_chans 4))) (return 0))
+        (if (or (< num_bufs want_chans) (< (len bufs) (* want_chans (sizeof ShimCaBuffer)))) (return 0))
         (let ((c i64 0))
           (while (< c want_chans)
-            (let* ((off i64 (shl c 4)) (nc i64 (load-u32 bufs off))
-                   (bsz i64 (load-u32 bufs (+ off 4))) (dp i64 (load-u64 bufs (+ off 8))))
+            (let* ((off i64 (* c (sizeof ShimCaBuffer))) (nc i64 (field-get ShimCaBuffer num_channels bufs off))
+                   (bsz i64 (field-get ShimCaBuffer data_byte_size bufs off)) (dp i64 (field-get ShimCaBuffer data bufs off)))
               (if (or (!= nc 1) (= dp 0) (!= (bit-and dp 3) 0) (u< bsz need)) (return 0)))
             (set! c (+ c 1))))
         (return 1)))
@@ -109,8 +182,8 @@
            (mask i64 0) (c i64 0))
       (if (or (<= n 0) (<= frames 0)) (return 0))
       (while (< c n)
-        (let* ((off i64 (shl c 4)) (nc i64 (load-u32 bufs off))
-               (bsz i64 (load-u32 bufs (+ off 4))) (dp i64 (load-u64 bufs (+ off 8))))
+        (let* ((off i64 (* c (sizeof ShimCaBuffer))) (nc i64 (field-get ShimCaBuffer num_channels bufs off))
+               (bsz i64 (field-get ShimCaBuffer data_byte_size bufs off)) (dp i64 (field-get ShimCaBuffer data bufs off)))
           (if (and (= nc 1) (!= dp 0) (= (bit-and dp 3) 0) (u>= bsz need))
             (set! mask (bit-or mask (shl 1 c)))))
         (set! c (+ c 1)))
@@ -275,12 +348,12 @@
 ;; Record an AAudio callback validation error (1=oversized@32, otherwise bad buffers@40).
 (def- sh-aa-val-err ((st (slice u8 mut)) (ve i64)) -> i64
   (if (= ve 0) (return 0))
-  (return (call-leaf sh-stat-add st (if (= ve 1) 32 40) 1)))
+  (return (call-leaf sh-stat-add st (if (= ve 1) (offsetof ShimStats callbacks_oversized) (offsetof ShimStats callbacks_bad_buffers)) 1)))
 
 ;; Initialize struct adsp_gate at offset 0 in CLOSED state (word=C, ready=0, ever_opened=0);
 ;; the context is not shared yet, so plain stores precede the C release publication.
 (def- sh-gate-init ((s (slice u8 mut))) -> i64
-  (put-u32! s 0 2) (put-u32! s 4 0) (put-u32! s 8 0) (return 0))
+  (field-put! ShimGate word s 0 2) (field-put! ShimGate ready s 0 0) (field-put! ShimGate ever_opened s 0 0) (return 0))
 
 ;; Low 32 bits of a packed pair.
 (def- sh-lo ((x i64)) -> i64 (return (bit-and x 4294967295)))
@@ -288,95 +361,95 @@
 ;; Fill a zeroed struct adsp_aa_ctx (264 B): gate, dims, kernel vtable@40, slab and stats.
 ;; Pairs are h_max|speaker<<32, ci|co<<32, and has_validity|sample_rate<<32.
 (def adsp_s_sh_aa_ctx_init ((ctx (slice u8 mut)) (vt (slice u8)) (h_spk i64) (ci_co i64) (val_sr i64) (slab_addr i64) (max_fr i64) (stats_addr i64)) -> i64
-  (if (or (< (len ctx) 264) (< (len vt) 144)) (return -1))
+  (if (or (< (len ctx) (sizeof ShimAaCtx)) (< (len vt) (* (countof ShimAaCtx vt) (elem-sizeof ShimAaCtx vt)))) (return -1))
   (let ((_g i64 (call-leaf sh-gate-init ctx)))
-    (put-u32! ctx 12 0)
-    (put-u32! ctx 16 (call-leaf sh-lo h_spk)) (put-u32! ctx 20 (shr h_spk 32))
-    (put-u32! ctx 24 (call-leaf sh-lo ci_co)) (put-u32! ctx 28 (shr ci_co 32))
-    (put-u32! ctx 32 (if (!= (call-leaf sh-lo val_sr) 0) 1 0))
-    (slice-memmove! ctx 40 vt 0 144)
-    (put-u64! ctx 184 slab_addr) (put-u32! ctx 192 (call-leaf sh-lo max_fr))
-    (put-u32! ctx 196 (shr val_sr 32)) (put-u64! ctx 240 stats_addr)
+    (field-put! ShimAaCtx teardown_req ctx 0 0)
+    (field-put! ShimAaCtx h_max ctx 0 (call-leaf sh-lo h_spk)) (field-put! ShimAaCtx speaker_chans ctx 0 (shr h_spk 32))
+    (field-put! ShimAaCtx input_chans ctx 0 (call-leaf sh-lo ci_co)) (field-put! ShimAaCtx output_chans ctx 0 (shr ci_co 32))
+    (field-put! ShimAaCtx has_validity_bus ctx 0 (if (!= (call-leaf sh-lo val_sr) 0) 1 0))
+    (slice-memmove! ctx (offsetof ShimAaCtx vt) vt 0 (* (countof ShimAaCtx vt) (elem-sizeof ShimAaCtx vt)))
+    (field-put! ShimAaCtx slab ctx 0 slab_addr) (field-put! ShimAaCtx max_frames ctx 0 (call-leaf sh-lo max_fr))
+    (field-put! ShimAaCtx sample_rate ctx 0 (shr val_sr 32)) (field-put! ShimAaCtx stats ctx 0 stats_addr)
     (return 0)))
 
 ;; Fill a zeroed struct adsp_ca_ctx (280 B) with the same packs as the AAudio context,
 ;; including extra_out_chans@224 = channels_out - speaker_chans.
 (def adsp_s_sh_ca_ctx_init ((ctx (slice u8 mut)) (vt (slice u8)) (h_spk i64) (ci_co i64) (val_sr i64) (slab_addr i64) (max_fr i64) (stats_addr i64)) -> i64
-  (if (or (< (len ctx) 280) (< (len vt) 144)) (return -1))
+  (if (or (< (len ctx) (sizeof ShimCaCtx)) (< (len vt) (* (countof ShimCaCtx vt) (elem-sizeof ShimCaCtx vt)))) (return -1))
   (let ((_g i64 (call-leaf sh-gate-init ctx)))
-    (put-u32! ctx 12 (call-leaf sh-lo h_spk)) (put-u32! ctx 16 (shr h_spk 32))
-    (put-u32! ctx 20 (call-leaf sh-lo ci_co)) (put-u32! ctx 24 (shr ci_co 32))
-    (put-u32! ctx 28 (if (!= (call-leaf sh-lo val_sr) 0) 1 0))
-    (put-u32! ctx 32 (shr val_sr 32))
-    (slice-memmove! ctx 40 vt 0 144)
-    (put-u64! ctx 184 slab_addr) (put-u32! ctx 192 (call-leaf sh-lo max_fr))
-    (put-u32! ctx 224 (- (shr ci_co 32) (shr h_spk 32))) (put-u64! ctx 256 stats_addr)
+    (field-put! ShimCaCtx h_max ctx 0 (call-leaf sh-lo h_spk)) (field-put! ShimCaCtx speaker_chans ctx 0 (shr h_spk 32))
+    (field-put! ShimCaCtx input_chans ctx 0 (call-leaf sh-lo ci_co)) (field-put! ShimCaCtx output_chans ctx 0 (shr ci_co 32))
+    (field-put! ShimCaCtx has_validity_bus ctx 0 (if (!= (call-leaf sh-lo val_sr) 0) 1 0))
+    (field-put! ShimCaCtx sample_rate ctx 0 (shr val_sr 32))
+    (slice-memmove! ctx (offsetof ShimCaCtx vt) vt 0 (* (countof ShimCaCtx vt) (elem-sizeof ShimCaCtx vt)))
+    (field-put! ShimCaCtx slab ctx 0 slab_addr) (field-put! ShimCaCtx max_frames ctx 0 (call-leaf sh-lo max_fr))
+    (field-put! ShimCaCtx extra_out_chans ctx 0 (- (shr ci_co 32) (shr h_spk 32))) (field-put! ShimCaCtx stats ctx 0 stats_addr)
     (return 0)))
 
 ;; Zero struct adsp_aa_manager (288 B), copy platform ops@0 when present, and apply the
 ;; h_max|speaker<<32, validity, and timeout defaults; C then initializes the gates and stats.
 (def adsp_s_sh_aa_mgr_init ((mgr (slice u8 mut)) (ops (slice u8)) (h_spk i64) (has_val i64) (quiesce i64) (stop_wait i64)) -> i64
-  (if (< (len mgr) 288) (return -1))
-  (slice-memset! mgr 0 0 288)
-  (if (>= (len ops) 64) (slice-memmove! mgr 0 ops 0 64))
-  (put-u32! mgr 252 (if (> (call-leaf sh-lo h_spk) 0) (call-leaf sh-lo h_spk) 4096))
-  (put-u32! mgr 256 (shr h_spk 32))
-  (put-u32! mgr 260 (if (!= (call-leaf sh-lo has_val) 0) 1 0))
-  (put-u64! mgr 264 (if (!= quiesce 0) quiesce 500000000))
-  (put-u64! mgr 272 (if (!= stop_wait 0) stop_wait 1000000000))
+  (if (< (len mgr) (sizeof ShimAaManager)) (return -1))
+  (slice-memset! mgr 0 0 (sizeof ShimAaManager))
+  (if (>= (len ops) (* (countof ShimAaManager ops) (elem-sizeof ShimAaManager ops))) (slice-memmove! mgr (offsetof ShimAaManager ops) ops 0 (* (countof ShimAaManager ops) (elem-sizeof ShimAaManager ops))))
+  (field-put! ShimAaManager h_max mgr 0 (if (> (call-leaf sh-lo h_spk) 0) (call-leaf sh-lo h_spk) 4096))
+  (field-put! ShimAaManager speaker_chans mgr 0 (shr h_spk 32))
+  (field-put! ShimAaManager has_validity_bus mgr 0 (if (!= (call-leaf sh-lo has_val) 0) 1 0))
+  (field-put! ShimAaManager quiesce_timeout_ns mgr 0 (if (!= quiesce 0) quiesce 500000000))
+  (field-put! ShimAaManager stop_wait_timeout_ns mgr 0 (if (!= stop_wait 0) stop_wait 1000000000))
   (return 0))
 
 ;; Zero struct adsp_ca_manager (208 B), copy platform ops@0 when present, and apply the
 ;; h_max|speaker<<32, validity, and quiescence defaults; C then initializes the gates and stats.
 (def adsp_s_sh_ca_mgr_init ((mgr (slice u8 mut)) (ops (slice u8)) (h_spk i64) (has_val i64) (quiesce i64)) -> i64
-  (if (< (len mgr) 208) (return -1))
-  (slice-memset! mgr 0 0 208)
-  (if (>= (len ops) 32) (slice-memmove! mgr 0 ops 0 32))
-  (put-u32! mgr 180 (if (> (call-leaf sh-lo h_spk) 0) (call-leaf sh-lo h_spk) 4096))
-  (put-u32! mgr 184 (shr h_spk 32))
-  (put-u32! mgr 188 (if (!= (call-leaf sh-lo has_val) 0) 1 0))
-  (put-u64! mgr 192 (if (!= quiesce 0) quiesce 500000000))
+  (if (< (len mgr) (sizeof ShimCaManager)) (return -1))
+  (slice-memset! mgr 0 0 (sizeof ShimCaManager))
+  (if (>= (len ops) (* (countof ShimCaManager ops) (elem-sizeof ShimCaManager ops))) (slice-memmove! mgr (offsetof ShimCaManager ops) ops 0 (* (countof ShimCaManager ops) (elem-sizeof ShimCaManager ops))))
+  (field-put! ShimCaManager h_max mgr 0 (if (> (call-leaf sh-lo h_spk) 0) (call-leaf sh-lo h_spk) 4096))
+  (field-put! ShimCaManager speaker_chans mgr 0 (shr h_spk 32))
+  (field-put! ShimCaManager has_validity_bus mgr 0 (if (!= (call-leaf sh-lo has_val) 0) 1 0))
+  (field-put! ShimCaManager quiesce_timeout_ns mgr 0 (if (!= quiesce 0) quiesce 500000000))
   (return 0))
 
 ;; Zero struct adsp_aa_duplex_ctx (400 B) and fill gate, dims (cap|far<<8|spk<<16|send<<24),
 ;; watermarks, vtable@48, input ops@216, and pointers. ptrs is slab, in_stream, cap/far/send
 ;; FIFOs, stats, account; pairs are h_max|input_capacity<<32, low|high<<32, max_frames|rate<<32.
 (def adsp_s_sh_aa_dup_ctx_init ((ctx (slice u8 mut)) (vt (slice u8)) (in_ops (slice u8)) (ptrs (ptr u64)) (dims i64) (h_incap i64) (lo_hi i64) (mf_sr i64)) -> i64
-  (if (or (< (len ctx) 400) (< (len vt) 144) (< (len in_ops) 32) (ptr-null? ptrs)) (return -1))
-  (slice-memset! ctx 0 0 400)
+  (if (or (< (len ctx) (sizeof ShimAaDuplexCtx)) (< (len vt) (* (countof ShimAaDuplexCtx vt) (elem-sizeof ShimAaDuplexCtx vt))) (< (len in_ops) (* (countof ShimAaDuplexCtx in_ops) (elem-sizeof ShimAaDuplexCtx in_ops))) (ptr-null? ptrs)) (return -1))
+  (slice-memset! ctx 0 0 (sizeof ShimAaDuplexCtx))
   (let* ((_g i64 (call-leaf sh-gate-init ctx)) (h_max i64 (call-leaf sh-lo h_incap))
          (in_cap i64 (shr h_incap 32)))
-    (put-u32! ctx 16 h_max)
-    (put-u32! ctx 20 (bit-and dims 255)) (put-u32! ctx 24 (bit-and (shr dims 8) 255))
-    (put-u32! ctx 28 (bit-and (shr dims 16) 255)) (put-u32! ctx 32 (bit-and (shr dims 24) 255))
-    (put-u32! ctx 36 (if (> in_cap 0) in_cap h_max))
-    (put-u32! ctx 40 (call-leaf sh-lo lo_hi)) (put-u32! ctx 44 (shr lo_hi 32))
-    (slice-memmove! ctx 48 vt 0 144)
-    (put-u64! ctx 192 (ptr-load-u64 ptrs 0))
-    (put-u32! ctx 200 (call-leaf sh-lo mf_sr)) (put-u32! ctx 204 (shr mf_sr 32))
-    (put-u64! ctx 208 (ptr-load-u64 ptrs 1))
-    (slice-memmove! ctx 216 in_ops 0 32)
-    (put-u64! ctx 248 (ptr-load-u64 ptrs 2)) (put-u64! ctx 256 (ptr-load-u64 ptrs 3))
-    (put-u64! ctx 264 (ptr-load-u64 ptrs 4)) (put-u64! ctx 368 (ptr-load-u64 ptrs 5))
-    (put-u64! ctx 376 (ptr-load-u64 ptrs 6))
+    (field-put! ShimAaDuplexCtx h_max ctx 0 h_max)
+    (field-put! ShimAaDuplexCtx cap_chans ctx 0 (bit-and dims 255)) (field-put! ShimAaDuplexCtx far_chans ctx 0 (bit-and (shr dims 8) 255))
+    (field-put! ShimAaDuplexCtx spk_chans ctx 0 (bit-and (shr dims 16) 255)) (field-put! ShimAaDuplexCtx send_chans ctx 0 (bit-and (shr dims 24) 255))
+    (field-put! ShimAaDuplexCtx input_capacity ctx 0 (if (> in_cap 0) in_cap h_max))
+    (field-put! ShimAaDuplexCtx fifo_low_water ctx 0 (call-leaf sh-lo lo_hi)) (field-put! ShimAaDuplexCtx fifo_high_water ctx 0 (shr lo_hi 32))
+    (slice-memmove! ctx (offsetof ShimAaDuplexCtx vt) vt 0 (* (countof ShimAaDuplexCtx vt) (elem-sizeof ShimAaDuplexCtx vt)))
+    (field-put! ShimAaDuplexCtx slab ctx 0 (ptr-load-u64 ptrs 0))
+    (field-put! ShimAaDuplexCtx max_frames ctx 0 (call-leaf sh-lo mf_sr)) (field-put! ShimAaDuplexCtx sample_rate ctx 0 (shr mf_sr 32))
+    (field-put! ShimAaDuplexCtx in_stream ctx 0 (ptr-load-u64 ptrs 1))
+    (slice-memmove! ctx (offsetof ShimAaDuplexCtx in_ops) in_ops 0 (* (countof ShimAaDuplexCtx in_ops) (elem-sizeof ShimAaDuplexCtx in_ops)))
+    (field-put! ShimAaDuplexCtx cap_fifo ctx 0 (ptr-load-u64 ptrs 2)) (field-put! ShimAaDuplexCtx far_fifo ctx 0 (ptr-load-u64 ptrs 3))
+    (field-put! ShimAaDuplexCtx send_fifo ctx 0 (ptr-load-u64 ptrs 4)) (field-put! ShimAaDuplexCtx stats ctx 0 (ptr-load-u64 ptrs 5))
+    (field-put! ShimAaDuplexCtx acct ctx 0 (ptr-load-u64 ptrs 6))
     (return 0)))
 
 ;; Zero struct adsp_ca_duplex_ctx (320 B) and fill gate, dims (cap|far<<8|spk<<16|send<<24),
 ;; vtable@40, and pointers. ptrs is slab, pull_capture, pull_user, far/send FIFOs, stats,
 ;; duplex stats; the pair is h_max|max_frames<<32 beside the sample rate.
 (def adsp_s_sh_ca_dup_ctx_init ((ctx (slice u8 mut)) (vt (slice u8)) (ptrs (ptr u64)) (dims i64) (h_mf i64) (sr i64)) -> i64
-  (if (or (< (len ctx) 320) (< (len vt) 144) (ptr-null? ptrs)) (return -1))
-  (slice-memset! ctx 0 0 320)
+  (if (or (< (len ctx) (sizeof ShimCaDuplexCtx)) (< (len vt) (* (countof ShimCaDuplexCtx vt) (elem-sizeof ShimCaDuplexCtx vt))) (ptr-null? ptrs)) (return -1))
+  (slice-memset! ctx 0 0 (sizeof ShimCaDuplexCtx))
   (let ((_g i64 (call-leaf sh-gate-init ctx)))
-    (put-u32! ctx 12 (call-leaf sh-lo h_mf))
-    (put-u32! ctx 16 (bit-and dims 255)) (put-u32! ctx 20 (bit-and (shr dims 8) 255))
-    (put-u32! ctx 24 (bit-and (shr dims 16) 255)) (put-u32! ctx 28 (bit-and (shr dims 24) 255))
-    (put-u32! ctx 32 (call-leaf sh-lo sr))
-    (slice-memmove! ctx 40 vt 0 144)
-    (put-u64! ctx 184 (ptr-load-u64 ptrs 0)) (put-u32! ctx 192 (shr h_mf 32))
-    (put-u64! ctx 200 (ptr-load-u64 ptrs 1)) (put-u64! ctx 208 (ptr-load-u64 ptrs 2))
-    (put-u64! ctx 216 (ptr-load-u64 ptrs 3)) (put-u64! ctx 224 (ptr-load-u64 ptrs 4))
-    (put-u64! ctx 304 (ptr-load-u64 ptrs 5)) (put-u64! ctx 312 (ptr-load-u64 ptrs 6))
+    (field-put! ShimCaDuplexCtx h_max ctx 0 (call-leaf sh-lo h_mf))
+    (field-put! ShimCaDuplexCtx cap_chans ctx 0 (bit-and dims 255)) (field-put! ShimCaDuplexCtx far_chans ctx 0 (bit-and (shr dims 8) 255))
+    (field-put! ShimCaDuplexCtx spk_chans ctx 0 (bit-and (shr dims 16) 255)) (field-put! ShimCaDuplexCtx send_chans ctx 0 (bit-and (shr dims 24) 255))
+    (field-put! ShimCaDuplexCtx sample_rate ctx 0 (call-leaf sh-lo sr))
+    (slice-memmove! ctx (offsetof ShimCaDuplexCtx vt) vt 0 (* (countof ShimCaDuplexCtx vt) (elem-sizeof ShimCaDuplexCtx vt)))
+    (field-put! ShimCaDuplexCtx slab ctx 0 (ptr-load-u64 ptrs 0)) (field-put! ShimCaDuplexCtx max_frames ctx 0 (shr h_mf 32))
+    (field-put! ShimCaDuplexCtx pull_capture ctx 0 (ptr-load-u64 ptrs 1)) (field-put! ShimCaDuplexCtx pull_user ctx 0 (ptr-load-u64 ptrs 2))
+    (field-put! ShimCaDuplexCtx far_fifo ctx 0 (ptr-load-u64 ptrs 3)) (field-put! ShimCaDuplexCtx send_fifo ctx 0 (ptr-load-u64 ptrs 4))
+    (field-put! ShimCaDuplexCtx stats ctx 0 (ptr-load-u64 ptrs 5)) (field-put! ShimCaDuplexCtx dstats ctx 0 (ptr-load-u64 ptrs 6))
     (return 0)))
 
 ;; Act on the C gate decision (0=admitted, 1=held, 2=closed) for the AAudio core callback:
@@ -384,22 +457,22 @@
 ;; fr_spk is valid frames (0 on a validation error) | speaker_chans<<32.
 (def adsp_s_sh_aa_cb_gate ((st (slice u8 mut)) (audio (ptr u32 mut)) (dec i64) (ve i64) (fr_spk i64)) -> i64
   (if (= dec 1)
-    (let* ((_a i64 (call-leaf sh-stat-add st 24 1)) (_b i64 (call-leaf sh-aa-val-err st ve)))
+    (let* ((_a i64 (call-leaf sh-stat-add st (offsetof ShimStats callbacks_rejected_held) 1)) (_b i64 (call-leaf sh-aa-val-err st ve)))
       (return 1)))
   (if (= dec 2)
-    (let ((_a i64 (call-leaf sh-stat-add st 16 1)))
+    (let ((_a i64 (call-leaf sh-stat-add st (offsetof ShimStats callbacks_rejected_closed) 1)))
       (if (!= ve 0) (let ((_b i64 (call-leaf sh-aa-val-err st ve))) (return 1)))
       (let ((_z i64 (call-leaf adsp_s_sh_zero_u32 audio 0 (* (call-leaf sh-lo fr_spk) (shr fr_spk 32)))))
         (return 2))))
-  (let ((_a i64 (call-leaf sh-stat-add st 0 1))) (return 0)))
+  (let ((_a i64 (call-leaf sh-stat-add st (offsetof ShimStats callbacks_admitted) 1))) (return 0)))
 
 ;; Act on the C gate decision for the AAudio duplex callback, whose admitted counter is
 ;; recorded only after rendering and whose rejects do not record the validation error.
 ;; Returns 0=proceed, 1=stop, 2=continue; fr_spk is num_frames clamped at 0 | speaker<<32.
 (def adsp_s_sh_aa_dup_cb_gate ((st (slice u8 mut)) (audio (ptr u32 mut)) (dec i64) (ve i64) (fr_spk i64)) -> i64
-  (if (= dec 1) (let ((_a i64 (call-leaf sh-stat-add st 24 1))) (return 1)))
+  (if (= dec 1) (let ((_a i64 (call-leaf sh-stat-add st (offsetof ShimStats callbacks_rejected_held) 1))) (return 1)))
   (if (= dec 2)
-    (let ((_a i64 (call-leaf sh-stat-add st 16 1)))
+    (let ((_a i64 (call-leaf sh-stat-add st (offsetof ShimStats callbacks_rejected_closed) 1)))
       (if (!= ve 0) (return 1))
       (let ((_z i64 (call-leaf adsp_s_sh_zero_u32 audio 0 (* (call-leaf sh-lo fr_spk) (shr fr_spk 32)))))
         (return 2))))
@@ -409,24 +482,24 @@
 ;; their data pointers. Returns 0=proceed, 1=held, 2=closed oversized, 3=closed bad, 4=closed ok.
 (def adsp_s_sh_ca_cb_gate ((st (slice u8 mut)) (dec i64) (oversized i64) (val_err i64)) -> i64
   (if (= dec 1)
-    (let ((_a i64 (call-leaf sh-stat-add st 24 1)))
-      (let ((_b i64 (call-leaf sh-stat-add st (if (!= oversized 0) 32 40)
+    (let ((_a i64 (call-leaf sh-stat-add st (offsetof ShimStats callbacks_rejected_held) 1)))
+      (let ((_b i64 (call-leaf sh-stat-add st (if (!= oversized 0) (offsetof ShimStats callbacks_oversized) (offsetof ShimStats callbacks_bad_buffers))
                                (if (or (!= oversized 0) (!= val_err 0)) 1 0))))
         (return 1))))
   (if (= dec 2)
-    (let ((_a i64 (call-leaf sh-stat-add st 16 1)))
-      (if (!= oversized 0) (let ((_b i64 (call-leaf sh-stat-add st 32 1))) (return 2)))
-      (if (!= val_err 0) (let ((_b i64 (call-leaf sh-stat-add st 40 1))) (return 3)))
+    (let ((_a i64 (call-leaf sh-stat-add st (offsetof ShimStats callbacks_rejected_closed) 1)))
+      (if (!= oversized 0) (let ((_b i64 (call-leaf sh-stat-add st (offsetof ShimStats callbacks_oversized) 1))) (return 2)))
+      (if (!= val_err 0) (let ((_b i64 (call-leaf sh-stat-add st (offsetof ShimStats callbacks_bad_buffers) 1))) (return 3)))
       (return 4)))
-  (let ((_a i64 (call-leaf sh-stat-add st 0 1))) (return 0)))
+  (let ((_a i64 (call-leaf sh-stat-add st (offsetof ShimStats callbacks_admitted) 1))) (return 0)))
 
 ;; Record telemetry for the CoreAudio duplex gate decision, whose admitted counter is
 ;; recorded only after rendering. Returns 0=proceed, 1=held, 2=closed too many,
 ;; 3=closed bad, 4=closed ok; val_err uses the CoreAudio OSStatus values.
 (def adsp_s_sh_ca_dup_cb_gate ((st (slice u8 mut)) (dec i64) (val_err i64)) -> i64
-  (if (= dec 1) (let ((_a i64 (call-leaf sh-stat-add st 24 1))) (return 1)))
+  (if (= dec 1) (let ((_a i64 (call-leaf sh-stat-add st (offsetof ShimStats callbacks_rejected_held) 1))) (return 1)))
   (if (= dec 2)
-    (let ((_a i64 (call-leaf sh-stat-add st 16 1)))
+    (let ((_a i64 (call-leaf sh-stat-add st (offsetof ShimStats callbacks_rejected_closed) 1)))
       (if (= val_err -10874) (return 2))
       (return (if (!= val_err 0) 3 4))))
   (return 0))
@@ -448,75 +521,75 @@
           ((!= gap 0) 2)
           (t 1))))
     (if (>= (len ctx) (+ last_off 4)) (put-u32! ctx last_off gap))
-    (let ((_a i64 (call-leaf sh-stat-add st 64 gap))) (return gap))))
+    (let ((_a i64 (call-leaf sh-stat-add st (offsetof ShimStats gap_frames_marked) gap))) (return gap))))
 
 ;; Prepare one planar AAudio core chunk: deinterleave usable capture or point at zeros,
 ;; then fill input (with validity last) and output channel tables from the context.
 ;; off_chunk is frame offset | chunk<<32.
 (def adsp_s_sh_aa_chunk_prep ((ctx (slice u8)) (in_ptrs (ptr u64 mut)) (out_ptrs (ptr u64 mut)) (planar_in (ptr u32 mut)) (in_inter (ptr u32)) (off_chunk i64) (cap_ok i64)) -> i64
-  (if (< (len ctx) 264) (return -1))
-  (let* ((h_max i64 (load-u32 ctx 16)) (ci i64 (load-u32 ctx 24)) (co i64 (load-u32 ctx 28))
-         (has i64 (load-u32 ctx 32)) (audio_in i64 (if (!= has 0) (- ci 1) ci))
+  (if (< (len ctx) (sizeof ShimAaCtx)) (return -1))
+  (let* ((h_max i64 (field-get ShimAaCtx h_max ctx 0)) (ci i64 (field-get ShimAaCtx input_chans ctx 0)) (co i64 (field-get ShimAaCtx output_chans ctx 0))
+         (has i64 (field-get ShimAaCtx has_validity_bus ctx 0)) (audio_in i64 (if (!= has 0) (- ci 1) ci))
          (off i64 (call-leaf sh-lo off_chunk)) (chunk i64 (shr off_chunk 32)))
     (if (> audio_in 0)
       (if (!= cap_ok 0)
         (progn
           (call-leaf adsp_s_sh_deinterleave planar_in in_inter
                      (bit-or audio_in (shl h_max 32)) (bit-or chunk (shl off 32)))
-          (call-leaf adsp_s_sh_fill_ptrs in_ptrs (load-u64 ctx 216) audio_in (* h_max 4) 0))
-        (call-leaf adsp_s_sh_fill_ptrs in_ptrs (load-u64 ctx 200) audio_in 0 0)))
-    (if (!= has 0) (ptr-put-u64! in_ptrs audio_in (+ (load-u64 ctx 208) (* off 4))))
-    (return (call-leaf adsp_s_sh_fill_ptrs out_ptrs (load-u64 ctx 224) co (* h_max 4) 0))))
+          (call-leaf adsp_s_sh_fill_ptrs in_ptrs (field-get ShimAaCtx planar_in_buf ctx 0) audio_in (* h_max 4) 0))
+        (call-leaf adsp_s_sh_fill_ptrs in_ptrs (field-get ShimAaCtx zero_in_buf ctx 0) audio_in 0 0)))
+    (if (!= has 0) (ptr-put-u64! in_ptrs audio_in (+ (field-get ShimAaCtx validity_buf ctx 0) (* off 4))))
+    (return (call-leaf adsp_s_sh_fill_ptrs out_ptrs (field-get ShimAaCtx planar_out_buf ctx 0) co (* h_max 4) 0))))
 
 ;; Fill CoreAudio core channel tables for one chunk from 16-byte buffer descriptors,
 ;; using zeros for input channels outside in_mask and scratch for non-speaker outputs.
 ;; off_mask is frame offset | in_mask<<32; an absent input list has length 0.
 (def adsp_s_sh_ca_chunk_ptrs ((ctx (slice u8)) (in_bufs (slice u8)) (io_bufs (slice u8)) (in_ptrs (ptr u64 mut)) (out_ptrs (ptr u64 mut)) (off_mask i64)) -> i64
-  (if (< (len ctx) 280) (return -1))
-  (let* ((h_max i64 (load-u32 ctx 12)) (spk i64 (load-u32 ctx 16)) (ci i64 (load-u32 ctx 20))
-         (co i64 (load-u32 ctx 24)) (has i64 (load-u32 ctx 28))
+  (if (< (len ctx) (sizeof ShimCaCtx)) (return -1))
+  (let* ((h_max i64 (field-get ShimCaCtx h_max ctx 0)) (spk i64 (field-get ShimCaCtx speaker_chans ctx 0)) (ci i64 (field-get ShimCaCtx input_chans ctx 0))
+         (co i64 (field-get ShimCaCtx output_chans ctx 0)) (has i64 (field-get ShimCaCtx has_validity_bus ctx 0))
          (audio_in i64 (if (!= has 0) (- ci 1) ci))
          (off i64 (call-leaf sh-lo off_mask)) (mask i64 (shr off_mask 32)) (c i64 0))
     (while (< c audio_in)
       (ptr-put-u64! in_ptrs c
                     (if (!= (bit-and mask (shl 1 c)) 0)
-                      (+ (load-u64 in_bufs (+ (* c 16) 8)) (* off 4))
-                      (load-u64 ctx 200)))
+                      (+ (field-get ShimCaBuffer data in_bufs (* c (sizeof ShimCaBuffer))) (* off 4))
+                      (field-get ShimCaCtx zero_in_buf ctx 0)))
       (set! c (+ c 1)))
-    (if (!= has 0) (ptr-put-u64! in_ptrs audio_in (+ (load-u64 ctx 208) (* off 4))))
+    (if (!= has 0) (ptr-put-u64! in_ptrs audio_in (+ (field-get ShimCaCtx validity_buf ctx 0) (* off 4))))
     (set! c 0)
     (while (< c spk)
-      (ptr-put-u64! out_ptrs c (+ (load-u64 io_bufs (+ (* c 16) 8)) (* off 4)))
+      (ptr-put-u64! out_ptrs c (+ (field-get ShimCaBuffer data io_bufs (* c (sizeof ShimCaBuffer))) (* off 4)))
       (set! c (+ c 1)))
     (if (> co spk)
-      (call-leaf adsp_s_sh_fill_ptrs out_ptrs (+ (load-u64 ctx 216) (* off 4))
+      (call-leaf adsp_s_sh_fill_ptrs out_ptrs (+ (field-get ShimCaCtx extra_out_buf ctx 0) (* off 4))
                  (- co spk) (* h_max 4) spk))
     (return 0)))
 
 ;; Fill the five-bus AAudio duplex channel tables at frame done from the context scratch.
 (def adsp_s_sh_aa_dup_chunk_ptrs ((ctx (slice u8)) (in_ptrs (ptr u64 mut)) (out_ptrs (ptr u64 mut)) (done i64)) -> i64
-  (if (< (len ctx) 400) (return -1))
-  (let* ((stride i64 (* (load-u32 ctx 16) 4)) (cap i64 (load-u32 ctx 20)) (far i64 (load-u32 ctx 24))
-         (spk i64 (load-u32 ctx 28)) (snd i64 (load-u32 ctx 32)) (b i64 (* done 4))
-         (_a i64 (call-leaf adsp_s_sh_fill_ptrs in_ptrs (+ (load-u64 ctx 288) b) cap stride 0))
-         (_c i64 (call-leaf adsp_s_sh_fill_ptrs in_ptrs (+ (load-u64 ctx 304) b) far stride cap))
-         (_d i64 (call-leaf adsp_s_sh_fill_ptrs out_ptrs (+ (load-u64 ctx 320) b) spk stride 0))
-         (_e i64 (call-leaf adsp_s_sh_fill_ptrs out_ptrs (+ (load-u64 ctx 328) b) snd stride spk)))
-    (ptr-put-u64! in_ptrs (+ cap far) (+ (load-u64 ctx 312) b))
+  (if (< (len ctx) (sizeof ShimAaDuplexCtx)) (return -1))
+  (let* ((stride i64 (* (field-get ShimAaDuplexCtx h_max ctx 0) 4)) (cap i64 (field-get ShimAaDuplexCtx cap_chans ctx 0)) (far i64 (field-get ShimAaDuplexCtx far_chans ctx 0))
+         (spk i64 (field-get ShimAaDuplexCtx spk_chans ctx 0)) (snd i64 (field-get ShimAaDuplexCtx send_chans ctx 0)) (b i64 (* done 4))
+         (_a i64 (call-leaf adsp_s_sh_fill_ptrs in_ptrs (+ (field-get ShimAaDuplexCtx cap_buf ctx 0) b) cap stride 0))
+         (_c i64 (call-leaf adsp_s_sh_fill_ptrs in_ptrs (+ (field-get ShimAaDuplexCtx far_buf ctx 0) b) far stride cap))
+         (_d i64 (call-leaf adsp_s_sh_fill_ptrs out_ptrs (+ (field-get ShimAaDuplexCtx spk_buf ctx 0) b) spk stride 0))
+         (_e i64 (call-leaf adsp_s_sh_fill_ptrs out_ptrs (+ (field-get ShimAaDuplexCtx send_buf ctx 0) b) snd stride spk)))
+    (ptr-put-u64! in_ptrs (+ cap far) (+ (field-get ShimAaDuplexCtx val_buf ctx 0) b))
     (return 0)))
 
 ;; Fill the five-bus CoreAudio duplex tables at frame done; speaker channels come from
 ;; the 16-byte output buffer descriptors and the rest from context scratch.
 (def adsp_s_sh_ca_dup_chunk_ptrs ((ctx (slice u8)) (io_bufs (slice u8)) (in_ptrs (ptr u64 mut)) (out_ptrs (ptr u64 mut)) (done i64)) -> i64
-  (if (< (len ctx) 320) (return -1))
-  (let* ((stride i64 (* (load-u32 ctx 12) 4)) (cap i64 (load-u32 ctx 16)) (far i64 (load-u32 ctx 20))
-         (spk i64 (load-u32 ctx 24)) (snd i64 (load-u32 ctx 28)) (b i64 (* done 4)) (c i64 0)
-         (_a i64 (call-leaf adsp_s_sh_fill_ptrs in_ptrs (+ (load-u64 ctx 232) b) cap stride 0))
-         (_d i64 (call-leaf adsp_s_sh_fill_ptrs in_ptrs (+ (load-u64 ctx 240) b) far stride cap))
-         (_e i64 (call-leaf adsp_s_sh_fill_ptrs out_ptrs (+ (load-u64 ctx 264) b) snd stride spk)))
-    (ptr-put-u64! in_ptrs (+ cap far) (+ (load-u64 ctx 256) b))
+  (if (< (len ctx) (sizeof ShimCaDuplexCtx)) (return -1))
+  (let* ((stride i64 (* (field-get ShimCaDuplexCtx h_max ctx 0) 4)) (cap i64 (field-get ShimCaDuplexCtx cap_chans ctx 0)) (far i64 (field-get ShimCaDuplexCtx far_chans ctx 0))
+         (spk i64 (field-get ShimCaDuplexCtx spk_chans ctx 0)) (snd i64 (field-get ShimCaDuplexCtx send_chans ctx 0)) (b i64 (* done 4)) (c i64 0)
+         (_a i64 (call-leaf adsp_s_sh_fill_ptrs in_ptrs (+ (field-get ShimCaDuplexCtx cap_buf ctx 0) b) cap stride 0))
+         (_d i64 (call-leaf adsp_s_sh_fill_ptrs in_ptrs (+ (field-get ShimCaDuplexCtx far_buf ctx 0) b) far stride cap))
+         (_e i64 (call-leaf adsp_s_sh_fill_ptrs out_ptrs (+ (field-get ShimCaDuplexCtx send_buf ctx 0) b) snd stride spk)))
+    (ptr-put-u64! in_ptrs (+ cap far) (+ (field-get ShimCaDuplexCtx val_buf ctx 0) b))
     (while (< c spk)
-      (ptr-put-u64! out_ptrs c (+ (load-u64 io_bufs (+ (* c 16) 8)) b))
+      (ptr-put-u64! out_ptrs c (+ (field-get ShimCaBuffer data io_bufs (* c (sizeof ShimCaBuffer))) b))
       (set! c (+ c 1)))
     (return 0)))
 
@@ -557,17 +630,17 @@
 ;; Count valid and invalid frames in a rendered CoreAudio duplex block into duplex
 ;; stats (valid@32, invalid@40) when present.
 (def adsp_s_sh_ca_dup_send_acct ((val (ptr u32)) (dstats (slice u8 mut)) (done i64)) -> i64
-  (if (< (len dstats) 48) (return 0))
+  (if (< (len dstats) (sizeof ShimCaDuplexStats)) (return 0))
   (let* ((vf i64 (call-leaf adsp_s_sh_val_count val done))
-         (_a i64 (call-leaf sh-stat-add dstats 32 vf)))
-    (return (call-leaf sh-stat-add dstats 40 (- done vf)))))
+         (_a i64 (call-leaf sh-stat-add dstats (offsetof ShimCaDuplexStats valid_frames) vf)))
+    (return (call-leaf sh-stat-add dstats (offsetof ShimCaDuplexStats invalid_frames) (- done vf)))))
 
 ;; Fill the fallback struct adsp_aa_stream_info (36 B, already zeroed by C) used when
 ;; no platform open operation exists: PCM float, requested rate and channels, and a
 ;; buffer capacity capped at 512 frames. req_spk is requested rate|speaker<<32.
 (def adsp_s_sh_aa_default_info ((info (slice u8 mut)) (req_spk i64) (h_max i64)) -> i64
-  (if (< (len info) 36) (return -1))
-  (put-u32! info 0 2) (put-u32! info 4 (call-leaf sh-lo req_spk))
-  (put-u32! info 8 (shr req_spk 32))
-  (put-u32! info 24 (if (< h_max 512) h_max 512))
+  (if (< (len info) (sizeof ShimAaInfo)) (return -1))
+  (field-put! ShimAaInfo format info 0 2) (field-put! ShimAaInfo sample_rate info 0 (call-leaf sh-lo req_spk))
+  (field-put! ShimAaInfo channel_count info 0 (shr req_spk 32))
+  (field-put! ShimAaInfo buffer_capacity info 0 (if (< h_max 512) h_max 512))
   (return 0))

@@ -11,6 +11,8 @@
 ;;; Prints 0 on pass. The direct oracle needs QEMU; Clang is used only for the C API header audit.
 
 (import result :as res)
+(import audio_rt_host_helpers :only (repo-root))
+(import audio_rt_test_helpers :only (hex32 hex64))
 (import bridges.a64_neon_entry :as entry)
 (import sh :as sh)
 (import str :as s)
@@ -31,25 +33,6 @@
 ;; Unwrap lowered graph.
 (def- must-lower ((g gr/Graph)) -> sc/Program
   (match (lw/lower-graph g) ((res/Ok p) p) ((res/Err m) (error m))))
-
-;; Resolve repository root.
-(def- repo-root () -> str (!fs-ro !exec)
-  (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
-    (if (and (not (null e)) (not (equal e ""))) e (or (sh/cwd) "."))))
-
-;; Format 32-bit unsigned integer as 8-char lowercase hex.
-(def- hex32 ((u i64)) -> str
-  (let* ((hx "0123456789abcdef")
-         (d (lambda ((sh i64)) -> str (let ((v (fxand (fxshr u sh) 15))) (sub hx v (fx+ v 1))))))
-    (cat (d 28) (d 24) (d 20) (d 16) (d 12) (d 8) (d 4) (d 0))))
-
-;; Format exact 64-bit unsigned integer as 16-char lowercase hex.
-(def- hex64 ((u int)) -> str
-  (let* ((lo-i (mod u 4294967296))
-         (hi-i (mod (/ (- u lo-i) 4294967296) 4294967296))
-         (lo (if (fixnump lo-i) lo-i 0))
-         (hi (if (fixnump hi-i) hi-i 0)))
-    (cat (hex32 hi) (hex32 lo))))
 
 ;; Deterministic rational signal matching the Typed Alien-S oracle.
 (def- clean-sig ((n i64) (off i64) (i i64) (acc (list f64))) -> (list f64)
@@ -1034,7 +1017,7 @@
             ((res/Ok elf-bs)
              (progn (write-file (sh/path-join tdir (cat nm ".h")) hdr) elf-bs)))))))))
 
-;; Preinclude the generated C API headers together, as the old native entry did.
+;; Preinclude all generated C API headers in the same translation unit.
 (def- header-args ((tdir str) (prefixes (list str))) -> (list str)
   (if (null prefixes) nil
     (cons "-include" (cons (sh/path-join tdir (cat (car prefixes) ".h"))
@@ -1046,7 +1029,7 @@
         ((s/contains ast (cat " " (car names) " '")) (missing-declaration ast (cdr names)))
         (t (car names))))
 
-;; Syntax-check the actual C API headers and require all declarations the C launcher referenced.
+;; Syntax-check the generated C API headers and verify the required kernel declarations.
 (def- check-neon-headers ((root str) (tdir str)) -> str (!io !exec !fs-ro)
   (if-some (cc (sh/which "clang"))
     (let* ((prefixes (entry/kernel-prefixes))
@@ -1075,21 +1058,20 @@
        (print-err (cat "[FAIL] a64_oracle mismatch at line " (str i) ":\n  got : " (car got) "\n  want: " (car want)))
        (compare-lines (cdr got) (cdr want) (fx+ i 1) (fx+ errs 1))))))
 
-;; Locate `qemu-aarch64` on PATH or `$HOME/bin`.
+;; Locate dynamic or static QEMU, with the legacy `$HOME/bin` fallback.
 (def- find-qemu () -> (? str) (!fs-ro !exec)
-  (let* ((q1 (or (sh/which "qemu-aarch64") ""))
-         (q2 (or (sh/which "qemu-aarch64-static") ""))
-         (home (or (sh/getenv "HOME") ""))
-         (hq (if (equal home "") "" (sh/path-join home "bin/qemu-aarch64"))))
-    (cond
-      ((not (equal q1 "")) q1)
-      ((not (equal q2 "")) q2)
-      ((and (not (equal hq "")) (sh/file-p hq)) hq)
-      (t nil))))
+  (or (sh/find-qemu-aarch64)
+      (let* ((home (or (sh/getenv "HOME") ""))
+             (path (if (equal home "") "" (sh/path-join home "bin/qemu-aarch64"))))
+        (if (and (not (equal path "")) (sh/file-p path)) path nil))))
 
 ;; Pack layout offsets as little-endian u64 words for `--embed-blob`.
 (def- pack-u64s ((xs (list i64)) (sb !strbuf)) -> !strbuf
   (if (null xs) sb (pack-u64s (cdr xs) (strbuf-push-u64! sb (car xs)))))
+
+;; Serialize the layout offsets used by the clean driver and the layout fault.
+(def- pack-offsets ((offsets (list i64))) -> str
+  (strbuf-to-str (pack-u64s offsets (strbuf-new (fx* 8 (len offsets))))))
 
 ;; Compile the Typed Alien-S NEON oracle with one embedded offsets blob.
 (def- compile-neon-s ((root str) (blob str) (obj str)) -> (tuple i64 str str) !exec
@@ -1127,37 +1109,32 @@
         ((fx= idx 0) (cons v (cdr xs)))
         (t (cons (car xs) (offs-with (cdr xs) (fx- idx 1) v)))))
 
-;; Each raw register observation must trip the call's own sentinel check.
-(def- register-faults ((qemu str) (tdir str) (objs (list str)) (o-s str)
-                       (faults (list (pair str entry/Fault)))) -> str (!fs !fs-ro !exec)
+;; Each fault must trip its own check in the running executable.
+(def- run-entry-faults ((qemu str) (tdir str) (objs (list str)) (o-s str)
+                        (faults (list (tuple str entry/Fault str)))) -> str (!fs !fs-ro !exec)
   (if (null faults) ""
-    (let* ((case (car faults)) (tag (car case))
-           (err (expect-neon-fault tag (link-run-neon qemu tdir tag o-s objs (cdr case)) "A64_NEON_FAIL 0010")))
-      (if (equal err "") (register-faults qemu tdir objs o-s (cdr faults)) err))))
+    (let* ((case (car faults)) (tag (at case 0))
+           (err (expect-neon-fault tag (link-run-neon qemu tdir tag o-s objs (at case 1)) (at case 2))))
+      (if (equal err "") (run-entry-faults qemu tdir objs o-s (cdr faults)) err))))
 
 ;; Reject real GPR/FP/SP clobbers, changed FPCR and FPSR observations and a wrong layout offset.
 (def- neon-faults ((qemu str) (root str) (tdir str) (objs (list str)) (o-s str)
                    (offs (list i64))) -> str (!fs !fs-ro !exec)
-  (let* ((e1 (register-faults qemu tdir objs o-s
-                             (list (cons "bad_gpr" (entry/SavedGpr))
-                                   (cons "bad_fp" (entry/SavedFp))
-                                   (cons "bad_sp" (entry/StackPointer)))))
-         (e2 (if (equal e1 "")
-               (expect-neon-fault "bad_fpcr" (link-run-neon qemu tdir "bad_fpcr" o-s objs (entry/Fpcr))
-                                  "A64_NEON_FAIL 1023")
-               e1))
-         (e3 (if (equal e2 "")
-               (expect-neon-fault "bad_fpsr" (link-run-neon qemu tdir "bad_fpsr" o-s objs (entry/Fpsr))
-                                  "A64_NEON_FAIL 2023")
-               e2))
-         (blob (sh/path-join tdir "bad_offs.bin"))
-         (o-bad (sh/path-join tdir "bad_offs.o"))
-         (_w (write-file blob (strbuf-to-str (pack-u64s (offs-with offs 5 0) (strbuf-new 112)))))
-         (crs (if (equal e3 "") (compile-neon-s root blob o-bad) (vec 0 "" ""))))
-    (cond ((not (equal e3 "")) e3)
-          ((not (fx= (at crs 0) 0)) (cat "planted fault bad_offs didn't compile: " (at crs 1) (at crs 2)))
-          (t (expect-neon-fault "bad_offs" (link-run-neon qemu tdir "bad_offs" o-bad objs (entry/Clean))
-                                "A64_NEON_FAIL 0154")))))
+  (let ((err (run-entry-faults qemu tdir objs o-s
+               (list (vec "bad_gpr" (entry/SavedGpr) "A64_NEON_FAIL 0010")
+                     (vec "bad_fp" (entry/SavedFp) "A64_NEON_FAIL 0010")
+                     (vec "bad_sp" (entry/StackPointer) "A64_NEON_FAIL 0010")
+                     (vec "bad_fpcr" (entry/Fpcr) "A64_NEON_FAIL 1023")
+                     (vec "bad_fpsr" (entry/Fpsr) "A64_NEON_FAIL 2023")))))
+    (if (not (equal err "")) err
+      (let* ((blob (sh/path-join tdir "bad_offs.bin"))
+             (o-bad (sh/path-join tdir "bad_offs.o"))
+             (_w (write-file blob (pack-offsets (offs-with offs 5 0))))
+             (crs (compile-neon-s root blob o-bad)))
+        (if (not (fx= (at crs 0) 0))
+          (cat "planted fault bad_offs didn't compile: " (at crs 1) (at crs 2))
+          (expect-neon-fault "bad_offs" (link-run-neon qemu tdir "bad_offs" o-bad objs (entry/Clean))
+                             "A64_NEON_FAIL 0154"))))))
 
 ;; Run full 18-kernel direct AArch64 NEON live differential oracle under `qemu-aarch64`.
 (def- run-in-tmp ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -1200,7 +1177,7 @@
                           (off-of p-cc (sc/program-sched p-cc)) (off-of p-ed "bs")
                           (off-of p-ed (sc/program-sched p-ed))))
               (blob (sh/path-join tdir "a64_neon_offs.bin"))
-              (_ho (write-file blob (strbuf-to-str (pack-u64s offs (strbuf-new 112)))))
+              (_ho (write-file blob (pack-offsets offs)))
               (objs (list (emit-one-a64 tdir p-gm) (emit-one-a64 tdir p-bq) (emit-one-a64 tdir p-sv)
                           (emit-one-a64 tdir p-dl) (emit-one-a64 tdir p-op) (emit-one-a64 tdir p-w3)
                           (emit-one-a64 tdir p-w6) (emit-one-a64 tdir p-xf) (emit-one-a64 tdir p-pp)

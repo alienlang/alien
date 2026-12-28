@@ -5,6 +5,60 @@
 ;;; `--emit-header adsp_plugin_leaf_s.h` generates the only C declaration of these leaves; `_WIN32`, which has
 ;;; no Typed Alien-S object yet, uses inline copies in the CLAP and WASAPI headers instead.
 
+;; ABI records shared with adsp_auv3_render_c.c and adsp_auv3.h.
+(struct-layout AuBuffer
+  (num_channels u32) (data_byte_size u32) (data u64))
+
+(struct-layout AuParamDesc
+  (id u32) (name u64) (min_val f64) (max_val f64) (default_val f64))
+
+(struct-layout AuNoteMap
+  (voice_count u32) (base_param_id u32) (param_stride u32) (gate_off u32)
+  (freq_off u32) (vel_off u32) (pitch_unit u32))
+
+(struct-layout AuHostEvent
+  (next u64) (event_sample_time i64) (event_type u8) (cable u8) (length u16)
+  (param_address u64) (param_value f32) (midi_data (array u8 3)) (reserved u8))
+
+(struct-layout AuVoiceBlock
+  (active_voice_mask u64) (pending_note_off_mask u64)
+  (voice_key (array u16 64)) (voice_ch (array u16 64)) (voice_age (array u64 64))
+  (age_counter u64))
+
+(struct-layout AuActiveCtx
+  (gate (array u32 3)) (slab u64) (slab_bytes u32) (slab_mlocked i32)
+  (sample_rate u32) (max_frames u32) (h_max u32) (ring_cap u32)
+  (channels_in u32) (channels_out u32) (in_scratch_mem u64) (out_scratch_mem u64)
+  (in_ptrs (array u64 32)) (out_ptrs (array u64 32)) (voices AuVoiceBlock)
+  (ev_nodes (array AuHostEvent 2049)) (retired_next u64))
+
+(struct-layout AuAdapter
+  (vt (array u64 18)) (desc u64) (quiesce_timeout_ns u64) (active_ctx u64) (retired_list u64)
+  (param_bits (array u64 64)) (param_dirty_mask u64))
+
+;; Parameter event consumed by the kernel's ring_push_n callback.
+(struct-layout PluginEvent
+  (kind u16) (flags u16) (target u32) (when u32) (group u32) (value f64))
+
+;; CLAP v1.2 input layouts and the four raw words returned to the adapter.
+(struct-layout PluginClapHeader
+  (size u32) (time u32) (space_id u16) (type u16) (flags u32))
+
+(struct-layout PluginClapParam
+  (header PluginClapHeader) (param_id u32) (cookie u64) (note_id i32)
+  (port_index i16) (channel i16) (key i16) (value f64))
+
+(struct-layout PluginClapNote
+  (header PluginClapHeader) (note_id i32) (port_index i16)
+  (channel i16) (key i16) (velocity f64))
+
+(struct-layout PluginClapExpression
+  (header PluginClapHeader) (expression_id i32) (note_id i32)
+  (port_index i16) (channel i16) (key i16) (value f64))
+
+(struct-layout PluginClapDecoded
+  (target u64) (note_id i64) (value_bits u64) (key i64))
+
 ;; Count trailing zero bits in a 64-bit mask (returns 64 when x == 0).
 (def adsp_s_plg_ctz64 ((x i64)) -> i64
   (return (ctz x)))
@@ -40,13 +94,13 @@
 
 ;; Populate one 24-byte struct adsp_event (ADSP_EV_PARAM, SINGLE, binary64 value@16); returns 1 on success else 0.
 (def adsp_s_plg_fill_param_ev ((ev (slice u8 mut)) (target i64) (when i64) (val f64)) -> i64
-  (if (< (len ev) 24) (return 0))
-  (put-u16! ev 0 1)
-  (put-u16! ev 2 0)
-  (put-u32! ev 4 (bit-and target 4294967295))
-  (put-u32! ev 8 (bit-and when 4294967295))
-  (put-u32! ev 12 0)
-  (put-f64! ev 16 val)
+  (if (< (len ev) (sizeof PluginEvent)) (return 0))
+  (field-put! PluginEvent kind ev 0 1)
+  (field-put! PluginEvent flags ev 0 0)
+  (field-put! PluginEvent target ev 0 (bit-and target 4294967295))
+  (field-put! PluginEvent when ev 0 (bit-and when 4294967295))
+  (field-put! PluginEvent group ev 0 0)
+  (put-f64! ev (offsetof PluginEvent value) val)
   (return 1))
 
 ;; Validate WASAPI init parameters & COM vtable flags:
@@ -169,10 +223,10 @@
         (n i64 (len params))
         (i i64 0)
         (po i64 0))
-    (while (and (< i lim) (<= (+ po 40) n))
-      (if (= (load-u32 params po) want) (return i))
+    (while (and (< i lim) (<= (+ po (sizeof AuParamDesc)) n))
+      (if (= (field-get AuParamDesc id params po) want) (return i))
       (set! i (+ i 1))
-      (set! po (+ po 40)))
+      (set! po (+ po (sizeof AuParamDesc))))
     (return 64)))
 
 ;; Validate all AUv3 input struct adsp_au_buffer entries (16 B: num_ch@0, bytes@4, data@8); returns 1 ok else 0.
@@ -181,10 +235,10 @@
   (let ((nb i64 (bit-and need_bytes 4294967295))
         (c i64 0))
     (if (<= ch_in 0) (return 1))
-    (if (or (> ch_in 32) (< (len in_bufs) (shl ch_in 4))) (return 0))
+    (if (or (> ch_in 32) (< (len in_bufs) (* ch_in (sizeof AuBuffer)))) (return 0))
     (while (< c ch_in)
-      (let ((o i64 (shl c 4)))
-        (if (or (= (load-u64 in_bufs (+ o 8)) 0) (< (load-u32 in_bufs (+ o 4)) nb))
+      (let ((o i64 (* c (sizeof AuBuffer))))
+        (if (or (= (field-get AuBuffer data in_bufs o) 0) (< (field-get AuBuffer data_byte_size in_bufs o) nb))
           (return 0)))
       (set! c (+ c 1)))
     (return 1)))
@@ -195,33 +249,33 @@
   (let ((nb i64 (bit-and need_bytes 4294967295))
         (c i64 0))
     (if (<= ch_out 0) (return 1))
-    (if (or (> ch_out 32) (< (len out_bufs) (shl ch_out 4)) (< (len out_ptrs) (shl ch_out 3))) (return 0))
+    (if (or (> ch_out 32) (< (len out_bufs) (* ch_out (sizeof AuBuffer))) (< (len out_ptrs) (shl ch_out 3))) (return 0))
     (while (< c ch_out)
-      (let ((o i64 (shl c 4)))
-        (if (and (!= (load-u64 out_bufs (+ o 8)) 0) (< (load-u32 out_bufs (+ o 4)) nb))
+      (let ((o i64 (* c (sizeof AuBuffer))))
+        (if (and (!= (field-get AuBuffer data out_bufs o) 0) (< (field-get AuBuffer data_byte_size out_bufs o) nb))
           (return 0)))
       (set! c (+ c 1)))
     (set! c 0)
     (while (< c ch_out)
-      (let ((o i64 (shl c 4)))
-        (if (= (load-u64 out_bufs (+ o 8)) 0)
+      (let ((o i64 (* c (sizeof AuBuffer))))
+        (if (= (field-get AuBuffer data out_bufs o) 0)
           (progn
-            (put-u64! out_bufs (+ o 8) (load-u64 out_ptrs (shl c 3)))
-            (put-u32! out_bufs (+ o 4) nb))))
+            (field-put! AuBuffer data out_bufs o (load-u64 out_ptrs (shl c 3)))
+            (field-put! AuBuffer data_byte_size out_bufs o nb))))
       (set! c (+ c 1)))
     (return 1)))
 
 ;; Allocate an AUv3 voice in [0, min(vc, 64)) from struct adsp_au_voice_block (792 B:
 ;; active@0, pending@8, key[64]@16, ch[64]@144, age[64]@272, age_counter@784). O(1) free lookup, oldest-age steal.
 (def adsp_s_plg_au_alloc_voice ((vs (slice u8)) (vc i64)) -> i64
-  (if (or (< (len vs) 792) (<= vc 0)) (return 0))
+  (if (or (< (len vs) (sizeof AuVoiceBlock)) (<= vc 0)) (return 0))
   (let* ((lim i64 (if (> vc 64) 64 vc))
-         (act i64 (load-u64 vs 0))
+         (act i64 (field-get AuVoiceBlock active_voice_mask vs 0))
          (fv i64 (ctz (bit-not act))))
     (if (< fv lim) (return fv))
-    (let ((best i64 0) (ba i64 (load-u64 vs 272)) (v i64 1))
+    (let ((best i64 0) (ba i64 (load-u64 vs (offsetof AuVoiceBlock voice_age))) (v i64 1))
       (while (< v lim)
-        (let ((a i64 (load-u64 vs (+ 272 (shl v 3)))))
+        (let ((a i64 (load-u64 vs (+ (offsetof AuVoiceBlock voice_age) (* v (elem-sizeof AuVoiceBlock voice_age))))))
           (if (u< a ba) (progn (set! ba a) (set! best v))))
         (set! v (+ v 1)))
       (return best))))
@@ -229,45 +283,45 @@
 ;; Commit MIDI Note-On into AUv3 voice block[v]: increment age_counter, store key/ch/age, update masks.
 ;; ch_key packs: key[0..15] | (ch[0..15] << 16).
 (def adsp_s_plg_au_commit_on ((vs (slice u8 mut)) (v i64) (ch_key i64)) -> i64
-  (if (or (< (len vs) 792) (< v 0) (>= v 64)) (return 0))
-  (let* ((age i64 (+ (load-u64 vs 784) 1))
+  (if (or (< (len vs) (sizeof AuVoiceBlock)) (< v 0) (>= v 64)) (return 0))
+  (let* ((age i64 (+ (field-get AuVoiceBlock age_counter vs 0) 1))
          (bit i64 (shl 1 v)))
-    (put-u64! vs 784 age)
-    (put-u16! vs (+ 16 (shl v 1)) (bit-and ch_key 65535))
-    (put-u16! vs (+ 144 (shl v 1)) (bit-and (shr ch_key 16) 65535))
-    (put-u64! vs (+ 272 (shl v 3)) age)
-    (put-u64! vs 0 (bit-or (load-u64 vs 0) bit))
-    (put-u64! vs 8 (bit-and (load-u64 vs 8) (bit-not bit)))
+    (field-put! AuVoiceBlock age_counter vs 0 age)
+    (put-u16! vs (+ (offsetof AuVoiceBlock voice_key) (* v (elem-sizeof AuVoiceBlock voice_key))) (bit-and ch_key 65535))
+    (put-u16! vs (+ (offsetof AuVoiceBlock voice_ch) (* v (elem-sizeof AuVoiceBlock voice_ch))) (bit-and (shr ch_key 16) 65535))
+    (put-u64! vs (+ (offsetof AuVoiceBlock voice_age) (* v (elem-sizeof AuVoiceBlock voice_age))) age)
+    (field-put! AuVoiceBlock active_voice_mask vs 0 (bit-or (field-get AuVoiceBlock active_voice_mask vs 0) bit))
+    (field-put! AuVoiceBlock pending_note_off_mask vs 0 (bit-and (field-get AuVoiceBlock pending_note_off_mask vs 0) (bit-not bit)))
     (return 1)))
 
 ;; Return bitmask of active AUv3 voices in [0, min(vc, 64)) matching ch_key = key[0..15] | (ch[0..15] << 16).
 (def adsp_s_plg_au_match_midi ((vs (slice u8)) (vc i64) (ch_key i64)) -> i64
-  (if (or (< (len vs) 792) (<= vc 0)) (return 0))
+  (if (or (< (len vs) (sizeof AuVoiceBlock)) (<= vc 0)) (return 0))
   (let ((lim i64 (if (> vc 64) 64 vc))
         (key i64 (bit-and ch_key 65535))
         (ch i64 (bit-and (shr ch_key 16) 65535))
-        (rem i64 (load-u64 vs 0))
+        (rem i64 (field-get AuVoiceBlock active_voice_mask vs 0))
         (matched i64 0))
     (while (!= rem 0)
       (let ((v i64 (ctz rem)))
         (set! rem (bit-and rem (- rem 1)))
         (if (and (< v lim)
-                 (= (load-u16 vs (+ 144 (shl v 1))) ch)
-                 (= (load-u16 vs (+ 16 (shl v 1))) key))
+                 (= (load-u16 vs (+ (offsetof AuVoiceBlock voice_ch) (* v (elem-sizeof AuVoiceBlock voice_ch)))) ch)
+                 (= (load-u16 vs (+ (offsetof AuVoiceBlock voice_key) (* v (elem-sizeof AuVoiceBlock voice_key)))) key))
           (set! matched (bit-or matched (shl 1 v))))))
     (return matched)))
 
 ;; Arm pending_note_off_mask@8 for an AUv3 suffix Note-Off (or arm all active voices when arm_all!=0 or match==0).
 (def adsp_s_plg_au_suffix_arm ((vs (slice u8 mut)) (vc i64) (ch_key i64) (arm_all i64)) -> i64
-  (if (< (len vs) 792) (return 0))
-  (let ((act i64 (load-u64 vs 0))
-        (pnd i64 (load-u64 vs 8))
+  (if (< (len vs) (sizeof AuVoiceBlock)) (return 0))
+  (let ((act i64 (field-get AuVoiceBlock active_voice_mask vs 0))
+        (pnd i64 (field-get AuVoiceBlock pending_note_off_mask vs 0))
         (add i64 0))
     (if (!= arm_all 0)
       (set! add act)
       (let ((m i64 (call-leaf adsp_s_plg_au_match_midi vs vc ch_key)))
         (set! add (if (!= m 0) m act))))
-    (put-u64! vs 8 (bit-or pnd add))
+    (field-put! AuVoiceBlock pending_note_off_mask vs 0 (bit-or pnd add))
     (return 1)))
 
 ;; Decode one host CLAP v1.2 core event (header + payload, ev = hdr[0..hdr->size)) into 4 i64 words of out.
@@ -275,27 +329,27 @@
 ;; 4 NOTE_EXPRESSION id 0 (notes: out = key[0..15] | ch[16..31], sign-extended note_id, f64 bits, signed key).
 (def adsp_s_plg_clap_ev_decode ((ev (slice u8)) (out (slice u8 mut))) -> i64
   (let ((n i64 (len ev)))
-    (if (or (< n 16) (< (len out) 32)) (return 0))
-    (if (!= (load-u16 ev 8) 0) (return 0))
-    (let ((ty i64 (load-u16 ev 10)))
+    (if (or (< n (sizeof PluginClapHeader)) (< (len out) (sizeof PluginClapDecoded))) (return 0))
+    (if (!= (field-get PluginClapHeader space_id ev 0) 0) (return 0))
+    (let ((ty i64 (field-get PluginClapHeader type ev 0)))
       (if (= ty 5)
         (progn
-          (if (< n 56) (return 0))
-          (put-u64! out 0 (load-u32 ev 16))
-          (put-u64! out 8 0)
-          (put-u64! out 16 (load-u64 ev 48))
-          (put-u64! out 24 0)
+          (if (< n (sizeof PluginClapParam)) (return 0))
+          (field-put! PluginClapDecoded target out 0 (field-get PluginClapParam param_id ev 0))
+          (field-put! PluginClapDecoded note_id out 0 0)
+          (field-put! PluginClapDecoded value_bits out 0 (load-u64 ev (offsetof PluginClapParam value)))
+          (field-put! PluginClapDecoded key out 0 0)
           (return 1)))
-      (if (or (< n 40) (= ty 3) (> ty 4)) (return 0))
-      (let* ((ex i64 (if (= ty 4) 4 0))
-             (nid i64 (load-u32 ev (+ 16 ex)))
-             (ch i64 (load-u16 ev (+ 22 ex)))
-             (key i64 (load-u16 ev (+ 24 ex))))
-        (if (and (= ty 4) (!= (load-u32 ev 16) 0)) (return 0))
-        (put-u64! out 0 (bit-or key (shl ch 16)))
-        (put-u64! out 8 (if (>= nid 2147483648) (- nid 4294967296) nid))
-        (put-u64! out 16 (load-u64 ev 32))
-        (put-u64! out 24 (if (>= key 32768) (- key 65536) key))
+      (if (or (< n (sizeof PluginClapNote)) (= ty 3) (> ty 4)) (return 0))
+      (let* ((ex i64 (if (= ty 4) (- (offsetof PluginClapExpression note_id) (offsetof PluginClapNote note_id)) 0))
+             (nid i64 (load-u32 ev (+ (offsetof PluginClapNote note_id) ex)))
+             (ch i64 (load-u16 ev (+ (offsetof PluginClapNote channel) ex)))
+             (key i64 (load-u16 ev (+ (offsetof PluginClapNote key) ex))))
+        (if (and (= ty 4) (!= (field-get PluginClapExpression expression_id ev 0) 0)) (return 0))
+        (field-put! PluginClapDecoded target out 0 (bit-or key (shl ch 16)))
+        (field-put! PluginClapDecoded note_id out 0 (if (>= nid 2147483648) (- nid 4294967296) nid))
+        (field-put! PluginClapDecoded value_bits out 0 (load-u64 ev (offsetof PluginClapNote velocity)))
+        (field-put! PluginClapDecoded key out 0 (if (>= key 32768) (- key 65536) key))
         (if (= ty 0) (return 2))
         (return (if (= ty 4) 4 3))))))
 
@@ -314,6 +368,14 @@
   (budget i64) (vc i64) (cur i64) (vel i64) (mask i64) (visited i64)
   (ncopy i64) (done0 i64) (done1 i64) (done2 i64)
   (done3 i64))
+
+;; The C bridge appends these fields to its exported AuRender state.
+(struct-layout AuCopy
+  (dst u64) (src u64) (bytes u64) (kind u64))
+
+(struct-layout AuRenderFrame
+  (machine AuRender) (ev PluginEvent) (chunk_in (array u64 32))
+  (chunk_out (array u64 32)) (copies (array AuCopy 32)))
 
 ;; Exact 0.5-ULP binary64 bits of the MIDI note frequency `440*2^((key-69)/12)` Hz, for keys 0..127.
 ;; This is the formula behind `adsp_s_clap_midi_hz_bits`, repeated here because this module links on
@@ -349,30 +411,30 @@
 ;; Release fetch-or on the adapter dirty mask at 688. Typed Alien-S has a 32-bit fetch-or but no
 ;; 64-bit one, so this uses a compare-and-swap loop with the same release order on the update that lands.
 (def- au-dirty-or ((ad (slice u8 mut)) (m i64)) -> i64
-  (let ((cur i64 (atomic-load-u64 ad 688 :relaxed)))
+  (let ((cur i64 (atomic-load-u64 ad (offsetof AuAdapter param_dirty_mask) :relaxed)))
     (while (= 0 0)
-      (let ((prev i64 (atomic-cas-u64! ad 688 cur (bit-or cur m) :release)))
+      (let ((prev i64 (atomic-cas-u64! ad (offsetof AuAdapter param_dirty_mask) cur (bit-or cur m) :release)))
         (if (= prev cur) (return prev))
         (set! cur prev))))
   (return 0))
 
 ;; Fill the state event with one parameter push and return action 1 (the C boundary calls `ring_push_n`).
 (def- au-push ((s (slice u8 mut)) (pid i64) (when i64) (val f64)) -> i64
-  (slice-sub ev s (sizeof AuRender) 24)
+  (slice-sub ev s (offsetof AuRenderFrame ev) (sizeof PluginEvent))
   (call-leaf adsp_s_plg_fill_param_ev ev pid when val)
   (return 1))
 
 ;; Voice parameter id `base + v * stride + off`, with the C code's 32-bit wraparound.
 (def- au-vpid ((nm (slice u8)) (v i64) (off i64)) -> i64
-  (return (bit-and (+ (+ (load-u32 nm 4) (* v (load-u32 nm 8))) off) 4294967295)))
+  (return (bit-and (+ (+ (field-get AuNoteMap base_param_id nm 0) (* v (field-get AuNoteMap param_stride nm 0))) off) 4294967295)))
 
 ;; Clamp `v` to the descriptor entry for `slot`, exactly as the f64 clamp leaf defines it.
 (def- au-clamp-p ((params (slice u8)) (slot i64) (v f64)) -> f64
-  (let ((po i64 (* slot 40)))
-    (return (call-leaf adsp_s_plg_clamp_f64 v (load-f64 params (+ po 16))
-                       (load-f64 params (+ po 24)) (load-f64 params (+ po 32))))))
+  (let ((po i64 (* slot (sizeof AuParamDesc))))
+    (return (call-leaf adsp_s_plg_clamp_f64 v (load-f64 params (+ po (offsetof AuParamDesc min_val)))
+                       (load-f64 params (+ po (offsetof AuParamDesc max_val))) (load-f64 params (+ po (offsetof AuParamDesc default_val)))))))
 
-;; Clear or set one voice bit in a context mask (`at` is 584 for active, 592 for pending note-offs).
+;; Clear or set one voice bit in a context mask at its named byte offset.
 (def- au-mask ((ctx (slice u8 mut)) (at i64) (v i64) (set i64)) -> i64
   (let ((m i64 (load-u64 ctx at)) (bit i64 (shl 1 v)))
     (put-u64! ctx at (if (!= set 0) (bit-or m bit) (bit-and m (bit-not bit))))
@@ -383,7 +445,7 @@
   (if (or (slice-null? ad) (slice-null? ctx) (= (field-get AuRender out_present s 0) 0))
     (return (call-leaf au-done s -50)))
   (if (= (field-get AuRender frames s 0) 0) (return (call-leaf au-done s 0)))
-  (if (> (field-get AuRender frames s 0) (load-u32 ctx 40)) (return (call-leaf au-done s -10874)))
+  (if (> (field-get AuRender frames s 0) (field-get AuActiveCtx h_max ctx 0)) (return (call-leaf au-done s -10874)))
   (field-put! AuRender phase s 0 1)
   (return 8))
 
@@ -391,8 +453,8 @@
 ;; mutates nothing. Channels past 32 are a parameter error here: the C original already refused
 ;; them whenever a buffer list was present, and it overran its own stack arrays when none was.
 (def- au-validate ((s (slice u8 mut)) (ctx (slice u8 mut)) (inb (slice u8)) (outb (slice u8 mut))) -> i64
-  (let* ((ci i64 (load-u32 ctx 48))
-         (co i64 (load-u32 ctx 52))
+  (let* ((ci i64 (field-get AuActiveCtx channels_in ctx 0))
+         (co i64 (field-get AuActiveCtx channels_out ctx 0))
          (need i64 (bit-and (* (field-get AuRender frames s 0) 4) 4294967295)))
     (if (or (> ci 32) (> co 32)) (return (call-leaf au-done s -50)))
     (if (and (> ci 0) (!= (field-get AuRender in_present s 0) 0))
@@ -401,7 +463,8 @@
         (return (call-leaf au-done s -50))))
     (if (> co 0)
       (progn
-        (slice-sub optrs ctx 328 256)
+        (slice-sub optrs ctx (offsetof AuActiveCtx out_ptrs)
+                   (* (countof AuActiveCtx out_ptrs) (elem-sizeof AuActiveCtx out_ptrs)))
         (if (or (slice-null? outb)
                 (= (call-leaf adsp_s_plg_au_prep_out outb optrs co need) 0))
           (return (call-leaf au-done s -50)))))
@@ -415,11 +478,11 @@
   (let ((off i64 (field-get AuRender off s 0)) (frames i64 (field-get AuRender frames s 0)))
     (if (>= off frames)
       (progn
-        (if (or (slice-null? nm) (= (load-u32 nm 0) 0)) (return (call-leaf au-done s 0)))
+        (if (or (slice-null? nm) (= (field-get AuNoteMap voice_count nm 0) 0)) (return (call-leaf au-done s 0)))
         (field-put! AuRender visited s 0 256)
         (field-put! AuRender phase s 0 21)
         (return 6)))
-    (let ((left i64 (- frames off)) (mf i64 (load-u32 ctx 36)))
+    (let ((left i64 (- frames off)) (mf i64 (field-get AuActiveCtx max_frames ctx 0)))
       (field-put! AuRender chunk s 0 (if (> left mf) mf left))
       (field-put! AuRender phase s 0 4)
       (return 2))))
@@ -433,11 +496,11 @@
            (v i64 (ctz scan)))
       (field-put! AuRender scan s 0 (bit-and scan (- scan 1)))
       (if (>= v (field-get AuRender vc s 0))
-        (call-leaf au-mask ctx 592 v 0)
+        (call-leaf au-mask ctx (+ (offsetof AuActiveCtx voices) (offsetof AuVoiceBlock pending_note_off_mask)) v 0)
         (progn
           (field-put! AuRender cur s 0 v)
           (field-put! AuRender phase s 0 6)
-          (return (call-leaf au-push s (call-leaf au-vpid nm v (load-u32 nm 12))
+          (return (call-leaf au-push s (call-leaf au-vpid nm v (field-get AuNoteMap gate_off nm 0))
                              (field-get AuRender pos s 0) 0.0))))))
   (return (call-leaf au-goto s 7)))
 
@@ -449,13 +512,13 @@
       (let* ((m i64 (field-get AuRender dirty s 0))
              (slot i64 (ctz m)))
         (field-put! AuRender dirty s 0 (bit-and m (- m 1)))
-        (if (and (< slot (if (> pc 64) 64 pc)) (<= (+ (* slot 40) 40) (len params)))
+        (if (and (< slot (if (> pc 64) 64 pc)) (<= (+ (* slot (sizeof AuParamDesc)) (sizeof AuParamDesc)) (len params)))
           (progn
             (field-put! AuRender cur s 0 slot)
             (field-put! AuRender phase s 0 8)
-            (return (call-leaf au-push s (load-u32 params (* slot 40)) (field-get AuRender pos s 0)
+            (return (call-leaf au-push s (field-get AuParamDesc id params (* slot (sizeof AuParamDesc))) (field-get AuRender pos s 0)
                                (call-leaf au-clamp-p params slot
-                                          (bits->f64 (atomic-load-u64 ad (+ 176 (shl slot 3)) :relaxed))))))))))
+                                          (bits->f64 (atomic-load-u64 ad (+ (offsetof AuAdapter param_bits) (* slot (elem-sizeof AuAdapter param_bits))) :relaxed))))))))))
   (field-put! AuRender ei s 0 0)
   (field-put! AuRender is_last s 0
               (if (>= (+ (field-get AuRender off s 0) (field-get AuRender chunk s 0))
@@ -487,7 +550,7 @@
 ;; allocates or steals a voice, or a note-off for every voice sounding that note.
 (def- au-apply ((s (slice u8 mut)) (ad (slice u8 mut)) (ctx (slice u8 mut)) (params (slice u8))
                 (nm (slice u8)) (ev (slice u8))) -> i64
-  (let* ((et i64 (load-u64 ev 8))
+  (let* ((et i64 (field-get AuHostEvent event_sample_time ev 0))
          (off i64 (field-get AuRender off s 0))
          (chunk i64 (field-get AuRender chunk s 0)))
     (if (not (or (= et (shl 1 63)) (<= et (field-get AuRender chunk_end s 0))
@@ -499,42 +562,42 @@
                 (bit-and (+ (field-get AuRender pos s 0)
                             (call-leaf adsp_s_plg_au_clamp_time (field-get AuRender base s 0) off chunk et))
                          4294967295))
-    (let ((ty i64 (at ev 16)) (pc i64 (field-get AuRender param_count s 0)))
+    (let ((ty i64 (field-get AuHostEvent event_type ev 0)) (pc i64 (field-get AuRender param_count s 0)))
       (if (or (= ty 1) (= ty 2))
         (progn
-          (if (u<= (load-u64 ev 24) 4294967295)
+          (if (u<= (field-get AuHostEvent param_address ev 0) 4294967295)
             (let* ((np i64 (if (> pc 64) 64 pc))
                    (slot i64 (call-leaf adsp_s_plg_au_find_slot params np
-                                        (bit-and (load-u64 ev 24) 4294967295))))
-              (if (and (< slot np) (>= (len ad) 696) (<= (+ (* slot 40) 40) (len params)))
+                                        (bit-and (field-get AuHostEvent param_address ev 0) 4294967295))))
+              (if (and (< slot np) (>= (len ad) (sizeof AuAdapter)) (<= (+ (* slot (sizeof AuParamDesc)) (sizeof AuParamDesc)) (len params)))
                 (let ((cv f64 (call-leaf au-clamp-p params slot
-                                         (f32->f64 (bits->f32 (load-u32 ev 32))))))
-                  (atomic-store-u64! ad (+ 176 (shl slot 3)) (f64->bits cv) :relaxed)
+                                         (f32->f64 (bits->f32 (load-u32 ev (offsetof AuHostEvent param_value)))))))
+                  (atomic-store-u64! ad (+ (offsetof AuAdapter param_bits) (* slot (elem-sizeof AuAdapter param_bits))) (f64->bits cv) :relaxed)
                   (field-put! AuRender phase s 0 12)
-                  (return (call-leaf au-push s (load-u32 params (* slot 40))
+                  (return (call-leaf au-push s (field-get AuParamDesc id params (* slot (sizeof AuParamDesc)))
                                      (field-get AuRender when s 0) cv))))))
           (return (call-leaf au-goto s 12))))
-      (if (or (!= ty 8) (< (load-u16 ev 18) 3) (slice-null? nm) (= (load-u32 nm 0) 0))
+      (if (or (!= ty 8) (< (field-get AuHostEvent length ev 0) 3) (slice-null? nm) (= (field-get AuNoteMap voice_count nm 0) 0))
         (return (call-leaf au-goto s 12)))
-      (let* ((status i64 (bit-and (at ev 36) 240))
-             (vel i64 (bit-and (at ev 38) 127))
-             (ck i64 (bit-or (bit-and (at ev 37) 127) (shl (bit-and (at ev 36) 15) 16))))
-        (slice-sub vs ctx 584 792)
+      (let* ((status i64 (bit-and (at ev (offsetof AuHostEvent midi_data)) 240))
+             (vel i64 (bit-and (at ev (+ (offsetof AuHostEvent midi_data) 2)) 127))
+             (ck i64 (bit-or (bit-and (at ev (+ (offsetof AuHostEvent midi_data) 1)) 127) (shl (bit-and (at ev (offsetof AuHostEvent midi_data)) 15) 16))))
+        (slice-sub vs ctx (offsetof AuActiveCtx voices) (sizeof AuVoiceBlock))
         (if (and (= status 144) (> vel 0))
-          (let ((v i64 (call-leaf adsp_s_plg_au_alloc_voice vs (load-u32 nm 0))))
+          (let ((v i64 (call-leaf adsp_s_plg_au_alloc_voice vs (field-get AuNoteMap voice_count nm 0))))
             (call-leaf adsp_s_plg_au_commit_on vs v ck)
             (field-put! AuRender cur s 0 v)
             (field-put! AuRender vel s 0 vel)
             (field-put! AuRender phase s 0 13)
-            (return (call-leaf au-push s (call-leaf au-vpid nm v (load-u32 nm 16))
+            (return (call-leaf au-push s (call-leaf au-vpid nm v (field-get AuNoteMap freq_off nm 0))
                                (field-get AuRender when s 0)
                                (call-leaf adsp_s_plg_midi_pitch
                                           (bits->f64 (call-leaf adsp_s_plg_au_midi_hz_bits (bit-and ck 127)))
-                                          (load-u32 ctx 32) (if (= (load-u32 nm 24) 1) 1 0))))))
+                                          (field-get AuActiveCtx sample_rate ctx 0) (if (= (field-get AuNoteMap pitch_unit nm 0) 1) 1 0))))))
         (if (or (= status 128) (and (= status 144) (= vel 0)))
           (progn
             (field-put! AuRender mask s 0
-                        (call-leaf adsp_s_plg_au_match_midi vs (load-u32 nm 0) ck))
+                        (call-leaf adsp_s_plg_au_match_midi vs (field-get AuNoteMap voice_count nm 0) ck))
             (return (call-leaf au-goto s 16))))
         (return (call-leaf au-goto s 12))))))
 
@@ -546,21 +609,20 @@
       (field-put! AuRender mask s 0 (bit-and m (- m 1)))
       (field-put! AuRender cur s 0 v)
       (field-put! AuRender phase s 0 15)
-      (return (call-leaf au-push s (call-leaf au-vpid nm v (load-u32 nm 12))
+      (return (call-leaf au-push s (call-leaf au-vpid nm v (field-get AuNoteMap gate_off nm 0))
                          (field-get AuRender when s 0) 0.0)))))
 
 ;; Queue one transfer. Either host buffer can overlap scratch, so compare addresses as
 ;; unsigned words before choosing a disjoint copy.
 (def- au-copy ((s (slice u8 mut)) (kind i64) (dst i64) (src i64)) -> i64
   (let* ((n i64 (field-get AuRender ncopy s 0))
-         (at i64 (+ (+ (sizeof AuRender) 536) (shl n 5)))
+         (at i64 (+ (offsetof AuRenderFrame copies) (* n (elem-sizeof AuRenderFrame copies))))
          (bytes i64 (* (field-get AuRender chunk s 0) 4))
          (gap i64 (if (u< dst src) (- src dst) (- dst src))))
-    (put-u64! s at dst)
-    (put-u64! s (+ at 8) src)
-    (put-u64! s (+ at 16) bytes)
-    (put-u64! s
-      (+ at 24)
+    (field-put! AuCopy dst s at dst)
+    (field-put! AuCopy src s at src)
+    (field-put! AuCopy bytes s at bytes)
+    (field-put! AuCopy kind s at
       (cond
         ((= kind 1) 1)
         ((u>= gap bytes) 2)
@@ -572,22 +634,22 @@
 ;; scratch when the host gave none, then ask for the `process` call itself.
 (def- au-copy-in ((s (slice u8 mut)) (ctx (slice u8 mut)) (inb (slice u8))) -> i64
   (field-put! AuRender ncopy s 0 0)
-  (let ((c i64 0) (ci i64 (load-u32 ctx 48)) (off i64 (* (field-get AuRender off s 0) 4)))
+  (let ((c i64 0) (ci i64 (field-get AuActiveCtx channels_in ctx 0)) (off i64 (* (field-get AuRender off s 0) 4)))
     (while (< c ci)
-      (let ((scratch i64 (load-u64 ctx (+ 72 (shl c 3))))
-            (at i64 (+ (+ (sizeof AuRender) 24) (shl c 3))))
+      (let ((scratch i64 (load-u64 ctx (+ (offsetof AuActiveCtx in_ptrs) (* c (elem-sizeof AuActiveCtx in_ptrs)))))
+            (at i64 (+ (offsetof AuRenderFrame chunk_in) (* c (elem-sizeof AuRenderFrame chunk_in)))))
         (if (= (field-get AuRender in_present s 0) 0)
           (progn (put-u64! s at scratch) (call-leaf au-copy s 1 scratch 0))
-          (let ((src i64 (load-u64 inb (+ (shl c 4) 8))))
+          (let ((src i64 (field-get AuBuffer data inb (* c (sizeof AuBuffer)))))
             (if (= src scratch)
               (put-u64! s at (+ src off))
               (progn (put-u64! s at scratch)
                      (call-leaf au-copy s 0 scratch (+ src off)))))))
       (set! c (+ c 1)))
     (set! c 0)
-    (while (< c (load-u32 ctx 52))
-      (put-u64! s (+ (+ (sizeof AuRender) 280) (shl c 3))
-                (+ (load-u64 ctx (+ 328 (shl c 3))) off))
+    (while (< c (field-get AuActiveCtx channels_out ctx 0))
+      (put-u64! s (+ (offsetof AuRenderFrame chunk_out) (* c (elem-sizeof AuRenderFrame chunk_out)))
+                (+ (load-u64 ctx (+ (offsetof AuActiveCtx out_ptrs) (* c (elem-sizeof AuActiveCtx out_ptrs)))) off))
       (set! c (+ c 1))))
   (field-put! AuRender phase s 0 20)
   (return (if (> (field-get AuRender ncopy s 0) 0) 4 -1)))
@@ -595,13 +657,13 @@
 ;; Copy finished scratch back to host outputs that aren't already the scratch itself.
 (def- au-copy-out ((s (slice u8 mut)) (ctx (slice u8 mut)) (outb (slice u8 mut))) -> i64
   (field-put! AuRender ncopy s 0 0)
-  (let ((c i64 0) (co i64 (load-u32 ctx 52)) (off i64 (* (field-get AuRender off s 0) 4)))
+  (let ((c i64 0) (co i64 (field-get AuActiveCtx channels_out ctx 0)) (off i64 (* (field-get AuRender off s 0) 4)))
     (while (< c co)
-      (let ((scratch i64 (load-u64 ctx (+ 328 (shl c 3))))
-            (dst i64 (load-u64 outb (+ (shl c 4) 8))))
+      (let ((scratch i64 (load-u64 ctx (+ (offsetof AuActiveCtx out_ptrs) (* c (elem-sizeof AuActiveCtx out_ptrs)))))
+            (dst i64 (field-get AuBuffer data outb (* c (sizeof AuBuffer)))))
         (if (!= dst scratch)
           (call-leaf au-copy s 2 (+ dst off)
-                     (load-u64 s (+ (+ (sizeof AuRender) 280) (shl c 3))))))
+                     (load-u64 s (+ (offsetof AuRenderFrame chunk_out) (* c (elem-sizeof AuRenderFrame chunk_out)))))))
       (set! c (+ c 1))))
   (field-put! AuRender off s 0 (+ (field-get AuRender off s 0) (field-get AuRender chunk s 0)))
   (field-put! AuRender phase s 0 3)
@@ -610,17 +672,17 @@
 ;; Arm pending note-offs from the events past the prefix. Running past the scan limit, or a caller
 ;; that says it truncated the list, arms every active voice, because a note-off may be hiding there.
 (def- au-suffix ((s (slice u8 mut)) (ctx (slice u8 mut)) (nm (slice u8)) (ev (slice u8))) -> i64
-  (slice-sub vs ctx 584 792)
+  (slice-sub vs ctx (offsetof AuActiveCtx voices) (sizeof AuVoiceBlock))
   (if (or (slice-null? ev) (>= (field-get AuRender visited s 0) 2048))
     (progn
       (if (or (not (slice-null? ev)) (!= (field-get AuRender suffix_overflow s 0) 0))
-        (call-leaf adsp_s_plg_au_suffix_arm vs (load-u32 nm 0) 0 1))
+        (call-leaf adsp_s_plg_au_suffix_arm vs (field-get AuNoteMap voice_count nm 0) 0 1))
       (return (call-leaf au-done s 0))))
-  (if (and (= (at ev 16) 8) (>= (load-u16 ev 18) 3))
-    (let ((status i64 (bit-and (at ev 36) 240)) (vel i64 (bit-and (at ev 38) 127)))
+  (if (and (= (field-get AuHostEvent event_type ev 0) 8) (>= (field-get AuHostEvent length ev 0) 3))
+    (let ((status i64 (bit-and (at ev (offsetof AuHostEvent midi_data)) 240)) (vel i64 (bit-and (at ev (+ (offsetof AuHostEvent midi_data) 2)) 127)))
       (if (or (= status 128) (and (= status 144) (= vel 0)))
-        (call-leaf adsp_s_plg_au_suffix_arm vs (load-u32 nm 0)
-                   (bit-or (bit-and (at ev 37) 127) (shl (bit-and (at ev 36) 15) 16)) 0))))
+        (call-leaf adsp_s_plg_au_suffix_arm vs (field-get AuNoteMap voice_count nm 0)
+                   (bit-or (bit-and (at ev (+ (offsetof AuHostEvent midi_data) 1)) 127) (shl (bit-and (at ev (offsetof AuHostEvent midi_data)) 15) 16)) 0))))
   (field-put! AuRender visited s 0 (+ (field-get AuRender visited s 0) 1))
   (return 6))
 
@@ -632,7 +694,7 @@
 (def adsp_s_plg_au_render_step ((s (slice u8 mut)) (ad (slice u8 mut)) (ctx (slice u8 mut))
                                 (params (slice u8)) (nm (slice u8)) (ev (slice u8))
                                 (inb (slice u8)) (outb (slice u8 mut))) -> i64
-  (if (< (len s) (+ (sizeof AuRender) 1560)) (return (if (>= (len s) 16) (call-leaf au-done s -10863) 0)))
+  (if (< (len s) (sizeof AuRenderFrame)) (return (if (>= (len s) 16) (call-leaf au-done s -10863) 0)))
   (while (= 0 0)
     (let ((ph i64 (field-get AuRender phase s 0)) (a i64 -2))
       (if (= ph 0) (set! a (call-leaf au-begin s ad ctx)))
@@ -641,7 +703,7 @@
         (if (= (field-get AuRender desc_ok s 0) 0)
           (set! a (call-leaf au-done s -50))
           (progn
-            (field-put! AuRender dirty s 0 (atomic-xchg-u64! ad 688 0 :acquire))
+            (field-put! AuRender dirty s 0 (atomic-xchg-u64! ad (offsetof AuAdapter param_dirty_mask) 0 :acquire))
             (field-put! AuRender off s 0 0)
             (field-put! AuRender done0 s 0 0)
             (field-put! AuRender done1 s 0 0)
@@ -654,19 +716,19 @@
           (set! a (call-leaf au-done s -10863))
           (progn
             (field-put! AuRender drained s 0 0)
-            (field-put! AuRender scan s 0 (if (slice-null? nm) 0 (load-u64 ctx 592)))
+            (field-put! AuRender scan s 0 (if (slice-null? nm) 0 (field-get AuVoiceBlock pending_note_off_mask ctx (offsetof AuActiveCtx voices))))
             (if (not (slice-null? nm))
               (progn
-                (field-put! AuRender budget s 0 (if (> (load-u32 ctx 44) 16) 16 (load-u32 ctx 44)))
-                (field-put! AuRender vc s 0 (if (> (load-u32 nm 0) 64) 64 (load-u32 nm 0)))))
+                (field-put! AuRender budget s 0 (if (> (field-get AuActiveCtx ring_cap ctx 0) 16) 16 (field-get AuActiveCtx ring_cap ctx 0)))
+                (field-put! AuRender vc s 0 (if (> (field-get AuNoteMap voice_count nm 0) 64) 64 (field-get AuNoteMap voice_count nm 0)))))
             (set! a (call-leaf au-goto s 5)))))
       (if (= ph 5) (set! a (call-leaf au-drain s ctx nm)))
       (if (= ph 6)
         (if (!= (field-get AuRender result s 0) 0)
           (set! a (call-leaf au-goto s 7))
           (progn
-            (call-leaf au-mask ctx 592 (field-get AuRender cur s 0) 0)
-            (call-leaf au-mask ctx 584 (field-get AuRender cur s 0) 0)
+            (call-leaf au-mask ctx (+ (offsetof AuActiveCtx voices) (offsetof AuVoiceBlock pending_note_off_mask)) (field-get AuRender cur s 0) 0)
+            (call-leaf au-mask ctx (+ (offsetof AuActiveCtx voices) (offsetof AuVoiceBlock active_voice_mask)) (field-get AuRender cur s 0) 0)
             (field-put! AuRender drained s 0 (+ (field-get AuRender drained s 0) 1))
             (set! a (call-leaf au-goto s 5)))))
       (if (= ph 7) (set! a (call-leaf au-dirty s ad params)))
@@ -684,22 +746,22 @@
       (if (= ph 13)
         (progn
           (field-put! AuRender phase s 0 14)
-          (set! a (if (= (load-u32 nm 20) 4294967295) -1
+          (set! a (if (= (field-get AuNoteMap vel_off nm 0) 4294967295) -1
                     (call-leaf au-push s (call-leaf au-vpid nm (field-get AuRender cur s 0)
-                                                    (load-u32 nm 20))
+                                                    (field-get AuNoteMap vel_off nm 0))
                                (field-get AuRender when s 0)
                                (call-leaf adsp_s_plg_midi_vel (field-get AuRender vel s 0)))))))
       (if (= ph 14)
         (progn
           (field-put! AuRender phase s 0 12)
           (set! a (call-leaf au-push s (call-leaf au-vpid nm (field-get AuRender cur s 0)
-                                                  (load-u32 nm 12))
+                                                  (field-get AuNoteMap gate_off nm 0))
                              (field-get AuRender when s 0) 1.0))))
       (if (= ph 15)
         (progn
           (if (= (field-get AuRender result s 0) 0)
-            (call-leaf au-mask ctx 584 (field-get AuRender cur s 0) 0)
-            (call-leaf au-mask ctx 592 (field-get AuRender cur s 0) 1))
+            (call-leaf au-mask ctx (+ (offsetof AuActiveCtx voices) (offsetof AuVoiceBlock active_voice_mask)) (field-get AuRender cur s 0) 0)
+            (call-leaf au-mask ctx (+ (offsetof AuActiveCtx voices) (offsetof AuVoiceBlock pending_note_off_mask)) (field-get AuRender cur s 0) 1))
           (set! a (call-leaf au-goto s 16))))
       (if (= ph 16) (set! a (call-leaf au-noteoff s nm)))
       (if (= ph 17) (set! a (call-leaf au-copy-in s ctx inb)))
@@ -718,8 +780,8 @@
 (def adsp_s_plg_au_param_set ((ad (slice u8 mut)) (params (slice u8)) (pc i64) (pid i64) (v f64)) -> i64
   (let* ((np i64 (if (> pc 64) 64 pc))
          (slot i64 (call-leaf adsp_s_plg_au_find_slot params np pid)))
-    (if (or (< (len ad) 696) (>= slot np) (> (+ (* slot 40) 40) (len params))) (return 0))
-    (atomic-store-u64! ad (+ 176 (shl slot 3))
+    (if (or (< (len ad) (sizeof AuAdapter)) (>= slot np) (> (+ (* slot (sizeof AuParamDesc)) (sizeof AuParamDesc)) (len params))) (return 0))
+    (atomic-store-u64! ad (+ (offsetof AuAdapter param_bits) (* slot (elem-sizeof AuAdapter param_bits)))
                        (f64->bits (call-leaf au-clamp-p params slot v)) :relaxed)
     (call-leaf au-dirty-or ad (shl 1 slot))
     (return 1)))
@@ -728,6 +790,6 @@
 (def adsp_s_plg_au_param_get ((ad (slice u8)) (params (slice u8)) (pc i64) (pid i64) (out (slice u8 mut))) -> i64
   (let* ((np i64 (if (> pc 64) 64 pc))
          (slot i64 (call-leaf adsp_s_plg_au_find_slot params np pid)))
-    (if (or (< (len ad) 688) (< (len out) 8) (>= slot np)) (return 0))
-    (put-u64! out 0 (atomic-load-u64 ad (+ 176 (shl slot 3)) :relaxed))
+    (if (or (< (len ad) (offsetof AuAdapter param_dirty_mask)) (< (len out) 8) (>= slot np)) (return 0))
+    (put-u64! out 0 (atomic-load-u64 ad (+ (offsetof AuAdapter param_bits) (* slot (elem-sizeof AuAdapter param_bits))) :relaxed))
     (return 1)))

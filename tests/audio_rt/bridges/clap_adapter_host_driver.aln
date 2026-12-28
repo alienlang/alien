@@ -18,7 +18,7 @@
 /* A recording kernel. Its shape comes from globals, so one vtable can present a mono input,
    a stereo output, 32 outputs, or a shape activation must refuse. */
 static uint32_t g_in = 1, g_out = 2, g_max = 64, g_ring = 256, g_pos = 0;
-static int g_fail_multi = 0, g_push_rc = 0;
+static int g_fail_multi = 0, g_push_rc = 0, g_init_rc = 0;
 static uint32_t g_refuse_target = UINT32_MAX;
 static struct { uint32_t id; double v; } g_sets[512];
 static int g_nsets = 0;
@@ -36,7 +36,7 @@ static uint32_t k_in(void) { return g_in; }
 static uint32_t k_out(void) { return g_out; }
 static uint32_t k_zero(void) { return 0; }
 static uint32_t k_ring(void) { return g_ring; }
-static int32_t k_init(void *s, uint32_t sr) { (void)s; (void)sr; g_init++; return 0; }
+static int32_t k_init(void *s, uint32_t sr) { (void)s; (void)sr; g_init++; return g_init_rc; }
 static int32_t k_set(void *s, uint32_t id, double v) {
   (void)s; if (g_nsets < 512) { g_sets[g_nsets].id = id; g_sets[g_nsets].v = v; g_nsets++; } return 0;
 }
@@ -92,7 +92,7 @@ struct evs {
 static uint32_t ev_size(const clap_input_events_t *l) { return ((struct evs *)l->ctx)->n; }
 static const clap_event_header_t *ev_get(const clap_input_events_t *l, uint32_t i) {
   struct evs *e = (struct evs *)l->ctx;
-  if (i >= e->n) return NULL;
+  if (i >= e->n || i >= 320) return NULL; /* A longer list ends in missing events. */
   e->gets[i]++;
   if (e->ngets < 640) {
     e->order[e->ngets] = i;
@@ -178,6 +178,10 @@ static int ports_and_activation(void) {
   CHK(!p->activate(p, 48000.0, 1, 64));
   g_in = 1;
   CHK(!p->activate(p, 0.0, 1, 64));
+  /* A kernel that fails to start leaves the plugin inactive and ready to try again. */
+  g_init_rc = ADSP_ERR_ARG;
+  CHK(!p->activate(p, 48000.0, 1, 64) && run(p, 64, NULL) == CLAP_PROCESS_ERROR);
+  g_init_rc = 0;
 
   /* Activation replays every shadow parameter, then zeroes the voice gates. One value moves
      off its default first, so a dropped or partial replay shows up in the trace. */
@@ -316,6 +320,15 @@ static int notes(void) {
   CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE);
   CHK(g_npush == 1 && g_push[0].target == 1002 && g_push[0].v == 0.0);
   CHK(adsp_clap_get_pending_note_off_mask(p) == 0 && adsp_clap_get_active_voice_mask(p) == 0);
+
+  /* 2048 events fit the scan. One more could be a note-off nobody reads, so every voice is armed. */
+  ev_init(&e, &in); e.n = 4;
+  for (int i = 0; i < 4; i++) e.items[i] = &on[i].header;
+  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE && adsp_clap_get_active_voice_mask(p) == 0xFull);
+  ev_init(&e, &in); e.n = 2048;
+  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE && adsp_clap_get_pending_note_off_mask(p) == 0);
+  e.n = 2049;
+  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE && adsp_clap_get_pending_note_off_mask(p) == 0xFull);
   p->destroy(p);
   return 0;
 }
