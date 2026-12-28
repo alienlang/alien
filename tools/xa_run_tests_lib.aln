@@ -2346,7 +2346,24 @@
       "tests/media/w5_camera/cases_c_mods/nv21_camera_preconditions.aln"
       "tests/media/webp_anim_enc_mods/geom_predicates.aln"
       "tests/media/webp_anim_enc_mods/roundtrips_1080p.aln"
-      "tests/media/webp_anim_enc_mods/roundtrips_core.aln"))
+      "tests/media/webp_anim_enc_mods/roundtrips_core.aln"
+      "tests/game/bench_g4/bridge_mods/checks_node.aln"
+      "tests/game/bench_g4/bridge_mods/checks_refusals.aln"
+      "tests/game/bench_g4/bridge_mods/checks_run.aln"
+      "tests/game/bench_g4/bridge_mods/checks_text.aln"
+      "tests/game/bench_w4/cli_mods/cli_faults.aln"
+      "tests/game/bench_w4/cli_mods/cli_flags.aln"
+      "tests/game/bench_w4/cli_mods/cli_reports.aln"
+      "tests/game/bench_w4/cli_mods/cli_run.aln"
+      "tests/game/bench_w4/cli_mods/cli_timings.aln"
+      "tests/game/games_wasm_ops_a_mods/hotreload_part2_livec.aln"
+      "tests/game/games_wasm_ops_a_mods/hotreload_part2_probation.aln"
+      "tests/game/games_wasm_ops_a_mods/hotreload_part2_revert.aln"
+      "tests/game/wasm_e2e_mods/verify_flagships.aln"
+      "tests/game/wasm_e2e_mods/verify_lockstep.aln"
+      "tests/game/wasm_e2e_mods/verify_presets.aln"
+      "tests/game/wasm_e2e_mods/verify_run.aln"
+      "tests/game/wasm_e2e_mods/verify_saucer.aln"))
 
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list

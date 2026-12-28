@@ -1,0 +1,32 @@
+;;; tests/game/bench_w4/cli_mods/cli_timings.aln -- Zero timings and the median of an even run count.
+
+(module bench_w4.cli_mods.cli_timings
+  (export check-timings)
+  (import bench_w4.support :only (Ctx ctx-cmd ctx-env ctx-mock-worker ctx-node ctx-repo ctx-root ctx-wasm ctx-worker has-text invoke make-ctx require))
+
+  ;; Checks how raw worker samples near 0 ms and an even number of runs are reported.
+  (def check-timings ((c Ctx) (work str) (tag str)) -> bool !exec
+    ;; Sub-0.0005 ms and 0 ms timings preserve legacy 0 printing (and null speedup when alien median rounds to 0).
+    (let* ((c-zero (make-ctx (ctx-repo c) (ctx-root c) (ctx-wasm c) (ctx-worker c) (ctx-mock-worker c) (ctx-node c)
+                     (ctx-cmd c) (append (ctx-env c)
+                                   (list (cons "MOCK_W4_MODE" "raw")
+                                         (cons "MOCK_W4_RAW"
+                                           "{\"runtime\":\"Node v24.0.0\",\"warmup\":0,\"ticks\":10,\"runs\":1,\"alien_g1\":{\"samples\":[0.0004],\"checksums\":[100]},\"js_g1\":{\"samples\":[1],\"checksums\":[100]},\"alien_g2\":{\"samples\":[1],\"checksums\":[100]},\"js_g2\":{\"samples\":[0],\"checksums\":[100]}}")))))
+           (rz (invoke c-zero work (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c)
+                                         "--worker-script" (ctx-mock-worker c) "--warmup" "0" "--ticks" "10" "--runs" "1"))))
+      (require (and (fx= (at rz 0) 0) (has-text (at rz 1) "\"median_ms\": 0,")
+                    (has-text (at rz 1) "\"speedup_alien_vs_js\": null")
+                    (has-text (at rz 1) "\"speedup_alien_vs_js\": 0"))
+        (cat tag ": legacy 0 timing failed: rc=" (str (at rz 0)) " out=" (at rz 1) " err=" (at rz 2))))
+    ;; Even run count (runs=4) selects upper-mid sample index floor(n/2) matching legacy JS measureRuns.
+    (let* ((c-even (make-ctx (ctx-repo c) (ctx-root c) (ctx-wasm c) (ctx-worker c) (ctx-mock-worker c) (ctx-node c)
+                     (ctx-cmd c) (append (ctx-env c)
+                                   (list (cons "MOCK_W4_MODE" "raw")
+                                         (cons "MOCK_W4_RAW"
+                                           "{\"runtime\":\"Node v24.0.0\",\"warmup\":0,\"ticks\":10,\"runs\":4,\"alien_g1\":{\"samples\":[10,2,8,4],\"checksums\":[100,100,100,100]},\"js_g1\":{\"samples\":[10,2,8,4],\"checksums\":[100,100,100,100]},\"alien_g2\":{\"samples\":[10,2,8,4],\"checksums\":[100,100,100,100]},\"js_g2\":{\"samples\":[10,2,8,4],\"checksums\":[100,100,100,100]}}")))))
+           (re4 (invoke c-even work (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c)
+                                          "--worker-script" (ctx-mock-worker c) "--warmup" "0" "--ticks" "10" "--runs" "4"))))
+      (require (and (fx= (at re4 0) 0) (has-text (at re4 1) "\"median_ms\": 8,")
+                    (has-text (at re4 1) "\"min_ms\": 2,") (has-text (at re4 1) "\"max_ms\": 10,"))
+        (cat tag ": even runs=4 median failed: rc=" (str (at re4 0)) " out=" (at re4 1) " err=" (at re4 2)))))
+)

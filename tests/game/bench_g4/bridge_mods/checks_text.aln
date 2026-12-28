@@ -1,0 +1,23 @@
+;;; tests/game/bench_g4/bridge_mods/checks_text.aln -- Size, layout and banned words of the bridge source.
+
+(module bench_g4.bridge_mods.checks_text
+  (export count-lines lacks-all)
+  (import bench_g4.support :only (chk has-text StrList))
+
+  ;; Raise the first line of text over 120 columns or with two statements, or count the lines.
+  (def count-lines ((text str) (pos i64) (n i64)) -> i64
+    (let ((end (string-find text "\n" pos)))
+      (if (fx< end 0)
+        (if (fx= pos (len text)) n (error "bridge must end with a newline"))
+        (let* ((line (sub text pos end)) (semi (string-find line ";" 0)))
+          (if (and (fx<= (len line) 120)
+                   (or (fx< semi 0) (has-text line "for (") (fx< (string-find line ";" (fx+ semi 1)) 0)))
+            (count-lines text (fx+ end 1) (fx+ n 1))
+            (error (cat "bridge line is over 120 columns or packs statements: " line)))))))
+
+  ;; True when text has none of the words.
+  (def lacks-all ((text str) (words StrList)) -> bool !io
+    (or (null words)
+        (and (chk (not (has-text text (car words))) (cat "bridge must leave '" (car words) "' to Alien"))
+             (lacks-all text (cdr words)))))
+)

@@ -1,0 +1,32 @@
+;;; tests/game/wasm_e2e_mods/verify_saucer.aln -- Saucer Breaker run, exports, resize, tuning and recovery results.
+
+(module wasm_e2e_mods.verify_saucer
+  (export check-saucer)
+  (import sjson :as j)
+  (import e2e_mods.e2e_support :only (check-canonical-exports chk))
+
+  ;; Check the 300-tick run of Saucer Breaker, its exports, and its buffer and recovery edge cases.
+  (def check-saucer ((sb any)) -> bool
+    ;; 1. Saucer Breaker 300-tick + 13 exports + -6 resize + AGOV/AGST + recovery cap
+    (chk (and (fx= (j/jget-int sb "imports" -1) 0) (equal (j/jget-str sb "id" "") "saucer_breaker")
+              (fx= (j/jget-int sb "abi" 0) 1) (fx= (j/jget-int sb "schemaLen" 0) 32)
+              (fx= (j/jget-int sb "fixedDt" 0) 16667) (equal (j/jget-str sb "state" "") "running")
+              (fx= (j/jget-int sb "bootCkptLen" 0) 1200) (j/jget-bool sb "bootEq" nil)
+              (j/jget-bool sb "validAgdl" nil) (j/jget-bool sb "frameEq" nil)
+              (fx= (j/jget-int sb "lastTick" 0) 300) (fx>= (j/jget-int sb "ckptTick" 0) 240)
+              (fx= (j/jget-int sb "replayLen" 0) 300))
+         "saucer_breaker 300-tick determinism + checkpoint")
+    (check-canonical-exports (j/jget-vec sb "exports" (vec))
+      (list "memory" "ag_abi_version" "ag_game_id" "ag_schema_hash" "ag_param_contract"
+            "ag_fixed_dt_us" "ag_last_needed" "ag_init" "ag_telemetry"
+            "ag_step" "ag_render" "ag_snapshot" "ag_restore"))
+    (chk (and (fx= (j/jget-int sb "rcSmall" 0) -6) (fx> (j/jget-int sb "need1" 0) 16)
+              (fx= (j/jget-int sb "need1" 0) (j/jget-int sb "need2" -1))
+              (j/jget-bool sb "setParam0" nil) (fx= (j/jget-int sb "tunedGen" 0) 1)
+              (fx= (j/jget-int sb "tunedSnapLen" 0) 1728) (fx= (j/jget-int sb "corruptRc" 0) -7)
+              (fx= (j/jget-int sb "goodRc" -1) 0) (j/jget-bool sb "recOk" nil)
+              (equal (j/jget-str sb "recState" "") "running") (fx= (j/jget-int sb "recCnt" 0) 1)
+              (equal (j/jget-str sb "haltedState" "") "halted") (j/jget-bool sb "fatalHit" nil)
+              (fx= (j/jget-int sb "cacheAfterDestroy" -1) 0))
+         "saucer_breaker -6 resize, AGOV/AGST, recovery cap, destroy"))
+)

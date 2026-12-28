@@ -1,0 +1,34 @@
+;;; tests/game/bench_g4/bridge_mods/checks_run.aln -- Every check of the bridge in order.
+
+(module bench_g4.bridge_mods.checks_run
+  (export check-bridge)
+  (import sh :as sh)
+  (import bench_g4.support :only (chk Ctx ctx-dir ctx-node pass src))
+  (import bench_g4.bridge_mods.checks_text :only (count-lines lacks-all))
+  (import bench_g4.bridge_mods.checks_refusals :only (bad-calls bad-calls-refused bridge impostors impostors-refused))
+  (import bench_g4.bridge_mods.checks_node :only (closes-files gzip-source))
+
+  ;; ---- Bridge ----
+
+  ;; Size limits, syntax, refusals and file sizes of the bridge.
+  (def check-bridge ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((path (src c "bench/games/bench_g4.mjs"))
+           (text (read-file path))
+           (sample (src c "lib/sjson.aln"))
+           (parsed (sh/exec-timeout 60 nil (list (ctx-node c) "--check" path) ""))
+           (sizes (bridge c (list "sizes" sample)))
+           (want (sh/exec-timeout 60 nil (list (ctx-node c) "-e" (gzip-source) sample) "")))
+      (and (chk (fx<= (count-lines text 0 0) 65) "bridge exceeds 65 lines")
+           (lacks-all text (list ".sort" "toFixed" "median" "percentile" "writeFile" "process.env" "/tmp" "schema"
+                                 "child_process"))
+           (chk (fx= (at parsed 0) 0) (cat "node --check: " (at parsed 2)))
+           (chk (and (fx= (at want 0) 0) (equal (at sizes 1) (at want 1)))
+                (cat "bridge sizes: " (at sizes 1) (at sizes 2) "want gzip-9: " (at want 1)))
+           (bad-calls-refused c (bad-calls sample sample))
+           (impostors-refused c sample (impostors))
+           (closes-files c sample (list "sizes" sample) 0)
+           (closes-files c (ctx-dir c) (list "sizes" (ctx-dir c)) 1)
+           (closes-files c sample (list "g4b" sample sample "1") 1)
+           (closes-files c (ctx-dir c) (list "g4b" sample (ctx-dir c) "1") 1)
+           (pass "bridge is small, packs at level 9, closes its files and refuses bad arguments and files"))))
+)

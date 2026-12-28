@@ -1,0 +1,42 @@
+;;; tests/game/wasm_e2e_mods/verify_flagships.aln -- Flagship 2D and 3D, Void Sentinel and Aether Drift results.
+
+(module wasm_e2e_mods.verify_flagships
+  (export check-flagships)
+  (import sjson :as j)
+  (import e2e_mods.e2e_support :only (chk))
+
+  ;; Check ghost racing, live parameters, hot reload and the 600-tick restore of the flagship games.
+  (def check-flagships ((pr any) (h3 any) (vs any) (ad any)) -> bool
+    ;; 3. Flagship 2D (Plasma Rift) + Flagship 3D (Hyperion 3D) + Void Sentinel + Aether Drift 600-tick
+    (chk (and (fx= (j/jget-int pr "imports" -1) 0) (equal (j/jget-str pr "id" "") "plasma_rift")
+              (j/jget-bool pr "frameEq" nil) (fx> (j/jget-int pr "snapLen" 0) 100)
+              (fx= (j/jget-int pr "restoreRc" -1) 0)
+              (j/jget-bool pr "restoreFrameEq" nil) (fx= (j/jget-int pr "ghostLen" 0) 120)
+              (fx= (j/jget-int pr "ghostSeed" 0) 20261210)
+              (j/jget-bool pr "ghostEq" nil) (j/jget-bool pr "setParamOk" nil)
+              (fx>= (j/jget-int pr "paramMutGen" 0) 1)
+              (fx>= (j/jget-int (get-or (get-or pr "ops" nil) "counts" nil) "12" 0) 1)
+              (fx>= (j/jget-int (get-or (get-or pr "ops" nil) "counts" nil) "5" 0) 12))
+         "plasma_rift flagship 2D + ghost racing + op5/op12")
+    (chk (and (fx= (j/jget-int h3 "imports" -1) 0) (equal (j/jget-str h3 "id" "") "hyperion_3d")
+              (j/jget-bool h3 "frameEq" nil) (fx> (j/jget-int h3 "snapLen" 0) 100)
+              (fx= (j/jget-int h3 "restoreRc" -1) 0)
+              (j/jget-bool h3 "restoreFrameEq" nil) (fx= (j/jget-int h3 "ghostLen" 0) 120)
+              (fx= (j/jget-int h3 "ghostSeed" 0) 20263000)
+              (j/jget-bool h3 "ghostEq" nil) (j/jget-bool h3 "setParamOk" nil)
+              (fx>= (j/jget-int h3 "paramMutGen" 0) 1)
+              (fx>= (j/jget-int (get-or (get-or h3 "ops" nil) "counts" nil) "12" 0) 1)
+              (fx>= (j/jget-int (get-or (get-or h3 "ops" nil) "counts" nil) "5" 0) 40))
+         "hyperion_3d flagship 3D + ghost racing + op5/op12")
+    (chk (and (f64> (f64 (at (j/jget-vec vs "tel" (vec)) 4)) 0.1)
+              (j/jget-bool vs "vsHrOk" nil) (fx= (j/jget-int vs "vsHrTick" 0) 16)
+              (j/jget-bool vs "vsRecOk" nil))
+         "void_sentinel_3d steer + fresh hotReload + fault recovery")
+    (let ((t600 (j/jget-vec ad "tel600" (vec))))
+      (chk (and (fx= (j/jget-int ad "tel0Len" 0) 64) (fx= (j/jget-int ad "mutGen" 0) 1)
+                (f64> (f64 (at t600 2)) 0.5) (f64> (f64 (at t600 3)) 3.5)
+                (f64= (f64 (at t600 6)) 1.0)
+                (fx> (j/jget-int ad "snap600Len" 0) 68)
+                (fx= (j/jget-int ad "restore600Rc" -1) 0))
+           "aether_drift_3d 64-slot AGMP v2 telemetry + 600-tick >=4 rings restore")))
+)
