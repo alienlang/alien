@@ -1,253 +1,98 @@
 ;;; Snapshots, parallel jobs, the clean baseline, and mutant preparation and batches for the Lean mutant harness.
 
 (module lean_mutant.jobs
-  (export read-rel read-contract read-sources put-file start-proof finish-proof slice-path case-dir file-job
-          run-jobs result-of audited target-thms first-failure compile-base clean-extraction contract-thms
-          full-proof-error slice-error clean-refute-error replay-error put-controls prepare prepare-twins
-          write-slices checker-batch compile-batch verdict-batch audit-batch)
-  (import sh :as sh)
-  (import str :as s)
-  (import verify_mutants :as vm)
-  (import lean_mutant.model :only (Case Case-id Case-file Case-thm Case-needle Case-repl Case-helpers Control-edit
-                              Control-preserve Suite Suite-ext-mod Suite-proof-mod Suite-contract Suite-extract-flag
-                              Suite-control Ctx Ctx-suite Ctx-root Ctx-tmp Ctx-lean Ctx-jobs Ctx-sources Ctx-ext
-                              Ctx-proof Ctx-contract JobResult Results each keep-if join-path lean-dir ext-rel
-                              proof-rel out-of control-case brief dirty? slot-files))
-  (import lean_mutant.claims :only (entry-name claim-decl claim-context refute-name tactic-block refute-body
-                              decoy-body forgeries audit-source slice-source hit-spans blank-twins))
+  (export read-rel read-contract read-sources put-file start-proof finish-proof slice-path case-dir file-job run-jobs result-of audited target-thms first-failure compile-base clean-extraction contract-thms full-proof-error slice-error clean-refute-error replay-error put-controls prepare prepare-twins write-slices checker-batch compile-batch verdict-batch audit-batch)
+  (import lean_mutant.model :only (Suite Case Ctx JobResult Results))
+  (import lean_mutant.jobs_mods.snapshots :as m1)
+  (import lean_mutant.jobs_mods.execution :as m2)
+  (import lean_mutant.jobs_mods.baseline :as m3)
+  (import lean_mutant.jobs_mods.preparation :as m4)
+  (import lean_mutant.jobs_mods.batches :as m5)
 
-  ;; ---- Snapshots and jobs ----
+  ;; Forwards read-rel to the snapshots module.
+  (def read-rel ((root str) (rel str)) -> str (!fs-ro !try) (m1/read-rel root rel))
 
-  (def read-rel ((root str) (rel str)) -> str (!fs-ro !try) (sh/read-file-or (sh/path-join root rel) ""))
+  ;; Forwards read-contract to the snapshots module.
+  (def read-contract ((root str) (su Suite)) -> (list str) (!fs-ro !try) (m1/read-contract root su))
 
-  ;; Blank-line separated entries of the frozen contract.
-  (def read-contract ((root str) (su Suite)) -> (list str) (!fs-ro !try)
-    (each (lambda ((e str)) (s/trim e)) (s/split-str (read-rel root (cat (lean-dir su) "/" (Suite-contract su))) "\n\n")))
+  ;; Forwards read-sources to the snapshots module.
+  (def read-sources ((root str) (files (list str)) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !try) (m1/read-sources root files acc))
 
-  ;; Production sources of the inventory as (path . text) pairs.
-  (def read-sources ((root str) (files (list str)) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !try)
-    (if (null files) (reverse acc)
-      (read-sources root (cdr files) (cons (cons (car files) (sh/read-file-or (sh/path-join root (car files)) "")) acc))))
+  ;; Forwards put-file to the snapshots module.
+  (def put-file ((dir str) (rel str) (text str)) -> bool (!fs !try) (m1/put-file dir rel text))
 
-  ;; Write one file below dir, creating its parent.
-  (def put-file ((dir str) (rel str) (text str)) -> bool (!fs !try)
-    (let ((dst (sh/path-join dir rel))) (and (sh/mkdir-p (sh/dirname dst)) (sh/write-atomic dst text 420))))
+  ;; Forwards start-proof to the execution module.
+  (def start-proof ((ctx Ctx)) -> i64 !exec (m2/start-proof ctx))
 
-  ;; Write sources below dir with an optional edit; "" or a diagnostic.
-  (def- put-sources ((dir str) (srcs (list (pair str str))) (ed (? Case))) -> str (!fs !try)
-    (if (null srcs) ""
-      (let* ((rel (car (car srcs))) (raw (cdr (car srcs))))
-        (bind ((ok bool) (text str))
-          (if (and (not (null ed)) (equal (Case-file ed) rel)) (vm/replace-unique raw (Case-needle ed) (Case-repl ed)) (values t raw))
-          (cond ((equal raw "") (cat "cannot read " rel))
-                ((not ok) (cat "edit is not unique in " rel))
-                ((not (put-file dir rel text)) (cat "cannot write " rel))
-                (t (put-sources dir (cdr srcs) ed)))))))
+  ;; Forwards finish-proof to the execution module.
+  (def finish-proof ((ctx Ctx) (h i64) (acc Results)) -> Results (!fs-ro !exec !try) (m2/finish-proof ctx h acc))
 
-  ;; Repository snapshot holding exactly what the extraction checker reads.
-  (def- stage ((ctx Ctx) (dir str) (srcs (list (pair str str))) (ed (? Case))) -> str (!fs !fs-ro !try)
-    (let ((vt "bench/verify/verif_targets.aln"))
-      (if (and (put-file dir vt (sh/read-file-or (sh/path-join (Ctx-root ctx) vt) "")) (put-file dir (ext-rel (Ctx-suite ctx)) (Ctx-ext ctx)))
-        (put-sources dir srcs ed) (cat "cannot write snapshot " dir))))
+  ;; Forwards slice-path to the execution module.
+  (def slice-path ((ctx Ctx) (thm str)) -> str (m2/slice-path ctx thm))
 
-  ;; Run the shipped verifier inside snapshot dir.
-  (def- verifier-job ((ctx Ctx) (id str) (dir str) (args (list str))) -> any
-    (let ((root (Ctx-root ctx)))
-      (vec id (append (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib") (cat root "/bench/verify/run_verify.aln")) args)
-           (list (cons "ALIEN_TRUSTED_BIN_DIR" (cat root "/build")) (cons "TMPDIR" (Ctx-tmp ctx))) dir 120)))
+  ;; Forwards case-dir to the execution module.
+  (def case-dir ((ctx Ctx) (c Case)) -> str (m2/case-dir ctx c))
 
-  (def- stale-job ((ctx Ctx) (id str) (dir str)) -> any
-    (verifier-job ctx id dir (list "--check-crypto-extraction" (Suite-ext-mod (Ctx-suite ctx)))))
-  (def- regen-job ((ctx Ctx) (id str) (dir str)) -> any (verifier-job ctx id dir (list (Suite-extract-flag (Ctx-suite ctx)))))
+  ;; Forwards file-job to the execution module.
+  (def file-job ((ctx Ctx) (id str) (ext-dir str) (path str)) -> any (m2/file-job ctx id ext-dir path))
 
-  ;; Warnings-as-errors Lean run with extraction directory `ext-dir` first on the module path.
-  (def- lean-job ((ctx Ctx) (id str) (ext-dir str) (secs i64) (args (list str))) -> any
-    (vec id (append (list (Ctx-lean ctx) "-DwarningAsError=true") args)
-         (list (cons "LEAN_PATH" (cat ext-dir ":" (Ctx-tmp ctx) "/base"))) nil secs))
+  ;; Forwards run-jobs to the execution module.
+  (def run-jobs ((n i64) (jobs (list any)) (acc Results)) -> Results (!io !fs-ro !exec !actors !try) (m2/run-jobs n jobs acc))
 
-  ;; Compile regenerated extraction regen into ext-dir.
-  (def- olean-job ((ctx Ctx) (id str) (regen str) (ext-dir str)) -> any
-    (let ((su (Ctx-suite ctx)))
-      (lean-job ctx id ext-dir 300 (list "--threads=1" "-R" (sh/path-join regen (lean-dir su)) "-o"
-        (cat ext-dir "/" (Suite-ext-mod su) ".olean") (sh/path-join regen (ext-rel su))))))
+  ;; Forwards result-of to the execution module.
+  (def result-of ((rs Results) (id str)) -> JobResult (m2/result-of rs id))
 
-  ;; Start checking the whole proof file in the background, compiling it into the clean directory and logging to a file.
-  (def start-proof ((ctx Ctx)) -> i64 !exec
-    (let* ((su (Ctx-suite ctx)) (clean (cat (Ctx-tmp ctx) "/clean")) (dir (sh/path-join (Ctx-root ctx) (lean-dir su))))
-      (proc-spawn (list "/bin/sh" "-c" "log=$1; shift; exec timeout 480 env \"$@\" >\"$log\" 2>&1" "_" (cat clean "/proof.log")
-        (cat "LEAN_PATH=" clean ":" (Ctx-tmp ctx) "/base") (Ctx-lean ctx) "-DwarningAsError=true" "-R" dir
-        "-o" (cat clean "/" (Suite-proof-mod su) ".olean") (cat dir "/" (Suite-proof-mod su) ".lean")))))
+  ;; Forwards audited to the execution module.
+  (def audited ((rs Results) (id str)) -> JobResult (m2/audited rs id))
 
-  ;; Wait for the background proof and record it as job "clean proof".
-  (def finish-proof ((ctx Ctx) (h i64) (acc Results)) -> Results (!fs-ro !exec !try)
-    (let ((rc (proc-wait h)))
-      (put acc "clean proof" (vec "clean proof" rc (sh/read-file-or (cat (Ctx-tmp ctx) "/clean/proof.log") "") "" 0))))
+  ;; Forwards target-thms to the execution module.
+  (def target-thms ((cs (list Case)) (acc (list str))) -> (list str) (m2/target-thms cs acc))
 
-  (def slice-path ((ctx Ctx) (thm str)) -> str (join-path (list (Ctx-tmp ctx) "slice" thm (cat (Suite-proof-mod (Ctx-suite ctx)) ".lean"))))
-  (def case-dir ((ctx Ctx) (c Case)) -> str (join-path (list (Ctx-tmp ctx) "case" (Case-id c))))
-  ;; Directory of generated control proof `id`.
-  (def- proof-dir ((ctx Ctx) (id str)) -> str (join-path (list (case-dir ctx (control-case (Ctx-suite ctx))) "proof" id)))
-  (def file-job ((ctx Ctx) (id str) (ext-dir str) (path str)) -> any (lean-job ctx id ext-dir 300 (list "--threads=1" path)))
+  ;; Forwards first-failure to the execution module.
+  (def first-failure ((rs Results) (ids (list str))) -> str (m2/first-failure rs ids))
 
-  ;; Compile the generated proof in dir against extraction ext-dir, and audit the result.
-  (def- refute-job ((ctx Ctx) (id str) (ext-dir str) (dir str)) -> any
-    (lean-job ctx id ext-dir 300 (list "--threads=1" "-R" dir "-o" (cat dir "/Refute.olean") (cat dir "/Refute.lean"))))
-  (def- audit-job ((ctx Ctx) (id str) (ext-dir str) (dir str)) -> any (file-job ctx (cat "audit:" id) ext-dir (cat dir "/Audit.lean")))
+  ;; Forwards compile-base to the baseline module.
+  (def compile-base ((ctx Ctx) (dir str) (mods (list str))) -> str (!io !fs-ro !exec !actors !try) (m3/compile-base ctx dir mods))
 
-  ;; Run jobs on n workers and index their results by id.
-  (def run-jobs ((n i64) (jobs (list any)) (acc Results)) -> Results (!io !fs-ro !exec !actors !try)
-    (index-results (sh/run-parallel n jobs) acc))
-  (def- index-results ((rs (list any)) (acc Results)) -> Results
-    (if (null rs) acc (index-results (cdr rs) (put acc (str (at (car rs) 0)) (car rs)))))
-  (def result-of ((rs Results) (id str)) -> JobResult (get-or rs id (vec id 127 "" "missing worker result" 0)))
+  ;; Forwards clean-extraction to the baseline module.
+  (def clean-extraction ((ctx Ctx) (phase str) (srcs (list (pair str str)))) -> str (!io !fs !fs-ro !exec !actors !try) (m3/clean-extraction ctx phase srcs))
 
-  ;; Audit of generated proof `id`, or the compiler's own result when that failed.
-  (def audited ((rs Results) (id str)) -> JobResult
-    (let ((r (result-of rs id))) (if (and (fx= (at r 1) 0) (not (dirty? (out-of r)))) (result-of rs (cat "audit:" id)) r)))
+  ;; Forwards contract-thms to the baseline module.
+  (def contract-thms ((ctx Ctx)) -> (list str) (m3/contract-thms ctx))
 
-  ;; Distinct target theorems in case order.
-  (def target-thms ((cs (list Case)) (acc (list str))) -> (list str)
-    (if (null cs) (reverse acc) (target-thms (cdr cs) (if (member (Case-thm (car cs)) acc) acc (cons (Case-thm (car cs)) acc)))))
+  ;; Forwards full-proof-error to the baseline module.
+  (def full-proof-error ((ctx Ctx) (rs Results) (id str)) -> str (m3/full-proof-error ctx rs id))
 
-  ;; First diagnostic among jobs that must succeed without warnings, or "".
-  (def first-failure ((rs Results) (ids (list str))) -> str
-    (if (null ids) ""
-      (let ((r (result-of rs (car ids))))
-        (if (and (fx= (at r 1) 0) (not (dirty? (out-of r)))) (first-failure rs (cdr ids)) (cat (car ids) ": " (brief r))))))
+  ;; Forwards slice-error to the baseline module.
+  (def slice-error ((ctx Ctx) (rs Results) (thms (list str))) -> str (m3/slice-error ctx rs thms))
 
-  ;; ---- Clean baseline ----
+  ;; Forwards clean-refute-error to the baseline module.
+  (def clean-refute-error ((rs Results) (cs (list Case))) -> str (m3/clean-refute-error rs cs))
 
-  ;; Compile the shared Lean support modules of dir in dependency order; "" or a diagnostic.
-  (def compile-base ((ctx Ctx) (dir str) (mods (list str))) -> str (!io !fs-ro !exec !actors !try)
-    (if (null mods) ""
-      (let* ((m (car mods))
-             (rs (run-jobs (Ctx-jobs ctx) (list (lean-job ctx m (cat (Ctx-tmp ctx) "/base") 300
-                   (list "-R" dir "-o" (cat (Ctx-tmp ctx) "/base/" m ".olean") (cat dir "/" m ".lean")))) (make-map)))
-             (why (first-failure rs (list m))))
-        (if (equal why "") (compile-base ctx dir (cdr mods)) why))))
+  ;; Forwards replay-error to the baseline module.
+  (def replay-error ((ctx Ctx) (thms (list str))) -> str (!io !fs !fs-ro !exec !actors !try) (m3/replay-error ctx thms))
 
-  ;; Clean snapshot `phase`: the checker accepts it, regeneration is byte-identical, and the extraction compiles.
-  (def clean-extraction ((ctx Ctx) (phase str) (srcs (list (pair str str)))) -> str (!io !fs !fs-ro !exec !actors !try)
-    (let* ((dir (cat (Ctx-tmp ctx) "/" phase)) (snap (cat dir "/snap")) (regen (cat dir "/regen")) (su (Ctx-suite ctx))
-           (e1 (stage ctx snap srcs nil)) (e2 (stage ctx regen srcs nil))
-           (r1 (run-jobs (Ctx-jobs ctx) (list (stale-job ctx "checker" snap) (regen-job ctx "re-extraction" regen)) (make-map)))
-           (r2 (run-jobs (Ctx-jobs ctx) (list (olean-job ctx "extraction" regen dir)) r1)))
-      (cond ((not (equal (cat e1 e2) "")) (cat e1 e2))
-            ((not (equal (sh/read-file-or (sh/path-join regen (ext-rel su)) "") (Ctx-ext ctx))) "re-extraction is not byte-identical")
-            (t (first-failure r2 (list "checker" "re-extraction" "extraction"))))))
+  ;; Forwards put-controls to the preparation module.
+  (def put-controls ((ctx Ctx)) -> bool (!fs !try) (m4/put-controls ctx))
 
-  ;; Names of the contract theorems, qualified by the proof module.
-  (def contract-thms ((ctx Ctx)) -> (list str)
-    (each (lambda ((e str)) (cat (Suite-proof-mod (Ctx-suite ctx)) "." (entry-name e)))
-      (keep-if (lambda ((e str)) (not (equal (entry-name e) ""))) (Ctx-contract ctx) nil)))
+  ;; Forwards prepare to the preparation module.
+  (def prepare ((ctx Ctx) (cs (list Case))) -> str (!fs !fs-ro !try) (m4/prepare ctx cs))
 
-  ;; Require a complete proof run in which every contract theorem reports only standard axioms.
-  (def full-proof-error ((ctx Ctx) (rs Results) (id str)) -> str
-    (let ((why (first-failure rs (list id))))
-      (cond ((not (equal why "")) why)
-            ((not (vm/check-refute-axioms-ok? (out-of (result-of rs id)) (contract-thms ctx))) (cat id ": missing or nonstandard axiom report"))
-            (t ""))))
+  ;; Forwards prepare-twins to the preparation module.
+  (def prepare-twins ((ctx Ctx) (twins (list Case))) -> str (!fs !fs-ro !try) (m4/prepare-twins ctx twins))
 
-  ;; First target theorem whose clean slice fails or reports nonstandard axioms.
-  (def slice-error ((ctx Ctx) (rs Results) (thms (list str))) -> str
-    (if (null thms) ""
-      (let* ((id (cat "clean-slice:" (car thms))) (why (first-failure rs (list id))))
-        (cond ((not (equal why "")) why)
-              ((not (vm/check-refute-axioms-ok? (out-of (result-of rs id)) (list (cat (Suite-proof-mod (Ctx-suite ctx)) "." (car thms)))))
-               (cat id ": missing or nonstandard axiom report"))
-              (t (slice-error ctx rs (cdr thms)))))))
+  ;; Forwards write-slices to the preparation module.
+  (def write-slices ((ctx Ctx) (thms (list str))) -> bool (!fs !try) (m4/write-slices ctx thms))
 
-  ;; First refutation that Lean did not reject with exit 1 on the clean extraction.
-  (def clean-refute-error ((rs Results) (cs (list Case))) -> str
-    (if (null cs) ""
-      (let ((r (result-of rs (cat "clean-refute:" (Case-id (car cs))))))
-        (if (fx= (at r 1) 1) (clean-refute-error rs (cdr cs)) (cat "refutation of the clean claim: " (Case-id (car cs)) " " (brief r))))))
+  ;; Forwards checker-batch to the batches module.
+  (def checker-batch ((ctx Ctx) (cs (list Case))) -> (list any) (m5/checker-batch ctx cs))
 
-  ;; After every mutant: the repository files are unchanged, and a fresh snapshot of them passes the checker, re-extracts
-  ;; byte-identically, compiles, and still proves every target theorem.
-  (def replay-error ((ctx Ctx) (thms (list str))) -> str (!io !fs !fs-ro !exec !actors !try)
-    (let* ((su (Ctx-suite ctx)) (root (Ctx-root ctx)) (srcs (read-sources root (slot-files su) nil))
-           (same (and (equal srcs (Ctx-sources ctx)) (equal (read-rel root (ext-rel su)) (Ctx-ext ctx))
-                      (equal (s/split-lines (read-rel root (proof-rel su))) (Ctx-proof ctx)) (equal (read-contract root su) (Ctx-contract ctx))))
-           (why (if same (clean-extraction ctx "replay" srcs) "repository inputs changed during the run")))
-      (if (equal why "") (slice-error ctx (run-jobs (Ctx-jobs ctx) (clean-slices ctx thms (cat (Ctx-tmp ctx) "/replay")) (make-map)) thms) why)))
+  ;; Forwards compile-batch to the batches module.
+  (def compile-batch ((ctx Ctx) (thms (list str)) (cs (list Case))) -> (list any) (m5/compile-batch ctx thms cs))
 
-  ;; ---- Mutants ----
+  ;; Forwards verdict-batch to the batches module.
+  (def verdict-batch ((ctx Ctx) (cs (list Case))) -> (list any) (m5/verdict-batch ctx cs))
 
-  ;; Write a generated proof and its audit into dir. `goal` is the statement; `goal-expr` builds it from the audit's `claim`.
-  (def- put-proof ((ctx Ctx) (dir str) (thm str) (name str) (goal str) (goal-expr str) (body str)) -> bool (!fs !try)
-    (and (put-file dir "Refute.lean" (cat (claim-context ctx thm) "theorem " name " : " goal " := " body "\n\nend LeanMutant\n"))
-         (put-file dir "Audit.lean" (audit-source ctx thm name goal-expr dir))))
-
-  ;; Write a proof of `Not TargetClaim` for c into dir.
-  (def- put-refutation ((ctx Ctx) (dir str) (c Case) (body str)) -> bool (!fs !try)
-    (put-proof ctx dir (Case-thm c) (refute-name c) "Not TargetClaim" "mkNot claim" body))
-
-  ;; Write the control's decoy, forgeries and proof that the frozen claim still holds.
-  (def put-controls ((ctx Ctx)) -> bool (!fs !try)
-    (let* ((ctl (Suite-control (Ctx-suite ctx))) (c (Control-edit ctl)))
-      (and (put-refutation ctx (proof-dir ctx "decoy") c (decoy-body)) (put-forgeries ctx c (forgeries c))
-           (put-proof ctx (proof-dir ctx "preserved") (Case-thm c) "preserved" "TargetClaim" "claim" (tactic-block "" (Control-preserve ctl))))))
-  (def- put-forgeries ((ctx Ctx) (c Case) (fs (list (tuple str str str)))) -> bool (!fs !try)
-    (or (null fs) (and (put-refutation ctx (proof-dir ctx (at (car fs) 0)) c (at (car fs) 1)) (put-forgeries ctx c (cdr fs)))))
-
-  ;; Write both snapshots and the refutation of each case; "" or the first diagnostic.
-  (def prepare ((ctx Ctx) (cs (list Case))) -> str (!fs !fs-ro !try)
-    (if (null cs) ""
-      (let* ((c (car cs)) (dir (case-dir ctx c)) (srcs (Ctx-sources ctx))
-             (e1 (stage ctx (cat dir "/snap") srcs c)) (e2 (stage ctx (cat dir "/regen") srcs c)))
-        (cond ((not (equal e1 "")) (cat (Case-id c) ": " e1))
-              ((not (equal e2 "")) (cat (Case-id c) ": " e2))
-              ((equal (claim-decl ctx (Case-thm c)) "") (cat (Case-id c) ": contract lacks " (Case-thm c)))
-              ((null (hit-spans ctx (cons (Case-thm c) (Case-helpers c)) nil)) (cat (Case-id c) ": unknown target or helper lemma"))
-              ((not (put-refutation ctx dir c (refute-body c))) "cannot write a refutation")
-              (t (prepare ctx (cdr cs)))))))
-
-  ;; Write the snapshots in which the blank twins are extracted; "" or a diagnostic.
-  (def prepare-twins ((ctx Ctx) (twins (list Case))) -> str (!fs !fs-ro !try)
-    (if (null twins) ""
-      (let ((e (stage ctx (cat (case-dir ctx (car twins)) "/regen") (Ctx-sources ctx) (car twins))))
-        (if (equal e "") (prepare-twins ctx (cdr twins)) (cat (Case-id (car twins)) ": " e)))))
-
-  ;; Write the proof slice of each target theorem.
-  (def write-slices ((ctx Ctx) (thms (list str))) -> bool (!fs !try)
-    (or (null thms) (and (put-file (sh/dirname (slice-path ctx (car thms))) (sh/basename (slice-path ctx (car thms))) (slice-source ctx (car thms)))
-                         (write-slices ctx (cdr thms)))))
-
-  ;; Map a job builder over cases.
-  (def- jobs-for ((cs (list Case)) (kind str) (mk (fn (str Case) any))) -> (list any)
-    (each (lambda ((c Case)) (funcall mk (cat kind ":" (Case-id c)) c)) cs))
-
-  ;; Slices of the target theorems on the clean extraction in dir.
-  (def- clean-slices ((ctx Ctx) (thms (list str)) (dir str)) -> (list any)
-    (each (lambda ((th str)) (file-job ctx (cat "clean-slice:" th) dir (slice-path ctx th))) thms))
-
-  ;; Both checker stages of every mutant, and the extraction of the first mutant's blank twins.
-  (def checker-batch ((ctx Ctx) (cs (list Case))) -> (list any)
-    (append (jobs-for cs "stale" (lambda ((id str) (c Case)) (stale-job ctx id (cat (case-dir ctx c) "/snap"))))
-            (jobs-for (append cs (blank-twins (car cs))) "regen" (lambda ((id str) (c Case)) (regen-job ctx id (cat (case-dir ctx c) "/regen"))))))
-
-  ;; Clean slices, clean refutations (which must fail), and the compiled extraction of every mutant.
-  (def compile-batch ((ctx Ctx) (thms (list str)) (cs (list Case))) -> (list any)
-    (let ((clean (cat (Ctx-tmp ctx) "/clean")))
-      (append (clean-slices ctx thms clean)
-        (append (jobs-for cs "clean-refute" (lambda ((id str) (c Case)) (file-job ctx id clean (cat (case-dir ctx c) "/Refute.lean"))))
-                (jobs-for cs "olean" (lambda ((id str) (c Case)) (olean-job ctx id (cat (case-dir ctx c) "/regen") (case-dir ctx c))))))))
-
-  ;; Generated proofs of the refactor control beyond its own refutation.
-  (def- control-proofs ((ctx Ctx)) -> (list str)
-    (append (list "decoy" "preserved") (each (lambda ((f (tuple str str str))) (at f 0)) (forgeries (control-case (Ctx-suite ctx))))))
-
-  ;; Every slice and refutation on the mutated extraction, plus the control's other proofs.
-  (def verdict-batch ((ctx Ctx) (cs (list Case))) -> (list any)
-    (let ((ext (case-dir ctx (control-case (Ctx-suite ctx)))))
-      (append (jobs-for cs "proof" (lambda ((id str) (c Case)) (file-job ctx id (case-dir ctx c) (slice-path ctx (Case-thm c)))))
-        (append (jobs-for cs "refute" (lambda ((id str) (c Case)) (refute-job ctx id (case-dir ctx c) (case-dir ctx c))))
-          (each (lambda ((id str)) (refute-job ctx id ext (proof-dir ctx id))) (control-proofs ctx))))))
-
-  ;; Audits of the generated proofs that compiled.
-  (def audit-batch ((ctx Ctx) (rs Results) (cs (list Case))) -> (list any)
-    (let ((ext (case-dir ctx (control-case (Ctx-suite ctx)))) (built (lambda ((id str)) -> bool (fx= (at (result-of rs id) 1) 0))))
-      (append (jobs-for (keep-if (lambda ((c Case)) (funcall built (cat "refute:" (Case-id c)))) cs nil) "refute"
-                (lambda ((id str) (c Case)) (audit-job ctx id (case-dir ctx c) (case-dir ctx c))))
-        (each (lambda ((id str)) (audit-job ctx id ext (proof-dir ctx id))) (keep-if built (control-proofs ctx) nil))))))
+  ;; Forwards audit-batch to the batches module.
+  (def audit-batch ((ctx Ctx) (rs Results) (cs (list Case))) -> (list any) (m5/audit-batch ctx rs cs))
+)

@@ -1,0 +1,87 @@
+;;; Execution checks and support for lean_mutant.jobs.
+
+(module lean_mutant.jobs_mods.execution
+  (export stale-job regen-job lean-job olean-job start-proof finish-proof slice-path case-dir proof-dir file-job refute-job audit-job run-jobs result-of audited target-thms first-failure)
+  (import sh :as sh)
+  (import lean_mutant.model :only (Case Case-id Case-thm Suite-ext-mod Suite-proof-mod Suite-extract-flag Ctx Ctx-suite Ctx-root Ctx-tmp Ctx-lean JobResult Results join-path lean-dir ext-rel out-of control-case brief dirty?))
+
+  ;; Run the shipped verifier inside snapshot dir.
+  (def- verifier-job ((ctx Ctx) (id str) (dir str) (args (list str))) -> any
+    (let ((root (Ctx-root ctx)))
+      (vec id (append (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib") (cat root "/bench/verify/run_verify.aln")) args)
+           (list (cons "ALIEN_TRUSTED_BIN_DIR" (cat root "/build")) (cons "TMPDIR" (Ctx-tmp ctx))) dir 120)))
+
+  ;; Builds a stale-extraction check for the suite's extracted module.
+  (def stale-job ((ctx Ctx) (id str) (dir str)) -> any
+    (verifier-job ctx id dir (list "--check-crypto-extraction" (Suite-ext-mod (Ctx-suite ctx)))))
+
+  ;; Builds a regeneration job with the suite's extraction flag.
+  (def regen-job ((ctx Ctx) (id str) (dir str)) -> any (verifier-job ctx id dir (list (Suite-extract-flag (Ctx-suite ctx)))))
+
+  ;; Warnings-as-errors Lean run with extraction directory `ext-dir` first on the module path.
+  (def lean-job ((ctx Ctx) (id str) (ext-dir str) (secs i64) (args (list str))) -> any
+    (vec id (append (list (Ctx-lean ctx) "-DwarningAsError=true") args)
+         (list (cons "LEAN_PATH" (cat ext-dir ":" (Ctx-tmp ctx) "/base"))) nil secs))
+
+  ;; Compile regenerated extraction regen into ext-dir.
+  (def olean-job ((ctx Ctx) (id str) (regen str) (ext-dir str)) -> any
+    (let ((su (Ctx-suite ctx)))
+      (lean-job ctx id ext-dir 300 (list "--threads=1" "-R" (sh/path-join regen (lean-dir su)) "-o"
+        (cat ext-dir "/" (Suite-ext-mod su) ".olean") (sh/path-join regen (ext-rel su))))))
+
+  ;; Start checking the whole proof file in the background, compiling it into the clean directory and logging to a file.
+  (def start-proof ((ctx Ctx)) -> i64 !exec
+    (let* ((su (Ctx-suite ctx)) (clean (cat (Ctx-tmp ctx) "/clean")) (dir (sh/path-join (Ctx-root ctx) (lean-dir su))))
+      (proc-spawn (list "/bin/sh" "-c" "log=$1; shift; exec timeout 480 env \"$@\" >\"$log\" 2>&1" "_" (cat clean "/proof.log")
+        (cat "LEAN_PATH=" clean ":" (Ctx-tmp ctx) "/base") (Ctx-lean ctx) "-DwarningAsError=true" "-R" dir
+        "-o" (cat clean "/" (Suite-proof-mod su) ".olean") (cat dir "/" (Suite-proof-mod su) ".lean")))))
+
+  ;; Wait for the background proof and record it as job "clean proof".
+  (def finish-proof ((ctx Ctx) (h i64) (acc Results)) -> Results (!fs-ro !exec !try)
+    (let ((rc (proc-wait h)))
+      (put acc "clean proof" (vec "clean proof" rc (sh/read-file-or (cat (Ctx-tmp ctx) "/clean/proof.log") "") "" 0))))
+
+  ;; Locates the generated slice of a target theorem.
+  (def slice-path ((ctx Ctx) (thm str)) -> str (join-path (list (Ctx-tmp ctx) "slice" thm (cat (Suite-proof-mod (Ctx-suite ctx)) ".lean"))))
+
+  ;; Locates the disposable directory for one mutant case.
+  (def case-dir ((ctx Ctx) (c Case)) -> str (join-path (list (Ctx-tmp ctx) "case" (Case-id c))))
+
+  ;; Directory of generated control proof `id`.
+  (def proof-dir ((ctx Ctx) (id str)) -> str (join-path (list (case-dir ctx (control-case (Ctx-suite ctx))) "proof" id)))
+
+  ;; Builds a single-file Lean check against the selected extraction.
+  (def file-job ((ctx Ctx) (id str) (ext-dir str) (path str)) -> any (lean-job ctx id ext-dir 300 (list "--threads=1" path)))
+
+  ;; Compile the generated proof in dir against extraction ext-dir, and audit the result.
+  (def refute-job ((ctx Ctx) (id str) (ext-dir str) (dir str)) -> any
+    (lean-job ctx id ext-dir 300 (list "--threads=1" "-R" dir "-o" (cat dir "/Refute.olean") (cat dir "/Refute.lean"))))
+
+  ;; Builds the audit job for a generated proof.
+  (def audit-job ((ctx Ctx) (id str) (ext-dir str) (dir str)) -> any (file-job ctx (cat "audit:" id) ext-dir (cat dir "/Audit.lean")))
+
+  ;; Run jobs on n workers and index their results by id.
+  (def run-jobs ((n i64) (jobs (list any)) (acc Results)) -> Results (!io !fs-ro !exec !actors !try)
+    (index-results (sh/run-parallel n jobs) acc))
+
+  ;; Indexes each completed worker result by its job id.
+  (def- index-results ((rs (list any)) (acc Results)) -> Results
+    (if (null rs) acc (index-results (cdr rs) (put acc (str (at (car rs) 0)) (car rs)))))
+
+  ;; Looks up a worker result, marking absent jobs as missing.
+  (def result-of ((rs Results) (id str)) -> JobResult (get-or rs id (vec id 127 "" "missing worker result" 0)))
+
+  ;; Audit of generated proof `id`, or the compiler's own result when that failed.
+  (def audited ((rs Results) (id str)) -> JobResult
+    (let ((r (result-of rs id))) (if (and (fx= (at r 1) 0) (not (dirty? (out-of r)))) (result-of rs (cat "audit:" id)) r)))
+
+  ;; Distinct target theorems in case order.
+  (def target-thms ((cs (list Case)) (acc (list str))) -> (list str)
+    (if (null cs) (reverse acc) (target-thms (cdr cs) (if (member (Case-thm (car cs)) acc) acc (cons (Case-thm (car cs)) acc)))))
+
+  ;; First diagnostic among jobs that must succeed without warnings, or "".
+  (def first-failure ((rs Results) (ids (list str))) -> str
+    (if (null ids) ""
+      (let ((r (result-of rs (car ids))))
+        (if (and (fx= (at r 1) 0) (not (dirty? (out-of r)))) (first-failure rs (cdr ids)) (cat (car ids) ": " (brief r))))))
+)

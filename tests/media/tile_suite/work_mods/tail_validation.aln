@@ -1,0 +1,51 @@
+;;; Tail validation checks and support for tile_suite.work.
+
+(module tile_suite.work_mods.tail_validation
+  (export test-validate-tail)
+  (import deflate :as defl)
+  (import media_tile :as mt)
+  (import tile.helpers :only (check-err make-raw-png png-chunk unwrap-ok))
+  (import tile_suite.fixtures :only (jpg-seg build-custom-jpeg make-sharp-boundary-entropy))
+
+  ;; Tests validate-tail=false vs validate-tail=true on PNG (bad tail filter/palette/Adler) and JPEG (SOS+SOS, EOI prefetch, trunc).
+  (def test-validate-tail () -> i64 (!io)
+    (let ((lim-fast (mt/tile-default-limits))
+          (lim-val (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 536870912 t)))
+      ;; 1. PNG: valid zlib, row 0 valid, row 1 has invalid filter byte 99
+      (let* ((raw-bad-ft (cat (bytes-byte 0) (bytes-byte 10) (bytes-byte 20)
+                              (bytes-byte 99) (bytes-byte 30) (bytes-byte 40)))
+             (p-bad-ft (make-raw-png 2 2 8 0 0 (list (png-chunk "IDAT" (defl/zlib-compress-level raw-bad-ft 1))))))
+        (unwrap-ok (mt/media-decode-region p-bad-ft 0 0 2 1 lim-fast) "PNG bad tail filter ignored in fast mode")
+        (check-err (mt/media-decode-region p-bad-ft 0 0 2 1 lim-val) "PNG bad tail filter caught in validate-tail"))
+      ;; 2. PNG: valid zlib, row 0 valid palette index 0, row 1 has invalid palette index 5 (>= plte-n=2)
+      (let* ((plte (cat (bytes-byte 10) (bytes-byte 20) (bytes-byte 30)
+                        (bytes-byte 40) (bytes-byte 50) (bytes-byte 60)))
+             (raw-bad-pal (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)
+                               (bytes-byte 0) (bytes-byte 0) (bytes-byte 5)))
+             (p-bad-pal (make-raw-png 2 2 8 3 0 (list (png-chunk "PLTE" plte)
+                                                      (png-chunk "IDAT" (defl/zlib-compress-level raw-bad-pal 1))))))
+        (unwrap-ok (mt/media-decode-region p-bad-pal 0 0 2 1 lim-fast) "PNG bad tail pal ignored in fast mode")
+        (check-err (mt/media-decode-region p-bad-pal 0 0 2 1 lim-val) "PNG bad tail pal caught in validate-tail"))
+      ;; 3. PNG: corrupt Adler-32 in zlib tail
+      (let* ((z-good (defl/zlib-compress-level (cat (bytes-byte 0) (bytes-byte 7) (bytes-byte 0) (bytes-byte 8)) 1))
+             (z-bad (cat (sub z-good 0 (fx- (len z-good) 1)) (bytes-byte (fxxor (byte z-good (fx- (len z-good) 1)) 255))))
+             (p-bad-ad (make-raw-png 1 2 8 0 0 (list (png-chunk "IDAT" z-bad)))))
+        (unwrap-ok (mt/media-decode-region p-bad-ad 0 0 1 1 lim-fast) "PNG bad Adler ignored in fast mode")
+        (check-err (mt/media-decode-region p-bad-ad 0 0 1 1 lim-val) "PNG bad Adler caught in validate-tail"))
+      ;; 4. JPEG: SOS(Y,Cb,Cr) + second SOS(Y) + EOI
+      (let* ((ent (make-sharp-boundary-entropy 1 1 3 0))
+             (sos2 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
+             (jb-2sos (build-custom-jpeg 192 8 8 (list (vec 1 1 1 0) (vec 2 1 1 0) (vec 3 1 1 0))
+                                         0 nil -1 ent (cat sos2 (bytes-byte 0) (bytes-byte 255) (bytes-byte 217)))))
+        (unwrap-ok (mt/media-decode-region jb-2sos 0 0 8 8 lim-fast) "JPEG 2nd SOS ignored in fast mode")
+        (check-err (mt/media-decode-region jb-2sos 0 0 8 8 lim-val) "JPEG 2nd SOS rejected in validate-tail"))
+      ;; 5. JPEG: EOI-prefetch lookahead during final MCU bits (1-byte entropy directly before FF D9)
+      (let* ((jb-eoi (build-custom-jpeg 192 8 8 (list (vec 1 1 1 0)) 0 nil -1
+                                        (bytes-byte 0) (cat (bytes-byte 255) (bytes-byte 217)))))
+        (unwrap-ok (mt/media-decode-region jb-eoi 0 0 8 8 lim-val) "JPEG EOI prefetch pending-mk handoff"))
+      ;; 6. JPEG: truncated post-ROI entropy (only 1 MCU row present in 2-MCU-row image)
+      (let* ((jb-trunc (build-custom-jpeg 192 8 16 (list (vec 1 1 1 0)) 0 nil -1 (bytes-byte 0) "")))
+        (unwrap-ok (mt/media-decode-region jb-trunc 0 0 8 8 lim-fast) "JPEG truncated tail ignored in fast mode")
+        (check-err (mt/media-decode-region jb-trunc 0 0 8 8 lim-val) "JPEG truncated tail caught in validate-tail")))
+    0)
+)

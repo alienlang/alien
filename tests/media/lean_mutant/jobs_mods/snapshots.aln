@@ -1,0 +1,43 @@
+;;; Snapshots checks and support for lean_mutant.jobs.
+
+(module lean_mutant.jobs_mods.snapshots
+  (export read-rel read-contract read-sources put-file stage)
+  (import sh :as sh)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (import lean_mutant.model :only (Case Case-file Case-needle Case-repl Suite Suite-contract Ctx Ctx-suite Ctx-root Ctx-ext each lean-dir ext-rel))
+
+  ;; ---- Snapshots and jobs ----
+  ;; Reads a repository-relative file, or an empty string when unavailable.
+  (def read-rel ((root str) (rel str)) -> str (!fs-ro !try) (sh/read-file-or (sh/path-join root rel) ""))
+
+  ;; Blank-line separated entries of the frozen contract.
+  (def read-contract ((root str) (su Suite)) -> (list str) (!fs-ro !try)
+    (each (lambda ((e str)) (s/trim e)) (s/split-str (read-rel root (cat (lean-dir su) "/" (Suite-contract su))) "\n\n")))
+
+  ;; Production sources of the inventory as (path . text) pairs.
+  (def read-sources ((root str) (files (list str)) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !try)
+    (if (null files) (reverse acc)
+      (read-sources root (cdr files) (cons (cons (car files) (sh/read-file-or (sh/path-join root (car files)) "")) acc))))
+
+  ;; Write one file below dir, creating its parent.
+  (def put-file ((dir str) (rel str) (text str)) -> bool (!fs !try)
+    (let ((dst (sh/path-join dir rel))) (and (sh/mkdir-p (sh/dirname dst)) (sh/write-atomic dst text 420))))
+
+  ;; Write sources below dir with an optional edit; "" or a diagnostic.
+  (def- put-sources ((dir str) (srcs (list (pair str str))) (ed (? Case))) -> str (!fs !try)
+    (if (null srcs) ""
+      (let* ((rel (car (car srcs))) (raw (cdr (car srcs))))
+        (bind ((ok bool) (text str))
+          (if (and (not (null ed)) (equal (Case-file ed) rel)) (vm/replace-unique raw (Case-needle ed) (Case-repl ed)) (values t raw))
+          (cond ((equal raw "") (cat "cannot read " rel))
+                ((not ok) (cat "edit is not unique in " rel))
+                ((not (put-file dir rel text)) (cat "cannot write " rel))
+                (t (put-sources dir (cdr srcs) ed)))))))
+
+  ;; Repository snapshot holding exactly what the extraction checker reads.
+  (def stage ((ctx Ctx) (dir str) (srcs (list (pair str str))) (ed (? Case))) -> str (!fs !fs-ro !try)
+    (let ((vt "bench/verify/verif_targets.aln"))
+      (if (and (put-file dir vt (sh/read-file-or (sh/path-join (Ctx-root ctx) vt) "")) (put-file dir (ext-rel (Ctx-suite ctx)) (Ctx-ext ctx)))
+        (put-sources dir srcs ed) (cat "cannot write snapshot " dir))))
+)

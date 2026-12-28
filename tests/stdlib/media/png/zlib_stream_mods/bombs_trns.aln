@@ -1,0 +1,74 @@
+;;; PNG allocation-bomb rejections, transparency chunks, and large-buffer limits.
+
+(module png.zlib_stream_mods.bombs_trns
+  (export test-empty-and-dup-trns test-png-tiny-idat-bomb test-png-pal8-and-dyn-prealloc-bombs test-png-decode-u8-over-64m)
+  (import result :as res)
+  (import deflate :as z)
+  (import png_filter :as pf)
+  (import png_zlib :as pz)
+  (import image :as img)
+  (import png :as png)
+  (import png.common :only (bytes-of err-eq? mk-chunk mk-ihdr png-sig))
+
+  ;; Verifies indexed PNG accepts a single empty tRNS chunk as opaque RGB while rejecting duplicate tRNS after an empty tRNS.
+  (def test-empty-and-dup-trns () -> bool
+    (let* ((ihdr (mk-chunk "IHDR" (mk-ihdr 1 1 8 3 0)))
+           (plte (mk-chunk "PLTE" (bytes-of (list 255 0 0) (strbuf-new 3))))
+           (trns0 (mk-chunk "tRNS" ""))
+           (trns1 (mk-chunk "tRNS" (bytes-byte 128)))
+           (idat (mk-chunk "IDAT" (z/zlib-compress (bytes-of (list 0 0) (strbuf-new 2)))))
+           (iend (mk-chunk "IEND" ""))
+           (one-empty (cat (png-sig) (cat ihdr (cat plte (cat trns0 (cat idat iend))))))
+           (dup-nonempty (cat (png-sig) (cat ihdr (cat plte (cat trns0 (cat trns1 (cat idat iend)))))))
+           (dup-empty (cat (png-sig) (cat ihdr (cat plte (cat trns0 (cat trns0 (cat idat iend)))))))
+           (ok-one (match (png/png-decode one-empty)
+                     ((res/Ok d) (fx= (img/image-channels (png/pngdecoded-image d)) 3))
+                     ((res/Err _) nil))))
+      (and ok-one
+           (err-eq? (png/png-decode dup-nonempty) "png: duplicate tRNS chunk")
+           (err-eq? (png/png-decode dup-empty) "png: duplicate tRNS chunk"))))
+
+  ;; Verifies tiny hostile IDAT streams declaring 4000x4000 RGBA8 (64 MiB) fail fast before allocating 64 MiB output buffers.
+  (def test-png-tiny-idat-bomb () -> bool
+    (let* ((ihdr (mk-chunk "IHDR" (mk-ihdr 4000 4000 8 6 0)))
+           (iend (mk-chunk "IEND" ""))
+           (id0 (bytes-of (list 120 156 0 255 255 0 0 0 0 0 0 0 0 0) (strbuf-new 14)))
+           (id2 (bytes-of (list 120 156 5 0 0 0 0 0 0 0 0 0 0 0) (strbuf-new 14)))
+           (id3 (bytes-of (list 120 156 6 0 0 0 0 0 0 0 0 0 0 0) (strbuf-new 14)))
+           (p0 (cat (png-sig) (cat ihdr (cat (mk-chunk "IDAT" id0) iend))))
+           (p2 (cat (png-sig) (cat ihdr (cat (mk-chunk "IDAT" id2) iend))))
+           (p3 (cat (png-sig) (cat ihdr (cat (mk-chunk "IDAT" id3) iend)))))
+      (and (res/err-p (png/png-decode p0))
+           (res/err-p (png/png-decode p2))
+           (res/err-p (png/png-decode p3))
+           (res/err-p (pz/zlib-inflate-direct-stream id0 (list (cons 0 14)) 14 4000 4000 4)))))
+
+  ;; Verifies 16 KiB 4096x4096 pal8 PNGs with immediate-EOB fixed Huffman or invalid-HLIT dynamic Huffman reject
+  ;; cleanly without pre-allocating 48+16 MiB output buffers in zlib-inflate-stream-core / zlib-inflate-u8-r5.
+  (def test-png-pal8-and-dyn-prealloc-bombs () -> bool
+    (let* ((ihdr (mk-chunk "IHDR" (mk-ihdr 4096 4096 8 3 0)))
+           (plte (mk-chunk "PLTE" (bytes-of (list 0 0 0) (strbuf-new 3))))
+           (iend (mk-chunk "IEND" ""))
+           (pad (bytes-from-tvec (u8-vec-make 16304 0) 0 16304))
+           (id-eob (cat (bytes-of (list 120 156 3 0) (strbuf-new 4)) pad))
+           (id-dyn (cat (bytes-of (list 120 156 253 0) (strbuf-new 4)) pad))
+           (p-eob (cat (png-sig) (cat ihdr (cat plte (cat (mk-chunk "IDAT" id-eob) iend)))))
+           (p-dyn (cat (png-sig) (cat ihdr (cat plte (cat (mk-chunk "IDAT" id-dyn) iend))))))
+      (and (err-eq? (png/png-decode p-eob) "png: zlib: adler-32 mismatch")
+           (res/err-p (png/png-decode p-dyn)))))
+
+  ;; Verifies >64 MiB u8-vec routing in png-decode-pixels-u8: direct 8-bit and non-interlaced pal8 decode directly
+  ;; to filter-type validation, while non-fast-path buffers (such as Gray8+tRNS) fail closed before string conversion.
+  (def test-png-decode-u8-over-64m () -> bool
+    (let* ((w 8192)
+           (h 8192)
+           (raw-len (fx* h (fx+ 1 w)))
+           (raw (u8-vec-set (u8-vec-make raw-len 0) 0 99))
+           (emp (u8-vec-make 0 0))
+           (sp-pal (pf/make-pngspec w h 8 3 0 3 8 'rgb (u8-vec-make 768 0) 256 nil emp -1 -1 -1))
+           (sp-g8 (pf/make-pngspec w h 8 0 0 1 8 'gray emp 0 nil emp -1 -1 -1))
+           (sp-trns (pf/make-pngspec w h 8 0 0 2 8 'gray-alpha emp 0 t emp 0 -1 -1)))
+      (and (err-eq? (pf/png-decode-pixels-u8 sp-pal raw raw-len) "png: invalid scanline filter type")
+           (err-eq? (pf/png-decode-pixels-u8 sp-g8 raw raw-len) "png: invalid scanline filter type")
+           (err-eq? (pf/png-decode-pixels-u8 sp-trns raw raw-len) "png: decoded scanline buffer exceeds 64 MiB"))))
+)

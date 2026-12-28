@@ -1,0 +1,70 @@
+;;; Baseline checks and support for lean_mutant.jobs.
+
+(module lean_mutant.jobs_mods.baseline
+  (export compile-base clean-extraction contract-thms full-proof-error slice-error clean-refute-error replay-error)
+  (import sh :as sh)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (import lean_mutant.model :only (Case Case-id Suite-proof-mod Ctx Ctx-suite Ctx-root Ctx-tmp Ctx-jobs Ctx-sources Ctx-ext Ctx-proof Ctx-contract Results each keep-if ext-rel proof-rel out-of brief slot-files))
+  (import lean_mutant.claims :only (entry-name))
+  (import lean_mutant.jobs_mods.snapshots :only (read-rel read-contract read-sources stage))
+  (import lean_mutant.jobs_mods.execution :only (stale-job regen-job lean-job olean-job run-jobs result-of first-failure))
+  (import lean_mutant.jobs_mods.batches :only (clean-slices))
+
+  ;; ---- Clean baseline ----
+
+  ;; Compile the shared Lean support modules of dir in dependency order; "" or a diagnostic.
+  (def compile-base ((ctx Ctx) (dir str) (mods (list str))) -> str (!io !fs-ro !exec !actors !try)
+    (if (null mods) ""
+      (let* ((m (car mods))
+             (rs (run-jobs (Ctx-jobs ctx) (list (lean-job ctx m (cat (Ctx-tmp ctx) "/base") 300
+                   (list "-R" dir "-o" (cat (Ctx-tmp ctx) "/base/" m ".olean") (cat dir "/" m ".lean")))) (make-map)))
+             (why (first-failure rs (list m))))
+        (if (equal why "") (compile-base ctx dir (cdr mods)) why))))
+
+  ;; Clean snapshot `phase`: the checker accepts it, regeneration is byte-identical, and the extraction compiles.
+  (def clean-extraction ((ctx Ctx) (phase str) (srcs (list (pair str str)))) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let* ((dir (cat (Ctx-tmp ctx) "/" phase)) (snap (cat dir "/snap")) (regen (cat dir "/regen")) (su (Ctx-suite ctx))
+           (e1 (stage ctx snap srcs nil)) (e2 (stage ctx regen srcs nil))
+           (r1 (run-jobs (Ctx-jobs ctx) (list (stale-job ctx "checker" snap) (regen-job ctx "re-extraction" regen)) (make-map)))
+           (r2 (run-jobs (Ctx-jobs ctx) (list (olean-job ctx "extraction" regen dir)) r1)))
+      (cond ((not (equal (cat e1 e2) "")) (cat e1 e2))
+            ((not (equal (sh/read-file-or (sh/path-join regen (ext-rel su)) "") (Ctx-ext ctx))) "re-extraction is not byte-identical")
+            (t (first-failure r2 (list "checker" "re-extraction" "extraction"))))))
+
+  ;; Names of the contract theorems, qualified by the proof module.
+  (def contract-thms ((ctx Ctx)) -> (list str)
+    (each (lambda ((e str)) (cat (Suite-proof-mod (Ctx-suite ctx)) "." (entry-name e)))
+      (keep-if (lambda ((e str)) (not (equal (entry-name e) ""))) (Ctx-contract ctx) nil)))
+
+  ;; Require a complete proof run in which every contract theorem reports only standard axioms.
+  (def full-proof-error ((ctx Ctx) (rs Results) (id str)) -> str
+    (let ((why (first-failure rs (list id))))
+      (cond ((not (equal why "")) why)
+            ((not (vm/check-refute-axioms-ok? (out-of (result-of rs id)) (contract-thms ctx))) (cat id ": missing or nonstandard axiom report"))
+            (t ""))))
+
+  ;; First target theorem whose clean slice fails or reports nonstandard axioms.
+  (def slice-error ((ctx Ctx) (rs Results) (thms (list str))) -> str
+    (if (null thms) ""
+      (let* ((id (cat "clean-slice:" (car thms))) (why (first-failure rs (list id))))
+        (cond ((not (equal why "")) why)
+              ((not (vm/check-refute-axioms-ok? (out-of (result-of rs id)) (list (cat (Suite-proof-mod (Ctx-suite ctx)) "." (car thms)))))
+               (cat id ": missing or nonstandard axiom report"))
+              (t (slice-error ctx rs (cdr thms)))))))
+
+  ;; First refutation that Lean did not reject with exit 1 on the clean extraction.
+  (def clean-refute-error ((rs Results) (cs (list Case))) -> str
+    (if (null cs) ""
+      (let ((r (result-of rs (cat "clean-refute:" (Case-id (car cs))))))
+        (if (fx= (at r 1) 1) (clean-refute-error rs (cdr cs)) (cat "refutation of the clean claim: " (Case-id (car cs)) " " (brief r))))))
+
+  ;; After every mutant: the repository files are unchanged, and a fresh snapshot of them passes the checker, re-extracts
+  ;; byte-identically, compiles, and still proves every target theorem.
+  (def replay-error ((ctx Ctx) (thms (list str))) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let* ((su (Ctx-suite ctx)) (root (Ctx-root ctx)) (srcs (read-sources root (slot-files su) nil))
+           (same (and (equal srcs (Ctx-sources ctx)) (equal (read-rel root (ext-rel su)) (Ctx-ext ctx))
+                      (equal (s/split-lines (read-rel root (proof-rel su))) (Ctx-proof ctx)) (equal (read-contract root su) (Ctx-contract ctx))))
+           (why (if same (clean-extraction ctx "replay" srcs) "repository inputs changed during the run")))
+      (if (equal why "") (slice-error ctx (run-jobs (Ctx-jobs ctx) (clean-slices ctx thms (cat (Ctx-tmp ctx) "/replay")) (make-map)) thms) why)))
+)

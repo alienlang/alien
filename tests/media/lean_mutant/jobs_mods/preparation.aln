@@ -1,0 +1,54 @@
+;;; Preparation checks and support for lean_mutant.jobs.
+
+(module lean_mutant.jobs_mods.preparation
+  (export put-controls prepare prepare-twins write-slices)
+  (import sh :as sh)
+  (import lean_mutant.model :only (Case Case-id Case-thm Case-helpers Control-edit Control-preserve Suite-control Ctx Ctx-suite Ctx-sources))
+  (import lean_mutant.claims :only (claim-decl claim-context refute-name tactic-block refute-body decoy-body forgeries audit-source slice-source hit-spans))
+  (import lean_mutant.jobs_mods.snapshots :only (put-file stage))
+  (import lean_mutant.jobs_mods.execution :only (slice-path case-dir proof-dir))
+
+  ;; ---- Mutants ----
+
+  ;; Write a generated proof and its audit into dir. `goal` is the statement; `goal-expr` builds it from the audit's `claim`.
+  (def- put-proof ((ctx Ctx) (dir str) (thm str) (name str) (goal str) (goal-expr str) (body str)) -> bool (!fs !try)
+    (and (put-file dir "Refute.lean" (cat (claim-context ctx thm) "theorem " name " : " goal " := " body "\n\nend LeanMutant\n"))
+         (put-file dir "Audit.lean" (audit-source ctx thm name goal-expr dir))))
+
+  ;; Write a proof of `Not TargetClaim` for c into dir.
+  (def- put-refutation ((ctx Ctx) (dir str) (c Case) (body str)) -> bool (!fs !try)
+    (put-proof ctx dir (Case-thm c) (refute-name c) "Not TargetClaim" "mkNot claim" body))
+
+  ;; Write the control's decoy, forgeries and proof that the frozen claim still holds.
+  (def put-controls ((ctx Ctx)) -> bool (!fs !try)
+    (let* ((ctl (Suite-control (Ctx-suite ctx))) (c (Control-edit ctl)))
+      (and (put-refutation ctx (proof-dir ctx "decoy") c (decoy-body)) (put-forgeries ctx c (forgeries c))
+           (put-proof ctx (proof-dir ctx "preserved") (Case-thm c) "preserved" "TargetClaim" "claim" (tactic-block "" (Control-preserve ctl))))))
+
+  ;; Writes each forged refutation into its control proof directory.
+  (def- put-forgeries ((ctx Ctx) (c Case) (fs (list (tuple str str str)))) -> bool (!fs !try)
+    (or (null fs) (and (put-refutation ctx (proof-dir ctx (at (car fs) 0)) c (at (car fs) 1)) (put-forgeries ctx c (cdr fs)))))
+
+  ;; Write both snapshots and the refutation of each case; "" or the first diagnostic.
+  (def prepare ((ctx Ctx) (cs (list Case))) -> str (!fs !fs-ro !try)
+    (if (null cs) ""
+      (let* ((c (car cs)) (dir (case-dir ctx c)) (srcs (Ctx-sources ctx))
+             (e1 (stage ctx (cat dir "/snap") srcs c)) (e2 (stage ctx (cat dir "/regen") srcs c)))
+        (cond ((not (equal e1 "")) (cat (Case-id c) ": " e1))
+              ((not (equal e2 "")) (cat (Case-id c) ": " e2))
+              ((equal (claim-decl ctx (Case-thm c)) "") (cat (Case-id c) ": contract lacks " (Case-thm c)))
+              ((null (hit-spans ctx (cons (Case-thm c) (Case-helpers c)) nil)) (cat (Case-id c) ": unknown target or helper lemma"))
+              ((not (put-refutation ctx dir c (refute-body c))) "cannot write a refutation")
+              (t (prepare ctx (cdr cs)))))))
+
+  ;; Write the snapshots in which the blank twins are extracted; "" or a diagnostic.
+  (def prepare-twins ((ctx Ctx) (twins (list Case))) -> str (!fs !fs-ro !try)
+    (if (null twins) ""
+      (let ((e (stage ctx (cat (case-dir ctx (car twins)) "/regen") (Ctx-sources ctx) (car twins))))
+        (if (equal e "") (prepare-twins ctx (cdr twins)) (cat (Case-id (car twins)) ": " e)))))
+
+  ;; Write the proof slice of each target theorem.
+  (def write-slices ((ctx Ctx) (thms (list str))) -> bool (!fs !try)
+    (or (null thms) (and (put-file (sh/dirname (slice-path ctx (car thms))) (sh/basename (slice-path ctx (car thms))) (slice-source ctx (car thms)))
+                         (write-slices ctx (cdr thms)))))
+)

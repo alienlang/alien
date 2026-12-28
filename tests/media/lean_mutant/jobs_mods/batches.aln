@@ -1,0 +1,46 @@
+;;; Batches checks and support for lean_mutant.jobs.
+
+(module lean_mutant.jobs_mods.batches
+  (export clean-slices checker-batch compile-batch verdict-batch audit-batch)
+  (import lean_mutant.model :only (Case Case-id Case-thm Ctx Ctx-suite Ctx-tmp Results each keep-if control-case))
+  (import lean_mutant.claims :only (forgeries blank-twins))
+  (import lean_mutant.jobs_mods.execution :only (stale-job regen-job olean-job slice-path case-dir proof-dir file-job refute-job audit-job result-of))
+
+  ;; Map a job builder over cases.
+  (def- jobs-for ((cs (list Case)) (kind str) (mk (fn (str Case) any))) -> (list any)
+    (each (lambda ((c Case)) (funcall mk (cat kind ":" (Case-id c)) c)) cs))
+
+  ;; Slices of the target theorems on the clean extraction in dir.
+  (def clean-slices ((ctx Ctx) (thms (list str)) (dir str)) -> (list any)
+    (each (lambda ((th str)) (file-job ctx (cat "clean-slice:" th) dir (slice-path ctx th))) thms))
+
+  ;; Both checker stages of every mutant, and the extraction of the first mutant's blank twins.
+  (def checker-batch ((ctx Ctx) (cs (list Case))) -> (list any)
+    (append (jobs-for cs "stale" (lambda ((id str) (c Case)) (stale-job ctx id (cat (case-dir ctx c) "/snap"))))
+            (jobs-for (append cs (blank-twins (car cs))) "regen" (lambda ((id str) (c Case)) (regen-job ctx id (cat (case-dir ctx c) "/regen"))))))
+
+  ;; Clean slices, clean refutations (which must fail), and the compiled extraction of every mutant.
+  (def compile-batch ((ctx Ctx) (thms (list str)) (cs (list Case))) -> (list any)
+    (let ((clean (cat (Ctx-tmp ctx) "/clean")))
+      (append (clean-slices ctx thms clean)
+        (append (jobs-for cs "clean-refute" (lambda ((id str) (c Case)) (file-job ctx id clean (cat (case-dir ctx c) "/Refute.lean"))))
+                (jobs-for cs "olean" (lambda ((id str) (c Case)) (olean-job ctx id (cat (case-dir ctx c) "/regen") (case-dir ctx c))))))))
+
+  ;; Generated proofs of the refactor control beyond its own refutation.
+  (def- control-proofs ((ctx Ctx)) -> (list str)
+    (append (list "decoy" "preserved") (each (lambda ((f (tuple str str str))) (at f 0)) (forgeries (control-case (Ctx-suite ctx))))))
+
+  ;; Every slice and refutation on the mutated extraction, plus the control's other proofs.
+  (def verdict-batch ((ctx Ctx) (cs (list Case))) -> (list any)
+    (let ((ext (case-dir ctx (control-case (Ctx-suite ctx)))))
+      (append (jobs-for cs "proof" (lambda ((id str) (c Case)) (file-job ctx id (case-dir ctx c) (slice-path ctx (Case-thm c)))))
+        (append (jobs-for cs "refute" (lambda ((id str) (c Case)) (refute-job ctx id (case-dir ctx c) (case-dir ctx c))))
+          (each (lambda ((id str)) (refute-job ctx id ext (proof-dir ctx id))) (control-proofs ctx))))))
+
+  ;; Audits of the generated proofs that compiled.
+  (def audit-batch ((ctx Ctx) (rs Results) (cs (list Case))) -> (list any)
+    (let ((ext (case-dir ctx (control-case (Ctx-suite ctx)))) (built (lambda ((id str)) -> bool (fx= (at (result-of rs id) 1) 0))))
+      (append (jobs-for (keep-if (lambda ((c Case)) (funcall built (cat "refute:" (Case-id c)))) cs nil) "refute"
+                (lambda ((id str) (c Case)) (audit-job ctx id (case-dir ctx c) (case-dir ctx c))))
+        (each (lambda ((id str)) (audit-job ctx id ext (proof-dir ctx id))) (keep-if built (control-proofs ctx) nil)))))
+)
