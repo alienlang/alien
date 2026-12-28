@@ -1,0 +1,284 @@
+;;; Shared support for the pure Alien POSIX leaf drivers.
+;;; The drivers call the shipped Typed Alien-S leaves and the retired oracle leaves through their C ABI.
+;;; Every test buffer gets its own exact-size, uninitialized heap allocation. With libasan the sanitizer
+;;; build checks the link, leaks, and accesses made through libc, but neither the Alien leaves nor these
+;;; Alien drivers carry ASan instrumentation, so it cannot see an access past a buffer in uninstrumented Alien
+;;; code. Valgrind carries exact-size over-access and uninitialized-read coverage. Guard-page checks use their
+;;; own mappings, so an over-read faults there regardless of instrumentation.
+
+(module posix_pure_drivers.driver_support
+  (export new-state checks guard-checks ginc hosted-p aarch64-p eq bad chk buf free free-all bytes fill fill-a5 copy same set-words words
+          word set-word c-len rng rng-mod small guard-map guard-free map-pages signal-segv restore-signal strstr-p
+          ancestry-step row-push seq-name destroy-actions retire name-dir-plan pinned-fd rows-copy scan name-class
+          list-rows delete-plan errno-status comp-next boot-ok intent-active intent-name boot-take fault
+          handle-state ed-verdict man-plan log-step log-plan pick ascend read-stat vec-stat reg-stat record
+          legacy-classify legacy-log-eq legacy-next-comp legacy-boot-op legacy-fast-slot legacy-handle-guard
+          legacy-classify-state legacy-op-guard legacy-log-update legacy-policy)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-memset "memset" ((dst c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+  (extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+  (extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (nm c-str)) -> c-ptr)
+  (extern-c c-strstr "strstr" ((hay c-ptr) (needle c-ptr)) -> c-ptr)
+  (extern-c c-fault-arm "pleaf_fault_arm" ((write-nr i64) (exit-nr i64) (msg c-ptr) (n i64)) -> i64)
+
+  (extern-c x-ancestry "adm_sp_s_ancestry_step" ((a c-ptr) (b i64) (c i64) (d c-ptr) (e i64) (f c-ptr) (g i64)) -> i64)
+  (extern-c x-row-push "adm_sp_s_row_push" ((a c-ptr) (b i64) (c i64) (d i64) (e c-ptr) (f i64)) -> i64)
+  (extern-c x-seq "adm_sp_s_seq_name" ((a i64) (b c-ptr) (c i64)) -> i64)
+  (extern-c x-destroy "adm_sp_s_destroy_actions" ((a c-ptr) (b i64) (c i64) (d c-ptr) (e i64) (f c-ptr) (g i64)) -> i64)
+  (extern-c x-retire "adm_sp_s_retire" ((a c-ptr) (b i64) (c c-ptr) (d i64)) -> i64)
+  (extern-c x-ndp "adm_sp_s_name_dir_plan" ((a i64) (b i64) (c i64)) -> i64)
+  (extern-c x-pin "adm_sp_s_pinned_fd" ((a c-ptr) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+  (extern-c x-rows "adm_sp_s_rows_copy" ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64) (f i64)) -> i64)
+  (extern-c x-scan "adm_sp_s_scan" ((a c-ptr) (b i64) (c i64) (d i64)) -> i64)
+  (extern-c x-cls "adm_sp_s_name_class" ((a c-ptr) (b i64)) -> i64)
+  (extern-c x-list "adm_sp_s_list" ((a c-ptr) (b i64) (c i64) (d i64) (e c-ptr) (f i64)) -> i64)
+  (extern-c x-delete "adm_sp_s_delete" ((a c-ptr) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+  (extern-c x-errno "adm_sp_s_errno_status" ((a i64) (b i64) (c c-ptr) (d i64)) -> i64)
+  (extern-c x-comp "adm_sp_s_comp_next" ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64)) -> i64)
+  (extern-c x-boot-ok "adm_sp_s_boot_ok" ((a c-ptr) (b i64)) -> i64)
+  (extern-c x-active "adm_sp_s_intent_active" ((a c-ptr) (b i64) (c c-ptr) (d i64)) -> i64)
+  (extern-c x-iname "adm_sp_s_intent_name" ((a c-ptr) (b i64) (c c-ptr) (d i64)) -> i64)
+  (extern-c x-take "adm_sp_s_boot_take" ((a c-ptr) (b i64) (c c-ptr) (d i64)) -> i64)
+  (extern-c x-fault "adm_sp_s_fault" ((a c-ptr) (b c-ptr) (c c-ptr) (d i64)) -> i64)
+  (extern-c x-hstate "adm_sp_s_handle_state" ((a c-ptr) (b i64) (c i64)) -> i64)
+  (extern-c x-verdict "adm_sp_s_ed_verdict" ((a c-ptr) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+  (extern-c x-man "adm_sp_s_man_plan" ((a c-ptr) (b i64)) -> i64)
+  (extern-c x-log-step "adm_sp_s_log_step" ((a c-ptr) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+  (extern-c x-log-plan "adm_sp_s_log_plan" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)
+  (extern-c x-pick "adm_sp_s_pick" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+  (extern-c x-ascend "adm_sp_s_ascend" ((a c-ptr) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+  (extern-c x-read-stat "adm_sp_s_read_stat" ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64)
+  (extern-c x-vec-stat "adm_sp_s_vec_stat" ((a i64) (b i64) (c i64) (d i64)) -> i64)
+  (extern-c x-reg-stat "adm_sp_s_reg_stat" ((a i64) (b i64) (c i64) (d i64) (e c-ptr)) -> i64)
+  (extern-c x-record "adm_sp_s_record" ((a c-ptr) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+  (extern-c o-classify "adm_s_ed_scan_classify_name" ((a c-ptr) (b i64)) -> i64)
+  (extern-c o-log-eq "adm_s_log_name_eq" ((a c-ptr) (b i64) (c i64)) -> i64)
+  (extern-c o-next-comp "adm_s_path_next_comp" ((a c-ptr) (b i64) (c i64) (d c-ptr)) -> i64)
+  (extern-c o-boot-op "adm_s_boot_id_op" ((a c-ptr) (b i64) (c c-ptr) (d i64) (e i64) (f i64)) -> i64)
+  (extern-c o-fast-slot "adm_s_ed_fast_slot_plan" ((a i64) (b c-ptr) (c c-ptr)) -> i64)
+  (extern-c o-handle-guard "adm_s_store_handle_guard" ((a i64) (b c-ptr) (c i64) (d c-ptr) (e i64) (f c-ptr)) -> i64)
+  (extern-c o-classify-state "adm_s_ed_classify_state" ((a c-ptr)) -> i64)
+  (extern-c o-op-guard "adm_s_core_op_guard" ((a i64) (b c-ptr) (c c-ptr)) -> i64)
+  (extern-c o-log-update "adm_s_store_log_update" ((a i64) (b c-ptr) (c i64) (d i64) (e c-ptr) (f c-ptr)) -> i64)
+  (extern-c o-policy "adm_s_store_policy" ((a i64) (b c-ptr) (c c-ptr)) -> i64)
+
+  ;; The shipped leaves, in adm_leaf_s.h order. These extern-c declarations aren't what the header gate
+  ;; checks, though: that gate compiles its own typed C bindings against the header, and a wrong declaration
+  ;; here would only show up as a bad call at run time.
+  ;; The ledger step returns an exact integer, because it may return the 64-bit maximum and that isn't a fixnum.
+  (def ancestry-step ((a int) (b int) (c int) (d int) (e int) (f int) (g int)) -> i64 !ffi (x-ancestry a b c d e f g))
+  (def row-push ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-row-push a b c d e f))
+  (def seq-name ((a int) (b int) (c int)) -> i64 !ffi (x-seq a b c))
+  (def destroy-actions ((a int) (b int) (c int) (d int) (e int) (f int) (g int)) -> i64 !ffi (x-destroy a b c d e f g))
+  (def retire ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-retire a b c d))
+  (def name-dir-plan ((a int) (b int) (c int)) -> i64 !ffi (x-ndp a b c))
+  (def pinned-fd ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-pin a b c d e f))
+  (def rows-copy ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-rows a b c d e f))
+  (def scan ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-scan a b c d))
+  (def name-class ((a int) (b int)) -> i64 !ffi (x-cls a b))
+  (def list-rows ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-list a b c d e f))
+  (def delete-plan ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-delete a b c d e f))
+  (def errno-status ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-errno a b c d))
+  (def comp-next ((a int) (b int) (c int) (d int) (e int)) -> i64 !ffi (x-comp a b c d e))
+  (def boot-ok ((a int) (b int)) -> i64 !ffi (x-boot-ok a b))
+  (def intent-active ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-active a b c d))
+  (def intent-name ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-iname a b c d))
+  (def boot-take ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-take a b c d))
+  (def fault ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-fault a b c d))
+  (def handle-state ((a int) (b int) (c int)) -> i64 !ffi (x-hstate a b c))
+  (def ed-verdict ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-verdict a b c d e f))
+  (def man-plan ((a int) (b int)) -> i64 !ffi (x-man a b))
+  (def log-step ((a int) (b int) (c int) (d int) (e int) (f int)) -> int !ffi (x-log-step a b c d e f))
+  (def log-plan ((a int) (b int) (c int) (d int) (e int) (f int) (g int)) -> i64 !ffi (x-log-plan a b c d e f g))
+  (def pick ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-pick a b c d e f))
+  (def ascend ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-ascend a b c d e f))
+  (def read-stat ((a int) (b int) (c int) (d int) (e int)) -> i64 !ffi (x-read-stat a b c d e))
+  (def vec-stat ((a int) (b int) (c int) (d int)) -> i64 !ffi (x-vec-stat a b c d))
+  (def reg-stat ((a int) (b int) (c int) (d int) (e int)) -> i64 !ffi (x-reg-stat a b c d e))
+  (def record ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (x-record a b c d e f))
+
+  ;; The retired oracle leaves the bridge still compares against, linked from the core and store leaf objects.
+  (def legacy-classify ((a int) (b int)) -> i64 !ffi (o-classify a b))
+  (def legacy-log-eq ((a int) (b int) (c int)) -> i64 !ffi (o-log-eq a b c))
+  (def legacy-next-comp ((a int) (b int) (c int) (d int)) -> i64 !ffi (o-next-comp a b c d))
+  (def legacy-boot-op ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (o-boot-op a b c d e f))
+  (def legacy-fast-slot ((a int) (b int) (c int)) -> i64 !ffi (o-fast-slot a b c))
+  (def legacy-handle-guard ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (o-handle-guard a b c d e f))
+  (def legacy-classify-state ((a int)) -> i64 !ffi (o-classify-state a))
+  (def legacy-op-guard ((a int) (b int) (c int)) -> i64 !ffi (o-op-guard a b c))
+  (def legacy-log-update ((a int) (b int) (c int) (d int) (e int) (f int)) -> i64 !ffi (o-log-update a b c d e f))
+  (def legacy-policy ((a int) (b int) (c int)) -> i64 !ffi (o-policy a b c))
+
+  ;; Driver state: word 0 counts checks, word 1 says whether libc guard pages may run, word 2 holds the
+  ;; xorshift64 state of the unit driver, and word 4 counts guard-page checks. Plain Alien has no
+  ;; process-wide mutable words of its own.
+  (def new-state ((hosted bool) (aarch64 bool)) -> int (!io !ffi)
+    (let ((st (buf 40)))
+      (ffi-write-i64 st 0 0)
+      (ffi-write-i64 st 8 (if hosted 1 0))
+      (ffi-write-i64 st 24 (if aarch64 1 0))
+      (ffi-write-u64 st 16 11400714819323198485)
+      (ffi-write-i64 st 32 0)
+      st))
+
+  ;; Checks counted so far, in the exact order the C bridge counted them.
+  (def checks ((st int)) -> i64 !ffi (ffi-read-i64 st 0))
+
+  ;; Guard-page checks counted so far. The C bridge didn't count them as checks, so they ride on their own
+  ;; counter for the pass line to pin.
+  (def guard-checks ((st int)) -> i64 !ffi (ffi-read-i64 st 32))
+
+  ;; Count one guard-page check.
+  (def ginc ((st int)) -> i64 !ffi
+    (ffi-write-i64 st 32 (fx+ (ffi-read-i64 st 32) 1))
+    0)
+
+  ;; True on the hosted build, where mmap guard pages and the strstr oracle run.
+  (def hosted-p ((st int)) -> bool !ffi (fx= (ffi-read-i64 st 8) 1))
+
+  ;; True on AArch64, where the fault handler needs that target's system call numbers.
+  (def aarch64-p ((st int)) -> bool !ffi (fx= (ffi-read-i64 st 24) 1))
+
+  ;; Print the first mismatch in the form the mutant gate matches byte for byte, then stop the run with status 3.
+  ;; A later check must never print, because the gate requires this line to be the first mismatch.
+  (def bad ((leaf str) (i i64) (got int) (want int)) -> i64 !io
+    (print (cat "[MISMATCH] posix_leaf_s " leaf " case " (str i) " got " (str got) " want " (str want)))
+    (return-val 3))
+
+  ;; Count one check and stop on a mismatch.
+  (def eq ((st int) (leaf str) (i i64) (got int) (want int)) -> i64 (!io !ffi)
+    (ffi-write-i64 st 0 (fx+ (ffi-read-i64 st 0) 1))
+    (if (= got want) 0 (bad leaf i got want)))
+
+  ;; Count one unit-driver check. A failure prints its code and stops with that code as the exit status.
+  (def chk ((st int) (ok bool) (code i64)) -> i64 (!io !ffi)
+    (ffi-write-i64 st 0 (fx+ (ffi-read-i64 st 0) 1))
+    (if ok 0 (progn (print (cat "[FAIL] posix_leaf_s check " (str code))) (return-val code))))
+
+  ;; One exact-size heap buffer, deliberately left uninitialized. Zeroing outputs would hide a leaf that
+  ;; reads or returns memory it never wrote, and Valgrind can only report that read while the bytes stay
+  ;; undefined. Callers that need zeros as an input ask for them explicitly. Allocation failure ends the run.
+  (def buf ((n i64)) -> int (!io !ffi)
+    (let ((p (c-malloc (if (fx> n 0) n 1))))
+      (if (= p 0) (progn (print "[FAIL] posix_leaf_s driver allocation") (return-val 120)) p)))
+
+  ;; Free one buffer, ignoring null.
+  (def free ((p int)) -> i64 !ffi (if (= p 0) 0 (progn (c-free p) 0)))
+
+  ;; Free every buffer in ps.
+  (def free-all ((ps (list int))) -> i64 !ffi
+    (if (null ps) 0 (progn (free (car ps)) (free-all (cdr ps)))))
+
+  ;; A fresh heap copy of s with a trailing NUL, as a C string literal would have. Nil stays null, and an
+  ;; empty string still gets its own one-byte allocation so a leaf has somewhere valid to point at.
+  (def bytes ((s (? str))) -> int (!io !ffi)
+    (if (null s)
+      0
+      (let ((p (buf (fx+ (len s) 1))))
+        (if (fx> (len s) 0) (ffi-write-bytes p (len s) s) nil)
+        (ffi-write-u8 p (len s) 0)
+        p)))
+
+  ;; Fill n bytes at p with v through libc, so Valgrind sees the whole access.
+  (def fill ((p int) (v i64) (n i64)) -> i64 !ffi
+    (if (fx> n 0) (progn (c-memset p v n) 0) 0))
+
+  ;; The 0xA5 noise every output buffer starts from, which makes an untouched byte obvious.
+  (def fill-a5 ((p int) (n i64)) -> i64 !ffi (fill p 165 n))
+
+  ;; Copy n bytes through libc, guarding the zero-length call.
+  (def copy ((dst int) (src int) (n i64)) -> i64 !ffi
+    (if (fx> n 0) (progn (c-memcpy dst src n) 0) 0))
+
+  ;; One when the n bytes at a and b agree.
+  (def same ((a int) (b int) (n i64)) -> i64 !ffi
+    (if (or (fx<= n 0) (fx= (c-memcmp a b n) 0)) 1 0))
+
+  ;; Word i of a word buffer, and its store.
+  (def word ((p int) (i i64)) -> int !ffi (ffi-read-i64 p (fx* i 8)))
+  (def set-word ((p int) (i i64) (v int)) -> i64 !ffi (ffi-write-i64 p (fx* i 8) v) 0)
+
+  ;; Store xs, any sequence of integers, into p from word 0. Callers size p for exactly the words they pass.
+  (def set-words ((p int) (xs (vec any)) (i i64)) -> i64 !ffi
+    (if (fx>= i (len xs)) 0 (progn (set-word p i (at xs i)) (set-words p xs (fx+ i 1)))))
+
+  ;; A fresh exact-size word buffer holding xs.
+  (def words ((xs (vec any))) -> int (!io !ffi)
+    (let ((p (buf (fx* 8 (if (fx> (len xs) 0) (len xs) 1)))))
+      (set-words p xs 0)
+      p))
+
+  ;; Length of the C string at p.
+  (def c-len ((p int)) -> i64 !ffi (c-len-from p 0))
+
+  ;; First NUL at or after offset i.
+  (def- c-len-from ((p int) (i i64)) -> i64 !ffi
+    (if (fx= (ffi-read-u8 p i) 0) i (c-len-from p (fx+ i 1))))
+
+  ;; The unit driver's xorshift64, with the same seed and shifts the C driver used, so its random cases don't move.
+  (def rng ((st int)) -> int !ffi
+    (let* ((a (ffi-read-u64 st 16))
+           (b (u64-xor a (u64-shl a 13)))
+           (c (u64-xor b (u64-shr b 7)))
+           (d (u64-xor c (u64-shl c 17))))
+      (ffi-write-u64 st 16 d)
+      d))
+
+  ;; One random value below n, for a positive n.
+  (def rng-mod ((st int) (n int)) -> i64 !ffi (small (mod (rng st) n)))
+
+  ;; A remainder or other bounded exact integer as a fixnum. Callers only pass values they just bounded.
+  (def small ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Page size from sysconf, with 4096 as the fallback the C guard used.
+  (def- page-size () -> i64 !ffi
+    (let ((pg (c-sysconf 30))) (if (fx> pg 0) pg 4096)))
+
+  ;; A mapping of nbytes rounded up to whole pages, followed by one page without access. Returns #(base usable
+  ;; bytes total bytes), with base 0 when either call fails and nothing left mapped. Each guard that needs a
+  ;; separate end asks for its own mapping.
+  (def map-pages ((nbytes i64)) -> (vec any) !ffi
+    (let* ((pg (page-size))
+           (usable (fx* (fx/ (fx+ (fx+ nbytes pg) -1) pg) pg))
+           (total (fx+ usable pg))
+           (m (c-mmap 0 total 3 34 -1 0)))
+      (cond
+        ((= m -1) (vec 0 usable total))
+        ((not (fx= (c-mprotect (+ m usable) pg 0) 0)) (c-munmap m total) (vec 0 usable total))
+        (t (vec m usable total)))))
+
+  ;; One usable page and one page without access, as #(base page total).
+  (def guard-map () -> (vec any) !ffi (map-pages 1))
+
+  ;; Release a guard mapping.
+  (def guard-free ((g (vec any))) -> i64 !ffi
+    (if (= (at g 0) 0) 0 (progn (c-munmap (at g 0) (at g 2)) 0)))
+
+  ;; True when libc strstr finds needle in hay. Only the hosted build calls this.
+  (def strstr-p ((hay int) (needle int)) -> bool !ffi (not (= (c-strstr hay needle) 0)))
+
+  ;; Install the typed Alien-S fault handler for SIGSEGV and return #(previous handler message). A missing
+  ;; handler symbol fails the run, because the overscan check would be weaker without it. The handler writes msg and exits 3,
+  ;; which is how the unbounded-scan mutant reports its exact mismatch instead of dying on a signal. System
+  ;; call numbers differ by target, so they reach the handler through its arm call rather than a second source.
+  (def signal-segv ((st int) (msg str)) -> (vec any) (!io !ffi)
+    (let* ((p (bytes msg)) (h (c-dlsym 0 "pleaf_fault_handler")))
+      (if (= h 0)
+        (progn (free p) (print "[FAIL] posix_leaf_s fault handler missing") (return-val 121))
+        (progn (c-fault-arm (if (aarch64-p st) 64 1) (if (aarch64-p st) 93 60) p (len msg))
+               (vec (c-signal 11 h) p)))))
+
+  ;; Put back the handler signal-segv replaced, as the C guard did: a failed install restores the default.
+  ;; The message buffer goes back either way.
+  (def restore-signal ((v (vec any))) -> i64 !ffi
+    (c-signal 11 (if (= (at v 0) -1) 0 (at v 0)))
+    (free (at v 1)))
+)

@@ -1,0 +1,654 @@
+;;; Pure Alien unit and parity driver for the original POSIX store leaves.
+;;; The ancestry walk, delete batches, row appends, sequence names and destroy actions each run against a
+;;; reference written from the pre-migration behaviour, on fixed boundaries and on seeded random cases.
+;;; The generator keeps the C driver's seed and shifts. Where C left the order of two draws unspecified,
+;;; this driver picks one order and keeps it, so every compiler now sees the same cases.
+
+(import posix_pure_drivers.driver_support :as d)
+
+;; Length of a C string, and whether two agree.
+(def- t-len ((p int)) -> i64 !ffi (d/c-len p))
+(def- t-eq ((a int) (b int)) -> bool !ffi (t-eq-at a b 0))
+(def- t-eq-at ((a int) (b int) (i i64)) -> bool !ffi
+  (cond
+    ((and (not (fx= (ffi-read-u8 a i) 0)) (fx= (ffi-read-u8 a i) (ffi-read-u8 b i))) (t-eq-at a b (fx+ i 1)))
+    (t (fx= (ffi-read-u8 a i) (ffi-read-u8 b i)))))
+
+;; Copy a C string with its NUL.
+(def- t-cpy ((dst int) (src int)) -> i64 !ffi (d/copy dst src (fx+ (t-len src) 1)))
+
+;; An Alien string as a fresh C string, for the many fixed inputs below.
+(def- cs ((s str)) -> int (!io !ffi) (d/bytes s))
+
+;; One random draw below n.
+(def- rnd ((st int) (n i64)) -> i64 !ffi (d/rng-mod st n))
+
+;; ---- Ancestry walk ----
+;; A walk buffer holds the result and count in its first two words, then 33 paths of 128 bytes.
+
+(def- walk-rc ((w int)) -> i64 !ffi (d/small (d/word w 0)))
+(def- walk-n ((w int)) -> i64 !ffi (d/small (d/word w 1)))
+(def- walk-path ((w int) (i i64)) -> int (+ w (fx+ 16 (fx* i 128))))
+
+;; Parent of the first n bytes of cur, written back into cur. Returns the new length, or 0 with no slash.
+(def- ref-parent ((cur int) (n i64)) -> i64 !ffi (ref-parent-at cur (fx- n 1)))
+(def- ref-parent-at ((cur int) (i i64)) -> i64 !ffi
+  (cond
+    ((fx< i 0) 0)
+    ((fx= (ffi-read-u8 cur i) 47)
+     (let ((nl (if (fx= i 0) 1 i))) (ffi-write-u8 cur nl 0) nl))
+    (t (ref-parent-at cur (fx- i 1)))))
+
+;; The pre-migration ancestry walk: flush each parent until the container, the root, or the depth cap.
+(def- ref-walk ((root int) (cont int) (w int) (cur int)) -> i64 !ffi
+  (d/set-word w 0 0)
+  (d/set-word w 1 0)
+  (if (and (not (fx= (ffi-read-u8 cont 0) 0)) (t-eq root cont))
+    0
+    (progn (t-cpy cur root)
+           (let ((clen (ref-parent cur (t-len cur))))
+             (if (fx= clen 0) 0 (ref-walk-steps cont w cur clen 0))))))
+
+;; The bounded part of the reference walk. Depth 32 without finishing is the cap failure.
+(def- ref-walk-steps ((cont int) (w int) (cur int) (clen i64) (depth i64)) -> i64 !ffi
+  (if (fx>= depth 32)
+    (progn (d/set-word w 0 1) 0)
+    (progn
+      (t-cpy (walk-path w (walk-n w)) cur)
+      (d/set-word w 1 (fx+ (walk-n w) 1))
+      (let ((done (or (fx= (ffi-read-u8 cont 0) 0) (t-eq cur cont)
+                      (and (fx= (ffi-read-u8 cur 0) 47) (fx= (ffi-read-u8 cur 1) 0)))))
+        (if done
+          0
+          (let ((nl (ref-parent cur clen)))
+            (if (fx= nl 0) 0 (ref-walk-steps cont w cur nl (fx+ depth 1)))))))))
+
+;; The same walk through the leaf. A negative step, a length that disagrees with the C string, and the depth
+;; cap each get their own result, as the C driver had them.
+(def- leaf-walk ((root int) (cont int) (w int) (cur int)) -> i64 !ffi
+  (d/set-word w 0 0)
+  (d/set-word w 1 0)
+  (leaf-walk-steps root cont w cur
+                   (d/ancestry-step cur 1024 -1 root (t-len root) cont (t-len cont)) 0))
+
+;; Steps of the leaf walk while the leaf keeps handing back a parent.
+(def- leaf-walk-steps ((root int) (cont int) (w int) (cur int) (clen i64) (depth i64)) -> i64 !ffi
+  (cond
+    ((fx<= clen 0) (if (fx< clen 0) (progn (d/set-word w 0 2) 0) 0))
+    ((fx>= depth 32) (d/set-word w 0 1) 0)
+    ((not (fx= (t-len cur) clen)) (d/set-word w 0 3) 0)
+    (t (t-cpy (walk-path w (walk-n w)) cur)
+       (d/set-word w 1 (fx+ (walk-n w) 1))
+       (leaf-walk-steps root cont w cur
+                        (d/ancestry-step cur 1024 clen root (t-len root) cont (t-len cont)) (fx+ depth 1)))))
+
+;; Whether two walks agree on the result, the count and every path.
+(def- walk-same ((a int) (b int)) -> bool !ffi
+  (and (fx= (walk-rc a) (walk-rc b)) (fx= (walk-n a) (walk-n b)) (walk-paths-same a b 0)))
+(def- walk-paths-same ((a int) (b int) (i i64)) -> bool !ffi
+  (or (fx>= i (walk-n a)) (and (t-eq (walk-path a i) (walk-path b i)) (walk-paths-same a b (fx+ i 1)))))
+
+;; One fixed walk: parity, the expected count and result, and the last path when the case names one. The
+;; walks get separate current-path buffers, because sharing one let the reference leave the root path in
+;; place and a leaf that skipped copying it could still pass.
+;; A wanted count of 33 means the depth cap after 32 flushes.
+(def- chk-walk ((st int) (root int) (cont int) (want-n i64) (last int) (code i64) (r int) (l int) (rcur int) (lcur int)) -> i64
+      (!io !ffi)
+  (ref-walk root cont r rcur)
+  (leaf-walk root cont l lcur)
+  (d/chk st (walk-same r l) code)
+  (d/chk st (and (fx= (walk-n l) (if (fx> want-n 32) 32 want-n)) (fx= (walk-rc l) (if (fx> want-n 32) 1 0))) (fx+ code 1))
+  (d/chk st (or (= last 0) (and (fx> (walk-n l) 0) (t-eq (walk-path l (fx- (walk-n l) 1)) last))) (fx+ code 2)))
+
+;; The fixed ancestry table, with a fresh allocation for every root, container and expected last path.
+(def- ancestry-fixed ((st int) (r int) (l int) (rcur int) (lcur int) (i i64)) -> i64 (!io !ffi)
+  (let ((k (vec (vec "/data/app/files/db" "/data/app" 2 "/data/app")
+                (vec "/data/app/files/db" "" 1 "/data/app/files") (vec "/data/app" "/data/app" 0 nil)
+                (vec "/a" "" 1 "/") (vec "/" "" 1 "/") (vec "rel" "" 0 nil) (vec "a/b/c" "a" 2 "a")
+                (vec "/x/y/z" "/q" 3 "/") (vec "/a/b/" "" 1 "/a/b") (vec "//a" "/" 1 "/"))))
+    (if (fx>= i 10)
+      0
+      (let* ((c (at k i)) (root (cs (at c 0))) (cont (cs (at c 1))) (last (d/bytes (at c 3))))
+        (chk-walk st root cont (at c 2) last (fx+ 1 (fx* 3 i)) r l rcur lcur)
+        (d/free-all (list root cont last))
+        (ancestry-fixed st r l rcur lcur (fx+ i 1))))))
+
+;; Fixed walks plus a 40-deep path, capped and uncapped.
+(def- t-ancestry-fixed ((st int) (r int) (l int) (rcur int) (lcur int)) -> i64 (!io !ffi)
+  (ancestry-fixed st r l rcur lcur 0)
+  (let ((deep (d/buf 128)) (never (cs "/never")) (empty (cs "")))
+    (deep-path deep 0)
+    (chk-walk st deep never 33 0 31 r l rcur lcur)
+    (chk-walk st deep empty 1 0 34 r l rcur lcur)
+    (d/free-all (list deep never empty))))
+
+;; "/d" forty times, with its NUL written explicitly.
+(def- deep-path ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 40)
+    (progn (ffi-write-u8 p 80 0) 0)
+    (progn (ffi-write-u8 p (fx* 2 i) 47) (ffi-write-u8 p (fx+ (fx* 2 i) 1) 100) (deep-path p (fx+ i 1)))))
+
+;; A random path over a, slash and b, optionally forced absolute.
+(def- rnd-path ((st int) (p int) (n i64) (abs i64)) -> i64 !ffi
+  (rnd-path-bytes st p n 0)
+  (if (and (not (fx= abs 0)) (fx> n 0)) (ffi-write-u8 p 0 47) nil)
+  (ffi-write-u8 p n 0)
+  0)
+(def- rnd-path-bytes ((st int) (p int) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn (ffi-write-u8 p i (at (vec 97 47 98) (rnd st 3))) (rnd-path-bytes st p n (fx+ i 1)))))
+
+;; A random container: empty, a prefix of the root, the root itself, or another absolute path.
+(def- rnd-cont ((st int) (cont int) (root int) (rl i64)) -> i64 (!io !ffi)
+  (let ((k (rnd st 4)))
+    (cond
+      ((fx= k 0) (ffi-write-u8 cont 0 0) 0)
+      ((fx= k 1) (let ((n (rnd st rl))) (d/copy cont root n) (ffi-write-u8 cont n 0) 0))
+      ((fx= k 2) (t-cpy cont root))
+      (t (rnd-path st cont (fx+ 1 (rnd st 20)) 1)))))
+
+;; 20,000 random walks against the reference.
+(def- t-ancestry-random ((st int) (r int) (l int) (rcur int) (lcur int) (root int) (cont int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 20000)
+    0
+    (let ((rl (fx+ 1 (rnd st 100))))
+      (rnd-path st root rl (rnd st 2))
+      (rnd-cont st cont root rl)
+      (ref-walk root cont r rcur)
+      (leaf-walk root cont l lcur)
+      (d/chk st (walk-same r l) 40)
+      (t-ancestry-random st r l rcur lcur root cont (fx+ i 1)))))
+
+;; ---- Delete batches and row appends ----
+
+;; The retired delete-batch append over 256-byte rows.
+(def- ref-push ((b int) (cnt i64) (nm int) (keep int)) -> i64 (!io !ffi)
+  (cond
+    ((or (eq-str nm ".") (eq-str nm "..") (and (not (= keep 0)) (t-eq nm keep))) cnt)
+    ((fx>= (t-len nm) 256) -4)
+    (t (t-cpy (+ b (fx* cnt 256)) nm) (fx+ cnt 1))))
+
+;; Whether a C string equals an Alien one, without allocating the Alien side.
+(def- eq-str ((p int) (s str)) -> bool !ffi
+  (and (fx= (t-len p) (len s)) (eq-str-at p s 0)))
+(def- eq-str-at ((p int) (s str) (i i64)) -> bool !ffi
+  (or (fx>= i (len s)) (and (fx= (ffi-read-u8 p i) (char-code-at s i)) (eq-str-at p s (fx+ i 1)))))
+
+;; The leaf append behind the caller's keep filter, which is where that filter still lives.
+(def- leaf-push ((b int) (cnt i64) (nm int) (keep int)) -> i64 !ffi
+  (if (and (not (= keep 0)) (t-eq nm keep)) cnt (d/row-push b 16384 cnt 256 nm (t-len nm))))
+
+;; Row i of a 256-byte row table.
+(def- row256 ((b int) (i i64)) -> int (+ b (fx* i 256)))
+
+;; Fixed batch boundaries: dot entries, the keep name, a full table and the 255/256-byte name edge.
+(def- t-batch-fixed ((st int) (ba int)) -> i64 (!io !ffi)
+  (d/fill-a5 ba 16384)
+  (let ((dot (cs ".")) (dots (cs "..")) (dest (cs ".destroying")) (empty (cs "")) (three (cs "..."))
+        (last (cs "last")) (keepme (cs "keep.me")) (keepmf (cs "keep.mf")) (keepm (cs "keep.m")) (nm (d/buf 300)))
+    (d/chk st (and (fx= (leaf-push ba 0 dot 0) 0) (fx= (leaf-push ba 0 dots 0) 0)) 50)
+    (d/chk st (fx= (leaf-push ba 3 dest dest) 3) 51)
+    (d/chk st (and (fx= (leaf-push ba 3 dest empty) 4) (eq-str (row256 ba 3) ".destroying")) 52)
+    (d/chk st (and (fx= (leaf-push ba 4 three 0) 5) (eq-str (row256 ba 4) "...")) 53)
+    (d/chk st (and (fx= (leaf-push ba 63 last 0) 64) (eq-str (row256 ba 63) "last")) 54)
+    (d/fill nm 110 299)
+    (ffi-write-u8 nm 255 0)
+    (d/chk st (and (fx= (leaf-push ba 5 nm 0) 6) (fx= (t-len (row256 ba 5)) 255) (fx= (ffi-read-u8 (row256 ba 5) 255) 0)) 55)
+    (ffi-write-u8 nm 255 110)
+    (ffi-write-u8 nm 256 0)
+    (d/chk st (and (fx= (leaf-push ba 6 nm 0) -4) (fx= (ffi-read-u8 (row256 ba 6) 0) 165)) 56)
+    (d/chk st (fx= (leaf-push ba 6 keepme keepmf) 7) 57)
+    (d/chk st (fx= (leaf-push ba 6 keepme keepm) 7) 57)
+    (d/free-all (list dot dots dest empty three last keepme keepmf keepm nm))))
+
+;; Random bytes from a small alphabet, NUL-terminated.
+(def- rnd-bytes ((st int) (p int) (n i64) (al (vec any)) (i i64)) -> i64 !ffi
+  (if (fx>= i n)
+    (progn (ffi-write-u8 p n 0) 0)
+    (progn (ffi-write-u8 p i (at al (rnd st (len al)))) (rnd-bytes st p n al (fx+ i 1)))))
+
+;; The keep name of a random batch case: the name itself, none, or a short random one. Returns the pointer
+;; to pass, which is null in the middle case.
+(def- rnd-keep ((st int) (keep int) (nm int)) -> int !ffi
+  (cond
+    ((fx= (rnd st 3) 0) (t-cpy keep nm) keep)
+    ((not (fx= (rnd st 2) 0)) 0)
+    (t (rnd-bytes st keep (fx+ 1 (rnd st 4)) (vec 97 46 122 45) 0) keep)))
+
+;; 20,000 random batches with the whole 16 KiB table compared, so a stray write anywhere fails.
+(def- t-batch-random ((st int) (ba int) (bb int) (nm int) (keep int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 20000)
+    0
+    (progn (d/fill ba 90 16384)
+           (d/fill bb 90 16384)
+           (let* ((wide (rnd st 2)) (n (fx+ 1 (rnd st (if (not (fx= wide 0)) 3 300)))) (cnt (rnd st 64)))
+             (rnd-bytes st nm n (vec 97 46 122 45) 0)
+             (let ((kp (rnd-keep st keep nm)))
+               (d/chk st (fx= (ref-push ba cnt nm kp) (leaf-push bb cnt nm kp)) 60)
+               (d/chk st (fx= (d/same ba bb 16384) 1) 61)
+               (t-batch-random st ba bb nm keep (fx+ i 1)))))))
+
+;; The retired row append for any stride.
+(def- ref-row ((rows int) (rl i64) (stride i64) (cnt i64) (nm int)) -> i64 !ffi
+  (cond
+    ((or (eq-str nm ".") (eq-str nm "..")) cnt)
+    ((fx>= cnt (fx/ rl stride)) -3)
+    (t (t-cpy (+ rows (fx* cnt stride)) nm) (fx+ cnt 1))))
+
+;; Fixed row appends: edition rows, capacity, null and every hostile length at the 64-bit edges.
+(def- t-row-fixed ((st int)) -> i64 (!io !ffi)
+  (let ((ed (d/buf 60)) (r8 (d/buf 64)) (e0 (cs "ed-0123456789abcdef")) (e1 (cs "ed-fedcba9876543210"))
+        (e20 (cs "ed-0123456789abcdef0")) (nm (cs "ab")))
+    (d/fill ed 90 60)
+    (d/chk st (and (fx= (d/row-push ed 60 0 20 e0 19) 1) (eq-str ed "ed-0123456789abcdef")) 200)
+    (d/chk st (fx= (ffi-read-u8 ed 20) 90) 201)
+    (d/chk st (and (fx= (d/row-push ed 60 2 20 e1 19) 3) (eq-str (+ ed 40) "ed-fedcba9876543210")) 202)
+    (d/chk st (and (fx= (d/row-push ed 60 3 20 e0 1) -3) (fx= (d/row-push ed 59 2 20 e0 1) -3)) 203)
+    (d/chk st (and (fx= (d/row-push ed 60 1 20 e20 20) -4) (fx= (ffi-read-u8 ed 20) 90)) 204)
+    (d/chk st (and (fx= (d/row-push ed 60 4 20 e0 1) -2) (fx= (ffi-read-u8 ed 20) 90)) 205)
+    (d/chk st (fx= (d/row-push 0 0 0 64 e0 1) -3) 206)
+    (d/chk st (and (fx= (d/row-push r8 64 0 64 0 2) -2) (fx= (d/row-push 0 64 0 64 nm 2) -2)) 207)
+    (d/chk st (fx= (d/row-push r8 -1 0 64 nm 2) -2) 208)
+    (d/chk st (fx= (d/row-push r8 -9223372036854775808 0 64 nm 2) -2) 208)
+    (d/chk st (and (fx= (d/row-push r8 64 0 1 nm 2) -2) (fx= (d/row-push r8 64 0 0 nm 2) -2)) 209)
+    (d/chk st (fx= (d/row-push r8 64 0 -1 nm 2) -2) 210)
+    (d/chk st (fx= (d/row-push r8 64 0 -9223372036854775808 nm 2) -2) 210)
+    (d/chk st (fx= (d/row-push r8 64 -1 64 nm 2) -2) 211)
+    (d/chk st (fx= (d/row-push r8 64 -9223372036854775808 64 nm 2) -2) 211)
+    (d/chk st (fx= (d/row-push r8 64 9223372036854775807 64 nm 2) -2) 212)
+    (d/chk st (fx= (d/row-push r8 64 0 9223372036854775807 nm 2) -3) 212)
+    (d/chk st (and (fx= (d/row-push r8 64 0 64 nm 0) -2) (fx= (d/row-push r8 64 0 64 nm -1) -2)) 213)
+    (d/chk st (fx= (d/row-push r8 64 0 64 nm -9223372036854775808) -2) 214)
+    (d/chk st (and (fx= (d/row-push r8 64 1 32 nm 2) 2) (eq-str (+ r8 32) "ab")) 215)
+    (d/chk st (and (fx= (d/row-push r8 64 0 3 nm 2) 1) (fx= (d/row-push r8 64 0 2 nm 2) -4)) 216)
+    (d/free-all (list ed r8 e0 e1 e20 nm))))
+
+;; 20,000 random row appends over every stride, whole tables compared.
+(def- t-row-random ((st int) (rows int) (rref int) (nm int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 20000)
+    0
+    (progn (d/fill rows 60 2560)
+           (d/fill rref 60 2560)
+           (let* ((stride (fx+ 2 (rnd st 63))) (rl (rnd st 2561)) (cap (fx/ rl stride))
+                  (cnt (rnd st (fx+ cap 1))) (n (fx+ 1 (rnd st (fx- stride 1)))))
+             (rnd-bytes st nm n (vec 97 46 48 45) 0)
+             (let ((want (ref-row rref rl stride cnt nm)))
+               (d/chk st (fx= (d/row-push rows rl cnt stride nm n) want) 217)
+               (d/chk st (fx= (d/same rows rref 2560) 1) 218)
+               (t-row-random st rows rref nm (fx+ i 1)))))))
+
+;; ---- Sequence names ----
+
+;; Whether the n bytes at s equal the Alien string p, which callers size to n.
+(def- t-pfx ((s int) (p str)) -> bool !ffi (eq-str-at s p 0))
+
+;; Decimal value from i while digits last, as #(value next). Overflow past the 60-bit ceiling stops the scan
+;; where the retired code stopped it, because the suffix check reads that position.
+(def- ref-pdec ((s int) (i i64) (lim i64) (acc i64)) -> (vec any) !ffi
+  (if (and (fx< i lim) (fx>= (ffi-read-u8 s i) 48) (fx<= (ffi-read-u8 s i) 57))
+    (let ((dig (fx- (ffi-read-u8 s i) 48)))
+      (if (fx> acc (fx/ (fx- 1152921504606846975 dig) 10))
+        (vec -1 i)
+        (ref-pdec s (fx+ i 1) lim (fx+ (fx* acc 10) dig))))
+    (vec acc i)))
+
+;; Length of a C string up to 64 bytes, as the retired parser measured it.
+(def- bounded-len ((s int) (n i64)) -> i64 !ffi
+  (if (and (fx< n 64) (not (fx= (ffi-read-u8 s n) 0))) (bounded-len s (fx+ n 1)) n))
+
+;; The retired sequence name parser for log and segment names.
+(def- ref-hc-seq ((mode i64) (s int)) -> i64 !ffi
+  (let ((n (bounded-len s 0)))
+    (cond
+      ((and (fx= mode 0) (fx>= n 5) (t-pfx s "log-"))
+       (let ((v (at (ref-pdec s 4 n 0) 0))) (if (fx> v 0) v 0)))
+      ((and (fx= mode 1) (fx>= n 12) (t-pfx s "seg-") (fx>= (ffi-read-u8 s 4) 49) (fx<= (ffi-read-u8 s 4) 57))
+       (let* ((r (ref-pdec s 4 n 0)) (v (at r 0)) (nx (at r 1)))
+         (if (and (fx> v 0) (fx= (fx- n nx) 7) (t-pfx (+ s nx) "-0.adms")) v 0)))
+      (t 0))))
+
+;; Digits of a canonical log name as an exact value, or -1. Exact arithmetic keeps the unsigned 64-bit
+;; overflow check the retired matcher made.
+(def- ref-log-digits ((s int) (i i64) (end i64) (acc int)) -> int !ffi
+  (cond
+    ((fx>= i end) acc)
+    ((or (fx< (ffi-read-u8 s i) 48) (fx> (ffi-read-u8 s i) 57)) -1)
+    (t (let ((dig (fx- (ffi-read-u8 s i) 48)))
+         (if (or (> acc 1844674407370955161) (and (= acc 1844674407370955161) (fx> dig 5)))
+           -1
+           (ref-log-digits s (fx+ i 1) end (+ (* acc 10) dig)))))))
+
+;; The retired canonical log matcher.
+(def- ref-log-eq ((s int) (n i64) (seq i64)) -> i64 !ffi
+  (cond
+    ((or (fx= seq 0) (fx< n 10) (fx> n 29) (not (t-pfx s "log-"))
+         (not (fx= (ffi-read-u8 s (fx- n 5)) 46)) (not (t-pfx (+ s (fx- n 4)) "adml"))
+         (fx< (ffi-read-u8 s 4) 49) (fx> (ffi-read-u8 s 4) 57))
+     0)
+    ((= (ref-log-digits s 5 (fx- n 5) (fx- (ffi-read-u8 s 4) 48)) seq) 1)
+    (t 0)))
+
+;; The composite the adapter used before the leaf: parse, then require the canonical form for logs.
+(def- ref-seq ((mode i64) (s int)) -> i64 !ffi
+  (cond
+    ((not (fx= mode 0)) (if (fx= (ffi-read-u8 s 0) 115) (ref-hc-seq 1 s) 0))
+    ((not (t-pfx s "log-")) 0)
+    (t (let ((v (ref-hc-seq 0 s)))
+         (if (and (fx> v 0) (not (fx= (ref-log-eq s (t-len s) v) 0))) v 0)))))
+
+;; Append an Alien string at p and return the new position.
+(def- put-s ((s int) (p i64) (a str)) -> i64 (!io !ffi)
+  (let ((b (d/bytes a))) (d/copy (+ s p) b (len a)) (d/free b) (fx+ p (len a))))
+
+;; Random digits for a sequence name, mostly without a leading zero.
+(def- rnd-digits ((st int) (s int) (p i64) (nd i64) (i i64)) -> i64 !ffi
+  (if (fx>= i nd)
+    p
+    (let* ((dig (rnd st 10)) (dig2 (if (and (fx= i 0) (fx= dig 0) (not (fx= (rnd st 4) 0))) 1 dig)))
+      (ffi-write-u8 s p (fx+ 48 dig2))
+      (rnd-digits st s (fx+ p 1) nd (fx+ i 1)))))
+
+;; A targeted random sequence name: a near-miss prefix, digits or a boundary value, a suffix, and sometimes
+;; one corrupted byte.
+(def- rnd-seqname ((st int) (s int)) -> i64 (!io !ffi)
+  (let* ((p (put-s s 0 (at (vec "log-" "seg-" "lag-" "seg" "" "log-0") (rnd st 6))))
+         (p2 (if (fx= (rnd st 5) 0)
+               (put-s s p (at (vec "1152921504606846975" "1152921504606846976" "18446744073709551615"
+                                   "99999999999999999999")
+                              (rnd st 4)))
+               (rnd-digits st s p (rnd st 22) 0)))
+         (p3 (put-s s p2 (at (vec ".adml" "-0.adms" ".adms" "-1.adms" ".admlx" "" "-0.adm" ".adm" "-0.admsx")
+                             (rnd st 9)))))
+    (ffi-write-u8 s p3 0)
+    (if (and (fx= (rnd st 7) 0) (fx> p3 0))
+      (ffi-write-u8 s (rnd st p3) (char-code-at "l.-0s9x" (rnd st 7)))
+      nil)
+    0))
+
+;; Fixed sequence boundaries, embedded NULs, null and hostile lengths and modes.
+(def- t-seq-fixed ((st int) (i i64)) -> i64 (!io !ffi)
+  (let ((k (vec (vec 0 "log-42.adml" 42 230) (vec 1 "log-42.adml" 0 230) (vec 1 "seg-7-0.adms" 7 231)
+                (vec 0 "log-1152921504606846975.adml" 1152921504606846975 232)
+                (vec 0 "log-1152921504606846976.adml" 0 233)
+                (vec 1 "seg-1152921504606846975-0.adms" 1152921504606846975 234)
+                (vec 1 "seg-1152921504606846976-0.adms" 0 244) (vec 0 "log-11111111111111111111.adml" 0 246)
+                (vec 1 "seg-11111111111111111111-0.adms" 0 247) (vec 0 "log-0.adml" 0 235)
+                (vec 0 "log-01.adml" 0 235) (vec 0 "log-1.adm" 0 236) (vec 1 "seg-1-0.adm" 0 236)
+                (vec 1 "seg-01-0.adms" 0 240))))
+    (if (fx>= i 14)
+      (seq-fixed-tail st)
+      (let* ((c (at k i)) (s (cs (at c 1))))
+        (d/chk st (= (d/seq-name (at c 0) s (t-len s)) (at c 2)) (at c 3))
+        (d/free s)
+        (t-seq-fixed st (fx+ i 1))))))
+
+;; The fixed rows that need NUL bytes or hostile arguments rather than a table entry.
+(def- seq-fixed-tail ((st int)) -> i64 (!io !ffi)
+  (let ((l (cs "log-42.adml")) (seg (cs "seg-1-1.adms")) (nul-l (d/buf 11)) (nul-s (d/buf 13)))
+    (d/chk st (fx= (d/seq-name 1 seg 12) 0) 240)
+    (let ((s (cs "log-1"))) (d/copy nul-l s 5) (d/free s))
+    (ffi-write-u8 nul-l 5 0)
+    (let ((s (cs ".adml"))) (d/copy (+ nul-l 6) s 5) (d/free s))
+    (let ((s (cs "seg-1"))) (d/copy nul-s s 5) (d/free s))
+    (ffi-write-u8 nul-s 5 0)
+    (let ((s (cs "-0.adms"))) (d/copy (+ nul-s 6) s 7) (d/free s))
+    (d/chk st (and (fx= (d/seq-name 0 nul-l 11) 0) (fx= (d/seq-name 1 nul-s 13) 0)) 245)
+    (d/chk st (and (fx= (d/seq-name 0 l 10) 0) (fx= (d/seq-name 0 0 11) 0)) 237)
+    (d/chk st (and (fx= (d/seq-name 0 l -1) 0) (fx= (d/seq-name 0 l -9223372036854775808) 0)) 238)
+    (d/chk st (and (fx= (d/seq-name 2 l 11) 0) (fx= (d/seq-name -1 l 11) 0)) 239)
+    (d/chk st (fx= (d/seq-name 9223372036854775807 l 11) 0) 239)
+    (d/free-all (list l seg nul-l nul-s))))
+
+;; 40,000 targeted names in both modes, with hit floors so the sweep can't pass on rejects alone.
+(def- t-seq-random ((st int) (s int) (i i64) (h0 i64) (h1 i64)) -> i64 (!io !ffi)
+  (if (fx>= i 40000)
+    (d/chk st (and (fx> h0 200) (fx> h1 200)) 243)
+    (progn (rnd-seqname st s)
+           (let* ((n (t-len s)) (v0 (d/seq-name 0 s n)) (v1 (d/seq-name 1 s n)))
+             (d/chk st (fx= v0 (ref-seq 0 s)) 241)
+             (d/chk st (fx= v1 (ref-seq 1 s)) 242)
+             (t-seq-random st s (fx+ i 1) (fx+ h0 (if (fx> v0 0) 1 0)) (fx+ h1 (if (fx> v1 0) 1 0)))))))
+
+;; ---- Destroy actions ----
+
+;; State word of edition row i, at the start of its 944-byte row.
+(def- put-state ((eds int) (i i64) (v int)) -> i64 !ffi (ffi-write-i32 eds (fx* i 944) v) 0)
+(def- get-state ((eds int) (i i64)) -> i64 !ffi (ffi-read-u32 eds (fx* i 944)))
+
+;; The retired destroy loop conditions for cnt rows.
+(def- ref-act ((eds int) (mc int) (aref int) (cnt i64) (i i64)) -> i64 !ffi
+  (if (fx>= i cnt)
+    0
+    (let* ((s (get-state eds i)) (fresh (not (or (fx= s 6) (fx= s 1))))
+           (intent (if (and (fx= s 1) (not (fx= (ffi-read-u8 mc (fx* i 2)) 0))) 1 0)))
+      (ffi-write-u8 aref i (fxor intent (fxor (if fresh 2 0) (cond ((fx= s 6) 4) ((not fresh) 8) (t 0)))))
+      (ref-act eds mc aref cnt (fx+ i 1)))))
+
+;; One destroy call over the whole tables.
+(def- leaf-act ((eds int) (mc int) (act int) (cnt i64)) -> i64 !ffi
+  (d/destroy-actions eds 60416 cnt mc 128 act 64))
+
+;; The dimension rows of the fixed destroy check: #(elen cnt mlen alen want code).
+(def- act-dims ((st int) (eds int) (mc int) (act int) (i i64)) -> i64 (!io !ffi)
+  (let ((k (vec (vec 943 1 2 1 -1 255) (vec 944 1 1 1 -1 255) (vec 944 1 2 0 -1 256) (vec 944 1 2 1 1 256)
+                (vec 944 -1 2 1 -1 257) (vec 944 -9223372036854775808 2 1 -1 257)
+                (vec 944 9223372036854775807 2 1 -1 258) (vec -9223372036854775808 1 2 1 -1 259)
+                (vec 944 1 -9223372036854775808 1 -1 259) (vec 944 1 2 -9223372036854775808 -1 260)
+                (vec -1 0 2 1 -1 261) (vec -943 0 2 1 -1 261) (vec 944 0 -1 1 -1 262) (vec 944 0 2 -1 -1 262))))
+    (if (fx>= i (len k))
+      0
+      (let ((c (at k i)))
+        (d/chk st (fx= (d/destroy-actions eds (at c 0) (at c 1) mc (at c 2) act (at c 3)) (at c 4)) (at c 5))
+        (act-dims st eds mc act (fx+ i 1))))))
+
+;; Fixed destroy rows, nulls and every dimension edge.
+(def- t-act-fixed ((st int) (eds int) (mc int) (act int)) -> i64 (!io !ffi)
+  (act-seed eds mc 0)
+  (let ((want (d/buf 5)))
+    (ffi-write-u8 want 0 9)
+    (ffi-write-u8 want 1 4)
+    (ffi-write-u8 want 2 2)
+    (ffi-write-u8 want 3 8)
+    (ffi-write-u8 want 4 2)
+    (d/chk st (and (fx= (leaf-act eds mc act 5) 5) (fx= (d/same act want 5) 1)) 250)
+    (d/free want))
+  (d/chk st (fx= (leaf-act eds mc act 0) 0) 251)
+  (d/chk st (fx= (d/destroy-actions 0 944 1 mc 2 act 1) -1) 252)
+  (d/chk st (fx= (d/destroy-actions eds 944 1 0 2 act 1) -1) 253)
+  (d/chk st (fx= (d/destroy-actions eds 944 1 mc 2 0 1) -1) 254)
+  (d/chk st (fx= (d/destroy-actions 0 0 0 mc 0 act 0) -1) 260)
+  (act-dims st eds mc act 0))
+
+;; The five fixed edition states and their marker bytes.
+(def- act-seed ((eds int) (mc int) (i i64)) -> i64 !ffi
+  (if (fx>= i 5)
+    0
+    (progn (put-state eds i (at (vec 1 6 3 1 5) i))
+           (ffi-write-u8 mc (fx* 2 i) (at (vec 2 0 1 0 2) i))
+           (act-seed eds mc (fx+ i 1)))))
+
+;; Random edition rows: valid states inside the count, anything at all outside it, noise in every row, and
+;; marker bytes throughout. A leaf that reads past the count sees states it must not act on.
+(def- rnd-eds ((st int) (eds int) (mc int) (cnt i64) (i i64)) -> i64 !ffi
+  (cond
+    ((fx< i 64)
+     (put-state eds i
+                (if (or (fx< i cnt) (not (fx= (rnd st 2) 0)))
+                  (fx+ 1 (rnd st 6))
+                  (mod (d/rng st) 4294967296)))
+     (ffi-write-u8 eds (fx+ (fx* i 944) (fx+ 4 (rnd st 940))) (d/small (mod (d/rng st) 256)))
+     (rnd-eds st eds mc cnt (fx+ i 1)))
+    ((fx< i 192) (ffi-write-u8 mc (fx- i 64) (rnd st 3)) (rnd-eds st eds mc cnt (fx+ i 1)))
+    (t 0)))
+
+;; 20,000 random destroy plans. One case in eight plants an invalid state, and the whole plan must then fail
+;; closed without publishing anything.
+(def- t-act-random ((st int) (eds int) (mc int) (act int) (aref int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 20000)
+    0
+    (let ((cnt (rnd st 65)))
+      (rnd-eds st eds mc cnt 0)
+      (let ((bad (and (fx> cnt 0) (fx= (rnd st 8) 0))))
+        (if bad
+          (let ((inv (if (not (fx= (rnd st 2) 0)) 0 (+ 7 (mod (d/rng st) 4294967280)))))
+            (put-state eds (rnd st cnt) inv))
+          0)
+        (d/fill-a5 act 64)
+        (d/fill-a5 aref 64)
+        (let ((r (leaf-act eds mc act cnt)))
+          (if bad 0 (ref-act eds mc aref cnt 0))
+          (d/chk st (fx= r (if bad -1 cnt)) 261)
+          (d/chk st (fx= (d/same act aref 64) 1) 262)
+          (t-act-random st eds mc act aref (fx+ i 1)))))))
+
+;; ---- Null and bounds ----
+
+;; Ancestry dimension rows: #(cap clen rl cl want code) over "/a/b" and "/a".
+(def- null-ancestry ((st int) (cur int) (r int) (c int) (i i64)) -> i64 (!io !ffi)
+  (let ((k (vec (vec 1 -1 4 2 -1 74) (vec 0 -1 4 2 -1 74) (vec 4 -1 4 2 -1 75) (vec 5 -1 4 2 2 75)
+                (vec 64 -1 0 2 -1 76) (vec 64 -1 -1 2 -1 76) (vec 64 -1 4 -1 -1 77) (vec 64 64 4 2 -1 78)
+                (vec 64 9223372036854775807 4 2 -1 79) (vec 64 -9223372036854775808 4 2 2 80)
+                (vec -9223372036854775808 -1 4 2 -1 81) (vec 64 -1 9223372036854775807 2 -1 82)
+                (vec 64 -1 -9223372036854775808 2 -1 82) (vec 64 -1 4 9223372036854775807 -1 83))))
+    (if (fx>= i (len k))
+      0
+      (let ((v (at k i)))
+        (d/chk st (fx= (d/ancestry-step cur (at v 0) (at v 1) r (at v 2) c (at v 3)) (at v 4)) (at v 5))
+        (null-ancestry st cur r c (fx+ i 1))))))
+
+;; Row append dimension rows: #(blen cnt n want code) over 256-byte rows and "x".
+(def- null-rows ((st int) (ba int) (nm int) (i i64)) -> i64 (!io !ffi)
+  (let ((k (vec (vec 16383 63 1 -3 93) (vec 0 0 1 -3 93) (vec 16384 -1 1 -2 94) (vec 16384 64 1 -3 94)
+                (vec 16384 9223372036854775807 1 -2 95) (vec 16384 -9223372036854775808 1 -2 95)
+                (vec 16384 0 0 -2 96) (vec 16384 0 -1 -2 96) (vec 16384 0 -9223372036854775808 -2 97)
+                (vec -9223372036854775808 0 1 -2 98) (vec 16384 63 1 64 98))))
+    (if (fx>= i (len k))
+      0
+      (let ((v (at k i)))
+        (d/chk st (fx= (d/row-push ba (at v 0) (at v 1) 256 nm (at v 2)) (at v 3)) (at v 4))
+        (null-rows st ba nm (fx+ i 1))))))
+
+;; Null slices and every hostile length for the ancestry step and row append.
+(def- t-null-bounds ((st int) (ba int)) -> i64 (!io !ffi)
+  (let ((cur (d/buf 64)) (r (cs "/a/b")) (c (cs "/a")) (nm (cs "x")))
+    (d/chk st (fx= (d/ancestry-step 0 64 -1 r 4 c 2) -1) 70)
+    (d/chk st (fx= (d/ancestry-step cur 64 -1 0 4 c 2) -1) 71)
+    (d/chk st (fx= (d/ancestry-step cur 64 -1 r 4 0 2) -1) 72)
+    (d/chk st (and (fx= (d/ancestry-step cur 64 -1 r 4 0 0) 2) (eq-str cur "/a")) 73)
+    (d/chk st (fx= (d/ancestry-step cur 3 -1 r 2 r 4) -1) 77)
+    (null-ancestry st cur r c 0)
+    (d/chk st (fx= (d/row-push 0 16384 0 256 nm 1) -2) 90)
+    (d/chk st (fx= (d/row-push ba 16384 0 256 0 1) -2) 91)
+    (null-rows st ba nm 0)
+    (d/free-all (list cur r c nm))))
+
+;; ---- Guard pages ----
+
+;; Put s flush against a guard mapping's end.
+(def- flush ((g (vec any)) (s str)) -> int (!io !ffi)
+  (let* ((p0 (cs s)) (p (- (+ (at g 0) (at g 1)) (len s))))
+    (d/copy p p0 (len s))
+    (d/free p0)
+    p))
+
+;; Name, root and directory slices at a page end, where an over-read faults.
+(def- extra-a ((st int) (m (vec any)) (ba int)) -> i64 (!io !ffi)
+  (let* ((top (+ (at m 0) (at m 1))) (root (flush m "/a/b")) (cont (- top 12)) (cur (d/buf 64)))
+    (let ((s (cs "/a"))) (d/copy cont s 2) (d/free s))
+    (d/chk st (and (fx= (d/ancestry-step cur 64 -1 root 4 cont 2) 2) (eq-str cur "/a")) 101)
+    (d/chk st (fx= (d/ancestry-step cur 64 2 root 4 cont 2) 0) 102)
+    (d/chk st (fx= (d/ancestry-step cur 64 -1 root 4 root 4) 0) 103)
+    (let ((dn (flush m "abc")))
+      (d/chk st (and (fx= (d/row-push ba 16384 0 256 dn 3) 1) (eq-str ba "abc")) 104))
+    (let ((dot (- top 1)))
+      (ffi-write-u8 dot 0 46)
+      (d/chk st (fx= (d/row-push ba 16384 7 256 dot 1) 7) 105))
+    (let ((sq (flush m "log-9.adml")))
+      (d/chk st (fx= (d/seq-name 0 sq 10) 9) 109)
+      (d/chk st (fx= (d/seq-name 1 sq 10) 0) 108))
+    (let ((sg (flush m "seg-8-0.adms")))
+      (d/chk st (fx= (d/seq-name 1 sg 12) 8) 110)
+      (d/chk st (fx= (d/seq-name 0 sg 12) 0) 115))
+    (let ((mc (- top 2)) (e1 (d/buf 944)) (a1 (d/buf 1)))
+      (ffi-write-u8 mc 0 1)
+      (ffi-write-u8 mc 1 2)
+      (d/fill e1 0 944)
+      (ffi-write-u8 e1 0 1)
+      (d/chk st (and (fx= (d/destroy-actions e1 944 1 mc 2 a1 1) 1) (fx= (ffi-read-u8 a1 0) 9)) 113)
+      (d/free-all (list cur e1 a1)))))
+
+;; Outputs that end at a page: the last batch row, a 64-byte row and an edition row.
+(def- extra-b ((st int) (bend int) (sg int)) -> i64 (!io !ffi)
+  (let ((nm (d/buf 256)) (b0 (- bend 16384)))
+    (d/fill nm 113 255)
+    (ffi-write-u8 nm 255 0)
+    (d/chk st (and (fx= (d/row-push b0 16384 63 256 nm 255) 64) (fx= (ffi-read-u8 b0 16383) 0)) 107)
+    (let ((rw (- bend 64)))
+      (d/fill nm 114 63)
+      (ffi-write-u8 nm 63 0)
+      (d/chk st (and (fx= (d/row-push rw 64 0 64 sg 12) 1) (fx= (ffi-read-u8 rw 12) 0)) 111)
+      (d/chk st (fx= (d/row-push rw 64 1 64 sg 12) -3) 111)
+      (d/chk st (and (fx= (d/row-push rw 64 0 64 nm 63) 1) (fx= (ffi-read-u8 rw 63) 0)) 112))
+    (let ((e1 (- bend 944)) (mc (d/buf 2)) (a1 (d/buf 1)))
+      (d/fill mc 0 2)
+      (d/fill e1 0 944)
+      (ffi-write-u8 e1 0 6)
+      (d/chk st (and (fx= (d/destroy-actions e1 944 1 mc 2 a1 1) 1) (fx= (ffi-read-u8 a1 0) 4)) 114)
+      (d/free-all (list nm mc a1)))))
+
+;; Two guard mappings, one page for slices and one sized for the batch table. Mapping failures keep the C
+;; driver's codes rather than skipping the checks.
+(def- extra-tests ((st int) (ba int)) -> i64 (!io !ffi)
+  (let ((m (d/guard-map)))
+    (if (= (at m 0) 0)
+      100
+      (let ((batch (d/map-pages 16384)))
+        (if (= (at batch 0) 0)
+          (progn (d/guard-free m) 106)
+          (progn (extra-a st m ba)
+                 (extra-b st (+ (at batch 0) (at batch 1)) (- (+ (at m 0) (at m 1)) 12))
+                 (d/guard-free batch)
+                 (d/guard-free m)
+                 0))))))
+
+;; ---- Entry ----
+
+;; Every group in the C driver's order, with each table in its own allocation for the whole run.
+(def- run-all ((st int)) -> i64 (!io !ffi)
+  (let ((r (d/buf 4240)) (l (d/buf 4240)) (rcur (d/buf 1024)) (lcur (d/buf 1024)) (root (d/buf 128))
+        (cont (d/buf 128))
+        (ba (d/buf 16384)) (bb (d/buf 16384)) (nm (d/buf 320)) (keep (d/buf 320))
+        (rows (d/buf 2560)) (rref (d/buf 2560)) (s (d/buf 64))
+        (eds (d/buf 60416)) (mc (d/buf 128)) (act (d/buf 64)) (aref (d/buf 64)))
+    ;; The edition and marker tables were static in C, so their input bytes start at zero on purpose.
+    (d/fill eds 0 60416)
+    (d/fill mc 0 128)
+    (t-ancestry-fixed st r l rcur lcur)
+    (t-ancestry-random st r l rcur lcur root cont 0)
+    (t-batch-fixed st ba)
+    (t-batch-random st ba bb nm keep 0)
+    (t-null-bounds st ba)
+    (t-row-fixed st)
+    (t-row-random st rows rref nm 0)
+    (t-seq-fixed st 0)
+    (t-seq-random st s 0 0 0)
+    (t-act-fixed st eds mc act)
+    (t-act-random st eds mc act aref 0)
+    (let ((rc (if (d/hosted-p st) (extra-tests st ba) 0)))
+      (d/free-all (list r l rcur lcur root cont ba bb nm keep rows rref s eds mc act aref))
+      rc)))
+
+;; True when the arguments hold flag.
+(def- arg-p ((xs (list str)) (flag str)) -> bool
+  (and (not (null xs)) (or (equal (car xs) flag) (arg-p (cdr xs) flag))))
+
+;; A failed check stops the run with its own code, as the C driver returned it from main.
+(def main () -> i64 (!io !ffi)
+  (let* ((args (sys-argv)) (st (d/new-state (not (arg-p args "--freestanding")) (arg-p args "--aarch64")))
+         (rc (catch-return (run-all st))))
+    (if (not (= rc 0))
+      rc
+      (progn (print (cat "[PASS] posix_leaf_s unit+parity+NULL/bounds/overflow (" (str (d/checks st)) " checks)"))
+             (d/free st)
+             0))))

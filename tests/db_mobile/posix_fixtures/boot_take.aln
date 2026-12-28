@@ -1,12 +1,12 @@
 ;;; Wave 13C: the /proc boot id intake table (each expectation from an Alien model of the legacy trailing LF / CR /
-;;; space trim plus the real GC lib/db_mobile/store.aln boot-id-valid-p), its overlapping-buffer rows, the bridge
-;;; (also against the retired adm_s_boot_id_op trim + adm_sp_s_boot_ok + memcpy composition) and guard pages, the
+;;; space trim plus the real GC lib/db_mobile/store.aln boot-id-valid-p) and its overlapping-buffer rows for
+;;; the pure driver, the
 ;;; adm_store_posix.c whitebox for the reworked adapter paths, and both W13C mutant lists.
 (module posix_fixtures.boot_take
   (import str :as s)
   (import db_mobile.store :as st)
   (import posix_fixtures.common :as fixture)
-  (export q-tables q-bridge q-guard q-trap-hooks q-wb q-leaf-mutants q-c-mutants)
+  (export q-cases q-overlap-cases q-trap-hooks q-wb q-leaf-mutants q-c-mutants)
 
   ;; raw[0..n) without its trailing LF / CR / space bytes (the legacy adm_s_boot_id_op mode 0 trim).
   (def- q-trim ((raw str) (n i64)) -> str
@@ -28,18 +28,17 @@
       (vec "" lf (cat cr lf) " " (cat " " cr lf " ") (cat lf lf lf) cr (cat (fixture/s-byte 9) lf) (cat lf " x")
            (cat (fixture/s-byte 0) lf) (s/repeat " " 9))))
 
-  ;; One QTake row { raw, rl, cap, onull, want, wname }: wname is the exact expected NUL-terminated boot id, or NULL.
-  (def- q-line ((raw (? str)) (rl i64) (c (vec any)) (onull bool)) -> str
+  ;; One intake case #(raw rl cap onull want wname): wname is the exact expected boot id, or nil.
+  (def- q-line ((raw (? str)) (rl i64) (c (vec any)) (onull bool)) -> (vec any)
     (let ((w (q-want raw rl (at c 1) onull)))
-      (cat "  { " (fixture/s-cstr raw) ", " (str rl) ", " (at c 0) ", " (if onull "1" "0") ", "
-           (if (null w) "-1" (str (len w))) ", " (if (null w) "NULL" (fixture/s-cstr w)) " },\n")))
+      (vec raw rl (at c 0) (if onull 1 0) (if (null w) -1 (len w)) w)))
 
   ;; Capacity edge for raw: the trimmed length the exact-fit / one-short capacities straddle.
   (def- q-nl ((raw str)) -> i64 (len (q-trim raw (len raw))))
 
   ;; Fixed rows: every W12S boot template with every suffix at the exact, one-short, and 160-byte capacities, a
   ;; leading space, every capacity edge for one boot id, then NULL-out, NULL-raw, and negative-length rows.
-  (def- q-fixed ((bv (vec any)) (sv (vec any)) (i i64) (acc (list str))) -> (list str)
+  (def- q-fixed ((bv (vec any)) (sv (vec any)) (i i64) (acc (list (vec any)))) -> (list (vec any))
     (let ((n (fx* 3 (fx* (len bv) (len sv)))) (lf (fixture/s-byte 10)))
       (if (fx>= i n)
         (append (list (q-line (cat " bootA" lf) 7 (fixture/z-cap 2 0) nil) (q-line (cat "bootA" lf) 6 (fixture/z-cap 2 0) t)
@@ -50,27 +49,26 @@
           (q-fixed bv sv (fx+ i 1) (cons (q-line raw (len raw) (fixture/z-cap (fxmod i 3) (q-nl raw)) nil) acc))))))
 
   ;; raw at every z-cap capacity edge k..9.
-  (def- q-caps ((raw str) (k i64) (acc (list str))) -> (list str)
+  (def- q-caps ((raw str) (k i64) (acc (list (vec any)))) -> (list (vec any))
     (if (fx> k 9) acc (q-caps raw (fx+ k 1) (cons (q-line raw (len raw) (fixture/z-cap k (q-nl raw)) nil) acc))))
 
   ;; 4,000 LCG rows: a drawn (mutated) boot id with a drawn suffix at a drawn capacity.
-  (def- q-loop ((bv (vec any)) (sv (vec any)) (i i64) (x i64) (acc (list str))) -> (list str)
+  (def- q-loop ((bv (vec any)) (sv (vec any)) (i i64) (x i64) (acc (list (vec any)))) -> (list (vec any))
     (if (fx>= i 4000)
       acc
       (let* ((x1 (fixture/w-lcg x)) (x2 (fixture/w-lcg x1)) (x3 (fixture/w-lcg x2))
              (raw (cat (fixture/s-boot-draw bv x1) (at sv (fxmod (fx/ x2 8) (len sv))))))
         (q-loop bv sv (fx+ i 1) x3 (cons (q-line raw (len raw) (fixture/z-cap (fxmod (fx/ x3 8) 10) (q-nl raw)) nil) acc)))))
 
-  ;; One QOv overlap row { raw, rl, d, cap, want, wname }: raw sits at out + d inside the same buffer as out.
-  (def- q-ov-line ((raw str) (d i64) (c i64)) -> str
+  ;; One overlap case #(raw rl d cap want wname): raw sits at out + d inside the same buffer as out.
+  (def- q-ov-line ((raw str) (d i64) (c i64)) -> (vec any)
     (let ((w (q-want raw (len raw) c nil)))
-      (cat "  { " (fixture/s-cstr raw) ", " (str (len raw)) ", " (str d) ", " (str c) ", " (if (null w) "-1" (str (len w)))
-           ", " (if (null w) "NULL" (fixture/s-cstr w)) " },\n")))
+      (vec raw (len raw) d c (if (null w) -1 (len w)) w)))
 
   ;; Overlap rows: 5 raws (1, 20, 36, and 128 valid bytes with trailing LF / CR / space, then an invalid one) x 9
   ;; offsets of raw from out (same buffer, out == raw, raw after out, out after raw) x 3 capacities (160, exact
   ;; boot id + NUL, one short).
-  (def- q-ov-rows ((i i64) (acc (list str))) -> (list str)
+  (def- q-ov-rows ((i i64) (acc (list (vec any)))) -> (list (vec any))
     (if (fx>= i 135)
       acc
       (let* ((lf (fixture/s-byte 10))
@@ -82,84 +80,13 @@
              (n (q-nl raw)))
         (q-ov-rows (fx+ i 1) (cons (q-ov-line raw d (at (vec 160 (fx+ n 1) n) (fxmod i 3))) acc)))))
 
-  ;; The Wave 13C boot id intake table and its overlapping-buffer table as C source.
-  (def q-tables () -> str
+  ;; Every boot intake case: the fixed rows first, then the drawn ones.
+  (def q-cases () -> (list (vec any))
     (let ((bv (fixture/s-boots)) (sv (q-sfx)))
-      (cat "typedef struct QTake { const char *raw; int64_t rl, cap, onull, want; const char *wn; } QTake;\n"
-           (fixture/w-join (cons "static const QTake k_qtake[] = {\n"
-                         (append (reverse (q-fixed bv sv 0 nil))
-                                 (append (reverse (q-loop bv sv 0 1313 nil)) (list "};\n"))))
-                   (strbuf-new 2097152))
-           "typedef struct QOv { const char *raw; int64_t rl, d, cap, want; const char *wn; } QOv;\n"
-           (fixture/w-join (cons "static const QOv k_qov[] = {\n" (reverse (cons "};\n" (q-ov-rows 0 nil))))
-                   (strbuf-new 65536)))))
+      (append (reverse (q-fixed bv sv 0 nil)) (reverse (q-loop bv sv 0 1313 nil)))))
 
-
-  ;; W13C C bridge: the overlapping-buffer rows first (the whole 512-byte buffer must hold the placed raw plus
-  ;; exactly the boot id + NUL at out, or stay untouched), then every table row with byte-exact output and, where
-  ;; the retired 136-byte read buffer could hold raw, the same verdict and bytes as the legacy composition.
-  (def q-bridge () -> str
-    (cat "static uint8_t g_qo[320], g_qe[320], g_ql[320], g_qv[512], g_qw[512];\n"
-         "/* Retired read_linux_boot_id tail: adm_s_boot_id_op trim (136-byte buffer), boot_ok, cap, memcpy. */\n"
-         "static int64_t q_ref(uint8_t *out, int64_t cap, const char *raw, int64_t rl) {\n"
-         "  uint8_t buf[136];\n"
-         "  w_copy(buf, (const uint8_t *)raw, rl);\n"
-         "  int64_t tlen = adm_s_boot_id_op(buf, 136, NULL, 0, 0, rl);\n"
-         "  if (tlen <= 0 || adm_sp_s_boot_ok(buf, tlen) == 0 || tlen + 1 > cap) return -1;\n"
-         "  w_copy(out, buf, tlen + 1);\n"
-         "  return tlen;\n}\n"
-         "static int q_ovl(void) {\n"
-         "  for (int64_t i = 0; i < W_N(k_qov); i++) {\n"
-         "    const QOv *c = &k_qov[i];\n"
-         "    uint8_t *out = g_qv + 192;\n"
-         "    uint8_t *raw = out + c->d;\n"
-         "    w_fill(g_qv, 512);\n"
-         "    w_copy(raw, (const uint8_t *)c->raw, c->rl);\n"
-         "    w_copy(g_qw, g_qv, 512);\n"
-         "    int64_t got = adm_sp_s_boot_take(out, c->cap, raw, c->rl);\n"
-         "    W_EQ(\"w13c overlap boot_take\", i, got, c->want);\n"
-         "    if (c->wn != NULL) w_copy(g_qw + 192, (const uint8_t *)c->wn, c->want + 1);\n"
-         "    W_EQ(\"w13c overlap boot_take bytes\", i, w_same(g_qv, g_qw, 512), 1);\n"
-         "  }\n"
-         "  return 0;\n}\n"
-         "static int q_run(void) {\n"
-         "  int rc = q_ovl();\n"
-         "  if (rc != 0) return rc;\n"
-         "  for (int64_t i = 0; i < W_N(k_qtake); i++) {\n"
-         "    const QTake *c = &k_qtake[i];\n"
-         "    w_fill(g_qo, 320);\n"
-         "    w_fill(g_qe, 320);\n"
-         "    int64_t got = adm_sp_s_boot_take(c->onull ? NULL : g_qo, c->cap, (const uint8_t *)c->raw, c->rl);\n"
-         "    W_EQ(\"w13c boot_take\", i, got, c->want);\n"
-         "    if (c->wn != NULL) w_copy(g_qe, (const uint8_t *)c->wn, c->want + 1);\n"
-         "    W_EQ(\"w13c boot_take bytes\", i, w_same(g_qo, g_qe, 320), 1);\n"
-         "    if (!c->onull && c->raw != NULL && c->rl >= 0 && c->rl <= 135 && c->cap >= 0 && c->cap <= 320) {\n"
-         "      w_fill(g_ql, 320);\n"
-         "      W_EQ(\"w13c boot_take legacy\", i, got, q_ref(g_ql, c->cap, c->raw, c->rl));\n"
-         "      W_EQ(\"w13c boot_take legacy bytes\", i, w_same(g_qo, g_ql, 320), 1);\n"
-         "    }\n"
-         "  }\n"
-         "  return 0;\n}\n"))
-
-  ;; W13C hosted guard: each raw read ends flush against a PROT_NONE page and each boot id + NUL lands flush
-  ;; against another; one byte less capacity is rejected with the buffer untouched.
-  (def q-guard () -> str
-    (cat "static int q_guard(uint8_t *m, size_t pg, uint8_t *o) {\n"
-         "  static const char *const rw[3] = { \"bootA\\n\", \"x\", \"6f1c2b9e-3d4a-4e5f-8a7b-0c1d2e3f4a5b\\r\\n\" };\n"
-         "  static const int64_t tn[3] = { 5, 1, 36 };\n"
-         "  for (int k = 0; k < 3; k++) {\n"
-         "    int64_t rl = l_len(rw[k]);\n"
-         "    uint8_t *raw = m + pg - (size_t)rl;\n"
-         "    w_copy(raw, (const uint8_t *)rw[k], rl);\n"
-         "    int64_t n = tn[k];\n"
-         "    uint8_t *out = o + pg - (size_t)(n + 1);\n"
-         "    int64_t got = adm_sp_s_boot_take(out, n + 1, raw, rl);\n"
-         "    if (got != n || out[n] != 0 || !w_same(out, raw, n)) return w_bad(\"w13c guard boot_take\", k, got, n);\n"
-         "    got = adm_sp_s_boot_take(out + 1, n, raw, rl);\n"
-         "    int64_t kept = out[n] == 0 && w_same(out, raw, n);\n"
-         "    if (got != -1 || !kept) return w_bad(\"w13c guard boot_take short\", k, got, -1);\n"
-         "  }\n"
-         "  return 0;\n}\n"))
+  ;; Every overlapping-buffer case, which the driver runs before the table.
+  (def q-overlap-cases () -> (list (vec any)) (reverse (q-ov-rows 0 nil)))
 
   ;; W13C whitebox part 1: read_linux_boot_id against the retired composition at 5 capacities.
   (def- q-wb-boot () -> str

@@ -1,38 +1,15 @@
-;;; tests/db_mobile/posix_leaf_s_fixtures_b.aln -- Wave 13H/13S table and C bridge fixtures imported by
-;;; posix_leaf_s_test.aln (split from posix_leaf_s_fixtures.aln, whose table helpers it shares): the W13H ed_verdict
-;;; table (an Alien model of the retired classify tail, also checked against the real retired leaves) and the W13S
-;;; man_plan / log_step / row_push tables (Alien models, also checked against the retired adm_s_ed_fast_slot_plan,
-;;; adm_s_store_policy, and adm_s_store_log_update vectors), their bridges and guard pages, the adm_store_posix.c
-;;; whitebox for the reworked adapter paths, ordered retirement, markers and bounded reads.
+;;; tests/db_mobile/posix_leaf_s_fixtures_b.aln -- Wave 13H/13S adapter whitebox fixtures imported by
+;;; posix_leaf_s_test.aln. The direct verdict, manifest plan, row append and ledger cases live in
+;;; posix_fixtures_b/ and run in the pure driver, which imports them directly. What remains here is the
+;;; adm_store_posix.c whitebox for the reworked adapter paths, ordered retirement, markers and bounded reads.
 ;;; The corresponding leaf and C adapter mutations live in posix_leaf_s_mutants.aln.
 (module posix_leaf_s_fixtures_b
-  (import posix_leaf_s_fixtures :as pf)
-  (export h-tables h-bridge h-guard h-wb n-tables n-bridge n-guard n-wb pick-hooks)
-
+  (export h-wb n-wb pick-hooks)
   (import posix_fixtures_b.h :as h)
-  (import posix_fixtures_b.n_bridge :as nb)
   (import posix_fixtures_b.n_wb :as nw)
-
-  ;; Re-export h-tables for posix_leaf_s_test.
-  (def h-tables () -> str (h/h-tables))
-
-  ;; Re-export h-bridge for posix_leaf_s_test.
-  (def h-bridge () -> str (h/h-bridge))
-
-  ;; Re-export h-guard for posix_leaf_s_test.
-  (def h-guard () -> str (h/h-guard))
 
   ;; Re-export h-wb for posix_leaf_s_test.
   (def h-wb () -> str (h/h-wb))
-
-  ;; Re-export n-tables for posix_leaf_s_test.
-  (def n-tables () -> str (nb/n-tables))
-
-  ;; Re-export n-bridge for posix_leaf_s_test.
-  (def n-bridge () -> str (nb/n-bridge))
-
-  ;; Re-export n-guard for posix_leaf_s_test.
-  (def n-guard () -> str (nb/n-guard))
 
   ;; Re-export pick-hooks for posix_leaf_s_test.
   (def pick-hooks () -> str (nw/pick-hooks))

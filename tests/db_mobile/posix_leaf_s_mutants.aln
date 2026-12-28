@@ -168,6 +168,8 @@
                "(const uint8_t *)&ed, 943, opts->read" "592")))
   ;; Wave 13S leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
   ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).
+  ;; Two ledger values are one append, not two: the old C check macro evaluated its got expression again while
+  ;; printing a mismatch, so it reported the state after a second call. The pure driver calls the leaf once.
   (def n-leaf-mutants () -> (list (vec any))
     (list (vec "an absent manifest blocks the pair" "(return (if (= fl 2) 0 1))" "(return (if (= fl 0) 0 1))"
                "w13s man_plan case 25 got 3 want 2")
@@ -218,11 +220,11 @@
           (vec "a negative frame length accepted" "(or (< flen 0) (u> eoff" "(or (< flen -1) (u> eoff"
                "w13s log_step case 49 got 288230376151711744 want -1")
           (vec "a negative end offset accepted" "(u> eoff (- 9223372036854775807 flen))"
-               "(> eoff (- 9223372036854775807 flen))" "w13s log_step case 74 got 131071 want -1")
+               "(> eoff (- 9223372036854775807 flen))" "w13s log_step case 74 got 65535 want -1")
           (vec "an append may not end at INT64_MAX" "(u> eoff (- 9223372036854775807 flen))"
                "(u>= eoff (- 9223372036854775807 flen))" "w13s log_step edge case 0 got -1 want 9223372036854775804")
           (vec "the offset probe already appends" "(if (= op 0) (return eoff))" "(if (= op 9) (return eoff))"
-               "w13s log_step case 22 got 131108 want 36")
+               "w13s log_step case 22 got 65572 want 36")
           (vec "LSNs compared signed" "(u> lsn alsn)" "(> lsn alsn)" "w13s log_step table case 19 got 0 want 1")
           (vec "an append never moves the end" "(put-u64! r 16 (+ eoff flen))" "(put-u64! r 16 eoff)"
                "w13s log_step table case 19 got 0 want 1")))

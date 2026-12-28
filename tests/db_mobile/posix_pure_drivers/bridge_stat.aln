@@ -1,0 +1,175 @@
+;;; Vector and regular-file stat, record, fault selector and handle state checks (W16K, W16R and W16X).
+
+(module posix_pure_drivers.bridge_stat
+  (export run-vec-stat run-reg-stat run-state handle-case-at)
+  (import posix_pure_drivers.driver_support :as d)
+  (import host.posix_leaf_s_state :as state)
+
+  ;; Signed and unsigned boundaries for the stat sweeps.
+  (def- edges () -> (vec any)
+    (vec -9223372036854775808 -1 0 1 63 64 65 83 84 85 67108863 67108864 67108865 9223372036854775807))
+
+  ;; One retired store policy call over a fresh word vector.
+  (def- policy ((mode i64) (xs (vec any))) -> i64 (!io !ffi)
+    (let* ((v (d/words xs)) (r (d/legacy-policy mode v 0))) (d/free v) r))
+
+  ;; The fixed stat rows, which name the outcomes the matrix then sweeps around.
+  (def- vec-fixed ((st int) (i i64)) -> i64 (!io !ffi)
+    (let ((fixed (vec (vec -1 1 84 64 -1) (vec 4 1 84 64 -1) (vec 2 1 84 84 0) (vec 2 1 84 85 -6)
+                      (vec 2 0 84 84 -6) (vec 3 -2 0 0 0) (vec 3 -1 0 0 -16) (vec 3 0 0 0 -1) (vec 3 1 0 0 0)
+                      (vec 0 1 83 0 -6) (vec 0 1 84 0 0) (vec 1 1 67108864 64 1) (vec 1 1 67108865 64 -6)
+                      (vec 1 1 84 63 -1) (vec 1 1 84 -1 1))))
+      (if (fx>= i (len fixed))
+        0
+        (let ((v (at fixed i)))
+          (d/eq st "w16k stat" i (d/vec-stat (at v 0) (at v 1) (at v 2) (at v 3)) (at v 4))
+          (vec-fixed st (fx+ i 1))))))
+
+  ;; All operation and kind combinations, all staging prerequisites and each boundary. Import compares
+  ;; against the retired store policy vector, while verify and export follow the POSIX predicates here.
+  (def- vec-matrix ((st int) (i i64)) -> i64 (!io !ffi)
+    (if (fx>= i 47040)
+      0
+      (let* ((f (fxmod i 8)) (a (fxmod (fx/ i 8) 14)) (s (fxmod (fx/ i 112) 14))
+             (k (fx- (fxmod (fx/ i 1568) 5) 2)) (op (fx- (fx/ i 7840) 1))
+             (sz (at (edges) s)) (cap (at (edges) a))
+             (want (cond ((or (fx= op 0) (fx= op 1))
+                          (if (fx< k 0)
+                            -16
+                            (policy 4 (vec (if (fx= k 1) 1 0) sz op (fxand f 1) (fxand f 2) (fxand f 4) cap))))
+                         ((fx= op 2) (if (and (fx= k 1) (= sz cap)) 0 -6))
+                         ((fx= op 3) (cond ((or (fx= k -2) (fx= k 1)) 0) ((fx= k -1) -16) (t -1)))
+                         (t -1)))
+             (arg (if (and (fx= op 1) (not (fx= f 7))) 0 cap)))
+        (d/eq st "w16k matrix" i (d/vec-stat op k sz arg) want)
+        (vec-matrix st (fx+ i 1)))))
+
+  ;; Fixed rows, then the matrix. The matrix has 6 operations by 5 kinds by 14 sizes by 14 capacities by 8
+  ;; prerequisite masks, and its flat index keeps the C loop's nesting order.
+  (def run-vec-stat ((st int)) -> i64 (!io !ffi)
+    (vec-fixed st 0)
+    (vec-matrix st 0))
+
+  ;; Record plans: kind, read state, bytes, decode success, plan, and the one changed flag. A short row must
+  ;; come back untouched before the full row runs.
+  (def- record-cases ((st int) (i i64) (ed int) (exp int)) -> i64 (!io !ffi)
+    (let ((cases (vec (vec 0 1 512 1 1 21) (vec 1 1 1 1 1 283) (vec 2 1 512 1 1 568) (vec 3 1 65536 1 1 857)
+                      (vec 4 1 65536 1 1 888) (vec 5 1 65536 1 1 857) (vec 6 1 65536 1 1 888)
+                      (vec 0 2 0 0 0 22) (vec 1 2 0 0 0 284) (vec 2 2 0 0 0 569) (vec 3 2 0 0 0 858)
+                      (vec 4 2 0 0 0 889) (vec 5 2 0 0 0 -1) (vec 6 2 0 0 0 -1) (vec 3 1 65535 1 2 -1)
+                      (vec 4 1 65536 0 2 -1) (vec 3 1 65537 1 0 -1) (vec 5 1 65536 0 0 -1) (vec 6 1 0 1 0 -1)
+                      (vec 1 1 513 1 0 -1) (vec 2 1 512 0 0 -1) (vec 3 0 0 0 0 -1) (vec 0 0 512 1 0 -1)
+                      (vec 4 1 -1 1 0 -1) (vec -1 1 512 1 0 -1) (vec 7 1 65536 1 0 -1) (vec 4 1 0 0 2 -1))))
+      (if (fx>= i (len cases))
+        (d/eq st "w16x null" 0 (d/record 0 944 1 1 512 1) 0)
+        (let ((v (at cases i)))
+          (d/fill-a5 ed 945)
+          (d/fill-a5 exp 945)
+          (d/eq st "w16x short" i (d/record ed 943 (at v 0) (at v 1) (at v 2) (at v 3)) 0)
+          (d/eq st "w16x unchanged" i (d/same ed exp 945) 1)
+          (if (fx>= (at v 5) 0) (ffi-write-u8 exp (at v 5) 1) nil)
+          (if (fx= i 0)
+            (progn (ffi-write-u8 exp 0 1) (ffi-write-u8 exp 1 0) (ffi-write-u8 exp 2 0) (ffi-write-u8 exp 3 0))
+            nil)
+          (d/eq st "w16x plan" i (d/record ed 944 (at v 0) (at v 1) (at v 2) (at v 3)) (at v 4))
+          (d/eq st "w16x bytes" i (d/same ed exp 945) 1)
+          (record-cases st (fx+ i 1) ed exp)))))
+
+  ;; One regular-file case, including untouched output on rejection and the optional size. Canaries sit in
+  ;; the words either side of the size.
+  (def- reg-case ((st int) (i i64) (site i64) (k i64) (links int) (sz int)) -> i64 (!io !ffi)
+    (let* ((want (cond ((and (fx= k -1) (fx= site 7)) -16)
+                       ((or (not (fx= k 1)) (and (fx= site -1) (not (= links 1)))) -6)
+                       (t 0)))
+           (exp (if (fx= want 0) (if (or (> sz 0) (fx= site -2) (fx= site 17)) sz 0) 99))
+           (out (d/words (vec 42 99 43))))
+      (d/eq st "w16r rc" i (d/reg-stat site k links sz (+ out 8)) want)
+      (d/eq st "w16r size" i (d/word out 1) exp)
+      (d/eq st "w16r bounds" i (if (and (= (d/word out 0) 42) (= (d/word out 2) 43)) 1 0) 1)
+      (d/eq st "w16r null" i (d/reg-stat site k links sz 0) want)
+      (d/free out)))
+
+  ;; The first regular-file rows, which the mutant gate names directly.
+  (def- reg-first ((st int) (i i64)) -> i64 (!io !ffi)
+    (let ((first (vec (vec 7 -1 0 0) (vec 10 -1 0 0) (vec 7 0 1 9) (vec -1 1 2 9) (vec -1 1 1 9)
+                      (vec -2 1 2 -3) (vec 17 1 2 -4) (vec 10 1 2 -5) (vec 7 1 1 1) (vec -1 1 0 9))))
+      (if (fx>= i (len first))
+        0
+        (let ((p (at first i)))
+          (reg-case st i (at p 0) (at p 1) (at p 2) (at p 3))
+          (reg-first st (fx+ i 1))))))
+
+  ;; Every site, kind, link count and size boundary, continuing the fixed rows' numbering.
+  (def- reg-matrix ((st int) (i i64)) -> i64 (!io !ffi)
+    (if (fx>= i 1960)
+      0
+      (let ((e (vec -9223372036854775808 -1 0 1 2 4294967297 9223372036854775807))
+            (sites (vec -2 -1 7 10 11 14 16 17)))
+        (reg-case st (fx+ i 10) (at sites (fx/ i 245)) (fx- (fxmod (fx/ i 49) 5) 2) (at e (fxmod (fx/ i 7) 7))
+                  (at e (fxmod i 7)))
+        (reg-matrix st (fx+ i 1)))))
+
+  ;; Regular files first, then records, as the C bridge ordered them.
+  (def run-reg-stat ((st int)) -> i64 (!io !ffi)
+    (reg-first st 0)
+    (reg-matrix st 0)
+    (let ((ed (d/buf 945)) (exp (d/buf 945)))
+      (record-cases st 0 ed exp)
+      (d/free-all (list ed exp))))
+
+  ;; Every fault selector case. The hosted build also checks the model's match against libc strstr, which is
+  ;; why its check count is higher than the freestanding one.
+  (def- fault-cases ((st int) (xs (list (vec any))) (i i64)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let* ((c (car xs)) (nm (d/bytes (at c 0))) (pt (d/bytes (at c 1))) (count (d/buf 4)))
+        (ffi-write-i32 count 0 (at c 2))
+        (if (d/hosted-p st)
+          (d/eq st "fault selector oracle" i
+                (if (or (null (at c 1)) (equal (at c 1) "") (and (not (= nm 0)) (d/strstr-p nm pt))) 1 0)
+                (at c 4))
+          0)
+        (d/eq st "fault result" i (d/fault count nm pt (at c 3)) (at c 6))
+        (d/eq st "fault countdown" i (ffi-read-u32 count 0) (mod (at c 5) 4294967296))
+        (d/free-all (list nm pt count))
+        (fault-cases st (cdr xs) (fx+ i 1)))))
+
+  ;; Apply the expected patches of a handle case to the expected buffer.
+  (def- apply-patches ((exp int) (ps (list (list i64)))) -> i64 !ffi
+    (if (null ps)
+      0
+      (progn (d/fill (+ exp (at (car ps) 0)) (at (car ps) 2) (at (car ps) 1)) (apply-patches exp (cdr ps)))))
+
+  ;; First byte where two buffers differ, or -1. The mismatch names that offset, so it can't be a plain compare.
+  (def- first-diff ((a int) (b int) (n i64) (i i64)) -> i64 !ffi
+    (cond
+      ((fx>= i n) -1)
+      ((not (fx= (ffi-read-u8 a i) (ffi-read-u8 b i))) i)
+      (t (first-diff a b n (fx+ i 1)))))
+
+  ;; One handle case over bytes at state2, comparing the raw return and every byte including the tail. The
+  ;; guards call this with the row flush against a page without access, so the destination isn't ours to pick.
+  (def handle-case-at ((st int) (state2 int) (bytes i64) (i i64)) -> i64 (!io !ffi)
+    (let* ((c (nth i (state/handle-case-rows))) (exp (d/buf 4744)))
+      (d/fill-a5 state2 bytes)
+      (ffi-write-u8 state2 402 (at c 3))
+      (ffi-write-i32 state2 440 (at c 2))
+      (d/copy exp state2 bytes)
+      (apply-patches exp (at c 6))
+      (let ((got (d/handle-state (if (fx= (at c 4) 1) 0 state2) (at c 0) (at c 1))))
+        (d/eq st "handle result" i got (at c 5))
+        (let ((j (first-diff state2 exp bytes 0)))
+          (d/free exp)
+          (if (fx>= j 0) (d/bad "handle bytes" i j -1) 0)))))
+
+  ;; Every handle case in one 4744-byte allocation, as the C bridge ran them.
+  (def- handle-cases ((st int) (buf int) (i i64)) -> i64 (!io !ffi)
+    (if (fx>= i (len (state/handle-case-rows))) 0 (progn (handle-case-at st buf 4744 i) (handle-cases st buf (fx+ i 1)))))
+
+  ;; Fault selection, then released handle state.
+  (def run-state ((st int)) -> i64 (!io !ffi)
+    (d/eq st "fault null" 0 (d/fault 0 0 0 0) 0)
+    (fault-cases st (state/fault-cases) 0)
+    (let ((buf (d/buf 4744)))
+      (handle-cases st buf 0)
+      (d/free buf))))

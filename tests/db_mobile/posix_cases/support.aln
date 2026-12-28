@@ -1,6 +1,7 @@
 ;;; Shared compilation, process and mutation helpers for the POSIX leaf gate.
 (module posix_cases.support
-  (export compile-leaf s-obj-argv oracle-objs build-runs first-bad mutant-verdict each drop-n batch write-mutant commands)
+  (export compile-leaf s-obj-argv oracle-objs build-runs driver-pass first-bad mutant-verdict each drop-n batch
+           write-mutant commands)
   (import sh :as sh)
   (import str :as s)
 
@@ -46,11 +47,22 @@
         (cons bad (group-counts (cdr groups) (drop-n bs n) (drop-n rs n))))))
 
   ;; Report each program of ps, adding the failures to bad. A program that did not build has a meaningless run result.
+  ;; Whether pass pins the exact pass line of one of the two pure drivers, hosted or freestanding. Pinning the
+  ;; exact lines keeps a lost group or an extra failure line before a pass line from passing quietly.
+  (def- pinned-pass ((pass str)) -> bool
+    (or (equal pass (driver-pass "unit" nil)) (equal pass (driver-pass "unit" t))
+        (equal pass (driver-pass "w12f" nil)) (equal pass (driver-pass "w12f" t))))
+
+  ;; Pass text that pins a driver pass line needs the whole trimmed output to equal it; any other pass text only
+  ;; needs to appear in the output, as the whitebox and delete checks do.
   (def- program-failures ((ps (list (vec any))) (bs (list any)) (rs (list any)) (bad i64)) -> i64 !io
     (if (null ps)
       bad
-      (let* ((label (at (car ps) 0)) (b (car bs)) (r (car rs))
-             (ok (and (fx= (car b) 0) (fx= (car r) 0) (s/contains (cadr r) (at (car ps) 3)))))
+      (let* ((label (at (car ps) 0)) (b (car bs)) (r (car rs)) (pass (at (car ps) 3))
+             (ok (and (fx= (car b) 0) (fx= (car r) 0)
+                      (if (pinned-pass pass)
+                        (equal (s/trim (cadr r)) pass)
+                        (s/contains (cadr r) pass)))))
         (cond
           (ok (print (cat "[PASS] " label ": " (s/trim (cadr r)))))
           ((not (fx= (car b) 0)) (print-err (cat "[FAIL] " label " build: " (cadr b) (nth 2 b))))
@@ -62,6 +74,17 @@
     (cond ((null rs) nil)
           ((fx= (car (car rs)) 0) (first-bad (cdr rs)))
           (t (cat (cadr (car rs)) (nth 2 (car rs))))))
+
+  ;; The exact pass line of a pure driver, both counts included. Pinning the whole line means dropping a
+  ;; group, a guard or a legacy comparison fails here instead of quietly passing with fewer checks: the
+  ;; bridge also pins its guard-page count, so dropping a guard group can't hide behind the check total. The
+  ;; freestanding counts are lower by exactly the guard-page and strstr checks that build has never run.
+  (def driver-pass ((tag str) (freestanding bool)) -> str
+    (if (equal tag "unit")
+      (cat "[PASS] posix_leaf_s unit+parity+NULL/bounds/overflow (" (if freestanding "220139" "220154") " checks)")
+      (cat "[PASS] posix_leaf_s w12f+w12l+w12s+w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e+w16k+w16r+w16x ("
+           (if freestanding "2831189 checks, 0 guards" "2831321 checks, 48 guards")
+           " vs Alien-generated expectations + pre-W12F/W12L oracles + GC store.aln)")))
 
   ;; The first stdout line starting with "[MISMATCH]" exactly as printed (untrimmed), or "" when there is none.
   (def- first-mismatch ((out str)) -> str

@@ -1,5 +1,5 @@
 ;;; Wave 12Z: the .intent-failed-* marker name table (every expectation from the real GC lib/db_mobile/store.aln
-;;; intent-failed-filename at generation time), its bridge and guard-page check, the adm_store_posix.c whitebox
+;;; intent-failed-filename at generation time) for the pure driver, the adm_store_posix.c whitebox
 ;;; (effective boot, marker records, manifest/log pins, vec ancestry, named flushes, cache eviction, log ledger, delete
 ;;; batches), the slim whitebox driver main the C adapter mutant gate rebuilds per mutant, and both mutant lists.
 (module posix_fixtures.intent_name
@@ -7,7 +7,7 @@
   (import db_mobile.store :as st)
   (import result :as res)
   (import posix_fixtures.common :as fixture)
-  (export z-tables z-bridge z-guard z-wb z-main z-leaf-mutants z-c-mutants scan-bridge scan-mutants scan-c-mutants)
+  (export z-cases z-overlap-cases z-wb z-main z-leaf-mutants z-c-mutants scan-mutants scan-c-mutants)
 
   ;; GC marker name for boot b (nil = boot unknown; a negative bl reads as an invalid boot), or nil on Err.
   (def- z-want ((b (? str)) (bl i64)) -> (? str)
@@ -25,17 +25,15 @@
         ((null b) 22)
         (t (fx+ 15 (if (fx< bl 0) 0 bl))))))
 
-  ;; One ZName row { b, bl, cap, onull, want, wname } for boot b (NULL = unknown) of length bl into an out of
-  ;; capacity c (a NULL out when onull); wname is the exact expected NUL-terminated name, or NULL on reject.
-  (def- z-line ((b (? str)) (bl i64) (c (vec any)) (onull bool)) -> str
-    (let* ((w (z-want b bl))
-           (ok (and (not onull) (not (null w)) (fx>= (at c 1) (fx+ (len w) 1)))))
-      (cat "  { " (fixture/s-cstr b) ", " (str bl) ", " (at c 0) ", " (if onull "1" "0") ", " (if ok (str (len w)) "-1") ", "
-           (if ok (fixture/s-cstr w) "NULL") " },\n")))
+  ;; One marker name case #(b bl cap onull want wname) for boot b (nil = unknown) of length bl into an out of
+  ;; capacity c (a null out when onull); wname is the exact expected name, or nil on reject.
+  (def- z-line ((b (? str)) (bl i64) (c (vec any)) (onull bool)) -> (vec any)
+    (let* ((w (z-want b bl)) (ok (and (not onull) (not (null w)) (fx>= (at c 1) (fx+ (len w) 1)))))
+      (vec b bl (at c 0) (if onull 1 0) (if ok (len w) -1) (if ok w nil))))
 
   ;; Fixed rows: every W12S boot template and the unknown boot at all 10 capacities, then NULL-out, negative-length,
   ;; and NULL-boot-with-length rows.
-  (def- z-fixed ((bv (vec any)) (i i64) (acc (list str))) -> (list str)
+  (def- z-fixed ((bv (vec any)) (i i64) (acc (list (vec any)))) -> (list (vec any))
     (let ((n (fx* 10 (fx+ (len bv) 1))))
       (if (fx>= i n)
         (append (list (z-line "bootA" 5 (fixture/z-cap 2 0) t) (z-line nil 0 (fixture/z-cap 2 0) t)
@@ -46,7 +44,7 @@
           (z-fixed bv (fx+ i 1) (cons (z-line b bl (fixture/z-cap (fxmod i 10) (z-nl b bl)) nil) acc))))))
 
   ;; 4,000 LCG rows: a drawn (mutated) boot id, or 1 in 16 the unknown boot, at a drawn capacity.
-  (def- z-loop ((bv (vec any)) (i i64) (x i64) (acc (list str))) -> (list str)
+  (def- z-loop ((bv (vec any)) (i i64) (x i64) (acc (list (vec any)))) -> (list (vec any))
     (if (fx>= i 4000)
       acc
       (let* ((x1 (fixture/w-lcg x)) (x2 (fixture/w-lcg x1)) (x3 (fixture/w-lcg x2))
@@ -54,16 +52,15 @@
              (bl (if (null b) 0 (len b))))
         (z-loop bv (fx+ i 1) x3 (cons (z-line b bl (fixture/z-cap (fxmod (fx/ x3 8) 10) (z-nl b bl)) nil) acc)))))
 
-  ;; One ZOv overlap row { b, bl, d, cap, want, wname }: boot b sits at out + d inside the same buffer as out (d = 0
+  ;; One overlap case #(b bl d cap want wname): boot b sits at out + d inside the same buffer as out (d = 0
   ;; is out == b; d < 0 puts out after b) and out has capacity c; the expectation comes from the GC codec.
-  (def- z-ov-line ((b str) (d i64) (c i64)) -> str
+  (def- z-ov-line ((b str) (d i64) (c i64)) -> (vec any)
     (let* ((w (z-want b (len b))) (ok (and (not (null w)) (fx>= c (fx+ (len w) 1)))))
-      (cat "  { " (fixture/s-cstr b) ", " (str (len b)) ", " (str d) ", " (str c) ", " (if ok (str (len w)) "-1") ", "
-           (if ok (fixture/s-cstr w) "NULL") " },\n")))
+      (vec b (len b) d c (if ok (len w) -1) (if ok w nil))))
 
   ;; Overlap rows: 5 boots (1, 20, 36, and 128 valid bytes, then an invalid one) x 11 offsets of b from out (same
   ;; buffer, b inside, at, and past the 15-byte prefix, out after b) x 3 capacities (160, exact name + NUL, one short).
-  (def- z-ov-rows ((i i64) (acc (list str))) -> (list str)
+  (def- z-ov-rows ((i i64) (acc (list (vec any)))) -> (list (vec any))
     (if (fx>= i 165)
       acc
       (let* ((b (at (vec "x" "0123456789abcdefghij" "6f1c2b9e-3d4a-4e5f-8a7b-0c1d2e3f4a5b" (s/repeat "q" 128)
@@ -73,70 +70,12 @@
              (n (fx+ 15 (len b))))
         (z-ov-rows (fx+ i 1) (cons (z-ov-line b d (at (vec 160 (fx+ n 1) n) (fxmod i 3))) acc)))))
 
-  ;; The Wave 12Z marker name table and the overlapping-buffer table as C source.
-  (def z-tables () -> str
-    (let ((bv (fixture/s-boots)))
-      (cat "typedef struct ZName { const char *b; int64_t bl, cap, onull, want; const char *wn; } ZName;\n"
-           (fixture/w-join (cons "static const ZName k_zname[] = {\n"
-                         (append (reverse (z-fixed bv 0 nil)) (append (reverse (z-loop bv 0 2027 nil)) (list "};\n"))))
-                   (strbuf-new 1048576))
-           "typedef struct ZOv { const char *b; int64_t bl, d, cap, want; const char *wn; } ZOv;\n"
-           (fixture/w-join (cons "static const ZOv k_zov[] = {\n" (reverse (cons "};\n" (z-ov-rows 0 nil))))
-                   (strbuf-new 65536)))))
+  ;; Every marker name case: the fixed rows first, then the drawn ones.
+  (def z-cases () -> (list (vec any))
+    (let ((bv (fixture/s-boots))) (append (reverse (z-fixed bv 0 nil)) (reverse (z-loop bv 0 2027 nil)))))
 
-  ;; W12Z C bridge: the overlapping-buffer rows first (the whole 512-byte buffer must hold the placed boot plus exactly
-  ;; the name + NUL at out, or stay untouched), then every table row with byte-exact output.
-  (def z-bridge () -> str
-    (cat "static uint8_t g_zo[320], g_ze[320], g_zv[512], g_zw[512];\n"
-         "static int z_ovl(void) {\n"
-         "  for (int64_t i = 0; i < W_N(k_zov); i++) {\n"
-         "    const ZOv *c = &k_zov[i];\n"
-         "    uint8_t *out = g_zv + 192;\n"
-         "    uint8_t *b = out + c->d;\n"
-         "    w_fill(g_zv, 512);\n"
-         "    w_copy(b, (const uint8_t *)c->b, c->bl);\n"
-         "    w_copy(g_zw, g_zv, 512);\n"
-         "    int64_t got = adm_sp_s_intent_name(out, c->cap, b, c->bl);\n"
-         "    W_EQ(\"w12z overlap intent_name\", i, got, c->want);\n"
-         "    if (c->wn != NULL) w_copy(g_zw + 192, (const uint8_t *)c->wn, c->want + 1);\n"
-         "    W_EQ(\"w12z overlap intent_name bytes\", i, w_same(g_zv, g_zw, 512), 1);\n"
-         "  }\n"
-         "  return 0;\n}\n"
-         "static int z_run(void) {\n"
-         "  int rc = z_ovl();\n"
-         "  if (rc != 0) return rc;\n"
-         "  for (int64_t i = 0; i < W_N(k_zname); i++) {\n"
-         "    const ZName *c = &k_zname[i];\n"
-         "    w_fill(g_zo, 320);\n"
-         "    w_fill(g_ze, 320);\n"
-         "    int64_t got = adm_sp_s_intent_name(c->onull ? NULL : g_zo, c->cap, (const uint8_t *)c->b, c->bl);\n"
-         "    W_EQ(\"w12z intent_name\", i, got, c->want);\n"
-         "    if (c->wn != NULL) w_copy(g_ze, (const uint8_t *)c->wn, c->want + 1);\n"
-         "    W_EQ(\"w12z intent_name bytes\", i, w_same(g_zo, g_ze, 320), 1);\n"
-         "  }\n"
-         "  return 0;\n}\n"))
-
-  ;; W12Z hosted guard: each name lands flush against a PROT_NONE page end (exact name + NUL capacity) from a boot id
-  ;; that ends flush against another; one byte less capacity is rejected with the buffer untouched.
-  (def z-guard () -> str
-    (cat "static int z_guard(uint8_t *m, size_t pg, uint8_t *o) {\n"
-         "  static const char *const bt[4] = { \"bootA\", \"x\", \"6f1c2b9e-3d4a-4e5f-8a7b-0c1d2e3f4a5b\", NULL };\n"
-         "  for (int k = 0; k < 4; k++) {\n"
-         "    int64_t bl = (bt[k] != NULL) ? l_len(bt[k]) : 0;\n"
-         "    uint8_t *b = (bt[k] != NULL) ? m + pg - (size_t)bl : NULL;\n"
-         "    if (b != NULL) w_copy(b, (const uint8_t *)bt[k], bl);\n"
-         "    int64_t n = 15 + ((b != NULL) ? bl : 7);\n"
-         "    uint8_t *out = o + pg - (size_t)(n + 1);\n"
-         "    int64_t got = adm_sp_s_intent_name(out, n + 1, b, bl);\n"
-         "    const uint8_t *tail = (b != NULL) ? b : (const uint8_t *)\"unknown\";\n"
-         "    int64_t bad = (got != n || out[n] != 0 || !w_same(out + 15, tail, n - 15));\n"
-         "    if (bad) return w_bad(\"w12z guard intent_name\", k, got, n);\n"
-         "    got = adm_sp_s_intent_name(out + 1, n, b, bl);\n"
-         "    if (got != -1 || out[1] != 'i' || out[n] != 0) {\n"
-         "      return w_bad(\"w12z guard intent_name short\", k, got, -1);\n"
-         "    }\n"
-         "  }\n"
-         "  return 0;\n}\n"))
+  ;; Every overlapping-buffer case, which the driver runs before the table.
+  (def z-overlap-cases () -> (list (vec any)) (reverse (z-ov-rows 0 nil)))
 
   ;; W12Z whitebox part 1: helpers (a sized file, a fresh dir fd, the open fd count, a handle over a dup'd dir fd, an
   ;; override boot) and the effective boot borrowed in place, adm_store_boot_id's legacy copy semantics, the marker
@@ -427,41 +366,6 @@
          "  adm_store_handle_close(&h);\n"
          "  close(efd);\n"
          "  return rc;\n}\n"))
-
-  ;; S7 lazy nominations and fixed-width listing admission. Check unused bytes on skips and full tables too.
-  (def scan-bridge () -> str
-    (cat "static int scan_run(void) {\n"
-         "  static const struct { const char *nm; int64_t seq; } cases[] = {\n"
-         "    {\"junk\", -1}, {\"ed-0123456789abcdef\", -1}, {\".stable\", 0}, {\"log-5.adml\", 0},\n"
-         "    {\"seg-17-0.adms\", 17}, {\"seg-21-2.adms\", 0}, {\"seg-3-00.adms\", -1},\n"
-         "    {\"seg-1152921504606846975-0.adms\", 1152921504606846975LL},\n"
-         "    {\"seg-2-1152921504606846976.adms\", -1}, {\"seg-333.adms\", -1}, {\"log-1.adml\", 0},\n"
-         "    {\"seg-2/-0.adms\", -1}, {\"seg-9-3:.adms\", -1}, {\"seg-123-.adms\", -1}, {\"seg-3-01.adms\", -1}\n"
-         "  };\n"
-         "  for (int64_t i = 0; i < W_N(cases); i++) {\n"
-         "    const uint8_t *s = (const uint8_t *)cases[i].nm;\n"
-         "    int64_t n = l_len(cases[i].nm), k = adm_s_ed_scan_classify_name(s, n), want = cases[i].seq;\n"
-         "    W_EQ(\"w16e lazy\", i, adm_sp_s_scan(s, n, k, 1), want);\n"
-         "    W_EQ(\"w16e eager\", i, adm_sp_s_scan(s, n, k, 0), want > 0 ? 0 : want);\n"
-         "  }\n"
-         "  static const int64_t rows[][3] = { /* case, width, outcome */\n"
-         "    {0, 256, 1}, {0, 20, 0}, {1, 20, 1}, {1, 64, 0}, {3, 64, 1}, {4, 20, 0}, {3, 32, -2}\n"
-         "  };\n"
-         "  uint8_t buf[257], exp[257];\n"
-         "  for (int64_t i = 0; i < W_N(rows); i++) {\n"
-         "    const char *s = cases[rows[i][0]].nm;\n"
-         "    int64_t w = rows[i][1], want = rows[i][2], n = l_len(s);\n"
-         "    w_fill(buf, 257);\n"
-         "    w_fill(exp, 257);\n"
-         "    if (want > 0) w_copy(exp, (const uint8_t *)s, n + 1);\n"
-         "    int64_t got = adm_sp_s_list(buf, w, 0, w, (const uint8_t *)s, n);\n"
-         "    W_EQ(\"w16e list\", i, got, want);\n"
-         "    W_EQ(\"w16e bytes\", i, w_same(buf, exp, 257), 1);\n"
-         "    got = adm_sp_s_list(buf, w, 1, w, (const uint8_t *)s, n);\n"
-         "    W_EQ(\"w16e full\", i, got, want > 0 ? -3 : want < 0 ? -2 : 1);\n"
-         "    W_EQ(\"w16e unchanged\", i, w_same(buf, exp, 257), 1);\n"
-         "  }\n"
-         "  return 0;\n}\n"))
 
   ;; A failed write or rename must leave no temporary file. Success commits exactly the requested data.
   (def- export-wb () -> str

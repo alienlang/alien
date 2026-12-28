@@ -1,6 +1,6 @@
 ;;; Fault selector and released-handle ABI cases for the POSIX store leaf suite.
 (module host.posix_leaf_s_state
-  (export state-tables state-bridge state-guard state-wb state-mutants)
+  (export fault-cases handle-case-rows state-wb state-mutants)
   (import str :as s)
 
   ;; Selector inputs are plain ASCII C literals or NULL. Include repeated prefixes, embedded NUL and case mismatches.
@@ -10,29 +10,23 @@
           (list "aaaaab" "aaab") (list "aaaaab" "aaac") (list "ab" "abc") (list "Mark." "mark.")
           (list "mark." ".") (list "x" nil) (list "abc" "b") (list "abab" "abb")))
 
-  ;; Render one fixture string for C. The input alphabet has no embedded quoting characters.
-  (def- literal ((x (? str))) -> str
-    (if (null x) "NULL" (cat "\"" x "\"")))
-
   ;; Independent signed countdown model. A selector miss preserves the countdown and errno state.
-  (def- fault-row ((nm (? str)) (pattern (? str)) (count i64) (err i64)) -> str
+  (def- fault-row ((nm (? str)) (pattern (? str)) (count i64) (err i64)) -> (vec any)
     (let* ((hit (or (null pattern) (equal pattern "") (and nm (s/contains nm pattern))))
            (step (and hit (fx> count 0)))
            (want (if (and hit (not step)) (if (fx= err 0) 5 err) 0)))
-      (cat "  {" (literal nm) ", " (literal pattern) ", " (str count) ", " (str err) ", " (if hit "1" "0") ", "
-           (str (if step (fx- count 1) count)) ", " (str want) "},\n")))
+      (vec nm pattern count err (if hit 1 0) (if step (fx- count 1) count) want)))
 
   ;; Stable case IDs begin with signed extremes, then vary the selector, countdown and errno independently.
-  (def- fault-rows ((xs (list (list (? str)))) (acc !strbuf)) -> str
+  (def- fault-rows ((xs (list (list (? str)))) (acc (list (vec any)))) -> (list (vec any))
     (if (null xs)
-      (strbuf-to-str acc)
+      (reverse acc)
       (let* ((nm (car (car xs))) (pt (cadr (car xs))))
-        (fault-rows
-          (cdr xs)
-          (strbuf-push-str! acc
-            (cat (fault-row nm pt -2147483648 0) (fault-row nm pt 2147483647 13)
-                 (fault-row nm pt -1 13) (fault-row nm pt 0 0) (fault-row nm pt 0 13)
-                 (fault-row nm pt 1 0) (fault-row nm pt 2 13)))))))
+        (fault-rows (cdr xs)
+                    (append (reverse (list (fault-row nm pt -2147483648 0) (fault-row nm pt 2147483647 13)
+                                           (fault-row nm pt -1 13) (fault-row nm pt 0 0) (fault-row nm pt 0 13)
+                                           (fault-row nm pt 1 0) (fault-row nm pt 2 13)))
+                            acc)))))
 
   ;; The pre-migration close zeroed each cache slot, set its fd to -1, and cleared only the active field of each log.
   (def- cache-patches ((i i64) (opening bool) (out (list (list i64)))) -> (list (list i64))
@@ -66,110 +60,22 @@
           (list 4736 0 0 0 1 -1) (list 4735 1 0 0 0 -1) (list 0 5 0 0 0 -1)
           (list -1 2 0 0 0 -1) (list 4736 -1 0 0 0 -1) (list 4736 6 0 0 0 -1)))
 
-  ;; f applied to each element of xs, in order.
-  (def- (each a) ((f (fn (a) str)) (xs (list a))) -> (list str)
-    (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
+  ;; Every fault selector case #(name pattern count err match after want).
+  (def fault-cases () -> (list (vec any)) (fault-rows (selectors) nil))
 
-  ;; A C aggregate row for a tuple of integers.
-  (def- c-row ((xs (list i64))) -> str
-    (cat "  {" (string-join (each (lambda ((x i64)) -> str (str x)) xs) ", ") "},\n"))
+  ;; Every handle case as #(len op fd unstable null want patches), where each patch is (start n byte). A case
+  ;; the leaf must refuse carries no patches, so the driver requires the whole buffer back untouched.
+  (def handle-case-rows () -> (list (vec any)) (handle-rows (handle-cases) nil))
 
-  ;; Emit case and patch tables in parallel so the bridge can compare every byte, including untouched tail bytes.
-  (def- handle-tables ((xs (list (list i64))) (offset i64) (cases !strbuf) (patches !strbuf)) -> str
+  ;; Attach the expected patches to each ordered handle case.
+  (def- handle-rows ((xs (list (list i64))) (acc (list (vec any)))) -> (list (vec any))
     (if (null xs)
-      (cat (strbuf-to-str patches) "};\n" (strbuf-to-str cases) "};\n")
-      (let* ((row (car xs))
-             (ok (and (fx>= (at row 0) 4736) (fx= (at row 4) 0)))
-             (ps (if ok (handle-patches (at row 1) (at row 3)) nil))
-             (n (len ps)))
-        (handle-tables (cdr xs) (fx+ offset n)
-          (strbuf-push-str! cases (c-row (append row (list offset n))))
-          (strbuf-push-str! patches (string-join (each c-row ps) ""))))))
-
-  ;; Tables consumed by the hosted and freestanding C ABI bridges.
-  (def state-tables () -> str
-    (cat "typedef struct { const char *name, *pattern; int32_t count, err, match, after, want; } StateFault;\n"
-         "static const StateFault k_fault[] = {\n" (fault-rows (selectors) (strbuf-new 8192)) "};\n"
-         "typedef struct { uint16_t start, n; uint8_t byte; } StatePatch;\n"
-         "typedef struct { int64_t n, op; int32_t fd; uint8_t unstable, null; int32_t want; size_t patch_start, patch_count; } StateHandle;\n"
-         (handle-tables (handle-cases) 0
-           (strbuf-push-str! (strbuf-new 1024) "static const StateHandle k_handle[] = {\n")
-           (strbuf-push-str! (strbuf-new 4096) "static const StatePatch k_state_patches[] = {\n"))))
-
-  ;; Compare raw returns, countdown storage, and every output byte.
-  (def state-bridge () -> str
-    (cat "#if __STDC_HOSTED__\n"
-         "#include <string.h>\n"
-         "#endif\n"
-         "static int fault_run(void) {\n"
-         "  W_EQ(\"fault null\", 0, adm_sp_s_fault(NULL, NULL, NULL, 0), 0);\n"
-         "  for (size_t i = 0; i < W_N(k_fault); i++) {\n"
-         "    const StateFault *c = &k_fault[i];\n"
-         "    uint32_t count = (uint32_t)c->count;\n"
-         "#if __STDC_HOSTED__\n"
-         "    int match = !c->pattern || !*c->pattern || (c->name && strstr(c->name, c->pattern));\n"
-         "    W_EQ(\"fault selector oracle\", i, match, c->match);\n"
-         "#endif\n"
-         "    int64_t got = adm_sp_s_fault(&count, (const uint8_t *)c->name, (const uint8_t *)c->pattern, c->err);\n"
-         "    W_EQ(\"fault result\", i, got, c->want);\n"
-         "    W_EQ(\"fault countdown\", i, count, (uint32_t)c->after);\n"
-         "  }\n"
-         "  return 0;\n"
-         "}\n"
-         "enum { STATE_BYTES = 4736, STATE_TAIL = 8 };\n"
-         "static int handle_case(uint8_t *state, size_t bytes, size_t i) {\n"
-         "  const StateHandle *c = &k_handle[i];\n"
-         "  uint8_t want[STATE_BYTES + STATE_TAIL];\n"
-         "  w_fill(state, (int64_t)bytes);\n"
-         "  state[402] = c->unstable;\n"
-         "  for (size_t j = 0; j < 4; j++) state[440 + j] = (uint8_t)((uint32_t)c->fd >> (8 * j));\n"
-         "  w_copy(want, state, (int64_t)bytes);\n"
-         "  for (size_t j = 0; j < c->patch_count; j++) {\n"
-         "    const StatePatch *p = &k_state_patches[c->patch_start + j];\n"
-         "    for (size_t k = 0; k < p->n; k++) want[p->start + k] = p->byte;\n"
-         "  }\n"
-         "  int64_t got = adm_sp_s_handle_state(c->null ? NULL : state, c->n, c->op);\n"
-         "  W_EQ(\"handle result\", i, got, c->want);\n"
-         "  for (size_t j = 0; j < bytes; j++)\n"
-         "    if (state[j] != want[j]) return w_bad(\"handle bytes\", i, (int64_t)j, -1);\n"
-         "  return 0;\n"
-         "}\n"
-         "static int state_run(void) {\n"
-         "  int rc = fault_run();\n"
-         "  uint8_t state[STATE_BYTES + STATE_TAIL];\n"
-         "  for (size_t i = 0; rc == 0 && i < W_N(k_handle); i++) rc = handle_case(state, sizeof(state), i);\n"
-         "  return rc;\n"
-         "}\n"))
-
-  ;; Place borrowed strings and handle rows flush against inaccessible pages.
-  (def state-guard () -> str
-    (cat "static int state_guard(uint8_t *m, size_t pg, uint8_t *o) {\n"
-         "  const char name[] = \"aaaba\";\n"
-         "  const char pat[] = \"aaba\";\n"
-         "  uint8_t *p = m + pg - sizeof(name), *q = o + pg - sizeof(pat);\n"
-         "  w_copy(p, (const uint8_t *)name, sizeof(name));\n"
-         "  w_copy(q, (const uint8_t *)pat, sizeof(pat));\n"
-         "  uint32_t *count = (uint32_t *)(void *)(o + pg - 16);\n"
-         "  *count = 0;\n"
-         "  W_EQ(\"fault guard match\", 0, adm_sp_s_fault(count, p, q, 13), 13);\n"
-         "  p[sizeof(name) - 2] = 'x';\n"
-         "  W_EQ(\"fault guard miss\", 0, adm_sp_s_fault(count, p, q, 13), 0);\n"
-         "  W_EQ(\"fault guard null\", 0, adm_sp_s_fault(NULL, m + pg, o + pg, 0), 0);\n"
-         "\n"
-         "  size_t pages = (STATE_BYTES + STATE_TAIL + pg - 1) / pg;\n"
-         "  uint8_t *g = mmap(NULL, (pages + 1) * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
-         "  if (g == MAP_FAILED) return 121;\n"
-         "  uint8_t *end = g + pages * pg;\n"
-         "  int rc = mprotect(end, pg, PROT_NONE) == 0 ? 0 : 121;\n"
-         "  for (size_t i = 0; rc == 0 && i < W_N(k_handle); i++) {\n"
-         "    size_t bytes = k_handle[i].n > STATE_BYTES ? STATE_BYTES + STATE_TAIL : STATE_BYTES;\n"
-         "    rc = handle_case(end - bytes, bytes, i);\n"
-         "  }\n"
-         "  if (rc == 0 && adm_sp_s_handle_state(end - 1, 1, 0) != -1) rc = 122;\n"
-         "  if (rc == 0 && adm_sp_s_handle_state(end, 0, 0) != -1) rc = 123;\n"
-         "  munmap(g, (pages + 1) * pg);\n"
-         "  return rc;\n"
-         "}\n"))
+      (reverse acc)
+      (let* ((row (car xs)) (ok (and (fx>= (at row 0) 4736) (fx= (at row 4) 0))))
+        (handle-rows (cdr xs)
+                     (cons (vec (at row 0) (at row 1) (at row 2) (at row 3) (at row 4) (at row 5)
+                                (if ok (handle-patches (at row 1) (at row 3)) nil))
+                           acc)))))
 
   ;; The adapter on a real tree: fault selection and one-shot publication, then a handle that owns nine descriptors, a
   ;; name lock, both manifest buffers and an early-flush table. Dropping its products and closing it twice must release

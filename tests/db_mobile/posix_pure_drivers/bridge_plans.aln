@@ -1,0 +1,284 @@
+;;; Retirement, log, pick, ancestry identity and directory scan checks (W14F, W14S, W14W, W15D and W16E).
+;;; These sweeps carry most of the bridge's checks, so they allocate their buffers once and reuse them. Each
+;;; buffer still stands alone, which is what lets Valgrind catch an access past its end. A sanitizer can't
+;;; check accesses in uninstrumented Alien code, so the sanitizer step only checks the link, leaks, and
+;;; accesses made through libc.
+
+(module posix_pure_drivers.bridge_plans
+  (export run-f run-io run-pick run-path run-scan)
+  (import posix_pure_drivers.driver_support :as d)
+  (import posix_fixtures.leaf_rows :as rows)
+
+  ;; ---- Ordered retirement ----
+
+  ;; One pass of the retired passes: append index plus base for each action with bit set, or for every action
+  ;; when bit is 0 and the base follows the destroy bit. Returns the new count.
+  (def- retire-pass ((a int) (n i64) (ops int) (i i64) (p i64) (bit i64) (base i64)) -> i64 !ffi
+    (cond
+      ((fx>= i n) p)
+      ((and (not (fx= bit 0)) (fx= (fxand (ffi-read-u8 a i) bit) 0)) (retire-pass a n ops (fx+ i 1) p bit base))
+      (t (ffi-write-u8 ops p
+                       (fx+ (if (fx= bit 0) (if (not (fx= (fxand (ffi-read-u8 a i) 4) 0)) 128 192) base) i))
+         (retire-pass a n ops (fx+ i 1) (fx+ p 1) bit base))))
+
+  ;; Expected operation bytes from the three independent passes, and their count.
+  (def- ref-retire ((a int) (n i64) (ops int)) -> i64 !ffi
+    (retire-pass a n ops 0 (retire-pass a n ops 0 (retire-pass a n ops 0 0 1 0) 2 64) 0 0))
+
+  ;; One ordered plan with canaries on both sides of the output, and the input checked afterwards.
+  (def- plan ((st int) (a int) (n i64) (id i64) (have int) (want int) (copy int)) -> i64 (!io !ffi)
+    (d/fill-a5 have 130)
+    (d/fill-a5 want 130)
+    (d/copy copy a n)
+    (let* ((count (ref-retire a n (+ want 1))) (got (d/retire a n (+ have 1) (fx* 2 n))))
+      (d/eq st "w14f count" id got count)
+      (d/eq st "w14f order" id (d/same have want 130) 1)
+      (d/eq st "w14f input" id (d/same copy a n) 1)))
+
+  ;; Legal action for a pair of bits.
+  (def- action ((k i64)) -> i64 (if (fx= k 3) 9 (fxshl 2 k)))
+
+  ;; Every bad action value at every input offset. The output must stay blank, without even a prefix.
+  (def- retire-invalid ((st int) (a int) (ops int) (blank int) (i i64) (v i64)) -> i64 (!io !ffi)
+    (cond
+      ((fx>= i 64) 0)
+      ((fx>= v 256) (ffi-write-u8 a i 9) (retire-invalid st a ops blank (fx+ i 1) 0))
+      ((or (fx= v 2) (fx= v 4) (fx= v 8) (fx= v 9)) (retire-invalid st a ops blank i (fx+ v 1)))
+      (t (ffi-write-u8 a i v)
+         (d/eq st "w14f invalid" (fx+ (fx* 256 i) v) (d/retire a 64 ops 130) -1)
+         (d/eq st "w14f untouched" (fx+ (fx* 256 i) v) (d/same ops blank 130) 1)
+         (retire-invalid st a ops blank i (fx+ v 1)))))
+
+  ;; Set the actions of case j at length n: every action string up to eight, then uniform and interleaved ones.
+  (def- retire-actions ((a int) (n i64) (j i64) (i i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((k (cond ((fx<= n 8) (fxshr j (fx* 2 i))) ((fx< j 4) j) (t (fx+ i j)))))
+        (ffi-write-u8 a i (action (fxand k 3)))
+        (retire-actions a n j (fx+ i 1)))))
+
+  ;; Cases at one length, then the next length.
+  (def- retire-cases ((st int) (a int) (have int) (want int) (copy int) (n i64) (j i64)) -> i64 (!io !ffi)
+    (cond
+      ((fx> n 64) 0)
+      ((fx>= j (if (fx<= n 8) (fxshl 1 (fx* 2 n)) 8)) (retire-cases st a have want copy (fx+ n 1) 0))
+      (t (retire-actions a n j 0)
+         (plan st a n (fx+ (fx* n 100000) j) have want copy)
+         (retire-cases st a have want copy n (fx+ j 1)))))
+
+  ;; Set the first n action bytes to v.
+  (def- set-actions ((a int) (n i64) (v i64)) -> i64 !ffi (d/fill a v n))
+
+  ;; Bounds, every malformed input, then every ordered plan.
+  (def run-f ((st int)) -> i64 (!io !ffi)
+    (let ((a (d/buf 65)) (ops (d/buf 130)) (blank (d/buf 130)) (want (d/buf 130)) (copy (d/buf 64)))
+      (d/fill-a5 ops 130)
+      (d/fill-a5 blank 130)
+      (set-actions a 65 4)
+      (d/eq st "w14f bounds" 0 (d/retire 0 0 ops 0) -1)
+      (d/eq st "w14f bounds" 1 (d/retire a 0 0 0) -1)
+      (d/eq st "w14f bounds" 2 (d/retire a -1 ops 128) -1)
+      (d/eq st "w14f bounds" 3 (d/retire a 65 ops 130) -1)
+      (d/eq st "w14f bounds" 4 (d/retire a 0 ops -1) -1)
+      (d/eq st "w14f bounds" 5 (d/retire a 64 ops 127) -1)
+      (d/eq st "w14f bounds" 6 (d/retire a -9223372036854775808 ops 128) -1)
+      (d/eq st "w14f bounds" 7 (d/retire a 9223372036854775807 ops 128) -1)
+      (set-actions a 64 9)
+      (retire-invalid st a ops blank 0 0)
+      (retire-cases st a ops want copy 0 0)
+      (d/free-all (list a ops blank want copy))))
+
+  ;; ---- Log routing ----
+
+  ;; One retired handle guard call over a fresh word vector.
+  (def- guard ((xs (vec any))) -> i64 (!io !ffi)
+    (let* ((v (d/words xs)) (r (d/legacy-handle-guard 3 0 0 0 0 v))) (d/free v) r))
+
+  ;; All 16 handle combinations for one generated name, against the retired classifier and guard.
+  (def- io-name ((st int) (c (vec any)) (i i64) (s int) (seq i64) (fk i64) (j i64)) -> i64 (!io !ffi)
+    (if (fx>= j 16)
+      0
+      (let* ((active (if (not (fx= (fxand j 8) 0)) seq 0))
+             (v1 (fxand j 1)) (v2 (fxand (fxshr j 1) 1)) (v3 (fxand (fxshr j 2) 1))
+             (rc (if (fx< (at c 2) 2)
+                   -1
+                   (guard (vec 3 v1 v2 v3 fk (if (and (not (fx= seq 0)) (fx= seq active)) 1 0) 0)))))
+        (d/eq st "w14s delete" (fx+ (fx* i 16) j) (d/delete-plan s (at c 1) active v1 v2 v3) (if (not (fx= rc 0)) rc seq))
+        (io-name st c i s seq fk (fx+ j 1)))))
+
+  ;; The generated name oracle again, this time for deletion.
+  (def- io-names ((st int) (xs (list (vec any))) (i i64)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let* ((c (car xs)) (s (d/bytes (at c 0))) (seq (d/seq-name 0 s (at c 1)))
+             (fk (if (= s 0) 0 (d/legacy-classify s (at c 1)))))
+        (io-name st c i s seq fk 0)
+        (d/free s)
+        (io-names st (cdr xs) (fx+ i 1)))))
+
+  ;; Boundary words for log routing, signed and unsigned alike.
+  (def- io-values () -> (vec any)
+    (vec 0 1 1152921504606846975 1152921504606846976 -1 -9223372036854775808 9223372036854775807))
+
+  ;; The 16 masks of one (seq, j, k) cell, carrying the running case id.
+  (def- io-log ((st int) (seq int) (j i64) (k i64) (mask i64) (id i64)) -> i64 (!io !ffi)
+    (if (fx>= mask 16)
+      id
+      (let* ((app (fxand mask 1)) (pois (fxand (fxshr mask 1) 1)) (wr (fxand (fxshr mask 2) 1))
+             (pin (if (not (fx= (fxand mask 8) 0)) seq 42))
+             (rc (cond ((not (fx= app 0)) (guard (vec 0 pois wr 0 seq (at (io-values) j) (at (io-values) k))))
+                       ((or (< seq 1) (> seq 1152921504606846975)) -1)
+                       (t (if (not (fx= pois 0)) -13 0))))
+             (want (cond ((not (fx= rc 0)) rc) ((= pin seq) 0) ((not (fx= app 0)) 2) (t 1))))
+        (d/eq st "w14s log" id (d/log-plan seq pin app (at (io-values) j) (at (io-values) k) pois wr) want)
+        (io-log st seq j k (fx+ mask 1) (fx+ id 1)))))
+
+  ;; Every (seq, j, k) cell in order.
+  (def- io-logs ((st int) (i i64) (id i64)) -> i64 (!io !ffi)
+    (if (fx>= i 343)
+      0
+      (io-logs st (fx+ i 1)
+               (io-log st (at (io-values) (fx/ i 49)) (fxmod (fx/ i 7) 7) (fxmod i 7) 0 id))))
+
+  ;; Deletion names, the two operation bounds, then log routing.
+  (def run-io ((st int)) -> i64 (!io !ffi)
+    (io-names st (rows/w-cls-cases) 0)
+    (d/eq st "w14s op" 0 (d/log-plan 1 1 -1 0 1 0 1) -1)
+    (d/eq st "w14s op" 1 (d/log-plan 1 1 2 0 1 0 1) -1)
+    (io-logs st 0 0))
+
+  ;; ---- Edition pick ----
+
+  ;; Walk n rows where rows j and j+2 carry the given state, checking the token after every row against a
+  ;; live count and the saved first live index. Returns the next case id.
+  (def- pick-walk ((st int) (n i64) (j i64) (state i64) (f i64) (i i64) (pick i64) (live i64) (want i64) (id i64)) -> i64
+        (!io !ffi)
+    (if (fx>= i n)
+      id
+      (let* ((k (if (or (fx= i j) (fx= i (fx+ j 2))) state 6))
+             (fd (fx- (fxand f 1) 1)) (known (fxshr f 1))
+             (live2 (if (fx= k 6) live (fx+ live 1)))
+             (want2 (if (and (not (fx= k 6)) (fx= live2 1))
+                      (let ((reuse (and (fx>= fd 0) (or (not (fx= known 0)) (fx= n 1)))))
+                        (fx+ i (cond ((not reuse) 128) ((fx> n 1) 64) (t 0))))
+                      want))
+             (next (d/pick pick i n k fd known)))
+        (d/eq st "w14w pick" id next (if (fx> live2 1) -6 want2))
+        (pick-walk st n j state f (fx+ i 1) next live2 want2 (fx+ id 1)))))
+
+  ;; Every state and descriptor combination at one (n, j).
+  (def- pick-cells ((st int) (n i64) (j i64) (c i64) (id i64)) -> i64 (!io !ffi)
+    (if (fx>= c 24)
+      id
+      (pick-cells st n j (fx+ c 1) (pick-walk st n j (fx+ 1 (fx/ c 4)) (fxmod c 4) 0 -3 0 -3 id))))
+
+  ;; Every row count and first live position, independent of directory order.
+  (def- pick-sweep ((st int) (n i64) (j i64) (id i64)) -> i64 (!io !ffi)
+    (cond
+      ((fx> n 64) 0)
+      ((fx> j n) (pick-sweep st (fx+ n 1) 0 id))
+      (t (pick-sweep st n (fx+ j 1) (pick-cells st n j 0 id)))))
+
+  ;; The five bounds, then the sweep.
+  (def run-pick ((st int)) -> i64 (!io !ffi)
+    (d/eq st "w14w bound" 0 (d/pick -3 0 65 1 0 0) -6)
+    (d/eq st "w14w bound" 1 (d/pick -3 -1 1 1 0 0) -6)
+    (d/eq st "w14w bound" 2 (d/pick -3 1 1 1 0 0) -6)
+    (d/eq st "w14w bound" 3 (d/pick -3 0 1 0 0 0) -6)
+    (d/eq st "w14w bound" 4 (d/pick -3 0 1 7 0 0) -6)
+    (pick-sweep st 1 0 0))
+
+  ;; ---- Ancestry identity and bounded reads ----
+
+  ;; Both halves of each identity, root priority, depth and every written word. High bits are significant,
+  ;; which the last two rows are there to prove.
+  (def- path-walk ((st int) (i i64)) -> i64 (!io !ffi)
+    (let ((walk (vec (vec 47 1 0 4 5 -1) (vec -1 1 0 4 5 -1) (vec 48 1 -1 4 5 -1) (vec 48 1 4097 4 5 -1)
+                     (vec 48 1 0 4 5 1) (vec 48 1 1 4 5 0) (vec 48 1 4096 4 5 0) (vec 48 1 4096 4 6 -1)
+                     (vec 48 1 4095 4 6 1) (vec 48 1 2 6 5 1) (vec 48 1 1 -2 3 -1) (vec 48 1 1 2 -3 -1)
+                     (vec 48 0 1 2 -3 1) (vec 48 1 1 -2 2 1) (vec 48 1 1 2 3 1) (vec 48 1 1 -2 -3 1)
+                     (vec 48 1 1 4294967300 5 1) (vec 48 1 1 4 4294967301 1))))
+      (if (fx>= i (len walk))
+        0
+        (let* ((v (at walk i)) (a (d/words (vec -2 3 2 -3 4 5 77)))
+               (got (d/ascend a (at v 0) (at v 1) (at v 2) (at v 3) (at v 4))))
+          (d/eq st "w15d walk" i got (at v 5))
+          (d/eq st "w15d dev" i (d/word a 4) (if (fx= (at v 5) 1) (at v 3) 4))
+          (d/eq st "w15d ino" i (d/word a 5) (if (fx= (at v 5) 1) (at v 4) 5))
+          (d/eq st "w15d fixed" i
+                (if (and (= (d/word a 0) -2) (= (d/word a 1) 3) (= (d/word a 2) 2) (= (d/word a 3) -3)
+                         (= (d/word a 6) 77))
+                  1 0)
+                1)
+          (d/free a)
+          (path-walk st (fx+ i 1))))))
+
+  ;; Read sizes against the model, and against the retired guard where no marker is involved.
+  (def- path-sizes ((st int) (i i64)) -> i64 (!io !ffi)
+    (let ((sizes (vec (vec 1 0 0 0 0 -6) (vec 0 0 0 0 0 -6) (vec 1 1 64 0 64 0) (vec 1 1 65 0 64 1)
+                      (vec 1 1 -1 0 64 1) (vec 0 1 -1 -1 -1 -6) (vec 0 1 65 64 60 -6) (vec 0 1 64 64 64 0)
+                      (vec 0 1 65 65 64 -11) (vec 0 1 64 -1 -1 0) (vec 0 1 64 64 -1 0) (vec 0 1 0 0 0 0)
+                      (vec 1 1 0 0 0 0))))
+      (if (fx>= i (len sizes))
+        0
+        (let* ((v (at sizes i)) (got (d/read-stat (at v 0) (at v 1) (at v 2) (at v 3) (at v 4))))
+          (d/eq st "w15d read" i got (at v 5))
+          (if (fx= (at v 0) 0)
+            (d/eq st "w15d legacy" i got (guard (vec 5 (at v 1) 0 0 (at v 2) (at v 3) (at v 4))))
+            0)
+          (path-sizes st (fx+ i 1))))))
+
+  ;; Null, the walk rows, the managed root and the read sizes.
+  (def run-path ((st int)) -> i64 (!io !ffi)
+    (d/eq st "w15d null" 0 (d/ascend 0 48 1 0 0 0) -1)
+    (path-walk st 0)
+    (let ((root (d/words (vec 1 2 3 4 1 2))))
+      (d/eq st "w15d managed" 0 (d/ascend root 48 0 1 1 2) -1)
+      (d/free root))
+    (d/eq st "w15d null" 1 (d/ascend 0 48 0 0 0 0) -1)
+    (path-sizes st 0))
+
+  ;; ---- Directory scan ----
+
+  ;; Scan names with the sequence a lazy nomination must return.
+  (def- scan-cases () -> (vec any)
+    (vec (vec "junk" -1) (vec "ed-0123456789abcdef" -1) (vec ".stable" 0) (vec "log-5.adml" 0)
+         (vec "seg-17-0.adms" 17) (vec "seg-21-2.adms" 0) (vec "seg-3-00.adms" -1)
+         (vec "seg-1152921504606846975-0.adms" 1152921504606846975) (vec "seg-2-1152921504606846976.adms" -1)
+         (vec "seg-333.adms" -1) (vec "log-1.adml" 0) (vec "seg-2/-0.adms" -1) (vec "seg-9-3:.adms" -1)
+         (vec "seg-123-.adms" -1) (vec "seg-3-01.adms" -1)))
+
+  ;; Lazy and eager nominations for every name.
+  (def- scan-names ((st int) (i i64)) -> i64 (!io !ffi)
+    (if (fx>= i (len (scan-cases)))
+      0
+      (let* ((c (at (scan-cases) i)) (s (d/bytes (at c 0))) (n (len (at c 0))) (k (d/legacy-classify s n)))
+        (d/eq st "w16e lazy" i (d/scan s n k 1) (at c 1))
+        (d/eq st "w16e eager" i (d/scan s n k 0) (if (> (at c 1) 0) 0 (at c 1)))
+        (d/free s)
+        (scan-names st (fx+ i 1)))))
+
+  ;; Fixed-width listing admission. Unused bytes count on skips and on a full table too.
+  (def- scan-rows ((st int) (i i64) (buf int) (exp int)) -> i64 (!io !ffi)
+    (let ((rows2 (vec (vec 0 256 1) (vec 0 20 0) (vec 1 20 1) (vec 1 64 0) (vec 3 64 1) (vec 4 20 0)
+                      (vec 3 32 -2))))
+      (if (fx>= i (len rows2))
+        0
+        (let* ((r (at rows2 i)) (nm (at (at (scan-cases) (at r 0)) 0)) (s (d/bytes nm)) (n (len nm))
+               (w (at r 1)) (want (at r 2)))
+          (d/fill-a5 buf 257)
+          (d/fill-a5 exp 257)
+          (if (fx> want 0) (d/copy exp s (fx+ n 1)) 0)
+          (d/eq st "w16e list" i (d/list-rows buf w 0 w s n) want)
+          (d/eq st "w16e bytes" i (d/same buf exp 257) 1)
+          (d/eq st "w16e full" i (d/list-rows buf w 1 w s n) (cond ((fx> want 0) -3) ((fx< want 0) -2) (t 1)))
+          (d/eq st "w16e unchanged" i (d/same buf exp 257) 1)
+          (d/free s)
+          (scan-rows st (fx+ i 1) buf exp)))))
+
+  ;; Nominations first, then listing admission.
+  (def run-scan ((st int)) -> i64 (!io !ffi)
+    (scan-names st 0)
+    (let ((buf (d/buf 257)) (exp (d/buf 257)))
+      (scan-rows st 0 buf exp)
+      (d/free-all (list buf exp)))))

@@ -86,15 +86,17 @@
           (vec "prefix tail unchecked" "(!= (load-u64 nm 7) 3270850745676686893)" "(!= (load-u64 nm 7) (load-u64 nm 7))"
                "w12s intent_active case 23 got 1 want 0")))
 
-  ;; Plain -O1 compile of the hosted W12F/W12L bridge to wd/w12_plain.o (once); returns the exec result.
-  (def- w12-plain-obj ((wd str) (cc str)) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-c"
-                       (sh/path-join wd "pleaf_w12f.c") "-o" (sh/path-join wd "w12_plain.o"))
-                 ""))
+  ;; Arguments for a hosted bridge run. An AArch64 host needs its system call numbers for the fault handler.
+  (def- bridge-args ((tgt str) (exe str)) -> (list str)
+    (if (equal tgt "aarch64-linux") (list exe "--aarch64") (list exe)))
 
-  ;; Command that links the plain bridge object with leaf object obj and the host oracle leaves into exe.
+  ;; Command that links the pure bridge object the hosted check compiled with leaf object obj, the host oracle
+  ;; leaves and the typed fault handler into exe. Every mutant runs that exact bridge, so nothing can be rebuilt
+  ;; differently for a mutant than for the baseline. -rdynamic lets the driver find the fault handler by name.
   (def- w12-link ((wd str) (cc str) (obj str) (exe str)) -> (list str)
-    (append (list cc (sh/path-join wd "w12_plain.o") obj) (append (support/oracle-objs wd "host") (list "-o" exe))))
+    (append (list cc "-O1" "-rdynamic" (sh/path-join wd "pleaf_bridge_host.o") obj)
+            (append (support/oracle-objs wd "host")
+                    (list (sh/path-join wd "pleaf_fault_host.o") "-lpthread" "-lm" "-ldl" "-o" exe))))
 
   ;; File of leaf mutant i with suffix ext ("" for the program), and its failure label.
   (def- lm-file ((wd str) (i i64) (ext str)) -> str (sh/path-join wd (cat "w12_mut" (str i) ext)))
@@ -128,22 +130,19 @@
         bad
         (let* ((cs (all (lambda ((i i64)) -> (list str) (support/s-obj-argv root (lm-file wd i ".aln") tgt (lm-file wd i ".o")))))
                (ls (all (lambda ((i i64)) -> (list str) (w12-link wd cc (lm-file wd i ".o") (lm-file wd i "")))))
-               (es (all (lambda ((i i64)) -> (list str) (list (lm-file wd i ""))))))
+               (es (all (lambda ((i i64)) -> (list str) (bridge-args tgt (lm-file wd i ""))))))
           (lmutant-verdicts xs cs ls es 0 0)))))
 
   ;; Require a passing unmutated bridge before testing leaf mutants against the hosted oracles.
   ;; A broken baseline must never count as a kill, even without sanitizers or Valgrind.
   (def check-mutants ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (let* ((rb (w12-plain-obj wd cc))
-           (rl (if (fx= (at rb 0) 0) (sh/exec-cmd (w12-link wd cc (sh/path-join wd "pleaf_host.o") (sh/path-join wd "w12_base")) "") rb))
-           (ex (if (fx= (at rl 0) 0) (sys-exec (list (sh/path-join wd "w12_base")) "") (list -999 "" ""))))
+    (let* ((rl (sh/exec-cmd (w12-link wd cc (sh/path-join wd "pleaf_host.o") (sh/path-join wd "w12_base")) ""))
+           (ex (if (fx= (at rl 0) 0) (sys-exec (bridge-args tgt (sh/path-join wd "w12_base")) "") (list -999 "" ""))))
       (cond
-        ((not (fx= (at rb 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s plain bridge build: " (at rb 2))) 1))
-        ((not (fx= (at rl 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s plain baseline link: " (at rl 2))) 1))
-        ((not (and (fx= (car ex) 0)
-                   (s/contains (cadr ex)
-                               (cat "[PASS] posix_leaf_s w12f+w12l+w12s+w12z+w13c+w13h+w13s+"
-                                    "w14f+w14s+w14w+w15d+w16e+w16k+w16r+w16x"))))
+        ((not (fx= (at rl 0) 0))
+         (progn (print-err (cat "[FAIL] posix_leaf_s plain baseline link: " (at rl 1) (at rl 2))) 1))
+        ;; The baseline must print the pinned hosted line, so a bridge that lost a group can't earn kills.
+        ((not (and (fx= (car ex) 0) (equal (s/trim (cadr ex)) (support/driver-pass "w12f" nil))))
          (progn (print-err (cat "[FAIL] posix_leaf_s unmutated plain baseline raw=" (str (car ex)) ": " (cadr ex)
                                 (nth 2 ex)))
                 1))
@@ -157,7 +156,7 @@
                   (all (append ms (append (pst/vec-stat-mutants) (append (pst/reg-mutants) (ps/state-mutants)))))
                   (bad (run-mutants root wd cc tgt src all)))
              (if (fx= bad 0)
-               (progn (print (cat "[PASS] posix_leaf_s W12F to W16X leaf mutants: plain bridge build + "
+               (progn (print (cat "[PASS] posix_leaf_s W12F to W16X leaf mutants: pure bridge object + "
                                   "unmutated baseline raw exit 0 + [PASS]; " (str (len all)) "/" (str (len all))
                                   " killed (leaf compile + "
                                   "link checked separately, raw exit 3, exact untrimmed first [MISMATCH] line, "

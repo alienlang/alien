@@ -1,0 +1,139 @@
+;;; Wave 12L direct leaf checks: errno policy and the path component walker.
+;;; The retired oracles are the real adm_s_core_op_guard, adm_s_store_policy and adm_s_path_next_comp leaves,
+;;; fed exactly as the adapter fed them before the migration.
+
+(module posix_pure_drivers.bridge_l
+  (export run-l errno-tables)
+  (import posix_pure_drivers.driver_support :as d)
+  (import posix_fixtures.errno_path :as cases)
+
+  ;; Slot i of a platform errno table, which holds 18 signed 32-bit entries in one allocation.
+  (def- le ((tb int) (i i64)) -> i64 !ffi (ffi-read-i32 tb (fx* i 4)))
+
+  ;; One table allocation for a row of values, with EIO in the 18th slot past the 17 the leaf may read.
+  (def- table-of ((xs (vec any)) (i i64) (tb int)) -> int !ffi
+    (if (fx>= i (len xs))
+      (progn (ffi-write-i32 tb 68 5) tb)
+      (progn (ffi-write-i32 tb (fx* i 4) (at xs i)) (table-of xs (fx+ i 1) tb))))
+
+  ;; The six stored tables, each in its own allocation. The guard checks reuse the first one.
+  (def errno-tables () -> (list int) (!io !ffi) (tables-of (cases/l-tables-raw) nil))
+
+  ;; A table allocation for each row, in order.
+  (def- tables-of ((xs (list (vec any))) (acc (list int))) -> (list int) (!io !ffi)
+    (if (null xs) (reverse acc) (tables-of (cdr xs) (cons (table-of (car xs) 0 (d/buf 72)) acc))))
+
+  ;; Stored row for table k, or 0 for the null tables 2 and 6.
+  (def- trow ((ts (list int)) (k i64)) -> int
+    (let ((r (at (vec 0 1 -1 0 0 0 -1 2 3 4 5) k))) (if (fx< r 0) 0 (nth r ts))))
+
+  ;; Byte length the leaf is told about for table k, including the short, trailing and negative forms.
+  (def- tlen ((k i64)) -> i64 (at (vec 68 68 68 64 72 -1 0 68 68 68 68) k))
+
+  ;; Pre-W12L errno class ladder over table tb.
+  (def- ref-ec ((tb int) (e int)) -> i64 !ffi
+    (cond
+      ((= e (le tb 0)) 0)
+      ((or (= e (le tb 1)) (= e (le tb 2))) 1)
+      ((= e (le tb 3)) 2)
+      ((= e (le tb 4)) 3)
+      ((= e (le tb 5)) 4)
+      ((= e (le tb 6)) 5)
+      ((= e (le tb 7)) 6)
+      (t (if (= e (le tb 8)) 7 8))))
+
+  ;; Call a retired policy leaf with a fresh exact-size word vector.
+  (def- policy ((mode i64) (xs (vec any))) -> i64 (!io !ffi)
+    (let* ((v (d/words xs)) (r (d/legacy-policy mode v 0))) (d/free v) r))
+
+  ;; The open-family sites 9..13 through the retired store policy.
+  (def- ref-open ((site i64) (e int) (tb int)) -> i64 (!io !ffi)
+    (cond
+      ((fx= site 9)
+       (policy 6 (vec 0 (cond ((or (= e (le tb 10)) (= e (le tb 9))) 0)
+                              ((or (= e (le tb 11)) (= e (le tb 12)) (= e (le tb 7))) 1)
+                              (t 2))
+                      0)))
+      ((fx<= site 11)
+       (policy 6 (vec 1 (cond ((= e (le tb 0)) 0) ((= e (le tb 3)) 1) ((= e (le tb 5)) 2)
+                              ((or (= e (le tb 1)) (= e (le tb 2))) 3) (t 4))
+                      (fx- site 10))))
+      (t (policy 6 (vec 2 (cond ((= e (le tb 0)) 0) ((or (= e (le tb 3)) (= e (le tb 4))) 1) (t 2)) (fx- site 12))))))
+
+  ;; The whole pre-W12L per-site outcome for a comparable case.
+  (def- ref-errno ((site i64) (e int) (tb int)) -> i64 (!io !ffi)
+    (cond
+      ((and (fx>= site 9) (fx<= site 13)) (ref-open site e tb))
+      ((and (fx= site 14) (or (= e (le tb 3)) (= e (le tb 5)) (= e (le tb 13)))) -6)
+      ((or (fx<= site 8) (fx= site 14))
+       (let* ((v (d/words (vec (if (fx= site 14) 3 site) (ref-ec tb e)))) (r (d/legacy-op-guard 0 v 0)))
+         (d/free v)
+         r))
+      ((fx= site 15) (if (= e (le tb 0)) 0 -7))
+      ((fx= site 16) (if (= e (le tb 0)) -3 -7))
+      ((fx= site 17) (if (= e (le tb 0)) -3 -16))
+      ((fx= site 18) (if (or (= e (le tb 5)) (= e (le tb 14))) -6 -16))
+      (t (if (or (= e (le tb 7)) (= e (le tb 15)) (= e (le tb 16))) 0 -16))))
+
+  ;; Every errno case against the model, and the comparable ones against the retired ladders too.
+  (def- run-err ((st int) (xs (list (vec any))) (i i64) (ts (list int))) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let* ((c (car xs)) (got (d/errno-status (at c 0) (at c 1) (trow ts (at c 2)) (tlen (at c 2)))))
+        (d/eq st "w12l errno_status" i got (at c 3))
+        (if (fx= (at c 4) 1) (d/eq st "w12l errno_status legacy" i got (ref-errno (at c 0) (at c 1) (trow ts (at c 2)))) 0)
+        (run-err st (cdr xs) (fx+ i 1) ts))))
+
+  ;; The pre-W12L walker step: the retired path leaf plus the component copy into the caller's buffer.
+  (def- ref-comp ((rel int) (n i64) (pos int) (dst int)) -> i64 (!io !ffi)
+    (let* ((cv (d/words (vec 0 0 0))) (cr (d/legacy-next-comp rel n pos cv)))
+      (if (fx<= cr 0)
+        (progn (d/free cv) cr)
+        (let ((next (d/small (d/word cv 2))))
+          (d/copy dst (+ rel (d/word cv 0)) (d/small (d/word cv 1)))
+          (ffi-write-u8 dst (d/small (d/word cv 1)) 0)
+          (d/free cv)
+          next))))
+
+  ;; Walk a whole path component by component against the legacy walker. More steps than the path has bytes
+  ;; means the walker isn't making progress, which the C bridge reported as its own mismatch.
+  (def- walk ((st int) (i i64) (rel int) (n i64) (pa i64) (pb i64) (steps i64) (lc int) (lr int)) -> i64 (!io !ffi)
+    (if (fx> steps n)
+      (d/bad "w12l comp_next walk length" i pa 0)
+      (progn (d/fill-a5 lc 320)
+             (d/fill-a5 lr 320)
+             (let ((na (d/comp-next lc 256 rel n pa)) (nb (ref-comp rel n pb lr)))
+               (d/eq st "w12l comp_next walk" i na nb)
+               (d/eq st "w12l comp_next walk bytes" i (d/same lc lr 320) 1)
+               (if (fx<= na 0) 0 (walk st i rel n na nb (fx+ steps 1) lc lr))))))
+
+  ;; Every component case with byte-exact effects, plus the legacy step and full walk where they apply.
+  ;; Output, legacy and expected buffers are three separate 320-byte allocations.
+  (def- run-comp ((st int) (xs (list (vec any))) (i i64) (lc int) (lr int) (le2 int)) -> i64 (!io !ffi)
+    (if (null xs)
+      0
+      (let* ((c (car xs)) (s (d/bytes (at c 0))))
+        (d/fill-a5 lc 320)
+        (d/fill-a5 le2 320)
+        (let ((got (d/comp-next (if (fx= (at c 4) 1) 0 lc) (at c 3) s (at c 1) (at c 2))))
+          (d/eq st "w12l comp_next" i got (at c 5))
+          (if (not (null (at c 6)))
+            (let ((w (d/bytes (at c 6)))) (d/copy le2 w (fx+ (len (at c 6)) 1)) (d/free w))
+            0)
+          (d/eq st "w12l comp_next bytes" i (d/same lc le2 320) 1)
+          (if (fx= (at c 7) 1)
+            (progn (d/fill-a5 lr 320)
+                   (d/eq st "w12l comp_next legacy" i got (ref-comp s (at c 1) (at c 2) lr))
+                   (d/eq st "w12l comp_next legacy bytes" i (d/same lc lr 320) 1))
+            0)
+          (if (and (fx= (at c 7) 1) (= (at c 2) 0)) (walk st i s (at c 1) 0 0 0 lc lr) 0)
+          (d/free s)
+          (run-comp st (cdr xs) (fx+ i 1) lc lr le2)))))
+
+  ;; Errno policy first, then the walker, as the C bridge ran them. The tables stay alive for the guards,
+  ;; so the caller frees them.
+  (def run-l ((st int) (ts (list int))) -> i64 (!io !ffi)
+    (run-err st (cases/l-err-cases) 0 ts)
+    (let ((lc (d/buf 320)) (lr (d/buf 320)) (le2 (d/buf 320)))
+      (run-comp st (cases/l-comp-cases) 0 lc lr le2)
+      (d/free-all (list lc lr le2)))))
