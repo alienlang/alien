@@ -1,6 +1,7 @@
 ;;; Request, response and row fixtures shared by the DB Mobile step cases.
 
 (module step_cases.fixtures
+  (import step_cases.wire :as wire)
   (import result :as res)
   (import db_mobile.proto :as pr)
   (import db_mobile.step_codec :as sc)
@@ -8,93 +9,90 @@
   (import db_mobile.step_core :as core)
   (import db_mobile.step_search :as sstep)
   (import db_mobile.step_full :as fstep)
-  (export chk enc-req dec-resp c-call s-call f-call segment-count-ok create-body note-row-mv list-int list-bool list-bytes list-str list-sublen l-call)
+  (export cases run-steps flush finish-checkpoint core-state local-state full-state
+          chk check-ok check-status check-int check-count check-statuses encode dec-resp
+          c-call s-call f-call l-call segment-count-ok list-int list-bool list-bytes list-str list-sublen)
 
   ;; Assert condition with descriptive failure label (never swallows failures).
   (def chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
-
-  ;; Encode an ADMQ request, failing the test immediately if encoding fails.
-  (def enc-req ((op i64) (body pr/Mv)) -> str
-    (match (pr/admq-encode op body) ((res/Ok b) b) ((res/Err _) (error "enc-req failed"))))
-
+  ;; Encode a typed request with the same failure handling as raw parity fixtures.
+  (def encode ((req wire/Request)) -> str
+    (match (pr/admq-encode (wire/Request-op req) (wire/Request-body req)) ((res/Ok b) b) (_ (error "enc-req failed"))))
   ;; Decode an ADMR response into Msg, failing the test immediately if decoding fails.
   (def dec-resp ((raw str)) -> pr/Msg
     (match (pr/admr-decode raw (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok m) m) ((res/Err _) (error "dec-resp failed"))))
-
   ;; Execute one ADMQ op against CoreState and return (new-state . decoded-Msg).
-  (def c-call ((st core/CoreState) (op i64) (body pr/Mv)) -> (pair core/CoreState pr/Msg)
-    (let ((o (core/core-step-raw st (enc-req op body))))
+  (def c-call ((st core/CoreState) (req wire/Request)) -> (pair core/CoreState pr/Msg)
+    (let ((o (core/core-step-raw st (encode req))))
       (cons (core/stepout-state o) (dec-resp (core/stepout-resp o)))))
-
   ;; Execute one ADMQ op against SearchState and return (new-state . decoded-Msg).
-  (def s-call ((st sstep/SearchState) (op i64) (body pr/Mv)) -> (pair sstep/SearchState pr/Msg)
-    (let ((o (sstep/search-step-raw st (enc-req op body))))
+  (def s-call ((st sstep/SearchState) (req wire/Request)) -> (pair sstep/SearchState pr/Msg)
+    (let ((o (sstep/search-step-raw st (encode req))))
       (cons (sstep/searchstepout-state o) (dec-resp (sstep/searchstepout-resp o)))))
-
   ;; Execute one ADMQ op against FullState and return (new-state . decoded-Msg).
-  (def f-call ((st fstep/FullState) (op i64) (body pr/Mv)) -> (pair fstep/FullState pr/Msg)
-    (let ((o (fstep/full-step-raw st (enc-req op body))))
+  (def f-call ((st fstep/FullState) (req wire/Request)) -> (pair fstep/FullState pr/Msg)
+    (let ((o (fstep/full-step-raw st (encode req))))
       (cons (fstep/fullstepout-state o) (dec-resp (fstep/fullstepout-resp o)))))
 
   ;; A row limit of one in the wire spec must not truncate COUNT(*) on the reopened two-key segment.
   (def segment-count-ok ((st core/CoreState)) -> bool
     (let* ((range (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (pr/MvInt 2))))
-           (page (pr/MvList (vec (pr/MvInt 0) (pr/MvInt 1))))
-           (ops (pr/MvList (vec (pr/MvList (vec (pr/MvInt 0))))))
+           (page (pr/MvList (vec (pr/MvInt 0) (pr/MvInt 1)))) (ops (pr/MvList (vec (pr/MvList (vec (pr/MvInt 0))))))
            (spec (pr/MvList (vec (pr/MvInt 1) range (pr/MvNull) (pr/MvNull) (pr/MvNull) page
                                  (pr/MvNull) (pr/MvInt 1) ops)))
-           (msg (cdr (c-call st (pr/OP-QUERY) spec)))
-           (xs (sc/mv-as-list (pr/msg-body msg))))
+           (msg (cdr (c-call st (wire/query spec)))) (xs (sc/mv-as-list (pr/msg-body msg))))
       (and (fx= (pr/msg-code msg) (sc/STATUS-OK)) (not (null xs)) (fx= (vec-len xs) 5)
            (equal (vec-ref xs 2) (pr/MvList (vec (pr/MvList (vec (pr/MvInt 0) (pr/MvList (vec (pr/MvInt 2)))))))))))
-
-  ;; Build a column descriptor MvList: [col-id, name, type-tag, nullable, has-mb, mb, has-rng, lo, hi].
-  (def- col-mv ((cid i64) (nm str) (tt i64) (nul bool) (mb i64)) -> pr/Mv
-    (pr/MvList (vec (pr/MvInt cid) (pr/MvStr nm) (pr/MvInt tt) (pr/MvBool nul)
-                    (pr/MvBool (fx> mb 0)) (pr/MvInt mb) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
-
-  ;; Build a sample notes table descriptor (id:i64, title:str, score:i64) with chosen sync-gran tag (0/1/2).
-  (def- notes-table-mv ((tid i64) (gran i64)) -> pr/Mv
-    (pr/MvList (vec (pr/MvInt tid) (pr/MvStr "notes") (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt gran) (pr/MvInt 0)
-                  (pr/MvList (vec (col-mv 1 "id" 0 nil 0)
-                                (col-mv 2 "title" 3 nil 256)
-                                (col-mv 3 "score" 0 t 0))))))
-
-  ;; Build an ADMQ OP-CREATE body for notes table with mode/class/replica-id/salt/handle-id.
-  (def create-body ((gran i64) (mode i64) (cls i64) (rid i64) (salt str) (hid i64)) -> pr/Mv
-    (pr/MvList (vec (pr/MvList (vec (notes-table-mv 1 gran))) (pr/MvInt 1) (pr/MvInt mode) (pr/MvInt cls)
-                    (pr/MvInt 16777216) (pr/MvInt 1048576) (pr/MvInt rid) (pr/MvBytes salt) (pr/MvInt hid))))
-
-  ;; Build a row Mv [pk, [pk, title, score]].
-  (def note-row-mv ((pk i64) (title str) (score i64)) -> pr/Mv
-    (pr/MvList (vec (pr/MvInt pk) (pr/MvList (vec (pr/MvInt pk) (pr/MvStr title) (pr/MvInt score))))))
-
   ;; Read a reply list element, using MvNull when the body or index does not supply one.
   (def- body-at ((m pr/Msg) (idx i64)) -> pr/Mv
     (let ((xs (sc/mv-as-list (pr/msg-body m))))
-      (if (null xs) (pr/MvNull) (or (sc/mv-at xs idx) (pr/MvNull)))))
-
+      (or (and (not (null xs)) (sc/mv-at xs idx)) (pr/MvNull))))
   ;; Extract an integer, with the sentinel for missing or non-integer cells.
-  (def list-int ((m pr/Msg) (idx i64)) -> i64
-    (or (sc/mv-as-int (body-at m idx)) -999999))
-
+  (def list-int ((m pr/Msg) (idx i64)) -> i64 (or (sc/mv-as-int (body-at m idx)) -999999))
   ;; Extract a bool, treating a missing or non-bool cell as false.
-  (def list-bool ((m pr/Msg) (idx i64)) -> bool
-    (fx= (sc/mv-as-bool-tag (body-at m idx)) 1))
-
+  (def list-bool ((m pr/Msg) (idx i64)) -> bool (fx= (sc/mv-as-bool-tag (body-at m idx)) 1))
   ;; Extract bytes or return the empty string.
-  (def list-bytes ((m pr/Msg) (idx i64)) -> str
-    (or (sc/mv-as-bytes (body-at m idx)) ""))
-
+  (def list-bytes ((m pr/Msg) (idx i64)) -> str (or (sc/mv-as-bytes (body-at m idx)) ""))
   ;; Extract a string or return the empty string.
-  (def list-str ((m pr/Msg) (idx i64)) -> str
-    (or (sc/mv-as-str (body-at m idx)) ""))
-
+  (def list-str ((m pr/Msg) (idx i64)) -> str (or (sc/mv-as-str (body-at m idx)) ""))
   ;; Extract the nested list length, with -1 for missing or non-list cells.
   (def list-sublen ((m pr/Msg) (idx i64)) -> i64
     (let ((xs (sc/mv-as-list (body-at m idx)))) (if (null xs) -1 (vec-len xs))))
-
   ;; Execute one ADMQ op against LocalState and return (new-state . decoded-Msg).
-  (def l-call ((st loc/LocalState) (op i64) (body pr/Mv)) -> (pair loc/LocalState pr/Msg)
-    (let ((o (loc/local-step-raw st (enc-req op body))))
-      (cons (loc/local-stepout-state o) (dec-resp (loc/local-stepout-resp o))))))
+  (def l-call ((st loc/LocalState) (req wire/Request)) -> (pair loc/LocalState pr/Msg)
+    (let ((o (loc/local-step-raw st (encode req))))
+      (cons (loc/local-stepout-state o) (dec-resp (loc/local-stepout-resp o)))))
+  ;; Thread the real step decoder through a request sequence and return its final response.
+  (def (run-steps st) ((call (fn (st wire/Request) (pair st pr/Msg))) (state st)
+                      (req wire/Request) (rest (list wire/Request))) -> (pair st pr/Msg)
+    (let ((out (funcall call state req)))
+      (if (null rest) out (run-steps call (car out) (car rest) (cdr rest)))))
+  ;; Deliver both acknowledgments for a full-durability write.
+  (def (flush st) ((call (fn (st wire/Request) (pair st pr/Msg))) (state st) (lsn i64)) -> st
+    (car (run-steps call state (wire/persisted lsn) (list (wire/flushed lsn)))))
+  ;; Publish a checkpoint after all its files are written.
+  (def (finish-checkpoint st) ((call (fn (st wire/Request) (pair st pr/Msg))) (state st)
+                             (generation i64)) -> (pair st pr/Msg)
+    (run-steps call state (wire/written) (list (wire/publish generation))))
+  ;; Start an empty core profile with the standard decode budget.
+  (def core-state () -> core/CoreState (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+  ;; Start a local profile with the standard decode budget.
+  (def local-state () -> loc/LocalState (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+  ;; Start a full profile with the same budget.
+  (def full-state () -> fstep/FullState (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+  ;; Check a status and its original diagnostic label.
+  (def check-status ((label str) (msg pr/Msg) (expected i64)) -> bool (chk label (wire/status-is msg expected)))
+  ;; A status-only check for a successful response.
+  (def check-ok ((label str) (msg pr/Msg)) -> bool (chk label (wire/ok msg)))
+  ;; Check a successful status before inspecting the response payload.
+  (def check-int ((label str) (msg pr/Msg) (idx i64) (n i64)) -> bool
+    (chk label (and (wire/ok msg) (fx= (list-int msg idx) n))))
+  ;; Check a successful reply with a nested list of exactly n elements.
+  (def check-count ((label str) (msg pr/Msg) (idx i64) (n i64)) -> bool
+    (chk label (and (wire/ok msg) (fx= (list-sublen msg idx) n))))
+  ;; Validate the first status and each remaining labeled row in order, with no empty table.
+  (def check-statuses ((expected i64) (first (pair str pr/Msg)) (rest (list (pair str pr/Msg)))) -> bool
+    (and (check-status (car first) (cdr first) expected) (or (null rest) (check-statuses expected (car rest) (cdr rest)))))
+  ;; Visit a nonempty table in order and stop on the first failed predicate.
+  (def (cases a) ((check (fn (a) bool)) (first a) (rest (list a))) -> bool
+    (and (funcall check first) (or (null rest) (cases check (car rest) (cdr rest))))))
