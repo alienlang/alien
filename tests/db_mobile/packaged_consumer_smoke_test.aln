@@ -11,10 +11,10 @@
 ;;; (4) Optional host-tool checks (swiftc -parse, kotlinc, xcodebuild, Android NDK), preserving every [SKIP] line.
 ;;; The compiles, links and child programs of (2) and (3), the build scripts, the wire generators and the Web codec go
 ;;; through bounded sh/run-parallel pools, and the cross-target builds overlap with the rest. Only short probes (tool
-;;; lookups, the sanitizer probe in jni-san-flags) and the optional swiftc -parse run directly. Each external tool is
-;;; looked up once, before any job starts, except timeout. sh/run-parallel looks that one up for each pool that runs the
-;;; bridge driver, and without it the driver never starts and its check fails. The checks read the finished results in a
-;;; fixed order, so the report doesn't depend on scheduling.
+;;; lookups, the sanitizer probe in jni-san-flags) and the optional swiftc -parse run directly. One find-tools call before
+;;; any job starts decides which tool-dependent jobs are scheduled. It leaves out timeout: sh/run-parallel looks that one
+;;; up for each pool that runs the bridge driver, and without it the driver never starts and its check fails. The checks
+;;; read the finished results in a fixed order, so the report doesn't depend on scheduling.
 
 (import devtools.mod_path :as mp)
 (import sh :as sh)
@@ -320,8 +320,10 @@
   (let ((pin (sh/getenv "ALIEN_ML_SAN_CC")))
     (if (sh/exec-p pin) pin (or (sh/sys-which "clang") (sh/sys-which "cc")))))
 
-;; External tools of this host, each a path or nil. run-checks looks them up once and passes them on, so a tool that
-;; disappears during the run fails its check instead of turning it into a [SKIP].
+;; External tools of this host, each a path or nil. run-checks calls find-tools once and decides from that result which
+;; checks to run or skip, so a tool that disappears during the run fails its check instead of turning it into a [SKIP].
+;; There is no timeout entry: sh/run-parallel calls find-timeout itself for each pool that has a job with a time limit,
+;; and gives such a job exit code 127 when it finds none.
 (defstruct Tools (cc (? str)) (node (? str)) (swiftc (? str)) (kotlinc (? str)))
 (def- find-tools () -> Tools (!fs-ro !exec)
   (make-Tools (jni-cc) (sh/sys-which "node") (sh/sys-which "swiftc") (sh/sys-which "kotlinc")))
@@ -494,21 +496,31 @@
 ;; Exit codes that only the driver can choose. 124..127 belong to `timeout`, and 128 plus a signal number to a crash.
 (def- driver-code? ((rc i64)) -> bool (or (and (fx> rc 0) (fx< rc 124)) (and (fx>= rc 200) (fx< rc 256))))
 
-;; True when the last line of a run's stdout says that a driver check chose this exit code.
-(def- driver-exit? ((r (vec any)) (rc i64)) -> bool (s/ends-with (at r 1) (ja/exit-line rc)))
+;; True when the whole last line of a run's stdout is the driver's exit line for this code.
+(def- driver-exit? ((r (vec any)) (rc i64)) -> bool
+  (let ((out (at r 1)) (line (ja/exit-line rc))) (or (equal out line) (s/ends-with out (cat "\n" line)))))
 
-;; True when a run ended with exit code 1 but without the driver's exit line. sh/run-parallel reports every error of its
-;; own that way (a crashed worker, a process that didn't start, lost output), whatever the error text says. A sanitizer
-;; abort looks the same. None of them is a failed driver check.
+;; True when a run ended with exit code 1 but without the driver's exit line. The error records of sh/run-parallel (a
+;; crashed worker, a process that didn't start, lost output) look like that, because their stdout is empty. So does a
+;; sanitizer abort of a checked-in adm_jni.aln mutant, because none of those mutants prints the line. This doesn't cover
+;; arbitrary code: a program that prints the line itself passes for a failed driver check.
 (def- pool-error? ((r (vec any))) -> bool (and (fx= (at r 0) 1) (not (driver-exit? r 1))))
 
 ;; Verdict of one mutant's run: 'killed (a driver check failed with the expected code, and the driver printed that code),
-;; 'pool-error (exit code 1 from something else), or 'missed (the mutant survived or died differently).
+;; 'pool-error (exit code 1 without the driver's exit line), or 'missed (the mutant survived or died differently).
 (def- mutant-outcome ((r (vec any)) (m (vec str))) -> sym
   (cond
     ((pool-error? r) 'pool-error)
     ((and (driver-code? (at r 0)) (equal (str (at r 0)) (at m 2)) (driver-exit? r (at r 0))) 'killed)
     (t 'missed)))
+
+;; What a missed mutant's stdout says about the exit line of the expected code. A line for the actual code instead means
+;; that another driver check failed.
+(def- exit-line-note ((r (vec any)) (m (vec str))) -> str
+  (cond
+    ((driver-exit? r (or (s/parse-int-strict (at m 2)) -1)) "expected driver exit line present")
+    ((driver-exit? r (at r 0)) "expected driver exit line missing, found the one for the actual code")
+    (t "expected driver exit line missing")))
 
 ;; One build and run of the driver: its id, the bridge text and the edits to it, the driver's arguments, and whether the
 ;; link has the sanitizers.
@@ -610,19 +622,20 @@
          (print (cat "[OK] packaged_consumer_smoke adm_jni.aln mutant killed: `" shown "` -> exit " (at m 2))))
         ((eq outcome 'pool-error)
          (print-err (cat "[FAIL] packaged_consumer_smoke adm_jni.aln mutant `" shown
-                         "` exited with 1 but no driver check did (pool error or sanitizer abort): " (at r 2))))
+                         "` exited with 1, driver exit line missing: " (at r 2))))
         (t
          (print-err (cat "[FAIL] adm_jni.aln mutant `" shown "` expected exit " (at m 2) ", got "
-                         (str (at r 0)) (if (driver-exit? r (at r 0)) ": " " without an exit line of the driver: ") (at r 2)))))
+                         (str (at r 0)) " (" (exit-line-note r m) "): " (at r 2)))))
       (check-jni-mutants runs prefix (cdr ms) (fx+ i 1) (if (eq outcome 'killed) fails (fx+ fails 1))))))
 
 ;; True when none of the error texts of a pool job passes for a kill of m, a mutant with exit code 1.
 (def- pool-texts-hold? ((texts (list str)) (m (vec str))) -> bool
   (or (null texts) (and (eq (mutant-outcome (vec 1 "" (car texts)) m) 'pool-error) (pool-texts-hold? (cdr texts) m))))
 
-;; Self-test of the guard above with an rc=1 mutant of jni_mutants.aln. An error of the pool never counts as a kill,
-;; whatever its text, even text that nobody has seen yet. A failed driver check does, whatever it left on stderr. Other
-;; codes need their own exit line, too. Returns 0 when the guard holds.
+;; Self-test of the guard above with an rc=1 mutant of jni_mutants.aln. An error record of the pool never counts as a
+;; kill, whatever its error text, even text that nobody has seen yet. A failed driver check does, whatever it left on
+;; stderr. The exit line must be a whole line, and other codes need their own one, too. The diagnostic of a missed mutant
+;; must say whether the expected line was there. Returns 0 when the guard holds.
 (def- check-pool-error-guard () -> i64 !io
   (let* ((m (vec "(cond (ok res)" "(cond (ok out)" "1")) (m2 (vec "a" "b" "2"))
          (holds (and (pool-texts-hold?
@@ -631,10 +644,15 @@
                              "unknown-arbitrary-exception-xyz\n" (ja/exit-line 1)) m)
                      (eq (mutant-outcome (vec 1 (ja/exit-line 1) "") m) 'killed)
                      (eq (mutant-outcome (vec 1 (cat "[PASS] earlier step\n" (ja/exit-line 1)) "File I/O error\n") m) 'killed)
+                     (eq (mutant-outcome (vec 1 "fooJNI_DRIVER_EXIT 1\n" "") m) 'pool-error)
                      (eq (mutant-outcome (vec 1 (ja/exit-line 2) "") m) 'pool-error)
                      (eq (mutant-outcome (vec 2 (ja/exit-line 2) "") m) 'missed)
                      (eq (mutant-outcome (vec 2 (ja/exit-line 2) "") m2) 'killed)
-                     (eq (mutant-outcome (vec 2 "" "") m2) 'missed))))
+                     (eq (mutant-outcome (vec 2 "" "") m2) 'missed)
+                     (equal (exit-line-note (vec 124 (ja/exit-line 2) "") m2) "expected driver exit line present")
+                     (equal (exit-line-note (vec 3 (ja/exit-line 3) "") m2)
+                            "expected driver exit line missing, found the one for the actual code")
+                     (equal (exit-line-note (vec 2 "fooJNI_DRIVER_EXIT 2\n" "") m2) "expected driver exit line missing"))))
     (if holds
       (progn (print "[OK] packaged_consumer_smoke pool-error guard: rc=1 without the driver's exit line is not a killed mutant") 0)
       (progn (print-err "[FAIL] packaged_consumer_smoke pool-error guard broken") 1))))
