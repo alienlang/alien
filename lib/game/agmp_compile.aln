@@ -242,19 +242,17 @@
       ((gcore/ag-bytes-eq? (car (car env)) nm) (cdr (car env)))
       (t (env-find (cdr env) nm))))
 
-  ;; Emits sequential statements, reusing dead sibling local slots (`nl`) across items.
-  (def- emit-seq ((es (list gast/AgmpExpr)) (env (list (pair str i64))) (nl i64) (ld i64) (fc str) (acc str)) -> EmitRes
+  ;; Emits sequential statements, reusing dead sibling local slots (`nl`) across items. Items append to one buffer, so
+  ;; a long sequence costs linear rather than quadratic copying.
+  (def- emit-seq ((es (list gast/AgmpExpr)) (env (list (pair str i64))) (nl i64) (ld i64) (fc str) (acc !strbuf)) -> EmitRes
     (cond
-      ((null es) (make-emitres t (cat acc (strbuf-to-str (op-f64-const (strbuf-new 12) 0.0))) nl))
-      ((null (cdr es))
-       (let ((r1 (emit-expr (car es) env nl ld fc)))
-         (if (not (emitres-ok r1)) r1
-           (make-emitres t (cat acc (emitres-code r1)) nl))))
+      ((null es) (make-emitres t (strbuf-to-str (op-f64-const acc 0.0)) nl))
       (t
        (let ((r1 (emit-expr (car es) env nl ld fc)))
-         (if (not (emitres-ok r1)) r1
-           (emit-seq (cdr es) env nl ld fc
-             (cat acc (cat (emitres-code r1) (strbuf-to-str (b1 (strbuf-new 2) 26)))))))))) ;; drop (0x1a)
+         (cond
+           ((not (emitres-ok r1)) r1)
+           ((null (cdr es)) (make-emitres t (strbuf-to-str (strbuf-push-str! acc (emitres-code r1))) nl))
+           (t (emit-seq (cdr es) env nl ld fc (b1 (strbuf-push-str! acc (emitres-code r1)) 26)))))))) ;; drop (0x1a)
 
   ;; Emits nesting-safe clamp: lo<=hi ? canon(min(max(x, lo), hi)) : 0.0 using f64 scratch locals 12..13.
   (def- emit-clamp ((fc str) (xe gast/AgmpExpr) (loe gast/AgmpExpr) (hie gast/AgmpExpr)
@@ -401,7 +399,7 @@
                      (cat (strbuf-to-str (op-local-set (strbuf-new 8) slot)) (emitres-code rb))))
                    nl)))))))
       ((gast/AgmpIf ce te fe) (emit-if fc ce te fe env nl ld))
-      ((gast/AgmpSeq es) (emit-seq es env nl ld fc fc))
+      ((gast/AgmpSeq es) (emit-seq es env nl ld fc (strbuf-push-str! (strbuf-new 256) fc)))
       ((gast/AgmpUnOp op ae)
        (let ((ra (emit-expr ae env nl ld fc)))
          (if (not (emitres-ok ra)) ra
