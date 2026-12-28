@@ -167,12 +167,13 @@
 ;; Repair: a real catalog plus 8,000 "<< /Root 1 0 R >>stream" candidates before 4 MB of spaces and one
 ;; "endstream" (PoC 4A). The catalog lets repair finish, so the object-stream probe runs over every object,
 ;; and the long tail is what separates that probe at 512 bytes per object from one that searches to the end
-;; of the file for each of them.
-(def- synth-copy () -> str
+;; of the file for each of them. The probe only runs when the file holds "ObjStm" somewhere, so the late variant
+;; ends with that keyword, past every object's window.
+(def- synth-copy ((late str)) -> str
   (cat "%PDF-1.7\n" (th/pdf-object 1 "<< /Type /Catalog /Pages 2 0 R >>")
        (th/pdf-object 2 "<< /Type /Pages /Kids [] /Count 0 >>")
        (th/join-indexed (lambda ((k i64)) -> str (cat (str (fx+ k 3)) " 0 obj<</Root 1 0 R>>stream\n")) 0 8000 nil)
-       (th/rep " " 4194304) "endstream\n"))
+       (th/rep " " 4194304) late "endstream\n"))
 
 ;; One page whose resources name 1,000 image XObjects; each /Length lands in a 512 KiB run of spaces and the file
 ;; holds no "endstream", so the probe after the declared length used to scan the rest of the file (PoC 4C).
@@ -622,7 +623,7 @@
 ;; small reader cases, the page-lookup scale cases, and the UTF-16 and dash writer cases.
 (def- run-all ((b i64) (small i64)) -> str (!io !try)
   (let* ((fb (form-bomb)) (xf (xrefstm-fail)) (xt (xrefstm-total)) (cb (cmap-bad-predictor)) (osb (objstm-bad-predictor))
-         (ct (cmap-truncated)) (sl (synth-length)) (sc (synth-copy)) (lt (length-tail)) (nh (no-header))
+         (ct (cmap-truncated)) (sl (synth-length)) (sc (synth-copy "")) (sp (synth-copy "ObjStm\n")) (lt (length-tail)) (nh (no-header))
          (big-content (th/rep "q Q\n" 16777215)) (big-text (th/rep "a" 34000000)) (big-uri (th/rep "(" 40000000)) (bomb (over-stream))
          (p32 (th/rep "(" 33554432)) (p33 (th/rep "(" 33000000)) (c17 (th/rep (bytes-byte 1) 17000000)) (a64 (th/rep "a" 67108850))
          (dash (reals -12345678901234.5678 3500000 nil))
@@ -647,6 +648,8 @@
                            (lambda () -> str (open-read sl lim)) small)
                     (check "R70 HIGH-3 8,000 repair candidates before 4 MB of spaces" "OK 0"
                            (lambda () -> str (open-read sc lim)) (fx* small 2))
+                    (check "R70 HIGH-3 8,000 repair candidates before 4 MB of spaces and a late ObjStm" "OK 0"
+                           (lambda () -> str (open-read sp lim)) (fx* small 2))
                     (check "R70 HIGH-3 1,000 /Length values in a 512 KiB whitespace tail" "OK 0"
                            (lambda () -> str (image-read lt lim)) small)
                     (check "R70 LOW-2 one cross-reference stream past the total limit (open-strict)"
