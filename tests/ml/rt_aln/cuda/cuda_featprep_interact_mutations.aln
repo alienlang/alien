@@ -1,0 +1,116 @@
+;;; Opt-in compiled mutation replay. Run from the repo root with:
+;;; ./build/alien-run tests/ml/rt_aln/cuda/cuda_featprep_interact_mutations.aln
+(import sh :as sh)
+
+;; Each row plants one fault in production and names the first assertion that must reject it.
+(def- mutations () -> (list any)
+  '(("murmur32-mixer" "hash" "3432918353" "3432918351" "ids-mur32")
+    ("murmur128-first-lane" "hash" "9782798678568883157) 31" "9782798678568883157) 30" "ids-mur128")
+    ("xxh64-avalanche" "hash" "(u64-xor b (u64-shr b 32))" "(u64-xor b (u64-shr b 31))" "ids-xxh64")
+    ("murmur32-offset-tail" "hash" "(tail-word buf i end 0 0))) (low32 n)" "(tail-word buf end end 0 0))) (low32 n)" "bytes-mur32")
+    ("murmur128-second-lane" "hash" "(u64-rotl (u64* x 5545529020109919103) 33)" "(u64-rotl (u64* x 5545529020109919103) 32)" "bytes-mur128")
+    ("xxh64-stripe-merge" "hash" "(xmerge (xmerge h a) b) c) d)" "(xmerge (xmerge h a) b) c) c)" "bytes-xxh64")
+    ("bucket-reduction" "hash" "(u64-rem h n)" "(u64-rem h (+ n 1))" "buckets-id")
+    ("hashed-cross-seed" "hash" "(+ 2870177450012600261 (* arity 8))" "(+ 2870177450012600261 (* arity 7))" "cross-2")
+    ("bucket-seed-width" "hash" "(> seed 4294967295)" "(> seed 4294967296)" "bad-seed-before-bucket")
+    ("hex-half-order" "feat" "(+ (* a 16) b)" "(+ (* b 16) a)" "load")
+    ("oversize-payload" "feat" "(> bytes 4096)" "(> bytes 8192)" "load-too-large")
+    ("hex-rollback" "feat" "(r/rec-host-free drv slot) (r/failed \"ERR_PARSE\"" "nil (r/failed \"ERR_PARSE\"" "load-byte-rollback")
+    ("vocab-capacity" "lists" "(table-size (* n 2) 1)" "(table-size (* n 2) 2)" "vocab-no-counts")
+    ("vocab-index-origin" "lists" "((= key (r/read-word table i)) (- y 1))" "((= key (r/read-word table i)) y)" "vocab-remap")
+    ("vocab-oov-base" "lists" "(+ count (u64-rem (h/hash-data 2 key seed) oov))" "(u64-rem (h/hash-data 2 key seed) oov)" "vocab-remap")
+    ("jagged-prefix-only" "lists" "(if (sliceinput-last s) (- b n) a)" "a" "slice-last")
+    ("jagged-dedup-disabled" "lists" "(if dup (slice-run" "(if nil (slice-run" "slice-first")
+    ("jagged-large-row-marker" "lists" "(* (+ p 1) 8) row)" "(* (+ p 1) 8) (+ row 1))" "slice-hash-dedup")
+    ("dense-missing-fill" "dense" "(if (finite? raw) raw (densecolumn-fill column))" "(if (finite? raw) raw 0.0)" "dense")
+    ("dense-log-disabled" "dense" "(if (densecolumn-log column)" "(if nil" "dense")
+    ("dense-clip-upper" "dense" "((f64> v hi) hi)" "((f64> v hi) lo)" "dense")
+    ("dense-minmax-denominator" "dense" "(if is-minmax (f64- v center) v)" "v" "dense")
+    ("dense-admit-invalid" "dense" "(f64= mode 1.0) is-minmax" "(f64= mode 1.0) (f64= mode 4.0) is-minmax" "dense-config-first")
+    ("welford-drop-m2" "dense" "(f64+ m2 (f64* delta (f64- x mean1)))" "m2" "stats")
+    ("chan-drop-between-chunks" "dense" "(f64* (f64* (f64* d d) (f64 (stats-n a))) w)" "0.0" "stats-chunk")
+    ("quantile-rank" "dense" "(+ (* i (/ n k))" "(+ (* (- i 1) (/ n k))" "quantiles")
+    ("quantile-no-daz" "dense" "(if daz 8388608 1)" "1" "quant-daz")
+    ("dot-backend-check" "interact" "((and (not cuda)" "((and nil (not cuda)" "dot-backend-first")
+    ("dot-width-preserve-bits" "interact" "(if (= nt 0) (b/read-u32 g (* 4 (+ base k)))" "(if (= nt 0) (f64->f32-bits (r/read-f32 g (+ base k)))" "dot-grad-passthrough-bits")
+    ("dot-cpu-triangle-advance" "interact" "(* i (- i 1))" "(* i (+ i 1))" "bwd")
+    ("dot-remove-f32-add-rounding" "interact" "(f32-bits->f64 (f64->f32-bits (f64+ sum (f32-bits->f64 (f64->f32-bits (f64* a b))))))" "(f64+ sum (f32-bits->f64 (f64->f32-bits (f64* a b))))" "dot-rounding-order")
+    ("cuda-swap-first-two-args" "interact" "(bytes-u64 (r/tensor-pointer ds)) (bytes-u64 (r/tensor-pointer ss))" "(bytes-u64 (r/tensor-pointer ss)) (bytes-u64 (r/tensor-pointer ds))" "cuda-fwd-shared-tape")
+    ("cuda-backward-argument-order" "interact" "(cons (bytes-u64 (r/tensor-pointer gs)) base)" "(append base (list (bytes-u64 (r/tensor-pointer gs))))" "cuda-bwd-shared-tape")
+    ("cuda-block-width" "interact" "(vec 256 1 1)" "(vec 128 1 1)" "cuda-fwd-shared-tape")
+    ("cuda-shared-inclusive-bound" "interact" "(<= sm 49152)" "(< sm 49152)" "cuda-shared-limit-tape")
+    ("cuda-grid-ceiling" "interact" "(/ (+ out 255) 256)" "(/ out 256)" "cuda-fwd-global-tape")
+    ("cuda-allocation-large-rounding" "interact" "(/ (+ n 255) 256)" "(/ (+ n 511) 256)" "cuda-large-allocation-tape")
+    ("cuda-fixed-stream" "interact" "(r/rec-cu-alloc driver 0 n bytes stream)" "(r/rec-cu-alloc driver 0 n bytes (u64 55))" "cuda-large-allocation-tape")
+    ("cuda-ignore-capture" "interact" "(if (not (= capture 0))" "(if (and (not (= capture 0)) (not (= capture 900)))" "capture-refusal")
+    ("cuda-no-drain" "interact" "((rs (r/rec-cu-stream-sync driver stream))" "((rs 0)" "owner-drain-tape")
+    ("cuda-no-context-fallback" "interact" "rs (r/rec-cu-ctx-sync driver)" "rs rs" "context-drain-fallback-tape")
+    ("cuda-lose-first-error" "interact" " launch failed: \" (str rc)) rc" " launch failed: \" (str rc)) 0" "launch-capture-refusal-status")
+    ("cuda-lost-poison-gate" "interact" "(if (r/poisoned? st)" "(if nil" "ctx-drain-failure-sticky")
+    ("cuda-incomplete-fatal-set" "driver" "719 803 810 911 999)" "719 803 810 911)" "free-fatal-first-error-poison")
+    ("cuda-accept-null-pointer" "driver" "(and (> a 0) (< a 18446744073709551616))" "(and (>= a 0) (< a 18446744073709551616))" "span-null")
+    ("cuda-address-span-exclusive" "driver" "(<= (+ (if (< a 0)" "(< (+ (if (< a 0)" "cuda-fwd-shared")
+    ("cuda-handle-outside-domain" "driver" "(< h 1152921504606846976)" "(<= h 1152921504606846976)" "opaque-output-ceiling")
+    ("ptx-global-entry-missing" "ptx" "(cons (nth 6 prefix) (cons (nth 7 prefix) (pr/pr-interact-smem-kernels)))" "(cons (nth 7 prefix) (pr/pr-interact-smem-kernels))" "ptx-alien_pr_interact_fwd")))
+
+;; Compile failures, timeouts and unrelated exceptions are not mutation kills.
+(def- expect-zero! ((label str) (result any)) -> any
+  (if (= 0 (at result 0)) result (error (cat label ": " (at result 1) (at result 2)))))
+
+;; Change one exact location in the source. Fail before compiling missing or ambiguous plants.
+(def- replace-one! ((name str) (text str) (old str) (new str)) -> str
+  (let* ((at (string-find text old 0)) (next (+ at (len old))))
+    (if (or (< at 0) (>= (string-find text old next) 0)) (error (cat "ambiguous or missing mutation: " name))
+      (cat (sub text 0 at) new (sub text next (len text))))))
+
+;; Pass only private directories/files to the compiler and cap each child process.
+(def- compile! ((dir str) (label str) (dest str)) -> any !exec
+  (expect-zero! (cat "compile " label)
+    (sh/exec-cmd (list "timeout" "60" "./build/alien" "-O1" "--lib-dir" "lib" "--lib-dir" dir
+                        "--lib-dir" "ext/ml/kernels/emit_llm_mods" "--file" "tests/ml/rt_aln/cuda/cuda_featprep_interact_test.aln"
+                        "--caps" "io,actors,net" "--out-elf" dest) "")))
+
+;; PID isolation is a requirement, not a fallback to running a faulty binary unisolated.
+(def- sandbox () -> (list str)
+  '("unshare" "--user" "--map-current-user" "--pid" "--fork" "--mount-proc" "--kill-child" "--" "timeout" "60"))
+
+;; Copy sole module candidates for deterministic import resolution; never touch the working tree.
+(def- copy-modules! ((dir str) (mods (list str))) -> any (!fs !fs-ro)
+  (if (null mods) nil
+    (let* ((file (cat "recprep_" (car mods) ".aln")) (src (cat "ext/ml/rt_aln/cuda_featprep_interact/" file)))
+      (write-file (sh/path-join dir file) (read-file src))
+      (copy-modules! dir (cdr mods)))))
+
+;; A verified kill must run a compiled ELF and exit 1 at the specific named assertion.
+(def- run-mutants! ((dir str) (rows (list any)) (killed i64)) -> i64 (!fs !fs-ro !exec !io)
+  (if (null rows) killed
+    (let* ((row (car rows)) (name (car row)) (file (cat "recprep_" (nth 1 row) ".aln"))
+           (path (sh/path-join dir file)) (original (read-file path)) (bin (sh/path-join dir name)))
+      (write-file path (replace-one! name original (nth 2 row) (nth 3 row)))
+      (compile! dir name bin)
+      (write-file path original)
+      (let* ((r (sh/exec-cmd (append (sandbox) (list bin)) ""))
+             (expected (cat "FPI_ASSERT " (nth 4 row) " expected ")))
+        (if (and (= (at r 0) 1) (>= (string-find (at r 2) expected 0) 0))
+          (let ((n (+ killed 1)))
+            (print (cat "[KILLED] " name ": " (nth 4 row)))
+            (run-mutants! dir (cdr rows) n))
+          (error (cat name " was not killed by " expected ": rc=" (str (at r 0)) " " (at r 1) (at r 2))))))))
+
+;; Preflight shell boundaries and verify a clean control before planting faults.
+(def xa-cli-main () -> i64 (!fs !fs-ro !exec !io !try)
+  (if (not (sh/which "timeout")) (error "timeout is required for the mutation replay") nil)
+  (if (not (sh/which "unshare")) (error "unshare is required for the mutation replay") nil)
+  (if (not (sh/which "true")) (error "true is required to preflight the mutation sandbox") nil)
+  (expect-zero! "mutation sandbox" (sh/exec-cmd (append (sandbox) '("true")) ""))
+  (sh/with-temp-dir "alien-fpi-mutations" (lambda (dir)
+    (copy-modules! dir '("buffer" "driver" "dense" "feat" "hash" "interact" "lists" "ptx"))
+    (let ((bin (sh/path-join dir "baseline")))
+      (compile! dir "baseline" bin)
+      (let ((r (expect-zero! "baseline" (sh/exec-cmd (append (sandbox) (list bin)) ""))))
+        (if (< (string-find (at r 1) "[PASS] CUDA feature prep and interaction:" 0) 0)
+          (error "baseline emitted no pass marker") nil)))
+    (let ((killed (run-mutants! dir (mutations) 0)))
+      (if (< killed 25) (error "fewer than 25 compiled mutants killed") nil)
+      (print (cat "[PASS] CUDA feature prep and interaction: " (str killed) " compiled mutants killed"))
+      0))))

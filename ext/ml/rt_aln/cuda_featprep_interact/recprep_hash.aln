@@ -1,0 +1,158 @@
+;;; Pure-Alien RecSys CPU feature hashes for the Phase-3 router/native driver core.
+;;; All arithmetic in the mixers is modulo 2^32 or 2^64, independently of Alien's exact integers.
+(module recprep_hash
+  (import recprep_buffer :as b)
+  (import recprep_driver :as r)
+  (export hash-algorithm hash-data hash-ids hash-bytes hash-cross mix64 valid-offsets?)
+
+  ;; C's wire names constrain both Murmur algorithms to a 32-bit seed.
+  (def hash-algorithm ((name str) (seed int)) -> i64
+    (cond ((equal name "xxh64") 2)
+          ((> seed 4294967295) -1)
+          ((equal name "murmur32") 0)
+          ((equal name "murmur128") 1)
+          (t -1)))
+
+  ;; Little-endian word for short tails, with no read past the string boundary.
+  (def- tail-word ((buf b/Buffer) (i i64) (end i64) (shift i64) (acc int)) -> int
+    (if (= i end) acc
+      (tail-word buf (+ i 1) end (+ shift 8) (u64-or acc (u64-shl (b/read-byte buf i) shift)))))
+
+  ;; Murmur3 low 32 bits after converting from modulo-64 arithmetic.
+  (def- low32 ((x int)) -> int (u64-and x 4294967295))
+
+  ;; Bit rotation in one 32-bit lane.
+  (def- rot32 ((x int) (n i64)) -> int (low32 (u64-or (u64-shl x n) (u64-shr x (- 32 n)))))
+
+  ;; Murmur3 x86-32 key mixer.
+  (def- m32-key ((x int)) -> int (low32 (u64* (rot32 (low32 (u64* x 3432918353)) 15) 461845907)))
+
+  ;; Consume one full 4-byte Murmur3 block.
+  (def- m32-block ((h int) (x int)) -> int (low32 (+ (* 5 (rot32 (u64-xor h (m32-key x)) 13)) 3864292196)))
+
+  ;; Murmur3 x86-32 avalanche, returning a zero-extended word.
+  (def- m32-final ((h int)) -> int
+    (let* ((a (low32 (u64* (u64-xor h (u64-shr h 16)) 2246822507)))
+           (b (low32 (u64* (u64-xor a (u64-shr a 13)) 3266489909))))
+      (u64-xor b (u64-shr b 16))))
+
+  ;; Native Murmur3 fmix64, also the vocab table's hash function.
+  (def mix64 ((h int)) -> int
+    (let* ((a (u64* (u64-xor h (u64-shr h 33)) 18397679294719823053))
+           (b (u64* (u64-xor a (u64-shr a 33)) 14181476777654086739)))
+      (u64-xor b (u64-shr b 33))))
+
+  ;; Murmur3 x64-128 first lane mixer.
+  (def- m128-a ((x int)) -> int (u64* (u64-rotl (u64* x 9782798678568883157) 31) 5545529020109919103))
+
+  ;; Murmur3 x64-128 second lane mixer.
+  (def- m128-b ((x int)) -> int (u64* (u64-rotl (u64* x 5545529020109919103) 33) 9782798678568883157))
+
+  ;; Native returns the lower 64 bits of the 128-bit hash.
+  (def- m128-final ((a int) (b int) (n i64)) -> int
+    (let* ((bx (u64-xor b n)) (ax (u64+ (u64-xor a n) bx)))
+      (u64+ (mix64 ax) (mix64 (u64+ bx ax)))))
+
+  ;; xxHash's rolling lane update.
+  (def- xround ((h int) (x int)) -> int
+    (u64* (u64-rotl (u64+ h (u64* x 14029467366897019727)) 31) 11400714785074694791))
+
+  ;; Consume one full 8-byte xxHash word outside the 32-byte stripe path.
+  (def- xword ((h int) (x int)) -> int
+    (u64+ (u64* (u64-rotl (u64-xor h (xround 0 x)) 27) 11400714785074694791) 9650029242287828579))
+
+  ;; xxHash64 avalanche, returning the entire unsigned word.
+  (def- xfinal ((h int)) -> int
+    (let* ((a (u64* (u64-xor h (u64-shr h 33)) 14029467366897019727))
+           (b (u64* (u64-xor a (u64-shr a 29)) 1609587929392839161)))
+      (u64-xor b (u64-shr b 32))))
+
+  ;; Hash the fixed eight little-endian bytes of one ID.
+  (def hash-data ((alg i64) (x int) (seed int)) -> int
+    (case alg
+      ((0) (m32-final (u64-xor 8 (m32-block (m32-block (low32 seed) (low32 x)) (u64-shr x 32)))))
+      ((1) (m128-final (u64-xor seed (m128-a x)) seed 8))
+      (else (xfinal (xword (u64+ seed 2870177450012600269) x)))))
+
+  ;; Consume all complete 4-byte blocks before mixing the byte tail.
+  (def- m32-bytes ((buf b/Buffer) (i i64) (end i64) (n i64) (h int)) -> int
+    (if (>= (- end i) 4)
+      (m32-bytes buf (+ i 4) end n (m32-block h (b/read-u32 buf i)))
+      (m32-final (u64-xor (u64-xor h (m32-key (tail-word buf i end 0 0))) (low32 n)))))
+
+  ;; Consume full 16-byte blocks and mix the two parts of the final short block.
+  (def- m128-bytes ((buf b/Buffer) (i i64) (end i64) (n i64) (a int) (b int)) -> int
+    (if (>= (- end i) 16)
+      (let* ((a1 (u64+ (u64* (u64+ (u64-rotl (u64-xor a (m128-a (b/read-u64 buf i))) 27) b) 5) 1390208809))
+             (b1 (u64+ (u64* (u64+ (u64-rotl (u64-xor b (m128-b (b/read-u64 buf (+ i 8)))) 31) a1) 5) 944331445)))
+        (m128-bytes buf (+ i 16) end n a1 b1))
+      (let ((mid (r/imin end (+ i 8))))
+        (m128-final (u64-xor a (m128-a (tail-word buf i mid 0 0)))
+                    (u64-xor b (m128-b (tail-word buf mid end 0 0))) n))))
+
+  ;; Fold one stripe lane into the combined xxHash accumulator.
+  (def- xmerge ((h int) (v int)) -> int (u64+ (u64* (u64-xor h (xround 0 v)) 11400714785074694791) 9650029242287828579))
+
+  ;; Handle the 8-, 4-, then 1-byte xxHash suffix without padding.
+  (def- xx-tail ((buf b/Buffer) (i i64) (end i64) (h int) (four bool)) -> int
+    (cond
+      ((>= (- end i) 8) (xx-tail buf (+ i 8) end (xword h (b/read-u64 buf i)) four))
+      ((and four (>= (- end i) 4))
+       (xx-tail buf (+ i 4) end (u64+ (u64* (u64-rotl (u64-xor h (u64* (b/read-u32 buf i) 11400714785074694791)) 23)
+                                            14029467366897019727) 1609587929392839161) nil))
+      ((< i end) (xx-tail buf (+ i 1) end (u64* (u64-rotl (u64-xor h (u64* (b/read-byte buf i) 2870177450012600261)) 11)
+                                               11400714785074694791) nil))
+      (t (xfinal h))))
+
+  ;; Consume four independent xxHash lanes per stripe and merge them before tail processing.
+  (def- xx-stripes ((buf b/Buffer) (i i64) (end i64) (n i64) (a int) (b int) (c int) (d int)) -> int
+    (if (>= (- end i) 32)
+      (xx-stripes buf (+ i 32) end n (xround a (b/read-u64 buf i)) (xround b (b/read-u64 buf (+ i 8)))
+                                     (xround c (b/read-u64 buf (+ i 16))) (xround d (b/read-u64 buf (+ i 24))))
+      (let ((h (u64+ (u64+ (u64-rotl a 1) (u64-rotl b 7)) (u64+ (u64-rotl c 12) (u64-rotl d 18)))))
+        (xx-tail buf i end (u64+ (xmerge (xmerge (xmerge (xmerge h a) b) c) d) n) t))))
+
+  ;; Select the native algorithm over the requested byte range.
+  (def- hash-range ((alg i64) (buf b/Buffer) (start i64) (end i64) (seed int)) -> int
+    (let ((n (- end start)))
+      (case alg
+        ((0) (m32-bytes buf start end n (low32 seed)))
+        ((1) (m128-bytes buf start end n seed seed))
+        (else (if (< n 32) (xx-tail buf start end (u64+ (u64+ seed 2870177450012600261) n) t)
+                (xx-stripes buf start end n (u64+ (u64+ seed 11400714785074694791) 14029467366897019727)
+                            (u64+ seed 14029467366897019727) seed (u64- seed 11400714785074694791)))))))
+
+  ;; Unsigned modulo for bucketization; 0 buckets returns the unreduced hash bits.
+  (def- bucket ((h int) (n int)) -> int (if (= n 0) h (u64-rem h n)))
+
+  ;; Vectorized layout without any host-endian assumptions.
+  (def hash-ids ((alg i64) (seed int) (buckets int) (ids b/Buffer) (i i64) (n i64) (out b/Buffer)) -> b/Buffer
+    (if (= i n) out
+      (hash-ids alg seed buckets ids (+ i 1) n
+        (b/write-u64 out (* 8 i) (bucket (hash-data alg (r/read-word ids i) seed) buckets)))))
+
+  ;; Adjacent offsets represent each string, including empty strings.
+  (def hash-bytes ((alg i64) (seed int) (buckets int) (offs b/Buffer) (data b/Buffer) (i i64) (n i64) (out b/Buffer)) -> b/Buffer
+    (if (= i n) out
+      (hash-bytes alg seed buckets offs data (+ i 1) n
+        (b/write-u64 out (* 8 i) (bucket (hash-range alg data (r/read-offset offs i) (r/read-offset offs (+ i 1)) seed) buckets)))))
+
+  ;; Fold two or three row IDs as consecutive xxHash words, not independent seeds.
+  (def- cross-word ((ids (list b/Buffer)) (i i64) (h int)) -> int
+    (if (null ids) (xfinal h) (cross-word (cdr ids) i (xword h (r/read-word (car ids) i)))))
+
+  ;; Hash each row of independent ID columns.
+  (def hash-cross ((seed int) (buckets int) (ids (list b/Buffer)) (arity i64) (i i64) (n i64) (out b/Buffer)) -> b/Buffer
+    (if (= i n) out
+      (hash-cross seed buckets ids arity (+ i 1) n
+        (b/write-u64 out (* 8 i) (bucket (cross-word ids i (u64+ seed (+ 2870177450012600261 (* arity 8)))) buckets)))))
+
+  ;; Native jagged offsets are monotonic, end exactly at the values length and can repeat.
+  (def- offsets-increasing? ((buf b/Buffer) (i i64) (n i64) (limit i64) (last i64)) -> bool
+    (if (= i n) t
+      (let ((v (r/read-word buf i))) (and (>= v last) (<= v limit) (offsets-increasing? buf (+ i 1) n limit (r/small-count v))))))
+
+  ;; Caller checks dtype before obtaining a readable buffer.
+  (def valid-offsets? ((buf b/Buffer) (n i64) (limit i64)) -> bool
+    (and (> n 0) (= (r/read-word buf 0) 0) (= (r/read-word buf (- n 1)) limit)
+         (offsets-increasing? buf 1 n limit 0))))

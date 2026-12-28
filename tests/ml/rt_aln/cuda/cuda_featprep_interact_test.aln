@@ -1,0 +1,511 @@
+;;; Runner: alien-run
+;;; Strict CPU C-oracle and CUDA driver-tape checks for the Phase-3 RecSys runtime core.
+(import recprep_driver :as r)
+(import recprep_buffer :as b)
+(import recprep_feat :as f)
+(import recprep_interact :as i)
+(import recprep_ptx :as p)
+(import cuda_featprep_interact_oracle :as o)
+
+;; Actor-backed adapter; no foreign effects or closures are stored by the production core.
+(struct Mock (pid any))
+
+;; Synchronous mock request.
+(def- ask ((m Mock) (op sym) (arg any)) -> any (!actors !net)
+  (send (mock-pid m) (list (self) op arg))
+  (recv))
+
+;; On mismatch, raise at the caller, not in the actor; no test can silently ignore a failure.
+(def- check! ((m Mock) (name str) (got any) (want any)) -> bool (!actors !net)
+  (if (equal got want) (ask m 'pass nil)
+    (error (cat "FPI_ASSERT " name " expected " (format-sexp want) " got " (format-sexp got)))))
+
+;; Convert raw bytes to the same lower-case hex format as the C recorder.
+(def- hex-loop ((raw str) (idx i64) (out !strbuf)) -> str
+  (if (= idx (len raw)) (strbuf-to-str out)
+    (let* ((h "0123456789abcdef") (b (byte raw idx)))
+      (hex-loop raw (+ idx 1)
+        (strbuf-push-byte! (strbuf-push-byte! out (byte h (fxshr b 4))) (byte h (fxand b 15)))))))
+
+;; Hex for just one raw CUDA parameter, retaining boundaries between params.
+(def- hex-words ((words (list str))) -> (list str)
+  (if (null words) nil (cons (hex-loop (car words) 0 (strbuf-new 16)) (hex-words (cdr words)))))
+
+;; Hex for one nonnegative u8 stream value in this fixture.
+(def- stream-text ((n int)) -> str
+  (if (and (>= n 0) (<= n 255)) (cat "0x" (hex-loop (bytes-byte n) 0 (strbuf-new 2))) (str n)))
+
+;; Convert every vector element to decimal without dropping extra or missing axes.
+(def- axis-fields ((xs (vec i64)) (idx i64)) -> (list str)
+  (if (= idx (len xs)) nil (cons (str (at xs idx)) (axis-fields xs (+ idx 1)))))
+
+;; Format all grid and block axes for the tape.
+(def- axes ((xs (vec i64))) -> str (string-join (axis-fields xs 0) ","))
+
+;; Kernel identity, geometry, owning stream and parameters as in the C recorder.
+(def- launch-event ((v r/Launch)) -> str
+  (cat "launch:" (r/launch-name v) "," (axes (r/launch-grid v)) "," (axes (r/launch-block v)) ","
+       (str (r/launch-shared v)) "," (stream-text (r/launch-stream v)) ":"
+       (string-join (hex-words (r/launch-params v)) ",")))
+
+;; Trait methods forward only explicit, typed driver operations to the mock.
+(impl (r/RecPrepDriver Mock (!actors !net))
+  (def rec-state ((m Mock)) -> r/Session (!actors !net) (ask m 'state nil))
+  (def rec-slot ((m Mock) (h int)) -> (? r/Tensor) (!actors !net) (ask m 'slot h))
+  (def rec-host-alloc ((m Mock) (dt i64) (n i64) (zero bool)) -> any (!actors !net) (ask m 'host-alloc (vec dt n zero)))
+  (def rec-host-read ((m Mock) (s r/Tensor)) -> b/Buffer (!actors !net) (ask m 'read (r/tensor-handle s)))
+  (def rec-host-daz? ((m Mock)) -> bool (!actors !net) (ask m 'daz nil))
+  (def rec-host-write ((m Mock) (h int) (data b/Buffer) (vocab bool)) -> bool (!actors !net) (ask m 'write (vec h data vocab)))
+  (def rec-host-free ((m Mock) (h int)) -> bool (!actors !net) (ask m 'host-free h))
+  (def rec-cu-capture-state ((m Mock) (stream int)) -> i64 (!actors !net) (ask m 'capture stream))
+  (def rec-cu-load ((m Mock) (name sym)) -> i64 (!actors !net) (ask m 'load name))
+  (def rec-cu-alloc ((m Mock) (dt i64) (n i64) (bytes i64) (stream int)) -> any (!actors !net) (ask m 'alloc (vec dt n bytes stream)))
+  (def rec-cu-free ((m Mock) (s r/Tensor) (stream int)) -> i64 (!actors !net)
+    (ask m 'free (vec (r/tensor-handle s) (r/tensor-pointer s) stream)))
+  (def rec-cu-copy ((m Mock) (dst int) (src int) (n i64) (stream int)) -> i64 (!actors !net) (ask m 'copy (vec dst src n stream)))
+  (def rec-cu-launch ((m Mock) (v r/Launch)) -> i64 (!actors !net) (ask m 'launch (launch-event v)))
+  (def rec-cu-stream-sync ((m Mock) (stream int)) -> i64 (!actors !net) (ask m 'stream-sync stream))
+  (def rec-cu-ctx-sync ((m Mock)) -> i64 (!actors !net) (ask m 'ctx-sync nil))
+  (def rec-cu-abandon ((m Mock) (s any) (poison i64)) -> bool (!actors !net)
+    (ask m 'abandon (vec (if s (r/tensor-handle s) 0) poison))))
+
+;; Record one driver call without discarding or reordering any prior call.
+(def- record ((st any) (event any) (reply any)) -> any
+  (cons (put st 'tape (cons event (get-or st 'tape nil))) reply))
+
+;; Mock host allocation leaves a provisional live slot; writes check extent and type metadata.
+(def- host-mock ((st any) (op sym) (a any)) -> any
+  (let ((slots (get-or st 'slots (map))) (data (get-or st 'data (map))))
+    (case op
+      (slot (cons (put st 'lookups (+ 1 (get-or st 'lookups 0))) (get-or slots a nil)))
+      (host-alloc
+        (let* ((h (+ 1 (get-or st 'next 100))) (dt (at a 0)) (n (at a 1)))
+          (if (get-or st 'host-oom nil) (record st (list 'host-oom dt n) 0)
+            (record (put (put (put st 'next h) 'slots (put slots h (r/make-tensor h dt n nil 0 nil nil)))
+                         'data (put data h (b/buffer-zero (* n (r/dtype-size dt)))))
+                    (list 'host-alloc h dt n (at a 2)) h))))
+      (read (cons st (get-or data a nil)))
+      (daz (cons st (get-or st 'daz nil)))
+      (write
+        (let* ((h (at a 0)) (v (at a 1)) (vocab (at a 2)) (s (get-or slots h nil)))
+          (if (and s (= (b/buffer-size v) (* (r/dtype-size (r/tensor-dtype s)) (r/tensor-numel s))))
+            (record (put (put st 'data (put data h v)) 'slots
+                         (put slots h (r/make-tensor h (r/tensor-dtype s) (r/tensor-numel s) nil 0 vocab nil)))
+                    (list 'write h (b/buffer-size v) vocab) t)
+            (record st (list 'bad-write h) nil))))
+      (host-free (record (put (put st 'slots (del slots a)) 'data (del data a)) (list 'host-free a) (has slots a)))
+      (else (cons st nil)))))
+
+;; Implement an exact ordered mock tape with per-operation injected native status codes.
+(def- cuda-mock ((st any) (op sym) (a any)) -> any
+  (let* ((statuses (get-or st 'status (map))) (rc (get-or statuses op 0)))
+    (case op
+      (capture (record st (list 'capture a) rc))
+      (load (record st (list 'load a) rc))
+      (alloc
+        (let* ((dt (at a 0)) (n (at a 1)) (sz (at a 2))
+               (p (get-or st 'out-address (if (= sz 256) -256 10376293541461623040)))
+               (h (get-or st 'out-handle 80)) (slot (r/make-tensor h dt n t p nil nil)))
+          (record (if (= rc 0) (put st 'device slot) st)
+            (list (cat "alloc:" (str dt) "," (str n) "," (str sz)) (at a 3))
+            (cons rc (if (= rc 0) slot nil)))))
+      (launch (record st a rc))
+      (copy (record st (list 'copy (at a 0) (at a 1) (at a 2) (at a 3)) rc))
+      (free (record (if (= rc 0) (put st 'device nil) st) (list 'free (at a 0) (at a 1) (at a 2)) rc))
+      (stream-sync (record st (list 'stream-sync a) rc))
+      (ctx-sync (record st '(ctx-sync) rc))
+      (abandon (cons (put (put st 'abandoned (at a 0)) 'poison (at a 1)) t))
+      (else (record st (list 'unexpected op a) 1)))))
+
+;; Actor steers test-only control messages separately from production driver calls.
+(def- mock-loop ((st any) (checks i64)) -> any !actors
+  (let* ((m (recv)) (sender (car m)) (op (cadr m)) (a (nth 2 m)))
+    (case op
+      (pass (send sender t) (mock-loop st (+ checks 1)))
+      (reset (send sender t) (mock-loop a checks))
+      (set (send sender t) (mock-loop (put st (car a) (cdr a)) checks))
+      (field (send sender (get-or st a nil)) (mock-loop st checks))
+      (summary (send sender checks))
+      (state (send sender (r/make-session (get-or st 'backend 'cpu) (get-or st 'stream 55) (get-or st 'poison 0)))
+             (mock-loop st checks))
+      (else (let ((answer (if (member op '(slot host-alloc read daz write host-free)) (host-mock st op a) (cuda-mock st op a))))
+              (send sender (cdr answer))
+              (mock-loop (car answer) checks))))))
+
+;; Set runtime adapter fixture state, not a driver call.
+(def- set-field! ((m Mock) (key sym) (v any)) -> bool (!actors !net) (ask m 'set (cons key v)))
+
+;; Status vectors retain both wire and underlying errors.
+(def- diagnostic ((result any)) -> str
+  (if (r/succeeded? result) "OK" (let ((e (r/value result))) (cat (at e 0) ":" (at e 1)))))
+
+;; Encode only the published extent, including partially used final pages.
+(def- hex-buffer ((data b/Buffer) (idx i64) (out !strbuf)) -> str
+  (if (= idx (b/buffer-size data)) (strbuf-to-str out)
+    (let* ((h "0123456789abcdef") (v (b/read-byte data idx)))
+      (hex-buffer data (+ idx 1)
+        (strbuf-push-byte! (strbuf-push-byte! out (byte h (fxshr v 4))) (byte h (fxand v 15)))))))
+
+;; Compare every result byte plus exact dtype and element metadata to the native snapshot.
+(def- cpu-result! ((m Mock) (name str) (result any)) -> any (!actors !net)
+  (let* ((want (get-or (o/oracle-data) name nil))
+         (got (if (not (r/succeeded? result)) (diagnostic result)
+                (let* ((h (r/value result)) (s (ask m 'slot h)) (d (r/rec-host-read m s)))
+                  (cat "dt:" (str (r/tensor-dtype s)) ",n:" (str (r/tensor-numel s)) ":" (hex-buffer d 0 (strbuf-new 32)))))))
+    (check! m name got want)
+    (r/value result)))
+
+;; Run a batch feature fixture. The oracle supplies the result, not the test's operation path.
+(def- feat! ((m Mock) (rs (vec int)) (name str) (verb str) (args (list str))) -> any (!actors !net)
+  (cpu-result! m name (f/feature-exec m t rs verb args)))
+
+;; Encode source arrays in their wire element width, not as host-native boxed numbers.
+(def- raw32 ((xs (list i64))) -> str (if (null xs) "" (cat (bytes-u32 (car xs)) (raw32 (cdr xs)))))
+(def- raw64 ((xs (list int))) -> str (if (null xs) "" (cat (bytes-u64 (car xs)) (raw64 (cdr xs)))))
+(def- floats32 ((xs (list f64))) -> str
+  (if (null xs) "" (cat (bytes-u32 (f64->f32-bits (car xs))) (floats32 (cdr xs)))))
+(def- floats64 ((xs (list f64))) -> str
+  (if (null xs) "" (cat (bytes-u64 (f64->bits (car xs))) (floats64 (cdr xs)))))
+
+;; Populate a host data fixture entry with byte-accurate metadata.
+(def- host-entry ((acc any) (h int) (dt i64) (raw str)) -> any
+  (let* ((n (len raw)) (slots (car acc)) (data (cdr acc)))
+    (cons (put slots h (r/make-tensor h dt (/ n (r/dtype-size dt)) nil 0 nil nil))
+          (put data h (b/buffer-from-vector (u8-vec-copy-str (u8-vec-make n 0) 0 raw))))))
+
+;; Multiple Welford chunks with nonfinite holes and nontrivial fractional merge.
+(def- chunk-input ((idx i64) (out !u8-vec)) -> u8-vec
+  (if (= idx 4101) out
+    (chunk-input (+ idx 1) (u8-vec-set-u32 out (* idx 4)
+      (if (= (mod idx 9) 0) 2139095040 (f64->f32-bits (f64* (f64 (- (mod idx 13) 6)) 0.125)))))))
+
+;; CPU host state uses the same values as the standalone C oracle.
+(def- cpu-inputs () -> any
+  (let* ((s0 (host-entry (cons (map) (map)) 10 4 (raw64 '(-1 5 5 7 0 -9223372036854775808))))
+         (s1 (host-entry (host-entry s0 11 4 (raw64 '(0 0 34 38))) 12 9 "0123456789abcdefghijklmnopqrstuvwxyz!?"))
+         (s2 (host-entry (host-entry s1 13 4 (raw64 '(1 3 6 1 5 4))) 14 0 (raw32 '(3225419776 0 1065353216 1065353216 1088421888 2139095040))))
+         (s3 (host-entry (host-entry s2 15 1 (floats64 '(2.0 -2.0 4.0 1.0 1.0 1.0 2.0 0.1 2.0 -2.0 4.0 0.0 2.0 -1.0 4.0 0.1)))
+                         16 4 (raw64 '(0 4 4 6))))
+         (s4 (host-entry s3 18 4 (raw64 '(-3 -2 -1 0 1 2 3 -3 -2 -1 0 1 2 3 -3 -2 -1 0 1 2 3
+                                          -3 -2 -1 0 1 2 3 -3 -2 -1 0 1 2 3 -3 -2 -1 0 1 2 3))))
+         (s5 (host-entry (host-entry s4 19 4 (raw64 '(0 21 42))) 21 0 (raw32 '(1 2147483649 0 2147483648 2143289345 1065353216 3212836864))))
+         (s6 (host-entry s5 22 1 (floats64 (list 0.0 -1.0 1.0 0.0 1.0 (bits->f64 18442240474082181119) 0.0 0.5))))
+         (s7 (host-entry (host-entry s6 23 1 (floats64 '(0.0 -1.0 1.0 0.0 4.0 0.0 1.0 0.5 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+                         24 4 (raw64 '(1 2 3 4 5 -1))))
+         (s8 (host-entry (host-entry s7 30 0 (floats32 '(1.0 2.0 -4.0 8.0))) 31 0 (floats32 '(3.0 4.0 5.0 6.0 3.0 1.0 2.0 0.5))))
+         (s9 (host-entry s8 32 0 (floats32 '(2.0 3.0 4.0 5.0 6.0 -1.0 2.0 3.0 -4.0 7.0))))
+         (s10 (host-entry (host-entry s9 33 0 (floats32 '(1.0 1.0 1.0 1.0))) 34 0
+                          (floats32 '(16777216.0 1.0 -16777216.0 2.0 1.0 0.0 0.0 0.0))))
+         (s11 (host-entry s10 35 0 (raw32 '(2147483648 2139099700 2143354879 4660)))))
+    (map 'slots (put (car s11) 20 (r/make-tensor 20 0 4101 nil 0 nil nil))
+         'data (put (cdr s11) 20 (b/buffer-from-vector (chunk-input 0 (u8-vec-make 16404 0)))))))
+
+;; Run every input form in the hash family, including wide unsigned seeds and byte stripes/tails.
+(def- cpu-hashes! ((m Mock) (rs (vec int))) -> any (!actors !net)
+  (feat! m rs "ids-mur32" "HASH_IDS" '("murmur32" "13" "r:0"))
+  (feat! m rs "ids-mur128" "HASH_IDS" '("murmur128" "13" "r:0"))
+  (feat! m rs "ids-xxh64" "HASH_IDS" '("xxh64" "18446744073709551615" "r:0"))
+  (feat! m rs "bytes-mur32" "HASH_BYTES" '("murmur32" "13" "r:1" "r:2"))
+  (feat! m rs "bytes-mur128" "HASH_BYTES" '("murmur128" "13" "r:1" "r:2"))
+  (feat! m rs "bytes-xxh64" "HASH_BYTES" '("xxh64" "13" "r:1" "r:2"))
+  (feat! m rs "hash-bad-offset" "HASH_BYTES" '("xxh64" "0" "r:6" "r:2"))
+  (feat! m rs "hash-bad-offset-ref-first" "HASH_BYTES" '("xxh64" "0" "r:4" "h:2"))
+  (feat! m rs "buckets-id" "HASH_BUCKET" '("murmur32" "13" "155" "r:0"))
+  (feat! m rs "buckets-bytes" "HASH_BUCKET" '("xxh64" "13" "151" "r:1" "r:2"))
+  (feat! m rs "cross-2" "HASHED_CROSS" '("13" "251" "r:0" "r:3"))
+  (feat! m rs "cross-3" "HASHED_CROSS" '("13" "251" "r:0" "r:3" "r:0"))
+  (feat! m rs "bad-seed-before-bucket" "HASH_BUCKET" '("murmur128" "4294967296" "0" "r:0"))
+  (feat! m rs "bad-bucket-before-handle" "HASH_BUCKET" '("murmur32" "1" "18446744073709551615" "h:2"))
+  (feat! m rs "bad-reg" "HASH_IDS" '("xxh64" "0" "r:7"))
+  (feat! m rs "bad-handle" "HASH_IDS" '("xxh64" "0" "h:2")))
+
+;; Dense columns, both normalization modes, quantile ranks, config precedence and Welford chunks.
+(def- cpu-dense! ((m Mock) (rs (vec int))) -> any (!actors !net)
+  (feat! m rs "dense" "DENSE_TRANSFORM" '("r:5" "r:4" "r:4"))
+  (feat! m rs "stats" "DENSE_STATS" '("r:4"))
+  (feat! m rs "quantiles" "QUANTILE_BOUNDARIES" '("r:4" "4"))
+  (feat! m rs "quantiles-big" "QUANTILE_BOUNDARIES" '("r:4" "99"))
+  (feat! m rs "quantiles-bad" "QUANTILE_BOUNDARIES" '("h:2" "0"))
+  (feat! m rs "stats-chunk" "DENSE_STATS" '("r:10"))
+  (feat! m rs "quant-long" "QUANTILE_BOUNDARIES" '("r:10" "17"))
+  (feat! m rs "quant-subnormal" "QUANTILE_BOUNDARIES" '("r:11" "12"))
+  (set-field! m 'daz t)
+  (feat! m rs "quant-daz" "QUANTILE_BOUNDARIES" '("r:11" "12"))
+  (set-field! m 'daz nil)
+  (set-field! m 'tape nil)
+  (feat! m rs "dense-overflow" "DENSE_TRANSFORM" '("r:12" "r:4"))
+  (let ((h (ask m 'field 'next)))
+    (check! m "dense-overflow-rollback" (reverse (ask m 'field 'tape)) (list (list 'host-alloc h 0 6 nil) (list 'host-free h))))
+  (feat! m rs "dense-config-first" "DENSE_TRANSFORM" '("r:13" "r:4" "h:2")))
+
+;; Checked host input staging and byte-for-byte legacy results.
+(def- cpu-cases! ((m Mock)) -> any (!actors !net)
+  (ask m 'reset (cpu-inputs))
+  (let ((base (vec 10 11 12 13 14 15 16)))
+    (feat! m base "load" "LOAD_FEATURE" '("f32" "2" "0000803F000000C0"))
+    (feat! m base "load-empty" "LOAD_FEATURE" '("u8" "0"))
+    (set-field! m 'tape nil)
+    (feat! m base "load-bad-byte" "LOAD_FEATURE" '("u8" "1" "g4"))
+    (let ((h (ask m 'field 'next)))
+      (check! m "load-byte-rollback" (reverse (ask m 'field 'tape)) (list (list 'host-alloc h 9 1 nil) (list 'host-free h))))
+    (feat! m base "load-len" "LOAD_FEATURE" '("i64" "1" "00"))
+    (feat! m base "load-too-large" "LOAD_FEATURE" '("i64" "513" "00"))
+    (cpu-result! m "load-no-batch" (f/feature-exec m nil (vec) "LOAD_FEATURE" '("u8" "0")))
+    (cpu-hashes! m base)
+    (let* ((h (feat! m base "vocab-build" "VOCAB_BUILD" '("r:0" "r:3" "3")))
+           (rs (vec 10 11 12 13 14 15 16 h 18 19 20 21 22 23 24)))
+      (feat! m rs "vocab-remap" "VOCAB_REMAP" '("r:0" "r:7" "17" "5"))
+      (feat! m rs "vocab-not-tagged" "VOCAB_REMAP" '("r:0" "r:0" "17" "5"))
+      (feat! m rs "vocab-negative" "VOCAB_BUILD" '("r:0" "r:14" "9"))
+      (feat! m rs "vocab-no-counts" "VOCAB_BUILD" '("r:0" "none" "2"))
+      (feat! m rs "slice-first" "LIST_SLICE" '("r:0" "r:6" "3" "0" "1"))
+      (feat! m rs "slice-last" "LIST_SLICE" '("r:0" "r:6" "2" "1" "0"))
+      (feat! m rs "slice-zero" "LIST_SLICE" '("r:0" "r:6" "0" "1" "1"))
+      (feat! m rs "slice-hash-dedup" "LIST_SLICE" '("r:8" "r:9" "21" "0" "1"))
+      (cpu-dense! m rs))
+    (cpu-result! m "fwd" (i/interact-fwd m 30 31 2 2 2))
+    (cpu-result! m "bwd" (i/interact-bwd m 32 30 31 2 2 2))
+    (cpu-result! m "dot-d0" (i/interact-fwd m 30 31 2 2 0))
+    (cpu-result! m "dot-dtype" (i/interact-fwd m 10 31 -1 2 2))
+    (cpu-result! m "dot-range" (i/interact-fwd m 30 31 3 2 2))
+    (cpu-result! m "dot-overflow" (i/interact-bwd m 32 30 31 2 9223372036854775807 0))
+    (cpu-result! m "dot-stale" (i/interact-bwd m 2 30 31 -1 2 2))
+    (cpu-result! m "dot-rounding-order" (i/interact-fwd m 33 34 1 2 4))
+    (cpu-result! m "dot-grad-passthrough-bits" (i/interact-bwd m 35 33 34 1 0 4))
+    (let ((slots (ask m 'field 'slots)))
+      (set-field! m 'slots (put slots 31 (r/make-tensor 31 0 8 t 33 nil nil)))
+      (cpu-result! m "dot-backend-first" (i/interact-bwd m 2 30 31 -1 2 2))
+      (set-field! m 'slots slots))
+    (set-field! m 'host-oom t)
+    (cpu-result! m "dot-alloc" (i/interact-fwd m 30 31 2 2 2))
+    (feat! m base "feat-alloc" "HASH_IDS" '("xxh64" "1" "r:0"))
+    (set-field! m 'backend 'cuda)
+    (cpu-result! m "feat-cuda" (f/feature-exec m nil (vec) "LOAD_FEATURE" '("f32" "-1")))))
+
+;; Exact wire diagnostic shared by the interaction and feature reference checks.
+(def- mmap-diagnostic () -> str
+  "ERR_INVALID_ARG:mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD")
+
+;; Use valid backing bytes even for mmap metadata, so a missing guard fails at the assertion.
+(def- feature-ref-rejections! ((m Mock)) -> any (!actors !net)
+  (let ((s (host-entry (cons (map) (map)) 10 4 (raw64 '(0)))))
+    (ask m 'reset (map 'slots (put (car s) 10 (r/make-tensor 10 4 1 nil 0 nil t)) 'data (cdr s)))
+    (check! m "feature-mmap-refused"
+      (diagnostic (f/feature-exec m t (vec 10) "HASH_IDS" '("xxh64" "0" "r:0"))) (mmap-diagnostic))
+    (check! m "feature-standalone-stale-handle"
+      (diagnostic (f/feature-exec m nil (vec) "HASH_IDS" '("xxh64" "0" "999"))) "ERR_STALE_HANDLE:stale handle")))
+
+;; Keep all parameters valid except the targeted entry, offsets, length or epsilon.
+(def- feature-data-rejections! ((m Mock)) -> any (!actors !net)
+  (let* ((s0 (host-entry (cons (map) (map)) 10 4 (raw64 '(0))))
+         ;; The header declares one entry; key zero probes bucket zero, whose stored index is two.
+         (s1 (host-entry s0 11 5 (raw64 '(5066644479222563377 1 0 2 0 0))))
+         (s2 (host-entry (host-entry s1 12 4 (raw64 '(0 3 2 4))) 13 9 "abcd"))
+         (s3 (host-entry (host-entry s2 14 4 (raw64 '(1 2))) 15 0 (floats32 '(1.0))))
+         (s4 (host-entry s3 16 1 (floats64 '(0.0 -1.0 1.0 0.0 0.0 0.0 1.0 0.0))))
+         (rs (vec 10 11 12 13 14 15 16))
+         (invalid "ERR_INVALID_ARG:invalid feature dtype, size, or parameter")
+         (hash-invalid "ERR_INVALID_ARG:invalid hash dtype, offsets, shape or buckets"))
+    (ask m 'reset (map 'slots (put (car s4) 11 (r/make-tensor 11 5 6 nil 0 t nil)) 'data (cdr s4)))
+    (check! m "vocab-corrupt-entry"
+      (diagnostic (f/feature-exec m t rs "VOCAB_REMAP" '("r:0" "r:1" "17" "5"))) invalid)
+    (let ((h (ask m 'field 'next)))
+      (check! m "vocab-corrupt-entry-rollback" (reverse (ask m 'field 'tape))
+        (list (list 'host-alloc h 4 1 nil) (list 'host-free h)))
+      (check! m "vocab-corrupt-entry-slot-absent" (ask m 'slot h) nil))
+    (check! m "hash-descending-offset"
+      (diagnostic (f/feature-exec m t rs "HASH_BYTES" '("xxh64" "0" "r:2" "r:3"))) hash-invalid)
+    (check! m "cross-column-length-mismatch"
+      (diagnostic (f/feature-exec m t rs "HASHED_CROSS" '("0" "17" "r:4" "r:0"))) hash-invalid)
+    (check! m "dense-zero-epsilon"
+      (diagnostic (f/feature-exec m t rs "DENSE_TRANSFORM" '("r:6" "r:5"))) invalid)))
+
+;; Device fixtures may encode unsigned addresses as either positive integers or negative i64 bits.
+(def- cuda-inputs ((dn i64) (sn i64) (gn i64) (addr int) (statuses any)) -> any
+  (map 'backend 'cuda 'status statuses 'slots
+    (map 30 (r/make-tensor 30 0 dn t addr nil nil) 31 (r/make-tensor 31 0 sn t 33 nil nil) 32 (r/make-tensor 32 0 gn t 49 nil nil))))
+
+;; Strict CUDA call tape, including alloc stream not shown in the C allocation suffix.
+(def- tape! ((m Mock) (name str) (expected any)) -> bool (!actors !net)
+  (check! m (cat name "-tape") (reverse (ask m 'field 'tape)) expected))
+
+;; Exercise rejection through both handle-based verbs and the direct planner on each backend.
+(def- dot-rejections! ((m Mock) (cuda bool) (label str)) -> any (!actors !net)
+  (let* ((st (if cuda (cuda-inputs 4 8 10 17 (map)) (cpu-inputs)))
+         (slots (get-or st 'slots (map)))
+         (ds (get-or slots 30 nil)) (ss (get-or slots 31 nil)) (gs (get-or slots 32 nil))
+         (mapped-dense (r/make-tensor 30 0 4 cuda (r/tensor-pointer ds) nil t))
+         (mapped-sparse (r/make-tensor 31 0 8 cuda (r/tensor-pointer ss) nil t))
+         (mapped-grad (r/make-tensor 32 0 10 cuda (r/tensor-pointer gs) nil t))
+         (mmap (mmap-diagnostic)))
+    (ask m 'reset st)
+    (check! m (cat label "-dot-beyond-i64-with-zero")
+      (diagnostic (i/interact-fwd m 30 31 9223372036854775808 0 0))
+      "ERR_INVALID_ARG:INTERACT_DOT_FWD invalid or overflowing dims")
+    (set-field! m 'slots (put slots 30 mapped-dense))
+    (check! m (cat label "-fwd-mmap-refused") (diagnostic (i/interact-fwd m 30 31 2 2 2)) mmap)
+    (set-field! m 'slots (put slots 31 mapped-sparse))
+    (check! m (cat label "-sparse-mmap-refused") (diagnostic (i/interact-fwd m 30 31 2 2 2)) mmap)
+    (set-field! m 'slots (put slots 32 mapped-grad))
+    (check! m (cat label "-bwd-mmap-refused") (diagnostic (i/interact-bwd m 32 30 31 2 2 2)) mmap)
+    (check! m (cat label "-bwd-plan-mmap-refused") (diagnostic (i/interaction-plan cuda t ds ss mapped-grad 2 2 2)) mmap)
+    (check! m (cat label "-fwd-plan-mmap-refused") (diagnostic (i/interaction-plan cuda nil mapped-dense ss nil 2 2 2)) mmap)
+    (tape! m (cat label "-dot-rejections") nil)))
+
+;; Native C output includes allocation and launch, with no memcpy or waits in a successful interaction.
+(def- tape-c-suffix ((name str) (stream int)) -> any
+  (let* ((raw (get-or (o/oracle-data) name "")) (split (string-find raw " launch:" 0)))
+    (if (< split 0) (list (list raw stream)) (list (list (sub raw 0 split) stream) (sub raw (+ split 1) (len raw))))))
+
+;; Launch with the managed session's stream and inspect the full ordered tape.
+(def- cuda-case! ((m Mock) (name str) (back bool) (wide bool) (b i64) (nt i64) (d i64)) -> bool (!actors !net)
+  (ask m 'reset (if wide (cuda-inputs 20000 40000 30000 -9223372036854775791 (map))
+                         (cuda-inputs 4 8 10 -9223372036854775791 (map))))
+  (let ((got (if back (i/interact-bwd m 32 30 31 b nt d) (i/interact-fwd m 30 31 b nt d))))
+    (check! m name got (r/success 80))
+    (tape! m name (append '((capture 55) (load plan-recsys)) (tape-c-suffix name 55)))))
+
+;; CUDA planning failures make no CUDA calls.
+(def- cuda-validation! ((m Mock)) -> any (!actors !net)
+  (ask m 'reset (cuda-inputs 20000 40000 30000 9223372036854775825 (map)))
+  (cpu-result! m "cuda-dims" (i/interact-fwd m 30 31 2 -1 1))
+  (cpu-result! m "cuda-range" (i/interact-fwd m 30 31 50000 1 1))
+  (cpu-result! m "cuda-stale" (i/interact-bwd m 0 30 31 0 0 0))
+  (set-field! m 'slots (put (ask m 'field 'slots) 30 (r/make-tensor 30 0 4 nil 0 nil nil)))
+  (check! m "cuda-host-input-refused" (diagnostic (i/interact-fwd m 30 31 2 2 2))
+    "ERR_INVALID_ARG:INTERACT_DOT_FWD requires f32 CUDA inputs")
+  (tape! m "cuda-validation" nil)
+  ;; Zero-width inputs fit, but the pair output alone exceeds the slot limit.
+  (ask m 'reset (cuda-inputs 0 0 0 17 (map)))
+  (check! m "cuda-output-slot-limit" (diagnostic (i/interact-fwd m 30 31 1 200000 0))
+    "ERR_OOM:buffer byte size exceeds limit")
+  (tape! m "cuda-output-slot-limit" '((capture 55) (load plan-recsys)))
+  (ask m 'reset (cuda-inputs 4 8 10 -15 (map)))
+  (check! m "cuda-address-wrap" (diagnostic (i/interact-fwd m 30 31 2 2 2)) "ERR_INVALID_ARG:invalid CUDA tensor address range")
+  (tape! m "cuda-address-wrap" nil)
+  (ask m 'reset (cuda-inputs 4 8 10 -9223372036854775791 (map)))
+  (set-field! m 'out-handle 1152921504606846976)
+  (check! m "opaque-output-ceiling" (diagnostic (i/interact-fwd m 30 31 2 2 2)) "ERR_OOM:invalid cuda allocation")
+  (tape! m "opaque-output-ceiling" '((capture 55) (load plan-recsys) ("alloc:0,10,256" 55)))
+  (ask m 'reset (cuda-inputs 4 8 10 9223372036854775825 (map)))
+  (check! m "positive-u64-address" (i/interact-fwd m 30 31 2 2 2) (r/success 80))
+  (tape! m "positive-u64-address" (append '((capture 55) (load plan-recsys)) (tape-c-suffix "cuda-fwd-shared" 55)))
+  (ask m 'reset (cuda-inputs 262145 40000 30000 -9223372036854775791 (map)))
+  (set-field! m 'stream 93)
+  (check! m "cuda-large-allocation" (i/interact-fwd m 30 31 1 0 262145) (r/success 80))
+  (tape! m "cuda-large-allocation" (append '((capture 93) (load plan-recsys)) (tape-c-suffix "cuda-large-allocation" 93))))
+
+;; First-error and stream ownership remain exact under partial resource failure.
+(def- fault! ((m Mock) (name str) (statuses any) (wire str) (status i64) (poison i64) (want-tape any) (abandoned any)) -> any (!actors !net)
+  (ask m 'reset (cuda-inputs 4 8 10 -9223372036854775791 statuses))
+  (let ((got (i/interact-fwd m 30 31 2 2 2)))
+    (check! m name (diagnostic got) wire)
+    (check! m (cat name "-status") (at (r/value got) 2) status)
+    (tape! m name want-tape)
+    (check! m (cat name "-abandon") (ask m 'field 'abandoned) abandoned)
+    (check! m (cat name "-poison") (r/session-poison (r/rec-state m)) poison)
+    (if (> poison 0)
+      (let ((lookups (ask m 'field 'lookups)))
+        (check! m (cat name "-sticky") (i/interact-fwd m 0 0 -1 -1 -1) (r/failure "ERR_SESSION_POISONED" "CUDA session poisoned" poison))
+        (check! m (cat name "-no-lookup-after-poison") (ask m 'field 'lookups) lookups)
+        (tape! m (cat name "-no-cuda-after-poison") want-tape)) nil)))
+
+;; Sweep every fatal code through the real compiled CUDA launch error branch.
+(def- fatal-cases! ((m Mock) (codes (list i64)) (base any)) -> any (!actors !net)
+  (if (null codes) nil
+    (let* ((code (car codes)) (name (cat "fatal-" (str code))))
+      (fault! m name (map 'launch code) (cat "ERR_CUDA:INTERACT_DOT_FWD launch failed: " (str code)) code code base 80)
+      (fatal-cases! m (cdr codes) base))))
+
+;; No follow-up after capture refusal; no free before a successful owner or context fence.
+(def- cuda-faults! ((m Mock)) -> any (!actors !net)
+  (let* ((base (append '((capture 55) (load plan-recsys)) (tape-c-suffix "cuda-fwd-shared" 55)))
+         (load '((capture 55) (load plan-recsys))) (alloc (append load '(("alloc:0,10,256" 55))))
+         (wait (append base '((stream-sync 55)))) (ctx (append wait '((ctx-sync))))
+         (free '((free 80 -256 55))) (failed "ERR_CUDA:INTERACT_DOT_FWD launch failed: 1"))
+    (fault! m "capture-refusal" (map 'capture 900) "ERR_CUDA:interaction unavailable during CUDA capture" 900 0 '((capture 55)) nil)
+    (fault! m "load-capture-refusal" (map 'load 900) "ERR_CUDA:plan_recsys module load failed" 900 0 load nil)
+    (fault! m "alloc-capture-refusal" (map 'alloc 900) "ERR_OOM:cuda device allocation failed" 900 0 alloc 0)
+    (fault! m "launch-capture-refusal" (map 'launch 900) "ERR_CUDA:INTERACT_DOT_FWD launch failed: 900" 900 0 base 80)
+    (fault! m "owner-drain" (map 'launch 1) failed 1 0 (append wait free) nil)
+    (fault! m "context-drain-fallback" (map 'launch 1 'stream-sync 400) failed 1 0 (append ctx free) nil)
+    (fault! m "ctx-drain-failure" (map 'launch 1 'stream-sync 400 'ctx-sync 2) failed 1 2 ctx 80)
+    (fault! m "fence-capture-refusal" (map 'launch 1 'stream-sync 900) failed 1 0 wait 80)
+    (fault! m "fence-fatal" (map 'launch 1 'stream-sync 702) failed 1 702 wait 80)
+    (fault! m "free-fatal-first-error" (map 'launch 1 'free 999) failed 1 999 (append wait free) 80)
+    (fault! m "load-fatal" (map 'load 3) "ERR_CUDA:plan_recsys module load failed" 3 3 load 0)
+    (fault! m "alloc-fatal" (map 'alloc 46) "ERR_OOM:cuda device allocation failed" 46 46 alloc 0)
+    (fatal-cases! m '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999) base)))
+
+;; Check address/handle boundaries, including an exactly fitting end-exclusive u64 span.
+(def- spans! ((m Mock)) -> any (!actors !net)
+  (check! m "checked-mul-right-beyond-i64" (r/checked-mul 0 9223372036854775808) -1)
+  (check! m "checked-mul-i64-max" (r/checked-mul 1 9223372036854775807) 9223372036854775807)
+  (check! m "span-last-byte" (r/device-span? -1 1) t)
+  (check! m "span-over-last-byte" (r/device-span? -1 2) nil)
+  (check! m "span-high-bit" (r/device-span? -9223372036854775808 0) t)
+  (check! m "span-invalid-negative" (r/device-span? -9223372036854775809 0) nil)
+  (check! m "span-invalid-positive" (r/device-span? 18446744073709551616 0) nil)
+  (check! m "span-null" (r/device-span? 0 0) nil)
+  (check! m "span-negative-bytes" (r/device-span? 16 -1) nil)
+  (check! m "handle-last" (r/handle? 1152921504606846975) t)
+  (check! m "handle-zero" (r/handle? 0) nil)
+  (check! m "handle-negative" (r/handle? -1) nil))
+
+;; Wait for the parent to register a monitor before taking the expected bounds trap.
+(def- read-at-end () -> i64 !actors
+  (recv)
+  (let ((prefix (b/buffer-prefix (b/write-byte (b/buffer-zero 8) 4 42) 4)))
+    (b/read-byte prefix (b/buffer-size prefix))))
+
+;; Sparse backing covers the entire native slot extent without a 256 MiB vector.
+(def- buffers! ((m Mock)) -> any (!actors !net)
+  (let* ((full (b/buffer-zero (r/slot-byte-limit)))
+         (tail (- (b/buffer-size full) 8))
+         (a (b/write-u64 (b/write-u64 full 248 1735880461161533969) 256 2314601843866147353))
+         (after (b/write-u64 a tail 18446744073709551615)))
+    (check! m "host-native-slot-extent" (b/buffer-size after) 68719476736)
+    (check! m "host-last-page" (b/read-u64 after tail) 18446744073709551615)
+    (check! m "host-shared-prior-read" (b/read-u64 a tail) 0)
+    (check! m "host-cross-page-u32" (b/read-u32 after 254) 437852183)
+    (check! m "host-cross-page-u64" (b/read-u64 after 252) 2025241152513840661)
+    (check! m "host-publish-prefix" (b/buffer-size (b/buffer-prefix after 257)) 257))
+  (let ((reader (spawn read-at-end nil)))
+    (monitor reader)
+    (send reader 'read)
+    (check! m "host-read-exact-end" (recv-timeout 5000) (cons 'ok (list 'down reader 'error)))))
+
+;; Check the four actual verified PTX entries, not an embedded PTX approximation.
+(def- ptx-check! ((m Mock) (names (list str)) (ptx str)) -> any (!actors !net)
+  (if (null names) nil
+    (let ((name (car names)))
+      (check! m (cat "ptx-" name) (>= (string-find ptx (cat ".en" "try " name "(") 0) 0) t)
+      (ptx-check! m (cdr names) ptx))))
+
+;; Fail closed on every assertion; compute the count from successful check executions.
+(def xa-cli-main () -> i64 (!io !actors !net)
+  (let ((m (make-mock (spawn mock-loop (list (map) 0)))))
+    (cpu-cases! m)
+    (feature-ref-rejections! m)
+    (feature-data-rejections! m)
+    (dot-rejections! m nil "cpu")
+    (dot-rejections! m t "cuda")
+    (cuda-case! m "cuda-fwd-shared" nil nil 2 2 2)
+    (cuda-case! m "cuda-bwd-shared" t nil 2 2 2)
+    (cuda-case! m "cuda-zero" nil nil 0 2 2)
+    (cuda-case! m "cuda-fwd-global" nil t 2 2 5000)
+    (cuda-case! m "cuda-bwd-global" t t 2 2 5000)
+    (cuda-case! m "cuda-shared-limit" nil t 1 0 12287)
+    (cuda-case! m "cuda-over-shared-limit" nil t 1 0 12288)
+    (cuda-validation! m)
+    (cuda-faults! m)
+    (spans! m)
+    (buffers! m)
+    (let ((ptx (p/interaction-ptx)))
+      (check! m "ptx-emitter-result" (car ptx) 'ok)
+      (ptx-check! m '("alien_pr_interact_fwd" "alien_pr_interact_bwd" "alien_pr_interact_fwd_smem" "alien_pr_interact_bwd_smem") (cdr ptx)))
+    (print (cat "[PASS] CUDA feature prep and interaction: " (str (ask m 'summary nil)) " checks"))
+    0))
+
+;; Standalone native entry and alien-run entry execute the same code and print the same result.
+(def main () -> i64 (!io !actors !net) (xa-cli-main))
