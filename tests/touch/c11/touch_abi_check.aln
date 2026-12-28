@@ -1,24 +1,20 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/c11/touch_abi_check.aln -- Checks touch_abi.aln against ../touch_test_abi.c and the emitted iOS smoke C.
-;;;
-;;;   build/alien-run --lib-dir lib tests/touch/c11/touch_abi_check.aln [--facts] <cc> ...
-;;;
-;;; For a dev, a release, an AOT-only and a release AOT-only build, each <cc> preprocesses touch_test_abi.c, and the assertions
-;;; S, M, FN and C that are left must be those of the table rows whose condition names that build. The smoke rows are not in
-;;; that file, because the iOS smoke test does not link it: each <cc> must find those rows, and every other row that
-;;; the smoke test uses, in the C that ios_smoke_abi_emit.aln emits, in a dev and a release build. --facts stops there. Else both files must also compile in
-;;; every build that uses them, and negative controls change one side at a time, each of which must be reported.
+;;; Compare the Alien ABI table against the shared, checked-in C assertions.
+;;; Each compiler preprocesses the active facts in all four build modes and
+;;; compiles the assertions. Only negative controls feed edits to that same
+;;; translation unit through stdin. --facts verifies coverage without compiling.
 
 (import sh :as sh)
 (import str :as s)
 (import touch_abi :only (abi-table built-fn))
 
-;; f of every element of xs, and all elements of the lists that f gives.
-(def- each ((f (fn (any) any)) (xs (list any))) -> (list any) (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
+;; Map rows to facts and flatten the contribution of each struct.
+(def- each ((f (fn (any) any)) (xs (list any))) -> (list any)
+  (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
 (def- each-of ((f (fn (any) (list any))) (xs (list any))) -> (list any)
   (if (null xs) nil (append (f (car xs)) (each-of f (cdr xs)))))
 
-;; C spelling of a table type. touch_test_abi.c defines u8 and the like.
+;; Spell table types as they appear in the ABI assertions.
 (def- c-type ((x any)) -> str
   (cond
     ((stringp x) x)
@@ -30,44 +26,38 @@
     (t (error (cat "touch_abi_check: unknown type " (str x))))))
 (def- c-types ((xs (list any))) -> str (string-join (each c-type xs) ", "))
 
-;; Facts (condition text) of a struct row, a constant row and a function row. The text is what plain-text makes of the assertion.
-;; With smoke, a struct gives the facts that the iOS smoke test's emitted C asserts and touch_test_abi.c does not: the size
-;; and members of a smoke row, and the smoke members of the other rows.
-(def- fact ((c any) (macro str) (args (list str))) -> any (list c (cat "\"" macro " \" \"" (string-join args ", ") "\"")))
-(def- smoke-row? ((r any)) -> bool (eq (nth 1 r) 'smoke))
-(def- struct-facts ((r any) (smoke bool)) -> (list any)
-  (let* ((name (car r)) (c (if smoke 'smoke (nth 1 r))) (own (smoke-row? r)))
-    (append (if (eq smoke own) (list (fact c "S" (list name (str (nth 2 r))))) nil)
-            (each-of
-              (lambda ((m any)) -> (list any)
-                (if (not (eq smoke (or own (and (fx> (len m) 3) (eq (nth 3 m) 'smoke)))))
-                  nil
-                  (let ((ty (nth 2 m)))
-                    (cons (fact c "M" (list name (car m) (str (nth 1 m)) (c-type ty)))
-                          (if (and (pairp ty) (eq (car ty) 'enum)) (list (fact c "S" (list (nth 1 ty) "4"))) nil)))))
-              (cddr (cdr r))))))
+;; Pair the active build condition with the preprocessor's stringized assertion.
+(def- fact ((c any) (macro str) (args (list str))) -> any
+  (list c (cat "\"" macro " \" \"" (string-join args ", ") "\"")))
+
+;; A struct contributes its size, each member, and the width of each enum member.
+(def- struct-facts ((r any)) -> (list any)
+  (let ((name (car r)) (c (nth 1 r)))
+    (cons (fact c "S" (list name (str (nth 2 r))))
+      (each-of (lambda ((m any)) -> (list any)
+                 (let ((ty (nth 2 m)))
+                   (cons (fact c "M" (list name (car m) (str (nth 1 m)) (c-type ty)))
+                     (if (and (pairp ty) (eq (car ty) 'enum)) (list (fact c "S" (list (nth 1 ty) "4"))) nil))))
+        (cddr (cdr r))))))
+
+;; Constants and signatures use the same build conditions as the struct rows.
 (def- const-fact ((r any)) -> any (fact (nth 1 r) "C" (list (car r) (str (nth 2 r)))))
 (def- fn-fact ((r any)) -> any (fact (nth 1 r) "FN" (list (car r) (c-types (cddr r)))))
-(def- rows-facts ((tb any) (smoke bool)) -> (list any)
-  (let ((picked (lambda ((f (fn (any) any)) (xs (list any))) -> (list any)
-                  (each-of (lambda ((r any)) -> (list any) (if (eq smoke (smoke-row? r)) (list (f r)) nil)) xs))))
-    (append (each-of (lambda ((r any)) -> (list any) (struct-facts r smoke)) (nth 0 tb))
-            (picked const-fact (nth 1 tb)) (picked fn-fact (nth 2 tb)))))
-(def- facts ((tb any)) -> (list any) (rows-facts tb nil))
+(def- facts ((tb any)) -> (list any)
+  (append (each-of struct-facts (nth 0 tb)) (each const-fact (nth 1 tb)) (each fn-fact (nth 2 tb))))
 
-;; Build modes (label leaves-out flag ...), where leaves-out is 1 for the dev-only parts plus 2 for the VM.
+;; Build modes (label leaves-out flag ...), with bits 1 for dev-only parts and 2 for the VM.
 (def- modes () -> (list any)
   '(("dev" 0) ("release" 1 "-DALIEN_TOUCH_RELEASE") ("AOT-only" 2 "-DALIEN_TOUCH_AOT_ONLY")
     ("release AOT-only" 3 "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY")))
 
-;; True iff the full build that leaves out those parts, and always the Phase 0 part (4), has a thing with condition c.
+;; True iff the full build has a row with this condition. Phase 0 is checked separately.
 (def- built? ((c any) (leaves-out i64)) -> bool
   (let ((parts (cond ((or (null c) (eq c 'all)) 0) ((eq c 'dev) 1) ((eq c 'vm) 2) ((eq c 'both) 3) ((eq c 'phase0) 4)
                      (t (error (cat "unknown condition " (str c)))))))
     (fx= (fxand (fx+ leaves-out 4) parts) 0)))
 
-;; Texts of the facts fs that pp, the assertions #(full-build phase0-build) of a mode, does not have where it should, or has
-;; where it should not.
+;; Locate facts missing from a build that needs them or present in a build that omits them.
 (def- misplaced ((fs (list any)) (leaves-out i64) (pp any)) -> (list any)
   (if (null fs)
     nil
@@ -77,67 +67,55 @@
         rest
         (cons text rest)))))
 
-;; Runs cc on c-text, a version of touch_test_abi.c, with flags; returns #(status stdout stderr).
-(def- run-cc ((cc str) (flags (list str)) (c-text str)) -> any !exec
+;; Compile or preprocess the tracked ABI file. Only fault replays substitute an edited copy.
+(def- abi-source () -> str "tests/touch/touch_test_abi.c")
+(def- run-cc ((cc str) (flags (list str)) (mutant (? str))) -> any !exec
   (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-Iext/touch/ios") flags
-                       (list "-x" "c" "-"))
-               c-text))
+                       (if mutant (list "-x" "c" "-") (list (abi-source))))
+    (or mutant "")))
 
-;; Flags of the build with every engine part, and of the Phase 0 build, which has the inline helpers and frozen constants.
+;; Flags for the full build and for the standalone Phase 0 helper build.
 (def- full () -> (list str)
   (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_POSIX"))
 (def- phase0 () -> (list str) (list "-DAM_TEST_ONLY_PHASE0"))
-(def- compile ((cc str) (flags (list str)) (c-text str)) -> any !exec
-  (run-cc cc (append flags (list "-fsyntax-only")) c-text))
+(def- compile ((cc str) (flags (list str)) (mutant (? str))) -> any !exec
+  (run-cc cc (append flags (list "-fsyntax-only")) mutant))
 
-;; c-text with old, which must be there, replaced by new.
-(def- changed ((c-text str) (old str) (new str)) -> str
-  (let ((i (string-find c-text old 0)))
+;; Return the edited tracked source for one fault, rejecting stale mutation targets.
+(def- changed ((source str) (old str) (new str)) -> str
+  (let ((i (string-find source old 0)))
     (if (fx< i 0) (error (cat "touch_abi_check: no " old " in the C assertions")) nil)
-    (cat (sub c-text 0 i) new (sub c-text (+ i (len old)) (len c-text)))))
+    (cat (sub source 0 i) new (sub source (+ i (len old)) (len source)))))
 
-;; c-text with assertion macros that give their name and arguments as text instead of an assertion.
-(def- plain-text ((c-text str) (macros (list str))) -> str
-  (if (null macros)
-    c-text
-    (let ((m (car macros)))
-      (plain-text
-        (changed c-text (cat "#define " m "(")
-          (cat "#define " m "(...) \"" (if (equal m "AM_T_FN") "FN" m) " \" #__VA_ARGS__\n#define OLD_" m "("))
-        (cdr macros)))))
-
-;; Assertions #(full-build phase0-build) that are left in a mode after preprocessing; none when that fails.
-(def- active ((cc str) (mode any) (c-text str)) -> any !exec
-  (let* ((text (plain-text c-text '("S" "M" "FN" "C" "AM_T_FN")))
-         (run (lambda ((build (list str))) -> str
-               (let ((r (run-cc cc (append build (cddr mode) (list "-E" "-P")) text))) (if (fx= (at r 0) 0) (at r 1) "")))))
+;; Assertions #(full-build phase0-build) left by preprocessing; none when preprocessing fails.
+(def- active ((cc str) (flags (list str)) (mutant (? str))) -> any !exec
+  (let ((run (lambda ((build (list str))) -> str
+               (let ((r (run-cc cc (append build flags (list "-DAM_TEST_ABI_FACTS" "-E" "-P")) mutant)))
+                 (if (fx= (at r 0) 0) (at r 1) "")))))
     (vec (run (full)) (run (phase0)))))
 
-;; Prints whether a check passed, with the details xs of a failure; returns the number of failures.
+;; Report the diagnostics of one check and return its failure count.
 (def- report ((what str) (xs (list any))) -> i64 !io
   (print (cat (if (null xs) "[PASS] " "[FAIL] ") what (if (null xs) "" (cat ": " (str xs)))))
   (if (null xs) 0 1))
-
-;; Compiler output of a failed run as a list of details.
 (def- diagnostics ((r any)) -> (list any) (if (fx= (at r 0) 0) nil (list (at r 2))))
 
-;; Checks each mode of ms with cc; returns the number of failures.
-(def- check-modes ((cc str) (ms (list any)) (fs (list any)) (c-text str) (only-facts bool) (bad i64)) -> i64 (!io !exec)
+;; Verify every mode against the same fact table, then compile the real assertions in both builds.
+(def- check-modes ((cc str) (ms (list any)) (fs (list any)) (only-facts bool) (bad i64)) -> i64 (!io !exec)
   (if (null ms)
     bad
     (let* ((m (car ms)) (what (cat " (" cc ", " (car m) ")")) (flags (cddr m)))
-      (check-modes cc (cdr ms) fs c-text only-facts
+      (check-modes cc (cdr ms) fs only-facts
         (+ bad
            (report (cat "the " (str (len fs)) " facts of the Touch ABI table are asserted where they apply" what)
-             (misplaced fs (nth 1 m) (active cc m c-text)))
+             (misplaced fs (nth 1 m) (active cc flags nil)))
            (if only-facts
              0
              (report (cat "the Touch ABI assertions hold" what)
-               (append (diagnostics (compile cc (append (full) flags) c-text))
-                       (diagnostics (compile cc (append (phase0) flags) c-text))))))))))
+               (append (diagnostics (compile cc (append (full) flags) nil))
+                       (diagnostics (compile cc (append (phase0) flags) nil))))))))))
 
-;; Changed assertions (flags old new label), as a header change would leave them: an offset, a width, a sign, a pointee, a
-;; callback, an array base, sizes, constants, a parameter's width, a missing parameter and a result's width, in every mode.
+;; Mutate assertion tokens in the checked-in ABI file and require the intended diagnostic.
 (def- drifts () -> (list any)
   '((nil "turn.token, 195528" "turn.token, 195520" "AmApp.turn.token")
     (nil "has_tree, 193360, bool" "has_tree, 193360, u8" "AmApp.has_tree")
@@ -159,136 +137,50 @@
      "FN(am_pw_set_str, void, AmPw *, u32, u16, const u8 *, u32)" "am_pw_set_str")
     (("-DALIEN_TOUCH_RELEASE") "FN(am_ios_host_load_bytecode, i32, AmIosHost *, const u8 *, size_t)"
      "FN(am_ios_host_load_bytecode, i32, AmIosHost *, const u8 *)" "am_ios_host_load_bytecode")
-    (("-DALIEN_TOUCH_AOT_ONLY") "x_q4, 1044, i32" "x_q4, 1044, u32" "AmMockView.x_q4")
+    (("-DALIEN_TOUCH_AOT_ONLY") "VIEW(x_q4, 1044, i32)" "VIEW(x_q4, 1044, u32)" "AmMockView.x_q4")
     (("-DALIEN_TOUCH_AOT_ONLY") "scroll_gen, 3636" "scroll_gen, 3640" "AmMockView.scroll_gen")
     (("-DAM_TEST_ONLY_PHASE0") "C(AM_SHEET_TOP_MARGIN_Q4, 864)" "C(AM_SHEET_TOP_MARGIN_Q4, 865)" "AM_SHEET_TOP_MARGIN_Q4")
-    (("-DAM_TEST_ONLY_PHASE0") "FN(am_mob_add, bool" "FN(am_mob_add, i32" "am_mob_add")))
-
-;; Labels of the drifts that cc accepts, or rejects without naming them. Base is the flag set of the file itself.
-(def- accepted ((cc str) (ds (list any)) (c-text str) (base (list str))) -> (list any) !exec
-  (if (null ds)
-    nil
-    (let* ((d (car ds)) (p0 (equal (car d) (phase0))) (label (nth 3 d))
-           (r (compile cc (if p0 (phase0) (append base (car d))) (changed c-text (nth 1 d) (nth 2 d))))
-           (rest (accepted cc (cdr ds) c-text base)))
-      (if (and (not (fx= (at r 0) 0)) (s/contains (at r 2) label)) rest (cons label rest)))))
-
-;; Every fact that the emitted C must assert: all members of the structs that the smoke test reaches by offset, the
-;; constants that bound them and the signatures that it calls. The names are listed again here, apart from the
-;; emitter's own list, so dropping a struct or a function from the emitter is reported rather than agreed with.
-;; check-smoke also requires every smoke row of the table, so a row outside this list cannot go unasserted.
-(def- emitted-facts ((tb any)) -> (list any)
-  (let ((picked (lambda ((names (list any)) (xs (list any))) -> (list any)
-                  (each (lambda ((n any)) -> any (named n xs)) names))))
-    (append (each-of (lambda ((r any)) -> (list any) (append (struct-facts r nil) (struct-facts r t)))
-                     (picked '("AmSlabConfig" "AmPw" "AmPatchEnvelope" "AmMockUIKit" "AmMockView" "AmIosPresentation"
-                               "AMUIKitOps")
-                             (nth 0 tb)))
-            (each const-fact (picked '("AM_ERR_INVALID" "AM_IOS_MAX_PRESENT_DEPTH" "AM_MOCK_MAX_CHILDREN"
-                                       "AM_EV_KIND_MAX_UI" "AM_PROP_FOCUSED" "sizeof(void *)" "sizeof(bool)")
-                                     (nth 1 tb)))
-            (each fn-fact (picked '("am_pw_finish" "am_pw_create" "am_pw_present_begin" "am_pw_present_entry"
-                                    "am_pw_set_i32" "am_pw_set_str" "am_pw_bind" "am_ios_host_create"
-                                    "am_ios_host_create_with_config" "am_ios_host_create_with_config_profile"
-                                    "am_ios_host_apply_patch" "am_ios_host_get_scroll_state")
-                                  (nth 2 tb))))))
-
-;; The C that ios_smoke_abi_emit.aln emits, or "" when the emitter fails, which leaves every smoke fact missing.
-(def- emitted-smoke () -> str (!exec !fs !fs-ro !try)
-  (sh/with-temp-dir "touch-abi"
-    (lambda ((dir str)) -> str
-      (let* ((file (cat dir "/ios_smoke_abi.c"))
-             (r (sh/exec-cmd (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-                                   "tests/touch/c11/ios_smoke_abi_emit.aln" file) "")))
-        (if (fx= (at r 0) 0) (read-file file) "")))))
-
-;; Assertions of the emitted C after preprocessing it with flags, and the facts that a preprocessed text does not have.
-(def- smoke-pp ((cc str) (flags (list str)) (c-text str)) -> str !exec
-  (if (equal c-text "")
-    ""
-    (let ((r (run-cc cc (append flags (list "-E" "-P")) (plain-text c-text '("S" "M" "FN" "C")))))
-      (if (fx= (at r 0) 0) (at r 1) ""))))
-(def- missing ((fs (list any)) (text str)) -> (list any)
-  (each-of (lambda ((f any)) -> (list any) (if (s/contains text (nth 1 f)) nil (list (nth 1 f)))) fs))
-
-;; Smoke assertions changed as a header change would leave them: an envelope offset, a view field's sign, the bool
-;; that the host writes and a callback parameter's width.
-(def- smoke-drifts () -> (list any)
-  '((nil "patch_len, 24, u32" "patch_len, 28, u32" "AmPatchEnvelope.patch_len")
+    (("-DAM_TEST_ONLY_PHASE0") "FN(am_mob_add, bool" "FN(am_mob_add, i32" "am_mob_add")
+    (nil "patch_len, 24, u32" "patch_len, 28, u32" "AmPatchEnvelope.patch_len")
     (("-DALIEN_TOUCH_RELEASE") "bg_rgba, 1192, i32" "bg_rgba, 1192, u32" "AmMockView.bg_rgba")
-    (nil "bool *)" "i32 *)" "am_ios_host_apply_patch")
+    (nil "const AmPatchEnvelope *, bool *)" "const AmPatchEnvelope *, i32 *)" "am_ios_host_apply_patch")
     (nil "set_prop_i32, 64, i32 (*)(void *, u32, u16, i32)" "set_prop_i32, 64, i32 (*)(void *, u32, u32, i32)"
      "AMUIKitOps.set_prop_i32")))
 
-;; A table whose smoke rows the emitted C does not assert: a member, a constant and a function, none of them in
-;; the emitter's list.
-(def- bogus-table () -> any
-  '((("AmApp" nil 1 ("bogus_unasserted" 999999 u32 smoke))) (("AM_BOGUS_SMOKE_CONST" smoke 424242))
-    (("am_bogus_smoke_fn" smoke i32 u32))))
+;; Return the labels of mutations the compiler missed or rejected for the wrong reason.
+(def- accepted ((cc str) (ds (list any)) (source str)) -> (list any) !exec
+  (if (null ds)
+    nil
+    (let* ((d (car ds)) (flags (car d)) (label (nth 3 d))
+           (r (compile cc (if (equal flags (phase0)) flags (append (full) flags)) (changed source (nth 1 d) (nth 2 d))))
+           (rest (accepted cc (cdr ds) source)))
+      (if (and (not (fx= (at r 0) 0)) (s/contains (at r 2) label)) rest (cons label rest)))))
 
-;; Checks that the emitted C asserts every fact that the smoke test needs and every smoke row of the table, in a
-;; dev and a release build, the two modes that the smoke test's programs use, and unless only-facts that it compiles
-;; in both and that a drifted, dropped or unasserted smoke assertion is reported. The runner itself builds the same
-;; emitted C with the sanitizer flags.
-(def- check-smoke ((cc str) (tb any) (c-text str) (only-facts bool)) -> i64 (!io !exec)
-  (let* ((release (list "-DALIEN_TOUCH_RELEASE")) (what (cat " (" cc ")")) (fs (emitted-facts tb))
-         (smoke-fs (rows-facts tb t)) (dev (smoke-pp cc nil c-text)) (rel (smoke-pp cc release c-text)))
-    (+ (report (cat "the " (str (len fs)) " facts of the Touch ABI table are asserted in the emitted iOS smoke C" what)
-         (append (missing fs dev) (missing fs rel)))
-       (report (cat "all " (str (len smoke-fs)) " smoke rows of the Touch ABI table are asserted in the emitted C" what)
-         (append (missing smoke-fs dev) (missing smoke-fs rel)))
-       (if (or only-facts (equal c-text ""))
-         0
-         (+ (report (cat "the emitted iOS smoke assertions hold in a dev and a release build" what)
-              (append (diagnostics (compile cc nil c-text)) (diagnostics (compile cc release c-text))))
-            (report (cat "drifted, dropped or unasserted smoke assertions are reported" what)
-              (append (accepted cc (smoke-drifts) c-text nil)
-                      (if (missing fs (smoke-pp cc nil (changed c-text "M(AmPw, len, 12, u32)" "")))
-                        nil
-                        (list "dropped AmPw.len"))
-                      (if (fx= (len (missing (rows-facts (bogus-table) t) dev)) 3)
-                        nil
-                        (list "unasserted smoke row")))))))))
-
-;; Checks every compiler; returns the number of failures.
-(def- check-ccs ((ccs (list str)) (fs (list any)) (c-text str) (smoke-text str) (tb any) (only-facts bool)
-                  (bad i64))
-  -> i64 (!io !exec)
-  (if (null ccs)
-    bad
-    (let ((cc (car ccs)))
-      (check-ccs (cdr ccs) fs c-text smoke-text tb only-facts
-        (+ bad (check-modes cc (modes) fs c-text only-facts 0) (check-smoke cc tb smoke-text only-facts)
-           (if only-facts
-             0
-             (report (cat (str (len (drifts))) " drifted assertions are rejected (" cc ")") (accepted cc (drifts) c-text (full)))))))))
-
-;; The facts of table row r under condition c in place of its own.
+;; Look up the table row used by a negative control, and optionally change its condition.
+(def- named ((n str) (xs (list any))) -> any
+  (cond ((null xs) (error (cat "touch_abi_check: no row " n))) ((equal (car (car xs)) n) (car xs))
+        (t (named n (cdr xs)))))
 (def- under ((r any) (c any)) -> any (cons (car r) (cons c (cddr r))))
-(def- named ((n any) (xs (list any))) -> any (if (equal (car (car xs)) n) (car xs) (named n (cdr xs))))
 
-;; True iff a call-built of a function name that is not in the table fails to compile with that name in the message.
+;; An unknown call-built name must fail during macro expansion, not at link or call time.
 (def- misspelled-call-fails? () -> bool (!exec !fs !fs-ro !try)
   (sh/with-temp-dir "touch-abi"
     (lambda ((dir str)) -> bool
       (let ((file (cat dir "/call.aln")))
         (write-file file (cat "(import touch_abi :only (call-built))\n(def- find ((n str) (k i64)) -> int 0)\n"
                               "(def main () -> i64 (call-built find \"am_ios_host_tape_stopp\" 0 1))\n"))
-        (let ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "tests/touch/c11" "--expand-macros" "--file" file) "")))
+        (let ((r (sh/exec-cmd (list "build/alien" "--no-macro-cache" "--lib-dir" "tests/touch/c11" "--expand-macros" "--file" file) "")))
           (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "no row am_ios_host_tape_stopp")))))))
 
-;; Names of the faults that the comparison of table and assertions misses: a changed offset, a misspelled function, an
-;; assertion that is commented out while the Phase 0 build keeps its copy, an assertion that only the full build should
-;; have in the Phase 0 build, a file that does not preprocess, a function dropped from am_t_fn, a condition that is too
-;; narrow or too wide, and an unknown function that built-fn lets pass or that call-built compiles.
-(def- missed-faults ((cc str) (tb any) (c-text str)) -> (list any) (!exec !fs !fs-ro !try)
-  (let* ((dev (active cc (nth 0 (modes)) c-text)) (release (active cc (nth 1 (modes)) c-text))
+;; Check that table, preprocessor and macro faults fail closed, including omissions in the iOS smoke rows.
+(def- missed-faults ((cc str) (tb any) (source str)) -> (list any) (!exec !fs !fs-ro !try)
+  (let* ((dev (active cc nil nil)) (release (active cc (list "-DALIEN_TOUCH_RELEASE") nil))
          (diff (named "am_ios_host_hot_reload_diff" (nth 2 tb))) (start (named "am_ios_host_tape_start" (nth 2 tb)))
-         (focused "C(AM_PROP_FOCUSED, 32)")
+         (focused "C(AM_PROP_FOCUSED, 32)") (len-assert "M(AmPw, len, 12, u32)")
          (without (lambda ((row any) (old str) (new str)) -> (list any)
-                    (misplaced (list row) 0 (active cc (nth 0 (modes)) (changed c-text old new))))))
+                    (misplaced (list row) 0 (active cc nil (changed source old new))))))
     (each-of (lambda ((x any)) -> (list any) (if (cdr x) nil (list (car x))))
-      (list (cons "offset" (misplaced (struct-facts '("AmArena" nil 32 ("used" 8 size)) nil) 0 dev))
+      (list (cons "offset" (misplaced (struct-facts '("AmArena" nil 32 ("used" 8 size))) 0 dev))
             (cons "misspelled name" (misplaced (list (fn-fact (cons "am_ios_host_hot_reload_dif" (cdr diff)))) 0 dev))
             (cons "commented-out assertion"
               (without (const-fact (named "AM_PROP_FOCUSED" (nth 1 tb))) focused (cat "/* " focused " */")))
@@ -296,25 +188,40 @@
               (without (const-fact (named "AM_ERR_BUSY" (nth 1 tb))) "C(AM_SHEET_TOP_MARGIN_Q4, 864)"
                 "C(AM_SHEET_TOP_MARGIN_Q4, 864) C(AM_ERR_BUSY, -21)"))
             (cons "failed preprocessing"
-              (without (const-fact (named "AM_PROP_FOCUSED" (nth 1 tb))) "#include <stddef.h>" "#error stop\n#include <stddef.h>"))
-            (cons "dropped AM_T_FN line" (without (fn-fact diff) "AM_T_FN(am_ios_host_hot_reload_diff," "(void)sizeof(int[1]); //"))
-            (cons "condition too narrow" (misplaced (struct-facts (under (named "AmMockView" (nth 0 tb)) 'dev) nil) 1 release))
+              (misplaced (list (const-fact (named "AM_PROP_FOCUSED" (nth 1 tb)))) 0
+                (active cc (list "-include" "/dev/null/no-header") nil)))
+            (cons "dropped AM_T_FN line" (without (fn-fact diff) "AM_T_FN(am_ios_host_hot_reload_diff," "//"))
+            (cons "dropped AmPw.len" (without (fact nil "M" '("AmPw" "len" "12" "u32")) len-assert ""))
+            (cons "unasserted member, constant and function"
+              (fx= (len (misplaced (list (fact nil "M" '("AmApp" "bogus_unasserted" "999999" "u32"))
+                                      (const-fact '("AM_BOGUS_SMOKE_CONST" nil 424242))
+                                      (fn-fact '("am_bogus_smoke_fn" nil i32 u32))) 0 dev)) 3))
+            (cons "condition too narrow" (misplaced (struct-facts (under (named "AmMockView" (nth 0 tb)) 'dev)) 1 release))
             (cons "condition too wide" (misplaced (list (fn-fact (under start nil))) 1 release))
             (cons "misspelled call" (misspelled-call-fails?))
             (cons "absent function in a dev build" (eq (at (xa-try (lambda () -> int (built-fn "am_x" 0 3 0))) 0) 'err))
             (cons "absent helper" (eq (at (xa-try (lambda () -> int (built-fn "am_x" 0 0 3))) 0) 'err))
             (cons "function that a release build leaves out" (= (built-fn "am_x" 0 3 1) 0))))))
 
-;; Entry: exits 0 iff table and assertions agree, every compiler accepts them in every mode, and every control is reported.
+;; Run the comparison and, unless --facts was requested, the compiler and fault controls.
+(def- check-ccs ((ccs (list str)) (fs (list any)) (source str) (only-facts bool) (bad i64)) -> i64 (!io !exec)
+  (if (null ccs)
+    bad
+    (let ((cc (car ccs)))
+      (check-ccs (cdr ccs) fs source only-facts
+        (+ bad (check-modes cc (modes) fs only-facts 0)
+           (if only-facts 0
+             (report (cat (str (len (drifts))) " drifted assertions are rejected (" cc ")") (accepted cc (drifts) source))))))))
+
+;; Exit nonzero if any declaration, compiled assertion, or negative control fails.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv))) (only-facts (if (and args (equal (car args) "--facts")) t nil))
          (ccs (if only-facts (cdr args) args)))
     (if (null ccs)
       (progn (print-err "usage: touch_abi_check.aln [--facts] <cc> ...") 2)
-      (let* ((tb (abi-table)) (c-text (read-file "tests/touch/touch_test_abi.c")) (smoke-text (emitted-smoke))
-             (bad (+ (check-ccs ccs (facts tb) c-text smoke-text tb only-facts 0)
-                     (if only-facts
-                       0
-                       (report "faults in the table, the assertions, am_t_fn and a function's name are reported"
-                         (missed-faults (car ccs) tb c-text))))))
+      (let* ((tb (abi-table)) (source (if only-facts "" (read-file (abi-source))))
+             (bad (+ (check-ccs ccs (facts tb) source only-facts 0)
+                     (if only-facts 0
+                       (report "faults in the table, assertions, build conditions and function names are reported"
+                         (missed-faults (car ccs) tb source))))))
         (if (fx= bad 0) 0 1)))))
