@@ -1,0 +1,2277 @@
+;;; tests/ml/rt_aln/cuda/cuda_optim_test.aln -- Mock-driver tests for the
+;;; Pure-Alien CUDA optimizers, pretraining, FSDP and async checkpoints.
+;;;
+;;; The mock records every driver call and refuses an unknown operation, a
+;;; zero or dead handle, a byte range outside a live block and a launch with a
+;;; wrong shape. The tests compare the exact arguments of every kernel, the
+;;; replies and the error codes. CPU paths run for real, which is how the
+;;; guarded optimizer, Shampoo and checkpoint round trips earn their keep here.
+
+(import cuda_optim_core :as c)
+(import cuda_optim :as o)
+(import sh :as sh)
+
+;; Records one check in the session.
+(def- chk ((st c/Rt) (name str) (ok bool)) -> bool !ffi
+  (let ((m (c/rt-sub st "test")))
+    (c/rt-sub-set! st "test"
+                   (put (put m "n" (+ (map-get-or m "n" 0) 1))
+                        "bad" (if ok (map-get-or m "bad" nil)
+                                (cons name (map-get-or m "bad" nil)))))
+    ok))
+
+;; Dispatches one verb.
+(def- d ((st c/Rt) (v str) (a any)) -> any !ffi (o/cuda-optim-try-dispatch st v a))
+;; Checks a successful verb and returns its payload.
+(def- okv ((st c/Rt) (v str) (a any)) -> any !ffi
+  (let ((r (d st v a)))
+    (chk st v (and (pairp r) (not (c/err-p r))))
+    (if (and (pairp r) (not (c/err-p r))) (c/value r) "")))
+;; Checks an exact error code.
+(def- errv ((st c/Rt) (name str) (v str) (a any) (code str)) -> bool !ffi
+  (let ((r (d st v a)))
+    (chk st name (and (c/err-p r) (equal (c/rterr-code (c/value r)) code)))))
+;; Allocates a tensor and returns its handle.
+(def- t! ((st c/Rt) (dt i64) (n i64) (cuda bool)) -> i64 !ffi
+  (c/value (c/rt-tensor-alloc! st dt n cuda)))
+;; Handle as a token.
+(def- h ((x i64)) -> str (str x))
+
+;; F32 bytes for values.
+(def- f32s ((xs any)) -> str
+  (if (null xs) "" (cat (c/f32-bytes (car xs)) (f32s (cdr xs)))))
+;; Fills a tensor with f32 values.
+(def- fill! ((st c/Rt) (x i64) (xs any)) -> bool !ffi
+  (let ((s (c/rt-tensor-any st x)))
+    (c/mem-write! st (if (c/tensorslot-is-cuda s) (c/tensorslot-dev-ptr s)
+                       (c/tensorslot-host-ptr s)) (f32s xs))))
+;; Reads one f32.
+(def- atf ((st c/Rt) (x i64) (i i64)) -> f64 !ffi
+  (let ((s (c/rt-tensor-any st x)))
+    (c/f32-at (c/mem-read st (if (c/tensorslot-is-cuda s) (c/tensorslot-dev-ptr s)
+                               (c/tensorslot-host-ptr s)) (* (+ i 1) 4)) (* i 4))))
+
+;; Recorded launches as (name gx bx smem args).
+(def- launches ((st c/Rt)) -> any !ffi (launches-go (c/rt-effects st) nil))
+;; Filters launch effects.
+(def- launches-go ((es any) (acc any)) -> any
+  (if (null es) (reverse acc)
+    (launches-go (cdr es)
+                 (if (equal (car (car es)) "cu-launch-kernel")
+                   (let ((a (cdr (car es))))
+                     (cons (list (cadr a) (nth 2 a) (nth 5 a) (nth 8 a) (nth 10 a)) acc))
+                   acc))))
+;; True when a launch with this geometry happened.
+(def- launched? ((st c/Rt) (name str) (gx i64) (bx i64) (smem i64)) -> bool !ffi
+  (c/any? (launches st)
+          (lambda (x) (and (equal (car x) name) (fx= (cadr x) gx)
+                           (fx= (nth 2 x) bx) (fx= (nth 3 x) smem)))))
+;; True when a launch name happened at all.
+(def- ran? ((st c/Rt) (name str)) -> bool !ffi
+  (c/any? (launches st) (lambda (x) (equal (car x) name))))
+;; True when a driver operation happened.
+(def- effect? ((st c/Rt) (op str)) -> bool !ffi
+  (c/any? (c/rt-effects st) (lambda (x) (equal (car x) op))))
+
+;; Splits a payload on spaces.
+(def- words ((s str)) -> any (words-go s 0 0 nil))
+;; Walks payload words.
+(def- words-go ((s str) (i i64) (j i64) (acc any)) -> any
+  (cond ((fx>= j (len s)) (reverse (if (> j i) (cons (sub s i j) acc) acc)))
+        ((fx= (byte s j) 32)
+         (words-go s (fx+ j 1) (fx+ j 1) (if (> j i) (cons (sub s i j) acc) acc)))
+        (t (words-go s i (fx+ j 1) acc))))
+
+;; Optimizer lists, state, fused aliases and cross entropy.
+(def- test-optim ((st c/Rt)) -> any !ffi
+  (let* ((state (okv st "OPTIM_STATE_NEW" (list "65536" "2" "0.5" "2000")))
+         (adam (okv st "OPTIM_LIST_NEW" (list "ADAM" "1")))
+         (w (t! st 0 8 t)) (g (t! st 0 8 t)) (m (t! st 0 8 t)) (v (t! st 0 8 t)))
+    (chk st "state handle" (> (len state) 0))
+    (okv st "OPTIM_LIST_ADD" (list adam (h w) (h g) (h m) (h v)))
+    (okv st "OPTIM_LIST_WD" (list adam "0" "0.01"))
+    (let ((p (okv st "OPTIM_PACK_LIST" (list adam))))
+      (chk st "pack reply" (equal (car (words p)) "1")))
+    (okv st "OPTIM_MULTI_GRAD_NORM" (list adam state "1" "0"))
+    (chk st "gnorm launch" (launched? st "alien_optim_gnorm_f32" 1 256 0))
+    (okv st "OPTIM_MULTI_ADAMW" (list adam state "0.001" "0.9" "0.999" "0.00000001" "0.01" "1"))
+    (chk st "adamw launch" (launched? st "alien_optim_adamw_f32" 1 256 0))
+    (okv st "CUDA_CLIP_GRAD_NORM_FUSED" (list adam state "1" "0"))
+    (okv st "CUDA_ADAMW_FUSED_STEP" (list adam state "0.001" "0.9" "0.999" "0.00000001" "0.01" "1"))
+    (okv st "OPTIM_MULTI_ZERO" (list adam))
+    (chk st "zero launch" (ran? st "alien_optim_zero"))
+    (let* ((sgd (okv st "OPTIM_LIST_NEW" (list "SGD" "1")))
+           (a (t! st 0 4 t)) (b (t! st 0 4 t)) (e (t! st 0 4 t)))
+      (okv st "OPTIM_LIST_ADD" (list sgd (h a) (h b) (h e)))
+      (okv st "OPTIM_PACK_LIST" (list sgd "1024"))
+      (okv st "OPTIM_MULTI_SGD" (list sgd state "0.1" "0.9" "0" "0.01" "0"))
+      (chk st "sgd launch" (ran? st "alien_optim_sgd_f32"))
+      (okv st "OPTIM_LIST_FREE" (list sgd))
+      (errv st "freed list" "OPTIM_MULTI_ZERO" (list sgd) "ERR_INVALID_ARG"))
+    (errv st "bad kind" "OPTIM_LIST_NEW" (list "NOPE" "1") "ERR_PARSE")
+    (errv st "operand before hyper" "OPTIM_MULTI_ADAMW"
+          (list "99" state "nan" "0.9" "0.999" "1" "0" "0") "ERR_INVALID_ARG")
+    (chk st "unknown optim" (null (d st "OPTIM_NOPE" nil)))
+    (let ((dump (okv st "OPTIM_STATE_DUMP" (list state))))
+      (chk st "dump fields" (fx= (len (words dump)) 17))
+      (okv st "OPTIM_STATE_RESTORE" (cons state (words dump))))
+    (okv st "OPTIM_STATE_SET" (list state "lr" "0.002"))
+    (okv st "OPTIM_STATE_SET" (list state "step" "3" "0.9" "0.999"))
+    (let ((r (okv st "OPTIM_STATE_READ" (list state))))
+      (chk st "read step" (equal (nth 3 (words r)) "3")))
+    (let ((logits (t! st 0 16 t)) (tgt (t! st 2 2 t)) (loss (t! st 0 1 t))
+          (dl (t! st 0 16 t)) (scratch (t! st 0 64 t)))
+      (okv st "CUDA_CROSS_ENTROPY_FWD_BWD"
+           (list (h logits) (h tgt) (h loss) (h dl) (h scratch) "2" "8" "-100" "1"))
+      (chk st "xent geometry" (and (launched? st "alien_train_xent_tiles" 2 128 0)
+                                   (launched? st "alien_train_xent_rows" 2 256 0)
+                                   (launched? st "alien_train_xent_mean" 1 256 0)
+                                   (launched? st "alien_train_xent_grad" 2 256 0)))
+      (errv st "xent alias" "CUDA_CROSS_ENTROPY_FWD_BWD"
+            (list (h logits) (h tgt) (h loss) (h tgt) (h scratch) "2" "8" "-100" "1")
+            "ERR_DTYPE"))
+    (okv st "CUDA_SWIGLU_BWD" (list "1"))
+    (okv st "CUDA_RMSNORM_RESIDUAL_BWD" (list "1"))
+    (list state adam)))
+
+;; Training spans, split-K and embeddings.
+(def- test-train ((st c/Rt)) -> bool !ffi
+  (let* ((id (okv st "OPTIM_TRAIN_SPANS_NEW" (list "1")))
+         (w (t! st 0 8 t)) (g (t! st 0 8 t)) (m (t! st 0 8 t)) (v (t! st 0 8 t))
+         (state (t! st 0 8 t)))
+    (okv st "OPTIM_TRAIN_SPANS" (list id "0" "1" (h w) (h g) (h m) (h v) "0" "8" "0" "0" "0"))
+    (okv st "OPTIM_TRAIN_SPANS_PACK" (list id))
+    (okv st "OPTIM_TRAIN_SPAN_SUMSQ" (list id (h state)))
+    (chk st "span sumsq grid" (launched? st "alien_train_span_sumsq" 16 256 0))
+    (okv st "OPTIM_TRAIN_SPAN_ADAMW" (list id (h state) "0.001" "0.9" "0.999" "0.00000001" "0.01" "1"))
+    (chk st "span adamw grid" (launched? st "alien_train_span_adamw" 32 256 0))
+    (okv st "OPTIM_TRAIN_SPANS_FREE" (list id))
+    (chk st "unknown train" (null (d st "OPTIM_TRAIN_NOPE" nil)))
+    (let ((parts (t! st 0 16 t)) (out (t! st 0 8 t)))
+      (okv st "OPTIM_TRAIN_SPLITK_REDUCE" (list (h parts) "2" "8" (h out)))
+      (chk st "splitk" (launched? st "alien_train_splitk_reduce" 1 256 0)))
+    (let ((dout (t! st 0 8 t)) (ids (t! st 4 2 t)) (prev (t! st 4 2 t))
+          (grad (t! st 0 16 t)) (mask (t! st 2 1 t)) (s2 (t! st 0 8 t)))
+      (okv st "OPTIM_TRAIN_EMBED_BWD"
+           (list (h dout) (h ids) (h prev) (h grad) (h mask) "2" "4" "4"))
+      (chk st "embed scatter" (and (ran? st "alien_train_embed_clear")
+                                    (ran? st "alien_train_embed_scatter")))
+      (okv st "OPTIM_TRAIN_EMBED_SUMSQ" (list (h grad) (h ids) "2" "4" "4" (h s2)))
+      (errv st "embed dims" "OPTIM_TRAIN_EMBED_SUMSQ"
+            (list (h grad) (h ids) "2" "3" "4" (h s2)) "ERR_PARSE"))
+    t))
+
+;; Guarded optimizer on CPU, plus one CUDA geometry check.
+(def- test-guard ((st c/Rt) (cu c/Rt)) -> bool !ffi
+  (let* ((flag (t! st 2 1 nil)) (g (t! st 0 4 nil)) (w (t! st 0 4 nil))
+         (m (t! st 0 4 nil)) (v (t! st 0 4 nil)))
+    (fill! st w (list 1.0 1.0 1.0 1.0))
+    (fill! st g (list 0.5 0.5 0.5 0.5))
+    (okv st "GRAD_FINITE_INIT" (list (h flag)))
+    (okv st "GRAD_FINITE_CHECK" (list (h g) (h flag)))
+    (okv st "ADAMW_STEP_GUARDED"
+         (list (h w) (h g) (h m) (h v) (h flag) "0.1" "0.9" "0.999" "0.00000001" "0" "1"))
+    (chk st "guarded adamw moved" (f64< (atf st w 0) 1.0))
+    (let ((sum (t! st 0 1 nil)))
+      (okv st "ROWWISE_ADAGRAD_GUARDED"
+           (list (h w) (h g) (h sum) (h flag) "1" "4" "0.1" "0" "0.001"))
+      (chk st "adagrad sum" (f64> (atf st sum 0) 0.0)))
+    (let ((state (t! st 1 3 nil)) (inv (t! st 0 1 nil)))
+      (okv st "GRAD_GUARD_STEP_ADVANCE" (list (h flag) (h state) "0.9" "0.999"))
+      (okv st "GRAD_GUARD_SCALE_SET" (list (h inv) "0.5"))
+      (chk st "scale set" (f64= (atf st inv 0) 0.5)))
+    (let ((p (okv st "GRAD_FINITE_POLL_ASYNC" (list (h flag)))))
+      (chk st "poll ticket" (equal p "1 none"))
+      (chk st "poll read" (equal (okv st "GRAD_FINITE_POLL_READ" (list "1")) "0"))
+      (chk st "poll wait" (equal (okv st "GRAD_FINITE_POLL_WAIT" (list "1")) "0"))
+      (chk st "poll expired" (equal (okv st "GRAD_FINITE_POLL_READ" (list "99")) "expired")))
+    (chk st "info" (> (len (okv st "GRAD_FINITE_INFO" nil)) 20))
+    (fill! st g (list (f64 "inf") 0.0 0.0 0.0))
+    (okv st "GRAD_FINITE_CHECK" (list (h g) (h flag)))
+    (let ((before (atf st w 0)))
+      (okv st "ADAMW_STEP_GUARDED"
+           (list (h w) (h g) (h m) (h v) (h flag) "0.1" "0.9" "0.999" "0.00000001" "0" "2"))
+      (chk st "inf skips update" (f64= (atf st w 0) before)))
+    (errv st "guard arity" "GRAD_FINITE_INIT" nil "ERR_PARSE")
+    (errv st "guard stale" "GRAD_FINITE_INIT" (list "424242") "ERR_STALE_HANDLE")
+    (let ((f2 (t! cu 2 1 t)) (g2 (t! cu 0 512 t)))
+      (okv cu "GRAD_FINITE_INIT" (list (h f2)))
+      (okv cu "GRAD_FINITE_CHECK" (list (h g2) (h f2)))
+      (chk cu "guard cuda grid" (ran? cu "alien_og_finite_check")))
+    t))
+
+;; Pretraining verbs.
+(def- test-pt ((st c/Rt) (state str) (adam str)) -> bool !ffi
+  (okv st "PT_PREPARE" nil)
+  (chk st "resources" (> (len (okv st "PT_RESOURCES" nil)) 10))
+  (let ((a (t! st 0 4 t)) (b (t! st 0 4 t)) (e (t! st 0 4 t)))
+    (okv st "PT_LT_GEMM" (list "none" (h a) (h b) (h e) "2" "2" "2" "0" "0" "1" "0" "0" "0"))
+    (chk st "lt effect" (effect? st "cublaslt-lt-gemm"))
+    (errv st "lt epilogue" "PT_LT_GEMM"
+          (list "nope" (h a) (h b) (h e) "2" "2" "2" "0" "0" "1" "0" "0" "0") "ERR_PARSE")
+    (errv st "lt dtype" "PT_LT_GEMM"
+          (list "none" (h a) (h b) (h a) "2" "2" "2" "0" "0" "1" "0" "0" "0") "ERR_INVALID_ARG"))
+  (let ((dy (t! st 0 8 t)) (x (t! st 0 8 t)) (w (t! st 0 4 t))
+        (dx (t! st 0 8 t)) (dw (t! st 0 4 t)))
+    (okv st "PT_LN_BWD" (list (h dy) (h x) (h w) "0" (h dx) "0" (h dw) "2" "4" "0.001" "0"))
+    (chk st "ln geometry" (launched? st "alien_pt_ln_bwd" 1 256 16)))
+  (let ((dy (t! st 8 8 t)) (x (t! st 0 8 t)) (w (t! st 0 4 t)) (inv (t! st 0 2 t))
+        (dx (t! st 0 8 t)) (dw (t! st 0 4 t)))
+    (okv st "PT_NORM_BWD"
+         (list "rms" (h dy) (h x) (h w) (h inv) "0" (h dx) "0" (h dw) "2" "4" "0.001" "0"))
+    (chk st "norm reduce" (ran? st "alien_pt_dw_reduce"))
+    (errv st "norm mode" "PT_NORM_BWD"
+          (list "nope" (h dy) (h x) (h w) (h inv) "0" (h dx) "0" (h dw) "2" "4" "0.001" "0")
+          "ERR_PARSE"))
+  (okv st "OPTIM_MULTI_GRAD_NORM" (list adam state "1" "2"))
+  (let ((out (t! st 1 2 t)) (z (t! st 0 1 t)))
+    (okv st "PT_NORM_EXPORT" (list state (h out)))
+    (okv st "PT_NORM_DUMMY" (list (h out) "0" (h z)))
+    (errv st "export twice" "PT_NORM_EXPORT" (list state (h out)) "ERR_INVALID_ARG"))
+  (let ((x (t! st 0 16 t)) (buf (t! st 1 2 t)) (dst (t! st 0 16 t)))
+    (okv st "PT_SUMSQ" (list (h x) "16" (h buf)))
+    (okv st "PT_INIT" (list (h dst) "2" "4" "4" "0" "0" "4" "7" "0.1" "0"))
+    (okv st "PT_COPY" (list (h dst) (h x) "8"))
+    (errv st "copy overlap" "PT_COPY" (list (h x) (h x) "8") "ERR_INVALID_ARG"))
+  (let ((co (t! st 0 8 t)) (sn (t! st 0 8 t)))
+    (okv st "PT_ROPE_TABLE" (list (h co) (h sn) "2" "4" "10000")))
+  (let ((logits (t! st 8 16 t)) (tgt (t! st 2 2 t)) (dl (t! st 8 16 t))
+        (nll (t! st 0 2 t)) (loss (t! st 0 1 t)))
+    (okv st "PT_XENT" (list (h logits) (h tgt) (h dl) (h nll) (h loss) "2" "8" "1"))
+    (chk st "pt xent" (ran? st "alien_pt_xent_reduce")))
+  (let ((x (t! st 0 8 t)))
+    (okv st "PT_AR_RANGE" (list "0" (h x) "8" "sum" "0"))
+    (errv st "ar op" "PT_AR_RANGE" (list "0" (h x) "8" "nope" "0") "ERR_INVALID_ARG"))
+  (okv st "PT_STREAM_FORK" nil)
+  (okv st "PT_STREAM_USE" (list "1"))
+  (okv st "PT_STREAM_USE" (list "0"))
+  (okv st "PT_STREAM_JOIN" nil)
+  (errv st "stream join twice" "PT_STREAM_JOIN" nil "ERR_INVALID_ARG")
+  (let ((qkv (t! st 8 64 t)) (co (t! st 0 8 t)) (sn (t! st 0 8 t))
+        (q (t! st 8 32 t)) (k (t! st 8 16 t)) (v (t! st 8 16 t)))
+    (okv st "PT_ROPE_GQA_FWD"
+         (list (h qkv) (h co) (h sn) (h q) (h k) (h v) "2" "2" "2" "1" "8"))
+    (chk st "gqa fwd" (launched? st "alien_pt_rope_gqa_fwd_v4" 1 256 0)))
+  (let ((dq (t! st 0 32 t)) (dk (t! st 0 16 t)) (dv (t! st 0 16 t))
+        (co (t! st 0 8 t)) (sn (t! st 0 8 t)) (out (t! st 8 64 t)))
+    (okv st "PT_ROPE_GQA_BWD"
+         (list (h dq) (h dk) (h dv) (h co) (h sn) (h out) "2" "2" "2" "1" "8")))
+  (test-emb st)
+  (errv st "pt arity" "PT_SUMSQ" (list "1") "ERR_PARSE")
+  t)
+
+;; Lazy embedding history.
+(def- test-emb ((st c/Rt)) -> bool !ffi
+  (let* ((state (t! st 0 4 t)) (hist (t! st 0 32 t)) (p (t! st 0 16 t))
+         (m (t! st 0 16 t)) (v (t! st 0 16 t)) (g (t! st 0 16 t))
+         (ids (t! st 4 2 t)) (mask (t! st 2 1 t)) (uniq (t! st 2 3 t))
+         (last (t! st 2 4 t)))
+    (fill! st state (list 1.0 0.0 0.0 0.0))
+    (okv st "PT_EMB_HIST_PUSH" (list (h state) (h hist) "0.01" "0.1" "8"))
+    (chk st "hist steps" (equal (okv st "PT_EMB_HIST_STEPS" (list (h hist))) "1"))
+    (okv st "PT_EMB_LAZY_CATCHUP"
+         (list (h p) (h m) (h v) "0" (h ids) (h mask) (h uniq) (h last) (h state) (h hist)
+               "2" "4" "4" "0.9" "0.999" "0.00000001" "8"))
+    (chk st "catchup kernels" (and (ran? st "alien_pt_emb_dedup_clear")
+                                   (ran? st "alien_pt_emb_dedup_mark")
+                                   (ran? st "alien_pt_emb_lazy_catchup")))
+    (okv st "PT_EMB_LAZY_STEP"
+         (list (h p) (h g) (h m) (h v) "0" (h uniq) (h last) (h state)
+               "2" "4" "4" "0.01" "0.1" "0.9" "0.999" "0.00000001" "1"))
+    (okv st "PT_EMB_LAZY_FLUSH"
+         (list (h p) (h m) (h v) "0" (h last) (h state) (h hist)
+               "4" "4" "0.9" "0.999" "0.00000001" "8"))
+    (chk st "flush resets" (equal (okv st "PT_EMB_HIST_STEPS" (list (h hist))) "0"))
+    t))
+
+;; FSDP, distributed recovery and checkpoints.
+(def- test-dist ((st c/Rt) (state str)) -> bool !ffi
+  (let ((a (t! st 0 8 t)) (b (t! st 0 4 t)) (e (t! st 8 4 t)) (f (t! st 8 8 t)))
+    (okv st "FSDP_P2P_RS_ASYNC" (list "0" (h a) (h b) "0" "0"))
+    (okv st "FSDP_P2P_AG_ASYNC" (list "0" (h e) (h f) "0" "0"))
+    (chk st "fsdp effects" (and (effect? st "nccl-reduce-scatter-avg")
+                                (effect? st "nccl-all-gather")))
+    (errv st "fsdp shape" "FSDP_P2P_AG_ASYNC" (list "0" (h a) (h b) "0" "0") "ERR_INVALID_ARG")
+    (errv st "fsdp dtype" "FSDP_P2P_RS_ASYNC" (list "0" (h a) (h e) "0" "0") "ERR_DTYPE")
+    (okv st "DIST_SET_TIMEOUT" (list "0" "5000"))
+    (chk st "watchdog" (equal (okv st "DIST_WATCHDOG_CHECK" (list "0")) "healthy"))
+    (okv st "NCCL_BCAST_BATCH" (list "0" "0" "2" (h a) (h b)))
+    (errv st "bcast root" "NCCL_BCAST_BATCH" (list "0" "9" "1" (h a)) "ERR_INVALID_ARG"))
+  (okv st "CKPT_OPTIM_RESET_ROUND" (list state))
+  (okv st "CKPT_ASYNC_INIT" (list "4096"))
+  (let* ((w (t! st 0 4 t)) (x (t! st 0 2 t)) (dst (t! st 0 4 t)) (dst2 (t! st 0 2 t)))
+    (fill! st w (list 1.5 2.5 3.5 4.5))
+    (fill! st x (list 7.0 8.0))
+    (let ((job (okv st "CKPT_ASYNC_BEGIN" (list "a.bin" "3" "0" "1" "1"))))
+      (okv st "CKPT_ASYNC_ADD" (list job "w" (h w)))
+      (errv st "ckpt duplicate" "CKPT_ASYNC_ADD" (list job "w" (h w)) "ERR_INVALID_ARG")
+      (okv st "CKPT_ASYNC_ADD_MANY" (list job "1" "x" (h x) "0" "0"))
+      (let ((done (okv st "CKPT_ASYNC_COMMIT" (list job))))
+        (chk st "commit size" (equal (cadr (words done)) "344")))
+      (chk st "poll done" (equal (car (words (okv st "CKPT_ASYNC_POLL" (list job)))) "done"))
+      (okv st "CKPT_ASYNC_WAIT" (list job))
+      (okv st "CKPT_ASYNC_STAT" nil)
+      (errv st "unknown job" "CKPT_ASYNC_POLL" (list "99") "ERR_INVALID_ARG"))
+    (let ((job (okv st "CKPT_ASYNC_BEGIN" (list "b.bin" "4" "0" "1"))))
+      (okv st "CKPT_ASYNC_ABORT" (list job)))
+    (let ((lid (car (words (okv st "CKPT_LOAD_OPEN" (list "a.bin"))))))
+      (okv st "CKPT_LOAD_VERIFY" (list lid))
+      (okv st "CKPT_LOAD_SLICE" (list lid "w" (h dst)))
+      (chk st "slice bytes" (and (f64= (atf st dst 0) 1.5) (f64= (atf st dst 3) 4.5)))
+      (okv st "CKPT_LOAD_SLICE_MANY" (list lid "1" "x" (h dst2) "0" "0" "0"))
+      (chk st "slice many" (f64= (atf st dst2 1) 8.0))
+      (errv st "slice missing" "CKPT_LOAD_SLICE" (list lid "nope" (h dst)) "ERR_INVALID_ARG")
+      (okv st "CKPT_LOAD_CLOSE" (list lid))
+      (errv st "closed reader" "CKPT_LOAD_VERIFY" (list lid) "ERR_INVALID_ARG"))
+    (errv st "missing shard" "CKPT_LOAD_OPEN" (list "nope.bin") "ERR_IO"))
+  (okv st "DIST_ABORT_EPOCH" nil)
+  (chk st "watchdog inactive" (equal (okv st "DIST_WATCHDOG_CHECK" (list "0")) "inactive"))
+  t)
+
+;; Shampoo and AdamClippy FFI on CPU and CUDA.
+(def- test-ffi ((st c/Rt) (cu c/Rt)) -> bool !ffi
+  (let* ((w (t! st 0 4 nil)) (g (t! st 0 4 nil)) (m (t! st 0 4 nil)) (v (t! st 0 4 nil))
+         (opts (map "lr" 0.1 "beta1" 0.9 "beta2" 0.999 "eps" 0.00000001
+                    "weight-decay" 0.0 "grad-scale" 1.0 "gamma1" 0.0 "gamma2" 1.0
+                    "step" 1 "flags" 1 "reserved" 0)))
+    (fill! st w (list 1.0 1.0 1.0 1.0))
+    (fill! st g (list 0.5 0.25 -0.5 0.0))
+    (chk st "clippy" (not (c/err-p (o/ffi-adam-clippy-step st (list w 0 g m v 0) opts))))
+    (chk st "clippy moved" (f64< (atf st w 0) 1.0))
+    (chk st "clippy v3" (not (c/err-p (o/ffi-adam-clippy-v3-step st (list w 0 g m v 0) opts))))
+    (chk st "clippy stale first"
+         (c/err-p (o/ffi-adam-clippy-step st (list 424242 0 g m v 0) (put opts "lr" -1.0))))
+    (let ((acc (t! st 0 2 nil)) (idx (t! st 2 2 nil)) (sg (t! st 0 4 nil)))
+      (fill! st sg (list 1.0 1.0 1.0 1.0))
+      (chk st "rowwise ffi"
+           (not (c/err-p (o/ffi-rowwise-adagrad-step st (list w acc idx sg) 2 2 2 0.1 0.001 0.0)))))
+    (let* ((sw (t! st 0 16 nil)) (sg (t! st 0 16 nil))
+           (sh (o/ffi-shampoo-create st 4 4 4 0 1))
+           (so (map "lr" 0.01 "beta1" 0.9 "beta2" 0.999 "eps" 0.0001
+                    "weight-decay" 0.0 "graft" 0 "root-iterations" 0)))
+      (fill! st sw (list 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0))
+      (fill! st sg (list 0.1 0.0 0.0 0.0 0.0 0.1 0.0 0.0 0.0 0.0 0.1 0.0 0.0 0.0 0.0 0.1))
+      (chk st "shampoo create" (not (c/err-p sh)))
+      (chk st "shampoo step" (not (c/err-p (o/ffi-shampoo-step st (c/value sh) sw sg so))))
+      (chk st "shampoo moved" (f64< (atf st sw 0) 1.0))
+      (chk st "shampoo stats" (fx= (car (o/ffi-shampoo-reg-stats st)) 1))
+      (chk st "shampoo destroy" (not (c/err-p (o/ffi-shampoo-destroy st (c/value sh)))))
+      (chk st "shampoo stale" (c/err-p (o/ffi-shampoo-step st (c/value sh) sw sg so))))
+    (let ((w2 (t! cu 0 512 t)) (g2 (t! cu 0 512 t)) (m2 (t! cu 0 512 t)) (v2 (t! cu 0 512 t)))
+      (chk cu "clippy cuda" (not (c/err-p (o/ffi-adam-clippy-v3-step cu (list w2 0 g2 m2 v2 0) opts))))
+      (chk cu "clippy kernels" (and (ran? cu "sh_adam_tw_max") (ran? cu "sh_adam_tw_apply"))))
+    t))
+
+;; Every verb ran, registry shapes and session gates.
+(def- test-cover ((st c/Rt) (cpu c/Rt)) -> bool !ffi
+  (let ((reg (o/cuda-optim-register-tags! (map))))
+    (chk st "82 verbs" (fx= (len (o/cuda-optim-verb-names)) 82))
+    (chk st "registry" (fx= (len (map-keys reg)) 82))
+    (chk st "fallthrough" (null (d st "SOMEONE_ELSE" nil)))
+    (chk st "pt fallthrough" (null (d st "PT_NOPE" nil)))
+    (errv cpu "cpu pretrain gate" "PT_PREPARE" nil "ERR_NO_CUDA")
+    (chk st "guard prefix" (null (d st "GRAD_FINITE_NOPE" nil)))
+    t))
+
+;; ---- Strict mock driver ----
+
+;; This driver knows the operations of the contract and nothing else. It
+;; checks the operands of each one: a handle is never 0 and must be live, a
+;; byte range lies inside one live block, and every launch names its entry
+;; point, uses one block in y and z on both levels and passes arguments in the
+;; range of their C types. A call that breaks a rule fails with 999, and
+;; refused? makes the suite fail at the end. Device memory comes from the
+;; in-memory device of the module. Files live in a small tree of its own.
+
+;; Record of the mock in the session map: "mods" and "fns" by handle, open
+;; "files" by handle, the file "tree" by path, "refused" calls, "next" handle.
+(def- mk ((s any)) -> any (map-get-or s "mock" (map "tree" (first-tree))))
+;; Stores it.
+(def- mk! ((hd c/RtState) (m any)) -> bool !ffi
+  (c/rt-serve hd "state-set!" (put (c/rt-serve hd "state-get" nil) "mock" m)) t)
+
+;; Tree of a new session: a path maps to 'dir, 'link, 'foreign or (file bytes).
+(def- first-tree () -> any
+  (map "/" 'dir "/etc" 'dir "/etc/shard.bin" (list 'file "") "/tmp" 'dir "/tmp/up" 'link "/tmp/sub" 'dir "/tmp/link.bin" 'link "/tmp/root.bin" 'foreign
+       "/tmp/alien-ml-1000-peer" 'dir "/tmp/alien-ml-1000-peer/x.bin" (list 'file "") "/tmp/.alien-ml-init-7" 'dir
+       "/tmp/alien-ml-cache-1" 'dir "/tmp/alien-ml-cache-1/k.bin" (list 'file "") "/tmp/kc" 'dir "/tmp/bulk-in.bin" (list 'file "")
+       "/tmp/alien-ml-1000-me" 'dir "/tmp/alien-ml-1000-me/rpc.shm" (list 'file "") "/tmp/alien-ml-1000-me/bulk-in.bin" (list 'file "")
+       "/tmp/alien-ml-1000-me/dir" 'dir "/tmp/alien-ml-1000-me/away" 'link))
+
+;; Path of a name in a directory.
+(def- under ((dir str) (name str)) -> str (if (equal dir "/") (cat "/" name) (cat dir "/" name)))
+;; Open record (kind path) of a handle, or nil.
+(def- opened ((m any) (x any)) -> any (map-get-or (map-get-or m "files" (map)) x nil))
+;; Path of an open directory handle.
+(def- dir-of ((m any) (x any)) -> str (cadr (opened m x)))
+;; Entry of the tree, or nil.
+(def- entry ((m any) (p str)) -> any (map-get-or (get m "tree") p nil))
+
+;; True for a live handle of a kind.
+(def- open? ((m any) (x any) (kind sym)) -> bool
+  (and (fixnump x) (fx> x 0) (let ((e (opened m x))) (and (not (null e)) (eq (car e) kind)))))
+;; True for a plain name in a directory.
+(def- name? ((x any)) -> bool (and (stringp x) (fx> (len x) 0) (fx< (string-find x "/" 0) 0) (null (member x '("." "..")))))
+;; True for a positive handle.
+(def- pos? ((x any)) -> bool (and (fixnump x) (fx> x 0)))
+;; True for positive handles only.
+(def- all-pos? ((xs any)) -> bool (c/all? xs (lambda (x) (pos? x))))
+
+;; Base of the live block that holds [p, p + n), or 0.
+(def- block-of ((mem any) (ks any) (p i64) (n i64)) -> i64
+  (cond ((null ks) 0)
+        ((and (>= p (car ks)) (<= (+ p n) (+ (car ks) (car (get mem (car ks)))))) (car ks))
+        (t (block-of mem (cdr ks) p n))))
+;; True when [p, p + n) lies in one live block. Nothing lies at 0.
+(def- live? ((s any) (p any) (n any)) -> bool
+  (and (pos? p) (fixnump n) (>= n 0) (fx> (block-of (get s "mem") (map-keys (get s "mem")) p n) 0)))
+;; True for the base of a live block.
+(def- base? ((s any) (p any)) -> bool (and (pos? p) (has (get s "mem") p)))
+
+;; True when a kernel argument is in the range of its C type, and a pointer is
+;; 0 for an absent operand or points into a live block.
+(def- arg-ok? ((s any) (a any)) -> bool
+  (let ((k (car a)) (v (cadr a)))
+    (cond ((eq k 'i32) (and (>= v -2147483648) (<= v 2147483647)))
+          ((eq k 'u32) (and (>= v 0) (<= v 4294967295)))
+          ((eq k 'ptr) (or (equal v 0) (live? s v 1)))
+          ((eq k 'u64) (and (>= v 0) (<= v 18446744073709551615)))
+          ((eq k 'i64) (and (>= v -9223372036854775808) (<= v 9223372036854775807)))
+          ((eq k 'bytes) (stringp v)) ((or (eq k 'f32) (eq k 'f64)) (f64p v)) (t nil))))
+
+;; Launch of a bound entry point: (fn name gx gy gz bx by bz smem stream args).
+(def- launch-ok? ((s any) (m any) (a any)) -> bool
+  (and (fx= (len a) 11) (pos? (car a)) (equal (map-get-or (map-get-or m "fns" (map)) (car a) "") (cadr a))
+       (>= (nth 2 a) 1) (<= (nth 2 a) 2147483647) (fx= (nth 3 a) 1) (fx= (nth 4 a) 1)
+       (not (null (member (nth 5 a) '(1 32 128 256 512)))) (fx= (nth 6 a) 1) (fx= (nth 7 a) 1)
+       (>= (nth 8 a) 0) (<= (nth 8 a) 131072) (pos? (nth 9 a)) (fx> (len (nth 10 a)) 0)
+       (c/all? (nth 10 a) (lambda (x) (arg-ok? s x)))))
+
+;; Operand rules of the memory, stream and module operations, or 'other.
+(def- device-ok? ((s any) (m any) (op str) (a any)) -> any
+  (let ((n (len a)))
+    (cond ((equal op "ptx-emit") (and (fx= n 2) (stringp (car a)) (stringp (cadr a))))
+          ((equal op "cu-module-load-data") (and (fx= n 2) (stringp (cadr a))))
+          ((equal op "cu-module-get-function") (and (fx= n 2) (pos? (car a)) (has (map-get-or m "mods" (map)) (car a))))
+          ((member op '("cu-module-unload" "defer-stuck-handles")) (and (fx= n 1) (pos? (car a)) (has (map-get-or m "mods" (map)) (car a))))
+          ((equal op "cu-func-set-attribute") (and (fx= n 3) (stringp (car a)) (pos? (cadr a)) (pos? (nth 2 a))))
+          ((equal op "cu-launch-kernel") (launch-ok? s m a))
+          ((equal op "cu-mem-alloc") (and (fx= n 1) (>= (car a) 0) (<= (car a) 68719476736)))
+          ((equal op "host-alloc") (and (fx= n 2) (>= (car a) 0) (<= (car a) 68719476736)))
+          ((member op '("cu-mem-free" "host-free" "cu-mem-quarantine")) (and (fx= n 1) (base? s (car a))))
+          ((equal op "mem-read") (and (fx= n 2) (live? s (car a) (cadr a))))
+          ((equal op "mem-write") (and (fx= n 2) (stringp (cadr a)) (live? s (car a) (len (cadr a)))))
+          ((member op '("cu-memcpy-dtod" "cu-memcpy-dtod-async"))
+           (and (fx= n 4) (> (nth 2 a) 0) (live? s (car a) (nth 2 a)) (live? s (cadr a) (nth 2 a)) (pos? (nth 3 a))))
+          ((equal op "cu-memset-d8-async") (and (fx= n 4) (> (nth 2 a) 0) (live? s (car a) (nth 2 a)) (pos? (nth 3 a))))
+          ((equal op "cu-memset-d32-async") (and (fx= n 4) (> (nth 2 a) 0) (live? s (car a) (* 4 (nth 2 a))) (pos? (nth 3 a))))
+          ((member op '("cu-stream-synchronize" "aux-use")) (and (fx= n 1) (pos? (car a))))
+          ((member op '("cu-event-query" "cu-event-synchronize")) (and (fx= n 1) (pos? (car a)) (has (map-get-or m "events" (map)) (car a))))
+          ((member op '("aux-fork" "aux-join")) (and (fx= n 2) (all-pos? a) (not (equal (car a) (cadr a)))))
+          ((equal op "cu-event-record-d2h") (and (fx= n 3) (live? s (car a) 4) (>= (cadr a) 0) (< (cadr a) 16) (pos? (nth 2 a))))
+          ((equal op "poll-ring-read") (and (fx= n 1) (>= (car a) 0) (< (car a) 16)))
+          ((member op '("now-ms" "aux-ensure" "cgraph-mark-failed" "ckpt-writer-join")) (null a))
+          (t 'other))))
+
+;; Operand rules of BLAS, events, collectives and checkpoint jobs, or 'other.
+(def- comm-ok? ((s any) (op str) (a any)) -> any
+  (let ((n (len a)))
+    (cond ((equal op "cublaslt-lt-gemm")
+           (and (fx= n 9) (fx= (len (car a)) 5) (fx= (len (cadr a)) 5) (c/all? (c/list-take (cadr a) 3) (lambda (p) (live? s p 1)))
+                (c/all? (cadr a) (lambda (p) (or (equal p 0) (live? s p 1)))) (fx= (len (nth 2 a)) 5) (pos? (nth 7 a))))
+          ((equal op "cublaslt-matmul")
+           (and (fx= n 12) (all-pos? (c/list-take (cdr a) 3)) (c/all? (c/list-take (c/list-drop a 6) 3) (lambda (p) (live? s p 1))) (pos? (nth 11 a))))
+          ((member op '("event-check" "comm-wait-event" "comm-record-event" "ckpt-job-state")) (and (fx= n 1) (pos? (car a))))
+          ((equal op "ckpt-job-wait") (and (fx= n 2) (pos? (car a)) (>= (cadr a) 0)))
+          ((member op '("nccl-all-gather" "nccl-reduce-scatter-avg"))
+           (and (fx= n 5) (>= (car a) 0) (live? s (cadr a) 1) (live? s (nth 2 a) 1) (pos? (nth 3 a)) (not (null (member (nth 4 a) '(0 8))))))
+          ((equal op "nccl-lane-allreduce-range")
+           (and (fx= n 8) (>= (car a) 0) (live? s (cadr a) 1) (>= (nth 2 a) 0) (stringp (nth 4 a)) (>= (nth 5 a) 0) (>= (nth 6 a) 0)))
+          ((member op '("nccl-abort-comm" "nccl-comm-async-error")) (and (fx= n 1) (>= (car a) 0)))
+          ((equal op "nccl-bcast-group")
+           (and (fx= n 3) (>= (car a) 0) (>= (cadr a) 0) (c/all? (nth 2 a) (lambda (x) (and (pos? (car x)) (live? s (cadr x) (nth 2 x)))))))
+          ((equal op "cgraph-capture-slots") (and (fx= n 1) (all-pos? (car a))))
+          ((equal op "dist-set-timeout") (and (fx= n 2) (>= (car a) 0) (pos? (cadr a))))
+          ((equal op "dist-abort-epoch") (and (fx= n 1) (c/all? (car a) (lambda (g) (>= g 0)))))
+          ((equal op "host-slot-written") (and (fx= n 2) (pos? (car a)) (live? s (cadr a) 0)))
+          ((equal op "xform-dispatch") (and (fx= n 2) (not (null (member (car a) '("XFORM_SWIGLU_BWD" "XFORM_RMSNORM_BWD"))))))
+          (t 'other))))
+
+;; Operand rules of the file operations. Nil for an unknown operation.
+(def- file-ok? ((m any) (op str) (a any)) -> bool
+  (let ((n (len a)))
+    (cond ((equal op "dir-open") (and (fx= n 1) (stringp (car a))))
+          ((member op '("dir-enter" "file-kind" "file-create" "file-unlink")) (and (fx= n 2) (open? m (car a) 'dir) (name? (cadr a))))
+          ((member op '("dir-close" "dir-sync")) (and (fx= n 1) (open? m (car a) 'dir)))
+          ((equal op "file-open") (and (fx= n 3) (open? m (car a) 'dir) (name? (cadr a))))
+          ((equal op "file-rename") (and (fx= n 3) (open? m (car a) 'dir) (name? (cadr a)) (name? (nth 2 a))))
+          ((equal op "file-read") (and (fx= n 3) (open? m (car a) 'file) (>= (cadr a) 0) (pos? (nth 2 a)) (<= (nth 2 a) 4194304)))
+          ((equal op "file-write") (and (fx= n 3) (open? m (car a) 'temp) (>= (cadr a) 0) (stringp (nth 2 a)) (<= (len (nth 2 a)) 4194304)))
+          ((equal op "file-sync") (and (fx= n 1) (open? m (car a) 'temp)))
+          ((equal op "file-close") (and (fx= n 1) (or (open? m (car a) 'file) (open? m (car a) 'temp))))
+          ((equal op "session-file") (and (fx= n 2) (not (null (member (car a) '("reserve" "commit" "release")))) (name? (cadr a))))
+          ((equal op "ckpt-publish-async") (and (fx= n 7) (pos? (car a)) (open? m (cadr a) 'dir) (open? m (nth 2 a) 'temp) (name? (nth 3 a)) (name? (nth 4 a))))
+          (t nil))))
+
+;; Opens a directory or a file: stores the record and answers (handle x).
+(def- grant! ((hd c/RtState) (m any) (kind sym) (path str) (x any)) -> any !ffi
+  (let ((k (map-get-or m "next" 1)))
+    (mk! hd (put (put m "next" (+ k 1)) "files" (put (map-get-or m "files" (map)) k (list kind path))))
+    (list k x)))
+;; Place of a directory.
+(def- place-of ((path str)) -> any
+  (cond ((equal path "/tmp/alien-ml-1000-me") 'session) ((equal path "/tmp/kc") 'cache) (t nil)))
+;; Stores a file tree entry, or removes it.
+(def- tree! ((hd c/RtState) (m any) (path str) (e any)) -> i64 !ffi
+  (mk! hd (put m "tree" (if (null e) (del (get m "tree") path) (put (get m "tree") path e)))) 0)
+;; Forgets a handle.
+(def- shut! ((hd c/RtState) (m any) (x any)) -> i64 !ffi (mk! hd (put m "files" (del (get m "files") x))) 0)
+
+;; The file system. Failures answer a negated errno, as a real driver does.
+(def- file-op ((hd c/RtState) (m any) (op str) (a any)) -> any !ffi
+  (let* ((path (cond ((equal op "dir-open") (if (equal (car a) "") "/tmp/alien-ml-1000-me" (car a)))
+                     ((opened m (car a)) (if (and (fx>= (len a) 2) (stringp (cadr a))) (under (dir-of m (car a)) (cadr a)) (dir-of m (car a)))) (t "")))
+         (e (entry m path)))
+    (cond
+      ((member op '("dir-open" "dir-enter"))
+       (cond
+         ((eq e 'dir) (grant! hd m 'dir path (place-of path)))
+         ((null e) -2)
+         (t -40)))
+      ((equal op "file-kind") (cond ((null e) 'none) ((pairp e) 'mine) (t 'other)))
+      ((equal op "file-open")
+       (cond
+         ((pairp e) (grant! hd m 'file path (len (cadr e))))
+         ((null e) -2)
+         (t -40)))
+      ((equal op "file-create")
+       (let* ((name (cat (cadr a) "1." (str (map-get-or m "next" 1)))) (p (under (dir-of m (car a)) name)))
+         (grant! hd (put m "tree" (put (get m "tree") p (list 'file ""))) 'temp p name)))
+      ((equal op "file-read") (c/bytes-slice (cadr e) (cadr a) (nth 2 a)))
+      ((equal op "file-write") (tree! hd m path (list 'file (c/splice (cadr e) (cadr a) (nth 2 a)))))
+      ((equal op "file-rename") (tree! hd (put m "tree" (del (get m "tree") path)) (under (dir-of m (car a)) (nth 2 a)) e))
+      ((equal op "file-unlink") (tree! hd m path nil))
+      ((member op '("dir-close" "file-close")) (shut! hd m (car a)))
+      ((equal op "ckpt-publish-async")
+       (if (map-get-or (get (c/rt-serve hd "state-get" nil) "cfg") "writer" nil)
+         (progn (mk! hd (put (put m "job" a) "answers" (put (map-get-or m "answers" (map)) (car a) (list "writing" 0 0.0 nil)))) 0)
+         'unhandled))
+      (t 0))))
+
+;; The writer thread of the mock, with config "writer": runs the job that it
+;; took, as the driver contract asks, and keeps the answer for its state.
+(def- run-writer! ((st c/Rt) (ms f64)) -> bool !ffi
+  (let* ((a (get (mk (funcall st "state-get" nil)) "job"))
+         (e (o/cuda-optim-writer-publish! st (cadr a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)))
+         (s (funcall st "state-get" nil)) (m (mk s)))
+    (funcall st "state-set!" (put s "mock" (put m "answers" (put (get m "answers") (car a) (list (if (null e) "done" "error") 0 ms e)))))
+    t))
+
+;; Module handles, entry points, events with the word that each one copied, and
+;; the in-memory device for the rest of the calls that passed their rules.
+(def- device-op ((hd c/RtState) (m any) (op str) (a any)) -> any !ffi
+  (let ((k (map-get-or m "next" 1)))
+    (cond ((equal op "xform-dispatch") 0)
+          ((equal op "cu-module-load-data") (mk! hd (put (put m "next" (+ k 1)) "mods" (put (map-get-or m "mods" (map)) k (car a)))) k)
+          ((equal op "cu-module-get-function") (mk! hd (put (put m "next" (+ k 1)) "fns" (put (map-get-or m "fns" (map)) k (cadr a)))) k)
+          ((equal op "cu-module-unload") (mk! hd (put m "mods" (del (get m "mods") (car a)))) 0)
+          ((equal op "cu-event-record-d2h")
+           (let* ((s (c/rt-serve hd "state-get" nil)) (b (block-of (get s "mem") (map-keys (get s "mem")) (car a) 4))
+                  (w (c/get-u32 (cat (c/bytes-slice (cdr (get (get s "mem") b)) (- (car a) b) 4) (c/bytes-zeros 4)) 0)))
+             (mk! hd (put (put (put m "next" (+ k 1)) "events" (put (map-get-or m "events" (map)) k t)) "ring" (put (map-get-or m "ring" (map)) (cadr a) w))) k))
+          ((equal op "poll-ring-read") (get (get m "ring") (car a)))
+          ((member op '("cu-event-query" "cu-event-synchronize")) 0)
+          ((equal op "ckpt-job-state") (map-get-or (map-get-or m "answers" (map)) (car a) 'unhandled))
+          (t (c/rt-serve hd op a)))))
+
+;; Fault of an operation from the config map "fail": a result, or (nth k rc) for
+;; the k-th call from now and those after it. Nil means no fault.
+(def- fault ((hd c/RtState) (s any) (op str)) -> any !ffi
+  (let ((f (map-get-or (map-get-or (get s "cfg") "fail" (map)) op nil)))
+    (if (not (and (pairp f) (eq (car f) 'nth))) f
+      (let ((k (cadr f)) (cfg (get s "cfg")))
+        (if (fx= k 1) (nth 2 f)
+          (progn (c/rt-serve hd "state-set!" (put s "cfg" (put cfg "fail" (put (get cfg "fail") op (list 'nth (fx- k 1) (nth 2 f)))))) nil))))))
+
+;; The driver. Config "sums" answers the norm readbacks of a Shampoo root,
+;; first a norm and then a zero residual. A join of a stream in config
+;; "dead-streams" answers 400, as CUDA does for a destroyed handle.
+(def- mock-op ((hd c/RtState) (op str) (a any)) -> any !ffi
+  (if (or (equal op "state-get") (equal op "state-set!")) (c/rt-serve hd op a)
+    (let* ((s (c/rt-serve hd "state-get" nil)) (m (mk s)) (d1 (device-ok? s m op a)) (d2 (if (eq d1 'other) (comm-ok? s op a) d1))
+           (file (eq d2 'other)) (ok (if file (file-ok? m op a) d2)))
+      (if (not ok) (progn (mk! hd (put m "refused" (cons (cons op a) (map-get-or m "refused" nil)))) 999)
+        (let ((rc (fault hd s op)))
+          (cond ((not (null rc)) rc)
+                ((and (equal op "cu-stream-synchronize") (not (null (member (car a) (map-get-or (get s "cfg") "dead-streams" nil))))) 400)
+                (file (file-op hd m op a))
+                ((and (equal op "mem-read") (map-get-or (get s "cfg") "sums" nil) (or (fx= (cadr a) 8) (fx= (cadr a) 16)))
+                 (let ((k (map-get-or s "reads" 0)))
+                   (if (fx= (cadr a) 8) (c/rt-serve hd "state-set!" (put s "reads" (+ k 1))))
+                   (if (fx= (cadr a) 16) (cat (bytes-u64 (f64->bits 4.0)) (bytes-u64 (f64->bits 1.0)))
+                     (bytes-u64 (f64->bits (if (fx= (mod k 2) 0) 1.0 0.0))))))
+                (t (device-op hd m op a))))))))
+
+;; Calls that a session made and the mock refused.
+(def- refused ((st c/Rt)) -> any !ffi (map-get-or (mk (funcall st "state-get" nil)) "refused" nil))
+
+;; ---- Every verb on a fresh session, with one accepted call each ----
+
+;; Allocates one named tensor of the fixture.
+(def- named ((st c/Rt) (m any) (k str) (dt i64) (n i64)) -> any !ffi
+  (put m k (h (t! st dt n (c/rt-is-cuda st)))))
+;; Allocates tensors k0..k(n-1) of one dtype and size.
+(def- family ((st c/Rt) (m any) (k str) (dt i64) (size i64) (n i64)) -> any !ffi
+  (if (fx= n 0) m (family st (named st m (cat k (str (fx- n 1))) dt size) k dt size (fx- n 1))))
+
+;; Fixture of one session: tensors by name, two packed lists and one open
+;; list, a packed span, a poll ticket, a stored shard, a reader and a staging
+;; job. The names of a case below refer to it.
+(def- fixture ((st c/Rt)) -> any !ffi
+  (let* ((m (family st (family st (family st (family st (family st (family st (map) "g" 0 2048 5) "f" 0 256 9) "b" 8 256 4) "i" 2 256 4) "l" 4 256 2) "d" 1 4 2))
+         (m2 (named st (named st m "s" 0 4) "h" 0 128)) (s (c/value (d st "OPTIM_STATE_NEW" (list "65536" "2" "0.5" "2000")))))
+    (fill! st (c/parse-u64 (get m2 "s")) (list 1.0))
+    (d st "OPTIM_LIST_NEW" (list "ADAM" "1"))
+    (d st "OPTIM_LIST_ADD" (cons "1" (names m2 "f0 f1 f2 f3")))
+    (d st "OPTIM_PACK_LIST" (list "1"))
+    (d st "OPTIM_LIST_NEW" (list "SGD" "1"))
+    (d st "OPTIM_LIST_ADD" (cons "2" (names m2 "f4 f5 f6")))
+    (d st "OPTIM_PACK_LIST" (list "2"))
+    (d st "OPTIM_LIST_NEW" (list "G" "2"))
+    (d st "OPTIM_TRAIN_SPANS_NEW" (list "1"))
+    (d st "OPTIM_TRAIN_SPANS" (names m2 "1 0 1 f0 f1 f2 f3 b0 256 0 0 0"))
+    (d st "OPTIM_TRAIN_SPANS_PACK" (list "1"))
+    (d st "GRAD_FINITE_POLL_ASYNC" (names m2 "i0"))
+    (d st "CKPT_ASYNC_BEGIN" (list "x.bin" "1" "0" "1" "1"))
+    (d st "CKPT_ASYNC_ADD" (names m2 "1 w f7"))
+    (d st "CKPT_ASYNC_COMMIT" (list "1"))
+    (d st "CKPT_LOAD_OPEN" (list "x.bin"))
+    (d st "CKPT_ASYNC_BEGIN" (list "y.bin" "1" "0" "1" "1"))
+    (put m2 "S" s)))
+
+;; Words of a case with fixture names replaced by handles.
+(def- names ((m any) (s str)) -> any (names-go m (words s) nil))
+;; Walks the words.
+(def- names-go ((m any) (ws any) (acc any)) -> any
+  (if (null ws) (reverse acc) (names-go m (cdr ws) (cons (map-get-or m (car ws) (car ws)) acc))))
+
+;; One accepted call per verb, as "VERB args" with "; " after a setup call.
+(def- cases () -> any
+  (list "CUDA_ADAMW_FUSED_STEP 1 S 0.001 0.9 0.999 1e-8 0.01 0" "CUDA_CLIP_GRAD_NORM_FUSED 1 S 1 0"
+        "CUDA_CROSS_ENTROPY_FWD_BWD f0 i1 f1 f2 f3 2 8 -100 1 8" "CUDA_SWIGLU_BWD 1" "CUDA_RMSNORM_RESIDUAL_BWD 1"
+        "OPTIM_LIST_NEW ADAM 4" "OPTIM_LIST_ADD 3 f0" "OPTIM_LIST_WD 3 0 0.01" "OPTIM_PACK_LIST 1 8192"
+        "OPTIM_LIST_FREE 1" "OPTIM_STATE_NEW 65536 2 0.5 2000" "OPTIM_STATE_READ S" "OPTIM_STATE_DUMP S"
+        "OPTIM_STATE_RESTORE S 0 3ff0000000000000 3ff0000000000000 47800000 0 0 2000 4000000000000000 3fe0000000000000 0 0 0 0 3f800000 0 0 0"
+        "OPTIM_STATE_SET S lr 0.1" "OPTIM_MULTI_GRAD_NORM 1 S 1 0"
+        "OPTIM_MULTI_ADAMW 1 S 0.001 0.9 0.999 1e-8 0.01 0" "OPTIM_MULTI_SGD 2 S 0.1 0.9 0 0.01 0" "OPTIM_MULTI_ZERO 1"
+        "OPTIM_TRAIN_SPANS_NEW 2" "OPTIM_TRAIN_SPANS 1 0 1 f0 f1 f2 f3 b0 256 2 i1 64" "OPTIM_TRAIN_SPANS_PACK 1"
+        "OPTIM_TRAIN_SPANS_FREE 1" "OPTIM_TRAIN_SPAN_SUMSQ 1 f8" "OPTIM_TRAIN_SPAN_ADAMW 1 f8 0.001 0.9 0.999 1e-8 0.01 1"
+        "OPTIM_TRAIN_SPLITK_REDUCE f0 2 8 f1" "OPTIM_TRAIN_EMBED_BWD f0 l0 l1 f1 i1 2 4 8"
+        "OPTIM_TRAIN_EMBED_SUMSQ f1 l0 2 4 8 f2"
+        "GRAD_FINITE_INIT i0" "GRAD_FINITE_CHECK f0 i0" "ADAMW_STEP_GUARDED f0 f1 f2 f3 i0 0.1 0.9 0.999 1e-8 0.01 1 1.0"
+        "ROWWISE_ADAGRAD_GUARDED f0 b0 s i0 4 64 0.1 0.01 0.001 0.5" "GRAD_GUARD_STEP_ADVANCE i0 d0 0.9 0.999"
+        "GRAD_GUARD_SCALE_SET s 0.5" "GRAD_FINITE_POLL_ASYNC i0" "GRAD_FINITE_POLL_READ 1" "GRAD_FINITE_POLL_WAIT 1"
+        "GRAD_FINITE_INFO"
+        "PT_LT_GEMM none f0 f1 f2 2 2 2 0 0 1 0 0 0" "PT_LN_BWD f0 f1 f2 0 f3 0 f4 2 4 0.001 0"
+        "OPTIM_MULTI_GRAD_NORM 1 S 1 2 ; PT_NORM_EXPORT S d0" "PT_NORM_DUMMY d0 d1 s" "PT_SUMSQ f0 8 d0"
+        "PT_INIT f0 2 4 4 0 0 4 18446744073709551615 0.1 0" "PT_ROPE_TABLE f0 f1 2 4 10000" "PT_COPY f0 f1 8"
+        "PT_NORM_BWD rms f0 f1 f2 f3 0 f4 b0 f5 2 4 0.001 0" "PT_XENT b0 i1 b1 f0 f1 2 8 1"
+        "PT_AR_RANGE 0 f0 8 mean 0 1 2" "PT_RESOURCES" "PT_PREPARE" "PT_STREAM_FORK" "PT_STREAM_FORK ; PT_STREAM_USE 1"
+        "PT_STREAM_FORK ; PT_STREAM_JOIN" "PT_ROPE_GQA_FWD b0 f0 f1 b1 b2 b3 2 2 2 1 8"
+        "PT_ROPE_GQA_BWD f0 f1 f2 f3 f4 b0 2 2 2 1 8" "PT_EMB_HIST_PUSH s f0 0.01 0.1 8"
+        "PT_EMB_LAZY_CATCHUP f0 f1 f2 b0 l0 i1 i2 i3 s f4 2 4 4 0.9 0.999 1e-8 8"
+        "PT_EMB_LAZY_STEP f0 f1 f2 f3 b0 i2 i3 s 2 4 4 0.01 0.1 0.9 0.999 1e-8 1"
+        "PT_EMB_LAZY_FLUSH f0 f1 f2 b0 i3 s f4 4 4 0.9 0.999 1e-8 8" "PT_EMB_HIST_STEPS f0"
+        "FSDP_P2P_RS_ASYNC 0 f0 h 1 2" "FSDP_P2P_AG_ASYNC 0 h f0 1 2"
+        "DIST_SET_TIMEOUT 0 5000" "DIST_WATCHDOG_CHECK 0" "DIST_ABORT_EPOCH" "NCCL_BCAST_BATCH 0 0 2 f0 f1"
+        "CKPT_OPTIM_RESET_ROUND S" "CKPT_ASYNC_INIT 4096" "CKPT_ASYNC_ABORT 2 ; CKPT_ASYNC_BEGIN z.bin 3 0 1 1 1"
+        "CKPT_ASYNC_ABORT 2" "CKPT_ASYNC_ADD 2 w f0 256 0" "CKPT_ASYNC_ADD_MANY 2 2 w f0 256 0 x f1 0 0"
+        "CKPT_ASYNC_COMMIT 2" "CKPT_ASYNC_POLL 1" "CKPT_ASYNC_WAIT 1 100" "CKPT_ASYNC_STAT" "CKPT_LOAD_OPEN x.bin"
+        "CKPT_LOAD_VERIFY 0" "CKPT_LOAD_SLICE 0 w f0 0 0 256" "CKPT_LOAD_SLICE_MANY 0 1 w f0 128 0 128" "CKPT_LOAD_CLOSE 0"))
+
+;; Runs the setup calls of a case and returns its verb and arguments.
+(def- open-case ((st c/Rt) (m any) (ws any) (acc any)) -> any !ffi
+  (cond ((null ws) (reverse acc))
+        ((equal (car ws) ";")
+         (let ((x (reverse acc))) (d st (car x) (cdr x)) (open-case st m (cdr ws) nil)))
+        (t (open-case st m (cdr ws) (cons (map-get-or m (car ws) (car ws)) acc)))))
+
+;; Tokens that no size, handle, count, flag or number may trip over: signs,
+;; every i32, i61, i64 and u64 limit, floats, offsets and malformed text.
+(def- hostile () -> any
+  (list "" "-1" "0" "-0" "1" "3" "x" "1.5" "-2.5" "nan" "inf" "-inf" "1e400" "1e-400" "1e39" "1e999999999999" "+1" "0x10" "0xffffffffffffffffff"
+        "2147483647" "2147483648" "4294967295" "4294967296" "1073741824" "1073741825" "576460752303423487" "576460752303423488"
+        "1152921504606846975" "1152921504606846976" "-1152921504606846976" "-1152921504606846977" "4611686018427387904"
+        "9223372036854775807" "9223372036854775808" "-9223372036854775808" "-9223372036854775809" "18446744073709551615"
+        "18446744073709551616" "340282366920938463463374607431768211456" "1000+1" "1000+" "+" "1000+257" "1000+1152921504606846976"
+        "1152921504606846976+1" "18446744073709551615+18446744073709551615" "h:" "h:1000" "h:1152921504606846976" "h:18446744073709551615"))
+
+;; True for a well-formed reply.
+(def- reply? ((r any)) -> bool
+  (and (pairp r) (if (c/err-p r) (and (c/rterr-p (c/value r)) (> (len (c/rterr-code (c/value r))) 0))
+                   (and (eq (car r) 'ok) (stringp (c/value r))))))
+
+;; Replaces argument i.
+(def- with-arg ((a any) (i i64) (x str)) -> any (c/list-set a i x ""))
+
+;; Every hostile token at argument i. Returns the calls that broke a rule.
+(def- fuzz-arg ((st c/Rt) (v str) (a any) (i i64) (xs any) (bad any)) -> any !ffi
+  (if (null xs) bad
+    (let* ((args (with-arg a i (car xs))) (r (d st v args)))
+      (fuzz-arg st v a i (cdr xs) (if (reply? r) bad (cons (cons v args) bad))))))
+;; Every argument position.
+(def- fuzz-args ((st c/Rt) (v str) (a any) (i i64) (bad any)) -> any !ffi
+  (if (fx>= i (len a)) bad (fuzz-args st v a (fx+ i 1) (fuzz-arg st v a i (hostile) bad))))
+;; Every shorter argument list, and three longer ones.
+(def- fuzz-count ((st c/Rt) (v str) (a any) (n i64) (bad any)) -> any !ffi
+  (if (fx< n 0) bad
+    (let* ((all (append a (list "0" "0" "0"))) (r (if (fx= n (len a)) (c/ok "") (d st v (c/list-take all n)))))
+      (fuzz-count st v a (fx- n 1) (if (reply? r) bad (cons (cons v n) bad))))))
+
+;; True for a verb that also runs on the CPU backend.
+(def- cpu-verb? ((v str)) -> bool
+  (or (fx= (string-find v "GRAD_" 0) 0) (fx= (string-find v "OPTIM_STATE_" 0) 0) (fx= (string-find v "DIST_" 0) 0)
+      (and (fx= (string-find v "CKPT_" 0) 0) (not (equal v "CKPT_OPTIM_RESET_ROUND")))
+      (not (null (member v '("PT_RESOURCES" "ADAMW_STEP_GUARDED" "ROWWISE_ADAGRAD_GUARDED"))))))
+
+;; One verb on its own session: the accepted call, then the hostile ones. A
+;; CPU session refuses the verbs that need a device.
+(def- fuzz-case ((st c/Rt) (sink c/Rt) (line str)) -> any !ffi
+  (let* ((m (fixture st))
+         (x (open-case st m (words line) nil))
+         (v (car x))
+         (a (cdr x))
+         (r0 (d st v a))
+         (r
+           (cond
+             ((or (c/rt-is-cuda st) (cpu-verb? v)) r0)
+             ((c/err-p r0) (c/ok ""))
+             (t (c/err "ERR_INTERNAL" "ran without a device")))))
+    (chk sink (cat "accepts " v (if (c/err-p r) (cat ": " (c/rterr-code (c/value r)) " " (c/rterr-msg (c/value r))) "")) (and (reply? r) (not (c/err-p r))))
+    (let ((bad (fuzz-count st v a (fx+ (len a) 3) (fuzz-args st v a 0 nil))))
+      (chk sink (cat "fuzz " v " " (if (null bad) "" (str (car bad)))) (null bad))
+      (chk sink (cat "driver calls of " v " " (str (refused st))) (null (refused st)))
+      (chk sink (cat "no poison " v) (not (c/rt-poisoned? st)))
+      v)))
+
+;; Config of a two-rank CUDA session.
+(def- cuda-cfg () -> any
+  (map "is-cuda" t "record-effects" t "session-dir" "/tmp/alien-ml-1000-me" "sm-count" 2 "sm-arch" "sm_90a" "groups" (map 0 (map "live" t "world" 2 "nccl" t))))
+
+;; Every case on a fresh session of one backend. Returns the verbs seen.
+(def- fuzz-all ((sink c/Rt) (cuda bool) (cs any) (seen any)) -> any !ffi
+  (if (null cs) seen
+    (let* ((h1 (c/make-rt (put (cuda-cfg) "is-cuda" cuda)))
+           (v (fuzz-case (lambda ((op str) (a any)) -> any (mock-op h1 op a)) sink (car cs))))
+      (c/rt-close! h1)
+      (fuzz-all sink cuda (cdr cs) (cons v seen)))))
+
+;; ---- Registry and ownership ----
+
+;; Names that belong to other modules or to nobody.
+(def- foreign () -> any
+  (list "" "OPTIM_" "OPTIM_NOPE" "OPTIM_TRAIN_" "OPTIM_TRAIN_NOPE" "optim_list_new" "OPTIM_LIST_NEW " "GRAD_FINITE_" "GRAD_FINITE_NOPE"
+        "GRAD_GUARD_" "GRAD_GUARD_NOPE" "GRAD_NORM_MULTI" "PT_" "PT_NOPE" "CKPT_" "CKPT_NOPE" "FSDP_P2P_" "CUDA_" "CUDA_GEMM" "XFORM_SWIGLU_BWD"
+        "DIST_INIT" "DIST_DESTROY" "DIST_BARRIER" "DIST_BROADCAST" "DIST_ALLREDUCE" "DIST_SET_TIMEOUT_MS" "NCCL_BCAST" "SHM_ATTACH"
+        "SAFETENSORS_OPEN" "UPLOAD_MULTI" "SYNC" "SHUTDOWN"))
+
+;; Exact names only, one tag each, and a clash that raises.
+(def- test-registry ((st c/Rt)) -> bool (!ffi !try)
+  (let* ((ns (o/cuda-optim-verb-names)) (reg (o/cuda-optim-register-tags! (map "SYNC" 'core)))
+         (twice (xa-try (lambda () -> any (o/cuda-optim-register-tags! reg))))
+         (taken (xa-try (lambda () -> any (o/cuda-optim-register-tags! (map "DIST_ABORT_EPOCH" 'dist))))))
+    (chk st "no repeated verb" (not (c/dup? ns)))
+    (chk st "tags" (and (fx= (len (map-keys reg)) 83) (equal (get reg "SYNC") 'core)
+                        (c/all? ns (lambda (v) (equal (get reg v) 'cuda-optim)))))
+    (chk st "second registration raises" (equal (at twice 0) 'err))
+    (chk st "taken name raises" (equal (at taken 0) 'err))
+    (chk st "foreign owner" (c/all? (foreign) (lambda (v) (null (o/cuda-optim-verb-owner v)))))
+    (chk st "foreign dispatch" (none-run? st (foreign)))))
+;; True when no name is answered.
+(def- none-run? ((st c/Rt) (vs any)) -> bool !ffi
+  (or (null vs) (and (null (d st (car vs) nil)) (none-run? st (cdr vs)))))
+
+;; ---- Poisoned sessions ----
+
+;; Last call of a case, with fixture names replaced.
+(def- last-call ((m any) (ws any) (acc any)) -> any
+  (cond ((null ws) (reverse acc)) ((equal (car ws) ";") (last-call m (cdr ws) nil))
+        (t (last-call m (cdr ws) (cons (map-get-or m (car ws) (car ws)) acc)))))
+
+;; Every case on one poisoned session: each verb refuses without a driver call
+;; and without a change of the session. Returns the verbs that did.
+(def- poison-cases ((st c/Rt) (sink c/Rt) (m any) (cs any) (seen any)) -> any !ffi
+  (if (null cs) seen
+    (let* ((x (last-call m (words (car cs)) nil)) (v (car x)) (s0 (funcall st "state-get" nil)) (r (d st v (cdr x)))
+           (ok (and (c/err-p r) (equal (c/rterr-code (c/value r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (c/value r)) "session is poisoned")
+                    (equal s0 (funcall st "state-get" nil)))))
+      (chk sink (cat "poisoned refuses " v " " (str r)) ok)
+      (poison-cases st sink m (cdr cs) (if ok (cons v seen) seen)))))
+
+;; True when each verb without arguments gives the poison error.
+(def- gated? ((st c/Rt) (vs any)) -> bool !ffi
+  (or (null vs) (and (equal (say st (car vs) nil) "ERR_SESSION_POISONED") (gated? st (cdr vs)))))
+
+;; Poisons a session with work behind it, then tears it down.
+(def- test-poison ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let* ((m (fixture st)) (sh (o/ffi-shampoo-create st 4 4 4 0 1)))
+    (c/rt-poison! st)
+    (let* ((n (len (c/rt-effects st))) (seen (poison-cases st sink m (cases) nil)))
+      (chk sink "all 82 verbs refuse" (and (fx= (len seen) 82) (not (c/dup? seen)) (c/all? (o/cuda-optim-verb-names) (lambda (v) (not (null (member v seen)))))))
+      (chk sink "no driver call after the poison" (fx= (len (c/rt-effects st)) n))
+      ;; Bad arguments do not get past the gate either, and other names do.
+      (chk sink "gate before parsing" (gated? st (o/cuda-optim-verb-names)))
+      (chk sink "foreign names pass" (none-run? st (foreign)))
+      (chk sink "still no driver call" (fx= (len (c/rt-effects st)) n)))
+    (chk sink "poisoned step" (c/err-p (o/ffi-shampoo-step st (c/value sh) 1000 1001 (map "lr" 0.1))))
+    ;; C runs the session gate in destroy too, so the state stays for teardown.
+    (let ((r (o/ffi-shampoo-destroy st (c/value sh))))
+      (chk sink "poisoned destroy refuses"
+           (and (c/err-p r) (equal (c/rterr-code (c/value r)) "ERR_SESSION_POISONED")
+                (fx= (car (o/ffi-shampoo-reg-stats st)) 1))))
+    (let ((n (len (c/rt-effects st))))
+      (o/cuda-optim-cleanup! st)
+      (chk sink "poisoned teardown frees nothing" (c/all? (c/list-drop (c/rt-effects st) n)
+             (lambda (e) (not (null (member (car e) '("cu-mem-quarantine" "defer-stuck-handles" "ckpt-writer-join" "session-file" "dir-close" "file-close"))))))))))
+
+;; A healthy teardown gives every block and module back.
+(def- test-teardown ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let* ((m (fixture st)) (sh (o/ffi-shampoo-create st 4 4 4 0 1)))
+    (d st "PT_SUMSQ" (names m "f0 8 d0"))
+    (d st "CKPT_ASYNC_INIT" (list "4096"))
+    (free-named! st m (map-keys m))
+    (o/cuda-optim-cleanup! st)
+    (chk sink (cat "teardown leaks " (str (len (map-keys (c/rt-get st "mem" (map)))))) (null (map-keys (c/rt-get st "mem" (map)))))
+    (chk sink "teardown closes files" (null (open-handles st)))
+    (chk sink "teardown unloads" (and (effect? st "cu-module-unload") (null (map-keys (c/rt-get st "modules" (map)))) (not (c/err-p sh))))))
+;; Frees the tensors of a fixture.
+(def- free-named! ((st c/Rt) (m any) (ks any)) -> bool !ffi
+  (or (null ks) (progn (c/rt-tensor-free! st (c/parse-u64 (get m (car ks)))) (free-named! st m (cdr ks)))))
+
+;; ---- Driver faults ----
+
+;; Runs one call while an operation fails with rc, then clears the fault.
+(def- faulty ((st c/Rt) (op str) (rc any) (v str) (a any)) -> str !ffi
+  (c/rt-config-set! st "fail" (map op rc))
+  (let ((r (d st v a)))
+    (c/rt-config-set! st "fail" (map))
+    (if (c/err-p r) (c/rterr-code (c/value r)) "ok")))
+
+;; Each fault gives its own code, and only a lost stream or copy poisons.
+(def- test-faults ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let ((m (fixture st)))
+    (chk sink "alloc fault pack" (equal (faulty st "cu-mem-alloc" -2 "OPTIM_PACK_LIST" (list "1")) "ERR_OOM"))
+    (errv st "lost descriptor" "OPTIM_MULTI_ZERO" (list "1") "ERR_INVALID_ARG")
+    (okv st "OPTIM_PACK_LIST" (list "1"))
+    (chk sink "alloc fault state" (equal (faulty st "cu-mem-alloc" -2 "OPTIM_STATE_NEW" (list "1" "2" "0.5" "9")) "ERR_OOM"))
+    (chk sink "launch fault" (equal (faulty st "cu-launch-kernel" 719 "OPTIM_MULTI_ZERO" (list "1")) "ERR_CUDA"))
+    (chk sink "memset fault" (equal (faulty st "cu-memset-d32-async" 1 "GRAD_FINITE_INIT" (names m "i0")) "ERR_CUDA"))
+    (chk sink "copy fault" (equal (faulty st "cu-memcpy-dtod-async" 1 "PT_COPY" (names m "f0 f1 8")) "ERR_CUDA"))
+    (chk sink "gemm fault" (equal (faulty st "cublaslt-lt-gemm" 7 "PT_LT_GEMM" (names m "none f0 f1 f2 2 2 2 0 0 1 0 0 0")) "ERR_CUDA"))
+    (chk sink "nccl fault" (equal (faulty st "nccl-all-gather" 3 "FSDP_P2P_AG_ASYNC" (names m "0 h f0 0 0")) "ERR_DIST_NCCL"))
+    (chk sink "event fault" (equal (faulty st "comm-wait-event" 3 "FSDP_P2P_AG_ASYNC" (names m "0 h f0 1 0")) "ERR_CUDA"))
+    (chk sink "event id" (equal (faulty st "event-check" 1 "PT_AR_RANGE" (names m "0 f0 8 sum 0 1 0")) "ERR_INVALID_ARG"))
+    (chk sink "write fault" (equal (faulty st "file-write" 28 "CKPT_ASYNC_COMMIT" (list "2")) "ERR_IO"))
+    (chk sink "module fault" (equal (faulty st "cu-module-load-data" -218 "PT_PREPARE" nil) "ERR_CUDA"))
+    (chk sink "symbol fault" (equal (faulty st "cu-module-get-function" -500 "PT_PREPARE" nil) "ERR_CUDA"))
+    (chk sink "failed module unloads" (and (effect? st "cu-module-unload") (not (c/ptx-loaded? st "pretrain"))))
+    (chk sink "faults so far do not poison" (not (c/rt-poisoned? st)))
+    (chk sink "sync fault" (equal (faulty st "cu-stream-synchronize" 719 "OPTIM_STATE_READ" (names m "S")) "ERR_SESSION_POISONED"))
+    (chk sink "sync fault poisons" (c/rt-poisoned? st))))
+
+;; One fault that must poison: a call on a fresh fixture.
+(def- poisons ((st c/Rt) (sink c/Rt) (op str) (rc any) (line str) (code str)) -> bool !ffi
+  (let* ((x (open-case st (fixture st) (words line) nil)) (got (faulty st op rc (car x) (cdr x))))
+    (chk sink (cat op " fault in " (car x) ": " got) (and (equal got code) (c/rt-poisoned? st)))))
+
+;; ---- State images, rounds and graphs ----
+
+;; Reply payload, or the error code.
+(def- say ((st c/Rt) (v str) (a any)) -> str !ffi
+  (let ((r (d st v a))) (if (c/err-p r) (c/rterr-code (c/value r)) (c/value r))))
+;; Checks one reply.
+(def- says ((st c/Rt) (sink c/Rt) (v str) (a any) (want str)) -> bool !ffi
+  (let ((got (say st v a))) (chk sink (cat v " " (str a) " gave " got) (equal got want))))
+
+;; Bytes of a descriptor, a dump that restores itself, %.9g replies, limits.
+(def- test-state ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let* ((m (fixture st)) (s (get m "S")) (l (get (get (c/rt-sub st "optim") "lists") 1))
+         (bs (c/mem-read st (get l "desc") 200)) (top "0 3ff0000000000000 3ff0000000000000"))
+    (chk sink "descriptor header" (and (= (c/get-u64 bs 0) (+ 1330664525 (* 2 4294967296))) (fx= (c/get-u32 bs 8) 1) (fx= (c/get-u32 bs 16) 1)
+                                       (fx= (c/get-u32 bs 24) 8192) (fx= (c/get-u32 bs 32) 8) (fx= (c/get-u32 bs 40) 64) (fx= (c/get-u32 bs 48) 192)))
+    (chk sink "descriptor entry" (and (fx= (c/get-u32 bs 64) 256) (= (c/get-u64 bs 72) (c/tensorslot-dev-ptr (c/rt-tensor-get st (c/parse-u64 (get m "f0")))))
+                                      (f64= (bytes-f64-at bs 112) -1.0) (f64= (bytes-f64-at bs 176) -1.0) (= (c/get-u64 bs 192) 0)))
+    (okv st "OPTIM_STATE_SET" (list s "scale" "0.1"))
+    (says st sink "OPTIM_STATE_READ" (list s) "0 0 1 0 0.100000001 0 0 0")
+    (let ((dump (say st "OPTIM_STATE_DUMP" (list s))))
+      (says st sink "OPTIM_STATE_RESTORE" (cons s (words dump)) "")
+      (says st sink "OPTIM_STATE_DUMP" (list s) dump))
+    (says st sink "OPTIM_STATE_SET" (list s "scale" "3.4028234663852886e38") "")
+    (says st sink "OPTIM_STATE_SET" (list s "scale" "3.4028235677973367e38") "ERR_INVALID_ARG")
+    (says st sink "OPTIM_STATE_SET" (list s "step" "16777216" "0.9" "0.9") "ERR_INVALID_ARG")
+    (says st sink "OPTIM_STATE_RESTORE" (cons s (words (cat "4b800000 3ff0000000000000 3ff0000000000000 47800000 0 0 2000 4000000000000000 3fe0000000000000 0"))) "")
+    (says st sink "OPTIM_STATE_RESTORE" (cons s (words (cat "4b800001 3ff0000000000000 3ff0000000000000 47800000 0 0 2000 4000000000000000 3fe0000000000000 0"))) "ERR_INVALID_ARG")
+    (says st sink "OPTIM_STATE_RESTORE" (cons s (words (cat top " 47800000 0 4294967296 2000 4000000000000000 3fe0000000000000 0"))) "ERR_PARSE")
+    ;; At 2^24 a plain step is refused, and one that found_inf skips is not.
+    (says st sink "OPTIM_STATE_RESTORE" (cons s (words "4b800000 3ff0000000000000 3ff0000000000000 47800000 0 0 2000 4000000000000000 3fe0000000000000 0 0 0 1 3f800000 0 0 2")) "")
+    (says st sink "OPTIM_MULTI_ADAMW" (list "1" s "0.1" "0.9" "0.9" "1" "0" "0") "ERR_INVALID_ARG")
+    (says st sink "OPTIM_MULTI_ADAMW" (list "1" s "0.1" "0.9" "0.9" "1" "0" "1") "")
+    (says st sink "OPTIM_MULTI_ADAMW" (list "1" s "0.1" "0.9" "0.9" "1" "0" "1") "ERR_INVALID_ARG")
+    (says st sink "OPTIM_LIST_WD" (list "3" "2") "0")
+    (says st sink "CKPT_LOAD_VERIFY" (list "0") "verified 1024")
+    (says st sink "CKPT_LOAD_SLICE" (names m "0 w f8 200 100 56") "")
+    (says st sink "CKPT_LOAD_SLICE" (names m "0 w f8 201 100 56") "ERR_INVALID_ARG")))
+
+;; Turns capture on or off.
+(def- capture! ((st c/Rt) (gid i64)) -> bool !ffi
+  (c/rt-config-set! st "capturing" (fx> gid 0))
+  (if (fx> gid 0) (o/cuda-optim-cgraph-begin! st gid))
+  (c/rt-config-set! st "capturing-gid" gid))
+
+;; Capture bookkeeping in slot 63, whose mask bit does not fit an i64, then
+;; replay checks, slot reuse and the parked descriptor.
+(def- test-graphs ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let* ((m (fixture st)) (s (get m "S")) (step (list "1" s "0.1" "0.9" "0.9" "1" "0" "1")) (dev (get (get (get (c/rt-sub st "optim") "lists") 1) "desc")))
+    (okv st "PT_PREPARE" nil)
+    (capture! st 63)
+    (says st sink "OPTIM_MULTI_ADAMW" step "ERR_INVALID_ARG")
+    (okv st "OPTIM_MULTI_GRAD_NORM" (list "1" s "1" "0"))
+    (okv st "OPTIM_MULTI_ADAMW" step)
+    (says st sink "OPTIM_MULTI_ADAMW" step "ERR_INVALID_ARG")
+    (says st sink "OPTIM_LIST_FREE" (list "1") "ERR_INVALID_ARG")
+    (says st sink "GRAD_FINITE_POLL_ASYNC" (names m "i0") "ERR_INVALID_ARG")
+    (capture! st 5)
+    (push-n st m 3)
+    (capture! st 0)
+    (chk sink "replayed pushes fill the history" (c/err-p (o/cuda-optim-cgraph-check! st 5 3 nil)))
+    (chk sink "replayed pushes fit" (not (c/err-p (o/cuda-optim-cgraph-check! st 5 2 nil))))
+    (o/cuda-optim-cgraph-check! st 5 2 t)
+    (says st sink "PT_EMB_HIST_STEPS" (names m "f8") "6")
+    (capture! st 6)
+    (push-n st m 7)
+    (errv st "graph history full" "PT_EMB_HIST_PUSH" (names m "s f8 0.01 0.1 8") "ERR_INVALID_ARG")
+    (capture! st 0)
+    (c/rt-config-set! st "live-graphs" (list 63))
+    (chk sink "replay check" (not (c/err-p (o/cuda-optim-cgraph-check! st 63 4 nil))))
+    (chk sink "replay limit" (c/err-p (o/cuda-optim-cgraph-check! st 63 1152921504606846975 nil)))
+    (o/cuda-optim-cgraph-check! st 63 4 t)
+    (okv st "OPTIM_LIST_FREE" (list "1"))
+    (chk sink "captured descriptor parked" (has (c/rt-get st "mem" (map)) dev))
+    (c/rt-config-set! st "live-graphs" nil)
+    (okv st "OPTIM_LIST_FREE" (list "2"))
+    (chk sink "dead graph releases it" (not (has (c/rt-get st "mem" (map)) dev)))
+    (capture! st 63)
+    (chk sink "reused slot starts clean" (not (c/err-p (o/cuda-optim-cgraph-check! st 63 1 nil))))
+    (push-n st m 1)
+    (capture! st 0)))
+;; Pushes n history entries.
+(def- push-n ((st c/Rt) (m any) (n i64)) -> bool !ffi
+  (or (fx= n 0) (progn (okv st "PT_EMB_HIST_PUSH" (names m "s f8 0.01 0.1 8")) (push-n st m (fx- n 1)))))
+
+;; Kernel stream of the last launch.
+(def- last-stream ((st c/Rt)) -> i64 !ffi (stream-go (c/rt-get st "effects" nil)))
+;; Newest launch first.
+(def- stream-go ((es any)) -> i64
+  (cond ((null es) -1) ((equal (car (car es)) "cu-launch-kernel") (nth 9 (cdr (car es)))) (t (stream-go (cdr es)))))
+
+;; Limits of bounded tables, products of 2^60, and the auxiliary stream.
+(def- test-limits ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let ((m (fixture st)) (g "1073741824"))
+    (says st sink "PT_XENT" (append (names m "b0 i1 b1 f0 f1") (list g g "1")) "ERR_INVALID_ARG")
+    (says st sink "PT_LT_GEMM" (append (names m "none f0 f1 f2") (list g g g "0" "0" "1" "0" "0" "0")) "ERR_INVALID_ARG")
+    (says st sink "PT_INIT" (append (names m "f0") (list g g g "0" "0" g "7" "1" "0")) "ERR_INVALID_ARG")
+    (says st sink "PT_EMB_LAZY_FLUSH" (append (names m "f0 f1 f2 b0 i3 s f4") (list g g "0.9" "0.9" "1" "8")) "ERR_INVALID_ARG")
+    (says st sink "PT_EMB_LAZY_STEP" (append (names m "f0 f1 f2 f3 b0 i2 i3 s") (list g g g "0" "0" "0.9" "0.9" "1" "1")) "ERR_INVALID_ARG")
+    (says st sink "OPTIM_TRAIN_EMBED_BWD" (append (names m "f0 l0 l1 f1 i1") (list "2147479551" "2147479548" "2147479551")) "ERR_INVALID_ARG")
+    (says st sink "OPTIM_TRAIN_SPLITK_REDUCE" (names m "f0 64 1152921504606846972 f1") "ERR_INVALID_ARG")
+    (says st sink "ROWWISE_ADAGRAD_GUARDED" (names m "f0 b0 s i0 1152921504606846975 2147483647 0.1 0 0.1") "SHAPE_MISMATCH")
+    (says st sink "ADAMW_STEP_GUARDED" (names m "f0 f1 f2 f3 i0 0.1 0.9 0.99 1e-8 0 576460752303423488") "BAD_ARG")
+    (says st sink "FSDP_P2P_AG_ASYNC" (names m "0 h f0 64 0") "ERR_INVALID_ARG")
+    (chk sink "states run out" (equal (new-states st 63) "ERR_OOM"))
+    (okv st "PT_STREAM_FORK" nil)
+    (okv st "PT_STREAM_USE" (list "1"))
+    (okv st "PT_SUMSQ" (names m "f0 8 d0"))
+    (chk sink "aux stream launches" (fx= (last-stream st) 8))
+    (okv st "PT_STREAM_JOIN" nil)
+    (okv st "PT_SUMSQ" (names m "f0 8 d0"))
+    (chk sink "join restores the stream" (fx= (last-stream st) 7))))
+;; Creates n states and gives the reply to one more.
+(def- new-states ((st c/Rt) (n i64)) -> str !ffi
+  (let ((r (say st "OPTIM_STATE_NEW" (list "1" "2" "0.5" "9")))) (if (fx= n 0) r (new-states st (fx- n 1)))))
+
+;; Queued checkpoint jobs, driven by the answers of the writer.
+(def- test-writer ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let ((m (fixture st)))
+    (okv st "CKPT_ASYNC_ABORT" (list "2"))
+    (okv st "CKPT_ASYNC_BEGIN" (list "q.bin" "18446744073709551615" "0" "1"))
+    (okv st "CKPT_ASYNC_ADD" (names m "3 w f0 18446744073709551615 9223372036854775808"))
+    (c/rt-config-set! st "fail" (map "ckpt-publish-async" 0 "ckpt-job-state" (list "writing" 100 0.0 nil) "ckpt-job-wait" 'timeout))
+    (says st sink "CKPT_ASYNC_COMMIT" (list "3") "3 1216 0.000 0.000")
+    (says st sink "CKPT_ASYNC_POLL" (list "3") "writing 100 1216 0.000 0.000")
+    (says st sink "CKPT_ASYNC_STAT" nil "0 0 2 1 0.000 0.000")
+    (says st sink "CKPT_ASYNC_WAIT" (list "3" "5") "ERR_TIMEOUT")
+    (c/rt-config-set! st "fail" (map "ckpt-job-wait" (list "error" 100 1.5 "disk full")))
+    (says st sink "CKPT_ASYNC_WAIT" (list "3") "ERR_IO")
+    (says st sink "CKPT_ASYNC_POLL" (list "3") "error 100 1216 0.000 1.500")
+    (says st sink "CKPT_ASYNC_POLL" (list "35") "ERR_INVALID_ARG")))
+
+;; ---- CPU references ----
+
+;; Hex bits of n f32 values.
+(def- bits ((st c/Rt) (x i64) (n i64) (i i64)) -> str !ffi
+  (if (fx= i n) "" (cat (if (fx= i 0) "" " ") (c/hex-str (f64->f32-bits (atf st x i)) 8) (bits st x n (fx+ i 1)))))
+;; Checks the bits of a tensor.
+(def- bitsv ((st c/Rt) (name str) (x i64) (n i64) (want str)) -> bool !ffi
+  (let ((got (bits st x n 0))) (chk st (cat name ": " got) (equal got want))))
+;; Host tensor with values.
+(def- host ((st c/Rt) (xs any)) -> i64 !ffi (let ((x (t! st 0 (len xs) nil))) (fill! st x xs) x))
+;; Host bf16 tensor from f32 values that bf16 holds exactly.
+(def- half ((st c/Rt) (xs any)) -> i64 !ffi
+  (let ((x (t! st 8 (len xs) nil))) (c/mem-write! st (c/tensorslot-host-ptr (c/rt-tensor-any st x)) (halves xs)) x))
+;; Upper halves of f32 bit patterns.
+(def- halves ((xs any)) -> str (if (null xs) "" (cat (sub (c/f32-bytes (car xs)) 2 4) (halves (cdr xs)))))
+;; f(i) for i below n, in f32.
+(def- ramp ((n i64) (i i64) (f any)) -> any (if (fx= i n) nil (cons (c/narrow-f32 (funcall f i)) (ramp n (fx+ i 1) f))))
+;; Binary32 product.
+(def- f32* ((a f64) (b f64)) -> f64 (c/narrow-f32 (f64* (c/narrow-f32 a) b)))
+
+;; AdamClippy, sparse Adagrad and Shampoo against bits of the C formulas,
+;; computed with fmaf and one rounding per operation.
+(def- test-bits ((st c/Rt)) -> bool !ffi
+  (let* ((w0 (list 1.0 -0.5 0.25 2.0 3.0 -1.0 0.1 0.7)) (z (ramp 8 0 (lambda (i) 0.0)))
+         (w (host st w0)) (g (host st (list 0.5 -0.25 0.125 1.5 -2.0 0.3 0.001 0.0))) (m (host st z)) (v (host st z)))
+    (clippy-n st (list w 0 g m v 0) nil 0.01 1 3)
+    (bitsv st "clippy v1 weights" w 8 "3f778f7a beefe35d 3e608b21 3ffb6588 404157b8 bf8373da 3d90e9cc 3f32a9b6")
+    (bitsv st "clippy v1 second moment" v 8 "394468b0 384468b0 374468b0 3adcf5c5 3b4468b0 388d6a19 304df321 00000000")
+    (let ((w2 (host st w0)) (g2 (half st (list 0.5 -0.25 0.125 1.5 -2.0 0.30078125 0.0009918212890625 0.0)))
+          (m2 (host st z)) (v2 (host st z)) (x2 (host st z)) (s2 (t! st 8 8 nil)))
+      (clippy-n st (list w2 s2 g2 m2 v2 x2) t 0.02 1 3)
+      (bitsv st "clippy v3 weights" w2 8 "3f7eb485 befd905a 3e7b4805 3fff469a 40402b8f bf807e6e 3dc38e5a 3f3317ae")
+      (bitsv st "clippy v3 v_max" x2 8 "3bf34f74 3af34f74 39f34f74 3d88dcb1 3df34f74 3b3018d9 32faf924 00000000")
+      (chk st "clippy v3 shadow" (equal (c/hex-str (c/get-u64 (c/mem-read st (c/tensorslot-host-ptr (c/rt-tensor-any st s2)) 8) 0) 16) "3fff3e7bbefe3f7f")))
+    (let ((sw (host st (ramp 12 0 (lambda (i) (f32* 0.1 (f64 (+ i 1))))))) (sa (host st (list 0.1 0.2 0.3))) (si (t! st 3 4 nil))
+          (sg (host st (ramp 16 0 (lambda (i) (f32* 0.073 (f64 (- i 5))))))))
+      (c/mem-write! st (c/tensorslot-host-ptr (c/rt-tensor-any st si)) (cat (bytes-u32 1) (bytes-u32 1) (bytes-u32 7) (bytes-u32 0)))
+      (chk st "sparse" (not (c/err-p (o/ffi-rowwise-adagrad-step st (list sw sa si sg) 3 4 4 0.05 0.001 0.02))))
+      (bitsv st "sparse weights" sw 12 "3d827ca9 3e223613 3e8196e9 3eb212c9 3f0a502f 3f203b7e 3f3626cc 3f4c121b 3f666667 3f800000 3f8ccccd 3f99999a")
+      (bitsv st "sparse sums" sa 3 "3eff1ec0 3e8cf92b 3e99999a"))
+    (let ((sw (host st (ramp 15 0 (lambda (i) (f64- (f64* 0.25 (f64 (mod i 7))) 0.5)))))
+          (sg (host st (ramp 15 0 (lambda (i) (f64- (f32* 0.1 (f64 (mod (* i 5) 11))) (c/narrow-f32 0.4))))))
+          (sh (c/value (o/ffi-shampoo-create st 3 5 4 0 1))) (sh2 (c/value (o/ffi-shampoo-create st 3 5 4 1 4))) (sh3 (c/value (o/ffi-shampoo-create st 3 5 4 3 4)))
+          (so (map "lr" 0.01 "beta1" 0.9 "beta2" 0.99 "eps" 0.0001 "weight-decay" 0.01)))
+      (chk st "shampoo step 1" (not (c/err-p (o/ffi-shampoo-step st sh sw sg so))))
+      (chk st "shampoo step 2" (not (c/err-p (o/ffi-shampoo-step st sh sw sg so))))
+      (bitsv st "shampoo weights" sw 15 "bef53687 be82bc88 bd011ed2 3e7d33d6 3ef388f9 3f41fcf9 3f78def2 bef9d31b be8b3cfa 3c6e5807 3e76d91e 3f04f5f9 3f3e4aca 3f77f95b befff2e4")
+      (chk st "rank without tiles" (not (c/err-p (o/ffi-shampoo-step st sh3 sw sg so))))
+      (chk st "changed beta" (c/err-p (o/ffi-shampoo-step st sh sw sg (put so "beta1" 0.8))))
+      (chk st "second rank" (not (c/err-p (o/ffi-shampoo-step st sh2 sw sg so)))))))
+;; n AdamClippy steps.
+(def- clippy-n ((st c/Rt) (hs any) (v3 bool) (lr f64) (i i64) (n i64)) -> bool !ffi
+  (or (fx> i n)
+      (let* ((op (if v3 (map "lr" lr "beta1" 0.8 "beta2" 0.99 "eps" 1e-6 "weight-decay" 0.01 "gamma1" 0.01 "gamma2" 0.0005 "step" i "flags" 1)
+                   (map "lr" lr "beta1" 0.9 "beta2" 0.999 "eps" 1e-8 "weight-decay" 0.1 "grad-scale" 0.5 "gamma1" 0.1 "gamma2" 0.001 "step" i)))
+             (r (if v3 (o/ffi-adam-clippy-v3-step st hs op) (o/ffi-adam-clippy-step st hs op))))
+        (chk st "clippy step" (not (c/err-p r)))
+        (clippy-n st hs v3 lr (fx+ i 1) n))))
+
+;; Raw FFI sizes at the C integer limits.
+(def- test-ffi-limits ((st c/Rt)) -> bool !ffi
+  (let ((w (host st (list 1.0 1.0))) (big 1152921504606846975))
+    (chk st "create limits" (and (c/err-p (o/ffi-shampoo-create st big big 4 0 1)) (c/err-p (o/ffi-shampoo-create st 4 4 -1 0 1))
+                                 (c/err-p (o/ffi-shampoo-create st 4 4 1025 0 1)) (c/err-p (o/ffi-shampoo-create st 4 4 4 1 1))
+                                 (c/err-p (o/ffi-shampoo-create st 4294967296 1 4 0 1)) (c/err-p (o/ffi-shampoo-create st 131072 131073 4 0 1))))
+    (chk st "sparse limits" (and (c/err-p (o/ffi-rowwise-adagrad-step st (list w w w w) big big big 0.1 0.1 0.0))
+                                 (c/err-p (o/ffi-rowwise-adagrad-step st (list w) 1 1 1 0.1 0.1 0.0))))
+    (chk st "destroy stale" (c/err-p (o/ffi-shampoo-destroy st 18446744073709551615)))
+    (chk st "step 2^64" (c/err-p (o/ffi-adam-clippy-step st (list w w w w w w) (map "step" 18446744073709551616))))))
+
+;; ---- GPU Shampoo ----
+
+;; Arguments of every launch of one kernel, in call order.
+(def- args-of ((es any) (name str) (acc any)) -> any
+  (cond ((null es) (reverse acc))
+        ((and (equal (car (car es)) "cu-launch-kernel") (equal (nth 1 (cdr (car es))) name)) (args-of (cdr es) name (cons (nth 10 (cdr (car es))) acc)))
+        (t (args-of (cdr es) name acc))))
+;; Value of kernel argument i.
+(def- argv ((a any) (i i64)) -> any (cadr (nth i a)))
+
+;; One tile runs to the end: the gradient is widened, no symmetrization writes
+;; in place, and a failed launch stops the step at once.
+(def- test-gpu-shampoo ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let* ((w (t! st 0 12 t)) (g (t! st 0 12 t)) (o1 (map "lr" 0.1 "beta1" 0.9 "beta2" 0.99 "eps" 0.001)) (sh (c/value (o/ffi-shampoo-create st 3 4 4 0 1))))
+    (c/rt-config-set! st "sums" t)
+    (chk sink "gpu shampoo step" (not (c/err-p (o/ffi-shampoo-step st sh w g o1))))
+    (let* ((es (c/rt-effects st)) (tiles (args-of es "sh_tile" nil)) (ms (args-of es "sh_matrix" nil)) (sym (keep-mode ms 1 nil)))
+      (chk sink "tile modes" (and (fx= (len tiles) 3) (fx= (argv (car tiles) 5) 0) (fx= (argv (nth 1 tiles) 5) 2) (fx= (argv (nth 2 tiles) 5) 1)
+                                  (fx= (argv (car tiles) 1) (argv (nth 1 tiles) 0)) (fx= (argv (nth 1 tiles) 4) 4)))
+      (chk sink "symmetrize out of place" (and (fx= (len sym) 18) (c/all? sym (lambda (a) (not (fx= (argv a 0) (argv a 1)))))))
+      (chk sink "graft takes one struct" (fx= (len (argv (car (args-of es "sh_graft" nil)) 5)) 48))
+      (c/rt-config-set! st "fail" (map "cublaslt-matmul" 7))
+      (chk sink "gemm fault stops" (and (c/err-p (o/ffi-shampoo-step st sh w g o1))
+                                        (fx= (len (args-of (c/list-drop (c/rt-effects st) (len es)) "sh_matrix" nil)) 0)))
+      (c/rt-config-set! st "fail" (map))
+      (chk sink "failed state is final" (c/err-p (o/ffi-shampoo-step st sh w g o1))))))
+;; Matrix launches of one mode.
+(def- keep-mode ((xs any) (mode i64) (acc any)) -> any
+  (cond ((null xs) acc) ((fx= (argv (car xs) 3) mode) (keep-mode (cdr xs) mode (cons (car xs) acc))) (t (keep-mode (cdr xs) mode acc))))
+
+;; ---- The mock itself ----
+
+;; Raw driver calls that the mock must refuse, one broken rule each. The first
+;; four numbers are a bound entry point, its stream, a live block and its size.
+(def- bad-calls ((f i64) (sm i64) (p i64) (n i64)) -> any
+  (let ((args (list (list 'ptr p))) (name "alien_pt_sumsq"))
+    (list (list "cu-launch" f) (list "file-slurp" "/tmp/x") (list "CU-MEM-ALLOC" 8) (list "")
+          (list "cu-launch-kernel" 0 name 1 1 1 256 1 1 0 sm args) (list "cu-launch-kernel" (+ f 1) name 1 1 1 256 1 1 0 sm args)
+          (list "cu-launch-kernel" f name 0 1 1 256 1 1 0 sm args) (list "cu-launch-kernel" f name 1 2 1 256 1 1 0 sm args)
+          (list "cu-launch-kernel" f name 1 1 2 256 1 1 0 sm args) (list "cu-launch-kernel" f name 1 1 1 0 1 1 0 sm args)
+          (list "cu-launch-kernel" f name 1 1 1 256 2 1 0 sm args) (list "cu-launch-kernel" f name 1 1 1 256 1 2 0 sm args)
+          (list "cu-launch-kernel" f name 1 1 1 256 1 1 131073 sm args) (list "cu-launch-kernel" f name 1 1 1 256 1 1 0 0 args)
+          (list "cu-launch-kernel" f name 1 1 1 256 1 1 0 sm (list (list 'ptr (+ p n)))) (list "cu-launch-kernel" f name 1 1 1 256 1 1 0 sm (list (list 'u32 -1)))
+          (list "cu-module-get-function" 0 name) (list "cu-module-unload" 0) (list "defer-stuck-handles" 0) (list "cu-mem-free" 0) (list "host-free" 0)
+          (list "cu-mem-quarantine" 0) (list "cu-mem-free" (+ p 1)) (list "mem-read" 0 4) (list "mem-read" p (+ n 1)) (list "mem-write" 0 "x")
+          (list "cu-memcpy-dtod-async" p 0 4 sm) (list "cu-memset-d32-async" 0 0 1 sm) (list "cu-memset-d8-async" p 0 n 0) (list "cu-stream-synchronize" 0)
+          (list "cu-event-query" 0) (list "cu-event-synchronize" 0) (list "cu-event-record-d2h" 0 1 sm) (list "aux-use" 0) (list "aux-fork" sm 0)
+          (list "comm-wait-event" 0) (list "comm-record-event" 0) (list "nccl-all-gather" 0 p 0 1 0) (list "nccl-lane-allreduce-range" 0 0 1 0 "sum" 0 0 t)
+          (list "dir-close" 0) (list "dir-enter" 0 "x") (list "file-open" 0 "x" nil) (list "file-read" 0 0 1) (list "file-write" 0 0 "x") (list "file-close" 0)
+          (list "file-sync" 0) (list "dir-sync" 0) (list "ckpt-publish-async" 1 0 0 "t" "x" t nil))))
+
+;; Runs raw calls and returns those that the mock let through.
+(def- let-through ((st c/Rt) (cs any) (acc any)) -> any !ffi
+  (if (null cs) acc
+    (let-through st (cdr cs) (if (equal (c/rt-driver st (car (car cs)) (cdr (car cs))) 999) acc (cons (car cs) acc)))))
+
+;; The mock refuses unknown operations, zero handles and wrong block counts,
+;; and it accepts the same launch without the mistake.
+(def- test-mock ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let* ((x (t! st 0 64 t)) (p (c/tensorslot-dev-ptr (c/rt-tensor-get st x))) (_e (okv st "PT_PREPARE" nil))
+         (f (get (c/rt-get st "fns" nil) "alien_pt_sumsq")) (cs (bad-calls f 7 p 256)) (n (len (refused st))) (got (let-through st cs nil)))
+    (chk sink (cat "mock refuses " (str got)) (and (null got) (fx= (fx- (len (refused st)) n) (len cs)) (fx= n 0)))
+    (chk sink "mock accepts" (equal (c/rt-rc (c/rt-driver st "cu-launch-kernel" (list f "alien_pt_sumsq" 1 1 1 256 1 1 0 7 (list (list 'ptr p))))) 0))
+    (forget-refused! st)))
+;; Clears the refusals that a suite asked for.
+(def- forget-refused! ((st c/Rt)) -> bool !ffi
+  (let ((s (funcall st "state-get" nil))) (funcall st "state-set!" (put s "mock" (put (mk s) "refused" nil))) t))
+
+;; ---- Flags ----
+
+;; A runtime that spells a false flag as 0 gets the same replies: 0 is true in
+;; Alien, so an unguarded test would refuse or skip work here.
+(def- test-flags ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let ((m (fixture st)))
+    (zero-flags! st '("capturing" "mock" "deterministic" "strict" "is-metal" "unsafe-paths"))
+    (c/rt-config-set! st "groups" (map 0 (map "live" t "world" 2 "nccl" t "aborted" 0) 1 (map "live" 0 "world" 2) 2 (map "live" t "world" 2 "nccl" 0)))
+    (c/rt-tensor-meta-set! st (c/parse-u64 (get m "f0")) (map "mmap" 0 "kv-pool" 0 "readonly" 0 "optim-state" 0))
+    (okv st "PT_SUMSQ" (names m "f0 8 d0"))
+    (chk sink "zero deterministic" (not (ran? st "alien_pt_sumsq_part")))
+    (okv st "PT_LT_GEMM" (names m "none f0 f1 f2 2 2 2 0 0 1 0 0 0"))
+    (okv st "GRAD_FINITE_INIT" (names m "i0"))
+    (okv st "ADAMW_STEP_GUARDED" (names m "f0 f1 f2 f3 i0 0.1 0.9 0.999 1e-8 0.01 1 1.0"))
+    (okv st "CKPT_ASYNC_ADD" (names m "2 w f0"))
+    (says st sink "DIST_WATCHDOG_CHECK" (list "0") "healthy")
+    (says st sink "DIST_WATCHDOG_CHECK" (list "1") "inactive")
+    (says st sink "NCCL_BCAST_BATCH" (names m "1 0 1 f0") "ERR_INVALID_ARG")
+    (says st sink "NCCL_BCAST_BATCH" (names m "2 0 1 f0") "ERR_UNSUPPORTED")
+    (says st sink "CKPT_ASYNC_BEGIN" (list "../x.bin" "1" "0" "1") "ERR_INVALID_ARG")
+    (says st sink "DIST_ABORT_EPOCH" nil "2 0 0")
+    (c/rt-set! st "poisoned" 0)
+    (chk sink "zero poison" (not (c/rt-poisoned? st)))
+    (c/rt-config-set! st "is-cuda" 0)
+    (chk sink "zero cuda" (not (c/rt-is-cuda st)))
+    (c/rt-config-set! st "is-cuda" t)))
+;; Sets config flags to 0.
+(def- zero-flags! ((st c/Rt) (ks any)) -> bool !ffi
+  (or (null ks) (progn (c/rt-config-set! st (car ks) 0) (zero-flags! st (cdr ks)))))
+
+;; ---- Path guard ----
+
+;; Reply of one path verb as "code message", or "ok".
+(def- path-say ((st c/Rt) (writing bool) (path str)) -> str !ffi
+  (let ((r (if writing (d st "CKPT_ASYNC_BEGIN" (list path "1" "0" "1" "1")) (d st "CKPT_LOAD_OPEN" (list path)))))
+    (if (c/err-p r) (cat (c/rterr-code (c/value r)) " " (c/rterr-msg (c/value r)))
+      (progn (if writing (d st "CKPT_ASYNC_ABORT" (list (c/value r)))) "ok"))))
+
+;; Checks that each path gets a reply that starts with want, that a refused
+;; path opens no file, and that no handle stays open.
+(def- paths ((st c/Rt) (sink c/Rt) (writing bool) (want str) (opens bool) (ps any)) -> bool !ffi
+  (or (null ps)
+      (let* ((n (len (c/rt-effects st))) (got (path-say st writing (car ps))) (es (c/list-drop (c/rt-effects st) n)))
+        (chk sink (cat (if writing "write " "read ") (c/bytes-slice (car ps) 0 60) ": " got)
+             (and (fx= (string-find got want 0) 0) (null (open-handles st))
+                  (or opens (not (c/any? es (lambda (e) (not (null (member (car e) '("file-open" "file-create" "session-file"))))))))))
+        (paths st sink writing want opens (cdr ps)))))
+;; Handles that a session still holds.
+(def- open-handles ((st c/Rt)) -> any !ffi (map-keys (map-get-or (mk (funcall st "state-get" nil)) "files" (map))))
+
+;; Lexical policy, reserved names, foreign directories, symlinks and targets.
+(def- test-paths ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let* ((lex (list "" "." ".." "../x.bin" "dir/../x.bin" "dir/.." "dir/." "/" "/tmp" "/tmp/" "/tmp/sub/" "x.bin/" "/etc/shard.bin" "/tmpx/x.bin"
+                    "/tmp/../etc/shard.bin" "/tmp/sub/../../etc/shard.bin" (cat "a" (c/bytes-zeros 1) ".bin") (cat (c/hex-str 0 256) ".bin")
+                    (cat "/tmp/" (c/hex-str 0 256) "/x.bin") (cat "/tmp" (slashes 4096) "x.bin")))
+         (own (list "rpc.shm" "rt.sock" "bulk-in.bin" "bulk-out.bin" "bulk-arena-in.bin" "bulk-arena-out.bin" "bulk-ulbuf-7.bin" "b_12.bin" ".hidden"
+                    "./rpc.shm" "dir//./.hidden" "/tmp/.x" "/tmp/alien-ml-1000-me/rpc.shm" "/tmp/alien-ml-1000-me//bulk-in.bin"
+                    "/tmp/alien-ml-1000-peer/x.bin" "/tmp/.alien-ml-init-7/x.bin"))
+         (walk (list "away/x.bin" "none/x.bin" "/tmp/up/x.bin" "/tmp/link.bin/x.bin" "/tmp/sub/none/x.bin"))
+         (cache (list "/tmp/alien-ml-cache-1/k.bin" "/tmp/kc/k.bin")))
+    (paths st sink nil "ERR_INVALID_ARG path must be relative" nil lex)
+    (paths st sink t "ERR_INVALID_ARG path must be relative" nil lex)
+    (paths st sink nil "ERR_INVALID_ARG refusing a daemon-owned" nil own)
+    (paths st sink t "ERR_INVALID_ARG refusing a daemon-owned" nil own)
+    (paths st sink nil "ERR_IO path is not reachable" nil walk)
+    (paths st sink t "ERR_IO path is not reachable" nil walk)
+    (paths st sink nil "ERR_IO path is not reachable" t (list "missing.bin" "/tmp/link.bin" "/tmp/root.bin" "/tmp/sub"))
+    (paths st sink t "ERR_INVALID_ARG refusing a daemon-owned" nil cache)
+    (paths st sink t "ERR_INVALID_ARG refusing to replace" nil (list "/tmp/link.bin" "/tmp/root.bin" "/tmp/sub" "dir"))
+    (paths st sink t "ok" t (list "x.bin" "dir/x.bin" "./dir//x.bin" "/tmp/sub/x.bin" "/tmp/bulk-in.bin" "/tmp/alien-ml-1000-me/dir/rpc.shm" "b_.bin"))
+    (paths st sink nil "ERR_IO CKPT_LOAD_OPEN: not a valid" t (list "/tmp/bulk-in.bin" "/tmp/alien-ml-cache-1/k.bin"))
+    (c/rt-config-set! st "fail" (map "session-file" 1))
+    (paths st sink t "ERR_INVALID_ARG too many files" t (list "x.bin"))
+    (paths st sink t "ok" t (list "/tmp/sub/x.bin"))
+    (c/rt-config-set! st "fail" (map))
+    (c/rt-config-set! st "path-roots" (list "/etc" "/tmp/.." "relative"))
+    (paths st sink nil "ERR_IO CKPT_LOAD_OPEN: not a valid" t (list "/etc/shard.bin"))
+    (c/rt-config-set! st "path-roots" (list "/"))
+    (paths st sink nil "ERR_IO CKPT_LOAD_OPEN: not a valid" t (list "/etc/shard.bin"))
+    (c/rt-config-set! st "path-roots" nil)
+    (c/rt-config-set! st "tmp-dir" "/")
+    (paths st sink nil "ERR_INVALID_ARG path must be relative" nil (list "/etc/shard.bin"))
+    (c/rt-config-set! st "unsafe-paths" t)
+    (paths st sink nil "ERR_IO CKPT_LOAD_OPEN: not a valid" t (list "/etc/shard.bin" "/tmp/alien-ml-1000-peer/x.bin"))
+    (paths st sink nil "ERR_INVALID_ARG path must be relative" nil (list "" ".." "/tmp/"))
+    (c/rt-config-set! st "unsafe-paths" nil)
+    (c/rt-config-set! st "session-dir" "")
+    (paths st sink nil "ERR_INVALID_ARG path must be relative" nil (list "x.bin"))))
+;; n slashes.
+(def- slashes ((n i64)) -> str (if (fx= n 1) "/" (let ((h (slashes (fxshr n 1)))) (if (fx= (fxand n 1) 1) (cat h h "/") (cat h h)))))
+
+;; ---- Checkpoint streaming ----
+
+;; Bytes of a file in the tree, or nil.
+(def- file-bytes ((st c/Rt) (path str)) -> any !ffi
+  (let ((e (entry (mk (funcall st "state-get" nil)) path))) (if (pairp e) (cadr e) nil)))
+;; Replaces a tree entry behind the back of the module.
+(def- plant! ((st c/Rt) (path str) (e any)) -> bool !ffi
+  (let* ((s (funcall st "state-get" nil)) (m (mk s))) (funcall st "state-set!" (put s "mock" (put m "tree" (put (get m "tree") path e)))) t))
+;; Names in the tree that belong to an unfinished checkpoint.
+(def- temps ((st c/Rt)) -> i64 !ffi
+  (c/count-if (map-keys (get (mk (funcall st "state-get" nil)) "tree")) (lambda (p) (fx>= (string-find p ".alien-tmp." 0) 0))))
+;; Tensor with raw bytes.
+(def- raw ((st c/Rt) (dt i64) (n i64) (bs str)) -> i64 !ffi
+  (let ((x (t! st dt n t))) (c/mem-write! st (c/tensorslot-dev-ptr (c/rt-tensor-any st x)) bs) x))
+;; Bytes of a tensor from off.
+(def- peek ((st c/Rt) (x i64) (off i64) (n i64)) -> str !ffi (c/mem-read st (+ (c/tensorslot-dev-ptr (c/rt-tensor-any st x)) off) n))
+;; Offsets and sizes of one file operation since effect n, in call order.
+(def- spans-of ((es any) (op str) (acc any)) -> any
+  (cond ((null es) (reverse acc))
+        ((equal (car (car es)) op)
+         (let ((a (cdr (car es)))) (spans-of (cdr es) op (cons (list (cadr a) (if (stringp (nth 2 a)) (len (nth 2 a)) (nth 2 a))) acc))))
+        (t (spans-of (cdr es) op acc))))
+;; File operations of one kind since effect n.
+(def- io-since ((st c/Rt) (n i64) (op str)) -> any !ffi (spans-of (c/list-drop (c/rt-effects st) n) op nil))
+
+;; Payload of 9 MiB and 13 bytes: 144 blocks of 64 KiB that start with their
+;; index, and a tail. An exchanged, lost or repeated piece changes it.
+(def- big-bytes ((i i64) (fill str) (acc any)) -> str
+  (if (fx= i 144) (string-join (reverse (cons "tail-of-shard" acc)) "") (big-bytes (fx+ i 1) fill (cons fill (cons (bytes-u32 i) acc)))))
+;; s repeated until it has n bytes, for n = 2^k * len.
+(def- double-to ((s str) (n i64)) -> str (if (fx>= (len s) n) (sub s 0 n) (double-to (cat s s) n)))
+
+;; Odd sizes: hash words span tensors. The header digest and the digest of the
+;; whole file come from a separate Python program for the documented layout.
+(def- test-shard ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let ((a (raw st 9 13 (string-join (ramp-bytes 13 0) ""))) (b (raw st 0 3 (f32s (list 1.5 2.5 -3.25)))) (e (raw st 8 5 "defghijklm")) (f (raw st 9 3 "xyz")) (z (t! st 9 0 t)))
+    (okv st "CKPT_ASYNC_BEGIN" (list "s.bin" "7" "1" "3" "1"))
+    (okv st "CKPT_ASYNC_ADD_MANY" (list "1" "4" "a" (h a) "0" "0" "b" (h b) "10" "4" "c" (h e) "0" "0" "d" (h f) "0" "0"))
+    (says st sink "CKPT_ASYNC_COMMIT" (list "1") "1 614 0.000 0.000")
+    (let ((bs (file-bytes st "/tmp/alien-ml-1000-me/s.bin")))
+      (chk sink "shard bytes" (and (fx= (len bs) 614) (= (c/get-u64 bs 48) 7778915923328168122) (= (digest bs 0 14695981039346656037) 2308862972288069040))))
+    (says st sink "CKPT_LOAD_OPEN" (list "s.bin") "0 7 1 3 4 38")
+    (says st sink "CKPT_LOAD_VERIFY" (list "0") "verified 38")
+    (okv st "CKPT_ASYNC_BEGIN" (list "e.bin" "7" "1" "3" "1"))
+    (says st sink "CKPT_ASYNC_COMMIT" (list "2") "2 64 0.000 0.000")
+    (says st sink "CKPT_LOAD_OPEN" (list "e.bin") "1 7 1 3 0 0")
+    (says st sink "CKPT_LOAD_VERIFY" (list "1") "verified 0")
+    (okv st "CKPT_ASYNC_BEGIN" (list "z.bin" "7" "1" "3" "1"))
+    (okv st "CKPT_ASYNC_ADD" (list "3" "z" (h z)))
+    (says st sink "CKPT_ASYNC_COMMIT" (list "3") "3 192 0.000 0.000")
+    (chk sink "readers hold one file each" (fx= (len (open-handles st)) 2))
+    (okv st "CKPT_LOAD_CLOSE" (list "0"))
+    (okv st "CKPT_LOAD_CLOSE" (list "1"))
+    (chk sink "no handle, no temp file" (and (null (open-handles st)) (fx= (temps st) 0)))))
+;; Bytes i * 7 + 1.
+(def- ramp-bytes ((n i64) (i i64)) -> any (if (fx= i n) nil (cons (c/bytes-u8 (+ (* i 7) 1)) (ramp-bytes n (fx+ i 1)))))
+;; Word digest of the shard format, written out again for the test.
+(def- digest ((bs str) (i i64) (x any)) -> any
+  (cond ((<= (+ i 8) (len bs)) (let ((v (mod (* (u64-xor x (c/get-u64 bs i)) 11400714819323198485) 18446744073709551616))) (digest bs (+ i 8) (u64-xor v (/ v 8589934592)))))
+        ((>= i (len bs)) x)
+        (t (digest bs (+ i 1) (mod (* (u64-xor x (byte bs i)) 1099511628211) 18446744073709551616)))))
+
+;; A shard of 9 MiB moves in pieces of at most 4 MiB in both directions, a
+;; small slice reads only its own chunks, and a changed chunk is refused.
+(def- test-stream ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let* ((body (big-bytes 0 (double-to "ab" 65532) nil)) (n (len body)) (x (raw st 9 3 "xyz")) (big (raw st 9 n body)) (dst (t! st 9 n t)) (path "/tmp/sub/big.bin"))
+    (okv st "CKPT_ASYNC_BEGIN" (list path "1" "0" "1" "1" "0"))
+    (okv st "CKPT_ASYNC_ADD_MANY" (list "1" "2" "h" (h x) "0" "0" "big" (h big) "0" "0"))
+    (let ((k (len (c/rt-effects st))))
+      (okv st "CKPT_ASYNC_COMMIT" (list "1"))
+      (chk sink "write pieces" (equal (io-since st k "file-write") '((64 256) (320 3) (323 4194304) (4194627 4194304) (8388931 1048589) (0 64))))
+      (chk sink "tensor read pieces" (equal (reads-since st k) '(3 4194304 4194304 1048589)))
+      (chk sink "no fsync when off" (not (c/any? (c/list-drop (c/rt-effects st) k) (lambda (e) (not (null (member (car e) '("file-sync" "dir-sync")))))))))
+    (chk sink "streamed digest" (= (c/get-u64 (file-bytes st path) 48) 13239352447134678428))
+    (let ((k (len (c/rt-effects st))))
+      (okv st "CKPT_LOAD_OPEN" (list path))
+      (chk sink "open reads header and table" (equal (io-since st k "file-read") '((0 64) (64 256)))))
+    (let ((k (len (c/rt-effects st))))
+      (okv st "CKPT_LOAD_VERIFY" (list "0"))
+      (chk sink "verify pieces" (equal (io-since st k "file-read") '((320 4194304) (4194624 4194304) (8388928 1048592)))))
+    (let ((k (len (c/rt-effects st))))
+      (okv st "CKPT_LOAD_SLICE" (list "0" "big" (h dst)))
+      (chk sink "load pieces" (equal (io-since st k "file-read") '((320 4194304) (4194624 4194304) (8388928 1048592))))
+      (chk sink "loaded bytes" (equal (peek st dst 0 n) body)))
+    ;; Bytes 131069..131079 of the tensor lie in chunks 1 and 2 of the payload.
+    (let ((k (len (c/rt-effects st))))
+      (okv st "CKPT_LOAD_SLICE" (list "0" "big" (h dst) "5" "131060" "20"))
+      (chk sink "slice reads two chunks" (equal (io-since st k "file-read") '((65856 131072))))
+      (chk sink "slice bytes" (and (equal (peek st dst 5 20) (sub body 131060 131080)) (equal (peek st dst 0 5) (sub body 0 5)) (equal (peek st dst 25 9) (sub body 25 34)))))
+    (plant! st path (list 'file (c/splice (file-bytes st path) (+ 320 4259840 9) "!")))
+    (let ((r (d st "CKPT_LOAD_SLICE" (list "0" "big" (h dst) "0" "4259900" "8"))))
+      (chk sink "changed chunk" (and (c/err-p r) (fx>= (string-find (c/rterr-msg (c/value r)) "TOCTOU" 0) 0))))
+    (okv st "CKPT_LOAD_SLICE" (list "0" "big" (h dst) "0" "4194304" "8"))
+    (says st sink "CKPT_LOAD_VERIFY" (list "0") "ERR_IO")
+    (plant! st path (list 'file (sub (file-bytes st path) 0 5000000)))
+    (says st sink "CKPT_LOAD_VERIFY" (list "0") "ERR_IO")
+    (says st sink "CKPT_LOAD_SLICE" (list "0" "big" (h dst) "0" "9000000" "8") "ERR_IO")
+    (says st sink "CKPT_LOAD_OPEN" (list path) "ERR_INVALID_ARG")
+    (okv st "CKPT_LOAD_CLOSE" (list "0"))
+    (chk sink "all closed" (null (open-handles st)))))
+;; Sizes of the device reads since effect n.
+(def- reads-since ((st c/Rt) (n i64)) -> any !ffi (sizes-of (c/list-drop (c/rt-effects st) n) nil))
+;; Walks the effects.
+(def- sizes-of ((es any) (acc any)) -> any
+  (cond ((null es) (reverse acc)) ((equal (car (car es)) "mem-read") (sizes-of (cdr es) (cons (nth 2 (car es)) acc))) (t (sizes-of (cdr es) acc))))
+
+;; One failing commit: the reply, no temporary file, no target, no handle.
+(def- broken ((st c/Rt) (sink c/Rt) (x str) (sync str) (op str) (rc any) (want str)) -> bool !ffi
+  (let ((job (okv st "CKPT_ASYNC_BEGIN" (list "bad.bin" "1" "0" "1" sync))))
+    (okv st "CKPT_ASYNC_ADD" (list job "w" x))
+    (let* ((n (len (c/rt-effects st))) (got (faulty st op rc "CKPT_ASYNC_COMMIT" (list job))) (es (c/list-drop (c/rt-effects st) n)))
+      (chk sink (cat "commit with " op " fault: " got) (equal got want))
+      (chk sink (cat op " fault leaves nothing") (and (fx= (temps st) 0) (null (open-handles st)) (null (file-bytes st "/tmp/alien-ml-1000-me/bad.bin"))
+                                                       (c/any? es (lambda (e) (equal e (list "session-file" "release" "bad.bin"))))))
+      (if (equal want "ok") (chk sink (cat op " fault reaches the poll") (fx= (string-find (say st "CKPT_ASYNC_POLL" (list job)) "error 0 " 0) 0)))
+      (errv st "job ended" "CKPT_ASYNC_ABORT" (list job) "ERR_INVALID_ARG"))))
+
+;; Faults of every file step, a target that turns into a symlink between begin
+;; and commit, and the calls that hand a finished file to the writer thread.
+(def- test-commit-faults ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let ((x (h (raw st 9 9437184 (double-to "0123456789abcdef" 9437184)))) (path "/tmp/alien-ml-1000-me/swap.bin"))
+    (broken st sink x "1" "file-create" -13 "ERR_IO")
+    (broken st sink x "1" "file-write" 28 "ERR_IO")
+    (broken st sink x "1" "file-write" (list 'nth 3 28) "ERR_IO")
+    (broken st sink x "0" "file-write" (list 'nth 5 28) "ok")
+    (broken st sink x "1" "file-sync" 5 "ERR_IO")
+    (broken st sink x "1" "file-rename" 18 "ERR_IO")
+    (broken st sink x "0" "file-rename" 18 "ok")
+    (broken st sink x "0" "ckpt-publish-async" 11 "ERR_INTERNAL")
+    (okv st "CKPT_ASYNC_BEGIN" (list "swap.bin" "1" "0" "1" "1"))
+    (plant! st path 'link)
+    (says st sink "CKPT_ASYNC_COMMIT" (list "9") "ERR_IO")
+    (chk sink "symlink target survives" (and (eq (entry (mk (funcall st "state-get" nil)) path) 'link) (fx= (temps st) 0) (null (open-handles st))))
+    (okv st "CKPT_ASYNC_BEGIN" (list "async.bin" "1" "0" "1"))
+    (okv st "CKPT_ASYNC_ADD" (list "10" "w" x))
+    (c/rt-config-set! st "fail" (map "ckpt-publish-async" 0))
+    (let ((n (len (c/rt-effects st))))
+      (okv st "CKPT_ASYNC_COMMIT" (list "10"))
+      (let ((es (c/list-drop (c/rt-effects st) n)))
+        (chk sink "writer gets a complete file" (and (fx= (temps st) 1) (fx= (len (open-handles st)) 2) (fx= (len (io-since st n "file-write")) 5)))
+        (chk sink "writer owns the last steps" (not (c/any? es (lambda (e) (not (null (member (car e) '("file-sync" "file-close" "file-rename" "dir-sync" "dir-close" "session-file"))))))))))
+    (c/rt-config-set! st "fail" (map))
+    (okv st "CKPT_ASYNC_BEGIN" (list "bad.bin" "1" "0" "1" "1"))
+    (okv st "CKPT_ASYNC_ADD" (list "11" "w" x))
+    (chk sink "device fault" (equal (faulty st "mem-read" (list 'nth 2 999) "CKPT_ASYNC_COMMIT" (list "11")) "ERR_CUDA"))
+    (chk sink "device fault cleans up" (and (c/rt-poisoned? st) (fx= (temps st) 1) (null (file-bytes st "/tmp/alien-ml-1000-me/bad.bin"))))))
+
+;; A driver that knows no operation at all fails every device path.
+(def- test-strict ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (c/rt-config-set! st "strict" t)
+  (says st sink "PT_PREPARE" nil "ERR_NO_CUDA")
+  (says st sink "OPTIM_LIST_NEW" (list "ADAM" "1") "ERR_NO_CUDA")
+  (says st sink "CKPT_LOAD_OPEN" (list "x.bin") "ERR_IO")
+  (says st sink "CKPT_ASYNC_INIT" (list "4096") "ERR_OOM")
+  (says st sink "FSDP_P2P_RS_ASYNC" (list "0" "1" "2" "0" "0") "ERR_STALE_HANDLE"))
+
+;; ---- Round 1 review regressions ----
+
+;; Error code of a result, or "ok".
+(def- code-of ((r any)) -> str (if (c/err-p r) (c/rterr-code (c/value r)) "ok"))
+;; True when one effect from a list names this operation.
+(def- named-effect? ((es any) (op str)) -> bool (c/any? es (lambda (e) (equal (car e) op))))
+;; True when a host slot was reported written.
+(def- written-effect? ((es any) (x i64)) -> bool
+  (c/any? es (lambda (e) (and (equal (car e) "host-slot-written") (equal (cadr e) x)))))
+;; True when memory was read at this pointer.
+(def- read-at? ((es any) (p i64)) -> bool
+  (c/any? es (lambda (e) (and (equal (car e) "mem-read") (equal (cadr e) p)))))
+;; Host pointer of a tensor.
+(def- host-ptr-of ((st c/Rt) (x i64)) -> i64 !ffi (c/tensorslot-host-ptr (c/rt-tensor-any st x)))
+
+;; Guarded CPU AdamW over a step state tensor, against bits computed from the
+;; C formulas with one f32 rounding per operation. The state starts at
+;; (0, 1, 1) and advances only after each step, so step 1 also proves the
+;; stored powers are multiplied by their betas before use: taking 1.0 as it
+;; stands divided by zero and left NaN in every weight. A skipped step then
+;; proves it never even reads the state.
+(def- test-guarded-state ((st c/Rt)) -> bool !ffi
+  (let* ((flag (t! st 2 1 nil)) (w (host st (list 1.0 -0.5 0.25 2.0)))
+         (g (host st (list 0.5 -0.25 0.125 1.5))) (m (host st (list 0.0 0.0 0.0 0.0)))
+         (v (host st (list 0.0 0.0 0.0 0.0))) (state (t! st 1 3 nil))
+         (args (list (h w) (h g) (h m) (h v) (h flag) "0.01" "0.9" "0.99" "0.000001" "0.01"
+                     (cat "h:" (h state)))))
+    (c/mem-write! st (host-ptr-of st state)
+                  (cat (bytes-u64 (f64->bits 0.0)) (bytes-u64 (f64->bits 1.0)) (bytes-u64 (f64->bits 1.0))))
+    (okv st "GRAD_FINITE_INIT" (list (h flag)))
+    (okv st "ADAMW_STEP_GUARDED" args)
+    (chk st "state step 1 is finite"
+         (and (c/f64-finite? (atf st w 0)) (c/f64-finite? (atf st w 1))
+              (c/f64-finite? (atf st w 2)) (c/f64-finite? (atf st w 3))))
+    (bitsv st "state step 1 weights" w 4 "3f7d6a16 befadabb 3e75bc07 3ffeb1c4")
+    (okv st "GRAD_GUARD_STEP_ADVANCE" (list (h flag) (h state) "0.9" "0.99"))
+    (okv st "ADAMW_STEP_GUARDED" args)
+    (bitsv st "state step 2 weights" w 4 "3f7ad43d bef5b598 3e6b7851 3ffd6391")
+    (okv st "GRAD_GUARD_STEP_ADVANCE" (list (h flag) (h state) "0.9" "0.99"))
+    (okv st "ADAMW_STEP_GUARDED" args)
+    (bitsv st "state step 3 weights" w 4 "3f783e75 bef09096 3e6134df 3ffc1566")
+    (bitsv st "state step 3 first moment" m 4 "3e0ac083 bd8ac083 3d0ac083 3ed020c5")
+    (c/mem-write! st (host-ptr-of st flag) (bytes-u32 1))
+    (let ((k (len (c/rt-effects st))))
+      (okv st "ADAMW_STEP_GUARDED" args)
+      (chk st "skipped step does not read state"
+           (not (read-at? (c/list-drop (c/rt-effects st) k) (host-ptr-of st state))))
+      (bitsv st "skipped step weights" w 4 "3f783e75 bef09096 3e6134df 3ffc1566"))
+    t))
+
+;; Shampoo sizing and sparse write reports. A block of 1 over 100M rows
+;; needs 153600000000 state bytes, and the refusal makes no driver call at
+;; all, which is how this test knows no tile or buffer came first.
+(def- test-shampoo-limits ((st c/Rt)) -> bool !ffi
+  (let ((k (len (c/rt-effects st))) (n (car (o/ffi-shampoo-reg-stats st))))
+    (let ((r (o/ffi-shampoo-create st 100000000 1 1 0 1)))
+      (chk st "100M tile shampoo refuses at once"
+           (and (equal (code-of r) "ERR_OOM") (fx= (len (c/rt-effects st)) k)
+                (fx= (car (o/ffi-shampoo-reg-stats st)) n))))
+    ;; 2731 full 1024 tiles also pass 64 GiB, by exact state bytes alone.
+    (chk st "full tiles past 64 GiB refuse"
+         (equal (code-of (o/ffi-shampoo-create st 2796544 1024 1024 0 1)) "ERR_OOM"))
+    (chk st "no driver call for either refusal" (fx= (len (c/rt-effects st)) k)))
+  (let* ((w (host st (list 1.0 1.0 1.0 1.0))) (acc (host st (list 0.0 0.0)))
+         (idx (t! st 2 2 nil)) (g (host st (list 1.0 1.0 1.0 1.0))) (k (len (c/rt-effects st))))
+    (c/mem-write! st (host-ptr-of st idx) (cat (bytes-u32 0) (bytes-u32 1)))
+    (chk st "sparse step" (not (c/err-p (o/ffi-rowwise-adagrad-step st (list w acc idx g) 2 2 2 0.1 0.001 0.0))))
+    (let ((es (c/list-drop (c/rt-effects st) k)))
+      (chk st "sparse reports weights and acc written"
+           (and (written-effect? es w) (written-effect? es acc))))
+    t))
+
+;; Shampoo handles across two sessions. Both sessions mint their first state
+;; and both hold tensors under the same numbers, so only the disjoint handle
+;; block can tell them apart. Session A's handle must name nothing in B, for
+;; a step or a destroy, and B's state and weights must stay untouched.
+(def- test-shampoo-isolation ((sink c/Rt)) -> bool !ffi
+  (let ((a (c/make-rt (put (cuda-cfg) "is-cuda" nil))) (b (c/make-rt (put (cuda-cfg) "is-cuda" nil))))
+    (isolation-go sink
+                  (lambda ((op str) (x any)) -> any (mock-op a op x))
+                  (lambda ((op str) (x any)) -> any (mock-op b op x)))
+    (c/rt-close! a)
+    (c/rt-close! b)
+    t))
+
+;; The two sessions of the isolation test, passed down as functions.
+(def- isolation-go ((sink c/Rt) (sa c/Rt) (sb c/Rt)) -> bool !ffi
+  (let* ((o1 (map "lr" 0.01 "beta1" 0.9 "beta2" 0.99 "eps" 0.0001 "weight-decay" 0.0))
+         (wa (host sa (ramp 16 0 (lambda (i) 1.0)))) (ga (host sa (ramp 16 0 (lambda (i) 0.1))))
+         (wb (host sb (ramp 16 0 (lambda (i) 1.0)))) (gb (host sb (ramp 16 0 (lambda (i) 0.1))))
+         (ha (c/value (o/ffi-shampoo-create sa 4 4 4 0 1)))
+         (hb (c/value (o/ffi-shampoo-create sb 4 4 4 0 1))))
+    (chk sink "sessions get disjoint shampoo handles"
+         (and (not (equal ha hb)) (not (= (/ ha 4294967296) (/ hb 4294967296)))
+              (< ha 1152921504606846976) (< hb 1152921504606846976)))
+    (chk sink "foreign shampoo step refuses"
+         (equal (code-of (o/ffi-shampoo-step sb ha wb gb o1)) "ERR_STALE_HANDLE"))
+    (chk sink "foreign shampoo destroy refuses"
+         (equal (code-of (o/ffi-shampoo-destroy sb ha)) "ERR_STALE_HANDLE"))
+    (chk sink "foreign handle left session B alone"
+         (and (f64= (atf sb wb 0) 1.0) (fx= (car (o/ffi-shampoo-reg-stats sb)) 1)
+              (fx= (map-get-or (get (get (c/rt-sub sb "shampoo") "states") hb) "step" -1) 0)))
+    (chk sink "own shampoo steps still run"
+         (and (not (c/err-p (o/ffi-shampoo-step sa ha wa ga o1)))
+              (not (c/err-p (o/ffi-shampoo-step sb hb wb gb o1)))))
+    t))
+
+;; ---- Round 2 review regressions ----
+
+;; Index of the first effect with one of these names, or the list length.
+(def- first-of ((es any) (ops any) (i i64)) -> i64
+  (if (or (null es) (not (null (member (car (car es)) ops)))) i (first-of (cdr es) ops (fx+ i 1))))
+;; Streams joined by a list of effects, in order.
+(def- joined ((es any)) -> any
+  (cond ((null es) nil) ((equal (car (car es)) "cu-stream-synchronize") (cons (cadr (car es)) (joined (cdr es)))) (t (joined (cdr es)))))
+;; Operations that give memory or a module back to the driver.
+(def- releases () -> any (list "cu-mem-free" "host-free" "cu-module-unload"))
+
+;; Cleanup of a fork that nobody joined. A norm ran on stream 8 and the client
+;; went back to stream 7. The k-th join of the cleanup fails, or none for 0.
+;; Nothing is released before both joins, and nothing at all after a failed one.
+(def- test-forked-cleanup ((st c/Rt) (sink c/Rt) (k i64)) -> bool !ffi
+  (let ((m (fixture st)))
+    (okv st "PT_STREAM_FORK" nil)
+    (okv st "PT_STREAM_USE" (list "1"))
+    (okv st "PT_NORM_BWD" (names m "rms f0 f1 f2 f3 0 f4 b0 f5 2 4 0.001 0"))
+    (chk sink "fork norm runs on stream 8" (fx= (last-stream st) 8))
+    (okv st "PT_STREAM_USE" (list "0"))
+    (let ((part (get (get (get (c/rt-sub st "pretrain") "parts") 8) "ptr")) (md (get (c/rt-get st "modules" nil) "pretrain")) (n (len (c/rt-effects st))))
+      (if (fx> k 0) (c/rt-config-set! st "fail" (map "cu-stream-synchronize" (list 'nth k 719))))
+      (o/cuda-optim-cleanup! st)
+      (let* ((es (c/list-drop (c/rt-effects st) n)) (before (joined (c/list-take es (first-of es (releases) 0)))) (gone (lambda (op x) (c/any? es (lambda (e) (equal e (list op x)))))))
+        (chk sink (cat "fork cleanup joins " (str (joined es)) " with fault " (str k)) (equal (joined es) (if (fx= k 1) '(7) '(7 8))))
+        (if (fx= k 0)
+          (chk sink "both streams join before any release"
+               (and (equal before '(7 8)) (funcall gone "cu-mem-free" part) (funcall gone "cu-module-unload" md) (not (c/rt-poisoned? st))))
+          (chk sink (cat "failed join " (str k) " releases nothing")
+               (and (fx= (first-of es (releases) 0) (len es)) (funcall gone "cu-mem-quarantine" part) (funcall gone "defer-stuck-handles" md) (c/rt-poisoned? st))))))))
+
+;; Streams that the runtime switched away from still count. A descriptor and a
+;; session go only after every one of them has joined, except a destroyed one.
+(def- test-other-streams ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let ((m (fixture st)))
+    (c/rt-config-set! st "stream" 20)
+    (okv st "OPTIM_MULTI_ZERO" (list "1"))
+    (c/rt-config-set! st "stream" 21)
+    (let ((n (len (c/rt-effects st))))
+      (okv st "OPTIM_LIST_FREE" (list "1"))
+      (let* ((es (c/list-drop (c/rt-effects st) n)) (js (joined (c/list-take es (first-of es (releases) 0)))))
+        (chk sink (cat "list free joins " (str js)) (and (not (null (member 20 js))) (not (null (member 21 js))) (not (c/dup? js))))))
+    (okv st "PT_SUMSQ" (names m "f0 8 d0"))
+    (c/rt-config-set! st "live-streams" (list 21 33))
+    (let ((n (len (c/rt-effects st))))
+      (o/cuda-optim-cleanup! st)
+      (let ((js (joined (c/list-drop (c/rt-effects st) n))))
+        (chk sink (cat "cleanup joins live streams " (str js))
+             (and (null (member 20 js)) (not (null (member 21 js))) (not (null (member 33 js))) (not (null (member 22 js)))))))))
+
+;; Publishes one state of "live-streams": 'absent leaves the key out, and a
+;; list, the empty one too, is stored as it is.
+(def- publish! ((st c/Rt) (live any)) -> bool !ffi
+  (if (eq live 'absent) t (c/rt-config-set! st "live-streams" live)))
+
+;; Work ran on stream 20, which is gone, and the client is back on stream 7.
+;; A free joins what the runtime published: with an empty list or one of only
+;; the home stream that is stream 7 alone. Without the key stream 20 still
+;; counts as live, so its failed join keeps the memory and poisons.
+(def- test-last-extra ((st c/Rt) (sink c/Rt) (live any)) -> bool !ffi
+  (let ((m (fixture st))
+        (absent (eq live 'absent))
+        (tag (str live)))
+    (c/rt-config-set! st "stream" 20)
+    (okv st "OPTIM_MULTI_ZERO" (list "1"))
+    (chk sink "work ran on stream 20" (fx= (last-stream st) 20))
+    (c/rt-config-set! st "dead-streams" (list 20))
+    (c/rt-config-set! st "stream" 7)
+    (publish! st live)
+    (chk sink "stream 20 is on record" (not (null (member 20 (c/rt-get st "used-streams" nil)))))
+    (let* ((n (len (c/rt-effects st)))
+           (r (d st "OPTIM_LIST_FREE" (list "1")))
+           (es (c/list-drop (c/rt-effects st) n)))
+      (chk sink (cat "free joins " (str (joined es)) " with live streams " tag) (equal (joined es) (if absent '(7 20) '(7))))
+      (chk sink (cat "free releases memory with live streams " tag) (equal (named-effect? es "cu-mem-free") (not absent)))
+      (chk sink (cat "session health with live streams " tag) (equal (c/rt-poisoned? st) absent))
+      (chk sink (cat "free reply with live streams " tag) (equal (c/err-p r) absent)))
+    (if (not absent)
+      (progn
+        (okv st "OPTIM_MULTI_ZERO" (list "2"))
+        (o/cuda-optim-cleanup! st)
+        (chk sink (cat "cleanup stays healthy with live streams " tag) (not (c/rt-poisoned? st)))))
+    t))
+
+;; The next new stream drops a destroyed one from the record of used streams,
+;; also when the runtime published an empty list. Without the key it stays.
+(def- test-forget-stream ((st c/Rt) (sink c/Rt) (live any)) -> bool !ffi
+  (let ((m (fixture st)))
+    (c/rt-config-set! st "default-stream" 7)
+    (c/rt-config-set! st "stream" 20)
+    (okv st "OPTIM_MULTI_ZERO" (list "1"))
+    (c/rt-config-set! st "stream" 21)
+    (publish! st live)
+    (okv st "OPTIM_MULTI_ZERO" (list "1"))
+    (let ((used (c/rt-get st "used-streams" nil)))
+      (chk sink (cat "used streams " (str used) " with live streams " (str live))
+           (and (not (null (member 7 used))) (not (null (member 21 used))) (equal (null (member 20 used)) (not (eq live 'absent))))))))
+
+;; A norm on stream 21 takes the partial buffer of destroyed stream 20, also
+;; when the runtime published an empty list, and never the one of the home
+;; stream, which no list has to name. Without the key it gets a new buffer.
+(def- test-recycle-stream ((st c/Rt) (sink c/Rt) (live any)) -> bool !ffi
+  (let* ((m (fixture st)) (args (names m "rms f0 f1 f2 f3 0 f4 b0 f5 2 4 0.001 0")) (part (lambda (ps s) (map-get-or (map-get-or ps s (map)) "ptr" 0))))
+    (c/rt-config-set! st "default-stream" 7)
+    (okv st "PT_NORM_BWD" args)
+    (c/rt-config-set! st "stream" 20)
+    (okv st "PT_NORM_BWD" args)
+    (let ((old (get (c/rt-sub st "pretrain") "parts")) (n (len (c/rt-effects st))))
+      (c/rt-config-set! st "stream" 21)
+      (publish! st live)
+      (okv st "PT_NORM_BWD" args)
+      (let ((new (get (c/rt-sub st "pretrain") "parts")) (fresh (named-effect? (c/list-drop (c/rt-effects st) n) "cu-mem-alloc")) (tag (str live)))
+        (chk sink (cat "home stream keeps its buffer with live streams " tag)
+             (and (> (funcall part old 7) 0) (equal (funcall part new 7) (funcall part old 7))))
+        (chk sink (cat "stream 21 buffer with live streams " tag)
+             (if (eq live 'absent)
+               (and fresh (has new 20) (not (equal (funcall part new 21) (funcall part old 20))))
+               (and (not fresh) (not (has new 20)) (equal (funcall part new 21) (funcall part old 20)))))))))
+
+;; Every live-stream suite with an empty list, no key and a short list.
+(def- live-suite ((st c/Rt) (sink c/Rt) (n i64)) -> bool !ffi
+  (let* ((k (mod n 3)) (live (cond ((fx= k 0) nil) ((fx= k 1) 'absent) (t (list (if (fx< n 3) 7 21))))))
+    (cond ((fx< n 3) (test-last-extra st sink live)) ((fx< n 6) (test-forget-stream st sink live)) (t (test-recycle-stream st sink live)))))
+
+;; A CPU session has no stream. Its cleanup must not ask for one, because a
+;; strict driver answers that it does not know the call.
+(def- test-cpu-cleanup ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (c/rt-config-set! st "is-cuda" nil)
+  (okv st "CKPT_ASYNC_INIT" (list "4096"))
+  (c/rt-config-set! st "strict" t)
+  (let ((n (len (c/rt-effects st))))
+    (o/cuda-optim-cleanup! st)
+    (let ((es (c/list-drop (c/rt-effects st) n)))
+      (chk sink "strict CPU cleanup joins no stream" (and (null (joined es)) (not (c/rt-poisoned? st))))
+      (chk sink "strict CPU cleanup frees host memory" (named-effect? es "host-free")))))
+
+;; Five million Shampoo tiles of one element. A failed state allocation is
+;; ERR_OOM with nothing else asked for, and a live state holds numbers and
+;; flags only, whatever its tile count. The child program below repeats this
+;; with 1 GiB of address space, where a list of the tiles does not fit.
+(def- test-many-tiles ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let* ((_s (o/ffi-shampoo-create st 4 4 4 0 1)) (n (len (c/rt-effects st))) (live (car (o/ffi-shampoo-reg-stats st))))
+    (c/rt-config-set! st "fail" (map "cu-mem-alloc" -2))
+    (let ((r (o/ffi-shampoo-create st 5000000 1 1 0 1)))
+      (chk sink "5M tile state without memory" (and (equal (code-of r) "ERR_OOM") (fx= (car (o/ffi-shampoo-reg-stats st)) live)
+                                                    (equal (c/list-drop (c/rt-effects st) n) (list (list "cu-mem-alloc" 7680000000))))))
+    (c/rt-config-set! st "fail" (map "cu-memset-d8-async" 0))
+    (let* ((r (o/ffi-shampoo-create st 5000000 1 1 0 1)) (rec (if (c/err-p r) nil (get (get (c/rt-sub st "shampoo") "states") (c/value r)))))
+      (chk sink "5M tile state is compact"
+           (and (not (null rec)) (fx< (len (map-keys rec)) 32) (c/all? (map-keys rec) (lambda (k) (let ((v (get rec k))) (or (null v) (eq v t) (fixnump v) (f64p v)))))))
+      (c/rt-config-set! st "fail" (map))
+      (chk sink "5M tile state goes back" (not (c/err-p (o/ffi-shampoo-destroy st (c/value r))))))))
+
+;; Places of these operations in a list of effects, in order.
+(def- steps ((es any) (ops any)) -> any
+  (cond ((null es) nil) ((not (null (member (car (car es)) ops))) (cons (car (car es)) (steps (cdr es) ops))) (t (steps (cdr es) ops))))
+
+;; One commit whose directory sync fails with rc. The rename is done by then,
+;; so the complete new file stays, but the job has failed. An async job goes
+;; through the writer of the mock, or runs inline without one.
+(def- dir-fault ((st c/Rt) (sink c/Rt) (x str) (path str) (sync str) (writer bool) (rc i64)) -> bool !ffi
+  (let ((job (okv st "CKPT_ASYNC_BEGIN" (list path "1" "0" "1" sync "1"))) (want (if (fx= rc 0) "done" "error")) (n (len (c/rt-effects st))) (tag (cat path (if writer " by the writer " " inline ") sync " rc " (str rc))))
+    (okv st "CKPT_ASYNC_ADD" (list job "w" x))
+    (c/rt-config-set! st "writer" writer)
+    (c/rt-config-set! st "fail" (map "dir-sync" rc))
+    (let ((got (say st "CKPT_ASYNC_COMMIT" (list job))))
+      (if writer (run-writer! st 2.5))
+      (c/rt-config-set! st "fail" (map))
+      (chk sink (cat "commit reply of " tag ": " got) (equal (equal got "ERR_IO") (and (equal sync "1") (not (fx= rc 0)))))
+      (chk sink (cat "job state of " tag) (fx= (string-find (say st "CKPT_ASYNC_POLL" (list job)) want 0) 0))
+      (let ((r (d st "CKPT_ASYNC_WAIT" (list job))))
+        (chk sink (cat "wait on " tag) (if (fx= rc 0) (not (c/err-p r)) (and (c/err-p r) (fx>= (string-find (c/rterr-msg (c/value r)) "directory fsync failed" 0) 0)))))
+      (let ((es (c/list-drop (c/rt-effects st) n)))
+        (chk sink (cat "publish order of " tag) (equal (steps es '("file-sync" "file-close" "file-rename" "dir-sync" "dir-close")) '("file-sync" "file-close" "file-rename" "dir-sync" "dir-close"))))
+      (chk sink (cat "whole file of " tag) (and (fx= (temps st) 0) (null (open-handles st)) (fx= (len (file-bytes st path)) 1216))))))
+
+;; Directory sync on the sync path, inline and in the writer, in a plain
+;; directory and in the session directory, where the kept file stays registered.
+(def- test-dir-sync ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let ((x (h (t! st 0 256 t))) (own "/tmp/alien-ml-1000-me/own.bin"))
+    (dir-fault st sink x "/tmp/sub/a.bin" "1" nil 0)
+    (dir-fault st sink x "/tmp/sub/b.bin" "1" nil 5)
+    (dir-fault st sink x "/tmp/sub/c.bin" "0" nil 5)
+    (dir-fault st sink x "/tmp/sub/d.bin" "0" t 0)
+    (dir-fault st sink x "/tmp/sub/e.bin" "0" t 5)
+    (dir-fault st sink x own "1" nil 5)
+    (dir-fault st sink x own "0" t 5)
+    (chk sink "kept files stay registered" (and (fx= (c/count-if (c/rt-effects st) (lambda (e) (equal e (list "session-file" "commit" "own.bin")))) 2)
+                                                (not (c/any? (c/rt-effects st) (lambda (e) (equal e (list "session-file" "release" "own.bin")))))))))
+
+;; STAT asks the writer itself, so it reports a finished job without a poll in
+;; between, and an old job does not replace the disk time of a newer one.
+(def- test-stat-live ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let ((x (h (t! st 0 256 t))))
+    (c/rt-config-set! st "writer" t)
+    (okv st "CKPT_ASYNC_BEGIN" (list "/tmp/sub/a.bin" "1" "0" "1"))
+    (okv st "CKPT_ASYNC_ADD" (list "1" "w" x))
+    (okv st "CKPT_ASYNC_COMMIT" (list "1"))
+    (says st sink "CKPT_ASYNC_STAT" nil "0 0 1 1 0.000 0.000")
+    (run-writer! st 2.5)
+    (says st sink "CKPT_ASYNC_STAT" nil "0 0 1 0 0.000 2.500")
+    (okv st "CKPT_ASYNC_BEGIN" (list "/tmp/sub/b.bin" "1" "0" "1"))
+    (okv st "CKPT_ASYNC_COMMIT" (list "2"))
+    (run-writer! st 4.5)
+    (okv st "CKPT_ASYNC_BEGIN" (list "/tmp/sub/c.bin" "1" "0" "1" "1"))
+    (okv st "CKPT_ASYNC_COMMIT" (list "3"))
+    (says st sink "CKPT_ASYNC_STAT" nil "0 0 3 0 0.000 0.000")
+    (let ((n (len (c/rt-effects st))))
+      (okv st "CKPT_ASYNC_STAT" nil)
+      (chk sink "finished jobs are not asked again" (fx= (len (c/rt-effects st)) n)))))
+
+;; Handle of a tensor over part of another one, off bytes from its start.
+(def- window ((st c/Rt) (x i64) (id i64) (off i64) (n i64)) -> str !ffi
+  (c/rt-tensor-put! st (c/make-tensorslot id 0 n (* n 4) (list n) t 0 (+ (c/tensorslot-dev-ptr (c/rt-tensor-any st x)) off) nil) (map))
+  (h id))
+;; Packs a new list of one kind over n tensors and gives the reply.
+(def- pack-say ((st c/Rt) (kind str) (n str) (hs any)) -> str !ffi
+  (let ((l (okv st "OPTIM_LIST_NEW" (list kind n))))
+    (okv st "OPTIM_LIST_ADD" (cons l hs))
+    (say st "OPTIM_PACK_LIST" (list l))))
+
+;; Members of a list may touch but not share a byte, in one tuple and across
+;; tuples, whichever comes first and however far apart their starts are.
+(def- test-list-overlap ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let* ((x (t! st 0 64 t)) (a (window st x 90001 0 8)) (b (window st x 90002 32 8)) (e (window st x 90003 60 8)) (f (window st x 90004 96 8)) (g (window st x 90005 128 8))
+         (big (window st x 90006 0 32)) (z (window st x 90007 16 0)) (bad "ERR_INVALID_ARG"))
+    (chk sink "touching members pack" (equal (pack-say st "SGD" "1" (list a b f)) "1 8 8192 208"))
+    (chk sink "one shared element" (equal (pack-say st "SGD" "1" (list a b e)) bad))
+    (chk sink "shared element, other order" (equal (pack-say st "SGD" "1" (list e a b)) bad))
+    (chk sink "overlap across tuples" (equal (pack-say st "G" "2" (list e b)) bad))
+    (chk sink "range inside a longer one" (equal (pack-say st "G" "3" (list big z f)) bad))
+    (chk sink "next to a longer one" (not (equal (pack-say st "G" "2" (list big g)) bad)))
+    (chk sink "empty member inside a range" (not (equal (pack-say st "G" "2" (list a z)) bad)))
+    (chk sink "repeated member" (equal (pack-say st "SGD" "1" (list a b a)) bad))))
+
+;; Every CPU regression of this round.
+(def- test-round1-cpu ((st c/Rt)) -> bool !ffi
+  (test-guarded-state st)
+  (test-shampoo-limits st)
+  (test-shampoo-isolation st))
+
+;; Dtype mask, absent-operand spelling and the train gate.
+(def- test-round1-cuda ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (let ((m (fixture st)) (x (t! st 7 8 t)))
+    (says st sink "PT_AR_RANGE" (list "0" (h x) "8" "sum" "0") "ERR_DTYPE")
+    (okv st "PT_AR_RANGE" (names m "0 b0 8 sum 0"))
+    (says st sink "PT_LN_BWD" (names m "f0 f1 f2 00 f3 0 f4 2 4 0.001 0") "ERR_INVALID_ARG")
+    (says st sink "PT_LN_BWD" (names m "f0 f1 f2 0+10 f3 0 f4 2 4 0.001 0") "ERR_INVALID_ARG")
+    (okv st "PT_LN_BWD" (names m "f0 f1 f2 0 f3 0 f4 2 4 0.001 0"))
+    ;; The fixture holds span list 1, and a mock device still may not free it.
+    (c/rt-config-set! st "mock" t)
+    (says st sink "OPTIM_TRAIN_SPANS_FREE" (list "1") "ERR_UNSUPPORTED")
+    (says st sink "OPTIM_TRAIN_SPANS_NEW" (list "1") "ERR_UNSUPPORTED")
+    t))
+
+;; Graph slots 1 through n.
+(def- ids-to ((n i64) (acc any)) -> any (if (fx= n 0) acc (ids-to (fx- n 1) (cons n acc))))
+
+;; One stream of the churn test: an eager norm, a capture of the same verb on
+;; the same stream, and then the next stream replaces it in "live-streams".
+;; Every captured graph stays live, so reclamation may retire a graph buffer
+;; but never free one.
+(def- churn-stream ((st c/Rt) (args any) (i i64)) -> bool !ffi
+  (or (fx= i 40)
+      (let ((stream (+ 100 i)))
+        (c/rt-config-set! st "stream" stream)
+        (c/rt-config-set! st "live-streams" (list stream))
+        (c/rt-config-set! st "live-graphs" (ids-to (fx+ i 1) nil))
+        (okv st "PT_NORM_BWD" args)
+        (capture! st (fx+ i 1))
+        (okv st "PT_NORM_BWD" args)
+        (capture! st 0)
+        (churn-stream st args (fx+ i 1)))))
+
+;; Forty destroyed streams, each with a captured norm behind it, and the
+;; verb still succeeds on a fresh stream afterwards. Retired buffers of live
+;; graphs stay allocated through all of it.
+(def- test-stream-churn ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (okv st "PT_PREPARE" nil)
+  (let* ((dy (t! st 8 8 t)) (x (t! st 0 8 t)) (w (t! st 0 4 t)) (inv (t! st 0 2 t))
+         (dx (t! st 0 8 t)) (dw (t! st 0 4 t))
+         (args (list "rms" (h dy) (h x) (h w) (h inv) "0" (h dx) "0" (h dw) "2" "4" "0.001" "0")))
+    (churn-stream st args 0)
+    (c/rt-config-set! st "stream" 999)
+    (c/rt-config-set! st "live-streams" (list 999))
+    (okv st "PT_NORM_BWD" args)
+    (let ((retired (map-get-or (c/rt-sub st "pretrain") "gretired" nil))
+          (mem (c/rt-get st "mem" (map))))
+      (chk sink "live graph buffers stay allocated"
+           (and (not (null retired))
+                (c/all? retired (lambda (r) (has mem (map-get-or r "dev" 0)))))))
+    t))
+
+;; Cleanup after a failed sync. Work may still be running, so modules go to
+;; the stuck-handle deferral and memory to quarantine, with no unload and no
+;; plain free anywhere in the teardown.
+(def- test-failed-sync-cleanup ((st c/Rt) (sink c/Rt)) -> bool !ffi
+  (okv st "PT_PREPARE" nil)
+  (let ((k (len (c/rt-effects st))))
+    (c/rt-config-set! st "fail" (map "cu-stream-synchronize" 719))
+    (o/cuda-optim-cleanup! st)
+    (let ((es (c/list-drop (c/rt-effects st) k)))
+      (chk sink "failed sync defers modules"
+           (and (named-effect? es "defer-stuck-handles") (not (named-effect? es "cu-module-unload"))))
+      (chk sink "failed sync quarantines memory"
+           (and (named-effect? es "cu-mem-quarantine") (not (named-effect? es "cu-mem-free")))))
+    t))
+
+;; Suites on a fresh CUDA session, by number.
+(def- fresh-suite ((st c/Rt) (sink c/Rt) (n i64)) -> bool !ffi
+  (cond ((fx= n 0) (test-poison st sink)) ((fx= n 1) (test-teardown st sink)) ((fx= n 2) (test-faults st sink))
+        ((fx= n 3) (test-state st sink)) ((fx= n 4) (test-graphs st sink)) ((fx= n 5) (test-limits st sink))
+        ((fx= n 6) (test-writer st sink)) ((fx= n 7) (test-gpu-shampoo st sink)) ((fx= n 8) (test-strict st sink))
+        ((fx= n 9) (poisons st sink "mem-read" 999 "OPTIM_STATE_READ S" "ERR_CUDA"))
+        ((fx= n 10) (poisons st sink "mem-write" 999 "OPTIM_PACK_LIST 1" "ERR_CUDA"))
+        ((fx= n 11) (poisons st sink "cu-event-query" 719 "GRAD_FINITE_POLL_READ 1" "ERR_CUDA"))
+        ((fx= n 12) (poisons st sink "cu-event-record-d2h" -1 "GRAD_FINITE_POLL_ASYNC i0" "ERR_CUDA"))
+        ((fx= n 13) (poisons st sink "mem-read" 999 "CKPT_ASYNC_ADD 2 w f0 ; CKPT_ASYNC_COMMIT 2" "ERR_CUDA"))
+        ((fx= n 14) (poisons st sink "mem-write" 999 "CKPT_LOAD_SLICE 0 w f0" "ERR_CUDA"))
+        ((fx= n 15) (test-mock st sink)) ((fx= n 16) (test-flags st sink)) ((fx= n 17) (test-paths st sink))
+        ((fx= n 18) (test-shard st sink)) ((fx= n 19) (test-stream st sink)) ((fx= n 20) (test-commit-faults st sink))
+        ((fx= n 21) (test-round1-cuda st sink)) ((fx= n 22) (test-stream-churn st sink))
+        ((fx= n 23) (test-failed-sync-cleanup st sink)) ((fx<= n 26) (test-forked-cleanup st sink (fx- n 24)))
+        ((fx= n 27) (test-other-streams st sink)) ((fx= n 28) (test-cpu-cleanup st sink)) ((fx= n 29) (test-many-tiles st sink))
+        ((fx= n 30) (test-dir-sync st sink)) ((fx= n 31) (test-stat-live st sink)) ((fx= n 32) (test-list-overlap st sink)) (t (live-suite st sink (fx- n 33)))))
+;; Runs the numbered suites. Failed checks of a session join the sink.
+(def- fresh-suites ((sink c/Rt) (n i64)) -> bool !ffi
+  (or (fx= n 42)
+      (let ((h1 (c/make-rt (cuda-cfg))))
+        (fresh-suite (lambda ((op str) (a any)) -> any (mock-op h1 op a)) sink n)
+        (let ((m (map-get-or (get (c/rt-serve h1 "state-get" nil) "sub") "test" (map))))
+          (chk sink (cat "suite " (str n) " " (str (map-get-or m "bad" nil))) (null (map-get-or m "bad" nil)))
+          (chk sink (cat "suite " (str n) " driver calls " (str (map-get-or (mk (c/rt-serve h1 "state-get" nil)) "refused" nil)))
+               (null (map-get-or (mk (c/rt-serve h1 "state-get" nil)) "refused" nil))))
+        (c/rt-close! h1)
+        (fresh-suites sink (fx+ n 1)))))
+
+;; Calls for the kernel variants that the cases above leave out.
+(def- extra-cases () -> any
+  (list "OPTIM_LIST_NEW AMP 1 ; OPTIM_LIST_ADD 4 f0 b0 f1 f2 b1 ; OPTIM_PACK_LIST 4 ; OPTIM_MULTI_ADAMW 4 S 0.1 0.9 0.9 1 0 0"
+        "OPTIM_LIST_NEW G 1 ; OPTIM_LIST_ADD 4 b0 ; OPTIM_PACK_LIST 4 ; OPTIM_MULTI_GRAD_NORM 4 S 1 0"
+        "PT_NORM_BWD ln f0 f1 f2 0 0 f4 0 f5 1 4 0.001 0" "PT_NORM_BWD ln f0 f1 f2 0 0 f4 0 f5 1 200 0.001 0" "PT_XENT b0 i1 b1 f0 f1 2 7 1"
+        "PT_NORM_BWD ln g0 g1 g2 0 0 g3 0 g4 2 500 0.001 1" "PT_NORM_BWD ln g0 g1 g2 0 0 g3 0 g4 2 700 0.001 0"
+        "PT_NORM_BWD ln g0 g1 g2 0 0 g3 0 g4 2 1000 0.001 0" "PT_NORM_BWD ln g0 g1 g2 0 0 g3 0 0 1 2048 0.001 0"))
+
+;; ---- Real driver and PTX emitters in one program ----
+
+;; End of a program that links C calls and all six PTX emitters with this
+;; suite. Its driver loads the emitted PTX, resolves every entry point in it
+;; and compares each launch with the parameter list of its kernel. All 57 kernels
+;; run.
+(def- child-text () -> str
+  (string-join
+    (list
+      "(import emit_cuda_optim :as e1)" "(import emit_optim_guard :as e2)" "(import emit_pretrain :as e3)"
+      "(import emit_train_fused :as e4)" "(import emit_shampoo :as e5)" "(extern-c c-getpid \"getpid\" () -> i32)"
+      "(def- ptx-of ((key str)) -> str"
+      "  (cond ((equal key \"optim\") (e1/emit-cuda-optim-ptx)) ((equal key \"train-opt\") (e1/emit-train-opt-ptx))"
+      "        ((equal key \"optim-guard\") (e2/emit-optim-guard-ptx)) ((equal key \"pretrain\") (e3/emit-pretrain-ptx))"
+      "        ((equal key \"train-fused\") (e4/emit-train-fused-ptx)) (t (e5/emit-shampoo-ptx))))"
+      "(def- sig ((ptx str) (name str)) -> any"
+      "  (let ((i (string-find ptx (cat \".entry \" name \"(\") 0)))"
+      "    (if (fx< i 0) nil (sig-go ptx i (string-find ptx \")\" i) nil))))"
+      "(def- sig-go ((ptx str) (i i64) (end i64) (acc any)) -> any"
+      "  (let ((p (string-find ptx \".param .\" i)))"
+      "    (if (or (fx< p 0) (fx> p end)) (reverse acc)"
+      "      (sig-go ptx (fx+ p 8) end (cons (sub ptx (fx+ p 8) (fx+ p 11)) acc)))))"
+      "(def- wide? ((want str) (bits str)) -> bool (and (equal (sub want 1 3) bits) (not (equal (sub want 0 1) \"f\"))))"
+      "(def- fits? ((args any) (ks any)) -> bool"
+      "  (if (or (null args) (null ks)) (and (null args) (null ks))"
+      "    (let ((k (car (car args))) (want (car ks)))"
+      "      (and (cond ((or (eq k 'ptr) (eq k 'u64) (eq k 'i64)) (wide? want \"64\")) ((or (eq k 'u32) (eq k 'i32)) (wide? want \"32\"))"
+      "                 ((eq k 'f32) (equal want \"f32\")) ((eq k 'f64) (equal want \"f64\"))"
+      "                 (t (and (equal want \"ali\") (fx= (len (cadr (car args))) 48))))"
+      "           (fits? (cdr args) (cdr ks))))))"
+      "(def- real-op ((hd c/RtState) (op str) (a any)) -> any !ffi"
+      "  (let ((m (if (member op '(\"cu-module-load-data\" \"cu-module-get-function\" \"cu-launch-kernel\")) (c/rt-serve hd \"state-get\" nil) nil)))"
+      "    (cond ((equal op \"ptx-emit\") (ptx-of (car a)))"
+      "          ((equal op \"cu-module-load-data\")"
+      "           (let ((h (+ (c-getpid) (len (map-keys (get m \"modules\")))))) (c/rt-serve hd \"state-set!\" (put m \"text\" (cadr a))) h))"
+      "          ((equal op \"cu-module-get-function\")"
+      "           (let* ((ks (sig (get m \"text\") (cadr a))) (sigs (map-get-or m \"sigs\" (map))))"
+      "             (if (null ks) -500 (progn (c/rt-serve hd \"state-set!\" (put m \"sigs\" (put sigs (cadr a) ks))) (+ 1 (len (map-keys sigs)))))))"
+      "          ((equal op \"cu-launch-kernel\")"
+      "           (if (fits? (nth 10 a) (get (get m \"sigs\") (cadr a)))"
+      "             (progn (c/rt-serve hd \"state-set!\" (put m \"ran\" (put (map-get-or m \"ran\" (map)) (cadr a) t))) 0) 1))"
+      "          (t (mock-op hd op a)))))"
+      "(def- launch-case ((st c/Rt) (sink c/Rt) (line str)) -> bool !ffi"
+      "  (let* ((x (open-case st (fixture st) (words line) nil)) (r (d st (car x) (cdr x))))"
+      "    (chk sink (cat line \": \" (if (c/err-p r) (c/rterr-msg (c/value r)) \"\")) (not (c/err-p r)))))"
+      "(def- launch-ffi ((st c/Rt) (sink c/Rt)) -> bool !ffi"
+      "  (let ((m (fixture st)) (o1 (map \"lr\" 0.1 \"eps\" 0.1 \"step\" 1 \"flags\" 1)))"
+      "    (test-gpu-shampoo st sink)"
+      "    (test-many-tiles st sink)"
+      "    (c/rt-config-set! st \"deterministic\" t)"
+      "    (chk sink \"deterministic\" (not (c/err-p (d st \"PT_SUMSQ\" (names m \"f0 256 d0\")))))"
+      "    (let ((big (family st (map) \"w\" 0 512 4)))"
+      "      (chk sink \"clippy two passes\" (not (c/err-p (o/ffi-adam-clippy-v3-step st (map-h (names big \"w0 0 w1 w2 w3 0\")) o1)))))"
+      "    (chk sink \"clippy v1\" (not (c/err-p (o/ffi-adam-clippy-step st (map-h (names m \"f0 0 f1 f2 f3 0\")) o1))))"
+      "    (chk sink \"clippy v3\" (not (c/err-p (o/ffi-adam-clippy-v3-step st (map-h (names m \"f0 b1 b0 f2 f3 f4\")) o1))))"
+      "    (chk sink \"sparse\" (not (c/err-p (o/ffi-rowwise-adagrad-step st (map-h (names (named st m \"i4\" 3 4) \"f0 s i4 b0\")) 4 64 4 0.1 0.1 0.0))))))"
+      "(def- map-h ((xs any)) -> any (if (null xs) nil (cons (c/parse-u64 (car xs)) (map-h (cdr xs)))))"
+      "(def- launch-all ((sink c/Rt) (cs any) (ran any)) -> any !ffi"
+      "  (let ((h1 (c/make-rt (cuda-cfg))))"
+      "    (if (null cs) (launch-ffi (lambda ((op str) (a any)) -> any (real-op h1 op a)) sink)"
+      "      (launch-case (lambda ((op str) (a any)) -> any (real-op h1 op a)) sink (car cs)))"
+      "    (let ((r2 (add-keys (map-keys (map-get-or (c/rt-serve h1 \"state-get\" nil) \"ran\" (map))) ran)))"
+      "      (c/rt-close! h1)"
+      "      (if (null cs) r2 (launch-all sink (cdr cs) r2)))))"
+      "(def- add-keys ((ks any) (m any)) -> any (if (null ks) m (add-keys (cdr ks) (put m (car ks) t))))"
+      "(def xa-cli-main () -> i64 (!io !ffi)"
+      "  (let* ((g (c/make-rt (cuda-cfg))) (ran (launch-all (lambda ((op str) (a any)) -> any (c/rt-serve g op a)) (append (extra-cases) (cases)) (map)))"
+      "         (bad (map-get-or (get (get (c/rt-serve g \"state-get\" nil) \"sub\") \"test\") \"bad\" nil)))"
+      "    (print (cat (if (null bad) \"REAL_DRIVER_PASS \" (cat \"REAL_DRIVER_FAIL \" (str bad) \" \")) (str (len (map-keys ran))) \" kernels\")) 0))"
+      "")
+    "\n"))
+
+;; Builds that program at -O2 and runs it with 1 GiB of address space, where
+;; the system can limit it. Prints a skip line when this host
+;; has no C linker or no compiler.
+(def- test-real-driver ((st c/Rt)) -> bool (!io !ffi !fs !fs-ro !exec !try)
+  (let ((src "tests/ml/rt_aln/cuda/cuda_optim_test.aln") (alien (or (sh/getenv "ALIEN") "build/alien")))
+    (cond ((and (null (sh/which "cc")) (null (sh/which "gcc")) (null (sh/which "clang")))
+           (print "[SKIP] cuda_optim real driver: cc/gcc/clang not found") t)
+          ((not (and (sh/file-p src) (sh/file-p alien)))
+           (print "[SKIP] cuda_optim real driver: run from the repository root after a build") t)
+          (t (sh/with-temp-dir "cuda_optim_" (lambda (tmp) (run-child st src alien (sh/path-join tmp "child"))))))))
+;; Module directories, with the topic folders of the emitters.
+(def- lib-dirs () -> any
+  (list "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln/cuda" "--lib-dir" "ext/ml/kernels" "--lib-dir" "ext/ml/kernels/emit_core_mods"
+        "--lib-dir" "ext/ml/kernels/emit_llm_mods" "--lib-dir" "ext/ml/kernels/emit_serve_mods" "--lib-dir" "ext/ml/kernels/emit_train_mods"))
+;; Writes, builds and runs the program.
+(def- run-child ((st c/Rt) (src str) (alien str) (exe str)) -> bool (!io !ffi !fs !fs-ro !exec)
+  (let* ((text (read-file src)) (cut (string-find text ";; ---- Real driver and PTX emitters" 0)) (_w (write-file (cat exe ".aln") (cat (sub text 0 cut) (child-text))))
+         (b (sh/exec-cmd (append (list alien "-O2" "--caps" "all") (append (lib-dirs) (list "--file" (cat exe ".aln") "--link-exe" exe))) ""))
+         (r (if (fx= (at b 0) 0) (sh/exec-cmd (list "sh" "-c" "ulimit -v 1048576 2>/dev/null; exec \"$0\"" exe) "") (vec 1 "" (cat (at b 1) (at b 2)) 0))))
+    (chk st (cat "real driver build: " (at r 1) (at r 2)) (and (fx= (at r 0) 0) (fx= (string-find (at r 1) "REAL_DRIVER_PASS 57 kernels" 0) 0)))))
+
+;; ---- Exact kernel arguments ----
+
+;; The table below holds each launch as "name gx,gy,gz bx,by,bz smem stream
+;; args", in call order. The argument order, the block sizes and the constants
+;; were compared by hand with the launch sites of rt_cuda_optim.h,
+;; rt_cuda_optim_guard.h, rt_cuda_train_fused.h, rt_cuda_pretrain.h and
+;; rt_cuda_shampoo.h. A pointer is the label of its block plus an offset, and 0
+;; is an absent operand. Types: d f64, f f32, i i32, l i64, q u64, u u32, and
+;; {} a struct by value as 32-bit words.
+
+;; (base . label) of each block a kernel can name: fixture tensors, packed
+;; lists L<id>, span tables T<id>, partials P, workspaces and Shampoo buffers.
+(def- labels ((st c/Rt) (m any)) -> any !ffi
+  (let ((ls (get-map (c/rt-sub st "optim") "lists")) (ts (get-map (c/rt-sub st "optim") "spans")) (ps (get-map (c/rt-sub st "pretrain") "parts"))
+        (ws (c/rt-sub st "ws")) (hs (get-map (c/rt-sub st "shampoo") "states")))
+    (append (tensor-labels st m (map-keys m) nil)
+      (append (field-labels ls (map-keys ls) "desc" "L" nil)
+        (append (field-labels ts (map-keys ts) "dev" "T" nil)
+          (append (field-labels ps (map-keys ps) "ptr" "P" nil)
+            (append (field-labels hs (map-keys hs) "state-ptr" "H" nil)
+              (append (field-labels hs (map-keys hs) "scratch" "X" nil) (ws-labels ws (map-keys ws) nil)))))))))
+;; Map field, or an empty map.
+(def- get-map ((m any) (k str)) -> any (map-get-or m k (map)))
+;; Labels of fixture tensors.
+(def- tensor-labels ((st c/Rt) (m any) (ks any) (acc any)) -> any !ffi
+  (if (null ks) acc
+    (let ((s (c/rt-tensor-any st (c/parse-u64 (get m (car ks))))))
+      (tensor-labels st m (cdr ks) (if (null s) acc (cons (cons (c/tensorslot-dev-ptr s) (car ks)) acc))))))
+;; Labels of a pointer field in a map of records. Stream and state ids are left out.
+(def- field-labels ((m any) (ks any) (f str) (tag str) (acc any)) -> any
+  (if (null ks) acc
+    (field-labels m (cdr ks) f tag
+      (cons (cons (map-get-or (get m (car ks)) f 0) (if (member tag '("L" "T")) (cat tag (str (car ks))) tag)) acc))))
+;; Labels of workspaces.
+(def- ws-labels ((m any) (ks any) (acc any)) -> any
+  (if (null ks) acc (ws-labels m (cdr ks) (cons (cons (car (get m (car ks))) (cat "W:" (car ks))) acc))))
+
+;; Label of a base address.
+(def- label-of ((ls any) (b i64)) -> str (cond ((null ls) "?") ((= (car (car ls)) b) (cdr (car ls))) (t (label-of (cdr ls) b))))
+;; One argument: a pointer as label+offset, and any other kind as value:type.
+(def- arg-text ((s any) (ls any) (a any)) -> str
+  (let ((k (car a)) (v (cadr a)))
+    (cond ((and (eq k 'ptr) (equal v 0)) "0")
+          ((eq k 'ptr) (let ((b (block-of (get s "mem") (map-keys (get s "mem")) v 1))) (cat (label-of ls b) (if (= v b) "" (cat "+" (str (- v b)))))))
+          ((eq k 'bytes) (cat "{" (words32 v 0) "}"))
+          ((eq k 'f32) (cat (c/fmt-g9 v) ":f")) ((eq k 'f64) (cat (c/fmt-g9 v) ":d"))
+          (t (cat (str v) (cond ((eq k 'i32) ":i") ((eq k 'u32) ":u") ((eq k 'i64) ":l") (t ":q")))))))
+;; Struct bytes as 32-bit hex words.
+(def- words32 ((bs str) (i i64)) -> str
+  (if (fx>= i (len bs)) "" (cat (if (fx= i 0) "" " ") (c/hex-str (c/get-u32 bs i) 8) (words32 bs (fx+ i 4)))))
+;; Arguments in order.
+(def- args-text ((s any) (ls any) (as any)) -> str (if (null as) "" (cat " " (arg-text s ls (car as)) (args-text s ls (cdr as)))))
+;; Launches as "name gx,gy,gz bx,by,bz smem stream args", in call order, and
+;; BLAS products as "gemm dtype m,n,k ta,tb a b out alpha beta stream".
+(def- launch-text ((s any) (ls any) (es any) (acc any)) -> any
+  (cond ((null es) (reverse acc))
+        ((equal (car (car es)) "cu-launch-kernel")
+         (let ((a (cdr (car es))))
+           (launch-text s ls (cdr es)
+             (cons (cat (cadr a) " " (str (nth 2 a)) "," (str (nth 3 a)) "," (str (nth 4 a)) " " (str (nth 5 a)) "," (str (nth 6 a)) "," (str (nth 7 a))
+                        " " (str (nth 8 a)) " " (str (nth 9 a)) (args-text s ls (nth 10 a))) acc))))
+        ((equal (car (car es)) "cublaslt-matmul")
+         (let ((a (cdr (car es))) (p (lambda (x) (arg-text s ls (list 'ptr x)))))
+           (launch-text s ls (cdr es)
+             (cons (cat "gemm " (str (car a)) " " (str (cadr a)) "," (str (nth 2 a)) "," (str (nth 3 a)) " " (str (nth 4 a)) "," (str (nth 5 a)) " " (funcall p (nth 6 a)) " "
+                        (funcall p (nth 7 a)) " " (funcall p (nth 8 a)) " " (c/fmt-g9 (nth 9 a)) " " (c/fmt-g9 (nth 10 a)) " " (str (nth 11 a))) acc))))
+        (t (launch-text s ls (cdr es) acc))))
+
+;; Launches of a session since effect n.
+(def- since ((st c/Rt) (m any) (n i64)) -> any !ffi
+  (launch-text (funcall st "state-get" nil) (labels st m) (c/list-drop (c/rt-effects st) n) nil))
+;; Kernel names of launch lines, added to a set. A product is no kernel.
+(def- note-names ((ls any) (seen any)) -> any
+  (if (null ls) seen
+    (let ((k (sub (car ls) 0 (string-find (car ls) " " 0)))) (note-names (cdr ls) (if (equal k "gemm") seen (put seen k t))))))
+;; Launch lines of a case in the table, without its line prefix, or nil.
+(def- wanted ((tab any) (line str)) -> any (cond ((null tab) nil) ((equal (car (car tab)) line) (cdr (car tab))) (t (wanted (cdr tab) line))))
+
+;; Compares one case with the table. "det " in front asks for a deterministic
+;; session. Returns the launch lines.
+(def- args-case ((st c/Rt) (sink c/Rt) (line str)) -> any !ffi
+  (let* ((det (fx= (string-find line "det " 0) 0)) (m (fixture st)) (n (len (c/rt-effects st))) (_c (c/rt-config-set! st "deterministic" det))
+         (x (open-case st m (words (if det (sub line 4 (len line)) line)) nil)) (r (d st (car x) (cdr x))) (got (since st m n)))
+    (chk sink (cat "launches of " line ": " (str got)) (and (not (c/err-p r)) (equal got (wanted (want-launches) line))))
+    got))
+;; Handles of fixture names.
+(def- handles ((m any) (s str)) -> any (handles-go (names m s)))
+;; Parses each token.
+(def- handles-go ((xs any)) -> any (if (null xs) nil (cons (c/parse-u64 (car xs)) (handles-go (cdr xs)))))
+;; AdamClippy in one and in three passes, sparse Adagrad, and every launch and
+;; product of one Shampoo tile with two root iterations, up to the weights. A
+;; second state has three tiles, and its lines name every tensor and state address.
+(def- args-ffi ((st c/Rt) (sink c/Rt)) -> any !ffi
+  (let* ((m (family st (family st (named st (fixture st) "j" 3 4) "w" 0 512 4) "y" 0 12 2)) (n (len (c/rt-effects st)))
+         (o1 (map "lr" 0.1 "beta1" 0.9 "beta2" 0.99 "eps" 0.001 "gamma2" 0.5 "weight-decay" 0.01 "step" 1 "flags" 1)))
+    (o/ffi-adam-clippy-step st (handles m "f0 b1 b0 f2 f3 f4") o1)
+    (o/ffi-adam-clippy-v3-step st (handles m "w0 0 w1 w2 w3 0") o1)
+    (o/ffi-rowwise-adagrad-step st (handles m "f0 s j b0") 4 64 4 0.1 0.01 0.001)
+    (c/rt-config-set! st "sums" t)
+    (let* ((o2 (put o1 "root-iterations" 2)) (sh (c/value (o/ffi-shampoo-create st 3 4 4 0 1))) (r (o/ffi-shampoo-step st sh (c/parse-u64 (get m "y0")) (c/parse-u64 (get m "y1")) o2))
+           (got (since st m n)))
+      (chk sink (cat "launches without a verb: " (str got)) (and (not (c/err-p r)) (equal got (wanted (want-launches) "ffi"))))
+      (o/ffi-shampoo-destroy st sh)
+      (let* ((m2 (family st m "z" 0 27 2)) (sh2 (c/value (o/ffi-shampoo-create st 3 9 4 0 1))) (n2 (len (c/rt-effects st)))
+             (r2 (o/ffi-shampoo-step st sh2 (c/parse-u64 (get m2 "z0")) (c/parse-u64 (get m2 "z1")) o2)) (ls (naming (since st m2 n2) nil)))
+        (chk sink (cat "launches of three tiles: " (str ls)) (and (not (c/err-p r2)) (equal ls (wanted (want-launches) "ffi three tiles")))))
+      got)))
+;; Lines that name a client tensor or the state.
+(def- naming ((ls any) (acc any)) -> any
+  (cond ((null ls) (reverse acc))
+        ((or (fx>= (string-find (car ls) " H" 0) 0) (fx>= (string-find (car ls) " z" 0) 0)) (naming (cdr ls) (cons (car ls) acc)))
+        (t (naming (cdr ls) acc))))
+;; The first case of a list, or the calls without a verb after the last one.
+(def- args-one ((st c/Rt) (sink c/Rt) (cs any)) -> any !ffi (if (null cs) (args-ffi st sink) (args-case st sink (car cs))))
+;; Every case, then the calls without a verb. Returns the kernels seen.
+(def- args-all ((sink c/Rt) (cs any) (seen any)) -> any !ffi
+  (let* ((h1 (c/make-rt (cuda-cfg))) (next (note-names (args-one (lambda ((op str) (a any)) -> any (mock-op h1 op a)) sink cs) seen)))
+    (c/rt-close! h1)
+    (if (null cs) next (args-all sink (cdr cs) next))))
+;; All 57 kernels run with the arguments of the table.
+(def- test-args ((sink c/Rt)) -> bool !ffi
+  (let ((seen (args-all sink (append (cases) (append (extra-cases) (list "det PT_SUMSQ f0 256 d0" "det PT_LN_BWD f0 f1 f2 0 f3 0 f4 2 4 0.001 0"))) (map))))
+    (chk sink (cat "57 kernels, saw " (str (len (map-keys seen)))) (fx= (len (map-keys seen)) 57))))
+
+;; Launch lines by case. A case that is not here launches nothing.
+(def- want-launches () -> any
+  (list
+    (list "CUDA_ADAMW_FUSED_STEP 1 S 0.001 0.9 0.999 1e-8 0.01 0"
+      "alien_optim_adamw_f32 1,1,1 256,1,1 0 7 L1+192 L1+64 8192:q S 1:u 4:u 0.001:d 0.9:d 0.999:d 1e-08:d 0.01:d")
+    (list "CUDA_CLIP_GRAD_NORM_FUSED 1 S 1 0"
+      "alien_optim_gnorm_f32 1,1,1 256,1,1 0 7 L1+192 L1+64 8192:q S 1:u 2:u 1:f 0:u L1+200")
+    (list "CUDA_CROSS_ENTROPY_FWD_BWD f0 i1 f1 f2 f3 2 8 -100 1 8"
+      "alien_train_xent_tiles 2,1,1 128,1,1 0 7 f0 i1 f3 8:i 8:i 1:u 96:i -100:l"
+      "alien_train_xent_rows 2,1,1 256,1,1 0 7 f0 i1 f3 f3+16 8:i 8:i 1:u 96:i -100:l"
+      "alien_train_xent_mean 1,1,1 256,1,1 0 7 i1 f3+16 f1 f3+40 2:i 96:i -100:l"
+      "alien_train_xent_grad 2,1,1 256,1,1 0 7 f0 i1 f3+16 f3+40 f2 8:i 8:i 1:u 96:i -100:l 1:f")
+    (list "OPTIM_MULTI_GRAD_NORM 1 S 1 0"
+      "alien_optim_gnorm_f32 1,1,1 256,1,1 0 7 L1+192 L1+64 8192:q S 1:u 2:u 1:f 0:u L1+200")
+    (list "OPTIM_MULTI_ADAMW 1 S 0.001 0.9 0.999 1e-8 0.01 0"
+      "alien_optim_adamw_f32 1,1,1 256,1,1 0 7 L1+192 L1+64 8192:q S 1:u 0:u 0.001:d 0.9:d 0.999:d 1e-08:d 0.01:d")
+    (list "OPTIM_MULTI_SGD 2 S 0.1 0.9 0 0.01 0"
+      "alien_optim_sgd_f32 1,1,1 256,1,1 0 7 L2+192 L2+64 8192:q S 1:u 0:u 0.1:d 0.9:d 0:d 0.01:d")
+    (list "OPTIM_MULTI_ZERO 1"
+      "alien_optim_zero 1,1,1 256,1,1 0 7 L1+192 L1+64 8192:q 2:u 4:u")
+    (list "OPTIM_TRAIN_SPAN_SUMSQ 1 f8"
+      "alien_train_span_sumsq 16,1,1 256,1,1 0 7 T1 1:i f8")
+    (list "OPTIM_TRAIN_SPAN_ADAMW 1 f8 0.001 0.9 0.999 1e-8 0.01 1"
+      "alien_train_span_adamw 32,1,1 256,1,1 0 7 T1 1:i f8 0.999989986:f 0.100000001:f 0.999000013:f 0.00100000005:f 9.99999994e-09:f 1:f")
+    (list "OPTIM_TRAIN_SPLITK_REDUCE f0 2 8 f1"
+      "alien_train_splitk_reduce 1,1,1 256,1,1 0 7 f0 2:i 8:l f1 0:i")
+    (list "OPTIM_TRAIN_EMBED_BWD f0 l0 l1 f1 i1 2 4 8"
+      "alien_train_embed_clear 2,1,1 256,1,1 0 7 l1 f1 i1 2:i 4:i 8:i"
+      "alien_train_embed_scatter 2,1,1 256,1,1 0 7 f0 l0 l1 f1 i1 2:i 4:i 8:i")
+    (list "OPTIM_TRAIN_EMBED_SUMSQ f1 l0 2 4 8 f2"
+      "alien_train_embed_sumsq 2,1,1 256,1,1 0 7 f1 l0 2:i 4:i 8:i f2")
+    (list "GRAD_FINITE_CHECK f0 i0"
+      "alien_og_finite_check 1,1,1 256,1,1 0 7 f0 256:q 64:q 2139095040:u 2139095040:u 0:u i0")
+    (list "ADAMW_STEP_GUARDED f0 f1 f2 f3 i0 0.1 0.9 0.999 1e-8 0.01 1 1.0"
+      "alien_og_adamw 1,1,1 256,1,1 0 7 f0 f1 f2 f3 256:q 0:u i0 0 0 0 1:f 1:u 1:u 0.1:d 0.9:d 0.999:d 0.899999976:f 0.100000001:f 0.999000013:f 0.00100000005:f 9.99999994e-09:f 0.999000013:f 1:f 0.0316227749:f")
+    (list "ROWWISE_ADAGRAD_GUARDED f0 b0 s i0 4 64 0.1 0.01 0.001 0.5"
+      "alien_og_adagrad 1,1,1 256,1,1 0 7 f0 b0 s 4:q 64:q 1:u i0 0 0 0.5:f 1:u 1:u 0.100000001:f 0.00999999978:f 0.00100000005:f 64:f")
+    (list "GRAD_GUARD_STEP_ADVANCE i0 d0 0.9 0.999"
+      "alien_og_step_advance 1,1,1 1,1,1 0 7 i0 d0 0 0.9:d 0.999:d")
+    (list "PT_LN_BWD f0 f1 f2 0 f3 0 f4 2 4 0.001 0"
+      "alien_pt_ln_bwd 1,1,1 256,1,1 16 7 f0 f1 f2 0 f3 0 f4 2:i 4:i 0.00100000005:f 4:i")
+    (list "OPTIM_MULTI_GRAD_NORM 1 S 1 2 ; PT_NORM_EXPORT S d0"
+      "alien_optim_gnorm_f32 1,1,1 256,1,1 0 7 L1+192 L1+64 8192:q S 1:u 2:u 1:f 2:u L1+200"
+      "alien_pt_norm_export 1,1,1 32,1,1 0 7 S d0")
+    (list "PT_NORM_DUMMY d0 d1 s"
+      "alien_pt_norm_dummy 1,1,1 32,1,1 0 7 d0 d1 s")
+    (list "PT_SUMSQ f0 8 d0"
+      "alien_pt_sumsq 1,1,1 256,1,1 0 7 f0 8:l 0:i d0")
+    (list "PT_INIT f0 2 4 4 0 0 4 18446744073709551615 0.1 0"
+      "alien_pt_init 1,1,1 256,1,1 0 7 f0 2:l 4:l 4:l 0:l 0:l 4:l 18446744073709551615:q 0.100000001:f 0:f 0:i")
+    (list "PT_ROPE_TABLE f0 f1 2 4 10000"
+      "alien_pt_rope_table 1,1,1 256,1,1 0 7 f0 f1 2:i 4:i 10000:f")
+    (list "PT_NORM_BWD rms f0 f1 f2 f3 0 f4 b0 f5 2 4 0.001 0"
+      "alien_pt_rms_bwd_vec4_k24 1,1,1 256,1,1 144 7 f0 f1 f2 f3 0 f4 b0 P 2:i 4:i 0.00100000005:f 28:i"
+      "alien_pt_dw_reduce 1,1,1 256,1,1 0 7 P 1:i 4:i f5")
+    (list "PT_XENT b0 i1 b1 f0 f1 2 8 1"
+      "alien_pt_xent_smem 2,1,1 512,1,1 16 7 b0 i1 b1 f0 2:i 8:i 1:f 15:i"
+      "alien_pt_xent_reduce 1,1,1 256,1,1 0 7 f0 f1 2:i")
+    (list "PT_ROPE_GQA_FWD b0 f0 f1 b1 b2 b3 2 2 2 1 8"
+      "alien_pt_rope_gqa_fwd_v4 1,1,1 256,1,1 0 7 b0 f0 f1 b1 b2 b3 2:i 2:i 2:i 1:i 8:i")
+    (list "PT_ROPE_GQA_BWD f0 f1 f2 f3 f4 b0 2 2 2 1 8"
+      "alien_pt_rope_gqa_bwd_v4 1,1,1 256,1,1 0 7 f0 f1 f2 f3 f4 b0 2:i 2:i 2:i 1:i 8:i")
+    (list "PT_EMB_HIST_PUSH s f0 0.01 0.1 8"
+      "alien_pt_emb_hist_push 1,1,1 32,1,1 0 7 s f0 0.999000013:f 8:i")
+    (list "PT_EMB_LAZY_CATCHUP f0 f1 f2 b0 l0 i1 i2 i3 s f4 2 4 4 0.9 0.999 1e-8 8"
+      "alien_pt_emb_dedup_clear 1,1,1 256,1,1 0 7 i1 i2 2:i 4:i"
+      "alien_pt_emb_dedup_mark 1,1,1 256,1,1 0 7 l0 i1 i2 2:i 4:i"
+      "alien_pt_emb_lazy_catchup 2,1,1 256,1,1 0 7 f0 f1 f2 b0 i2 i3 s f4 2:i 4:i 4:i 0.100000001:f 0.999000013:f 9.99999994e-09:f 8:i")
+    (list "PT_EMB_LAZY_STEP f0 f1 f2 f3 b0 i2 i3 s 2 4 4 0.01 0.1 0.9 0.999 1e-8 1"
+      "alien_pt_emb_lazy_step 2,1,1 256,1,1 0 7 f0 f1 f2 f3 b0 i2 i3 s 2:i 4:i 4:i 0.999000013:f 0.100000001:f 0.999000013:f 0.00100000005:f 9.99999994e-09:f 1:f")
+    (list "PT_EMB_LAZY_FLUSH f0 f1 f2 b0 i3 s f4 4 4 0.9 0.999 1e-8 8"
+      "alien_pt_emb_lazy_flush 4,1,1 256,1,1 0 7 f0 f1 f2 b0 i3 s f4 4:i 4:i 0.100000001:f 0.999000013:f 9.99999994e-09:f 8:i"
+      "alien_pt_emb_hist_rebase 1,1,1 32,1,1 0 7 s f4 8:i")
+    (list "OPTIM_LIST_NEW AMP 1 ; OPTIM_LIST_ADD 4 f0 b0 f1 f2 b1 ; OPTIM_PACK_LIST 4 ; OPTIM_MULTI_ADAMW 4 S 0.1 0.9 0.9 1 0 0"
+      "alien_optim_adamw_amp_bf16 1,1,1 256,1,1 0 7 L4+192 L4+64 8192:q S 1:u 0:u 0.1:d 0.9:d 0.9:d 1:d 0:d")
+    (list "OPTIM_LIST_NEW G 1 ; OPTIM_LIST_ADD 4 b0 ; OPTIM_PACK_LIST 4 ; OPTIM_MULTI_GRAD_NORM 4 S 1 0"
+      "alien_optim_gnorm_bf16 1,1,1 256,1,1 0 7 L4+192 L4+64 8192:q S 1:u 1:u 1:f 0:u L4+200")
+    (list "PT_NORM_BWD ln f0 f1 f2 0 0 f4 0 f5 1 4 0.001 0"
+      "alien_pt_norm_bwd_k4 1,1,1 256,1,1 32 7 f0 f1 f2 0 0 f4 0 P 1:i 4:i 0.00100000005:f 4:i"
+      "alien_pt_dw_reduce 1,1,1 256,1,1 0 7 P 1:i 4:i f5")
+    (list "PT_NORM_BWD ln f0 f1 f2 0 0 f4 0 f5 1 200 0.001 0"
+      "alien_pt_norm_bwd_k8 1,1,1 256,1,1 1600 7 f0 f1 f2 0 0 f4 0 P 1:i 200:i 0.00100000005:f 4:i"
+      "alien_pt_dw_reduce 1,1,1 256,1,1 0 7 P 1:i 200:i f5")
+    (list "PT_XENT b0 i1 b1 f0 f1 2 7 1"
+      "alien_pt_xent 2,1,1 512,1,1 0 7 b0 i1 b1 f0 2:i 7:i 1:f 7:i"
+      "alien_pt_xent_reduce 1,1,1 256,1,1 0 7 f0 f1 2:i")
+    (list "PT_NORM_BWD ln g0 g1 g2 0 0 g3 0 g4 2 500 0.001 1"
+      "alien_pt_norm_bwd_k16 1,1,1 256,1,1 4000 7 g0 g1 g2 0 0 g3 0 P 2:i 500:i 0.00100000005:f 4:i"
+      "alien_pt_dw_reduce 2,1,1 256,1,1 0 7 P 1:i 500:i g4")
+    (list "PT_NORM_BWD ln g0 g1 g2 0 0 g3 0 g4 2 700 0.001 0"
+      "alien_pt_norm_bwd_k24 1,1,1 256,1,1 5600 7 g0 g1 g2 0 0 g3 0 P 2:i 700:i 0.00100000005:f 4:i"
+      "alien_pt_dw_reduce 3,1,1 256,1,1 0 7 P 1:i 700:i g4")
+    (list "PT_NORM_BWD ln g0 g1 g2 0 0 g3 0 g4 2 1000 0.001 0"
+      "alien_pt_norm_bwd_k32 1,1,1 256,1,1 8000 7 g0 g1 g2 0 0 g3 0 P 2:i 1000:i 0.00100000005:f 4:i"
+      "alien_pt_dw_reduce 4,1,1 256,1,1 0 7 P 1:i 1000:i g4")
+    (list "PT_NORM_BWD ln g0 g1 g2 0 0 g3 0 0 1 2048 0.001 0"
+      "alien_pt_norm_bwd_k64 1,1,1 256,1,1 16384 7 g0 g1 g2 0 0 g3 0 P 1:i 2048:i 0.00100000005:f 0:i")
+    (list "det PT_SUMSQ f0 256 d0"
+      "alien_pt_sumsq_part 1,1,1 256,1,1 0 7 f0 256:l 0:i P+131072 P+131136"
+      "alien_pt_sumsq_fin 1,1,1 32,1,1 0 7 P+131072 P+131136 1:i d0")
+    (list "det PT_LN_BWD f0 f1 f2 0 f3 0 f4 2 4 0.001 0"
+      "alien_pt_ln_bwd 1,1,1 256,1,1 16 7 f0 f1 f2 0 f3 0 P 2:i 4:i 0.00100000005:f 12:i"
+      "alien_pt_dw_reduce 1,1,1 256,1,1 0 7 P 1:i 4:i f4")
+    (list "ffi"
+      "sh_adam 1,1,1 256,1,1 0 7 f0 b1 b0 f2 f3 f4 256:u 1:u {3f666666 3f7d70a4 3dccccd0 3c23d700 3dccccd0 3c23d700 3dcccccd 3a83126f 3a83126f 3f800000 00000000 3f000000}"
+      "sh_adam_tw_max 2,1,1 256,1,1 0 7 w0 w1 w2 w3 0 W:shampoo-reduce 512:u 0:u {3f666666 3f7d70a4 3dccccd0 3c23d700 3dccccd0 3c23d700 3dcccccd 3a83126f 3a83126f 3f800000 00000000 3f000000}"
+      "sh_adam_tw_reduce 1,1,1 256,1,1 0 7 W:shampoo-reduce W:shampoo-reduce+8192 2:u"
+      "sh_adam_tw_apply 2,1,1 256,1,1 0 7 w0 0 w1 w2 w3 0 W:shampoo-reduce+8192 512:u 0:u {3f666666 3f7d70a4 3dccccd0 3c23d700 3dccccd0 3c23d700 3dcccccd 3a83126f 3a83126f 3f800000 00000000 3f000000}"
+      "sh_sparse 4,1,1 256,1,1 0 7 f0 s j b0 4:u 64:u 0:u 1:u 0.100000001:f 0.00999999978:f 0.00100000005:f"
+      "sh_tile 1,1,1 256,1,1 0 7 y1 X 3:u 4:u 4:u 0:u 0:f 0:f"
+      "sh_tile 1,1,1 256,1,1 0 7 X X+1536 3:u 4:u 4:u 2:u 0:f 0:f"
+      "gemm 1 3,3,4 0,1 X+1536 X+1536 H 0.00999999046 0.99000001 7"
+      "gemm 1 4,4,3 1,0 X+1536 X+1536 H+512 0.00999999046 0.99000001 7"
+      "sh_matrix 1,1,1 256,1,1 0 7 H X+2048 3:u 4:u 0:d 0.00100000005:d"
+      "sh_norm 1,1,1 256,1,1 0 7 X+2048 W:shampoo-reduce+8192 9:u 3:u 0:u 0:u"
+      "sh_matrix 1,1,1 256,1,1 0 7 X+2048 X+3584 3:u 1:u 0.5:d 0:d"
+      "sh_matrix 1,1,1 256,1,1 0 7 0 X+2560 3:u 3:u 0:d 0:d"
+      "sh_matrix 1,1,1 256,1,1 0 7 X+3584 X+3072 3:u 1:u -0.125:d 1.25:d"
+      "gemm 1 3,3,3 0,0 X+2560 X+3072 X+2048 1 0 7"
+      "gemm 1 3,3,3 0,0 X+3072 X+3072 X+4096 1 0 7"
+      "gemm 1 3,3,3 0,0 X+4096 X+3584 X+4608 1 0 7"
+      "gemm 1 3,3,3 0,0 X+4608 X+4096 X+5120 1 0 7"
+      "sh_matrix 1,1,1 256,1,1 0 7 X+5120 X+3072 3:u 1:u -0.125:d 1.25:d"
+      "gemm 1 3,3,3 0,0 X+2048 X+3072 X+2560 1 0 7"
+      "gemm 1 3,3,3 0,0 X+3072 X+3072 X+4096 1 0 7"
+      "gemm 1 3,3,3 0,0 X+4096 X+5120 X+4608 1 0 7"
+      "gemm 1 3,3,3 0,0 X+4608 X+4096 X+3584 1 0 7"
+      "sh_norm 1,1,1 256,1,1 0 7 X+3584 W:shampoo-reduce+8192 9:u 3:u 4:u 0:u"
+      "sh_matrix 1,1,1 256,1,1 0 7 X+2560 X+256 3:u 2:u 0.5:d 0:d"
+      "sh_matrix 1,1,1 256,1,1 0 7 H+512 X+2048 4:u 4:u 0:d 0.00100000005:d"
+      "sh_norm 1,1,1 256,1,1 0 7 X+2048 W:shampoo-reduce+8192 16:u 3:u 0:u 0:u"
+      "sh_matrix 1,1,1 256,1,1 0 7 X+2048 X+3584 4:u 1:u 0.5:d 0:d"
+      "sh_matrix 1,1,1 256,1,1 0 7 0 X+2560 4:u 3:u 0:d 0:d"
+      "sh_matrix 1,1,1 256,1,1 0 7 X+3584 X+3072 4:u 1:u -0.125:d 1.25:d"
+      "gemm 1 4,4,4 0,0 X+2560 X+3072 X+2048 1 0 7"
+      "gemm 1 4,4,4 0,0 X+3072 X+3072 X+4096 1 0 7"
+      "gemm 1 4,4,4 0,0 X+4096 X+3584 X+4608 1 0 7"
+      "gemm 1 4,4,4 0,0 X+4608 X+4096 X+5120 1 0 7"
+      "sh_matrix 1,1,1 256,1,1 0 7 X+5120 X+3072 4:u 1:u -0.125:d 1.25:d"
+      "gemm 1 4,4,4 0,0 X+2048 X+3072 X+2560 1 0 7"
+      "gemm 1 4,4,4 0,0 X+3072 X+3072 X+4096 1 0 7"
+      "gemm 1 4,4,4 0,0 X+4096 X+5120 X+4608 1 0 7"
+      "gemm 1 4,4,4 0,0 X+4608 X+4096 X+3584 1 0 7"
+      "sh_norm 1,1,1 256,1,1 0 7 X+3584 W:shampoo-reduce+8192 16:u 3:u 5:u 0:u"
+      "sh_matrix 1,1,1 256,1,1 0 7 X+2560 X+512 4:u 2:u 0.5:d 0:d"
+      "gemm 0 3,4,3 0,0 X+256 X X+768 1 0 7"
+      "gemm 0 3,4,4 0,0 X+768 X+512 X+1024 1 0 7"
+      "sh_graft 1,1,1 256,1,1 0 7 X H+1024 H+1280 X+1280 12:u {3f666666 3f7d70a4 3dccccd0 3c23d700 3dccccd0 3c23d700 3dcccccd 3a83126f 3a83126f 3f800000 00000000 00000000}"
+      "sh_norm 1,1,1 256,1,1 0 7 X+1280 W:shampoo-reduce+8192 12:u 0:u 0:u 0:u"
+      "sh_norm 1,1,1 256,1,1 0 7 X+1024 W:shampoo-reduce+8200 12:u 0:u 0:u 0:u"
+      "sh_tile 1,1,1 256,1,1 0 7 y0 X+1024 3:u 4:u 4:u 1:u -0.199800208:f -0.00100000005:f")
+    (list "ffi three tiles"
+      "sh_tile 1,1,1 256,1,1 0 7 z1 X 3:u 4:u 9:u 0:u 0:f 0:f"
+      "gemm 1 3,3,4 0,1 X+1536 X+1536 H 0.00999999046 0.99000001 7"
+      "gemm 1 4,4,3 1,0 X+1536 X+1536 H+512 0.00999999046 0.99000001 7"
+      "sh_matrix 1,1,1 256,1,1 0 7 H X+2048 3:u 4:u 0:d 0.00100000005:d"
+      "sh_matrix 1,1,1 256,1,1 0 7 H+512 X+2048 4:u 4:u 0:d 0.00100000005:d"
+      "sh_graft 1,1,1 256,1,1 0 7 X H+1024 H+1280 X+1280 12:u {3f666666 3f7d70a4 3dccccd0 3c23d700 3dccccd0 3c23d700 3dcccccd 3a83126f 3a83126f 3f800000 00000000 00000000}"
+      "sh_tile 1,1,1 256,1,1 0 7 z0 X+1024 3:u 4:u 9:u 1:u -0.199800208:f -0.00100000005:f"
+      "sh_tile 1,1,1 256,1,1 0 7 z1+16 X 3:u 4:u 9:u 0:u 0:f 0:f"
+      "gemm 1 3,3,4 0,1 X+1536 X+1536 H+1536 0.00999999046 0.99000001 7"
+      "gemm 1 4,4,3 1,0 X+1536 X+1536 H+2048 0.00999999046 0.99000001 7"
+      "sh_matrix 1,1,1 256,1,1 0 7 H+1536 X+2048 3:u 4:u 0:d 0.00100000005:d"
+      "sh_matrix 1,1,1 256,1,1 0 7 H+2048 X+2048 4:u 4:u 0:d 0.00100000005:d"
+      "sh_graft 1,1,1 256,1,1 0 7 X H+2560 H+2816 X+1280 12:u {3f666666 3f7d70a4 3dccccd0 3c23d700 3dccccd0 3c23d700 3dcccccd 3a83126f 3a83126f 3f800000 00000000 00000000}"
+      "sh_tile 1,1,1 256,1,1 0 7 z0+16 X+1024 3:u 4:u 9:u 1:u -0.199800208:f -0.00100000005:f"
+      "sh_tile 1,1,1 256,1,1 0 7 z1+32 X 3:u 1:u 9:u 0:u 0:f 0:f"
+      "gemm 1 3,3,1 0,1 X+1536 X+1536 H+3072 0.00999999046 0.99000001 7"
+      "gemm 1 1,1,3 1,0 X+1536 X+1536 H+3584 0.00999999046 0.99000001 7"
+      "sh_matrix 1,1,1 256,1,1 0 7 H+3072 X+2048 3:u 4:u 0:d 0.00100000005:d"
+      "sh_matrix 1,1,1 256,1,1 0 7 H+3584 X+2048 1:u 4:u 0:d 0.00100000005:d"
+      "sh_graft 1,1,1 256,1,1 0 7 X H+4096 H+4352 X+1280 3:u {3f666666 3f7d70a4 3dccccd0 3c23d700 3dccccd0 3c23d700 3dcccccd 3a83126f 3a83126f 3f800000 00000000 00000000}"
+      "sh_tile 1,1,1 256,1,1 0 7 z0+32 X+1024 3:u 1:u 9:u 1:u -0.199800208:f -0.00100000005:f")))
+
+;; Runs every suite over one CUDA and one CPU session.
+(def- run-suites ((st c/Rt) (cpu c/Rt)) -> bool (!io !ffi !fs !fs-ro !exec !try)
+  (let ((r (test-optim st)))
+    (test-train st)
+    (test-guard cpu st)
+    (test-pt st (car r) (cadr r))
+    (test-dist st (car r))
+    (test-ffi cpu st)
+    (test-cover st cpu)
+    (test-registry st)
+    (test-bits cpu)
+    (test-ffi-limits cpu)
+    (test-round1-cpu cpu)
+    (fresh-suites st 0)
+    (test-args st)
+    (test-real-driver st)
+    (fuzz-all st nil (cases) nil)
+    (let ((seen (fuzz-all st t (cases) nil)))
+      (chk st "every verb fuzzed" (and (fx= (len seen) 82) (not (c/dup? seen))
+                                       (c/all? seen (lambda (v) (not (null (o/cuda-optim-verb-owner v))))))))))
+
+;; Runs the suite and prints one result line.
+(def xa-cli-main () -> i64 (!io !ffi !fs !fs-ro !exec !try)
+  (let* ((g (c/make-rt (cuda-cfg))) (h (c/make-rt (put (cuda-cfg) "is-cuda" nil))))
+    (run-suites (lambda ((op str) (a any)) -> any (mock-op g op a)) (lambda ((op str) (a any)) -> any (mock-op h op a)))
+    (let* ((a (get (get (c/rt-serve g "state-get" nil) "sub") "test")) (b (get (get (c/rt-serve h "state-get" nil) "sub") "test"))
+           (bad (append (map-get-or a "bad" nil) (map-get-or b "bad" nil)))
+           (n (+ (map-get-or a "n" 0) (map-get-or b "n" 0))))
+      (if (null bad)
+        (progn (print (cat "PASS cuda_optim_test (" (str n) " checks)")) 0)
+        (progn (print (cat "FAIL cuda_optim_test " (str bad))) 1)))))

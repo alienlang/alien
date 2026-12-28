@@ -1,0 +1,1095 @@
+;;; ext/ml/rt_aln/cuda/cuda_optim_core.aln -- Session, memory, kernel and
+;;; parsing helpers for the Pure-Alien CUDA optimizer, pretraining, FSDP and
+;;; async-checkpoint runtime.
+;;;
+;;; A session is one operation function, (st op args) -> value, of type Rt.
+;;; It is only ever passed down as a parameter. Storing a function with
+;;; effects in a map or a struct makes the compiler reject every closure call
+;;; in pure code, and the PTX emitters make such calls, so a program could
+;;; not link a real driver and the emitters. The runtime builds it like this:
+;;;   (let ((h (make-rt cfg)))
+;;;     (cuda-optim-try-dispatch
+;;;       (lambda ((op str) (a any)) -> any (my-op h op a)) verb args))
+;;; where my-op answers the operations it owns and hands every other one to
+;;; (rt-serve h op a). rt-serve keeps the session state behind an ffi-handle
+;;; and answers 'unhandled to a driver operation, which selects the in-memory
+;;; device below. The verb logic does not change between the two.
+;;;
+;;; Driver operations. rc is a CUresult, 0 for success. A handle operation
+;;; returns a positive handle, or the negated rc. An (err . RtErr) pair is
+;;; passed on to the client where a verb can report it.
+;;;   ptx-emit key emitter -> PTX text; cu-module-load-data key text,
+;;;   cu-module-get-function module name -> handle; cu-module-unload module;
+;;;   cu-func-set-attribute name attribute value -> rc
+;;;   cu-launch-kernel fn name gx gy gz bx by bz smem stream args -> rc
+;;;   cu-mem-alloc n, host-alloc n pinned -> handle; cu-mem-free p, host-free p;
+;;;   cu-mem-quarantine p, for device memory of a poisoned session
+;;;   mem-read p n -> str of n bytes; mem-write p bytes -> rc
+;;;   cu-memcpy-dtod[-async] dst src n stream -> rc
+;;;   cu-memset-d8-async|cu-memset-d32-async p value count stream -> rc
+;;;   cu-stream-synchronize stream -> rc; now-ms -> f64
+;;;   cu-event-record-d2h ptr slot stream -> event; poll-ring-read slot -> u32;
+;;;   cu-event-query event, cu-event-synchronize event -> rc
+;;;   aux-ensure -> stream; aux-fork from to, aux-use stream, aux-join from to -> rc
+;;;   cgraph-mark-failed; cgraph-capture-slots handles -> rc
+;;;   defer-stuck-handles module, for a module that a stuck capture may still use
+;;;   cublaslt-lt-gemm epilogue pointers (m n k ta tb) alpha beta dtype aux-ld
+;;;   stream cold -> rc, with epilogue (code bias-in bias-out aux-in aux-out)
+;;;   event-check id -> 0 for an event in use; comm-wait-event id and
+;;;   comm-record-event id on the comm stream -> rc
+;;;   nccl-all-gather|nccl-reduce-scatter-avg group in out count dtype,
+;;;   nccl-lane-allreduce-range group ptr count dtype op wait done join -> rc;
+;;;   nccl-abort-comm group
+;;;   xform-dispatch verb args -> 0 or (err . RtErr), by the transformer module
+;;;   and the operations listed in cuda_optim_state.aln.
+;;; Config "live-streams" lists the extra streams that exist now. The home stream
+;;; (config "stream") is always joined on its own and need not be in the list;
+;;; listing it anyway changes nothing. The same holds for "default-stream",
+;;; "streams", the forked stream and the auxiliary one. A runtime that points
+;;; "stream" at an extra stream names its default one in "default-stream". An
+;;; empty list says that no extra stream is left, so a destroyed one is never
+;;; joined. Only without the key does every stream that got work count as live.
+;;; Kernel arguments are (ptr v), (i32 v), (u32 v), (i64 v), (u64 v), (f32 v),
+;;; (f64 v) and (bytes str) for a struct passed by value.
+
+(module cuda_optim_core
+  (import str :only (repeat))
+  (export Rt RtErr make-rterr rterr-p rterr-code rterr-msg
+          TensorSlot make-tensorslot tensorslot-p tensorslot-handle tensorslot-dtype
+          tensorslot-numel tensorslot-nbytes tensorslot-shape tensorslot-is-cuda
+          tensorslot-host-ptr tensorslot-dev-ptr tensorslot-pinned
+          RtState make-rtstate rtstate-p rtstate-handle
+          View make-view view-p view-present view-handle view-dtype view-avail
+          view-ptr view-base view-numel view-offset
+          DT-F32 DT-F64 DT-I32 DT-U32 DT-I64 DT-U64 DT-BOOL DT-F16 DT-BF16 DT-U8
+          dtype-size dtype-from-str dtype-to-str ok err err-p value on? I64-MAX sat* sat+
+          path-plan path-deny-dir? path-reserved?
+          make-rt rt-close! rt-serve rt-session-token rt-config rt-config-set! rt-set! rt-get rt-sub rt-sub-set! rt-effects
+          rt-live-streams
+          rt-is-cuda rt-device-id rt-stream rt-stream-at rt-cu rt-cublaslt rt-nccl
+          rt-poisoned? rt-poison! rt-capturing? rt-capturing-gid rt-graph-gid rt-mock?
+          rt-sm-arch rt-sm-count rt-deterministic? rt-driver rt-rc rt-now-ms rt-sync! rt-sync-all!
+          rt-tensor-get rt-tensor-any rt-tensor-put! rt-tensor-meta rt-tensor-meta-set!
+          rt-tensor-alloc! rt-tensor-free! rt-ws-acquire! rt-host-alloc! rt-host-free!
+          rt-dev-alloc! rt-dev-free! mem-read mem-write! mem-copy! mem-set! mem-zero!
+          ptx-load! ptx-loaded? ptx-unload-all! launch-ptx! launch! capture-failed!
+          a-ptr a-i32 a-u32 a-i64 a-u64 a-f32 a-f64 a-bytes
+          arg-i64 arg-dim arg-int arg-u64 arg-f64 arg-fin arg-bits arg-str arg-dtype arg-shape arg-tensor
+          parse-i64 parse-u64 parse-f64 parse-f64-bits parse-hex parse-int-range f64-finite? f32-ok?
+          narrow-f32 f32-finite? f64-nonneg? f64-in-01? f64-gt1? fmt-g9 fmt-ms fmt-int
+          parse-view view-ptr-or0 need-rc need-err overlap? views-overlap? disjoint?
+          ceil-div clamp-grid grid-256 bytes-zeros bytes-u8 u8-at put-u32 put-u64
+          get-u32 get-u64 splice bytes-slice hex-str f32-at f32-bytes put-f32 u16-at
+          list-set list-take list-drop count-if any? all? dup? merge-sort)
+
+  ;; ---- Frozen contract types ----
+
+  ;; The session as one operation function. Pass it down, never store it.
+  (type Rt (fn (str any) any !ffi))
+
+  ;; One wire error. The code keeps the exact legacy spelling.
+  (struct RtErr (code str) (msg str))
+
+  ;; The frozen tensor record shared with core.tensor_table.
+  (struct TensorSlot (handle i64) (dtype i64) (numel i64) (nbytes i64) (shape (list i64))
+                     (is-cuda bool) (host-ptr i64) (dev-ptr i64) (pinned bool))
+
+  ;; The state behind a session, one GC-rooted handle to an immutable map.
+  (struct RtState (handle i64))
+
+  ;; A parsed "<handle>+<element offset>" tensor view, or an absent operand.
+  (struct View (present bool) (handle i64) (dtype i64) (avail i64) (ptr i64)
+               (base i64) (numel i64) (offset i64))
+
+  ;; Dtype code for f32.
+  (def DT-F32 () -> i64 0)
+  ;; Dtype code for f64.
+  (def DT-F64 () -> i64 1)
+  ;; Dtype code for i32.
+  (def DT-I32 () -> i64 2)
+  ;; Dtype code for u32.
+  (def DT-U32 () -> i64 3)
+  ;; Dtype code for i64.
+  (def DT-I64 () -> i64 4)
+  ;; Dtype code for u64.
+  (def DT-U64 () -> i64 5)
+  ;; Dtype code for bool.
+  (def DT-BOOL () -> i64 6)
+  ;; Dtype code for f16.
+  (def DT-F16 () -> i64 7)
+  ;; Dtype code for bf16.
+  (def DT-BF16 () -> i64 8)
+  ;; Dtype code for u8.
+  (def DT-U8 () -> i64 9)
+
+  ;; Byte width of a dtype code, or 0 when the code is unknown.
+  (def dtype-size ((dt i64)) -> i64
+    (cond ((or (fx= dt 0) (fx= dt 2) (fx= dt 3)) 4)
+          ((or (fx= dt 1) (fx= dt 4) (fx= dt 5)) 8)
+          ((or (fx= dt 7) (fx= dt 8)) 2)
+          ((or (fx= dt 6) (fx= dt 9)) 1)
+          (t 0)))
+
+  ;; Dtype names in code order.
+  (def- dtype-names () -> (list str)
+    (list "f32" "f64" "i32" "u32" "i64" "u64" "bool" "f16" "bf16" "u8"))
+
+  ;; Finds a string in a list, returning its index or -1.
+  (def- index-of ((xs (list str)) (s str) (i i64)) -> i64
+    (cond ((null xs) -1) ((equal (car xs) s) i) (t (index-of (cdr xs) s (fx+ i 1)))))
+
+  ;; Dtype code for a wire name, or -1.
+  (def dtype-from-str ((s str)) -> i64 (index-of (dtype-names) s 0))
+
+  ;; Wire name of a dtype code.
+  (def dtype-to-str ((dt i64)) -> str
+    (if (and (fx>= dt 0) (fx< dt 10)) (nth dt (dtype-names)) "unknown"))
+
+  ;; Successful (pair sym any) result.
+  (def ok ((v any)) -> (pair sym any) (cons 'ok v))
+
+  ;; Failed (pair sym any) result with an exact legacy code and message.
+  (def err ((code str) (msg str)) -> (pair sym any) (cons 'err (make-rterr code msg)))
+
+  ;; True when a result is an error.
+  (def err-p ((r any)) -> bool (and (pairp r) (eq (car r) 'err)))
+
+  ;; Payload of a successful result.
+  (def value ((r any)) -> any (cdr r))
+
+  ;; Flag of the runtime or a driver. The number 0 counts as true in Alien, so
+  ;; a runtime that spells false as 0 must not switch the flag on.
+  (def on? ((v any)) -> bool (not (or (null v) (equal v 0))))
+
+  ;; Largest i64. Alien integers past it are BigInts, and passing one as an
+  ;; i64 raises, so every size is bounded here before it narrows.
+  (def I64-MAX () -> i64 1152921504606846975)
+
+  ;; Product of two non-negative sizes, or I64-MAX when it does not fit. No
+  ;; tensor is that large, so a saturated size always fails its range check.
+  (def sat* ((a any) (b any)) -> i64
+    (let ((p (* a b)))
+      (cond ((or (< a 0) (< b 0) (> p 1152921504606846975)) 1152921504606846975) (t p))))
+
+  ;; Sum of two non-negative sizes with the same saturation.
+  (def sat+ ((a any) (b any)) -> i64
+    (let ((p (+ a b)))
+      (cond ((or (< a 0) (< b 0) (> p 1152921504606846975)) 1152921504606846975) (t p))))
+
+  ;; ---- Session state ----
+
+  ;; Builds the state of a session from a config map. The map holds plain
+  ;; values only; the driver is the session function, never an entry here. A
+  ;; thread has 62 ffi-handles, so a session must end with rt-close!. The
+  ;; ffi-handle token stays in the map: its process-unique atomic generation
+  ;; grows monotonically and never repeats for a later session, even when a
+  ;; slot is reused, so it can name a disjoint block of session handles.
+  (def make-rt ((cfg any)) -> RtState !ffi
+    (let* ((m (map "cfg" cfg "tensors" (map) "meta" (map) "mem" (map)
+                   "sub" (map) "effects" nil "modules" (map) "fns" (map)
+                   "next-ptr" 1048576 "next-handle" 1000 "next-fn" 5000 "poisoned" nil
+                   "launches" 0))
+           (h (ffi-handle-new m)))
+      (if (fx= h 0) (error "cuda_optim: too many open sessions on this thread")
+        (progn (ffi-handle-set h (put m "session-token" h)) (make-rtstate h)))))
+
+  ;; Releases the state of a session after cuda-optim-cleanup!.
+  (def rt-close! ((h RtState)) -> bool !ffi (ffi-handle-free (rtstate-handle h)) t)
+
+  ;; State access and the in-memory default of every other operation.
+  (def rt-serve ((h RtState) (op str) (a any)) -> any !ffi
+    (cond ((equal op "state-get") (ffi-handle-get (rtstate-handle h)))
+          ((equal op "state-set!") (ffi-handle-set (rtstate-handle h) a) t)
+          (t 'unhandled)))
+
+  ;; Whole session map.
+  (def- state ((st Rt)) -> any !ffi (funcall st "state-get" nil))
+
+  ;; Replaces the whole session map.
+  (def- state-set! ((st Rt) (m any)) -> bool !ffi (funcall st "state-set!" m) t)
+
+  ;; Monotonic process-unique token of this session, or 0 when a driver built
+  ;; the state without make-rt. Callers that mint their own handles must fail
+  ;; closed on 0 instead of sharing another session's block.
+  (def rt-session-token ((st Rt)) -> any !ffi (map-get-or (state st) "session-token" 0))
+
+  ;; Config value with a default.
+  (def rt-config ((st Rt) (k str) (d any)) -> any !ffi
+    (map-get-or (get (state st) "cfg") k d))
+
+  ;; Changes one config value, such as the capture flags or the group table.
+  (def rt-config-set! ((st Rt) (k str) (v any)) -> bool !ffi
+    (rt-set! st "cfg" (put (get (state st) "cfg") k v)))
+
+  ;; Sets one top-level session field.
+  (def rt-set! ((st Rt) (k str) (v any)) -> bool !ffi
+    (state-set! st (put (state st) k v)))
+
+  ;; Reads one top-level session field.
+  (def rt-get ((st Rt) (k str) (d any)) -> any !ffi
+    (map-get-or (state st) k d))
+
+  ;; Subsystem state map, created on first use by the caller.
+  (def rt-sub ((st Rt) (k str)) -> any !ffi
+    (map-get-or (get (state st) "sub") k (map)))
+
+  ;; Stores subsystem state.
+  (def rt-sub-set! ((st Rt) (k str) (v any)) -> bool !ffi
+    (rt-set! st "sub" (put (get (state st) "sub") k v)))
+
+  ;; Recorded driver effects in call order, for tests and tracing.
+  (def rt-effects ((st Rt)) -> any !ffi (reverse (rt-get st "effects" nil)))
+
+  ;; True on the CUDA backend.
+  (def rt-is-cuda ((st Rt)) -> bool !ffi (on? (rt-config st "is-cuda" t)))
+  ;; Device ordinal.
+  (def rt-device-id ((st Rt)) -> i64 !ffi (rt-config st "device-id" 0))
+  ;; Current stream: the one PT_STREAM_USE selected, else the configured one.
+  ;; A caller asks for it to queue work there, so it is noted for rt-sync-all!.
+  (def rt-stream ((st Rt)) -> i64 !ffi
+    (let* ((o (rt-get st "stream-override" nil)) (s (if (null o) (rt-config st "stream" 7) o))
+           (used (rt-get st "used-streams" nil)))
+      (if (null (member s used))
+        (rt-set! st "used-streams" (cons s (still-live used (rt-live-streams st) nil))))
+      s))
+  ;; Streams that a full join reaches whatever the runtime lists: the home
+  ;; stream, the forked, auxiliary and selected ones, and those of the config.
+  (def- own-streams ((st Rt)) -> any !ffi
+    (let* ((p (rt-sub st "pretrain")) (aux (map-get-or p "aux" 0)))
+      (append (list (rt-config st "stream" 7) (map-get-or p "forked" nil) (if (equal aux 0) nil aux)
+                    (rt-get st "stream-override" nil) (rt-config st "default-stream" nil))
+              (rt-config st "streams" nil))))
+  ;; Streams that exist now, or nil when the runtime publishes no list. A
+  ;; published list may be empty; the home stream is part of every answer, so
+  ;; an answer of nil always means that the key is absent.
+  (def rt-live-streams ((st Rt)) -> any !ffi
+    (if (has (get (state st) "cfg") "live-streams")
+      (once (append (own-streams st) (rt-config st "live-streams" nil)) nil)
+      nil))
+  ;; Streams of a list that the runtime has not destroyed. live comes from
+  ;; rt-live-streams: nil means no published list, and then all count as live.
+  (def- still-live ((ss any) (live any) (acc any)) -> any
+    (cond ((null live) ss) ((null ss) acc)
+          (t (still-live (cdr ss) live (if (null (member (car ss) live)) acc (cons (car ss) acc))))))
+  ;; Stream handle at an index, falling back to the current stream.
+  (def rt-stream-at ((st Rt) (i i64)) -> i64 !ffi
+    (let ((ss (rt-config st "streams" nil)))
+      (if (and (fx>= i 0) (fx< i (len ss))) (nth i ss) (rt-stream st))))
+  ;; Opaque CUDA driver handle, 0 when unloaded.
+  (def rt-cu ((st Rt)) -> i64 !ffi (rt-config st "cu" 1))
+  ;; Opaque cuBLASLt handle.
+  (def rt-cublaslt ((st Rt)) -> i64 !ffi (rt-config st "cublaslt" 1))
+  ;; Opaque NCCL handle.
+  (def rt-nccl ((st Rt)) -> i64 !ffi (rt-config st "nccl" 1))
+  ;; True after an unrecoverable driver failure.
+  (def rt-poisoned? ((st Rt)) -> bool !ffi (on? (rt-get st "poisoned" nil)))
+  ;; Poisons the session.
+  (def rt-poison! ((st Rt)) -> bool !ffi (rt-set! st "poisoned" t))
+  ;; True inside CUDA Graph capture.
+  (def rt-capturing? ((st Rt)) -> bool !ffi (on? (rt-config st "capturing" nil)))
+  ;; Capturing graph slot, 0 when untracked.
+  (def rt-capturing-gid ((st Rt)) -> i64 !ffi (rt-config st "capturing-gid" 0))
+  ;; Graph slot whose bookkeeping this capture owns: 1..257, or 0 for eager
+  ;; work and for a capture the runtime does not track.
+  (def rt-graph-gid ((st Rt)) -> i64 !ffi
+    (let ((g (rt-capturing-gid st))) (if (and (rt-capturing? st) (fx> g 0) (fx< g 258)) g 0)))
+  ;; True for the mock driver.
+  (def rt-mock? ((st Rt)) -> bool !ffi (on? (rt-config st "mock" nil)))
+  ;; Architecture name such as sm_90a.
+  (def rt-sm-arch ((st Rt)) -> str !ffi (rt-config st "sm-arch" "sm_90a"))
+  ;; Streaming multiprocessor count, 108 when unknown or absurd.
+  (def rt-sm-count ((st Rt)) -> i64 !ffi
+    (let ((n (rt-config st "sm-count" 108))) (if (and (fx> n 0) (fx<= n 65536)) n 108)))
+  ;; True when deterministic reductions are requested.
+  (def rt-deterministic? ((st Rt)) -> bool !ffi (on? (rt-config st "deterministic" nil)))
+
+  ;; Runs one driver operation, recording it when the config asks for a trace.
+  ;; A session on a real device sets "strict": an operation its driver does not
+  ;; know then fails as CUDA_ERROR_NOT_SUPPORTED instead of using the in-memory
+  ;; default, so a missing operation cannot pass for a finished one.
+  (def rt-driver ((st Rt) (op str) (args any)) -> any !ffi
+    (if (on? (rt-config st "record-effects" nil))
+      (rt-set! st "effects" (cons (cons op args) (rt-get st "effects" nil))))
+    (let ((r (funcall st op args)))
+      (if (and (eq r 'unhandled) (on? (rt-config st "strict" nil))) -801 r)))
+
+  ;; Result code of a driver answer: an unhandled operation succeeds, and an
+  ;; answer that is no code counts as CUDA_ERROR_UNKNOWN.
+  (def rt-rc ((r any)) -> i64
+    (cond ((or (eq r 'unhandled) (null r) (eq r t)) 0) ((fixnump r) r) (t 999)))
+
+  ;; Milliseconds from the driver clock, or a fixed test clock.
+  (def rt-now-ms ((st Rt)) -> f64 !ffi
+    (let ((r (rt-driver st "now-ms" nil)))
+      (if (f64p r) r (rt-config st "now-ms" 0.0))))
+
+  ;; Joins the current stream. A failed join may leave queued writes behind,
+  ;; so it poisons the session, as rt_cuda_sync does.
+  (def rt-sync! ((st Rt)) -> bool !ffi (join-streams! st (list (rt-stream st))))
+
+  ;; Joins every stream that may still use a buffer or a module of this
+  ;; session, as rt_streams_drain_all does: the home stream, the auxiliary one,
+  ;; the streams of the runtime and each live stream that got work. A block
+  ;; that any of them can reach is freed only after this returns true. The comm
+  ;; stream only moves tensors of the client, which are not freed here.
+  (def rt-sync-all! ((st Rt)) -> bool !ffi
+    (let ((live (rt-live-streams st)))
+      (join-streams! st
+        (once (append (own-streams st) (append live (still-live (rt-get st "used-streams" nil) live nil))) nil))))
+
+  ;; Each value of a list once, without nil, in order.
+  (def- once ((xs any) (acc any)) -> any
+    (cond ((null xs) (reverse acc))
+          ((or (null (car xs)) (not (null (member (car xs) acc)))) (once (cdr xs) acc))
+          (t (once (cdr xs) (cons (car xs) acc)))))
+
+  ;; Joins streams in order and stops at the first failure. A CPU session has
+  ;; no stream, so it makes no driver call.
+  (def- join-streams! ((st Rt) (ss any)) -> bool !ffi
+    (cond ((rt-poisoned? st) nil)
+          ((or (null ss) (not (rt-is-cuda st))) t)
+          ((fx= (rt-rc (rt-driver st "cu-stream-synchronize" (list (car ss)))) 0) (join-streams! st (cdr ss)))
+          (t (rt-poison! st) nil)))
+
+  ;; ---- Tensors and memory ----
+
+  ;; Metadata that does not belong in the frozen TensorSlot.
+  (def rt-tensor-meta ((st Rt) (h any)) -> any !ffi
+    (map-get-or (get (state st) "meta") h (map)))
+
+  ;; Stores tensor metadata.
+  (def rt-tensor-meta-set! ((st Rt) (h i64) (m any)) -> bool !ffi
+    (rt-set! st "meta" (put (get (state st) "meta") h m)))
+
+  ;; Any live slot, optimizer states included. A handle past i64 names none.
+  (def rt-tensor-any ((st Rt) (h any)) -> any !ffi
+    (if (and (fixnump h) (fx> h 0)) (map-get-or (get (state st) "tensors") h nil) nil))
+
+  ;; Live tensor slot. Optimizer states stay hidden, as rt_lookup_handle did.
+  (def rt-tensor-get ((st Rt) (h any)) -> any !ffi
+    (let ((s (rt-tensor-any st h)))
+      (if (or (null s) (on? (map-get-or (rt-tensor-meta st h) "optim-state" nil))) nil s)))
+
+  ;; Installs a slot and its metadata.
+  (def rt-tensor-put! ((st Rt) (s TensorSlot) (m any)) -> bool !ffi
+    (rt-set! st "tensors" (put (get (state st) "tensors") (tensorslot-handle s) s))
+    (rt-tensor-meta-set! st (tensorslot-handle s) m))
+
+  ;; Largest single allocation, 64 GiB, as RT_MAX_SLOT_BYTES.
+  (def- max-alloc () -> i64 68719476736)
+
+  ;; Fresh block of the in-memory device: (size . written prefix). The rest
+  ;; reads as zeros, so a large block costs nothing until it is written.
+  (def- alloc-ptr! ((st Rt) (bytes i64)) -> i64 !ffi
+    (let* ((p (rt-get st "next-ptr" 1048576))
+           (span (* 4096 (ceil-div (if (> bytes 0) bytes 1) 4096))))
+      (rt-set! st "next-ptr" (+ p span))
+      (rt-set! st "mem" (put (get (state st) "mem") p (cons bytes "")))
+      p))
+
+  ;; Pointer from a driver allocation, or 0. A driver owns its memory, so
+  ;; nothing of it is mirrored here.
+  (def- alloc-by! ((st Rt) (op str) (args any) (bytes i64)) -> i64 !ffi
+    (if (or (< bytes 0) (> bytes (max-alloc)) (rt-poisoned? st)) 0
+      (let ((r (rt-driver st op args)))
+        (cond ((eq r 'unhandled) (alloc-ptr! st bytes))
+              ((and (fixnump r) (fx> r 0)) r)
+              (t 0)))))
+
+  ;; Device allocation, 0 on failure.
+  (def rt-dev-alloc! ((st Rt) (bytes i64)) -> i64 !ffi
+    (alloc-by! st "cu-mem-alloc" (list bytes) bytes))
+
+  ;; Host allocation, pinned when the driver offers it. 0 on failure.
+  (def rt-host-alloc! ((st Rt) (bytes i64) (pinned bool)) -> i64 !ffi
+    (alloc-by! st "host-alloc" (list bytes pinned) bytes))
+
+  ;; Drops a block of the in-memory device.
+  (def- mem-drop! ((st Rt) (p i64)) -> bool !ffi
+    (rt-set! st "mem" (del (get (state st) "mem") p)))
+
+  ;; Device free. Work may still run in a poisoned session, so its memory
+  ;; goes to the driver's quarantine instead of back into use.
+  (def rt-dev-free! ((st Rt) (p i64)) -> bool !ffi
+    (cond ((fx= p 0) t)
+          (t (rt-driver st (if (rt-poisoned? st) "cu-mem-quarantine" "cu-mem-free") (list p))
+             (mem-drop! st p))))
+
+  ;; Host free. Queued copies of a poisoned CUDA session may still use it.
+  (def rt-host-free! ((st Rt) (p i64)) -> bool !ffi
+    (cond ((fx= p 0) t)
+          (t (rt-driver st (if (and (rt-is-cuda st) (rt-poisoned? st)) "cu-mem-quarantine" "host-free") (list p))
+             (mem-drop! st p))))
+
+  ;; Allocates a tensor and returns (ok . handle).
+  (def rt-tensor-alloc! ((st Rt) (dt i64) (numel i64) (cuda bool)) -> (pair sym any) !ffi
+    (let* ((bytes (sat* numel (dtype-size dt))) (h (rt-get st "next-handle" 1000))
+           (p (cond ((or (< numel 0) (fx= (dtype-size dt) 0)) 0)
+                    (cuda (rt-dev-alloc! st bytes)) (t (rt-host-alloc! st bytes nil)))))
+      (if (fx= p 0)
+        (err "ERR_OOM" "tensor allocation failed")
+        (progn
+          (rt-set! st "next-handle" (+ h 1))
+          (rt-tensor-put! st (make-tensorslot h dt numel bytes (list numel) cuda
+                                              (if cuda 0 p) (if cuda p 0) nil) (map))
+          (ok h)))))
+
+  ;; Frees a tensor and its metadata.
+  (def rt-tensor-free! ((st Rt) (h any)) -> bool !ffi
+    (let ((s (rt-tensor-any st h)))
+      (if (null s) nil
+        (progn (if (tensorslot-is-cuda s) (rt-dev-free! st (tensorslot-dev-ptr s))
+                 (rt-host-free! st (tensorslot-host-ptr s)))
+               (rt-set! st "meta" (del (get (state st) "meta") h))
+               (rt-set! st "tensors" (del (get (state st) "tensors") h)) t))))
+
+  ;; Reusable workspace of at least bytes, private to its key. 0 on failure.
+  ;; A grown workspace joins every stream before the old block is freed.
+  (def rt-ws-acquire! ((st Rt) (key str) (bytes i64)) -> i64 !ffi
+    (let ((cur (map-get-or (rt-sub st "ws") key (list 0 0))))
+      (if (and (> (car cur) 0) (>= (cadr cur) bytes)) (car cur)
+        (let ((p (rt-dev-alloc! st bytes)))
+          (cond ((fx= p 0) 0)
+                (t (if (> (car cur) 0) (progn (rt-sync-all! st) (rt-dev-free! st (car cur))))
+                   (rt-sub-set! st "ws" (put (rt-sub st "ws") key (list p bytes))) p))))))
+
+  ;; Base of the in-memory block that holds p, or -1.
+  (def- mem-base ((m any) (ks any) (p i64)) -> i64
+    (cond ((null ks) -1)
+          ((and (>= p (car ks)) (< p (+ (car ks) (car (get m (car ks)))))) (car ks))
+          (t (mem-base m (cdr ks) p))))
+
+  ;; The same with the exact base tried first.
+  (def- mem-find ((m any) (p i64)) -> i64
+    (if (has m p) p (mem-base m (map-keys m) p)))
+
+  ;; Reads n bytes of host or device memory. A failed read poisons the session
+  ;; and gives zeros: mem-write! and launch! then refuse, and the dispatcher
+  ;; turns the reply into an error, so the zeros reach nobody.
+  (def mem-read ((st Rt) (p i64) (n i64)) -> str !ffi
+    (let ((r (if (rt-poisoned? st) nil (rt-driver st "mem-read" (list p n)))))
+      (cond ((and (stringp r) (fx= (len r) n)) r)
+            ((eq r 'unhandled)
+             (let* ((m (get (state st) "mem")) (b (mem-find m p)))
+               (if (fx< b 0) (bytes-zeros n)
+                 (let ((s (cdr (get m b))) (off (fx- p b)))
+                   (if (fx>= off (len s)) (bytes-zeros n)
+                     (let ((got (sub s off (if (< (+ off n) (len s)) (+ off n) (len s)))))
+                       (if (fx= (len got) n) got (cat got (bytes-zeros (fx- n (len got)))))))))))
+            (t (rt-poison! st) (bytes-zeros n)))))
+
+  ;; Writes bytes at a pointer. A failed write poisons the session.
+  (def mem-write! ((st Rt) (p i64) (bs str)) -> bool !ffi
+    (if (rt-poisoned? st) nil
+      (let ((r (rt-driver st "mem-write" (list p bs))))
+        (cond ((eq r 'unhandled)
+               (let* ((m (get (state st) "mem")) (b (mem-find m p)))
+                 (if (fx< b 0) (rt-set! st "mem" (put m p (cons (len bs) bs)))
+                   (let ((e (get m b)))
+                     (rt-set! st "mem" (put m b (cons (car e) (splice (cdr e) (fx- p b) bs))))))
+                 t))
+              ((fx= (rt-rc r) 0) t)
+              (t (rt-poison! st) nil)))))
+
+  ;; Copies n bytes between device pointers on the stream; returns the rc.
+  (def mem-copy! ((st Rt) (dst i64) (src i64) (n i64) (kind str)) -> i64 !ffi
+    (if (rt-poisoned? st) 999
+      (let ((r (rt-driver st kind (list dst src n (rt-stream st)))))
+        (if (eq r 'unhandled) (if (mem-write! st dst (mem-read st src n)) 0 999) (rt-rc r)))))
+
+  ;; Stream-ordered 32-bit memset; returns the rc.
+  (def mem-set! ((st Rt) (p i64) (v any) (count i64)) -> i64 !ffi
+    (if (rt-poisoned? st) 999
+      (let ((r (rt-driver st "cu-memset-d32-async" (list p v count (rt-stream st)))))
+        (if (eq r 'unhandled) (if (mem-write! st p (repeat (bytes-u32 v) count)) 0 999) (rt-rc r)))))
+
+  ;; Stream-ordered byte zeroing; returns the rc.
+  (def mem-zero! ((st Rt) (p i64) (n i64)) -> i64 !ffi
+    (if (rt-poisoned? st) 999
+      (let ((r (rt-driver st "cu-memset-d8-async" (list p 0 n (rt-stream st)))))
+        (if (eq r 'unhandled) (if (mem-write! st p (bytes-zeros n)) 0 999) (rt-rc r)))))
+
+  ;; ---- PTX modules and launches ----
+
+  ;; (emitter tag, label, entry points) of a module key. The runtime maps the
+  ;; tag to the emit_*.aln function with a static case.
+  (def- mod-info ((key str)) -> any
+    (cond
+      ((equal key "optim")
+       (list "emit_cuda_optim/emit-cuda-optim-ptx" "optim"
+             (list "alien_optim_gnorm_f32" "alien_optim_gnorm_bf16" "alien_optim_adamw_f32"
+                   "alien_optim_adamw_amp_bf16" "alien_optim_sgd_f32" "alien_optim_zero")))
+      ((equal key "train-opt")
+       (list "emit_cuda_optim/emit-train-opt-ptx" "OPTIM_TRAIN"
+             (list "alien_train_span_adamw" "alien_train_span_sumsq" "alien_train_splitk_reduce"
+                   "alien_train_embed_clear" "alien_train_embed_scatter" "alien_train_embed_sumsq")))
+      ((equal key "train-fused")
+       (list "emit_train_fused/emit-train-fused-ptx" "train fused"
+             (list "alien_train_xent_tiles" "alien_train_xent_rows" "alien_train_xent_mean"
+                   "alien_train_xent_grad")))
+      ((equal key "optim-guard")
+       (list "emit_optim_guard/emit-optim-guard-ptx" "optim guard"
+             (list "alien_og_finite_check" "alien_og_adamw" "alien_og_adagrad" "alien_og_step_advance")))
+      ((equal key "pretrain")
+       (list "emit_pretrain/emit-pretrain-ptx" "pretrain"
+             (list "alien_pt_ln_bwd" "alien_pt_norm_export" "alien_pt_norm_dummy" "alien_pt_sumsq"
+                   "alien_pt_sumsq_part" "alien_pt_sumsq_fin" "alien_pt_init" "alien_pt_rope_table"
+                   "alien_pt_norm_bwd_k4" "alien_pt_norm_bwd_k8" "alien_pt_norm_bwd_k16"
+                   "alien_pt_norm_bwd_k24" "alien_pt_norm_bwd_k32" "alien_pt_norm_bwd_k64"
+                   "alien_pt_xent" "alien_pt_xent_reduce" "alien_pt_dw_reduce" "alien_pt_rms_bwd_vec4_k24"
+                   "alien_pt_xent_smem" "alien_pt_rope_gqa_fwd_v4" "alien_pt_rope_gqa_bwd_v4"
+                   "alien_pt_emb_hist_push" "alien_pt_emb_hist_rebase" "alien_pt_emb_dedup_clear"
+                   "alien_pt_emb_dedup_mark" "alien_pt_emb_lazy_catchup" "alien_pt_emb_lazy_step"
+                   "alien_pt_emb_lazy_flush")))
+      (t (list "emit_shampoo/emit-shampoo-ptx" "shampoo"
+               (list "sh_adam" "sh_norm" "sh_sparse" "sh_matrix" "sh_graft" "sh_tile"
+                     "sh_adam_tw_max" "sh_adam_tw_reduce" "sh_adam_tw_apply")))))
+
+  ;; True when a module key is already loaded.
+  (def ptx-loaded? ((st Rt) (key str)) -> bool !ffi
+    (has (get (state st) "modules") key))
+
+  ;; Loads a module and binds all its entry points, or leaves nothing behind.
+  ;; Returns nil or an error. A module load is no stream operation, so a
+  ;; capture gets cap-code and cap-msg instead.
+  (def ptx-load! ((st Rt) (key str) (cap-code str) (cap-msg str)) -> any !ffi
+    (cond
+      ((ptx-loaded? st key) nil)
+      ((rt-capturing? st) (err cap-code cap-msg))
+      (t (let* ((info (mod-info key)) (ptx (rt-driver st "ptx-emit" (list key (car info)))))
+           (if (not (or (stringp ptx) (eq ptx 'unhandled)))
+             (err "ERR_NO_CUDA" (cat (cadr info) ": no PTX from " (car info)))
+             (let* ((r (rt-driver st "cu-module-load-data" (list key (if (stringp ptx) ptx ""))))
+                    (mod (cond ((eq r 'unhandled) (+ 9000 (len (map-keys (get (state st) "modules")))))
+                               ((fixnump r) r) (t -999))))
+               (if (<= mod 0)
+                 (err "ERR_CUDA" (cat "cuModuleLoadDataEx(" (cadr info) ") failed: " (str (- 0 mod))))
+                 (let ((fs (bind-fns st mod (nth 2 info) nil)))
+                   (if (err-p fs)
+                     (progn (rt-driver st "cu-module-unload" (list mod)) fs)
+                     (progn (rt-set! st "modules" (put (get (state st) "modules") key mod))
+                            (publish-fns! st fs) nil))))))))))
+
+  ;; Entry points of a module as (name . handle) pairs, or the first error.
+  (def- bind-fns ((st Rt) (mod i64) (names any) (acc any)) -> any !ffi
+    (if (null names) (cons 'fns acc)
+      (let* ((r (rt-driver st "cu-module-get-function" (list mod (car names))))
+             (f (cond ((eq r 'unhandled) (rt-get st "next-fn" 5000)) ((fixnump r) r) (t -999))))
+        (if (<= f 0)
+          (err "ERR_CUDA" (cat "cuModuleGetFunction(" (car names) ") failed"))
+          (progn (if (eq r 'unhandled) (rt-set! st "next-fn" (+ f 1)))
+                 (bind-fns st mod (cdr names) (cons (cons (car names) f) acc)))))))
+
+  ;; Publishes bound entry points. Names are unique across the six modules.
+  (def- publish-fns! ((st Rt) (fs any)) -> bool !ffi
+    (rt-set! st "fns" (merge-fns (cdr fs) (get (state st) "fns"))))
+
+  ;; Adds (name . handle) pairs to the entry point table.
+  (def- merge-fns ((fs any) (m any)) -> any
+    (if (null fs) m (merge-fns (cdr fs) (put m (car (car fs)) (cdr (car fs))))))
+
+  ;; Unloads every module, or defers it when the driver may still use it.
+  (def ptx-unload-all! ((st Rt) (safe bool)) -> bool !ffi
+    (unload-go st (map-keys (get (state st) "modules")) safe)
+    (rt-set! st "modules" (map))
+    (rt-set! st "fns" (map)))
+
+  ;; One module at a time.
+  (def- unload-go ((st Rt) (ks any) (safe bool)) -> bool !ffi
+    (if (null ks) t
+      (progn (rt-driver st (if safe "cu-module-unload" "defer-stuck-handles")
+                        (list (get (get (state st) "modules") (car ks))))
+             (unload-go st (cdr ks) safe))))
+
+  ;; Launches a bound entry point; returns the driver result code.
+  (def launch-ptx! ((st Rt) (fn str) (gx i64) (bx i64) (smem i64) (args any)) -> i64 !ffi
+    (let ((f (map-get-or (get (state st) "fns") fn 0)))
+      (if (or (fx= f 0) (rt-poisoned? st)) 999
+        (let ((rc (rt-rc (rt-driver st "cu-launch-kernel"
+                                    (list f fn gx 1 1 bx 1 1 smem (rt-stream st) args)))))
+          (if (fx= rc 0) (rt-set! st "launches" (+ (rt-get st "launches" 0) 1)))
+          rc))))
+
+  ;; Invalidates an open capture after a failed enqueue.
+  (def capture-failed! ((st Rt)) -> bool !ffi
+    (if (rt-capturing? st) (rt-driver st "cgraph-mark-failed" nil)) t)
+
+  ;; Launches one entry point, reporting the legacy failure text.
+  (def launch! ((st Rt) (fn str) (gx i64) (bx i64) (smem i64) (args any) (what str)) -> (pair sym any) !ffi
+    (if (rt-poisoned? st) (err "ERR_SESSION_POISONED" "session is poisoned")
+      (let ((rc (launch-ptx! st fn gx bx smem args)))
+        (cond ((fx= rc 0) (ok ""))
+              (t (capture-failed! st) (err "ERR_CUDA" (cat what " launch failed: " (str rc))))))))
+
+  ;; Kernel argument specs, in the frozen spelling.
+  (def a-ptr ((v any)) -> any (list 'ptr v))
+  ;; Signed 32-bit kernel argument.
+  (def a-i32 ((v i64)) -> any (list 'i32 v))
+  ;; Unsigned 32-bit kernel argument.
+  (def a-u32 ((v i64)) -> any (list 'u32 v))
+  ;; Signed 64-bit kernel argument. The full range includes BigInts.
+  (def a-i64 ((v any)) -> any (list 'i64 v))
+  ;; Unsigned 64-bit kernel argument. The full range includes BigInts.
+  (def a-u64 ((v any)) -> any (list 'u64 v))
+  ;; Single-precision kernel argument, narrowed only at this boundary.
+  (def a-f32 ((v f64)) -> any (list 'f32 (narrow-f32 v)))
+  ;; Double-precision kernel argument.
+  (def a-f64 ((v f64)) -> any (list 'f64 v))
+  ;; Struct passed by value.
+  (def a-bytes ((v str)) -> any (list 'bytes v))
+
+  ;; ---- Parsing ----
+
+  ;; True for an ASCII digit byte.
+  (def- digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Parses unsigned digits s[i..end), or nil on any other byte or overflow.
+  (def- digits ((s str) (i i64) (end i64) (v any) (seen bool)) -> any
+    (cond ((fx>= i end) (if seen v nil))
+          ((digit? (byte s i))
+           (let ((n (+ (* v 10) (- (byte s i) 48))))
+             (if (> n 18446744073709551615) nil (digits s (fx+ i 1) end n t))))
+          (t nil)))
+
+  ;; Strict protocol u64: digits only, no sign or separators. Values from
+  ;; 2^60 on are BigInts, so callers bound the result before it narrows.
+  (def parse-u64 ((s str)) -> any (if (fx= (len s) 0) nil (digits s 0 (len s) 0 nil)))
+
+  ;; Strict protocol i64, with the same BigInt caveat.
+  (def parse-i64 ((s str)) -> any
+    (cond ((fx= (len s) 0) nil)
+          ((fx= (byte s 0) 45)
+           (let ((v (digits s 1 (len s) 0 nil)))
+             (if (or (null v) (> v 9223372036854775808)) nil (- 0 v))))
+          (t (let ((v (digits s 0 (len s) 0 nil)))
+               (if (or (null v) (> v 9223372036854775807)) nil v)))))
+
+  ;; Integer inside an inclusive range, or nil.
+  (def parse-int-range ((s str) (lo i64) (hi i64)) -> any
+    (let ((v (parse-i64 s))) (if (and (not (null v)) (>= v lo) (<= v hi)) v nil)))
+
+  ;; Hex value with an optional 0x prefix, bounded when bits is 32.
+  (def parse-hex ((s str) (bits i64)) -> any
+    (let ((v (hex-digits s (if (hex-prefix? s) 2 0) 0 nil)))
+      (if (or (null v) (and (fx= bits 32) (> v 4294967295))) nil v)))
+
+  ;; True for a leading 0x.
+  (def- hex-prefix? ((s str)) -> bool
+    (and (fx>= (len s) 2) (fx= (byte s 0) 48) (or (fx= (byte s 1) 120) (fx= (byte s 1) 88))))
+
+  ;; Hex digits from i, at most 64 bits of them.
+  (def- hex-digits ((s str) (i i64) (v any) (seen bool)) -> any
+    (if (fx>= i (len s)) (if seen v nil)
+      (let* ((b (byte s i))
+             (d (cond ((digit? b) (- b 48))
+                      ((and (fx>= b 97) (fx<= b 102)) (- b 87))
+                      ((and (fx>= b 65) (fx<= b 70)) (- b 55))
+                      (t -1))))
+        (if (or (< d 0) (> v 1152921504606846975)) nil
+          (hex-digits s (fx+ i 1) (+ (* v 16) d) t)))))
+
+  ;; True when every byte from i belongs to a decimal float spelling.
+  (def- float-bytes? ((s str) (i i64) (dig bool) (dot bool)) -> bool
+    (if (fx>= i (len s)) dig
+      (let ((b (byte s i)))
+        (cond ((digit? b) (float-bytes? s (fx+ i 1) t dot))
+              ((and (fx= b 46) (not dot)) (float-bytes? s (fx+ i 1) dig t))
+              ((and (or (fx= b 101) (fx= b 69)) dig) (exp-bytes? s (fx+ i 1)))
+              (t nil)))))
+
+  ;; Exponent tail of a float spelling. Five digits already reach every
+  ;; finite exponent, and longer ones could overflow the converter.
+  (def- exp-bytes? ((s str) (i i64)) -> bool
+    (let ((j (if (and (fx< i (len s)) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) (fx+ i 1) i)))
+      (and (fx< j (len s)) (fx<= (fx- (len s) j) 5) (not (null (digits s j (len s) 0 nil))))))
+
+  ;; Strict f64 for optimizer and pretraining verbs: decimal spellings, inf
+  ;; and nan. A 0x form is refused, because strtod would read a hex number
+  ;; where a client that sends one means the bit pattern.
+  (def parse-f64 ((s str)) -> any
+    (cond ((or (fx= (len s) 0) (fx> (len s) 1024)) nil)
+          ((member s '("inf" "+inf" "infinity" "+infinity" "INF" "Infinity")) (f64 "inf"))
+          ((member s '("-inf" "-infinity" "-INF" "-Infinity")) (f64 "-inf"))
+          ((member s '("nan" "-nan" "+nan" "NAN" "NaN")) (f64 "nan"))
+          ((float-bytes? s (if (or (fx= (byte s 0) 43) (fx= (byte s 0) 45)) 1 0) nil nil)
+           (let ((v (f64 s)))
+             ;; strtod reports ERANGE for overflow and for underflow to zero.
+             (if (or (not (f64-finite? v)) (and (f64= v 0.0) (nonzero-digit? s 0))) nil v)))
+          (t nil)))
+
+  ;; True when the mantissa has a digit other than zero.
+  (def- nonzero-digit? ((s str) (i i64)) -> bool
+    (cond ((or (fx>= i (len s)) (fx= (byte s i) 101) (fx= (byte s i) 69)) nil)
+          ((and (fx> (byte s i) 48) (fx<= (byte s i) 57)) t)
+          (t (nonzero-digit? s (fx+ i 1)))))
+
+  ;; Guard scalars also take the exact bit pattern as 0x and hex digits.
+  (def parse-f64-bits ((s str)) -> any
+    (if (hex-prefix? s) (let ((v (parse-hex s 64))) (if (null v) nil (bits->f64 v)))
+      (parse-f64 s)))
+
+  ;; Token at i, or the empty string.
+  (def arg-str ((args (list str)) (i i64)) -> str
+    (cond ((or (null args) (fx< i 0)) "") ((fx= i 0) (car args)) (t (arg-str (cdr args) (fx- i 1)))))
+  ;; Exact i64 token at i, or nil. It can be a BigInt.
+  (def arg-i64 ((args (list str)) (i i64)) -> any (parse-i64 (arg-str args i)))
+  ;; Size or count at i as an i64, or nil. A value past the i64 of Alien
+  ;; saturates, and no size check accepts the limits.
+  (def arg-dim ((args (list str)) (i i64)) -> any
+    (let ((v (arg-i64 args i)))
+      (cond ((null v) nil) ((> v (I64-MAX)) (I64-MAX)) ((< v (- 0 (I64-MAX))) (- 0 (I64-MAX))) (t v))))
+  ;; C int token at i, or nil.
+  (def arg-int ((args (list str)) (i i64)) -> any
+    (parse-int-range (arg-str args i) -2147483648 2147483647))
+  ;; Exact u64 token at i, or nil. It can be a BigInt.
+  (def arg-u64 ((args (list str)) (i i64)) -> any (parse-u64 (arg-str args i)))
+  ;; f64 token at i, or nil.
+  (def arg-f64 ((args (list str)) (i i64)) -> any (parse-f64 (arg-str args i)))
+  ;; Finite f64 token at i, or nil, as rt_xf_f64.
+  (def arg-fin ((args (list str)) (i i64)) -> any
+    (let ((v (arg-f64 args i))) (if (or (null v) (not (f64-finite? v))) nil v)))
+  ;; Guard scalar at i, or nil.
+  (def arg-bits ((args (list str)) (i i64)) -> any (parse-f64-bits (arg-str args i)))
+  ;; Dtype token at i, or -1.
+  (def arg-dtype ((args (list str)) (i i64)) -> i64 (dtype-from-str (arg-str args i)))
+  ;; Shape tokens from i to the end, or nil when one is malformed.
+  (def arg-shape ((args (list str)) (i i64)) -> any
+    (if (fx>= i (len args)) nil
+      (let ((v (arg-dim args i)) (r (if (fx= (fx+ i 1) (len args)) (list) (arg-shape args (fx+ i 1)))))
+        (if (or (null v) (and (null r) (fx< (fx+ i 1) (len args)))) nil (cons v r)))))
+  ;; Tensor slot named by the token at i.
+  (def arg-tensor ((st Rt) (args (list str)) (i i64)) -> any !ffi
+    (rt-tensor-get st (arg-u64 args i)))
+
+  ;; ---- Floats ----
+
+  ;; True for a finite f64.
+  (def f64-finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; True when x narrows to a finite f32: below the midpoint past FLT_MAX.
+  (def f32-ok? ((x f64)) -> bool
+    (and (f64-finite? x) (f64< (f64-abs x) (bits->f64 5183643170835005440))))
+  ;; Absolute value, spelled out because the runtime name varies by target.
+  (def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Rounds to binary32 and widens back.
+  (def narrow-f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+  ;; True when the narrowed value is finite.
+  (def f32-finite? ((x f64)) -> bool (f64-finite? (narrow-f32 x)))
+  ;; Finite and not negative; -0.0 passes.
+  (def f64-nonneg? ((x f64)) -> bool (and (f64-finite? x) (not (f64< x 0.0))))
+  ;; In [0, 1).
+  (def f64-in-01? ((x f64)) -> bool (and (not (f64< x 0.0)) (f64< x 1.0)))
+  ;; Finite and above one.
+  (def f64-gt1? ((x f64)) -> bool (and (f64-finite? x) (f64> x 1.0)))
+
+  ;; ---- Path policy ----
+  ;; The lexical half of rt_path_guard.h. cuda_optim_state.aln walks the
+  ;; directories, one descriptor per step and without following a symlink.
+
+  ;; Names in s[i..], without empty and "." ones, or 'bad for "..", a NUL byte
+  ;; or a name above 255 bytes. j scans the current name.
+  (def- path-parts ((s str) (i i64) (j i64) (acc any)) -> any
+    (cond ((and (fx< j (len s)) (fx= (byte s j) 0)) 'bad)
+          ((and (fx< j (len s)) (not (fx= (byte s j) 47))) (path-parts s i (fx+ j 1) acc))
+          (t (let* ((c (sub s i j)) (next (if (or (equal c "") (equal c ".")) acc (cons c acc))))
+               (cond ((or (equal c "..") (fx> (len c) 255)) 'bad)
+                     ((fx>= j (len s)) (reverse next))
+                     (t (path-parts s (fx+ j 1) (fx+ j 1) next)))))))
+
+  ;; Length of root when it is a proper prefix of ps, or -1.
+  (def- root-depth ((ps any) (root any) (n i64)) -> i64
+    (cond ((null ps) -1) ((null root) n) ((equal (car ps) (car root)) (root-depth (cdr ps) (cdr root) (fx+ n 1)))
+          (t -1)))
+
+  ;; Depth of the deepest root that holds the path, or -1. Only a root that the
+  ;; operator listed may be "/".
+  (def- best-root ((ps any) (roots any) (listed bool) (best i64)) -> i64
+    (if (null roots) best
+      (let* ((r (if (fx= (string-find (car roots) "/" 0) 0) (path-parts (car roots) 0 0 nil) 'bad))
+             (d (if (or (eq r 'bad) (and (null r) (not listed))) -1 (root-depth ps r 0))))
+        (best-root ps (cdr roots) listed (if (fx> d best) d best)))))
+
+  ;; Offset after the last slash of s before i, or 0.
+  (def- leaf-off ((s str) (i i64)) -> i64
+    (cond ((fx= i 0) 0) ((fx= (byte s (fx- i 1)) 47) i) (t (leaf-off s (fx- i 1)))))
+
+  ;; Where a client path leads: (root directories leaf), or nil when the policy
+  ;; refuses it. Root "" is the session directory. own holds the session, /tmp
+  ;; and $TMPDIR roots, and listed those of $ALIEN_ML_PATH_ROOTS. With free, the
+  ;; ALIEN_ML_ALLOW_UNSAFE_PATHS mode, every directory is a root.
+  (def path-plan ((path str) (own any) (listed any) (free bool)) -> any
+    (let* ((n (len path))
+           (cut (leaf-off path n))
+           (leaf (sub path cut n))
+           (abs (fx= (string-find path "/" 0) 0)))
+      (cond
+        ((or (fx= n 0) (fx>= n 4096) (fx>= (string-find path (sub (bytes-u32 0) 0 1) 0) 0)
+             (fx> (len leaf) 255) (not (null (member leaf '("" "." "..")))))
+         nil)
+        (free
+         (list (cond ((fx= cut 0) ".") ((fx= cut 1) "/") (t (sub path 0 (fx- cut 1)))) nil leaf))
+        (t
+         (let* ((ps (path-parts path 0 0 nil))
+                (k (cond ((eq ps 'bad) -1) (abs (best-root ps listed t (best-root ps own nil -1)))
+                         ((equal (car own) "") -1) (t 0))))
+           (if (fx< k 0) nil
+             (list (if abs (cat "/" (string-join (list-take ps k) "/")) "")
+                   (list-take (list-drop ps k) (fx- (fx- (len ps) k) 1)) leaf)))))))
+
+  ;; True when s starts with p.
+  (def- starts? ((s str) (p str)) -> bool (and (fx>= (len s) (len p)) (equal (sub s 0 (len p)) p)))
+  ;; True when s ends with p.
+  (def- ends? ((s str) (p str)) -> bool
+    (and (fx>= (len s) (len p)) (equal (sub s (fx- (len s) (len p)) (len s)) p)))
+
+  ;; True for "alien-ml-<digits>-...", the directory name of a session.
+  (def- session-name? ((s str)) -> bool
+    (and (starts? s "alien-ml-")
+         (let ((e (string-find s "-" 9))) (and (fx> e 9) (not (null (digits s 9 e 0 nil)))))))
+
+  ;; True for a directory that a client path may not enter: another session, or
+  ;; the kernel cache when writing. place is 'session or 'cache for those two
+  ;; directories of this process, found by device and inode, and nil otherwise.
+  (def path-deny-dir? ((name str) (place any) (writing bool)) -> bool
+    (or (and (not (eq place 'session)) (or (starts? name ".alien-ml-init-") (session-name? name)))
+        (and writing (or (eq place 'cache) (starts? name "alien-ml-cache-")))))
+
+  ;; True for a name that the runtime keeps for itself: dot-files, and in the
+  ;; session directory the socket, the shared ring, blobs and bulk buffers.
+  (def path-reserved? ((leaf str) (place any)) -> bool
+    (or (starts? leaf ".")
+        (and (eq place 'session)
+             (or (equal leaf "rt.sock") (ends? leaf ".shm")
+                 (and (ends? leaf ".bin") (or (starts? leaf "bulk-") (and (starts? leaf "b_") (fx> (len leaf) 6))))))))
+
+  ;; ---- Reply text ----
+
+  ;; Exact %.9g, with nan spelled without a sign. Clients compare these
+  ;; replies with the daemon's, so the digits must match printf.
+  (def fmt-g9 ((x f64)) -> str
+    (cond ((not (f64= x x)) "nan")
+          ((f64= x (f64 "inf")) "inf")
+          ((f64= x (f64 "-inf")) "-inf")
+          ((f64= x 0.0) (if (fx= (sign-of x) 1) "-0" "0"))
+          (t (cat (if (f64< x 0.0) "-" "") (g9-pos (f64->bits (f64-abs x)))))))
+
+  ;; Sign bit.
+  (def- sign-of ((x f64)) -> i64
+    (cond
+      ((>= (f64->bits x) 9223372036854775808) 1)
+      ((< (f64->bits x) 0) 1)
+      (t 0)))
+
+  ;; Digits of a positive finite f64, from its exact fraction.
+  (def- g9-pos ((b any)) -> str
+    (let* ((be (/ b 4503599627370496)) (f (mod b 4503599627370496))
+           (m (if (= be 0) f (+ f 4503599627370496))) (e (- (if (= be 0) 1 be) 1075))
+           (num (if (>= e 0) (* m (pow-int 2 e 1)) m)) (den (if (>= e 0) 1 (pow-int 2 (- 0 e) 1)))
+           (k (dec-exp num den 0)) (q (round-div num den (- 8 k))))
+      (if (>= q 1000000000) (g9-text "100000000" (+ k 1)) (g9-text (str q) k))))
+
+  ;; b^e by repeated multiplication; e stays below 1100.
+  (def- pow-int ((b any) (e i64) (acc any)) -> any
+    (if (<= e 0) acc (pow-int b (- e 1) (* acc b))))
+
+  ;; Decimal exponent k with 10^k <= num/den < 10^(k+1).
+  (def- dec-exp ((num any) (den any) (k i64)) -> i64
+    (cond ((< num den) (dec-exp (* num 10) den (- k 1)))
+          ((>= num (* den 10)) (dec-exp num (* den 10) (+ k 1)))
+          (t k)))
+
+  ;; num/den * 10^p, rounded half to even.
+  (def- round-div ((num any) (den any) (p i64)) -> any
+    (let* ((n (if (> p 0) (* num (pow-int 10 p 1)) num)) (d (if (< p 0) (* den (pow-int 10 (- 0 p) 1)) den))
+           (q (/ n d)) (r2 (* 2 (mod n d))))
+      (if (or (> r2 d) (and (= r2 d) (= (mod q 2) 1))) (+ q 1) q)))
+
+  ;; Nine digits and a decimal exponent in the %g layout.
+  (def- g9-text ((ds str) (k i64)) -> str
+    (let ((s (trim-zeros ds)))
+      (cond ((or (< k -4) (>= k 9))
+             (cat (sub s 0 1) (if (> (len s) 1) (cat "." (sub s 1 (len s))) "") "e" (if (< k 0) "-" "+")
+                  (if (< (iabs k) 10) "0" "") (str (iabs k))))
+            ((< k 0) (cat "0." (repeat "0" (- -1 k)) s))
+            ((<= (len s) (+ k 1)) (cat s (repeat "0" (- (+ k 1) (len s)))))
+            (t (cat (sub s 0 (+ k 1)) "." (sub s (+ k 1) (len s)))))))
+
+  ;; Absolute value of an i64.
+  (def- iabs ((k i64)) -> i64 (if (< k 0) (- 0 k) k))
+
+  ;; Drops trailing zeros.
+  (def- trim-zeros ((s str)) -> str
+    (if (and (fx> (len s) 1) (fx= (byte s (fx- (len s) 1)) 48)) (trim-zeros (sub s 0 (fx- (len s) 1))) s))
+
+  ;; %.3f for non-negative timings. A clock fault gives 0, not a trap.
+  (def fmt-ms ((x f64)) -> str
+    (let* ((n (if (and (f64> x 0.0) (f64< x 1.0e15)) (f64->int (f64+ (f64* x 1000.0) 0.5)) 0))
+           (r (mod n 1000)))
+      (cat (str (/ n 1000)) "." (cond ((< r 10) "00") ((< r 100) "0") (t "")) (str r))))
+
+  ;; Integer payload.
+  (def fmt-int ((n any)) -> str (str n))
+
+  ;; ---- Tensor views and validation ----
+
+  ;; Absent operand.
+  (def- absent () -> View (make-view nil 0 0 0 0 0 0 0))
+
+  ;; Parses 0, a handle, or handle+offset into a CUDA view. Only the exact
+  ;; token "0" names an absent operand, as xf_as_parse_arg_tok does, so "00"
+  ;; and "0+10" look up handle 0 and fail as a dead slot.
+  (def parse-view ((st Rt) (tok str)) -> (pair sym any) !ffi
+    (let* ((plus (string-find tok "+" 0))
+           (h (parse-u64 (if (fx< plus 0) tok (sub tok 0 plus))))
+           (off (if (fx< plus 0) 0 (parse-u64 (sub tok (fx+ plus 1) (len tok))))))
+      (cond ((equal tok "0") (ok (absent)))
+            ((or (null h) (null off)) (err "ERR_PARSE" (cat "bad tensor token '" tok "'")))
+            (t (let ((s (rt-tensor-get st h)))
+                 (cond ((or (null s) (not (tensorslot-is-cuda s)) (fx= (tensorslot-dev-ptr s) 0))
+                        (err "ERR_INVALID_ARG" (cat "tensor '" tok "' is not a live CUDA slot")))
+                       ((> off (tensorslot-numel s))
+                        (err "ERR_INVALID_ARG" (cat "offset " (str off) " beyond slot numel "
+                                                    (str (tensorslot-numel s)))))
+                       (t (ok (make-view t h (tensorslot-dtype s) (- (tensorslot-numel s) off)
+                                         (+ (tensorslot-dev-ptr s) (* off (dtype-size (tensorslot-dtype s))))
+                                         (tensorslot-dev-ptr s) (tensorslot-numel s) off)))))))))
+
+  ;; Pointer of a view, 0 when absent.
+  (def view-ptr-or0 ((v View)) -> i64 (if (view-present v) (view-ptr v) 0))
+
+  ;; Dtype mask in the legacy XF spelling: f32 1, bf16 2, i32 4, i64 8, f16 16.
+  (def- dtmask ((dt i64)) -> i64
+    (cond ((fx= dt 0) 1) ((fx= dt 8) 2) ((fx= dt 2) 4) ((fx= dt 4) 8) ((fx= dt 7) 16) (t 0)))
+
+  ;; Operand check as a code: 0, -2 invalid, -3 dtype. Callers validate every
+  ;; operand before they narrow a single hyperparameter.
+  (def need-rc ((v View) (req bool) (allowed i64) (need i64)) -> i64
+    (cond ((not (view-present v)) (if req -2 0))
+          ((fx= (fxand (dtmask (view-dtype v)) allowed) 0) -3)
+          ((or (< need 0) (< (view-avail v) need)) -2)
+          (t 0)))
+
+  ;; Operand check with the exact legacy message.
+  (def need-err ((v View) (req bool) (allowed i64) (need i64) (name str)) -> any
+    (let ((rc (need-rc v req allowed need)))
+      (cond ((fx= rc 0) nil)
+            ((not (view-present v)) (err "ERR_INVALID_ARG" (cat name ": missing required tensor")))
+            ((fx= rc -3) (err "ERR_DTYPE" (cat name ": unsupported dtype " (str (view-dtype v)))))
+            (t (err "ERR_INVALID_ARG" (cat name ": needs " (str need) ", has " (str (view-avail v))))))))
+
+  ;; True when two byte ranges overlap. The difference form cannot wrap.
+  (def overlap? ((a i64) (ab i64) (b i64) (bb i64)) -> bool
+    (and (> ab 0) (> bb 0) (not (fx= a 0)) (not (fx= b 0))
+         (if (<= a b) (< (- b a) ab) (< (- a b) bb))))
+
+  ;; True when two views overlap over the given element counts.
+  (def views-overlap? ((a View) (na i64) (b View) (nb i64)) -> bool
+    (and (view-present a) (view-present b) (> na 0) (> nb 0)
+         (overlap? (view-ptr a) (sat* na (dtype-size (view-dtype a)))
+                   (view-ptr b) (sat* nb (dtype-size (view-dtype b))))))
+
+  ;; Checks written views against every operand. Specs are (list view n) and
+  ;; allow names one (written . read) index pair that may alias exactly.
+  (def disjoint? ((specs any) (written any) (allow any)) -> bool
+    (or (null written)
+        (and (disjoint-one specs (car written) allow 0) (disjoint? specs (cdr written) allow))))
+
+  ;; One written view against the rest.
+  (def- disjoint-one ((specs any) (i i64) (allow any) (j i64)) -> bool
+    (or (fx>= j (len specs))
+        (and (or (fx= i j)
+                 (not (views-overlap? (car (nth i specs)) (cadr (nth i specs))
+                                      (car (nth j specs)) (cadr (nth j specs))))
+                 (and (pairp allow) (fx= i (car allow)) (fx= j (cdr allow))
+                      (fx= (view-ptr (car (nth i specs))) (view-ptr (car (nth j specs))))))
+             (disjoint-one specs i allow (fx+ j 1)))))
+
+  ;; Ceiling division for non-negative values, without a wrap at the top.
+  (def ceil-div ((a i64) (b i64)) -> i64 (if (<= a 0) 0 (+ (/ (- a 1) b) 1)))
+  ;; Grid clamped to a cap.
+  (def clamp-grid ((g i64) (cap i64)) -> i64 (if (> g cap) cap g))
+  ;; Blocks of 256 threads, clamped to cap.
+  (def grid-256 ((n i64) (cap i64)) -> i64 (clamp-grid (ceil-div n 256) cap))
+
+  ;; ---- Bytes, for device descriptors and checkpoint files ----
+
+  ;; n zero bytes.
+  (def bytes-zeros ((n i64)) -> str (if (<= n 0) "" (repeat (sub (bytes-u32 0) 0 1) n)))
+  ;; One byte.
+  (def bytes-u8 ((v i64)) -> str (sub (bytes-u32 (fxand v 255)) 0 1))
+  ;; Bytes off..off+n that exist.
+  (def bytes-slice ((bs str) (off i64) (n i64)) -> str
+    (let ((e (if (< (- (len bs) off) n) (len bs) (+ off n)))) (if (>= off e) "" (sub bs off e))))
+
+  ;; Replaces the bytes at off, growing with zeros when needed.
+  (def splice ((bs str) (off i64) (new str)) -> str
+    (if (fx>= off (len bs)) (cat bs (bytes-zeros (fx- off (len bs))) new)
+      (cat (sub bs 0 off) new (bytes-slice bs (+ off (len new)) (len bs)))))
+
+  ;; Writes a u32 at off.
+  (def put-u32 ((bs str) (off i64) (v any)) -> str (splice bs off (bytes-u32 v)))
+  ;; Writes a u64 at off.
+  (def put-u64 ((bs str) (off i64) (v any)) -> str (splice bs off (bytes-u64 v)))
+  ;; Writes an f32 at off.
+  (def put-f32 ((bs str) (off i64) (v f64)) -> str (put-u32 bs off (f64->f32-bits v)))
+  ;; Four bytes of an f32.
+  (def f32-bytes ((v f64)) -> str (bytes-u32 (f64->f32-bits v)))
+  ;; Byte at off.
+  (def u8-at ((bs str) (off i64)) -> i64 (byte bs off))
+  ;; u16 at off.
+  (def u16-at ((bs str) (off i64)) -> i64 (bytes-u16-at bs off))
+  ;; u32 at off.
+  (def get-u32 ((bs str) (off i64)) -> i64 (bytes-u32-at bs off))
+  ;; u64 at off, a BigInt from 2^60 on.
+  (def get-u64 ((bs str) (off i64)) -> any (bytes-u64-at bs off))
+  ;; f32 at off, widened.
+  (def f32-at ((bs str) (off i64)) -> f64 (f32-bits->f64 (get-u32 bs off)))
+
+  ;; Lowercase hex with an exact width.
+  (def hex-str ((v any) (w i64)) -> str
+    (if (fx= w 0) "" (cat (hex-str (/ v 16) (fx- w 1)) (sub "0123456789abcdef" (mod v 16) (+ (mod v 16) 1)))))
+
+  ;; ---- Small list helpers ----
+
+  ;; First n elements.
+  (def list-take ((xs any) (n i64)) -> any (take-go xs n nil))
+  ;; Tail loop of list-take.
+  (def- take-go ((xs any) (n i64) (acc any)) -> any
+    (if (or (<= n 0) (null xs)) (reverse acc) (take-go (cdr xs) (- n 1) (cons (car xs) acc))))
+  ;; Drops the first n elements.
+  (def list-drop ((xs any) (n i64)) -> any
+    (if (or (<= n 0) (null xs)) xs (list-drop (cdr xs) (- n 1))))
+
+  ;; Replaces index i, growing with pad when needed.
+  (def list-set ((xs any) (i i64) (v any) (pad any)) -> any
+    (cond ((fx= i 0) (cons v (if (null xs) nil (cdr xs))))
+          ((null xs) (cons pad (list-set nil (fx- i 1) v pad)))
+          (t (cons (car xs) (list-set (cdr xs) (fx- i 1) v pad)))))
+
+  ;; Counts elements satisfying f.
+  (def count-if ((xs any) (f any)) -> i64
+    (if (null xs) 0 (+ (if (funcall f (car xs)) 1 0) (count-if (cdr xs) f))))
+  ;; True when some element satisfies f.
+  (def any? ((xs any) (f any)) -> bool
+    (and (not (null xs)) (or (funcall f (car xs)) (any? (cdr xs) f))))
+  ;; True when every element satisfies f.
+  (def all? ((xs any) (f any)) -> bool
+    (or (null xs) (and (funcall f (car xs)) (all? (cdr xs) f))))
+
+  ;; True when a list repeats a value; one map lookup per element.
+  (def dup? ((xs any)) -> bool (dup-go xs (map)))
+  ;; Walks the list with the values seen so far.
+  (def- dup-go ((xs any) (seen any)) -> bool
+    (and (not (null xs)) (or (has seen (car xs)) (dup-go (cdr xs) (put seen (car xs) t)))))
+
+  ;; Ascending merge sort by a numeric key.
+  (def merge-sort ((xs any) (key any)) -> any
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((h (/ (len xs) 2)))
+        (merge-go (merge-sort (list-take xs h) key) (merge-sort (list-drop xs h) key) key nil))))
+
+  ;; Merges two sorted lists.
+  (def- merge-go ((a any) (b any) (key any) (acc any)) -> any
+    (cond ((null a) (append (reverse acc) b))
+          ((null b) (append (reverse acc) a))
+          ((<= (funcall key (car a)) (funcall key (car b))) (merge-go (cdr a) b key (cons (car a) acc)))
+          (t (merge-go a (cdr b) key (cons (car b) acc))))))
