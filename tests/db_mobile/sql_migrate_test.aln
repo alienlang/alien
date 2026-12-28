@@ -535,6 +535,8 @@
                     (cons "SELECT id FROM users WHERE id == 1" 1)
                     (cons "SELECT id FROM users WHERE id BOGUS 1" 1)
                     (cons "SELECT id FROM users WHERE id !> 1" 1)
+                    (cons "SELECTED id FROM users" 1)
+                    (cons "SELECT id FROMX users" 1)
                     ;; 4. Trailing tokens after ';' fail closed with SqlParseErr (1).
                     (cons "SELECT id FROM users; DROP TABLE users" 1)
                     (cons "SELECT id FROM users;;" 1)
