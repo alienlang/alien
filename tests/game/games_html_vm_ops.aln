@@ -1,6 +1,6 @@
 ;;; tests/game/games_html_vm_ops.aln -- Pure-Alien HTML <script type="module"> VM scenario suite
 ;;; replacing tests/web/games_html_vm_shim.mjs. Exercises real generated build/games-site/*/index.html
-;;; scripts (live-remote, 6 sibling games, saucer_breaker, rollback-lab) via tests/web/desktop_e2e_shim.mjs.
+;;; scripts (live-remote, 6 sibling games, saucer_breaker, rollback-lab, and 7 pages without a web core) via tests/web/desktop_e2e_shim.mjs.
 
 (module games_html_vm_ops
   (export run-html-vm-suite)
@@ -118,6 +118,10 @@
         (b/s-push "workers" (b/r "w")))
       (b/jundef)))
 
+  ;; Throw as the real host and frame pacer do when the scenario runs without a web core.
+  (def- need-core () -> (vec any)
+    (b/s-if (b/rp (list "opts" "noCore")) (list (b/s-throw "AlienGames requires a current alien_games_web_core.wasm" "Error"))))
+
   ;; Build FakeHost constructor expression for HTML VM scenarios.
   (def- mk-fake-host-ctor ((noop any)) -> (map str any)
     (b/jfn nil
@@ -129,7 +133,7 @@
         (b/s-set "h" "historyEpoch" 0) (b/s-set "h" "audio" (b/jmap (list (cons "muted" (b/jt)))))
         (b/s-set "h" "lifecycleState" "running") (b/s-set "h" "ovrs" (b/jvec))
         (b/s-set "h" "contract" (b/jmap (list (cons "slots" (b/jfill 16 (b/jmap (list (cons "min" 0) (cons "max" 500) (cons "def" 100))))))))
-        (b/s-set "h" "boot" (b/jafn nil nil (b/jmap (list (cons "tick" 0) (cons "commitSeq" 0)))))
+        (b/s-set "h" "boot" (b/jafn nil (list (need-core)) (b/jmap (list (cons "tick" 0) (cons "commitSeq" 0)))))
         (b/s-set "h" "stepAndRender" (b/jafn (list "_a" "_d" "ovr")
           (list (b/s-if (b/r "ovr") (list (b/s-push (list "h" "ovrs") (b/r "ovr"))))
                 (b/s-set "h" "lastTick" (b/jadd (b/rp (list "h" "lastTick")) 1))
@@ -155,7 +159,8 @@
                                        (b/jmap (list
                                          (cons "id" (b/r "id")) (cons "textContent" "") (cons "value" "")
                                          (cons "hidden" (b/jt)) (cons "innerHTML" "") (cons "className" "")
-                                         (cons "listeners" (b/jmap nil))
+                                         (cons "listeners" (b/jmap nil)) (cons "style" (b/jmap nil))
+                                         (cons "prepend" noop) (cons "childNodes" (b/jvec))
                                          (cons "classList" (b/jmap (list (cons "add" noop) (cons "remove" noop) (cons "toggle" noop))))
                                          (cons "addEventListener" add-l) (cons "appendChild" noop)
                                          (cons "querySelectorAll" (b/jfn (list "s") nil
@@ -241,6 +246,7 @@
                     (cons "addEventListener" noop) (cons "appendChild" noop))))))))
                 (cons "window" (b/jmap (list (cons "addEventListener" noop) (cons "devicePixelRatio" 1)
                                              (cons "location" (b/jmap (list (cons "href" "") (cons "search" "")))))))
+                (cons "location" (b/jmap (list (cons "href" "") (cons "search" ""))))
                 (cons "console" (b/r "console"))
                 (cons "setTimeout" (b/jfn (list "f" "ms")
                   (list (b/s-inc "tid" 1)
@@ -259,7 +265,8 @@
                                 (cons "arrayBuffer" (b/jafn nil (list (b/s-new "ab8" "ArrayBuffer" (list 8))) (b/r "ab8")))))))
                 (cons "Worker" fake-worker-ctor) (cons "AlienGameHost" fake-host-ctor)
                 (cons "FramePacer" (b/jfn nil
-                  (list (b/s-set "$this" "tick" (b/jfn nil nil 16.67))
+                  (list (need-core)
+                        (b/s-set "$this" "tick" (b/jfn nil nil 16.67))
                         (b/s-set "$this" "record" noop)
                         (b/s-set "$this" "formatBadge" (b/jfn nil nil "60 FPS"))) (b/jundef)))
                 (cons "pollGamepadMask" (b/jfn nil nil 0)) (cons "prefersReducedMotion" (b/jfn nil nil (b/jf)))
@@ -591,6 +598,28 @@
                                     (cons "a3" (b/r "a3")) (cons "ep4Eq" (b/r "ep4Eq")) (cons "a4" (b/r "a4")))))))))
       (list sb1 sb2 sb3 sb4 sb5 sb6 sb7 sb8)))
 
+  ;; Load each page without a web core and report the text of its status element.
+  (def- no-core-scenarios ((pages (list (list str)))) -> (list any)
+    (if (null pages)
+      nil
+      (cons (sc-wrap (car (car pages)) (b/jmap (list (cons "noCore" (b/jt)))) (list
+              (b/s-call "stEl" (list "h" "el") (list (car (cdr (car pages)))))
+              (b/s-out "st" (b/rp (list "stEl" "textContent")))))
+            (no-core-scenarios (cdr pages)))))
+
+  ;; Script variable and status element of every page that must name a missing web core.
+  (def- no-core-pages () -> (list (list str))
+    (list (list "h3Body" "status-text") (list "adBody" "status-text") (list "vsBody" "status-text") (list "stBody" "status-pill")
+          (list "prBody" "status-text") (list "tdBody" "statusText") (list "remBody" "agmpStatus")))
+
+  ;; Assert that each page showed the error that names the missing module.
+  (def- verify-no-core ((res (vec any)) (off i64) (pages (list (list str)))) -> bool
+    (or (null pages)
+        (progn
+          (chk (s/contains (j/jget-str (at res off) "st" "") "error: AlienGames requires a current alien_games_web_core.wasm")
+               (cat (car (car pages)) " hides a missing web core: " (j/encode (at res off))))
+          (verify-no-core res (fx+ off 1) (cdr pages)))))
+
   ;; Assert all 10 live-remote results at res[0..9].
   (def- verify-remote ((res (vec any))) -> bool
     (let ((r0 (at res 0)) (r1 (at res 1)) (r2 (at res 2)) (r3 (at res 3)) (r4 (at res 4))
@@ -759,11 +788,15 @@
            (pr (load-page-body "build/games-site/plasma_rift/index.html" "plasma_rift"))
            (h3 (load-page-body "build/games-site/hyperion_3d/index.html" "hyperion_3d"))
            (sb (load-page-body "build/games-site/saucer_breaker/index.html" "saucer_breaker"))
+           (ad (load-page-body "build/games-site/aether_drift_3d/index.html" "aether_drift_3d"))
+           (vs (load-page-body "build/games-site/void_sentinel_3d/index.html" "void_sentinel_3d"))
+           (st (load-page-body "build/games-site/studio/index.html" "studio"))
            (init-steps (append (html-vm-init-steps)
              (list (b/s-let "remBody" (cdr rem)) (b/s-let "kdBody" (cdr kd))
                    (b/s-let "ndBody" (cdr nd)) (b/s-let "sgBody" (cdr sg))
                    (b/s-let "tdBody" (cdr td)) (b/s-let "prBody" (cdr pr))
-                   (b/s-let "h3Body" (cdr h3)) (b/s-let "sbBody" (cdr sb)))))
+                   (b/s-let "h3Body" (cdr h3)) (b/s-let "sbBody" (cdr sb))
+                   (b/s-let "adBody" (cdr ad)) (b/s-let "vsBody" (cdr vs)) (b/s-let "stBody" (cdr st)))))
            (seq-blocks (append (remote-scenarios)
              (append (sibling-scenarios "kdBody" "btnAgmpApply" "agmpMs" "agmpStatus" nil (extract-first-preset (car kd) "kepler_dash"))
              (append (sibling-scenarios "ndBody" "btnAgmpApply" "agmpMs" "agmpStatus" nil (extract-first-preset (car nd) "nebula_drop"))
@@ -771,7 +804,7 @@
              (append (sibling-scenarios "tdBody" "btnApply" "agmpMs" "agmpStatus" t (extract-first-preset (car td) "titan_defense"))
              (append (sibling-scenarios "prBody" "btn-apply" "agmp-ms" "agmp-status" t (extract-first-preset (car pr) "plasma_rift"))
              (append (sibling-scenarios "h3Body" "btn-apply" "agmp-ms" "agmp-status" t (extract-first-preset (car h3) "hyperion_3d"))
-                     (sb-scenarios)))))))))
+                     (append (sb-scenarios) (no-core-scenarios (no-core-pages)))))))))))
            (res (b/run-seq node-bin init-steps seq-blocks "games-html-vm")))
       (verify-remote res)
       (let* ((o1 (verify-sibling res 10 "kepler_dash" nil))
@@ -781,6 +814,7 @@
              (o5 (verify-sibling res o4 "plasma_rift" t))
              (o6 (verify-sibling res o5 "hyperion_3d" t)))
         (verify-sb res o6)
+        (verify-no-core res (fx+ o6 8) (no-core-pages))
         (run-rollback-lab node-bin)
-        (print "[PASS] html-vm: 9 game/remote/rollback-lab HTML <script type=module> handshake/watchdog/reset scenarios")
+        (print "[PASS] html-vm: 9 game/remote/rollback-lab HTML <script type=module> handshake/watchdog/reset scenarios + 7 pages name a missing web core")
         t))))

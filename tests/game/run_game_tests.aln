@@ -2,7 +2,8 @@
 ;;; tests/game/run_game_tests.aln -- Consolidated AlienGames Wave 1 test runner (`make test-game`).
 ;;; 1. Compiles and runs pure suites at -O2 by default (ALIEN_GAME_OPT=-O1 for parity checks).
 ;;; 2. Builds build/games-site via tools/scripts/build-games-site.aln (zero-import Wasm32).
-;;; 3. Runs pure-Alien static/CLI/JNI/mobile-obj suite (test_games_web_static.aln),
+;;; 3. Runs pure-Alien static/CLI/JNI/mobile-obj suite (test_games_web_static.aln), web host kernel goldens
+;;;    (test_web_kernels.aln),
 ;;;    AGMP auditor & 2000-case diff oracle (test_games_agmp_auditor.aln), and
 ;;;    headless Wasm32 E2E suite (test_games_wasm_e2e.aln) + SIMD decoder suite.
 ;;; 4. Runs the Android and iOS native host parity and mutation suites (native_host/{native_host,apple_host}_test.aln).
@@ -145,6 +146,7 @@
       (print (trim (at rsite 1))))
     (let* ((node-bin (sh/which "node"))
            (r5 (run-aln-script alien-run "tests/game/test_games_web_static.aln"))
+           (r5b (run-aln-script alien-run "tests/game/test_web_kernels.aln"))
            (r6 (run-aln-script alien-run "tests/game/test_games_agmp_auditor.aln"))
            (r7 (run-aln-script alien-run "tests/game/test_games_wasm_e2e.aln"))
            (r15 (run-aln-script alien-run "tests/game/test_games_v10_wasm_simd.aln"))
@@ -157,9 +159,9 @@
            (ok-skip-chk (and (has-skip-marker? "" "[SKIP] stderr-only notice")
                              (has-skip-marker? "[PASS] ok\n[SKIP] line2" "")
                              (not (has-skip-marker? "[PASS] mentions [SKIP] inline" ""))))
-           (any-skip (or (cdr r5) (cdr r6) (cdr r7) (cdr r15) (cdr r16) (cdr r17) (cdr r18) (cdr r19) (cdr r20) (cdr r21))))
+           (any-skip (or (cdr r5) (cdr r5b) (cdr r6) (cdr r7) (cdr r15) (cdr r16) (cdr r17) (cdr r18) (cdr r19) (cdr r20) (cdr r21))))
       (if (and hud ok1 ok-replay ok2 ok3 ok3b ok3c ok3d ok3e ok3f ok3g ok3h ok3i ok3j ok3k ok3l ok3m ok4 ok-skip-chk
-               (car r5) (car r6) (car r7) (car r15) (car r16) (car r17) (car r18) (car r19) (car r20) (car r21))
+               (car r5) (car r5b) (car r6) (car r7) (car r15) (car r16) (car r17) (car r18) (car r19) (car r20) (car r21))
         (progn (print (if any-skip "[PASS-WITH-SKIPS] test-game: AlienGames suites green (optional runtime skipped)"
                         "[PASS] test-game: all AlienGames suites green")) 0)
         1))))

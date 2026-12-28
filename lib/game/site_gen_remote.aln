@@ -164,7 +164,7 @@
          "      }\n"
          "      requestAnimationFrame(tick);\n"
          "    }\n"
-         "    main();\n"
+         "    main().catch((e) => { agmpStatus.textContent = `Load error: ${e.message || e}`; });\n"
          "  </script>\n"
          "</body>\n"
          "</html>\n"))

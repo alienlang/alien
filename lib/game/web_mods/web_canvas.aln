@@ -1,0 +1,352 @@
+;;; lib/game/web_mods/web_canvas.aln -- Zero-GC Canvas2D display-list planner for AGDL v1 frames (AlienGames web host).
+;;; It owns every drawing decision of the Canvas2D renderer, the HUD and event overlay above WebGL2 and the
+;;; ghost overlay: record order, finiteness checks, clamps, colors, stars and sprites. The JS shell only
+;;; replays the list on a 2D context.
+;;;
+;;; Scratch layout (bytes from sc): record offsets in draw order [0, 262144), radix counters [262144, 263168),
+;;; state words [263168, 263232), display list [263232, 328768). State words: 0 next record, 1 record count,
+;;; 2 has-theme, 3 theme top, 4 theme bottom.
+;;; The list is f64 slots. Each entry is a header, 16 * op + argument count, and its arguments. Ops 0-14 are the
+;;; context methods beginPath closePath fill stroke save restore rotate moveTo lineTo translate rect fillRect
+;;; strokeRect arc ellipse. The others are 15 color (stroke?, rgba, alpha, decimals), 16 line width, 17 additive
+;;; blend on or off, 18 linear and 19 radial gradient fill (geometry, two rgba stops), 20 rounded rect,
+;;; 21 font (HUD?, size, align), 22 text (byte offset, length, x, y), 23 sound (id, pitch, gain, pan), 24 buzz (ms),
+;;; 25 closed triangle path (three points).
+
+(module game.web_canvas
+  (import game.web_core :as wc)
+  (import game.web_mem :only (ru wi wd rf zero-words fin? fmin fmax js-fmod chan))
+  (export cv-plan cv-next)
+
+  ;; -- Draw order: opaque z16 > 0 triangle batches sort far-to-near, everything else keeps stream order --
+
+  ;; Canvas2D depth key of the op=5 record at off: 65535 - z16, so ascending order is far-to-near.
+  (def- key ((p int) (off i64)) -> i64 !ffi
+    (fx- 65535 (fxand (fxshr (ru p off) 16) 65535)))
+
+  ;; Byte offset of radix digit counter for record offset v (counters live at sc + 262144).
+  (def- ctr ((p int) (v i64) (sh i64)) -> i64 !ffi
+    (fx+ 262144 (fxshl (fxand (fxshr (key p v) sh) 255) 2)))
+
+  ;; Histogram radix digits of record offsets sc[src + 4k] for k in [k, n).
+  (def- hist ((p int) (sc int) (src i64) (k i64) (n i64) (sh i64)) -> i64 !ffi
+    (if (fx>= k n)
+      0
+      (let ((co (ctr p (ru sc (fx+ src (fxshl k 2))) sh)))
+        (wi sc co (fx+ (ru sc co) 1))
+        (hist p sc src (fx+ k 1) n sh))))
+
+  ;; Exclusive prefix sum over the 256 radix counters.
+  (def- prefix ((sc int) (b i64) (s i64)) -> i64 !ffi
+    (if (fx>= b 256)
+      0
+      (let* ((co (fx+ 262144 (fxshl b 2))) (c (ru sc co)))
+        (wi sc co s)
+        (prefix sc (fx+ b 1) (fx+ s c)))))
+
+  ;; Stable scatter of sc[src + 4k] into sc[dst + 4 * slot] by radix digit.
+  (def- scatter ((p int) (sc int) (src i64) (dst i64) (k i64) (n i64) (sh i64)) -> i64 !ffi
+    (if (fx>= k n)
+      0
+      (let* ((v (ru sc (fx+ src (fxshl k 2)))) (co (ctr p v sh)) (pos (ru sc co)))
+        (wi sc (fx+ dst (fxshl pos 2)) v)
+        (wi sc co (fx+ pos 1))
+        (scatter p sc src dst (fx+ k 1) n sh))))
+
+  ;; One stable LSD counting-sort pass over n record offsets on the key byte at shift sh.
+  (def- pass ((p int) (sc int) (src i64) (dst i64) (n i64) (sh i64)) -> i64 !ffi
+    (zero-words sc 262144 263168)
+    (hist p sc src 0 n sh)
+    (prefix sc 0 0)
+    (scatter p sc src dst 0 n sh))
+
+  ;; Shift larger keys right and drop record v into its stable place.
+  (def- ins-shift ((p int) (sc int) (s i64) (j i64) (v i64) (kv i64)) -> i64 !ffi
+    (let ((u (if (fx< j s) 0 (ru sc (fxshl j 2)))))
+      (if (and (fx>= j s) (fx> (key p u) kv))
+        (progn (wi sc (fxshl (fx+ j 1) 2) u) (ins-shift p sc s (fx- j 1) v kv))
+        (wi sc (fxshl (fx+ j 1) 2) v))))
+
+  ;; In-place stable insertion sort of sc[s..e), which avoids clearing 256 radix counters per small run.
+  (def- ins-sort ((p int) (sc int) (s i64) (i i64) (e i64)) -> i64 !ffi
+    (if (fx>= i e)
+      0
+      (let ((v (ru sc (fxshl i 2))))
+        (ins-shift p sc s (fx- i 1) v (key p v))
+        (ins-sort p sc s (fx+ i 1) e))))
+
+  ;; Sort depth batch sc[s..e): insertion sort for <= 64 items, two radix passes above.
+  (def- flush ((p int) (sc int) (s i64) (e i64)) -> i64 !ffi
+    (let ((n (fx- e s)))
+      (cond
+        ((fx< n 2) 0)
+        ((fx<= n 64) (ins-sort p sc s (fx+ s 1) e))
+        (t (progn (pass p sc (fxshl s 2) 131072 n 0)
+                  (pass p sc 131072 (fxshl s 2) n 8))))))
+
+  ;; True when f32 slots k..n of the record at off are all finite.
+  (def- slots-fin? ((p int) (off i64) (k i64) (n i64)) -> bool !ffi
+    (or (fx> k n)
+        (and (wc/wc-f32-bits-ok? (ru p (fx+ off (fxshl k 2))) nil) (slots-fin? p off (fx+ k 1) n))))
+
+  ;; Collect record offsets. With sort?, opaque non-additive z16 > 0 triangles batch (non-finite ones draw
+  ;; nothing and keep the batch open) and every other record flushes the batch.
+  (def- plan-loop ((p int) (off i64) (end i64) (rem i64) (sc int) (cnt i64) (rs i64) (sort? bool)) -> i64 !ffi
+    (let* ((hdr (if (fx> (fx+ off 4) end) 0 (ru p off))) (rec (wc/wc-agdl-rec-bytes hdr)))
+      (if (or (fx<= rem 0) (fx<= rec 0) (fx> (fx+ off rec) end))
+        (progn (flush p sc rs cnt) cnt)
+        (let ((batch (and sort? (fx= (fxand hdr 255) 5) (fx> (fxshr hdr 16) 0) (fx= (fxand hdr 256) 0))))
+          (if (and batch (not (slots-fin? p off 1 6)))
+            (plan-loop p (fx+ off rec) end (fx- rem 1) sc cnt rs sort?)
+            (let ((keep (and batch (fx>= (fxand (ru p (fx+ off 28)) 255) 252))))
+              (if keep 0 (flush p sc rs cnt))
+              (wi sc (fxshl cnt 2) off)
+              (plan-loop p (fx+ off rec) end (fx- rem 1) sc (fx+ cnt 1) (if keep rs (fx+ cnt 1)) sort?)))))))
+
+  ;; Plan the first cc records of the AGDL v1 frame p[0..n); mode is 0 full frame, 1 HUD and events, 2 ghost.
+  ;; Returns the record count.
+  (def cv-plan ((p int) (n i64) (cc i64) (mode i64) (sc int)) -> i64 !ffi
+    (if (or (fx< n 40) (fx> n 262144) (ffi-ptr-null? p) (ffi-ptr-null? sc))
+      0
+      (let ((cnt (plan-loop p 40 n cc sc 0 0 (fx= mode 0))))
+        (zero-words sc 263168 263232)
+        (wi sc 263172 cnt)
+        cnt)))
+
+  ;; -- Display-list entries. Each writes at offset o and returns the offset after the entry. --
+
+  ;; Header slot of an entry with argc arguments.
+  (def- hdr ((sc int) (o i64) (op i64) (argc i64)) -> i64 !ffi
+    (wd sc o (f64 (fx+ (fxshl op 4) argc))))
+
+  ;; Entry without arguments.
+  (def- e0 ((sc int) (o i64) (op i64)) -> i64 !ffi
+    (hdr sc o op 0))
+
+  ;; Entry with one argument.
+  (def- e1 ((sc int) (o i64) (op i64) (a f64)) -> i64 !ffi
+    (wd sc (hdr sc o op 1) a))
+
+  ;; Two bare argument slots.
+  (def- d2 ((sc int) (o i64) (a f64) (b f64)) -> i64 !ffi
+    (wd sc (wd sc o a) b))
+
+  ;; Entry with two arguments.
+  (def- e2 ((sc int) (o i64) (op i64) (a f64) (b f64)) -> i64 !ffi
+    (d2 sc (hdr sc o op 2) a b))
+
+  ;; Entry with four arguments.
+  (def- e4 ((sc int) (o i64) (op i64) (a f64) (b f64) (c f64) (d f64)) -> i64 !ffi
+    (d2 sc (d2 sc (hdr sc o op 4) a b) c d))
+
+  ;; Color entry with an explicit alpha; decimals is the precision the CSS string keeps.
+  (def- tone ((sc int) (o i64) (stroke f64) (rgba i64) (alpha f64) (decimals f64)) -> i64 !ffi
+    (e4 sc o 15 stroke (f64 rgba) alpha decimals))
+
+  ;; Color entry from a packed RGBA word.
+  (def- color ((sc int) (o i64) (stroke f64) (rgba i64)) -> i64 !ffi
+    (tone sc o stroke rgba (chan rgba 0) 3.0))
+
+  ;; Full circle of radius r around (x, y).
+  (def- arc ((sc int) (o i64) (x f64) (y f64) (r f64)) -> i64 !ffi
+    (d2 sc (wd sc (d2 sc (hdr sc o 13 5) x y) r) 0.0 6.283185307179586))
+
+  ;; Unrotated ellipse centred on x = 0 from angle a0 to 2 pi.
+  (def- oval ((sc int) (o i64) (y f64) (rx f64) (ry f64) (a0 f64)) -> i64 !ffi
+    (d2 sc (wd sc (d2 sc (d2 sc (hdr sc o 14 7) 0.0 y) rx ry) 0.0) a0 6.283185307179586))
+
+  ;; Radial gradient fill between circles (x, y0, r0) and (x, y1, r1).
+  (def- glow ((sc int) (o i64) (x f64) (y0 f64) (r0 f64) (y1 f64) (r1 f64) (c0 i64) (c1 i64)) -> i64 !ffi
+    (let* ((a (wd sc (d2 sc (hdr sc o 19 8) x y0) r0)) (b (wd sc (d2 sc a x y1) r1)))
+      (d2 sc b (f64 c0) (f64 c1))))
+
+  ;; Fill the current path when the color is visible.
+  (def- paint-fill ((sc int) (o i64) (rgba i64)) -> i64 !ffi
+    (if (fx= (fxand rgba 255) 0) o (e0 sc (color sc o 0.0 rgba) 2)))
+
+  ;; Outline the current path 1.25 px wide when the color is visible.
+  (def- paint-edge ((sc int) (o i64) (rgba i64)) -> i64 !ffi
+    (if (fx= (fxand rgba 255) 0) o (e0 sc (e1 sc (color sc o 1.0 rgba) 16 1.25) 3)))
+
+  ;; Additive blending before (on = 1.0) or after (on = 0.0) a record with flag bit 0.
+  (def- blend ((sc int) (o i64) (add i64) (on f64)) -> i64 !ffi
+    (if (fx= (fxand add 1) 0) o (e1 sc o 17 on)))
+
+  ;; -- Records of the full frame. Payload slot k of the record at off sits at off + 4k. --
+
+  ;; Payload slot k as a float.
+  (def- sl ((p int) (off i64) (k i64)) -> f64 !ffi
+    (rf p (fx+ off (fxshl k 2))))
+
+  ;; Payload slot k as a 32-bit word (a color, mostly).
+  (def- cw ((p int) (off i64) (k i64)) -> i64 !ffi
+    (ru p (fx+ off (fxshl k 2))))
+
+  ;; op=1 clear: the theme gradient of an earlier op=12 record, or the flat color.
+  (def- do-clear ((p int) (off i64) (sc int) (o i64) (vw i64) (vh i64)) -> i64 !ffi
+    (e4 sc
+        (if (fx= (ru sc 263176) 0)
+          (color sc o 0.0 (cw p off 1))
+          (d2 sc (wd sc (hdr sc o 18 3) (f64 vh)) (f64 (ru sc 263180)) (f64 (ru sc 263184))))
+        11 0.0 0.0 (f64 vw) (f64 vh)))
+
+  ;; op=2 rectangle with corner radius b / 16.
+  (def- do-rect ((p int) (off i64) (b i64) (sc int) (o i64)) -> i64 !ffi
+    (let* ((x (sl p off 1)) (y (sl p off 2)) (w (sl p off 3)) (h (sl p off 4))
+           (o1 (e0 sc o 0))
+           (o2 (if (and (fx> b 0) (f64> w 0.0) (f64> h 0.0))
+                 (wd sc (d2 sc (d2 sc (hdr sc o1 20 5) x y) w h)
+                     (fmin (f64/ (f64 b) 16.0) (fmin (f64* w 0.5) (f64* h 0.5))))
+                 (e4 sc o1 10 x y (fmax w 0.0) (fmax h 0.0)))))
+      (paint-edge sc (paint-fill sc o2 (cw p off 5)) (cw p off 6))))
+
+  ;; op=3 disc.
+  (def- do-disc ((p int) (off i64) (add i64) (sc int) (o i64)) -> i64 !ffi
+    (let* ((o1 (e0 sc (blend sc o add 1.0) 0))
+           (o2 (arc sc o1 (sl p off 1) (sl p off 2) (fmax 0.5 (sl p off 3)))))
+      (blend sc (paint-edge sc (paint-fill sc o2 (cw p off 4)) (cw p off 5)) add 0.0)))
+
+  ;; op=4 line.
+  (def- do-line ((p int) (off i64) (add i64) (sc int) (o i64)) -> i64 !ffi
+    (let* ((o1 (e0 sc (blend sc o add 1.0) 0))
+           (o2 (e2 sc o1 7 (sl p off 1) (sl p off 2)))
+           (o3 (e1 sc (e2 sc o2 8 (sl p off 3) (sl p off 4)) 16 (fmax 0.5 (sl p off 5)))))
+      (blend sc (e0 sc (color sc o3 1.0 (cw p off 6)) 3) add 0.0)))
+
+  ;; Closed triangle path through slots 1-6.
+  (def- tri-path ((p int) (off i64) (sc int) (o i64)) -> i64 !ffi
+    (let* ((o1 (d2 sc (hdr sc o 25 6) (sl p off 1) (sl p off 2))))
+      (d2 sc (d2 sc o1 (sl p off 3) (sl p off 4)) (sl p off 5) (sl p off 6))))
+
+  ;; op=5 triangle.
+  (def- do-tri ((p int) (off i64) (add i64) (sc int) (o i64)) -> i64 !ffi
+    (let ((o1 (tri-path p off sc (blend sc o add 1.0))))
+      (blend sc (e0 sc (color sc o1 0.0 (cw p off 7)) 2) add 0.0)))
+
+  ;; Text entry of the op=6 record at off, moved by (dx, dy).
+  (def- text-at ((p int) (off i64) (b i64) (sc int) (o i64) (dx f64) (dy f64)) -> i64 !ffi
+    (e4 sc o 22 (f64 (fx+ off 24)) (f64 b) (f64+ (sl p off 1) dx) (f64+ (sl p off 2) dy)))
+
+  ;; Font entry; the shell picks the family and baseline from the HUD flag.
+  (def- font ((sc int) (o i64) (hud f64) (size f64) (align i64)) -> i64 !ffi
+    (wd sc (d2 sc (hdr sc o 21 3) hud size) (f64 align)))
+
+  ;; op=6 label of the full frame.
+  (def- do-text ((p int) (off i64) (a i64) (b i64) (sc int) (o i64)) -> i64 !ffi
+    (let ((o1 (font sc o 0.0 (fmax 9.0 (fmin 256.0 (sl p off 3))) a)))
+      (text-at p off b sc (color sc o1 0.0 (cw p off 4)) 0.0 0.0)))
+
+  ;; op=6 label of the HUD overlay with a drop shadow.
+  (def- do-hud-text ((p int) (off i64) (a i64) (b i64) (sc int) (o i64)) -> i64 !ffi
+    (let* ((size (sl p off 3))
+           (o1 (font sc o 1.0 (if (fin? size) (fmax 8.0 (fmin 256.0 size)) 12.0) a))
+           (o2 (text-at p off b sc (tone sc o1 0.0 67637760 0.65 2.0) 1.0 1.5)))
+      (text-at p off b sc (color sc o2 0.0 (cw p off 4)) 0.0 0.0)))
+
+  ;; One 32-bit xorshift step.
+  (def- xorshift ((s i64)) -> i64
+    (let* ((a (fxxor s (fxand (fxshl s 13) 4294967295))) (b (fxxor a (fxshr a 17))))
+      (fxxor b (fxand (fxshl b 5) 4294967295))))
+
+  ;; op=7 starfield: stars k..n from the xorshift seed; every fourth star takes the record tint.
+  (def- do-stars ((p int) (off i64) (k i64) (n i64) (s i64) (sc int) (o i64) (vw i64) (vh i64)) -> i64 !ffi
+    (if (fx>= k n)
+      o
+      (let* ((s1 (xorshift s)) (s2 (xorshift s1))
+             (d (f64+ 0.35 (f64* (chan s2 0) 0.95)))
+             (sy (js-fmod (f64+ (f64* (f64/ (f64 (fxand (fxshr s2 8) 65535)) 65536.0) (f64 vh))
+                                (f64* (f64* (sl p off 2) d) (sl p off 3)))
+                          (f64 vh)))
+             (size (if (f64> d 1.0) 1.8 1.1))
+             (o1 (if (fx= (fxand k 3) 0)
+                   (tone sc o 0.0 (cw p off 4) (f64+ 0.35 (f64* d 0.35)) 2.0)
+                   (tone sc o 0.0 3707305728 (f64+ 0.2 (f64* d 0.45)) 2.0))))
+        (do-stars p off (fx+ k 1) n s2 sc
+                  (e4 sc o1 11 (f64* (f64/ (f64 (fxand s1 65535)) 65536.0) (f64 vw))
+                      (if (f64< sy 0.0) (f64+ sy (f64 vh)) sy) size size)
+                  vw vh))))
+
+  ;; op=8 radial glow disc.
+  (def- do-ring ((p int) (off i64) (sc int) (o i64)) -> i64 !ffi
+    (let* ((x (sl p off 1)) (y (sl p off 2)) (rin (fmax 0.5 (sl p off 3))) (rout (fmax (f64+ rin 0.5) (sl p off 4))))
+      (e0 sc (arc sc (e0 sc (glow sc o x y (f64* rin 0.25) y rout (cw p off 5) (cw p off 6)) 0) x y rout) 2)))
+
+  ;; Five running lights of the op=9 saucer at x = w * (-0.34 + 0.17k).
+  (def- lights ((sc int) (o i64) (w f64) (k i64)) -> i64 !ffi
+    (if (fx>= k 5)
+      o
+      (let ((x (cond ((fx= k 0) -0.34) ((fx= k 1) -0.17) ((fx= k 2) 0.0) ((fx= k 3) 0.17) (t 0.34))))
+        (lights sc (e0 sc (arc sc (e0 sc o 0) (f64* w x) 2.0 2.1) 2) w (fx+ k 1)))))
+
+  ;; op=9 saucer sprite: engine glow, hull, dome and lights in the rotated local frame.
+  (def- do-saucer ((p int) (off i64) (sc int) (o i64)) -> i64 !ffi
+    (let* ((w (sl p off 3)) (h (sl p off 4)) (rot (sl p off 5)) (tint (fxand (cw p off 7) 4294967040))
+           (o1 (e2 sc (e0 sc o 4) 9 (sl p off 1) (sl p off 2)))
+           (o2 (if (f64= rot 0.0) o1 (e1 sc o1 6 rot)))
+           (o3 (glow sc o2 0.0 (f64* h 0.3) (fmin 2.0 (f64* w 0.2)) (f64* h 0.45) (fmax 0.5 (f64* w 0.42))
+                     (fx+ tint 180) 0))
+           (o4 (e0 sc (oval sc (e0 sc o3 0) (f64* h 0.32) (f64* w 0.44) (f64* h 0.45) 0.0) 2))
+           (o5 (e0 sc (color sc (oval sc (e0 sc o4 0) 2.0 (f64* w 0.5) (f64* h 0.42) 0.0) 0.0 287452415) 2))
+           (o6 (e0 sc (color sc (e1 sc o5 16 2.0) 1.0 (cw p off 6)) 3))
+           (o7 (oval sc (e0 sc o6 0) -3.0 (f64* w 0.23) (f64* h 0.36) 3.141592653589793))
+           (o8 (color sc (e0 sc (color sc o7 0.0 (fx+ tint 200)) 2) 0.0 4294967295)))
+      (e0 sc (lights sc o8 w 0) 5)))
+
+  ;; op=10 sound and op=11 buzz events; the shell drops them when the commit was already played.
+  (def- do-event ((p int) (off i64) (op i64) (a i64) (b i64) (sc int) (o i64) (most i64)) -> i64 !ffi
+    (if (fx= op 10)
+      (e4 sc o 23 (f64 a) (sl p off 1) (sl p off 2) (sl p off 3))
+      (e1 sc o 24 (f64 (if (fx< b 4) 4 (if (fx> b most) most b))))))
+
+  ;; One record of the full Canvas2D frame.
+  (def- full-rec ((p int) (off i64) (op i64) (a i64) (b i64) (sc int) (o i64) (vw i64) (vh i64)) -> i64 !ffi
+    (cond
+      ((fx= op 1) (do-clear p off sc o vw vh))
+      ((fx= op 2) (if (slots-fin? p off 1 4) (do-rect p off b sc o) o))
+      ((fx= op 3) (if (slots-fin? p off 1 3) (do-disc p off a sc o) o))
+      ((fx= op 4) (if (slots-fin? p off 1 5) (do-line p off a sc o) o))
+      ((fx= op 5) (if (slots-fin? p off 1 6) (do-tri p off a sc o) o))
+      ((fx= op 6) (if (slots-fin? p off 1 3) (do-text p off a b sc o) o))
+      ((fx= op 7) (if (and (fx> vw 0) (fx> vh 0) (slots-fin? p off 2 3))
+                    (let ((seed (cw p off 1)))
+                      (do-stars p off 0 (if (fx> b 256) 256 b) (if (fx= seed 0) 324508639 seed) sc o vw vh))
+                    o))
+      ((fx= op 8) (if (slots-fin? p off 1 4) (do-ring p off sc o) o))
+      ((fx= op 9) (if (and (slots-fin? p off 1 5) (f64> (sl p off 3) 0.0) (f64> (sl p off 4) 0.0))
+                    (do-saucer p off sc o)
+                    o))
+      ((fx= op 12) (progn (wi sc 263176 1) (wi sc 263180 (cw p off 1)) (wi sc 263184 (cw p off 2)) o))
+      (t (do-event p off op a b sc o 60))))
+
+  ;; One record of the ghost overlay: outlines of mid-size discs, triangles and saucers.
+  (def- ghost-rec ((p int) (off i64) (op i64) (sc int) (o i64)) -> i64 !ffi
+    (cond
+      ((fx= op 3) (let ((r (sl p off 3)))
+                    (if (and (not (f64< r 6.0)) (not (f64> r 26.0)) (f64= r r))
+                      (e0 sc (arc sc (e0 sc o 0) (sl p off 1) (sl p off 2) r) 3)
+                      o)))
+      ((fx= op 5) (e0 sc (tri-path p off sc o) 3))
+      ((fx= op 9) (let ((w (sl p off 3)) (h (sl p off 4)))
+                    (e4 sc o 12 (f64- (sl p off 1) (f64* w 0.5)) (f64- (sl p off 2) (f64* h 0.5)) w h)))
+      (t o)))
+
+  ;; Emit records until the list has no room for the largest one (256 stars, 20480 bytes) or the plan ends.
+  (def- emit-loop ((p int) (sc int) (mode i64) (vw i64) (vh i64) (i i64) (o i64)) -> i64 !ffi
+    (if (or (fx>= i (ru sc 263172)) (fx> o 308000))
+      (progn (wi sc 263168 i) (fxshr (fx- o 263232) 3))
+      (let* ((off (ru sc (fxshl i 2))) (h (ru p off)) (op (fxand h 255)) (a (fxand (fxshr h 8) 255)) (b (fxshr h 16)))
+        (emit-loop p sc mode vw vh (fx+ i 1)
+                   (cond
+                     ((fx= mode 0) (full-rec p off op a b sc o vw vh))
+                     ((fx= mode 2) (ghost-rec p off op sc o))
+                     ((fx= op 6) (if (slots-fin? p off 1 2) (do-hud-text p off a b sc o) o))
+                     ((or (fx= op 10) (fx= op 11)) (do-event p off op a b sc o 80))
+                     (t o))))))
+
+  ;; Write the next part of the planned display list and return its slot count, 0 once everything is out.
+  (def cv-next ((p int) (sc int) (mode i64) (vw i64) (vh i64)) -> i64 !ffi
+    (let* ((i (ru sc 263168)) (n (ru sc 263172))
+           (o (if (and (fx= mode 2) (fx= i 0) (fx> n 0))
+                (e1 sc (color sc 263232 1.0 951974143) 16 1.6)
+                263232)))
+      (emit-loop p sc mode vw vh i o))))

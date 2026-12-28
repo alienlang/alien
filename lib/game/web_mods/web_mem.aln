@@ -1,0 +1,76 @@
+;;; lib/game/web_mods/web_mem.aln -- Zero-GC linear memory words and exact JS float rules shared by the web host kernels.
+;;; Each accessor is the single FFI site of its kind, which keeps the Wasm32 core compact.
+
+(module game.web_mem
+  (export ru wi wf wd rd rf zero-words fin? fmin fmax js-round js-fmod chan)
+
+  ;; Load unsigned 32-bit little-endian word at p[o..o+4).
+  (def ru ((p int) (o i64)) -> i64 !ffi
+    (ffi-read-u32 p o))
+
+  ;; Store the low 32 bits of v at out[o..o+4).
+  (def wi ((out int) (o i64) (v i64)) -> i64 !ffi
+    (ffi-write-i32 out o v)
+    0)
+
+  ;; Store f64 v rounded to binary32 at out[o..o+4).
+  (def wf ((out int) (o i64) (v f64)) -> i64 !ffi
+    (ffi-write-f32 out o v)
+    0)
+
+  ;; Store f64 v at out[o..o+8) and return the offset after it.
+  (def wd ((out int) (o i64) (v f64)) -> i64 !ffi
+    (ffi-write-f64 out o v)
+    (fx+ o 8))
+
+  ;; Load f64 at p[o..o+8).
+  (def rd ((p int) (o i64)) -> f64 !ffi
+    (ffi-read-f64 p o))
+
+  ;; Read IEEE-754 binary32 at p[o..o+4) promoted exactly to f64.
+  (def rf ((p int) (o i64)) -> f64 !ffi
+    (f32-bits->f64 (ru p o)))
+
+  ;; Zero 32-bit words out[o..e) (a tail loop: ffi-memset pulls ~5 KB of Wasm32 runtime support).
+  (def zero-words ((out int) (o i64) (e i64)) -> i64 !ffi
+    (if (fx>= o e) 0 (progn (wi out o 0) (zero-words out (fx+ o 4) e))))
+
+  ;; True when x is neither NaN nor +/-Infinity (JS Number.isFinite).
+  (def fin? ((x f64)) -> bool
+    (f64= (f64- x x) 0.0))
+
+  ;; Smaller of two finite values.
+  (def fmin ((a f64) (b f64)) -> f64
+    (f64* 1.0 (if (f64< a b) a b)))
+
+  ;; Larger of two finite values.
+  (def fmax ((a f64) (b f64)) -> f64
+    (f64* 1.0 (if (f64> a b) a b)))
+
+  ;; JS Math.round: nearest integer with halves toward +Infinity.
+  (def js-round ((x f64)) -> f64
+    (let ((f (f64-floor x)))
+      (if (f64< (f64- x f) 0.5) f (f64+ f 1.0))))
+
+  ;; Exact |x| mod y for finite x >= y >= 1 via descending power-of-two subtraction (Sterbenz-exact).
+  (def- fmod-down ((ax f64) (d f64) (y f64)) -> f64
+    (if (f64< d y)
+      (f64* 1.0 ax)
+      (fmod-down (if (f64< ax d) ax (f64- ax d)) (f64* d 0.5) y)))
+
+  ;; Largest y * 2^k <= ax used to seed fmod-down.
+  (def- fmod-top ((ax f64) (d f64)) -> f64
+    (if (f64> (f64* d 2.0) ax) (f64* 1.0 d) (fmod-top ax (f64* d 2.0))))
+
+  ;; Exact JS (x % y) for integer-valued y >= 1 (result keeps the sign of x, -0 preserved).
+  (def js-fmod ((x f64) (y f64)) -> f64
+    (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (cond
+        ((not (fin? x)) (f64- x x))
+        ((f64< ax y) (f64* 1.0 x))
+        (t (let ((r (fmod-down ax (fmod-top ax y) y)))
+             (f64* (if (f64< x 0.0) -1.0 1.0) r))))))
+
+  ;; Byte channel (bits sh..sh+8 of rgba) scaled to [0, 1] exactly as JS ((u >>> sh) & 255) / 255.
+  (def chan ((rgba i64) (sh i64)) -> f64
+    (f64/ (f64 (fxand (fxshr rgba sh) 255)) 255.0)))

@@ -1,7 +1,7 @@
 // ext/game/web/game_render_gl.mjs -- Thin WebGL2 HDR-Bloom + 3D-Triangle + Instanced-SDF & Canvas2D AGDL v1 draw shell.
-// WebGL2 AGDL decoding runs in Pure-Alien alien_games_web_core.wasm (every AlienGame requires Wasm32);
-// when webCore is disabled/unavailable, AlienCompositeRenderer degrades cleanly to Canvas2D with O(n) radix depth sort.
-import { agdlRecBytes, rgbaCss, webCore } from './game_share.mjs';
+// Pure-Alien alien_games_web_core.wasm decodes frames for WebGL2 (lib/game/web_core_wasm.aln) and plans every
+// Canvas2D, HUD and ghost draw call as a display list (lib/game/web_mods/web_canvas.aln). This file only replays them.
+import { rgbaCss, webCore } from './game_share.mjs';
 
 const BG_VS = `#version 300 es
 precision highp float;
@@ -96,43 +96,32 @@ void main(){
 }`;
 
 const MAX_INSTANCES = 8192, FLOATS_PER_INST = 12, MAX_TRI_VERTS = 12288, FLOATS_PER_TRIV = 10;
-// Shared decode scratch sizes (bytes) for ag_wc_gl_decode (2.3 MiB) and ag_wc_c2d_order (263 KiB).
-const GL_SCRATCH_BYTES = 2326656, C2D_SCRATCH_BYTES = 263168, INST_OFF = [65664, 458880], TRI_OFF = [852096, 1343616, 1835136];
-const TD = new TextDecoder(), RADIX_CNT = new Uint32Array(256);
+// Decode scratch bytes of ag_wc_gl_decode (2.3 MiB) and ag_wc_canvas_* (321 KiB, display list at C2D_LIST).
+const GL_SCRATCH_BYTES = 2326656, C2D_SCRATCH_BYTES = 328768, C2D_LIST = 263232;
+const INST_OFF = [65664, 458880], TRI_OFF = [852096, 1343616, 1835136];
+const TD = new TextDecoder();
 const unpackRgba = (u) => [((u >>> 24) & 255) / 255, ((u >>> 16) & 255) / 255, ((u >>> 8) & 255) / 255, (u & 255) / 255];
 let glScratch = 0, c2dScratch = 0;
 
-function eachAgdlRec(dv, end, fn, cc = 1 << 30) {
-  for (let i = 0, off = 40, hdr, rec; i < cc && off + 4 <= end && (rec = agdlRecBytes(hdr = dv.getUint32(off, true))) > 0 && off + rec <= end; i++, off += rec) {
-    fn(off, hdr & 255, (hdr >>> 8) & 255, (hdr >>> 16) & 65535);
-  }
-}
-
-// Snapshot any frame views backed by webCore Wasm memory so memory.grow or bufPtr staging cannot detach or clobber them.
+// Copy a frame view backed by webCore memory, which memory.grow detaches and bufPtr staging overwrites.
 function detachSafeFrame(f) {
-  const b0 = webCore?.ex?.memory?.buffer;
-  if (!f?.dv || !b0) return f;
-  const dA = f.dv.buffer === b0, yA = f.bytes?.buffer === b0;
-  if (!dA && !yA) return f;
-  const dc = dA ? new Uint8Array(f.dv.buffer, f.dv.byteOffset, f.dv.byteLength).slice() : null;
-  const yc = !yA ? f.bytes : (dc && f.bytes.byteOffset === f.dv.byteOffset && f.bytes.byteLength === f.dv.byteLength) ? dc : new Uint8Array(f.bytes.buffer, f.bytes.byteOffset, f.bytes.byteLength).slice();
-  return { ...f, dv: dc ? new DataView(dc.buffer) : f.dv, bytes: yc };
+  if (!f?.dv || f.dv.buffer !== webCore?.ex.memory.buffer) return f;
+  return { ...f, dv: new DataView(f.dv.buffer.slice(f.dv.byteOffset, f.dv.byteOffset + f.dv.byteLength)) };
 }
 
-// Stage frame bytes [0, end) into webCore input slab (pre-copying if dv aliases Wasm memory before growth).
+// Stage frame bytes [0, end) at webCore.bufPtr and return the decode scratch of that path, or 0.
 function wcStage(dv, end, glMode) {
-  const wc = webCore, fn = glMode ? 'ag_wc_gl_decode' : 'ag_wc_c2d_order';
-  if (!wc || typeof wc.ex[fn] !== 'function' || end < 40 || end > wc.bufCap) return 0;
-  let ptr = glMode ? glScratch : (c2dScratch || (glScratch > 0 ? glScratch : 0));
-  if (ptr < 0) return 0;
-  const src = dv.buffer === wc.ex.memory.buffer ? new Uint8Array(dv.buffer, dv.byteOffset, end).slice() : new Uint8Array(dv.buffer, dv.byteOffset, end);
+  const wc = webCore;
+  if (typeof wc?.ex.ag_wc_canvas_next !== 'function' || end < 40 || end > wc.bufCap) return 0;
+  const src = detachSafeFrame({ dv }).dv, need = glMode ? GL_SCRATCH_BYTES : C2D_SCRATCH_BYTES;
+  let ptr = glMode ? glScratch : c2dScratch;
   if (!ptr) {
-    const need = glMode ? GL_SCRATCH_BYTES : C2D_SCRATCH_BYTES, p = wc.ex.alien_wasm_alloc(need) >>> 0;
-    ptr = (p && !(p & 3) && p + need <= wc.ex.memory.buffer.byteLength) ? p : -1;
+    const p = wc.ex.alien_wasm_alloc(need) >>> 0;
+    ptr = (p && !(p & 7) && p + need <= wc.ex.memory.buffer.byteLength) ? p : -1;
     if (glMode) glScratch = ptr; else c2dScratch = ptr;
-    if (ptr < 0) return 0;
   }
-  new Uint8Array(wc.ex.memory.buffer, wc.bufPtr, end).set(src);
+  if (ptr < 0) return 0;
+  new Uint8Array(wc.ex.memory.buffer, wc.bufPtr, end).set(new Uint8Array(src.buffer, src.byteOffset, end));
   return ptr;
 }
 
@@ -367,175 +356,74 @@ export class AlienCompositeRenderer {
     const ctx = this.hudCtx, cw = this.hudCanvas.width, ch = this.hudCanvas.height;
     if (this.usingWebGL2 && this.gl.renderAgdl(frame)) {
       ctx.clearRect(0, 0, cw, ch); ctx.save(); ctx.scale(cw / (frame.vw || 360), ch / (frame.vh || 640));
-      if (ghostFrame?.dv) { ctx.save(); ctx.globalAlpha = 0.36; renderGhostOverlay2D(ctx, ghostFrame); ctx.restore(); }
-      renderAgdlHudAndEvents(ctx, frame, audio, hapticsEnabled, lastSfxCommit); ctx.restore(); return;
+      if (ghostFrame?.dv) { ctx.save(); ctx.globalAlpha = 0.36; replayAgdl(ctx, ghostFrame, GHOST); ctx.restore(); }
+      replayAgdl(ctx, frame, HUD, audio, hapticsEnabled, lastSfxCommit); ctx.restore(); return;
     }
     fallbackRender2D(ctx, frame, audio, hapticsEnabled, lastSfxCommit);
-    if (ghostFrame?.dv) { ctx.save(); ctx.scale(cw / (frame.vw || 360), ch / (frame.vh || 640)); ctx.globalAlpha = 0.36; renderGhostOverlay2D(ctx, ghostFrame); ctx.restore(); }
+    if (ghostFrame?.dv) { ctx.save(); ctx.scale(cw / (frame.vw || 360), ch / (frame.vh || 640)); ctx.globalAlpha = 0.36; replayAgdl(ctx, ghostFrame, GHOST); ctx.restore(); }
   }
   dispose() { this.gl?.dispose(); this.glCanvas?.remove(); this.gl = this.glCanvas = null; }
 }
 
-export function renderAgdlHudAndEvents(ctx, frame, audio = null, hapticsEnabled = true, lastSfxCommit = { seq: -1 }) {
-  const { dv, bytes, totalBytes, commitSeq } = frame, emit = commitSeq !== lastSfxCommit.seq;
-  if (emit) lastSfxCommit.seq = commitSeq;
-  eachAgdlRec(dv, Math.min(totalBytes | 0, dv.byteLength), (off, op, a, b) => {
-    if (op === 6) {
-      const x = dv.getFloat32(off+4,true), y = dv.getFloat32(off+8,true), rs = dv.getFloat32(off+12,true);
-      if (Number.isFinite(x) && Number.isFinite(y)) {
-        const txt = TD.decode(bytes.subarray(off + 24, off + 24 + b));
-        ctx.font = `700 ${(Number.isFinite(rs) ? Math.max(8, Math.min(256, rs)) : 12).toFixed(1)}px "SF Pro Display",-apple-system,system-ui,sans-serif`;
-        ctx.textAlign = a === 1 ? 'center' : a === 2 ? 'right' : 'left'; ctx.textBaseline = 'middle';
-        ctx.fillStyle = 'rgba(4,8,18,0.65)'; ctx.fillText(txt, x + 1, y + 1.5);
-        ctx.fillStyle = rgbaCss(dv.getUint32(off+16,true)); ctx.fillText(txt, x, y);
-      }
-    } else if (op === 10 && emit && audio) {
-      audio.trigger(a, dv.getFloat32(off+4,true), dv.getFloat32(off+8,true), dv.getFloat32(off+12,true));
-    } else if (op === 11 && emit && hapticsEnabled && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-      try { navigator.vibrate(Math.min(80, Math.max(4, b))); } catch (_) {}
-    }
-  });
+// Display-list ops 0-14 are these context methods; lib/game/web_mods/web_canvas.aln documents the rest.
+const CTX_CALLS = ['beginPath', 'closePath', 'fill', 'stroke', 'save', 'restore', 'rotate', 'moveTo', 'lineTo',
+  'translate', 'rect', 'fillRect', 'strokeRect', 'arc', 'ellipse'];
+const FULL = 0, HUD = 1, GHOST = 2, ALIGN = ['left', 'center', 'right'];
+const LIST = new Float64Array(8192); // a copy of the list part being replayed, which memory.grow cannot detach
+
+// Replay list part L. Sound and buzz entries are only added to events: their callbacks may enter the core again.
+function replayList(ctx, L, events) {
+  let blend = '', fill = 0; // fill: list index of the color that fillStyle holds, or 0
+  for (let i = 0, a, op, n; i < L.length; i = a + n) {
+    op = L[i] >> 4; n = L[i] & 15; a = i + 1;
+    if (op < CTX_CALLS.length) {
+      const call = CTX_CALLS[op];
+      if (op === 5) fill = 0;
+      if (n === 0) ctx[call]();
+      else if (n === 1) ctx[call](L[a]);
+      else if (n === 2) ctx[call](L[a], L[a + 1]);
+      else if (n === 4) ctx[call](L[a], L[a + 1], L[a + 2], L[a + 3]);
+      else if (n === 5) ctx[call](L[a], L[a + 1], L[a + 2], L[a + 3], L[a + 4]);
+      else ctx[call](L[a], L[a + 1], L[a + 2], L[a + 3], L[a + 4], L[a + 5], L[a + 6]);
+    } else if (op === 25) {
+      ctx.beginPath(); ctx.moveTo(L[a], L[a + 1]); ctx.lineTo(L[a + 2], L[a + 3]); ctx.lineTo(L[a + 4], L[a + 5]); ctx.closePath();
+    } else if (op === 15) {
+      if (fill && !L[a] && L[fill + 1] === L[a + 1] && L[fill + 2] === L[a + 2] && L[fill + 3] === L[a + 3]) continue;
+      const c = L[a + 1], css = `rgba(${(c >>> 24) & 255},${(c >>> 16) & 255},${(c >>> 8) & 255},${L[a + 2].toFixed(L[a + 3])})`;
+      if (L[a]) ctx.strokeStyle = css; else { ctx.fillStyle = css; fill = a; }
+    } else if (op === 16) ctx.lineWidth = L[a];
+    else if (op === 17) {
+      if (L[a]) { blend = ctx.globalCompositeOperation; ctx.globalCompositeOperation = 'lighter'; } else ctx.globalCompositeOperation = blend;
+    } else if (op === 18 || op === 19) {
+      const g = op === 18 ? ctx.createLinearGradient(0, 0, 0, L[a]) : ctx.createRadialGradient(L[a], L[a + 1], L[a + 2], L[a + 3], L[a + 4], L[a + 5]);
+      g.addColorStop(0, rgbaCss(L[a + n - 2])); g.addColorStop(1, rgbaCss(L[a + n - 1])); ctx.fillStyle = g; fill = 0;
+    } else if (op === 20) {
+      if (typeof ctx.roundRect === 'function') ctx.roundRect(L[a], L[a + 1], L[a + 2], L[a + 3], L[a + 4]);
+      else ctx.rect(L[a], L[a + 1], L[a + 2], L[a + 3]);
+    } else if (op === 21) {
+      ctx.font = L[a] ? `700 ${L[a + 1].toFixed(1)}px "SF Pro Display",-apple-system,system-ui,sans-serif` : `700 ${L[a + 1]}px ui-monospace,SFMono-Regular,Menlo,monospace`;
+      ctx.textAlign = ALIGN[L[a + 2]] || 'left'; ctx.textBaseline = L[a] ? 'middle' : 'alphabetic';
+    } else if (op === 22) ctx.fillText(TD.decode(new Uint8Array(webCore.ex.memory.buffer, webCore.bufPtr + L[a], L[a + 1])), L[a + 2], L[a + 3]);
+    else events?.push(L.slice(a, a + n));
+  }
 }
 
-export function renderGhostOverlay2D(ctx, frame) {
-  const { dv, totalBytes } = frame, end = Math.min(totalBytes | 0, dv.byteLength);
-  ctx.strokeStyle = '#38BDF8'; ctx.fillStyle = 'rgba(56,189,248,0.28)'; ctx.lineWidth = 1.6;
-  eachAgdlRec(dv, end, (off, op) => {
-    if (op === 3) {
-      const r = dv.getFloat32(off+12,true);
-      if (r >= 6 && r <= 26) { ctx.beginPath(); ctx.arc(dv.getFloat32(off+4,true), dv.getFloat32(off+8,true), r, 0, Math.PI*2); ctx.stroke(); }
-    } else if (op === 5) {
-      ctx.beginPath(); ctx.moveTo(dv.getFloat32(off+4,true), dv.getFloat32(off+8,true));
-      ctx.lineTo(dv.getFloat32(off+12,true), dv.getFloat32(off+16,true));
-      ctx.lineTo(dv.getFloat32(off+20,true), dv.getFloat32(off+24,true)); ctx.closePath(); ctx.stroke();
-    } else if (op === 9) {
-      const w = dv.getFloat32(off+12,true), h = dv.getFloat32(off+16,true);
-      ctx.strokeRect(dv.getFloat32(off+4,true) - w*0.5, dv.getFloat32(off+8,true) - h*0.5, w, h);
-    }
-  });
-}
-
-// Canvas2D draw order: stream order with opaque non-additive z16 > 0 triangle batches stably sorted
-// far-to-near (O(n) radix in web_core_wasm.aln, or O(n) 2-pass LSD radix fallback when webCore is absent).
-function canvasOrder(dv, end, cc) {
-  const sc = wcStage(dv, end, false);
-  if (sc) { const n = webCore.ex.ag_wc_c2d_order(webCore.bufPtr, end, cc, sc) >>> 0; return new Uint32Array(webCore.ex.memory.buffer, sc, n).slice(); }
-  const out = [], run = [];
-  const flush = () => {
-    const n = run.length; if (!n) return;
-    if (n <= 64) {
-      for (let i = 1; i < n; i++) { const v = run[i], kv = dv.getUint32(v, true) >>> 16; let j = i - 1; while (j >= 0 && (dv.getUint32(run[j], true) >>> 16) < kv) { run[j + 1] = run[j]; j--; } run[j + 1] = v; }
-      for (let k = 0; k < n; k++) out.push(run[k]);
-    } else {
-      const a = new Uint32Array(run), b = new Uint32Array(n), pass = (src, dst, sh) => {
-        RADIX_CNT.fill(0);
-        for (let i = 0; i < n; i++) RADIX_CNT[((65535 - (dv.getUint32(src[i], true) >>> 16)) >>> sh) & 255]++;
-        for (let i = 0, s = 0; i < 256; i++) { const c = RADIX_CNT[i]; RADIX_CNT[i] = s; s += c; }
-        for (let i = 0; i < n; i++) dst[RADIX_CNT[((65535 - (dv.getUint32(src[i], true) >>> 16)) >>> sh) & 255]++] = src[i];
-      };
-      pass(a, b, 0); pass(b, a, 8);
-      for (let k = 0; k < n; k++) out.push(a[k]);
-    }
-    run.length = 0;
-  };
-  eachAgdlRec(dv, end, (off, op, a, b) => {
-    if (op === 5 && b > 0 && !(a & 1) && [4, 8, 12, 16, 20, 24].some((k) => !Number.isFinite(dv.getFloat32(off + k, true)))) return;
-    if (op === 5 && b > 0 && !(a & 1) && (dv.getUint32(off + 28, true) & 255) >= 252) run.push(off); else { flush(); out.push(off); }
-  }, cc);
-  flush(); return out;
+function replayAgdl(ctx, frame, mode, audio = null, hapticsEnabled = false, lastSfxCommit = { seq: -1 }) {
+  const { dv, cmdCount, vw, vh, commitSeq } = frame, end = Math.min(frame.totalBytes | 0, dv.byteLength), sc = wcStage(dv, end, false);
+  if (!sc) return;
+  const { ex, bufPtr } = webCore, events = commitSeq !== lastSfxCommit.seq ? [] : null;
+  lastSfxCommit.seq = commitSeq;
+  ex.ag_wc_canvas_plan(bufPtr, end, mode === FULL ? cmdCount : 1 << 30, mode, sc);
+  for (let n; (n = ex.ag_wc_canvas_next(bufPtr, sc, mode, vw, vh)) > 0;) {
+    LIST.set(new Float64Array(ex.memory.buffer, sc + C2D_LIST, n));
+    replayList(ctx, LIST.subarray(0, n), events);
+  }
+  for (const e of events ?? []) {
+    if (e.length === 4) audio?.trigger(e[0], e[1], e[2], e[3]);
+    else if (hapticsEnabled) { try { navigator.vibrate(e[0]); } catch (_) {} }
+  }
 }
 
 export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = true, lastSfxCommit = { seq: -1 }) {
-  if (!frame?.dv) return;
-  frame = detachSafeFrame(frame);
-  const { dv, bytes, cmdCount, vw, vh, commitSeq } = frame, end = Math.min(frame.totalBytes | 0, dv.byteLength);
-  if (end < 40) return;
-  const emit = commitSeq !== lastSfxCommit.seq; if (emit) lastSfxCommit.seq = commitSeq;
-  const order = canvasOrder(dv, end, cmdCount > 0 ? Math.min(Math.ceil(cmdCount), 1 << 30) : 0);
-  let themeBg = null, lastCol = -1, lastCss = '';
-  for (let i = 0; i < order.length; i++) {
-    const off = order[i], hdr = dv.getUint32(off, true), op = hdr & 255, a = (hdr >>> 8) & 255, b = (hdr >>> 16) & 65535;
-    if (op === 12) themeBg = { top: rgbaCss(dv.getUint32(off+4,true)), bot: rgbaCss(dv.getUint32(off+8,true)) };
-    else if (op === 1) {
-      if (themeBg) { const g = ctx.createLinearGradient(0,0,0,vh); g.addColorStop(0,themeBg.top); g.addColorStop(1,themeBg.bot); ctx.fillStyle = g; }
-      else ctx.fillStyle = rgbaCss(dv.getUint32(off+4,true));
-      ctx.fillRect(0, 0, vw, vh);
-    } else if (op === 7) {
-      const stars = Math.min(256, b), sy0 = dv.getFloat32(off+8,true), px = dv.getFloat32(off+12,true), tint = dv.getUint32(off+16,true);
-      let s = (dv.getUint32(off+4,true) || 0x13579bdf) >>> 0;
-      if (Number.isFinite(vw) && Number.isFinite(vh) && vw > 0 && vh > 0 && Number.isFinite(sy0) && Number.isFinite(px)) {
-        const tr=(tint>>>24)&255, tg=(tint>>>16)&255, tb=(tint>>>8)&255;
-        for (let k = 0; k < stars; k++) {
-          s^=(s<<13)>>>0; s^=(s>>>17); s^=(s<<5)>>>0; const sx = (s&0xffff)/65536*vw;
-          s^=(s<<13)>>>0; s^=(s>>>17); s^=(s<<5)>>>0; const d = 0.35+((s&255)/255)*0.95, sy = ((((s>>>8)&0xffff)/65536*vh)+sy0*d*px)%vh;
-          ctx.fillStyle = (k&3)===0 ? `rgba(${tr},${tg},${tb},${(0.35+d*0.35).toFixed(2)})` : `rgba(220,248,255,${(0.2+d*0.45).toFixed(2)})`;
-          ctx.fillRect(sx, sy<0?sy+vh:sy, d>1?1.8:1.1, d>1?1.8:1.1);
-        }
-      }
-    } else if (op === 2) {
-      const x=dv.getFloat32(off+4,true), y=dv.getFloat32(off+8,true), w=dv.getFloat32(off+12,true), h=dv.getFloat32(off+16,true);
-      if (Number.isFinite(x)&&Number.isFinite(y)&&Number.isFinite(w)&&Number.isFinite(h)) {
-        const fill=dv.getUint32(off+20,true), st=dv.getUint32(off+24,true), rad=b/16;
-        ctx.beginPath();
-        if (rad>0&&w>0&&h>0&&typeof ctx.roundRect==='function') ctx.roundRect(x,y,w,h,Math.max(0,Math.min(rad,w*0.5,h*0.5)));
-        else ctx.rect(x,y,Math.max(0,w),Math.max(0,h));
-        if (fill&255) { ctx.fillStyle = rgbaCss(fill); ctx.fill(); }
-        if (st&255) { ctx.strokeStyle = rgbaCss(st); ctx.lineWidth = 1.25; ctx.stroke(); }
-      }
-    } else if (op === 3) {
-      const cx=dv.getFloat32(off+4,true), cy=dv.getFloat32(off+8,true), rr=dv.getFloat32(off+12,true);
-      if (Number.isFinite(cx)&&Number.isFinite(cy)&&Number.isFinite(rr)) {
-        const fill=dv.getUint32(off+16,true), st=dv.getUint32(off+20,true), prev=ctx.globalCompositeOperation;
-        if (a&1) ctx.globalCompositeOperation = 'lighter';
-        ctx.beginPath(); ctx.arc(cx,cy,Math.max(0.5,rr),0,Math.PI*2);
-        if (fill&255) { ctx.fillStyle = rgbaCss(fill); ctx.fill(); }
-        if (st&255) { ctx.strokeStyle = rgbaCss(st); ctx.lineWidth = 1.25; ctx.stroke(); }
-        if (a&1) ctx.globalCompositeOperation = prev;
-      }
-    } else if (op === 4) {
-      const x0=dv.getFloat32(off+4,true), y0=dv.getFloat32(off+8,true), x1=dv.getFloat32(off+12,true), y1=dv.getFloat32(off+16,true), lw=dv.getFloat32(off+20,true);
-      if (Number.isFinite(x0)&&Number.isFinite(y0)&&Number.isFinite(x1)&&Number.isFinite(y1)&&Number.isFinite(lw)) {
-        const prev=ctx.globalCompositeOperation; if (a&1) ctx.globalCompositeOperation='lighter';
-        ctx.beginPath(); ctx.moveTo(x0,y0); ctx.lineTo(x1,y1); ctx.lineWidth=Math.max(0.5,lw); ctx.strokeStyle=rgbaCss(dv.getUint32(off+24,true)); ctx.stroke();
-        if (a&1) ctx.globalCompositeOperation = prev;
-      }
-    } else if (op === 5) {
-      const x0=dv.getFloat32(off+4,true), y0=dv.getFloat32(off+8,true), x1=dv.getFloat32(off+12,true), y1=dv.getFloat32(off+16,true), x2=dv.getFloat32(off+20,true), y2=dv.getFloat32(off+24,true), col=dv.getUint32(off+28,true);
-      if (Number.isFinite(x0)&&Number.isFinite(y0)&&Number.isFinite(x1)&&Number.isFinite(y1)&&Number.isFinite(x2)&&Number.isFinite(y2)) {
-        const prev=ctx.globalCompositeOperation; if (a&1) ctx.globalCompositeOperation='lighter';
-        ctx.beginPath(); ctx.moveTo(x0,y0); ctx.lineTo(x1,y1); ctx.lineTo(x2,y2); ctx.closePath();
-        if (col !== lastCol) { lastCol = col; lastCss = rgbaCss(col); } ctx.fillStyle = lastCss; ctx.fill();
-        if (a&1) ctx.globalCompositeOperation = prev;
-      }
-    } else if (op === 6) {
-      const x=dv.getFloat32(off+4,true), y=dv.getFloat32(off+8,true), sz=dv.getFloat32(off+12,true);
-      if (Number.isFinite(x)&&Number.isFinite(y)&&Number.isFinite(sz)) {
-        ctx.font = `700 ${Math.max(9,Math.min(256,sz))}px ui-monospace,SFMono-Regular,Menlo,monospace`;
-        ctx.textAlign = a===1?'center':a===2?'right':'left'; ctx.textBaseline = 'alphabetic';
-        ctx.fillStyle = rgbaCss(dv.getUint32(off+16,true)); ctx.fillText(TD.decode(bytes.subarray(off+24,off+24+b)), x, y);
-      }
-    } else if (op === 8) {
-      const cx=dv.getFloat32(off+4,true), cy=dv.getFloat32(off+8,true), ri=dv.getFloat32(off+12,true), ro=dv.getFloat32(off+16,true);
-      if (Number.isFinite(cx)&&Number.isFinite(cy)&&Number.isFinite(ri)&&Number.isFinite(ro)) {
-        const rIn=Math.max(0.5,ri), rOut=Math.max(rIn+0.5,ro), g=ctx.createRadialGradient(cx,cy,rIn*0.25,cx,cy,rOut);
-        g.addColorStop(0,rgbaCss(dv.getUint32(off+20,true))); g.addColorStop(1,rgbaCss(dv.getUint32(off+24,true)));
-        ctx.fillStyle=g; ctx.beginPath(); ctx.arc(cx,cy,rOut,0,Math.PI*2); ctx.fill();
-      }
-    } else if (op === 9) {
-      const cx=dv.getFloat32(off+4,true), cy=dv.getFloat32(off+8,true), w=dv.getFloat32(off+12,true), h=dv.getFloat32(off+16,true), rot=dv.getFloat32(off+20,true), acc=dv.getUint32(off+24,true), glw=dv.getUint32(off+28,true);
-      if (Number.isFinite(cx)&&Number.isFinite(cy)&&Number.isFinite(w)&&Number.isFinite(h)&&Number.isFinite(rot)&&w>0&&h>0) {
-        ctx.save(); ctx.translate(cx,cy); if (rot) ctx.rotate(rot);
-        const gt=ctx.createRadialGradient(0,h*0.3,Math.min(2,w*0.2),0,h*0.45,Math.max(0.5,w*0.42));
-        gt.addColorStop(0,rgbaCss((glw&0xffffff00)|180)); gt.addColorStop(1,'rgba(0,0,0,0)');
-        ctx.fillStyle=gt; ctx.beginPath(); ctx.ellipse(0,h*0.32,w*0.44,h*0.45,0,0,Math.PI*2); ctx.fill();
-        ctx.beginPath(); ctx.ellipse(0,2,w*0.5,h*0.42,0,0,Math.PI*2); ctx.fillStyle='#11222c'; ctx.fill();
-        ctx.lineWidth=2; ctx.strokeStyle=rgbaCss(acc); ctx.stroke();
-        ctx.beginPath(); ctx.ellipse(0,-3,w*0.23,h*0.36,0,Math.PI,Math.PI*2); ctx.fillStyle=rgbaCss((glw&0xffffff00)|200); ctx.fill();
-        ctx.fillStyle='#ffffff';
-        for (const lx of [-0.34,-0.17,0,0.17,0.34]) { ctx.beginPath(); ctx.arc(w*lx,2,2.1,0,Math.PI*2); ctx.fill(); }
-        ctx.restore();
-      }
-    } else if (op === 10 && emit && audio) audio.trigger(a, dv.getFloat32(off+4,true), dv.getFloat32(off+8,true), dv.getFloat32(off+12,true));
-    else if (op === 11 && emit && hapticsEnabled && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') { try { navigator.vibrate(Math.max(4,Math.min(60,b))); } catch (_) {} }
-  }
+  if (frame?.dv) replayAgdl(ctx, frame, FULL, audio, hapticsEnabled, lastSfxCommit);
 }
