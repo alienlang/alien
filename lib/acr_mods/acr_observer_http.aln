@@ -1,5 +1,5 @@
 ;;; lib/acr_observer_http.aln -- Pure escaping and request-validation helpers for lib/acr_observer.aln
-;;; JSON/HTML escaping, hex encoding, strict decimal parsing, constant-time token comparison, loopback
+;;; JSON/HTML escaping, hex encoding, strict decimal parsing, full-length token comparison, loopback
 ;;; Origin/Host checks, and unique query-parameter extraction shared by the observer HTTP API and WebSocket
 ;;; stream handlers.
 ;;; Internal sub-module: import lib/acr_observer.aln (which keeps the public API) rather than this file.
@@ -12,15 +12,19 @@
     parse-unique-query-param
     json-escape-str json-str html-escape-str bytes-to-hex)
 
+  (import ct :as ct)
+
   ;; Result of parsing a unique HTTP query parameter (distinguishing missing, found, and duplicate).
   (data QueryParamRes
     (QpMissing)
     (QpFound (val str))
     (QpDuplicate))
 
-  ;; Convert a 4-bit nibble 0..15 into its lowercase hexadecimal ASCII character.
-  (def- hex-digit ((n i64)) -> str
-    (bytes-byte (if (fx< n 10) (fx+ 48 n) (fx+ 87 n))))
+  ;; The two lowercase hex digits of byte b as a little-endian 16-bit word, high nibble in the first byte: '0' + v in
+  ;; each lane, and 39 more where v is above 9. The kill token is made here, so no branch or table lookup uses a nibble.
+  (def- hex-pair ((b i64)) -> i64
+    (let ((v (fxor (fxshr b 4) (fxshl (fxand b 15) 8))))
+      (fx+ (fx+ v 12336) (fx* 39 (fxand (fxshr (fx+ v 1542) 4) 257)))))
 
   ;; Escape a single byte according to RFC 8259 JSON string rules.
   (def- json-escape-byte ((b i64)) -> str
@@ -32,7 +36,7 @@
       ((fx= b 10) "\\n")
       ((fx= b 13) "\\r")
       ((fx= b 9) "\\t")
-      ((fx< b 32) (cat "\\u00" (hex-digit (fxshr b 4)) (hex-digit (fxand b 15))))
+      ((fx< b 32) (cat "\\u" (bytes-u32 (fxor 12336 (fxshl (hex-pair b) 16)))))
       (t (bytes-byte b))))
 
   ;; Compare the four bytes of x, whose high bits are clear, with byte c. The high bit of each result lane is set iff
@@ -129,29 +133,22 @@
   (def html-escape-str ((s str)) -> str
     (html-escape-loop s (len s) t nil nil))
 
-  ;; Encode b[0..i) as lowercase hexadecimal in front of acc, from the last byte to the first.
-  (def- bytes-to-hex-loop ((b str) (i i64) (acc (list str))) -> str
-    (if (fx<= i 0)
-      (bytes-concat acc)
-      (let ((v (byte b (fx- i 1))))
-        (bytes-to-hex-loop b (fx- i 1) (cons (hex-digit (fxshr v 4)) (cons (hex-digit (fxand v 15)) acc))))))
-
-  ;; Encode raw bytes as lowercase hexadecimal (two characters per byte, high nibble first).
-  (def bytes-to-hex ((b str)) -> str
-    (bytes-to-hex-loop b (len b) nil))
-
-  ;; Constant-time byte comparison loop accumulating XOR differences across all bytes.
-  (def- const-time-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+  ;; Append the lowercase hexadecimal digits of b[i..n) to out, one 16-bit store per byte.
+  (def- bytes-to-hex-loop ((b str) (i i64) (n i64) (out !strbuf)) -> str
     (if (fx>= i n)
-      (fx= diff 0)
-      (const-time-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))
+      (strbuf-to-str out)
+      (bytes-to-hex-loop b (fx+ i 1) n (strbuf-push-u16! out (hex-pair (byte b i))))))
 
-  ;; Constant-time equality check for non-empty secret tokens; returns nil if empty or length differs.
+  ;; Encode raw bytes as lowercase hexadecimal (two characters per byte, high nibble first). ct_eq_callers_test.aln
+  ;; reads compiler dumps of this code at -O1 and -O2 for x86-64 and AArch64; -Os and timing are not checked.
+  (def bytes-to-hex ((b str)) -> str
+    (let ((n (len b)))
+      (bytes-to-hex-loop b 0 n (strbuf-new (fx* 2 n)))))
+
+  ;; True when tokens a and b are equal and not empty. Lengths are public. For equal lengths ct/ct-eq XORs the whole
+  ;; length, with no early exit on content bytes.
   (def const-time-eq-p ((a str) (b str)) -> bool
-    (let ((na (len a)) (nb (len b)))
-      (if (or (fx<= na 0) (not (fx= na nb)))
-        nil
-        (const-time-eq-loop a b 0 na 0))))
+    (and (fx> (len a) 0) (ct/ct-eq a b)))
 
   ;; Parse a non-negative base-10 ASCII integer strictly within signed 61-bit fixnum (<= 2^60 - 1).
   ;; Returns -1 on non-digit bytes or overflow (never wraps 2^61 + 1 to 1).

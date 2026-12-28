@@ -12,6 +12,8 @@
     ws-valid-utf8-p encode-close-payload
     ws-valid-opcode-p ws-valid-close-code-p ws-fast-plen)
 
+  (import ct :as ct)
+
   ;; ---------------------------------------------------------------------------
   ;; 1. Big-Endian Wire Helpers & RFC 6455 Handshake SHA-1 (Legacy Compatibility)
   ;; ---------------------------------------------------------------------------
@@ -85,19 +87,10 @@
          (b64-pad4-char-p (byte key 21))
          (b64-chars-ok-loop key 0 21)))
 
-  ;; Constant-time byte-string equality check for Sec-WebSocket-Accept verification.
-  (def bytes-ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
-    (if (fx>= i n)
-      (fx= diff 0)
-      (bytes-ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))
-
-  ;; Constant-time equality comparison for two byte strings.
+  ;; True when a and b are equal, for Sec-WebSocket-Accept verification. Lengths are public. For equal lengths ct/ct-eq
+  ;; XORs the whole length, with no early exit on content bytes.
   (def bytes-ct-eq ((a str) (b str)) -> bool
-    (let ((na (len a))
-          (nb (len b)))
-      (if (not (fx= na nb))
-        nil
-        (bytes-ct-eq-loop a b 0 na 0))))
+    (ct/ct-eq a b))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Cryptographic Random Bytes (OS CSPRNG via sys-random-bytes)
