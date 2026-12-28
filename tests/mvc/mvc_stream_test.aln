@@ -532,6 +532,22 @@
   (if (fx> n hi) st
     (let ((r (pure-mint st n uid sid now-u))) (chk (cat "mint " (str n)) (ms/brkres-ok r)) (pure-mints (ms/brkres-st r) (fx+ n 1) hi uid sid now-u))))
 
+;; An attach request with byte i of its sid or, when chan is true, of its channel changed is refused and keeps the grant.
+(def- changed-refused ((st ms/BrokerSt) (sid str) (ch str) (chan bool) (i i64)) -> bool
+  (let* ((s (if chan ch sid)) (x (if (fx>= i (len s)) (cat s "a") (cat (sub s 0 i) (if (fx= (byte s i) 98) "c" "b") (sub s (fx+ i 1) (len s)))))
+         (r (ms/stream__attach-admit st (ms/make-streamattachreq (tok 50) 0 1 (if chan sid x) (if chan x ch) 100))))
+    (and (null (cdr r)) (equal (ms/brkres-msg (car r)) "stream: grant binding mismatch") (fx= (len (ms/brokerst-grants (ms/brkres-st (car r)))) 1)
+         (or (fx>= i (len s)) (changed-refused st sid ch chan (fx+ i 1))))))
+
+;; A grant binds the whole sid and the whole channel, and is consumed by the request it was made for.
+(def- test-grant-binding () -> bool
+  (let* ((sid "0123456789abcdef-sid") (ch "lv:m:0123456789abcdef:0123456789abcdef01234567")
+         (g (match (ms/stream-grant-make (tok 50) 0 1 sid ch 0 100 30) ((res/Ok x) x) ((res/Err e) (error e))))
+         (st (ms/brkres-st (ms/stream__on-mint (pure-st 8) g 100)))
+         (ok (ms/stream__attach-admit st (ms/make-streamattachreq (tok 50) 0 1 sid ch 100))))
+    (and (chk "any changed sid byte is refused" (changed-refused st sid ch nil 0)) (chk "any changed channel byte is refused" (changed-refused st sid ch t 0))
+         (chk "the matching request consumes the grant" (and (not (null (cdr ok))) (fx= (len (ms/brokerst-grants (ms/brkres-st (car ok)))) 0))))))
+
 ;; Grant quotas count users by uid and anonymous viewers by sid; expiry and revocation remove exactly the right grants.
 (def- test-grant-quota () -> bool
   (let* ((s1 (pure-mints (pure-st 2) 1 8 7 "same" 100)) (s2 (pure-mints s1 11 18 0 "same" 110)) (s3 (pure-mints s2 21 27 0 "7" 120))
@@ -858,6 +874,7 @@
 (def main () -> i64 (!io !fs-ro !actors !try)
   (if (and (test-headers)
            (test-query)
+           (test-grant-binding)
            (test-sse-bytes)
            (sse-parity 0)
            (test-grant-quota)

@@ -752,7 +752,7 @@
   (def- match-keys ((es (list Entry)) (sid str) (uid i64) (min-ep i64) (acc (list str))) -> (list str)
     (if (null es) acc
       (let* ((e (car es)) (b (entry-bind e))
-             (hit (if (fx< uid 0) (equal (entry-sid e) sid)
+             (hit (if (fx< uid 0) (crypto/ct-eq (entry-sid e) sid)
                     (and (or (fx< min-ep 0) (fx< (lc/livebinding-auth-epoch b) min-ep)) (fx= (lc/livebinding-uid b) uid)))))
         (match-keys (cdr es) sid uid min-ep (if hit (cons (entry-key e) acc) acc)))))
 
@@ -776,7 +776,7 @@
     (if (null cmd) nil
       (match cmd
         ((LrReserve _ _ b rsid _ _ _ _ _ _ _)
-         (if (fx< uid 0) (equal rsid sid)
+         (if (fx< uid 0) (crypto/ct-eq rsid sid)
            (and (fx= (lc/livebinding-uid b) uid) (or (fx< min-ep 0) (fx< (lc/livebinding-auth-epoch b) min-ep)))))
         (_ nil))))
 

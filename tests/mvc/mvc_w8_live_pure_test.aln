@@ -5,7 +5,7 @@
 ;;; alien_live.js, typed wrapper attributes, tree limits and structural ids, the keyed diff (append, prepend, remove,
 ;;; edit, attribute-only, reorder, cross-region move, middle insert, region-set change, region attributes kept under
 ;;; collapse, op-count and framed-byte collapse, resync) checked by a DOM-equivalence oracle on fixed and generated
-;;; trees, event schema decoding and live-event-admit ordering, HMAC channels, GCRA, canonical bytes, and the
+;;; trees, event schema decoding and live-event-admit ordering, grant tokens and their checks, HMAC channels, GCRA, canonical bytes, and the
 ;;; router's :live rows with mount-id agreement.
 ;;; Run with (each must print 42):
 ;;;   build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_w8_live_pure_test.aln --run main
@@ -654,8 +654,64 @@
     (commit-n (lc/live-state-commit st (lc/live-snap-empty) e e (cat "c" (sub (crypto/sha256-hex (str e)) 0 15))) (fx+ e 1) (fx- n 1))))
 
 ;; ---------------------------------------------------------------------------
-;; 6. Channels, GCRA and canonical bytes
+;; 6. Grant tokens, channels, GCRA and canonical bytes
 ;; ---------------------------------------------------------------------------
+
+;; s with byte i replaced by b.
+(def- with-byte ((s str) (i i64) (b i64)) -> str (cat (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) (len s))))
+
+;; n bytes that start at a and go up by d.
+(def- run-bytes ((n i64) (a i64) (d i64)) -> str
+  (if (fx<= n 0) "" (cat (bytes-byte (fxand a 255)) (run-bytes (fx- n 1) (fx+ a d) d))))
+
+;; Grant tokens equal crypto's unpadded Base64url for every length up to n, and decode to their bytes.
+(def- token-lengths ((n i64)) -> bool
+  (or (fx< n 0)
+      (let* ((raw (run-bytes n (fx* n 7) 37)) (tok (lc/live-grant-token raw)))
+        (and (chk (cat "grant token of " (str n) " bytes")
+               (and (equal tok (crypto/base64url-nopad-encode raw)) (equal (crypto/base64url-nopad-decode tok) (res/Ok raw))))
+             (token-lengths (fx- n 1))))))
+
+;; The same for every value of every one of 18 bytes, the size a live session uses. The token passes its check.
+(def- token-bytes ((i i64) (b i64)) -> bool
+  (cond ((fx= i 18) t) ((fx= b 256) (token-bytes (fx+ i 1) 0))
+        (t (let* ((raw (with-byte (run-bytes 18 (fx* b 11) 91) i b)) (tok (lc/live-grant-token raw)))
+             (and (or (and (fx= (len tok) 24) (equal tok (crypto/base64url-nopad-encode raw)) (mt/stream-grant-token-valid-p tok))
+                      (chk (cat "grant token with byte " (str b) " at " (str i)) nil))
+                  (token-bytes i (fx+ b 1)))))))
+
+;; ok accepts base with byte b at place i exactly when b is in alphabet, for this and every later (i, b).
+(def- every-place ((what str) (ok (fn (str) bool)) (base str) (alphabet str) (i i64) (b i64)) -> bool
+  (cond ((fx= i (len base)) t) ((fx= b 256) (every-place what ok base alphabet (fx+ i 1) 0))
+        ((eq (funcall ok (with-byte base i b)) (fx>= (bytes-find-byte alphabet 0 b) 0)) (every-place what ok base alphabet i (fx+ b 1)))
+        (t (chk (cat what ": byte " (str b) " at " (str i)) nil))))
+
+;; ch is refused with any other byte at any place from i on.
+(def- every-change ((ok (fn (str) bool)) (ch str) (i i64) (b i64)) -> bool
+  (cond ((fx= i (len ch)) t) ((fx= b 256) (every-change ok ch (fx+ i 1) 0))
+        ((eq (funcall ok (with-byte ch i b)) (fx= (byte ch i) b)) (every-change ok ch i (fx+ b 1)))
+        (t (chk (cat "channel with byte " (str b) " at " (str i)) nil))))
+
+;; Tokens, incarnations, channels and targets: known tokens, every byte value at every place, and the limits of the length.
+(def- test-grant-tokens () -> bool
+  (let* ((low "abcdefghijklmnopqrstuvwxyz0123456789_-") (url (cat low "ABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+         (tok-ok (lambda ((s str)) -> bool (mt/stream-grant-token-valid-p s))) (as (lambda ((n i64)) -> str (run-bytes n 65 0)))
+         (key (crypto/sha256 "w8-live-test-key")) (ch (lc/live-channel key "m" "0123456789abcdef" 7 "sid-1"))
+         (ch-ok (lambda ((c str)) -> bool (lc/live-channel-ok-p key c 7 "sid-1"))))
+    (and (chk "known tokens" (and (equal (lc/live-grant-token "") "") (equal (lc/live-grant-token (run-bytes 3 251 0)) "-_v7")
+                                  (equal (lc/live-grant-token (run-bytes 18 255 0)) "________________________")
+                                  (equal (lc/live-grant-token (run-bytes 18 0 0)) "AAAAAAAAAAAAAAAAAAAAAAAA")))
+         (token-lengths 66) (token-bytes 0 0)
+         (every-place "token" tok-ok "AZaz09-_AZaz09-_AZaz09-_" url 0 0)
+         (every-place "incarnation" (lambda ((s str)) -> bool (lc/live-hex16-p s)) "0123456789abcdef" "0123456789abcdef" 0 0)
+         (every-place "channel" (lambda ((s str)) -> bool (mt/stream-channel-valid-p s)) "lv:m:09af_-" (cat low ":") 0 0)
+         (every-place "target" (lambda ((s str)) -> bool (mt/stream-target-valid-p (cat "u-" s))) "az09_-" low 0 0)
+         (chk "token lengths" (and (not (funcall tok-ok "")) (not (funcall tok-ok (funcall as 15))) (funcall tok-ok (funcall as 16))
+                                   (funcall tok-ok (funcall as 128)) (not (funcall tok-ok (funcall as 129)))))
+         (chk "tokens with padding or two bad bytes" (not (or (funcall tok-ok "AAAAAAAAAAAAAAAAAAAAAA==") (funcall tok-ok "+AAAAAAAAAAAAAAAAAAAAAA/"))))
+         (chk "incarnation lengths" (not (or (lc/live-hex16-p "") (lc/live-hex16-p "0123456789abcde") (lc/live-hex16-p "0123456789abcdef0"))))
+         (chk "channel lengths" (and (not (mt/stream-channel-valid-p "")) (mt/stream-channel-valid-p (sub (cat ch ch) 0 64)) (not (mt/stream-channel-valid-p (sub (cat ch ch) 0 65)))))
+         (chk "channel is its own" (funcall ch-ok ch)) (every-change ch-ok ch 0 0))))
 
 ;; Channel tags bind (uid, sid, mount, inst); the channel fits the stream grammar; GCRA; canonical JSON and frames.
 (def- test-channels () -> bool
@@ -751,6 +807,7 @@
     (chk (cat "300-pair diff digest parity (got " dg ")")
       (equal dg "7eccd8bf1709be5c7b8c4bc973c1bc07a6fd902c9cd6582b9276fbed44a418b4")))
   (test-events)
+  (test-grant-tokens)
   (test-channels)
   (test-router)
   (test-incremental)

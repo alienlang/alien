@@ -38,11 +38,12 @@
     live-render-slot live-render-shell live-render-region live-render-root live-tree-validate live-snapshot live-snapshot-from
     live-region-content-frag live-shell-frag
     live-event-parse live-event-check live-event-admit live-ev-str live-ev-int live-ev-bool
-    live-channel live-channel-ok-p live-gcra live-op->stream-op live-op-target
+    live-grant-token live-channel live-channel-ok-p live-gcra live-op->stream-op live-op-target
     live-wire-event-body live-render-json live-framed-bytes live-ops-framed live-client-js live-client-ev-js)
 
   (import result :as res)
   (import crypto :as crypto)
+  (import base64 :as b64)
   (import json :as json)
   (import json_scan :as scan)
   (import uri :as uri)
@@ -180,11 +181,11 @@
   ;; 3. Names, keys and ids
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff s[i..n) holds only bytes accepted by kind: 0 [a-z0-9_], 1 [a-z0-9_-], 2 [0-9a-f], 3 [a-z0-9-].
+  ;; True iff s[i..n) holds only bytes accepted by kind: 0 [a-z0-9_], 1 [a-z0-9_-], 3 [a-z0-9-].
   (def- bytes-ok-p ((s str) (i i64) (n i64) (kind i64)) -> bool
     (if (fx>= i n) t
       (let ((b (byte s i)))
-        (and (or (and (fx>= b 97) (fx<= b (if (fx= kind 2) 102 122))) (and (fx>= b 48) (fx<= b 57))
+        (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
                  (and (fx= b 95) (fx< kind 2)) (and (fx= b 45) (fx= (fxand kind 1) 1)))
              (bytes-ok-p s (fx+ i 1) n kind)))))
 
@@ -200,8 +201,18 @@
   (def live-name-valid-p ((s str)) -> bool
     (and (fx>= (len s) 1) (fx<= (len s) 32) (fx>= (byte s 0) 97) (fx<= (byte s 0) 122) (bytes-ok-p s 1 (len s) 0)))
 
+  ;; An incarnation is checked like a grant token (see mvc.types): all of it is read before the verdict, which hex-public
+  ;; hands on. The length and the verdict are public. tests/mvc/mvc_w8_live_grant_ct_test.aln replaces hex-public.
+  (def- hex-public ((x i64)) -> i64 x)
+
+  ;; bad, or -1 when s[i..16) has a byte outside [0-9a-f].
+  (def- hex-scan ((s str) (i i64) (bad i64)) -> i64
+    (if (fx>= i 16) bad
+      (let ((b (byte s i)))
+        (hex-scan s (fx+ i 1) (fxor bad (fxshr (fxand (fxor (fx- b 48) (fx- 57 b)) (fxor (fx- b 97) (fx- 102 b))) 60))))))
+
   ;; True iff s is exactly 16 lowercase hex characters.
-  (def live-hex16-p ((s str)) -> bool (and (fx= (len s) 16) (bytes-ok-p s 0 16 2)))
+  (def live-hex16-p ((s str)) -> bool (and (fx= (len s) 16) (fx= (hex-public (hex-scan s 0 0)) 0)))
 
   ;; Use the same mount id in live rendering and route expansion.
   (def live-mount-id ((name str)) -> str (rt/mvc__live-mount-id name))
@@ -856,8 +867,21 @@
   (def live-ev-bool ((ev LiveEvent) (f str)) -> bool (equal (ev-field (liveevent-fields ev) f) "true"))
 
   ;; ---------------------------------------------------------------------------
-  ;; 8. Channels, GCRA and wire bytes
+  ;; 8. Grant tokens, channels, GCRA and wire bytes
   ;; ---------------------------------------------------------------------------
+
+  ;; The base64url character for character c of standard Base64: '+' becomes '-', '/' becomes '_', any other stays.
+  (def- url-char ((c i64)) -> i64
+    (fx- (fx+ c (fxand (fxshr (fx- c 48) 60) 48)) (fxand (fxshr (fx- c 44) 60) 46)))
+
+  ;; Append the base64url characters for the standard Base64 characters s[i..n) to out.
+  (def- url-chars ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str out) (url-chars s (fx+ i 1) n (strbuf-push-byte! out (url-char (byte s i))))))
+
+  ;; Grant token of the random bytes raw: their unpadded base64url text. The bytes are secret, so this uses the Base64
+  ;; codec for secrets and is written without a branch or a table index on a character. The length is public.
+  (def live-grant-token ((raw str)) -> str
+    (let ((n (fx/ (fx+ (fx* 4 (len raw)) 2) 3))) (url-chars (b64/base64-encode-ct raw) 0 n (strbuf-new n))))
 
   ;; Big-endian bytes of non-negative v in n bytes.
   (def- be-bytes ((v i64) (n i64) (acc str)) -> str

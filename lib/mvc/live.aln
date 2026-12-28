@@ -302,8 +302,11 @@
     (let ((ss1 (cond ((fx< (sess-pend ss) 0) ss) ((probe-due-p ss) (probe-once env ss dl)) (t (await-ack ss dl)))))
       (cons (fx< (sess-pend ss1) 0) ss1)))
 
-  ;; True iff inst names this incarnation ("*" is the mount's internal probe, never accepted from a browser).
-  (def- inst-ok ((env SessEnv) (inst str)) -> bool (or (equal inst "*") (crypto/ct-eq inst (sessenv-inst env))))
+  ;; True iff inst is "*", the mount's internal probe, never accepted from a browser. Its length alone rules out an incarnation.
+  (def- probe-p ((inst str)) -> bool (and (fx= (len inst) 1) (fx= (byte inst 0) 42)))
+
+  ;; True iff inst is the probe or names this incarnation.
+  (def- inst-ok ((env SessEnv) (inst str)) -> bool (or (probe-p inst) (crypto/ct-eq inst (sessenv-inst env))))
 
   ;; LsRender: 404 for another incarnation, 204 when seq <= after, else re-anchor the channel at seq (lane sweep)
   ;; before the reply {inst, seq, ev, h}; the mount's internal probe answers "<inst> <ch> <seq> <ev>".
@@ -313,7 +316,7 @@
       (cond
         ((fx>= (now-ns) dl) (drop-expired env ss ref))
         ((not (inst-ok env inst)) (answer env ss ref reply 404 (err-json "stale incarnation") 0))
-        ((equal inst "*") (answer env ss ref reply 200 (cat (sessenv-inst env) " " (sess-ch ss) " " (str seq) " " (str (lc/livestate-ev lst))) 0))
+        ((probe-p inst) (answer env ss ref reply 200 (cat (sessenv-inst env) " " (sess-ch ss) " " (str seq) " " (str (lc/livestate-ev lst))) 0))
         ((and (fx>= after 0) (fx<= seq after)) (answer env ss ref reply 204 "" 0))
         (t (let ((lf (lane-free env ss dl)))
              (if (not (car lf)) (answer env (cdr lf) ref reply 503 "" 1)
@@ -339,12 +342,12 @@
     (let ((b (sessenv-bind env)) (seq (lc/livestate-seq (sess-lst ss))))
       (cond
         ((fx>= (now-ns) dl) (drop-expired env ss ref))
-        ((or (equal inst "*") (not (inst-ok env inst))) (answer env ss ref reply 404 (err-json "stale incarnation") 0))
+        ((or (probe-p inst) (not (inst-ok env inst))) (answer env ss ref reply 404 (err-json "stale incarnation") 0))
         (t (let* ((lf (lane-free env ss dl)) (ss1 (cdr lf)))
              (cond
                ((not (car lf)) (answer env ss1 ref reply 503 "" 1))
                ((not (cs-ok ss1)) (sess-with-exit (answer env ss1 ref reply 503 "" 1) t))
-               (t (match (ms/stream-grant-make (crypto/base64url-nopad-encode (sys-random-bytes 18)) (lc/livebinding-uid b) (lc/livebinding-auth-epoch b)
+               (t (match (ms/stream-grant-make (lc/live-grant-token (sys-random-bytes 18)) (lc/livebinding-uid b) (lc/livebinding-auth-epoch b)
                            (sessenv-sid env) (sess-ch ss1) (if (fx< after 0) 0 after) now-u 60)
                     ((res/Err e) (answer env ss1 ref reply 400 (err-json e) 0))
                     ((res/Ok g) (mint-grant env ss1 g seq now-u (cap-dl dl 1000) ref reply))))))))))

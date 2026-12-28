@@ -1,0 +1,258 @@
+#!/usr/bin/env alien-run
+;;; tests/mvc/mvc_w8_live_grant_ct_test.aln -- static check of the functions that make, check and compare the grant of a
+;;; live stream: its token, the incarnation of a view, the session ID and the lv: channel, which ends in a MAC. It also checks
+;;; the two comparisons that find the sessions and the waiting reservations of a revoked session ID.
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/mvc/mvc_w8_live_grant_ct_test.aln
+;;; alien-ir-verify --ct-check reads the compiler dumps of these functions for x86-64 and AArch64 at -O1 and -O2. They are
+;;; cut out of the text of lib/mvc/{types,live_core,live,stream,live_registry}.aln, so that the check does not compile a whole
+;;; application. Secret: random bytes, tokens, incarnations, session IDs, channels and the MAC key.
+;;; Public: all lengths, the verdict of each check, which part of a binding differs, uid, epoch, sequence numbers and times,
+;;; the mount name, the places of the ':' in a channel, the JSON around the token, and which sessions a revocation ends.
+;;; Replaced, because the checker does not model them or they make something public:
+;;; - text-public and hex-public store their argument and return a zero that the compiler cannot fold, so the scan before
+;;;   the verdict and the code after it both stay in the program;
+;;; - in the callers of ct-eq, it stores both texts and answers with a public verdict; both copies of ct-eq are checked
+;;;   on their own;
+;;; - cutting and joining text, the test for the "lv:" prefix and the search for ':' in live-channel-ok-p, the check of the
+;;;   public mount name, the test for the internal one-character name of a view, and the JSON quoting;
+;;; - the bytes of the uid and of the lengths in channel-tag, and the digits of the cursor and the expiry in
+;;;   stream-grant-json, which are constant text here;
+;;; - the fields of the records that grant-binds-p, match-keys and reserve-revoked-p compare, which are parameters here,
+;;;   and the lists of match-keys, which are numbers here.
+;;; For each checked function except the two copies of ct-eq, a copy with a branch, an early exit or a table must be
+;;; reported.
+;;; Not checked: the random source; the parsers that read a grant request, an event or the query of a stream request; the
+;;; JSON quoting, which scans for characters that a valid token or channel does not have; the maps of the broker, the live
+;;; lane and the registry, which look up tokens, session IDs and channels; comparisons of channels and incarnations
+;;; inside the server; messages between actors; and the rest of the revocation path: the ledgers of revoked session IDs in
+;;; the registry and the broker, which are maps, and the expiry heap of the registry. When two entries of that heap expire
+;;; at the same time, str-lt-bytes orders them by session ID and stops at the first byte that differs.
+;;; Scope: a pass is about dumps at -O1 and -O2 of copies with these replacements. That is close to but not the same as the
+;;; shipped code, -Os is not covered, and it is no guarantee about timing.
+
+(import sh :as sh)
+(import str :as s)
+
+;; An edit of a source: (index into files, text, replacement).
+(type edit (tuple i64 str str))
+
+;; Sources of the checked functions.
+(def- files () -> (list str) (list "lib/mvc/types.aln" "lib/mvc/live_core.aln" "lib/mvc/live.aln" "lib/mvc/stream.aln"
+                                    "lib/mvc/live_registry.aln"))
+
+;; src with the one occurrence of from replaced by to; raises when it is missing or repeated.
+(def- swap-once ((src str) (from str) (to str)) -> str
+  (let ((k (string-find src from 0)))
+    (if (or (fx< k 0) (fx>= (string-find src from (fx+ k 1)) 0))
+      (error (cat "mvc_w8_live_grant_ct_test: text missing or repeated: " from))
+      (cat (sub src 0 k) to (sub src (fx+ k (len from)) (len src))))))
+
+;; src with every (from . to) of xs replaced; each must occur once.
+(def- swap-each ((src str) (xs (list (pair str str)))) -> str
+  (if (null xs) src (swap-each (swap-once src (car (car xs)) (cdr (car xs))) (cdr xs))))
+
+;; End of the form that starts at or after i: d = open parentheses, q = inside a string literal.
+(def- form-end ((src str) (i i64) (d i64) (q bool)) -> i64
+  (if (fx>= i (len src)) (error "mvc_w8_live_grant_ct_test: form without an end")
+    (let ((c (byte src i)))
+      (cond ((fx= c 92) (form-end src (fx+ i 2) d q)) ((fx= c 34) (form-end src (fx+ i 1) d (not q)))
+            (q (form-end src (fx+ i 1) d q)) ((fx= c 40) (form-end src (fx+ i 1) (fx+ d 1) q))
+            ((fx= c 41) (if (fx= d 1) (fx+ i 1) (form-end src (fx+ i 1) (fx- d 1) q)))
+            (t (form-end src (fx+ i 1) d q))))))
+
+;; The definition in src that starts with the one occurrence of from, on a line of its own.
+(def- form-of ((src str) (from str)) -> str
+  (let ((k (string-find src from 0)))
+    (if (or (fx< k 0) (fx>= (string-find src from (fx+ k 1)) 0))
+      (error (cat "mvc_w8_live_grant_ct_test: definition missing or repeated: " from))
+      (cat "  " (sub src k (form-end src k 0 nil)) "\n"))))
+
+;; The definitions in src that start with each of xs.
+(def- forms-of ((src str) (xs (list str))) -> str (if (null xs) "" (cat (form-of src (car xs)) (forms-of src (cdr xs)))))
+
+;; The function called name with a body that stores all 61 bits of x and returns a zero the compiler cannot fold.
+(def- closing ((name str)) -> str
+  (cat "  (def- " name " ((x i64)) -> i64 (fx- (len (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 12)"
+       " (fxand x 1048575)) (fxand (fxshr x 20) 1048575)) (fxand (fxshr x 40) 2097151)))) 12))\n"))
+
+;; Stand-ins: join is cat for the checker, stored keeps a text in the program and gives a public zero, eq-public compares
+;; and stub-find searches with a public result, stub-slice cuts, stub-same hands on a text.
+(def- stubs () -> str
+  (cat "  (defmacro join (a &rest r) (if (null r) a `(cat ,a (join ,@r))))\n"
+       "  (def- stored ((s str)) -> i64 (fx- (len (strbuf-to-str (strbuf-push-str! (strbuf-new (len s)) s))) (len s)))\n"
+       "  (def- eq-public ((a str) (b str)) -> bool (fx= (fx+ (stored a) (stored b)) 0))\n"
+       "  (def- stub-find ((s str) (i i64)) -> i64 (fx+ (stored s) (fx+ i 8)))\n"
+       "  (def- stub-slice ((s str) (i i64) (j i64)) -> str (strbuf-to-str (strbuf-push-slice! (strbuf-new (fx- j i)) s i j)))\n"
+       "  (def- stub-same ((s str)) -> str (strbuf-to-str (strbuf-push-str! (strbuf-new (len s)) s)))\n"))
+
+;; The checks of a token and a channel.
+(def- part-types ((src str)) -> str
+  (cat (swap-once (form-of src "(def- text-public ") "(def- text-public ((x i64)) -> i64 x)" (closing "text-public"))
+       (forms-of src (list "(def- out-of " "(def- text-scan " "(def stream-grant-token-valid-p " "(def stream-channel-valid-p "))))
+
+;; The token encoder, the check of an incarnation, and channels with their MAC.
+(def- part-core ((src str)) -> str
+  (cat (swap-once (form-of src "(def- hex-public ") "(def- hex-public ((x i64)) -> i64 x)" (closing "hex-public"))
+       (forms-of src (list "(def- hex-scan " "(def live-hex16-p " "(def- url-char " "(def- url-chars " "(def live-grant-token "))
+       (swap-each (form-of src "(def- channel-tag ")
+         (list (cons "(cat \"aw8/live/v2\"" "(join \"aw8/live/v2\"") (cons "(be-bytes (if (fx< uid 0) 0 uid) 8 \"\")" "\"01234567\"")
+               (cons "(be-bytes (fxmod (len sid) 65536) 2 \"\")" "\"01\"") (cons "(be-bytes (len mount) 1 \"\")" "\"0\"")
+               (cons "(be-bytes (len inst) 1 \"\")" "\"0\"") (cons "(sub (crypto/hex-encode" "(stub-slice (crypto/hex-encode")))
+       (swap-each (form-of src "(def live-channel ") (list (cons "(cat " "(join ")))
+       (swap-each (form-of src "(def live-channel-ok-p ")
+         (list (cons "(string-eq-at ch 0 \"lv:\")" "(fx= (stored ch) 0)") (cons "(bytes-find-byte ch 3 58)" "(stub-find ch 3)")
+               (cons "(bytes-find-byte ch (fx+ c1 1) 58)" "(stub-find ch (fx+ c1 9))") (cons "(sub ch 3 c1)" "(stub-slice ch 3 c1)")
+               (cons "(sub ch (fx+ c1 1) c2)" "(stub-slice ch (fx+ c1 1) c2)") (cons "(sub ch (fx+ c2 1) n)" "(stub-slice ch (fx+ c2 1) n)")
+               (cons "(live-mount-valid-p mount)" "(fx= (stored mount) 0)") (cons "(crypto/ct-eq " "(eq-public ")))))
+
+;; The comparison of an incarnation with that of the session.
+(def- part-live ((src str)) -> str
+  (swap-each (form-of src "(def- inst-ok ")
+    (list (cons "(def- inst-ok ((env SessEnv)" "(def inst-ok ((env str)") (cons "(sessenv-inst env)" "env") (cons "(probe-p inst)" "(fx= (stored inst) 1)")
+          (cons "(crypto/ct-eq " "(eq-public "))))
+
+;; The constructor of a grant, its JSON, and the comparison of a grant with an attach request.
+(def- part-stream ((src str)) -> str
+  (cat (form-of src "(struct StreamAttachGrant")
+       (swap-each (form-of src "(def stream-grant-make ") (list (cons "mt/stream-grant-token-valid-p" "stream-grant-token-valid-p")
+                                                                (cons "mt/stream-channel-valid-p" "stream-channel-valid-p")))
+       (swap-each (form-of src "(def stream-grant-json ")
+         (list (cons "(cat " "(join ") (cons "(json/quote-str (streamattachgrant-id g))" "(stub-same (streamattachgrant-id g))")
+               (cons "(json/quote-str (streamattachgrant-channel g))" "(stub-same (streamattachgrant-channel g))")
+               (cons "(str (streamattachgrant-after-seq g))" "\"0\"") (cons "(str (streamattachgrant-expires-at-unix g))" "\"0\"")))
+       (swap-each (form-of src "(def- grant-binds-p ")
+         (list (cons "(def- grant-binds-p ((g StreamAttachGrant) (rq StreamAttachReq))" "(def grant-binds ((sid str) (ch str) (sid2 str) (ch2 str) (n i64))")
+               (cons "(streamattachgrant-uid g) (streamattachreq-uid rq)" "n 7") (cons "(streamattachgrant-epoch g) (streamattachreq-epoch rq)" "n 7")
+               (cons "(ct/ct-eq (streamattachgrant-sid g) (streamattachreq-sid rq))" "(eq-public sid sid2)")
+               (cons "(ct/ct-eq (streamattachgrant-channel g) (streamattachreq-channel rq))" "(eq-public ch ch2)")))
+       "  (def grant-text ((id str) (ch str) (n i64)) -> str (stream-grant-json (make-streamattachgrant id n n \"s\" ch n n)))\n"))
+
+;; src with the comparison by ct-eq replaced by eq-public. Any other comparison stays, so that the checker reports it.
+(def- ct-eq-public ((src str)) -> str
+  (if (fx< (string-find src "(crypto/ct-eq " 0) 0) src (swap-once src "(crypto/ct-eq " "(eq-public ")))
+
+;; The comparisons of a revoked session ID with that of each session and with that of a waiting reservation. A list is its
+;; length here, and a session or a command is a number, because the checker reports the reads of those lists and records.
+(def- part-registry ((src str)) -> str
+  (cat (swap-each (ct-eq-public (form-of src "(def- match-keys "))
+         (list (cons "(def- match-keys ((es (list Entry)) " "(def match-keys ((es i64) (esid str) ") (cons "(acc (list str))) -> (list str)" "(acc i64)) -> i64")
+               (cons "(null es)" "(fx= es 0)") (cons "(e (car es)) (b (entry-bind e))" "(e es)") (cons "(entry-sid e)" "esid")
+               (cons "(lc/livebinding-auth-epoch b)" "e") (cons "(lc/livebinding-uid b)" "e")
+               (cons "(match-keys (cdr es) " "(match-keys (fx- es 1) esid ") (cons "(cons (entry-key e) acc)" "(fx+ acc 1)")))
+       (swap-each (ct-eq-public (form-of src "(def- reserve-revoked-p "))
+         (list (cons "(def- reserve-revoked-p ((cmd (? LiveRegCmd)) " "(def reserve-revoked-p ((cmd i64) (rsid str) ") (cons "(null cmd)" "(fx= cmd 0)")
+               (cons "(match cmd\n        ((LrReserve _ _ b rsid _ _ _ _ _ _ _)" "(cond\n        ((fx> cmd 0)") (cons "(_ nil)" "(t nil)")
+               (cons "(lc/livebinding-uid b)" "cmd") (cons "(lc/livebinding-auth-epoch b)" "cmd")))))
+
+;; Source k of files with those of the edits xs that belong to it.
+(def- source ((k i64) (xs (list edit))) -> str !fs-ro
+  (if (null xs) (read-file (nth k (files)))
+    (let ((s0 (source k (cdr xs)))) (if (fx= (at (car xs) 0) k) (swap-once s0 (at (car xs) 1) (at (car xs) 2)) s0))))
+
+;; Module grant_text made from the sources with the edits xs.
+(def- grant-text ((xs (list edit))) -> str !fs-ro
+  (cat "(module grant_text\n  (export stream-grant-token-valid-p stream-channel-valid-p live-hex16-p live-grant-token live-channel live-channel-ok-p\n"
+       "          inst-ok stream-grant-make grant-text grant-binds match-keys reserve-revoked-p)\n"
+       "  (import base64 :as b64)\n  (import crypto :as crypto)\n  (import result :as res)\n"
+       (stubs) (part-types (source 0 xs)) (part-core (source 1 xs)) (part-live (source 2 xs)) (part-stream (source 3 xs))
+       (part-registry (source 4 xs)) ")\n"))
+
+;; Program that keeps the checked functions alive.
+(def- driver () -> str
+  (cat "(import grant_text :as g)\n(import result :as res)\n(import ct :as ct)\n(import crypto :as crypto)\n"
+       "(def xa-cli-main () -> i64 !io\n  (let* ((k (str (sys-argv))) (n (len k)))\n"
+       "    (print (g/stream-grant-token-valid-p k)) (print (g/stream-channel-valid-p k)) (print (g/live-hex16-p k)) (print (g/live-grant-token k))\n"
+       "    (print (g/live-channel k k k n k)) (print (g/live-channel-ok-p k k n k)) (print (g/inst-ok k k))\n"
+       "    (print (res/ok-p (g/stream-grant-make k n n k k n n n))) (print (g/grant-text k k n)) (print (g/grant-binds k k k k n))\n"
+       "    (print (g/match-keys n k k n n 0)) (print (g/reserve-revoked-p n k k n n))\n"
+       "    (print (ct/ct-eq k k)) (print (crypto/ct-eq k k)) 0))\n"))
+
+;; The checked functions with their secret parameters.
+(def- specs () -> (list str)
+  (list "grant_text/stream-grant-token-valid-p:0s" "grant_text/stream-channel-valid-p:0s" "grant_text/live-hex16-p:0s"
+        "grant_text/live-grant-token:0s" "grant_text/live-channel:0s,2s,4s" "grant_text/live-channel-ok-p:0s,1s,3s"
+        "grant_text/inst-ok:0s,1s" "grant_text/stream-grant-make:0s,3s,4s" "grant_text/grant-text:0s,1s"
+        "grant_text/grant-binds:0s,1s,2s,3s" "grant_text/match-keys:1s,2s" "grant_text/reserve-revoked-p:1s,2s"
+        "ct/ct-eq:0s,1s" "crypto/ct-eq:0s,1s"))
+
+;; Copies with leaks: (what the leaks are, edits, specs that must be reported).
+(def- leaks () -> (list (tuple str (list edit) (list str)))
+  (list (vec "an early exit in the scans, and the general Base64url encoder"
+          (list (vec 0 "(if (fx>= i n) bad\n" "(if (or (fx>= i n) (fx< bad 0)) bad\n") (vec 1 "(if (fx>= i 16) bad\n" "(if (or (fx>= i 16) (fx< bad 0)) bad\n")
+                (vec 1 "(url-chars (b64/base64-encode-ct raw) 0 n (strbuf-new n))" "(crypto/base64url-nopad-encode raw)"))
+          (list "grant_text/stream-grant-token-valid-p:0s" "grant_text/stream-channel-valid-p:0s" "grant_text/live-hex16-p:0s"
+                "grant_text/live-grant-token:0s" "grant_text/live-channel-ok-p:0s,1s,3s" "grant_text/stream-grant-make:0s,3s,4s"))
+        (vec "branches on one character"
+          (list (vec 0 "(fx= (text-public (text-scan tok 0 n 32 45 0)) 0)" "(or (fx= (byte tok 0) 45) (fx= (text-public (text-scan tok 0 n 32 45 0)) 0))")
+                (vec 1 "(fx- (fx+ c (fxand (fxshr (fx- c 48) 60) 48)) (fxand (fxshr (fx- c 44) 60) 46))" "(byte \"-xxx_0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[|]^_`abcdefghijklmnopqrstuvwxyz\" (fx- c 43))")
+                (vec 1 "(let ((msg (cat \"aw8/live/v2\"" "(let ((msg (cat \"aw8/live/v2\" (if (fx= (byte sid 0) 65) \"+\" \"\")")
+                (vec 2 "(crypto/ct-eq inst (sessenv-inst env))" "(and (fx= (byte inst 0) 48) (crypto/ct-eq inst (sessenv-inst env)))")
+                (vec 3 "(cat \"{\\\"grant\\\":\"" "(cat (if (fx= (byte (streamattachgrant-id g) 0) 65) \"{ \\\"grant\\\":\" \"{\\\"grant\\\":\")")
+                (vec 3 "(ct/ct-eq (streamattachgrant-channel g) (streamattachreq-channel rq))"
+                       "(and (fx= (byte ch 0) 98) (ct/ct-eq (streamattachgrant-channel g) (streamattachreq-channel rq)))"))
+          (list "grant_text/stream-grant-token-valid-p:0s" "grant_text/live-grant-token:0s" "grant_text/live-channel:0s,2s,4s" "grant_text/live-channel-ok-p:0s,1s,3s"
+                "grant_text/inst-ok:0s,1s" "grant_text/stream-grant-make:0s,3s,4s" "grant_text/grant-text:0s,1s" "grant_text/grant-binds:0s,1s,2s,3s"))
+        (vec "the session IDs of a revocation compared with equal"
+          (list (vec 4 "(crypto/ct-eq (entry-sid e) sid)" "(equal (entry-sid e) sid)") (vec 4 "(crypto/ct-eq rsid sid)" "(equal rsid sid)"))
+          (list "grant_text/match-keys:1s,2s" "grant_text/reserve-revoked-p:1s,2s"))))
+
+;; "--ct-check spec" pairs.
+(def- ct-args ((xs (list str))) -> (list str) (if (null xs) nil (cons "--ct-check" (cons (car xs) (ct-args (cdr xs))))))
+
+;; Run the verifier on the module in dir/lib for arch: (exit code . output).
+(def- verify ((ivf str) (comp str) (dir str) (lib str) (arch str) (xs (list str))) -> (pair i64 str) !exec
+  (let ((r (sh/exec-cmd (append (list ivf "--compiler" comp "--arch" arch "--file" (cat dir "/driver.aln")
+                                      "--lib-dir" (cat dir "/" lib) "--lib-dir" "lib") (ct-args xs)) nil)))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Print one verdict line; 1 when it failed.
+(def- verdict ((ok bool) (what str) (out str)) -> i64 !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") what (if ok "" (cat "\n" out)))) (if ok 0 1)))
+
+;; Number of times x occurs in s from i on, added to n.
+(def- hits ((s str) (x str) (i i64) (n i64)) -> i64
+  (let ((k (string-find s x i))) (if (fx< k 0) n (hits s x (fx+ k (len x)) (fx+ n 1)))))
+
+;; Those of xs that out does not report at both optimization levels, one per line.
+(def- unreported ((out str) (xs (list str))) -> str
+  (if (null xs) ""
+    (cat (if (fx= (hits out (cat "] " (car xs) " levelA=fail levelB=fail") 0 0) 2) "" (cat "not reported: " (car xs) "\n")) (unreported out (cdr xs)))))
+
+;; Failures among the copies with leaks xs, which are in dir/leak<k>, dir/leak<k+1>, ...
+(def- check-leaks ((ivf str) (comp str) (dir str) (arch str) (xs (list (tuple str (list edit) (list str)))) (k i64) (bad i64)) -> i64 (!io !exec)
+  (if (null xs) bad
+    (let* ((r (verify ivf comp dir (cat "leak" (str k)) arch (at (car xs) 2))) (miss (unreported (cdr r) (at (car xs) 2))))
+      (check-leaks ivf comp dir arch (cdr xs) (fx+ k 1)
+        (fx+ bad (verdict (and (not (fx= (car r) 0)) (equal miss "")) (cat (str (len (at (car xs) 2))) " functions reported with " (at (car xs) 0) " (" arch ", -O1 and -O2)")
+                          (cat miss (cdr r))))))))
+
+;; Failures on one target.
+(def- check-arch ((ivf str) (comp str) (dir str) (arch str)) -> i64 (!io !exec)
+  (let* ((n (str (fx* 2 (len (specs))))) (r (verify ivf comp dir "lib" arch (specs)))
+         (ok (and (fx= (car r) 0) (s/contains (cdr r) (cat "CT-CHECK SUMMARY PASS: " n " of " n " checks passed")))))
+    (check-leaks ivf comp dir arch (leaks) 0 (verdict ok (cat n " checks (" arch ", -O1 and -O2)") (cdr r)))))
+
+;; Write module grant_text with the edits xs to dir/lib.
+(def- write-module ((dir str) (lib str) (xs (list edit))) -> i64 (!fs !fs-ro)
+  (let ((d (cat dir "/" lib))) (sh/mkdir-p d) (write-file (cat d "/grant_text.aln") (grant-text xs)) 0))
+
+;; Write the copies with leaks as leak<k>, leak<k+1>, ...
+(def- write-leaks ((dir str) (xs (list (tuple str (list edit) (list str)))) (k i64)) -> i64 (!fs !fs-ro)
+  (if (null xs) k (let ((_w (write-module dir (cat "leak" (str k)) (at (car xs) 1)))) (write-leaks dir (cdr xs) (fx+ k 1)))))
+
+;; 1 unless the live session makes its tokens with live-grant-token from 18 random bytes.
+(def- check-mint () -> i64 (!io !fs-ro)
+  (verdict (fx= (hits (read-file "lib/mvc/live.aln") "(ms/stream-grant-make (lc/live-grant-token (sys-random-bytes 18)) " 0 0) 1)
+           "live sessions make tokens with live-grant-token" ""))
+
+;; Build the copies in a temporary directory and check both targets. run_mvc_tests.aln counts the [SKIP] line, so the
+;; decision whether the tools can be used is made only here.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler")))
+    (if (or (null ivf) (null comp) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)))
+      (progn (print "[SKIP] mvc_w8_live_grant_ct_test: build/alien-ir-verify or build/alien-compiler not found, or not safe to run") 0)
+      (sh/with-temp-dir "live-grant-ct"
+        (lambda ((dir str)) -> i64
+          (let* ((_m (write-module dir "lib" nil)) (_l (write-leaks dir (leaks) 0)) (_d (write-file (cat dir "/driver.aln") (driver)))
+                 (bad (fx+ (check-mint) (fx+ (check-arch ivf comp dir "x86-64") (check-arch ivf comp dir "aarch64")))))
+            (if (fx= bad 0) (progn (print "LIVE_GRANT_CT_PASSED") 0) 1)))))))

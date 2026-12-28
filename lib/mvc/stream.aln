@@ -106,26 +106,12 @@
     (sub-last-sent i64)
     (sub-gap bool))
 
-  ;; True iff every byte of s[i..n) is base64url ([A-Za-z0-9_-]).
-  (def- token-bytes-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b (byte s i)))
-        (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
-                (fx= b 95) (fx= b 45))
-          (token-bytes-p s (fx+ i 1) n)
-          nil))))
-
-  ;; True iff tok is a 16..128 byte base64url grant token (CSPRNG output from the shell).
-  (def- grant-token-valid-p ((tok str)) -> bool
-    (let ((n (len tok))) (and (fx>= n 16) (fx<= n 128) (token-bytes-p tok 0 n))))
-
   ;; Validated grant expiring ttl-s seconds after now-u: base64url token, valid channel, non-empty sid,
   ;; non-negative uid/epoch/after-seq and a TTL in 1..300 seconds.
   (def stream-grant-make ((token str) (uid i64) (epoch i64) (sid str) (channel str) (after-seq i64) (now-u i64)
                           (ttl-s i64)) -> (res/Result StreamAttachGrant str)
     (cond
-      ((not (grant-token-valid-p token)) (res/Err "stream-grant: invalid token"))
+      ((not (mt/stream-grant-token-valid-p token)) (res/Err "stream-grant: invalid token"))
       ((not (mt/stream-channel-valid-p channel)) (res/Err "stream-grant: invalid channel"))
       ((or (fx< uid 0) (fx< epoch 0) (fx< after-seq 0)) (res/Err "stream-grant: negative uid, epoch or cursor"))
       ((or (fx= (len sid) 0) (fx> (len sid) 256)) (res/Err "stream-grant: invalid sid"))
@@ -404,7 +390,7 @@
   ;; identity the ledger already revoked.
   (def- on-mint ((st BrokerSt) (g StreamAttachGrant) (now-u i64)) -> BrkRes
     (let* ((lg (live-grants st now-u (streamattachgrant-uid g) (streamattachgrant-sid g))) (gm (car lg)))
-      (if (or (not (grant-token-valid-p (streamattachgrant-id g)))
+      (if (or (not (mt/stream-grant-token-valid-p (streamattachgrant-id g)))
               (not (mt/stream-channel-valid-p (streamattachgrant-channel g)))
               (fx< (streamattachgrant-after-seq g) 0)
               (fx< (streamattachgrant-uid g) 0)
@@ -461,6 +447,13 @@
   (def- on-attach ((st BrokerSt) (rq StreamAttachReq) (p (pid StreamSubEvent))) -> BrkRes (!actors !try)
     (let* ((a (attach-admit st rq)) (g (cdr a))) (if (null g) (car a) (attach-register (brkres-st (car a)) g p))))
 
+  ;; True iff rq comes from the identity and names the channel g was minted for. Session ids, and lv: channels with their
+  ;; MAC, are compared with ct-eq; their lengths, uid, epoch and which part differs are public.
+  (def- grant-binds-p ((g StreamAttachGrant) (rq StreamAttachReq)) -> bool
+    (and (fx= (streamattachgrant-uid g) (streamattachreq-uid rq)) (fx= (streamattachgrant-epoch g) (streamattachreq-epoch rq))
+         (ct/ct-eq (streamattachgrant-sid g) (streamattachreq-sid rq))
+         (ct/ct-eq (streamattachgrant-channel g) (streamattachreq-channel rq))))
+
   ;; The grant checks of on-attach: (refusal . nil), or (state with the grant consumed . grant) once admitted.
   (def- attach-admit ((st BrokerSt) (rq StreamAttachReq)) -> (pair BrkRes (? StreamAttachGrant))
     (let* ((tok (streamattachreq-grant-id rq)) (gm (brokerst-grants st)) (g (get gm tok))
@@ -469,10 +462,7 @@
         ((null g) (cons (make-brkres st nil 0 "stream: unknown or spent grant") nil))
         ((fx> now-u (streamattachgrant-expires-at-unix g))
          (cons (make-brkres (brokerst-with-grants st (del gm tok)) nil 0 "stream: grant expired") nil))
-        ((not (and (fx= (streamattachgrant-uid g) (streamattachreq-uid rq))
-                   (fx= (streamattachgrant-epoch g) (streamattachreq-epoch rq))
-                   (ct/ct-eq (streamattachgrant-sid g) (streamattachreq-sid rq))
-                   (equal (streamattachgrant-channel g) (streamattachreq-channel rq))))
+        ((not (grant-binds-p g rq))
          (cons (make-brkres st nil 0 "stream: grant binding mismatch") nil))
         (t
          (let* ((st1 (brokerst-with-grants st (del gm tok)))
@@ -893,7 +883,7 @@
        (let ((gs (query-all qs "grant" nil)) (cs (query-all qs "channel" nil)))
          (cond
            ((or (null gs) (not (null (cdr gs))) (null cs) (not (null (cdr cs)))) (res/Err "stream: grant and channel required once"))
-           ((not (grant-token-valid-p (car gs))) (res/Err "stream: invalid grant token"))
+           ((not (mt/stream-grant-token-valid-p (car gs))) (res/Err "stream: invalid grant token"))
            ((not (mt/stream-channel-valid-p (car cs))) (res/Err "stream: invalid channel"))
            (t (res/Ok (cons (car gs) (car cs)))))))))
 
