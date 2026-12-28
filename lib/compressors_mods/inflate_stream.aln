@@ -183,24 +183,25 @@
               (fill-sub cnt sorted (fx+ rbits 1) max-b rbits pos (i32-vec-ref cnt (fx+ rbits 1))
                         (fxshl code 1) -1 0 0 (fxshl 1 rbits) tb)))))))
 
-  ;; Build a fixed or code-length tree, which must be complete and has no second-level tables.
+  ;; Build a code-length tree, which must be complete and has no second-level tables.
   (def- build-huff ((lens i32-vec) (n i64) (rbits i64)) -> (res/Result i32-vec str)
     (match (plan-huff lens 0 n rbits rbits 'complete)
       ((res/Err msg) (res/Err msg))
       ((res/Ok plan) (res/Ok (fill-huff lens 0 n rbits rbits plan)))))
 
-  ;; Populate RFC 1951 fixed literal/length (288) or distance (32) code lengths.
-  (def- fixed-lens-loop ((v !i32-vec) (i i64) (n i64) (dist bool)) -> !i32-vec
-    (if (fx>= i n) v
-      (let ((l (cond (dist 5) ((fx< i 144) 8) ((fx< i 256) 9) ((fx< i 280) 7) (t 8))))
-        (fixed-lens-loop (i32-vec-set v i l) (fx+ i 1) n dist))))
+  ;; Installs a run of fixed canonical codes without allocating or sorting a length vector.
+  (def- fill-fixed! ((tb !i32-vec) (sym i64) (end i64) (delta i64) (bits i64) (lim i64)) -> !i32-vec
+    (if (fx>= sym end) tb
+      (fill-fixed! (fill-stride tb (rev-bits (fx+ sym delta) bits 0) (fxshl 1 bits) lim (fxor (fxshl sym 5) bits))
+                   (fx+ sym 1) end delta bits lim)))
 
   ;; Build RFC 1951 fixed literal/length (9-bit root) or distance (5-bit root) lookup table.
   (def- make-fixed-table ((dist bool)) -> i32-vec
-    (let ((lens (fixed-lens-loop (i32-vec-make (if dist 32 288) 0) 0 (if dist 32 288) dist)))
-      (match (build-huff lens (if dist 32 288) (if dist 5 9))
-        ((res/Ok tb) tb)
-        ((res/Err _) (i32-vec-make 0 0)))))
+    (if dist (fill-fixed! (i32-vec-make 32 0) 0 32 0 5 32)
+      (let* (((t0 !i32-vec) (fill-fixed! (i32-vec-make 512 0) 0 144 48 8 512))
+             ((t1 !i32-vec) (fill-fixed! t0 144 256 256 9 512))
+             ((t2 !i32-vec) (fill-fixed! t1 256 280 -256 7 512)))
+        (fill-fixed! t2 280 288 -88 8 512))))
 
   ;; RFC 1951 code-length permutation order (19 entries).
   (def- cl-order () -> (vec i64) #(16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15))

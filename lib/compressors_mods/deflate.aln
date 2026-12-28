@@ -250,6 +250,13 @@
                 (r5-fill-hi! kind lens off (fx+ i 1) n base lim maxp n1
                              (fill-u32! tab (fx+ so (fxshr rev maxp)) (fxshl 1 (fx- l maxp)) (fx+ so (fxshl 1 sb)) e)))))))))
 
+  ;; Installs long codes after the short-code period has been replicated.
+  (def- r5-patch-hi! ((kind i64) (lens &u8-vec) (off i64) (n i64) (base i64) (lim i64)
+                      (bits i64) (long bool) (counts &i32-vec) (tab !u8-vec)) -> !u8-vec
+    (let* (((next !i32-vec) (hc-next counts (i32-vec-make 16 0) 2 0))
+           ((linked !u8-vec) (if long (r5-sec-links! counts next bits base lim tab) tab)))
+      (r5-fill-hi! kind lens off 0 n base lim bits next linked)))
+
   ;; Builds R5 decode table: tab[0..12288) litlen primary+secondary, tab[12288..16384) 10-bit dist primary,
   ;; and tab[16384..24576) used first as 2-lit pack scratch when do-p2, then for O(1) 11..15-bit dist secondary tables.
   (def- r5-build-tab! ((lens &u8-vec) (nlen i64) (ndist i64) (cl &i32-vec) (cd &i32-vec) (cl-left i64) (cd-left i64) (do-p2 bool) (tab !u8-vec) (emp u8-vec)) -> !u8-vec
@@ -258,15 +265,12 @@
            ((u0 !u8-vec) (if (not (fx= cl-left 0)) (fill-u32! tab 0 1 256 268435456) tab))
            ((u1 !u8-vec) (r5-fill-lo! 0 lens 0 0 nlen 0 256 (hc-next cl (i32-vec-make 16 0) 2 0) u0))
            ((u2 !u8-vec) (dup-u8! u1 0 1024 8192))
-           ((u3 !u8-vec) (if has-hi-l (let* (((nxl !i32-vec) (hc-next cl (i32-vec-make 16 0) 2 0))
-                                             ((u2b !u8-vec) (if has-long-l (r5-sec-links! cl nxl 11 0 2048 u2) u2)))
-                                        (r5-fill-hi! 0 lens 0 0 nlen 0 2048 11 nxl u2b)) u2))
+           ((u3 !u8-vec) (if has-hi-l (r5-patch-hi! 0 lens 0 nlen 0 2048 11 has-long-l cl u2) u2))
            ((u3b !u8-vec) (if do-p2 (let (((up !u8-vec) (u8-vec-copy u3 16384 u3 0 8192))) (u8-vec-png-unfilter-row 12 3 up 0 up 4096 emp 0 2048)) u3))
            ((u4 !u8-vec) (if (or (not (fx= cd-left 0)) has-long-d (fx= mx-d 0)) (u8-vec-fill u3b 12288 (fxshl dsz 2) 0) u3b))
            ((u5 !u8-vec) (r5-fill-lo! 1 lens nlen 0 ndist 3072 (fx+ 3072 dsz) (hc-next cd (i32-vec-make 16 0) 2 0) u4))
            ((u6 !u8-vec) (dup-u8! u5 12288 (fxshl dsz 2) 4096)))
-      (if has-hi-d (let* (((nxd !i32-vec) (hc-next cd (i32-vec-make 16 0) 2 0)) ((u6b !u8-vec) (if has-long-d (r5-sec-links! cd nxd 10 3072 4096 u6) u6)))
-                     (r5-fill-hi! 1 lens nlen 0 ndist 3072 4096 10 nxd u6b)) u6)))
+      (if has-hi-d (r5-patch-hi! 1 lens nlen ndist 3072 4096 10 has-long-d cd u6) u6)))
 
   ;; Builds a compact dynamic R5 decode table sized to actual code lengths (no 2-lit packing) for small dynamic blocks.
   (def- r5-build-compact! ((lens &u8-vec) (nlen i64) (ndist i64) (cl &i32-vec) (cd &i32-vec) (cl-left i64) (cd-left i64) (tab !u8-vec)) -> !u8-vec
@@ -279,15 +283,11 @@
            ((u0 !u8-vec) (if (not (fx= cl-left 0)) (fill-u32! t0 0 1 lt-lo 268435456) t0))
            ((u1 !u8-vec) (r5-fill-lo! 0 lens 0 0 nlen 0 lt-lo (hc-next cl (i32-vec-make 16 0) 2 0) u0))
            ((u2 !u8-vec) (if (fx> lt-sz 256) (dup-u8! u1 0 1024 (fxshl lt-sz 2)) u1))
-           ((u3 !u8-vec) (if (fx>= mx-l 9) (let* (((nxl !i32-vec) (hc-next cl (i32-vec-make 16 0) 2 0))
-                                                  ((u2b !u8-vec) (if has-sec-l (r5-sec-links! cl nxl lt-bits 0 lt-sz u2) u2)))
-                                             (r5-fill-hi! 0 lens 0 0 nlen 0 lt-sz lt-bits nxl u2b)) u2))
+           ((u3 !u8-vec) (if (fx>= mx-l 9) (r5-patch-hi! 0 lens 0 nlen 0 lt-sz lt-bits has-sec-l cl u2) u2))
            ((u4 !u8-vec) (if (or (not (fx= cd-left 0)) has-sec-d (fx= mx-d 0)) (u8-vec-fill u3 (fxshl dt-base 2) (fxshl dt-lo 2) 0) u3))
            ((u5 !u8-vec) (r5-fill-lo! 1 lens nlen 0 ndist dt-base (fx+ dt-base dt-lo) (hc-next cd (i32-vec-make 16 0) 2 0) u4))
            ((u6 !u8-vec) (if (fx> dt-sz 256) (dup-u8! u5 (fxshl dt-base 2) 1024 (fxshl dt-sz 2)) u5)))
-      (if (fx>= mx-d 9) (let* (((nxd !i32-vec) (hc-next cd (i32-vec-make 16 0) 2 0))
-                               ((u6b !u8-vec) (if has-sec-d (r5-sec-links! cd nxd dt-bits dt-base (fx+ dt-base dt-sz) u6) u6)))
-                          (r5-fill-hi! 1 lens nlen 0 ndist dt-base (fx+ dt-base dt-sz) dt-bits nxd u6b)) u6)))
+      (if (fx>= mx-d 9) (r5-patch-hi! 1 lens nlen ndist dt-base (fx+ dt-base dt-sz) dt-bits has-sec-d cd u6) u6)))
 
   ;; Computes packed compact-table metadata: lt-bits(0..3) | dt-bits(4..7) | dt-base(8..19) | cinfo(20..22) | has-d(23).
   (def- compact-meta ((cl &i32-vec) (cd &i32-vec) (cinfo i64)) -> i64
@@ -296,13 +296,27 @@
            (dt-bits (cond ((fx= mx-d 0) 1) ((fx<= mx-d 8) mx-d) ((fx<= mx-d 13) 8) (t 10))))
       (fxor lt-bits (fxor (fxshl dt-bits 4) (fxor (fxshl dt-base 8) (fxor (fxshl cinfo 20) (if (fx> mx-d 0) 8388608 0)))))))
 
-  ;; Builds immutable 16 KiB fixed R5 decode table (fixed literals are 8-9 bits, so no 2-lit pair fits in 11 bits).
-  ;; The RFC 1951 3.2.6 lengths are 8 everywhere except 144..255 = 9, 256..279 = 7 and the 288..319 distances = 5.
+  ;; Installs one RFC 1951 fixed canonical code range in its shortest repeating R5 table.
+  (def- fill-fixed-r5! ((tab !u8-vec) (sym i64) (end i64) (delta i64) (bits i64) (base i64) (lim i64)) -> !u8-vec
+    (if (fx>= sym end) tab
+      (fill-fixed-r5! (fill-u32! tab (fx+ base (rev15 (fx+ sym delta) bits)) (fxshl 1 bits) lim
+                                 (r5-pack (if (fx= base 0) 0 1) sym bits))
+                      (fx+ sym 1) end delta bits base lim)))
+
+  ;; Installs the four literal/length ranges from RFC 1951 section 3.2.6.
+  (def- fill-fixed-literals! ((tab !u8-vec)) -> !u8-vec
+    (let* (((t0 !u8-vec) (fill-fixed-r5! tab 0 144 48 8 0 512))
+           ((t1 !u8-vec) (fill-fixed-r5! t0 144 256 256 9 0 512))
+           ((t2 !u8-vec) (fill-fixed-r5! t1 256 280 -256 7 0 512)))
+      (fill-fixed-r5! t2 280 288 -88 8 0 512)))
+
+  ;; Repeats the 9-bit literal and 5-bit distance tiles to the R5 decoder's 11-bit and 10-bit widths.
+  ;; Two fixed literals take at least 16 bits, so no pair fits in 11 bits.
   (def- build-fixed-r5 () -> u8-vec
-    (let* ((lens (u8-vec-fill (u8-vec-fill (u8-vec-fill (u8-vec-make 320 8) 144 112 9) 256 24 7) 288 32 5))
-           ((cl !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 16 0) 7 24) 8 152) 9 112))
-           ((cd !i32-vec) (i32-vec-set (i32-vec-make 16 0) 5 32)))
-      (r5-build-tab! lens 288 32 cl cd 0 0 nil (u8-vec-make 16384 0) (u8-vec-make 0 0))))
+    (let* (((tab !u8-vec) (u8-vec-make 16384 0))
+           ((lit !u8-vec) (dup-u8! (fill-fixed-literals! tab) 0 2048 8192))
+           ((dist !u8-vec) (fill-fixed-r5! lit 0 32 0 5 3072 3104)))
+      (dup-u8! dist 12288 128 4096)))
 
   ;; Prebuild reusable fixed Huffman decode table for callers decoding many streams.
   (def deflate-fixed-ctx () -> DeflateCtx (make-deflatectx (build-fixed-r5) nil))

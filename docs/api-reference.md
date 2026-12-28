@@ -3480,15 +3480,15 @@ Pure, resumable O(1)-memory RFC 1951 DEFLATE inflater (`--caps none --strict-typ
   - **Signature:** Types
   - **Cap:** `pure`
   - **Description:** Step outcome `(InflateStep bytes consumed done)` and affine `!record` streaming inflater handle.
-- **[`inflate-stream-new`](../lib/compressors_mods/inflate_stream.aln#L274) / [`inflate-stream-init`](../lib/compressors_mods/inflate_stream.aln#L284):**
+- **[`inflate-stream-new`](../lib/compressors_mods/inflate_stream.aln#L275) / [`inflate-stream-init`](../lib/compressors_mods/inflate_stream.aln#L285):**
   - **Signature:** `(inflate-stream-new max-out max-work max-empty)`
   - **Cap:** `pure`
   - **Description:** Create an affine streaming inflater enforcing cumulative output, unified work, and zero-output block limits.
-- **[`inflate-stream-step!`](../lib/compressors_mods/inflate_stream.aln#L751):**
+- **[`inflate-stream-step!`](../lib/compressors_mods/inflate_stream.aln#L752):**
   - **Signature:** `(inflate-stream-step! s input off max-chunk)`
   - **Cap:** `pure`
   - **Description:** Consume `s` and advance decoding from `input[off..]` up to `max-chunk` (`<= 65536`) output bytes, returning the updated handle.
-- **[`inflate-stream-out`](../lib/compressors_mods/inflate_stream.aln#L288) / [`inflate-stream-tail`](../lib/compressors_mods/inflate_stream.aln#L293) / [`inflate-stream-done-p`](../lib/compressors_mods/inflate_stream.aln#L297):**
+- **[`inflate-stream-out`](../lib/compressors_mods/inflate_stream.aln#L289) / [`inflate-stream-tail`](../lib/compressors_mods/inflate_stream.aln#L294) / [`inflate-stream-done-p`](../lib/compressors_mods/inflate_stream.aln#L298):**
   - **Signature:** Borrowed accessors
   - **Cap:** `pure`
   - **Description:** Read the last `(res/Result InflateStep DeflateErr)`, unread byte-aligned tail bytes after stream completion, or completion flag without consuming the handle.
@@ -3627,7 +3627,7 @@ accumulate into a `!strbuf` seeded `<= max(32, lim)` (32 B runtime `strbuf-new` 
 power-of-two doubling (or bounded ratio-guided projection `<= lim` on exact-end streams) up to
 `max(32, < 2 * lim)` capacity during streaming.
 
-- **[`zlib-compress-filtered-level`](../lib/compressors_mods/deflate.aln#L1651):**
+- **[`zlib-compress-filtered-level`](../lib/compressors_mods/deflate.aln#L1665):**
   - **Signature:** `(zlib-compress-filtered-level data level)` (`str i64 -> str`)
   - **Cap:** `pure`
   - **Description:** Compress filtered residual data (such as PNG scanlines) to an RFC 1950 zlib stream at level `0..9` using the `Z_FILTERED` strategy (level `0` emits stored blocks; levels `1..9` match 6+ byte spans with bounded dynamic Huffman trees).
