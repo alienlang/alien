@@ -1,0 +1,40 @@
+;;; tests/media/photo_thumbnail_mods/checks_controls.aln -- Damaged thumbnails that the pixel error limits must reject.
+
+(module photo_thumbnail_mods.checks_controls
+  (import image :as img)
+  (import jpeg_thumb :as jth)
+  (import photo_thumbnail_mods.support :only (need check imin))
+  (import photo_thumbnail_mods.checks_table :only (Expectation))
+  (import photo_thumbnail_mods.checks_reference :only (reference-bytes!))
+  (import photo_thumbnail_mods.checks_errors :only (errors within-pixel-limits error-report))
+  (export check-negative-controls)
+
+  ;; Introduces a one-pixel shift, an 8x8 damaged block, or a five-level blue shift.
+  (def- damage-pixels! ((kind sym) (actual u8-vec) (w i64) (ch i64) (i i64) (out !u8-vec)) -> u8-vec
+    (if (fx= i (u8-vec-len actual)) out
+      (let* ((p (fx/ i ch)) (y (fx/ p w)) (x (fx- p (fx* y w)))
+             (shift (and (eq kind 'shift) (fx> x 0)))
+             (value (u8-vec-ref actual (if shift (fx- i ch) i)))
+             (delta (cond ((and (eq kind 'color) (fx= (fx- i (fx* p ch)) 2)) 5)
+                          ((and (eq kind 'block) (fx>= x 32) (fx< x 40) (fx>= y 32) (fx< y 40)) 3)
+                          (t 0))))
+        (damage-pixels! kind actual w ch (fx+ i 1) (u8-vec-set out i (imin 255 (fx+ value delta)))))))
+
+  ;; Fails if the production row's tolerances would let a specific regression pass.
+  (def- check-rejected ((control str) (actual u8-vec) (ref u8-vec) (w i64) (ch i64) (expect Expectation)) -> i64 !io
+    (let* ((n (u8-vec-len ref)) (diff (errors actual ref (fx* w ch) (fx* 4 ch) 0 0 0 0 0))
+           (report (cat control " " (error-report diff n ch))))
+      (check (not (within-pixel-limits diff expect n ch)) (cat "accepted negative control: " report))
+      (print (cat "rejected " report))
+      0))
+
+  ;; Uses a real 1/8 decode to exercise the scale control for a request that needs 1/4.
+  (def check-negative-controls ((data str) (actual u8-vec) (ref u8-vec) (w i64) (h i64) (ch i64)
+                                 (expect Expectation)) -> i64 !io
+    (let* ((n (u8-vec-len ref))
+           (scaled (need (jth/jpeg-decode-scaled data 8 (img/image-default-limits)) "force JPEG scale 1/8"))
+           (wrong (reference-bytes! scaled 6 w h ch 0 n (u8-vec-make n 0))))
+      (check-rejected "shift by one pixel" (damage-pixels! 'shift actual w ch 0 (u8-vec-make n 0)) ref w ch expect)
+      (check-rejected "damaged 8x8 block" (damage-pixels! 'block actual w ch 0 (u8-vec-make n 0)) ref w ch expect)
+      (check-rejected "blue shift by five" (damage-pixels! 'color actual w ch 0 (u8-vec-make n 0)) ref w ch expect)
+      (check-rejected "forced JPEG 1/8" wrong ref w ch expect))))

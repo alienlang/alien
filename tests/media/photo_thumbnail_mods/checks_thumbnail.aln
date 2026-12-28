@@ -1,0 +1,66 @@
+;;; tests/media/photo_thumbnail_mods/checks_thumbnail.aln -- Pixel, outcome and source-format checks for one thumbnail request.
+
+(module photo_thumbnail_mods.checks_thumbnail
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import media_tile :as mt)
+  (import media_frame :as mf)
+  (import photo_thumbnail_mods.support :only (need check))
+  (import photo_thumbnail_mods.checks_table :only (Expectation expectation-reason expectation-scale))
+  (import photo_thumbnail_mods.checks_reference :only (reference-bytes! reference-image))
+  (import photo_thumbnail_mods.checks_errors :only (errors within-pixel-limits error-report))
+  (import photo_thumbnail_mods.checks_controls :only (check-negative-controls))
+  (export check-pixels check-outcome check-recipe)
+
+  ;; Checks thumbnail geometry and color against area-filtered, full-decoded pixels.
+  (def check-pixels ((tr mt/ThumbResult) (im img/Image) (ori i64) (size i64) (label str)
+                      (dir str) (expect Expectation) (control-data str)) -> i64 (!fs !io)
+    (let* ((short (fx/ (fx* size 3) 4)) (turned (fx= ori 6))
+           (w (if turned short size)) (h (if turned size short))
+           (fr (mt/thumbresult-frame tr)) (actual (mf/frame-buffer fr 0))
+           (ch (img/image-channels im)) (n (fx* (fx* w h) ch)))
+      (check (and (fx= w (mf/frame-width fr)) (fx= h (mf/frame-height fr)) (fx= n (u8-vec-len actual))
+                  (fx= ori (mt/thumbresult-orientation tr)) (equal turned (mt/thumbresult-orient-applied tr)))
+             (cat label ": wrong dimensions, channel count, or orientation"))
+      (let* ((filtered (reference-image im (expectation-scale expect) label))
+             (ref (reference-bytes! filtered ori w h ch 0 n (u8-vec-make n 0)))
+             (diff (errors actual ref (fx* w ch) (fx* 4 ch) 0 0 0 0 0))
+             (report (error-report diff n ch)))
+        (check (within-pixel-limits diff expect n ch) (cat label ": pixel error " report))
+        (if (fx> (len control-data) 0) (check-negative-controls control-data actual ref w h ch expect) 0)
+        (if (fx> (len dir) 0) (write-file (cat dir "/" label ".rgbx") (bytes-from-tvec ref 0 n)) nil)
+        (print (cat label " works " report))
+        1)))
+
+  ;; Requires the precise limit or returns the thumbnail for reference comparison.
+  (def check-outcome ((r (res/Result mt/ThumbResult str)) (expect Expectation) (label str)) -> (res/Result mt/ThumbResult str) !io
+    (let ((want (expectation-reason expect)))
+      (match r
+        ((res/Ok _) (check (equal want "") (cat label ": now works; update this row to works and run the pixel check")))
+        ((res/Err e)
+         (check (equal want e) (cat label ": expected " (if (equal want "") "works" want) ", got " e))
+         (print (cat label " " e))))
+      r))
+
+  ;; Checks the format and distinguishes grouped JPEG factors from the fast layouts.
+  (def check-recipe ((kind sym) (probe mt/MediaProbe) (data str) (name str)) -> i64
+    (let ((fmt (mt/mediaprobe-format probe)))
+      (cond
+        ((or (eq kind 'jpeg420) (eq kind 'jpeg444) (eq kind 'jpeg444-grouped)
+           (eq kind 'jpeg422-grouped) (eq kind 'progressive))
+         (let* ((lay (need (jpg/jpeg-probe-sof-layout data 16384 16384) name))
+                (hs (jpg/jpegsoflayout-comp-h lay)) (vs (jpg/jpegsoflayout-comp-v lay))
+                (yh (if (or (eq kind 'jpeg444) (eq kind 'jpeg444-grouped)) 1 2))
+                (yv (if (eq kind 'jpeg444) 1 2))
+                (cv (if (or (eq kind 'jpeg444-grouped) (eq kind 'jpeg422-grouped)) 2 1)))
+           (check (and (eq fmt 'jpeg) (fx= 3 (mt/mediaprobe-channels probe))
+                       (fx= (at hs 0) yh) (fx= (at hs 1) 1) (fx= (at hs 2) 1)
+                       (fx= (at vs 0) yv) (fx= (at vs 1) cv) (fx= (at vs 2) cv))
+                  (cat name ": incorrect JPEG sampling factors"))))
+        ((eq kind 'vp8) (check (eq fmt 'webp-vp8) (cat name ": expected VP8")))
+        ((eq kind 'vp8l) (check (eq fmt 'webp-ll) (cat name ": expected VP8L")))
+        (t (check (and (eq fmt 'png)
+                       (fx= (mt/mediaprobe-channels probe)
+                            (if (or (eq kind 'png-rgba-ui) (eq kind 'png-rgba-photo)) 4 3)))
+                  (cat name ": incorrect PNG format or channels")))))))

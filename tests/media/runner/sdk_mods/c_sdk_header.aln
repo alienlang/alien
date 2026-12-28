@@ -1,0 +1,73 @@
+;;; tests/media/runner/sdk_mods/c_sdk_header.aln -- Compile-time check of the amm_core.h struct layouts, prototypes and platform constants.
+
+(module runner.sdk_mods.c_sdk_header
+  (import sh :as sh)
+  (import runner.support :only (timeout-path show))
+  (export sdk-c-check-header)
+
+  ;; C11 -fsyntax-only ABI header pin: verifies amm_core.h sizeof/offsetof (including -fshort-enums), all public
+  ;; amm_* prototype signatures, AmmTestHooks layout under AMM_TESTING, and <pthread.h>/<dlfcn.h>/<sys/mman.h> constants.
+  (def sdk-c-check-header ((cc str) (prof str) (tag str) (flags (list str))) -> i64 (!io !fs-ro !exec)
+    (let* ((probe (cat "#include <dlfcn.h>\n#include <pthread.h>\n#include <stddef.h>\n"
+                       "#include <sys/mman.h>\n#include <sys/utsname.h>\n#include \"amm_core.h\"\n"
+                       "#define O(T, F) offsetof(Amm##T, F)\n"
+                       "_Static_assert(sizeof(pthread_mutex_t) <= 128 && sizeof(pthread_cond_t) <= 112"
+                       " && sizeof(pthread_t) == 8, \"pthread sizes\");\n"
+                       "_Static_assert(RTLD_LAZY == 1, \"RTLD_LAZY\");\n"
+                       "_Static_assert(sizeof(AmmError) == 4 && sizeof(AmmPixelFormat) == 4 && sizeof(AmmContainerFormat) == 4, \"enum sizes\");\n"
+                       "_Static_assert(O(Limits, struct_size) == 0 && O(Limits, max_width) == 4 && O(Limits, max_height) == 8"
+                       " && O(Limits, max_pixels) == 16 && O(Limits, max_bytes) == 24 && O(Limits, max_frames) == 32"
+                       " && O(Limits, max_input_bytes) == 36 && O(Limits, max_output_bytes) == 40 && O(Limits, auto_orient) == 44"
+                       " && sizeof(AmmLimits) == 48, \"AmmLimits\");\n"
+                       "_Static_assert(O(Image, struct_size) == 0 && O(Image, data) == 8 && O(Image, len) == 16 && O(Image, width) == 24"
+                       " && O(Image, height) == 28 && O(Image, channels) == 32 && O(Image, pixel_format) == 36 && O(Image, orientation) == 40"
+                       " && O(Image, orientation_applied) == 41 && O(Image, thumbnail_source) == 42 && sizeof(AmmImage) == 48, \"AmmImage\");\n"
+                       "_Static_assert(sizeof(AmmProbe) == 24 && O(Probe, format) == 4 && O(Probe, width) == 8 && O(Probe, height) == 12"
+                       " && O(Probe, channels) == 16 && O(Probe, bit_depth) == 17 && O(Probe, interlaced) == 18 && O(Probe, progressive) == 19"
+                       " && O(Probe, orientation) == 20, \"AmmProbe\");\n"
+                       "_Static_assert(sizeof(AmmMeta) == 56 && O(Meta, icc_data) == 8 && O(Meta, icc_len) == 16 && O(Meta, exif_data) == 24"
+                       " && O(Meta, exif_len) == 32 && O(Meta, xmp_data) == 40 && O(Meta, xmp_len) == 48, \"AmmMeta\");\n"
+                       "#ifdef __APPLE__\n"
+                       "_Static_assert((PROT_READ | PROT_WRITE) == 3 && (MAP_PRIVATE | MAP_ANON) == 4098, \"mmap\");\n"
+                       "_Static_assert(PTHREAD_CANCEL_DISABLE == 0, \"PTHREAD_CANCEL_DISABLE\");\n"
+                       "#else\n"
+                       "_Static_assert((PROT_READ | PROT_WRITE) == 3 && (MAP_PRIVATE | MAP_ANON) == 34, \"mmap\");\n"
+                       "_Static_assert(PTHREAD_CANCEL_DISABLE == 1, \"PTHREAD_CANCEL_DISABLE\");\n"
+                       "_Static_assert(offsetof(struct utsname, sysname) == 0 && offsetof(struct utsname, machine) == 260, \"utsname\");\n"
+                       "#endif\n"
+                       "uint32_t (*p_abi)(void) = amm_abi_version;\n"
+                       "void (*p_ii)(AmmImage *) = amm_image_init;\n"
+                       "void (*p_pi)(AmmProbe *) = amm_probe_init;\n"
+                       "void (*p_mi)(AmmMeta *) = amm_meta_init;\n"
+                       "void (*p_mf)(AmmMeta *) = amm_meta_free;\n"
+                       "AmmLimits (*p_lim)(void) = amm_limits_default;\n"
+                       "AmmError (*p_dec)(const uint8_t *, size_t, const AmmLimits *, AmmImage *) = amm_decode;\n"
+                       "AmmError (*p_exif)(const uint8_t *, size_t, uint8_t *) = amm_exif_orientation;\n"
+                       "uint8_t (*p_tiff)(const uint8_t *, size_t) = amm_exif_tiff_orientation;\n"
+                       "AmmError (*p_enc)(const uint8_t *, size_t, uint32_t, uint32_t, AmmPixelFormat, AmmContainerFormat, uint8_t, const AmmLimits *, uint8_t **, size_t *) = amm_encode;\n"
+                       "AmmError (*p_nv)(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint8_t *, size_t) = amm_camera_nv21_grade;\n"
+                       "AmmError (*p_pr)(const uint8_t *, size_t, AmmProbe *) = amm_probe;\n"
+                       "AmmError (*p_reg)(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, uint32_t, const AmmLimits *, AmmImage *) = amm_decode_region;\n"
+                       "AmmError (*p_meta)(const uint8_t *, size_t, AmmMeta *) = amm_extract_meta;\n"
+                       "AmmError (*p_th)(const uint8_t *, size_t, uint32_t, uint32_t, const AmmLimits *, AmmImage *) = amm_decode_thumbnail;\n"
+                       "AmmError (*p_th_ex)(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, const AmmLimits *, AmmImage *) = amm_decode_thumbnail_ex;\n"
+                       "const char *(*p_err)(void) = amm_last_error;\n"
+                       "AmmError (*p_shut)(void) = amm_shutdown;\n"
+                       "void (*p_if)(AmmImage *) = amm_image_free;\n"
+                       "void (*p_bf)(uint8_t *) = amm_buffer_free;\n"
+                       "#ifdef AMM_TESTING\n"
+                       "_Static_assert(sizeof(AmmTestHooks) == 40 && offsetof(AmmTestHooks, fail_pthread_create) == 0"
+                       " && offsetof(AmmTestHooks, fail_lib_init) == 4 && offsetof(AmmTestHooks, delay_start_ms) == 8"
+                       " && offsetof(AmmTestHooks, delay_cmd_ms) == 12 && offsetof(AmmTestHooks, force_trap_once) == 16"
+                       " && offsetof(AmmTestHooks, fail_teardown) == 20 && offsetof(AmmTestHooks, on_starting_hook) == 24"
+                       " && offsetof(AmmTestHooks, on_cmd_enter_hook) == 32, \"AmmTestHooks\");\n"
+                       "void (*p_hooks)(const AmmTestHooks *) = amm_test_set_hooks;\n"
+                       "void (*p_reset)(void) = amm_test_reset_after_shutdown;\n"
+                       "#endif\n"))
+           (r (sh/exec-cmd (append (list (timeout-path) "60" cc "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                                         "-Wpedantic" "-D_DEFAULT_SOURCE" "-D_DARWIN_C_SOURCE" (cat "-DAMM_PROFILE=" prof)
+                                         "-Iext/media_mobile/core")
+                                   (append flags (list "-x" "c" "-"))) probe)))
+      (if (= (at r 0) 0)
+        0
+        (progn (print (cat "[FAIL] sdk_c " tag " header ABI check failed")) (show (at r 1) (at r 2)) 1)))))

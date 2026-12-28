@@ -1,0 +1,70 @@
+;;; tests/stdlib/media/wav_checked_mods/validation_errors_7_to_12.aln -- Data size, cap, auxiliary chunk, encoder destination and trailing byte errors.
+
+(module wav_checked_mods.validation_errors_7_to_12
+  (export test-errors-7-to-12)
+  (import wav_checked :as wav)
+  (import wav_checked_mods.fixtures
+    :only (u8-eq? copy-bytes u8-zeros u8-fill mk-fcc make-fmt16 build-wav val-def sample-pcm16-wav))
+
+  ;; Test error codes -7 through -12 (alignment/empty data, bomb caps, strict chunks, dst small, chunk storm, trailing).
+  (def test-errors-7-to-12 () -> bool
+    (let* ((ok (sample-pcm16-wav))
+           (f16 (make-fmt16 1 2 44100 176400 4 16))
+           (d16 (u8-fill 16 1))
+           ;; -7: empty data & misaligned partial sample frame (5 bytes for 4-byte blockAlign)
+           (empty-data (build-wav (list (cons 544501094 f16) (cons 1635017060 (u8-zeros 0)))))
+           (misaligned (build-wav (list (cons 544501094 f16) (cons 1635017060 (u8-fill 5 1)))))
+           ;; -9: auxiliary chunks (odd-size JUNK before fmt + LIST after data)
+           (junk3 (cons (mk-fcc 74 85 78 75) (u8-fill 3 33)))
+           (list4 (cons (mk-fcc 76 73 83 84) (u8-fill 4 44)))
+           (with-aux (build-wav (list junk3 (cons 544501094 f16) (cons 1635017060 d16) list4)))
+           ;; -10: encoder dst too small leaves 0xAA-filled buffer untouched
+           (pcm16 (u8-vec-make 16 55))
+           (small-dst (wav/wav-encode-pcm16-into 2 44100 4 pcm16 0 (u8-vec-make 59 170) 0))
+           (off-dst (wav/wav-encode-pcm16-into 2 44100 4 pcm16 0 (u8-vec-make 66 170) 7))
+           ;; -12: trailing bytes + chained two WAVs in one buffer
+           (trail (copy-bytes (u8-vec-make 65 99) 0 ok 0 60))
+           ((chain0 !u8-vec) (copy-bytes (u8-vec-make 120 0) 0 ok 0 60))
+           (chain (copy-bytes chain0 60 ok 0 60)))
+      (and
+        ;; -7 empty data (rejected by default, accepted with FLAG-ALLOW-EMPTY-DATA=4) & misaligned data
+        (fx= (val-def empty-data 0) -7)
+        (fx= (val-def empty-data 4) (u8-vec-len empty-data))
+        (fx= (val-def misaligned 0) -7)
+        (fx= (val-def misaligned 4) -7)
+        ;; -8 max-frames & max-data-bytes exact boundary accept vs reject
+        (fx= (wav/wav-validate ok 0 60 0 64 768000 4 16 64) 60)
+        (fx= (wav/wav-validate ok 0 60 0 64 768000 3 16 64) -8)
+        (fx= (wav/wav-validate ok 0 60 0 64 768000 4 15 64) -8)
+        ;; -9 auxiliary chunks skipped by default, rejected under FLAG-STRICT-CHUNKS=8
+        (fx= (val-def with-aux 0) (u8-vec-len with-aux))
+        (fx= (val-def with-aux 8) -9)
+        ;; -10 encoder dst too small + bad encoder args -> -1 + dst untouched
+        (fx= (wav/wav-encode-pcm16-size 2 4) 60)
+        (fx= (wav/wav-encode-pcm16-size 0 4) -1)
+        (fx= (wav/wav-encode-pcm16-size 65 4) -1)
+        (fx= (wav/wav-encode-pcm16-size 2 -1) -1)
+        (fx= (wav/wav-encode-pcm16-size 2 1073741824) -1)
+        (fx= (wav/wav-encode-pcm16-check 2 44100 4 16 0 59 0) -10)
+        (fx= (wav/wav-encode-pcm16-check 2 44100 4 16 0 66 7) -10)
+        (fx= (wav/wav-encode-pcm16-check 2 44100 4 16 0 67 7) 60)
+        (fx= (wav/wav-encode-pcm16-check 2 0 4 16 0 60 0) -1)
+        (fx= (wav/wav-encode-pcm16-check 2 768001 4 16 0 60 0) -1)
+        (fx= (wav/wav-encode-pcm16-check 2 44100 4 15 0 60 0) -1)
+        (u8-eq? small-dst (u8-vec-make 59 170))
+        (u8-eq? off-dst (u8-vec-make 66 170))
+        ;; -11 max-chunks DoS cap exact boundary accept vs reject
+        (fx= (wav/wav-validate ok 0 60 0 64 768000 100 4096 2) 60)
+        (fx= (wav/wav-validate ok 0 60 0 64 768000 100 4096 1) -11)
+        (fx= (wav/wav-validate ok 0 60 0 64 768000 100 4096 0) -11)
+        (fx= (wav/wav-validate with-aux 0 (u8-vec-len with-aux) 0 64 768000 100 4096 4) (u8-vec-len with-aux))
+        (fx= (wav/wav-validate with-aux 0 (u8-vec-len with-aux) 0 64 768000 100 4096 3) -11)
+        ;; -12 trailing bytes rejected without FLAG-ALLOW-TRAILING=1, allowed with flag=1 + chaining
+        (fx= (val-def trail 0) -12)
+        (fx= (val-def trail 1) 60)
+        (fx= (wav/wav-validate chain 0 120 1 64 768000 100 4096 64) 60)
+        (fx= (wav/wav-validate chain 60 120 0 64 768000 100 4096 64) 120)
+        ;; wav-err-msg non-empty for all codes
+        (fx> (len (wav/wav-err-msg -1)) 0)
+        (fx> (len (wav/wav-err-msg -12)) 0)
+        (fx> (len (wav/wav-err-msg -99)) 0)))))

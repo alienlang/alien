@@ -1,0 +1,97 @@
+;;; tests/media/webp_meta_hardening_mods/fuzz_decoders.aln -- Fuzz loops over the WebP, raw VP8L, and EXIF and metadata decoders.
+
+(module webp_meta_hardening_mods.fuzz_decoders
+  (import image_codec :as ic)
+  (import webp_huffman :as wh)
+  (import webp_pixels :as wp)
+  (import webp_transform :as wt)
+  (import webp :as webp)
+  (import media_exif :as exif)
+  (import media_meta :as meta)
+  (import webp_meta_hardening_mods.support :only (is-ok? u8))
+  (import webp_meta_hardening_mods.fuzz_mutations
+    :only (prng-next prng-hi mutate-bytes mutate-webp-light mutate-meta-light))
+  (export fuzz-webp fuzz-vp8l-raw fuzz-exif-meta)
+
+  ;; Fuzzes WebP container + VP8L/VP8X/ANMF decoder across n inputs (75% destructive, 25% light) with independent PRNG draws.
+  ;; Returns (vec oks errs anim-seed-hits anim-api-hits anim-api-oks).
+  (def fuzz-webp ((seeds (vec str)) (lim ic/CodecLimits) (alim webp/WebpAnimLimits)
+                   (st i64) (i i64) (n i64) (oks i64) (errs i64)
+                   (anim-s i64) (anim-a i64) (anim-ok i64)) -> (vec i64)
+    (if (fx>= i n)
+      (vec oks errs anim-s anim-a anim-ok)
+      (let* ((s1 (prng-next st))
+             (s2 (prng-next s1))
+             (s3 (prng-next s2))
+             (s4 (prng-next s3))
+             (sidx (prng-hi s1 (len seeds)))
+             (mode (prng-hi s2 4))
+             (light (fx= (prng-hi s3 4) 0))
+             (seed (at seeds sidx))
+             (mut (if light (mutate-webp-light seed sidx s4) (mutate-bytes seed s4)))
+             (use-anim (fx= mode 0))
+             (ok (if use-anim
+                   (is-ok? (webp/webp-decode-anim mut alim))
+                   (is-ok? (webp/webp-decode-opts mut lim)))))
+        (fuzz-webp seeds lim alim (prng-next s4) (fx+ i 1) n
+                   (if ok (fx+ oks 1) oks)
+                   (if ok errs (fx+ errs 1))
+                   (if (fx= sidx 3) (fx+ anim-s 1) anim-s)
+                   (if use-anim (fx+ anim-a 1) anim-a)
+                   (if (and use-anim ok) (fx+ anim-ok 1) anim-ok)))))
+
+  ;; Fuzzes raw VP8L transform/pixel/Huffman decoders across n inputs (75% destructive, 25% light valid-prefix).
+  ;; Returns (vec oks errs m0-hits m1-hits m2-hits).
+  (def fuzz-vp8l-raw ((seeds (vec str)) (st i64) (i i64) (n i64)
+                      (oks i64) (errs i64) (m0 i64) (m1 i64) (m2 i64)) -> (vec i64)
+    (if (fx>= i n)
+      (vec oks errs m0 m1 m2)
+      (let* ((s1 (prng-next st))
+             (s2 (prng-next s1))
+             (s3 (prng-next s2))
+             (s4 (prng-next s3))
+             (sidx (prng-hi s1 (len seeds)))
+             (mode (prng-hi s2 3))
+             (light (fx= (prng-hi s3 4) 0))
+             (seed (at seeds sidx))
+             (mut (if light (cat seed (u8 (prng-hi s4 256))) (mutate-bytes seed s4)))
+             (bi (wh/make-bitinput mut (fxshl (len mut) 3)))
+             (ok (cond
+                   ((fx= mode 0) (is-ok? (wt/decode-transforms-for-rgba-budget bi 0 4 4 64 1024 65536 262144)))
+                   ((fx= mode 1)
+                    (let ((o (wp/decode-pixels-owned-budget bi 0 4 4 t 64 1024 65536 262144)))
+                      (fx>= (i32-vec-ref o (fx- (i32-vec-len o) 5)) 0)))
+                   (t (is-ok? (wh/read-tree-budget bi 0 280 65536))))))
+        (fuzz-vp8l-raw seeds (prng-next s4) (fx+ i 1) n
+                       (if ok (fx+ oks 1) oks)
+                       (if ok errs (fx+ errs 1))
+                       (if (fx= mode 0) (fx+ m0 1) m0)
+                       (if (fx= mode 1) (fx+ m1 1) m1)
+                       (if (fx= mode 2) (fx+ m2 1) m2)))))
+
+  ;; Fuzzes EXIF TIFF parser and PNG/JPEG/WebP metadata extractor across n inputs (75% destructive, 25% light).
+  ;; Returns (vec oks errs tiff-hits tiff-oks).
+  (def fuzz-exif-meta ((seeds (vec str)) (vp8l-chunk str) (mlim meta/MetaLimits)
+                        (st i64) (i i64) (n i64) (oks i64) (errs i64)
+                        (t-hits i64) (t-oks i64)) -> (vec i64)
+    (if (fx>= i n)
+      (vec oks errs t-hits t-oks)
+      (let* ((s1 (prng-next st))
+             (s2 (prng-next s1))
+             (s3 (prng-next s2))
+             (s4 (prng-next s3))
+             (sidx (prng-hi s1 (len seeds)))
+             (mode (prng-hi s2 2))
+             (light (fx= (prng-hi s3 4) 0))
+             (seed (at seeds sidx))
+             (mut (if light (mutate-meta-light sidx s4 vp8l-chunk) (mutate-bytes seed s4)))
+             (use-tiff (fx= mode 1))
+             (ok (if use-tiff
+                   (let ((_sn (exif/exif-sniff-orientation mut)))
+                     (is-ok? (exif/exif-parse-tiff-orientation-opt mut 0 (len mut))))
+                   (is-ok? (meta/media-extract-meta mut mlim)))))
+        (fuzz-exif-meta seeds vp8l-chunk mlim (prng-next s4) (fx+ i 1) n
+                        (if ok (fx+ oks 1) oks)
+                        (if ok errs (fx+ errs 1))
+                        (if use-tiff (fx+ t-hits 1) t-hits)
+                        (if (and use-tiff ok) (fx+ t-oks 1) t-oks))))))

@@ -1,0 +1,44 @@
+;;; tests/media/photo_thumbnail_mods/checks_reference.aln -- Area-filtered reference images and integer bilinear sampling at thumbnail size.
+
+(module photo_thumbnail_mods.checks_reference
+  (import image :as img)
+  (import photo_thumbnail_mods.support :only (need imin imax))
+  (export reference-bytes! reference-image)
+
+  ;; Maps a displayed pixel to the full raster, including clockwise EXIF 6.
+  (def- sample ((im img/Image) (ori i64) (x i64) (y i64) (c i64)) -> i64
+    (if (fx= ori 6)
+      (img/image-sample-at im y (fx- (fx- (img/image-height im) 1) x) c)
+      (img/image-sample-at im x y c)))
+
+  ;; Maps one output center to a clamped source coordinate with denominator 2*dest.
+  (def- center ((i i64) (src i64) (dest i64)) -> i64
+    (imax 0 (imin (fx* (fx- src 1) (fx* 2 dest)) (fx- (fx* (fx+ (fx* 2 i) 1) src) dest))))
+
+  ;; Bilinear center sampling with integer weights on the selected reference raster.
+  (def- reference-pixel ((im img/Image) (ori i64) (x i64) (y i64) (c i64) (w i64) (h i64)) -> i64
+    (let* ((sw (if (fx= ori 6) (img/image-height im) (img/image-width im)))
+           (sh (if (fx= ori 6) (img/image-width im) (img/image-height im)))
+           (dx (fx* 2 w)) (dy (fx* 2 h))
+           (sx (center x sw w)) (sy (center y sh h))
+           (x0 (fx/ sx dx)) (y0 (fx/ sy dy))
+           (x1 (imin (fx+ x0 1) (fx- sw 1))) (y1 (imin (fx+ y0 1) (fx- sh 1)))
+           (rx (fx- sx (fx* dx x0))) (ry (fx- sy (fx* dy y0)))
+           (top (fx+ (fx* (fx- dx rx) (sample im ori x0 y0 c)) (fx* rx (sample im ori x1 y0 c))))
+           (bottom (fx+ (fx* (fx- dx rx) (sample im ori x0 y1 c))
+                        (fx* rx (sample im ori x1 y1 c))))
+           (den (fx* dx dy)))
+      (fx/ (fx+ (fx+ (fx* (fx- dy ry) top) (fx* ry bottom)) (fx/ den 2)) den)))
+
+  ;; Materializes the independent reference at thumbnail size, in packed byte order.
+  (def reference-bytes! ((im img/Image) (ori i64) (w i64) (h i64) (ch i64) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx= i n) out
+      (let* ((p (fx/ i ch)) (y (fx/ p w)))
+        (reference-bytes! im ori w h ch (fx+ i 1) n
+                          (u8-vec-set out i (reference-pixel im ori (fx- p (fx* y w)) y (fx- i (fx* p ch)) w h))))))
+
+  ;; Uses only a full decode and an area filter for the reference's expected sampling scale.
+  (def reference-image ((im img/Image) (scale i64) (label str)) -> img/Image
+    (if (fx= scale 1) im
+      (need (img/image-resize-area im (fx/ (fx+ (img/image-width im) (fx- scale 1)) scale)
+                                   (fx/ (fx+ (img/image-height im) (fx- scale 1)) scale)) label))))
