@@ -1,0 +1,28 @@
+;;; Runs the daemon alien-ml-rt on the mock CUDA driver. m2a_rt_test.aln starts this program in its place, because rt-start takes
+;;; no environment. The daemon and mock_libcuda.so are files beside this program, and the driver log cuda_trace.log goes there too.
+
+(import sh :as sh)
+
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-execv "execv" ((path c-str) (argv c-ptr)) -> i32)
+
+;; Stores the C strings of args from entry i of argv on, and the null pointer that ends them.
+(def- fill-argv! ((argv int) (i i64) (args (list str))) -> int !ffi
+  (if (null args) (progn (ffi-write-ptr argv (fx* 8 i) 0) argv)
+    (let* ((n (len (car args))) (p (ffi-alloc-buf (fx+ n 1))))
+      (ffi-write-bytes p n (car args))
+      (ffi-write-u8 p n 0)
+      (ffi-write-ptr argv (fx* 8 i) p)
+      (fill-argv! argv (fx+ i 1) (cdr args)))))
+
+;; Becomes the daemon, with this program's arguments. Alien ignores SIGPIPE (13) and SIGXFSZ (25), and a new program would too.
+(def main () -> i64 (!io !ffi)
+  (let* ((args (sys-argv)) (file (lambda ((nm str)) -> str (sh/path-join (sh/dirname (car args)) nm))) (daemon (file "alien-ml-rt")))
+    (c-setenv "ALIEN_ML_ALLOW_MOCK" "1" 1)
+    (c-setenv "ALIEN_ML_CUDA_LIB" (file "mock_libcuda.so") 1)
+    (c-setenv "ALIEN_ML_MOCK_CUDA_LOG" (file "cuda_trace.log") 1)
+    (c-signal 13 0)
+    (c-signal 25 0)
+    (c-execv daemon (fill-argv! (ffi-alloc-buf (fx* 8 (fx+ (len args) 1))) 0 (cons daemon (cdr args))))
+    127))

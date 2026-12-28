@@ -1,0 +1,106 @@
+;;; Compiles C headers or a runtime source as they are, and builds and runs an Alien driver that calls their static functions.
+;;;
+;;; No C is written for this. The compiler reads headers with -include and an empty source. Its assembly text then gets a global
+;;; second name, w50_NAME, for each static function a driver uses, and bind_c.aln writes the bindings from the debug information.
+
+(module w72_pure_drivers.c_unit
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+  (import cuda_leaves.w50_pure_drivers.driver_build :as db)
+  (export Names make-Names Host make-Host Host-alien Host-alien-run Host-root Host-dir with-headers options must-run! compile-unit!
+          build-driver! check-driver!)
+
+  ;; What a driver uses of a C unit: structs, integer constants and static functions.
+  (struct Names (structs (list str)) (constants (list str)) (functions (list str)))
+  ;; Tools and place of a build: the C compiler command, alien, alien-run, the repository root and a private directory.
+  (struct Host (cc (list str)) (alien str) (alien-run str) (root str) (dir str))
+
+  ;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+  (def must-run! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Compiler input that is these headers in order and nothing else.
+  (def with-headers ((headers (list str))) -> (list str)
+    (if (null headers) (list "-x" "c" "/dev/null") (cons "-include" (cons (car headers) (with-headers (cdr headers))))))
+
+  ;; The words of a leaf builder's answer that are compiler options, or with on nil those that are objects.
+  (def options ((words (list str)) (on bool)) -> (list str)
+    (if (null words) nil
+      (let ((rest (options (cdr words) on))) (if (eq (s/starts-with (car words) "-") on) (cons (car words) rest) rest))))
+
+  ;; flags, and what makes cc emit every static function with the calling convention of the C ABI, each in a section of its own.
+  ;; Clang does that only without optimization, so its flags come last. GCC keeps the optimization level of flags.
+  (def- keeping ((cc (list str)) (flags (list str))) -> (list str) !exec
+    (append (if (s/contains (must-run! "compiler version" (append cc (list "--version"))) "clang")
+              (append flags (ch/clang-emit-all-decls-flags cc flags))
+              (append (db/whole-functions cc) (cons "-fkeep-inline-functions" flags)))
+            (list "-gdwarf-4" "-ffunction-sections" "-fdata-sections")))
+
+  ;; Assembly that gives each function a global second name. Symbols on macOS start with an underscore.
+  (def- aliases ((fns (list str)) (pre str)) -> str
+    (if (null fns) ""
+      (cat "\t.globl " pre "w50_" (car fns) "\n\t.set " pre "w50_" (car fns) ", " pre (car fns) "\n" (aliases (cdr fns) pre))))
+
+  ;; Whether the host is macOS.
+  (def- darwin? () -> bool !exec (s/contains (db/target!) "darwin"))
+
+  ;; Compiler commands for the options and inputs in strict. Their objects, stem.1.strict and so on, are not used.
+  (def- strict-compiles ((cc (list str)) (stem str) (strict (list (list str)))) -> (list any)
+    (if (null strict) nil
+      (cons (append cc (cons "-c" (append (car strict) (list "-o" (cat stem "." (str (len strict)) ".strict")))))
+            (strict-compiles cc stem (cdr strict)))))
+
+  ;; Compiles input with flags to dir/tag.o and writes module w50_c with the names a driver uses. The compiles in strict, each
+  ;; the options and input of one, run at the same time and decide about warnings, because GCC gives false ones without inlining.
+  ;; An ELF object has no final debug information, so it is linked first with the objects link, into a program that never runs.
+  ;; Returns dir/tag.o.
+  (def compile-unit! ((h Host) (tag str) (flags (list str)) (input (list str)) (nm Names) (link (list str))
+                      (strict (list (list str)))) -> str
+      (!io !fs !fs-ro !exec !actors !try)
+    (let* ((cc (Host-cc h)) (stem (sh/path-join (Host-dir h) tag)) (asm (cat stem ".s")) (named (cat stem ".named.s"))
+           (obj (cat stem ".o")) (mac (darwin?)) (image (if mac obj (cat stem ".linked")))
+           (macros (cat stem ".macros")) (tests (sh/path-join (Host-root h) "tests/ml")))
+      (db/compile-all! (cons (append cc (append (keeping cc flags) (append (cons "-S" input) (list "-o" asm))))
+                             (strict-compiles cc stem strict)))
+      (write-file named (cat "\t.include \"" asm "\"\n" (aliases (Names-functions nm) (if mac "_" ""))))
+      (must-run! (cat "assemble " tag) (append cc (list "-c" named "-o" obj)))
+      (if mac nil
+        (must-run! (cat "link " tag " for its debug information")
+          (append cc (cons obj (append link (list "-nostdlib" "-Wl,--unresolved-symbols=ignore-all" "-o" image))))))
+      (must-run! (cat "list the macros of " tag) (append cc (append flags (append (list "-E" "-dM" "-o" macros) input))))
+      (must-run! (cat "bind " tag)
+        (list (Host-alien-run h) "--lib-dir" (sh/path-join (Host-root h) "lib") "--lib-dir" (sh/path-join tests "ffi")
+              "--lib-dir" (sh/path-join tests "w31_pure_drivers") (sh/path-join tests "ffi/w72_pure_drivers/bind_c.aln")
+              image macros (db/target!) (sh/path-join (Host-dir h) "w50_c.aln") (string-join (Names-structs nm) ",")
+              (string-join (Names-constants nm) ",") (string-join (Names-functions nm) ",")))
+      obj))
+
+  ;; Compiles driver src against module w50_c and links it with the objects and flags link. Unused sections go, and with them
+  ;; the symbols that only they need. src starts at the repository root. Returns the program.
+  (def build-driver! ((h Host) (src str) (link (list str))) -> str !exec
+    (let* ((exe (sh/path-join (Host-dir h) (sh/basename (sub src 0 (fx- (len src) 4))))) (obj (cat exe ".o"))
+           (state (cat exe ".state.o")) (kit "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als")
+           (native (list (Host-alien h) "--target" (db/target!) "-O2" "--verify-ir")))
+      (must-run! "compile driver_state.als"
+        (append native (list "--allow-static-mut" "--file" (sh/path-join (Host-root h) kit) "--out-obj" state)))
+      (must-run! (cat "compile " src)
+        (append native (append (lib-dirs (Host-root h) (list "lib" "tests/ml/runtime_leaves" "tests/ml/ffi"))
+                               (list "--lib-dir" (Host-dir h) "--file" (sh/path-join (Host-root h) src) "--out-obj" obj))))
+      (must-run! (cat "link " src)
+        (append (Host-cc h) (append (list obj state) (append link (list (if (darwin?) "-Wl,-dead_strip" "-Wl,--gc-sections")
+                                                                        "-o" exe "-pthread" "-ldl" "-lm")))))
+      exe))
+  ;; A --lib-dir option for each directory below root.
+  (def- lib-dirs ((root str) (dirs (list str))) -> (list str)
+    (if (null dirs) nil (cons "--lib-dir" (cons (sh/path-join root (car dirs)) (lib-dirs root (cdr dirs))))))
+
+  ;; Runs a driver, whose last line must be want, and then runs it under Memcheck, which must find no error and no block of any
+  ;; kind left. A sanitizer among flags replaces Memcheck, which cannot run such a program. Returns the driver's output.
+  (def check-driver! ((h Host) (exe str) (flags (list str)) (want str)) -> str (!io !fs-ro !exec)
+    (let ((out (db/run-driver! exe want)) (nm (sh/basename exe)))
+      (cond ((s/contains (string-join flags " ") "-fsanitize") (print (cat "[SKIP] " nm " Memcheck: the program has a sanitizer")))
+            ((db/memcheck-driver! (Host-dir h) exe want) (print (cat "[PASS] " nm " Memcheck: 0 errors, 0 blocks left")))
+            (t (print (cat "[SKIP] " nm " Memcheck: valgrind not found"))))
+      out)))

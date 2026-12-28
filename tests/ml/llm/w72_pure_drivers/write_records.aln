@@ -1,0 +1,40 @@
+;;; Prints leaves that read the members of C records, for a Typed Alien-S file that gets their addresses from C:
+;;;   (call-leaf AsStepDesc.num_tokens a)      the member of the record at a
+;;;   (call-leaf AsStepDesc.token_pos a i)     element i of an array member
+;;;   (call-leaf AsStepDesc.token_pos.at a i)  its address
+;;;   (call-leaf AsStepDesc.token_pos.count)   the number of elements
+;;; An index outside its array traps. The loads load_i32, load_f32 and so on belong to the file that uses them, and so does in_range.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/ffi --lib-dir tests/ml/w31_pure_drivers write_records.aln <image> <record>...
+;;; The image is a linked file with the DWARF 4 of a C compiler. A record that it lacks is an error. Members that are records
+;;; themselves, or of a type without a load here, get no leaf, so a call for one does not compile.
+
+(import dwarf_reader :as d)
+(import cuda_leaves.w50_pure_drivers.c_bindings :as b)
+
+;; Bytes of the element kinds that have a load.
+(def- widths () -> (list any) '((i32 . 4) (f32 . 4)))
+
+;; The leaves for a member at offset off, whose elements have this kind. count is nil when it is no array.
+(def- leaves ((name str) (off i64) (kind any) (count (? i64))) -> str
+  (let ((w (assoc kind (widths))))
+    (if (null w) ""
+      (let* ((params (if (null count) "((a i64))" "((a i64) (i i64))"))
+             (place (if (null count) (cat "(+ a " (str off) ")")
+                      (cat "(+ a (+ " (str off) " (* " (str (cdr w)) " (call-leaf in_range i " (str count) "))))"))))
+        (cat "(def- " name ".at " params " -> i64 (return " place "))\n"
+             (if (null count) "" (cat "(def- " name ".count () -> i64 (return " (str count) "))\n"))
+             "(def- " name " " params " -> " (if (eq kind 'f32) "f32" "i64") " (return (call-leaf load_" (str kind) " " place ")))\n")))))
+
+;; The leaves for the members (name offset kind) of record key.
+(def- of-members ((key str) (ms (list any))) -> str
+  (if (null ms) ""
+    (let* ((m (car ms)) (name (cat key "." (nth 0 m))) (kind (nth 2 m)) (array (and (pairp kind) (eq (car kind) 'array))))
+      (cat (if array (leaves name (nth 1 m) (nth 1 kind) (nth 2 kind)) (leaves name (nth 1 m) kind nil)) (of-members key (cdr ms))))))
+
+;; The leaves for every record in the rows (key size member ...).
+(def- of-records ((rows (list any))) -> str
+  (if (null rows) "" (cat (of-members (nth 0 (car rows)) (cdr (cdr (car rows)))) (of-records (cdr rows)))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !try)
+  (let ((av (cdr (sys-argv)))) (print (of-records (b/struct-rows (d/dwarf-new (d/load-image (car av))) (cdr av)))) 0))

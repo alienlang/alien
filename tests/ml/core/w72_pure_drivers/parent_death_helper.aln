@@ -1,0 +1,16 @@
+;;; Starts the daemon named by its argument, prints the session directory that the daemon announces, and dies of SIGKILL.
+;;; m2a_rt_test.aln then checks that the orphaned daemon cleans up. Exit status 3 means there was no READY line.
+
+(import str :as s)
+
+(extern-c c-raise "raise" ((sig i32)) -> i32)
+
+;; The daemon's first line is "READY <socket> <session directory> <backend>".
+(def main () -> i64 (!io !exec !ffi)
+  (let* ((daemon (proc-spawn (list (nth 1 (sys-argv)) "--serve" "--backend" "cpu")))
+         (ready (s/split-ws (or (proc-read-line daemon) ""))))
+    (if (or (fx< (len ready) 4) (not (equal (car ready) "READY"))) 3
+      (progn
+        (print (nth 2 ready))
+        (c-raise 9)
+        4))))

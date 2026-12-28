@@ -1,0 +1,112 @@
+;;; Gates 2 to 4 of m13_bp_bug20_recsys_test.aln, on the static functions of the unmodified ext/ml/alien_ml_rt.c.
+;;; run_gates.aln compiles the runtime and writes module w50_c with its structs, constants and functions.
+;;;
+;;; Device addresses and handles have the ARM64 tag 0xb4 in their top byte, so code that reads one as signed fails. Text
+;;; buffers start out full of 0xa5, so what a call leaves in them is its own.
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import w50_c :as rt)
+
+;; Device address or handle number n.
+(def- tag ((n i64)) -> int (+ (u64-shl 180 56) n))
+;; Bytes of an error code buffer and of a message buffer.
+(def- code-size () -> i64 64)
+(def- text-size () -> i64 256)
+
+;; Tally of kernel launches, which the callback reaches too.
+(def- launches () -> i64 0)
+
+;; cuLaunchKernel that counts and always fails.
+(def- on-launch ((_f int) (_gx i64) (_gy i64) (_gz i64) (_bx i64) (_by i64) (_bz i64) (_shared i64) (_s int) (_args int) (_extra int))
+    -> i64 !ffi
+  (k/tally! (launches) (+ (k/tally (launches)) 1))
+  1)
+;; cublasLtMatmul that succeeds.
+(def- on-matmul ((_h int) (_op int) (_alpha int) (_a int) (_la int) (_b int) (_lb int) (_beta int) (_c int) (_lc int) (_d int) (_ld int)
+                 (_algo int) (_ws int) (_n int) (_s int)) -> i64 !ffi 0)
+;; cublasLtMatmulDescSetAttribute that succeeds.
+(def- on-attribute ((_op int) (_attr i64) (_value int) (_n int)) -> i64 !ffi 0)
+
+;; ---- Gate 2: the longest history of the repetition penalty ----
+
+;; Runs request rq with a history of h entries. It must fail with error code want and leave n launches in all.
+(def- check-history! ((st int) (rq int) (h i64) (want str) (n i64)) -> bool !ffi
+  (let ((code (k/dirty (code-size) 165)) (msg (k/dirty (text-size) 165)))
+    (c/put! rq "W4bSmpReq.p[2]" h)
+    (k/chk! (cat "a history of " (str h) " fails") (not (rt/rt_smp_exec st rq code msg (text-size))))
+    (k/chk! (cat "a history of " (str h) " launches " (str n)) (= (k/tally (launches)) n))
+    (k/chk! (cat "a history of " (str h) " gives " want) (equal (ffi-read-cstr code (code-size)) want))
+    (k/chk! "the message ends inside its buffer" (stringp (ffi-read-cstr msg (text-size))))))
+
+;; INT32_MAX - 255 entries reach the launch, and one more is refused before it.
+(def- check-smp-max-h! () -> bool !ffi
+  (k/chk! "SMP_MAX_H" (fx= (c/enum "SMP_MAX_H") (fx- (c/enum "INT32_MAX") 255)))
+  (let* ((st (c/hooks! (c/new "RtState" "cu.sampling" (c/new "RtCudaSamplingCtx")) "RtState" "cu.cuLaunchKernel" on-launch))
+         (x (c/new "RtSlot" "is_cuda" 1 "dev_ptr" (tag 256) "dtype" (c/enum "DT_F32") "numel" 16))
+         (h (c/new "RtSlot" "is_cuda" 1 "dev_ptr" (tag 512) "dtype" (c/enum "DT_I32") "numel" (c/enum "INT32_MAX")))
+         (rq (k/buf (c/size "W4bSmpReq"))))
+    (rt/rt_smp_req_init rq 2)
+    (c/fill! rq "W4bSmpReq" "p[0]" 1 "p[1]" 16 "f[0]" 1.0)
+    (rt/rt_smp_pack_slot (c/at rq "W4bSmpReq.slots[0]") x)
+    (rt/rt_smp_pack_slot (c/at rq "W4bSmpReq.slots[1]") h)
+    (k/tally! (launches) 0)
+    (check-history! st rq (fx- (c/enum "INT32_MAX") 254) "ERR_INVALID_ARG" 0)
+    (check-history! st rq (fx- (c/enum "INT32_MAX") 255) "ERR_CUDA" 1)))
+
+;; ---- Gate 3: appending the first output to a reply ----
+
+;; A reply that is longer than its buffer claims to be is cut and nothing is written behind it. One without a handle stays as
+;; it is, and one that fits gets the four floats of its handle.
+(def- check-bulk-append! () -> bool !ffi
+  (let* ((st (c/new "RtState")) (vals (k/f32s (list 1.5 2.5 3.5 4.5)))
+         (reply (cat "OK 1 " (str (rt/rt_make_handle 1 1)) "\n")) (n (len reply)) (text (k/bytes-of reply))
+         (buf (k/copy! (k/dirty 128 90) text n)) (no-handle (k/bytes-of "OK 1 \n")) (bad (k/copy! (k/zbuf 16) no-handle 6)))
+    (c/fill! st "RtState" "slots[1].in_use" 1 "slots[1].gen" 1 "slots[1].dtype" (c/enum "DT_F32") "slots[1].numel" 4 "slots[1].nbytes" 16
+             "slots[1].host_ptr" vals)
+    (k/chk! "the reply has a handle" (fx> n 6))
+    (k/chk! "n > cap returns cap" (fx= (rt/rt_bulk_shm_append_output st buf n (fx- n 1)) (fx- n 1)))
+    (k/chk! "n > cap writes nothing" (and (k/same-bytes? buf text n) (k/filled? buf 90 n 128)))
+    (k/chk! "a reply without a handle keeps its length" (fx= (rt/rt_bulk_shm_append_output st bad 6 16) 6))
+    (k/chk! "a reply without a handle stays as it is" (and (k/same-bytes? bad no-handle 6) (k/filled? bad 0 6 16)))
+    (k/chk! "the output is appended" (fx= (rt/rt_bulk_shm_append_output st buf n 128) (fx+ n 16)))
+    (k/chk! "the reply is its text and the output" (and (k/same-bytes? buf text n) (k/same-bytes? (+ buf n) vals 16)))
+    (k/chk! "nothing follows the output" (k/filled? buf 90 (fx+ n 16) 128))))
+
+;; ---- Gate 4: a failure inside a CUDA graph capture ----
+
+;; C strings of xs, as a block of pointers.
+(def- argv ((xs (list str))) -> int !ffi (k/i64s (cstrs xs)))
+;; A C string for each of xs.
+(def- cstrs ((xs (list str))) -> (list int) !ffi (if (null xs) nil (cons (k/cstr (car xs)) (cstrs (cdr xs)))))
+
+;; A session that captures graph 1 and has cuBLASLt with one cached 4 x 4 product. Its slots 1 to 4 are A, B, D and a bias.
+(def- capturing-session! () -> int !ffi
+  (let* ((lt (c/hooks! (c/new "struct RtCublasLt" "handle" (tag 1)) "struct RtCublasLt" "matmul" on-matmul "op_set" on-attribute))
+         (st (c/new "RtState" "is_cuda" 1 "cu.loaded" 1 "cu.is_mock" 0 "cu.is_capturing" 1 "cu.capturing_gid" 1 "cublaslt" lt
+                    "cgraphs[1].in_use" 1 "cgraphs[1].cap_seq" 1 "cgraphs[1].failed_capture" 0)))
+    (c/fill! (c/at lt "struct RtCublasLt.entries[0]") "RtLtEntry" "used" 1 "op" (tag 2) "workspace_size" 0 "key.m" 4 "key.n" 4 "key.k" 4
+             "key.ta" 0 "key.tb" 0 "key.lda" 4 "key.ldb" 4 "key.ldc" 4 "key.dtype" (c/enum "DT_F32") "key.ep" (c/enum "RT_LT_SILU_BIAS"))
+    (k/times (i 1 5)
+      (c/fill! (c/at st "RtState.slots" i) "RtSlot" "in_use" 1 "gen" 1 "is_cuda" 1 "dtype" (c/enum "DT_F32") "numel" (if (fx= i 4) 4 16)
+               "dev_ptr" (tag (fx* 256 i))))
+    st))
+
+;; The SiLU step has no kernel here, so the product fails and must mark the capture as failed.
+(def- check-capture-failure! () -> bool !ffi
+  (let* ((st (capturing-session!)) (code (k/dirty (code-size) 165)) (msg (k/dirty (text-size) 165))
+         (h (lambda ((i i64)) -> str (str (rt/rt_make_handle i 1))))
+         (toks (argv (list "REQ" "1" "LT_GEMM" "silu_bias" (h 1) (h 2) (h 3) "4" "4" "4" "0" "0" (h 4) "0"))))
+    (k/chk! "the product fails" (fx= (rt/rt_cublaslt_try_dispatch st (k/cstr "LT_GEMM") toks 14 code msg (text-size)) -1))
+    (k/chk! "the SiLU step is what failed" (equal (ffi-read-cstr code (code-size)) "ERR_CUDA"))
+    (k/chk! "the message ends inside its buffer" (stringp (ffi-read-cstr msg (text-size))))
+    (k/chk! "the capture is marked as failed" (fx= (c/get st "RtState.cgraphs[1].failed_capture") 1))))
+
+;; Runs the three gates.
+(def main () -> i64 (!io !ffi)
+  (k/scope (check-smp-max-h!))
+  (k/scope (check-bulk-append!))
+  (k/scope (check-capture-failure!))
+  (print (cat "GATES_2_3_4_OK checks=" (str (k/checks))))
+  0)

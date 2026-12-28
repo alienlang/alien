@@ -3,8 +3,8 @@
 ;;; Builds the production Pure-Alien libalien_serve_cuda.{so,a} and the `server` target through ext/ml/serve/Makefile
 ;;; (zero nvcc / libcudart / libcublas: the production alien-serve binary needs only libcuda.so.1), runs an HTTP smoke
 ;;; against that binary over the strict mock libcuda.so.1 (tests/ml/llm/alien_serve_mock_libcuda.aln), then links
-;;; ext/ml/serve/alien_serve.aln + libalien_serve_cuda.a with a thin C interposer (`-Wl,--wrap` of five as_ffi_* exports,
-;;; generated from e2e-interposer-src below; public ABI only) and
+;;; ext/ml/serve/alien_serve.aln + libalien_serve_cuda.a with a Typed Alien-S interposer (`-Wl,--wrap` of five as_ffi_* exports,
+;;; w72_pure_drivers/serve_interposer.als, which also lists its MOCK_* settings; public ABI only) and
 ;;; verifies strict CLI validation, default-flag startup, HTTP/JSON/BigInt/type hardening,
 ;;; exact 512 KiB message boundaries, temp/top_p rounding, SSE streaming, real server-PID
 ;;; idle CPU hygiene + busy-spin negative control, 24-way cascade-mode-2 concurrent batching,
@@ -15,6 +15,7 @@
 (import sh :as sh)
 (import str :as s)
 (import alien_serve_mock_libcuda :as mlc)
+(import w72_pure_drivers.interposer_build :as icpt)
 
 ;; ---------------------------------------------------------------------------
 ;; Hygienic compile-time macros (source folding, pins, tables, server guard)
@@ -1466,150 +1467,19 @@
     (progn (print (cat "[alien_serve_e2e_test] kept scratch dir " wdir)) 0)
     (sh-rc (cat "rm -rf " wdir))))
 
-;; C11 interposer linked into the E2E server with -Wl,--wrap=as_ffi_{create,destroy,add_block_delta,launch,wait} (public ABI
-;; only: as_engine_get_desc_buf / as_engine_get_result_buf). Environment knobs: MOCK_LOG_FILE (append one line per event),
-;; MOCK_FAIL_LAUNCH_AT / MOCK_FAIL_BDELTA_AT (fail the Nth launch with -20, a non-poisoning validation reject, / block delta
-;; with -1 before the engine sees it), MOCK_FAIL_SPEC=1 (fail the first launch whose descriptor has spec_k >= 1 instead;
-;; MOCK_FAIL_SPEC=2 fails the first wait of such a step, after the real wait drained it, with MOCK_FAIL_LAUNCH_RC),
-;; MOCK_FAIL_LAUNCH_RC (the injected launch rc, default -20), MOCK_FAIL_LAUNCH_AFTER=1 (inject only after the real launch
-;; returned 0, so the slot stays in flight: the -23 contract),
-;; MOCK_LAUNCH_DELAY_US (sleep after every accepted launch). After a successful real launch of a non-speculative step
-;; (spec_k == 0; a speculative verify step has its own row layout) it enforces per-sequence position
-;; continuity (BADPOS -> -91) and logits-row attribution (BADLOGIT -> -92; the in-flight step is drained first), and after every
-;; successful wait it pins each sampled token to 32 ('A' in the synthetic tokenizer) so HTTP outputs are deterministic.
-(def-src-part e2e-interposer-head-src
-  "#define _GNU_SOURCE"
-  "#include <stdint.h>"
-  "#include <stdio.h>"
-  "#include <stdlib.h>"
-  "#include <string.h>"
-  "#include <math.h>"
-  "#include <pthread.h>"
-  "#include <unistd.h>"
-  "#include \"alien_serve_cuda.h\""
-  "int64_t __real_as_ffi_create(const char*,int64_t,int64_t,int64_t); void __real_as_ffi_destroy(int64_t);"
-  "int64_t __real_as_ffi_add_block_delta(int64_t,int64_t,int64_t,int64_t,int64_t);"
-  "int64_t __real_as_ffi_launch(int64_t,int64_t); int64_t __real_as_ffi_wait(int64_t,int64_t);"
-  "typedef struct { int64_t h, launches, bdeltas, fail_launch_at, fail_bdelta_at, delay_us, fail_rc, fail_after, fail_spec;"
-  "  int32_t nlog[2]; uint8_t has_pos[AS_MAX_BATCH]; int32_t next_pos[AS_MAX_BATCH]; } E2eEng;"
-  "#define E2E_MAX 64"
-  "static E2eEng g_eng[E2E_MAX]; static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;"
-  "static int64_t env_i64(const char *n, int64_t fb) { const char *s = getenv(n); if (!s || !s[0]) return fb;"
-  "  char *e = NULL; long long v = strtoll(s, &e, 10); return (e && !*e) ? (int64_t)v : fb; }"
-  "static void e2e_log(const char *line) { const char *p = getenv(\"MOCK_LOG_FILE\"); if (!p || !p[0]) return;"
-  "  FILE *f = fopen(p, \"a\"); if (!f) return; fprintf(f, \"%s\\n\", line); fclose(f); }"
-  "static E2eEng *find_eng(int64_t h) { for (int i = 0; i < E2E_MAX; ++i) if (g_eng[i].h == h) return &g_eng[i]; return NULL; }"
-  "int64_t __wrap_as_ffi_create(const char *d, int64_t u, int64_t mkb, int64_t eg) {"
-  "  int64_t h = __real_as_ffi_create(d, u, mkb, eg); if (!h) return h; char b[128];"
-  "  snprintf(b, sizeof b, \"CREATE util_milli=%lld max_kv=%lld graphs=%lld\", (long long)u, (long long)mkb, (long long)eg); e2e_log(b);"
-  "  pthread_mutex_lock(&g_mu); E2eEng *e = find_eng(0);"
-  "  if (e) { memset(e, 0, sizeof *e); e->h = h; e->fail_launch_at = env_i64(\"MOCK_FAIL_LAUNCH_AT\", 0);"
-  "    e->fail_bdelta_at = env_i64(\"MOCK_FAIL_BDELTA_AT\", 0); e->delay_us = env_i64(\"MOCK_LAUNCH_DELAY_US\", 0);"
-  "    e->fail_rc = env_i64(\"MOCK_FAIL_LAUNCH_RC\", -20); e->fail_after = env_i64(\"MOCK_FAIL_LAUNCH_AFTER\", 0);"
-  "    e->fail_spec = env_i64(\"MOCK_FAIL_SPEC\", 0); }"
-  "  pthread_mutex_unlock(&g_mu); return h; }"
-  "void __wrap_as_ffi_destroy(int64_t h) {"
-  "  pthread_mutex_lock(&g_mu); E2eEng *e = h ? find_eng(h) : NULL;"
-  "  if (e) { memset(e, 0, sizeof *e); }"
-  "  pthread_mutex_unlock(&g_mu); __real_as_ffi_destroy(h); }"
-  "int64_t __wrap_as_ffi_add_block_delta(int64_t h, int64_t sl, int64_t ss, int64_t lb, int64_t pb) {"
-  "  pthread_mutex_lock(&g_mu); E2eEng *e = h ? find_eng(h) : NULL; int fail = 0;"
-  "  if (e) { e->bdeltas++; fail = (e->fail_bdelta_at > 0 && e->bdeltas == e->fail_bdelta_at); } pthread_mutex_unlock(&g_mu);"
-  "  return fail ? -1 : __real_as_ffi_add_block_delta(h, sl, ss, lb, pb); }")
-
-;; BADPOS / BADLOGIT invariant checks plus the STEP / MULTI_DECODE / CASCADE_MODE2 / MIXED_STEP / CHUNKED_PREFILL /
-;; PREV_OUT / LOGITS event lines of the interposer (C, called under its mutex for a step the engine accepted); returns 0 or -91 / -92.
-(def-src-part e2e-interposer-check-src
-  "static int e2e_check_step(E2eEng *st, const AsStepDesc *h, int slot) {"
-  "  char b[256];"
-  "  for (int i = 0; i < h->num_decode_rows; ++i) { int32_t ss = h->decode_seq_slot[i], pos = h->token_pos[i];"
-  "    if (!st->has_pos[ss] || pos != st->next_pos[ss]) {"
-  "      snprintf(b, sizeof b, \"BADPOS seq=%d got=%d want=%d has=%d\", ss, pos, st->next_pos[ss], (int)st->has_pos[ss]);"
-  "      e2e_log(b); return -91; } }"
-  "  static uint8_t seen[AS_MAX_TOKENS]; memset(seen, 0, (size_t)h->num_tokens);"
-  "  for (int lr = 0; lr < h->num_logits_rows; ++lr) { int32_t t = h->logits_tok_idx[lr], ap = h->sample_abs_pos[lr];"
-  "    if (seen[t]) { snprintf(b, sizeof b, \"BADLOGIT dup_tok=%d\", t); e2e_log(b); return -92; } seen[t] = 1;"
-  "    if (t < h->num_decode_rows) {"
-  "      if (ap != h->token_pos[t]) { snprintf(b, sizeof b, \"BADLOGIT dec_pos tidx=%d apos=%d tok_pos=%d\", t, ap, h->token_pos[t]);"
-  "        e2e_log(b); return -92; }"
-  "    } else { int ok = 0;"
-  "      for (int p = 0; p < h->num_prefill_seqs; ++p)"
-  "        if (t == h->prefill_tok_off[p] + h->prefill_tok_len[p] - 1 && ap == h->prefill_kv_len[p] - 1) { ok = 1; break; }"
-  "      if (!ok) { snprintf(b, sizeof b, \"BADLOGIT pref_tok=%d apos=%d\", t, ap); e2e_log(b); return -92; } } }"
-  "  for (int i = 0; i < h->num_decode_rows; ++i) {"
-  "    st->has_pos[h->decode_seq_slot[i]] = 1; st->next_pos[h->decode_seq_slot[i]] = h->decode_kv_len[i]; }"
-  "  int chunked = 0; for (int p = 0; p < h->num_prefill_seqs; ++p) { int32_t ss = h->prefill_seq_slot[p];"
-  "    if (h->prefill_kv_len[p] > h->prefill_tok_len[p]) { chunked = 1; }"
-  "    st->has_pos[ss] = 1; st->next_pos[ss] = h->prefill_kv_len[p]; }"
-  "  st->nlog[slot] = h->num_logits_rows;"
-  "  snprintf(b, sizeof b, \"STEP tokens=%d dec=%d pref=%d logits=%d pure=%d\","
-  "           h->num_tokens, h->num_decode_rows, h->num_prefill_seqs, h->num_logits_rows, h->is_pure_decode); e2e_log(b);"
-  "  if (h->num_decode_rows >= 2) { snprintf(b, sizeof b, \"MULTI_DECODE rows=%d\", h->num_decode_rows); e2e_log(b); }"
-  "  if (h->is_pure_decode == 2 && h->num_decode_rows >= 16) {"
-  "    snprintf(b, sizeof b, \"CASCADE_MODE2 rows=%d\", h->num_decode_rows); e2e_log(b); }"
-  "  if (h->num_decode_rows > 0 && h->num_prefill_seqs > 0) e2e_log(\"MIXED_STEP\");"
-  "  if (chunked) e2e_log(\"CHUNKED_PREFILL\");"
-  "  for (int i = 0; i < h->num_tokens; ++i) if (h->token_prev_out[i] >= 0) { e2e_log(\"PREV_OUT\"); break; }"
-  "  for (int lr = 0; lr < h->num_logits_rows; ++lr) {"
-  "    snprintf(b, sizeof b, \"LOGITS temp_milli=%lld top_p_milli=%lld top_k=%d abs_pos=%d\","
-  "             (long long)llround((double)h->sample_temp[lr] * 1000.0), (long long)llround((double)h->sample_top_p[lr] * 1000.0),"
-  "             h->sample_top_k[lr], h->sample_abs_pos[lr]); e2e_log(b); }"
-  "  return 0; }")
-
-;; Launch and wait wrappers of the C11 interposer.
-(def-src-part e2e-interposer-tail-src
-  "int64_t __wrap_as_ffi_launch(int64_t h, int64_t slot) {"
-  "  int64_t delay = 0, inj = 0, frc = -20, after = 0; int sk = 0; char b[128];"
-  "  pthread_mutex_lock(&g_mu); E2eEng *e = h ? find_eng(h) : NULL;"
-  "  if (e) { const AsStepDesc *d0 = (slot == 0 || slot == 1) ? as_engine_get_desc_buf((AsEngine*)(uintptr_t)h, (int32_t)slot) : NULL;"
-  "    sk = d0 ? d0->spec_k : 0; e->launches++;"
-  "    int hit = e->fail_spec == 2 ? 0"
-  "            : (e->fail_spec ? (sk >= 1 && e->fail_launch_at >= 0)"
-  "                            : (e->fail_launch_at > 0 && e->launches == e->fail_launch_at));"
-  "    if (hit) { inj = 1; frc = e->fail_rc; after = e->fail_after; e->fail_launch_at = -1; } delay = e->delay_us; }"
-  "  pthread_mutex_unlock(&g_mu);"
-  "  if (inj && !after) { snprintf(b, sizeof b, \"LAUNCH_INJECT_FAIL rc=%lld spec_k=%d\", (long long)frc, sk); e2e_log(b); return frc; }"
-  "  int64_t rc = __real_as_ffi_launch(h, slot);"
-  "  if (inj) {"
-  "    snprintf(b, sizeof b, \"LAUNCH_INJECT_FAIL rc=%lld spec_k=%d real=%lld\", (long long)frc, sk, (long long)rc);"
-  "    e2e_log(b); return rc == 0 ? frc : rc; }"
-  "  if (rc == -16) { e2e_log(\"SLOT_BAD_LAUNCH\"); return rc; }"
-  "  if (rc != 0) { snprintf(b, sizeof b, \"LAUNCH_REJECT rc=%lld\", (long long)rc); e2e_log(b); return rc; }"
-  "  const AsStepDesc *d = as_engine_get_desc_buf((AsEngine*)(uintptr_t)h, (int32_t)slot);"
-  "  pthread_mutex_lock(&g_mu); e = find_eng(h);"
-  "  int bad = (e && d && sk == 0) ? e2e_check_step(e, d, (int)(slot & 1)) : 0; pthread_mutex_unlock(&g_mu);"
-  "  if (bad) { (void)__real_as_ffi_wait(h, slot); return bad; }"
-  "  if (delay > 0) { usleep((useconds_t)delay); }"
-  "  return 0; }"
-  "int64_t __wrap_as_ffi_wait(int64_t h, int64_t slot) {"
-  "  int64_t rc = __real_as_ffi_wait(h, slot); if (rc != 0 || slot < 0 || slot > 1) return rc;"
-  "  AsStepResult *r = as_engine_get_result_buf((AsEngine*)(uintptr_t)h, (int32_t)slot); int64_t frc = 0; char b[96];"
-  "  const AsStepDesc *d = as_engine_get_desc_buf((AsEngine*)(uintptr_t)h, (int32_t)slot); int sk = d ? d->spec_k : 0;"
-  "  pthread_mutex_lock(&g_mu); E2eEng *e = find_eng(h); int n = e ? e->nlog[slot] : 0;"
-  "  if (e && e->fail_spec == 2 && sk >= 1 && e->fail_launch_at >= 0) { e->fail_launch_at = -1; frc = e->fail_rc; }"
-  "  pthread_mutex_unlock(&g_mu);"
-  "  if (frc) { snprintf(b, sizeof b, \"WAIT_INJECT_FAIL rc=%lld spec_k=%d\", (long long)frc, sk); e2e_log(b); return frc; }"
-  "  for (int i = 0; r && i < n && i < AS_MAX_BATCH; ++i) { r->sampled_tokens[i] = 32; }"
-  "  return rc; }")
-
-;; Assembles the complete C11 interposer source from compile-time folded sections.
-(def- e2e-interposer-src () -> str
-  (cat (e2e-interposer-head-src) (e2e-interposer-check-src) (e2e-interposer-tail-src)))
-
 ;; Builds the production libraries + server through ext/ml/serve/Makefile, the mock libcuda.so.1, the interposer and the
 ;; interposed E2E server binary; returns "" on success or a failure description.
-(def- build-e2e! ((wdir str) (bin str) (link-tail str)) -> str (!io !fs !exec)
+(def- build-e2e! ((wdir str) (bin str) (link-tail str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((ldir (cat wdir "/lib"))
          (alien-bin (sh/getenv-or "ALIEN" ""))
-         (alien-mk (if (fx> (len alien-bin) 0) (cat " ALIEN=" alien-bin) ""))
-         (icpt-c (cat wdir "/e2e_icpt.c")))
-    (mlc/build-mock-libcuda! (if (fx> (len alien-bin) 0) alien-bin "build/alien") wdir)
-    (write-file icpt-c (e2e-interposer-src))
+         (alien (if (fx> (len alien-bin) 0) alien-bin "build/alien"))
+         (alien-mk (if (fx> (len alien-bin) 0) (cat " ALIEN=" alien-bin) "")))
+    (mlc/build-mock-libcuda! alien wdir)
+    (icpt/build-interposer! alien (cat wdir "/e2e_icpt"))
     (if (not (fx= (sh-rc (cat "make -C ext/ml/serve BUILD_DIR=" ldir " CUDA_LIBS= lib > " wdir "/make_lib.log 2>&1"
                               " && ln -sf libcuda.so.1 " wdir "/libcuda.so"
                               " && make -C ext/ml/serve BUILD_DIR=" ldir alien-mk
                               " CUDA_STUBS=" wdir " server > " wdir "/make_server.log 2>&1"
-                              " && cc -std=c11 -O2 -Wall -Wextra -Werror -Iext/ml/serve -c " icpt-c " -o " wdir "/e2e_icpt.o"
                               " && cc -O2 " ldir "/alien_serve.o " link-tail " -o " bin)) 0))
       (cat "failed to build the Pure-Alien libraries / server / interposed E2E binary (see " wdir "/make_*.log)")
       (let ((nd (sh-out (cat "readelf -d " ldir "/alien-serve-stripped"))))
@@ -1870,7 +1740,7 @@
          (nomod (cat wdir "/no_such_model"))
          (bin (cat wdir "/alien_serve_real_e2e"))
          (pidf (cat wdir "/srv.pid"))
-         (link-tail (cat wdir "/e2e_icpt.o " wdir "/lib/libalien_serve_cuda.a"
+         (link-tail (cat wdir "/e2e_icpt.o " wdir "/e2e_icpt.ld " wdir "/lib/libalien_serve_cuda.a"
                          " -Wl,--wrap=as_ffi_create -Wl,--wrap=as_ffi_destroy -Wl,--wrap=as_ffi_add_block_delta"
                          " -Wl,--wrap=as_ffi_launch -Wl,--wrap=as_ffi_wait"
                          " -L" wdir " -l:libcuda.so.1 -Wl,-rpath," wdir " -lpthread -ldl -lm"))
