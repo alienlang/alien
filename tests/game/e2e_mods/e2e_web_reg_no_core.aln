@@ -1,0 +1,62 @@
+;;; tests/game/e2e_mods/e2e_web_reg_no_core.aln -- No-Wasm fail-closed step builder and entry matrix.
+
+(module e2e_mods.e2e_web_reg_no_core
+  (export no-core-steps)
+  (import game_bridge :as b)
+
+  ;; Call each (path args) case and push the ones whose error does not name the web core onto "open".
+  (def- no-core-cases ((cases (list any))) -> (list any)
+    (if (null cases)
+      nil
+      (let* ((c (car cases)) (path (car c)))
+        (cons (b/s-try-blk
+                (list (b/s-let "msg" "no error") (b/s-call0 path (car (cdr c))))
+                "e" (list (b/s-mut "msg" (b/rp (list "e" "err"))))
+                (list (b/s-if (b/jnot (b/jinc (b/r "msg") "requires a current alien_games_web_core.wasm"))
+                        (list (b/s-push "open" (b/jlist (list (b/jlist path) (b/r "msg"))))))))
+              (no-core-cases (cdr cases))))))
+
+  ;; Load the web host with ALIEN_DISABLE_WEB_CORE=1. No kernel has a JS twin, so every entry point must name the missing
+  ;; module instead of guessing; "open" lists the ones that do not, and any drawing.
+  (def no-core-steps () -> (list any)
+    (let* ((url "https://x.test/")
+           (cases (list
+             (list (list "h" "boot") (list (b/u8 8)))
+             (list (list "gh" "encodeAgin") nil)
+             (list (list "gh" "encodeAgovParamsOnly") (list 1 (b/jlist (list 1.5))))
+             (list (list "gh" "parseParamContract") (list (b/r "agpc")))
+             (list (list "au" "renderCuePcm") (list 1 1))
+             (list (list "au" "playCue") (list 1))
+             (list (list "rb" "rbTargetClamped") (list 100 50 60))
+             (list (list "mk" "pacer") nil)
+             (list (list "gh" "encodeAgmpShareUrl") (list url "a"))
+             (list (list "gh" "encodeReplayShareUrl") (list url 1 (b/jvec)))
+             (list (list "gh" "decodeAgmpFromLocation") (list "?agmp=QQ"))
+             (list (list "gs" "validateAgdlStrictBytes") (list (b/u8 40))))))
+      (append
+        (list
+          (b/s-set (list "process" "env") "ALIEN_DISABLE_WEB_CORE" "1")
+          (b/s-imp "gh" "ext/game/web/alien_game_host.mjs")
+          (b/s-imp "gs" "ext/game/web/game_share.mjs")
+          (b/s-imp "ga" "ext/game/web/game_audio.mjs")
+          (b/s-imp "rb" "ext/game/web/game_rollback_net.mjs")
+          (b/s-let "open" (b/jvec))
+          (b/s-if (b/jne (b/rp (list "gs" "webCore")) (b/jn)) (list (b/s-push "open" "web core loaded")))
+          (b/s-read "sfx" "build/games-site/assets/adsp_game_sfx.unshared.wasm" "bin")
+          (b/s-new "h" (list "gh" "AlienGameHost") nil)
+          (b/s-new "agpc" (list "global" "Uint8Array") (list 1544))
+          (b/s-new "au" (list "ga" "AlienAudioRtEngine") nil)
+          (b/s-call0 (list "au" "initWasm") (list (b/r "sfx")))
+          (b/s-set "au" "ctx" (b/jmap (list (cons "state" "running"))))
+          (b/s-set "au" "workletReady" (b/jt))
+          (b/s-set "au" "workletNode" (b/jmap (list (cons "port" (b/jmap nil)))))
+          (b/s-let "mk" (b/jmap (list (cons "pacer" (b/jfn nil (list (b/s-new "p" (list "gh" "FramePacer") nil)) (b/r "p")))))))
+        (append (no-core-cases cases)
+          (list
+            (b/s-new "ctx" (list "global" "Proxy") (list (b/jmap nil) (b/jmap (list
+              (cons "get" (b/jfn (list "t" "k") (list (b/s-push "open" (b/r "k"))) (b/jundef)))
+              (cons "set" (b/jfn (list "t" "k") (list (b/s-push "open" (b/r "k"))) (b/jt)))))))
+            (b/s-new "dv" (list "global" "DataView") (list (b/rp (list "agpc" "buffer"))))
+            (b/s-call0 (list "gh" "renderAgdlToCanvas2D") (list (b/r "ctx") (b/jmap (list (cons "dv" (b/r "dv")) (cons "cmdCount" 1)
+              (cons "totalBytes" 48) (cons "vw" 360) (cons "vh" 640) (cons "commitSeq" 1)))))
+            (b/s-out "open" (b/jstr (b/r "open")))))))))

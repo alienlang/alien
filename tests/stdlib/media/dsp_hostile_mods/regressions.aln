@@ -1,348 +1,63 @@
 ;;; Minimal reproducers of the DSP review findings; each check failed before its fix.
 
 (module dsp_hostile_mods.regressions
-  (export reg-c1 reg-h2 reg-h3 reg-h4 reg-m6 reg-m7 reg-m8 reg-m9 reg-m10 reg-wasm-o1-stack reg-r659-mel-and-61b
-          reg-run reg-subnormal-kaiserord reg-forged-sos-a0 reg-sinc-and-mel-collapsed reg-resample-par-parity
-          reg-swing236-fused-ola-and-sparse-mel)
-  (import result :as res)
-  (import num.dsp :as dsp)
-  (import num.dsp_core :as dc)
-  (import num.dsp_filter :as df)
-  (import num.dsp_spectral :as dsx)
-
-  ;; ---------------------------------------------------------------------------
-  ;; Review regressions (each check failed on 12a8298bb and passes after its fix)
-  ;; ---------------------------------------------------------------------------
-
-  ;; t iff x is Err.
-  (def- (is-err a) ((x (res/Result a str))) -> bool (match x ((res/Ok _) nil) ((res/Err _) t)))
-
-  ;; The Ok scalar, or NaN for Err.
-  (def- val ((x (res/Result f64 str))) -> f64 (match x ((res/Ok v) v) ((res/Err _) (f64 "nan"))))
-
-  ;; The Ok vector, or empty for Err.
-  (def- vv ((x (res/Result f64-vec str))) -> f64-vec (match x ((res/Ok v) v) ((res/Err _) (f64-vec-make 0 0.0))))
-
-  ;; t iff |a - b| <= tol (nil for NaN).
-  (def- near ((a f64) (b f64) (tol f64)) -> bool (not (f64> (dc/dsp-fabs (f64- a b)) tol)))
-
-  ;; t iff every lane of v is within tol of want (and v is non-empty).
-  (def- all-near ((v f64-vec) (i i64) (want f64) (tol f64)) -> bool
-    (cond ((fx= (f64-vec-len v) 0) nil) ((fx>= i (f64-vec-len v)) t) ((near (f64-vec-ref v i) want tol) (all-near v (fx+ i 1) want tol)) (t nil)))
+  (import dsp_hostile_mods.regressions_core :as core)
+  (import dsp_hostile_mods.regressions_review :as review)
+  (import dsp_hostile_mods.regressions_compressor :as comp)
+  (import dsp_hostile_mods.regressions_wasm :as wasm)
+  (import dsp_hostile_mods.regressions_parity :as parity)
+  (export reg-c1 reg-h2 reg-h3 reg-h4 reg-m6 reg-m7 reg-m8 reg-m9 reg-m10 reg-wasm-o1-stack reg-r659-mel-and-61b reg-run reg-subnormal-kaiserord reg-forged-sos-a0 reg-sinc-and-mel-collapsed reg-resample-par-parity reg-swing236-fused-ola-and-sparse-mel)
 
   ;; C1: one-frame STFTs whose DCT basis n-out * n_fft/2 exceeds the vector ceiling must return Err, not raise.
-  (def reg-c1 () -> bool
-    (match (dsp/dsp-stft-power (f64-vec-make 1 1.0) 16384 16384)
-      ((res/Ok st) (and (is-err (dsx/dsp-dct2-ortho st 8193)) (is-err (dsx/dsp-mfcc-from-db st 8193))
-                        (match (dsp/dsp-stft-power (f64-vec-make 1 1.0) 1048576 1048576)
-                          ((res/Ok big) (is-err (dsx/dsp-dct2-ortho big 65)))
-                          ((res/Err _) nil))))
-      ((res/Err _) nil)))
+  (def reg-c1 () -> bool (review/reg-c1))
 
   ;; H2: short high-pitched frames (refinement span shorter than a period) keep the exact integer period.
-  (def reg-h2 () -> bool
-    (and (near (val (dsp/dsp-yin-pitch (vv (dsp/dsp-osc-sine 4000.0 48000.0 60 0.0)) 48000.0 3000.0 10000.0 0.1)) 4000.0 0.1)
-         (all-near (vv (dsp/dsp-yin-track (vv (dsp/dsp-osc-sine 500.0 8000.0 200 0.0)) 8000.0 84 42 250.0 2000.0 0.1)) 0 500.0 0.1)))
+  (def reg-h2 () -> bool (review/reg-h2))
 
   ;; H3: subnormal signals give finite RMS, dBFS and SNR (+inf for identical signals).
-  (def reg-h3 () -> bool
-    (let ((one (f64-vec-from-list (list 1.0e-315))) (two (f64-vec-from-list (list 1.0e-315 0.0))))
-      (and (f64= (val (dsp/dsp-rms one)) 1.0e-315)
-           (near (f64/ (val (dsp/dsp-rms two)) 7.0710678118654752e-316) 1.0 1.0e-7)
-           (near (val (dsp/dsp-rms-dbfs two)) -6303.010299956639 1.0e-6)
-           (f64= (val (dsp/dsp-snr-db two two)) (dc/dsp-inf)))))
+  (def reg-h3 () -> bool (review/reg-h3))
 
   ;; H4: a 1e200 tone measures 4000 LU above the unit tone (a -60 dB one 60 LU below; a 1e-200 one is gated out
   ;; as silence by the -70 LUFS absolute gate), THD is the same at 1e200, 1 and 1e-200, and power spectrograms that
   ;; overflow f64 return Err instead of Ok frames with Inf.
-  (def reg-h4 () -> bool
-    (let* ((s1 (vv (dsp/dsp-osc-sine 997.0 48000.0 48000 0.0)))
-           (s2 (f64-vec-axpy 0.1 (vv (dsp/dsp-osc-sine 2000.0 48000.0 4096 0.0)) (vv (dsp/dsp-osc-sine 1000.0 48000.0 4096 0.0))))
-           (base (val (dsp/dsp-thd s2 48000.0 1000.0 5))))
-      (and (near (val (dsp/dsp-lufs (f64-vec-scale s1 1.0e200) 48000.0)) (f64+ (val (dsp/dsp-lufs s1 48000.0)) 4000.0) 1.0e-6)
-           (near (val (dsp/dsp-lufs (f64-vec-scale s1 1.0e-3) 48000.0)) (f64- (val (dsp/dsp-lufs s1 48000.0)) 60.0) 1.0e-6)
-           (f64= (val (dsp/dsp-lufs (f64-vec-scale s1 1.0e-200) 48000.0)) (f64- 0.0 (dc/dsp-inf)))
-           (near base 0.1 1.0e-3)
-           (near (val (dsp/dsp-thd (f64-vec-scale s2 1.0e200) 48000.0 1000.0 5)) base 1.0e-9)
-           (near (val (dsp/dsp-thd (f64-vec-scale s2 1.0e-200) 48000.0 1000.0 5)) base 1.0e-9)
-           (is-err (dsp/dsp-stft-power (f64-vec-make 64 1.0e200) 32 16))
-           (is-err (dsp/dsp-mel-spectrogram (f64-vec-make 1000 1.0e200) 48000.0 256 128 40 0.0 24000.0 nil))
-           (is-err (dsp/dsp-mel-spectrogram-par (f64-vec-make 1000 1.0e200) 48000.0 256 128 40 0.0 24000.0 nil 4)))))
+  (def reg-h4 () -> bool (review/reg-h4))
 
   ;; M6: window kind and Kaiser beta are validated before the one-tap shortcut.
-  (def reg-m6 () -> bool
-    (and (is-err (dsp/dsp-window 'bogus 1 (f64 "nan"))) (is-err (dsp/dsp-window 'kaiser 1 (f64 "nan")))
-         (is-err (dsp/dsp-firwin 1 (list 1000.0) 48000.0 'bogus (f64 "nan") t))
-         (not (is-err (dsp/dsp-window 'hann 1 0.0)))))
+  (def reg-m6 () -> bool (review/reg-m6))
 
   ;; M7: Butterworth designs whose poles round onto the unit circle return Err; ordinary designs stay Ok and stable.
-  (def reg-m7 () -> bool
-    (and (is-err (dsp/dsp-butter-sos 2 1.0e-6 48000.0 'lowpass)) (is-err (dsp/dsp-butter-sos 2 23999.999999 48000.0 'lowpass))
-         (match (dsp/dsp-butter-sos 8 1000.0 48000.0 'lowpass) ((res/Ok so) (dsp/dsp-sos-stable-p so)) ((res/Err _) nil))))
+  (def reg-m7 () -> bool (review/reg-m7))
 
   ;; M8: YIN pitch/track scale-invariance at 1e200 and 1e-200, biquad unit-circle stability guard, and RMS compressor 1e160 scaling.
-  (def reg-m8 () -> bool
-    (let* ((s0 (vv (dsp/dsp-osc-sine 440.0 48000.0 4096 0.0)))
-           (p0 (val (dsp/dsp-yin-pitch s0 48000.0 60.0 2000.0 0.1)))
-           (p-big (val (dsp/dsp-yin-pitch (f64-vec-scale s0 1.0e200) 48000.0 60.0 2000.0 0.1)))
-           (p-tiny (val (dsp/dsp-yin-pitch (f64-vec-scale s0 1.0e-200) 48000.0 60.0 2000.0 0.1)))
-           (t-big (vv (dsp/dsp-yin-track (f64-vec-scale s0 1.0e200) 48000.0 2048 1024 60.0 2000.0 0.1)))
-           (c-rms (dsp/dsp-compress (f64-vec-make 64 1.0e160) 48000.0 -18.0 4.0 6.0 5.0 80.0 0.0 'rms)))
-      (and (near p0 440.0 0.5)
-           (f64= p-big p0)
-           (f64= p-tiny p0)
-           (near (f64-vec-ref t-big 0) 440.0 1.0)
-           (is-err (dsp/dsp-biquad-coeffs 'lowpass 48000.0 1.0e-300 0.7071 0.0))
-           (is-err (dsp/dsp-biquad-coeffs 'highpass 48000.0 23999.999999999996 0.7071 0.0))
-           (is-err (dsp/dsp-biquad-coeffs 'lowshelf 48000.0 1.0e-12 1.0e6 -200.0))
-           (match (dsp/dsp-biquad-coeffs 'lowpass 48000.0 1000.0 0.7071 0.0)
-             ((res/Ok c) (match (dsp/dsp-sos-new c) ((res/Ok so) (dsp/dsp-sos-stable-p so)) ((res/Err _) nil)))
-             ((res/Err _) nil))
-           (match c-rms
-             ((res/Ok y) (and (dc/dsp-all-finite-p y) (f64> (f64-vec-ref y 0) 0.0)))
-             ((res/Err _) nil)))))
-
-  ;; Fresh copy of x[0..n) for compressor causality reference checks.
-  (def- copy-prefix ((x f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i n) out (copy-prefix x n (fx+ i 1) (f64-vec-set out i (f64-vec-ref x i)))))
-
-  ;; Fresh copy of x with lane p replaced by v.
-  (def- set-spike ((x f64-vec) (p i64) (v f64)) -> f64-vec
-    (let ((n (f64-vec-len x)))
-      (f64-vec-set (f64-vec-scale x 1.0) p v)))
-
-  ;; t iff a[i..n) and b[i..n) are bit-identical f64 values.
-  (def- prefix-eq ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((f64= (f64-vec-ref a i) (f64-vec-ref b i)) (prefix-eq a b (fx+ i 1) n)) (t nil)))
-
-  ;; Checks that compressing s with a spike v at p matches ref on every lane in [0..p) and stays finite throughout.
-  (def- comp-causal-ok ((s f64-vec) (ref f64-vec) (p i64) (v f64) (thr f64) (det sym)) -> bool
-    (match (dsp/dsp-compress (set-spike s p v) 48000.0 thr 4.0 0.0 5.0 80.0 0.0 det)
-      ((res/Ok y) (and (dc/dsp-all-finite-p y) (prefix-eq y ref 0 p)))
-      ((res/Err _) nil)))
+  (def reg-m8 () -> bool (review/reg-m8))
 
   ;; M9: RMS compressor prefix causality across mixed-magnitude spikes (S1 0 dBFS + 1e161/DBL_MAX, S2 -160 dBFS + 1e154,
   ;; instant post-spike exponent shrink) and YIN lag-tail spike invariance (1e160/1e200/1e300, uniform 1e153, track).
-  (def reg-m9 () -> bool
-    (let* ((s1 (vv (dsp/dsp-osc-sine 1000.0 48000.0 2000 0.25)))
-           (p 1500)
-           (ref-rms (vv (dsp/dsp-compress (copy-prefix s1 p 0 (f64-vec-make p 0.0)) 48000.0 -20.0 4.0 0.0 5.0 80.0 0.0 'rms)))
-           (ref-pk (vv (dsp/dsp-compress (copy-prefix s1 p 0 (f64-vec-make p 0.0)) 48000.0 -20.0 4.0 0.0 5.0 80.0 0.0 'peak)))
-           (sq (f64-vec-scale s1 1.0e-8))
-           (ref-q (vv (dsp/dsp-compress (copy-prefix sq p 0 (f64-vec-make p 0.0)) 48000.0 -200.0 4.0 0.0 5.0 80.0 0.0 'rms)))
-           (rec-in (f64-vec-set (f64-vec-make 16 1.0) 0 1.7976931348623157e308))
-           (rec-y (vv (dsp/dsp-compress rec-in 48000.0 -20.0 4.0 0.0 0.0 0.0 0.0 'rms)))
-           (s220 (vv (dsp/dsp-osc-sine 220.0 48000.0 4096 0.0)))
-           (p220 (val (dsp/dsp-yin-pitch s220 48000.0 60.0 2000.0 0.1)))
-           (tr-sp (vv (dsp/dsp-yin-track (set-spike s220 2000 1.0e300) 48000.0 2048 512 60.0 2000.0 0.1))))
-      (and (comp-causal-ok s1 ref-rms p 1.0e155 -20.0 'rms)
-           (comp-causal-ok s1 ref-rms p 1.0e161 -20.0 'rms)
-           (comp-causal-ok s1 ref-rms p 1.0e200 -20.0 'rms)
-           (comp-causal-ok s1 ref-rms p 1.7976931348623157e308 -20.0 'rms)
-           (comp-causal-ok s1 ref-pk p 1.7976931348623157e308 -20.0 'peak)
-           (comp-causal-ok sq ref-q p 1.0e154 -200.0 'rms)
-           (comp-causal-ok sq ref-q p 1.0e200 -200.0 'rms)
-           (dc/dsp-all-finite-p rec-y)
-           (near (f64-vec-ref rec-y 1) 0.1778279410038923 1.0e-6)
-           (near p220 220.0 0.5)
-           (f64= (val (dsp/dsp-yin-pitch (set-spike s220 3900 1.0e160) 48000.0 60.0 2000.0 0.1)) p220)
-           (f64= (val (dsp/dsp-yin-pitch (set-spike s220 3900 1.0e200) 48000.0 60.0 2000.0 0.1)) p220)
-           (f64= (val (dsp/dsp-yin-pitch (set-spike s220 4090 1.0e300) 48000.0 60.0 2000.0 0.1)) p220)
-           (f64= (val (dsp/dsp-yin-pitch (f64-vec-scale s220 1.0e153) 48000.0 60.0 2000.0 0.1)) p220)
-           (near (f64-vec-ref tr-sp 0) 220.0 0.5))))
+  (def reg-m9 () -> bool (comp/reg-m9))
 
   ;; M10: NaN propagation in amp-to-db and kaiser-beta, and overflow/underflow-safe SOS magnitude gain at 1e200 and 1e-200.
-  (def reg-m10 () -> bool
-    (let* ((nan (f64 "nan"))
-           (db-nan (dc/dsp-amp-to-db nan))
-           (kb-nan (dc/dsp-kaiser-beta nan))
-           (g-hi (match (dsp/dsp-sos-new (f64-vec-from-list (list 1.0e200 0.0 0.0 1.0 0.0 0.0)))
-                   ((res/Ok so) (dsp/dsp-sos-gain-at so 100.0 48000.0))
-                   ((res/Err _) nan)))
-           (g-lo (match (dsp/dsp-sos-new (f64-vec-from-list (list 1.0e-200 0.0 0.0 1.0 0.0 0.0)))
-                   ((res/Ok so) (dsp/dsp-sos-gain-at so 100.0 48000.0))
-                   ((res/Err _) nan))))
-      (and (not (f64= db-nan db-nan))
-           (not (f64= kb-nan kb-nan))
-           (near (f64/ g-hi 1.0e200) 1.0 1.0e-12)
-           (near (f64/ g-lo 1.0e-200) 1.0 1.0e-12))))
-
-  ;; Fills an n-lane deterministic finite signal for O(1)-stack Wasm32 regression checks.
-  (def- fill-ramp ((v !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n) v (fill-ramp (f64-vec-set v i (f64* 0.001 (f64 (fxmod i 97)))) (fx+ i 1) n)))
+  (def reg-m10 () -> bool (comp/reg-m10))
 
   ;; Wasm32 --wasm-no-tail-call O(1)-stack regressions for batched mel FFT, 4-step OLA FFT, and polyphase resample.
-  (def reg-wasm-o1-stack () -> bool
-    (let* ((xm (fill-ramp (f64-vec-make 65536 0.0) 0 65536))
-           (mel-ok (match (dsp/dsp-mel-spectrogram xm 48000.0 2048 256 64 0.0 24000.0 nil)
-                     ((res/Ok f) (fx= (dsp/dsp-frames-rows f) 257))
-                     ((res/Err _) nil)))
-           (xo (fill-ramp (f64-vec-make 131072 0.0) 0 131072))
-           (ho (fill-ramp (f64-vec-make 2048 0.0) 0 2048))
-           (ola-ok (match (dsp/dsp-fft-convolve xo ho)
-                     ((res/Ok v) (fx= (f64-vec-len v) 133119))
-                     ((res/Err _) nil)))
-           (xp (fill-ramp (f64-vec-make 40000 0.0) 0 40000))
-           (poly-ok (match (dsp/dsp-resample-poly xp 1 2)
-                      ((res/Ok v) (fx= (f64-vec-len v) 20000))
-                      ((res/Err _) nil))))
-      (and mel-ok ola-ok poly-ok)))
+  (def reg-wasm-o1-stack () -> bool (wasm/reg-wasm-o1-stack))
 
   ;; Subnormal mel filterbank resolution returns Err without trapping f64->int; 61-bit dsp-copy-range and dsp-gcd never wrap negative.
-  (def reg-r659-mel-and-61b () -> bool
-    (let* ((mel-ok (match (dsx/dsp-mel-filterbank 1.0e-320 1048576 16 0.0 5.0e-321 nil t)
-                     ((res/Err _) t)
-                     ((res/Ok _) nil)))
-           (v (f64-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0)))
-           (cr-ok (and (fx= (f64-vec-len (dc/dsp-copy-range v -1152921504606846970 100)) 0)
-                       (fx= (f64-vec-len (dc/dsp-copy-range v -5 10)) 5)
-                       (fx= (f64-vec-len (dc/dsp-copy-range v 3 1152921504606846975)) 7)))
-           (g0 (dc/dsp-gcd -1152921504606846976 0))
-           (g1 (dc/dsp-gcd -1152921504606846976 12))
-           (g2 (dc/dsp-gcd 12 -1152921504606846976))
-           (g3 (dc/dsp-gcd -1152921504606846976 -1)))
-      (and mel-ok cr-ok (fx> g0 0) (fx= g1 4) (fx= g2 4) (fx= g3 1))))
+  (def reg-r659-mel-and-61b () -> bool (wasm/reg-r659-mel-and-61b))
 
   ;; Runs one named regression under xa-try (a raise counts as a failure) and prints its verdict.
-  (def reg-run ((name str) (f (fn () bool))) -> i64 (!io !try)
-    (let* ((r (xa-try f))
-           (ok (and (eq (at r 0) 'ok) (at r 1))))
-      (print
-        (cat "[REGRESS] "
-          name
-          ": "
-          (cond
-            (ok "PASS")
-            ((eq (at r 0) 'ok) "FAIL")
-            (t (cat "FAIL (raised: " (str (at r 1)) ")")))))
-      (if ok 0 1)))
+  (def reg-run ((name str) (f (fn () bool))) -> i64 (!io !try) (parity/reg-run name f))
 
   ;; Regression: subnormal sample rate fs = 5e-324 must not underflow 0.5 * fs to 0.0 in dsp-kaiserord / dsp-firwin-kaiser.
-  (def reg-subnormal-kaiserord () -> bool
-    (let ((k1 (df/dsp-kaiserord 60.0 1.0e-323 5.0e-324))
-          (k2 (df/dsp-kaiserord 60.0 5.0e-324 5.0e-324))
-          (k3 (df/dsp-kaiserord 60.0 1.0e-300 1.0e9)))
-      (and (match k1 ((res/Ok p) (fx= (car p) 3)) ((res/Err _) nil))
-           (match k2 ((res/Ok p) (fx= (car p) 5)) ((res/Err _) nil))
-           (res/err-p k3))))
-
-  ;; Forges one slot of a struct via an erased vector view under --strict-types.
-  (def- (forge-put a b) ((x a) (i i64) (v b)) -> a
-    (let ((z (if (eq 0 1) (vec) x))) (put z i v)))
+  (def reg-subnormal-kaiserord () -> bool (wasm/reg-subnormal-kaiserord))
 
   ;; Verifies forged Sos records with a0 != 1.0 are rejected across filter, zi, and stability checks.
-  (def reg-forged-sos-a0 () -> bool
-    (match (df/dsp-sos-new (f64-vec-from-list (list 1.0 0.0 0.0 1.0 0.0 0.0)))
-      ((res/Err _) nil)
-      ((res/Ok s)
-       (let ((bad-zero (forge-put s 2 (f64-vec-from-list (list 1.0 0.0 0.0 0.0 0.0 0.0))))
-             (bad-two (forge-put s 2 (f64-vec-from-list (list 1.0 0.0 0.0 2.0 0.0 0.0))))
-             (sig (f64-vec-from-list (list 1.0 2.0 3.0 4.0))))
-         (and (res/err-p (df/dsp-sos-filter bad-zero sig))
-              (res/err-p (df/dsp-sos-filter bad-two sig))
-              (fx= (f64-vec-len (df/dsp-sos-zi bad-zero)) 0)
-              (not (df/dsp-sos-stable-p bad-zero))
-              (res/ok-p (df/dsp-sos-filter s sig)))))))
+  (def reg-forged-sos-a0 () -> bool (parity/reg-forged-sos-a0))
 
   ;; Verifies dsp-sinc avoids pi*x overflow for finite |x| > 5e307 and dsp-mel-filterbank handles collapsed edges without NaN or bogus weights.
-  (def reg-sinc-and-mel-collapsed () -> bool
-    (let* ((inf (f64/ 1.0 0.0))
-           (s-pos (dc/dsp-sinc 1.0e308))
-           (s-neg (dc/dsp-sinc -1.0e308))
-           (s-inf (dc/dsp-sinc inf))
-           (m-bin (match (dsx/dsp-mel-filterbank 48000.0 512 2 937.5 (f64+ 937.5 1.1368683772161603e-13) nil nil)
-                    ((res/Err _) nil)
-                    ((res/Ok fb) (f64= (f64-vec-sum (dsx/dspframes-data fb)) 0.0))))
-           (m-sl (match (dsx/dsp-mel-filterbank 48000.0 512 64 1000.0 (f64+ 1000.0 1.0e-12) nil t)
-                   ((res/Err _) nil)
-                   ((res/Ok fb) (f64= (f64-vec-sum (dsx/dspframes-data fb)) 0.0))))
-           (m-sub (match (dsx/dsp-mel-filterbank 48000.0 512 64 0.0 1.0e-320 nil t)
-                    ((res/Err _) nil)
-                    ((res/Ok fb) (f64= (f64-vec-sum (dsx/dspframes-data fb)) 0.0)))))
-      (and (f64= s-pos 0.0) (f64= s-neg 0.0) (not (f64= s-inf s-inf)) m-bin m-sl m-sub)))
-
-  ;; Bit-exact equality check on two f64-vec values (including signed zero bits).
-  (def- f64-vec-bits-eq? ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i)))) nil)
-      (t (f64-vec-bits-eq? a b (fx+ i 1) n))))
-
-  ;; Fills a deterministic step +/-1.5e308 signal that overflows the Kaiser sinc overshoot on resampling.
-  (def- mk-ovf-sig ((dst !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n) dst
-      (let ((u (if (fx= (fxand (fxshr i 4) 1) 0) 1.5e308 -1.5e308)))
-        (mk-ovf-sig (f64-vec-set dst i u) (fx+ i 1) n))))
-
-  ;; Fills a bounded deterministic signal of length n for serial vs multi-subchunk parallel resample parity.
-  (def- mk-par-sig ((dst !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n) dst
-      (mk-par-sig (f64-vec-set dst i (f64* 0.1 (f64- (f64 (fxand i 63)) 31.5))) (fx+ i 1) n)))
+  (def reg-sinc-and-mel-collapsed () -> bool (parity/reg-sinc-and-mel-collapsed))
 
   ;; Verifies dsp-resample-poly-par matches dsp-resample-poly error text on overflow and bits across multi-subchunk workers.
-  (def reg-resample-par-parity () -> bool
-    (let* ((ovf (mk-ovf-sig (f64-vec-make 20000 0.0) 0 20000))
-           (e1 (match (df/dsp-resample-poly ovf 160 147) ((res/Err e) e) ((res/Ok _) "")))
-           (e3 (match (df/dsp-resample-poly-par ovf 160 147 3) ((res/Err e) e) ((res/Ok _) "")))
-           (e8 (match (df/dsp-resample-poly-par ovf 160 147 8) ((res/Err e) e) ((res/Ok _) "")))
-           (sig (mk-par-sig (f64-vec-make 190000 0.0) 0 190000))
-           (r1 (df/dsp-resample-poly sig 160 147))
-           (r2 (df/dsp-resample-poly-par sig 160 147 2)))
-      (and (fx> (len e1) 0) (equal e1 e3) (equal e1 e8)
-           (match r1
-             ((res/Err _) nil)
-             ((res/Ok v1)
-              (match r2
-                ((res/Err _) nil)
-                ((res/Ok v2) (and (fx= (f64-vec-len v1) (f64-vec-len v2))
-                                  (f64-vec-bits-eq? v1 v2 0 (f64-vec-len v1))))))))))
-
-  ;; Max |a[i] - b[i]| across [i, n) for numeric parity checks.
-  (def- f64-vec-max-diff ((a f64-vec) (b f64-vec) (i i64) (n i64) (m f64)) -> f64
-    (if (fx>= i n) m
-      (let ((d (dc/dsp-fabs (f64- (f64-vec-ref a i) (f64-vec-ref b i)))))
-        (f64-vec-max-diff a b (fx+ i 1) n (if (f64> d m) d m)))))
+  (def reg-resample-par-parity () -> bool (parity/reg-resample-par-parity))
 
   ;; Verifies fused mode-4 OLA (m=16384 vs direct, m=65536 seq==par) and sparse mel (2048/512 quarter-reuse + non-pow2 seq==par).
-  (def reg-swing236-fused-ola-and-sparse-mel () -> bool
-    (let* ((x16 (mk-par-sig (f64-vec-make 10000 0.0) 0 10000))
-           (h16 (fill-ramp (f64-vec-make 4097 0.0) 0 4097))
-           (ola16-ok (match (dsx/dsp-fft-convolve x16 h16)
-                       ((res/Err _) nil)
-                       ((res/Ok yf)
-                        (match (dsx/dsp-convolve-direct x16 h16)
-                          ((res/Err _) nil)
-                          ((res/Ok yd)
-                           (and (fx= (f64-vec-len yf) (f64-vec-len yd))
-                                (f64< (f64-vec-max-diff yf yd 0 (f64-vec-len yd) 0.0) 1.0e-9)))))))
-           (x64 (fill-ramp (f64-vec-make 120000 0.0) 0 120000))
-           (h64 (fill-ramp (f64-vec-make 8192 0.0) 0 8192))
-           (ola64-ok (match (dsx/dsp-fft-convolve x64 h64)
-                       ((res/Err _) nil)
-                       ((res/Ok ys)
-                        (match (dsx/dsp-fft-convolve-par x64 h64 4)
-                          ((res/Err _) nil)
-                          ((res/Ok yp) (and (fx= (f64-vec-len ys) (f64-vec-len yp))
-                                            (f64-vec-bits-eq? ys yp 0 (f64-vec-len ys))))))))
-           (xm (mk-par-sig (f64-vec-make 36000 0.0) 0 36000))
-           (mel512-ok (match (dsx/dsp-mel-spectrogram xm 48000.0 2048 512 128 0.0 24000.0 nil)
-                        ((res/Err _) nil)
-                        ((res/Ok fs)
-                         (match (dsx/dsp-mel-spectrogram-par xm 48000.0 2048 512 128 0.0 24000.0 nil 4)
-                           ((res/Err _) nil)
-                           ((res/Ok fp)
-                            (let ((ds (dsx/dspframes-data fs)) (dp (dsx/dspframes-data fp)))
-                              (and (fx= (dsx/dspframes-rows fs) (dsx/dspframes-rows fp))
-                                   (fx= (f64-vec-len ds) (f64-vec-len dp))
-                                   (f64-vec-bits-eq? ds dp 0 (f64-vec-len ds)))))))))
-           (xm2 (mk-par-sig (f64-vec-make 6000 0.0) 0 6000))
-           (melnp2-ok (match (dsx/dsp-mel-spectrogram xm2 48000.0 600 200 40 0.0 24000.0 nil)
-                        ((res/Err _) nil)
-                        ((res/Ok fs)
-                         (match (dsx/dsp-mel-spectrogram-par xm2 48000.0 600 200 40 0.0 24000.0 nil 3)
-                           ((res/Err _) nil)
-                           ((res/Ok fp)
-                            (let ((ds (dsx/dspframes-data fs)) (dp (dsx/dspframes-data fp)))
-                              (and (fx= (f64-vec-len ds) (f64-vec-len dp))
-                                   (f64-vec-bits-eq? ds dp 0 (f64-vec-len ds))))))))))
-      (and ola16-ok ola64-ok mel512-ok melnp2-ok))))
+  (def reg-swing236-fused-ola-and-sparse-mel () -> bool (parity/reg-swing236-fused-ola-and-sparse-mel)))

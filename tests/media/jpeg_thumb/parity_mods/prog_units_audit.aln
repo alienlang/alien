@@ -1,0 +1,51 @@
+;;; tests/media/jpeg_thumb/parity_mods/prog_units_audit.aln -- Eight-table, DQT 32768 and DC DRI audit regressions.
+
+(module jpeg_thumb.parity_mods.prog_units_audit
+  (export test-m1c-audit-regressions)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (unwrap-ok rep-byte bytes-of jpg-seg jpg-dqt16 jpg-dht jpg-sof jpg-sos jpg-dri))
+  (import jpeg_thumb.fixtures :only (check-all! check-errs! check-work-errs! jpg-stream jpg-dht-list))
+  (import jpeg_thumb.parity_mods.prog_units_chroma_dcref :only (dcref-common-hdr))
+
+  ;; Builds an 8-table (4 DC + 4 AC) 8x8 progressive gray JPEG for 393,216 B table-reserve admission testing.
+  (def- build-eight-table-gray-prog () -> str
+    (jpg-stream (jpg-dqt16) (jpg-dht-list '(0 1 2 3 16 17 18 19) (strbuf-new 256))
+                (jpg-sof 194 8 8 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(127))))
+
+  ;; Builds an 8x8 progressive gray JPEG with 16-bit unsigned DQT q0=32768 and DC=+1 (expected scale-8 pixel = 255).
+  (def- build-dqt32768-gray-prog () -> str
+    ;; DC table 0: '0' -> cat 0, '10' -> cat 1; entropy '10 1 11111' = 0xBF encodes DC=+1.
+    (jpg-stream (jpg-seg 219 (cat (bytes-of '(16 128 0)) (rep-byte 126 1)))
+                (jpg-dht 0 '(1 1) '(0 1)) (jpg-sof 194 8 8 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(191))))
+
+  ;; Tests review-audit regressions: 8-table gray<66KB Err, 2-block DRI=1 AC missing RST0 Err, DQT=32768 DC+1=>255, DC DRI garbage DoS.
+  (def test-m1c-audit-regressions () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (lim66k (img/image-limits-i64 16384 16384 268435456 66000))
+           (j8t (build-eight-table-gray-prog)) (j32k (build-dqt32768-gray-prog))
+           ;; 16x8 (2 blocks) progressive gray with DRI=1
+           (sof2 (jpg-sof 194 16 8 '(1 1 17 0))) (dri1 (jpg-dri 1))
+           (sos-dc (jpg-sos '(1 1 0 0 0 0))) (sos-ac (jpg-sos '(1 1 0 1 63 0)))
+           ;; Two-block gray AC scan missing required RST0 between block 0 and block 1
+           (j-miss-rst (jpg-stream (dcref-common-hdr) dri1 sof2 sos-dc (bytes-of '(127 255 208 127)) sos-ac (bytes-of '(63))))
+           ;; Two-block gray DC scan with huge garbage padding before RST0 (DRI garbage DoS)
+           (j-dc-dos (jpg-stream (dcref-common-hdr) dri1 sof2 sos-dc (bytes-of '(127)) (rep-byte 4000 85) (bytes-of '(255 208 127))))
+           (im32k (unwrap-ok (jth/jpeg-decode-scaled j32k 8 lim) "unsigned DQT 32768 s8"))
+           (pr32k (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 j32k 8 lim 100000000) "direct unsigned DQT 32768 s8")))
+      ;; (1) Eight-table gray under 66,000 B rejected (393,216 B table reserve); (2) DRI=1 AC missing RST0 rejected
+      (check-errs!
+        ((jth/jpeg-decode-scaled j8t 8 lim66k) "eight-table gray under 66000B rejected")
+        ((jpg/jpeg-decode-prog-scaled-r5 j8t 8 lim66k 100000000) "direct eight-table gray under 66000B rejected")
+        ((jth/jpeg-decode-scaled j-miss-rst 8 lim) "DRI=1 2-block gray AC missing RST0 rejected")
+        ((jpg/jpeg-decode-prog-scaled-r5 j-miss-rst 8 lim 100000000) "direct DRI=1 2-block AC missing RST0 rejected"))
+      ;; (3) Unsigned 16-bit DQT q0=32768 with DC=+1 must decode to 255
+      (check-all!
+        ((fx= (img/image-byte-at im32k 0) 255) "DQT=32768 DC=+1 => 255")
+        ((fx= (img/image-byte-at (car pr32k) 0) 255) "direct DQT=32768 DC=+1 => 255"))
+      ;; (4) Huge garbage before RST0 in DC scan must exhaust tight work budget
+      (check-work-errs!
+        ((jth/jpeg-decode-scaled-work j-dc-dos 8 lim 1500) "DC DRI garbage DoS")
+        ((jpg/jpeg-decode-prog-scaled-r5 j-dc-dos 8 lim 1500) "direct DC DRI garbage DoS")))
+    0))

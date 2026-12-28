@@ -1,0 +1,66 @@
+;;; tests/media/jpeg_enc/cases_wire_mods/api_tables_ycc.aln -- 256^3 rgb_ycc_convert bounds and strip YCbCr parity checks.
+
+(module jpeg_enc.cases_wire_mods.api_tables_ycc
+  (export test-strip-ycc-parity test-exhaustive-ycc)
+  (import jpeg_fdct :as fdct)
+  (import jpeg_enc.common :as h)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Test 4: Exhaustive 256^3 rgb_ycc_convert bounds check
+  ;; ---------------------------------------------------------------------------
+
+  ;; Checks all 256 B values for fixed (r, g) lie strictly in [0, 255].
+  (def- chk-ycc-b ((r i64) (g i64) (b i64)) -> i64
+    (if (fx>= b 256)
+      0
+      (let ((y (fdct/rgb-to-y r g b))
+            (cb (fdct/rgb-to-cb r g b))
+            (cr (fdct/rgb-to-cr r g b)))
+        (if (and (fx>= y 0) (fx<= y 255) (fx>= cb 0) (fx<= cb 255) (fx>= cr 0) (fx<= cr 255))
+          (chk-ycc-b r g (fx+ b 1))
+          (error (cat "ycc out of range at " (str r) "," (str g) "," (str b)))))))
+
+  ;; Exhaustively verifies all 16,777,216 (R, G, B) triples for exact [0..255] bounds and corner values.
+  (def- chk-ycc-rg ((r i64) (g i64)) -> i64
+    (cond
+      ((fx>= r 256) 0)
+      ((fx>= g 256) (chk-ycc-rg (fx+ r 1) 0))
+      (t (progn (chk-ycc-b r g 0) (chk-ycc-rg r (fx+ g 1))))))
+
+  ;; Copies a boxed integer vector of bytes into a u8-vec.
+  (def- v->u8 ((src (vec i64)) (v !u8-vec) (i i64) (n i64)) -> u8-vec
+    (if (fx>= i n) v (v->u8 src (u8-vec-set v i (vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Checks strip YCbCr output at x=0..15 against scalar rgb_ycc_convert with edge clamping at x >= 10.
+  (def- chk-strip-ycc-loop ((src u8-vec) (out u8-vec) (x i64)) -> i64
+    (if (fx>= x 16)
+      0
+      (let* ((sx (if (fx< x 10) x 9))
+             (r (u8-vec-ref src (fx* sx 3)))
+             (g (u8-vec-ref src (fx+ (fx* sx 3) 1)))
+             (b (u8-vec-ref src (fx+ (fx* sx 3) 2))))
+        (h/chk (fx= (u8-vec-ref out x) (fdct/rgb-to-y r g b)) (cat "strip Y mismatch x=" (str x)))
+        (h/chk (fx= (u8-vec-ref out (fx+ 16 x)) (fdct/rgb-to-cb r g b)) (cat "strip Cb mismatch x=" (str x)))
+        (h/chk (fx= (u8-vec-ref out (fx+ 32 x)) (fdct/rgb-to-cr r g b)) (cat "strip Cr mismatch x=" (str x)))
+        (chk-strip-ycc-loop src out (fx+ x 1)))))
+
+  ;; Verifies production fdct/rgb-row-to-ycc! strip kernel against scalar rgb_ycc_convert across 10 boundary RGB triples
+  ;; plus edge replication out to pad-w=16.
+  (def test-strip-ycc-parity () -> i64
+    (let* ((triples #(0 0 0  255 0 0  0 255 0  0 0 255  255 255 0
+                      0 255 255  255 0 255  255 255 255  128 128 128  220 20 180))
+           (src (v->u8 triples (u8-vec-make 30 0) 0 30))
+           (out (fdct/rgb-row-to-ycc! src 0 10 16 (u8-vec-make 48 0) 0 16 32)))
+      (chk-strip-ycc-loop src out 0)))
+
+  ;; Runs the exhaustive 256^3 rgb_ycc_convert test, corner value checks, and production strip YCbCr parity.
+  (def test-exhaustive-ycc () -> i64
+    (h/chk (and (fx= (fdct/rgb-to-y 0 0 0) 0) (fx= (fdct/rgb-to-cb 0 0 0) 128) (fx= (fdct/rgb-to-cr 0 0 0) 128)) "ycc black")
+    (h/chk (and (fx= (fdct/rgb-to-y 255 255 255) 255) (fx= (fdct/rgb-to-cb 255 255 255) 128)
+              (fx= (fdct/rgb-to-cr 255 255 255) 128)) "ycc white")
+    (h/chk (fx= (fdct/rgb-to-cb 0 0 255) 255) "ycc pure blue Cb=255")
+    (h/chk (fx= (fdct/rgb-to-cr 255 0 0) 255) "ycc pure red Cr=255")
+    (h/chk (fx= (fdct/rgb-to-cb 255 255 0) 0) "ycc yellow Cb=0")
+    (h/chk (fx= (fdct/rgb-to-cr 0 255 255) 0) "ycc cyan Cr=0")
+    (test-strip-ycc-parity)
+    (chk-ycc-rg 0 0)))

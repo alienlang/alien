@@ -1,0 +1,73 @@
+;;; tests/stdlib/media/dsp_hostile_mods/regressions_compressor.aln -- M9 compressor causality and M10 gain scaling regressions.
+
+(module dsp_hostile_mods.regressions_compressor
+  (export reg-m9 reg-m10)
+  (import result :as res)
+  (import num.dsp :as dsp)
+  (import num.dsp_core :as dc)
+  (import dsp_hostile_mods.regressions_core :only (val vv near))
+
+  ;; Fresh copy of x[0..n) for compressor causality reference checks.
+  (def- copy-prefix ((x f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out (copy-prefix x n (fx+ i 1) (f64-vec-set out i (f64-vec-ref x i)))))
+
+  ;; Fresh copy of x with lane p replaced by v.
+  (def- set-spike ((x f64-vec) (p i64) (v f64)) -> f64-vec
+    (let ((n (f64-vec-len x)))
+      (f64-vec-set (f64-vec-scale x 1.0) p v)))
+
+  ;; t iff a[i..n) and b[i..n) are bit-identical f64 values.
+  (def- prefix-eq ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((f64= (f64-vec-ref a i) (f64-vec-ref b i)) (prefix-eq a b (fx+ i 1) n)) (t nil)))
+
+  ;; Checks that compressing s with a spike v at p matches ref on every lane in [0..p) and stays finite throughout.
+  (def- comp-causal-ok ((s f64-vec) (ref f64-vec) (p i64) (v f64) (thr f64) (det sym)) -> bool
+    (match (dsp/dsp-compress (set-spike s p v) 48000.0 thr 4.0 0.0 5.0 80.0 0.0 det)
+      ((res/Ok y) (and (dc/dsp-all-finite-p y) (prefix-eq y ref 0 p)))
+      ((res/Err _) nil)))
+
+  ;; M9: RMS compressor prefix causality across mixed-magnitude spikes (S1 0 dBFS + 1e161/DBL_MAX, S2 -160 dBFS + 1e154,
+  ;; instant post-spike exponent shrink) and YIN lag-tail spike invariance (1e160/1e200/1e300, uniform 1e153, track).
+  (def reg-m9 () -> bool
+    (let* ((s1 (vv (dsp/dsp-osc-sine 1000.0 48000.0 2000 0.25)))
+           (p 1500)
+           (ref-rms (vv (dsp/dsp-compress (copy-prefix s1 p 0 (f64-vec-make p 0.0)) 48000.0 -20.0 4.0 0.0 5.0 80.0 0.0 'rms)))
+           (ref-pk (vv (dsp/dsp-compress (copy-prefix s1 p 0 (f64-vec-make p 0.0)) 48000.0 -20.0 4.0 0.0 5.0 80.0 0.0 'peak)))
+           (sq (f64-vec-scale s1 1.0e-8))
+           (ref-q (vv (dsp/dsp-compress (copy-prefix sq p 0 (f64-vec-make p 0.0)) 48000.0 -200.0 4.0 0.0 5.0 80.0 0.0 'rms)))
+           (rec-in (f64-vec-set (f64-vec-make 16 1.0) 0 1.7976931348623157e308))
+           (rec-y (vv (dsp/dsp-compress rec-in 48000.0 -20.0 4.0 0.0 0.0 0.0 0.0 'rms)))
+           (s220 (vv (dsp/dsp-osc-sine 220.0 48000.0 4096 0.0)))
+           (p220 (val (dsp/dsp-yin-pitch s220 48000.0 60.0 2000.0 0.1)))
+           (tr-sp (vv (dsp/dsp-yin-track (set-spike s220 2000 1.0e300) 48000.0 2048 512 60.0 2000.0 0.1))))
+      (and (comp-causal-ok s1 ref-rms p 1.0e155 -20.0 'rms)
+           (comp-causal-ok s1 ref-rms p 1.0e161 -20.0 'rms)
+           (comp-causal-ok s1 ref-rms p 1.0e200 -20.0 'rms)
+           (comp-causal-ok s1 ref-rms p 1.7976931348623157e308 -20.0 'rms)
+           (comp-causal-ok s1 ref-pk p 1.7976931348623157e308 -20.0 'peak)
+           (comp-causal-ok sq ref-q p 1.0e154 -200.0 'rms)
+           (comp-causal-ok sq ref-q p 1.0e200 -200.0 'rms)
+           (dc/dsp-all-finite-p rec-y)
+           (near (f64-vec-ref rec-y 1) 0.1778279410038923 1.0e-6)
+           (near p220 220.0 0.5)
+           (f64= (val (dsp/dsp-yin-pitch (set-spike s220 3900 1.0e160) 48000.0 60.0 2000.0 0.1)) p220)
+           (f64= (val (dsp/dsp-yin-pitch (set-spike s220 3900 1.0e200) 48000.0 60.0 2000.0 0.1)) p220)
+           (f64= (val (dsp/dsp-yin-pitch (set-spike s220 4090 1.0e300) 48000.0 60.0 2000.0 0.1)) p220)
+           (f64= (val (dsp/dsp-yin-pitch (f64-vec-scale s220 1.0e153) 48000.0 60.0 2000.0 0.1)) p220)
+           (near (f64-vec-ref tr-sp 0) 220.0 0.5))))
+
+  ;; M10: NaN propagation in amp-to-db and kaiser-beta, and overflow/underflow-safe SOS magnitude gain at 1e200 and 1e-200.
+  (def reg-m10 () -> bool
+    (let* ((nan (f64 "nan"))
+           (db-nan (dc/dsp-amp-to-db nan))
+           (kb-nan (dc/dsp-kaiser-beta nan))
+           (g-hi (match (dsp/dsp-sos-new (f64-vec-from-list (list 1.0e200 0.0 0.0 1.0 0.0 0.0)))
+                   ((res/Ok so) (dsp/dsp-sos-gain-at so 100.0 48000.0))
+                   ((res/Err _) nan)))
+           (g-lo (match (dsp/dsp-sos-new (f64-vec-from-list (list 1.0e-200 0.0 0.0 1.0 0.0 0.0)))
+                   ((res/Ok so) (dsp/dsp-sos-gain-at so 100.0 48000.0))
+                   ((res/Err _) nan))))
+      (and (not (f64= db-nan db-nan))
+           (not (f64= kb-nan kb-nan))
+           (near (f64/ g-hi 1.0e200) 1.0 1.0e-12)
+           (near (f64/ g-lo 1.0e-200) 1.0 1.0e-12)))))

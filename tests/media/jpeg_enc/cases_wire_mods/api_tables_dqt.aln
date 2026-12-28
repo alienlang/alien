@@ -1,0 +1,114 @@
+;;; tests/media/jpeg_enc/cases_wire_mods/api_tables_dqt.aln -- Figure A.6 zigzag, qscale grid and DHT negative checks.
+
+(module jpeg_enc.cases_wire_mods.api_tables_dqt
+  (export test-dqt-and-dht-negatives)
+  (import result :as res)
+  (import jpeg_enc_geom :as eg)
+  (import jpeg_enc :as je)
+  (import jpeg_enc.common :as h)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Test 3: Figure A.6 64-entry zigzag check, qscale, and DHT negative tests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a 64-entry vector #(1 2 ... 64) for verifying exact Figure A.6 permutation.
+  (def- iota64-vec ((i i64) (acc (list i64))) -> (vec i64)
+    (if (fx>= i 64) (apply vec (reverse acc)) (iota64-vec (fx+ i 1) (cons (fx+ i 1) acc))))
+
+  ;; Independent literal 64-entry ITU-T T.81 Figure A.6 zigzag natural-index + 1 fixture (does NOT call fdct/zz-to-nat-vec).
+  (def- fig-a6-plus1 () -> (vec i64)
+    #(1 2 9 17 10 3 4 11
+      18 25 33 26 19 12 5 6
+      13 20 27 34 41 49 42 35
+      28 21 14 7 8 15 22 29
+      36 43 50 57 58 51 44 37
+      30 23 16 24 31 38 45 52
+      59 60 53 46 39 32 40 47
+      54 61 62 55 48 56 63 64))
+
+  ;; Independent literal 64-entry ITU-T T.81 Annex K.1 luminance Q50 DQT bytes in Figure A.6 zigzag order.
+  (def- annex-k1-luma-q50-zz () -> (vec i64)
+    #(16 11 12 14 12 10 16 14
+      13 14 18 17 16 19 24 40
+      26 24 22 22 24 49 35 37
+      29 40 58 51 61 60 57 51
+      56 55 64 72 92 78 64 68
+      87 69 55 56 80 109 81 87
+      95 98 103 104 103 62 77 113
+      121 112 100 120 92 101 103 99))
+
+  ;; Checks every entry k=0..63 of built DQT matches the independent literal Figure A.6 fixture.
+  (def- chk-fig-a6 ((dqt i64-vec) (want (vec i64)) (k i64)) -> i64
+    (if (fx>= k 64)
+      0
+      (progn
+        (h/chk (fx= (i64-vec-ref dqt k) (vec-ref want k)) (cat "fig A.6 mismatch at k=" (str k)))
+        (chk-fig-a6 dqt want (fx+ k 1)))))
+
+  ;; Finds first DQT (FF DB) marker with table id tq in JPEG bytes s, returning offset of its 64 quant bytes or -1.
+  (def- find-dqt-payload ((s str) (p i64) (n i64) (tq i64)) -> i64
+    (if (fx>= (fx+ p 4) n)
+      -1
+      (let ((mk (byte s (fx+ p 1)))
+            (seg-len (fxor (fxshl (byte s (fx+ p 2)) 8) (byte s (fx+ p 3)))))
+        (cond
+          ((fx= mk 218) -1)
+          ((and (fx= mk 219) (fx>= seg-len 67) (fx= (byte s (fx+ p 4)) tq)) (fx+ p 5))
+          (t (find-dqt-payload s (fx+ p (fx+ 2 seg-len)) n tq))))))
+
+  ;; Verifies the 64 wire bytes at s[off..off+64) match literal vector want.
+  (def- chk-wire-bytes64 ((s str) (off i64) (want (vec i64)) (k i64)) -> i64
+    (if (fx>= k 64)
+      0
+      (progn
+        (h/chk (fx= (byte s (fx+ off k)) (vec-ref want k)) (cat "wire DQT mismatch at k=" (str k)))
+        (chk-wire-bytes64 s off want (fx+ k 1)))))
+
+  ;; Checks jpeg-enc-qscale bounds [1..255] across all base in 1..255 and q in 1..100.
+  (def- chk-qscale-grid ((b i64) (q i64)) -> i64
+    (cond
+      ((fx> b 255) 0)
+      ((fx> q 100) (chk-qscale-grid (fx+ b 1) 1))
+      (t (let ((v (eg/jpeg-enc-qscale b q)))
+           (h/chk (and (fx>= v 1) (fx<= v 255)) "qscale range")
+           (if (fx= q 50) (h/chk (fx= v b) "qscale q=50 identity") 0)
+           (if (fx= q 100) (h/chk (fx= v 1) "qscale q=100 -> 1") 0)
+           (chk-qscale-grid b (fx+ q 1))))))
+
+  ;; Builds an i64-vec from a boxed integer vector.
+  (def- v->i64 ((src (vec i64)) (dst !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) dst (v->i64 src (i64-vec-set dst i (vec-ref src i)) (fx+ i 1) n)))
+
+  ;; True iff a HuffTbl Result is Err.
+  (def- is-huff-err ((r (res/Result je/HuffTbl str))) -> bool
+    (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+  ;; Verifies Figure A.6 zigzag (independent literal + live emitted Q50 DQT wire bytes), qscale grid, and DHT negatives.
+  (def test-dqt-and-dht-negatives () -> i64
+    (let* ((base (iota64-vec 0 nil))
+           (dqt (je/jpeg-enc-build-dqt base 50))
+           (q50-jpg (match (je/jpeg-encode-opts (h/make-grad-img 16 16 3) (je/jpeg-enc-opts 50 'y420 nil 0 65536))
+                      ((res/Ok s) s) ((res/Err e) (error e))))
+           (dqt-off (find-dqt-payload q50-jpg 2 (len q50-jpg) 0))
+           (b-ok (v->i64 #(0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (i64-vec-make 17 0) 0 17))
+           (b-2 (v->i64 #(0 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (i64-vec-make 17 0) 0 17))
+           (b-full (v->i64 #(0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) (i64-vec-make 17 0) 0 17)))
+      (chk-fig-a6 dqt (fig-a6-plus1) 0)
+      (h/chk (fx> dqt-off 0) "Q50 DQT tq=0 marker present")
+      (chk-wire-bytes64 q50-jpg dqt-off (annex-k1-luma-q50-zz) 0)
+      (chk-qscale-grid 1 1)
+      ;; P14 Kraft postcondition negatives
+      (h/chk (not (eg/jpeg-enc-huff-kraft-ok 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)) "kraft sum=0")
+      (h/chk (not (eg/jpeg-enc-huff-kraft-ok 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)) "kraft == 65536")
+      (h/chk (not (eg/jpeg-enc-huff-kraft-ok 0 0 0 0 0 0 0 0 256 0 0 0 0 0 0 0)) "kraft b9=256")
+      (h/chk (eg/jpeg-enc-huff-kraft-ok 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) "kraft single symbol")
+      ;; DHT validator negatives: illegal AC symbols 0x10 and 0x0B, illegal DC 12, duplicate, length mismatch, full Kraft
+      (h/chk (is-huff-err (je/jpeg-enc-validate-dht b-ok (v->i64 #(16) (i64-vec-make 1 0) 0 1) t)) "illegal AC 0x10")
+      (h/chk (is-huff-err (je/jpeg-enc-validate-dht b-ok (v->i64 #(11) (i64-vec-make 1 0) 0 1) t)) "illegal AC 0x0B")
+      (h/chk (is-huff-err (je/jpeg-enc-validate-dht b-ok (v->i64 #(12) (i64-vec-make 1 0) 0 1) nil)) "illegal DC 12")
+      (h/chk (is-huff-err (je/jpeg-enc-validate-dht b-2 (v->i64 #(1 1) (i64-vec-make 2 0) 0 2) t)) "dup AC sym")
+      (h/chk (is-huff-err (je/jpeg-enc-validate-dht b-2 (v->i64 #(0) (i64-vec-make 1 0) 0 1) t)) "mismatched huffval len")
+      (h/chk (is-huff-err (je/jpeg-enc-validate-dht b-full (v->i64 #(0 1) (i64-vec-make 2 0) 0 2) nil)) "full kraft all-1s")
+      (h/chk (and (fx= (i64-vec-len (je/jpeg-enc-build-dqt (vec) 75)) 64)
+                (fx= (i64-vec-ref (je/jpeg-enc-build-dqt (vec) 75) 0) 1)) "short base dqt fails closed")
+      0)))

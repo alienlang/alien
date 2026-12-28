@@ -1604,7 +1604,25 @@
       "tests/media/w5_camera/cases_a_mods/frame_premul.aln"
       "tests/media/w5_camera/cases_a_mods/frame_strip.aln"
       "tests/media/webp_anim_enc_mods/boundaries_hardening.aln"
-      "tests/media/webp_anim_enc_mods/boundaries_refusals.aln"))
+      "tests/media/webp_anim_enc_mods/boundaries_refusals.aln"
+      "tests/game/e2e_mods/e2e_web_reg_core_a.aln"
+      "tests/game/e2e_mods/e2e_web_reg_core.aln"
+      "tests/game/e2e_mods/e2e_web_reg_core_b.aln"
+      "tests/game/e2e_mods/e2e_web_reg_no_core.aln"
+      "tests/game/e2e_mods/e2e_web_reg_titan.aln"
+      "tests/media/jpeg_enc/cases_wire_mods/api_tables_chunked.aln"
+      "tests/media/jpeg_enc/cases_wire_mods/api_tables_dqt.aln"
+      "tests/media/jpeg_enc/cases_wire_mods/api_tables_opts.aln"
+      "tests/media/jpeg_enc/cases_wire_mods/api_tables_ycc.aln"
+      "tests/media/jpeg_thumb/parity_mods/prog_units_audit.aln"
+      "tests/media/jpeg_thumb/parity_mods/prog_units_chroma_dcref.aln"
+      "tests/media/jpeg_thumb/parity_mods/prog_units_dc_kernels.aln"
+      "tests/media/jpeg_thumb/parity_mods/prog_units_skip_ac.aln"
+      "tests/stdlib/media/dsp_hostile_mods/regressions_compressor.aln"
+      "tests/stdlib/media/dsp_hostile_mods/regressions_core.aln"
+      "tests/stdlib/media/dsp_hostile_mods/regressions_parity.aln"
+      "tests/stdlib/media/dsp_hostile_mods/regressions_review.aln"
+      "tests/stdlib/media/dsp_hostile_mods/regressions_wasm.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

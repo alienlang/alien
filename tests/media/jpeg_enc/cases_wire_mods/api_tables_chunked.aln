@@ -1,0 +1,38 @@
+;;; tests/media/jpeg_enc/cases_wire_mods/api_tables_chunked.aln -- Chunked versus flat 32x24 y420 bit-exact parity checks.
+
+(module jpeg_enc.cases_wire_mods.api_tables_chunked
+  (export test-chunked-parity)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg_enc :as je)
+  (import jpeg_enc.common :as h)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Test 2: Chunked vs flat mid-MCU parity (chunk-rows = 5 on 32x24 'y420)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Slices flat u8-vec into row-aligned chunks of crows rows each.
+  (def- slice-chunks-loop ((src u8-vec) (row-b i64) (y i64) (h i64) (crows i64) (acc (list u8-vec))) -> (vec u8-vec)
+    (if (fx>= y h)
+      (apply vec (reverse acc))
+      (let* ((nr (if (fx< (fx- h y) crows) (fx- h y) crows))
+             (nb (fx* nr row-b))
+             (ch (u8-vec-copy (u8-vec-make nb 0) 0 src (fx* y row-b) nb)))
+        (slice-chunks-loop src row-b (fx+ y nr) h crows (cons ch acc)))))
+
+  ;; Verifies chunked (chunk-rows=5) vs flat 32x24 'y420 bit-exact output equality in both Huffman modes.
+  (def test-chunked-parity () -> i64
+    (let* ((flat (h/make-rand-img 32 24 3 9991))
+           (chunks (slice-chunks-loop (img/image-bytes flat) (fx* 32 3) 0 24 5 nil))
+           (chunked (match (img/image-make-chunked 32 24 3 8 'rgb chunks 5)
+                      ((res/Ok im) im) ((res/Err e) (error e))))
+           (o-fast (je/jpeg-enc-opts 75 'y420 nil 0 65536))
+           (o-opt (je/jpeg-enc-opts 75 'y420 t 0 65536))
+           (f1 (match (je/jpeg-encode-opts flat o-fast) ((res/Ok s) s) ((res/Err e) (error e))))
+           (c1 (match (je/jpeg-encode-opts chunked o-fast) ((res/Ok s) s) ((res/Err e) (error e))))
+           (f2 (match (je/jpeg-encode-opts flat o-opt) ((res/Ok s) s) ((res/Err e) (error e))))
+           (c2 (match (je/jpeg-encode-opts chunked o-opt) ((res/Ok s) s) ((res/Err e) (error e)))))
+      (h/chk (img/image-chunked-p chunked) "chunked image predicate")
+      (h/chk (equal f1 c1) "chunked vs flat bit-exact fast")
+      (h/chk (equal f2 c2) "chunked vs flat bit-exact opt")
+      0)))
