@@ -105,7 +105,7 @@
     0))
 
 ;; ---------------------------------------------------------------------------
-;; Pure-engine AM_PROFILE_UI_V1 parity with the C core (ALIEN-UI-DESIGN §2.1, §2.2.E, §2.2.G)
+;; Pure-engine AM_PROFILE_UI_V1 parity with the C core (ALIEN-UI-DESIGN 2.1, 2.2.E, 2.2.G)
 ;; ---------------------------------------------------------------------------
 
 ;; Build an AppSpec whose TAP handler emits effs and whose view is root plus screens.
@@ -244,7 +244,7 @@
   (if (= n 0) acc (log-effects (- n 1) len (cons (ui/make-effect 0 (p/AM-EFF-LOG) (xs len)) acc))))
 
 ;; A turn whose AMEF records outgrow the 256 KiB effect buffer fails like add_effect on AM_SLAB_MAX:
-;; AM_ERR_OOM under UI_V1 (§2.2.E.2 pre-commit guard), AM_ERR_EFFECT_CAP under LEGACY; 262,124 B fits.
+;; AM_ERR_OOM under UI_V1 (section 2.2.E.2 pre-commit guard), AM_ERR_EFFECT_CAP under LEGACY; 262,124 B fits.
 (def- check-amef-caps () -> i64
   (let* ((st (d/st-size (d/st-default) (d/pt 100) (d/pt 50)))
          (root (ui/vnode-bind (ui/v-box 1 st nil) (p/AM-EV-TAP) 5))
@@ -315,7 +315,7 @@
     (lambda ((txt str) (fw i64) (fs i64) (mw i64) (ml i64)) -> (pair i64 i64) (cons 160 32))))
 
 ;; A FULL_RESET over the 4 MiB patch buffer within AM_MAX_PATCH_OPS (70 boxes x 60,000 B TEST_ID, ~283 ops) is
-;; AM_ERR_OOM under UI_V1 (am_reconcile.c §3.1 guard 2), on mount and when an incremental frame outgrows it;
+;; AM_ERR_OOM under UI_V1 (am_reconcile.c section 3.1 guard 2), on mount and when an incremental frame outgrows it;
 ;; LEGACY_V1 keeps AM_ERR_FRAME_LIMIT.
 (def- check-reset-over-patch-buf () -> i64
   (let* ((st (d/st-size (d/st-default) (d/pt 100) (d/pt 50)))
@@ -454,5 +454,5 @@
       (check-reconcile-props-o1))
     (print "[PASS] lib/touch/runtime_mods/dsl.aln: all 13 pinch_translate_delta, 5 rgba, pinch-fx, pan-v & fluent builders")
     (print "[PASS] pure engine AM_PROFILE_UI_V1 render, sheet height & AM_EFF_NATIVE parity")
-    (print "[PASS] pure engine §3.1 FULL_RESET OOM guard & am_rt_mk_str/am_rt_mk_vnode admission precedence")
+    (print "[PASS] pure engine section 3.1 FULL_RESET OOM guard & am_rt_mk_str/am_rt_mk_vnode admission precedence")
     0))

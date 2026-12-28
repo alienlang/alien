@@ -225,7 +225,7 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     hudLabel.layer.borderWidth = 1
     hudLabel.layer.borderColor = UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.55).cgColor
     hudLabel.textAlignment = .center
-    hudLabel.text = "  NATIVE ARM64 · APPLE METAL · HYPERION 3D v2  "
+    hudLabel.text = "  NATIVE ARM64 | APPLE METAL | HYPERION 3D v2  "
     view.addSubview(hudLabel)
     NSLayoutConstraint.activate([
       hudLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
@@ -289,7 +289,7 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     tick = 0
     let seed = gameSeeds[activeGame]
     let r1 = ag_bridge_init(seed, vw, vh)
-    hudLabel.text = "  ARM64 METAL · \(gameNames[activeGame]) · init=\(r1)  "
+    hudLabel.text = "  ARM64 METAL | \(gameNames[activeGame]) | init=\(r1)  "
     for _ in 0..<45 { stepSim() }
     mutGen = 1
     mutBtn.setTitle("  AGOV GEN 1  ", for: .normal)
@@ -442,7 +442,7 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     stepSim()
     let nBytes = dlBuf.withUnsafeMutableBufferPointer { p in ag_bridge_render(p.baseAddress!, Int32(p.count)) }
     if nBytes < 40 || Int(nBytes) > dlBuf.count {
-      hudLabel.text = "  NATIVE ARM64 · METAL · renderRc=\(nBytes)  "
+      hudLabel.text = "  NATIVE ARM64 | METAL | renderRc=\(nBytes)  "
       return
     }
     if rdU32(0) != 0x4C444741 { return } // "AGDL"
@@ -572,7 +572,7 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
       else { break }
     }
 
-    hudLabel.text = "  METAL Z32 · \(gameNames[activeGame]) · GEN \(mutGen) · T\(tick) · \(triCount)T  "
+    hudLabel.text = "  METAL Z32 | \(gameNames[activeGame]) | GEN \(mutGen) | T\(tick) | \(triCount)T  "
 
     guard let pass = view.currentRenderPassDescriptor,
           let drawable = view.currentDrawable,

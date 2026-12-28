@@ -110,7 +110,7 @@
         (test-png-inplace-gate (cdr flts) prev s6))))
 
   ;; Test 1: u8-vec-png-unfilter-row parity, exact 2B/3B/4B stores, bpp=1/2 edges, aliasing, apply, and error bounds.
-  (def- test-png () -> str (!try)
+  (def test-png () -> str (!try)
     (let* ((raw (simd/make-rand-u8 128 11))
            (prev (simd/make-rand-u8 128 22))
            (h1 (test-png-bpps '(1 2 3 4 6 8) raw prev (strbuf-new 4096)))
@@ -281,7 +281,7 @@
       (strbuf-to-str (test-vp8l-ops 5 8 d3 p4 (strbuf-new 512)))))
 
   ;; Test 2: i32-vec-vp8l-xform (ops 0..13, ties in mode 11, neg-odd mode 13, clamp mode 12, TR bounds, apply).
-  (def- test-vp8l () -> str (!try)
+  (def test-vp8l () -> str (!try)
     (let* ((d0 (make-rand-i32 80 44))
            (prev (make-rand-i32 80 55))
            (h1 (test-vp8l-lens '(0 1 2 3 4 5 7 8 9 15 16 17 64 65) d0 prev (strbuf-new 4096)))
@@ -398,7 +398,7 @@
       (sha256 (i32->str out))))
 
   ;; Test 3: i32-vec-jpeg-idct8x8 (+-1024 worst-case L1, +-1025, +-2147483647, +-2147483648 rej, map-as-i64-vec rej).
-  (def- test-idct () -> str (!try)
+  (def test-idct () -> str (!try)
     (let* ((h1 (chk-idct-block (lambda (k) (fx- (fxand (simd/rng-next (fx+ 777 k)) 2047) 1024)) "rand-narrow"))
            (h2 (chk-idct-block (lambda (k) (if (fx= (fxand k 1) 0) 1024 -1024)) "pm1024-alt"))
            (h3
@@ -563,7 +563,7 @@
         (fill-q-seq (i64-vec-set dst i (if (fx> q 255) 255 q)) base (fx+ i 1)))))
 
   ;; Test 4: i64-vec-jpeg-fdct8x8 independent scalar parity, q=1..255 exactness, affine ws==quant overlap, bounds, apply.
-  (def- test-fdct () -> str (!try)
+  (def test-fdct () -> str (!try)
     (let* ((zz (jfdct/zz-to-nat-vec))
            (src (simd/make-rand-u8 256 88))
            (qnat (fill-q-loop (i64-vec-make 64 1) 0 13))
@@ -701,7 +701,7 @@
       (clamp-lpf-buf src (u8-vec-set dst i (fx+ 110 (fxmod (u8-vec-ref src i) 46))) (fx+ i 1) n)))
 
   ;; Test 5: u8-vec-vp8-lpf (modes 0..3 x cnt {8,16}, 2E+1 vs 2E+2, double-failure, H/V row-local col bounds).
-  (def- test-lpf () -> str (!try)
+  (def test-lpf () -> str (!try)
     (let* ((h0 (test-lpf-case 0 16 40 20 1 101))
            (h1 (test-lpf-case 1 16 40 20 1 102))
            (h2 (test-lpf-case 2 16 40 20 1 103))
@@ -738,7 +738,7 @@
       (sha256 (cat h0 h1 h2 h3 h4 h5 h6 h7 (simd/u8->str e1-out) (simd/u8->str e2-out)))))
 
   ;; Forced GC pressure during shared-buffer cloning across all 5 R5 builtins (exercises GC rooting in clone paths).
-  (def- test-gc-clone-loop ((i i64) (u8s u8-vec) (i32s i32-vec) (i64s i64-vec) (q1 i64-vec) (acc i64)) -> i64
+  (def test-gc-clone-loop ((i i64) (u8s u8-vec) (i32s i32-vec) (i64s i64-vec) (q1 i64-vec) (acc i64)) -> i64
     (if (fx>= i 16)
       acc
       (let* ((a (u8-vec-png-unfilter-row 4 4 u8s 0 u8s 1024 u8s 2048 1024))

@@ -1195,7 +1195,8 @@
               (cat "(struct State (n i64))\n"
                    "(def init () -> State (make-State 0))\n"
                    "(def update ((s State) (ev Event)) (cons (make-State 0) nil))\n"
-                   "(def view ((s State)) (v-text 1 (default-style) \"日本語テスト\" bad_tok))\n")))
+                   "(def view ((s State)) (v-text 1 (default-style) \""
+                   (s/hex-to-bytes "e697a5e69cace8aa9ee38386e382b9e38388") "\" bad_tok))\n")))
          (r-u8 (sh/exec-cmd (list cli "a11y-lint" u8-src) ""))
          (u8-err (at r-u8 2))
          (f5 (result "CLI UTF-8 diagnostic reports exact codepoint column (4:58, not byte 4:70)" r-u8
@@ -1203,7 +1204,7 @@
                           (s/contains u8-err (cat " --> " u8-src ":4:58"))
                           (s/contains u8-err "^~~~~~~"))))
          (long-src (cat out "/w26c_long_utf8.aln"))
-         (e-rep (rep-str "é" 70 nil))
+         (e-rep (rep-str (s/hex-to-bytes "c3a9") 70 nil))
          (_ (write-file long-src
               (cat "(struct State (n i64))\n"
                    "(def init () -> State (make-State 0))\n"

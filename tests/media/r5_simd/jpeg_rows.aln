@@ -45,7 +45,7 @@
     0)
 
   ;; Non-constant SIMD-vs-scalar parity for Wave M1A flt=10 is_422 (dmode=3 bias swap, w=64 & w=63).
-  (def- test-m1a-r5-parity () -> str
+  (def test-m1a-r5-parity () -> str
     (let* ((st64 (simd/make-rand-u8 (fx+ (fx* 16 64) (fx* 16 32)) 9101))
            (c422 (fxor (fxshl 8 8) (fxor 131072 (fxshl 64 24))))
            (c420 (fxor (fxshl 8 8) (fxshl 64 24)))
@@ -115,7 +115,7 @@
     0)
 
   ;; Verifies flt=16 modes 0..9, flt=15 modes 12/13, and flt=10 is_422 reject OOB cleanly & preserve mode 1..9 canaries.
-  (def- test-flt16-scaled-oob () -> i64 (!try)
+  (def test-flt16-scaled-oob () -> i64 (!try)
     (let* ((tab (u8-vec-make 19456 0))
            (mtab (simd/flat-jpeg-row-table))
            (raw "abcdefgh")
@@ -195,7 +195,7 @@
       (mk-zrl-fast-loop (fx+ i 1) (u8-vec-set-u32 dst (fxshl i 2) 15361))))
 
   ;; Verifies flt=19 modes 6/7/8 + mode 2/5 OOB (incl. non-bijective/non-canonical zz), canaries, terminal ZRL, and 4-way parity.
-  (def- test-flt19-scaled-parity () -> str (!try)
+  (def test-flt19-scaled-parity () -> str (!try)
     (let* ((qzz (mk-flt19-qzz 0 (u8-vec-make 192 0)))
            (bad-q (u8-vec-set (mk-flt19-qzz 0 (u8-vec-make 192 0)) 128 64))
            (dup-q (u8-vec-make 192 0))
@@ -260,7 +260,7 @@
         (chk-opt-hist-eq tb cnt (fx+ i 1) tag))))
 
   ;; Verifies flt=15 opt modes 4 (Gray8), 5 (Y420 strip), 15 (RGB24->Y420) + flt=14 SWAR emit (parity, canaries, err=2, tight-cap).
-  (def- test-flt15-opt-modes () -> i64 (!io)
+  (def test-flt15-opt-modes () -> i64 (!io)
     (let* ((pr (mk-bb-etab 4))
            (etab-full (car pr))
            (hu8 (cdr pr))
@@ -329,7 +329,7 @@
           0)
         (progn (print "R5_FLT15_OPT hw=0 (portable fallback)") 0))))
   ;; Verifies Wave M1F AArch64 NEON JPEG decode: ybase+uzp2 BT.601 corners, wrap-free prog_safe, prog strip IDCT, and prog AC/DC rollback!
-  (def- test-m1f-jpeg-neon-parity () -> str (!io)
+  (def test-m1f-jpeg-neon-parity () -> str (!io)
     ;; 1) flt=9 bpp=3/4 & flt=10 bpp=3 extreme BT.601 corners (0/1/127/128/254/255) verifying exact uzp2.8h parity.
     (let* ((w 36)
            (y0 (u8-vec-fill (u8-vec-fill (u8-vec-make w 0) 0 12 255) 12 12 128))
