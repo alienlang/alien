@@ -1,0 +1,207 @@
+;;; tests/touch/unit/wave1a_mods/math_layout.aln -- I_MOB boundary math, Flexbox, ScrollView and default-style checks for test_wave1a_alien.aln.
+
+(module wave1a_mods.math_layout
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch.layout :as lay)
+  (import result :as res)
+  (import wave1a_mods.common)
+  (export test-imob-math nth-lnode test-flexbox-and-scrollview test-default-style-align-self-auto)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. I_MOB checked arithmetic boundary tests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify all I_MOB checked arithmetic operations and edge-case traps.
+  (def test-imob-math () -> i64
+    (let ((mn (p/AM-I-MOB-MIN))
+          (mx (p/AM-I-MOB-MAX))
+          (ov (p/AM-ERR-OVERFLOW))
+          (dz (p/AM-ERR-DIV-ZERO))
+          (sh (p/AM-ERR-SHIFT)))
+      (progn
+        (assert-ok-i64 (ui/mob+ mx 0) mx "mob+ mx+0")
+        (assert-err-i64 (ui/mob+ mx 1) ov "mob+ mx+1")
+        (assert-err-i64 (ui/mob+ mn -1) ov "mob+ mn-1")
+        (assert-ok-i64 (ui/mob+ mn mx) -1 "mob+ mn+mx")
+        (assert-ok-i64 (ui/mob- mn 0) mn "mob- mn-0")
+        (assert-err-i64 (ui/mob- mn 1) ov "mob- mn-1")
+        (assert-err-i64 (ui/mob- mx -1) ov "mob- mx+1")
+        (assert-ok-i64 (ui/mob* mn 1) mn "mob* mn*1")
+        (assert-ok-i64 (ui/mob* -144115188075855872 2) mn "mob* (-2^57)*2")
+        (assert-err-i64 (ui/mob* mn -1) ov "mob* mn*-1")
+        (assert-ok-i64 (ui/mob* mx 1) mx "mob* mx*1")
+        (assert-err-i64 (ui/mob* mx 2) ov "mob* mx*2")
+        (assert-ok-i64 (ui/mob* 0 mn) 0 "mob* 0*mn")
+        (assert-ok-i64 (ui/mob-div-trunc -7 2) -3 "div -7/2")
+        (assert-ok-i64 (ui/mob-div-trunc 7 -2) -3 "div 7/-2")
+        (assert-ok-i64 (ui/mob-div-trunc -7 -2) 3 "div -7/-2")
+        (assert-err-i64 (ui/mob-div-trunc 10 0) dz "div /0")
+        (assert-err-i64 (ui/mob-div-trunc mn -1) ov "div mn/-1")
+        (assert-ok-i64 (ui/mob-mod-trunc -7 2) -1 "mod -7%2")
+        (assert-ok-i64 (ui/mob-mod-trunc 7 -2) 1 "mod 7%-2")
+        (assert-ok-i64 (ui/mob-mod-trunc -7 -2) -1 "mod -7%-2")
+        (assert-err-i64 (ui/mob-mod-trunc 10 0) dz "mod %0")
+        (assert-ok-i64 (ui/mob-mod-trunc mn -1) 0 "mod mn%-1==0")
+        (assert-err-i64 (ui/mob-shl 1 -1) sh "shl -1")
+        (assert-err-i64 (ui/mob-shl 1 59) sh "shl 59")
+        (assert-ok-i64 (ui/mob-shl 1 57) 144115188075855872 "shl 1<<57")
+        (assert-err-i64 (ui/mob-shl 1 58) ov "shl 1<<58 ov")
+        (assert-ok-i64 (ui/mob-shl -1 58) mn "shl -1<<58 == mn")
+        (assert-err-i64 (ui/mob-shl -2 58) ov "shl -2<<58 ov")
+        (assert-ok-i64 (ui/mob-shr-arith -1 1) -1 "shra -1>>1")
+        (assert-ok-i64 (ui/mob-shr-arith -3 1) -2 "shra -3>>1")
+        (assert-ok-i64 (ui/mob-shr-arith mn 58) -1 "shra mn>>58")
+        (assert-ok-i64 (ui/mob-shr-arith mx 58) 0 "shra mx>>58")
+        (assert-err-i64 (ui/mob-shr-arith 1 59) sh "shra 59")
+        (assert-ok-i64 (ui/mob-shr-log -1 1) mx "shrl -1>>>1 == mx")
+        (assert-ok-i64 (ui/mob-shr-log mn 58) 1 "shrl mn>>>58 == 1")
+        (assert-ok-i64 (ui/mob-shr-log -1 0) -1 "shrl -1>>>0")
+        (assert-err-i64 (ui/mob-shr-log 1 -1) sh "shrl -1")
+        (assert-ok-i64 (ui/mob-muldiv-floor 144115188075855872 144115188075855872 144115188075855872)
+                       144115188075855872 "muldiv large 2^57")
+        (assert-ok-i64 (ui/mob-muldiv-floor 576460752303423488 576460752303423488 576460752303423489)
+                       576460752303423487 "muldiv exact 2^59*2^59/(2^59+1)")
+        (assert-ok-i64 (ui/mob-muldiv-floor 1152921504606846975 1152921504606846975 1152921504606846975)
+                       1152921504606846975 "muldiv exact max-fx")
+        (assert-err-i64 (ui/mob-muldiv-floor 1000000000000 1000000000000 1) ov "muldiv initial q overflow")
+        (assert-err-i64 (ui/mob-muldiv-floor 288230376151711743 288230376151711743 70000000000000000) ov "muldiv loop q2 overflow")
+        (assert-err-i64 (ui/mob-muldiv-floor 1152921504606846975 3 2) ov "muldiv max-fx*3/2 overflow")
+        (assert-ok-i64 (ui/mob-muldiv-floor 100 3 7) 42 "muldiv 100*3/7")
+        (assert-err-i64 (ui/mob-muldiv-floor 10 2 0) dz "muldiv d=0")
+        0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Flexbox freeze, shrink, min/max clamping, gap remainder, ScrollView
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract the kth child LayoutNode from a list of LayoutNodes.
+  (def nth-lnode ((cs (list lay/LayoutNode)) (k i64)) -> lay/LayoutNode
+    (if (= k 0) (car cs) (nth-lnode (cdr cs) (- k 1))))
+
+  ;; Verify Flexbox grow remainder, max clamping freeze, shrink+min clamping, justify, and ScrollView.
+  (def test-flexbox-and-scrollview () -> i64
+    (let* ((ctx (lay/make-default-layout-ctx 16 t (res/None)))
+           (st-g1 (ui/style-with-flex (ui/style-with-size (ui/default-style) 0 20) 1 0 0))
+           (row-rem (ui/v-hstack 1 (ui/style-with-size (ui/default-style) 100 40)
+                                 (list (ui/v-box 10 st-g1 nil)
+                                       (ui/v-box 11 st-g1 nil)
+                                       (ui/v-box 12 st-g1 nil))))
+           (st-max (ui/style-with-max st-g1 20 100))
+           (row-max (ui/v-hstack 2 (ui/style-with-size (ui/default-style) 100 40)
+                                 (list (ui/v-box 20 st-max nil)
+                                       (ui/v-box 21 st-g1 nil)
+                                       (ui/v-box 22 st-g1 nil))))
+           (st-sh0 (ui/style-with-min (ui/style-with-flex (ui/style-with-size (ui/default-style) 100 20) 0 1 100) 80 0))
+           (st-sh1 (ui/style-with-flex (ui/style-with-size (ui/default-style) 100 20) 0 1 100))
+           (row-sh (ui/v-hstack 3 (ui/style-with-size (ui/default-style) 140 40)
+                                (list (ui/v-box 30 st-sh0 nil)
+                                      (ui/v-box 31 st-sh1 nil))))
+           (st-fix (ui/style-with-size (ui/default-style) 10 20))
+           (row-sb (ui/v-hstack 4 (ui/style-with-justify (ui/style-with-size (ui/default-style) 100 40)
+                                                         (p/AM-JUSTIFY-BETWEEN))
+                                (list (ui/v-box 40 st-fix nil)
+                                      (ui/v-box 41 st-fix nil)
+                                      (ui/v-box 42 st-fix nil)
+                                      (ui/v-box 43 st-fix nil))))
+           (sv-empty (ui/v-scroll-view 5 (ui/style-with-pad (ui/style-with-size (ui/default-style) 100 200) 10 0 15 0) nil))
+           (sv-nonempty (ui/v-scroll-view 6 (ui/style-with-pad (ui/style-with-size (ui/default-style) 100 200) 10 0 15 0)
+                                          (list (ui/v-box 60 (ui/style-with-size (ui/default-style) 80 120) nil))))
+           (sv-big (ui/v-scroll-view 7 (ui/style-with-size (ui/default-style) 100 200)
+                                     (list (ui/v-box 70 (ui/style-with-size (ui/default-style) 80 40000000) nil))))
+           (ctx-8x (lay/make-default-layout-ctx 128 t (res/None))))
+      (progn
+        ;; 100 split across 3 equal grow items -> 34, 33, 33 in DOM order
+        (match (lay/layout-tree row-rem 100 40 ctx)
+          ((res/Err e) (assert-true nil (cat "row-rem err " (str e))))
+          ((res/Ok ln)
+           (let ((cs (lay/layoutnode-children ln)))
+             (progn
+               (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 0))) 34 "grow rem c0")
+               (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 1))) 33 "grow rem c1")
+               (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 2))) 33 "grow rem c2")
+               (assert-eq (lay/frame-x-q4 (lay/layoutnode-frame (nth-lnode cs 2))) 67 "grow rem c2.x")))))
+        ;; Max clamping freeze: c0 clamped to 20, remaining 80 -> 40, 40
+        (match (lay/layout-tree row-max 100 40 ctx)
+          ((res/Err e) (assert-true nil (cat "row-max err " (str e))))
+          ((res/Ok ln)
+           (let ((cs (lay/layoutnode-children ln)))
+             (progn
+               (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 0))) 20 "max freeze c0")
+               (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 1))) 40 "max freeze c1")
+               (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 2))) 40 "max freeze c2")))))
+        ;; Shrink with min clamp: 200 into 140, c0 min=80 freezes at 80, c1 shrinks to 60
+        (match (lay/layout-tree row-sh 140 40 ctx)
+          ((res/Err e) (assert-true nil (cat "row-sh err " (str e))))
+          ((res/Ok ln)
+           (let ((cs (lay/layoutnode-children ln)))
+             (progn
+               (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 0))) 80 "shrink min c0")
+               (assert-eq (lay/frame-w-q4 (lay/layoutnode-frame (nth-lnode cs 1))) 60 "shrink min c1")))))
+        ;; Space-between: 4 items of width 10 in 100 -> leftover 60 across 3 gaps = 20 each (0, 30, 60, 90)
+        ;; And test with width 101 -> leftover 61 across 3 gaps -> gaps 21, 20, 20 -> x = 0, 31, 61, 91
+        (match (lay/layout-tree (ui/v-hstack 4 (ui/style-with-justify (ui/style-with-size (ui/default-style) 101 40)
+                                                                      (p/AM-JUSTIFY-BETWEEN))
+                                             (ui/vnode-children row-sb))
+                                101 40 ctx)
+          ((res/Err e) (assert-true nil (cat "row-sb err " (str e))))
+          ((res/Ok ln)
+           (let ((cs (lay/layoutnode-children ln)))
+             (progn
+               (assert-eq (lay/frame-x-q4 (lay/layoutnode-frame (nth-lnode cs 0))) 0 "sb c0.x")
+               (assert-eq (lay/frame-x-q4 (lay/layoutnode-frame (nth-lnode cs 1))) 31 "sb c1.x")
+               (assert-eq (lay/frame-x-q4 (lay/layoutnode-frame (nth-lnode cs 2))) 61 "sb c2.x")
+               (assert-eq (lay/frame-x-q4 (lay/layoutnode-frame (nth-lnode cs 3))) 91 "sb c3.x")))))
+        ;; ScrollView empty content_h = pad_top + pad_bot = 25
+        (match (lay/layout-tree sv-empty 100 200 ctx)
+          ((res/Err e) (assert-true nil (cat "sv-empty err " (str e))))
+          ((res/Ok ln)
+           (assert-eq (ui/vnode-get-i32 (lay/layoutnode-vnode ln) (p/AM-PROP-SCROLL-CONTENT-H))
+                      25 "sv empty content_h")))
+        ;; ScrollView non-empty content_h = (10 + 120) + 15 = 145
+        (match (lay/layout-tree sv-nonempty 100 200 ctx)
+          ((res/Err e) (assert-true nil (cat "sv-nonempty err " (str e))))
+          ((res/Ok ln)
+           (assert-eq (ui/vnode-get-i32 (lay/layoutnode-vnode ln) (p/AM-PROP-SCROLL-CONTENT-H))
+                      145 "sv nonempty content_h")))
+        ;; ScrollView scale overflow at 8x: 40000000 * 128 > 4194304 * 256 -> AM-ERR-OVERFLOW
+        (match (lay/layout-tree sv-big 100 200 ctx-8x)
+          ((res/Ok _) (assert-true nil "sv-big should overflow at 8x"))
+          ((res/Err e) (assert-eq e (p/AM-ERR-OVERFLOW) "sv-big overflow code")))
+        0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. default-style sentinel + align_self=255 inheritance regression
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pin the default Style constants expected by the C11 vn_default_style and
+  ;; aot_c11 lowering: flex-shrink == 1, align-items == AM-ALIGN-STRETCH,
+  ;; align-self == 255 (auto sentinel meaning "inherit parent's align-items").
+  ;; Also verify that a child using default-style under a VSTACK parent (whose
+  ;; default-style align-items is STRETCH) ACTUALLY inherits STRETCH at layout
+  ;; time: a fixed-height child with no explicit width gets stretched to the
+  ;; parent's inner width, so `child.frame.w_q4 == parent_w` iff auto-inherit
+  ;; resolved to STRETCH (otherwise it would collapse to natural width 0).
+  (def test-default-style-align-self-auto () -> i64
+    (let* ((ds (ui/default-style)))
+      (progn
+        (assert-eq (ui/style-flex-shrink ds) 1 "default-style flex-shrink==1")
+        (assert-eq (ui/style-align-items ds) (p/AM-ALIGN-STRETCH)
+                   "default-style align-items==STRETCH")
+        (assert-eq (ui/style-align-self ds) 255 "default-style align-self==255 auto")
+        (let* ((ctx (lay/make-default-layout-ctx 16 t (res/None)))
+               ;; VSTACK with a fixed outer size and default-style (STRETCH).
+               ;; Child uses default-style so align-self stays 255 (auto).
+               (child (ui/v-box 20 (ui/style-with-size ds -1 40) nil))
+               (parent (ui/v-vstack 10 (ui/style-with-size ds 300 120)
+                                    (list child))))
+          (match (lay/layout-tree parent 300 120 ctx)
+            ((res/Err e)
+             (assert-true nil (cat "default-style parent layout err " (str e))))
+            ((res/Ok ln)
+             (let* ((cs (lay/layoutnode-children ln))
+                    (c0 (nth-lnode cs 0))
+                    (c0w (lay/frame-w-q4 (lay/layoutnode-frame c0))))
+               (assert-eq c0w 300
+                          "align-self=255 child inherits STRETCH from VSTACK parent"))))
+          0)))))

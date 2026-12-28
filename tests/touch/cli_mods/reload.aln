@@ -1,0 +1,125 @@
+;;; tests/touch/cli_mods/reload.aln -- Managed-host reload, verbose host and late external peer checks for test_touch_cli.aln.
+
+(module cli_mods.reload
+  (import sh :as sh)
+  (import str :as s)
+  (import cli_mods.common)
+  (export reload-app reload-app-multi failed-host chatty-host late-peer)
+
+  ;; Drive the actual CLI and mock UI host across TCP after an editor-style atomic replacement.
+  (def reload-app ((cli str) (app str) (dir str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (read-file app))
+           (watch (cat dir "/watch app.aln"))
+           (edit (cat dir "/editor.tmp"))
+           (_ (write-file watch src))
+           (p (proc-spawn (list timeout "-k" "2" "30" cli "dev" watch "--port" "0" "--once")))
+           (ready (proc-read-line p)))
+      (if (and (stringp ready) (s/starts-with ready "watching "))
+        (progn
+          (write-file edit (s/replace-all src "Increment" "New label"))
+          (if (not (sys-rename edit watch)) (print-err "CLI fixture rename failed") nil)
+          (let* ((ack (proc-read-line p)) (rc (proc-wait p)))
+            (if (stringp ack) (print ack) nil)
+            (check (and (= rc 0) (stringp ack) (s/starts-with ack "patched seq=1 compile_us=")
+                        (s/contains ack "detect_to_patch_us=") (s/contains ack "mtime_to_patch_us="))
+                   "watcher reemits and authenticates an applied patch after atomic save")))
+        (progn (proc-wait p) (check nil "watcher startup")))))
+
+  ;; Drive the actual CLI and managed Pure-Alien host across 3 consecutive edits WITHOUT --once
+  ;; (50-150 ms pauses between edits), proving managed peer challenge framing survives multi-round reloads.
+  (def reload-app-multi ((cli str) (app str) (dir str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (read-file app))
+           (watch (cat dir "/multi_watch.aln"))
+           (edit (cat dir "/multi_editor.tmp"))
+           (_ (write-file watch src))
+           (p (proc-spawn (list "/bin/sh" "-c"
+                                "\"$1\" dev \"$2\" --port 0 & pid=$!; read _done; kill \"$pid\" 2>/dev/null; wait \"$pid\" 2>/dev/null; exit 0"
+                                "sh" cli watch)))
+           (ready (proc-read-line p)))
+      (if (not (and (stringp ready) (s/starts-with ready "watching ")))
+        (progn (proc-write p "q\n") (proc-wait p) (check nil "multi-edit watcher startup"))
+        (let* ((_s1 (sh/exec-cmd (list "sleep" "0.1") ""))
+               (_w1 (write-file edit (s/replace-all src "Increment" "Edit one")))
+               (_r1 (sys-rename edit watch))
+               (a1 (proc-read-line p))
+               (_s2 (sh/exec-cmd (list "sleep" "0.1") ""))
+               (_w2 (write-file edit (s/replace-all src "Increment" "Edit two")))
+               (_r2 (sys-rename edit watch))
+               (a2 (proc-read-line p))
+               (_s3 (sh/exec-cmd (list "sleep" "0.1") ""))
+               (_w3 (write-file edit (s/replace-all src "Increment" "Edit three")))
+               (_r3 (sys-rename edit watch))
+               (a3 (proc-read-line p))
+               (_ (proc-write p "q\n"))
+               (_ (proc-wait p)))
+          (check (and (stringp a1) (s/starts-with a1 "patched seq=1 ")
+                      (stringp a2) (s/starts-with a2 "patched seq=2 ")
+                      (stringp a3) (s/starts-with a3 "patched seq=3 "))
+                 "managed dev watch applies 3 consecutive edits without --once (seq=1, seq=2, seq=3)")))))
+
+  ;; A failed managed host mount must not leave --once waiting for an impossible patch.
+  (def failed-host ((cli str) (app str) (timeout str)) -> i64 (!io !exec !fs-ro)
+    (let ((fails (sh/sys-which "false")))
+      (if (null fails) (progn (print "[SKIP] CLI failed host: false not found") 0)
+        (let ((r (sh/exec-cmd (list timeout "-k" "2" "20" cli "dev" app "--host-bin" fails "--once") "")))
+          (result "unavailable managed host fails startup instead of watching forever" r
+                  (and (= (at r 0) 1) (s/contains (at r 2) "managed host did not mount and connect")))))))
+
+  ;; A development host that writes about 100 KB to stdout before it starts the reference peer.
+  (def- chatty-script () -> str
+    (cat "#!/bin/sh\n# Log well past one pipe buffer before connecting, as a verbose device bridge does.\n"
+         "i=0\nwhile [ \"$i\" -lt 1500 ]; do\n"
+         "  echo \"chatty host log $i: mounting views before connecting\"\n  i=$((i+1))\ndone\n"
+         "exec \"$MOBILE_TEST_PEER\" host \"$@\"\n"))
+
+  ;; Before the fix nothing read a --host-bin host's stdout pipe, so this host blocked before connecting, and a bare
+  ;; relative name passed the CLI's own check but proc-spawn looked for it only in system directories. The CLI runs in
+  ;; a scratch root linking ext/ and examples/ so the host can be named "chatty-host"; its log must reach stderr.
+  (def chatty-host ((cli str) (app str) (dir str) (tool str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((root (sh/abs-path (cat dir "/chatty-root")))
+           (errlog (cat root "/cli.err"))
+           (_m (sh/mkdir-p root))
+           (_e (sh/exec-cmd (list "ln" "-sfn" "--" (sh/abs-path "ext") (cat root "/ext")) ""))
+           (_x (sh/exec-cmd (list "ln" "-sfn" "--" (sh/abs-path "examples") (cat root "/examples")) ""))
+           (_b (sh/exec-cmd (list "ln" "-sfn" "--" (sh/abs-path "build") (cat root "/build")) ""))
+           (_l (sh/exec-cmd (list "ln" "-sfn" "--" (sh/abs-path "lib") (cat root "/lib")) ""))
+           (_s (write-file (cat root "/chatty-host") (chatty-script)))
+           (_c (sh/chmod "755" (cat root "/chatty-host")))
+           (src (read-file app))
+           (_w (write-file (cat root "/watch.aln") src))
+           (p (proc-spawn (list "/bin/sh" "-c" "cd \"$0\" || exit 97; log=$1; shift; exec \"$@\" 2>\"$log\""
+                                root errlog "env" (cat "MOBILE_TEST_PEER=" (sh/abs-path tool)) timeout "-k" "2" "30"
+                                (sh/abs-path cli) "dev" "watch.aln" "--host-bin" "chatty-host" "--once")))
+           (ready (proc-read-line p)))
+      (if (and (stringp ready) (s/starts-with ready "watching "))
+        (progn
+          (write-file (cat root "/editor.tmp") (s/replace-all src "Increment" "Chatty label"))
+          (if (sys-rename (cat root "/editor.tmp") (cat root "/watch.aln")) nil (print-err "CLI fixture rename failed"))
+          (let* ((ack (proc-read-line p)) (rc (proc-wait p)) (err (if (sh/file-p errlog) (read-file errlog) "")))
+            (check (and (= rc 0) (stringp ack) (s/starts-with ack "patched seq=1 ")
+                        (s/contains err "chatty host log 1499: mounting views before connecting"))
+                   "verbose host named by a bare path mounts, applies a patch and logs to stderr")))
+        (let* ((rc (proc-wait p)) (err (if (sh/file-p errlog) (read-file errlog) "")))
+          (print-err (cat "CLI rc=" (str rc) " stderr tail: "
+                          (sub err (if (> (len err) 400) (- (len err) 400) 0) (len err))))
+          (check nil "verbose host named by a bare path mounts, applies a patch and logs to stderr")))))
+
+  ;; Run the native reference peer separately to simulate a device coming online after the edit.
+  (def late-peer ((cli str) (app str) (dir str) (ambc str) (tool str) (timeout str)) -> i64 (!io !fs !exec)
+    (let* ((src (read-file app)) (watch (cat dir "/remote.aln")) (key (cat dir "/fixture.key"))
+           (_ (write-file watch src))
+           (_ (write-file key (sha256 "mobile CLI integration fixture, not a deployment key")))
+           (p (proc-spawn (list timeout "-k" "2" "25" cli "dev" watch "--key" key "--once")))
+           (ready (proc-read-line p)))
+      (if (not (and (stringp ready) (s/starts-with ready "watching ")))
+        (progn (proc-wait p) (check nil "external peer listener startup"))
+        (progn
+          (write-file watch (s/replace-all src "Increment" "Remote label"))
+          (let ((pending (proc-read-line p)))
+            (if (not (equal pending "waiting for reload peer"))
+              (progn (proc-wait p) (check nil "edit queued while external peer was offline"))
+              (let* ((port (sub ready (+ 1 (s/last-index-of ready ":")) (len ready)))
+                     (peer (proc-spawn (list timeout "-k" "2" "20" tool "host" port ambc key)))
+                     (ack (proc-read-line p)) (rc (proc-wait p)) (prc (proc-wait peer)))
+                (check (and (= rc 0) (= prc 0) (stringp ack) (s/starts-with ack "patched seq=1 "))
+                       "offline edit applies on external peer connection without a second save")))))))))

@@ -1,0 +1,374 @@
+;;; tests/touch/unit/wave1a_mods/scroll.aln -- Wave 28 and R1 intra-window scroll fast-path checks for test_wave1a_alien.aln.
+
+(module wave1a_mods.scroll
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch.codec :as cod)
+  (import touch.layout :as lay)
+  (import touch.reconcile :as rec)
+  (import touch.app :as app)
+  (import result :as res)
+  (import wave1a_mods.common)
+  (export test-w28-intra-window-scroll-fast-path test-r1-scroll-view-fast-path test-r1-hardening-regressions)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 12. Wave 28: pure-Alien AppRuntime intra-window LazyList scroll fast path
+  ;; ---------------------------------------------------------------------------
+
+  ;; Minimal 100-item unbound LazyList spec for testing pure-Alien intra-window scroll parity.
+  (def- w28-init () -> i64 100)
+
+  (def- w28-upd ((s i64) (ev cod/AmevRecord)) -> (res/Result (pair i64 (list ui/Effect)) i64)
+    (let ((_ ev)) (res/Ok (cons s nil))))
+
+  (def- w28-view ((s i64)) -> ui/ViewTree
+    (ui/make-view-tree (res/Some (ui/v-lazy-list 1 (ui/style-with-size (ui/default-style) 3200 6400)
+                                                 77 s 640 2 4 0 0 0))
+                       nil))
+
+  (def- w28-row ((s i64) (lid i64) (idx i64)) -> (res/Result ui/VNode i64)
+    (let ((_1 s) (_2 lid))
+      (res/Ok (ui/v-text idx (ui/style-with-size (ui/default-style) 3200 640) (cat "r" (str idx))))))
+
+  (def- w28-meas ((t str) (fid i64) (fw i64) (fs i64) (mw i64)) -> (pair i64 i64)
+    (let ((_1 fid) (_2 fw) (_3 fs) (_4 mw)) (cons (fx* (len t) 112) 280)))
+
+  ;; Build a scroll batch (force-slow appends an unbound NAV-POP to bypass the fast path).
+  (def- w28-scroll-batch ((rt (app/AppRuntime i64)) (y i64) (vel i64) (sseq i64) (force-slow bool)) -> str
+    (let* ((vep (app/appruntime-committed-view-epoch rt))
+           (fseq (app/appruntime-committed-frame-seq rt))
+           (ev0 (cod/make-amevrecord (p/AM-EV-SCROLL) 1 0 0 y 6400 vel vep 0 sseq ""))
+           (evs (if force-slow
+                  (list ev0 (cod/make-amevrecord (p/AM-EV-NAV-POP) 0 0 0 0 0 0 vep 0 0 ""))
+                  (list ev0))))
+      (must-enc-amev (cod/make-amevpacket 0 vep fseq evs))))
+
+  ;; Typed step/commit/abort wrappers for (app/AppRuntime i64).
+  (def- w28-step ((rt (app/AppRuntime i64)) (ev str) (lbl str)) -> (pair (app/AppRuntime i64) app/PatchEnvelope)
+    (match (app/app-step rt ev)
+      ((res/Ok p) p)
+      ((res/Err e) (error (cat lbl ": step err " (str e))))))
+
+  (def- w28-commit ((rt (app/AppRuntime i64)) (tok i64) (lbl str)) -> (app/AppRuntime i64)
+    (match (app/app-commit rt tok)
+      ((res/Ok r) r)
+      ((res/Err e) (error (cat lbl ": commit err " (str e))))))
+
+  (def- w28-abort ((rt (app/AppRuntime i64)) (tok i64) (rsn i64) (lbl str)) -> (app/AppRuntime i64)
+    (match (app/app-abort rt tok rsn)
+      ((res/Ok r) r)
+      ((res/Err e) (error (cat lbl ": abort err " (str e))))))
+
+  ;; Boot a fresh w28 AppRuntime with initial viewport committed.
+  (def- w28-boot () -> (app/AppRuntime i64)
+    (let* ((spec (app/make-appspec w28-init w28-upd w28-view (res/Some w28-row) w28-meas))
+           (rt0 (app/app-init spec))
+           (vp (must-enc-amev (cod/make-amevpacket 0 0 0
+                                (list (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 0 16 3200 6400 0 0 1 "")))))
+           (p0 (w28-step rt0 vp "w28 boot")))
+      (w28-commit (car p0) (app/patchenvelope-pending-token (cdr p0)) "w28 boot commit")))
+
+  ;; Verify pure-Alien intra-window scroll fast path matches full slow-path AMBP bytes on
+  ;; intra-window moves, abort rollback, overscroll scroll_gen bump, velocity change, and row crossings.
+  (def test-w28-intra-window-scroll-fast-path () -> i64
+    (let* ((rt-f0 (w28-boot))
+           (rt-s0 (w28-boot))
+           ;; 1. Intra-window move (y=120 < item_h=640): fast path must be byte-identical to slow path.
+           (pf1 (w28-step rt-f0 (w28-scroll-batch rt-f0 120 0 1 nil) "w28 fast1"))
+           (ps1 (w28-step rt-s0 (w28-scroll-batch rt-s0 120 0 1 t) "w28 slow1"))
+           ;; 2. Abort fast-path staged turn -> committed state must remain unchanged (y=0).
+           (rt-ab (w28-abort (car pf1) (app/patchenvelope-pending-token (cdr pf1))
+                             (p/AM-ABORT-VALIDATION) "w28 abort"))
+           (pf1b (w28-step rt-ab (w28-scroll-batch rt-ab 120 0 1 nil) "w28 fast1b"))
+           (rt-f1 (w28-commit (car pf1b) (app/patchenvelope-pending-token (cdr pf1b)) "w28 fc1"))
+           (rt-s1 (w28-commit (car ps1) (app/patchenvelope-pending-token (cdr ps1)) "w28 sc1"))
+           ;; 3. Same-offset no-op intra-window move (y=120, sseq=2) -> 0-op AMBP packet parity.
+           (pf2 (w28-step rt-f1 (w28-scroll-batch rt-f1 120 0 2 nil) "w28 fast2"))
+           (ps2 (w28-step rt-s1 (w28-scroll-batch rt-s1 120 0 2 t) "w28 slow2"))
+           (rt-f2 (w28-commit (car pf2) (app/patchenvelope-pending-token (cdr pf2)) "w28 fc2"))
+           (rt-s2 (w28-commit (car ps2) (app/patchenvelope-pending-token (cdr ps2)) "w28 sc2"))
+           ;; 4. Velocity-bucket shift (vel=512 -> bucket 2 != 0) bails cleanly to slow path.
+           (pf3 (w28-step rt-f2 (w28-scroll-batch rt-f2 160 512 3 nil) "w28 fast3"))
+           (ps3 (w28-step rt-s2 (w28-scroll-batch rt-s2 160 512 3 t) "w28 slow3"))
+           (rt-f3 (w28-commit (car pf3) (app/patchenvelope-pending-token (cdr pf3)) "w28 fc3"))
+           (rt-s3 (w28-commit (car ps3) (app/patchenvelope-pending-token (cdr ps3)) "w28 sc3"))
+           ;; 5. Row-boundary crossing (y=2560) bails cleanly and matches slow path.
+           (pf4 (w28-step rt-f3 (w28-scroll-batch rt-f3 2560 0 4 nil) "w28 fast4"))
+           (ps4 (w28-step rt-s3 (w28-scroll-batch rt-s3 2560 0 4 t) "w28 slow4"))
+           (rt-f4 (w28-commit (car pf4) (app/patchenvelope-pending-token (cdr pf4)) "w28 fc4"))
+           (rt-s4 (w28-commit (car ps4) (app/patchenvelope-pending-token (cdr ps4)) "w28 sc4"))
+           ;; 6. Overscroll past max_scroll (content=64000, vh=6400 -> max=57600) bumps scroll_gen parity.
+           (pf5 (w28-step rt-f4 (w28-scroll-batch rt-f4 57600 0 5 nil) "w28 fast5"))
+           (ps5 (w28-step rt-s4 (w28-scroll-batch rt-s4 57600 0 5 t) "w28 slow5"))
+           (rt-f5 (w28-commit (car pf5) (app/patchenvelope-pending-token (cdr pf5)) "w28 fc5"))
+           (rt-s5 (w28-commit (car ps5) (app/patchenvelope-pending-token (cdr ps5)) "w28 sc5"))
+           ;; 7. Negative velocity flip in same abs/256 bucket preserves exact byte parity.
+           (pf5v (w28-step rt-f5 (w28-scroll-batch rt-f5 57600 -512 6 nil) "w28 fast5v"))
+           (ps5v (w28-step rt-s5 (w28-scroll-batch rt-s5 57600 -512 6 t) "w28 slow5v"))
+           (rt-f5v (w28-commit (car pf5v) (app/patchenvelope-pending-token (cdr pf5v)) "w28 fc5v"))
+           (rt-s5v (w28-commit (car ps5v) (app/patchenvelope-pending-token (cdr ps5v)) "w28 sc5v"))
+           (pf6 (w28-step rt-f5v (w28-scroll-batch rt-f5v 59000 -512 7 nil) "w28 fast6"))
+           (ps6 (w28-step rt-s5v (w28-scroll-batch rt-s5v 59000 -512 7 t) "w28 slow6")))
+      (progn
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf1))
+                            (app/patchenvelope-patch-bytes (cdr ps1)))
+                     "w28 fast intra-window scroll byte-exact vs slow path")
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf1b))
+                            (app/patchenvelope-patch-bytes (cdr ps1)))
+                     "w28 fast scroll abort rollback restores committed snapshot")
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf2))
+                            (app/patchenvelope-patch-bytes (cdr ps2)))
+                     "w28 fast 0-op same-offset scroll byte-exact")
+        (assert-eq (len (cod/ambppacket-ops (app/patchenvelope-patch-packet (cdr pf2)))) 0
+                   "w28 same-offset scroll emits 0 ops")
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf3))
+                            (app/patchenvelope-patch-bytes (cdr ps3)))
+                     "w28 velocity-bucket change bailout byte-exact")
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf4))
+                            (app/patchenvelope-patch-bytes (cdr ps4)))
+                     "w28 row-boundary crossing bailout byte-exact")
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf5v))
+                            (app/patchenvelope-patch-bytes (cdr ps5v)))
+                     "w28 negative velocity flip byte-exact")
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf6))
+                            (app/patchenvelope-patch-bytes (cdr ps6)))
+                     "w28 overscroll scroll_gen bump byte-exact")
+        0)))
+
+  ;; Round R1 ScrollView 120 Hz intra-frame scroll fast path fixture:
+  ;; root VSTACK -> [BUTTON (bound tap=1), SCROLL_VIEW (key=10, 64 rows x 160 q4 = 10240 q4)].
+  (def- r1-sv-build-rows ((i i64) (acc (list ui/VNode))) -> (list ui/VNode)
+    (if (>= i 64)
+      (reverse acc)
+      (r1-sv-build-rows (fx+ i 1)
+        (cons (ui/v-text (fx+ 100 i) (ui/style-with-size (ui/default-style) -1 160)
+                         (cat "Field " (str i))) acc))))
+
+  ;; Build 64-row ScrollView fixture view tree.
+  (def- r1-sv-view ((st i64)) -> ui/ViewTree
+    (ui/make-view-tree
+      (res/Some (ui/v-vstack 1 (ui/default-style)
+                  (list (ui/v-button 2 (ui/style-with-size (ui/default-style) -1 160) (cat "Save " (str st)) 1)
+                        (ui/v-scroll-view 10 (ui/style-with-flex (ui/default-style) 1 1 -1)
+                          (r1-sv-build-rows 0 nil)))))
+      nil))
+
+  ;; Boot a fresh 64-row ScrollView AppRuntime with initial viewport committed.
+  (def- r1-sv-boot () -> (app/AppRuntime i64)
+    (let* ((spec (app/make-appspec w28-init w28-upd r1-sv-view (res/None) w28-meas))
+           (rt0 (app/app-init spec))
+           (vp (must-enc-amev (cod/make-amevpacket 0 0 0
+                                (list (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 0 16 3200 3200 0 0 1 "")))))
+           (p0 (w28-step rt0 vp "r1-sv boot")))
+      (w28-commit (car p0) (app/patchenvelope-pending-token (cdr p0)) "r1-sv boot commit")))
+
+  ;; Encode one AM_EV_SCROLL batch targeting ScrollView node 3 (optionally adding a TAP to force slow path).
+  (def- r1-sv-scroll-batch ((rt (app/AppRuntime i64)) (y i64) (sseq i64) (force-slow bool)) -> str
+    (let* ((vep (app/appruntime-committed-view-epoch rt))
+           (fseq (app/appruntime-committed-frame-seq rt))
+           (scr (cod/make-amevrecord (p/AM-EV-SCROLL) 3 0 0 y 0 0 vep 0 sseq ""))
+           (evs (if force-slow
+                  (list scr (cod/make-amevrecord (p/AM-EV-TAP) 2 1 0 0 0 0 vep 0 0 ""))
+                  (list scr))))
+      (must-enc-amev (cod/make-amevpacket 0 vep fseq evs))))
+
+  ;; Extract OP_SCROLL_RESTORE offset for node-id nid from an AMBP op list (-1 if absent).
+  (def- find-scroll-restore-op ((ops (list cod/BpOp)) (nid i64)) -> i64
+    (if (null ops)
+      -1
+      (match (car ops)
+        ((cod/BpScrollRestore id rsy _) (if (= id nid) rsy (find-scroll-restore-op (cdr ops) nid)))
+        (_ (find-scroll-restore-op (cdr ops) nid)))))
+
+  ;; Mixed ScrollView + LazyList (with completed jump_seq=1) fixture for jump-flag clearing parity.
+  (def- r1-mix-view ((_st i64)) -> ui/ViewTree
+    (ui/make-view-tree
+      (res/Some (ui/v-vstack 1 (ui/default-style)
+                  (list (ui/v-button 2 (ui/style-with-size (ui/default-style) -1 160) "B" 1)
+                        (ui/v-lazy-list 3 (ui/style-with-size (ui/default-style) -1 1600) 42 50 640 1 2 1280 1 0)
+                        (ui/v-scroll-view 10 (ui/style-with-flex (ui/default-style) 1 1 -1) (r1-sv-build-rows 0 nil)))))
+      nil))
+
+  ;; Boot a fresh mixed ScrollView + jumped LazyList AppRuntime.
+  (def- r1-mix-boot () -> (app/AppRuntime i64)
+    (let* ((spec (app/make-appspec w28-init w28-upd r1-mix-view (res/Some w28-row) w28-meas))
+           (rt0 (app/app-init spec))
+           (vp (must-enc-amev (cod/make-amevpacket 0 0 0
+                                (list (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 0 16 3200 4800 0 0 1 "")))))
+           (p0 (w28-step rt0 vp "r1-mix boot")))
+      (w28-commit (car p0) (app/patchenvelope-pending-token (cdr p0)) "r1-mix boot commit")))
+
+  ;; Verify pure-Alien AM_VIEW_SCROLL_VIEW 120 Hz intra-frame scroll fast path matches full slow-path AMBP
+  ;; bytes on smooth scroll, abort rollback (verified immediately via recovery), same-offset scroll,
+  ;; 0 & overscroll clamps (decoded OP_SCROLL_RESTORE == 7089), LazyList sibling jump-flag clearing,
+  ;; and encode-ambp-admitted-n count mismatch rejection.
+  (def test-r1-scroll-view-fast-path () -> i64
+    (let* ((rt-f0 (r1-sv-boot))
+           (rt-s0 (r1-sv-boot))
+           ;; 1. Smooth scroll y=1200: 0-op 20B AMBP byte-identical to slow path.
+           (pf1 (w28-step rt-f0 (r1-sv-scroll-batch rt-f0 1200 1 nil) "r1-sv fast1"))
+           (ps1 (w28-step rt-s0 (r1-sv-scroll-batch rt-s0 1200 1 t) "r1-sv slow1"))
+           ;; 2. Abort rollback: verify committed offset stays 0 immediately via recovery OP_SCROLL_RESTORE!
+           (rt-ab (w28-abort (car pf1) (app/patchenvelope-pending-token (cdr pf1))
+                             (p/AM-ABORT-VALIDATION) "r1-sv abort"))
+           (rec-ab (match (app/app-emit-recovery-reset rt-ab)
+                     ((res/Ok pr) pr)
+                     ((res/Err e) (error (cat "r1-sv rec-ab err " (str e))))))
+           (rec-ab-y (find-scroll-restore-op (cod/ambppacket-ops (app/patchenvelope-patch-packet (cdr rec-ab))) 3))
+           (pf1b (w28-step rt-ab (r1-sv-scroll-batch rt-ab 1200 1 nil) "r1-sv fast1b"))
+           (rt-f1 (w28-commit (car pf1b) (app/patchenvelope-pending-token (cdr pf1b)) "r1-sv fc1"))
+           (rt-s1 (w28-commit (car ps1) (app/patchenvelope-pending-token (cdr ps1)) "r1-sv sc1"))
+           ;; 3. Same-offset scroll y=1200: 0-op parity.
+           (pf2 (w28-step rt-f1 (r1-sv-scroll-batch rt-f1 1200 2 nil) "r1-sv fast2"))
+           (ps2 (w28-step rt-s1 (r1-sv-scroll-batch rt-s1 1200 2 t) "r1-sv slow2"))
+           (rt-f2 (w28-commit (car pf2) (app/patchenvelope-pending-token (cdr pf2)) "r1-sv fc2"))
+           (rt-s2 (w28-commit (car ps2) (app/patchenvelope-pending-token (cdr ps2)) "r1-sv sc2"))
+           ;; 4. Return to top (y=0) and positive overscroll clamp (y=99999 -> max_scroll=7089).
+           (pf3 (w28-step rt-f2 (r1-sv-scroll-batch rt-f2 0 3 nil) "r1-sv fast3"))
+           (ps3 (w28-step rt-s2 (r1-sv-scroll-batch rt-s2 0 3 t) "r1-sv slow3"))
+           (rt-f3 (w28-commit (car pf3) (app/patchenvelope-pending-token (cdr pf3)) "r1-sv fc3"))
+           (rt-s3 (w28-commit (car ps3) (app/patchenvelope-pending-token (cdr ps3)) "r1-sv sc3"))
+           (pf4 (w28-step rt-f3 (r1-sv-scroll-batch rt-f3 99999 4 nil) "r1-sv fast4"))
+           (ps4 (w28-step rt-s3 (r1-sv-scroll-batch rt-s3 99999 4 t) "r1-sv slow4"))
+           (rt-f4 (w28-commit (car pf4) (app/patchenvelope-pending-token (cdr pf4)) "r1-sv fc4"))
+           (rt-s4 (w28-commit (car ps4) (app/patchenvelope-pending-token (cdr ps4)) "r1-sv sc4"))
+           ;; 5. Recovery reset restores exact clamped eff_scroll=7089 via OP_SCROLL_RESTORE byte-exact vs ref.
+           (rec-f (match (app/app-emit-recovery-reset rt-f4)
+                    ((res/Ok pr) pr)
+                    ((res/Err e) (error (cat "r1-sv rec-f err " (str e))))))
+           (rec-s (match (app/app-emit-recovery-reset rt-s4)
+                    ((res/Ok pr) pr)
+                    ((res/Err e) (error (cat "r1-sv rec-s err " (str e))))))
+           (rec-f-y (find-scroll-restore-op (cod/ambppacket-ops (app/patchenvelope-patch-packet (cdr rec-f))) 3))
+           ;; 6. Mixed ScrollView + LazyList with completed jump_seq=1: fast path bails once to clear has-new-jump.
+           (mix-f0 (r1-mix-boot))
+           (mix-s0 (r1-mix-boot))
+           (mix-sv-nid (let* ((snap (app/appruntime-committed-snapshot mix-f0))
+                              (root (res/some-val (rec/treesnapshot-root snap)))
+                              (kids (rec/mountednode-children root)))
+                         (rec/mountednode-node-id (car (cdr (cdr kids))))))
+           (mix-ev-f (must-enc-amev (cod/make-amevpacket 0 (app/appruntime-committed-view-epoch mix-f0)
+                                      (app/appruntime-committed-frame-seq mix-f0)
+                                      (list (cod/make-amevrecord (p/AM-EV-SCROLL) mix-sv-nid 0 0 800 0 0
+                                                                 (app/appruntime-committed-view-epoch mix-f0) 0 1 "")))))
+           (mix-ev-s (must-enc-amev (cod/make-amevpacket 0 (app/appruntime-committed-view-epoch mix-s0)
+                                      (app/appruntime-committed-frame-seq mix-s0)
+                                      (list (cod/make-amevrecord (p/AM-EV-SCROLL) mix-sv-nid 0 0 800 0 0
+                                                                 (app/appruntime-committed-view-epoch mix-s0) 0 1 "")
+                                            (cod/make-amevrecord (p/AM-EV-TAP) 2 1 0 0 0 0
+                                                                 (app/appruntime-committed-view-epoch mix-s0) 0 0 "")))))
+           (mpf1 (w28-step mix-f0 mix-ev-f "r1-mix fast1"))
+           (mps1 (w28-step mix-s0 mix-ev-s "r1-mix slow1"))
+           (mix-f1 (w28-commit (car mpf1) (app/patchenvelope-pending-token (cdr mpf1)) "r1-mix fc1"))
+           (mix-s1 (w28-commit (car mps1) (app/patchenvelope-pending-token (cdr mps1)) "r1-mix sc1"))
+           (mix-ll-f (car (cdr (rec/mountednode-children (res/some-val (rec/treesnapshot-root (app/appruntime-committed-snapshot mix-f1)))))))
+           (mix-ll-s (car (cdr (rec/mountednode-children (res/some-val (rec/treesnapshot-root (app/appruntime-committed-snapshot mix-s1)))))))
+           ;; 7. encode-ambp-admitted-n rejects undercount, overcount, and negative hints fail-closed.
+           (pkt1 (cod/make-ambppacket 0 1 1 (list (cod/BpSetRoot 1))))
+           (enc-under (cod/encode-ambp-admitted-n 0 pkt1 0))
+           (enc-over (cod/encode-ambp-admitted-n 0 pkt1 2))
+           (enc-neg (cod/encode-ambp-admitted-n 0 pkt1 -1)))
+      (progn
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf1))
+                            (app/patchenvelope-patch-bytes (cdr ps1)))
+                     "r1-sv fast smooth scroll byte-exact vs slow path")
+        (assert-eq (len (cod/ambppacket-ops (app/patchenvelope-patch-packet (cdr pf1)))) 0
+                   "r1-sv smooth scroll emits 0 ops")
+        (assert-eq rec-ab-y 0 "r1-sv abort leaves committed ScrollView eff_scroll == 0 immediately")
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf1b))
+                            (app/patchenvelope-patch-bytes (cdr ps1)))
+                     "r1-sv abort rollback restores committed snapshot")
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf2))
+                            (app/patchenvelope-patch-bytes (cdr ps2)))
+                     "r1-sv same-offset scroll byte-exact")
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf3))
+                            (app/patchenvelope-patch-bytes (cdr ps3)))
+                     "r1-sv scroll-to-0 byte-exact")
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf4))
+                            (app/patchenvelope-patch-bytes (cdr ps4)))
+                     "r1-sv overscroll clamp byte-exact")
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr rec-f))
+                            (app/patchenvelope-patch-bytes (cdr rec-s)))
+                     "r1-sv recovery reset OP_SCROLL_RESTORE matches slow path byte-for-byte")
+        (assert-eq rec-f-y 7089 "r1-sv decoded recovery OP_SCROLL_RESTORE equals clamped max_scroll 7089")
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr mpf1))
+                            (app/patchenvelope-patch-bytes (cdr mps1)))
+                     "r1-mix ScrollView + jumped LazyList byte-exact")
+        (assert-true (not (lay/listwindowinfo-has-new-jump (res/some-val (rec/mountednode-list-window mix-ll-f))))
+                     "r1-mix LazyList has-new-jump cleared on fast-path bailout")
+        (assert-true (not (lay/listwindowinfo-has-new-jump (res/some-val (rec/mountednode-list-window mix-ll-s))))
+                     "r1-mix LazyList has-new-jump cleared on slow path")
+        (assert-true (match enc-under ((res/Err e) (= e (p/AM-ERR-FRAME-LIMIT))) (_ nil))
+                     "encode-ambp-admitted-n rejects undercount hint with AM_ERR_FRAME_LIMIT")
+        (assert-true (match enc-over ((res/Err e) (= e (p/AM-ERR-INVALID))) (_ nil))
+                     "encode-ambp-admitted-n rejects overcount hint with AM_ERR_INVALID")
+        (assert-true (match enc-neg ((res/Err e) (= e (p/AM-ERR-INVALID))) (_ nil))
+                     "encode-ambp-admitted-n rejects negative hint with AM_ERR_INVALID")
+        0)))
+
+  ;; Build n BpCreate ops for testing stack-safe AMBP encoding of large structural frames.
+  (def- mk-bp-creates ((n i64) (acc (list cod/BpOp))) -> (list cod/BpOp)
+    (if (<= n 0)
+      acc
+      (mk-bp-creates (fx- n 1) (cons (cod/BpCreate n (p/AM-VIEW-TEXT)) acc))))
+
+  ;; Row renderer whose row 0 holds a jumped SCROLL_VIEW to test nested has-new-jump bailout.
+  (def- r1-nested-sv-row ((_st i64) (_lid i64) (idx i64)) -> (res/Result ui/VNode i64)
+    (res/Ok
+      (if (= idx 0)
+        (ui/vnode-with-scroll-spec
+          (ui/v-scroll-view 900 (ui/style-with-size (ui/default-style) -1 320)
+            (list (ui/v-text 901 (ui/style-with-size (ui/default-style) -1 640) "inner")))
+          160 1)
+        (ui/v-text (fx+ 1000 idx) (ui/style-with-size (ui/default-style) -1 320) "row"))))
+
+  ;; View with a LazyList whose materialized row 0 contains a jumped ScrollView.
+  (def- r1-nested-sv-view ((_st i64)) -> ui/ViewTree
+    (ui/make-view-tree
+      (res/Some (ui/v-vstack 1 (ui/default-style)
+                  (list (ui/v-button 2 (ui/style-with-size (ui/default-style) -1 160) "B" 1)
+                        (ui/v-lazy-list 3 (ui/style-with-size (ui/default-style) -1 1500) 42 50 320 1 2 0 0 0))))
+      nil))
+
+  ;; Verify regressions: (1) nested ScrollView has-new-jump inside a LazyList row forces fast-scroll bailout,
+  ;; (2) 10,000-op cold-op AMBP encoding runs in O(1) tail-recursive stack with exact wire size,
+  ;; (3) validate-dryrun-node resets ht[512] after >128-child sibling group so later dup keys still fail cleanly.
+  (def test-r1-hardening-regressions () -> i64
+    (let* ((spec (app/make-appspec w28-init w28-upd r1-nested-sv-view (res/Some r1-nested-sv-row) w28-meas))
+           (rt0 (app/app-init spec))
+           (vp (must-enc-amev (cod/make-amevpacket 0 0 0
+                                (list (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 0 16 3200 3200 0 0 1 "")))))
+           (p0 (w28-step rt0 vp "r1-nest boot"))
+           (rt1 (w28-commit (car p0) (app/patchenvelope-pending-token (cdr p0)) "r1-nest boot commit"))
+           (vep (app/appruntime-committed-view-epoch rt1))
+           (fseq (app/appruntime-committed-frame-seq rt1))
+           (ll-nid (rec/mountednode-node-id (car (cdr (rec/mountednode-children
+                                                        (res/some-val (rec/treesnapshot-root
+                                                                        (app/appruntime-committed-snapshot rt1))))))))
+           (ev-f (must-enc-amev (cod/make-amevpacket 0 vep fseq
+                                  (list (cod/make-amevrecord (p/AM-EV-SCROLL) ll-nid 0 0 16 0 0 vep 0 1 "")))))
+           (ev-s (must-enc-amev (cod/make-amevpacket 0 vep fseq
+                                  (list (cod/make-amevrecord (p/AM-EV-SCROLL) ll-nid 0 0 16 0 0 vep 0 1 "")
+                                        (cod/make-amevrecord (p/AM-EV-TAP) 2 1 0 0 0 0 vep 0 0 "")))))
+           (pf (w28-step rt1 ev-f "r1-nest fast"))
+           (ps (w28-step rt1 ev-s "r1-nest slow"))
+           (rtf (w28-commit (car pf) (app/patchenvelope-pending-token (cdr pf)) "r1-nest fc"))
+           (rts (w28-commit (car ps) (app/patchenvelope-pending-token (cdr ps)) "r1-nest sc"))
+           (r0-f (car (rec/mountednode-children (car (cdr (rec/mountednode-children
+                   (res/some-val (rec/treesnapshot-root (app/appruntime-committed-snapshot rtf)))))))))
+           (r0-s (car (rec/mountednode-children (car (cdr (rec/mountednode-children
+                   (res/some-val (rec/treesnapshot-root (app/appruntime-committed-snapshot rts)))))))))
+           (big-pkt (cod/make-ambppacket 1 1 1 (mk-bp-creates 10000 nil)))
+           (big-len (match (cod/encode-ambp-profile 0 big-pkt)
+                      ((res/Ok bs) (len bs))
+                      ((res/Err e) e))))
+      (progn
+        (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf))
+                            (app/patchenvelope-patch-bytes (cdr ps)))
+                     "r1-nest intra-window scroll with jumped row ScrollView byte-exact")
+        (assert-true (not (lay/scrollviewinfo-has-new-jump (res/some-val (rec/mountednode-scroll-info r0-f))))
+                     "r1-nest row ScrollView has-new-jump cleared on fast-path bailout")
+        (assert-true (not (lay/scrollviewinfo-has-new-jump (res/some-val (rec/mountednode-scroll-info r0-s))))
+                     "r1-nest row ScrollView has-new-jump cleared on slow path")
+        (assert-eq big-len 60020 "10000-op BpCreate AMBP encodes to exact 60020 bytes without stack overflow")
+        0))))

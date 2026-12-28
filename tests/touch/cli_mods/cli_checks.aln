@@ -1,0 +1,266 @@
+;;; tests/touch/cli_mods/cli_checks.aln -- Accessibility lint, smoke, AOT target, Web assembly, replay, doctor and bench checks for test_touch_cli.aln.
+
+(module cli_mods.cli_checks
+  (import sh :as sh)
+  (import str :as s)
+  (import cli_mods.common)
+  (export a11y-lint-checks smoke aot-target-checks release-wasm-a11y-check doctor-bench-replay-check)
+
+  ;; Verify a11y-lint catches let-bound style/label/bind bypasses and fails cleanly on bad CLI inputs.
+  (def a11y-lint-checks ((cli str) (app str) (out str)) -> i64 (!io !fs !exec)
+    (let* ((bad-src (cat "(struct State (n i64))\n"
+                         "(def init () -> State (make-State 0))\n"
+                         "(def update ((s State) (ev Event)) (cons s nil))\n"
+                         "(def view ((s State))\n"
+                         "  (let ((tiny (make-style 1536 400 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255))\n"
+                         "        (blank \"   \")\n"
+                         "        (tapb (vec (make-bind 2 1))))\n"
+                         "    (v-vstack 1 (default-style)\n"
+                         "      (vec (v-button 2 tiny blank 1)\n"
+                         "           (v-node 7 3 (vec (make-prop 100 \"not-a11y\")) tapb nil tiny nil)))))\n"))
+           (bad-path (cat out "/a11y_bad.aln"))
+           (_ (write-file bad-path bad-src))
+           (ok1 (sh/exec-cmd (list cli "a11y-lint" "--strict" app) ""))
+           (ok2 (sh/exec-cmd (list cli "a11y-lint" app "--strict") ""))
+           (miss (sh/exec-cmd (list cli "a11y-lint" (cat out "/missing_a11y.aln")) ""))
+           (dup (sh/exec-cmd (list cli "a11y-lint" "--strict" "--strict" app) ""))
+           (bad (sh/exec-cmd (list cli "a11y-lint" "--strict" bad-path) ""))
+           (pre (cat "(data Lb (NoLb) (Lb1 (lbl str)))\n(struct State (n i64))\n"
+                     "(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) (cons s nil))\n"))
+           (big "(make-style 1536 704 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255)")
+           (shadow-ok-path (cat out "/a11y_shadow_ok.aln"))
+           (_ (write-file shadow-ok-path
+                          (cat pre "(def view ((s State))\n  (let ((lbl \"\") (big " big "))\n"
+                               "    (v-vstack 1 (default-style) (vec (v-text 2 (default-style) lbl)\n"
+                               "      (match (if (= (State-n s) 0) (Lb1 \"Go\") (NoLb))\n"
+                               "        ((Lb1 lbl) (v-button 3 big lbl 1)) ((NoLb) (v-text 4 (default-style) \"-\")))))))\n")))
+           (shadow-bad-path (cat out "/a11y_shadow_bad.aln"))
+           (_ (write-file shadow-bad-path
+                          (cat pre "(def view ((s State))\n"
+                               "  (let* ((a \"   \") (b a) (a \"Visible\") (tiny (make-style 1536 400 0 536870911 0 536870911"
+                               " 0 0 0 0 0 0 0 -1 0 0 255)) (st tiny) (tiny " big "))\n"
+                               "    (v-vstack 1 (default-style) (vec (v-text 2 (default-style) a) (v-button 3 " big " b 1)"
+                               " (v-button 4 st \"Go\" 2) (v-button 5 tiny \"Ok\" 3)))))\n")))
+           (shadow-comp-path (cat out "/a11y_shadow_comp.aln"))
+           (_ (write-file shadow-comp-path
+                          (cat pre "(def view ((s State))\n"
+                               "  (let* ((lbl \"\") (props (vec (make-prop 103 lbl))) (lbl \"OK\"))\n"
+                               "    (v-vstack 1 (default-style) (vec (v-text 2 (default-style) lbl)"
+                               " (v-node 5 3 props (vec (make-bind 2 1)) nil " big " nil)))))\n")))
+           (sok (sh/exec-cmd (list cli "a11y-lint" "--strict" shadow-ok-path) ""))
+           (sbad (sh/exec-cmd (list cli "a11y-lint" "--strict" shadow-bad-path) ""))
+           (scomp (sh/exec-cmd (list cli "a11y-lint" "--strict" shadow-comp-path) ""))
+           (unr-path (cat out "/a11y_unreadable.aln"))
+           (_ (write-file unr-path bad-src))
+           (uid-r (sh/exec-cmd (list "id" "-u") ""))
+           (is-root (and (= (at uid-r 0) 0) (equal (s/trim (at uid-r 1)) "0")))
+           (_ (if is-root nil (sh/exec-cmd (list "chmod" "000" unr-path) "")))
+           (unr (if is-root nil (sh/exec-cmd (list cli "a11y-lint" unr-path) "")))
+           (_ (if is-root nil (sh/exec-cmd (list "chmod" "644" unr-path) ""))))
+      (+ (result "a11y-lint --strict clean counter (leading flag)" ok1 (= (at ok1 0) 0))
+         (result "a11y-lint --strict clean counter (trailing flag)" ok2 (= (at ok2 0) 0))
+         (result "a11y-lint --strict composite lexical capture rejects later shadow" scomp
+                 (and (= (at scomp 0) 1) (s/contains (at scomp 1) "a11y label")))
+         (result "a11y-lint missing and unreadable files fail cleanly with exit 1" (if is-root miss unr)
+                 (and (= (at miss 0) 1) (s/contains (at miss 2) "not a regular file")
+                      (or is-root
+                          (and (= (at unr 0) 1) (s/contains (at unr 2) "cannot read file")
+                               (not (s/contains (at unr 2) "LispError"))))))
+         (result "a11y-lint duplicate --strict exits 2" dup (= (at dup 0) 2))
+         (result "a11y-lint catches let-bound tiny style, blank label & tappable image" bad
+                 (and (= (at bad 0) 1)
+                      (s/contains (at bad 1) "4 finding(s)")
+                      (s/contains (at bad 1) "missing non-empty text or a11y label")
+                      (s/contains (at bad 1) "tappable image VNode kind=7 missing non-empty a11y label")
+                      (s/contains (at bad 1) "tap target height 400 q4")))
+         (result "a11y-lint: a match binder shadowing a blank let label is not flagged" sok (= (at sok 0) 0))
+         (result "a11y-lint resolves let* values at their binding site (blank alias, undersized alias)" sbad
+                 (and (= (at sbad 0) 1) (s/contains (at sbad 1) "2 finding(s)")
+                      (s/contains (at sbad 1) "missing non-empty text or a11y label")
+                      (s/contains (at sbad 1) "tap target height 400 q4"))))))
+
+  ;; Verify the quick subcommand executes the actual smoke and differential replay.
+  (def smoke ((cli str) (out str)) -> i64 (!io !exec)
+    (let ((r (sh/exec-cmd (list cli "test" "--quick" "--out" out) "")))
+      (result "test --quick runs the smoke and differential replay" r
+              (and (= (at r 0) 0) (s/contains (at r 1) "checked Alien counter")
+                   (s/contains (at r 1) "cases byte-for-byte identical")))))
+
+  ;; Wave 19D --aot-only target matrix: android-apk fails closed, while all emits ios-arm64.o, android-arm64.o and
+  ;; app.aot.wasm (including the C11 --release --aot-only symbol audit on both native targets when clang and llvm-nm exist).
+  (def aot-target-checks ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((r-aot-apk (sh/exec-cmd (list cli "build" app "--target" "android-apk" "--out" (cat out "/aot_apk") "--aot-only") ""))
+           (f1 (result "CLI build rejects --aot-only on --target android-apk" r-aot-apk
+                       (and (not (= (at r-aot-apk 0) 0))
+                            (s/contains (at r-aot-apk 2) "--aot-only is not supported"))))
+           (r-aot-all (sh/exec-cmd (list cli "build" app "--target" "all" "--out" (cat out "/aot_all") "--aot-only" "--direct-arm64") ""))
+           (f2 (result "CLI build allows --aot-only on --target all" r-aot-all
+                       (and (= (at r-aot-all 0) 0)
+                            (sh/file-p (cat out "/aot_all/ios-arm64.o"))
+                            (sh/file-p (cat out "/aot_all/android-arm64.o"))
+                            (sh/file-p (cat out "/aot_all/app.aot.wasm")))))
+           (ndk (sh/getenv-or "ANDROID_NDK_HOME" ""))
+           (has-nm (or (not (null (sh/getenv "TOUCH_LLVM_NM"))) (not (null (sh/which "llvm-nm")))
+                       (sh/exec-p (cat ndk "/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"))))
+           (f3 (if (or (null (sh/which "clang")) (not has-nm))
+                 (progn (print "[SKIP] CLI build --target all --release --aot-only symbol audit: clang/llvm-nm not found") 0)
+                 (let* ((rel-out (cat out "/aot_all_rel"))
+                        (r-rel (sh/exec-cmd (list cli "build" app "--target" "all" "--out" rel-out "--release" "--aot-only") ""))
+                        (so (at r-rel 1))
+                        (tag "[PASS] release AOT-only symbol audit: 0 VM/reload/tape symbols")
+                        (p1 (s/index-of so tag))
+                        (p2 (if (>= p1 0) (s/index-of (sub so (+ p1 (len tag)) (len so)) tag) -1)))
+                   (result "CLI build --target all --release --aot-only audits both native objects" r-rel
+                           (and (= (at r-rel 0) 0) (>= p1 0) (>= p2 0)
+                                (sh/file-p (cat rel-out "/ios-arm64.o"))
+                                (sh/file-p (cat rel-out "/android-arm64.o"))
+                                (sh/file-p (cat rel-out "/app.aot.wasm")))))))
+           (r-sim-bad (sh/exec-cmd (list cli "build" "tests/touch/fixtures/ui_v1_native_fixture.aln" "--target" "ios-sim"
+                                         "--profile" "ui-v1" "--out" (cat out "/sim_c11_bad")) ""))
+           (f4 (result "CLI build rejects --profile without --direct-arm64" r-sim-bad
+                       (and (not (= (at r-sim-bad 0) 0))
+                            (s/contains (at r-sim-bad 2) "--profile requires --direct-arm64"))))
+           (r-prof-empty (sh/exec-cmd (list cli "build" "tests/touch/fixtures/ui_v1_native_fixture.aln" "--target" "ios-sim"
+                                            "--profile" "" "--direct-arm64" "--out" (cat out "/sim_prof_empty")) ""))
+           (f4b (result "CLI build rejects explicit empty --profile with usage error" r-prof-empty
+                        (and (= (at r-prof-empty 0) 2)
+                             (s/contains (at r-prof-empty 1) "Usage (from repository root):"))))
+           (r-prof-bad (sh/exec-cmd (list cli "build" "tests/touch/fixtures/ui_v1_native_fixture.aln" "--target" "ios-sim"
+                                          "--profile" "bogus" "--direct-arm64" "--out" (cat out "/sim_prof_bad")) ""))
+           (f4c (result "CLI build rejects unknown --profile value" r-prof-bad
+                        (and (not (= (at r-prof-bad 0) 0))
+                             (s/contains (at r-prof-bad 2) "unknown --profile"))))
+           (sim-out (cat out "/sim_uiv1"))
+           (r-sim (sh/exec-cmd (list cli "build" "tests/touch/fixtures/ui_v1_native_fixture.aln" "--target" "ios-sim"
+                                     "--profile" "ui-v1" "--direct-arm64" "--release" "--out" sim-out) ""))
+           (sim-obj (cat sim-out "/ios-sim.o"))
+           (sim-ok (if (and (= (at r-sim 0) 0) (sh/file-p sim-obj))
+                     (let* ((bs (read-file sim-obj))
+                            (plat (bytes-u32-at bs 352))
+                            (ro-off (bytes-u32-at bs 232))
+                            (prof (bytes-u32-at bs ro-off)))
+                       (and (= (bytes-u32-at bs 0) 4277009103)
+                            (= plat 7) (= prof 2)
+                            (s/contains bs "_am_aot_surface_profile")))
+                     nil))
+           (f5 (result "CLI build --target ios-sim --profile ui-v1 --direct-arm64 emits PLATFORM_IOSSIMULATOR=7 & profile=2"
+                       r-sim sim-ok)))
+      (+ f1 (+ f2 (+ f3 (+ f4 (+ f4b (+ f4c f5))))))))
+
+  ;; Wave 15D: Verify --target wasm --release --aot-only --a11y-strict and fail-closed a11y rejection.
+  (def release-wasm-a11y-check ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((wout (cat out "/wasm-rel"))
+           (bad-aln (cat out "/bad_a11y.aln"))
+           (bad-out (cat out "/bad-rel"))
+           (r1 (sh/exec-cmd (list cli "build" app "--target" "wasm" "--release" "--aot-only" "--a11y-strict" "--out" wout) ""))
+           (f1 (result "CLI build --target wasm --release --aot-only --a11y-strict" r1
+                       (and (= (at r1 0) 0) (sh/file-p (cat wout "/app.aot.wasm"))
+                            (sh/file-p (cat wout "/app.linemap.tsv")))))
+           (_ (write-file bad-aln
+                (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                     "(def update ((s State) (ev Event)) (cons s nil))\n"
+                     "(def view ((s State))\n"
+                     "  (v-node 5 1 (vec (make-prop 100 \"Tiny\")) (vec (make-bind 2 1)) nil\n"
+                     "    (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 1 255) nil))\n")))
+           (r2 (sh/exec-cmd (list cli "build" bad-aln "--target" "wasm" "--release" "--aot-only" "--a11y-strict" "--out" bad-out) ""))
+           (f2 (result "CLI --a11y-strict rejects <44pt tap target before emitting artifact" r2
+                       (and (not (= (at r2 0) 0)) (not (sh/file-p (cat bad-out "/app.aot.wasm")))))))
+      (+ f1 f2)))
+
+  ;; Extract the 16-hex replay digest after "sig=" in replay output, or "".
+  (def- replay-sig ((txt str)) -> str
+    (let ((p (s/index-of txt "sig=")))
+      (if (and (>= p 0) (<= (+ p 20) (len txt))) (sub txt (+ p 4) (+ p 20)) "")))
+
+  ;; Verify replay epoch delivery, 470-byte text (tx[512], eb[1024]) and out-of-range integer rejection.
+  (def- replay-edge-checks ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((tape-inc (cat out "/counter_inc.tape.tsv"))
+           (_ (write-file tape-inc "TAP 3 1 0 0 0\nTAP 3 1 0 0 0\n"))
+           (tape-nop (cat out "/counter_nop.tape.tsv"))
+           (_ (write-file tape-nop "TAP 3 2 0 0 0\nTAP 3 2 0 0 0\n"))
+           (r-inc (sh/exec-cmd (list cli "replay" app tape-inc) ""))
+           (r-nop (sh/exec-cmd (list cli "replay" app tape-nop) ""))
+           (f11 (result "CLI replay delivers committed tap bindings to update" r-inc
+                        (and (= (at r-inc 0) 0) (= (at r-nop 0) 0) (s/contains (at r-inc 1) "final_patch=")
+                             (not (equal (replay-sig (at r-inc 1)) (replay-sig (at r-nop 1)))))))
+           (echo-app (cat out "/echo_text.aln"))
+           (_ (write-file echo-app
+                (cat "(struct State (txt str))\n(def init () -> State (make-State \"\"))\n"
+                     "(def update ((s State) (ev Event))\n"
+                     "  (cons (if (= (ev-handler-id ev) 7) (make-State (ev-text ev)) s) nil))\n"
+                     "(def view ((s State))\n"
+                     "  (let ((st (make-style -1 -1 0 536870911 0 536870911 16 16 16 16 16 0 1 -1 3 0 255)))\n"
+                     "    (v-vstack 1 st\n"
+                     "      (vec (v-text 2 (default-style) (State-txt s))\n"
+                     "           (v-text-field 3 (default-style) 4 (State-txt s) 7)))))\n")))
+           (pfx (s/repeat "a" 469))
+           (t-long1 (cat out "/long_text_x.tape.tsv"))
+           (_ (write-file t-long1 (cat "TEXT_CHANGE 3 7 0 2 0 " pfx "X\n")))
+           (t-long2 (cat out "/long_text_y.tape.tsv"))
+           (_ (write-file t-long2 (cat "TEXT_CHANGE 3 7 0 2 0 " pfx "Y\n")))
+           (r-l1 (sh/exec-cmd (list cli "replay" echo-app t-long1) ""))
+           (r-l2 (sh/exec-cmd (list cli "replay" echo-app t-long2) ""))
+           (f12 (result "CLI replay preserves >255-byte text payload without truncation" r-l1
+                        (and (= (at r-l1 0) 0) (= (at r-l2 0) 0)
+                             (not (equal (replay-sig (at r-l1 1)) (replay-sig (at r-l2 1)))))))
+           (t-u32ovf (cat out "/u32_ovf.tape.tsv"))
+           (_ (write-file t-u32ovf "TAP 4294967297 1 0 0 0\n"))
+           (r-u32ovf (sh/exec-cmd (list cli "replay" app t-u32ovf) ""))
+           (t-u32neg (cat out "/u32_neg.tape.tsv"))
+           (_ (write-file t-u32neg "TAP -1 1 0 0 0\n"))
+           (r-u32neg (sh/exec-cmd (list cli "replay" app t-u32neg) ""))
+           (t-i32ovf (cat out "/i32_ovf.tape.tsv"))
+           (_ (write-file t-i32ovf "TAP 1 1 0 4294967296 0\n"))
+           (r-i32ovf (sh/exec-cmd (list cli "replay" app t-i32ovf) ""))
+           (f13 (result "CLI replay rejects out-of-range u32/i32 tape numbers" r-u32ovf
+                        (and (not (= (at r-u32ovf 0) 0)) (not (= (at r-u32neg 0) 0))
+                             (not (= (at r-i32ovf 0) 0))))))
+      (+ f11 f12 f13)))
+
+  ;; Wave 17C: Verify doctor, multi-backend bench, and deterministic gesture replay (+ fail-closed digest mismatch).
+  (def doctor-bench-replay-check ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((r-doc (sh/exec-cmd (list cli "doctor") ""))
+           (f1 (result "CLI doctor" r-doc
+                       (and (= (at r-doc 0) 0) (s/contains (at r-doc 1) "[PASS] doctor"))))
+           (r-bn (sh/exec-cmd (list cli "bench" app) ""))
+           (f2 (result "CLI bench 4/4 backends" r-bn
+                       (and (= (at r-bn 0) 0) (s/contains (at r-bn 1) "4/4 backends compiled"))))
+           (tape (cat out "/counter.tape.tsv"))
+           (_ (write-file tape "# deterministic counter tap tape\nTAP 1 1 0 0 0\nTAP 1 1 0 0 0\n"))
+           (r-rp1 (sh/exec-cmd (list cli "replay" app tape) ""))
+           (out1 (at r-rp1 1))
+           (f3 (result "CLI replay gesture tape" r-rp1
+                       (and (= (at r-rp1 0) 0) (s/contains out1 "[PASS] replay 2 turn(s)")
+                            (s/contains out1 "sig="))))
+           (sig-pos (s/index-of out1 "sig="))
+           (sig-hex (if (>= sig-pos 0) (sub out1 (+ sig-pos 4) (+ sig-pos 20)) ""))
+           (r-rp2 (sh/exec-cmd (list cli "replay" app tape "--expect-sig" sig-hex) ""))
+           (f4 (result "CLI replay --expect-sig exact match" r-rp2
+                       (and (= (at r-rp2 0) 0) (= (len sig-hex) 16))))
+           (r-rp3 (sh/exec-cmd (list cli "replay" app tape "--expect-sig" "0000000000000000") ""))
+           (f5 (result "CLI replay --expect-sig fail-closed mismatch" r-rp3
+                       (not (= (at r-rp3 0) 0))))
+           (bad-tape (cat out "/malformed.tape.tsv"))
+           (_ (write-file bad-tape "TAP\n"))
+           (r-rp4 (sh/exec-cmd (list cli "replay" app bad-tape) ""))
+           (f6 (result "CLI replay fail-closed on malformed tape row" r-rp4
+                       (not (= (at r-rp4 0) 0))))
+           (long-tape (cat out "/overlong.tape.tsv"))
+           (_ (write-file long-tape (cat "TAP 1 1 0 0 0 " (s/repeat "x" 600) "\n")))
+           (r-rp5 (sh/exec-cmd (list cli "replay" app long-tape) ""))
+           (f7 (result "CLI replay fail-closed on overlong tape row" r-rp5
+                       (not (= (at r-rp5 0) 0))))
+           (r-aot-bad (sh/exec-cmd (list cli "build" app "--target" "ambc" "--out" (cat out "/aot_bad") "--aot-only") ""))
+           (f8 (result "CLI build rejects --aot-only on --target ambc" r-aot-bad
+                       (not (= (at r-aot-bad 0) 0))))
+           (bad-trail (cat out "/malformed_trailing.tape.tsv"))
+           (_ (write-file bad-trail "TAP 1 1 GARBAGE\n"))
+           (r-rp6 (sh/exec-cmd (list cli "replay" app bad-trail) ""))
+           (f9 (result "CLI replay fail-closed on malformed trailing token" r-rp6
+                       (not (= (at r-rp6 0) 0))))
+           (bad-sep (cat out "/malformed_sep.tape.tsv"))
+           (_ (write-file bad-sep "TEXT_CHANGE 1 1 0 0 0bad\n"))
+           (r-rp7 (sh/exec-cmd (list cli "replay" app bad-sep) ""))
+           (f10 (result "CLI replay fail-closed on malformed field separator" r-rp7
+                        (not (= (at r-rp7 0) 0)))))
+      (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 (replay-edge-checks cli app out)))))

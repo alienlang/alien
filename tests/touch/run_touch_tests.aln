@@ -557,13 +557,38 @@
     "tests/touch/aot/parity/row_reuse.aln" "tests/touch/aot/parity/ui_store.aln" "tests/touch/aot/parity/wave2.aln"
     "tests/touch/aot/parity/wave2_r12.aln" "tests/touch/aot/parity/wire.aln"))
 
+;; The topic modules that hold the mobile CLI and Wave 1A checks.
+(def- cli-wave1a-files () -> (list str)
+  (list
+    "tests/touch/cli_mods/common.aln"
+    "tests/touch/cli_mods/builds.aln"
+    "tests/touch/cli_mods/reload.aln"
+    "tests/touch/cli_mods/push_hub.aln"
+    "tests/touch/cli_mods/android_push.aln"
+    "tests/touch/cli_mods/web_fanout.aln"
+    "tests/touch/cli_mods/cli_checks.aln"
+    "tests/touch/cli_mods/init_pack.aln"
+    "tests/touch/cli_mods/dev_host.aln"
+    "tests/touch/cli_mods/native_eject_fs.aln"
+    "tests/touch/cli_mods/alienpic.aln"
+    "tests/touch/cli_mods/ios_package.aln"
+    "tests/touch/unit/wave1a_mods/common.aln"
+    "tests/touch/unit/wave1a_mods/math_layout.aln"
+    "tests/touch/unit/wave1a_mods/reconcile.aln"
+    "tests/touch/unit/wave1a_mods/codecs.aln"
+    "tests/touch/unit/wave1a_mods/app.aln"
+    "tests/touch/unit/wave1a_mods/r15_runtime.aln"
+    "tests/touch/unit/wave1a_mods/admission.aln"
+    "tests/touch/unit/wave1a_mods/scroll.aln"
+    "tests/touch/unit/wave1a_mods/hardening.aln"))
+
 ;; List every mobile-adjacent .aln source file under lib/touch,
 ;; examples/touch, tests/touch, bench/touch, and bench/touch/workloads
 ;; so alien-fmt --check enforces formatting on the full surface (Neon L1).
 (def- all-mobile-aln-files () -> (list str) !fs-ro
 
   (append
-    (append (module-paths (pure-touch-modules)) (aot-parity-files))
+    (append (module-paths (pure-touch-modules)) (append (aot-parity-files) (cli-wave1a-files)))
     (list
       "examples/touch/alienpic.aln"
       "examples/touch/counter.aln"
