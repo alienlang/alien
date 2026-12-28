@@ -1,0 +1,175 @@
+;;; Generate the independent C endpoints and entry probes.
+
+(module fixtures.win64_cabi_reentrancy_parity.bridge_source
+  (export bridge-source probe-source)
+
+  ;; Formal C parameter types in logical lane order.
+  (def- types () -> (list str)
+    (list "int64_t" "float" "uint32_t" "double" "float" "double"
+          "float" "double" "int64_t" "float" "double" "float"))
+
+  ;; The IDs for the unpermuted signatures.
+  (def- slots ((i i64) (n i64)) -> (list i64)
+    (if (fx> i n) nil (cons i (slots (fx+ i 1) n))))
+
+  ;; C parameter names are numbered by logical lane, including the permuted signature.
+  (def- params ((ids (list i64))) -> (list str)
+    (if (null ids) nil
+      (let ((i (car ids)))
+        (cons (cat (nth (fx- i 1) (types)) " a" (str i)) (params (cdr ids))))))
+
+  ;; C converts FP lanes to exact quarter units. Keep wide and unsigned integers intact.
+  (def- terms ((i i64) (arity i64)) -> (list str)
+    (if (fx> i arity) nil
+      (let* ((arg (cat "a" (str i)))
+             (integer (member i (list 1 3 9)))
+             (expr (if integer (cat "(int64_t)" arg) (cat "quarters(" arg ")"))))
+        (cons (cat (str i) " * " expr) (terms (fx+ i 1) arity)))))
+
+  ;; Arity 5 permutes the first four positions to cover the other two Win64 XMM
+  ;; arguments. Win64 arity 12 also goes through the assembly frame probe.
+  (def- endpoints ((n i64)) -> str
+    (if (fx> n 12) ""
+      (cat (if (fx= n 12) "#ifdef _WIN64\n#define Bridge12 BridgeSum12\n#endif\n" "")
+           "int64_t Bridge" (str n) "(" (string-join (params (if (fx= n 5) (list 2 1 4 3 5) (slots 1 n))) ", ") ") { "
+           "return " (string-join (terms 1 n) " + ") "; }\n"
+           (endpoints (fx+ n 1)))))
+
+  ;; The native C compiler supplies the mixed endpoints, the floating leaf,
+  ;; and a genuine C caller for the nested Alien export.
+  (def bridge-source () -> str
+    (cat
+      "#include <stdint.h>\n\n"
+      "static int64_t quarters(double x) {\n"
+      "    double scaled = 4 * x;\n"
+      "    if (!(scaled >= -4096 && scaled <= 4096)) return -999999;\n"
+      "    int64_t exact = (int64_t)scaled;\n"
+      "    return (double)exact == scaled ? exact : -999999;\n"
+      "}\n\n"
+      (endpoints 5)
+      "\ndouble BridgeLeafBody(double a, float b) { return 5 * a + b; }\n"
+      "extern int64_t BridgeNested(int64_t seed, int64_t fault);\n"
+      "int64_t BridgeInvokeBody(int64_t seed, int64_t fault) {\n"
+      "    /* Keep a real C call and return across the Alien callback. */\n"
+      "    volatile int64_t answer = BridgeNested(seed, fault);\n"
+      "    return answer;\n"
+      "}\n"))
+
+  ;; Inspect the stack at the C entry, before a compiler prologue can move it.
+  ;; The negative callers deliberately reserve 32 bytes instead of 40 on x86-64.
+  (def- alignment-probes () -> str
+    (cat
+      ".globl BridgeInvoke\n"
+      "BridgeInvoke:\n"
+      "#if defined(__aarch64__)\n"
+      "    b BridgeInvokeBody\n"
+      "#else\n"
+      "    movq %rsp, %rax\n"
+      "    andl $15, %eax\n"
+      "    cmpl $8, %eax\n"
+      "    je BridgeInvokeBody\n"
+      "    movq $-203, %rax\n"
+      "    ret\n"
+      "#endif\n"
+      ".globl BridgeLeaf\n"
+      "BridgeLeaf:\n"
+      "#if defined(__aarch64__)\n"
+      "    b BridgeLeafBody\n"
+      "#else\n"
+      "    movq %rsp, %rax\n"
+      "    andl $15, %eax\n"
+      "    cmpl $8, %eax\n"
+      "    je BridgeLeafBody\n"
+      "    movl $-203, %eax\n"
+      "    cvtsi2sdl %eax, %xmm0\n"
+      "    ret\n"
+      ".macro misaligned_call name target\n"
+      "    .globl \\name\n"
+      "#ifdef _WIN64\n"
+      "    .seh_proc \\name\n"
+      "#endif\n"
+      "\\name:\n"
+      "    subq $32, %rsp\n"
+      "#ifdef _WIN64\n"
+      "    .seh_stackalloc 32\n"
+      "    .seh_endprologue\n"
+      "#endif\n"
+      "    call \\target\n"
+      "    addq $32, %rsp\n"
+      "    ret\n"
+      "#ifdef _WIN64\n"
+      "    .seh_endproc\n"
+      "#endif\n"
+      ".endm\n"
+      "misaligned_call BridgeMisalignedInvoke BridgeInvoke\n"
+      "misaligned_call BridgeMisalignedLeaf BridgeLeaf\n"
+      "#endif\n"))
+
+  ;; Read the thread context, take C export addresses, and exercise ABI checks.
+  (def probe-source () -> str
+    (cat
+      ".text\n"
+      (alignment-probes)
+      ".globl BridgeThreadContext\n"
+      "BridgeThreadContext:\n"
+      "#if defined(_WIN64)\n"
+      "    movq %r15, %rax\n"
+      "#elif defined(__x86_64__)\n"
+      "    movq %gs:0, %rax\n"
+      "#elif defined(__aarch64__)\n"
+      "    mov x0, x28\n"
+      "#else\n"
+      "#error Unsupported Alien thread context register\n"
+      "#endif\n"
+      "    ret\n"
+      ".macro callback_addr name\n"
+      "    .globl \\name\\()Addr\n"
+      "\\name\\()Addr:\n"
+      "#if defined(__aarch64__)\n"
+      "    adrp x0, \\name\n"
+      "    add x0, x0, :lo12:\\name\n"
+      "#else\n"
+      "    leaq \\name(%rip), %rax\n"
+      "#endif\n"
+      "    ret\n"
+      ".endm\n"
+      "callback_addr BridgeOuter\n"
+      "callback_addr BridgeInner\n"
+      "#ifdef _WIN64\n"
+      "callback_addr ClobberAfterInner\n"
+      ".globl ClobberAfterInner\n"
+      ".seh_proc ClobberAfterInner\n"
+      "ClobberAfterInner:\n"
+      "    subq $40, %rsp\n"
+      "    .seh_stackalloc 40\n"
+      "    .seh_endprologue\n"
+      "    movq %rdx, 32(%rsp)\n"
+      "    call BridgeInner\n"
+      "    cmpq $3, 32(%rsp)\n"
+      "    jne 1f\n"
+      "    xorq $1, %r12\n"
+      "    jmp 2f\n"
+      "1:\n"
+      "    movq %xmm15, %xmm15\n"
+      "2:\n"
+      "    addq $40, %rsp\n"
+      "    ret\n"
+      ".seh_endproc\n"
+      "\n"
+      "/* Judge the Alien-to-C entry before a C prologue can adjust the stack.\n"
+      " * All four home slots belong to the callee. Leave the stack arguments intact. */\n"
+      ".globl Bridge12\n"
+      "Bridge12:\n"
+      "    movq %rsp, %rax\n"
+      "    andl $15, %eax\n"
+      "    cmpl $8, %eax\n"
+      "    jne 1f\n"
+      "    movq $-71, 8(%rsp)\n"
+      "    movq $-72, 16(%rsp)\n"
+      "    movq $-73, 24(%rsp)\n"
+      "    movq $-74, 32(%rsp)\n"
+      "    jmp BridgeSum12\n"
+      "1:\n"
+      "    movq $-202, %rax\n"
+      "    ret\n"
+      "#else\n.section .note.GNU-stack,\"\",%progbits\n#endif\n")))
