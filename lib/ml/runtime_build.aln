@@ -410,6 +410,19 @@
   (def- msl-selector-p ((only str)) -> bool
     (or (equal only "metal-msl") (equal only "ptx-msl") (equal only "shaders") (equal only "all") (fx= (len only) 0)))
 
+  ;; Returns the physical path of repo-root/ext/ml/build when it is a real non-symlink dir distinct from ptx-dir
+  ;; and repo-root's leaf builder supports --seed-dir (keeps older --base-repo checkouts working).
+  (def- default-leaf-seed-dir ((repo-root str) (ptx-dir str)) -> (? str) (!fs-ro !exec)
+    (let* ((ext-d (sh/path-join repo-root "ext"))
+           (ml-d (sh/path-join ext-d "ml"))
+           (src-raw (sh/path-join ml-d "build"))
+           (bldr (sh/path-join ml-d "kernels/build_fs_leaf_obj.aln")))
+      (if (and (real-dir-p ext-d) (real-dir-p ml-d) (real-dir-p src-raw)
+               (sh/file-p bldr) (s/contains (read-file bldr) "--seed-dir"))
+        (let ((src-dir (canon-dir-posix src-raw)))
+          (if (and (stringp src-dir) (not (equal (str src-dir) ptx-dir))) src-dir nil))
+        nil)))
+
   ;; Emits Pure-Alien PTX overlays and/or freestanding W2/W4 leaf objects into an existing non-symlink directory out-dir.
   ;; Callers union several single-batch leaf-only selectors, so those never carry the CPU leaves; "w2", "w2+w4" and every
   ;; PTX/SPIR-V/MSL selection append the cached W1C CPU leaf flags (1 guard + the leaf objects) exactly once.
@@ -430,7 +443,11 @@
              (let* ((rlib (sh/path-join repo-root "lib"))
                     (lib-dir (if (sh/dir-p rlib) rlib "lib"))
                     (mode (cond (leaf-only-p only) ((shader-only-p only) "w2") (t "w2+w4")))
-                    (bargs (list (if w4-only "--batch" "--batch-w2") mode "--repo-root" repo-root "--out-dir" ptx-dir))
+                    (seed-d (default-leaf-seed-dir repo-root ptx-dir))
+                    (seed-args (if (stringp seed-d) (list "--seed-dir" (str seed-d)) nil))
+                    (bargs (append (list (if w4-only "--batch" "--batch-w2") mode
+                                         "--repo-root" repo-root "--out-dir" ptx-dir)
+                                   seed-args))
                     (lf (run-leaf-builder repo-root (str ar) lib-dir ptx-dir bargs "ML leaves")))
                (if (not (eq (car lf) 'ok))
                  lf
@@ -458,10 +475,13 @@
                           ((not (overlay-headers-regular-p ptx-dir (sys-readdir ptx-dir)))
                            (cons 'err (cat "emit-ptx-overlays: symlinked or non-regular overlay header in " ptx-dir)))
                           (t
-                           (let* ((lo (if (null spv-o) (cons 'ok nil)
+                           (let* ((spv-rel "ext/ml/kernels/emit_vision_mods/vulkan_spirv_leaves.aln")
+                                  (spv-src (sh/path-join repo-root spv-rel))
+                                  (lo (if (null spv-o) (cons 'ok nil)
                                         (run-leaf-builder repo-root (str ar) lib-dir ptx-dir
-                                          (list "--src" (sh/path-join repo-root "ext/ml/kernels/emit_vision_mods/vulkan_spirv_leaves.aln")
-                                                "--quoted-def" "xa-vulkan-spirv-leaves-src" "--out" (str spv-o))
+                                          (append (list "--src" spv-src "--quoted-def" "xa-vulkan-spirv-leaves-src"
+                                                        "--out" (str spv-o))
+                                                  seed-args)
                                           "vulkan_spirv_leaves.o")))
                                   ;; Only a generated-MSL overlay on Darwin links the C1 leaves of ext/ml/rt_metal_ops.m.
                                   (mtl (cond ((not (eq (car lo) 'ok)) lo)

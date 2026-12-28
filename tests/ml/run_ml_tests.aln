@@ -3158,6 +3158,7 @@
              ("Jagged attention verb call frames against C reference traces (m18_jagged_frames)" "ffi/cuda_leaves" "m18_jagged_frames_fs_test" ok)
              ("Wave 8B CUDA Core freestanding Typed Alien-S leaves (m18_w8b_cuda_core_fs_test)" "runtime_leaves" "m18_w8b_cuda_core_fs_test" ok)
              ("Wave 8A freestanding Typed Alien-S cuBLAS/cuBLASLt/FP8/FP4 leaves (m18_w8a_cublas_fs_test)" "runtime_leaves" "m18_w8a_cublas_fs_test" ok)
+             ("Leaf --seed-dir cache tests (m18_leaf_seed_cache_test)" "runtime_leaves" "m18_leaf_seed_cache_test" ok)
              ("CUDA Graph capture, PTX audit and strided-copy bounds (m9_cgraph_ptx_audit_test)" "gpu" "m9_cgraph_ptx_audit_test" ok)
              ("Wave 8C Distributed Suite freestanding Typed Alien-S leaves (m18_w8c_dist_suite_fs_test)" "runtime_leaves" "m18_w8c_dist_suite_fs_test" ok)
              ("SHM DMA driver-call and reducer programs: golden traces and planted faults (m18_bd2)" "runtime_leaves" "m18_bd2_dma_ops_fs_test" ok)
