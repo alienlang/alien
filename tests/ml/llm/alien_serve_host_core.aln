@@ -935,6 +935,51 @@
     (hh/as-ffi-destroy h)
     (hh/chk! (hh/mock-leak-free?) "TP=2 graphs=1 destroy leaks nothing")))
 
+;; Strict mock driver calls that no engine makes in the shape these checks need.
+(extern-c cu-ctx-retain "cuDevicePrimaryCtxRetain" ((out c-ptr) (d i32)) -> i32)
+(extern-c cu-ctx-release "cuDevicePrimaryCtxRelease_v2" ((d i32)) -> i32)
+(extern-c cu-ctx-set "cuCtxSetCurrent" ((c u64)) -> i32)
+(extern-c cu-lib-load "cuLibraryLoadData" ((lib c-ptr) (code c-str) (jo i32) (jv u64) (nj u64) (lo i32) (lv u64) (nl u64)) -> i32)
+(extern-c cu-get-kernel "cuLibraryGetKernel" ((k c-ptr) (lib u64) (name c-str)) -> i32)
+(extern-c cu-launch "cuLaunchKernel" ((k u64) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (s u64) (pp c-ptr) (ex u64)) -> i32)
+(extern-c mock-race-frees "mock_race_frees" ((c u64) (host i64) (rounds i64)) -> i64)
+
+;; Launches kernels k0, k1, ... of library lib and checks that each returns its code in want. pp is a parameter array.
+(def- check-smem-launches ((lib int) (pp int) (want (list i64)) (i i64)) -> i64 (!io !ffi)
+  (if (null want) i
+    (let ((name (cat "k" (str i))))
+      (hh/chk! (fx= (cu-get-kernel pp lib name) 0) (cat "mock finds kernel " name))
+      (hh/chk! (fx= (cu-launch (ffi-read-u64 pp 0) 1 1 1 1 1 1 0 0 pp 0) (car want))
+               (cat "mock shared-memory limit, launch of " name))
+      (check-smem-launches lib pp (cdr want) (fx+ i 1)))))
+
+;; PTX entry NAME with one static shared array of `size` bytes, spelled as given (blanks included).
+(def- smem-entry ((name str) (size str)) -> str
+  (cat ".visible .entry " name "(\n.param .u64 p_a\n)\n{\n.shared .align 4 .b8 sm[" size "];\nret;\n}\n"))
+
+;; The mock driver itself: blanks before a `.shared` array size still count against the 49152-byte limit, and concurrent
+;; frees of one buffer succeed once. Memcheck also checks here that threads exiting with a pushed context leak nothing.
+(def- test-mock-driver () -> i64 (!io !ffi)
+  (let ((buf (hh/c-calloc 16 8)))
+    (hh/chk! (fx= (cu-ctx-retain buf 0) 0) "mock context retain")
+    (let ((ctx (ffi-read-u64 buf 0)))
+      (cu-ctx-set ctx)
+      (hh/chk! (fx= (cu-lib-load buf (cat (smem-entry "k0" "49152") (smem-entry "k1" " 49152") (smem-entry "k2" "50000")
+                                          (smem-entry "k3" " 50000") (smem-entry "k4" " \t 50000 ")
+                                          (smem-entry "k5" "\n50000") (smem-entry "k6" "\n49152")
+                                          (smem-entry "k7" "+50000") (smem-entry "k8" "N")
+                                          ;; Two arrays with a scalar and an address operand between them, then an array without a size.
+                                          (smem-entry "k9" "16];\n.shared .align 4 .u32 bad;\nst.shared.u32 [%r1], 0;\n.shared .align 4 .b8 sn[49128")
+                                          (smem-entry "k10" "16];\n.shared .align 4 .u32 bad;\nst.shared.u32 [%r1], 0;\n.shared .align 4 .b8 sn[49129")
+                                          (smem-entry "k11" "49152];\n.extern .shared .align 4 .b8 dyn[")) 0 0 0 0 0 0) 0) "mock library load")
+      (check-smem-launches (ffi-read-u64 buf 0) buf (list 0 0 1 1 1 1 0 1 1 0 1 0) 0)
+      (hh/chk! (fx= (mock-race-frees ctx 0 2000) 1) "concurrent cuMemFree of one buffer succeeds once")
+      (hh/chk! (fx= (mock-race-frees ctx 1 20000) 1) "concurrent cuMemFreeHost of one buffer succeeds once")
+      (cu-ctx-set 0)
+      (cu-ctx-release 0)
+      (hh/c-free buf)
+      (hh/chk! (hh/mock-leak-free?) "mock driver checks leak nothing"))))
+
 ;; Entrypoint: alien_serve_host_core <tmp-base-dir> <desc-offsets-file>
 (def main () -> i64 (!io !ffi !fs-ro)
   (let* ((av (sys-argv))
@@ -954,5 +999,6 @@
     (test-real-qwen3 base)
     (test-real-kv-bounds base)
     (test-wave3-fsm-and-spec base)
-    (print "[PASS] alien_serve_host_test: public-ABI host validation against libalien_serve_cuda.so (create args, FFI 64-bit bounds, slot_bad (-16), launch / descriptor invariants, diagnostics, config.json + safetensors, Llama-3.1 / Qwen3 geometry + KV sizing, AlienFSM + spec validation) passed!")
+    (test-mock-driver)
+    (print "[PASS] alien_serve_host_test: public-ABI host validation against libalien_serve_cuda.so (create args, FFI 64-bit bounds, slot_bad (-16), launch / descriptor invariants, diagnostics, config.json + safetensors, Llama-3.1 / Qwen3 geometry + KV sizing, AlienFSM + spec validation, mock driver shared-memory limit + concurrent frees) passed!")
     0))

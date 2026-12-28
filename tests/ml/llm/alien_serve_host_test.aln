@@ -51,23 +51,28 @@
        "P(16,spec_draft_tokens);P(17,sample_top_k);P(18,is_pure_decode);P(20,sample_top_p);P(21,sample_temp);\n"
        "return offsetof(AsStepResult,sampled_tokens)==4 && offsetof(AsStepDesc,spec_draft_probs)==76 ? 0 : 1;}\n"))
 
-;; Builds the mock driver, the descriptor-offset table and the host suite binary in dir; returns the binary path.
-(def- build-suite! ((dir str) (so str) (alien str) (cc str)) -> str (!io !fs !exec)
-  (let ((mock-c (sh/path-join dir "libcuda_mock.c")) (mock-so (sh/path-join dir "libcuda.so.1"))
+;; A failed mock build must raise and leave no libcuda.so.1 of an earlier build in dir.
+(def- check-failed-build! ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((so (sh/path-join dir "libcuda.so.1")))
+    (write-file so "stale")
+    (let ((r (xa-try (lambda () (mlc/build-mock-libcuda! "/bin/false" dir)))))
+      (if (and (not (eq (at r 0) 'ok)) (null (sys-lstat so)))
+        (progn (print "[PASS] a failed mock driver build leaves no stale libcuda.so.1") 0)
+        (error "alien_serve_host_test FAILED: a failed mock driver build left a stale libcuda.so.1")))))
+
+;; Builds the mock driver, its thread checks, the descriptor-offset table and the host suite binary in dir; returns the binary path.
+(def- build-suite! ((dir str) (so str) (alien str) (cc str)) -> str (!io !fs !fs-ro !exec)
+  (let ((mock-so (mlc/build-mock-libcuda! alien dir))
         (off-c (sh/path-join dir "desc_off.c")) (off-bin (sh/path-join dir "desc_off"))
         (core-o (sh/path-join dir "host_core.o")) (exe (sh/path-join dir "alien_serve_host_test")))
-    (write-file mock-c (mlc/mock-libcuda-src))
-    (run-ok! "build strict mock libcuda.so.1" nil
-      (list cc "-shared" "-fPIC" "-O2" "-Wall" "-Wextra" "-Werror" "-Wl,-soname,libcuda.so.1" mock-c
-            "-lm" "-lpthread" "-ldl" "-o" mock-so))
     (write-file off-c (offsets-probe-src))
     (run-ok! "build AsStepDesc offset probe" nil (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml/serve" off-c "-o" off-bin))
     (write-file (sh/path-join dir "desc_offsets.txt") (run-ok! "run AsStepDesc offset probe" nil (list off-bin)))
     (run-ok! "build host_core.o" nil
       (list alien "--lib-dir" "lib" "--caps" "ffi,io,fs-ro" "-O2" "--file" "tests/ml/llm/alien_serve_host_core.aln" "--out-obj" core-o))
     (run-ok! "link alien_serve_host_test" nil
-      (list cc "-O2" core-o so mock-so (cat "-Wl,-rpath," (sh/dirname so)) (cat "-Wl,-rpath," dir)
-            "-lpthread" "-ldl" "-lm" "-o" exe))
+      (append (list cc "-O2" core-o) (mlc/build-thread-check! alien dir)
+              (list so mock-so (cat "-Wl,-rpath," (sh/dirname so)) (cat "-Wl,-rpath," dir) "-lpthread" "-ldl" "-lm" "-o" exe)))
     exe))
 
 ;; Runs the suite natively and under Valgrind Memcheck (fail closed on any error or definite / indirect leak).
@@ -106,6 +111,7 @@
                         (list "make" "-C" "ext/ml/serve" (cat "BUILD_DIR=" (sh/path-join dir "lib")) "CUDA_LIBS=" "lib"))
                       (sh/path-join dir "lib/libalien_serve_cuda.so")))))
           (check-dso! so)
+          (check-failed-build! dir)
           (run-suite! dir (build-suite! dir so alien cc))
           (print "ALIEN_SERVE_HOST_TEST_OK")
           0)))))
