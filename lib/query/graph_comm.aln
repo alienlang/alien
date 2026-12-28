@@ -1250,17 +1250,38 @@
   ;; Holds read-only CSR and normalized strengths (d[u]/total) so inner Louvain loops avoid divisions and spills.
   (struct LouvCtx (off i32-vec) (adj i32-vec) (w f64-vec) (d f64-vec) (total f64) (n i64))
 
+  ;; Finds the first offset greater than lo in a validated monotone CSR suffix.
+  (def- offset-upper ((off i32-vec) (lo i64) (left i64) (right i64)) -> i64
+    (if (fx>= left right) left
+      (let ((mid (fxshr (fx+ left right) 1)))
+        (if (fx<= (i32-vec-ref off mid) lo)
+          (offset-upper off lo (fx+ mid 1) right)
+          (offset-upper off lo left mid)))))
+
+  ;; Skips empty rows, using binary search only after observing at least 256 equal offsets.
+  ;; Returns n when the suffix is empty, the next nonempty row when the probe matches lo,
+  ;; or u + 1 (which may still be empty) otherwise.
+  (def- after-empty ((off i32-vec) (u i64) (n i64) (lo i64)) -> i64
+    (let ((probe (if (fx< (fx+ u 256) n) (fx+ u 256) n)))
+      (if (fx= (i32-vec-ref off probe) lo)
+        (if (fx= (i32-vec-ref off n) lo) n
+          (fx- (offset-upper off lo (fx+ probe 1) n) 1))
+        (fx+ u 1))))
+
   ;; Computes maximum vertex degree in an unweighted CSR in one sequential pass over offsets.
   (def- max-deg-off ((off i32-vec) (u i64) (n i64) (lo i64) (md i64)) -> i64
     (if (fx>= u n) md
       (let* ((hi (i32-vec-ref off (fx+ u 1))) (d (fx- hi lo)))
-        (max-deg-off off (fx+ u 1) n hi (if (fx> d md) d md)))))
+        (max-deg-off off (if (fx= d 0) (after-empty off u n hi) (fx+ u 1))
+          n hi (if (fx> d md) d md)))))
 
-  ;; Initializes packed vc[0..n) = deg[u] = off[u+1] - off[u] for integer unweighted Louvain sweeps.
+  ;; Initializes zero-filled packed vc[0..n) = deg[u] = off[u+1] - off[u] for integer unweighted Louvain sweeps.
   (def- init-vc-deg ((vc !i32-vec) (off i32-vec) (u i64) (n i64) (lo i64)) -> !i32-vec
     (if (fx>= u n) vc
       (let ((hi (i32-vec-ref off (fx+ u 1))))
-        (init-vc-deg (i32-vec-set vc u (fx- hi lo)) off (fx+ u 1) n hi))))
+        (if (fx= hi lo)
+          (init-vc-deg vc off (after-empty off u n lo) n lo)
+          (init-vc-deg (i32-vec-set vc u (fx- hi lo)) off (fx+ u 1) n hi)))))
 
   ;; Computes an exact, division-free power-of-two floor lower bound g >> ceil(log2(du)) <= floor(g / du).
   (def- shift-margin ((g i64) (du i64)) -> i64
@@ -1492,7 +1513,8 @@
         (let* ((off (uctx-off ctx)) (adj (uctx-adj ctx)) (tot (uctx-tot ctx))
                (lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))) (du (fx- hi lo)))
           (if (fx= du 0)
-            (sweep-u ctx (fx+ u 1) sw-rem mv phase drift labels vol tc
+            (sweep-u ctx (if (fx= phase 0) (after-empty off u n lo) (fx+ u 1))
+              sw-rem mv phase drift labels vol tc
               (if (fx= phase 0) safe (i32-vec-set safe u 2147483647)))
             (let* ((own (i32-vec-ref labels u))
                    (m0 (fx- (len tc) 2))
@@ -1833,13 +1855,15 @@
                vol)
              cnt1)))
         (t
-         (let* ((u1 (fx+ u 1)) (n (uctx-n ctx)) (done (fx>= u1 n))
+         (let* ((off (uctx-off ctx)) (n (uctx-n ctx))
+                (u1 (if (fx= (i32-vec-ref off u) end) (after-empty off u n end) (fx+ u 1)))
+                (done (fx>= u1 n))
                 (sw (fxshr usm 27)) (mv (fxand (fxshr usm 26) 1)))
            (if (and done (not (and (fx= mv 1) (fx> sw 1))))
              labels
-             (let* ((off (uctx-off ctx)) (nu (if done 0 u1))
+             (let* ((nu (if done 0 u1))
                     (lo (i32-vec-ref off nu)) (hi (i32-vec-ref off (fx+ nu 1)))
-                    (usm1 (if done (fxshl (fx- sw 1) 27) (fx+ usm 1))))
+                    (usm1 (if done (fxshl (fx- sw 1) 27) (fx+ usm (fx- nu u)))))
                (sweep-u-split ctx usm1 (fxor (fxshl lo 26) hi)
                  (if (fx= lo hi) 0 (fxshl (i32-vec-ref labels nu) 26)) 0 labels touched vol cnt))))))))
 
@@ -1907,7 +1931,9 @@
         (bind ((a i32-vec) (k i64))
           (if refine (connect off adj labels n)
             (compact labels 0 n 0 (i32-vec-make n 0) (i32-vec-make n -1)))
-          (let* ((old (community-labels prev)) (all (compose old a 0 (len old) (i32-vec-make (len old) 0))))
+          ;; The root partition starts with identity labels, so its composition is already a.
+          (let* ((old (community-labels prev))
+                 (all (if (eq g root) a (compose old a 0 (len old) (i32-vec-make (len old) 0)))))
             ;; On unweighted root with contraction (1 < k < n, remaining > 1), build quotient once and read exact integer
             ;; internal-arc count from its diagonal self-loops (eliminates redundant 320k-arc internal-unit pass!).
             (if (and (eq g root) (fx= (len w) 0) (fx> k 1) (fx< k n) (fx> remaining 1))
