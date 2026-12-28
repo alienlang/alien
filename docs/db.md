@@ -40,7 +40,7 @@ For full architectural rationale, binary format layouts, and formal proof tables
 - `lib/db/` has 64 modules (50 at the top level, 14 in `embed_mods/` and `acr_mods/` topic folders) and one distributed helper (41,768 lines total). All compile with `--strict-types -O2`.
   - 27 core and lite modules.
   - 37 opt-in modules.
-- `lib/db_mobile/` has 61 mobile storage modules (46,567 lines).
+- `lib/db_mobile/` has 68 mobile storage modules (48,468 lines).
 - AlienDB executes AlienQL. It renders SQL for export only.
 
 <blockquote>
@@ -57,12 +57,12 @@ For full architectural rationale, binary format layouts, and formal proof tables
 
 <blockquote>
 
-**`OPT-IN`: 37 extensions and 61 [`lib/db_mobile/`](../lib/db_mobile/) modules**
+**`OPT-IN`: 37 extensions and 68 [`lib/db_mobile/`](../lib/db_mobile/) modules**
 
 Linked only when imported (opt-in modules import core, never the reverse):
 
 - **Edge:** `embed_wasm_wal` (`ADBW` v3 binary snapshots), `embed_wasm`, `embed_wasm_host_rows`
-- **Mobile storage (`lib/db_mobile/`):** `ADMN` v1 manifests, `ADMS` v1/v2 (64 KiB lazy block-CRC) segments, R2 `ext-bytes` POSIX `mmap` zero-copy `ADRS` v2, `ADMF`/`ADMD`, & `ADMH` v1 HNSW vector views, `ADMQ`/`ADMR` v1 codecs, crash recovery, Merkle/ADMC v1 sync, BM25 search, end-to-end opt-in `ADME` v1 encryption with online DEK rotation, opt-in SQL join/migration adapter & admission control (`61` modules)
+- **Mobile storage (`lib/db_mobile/`):** `ADMN` v1 manifests, `ADMS` v1/v2 (64 KiB lazy block-CRC) segments, R2 `ext-bytes` POSIX `mmap` zero-copy `ADRS` v2, `ADMF`/`ADMD`, & `ADMH` v1 HNSW vector views, `ADMQ`/`ADMR` v1 codecs, crash recovery, Merkle/ADMC v1 sync, BM25 search, end-to-end opt-in `ADME` v1 encryption with online DEK rotation, opt-in SQL join/migration adapter & admission control (`68` modules)
 - **Storage:** `pager_vacuum`, `backup_enc` (`ADBE` v1), `vector_1m_io`
 - **HTAP:** `dw_dist_htap`, `dw_htap_delta`, `dw_live_bridge`, `dw_bridge`
 - **Cluster (`11` ACR modules):** `ALNR`, Raft, 2PC, distributed AQL/joins, change streams, mTLS

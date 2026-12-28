@@ -15,7 +15,6 @@
     full-step-msg full-step-raw full-step-raw-budget)
 
   (import result :as res)
-  (import db.types :as dbt)
   (import db_mobile.proto :as pr)
   (import db_mobile.segment :as sg)
   (import db_mobile.codec :as cd)
