@@ -34,24 +34,27 @@
   ;; Fill fresh unique dst[idx..0] backwards from reversed list acc in one zero-alloc pass.
   (def- (fill-rev-vec v) ((acc (list v)) (dst (!vec v)) (idx i64)) -> (vec v)
     (if (fx< idx 0) (let ((done dst)) done) (fill-rev-vec (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
-  ;; Compiled single-branch automaton with flat op/arg arrays, 256-bit class bitmasks, and fast-path metadata.
+  ;; Compiled single-branch automaton with one word per token, class bitmasks, and fast-path metadata.
+  ;; Tokens: 0..255 literal bytes, 256/257 single-byte wildcards, 258+ class ID, -1/-2 stars,
+  ;; -3/-4 the entry/continuation states of '**/'. Nonnegative tokens always consume one byte.
   (struct GlobBranch
-    (ops i64-vec) (args i64-vec) (classes i64-vec) (nstates i64) (kind i64) (lit str)
+    (tokens i32-vec) (classes i32-vec) (nstates i64) (kind i64) (lit str)
     (head-len i64) (tail-len i64) (min-len i64) (slash-count i64)
     (req-byte i64) (req-byte2 i64) (req-class i64)
-    (case-insensitive? bool) (literal-separator? bool)
+    (case-insensitive? bool)
     (head-lit str) (head-b0 i64) (tail-lit str) (tail-last i64)
     (mid-kind i64) (mid-lit str) (mid-lit2 str))
   ;; Compiled glob pattern holding brace-expanded branches, single-branch/fast-mode/word-reject metadata, and limits.
-  ;; fast-mode packs (mode << 3) | flags (bit0=u32-pfx, bit1=u32-sfx, bit2=inline-direct in glob-matches?):
-  ;; modes: 0=generic, 1=u32-pfx, 2=u32-sfx, 3=u16-sfx, 4=u32-pfx+sfx, 5/6=2B/1B-tail-mask, 7=u32-pfx+u16-sfx, 8=exact44,
-  ;; 9=exact-mid5 (head-u32=b0|b1<<8|ri<<16|mln<<24, tail-u32=u32-0), 10=exact-head, 11=exact-tail-ns,
-  ;; 12=1/2-branch 3B sfx (head-u32=s0|s1<<24), 13=2-branch 4B sfx, 14=exact-ht, 15/16=exact-tail4/head4, 17=**/?.EXT, 18=pfx+cls+*+sfx, 19=**/DIR/*.EXT.
+  ;; fast-mode packs (mode << 3) | flags (bit0=u32-pfx, bit1=u32-sfx, bit2=direct dispatch in glob-matches?):
+  ;; modes: 0=generic (or literal if bit2 is set), 1=u32-pfx, 2=u32-sfx, 3=u16-sfx, 4=u32-pfx+sfx,
+  ;; 5/6=2B/1B-tail-mask, 7=u32-pfx+u16-sfx, 8=exact44,
+  ;; 9=exact-mid5 (head-u32=ri|(mln<<8), tail-u32=u32-0), 10=exact-head, 11=exact-tail-ns,
+  ;; 12=1/2-branch 3B sfx, 13=2-branch 4B sfx, 14=exact-ht, 15/16=exact-tail4/head4, 17=**/?.EXT, 18=pfx+cls+*+sfx.
   (struct Glob
     (pattern str) (branches (vec GlobBranch)) (single (? GlobBranch)) (common-pfx str) (common-b0 i64)
     (min-len i64) (tail-lo i64) (tail-hi i64)
     (fast-mode i64) (head-u32 i64) (tail-u32 i64) (tail2-lo i64) (tail2-hi i64)
-    (max-path-bytes i64) (case-insensitive? bool) (literal-separator? bool))
+    (max-path-bytes i64))
   ;; One compiled .gitignore rule with 1-based source line, trimmed rule text, and Git flags.
   (struct IgnoreRule (line i64) (raw-pattern str) (negated? bool) (dir-only? bool) (anchored? bool) (branch GlobBranch))
   ;; Compiled .gitignore rule set storing deduplicated effective rules, total parsed rule count, and path limits.
@@ -130,51 +133,53 @@
                (fx= (fxand (fxor (fxand (fx- w0 16843009) (fxxor w0 -1)) (fxand (fx- w1 16843009) (fxxor w1 -1))) 2155905152) 0)))
             (t (not (or (fx= (byte s 0) 0) (and (fx>= n 2) (fx= (byte s 1) 0)) (and (fx>= n 3) (fx= (byte s 2) 0))))))))
   ;; Allocates an empty 256-bit byte set represented as eight 32-bit fixnum words.
-  (def- cset-new () -> !i64-vec (i64-vec-make 8 0))
+  (def- cset-new () -> !i32-vec (i32-vec-make 8 0))
   ;; Tests whether byte b (0..255) is present in 8-word bitset cs.
-  (def- cset-has ((cs i64-vec) (b i64)) -> bool
-    (not (fx= (fxand (at cs (fxshr b 5)) (fxshl 1 (fxand b 31))) 0)))
+  (def- cset-has ((cs i32-vec) (b i64)) -> bool
+    (not (fx= (fxand (i32-vec-ref cs (fxshr b 5)) (fxshl 1 (fxand b 31))) 0)))
   ;; Tests whether byte b (0..255) is present in class cid inside packed table classes.
-  (def- class-table-has ((classes i64-vec) (cid i64) (b i64)) -> bool
-    (not (fx= (fxand (at classes (fx+ (fxshl cid 3) (fxshr b 5))) (fxshl 1 (fxand b 31))) 0)))
+  (def- class-table-has ((classes i32-vec) (cid i64) (b i64)) -> bool
+    (not (fx= (fxand (i32-vec-ref classes (fx+ (fxshl cid 3) (fxshr b 5))) (fxshl 1 (fxand b 31))) 0)))
   ;; Returns true when class cid inside classes shares at least one byte with 8-word bitset pset.
-  (def- class-intersects-loop ((classes i64-vec) (base i64) (pset i64-vec) (w i64)) -> bool
+  (def- class-intersects-loop ((classes i32-vec) (base i64) (pset i32-vec) (w i64)) -> bool
     (cond ((fx>= w 8) nil)
-          ((not (fx= (fxand (at classes (fx+ base w)) (at pset w)) 0)) t)
+          ((not (fx= (fxand (i32-vec-ref classes (fx+ base w)) (i32-vec-ref pset w)) 0)) t)
           (t (class-intersects-loop classes base pset (fx+ w 1)))))
+  ;; Reinterprets the low 32 bits as a signed lane for the checked i32 setter.
+  (defmacro signed-word (w) `(fx- (fxxor (fxand ,w 4294967295) 2147483648) 2147483648))
   ;; Sets bit b (0..255) in unique 8-word bitset cs.
-  (def- cset-add ((cs !i64-vec) (b i64)) -> !i64-vec
-    (let ((w (fxshr b 5))) (put cs w (fxor (at cs w) (fxshl 1 (fxand b 31))))))
+  (def- cset-add ((cs !i32-vec) (b i64)) -> !i32-vec
+    (let ((w (fxshr b 5))) (i32-vec-set cs w (fxor (i32-vec-ref cs w) (signed-word (fxshl 1 (fxand b 31)))))))
   ;; Clears bit b (0..255) in unique 8-word bitset cs.
-  (def- cset-clear ((cs !i64-vec) (b i64)) -> !i64-vec
-    (let ((w (fxshr b 5))) (put cs w (fxand (at cs w) (fxxor (fxshl 1 (fxand b 31)) 4294967295)))))
+  (def- cset-clear ((cs !i32-vec) (b i64)) -> !i32-vec
+    (let ((w (fxshr b 5))) (i32-vec-set cs w (fxand (i32-vec-ref cs w) (fxxor (signed-word (fxshl 1 (fxand b 31))) -1)))))
   ;; Sets all bytes in inclusive range [lo, hi] in unique bitset cs, one word mask per 32-byte word the range
   ;; touches (at most eight), so POSIX classes and ranges such as [a-z] don't pay a read-modify-write per bit.
-  (def- cset-add-range ((cs !i64-vec) (lo i64) (hi i64)) -> !i64-vec
+  (def- cset-add-range ((cs !i32-vec) (lo i64) (hi i64)) -> !i32-vec
     (if (fx> lo hi) cs
       (let* ((w (fxshr lo 5)) (next (fxshl (fx+ w 1) 5))
              (end (if (fx< hi next) hi (fx- next 1)))
              (mask (fxand (fx- (fxshl 1 (fx+ (fxand end 31) 1)) 1)
                           (fxxor (fx- (fxshl 1 (fxand lo 31)) 1) 4294967295))))
-        (cset-add-range (i64-vec-set cs w (fxor (i64-vec-ref cs w) mask)) next hi))))
+        (cset-add-range (i32-vec-set cs w (fxor (i32-vec-ref cs w) (signed-word mask))) next hi))))
   ;; Sets ascii-lower(ch) for every byte ch in inclusive range [lo, hi] (Git WM_CASEFOLD range). Lowering
   ;; moves only A..Z, to a..z, so the image is three ranges at most and an empty one adds nothing.
-  (def- cset-add-range-lower ((cs !i64-vec) (lo i64) (hi i64)) -> !i64-vec
+  (def- cset-add-range-lower ((cs !i32-vec) (lo i64) (hi i64)) -> !i32-vec
     (cset-add-range
       (cset-add-range (cset-add-range cs lo (if (fx< hi 64) hi 64))
                       (fx+ (if (fx> lo 65) lo 65) 32) (fx+ (if (fx< hi 90) hi 90) 32))
       (if (fx> lo 91) lo 91) hi))
   ;; Unions words w..7 of bitset src into unique bitset dst.
-  (def- cset-union-loop ((dst !i64-vec) (src i64-vec) (w i64)) -> !i64-vec
-    (if (fx>= w 8) dst (cset-union-loop (put dst w (fxor (at dst w) (at src w))) src (fx+ w 1))))
+  (def- cset-union-loop ((dst !i32-vec) (src i32-vec) (w i64)) -> !i32-vec
+    (if (fx>= w 8) dst (cset-union-loop (i32-vec-set dst w (fxor (i32-vec-ref dst w) (i32-vec-ref src w))) src (fx+ w 1))))
   ;; Complements all 256 bits across words w..7 of unique bitset cs.
-  (def- cset-negate-loop ((cs !i64-vec) (w i64)) -> !i64-vec
-    (if (fx>= w 8) cs (cset-negate-loop (put cs w (fxxor (at cs w) 4294967295)) (fx+ w 1))))
+  (def- cset-negate-loop ((cs !i32-vec) (w i64)) -> !i32-vec
+    (if (fx>= w 8) cs (cset-negate-loop (i32-vec-set cs w (fxxor (i32-vec-ref cs w) -1)) (fx+ w 1))))
   ;; Closes unique bitset cs under ASCII case folding. A..Z are bits 1..26 of word 2 and a..z the same bits
   ;; of word 3, so either word's letters unioned into both is the whole closure.
-  (def- cset-fold ((cs !i64-vec)) -> !i64-vec
-    (let* ((w2 (i64-vec-ref cs 2)) (w3 (i64-vec-ref cs 3)) (letters (fxand (fxor w2 w3) 134217726)))
-      (i64-vec-set (i64-vec-set cs 2 (fxor w2 letters)) 3 (fxor w3 letters))))
+  (def- cset-fold ((cs !i32-vec)) -> !i32-vec
+    (let* ((w2 (i32-vec-ref cs 2)) (w3 (i32-vec-ref cs 3)) (letters (fxand (fxor w2 w3) 134217726)))
+      (i32-vec-set (i32-vec-set cs 2 (fxor w2 letters)) 3 (fxor w3 letters))))
   ;; Maps one of the 12 POSIX character class names to an integer id 0..11, or -1 if unknown.
   (def- posix-class-id ((name str)) -> i64
     (cond ((equal name "alnum") 0) ((equal name "alpha") 1) ((equal name "blank") 2)
@@ -182,7 +187,7 @@
           ((equal name "lower") 6) ((equal name "print") 7) ((equal name "punct") 8)
           ((equal name "space") 9) ((equal name "upper") 10) ((equal name "xdigit") 11) (t -1)))
   ;; Adds the bytes of POSIX character class cid (0..11) into unique bitset cs.
-  (def- cset-add-posix-id ((cs !i64-vec) (cid i64)) -> !i64-vec
+  (def- cset-add-posix-id ((cs !i32-vec) (cid i64)) -> !i32-vec
     (case cid
       (0 (cset-add-range (cset-add-range (cset-add-range cs 48 57) 65 90) 97 122))
       (1 (cset-add-range (cset-add-range cs 65 90) 97 122))
@@ -197,9 +202,9 @@
       (10 (cset-add-range cs 65 90))
       (else (cset-add-range (cset-add-range (cset-add-range cs 48 57) 65 70) 97 102))))
   ;; Adds POSIX class cid into cs; in Git WM_CASEFOLD mode folds only the POSIX class bits.
-  (def- cset-add-posix-mode ((cs !i64-vec) (cid i64) (icase bool) (strict? bool)) -> !i64-vec
+  (def- cset-add-posix-mode ((cs !i32-vec) (cid i64) (icase bool) (strict? bool)) -> !i32-vec
     (if (and icase (not strict?))
-      (let (((tmp !i64-vec) (cset-fold (cset-add-posix-id (cset-new) cid)))) (cset-union-loop cs tmp 0))
+      (let (((tmp !i32-vec) (cset-fold (cset-add-posix-id (cset-new) cid)))) (cset-union-loop cs tmp 0))
       (cset-add-posix-id cs cid)))
   ;; Scans forward from k inside pat[..n) for ":]" before hitting ']', returning colon index or -1.
   (def- find-posix-end ((pat str) (k i64) (n i64)) -> i64
@@ -208,18 +213,18 @@
           ((fx= (byte pat k) 93) -1)
           (t (find-posix-end pat (fx+ k 1) n))))
   ;; Internal outcome of parsing one [...] character class: bitset + next offset or error message.
-  (data ClassRes (ClassOk (bits i64-vec) (next i64)) (ClassErr (msg str)))
+  (data ClassRes (ClassOk (bits i32-vec) (next i64)) (ClassErr (msg str)))
   ;; Finalizes a character class bitset under strict glob or Git WM_CASEFOLD semantics.
-  (def- finalize-class ((cs !i64-vec) (neg bool) (icase bool) (lit-sep bool) (strict? bool)) -> i64-vec
-    (let* (((cs1 !i64-vec) (if (and icase strict?) (cset-fold cs) cs))
-           ((cs2 !i64-vec) (if neg (cset-negate-loop cs1 0) cs1))
-           ((cs3 !i64-vec) (if lit-sep (cset-clear cs2 47) cs2)))
+  (def- finalize-class ((cs !i32-vec) (neg bool) (icase bool) (lit-sep bool) (strict? bool)) -> i32-vec
+    (let* (((cs1 !i32-vec) (if (and icase strict?) (cset-fold cs) cs))
+           ((cs2 !i32-vec) (if neg (cset-negate-loop cs1 0) cs1))
+           ((cs3 !i32-vec) (if lit-sep (cset-clear cs2 47) cs2)))
       cs3))
   ;; Adds inclusive range [lo, hi] to cs using Git WM_CASEFOLD lowering when icase and not strict?.
-  (def- add-class-range ((cs !i64-vec) (lo i64) (hi i64) (icase bool) (strict? bool)) -> !i64-vec
+  (def- add-class-range ((cs !i32-vec) (lo i64) (hi i64) (icase bool) (strict? bool)) -> !i32-vec
     (if (and icase (not strict?)) (cset-add-range-lower cs lo hi) (cset-add-range cs lo hi)))
   ;; Parses the interior of a [...] class starting at i (after '[' and optional '!'/'^').
-  (def- parse-class-loop ((pat str) (i i64) (n i64) (cs !i64-vec)
+  (def- parse-class-loop ((pat str) (i i64) (n i64) (cs !i32-vec)
                           (first? bool) (has-prev? bool) (prev-ch i64)
                           (neg bool) (icase bool) (lit-sep bool) (strict? bool)) -> ClassRes
     (if (fx>= i n) (ClassErr "unclosed character class")
@@ -370,202 +375,185 @@
                       ((fx= c 125) (BraceOk (reverse alts2) len2 (fx+ next-i 1)))
                       (t (BraceErr "unclosed '{'"))))))))))
 
-  ;; Expands bounded braces in pat when max-braces > 0, returning a list of branch patterns.
-  (def- expand-braces ((pat str) (max-pat i64) (max-braces i64)) -> (res/Result (list str) str)
-    (if (or (fx<= max-braces 0) (not (has-brace? pat))) (res/Ok (list pat))
-      (match (brace-seq-loop pat 0 (len pat) 0 max-pat max-braces (list "") 1)
-        ((BraceErr m) (res/Err m)) ((BraceOk items _cnt _end) (res/Ok items)))))
-
   ;; Counts consecutive '*' bytes starting at i in pat[..n).
   (def- count-stars ((pat str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (fx= (byte pat i) 42)) (count-stars pat (fx+ i 1) n) i))
 
-  ;; Internal compiler accumulator holding reversed ops, args, class bitsets, and flags.
+  ;; Tokenization keeps reversed tokens and class sets. Flags indicate nonliteral, any-star and globstar/slash.
   (data CompRes
-    (CompOk (ops-rev (list i64)) (args-rev (list i64)) (cls-rev (list i64-vec))
-            (nstates i64) (ncls i64) (has-nonlit bool) (has-star-any bool) (has-gs bool)
-            (min-len i64) (slash-cnt i64))
+    (CompOk (tok-rev (list i64)) (cls-rev (list i32-vec))
+            (nstates i64) (ncls i64) (flags i64) (min-len i64) (slash-cnt i64))
     (CompErr (msg str)))
 
-  ;; Compiles pat[i..n) into a flat token stream while collapsing redundant '*' and '**/'.
+  ;; Compiles pat[i..n), collapsing redundant stars and sharing the literal/escaped-byte path.
   (def- compile-tokens-loop ((pat str) (i i64) (n i64) (icase bool) (lit-sep bool) (strict? bool)
-                             (ops-rev (list i64)) (args-rev (list i64)) (cls-rev (list i64-vec))
-                             (ns i64) (nc i64) (last-op i64)
-                             (has-nl bool) (has-sa bool) (has-gs bool) (min-l i64) (scnt i64)) -> CompRes
-    (if (fx>= i n) (CompOk ops-rev args-rev cls-rev ns nc has-nl has-sa has-gs min-l scnt)
+                             (tok-rev (list i64)) (cls-rev (list i32-vec))
+                             (ns i64) (nc i64) (flags i64) (min-l i64) (scnt i64)) -> CompRes
+    (if (fx>= i n) (CompOk tok-rev cls-rev ns nc flags min-l scnt)
       (let ((c (byte pat i)))
         (cond
-          ((fx= c 92)
-           (if (fx>= (fx+ i 1) n) (CompErr "trailing backslash escape")
-             (let* ((raw-b (byte pat (fx+ i 1))) (b (if (and icase strict?) (ascii-lower raw-b) raw-b)))
-               (compile-tokens-loop pat (fx+ i 2) n icase lit-sep strict?
-                 (cons 0 ops-rev) (cons b args-rev) cls-rev (fx+ ns 1) nc 0 has-nl has-sa has-gs (fx+ min-l 1)
-                 (if (fx= b 47) (fx+ scnt 1) scnt)))))
           ((fx= c 63)
-           (let ((op (if lit-sep 1 2)))
-             (compile-tokens-loop pat (fx+ i 1) n icase lit-sep strict?
-               (cons op ops-rev) (cons 0 args-rev) cls-rev (fx+ ns 1) nc op t has-sa has-gs (fx+ min-l 1) scnt)))
+           (compile-tokens-loop pat (fx+ i 1) n icase lit-sep strict?
+             (cons (if lit-sep 256 257) tok-rev) cls-rev (fx+ ns 1) nc (fxor flags 1) (fx+ min-l 1) scnt))
           ((fx= c 42)
-           (let* ((j (count-stars pat i n)) (star-cnt (fx- j i)))
-             (if (not lit-sep)
-               (if (fx= last-op 5)
-                 (compile-tokens-loop pat j n icase lit-sep strict? ops-rev args-rev cls-rev ns nc last-op t t has-gs min-l scnt)
-                 (compile-tokens-loop pat j n icase lit-sep strict? (cons 5 ops-rev) (cons 0 args-rev) cls-rev (fx+ ns 1) nc 5 t t has-gs min-l scnt))
-               (let ((left-ok (or (fx= i 0) (fx= (byte pat (fx- i 1)) 47)))
-                     (right-end (fx= j n)) (right-slash (and (fx< j n) (fx= (byte pat j) 47)))
-                     (right-esc-slash (and (fx< (fx+ j 1) n) (fx= (byte pat j) 92) (fx= (byte pat (fx+ j 1)) 47))))
-                 (cond
-                   ((and (fx>= star-cnt 2) left-ok (or right-end right-slash right-esc-slash))
-                    (cond
-                      ((or right-end right-esc-slash)
-                       (if (fx= last-op 5)
-                         (compile-tokens-loop pat j n icase lit-sep strict? ops-rev args-rev cls-rev ns nc last-op t t has-gs min-l scnt)
-                         (compile-tokens-loop pat j n icase lit-sep strict? (cons 5 ops-rev) (cons 0 args-rev) cls-rev (fx+ ns 1) nc 5 t t has-gs min-l scnt)))
-                      ((and (fx= (fx+ j 1) n) (or (fx= i 0) (and (fx= ns 2) (fx= last-op 7))))
-                       (compile-tokens-loop pat (fx+ j 1) n icase lit-sep strict? (list 0 5) (list 47 0) cls-rev 2 nc 0 t t t 1 1))
-                      ((fx= last-op 7)
-                       (compile-tokens-loop pat (fx+ j 1) n icase lit-sep strict? ops-rev args-rev cls-rev ns nc last-op t has-sa t min-l scnt))
-                      (t (compile-tokens-loop pat (fx+ j 1) n icase lit-sep strict?
-                           (cons 7 (cons 6 ops-rev)) (cons 0 (cons 0 args-rev)) cls-rev (fx+ ns 2) nc 7 t has-sa t min-l scnt))))
-                   ((fx= last-op 4)
-                    (compile-tokens-loop pat j n icase lit-sep strict? ops-rev args-rev cls-rev ns nc last-op t has-sa has-gs min-l scnt))
-                   (t (compile-tokens-loop pat j n icase lit-sep strict? (cons 4 ops-rev) (cons 0 args-rev) cls-rev (fx+ ns 1) nc 4 t has-sa has-gs min-l scnt)))))))
+           (let* ((j (count-stars pat (fx+ i 1) n)) (last (if (null tok-rev) 0 (car tok-rev)))
+                  (gs? (and lit-sep (fx>= (fx- j i) 2) (or (fx= i 0) (fx= (byte pat (fx- i 1)) 47))))
+                  (slash? (and gs? (fx< j n) (fx= (byte pat j) 47))))
+             (if slash?
+               (cond
+                 ((and (fx= (fx+ j 1) n) (or (fx= i 0) (and (fx= ns 2) (fx= last -4))))
+                  (CompOk (list 47 -2) cls-rev 2 nc 7 1 1))
+                 ((fx= last -4)
+                  (compile-tokens-loop pat (fx+ j 1) n icase lit-sep strict? tok-rev cls-rev ns nc (fxor flags 5) min-l scnt))
+                 (t (compile-tokens-loop pat (fx+ j 1) n icase lit-sep strict?
+                      (cons -4 (cons -3 tok-rev)) cls-rev (fx+ ns 2) nc (fxor flags 5) min-l scnt)))
+               (let* ((any? (or (not lit-sep)
+                               (and gs? (or (fx= j n) (and (fx< (fx+ j 1) n) (fx= (byte pat j) 92) (fx= (byte pat (fx+ j 1)) 47))))))
+                      (tok (if any? -2 -1)) (same? (fx= last tok)))
+                 (compile-tokens-loop pat j n icase lit-sep strict? (if same? tok-rev (cons tok tok-rev)) cls-rev
+                   (if same? ns (fx+ ns 1)) nc (fxor flags (if any? 3 1)) min-l scnt)))))
           ((fx= c 91)
            (match (parse-class pat i n icase lit-sep strict?)
              ((ClassErr m) (CompErr m))
              ((ClassOk bits next-i)
               (compile-tokens-loop pat next-i n icase lit-sep strict?
-                (cons 3 ops-rev) (cons nc args-rev) (cons bits cls-rev) (fx+ ns 1) (fx+ nc 1) 3 t has-sa has-gs (fx+ min-l 1) scnt))))
-          (t (let ((b (if icase (ascii-lower c) c)))
-               (compile-tokens-loop pat (fx+ i 1) n icase lit-sep strict?
-                 (cons 0 ops-rev) (cons b args-rev) cls-rev (fx+ ns 1) nc 0 has-nl has-sa has-gs (fx+ min-l 1)
-                 (if (fx= b 47) (fx+ scnt 1) scnt))))))))
+                (cons (fx+ nc 258) tok-rev) (cons bits cls-rev) (fx+ ns 1) (fx+ nc 1) (fxor flags 1) (fx+ min-l 1) scnt))))
+          (t (let* ((esc? (fx= c 92)) (j (if esc? (fx+ i 1) i)))
+               (if (fx>= j n) (CompErr "trailing backslash escape")
+                 (let* ((raw (if esc? (byte pat j) c)) (b (if (and icase (or strict? (not esc?))) (ascii-lower raw) raw)))
+                   (compile-tokens-loop pat (fx+ j 1) n icase lit-sep strict?
+                     (cons b tok-rev) cls-rev (fx+ ns 1) nc flags (fx+ min-l 1) (if (fx= b 47) (fx+ scnt 1) scnt))))))))))
 
-  ;; Fills an i64-vec backwards from a reversed list of integers.
-  (def- fill-rev-i64 ((xs (list i64)) (idx i64) (v !i64-vec)) -> i64-vec
-    (if (null xs) v (fill-rev-i64 (cdr xs) (fx- idx 1) (put v idx (car xs)))))
+  ;; Fills the compact token vector backwards from the parser's reversed list.
+  (def- fill-rev-tokens ((xs (list i64)) (idx i64) (v !i32-vec)) -> i32-vec
+    (if (fx< idx 0) v (fill-rev-tokens (cdr xs) (fx- idx 1) (i32-vec-set v idx (car xs)))))
 
   ;; Copies the 8 words of one 256-bit class bitset into flat table dst at base offset.
-  (def- copy-class-words ((src i64-vec) (w i64) (base i64) (dst !i64-vec)) -> !i64-vec
-    (if (fx>= w 8) dst (copy-class-words src (fx+ w 1) base (put dst (fx+ base w) (at src w)))))
+  (def- copy-class-words ((src i32-vec) (w i64) (base i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= w 8) dst (copy-class-words src (fx+ w 1) base (i32-vec-set dst (fx+ base w) (i32-vec-ref src w)))))
 
-  ;; Packs a reversed list of 8-word class bitsets into one contiguous flat i64-vec.
-  (def- pack-classes-loop ((cls-rev (list i64-vec)) (cid i64) (dst !i64-vec)) -> i64-vec
+  ;; Packs a reversed list of 8-word class bitsets into one contiguous flat i32-vec.
+  (def- pack-classes-loop ((cls-rev (list i32-vec)) (cid i64) (dst !i32-vec)) -> i32-vec
     (if (null cls-rev) dst (pack-classes-loop (cdr cls-rev) (fx- cid 1) (copy-class-words (car cls-rev) 0 (fxshl cid 3) dst))))
 
-  ;; Builds a string from OP-LIT arg bytes ops[i..end).
-  (def- build-lit-slice ((args i64-vec) (i i64) (end i64) (sb !strbuf)) -> str
-    (if (fx>= i end) (strbuf-to-str sb) (build-lit-slice args (fx+ i 1) end (strbuf-push-byte! sb (at args i)))))
+  ;; Tests for a literal byte in the compact token encoding.
+  (defmacro literal-token? (token) `(fx< (fxand ,token 4294967295) 256))
 
-  ;; Counts leading fixed 1-byte states starting at i in ops[0..n).
-  (def- leading-fixed-len ((ops i64-vec) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx<= (at ops i) 3)) (leading-fixed-len ops (fx+ i 1) n) i))
+  ;; Copies a known literal interval from the compact token vector.
+  (def- build-lit-slice ((tokens i32-vec) (i i64) (end i64) (sb !strbuf)) -> str
+    (if (fx>= i end) (strbuf-to-str sb) (build-lit-slice tokens (fx+ i 1) end (strbuf-push-byte! sb (i32-vec-ref tokens i)))))
+
+  ;; Counts leading fixed 1-byte states starting at i in tokens[0..n).
+  (def- leading-fixed-len ((tokens i32-vec) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx>= (i32-vec-ref tokens i) 0)) (leading-fixed-len tokens (fx+ i 1) n) i))
 
   ;; Finds the start index of the trailing fixed 1-byte run ending at i (never crossing lo).
-  (def- trailing-fixed-start ((ops i64-vec) (i i64) (lo i64)) -> i64
-    (if (and (fx> i lo) (fx<= (at ops (fx- i 1)) 3)) (trailing-fixed-start ops (fx- i 1) lo) i))
+  (def- trailing-fixed-start ((tokens i32-vec) (i i64) (lo i64)) -> i64
+    (if (and (fx> i lo) (fx>= (i32-vec-ref tokens (fx- i 1)) 0)) (trailing-fixed-start tokens (fx- i 1) lo) i))
 
   ;; Finds two distinct required literals from the tail, using '.' only if needed and skipping '/'.
-  (def- extract-req-loop ((ops i64-vec) (args i64-vec) (i i64) (first i64) (dot i64)) -> (values i64 i64)
-    (if (fx< i 0)
+  (def- extract-req-loop ((tokens (list i64)) (first i64) (dot i64)) -> (values i64 i64)
+    (if (null tokens)
       (if (fx< first 0) (values dot -1) (values first dot))
-      (let ((b (if (fx= (at ops i) 0) (at args i) -1)))
+      (let ((b (car tokens)))
         (cond
-          ((or (fx= b -1) (fx= b 47) (fx= b first))
-           (extract-req-loop ops args (fx- i 1) first dot))
-          ((fx= b 46) (extract-req-loop ops args (fx- i 1) first b))
-          ((fx< first 0) (extract-req-loop ops args (fx- i 1) b dot))
+          ((or (not (literal-token? b)) (fx= b 47) (fx= b first))
+           (extract-req-loop (cdr tokens) first dot))
+          ((fx= b 46) (extract-req-loop (cdr tokens) first b))
+          ((fx< first 0) (extract-req-loop (cdr tokens) b dot))
           (t (values first b))))))
 
   ;; Returns a branch that never matches any path (used for malformed .gitignore lines).
-  (def- never-branch ((icase bool) (lit-sep bool)) -> GlobBranch
-    (make-globbranch (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0)
-                     0 0 "" 0 0 0 0 -1 -1 -1 icase lit-sep "" -1 "" -1 0 "" ""))
+  (def- never-branch () -> GlobBranch
+    (make-globbranch (i32-vec-make 0 0) (i32-vec-make 0 0)
+                     0 0 "" 0 0 0 0 -1 -1 -1 nil "" -1 "" -1 0 "" ""))
 
-  ;; Counts leading contiguous OP-LIT states in ops[i..end).
-  (def- leading-lit-len ((ops i64-vec) (i i64) (end i64)) -> i64
-    (if (and (fx< i end) (fx= (at ops i) 0)) (leading-lit-len ops (fx+ i 1) end) i))
+  ;; Counts leading contiguous literal states in tokens[i..end).
+  (def- leading-lit-len ((tokens i32-vec) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (literal-token? (i32-vec-ref tokens i))) (leading-lit-len tokens (fx+ i 1) end) i))
 
-  ;; Finds start of trailing contiguous OP-LIT run ending at i (never crossing lo).
-  (def- trailing-lit-start ((ops i64-vec) (i i64) (lo i64)) -> i64
-    (if (and (fx> i lo) (fx= (at ops (fx- i 1)) 0)) (trailing-lit-start ops (fx- i 1) lo) i))
+  ;; Finds start of trailing contiguous literal run ending at i (never crossing lo).
+  (def- trailing-lit-start ((tokens i32-vec) (i i64) (lo i64)) -> i64
+    (if (and (fx> i lo) (literal-token? (i32-vec-ref tokens (fx- i 1)))) (trailing-lit-start tokens (fx- i 1) lo) i))
 
-  ;; Tests whether ops[i..end) are all OP-LIT, returning (values all-lit? has-slash?).
-  (def- scan-mid-lits ((ops i64-vec) (args i64-vec) (i i64) (end i64) (has-sl bool)) -> (values bool bool)
-    (cond ((fx>= i end) (values t has-sl))
-          ((not (fx= (at ops i) 0)) (values nil has-sl))
-          (t (scan-mid-lits ops args (fx+ i 1) end (or has-sl (fx= (at args i) 47))))))
+  ;; Tests whether tokens[i..end) are all literal, also reporting whether any is a slash.
+  (def- scan-mid-lits ((tokens i32-vec) (i i64) (end i64) (has-sl bool)) -> (values bool bool)
+    (if (fx>= i end) (values t has-sl)
+      (let ((tok (i32-vec-ref tokens i)))
+        (if (literal-token? tok) (scan-mid-lits tokens (fx+ i 1) end (or has-sl (fx= tok 47))) (values nil has-sl)))))
 
   ;; Map gs-tail-shape result (1/2/0) to mid-kind (9/10/11).
-  (def- gs-shape-mid-kind ((ops i64-vec) (p0 i64) (p1 i64)) -> i64
-    (let ((sh (gs-tail-shape ops (fx+ p0 2) p1 nil))) (cond ((fx= sh 1) 9) ((fx= sh 2) 10) (t 11))))
+  (def- gs-shape-mid-kind ((tokens i32-vec) (p0 i64) (p1 i64)) -> i64
+    (let ((sh (gs-tail-shape tokens (fx+ p0 2) p1 nil))) (cond ((fx= sh 1) 9) ((fx= sh 2) 10) (t 11))))
 
-  ;; Packs the longest mandatory literal run in ops[p0..p1) as (start << 16) | len (runs stay contiguous under any stars).
-  (def- longest-lit-loop ((ops i64-vec) (i i64) (p1 i64) (run i64) (best i64) (blen i64)) -> i64
+  ;; Packs the longest mandatory literal run as (start << 16) | len.
+  (def- longest-lit-loop ((tokens i32-vec) (i i64) (p1 i64) (run i64) (best i64) (blen i64)) -> i64
     (cond
       ((fx>= i p1) (fx+ (fxshl best 16) blen))
-      ((fx= (at ops i) 0)
-       (let* ((r (if (fx< run 0) i run))
-              (l (fx+ (fx- i r) 1)))
-         (if (fx> l blen) (longest-lit-loop ops (fx+ i 1) p1 r r l)
-           (longest-lit-loop ops (fx+ i 1) p1 r best blen))))
-      (t (longest-lit-loop ops (fx+ i 1) p1 -1 best blen))))
-  ;; Returns the longest mandatory literal run of at least 3 bytes in ops[p0..p1), or "" when none qualifies.
-  (def- mid-req-lit ((ops i64-vec) (args i64-vec) (p0 i64) (p1 i64) (icase bool)) -> str
-    (if icase "" (let ((v (longest-lit-loop ops p0 p1 -1 p0 0)))
-        (if (fx< (fxand v 65535) 3) "" (build-lit-slice args (fxshr v 16) (fx+ (fxshr v 16) (fxand v 65535)) (strbuf-new (fxand v 65535)))))))
-  ;; Classifies the stripped wildcard middle ops[p0..p1) once at compile time.
-  (def- classify-mid ((ops i64-vec) (args i64-vec) (p0 i64) (p1 i64) (kind i64)
-                      (icase bool) (lit-sep bool)) -> (values i64 str str)
+      ((literal-token? (i32-vec-ref tokens i))
+       (let* ((r (if (fx< run 0) i run)) (l (fx+ (fx- i r) 1)))
+         (if (fx> l blen) (longest-lit-loop tokens (fx+ i 1) p1 r r l)
+           (longest-lit-loop tokens (fx+ i 1) p1 r best blen))))
+      (t (longest-lit-loop tokens (fx+ i 1) p1 -1 best blen))))
+
+  ;; Returns the longest mandatory literal run of at least 3 bytes, or "" when none qualifies.
+  (def- mid-req-lit ((tokens i32-vec) (p0 i64) (p1 i64) (icase bool)) -> str
+    (if icase "" (let ((v (longest-lit-loop tokens p0 p1 -1 p0 0)))
+        (if (fx< (fxand v 65535) 3) "" (build-lit-slice tokens (fxshr v 16) (fx+ (fxshr v 16) (fxand v 65535)) (strbuf-new (fxand v 65535)))))))
+
+  ;; Classifies the stripped wildcard middle once at compile time.
+  (def- classify-mid ((tokens i32-vec) (p0 i64) (p1 i64) (kind i64) (icase bool)) -> (values i64 str str)
     (let ((plen (fx- p1 p0)))
-      (cond
-        ((fx<= plen 0) (values 0 "" ""))
-        ((and (fx= plen 1) (fx= (at ops p0) 5)) (values 1 "" ""))
-        ((and (fx= plen 1) (fx= (at ops p0) 4)) (values 2 "" ""))
-        ((and (fx= plen 2) (fx= (at ops p0) 6)) (values 3 "" ""))
-        ((and (fx= plen 3) (fx= (at ops p0) 6) (fx= (at ops (fx+ p0 2)) 4)) (values 4 "" ""))
-        ((and (not icase) (fx>= plen 4) (fx= (at ops p0) 6) (fx= (at ops (fx- p1 1)) 5))
-         (bind (all-l _hs) (scan-mid-lits ops args (fx+ p0 2) (fx- p1 1) nil)
-           (if all-l
-             (let ((ml (build-lit-slice args (fx+ p0 2) (fx- p1 1) (strbuf-new (fx- plen 3)))))
-               (values 5 ml (cat "/" ml)))
-             (values (gs-shape-mid-kind ops p0 p1) (mid-req-lit ops args p0 p1 icase) ""))))
-        ((and (not icase) lit-sep (fx>= plen 4) (fx= (at ops p0) 6) (fx= (at ops (fx- p1 1)) 4))
-         (bind (all-l has-sl) (scan-mid-lits ops args (fx+ p0 2) (fx- p1 1) nil)
-           (cond
-             ((and all-l (not has-sl)) (values 6 (build-lit-slice args (fx+ p0 2) (fx- p1 1) (strbuf-new (fx- plen 3))) ""))
-             ((and all-l (fx= (at args (fx- p1 2)) 47)) (values 7 (build-lit-slice args (fx+ p0 2) (fx- p1 1) (strbuf-new (fx- plen 3))) ""))
-             (t (values (gs-shape-mid-kind ops p0 p1) (mid-req-lit ops args p0 p1 icase) "")))))
-        ((fx= kind 2) (values 8 "" ""))
-        ((and (fx> plen 2) (fx= (at ops p0) 6)) (values (gs-shape-mid-kind ops p0 p1) (mid-req-lit ops args p0 p1 icase) ""))
-        (t (values 11 (mid-req-lit ops args p0 p1 icase) "")))))
+      (if (fx<= plen 0) (values 0 "" "")
+        (let ((first (i32-vec-ref tokens p0)))
+          (cond
+            ((fx= plen 1) (values (if (fx= first -2) 1 2) "" ""))
+            ((and (fx= first -3) (fx= plen 2)) (values 3 "" ""))
+            ((and (fx= first -3) (fx= plen 3) (fx= (i32-vec-ref tokens (fx+ p0 2)) -1)) (values 4 "" ""))
+            ((and (not icase) (fx>= plen 4) (fx= first -3)
+                  (let ((last (i32-vec-ref tokens (fx- p1 1)))) (or (fx= last -2) (fx= last -1))))
+             (let ((last (i32-vec-ref tokens (fx- p1 1))))
+               (bind (all-l has-sl) (scan-mid-lits tokens (fx+ p0 2) (fx- p1 1) nil)
+                 (if (and all-l (or (fx= last -2) (not has-sl) (fx= (i32-vec-ref tokens (fx- p1 2)) 47)))
+                   (let ((ml (build-lit-slice tokens (fx+ p0 2) (fx- p1 1) (strbuf-new (fx- plen 3)))))
+                     (cond ((fx= last -2) (values 5 ml (cat "/" ml))) (has-sl (values 7 ml "")) (t (values 6 ml ""))))
+                   (values (gs-shape-mid-kind tokens p0 p1) (mid-req-lit tokens p0 p1 icase) "")))))
+            ((fx= kind 2) (values 8 "" ""))
+            ((and (not icase) (fx>= plen 5) (fx= first -3)
+                  (fx= (i32-vec-ref tokens (fx- p1 1)) -4) (fx= (i32-vec-ref tokens (fx- p1 3)) 47))
+             (bind (all-l _has-sl) (scan-mid-lits tokens (fx+ p0 2) (fx- p1 2) nil)
+               (if all-l
+                 (let ((ml (build-lit-slice tokens (fx+ p0 2) (fx- p1 2) (strbuf-new (fx- plen 4)))))
+                   (values 12 ml (cat "/" ml)))
+                 (values 11 (mid-req-lit tokens p0 p1 icase) ""))))
+            ((and (fx> plen 2) (fx= first -3)) (values (gs-shape-mid-kind tokens p0 p1) (mid-req-lit tokens p0 p1 icase) ""))
+            (t (values 11 (mid-req-lit tokens p0 p1 icase) "")))))))
 
   ;; Compiles one brace-free pattern string into a GlobBranch.
   (def- compile-branch ((pat str) (icase bool) (lit-sep bool) (strict? bool)) -> (res/Result GlobBranch str)
-    (match (compile-tokens-loop pat 0 (len pat) icase lit-sep strict? nil nil nil 0 0 -1 nil nil nil 0 0)
+    (match (compile-tokens-loop pat 0 (len pat) icase lit-sep strict? nil nil 0 0 0 0 0)
       ((CompErr m) (res/Err m))
-      ((CompOk ops-rev args-rev cls-rev ns nc has-nl has-sa has-gs min-l scnt)
-       (let* ((ops (fill-rev-i64 ops-rev (fx- ns 1) (i64-vec-make ns 0)))
-              (args (fill-rev-i64 args-rev (fx- ns 1) (i64-vec-make ns 0)))
-              (classes (pack-classes-loop cls-rev (fx- nc 1) (i64-vec-make (fxshl nc 3) 0)))
-              ;; Class IDs are assigned in source order. The earliest class has ID zero.
-              (rcls (if (fx= nc 0) -1 0)))
-         (bind ((rb1 i64) (rb2 i64)) (extract-req-loop ops args (fx- ns 1) -1 -1)
-           (if (not has-nl)
-             (let ((lit-s (if (and (not icase) (fx= ns (len pat))) pat (build-lit-slice args 0 ns (strbuf-new ns)))))
-               (res/Ok (make-globbranch ops args classes ns 1 lit-s ns 0 ns scnt rb1 rb2 rcls icase lit-sep
-                                        (if icase "" lit-s) (if (and (not icase) (fx> ns 0)) (byte lit-s 0) -1) "" -1 0 "" "")))
-             (let* ((hlen (leading-fixed-len ops 0 ns)) (tstart (trailing-fixed-start ops ns hlen))
-                    (tlen (fx- ns tstart)) (kind (if (or has-gs (and lit-sep has-sa)) 3 2))
-                    (hll (if icase 0 (leading-lit-len ops 0 hlen)))
-                    (hlit (if (fx> hll 0) (build-lit-slice args 0 hll (strbuf-new hll)) ""))
-                    (hb0 (if (fx> hll 0) (byte hlit 0) -1))
-                    (tls (if icase ns (trailing-lit-start ops ns tstart))) (tll (fx- ns tls))
-                    (tlit (if (fx> tll 0) (build-lit-slice args tls ns (strbuf-new tll)) ""))
-                    (tlb (if (fx> tll 0) (byte tlit (fx- tll 1)) -1)))
-               (bind (mk ml ml2) (classify-mid ops args hlen tstart kind icase lit-sep)
-                 (res/Ok (make-globbranch ops args classes ns kind "" hlen tlen min-l scnt
-                                          rb1 rb2 rcls icase lit-sep hlit hb0 tlit tlb mk ml ml2))))))))))
+      ((CompOk tok-rev cls-rev ns nc flags min-l scnt)
+       (bind ((rb1 i64) (rb2 i64)) (extract-req-loop tok-rev -1 -1)
+         (if (fx= flags 0)
+           (let ((lit-s (if (and (not icase) (fx= ns (len pat))) pat
+                          (build-lit-slice (fill-rev-tokens tok-rev (fx- ns 1) (i32-vec-make ns 0)) 0 ns (strbuf-new ns)))))
+             (res/Ok (make-globbranch (i32-vec-make 0 0) (i32-vec-make 0 0) ns 1 lit-s ns 0 ns scnt rb1 rb2 -1 icase
+                                      (if icase "" lit-s) (if (and (not icase) (fx> ns 0)) (byte lit-s 0) -1) "" -1 0 "" "")))
+           (let* ((tokens (fill-rev-tokens tok-rev (fx- ns 1) (i32-vec-make ns 0)))
+                  (classes (pack-classes-loop cls-rev (fx- nc 1) (i32-vec-make (fxshl nc 3) 0)))
+                  (rcls (if (fx= nc 0) -1 0))
+                  (hlen (leading-fixed-len tokens 0 ns)) (tstart (trailing-fixed-start tokens ns hlen))
+                  (tlen (fx- ns tstart)) (kind (if (fx= (fxand flags (if lit-sep 6 4)) 0) 2 3))
+                  (hll (if icase 0 (leading-lit-len tokens 0 hlen)))
+                  (hlit (if (fx> hll 0) (build-lit-slice tokens 0 hll (strbuf-new hll)) ""))
+                  (hb0 (if (fx> hll 0) (byte hlit 0) -1))
+                  (tls (if icase ns (trailing-lit-start tokens ns tstart))) (tll (fx- ns tls))
+                  (tlit (if (fx> tll 0) (build-lit-slice tokens tls ns (strbuf-new tll)) ""))
+                  (tlb (if (fx> tll 0) (byte tlit (fx- tll 1)) -1)))
+             (bind (mk ml ml2) (classify-mid tokens hlen tstart kind icase)
+               (res/Ok (make-globbranch tokens classes ns kind "" hlen tlen min-l scnt
+                                        rb1 rb2 rcls icase hlit hb0 tlit tlb mk ml ml2)))))))))
 
   ;; Compares s[start..end) against pre-normalized target string tgt under case sensitivity flag.
   (def- eq-range-loop ((s str) (si i64) (tgt str) (ti i64) (tn i64) (icase bool)) -> bool
@@ -582,26 +570,23 @@
             (t (eq-range-loop s start tgt 0 tn t)))))
 
   ;; Tests whether non-star token pi matches folded byte b.
-  (def- token-matches-byte ((ops i64-vec) (args i64-vec) (classes i64-vec) (pi i64) (b i64)) -> bool
-    (let ((op (at ops pi)))
-      (cond ((fx= op 0) (fx= b (at args pi))) ((fx= op 1) (not (fx= b 47)))
-            ((fx= op 2) t) ((fx= op 3) (class-table-has classes (at args pi) b)) (t nil))))
+  (def- token-matches-byte ((tok i64) (classes i32-vec) (b i64)) -> bool
+    (cond ((fx= tok b) t) ((fx< tok 256) nil) ((fx= tok 256) (not (fx= b 47)))
+          ((fx= tok 257) t) (t (class-table-has classes (fx- tok 258) b))))
 
-  ;; Matches fixed 1-byte tokens ops[p0..p1) forwards against s[si..si+(p1-p0)).
-  (def- match-fixed-fwd ((ops i64-vec) (args i64-vec) (classes i64-vec)
-                         (p0 i64) (p1 i64) (s str) (si i64) (icase bool)) -> bool
+  ;; Matches fixed 1-byte tokens forwards against s[si..si+(p1-p0)).
+  (def- match-fixed-fwd ((tokens i32-vec) (classes i32-vec) (p0 i64) (p1 i64) (s str) (si i64) (icase bool)) -> bool
     (if (fx>= p0 p1) t
       (let* ((raw-b (byte s si)) (b (if icase (ascii-lower raw-b) raw-b)))
-        (if (token-matches-byte ops args classes p0 b)
-          (match-fixed-fwd ops args classes (fx+ p0 1) p1 s (fx+ si 1) icase) nil))))
+        (and (token-matches-byte (i32-vec-ref tokens p0) classes b)
+             (match-fixed-fwd tokens classes (fx+ p0 1) p1 s (fx+ si 1) icase)))))
 
-  ;; Matches fixed 1-byte tokens ops[p0..p1) backwards (checking the final byte first for O(1) reject).
-  (def- match-fixed-rev ((ops i64-vec) (args i64-vec) (classes i64-vec)
-                         (p0 i64) (pi i64) (s str) (si i64) (icase bool)) -> bool
+  ;; Matches fixed 1-byte tokens backwards, checking the final byte first.
+  (def- match-fixed-rev ((tokens i32-vec) (classes i32-vec) (p0 i64) (pi i64) (s str) (si i64) (icase bool)) -> bool
     (if (fx< pi p0) t
       (let* ((raw-b (byte s si)) (b (if icase (ascii-lower raw-b) raw-b)))
-        (if (token-matches-byte ops args classes pi b)
-          (match-fixed-rev ops args classes p0 (fx- pi 1) s (fx- si 1) icase) nil))))
+        (and (token-matches-byte (i32-vec-ref tokens pi) classes b)
+             (match-fixed-rev tokens classes p0 (fx- pi 1) s (fx- si 1) icase)))))
 
   ;; Returns true when neither 8-byte word at s[a..a+8) nor s[b..b+8) contains '/' (47) (1-copy compact Wasm32, inline -O2).
   (def- no-slash-2w? ((s str) (a i64) (b i64)) -> bool
@@ -719,7 +704,7 @@
           (t (range-has-byte? s (fx+ i 1) end target icase))))
 
   ;; Returns true when at least one folded byte in s[i..end) belongs to class cid.
-  (def- range-has-class? ((s str) (i i64) (end i64) (classes i64-vec) (cid i64) (icase bool)) -> bool
+  (def- range-has-class? ((s str) (i i64) (end i64) (classes i32-vec) (cid i64) (icase bool)) -> bool
     (if (fx>= i end) nil
       (let* ((raw-b (byte s i)) (b (if icase (ascii-lower raw-b) raw-b)))
         (if (class-table-has classes cid b) t (range-has-class? s (fx+ i 1) end classes cid icase)))))
@@ -727,128 +712,114 @@
   ;; Finds the next class byte from s[i], or -1; pk packs (cbase << 17) | rem (paths stay under 65537 bytes).
   ;; The OR-ed slash bit also stops the scan at every '/', so a restart never rescans later segments. Its few
   ;; false candidates (bytes sharing that bit) are harmless, because the matcher rechecks the token and advances.
-  (def- find-class-byte ((classes &i64-vec) (s str) (i i64) (pk i64)) -> i64
+  (def- find-class-byte ((classes &i32-vec) (s str) (i i64) (pk i64)) -> i64
     (if (fx= (fxand pk 131071) 0) -1
       (let ((b (byte s i)))
-        (if (not (fx= (fxand (fxor (at classes (fx+ (fxshr pk 17) (fxshr b 5))) 32768) (fxshl 1 (fxand b 31))) 0)) i
+        (if (not (fx= (fxand (fxor (i32-vec-ref classes (fx+ (fxshr pk 17) (fxshr b 5))) 32768) (fxshl 1 (fxand b 31))) 0)) i
           (find-class-byte classes s (fx+ i 1) (fx- pk 1))))))
   ;; Single-restart O(|pattern| * |path|) two-pointer matcher for uniform-star globs (kind 2).
-  (def- match-star-loop ((ops i64-vec) (args i64-vec) (classes i64-vec) (m i64)
-                         (s str) (end i64) (icase bool)
+  (def- match-star-loop ((tokens i32-vec) (classes i32-vec) (m i64) (s str) (end i64) (icase bool)
                          (pi i64) (si i64) (star-pi i64) (star-si i64) (star-any? bool)) -> bool
-    (cond
-      ((and (fx< pi m) (let ((op (at ops pi))) (or (fx= op 4) (fx= op 5))))
-       (match-star-loop ops args classes m s end icase (fx+ pi 1) si (fx+ pi 1) si (fx= (at ops pi) 5)))
-      ((and (fx< pi m) (fx< si end)
-            (let* ((raw-b (byte s si)) (b (if icase (ascii-lower raw-b) raw-b)))
-              (token-matches-byte ops args classes pi b)))
-       (match-star-loop ops args classes m s end icase (fx+ pi 1) (fx+ si 1) star-pi star-si star-any?))
-      ((and (fx= pi m) (fx= si end)) t)
-      ((and (fx>= star-pi 0) (fx< star-si end))
-       (let ((f (if (and (not icase) (fx< star-pi m) (fx> (fx- end star-si) 12))
-                  (cond ((fx= (at ops star-pi) 0) (bytes-find-byte-in s (fx+ star-si 1) end (at args star-pi)))
-                        ((fx= (at ops star-pi) 3) (find-class-byte classes s (fx+ star-si 1) (fxor (fxshl (at args star-pi) 20) (fx- end (fx+ star-si 1)))))
-                        (t -2)) -2)))
-         (cond
-           ((fx>= f 0) (and (or star-any? (no-slash-range? s star-si f))
-                            (match-star-loop ops args classes m s end icase star-pi f star-pi f star-any?)))
-           ((fx= f -1) nil)
-           ((or star-any? (not (fx= (byte s star-si) 47)))
-            (let ((nsi (fx+ star-si 1))) (match-star-loop ops args classes m s end icase star-pi nsi star-pi nsi star-any?)))
-           (t nil))))
-      (t nil)))
+    (let ((tok (if (fx< pi m) (i32-vec-ref tokens pi) -5)))
+      (cond
+        ((or (fx= tok -1) (fx= tok -2))
+         (match-star-loop tokens classes m s end icase (fx+ pi 1) si (fx+ pi 1) si (fx= tok -2)))
+        ((and (fx>= tok 0) (fx< si end)
+              (let* ((raw (byte s si)) (b (if icase (ascii-lower raw) raw))) (token-matches-byte tok classes b)))
+         (match-star-loop tokens classes m s end icase (fx+ pi 1) (fx+ si 1) star-pi star-si star-any?))
+        ((and (fx= pi m) (fx= si end)) t)
+        ((and (fx>= star-pi 0) (fx< star-si end))
+         (let* ((next (fx+ star-si 1))
+                (f (if (and (not icase) (fx< star-pi m) (fx> (fx- end star-si) 12))
+                     (let ((first (i32-vec-ref tokens star-pi)))
+                       (cond ((literal-token? first) (bytes-find-byte-in s next end first))
+                             ((fx>= first 258) (find-class-byte classes s next (fxor (fxshl (fx- first 258) 20) (fx- end next))))
+                             (t -2))) -2)))
+           (cond
+             ((fx>= f 0) (and (or star-any? (no-slash-range? s star-si f))
+                              (match-star-loop tokens classes m s end icase star-pi f star-pi f star-any?)))
+             ((fx= f -1) nil)
+             ((or star-any? (not (fx= (byte s star-si) 47)))
+              (match-star-loop tokens classes m s end icase star-pi next star-pi next star-any?))
+             (t nil))))
+        (t nil))))
 
   ;; Adds NFA state s and its strictly-forward epsilon closure into frontier list-base inside buf.
-  (def- nfa-add-state ((ops i64-vec) (m i64) (cur-stamp i64) (list-base i64)
-                       (s i64) (buf !i64-vec)) -> !i64-vec
+  (def- nfa-add-state ((tokens i32-vec) (m i64) (cur-stamp i64) (list-base i64) (s i64) (buf !i32-vec)) -> !i32-vec
     (let ((sidx (fx+ s 1)))
-      (if (fx= (at buf sidx) cur-stamp) buf
-        (let* ((cnt (at buf 0)) ((b1 !i64-vec) (put buf sidx cur-stamp)))
-          (if (fx= s m) (put (put b1 (fx+ list-base cnt) m) 0 (fx+ cnt 1))
-            (let ((op (at ops s)))
-              (cond
-                ((or (fx= op 4) (fx= op 5))
-                 (nfa-add-state ops m cur-stamp list-base (fx+ s 1) (put (put b1 (fx+ list-base cnt) s) 0 (fx+ cnt 1))))
-                ((fx= op 6)
-                 (let ((s1 (fx+ s 1)) (s1idx (fx+ s 2)))
-                   (if (fx= (at b1 s1idx) cur-stamp)
-                     (nfa-add-state ops m cur-stamp list-base (fx+ s 2) b1)
-                     (nfa-add-state ops m cur-stamp list-base (fx+ s 2)
-                       (put (put (put b1 s1idx cur-stamp) (fx+ list-base cnt) s1) 0 (fx+ cnt 1))))))
-                (t (put (put b1 (fx+ list-base cnt) s) 0 (fx+ cnt 1))))))))))
+      (if (fx= (i32-vec-ref buf sidx) cur-stamp) buf
+        (let* ((cnt (i32-vec-ref buf 0)) ((b1 !i32-vec) (i32-vec-set buf sidx cur-stamp))
+               (tok (if (fx= s m) 0 (i32-vec-ref tokens s))))
+          (if (fx= tok -3)
+            (let ((s1 (fx+ s 1)) (s1idx (fx+ s 2)))
+              (nfa-add-state tokens m cur-stamp list-base s1idx
+                (if (fx= (i32-vec-ref b1 s1idx) cur-stamp) b1
+                  (i32-vec-set (i32-vec-set (i32-vec-set b1 s1idx cur-stamp) (fx+ list-base cnt) s1) 0 (fx+ cnt 1)))))
+            (let (((b2 !i32-vec) (i32-vec-set (i32-vec-set b1 (fx+ list-base cnt) s) 0 (fx+ cnt 1))))
+              (if (or (fx= tok -1) (fx= tok -2))
+                (nfa-add-state tokens m cur-stamp list-base sidx b2) b2)))))))
 
   ;; Steps all states in cur-base[0..cur-len) on folded byte b into nxt-base with stamp next-stamp.
-  (def- nfa-step-states ((ops i64-vec) (args i64-vec) (classes i64-vec) (m i64)
-                         (b i64) (next-stamp i64) (cur-base i64) (nxt-base i64)
-                         (j i64) (cur-len i64) (buf !i64-vec)) -> !i64-vec
+  (def- nfa-step-states ((tokens i32-vec) (classes i32-vec) (m i64) (b i64) (next-stamp i64)
+                         (cur-base i64) (nxt-base i64) (j i64) (cur-len i64) (buf !i32-vec)) -> !i32-vec
     (if (fx>= j cur-len) buf
-      (let ((s (at buf (fx+ cur-base j))))
-        (if (fx>= s m)
-          (nfa-step-states ops args classes m b next-stamp cur-base nxt-base (fx+ j 1) cur-len buf)
-          (let* ((op (at ops s))
-                 ((buf2 !i64-vec)
+      (let* ((s (i32-vec-ref buf (fx+ cur-base j)))
+             ((b1 !i32-vec)
+              (if (fx>= s m) buf
+                (let ((tok (i32-vec-ref tokens s)))
                   (cond
-                    ((fx= op 0) (if (fx= b (at args s)) (nfa-add-state ops m next-stamp nxt-base (fx+ s 1) buf) buf))
-                    ((fx= op 1) (if (not (fx= b 47)) (nfa-add-state ops m next-stamp nxt-base (fx+ s 1) buf) buf))
-                    ((fx= op 2) (nfa-add-state ops m next-stamp nxt-base (fx+ s 1) buf))
-                    ((fx= op 3) (if (class-table-has classes (at args s) b) (nfa-add-state ops m next-stamp nxt-base (fx+ s 1) buf) buf))
-                    ((fx= op 4) (if (not (fx= b 47)) (nfa-add-state ops m next-stamp nxt-base s buf) buf))
-                    ((fx= op 5) (nfa-add-state ops m next-stamp nxt-base s buf))
-                    ((fx= op 7)
-                     (let (((b2 !i64-vec) (nfa-add-state ops m next-stamp nxt-base s buf)))
-                       (if (fx= b 47) (nfa-add-state ops m next-stamp nxt-base (fx+ s 1) b2) b2)))
-                    (t buf))))
-            (nfa-step-states ops args classes m b next-stamp cur-base nxt-base (fx+ j 1) cur-len buf2))))))
+                    ((fx>= tok 0)
+                     (if (token-matches-byte tok classes b) (nfa-add-state tokens m next-stamp nxt-base (fx+ s 1) buf) buf))
+                    ((fx= tok -4)
+                     (let (((b2 !i32-vec) (nfa-add-state tokens m next-stamp nxt-base s buf)))
+                       (if (fx= b 47) (nfa-add-state tokens m next-stamp nxt-base (fx+ s 1) b2) b2)))
+                    ((or (fx= tok -2) (and (fx= tok -1) (not (fx= b 47))))
+                     (nfa-add-state tokens m next-stamp nxt-base s buf))
+                    (t buf))))))
+        (nfa-step-states tokens classes m b next-stamp cur-base nxt-base (fx+ j 1) cur-len b1))))
 
   ;; Runs the O(M * N) Thompson NFA frontier across path bytes s[i..end) without backtracking.
-  (def- nfa-run-loop ((ops i64-vec) (args i64-vec) (classes i64-vec) (m i64)
-                      (s str) (i i64) (end i64) (icase bool) (tail-any? bool)
-                      (cur-stamp i64) (cur-base i64) (nxt-base i64) (cur-len i64) (buf !i64-vec)) -> bool
+  (def- nfa-run-loop ((tokens i32-vec) (classes i32-vec) (m i64) (s str) (i i64) (end i64) (icase bool) (tail-any? bool)
+                      (cur-stamp i64) (cur-base i64) (nxt-base i64) (cur-len i64) (buf !i32-vec)) -> bool
     (cond
       ((fx= cur-len 0) nil)
-      ((and tail-any? (fx= (at buf (fx+ m 1)) cur-stamp)) t)
-      ((fx>= i end) (fx= (at buf (fx+ m 1)) cur-stamp))
+      ((and tail-any? (fx= (i32-vec-ref buf (fx+ m 1)) cur-stamp)) t)
+      ((fx>= i end) (fx= (i32-vec-ref buf (fx+ m 1)) cur-stamp))
       (t (let* ((raw-b (byte s i)) (b (if icase (ascii-lower raw-b) raw-b)) (next-stamp (fx+ cur-stamp 1))
-                ((b2 !i64-vec) (nfa-step-states ops args classes m b next-stamp cur-base nxt-base 0 cur-len (put buf 0 0))))
-           (nfa-run-loop ops args classes m s (fx+ i 1) end icase tail-any? next-stamp nxt-base cur-base (at b2 0) b2)))))
+                ((b2 !i32-vec) (nfa-step-states tokens classes m b next-stamp cur-base nxt-base 0 cur-len (i32-vec-set buf 0 0))))
+           (nfa-run-loop tokens classes m s (fx+ i 1) end icase tail-any? next-stamp nxt-base cur-base (i32-vec-ref b2 0) b2)))))
 
-  ;; Runs the Thompson NFA for ops[p0..p1) over s[s0..s1) in one stamped frontier buffer.
-  (def- nfa-match-range ((ops i64-vec) (args i64-vec) (classes i64-vec) (p0 i64) (p1 i64)
-                         (s str) (s0 i64) (s1 i64) (icase bool)) -> bool
+  ;; Runs the Thompson NFA for tokens[p0..p1) over s[s0..s1) in one stamped frontier buffer.
+  (def- nfa-match-range ((tokens i32-vec) (classes i32-vec) (p0 i64) (p1 i64) (s str) (s0 i64) (s1 i64) (icase bool)) -> bool
     (let* ((stride (fx+ p1 1)) (base-a (fx+ 1 stride)) (base-b (fx+ base-a stride))
-           (tail-any? (and (fx> p1 p0) (fx= (at ops (fx- p1 1)) 5)))
-           ((buf !i64-vec) (nfa-add-state ops p1 1 base-a p0 (i64-vec-make (fx+ 1 (fx* 3 stride)) 0))))
-      (nfa-run-loop ops args classes p1 s s0 s1 icase tail-any? 1 base-a base-b (at buf 0) buf)))
+           (tail-any? (and (fx> p1 p0) (fx= (i32-vec-ref tokens (fx- p1 1)) -2)))
+           ((buf !i32-vec) (nfa-add-state tokens p1 1 base-a p0 (i32-vec-make (fx+ 1 (fx* 3 stride)) 0))))
+      (nfa-run-loop tokens classes p1 s s0 s1 icase tail-any? 1 base-a base-b (i32-vec-ref buf 0) buf)))
 
-  ;; Classifies the ops after a leading '**/' for the segment-start matcher: 1=fixed+seg-star, 2=fixed+'**', 0=NFA.
-  (def- gs-tail-shape ((ops i64-vec) (p i64) (p1 i64) (stars bool)) -> i64
+  ;; Classifies the tokens after a leading '**/': 1=fixed+seg-star, 2=fixed+'**', 0=NFA.
+  (def- gs-tail-shape ((tokens i32-vec) (p i64) (p1 i64) (stars bool)) -> i64
     (if (fx>= p p1) 1
-      (let ((op (at ops p)))
-        (cond ((fx<= op 3) (gs-tail-shape ops (fx+ p 1) p1 stars))
-              ((fx= op 4) (gs-tail-shape ops (fx+ p 1) p1 t))
-              ((and (fx= op 5) (fx= (fx+ p 1) p1) (not stars)) 2)
+      (let ((tok (i32-vec-ref tokens p)))
+        (cond ((fx>= tok 0) (gs-tail-shape tokens (fx+ p 1) p1 stars))
+              ((fx= tok -1) (gs-tail-shape tokens (fx+ p 1) p1 t))
+              ((and (fx= tok -2) (fx= (fx+ p 1) p1) (not stars)) 2)
               (t 0)))))
 
-  ;; Tries the ops ops[yp0..m) after a leading '**/' against s[p..end).
-  (def- gs-try-at ((ops i64-vec) (args i64-vec) (classes i64-vec) (yp0 i64) (m i64) (shape i64)
-                   (s str) (p i64) (end i64) (icase bool)) -> bool
-    (if (fx= shape 1)
-      (match-star-loop ops args classes m s end icase yp0 p -1 -1 nil)
-      (and (fx<= (fx+ p (fx- (fx- m 1) yp0)) end) (match-fixed-fwd ops args classes yp0 (fx- m 1) s p icase))))
-
-  ;; Tries the ops after '**/' at s[p..end) and after every '/' in that range.
-  (def- gs-starts-loop ((ops i64-vec) (args i64-vec) (classes i64-vec) (yp0 i64) (m i64) (shape i64)
+  ;; Tries the tokens after '**/' at s[p..end) and after each slash in that range.
+  (def- gs-starts-loop ((tokens i32-vec) (classes i32-vec) (yp0 i64) (m i64) (shape i64)
                         (s str) (p i64) (end i64) (icase bool)) -> bool
-    (or (gs-try-at ops args classes yp0 m shape s p end icase)
-        (let ((q (bytes-find-byte s p 47)))
-          (and (fx>= q 0) (fx< q end) (gs-starts-loop ops args classes yp0 m shape s (fx+ q 1) end icase)))))
+    (or (if (fx= shape 1)
+          (match-star-loop tokens classes m s end icase yp0 p -1 -1 nil)
+          (and (fx<= (fx+ p (fx- (fx- m 1) yp0)) end) (match-fixed-fwd tokens classes yp0 (fx- m 1) s p icase)))
+        (let ((q (bytes-find-byte-in s p end 47)))
+          (and (fx>= q 0) (gs-starts-loop tokens classes yp0 m shape s (fx+ q 1) end icase)))))
 
-  ;; Matches a middle ops[p0..p1) that starts with '**/' by segment starts using precomputed shape 1 or 2.
-  (def- match-gs-middle-shaped ((ops i64-vec) (args i64-vec) (classes i64-vec) (p0 i64) (p1 i64) (shape i64)
+  ;; Matches a middle that starts with '**/' using a bounded segment-start search or the NFA.
+  (def- match-gs-middle-shaped ((tokens i32-vec) (classes i32-vec) (p0 i64) (p1 i64) (shape i64)
                                 (s str) (s0 i64) (s1 i64) (icase bool)) -> bool
     (if (fx> (count-slashes s s0 s1 0) 8)
-      (nfa-match-range ops args classes p0 p1 s s0 s1 icase)
-      (gs-starts-loop ops args classes (fx+ p0 2) p1 shape s s0 s1 icase)))
+      (nfa-match-range tokens classes p0 p1 s s0 s1 icase)
+      (gs-starts-loop tokens classes (fx+ p0 2) p1 shape s s0 s1 icase)))
 
   ;; Verifies mandatory byte/class prefilters on long non-trivial middle spans before matching.
   (def- prefilter-range? ((br GlobBranch) (s str) (start i64) (end i64)) -> bool
@@ -858,7 +829,7 @@
            (or (fx< rb2 0) (range-has-byte? s start end rb2 icase))
            (or (fx< rcls 0) (range-has-class? s start end (globbranch-classes br) rcls icase)))))
 
-  ;; Matches stripped wildcard middle according to precomputed mid-kind (1..11) on s[mid-s0..mid-s1).
+  ;; Matches the stripped wildcard middle on s[mid-s0..mid-s1).
   (def- match-branch-mid ((br GlobBranch) (s str) (start i64) (end i64)
                           (mid-p0 i64) (mid-p1 i64) (mid-s0 i64) (mid-s1 i64)) -> bool
     (let ((mk (globbranch-mid-kind br)))
@@ -867,7 +838,8 @@
         (2 (no-slash-range? s mid-s0 mid-s1))
         (3 (or (fx= mid-s0 mid-s1) (fx= (byte s (fx- mid-s1 1)) 47)))
         (4 t)
-        (5 (if (and (fx>= (fx- mid-s1 mid-s0) 256) (not (prefilter-range? br s start end))) nil
+        ((5 12) (if (or (and (fx= mk 12) (or (fx<= mid-s1 mid-s0) (not (fx= (byte s (fx- mid-s1 1)) 47))))
+                         (and (fx>= (fx- mid-s1 mid-s0) 256) (not (prefilter-range? br s start end)))) nil
              (let* ((ml (globbranch-mid-lit br)) (mln (len ml)) (mlen (fx- mid-s1 mid-s0)))
                (if (fx< mlen mln) nil
                  (let ((f (string-find s ml mid-s0)))
@@ -890,13 +862,12 @@
                  (let* ((ml (globbranch-mid-lit br)) (mln (len ml)))
                    (and (fx> mk 8) (fx> mln 0) (fx>= (fx- mid-s1 mid-s0) 24)
                         (let ((f (string-find s ml mid-s0))) (or (fx< f 0) (fx> (fx+ f mln) mid-s1)))))) nil
-           (let ((ops (globbranch-ops br)) (args (globbranch-args br))
-                 (classes (globbranch-classes br)) (icase (globbranch-case-insensitive? br)))
+           (let ((tokens (globbranch-tokens br)) (classes (globbranch-classes br)) (icase (globbranch-case-insensitive? br)))
              (case mk
-               (8 (match-star-loop ops args classes mid-p1 s mid-s1 icase mid-p0 mid-s0 -1 -1 nil))
-               (9 (match-gs-middle-shaped ops args classes mid-p0 mid-p1 1 s mid-s0 mid-s1 icase))
-               (10 (match-gs-middle-shaped ops args classes mid-p0 mid-p1 2 s mid-s0 mid-s1 icase))
-               (else (nfa-match-range ops args classes mid-p0 mid-p1 s mid-s0 mid-s1 icase)))))))))
+               (8 (match-star-loop tokens classes mid-p1 s mid-s1 icase mid-p0 mid-s0 -1 -1 nil))
+               (9 (match-gs-middle-shaped tokens classes mid-p0 mid-p1 1 s mid-s0 mid-s1 icase))
+               (10 (match-gs-middle-shaped tokens classes mid-p0 mid-p1 2 s mid-s0 mid-s1 icase))
+               (else (nfa-match-range tokens classes mid-p0 mid-p1 s mid-s0 mid-s1 icase)))))))))
 
   ;; Compares a short literal slice s[pos..pos+n) against lit using compact overlapping u16/u32/u64 loads for 1..24 bytes.
   (def- lit-eq-at? ((s str) (pos i64) (lit str) (n i64)) -> bool
@@ -933,12 +904,12 @@
                       ((and (fx= hlen ns) (not (fx= slen ns))) nil)
                       ((and (fx> tll 1) (not (lit-eq-at? s (fx- end tll) tlit tll))) nil)
                       ((and (fx> tlen tll)
-                            (not (match-fixed-rev (globbranch-ops br) (globbranch-args br) (globbranch-classes br)
+                            (not (match-fixed-rev (globbranch-tokens br) (globbranch-classes br)
                                                   (fx- ns tlen) (fx- (fx- ns tll) 1) s (fx- (fx- end tll) 1)
                                                   (globbranch-case-insensitive? br)))) nil)
                       ((and (fx> hll 1) (not (lit-eq-at? s start hlit hll))) nil)
                       ((and (fx> hlen hll)
-                            (not (match-fixed-fwd (globbranch-ops br) (globbranch-args br) (globbranch-classes br)
+                            (not (match-fixed-fwd (globbranch-tokens br) (globbranch-classes br)
                                                   hll hlen s (fx+ start hll) (globbranch-case-insensitive? br)))) nil)
                       ((fx= hlen ns) t)
                       (t (match-branch-mid br s start end hlen (fx- ns tlen) (fx+ start hlen) (fx- end tlen))))))))))))
@@ -965,6 +936,14 @@
          (let ((tot2 (fx+ total-states (globbranch-nstates br))))
            (if (fx> tot2 (hard-max-total-states)) (res/Err "compiled glob exceeds state budget")
              (compile-branches-loop (cdr pats) icase lit-sep tot2 (fx+ cnt 1) (cons br acc))))))))
+
+  ;; Bypasses the expansion and list-to-vector passes for the common single-pattern case.
+  (def- compile-branches ((pat str) (max-pat i64) (max-braces i64) (icase bool) (lit-sep bool)) -> (res/Result (vec GlobBranch) str)
+    (if (or (fx<= max-braces 0) (not (has-brace? pat)))
+      (match (compile-branch pat icase lit-sep t) ((res/Err m) (res/Err m)) ((res/Ok br) (res/Ok (vec br))))
+      (match (brace-seq-loop pat 0 (len pat) 0 max-pat max-braces (list "") 1)
+        ((BraceErr m) (res/Err m))
+        ((BraceOk items _cnt _end) (compile-branches-loop items icase lit-sep 0 0 nil)))))
 
   ;; Computes minimum match length and 95-bit printable-ASCII last-byte mask (lo: 32..81, hi: 82..126; lo=-1 disables)
   ;; across all branches so glob-matches? rejects non-matching paths in O(1) before entering match-branch-range.
@@ -994,12 +973,12 @@
                          (t (branches-tail2-mask brs (fx+ i 1) nb lo (fxor hi (fxshl 1 (fx- idx 50))))))))))))
 
   ;; Packs a printable-ASCII-only 256-bit class cid into 95-bit (values lo hi) for mask95-miss!, or (-1, 0) if non-ASCII/empty.
-  (def- class-to-mask95 ((classes i64-vec) (cid i64)) -> (values i64 i64)
-    (let* ((b (fxshl cid 3)) (w0 (at classes b)) (w1 (at classes (fx+ b 1))) (w2 (at classes (fx+ b 2))) (w3 (at classes (fx+ b 3)))
-           (hi-any (fxor (at classes (fx+ b 4)) (fxor (at classes (fx+ b 5)) (fxor (at classes (fx+ b 6)) (at classes (fx+ b 7)))))))
+  (def- class-to-mask95 ((classes i32-vec) (cid i64)) -> (values i64 i64)
+    (let* ((b (fxshl cid 3)) (w0 (i32-vec-ref classes b)) (w1 (i32-vec-ref classes (fx+ b 1))) (w2 (i32-vec-ref classes (fx+ b 2))) (w3 (i32-vec-ref classes (fx+ b 3)))
+           (hi-any (fxor (i32-vec-ref classes (fx+ b 4)) (fxor (i32-vec-ref classes (fx+ b 5)) (fxor (i32-vec-ref classes (fx+ b 6)) (i32-vec-ref classes (fx+ b 7)))))))
       (if (or (not (fx= w0 0)) (not (fx= (fxshr w3 31) 0)) (not (fx= hi-any 0)))
         (values -1 0)
-        (let ((lo (fxor w1 (fxshl (fxand w2 262143) 32))) (hi (fxor (fxshr w2 18) (fxshl w3 14))))
+        (let ((lo (fxor (fxand w1 4294967295) (fxshl (fxand w2 262143) 32))) (hi (fxor (fxshr (fxand w2 4294967295) 18) (fxshl w3 14))))
           (if (and (fx= lo 0) (fx= hi 0)) (values -1 0) (values lo hi))))))
 
   ;; Classifies a single case-sensitive wildcard branch into fast mode (0 = none) and optional printable-ASCII class mask for mode 18.
@@ -1011,10 +990,12 @@
           ((and (fx= shl 0) (fx= stl 4) (fx= tln 4) (or (fx= mk 1) (fx= mk 4))) (values 15 -1 0))
           ((and (fx= hln 4) (fx= shl 4) (fx= stl 0) (or (fx= mk 1) (fx= mk 4))) (values 16 -1 0))
           ((and (fx= shl 0) (fx= stl 3) (fx= tln 3) (or (fx= mk 1) (fx= mk 4))) (values 20 -1 0))
-          ((and (fx= shl 0) (fx= tln 4) (fx= stl 5) (fx= mk 3) (fx= (at (globbranch-ops sbr) (fx- (globbranch-nstates sbr) 5)) 1)) (values 17 -1 0))
-          ((and (fx= mk 2) (fx= shl 5) (fx= hln 4) (fx= stl 4) (fx= tln 4) (fx= (at (globbranch-ops sbr) 4) 3))
-           (bind ((lo i64) (hi i64)) (class-to-mask95 (globbranch-classes sbr) (at (globbranch-args sbr) 4))
-             (values (if (fx>= lo 0) 18 0) lo hi)))
+          ((and (fx= shl 0) (fx= tln 4) (fx= stl 5) (fx= mk 3) (fx= (i32-vec-ref (globbranch-tokens sbr) (fx- (globbranch-nstates sbr) 5)) 256)) (values 17 -1 0))
+          ((and (fx= mk 2) (fx= shl 5) (fx= hln 4) (fx= stl 4) (fx= tln 4))
+           (let ((tok (i32-vec-ref (globbranch-tokens sbr) 4)))
+             (if (fx< tok 258) (values 0 -1 0)
+               (bind ((lo i64) (hi i64)) (class-to-mask95 (globbranch-classes sbr) (fx- tok 258))
+                 (values (if (fx>= lo 0) 18 0) lo hi)))))
           ((and (fx>= hln 4) (fx= shl hln) (fx>= tln 2) (fx= stl tln) (fx= mk 2)) (values 14 -1 0))
           ((and (fx>= hln 4) (fx= shl hln) (fx= stl 0) (or (fx= mk 1) (fx= mk 4))) (values 10 -1 0))
           ((and (fx= shl 0) (fx>= tln 4) (fx= stl tln) (fx= mk 2)) (values 11 -1 0))
@@ -1027,25 +1008,21 @@
     (cond
       ((fx> (len pattern) max-pat) (gerr "pattern exceeds max-pattern-bytes"))
       ((not (no-nul? pattern)) (gerr "pattern contains NUL byte"))
-      (t (match (expand-braces pattern max-pat max-br)
+      (t (match (compile-branches pattern max-pat max-br icase lit-sep)
            ((res/Err m) (gerr m))
-           ((res/Ok pat-list)
-            (match (compile-branches-loop pat-list icase lit-sep 0 0 nil)
-              ((res/Err m) (gerr m))
-              ((res/Ok br-vec)
-               (let* ((nb (vec-len br-vec)) (single (if (fx= nb 1) (vec-ref br-vec 0) nil))
-                      (cpfx (if (and (fx> nb 1) (not icase))
-                              (let ((h0 (globbranch-head-lit (vec-ref br-vec 0)))) (branches-common-pfx br-vec 1 nb h0 (len h0))) ""))
-                      (hl0 (cond ((fx> (len cpfx) 0) cpfx)
-                                 ((and (not (null single)) (not icase))
-                                  (let ((sk (globbranch-kind single)))
-                                    (cond ((fx>= sk 2) (globbranch-head-lit single)) ((fx= sk 1) (globbranch-lit single)) (t ""))))
-                                 (t "")))
-                      (hln (len hl0)) (cb0 (if (fx> hln 0) (byte hl0 0) -1))
-                      (hu32 (if (fx>= hln 4) (bytes-u32-at hl0 0) -1))
-                      (tl0 (if (and (not (null single)) (not icase))
-                             (let ((sk (globbranch-kind single)))
-                               (cond ((fx>= sk 2) (globbranch-tail-lit single)) ((fx= sk 1) (globbranch-lit single)) (t ""))) ""))
+           ((res/Ok br-vec)
+               (let* ((nb (vec-len br-vec)) (single (if (fx= nb 1) (vec-ref br-vec 0) nil)))
+                 (if (and (not icase) (not (null single)) (fx= (globbranch-kind single) 1))
+                   (res/Ok (make-glob pattern br-vec single (globbranch-lit single) -1 (globbranch-min-len single)
+                                      -1 0 4 -1 -1 -1 0 max-path))
+                   (let* ((cpfx (if (and (fx> nb 1) (not icase))
+                                  (let ((h0 (globbranch-head-lit (vec-ref br-vec 0)))) (branches-common-pfx br-vec 1 nb h0 (len h0))) ""))
+                          (hl0 (cond ((fx> (len cpfx) 0) cpfx)
+                                     ((and (not (null single)) (not icase)) (globbranch-head-lit single))
+                                     (t "")))
+                          (hln (len hl0)) (cb0 (if (fx> hln 0) (byte hl0 0) -1))
+                          (hu32 (if (fx>= hln 4) (bytes-u32-at hl0 0) -1))
+                          (tl0 (if (and (not (null single)) (not icase)) (globbranch-tail-lit single) ""))
                       (tln (len tl0))
                       (tu32 (if (fx>= tln 4) (bytes-u32-at tl0 (fx- tln 4)) -1))
                       (tu16 (if (and (fx< tu32 0) (fx>= tln 2)) (bytes-u16-at tl0 (fx- tln 2)) -1)))
@@ -1109,7 +1086,7 @@
                               (ft2lo (cond ((fx= fmode0 18) c18-lo) (m14-dir hln) (t t2lo)))
                               (ft2hi (cond ((fx= fmode0 18) c18-hi) (m14-dir (bytes-u32-at hl0 (fx- hln 4))) (t t2hi0))))
                          (res/Ok (make-glob pattern br-vec single cpfx cb0 ml ftlo fthi fmode hw tw ft2lo ft2hi
-                                            max-path icase lit-sep))))))))))))))
+                                            max-path))))))))))))))
 
   ;; Compiles a glob pattern with custom clamped GlobOpts.
   (def (glob-compile-opts n) ((pattern str) (opts (GlobOpts n))) -> (res/Result Glob str)
@@ -1221,18 +1198,13 @@
                             (cond ((fx< f 0) 0) ((or (fx= f 0) (fx= (byte path (fx- f 1)) 47)) 2)
                                   (t (if (fx>= (string-find path (globbranch-mid-lit2 sbr) f) 0) 2 0)))))))))
                (7 (if (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)) 1 0))
-               (1 (let ((tlo (glob-tail-lo g)))
-                    (if (or (fx< tlo 0)
-                            (let ((t2lo (glob-tail2-lo g)))
-                              (if (fx>= t2lo 0)
-                                (let ((w16 (bytes-u16-at path (fx- plen 2))))
-                                  (and (not (mask95-miss! (fxshr w16 8) tlo (glob-tail-hi g)))
-                                       (not (mask95-miss! (fxand w16 255) t2lo (glob-tail2-hi g)))))
-                                (not (mask95-miss! (byte path (fx- plen 1)) tlo (glob-tail-hi g)))))) 1 0)))
-               (5 (let ((w16 (bytes-u16-at path (fx- plen 2))))
-                    (if (and (not (mask95-miss! (fxshr w16 8) (glob-tail-lo g) (glob-tail-hi g)))
-                             (not (mask95-miss! (fxand w16 255) (glob-tail2-lo g) (glob-tail2-hi g)))) 1 0)))
-               (6 (if (and (fx> plen 0) (not (mask95-miss! (byte path (fx- plen 1)) (glob-tail-lo g) (glob-tail-hi g)))) 1 0))
+               ((1 5 6) (let ((tlo (glob-tail-lo g)) (t2lo (glob-tail2-lo g)))
+                          (if (or (fx< tlo 0)
+                                  (if (fx>= t2lo 0)
+                                    (let ((w16 (bytes-u16-at path (fx- plen 2))))
+                                      (and (not (mask95-miss! (fxshr w16 8) tlo (glob-tail-hi g)))
+                                           (not (mask95-miss! (fxand w16 255) t2lo (glob-tail2-hi g)))))
+                                    (not (mask95-miss! (byte path (fx- plen 1)) tlo (glob-tail-hi g))))) 1 0)))
                (else (let ((cb0 (glob-common-b0 g))) (if (or (fx< cb0 0) (and (fx> plen 0) (fx= (byte path 0) cb0))) 1 0))))))
          (cond ((fx= ok-fast 0) nil) ((fx= ok-fast 2) (no-nul? path)) (t (glob-match-slow g path plen)))))))
 
@@ -1267,7 +1239,16 @@
                                 (let ((h3 (pair7-hit path (fx- max-p 6) bc0 bc1))) (if (fx>= h3 0) (match-mode9-hit g path h3 max-p ri) nil)))))
                            (t (find-mid5-loop g path (fx+ ri 14) max-p ri))))))))))))
 
-  ;; Compact 100% frameless tail-call predicate matching path against g (zero push %rbp / stack guard across all fast paths!).
+  ;; Rejects equal-length literal misses in the last four bytes before comparing the full strings.
+  ;; As in glob-matches-rest, a cold tail retry keeps the helper out of the wildcard dispatch frame.
+  (def- match-literal ((g Glob) (path str) (plen i64)) -> bool
+    (if (fx< plen 0) (match-literal g path (string-length path))
+      (and (fx= plen (glob-min-len g))
+           (let ((lit (glob-common-pfx g)) (end (fx- plen 4)))
+             (and (or (fx< end 0) (fx= (bytes-u32-at path end) (bytes-u32-at lit end)))
+                  (equal path lit))))))
+
+  ;; Checks lengths and packed prefilters, then returns or tail-calls to keep wildcard dispatch frameless.
   (def glob-matches? ((g Glob) (path str)) -> bool
     (let ((plen (string-length path)) (fm (glob-fast-mode g)))
       (cond
@@ -1292,6 +1273,7 @@
              ((fx= m 14) (match-mode14 g path plen))
              ((fx= m 17) (if (and (not (fx= (byte path (fx- plen 5)) 47)) (or (fx= plen 5) (fx= (byte path (fx- plen 6)) 47))) (no-nul? path) nil))
              ((fx= m 18) (if (not (mask95-miss! (byte path 4) (glob-tail2-lo g) (glob-tail2-hi g))) (no-slash-no-nul? path 5 (fx- plen 4)) nil))
+             ((fx= m 0) (match-literal g path plen))
              (t (no-nul? path)))))
         (t (glob-matches-rest g path plen (fxshr fm 3))))))
 
@@ -1341,7 +1323,7 @@
               (let* ((anch0 (not (no-slash-range? text p0 p1)))
                      (pat0 (sub text (if (and anch0 (fx= (byte text p0) 47)) (fx+ p0 1) p0) p1)))
                 (bind ((pat-str str) (anchored? bool)) (simplify-leading-globstar pat0 anch0)
-                  (let ((br (match (compile-branch pat-str icase t nil) ((res/Ok b) b) ((res/Err _) (never-branch icase t)))))
+                  (let ((br (match (compile-branch pat-str icase t nil) ((res/Ok b) b) ((res/Err _) (never-branch)))))
                     (res/Ok (make-parsedrule (make-ignorerule line-no raw-pat neg? dir-only? anchored? br)
                                              (cat (if dir-only? "D" "A") (if anchored? "R" "B") pat-str))))))))))))
 
@@ -1453,9 +1435,9 @@
 
   ;; Builds the 8-word 256-bit byte-presence bitset keeping ASCII words 0..3 in registers and flushing once.
   (def- build-path-bytes-loop ((path str) (i i64) (n i64) (icase bool)
-                               (m0 i64) (m1 i64) (m2 i64) (m3 i64) (cs !i64-vec)) -> i64-vec
+                               (m0 i64) (m1 i64) (m2 i64) (m3 i64) (cs !i32-vec)) -> i32-vec
     (if (fx>= i n)
-      (put (put (put (put cs 0 m0) 1 m1) 2 m2) 3 m3)
+      (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set cs 0 (signed-word m0)) 1 (signed-word m1)) 2 (signed-word m2)) 3 (signed-word m3))
       (let* ((raw-b (byte path i))
              (b (if icase (ascii-lower raw-b) raw-b)))
         (cond
@@ -1466,11 +1448,11 @@
           (t (build-path-bytes-loop path (fx+ i 1) n icase (fxor m0 (fxshl 1 b)) m1 m2 m3 cs))))))
 
   ;; Builds the 8-word 256-bit byte-presence bitset of path[i..n), folding ASCII when icase.
-  (def- build-path-bytes ((path str) (i i64) (n i64) (icase bool) (cs !i64-vec)) -> i64-vec
+  (def- build-path-bytes ((path str) (i i64) (n i64) (icase bool) (cs !i32-vec)) -> i32-vec
     (build-path-bytes-loop path i n icase 0 0 0 0 cs))
 
   ;; Returns true when branch br's mandatory byte/class requirements can possibly match pset.
-  (def- branch-passes-pset? ((br GlobBranch) (pset i64-vec)) -> bool
+  (def- branch-passes-pset? ((br GlobBranch) (pset i32-vec)) -> bool
     (let ((rb1 (globbranch-req-byte br)) (rb2 (globbranch-req-byte2 br)) (rcls (globbranch-req-class br)))
       (and (or (fx< rb1 0) (cset-has pset rb1))
            (or (fx< rb2 0) (cset-has pset rb2))
@@ -1483,21 +1465,16 @@
         (cond ((fx= v target) mid) ((fx< v target) (bsearch-seg-end seg-ends (fx+ mid 1) hi target))
               (t (bsearch-seg-end seg-ends lo (fx- mid 1) target))))))
 
-  ;; Finds the next unresolved eligible level index >= d and < limit, writing it to win[k+1].
-  (def- next-elig-level ((win !i64-vec) (seg-ends i64-vec) (d i64) (limit i64)
-                         (k i64) (eff-dir? bool) (dir-only? bool) (min-len i64)) -> !i64-vec
-    (cond ((fx>= d limit) (put win (fx+ k 1) limit))
-          ((and (fx< (at win d) 0) (or (fx< d (fx- k 1)) eff-dir? (not dir-only?)) (fx>= (at seg-ends d) min-len))
+  ;; Finds the next (or previous for step=-1) unresolved prefix with a possible match.
+  ;; need packs minimum length and the required last byte plus one; zero low bits disable the byte check.
+  (def- seek-elig-level ((win !i64-vec) (seg-ends i64-vec) (path str) (d i64) (stop i64) (step i64)
+                         (k i64) (eff-dir? bool) (dir-only? bool) (need i64)) -> !i64-vec
+    (cond ((fx= d stop) (put win (fx+ k 1) stop))
+          ((and (fx< (at win d) 0) (or (fx< d (fx- k 1)) eff-dir? (not dir-only?))
+                (let ((end (at seg-ends d)) (last (fxand need 511)))
+                  (and (fx>= end (fxshr need 9)) (or (fx= last 0) (fx= (fx+ (byte path (fx- end 1)) 1) last)))))
            (put win (fx+ k 1) d))
-          (t (next-elig-level win seg-ends (fx+ d 1) limit k eff-dir? dir-only? min-len))))
-
-  ;; Finds the last unresolved eligible level index <= d, writing it to win[k+1] (or -1).
-  (def- prev-elig-level ((win !i64-vec) (seg-ends i64-vec) (d i64)
-                         (k i64) (eff-dir? bool) (dir-only? bool) (min-len i64)) -> !i64-vec
-    (cond ((fx< d 0) (put win (fx+ k 1) -1))
-          ((and (fx< (at win d) 0) (or (fx< d (fx- k 1)) eff-dir? (not dir-only?)) (fx>= (at seg-ends d) min-len))
-           (put win (fx+ k 1) d))
-          (t (prev-elig-level win seg-ends (fx- d 1) k eff-dir? dir-only? min-len))))
+          (t (seek-elig-level win seg-ends path (fx+ d step) stop step k eff-dir? dir-only? need))))
 
   ;; Marks every eligible unresolved level in [d..limit) as matched by rule r (for trailing '**').
   (def- mark-remaining-levels ((win !i64-vec) (seg-ends i64-vec) (d i64) (limit i64) (k i64) (eff-dir? bool) (dir-only? bool)
@@ -1521,36 +1498,33 @@
           (t (apply-unanchored-loop br path seg-ends (fx+ d 1) limit k eff-dir? dir-only? tlb r neg? win))))
 
   ;; Runs ONE single forward NFA pass across path[i..max-end) recording rule r at every matching prefix boundary.
-  (def- nfa-multi-loop ((ops i64-vec) (args i64-vec) (classes i64-vec) (m i64)
+  (def- nfa-multi-loop ((tokens i32-vec) (classes i32-vec) (m i64)
                         (path str) (i i64) (max-end i64) (icase bool) (tail-any? bool)
                         (seg-ends i64-vec) (d i64) (limit i64) (k i64)
-                        (eff-dir? bool) (dir-only? bool) (min-len i64) (r i64) (neg? bool)
+                        (eff-dir? bool) (dir-only? bool) (need i64) (r i64) (neg? bool)
                         (cur-stamp i64) (cur-base i64) (nxt-base i64) (cur-len i64)
-                        (buf !i64-vec) (win !i64-vec)) -> !i64-vec
+                        (buf !i32-vec) (win !i64-vec)) -> !i64-vec
     (cond
       ((or (fx= cur-len 0) (fx>= d limit)) win)
-      ((and tail-any? (fx= (at buf (fx+ m 1)) cur-stamp))
-       (mark-remaining-levels win seg-ends d limit k eff-dir? dir-only? min-len r neg?))
-      ((fx= i (at seg-ends d))
-       (let ((acc? (fx= (at buf (fx+ m 1)) cur-stamp)))
-         (if (and acc? (not neg?) (fx< d (fx- k 1)))
-           (put (put win d r) k (fx+ d 1))
-           (let* (((w3 !i64-vec) (next-elig-level (if acc? (put win d r) win) seg-ends (fx+ d 1) limit k eff-dir? dir-only? min-len))
-                  (d2 (at w3 (fx+ k 1))))
-             (if (or (fx>= d2 limit) (fx>= i max-end)) w3
-               (let* ((raw-b (byte path i)) (b (if icase (ascii-lower raw-b) raw-b)) (ns (fx+ cur-stamp 1))
-                      ((b2 !i64-vec) (nfa-step-states ops args classes m b ns cur-base nxt-base 0 cur-len (put buf 0 0))))
-                 (nfa-multi-loop ops args classes m path (fx+ i 1) max-end icase tail-any?
-                                 seg-ends d2 limit k eff-dir? dir-only? min-len r neg? ns nxt-base cur-base (at b2 0) b2 w3)))))))
-      ((fx>= i max-end) win)
-      (t (let* ((raw-b (byte path i)) (b (if icase (ascii-lower raw-b) raw-b)) (ns (fx+ cur-stamp 1))
-                ((b2 !i64-vec) (nfa-step-states ops args classes m b ns cur-base nxt-base 0 cur-len (put buf 0 0))))
-           (nfa-multi-loop ops args classes m path (fx+ i 1) max-end icase tail-any?
-                           seg-ends d limit k eff-dir? dir-only? min-len r neg? ns nxt-base cur-base (at b2 0) b2 win)))))
+      ((and tail-any? (fx= (i32-vec-ref buf (fx+ m 1)) cur-stamp))
+       (mark-remaining-levels win seg-ends d limit k eff-dir? dir-only? (fxshr need 9) r neg?))
+      (t (let* ((boundary? (fx= i (at seg-ends d)))
+                (accept? (and boundary? (fx= (i32-vec-ref buf (fx+ m 1)) cur-stamp))))
+           (if (and accept? (not neg?) (fx< d (fx- k 1)))
+             (put (put win d r) k (fx+ d 1))
+             (let* (((w1 !i64-vec) (if boundary?
+                                    (seek-elig-level (if accept? (put win d r) win) seg-ends path (fx+ d 1) limit 1 k eff-dir? dir-only? need)
+                                    win))
+                    (d1 (if boundary? (at w1 (fx+ k 1)) d)))
+               (if (or (fx>= d1 limit) (fx>= i max-end)) w1
+                 (let* ((raw-b (byte path i)) (b (if icase (ascii-lower raw-b) raw-b)) (ns (fx+ cur-stamp 1))
+                        ((b1 !i32-vec) (nfa-step-states tokens classes m b ns cur-base nxt-base 0 cur-len (i32-vec-set buf 0 0))))
+                   (nfa-multi-loop tokens classes m path (fx+ i 1) max-end icase tail-any?
+                                   seg-ends d1 limit k eff-dir? dir-only? need r neg? ns nxt-base cur-base (i32-vec-ref b1 0) b1 w1)))))))))
 
   ;; Applies one rule r against all active unresolved levels in win (active-k at win[k]; sets win[k+1] nonzero whenever win may have changed).
   (def- apply-rule-multi ((rule IgnoreRule) (r i64) (path str) (plen i64)
-                          (seg-ends i64-vec) (pset i64-vec) (k i64) (eff-dir? bool) (win !i64-vec)) -> !i64-vec
+                          (seg-ends i64-vec) (pset i32-vec) (k i64) (eff-dir? bool) (win !i64-vec)) -> !i64-vec
     (let* ((br (ignorerule-branch rule)) (kind (globbranch-kind br)) (limit (at win k)))
       (if (or (fx= kind 0) (fx<= limit 0) (not (branch-passes-pset? br pset))) win
         (let ((dir-only? (ignorerule-dir-only? rule)) (neg? (ignorerule-negated? rule)))
@@ -1571,22 +1545,23 @@
                  (let (((w1 !i64-vec) (put (put win d r) (fx+ k 1) 1)))
                    (if (and (not neg?) (fx< d (fx- k 1))) (put w1 k (fx+ d 1)) w1))
                  win)))
-            (t (let* ((ops (globbranch-ops br)) (args (globbranch-args br)) (classes (globbranch-classes br))
+            (t (let* ((tokens (globbranch-tokens br)) (classes (globbranch-classes br))
                       (m (globbranch-nstates br)) (hlen (globbranch-head-len br)) (min-l (globbranch-min-len br))
                       (icase (globbranch-case-insensitive? br)))
-                 (if (or (fx< plen hlen) (and (fx> hlen 0) (not (match-fixed-fwd ops args classes 0 hlen path 0 icase))))
+                 (if (or (fx< plen hlen) (and (fx> hlen 0) (not (match-fixed-fwd tokens classes 0 hlen path 0 icase))))
                    win
-                   (let* (((w1 !i64-vec) (next-elig-level win seg-ends 0 limit k eff-dir? dir-only? min-l))
+                   (let* ((need (fxor (fxshl min-l 9) (fx+ (globbranch-tail-last br) 1)))
+                          ((w1 !i64-vec) (seek-elig-level win seg-ends path 0 limit 1 k eff-dir? dir-only? need))
                           (d-first (at w1 (fx+ k 1))))
                      (if (fx>= d-first limit) (put w1 (fx+ k 1) 0)
-                       (let* (((w2 !i64-vec) (prev-elig-level w1 seg-ends (fx- limit 1) k eff-dir? dir-only? min-l))
+                       (let* (((w2 !i64-vec) (seek-elig-level w1 seg-ends path (fx- limit 1) -1 -1 k eff-dir? dir-only? need))
                               (max-end (at seg-ends (at w2 (fx+ k 1))))
                               (stride (fx+ m 1)) (base-a (fx+ 1 stride)) (base-b (fx+ base-a stride))
-                              (tail-any? (and (fx> m hlen) (fx= (at ops (fx- m 1)) 5)))
-                              ((buf !i64-vec) (nfa-add-state ops m 1 base-a hlen (i64-vec-make (fx+ 1 (fx* 3 stride)) 0))))
-                         (put (nfa-multi-loop ops args classes m path hlen max-end icase tail-any?
-                                              seg-ends d-first limit k eff-dir? dir-only? min-l r neg?
-                                              1 base-a base-b (at buf 0) buf w2)
+                              (tail-any? (and (fx> m hlen) (fx= (i32-vec-ref tokens (fx- m 1)) -2)))
+                              ((buf !i32-vec) (nfa-add-state tokens m 1 base-a hlen (i32-vec-make (fx+ 1 (fx* 3 stride)) 0))))
+                         (put (nfa-multi-loop tokens classes m path hlen max-end icase tail-any?
+                                              seg-ends d-first limit k eff-dir? dir-only? need r neg?
+                                              1 base-a base-b (i32-vec-ref buf 0) buf w2)
                               (fx+ k 1) 1))))))))))))
 
   ;; Writes 1 into win[k+1] when every active level 0..limit-1 is resolved, or 0 otherwise.
@@ -1597,7 +1572,7 @@
 
   ;; Scans effective rules in reverse order, skipping check-all-resolved whenever a rule did not modify win.
   (def- eval-hier-rules-rev ((rules (vec IgnoreRule)) (r i64) (path str) (plen i64)
-                             (seg-ends i64-vec) (pset i64-vec) (k i64) (eff-dir? bool) (win !i64-vec)) -> i64-vec
+                             (seg-ends i64-vec) (pset i32-vec) (k i64) (eff-dir? bool) (win !i64-vec)) -> i64-vec
     (if (fx< r 0) win
       (let* (((w2 !i64-vec) (apply-rule-multi (vec-ref rules r) r path plen seg-ends pset k eff-dir? (put win (fx+ k 1) 0))))
         (if (fx= (at w2 (fx+ k 1)) 0)
@@ -1606,30 +1581,27 @@
                  ((w3 !i64-vec) (check-all-resolved w2 0 lim k)))
             (if (fx= (at w3 (fx+ k 1)) 1) w3 (eval-hier-rules-rev rules (fx- r 1) path plen seg-ends pset k eff-dir? w3)))))))
 
-  ;; Reads the earliest ignored parent or final path outcome from resolved table win[0..limit-1].
-  (def- pick-hier-outcome ((rules (vec IgnoreRule)) (win i64-vec) (d i64) (limit i64) (k i64)) -> IgnoreMatch
-    (if (fx>= d limit) (NoMatch)
+  ;; Reads the winning rule index from the resolved hierarchy, or -1 for no winner.
+  (def- pick-hier-rule ((rules (vec IgnoreRule)) (win i64-vec) (d i64) (limit i64) (k i64)) -> i64
+    (if (fx>= d limit) -1
       (let ((ri (at win d)))
-        (if (fx< ri 0) (pick-hier-outcome rules win (fx+ d 1) limit k)
-          (let ((rule (vec-ref rules ri)))
-            (if (or (fx= d (fx- k 1)) (not (ignorerule-negated? rule)))
-              (Matched (ignorerule-line rule) (ignorerule-raw-pattern rule) (ignorerule-negated? rule))
-              (pick-hier-outcome rules win (fx+ d 1) limit k)))))))
+        (if (and (fx>= ri 0) (or (fx= d (fx- k 1)) (not (ignorerule-negated? (vec-ref rules ri))))) ri
+          (pick-hier-rule rules win (fx+ d 1) limit k)))))
 
   ;; Evaluates a normalized non-empty path against gi using the O(rules * |path|) hierarchical pass.
-  (def- eval-hier-norm ((gi GitIgnore) (norm-path str) (eff-dir? bool)) -> IgnoreMatch
+  (def- eval-hier-norm ((gi GitIgnore) (norm-path str) (eff-dir? bool)) -> i64
     (let* ((rules (gitignore-rules gi)) (nr (vec-len rules)))
-      (if (fx= nr 0) (NoMatch)
+      (if (fx= nr 0) -1
         (let* ((plen (len norm-path)) (k (fx+ (count-slashes norm-path 0 plen 0) 1))
                (seg-ends (fill-seg-ends norm-path 0 plen 0 (i64-vec-make k 0)))
                (pset (build-path-bytes norm-path 0 plen (gitignore-case-insensitive? gi) (cset-new)))
                (win (eval-hier-rules-rev rules (fx- nr 1) norm-path plen seg-ends pset k eff-dir?
                       (put (i64-vec-make (fx+ k 2) -1) k k))))
-          (pick-hier-outcome rules win 0 (at win k) k)))))
+          (pick-hier-rule rules win 0 (at win k) k)))))
 
   ;; Scans rules in reverse order (last-matching-rule wins) for a single normalized path directly.
   (def- eval-direct-rev ((rules (vec IgnoreRule)) (idx i64) (path str)
-                         (base-start i64) (end i64) (pset i64-vec) (is-dir? bool)) -> IgnoreMatch
+                         (base-start i64) (end i64) (pset i32-vec) (is-dir? bool)) -> IgnoreMatch
     (if (fx< idx 0) (NoMatch)
       (let* ((r (vec-ref rules idx)) (br (ignorerule-branch r)))
         (if (or (and (ignorerule-dir-only? r) (not is-dir?)) (not (branch-passes-pset? br pset))
@@ -1637,19 +1609,31 @@
           (eval-direct-rev rules (fx- idx 1) path base-start end pset is-dir?)
           (Matched (ignorerule-line r) (ignorerule-raw-pattern r) (ignorerule-negated? r))))))
 
-  ;; Explains whether path is matched by gi (checking parent directories first), failing closed on invalid paths.
-  (def gitignore-explain-checked ((gi GitIgnore) (path str) (is-dir? bool)) -> (res/Result IgnoreMatch str)
+  ;; Returns a rule index, -1 for no match, or -2/-3/-4 for size, NUL, or root-escape errors.
+  (def- gitignore-path-result ((gi GitIgnore) (path str) (is-dir? bool)) -> i64
     (cond
-      ((fx> (len path) (gitignore-max-path-bytes gi)) (gerr "path exceeds max-path-bytes"))
-      ((not (no-nul? path)) (gerr "path contains NUL byte"))
+      ((fx> (len path) (gitignore-max-path-bytes gi)) -2)
+      ((not (no-nul? path)) -3)
       (t (bind ((norm-path str) (eff-dir? bool) (escapes? bool)) (normalize-gi-path path is-dir?)
-           (cond (escapes? (gerr "path escapes the repository root"))
-                 ((fx= (len norm-path) 0) (res/Ok (NoMatch)))
-                 (t (res/Ok (eval-hier-norm gi norm-path eff-dir?))))))))
+           (cond (escapes? -4) ((fx= (len norm-path) 0) -1) (t (eval-hier-norm gi norm-path eff-dir?)))))))
+
+  ;; Turns a negative path-validation code into its public error.
+  (def- (gitignore-path-error a) ((code i64)) -> (res/Result a str)
+    (gerr (case code (-2 "path exceeds max-path-bytes") (-3 "path contains NUL byte") (else "path escapes the repository root"))))
+
+  ;; Builds an explanation only for callers that request it.
+  (def- explain-rule ((gi GitIgnore) (ri i64)) -> IgnoreMatch
+    (if (fx< ri 0) (NoMatch)
+      (let ((r (vec-ref (gitignore-rules gi) ri))) (Matched (ignorerule-line r) (ignorerule-raw-pattern r) (ignorerule-negated? r)))))
+
+  ;; Explains whether path is matched by gi, failing closed on invalid paths.
+  (def gitignore-explain-checked ((gi GitIgnore) (path str) (is-dir? bool)) -> (res/Result IgnoreMatch str)
+    (let ((ri (gitignore-path-result gi path is-dir?)))
+      (if (fx< ri -1) (gitignore-path-error ri) (res/Ok (explain-rule gi ri)))))
 
   ;; Convenience wrapper returning (Matched line pattern negated?) or NoMatch with Git parent checks.
   (def gitignore-explain ((gi GitIgnore) (path str) (is-dir? bool)) -> IgnoreMatch
-    (match (gitignore-explain-checked gi path is-dir?) ((res/Ok m) m) ((res/Err _) (NoMatch))))
+    (explain-rule gi (gitignore-path-result gi path is-dir?)))
   ;; Returns (Matched line pattern negated?) or NoMatch for path alone without checking parents.
   (def gitignore-explain-direct ((gi GitIgnore) (path str) (is-dir? bool)) -> IgnoreMatch
     (if (or (fx> (len path) (gitignore-max-path-bytes gi)) (not (no-nul? path))) (NoMatch)
@@ -1659,28 +1643,30 @@
             (let ((rules (gitignore-rules gi))
                   (pset (build-path-bytes norm-path 0 nlen (gitignore-case-insensitive? gi) (cset-new))))
               (eval-direct-rev rules (fx- (vec-len rules) 1) norm-path (fx+ (last-slash-in norm-path 0 (fx- nlen 1)) 1) nlen pset eff-dir?)))))))
+  ;; A winning rule ignores the path unless it is a negation.
+  (def- ignore-rule? ((gi GitIgnore) (ri i64)) -> bool
+    (and (fx>= ri 0) (not (ignorerule-negated? (vec-ref (gitignore-rules gi) ri)))))
   ;; Evaluates whether path is ignored by gi (including parent directory prefixes), failing closed on invalid paths.
   (def gitignore-ignored-checked ((gi GitIgnore) (path str) (is-dir? bool)) -> (res/Result bool str)
-    (match (gitignore-explain-checked gi path is-dir?)
-      ((res/Err m) (res/Err m))
-      ((res/Ok m) (res/Ok (match m ((Matched _line _pat neg?) (not neg?)) ((NoMatch) nil))))))
+    (let ((ri (gitignore-path-result gi path is-dir?)))
+      (if (fx< ri -1) (gitignore-path-error ri) (res/Ok (ignore-rule? gi ri)))))
   ;; Convenience predicate returning true when path is ignored by gi (checking parent prefixes).
   (def gitignore-ignored-path? ((gi GitIgnore) (path str) (is-dir? bool)) -> bool
-    (match (gitignore-explain gi path is-dir?) ((Matched _line _pat neg?) (not neg?)) ((NoMatch) nil)))
+    (ignore-rule? gi (gitignore-path-result gi path is-dir?)))
   ;; Convenience predicate returning true when path is ignored by gi under full Git semantics.
   (def gitignore-ignored? ((gi GitIgnore) (path str) (is-dir? bool)) -> bool (gitignore-ignored-path? gi path is-dir?))
   ;; Filters a list of paths in order, keeping only non-ignored paths (trailing '/' marks dirs).
   (def- gitignore-filter-loop ((gi GitIgnore) (paths (list str)) (acc (list str))) -> (list str)
     (if (null paths) (reverse acc)
-      (let* ((p (car paths)) (n (len p)) (is-dir? (and (fx> n 0) (fx= (byte p (fx- n 1)) 47))))
-        (gitignore-filter-loop gi (cdr paths) (if (gitignore-ignored-path? gi p is-dir?) acc (cons p acc))))))
+      (let ((p (car paths)))
+        (gitignore-filter-loop gi (cdr paths) (if (gitignore-ignored-path? gi p nil) acc (cons p acc))))))
   ;; Convenience filter keeping non-ignored paths (trailing '/' marks dirs).
   (def gitignore-filter ((gi GitIgnore) (paths (list str))) -> (list str) (gitignore-filter-loop gi paths nil))
   ;; Fail-closed filter loop checking every path via gitignore-ignored-checked.
   (def- gitignore-filter-checked-loop ((gi GitIgnore) (paths (list str)) (acc (list str))) -> (res/Result (list str) str)
     (if (null paths) (res/Ok (reverse acc))
-      (let* ((p (car paths)) (n (len p)) (is-dir? (and (fx> n 0) (fx= (byte p (fx- n 1)) 47))))
-        (match (gitignore-ignored-checked gi p is-dir?)
+      (let ((p (car paths)))
+        (match (gitignore-ignored-checked gi p nil)
           ((res/Err m) (res/Err m))
           ((res/Ok ign?) (gitignore-filter-checked-loop gi (cdr paths) (if ign? acc (cons p acc))))))))
   ;; Fail-closed filter returning (res/Ok kept-paths) or (res/Err "glob: ...") on invalid paths.
