@@ -688,6 +688,13 @@
 (def- check-keys32 ((v i32-vec) (label str)) -> int
   (let ((h (check-sort32-vs-ref v label))) (check-argsort32 v (rs/radix-argsort-i32 v) (cat label ": argsort32")) h))
 
+;; Covers the final adjacent comparison and extrema that occur only at the first two indexes.
+(def- test-i32-dispatch-edges () -> int
+  (check-keys32 (i32-vec-set (i32-vec-set (fill-iota32 (i32-vec-make 128 0) 0 128) 126 127) 127 126)
+    "i32 ascending with last pair swapped")
+  (check-keys32 (i32-vec-set (i32-vec-set (i32-vec-make 128 10) 0 11) 1 9) "i32 minimum at index 1")
+  (check-keys32 (i32-vec-set (i32-vec-set (i32-vec-make 128 10) 0 9) 1 11) "i32 maximum at index 1"))
+
 ;; Test buckets of 33..255 elements, which are sorted by their next byte first, keys of both signs in a narrow range, whose
 ;; top bytes are only 0 and 255, keys with a constant second byte, correlated top and next bytes, same-sign keys crossing
 ;; 2^56 boundaries, and reversed small i32 inputs.
@@ -915,6 +922,7 @@
 
 ;; Pure test entry point following tests/run_pkg_test.aln convention (no top-level call).
 (def main () -> str
+  (test-i32-dispatch-edges)
   (let* ((h1 (test-i64-sizes-and-bounds))
          (h2 (test-i32-all))
          (h3 (test-i64-100k))

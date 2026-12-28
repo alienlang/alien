@@ -33,6 +33,22 @@
                          (_ nil)))
            (_ nil)))))
 
+;; x^255 = 1 modulo the generator, so in a 255-byte word an error in byte k < nsym leaves only remainder byte k nonzero.
+;; Walking k through two groups of four checks that each term alone keeps its group in the syndrome sweep.
+(def- rs-lone-remainder? ((word str) (k i64)) -> bool
+  (or (fx= k 8)
+      (let ((bad (cat (sub word 0 k) (bytes-byte (fxxor (byte word k) 57)) (sub word (fx+ k 1) 255))))
+        (and (match (rs/rs-decode bad 8 (i64-vec-make 0 0)) ((res/Ok p) (equal p (sub word 0 247))) (_ nil))
+             (rs-lone-remainder? word (fx+ k 1))))))
+
+;; Rejects invalid operands even when the other operand could take the zero fast path.
+(def- gf-byte-range? () -> bool
+  (let ((f (g/gf-default)))
+    (and (fx= (g/gf-mul f -1 0) -1) (fx= (g/gf-mul f 0 -1) -1) (fx= (g/gf-mul f 256 0) -1)
+         (fx= (g/gf-mul f 0 256) -1) (fx= (g/gf-mul f 255 0) 0) (fx= (g/gf-mul f 1 255) 255)
+         (fx= (g/gf-div f -1 1) -1) (fx= (g/gf-div f 256 1) -1)
+         (fx= (g/gf-div f 0 -1) -1) (fx= (g/gf-div f 0 256) -1))))
+
 ;; Pins field identities, nonprimitive rejection, polynomial convolution and division conventions.
 (def- gf-known () -> bool
   (let* ((f (g/gf-default)) (p (bytes-concat (list (bytes-byte 5) (bytes-byte 7) (bytes-byte 1))))
@@ -268,6 +284,9 @@
 ;; Runs the pure conformance suite and emits stable SHA-256 transcripts for the cross-target gate.
 (def main () -> str
   (cond
+    ((not (gf-byte-range?)) (error "FAIL GF byte operand validation"))
+    ((not (match (rs/rs-encode (random-bytes 7 247 (strbuf-new 247)) 8) ((res/Ok word) (rs-lone-remainder? word 0)) (_ nil)))
+     (error "FAIL RS lone remainder coefficient"))
     ((not (gf-known)) "FAIL GF known answer")
     ((not (rs-known)) "FAIL RS known answer")
     ((not (rs-widths? '(1 2 7 8 9 15 16 17 31 32 33 63 64 65 100 200 253 254))) "FAIL RS parity widths")

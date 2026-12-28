@@ -239,6 +239,9 @@
 (def main () -> str
   (cond
     ((not (rfc4648-vectors)) "FAIL: rfc4648 vectors")
+    ;; The first and last quanta are valid, so only the check of the second one in a pair can reject these.
+    ((not (and (th/err-p (b64/base64-decode "TWFuUG?uZg==")) (th/err-p (b64/base64-decode (cat "TWFuUG" (bytes-byte 199) "uZg==")))))
+     (error "FAIL: invalid second interior quantum"))
     ((not (length-sweep 0)) "FAIL: length sweep 0..160")
     ((not (rejection-tests)) "FAIL: rejection cases")
     ((not (noncanonical-tail-sweep 0 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
