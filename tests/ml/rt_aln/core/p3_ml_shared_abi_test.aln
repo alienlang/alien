@@ -234,6 +234,8 @@
 ;; Legacy C Linux ABI has 92 exports (79 header symbols + 11 rt_dw_* + 2 diagnostics).
 ;; Pure-Alien DSOs built by ext/ml/rt_aln/builder/runtime_build_pure.aln export those exact 92
 ;; symbols plus alien_ml_bridge_dispose (93 total, matching runtime_build_pure.aln:shared-exports).
+;; The 11 alien_ml_dw_* bridge spellings stay local via local: *; and must not appear as defined symbols.
+;; Any extra defined symbol, including those 11, fails this exact check.
 (def- elf-names ((header (list str))) -> (list str)
   (s/sort-strings
     (append header '("alien_ml_ffi_live_state" "alien_ml_test_shampoo_reg_stats"
@@ -259,7 +261,7 @@
 (def- check-elf! ((nm str) (path str) (expected (list str))) -> nil !exec
   (let ((defined (defined-functions (nm-list nm path "--defined-only") nil)))
     (check! (equal (s/sort-strings defined) expected)
-      (cat path ": defined symbols differ (found " (str (len defined)) ", expected 92); missing: "
+      (cat path ": defined symbols differ (found " (str (len defined)) ", expected " (str (len expected)) "); missing: "
         (string-join (absent-names expected defined nil) ", ")
         "; extra: " (string-join (absent-names defined expected nil) ", "))))
   (check-imports! (nm-list nm path "--undefined-only")))

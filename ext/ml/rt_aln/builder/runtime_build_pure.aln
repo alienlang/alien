@@ -218,6 +218,14 @@
     (if (null dirs) (reverse acc)
       (import-flags stage (cdr dirs) (cons (sh/path-join stage (car dirs)) (cons "--lib-dir" acc)))))
 
+  ;; Verify DW alias addresses in unstripped .symtab before strip discards the local side.
+  (def- check-dw-aliases! ((tmp str) (aliases (list (pair str str)))) -> str !fs-ro
+    (match (elf/elf-parse (read-file tmp))
+      ((r/Err e) (error (cat "runtime build: shared ELF audit: " e)))
+      ((r/Ok f)
+       (let ((why (audit/symtab-alias-error (elf/elffile-symtab f) aliases)))
+         (if why (error (cat "runtime build: shared ELF audit: " why)) tmp)))))
+
   ;; Compile hosted objects from the snapshot and link only the runtime's system dependencies.
   (def- compile! ((stage str) (files (list str)) (tools Toolchain) (native NativeTools) (shared bool) (tmp str)) -> str (!fs !fs-ro !exec)
     (let* ((cc (at native 0))
@@ -229,29 +237,31 @@
       (run! "compile" (append base (if shared (list "--lib" "--strict-c-abi") nil) (list "--out-obj" obj)))
       (if shared (link-shared! cc common stage obj tmp)
         (run! "link daemon" (list cc obj "-o" tmp "-pthread" "-ldl" "-lm")))
+      (if shared (check-dw-aliases! tmp (dw-aliases (dw-export-suffixes) nil)) nil)
       (run! "strip" (list (at native 1) "--strip-unneeded" "--" tmp))))
 
-  ;; The bridge uses alien_ml_dw_* because the compiler reserves the rt_ prefix. The public ABI keeps its old names.
+  ;; The bridge defines alien_ml_dw_* because the compiler reserves the rt_ prefix. The public ABI keeps the rt_dw_* names.
   (def- dw-export-suffixes () -> (list str)
     '("dense_ref" "hash_ref" "source_fd_open" "source_file_open" "source_mem_open" "stream_acquire_gpu_batch"
       "stream_create" "stream_destroy" "stream_release_gpu_batch" "stream_start" "uhm_ref"))
 
-  ;; Keep one alias manifest for linker definitions, the export allowlist and address verification.
+  ;; Keep one alias manifest for linker definitions. Only the rt_dw_* side is public; the alien_ml_dw_* side stays local.
   (def- dw-aliases ((xs (list str)) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null xs) (reverse acc)
       (let ((x (car xs))) (dw-aliases (cdr xs) (cons (cons (cat "rt_dw_" x) (cat "alien_ml_dw_" x)) acc)))))
 
-  ;; Export both spellings while keeping a single underlying function body.
-  (def- alias-names ((pairs (list (pair str str))) (acc (list str))) -> (list str)
+  ;; Only the rt_dw_* spellings are part of the 93-symbol contract. The alien_ml_dw_* spellings stay local via local: *;.
+  (def- dw-public-names ((pairs (list (pair str str))) (acc (list str))) -> (list str)
     (if (null pairs) (reverse acc)
-      (alias-names (cdr pairs) (cons (cdar pairs) (cons (caar pairs) acc)))))
+      (dw-public-names (cdr pairs) (cons (caar pairs) acc))))
 
   ;; GNU ld's symbol assignment preserves the referenced function type and value.
   (def- alias-flags ((pairs (list (pair str str))) (acc (list str))) -> (list str)
     (if (null pairs) (reverse acc)
       (alias-flags (cdr pairs) (cons (cat "-Wl,--defsym=" (caar pairs) "=" (cdar pairs)) acc))))
 
-  ;; The shared artifact must provide the full runtime C ABI and the Pure Alien disposal entry point.
+  ;; The shared artifact provides the full runtime C ABI and the Pure Alien disposal entry point: 93 symbols.
+  ;; The 11 alien_ml_dw_* spellings are local and must not appear here.
   (def- shared-exports () -> (list str)
     (append '("alien_ml_bridge_dispose"
       "alien_ml_ctx_pool_stats" "alien_ml_ctx_set_pool_cap_mb" "alien_ml_ctx_trim_pool"
@@ -279,7 +289,7 @@
       "alien_ml_ffi_upload_f32" "alien_ml_ffi_upload_f32_from_f64" "alien_ml_ffi_upload_multi"
       "alien_ml_ffi_upload_multi_into" "alien_ml_ffi_wgmma_grouped_gemm" "alien_ml_ffi_wgmma_jagged_attn_fwd"
       "alien_ml_ffi_wgmma_prepare" "alien_ml_ffi_write" "alien_ml_test_shampoo_reg_stats")
-      (alias-names (dw-aliases (dw-export-suffixes) nil) nil)))
+      (dw-public-names (dw-aliases (dw-export-suffixes) nil) nil)))
 
   ;; Link the optional Phase 1 Typed Alien-S bridge storage into the DSO with a closed export surface.
   (def- link-shared! ((cc str) (common (list str)) (stage str) (obj str) (tmp str)) -> str (!fs !fs-ro !exec)
@@ -296,7 +306,8 @@
                 (alias-flags (dw-aliases (dw-export-suffixes) nil) nil)
                 extra (list "-o" tmp "-pthread" "-ldl" "-lm")))))
 
-  ;; Reject the wrong image class before asking the general ELF reader to walk the tables.
+  ;; Reject the wrong image class before asking the general ELF reader to walk the tables. The DW alias addresses are
+  ;; checked pre-strip in check-dw-aliases!; the stripped audit enforces the exact 93-symbol set with no public pairs.
   (def- elf-error ((bytes str) (machine i64) (shared bool)) -> (? str) !fs-ro
     (match (elf/elf-parse-ehdr bytes)
       ((r/Err e) e)
@@ -304,7 +315,7 @@
        (or (audit/image-error h machine shared)
            (match (elf/elf-parse bytes)
              ((r/Err e) e)
-             ((r/Ok f) (if shared (audit/shared-error bytes f machine (shared-exports) (dw-aliases (dw-export-suffixes) nil))
+             ((r/Ok f) (if shared (audit/shared-error bytes f machine (shared-exports) nil)
                          (audit/daemon-error bytes f machine))))))))
 
   ;; The same audit guards every final or cached artifact and the read-only public verifier.
