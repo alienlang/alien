@@ -11,6 +11,10 @@
 ;;; - BigInt-safe shape-numel with zero dimensions ([0, 2^40, 2^40] valid, [0, 2^60] -> -1)
 ;;; - Locale-independent C-locale arg-f64 (tested under decimal-comma locale) & C99 hex floats
 ;;; - Host alloc / workspace 64 GiB upper cap
+;;; - Dynamic embedding root at header byte 184: get, set and replace, and rt-state-destroy! frees it, so 100
+;;;   sessions that never clear their root lose no FFI handle
+;;; - A busy root refuses to be replaced or destroyed and leaves the whole state intact for a retry (100 sessions in
+;;;   a row), and an invalid, freed, busy or poisoned new root is refused while the old one stays live
 
 (import cpu.rt_iface :as rt)
 
@@ -56,6 +60,153 @@
          (fx+ (chk! (not (eq (at aux 0) 'ok)) "rt-next-handle! raises without a free handle")
               (fx+ (chk! (and (fx= head head2) (fx= hwm hwm2)) "a refused tensor keeps no slot")
                    (chk! (eq (car (rt/rt-tensor-alloc! st (rt/DT-U8) (list 1) nil)) 'ok) "tensors work again once handles are back"))))))
+
+;; How many FFI handles this thread can still allocate.
+(def- free-handle-count () -> i64 !ffi
+  (let ((held (exhaust-ffi-handles (list))))
+    (free-ffi-handles held)
+    (length held)))
+
+;; The setter owns the root: replacing or clearing it frees the old handle, storing it again does not.
+(def- check-dyn-emb-root () -> i64 (!io !ffi)
+  (let* ((st (rt/rt-state-new 1))
+         (raw (rt/rtstate-raw st))
+         (start (rt/rt-dyn-emb-root-get st))
+         (_w (list (ffi-write-i64 raw 176 7) (ffi-write-i64 raw 192 9)))
+         (a (ffi-handle-new (list 1 2 3)))
+         (b (ffi-handle-new "tables"))
+         (_a (rt/rt-dyn-emb-root-set! st a))
+         (c1 (chk! (and (fx= start 0) (fx> a 0) (fx= (rt/rt-dyn-emb-root-get st) a) (fx= (ffi-read-i64-fx raw 184) a))
+                   "a new state has no root, and the root is stored at byte 184"))
+         (_a2 (rt/rt-dyn-emb-root-set! st a))
+         (c2 (chk! (equal (ffi-handle-get a) (list 1 2 3)) "storing the same root keeps it alive"))
+         (_b (rt/rt-dyn-emb-root-set! st b))
+         (c3 (chk! (and (fx= (ffi-handle-valid-p a) 0) (equal (ffi-handle-get (rt/rt-dyn-emb-root-get st)) "tables"))
+                   "replacing the root frees the old one"))
+         (_z (rt/rt-dyn-emb-root-set! st 0))
+         (c4 (chk! (and (fx= (ffi-handle-valid-p b) 0) (fx= (ffi-read-i64-fx raw 184) 0)) "clearing frees the root and zeroes byte 184"))
+         (c5 (chk! (and (fx= (ffi-read-i64-fx raw 176) 7) (fx= (ffi-read-i64-fx raw 192) 9)) "the words next to the root are untouched"))
+         (_d (rt/rt-state-destroy! st)))
+    (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 c5))))))
+
+;; Creates and destroys n sessions that each leave a root, a tensor and a workspace behind. Every other one is
+;; poisoned. Returns how many roots were stored and then freed by the destroy.
+(def- churn-sessions ((i i64) (n i64) (freed i64)) -> i64 !ffi
+  (if (fx>= i n)
+    freed
+    (let* ((st (rt/rt-state-new 1))
+           (root (ffi-handle-new (list i "tables")))
+           (_s (rt/rt-dyn-emb-root-set! st root))
+           (_t (rt/rt-tensor-alloc! st (rt/DT-F32) (list 16) nil))
+           (_w (rt/rt-host-ws! st 256))
+           (_p (if (fx= (fxand i 1) 1) (rt/rt-set-poisoned! st) 0))
+           (live (ffi-handle-valid-p root))
+           (_d (rt/rt-state-destroy! st)))
+      (churn-sessions (fx+ i 1) n (if (and (fx= live 1) (fx= (ffi-handle-valid-p root) 0)) (fx+ freed 1) freed)))))
+
+;; 100 sessions exceed the 62 FFI handles of a thread, so one leaked handle each could not even finish the loop.
+(def- check-dyn-emb-churn () -> i64 (!io !ffi)
+  (let* ((before (free-handle-count))
+         (freed (churn-sessions 0 100 0))
+         (after (free-handle-count)))
+    (fx+ (chk! (fx= freed 100) "rt-state-destroy! frees the root of all 100 sessions")
+         (chk! (and (fx> before 0) (fx= before after)) "100 sessions leak no FFI handle"))))
+
+;; Whether storing root is refused with an error that mentions why.
+(def- set-refused? ((st rt/RtState) (root i64) (why str)) -> bool (!ffi !try)
+  (let ((r (xa-try (lambda () (rt/rt-dyn-emb-root-set! st root)))))
+    (and (not (eq (at r 0) 'ok)) (fx>= (string-find (str (at r 1)) why 0) 0))))
+
+;; Every bad new root is refused, with and without an old root, and the old root stays stored and readable.
+(def- check-dyn-emb-bad-root () -> i64 (!io !ffi !try)
+  (let* ((st (rt/rt-state-new 1))
+         (raw (rt/rtstate-raw st))
+         (old (ffi-handle-new "old"))
+         (freed (ffi-handle-new "freed"))
+         (_f (ffi-handle-free freed))
+         (busy (ffi-handle-new "busy"))
+         (_t (ffi-handle-take busy))
+         (dead (ffi-handle-new "dead"))
+         (_p (ffi-handle-poison dead))
+         (why "not a live idle FFI handle")
+         (all-refused? (lambda () -> bool
+                         (and (set-refused? st -7 why) (set-refused? st 7 why) (set-refused? st freed why)
+                              (set-refused? st busy why) (set-refused? st dead why))))
+         (c1 (chk! (and (all-refused?) (fx= (ffi-read-i64-fx raw 184) 0)) "a state without a root refuses bad roots"))
+         (_z (rt/rt-dyn-emb-root-set! st 0))
+         (_o (rt/rt-dyn-emb-root-set! st old))
+         (c2 (chk! (and (all-refused?) (fx= (ffi-read-i64-fx raw 184) old) (equal (ffi-handle-get old) "old"))
+                   "a refused root leaves the old one stored and live"))
+         (c3 (chk! (and (fx= (ffi-handle-valid-p busy) 2) (fx= (ffi-handle-put busy "back") 1)) "a refused busy handle stays the caller's"))
+         (_b (rt/rt-dyn-emb-root-set! st busy))
+         (c4 (chk! (and (fx= (ffi-handle-valid-p old) 0) (equal (ffi-handle-get (rt/rt-dyn-emb-root-get st)) "back"))
+                   "the handle is accepted with its value once it is idle"))
+         (_z2 (rt/rt-dyn-emb-root-set! st 0))
+         (c5 (chk! (and (fx= (ffi-handle-valid-p busy) 0) (fx= (rt/rt-dyn-emb-root-get st) 0)) "0 still clears the root"))
+         (_d (list (ffi-handle-free dead) (rt/rt-state-destroy! st))))
+    (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 c5))))))
+
+;; A busy root can be neither replaced nor cleared, and storing it again is a no-op. A root freed behind the state's
+;; back is refused with its own message.
+(def- check-dyn-emb-busy-old () -> i64 (!io !ffi !try)
+  (let* ((st (rt/rt-state-new 1))
+         (raw (rt/rtstate-raw st))
+         (old (ffi-handle-new "old"))
+         (new (ffi-handle-new "new"))
+         (_o (rt/rt-dyn-emb-root-set! st old))
+         (v (ffi-handle-take old))
+         (c1 (chk! (and (set-refused? st new "root handle is busy") (set-refused? st 0 "root handle is busy"))
+                   "a busy root is not replaced or cleared"))
+         (_same (rt/rt-dyn-emb-root-set! st old))
+         (c2 (chk! (and (fx= (ffi-read-i64-fx raw 184) old) (fx= (ffi-handle-valid-p old) 2) (equal (ffi-handle-get new) "new"))
+                   "byte 184 and both handles are unchanged"))
+         (_put (ffi-handle-put old v))
+         (_n (rt/rt-dyn-emb-root-set! st new))
+         (c3 (chk! (and (fx= (ffi-handle-valid-p old) 0) (fx= (rt/rt-dyn-emb-root-get st) new)) "the root is replaced once it is back"))
+         (_x (ffi-handle-free new))
+         (c4 (chk! (and (set-refused? st 0 "not live on this thread") (fx= (ffi-read-i64-fx raw 184) new))
+                   "a root freed behind the state's back is refused"))
+         (_w (ffi-write-i64 raw 184 0))
+         (_d (rt/rt-state-destroy! st)))
+    (fx+ c1 (fx+ c2 (fx+ c3 c4)))))
+
+;; The bytes of the header, as a list of words.
+(def- header-words ((raw int) (i i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i 64) acc (header-words raw (fx+ i 1) (cons (ffi-read-i64-fx raw (fx* i 8)) acc))))
+
+;; Destroys n sessions whose root is busy at first. The refused destroy must leave header, tensor, workspace and
+;; root as they were, and the retry must free them. Returns how many sessions did both.
+(def- churn-busy-sessions ((i i64) (n i64) (good i64)) -> i64 (!ffi !try)
+  (if (fx>= i n)
+    good
+    (let* ((st (rt/rt-state-new 1))
+           (raw (rt/rtstate-raw st))
+           (root (ffi-handle-new (list i "tables")))
+           (_s (rt/rt-dyn-emb-root-set! st root))
+           (sl (cdr (rt/rt-tensor-alloc! st (rt/DT-F32) (list 16) nil)))
+           (hp (rt/tensorslot-host-ptr sl))
+           (ws (cdr (rt/rt-host-ws! st 256)))
+           (_v (list (ffi-write-i32 hp 60 i) (ffi-write-i64 ws 248 i)))
+           (_p (if (fx= (fxand i 1) 1) (rt/rt-set-poisoned! st) 0))
+           (before (header-words raw 0 nil))
+           (v (ffi-handle-take root))
+           (r (xa-try (lambda () (rt/rt-state-destroy! st))))
+           (kept (and (not (eq (at r 0) 'ok)) (equal before (header-words raw 0 nil)) (fx= (ffi-handle-valid-p root) 2)
+                      (fx= (ffi-read-i32 hp 60) i) (fx= (ffi-read-i64-fx ws 248) i)
+                      (eq (car (rt/rt-tensor-free! st (rt/tensorslot-handle sl))) 'ok)
+                      (eq (car (rt/rt-tensor-alloc! st (rt/DT-F32) (list 16) nil)) 'ok)))
+           (back (and (fx= (ffi-handle-put root v) 1) (equal (ffi-handle-get root) (list i "tables"))))
+           (_d (rt/rt-state-destroy! st))
+           (ok (and kept back (fx= (ffi-handle-valid-p root) 0))))
+      (churn-busy-sessions (fx+ i 1) n (if ok (fx+ good 1) good)))))
+
+;; 100 refused and retried destroys on a thread with 62 FFI handles.
+(def- check-dyn-emb-busy-destroy () -> i64 (!io !ffi !try)
+  (let* ((before (free-handle-count))
+         (good (churn-busy-sessions 0 100 0))
+         (after (free-handle-count)))
+    (fx+ (chk! (fx= good 100) "a refused destroy keeps all 100 states intact and the retry frees them")
+         (chk! (and (fx> before 0) (fx= before after)) "100 refused destroys leak no FFI handle"))))
 
 (def- alloc-n ((st rt/RtState) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
   (if (fx>= i n)
@@ -202,6 +353,13 @@
                    (chk! (and (eq (car (rt/rt-host-ws! sp 68719476737)) 'err)
                               (equal (rt/rterr-code (cdr (rt/rt-host-ws! sp 68719476737))) "ERR_OOM")) "host ws cap")))
          (_dsp (rt/rt-state-destroy! sp))
-         (tot (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 (fx+ c5 (fx+ c6 (fx+ c7 (fx+ c8 (fx+ c9 (fx+ c10 (fx+ c11 (fx+ c12 (fx+ c13 (fx+ c14 (fx+ c15 (fx+ c16 (fx+ c17 c18)))))))))))))))))))
+
+         ;; 10. Dynamic embedding root at byte 184 and its release by rt-state-destroy!
+         (c19 (check-dyn-emb-root))
+         (c20 (check-dyn-emb-churn))
+         (c21 (check-dyn-emb-bad-root))
+         (c22 (check-dyn-emb-busy-old))
+         (c23 (check-dyn-emb-busy-destroy))
+         (tot (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 (fx+ c5 (fx+ c6 (fx+ c7 (fx+ c8 (fx+ c9 (fx+ c10 (fx+ c11 (fx+ c12 (fx+ c13 (fx+ c14 (fx+ c15 (fx+ c16 (fx+ c17 (fx+ c18 (fx+ c19 (fx+ c20 (fx+ c21 (fx+ c22 c23))))))))))))))))))))))))
     (print (cat "[PASS] test_cpu_rt_iface: " (str tot) " checks (comma-locale=" (if (equal comma-loc "") "C-only" comma-loc) ")"))
     0))
