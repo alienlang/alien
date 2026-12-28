@@ -2130,8 +2130,11 @@
 ;; and nobody looks; in mode 3 worker 1 starts to nap and falls asleep one step later, also between two reads of the idle
 ;; counts; in mode 4 it falls asleep after any step or read while worker 2 begins to nap, which is what lets it sleep; in mode 5
 ;; worker 1, counted as a sleeper from the start, naps instead and moves to the other count, so that an owner that reads one
-;; count before and the other after sees nobody. Each run ends when worker 0 goes on with an actor. It fails when worker 0 switches while it still hides an actor, idle peer or not,
-;; when a ready actor stays hidden beside a napper, or when one stays behind while nobody has woken worker 1.
+;; count before and the other after sees nobody. In mode 6 no peer sleeps or naps, and a thief empties the inbox at any step.
+;; Each run ends when worker 0 goes on with an actor. It fails when worker 0 switches while it still hides an actor, idle peer or not,
+;; when a ready actor stays hidden beside a napper, or when one stays behind while nobody has woken worker 1. In every mode it
+;; also fails when worker 0 releases its lock without holding it, changes its overflow list without it as far as test_held can see,
+;; or still holds it once it has chosen an actor or found none.
 
 ;; Report whether form f contains an atomic exchange or a call, whose effect other workers can see.
 (def- xa-acr-ho-effect-p (f)
@@ -2142,7 +2145,22 @@
 ;; Adapt a live routine body: the thread context and the second value of a call come from globals, since a bare ELF has no
 ;; context register. With look-p, a peer may also look after every store, after every binding or assignment that exchanges
 ;; a word, and once a lock is taken. In modes 3 to 5 it may also look after every read of an idle count.
+;; Before a release of a lock word, and before a store to a list head, tail or length whose address is written (i64->ptr w) with a
+;; symbol w, test_held checks the lock. It does not see stores through a local pointer, such as those of rt_acr_runq_push_locked and
+;; rt_acr_pop_ready. A push without the lock shows only in what follows: a later release or list change, test_free or the list check.
 (def- xa-acr-ho-adapt (f look-p)
+  (let ((r (xa-acr-ho-adapt-form f look-p)) (x (xa-acr-ho-guarded f)))
+    (if (null x) r (list 'progn (list 'call-void "test_held" x) r))))
+
+;; Return the symbol in f that must be a worker whose lock is held, if it is a worker: f releases it or stores to its list through it.
+(def- xa-acr-ho-guarded (f)
+  (cond ((not (pairp f)) nil)
+        ((and (eq (car f) 'call-void) (equal (nth 1 f) "rt_spin_unlock")) (nth 2 f))
+        ((and (not (null (member (car f) '(store store-rel)))) (pairp (nth 2 f)) (eq (car (nth 2 f)) 'i64->ptr)
+              (symbolp (nth 1 (nth 2 f))) (not (null (member (nth 3 f) '(0 8 16 152)))))
+         (nth 1 (nth 2 f)))
+        (t nil)))
+(def- xa-acr-ho-adapt-form (f look-p)
   (cond
     ((not (pairp f)) f)
     ((and look-p (or (equal f '(load-acq i64 (i64->ptr (sym-addr "acr_idle_nappers")) 0))
@@ -2253,8 +2271,20 @@
           (progn (store i64 (i64->ptr (sym-addr "test_napped")) 0 1) (xadd i64 (i64->ptr (sym-addr "acr_idle_nappers")) 0 1)))))
     ;; 1: actor 1's I/O is done. 2: a message arrives for it. 3: a lane message does. Once it has parked, a real sender would
     ;; requeue it, which is not what these cases are about, so the event is dropped. Returns 0 to try again.
+    ;; 4: a thief takes the inbox. 5: so it does, and two steps later 6: another worker queues actor 4 on the list, once the lock is free.
+    ;; 7: another worker puts actor 5 into the inbox, and one step later 4.
     (routine "test_event" ((ev i64)) -> (i64) (attrs noguard)
-      (let ((p ptr (i64->ptr (call "test_act" 1))))
+      (let ((p ptr (i64->ptr (call "test_act" 1))) (b i64 (load i64 (i64->ptr (sym-addr "test_base")) 0)))
+        (if (== ev 6) (progn (if (!= (load i64 (i64->ptr b) 0) 0) (ret 0)) (call-void "test_list" 4) (ret 1)))
+        (if (== ev 7)
+          (progn (call-void "test_actor" 5 0) (store i64 (i64->ptr (+ (call "test_ctx" 8) 130304)) 0 (call "test_act" 5))
+            (store i64 (i64->ptr (sym-addr "test_ev")) 0 4)
+            (store i64 (i64->ptr (sym-addr "test_j")) 0 (+ (load i64 (i64->ptr (sym-addr "test_step")) 0) 1)) (ret 0)))
+        (if (>= ev 4) (store i64 (i64->ptr (+ (call "test_ctx" 8) 130304)) 0 0))
+        (if (== ev 4) (ret 1))
+        (if (== ev 5)
+          (progn (store i64 (i64->ptr (sym-addr "test_ev")) 0 6)
+            (store i64 (i64->ptr (sym-addr "test_j")) 0 (+ (load i64 (i64->ptr (sym-addr "test_step")) 0) 2)) (ret 0)))
         (if (or (== (load i64 p 16) 4) (== (load i64 p 16) 5)) (ret 1))
         (if (== ev 1) (progn (store i64 p 216 1) (ret 1)))
         (if (== ev 3) (progn (xadd i64 p 152 281474976710656) (ret 1)))
@@ -2268,19 +2298,30 @@
         (if (and (!= ev 0) (>= n (load i64 (i64->ptr (sym-addr "test_j")) 0)))
           (if (!= (call "test_event" ev) 0) (store i64 (i64->ptr (sym-addr "test_ev")) 0 0)))
         (if (== (load i64 (i64->ptr (sym-addr "test_mode")) 0) 3) (call-void "test_nap" n)
-          (if (and (== n (load i64 (i64->ptr (sym-addr "test_k")) 0)) (!= (load i64 (i64->ptr (sym-addr "test_mode")) 0) 2)) (call-void "test_peer_looks"))))
+          (if (and (== n (load i64 (i64->ptr (sym-addr "test_k")) 0)) (!= (load i64 (i64->ptr (sym-addr "test_mode")) 0) 2)
+                   (!= (load i64 (i64->ptr (sym-addr "test_mode")) 0) 6)) (call-void "test_peer_looks"))))
       (store i64 (i64->ptr (sym-addr "test_armed")) 0 1))))
 
 ;; Judge the run when worker 0 goes on with an actor. Exit 0: fine. 1: fine, and the peer never looked. 2: the event is also
 ;; still to come. 10: private actors beside a napper. 11: a ready actor, seen or private, waits and nobody woke worker 1.
-;; 12: private actors at a switch, or at any time in a case that starts without them. 13: a switch with a wrong argument. In modes
-;; 4 and 5 the napper finds public actors.
+;; 12: private actors at a switch, or at any time in a case that starts without them. 13: a switch with a wrong argument. 14: the
+;; list's head, tail and length disagree. 15: worker 0 released its lock or changed its list without the lock. 16: it still holds the
+;; lock although selection is over, or hands over a lock that it does not hold. In modes 4 and 5 the napper finds public actors.
 (def- xa-acr-ho-judge ()
-  '((routine "test_done" ((goes_on i64)) -> () (attrs noguard)
+  '((routine "test_held" ((a i64)) -> () (attrs noguard)
+      (if (and (== a (load i64 (i64->ptr (sym-addr "test_base")) 0)) (== (load i64 (i64->ptr a) 0) 0)) (sys-void exit_group 15)))
+    ;; Selection is over at every switch, at the idle path and at the end of a run, so worker 0 must not hold its lock. The one
+    ;; exception is a direct switch from an actor that waits for I/O: it hands the lock over, and w+96 = w - 64 says so.
+    (routine "test_free" () -> () (attrs noguard)
+      (let* ((w i64 (load i64 (i64->ptr (sym-addr "test_base")) 0)) (p ptr (i64->ptr w)))
+        (if (== (== (load i64 p 0) 0) (== (load i64 p 96) (- w 64))) (sys-void exit_group 16))))
+    (routine "test_done" ((goes_on i64)) -> () (attrs noguard)
+      (call-void "test_free")
       (let* ((w ptr (i64->ptr (load i64 (i64->ptr (sym-addr "test_base")) 0))) (c ptr (i64->ptr (call "test_ctx" 8)))
              (left i64 (load i64 (i64->ptr (sym-addr "test_left")) 0)) (mode i64 (load i64 (i64->ptr (sym-addr "test_mode")) 0))
              (hid i64 (if (> (load i64 c 130432) (load i64 c 128000)) 1 0))
              (seen i64 (if (or (!= (load i64 w 80) 0) (!= (load i64 w 8) 0) (< (load i64 c 127936) (load i64 c 128000)) (!= (load i64 c 130304) 0)) 1 0)))
+        (if (or (!= (== (load i64 w 8) 0) (== (load i64 w 16) 0)) (!= (== (load i64 w 8) 0) (== (load i64 w 152) 0))) (sys-void exit_group 14))
         (if (!= goes_on 0)
           (progn
             (if (and (!= (load i64 (i64->ptr (sym-addr "acr_idle_nappers")) 0) 0) (!= hid 0)) (sys-void exit_group 10))
@@ -2294,6 +2335,7 @@
     ;; All three arguments must be right: the slot of whoever runs now, then the stack and context of the worker or of the actor in
     ;; w+88. A routine that reads them again after a call, as rt_acr_recv does past private actors (9, 25), can read a wrong word.
     (routine "rt_acr_ctx_switch" ((out i64) (sp i64) (tc i64)) -> () (attrs noguard)
+      (call-void "test_free")
       (let* ((w i64 (load i64 (i64->ptr (sym-addr "test_base")) 0)) (a i64 (call "test_act" 1)) (ac i64 (call "test_ctx" 1))
              (wtc i64 (load i64 (i64->ptr w) 48)) (nx i64 (load i64 (i64->ptr w) 88)))
         (if (!= out (if (== (load i64 (i64->ptr (sym-addr "test_tc")) 0) wtc) (+ w 40) (+ a 24))) (sys-void exit_group 13))
@@ -2323,29 +2365,35 @@
 ;; deque, 15, 16 from the slot. 17 to 19 park, but are ready at once. 20 spawns. 21 meets thieves. 22 is 14 with private actors.
 ;; 23 is 19 with actor 4 in the slot, and 24 is preempted beside it. 25 and 26 are 9 and 8, but the message arrives or the I/O
 ;; ends once the direct switch is off. 27 is 5 with another actor in the inbox. 28 is 15 with private actors. 29 and 30
-;; are 22 and 6 when the I/O ends.
+;; are 22 and 6 when the I/O ends. In 31 to 35 worker 0 looks at the inbox (5) under its lock and gives the lock up to drain it, but
+;; the thief is faster: 31 with actor 4 in the list, 32 also with actor 2 in the slot, 33 with a list that fills only then, 34 with
+;; the preempted actor 1 in the list after a long run of handoffs. In 35 the lock is still held from the preemption, and the inbox fills late.
 (def- xa-acr-ho-prepare ()
   '((routine "test_prepare" ((c i64)) -> () (attrs noguard)
       (let* ((w ptr (i64->ptr (load i64 (i64->ptr (sym-addr "test_base")) 0))) (s ptr (i64->ptr (call "test_ctx" 8))) (x i64 (call "test_act" 4)))
-        (store i64 w 144 (if (or (== c 1) (== c 5) (== c 27)) 15 (if (== c 3) 63 (if (or (== c 4) (== c 16)) 7 1))))
+        (store i64 w 144 (if (or (== c 1) (== c 5) (== c 27) (== c 34)) 15 (if (or (== c 3) (>= c 31)) 63 (if (or (== c 4) (== c 16)) 7 1))))
         (store i64 (i64->ptr (sym-addr "test_ev")) 0
-          (if (or (== c 11) (== c 12) (== c 13) (== c 14) (== c 18) (== c 19) (== c 23) (== c 26) (>= c 29)) 1
-            (if (or (== c 15) (== c 25) (== c 28)) 2 (if (== c 17) 3 0))))
+          (if (or (== c 11) (== c 12) (== c 13) (== c 14) (== c 18) (== c 19) (== c 23) (== c 26) (== c 29) (== c 30)) 1
+            (if (>= c 31) (if (== c 33) 5 (if (== c 35) 7 4)) (if (or (== c 15) (== c 25) (== c 28)) 2 (if (== c 17) 3 0)))))
         (call-void "test_actor" 4 0)
         ;; Private actors.
         (if (or (== c 22) (== c 29)) (call-void "test_deque" 4 0))
-        (if (or (<= c 10) (== c 20) (== c 22) (== c 25) (== c 26) (>= c 28))
+        (if (or (<= c 10) (== c 20) (== c 22) (== c 25) (== c 26) (== c 28) (== c 29) (== c 30))
           (progn (store i64 (i64->ptr (sym-addr "test_hides")) 0 1) (call-void "test_deque" 2 0) (call-void "test_deque" 3 0)))
         ;; Actor 4 in the runnext slot (2, 9, 10, 15, 16, 23 to 25, 28), list (3, 6, 8, 26, 30), inbox (4, 17, 18), timer (5, 27) or
-        ;; public deque (13, 14, 19). Actor 5 in the inbox (16, 27).
+        ;; public deque (13, 14, 19). Actor 5 in the inbox (16, 27, 31 to 34). A timer of actor 6 that is not due (31 to 34).
         (if (or (== c 2) (== c 9) (== c 10) (== c 15) (== c 16) (== c 23) (== c 24) (== c 25) (== c 28)) (store i64 w 80 x))
-        (if (or (== c 3) (== c 6) (== c 8) (== c 26) (== c 30)) (call-void "test_list" 4))
+        (if (or (== c 3) (== c 6) (== c 8) (== c 26) (== c 30) (== c 31) (== c 32)) (call-void "test_list" 4))
+        (if (== c 32) (progn (call-void "test_actor" 2 0) (store i64 w 80 (call "test_act" 2))))
+        (if (== c 34) (store i64 w 120 64))
         (if (or (== c 4) (== c 17) (== c 18)) (store i64 s 130304 x))
-        (if (or (== c 16) (== c 27)) (progn (call-void "test_actor" 5 0) (store i64 s 130304 (call "test_act" 5))))
+        (if (or (== c 16) (== c 27) (and (>= c 31) (<= c 34))) (progn (call-void "test_actor" 5 0) (store i64 s 130304 (call "test_act" 5))))
         (if (or (== c 5) (== c 27))
           (let ((h ptr (i64->ptr (call "test_ctx" 11))))
             (store i64 (i64->ptr x) 16 4) (store i64 (i64->ptr x) 128 500) (store i64 (i64->ptr x) 144 1)
             (store i64 h 0 1) (store i64 h 16 500) (store i64 h 24 x) (store i64 w 24 (ptr->i64 h))))
+        (if (and (>= c 31) (<= c 34))
+          (let ((h ptr (i64->ptr (call "test_ctx" 11)))) (store i64 h 0 1) (store i64 h 16 5000) (store i64 h 24 (call "test_act" 6)) (store i64 w 24 (ptr->i64 h))))
         (if (or (== c 13) (== c 14) (== c 19)) (call-void "test_deque" 4 1))
         ;; No context of its own (12, 15, 16, 28), or one that belongs to another worker (14, 22, 29): worker 0 cannot switch to it directly.
         (if (or (== c 12) (== c 15) (== c 16) (== c 28)) (store i64 (i64->ptr x) 32 0))
@@ -2358,8 +2406,8 @@
             (store i64 s 127936 6) (store i64 s 130440 0)))))
     ;; What actor 1 does then. Yield kinds: 1 is preempted, 3 ends, 6 waits for a message.
     (routine "test_action" ((c i64) (w i64) (a i64) (ac i64)) -> () (attrs noguard)
-      (if (or (<= c 5) (== c 21) (== c 24) (== c 27))
-        (progn (store i64 (i64->ptr (+ ac 122928)) 0 (if (== c 24) 1 3)) (store i64 (i64->ptr (sym-addr "test_armed")) 0 2) (ret)))
+      (if (or (<= c 5) (== c 21) (== c 24) (== c 27) (>= c 31))
+        (progn (store i64 (i64->ptr (+ ac 122928)) 0 (if (or (== c 24) (>= c 34)) 1 3)) (store i64 (i64->ptr (sym-addr "test_armed")) 0 2) (ret)))
       (if (== c 17)
         (progn (store i64 (i64->ptr (+ ac 122928)) 0 6) (store i64 (i64->ptr (+ ac 122936)) 0 -900000000)
           (store i64 (i64->ptr (sym-addr "test_armed")) 0 2) (ret)))
@@ -2377,6 +2425,8 @@
     (routine "rt_acr_reactor_poll_shard" ((w i64) (block i64) (dl i64) (take i64) (out i64)) -> () (attrs noguard)
       (store i64 (i64->ptr (sym-addr "test_polled")) 0 1) (store i64 (i64->ptr (call "test_act" 4)) 16 1)
       (store i64 (i64->ptr out) 0 (call "test_act" 4)) (call-void "test_look"))
+    ;; No peer has I/O that is ready (33, when the actor is queued too late for this turn).
+    (routine "rt_acr_reactor_steal_poll_peers" ((w i64) (take i64) (out i64) (dl i64)) -> () (attrs noguard) (ret))
     (routine "rt_acr_clock_now" ((tc i64)) -> (i64) (attrs noguard) (ret 1000))
     (routine "rt_acr_reap_actor" ((w i64) (act i64) (err i64)) -> () (attrs noguard) (ret))
     (routine "rt_acr_mlane_sync_worker" ((tc i64)) -> () (attrs noguard) (ret))
@@ -2435,7 +2485,8 @@
         (ret 0)))
     (routine "_start" () -> () (attrs noguard)
       (let ((c i64 0) (bad i64 0))
-        (while (< c 31)
+        (while (< c 36)
+          (if (>= c 31) (progn (set! bad (+ bad (call "test_case_mode" c 6))) (set! c (+ c 1)) (continue)))
           ;; In mode 2 only a requeued actor beside others (17 to 19, 23, 24, 27) must wake somebody anew.
           (set! bad (+ (+ bad (call "test_case_mode" c 0)) (call "test_case_mode" c 1)))
           (set! bad (+ (+ (+ bad (call "test_case_mode" c 3)) (call "test_case_mode" c 4)) (call "test_case_mode" c 5)))
