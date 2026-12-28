@@ -2088,7 +2088,8 @@
                   (make-PrunedCtrl pok (if pok defs nil))))))))))
 
   ;; Verify proof-file compiles cleanly with strict-lean-args, standard axioms on every target theorem, AND passes over native-fuel-sealed clean extractions.
-  ;; Where fuel was sealed, the routine also records whether the pruned slice carried the proof, without letting that answer change the control.
+  ;; Where fuel was sealed and the proof names `AlienNative`, which alone can lead to a pruned replay, the routine also records
+  ;; whether the pruned slice carried the proof, without letting that answer change the control.
   (def- check-ctrl-proofs ((ctx RunCtx) (rlist (list str)) (rdirs (map str str)) (ms (list MutantSpec))
                            (pruned (map str PrunedCtrl)))
       -> (values bool (map str PrunedCtrl) str) (!fs !exec !try)
@@ -2128,7 +2129,8 @@
                                          (run-ctrl-proof-check ctx sdir cpath qthms
                                            "positive control proof depends on exhausted fuel (failed on sealed AlienNative extraction)")
                                          (if ok2 (check-ctrl-proofs ctx (cdr rlist) rdirs ms
-                                             (put pruned r (try-ctrl-pruned ctx rdir emod cpath qthms old largs)))
+                                             (put pruned r (if (s/contains pbody "AlienNative") (try-ctrl-pruned ctx rdir emod cpath qthms old largs)
+                                                             (make-PrunedCtrl nil nil))))
                                            (values nil pruned err2)))))))))))))))))))))
 
   ;; Collect valid column-aware ThmSpans for every theorem in thms from span index idx; fails closed if any missing/ambiguous.
