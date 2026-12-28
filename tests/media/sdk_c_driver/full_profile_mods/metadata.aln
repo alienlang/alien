@@ -1,0 +1,50 @@
+;;; Full-profile C ABI metadata and forced allocation-failure checks.
+
+(module sdk_c_driver.full_profile_mods.metadata
+  (export test-full-meta-exif test-full-meta-oom)
+  (import sdk_c_driver.support :only (e-ok e-oom chk zalloc free-all hex-buf u8@ u32@ u64@ ptr@ meta-new))
+  (import sdk_c_driver.context :only (b-fail-meta-slot))
+
+  (extern-c amm-meta-free "amm_meta_free" ((m c-ptr)) -> void)
+  (extern-c amm-meta "amm_extract_meta" ((d c-ptr) (n u64) (out c-ptr)) -> i32)
+
+  ;; Asserts every AmmMeta pointer/length is NULL/0 with struct_size intact.
+  (def- meta-empty-p ((m int)) -> bool !ffi
+    (and (= (u32@ m 0) 56) (= (ptr@ m 8) 0) (= (u64@ m 16) 0) (= (ptr@ m 24) 0) (= (u64@ m 32) 0)
+         (= (ptr@ m 40) 0) (= (u64@ m 48) 0)))
+
+  ;; extract_meta on the orientation-6 JPEG: 26-byte TIFF EXIF, no ICC/XMP; meta_free resets and is idempotent.
+  (def test-full-meta-exif ((o6 (list int))) -> i64 (!io !ffi)
+    (let ((m (meta-new)))
+      (chk (and (= (amm-meta (at o6 0) (at o6 1) m) (e-ok)) (= (ptr@ m 8) 0) (= (u64@ m 16) 0)
+                (not (= (ptr@ m 24) 0)) (= (u64@ m 32) 26) (= (u8@ (ptr@ m 24) 0) 73) (= (u8@ (ptr@ m 24) 1) 73)
+                (= (u8@ (ptr@ m 24) 2) 42) (= (ptr@ m 40) 0) (= (u64@ m 48) 0)) "meta exif-only")
+      (amm-meta-free m)
+      (chk (meta-empty-p m) "meta_free reset")
+      (amm-meta-free m)
+      (free-all (list m))))
+
+  ;; AMM_TESTING: ICC (APP2) + XMP (APP1) + EXIF JPEG; forced OOM on slots 1/2 yields all-empty out, then full success.
+  (def test-full-meta-oom ((o6 (list int))) -> i64 (!io !ffi)
+    (let* ((n6 (at o6 1)) (jl (+ 81 (- n6 2))) (j3 (zalloc jl))
+           (hdr (hex-buf (cat "ffd8ffe20020" "4943435f50524f46494c4500" "0101" "41414141414141414141414141414141"
+                              "ffe1002b" "687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f00"
+                              "3c783a786d706d6574612f3e") 81)))
+      (ffi-memcpy j3 hdr 81)
+      (ffi-memcpy (ffi-ptr-add j3 81) (ffi-ptr-add (at o6 0) 2) (- n6 2))
+      (meta-oom-slot j3 jl 1)
+      (meta-oom-slot j3 jl 2)
+      (let ((m3 (meta-new)))
+        (chk (and (= (amm-meta j3 jl m3) (e-ok)) (not (= (ptr@ m3 8) 0)) (= (u64@ m3 16) 16) (not (= (ptr@ m3 24) 0))
+                  (= (u64@ m3 32) 26) (not (= (ptr@ m3 40) 0)) (= (u64@ m3 48) 12)) "meta icc+exif+xmp")
+        (amm-meta-free m3)
+        (free-all (list m3 j3 hdr)))))
+
+  ;; One forced-OOM metadata slot.
+  (def- meta-oom-slot ((j3 int) (jl int) (slot i64)) -> i64 (!io !ffi)
+    (let ((mf (meta-new)))
+      (b-fail-meta-slot slot)
+      (let ((rc (amm-meta j3 jl mf)))
+        (b-fail-meta-slot -1)
+        (chk (and (= rc (e-oom)) (meta-empty-p mf)) (cat "meta OOM slot " (str slot)))
+        (free-all (list mf))))))

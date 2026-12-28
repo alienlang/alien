@@ -3,27 +3,22 @@
 
 (module sdk_c_driver.full_profile
   (export enc test-profile-full post-shutdown-full pre-shutdown-meta)
-  (import media_simd_helpers :as simd)
-  (import sdk_c_driver.support :only (e-ok e-arg e-unsup e-limit e-oom pix-rgb pix-rgba fmt-png fmt-ll fmt-vp8 fmt-jpeg
-          m64p1 m256p1 chk zalloc free-all hex-buf hex-step has-sub fill mem-eq last-err u8@ u32@ u64@ ptr@ u32! u8!
-          ptr! u64! img-data img-len img-w img-h img-ch img-ori img-applied img-new lim-new lim-with probe-new meta-new
-          guarded-copy b-guarded-free))
-  (import sdk_c_driver.context :only (b-fail-meta-slot))
+  (import sdk_c_driver.support :only (e-ok e-arg e-unsup e-limit pix-rgb pix-rgba fmt-png fmt-ll fmt-vp8 fmt-jpeg
+          chk zalloc free-all hex-buf has-sub mem-eq last-err u8@ u32@ u64@ ptr@ u32! u8! img-data img-len img-w img-h
+          img-ori img-applied img-new lim-new lim-with meta-new guarded-copy b-guarded-free))
+  (import sdk_c_driver.full_profile_mods.encode :only (enc-slots enc-expect test-webp-lossless-early-stop))
+  (import sdk_c_driver.full_profile_mods.spatial :only (test-full-probe test-full-region test-full-thumb-contract thumb-orient))
+  (import sdk_c_driver.full_profile_mods.metadata :only (test-full-meta-exif test-full-meta-oom))
+  (import sdk_c_driver.full_profile_mods.camera :only (test-full-nv21))
 
   (extern-c amm-meta-free "amm_meta_free" ((m c-ptr)) -> void)
   (extern-c amm-image-free "amm_image_free" ((img c-ptr)) -> void)
   (extern-c amm-buffer-free "amm_buffer_free" ((b c-ptr)) -> void)
   (extern-c amm-decode "amm_decode" ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
   (extern-c amm-exif "amm_exif_orientation" ((in c-ptr) (n u64) (ori c-ptr)) -> i32)
-  ;; Direct C-ABI call: quality is in 0..100, matching uint8_t on SysV x86-64 (stack slot) and AAPCS64 (w6).
-  (extern-c amm-encode "amm_encode"
-            ((px c-ptr) (n u64) (w u32) (h u32) (pf u32) (fmt u32) (q u32) (lim c-ptr) (ob c-ptr) (ol c-ptr)) -> i32)
   (extern-c amm-nv21 "amm_camera_nv21_grade"
             ((nv c-ptr) (n u64) (sw u32) (sh u32) (ys u32) (uvs u32) (dw u32) (dh u32) (preset u32) (seed u32)
              (out c-ptr) (cap u64)) -> i32)
-  (extern-c amm-probe "amm_probe" ((d c-ptr) (n u64) (out c-ptr)) -> i32)
-  (extern-c amm-region "amm_decode_region"
-            ((d c-ptr) (n u64) (rx u32) (ry u32) (rw u32) (rh u32) (lim c-ptr) (out c-ptr)) -> i32)
   (extern-c amm-meta "amm_extract_meta" ((d c-ptr) (n u64) (out c-ptr)) -> i32)
   (extern-c amm-thumb "amm_decode_thumbnail"
             ((d c-ptr) (n u64) (mw u32) (mh u32) (lim c-ptr) (out c-ptr)) -> i32)
@@ -43,25 +38,9 @@
       (free-all (list p tiff))
       (list out total)))
 
-  ;; Encode and read both output slots; cap failures start with a live pointer and positive length.
-  (def- enc-slots ((px int) (n i64) (w i64) (h i64) (pf i64) (fmt i64) (q i64) (lim int) (seed bool)) -> (list int) (!io !ffi)
-    (let* ((ob (ptr! (zalloc 8) 0 (if seed px 0))) (ol (u64! (zalloc 8) 0 (if seed n 0)))
-           (rc (amm-encode px n w h pf fmt q lim ob ol))
-           (r (list rc (ptr@ ob 0) (u64@ ol 0))))
-      (free-all (list ob ol))
-      r))
-
   ;; Start normal encodes with empty output slots.
   (def enc ((px int) (n i64) (w i64) (h i64) (pf i64) (fmt i64) (q i64) (lim int)) -> (list int) (!io !ffi)
     (enc-slots px n w h pf fmt q lim nil))
-
-  ;; Asserts an encode result code, and for AMM_OK a non-NULL buffer of 0 < len <= max-len (freed afterwards);
-  ;; for errors the output slots must be reset to NULL/0.
-  (def- enc-expect ((r (list int)) (want i64) (max-len i64) (tag str)) -> i64 (!io !ffi)
-    (if (= want (e-ok))
-      (progn (chk (and (= (at r 0) 0) (not (= (at r 1) 0)) (> (at r 2) 0) (<= (at r 2) max-len)) tag)
-             (amm-buffer-free (at r 1)) 0)
-      (chk (and (= (at r 0) want) (= (at r 1) 0) (= (at r 2) 0)) tag)))
 
   ;; Short-limits and RGBA-into-JPEG/VP8 rejections, then PNG / WebP-LL (exact) / WebP-VP8 round-trips.
   (def- test-full-roundtrips ((rgb int) (rgba int) (w i64) (h i64)) -> i64 (!io !ffi)
@@ -100,16 +79,6 @@
       (enc-expect (enc px1 4 1 1 (pix-rgba) (fmt-ll) 75 lbig) (e-ok) any "webp-ll 128 MiB cap")
       (free-all (list lbig lsmall l80 l20 px1))))
 
-  ;; A noisy raster exceeds the encoder's internal floor and stops before it can report a final size.
-  (def- test-webp-lossless-early-stop () -> i64 (!io !ffi)
-    (let* ((n 12288) (rgb (zalloc n)) (lim (lim-with 40 64))
-           (noise (simd/make-rand-u8 n 1717)))
-      (ffi-write-bytes rgb n (bytes-from-tvec noise 0 n))
-      (enc-expect (enc-slots rgb n 64 64 (pix-rgb) (fmt-ll) 75 lim t) (e-limit) 0 "webp-ll 64 B early stop")
-      (chk (equal (last-err) "amm: encoder stopped at the output limit (max_output_bytes=64 bytes)")
-           "webp-ll early stop reports the configured cap")
-      (free-all (list rgb lim))))
-
   ;; Encodes rgb (w x h) as JPEG at quality q and returns the orientation-6 injected (ptr len).
   (def- jpeg-ori6 ((rgb int) (n i64) (w i64) (h i64) (q i64)) -> (list int) (!io !ffi)
     (let ((r (enc rgb n w h (pix-rgb) (fmt-jpeg) q 0)))
@@ -135,93 +104,6 @@
       (amm-image-free dec)
       (free-all (list lim))))
 
-  ;; NV21 camera grading: exact len, +1 rejection, >256 MiB out_cap, in/out overlap, and bad stride.
-  (def- test-full-nv21 () -> i64 (!io !ffi)
-    (let ((nv (zalloc 384)) (extra (zalloc 385)) (out (zalloc 256)))
-      (fill nv 128 384)
-      (fill extra 128 385)
-      (chk (= (amm-nv21 nv 384 16 16 16 16 8 8 1 42 out 256) (e-ok)) "nv21 exact len")
-      (chk (= (amm-nv21 nv 384 16 16 16 16 8 8 1 42 out 255) (e-limit)) "nv21 short out_cap")
-      (chk (and (has-sub (last-err) "out_cap") (has-sub (last-err) "need 256 bytes, have 255)"))
-           "nv21 output limit reports required bytes and the supplied capacity")
-      (chk (= (amm-nv21 extra 385 16 16 16 16 8 8 1 42 out 256) (e-arg)) "nv21 len + 1")
-      (chk (= (amm-nv21 nv 384 16 16 16 16 8 8 1 42 out 314572800) (e-ok)) "nv21 out_cap 300 MiB")
-      (chk (= (amm-nv21 nv 384 16 16 16 16 4 4 0 1 nv 64) (e-arg)) "nv21 in/out overlap")
-      (chk (= (amm-nv21 nv 384 16 16 1 16 8 8 0 1 out 1) (e-arg)) "nv21 bad stride")
-      (free-all (list nv extra out))))
-
-  ;; One probe row (d n ok fmt w h ch bd prog first?): failures must leave struct_size intact and format 0.
-  (def- probe-row ((d int) (n int) (ok bool) (exp (list i64)) (first bool) (tag str)) -> i64 (!io !ffi)
-    (let* ((pr (probe-new)) (rc (amm-probe d n pr)))
-      (if (not ok)
-        (chk (and (not (= rc 0)) (= (u32@ pr 0) 24) (= (u32@ pr 4) 0)) (cat "probe reject " tag))
-        (progn
-          (chk (and (= rc 0) (= (u32@ pr 4) (at exp 0)) (= (u32@ pr 8) (at exp 1)) (= (u32@ pr 12) (at exp 2))
-                    (= (u8@ pr 16) (at exp 3)) (= (u8@ pr 19) (at exp 5))) (cat "probe " tag))
-          (if (fx> (at exp 4) 0) (chk (= (u8@ pr 17) (at exp 4)) (cat "probe bit_depth " tag)) 0)
-          (if first (chk (and (= (u8@ pr 18) 0) (= (u8@ pr 20) 1)) (cat "probe interlace/orient " tag)) 0)))
-      (free-all (list pr))))
-
-  ;; Probe fixtures: indexed PNG + tRNS, SOF2 / CMYK / 12-bit JPEG headers, GIF, BMP, and animated WebP (VP8X).
-  (def- test-full-probe ((png int) (pn int) (w i64) (h i64)) -> i64 (!io !ffi)
-    (let ((idx (hex-buf (cat "89504e470d0a1a0a0000000d" "494844520000000200000003" "080300000000000000000000"
-                             "03504c544511223300000000" "0000000174524e5380000000" "00000000004944415400000000") 73))
-          (sof2 (hex-buf "ffd8ffc20011080006000a03011100021101031101ffd9" 23))
-          (cmyk (hex-buf "ffd8ffc00014080008000c04011100021101031101041100ffd9" 26))
-          (b12 (hex-buf "ffd8ffc100110c0006000a03011100021101031101ffd9" 23))
-          (gif (hex-buf "474946383961040003000000003b" 14))
-          (bmp (zalloc 54))
-          (anim (hex-buf (cat "52494646160000005745425056503858" "0a00000002000000040000030000") 30)))
-      (hex-step bmp (cat "424d36000000000000003600000028000000" "020000000200000001001800") 0 30)
-      (probe-row png pn t (list 1 w h 4 8 0) t "encoded png")
-      (probe-row idx 73 t (list 1 2 3 4 8 0) nil "indexed png")
-      (probe-row sof2 23 t (list 4 10 6 3 0 1) nil "sof2 jpeg")
-      (probe-row cmyk 26 t (list 4 12 8 4 0 0) nil "cmyk jpeg")
-      (probe-row b12 23 nil nil nil "12-bit jpeg")
-      (probe-row gif 14 t (list 5 4 3 4 0 0) nil "gif")
-      (probe-row bmp 54 t (list 6 2 2 3 0 0) nil "bmp")
-      (probe-row anim 30 t (list 7 5 4 4 0 0) nil "webp anim")
-      (free-all (list idx sof2 cmyk b12 gif bmp anim))))
-
-  ;; Compares region pixel (rx, ry) of the 5x3 crop at (2, 1) against the source RGBA raster of width w.
-  (def- region-px-step ((reg int) (rgba int) (w i64) (i i64)) -> i64 (!io !ffi)
-    (if (fx>= i 15)
-      0
-      (let ((rx (fxmod i 5)) (ry (fx/ i 5)))
-        (chk (ffi-memeq (img-data reg) (fx* i 4) rgba (fx* (fx+ (fx* (fx+ ry 1) w) (fx+ rx 2)) 4) 4)
-             (cat "region pixel " (str i)))
-        (region-px-step reg rgba w (fx+ i 1)))))
-
-  ;; Region decode: pixel parity, asymmetric AmmLimits, and the exact max_output_bytes cap.
-  (def- test-full-region ((png int) (pn int) (rgba int) (w i64)) -> i64 (!io !ffi)
-    (let ((reg (img-new)) (l710 (u32! (lim-with 4 7) 8 10)) (l84 (u32! (lim-with 4 8) 8 4))
-          (l59 (lim-with 40 59)) (l60 (lim-with 40 60)))
-      (chk (and (= (amm-region png pn 2 1 5 3 0 reg) (e-ok)) (= (img-w reg) 5) (= (img-h reg) 3) (= (img-ch reg) 4)
-                (= (img-len reg) 60) (= (img-ori reg) 1) (= (img-applied reg) 0)) "region 5x3")
-      (region-px-step reg rgba w 0)
-      (amm-image-free reg)
-      (chk (and (= (amm-region png pn 0 0 2 2 l710 reg) (e-limit)) (= (img-data reg) 0) (= (u32@ reg 0) 48))
-           "region asymmetric limits reject")
-      (chk (= (amm-region png pn 0 0 2 2 l84 reg) (e-ok)) "region asymmetric limits accept")
-      (amm-image-free reg)
-      (chk (= (amm-region png pn 2 1 5 3 l59 reg) (e-limit)) "region max_output_bytes 59")
-      (chk (= (amm-region png pn 2 1 5 3 l60 reg) (e-ok)) "region max_output_bytes 60")
-      (amm-image-free reg)
-      (free-all (list reg l710 l84 l59 l60))))
-
-  ;; Thumbnail contract: pre-submit validation preserves out, post-submit failure resets it.
-  (def- test-full-thumb-contract ((png int) (pn int)) -> i64 (!io !ffi)
-    (let ((th (u32! (img-new) 24 987)) (bad (hex-buf "01020304" 4)))
-      (chk (and (= (amm-thumb png pn 0 8 0 th) (e-arg)) (= (img-w th) 987)) "thumb max_w=0")
-      (chk (and (= (amm-thumb png pn 8 65536 0 th) (e-arg)) (= (img-w th) 987)) "thumb max_h=65536")
-      (chk (and (= (amm-thumb-ex png pn 8 8 2 0 th) (e-arg)) (= (img-w th) 987)) "thumb invalid preview option")
-      (chk (and (= (amm-thumb th 48 8 8 0 th) (e-arg)) (= (img-w th) 987)) "thumb in/out overlap")
-      (chk (and (= (amm-thumb png (m256p1) 8 8 0 th) (e-arg)) (= (img-w th) 987)) "thumb 256 MiB + 1")
-      (chk (and (= (amm-thumb png (m64p1) 8 8 0 th) (e-limit)) (= (img-w th) 987)) "thumb 64 MiB + 1")
-      (chk (and (= (amm-thumb bad 4 8 8 0 th) (e-unsup)) (= (img-w th) 0) (= (img-data th) 0) (= (u32@ th 0) 48))
-           "thumb unsupported resets out")
-      (free-all (list th bad))))
-
   ;; Fills p[i..n) with (i * 7) & 255.
   (def- fill-ramp7 ((p int) (i i64) (n i64)) -> i64 !ffi
     (if (fx>= i n) 0 (progn (ffi-write-u8 p i (fxand (fx* i 7) 255)) (fill-ramp7 p (fx+ i 1) n))))
@@ -232,15 +114,6 @@
       (thumb-orient o6 th 0)
       (thumb-orient o6 th 1)
       (free-all (list rgb16 (at o6 0) th))))
-
-  ;; One auto_orient thumbnail decode (8x6 stored, 6x8 when oriented).
-  (def- thumb-orient ((o6 (list int)) (th int) (ao i64)) -> i64 (!io !ffi)
-    (let ((lt (u8! (lim-new) 44 ao)))
-      (chk (and (= (amm-thumb (at o6 0) (at o6 1) 8 8 lt th) (e-ok))
-                (= (img-w th) (if (fx= ao 1) 6 8)) (= (img-h th) (if (fx= ao 1) 8 6)) (= (img-ch th) 3)
-                (= (img-ori th) 6) (= (img-applied th) ao)) (cat "thumb orient-6 auto_orient=" (str ao)))
-      (amm-image-free th)
-      (free-all (list lt))))
 
   ;; Checks the additive C entry against the old symbol, including the source byte in the v1 struct.
   (def- test-full-thumb-preview ((rgb int) (n i64) (w i64) (h i64)) -> i64 (!io !ffi)
@@ -279,47 +152,6 @@
         (b-guarded-free g (at r 2))
         (test-full-thumb-orient)
         (test-full-thumb-preview rgb 96 w h))))
-
-  ;; Asserts every AmmMeta pointer/length is NULL/0 with struct_size intact.
-  (def- meta-empty-p ((m int)) -> bool !ffi
-    (and (= (u32@ m 0) 56) (= (ptr@ m 8) 0) (= (u64@ m 16) 0) (= (ptr@ m 24) 0) (= (u64@ m 32) 0)
-         (= (ptr@ m 40) 0) (= (u64@ m 48) 0)))
-
-  ;; extract_meta on the orientation-6 JPEG: 26-byte TIFF EXIF, no ICC/XMP; meta_free resets and is idempotent.
-  (def- test-full-meta-exif ((o6 (list int))) -> i64 (!io !ffi)
-    (let ((m (meta-new)))
-      (chk (and (= (amm-meta (at o6 0) (at o6 1) m) (e-ok)) (= (ptr@ m 8) 0) (= (u64@ m 16) 0)
-                (not (= (ptr@ m 24) 0)) (= (u64@ m 32) 26) (= (u8@ (ptr@ m 24) 0) 73) (= (u8@ (ptr@ m 24) 1) 73)
-                (= (u8@ (ptr@ m 24) 2) 42) (= (ptr@ m 40) 0) (= (u64@ m 48) 0)) "meta exif-only")
-      (amm-meta-free m)
-      (chk (meta-empty-p m) "meta_free reset")
-      (amm-meta-free m)
-      (free-all (list m))))
-
-  ;; AMM_TESTING: ICC (APP2) + XMP (APP1) + EXIF JPEG; forced OOM on slots 1/2 yields all-empty out, then full success.
-  (def- test-full-meta-oom ((o6 (list int))) -> i64 (!io !ffi)
-    (let* ((n6 (at o6 1)) (jl (+ 81 (- n6 2))) (j3 (zalloc jl))
-           (hdr (hex-buf (cat "ffd8ffe20020" "4943435f50524f46494c4500" "0101" "41414141414141414141414141414141"
-                              "ffe1002b" "687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f00"
-                              "3c783a786d706d6574612f3e") 81)))
-      (ffi-memcpy j3 hdr 81)
-      (ffi-memcpy (ffi-ptr-add j3 81) (ffi-ptr-add (at o6 0) 2) (- n6 2))
-      (meta-oom-slot j3 jl 1)
-      (meta-oom-slot j3 jl 2)
-      (let ((m3 (meta-new)))
-        (chk (and (= (amm-meta j3 jl m3) (e-ok)) (not (= (ptr@ m3 8) 0)) (= (u64@ m3 16) 16) (not (= (ptr@ m3 24) 0))
-                  (= (u64@ m3 32) 26) (not (= (ptr@ m3 40) 0)) (= (u64@ m3 48) 12)) "meta icc+exif+xmp")
-        (amm-meta-free m3)
-        (free-all (list m3 j3 hdr)))))
-
-  ;; One forced-OOM metadata slot.
-  (def- meta-oom-slot ((j3 int) (jl int) (slot i64)) -> i64 (!io !ffi)
-    (let ((mf (meta-new)))
-      (b-fail-meta-slot slot)
-      (let ((rc (amm-meta j3 jl mf)))
-        (b-fail-meta-slot -1)
-        (chk (and (= rc (e-oom)) (meta-empty-p mf)) (cat "meta OOM slot " (str slot)))
-        (free-all (list mf)))))
 
   ;; Metadata groups (the OOM group only in AMM_TESTING builds).
   (def- test-full-meta ((rgb int) (w i64) (h i64) (testing bool)) -> i64 (!io !ffi)
