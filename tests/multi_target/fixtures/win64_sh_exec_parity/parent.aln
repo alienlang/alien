@@ -59,7 +59,7 @@
   (round-trip child "quotes" (list "\"" "\"\"" "a\"b" "\"a b\"" "say \"hi\" now" "'a b'" "'"))
   (round-trip child "backslashes" (list "\\" "\\\\" "a\\" "a b\\" "a b\\\\" "C:\\dir\\" "C:\\my dir\\" "a\\\\b" "\\\\srv\\share\\"))
   (round-trip child "backslashes and quotes" (list "a\\\"b" "a\\\\\"b" "\\\"" "\\\\\"" "a b\\\"" "\"\\" "\" \\\\" "a\\\"b c\\\\"))
-  (round-trip child "UTF-8" 
+  (round-trip child "UTF-8"
     ;; Accents, a combining accent, Chinese, Russian with a space, an emoji (two UTF-16 units), Japanese and a final backslash.
     (list (cat "h" (fl/utf8 "c3a9") "llo") (cat "na" (fl/utf8 "c3af") "ve caf" (fl/utf8 "c3a9")) (cat "e" (fl/utf8 "cc81")) (fl/utf8 "e4b896e7958c")
           (fl/utf8 "d0bfd180d0b8d0b2d0b5d18220d0bcd0b8d180") (fl/utf8 "f09f8e89") (cat (fl/utf8 "f09f8e89") " party " (fl/utf8 "f09f8e89"))

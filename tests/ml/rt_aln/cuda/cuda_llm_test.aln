@@ -2226,7 +2226,7 @@
 ;; No request may start or end past the context capacity, whatever verb sets the position.
 (def- t-positions ((sigs map)) -> map
   (let* ((w (put (world0 sigs) 'dtoh (u32s '(7 9)))) (inv "ERR_INVALID_ARG") (req "invalid Llama-3 request or arguments")
-         (full "Llama-3 session not ready or context capacity exceeded") 
+         (full "Llama-3 session not ready or context capacity exceeded")
          (rec "Llama-3 speculative record outside the context capacity or the vocabulary")
          (each (lambda (g) -> any
                  (let* ((a (okp (start w) (cat "LLAMA3_INIT scaled 0 2 64 " g " fixture") ""))
