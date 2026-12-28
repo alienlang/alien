@@ -1,0 +1,360 @@
+;;; WebP parallel batch and animation parity, errors, bombs, tight budgets, and mutants.
+
+(module gif_webp.webp_parallel
+  (export webp-par-batch-and-anim-parity webp-par-errors-bombs-and-nested vp8l-distance-tables
+            webp-par-tight-budgets-and-mutants)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp_encode :as we)
+  (import webp_encode_p0 :as wep)
+  (import webp_vp8_enc :as wvp8)
+  (import webp_anim_enc :as wae)
+  (import webp :as wa)
+  (import gif_webp.common :only (hex when-oks))
+  (import gif_webp.vp8l_cases :only (mk-vp8l-solid))
+
+  ;; Fills RGBA8 or RGB8 pattern buffer for WebP parallel parity tests.
+  (def- fill-webp-par-buf ((buf !u8-vec) (i i64) (n i64) (ch i64) (seed i64)) -> u8-vec
+    (if (fx>= i n) buf
+      (let* ((o (fx* i ch))
+             (r (fxand (fx+ (fx* i 13) (fx* seed 29)) 255))
+             (g (fxand (fx+ (fx* i 23) (fx* seed 41)) 255))
+             (b (fxand (fx+ (fx* i 37) (fx* seed 53)) 255))
+             ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf o r) (fx+ o 1) g) (fx+ o 2) b))
+             ((b2 !u8-vec) (if (fx= ch 4) (u8-vec-set b1 (fx+ o 3) (if (fx= (fxand (fx+ i seed) 7) 0) 128 255)) b1)))
+        (fill-webp-par-buf b2 (fx+ i 1) n ch seed))))
+
+  ;; Builds a valid synthetic RGBA8 or RGB8 image for WebP parallel parity tests.
+  (def- mk-webp-par-img ((w i64) (h i64) (ch i64) (seed i64)) -> img/Image
+    (let ((n (fx* w h)))
+      (match (img/image-make w h ch 8 (fill-webp-par-buf (u8-vec-make (fx* n ch) 0) 0 n ch seed))
+        ((res/Ok im) im)
+        ((res/Err _) (match (img/image-make 1 1 4 8 (u8-vec-make 4 0)) ((res/Ok im) im) ((res/Err _) (error "bad")))))))
+
+  ;; Checks WebP batch encode/decode and animation encode/decode bit-exact parity across T=1, 2, 3, 4, 8, 16.
+  (def- webp-par-check-threads ((ims (vec img/Image)) (rgbs (vec img/Image)) (specs (list wae/AnimFrameSpec))
+                                 (aopts wae/AnimEncOpts) (ac-opts wae/AnimEncOpts)
+                                 (want-ll (vec str)) (want-vp8 (vec str)) (want-lld (vec img/Image))
+                                 (want-vp8d (vec img/Image)) (want-an str) (want-an-ac str)
+                                 (want-ad wa/WebpAnimation) (ths (list i64))) -> bool
+    (if (null ths)
+      t
+      (let ((th (car ths)) (alim (wa/webp-anim-default-limits))
+            (eopts3 (we/webp-encode-opts 3 t t 0 0)) (lim (c/codec-default-limits)))
+        (and (match (we/webp-encode-batch-opts-par ims eopts3 lim th) ((res/Ok v) (equal v want-ll)) ((res/Err _) nil))
+             (match (wvp8/webp-encode-vp8-batch-par rgbs 75 th) ((res/Ok v) (equal v want-vp8)) ((res/Err _) nil))
+             (match (wa/webp-decode-batch-par want-ll th) ((res/Ok v) (equal v want-lld)) ((res/Err _) nil))
+             (match (wa/webp-decode-batch-par want-vp8 th) ((res/Ok v) (equal v want-vp8d)) ((res/Err _) nil))
+             (match (wae/webp-encode-anim-par specs aopts th) ((res/Ok s) (equal s want-an)) ((res/Err _) nil))
+             (match (wae/webp-encode-anim-par specs ac-opts th) ((res/Ok s) (equal s want-an-ac)) ((res/Err _) nil))
+             (match (wa/webp-decode-anim-par want-an alim th) ((res/Ok a) (equal a want-ad)) ((res/Err _) nil))
+             (match (wa/webp-decode-anim-fold-par want-an alim th 0 (lambda ((n i64) (_ wa/WebpFrame)) -> i64 (fx+ n 1)))
+               ((res/Ok p) (fx= (car p) (len (wa/webpanimation-frames want-ad)))) ((res/Err _) nil))
+             (webp-par-check-threads ims rgbs specs aopts ac-opts want-ll want-vp8 want-lld want-vp8d
+                                     want-an want-an-ac want-ad (cdr ths))))))
+
+  ;; Verifies T=1..16 bit-exact parity for VP8L lossless+alpha batch, VP8 lossy batch, and mixed+auto-crop animation codecs.
+  (def webp-par-batch-and-anim-parity () -> bool
+    (let* ((im0 (mk-webp-par-img 37 29 4 1)) (im1 (mk-webp-par-img 64 48 4 2))
+           (im2 (mk-webp-par-img 48 64 4 3)) (im3 (mk-webp-par-img 32 32 4 4))
+           (im4 (mk-webp-par-img 64 64 4 5)) (im5 (mk-webp-par-img 40 30 4 6))
+           (ims (vec im0 im1 im2 im3 im4 im5))
+           (rgbs (vec (mk-webp-par-img 32 32 3 1) (mk-webp-par-img 48 32 3 2)
+                      (mk-webp-par-img 64 48 3 3) (mk-webp-par-img 32 48 3 4)
+                      (mk-webp-par-img 40 40 3 5) (mk-webp-par-img 56 40 3 6)))
+           (f0 (mk-webp-par-img 64 64 4 10)) (f1 (mk-webp-par-img 64 64 4 11))
+           (f2 (mk-webp-par-img 32 32 4 12)) (f3 (mk-webp-par-img 64 64 3 13))
+           (f4 (mk-webp-par-img 64 64 4 14))
+           (specs (list (wae/anim-frame-spec f0 0 0 80 nil nil nil 75)
+                        (wae/anim-frame-spec f0 0 0 80 nil nil nil 75)
+                        (wae/anim-frame-spec f1 0 0 90 nil nil nil 75)
+                        (wae/anim-frame-spec f2 16 16 70 t nil nil 75)
+                        (wae/anim-frame-spec f3 0 0 100 nil t t 75)
+                        (wae/anim-frame-spec f4 0 0 60 nil nil nil 75)))
+           (aopts (wae/webp-anim-enc-default-opts 64 64))
+           (ac-opts (wae/animencopts-with-auto-crop aopts t))
+           (eopts3 (we/webp-encode-opts 3 t t 0 0))
+           (lim (c/codec-default-limits))
+           (alim (wa/webp-anim-default-limits)))
+      (when-oks ((w-ll (we/webp-encode-batch-opts-par ims eopts3 lim 1))
+                 (w-vp8 (wvp8/webp-encode-vp8-batch-par rgbs 75 1))
+                 (w-lld (wa/webp-decode-batch-par w-ll 1))
+                 (w-vp8d (wa/webp-decode-batch-par w-vp8 1))
+                 (w-an (wae/webp-encode-anim specs aopts))
+                 (w-an-ac (wae/webp-encode-anim specs ac-opts))
+                 (w-ad (wa/webp-decode-anim w-an alim)))
+        (and (webp-par-check-threads ims rgbs specs aopts ac-opts w-ll w-vp8 w-lld w-vp8d w-an w-an-ac w-ad
+                                     (list 1 2 3 4 8 16))
+             (match (we/webp-encode-batch-par ims 4)
+               ((res/Err _) nil)
+               ((res/Ok b4)
+                (match (we/webp-encode-batch-par ims 1) ((res/Ok b1) (equal b1 b4)) ((res/Err _) nil))))))))
+
+  ;; Builds a 16-element vector of hostile 16384x16384 VP8X WebP bomb headers (1 GiB RGBA each if naively allocated).
+  (def- mk-webp-bomb-vec ((bomb str) (i i64) (acc (list str))) -> (vec str)
+    (if (fx>= i 16) (apply vec (reverse acc)) (mk-webp-bomb-vec bomb (fx+ i 1) (cons bomb acc))))
+
+  ;; Verifies exact sequential first-error order on dual-error batches, 16x 16384x16384 bomb rejection, tight anim
+  ;; budgets, 0/1-item edge cases, and nested pmap-vec deadlock freedom.
+  (def webp-par-errors-bombs-and-nested () -> bool
+    (let* ((im0 (mk-webp-par-img 32 32 4 1))
+           (rgb0 (mk-webp-par-img 32 32 3 2))
+           (lim (c/codec-default-limits))
+           (ok-ll (match (we/encode im0 t lim) ((res/Ok s) s) ((res/Err _) "")))
+           (corrupt-ll (cat (sub ok-ll 0 25) (bytes-byte (fxxor (byte ok-ll 25) 255)) (sub ok-ll 26 (len ok-ll))))
+           (bomb-vp8x (cat "RIFF" (strbuf-to-str (c/push-u32le (strbuf-new 4) 22)) "WEBP" "VP8X"
+                           (strbuf-to-str (c/push-u32le (strbuf-new 4) 10))
+                           (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                           (bytes-byte 255) (bytes-byte 63) (bytes-byte 0)
+                           (bytes-byte 255) (bytes-byte 63) (bytes-byte 0)))
+           (bombs (mk-webp-bomb-vec bomb-vp8x 0 nil))
+           (dual-dec1 (vec ok-ll corrupt-ll bomb-vp8x ok-ll))
+           (dual-dec2 (vec ok-ll "NOT_RIFF" corrupt-ll ok-ll))
+           (want-e-corrupt (match (wa/webp-decode corrupt-ll) ((res/Err e) e) ((res/Ok _) "")))
+           (want-e-magic (match (wa/webp-decode "NOT_RIFF") ((res/Err e) e) ((res/Ok _) "")))
+           (want-e-bomb (match (wa/webp-decode bomb-vp8x) ((res/Err e) e) ((res/Ok _) "")))
+           (bad-spec1 (wae/anim-frame-spec im0 0 0 100 nil nil t 101))
+           (bad-spec2 (wae/anim-frame-spec im0 1 0 100 nil nil nil 75))
+           (aopts (wae/webp-anim-enc-default-opts 32 32))
+           (dual-an (list (wae/anim-frame-spec im0 0 0 100 nil nil nil 75) bad-spec1 bad-spec2))
+           (want-an-e (match (wae/webp-encode-anim dual-an aopts) ((res/Err e) e) ((res/Ok _) "")))
+           (tight-an-opts (wae/animencopts-with-max-output-bytes aopts 120))
+           (many-an (list (wae/anim-frame-spec im0 0 0 50 nil nil nil 75)
+                          (wae/anim-frame-spec (mk-webp-par-img 32 32 4 9) 0 0 50 nil nil nil 75)
+                          (wae/anim-frame-spec (mk-webp-par-img 32 32 4 10) 0 0 50 nil nil nil 75)
+                          (wae/anim-frame-spec (mk-webp-par-img 32 32 4 11) 0 0 50 nil nil nil 75)))
+           (want-tight-e (match (wae/webp-encode-anim many-an tight-an-opts) ((res/Err e) e) ((res/Ok _) "")))
+           (nested (pmap-vec (lambda ((i i64)) -> bool
+                               (let ((b (vec im0 (mk-webp-par-img 24 24 4 (fx+ i 2)))))
+                                 (match (we/webp-encode-batch-par b 3)
+                                   ((res/Err _) nil)
+                                   ((res/Ok ev)
+                                    (match (wa/webp-decode-batch-par ev 3)
+                                      ((res/Err _) nil)
+                                      ((res/Ok dv) (and (fx= (vec-len dv) 2) (img/image-equal? (vec-ref dv 0) im0))))))))
+                             (vec 0 1 2 3))))
+      (and (fx> (len want-e-corrupt) 0) (fx> (len want-e-magic) 0) (fx> (len want-e-bomb) 0)
+           (match (wa/webp-decode-batch-par bombs 16) ((res/Err e) (equal e want-e-bomb)) ((res/Ok _) nil))
+           (match (wa/webp-decode-batch-par dual-dec1 2) ((res/Err e) (equal e want-e-corrupt)) ((res/Ok _) nil))
+           (match (wa/webp-decode-batch-par dual-dec1 3) ((res/Err e) (equal e want-e-corrupt)) ((res/Ok _) nil))
+           (match (wa/webp-decode-batch-par dual-dec1 8) ((res/Err e) (equal e want-e-corrupt)) ((res/Ok _) nil))
+           (match (wa/webp-decode-batch-par dual-dec2 4) ((res/Err e) (equal e want-e-magic)) ((res/Ok _) nil))
+           (fx> (len want-an-e) 0)
+           (match (wae/webp-encode-anim-par dual-an aopts 4) ((res/Err e) (equal e want-an-e)) ((res/Ok _) nil))
+           (fx> (len want-tight-e) 0)
+           (match (wae/webp-encode-anim-par many-an tight-an-opts 4) ((res/Err e) (equal e want-tight-e)) ((res/Ok _) nil))
+           (match (wa/webp-decode-batch-par (vec) 4) ((res/Ok v) (fx= (vec-len v) 0)) ((res/Err _) nil))
+           (match (wa/webp-decode-batch-par (vec ok-ll) 4) ((res/Ok v) (fx= (vec-len v) 1)) ((res/Err _) nil))
+           (match (we/webp-encode-batch-par (vec) 4) ((res/Ok v) (fx= (vec-len v) 0)) ((res/Err _) nil))
+           (match (wvp8/webp-encode-vp8-batch-par (vec rgb0) 75 4) ((res/Ok v) (fx= (vec-len v) 1)) ((res/Err _) nil))
+           (vec-ref nested 0) (vec-ref nested 1) (vec-ref nested 2) (vec-ref nested 3))))
+
+  ;; Fills high-entropy LCG RGB8 or opaque RGBA8 buffer for tight-budget WebP animation tests.
+  (def- fill-webp-noise ((buf !u8-vec) (i i64) (n i64) (ch i64) (st i64)) -> u8-vec
+    (if (fx>= i n) buf
+      (let* ((o (fx* i ch))
+             (s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+             (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+             (s3 (fxand (fx+ (fx* s2 1103515245) 12345) 2147483647))
+             ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf o (fxand (fxshr s1 16) 255))
+                                                   (fx+ o 1) (fxand (fxshr s2 16) 255))
+                                       (fx+ o 2) (fxand (fxshr s3 16) 255)))
+             ((b2 !u8-vec) (if (fx= ch 4) (u8-vec-set b1 (fx+ o 3) 255) b1)))
+        (fill-webp-noise b2 (fx+ i 1) n ch s3))))
+
+  ;; Builds an LCG noise RGB8 or opaque RGBA8 image.
+  (def- mk-webp-noise-img ((w i64) (h i64) (ch i64) (seed i64)) -> img/Image
+    (let ((n (fx* w h)))
+      (match (img/image-make w h ch 8 (fill-webp-noise (u8-vec-make (fx* n ch) 0) 0 n ch (fx+ (fx* seed 99991) 12345)))
+        ((res/Ok im) im)
+        ((res/Err _) (mk-webp-par-img 1 1 4 1)))))
+
+  ;; Builds a 2-stripe RGBA8 32x32 image whose VP8L chunk is ~52 bytes (for Opus M2 output-vs-work order test).
+  (def- mk-webp-stripe32 ((seed i64)) -> img/Image
+    (match (img/image-make 32 32 4 8 (fill-webp-stripe32 (u8-vec-make 4096 0) 0 1024 seed))
+      ((res/Ok im) im)
+      ((res/Err _) (mk-webp-par-img 1 1 4 1))))
+
+  ;; Fills 2-stripe 32x32 RGBA8 pixel buffer.
+  (def- fill-webp-stripe32 ((buf !u8-vec) (i i64) (n i64) (seed i64)) -> u8-vec
+    (if (fx>= i n) buf
+      (let* ((o (fxshl i 2)) (k (if (fx< i 512) 0 1))
+             (r (fxand (fx+ (fx* k 60) (fx* seed 17)) 255))
+             (g (fxand (fx+ (fx* k 40) (fx* seed 31)) 255))
+             (b (fxand (fx+ (fx* k 80) (fx* seed 43)) 255)))
+        (fill-webp-stripe32 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf o r) (fx+ o 1) g) (fx+ o 2) b) (fx+ o 3) 255)
+                            (fx+ i 1) n seed))))
+
+  ;; Verifies anim-encode-par matches exact scalar Err want across all thread counts in ths.
+  (def- chk-anim-enc-err-ths ((specs (list wae/AnimFrameSpec)) (opts wae/AnimEncOpts) (want str) (ths (list i64))) -> bool
+    (if (null ths) t
+      (and (match (wae/webp-encode-anim-par specs opts (car ths)) ((res/Err e) (equal e want)) ((res/Ok _) nil))
+           (chk-anim-enc-err-ths specs opts want (cdr ths)))))
+
+  ;; Verifies anim-decode-par and anim-decode-fold-par match exact scalar Err want across thread counts.
+  (def- chk-anim-dec-err-ths ((anim str) (alim wa/WebpAnimLimits) (want-a str) (want-f str) (ths (list i64))) -> bool
+    (if (null ths) t
+      (let ((th (car ths)))
+        (and (match (wa/webp-decode-anim-par anim alim th) ((res/Err e) (equal e want-a)) ((res/Ok _) nil))
+             (match (wa/webp-decode-anim-fold-par anim alim th 0 (lambda ((n i64) (_ wa/WebpFrame)) -> i64 (fx+ n 1)))
+               ((res/Err e) (equal e want-f)) ((res/Ok _) nil))
+             (chk-anim-dec-err-ths anim alim want-a want-f (cdr ths))))))
+
+  ;; R3 Opus M-A + M-B: kills surviving mutants (anim-par-check-one mid-wave work re-check, par-commit-wave ok-fast
+  ;; clen<=rem-out and work<=rem-work re-checks) and verifies k=1 batch-dec-seq-wave parity & error order.
+  (def- webp-par-mutants-r3 ((a6 str)) -> bool
+    (let* ((ths (list 2 3 4 8))
+           (clim (c/codec-default-limits))
+           ;; Mutant 2: anim decode mid-wave work re-check at exact total_work - 1 (1469707) so frames 0..4 succeed,
+           ;; frame 5 passes fwork <= cur-rw, and ONLY the last frame trips anim-par-check-one (fx> tot-w cur-rw).
+           (al-wrk-ok (wa/webp-anim-limits clim 16 65536 65536 1048576 1469708))
+           (al-wrk-mid (wa/webp-anim-limits clim 16 65536 65536 1048576 1469707))
+           (ewm-a (match (wa/webp-decode-anim a6 al-wrk-mid) ((res/Err e) e) ((res/Ok _) "")))
+           (ewm-f (match (wa/webp-decode-anim-fold a6 al-wrk-mid 0 (lambda ((n i64) (_ wa/WebpFrame)) -> i64 (fx+ n 1)))
+                    ((res/Err e) e) ((res/Ok _) "")))
+           ;; Mutant 3: anim encode ok-fast (fx<= clen rem-out) re-check. 3x 64x64 noise (~12.4 KiB each) + bad dur
+           ;; 4th frame (perr="frame duration out of range"); max-output=28000 lets all 3 workers succeed (ro=27932)
+           ;; and passes anim-frame-budget-ok? on f2, so ONLY ok-fast catches f2 before perr!
+           (bad-dur (wae/anim-frame-spec (mk-webp-par-img 64 64 4 9) 0 0 -1 nil nil nil 75))
+           (o3-specs (list (wae/anim-frame-spec (mk-webp-noise-img 64 64 4 11) 0 0 40 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-noise-img 64 64 4 12) 0 0 40 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-noise-img 64 64 4 13) 0 0 40 nil nil nil 75)
+                           bad-dur))
+           (o3-opts (wae/animencopts-with-max-output-bytes (wae/webp-anim-enc-default-opts 64 64) 28000))
+           (o3-want (match (wae/webp-encode-anim o3-specs o3-opts) ((res/Err e) e) ((res/Ok _) "")))
+           ;; Mutant 4: anim encode ok-fast (fx<= work-used rem-work) re-check. 3x 32x32 non-autocrop + bad dur 4th
+           ;; frame; max-work = 2.5 * frame_work lets all 3 workers succeed, so ONLY ok-fast catches f2 before perr!
+           (w1 (fx+ (we/webp-encode-work-max 0 1024) 24))
+           (w3-specs (list (wae/anim-frame-spec (mk-webp-noise-img 32 32 4 21) 0 0 40 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-noise-img 32 32 4 22) 0 0 40 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-noise-img 32 32 4 23) 0 0 40 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-par-img 32 32 4 24) 0 0 -1 nil nil nil 75)))
+           (w3-opts (wae/animencopts-with-max-work (wae/webp-anim-enc-default-opts 32 32)
+                                                   (fx+ (fx* w1 2) (fx/ w1 2))))
+           (w3-want (match (wae/webp-encode-anim w3-specs w3-opts) ((res/Err e) e) ((res/Ok _) "")))
+           ;; M-B: k=1 wave (small VP8Ls + one 2048x3584 = 7.3M px solid VP8L -> item-mem > 100 MiB -> k=1!)
+           (sm (mk-vp8l-solid 16 16 10 20 30 255))
+           (big (mk-vp8l-solid 2048 3584 40 50 60 255))
+           (k1-ok-v (vec sm sm sm big))
+           (k1-err-v (vec sm sm big "NOT_RIFF"))
+           (k1-e0 (match (wa/webp-decode "NOT_RIFF") ((res/Err e) e) ((res/Ok _) ""))))
+      (and (match (wa/webp-decode-anim-par a6 al-wrk-ok 4) ((res/Ok _) t) ((res/Err _) nil))
+           (equal ewm-a "webp: animation work limit exceeded")
+           (chk-anim-dec-err-ths a6 al-wrk-mid ewm-a ewm-f ths)
+           (equal o3-want "webp-anim: output byte budget exceeded")
+           (chk-anim-enc-err-ths o3-specs o3-opts o3-want ths)
+           (equal w3-want "webp-anim: work budget exceeded")
+           (chk-anim-enc-err-ths w3-specs w3-opts w3-want ths)
+           (match (wa/webp-decode-batch-par k1-ok-v 4)
+             ((res/Ok v) (and (fx= (vec-len v) 4)
+                              (fx= (img/image-width (vec-ref v 3)) 2048)
+                              (fx= (img/image-height (vec-ref v 3)) 3584)
+                              (fx= (img/image-byte-at (vec-ref v 3) 0) 40)))
+             ((res/Err _) nil))
+           (match (wa/webp-decode-batch-par k1-err-v 4)
+             ((res/Err e) (equal e k1-e0))
+             ((res/Ok _) nil)))))
+
+  ;; RFC 9649 Figure 20 as bytes (dy << 4) | (8 - dx) in the order of the distance codes.
+  (def- rfc-dist-map () -> str
+    (hex (cat "1807171928062729161a262a38053739151b363a252b48044749141c353b464a242c58454b343c035759131d565a232d444c555b333d68026769121e"
+              "666a222e545c434d656b323e78017779535d111f646c424e767a212f757b313f636d525e00747c414f1020626e30737d515f40727e616f50717f6070")))
+
+  ;; Counts the entries of map from code i+1 on whose slot (dy << 4) | (dx + 7) of lut does not hold their code.
+  (def- dist-lut-misses ((map str) (lut str) (i i64) (n i64)) -> i64
+    (if (fx>= i 120) n
+      (let* ((v (byte map i)) (dx (fx- 8 (fxand v 15))))
+        (dist-lut-misses map lut (fx+ i 1) (if (fx= (byte lut (fx+ (fx* 16 (fxshr v 4)) (fx+ dx 7))) (fx+ i 1)) n (fx+ n 1))))))
+
+  ;; Counts the zero bytes of s.
+  (def- zero-bytes ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i (len s)) n (zero-bytes s (fx+ i 1) (if (fx= (byte s i) 0) (fx+ n 1) n))))
+
+  ;; Verifies the distance map that the VP8L decoder and encoder share, and the encoder's inverse of it, against the RFC.
+  (def vp8l-distance-tables () -> bool
+    (let ((lut (wep/dist-2d-lut)))
+      (and (equal (wep/dist-map-str) (rfc-dist-map))
+           (fx= (len lut) 128)
+           (fx= (zero-bytes lut 0 0) 8)
+           (fx= (dist-lut-misses (rfc-dist-map) lut 0 0) 0))))
+
+  ;; Verifies R2 tight-budget anim encode error parity (Neon Repro 1 & 2, Opus M2, work-before-mem), anim decode
+  ;; running budget re-checks, and VP8L/VP8 batch encode first-error order across T=1..16 (Opus M3).
+  (def webp-par-tight-budgets-and-mutants () -> bool
+    (let* ((ths (list 1 2 3 4 8 16))
+           ;; Neon Repro 1: 4x 128x128 RGB8 VP8 q=95 max-working-bytes=340000
+           (n1-specs (list (wae/anim-frame-spec (mk-webp-noise-img 128 128 3 1) 0 0 40 nil nil t 95)
+                           (wae/anim-frame-spec (mk-webp-noise-img 128 128 3 2) 0 0 40 nil nil t 95)
+                           (wae/anim-frame-spec (mk-webp-noise-img 128 128 3 3) 0 0 40 nil nil t 95)
+                           (wae/anim-frame-spec (mk-webp-noise-img 128 128 3 4) 0 0 40 nil nil t 95)))
+           (n1-opts (wae/animencopts-with-max-working-bytes (wae/webp-anim-enc-default-opts 128 128) 340000))
+           (n1-want (match (wae/webp-encode-anim n1-specs n1-opts) ((res/Err e) e) ((res/Ok _) "")))
+           ;; Neon Repro 2: 4x 256x256 opaque RGBA8 noise VP8L max-working-bytes=2200000
+           (n2-specs (list (wae/anim-frame-spec (mk-webp-noise-img 256 256 4 1) 0 0 40 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-noise-img 256 256 4 2) 0 0 40 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-noise-img 256 256 4 3) 0 0 40 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-noise-img 256 256 4 4) 0 0 40 nil nil nil 75)))
+           (n2-opts (wae/animencopts-with-max-working-bytes (wae/webp-anim-enc-default-opts 256 256) 2200000))
+           (n2-want (match (wae/webp-encode-anim n2-specs n2-opts) ((res/Err e) e) ((res/Ok _) "")))
+           ;; Opus M2: 2x 32x32 auto-crop max-output=135, max-work=214053 -> output budget error before work error
+           (m2-specs (list (wae/anim-frame-spec (mk-webp-stripe32 1) 0 0 50 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-stripe32 2) 0 0 50 nil nil nil 75)))
+           (m2-opts (wae/animencopts-with-max-work
+                      (wae/animencopts-with-max-output-bytes
+                        (wae/animencopts-with-auto-crop (wae/webp-anim-enc-default-opts 32 32) t) 135) 214053))
+           (m2-want (match (wae/webp-encode-anim m2-specs m2-opts) ((res/Err e) e) ((res/Ok _) "")))
+           ;; Auto-crop work-before-memory order in par-commit-wave
+           (wm-opts (wae/animencopts-with-max-work
+                      (wae/animencopts-with-auto-crop (wae/webp-anim-enc-default-opts 32 32) t) 160000))
+           (wm-want (match (wae/webp-encode-anim m2-specs wm-opts) ((res/Err e) e) ((res/Ok _) "")))
+           ;; Anim decode mid-wave budget re-checks (decoded px, composited px, work, retained bytes)
+           (a6-specs (list (wae/anim-frame-spec (mk-webp-par-img 64 64 4 1) 0 0 50 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-par-img 64 64 4 2) 0 0 50 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-par-img 64 64 4 3) 0 0 50 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-par-img 64 64 4 4) 0 0 50 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-par-img 64 64 4 5) 0 0 50 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-par-img 64 64 4 6) 0 0 50 nil nil nil 75)))
+           (a6 (match (wae/webp-encode-anim a6-specs (wae/webp-anim-enc-default-opts 64 64)) ((res/Ok s) s) ((res/Err _) "")))
+           (clim (c/codec-default-limits))
+           (al-dpx (wa/webp-anim-limits clim 16 12288 65536 1048576 100000000))
+           (al-cpx (wa/webp-anim-limits clim 16 65536 12288 1048576 100000000))
+           (al-wrk (wa/webp-anim-limits clim 16 65536 65536 1048576 50000))
+           (edpx-a (match (wa/webp-decode-anim a6 al-dpx) ((res/Err e) e) ((res/Ok _) "")))
+           (edpx-f (match (wa/webp-decode-anim-fold a6 al-dpx 0 (lambda ((n i64) (_ wa/WebpFrame)) -> i64 (fx+ n 1))) ((res/Err e) e) ((res/Ok _) "")))
+           (ecpx-a (match (wa/webp-decode-anim a6 al-cpx) ((res/Err e) e) ((res/Ok _) "")))
+           (ecpx-f (match (wa/webp-decode-anim-fold a6 al-cpx 0 (lambda ((n i64) (_ wa/WebpFrame)) -> i64 (fx+ n 1))) ((res/Err e) e) ((res/Ok _) "")))
+           (ewrk-a (match (wa/webp-decode-anim a6 al-wrk) ((res/Err e) e) ((res/Ok _) "")))
+           (ewrk-f (match (wa/webp-decode-anim-fold a6 al-wrk 0 (lambda ((n i64) (_ wa/WebpFrame)) -> i64 (fx+ n 1))) ((res/Err e) e) ((res/Ok _) "")))
+           ;; VP8L & VP8 batch encode dual-error first-error parity across T=1, 2, 3, 4, 8
+           (im-ok (mk-webp-par-img 32 32 3 1))
+           (im-big (mk-webp-par-img 64 64 4 2))
+           (im-16b (match (img/image-make 16 16 3 16 (u8-vec-make 1536 0)) ((res/Ok x) x) ((res/Err _) im-ok)))
+           (im-2ch (match (img/image-make 16 16 2 8 (u8-vec-make 512 0)) ((res/Ok x) x) ((res/Err _) im-ok)))
+           (ll-lim (c/codec-limits-webp 48 48 2304 1048576 1048576 1 1048576))
+           (ll-dual (vec im-ok im-big im-16b im-ok))
+           (ll-e0 (match (we/encode-with-opts im-big (we/webp-encode-default-opts) ll-lim) ((res/Err e) e) ((res/Ok _) "")))
+           (vp8-dual (vec im-ok im-16b im-2ch im-ok))
+           (vp8-e0 (match (wvp8/webp-encode-vp8 im-16b 75) ((res/Err e) e) ((res/Ok _) "")))
+           (vp8-e1 (match (wvp8/webp-encode-vp8 im-2ch 75) ((res/Err e) e) ((res/Ok _) ""))))
+      (and (equal n1-want "webp-vp8: output exceeds max-output-bytes")
+           (chk-anim-enc-err-ths n1-specs n1-opts n1-want ths)
+           (equal n2-want "webp: encoded output exceeds limits")
+           (chk-anim-enc-err-ths n2-specs n2-opts n2-want ths)
+           (equal m2-want "webp-anim: frame count, pixel, or output budget exceeded")
+           (chk-anim-enc-err-ths m2-specs m2-opts m2-want ths)
+           (equal wm-want "webp-anim: work budget exceeded")
+           (chk-anim-enc-err-ths m2-specs wm-opts wm-want (list 1 2 4 8))
+           (fx> (len a6) 0) (fx> (len edpx-a) 0) (fx> (len ecpx-a) 0) (fx> (len ewrk-a) 0)
+           (chk-anim-dec-err-ths a6 al-dpx edpx-a edpx-f (list 1 2 3 4 8))
+           (chk-anim-dec-err-ths a6 al-cpx ecpx-a ecpx-f (list 1 2 3 4 8))
+           (chk-anim-dec-err-ths a6 al-wrk ewrk-a ewrk-f (list 1 2 3 4 8))
+           (fx> (len ll-e0) 0)
+           (match (we/webp-encode-batch-opts-par ll-dual (we/webp-encode-default-opts) ll-lim 2) ((res/Err e) (equal e ll-e0)) ((res/Ok _) nil))
+           (match (we/webp-encode-batch-opts-par ll-dual (we/webp-encode-default-opts) ll-lim 3) ((res/Err e) (equal e ll-e0)) ((res/Ok _) nil))
+           (match (we/webp-encode-batch-opts-par ll-dual (we/webp-encode-default-opts) ll-lim 8) ((res/Err e) (equal e ll-e0)) ((res/Ok _) nil))
+           (fx> (len vp8-e0) 0) (not (equal vp8-e0 vp8-e1))
+           (match (wvp8/webp-encode-vp8-batch-par vp8-dual 75 2) ((res/Err e) (equal e vp8-e0)) ((res/Ok _) nil))
+           (match (wvp8/webp-encode-vp8-batch-par vp8-dual 75 3) ((res/Err e) (equal e vp8-e0)) ((res/Ok _) nil))
+           (match (wvp8/webp-encode-vp8-batch-par vp8-dual 75 8) ((res/Err e) (equal e vp8-e0)) ((res/Ok _) nil))
+           (webp-par-mutants-r3 a6)))))

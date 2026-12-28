@@ -1,0 +1,139 @@
+;;; PNG parallel encode, batch encode and decode, error order, bombs, and nested parallelism.
+
+(module png.parallel
+  (export test-png-parallel-w3f5)
+  (import result :as res)
+  (import image :as img)
+  (import png :as png)
+
+  ;; Fills a deterministic gradient pixel buffer for PNG parallel tests.
+  (def- fill-par-png ((v !u8-vec) (i i64) (n i64) (seed i64)) -> u8-vec
+    (if (fx>= i n) v
+      (fill-par-png (u8-vec-set v i (fxand (fx+ (fx* i 7) (fx+ (fxshr i 4) (fx* seed 19))) 255)) (fx+ i 1) n seed)))
+
+  ;; Builds a deterministic vertical+horizontal gradient image for PNG parallel parity tests.
+  (def- mk-par-png-img ((w i64) (h i64) (ch i64) (depth i64) (seed i64)) -> img/Image
+    (let* ((bpp (fx* ch (fxshr depth 3))) (n (fx* (fx* w h) bpp)))
+      (match (img/image-make w h ch depth (fill-par-png (u8-vec-make n 0) 0 n seed))
+        ((res/Ok im) im) ((res/Err e) (error e)))))
+
+  ;; Checks png-encode-opts-par bit-exact parity against ref over thread counts ts.
+  (def- png-enc-par-loop ((im img/Image) (lv i64) (fm sym) (ref str) (ts (list i64))) -> bool
+    (if (null ts) t
+      (match (png/png-encode-opts-par im lv fm (car ts))
+        ((res/Ok got) (if (equal got ref) (png-enc-par-loop im lv fm ref (cdr ts)) nil))
+        ((res/Err _) nil))))
+
+  ;; Checks png-encode-opts-par bit-exact parity against png-encode-opts across T=1,2,3,4,8,16.
+  (def- png-enc-par-eq? ((im img/Image) (lv i64) (fm sym)) -> bool
+    (match (png/png-encode-opts im lv fm)
+      ((res/Err _) nil)
+      ((res/Ok ref) (png-enc-par-loop im lv fm ref (list 1 2 3 4 8 16)))))
+
+  ;; Checks batch PNG encode/decode parity across thread counts ts.
+  (def- png-batch-par-loop ((b2 (vec img/Image)) (b3 (vec img/Image)) (b10 (vec img/Image))
+                            (e10-ref (vec str)) (im1 img/Image) (im-big img/Image) (im-16 img/Image)
+                            (ts (list i64))) -> bool
+    (if (null ts) t
+      (let* ((t1 (car ts))
+             (eo (match (png/png-encode-batch-par (vec) t1) ((res/Ok v) (fx= (vec-len v) 0)) ((res/Err _) nil)))
+             (e2 (match (png/png-encode-batch-par b2 t1)
+                   ((res/Ok v) (and (fx= (vec-len v) 2)
+                                    (equal (vec-ref v 0) (vec-ref e10-ref 1))
+                                    (equal (vec-ref v 1) (vec-ref e10-ref 2))))
+                   ((res/Err _) nil)))
+             (e3 (match (png/png-encode-batch-par b3 t1)
+                   ((res/Ok v) (and (fx= (vec-len v) 3) (equal (vec-ref v 2) (vec-ref e10-ref 3))))
+                   ((res/Err _) nil)))
+             (e10 (match (png/png-encode-batch-par b10 t1) ((res/Ok v) (equal v e10-ref)) ((res/Err _) nil)))
+             (d10 (match (png/png-decode-image-batch-par e10-ref t1)
+                    ((res/Ok v) (and (fx= (vec-len v) 10)
+                                     (img/image-equal? (vec-ref v 0) im1)
+                                     (img/image-equal? (vec-ref v 2) im-big)
+                                     (img/image-equal? (vec-ref v 3) im-16)
+                                     (img/image-equal? (vec-ref v 9) (vec-ref b10 9))))
+                    ((res/Err _) nil))))
+        (if (and eo e2 e3 e10 d10) (png-batch-par-loop b2 b3 b10 e10-ref im1 im-big im-16 (cdr ts)) nil))))
+
+  ;; Fills deterministic xorshift high-entropy noise into !u8-vec for PNG wave-budget regression checks.
+  (def- fill-noise-png! ((v !u8-vec) (i i64) (n i64) (s i64)) -> u8-vec
+    (if (fx>= i n) v
+      (let* ((s1 (fxxor s (fxshr s 12)))
+             (s2 (fxxor s1 (fxshl (fxand s1 1099511627775) 17)))
+             (s3 (fxxor s2 (fxshr s2 25))))
+        (fill-noise-png! (u8-vec-set v i (fxand s3 255)) (fx+ i 1) n (fx+ s3 2654435769)))))
+
+  ;; Builds a deterministic high-entropy RGBA8 noise image for PNG parallel wave-budget parity checks.
+  (def- mk-noise-png-img ((w i64) (h i64) (seed i64)) -> img/Image
+    (match (img/image-make w h 4 8 (fill-noise-png! (u8-vec-make (fx* (fx* w h) 4) 0) 0 (fx* (fx* w h) 4) seed))
+      ((res/Ok im) im) ((res/Err e) (error e))))
+
+  ;; Checks dual-error-order exactness on PNG decode batches across thread counts ts.
+  (def- png-err-par-loop ((ev1 (vec str)) (ev2 (vec str)) (e1 str) (e2 str) (ts (list i64))) -> bool
+    (if (null ts) t
+      (let* ((t1 (car ts))
+             (m1 (match (png/png-decode-batch-par ev1 t1) ((res/Err e) (equal e e1)) ((res/Ok _) nil)))
+             (m2 (match (png/png-decode-batch-par ev2 t1) ((res/Err e) (equal e e2)) ((res/Ok _) nil))))
+        (if (and m1 m2) (png-err-par-loop ev1 ev2 e1 e2 (cdr ts)) nil))))
+
+  ;; Checks PNG parallel encode, batch encode/decode, T=1..16 parity, dual-error-order, hostile bombs, and nested pmap-vec.
+  (def test-png-parallel-w3f5 () -> bool
+    (let* ((im1 (mk-par-png-img 1 1 4 8 1))
+           (im-odd (mk-par-png-img 33 65 4 8 2))
+           (im-big (mk-par-png-img 128 130 4 8 3))
+           (im-16 (mk-par-png-img 65 67 3 16 4))
+           (im-g (mk-par-png-img 193 173 1 8 5))
+           (par1-ok (and (png-enc-par-eq? im1 0 'adaptive)
+                         (png-enc-par-eq? im-odd 0 'adaptive)
+                         (png-enc-par-eq? im-big 0 'adaptive)
+                         (png-enc-par-eq? im-big 6 'adaptive)
+                         (png-enc-par-eq? im-big 1 'paeth)
+                         (png-enc-par-eq? im-big 0 'up)
+                         (png-enc-par-eq? im-big 0 'avg)
+                         (png-enc-par-eq? im-big 0 'sub)
+                         (png-enc-par-eq? im-big 0 'none)
+                         (png-enc-par-eq? im-16 0 'adaptive)
+                         (png-enc-par-eq? im-g 0 'paeth)
+                         (res/err-p (png/png-encode-par im-odd 0))
+                         (res/err-p (png/png-encode-par im-odd -3))
+                         (res/err-p (png/png-encode-par im-odd 257))
+                         (res/err-p (png/png-encode-opts-par im-odd 6 'bogus 4))))
+           (b2 (vec im-odd im-big))
+           (b3 (vec im1 im-odd im-16))
+           (b10 (vec im1 im-odd im-big im-16 im-g (mk-par-png-img 41 37 3 8 6)
+                     (mk-par-png-img 64 64 4 8 7) (mk-par-png-img 17 97 2 8 8)
+                     (mk-par-png-img 97 17 4 8 9) (mk-par-png-img 80 80 3 8 10)))
+           (e10-ref (match (png/png-encode-batch-par b10 1) ((res/Ok v) v) ((res/Err e) (error e))))
+           (batch-ok (png-batch-par-loop b2 b3 b10 e10-ref im1 im-big im-16 (list 1 2 3 4 8 16)))
+           (ok0 (vec-ref e10-ref 1))
+           (bad-sig "NOTAPNG!!")
+           (bad-crc (cat (sub ok0 0 (fx- (len ok0) 2)) "ZZ"))
+           (bomb (cat (bytes-byte 137) "PNG" (bytes-byte 13) (bytes-byte 10) (bytes-byte 26) (bytes-byte 10)
+                      (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 13) "IHDR"
+                      (bytes-byte 0) (bytes-byte 0) (bytes-byte 64) (bytes-byte 0)
+                      (bytes-byte 0) (bytes-byte 0) (bytes-byte 64) (bytes-byte 0)
+                      (bytes-byte 8) (bytes-byte 6) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) "AAAA"))
+           (err-v1 (vec ok0 ok0 bad-sig ok0 bad-crc ok0 bomb ok0))
+           (err-v2 (vec ok0 ok0 ok0 ok0 bad-crc ok0 bad-sig bomb))
+           (e1-seq (match (png/png-decode-batch-par err-v1 1) ((res/Err e) e) ((res/Ok _) "")))
+           (e2-seq (match (png/png-decode-batch-par err-v2 1) ((res/Err e) e) ((res/Ok _) "")))
+           (err-ok (and (equal e1-seq "png: invalid PNG signature")
+                        (equal e2-seq "png: chunk CRC mismatch")
+                        (res/err-p (png/png-decode-batch-par err-v1 0))
+                        (res/err-p (png/png-decode-batch-par err-v1 257))
+                        (res/err-p (png/png-encode-batch-par b2 0))
+                        (png-err-par-loop err-v1 err-v2 e1-seq e2-seq (list 2 3 4 8 16))))
+           (nest-ref (match (png/png-encode-opts im-odd 0 'adaptive) ((res/Ok r) r) ((res/Err _) "")))
+           (nest-res (pmap-vec (lambda ((k i64)) -> bool
+                                 (match (png/png-encode-opts-par im-odd 0 'adaptive (fx+ 2 (fxand k 3)))
+                                   ((res/Ok bs) (equal bs nest-ref)) ((res/Err _) nil)))
+                               (vec 0 1 2 3)))
+           (nest-ok (and (vec-ref nest-res 0) (vec-ref nest-res 1) (vec-ref nest-res 2) (vec-ref nest-res 3)))
+           ;; High-entropy noise single-image + batch wave-budget parity across T=1..16.
+           (np0 (mk-noise-png-img 128 128 50501))
+           (nb4 (vec np0 (mk-noise-png-img 128 128 50502) (mk-noise-png-img 128 128 50503) (mk-noise-png-img 128 128 50504)))
+           (nb4-ref (match (png/png-encode-batch-par nb4 1) ((res/Ok v) v) ((res/Err e) (error e))))
+           (noise-ok (and (png-enc-par-eq? np0 0 'adaptive) (png-enc-par-eq? np0 6 'adaptive)
+                          (match (png/png-encode-batch-par nb4 4) ((res/Ok v) (equal v nb4-ref)) ((res/Err _) nil))
+                          (match (png/png-encode-batch-par nb4 16) ((res/Ok v) (equal v nb4-ref)) ((res/Err _) nil)))))
+      (and par1-ok batch-ok err-ok nest-ok noise-ok))))
