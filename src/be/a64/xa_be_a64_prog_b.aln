@@ -1774,18 +1774,22 @@
     (t (xa-be-a64-emit-imm64-onto 0 on-err acc))))
 
 ;; Standalone TC acquisition onto acc: x0 = rt_sa_main_tc only when sp lies inside the registered main-thread stack
-;; [TC[504] - 64 KiB, rt_sa_main_sp_hi), else branch to fail-lbl (never trusts the caller's callee-saved x28).
-(def- xa-be-a64-tramp-sa-tc-onto (c-sym fail-lbl acc)
-  (let ((ok-lbl (cat ".Ltramp_saok_" c-sym)))
-    (->> acc
-      (cons '(adr-ldr-x 0 "rt_sa_main_tc")) (xa-cl3 'cbz 0 fail-lbl)
-      (xa-rev-prepend '((adr-ldr-x 17 "rt_sa_main_sp_hi") (add-i 16 31 0) (cmp-r 16 17)))
-      (xa-cl3 'bcond "hs" fail-lbl)
-      (xa-rev-prepend '((ldr-x 17 0 504) (movz 9 1 1) (cmp-r 17 9)))
-      (xa-cl3 'bcond "lo" ok-lbl)
-      (xa-rev-prepend '((sub-r 17 17 9) (cmp-r 16 17)))
-      (xa-cl3 'bcond "lo" fail-lbl)
-      (xa-cl2 'lbl ok-lbl))))
+;; [TC[73808] - 64 KiB, rt_sa_main_sp_hi), else branch to fail-lbl (never trusts the caller's callee-saved x28). Both
+;; bounds are fixed at startup: the mutable TC[504] guard is 0 while an error unwinds and another stack's limit in a
+;; sandbox. A limit below 64 KiB is rejected, so the subtraction cannot wrap. The plain loads need no barrier: the cells
+;; and the fresh TC start as 0, and a thread seeing a 0 top or limit is refused. The check compares sp with main's
+;; recorded stack range, not thread identity. The range's lower bound can be an estimate. An exact thread-owner check
+;; is a separate follow-up.
+(def- xa-be-a64-tramp-sa-tc-onto (fail-lbl acc)
+  (->> acc
+    (cons '(adr-ldr-x 0 "rt_sa_main_tc")) (xa-cl3 'cbz 0 fail-lbl)
+    (xa-rev-prepend '((adr-ldr-x 17 "rt_sa_main_sp_hi") (add-i 16 31 0) (cmp-r 16 17)))
+    (xa-cl3 'bcond "hs" fail-lbl)
+    (xa-be-a64-emit-load-off-onto 'x 17 0 73808 17)
+    (xa-rev-prepend '((movz 9 1 1) (cmp-r 17 9)))
+    (xa-cl3 'bcond "lo" fail-lbl)
+    (xa-rev-prepend '((sub-r 17 17 9) (cmp-r 16 17)))
+    (xa-cl3 'bcond "lo" fail-lbl)))
 
 ;; Clear the TC's pending error and release-decrement the aggregate only on its 1 -> 0 transition.
 ;; Uses ARMv8.1-A `ldaddal-x` when `lse-p` is set, else baseline ARMv8.0 exclusives.
@@ -2291,7 +2295,7 @@
          ;; 2. Acquire thread TC (via rt_lib_attach_tc in --lib mode, or the main-thread stack anchor in standalone mode)
          (a5b (if lib-p
                 (cons '(bl "rt_lib_attach_tc") a5)
-                (xa-be-a64-tramp-sa-tc-onto c-sym fail-lbl a5)))
+                (xa-be-a64-tramp-sa-tc-onto fail-lbl a5)))
          (a6 (->> a5b
                (xa-cl3 'cbz 0 fail-lbl) (cons '(mov-rr 28 0))
                (xa-be-a64-emit-load-off-onto 'x 27 28 70016 17)

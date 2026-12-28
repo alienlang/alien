@@ -546,10 +546,12 @@
 ;; Register the main TC (`r15` under tc-r15/Win64, else `gs:[0]`) and the C main frame rsp right after rt_init_main_tc.
 (def xa-obj-x64-sa-anchor-main (main-ir tc-r15-p)
   (xa-obj-ir-insert-after main-ir '(9 "rt_init_main_tc") (xa-be-x64-sa-anchor-ins tc-r15-p) nil))
-;; Register the main TC (x28) and the C main frame sp as the standalone anchor right after rt_init_main_tc (AArch64).
+;; Register the standalone anchor right after rt_init_main_tc (AArch64): the fixed stack limit TC[73808] (the initial
+;; TC[504]), the C main frame sp and last the main TC (x28). Plain stores: an entry refuses any half-published state.
 (def xa-obj-a64-sa-anchor-main (main-ir)
   (xa-obj-ir-insert-after main-ir '(bl "rt_init_main_tc")
-    '((adr-str-x 28 16 "rt_sa_main_tc") (add-i 17 31 0) (adr-str-x 17 16 "rt_sa_main_sp_hi")) nil))
+    '((ldr-x 17 28 504) (add-i12 16 28 18) (str-x 17 16 80) (add-i 17 31 0) (adr-str-x 17 16 "rt_sa_main_sp_hi")
+      (adr-str-x 28 16 "rt_sa_main_tc")) nil))
 ;; Collect distinct `rt_*` symbol references from an x86-64 IR list (call/jmp/jcc/rip-rel operands).
 (def- xa-obj-x64-ir-rt-refs (insts seen acc)
   (if (null insts)

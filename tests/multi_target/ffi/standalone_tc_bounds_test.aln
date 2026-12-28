@@ -1,0 +1,306 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/ffi/standalone_tc_bounds_test.aln -- Standalone C-to-Alien entries pick the thread context by stack
+;;; A standalone object's `export-c` and `ffi-callback` entries find the thread context (TC) whose stack holds `sp`. The
+;;; bounds must be fixed for the life of the thread. The entry once took the low bound from the TC+504 stack guard, which
+;;; is 0 while an error unwinds to its `xa-try` and the limit of another stack while `xa-jit-sandbox` runs. A callback on
+;;; any lower stack then ran on the unwinding thread's TC.
+;;; Routes, each printing one ` ok` line: callbacks on the main thread outside and inside `xa-try`, from an
+;;; `unwind-protect` cleanup, and after a callback error; an export with a nonzero `:on-error`; a thread that Alien
+;;; did not start calls back while main raises errors or runs sandboxes (always refused, with 0 or the `:on-error`
+;;; value of an export); an actor calls back while main or a sibling actor raises errors. An x86-64-linux actor gets
+;;; the callback's value. TC-in-r15 and AArch64 objects register only the main thread, so an actor is refused there
+;;; with 0, as any other thread is.
+;;; Lanes: x86-64-linux and x86-64-linux-android (TC in r15, linked against the host libc) objects linked by cc, and an
+;;; AArch64 object linked freestanding and run under qemu-aarch64 (its libc has no pthread_create, so no actor routes).
+;;; The encoded bounds check is also matched in the object bytes of every target, including Win64, which has no live lane.
+;;; Usage: [BUILD=build] [ALIEN_NO_SKIP=1] ./tests/multi_target/ffi/standalone_tc_bounds_test.aln [--no-skip]
+;;; Optional tools (each missing tool prints [SKIP], a failure under --no-skip, ALIEN_NO_SKIP or CI=1): cc, clang or
+;;; aarch64-linux-gnu-gcc, ld.lld or aarch64-linux-gnu-ld, qemu-aarch64.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (a64-mini-libc-c a64-start-s combined-out env-nonempty find-host-cc find-qemu-a64-or-nil
+                               fixture-source no-skip-mode-p rd-u32 vec3-chk vec3-new vec3-skip))
+
+;; Runs of each linked probe: one run already loses the race on nearly every faulty build.
+(def- tb-runs () -> i64 3)
+
+;; Callback, C drivers and the main-thread routes. `cb` returns 8 for 7 and raises for 9: 0 at the C boundary as a
+;; callback, and its `:on-error` value -77 as the export `tb_exp`.
+(def- tb-base () -> (list any)
+  '((extern-c c-apply "c_apply" ((f (c-fn ((x i64)) -> i64)) (x i64)) -> i64)
+    (extern-c c-peer-on "c_peer_on" ((f (c-fn ((x i64)) -> i64))) -> i64)
+    (extern-c c-peer-off "c_peer_off" () -> i64)
+    (def cb ((x i64)) -> i64 (if (fx= x 9) (error "cb") (len (cat (str x) (str (list x x x))))))
+    (def go (x) !ffi (c-apply (ffi-callback cb ((x i64)) -> i64) x))
+    (def errs (n) !try (if (fx= n 0) 0 (let ((_r (xa-try (lambda () (error "e"))))) (errs (fx- n 1)))))
+    (def show (name got want) !io (print (cat name (if (equal got want) " ok" (cat " BAD " (str got))))))
+    (def main-routes () (!io !ffi !try !dyn)
+      (show "plain" (list (go 7) (go 9) (go 7)) '(8 0 8))
+      (show "in xa-try" (list (xa-try (lambda () (go 7))) (xa-try (lambda () (go 9))) (go 7)) (list (vec 'ok 8) (vec 'ok 0) 8))
+      (show "before error" (xa-try (lambda () (error (str (go 7))))) (vec 'err "8"))
+      (show "after error" (list (errs 3) (go 7)) '(0 8))
+      (show "in cleanup" (xa-try (lambda () (unwind-protect (error "e2") (show "cleanup" (list (go 7) (go 9)) '(8 0))))) (vec 'err "e2")))
+    ;; Callback and export calls that were not refused on the foreign thread while main ran `f`.
+    (def with-peer (f) (!ffi !dyn) (progn (c-peer-on (ffi-callback cb ((x i64)) -> i64)) (funcall f) (c-peer-off)))))
+
+;; The same function as an export with a nonzero `:on-error` value, called back from C.
+(def- tb-export () -> (list any)
+  '((extern-c c-exp "c_exp" ((x i64)) -> i64)
+    (export-c "tb_exp" cb ((x i64)) -> i64 :on-error -77)
+    (def export-route () (!io !ffi !try !dyn)
+      (show "export" (list (c-exp 7) (c-exp 9) (xa-try (lambda () (c-exp 7)))) (list 8 -77 (vec 'ok 8))))))
+
+;; Sandbox route: main runs pure closures in `xa-jit-sandbox`, on a stack of its own, while the foreign thread calls back.
+;; The hook hands back a precompiled `run (f x)` that tail-calls closure `f`, for whichever ISA the host object has.
+(def- tb-sandbox () -> (list any)
+  '((def pkg (code base entry)
+      (let* ((dva (+ base 65536))
+             (data (bytes-concat (list "run" (bytes-byte 0) (bytes-u32 0) (bytes-u64 10272) (bytes-u64 entry) (bytes-u64 2)
+                     (bytes-u64 0) (bytes-u64 7) (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 2) (bytes-u64 0)
+                     (bytes-u64 0) (bytes-u64 0)))))
+        (list (+ 65536 (len data)) 65536 base (+ dva 48) (+ dva 96) (+ dva 96)
+          (list code (- 0 (- 65536 (len code))) data))))
+    ;; x86-64: ret; pad; mov r10, rdi; mov rdi, rsi; mov r11, [r10+4]; jmp r11.
+    ;; AArch64: ret; mov x9, x0; mov x0, x1; ldur x16, [x9, #4]; br x16.
+    (def hook (forms syms base)
+      (if (null (assoc "__xa_arch_a64" syms))
+        (pkg (bytes-concat (list (bytes-u32 2425393347) (bytes-u32 2425393296) (bytes-u32 2425393296) (bytes-u32 2425393296)
+               (bytes-u32 1224378697) (bytes-u32 2337142665) (bytes-u32 4282451034) (bytes-byte 227)))
+          base (+ base 16))
+        (pkg (bytes-concat (list (bytes-u32 3596551104) (bytes-u32 2852127721) (bytes-u32 2852193248) (bytes-u32 4164960560)
+               (bytes-u32 3592356352)))
+          base (+ base 4))))
+    (def xa-jit-compile-sandbox (forms syms base caps) (hook forms syms base))
+    (def xa-jit-compile (forms syms base) (hook forms syms base))
+    (def spin (n a) (if (fx= n 0) a (spin (fx- n 1) (fxxor a n))))
+    (def boxes (n acc) (!jit !dyn)
+      (if (fx= n 0) acc
+        (let ((r (xa-jit-sandbox (list "run" 2) "run" (list (lambda (x) (spin 300000 x)) 41) "none" 1048576 100000000)))
+          (boxes (fx- n 1) (if (equal (at r 0) 'ok) (fx+ acc 1) acc)))))
+    (def sandbox-route () (!io !ffi !jit !dyn)
+      (show "foreign thread, main in a sandbox" (list (with-peer (lambda () (boxes 20 0))) (boxes 1 0)) '(0 1)))))
+
+;; Actor routes: `caller` counts callback results other than `want`. The sibling pair starts the raising actor on the
+;; higher stack that `first` left behind, so its registry entry is checked before the caller's own.
+(def- tb-actors () -> (list any)
+  '((extern-c c-nap "usleep" ((us i32)) -> i32)
+    (def calls (n want bad) !ffi (if (fx= n 0) bad (calls (fx- n 1) want (if (fx= (go 7) want) bad (fx+ bad 1)))))
+    (def caller (p n want) (!actors !ffi) (send p -1) (recv) (send p (calls n want 0)))
+    (def first (p) !actors (send p -1) (recv))
+    (def raiser (p n) (!actors !try) (progn (errs n) (send p -2)))
+    (def with-main (want) (!actors !ffi !try)
+      (let* ((a (spawn caller (list (self) 20000 want))) (_1 (recv)) (_2 (send a 0)) (_3 (errs 200000))) (recv)))
+    (def with-sibling (want) (!actors !ffi !try)
+      (let* ((d (spawn first (list (self)))) (_1 (recv)) (a (spawn caller (list (self) 20000 want))) (_2 (recv))
+             (_3 (send d 0)) (_4 (c-nap 50000)) (_5 (spawn raiser (list (self) 200000))) (_6 (send a 0))
+             (r1 (recv)) (r2 (recv)))
+        (if (fx= r1 -2) r2 r1)))
+    (def actor-routes (want) (!io !actors !ffi !try)
+      (show "actor, main raising" (with-main want) 0)
+      (show "actor, sibling raising" (with-sibling want) 0)
+      (show "main after actors" (go 7) 8))))
+
+;; The whole probe: the export route with `exp-p`, the sandbox route with `jit-p`, and the actor routes expecting callback
+;; value `actor-want` if any.
+(def- tb-src ((exp-p bool) (jit-p bool) (actor-want any)) -> str
+  (fixture-source
+    (append (list (if jit-p '(export main xa-jit-compile xa-jit-compile-sandbox) '(export main)))
+      (append (tb-base)
+        (append (append (if exp-p (tb-export) nil) (if jit-p (tb-sandbox) nil))
+          (append (if (null actor-want) nil (tb-actors))
+            (list
+              `(def main () -> i64 (!io !ffi !try !dyn ,@(if jit-p '(!jit) nil) ,@(if (null actor-want) nil '(!actors)))
+                 (progn
+                   (main-routes)
+                   ,@(if exp-p '((export-route)) nil)
+                   (show "foreign thread, main raising" (with-peer (lambda () (errs 100000))) 0)
+                   ,@(if jit-p '((sandbox-route)) nil)
+                   ,@(if (null actor-want) nil (list (list 'actor-routes actor-want)))
+                   0)))))))))
+
+;; What a probe must print.
+(def- tb-want ((exp-p bool) (jit-p bool) (actor-want any)) -> str
+  (cat "plain ok\nin xa-try ok\nbefore error ok\nafter error ok\ncleanup ok\nin cleanup ok\n"
+       (if exp-p "export ok\n" "")
+       "foreign thread, main raising ok\n"
+       (if jit-p "foreign thread, main in a sandbox ok\n" "")
+       (if (null actor-want) "" "actor, main raising ok\nactor, sibling raising ok\nmain after actors ok\n")))
+
+;; C side: `c_apply` calls straight back, and one foreign thread calls back in a loop between `c_peer_on` and
+;; `c_peer_off` (while `g_turn` is odd; it confirms each value in `g_seen`), which returns how many calls were not refused
+;; with 0 by the callback or -77 by the export (-1 if it made none).
+(def- tb-c () -> str
+  (cat "typedef long i64;\ntypedef i64 (*cb_t)(i64);\ni64 c_apply(cb_t f, i64 x) { return f(x); }\n"
+       "__attribute__((weak)) i64 tb_exp(i64);\ni64 c_exp(i64 x) { return tb_exp(x); }\n"
+       "#ifdef __aarch64__\nlong a64_thread(void *(*f)(void *), void *a);\n"
+       "static int start(void *(*f)(void *)) { return a64_thread(f, 0) > 0; }\n"
+       "static void idle(void) { __asm__ volatile(\"yield\"); }\n"
+       "#else\n#include <pthread.h>\n#include <sched.h>\n"
+       "static int start(void *(*f)(void *)) { pthread_t t; return pthread_create(&t, 0, f, 0) == 0; }\n"
+       "static void idle(void) { sched_yield(); }\n#endif\n"
+       "static cb_t g_f;\nstatic int g_turn, g_seen, g_started;\nstatic i64 g_calls, g_bad;\n"
+       "static void *peer(void *a) {\n  for (;;) {\n"
+       "    int turn = __atomic_load_n(&g_turn, __ATOMIC_ACQUIRE);\n"
+       "    __atomic_store_n(&g_seen, turn, __ATOMIC_RELEASE);\n    if (!(turn & 1)) { idle(); continue; }\n"
+       "    g_bad += (g_f(7) != 0) + (tb_exp && tb_exp(7) != -77);\n    __atomic_store_n(&g_calls, g_calls + 1, __ATOMIC_RELEASE);\n  }\n  return a;\n}\n"
+       "i64 c_peer_on(cb_t f) {\n  g_f = f; g_calls = 0; g_bad = 0;\n"
+       "  __atomic_store_n(&g_turn, g_turn + 1, __ATOMIC_RELEASE);\n  if (!g_started && !start(peer)) return -1;\n  g_started = 1;\n"
+       "  while (!__atomic_load_n(&g_calls, __ATOMIC_ACQUIRE)) idle();\n  return 0;\n}\n"
+       "i64 c_peer_off(void) {\n  int turn = g_turn + 1;\n  __atomic_store_n(&g_turn, turn, __ATOMIC_RELEASE);\n"
+       "  while (__atomic_load_n(&g_seen, __ATOMIC_ACQUIRE) != turn) idle();\n  return g_calls ? g_bad : -1;\n}\n"))
+
+;; Run argv under a time limit, returning the sh (rc stdout stderr) result. A faulty build crashes: keep no core file.
+(def- tb-run (argv) !exec
+  (sh/exec-timeout 120 nil (append (list "/bin/sh" "-c" "ulimit -c 0; exec \"$0\" \"$@\"") argv) ""))
+
+;; ---- Encoded bounds check ----
+
+;; Bytes `ns` as a string.
+(def- tb-bytes ((ns (list i64))) -> str
+  (if (null ns) "" (cat (bytes-byte (car ns)) (tb-bytes (cdr ns)))))
+
+;; Offset of `needle` in `b` at or after `i`, or -1.
+(def- tb-find ((b str) (needle str) (i i64)) -> i64
+  (let ((k (s/index-of (sub b i (len b)) needle))) (if (fx< k 0) -1 (fx+ i k))))
+
+;; `(target . next)` offsets of the x86-64 `jb` at `i` of `b`, or nil when another instruction is there.
+(def- tb-jb ((b str) (i i64)) -> any
+  (cond
+    ((fx> (fx+ i 6) (len b)) nil)
+    ((fx= (char-code-at b i) 114)
+     (let ((d (char-code-at b (fx+ i 1)))) (cons (fx+ (fx+ i 2) (if (fx> d 127) (fx- d 256) d)) (fx+ i 2))))
+    ((equal (sub b i (fx+ i 2)) (tb-bytes '(15 130)))
+     (let ((d (rd-u32 b (fx+ i 2)))) (cons (fx+ (fx+ i 6) (if (fx> d 2147483647) (fx- d 4294967296) d)) (fx+ i 6))))
+    (t nil)))
+
+;; True when `j`, a `tb-jb` result, branches to the refusal `mov eax, 0; ret` in `b`.
+(def- tb-refuses ((b str) (j any)) -> bool
+  (and (pairp j) (fx>= (car j) 0) (fx<= (fx+ (car j) 6) (len b)) (equal (sub b (car j) (fx+ (car j) 6)) (tb-bytes '(184 0 0 0 0 195)))))
+
+;; Checks in x86-64 object bytes `b` from `i` on: mov rcx, [rax+73808]; sub rcx, 65536; jb L1; cmp rsp, rcx. With
+;; `main-only` a jb L2 must follow, and L1 and L2 must refuse: such an entry has no thread list to go on to.
+(def- tb-x64-checks ((b str) (main-only bool) (i i64) (n i64)) -> i64
+  (let ((k (tb-find b (tb-bytes '(72 139 136 80 32 1 0 72 129 233 0 0 1 0)) i)))
+    (if (fx< k 0) n
+      (let* ((j1 (tb-jb b (fx+ k 14)))
+             (e (if (pairp j1) (cdr j1) 0))
+             (cmp-p (and (pairp j1) (equal (sub b e (fx+ e 3)) (tb-bytes '(72 57 204))))))
+        (tb-x64-checks b main-only (fx+ k 14)
+          (if (and cmp-p (or (not main-only) (and (tb-refuses b j1) (tb-refuses b (tb-jb b (fx+ e 3)))))) (fx+ n 1) n))))))
+
+;; Target of the AArch64 conditional branch with condition `cc` at `i` of `b`, or -1 when another instruction is there.
+(def- tb-bcond ((b str) (i i64) (cc i64)) -> i64
+  (let ((w (rd-u32 b i)))
+    (if (fx= (fxand w 4278190111) (fx+ 1409286144 cc)) (fx+ i (fxshr (fxand w 16777184) 3)) -1)))
+
+;; Checks in AArch64 object bytes `b` from `i` on: b.hs L; add x17, x0, #18, lsl #12; ldr x17, [x17, #80];
+;; movz x9, #1, lsl #16; cmp x17, x9; b.lo L; sub x17, x17, x9; cmp x16, x17; b.lo L. A cut-off check does not count.
+(def- tb-a64-checks ((b str) (i i64) (n i64)) -> i64
+  (let ((k (tb-find b (bytes-concat (list (bytes-u32 2436909073) (bytes-u32 4181731889) (bytes-u32 3533701161) (bytes-u32 3943236159))) i)))
+    (if (or (fx< k 4) (fx> (fx+ k 32) (len b))) n
+      (let ((l (tb-bcond b (fx- k 4) 2)))
+        (tb-a64-checks b (fx+ k 16)
+          (if (and (fx> l 0) (fx= (tb-bcond b (fx+ k 16) 3) l) (fx= (rd-u32 b (fx+ k 20)) 3406365233)
+                (fx= (rd-u32 b (fx+ k 24)) 3943760415) (fx= (tb-bcond b (fx+ k 28) 3) l))
+            (fx+ n 1) n))))))
+
+;; Targets with their number of checks: one per AArch64 entry (the probe has a callback and an export), one in the shared x86-64
+;; entry for the main thread, and on x86-64-linux another for its list of started threads.
+(def- tb-targets () -> (list any)
+  '(("x86-64-linux" 2) ("x86-64-linux-android" 1) ("x86-64-pc-windows-msvc" 1)
+    ("aarch64-linux" 2) ("aarch64-linux-android" 2) ("aarch64-apple-darwin" 2)))
+
+;; Compile the main-thread probe for each target of `tgts` with --verify-ir and count the checks in the object.
+(def- tb-encoded (st alien dir (tgts (list any))) (!io !fs-ro !exec)
+  (if (null tgts) st
+    (let* ((tgt (nth 0 (car tgts))) (want (nth 1 (car tgts))) (obj (sh/path-join dir "enc.o"))
+           (r (tb-run (list alien "--target" tgt "--file" (sh/path-join dir "main.aln") "--out-obj" obj "--verify-ir")))
+           (b (if (fx= (at r 0) 0) (read-file obj) ""))
+           (n (if (s/starts-with tgt "x86") (tb-x64-checks b (fx= want 1) 0 0) (tb-a64-checks b 0 0))))
+      (tb-encoded
+        (vec3-chk st (fx= n want)
+          (cat tgt " entry has fixed, wrap-free stack bounds"
+            (if (fx= n want) "" (cat ": found " (str n) " of " (str want) " " (s/trim (combined-out r))))))
+        alien dir (cdr tgts)))))
+
+;; ---- Live lanes ----
+
+;; Run `exe` up to `n` times and return the first result that differs from `want`, else the last one.
+(def- tb-repeat (argv want (n i64)) !exec
+  (let ((r (tb-run argv)))
+    (if (and (fx> n 1) (fx= (at r 0) 0) (equal (at r 1) want)) (tb-repeat argv want (fx- n 1)) r)))
+
+;; Build probe `src` for `tgt`, link it with argv `link` and check that every run prints `want`.
+(def- tb-lane (st alien dir tgt src want link runner) (!io !exec)
+  (let* ((obj (sh/path-join dir "probe.o")) (exe (sh/path-join dir "probe.exe"))
+         (b (tb-run (list alien "--target" tgt "--file" (sh/path-join dir src) "--out-obj" obj)))
+         (l (if (fx= (at b 0) 0) (tb-run (append link (list obj "-o" exe))) b))
+         (r (if (fx= (at l 0) 0) (tb-repeat (append runner (list exe)) want (tb-runs)) l))
+         (ok (and (fx= (at r 0) 0) (equal (at r 1) want))))
+    (vec3-chk st ok (cat tgt " live routes " src (if ok "" (cat " rc=" (str (at r 0)) " out=" (s/trim (combined-out r))))))))
+
+;; `tb-lane` run directly on this host, with the counter vector last.
+(def- tb-lane-on (alien dir tgt src want link st) (!io !exec)
+  (tb-lane st alien dir tgt src want link nil))
+
+;; x86-64 lanes: x86-64-linux rejects an export next to JIT hooks, so its sandbox route is a program of its own.
+;; Actors get the callback's value from the gs: runtime and a refusal from the TC-in-r15 one.
+(def- tb-x64 (st alien dir cc) (!io !exec)
+  (if (equal cc "")
+    (vec3-skip st "x86-64 live routes" "cc not found")
+    (let ((link (list cc "-O2" "-no-pie" "-pthread" (sh/path-join dir "peer.c"))))
+      (->> st
+        (tb-lane-on alien dir "x86-64-linux" "x64.aln" (tb-want t nil 8) link)
+        (tb-lane-on alien dir "x86-64-linux" "x64_sandbox.aln" (tb-want nil t nil) link)
+        (tb-lane-on alien dir "x86-64-linux-android" "r15.aln" (tb-want t nil 0) link)))))
+
+;; Compile the freestanding AArch64 files `names` of `dir` with the compiler argv `cc`: "" or the first error.
+(def- tb-a64-objs (cc dir names) !exec
+  (if (null names) ""
+    (let* ((src (sh/path-join dir (car names)))
+           (r (tb-run (append cc (list "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" src "-o" (cat src ".o"))))))
+      (if (fx= (at r 0) 0) (tb-a64-objs cc dir (cdr names)) (cat (car names) ": " (combined-out r))))))
+
+;; AArch64 lane: the main-thread, foreign-thread and sandbox routes, linked freestanding, under qemu-aarch64.
+(def- tb-a64 (st alien dir) (!io !fs-ro !exec)
+  (let* ((label "aarch64-linux live routes")
+         (clang (sh/which "clang")) (gcc (sh/which "aarch64-linux-gnu-gcc"))
+         (ld (or (sh/which "ld.lld") (sh/which "aarch64-linux-gnu-ld")))
+         (qemu (find-qemu-a64-or-nil))
+         (cc (cond ((not (null gcc)) (list gcc)) ((not (null clang)) (list clang "--target=aarch64-linux-gnu")) (t nil)))
+         (o (lambda (f) (sh/path-join dir f))))
+    (cond
+      ((null cc) (vec3-skip st label "neither aarch64-linux-gnu-gcc nor clang found"))
+      ((null ld) (vec3-skip st label "neither ld.lld nor aarch64-linux-gnu-ld found"))
+      ((null qemu) (vec3-skip st label "qemu-aarch64 not found"))
+      (t
+       (let ((err (tb-a64-objs cc dir (list "start.S" "libc.c" "peer.c"))))
+         (if (equal err "")
+           (tb-lane st alien dir "aarch64-linux" "a64.aln" (tb-want t t nil)
+             (list ld "-static" (o "start.S.o") (o "libc.c.o") (o "peer.c.o")) (list qemu))
+           (vec3-chk st nil (cat "aarch64 C peers compile: " err))))))))
+
+;; Run every lane in a private temporary directory; the exit status counts the failures, and the skips under --no-skip,
+;; ALIEN_NO_SKIP or CI=1.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((alien (sh/path-join (env-nonempty "BUILD" "build") "alien")))
+    (if (not (sh/exec-p alien))
+      (progn (print (cat "[FAIL] " alien " not found (run make compiler tools)")) 1)
+      (sh/with-temp-dir "alien-tc-bounds"
+        (lambda ((dir str))
+          (progn
+            (write-file (sh/path-join dir "main.aln") (tb-src t nil nil))
+            (write-file (sh/path-join dir "x64.aln") (tb-src t nil 8))
+            (write-file (sh/path-join dir "x64_sandbox.aln") (tb-src nil t nil))
+            (write-file (sh/path-join dir "r15.aln") (tb-src t nil 0))
+            (write-file (sh/path-join dir "a64.aln") (tb-src t t nil))
+            (write-file (sh/path-join dir "peer.c") (tb-c))
+            (write-file (sh/path-join dir "start.S") (a64-start-s))
+            (write-file (sh/path-join dir "libc.c") (a64-mini-libc-c))
+            (let* ((st0 (tb-encoded (vec3-new) alien dir (tb-targets)))
+                   (st (tb-a64 (tb-x64 st0 alien dir (find-host-cc)) alien dir))
+                   (strict (no-skip-mode-p)))
+              (print (cat "standalone_tc_bounds: PASS=" (str (at st 0)) " FAIL=" (str (at st 1)) " SKIP=" (str (at st 2))
+                       (if (and strict (fx> (at st 2) 0)) " (skips fail under --no-skip, ALIEN_NO_SKIP or CI)" "")))
+              (fx+ (at st 1) (if strict (at st 2) 0)))))))))

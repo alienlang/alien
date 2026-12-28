@@ -367,10 +367,11 @@
 ;; Compatibility wrapper emitting all 19 x86-64 `--lib` lifecycle wrappers (6 core + 13 ext-bytes).
 (def xa-be-x64-emit-lib-lifecycle-wrappers (lib-pfx) (xa-be-x64-emit-lib-lifecycle-wrappers-opt lib-pfx t))
 
-;; Link a newly started standalone pthread's TC (`rbx`) into `rt_sa_thr_head` under `rt_sa_thr_lock`.
+;; Link a newly started standalone pthread's TC (`rbx`) into `rt_sa_thr_head` under `rt_sa_thr_lock`, first recording
+;; its fixed stack bounds for `rt_lib_enter`: limit TC[73808] (from the initial TC[504]) and top TC[70088].
 (def- xa-be-x64-pthread-sa-link-ir ()
   (reverse (->> nil
-      (xa-be-x64-tramp-emit-const "3 3 70088 4;15 11 rt_sa_thr_lock;0 .Lrt_thr_sa_lk1;4 0 1;73 11 0 0;28 0 0;5 e .Lrt_thr_sa_in;75;7 .Lrt_thr_sa_lk1;0 .Lrt_thr_sa_in")
+      (xa-be-x64-tramp-emit-const "2 0 3 504;3 3 73808 0;3 3 70088 4;15 11 rt_sa_thr_lock;0 .Lrt_thr_sa_lk1;4 0 1;73 11 0 0;28 0 0;5 e .Lrt_thr_sa_in;75;7 .Lrt_thr_sa_lk1;0 .Lrt_thr_sa_in")
       (xa-be-x64-tramp-emit-const "16 10 rt_sa_thr_head;3 3 70096 10;142 3 70104 0;28 10 10;5 e .Lrt_thr_sa_h1;3 10 70104 3;0 .Lrt_thr_sa_h1;17 rt_sa_thr_head 3;142 11 0 0"))))
 
 ;; Unlink an exiting standalone pthread's TC (`rbx`) from `rt_sa_thr_head` under `rt_sa_thr_lock`.
@@ -512,29 +513,36 @@
 
 ;; Emit SysV standalone `rt_lib_enter` stub: checks the main-thread stack anchor (`rt_sa_main_tc`/`rt_sa_main_sp_hi`)
 ;; lock-free and falls back to live spawned threads in `rt_sa_thr_head` under `rt_sa_thr_lock`, returning `old_gs` in
-;; `rdx` and installing `gs: = tc` when needed (failing closed with 0 on foreign pthreads and before `main`).
+;; `rdx` and installing `gs: = tc` when needed (returning 0 when no recorded stack range matches, so an export returns
+;; its `:on-error` value). Each stack is the fixed range [TC[73808] - 64 KiB, top), never the mutable TC[504] guard (0
+;; while an error unwinds, another stack's limit in a sandbox); a limit below 64 KiB is rejected so subtraction cannot
+;; wrap. The check compares sp with a stack range recorded at thread start, not the thread itself (main's limit can be
+;; an estimate: 6 MiB + 64 KiB below its saved startup rsp on Linux); stacks inside a
+;; recorded range are accepted, outside refused. An exact thread-owner check is a separate follow-up.
 (def xa-be-x64-standalone-cb-enter-sysv-ir ()
   (reverse (->> nil
-      (xa-be-x64-tramp-emit-const "0 rt_lib_enter;16 0 rt_sa_main_tc;10 0 0;5 e .Lrt_sa_enter_fail;16 1 rt_sa_main_sp_hi;22 4 1;5 ae .Lrt_sa_enter_thr;2 1 0 504;12 1 65536;5 b .Lrt_sa_enter_ok")
+      (xa-be-x64-tramp-emit-const "0 rt_lib_enter;16 0 rt_sa_main_tc;10 0 0;5 e .Lrt_sa_enter_fail;16 1 rt_sa_main_sp_hi;22 4 1;5 ae .Lrt_sa_enter_thr;2 1 0 73808;12 1 65536;5 b .Lrt_sa_enter_thr")
       (xa-be-x64-tramp-emit-const "22 4 1;5 ae .Lrt_sa_enter_ok;0 .Lrt_sa_enter_thr;16 0 rt_sa_thr_head;28 0 0;5 e .Lrt_sa_enter_fail;15 11 rt_sa_thr_lock;0 .Lrt_sa_enter_lk;4 1 1;73 11 0 1")
       (xa-be-x64-tramp-emit-const "28 1 1;5 e .Lrt_sa_enter_scan;75;7 .Lrt_sa_enter_lk;0 .Lrt_sa_enter_scan;16 0 rt_sa_thr_head;0 .Lrt_sa_enter_lp;28 0 0;5 e .Lrt_sa_enter_unlk_fail;2 1 0 70088")
-      (xa-be-x64-tramp-emit-const "22 4 1;5 ae .Lrt_sa_enter_nxt;2 1 0 504;12 1 65536;5 b .Lrt_sa_enter_found;22 4 1;5 ae .Lrt_sa_enter_found;0 .Lrt_sa_enter_nxt;2 0 0 70096;7 .Lrt_sa_enter_lp")
+      (xa-be-x64-tramp-emit-const "22 4 1;5 ae .Lrt_sa_enter_nxt;2 1 0 73808;12 1 65536;5 b .Lrt_sa_enter_nxt;22 4 1;5 ae .Lrt_sa_enter_found;0 .Lrt_sa_enter_nxt;2 0 0 70096;7 .Lrt_sa_enter_lp")
       (xa-be-x64-tramp-emit-const "0 .Lrt_sa_enter_found;142 11 0 0;0 .Lrt_sa_enter_ok;16 11 rt_has_fsgsbase;10 11 0;5 e .Lrt_sa_enter_prctl;177 2;22 2 0;5 e .Lrt_sa_enter_ret;178 0")
       (xa-be-x64-tramp-emit-const "0 .Lrt_sa_enter_ret;21;0 .Lrt_sa_enter_prctl;1 8 0;12 4 16;4 0 158;4 7 4100;1 6 4;53;2 2 4 0")
       (xa-be-x64-tramp-emit-const "22 2 8;5 e .Lrt_sa_enter_prdone;4 0 158;4 7 4097;1 6 8;53;2 2 4 0;0 .Lrt_sa_enter_prdone;1 0 8;11 4 16")
       (xa-be-x64-tramp-emit-const "21;0 .Lrt_sa_enter_unlk_fail;142 11 0 0;0 .Lrt_sa_enter_fail;163 0 0;163 2 2;21"))))
 
-;; Emit tc-r15/Win64 standalone `rt_lib_enter` stub checking the registered main-thread stack range lock-free.
+;; Emit tc-r15/Win64 standalone `rt_lib_enter` stub checking the registered main-thread stack range lock-free: the same
+;; fixed [TC[73808] - 64 KiB, `rt_sa_main_sp_hi`) test as the SysV stub, returning 0 when no recorded range matches.
+;; Main's limit can be an estimate.
 (def xa-be-x64-standalone-cb-enter-tcr15-ir ()
   (reverse (->> nil
-      (xa-be-x64-tramp-emit-const "0 rt_lib_enter;16 0 rt_sa_main_tc;10 0 0;5 e .Lrt_sa_enter_fail;16 1 rt_sa_main_sp_hi;22 4 1;5 ae .Lrt_sa_enter_fail;2 1 0 504;12 1 65536;5 b .Lrt_sa_enter_ok")
-      (xa-be-x64-tramp-emit-const "22 4 1;5 b .Lrt_sa_enter_fail;0 .Lrt_sa_enter_ok;21;0 .Lrt_sa_enter_fail;4 0 0;21"))))
+      (xa-be-x64-tramp-emit-const "0 rt_lib_enter;16 0 rt_sa_main_tc;10 0 0;5 e .Lrt_sa_enter_fail;16 1 rt_sa_main_sp_hi;22 4 1;5 ae .Lrt_sa_enter_fail;2 1 0 73808;12 1 65536;5 b .Lrt_sa_enter_fail")
+      (xa-be-x64-tramp-emit-const "22 4 1;5 b .Lrt_sa_enter_fail;21;0 .Lrt_sa_enter_fail;4 0 0;21"))))
 
-;; Return the x86-64 IR instructions that store the main TC (`r15` under tc-r15/Win64, else `gs:[0]`) and main rsp.
+;; Return the x86-64 IR instructions that copy the initial stack limit TC[504] to TC[73808], which stays fixed for
+;; `rt_lib_enter`, then store main rsp and last, as the anchor, the main TC (`r15` under tc-r15/Win64, else `gs:[0]`).
 (def xa-be-x64-sa-anchor-ins (tc-r15-p)
-  (if tc-r15-p
-    '((17 "rt_sa_main_tc" 15) (17 "rt_sa_main_sp_hi" 4))
-    '((70 0 0) (17 "rt_sa_main_tc" 0) (17 "rt_sa_main_sp_hi" 4))))
+  (xa-append-fast '((70 1 504) (71 73808 1) (17 "rt_sa_main_sp_hi" 4))
+    (if tc-r15-p '((17 "rt_sa_main_tc" 15)) '((70 0 0) (17 "rt_sa_main_tc" 0)))))
 
 ;; Emit C-ABI main(argc, argv) wrapper for x86-64-linux --out-obj standalone (non---lib) executables.
 (def xa-be-x64-emit-x64-c-main (entry-fn-lbl nursery-bytes)
