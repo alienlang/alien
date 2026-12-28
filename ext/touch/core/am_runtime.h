@@ -39,6 +39,13 @@
 
 #include "am_arena.h"
 
+/* A call that costs less than another copy of the body in the Wasm size build. */
+#if defined(AM_WASM_OUTLINE_HELPERS) && (defined(__GNUC__) || defined(__clang__))
+#define AM_WASM_NOINLINE __attribute__((noinline))
+#else
+#define AM_WASM_NOINLINE
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -159,7 +166,6 @@ enum { AM_VN_ARG_KIND, AM_VN_ARG_KEY, AM_VN_ARG_PROPS, AM_VN_ARG_BINDS, AM_VN_AR
 
 uintptr_t am_current_tid(void);
 
-typedef void *(*AmAllocFn)(size_t bytes);
 typedef void  (*AmFreeFn)(void *p);
 
 size_t am_app_required_bytes(void);
@@ -313,7 +319,7 @@ typedef struct {
     bool     overflow;
 } AmPw;
 
-void am_pw_begin(AmPw *w, uint8_t *buf, uint32_t cap, bool count_only);
+AM_WASM_NOINLINE void am_pw_begin(AmPw *w, uint8_t *buf, uint32_t cap, bool count_only);
 void am_pw_finish(AmPw *w, uint16_t flags, uint32_t view_epoch, uint32_t frame_seq);
 void am_pw_create(AmPw *w, uint32_t id, uint8_t kind);
 void am_pw_set_root(AmPw *w, uint32_t id);
@@ -328,7 +334,7 @@ void am_pw_set_i32(AmPw *w, uint32_t id, uint16_t prop, int32_t v);
 void am_pw_set_str(AmPw *w, uint32_t id, uint16_t prop, const uint8_t *s, uint16_t len);
 void am_pw_unset(AmPw *w, uint32_t id, uint16_t prop);
 void am_pw_bind(AmPw *w, uint32_t id, uint8_t ev_kind, uint32_t handler);
-void am_pw_frame(AmPw *w, uint32_t id, int32_t x, int32_t y, int32_t wq, int32_t hq);
+AM_WASM_NOINLINE void am_pw_frame(AmPw *w, uint32_t id, int32_t x, int32_t y, int32_t wq, int32_t hq);
 void am_pw_list_window(AmPw *w, uint32_t id, uint32_t list_id, uint32_t total, uint32_t first,
                        uint32_t end, int32_t item_h, int64_t content_h, int64_t origin,
                        int64_t restore, uint32_t scroll_gen, uint32_t jump_seq);

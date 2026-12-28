@@ -54,6 +54,7 @@
         (vec "ext/touch/core/am_codec_leaf_s.als" "am_codec_leaf_s" (list "--hidden" "-Os"))
         (vec "ext/touch/core/am_layout_leaf_s.als" "am_layout_leaf_s" (list "--hidden" "-O2"))
         (vec "ext/touch/core/am_reconcile_leaf_s.als" "am_reconcile_leaf_s" (list "--hidden" "-O2"))
+        (vec "ext/touch/core/am_runtime_leaf_s.als" "am_runtime_leaf_s" (list "--hidden" "-O2"))
         (vec "lib/touch/am_core_reload_leaf_s.aln" "am_core_reload_leaf_s" (list "--hidden" "-O2"))
         (vec "ext/touch/core/am_reload_leaf_s.als" "am_reload_leaf_s" (list "--hidden" "-Os"))
         (vec "ext/touch/core/am_vm_leaf_s.als" "am_vm_leaf_s" (list "--hidden" "-O2"))

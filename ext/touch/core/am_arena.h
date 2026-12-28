@@ -22,21 +22,8 @@
 extern "C" {
 #endif
 
-#define AM_OBJ_AGE_SHIFT     4U
-#define AM_OBJ_AGE_MASK      0x00F0U
-#define AM_OBJ_PROMOTE_AGE   4U
-
 static inline size_t am_align8(size_t n) {
     return (n + 7U) & ~(size_t)7U;
-}
-
-static inline uint16_t am_obj_age(const AmObjHdr *h) {
-    return (uint16_t)((h->flags & AM_OBJ_AGE_MASK) >> AM_OBJ_AGE_SHIFT);
-}
-
-static inline uint16_t am_obj_with_age(uint16_t flags, uint16_t age) {
-    if (age > 15U) age = 15U;
-    return (uint16_t)((flags & (uint16_t)~AM_OBJ_AGE_MASK) | (uint16_t)(age << AM_OBJ_AGE_SHIFT));
 }
 
 static inline void am_arena_init(AmArena *a, uint8_t *base, size_t cap, uint8_t arena_id) {
@@ -137,10 +124,6 @@ AmObjHdr *am_arena_alloc_obj_uninit(AmArena *a, uint8_t kind_tag, uint32_t paylo
     return h;
 }
 #endif
-
-static inline size_t am_obj_total_bytes(const AmObjHdr *h) {
-    return 8U + am_align8((size_t)h->payload_len);
-}
 
 /*
  * Provenance check (TOUCH 2.2): 8-byte aligned, header and payload fully

@@ -19,6 +19,7 @@
            (rec-o (cat dir "/am_reconcile_leaf_s.o"))
            (delta-o (cat dir "/am_reload_leaf_s.o"))
            (codec-o (cat dir "/am_codec_leaf_s.o"))
+           (runtime-o (cat dir "/am_runtime_leaf_s.o"))
            (vm-o (cat dir "/am_vm_leaf_s.o"))
            (os (car (cdr (sys-exec (list "uname" "-s") ""))))
            (m (car (cdr (sys-exec (list "uname" "-m") ""))))
@@ -44,17 +45,20 @@
                                    "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vm-o) ""))
            (cf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                                    "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o) ""))
+           (tf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" "ext/touch/core/am_runtime_leaf_s.als" "--out-obj" runtime-o) ""))
            (f1 (check "vm-driver-obj-compile" (= (car drv-res) 0)))
            (f2 (check "vm-driver-core-leaf-compile"
                       (and (= (car lf-res) 0) (= (car af-res) 0) (= (car rf-res) 0)
-                           (= (car yf-res) 0) (= (car df-res) 0) (= (car rec) 0) (= (car cf-res) 0))))
+                           (= (car yf-res) 0) (= (car df-res) 0) (= (car rec) 0) (= (car cf-res) 0)
+                           (= (car tf-res) 0))))
            (f3 (check "vm-driver-leaf-compile" (= (car vf-res) 0)))
            (cc-res (if (= (+ f1 f2 f3) 0)
                      (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
                                      drv-o "tests/touch/touch_test_abi.c"
                                      "ext/touch/core/am_codec.c" "ext/touch/core/am_reload.c"
                                      "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
-                                     core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o
+                                     core-o aot-o rl-o lay-o rec-o delta-o codec-o runtime-o vm-o
                                      "-lm" "-lpthread" "-o" bin-path) "")
                      (list 1 "" "skip")))
            (f4 (check "vm-driver-link" (= (car cc-res) 0)))

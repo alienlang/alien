@@ -415,7 +415,7 @@
   (cond ((null ls) (reverse acc)) ((or (equal (car ls) "") (s/starts-with (car ls) "#")) (listed-paths (cdr ls) acc)) (t (listed-paths (cdr ls) (cons (car ls) acc)))))
 ;; Unlisted files that two reviews must land: siblings of listed files, new directories, runtime, file access, generator, build and ABI files.
 (def- leaf-tier2-paths () -> (list str)
-  (list "ext/ml_mobile/ampk_new.c" "ext/touch/core/am_layout_v3.c" "ext/touch/core/am_vm.c" "ext/touch/core/am_vm_leaf_s.als" "ext/touch/core/am_rt_gc.h" "ext/touch/core/am_arena.h"
+  (list "ext/ml_mobile/ampk_new.c" "ext/touch/core/am_layout_v3.c" "ext/touch/core/am_vm.c" "ext/touch/core/am_vm_leaf_s.als" "ext/touch/core/am_runtime_leaf_s.als" "ext/touch/core/am_arena.h"
         "ext/touch/web/am_wasm_memory_s.als" "ext/db_mobile/core/adm_store_posix.c" "ext/ml/alien_ml_rt.c" "ext/ml/rt_shm.h" "ext/ml_mobile/ampk_open.c" "ext/media_mobile/core/amm_core.c"
         "ext/audio_rt/linux/adsp_rt_interpose.c" "ext/ml/moe/moe_deps.aln" "ext/db_mobile/ios/gen_swift_admp.aln" "ext/ml/CMakeLists.txt" "ext/touch/ios/Package.swift"
         "ext/new_runtime/foo.c" "tests/new_suite/foo_test.aln" "tests/foo_test.aln" "tests/db/embed_c_abi_test.aln" "tests/audio_rt/native_shim_test.aln" "tests/ml/run_ml_tests.aln"

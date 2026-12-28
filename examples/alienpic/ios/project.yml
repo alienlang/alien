@@ -64,6 +64,7 @@ targets:
           - "$(SRCROOT)/build/am_reconcile_leaf_s_ios_arm64.o"
           - "$(SRCROOT)/build/am_vm_leaf_s_ios_arm64.o"
           - "$(SRCROOT)/build/am_codec_leaf_s_ios_arm64.o"
+          - "$(SRCROOT)/build/am_runtime_leaf_s_ios_arm64.o"
           - "$(inherited)"
         "OTHER_LDFLAGS[sdk=iphonesimulator*]":
           - "-Wl,-e,_alienpic_ios_main"
@@ -81,6 +82,7 @@ targets:
           - "$(SRCROOT)/build/am_reconcile_leaf_s_sim_arm64.o"
           - "$(SRCROOT)/build/am_vm_leaf_s_sim_arm64.o"
           - "$(SRCROOT)/build/am_codec_leaf_s_sim_arm64.o"
+          - "$(SRCROOT)/build/am_runtime_leaf_s_sim_arm64.o"
           - "$(inherited)"
         GCC_C_LANGUAGE_STANDARD: c11
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"

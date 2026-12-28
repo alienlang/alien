@@ -213,7 +213,7 @@
 ;; Build the iOS adapter's dependencies with their original optimization levels.
 (def- build-ios-leaves ((alien str) (tgt str) (dir str) (rows (list (list str)))) -> bool (!io !exec)
   (if (null rows) t
-    (let* ((row (car rows)) (stem (car row)) (src (cat (cadr row) "/" stem "_leaf_s" (if (member stem '("am_layout" "am_reload" "am_codec" "am_reconcile" "am_vm")) ".als" ".aln"))))
+    (let* ((row (car rows)) (stem (car row)) (src (cat (cadr row) "/" stem "_leaf_s" (if (member stem '("am_layout" "am_reload" "am_codec" "am_reconcile" "am_vm" "am_runtime")) ".als" ".aln"))))
       (and (sc-anim-build src (list alien "--alien-s" "--hidden" "--target" tgt (nth 2 row) "--verify-ir"
                                    "--file" src "--out-obj" (cat dir "/" stem "_leaf_s.o")))
            (build-ios-leaves alien tgt dir (cdr rows))))))
@@ -225,7 +225,8 @@
              (build-ios-leaves (host-alien) tgt out-dir
                '(("am_ios" "lib/touch" "-O2") ("am_core" "lib/touch" "-O2") ("am_core_aot" "lib/touch" "-O2")
                  ("am_core_reload" "lib/touch" "-O2") ("am_layout" "ext/touch/core" "-O2") ("am_reconcile" "ext/touch/core" "-O2")
-                 ("am_reload" "ext/touch/core" "-Os") ("am_vm" "ext/touch/core" "-O2") ("am_codec" "ext/touch/core" "-Os"))))
+                 ("am_reload" "ext/touch/core" "-Os") ("am_vm" "ext/touch/core" "-O2") ("am_codec" "ext/touch/core" "-Os")
+                 ("am_runtime" "ext/touch/core" "-O2"))))
       (cat out-dir "/am_ios_leaf_s.o") nil)))
 
 ;; Helper `core-c-srcs`.
@@ -241,7 +242,8 @@
         (cat (sh/dirname leaf-o) "/am_core_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_core_aot_leaf_s.o")
         (cat (sh/dirname leaf-o) "/am_vm_leaf_s.o")
-        (cat (sh/dirname leaf-o) "/am_codec_leaf_s.o")))
+        (cat (sh/dirname leaf-o) "/am_codec_leaf_s.o")
+        (cat (sh/dirname leaf-o) "/am_runtime_leaf_s.o")))
 
 ;; Core C sources plus the hot-reload helper (NOT linked in release builds).
 (def- core-c-srcs-dev ((leaf-o str)) -> (list str)

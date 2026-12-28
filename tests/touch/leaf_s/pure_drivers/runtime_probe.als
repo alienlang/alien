@@ -86,7 +86,7 @@
   (return 0))
 
 ;; Offsets in AmApp that the driver needs: 0 turn, 1 scratch arena, 2 tree buffers, 3 effect buffer, 4 staged edits,
-;; 5 the AOT table of the first code slot and 6 the execution context.
+;; 5 the AOT table of the first code slot, 6 the execution context and 7 the next view epoch.
 (def am_probe_offset ((k i64)) -> i64
   (return
     (cond
@@ -96,7 +96,8 @@
       ((= k 3) (offsetof AmApp effect_buf))
       ((= k 4) (offsetof AmApp staged_edit))
       ((= k 5) (+ (offsetof AmApp code) (offsetof AmCodeSlot aot)))
-      (t (offsetof AmApp ctx)))))
+      ((= k 6) (offsetof AmApp ctx))
+      (t (offsetof AmApp next_view_epoch)))))
 
 ;; Fields the driver reads: 0 turn state, 1 active tree, 2 staged edits, 3 the in-place scroll state, 4 the measure round
 ;; and 5 its environment.

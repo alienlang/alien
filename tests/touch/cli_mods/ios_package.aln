@@ -117,6 +117,7 @@
                                (vec "ext/touch/core/am_reconcile_leaf_s.als" "rec")
                                (vec "ext/touch/core/am_vm_leaf_s.als" "vm")
                                (vec "ext/touch/core/am_codec_leaf_s.als" "codec")
+                               (vec "ext/touch/core/am_runtime_leaf_s.als" "runtime")
                                (vec "lib/touch/am_ios_leaf_s.aln" "ios")) nil))
                (bin (cat dir "/ambc"))
                (linked (if (= (at drv 0) 0)
@@ -128,7 +129,7 @@
           (result "published iOS manifest links an AMBC consumer in Release, with no reload" r
                   (and (= (at r 0) 0)
                        (equal (at ran 1) "[PASS] iOS package Release consumer\n")
-                       (= (len leaves) 8)
+                       (= (len leaves) 9)
                        (or (s/contains syms " T am_vm_invoke") (s/contains syms " T _am_vm_invoke"))
                        (or (s/contains syms " T am_ios_host_load_bytecode") (s/contains syms " T _am_ios_host_load_bytecode"))
                        (not (s/contains syms "am_ios_host_hot_reload_diff"))

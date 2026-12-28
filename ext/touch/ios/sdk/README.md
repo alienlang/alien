@@ -38,6 +38,8 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
      flags as above with `--file ext/touch/core/am_layout_leaf_s.als --out-obj /tmp/am_layout_leaf_s.o`.
    - Link `am_reconcile_leaf_s.o` with `am_runtime.c` and `am_ambp_stream.c`. Use the same integer flags with
      `--file ext/touch/core/am_reconcile_leaf_s.als --out-obj /tmp/am_reconcile_leaf_s.o`.
+   - Link `am_runtime_leaf_s.o` with `am_runtime.c`. Use the same integer flags with
+     `--file ext/touch/core/am_runtime_leaf_s.als --out-obj /tmp/am_runtime_leaf_s.o`.
    - `am_reload_leaf_s.o` for dev builds only. Use the same target with
      `-Os --file ext/touch/core/am_reload_leaf_s.als --out-obj /tmp/am_reload_leaf_s.o`.
    - `am_uikit_leaf_s.o` for the UIKit host and SDK measurements. Use the same target and flags as above, adding

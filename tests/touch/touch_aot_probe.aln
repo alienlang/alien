@@ -62,7 +62,7 @@
   ;; Returns 0 when every object compiled cleanly, else non-zero.
   (def compile-probe-and-leaves ((probe-label str) (probe-src str) (obj str)
                                   (core-o str) (aot-o str) (rl-o str) (lay-o str) (rec-o str) (delta-o str)
-                                  (codec-o str) (vm-o str)
+                                  (codec-o str) (runtime-o str) (vm-o str)
                                  (with-reload bool) (quiet bool)) -> i64 (!io !exec)
     (let* ((tgt (host-alien-target))
            (f0 (run-step quiet probe-label
@@ -95,5 +95,8 @@
                        "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vm-o)))
            (f8 (run-step quiet "am_codec_leaf_s build"
                  (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                       "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o))))
-      (+ f0 f1 f2 f3 f4 f5 f6 f7 f8))))
+                       "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)))
+           (f9 (run-step quiet "am_runtime_leaf_s build"
+                 (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                       "--file" "ext/touch/core/am_runtime_leaf_s.als" "--out-obj" runtime-o))))
+      (+ f0 f1 f2 f3 f4 f5 f6 f7 f8 f9))))
