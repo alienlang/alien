@@ -3,7 +3,7 @@
 ;;; Ports pure-integer geometry, variant indexing, kernel-name formatting, launch planning,
 ;;; aliasing/shape/bounds validation, header/footer wire validation & encoding, segment table
 ;;; layout, timeout parsing, preflight fingerprinting, and verb classification out of
-;;; ext/ml/rt_cuda_kv_quant.h and ext/ml/rt_cuda_kv_xfer.h (25 hidden kv_as_* exports).
+;;; ext/ml/rt_cuda_kv_quant.h and ext/ml/rt_cuda_kv_xfer.h (24 hidden kv_as_* exports).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
 ;;; --verify-ir --visibility hidden; standalone, @fs-prelude groups only).
 ;; @fs-prelude: dec32
@@ -58,8 +58,8 @@
 ;; KV-quant O(1) log2i, variant index, kernel-name formatter, and verb classifier.
 (def xa-kvq-core-src ()
   '(
-    ;; Exact O(1) ceiling log2 capped at 30 matching rt_kvq_log2i (returns 0 for x <= 1).
-    (def kv_as_kvq_log2i ((x i64)) -> i64
+    ;; O(1) ceiling log2, 0 for x <= 1 and capped at 30.
+    (def- kvq_log2i ((x i64)) -> i64
       (if (<= x 1) (return 0))
       (if (> x 1073741824) (return 30))
       (return (- 64 (clz (- x 1)))))
@@ -69,7 +69,7 @@
       (let ((base i64 (bit-or (if (!= is_fp8 0) 4 0)
                               (bit-or (if (!= sc_f16 0) 2 0) (if (= d 128) 1 0)))))
         (if (!= out_bf16 0) (return base))
-        (return (+ 8 (+ (* base 4) (call-leaf kv_as_kvq_log2i gc))))))
+        (return (+ 8 (+ (* base 4) (call-leaf kvq_log2i gc))))))
 
     ;; Formats NUL-terminated KV-quant decode kernel name into out; returns byte length or -1 on short/null buffer.
     (def kv_as_kvq_kernel_name ((is_fp8 i64) (out_bf16 i64) (sc_f16 i64) (d i64) (gc i64)

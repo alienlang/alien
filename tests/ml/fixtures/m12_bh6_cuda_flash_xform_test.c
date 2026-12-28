@@ -109,7 +109,7 @@ int64_t bh6_get(RtState *st, int32_t k) { if (k >= 0 && k < 32) return g[k]; swi
     case 38: return st->active_handles; case 39: return st->active_bytes;
     case 40: return st->lt_tune_scratch_allocs; case 41: return st->cgraphs[st->cu.capturing_gid].n_flash_handles;
     case 42: P_(st->cu.xform_mod); case 43: P_(st->cu.xform_det_mod); case 44: P_(st->cu.xform_det_fn);
-    case 45: P_(((RtFp4LtState *)st->fp4_lt_state)->fn_res_rmsnorm_quant_nvfp4); case 46: P_(RT_TRAIN_OPT_MODULE);
+    case 45: P_(((RtFp4LtState *)st->fp4_lt_state)->fn[RT_FP4_FN_RES_RMSNORM]); case 46: P_(RT_TRAIN_OPT_MODULE);
     case 47: P_(RT_CUDA_OPTIM_PTX); case 48: P_(st->sm_arch); case 49: P_(st->cublaslt); case 50: P_(&lt);
     case 51: return RT_DIST_Q_BF16; case 52: return RT_LT_NONE; case 53: return RT_LT_PLAIN_CANDIDATES;
     case 54: return RT_ANN_HNSW; case 55: return RT_ANN_IVF_FLAT; case 56: return RT_ANN_MAX_NTOTAL;

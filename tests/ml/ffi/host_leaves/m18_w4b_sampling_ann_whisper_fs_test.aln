@@ -89,7 +89,7 @@
            (_nc (if (fx> (len got) 0) t (error (cat "no global symbols in " (nth 2 sp))))))
       (build-and-audit-leaves! ar al vf tmp (cdr specs) (cons out-o objs) (append got syms)))))
 
-;; Pure-Alien C-ABI direct test preamble + sampling & ANN suites.
+;; Pure-Alien C-ABI direct test preamble + sampling suite.
 (def- driver-part1 () -> str
   (string-join
     (list
@@ -99,6 +99,7 @@
       "(extern-c smp-ws \"w4b_smp_ws_pick\" ((e c-ptr) (el i64) (io c-ptr) (il i64)) -> i64)"
       "(extern-c smp-tpz \"w4b_smp_tpz_plan\" ((h i64) (r i64) (b i64) (c i64)) -> i64)"
       "(extern-c smp-plan \"w4b_smp_plan_op\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c smp-launch \"w4b_smp_launches\" ((r c-ptr) (rl i64) (p c-ptr) (pl i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c ann-plan \"w4b_ann_plan_op\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c wh-wav \"w4b_wh_parse_wav\" ((b c-ptr) (bl i64) (ns i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c wh-plan \"w4b_wh_plan_op\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
@@ -122,6 +123,57 @@
       "    (pu32! r o 1) (pu32! r (fx+ o 4) dt) (pu32! r (fx+ o 8) esz) (pu32! r (fx+ o 12) 0)"
       "    (ffi-write-i64 r (fx+ o 16) num) (ffi-write-i64 r (fx+ o 24) ptr)"
       "    (ffi-write-i64 r (fx+ o 32) ov) (ffi-write-i64 r (fx+ o 40) off) (ffi-write-i64 r (fx+ o 48) sp) t))"
+      ";; True iff launch slot i at o has fn/grid/block/count and its parameter cells equal want."
+      "(def- cells-eq? ((o i64) (c i64) (want (list i64))) -> bool !ffi"
+      "  (or (null want) (and (fx= (ffi-read-i64 o c) (car want)) (cells-eq? o (fx+ c 8) (cdr want)))))"
+      "(def- launch-eq? ((o i64) (i i64) (fn i64) (gx i64) (gy i64) (bx i64) (want (list i64))) -> bool !ffi"
+      "  (let ((b (fx* i 208)))"
+      "    (and (fx= (ffi-read-u32 o b) fn) (fx= (ffi-read-u32 o (fx+ b 4)) gx) (fx= (ffi-read-u32 o (fx+ b 8)) gy)"
+      "         (fx= (ffi-read-u32 o (fx+ b 12)) bx) (fx= (ffi-read-u32 o (fx+ b 16)) (length want)) (cells-eq? o (fx+ b 24) want))))"
+      ";; Every launch layout with hand-computed cells: ws = 0x1000000, tpz = 0x2000000."
+      "(def- test-sampling-launches! () -> bool (!io !ffi)"
+      "  (let ((r (c-calloc 32 8)) (p (c-calloc 16 8)) (o (c-calloc 104 8)) (ws 16777216) (tz 33554432))"
+      "    (ffi-write-i64 r 224 ws) (ffi-write-i64 r 232 tz) (ffi-write-i64 r 240 (fx+ 7 (fxshl 9 32))) (pu32! r 248 4) (pu32! r 252 1069066811)"
+      "    ;; Argmax: B=64, V=32000."
+      "    (ffi-write-i64 r 8 64) (ffi-write-i64 r 16 32000) (smp-slot! r 0 0 4 2048000 65536) (smp-slot! r 1 2 4 64 16777216)"
+      "    (chk! \"launch argmax\" (and (fx= (smp-plan r 224 p 128) 0) (fx= (smp-launch r 256 p 128 o 832) 1)"
+      "                                (launch-eq? o 0 1 4 64 256 (list 65536 16777216 (fx+ ws 262144) ws 32000 8192 4))))"
+      "    (chk! \"launch short buffers\" (and (fx= (smp-launch r 255 p 128 o 832) -1) (fx= (smp-launch r 256 p 127 o 832) -1) (fx= (smp-launch r 256 p 128 o 831) -1)))"
+      "    (chk! \"launch null buffers\" (and (fx= (smp-launch 0 256 p 128 o 832) -1) (fx= (smp-launch r 256 0 128 o 832) -1) (fx= (smp-launch r 256 p 128 0 832) -1)))"
+      "    ;; Top-k 32 with the prefilter kernel (mode 0): one launch at slot 2, bf16, advance on."
+      "    (pu32! r 0 1) (pu32! r 4 4) (ffi-write-i64 r 8 4) (ffi-write-i64 r 24 32) (pu32! r 32 1063675494)"
+      "    (smp-slot! r 0 8 2 128000 65536) (smp-slot! r 1 2 4 4 1048576) (smp-slot! r 2 4 8 1 2097152)"
+      "    (chk! \"launch topk0\" (and (fx= (smp-plan r 224 p 128) 0) (fx= (smp-launch r 256 p 128 o 832) 33)"
+      "      (let ((c (ffi-read-u32 p 16)) (l (ffi-read-u32 p 20)) (wk (fx+ ws 1572864)) (nk (ffi-read-i64 p 56)))"
+      "        (launch-eq? o 2 8 c 4 256 (list 65536 1048576 2097152 wk (fx+ wk (fx* nk 4)) (fx+ wk (fx* nk 8)) (fx+ ws 786432) (fx+ ws 1048576) 0 0 0"
+      "                                        32000 l c 32 0 1063675494 1069066811 7 9 1 4)))))"
+      "    ;; Top-p only (mode 1): tp1, tp2 and tp4 at slots 0..2, then the general kernel for flagged rows."
+      "    (ffi-write-i64 r 24 0)"
+      "    (chk! \"launch tp count\" (and (fx= (smp-plan r 224 p 128) 0) (fx= (smp-launch r 256 p 128 o 832) 4)))"
+      "    (let* ((c (ffi-read-u32 p 16)) (l (ffi-read-u32 p 20)) (c2 (ffi-read-u32 p 24)) (l2 (ffi-read-u32 p 28)) (w0 (fx+ ws 1572864))"
+      "           (ms (fx+ w0 (ffi-read-i64 p 72))) (kf (fx+ w0 (ffi-read-i64 p 80))) (cum (fx+ w0 (ffi-read-i64 p 88))) (cc (fx+ w0 (ffi-read-i64 p 96)))"
+      "           (pp (fx+ w0 (ffi-read-i64 p 104))) (sr (fx+ w0 (ffi-read-i64 p 112))) (tp 1063675494) (cx 1069066811) (fl (fx+ ws 1048832)))"
+      "      (chk! \"launch tp1\" (launch-eq? o 0 12 c 4 256 (list 65536 ms kf 32000 l c cx)))"
+      "      (chk! \"launch tp2\" (launch-eq? o 1 14 c2 4 256 (list 65536 kf ms tz (fx+ tz 4096) cum (fx+ ws 786432) pp sr cc 32000 l2 c2 c tp cx)))"
+      "      (chk! \"launch tp4\" (launch-eq? o 2 16 4 1 1024 (list 65536 1048576 2097152 ms (fx+ ws 1048576) fl 0 0 32000 c 128 tp cx 7 9 4 kf pp sr cc cum l2 c2)))"
+      "      (chk! \"launch flagged general\" (launch-eq? o 3 10 4 1 512 (list 65536 1048576 2097152 fl (fx+ ws 1048580) 32000 0 tp cx 7 9 1 4 9))))"
+      "    ;; Top-k 200 (mode -1): only the general kernel, no flag buffer, advance off."
+      "    (pu32! r 4 0) (ffi-write-i64 r 24 200)"
+      "    (chk! \"launch general\" (and (fx= (smp-plan r 224 p 128) 0) (fx= (smp-launch r 256 p 128 o 832) 49)"
+      "      (launch-eq? o 3 10 4 1 512 (list 65536 1048576 2097152 0 (fx+ ws 1048580) 32000 200 1063675494 1069066811 7 9 0 4 9))))"
+      "    ;; Repetition penalty: B=4, V=32000, H=2."
+      "    (pu32! r 0 2) (ffi-write-i64 r 24 2) (pu32! r 32 1065353216) (pu32! r 36 5) (pu32! r 40 6) (smp-slot! r 1 2 4 8 1048576) (z64! p 0 16)"
+      "    (chk! \"launch rep\" (and (fx= (smp-plan r 224 p 128) 0) (fx= (smp-launch r 256 p 128 o 832) 1)"
+      "                             (launch-eq? o 0 4 4 4 256 (list 65536 1048576 32000 2 1065353216 5 6))))"
+      "    ;; SwiGLU M=2, H=8: per-dtype vector kernels, scalar ones with a trailing dtype flag when misaligned."
+      "    (z64! p 0 16) (ffi-write-i64 r 8 2) (ffi-write-i64 r 16 8) (ffi-write-i64 r 24 1) (pu32! r 0 3)"
+      "    (smp-slot! r 0 8 2 32 4096) (smp-slot! r 1 8 2 16 8192) (smp-slot! r 2 8 2 32 12288)"
+      "    (chk! \"launch swiglu fwd vec\" (and (fx= (smp-plan r 224 p 128) 0) (fx= (smp-launch r 256 p 128 o 832) 1) (launch-eq? o 0 18 1 2 256 (list 4096 12288 2 8 1))))"
+      "    (pu32! r 0 4) (chk! \"launch swiglu bwd vec\" (and (fx= (smp-plan r 224 p 128) 0) (fx= (smp-launch r 256 p 128 o 832) 1) (launch-eq? o 0 20 1 2 256 (list 4096 8192 12288 2 8 1))))"
+      "    (smp-slot! r 2 8 2 32 12290)"
+      "    (chk! \"launch swiglu bwd scalar\" (and (fx= (smp-plan r 224 p 128) 0) (fx= (smp-launch r 256 p 128 o 832) 1) (launch-eq? o 0 22 1 2 256 (list 4096 8192 12290 2 8 1 1))))"
+      "    (pu32! r 0 3) (chk! \"launch swiglu fwd scalar\" (and (fx= (smp-plan r 224 p 128) 0) (fx= (smp-launch r 256 p 128 o 832) 1) (launch-eq? o 0 21 1 2 256 (list 4096 12290 2 8 1 1))))"
+      "    (c-free r) (c-free p) (c-free o)) t)"
       "(def- test-sampling! () -> bool (!io !ffi)"
       "  (chk! \"grave fits\" (fx= (smp-grave 2 4 2) 0))"
       "  (chk! \"grave grow\" (fx= (smp-grave 0 0 5) 8))"
@@ -178,7 +230,13 @@
       "    (chk! \"swiglu bwd in-place vec\" (and (fx= (smp-plan r 224 o 128) 0) (fx= (ffi-read-u32 o 8) 8)))"
       "    (smp-slot! r 2 0 4 32 4112) (chk! \"swiglu bwd partial overlap -> -19\" (fx= (smp-plan r 224 o 128) -19))"
       "    (ffi-write-i64 r 16 4611686018427387908) (chk! \"swiglu huge h shift-ovf -> -17\" (fx= (smp-plan r 224 o 128) -17))"
-      "    (c-free r) (c-free o)) (print \"[PASS] sampling leaves\") t)"
+      "    (c-free r) (c-free o)) (test-sampling-launches!) (print \"[PASS] sampling leaves\") t)")
+    "\n"))
+
+;; Pure-Alien C-ABI direct test: ANN.
+(def- driver-ann () -> str
+  (string-join
+    (list
       "(def- test-ann! () -> bool (!io !ffi)"
       "  (let ((r (c-calloc 106 8)) (o (c-calloc 8 8)))"
       "    ;; Op 5: TOPK_PLAN (checks chunk heuristic for Q=1/8/16 & N=4096/1M)"
@@ -476,7 +534,7 @@
       t)
     (progn (check-fail-closed-hdr! cc tmp (car hdrs)) (run-fail-closed-gate! cc tmp (cdr hdrs)))))
 
-;; Verifies required libalien_ml_rt.{so,dylib} leaks 0 of the 73 defined W4B leaf globals (Linux nm -D / Darwin nm -gU).
+;; Verifies required libalien_ml_rt.{so,dylib} leaks 0 of the defined W4B leaf globals (Linux nm -D / Darwin nm -gU).
 (def- audit-so-visibility! ((leaf-syms (list str))) -> bool (!io !fs-ro !exec)
   (let* ((os (s/trim (run-ok! "uname -s" (list "uname" "-s"))))
          (darwin (equal os "Darwin"))
@@ -508,7 +566,7 @@
                             (drv-aln (sh/path-join tmp "w4b_drv.aln"))
                             (drv-o (sh/path-join tmp "w4b_drv.o"))
                             (drv-bin (sh/path-join tmp "w4b_drv"))
-                            (_w (write-file drv-aln (cat (driver-part1) "\n" (driver-part2) "\n")))
+                            (_w (write-file drv-aln (cat (driver-part1) "\n" (driver-ann) "\n" (driver-part2) "\n")))
                             (_c1 (run-ok! "compile Pure-Alien C-ABI driver"
                                    (list al "-O1" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o)))
                             (_c2 (run-ok! "link Pure-Alien C-ABI driver"

@@ -3,7 +3,8 @@
 ;;; Implements FP4 verb/mode parsing, saturating CUDA slot overlap checks, O(1) self-validating
 ;;; hash + LRU cache lookup across the 128-entry Blackwell FP4 plan cache, autotune configuration /
 ;;; top-4 finalist ranking / IEEE-754 positive-f32 median-of-3, and full 2-phase validation,
-;;; overflow-checked sizing, alignment/aliasing, and grid planning across all 6 Blackwell FP4 ops.
+;;; overflow-checked sizing, alignment/aliasing, grid planning, and kernel launch cells across all 6
+;;; Blackwell FP4 ops.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cublaslt_fp4.h).
@@ -78,33 +79,24 @@
         (if (= w 1885763693) (return 2))
         (return 0)))
 
-    ;; Shared saturating overlap check on sa[ba..ba+56) vs sb[bb..bb+56).
-    (def- fp4_ov_pair ((sa (slice u8)) (ba i64) (sb (slice u8)) (bb i64)) -> i64
-      (if (or (< ba 0) (< bb 0) (< (len sa) (+ ba 56)) (< (len sb) (+ bb 56))) (return 0))
-      (if (or (= (bit-and (field-get Fp4Slot flags sa ba) 1) 0)
-              (= (bit-and (field-get Fp4Slot flags sb bb) 1) 0))
+    ;; Saturating overlap check on the two Fp4Slot entries at offsets ba and bb in slots.
+    (def- fp4_ov_at ((slots (slice u8)) (ba i64) (bb i64)) -> i64
+      (if (or (< ba 0) (< bb 0) (< (len slots) (+ ba 56)) (< (len slots) (+ bb 56))) (return 0))
+      (if (or (= (bit-and (field-get Fp4Slot flags slots ba) 1) 0)
+              (= (bit-and (field-get Fp4Slot flags slots bb) 1) 0))
         (return 0))
-      (if (= (field-get Fp4Slot slot_id sa ba) (field-get Fp4Slot slot_id sb bb))
+      (if (= (field-get Fp4Slot slot_id slots ba) (field-get Fp4Slot slot_id slots bb))
         (return 1))
-      (let* ((a0 i64 (field-get Fp4Slot dev_ptr sa ba))
-             (b0 i64 (field-get Fp4Slot dev_ptr sb bb))
-             (na0 i64 (field-get Fp4Slot nbytes sa ba))
-             (nb0 i64 (field-get Fp4Slot nbytes sb bb))
-             (as i64 (if (!= na0 0) na0 (field-get Fp4Slot alloc_bytes sa ba)))
-             (bs i64 (if (!= nb0 0) nb0 (field-get Fp4Slot alloc_bytes sb bb)))
+      (let* ((a0 i64 (field-get Fp4Slot dev_ptr slots ba))
+             (b0 i64 (field-get Fp4Slot dev_ptr slots bb))
+             (na0 i64 (field-get Fp4Slot nbytes slots ba))
+             (nb0 i64 (field-get Fp4Slot nbytes slots bb))
+             (as i64 (if (!= na0 0) na0 (field-get Fp4Slot alloc_bytes slots ba)))
+             (bs i64 (if (!= nb0 0) nb0 (field-get Fp4Slot alloc_bytes slots bb)))
              (umax i64 -1)
              (a1 i64 (if (u<= a0 (- umax as)) (+ a0 as) umax))
              (b1 i64 (if (u<= b0 (- umax bs)) (+ b0 bs) umax)))
         (return (if (and (u< a0 b1) (u< b0 a1)) 1 0))))
-
-    ;; Saturating overlap check on two Fp4Slot entries at offsets ba and bb in slots.
-    (def- fp4_ov_at ((slots (slice u8)) (ba i64) (bb i64)) -> i64
-      (return (call-leaf fp4_ov_pair slots ba slots bb)))
-
-    ;; Public C-ABI overlap check matching rt_fp4_slot_overlap bit-for-bit.
-    (def fp4_as_slot_overlap ((sa (slice u8)) (sb (slice u8))) -> i64
-      (if (or (< (len sa) 56) (< (len sb) 56)) (return 0))
-      (return (call-leaf fp4_ov_pair sa 0 sb 0)))
 
     ;; Mixes 24-byte Fp4Key into a 64-bit hash for O(1) cache probing.
     (def- fp4_hash_key ((k0 i64) (k1 i64) (k2 i64)) -> i64
@@ -499,4 +491,103 @@
         (if (or (= op 3) (= op 4)) (return (call-leaf fp4_plan_quant args slots plan)))
         (if (= op 5) (return (call-leaf fp4_plan_res_rms args slots plan)))
         (if (= op 6) (return (call-leaf fp4_plan_gemv_m1 args plan)))
-        (return (call-leaf fp4_fail plan 1))))))
+        (return (call-leaf fp4_fail plan 1))))
+
+    ;; Argument layout and launch cells of the four kernel verbs: swizzle, quantize, SwiGLU + quantize and
+    ;; residual RMSNorm + quantize.
+
+    ;; Fills the Fp4Args dims of op 2..5 from its parsed integer tokens (8 x i64). mode is the parsed format for
+    ;; op 2 and nonzero for the rest; mode 0 marks unparsed tokens and makes the planner reject the request.
+    ;; Returns 0, or -1 on a bad op or short buffer.
+    (def fp4_as_kernel_args ((op i64) (mode i64) (vals (slice u8)) (args (slice u8 mut))) -> i64
+      (if (or (slice-null? vals) (slice-null? args) (< op 2) (> op 5) (< (len vals) 64) (< (len args) 80)) (return -1))
+      (field-put! Fp4Args op args 0 op)
+      (field-put! Fp4Args phase args 0 0)
+      (if (= op 2)
+        (progn
+          (field-put! Fp4Args d0 args 0 mode)
+          (field-put! Fp4Args d1 args 0 (load-u64 vals 16))
+          (field-put! Fp4Args d2 args 0 (load-u64 vals 24))
+          (field-put! Fp4Args d3 args 0 (load-u64 vals 32))
+          (return 0)))
+      (if (= op 5)
+        (progn
+          (field-put! Fp4Args d0 args 0 (load-u64 vals 48))
+          (field-put! Fp4Args d1 args 0 (load-u64 vals 56))
+          (field-put! Fp4Args d2 args 0 (if (!= (load-u64 vals 8) 0) 1 0))
+          (field-put! Fp4Args d3 args 0 (if (!= (load-u64 vals 16) 0) 1 0))
+          (field-put! Fp4Args d4 args 0 (if (!= (load-u64 vals 24) 0) 1 0))
+          (field-put! Fp4Args d5 args 0 (if (!= mode 0) 1 0))
+          (return 0)))
+      (let ((m i64 (if (= op 3) (load-u64 vals 32) (load-u64 vals 24)))
+            (k i64 (if (= op 3) (load-u64 vals 40) (load-u64 vals 32))))
+        (field-put! Fp4Args d0 args 0 (if (!= mode 0) m 0))
+        (field-put! Fp4Args d1 args 0 (if (!= mode 0) k 0))
+        (field-put! Fp4Args d2 args 0 (if (and (= op 3) (!= (load-u64 vals 24) 0)) 1 0))
+        (return 0)))
+
+    ;; Lays out the launch of an accepted phase-1 plan for op 2..5. Kernel indices follow RT_FP4_KERNELS in
+    ;; rt_cublaslt_fp4.h: 1 swizzle, 2 mxfp4 scales, 3..4 quantize, 6..7 SwiGLU + quantize, 8 residual RMSNorm.
+    ;; out (104 bytes) packs fn | gx and n | pad as u32 pairs, then 11 8-byte parameter cells. Absent optional
+    ;; slots carry a zero pointer. Returns 0, or -1 on a bad op or short buffer.
+    (def fp4_as_kernel_launch ((args (slice u8)) (slots (slice u8)) (plan (slice u8)) (eps_u32 i64)
+                               (out (slice u8 mut))) -> i64
+      (if (or (slice-null? args) (slice-null? plan) (slice-null? out) (slice-null? slots)
+              (< (len args) 80) (< (len plan) 88) (< (len out) 104) (< (len slots) 112))
+        (return -1))
+      (let* ((op i64 (field-get Fp4Args op args 0))
+             (small i64 (field-get Fp4Plan fn_idx plan 0))
+             (gx i64 (shl (field-get Fp4Plan gx plan 0) 32))
+             (a0 i64 (field-get Fp4Plan aux0 plan 0))
+             (a1 i64 (field-get Fp4Plan aux1 plan 0)))
+        (if (or (< op 2) (> op 5) (< small 0) (> small 1)) (return -1))
+        (put-u64! out 16 (field-get Fp4Slot dev_ptr slots 0))
+        (put-u64! out 24 (field-get Fp4Slot dev_ptr slots 56))
+        (if (= op 2)
+          (progn
+            (put-u64! out 0 (bit-or (+ 1 small) gx))
+            (put-u64! out 8 (+ 6 small))
+            (put-u64! out 32 (field-get Fp4Args d1 args 0))
+            (put-u64! out 40 a0)
+            (put-u64! out 48 a1)
+            (put-u64! out 56 (field-get Fp4Plan aux2 plan 0))
+            (put-u64! out 64 (field-get Fp4Args d3 args 0))
+            (return 0)))
+        (if (< (len slots) 168) (return -1))
+        (put-u64! out 32 (field-get Fp4Slot dev_ptr slots 112))
+        ;; The small-M quantizers take the padded columns and quantize-CTA count, the others both padded extents.
+        (let ((m i64 (field-get Fp4Args d0 args 0))
+              (k i64 (field-get Fp4Args d1 args 0))
+              (u0 i64 (if (!= small 0) a1 a0))
+              (u1 i64 (if (!= small 0) (field-get Fp4Plan aux2 plan 0) a1)))
+          (if (= op 4)
+            (progn
+              (put-u64! out 0 (bit-or (+ 6 small) gx))
+              (put-u64! out 8 7)
+              (put-u64! out 40 m)
+              (put-u64! out 48 k)
+              (put-u64! out 56 u0)
+              (put-u64! out 64 u1)
+              (return 0)))
+          (if (< (len slots) 224) (return -1))
+          (put-u64! out 40 (field-get Fp4Slot dev_ptr slots 168))
+          (if (= op 3)
+            (progn
+              (put-u64! out 0 (bit-or (+ 3 small) gx))
+              (put-u64! out 8 8)
+              (put-u64! out 48 m)
+              (put-u64! out 56 k)
+              (put-u64! out 64 u0)
+              (put-u64! out 72 u1)
+              (return 0)))
+          (if (< (len slots) 336) (return -1))
+          (put-u64! out 0 (bit-or 8 gx))
+          (put-u64! out 8 11)
+          (put-u64! out 48 (field-get Fp4Slot dev_ptr slots 224))
+          (put-u64! out 56 (field-get Fp4Slot dev_ptr slots 280))
+          (put-u64! out 64 m)
+          (put-u64! out 72 k)
+          (put-u64! out 80 a0)
+          (put-u64! out 88 a1)
+          (put-u64! out 96 eps_u32)
+          (return 0))))))

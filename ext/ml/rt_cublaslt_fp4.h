@@ -42,6 +42,12 @@
 #define RT_FP4_LT_WORKSPACE_BYTES        ((size_t)256 * 1024 * 1024)
 #define RT_FP4_LT_TUNE_BUDGET_NS         UINT64_C(800000000)
 
+/* Kernel indices; fp4_as_kernel_launch uses 1..4 and 6..8. */
+#define RT_FP4_FN_GEMV_M1_FAST           0
+#define RT_FP4_FN_RMSNORM_WIDE           5
+#define RT_FP4_FN_RES_RMSNORM            8
+#define RT_FP4_NKERNELS                  9
+
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cublaslt_fp4_ptx.h"
 #endif
@@ -65,9 +71,7 @@ typedef struct {
     int cc_major, cc_minor;
     size_t lt_version, ws_cap_bytes;
     CUmodule mod;
-    CUfunction fn_gemv_m1_fast, fn_swizzle_e4m3, fn_mxfp4_to_nv_sf;
-    CUfunction fn_quant_nvfp4, fn_quant_nvfp4_small_m, fn_rmsnorm_wide_bf16;
-    CUfunction fn_swiglu_quant_nvfp4, fn_swiglu_quant_small_m, fn_res_rmsnorm_quant_nvfp4;
+    CUfunction fn[RT_FP4_NKERNELS];
     RtLtPreference pref, no_ws_pref;
     CUdeviceptr ws_eager, ws_graph;
     CUevent ev_start, ev_stop;
@@ -94,6 +98,10 @@ typedef struct {
     int64_t err_code, fn_idx, gx, aux[8];
 } RtFp4PlanDesc;
 typedef struct {
+    uint32_t fn, gx, n, pad;
+    uint64_t cell[11];
+} RtFp4Launch;
+typedef struct {
     int32_t idx[4];
     uint32_t ms[4];
 } RtFp4Top4;
@@ -113,7 +121,8 @@ _Static_assert(sizeof(RtFp4LtKey) == 24 && RT_O(RtFp4LtKey, m, 0) && RT_O(RtFp4L
                    sizeof(RtFp4CacheMeta) == 72 && RT_O(RtFp4CacheMeta, key, 48) && sizeof(RtFp4TuneCfg) == 48 &&
                    RT_O(RtFp4TuneCfg, ensure_first, 40) && sizeof(RtFp4ArgsDesc) == 80 && RT_O(RtFp4ArgsDesc, d, 16) &&
                    sizeof(RtFp4PlanDesc) == 88 && RT_O(RtFp4PlanDesc, aux, 24) && sizeof(RtFp4Top4) == 32 &&
-                   RT_O(RtFp4Top4, ms, 16),
+                   RT_O(RtFp4Top4, ms, 16) && sizeof(RtFp4Launch) == 104 && RT_O(RtFp4Launch, gx, 4) &&
+                   RT_O(RtFp4Launch, n, 8) && RT_O(RtFp4Launch, cell, 16),
                "RtFp4 ABI");
 #undef RT_O
 
@@ -129,16 +138,17 @@ extern int64_t w8a_fp4_desc_plan(const uint8_t *, int64_t, int64_t, int64_t, uin
 extern int64_t w8a_fp4_heur_scan(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t w8a_fp4_entry_commit(uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t);
 extern int64_t w8a_fp4_ws_select(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
-extern int64_t w8a_fp4_parse_tokens(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t fp4_as_verb_id(const uint8_t *, int64_t, int64_t);
 extern int64_t fp4_as_parse_mode(const uint8_t *, int64_t);
-extern int64_t fp4_as_slot_overlap(const uint8_t *, int64_t, const uint8_t *, int64_t);
 extern int64_t fp4_as_cache_lookup(const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);
 extern int64_t fp4_as_tune_cfg(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t fp4_as_top4_insert(uint8_t *, int64_t, int64_t, int64_t, int64_t);
 extern int64_t fp4_as_top4_ensure(uint8_t *, int64_t, int64_t, int64_t);
 extern int64_t fp4_as_median3_u32(int64_t, int64_t, int64_t);
 extern int64_t fp4_as_plan_op(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
+extern int64_t fp4_as_kernel_args(int64_t, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
+extern int64_t fp4_as_kernel_launch(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t,
+                                    uint8_t *, int64_t);
 
 static inline void rt_fp4_pack_slot(const RtSlot *s, RtFp4SlotDesc *d) {
     if (!s) {
@@ -154,14 +164,16 @@ static inline void rt_fp4_pack_slot(const RtSlot *s, RtFp4SlotDesc *d) {
     d->slot_id = (int64_t)(uintptr_t)s;
 }
 
+/* Parses count integer tokens; bit i of u64_mask selects a handle (u64) over a signed 32-bit int. */
 static inline bool rt_fp4_parse_toks(char **a, int count, uint64_t u64_mask, int64_t *vals) {
-    uint8_t buf[256];
-    RtLtTokSpan sp[10];
-    if (count <= 0 || count > 10) return false;
-    uint32_t pos = rt_lt_pack_tok_spans(a, 0, count, buf, sizeof(buf), sp);
-    return w8a_fp4_parse_tokens(buf, (int64_t)pos, (const uint8_t *)sp, (int64_t)((size_t)count * sizeof(sp[0])),
-                                (int64_t)u64_mask, (int64_t)count, (uint8_t *)vals,
-                                (int64_t)((size_t)count * sizeof(int64_t))) == 1;
+    for (int i = 0; i < count; ++i) {
+        uint64_t h = 0;
+        int v = 0;
+        bool is_u64 = (u64_mask >> i) & 1u;
+        if (!(is_u64 ? rt_parse_u64(a[i], &h) : rt_parse_int(a[i], &v))) return false;
+        vals[i] = is_u64 ? (int64_t)h : v;
+    }
+    return true;
 }
 
 static inline void rt_fp4_resolve_slots(RtState *st, const int64_t *hs, int n, uint32_t opt_mask, RtSlot **ss,
@@ -251,20 +263,12 @@ static inline bool rt_fp4_lt_ensure_ptx(RtState *st, char *errcode, char *errbuf
         fs->ptx_failed = true;
         return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "FP4 PTX load failed: %d", (int)cr);
     }
-    static const struct {
-        size_t off;
-        const char *name;
-    } fns[9] = {{offsetof(RtFp4LtState, fn_gemv_m1_fast), "alien_nvfp4_gemv_m1_fast"},
-                {offsetof(RtFp4LtState, fn_swizzle_e4m3), "alien_fp4_swizzle_e4m3"},
-                {offsetof(RtFp4LtState, fn_mxfp4_to_nv_sf), "alien_fp4_mxfp4_to_nv_sf"},
-                {offsetof(RtFp4LtState, fn_quant_nvfp4), "alien_fp4_quant_nvfp4"},
-                {offsetof(RtFp4LtState, fn_quant_nvfp4_small_m), "alien_fp4_quant_nvfp4_small_m"},
-                {offsetof(RtFp4LtState, fn_rmsnorm_wide_bf16), "alien_rmsnorm_wide_bf16"},
-                {offsetof(RtFp4LtState, fn_swiglu_quant_nvfp4), "alien_fp4_swiglu_quant_nvfp4"},
-                {offsetof(RtFp4LtState, fn_swiglu_quant_small_m), "alien_fp4_swiglu_quant_small_m"},
-                {offsetof(RtFp4LtState, fn_res_rmsnorm_quant_nvfp4), "alien_fp4_res_rmsnorm_quant_nvfp4"}};
-    for (int i = 0; i < 9; ++i) {
-        if (st->cu.cuModuleGetFunction((CUfunction *)((uint8_t *)fs + fns[i].off), mod, fns[i].name) != CUDA_SUCCESS) {
+    static const char *const RT_FP4_KERNELS[RT_FP4_NKERNELS] = {
+        "alien_nvfp4_gemv_m1_fast", "alien_fp4_swizzle_e4m3", "alien_fp4_mxfp4_to_nv_sf",
+        "alien_fp4_quant_nvfp4", "alien_fp4_quant_nvfp4_small_m", "alien_rmsnorm_wide_bf16",
+        "alien_fp4_swiglu_quant_nvfp4", "alien_fp4_swiglu_quant_small_m", "alien_fp4_res_rmsnorm_quant_nvfp4"};
+    for (int i = 0; i < RT_FP4_NKERNELS; ++i) {
+        if (st->cu.cuModuleGetFunction(&fs->fn[i], mod, RT_FP4_KERNELS[i]) != CUDA_SUCCESS) {
             (void)st->cu.cuModuleUnload(mod);
             fs->ptx_failed = true;
             return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "FP4 PTX kernel lookup failed");
@@ -344,7 +348,7 @@ static bool rt_fp4_rmsnorm_wide_bf16(RtState *st, CUdeviceptr px, CUdeviceptr pr
     RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
     uint32_t ud = (uint32_t)D;
     void *params[] = {&px, &pr, &pw, &pxs, &py, &ud, &eps};
-    return rt_fp4_launch_1d(st, fs->fn_rmsnorm_wide_bf16, (unsigned)M, 256u, params, "alien_rmsnorm_wide_bf16",
+    return rt_fp4_launch_1d(st, fs->fn[RT_FP4_FN_RMSNORM_WIDE], (unsigned)M, 256u, params, "alien_rmsnorm_wide_bf16",
                             errcode, errbuf, errsz);
 }
 
@@ -359,14 +363,14 @@ static inline int rt_fp4_try_gemv_m1_fast(RtState *st, CUdeviceptr px, CUdevicep
     memset(&pl, 0, sizeof(pl));
     if (fp4_as_plan_op((const uint8_t *)&ar, sizeof(ar), NULL, 0, (uint8_t *)&pl, sizeof(pl)) != 0) return 0;
     RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
-    if (!fs || !fs->fn_gemv_m1_fast) {
+    if (!fs || !fs->fn[RT_FP4_FN_GEMV_M1_FAST]) {
         if (st->cu.is_capturing) return 0;
         char ec[64] = {0}, eb[256] = {0};
         if (!rt_fp4_lt_ensure_ptx(st, ec, eb, sizeof(eb))) return 0;
         fs = (RtFp4LtState *)st->fp4_lt_state;
     }
     void *params[] = {&px, &pw, &ps1, &ps2, &pr, &po, &N, &K};
-    return rt_fp4_launch_1d(st, fs->fn_gemv_m1_fast, (unsigned)pl.gx, 128u, params, "alien_nvfp4_gemv_m1_fast",
+    return rt_fp4_launch_1d(st, fs->fn[RT_FP4_FN_GEMV_M1_FAST], (unsigned)pl.gx, 128u, params, "alien_nvfp4_gemv_m1_fast",
                             errcode, errbuf, errsz)
                ? 1
                : -1;
@@ -507,31 +511,41 @@ static inline RtFp4LtEntry *rt_fp4_lt_lookup_or_prepare(RtState *st, RtFp4LtStat
     return lru;
 }
 
-static inline bool rt_fp4_run_plan_2phase(RtState *st, RtFp4ArgsDesc *ar, const int64_t *hs, int n_slots,
-                                          uint32_t opt_mask, bool need_init, const char *p0_ovf_msg,
-                                          const char *p0_bad_msg, const char *p1_bad_msg, RtSlot **ss,
-                                          RtFp4PlanDesc *pl, char *ec, char *eb, size_t ez) {
-    memset(pl, 0, sizeof(*pl));
+/* Slots, optional-slot mask and planner messages per op. Only the GEMM (op 1) needs hardware FP4 and cuBLASLt. */
+static const struct {
+    int nslots;
+    uint32_t opt_mask;
+    const char *tag, *bad, *slot;
+} RT_FP4_OPS[6] = {
+    {0, 0u, "", "", ""},
+    {6, 1u << 4, "FP4_LT_GEMM", ": bad args/dims (need M>=1, N%16==0, K%32==0, finite f32 alpha/beta)",
+     ": slot size (need ceil16(M) rows), alignment or alias violation"},
+    {2, 0u, "FP4_SWIZZLE_SF", " expects mode sf_in sf_out rows K [exp_shift in -127..127]",
+     ": bad slot dtype, size or alias"},
+    {4, 1u << 3, "FP4_QUANT_NVFP4", ": bad args/dims (need M>=1, K%32==0)", ": bad slot dtype, size, align or alias"},
+    {3, 0u, "FP4_SWIGLU_QUANT_NVFP4", ": bad args/dims (need M>=1, K%32==0)", ": bad slot dtype, size, align or alias"},
+    {6, 0xEu, "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4", " expects x r|0 w|0 xs|0 q sf_swiz M D eps",
+     ": bad slot dtype, size, align or alias"}};
+
+/* Checks the dims, readies the module, then resolves the handles hs and plans with their slots. */
+static inline bool rt_fp4_run_plan_2phase(RtState *st, RtFp4ArgsDesc *ar, const int64_t *hs, RtSlot **ss,
+                                          RtFp4SlotDesc *sl, RtFp4PlanDesc *pl, char *ec, char *eb, size_t ez) {
+    const int op = (int)ar->op, n_slots = RT_FP4_OPS[op].nslots;
+    const char *tag = RT_FP4_OPS[op].tag;
     if (fp4_as_plan_op((const uint8_t *)ar, sizeof(*ar), NULL, 0, (uint8_t *)pl, sizeof(*pl)) != 0)
-        return rt_op_errf(ec, eb, ez, "ERR_INVALID_ARG", "%s", pl->err_code == 2 ? p0_ovf_msg : p0_bad_msg);
-    if (!(need_init ? rt_fp4_lt_ensure_init(st, ec, eb, ez) : rt_fp4_lt_ensure_ptx(st, ec, eb, ez))) return false;
-    RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
-    if (need_init && !fs->has_hw_fp4)
+        return rt_op_errf(ec, eb, ez, "ERR_INVALID_ARG", "%s%s", tag,
+                          pl->err_code != 2 ? RT_FP4_OPS[op].bad : op == 1 ? ": shape overflow" : ": shape/grid overflow");
+    if (!(op == 1 ? rt_fp4_lt_ensure_init(st, ec, eb, ez) : rt_fp4_lt_ensure_ptx(st, ec, eb, ez))) return false;
+    if (op == 1 && !((RtFp4LtState *)st->fp4_lt_state)->has_hw_fp4)
         return rt_op_errf(ec, eb, ez, "ERR_UNSUPPORTED",
                           "FP4_LT_GEMM requires Blackwell (sm_100+) and cuBLASLt >= 12.8");
-    RtFp4SlotDesc sl[6];
-    rt_fp4_resolve_slots(st, hs, n_slots, opt_mask, ss, sl);
+    rt_fp4_resolve_slots(st, hs, n_slots, RT_FP4_OPS[op].opt_mask, ss, sl);
     ar->phase = 1;
     if (fp4_as_plan_op((const uint8_t *)ar, sizeof(*ar), (const uint8_t *)sl,
-                       (int64_t)((size_t)n_slots * sizeof(sl[0])), (uint8_t *)pl, sizeof(*pl)) != 0) {
-        const char *msg = p1_bad_msg;
-        if (!msg)
-            msg = pl->err_code == 3 ? "FP4_LT_GEMM: bad slot handles or dtypes"
-                  : pl->err_code == 4 ? "FP4_LT_GEMM: beta != 0 requires non-zero C handle"
-                                      : "FP4_LT_GEMM: slot size (need ceil16(M) rows), alignment or alias violation";
-        return rt_op_errf(ec, eb, ez, "ERR_INVALID_ARG", "%s", msg);
-    }
-    return true;
+                       (int64_t)((size_t)n_slots * sizeof(sl[0])), (uint8_t *)pl, sizeof(*pl)) == 0) return true;
+    const char *msg = op == 1 && pl->err_code == 3 ? ": bad slot handles or dtypes"
+                    : op == 1 && pl->err_code == 4 ? ": beta != 0 requires non-zero C handle" : RT_FP4_OPS[op].slot;
+    return rt_op_errf(ec, eb, ez, "ERR_INVALID_ARG", "%s%s", tag, msg);
 }
 
 static inline int rt_fp4_lt_gemm_verb(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
@@ -546,12 +560,9 @@ static inline int rt_fp4_lt_gemm_verb(RtState *st, char **a, char *errcode, char
     bool ab_ok = parsed && isfinite(al_d) && isfinite(be_d) && isfinite((float)al_d) && isfinite((float)be_d);
     RtFp4ArgsDesc ar = {.op = 1, .phase = 0, .d = {mode, M, N, K, tv[4] ? 1 : 0, be_d != 0.0 ? 1 : 0, ab_ok ? 1 : 0}};
     RtSlot *ss[6];
+    RtFp4SlotDesc sl[6];
     RtFp4PlanDesc pl;
-    if (!rt_fp4_run_plan_2phase(
-            st, &ar, tv, 6, 1u << 4, true, "FP4_LT_GEMM: shape overflow",
-            "FP4_LT_GEMM: bad args/dims (need M>=1, N%16==0, K%32==0, finite f32 alpha/beta)", NULL, ss, &pl, errcode,
-            errbuf, errsz))
-        return -1;
+    if (!rt_fp4_run_plan_2phase(st, &ar, tv, ss, sl, &pl, errcode, errbuf, errsz)) return -1;
     RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
     int M_exec = (int)pl.aux[0];
     RtFp4LtKey key = {
@@ -594,84 +605,40 @@ static inline int rt_fp4_lt_gemm_verb(RtState *st, char **a, char *errcode, char
     return 1;
 }
 
-static inline int rt_fp4_swizzle_sf_verb(RtState *st, char **a, int narg, char *errcode, char *errbuf, size_t errsz) {
-    int64_t mode = fp4_as_parse_mode((const uint8_t *)a[0], (int64_t)strlen(a[0]));
-    int64_t tv[5] = {0};
-    bool ok = mode != 0 && rt_fp4_parse_toks(a + 1, narg == 6 ? 5 : 4, 0x3u, tv);
-    RtFp4ArgsDesc ar = {.op = 2, .phase = 0, .d = {ok ? mode : 0, tv[2], tv[3], tv[4]}};
-    RtSlot *ss[2];
-    RtFp4PlanDesc pl;
-    if (!rt_fp4_run_plan_2phase(st, &ar, tv, 2, 0u, false, "FP4_SWIZZLE_SF: shape/grid overflow",
-                                "FP4_SWIZZLE_SF expects mode sf_in sf_out rows K [exp_shift in -127..127]",
-                                "FP4_SWIZZLE_SF: bad slot dtype, size or alias", ss, &pl, errcode, errbuf, errsz))
-        return -1;
-    RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
-    CUdeviceptr pi = ss[0]->dev_ptr, po = ss[1]->dev_ptr;
-    uint32_t ur = (uint32_t)tv[2], cols_nv = (uint32_t)pl.aux[0], pad_r = (uint32_t)pl.aux[1],
-             pad_c = (uint32_t)pl.aux[2];
-    int exp_shift = (int)tv[4];
-    void *p_nv[] = {&pi, &po, &ur, &cols_nv, &pad_r, &pad_c};
-    void *p_mx[] = {&pi, &po, &ur, &cols_nv, &pad_r, &pad_c, &exp_shift};
-    return rt_fp4_launch_1d(st, pl.fn_idx == 0 ? fs->fn_swizzle_e4m3 : fs->fn_mxfp4_to_nv_sf, (unsigned)pl.gx, 256u,
-                            pl.fn_idx == 0 ? p_nv : p_mx, "FP4_SWIZZLE_SF", errcode, errbuf, errsz)
-               ? 1
-               : -1;
-}
-
-static inline int rt_fp4_quant_pair_verb(RtState *st, bool is_sw, char **a, char *errcode, char *errbuf, size_t errsz) {
-    int64_t tv[6] = {0};
-    bool ok = rt_fp4_parse_toks(a, is_sw ? 5 : 6, is_sw ? 0x7u : 0xFu, tv);
-    int64_t hs[4] = {tv[0], tv[1], tv[2], is_sw ? 0 : tv[3]};
-    int M = (int)tv[is_sw ? 3 : 4], K = (int)tv[is_sw ? 4 : 5];
-    const char *tag = is_sw ? "FP4_SWIGLU_QUANT_NVFP4" : "FP4_QUANT_NVFP4";
-    RtFp4ArgsDesc ar = {.op = is_sw ? 4 : 3, .phase = 0, .d = {ok ? M : 0, ok ? K : 0, hs[3] ? 1 : 0}};
-    RtSlot *ss[4];
-    RtFp4PlanDesc pl;
-    if (!rt_fp4_run_plan_2phase(
-            st, &ar, hs, 4, 1u << 3, false,
-            is_sw ? "FP4_SWIGLU_QUANT_NVFP4: shape/grid overflow" : "FP4_QUANT_NVFP4: shape/grid overflow",
-            is_sw ? "FP4_SWIGLU_QUANT_NVFP4: bad args/dims (need M>=1, K%32==0)"
-                  : "FP4_QUANT_NVFP4: bad args/dims (need M>=1, K%32==0)",
-            is_sw ? "FP4_SWIGLU_QUANT_NVFP4: bad slot dtype, size, align or alias"
-                  : "FP4_QUANT_NVFP4: bad slot dtype, size, align or alias",
-            ss, &pl, errcode, errbuf, errsz))
-        return -1;
-    RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
-    CUdeviceptr px = ss[0]->dev_ptr, pq = ss[1]->dev_ptr, psf = ss[2]->dev_ptr, ps2 = ss[3] ? ss[3]->dev_ptr : 0;
-    uint32_t um = (uint32_t)M, uk = (uint32_t)K, u0 = (uint32_t)(pl.fn_idx ? pl.aux[1] : pl.aux[0]),
-             u1 = (uint32_t)(pl.fn_idx ? pl.aux[2] : pl.aux[1]);
-    CUfunction fn = is_sw ? (pl.fn_idx ? fs->fn_swiglu_quant_small_m : fs->fn_swiglu_quant_nvfp4)
-                          : (pl.fn_idx ? fs->fn_quant_nvfp4_small_m : fs->fn_quant_nvfp4);
-    void *p_q[] = {&px, &pq, &psf, &ps2, &um, &uk, &u0, &u1};
-    void *p_s[] = {&px, &pq, &psf, &um, &uk, &u0, &u1};
-    return rt_fp4_launch_1d(st, fn, (unsigned)pl.gx, 256u, is_sw ? p_s : p_q, tag, errcode, errbuf, errsz) ? 1 : -1;
-}
-
-static inline int rt_fp4_res_rmsnorm_quant_verb(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    int64_t tv[8] = {0};
-    double eps_d = 1e-5;
-    bool ok = rt_fp4_parse_toks(a, 8, 0x3Fu, tv) && rt_parse_f64_str(a[8], &eps_d) && isfinite(eps_d) &&
-              isfinite((float)eps_d) && eps_d >= 0.0;
-    int M = (int)tv[6], D = (int)tv[7];
-    RtFp4ArgsDesc ar = {.op = 5, .phase = 0, .d = {M, D, tv[1] ? 1 : 0, tv[2] ? 1 : 0, tv[3] ? 1 : 0, ok ? 1 : 0}};
+/* Runs one single-kernel verb: op 2 swizzle, 3 quantize, 4 SwiGLU + quantize, 5 residual RMSNorm + quantize.
+ * Only op 2 starts with a format token and only op 5 ends with an epsilon. */
+static int rt_fp4_kernel_verb(RtState *st, int op, char **a, int narg, char *errcode, char *errbuf, size_t errsz) {
+    const int nslots = RT_FP4_OPS[op].nslots;
+    int64_t mode = 1, tv[8] = {0};
+    double eps_d = 0.0;
+    if (op == 2) {
+        mode = fp4_as_parse_mode((const uint8_t *)a[0], (int64_t)strlen(a[0]));
+        if (mode == 0)
+            return rt_lt_fail(errcode, errbuf, errsz, "ERR_INVALID_ARG",
+                              "FP4_SWIZZLE_SF expects mode sf_in sf_out rows K [exp_shift in -127..127]");
+        ++a;
+        --narg;
+    }
+    if (mode != 0 && !rt_fp4_parse_toks(a, op == 5 ? narg - 1 : narg, (1u << nslots) - 1u, tv)) mode = 0;
+    if (op == 5 && mode != 0 && (!rt_parse_f64_str(a[narg - 1], &eps_d) || !isfinite((float)eps_d) || eps_d < 0.0)) mode = 0;
+    RtFp4ArgsDesc ar;
+    (void)fp4_as_kernel_args(op, mode, (const uint8_t *)tv, sizeof(tv), (uint8_t *)&ar, sizeof(ar));
     RtSlot *ss[6];
+    RtFp4SlotDesc sl[6];
     RtFp4PlanDesc pl;
-    if (!rt_fp4_run_plan_2phase(
-            st, &ar, tv, 6, (1u << 1) | (1u << 2) | (1u << 3), false,
-            "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4: shape/grid overflow",
-            "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4 expects x r|0 w|0 xs|0 q sf_swiz M D eps",
-            "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4: bad slot dtype, size, align or alias", ss, &pl, errcode, errbuf, errsz))
-        return -1;
-    RtFp4LtState *fs = (RtFp4LtState *)st->fp4_lt_state;
-    CUdeviceptr px = ss[0]->dev_ptr, pr = ss[1] ? ss[1]->dev_ptr : 0, pw = ss[2] ? ss[2]->dev_ptr : 0;
-    CUdeviceptr pxs = ss[3] ? ss[3]->dev_ptr : 0, pq = ss[4]->dev_ptr, psf = ss[5]->dev_ptr;
-    uint32_t um = (uint32_t)M, ud = (uint32_t)D, pad_m = (uint32_t)pl.aux[0], pad_c = (uint32_t)pl.aux[1];
+    if (!rt_fp4_run_plan_2phase(st, &ar, tv, ss, sl, &pl, errcode, errbuf, errsz)) return -1;
     float eps = (float)eps_d;
-    void *params[] = {&px, &pr, &pw, &pxs, &pq, &psf, &um, &ud, &pad_m, &pad_c, &eps};
-    return rt_fp4_launch_1d(st, fs->fn_res_rmsnorm_quant_nvfp4, (unsigned)pl.gx, 256u, params,
-                            "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4", errcode, errbuf, errsz)
-               ? 1
-               : -1;
+    uint32_t eps_bits = 0;
+    memcpy(&eps_bits, &eps, sizeof(eps_bits));
+    RtFp4Launch run;
+    if (fp4_as_kernel_launch((const uint8_t *)&ar, sizeof(ar), (const uint8_t *)sl,
+                             (int64_t)((size_t)nslots * sizeof(sl[0])), (const uint8_t *)&pl, sizeof(pl), eps_bits,
+                             (uint8_t *)&run, sizeof(run)) != 0)
+        return rt_lt_fail(errcode, errbuf, errsz, "ERR_INTERNAL", "FP4 kernel launch layout failed");
+    void *params[11];
+    for (uint32_t i = 0; i < run.n; ++i) params[i] = &run.cell[i];
+    return rt_fp4_launch_1d(st, ((RtFp4LtState *)st->fp4_lt_state)->fn[run.fn], run.gx, 256u, params, RT_FP4_OPS[op].tag,
+                            errcode, errbuf, errsz) ? 1 : -1;
 }
 
 static inline int rt_fp4_lt_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
@@ -684,10 +651,7 @@ static inline int rt_fp4_lt_try_dispatch(RtState *st, const char *verb, char **t
     }
     if (vid == 1) return rt_fp4_lt_ensure_init(st, errcode, errbuf, errsz) ? 1 : -1;
     if (vid == 2) return rt_fp4_lt_gemm_verb(st, toks + 3, errcode, errbuf, errsz);
-    if (vid == 3) return rt_fp4_swizzle_sf_verb(st, toks + 3, ntoks - 3, errcode, errbuf, errsz);
-    if (vid == 4) return rt_fp4_quant_pair_verb(st, false, toks + 3, errcode, errbuf, errsz);
-    if (vid == 5) return rt_fp4_quant_pair_verb(st, true, toks + 3, errcode, errbuf, errsz);
-    return rt_fp4_res_rmsnorm_quant_verb(st, toks + 3, errcode, errbuf, errsz);
+    return rt_fp4_kernel_verb(st, (int)vid - 1, toks + 3, ntoks - 3, errcode, errbuf, errsz);
 }
 
 #endif /* ALIEN_ML_RT_CUBLASLT_FP4_H */

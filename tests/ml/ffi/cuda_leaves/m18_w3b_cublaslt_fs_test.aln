@@ -110,8 +110,8 @@
          (nm (sh/which "nm"))
          (_nm (check! (not (null nm)) "nm tool required for shared-library symbol leak audit"))
          (leaf-syms (collect-leaf-globals (str nm) darwin objs nil))
-         (_nchk (check! (fx= (length leaf-syms) 83)
-                        (cat "expected 83 defined W3B leaf globals, got " (str (length leaf-syms)))))
+         (_nchk (check! (fx= (length leaf-syms) 84)
+                        (cat "expected 84 defined W3B leaf globals, got " (str (length leaf-syms)))))
          (ar (find-tool "alien-run"))
          (adir (sh/path-join tmp "so_audit"))
          (_md (sh/mkdir-p adir))
@@ -191,13 +191,14 @@
       (ext-c "cb-plan" "cb_as_plan_op" (list "ptr" "i64" "ptr" "i64" "ptr" "i64"))
       (ext-c "fp4-vid" "fp4_as_verb_id" (list "ptr" "i64" "i64"))
       (ext-c "fp4-mode" "fp4_as_parse_mode" (list "ptr" "i64"))
-      (ext-c "fp4-ov" "fp4_as_slot_overlap" (list "ptr" "i64" "ptr" "i64"))
       (ext-c "fp4-cache" "fp4_as_cache_lookup" (list "ptr" "i64" "ptr" "i64" "ptr" "i64"))
       (ext-c "fp4-tcfg" "fp4_as_tune_cfg" (list "i64" "i64" "i64" "i64" "ptr" "i64"))
       (ext-c "fp4-t4i" "fp4_as_top4_insert" (list "ptr" "i64" "i64" "i64" "i64"))
       (ext-c "fp4-t4e" "fp4_as_top4_ensure" (list "ptr" "i64" "i64" "i64"))
       (ext-c "fp4-med3" "fp4_as_median3_u32" (list "i64" "i64" "i64"))
       (ext-c "fp4-plan" "fp4_as_plan_op" (list "ptr" "i64" "ptr" "i64" "ptr" "i64"))
+      (ext-c "fp4-kargs" "fp4_as_kernel_args" (list "i64" "i64" "ptr" "i64" "ptr" "i64"))
+      (ext-c "fp4-klaunch" "fp4_as_kernel_launch" (list "ptr" "i64" "ptr" "i64" "ptr" "i64" "i64" "ptr" "i64"))
       (ext-c "fp8-dt" "fp8_as_dtype_info" (list "i64"))
       (ext-c "fp8-ep" "fp8_as_epi_info" (list "i64"))
       (ext-c "fp8-qv" "fp8_as_qgemm_valid" (list "i64" "i64" "i64"))
@@ -262,7 +263,7 @@
       "  (if (fx< i (len s)) (progn (ffi-write-u8 p (fx+ off i) (byte s i)) (put-str! p off s (fx+ i 1))) nil))")
     "\n"))
 
-;; Direct C-ABI driver part 2: tests for cb_as_* (3) and fp4_as_* (9).
+;; Direct C-ABI driver part 2: tests for cb_as_* (3) and fp4_as_* (10).
 (def- driver-cb-fp4-src () -> str
   (string-join
     (list
@@ -288,9 +289,13 @@
       "    (chk! \"fp4 verb gemm\" (and (fx= (fp4-vid sb 11 15) 2) (fx= (fp4-vid sb 11 9) -2)))"
       "    (put-str! sb 0 \"nvfp4\" 0) (chk! \"fp4 mode nv\" (fx= (fp4-mode sb 5) 1))"
       "    (put-str! sb 0 \"mxfp4\" 0) (chk! \"fp4 mode mx\" (fx= (fp4-mode sb 5) 2))"
-      "    (ffi-write-i64 sa 0 4096) (ffi-write-i64 sa 16 128) (ffi-write-i64 sa 40 3) (ffi-write-i64 sa 48 1)"
-      "    (ffi-write-i64 sb2 0 4160) (ffi-write-i64 sb2 16 128) (ffi-write-i64 sb2 40 3) (ffi-write-i64 sb2 48 2)"
-      "    (chk! \"fp4 ov hit\" (fx= (fp4-ov sa 56 sb2 56) 1))"
+      "    ;; Swizzle of 1 x 32: u8 slots of 2 and 512 bytes, first disjoint, then overlapping by one byte."
+      "    (ffi-write-i64 ar 0 2) (ffi-write-i64 ar 8 1) (ffi-write-i64 ar 16 1) (ffi-write-i64 ar 24 1) (ffi-write-i64 ar 32 32)"
+      "    (ffi-write-i64 ca 0 4096) (ffi-write-i64 ca 8 128) (ffi-write-i64 ca 16 128) (ffi-write-i64 ca 32 9) (ffi-write-i64 ca 40 3) (ffi-write-i64 ca 48 1)"
+      "    (ffi-write-i64 ca 56 4224) (ffi-write-i64 ca 64 512) (ffi-write-i64 ca 72 512) (ffi-write-i64 ca 88 9) (ffi-write-i64 ca 96 3) (ffi-write-i64 ca 104 2)"
+      "    (chk! \"fp4 ov miss\" (fx= (fp4-plan ar 80 ca 112 pl 88) 0))"
+      "    (ffi-write-i64 ca 56 4223) (chk! \"fp4 ov hit\" (fx= (fp4-plan ar 80 ca 112 pl 88) -5))"
+      "    (zero-buf! ca 0 512) (zero-buf! ar 0 80) (zero-buf! pl 0 88)"
       "    (ffi-write-i64 mt 0 64) (ffi-write-i64 mt 8 0) (ffi-write-i64 mt 16 8) (ffi-write-i64 mt 24 8)"
       "    (ffi-write-u32 mt 48 64) (ffi-write-u32 mt 52 128) (ffi-write-u32 mt 56 256)"
       "    (chk! \"fp4 cache miss\" (and (fx= (fp4-cache ca 512 ht 512 mt 72) 0) (fx= (ffi-read-i64-fx mt 40) 0)))"
@@ -303,8 +308,19 @@
       "    (chk! \"fp4 plan gemv\" (and (fx= (fp4-plan ar 80 sa 56 pl 88) 0) (fx= (ffi-read-i64-fx pl 16) 16)))"
       "    (ffi-write-i64 ar 0 2) (ffi-write-i64 ar 16 1) (ffi-write-i64 ar 24 5000000000) (ffi-write-i64 ar 32 64) (ffi-write-i64 ar 40 0)"
       "    (chk! \"fp4 swizzle ovf\" (fx= (fp4-plan ar 80 sa 56 pl 88) -2))"
+      "    ;; Swizzle args and launch: tokens [in out rows K shift], then kernel 1 + fn_idx with 6 + fn_idx cells."
+      "    (zero-buf! ca 0 512) (ffi-write-i64 ca 16 7) (ffi-write-i64 ca 24 96) (ffi-write-i64 ca 32 -3)"
+      "    (chk! \"fp4 kernel args\" (and (fx= (fp4-kargs 2 2 ca 64 ar 80) 0) (fx= (ffi-read-i64-fx ar 16) 2) (fx= (ffi-read-i64-fx ar 24) 7)"
+      "                                   (fx= (ffi-read-i64-fx ar 32) 96) (fx= (ffi-read-i64-fx ar 40) -3) (fx= (fp4-kargs 6 1 ca 64 ar 80) -1)))"
+      "    (chk! \"fp4 unparsed op 3 has no dims\" (and (fx= (fp4-kargs 3 0 ca 64 ar 80) 0) (fx= (ffi-read-i64-fx ar 16) 0) (fx= (ffi-read-i64-fx ar 24) 0)))"
+      "    (fp4-kargs 2 2 ca 64 ar 80) (zero-buf! ca 0 112) (ffi-write-i64 ca 0 4096) (ffi-write-i64 ca 56 8192)"
+      "    (ffi-write-i64 pl 8 1) (ffi-write-i64 pl 16 5) (ffi-write-i64 pl 24 6) (ffi-write-i64 pl 32 128) (ffi-write-i64 pl 40 8)"
+      "    (chk! \"fp4 kernel launch\" (and (fx= (fp4-klaunch ar 80 ca 112 pl 88 0 ht 104) 0) (fx= (ffi-read-i64-fx ht 0) (fx+ 2 (fxshl 5 32)))"
+      "                                     (fx= (ffi-read-i64-fx ht 8) 7) (fx= (ffi-read-i64-fx ht 16) 4096) (fx= (ffi-read-i64-fx ht 24) 8192)"
+      "                                     (fx= (ffi-read-i64-fx ht 32) 7) (fx= (ffi-read-i64-fx ht 40) 6) (fx= (ffi-read-i64-fx ht 56) 8)"
+      "                                     (fx= (ffi-read-i64-fx ht 64) -3) (fx= (fp4-klaunch ar 80 ca 111 pl 88 0 ht 104) -1)))"
       "    (ffi-free sb) (ffi-free sa) (ffi-free sb2) (ffi-free ca) (ffi-free ht) (ffi-free mt) (ffi-free tc) (ffi-free t4) (ffi-free ar) (ffi-free pl)"
-      "    (print \"[OK] Direct C-ABI FP4 leaves (9 fp4_as_* functions)\") t))")
+      "    (print \"[OK] Direct C-ABI FP4 leaves (10 fp4_as_* functions)\") t))")
     "\n"))
 
 ;; Direct C-ABI driver part 3: tests for fp8_as_* (15).
@@ -1072,8 +1088,12 @@
       "  assert(rt_lt_parse_epilogue_ex(\"bad_ep\", &tf32) == 0);"
       "  RtSlot sa = {.in_use=true,.is_cuda=true,.dtype=DT_U8,.dev_ptr=UINT64_MAX-16u,.nbytes=64};"
       "  RtSlot sb = {.in_use=true,.is_cuda=true,.dtype=DT_U8,.dev_ptr=UINT64_MAX-4u,.nbytes=32};"
-      "  { RtFp4SlotDesc da, db; rt_fp4_pack_slot(&sa, &da); rt_fp4_pack_slot(&sb, &db);"
-      "    assert(fp4_as_slot_overlap((const uint8_t *)&da, sizeof(da), (const uint8_t *)&db, sizeof(db))); }"
+      "  /* Both ranges end past UINT64_MAX: the planner saturates instead of wrapping, so they alias. */"
+      "  RtFp4ArgsDesc sw = {.op = 2, .phase = 1, .d = {1, 1, 32}}; RtFp4SlotDesc sw_sl[2]; RtFp4PlanDesc sw_pl; memset(&sw_pl, 0, sizeof(sw_pl));"
+      "  sa.numel = 64; sb.numel = 512; rt_fp4_pack_slot(&sa, &sw_sl[0]); rt_fp4_pack_slot(&sb, &sw_sl[1]);"
+      "  assert(fp4_as_plan_op((const uint8_t *)&sw, sizeof(sw), (const uint8_t *)sw_sl, sizeof(sw_sl), (uint8_t *)&sw_pl, sizeof(sw_pl)) == -5);"
+      "  sw_sl[0].dev_ptr = 4096;"
+      "  assert(fp4_as_plan_op((const uint8_t *)&sw, sizeof(sw), (const uint8_t *)sw_sl, sizeof(sw_sl), (uint8_t *)&sw_pl, sizeof(sw_pl)) == 0);"
       "  RtCbSlotDesc cs[3] = {{4096,64,256,0,1,1},{8192,64,256,0,1,2},{16384,64,256,0,1,3}};"
       "  RtCbArgsDesc ca_nan = {.op=3,.batch=1,.m=4,.n=4,.k=4,.has_ex=1,.alpha_u32=0x7fc00000};"
       "  RtCbPlanDesc cp; memset(&cp, 0, sizeof(cp));"
@@ -1217,11 +1237,15 @@
       "    (void)fp8_as_post_desc_flags(b, l1, a, c, d); (void)fp8_as_post_args(b, l1, a, c, o, l2);"
       "    (void)fp8_as_plan_gemm(b, l1, o, l2); (void)fp8_as_tune_plan(a, c, d, w3b_pick(&seed), o, l2);"
       "    (void)fp8_as_topk_insert(b, l1, a, c, d); (void)fp8_as_top4_ensure(b, l1, a, c); (void)fp8_as_median3_u32(a, c, d); (void)fp8_as_sort4_u32(b, l1);"
-      "    (void)fp4_as_verb_id(b, l1, a); (void)fp4_as_parse_mode(b, l1); (void)fp4_as_slot_overlap(b, l1, o, l2);"
+      "    (void)fp4_as_verb_id(b, l1, a); (void)fp4_as_parse_mode(b, l1);"
       "    (void)fp4_as_cache_lookup(b, l1, o, l2, w, l3); (void)fp4_as_tune_cfg(a, c, d, w3b_pick(&seed), o, l2);"
       "    (void)fp4_as_top4_insert(b, l1, a, c, d); (void)fp4_as_top4_ensure(b, l1, a, c); (void)fp4_as_median3_u32(a, c, d);"
-      "    (void)fp4_as_plan_op(b, l1, o, l2, w, l3);"
+      "    (void)fp4_as_plan_op(b, l1, o, l2, w, l3); (void)fp4_as_kernel_args(a & 7, c, b, l1, o, l2);"
+      "    (void)fp4_as_kernel_launch(b, l1, o, l2, w, l3, a, w + 2048, l1);"
       "  }"
+      "  assert(fp4_as_kernel_args(3, 1, NULL, 64, o, 80) == -1 && fp4_as_kernel_args(3, 1, b, 64, NULL, 80) == -1);"
+      "  assert(fp4_as_kernel_launch(NULL, 80, b, 336, w, 88, 0, o, 104) == -1 && fp4_as_kernel_launch(b, 80, NULL, 336, w, 88, 0, o, 104) == -1);"
+      "  assert(fp4_as_kernel_launch(b, 80, b, 336, NULL, 88, 0, o, 104) == -1 && fp4_as_kernel_launch(b, 80, b, 336, w, 88, 0, NULL, 104) == -1);"
       "  alarm(0);"
       "}"
       "static int g_fa_sms = 114, g_fa_attr = 0, g_fa_loads = 0, g_fa_launches = 0;"

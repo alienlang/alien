@@ -3,10 +3,10 @@
 ;;; Covers ext/ml/rt_cublaslt_fp8.h (capability policy, dead-graph pool reclamation, capture/eager
 ;;; scratch & workspace lease state machines, stream detach, warm-scratch bitmask, heuristic select,
 ;;; autotune candidate collector, exec algo/workspace/c_arg plan, and direct RtFp8GemmDesc packing)
-;;; and ext/ml/rt_cublaslt_fp4.h (capability policy, heuristic scan, entry commit, capture/det
-;;; workspace selection, and strict batch u64/i32 verb token parsing).
+;;; and ext/ml/rt_cublaslt_fp4.h (capability policy, heuristic scan, entry commit, and capture/det
+;;; workspace selection).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
-;; @fs-prelude: parse-token graph get32
+;; @fs-prelude: graph get32
 
 ;; Shared flat struct layouts pinned with _Static_assert in rt_cublaslt_fp8.h and rt_cublaslt_fp4.h.
 (def xa-w8a-c-layout-src ()
@@ -53,10 +53,6 @@
     ;; Request for w8a_fp4_entry_commit (40 B, 5 x i64).
     (struct-layout W8aFp4CommitReq
       (best_i i64) (heur0_i i64) (no_ws_i i64) (h0_ok i64) (cnt i64))
-
-    ;; Token span (8 B: off u32, slen u32).
-    (struct-layout W8aCSpan
-      (off u32) (slen u32))
 
     ;; Descriptor op_set attribute entry (16 B: attr u32, sz u32, val u64).
     (struct-layout W8aDescAttr
@@ -690,30 +686,4 @@
         (field-put! W8aFp4WsPlan algo_sel out 0 asel)
         (field-put! W8aFp4WsPlan eff_ws out 0 ews)
         (field-put! W8aFp4WsPlan ws_ptr out 0 wptr)
-        (return (if (< asel 0) 0 1))))
-
-    ;; Batch parses count (1..10) FP4 verb tokens into out_vals (i64[count]).
-    ;; Bit i of mask_u64: 1=strict u64 (rt_parse_u64), 0=strict signed i32 (rt_parse_int).
-    (def w8a_fp4_parse_tokens ((tok_buf (slice u8)) (spans (slice u8)) (mask_u64 i64)
-                               (count i64) (out_vals (slice u8 mut))) -> i64
-      (if (or (<= count 0) (> count 10) (< (len tok_buf) 0) (< (len spans) (shl count 3))
-              (< (len out_vals) (shl count 3)))
-        (return 0))
-      (let ((i i64 0))
-        (while (< i count)
-          (let ((oo i64 (field-get W8aCSpan off spans (shl i 3)))
-                (ll i64 (field-get W8aCSpan slen spans (shl i 3)))
-                (is_u64 i64 (bit-and (shr mask_u64 i) 1)))
-            (if (!= is_u64 0)
-              (if (= (call-leaf ml_parse_token tok_buf oo ll out_vals (shl i 3)) 0) (return 0))
-              (progn
-                (if (or (< oo 0) (<= ll 0) (> ll (len tok_buf)) (> oo (- (len tok_buf) ll))) (return 0))
-                (let ((neg i64 (if (= (at tok_buf oo) 45) 1 0)))
-                  (if (= ll neg) (return 0))
-                  (if (= (call-leaf ml_parse_token tok_buf (+ oo neg) (- ll neg) out_vals (shl i 3)) 0)
-                    (return 0))
-                  (let ((v i64 (load-u64 out_vals (shl i 3))) (lim i64 (+ 2147483647 neg)))
-                    (if (u> v lim) (return 0))
-                    (if (!= neg 0) (put-u64! out_vals (shl i 3) (- 0 v))))))))
-          (set! i (+ i 1)))
-        (return 1)))))
+        (return (if (< asel 0) 0 1))))))

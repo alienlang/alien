@@ -1,13 +1,13 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/cuda_leaves/m18_w9b_cuda_kv_fs_test.aln
 ;;; Certification suite for Wave 9B freestanding Typed Alien-S CUDA KV leaves:
-;;;   - ext/ml/kernels/rt_cuda_kv_leaves.aln (25 GLOBAL HIDDEN kv_as_* symbols)
-;;; Covers ext/ml/rt_cuda_kv_quant.h (7 kv_as_kvq_*) and ext/ml/rt_cuda_kv_xfer.h (18 kv_as_kvx_*):
+;;;   - ext/ml/kernels/rt_cuda_kv_leaves.aln (24 GLOBAL HIDDEN kv_as_* symbols)
+;;; Covers ext/ml/rt_cuda_kv_quant.h (6 kv_as_kvq_*) and ext/ml/rt_cuda_kv_xfer.h (18 kv_as_kvx_*):
 ;;; 3-target --strict-unpriv --verify-ir --visibility hidden (x86-64 ELF64, AArch64 ELF64 & Mach-O64),
-;;; 0 UND, 0 relocs (ELF64 readelf -r + Mach-O64 LC_SEGMENT_64 nreloc==0), exact 25-symbol census
+;;; 0 UND, 0 relocs (ELF64 readelf -r + Mach-O64 LC_SEGMENT_64 nreloc==0), exact 24-symbol census
 ;;; (ELF64 HIDDEN + Mach-O64 LC_SYMTAB N_PEXT), --batch-w2 w9b & w1b, runtime artifact freshness +
-;;; .o.sha256 sidecar + 25/25 .symtab + 0/25 .dynsym (@... stripped), fail-closed #error for BOTH
-;;; headers + RT_KVQ_GEN_ONLY check, 25/25 direct Pure-Alien C-ABI driver, GCC -fstack-protector-all
+;;; .o.sha256 sidecar + 24/24 .symtab + 0/24 .dynsym (@... stripped), fail-closed #error for BOTH
+;;; headers, 24/24 direct Pure-Alien C-ABI driver, GCC -fstack-protector-all
 ;;; + fortify, Clang trapping-UBSan, and Valgrind Memcheck (0 errors, 0 leaks).
 
 (import sh :as sh)
@@ -21,9 +21,9 @@
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w9b_cuda_kv_fs_test FAIL: " msg))))
 
-;; Exact list of all 25 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_cuda_kv_leaves.aln.
+;; Exact list of all 24 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_cuda_kv_leaves.aln.
 (def- w9b-syms () -> (list str)
-  (list "kv_as_kvq_log2i" "kv_as_kvq_variant_idx" "kv_as_kvq_kernel_name"
+  (list "kv_as_kvq_variant_idx" "kv_as_kvq_kernel_name"
         "kv_as_kvq_classify_verb" "kv_as_kvq_make_plan" "kv_as_kvq_write_plan" "kv_as_kvq_decode_plan"
         "kv_as_kvx_stage_align" "kv_as_kvx_parse_timeout" "kv_as_kvx_check_peer"
         "kv_as_kvx_geom" "kv_as_kvx_build_tables" "kv_as_kvx_launch_plan"
@@ -207,7 +207,7 @@
              (assert-present-no-leak! bin all-syms
                (collect-nm-syms (s/split-lines (at ra 1)) (map))
                (collect-nm-syms (s/split-lines (at rd 1)) (map)))
-             (print (cat "[OK] Fresh " bin ": all 25/25 W9B symbols locally present, 0/25 leaked dynsyms, .o SHA-256 verified"))
+             (print (cat "[OK] Fresh " bin ": all 24/24 W9B symbols locally present, 0/24 leaked dynsyms, .o SHA-256 verified"))
              t)))
         ((not (and (stringp nm) (stringp re)))
          (progn (print (cat "[SKIP] Runtime artifact symbol audit on " bin ": nm or readelf not found")) t))
@@ -216,8 +216,8 @@
                 (_rc (chk! (cat "readelf -sW failed on " bin ": " (at rs 2)) (fx= (at rs 0) 0)))
                 (maps (collect-elf-rt-syms (s/split-lines (at rs 1)) 0 is-so (map) (map))))
            (assert-present-no-leak! bin all-syms (car maps) (cdr maps))
-           (print (cat "[OK] Fresh " bin ": 25/25 " (if is-so "LOCAL" "GLOBAL HIDDEN")
-                       " in .symtab, 0/25 in .dynsym, .o SHA-256 verified"))
+           (print (cat "[OK] Fresh " bin ": 24/24 " (if is-so "LOCAL" "GLOBAL HIDDEN")
+                       " in .symtab, 0/24 in .dynsym, .o SHA-256 verified"))
            t))))))
 
 ;; Verifies cross-target symbol census (Mach-O64 + ELF64 x86-64/AArch64) and runtime artifacts.
@@ -227,12 +227,12 @@
                    ((and is-mac (sh/file-p "ext/ml/build/libalien_ml_rt.dylib")) "ext/ml/build/libalien_ml_rt.dylib")
                    (t "ext/ml/build/libalien_ml_rt.so"))))
     (audit-macho-obj! m64-o syms)
-    (print "[OK] Exact 25/25 Mach-O64 census passed (0 relocs, 0 UND, all N_PEXT)")
+    (print "[OK] Exact 24/24 Mach-O64 census passed (0 relocs, 0 UND, all N_PEXT)")
     (if (and (not is-mac) (stringp (sh/which "nm")) (stringp (sh/which "readelf")))
       (progn
         (audit-elf-obj-census! x64-o syms)
         (audit-elf-obj-census! a64-o syms)
-        (print "[OK] Exact 25/25 ELF64 symbol census passed (x86-64 + AArch64, 0 UND, all HIDDEN)"))
+        (print "[OK] Exact 24/24 ELF64 symbol census passed (x86-64 + AArch64, 0 UND, all HIDDEN)"))
       (print "[SKIP] ELF64 symbol census: skipped (non-ELF host or nm/readelf not found)"))
     (audit-rt-artifact! "ext/ml/build/alien-ml-rt" nil is-mac syms)
     (audit-rt-artifact! so t is-mac syms)
@@ -265,13 +265,12 @@
     (print "[OK] build_fs_leaf_obj.aln: --batch-w2 w9b emits flag+.o; --batch-w2 w1b omits -DALIEN_ML_HAVE_CUDA_KV_LEAVES")
     t))
 
-;; Direct Pure-Alien C-ABI driver declarations for all 25/25 live W9B kv_as_* leaves.
+;; Direct Pure-Alien C-ABI driver declarations for all 24/24 live W9B kv_as_* leaves.
 (def- cabi-decls () -> str
   (string-join
     (list
       "(extern-c c-calloc \"calloc\" ((n i64) (sz i64)) -> c-ptr)"
       "(extern-c c-free \"free\" ((p c-ptr)) -> i64)"
-      "(extern-c q-log2 \"kv_as_kvq_log2i\" ((x i64)) -> i64)"
       "(extern-c q-vidx \"kv_as_kvq_variant_idx\" ((fp8 i64) (bf16 i64) (sf16 i64) (d i64) (gc i64)) -> i64)"
       "(extern-c q-kname \"kv_as_kvq_kernel_name\" ((fp8 i64) (bf16 i64) (sf16 i64) (d i64) (gc i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c q-verb \"kv_as_kvq_classify_verb\" ((v c-str) (vl i64)) -> i64)"
@@ -298,14 +297,14 @@
       "(extern-c x-dsp \"kv_as_kvx_dispatch_plan\" ((v c-str) (vl i64) (ac i64) (cp i64) (hm i64) (os i64) (pm i64)) -> i64)")
     "\n"))
 
-;; Direct Pure-Alien C-ABI driver exercising all 25/25 kv_as_* exports directly from .aln.
+;; Direct Pure-Alien C-ABI driver exercising all 24/24 kv_as_* exports directly from .aln.
 (def- cabi-driver-src () -> str
   (cat
     (cabi-decls) "\n"
     "(def main () -> i64 (!io !ffi)\n"
     "  (let* ((b1 (c-calloc 1 512)) (b2 (c-calloc 1 512)) (b3 (c-calloc 1 512)) (b4 (c-calloc 1 512)) (b5 (c-calloc 1 512))\n"
     "         (ok (and\n"
-    "               (fx= (q-log2 1) 0) (fx= (q-log2 8) 3) (fx= (q-log2 64) 6)\n"
+    "               (fx= (q-vidx 0 0 0 64 1) 8) (fx= (q-vidx 0 0 0 64 8) 11) (fx= (q-vidx 0 0 0 64 64) 14)\n"
     "               (fx= (q-vidx 1 1 1 128 8) 7) (fx= (q-vidx 0 0 0 64 4) 10)\n"
     "               (fx= (q-kname 1 1 1 128 8 b1 64) 39) (fx= (q-kname 0 0 0 64 4 b1 64) 37)\n"
     "               (fx= (q-verb \"PAGED_KV_WRITE_INT8\" 19) 1) (fx= (q-verb \"PAGED_KV_WRITE_FP8\" 18) 2)\n"
@@ -354,7 +353,7 @@
     (let ((rr (sh/exec-cmd (list exe) "")))
       (chk! (cat "direct C-ABI run failed: " (at rr 1) (at rr 2))
             (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9B_DIRECT_CABI_OK"))))
-    (print "[OK] Direct Pure-Alien C-ABI driver passed across all 25/25 kv_as_* exports")
+    (print "[OK] Direct Pure-Alien C-ABI driver passed across all 24/24 kv_as_* exports")
     t))
 
 ;; Part 1 of C11 parity + adversarial harness: declarations, ABI pins, and KVQ leaf checks (7/7).
@@ -376,7 +375,6 @@
       "typedef struct { uint64_t keys, values, kscale, vscale; } XLayer;"
       "typedef struct { int64_t nsegs; uint64_t meta_off; int64_t tiles, nrows, threads; } XLaunch;"
       "typedef struct { int64_t b_rows, n_tokens, n_blocks, fp; } XPipe;"
-      "extern int64_t kv_as_kvq_log2i(int64_t);"
       "extern int64_t kv_as_kvq_variant_idx(int64_t, int64_t, int64_t, int64_t, int64_t);"
       "extern int64_t kv_as_kvq_kernel_name(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t kv_as_kvq_classify_verb(const uint8_t *, int64_t);"
@@ -402,8 +400,9 @@
       "extern int64_t kv_as_kvx_rpc_prep(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t kv_as_kvx_dispatch_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);"
       "static void test_kvq(void) {"
-      "  assert(kv_as_kvq_log2i(-8) == 0 && kv_as_kvq_log2i(0) == 0 && kv_as_kvq_log2i(1) == 0);"
-      "  assert(kv_as_kvq_log2i(2) == 1 && kv_as_kvq_log2i(3) == 2 && kv_as_kvq_log2i(64) == 6 && kv_as_kvq_log2i(INT64_MAX) == 30);"
+      "  /* The f32 variants add ceil(log2(GC)), 0 for GC <= 1 and capped at 30. */"
+      "  static const int64_t lg[9][2] = {{-8, 0}, {0, 0}, {1, 0}, {2, 1}, {3, 2}, {64, 6}, {1073741824, 30}, {1073741825, 30}, {INT64_MAX, 30}};"
+      "  for (int i = 0; i < 9; ++i) assert(kv_as_kvq_variant_idx(0, 0, 0, 64, lg[i][0]) == 8 + lg[i][1]);"
       "  assert(kv_as_kvq_variant_idx(0, 1, 0, 64, 8) == 0 && kv_as_kvq_variant_idx(1, 1, 1, 128, 8) == 7);"
       "  assert(kv_as_kvq_variant_idx(0, 0, 0, 64, 4) == 10 && kv_as_kvq_variant_idx(1, 0, 1, 128, 8) == 39);"
       "  char kn[64];"
@@ -414,6 +413,18 @@
       "  kn[0] = 'X'; assert(kv_as_kvq_kernel_name(0, 0, 0, 64, 4, (uint8_t *)kn, 12) < 0 && kn[0] == '\\0');"
       "  kn[0] = 'X'; assert(kv_as_kvq_kernel_name(1, 1, 1, 128, 8, (uint8_t *)kn, 33) < 0 && kn[0] == '\\0');"
       "  assert(kv_as_kvq_kernel_name(0, 0, 0, 64, 4, NULL, 64) < 0);"
+      "  /* All 36 decode variants: distinct indices, and the names the PTX emitter uses. */"
+      "  uint64_t seen = 0; int variants = 0;"
+      "  for (int i = 0; i < 64; ++i) {"
+      "    int fp8 = i & 1, bf = (i >> 1) & 1, sf = (i >> 2) & 1, d = i & 8 ? 128 : 64, gc = 1 << (i >> 4); char want[64];"
+      "    if (bf ? gc != 8 : d == 128 && gc == 8) continue;"
+      "    if (bf) snprintf(want, sizeof(want), \"alien_kvq_decode_%s_bf16_%s_mma_d%d\", fp8 ? \"fp8\" : \"int8\", sf ? \"sf16\" : \"sf32\", d);"
+      "    else snprintf(want, sizeof(want), \"alien_kvq_decode_%s_f32_%s_d%d_g%d\", fp8 ? \"fp8\" : \"int8\", sf ? \"sf16\" : \"sf32\", d, gc);"
+      "    int64_t vi = kv_as_kvq_variant_idx(fp8, bf, sf, d, gc);"
+      "    assert(vi >= 0 && vi < 40 && !((seen >> vi) & 1)); seen |= 1ULL << vi; ++variants;"
+      "    assert(kv_as_kvq_kernel_name(fp8, bf, sf, d, gc, (uint8_t *)kn, sizeof(kn)) == (int64_t)strlen(want) && strcmp(kn, want) == 0);"
+      "  }"
+      "  assert(variants == 36);"
       "  assert(kv_as_kvq_classify_verb((const uint8_t *)\"PAGED_KV_WRITE_INT8\", 19) == 1);"
       "  assert(kv_as_kvq_classify_verb((const uint8_t *)\"PAGED_KV_WRITE_FP8\", 18) == 2);"
       "  assert(kv_as_kvq_classify_verb((const uint8_t *)\"PAGED_ATTN_DECODE_INT8\", 22) == 3);"
@@ -436,6 +447,10 @@
       "  int64_t dd[10] = {2, 16, 4, 128, 16, 4, 0, 0, 108, 0x3db504f3LL}; QDOut do_;"
       "  assert(kv_as_kvq_decode_plan((const uint8_t *)ds, sizeof(ds), (const uint8_t *)dd, sizeof(dd), (uint8_t *)&do_, sizeof(do_)) == 0);"
       "  assert(do_.g == 4 && do_.gc == 8 && do_.nc == 1 && do_.nblocks == 4 && do_.dec_threads == 64 && do_.grid_y == 4);"
+      "  /* Three partitions of two blocks: a decode launch, then a reduce, so the plan lays out scratch. */"
+      "  dd[5] = 5; dd[6] = 2; dd[7] = 48; ds[6].numel = 10;"
+      "  assert(kv_as_kvq_decode_plan((const uint8_t *)ds, sizeof(ds), (const uint8_t *)dd, sizeof(dd), (uint8_t *)&do_, sizeof(do_)) == 0 && do_.np == 3 && do_.pb == 2);"
+      "  dd[5] = 4; dd[6] = dd[7] = 0; ds[6].numel = 8;"
       "  dd[9] = 0x7fc00000LL; assert(kv_as_kvq_decode_plan((const uint8_t *)ds, sizeof(ds), (const uint8_t *)dd, sizeof(dd), (uint8_t *)&do_, sizeof(do_)) == -2);"
       "  dd[9] = 0x3db504f3LL; ds[0].ptr = ds[1].ptr; assert(kv_as_kvq_decode_plan((const uint8_t *)ds, sizeof(ds), (const uint8_t *)dd, sizeof(dd), (uint8_t *)&do_, sizeof(do_)) == -3);"
       "  ds[0].ptr = 0x1000; dd[5] = (1LL << 62); assert(kv_as_kvq_decode_plan((const uint8_t *)ds, sizeof(ds), (const uint8_t *)dd, sizeof(dd), (uint8_t *)&do_, sizeof(do_)) == -4);"
@@ -563,7 +578,7 @@
       "int main(void) { test_kvq(); test_kvx(); puts(\"W9B_C11_PARITY_OK\"); return 0; }")
     "\n"))
 
-;; Runs GCC -fstack-protector-all, Valgrind Memcheck, Clang trapping-UBSan, and #error / RT_KVQ_GEN_ONLY checks.
+;; Runs GCC -fstack-protector-all, Valgrind Memcheck, Clang trapping-UBSan, and #error checks.
 (def- run-sanitizers-and-neg! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec)
   (let ((csrc (sh/path-join tmp "w9b_parity.c"))
         (gcc (sh/which "gcc"))
@@ -578,13 +593,13 @@
              (rr (sh/exec-cmd (list bin) "")))
         (chk! (cat "GCC -fstack-protector-all run failed: " (at rr 1) (at rr 2))
               (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9B_C11_PARITY_OK")))
-        (print "[OK] GCC -fstack-protector-all + fortify W9B 25-leaf harness passed")
+        (print "[OK] GCC -fstack-protector-all + fortify W9B 24-leaf harness passed")
         (if (stringp vg)
           (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
                                        "--errors-for-leak-kinds=definite,indirect" bin) "")))
             (chk! (cat "Valgrind Memcheck failed: " (at vr 1) (at vr 2))
                   (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W9B_C11_PARITY_OK")))
-            (print "[OK] Valgrind Memcheck W9B 25-leaf harness passed (0 errors, 0 leaks)"))
+            (print "[OK] Valgrind Memcheck W9B 24-leaf harness passed (0 errors, 0 leaks)"))
           (print "[SKIP] Valgrind Memcheck W9B harness: valgrind not found")))
       (print "[SKIP] GCC -fstack-protector-all W9B harness: gcc not found"))
     (if (stringp clang)
@@ -595,25 +610,21 @@
              (rr (sh/exec-cmd (list bin) "")))
         (chk! (cat "Clang trapping-UBSan run failed: " (at rr 1) (at rr 2))
               (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9B_C11_PARITY_OK")))
-        (print "[OK] Clang trapping-UBSan W9B 25-leaf harness passed"))
+        (print "[OK] Clang trapping-UBSan W9B 24-leaf harness passed"))
       (print "[SKIP] Clang trapping-UBSan W9B harness: clang not found"))
     (let ((cc (or gcc clang (sh/which "cc"))))
       (chk! "C compiler required for fail-closed #error checks" (stringp cc))
       (let* ((q-c (sh/path-join tmp "w9b_neg_q.c")) (q-o (sh/path-join tmp "w9b_neg_q.o"))
              (x-c (sh/path-join tmp "w9b_neg_x.c")) (x-o (sh/path-join tmp "w9b_neg_x.o"))
-             (g-c (sh/path-join tmp "w9b_gen_q.c")) (g-o (sh/path-join tmp "w9b_gen_q.o"))
              (_w1 (write-file q-c "#include \"ext/ml/rt_cuda_kv_quant.h\"\n"))
              (_w2 (write-file x-c "#include \"ext/ml/rt_cuda_kv_xfer.h\"\n"))
-             (_w3 (write-file g-c "#define RT_KVQ_GEN_ONLY 1\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include \"ext/ml/rt_cuda_kv_quant.h\"\nint w9b_probe(void) { char k[64]; return rt_kvq_kernel_name(k, sizeof(k), 1, 1, 1, 128, 8) ? rt_kvq_variant_idx(1, 1, 1, 128, 8) : -1; }\n"))
              (rq (sh/exec-cmd (list (str cc) "-std=c11" "-I." "-Iext/ml" "-c" q-c "-o" q-o) ""))
-             (rx (sh/exec-cmd (list (str cc) "-std=c11" "-I." "-Iext/ml" "-c" x-c "-o" x-o) ""))
-             (rg (sh/exec-cmd (list (str cc) "-std=c11" "-Wall" "-Wextra" "-Wno-unused-function" "-Werror" "-I." "-Iext/ml" "-c" g-c "-o" g-o) "")))
+             (rx (sh/exec-cmd (list (str cc) "-std=c11" "-I." "-Iext/ml" "-c" x-c "-o" x-o) "")))
         (chk! "rt_cuda_kv_quant.h must fail closed (#error) without -DALIEN_ML_HAVE_CUDA_KV_LEAVES"
               (and (not (fx= (at rq 0) 0)) (s/contains (at rq 2) "ALIEN_ML_HAVE_CUDA_KV_LEAVES")))
         (chk! "rt_cuda_kv_xfer.h must fail closed (#error) without -DALIEN_ML_HAVE_CUDA_KV_LEAVES"
               (and (not (fx= (at rx 0) 0)) (s/contains (at rx 2) "ALIEN_ML_HAVE_CUDA_KV_LEAVES")))
-        (chk! (cat "RT_KVQ_GEN_ONLY standalone build failed: " (at rg 2)) (fx= (at rg 0) 0))
-        (print "[OK] Fail-closed #error verified for both KV headers + RT_KVQ_GEN_ONLY standalone build clean")))
+        (print "[OK] Fail-closed #error verified for both KV headers")))
     t))
 
 ;; Entrypoint for Wave 9B freestanding Typed Alien-S CUDA KV leaf certification suite.

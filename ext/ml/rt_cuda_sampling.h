@@ -7,8 +7,8 @@
 
 /* Built-in PTX 7.0 On-GPU Token Sampling + Logit Processing + Fused SwiGLU
  * (sm_80+, 0 spills, f32/bf16, stream-ordered & CUDA-Graph capturable).
- * Pure-CPU validation, shape/chunk/workspace/grid planning live in freestanding
- * Typed Alien-S leaves: ext/ml/kernels/rt_sampling_leaves.aln. */
+ * Validation, shape/chunk/workspace/grid planning and the parameter cells of every
+ * launch live in freestanding Typed Alien-S leaves: ext/ml/kernels/rt_sampling_leaves.aln. */
 
 #if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4B_LEAVES)
 #error "ext/ml/rt_cuda_sampling.h requires -DALIEN_ML_HAVE_W4B_LEAVES + rt_sampling_leaves.o on PTX builds"
@@ -18,19 +18,10 @@
 #include "rt_cuda_sampling_ptx.h"
 #endif
 
-#define SMP_TP_MAX_B         2048
-#define SMP_TP_NB            256
-#define SMP_TPZ_ROW          ((size_t)SMP_TP_NB * 12)
-#define SMP_MAX_B            65535
-#define SMP_MAX_V            (INT32_MAX - (1 << 23) + 1)
 #define SMP_MAX_H            (INT32_MAX - 255)
-#define SMP_WS_ARGMAX_CNT    ((size_t)0)
-#define SMP_WS_ARGMAX_BEST   ((size_t)256 * 1024)
-#define SMP_WS_TOPK_CNT      ((size_t)768 * 1024)
-#define SMP_WS_DONE          ((size_t)1024 * 1024)
-#define SMP_WS_FLAG          ((size_t)1024 * 1024 + 256)
 #define SMP_WS_DYN           ((size_t)1536 * 1024)
 #define SMP_WS_SLOTS         (RT_MAX_STREAMS + 2)
+#define SMP_NKERNELS         23
 
 typedef struct {
     bool used;
@@ -46,19 +37,7 @@ typedef struct {
 
 typedef struct {
     CUmodule mod;
-    CUfunction fn_zero;
-    CUfunction fn_argmax[2];
-    CUfunction fn_rep[2];
-    CUfunction fn_topk[2];
-    CUfunction fn_topk0[2];
-    CUfunction fn_general[2];
-    CUfunction fn_tp1[2];
-    CUfunction fn_tp2[2];
-    CUfunction fn_tp4[2];
-    CUfunction fn_swf_v[2];
-    CUfunction fn_swb_v[2];
-    CUfunction fn_swf_s;
-    CUfunction fn_swb_s;
+    CUfunction fn[SMP_NKERNELS];
     RtSmpWorkspace wss[SMP_WS_SLOTS];
     CUdeviceptr *grave;
     struct RtSmpGraphUses *grave_uses;
@@ -66,30 +45,37 @@ typedef struct {
     int cap_grave;
 } RtCudaSamplingCtx;
 
-#ifdef ALIEN_ML_HAVE_W4B_LEAVES
 typedef struct {
     uint32_t present, dtype, esz, pad;
     int64_t numel;
     uint64_t dev_ptr;
 } W4bSmpSlot;
 
+/* op: 0 argmax, 1 top-k/top-p, 2 repetition penalty, 3 SwiGLU forward, 4 SwiGLU backward.
+ * flags (op 1): 1 greedy, 2 non-finite temperature, 4 advance step, 8 probs, 16 ids. */
 typedef struct {
     uint32_t op, flags;
-    int64_t p0, p1, p2;
-    uint32_t f0, f1, f2, pad0;
+    int64_t p[3];
+    float f[3];
+    uint32_t pad0;
     uint64_t rsv0, rsv1;
     W4bSmpSlot slots[5];
+    uint64_t ws, tpz, seed;
+    int32_t tpz_rows;
+    float cexp;
 } W4bSmpReq;
 
+#ifdef ALIEN_ML_HAVE_W4B_LEAVES
+/* The host reads two plan fields; subflags 4 asks for the top-p state. */
 typedef struct {
-    int32_t dti, mode;
-    uint32_t subflags;
-    int32_t k, c, l, c2, l2, keff, segsh;
-    uint32_t gx, gy;
-    uint64_t dyn, nk, nms;
-    uint64_t toff[6];
-    uint64_t pad;
+    uint32_t dti, mode, subflags, shape[9];
+    uint64_t dyn, tail[9];
 } W4bSmpPlan;
+
+typedef struct {
+    uint32_t fn, gx, gy, bx, n, pad;
+    uint64_t cell[23];
+} W4bSmpLaunch;
 
 typedef struct {
     uint32_t flags, has_tpz;
@@ -108,16 +94,15 @@ _Static_assert(DT_F32 == 0 && DT_I32 == 2 && DT_U32 == 3 && DT_I64 == 4 && DT_U6
 _Static_assert(SMP_WS_SLOTS <= 64, "SMP_WS_SLOTS must fit in u64 mask");
 _Static_assert(sizeof(W4bSmpSlot) == 32 && offsetof(W4bSmpSlot, dtype) == 4 && offsetof(W4bSmpSlot, esz) == 8 &&
                offsetof(W4bSmpSlot, numel) == 16 && offsetof(W4bSmpSlot, dev_ptr) == 24, "W4bSmpSlot layout pin");
-_Static_assert(sizeof(W4bSmpReq) == 224 && offsetof(W4bSmpReq, flags) == 4 && offsetof(W4bSmpReq, p0) == 8 &&
-               offsetof(W4bSmpReq, p1) == 16 && offsetof(W4bSmpReq, p2) == 24 && offsetof(W4bSmpReq, f0) == 32 &&
-               offsetof(W4bSmpReq, f1) == 36 && offsetof(W4bSmpReq, f2) == 40 && offsetof(W4bSmpReq, slots) == 64,
-               "W4bSmpReq layout pin");
-_Static_assert(sizeof(W4bSmpPlan) == 128 && offsetof(W4bSmpPlan, mode) == 4 && offsetof(W4bSmpPlan, subflags) == 8 &&
-               offsetof(W4bSmpPlan, k) == 12 && offsetof(W4bSmpPlan, c) == 16 && offsetof(W4bSmpPlan, l) == 20 &&
-               offsetof(W4bSmpPlan, c2) == 24 && offsetof(W4bSmpPlan, l2) == 28 && offsetof(W4bSmpPlan, keff) == 32 &&
-               offsetof(W4bSmpPlan, segsh) == 36 && offsetof(W4bSmpPlan, gx) == 40 && offsetof(W4bSmpPlan, gy) == 44 &&
-               offsetof(W4bSmpPlan, dyn) == 48 && offsetof(W4bSmpPlan, nk) == 56 && offsetof(W4bSmpPlan, nms) == 64 &&
-               offsetof(W4bSmpPlan, toff) == 72 && offsetof(W4bSmpPlan, pad) == 120, "W4bSmpPlan layout pin");
+_Static_assert(sizeof(W4bSmpReq) == 256 && offsetof(W4bSmpReq, flags) == 4 && offsetof(W4bSmpReq, p) == 8 &&
+               offsetof(W4bSmpReq, f) == 32 && offsetof(W4bSmpReq, slots) == 64 && offsetof(W4bSmpReq, ws) == 224 &&
+               offsetof(W4bSmpReq, tpz) == 232 && offsetof(W4bSmpReq, seed) == 240 &&
+               offsetof(W4bSmpReq, tpz_rows) == 248 && offsetof(W4bSmpReq, cexp) == 252, "W4bSmpReq layout pin");
+_Static_assert(sizeof(W4bSmpPlan) == 128 && offsetof(W4bSmpPlan, subflags) == 8 && offsetof(W4bSmpPlan, dyn) == 48,
+               "W4bSmpPlan layout pin");
+_Static_assert(sizeof(W4bSmpLaunch) == 208 && offsetof(W4bSmpLaunch, gx) == 4 && offsetof(W4bSmpLaunch, gy) == 8 &&
+               offsetof(W4bSmpLaunch, bx) == 12 && offsetof(W4bSmpLaunch, n) == 16 && offsetof(W4bSmpLaunch, cell) == 24,
+               "W4bSmpLaunch layout pin");
 _Static_assert(sizeof(W4bSmpWsEnt) == 32 && offsetof(W4bSmpWsEnt, has_tpz) == 4 &&
                offsetof(W4bSmpWsEnt, stream) == 8 && offsetof(W4bSmpWsEnt, ws_ptr) == 16 &&
                offsetof(W4bSmpWsEnt, ws_bytes) == 24, "W4bSmpWsEnt layout pin");
@@ -131,20 +116,25 @@ extern int64_t w4b_smp_grave_next_cap(int64_t n_grave, int64_t cap_grave, int64_
 extern int64_t w4b_smp_ws_pick(const uint8_t *ents, int64_t elen, uint8_t *io, int64_t iolen);
 extern int64_t w4b_smp_tpz_plan(int64_t has_tpz, int64_t cur_rows, int64_t b, int64_t is_cap);
 extern int64_t w4b_smp_plan_op(const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);
+extern int64_t w4b_smp_launches(const uint8_t *req, int64_t rlen, const uint8_t *plan, int64_t plen,
+                                uint8_t *out, int64_t olen);
 
-static inline void rt_smp_pack_slot(W4bSmpSlot *d, const RtSlot *s) {
-    if (s && s->is_cuda && s->dev_ptr) {
-        d->present = 1u; d->dtype = (uint32_t)s->dtype;
-        d->esz = (uint32_t)rt_dtype_size(s->dtype); d->pad = 0u;
-        d->numel = s->numel; d->dev_ptr = (uint64_t)s->dev_ptr;
-    } else {
-        memset(d, 0, sizeof(*d));
-    }
-}
-
-static inline uint32_t rt_smp_f32_bits(float v) {
-    uint32_t u = 0u; memcpy(&u, &v, 4u); return u;
-}
+/* Kernel name and launch-error label per kernel index; the order is the leaf's. */
+static const struct { const char *kernel, *label; } RT_SMP_KERNELS[SMP_NKERNELS] = {
+    {"alien_sample_zero_u32", "sampling zero"},
+    {"alien_sample_argmax_f32", "SAMPLE_ARGMAX"}, {"alien_sample_argmax_bf16", "SAMPLE_ARGMAX"},
+    {"alien_sample_rep_penalty_f32", "SAMPLE_REP_PENALTY"}, {"alien_sample_rep_penalty_bf16", "SAMPLE_REP_PENALTY"},
+    {"alien_sample_topk_f32", "SAMPLE_TOPK_TOPP"}, {"alien_sample_topk_bf16", "SAMPLE_TOPK_TOPP"},
+    {"alien_sample_topk0_f32", "SAMPLE_TOPK_TOPP"}, {"alien_sample_topk0_bf16", "SAMPLE_TOPK_TOPP"},
+    {"alien_sample_general_f32", "SAMPLE_TOPK_TOPP(general)"},
+    {"alien_sample_general_bf16", "SAMPLE_TOPK_TOPP(general)"},
+    {"alien_sample_tp1_f32", "SAMPLE_TOPK_TOPP(tp1)"}, {"alien_sample_tp1_bf16", "SAMPLE_TOPK_TOPP(tp1)"},
+    {"alien_sample_tp2_f32", "SAMPLE_TOPK_TOPP(tp2)"}, {"alien_sample_tp2_bf16", "SAMPLE_TOPK_TOPP(tp2)"},
+    {"alien_sample_tp4_f32", "SAMPLE_TOPK_TOPP(tp4)"}, {"alien_sample_tp4_bf16", "SAMPLE_TOPK_TOPP(tp4)"},
+    {"alien_swiglu_fwd_v_f32", "SWIGLU_SPLIT_FWD"}, {"alien_swiglu_fwd_v_bf16", "SWIGLU_SPLIT_FWD"},
+    {"alien_swiglu_bwd_v_f32", "SWIGLU_SPLIT_BWD"}, {"alien_swiglu_bwd_v_bf16", "SWIGLU_SPLIT_BWD"},
+    {"alien_swiglu_fwd_s", "SWIGLU_SPLIT_FWD"}, {"alien_swiglu_bwd_s", "SWIGLU_SPLIT_BWD"}
+};
 
 static const char *rt_smp_err_msg(int64_t rc) {
     static const char *const msgs[20] = {
@@ -174,6 +164,25 @@ static const char *rt_smp_err_msg(int64_t rc) {
 }
 #endif /* ALIEN_ML_HAVE_W4B_LEAVES */
 
+static inline void rt_smp_pack_slot(W4bSmpSlot *d, const RtSlot *s) {
+    if (s && s->is_cuda && s->dev_ptr) {
+        d->present = 1u; d->dtype = (uint32_t)s->dtype;
+        d->esz = (uint32_t)rt_dtype_size(s->dtype); d->pad = 0u;
+        d->numel = s->numel; d->dev_ptr = (uint64_t)s->dev_ptr;
+    } else {
+        memset(d, 0, sizeof(*d));
+    }
+}
+
+/* Clears what the leaves may read and a verb may leave unset: SwiGLU forward has no dout, and probs and ids are
+ * optional. Launch inputs are set by rt_smp_exec. */
+static inline void rt_smp_req_init(W4bSmpReq *rq, uint32_t op) {
+    memset(rq, 0, offsetof(W4bSmpReq, slots));
+    rq->op = op;
+    rq->slots[1].present = rq->slots[3].present = rq->slots[4].present = 0u;
+    rq->slots[1].dev_ptr = rq->slots[3].dev_ptr = rq->slots[4].dev_ptr = 0u;
+}
+
 static inline void rt_cuda_sampling_teardown(void *vst) {
     RtState *st = (RtState *)vst;
     RtCudaSamplingCtx *cx = (RtCudaSamplingCtx *)st->cu.sampling;
@@ -199,8 +208,13 @@ static inline void rt_cuda_sampling_teardown(void *vst) {
 }
 
 static bool rt_smp_fail(char *errcode, const char *code, char *errbuf, size_t errsz, const char *msg) {
-    if (errcode) snprintf(errcode, 64, "%s", code);
-    if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s", msg);
+    size_t n = strnlen(msg, errsz);
+    if (errcode) strcpy(errcode, code);
+    if (errbuf && errsz > 0) {
+        n -= n == errsz;
+        memcpy(errbuf, msg, n);
+        errbuf[n] = '\0';
+    }
     return false;
 }
 
@@ -225,36 +239,14 @@ static RtCudaSamplingCtx *rt_cuda_ensure_sampling(RtState *st, char *errcode, ch
     CUresult r = st->cu.cuModuleLoadDataEx(&cx->mod, RT_CUDA_SAMPLING_PTX, 0, NULL, NULL);
     if (r != CUDA_SUCCESS || !cx->mod) {
         free(cx);
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleLoadDataEx(sampling) failed: %d", r);
+        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuModuleLoadDataEx(sampling) failed: %d", r);
         return NULL;
     }
-    static const char *const names[] = {
-        "alien_sample_zero_u32",
-        "alien_sample_argmax_f32", "alien_sample_argmax_bf16",
-        "alien_sample_rep_penalty_f32", "alien_sample_rep_penalty_bf16",
-        "alien_sample_topk_f32", "alien_sample_topk_bf16",
-        "alien_sample_topk0_f32", "alien_sample_topk0_bf16",
-        "alien_sample_general_f32", "alien_sample_general_bf16",
-        "alien_sample_tp1_f32", "alien_sample_tp1_bf16", "alien_sample_tp2_f32", "alien_sample_tp2_bf16",
-        "alien_sample_tp4_f32", "alien_sample_tp4_bf16",
-        "alien_swiglu_fwd_v_f32", "alien_swiglu_fwd_v_bf16",
-        "alien_swiglu_bwd_v_f32", "alien_swiglu_bwd_v_bf16",
-        "alien_swiglu_fwd_s", "alien_swiglu_bwd_s"
-    };
-    CUfunction *slots[] = {
-        &cx->fn_zero, &cx->fn_argmax[0], &cx->fn_argmax[1], &cx->fn_rep[0], &cx->fn_rep[1],
-        &cx->fn_topk[0], &cx->fn_topk[1], &cx->fn_topk0[0], &cx->fn_topk0[1], &cx->fn_general[0], &cx->fn_general[1],
-        &cx->fn_tp1[0], &cx->fn_tp1[1], &cx->fn_tp2[0], &cx->fn_tp2[1], &cx->fn_tp4[0], &cx->fn_tp4[1],
-        &cx->fn_swf_v[0], &cx->fn_swf_v[1], &cx->fn_swb_v[0], &cx->fn_swb_v[1],
-        &cx->fn_swf_s, &cx->fn_swb_s
-    };
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-        if (st->cu.cuModuleGetFunction(slots[i], cx->mod, names[i]) != CUDA_SUCCESS) {
+    for (int i = 0; i < SMP_NKERNELS; ++i) {
+        if (st->cu.cuModuleGetFunction(&cx->fn[i], cx->mod, RT_SMP_KERNELS[i].kernel) != CUDA_SUCCESS) {
             st->cu.cuModuleUnload(cx->mod);
             free(cx);
-            if (errcode) strcpy(errcode, "ERR_CUDA");
-            if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuModuleGetFunction(%s) failed", names[i]);
+            rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "cuModuleGetFunction(%s) failed", RT_SMP_KERNELS[i].kernel);
             return NULL;
         }
     }
@@ -267,11 +259,7 @@ static RtCudaSamplingCtx *rt_cuda_ensure_sampling(RtState *st, char *errcode, ch
 static bool rt_smp_launch(RtState *st, CUfunction fn, unsigned gx, unsigned gy, unsigned bx,
                           void **params, const char *what, char *errcode, char *errbuf, size_t errsz) {
     CUresult r = st->cu.cuLaunchKernel(fn, gx, gy, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) {
-        if (errcode) strcpy(errcode, "ERR_CUDA");
-        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s launch failed: %d", what, r);
-        return false;
-    }
+    if (r != CUDA_SUCCESS) return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "%s launch failed: %d", what, r);
     st->cuda_launches++;
     return true;
 }
@@ -292,6 +280,13 @@ static bool rt_smp_grave_reserve(RtCudaSamplingCtx *cx, int extra) {
     cx->grave_uses = nu;
     cx->cap_grave = nc;
     return true;
+}
+
+/* Parks one retired block until no live graph can replay it; the caller has reserved the entry. */
+static void rt_smp_bury(RtCudaSamplingCtx *cx, const RtSmpWorkspace *w, CUdeviceptr p) {
+    if (!p) return;
+    cx->grave_uses[cx->n_grave] = w->uses;
+    cx->grave[cx->n_grave++] = p;
 }
 
 static bool rt_smp_stream_live(RtState *st, CUstream s) {
@@ -321,7 +316,7 @@ static bool rt_smp_alloc_zero(RtState *st, RtCudaSamplingCtx *cx, size_t nb, CUd
         return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling cuMemAlloc failed");
     uint64_t nwords = (uint64_t)(nb / 4);
     void *params[2] = { &p, &nwords };
-    if (!rt_smp_launch(st, cx->fn_zero, (unsigned)((nwords + 255u) / 256u), 1u, 256u, params,
+    if (!rt_smp_launch(st, cx->fn[0], (unsigned)((nwords + 255u) / 256u), 1u, 256u, params,
                        what, errcode, errbuf, errsz)) {
         st->cu.cuMemFree_v2(p);
         return false;
@@ -330,7 +325,7 @@ static bool rt_smp_alloc_zero(RtState *st, RtCudaSamplingCtx *cx, size_t nb, CUd
     return true;
 }
 
-static bool rt_smp_ws_reserve(RtState *st, RtCudaSamplingCtx *cx, size_t dyn, CUdeviceptr *ws_out,
+static bool rt_smp_ws_reserve(RtState *st, RtCudaSamplingCtx *cx, size_t dyn, RtSmpWorkspace **out,
                               char *errcode, char *errbuf, size_t errsz) {
     size_t need = SMP_WS_DYN + dyn;
     int gid = st->cu.capturing_gid;
@@ -350,24 +345,27 @@ static bool rt_smp_ws_reserve(RtState *st, RtCudaSamplingCtx *cx, size_t dyn, CU
             cx->grave_uses[i] = cx->grave_uses[cx->n_grave];
         }
     }
+    /* Slots fill in order and stay used, so the leaf never picks one after the first unused slot. */
     W4bSmpWsEnt ents[SMP_WS_SLOTS];
-    for (int i = 0; i < SMP_WS_SLOTS; ++i) {
-        RtSmpWorkspace *e = &cx->wss[i];
-        uint32_t fl = (e->used ? 1u : 0u) | (e->captured ? 2u : 0u) |
-                      ((e->captured && rt_smp_graph_uses_live(st, e->uses)) ? 4u : 0u) |
-                      ((e->used && rt_smp_stream_live(st, e->stream)) ? 8u : 0u);
+    int n_ents = SMP_WS_SLOTS;
+    for (int i = 0; i < n_ents; ++i) {
+        const RtSmpWorkspace *e = &cx->wss[i];
+        if (!e->used) { ents[i] = (W4bSmpWsEnt){0}; n_ents = i + 1; break; }
+        uint32_t fl = 1u | (e->captured ? 2u : 0u) | ((e->captured && rt_smp_graph_uses_live(st, e->uses)) ? 4u : 0u) |
+                      (rt_smp_stream_live(st, e->stream) ? 8u : 0u);
         ents[i] = (W4bSmpWsEnt){ fl, e->tpz ? 1u : 0u, (uint64_t)(uintptr_t)e->stream, (uint64_t)e->ws, e->ws_bytes };
     }
-    W4bSmpWsIo io = { SMP_WS_SLOTS, st->cu.is_capturing ? 1u : 0u, (uint64_t)(uintptr_t)st->cu.stream, need, 0, -1, 0, 0 };
-    int64_t act = w4b_smp_ws_pick((const uint8_t *)ents, (int64_t)sizeof(ents), (uint8_t *)&io, (int64_t)sizeof(io));
-    for (int i = 0; i < SMP_WS_SLOTS; ++i) {
+    W4bSmpWsIo io = { (uint32_t)n_ents, st->cu.is_capturing ? 1u : 0u, (uint64_t)(uintptr_t)st->cu.stream, need, 0, -1, 0, 0 };
+    int64_t act = w4b_smp_ws_pick((const uint8_t *)ents, n_ents * (int64_t)sizeof(ents[0]), (uint8_t *)&io, (int64_t)sizeof(io));
+    for (int i = 0; i < n_ents; ++i) {
         if ((io.clear_cap_mask >> i) & 1ULL) { cx->wss[i].captured = false; cx->wss[i].uses = (struct RtSmpGraphUses){0}; }
     }
     if (act == -1) return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
                                       "sampling workspace must grow: run the op once eagerly on this stream at this shape before CUDA Graph capture");
-    if (act < 0 || io.slot_idx < 0 || io.slot_idx >= SMP_WS_SLOTS)
+    if (act < 0 || io.slot_idx < 0 || io.slot_idx >= n_ents)
         return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling workspace table full");
     RtSmpWorkspace *w = &cx->wss[io.slot_idx];
+    *out = w;
     if (act == 0) {
         if (st->cu.is_capturing) {
             w->captured = true;
@@ -378,18 +376,15 @@ static bool rt_smp_ws_reserve(RtState *st, RtCudaSamplingCtx *cx, size_t dyn, CU
                 w->uses.last = cg->cap_seq;
             }
         }
-        *ws_out = w->ws;
         return true;
     }
-    if (act == 1) { w->used = true; w->stream = st->cu.stream; *ws_out = w->ws; return true; }
+    if (act == 1) { w->used = true; w->stream = st->cu.stream; return true; }
     if (act == 3) {
         if (!rt_smp_grave_reserve(cx, 2))
             return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling graveyard alloc failed");
-        if (w->ws) { cx->grave_uses[cx->n_grave] = w->uses; cx->grave[cx->n_grave++] = w->ws; }
-        if (w->tpz && cx->n_grave < cx->cap_grave) {
-            cx->grave_uses[cx->n_grave] = w->uses; cx->grave[cx->n_grave++] = w->tpz;
-            w->tpz = 0; w->tpz_bytes = 0; w->tpz_rows = 0;
-        }
+        rt_smp_bury(cx, w, w->ws);
+        rt_smp_bury(cx, w, w->tpz);
+        w->tpz = 0; w->tpz_bytes = 0; w->tpz_rows = 0;
         w->ws = 0; w->ws_bytes = 0; w->captured = false; w->uses = (struct RtSmpGraphUses){0};
     }
     w->used = true;
@@ -399,22 +394,17 @@ static bool rt_smp_ws_reserve(RtState *st, RtCudaSamplingCtx *cx, size_t dyn, CU
     CUdeviceptr p = 0;
     if (!rt_smp_alloc_zero(st, cx, (size_t)io.alloc_bytes, &p, "sampling workspace zero", errcode, errbuf, errsz))
         return false;
-    if (w->ws) { cx->grave_uses[cx->n_grave] = w->uses; cx->grave[cx->n_grave++] = w->ws; }
+    rt_smp_bury(cx, w, w->ws);
     w->ws = p;
     w->ws_bytes = (size_t)io.alloc_bytes;
     if (!w->tpz) { w->captured = false; w->uses = (struct RtSmpGraphUses){0}; }
-    *ws_out = p;
     return true;
 }
 
-static bool rt_smp_tpz_reserve(RtState *st, RtCudaSamplingCtx *cx, int32_t B, CUdeviceptr *tpz_out, int32_t *rows_out,
+static bool rt_smp_tpz_reserve(RtState *st, RtCudaSamplingCtx *cx, RtSmpWorkspace *w, int32_t B,
                                char *errcode, char *errbuf, size_t errsz) {
-    RtSmpWorkspace *w = NULL;
-    for (int i = 0; i < SMP_WS_SLOTS && !w; ++i)
-        if (cx->wss[i].used && cx->wss[i].stream == st->cu.stream) w = &cx->wss[i];
-    if (!w) return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "sampling workspace slot missing");
     int64_t pr = w4b_smp_tpz_plan(w->tpz ? 1 : 0, w->tpz_rows, B, st->cu.is_capturing ? 1 : 0);
-    if (pr == 0) { *tpz_out = w->tpz; *rows_out = w->tpz_rows; return true; }
+    if (pr == 0) return true;
     if (pr < 0) return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz,
                                    "sampling workspace must grow: run the op once eagerly on this stream at this shape before CUDA Graph capture");
     int32_t rows = (int32_t)(pr >> 32);
@@ -423,9 +413,48 @@ static bool rt_smp_tpz_reserve(RtState *st, RtCudaSamplingCtx *cx, int32_t B, CU
         return rt_smp_fail(errcode, "ERR_OOM", errbuf, errsz, "sampling graveyard alloc failed");
     CUdeviceptr p = 0;
     if (!rt_smp_alloc_zero(st, cx, nb, &p, "sampling top-p state zero", errcode, errbuf, errsz)) return false;
-    if (w->tpz) { cx->grave_uses[cx->n_grave] = w->uses; cx->grave[cx->n_grave++] = w->tpz; }
+    rt_smp_bury(cx, w, w->tpz);
     w->tpz = p; w->tpz_bytes = nb; w->tpz_rows = rows;
-    *tpz_out = p; *rows_out = rows;
+    return true;
+}
+
+/* Plans a request, reserves its scratch and runs the launches the leaf lays out. Temperature errors come before
+ * the module loads. */
+static bool rt_smp_exec(RtState *st, W4bSmpReq *rq, char *errcode, char *errbuf, size_t errsz) {
+    W4bSmpPlan pl;
+    pl.subflags = 0u;
+    int64_t rc;
+    if ((rq->flags & 3u) && (rq->flags & 26u)) { /* A bad temperature is reported before the module loads. */
+        rc = w4b_smp_plan_op((const uint8_t *)rq, (int64_t)sizeof(*rq), (uint8_t *)&pl, (int64_t)sizeof(pl));
+        return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, rt_smp_err_msg(rc));
+    }
+    RtCudaSamplingCtx *cx = rt_cuda_ensure_sampling(st, errcode, errbuf, errsz);
+    if (!cx) return false;
+    rc = w4b_smp_plan_op((const uint8_t *)rq, (int64_t)sizeof(*rq), (uint8_t *)&pl, (int64_t)sizeof(pl));
+    if (rc != 0) return rc > 0 || rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, rt_smp_err_msg(rc));
+    if (rq->op <= 1u) {
+        RtSmpWorkspace *w = NULL;
+        if (!rt_smp_ws_reserve(st, cx, (size_t)pl.dyn, &w, errcode, errbuf, errsz) ||
+            ((pl.subflags & 4u) && !rt_smp_tpz_reserve(st, cx, w, (int32_t)rq->p[0], errcode, errbuf, errsz)))
+            return false;
+        rq->ws = (uint64_t)w->ws;
+        rq->tpz = (uint64_t)w->tpz;
+        rq->tpz_rows = w->tpz_rows;
+        if (rq->op == 1u && !(rq->flags & 1u)) rq->cexp = (float)(1.4426950408889634 / (double)rq->f[1]);
+    }
+    W4bSmpLaunch run[4];
+    int64_t span = w4b_smp_launches((const uint8_t *)rq, (int64_t)sizeof(*rq), (const uint8_t *)&pl,
+                                    (int64_t)sizeof(pl), (uint8_t *)run, (int64_t)sizeof(run));
+    if (span <= 0) return rt_smp_fail(errcode, "ERR_INTERNAL", errbuf, errsz, "sampling launch layout failed");
+    W4bSmpLaunch *l = &run[span >> 4];
+    for (int64_t left = span & 15; left > 0; --left, ++l) {
+        void *params[23]; /* All 23 cells: a fixed multiple of 4 vectorizes, which is cheaper than l->n. */
+        uint64_t *cell = l->cell;
+        for (int j = 0; j < 20; ++j) params[j] = cell++;
+        for (int j = 20; j < 23; ++j) params[j] = &l->cell[j];
+        if (!rt_smp_launch(st, cx->fn[l->fn], l->gx, l->gy, l->bx, params,
+                           RT_SMP_KERNELS[l->fn].label, errcode, errbuf, errsz)) return false;
+    }
     return true;
 }
 #endif /* ALIEN_ML_HAVE_W4B_LEAVES */
@@ -457,155 +486,13 @@ static bool rt_sampling_argmax(RtState *st, RtSlot *x, RtSlot *out, int32_t B, i
     (void)st; (void)x; (void)out; (void)B; (void)V;
     return rt_smp_fail(errcode, "ERR_NO_CUDA", errbuf, errsz, "sampling requires -DALIEN_ML_HAVE_W4B_LEAVES");
 #else
-    RtCudaSamplingCtx *cx = rt_cuda_ensure_sampling(st, errcode, errbuf, errsz);
-    if (!cx) return false;
-    W4bSmpReq req = {0};
-    W4bSmpPlan pl = {0};
-    req.op = 0u; req.p0 = B; req.p1 = V;
-    rt_smp_pack_slot(&req.slots[0], x);
-    rt_smp_pack_slot(&req.slots[1], out);
-    int64_t rc = w4b_smp_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&pl, (int64_t)sizeof(pl));
-    if (rc < 0) return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, rt_smp_err_msg(rc));
-    CUdeviceptr ws = 0;
-    if (!rt_smp_ws_reserve(st, cx, 0, &ws, errcode, errbuf, errsz)) return false;
-    CUdeviceptr px = x->dev_ptr, po = out->dev_ptr, pbest = ws + SMP_WS_ARGMAX_BEST, pcnt = ws + SMP_WS_ARGMAX_CNT;
-    int32_t L = pl.l, C = pl.c;
-    void *params[7] = { &px, &po, &pbest, &pcnt, &V, &L, &C };
-    return rt_smp_launch(st, cx->fn_argmax[pl.dti], pl.gx, pl.gy, 256u, params, "SAMPLE_ARGMAX", errcode, errbuf, errsz);
-#endif
-}
-
-static bool rt_sampling_topk_topp(RtState *st, RtSlot *x, RtSlot *out, RtSlot *step,
-                                  int32_t B, int32_t V, int32_t top_k, float top_p, float temperature,
-                                  uint64_t seed, int32_t advance, RtSlot *probs, RtSlot *ids,
-                                  char *errcode, char *errbuf, size_t errsz) {
-#ifndef ALIEN_ML_HAVE_W4B_LEAVES
-    (void)st; (void)x; (void)out; (void)step; (void)B; (void)V; (void)top_k; (void)top_p;
-    (void)temperature; (void)seed; (void)advance; (void)probs; (void)ids;
-    return rt_smp_fail(errcode, "ERR_NO_CUDA", errbuf, errsz, "sampling requires -DALIEN_ML_HAVE_W4B_LEAVES");
-#else
-    bool nonfin = !isfinite(temperature);
-    bool greedy = !nonfin && (!(temperature > 0.0f) || !(1.4426950408889634 / (double)temperature < (double)FLT_MAX));
-    W4bSmpReq req = {0};
-    W4bSmpPlan pl = {0};
-    req.op = 1u;
-    req.flags = (greedy ? 1u : 0u) | (nonfin ? 2u : 0u) | (advance ? 4u : 0u) |
-                (probs ? 8u : 0u) | (ids ? 16u : 0u);
-    req.p0 = B; req.p1 = V; req.p2 = top_k;
-    req.f0 = rt_smp_f32_bits(top_p);
-    rt_smp_pack_slot(&req.slots[0], x); rt_smp_pack_slot(&req.slots[1], out);
-    rt_smp_pack_slot(&req.slots[2], step); rt_smp_pack_slot(&req.slots[3], probs);
-    rt_smp_pack_slot(&req.slots[4], ids);
-    /* Temperature validity runs before ensuring the CUDA module, preserving original error precedence. */
-    if (nonfin || (greedy && (probs || ids))) {
-        int64_t rc0 = w4b_smp_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&pl, (int64_t)sizeof(pl));
-        return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, rt_smp_err_msg(rc0));
-    }
-    if (greedy) return rt_sampling_argmax(st, x, out, B, V, errcode, errbuf, errsz);
-    RtCudaSamplingCtx *cx = rt_cuda_ensure_sampling(st, errcode, errbuf, errsz);
-    if (!cx) return false;
-    int64_t rc = w4b_smp_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&pl, (int64_t)sizeof(pl));
-    if (rc < 0) return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, rt_smp_err_msg(rc));
-    bool t0 = (pl.subflags & 2u) != 0u, tp = (pl.subflags & 4u) != 0u;
-    CUdeviceptr ws = 0, tpz = 0;
-    int32_t tpz_rows = 0;
-    if (!rt_smp_ws_reserve(st, cx, (size_t)pl.dyn, &ws, errcode, errbuf, errsz)) return false;
-    if (tp && !rt_smp_tpz_reserve(st, cx, B, &tpz, &tpz_rows, errcode, errbuf, errsz)) return false;
-    float cexp = (float)(1.4426950408889634 / (double)temperature);
-    uint32_t seedlo = (uint32_t)(seed & 0xFFFFFFFFu), seedhi = (uint32_t)(seed >> 32);
-    int32_t adv = advance ? 1 : 0, mode = pl.mode, K = pl.k, C = pl.c, L = pl.l, C2 = pl.c2, L2 = pl.l2;
-    CUdeviceptr px = x->dev_ptr, po = out->dev_ptr, ps = step->dev_ptr;
-    CUdeviceptr pdone_fast = ws + SMP_WS_DONE, pdone_gen = ws + SMP_WS_DONE + 4, pflag = ws + SMP_WS_FLAG;
-    if (mode >= 0) {
-        CUdeviceptr pwk = ws + SMP_WS_DYN, pwi = pwk + pl.nk * 4u, pwm = pwk + pl.nk * 8u;
-        CUdeviceptr pcnt = ws + SMP_WS_TOPK_CNT, pfl = (mode == 1) ? pflag : 0;
-        CUdeviceptr ppr = probs ? probs->dev_ptr : 0, pid = ids ? ids->dev_ptr : 0;
-        int32_t fadv = (mode == 1) ? 0 : adv;
-        if (tp) {
-            CUdeviceptr pw0 = ws + SMP_WS_DYN, pwms = pw0 + pl.toff[0], pwkf = pw0 + pl.toff[1], pcum = pw0 + pl.toff[2];
-            CUdeviceptr pcc = pw0 + pl.toff[3], ppl = pw0 + pl.toff[4], psrt = pw0 + pl.toff[5], phc = tpz;
-            CUdeviceptr phm = phc + (size_t)tpz_rows * SMP_TP_NB * 4u;
-            void *p1[7] = { &px, &pwms, &pwkf, &V, &L, &C, &cexp };
-            void *p2[16] = { &px, &pwkf, &pwms, &phc, &phm, &pcum, &pcnt, &ppl, &psrt, &pcc, &V, &L2, &C2, &C, &top_p, &cexp };
-            void *p4[23] = { &px, &po, &ps, &pwms, &pdone_fast, &pfl, &ppr, &pid, &V, &C, &K, &top_p, &cexp, &seedlo, &seedhi,
-                             &B, &pwkf, &ppl, &psrt, &pcc, &pcum, &L2, &C2 };
-            if (!rt_smp_launch(st, cx->fn_tp1[pl.dti], (unsigned)C, (unsigned)B, 256u, p1, "SAMPLE_TOPK_TOPP(tp1)", errcode, errbuf, errsz) ||
-                !rt_smp_launch(st, cx->fn_tp2[pl.dti], (unsigned)C2, (unsigned)B, 256u, p2, "SAMPLE_TOPK_TOPP(tp2)", errcode, errbuf, errsz) ||
-                !rt_smp_launch(st, cx->fn_tp4[pl.dti], (unsigned)B, 1u, 1024u, p4, "SAMPLE_TOPK_TOPP(tp4)", errcode, errbuf, errsz))
-                return false;
-        } else {
-            void *params[22] = { &px, &po, &ps, &pwk, &pwi, &pwm, &pcnt, &pdone_fast, &pfl, &ppr, &pid,
-                                 &V, &L, &C, &K, &mode, &top_p, &cexp, &seedlo, &seedhi, &fadv, &B };
-            if (!rt_smp_launch(st, t0 ? cx->fn_topk0[pl.dti] : cx->fn_topk[pl.dti], (unsigned)C, (unsigned)B, 256u, params,
-                               "SAMPLE_TOPK_TOPP", errcode, errbuf, errsz)) return false;
-        }
-        if (mode != 1) return true;
-    }
-    CUdeviceptr pfl = (mode == 1) ? pflag : 0;
-    int32_t gk = pl.keff, segsh = pl.segsh;
-    void *params[14] = { &px, &po, &ps, &pfl, &pdone_gen, &V, &gk, &top_p, &cexp, &seedlo, &seedhi, &adv, &B, &segsh };
-    return rt_smp_launch(st, cx->fn_general[pl.dti], (unsigned)B, 1u, 512u, params, "SAMPLE_TOPK_TOPP(general)", errcode, errbuf, errsz);
-#endif
-}
-
-static bool rt_sampling_rep_penalty(RtState *st, RtSlot *x, RtSlot *hist, int32_t B, int32_t V, int32_t H,
-                                    float rep, float presence, float frequency,
-                                    char *errcode, char *errbuf, size_t errsz) {
-#ifndef ALIEN_ML_HAVE_W4B_LEAVES
-    (void)st; (void)x; (void)hist; (void)B; (void)V; (void)H; (void)rep; (void)presence; (void)frequency;
-    return rt_smp_fail(errcode, "ERR_NO_CUDA", errbuf, errsz, "sampling requires -DALIEN_ML_HAVE_W4B_LEAVES");
-#else
-    RtCudaSamplingCtx *cx = rt_cuda_ensure_sampling(st, errcode, errbuf, errsz);
-    if (!cx) return false;
-    W4bSmpReq req = {0};
-    W4bSmpPlan pl = {0};
-    req.op = 2u; req.p0 = B; req.p1 = V; req.p2 = H;
-    req.f0 = rt_smp_f32_bits(rep); req.f1 = rt_smp_f32_bits(presence); req.f2 = rt_smp_f32_bits(frequency);
-    rt_smp_pack_slot(&req.slots[0], x); rt_smp_pack_slot(&req.slots[1], hist);
-    int64_t rc = w4b_smp_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&pl, (int64_t)sizeof(pl));
-    if (rc < 0) return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, rt_smp_err_msg(rc));
-    if (rc > 0) return true;
-    int dti = pl.dti;
-    unsigned gx = pl.gx, gy = pl.gy;
-    CUdeviceptr px = x->dev_ptr, ph = hist->dev_ptr;
-    void *params[7] = { &px, &ph, &V, &H, &rep, &presence, &frequency };
-    return rt_smp_launch(st, cx->fn_rep[dti], gx, gy, 256u, params, "SAMPLE_REP_PENALTY", errcode, errbuf, errsz);
-#endif
-}
-
-static bool rt_sampling_swiglu(RtState *st, bool bwd, RtSlot *gu, RtSlot *dout, RtSlot *out,
-                               int32_t M, int32_t H, int32_t layout,
-                               char *errcode, char *errbuf, size_t errsz) {
-#ifndef ALIEN_ML_HAVE_W4B_LEAVES
-    (void)st; (void)bwd; (void)gu; (void)dout; (void)out; (void)M; (void)H; (void)layout;
-    return rt_smp_fail(errcode, "ERR_NO_CUDA", errbuf, errsz, "sampling requires -DALIEN_ML_HAVE_W4B_LEAVES");
-#else
-    RtCudaSamplingCtx *cx = rt_cuda_ensure_sampling(st, errcode, errbuf, errsz);
-    if (!cx) return false;
-    W4bSmpReq req = {0};
-    W4bSmpPlan pl = {0};
-    req.op = bwd ? 4u : 3u; req.p0 = M; req.p1 = H; req.p2 = layout;
-    rt_smp_pack_slot(&req.slots[0], gu);
-    rt_smp_pack_slot(&req.slots[1], bwd ? dout : NULL);
-    rt_smp_pack_slot(&req.slots[2], out);
-    int64_t rc = w4b_smp_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&pl, (int64_t)sizeof(pl));
-    if (rc < 0) return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, rt_smp_err_msg(rc));
-    CUdeviceptr pg = gu->dev_ptr, pd = bwd ? dout->dev_ptr : 0, po = out->dev_ptr;
-    if (pl.subflags & 8u) {
-        if (bwd) {
-            void *params[6] = { &pg, &pd, &po, &M, &H, &layout };
-            return rt_smp_launch(st, cx->fn_swb_v[pl.dti], pl.gx, pl.gy, 256u, params, "SWIGLU_SPLIT_BWD", errcode, errbuf, errsz);
-        }
-        void *params[5] = { &pg, &po, &M, &H, &layout };
-        return rt_smp_launch(st, cx->fn_swf_v[pl.dti], pl.gx, pl.gy, 256u, params, "SWIGLU_SPLIT_FWD", errcode, errbuf, errsz);
-    }
-    int32_t isbf = pl.dti;
-    if (bwd) {
-        void *params[7] = { &pg, &pd, &po, &M, &H, &layout, &isbf };
-        return rt_smp_launch(st, cx->fn_swb_s, pl.gx, pl.gy, 256u, params, "SWIGLU_SPLIT_BWD", errcode, errbuf, errsz);
-    }
-    void *params[6] = { &pg, &po, &M, &H, &layout, &isbf };
-    return rt_smp_launch(st, cx->fn_swf_s, pl.gx, pl.gy, 256u, params, "SWIGLU_SPLIT_FWD", errcode, errbuf, errsz);
+    W4bSmpReq rq;
+    rt_smp_req_init(&rq, 0u);
+    rq.p[0] = B;
+    rq.p[1] = V;
+    rt_smp_pack_slot(&rq.slots[0], x);
+    rt_smp_pack_slot(&rq.slots[1], out);
+    return rt_smp_exec(st, &rq, errcode, errbuf, errsz);
 #endif
 }
 
@@ -634,68 +521,101 @@ static RtSlot *rt_smp_slot(RtState *st, const char *tok) {
     return rt_lookup_handle(st, h);
 }
 
+/* Packs n handle tokens into the request slots from slot `at`. */
+static inline void rt_smp_req_slots(RtState *st, W4bSmpReq *rq, char **toks, int at, int n) {
+    for (int i = 0; i < n; ++i) rt_smp_pack_slot(&rq->slots[at + i], rt_smp_slot(st, toks[i]));
+}
+
+/* Inlined, so each literal is copied at a known length. */
+static inline __attribute__((always_inline)) int rt_smp_reject(char *errcode, char *errbuf, size_t errsz,
+                                                              const char *code, const char *msg) {
+    const size_t n = strlen(msg);
+    if (n < errsz) {
+        strcpy(errcode, code);
+        memcpy(errbuf, msg, n + 1);
+    } else {
+        (void)rt_smp_fail(errcode, code, errbuf, errsz, msg);
+    }
+    return -1;
+}
+
+/* Request op of a verb: 0..4, -1 for an unknown one with our prefix, -2 for any other. The most common verb is compared
+ * first. The letters of the prefix are tested in place, so other verbs make at most one library call. */
+static int rt_smp_verb_op(const char *verb) {
+    if (verb[0] != 'S') return -2;
+    if (verb[1] == 'W') {
+        if (strncmp(verb, "SWIGLU_SPLIT_", 13) != 0) return -2;
+        return strcmp(verb + 13, "FWD") == 0 ? 3 : strcmp(verb + 13, "BWD") == 0 ? 4 : -1;
+    }
+    if (verb[1] != 'A' || verb[2] != 'M') return -2;
+    if (strcmp(verb, "SAMPLE_ARGMAX") == 0) return 0;
+    if (verb[3] != 'P' || verb[4] != 'L' || verb[5] != 'E' || verb[6] != '_') return -2;
+    if (verb[7] == 'T') return strcmp(verb + 7, "TOPK_TOPP") == 0 ? 1 : -1;
+    return verb[7] == 'R' && strcmp(verb + 7, "REP_PENALTY") == 0 ? 2 : -1;
+}
+
 static int rt_cuda_sampling_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                          char *payload, size_t payload_sz,
                                          char *errcode, char *errbuf, size_t errsz) {
     (void)payload_sz;
-    if (strncmp(verb, "SAMPLE_", 7) != 0 && strncmp(verb, "SWIGLU_SPLIT_", 13) != 0) return 0;
+    const int op = rt_smp_verb_op(verb);
+    if (__builtin_expect(op == -2, 0)) return 0; /* Unhinted, clang rates the rest cold and stops inlining into it. */
     payload[0] = '\0';
-    if (strcmp(verb, "SAMPLE_ARGMAX") == 0) {
-        int B = 0, V = 0;
-        if (ntoks != 7 || !rt_parse_int(toks[5], &B) || !rt_parse_int(toks[6], &V)) {
-            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "SAMPLE_ARGMAX expects logits out B V"); return -1;
+    if (op < 0) return 0;
+    int v0 = 0, v1 = 0, v2 = 0, adv = 1;
+    float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f;
+    W4bSmpReq rq;
+    if (op == 0) {
+        if (ntoks != 7 || !rt_parse_int(toks[5], &v0) || !rt_parse_int(toks[6], &v1))
+            return rt_smp_reject(errcode, errbuf, errsz, "ERR_PARSE", "SAMPLE_ARGMAX expects logits out B V");
+        rt_smp_req_init(&rq, 0u);
+        rt_smp_req_slots(st, &rq, toks + 3, 0, 2);
+    } else if (op == 1) {
+        if ((ntoks != 13 && ntoks != 15) || !rt_parse_int(toks[6], &v0) || !rt_parse_int(toks[7], &v1) ||
+            !rt_parse_int(toks[8], &v2) || !rt_smp_parse_f32(toks[9], &f0) || !rt_smp_parse_f32(toks[10], &f1) ||
+            !rt_smp_parse_seed(toks[11], &rq.seed) || !rt_parse_int(toks[12], &adv))
+            return rt_smp_reject(errcode, errbuf, errsz, "ERR_PARSE",
+                                "SAMPLE_TOPK_TOPP expects logits out step B V top_k top_p temperature seed advance [probs ids]");
+        const RtSlot *probs = ntoks == 15 ? rt_smp_slot(st, toks[13]) : NULL;
+        const RtSlot *ids = ntoks == 15 ? rt_smp_slot(st, toks[14]) : NULL;
+        if (ntoks == 15 && (!probs || !ids))
+            return rt_smp_reject(errcode, errbuf, errsz, "ERR_INVALID_ARG", "bad probs/ids handle");
+        const bool nonfin = !isfinite(f1);
+        const bool greedy = !nonfin && (!(f1 > 0.0f) || !(1.4426950408889634 / (double)f1 < (double)FLT_MAX));
+        rt_smp_req_init(&rq, 1u);
+        rq.flags = (greedy ? 1u : 0u) | (nonfin ? 2u : 0u) | (adv ? 4u : 0u) | (probs ? 24u : 0u);
+        rt_smp_req_slots(st, &rq, toks + 3, 0, 3);
+        if (probs) {
+            rt_smp_pack_slot(&rq.slots[3], probs);
+            rt_smp_pack_slot(&rq.slots[4], ids);
         }
-        return rt_sampling_argmax(st, rt_smp_slot(st, toks[3]), rt_smp_slot(st, toks[4]), B, V,
-                                  errcode, errbuf, errsz) ? 1 : -1;
+    } else if (op == 2) {
+        if (ntoks != 11 || !rt_parse_int(toks[5], &v0) || !rt_parse_int(toks[6], &v1) || !rt_parse_int(toks[7], &v2) ||
+            !rt_smp_parse_f32(toks[8], &f0) || !rt_smp_parse_f32(toks[9], &f1) || !rt_smp_parse_f32(toks[10], &f2))
+            return rt_smp_reject(errcode, errbuf, errsz, "ERR_PARSE",
+                                "SAMPLE_REP_PENALTY expects logits hist B V H repetition presence frequency");
+        rt_smp_req_init(&rq, 2u);
+        rt_smp_req_slots(st, &rq, toks + 3, 0, 2);
+    } else if (op == 3) {
+        if (ntoks != 8 || !rt_parse_int(toks[5], &v0) || !rt_parse_int(toks[6], &v1) || !rt_parse_int(toks[7], &v2))
+            return rt_smp_reject(errcode, errbuf, errsz, "ERR_PARSE", "SWIGLU_SPLIT_FWD expects gate_up out M H layout");
+        rt_smp_req_init(&rq, 3u); /* No dout: the output takes the same slot as the backward one. */
+        rt_smp_req_slots(st, &rq, toks + 3, 0, 1);
+        rt_smp_req_slots(st, &rq, toks + 4, 2, 1);
+    } else {
+        if (ntoks != 9 || !rt_parse_int(toks[6], &v0) || !rt_parse_int(toks[7], &v1) || !rt_parse_int(toks[8], &v2))
+            return rt_smp_reject(errcode, errbuf, errsz, "ERR_PARSE", "SWIGLU_SPLIT_BWD expects gate_up dout dgate_up M H layout");
+        rt_smp_req_init(&rq, 4u);
+        rt_smp_req_slots(st, &rq, toks + 3, 0, 3);
     }
-    if (strcmp(verb, "SAMPLE_TOPK_TOPP") == 0) {
-        int B = 0, V = 0, k = 0, adv = 1;
-        float p = 1.0f, temp = 1.0f;
-        uint64_t seed = 0;
-        if ((ntoks != 13 && ntoks != 15) || !rt_parse_int(toks[6], &B) || !rt_parse_int(toks[7], &V) ||
-            !rt_parse_int(toks[8], &k) || !rt_smp_parse_f32(toks[9], &p) || !rt_smp_parse_f32(toks[10], &temp) ||
-            !rt_smp_parse_seed(toks[11], &seed) || !rt_parse_int(toks[12], &adv)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SAMPLE_TOPK_TOPP expects logits out step B V top_k top_p temperature seed advance [probs ids]");
-            return -1;
-        }
-        RtSlot *pr = NULL, *id = NULL;
-        if (ntoks == 15) {
-            pr = rt_smp_slot(st, toks[13]); id = rt_smp_slot(st, toks[14]);
-            if (!pr || !id) { strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "bad probs/ids handle"); return -1; }
-        }
-        return rt_sampling_topk_topp(st, rt_smp_slot(st, toks[3]), rt_smp_slot(st, toks[4]), rt_smp_slot(st, toks[5]),
-                                     B, V, k, p, temp, seed, adv, pr, id, errcode, errbuf, errsz) ? 1 : -1;
-    }
-    if (strcmp(verb, "SAMPLE_REP_PENALTY") == 0) {
-        int B = 0, V = 0, H = 0;
-        float rep = 1.0f, pres = 0.0f, freq = 0.0f;
-        if (ntoks != 11 || !rt_parse_int(toks[5], &B) || !rt_parse_int(toks[6], &V) || !rt_parse_int(toks[7], &H) ||
-            !rt_smp_parse_f32(toks[8], &rep) || !rt_smp_parse_f32(toks[9], &pres) || !rt_smp_parse_f32(toks[10], &freq)) {
-            strcpy(errcode, "ERR_PARSE");
-            snprintf(errbuf, errsz, "SAMPLE_REP_PENALTY expects logits hist B V H repetition presence frequency");
-            return -1;
-        }
-        return rt_sampling_rep_penalty(st, rt_smp_slot(st, toks[3]), rt_smp_slot(st, toks[4]), B, V, H,
-                                       rep, pres, freq, errcode, errbuf, errsz) ? 1 : -1;
-    }
-    if (strcmp(verb, "SWIGLU_SPLIT_FWD") == 0) {
-        int M = 0, H = 0, layout = 0;
-        if (ntoks != 8 || !rt_parse_int(toks[5], &M) || !rt_parse_int(toks[6], &H) || !rt_parse_int(toks[7], &layout)) {
-            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "SWIGLU_SPLIT_FWD expects gate_up out M H layout"); return -1;
-        }
-        return rt_sampling_swiglu(st, false, rt_smp_slot(st, toks[3]), NULL, rt_smp_slot(st, toks[4]),
-                                  M, H, layout, errcode, errbuf, errsz) ? 1 : -1;
-    }
-    if (strcmp(verb, "SWIGLU_SPLIT_BWD") == 0) {
-        int M = 0, H = 0, layout = 0;
-        if (ntoks != 9 || !rt_parse_int(toks[6], &M) || !rt_parse_int(toks[7], &H) || !rt_parse_int(toks[8], &layout)) {
-            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "SWIGLU_SPLIT_BWD expects gate_up dout dgate_up M H layout"); return -1;
-        }
-        return rt_sampling_swiglu(st, true, rt_smp_slot(st, toks[3]), rt_smp_slot(st, toks[4]), rt_smp_slot(st, toks[5]),
-                                  M, H, layout, errcode, errbuf, errsz) ? 1 : -1;
-    }
-    return 0;
+    rq.p[0] = v0; rq.p[1] = v1; rq.p[2] = v2;
+    rq.f[0] = f0; rq.f[1] = f1; rq.f[2] = f2;
+#ifndef ALIEN_ML_HAVE_W4B_LEAVES
+    rt_smp_fail(errcode, "ERR_NO_CUDA", errbuf, errsz, "sampling requires -DALIEN_ML_HAVE_W4B_LEAVES");
+    return -1;
+#else
+    return rt_smp_exec(st, &rq, errcode, errbuf, errsz) ? 1 : -1;
+#endif
 }
 
 #endif /* ALIEN_ML_RT_CUDA_SAMPLING_H */
