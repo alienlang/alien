@@ -1,0 +1,31 @@
+;;; Lossless computed values for the geometry, UI, and rendering parity fixtures.
+(module gu_show
+  (import result :as res)
+  (export check bit ints must err finish)
+
+  ;; Normalize an actual predicate to an integer, never a success placeholder.
+  (def bit ((b bool)) -> i64 (if b 1 0))
+
+  ;; Copy all bytes of a computed pixel buffer to printable integer lanes.
+  (def- lanes ((v u8-vec) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i (len v)) (reverse acc) (lanes v (fx+ i 1) (cons (u8-vec-ref v i) acc))))
+
+  ;; Retain every channel and its position, not a lossy checksum.
+  (def ints ((v u8-vec)) -> (list i64) (lanes v 0 nil))
+
+  ;; Stop at the named assertion with the computed value, even on shared-target faults.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (cat name " = " (str got) "\n")
+      (error (cat "wrong " name ": " (str got) ", expected " (str want)))))
+
+  ;; Unwrap only a successful production result.
+  (def (must a) ((r (res/Result a str))) -> a
+    (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Keep actual refusal text; an unexpected success has a distinct value.
+  (def (err a) ((r (res/Result a str))) -> str
+    (match r ((res/Err e) e) ((res/Ok _) "unexpected success")))
+
+  ;; The harness requires the final complete line and a zero exit status.
+  (def finish ((text str)) -> i64 (!io !exec)
+    (progn (write-stdout text) (write-stdout "complete\n") 0)))

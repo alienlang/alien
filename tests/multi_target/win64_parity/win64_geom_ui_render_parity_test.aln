@@ -1,0 +1,72 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Geometry, UI color/bitmap typography, and bounded rich rendering parity.
+;;; Direct entry points not exercised by earlier parity fixtures: browser.web_v18_rrect,
+;;; touch_kit.kernel, os.ui_font, and browser.render_rich. Some are transitive dependencies
+;;; of earlier programs; this suite claims new assertions, not a new dependency closure.
+;;; Three pure integer/fixed-point programs compare independent Python-derived pins before
+;;; Linux -O1/-O2 and Win64 -O1/-O2 transcripts are compared byte for byte. No floating
+;;; tolerance is needed. Every check prints computed values, including every small-image
+;;; channel. Exact N/N+1 limits isolate command, pixel, span, row, column, layer, and geometry
+;;; rules. Single-rule refusals retain actual predicate bits, copy plans, buffers, or errors.
+;;; The landed harness owns compiler sharing, bounded run-files, exact system DLL validation,
+;;; a private Wine prefix, signal cleanup, all-build tampering checks, and fail-closed --no-skip.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity/win64_geom_ui_render_parity_test.aln [--no-skip]
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Keep the most expensive pure renderer first in the harness compiler queue.
+(def- programs () -> (list str) (list "render" "ui_color" "geometry"))
+
+;; The fixture import root contains only these programs and independent pins.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_geom_ui_render_parity")
+
+;; Run each build through harness-owned files, timeouts, and process-group tracking.
+(def- run-jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (cons (cons "ALIEN_POOL_MAX_WORKERS" nil) vars) 60 (h/file-of env b ".run")
+              (append runner (list (h/file-of env b ".exe"))))
+        (run-jobs env (cdr bs) vars runner)))))
+
+;; Require successful quiet execution, complete output, exact parity, and real comparator
+;; refusal of all five planted transcript changes for every build, not only the reference.
+(def- judge ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (r (car rs)) (out (at r 1)) (name (h/build-name b))
+           (st1 (h/check-run st (cat (h/label b) " runs all independent assertions") r))
+           (st2 (tally3-check st1 (cat (h/label b) " has no errors") (equal (at r 2) "")))
+           (ref (get-or refs name out))
+           (st3 (tally3-check st2 (cat (h/label b) " prints the same complete bytes") (h/same? ref out)))
+           (st4 (tally3-check st3 (cat (h/label b) " same? refuses all planted transcript damage")
+                  (h/tampering-refused? out))))
+      (judge st4 (cdr bs) (cdr rs) (put refs name ref)))))
+
+;; Use the harness-standard shared concurrency for runs as well as compiler work.
+(def- run-builds ((st (list i64)) (env h/Env) (bs (list h/Build)) (vars h/Vars)
+                  (runner (list str)) (refs (map str str)))
+  -> (pair (list i64) (map str str)) (!io !fs-ro !exec !actors !try)
+  (judge st bs (h/run-files env (h/compilers) (run-jobs env bs vars runner)) refs))
+
+;; Compile all four builds, even without Wine. Initialize the private prefix with one
+;; bounded Windows run before any parallel Windows runs, avoiding first-use Wine races.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t)) (wins (append w1 w2))
+         (all (append w2 l2 w1 l1))
+         (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (ref (run-builds st1 env l1 nil nil (map)))
+         (linux (run-builds (car ref) env l2 nil nil (cdr ref))))
+    (if (not (equal (h/tools-no-linker tools) "")) (car linux)
+      (let ((st2 (h/link-all (car linux) env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st2
+          (let* ((vars (h/wine-vars env tools)) (runner (list (h/tools-runner tools)))
+                 (warm (run-builds st2 env (list (car wins)) vars runner (cdr ref))))
+            (car (run-builds (car warm) env (cdr wins) vars runner (cdr ref)))))))))
+
+;; The 520-second budget leaves cleanup headroom under the CI runner's timeout.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_geom_ui_render_parity" (cdr (sys-argv)) 520 suite))

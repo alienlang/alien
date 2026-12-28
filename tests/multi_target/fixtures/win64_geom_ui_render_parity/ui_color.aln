@@ -1,0 +1,110 @@
+;;; Independent pinned values for uncovered geometry/UI/render entry points.
+;;; Glyph rows/pixels check 5 of 95 glyphs (space, A, ?, 0, and ~); byte indices check all 256 inputs.
+(import touch_kit.kernel :as k)
+(import os.ui_font :as f)
+(import gu_show :as w)
+(import gu_vectors :as v)
+
+
+;; Check every LUT lane against the IEC transfer curve, not a copied table.
+(def- linear-values ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i 256) (reverse acc) (linear-values (fx+ i 1) (cons (k/srgb-chan-lin-q16 i) acc))))
+;; Retain packed bits and all four independently extracted channels.
+(def- packed-values ((c i64)) -> (list i64)
+  (list c (k/rgba-r c) (k/rgba-g c) (k/rgba-b c) (k/rgba-a c)))
+;; Retain every state and conservation field of a layout step.
+(def- collapse-values ((s k/CollapseStep)) -> (list i64)
+  (let ((c (k/collapsestep-state s)))
+    (list (k/collapsestate-expanded-h-q4 c) (k/collapsestate-collapsed-h-q4 c)
+      (k/collapsestate-header-offset-q4 c) (k/collapsestate-feed-scroll-q4 c)
+      (k/collapsestate-max-feed-scroll-q4 c) (k/collapsestate-geom-gen c) (k/collapsestate-jump-gen c)
+      (k/collapsestep-consumer s) (k/collapsestep-header-delta-q4 s) (k/collapsestep-feed-delta-q4 s)
+      (k/collapsestep-deferred-remainder-q4 s) (k/collapsestep-discarded-q4 s))))
+;; Exercise every byte independently of the selected glyph row designs.
+(def- index-values ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i 256) (reverse acc) (index-values (fx+ i 1) (cons (f/os-ui-font-index i) acc))))
+;; Retain all 16 computed row masks.
+(def- row-values ((b i64) (y i64) (acc (list i64))) -> (list i64)
+  (if (fx>= y 16) (reverse acc) (row-values b (fx+ y 1) (cons (f/os-ui-font-row b y) acc))))
+;; Retain every computed pixel in row-major order.
+(def- pixel-values ((b i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i 128) (reverse acc)
+    (pixel-values b (fx+ i 1) (cons (f/os-ui-font-pixel b (fxmod i 8) (fx/ i 8)) acc))))
+
+;; Check computed values in this bounded group.
+(def- cases-0 () -> str
+  (cat
+    (w/check "sRGB all channels" (linear-values 0 nil) (v/want "sRGB all channels"))
+    (w/check "sRGB clamped edges" (list (k/srgb-chan-lin-q16 -1) (k/srgb-chan-lin-q16 256)) (v/want "sRGB clamped edges"))
+    (w/check "RGBA packing" (packed-values (k/rgba-pack 12 34 56 78)) (v/want "RGBA packing"))
+    (w/check "RGBA masked channels" (packed-values (k/rgba-pack -1 256 511 -1)) (v/want "RGBA masked channels"))
+    (w/check "blend alpha 0" (k/blend-rgba-over 3524549120 508600575) (v/want "blend alpha 0"))
+    (w/check "blend alpha 1" (k/blend-rgba-over 3524549121 508600575) (v/want "blend alpha 1"))
+    (w/check "blend alpha 127" (k/blend-rgba-over 3524549247 508600575) (v/want "blend alpha 127"))
+    (w/check "blend alpha 128" (k/blend-rgba-over 3524549248 508600575) (v/want "blend alpha 128"))
+    (w/check "blend alpha 254" (k/blend-rgba-over 3524549374 508600575) (v/want "blend alpha 254"))
+    (w/check "blend alpha 255" (k/blend-rgba-over 3524549375 508600575) (v/want "blend alpha 255"))
+    (w/check "contrast black white" (k/wcag-contrast-q8 255 4294967295) (v/want "contrast black white"))
+    (w/check "contrast identical" (k/wcag-contrast-q8 1196780031 1196780031) (v/want "contrast identical"))
+    (w/check "contrast chromatic" (k/wcag-contrast-q8 491706623 4294967295) (v/want "contrast chromatic"))
+    (w/check "contrast first translucent" (k/wcag-contrast-q8 254 4294967295) (v/want "contrast first translucent"))
+    (w/check "contrast second translucent" (k/wcag-contrast-q8 255 4294967294) (v/want "contrast second translucent"))
+    (w/check "luminance 255" (k/wcag-lum-q16 255) (v/want "luminance 255"))
+    (w/check "luminance 4294967295" (k/wcag-lum-q16 4294967295) (v/want "luminance 4294967295"))
+    (w/check "luminance 203569407" (k/wcag-lum-q16 203569407) (v/want "luminance 203569407"))))
+
+;; Check computed values in this bounded group.
+(def- cases-1 () -> str
+  (cat
+    (w/check "luminance 4177198335" (k/wcag-lum-q16 4177198335) (v/want "luminance 4177198335"))
+    (w/check "grid columns N" (k/grid-row-count 13 6) (v/want "grid columns N"))
+    (w/check "grid columns N+1" (k/grid-row-count 13 7) (v/want "grid columns N+1"))
+    (w/check "grid total N" (k/grid-row-count 16777216 6) (v/want "grid total N"))
+    (w/check "grid total N+1" (k/grid-row-count 16777217 6) (v/want "grid total N+1"))
+    (w/check "grid columns below" (k/grid-row-count 13 0) (v/want "grid columns below"))
+    (w/check "grid total zero" (k/grid-row-count 0 6) (v/want "grid total zero"))
+    (w/check "grid total negative" (k/grid-row-count -20 6) (v/want "grid total negative"))
+    (w/check "present depth N" (w/bit (k/present-can-push? 7 1 2 nil)) (v/want "present depth N"))
+    (w/check "present depth N+1" (w/bit (k/present-can-push? 8 1 2 nil)) (v/want "present depth N+1"))
+    (w/check "present duplicate" (w/bit (k/present-can-push? 1 1 2 t)) (v/want "present duplicate"))
+    (w/check "present kind" (w/bit (k/present-can-push? 1 1 4 nil)) (v/want "present kind"))
+    (w/check "present top kind" (w/bit (k/present-can-push? 1 2 2 nil)) (v/want "present top kind"))
+    (w/check "present negative depth" (w/bit (k/present-can-push? -1 1 2 nil)) (v/want "present negative depth"))
+    (w/check "collapse header remainder" (collapse-values (k/collapse-step (k/make-collapsestate 160 64 80 32 400 7 9) 40)) (v/want "collapse header remainder"))
+    (w/check "collapse feed remainder" (collapse-values (k/collapse-step (k/make-collapsestate 160 64 96 390 400 7 9) 40)) (v/want "collapse feed remainder"))
+    (w/check "font index first" (f/os-ui-font-index 32) (v/want "font index first"))
+    (w/check "font index last" (f/os-ui-font-index 126) (v/want "font index last"))
+    (w/check "font index below" (f/os-ui-font-index 31) (v/want "font index below"))))
+
+;; Check computed values in this bounded group.
+(def- cases-2 () -> str
+  (cat
+    (w/check "font index above" (f/os-ui-font-index 127) (v/want "font index above"))
+    (w/check "font index all bytes" (index-values 0 nil) (v/want "font index all bytes"))
+    (w/check "font rows 32" (row-values 32 0 nil) (v/want "font rows 32"))
+    (w/check "font pixels 32" (pixel-values 32 0 nil) (v/want "font pixels 32"))
+    (w/check "font rows 65" (row-values 65 0 nil) (v/want "font rows 65"))
+    (w/check "font pixels 65" (pixel-values 65 0 nil) (v/want "font pixels 65"))
+    (w/check "font rows 63" (row-values 63 0 nil) (v/want "font rows 63"))
+    (w/check "font pixels 63" (pixel-values 63 0 nil) (v/want "font pixels 63"))
+    (w/check "font rows 48" (row-values 48 0 nil) (v/want "font rows 48"))
+    (w/check "font pixels 48" (pixel-values 48 0 nil) (v/want "font pixels 48"))
+    (w/check "font row below" (f/os-ui-font-row 65 -3) (v/want "font row below"))
+    (w/check "font row above" (f/os-ui-font-row 65 16) (v/want "font row above"))
+    (w/check "font pixel left" (f/os-ui-font-pixel 65 -60 0) (v/want "font pixel left"))
+    (w/check "font pixel right" (f/os-ui-font-pixel 65 68 0) (v/want "font pixel right"))
+    (w/check "font pixel bottom" (f/os-ui-font-pixel 65 3 16) (v/want "font pixel bottom"))
+    (w/check "font replacement rows" (row-values 255 0 nil) (v/want "font replacement rows"))
+    (w/check "font empty width" (f/os-ui-font-text-width "") (v/want "font empty width"))
+    (w/check "font ASCII width" (f/os-ui-font-text-width "Alien") (v/want "font ASCII width"))))
+
+;; Check computed values in this bounded group.
+(def- cases-3 () -> str
+  (cat
+    (w/check "font rows 126" (row-values 126 0 nil) (v/want "font rows 126"))
+    (w/check "font pixels 126" (pixel-values 126 0 nil) (v/want "font pixels 126"))
+    (w/check "font UTF8 byte width" (f/os-ui-font-text-width (bytes-concat (list (bytes-byte 195) (bytes-byte 169)))) (v/want "font UTF8 byte width"))))
+
+;; Print only after every named production assertion has succeeded.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (cases-0) (cases-1) (cases-2) (cases-3))))
