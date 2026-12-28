@@ -20,7 +20,6 @@
 
 (module io.register
   (import cpu.rt_iface :as rt)
-  (import str :as s)
   (import io.safetensors :as st)
   (import io.safetensors_w4 :as w4)
   (import io.npy :as npy)
@@ -107,31 +106,28 @@
 
   ;; ---- Registration ----
 
-  ;; Adds a verb unless the name is taken.
-  (def- add! ((reg rt/VerbRegistry) (taken (map str bool)) (verb str) (h any)) -> rt/VerbRegistry (!ffi !dyn)
-    (if (map-has taken verb)
-      (error (cat "verb collision: IO verb " verb " is already registered"))
-      (rt/verb-register! reg verb h)))
+  ;; GGUF_OPEN records the handle; other verbs use the owning module's handlers.
+  (def- adopt-gguf! ((reg rt/VerbRegistry) (taken (map str bool)) (own rt/VerbRegistry) (verbs (list str)))
+    -> rt/VerbRegistry (!ffi !dyn)
+    (if (null verbs) reg
+      (let ((verb (car verbs)))
+        (if (map-has taken verb)
+          (error (cat "verb collision: IO verb " verb " is already registered"))
+          (adopt-gguf! (rt/verb-register! reg verb (if (equal verb "GGUF_OPEN") open-gguf (forward own verb)))
+                       taken own (cdr verbs))))))
 
   ;; Safetensors verbs that can open a file or a writer.
   (def- opens-session? ((verb str)) -> bool
     (or (equal verb "ST_OPEN") (equal verb "ST_OPEN_INDEX") (equal verb "ST_SAVE_BEGIN")))
 
-  ;; The handler to install for one verb of a module's own registry. Only safetensors verbs use ctx.
-  (def- handler-for ((own rt/VerbRegistry) (ctx int) (verb str)) -> Handler (!ffi !dyn)
-    (cond
-      ((opens-session? verb) (forward-session own ctx verb))
-      ((equal verb "GGUF_OPEN") open-gguf)
-      (t (forward own verb))))
-
-  ;; Installs the named verbs of own on reg, with a SAFETENSORS_* alias for each ST_* verb.
-  (def- adopt! ((reg rt/VerbRegistry) (taken (map str bool)) (own rt/VerbRegistry) (ctx int) (verbs (list str)))
+  ;; Install preflighted ST handlers and share each handler with its SAFETENSORS alias.
+  (def- adopt-st! ((reg rt/VerbRegistry) (own rt/VerbRegistry) (ctx int) (verbs (list str)))
     -> rt/VerbRegistry (!ffi !dyn)
-    (if (null verbs)
-      reg
-      (let* ((verb (car verbs)) (h (handler-for own ctx verb)) (reg1 (add! reg taken verb h)))
-        (adopt! (if (s/starts-with verb "ST_") (add! reg1 taken (cat "SAFETENSORS_" (sub verb 3 (len verb))) h) reg1)
-                taken own ctx (cdr verbs)))))
+    (if (null verbs) reg
+      (let* ((verb (car verbs)) (h (if (opens-session? verb) (forward-session own ctx verb) (forward own verb)))
+             (r (rt/verb-register! reg verb h)))
+        (adopt-st! (if (string-eq-at verb 0 "ST_") (rt/verb-register! r (cat "SAFETENSORS_" (sub verb 3 (len verb))) h) r)
+                   own ctx (cdr verbs)))))
 
   ;; A list of names as a set.
   (def- name-set ((names (list str)) (acc (map str bool))) -> (map str bool)
@@ -146,7 +142,7 @@
   ;; All collision checks run before safetensors acquires its thread-local FFI handle.
   (def register-io-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn !try)
     (let* ((none (rt/verb-registry-new)) (gg (gguf/register-gguf-verbs! none))
-           (r0 (adopt! reg (name-set (rt/verb-names reg) (map)) gg 0 (rt/verb-names gg)))
+           (r0 (adopt-gguf! reg (name-set (rt/verb-names reg) (map)) gg (rt/verb-names gg)))
            (r1 (dlpack/register-dlpack-verbs! r0))
            (r2 (shm/register-shm-verbs! r1))
            (r3 (ckpt/register-checkpoint-verbs! r2))
@@ -157,7 +153,7 @@
            (names (st/safetensors-verb-names)))
       (w4/register-safetensors-w4-verbs! (check-st-names! ready names))
       (let* ((own (st/register-safetensors-context! none))
-             (shared (adopt! ready (name-set (rt/verb-names ready) (map)) (cdr own) (car own) names)))
+             (shared (adopt-st! ready (cdr own) (car own) names)))
         (w4/register-safetensors-w4-verbs! shared))))
 
   ;; ---- Teardown ----
