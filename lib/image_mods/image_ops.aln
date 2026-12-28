@@ -194,7 +194,7 @@
       (fx/ (fx+ (fx* (fx- 255 c) (fx- 255 k)) 127) 255)
       (fx/ (fx+ (fx* (fx- 65535 c) (fx- 65535 k)) 32767) 65535)))
 
-  ;; Converts one scanline to 1-channel grayscale (8-bit RGB/RGBA use row-rgbx-to-gray8; 8-bit non-CMYK reads sample 0).
+  ;; Converts one scanline to 1-channel grayscale (8-bit RGB/RGBA use strip-rgbx-to-gray8; 8-bit non-CMYK reads sample 0).
   (def- row-to-gray ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64) (step i64) (depth i64) (cs sym)) -> !u8-vec
     (cond
       ((fx<= w 0) dst)
@@ -228,17 +228,51 @@
               ((d1 !u8-vec) (u8-vec-set dst doff (fxand (fxshr lv 8) 255))))
          (row-to-gray (u8-vec-set d1 (fx+ doff 1) (fxand lv 255)) (fx+ doff 2) src (fx+ soff step) (fx- w 1) step 16 cs)))))
 
+  ;; Converts n packed 8-bit RGB/RGBA pixels (step 3 or 4) to gray8 one pixel at a time.
+  ;; This stays the path for short spans, where it beats building a macc spec and validating it.
+  (def- rgbx-span-scalar ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (n i64) (step i64)) -> !u8-vec
+    (if (fx<= n 0)
+      dst
+      (let ((lv (fxshr (fx+ (fx+ (fx* 77 (u8-vec-ref src soff)) (fx* 150 (u8-vec-ref src (fx+ soff 1))))
+                            (fx+ (fx* 29 (u8-vec-ref src (fx+ soff 2))) 128)) 8)))
+        (rgbx-span-scalar (u8-vec-set dst doff lv) (fx+ doff 1) src (fx+ soff step) (fx- n 1) step))))
+
+  ;; Converts n packed 8-bit RGB/RGBA pixels (step 3 or 4) to gray8, in one u8-vec-macc-u8 call
+  ;; once the span reaches 128 pixels. The spec is the scalar formula
+  ;; (77*R + 150*G + 29*B + 128) >> 8, whose result always lies in [0, 255], so the builtin
+  ;; clamp cannot fire and every output byte stays bit-identical to the scalar path.
+  (def- rgbx-span-to-gray8 ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (n i64) (step i64)) -> !u8-vec
+    (if (or (fx< n 128) (not (or (fx= step 3) (fx= step 4))))
+      (rgbx-span-scalar dst doff src soff n step)
+      (let ((offs (i64-vec-from-list (list soff (fx+ soff 1) (fx+ soff 2) 0)))
+            (spec (i64-vec-from-list (list 3 n 77 150 29 0 step step step 0 128 8))))
+        (u8-vec-macc-u8 dst doff src src src src offs spec))))
+
+  ;; Converts rows [y .. ye) of packed 8-bit RGB/RGBA into affine dst, one span per source chunk.
+  ;; Packed rows carry no padding, so the rows where this output strip meets one source chunk form a
+  ;; single contiguous pixel span, and a contiguous source needs just one span for the whole strip.
+  (def- strip-rgbx-to-gray8 ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (step i64) (srow i64)
+                             (y i64) (ye i64) (dst !u8-vec) (doff i64)) -> u8-vec
+    (if (or (fx>= y ye) (fx<= w 0))
+      (freeze-u8-local dst)
+      (let ((yend (if (fx= crows 0) ye (imin ye (fx* (fx+ (fx/ y crows) 1) crows)))))
+        (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow y)
+          (let ((n (fx* w (fx- yend y))))
+            (strip-rgbx-to-gray8 bytes chunks crows w step srow yend ye
+                                 (rgbx-span-to-gray8 dst doff sb so n step) (fx+ doff n)))))))
+
   ;; Converts rows [y .. ye) to grayscale into affine dst, fast-pathing 8-bit RGB/RGBA.
   (def- strip-to-gray ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (ch i64) (depth i64) (cs sym)
                        (srow i64) (drow i64) (y i64) (ye i64) (dst !u8-vec) (doff i64)) -> u8-vec
-    (if (fx>= y ye)
-      (freeze-u8-local dst)
-      (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow y)
-        (strip-to-gray bytes chunks crows w ch depth cs srow drow (fx+ y 1) ye
-          (if (and (fx= depth 8) (or (eq cs 'rgb) (eq cs 'rgba)))
-            (row-rgbx-to-gray8 dst doff sb so w ch)
-            (row-to-gray dst doff sb so w (fx* ch (fxshr depth 3)) depth cs))
-          (fx+ doff drow)))))
+    (cond
+      ((and (fx= depth 8) (or (eq cs 'rgb) (eq cs 'rgba)))
+       (strip-rgbx-to-gray8 bytes chunks crows w ch srow y ye dst doff))
+      ((fx>= y ye) (freeze-u8-local dst))
+      (t
+       (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow y)
+         (strip-to-gray bytes chunks crows w ch depth cs srow drow (fx+ y 1) ye
+           (row-to-gray dst doff sb so w (fx* ch (fxshr depth 3)) depth cs)
+           (fx+ doff drow))))))
 
   ;; Converts any image colorspace to 1-channel grayscale preserving bit depth.
   (def convert-to-gray ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (bytes u8-vec) (chunks (vec u8-vec))
@@ -776,16 +810,6 @@
       (let* ((ci (fx/ y chunk-rows))
              (ry (fx- y (fx* ci chunk-rows))))
         (values (at chunks ci) (fx* ry row-bytes)))))
-
-  ;; Fast 8-bit RGB/RGBA (step 3 or 4) to 1-channel Rec.601 grayscale row loop.
-  (def- row-rgbx-to-gray8 ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64) (step i64)) -> !u8-vec
-    (if (fx<= w 0)
-      dst
-      (let* ((r (u8-vec-ref src soff))
-             (g (u8-vec-ref src (fx+ soff 1)))
-             (b (u8-vec-ref src (fx+ soff 2)))
-             (lv (fxshr (fx+ (fx+ (fx* 77 r) (fx* 150 g)) (fx+ (fx* 29 b) 128)) 8)))
-        (row-rgbx-to-gray8 (u8-vec-set dst doff lv) (fx+ doff 1) src (fx+ soff step) (fx- w 1) step))))
 
   ;; Fast 8-bit RGBA to 3-channel RGB row loop (zero per-pixel symbol or depth dispatch).
   (def- row-rgba-to-rgb8 ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64)) -> !u8-vec

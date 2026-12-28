@@ -43,7 +43,7 @@ Make Alien's pure, memory-safe PNG/WebP codecs and camera pipelines faster than 
 ### 2.6 Camera building blocks (1080p RGBA8)
 
 Directional throughput vs libyuv (reused dest / fresh alloc): bilinear 1080p->720p Alien `46.1 ms` vs libyuv `0.70 / 1.64 ms`; box 1080p->480x270 `34.4 vs 0.30 / 0.50 ms`; RGBA->gray `12.2 vs 0.16 / 0.65 ms`; NV21->RGBA missing vs `0.34 / 1.99 ms`. Scalar C `-O3` tetrahedral 33-pt 3D LUT took `28.5 ms` (`~7.1 ms` on 4 cores), proving scalar Alien ([`image_ops`](../../../lib/image_mods/image_ops.aln)
-[`read-sample`](../../../lib/image_mods/image_ops.aln#L53) /[`write-sample`](../../../lib/image_mods/image_ops.aln#L59)/[`bilin-px-ch`](../../../lib/image_mods/image_ops.aln#L374)) needs vector primitives for G5.
+[`read-sample`](../../../lib/image_mods/image_ops.aln#L53) /[`write-sample`](../../../lib/image_mods/image_ops.aln#L59)/[`bilin-px-ch`](../../../lib/image_mods/image_ops.aln#L408)) needs vector primitives for G5.
 
 ## 3. Design Principles
 
