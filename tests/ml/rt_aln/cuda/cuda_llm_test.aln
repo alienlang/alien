@@ -1,0 +1,2380 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda
+;;; tests/ml/rt_aln/cuda/cuda_llm_test.aln -- CUDA LLM verbs of the Pure-Alien runtime against a mock driver, without a GPU.
+;;;
+;;; The mock keeps devices, tensors, graphs, NCCL records and files in a map and logs every driver call. It checks each launch against the
+;;; real PTX: the entry point must exist in the module it was looked up in, and the parameters must match the entry's number and width. The
+;;; PTX comes from cuda_llm_ptx in a child alien-run, because its emitters live in ext/ml/kernels. Not checked: what the kernels compute.
+;;;
+;;; The mock is strict. It fails the test on an op that it does not know, on handle 0, on an object that is not live, on a copy or fill
+;;; that leaves its buffer, on a block that is not one-dimensional, and on any driver call after the session was poisoned. Addresses start
+;;; at 2^62, so no path may assume that one fits a 61-bit fixnum.
+;;;
+;;; The mock also orders work as the driver would. Each stream, event and the host has a vector clock, and a kernel or a graph replay that
+;;; uses sampling scratch fails the test unless it happens after every earlier use on another stream. So does a free of scratch that is
+;;; still in use. The world records which PTX entry points were launched, and the test ends with the exact set that this module can reach.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda tests/ml/rt_aln/cuda/cuda_llm_test.aln
+
+(import cuda_llm :as l)
+(import cuda_llm_plan :as p)
+(import sh :as sh)
+
+;; ---- PTX signatures ----
+
+;; Child program: one line "module entry kinds names" per kernel, kinds being p for 64-bit, f for f32 and u for other 32-bit
+;; parameters and names their PTX names, each with a bar after it. It also runs one verb through a driver with real effects,
+;; because a runtime must link this module and the emitters into one program.
+(def- sig-program () -> str
+  (string-join
+    (list "(import cuda_llm :as l) (import cuda_llm_plan :as p) (import cuda_llm_ptx :as x) (import emit_xform_ops :as xf)"
+          "(import emit_quant_w4_turbo :as wt) (import emit_llama3 :as l3) (import str :as s)" "(def- kind ((ln str)) -> str"
+          "  (cond ((s/contains ln \".u64 \") \"p\") ((s/contains ln \".f32 \") \"f\") ((s/contains ln \".param \") \"u\") (t \"?\")))"
+          "(def- kinds ((x str) (i i64) (e i64) (acc str)) -> str" "  (let ((j (string-find x \".param \" i)))"
+          "    (if (or (fx< j 0) (fx>= j e)) acc (kinds x (fx+ j 7) e (cat acc (kind (sub x j (fx+ j 13))))))))"
+          "(def- names ((x str) (i i64) (e i64) (acc str)) -> str" "  (let ((j (string-find x \".param \" i)))"
+          "    (if (or (fx< j 0) (fx>= j e)) acc"
+          "      (let* ((c (string-find x \",\" j)) (z (if (or (fx< c 0) (fx> c e)) e c)))"
+          "        (names x (fx+ j 7) e (cat acc (s/trim (sub x (fx+ j 12) z)) \"|\"))))))"
+          "(def- show ((m str) (x str) (i i64)) -> bool !io" "  (let ((j (string-find x \".entry \" i)))" "    (if (fx< j 0) t"
+          "      (let* ((a (string-find x \"(\" j)) (e (string-find x \")\" a)))"
+          "        (progn (print (cat m \" \" (s/trim (sub x (fx+ j 7) a)) \" \" (kinds x a e \"\") \" \" (names x a e \"\")))"
+          "               (show m x e))))))"
+          "(def- each ((ks (list sym))) -> bool !io"
+          "  (if (null ks) t (progn (show (str (car ks)) (x/llm-ptx (car ks)) 0) (each (cdr ks)))))" "(struct Live (n i64))"
+          "(impl (l/LlmDriver Live !io)" "  (def llm-op ((x Live) (op sym) (a list)) -> (pair any Live) !io"
+          "    (cons (case op (get (case (car a) ((cuda loaded) t) (stream (if (fx> (sys-time-ns) 0) 1 0)) (else nil)))"
+          "                   (tensor (cons 'ok (p/mk-slot (if (= (car a) 3) 0 2) 64 (* 65536 (car a)))))"
+          "                   (cuModuleLoadDataEx (cons 0 (len (car a)))) (else (cons 0 4096)))"
+          "          (make-live (fx+ 1 (live-n x)))))" "  (def llm-ptx-text ((x Live) (key sym)) -> str (x/llm-ptx key)))"
+          "(def xa-cli-main () !io"
+          "  (let ((r (l/cuda-llm-try-dispatch (l/make-cuda-llm-ctx (make-live 0)) \"SAMPLE_ARGMAX\" (list \"3\" \"4\" \"1\" \"64\"))))"
+          "    (progn (print (cat \"driver \" (str (car (car r))) \" x x|\")) (each (x/llm-ptx-keys)) (show \"xform\" (xf/emit-xform-ops-ptx) 0)"
+          "           (show \"w4t\" (wt/emit-w4-turbo-ptx) 0) (show \"l3\" (l3/emit-llama3-ptx) 0))))")
+    "\n"))
+;; Entry points of every module as a map from \"module/entry\" to (parameter kinds . names).
+(def- load-sigs () -> map (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir ""
+    (lambda ((d str)) -> any
+      (let* ((f (sh/path-join d "sigs.aln")) (_w (write-file f (sig-program)))
+             (r (sh/exec-cmd
+                  (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir" "ext/ml/rt_aln/cuda" f)
+                  "")))
+        (if (not (fx= (at r 0) 0)) (error (cat "PTX child failed: " (at r 2))) (sig-map (at r 1) 0 (map)))))))
+;; Adds the lines of text from i on.
+(def- sig-map ((s str) (i i64) (m map)) -> map
+  (let ((e (string-find s "\n" i)))
+    (if (fx< e 0)
+      m
+      (let* ((a (string-find s " " i)) (b (string-find s " " (fx+ a 1))) (k (string-find s " " (fx+ b 1))))
+        (sig-map s (fx+ e 1)
+          (put m (cat (sub s i a) "/" (sub s (fx+ a 1) b)) (cons (sub s (fx+ b 1) k) (param-names s (fx+ k 1) e))))))))
+;; Parameter names in s from i to e, without the prefix p_ or sg_ that the emitters use.
+(def- param-names ((s str) (i i64) (e i64)) -> (list str)
+  (if (fx>= i e)
+    nil
+    (let ((z (string-find s "|" i)) (a (cond ((string-eq-at s i "p_") (fx+ i 2)) ((string-eq-at s i "sg_") (fx+ i 3)) (t i))))
+      (cons (sub s a z) (param-names s (fx+ z 1) e)))))
+
+;; ---- mock runtime ----
+
+;; Fails the test with msg unless ok holds.
+(def- chk ((msg str) (ok any)) -> bool (if ok t (error (cat "cuda_llm_test FAIL: " msg))))
+;; Fails unless got equals want.
+(def- same ((msg str) (got any) (want any)) -> bool
+  (if (equal got want) t (error (cat "cuda_llm_test FAIL: " msg ": got " (format-sexp got) " want " (format-sexp want)))))
+;; Base of every mock address and object number: 2^62, above the fixnum range.
+(def- wide () -> int 4611686018427387904)
+;; Initial world: an sm_80 device on stream 1. next is the next free address or object number.
+(def- world0 ((sigs map)) -> map
+  (map 'sigs sigs 'next (+ (wide) 65536) 'mem (map) 'log nil 'runs nil 'fail (map) 'env (map) 'tensors (map) 'count (map) 'cov
+       (map) 'hb (map) 'inc (map) 'use (map) 'gb (map) 'capb nil 'deferred nil 'fns (map) 'mods (map) 'files (map)
+       'live (map) 'us 1000 'missing nil 'st
+       (map 'cuda t 'loaded t 'mock nil 'sm-arch "sm_80" 'stream 1 'default-stream 1 'comm-stream 3 'streams nil 'sid 0 'graphs
+            nil 'cublas t 'cublas-ex t 'cublas-math t 'cublas-ws t 'sms 108 'xf-sms 108 'batch-events t 'lt
+            (map 'plain t 'pref 1 'pref16 17 'event-query t))))
+;; World with runtime state k set.
+(def- w-st ((w map) (k sym) (v any)) -> map (put w 'st (put (get w 'st) k v)))
+;; World with an environment setting.
+(def- w-env ((w map) (k str) (v str)) -> map (put w 'env (put (get w 'env) k v)))
+;; World whose op fails with status from its n-th call on (0-based).
+(def- w-fail ((w map) (op sym) (n i64) (status i64)) -> map (put w 'fail (put (get w 'fail) op (cons n status))))
+;; Adds a CUDA tensor of dtype dt with n elements under handle h, at an address derived from h.
+(def- w-ten ((w map) (h int) (dt i64) (n int)) -> map (w-at w h dt n (adr h)))
+;; The same at address a, for buffers that share memory.
+(def- w-at ((w map) (h int) (dt i64) (n int) (a int)) -> map
+  (put w 'tensors (put (get w 'tensors) h (p/make-llmslot h 1 t dt n (* n (p/dt-size dt)) (* n (p/dt-size dt)) a))))
+;; Several tensors given as (handle dtype elements).
+(def- w-tens ((w map) (ts list)) -> map
+  (if (null ts) w (w-tens (w-ten w (nth 0 (car ts)) (nth 1 (car ts)) (nth 2 (car ts))) (cdr ts))))
+;; Address of handle h.
+(def- adr ((h int)) -> int (+ (wide) (* (mod h 65536) 1099511627776)))
+;; Fresh number, 4 KiB aligned, returned as (number . world); sized for n bytes.
+(def- fresh ((w map) (n int)) -> pair (let ((a (get w 'next))) (cons a (put w 'next (+ a (* 4096 (+ 2 (/ n 4096))))))))
+;; Marks object a of class k live or dead; a double release is an error.
+(def- track ((w map) (k sym) (a any) (on bool)) -> map
+  (let* ((m (get w 'live)) (key (cat (str k) ":" (str a))))
+    (cond (on (put w 'live (put m key t)))
+          ((has m key) (put w 'live (del m key)))
+          (t (error (cat "cuda_llm_test FAIL: released twice or never created: " key))))))
+;; ---- order of work ----
+
+;; Clock a joined with clock b; a clock maps the name of a stream to the number of its kernels that are known to be done.
+(def- join-clock ((a any) (b any)) -> map
+  (let ((go (lambda (self ks m) -> any
+              (if (null ks) m
+                  (self self (cdr ks) (if (> (get b (car ks)) (or (get m (car ks)) 0)) (put m (car ks) (get b (car ks))) m))))))
+    (cond ((null b) (or a (map))) ((null a) b) (t (go go (map-keys b) a)))))
+;; Name of stream handle s; a new stream with an old handle has another name (see restream).
+(def- sname ((w map) (s any)) -> str (cat (str s) "#" (str (or (get (get w 'inc) s) 0))))
+;; Clock of x: 'host, an event or a stream name.
+(def- clock ((w map) (x any)) -> any (get (get w 'hb) x))
+;; World in which x has also seen clock b.
+(def- see ((w map) (x any) (b any)) -> map (put w 'hb (put (get w 'hb) x (join-clock (clock w x) b))))
+;; Clock of stream s including what the host knew when it queued the next work.
+(def- sclock ((w map) (s any)) -> map (join-clock (clock w (sname w s)) (clock w 'host)))
+;; World after the host has waited for clock b.
+(def- host-sees ((w map) (b any)) -> map (see w 'host b))
+;; True when clock a covers clock b.
+(def- covers ((a any) (b any)) -> bool (equal (join-clock a b) (or a (map))))
+;; World in which handle s names a new stream, as after a destroy and a create that reused the handle.
+(def- restream ((w map) (s any)) -> map (put w 'inc (put (get w 'inc) s (+ 1 (or (get (get w 'inc) s) 0)))))
+;; Base addresses of the live allocations that hold one of the addresses in ps.
+(def- blocks-of ((w map) (ps list)) -> list
+  (let* ((m (get w 'mem))
+         (at1 (lambda (self ks a) -> any
+                (cond ((null ks) nil) ((and (>= a (car ks)) (< a (+ (car ks) (get m (car ks))))) (car ks))
+                      (t (self self (cdr ks) a)))))
+         (go (lambda (self xs acc) -> any
+               (if (null xs)
+                 acc
+                 (let ((b (if (eq (car (car xs)) 'p) (at1 at1 (map-keys m) (cdr (car xs))) nil)))
+                   (self self (cdr xs) (if (or (null b) (member b acc)) acc (cons b acc))))))))
+    (go go ps nil)))
+;; Work on stream s that uses scratch blocks bs: every earlier use must happen before it.
+(def- use-blocks ((w map) (s any) (bs list) (what str)) -> map
+  (let* ((k (sname w s)) (c0 (sclock w s)) (c1 (put c0 k (+ 1 (or (get c0 k) 0)))) (w1 (put w 'hb (put (get w 'hb) k c1)))
+         (go (lambda (self xs w) -> any
+               (cond ((null xs) w)
+                     ((not (has (get w 'mem) (car xs))) (error (cat "cuda_llm_test FAIL: freed scratch used by " what)))
+                     ((not (covers c1 (get (get w 'use) (car xs))))
+                      (error (cat "cuda_llm_test FAIL: scratch race: " what " on stream " k)))
+                     (t (self self (cdr xs) (put w 'use (put (get w 'use) (car xs) (map k (get c1 k))))))))))
+    (go go bs w1)))
+;; Name under which the graph being captured collects its scratch: its capture number, or 'open for an unmanaged capture.
+(def- cap-key ((w map)) -> any
+  (let* ((gid (or (get (get w 'st) 'capturing-gid) 0))
+         (go (lambda (self gs) -> any (cond ((null gs) 'open) ((= (get (car gs) 'gid) gid) (get (car gs) 'seq))
+                                            (t (self self (cdr gs)))))))
+    (go go (get (get w 'st) 'graphs))))
+;; World with scratch bs added to what the graph under key k uses.
+(def- graph-uses ((w map) (k any) (bs list)) -> map
+  (let ((go (lambda (self xs acc) -> any (if (null xs) acc
+                                             (self self (cdr xs) (if (member (car xs) acc) acc (cons (car xs) acc)))))))
+    (put w 'gb (put (get w 'gb) k (go go bs (get (get w 'gb) k))))))
+;; A launch of entry nm with parameters ps on stream s: runs now, or becomes part of the open capture. Only the sampling module
+;; shares scratch between streams, so only its launches are ordered.
+(def- order-launch ((w map) (nm str) (ps list) (s any)) -> map
+  (let ((bs (if (string-eq-at nm 0 "sampling/") (blocks-of w ps) nil)))
+    (cond ((null bs) w) ((get (get w 'st) 'capturing) (graph-uses w (cap-key w) bs)) (t (use-blocks w s bs nm)))))
+;; Checks that no kernel can still use block a, which is about to be freed.
+(def- order-free ((w map) (a any)) -> bool
+  (chk "scratch freed while a kernel may use it" (covers (or (clock w 'host) (map)) (get (get w 'use) a))))
+
+;; True when the parameter cells ps match the kinds of a PTX entry.
+(def- cells-ok ((ps list) (ks str) (i i64)) -> bool
+  (if (null ps)
+    (fx= i (len ks))
+    (and (fx< i (len ks))
+         (let ((c (car (car ps))) (k (sub ks i (fx+ i 1))))
+           (or (eq c 'w) (equal k (case c ((p l) "p") (f "f") (else "u")))))
+         (let ((v (cdr (car ps))))
+           (and (integerp v)
+                (case (car (car ps))
+                  (i (and (>= v -2147483648) (<= v 2147483647)))
+                  ((u f) (and (>= v 0) (<= v 4294967295)))
+                  (else (>= v 0)))))
+         (cells-ok (cdr ps) ks (fx+ i 1)))))
+;; World that remembers a launch of entry name with grid and block gs and parameters ps on stream s.
+(def- covered ((w map) (name str) (gs list) (ps list) (s any)) -> map
+  (put (put w 'cov (put (get w 'cov) name t)) 'runs (cons (list name gs ps s) (get w 'runs))))
+;; Checks one kernel launch: known entry, matching cells, a legal grid and block, and addresses that are not negative.
+(def- check-launch ((w map) (name str) (gs list) (ps list)) -> bool
+  (let ((ks (car (or (get (get w 'sigs) name) (cons nil nil)))))
+    (and (chk (cat "unknown PTX entry " name) (stringp ks))
+         (chk (cat "parameters of " name ": " (format-sexp ps) " for " (str ks)) (cells-ok ps (str ks) 0))
+         (chk (cat "grid of " name)
+              (and (>= (nth 0 gs) 1) (<= (nth 0 gs) 2147483647) (>= (nth 1 gs) 1) (<= (nth 1 gs) 65535) (>= (nth 2 gs) 1)
+                   (<= (nth 2 gs) 65535)))
+         (chk (cat "block of " name ": " (format-sexp gs))
+              (and (>= (nth 3 gs) 1) (>= (nth 4 gs) 1) (equal (nth 5 gs) 1) (<= (* (nth 3 gs) (nth 4 gs)) 1024))))))
+;; Entry points behind the launch services of the transformer, W4T and L3 modules.
+(def- svc-entry ((op sym) (f any)) -> str
+  (case op
+    (xf-launch (case f (norm "xform/alien_xf_norm_fwd") (rope "xform/alien_xf_rope") (else "xform/alien_xf_swiglu_fwd")))
+    (w4t-launch (case f (pack "w4t/w4t_pack") (gemv-bf16 "w4t/w4t_gemv_bf16") (else "w4t/w4t_gemv_general")))
+    (else (nth f (list "" "l3/l3_w4_gemm_m16" "l3/l3_w4_gemm_m32" "l3/l3_w4_gemm_m64")))))
+;; Field v of graph gid.
+(def- set-graph ((gs list) (gid int) (k sym) (v any)) -> list
+  (cond ((null gs) nil)
+        ((= (get (car gs) 'gid) gid) (cons (put (car gs) k v) (cdr gs)))
+        (t (cons (car gs) (set-graph (cdr gs) gid k v)))))
+;; Little-endian words.
+(def- u32s ((xs list)) -> str
+  (let ((go (lambda (self ys) -> any (if (null ys) nil (cons (bytes-u32 (car ys)) (self self (cdr ys)))))))
+    (bytes-concat (go go xs))))
+;; n bytes of value 0.
+(def- zeros ((n int)) -> str
+  (let ((go (lambda (self k acc) -> any (if (<= k 0) acc (self self (- k 4) (cons (bytes-u32 0) acc))))))
+    (bytes-concat (go go n nil))))
+
+;; Queries, which never change the world.
+(def- m-query ((w map) (op sym) (a list)) -> any
+  (let ((x (if (null a) nil (car a))))
+    (case op
+      (get (get (get w 'st) x))
+      (env (get (get w 'env) x))
+      (sym-p (null (member x (get w 'missing))))
+      (mono-ns (* 1000 (get w 'us)))
+      (time-us (get w 'us))
+      (stream-of (nth x (list nil 5 6 7)))
+      (slot-by-id (get (get w 'tensors) x))
+      (lt-graphs-live nil)
+      (cublas-stream-ws 9223372036854776585)
+      (w4t-supported-p t)
+      (cgraph-supported-p t)
+      (dist-fx-p t)
+      (dist-graph-capable-p t)
+      (dist-fx-graph-p t)
+      (dist-graph-p t)
+      (dist-oneshot-p (has w 'oneshot))
+      (dist-graph-check (or (get w 'graph-check) (cons 'ok nil)))
+      (paged-partition 1)
+      (l3-default-splits (if (>= (nth 1 a) 1024) 2 1))
+      (home-dir "/home/u")
+      (read-conf (get (get w 'files) x))
+      (path-dir-p (has (get w 'files) (cat x "/config.json")))
+      (file-reg-p (has (get w 'files) x))
+      (file-size (len (get (get w 'files) (get w (cat "fd" (str x))))))
+      (tensor (cons 'ok (get (get w 'tensors) x)))
+      (st-find (cons 'ok (get (get w 'hf) (nth 1 a))))
+      (else (error (cat "cuda_llm_test FAIL: unknown query " (str op)))))))
+;; True for ops that m-query answers.
+(def- query-p ((op sym)) -> bool
+  (not (null (member op
+                     '(get env sym-p mono-ns time-us stream-of slot-by-id lt-graphs-live cublas-stream-ws w4t-supported-p
+                           cgraph-supported-p dist-fx-p dist-graph-capable-p dist-fx-graph-p dist-graph-p dist-oneshot-p
+                           dist-graph-check paged-partition l3-default-splits home-dir read-conf path-dir-p file-reg-p file-size
+                           tensor st-find)))))
+;; True when [a, a + n) lies inside one live allocation, one tensor, or the memory that a service leased.
+(def- owned-p ((w map) (a int) (n int)) -> bool
+  (let ((in (lambda (lo size) -> bool (and (>= a lo) (<= (+ a n) (+ lo size))))) (m (get w 'mem)) (ts (get w 'tensors)))
+    (let ((mem (lambda (self ks) -> any (and ks (or (in (car ks) (get m (car ks))) (self self (cdr ks))))))
+          (ten (lambda (self ks) -> any
+                 (and ks (or (let ((s (get ts (car ks)))) (in (p/llmslot-ptr s) (p/llmslot-alloc s))) (self self (cdr ks)))))))
+      (not (null (or (mem mem (map-keys m)) (ten ten (map-keys ts)) (in 9223372037853775872 2097152)))))))
+;; True when object a of class k was created and not yet released.
+(def- live-p ((w map) (k sym) (a any)) -> bool (has (get w 'live) (cat (str k) ":" (str a))))
+;; True for a stream of the session, one that the module created, or one of 100 to 199, which stand for streams that a test
+;; creates.
+(def- stream-p ((w map) (s any)) -> bool
+  (or (not (null (member s (list 1 2 3 5 6 7)))) (and (>= s 100) (< s 200)) (equal s (get (get w 'st) 'default-stream))
+      (live-p w 'stream s)))
+;; Checks the arguments of a driver call, by op. An op without a rule here is an error, and so is any call on a poisoned session.
+(def- strict ((w map) (op sym) (a list)) -> bool
+  (let ((n (length a)) (x (lambda (i) -> any (nth i a))) (ev (lambda (i) -> bool (live-p w 'event (nth i a))))
+        (sm (lambda (i) -> bool (stream-p w (nth i a)))) (lt (lambda (i) -> bool (live-p w 'lt (nth i a))))
+        (nz (lambda (i) -> bool (let ((v (nth i a))) (and (integerp v) (> v 0))))))
+    (progn
+      (chk (cat "driver call on a poisoned session: " (str op)) (not (get (get w 'st) 'poisoned)))
+      (chk (cat "arguments of " (str op) ": " (format-sexp a))
+           (case op
+             (cuModuleLoadDataEx (and (fx= n 1) (stringp (x 0)) (fx> (len (x 0)) 0)))
+             ((cuModuleUnload) (and (fx= n 1) (live-p w 'mod (x 0))))
+             (cuModuleGetFunction (and (fx= n 2) (or (live-p w 'mod (x 0)) (equal (x 0) (get (get w 'st) 'plan-recsys-mod)))
+                                       (stringp (x 1))))
+             (cuFuncSetAttribute (and (fx= n 3) (has (get w 'fns) (x 0)) (not (null (member (x 1) '(8 9)))) (nz 2)))
+             (cuLaunchKernel (and (fx= n 10) (has (get w 'fns) (x 0)) (sm 8) (>= (x 7) 0)))
+             (cuMemAlloc_v2 (and (fx= n 1) (nz 0)))
+             (cuMemFree_v2 (and (fx= n 1) (has (get w 'mem) (x 0))))
+             ((cuMemsetD8Async) (and (fx= n 4) (owned-p w (x 0) (x 2)) (sm 3)))
+             ((cuMemsetD16Async) (and (fx= n 4) (owned-p w (x 0) (* 2 (x 2))) (sm 3)))
+             ((cuMemsetD32Async)
+              (and (fx= n 4) (or (owned-p w (x 0) (* 4 (x 2))) (= (x 0) 9223372037742775808)) (sm 3)))
+             (cuMemcpyHtoD_v2 (and (fx= n 2) (owned-p w (x 0) (len (x 1)))))
+             (cuMemcpyDtoH_v2 (and (fx= n 2) (owned-p w (x 0) (x 1))))
+             (cuMemcpyDtoHAsync_v2 (and (fx= n 3) (owned-p w (x 0) (x 1)) (sm 2)))
+             (cuMemcpyDtoDAsync_v2 (and (fx= n 4) (owned-p w (x 0) (x 2)) (owned-p w (x 1) (x 2)) (not (= (x 0) (x 1))) (sm 3)))
+             (cuMemGetInfo_v2 (fx= n 0))
+             (cuEventCreate (and (fx= n 1) (not (null (member (x 0) '(0 2))))))
+             ((cuEventDestroy_v2 cuEventSynchronize cuEventQuery) (and (fx= n 1) (ev 0)))
+             (cuEventRecord (and (fx= n 2) (ev 0) (sm 1)))
+             (cuEventElapsedTime (and (fx= n 2) (ev 0) (ev 1) (not (equal (x 0) (x 1)))))
+             (cuStreamCreate (and (fx= n 1) (equal (x 0) 1)))
+             (cuStreamCreateWithPriority (and (fx= n 2) (equal (x 0) 1) (integerp (x 1))))
+             (cuStreamDestroy_v2 (and (fx= n 1) (live-p w 'stream (x 0))))
+             ((cuStreamSynchronize cuStreamEndCapture) (and (fx= n 1) (sm 0)))
+             (cuStreamBeginCapture_v2 (and (fx= n 2) (sm 0) (equal (x 1) 1)))
+             (cuStreamWaitEvent (and (fx= n 3) (sm 0) (ev 1) (equal (x 2) 0)))
+             (cuCtxGetStreamPriorityRange (fx= n 0))
+             (cuDeviceGetAttribute (and (fx= n 1) (not (null (member (x 0) '(75 97))))))
+             ((cuGraphDestroy) (and (fx= n 1) (live-p w 'graph (x 0))))
+             (cuGraphInstantiateWithFlags (and (fx= n 2) (live-p w 'graph (x 0)) (equal (x 1) 0)))
+             (cuGraphExecDestroy (and (fx= n 1) (live-p w 'exec (x 0))))
+             (cuGraphLaunch (and (fx= n 2) (live-p w 'exec (x 0)) (sm 1)))
+             (cublasSetMathMode (and (fx= n 1) (not (null (member (x 0) '(0 2))))))
+             (cublasSetWorkspace_v2 (and (fx= n 2) (nz 0) (equal (x 1) 33554432)))
+             (cublasSgemm_v2 (and (fx= n 13) (nz 2) (nz 3) (nz 4) (nz 6) (nz 8) (nz 11) (not (= (x 6) (x 11))) (not (= (x 8) (x 11)))))
+             (cublasGemmEx (and (fx= n 18) (nz 2) (nz 3) (nz 4) (nz 6) (nz 9) (nz 13) (not (= (x 6) (x 9)))))
+             (cublasLtMatmulDescCreate (equal a (list 68 0)))
+             (cublasLtMatmulDescSetAttribute (and (fx= n 3) (lt 0) (not (null (member (x 1) '(3 4))))))
+             (cublasLtMatrixLayoutCreate (and (fx= n 4) (not (null (member (x 0) '(0 14)))) (nz 1) (nz 2) (nz 3)))
+             (cublasLtMatrixLayoutSetAttribute (and (fx= n 3) (lt 0) (equal (cdr a) (list 1 1))))
+             ((cublasLtMatmulDescDestroy cublasLtMatrixLayoutDestroy cublasLtMatrixTransformDescDestroy) (and (fx= n 1) (lt 0)))
+             (cublasLtMatrixTransformDescCreate (equal a (list 0)))
+             (cublasLtMatrixTransformDescSetAttribute (and (fx= n 3) (lt 0) (equal (cdr a) (list 2 1))))
+             (cublasLtMatrixTransform (and (fx= n 8) (lt 0) (nz 2) (lt 3) (nz 5) (not (= (x 2) (x 5))) (lt 6) (sm 7)))
+             (cublasLtMatmulAlgoGetHeuristic (and (fx= n 7) (lt 0) (lt 1) (lt 2) (lt 3) (equal (x 3) (x 4)) (nz 5) (nz 6)))
+             (cublasLtMatmulAlgoConfigGetAttribute (and (fx= n 2) (member (x 0) '(a1 a2 a3)) (not (null (member (x 1) '(2 3))))))
+             (cublasLtMatmul
+               (and (fx= n 15) (lt 0) (nz 2) (lt 3) (nz 4) (lt 5) (nz 7) (lt 8) (= (x 7) (x 9)) (equal (x 8) (x 10))
+                    (member (x 11) '(a1 a2 a3)) (or (equal (x 13) 0) (nz 12)) (sm 14)))
+             (else nil))))))
+;; Driver calls, which answer (status . value). w has already been charged for the call.
+(def- m-driver ((w map) (op sym) (a list)) -> pair
+  (let* ((x (if (null a) nil (car a))) (ok (lambda (v w) -> any (cons (cons 0 v) w)))
+         (new (lambda (k n) -> any (let ((f (fresh w n))) (cons (cons 0 (car f)) (track (cdr f) k (car f) t)))))
+         (gone (lambda (k) -> any (cons (cons 0 0) (track w k x nil)))))
+    (case op
+      (cuModuleLoadDataEx (let ((r (new 'mod 0))) (cons (car r) (put (cdr r) 'mods (put (get (cdr r) 'mods) (cdr (car r)) x)))))
+      (cuModuleUnload (gone 'mod))
+      (cuModuleGetFunction
+        (let* ((nm (cat (or (get (get w 'mods) x) "?") "/" (nth 1 a))) (f (fresh w 0)))
+          (if (has (get w 'sigs) nm)
+            (cons (cons 0 (car f)) (put (cdr f) 'fns (put (get (cdr f) 'fns) (car f) nm)))
+            (error (cat "cuda_llm_test FAIL: no PTX entry " nm)))))
+      (cuLaunchKernel
+        (progn
+          (chk "launch arguments" (and (fx= (length a) 10) (equal (nth 5 a) 1)))
+          (check-launch w (or (get (get w 'fns) x) "?")
+            (list (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a)) (nth 9 a))
+          (ok 0 (covered (order-launch w (get (get w 'fns) x) (nth 9 a) (nth 8 a)) (get (get w 'fns) x) (sub-list (cdr a) 6)
+                         (nth 9 a)
+                         (nth 8 a)))))
+      (cuMemAlloc_v2 (let ((r (new 'mem x))) (cons (car r) (put (cdr r) 'mem (put (get (cdr r) 'mem) (cdr (car r)) x)))))
+      (cuMemFree_v2 (let ((r (progn (order-free w x) (gone 'mem)))) (cons (car r) (put (cdr r) 'mem (del (get (cdr r) 'mem) x)))))
+      (cuEventCreate (new 'event 0))
+      (cuEventDestroy_v2 (gone 'event))
+      (cuEventRecord (ok 0 (if (get (get w 'st) 'capturing) w (put w 'hb (put (get w 'hb) x (sclock w (nth 1 a)))))))
+      (cuStreamWaitEvent (ok 0 (if (get (get w 'st) 'capturing) w (see w (sname w x) (clock w (nth 1 a))))))
+      (cuEventSynchronize (ok 0 (host-sees w (clock w x))))
+      (cuEventQuery (if (or (not (has w 'busy)) (covers (or (clock w 'host) (map)) (clock w x)))
+                      (ok 0 (host-sees w (clock w x)))
+                      (cons (cons 600 0) w)))
+      (cuStreamSynchronize (ok 0 (host-sees w (clock w (sname w x)))))
+      (cuGraphLaunch (ok 0 (use-blocks w (nth 1 a) (get (get w 'gb) x) "graph replay")))
+      (cuStreamCreate (new 'stream 0))
+      (cuStreamCreateWithPriority (new 'stream 0))
+      (cuStreamDestroy_v2 (gone 'stream))
+      (cuCtxGetStreamPriorityRange (ok (cons 0 -5) w))
+      (cuMemGetInfo_v2 (ok (cons 80000000000 85000000000) w))
+      (cuEventElapsedTime (ok 1.5 w))
+      (cuMemcpyDtoH_v2
+        (ok (let ((d (get w 'dtoh))) (if (stringp d) (sub (cat d (zeros (nth 1 a))) 0 (p/fix (nth 1 a))) (zeros (nth 1 a)))) w))
+      (cuMemcpyDtoHAsync_v2 (ok (bytes-u32 (or (get w 'quant-error) 0)) w))
+      (cuDeviceGetAttribute (ok (case x (75 8) (else 180000)) w))
+      (cuStreamEndCapture (let ((r (new 'graph 0))) (cons (car r) (rename-uses (cdr r) 'open (cdr (car r))))))
+      (cuGraphDestroy (gone 'graph))
+      (cuGraphInstantiateWithFlags (let ((r (new 'exec 0))) (cons (car r) (graph-uses (cdr r) (cdr (car r)) (get (get w 'gb) x)))))
+      (cuGraphExecDestroy (gone 'exec))
+      (cublasLtMatmulDescCreate (new 'lt 0))
+      (cublasLtMatrixLayoutCreate (new 'lt 0))
+      (cublasLtMatmulDescDestroy (gone 'lt))
+      (cublasLtMatrixLayoutDestroy (gone 'lt))
+      (cublasLtMatrixTransformDescCreate (new 'lt 0))
+      (cublasLtMatrixTransformDescDestroy (gone 'lt))
+      (cublasLtMatmulAlgoGetHeuristic
+        (ok (list (map 'algo 'a1 'ws 0 'state 0) (map 'algo 'a2 'ws 99999999 'state 0) (map 'algo 'a3 'ws 1024 'state 0)) w))
+      (cublasLtMatmulAlgoConfigGetAttribute (ok (if (= (nth 1 a) 3) 1 4) w))
+      (else (ok 0 w)))))
+;; World in which the scratch collected under key a belongs to key b.
+(def- rename-uses ((w map) (a any) (b any)) -> map
+  (let ((bs (get (get w 'gb) a))) (graph-uses (put w 'gb (del (get w 'gb) a)) b bs)))
+;; World in which a handle that the driver could not release waits on the runtime's deferred list. It must be live, whatever
+;; its kind.
+(def- deferred ((w map) (h any)) -> map
+  (let ((k (cond ((live-p w 'mem h) 'mem) ((live-p w 'event h) 'event) ((live-p w 'mod h) 'mod) ((live-p w 'stream h) 'stream)
+                 (t 'exec))))
+    (put (track w k h nil) 'deferred (cons (cons k h) (get w 'deferred)))))
+;; Services, which answer (ok . value) or (err code . message).
+(def- m-service ((w map) (op sym) (a list)) -> pair
+  (let* ((x (if (null a) nil (car a))) (ok (lambda (v w) -> any (cons (cons 'ok v) w))))
+    (case op
+      ((set) (ok nil (w-st w x (nth 1 a))))
+      (bump (ok nil (put w 'count (put (get w 'count) x (+ (nth 1 a) (or (get (get w 'count) x) 0))))))
+      (alloc-tensor (let* ((h (get w 'next)) (w2 (w-ten (put w 'next (+ h 4096)) h x (nth 1 a)))) (ok h w2)))
+      (trim-tensor
+        (let* ((s (get (get w 'tensors) x)) (n (nth 1 a)))
+          (ok nil
+              (put w 'tensors
+                   (put (get w 'tensors) x
+                        (p/make-llmslot x 1 t (p/llmslot-dt s) n (* n 4) (p/llmslot-alloc s) (p/llmslot-ptr s)))))))
+      (free-tensor (ok nil (put w 'tensors (del (get w 'tensors) x))))
+      (write-tensor (ok nil (put w 'written (nth 1 a))))
+      (graph-set (ok nil (w-st w 'graphs (set-graph (get (get w 'st) 'graphs) x (nth 1 a) (nth 2 a)))))
+      ((lt-stream-ws lt-claim-graph-ws) (ok 9223372037409775872 w))
+      (lt-classic-graph-ws (ok 9223372037520775808 w))
+      (graph-stream-ws (ok 9223372037742775808 w))
+      (graph-pin-alloc (ok 9223372037853775872 w))
+      (lt-wait-event (progn (chk "wait for a live event up to an i64 deadline"
+                             (and (live-p w 'event x) (integerp (nth 1 a)) (<= (nth 1 a) 9223372036854775807)))
+                       (if (has w 'hang) (ok nil w) (ok t (host-sees w (clock w x))))))
+      (sync (ok (get w 'sync-value) (host-sees w (clock w (sname w (get (get w 'st) 'stream))))))
+      (defer-handle (ok nil (deferred w x)))
+      ((xf-launch w4t-launch l3-launch)
+       (let* ((r (cdr a)) (ps (case op (xf-launch (nth 4 r)) (w4t-launch (nth 2 r)) (else (nth 3 r))))
+              (gs (list (nth 0 r) (nth 1 r) 1 (case op (w4t-launch 256) (else (nth 2 r)))
+                        (case op (xf-launch (nth 3 r)) (else 1)) 1)))
+         (progn
+           (check-launch w (svc-entry op x) gs ps)
+           (ok nil (covered w (svc-entry op x) gs ps (get (get w 'st) 'stream))))))
+      (paged-step (ok 4242 w))
+      (dist-group (if (has w 'no-group)
+                    (cons (cons 'err (cons "ERR_INVALID_ARG" "invalid or inactive pg_id")) w)
+                    (ok (or (get w 'group) (map 'id x 'nccl t 'rank 0 'world 2)) w)))
+      (dist-preflight
+        (ok (or (get w 'wants) (list (nth 3 a) (nth 3 a)))
+            (put w 'joins (cons (list (nth 1 a) (nth 3 a) (nth 5 a)) (get w 'joins)))))
+      (dist-oneshot-default (ok t w))
+      (cgraph-begin
+        (ok nil
+            (w-st (w-st (w-st w 'capturing t) 'capturing-gid 1) 'graphs
+                  (list (map 'gid 1 'id 101 'seq 9 'stream nil 'static-epoch nil 'exec 31337)))))
+      (cgraph-end (ok 101 (w-st (w-st w 'capturing nil) 'capturing-gid 0)))
+      (cgraph-abort (ok nil (w-st w 'aborted t)))
+      (cgraph-discard (ok nil (w-st w 'graphs nil)))
+      (cgraph-confirm-ended (ok t w))
+      (dist-graph-run
+        (let ((k (cap-key (w-st w 'capturing-gid x))))
+          (ok nil (if (nth 2 a) w
+                      (use-blocks (w-st (put w 'us (+ 500 (get w 'us))) 'last-batch-ms 2.0) (get (get w 'st) 'stream)
+                                  (get (get w 'gb) k)
+                    "step replay")))))
+      (file-open (if (has (get w 'files) x)
+                   (let ((fd (get w 'next)))
+                     (ok fd
+                         (track (put (put (put w 'next (+ fd 4096)) (cat "fd" (str fd)) x) (cat "at" (str fd)) 0) 'file fd t)))
+                   (cons (cons 'err (cons "ERR_IO" "path is not reachable")) w)))
+      (file-close (ok nil (track w 'file x nil)))
+      (file-read (let* ((k (cat "at" (str x))) (s (get (get w 'files) (get w (cat "fd" (str x))))) (i (p/fix (get w k)))
+                        (e (p/fix (p/mn (len s) (+ i (nth 1 a))))))
+                   (ok (sub s i e) (put w k e))))
+      (st-open (ok 'hf w))
+      (st-read (ok (zeros (nth 3 a)) w))
+      (pp-setup (ok (put (put x 'pp 'pipe) 'pp-world 2) w))
+      (pp-plan (ok x w))
+      (pp-fill (ok (cons (put x 'next-run 1) (cat "9 " (str (nth 2 a)) " " (str (nth 3 a)))) w))
+      ((mark-graph-failed graph-touch dist-abort dist-abort-stuck dist-graph-opt-in dist-launch dist-wait
+         dist-capture-allreduce dist-capture-allgather lt-warm-graph-ws lt-seed-gemm xf-ensure w4t-ensure l3-ensure paged-close l3-w4-linear
+         st-prepare st-check-size st-upload st-upload-rows st-quant st-count st-close pp-fixture-rowpar pp-hf-rowpar pp-rowpar pp-warm pp-close)
+       (ok nil w))
+      (else (error (cat "cuda_llm_test FAIL: unknown service " (str op)))))))
+;; One op: answers a query, or logs the call, applies an injected failure and performs it.
+(def- mock ((w map) (op sym) (a list)) -> pair
+  (if (query-p op)
+    (cons (if (and (eq op 'mono-ns) (has w 'clock-off)) 0 (m-query w op a)) w)
+    (let* ((w1 (put (put w 'log (cons (cons op a) (get w 'log))) 'us (+ 1 (get w 'us)))) (f (get (get w 'fail) op))
+           (drv (or (string-eq-at (str op) 0 "cu") nil)) (n (if f (car f) -1))
+           (w2 (if f (put w1 'fail (put (get w1 'fail) op (cons (fx- n 1) (cdr f)))) w1)))
+      (cond ((and drv (not (strict w op a))) (cons nil w))
+            ((and f (fx<= n 0)) (cons (if drv (cons (cdr f) 0) (cons 'err (cons "ERR_MOCK" (cat (str op) " refused")))) w2))
+            (drv (m-driver w2 op a))
+            (t (m-service w2 op a))))))
+
+;; ---- harness ----
+
+;; Fields of s separated by blanks.
+(def- words ((s str)) -> list
+  (let ((go (lambda (self i) -> any
+              (if (fx>= i (len s))
+                nil
+                (let ((e (string-find s " " i)))
+                  (if (fx< e 0) (list (sub s i (len s))) (cons (sub s i e) (self self (fx+ e 1)))))))))
+    (go go 0)))
+;; The mock as a runtime: its state is the world map, and the PTX text of a module is just its key.
+(struct World (m map))
+(impl (l/LlmDriver World)
+  (def llm-op ((x World) (op sym) (args list)) -> (pair any World) (let ((r (mock (world-m x) op args))) (cons (car r) (make-world (cdr r)))))
+  (def llm-ptx-text ((x World) (key sym)) -> str (str key)))
+;; A session over world w.
+(def- start ((w map)) -> (l/LlmCtx World) (l/make-cuda-llm-ctx (make-world w)))
+;; Runs one request line; the result is (reply . session).
+(def- rq ((c (l/LlmCtx World)) (line str)) -> pair
+  (let* ((ws (words line)) (r (l/cuda-llm-try-dispatch c (car ws) (cdr ws))))
+    (cond ((null r) (error (cat "cuda_llm_test FAIL: not handled: " line)))
+          ((eq (car (car r)) 'ok)
+           (cons (car r) (with (cdr r) (put (wo (cdr r)) 'cov (put (get (wo (cdr r)) 'cov) (cat "verb " (car ws)) t)))))
+          (t r))))
+;; World of a session.
+(def- wo ((c (l/LlmCtx World))) -> map (world-m (l/llmctx-world c)))
+;; The session over an edited world.
+(def- with ((c (l/LlmCtx World)) (w map)) -> (l/LlmCtx World) (l/llmctx-with-world c (make-world w)))
+;; The session with an empty log.
+(def- quiet ((c (l/LlmCtx World))) -> (l/LlmCtx World) (with c (put (put (wo c) 'log nil) 'runs nil)))
+;; Logged calls of op in order.
+(def- calls ((c (l/LlmCtx World)) (op sym)) -> list
+  (let ((go (lambda (self xs acc) -> any
+              (cond ((null xs) acc)
+                    ((eq (car (car xs)) op) (self self (cdr xs) (cons (cdr (car xs)) acc)))
+                    (t (self self (cdr xs) acc))))))
+    (go go (get (wo c) 'log) nil)))
+;; Launches in order as "entry gx gy gz block".
+(def- launches ((c (l/LlmCtx World))) -> list
+  (let ((go (lambda (self xs) -> any
+              (if (null xs)
+                nil
+                (let ((a (car xs)))
+                  (cons (cat (get (get (wo c) 'fns) (nth 0 a)) " " (str (nth 1 a)) " " (str (nth 2 a)) " " (str (nth 3 a)) " "
+                             (str (nth 4 a)))
+                        (self self (cdr xs))))))))
+    (go go (calls c 'cuLaunchKernel))))
+;; Parameter values of launch i.
+(def- params ((c (l/LlmCtx World)) (i i64)) -> list
+  (let ((go (lambda (self ps) -> any (if (null ps) nil (cons (cdr (car ps)) (self self (cdr ps)))))))
+    (go go (nth 9 (nth i (calls c 'cuLaunchKernel))))))
+;; Launch k of entry nm since the log was last cleared, as (entry grid parameters stream).
+(def- run-of ((c (l/LlmCtx World)) (nm str) (k i64)) -> list
+  (let* ((go (lambda (self xs n) -> any
+               (cond ((null xs) (error (cat "cuda_llm_test FAIL: no launch " (str k) " of " nm)))
+                     ((not (equal (car (car xs)) nm)) (self self (cdr xs) n))
+                     ((fx= n k) (car xs))
+                     (t (self self (cdr xs) (fx+ n 1)))))))
+    (go go (reverse (get (wo c) 'runs)) 0)))
+;; Its parameter values by PTX name, so an expectation says what the kernel receives and not where the module put it.
+(def- named ((c (l/LlmCtx World)) (nm str) (k i64)) -> map
+  (let ((go (lambda (self ns ps m) -> any (if (null ns) m (self self (cdr ns) (cdr ps) (put m (car ns) (cdr (car ps))))))))
+    (go go (cdr (get (get (wo c) 'sigs) nm)) (nth 2 (run-of c nm k)) (map))))
+;; Expects all parameters of launch k of entry nm.
+(def- vals ((c (l/LlmCtx World)) (nm str) (k i64) (want map)) -> bool
+  (let* ((got (named c nm k))
+         (go (lambda (self ks) -> any
+               (or (null ks)
+                   (progn (same (cat nm " #" (str k) " parameter " (car ks)) (get got (car ks)) (get want (car ks)))
+                          (self self (cdr ks)))))))
+    (progn (go go (map-keys got)) (same (cat nm " parameters") (len got) (len want)))))
+;; What the sessions of a test group covered: launched entry points and verbs that succeeded.
+(def- covs ((cs list)) -> map (union-maps (map-of (lambda (c) -> any (get (wo c) 'cov)) cs) (map)))
+;; Union of maps.
+(def- union-maps ((ms list) (acc map)) -> map
+  (let ((add (lambda (self ks m) -> any (if (null ks) m (self self (cdr ks) (put m (car ks) t))))))
+    (if (null ms) acc (union-maps (cdr ms) (add add (map-keys (car ms)) acc)))))
+;; f of each element of xs.
+(def- map-of ((f fn) (xs list)) -> list (if (null xs) nil (cons (funcall f (car xs)) (map-of f (cdr xs)))))
+;; Runs line from a quiet log, expects success and launches ls, and returns the session.
+(def- ok-l ((c (l/LlmCtx World)) (line str) (ls list)) -> (l/LlmCtx World)
+  (let ((r (rq (quiet c) line)))
+    (progn (same line (car r) (cons 'ok "")) (same (cat line " launches") (launches (cdr r)) ls) (cdr r))))
+;; Runs line and expects an error; returns the session.
+(def- bad-l ((c (l/LlmCtx World)) (line str) (code str) (msg str)) -> (l/LlmCtx World)
+  (let ((r (rq c line))) (progn (same line (car r) (cons 'err (cons code msg))) (cdr r))))
+;; Expects every (line code message) error.
+(def- bads ((c (l/LlmCtx World)) (xs list)) -> bool
+  (if (null xs) t (progn (bad-l c (nth 0 (car xs)) (nth 1 (car xs)) (nth 2 (car xs))) (bads c (cdr xs)))))
+;; Tears a session down and expects that nothing it created is left.
+(def- closed ((msg str) (c (l/LlmCtx World))) -> bool
+  (same (cat msg ": leaked objects") (map-keys (get (wo (l/cuda-llm-teardown! c)) 'live)) nil))
+;; f32 bits of a value.
+(def- fb ((x f64)) -> i64 (f64->f32-bits x))
+
+;; ---- numbers, tokens and JSON ----
+
+;; C number parsing and printf rounding.
+(def- t-numbers () -> bool
+  (let ((d (lambda (s) -> any (p/c-strtod s))))
+    (progn
+      (same "strtod" (list (d "1.5") (d "-.5") (d "5.") (d "1e3") (d "0x1.8p3") (d "-0x10") (d "inf") (d "-Infinity") (d " 2"))
+            (list 1.5 -0.5 5.0 1000.0 12.0 -16.0 (f64 "inf") (f64 "-inf") 2.0))
+      (same "strtod rejects" (list (d "") (d "x") (d "1e") (d "1.5x") (d ".") (d "0x") (d "1 ") (d "+") (d nil))
+            (list nil nil nil nil nil nil nil nil nil))
+      (same "nan" (map-of (lambda (s) -> any (let ((x (p/c-strtod s))) (cond ((null x) nil) ((f64= x x) x) (t 'nan))))
+                          (list "nan" "-NAN" "nan()" "nan(0x7_Fz)" "nan(foo bar)" "nan( )" "nan(a-b)" "nan(a)b)" "nan(" "nan)"
+                                "nanx"))
+            (list 'nan 'nan 'nan 'nan nil nil nil nil nil nil nil))
+      (same "wait limit"
+            (map-of (lambda (s) -> any (p/wait-ms s 5000)) (list nil "" "250" " +7" "-0" "-1" "0" "1x" "9223372036854775808"))
+            (list 5000 5000 250 7 0 5000 0 5000 5000))
+      (same "u64 with many zeros"
+            (list (p/parse-u64 (cat (repeated "0" 400) "42")) (p/parse-u64 (repeated "0" 400)) (p/parse-u64 (repeated "1" 400)))
+            (list 42 0 nil))
+      (same "u64"
+            (list (p/parse-u64 "18446744073709551615") (p/parse-u64 "18446744073709551616") (p/parse-u64 "-1")
+                  (p/parse-u64 "+1") (p/parse-u64 ""))
+            (list 18446744073709551615 nil nil nil nil))
+      (same "i64"
+            (list (p/parse-i64 "-9223372036854775808") (p/parse-i64 "9223372036854775808") (p/parse-i64 "-")
+                  (p/parse-i64 "007"))
+            (list (- 0 9223372036854775808) nil nil 7))
+      (same "i32" (list (p/parse-i32 "2147483647") (p/parse-i32 "2147483648") (p/parse-i32 "-2147483648"))
+            (list 2147483647 nil -2147483648))
+      (same "fixed"
+            (list (p/fmt-fixed 0.25 1) (p/fmt-fixed 0.35 1) (p/fmt-fixed 2.5 0) (p/fmt-fixed 3.5 0) (p/fmt-fixed -1.0 1)
+                  (p/fmt-fixed 1.0e22 0))
+            (list "0.2" "0.3" "2" "4" "-1.0" "10000000000000000000000"))
+      (same "finite f32" (list (p/parse-finite-f32 "1e39") (p/parse-finite-f32 "1") (p/parse-f32 "1e39"))
+            (list nil 1065353216 2139095040)))))
+
+;; s repeated n times.
+(def- repeated ((s str) (n i64)) -> str
+  (if (fx<= n 0) "" (let ((h (repeated s (fx/ n 2)))) (cat h h (if (fx= (fxmod n 2) 1) s "")))))
+;; Float tokens much longer than any significand: exact values, each decided by a digit that a fixed-size buffer would lose.
+;; bits are those of the f64 that glibc returns.
+(def- t-long-numbers () -> bool
+  (let ((bits (lambda (s) -> any (let ((v (p/c-strtod s))) (if (null v) nil (f64->bits v))))) (one 4607182418800017408)
+        (z (repeated "0" 480))
+        (half "1.00000000000000011102230246251565404236316680908203125"))
+    (progn
+      (same "500 hex digits"
+            (map-of bits (list (cat "0x1" (repeated "0" 499) "p-1996") (cat "0x1.00000000000008" z "00000")
+                               (cat "0x1.00000000000008" z "00001")
+                               (cat "0x" (repeated "0" 499) "1p0") (cat "0x." (repeated "0" 499)
+                                                                        "1p2000") (cat "0x" (repeated "f" 500) "p-2000")
+                               (cat "0x" (repeated "f" 500)
+                                    "p0") (cat "0x" (repeated "0" 500)) (cat "-0x1" (repeated "0" 499) "p-1996")))
+            (list one one (+ one 1) one one one (f64->bits (f64 "inf")) 0 (+ one 9223372036854775808)))
+      (same "hex rounding at the ends of the range"
+            (map-of bits (list "0x1p-1074" "0x1p-1075" "0x1.00000000000001p-1075" "0x1.8p-1074" "0x1.0000000000003p-1024"
+                               "0x1.fffffffffffff7p1023"
+                               "0x1.fffffffffffff8p1023" "0x1p999999999999999999999" "0x1p-999999999999999999999" "0x0p99999999999999999999"))
+            (list 1 0 1 2 1125899906842625 9218868437227405311 9218868437227405312 9218868437227405312 0 0))
+      (same "300,000 decimal digits"
+            (map-of bits (list (cat half (repeated "0" 300000)) (cat half (repeated "0" 299999) "1")
+                               (cat "1" (repeated "0" 300000) "e-300000")
+                               (cat "0." (repeated "0" 299999) "1e300000") (cat (repeated "9" 300000)
+                                                                                "e-300000") (repeated "7" 300000)
+                               (cat "0." (repeated "0" 300000)) (cat (repeated "7" 300000) "x")))
+            (list one (+ one 1) one one one (f64->bits (f64 "inf")) 0 nil))
+      (same "a tie that digit 157 decides, as f32"
+            (p/parse-f32 (cat "3503246160812042988460087851281875685403857543697501458905279145782834361770482243201537172674476014275366156285680847848329"
+                              "4777561241062358021736145019531251e-202"))
+            3)
+      (same "a long integer token" (list (p/parse-u64 (repeated "1" 300000)) (p/parse-i64 (cat "-" (repeated "0" 300000) "5")))
+            (list nil -5)))))
+
+;; ---- sampling ----
+
+;; Tensors shared by the sampling requests: 3 f32 logits, 4 tokens, 5 the step, 6 bf16 logits, 7 probs, 8 ids, 9 history.
+(def- smp-world ((sigs map)) -> map
+  (w-tens (world0 sigs) '((3 0 3000000) (4 2 64) (5 4 1) (6 8 9000000) (7 0 9000) (8 2 9000) (9 2 4096) (10 0 2) (11 7 4096))))
+;; Greedy and stochastic routes, launch geometry and workspace reuse.
+(def- t-sampling ((sigs map)) -> map
+  (let* ((c0 (start (smp-world sigs))) (z "sampling/alien_sample_")
+         (c1 (ok-l c0 "SAMPLE_ARGMAX 3 4 4 1000" (list (cat z "zero_u32 2048 1 1 256") (cat z "argmax_f32 1 4 1 256"))))
+         (ws (nth 0 (nth 0 (calls c1 'cuMemAlloc_v2)))) (_a (same "first workspace" ws 2097152))
+         (base (- (nth 2 (params c1 1)) 262144))
+         (_b (same "argmax parameters" (params c1 1) (list (adr 3) (adr 4) (+ base 262144) base 1000 2048 1)))
+         (c2 (ok-l c1 "SAMPLE_ARGMAX 6 4 32 100000" (list (cat z "argmax_bf16 13 32 1 256"))))
+         (_c (same "no second allocation" (calls c2 'cuMemAlloc_v2) nil))
+         (c3 (ok-l c2 "SAMPLE_TOPK_TOPP 3 4 5 1 1000 50 0.9 0.7 7 1" (list (cat z "topk_f32 1 1 1 256")))) (q (params c3 0))
+         (_d (same "topk parameters"
+                   (list (nth 7 q) (nth 8 q) (nth 11 q) (nth 12 q) (nth 13 q) (nth 14 q) (nth 15 q) (nth 16 q) (nth 17 q)
+                         (nth 18 q) (nth 19 q) (nth 20 q) (nth 21 q))
+                   (list (+ base 1048576) 0 1000 1000 1 50 0 (fb 0.9) (p/smp-cexp-bits (fb 0.7)) 7 0 1 1)))
+         (c4 (ok-l c3 "SAMPLE_TOPK_TOPP 6 4 5 4 128256 50 0.9 1 -1 0 7 8" (list (cat z "topk0_bf16 32 4 1 256"))))
+         (_e (same "seed words" (list (nth 18 (params c4 0)) (nth 19 (params c4 0))) (list 4294967295 4294967295)))
+         (c5 (ok-l c4 "SAMPLE_TOPK_TOPP 3 4 5 2 1000 0 0.5 1 1 1"
+                   (list (cat z "topk_f32 1 2 1 256") (cat z "general_f32 2 1 1 512"))))
+         (c6 (ok-l c5 "SAMPLE_TOPK_TOPP 3 4 5 2 1000 0 1 1 1 1" (list (cat z "topk_f32 1 2 1 256"))))
+         (c7 (ok-l c6 "SAMPLE_TOPK_TOPP 3 4 5 2 1000 500 1 1 1 1" (list (cat z "general_f32 2 1 1 512"))))
+         (c8 (ok-l c7 "SAMPLE_TOPK_TOPP 3 4 5 2 100000 0 0.9 1 1 1"
+                   (list (cat z "zero_u32 4096 1 1 256") (cat z "zero_u32 1024 1 1 256") (cat z "tp1_f32 32 2 1 256")
+                         (cat z "tp2_f32 196 2 1 256") (cat z "tp4_f32 2 1 1 1024") (cat z "general_f32 2 1 1 512"))))
+         (c9 (ok-l c8 "SAMPLE_TOPK_TOPP 3 4 5 2 1000 40 1 0 1 1" (list (cat z "argmax_f32 1 2 1 256"))))
+         (ca (ok-l c9 "SAMPLE_REP_PENALTY 3 9 2 10000 64 1.2 0 0.5" (list (cat z "rep_penalty_f32 2 2 1 256"))))
+         (cb (ok-l ca "SAMPLE_REP_PENALTY 3 9 2 10000 0 1.2 0 0.5" nil)))
+    (progn
+      (vals c3 (cat z "topk_f32") 0
+            (map "xp" (adr 3) "op" (adr 4) "sp" (adr 5) "wkp" (+ base 1572864) "wip" (+ base 1573064) "wmp" (+ base 1573264)
+                 "cp" (+ base 786432)
+                 "dp" (+ base 1048576) "fp" 0 "pp" 0 "ip" 0 "V" 1000 "L" 1000 "C" 1 "K" 50 "mode" 0 "topp" (fb 0.9) "cexp"
+                 (fb (f64/ 1.4426950408889634 (f32-bits->f64 (fb 0.7)))) "seedlo" 7 "seedhi" 0 "adv" 1 "B" 1))
+      (vals c4 (cat z "topk0_bf16") 0
+            (map "xp" (adr 6) "op" (adr 4) "sp" (adr 5) "wkp" (+ base 1572864) "wip" (+ base (+ 1572864 25600)) "wmp"
+                 (+ base (+ 1572864 51200))
+                 "cp" (+ base 786432) "dp" (+ base 1048576) "fp" 0 "pp" (adr 7) "ip" (adr 8) "V" 128256 "L" 4008 "C" 32 "K" 50 "mode" 0 "topp" (fb 0.9)
+                 "cexp" (fb 1.4426950408889634) "seedlo" 4294967295 "seedhi" 4294967295 "adv" 0 "B" 4))
+      (vals c5 (cat z "general_f32") 0
+            (map "xp" (adr 3) "op" (adr 4) "sp" (adr 5) "fp" (+ base 1048832) "dp" (+ base 1048580) "V" 1000 "K" 0 "topp"
+                 (fb 0.5) "cexp"
+                 (fb 1.4426950408889634) "seedlo" 1 "seedhi" 0 "adv" 1 "B" 2 "segsh" 9))
+      (vals ca (cat z "rep_penalty_f32") 0
+            (map "x" (adr 3) "hist" (adr 9) "V" 10000 "H" 64 "rep" (fb 1.2) "pres" 0 "freq" (fb 0.5)))
+      (let* ((t1 (named c8 (cat z "tp1_f32") 0)) (t2 (named c8 (cat z "tp2_f32") 0)) (t4 (named c8 (cat z "tp4_f32") 0))
+             (g (lambda (m k) -> any (get m k))))
+        (progn
+          (same "top-p passes share their areas"
+                (list (g t2 "wfp") (g t2 "wmp") (g t4 "wfp") (g t4 "wmp") (g t4 "plp") (g t4 "srp") (g t4 "ccp") (g t4 "cup")
+                      (g t4 "L2") (g t4 "C2"))
+                (list (g t1 "wfp") (g t1 "wmp") (g t1 "wfp") (g t1 "wmp") (g t2 "plp") (g t2 "srp") (g t2 "ccp") (g t2 "cup")
+                      (g t2 "L2") (g t2 "C2")))
+          (same "top-p shape"
+                (list (g t1 "V") (g t1 "L") (g t1 "C") (g t2 "L2") (g t2 "C2") (g t2 "C") (g t4 "K") (g t4 "B") (g t2 "topp"))
+                (list 100000 3125 32 511 196 32 128 2 (fb 0.9)))
+          (same "top-p histogram and mass areas" (- (g t2 "hmp") (g t2 "hcp")) (* 1024 2))
+          (same "blocks of top-p" (length (calls c8 'cuMemAlloc_v2)) 2)))
+      (closed "sampling" cb)
+      (covs (list (bf16-sampling cb))))))
+;; The bf16 kernels of every route, and the f32 one of the first-pass top-K, with their logits argument.
+(def- bf16-sampling ((c0 (l/LlmCtx World))) -> (l/LlmCtx World)
+  (let* ((z "sampling/alien_sample_")
+         (x (lambda (c nm) -> any (get (named c (cat z nm) 0) (if (string-eq-at nm 0 "rep") "x" "xp"))))
+         (c1 (ok-l c0 "SAMPLE_TOPK_TOPP 6 4 5 1 1000 50 0.9 0.7 7 1" (list (cat z "topk_bf16 1 1 1 256"))))
+         (c2 (ok-l c1 "SAMPLE_TOPK_TOPP 6 4 5 2 1000 500 1 1 1 1" (list (cat z "general_bf16 2 1 1 512"))))
+         (c3 (ok-l c2 "SAMPLE_TOPK_TOPP 6 4 5 2 100000 0 0.9 1 1 1"
+                   (list (cat z "tp1_bf16 32 2 1 256") (cat z "tp2_bf16 196 2 1 256") (cat z "tp4_bf16 2 1 1 1024")
+                         (cat z "general_bf16 2 1 1 512"))))
+         (c4 (ok-l c3 "SAMPLE_REP_PENALTY 6 9 2 10000 64 1.2 0.25 0.5" (list (cat z "rep_penalty_bf16 2 2 1 256"))))
+         (c5 (ok-l c4 "SAMPLE_TOPK_TOPP 3 4 5 2 100000 50 0.9 1 1 1" (list (cat z "topk0_f32 25 2 1 256")))))
+    (progn
+      (same "bf16 logits"
+            (list (x c1 "topk_bf16") (x c2 "general_bf16") (x c3 "tp1_bf16") (x c3 "tp2_bf16") (x c3 "tp4_bf16")
+                  (x c4 "rep_penalty_bf16"))
+            (repeat-of (adr 6) 6))
+      (same "f32 first pass" (x c5 "topk0_f32") (adr 3))
+      (same "penalties"
+            (sub-list (map-of (lambda (k) -> any (get (named c4 (cat z "rep_penalty_bf16") 0) k)) (list "rep" "pres" "freq")) 3)
+            (list (fb 1.2) (fb 0.25) (fb 0.5)))
+      c5)))
+;; n copies of x.
+(def- repeat-of ((x any) (n i64)) -> list (if (fx<= n 0) nil (cons x (repeat-of x (fx- n 1)))))
+;; SwiGLU kernels: aligned vector and scalar variants, forward and backward.
+(def- t-swiglu ((sigs map)) -> map
+  (let* ((c0 (start (w-tens (world0 sigs)
+                            '((3 8 4096) (4 8 2048) (5 0 800) (6 0 400) (7 8 4096) (8 0 4096) (9 0 2048) (10 0 4096) (11 0 800)))))
+         (z "sampling/alien_swiglu_") (c1 (ok-l c0 "SWIGLU_SPLIT_FWD 3 4 4 512 0" (list (cat z "fwd_v_bf16 1 4 1 256"))))
+         (c2 (ok-l c1 "SWIGLU_SPLIT_FWD 5 6 1 399 1" (list (cat z "fwd_s 2 1 1 256"))))
+         (_a (same "scalar flag" (params c2 0) (list (adr 5) (adr 6) 1 399 1 0)))
+         (c3 (ok-l c2 "SWIGLU_SPLIT_BWD 3 4 7 4 512 0" (list (cat z "bwd_v_bf16 1 4 1 256"))))
+         (c4 (ok-l c3 "SWIGLU_SPLIT_BWD 3 4 3 4 512 0" (list (cat z "bwd_v_bf16 1 4 1 256"))))
+         (c5 (ok-l c4 "SWIGLU_SPLIT_FWD 8 9 4 512 1" (list (cat z "fwd_v_f32 1 4 1 256"))))
+         (c6 (ok-l c5 "SWIGLU_SPLIT_BWD 8 9 10 4 512 1" (list (cat z "bwd_v_f32 1 4 1 256"))))
+         (c7 (ok-l c6 "SWIGLU_SPLIT_BWD 5 6 11 1 399 1" (list (cat z "bwd_s 2 1 1 256"))))
+         (v (lambda (gu m h ly) -> any (map "gu" (adr gu) "M" m "H" h "layout" ly)))
+         (msg "SWIGLU_SPLIT: gate_up [M,2H], out/dout same CUDA f32|bf16 dtype, layout 0|1"))
+    (progn
+      (bads c4
+            (list (list "SWIGLU_SPLIT_FWD 3 4 4 512" "ERR_PARSE" "SWIGLU_SPLIT_FWD expects gate_up out M H layout")
+                  (list "SWIGLU_SPLIT_BWD 3 4 7 4 512" "ERR_PARSE" "SWIGLU_SPLIT_BWD expects gate_up dout dgate_up M H layout")
+                  (list "SWIGLU_SPLIT_FWD 3 6 1 8 0" "ERR_INVALID_ARG" msg)
+                  (list "SWIGLU_SPLIT_FWD 3 4 4 512 2" "ERR_INVALID_ARG" msg)
+                  (list "SWIGLU_SPLIT_FWD 3 3 4 512 0" "ERR_INVALID_ARG" "SWIGLU_SPLIT_FWD: out must not overlap gate_up")
+                  (list "SWIGLU_SPLIT_BWD 3 7 7 4 512 0" "ERR_INVALID_ARG"
+                        "SWIGLU_SPLIT_BWD: dgate_up must not overlap dout or partially overlap gate_up")))
+      (vals c1 (cat z "fwd_v_bf16") 0 (put (v 3 4 512 0) "out" (adr 4)))
+      (vals c2 (cat z "fwd_s") 0 (put (put (v 5 1 399 1) "out" (adr 6)) "bf16" 0))
+      (vals c3 (cat z "bwd_v_bf16") 0 (put (put (v 3 4 512 0) "dout" (adr 4)) "dgu" (adr 7)))
+      (vals c4 (cat z "bwd_v_bf16") 0 (put (put (v 3 4 512 0) "dout" (adr 4)) "dgu" (adr 3)))
+      (vals c5 (cat z "fwd_v_f32") 0 (put (v 8 4 512 1) "out" (adr 9)))
+      (vals c6 (cat z "bwd_v_f32") 0 (put (put (v 8 4 512 1) "dout" (adr 9)) "dgu" (adr 10)))
+      (vals c7 (cat z "bwd_s") 0 (put (put (put (v 5 1 399 1) "dout" (adr 6)) "dgu" (adr 11)) "bf16" 0))
+      (closed "swiglu" c7)
+      (covs (list c7)))))
+;; SAMPLE_ARGMAX with valid dtypes refuses tokens that share memory with the logits, whether the two ranges are equal, one
+;; holds the other or they only meet at an end. Ranges that touch are fine. Tensor 12 holds the tokens, 4 in 16 bytes.
+(def- t-argmax-overlap ((sigs map)) -> bool
+  (let* ((w (smp-world sigs))
+         (at (lambda (h off) -> any (start (w-at w 12 2 4 (+ (adr h) off)))))
+         (no (lambda (h off line) -> any
+               (let ((d (bad-l (at h off) line "ERR_INVALID_ARG" "SAMPLE_ARGMAX: output must not overlap logits")))
+                 (same (cat line " launches nothing") (launches d) nil))))
+         (yes (lambda (h off line) -> any (closed "tokens next to the logits" (go1 (at h off) line))))
+         (f32 "SAMPLE_ARGMAX 3 12 4 1") (bf16 "SAMPLE_ARGMAX 6 12 4 2"))
+    (progn
+      ;; The logits have 16 bytes as well: full overlap, then 8 bytes and 1 element at either end.
+      (no 3 0 f32) (no 3 8 f32) (no 3 -8 f32) (no 3 12 f32) (no 3 -12 f32)
+      (no 6 0 bf16) (no 6 8 bf16) (no 6 -8 bf16) (no 6 12 bf16) (no 6 -12 bf16)
+      ;; Tokens inside larger logits.
+      (no 3 4000 "SAMPLE_ARGMAX 3 12 4 1000") (no 6 4000 "SAMPLE_ARGMAX 6 12 4 1000")
+      (yes 3 16 f32) (yes 3 -16 f32) (yes 6 16 bf16) (yes 6 -16 bf16))))
+;; Rejected sampling requests and driver failures.
+(def- t-sampling-errors ((sigs map)) -> bool
+  (let* ((w (smp-world sigs)) (c (cdr (rq (start w) "SAMPLE_ARGMAX 3 4 1 10"))) (inv "ERR_INVALID_ARG")
+         (dims "need 1 <= B <= 65535 and 1 <= V <= 2^31 - 2^23")
+         (use "SAMPLE_TOPK_TOPP expects logits out step B V top_k top_p temperature seed advance [probs ids]"))
+    (progn
+      (bads c
+            (list (list "SAMPLE_ARGMAX 3 4 4" "ERR_PARSE" "SAMPLE_ARGMAX expects logits out B V")
+                  (list "SAMPLE_ARGMAX 3 4 0 10" inv dims) (list "SAMPLE_ARGMAX 3 4 65536 1" inv dims)
+                  (list "SAMPLE_ARGMAX 4 4 1 10" inv "logits must be a CUDA f32/bf16 slot with numel >= B*V")
+                  (list "SAMPLE_ARGMAX 99 4 1 10" inv "logits must be a CUDA f32/bf16 slot with numel >= B*V")
+                  (list "SAMPLE_ARGMAX 3 3 1 10" inv "token output must be a CUDA i32 slot with numel >= B")
+                  (list "SAMPLE_TOPK_TOPP 3 4 5 1 10 0 1 1 1" "ERR_PARSE" use)
+                  (list "SAMPLE_TOPK_TOPP 3 4 5 1 10 0 x 1 1 1" "ERR_PARSE" use)
+                  (list "SAMPLE_TOPK_TOPP 3 4 5 1 10 0 1 inf 1 1" inv "temperature must be finite (<= 0 means greedy)")
+                  (list "SAMPLE_TOPK_TOPP 3 4 5 1 10 5 1 0 1 1 7 8" inv "probs/ids outputs need temperature > 0")
+                  (list "SAMPLE_TOPK_TOPP 3 4 5 1 10 5 1 1 1 1 7 99" inv "bad probs/ids handle")
+                  (list "SAMPLE_TOPK_TOPP 3 4 4 1 10 5 1 1 1 1" inv "step must be a CUDA i64/u64 slot (numel >= 1)")
+                  (list "SAMPLE_TOPK_TOPP 3 4 5 1 10 5 0 1 1 1" inv "top_p must be in (0, 1] (>= 1 disables)")
+                  (list "SAMPLE_TOPK_TOPP 3 4 5 1 10 5 -1 1 1 1" inv "top_p must be in (0, 1] (>= 1 disables)")
+                  (list "SAMPLE_TOPK_TOPP 3 4 5 1 1000 0 1 1 1 1 7 8" inv
+                        "probs/ids outputs need 1 <= top_k <= 128 or top-p-only sampling")
+                  (list "SAMPLE_TOPK_TOPP 3 4 5 1 1000 5 1 1 1 1 10 8" inv
+                        "probs (f32) / ids (i32) need numel >= B * width (width = top_k, or 128 for top-p-only)")
+                  (list "SAMPLE_TOPK_TOPP 3 4 5 1 1000 5 1 1 1 1 7 4" inv
+                        "SAMPLE_TOPK_TOPP: outputs must not overlap inputs or each other")
+                  (list "SAMPLE_REP_PENALTY 3 9 1 10 5 1 1" "ERR_PARSE"
+                        "SAMPLE_REP_PENALTY expects logits hist B V H repetition presence frequency")
+                  (list "SAMPLE_REP_PENALTY 3 9 1 10 5000 1 1 1" inv "history must be a CUDA i32 slot with numel >= B*H")
+                  (list "SAMPLE_REP_PENALTY 3 9 1 10 5 0 1 1" inv "need finite penalties and repetition_penalty > 0")
+                  (list "SAMPLE_REP_PENALTY 3 9 1 10 2147483647 1 1 1" inv "history width exceeds the CUDA index range")))
+      (bad-l (start (w-st w 'cuda nil)) "SAMPLE_ARGMAX 3 4 1 10" "ERR_NO_CUDA" "CUDA not initialized")
+      (bad-l (start (w-st w 'capturing t)) "SAMPLE_ARGMAX 3 4 1 10" inv
+             "sampling module must be warmed up by one eager call before CUDA Graph capture")
+      (closed "module load"
+              (bad-l (start (w-fail w 'cuModuleLoadDataEx 0 3)) "SAMPLE_ARGMAX 3 4 1 10" "ERR_CUDA"
+                     "cuModuleLoadDataEx(sampling) failed: 3"))
+      (closed "entry lookup"
+              (bad-l (start (w-fail w 'cuModuleGetFunction 2 5)) "SAMPLE_ARGMAX 3 4 1 10" "ERR_CUDA"
+                     "cuModuleGetFunction(alien_sample_argmax_bf16) failed"))
+      (closed "workspace allocation"
+              (bad-l (start (w-fail w 'cuMemAlloc_v2 0 2)) "SAMPLE_ARGMAX 3 4 1 10" "ERR_OOM" "sampling cuMemAlloc failed"))
+      (closed "zeroing launch"
+              (bad-l (start (w-fail w 'cuLaunchKernel 0 9)) "SAMPLE_ARGMAX 3 4 1 10" "ERR_CUDA"
+                     "sampling workspace zero launch failed: 9"))
+      (closed "launch"
+              (bad-l (start (w-fail w 'cuLaunchKernel 1 9)) "SAMPLE_ARGMAX 3 4 1 10" "ERR_CUDA"
+                     "SAMPLE_ARGMAX launch failed: 9")))))
+;; Workspaces under CUDA Graph capture: growth is refused, use is recorded, and a pinned buffer outlives the graph only.
+(def- t-sampling-graphs ((sigs map)) -> bool
+  (let* ((c1 (cdr (rq (start (smp-world sigs)) "SAMPLE_ARGMAX 3 4 1 10")))
+         (cap (w-st (w-st (w-st (wo c1) 'capturing t) 'capturing-gid 1) 'graphs (list (map 'gid 1 'id 77 'seq 5 'stream nil))))
+         (big "SAMPLE_TOPK_TOPP 3 4 5 2 100000 0 0.9 1 1 1")
+         (grow "sampling workspace must grow: run the op once eagerly on this stream at this shape before CUDA Graph capture")
+         (_a (bad-l (with c1 cap) big "ERR_INVALID_ARG" grow))
+         (_b (bad-l (with c1 (w-st cap 'capturing-gid 3)) "SAMPLE_ARGMAX 3 4 1 10" "ERR_INVALID_ARG"
+                    "sampling requires a managed CUDA Graph capture"))
+         (c2 (cdr (rq (with c1 cap) "SAMPLE_ARGMAX 3 4 1 10"))) (gs (get (get (wo c2) 'st) 'graphs))
+         (_c (same "graph remembers its stream" (get (car gs) 'stream) 1))
+         (c3 (with c2 (w-st (w-st (wo c2) 'capturing nil) 'capturing-gid 0))) (c4 (cdr (rq (quiet c3) big)))
+         (_d (same "the graph's buffer is not freed" (calls c4 'cuMemFree_v2) nil))
+         (c5 (cdr (rq (quiet c4) "SAMPLE_ARGMAX 3 4 1 10"))) (_e (same "still pinned" (calls c5 'cuMemFree_v2) nil))
+         (c6 (cdr (rq (quiet (with c5 (w-st (wo c5) 'graphs nil))) "SAMPLE_ARGMAX 3 4 1 10")))
+         (g (lambda (stream verb arg) -> any (l/cuda-llm-graph-guard (with c5 (w-st (wo c5) 'stream stream)) verb (list arg)))))
+    (progn
+      (same "freed with the graph" (list (length (calls c6 'cuMemFree_v2)) (length (calls c6 'cuEventDestroy_v2))) '(1 1))
+      (same "replay stream"
+            (list (g 1 "CGRAPH_RUN" "77") (g 3 "CGRAPH_RUN" "77") (g 3 "CGRAPH_RUN" "78") (g 3 "CGRAPH_BEGIN" "77"))
+            (list nil (cons "ERR_INVALID_ARG" "sampling graph must replay on its capture stream") nil nil))
+      (same "stream still used"
+            (l/cuda-llm-graph-guard (with c5 (w-st (wo c5) 'graphs (list (map 'gid 1 'id 77 'seq 5 'stream 5)))) "STREAM_FREE"
+              (list "1"))
+            (cons "ERR_INVALID_ARG" "free the sampling graph before destroying its capture stream"))
+      (closed "graphs" c6))))
+
+;; ---- sampling scratch between streams ----
+
+;; A small request, which fits the first workspace of a stream, and one that needs more memory and the top-p state.
+(def- small () -> str "SAMPLE_ARGMAX 3 4 1 10")
+(def- big () -> str "SAMPLE_TOPK_TOPP 3 4 5 2 100000 0 0.9 1 1 1")
+;; Session that has switched to stream s the way a runtime does it, with live as the streams that exist besides the default
+;; ones.
+(def- on ((c (l/LlmCtx World)) (s int) (live list)) -> (l/LlmCtx World)
+  (let ((d (l/cuda-llm-select-stream! c s))) (with d (w-st (wo d) 'streams live))))
+;; Runs line from a quiet log and expects success.
+(def- go1 ((c (l/LlmCtx World)) (line str)) -> (l/LlmCtx World)
+  (let ((r (rq (quiet c) line))) (progn (same line (car r) (cons 'ok "")) (cdr r))))
+;; World of c edited by f.
+(def- edit ((c (l/LlmCtx World)) (f fn)) -> (l/LlmCtx World) (with c (funcall f (wo c))))
+;; Numbers of allocations, frees, stream waits, host waits and joins in the log.
+(def- tally ((c (l/LlmCtx World))) -> list
+  (map-of (lambda (op) -> any (length (calls c op))) '(cuMemAlloc_v2 cuMemFree_v2 cuStreamWaitEvent lt-wait-event sync)))
+;; Base of the workspace that the last SAMPLE_ARGMAX used.
+(def- base-of ((c (l/LlmCtx World))) -> any (get (named c "sampling/alien_sample_argmax_f32" 0) "cnt"))
+;; Session in which streams from s to e - 1 have each used a workspace of their own, all of them still live.
+(def- fill-slots ((c (l/LlmCtx World)) (s i64) (e i64) (live list)) -> (l/LlmCtx World)
+  (if (fx>= s e)
+    c
+    (let ((d (go1 (on c s live) (small))))
+      (progn (same "a workspace per stream" (tally d) '(1 0 0 0 0)) (fill-slots d (fx+ s 1) e live)))))
+;; Integers from a to b - 1.
+(def- range ((a i64) (b i64)) -> list (if (fx>= a b) nil (cons a (range (fx+ a 1) b))))
+;; Last ops of the log, newest first.
+(def- tail-ops ((c (l/LlmCtx World)) (n i64)) -> list (sub-list (map-of (lambda (e) -> any (car e)) (get (wo c) 'log)) n))
+;; Error that a stream gets when nothing orders its work.
+(def- lost () -> pair (cons "ERR_SESSION_POISONED" "could not order sampling workspace"))
+
+;; A workspace passes to another stream only after its last use: by the event query when it is idle, by a stream wait or a
+;; bounded host wait when it is busy. A stream that got the handle of an older one counts as another stream.
+(def- t-streams ((sigs map)) -> map
+  (let* ((busy (lambda (w) -> any (put w 'busy t))) (idle (lambda (w) -> any (del w 'busy)))
+         (c0 (edit (start (smp-world sigs)) busy))
+         (c1 (go1 (on c0 101 '(101)) (small))) (ev (car (car (calls c1 'cuEventRecord))))
+         (_a (same "each use is recorded" (list (calls c1 'cuEventCreate) (calls c1 'cuEventRecord) (tail-ops c1 1))
+                   (list (list (list 2)) (list (list ev 101)) '(cuEventRecord))))
+         (c2 (go1 c1 (small))) (_b (same "the owner needs no wait" (list (tally c2) (calls c2 'cuEventRecord))
+                                         (list '(0 0 0 0 0) (list (list ev 101)))))
+         (c3 (go1 (on c2 102 '(101 102)) (small))) (_c (same "another live stream has its own" (tally c3) '(1 0 0 0 0)))
+         (d1 (go1 (on c2 103 '(103)) (small))) (_d (same "unfinished work of a dead stream holds its workspace" (tally d1)
+                                                         '(1 0 0 0 0)))
+         (d2 (go1 (on (edit c2 idle) 103 '(103)) (small)))
+         (_e (same "an idle workspace is taken over" (list (tally d2) (base-of d2) (calls d2 'cuEventRecord))
+                   (list '(0 0 0 0 0) (base-of c1) (list (list ev 103)))))
+         (full (fill-slots c0 101 119 (range 101 119))) (ev1 (car (car (calls c1 'cuEventRecord))))
+         (_f (bad-l (on full 119 (range 101 120)) (small) "ERR_OOM" "sampling workspace table full"))
+         (f1 (go1 (on full 119 '(119)) (small)))
+         (_g (same "with no other left, a busy one is taken after a stream wait"
+                   (list (tally f1) (calls f1 'cuStreamWaitEvent)
+                         (map-of (lambda (e) -> any (car e)) (sub-list (reverse (get (wo f1) 'log)) 20)))
+                   (list '(0 0 1 0 0) (list (list 119 ev1 0))
+                         (append (repeat-of 'cuEventQuery 18) '(cuStreamWaitEvent cuLaunchKernel)))))
+         (re (lambda (w) -> any (restream w 101))) (h1 (go1 (on (edit c2 re) 101 '(101)) (small)))
+         (_h (same "a new stream with the old handle waits" (list (tally h1) (calls h1 'cuStreamWaitEvent))
+                   (list '(0 0 1 0 0) (list (list 101 ev 0)))))
+         (_h2 (same "once" (tally (go1 h1 (small))) '(0 0 0 0 0))))
+    (progn (t-host-waits c2 ev) (closed "streams" f1) (closed "stream handle reuse" h1) (closed "idle takeover" d2)
+           (covs (list f1)))))
+;; Without cuStreamWaitEvent the host waits for the event, up to ALIEN_ML_NCCL_TIMEOUT_MS; without events each request joins
+;; its stream. A wait that fails poisons the session before anything is launched. c has used a workspace on stream 101 with
+;; event ev.
+(def- t-host-waits ((c (l/LlmCtx World)) (ev any)) -> bool
+  (let* ((again (lambda ((c (l/LlmCtx World)) f) -> (l/LlmCtx World) (on (edit (edit c (lambda (w) -> any (restream w 101))) f)
+                                                                         101 '(101))))
+         (no (lambda (w ops) -> any (put w 'missing ops))) (h (funcall again c (lambda (w) -> any (no w '(cuStreamWaitEvent)))))
+         (lim (lambda ((c (l/LlmCtx World)) (ms any)) -> any
+                (let* ((x (if ms (with c (w-env (wo c) "ALIEN_ML_NCCL_TIMEOUT_MS" ms)) c)) (d (go1 x (small)))
+                       (a (car (calls d 'lt-wait-event))))
+                  (progn (same "host wait" (list (tally d) (nth 0 a)) (list '(0 0 0 1 0) ev))
+                         (/ (- (nth 1 a) (* 1000 (get (wo x) 'us))) 1000000)))))
+         (dead (lambda ((c (l/LlmCtx World))) -> any
+                 (let ((d (bad-l (quiet c) (small) (car (lost)) (cdr (lost)))))
+                   (same "a lost session launches nothing more" (list (get (get (wo d) 'st) 'poisoned) (launches d))
+                         (list t nil)))))
+         (e (funcall again c (lambda (w) -> any (no w '(cuEventCreate))))) (fresh (start (put (put (wo c) 'missing '(cuEventCreate)) 'live (map)))))
+    (progn
+      (same "limits in ms" (list (lim h nil) (lim h "250") (lim h "bad")) '(5000 250 5000))
+      (same "deadlines at the end of the i64 range"
+            (map-of (lambda (ms) -> any
+                      (let* ((x (with h (w-env (wo h) "ALIEN_ML_NCCL_TIMEOUT_MS" ms))) (now (* 1000 (get (wo x) 'us)))
+                             (end (nth 1 (car (calls (go1 x (small)) 'lt-wait-event)))))
+                        (cond ((= end 9223372036854775807) 'never) ((= end (+ now 9223372036853000000)) 'exact) (t end))))
+                    (list "0" "9223372036853" "9223372036854" "9223372036855" "9223372036854775807"))
+            '(never exact never never never))
+      (same "a refused stream wait falls back to the host"
+            (tally (go1 (funcall again c (lambda (w) -> any (w-fail w 'cuStreamWaitEvent 0 1))) (small)))
+            '(0 0 1 1 0))
+      (dead (edit h (lambda (w) -> any (put w 'hang t))))
+      (dead (edit h (lambda (w) -> any (w-fail w 'lt-wait-event 0 1))))
+      (same "no events: each request joins its stream"
+            (list (tally (go1 fresh (small))) (calls (go1 fresh (small)) 'cuEventRecord)) (list '(1 0 0 0 1) nil))
+      (same "failed event"
+            (tally (go1 (edit (start (smp-world (get (wo c) 'sigs))) (lambda (w) -> any (w-fail w 'cuEventCreate 0 2)))
+                        (small))) '(1 0 0 0 1))
+      (same "failed record" (tally (go1 (edit c (lambda (w) -> any (w-fail w 'cuEventRecord 0 2))) (small))) '(0 0 0 0 1))
+      (let ((d (cdr (rq (quiet (edit c (lambda (w) -> any (w-fail (w-fail w 'cuEventRecord 0 2) 'sync 0 1)))) (small)))))
+        (same "failed join" (list (get (get (wo d) 'st) 'poisoned) (car (rq c (small)))) (list t (cons 'ok ""))))
+      (let ((d (bad-l (quiet (edit c (lambda (w) -> any (w-fail w 'cuLaunchKernel 0 9)))) (small) "ERR_CUDA"
+                      "SAMPLE_ARGMAX launch failed: 9")))
+        (same "a failed request is recorded too" (length (calls d 'cuEventRecord)) 1))
+      (same "without cuEventQuery each request joins its stream"
+            (tally (go1 (on (edit c (lambda (w) -> any (del (no w '(cuEventQuery)) 'busy))) 103 '(103)) (small))) '(1 0 0 0 1))
+      (let* ((c0 (start (put (smp-world (get (wo c) 'sigs)) 'missing '(cuEventQuery)))) (c1 (go1 c0 (small))) (c2 (go1 c1 (small))))
+        (progn (same "and records no event" (list (tally c1) (tally c2) (calls c1 'cuEventCreate) (calls c2 'cuEventRecord))
+                     (list '(1 0 0 0 1) '(0 0 0 0 1) nil nil))
+               (closed "no event query" c2))))))
+;; A failed allocation or zeroing launch leaves every workspace with its owner.
+(def- t-ownership ((sigs map)) -> map
+  (let* ((c1 (go1 (on (start (smp-world sigs)) 101 '(101)) (small))) (b (base-of c1)) (c2 (on c1 102 '(102)))
+         (try (lambda ((c (l/LlmCtx World)) f code msg) -> (l/LlmCtx World) (bad-l (quiet (edit c f)) (big) code msg)))
+         (heal (lambda (w) -> any (put w 'fail (map)))) (oom (lambda (w) -> any (w-fail w 'cuMemAlloc_v2 0 2)))
+         (kept (lambda (what (d (l/LlmCtx World)) waits) -> any
+                 (let ((e (go1 (on (edit d heal) 101 '(101 102)) (small))))
+                   (same (cat what ": the old owner keeps its workspace") (list (tally e) (base-of e))
+                         (list (list 0 0 waits 0 0) b)))))
+         (g1 (funcall try c2 oom "ERR_OOM" "sampling cuMemAlloc failed"))
+         (g2 (funcall try c2 (lambda (w) -> any (w-fail w 'cuLaunchKernel 0 9)) "ERR_CUDA"
+                      "sampling workspace zero launch failed: 9"))
+         (g3 (funcall try c1 oom "ERR_OOM" "sampling cuMemAlloc failed")) (g4 (go1 (on (edit g1 heal) 102 '(101 102)) (small)))
+         (h1 (bad-l (on (edit (start (smp-world sigs)) oom) 101 '(101)) (small) "ERR_OOM" "sampling cuMemAlloc failed"))
+         (h2 (go1 (edit h1 heal) (small))))
+    (progn
+      (kept "allocation" g1 0)
+      (kept "zeroing" g2 0)
+      (kept "own growth" g3 1)
+      (same "the refused stream owns nothing" (tally (go1 (on (edit g1 heal) 102 '(101 102)) (small))) '(1 0 0 0 0))
+      (same "the first allocation can be repeated" (tally h2) '(1 0 0 0 0))
+      (closed "ownership" g4)
+      (closed "refused growth" g1)
+      (closed "refused zeroing" g2)
+      (closed "refused start" h1)
+      (covs (list g4)))))
+;; Captures line as CUDA Graph gid with capture number seq on the current stream.
+(def- captured ((c (l/LlmCtx World)) (gid int) (seq int) (line str)) -> (l/LlmCtx World)
+  (let* ((w (wo c)) (gs (cons (map 'gid gid 'id (+ 70 gid) 'seq seq 'stream nil) (get (get w 'st) 'graphs)))
+         (d (go1 (with c (w-st (w-st (w-st w 'capturing t) 'capturing-gid gid) 'graphs gs)) line)))
+    (progn
+      (same "a capture waits for nothing and records nothing" (list (tally d) (calls d 'cuEventRecord) (calls d 'cuEventQuery))
+            (list '(0 0 0 0 0) nil nil))
+      (with d (w-st (w-st (wo d) 'capturing nil) 'capturing-gid 0)))))
+;; Replays graph gid on the session stream as a runtime does: order, launch, record.
+(def- replay ((c (l/LlmCtx World)) (gid int)) -> (l/LlmCtx World)
+  (let* ((q0 (quiet c)) (g (pick-graph (get (get (wo c) 'st) 'graphs) gid)) (a (l/cuda-llm-graph-replay! q0 g nil))
+         (_a (same "replay order" (l/cuda-llm-error a) nil)) (w (wo a))
+         (b (with a (use-blocks w (get (get w 'st) 'stream) (get (get w 'gb) (get g 'seq))
+                                "replay"))) (d (l/cuda-llm-graph-replay! b g t)))
+    (progn (same "replay record" (l/cuda-llm-error d) nil) d)))
+;; The graph gid.
+(def- pick-graph ((gs list) (gid int)) -> map (if (= (get (car gs) 'gid) gid) (car gs) (pick-graph (cdr gs) gid)))
+;; A graph replay uses every block that the graph captured: it waits for the last use of each on another stream, is recorded on
+;; each, and keeps replaced blocks alive while it can still run.
+(def- t-replays ((sigs map)) -> map
+  (let* ((busy (lambda (w) -> any (put w 'busy t))) (both '(101 102))
+         (c1 (go1 (on (edit (start (smp-world sigs)) busy) 101 both) (big)))
+         (evs (lambda (c) -> any (length (calls c 'cuEventRecord)))) (g1 (captured c1 1 5 (big))) (r1 (replay g1 1))
+         (_a (same "on the capture stream" (list (tally r1) (evs r1)) (list '(0 0 0 0 0) 1))) (r2 (replay (on r1 102 both) 1))
+         (_b (same "on another stream" (list (tally r2) (evs r2)) (list '(0 0 1 0 0) 1))) (e1 (go1 (on r2 101 both) (small)))
+         (_c (same "the next request waits for the replay" (tally e1) '(0 0 1 0 0)))
+         (grown (go1 (on e1 101 both) "SAMPLE_TOPK_TOPP 3 4 5 12 250000 0 0.9 1 1 1"))
+         (_d (same "growth parks both blocks" (list (tally grown) (evs grown))
+                   (list '(2 0 1 0 0) 3))) (r3 (replay (on grown 102 both) 1))
+         (_e (same "a replay orders and records the parked blocks and their old workspace" (list (tally r3) (evs r3))
+                   (list '(0 0 3 0 0) 3)))
+         (dropped (edit r3 (lambda (w) -> any (w-st w 'graphs nil)))) (n1 (go1 (on dropped 101 both) (small)))
+         (_f (same "blocks of a dead graph stay while its last replay may run" (nth 1 (tally n1)) 0))
+         (n2 (go1 (edit n1 (lambda (w) -> any (del w 'busy))) (small)))
+         (_g (same "and are freed with their events when it is done"
+                   (list (nth 1 (tally n2)) (length (calls n2 'cuEventDestroy_v2))) '(2 2)))
+         (other (edit c1 (lambda (w) -> any (w-st w 'graphs (list (map 'gid 4 'id 74 'seq 9 'stream nil))))))
+         (stuck (quiet (edit (on r1 102 both)
+                             (lambda (w) -> any (put (put w 'hang t) 'missing
+                                                     '(cuStreamWaitEvent)))))) (gs (get (get (wo stuck) 'st) 'graphs))
+         (s1 (l/cuda-llm-graph-replay! stuck (car gs) nil)))
+    (progn
+      (same "a graph that never sampled costs nothing" (get (wo (replay other 4)) 'log) nil)
+      (same "a replay that cannot be ordered" (list (l/cuda-llm-error s1) (get (get (wo s1) 'st) 'poisoned)) (list (lost) t))
+      (same "a poisoned session" (l/cuda-llm-error (l/cuda-llm-graph-replay! s1 (car gs) nil))
+            (cons "ERR_SESSION_POISONED" "session is poisoned"))
+      (same "a replay without events joins its stream"
+            (tally (l/cuda-llm-graph-replay! (quiet (edit r1 (lambda (w) -> any (w-fail w 'cuEventRecord 0 1)))) (car gs)
+                                             t)) '(0 0 0 0 1))
+      (closed "replays" n2)
+      (closed "replays, parked" r3)
+      (union-maps (list (t-pinned c1) (covs (list n2))) (map)))))
+;; When graphs pin every workspace, one is retired whole and its replays still work. c has used workspace 0 on stream 101.
+(def- t-pinned ((c (l/LlmCtx World))) -> map
+  (let* ((all (range 101 119)) (each (pin-slots (go1 (on c 101 all) (small)) 101 119 all)) (d (on each 119 '(119)))
+         (oom (bad-l (edit d (lambda (w) -> any (w-fail w 'cuMemAlloc_v2 0 2))) (small) "ERR_OOM" "sampling cuMemAlloc failed"))
+         (e (go1 d (small))) (r (replay e 1)))
+    (progn
+      (same "retired without a wait or a free" (tally e) '(1 0 0 0 0))
+      (same "its graph waits for its last use" (list (tally r) (length (calls r 'cuEventRecord))) (list '(0 0 1 0 0) 1))
+      (same "a refused allocation retires nothing" (tally (replay (edit oom (lambda (w) -> any (put w 'fail (map)))) 1))
+            '(0 0 1 0 0))
+      (closed "pinned" r)
+      (covs (list r)))))
+;; Session in which streams s to e - 1 each used a workspace and captured it in graph s - 100.
+(def- pin-slots ((c (l/LlmCtx World)) (s i64) (e i64) (live list)) -> (l/LlmCtx World)
+  (if (fx>= s e) c (pin-slots (captured (go1 (on c s live) (small)) (fx- s 100) (fx+ s 400) (small)) (fx+ s 1) e live)))
+;; CU_STREAM_PER_THREAD names no stream, so the verbs that keep scratch refuse it, and a replay on it always waits.
+(def- t-per-thread ((sigs map)) -> map
+  (let* ((c0 (go1 (on (edit (start (smp-world sigs)) (lambda (w) -> any (put w 'busy t))) 101 '(101)) (small)))
+         (g (captured c0 1 5 (small))) (c (on g 2 '(101)))
+         (no (lambda (line) -> any
+               (let ((d (bad-l (quiet c) line "ERR_INVALID_ARG"
+                               "sampling requires an explicit CUDA stream, not CU_STREAM_PER_THREAD")))
+                 (same (cat "nothing runs for " line) (get (wo d) 'log) (get (wo (cdr (rq (quiet c) (cat line " x")))) 'log)))))
+         (r (replay (replay c 1) 1)))
+    (progn
+      (no (small))
+      (no (big))
+      (no "SAMPLE_TOPK_TOPP 3 4 5 1 10 5 1 0 1 1")
+      (same "a second replay waits for the first" (tally r) '(0 0 1 0 0))
+      (ok-l c "SAMPLE_REP_PENALTY 3 9 2 10000 64 1.2 0 0.5" (list "sampling/alien_sample_rep_penalty_f32 2 2 1 256"))
+      (closed "per thread" r)
+      (covs (list r)))))
+;; The session after an exported step has ended with an ordinary error that the caller did not clear.
+(def- stale ((c (l/LlmCtx World))) -> (l/LlmCtx World)
+  (let ((ts (get (wo c) 'tensors))) (l/cuda-llm-sample-argmax! c (get ts 3) (get ts 4) 0 10)))
+;; Teardown waits for the last work under one deadline. While a kernel may still run or a capture is stuck, every handle is
+;; deferred. An earlier error that is still pending changes nothing about that.
+(def- t-sampling-close ((sigs map)) -> map
+  (let* ((busy (lambda (w) -> any (put w 'busy t))) (both '(101 102))
+         (c1 (go1 (on (edit (start (smp-world sigs)) busy) 101 both) (big)))
+         (c2 (go1 (on c1 102 both) (small))) (d (l/cuda-llm-teardown! (quiet c2))) (w2 (calls d 'lt-wait-event))
+         (kinds (lambda ((c (l/LlmCtx World))) -> any (kinds-of (map-of (lambda (x) -> any (cat (str (car x)) ":"))
+                                                                        (get (wo c) 'deferred)) (map))))
+         (held (map "mod" 1 "mem" 3 "event" 2)) (h (l/cuda-llm-teardown! (quiet (edit c2 (lambda (w) -> any (put w 'hang t))))))
+         (s (l/cuda-llm-teardown! (quiet (edit c2 (lambda (w) -> any (w-st w 'capture-stuck t))))))
+         (o (l/cuda-llm-teardown! (quiet (edit c2 (lambda (w) -> any (w-st w 'capturing t))))))
+         (u (l/cuda-llm-teardown! (quiet (edit c2 (lambda (w) -> any (w-st w 'loaded nil))))))
+         (f (l/cuda-llm-teardown! (quiet (edit c2 (lambda (w) -> any (w-fail w 'cuMemFree_v2 1 1))))))
+         (left (lambda ((c (l/LlmCtx World))) -> any (list (kinds c) (map-keys (get (wo c) 'live)) (get (l/llmctx-mods c) 'smp))))
+         (drv (lambda ((c (l/LlmCtx World))) -> any
+                (kinds-of (map-of (lambda (e) -> any (if (string-eq-at (str (car e)) 0 "cu") "driver:" "service:"))
+                                  (get (wo c) 'log)) (map))))
+         (dims (cons "ERR_INVALID_ARG" "need 1 <= B <= 65535 and 1 <= V <= 2^31 - 2^23")) (e0 (stale (quiet c2)))
+         (e (l/cuda-llm-teardown! e0))
+         (eh (l/cuda-llm-teardown! (edit e0 (lambda (w) -> any (put w 'hang t)))))
+         (es (l/cuda-llm-teardown! (edit e0 (lambda (w) -> any (w-st w 'capture-stuck t))))))
+    (progn
+      (same "each busy workspace is awaited" (list (length w2) (get (kinds d) "mem") (map-keys (get (wo d) 'live)))
+            (list 2 nil nil))
+      (same "under one deadline" (nth 1 (nth 0 w2)) (nth 1 (nth 1 w2)))
+      (same "after a timeout everything is deferred" (list (left h) (get (get (wo h) 'st) 'poisoned)) (list (list held nil nil) t))
+      (same "a stuck capture defers everything" (list (left s) (get (drv s) "driver")) (list (list held nil nil) nil))
+      (same "an open capture too" (list (left o) (get (drv o) "driver")) (list (list held nil nil) nil))
+      (same "the step failed" (l/cuda-llm-error e0) dims)
+      (same "after a failed step everything is still awaited and freed"
+            (list (map-of (lambda (op) -> any (length (calls e op)))
+                          '(lt-wait-event cuMemFree_v2 cuEventDestroy_v2 cuModuleUnload defer-handle))
+                  (left e) (l/cuda-llm-error e))
+            (list '(2 3 2 1 0) (list (map) nil nil) dims))
+      (same "or deferred when a kernel may still run" (list (left eh) (left es)) (list (list held nil nil) (list held nil nil)))
+      (same "without a driver only the records go" (list (get (wo u) 'log) (get (l/llmctx-mods u) 'smp)) (list nil nil))
+      (same "blocks that the driver refuses are deferred" (kinds f) (map "mem" 2))
+      (covs (list c2)))))
+
+;; ---- sharded argmax and expert-parallel ids ----
+
+;; L3_ARGMAX_* and Q3_EP_* verbs.
+(def- t-argmax-ep ((sigs map)) -> map
+  (let* ((w (w-tens (world0 sigs) '((3 8 64128) (4 0 64) (5 2 8) (6 2 32) (7 2 32) (8 0 128000)))) (inv "ERR_INVALID_ARG")
+         (c1 (ok-l (start w) "L3_ARGMAX_PREPARE" nil))
+         (c2 (ok-l c1 "L3_ARGMAX_SHARD 3 4 4 16032 1 16032" (list "llama3-argmax/l3am_shard 4 1 1 256")))
+         (_a (same "shard parameters" (params c2 0) (list (adr 3) (adr 4) 4 16032 1 16032)))
+         (c3 (ok-l c2 "L3_ARGMAX_MERGE 4 5 8 2" (list "llama3-argmax/l3am_merge 1 1 1 256"))) (c4 (ok-l c3 "Q3_EP_PREPARE" nil))
+         (c5 (ok-l c4 "Q3_EP_LOCALIZE 6 7 8 8 4 16 8 4000" (list "qwen3-tp8/q3ep_localize 16 32 1 256")))
+         (_b (same "localize parameters" (params c5 0) (list (adr 6) (adr 7) (adr 8) 32 16 8 4000)))
+         (c6 (ok-l c5 "Q3_EP_LOCALIZE 6 7 0 8 4 16 8 4000" (list "qwen3-tp8/q3ep_localize 1 32 1 256")))
+         (us "Q3_EP_LOCALIZE expects ids out dtmp|0 T K(1..16) e0 El(1..256) D"))
+    (progn
+      (bads c6
+            (list (list "L3_ARGMAX_PREPARE 1" "ERR_PARSE" "L3_ARGMAX_PREPARE takes no args")
+                  (list "L3_ARGMAX_SHARD 3 4 4 16032 1" "ERR_PARSE" "L3_ARGMAX_SHARD expects logits rec B V rank vocab_off")
+                  (list "L3_ARGMAX_SHARD 3 4 4 1 0 16777216" inv "L3_ARGMAX_SHARD requires vocab_off + V <= 16777216")
+                  (list "L3_ARGMAX_SHARD 4 3 4 8 0 0" inv "L3_ARGMAX_SHARD requires aligned CUDA bf16 logits and f32 rec slots")
+                  (list "L3_ARGMAX_SHARD 3 4 4 16032 9 0" inv "L3_ARGMAX_SHARD slot size too small")
+                  (list "L3_ARGMAX_MERGE 4 5 8 9" "ERR_PARSE" "L3_ARGMAX_MERGE expects rec tokens B W")
+                  (list "L3_ARGMAX_MERGE 5 4 8 2" inv "L3_ARGMAX_MERGE requires aligned CUDA f32 rec and i32 tokens slots")
+                  (list "L3_ARGMAX_MERGE 4 5 8 4" inv "L3_ARGMAX_MERGE slot size too small")
+                  (list "Q3_EP_LOCALIZE 6 7 8 8 4 16 8" "ERR_PARSE" "unknown Q3_EP verb or wrong argument count")
+                  (list "Q3_EP_LOCALIZE 6 7 8 8 17 16 8 4" inv us) (list "Q3_EP_LOCALIZE 6 7 99 8 4 16 8 4" inv us)
+                  (list "Q3_EP_LOCALIZE 6 6 0 8 4 16 8 4" inv
+                        "Q3_EP_LOCALIZE: distinct i32 ids/out[T*K], f32 dtmp[T*K*D] required")
+                  (list "Q3_EP_LOCALIZE 6 7 0 9 4 16 8 4" inv
+                        "Q3_EP_LOCALIZE: distinct i32 ids/out[T*K], f32 dtmp[T*K*D] required")))
+      (bad-l (start (w-st w 'loaded nil)) "L3_ARGMAX_PREPARE" "ERR_NO_CUDA" "L3_ARGMAX_PREPARE requires a CUDA session")
+      (let* ((d (bad-l (start (w-fail w 'cuModuleLoadDataEx 0 1)) "L3_ARGMAX_PREPARE" "ERR_UNSUPPORTED"
+                       "L3_ARGMAX kernels unavailable"))
+             (e (bad-l (quiet d) "L3_ARGMAX_PREPARE" "ERR_UNSUPPORTED" "L3_ARGMAX kernels unavailable")))
+        (same "failed load is not retried" (calls e 'cuModuleLoadDataEx) nil))
+      (bad-l (with c6 (w-fail (wo c6) 'cuLaunchKernel 0 4)) "L3_ARGMAX_MERGE 4 5 8 2" "ERR_CUDA"
+             "L3_ARGMAX_MERGE launch failed: 4")
+      (bad-l (with c6 (w-fail (wo c6) 'cuLaunchKernel 0 4)) "Q3_EP_LOCALIZE 6 7 0 8 4 16 8 4" "ERR_CUDA"
+             "Q3_EP_LOCALIZE launch failed")
+      (bad-l (start (w-st w 'sm-arch "sm_75")) "Q3_EP_PREPARE" "ERR_UNSUPPORTED"
+             "Q3_EP verbs require an sm_80+ NVIDIA CUDA device")
+      (bad-l (start (w-st w 'capturing t)) "Q3_EP_PREPARE" inv
+             "Q3_EP module must be loaded before CUDA Graph capture (Q3_EP_PREPARE)")
+      (same "PREPARE looks up both kernels" (names-of (calls c1 'cuModuleGetFunction)) (list "l3am_shard" "l3am_merge"))
+      (vals c3 "llama3-argmax/l3am_merge" 0 (map "rec" (adr 4) "tokens" (adr 5) "B" 8 "W" 2))
+      (same "Q3_EP_PREPARE looks up its kernel" (names-of (calls c4 'cuModuleGetFunction)) (list "q3ep_localize"))
+      (vals c6 "qwen3-tp8/q3ep_localize" 0 (map "ids" (adr 6) "out" (adr 7) "dtmp" 0 "total" 32 "e0" 16 "el" 8 "D" 4000))
+      (closed "argmax" c6)
+      (covs (list c6)))))
+;; Second argument of each logged call.
+(def- names-of ((xs list)) -> list (map-of (lambda (a) -> any (nth 1 a)) xs))
+
+;; ---- RL ----
+
+;; Every RL verb: kernel, grid, parameters, offsets and errors.
+(def- t-rl ((sigs map)) -> map
+  (let* ((w (w-tens (world0 sigs)
+                    '((3 8 4096000)
+                      (4 2 4096)
+                      (5 0 4096)
+                      (6 0 4096)
+                      (7 0 4096)
+                      (8 0 4096)
+                      (9 0 4096)
+                      (10 8 4096000)
+                      (11 0 64)
+                      (12 3 4096)
+                      (13 8 65536)
+                      (14 8 65536)
+                      (15 2 4096)
+                      (16 2 1)
+                      (17 2 1))))
+         (k (lambda (s) -> any (list (cat "rl/rl_" s)))) (c1 (ok-l (start w) "RL_WARMUP" nil))
+         (c2 (ok-l c1 "RL_LOGPROB_FWD 3 4 5 8 1000 -100" (k "logprob_fwd 8 1 1 256")))
+         (_a (same "logprob" (params c2 0) (list (adr 3) (adr 4) (adr 5) 8 1000 4294967196 1)))
+         (c3 (ok-l c2 "RL_LOGPROB_FWD 3+1000 4+1 5+2 8 1000 -100" (k "logprob_fwd 8 1 1 256")))
+         (_b (same "offsets" (sub-list (params c3 0) 3) (list (+ (adr 3) 2000) (+ (adr 4) 4) (+ (adr 5) 8))))
+         (c4 (ok-l c3 "RL_WEIGHTED_XENT_BWD 3 4 5 10 8 1000 -100" (k "weighted_xent_bwd 8 1 1 256")))
+         (c4b (ok-l c4 "RL_WEIGHTED_XENT_BWD 3 4 5 3 8 1000 -100" (k "weighted_xent_bwd 8 1 1 256")))
+         (c5 (ok-l c4b "RL_GRPO_FWD_BWD 3 4 0 5 6 0 11 0 8 1000 -100 0.2 0.1 0.125" (k "grpo_fwd_bwd 8 1 1 256")))
+         (_c (same "grpo" (params c5 0)
+                   (list (adr 3) (adr 4) 0 (adr 5) (adr 6) 0 (adr 11) 0 8 1000 4294967196 (fb 0.2) (fb 0.1) (fb 0.125) 1)))
+         (c6 (ok-l c5 "RL_W4_DECODE_GEMM 3 12 5 6 13 10 18 64 128 32 8 0.5"
+                   (list "rl/rl_w4_decode_m16 16 1 1 128" "rl/rl_w4_decode_m8 16 1 1 128")))
+         (_d (same "decode chunk" (params c6 1)
+                   (list (+ (adr 3) 4096) (adr 12) (adr 5) (+ (adr 6) 512) (adr 13) (+ (adr 10) 2048) 2 64 128 5 8 (fb 0.5))))
+         (c7 (ok-l c6 "RL_W4_DECODE_GEMM 3 12 5 0 0 10 1 64 128 32 0 0" (list "rl/rl_w4_decode_m1 16 1 1 128")))
+         (c8 (ok-l c7 "RL_KV_BROADCAST 3 10 2 4 8 10 20 64" (k "kv_broadcast_bf16 20 1 1 256")))
+         (c9 (ok-l c8 "RL_PACK_QKV 3 13 14 10 4 512 128" (k "pack_qkv_bf16 12 1 1 256")))
+         (ca (ok-l c9 "RL_TP_LOGPROB_PART 3 4 5 6 8 500 500 -100" (k "tp_logprob_part 8 1 1 256")))
+         (cb (ok-l ca "RL_TP_LOGPROB_FINISH 0 5 6 7 0 0 0 0 300 -100" (k "tp_logprob_finish 2 1 1 256")))
+         (cc (ok-l cb "RL_TP_LOGPROB_FINISH 1 0 5 6 7 4 8 9 300 -100" (k "tp_logprob_finish 2 1 1 256")))
+         (_e (same "finish" (params cc 0) (list 1 0 (adr 5) (adr 6) (adr 7) (adr 4) (adr 8) (adr 9) 300 4294967196)))
+         (cd (ok-l cc "RL_TP_GRPO_WEIGHTS 5 0 6 7 4 8 11 300 -100 0.2 0.1 0.5" (k "tp_grpo_weights 2 1 1 256")))
+         (ce (ok-l cd "RL_TP_SOFTMAX_BWD 3 4 5 6 10 8 500 500 -100" (k "tp_softmax_bwd 8 1 1 256")))
+         (cf (ok-l ce "RL_TP_DPO_WEIGHTS 5 6 4 7 11 3 100 -100 0.1" (k "tp_dpo_weights 3 1 1 256")))
+         (cg (ok-l cf "RL_RECORD_TOKS 15 4 16 17 4 100 65 40" (k "record_toks 2 1 1 64")))
+         (ch (bad-l cg "RL_RECORD_TOKS 15 4 16 17 6 65 60 40" "ERR_PARSE" "RL bad scalar args"))
+         (ci (ok-l ch "RL_LORA_A_BF16 3 13 14 4 8 1024" (k "lora_a_bf16 8 4 1 256")))
+         (cj (ok-l ci "RL_LORA_B_ADD_BF16 14 13 10 4 1000 8 2.0" (k "lora_b_add_bf16 8 1 1 128"))) (inv "ERR_INVALID_ARG")
+         (mm "RL dtype/size/align/aliasing mismatch"))
+    (progn
+      (bads cj
+            (list (list "RL_WARMUP 1" "ERR_PARSE" "RL_WARMUP takes 0 args")
+                  (list "RL_LOGPROB_FWD 3 4 5 8 1000" "ERR_PARSE" "RL wrong argument count")
+                  (list "RL_LOGPROB_FWD x 4 5 8 1000 0" "ERR_PARSE" "RL bad handle+offset token")
+                  (list "RL_LOGPROB_FWD 99 4 5 8 1000 0" "ERR_STALE_HANDLE" "RL invalid handle")
+                  (list "RL_LOGPROB_FWD 3+9000000 4 5 8 1000 0" inv "RL offset out of bounds")
+                  (list "RL_LOGPROB_FWD 3 4 5 y 1000 0" "ERR_PARSE" "RL bad integer arg")
+                  (list "RL_LOGPROB_FWD 3 4 5 8 1000 z" "ERR_PARSE" "RL bad ignore_index")
+                  (list "RL_LOGPROB_FWD 3 4 5 8 1000 2147483648" "ERR_PARSE" "RL bad scalar args")
+                  (list "RL_LOGPROB_FWD 3 4 5 0 1000 0" "ERR_PARSE" "RL bad scalar args")
+                  (list "RL_LOGPROB_FWD 0 4 5 8 1000 0" inv mm) (list "RL_LOGPROB_FWD 5 4 5 1 8 0" inv mm)
+                  (list "RL_TP_LOGPROB_FINISH q 5 6 7 0 0 0 0 300 -100" "ERR_PARSE" "RL_TP_LOGPROB_FINISH bad mode")
+                  (list "RL_TP_DPO_WEIGHTS 5 6 4 7 11 3 100 -100 inf" "ERR_PARSE" "RL bad float arg")
+                  (list "RL_TP_DPO_WEIGHTS 5 6 4 7 11 3 100 -100 -1" "ERR_PARSE" "RL bad scalar args")
+                  (list "RL_WEIGHTED_XENT_BWD 3 4 5 3+1 8 100 -100" inv mm) (list "RL_LORA_A_BF16 3+1 13 14 4 8 1024" inv mm)
+                  (list "RL_W4_DECODE_GEMM 3 12 5 0 0 10 1 64 128 48 0 0" "ERR_PARSE" "RL bad scalar args")
+                  (list "RL_KV_BROADCAST 3 3 1 1 1 1 1 8" inv mm)))
+      (bad-l (start (w-st w 'mock t)) "RL_WARMUP" "ERR_UNSUPPORTED" "RL kernels require CUDA sm_80 or newer")
+      (bad-l (start (w-st w 'capturing t)) "RL_WARMUP" "ERR_CAPTURE" "RL_WARMUP must run before CUDA Graph capture")
+      (bad-l (start (put w 'missing '(cuLaunchKernel))) "RL_WARMUP" "ERR_UNSUPPORTED"
+             "RL requires CUDA driver module/launch symbols")
+      (closed "rl entry"
+              (bad-l (start (w-fail w 'cuModuleGetFunction 3 6)) "RL_WARMUP" "ERR_CUDA"
+                     "RL cuModuleGetFunction(rl_w4_decode_m1) failed: 6"))
+      (bad-l (start (w-fail w 'cuModuleLoadDataEx 0 6)) "RL_WARMUP" "ERR_CUDA" "RL cuModuleLoadData failed: 6")
+      (bad-l (with cj (w-fail (wo cj) 'cuLaunchKernel 0 7)) "RL_LORA_A_BF16 3 13 14 4 8 1024" "ERR_CUDA"
+             "RL launch rl_lora_a_bf16 failed: 7")
+      (same "RL_WARMUP looks up every kernel" (names-of (calls c1 'cuModuleGetFunction)) (p/rl-fn-names))
+      (let ((ig 4294967196) (v (lambda (c nm want) -> any (vals c (cat "rl/rl_" nm) 0 want))))
+        (progn
+          (v c4 "weighted_xent_bwd"
+             (map "logits" (adr 3) "targets" (adr 4) "weights" (adr 5) "dlogits" (adr 10) "N" 8 "V" 1000 "ignore_idx" ig
+                  "is_bf16" 1))
+          (v c4b "weighted_xent_bwd"
+             (map "logits" (adr 3) "targets" (adr 4) "weights" (adr 5) "dlogits" (adr 3) "N" 8 "V" 1000 "ignore_idx" ig
+                  "is_bf16" 1))
+          (v c6 "w4_decode_m16"
+             (map "x" (adr 3) "packed" (adr 12) "scales" (adr 5) "h" (adr 6) "b" (adr 13) "y" (adr 10) "M" 16 "N" 64 "K" 128
+                  "group_shift" 5 "R" 8 "alpha" (fb 0.5)))
+          (v c7 "w4_decode_m1"
+             (map "x" (adr 3) "packed" (adr 12) "scales" (adr 5) "h" 0 "b" 0 "y" (adr 10) "M" 1 "N" 64 "K" 128 "group_shift" 5
+                  "R" 0 "alpha" 0))
+          (v c8 "kv_broadcast_bf16" (map "src" (adr 3) "dst" (adr 10) "P" 2 "G" 4 "Hkv" 8 "plen" 10 "max_seq" 20 "dh" 64))
+          (v c9 "pack_qkv_bf16" (map "q" (adr 3) "k" (adr 13) "v" (adr 14) "qkv" (adr 10) "B" 4 "qd" 512 "kv" 128))
+          (v ca "tp_logprob_part"
+             (map "logits" (adr 3) "targets" (adr 4) "out_lse" (adr 5) "out_tgt" (adr 6) "N" 8 "V_loc" 500 "v0" 500
+                  "ignore_idx" ig "is_bf16" 1))
+          (v cb "tp_logprob_finish"
+             (map "mode" 0 "loc_lse" (adr 5) "glob_max" (adr 6) "glob_se" (adr 7) "glob_tgt" 0 "targets" 0 "out_lse" 0 "out_lp"
+                  0 "N" 300 "ignore_idx" ig))
+          (v cd "tp_grpo_weights"
+             (map "lp_theta" (adr 5) "lp_old" 0 "lp_ref" (adr 6) "adv" (adr 7) "targets" (adr 4) "weights" (adr 8) "metrics"
+                  (adr 11) "N" 300 "ignore_idx" ig
+                  "clip_eps" (fb 0.2) "beta_kl" (fb 0.1) "inv_nvalid" (fb 0.5)))
+          (v ce "tp_softmax_bwd"
+             (map "logits" (adr 3) "targets" (adr 4) "glob_lse" (adr 5) "weights" (adr 6) "dlogits" (adr 10) "N" 8 "V_loc" 500
+                  "v0" 500 "ignore_idx" ig "is_bf16" 1))
+          (v cf "tp_dpo_weights"
+             (map "lp_theta" (adr 5) "lp_ref" (adr 6) "targets" (adr 4) "weights" (adr 7) "metrics" (adr 11) "n_pairs" 3 "seq"
+                  100 "ignore_idx" ig "beta" (fb 0.1)))
+          (v cg "record_toks"
+             (map "tok_buf" (adr 15) "gen_ids" (adr 4) "pos_ptr" (adr 16) "base_pos_ptr" (adr 17) "col_off" 4 "b_gen" 100 "hb"
+                  65 "max_steps" 40))
+          (v ci "lora_a_bf16" (map "x" (adr 3) "a16" (adr 13) "h16" (adr 14) "M" 4 "R" 8 "K" 1024))
+          (v cj "lora_b_add_bf16" (map "h16" (adr 14) "b16" (adr 13) "y" (adr 10) "M" 4 "N" 1000 "R" 8 "scale" (fb 2.0)))))
+      (closed "rl" cj)
+      (covs (list cj)))))
+;; First n elements of xs.
+(def- sub-list ((xs list) (n i64)) -> list (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (sub-list (cdr xs) (fx- n 1)))))
+
+;; ---- LoRA ----
+
+;; QLoRA tensors for M = 32, N = 64, K = 128, group 32, rank 8 with base dtype dt: x 3, dy 4, w 5, scale 6, zero 7, a 8, b 9, h
+;; 10, y 11, g 12, dx 13, da 14, db 15.
+(def- lora-world ((sigs map) (dt i64) (adt i64)) -> map
+  (w-tens (world0 sigs)
+          (list (list 3 dt 4096) (list 4 dt 2048) (list 5 3 1024) (list 6 0 256) (list 7 0 256) (list 8 adt 1024)
+                (list 9 adt 512) (list 10 0 256) (list 11 dt 2048) (list 12 0 256) (list 13 dt 4096) (list 14 0 1024)
+                (list 15 0 512))))
+;; Forward QLoRA request line with scale alpha.
+(def- q-fwd ((alpha str)) -> str (cat "QLORA_LINEAR_FWD 3 5 6 7 8 9 10 11 32 64 128 32 8 " alpha))
+;; Backward QLoRA request line with scale alpha.
+(def- q-bwd ((alpha str)) -> str (cat "QLORA_LINEAR_BWD 3 4 5 6 7 8 9 10 12 13 14 15 32 64 128 32 8 " alpha))
+;; Argument lists of the GEMMs in the log: (op-b op-a n m k).
+(def- gemms ((c (l/LlmCtx World))) -> list
+  (let ((go (lambda (self xs) -> any (if (null xs) nil (cons (sub-list (car xs) 5) (self self (cdr xs)))))))
+    (go go (calls c 'cublasGemmEx))))
+;; Register and tensor-core QLoRA, retry of FP16, zero alpha, SGMV, warm-up and failures.
+(def- t-lora ((sigs map)) -> map
+  (let* ((z "lora-linear/lora_") (dq "lora-linear/alien_w4_dequant_to_bf16 4 1 1 256")
+         (simt (list (cat z "project 64 1 1 128") (cat z "linear 2 1 1 256")))
+         (c1 (ok-l (start (lora-world sigs 0 0)) (q-fwd "0.5") simt))
+         (_a (same "simt project" (params c1 0) (list (adr 3) (adr 8) (adr 10) 128 8 0 0 0 0)))
+         (_b (same "simt linear" (params c1 1)
+                   (list (adr 3) (adr 5) (adr 6) (adr 7) (adr 10) (adr 9) (adr 11) 32 64 128 4 5 8 0 0 0 0 (fb 0.5) 0)))
+         (c2 (ok-l c1 (q-bwd "0.5")
+                   (list (cat z "project 64 1 1 128") (cat z "project 64 1 1 128") (cat z "grad 6 8 1 256")
+                         (cat z "linear 4 1 1 256"))))
+         (_c (closed "lora f32" c2)) (b1 (ok-l (start (lora-world sigs 8 8)) (q-fwd "0.5") (list dq (cat z "split 1 1 1 256"))))
+         (_d (same "bf16 gemms" (gemms b1) (list (list 1 0 64 32 128) (list 1 0 8 32 128) (list 1 0 64 32 8))))
+         (_e (same "math mode restored" (calls b1 'cublasSetMathMode) (list (list 0) (list 2))))
+         (b2 (ok-l b1 (q-fwd "0.5") (list dq (cat z "split 1 1 1 256"))))
+         (_f (same "scratch reused" (calls b2 'cuMemAlloc_v2) nil)) (b3 (ok-l b2 (q-bwd "0") (list dq)))
+         (_g (same "zero gradients" (calls b3 'cuMemsetD32Async) (list (list (adr 15) 0 512 1) (list (adr 14) 0 1024 1))))
+         (b4 (ok-l b3 (q-bwd "2")
+                   (list dq (cat z "split 1 1 1 256") (cat z "split 1 1 1 256") (cat z "combine 1 1 1 256")
+                         (cat z "split 1 1 1 256") (cat z "combine 1 1 1 256"))))
+         (_h (same "backward gemms" (length (gemms b4)) 6)) (b5 (with b4 (w-st (wo b4) 'stream 3)))
+         (b6 (ok-l b5 (q-fwd "0") (list dq))) (_i (same "stream switch waits" (length (calls b6 'cuStreamWaitEvent)) 1))
+         (_j (closed "lora bf16" b6))
+         (f1 (ok-l (start (lora-world sigs 7 0)) (q-fwd "1")
+                   (append (list dq (cat z "split 4 1 1 256") (cat z "combine 1 1 1 256") (cat z "split 1 1 1 256")
+                                 (cat z "split 2 1 1 256") (cat z "check_f16 8 1 1 256"))
+                           simt)))
+         (_k (closed "lora f16" f1)) (inv "ERR_INVALID_ARG") (w (lora-world sigs 8 8)))
+    (progn
+      (bads f1
+            (list (list "QLORA_LINEAR_FWD 3 5" inv "QLORA_LINEAR bad arguments")
+                  (list (q-fwd "nan") inv "QLORA_LINEAR bad arguments")
+                  (list "QLORA_LINEAR_FWD 3 5 6 7 8 9 10 11 32 64 128 48 8 1" inv "QLoRA invalid dims or grid limits")
+                  (list "QLORA_LINEAR_FWD 3 5 6 7 8 9 10 11 32 64 256 32 8 1" inv
+                        "QLoRA needs device buffers matching dtype, size and write alias rules")
+                  (list "LORA_WARMUP 8" inv "LORA_WARMUP takes optional scratch bytes (16 to 118 MiB)")
+                  (list "LORA_WARMUP 200000000" inv "LORA_WARMUP takes optional scratch bytes (16 to 118 MiB)")))
+      (let* ((s1 (start (w-tens (world0 sigs) '((3 8 256) (4 8 4096) (5 2 4) (6 0 32) (7 8 256) (8 8 256)))))
+             (s2 (ok-l s1 "LORA_SGMV_SHRINK 3 4 5 6 4 8 64 8" (list "lora-sgmv/lora_sgmv_shrink 2 4 1 128")))
+             (s3 (ok-l s2 "LORA_SGMV_EXPAND 6 4 5 8 7 4 8 64 8 0.5" (list "lora-sgmv/lora_sgmv_expand 1 4 1 128")))
+             (s4 (ok-l s3 "LORA_SGMV_EXPAND 6 4 5 0 7 4 8 64 8 0.5" (list "lora-sgmv/lora_sgmv_expand 1 4 1 128"))))
+        (progn
+          (same "expand parameters" (params s3 0) (list (adr 6) (adr 4) (adr 5) (adr 8) (adr 7) 4 8 64 8 8 8 (fb 0.5)))
+          (bads s4
+                (list (list "LORA_SGMV_SHRINK 3 4 5 6 4 8 64" inv "LORA_SGMV invalid arguments")
+                      (list "LORA_SGMV_SHRINK 3 4 5 6 4 8 64 9" inv "SGMV invalid dims, dtype, or buffer size")
+                      (list "LORA_SGMV_EXPAND 6 4 5 99 7 4 8 64 8 1" inv "SGMV invalid dims, dtype, or buffer size")))
+          (vals s2 "lora-sgmv/lora_sgmv_shrink" 0
+                (map "x" (adr 3) "a" (adr 4) "ids" (adr 5) "h" (adr 6) "batch" 4 "adapters" 8 "k" 64 "rank" 8 "xdtype" 8
+                     "adtype" 8))
+          (same "no base" (get (named s4 "lora-sgmv/lora_sgmv_expand" 0) "base") 0)
+          (closed "sgmv" s4)))
+      (vals c2 "lora-linear/lora_project" 0
+            (map "input" (adr 3) "matrix" (adr 8) "low" (adr 10) "depth" 128 "rank" 8 "idt" 0 "mdt" 0 "transpose" 0 "retry" 0))
+      (vals c2 "lora-linear/lora_project" 1
+            (map "input" (adr 4) "matrix" (adr 9) "low" (adr 12) "depth" 64 "rank" 8 "idt" 0 "mdt" 0 "transpose" 1 "retry" 0))
+      (vals c2 "lora-linear/lora_grad" 0
+            (map "x" (adr 3) "dy" (adr 4) "h" (adr 10) "g" (adr 12) "da" (adr 14) "db" (adr 15) "m" 32 "n" 64 "k" 128 "rank" 8
+                 "xdtype" 0 "dydtype" 0 "alpha"
+                 (fb 0.5) "retry" 0))
+      (vals c2 "lora-linear/lora_linear" 0
+            (map "input" (adr 4) "packed" (adr 5) "scales" (adr 6) "zeros" (adr 7) "low" (adr 12) "adapter" (adr 8) "output"
+                 (adr 13) "m" 32 "n" 64 "k" 128
+                 "groups" 4 "group_shift" 5 "rank" 8 "ldt" 0 "adt" 0 "odt" 0 "transpose" 1 "alpha" (fb 0.5) "retry" 0))
+      (let* ((g3 (calls b1 'cublasGemmEx)) (base (get (named b1 "lora-linear/alien_w4_dequant_to_bf16" 0) "dst"))
+             (one (cons 'f (fb 1.0))) (zero (cons 'f 0))
+             (low (get (named b1 "lora-linear/lora_split" 0) "dst")))
+        (progn
+          (vals b1 "lora-linear/alien_w4_dequant_to_bf16" 0
+                (map "w" (adr 5) "s" (adr 6) "z" (adr 7) "dst" base "count" 1024 "pitch" 0 "groups" 4 "shift" 2 "dtype" 8
+                     "retry" 0))
+          (same "base product" (nth 0 g3) (list 1 0 64 32 128 one base 14 128 (adr 3) 14 128 zero (adr 11) 14 64 68 99))
+          (same "low product" (nth 1 g3) (list 1 0 8 32 128 one (adr 8) 14 128 (adr 3) 14 128 zero (adr 10) 0 8 68 99))
+          (same "adapter product" (nth 2 g3) (list 1 0 64 32 8 (cons 'f (fb 0.5)) (adr 9) 14 8 low 14 8 one (adr 11) 14 64 68 99))
+          (vals b1 "lora-linear/lora_split" 0
+                (map "src" (adr 10) "dst" low "count" 256 "width" 0 "input" 0 "output" 8 "residual" 0 "scale" (fb 1.0) "retry" 0))))
+      (let ((w1 (ok-l (start w) "LORA_WARMUP 1048576" nil)))
+        (progn
+          (same "LORA_WARMUP looks up every kernel" (length (calls w1 'cuModuleGetFunction)) 9)
+          (same "LORA_WARMUP reserves what it was asked for" (calls w1 'cuMemAlloc_v2) (list (list 1048576)))))
+      (let ((d (bad-l (quiet (with b1 (w-fail (wo b1) 'cuEventSynchronize 0 3))) "LORA_WARMUP 50000000" "ERR_SESSION_POISONED"
+                      "LoRA scratch release failed: 3")))
+        (same "a poisoned session frees nothing" (calls d 'cuMemFree_v2) nil))
+      (let* ((g (map 'gid 1 'id 9 'seq 4 'stream nil)) (w1 (ok-l (start w) "LORA_WARMUP 1048576" nil))
+             (cp (with w1 (w-st (w-st (w-st (wo w1) 'capturing t) 'capturing-gid 1) 'graphs (list g))))
+             (c (ok-l cp (q-fwd "0") (list dq))))
+        (progn
+          (same "graph workspace bound and restored" (calls c 'cublasSetWorkspace_v2)
+                (list (list 9223372037520775808 33554432) (list 9223372036854776585 33554432)))
+          (same "graph scratch" (nth 3 (params c 0)) 9223372037742775808)
+          (closed "lora capture" (with c (w-st (wo c) 'capturing nil)))))
+      (let ((c (cdr (rq (start w) (q-fwd "1")))))
+        (progn
+          (bad-l (with c (w-fail (wo c) 'cublasGemmEx 0 3)) (q-fwd "1") "ERR_CUDA" "LoRA cublasGemmEx failed (32x64x128): 3")
+          (let ((d (bad-l (with c (w-fail (wo c) 'cublasSetMathMode 1 3)) (q-fwd "1") "ERR_SESSION_POISONED"
+                          "LoRA could not restore cuBLAS handle state")))
+            (same "poisoned" (get (get (wo d) 'st) 'poisoned) t))))
+      (closed "second module"
+              (bad-l (start (w-fail w 'cuModuleLoadDataEx 1 8)) "LORA_WARMUP" "ERR_CUDA" "LoRA module 1 load failed: 8"))
+      (closed "lora entry"
+              (bad-l (start (w-fail w 'cuModuleGetFunction 7 8)) "LORA_WARMUP" "ERR_CUDA"
+                     "LoRA entry lora_sgmv_shrink lookup failed: 8"))
+      (bad-l (start (w-st w 'capturing t)) "LORA_WARMUP" inv "run LORA_WARMUP before CUDA Graph capture")
+      (bad-l (start (w-st w 'sm-arch "sm_70")) "LORA_WARMUP" "ERR_UNSUPPORTED"
+             "LoRA requires a CUDA device with sm_80 or later")
+      (closed "no scratch"
+              (bad-l (start (w-fail w 'cuMemAlloc_v2 0 2)) "LORA_WARMUP 1048576" inv
+                     "LoRA scratch unavailable for requested size"))
+      (covs (list c2 b6 f1 (ok-l (start w) "LORA_WARMUP 1048576" nil) (lora-sgmv-session sigs))))))
+;; A session that ran both SGMV verbs.
+(def- lora-sgmv-session ((sigs map)) -> (l/LlmCtx World)
+  (let ((c (start (w-tens (world0 sigs) '((3 8 256) (4 8 4096) (5 2 4) (6 0 32) (7 8 256))))))
+    (cdr (rq (cdr (rq c "LORA_SGMV_SHRINK 3 4 5 6 4 8 64 8")) "LORA_SGMV_EXPAND 6 4 5 0 7 4 8 64 8 0.5"))))
+
+;; ---- symbolic GEMM, top-K and skinny routes ----
+
+;; Launch, telemetry verbs and rejections of the symbolic GEMM.
+(def- t-sym ((sigs map)) -> map
+  (let* ((w (w-tens (world0 sigs) '((3 4 9) (4 4 8)))) (c1 (ok-l (start w) "LT_SYM_PREPARE" nil))
+         (c2 (l/cuda-llm-sym-gemm! (quiet c1) 8 (list 100 200 300) nil t (list 300 300 200) (list 4096 8192 0 12288) 4))
+         (_a (same "sym launch" (launches c2) (list "gemm-sym/alien_sym_gemm_tc_bf16 4 2 1 128")))
+         (_b (same "sym parameters" (params c2 0) (list 4096 8192 0 12288 100 200 300 300 1 1 300 200 4)))
+         (c3 (l/cuda-llm-sym-note! (l/cuda-llm-sym-note! c2 'misses 1) 'stall 0))
+         (c4 (with c3 (w-env (wo c3) "ALIEN_ML_SYM_GEMM" "auto"))) (c5 (ok-l c4 "LT_SYM_STATS 3 1" nil))
+         (s (get (wo c5) 'written))
+         (_c (same "stats"
+                   (list (len s) (bytes-u64-at s 0) (bytes-u64-at s 8) (bytes-u64-at s 16) (bytes-u64-at s 32)
+                         (bytes-u64-at s 40))
+                   (list 72 2 1 1 1 1)))
+         (c6 (ok-l c5 "LT_SYM_STATS 3" nil)) (_d (same "reset" (bytes-u64-at (get (wo c6) 'written) 16) 0))
+         (stats "LT_SYM_STATS needs a live i64 tensor of at least 9 elements (not during capture)")
+         (prep "LT_SYM_PREPARE: symbolic GEMM kernels unavailable (needs CUDA sm_80+, outside capture)")
+         (no (lambda (dt dims lds fl) -> any (l/cuda-llm-ret (l/cuda-llm-sym-gemm! c6 dt dims nil nil lds (list 1 2 3 4) fl)))))
+    (progn
+      (same "unsupported shapes"
+            (list (no 1 (list 8 8 8) (list 8 8 8) 0) (no 8 (list 0 8 8) (list 8 8 8) 0) (no 8 (list 8 8 8) (list 7 8 8) 0)
+                  (no 8 (list 8 8 8) (list 8 8 8) 6) (no 0 (list 5000000 8 8) (list 8 8 8) 0))
+            (list nil nil nil nil nil))
+      (bads c6
+            (list (list "LT_SYM_STATS" "ERR_PARSE" "LT_SYM_STATS expects <i64 handle> [0|1]")
+                  (list "LT_SYM_STATS 3 2" "ERR_PARSE" "LT_SYM_STATS expects <i64 handle> [0|1]")
+                  (list "LT_SYM_STATS 4" "ERR_INVALID_ARG" stats) (list "LT_SYM_STATS 99" "ERR_INVALID_ARG" stats)
+                  (list "LT_SYM_PREPARE 1" "ERR_PARSE" prep)))
+      (bad-l (start (w-st w 'lt nil)) "LT_SYM_PREPARE" "ERR_UNSUPPORTED" prep)
+      (bad-l (start (w-st w 'mock t)) "LT_SYM_PREPARE" "ERR_UNSUPPORTED" prep)
+      (same "LT_SYM_PREPARE looks up every kernel" (names-of (calls c1 'cuModuleGetFunction))
+            (list "alien_sym_gemm_tc_bf16" "alien_sym_gemm_tc_f16" "alien_sym_gemm_f32"))
+      (let* ((n1 (l/cuda-llm-sym-note! (l/cuda-llm-sym-note! (l/cuda-llm-sym-note! c2 'plain-hits 3) 'bucket-hits 5) 'misses 4))
+             (n2 (ok-l (l/cuda-llm-sym-note! n1 'stall (- (* 1000 (get (wo n1) 'us)) 7000)) "LT_SYM_STATS 3 0"
+                       nil)) (b (get (wo n2) 'written)))
+        (same "all nine statistics" (map-of (lambda (i) -> any (bytes-u64-at b (fx* 8 i))) '(0 1 2 3 4 5 6 7))
+              (list 0 1 1 3 4 1 5 7)))
+      (closed "sym" c6)
+      (let* ((d1 (l/cuda-llm-sym-gemm! (quiet c6) 7 (list 100 200 300) t nil (list 100 200 256) (list 4096 8192 16384 12288) 1))
+             (d2 (l/cuda-llm-sym-gemm! d1 0 (list 100 200 300) nil nil (list 300 200 200) (list 4096 8192 0 12288) 2))
+             (v (lambda (bias k ldc fl sam sak sbk sbn) -> any
+                  (map "a" 4096 "b" 8192 "bias" bias "d" 12288 "m" 100 "n" 200 "k" k "sam" sam "sak" sak "sbk" sbk "sbn" sbn
+                       "ldc" ldc "flags" fl))))
+        (progn
+          (vals d1 "gemm-sym/alien_sym_gemm_tc_f16" 0 (v 16384 300 256 1 1 100 200 1))
+          (vals d2 "gemm-sym/alien_sym_gemm_f32" 0 (v 0 300 200 2 300 1 200 1))
+          (closed "sym kernels" d2)
+          (covs (list d2)))))))
+
+;; Two-pass top-K: launches, scratch tail, fallbacks and clean-up.
+(def- t-topk ((sigs map)) -> map
+  (let* ((w0 (w-st (w-tens (world0 sigs) '((3 0 1000000) (4 4 10))) 'plan-recsys-mod 5)) (w (put w0 'mods (map 5 "topk-fast")))
+         (sl (lambda (h) -> any (get (get w 'tensors) h)))
+         (go (lambda (w b n k) -> (l/LlmCtx World) (l/cuda-llm-topk-fast! (start w) (funcall sl 3) b n k t (funcall sl 4))))
+         (c (go w 1 1000000 10)) (h (l/cuda-llm-ret c)) (v (get (get (wo c) 'tensors) h)))
+    (progn
+      (same "topk launches" (launches c)
+            (list "topk-fast/alien_topk_f32_stage1 64 1 1 512" "topk-fast/alien_topk_f32_merge 1 1 1 512"))
+      (same "topk sizes" (list (p/llmslot-numel v) (p/llmslot-alloc v)) (list 10 (* 4 (+ 12 1280))))
+      (same "stage 1" (cdr (params c 0)) (list (+ (p/llmslot-ptr v) 48) 1000000 10 64 15628 1))
+      (same "merge" (cdr (params c 1)) (list (+ (p/llmslot-ptr v) 48) (p/llmslot-ptr v) (adr 4) 1000000 10 640))
+      (same "single pass instead"
+            (list (l/cuda-llm-ret (go w 1 4095 10)) (l/cuda-llm-ret (go w 65 5000 10)) (l/cuda-llm-ret (go w 1 5000 129))
+                  (l/cuda-llm-ret (go (w-env w "ALIEN_ML_TOPK_FAST" "0") 1 1000000 10))
+                  (l/cuda-llm-ret (go (w-st w 'plan-recsys-mod nil) 1 1000000 10)))
+            (list nil nil nil nil nil))
+      (same "strict mode" (l/cuda-llm-error (go (w-env (w-st w 'plan-recsys-mod nil) "ALIEN_ML_TOPK_FAST" "2") 1 1000000 10))
+            (cons "ERR_CUDA" "ALIEN_ML_TOPK_FAST=2: fast TOPK kernels unavailable"))
+      (let ((d (go (w-fail w 'cuLaunchKernel 1 3) 1 1000000 10)))
+        (progn
+          (same "merge failure" (l/cuda-llm-error d) (cons "ERR_CUDA" "TOPK_F32 fast merge launch failed"))
+          (same "values freed" (len (get (wo d) 'tensors)) 2)))
+      (same "allocation failure" (car (l/cuda-llm-error (go (w-fail w 'alloc-tensor 0 1) 1 1000000 10))) "ERR_OOM")
+      (same "ALIEN_ML_TOPK_FAST=1 is the default" (launches (go (w-env w "ALIEN_ML_TOPK_FAST" "1") 1 1000000 10)) (launches c))
+      (covs (list c)))))
+;; Skinny kernels, their scratch and the fused SwiGLU and rotary kernels.
+(def- t-skinny ((sigs map)) -> map
+  (let* ((c0 (start (world0 sigs))) (a (+ (wide) 1048576)) (b (+ (wide) 2097152)) (y (+ (wide) 4194304)) (z "skinny-base/alien_sk_") (one 1065353216)
+         (c1 (l/cuda-llm-sk-argmax! c0 a t b nil 4 100000 1 0 0 1))
+         (_a (same "argmax" (launches c1) (list (cat z "argmax_p1 49 4 1 256") (cat z "argmax_p2 1 1 1 128"))))
+         (ws (nth 1 (params c1 0))) (_b (same "argmax pass 1" (params c1 0) (list a ws (+ ws 784) 100000 2048 49 3)))
+         (c2 (l/cuda-llm-sk-gemm! (quiet c1) 8 8 a b y 4 256 4096))
+         (_c (same "bf16 split" (launches c2) (list (cat z "bf16_w8 16 8 1 256"))))
+         (_d (same "bf16 parameters" (params c2 0) (list a b y ws (- ws 65536) 4 256 4096 8 0)))
+         (_e (same "scratch shared by the stream" (calls c2 'cuMemAlloc_v2) nil))
+         (c3 (l/cuda-llm-sk-gemm! (quiet c2) 0 0 a b y 2 64 32)) (_f (same "f32" (launches c3) (list (cat z "f32 8 1 1 128"))))
+         (c4 (l/cuda-llm-sk-gemm-f32! (quiet c3) a b y (list 1 4096 1024) t (list 1024 1024 4096) one 0 nil))
+         (_g (same "gemv" (launches c4) (list "skinny-f32/alien_sk_f32_gemv_nt 1024 1 1 128")))
+         (_h (same "gemv parameters" (params c4 0) (list a b y 4096 1024 1024 one 0 3)))
+         (c5 (l/cuda-llm-sk-gemm-f32! (quiet c4) a b y (list 16 512 256) nil (list 256 512 512) one 0 nil))
+         (_i (same "tile" (launches c5) (list "skinny-f32/alien_sk_f32_nn_16x16 32 1 1 256")))
+         (c6 (l/cuda-llm-sk-rope-qkv! (quiet c5) (list a b y 0 a b) (list 128 32 8 64 3072 0) t))
+         (_j (same "rope" (launches c6) (list "skinny-swiglu/alien_sk_rope_qkv_bshd 128 12 1 128")))
+         (c7 (l/cuda-llm-sk-swiglu! (quiet c6) a b y 32 4096 1024))
+         (_k (same "swiglu m32" (launches c7) (list "skinny-swiglu/alien_sk_bf16_gemm_swiglu_m32 64 1 1 256")))
+         (c8 (l/cuda-llm-sk-swiglu! (quiet c7) a b y 128 4096 1024))
+         (_l (same "swiglu 128x80" (list (launches c8) (nth 7 (car (calls c8 'cuLaunchKernel))))
+                   (list (list "skinny-swiglu/alien_sk_bf16_gemm_swiglu_128x80 52 1 1 256") 110592)))
+         (off (lambda (r) -> any (l/cuda-llm-ret r))))
+    (progn
+      (vals c7 "skinny-swiglu/alien_sk_bf16_gemm_swiglu_m32" 0 (map "X" a "W" b "Y" y "M" 32 "F" 4096 "K" 1024))
+      (vals c8 "skinny-swiglu/alien_sk_bf16_gemm_swiglu_128x80" 0 (map "X" a "W" b "Y" y "M" 128 "F" 4096 "K" 1024))
+      (vals c5 "skinny-f32/alien_sk_f32_nn_16x16" 0
+            (map "a" a "b" b "c" y "M" 16 "N" 512 "K" 256 "lda" 256 "ldb" 512 "ldc" 512 "alpha" one "beta" 0 "flags" 3))
+      (vals c1 "skinny-base/alien_sk_argmax_p2" 0
+            (map "pv" ws "pi" (+ ws 784) "ids" b "N" 4 "C" 49 "ids_ld" 1 "pos_ptr" 0 "wr_off" 0 "T" 1 "is64" 0))
+      (same "info" (l/cuda-llm-sk-info c8) (map 'm32 t 'k128x80 t 'm32-hits 1 'inplace-hits 0 'inplace-splitk 0))
+      (same "left to the caller"
+            (list (off (l/cuda-llm-sk-argmax! c8 a t b nil 4 1000 1 0 0 1)) (off (l/cuda-llm-sk-gemm! c8 8 8 a b y 9 256 4096))
+                  (off (l/cuda-llm-sk-gemm! c8 8 8 (+ a 2) b y 4 256 4096))
+                  (off (l/cuda-llm-sk-gemm-f32! c8 a b y (list 4 512 256) t (list 256 256 512) one 0 t))
+                  (off (l/cuda-llm-sk-swiglu! c8 a b y 8 4096 1024))
+                  (off (l/cuda-llm-sk-gemm! (start (w-st (world0 sigs) 'mock t)) 8 8 a b y 4 256 4096)))
+            (list nil nil nil nil nil nil))
+      (let ((d (l/cuda-llm-sk-gemm! (with (quiet c8) (w-fail (wo (quiet c8)) 'cuLaunchKernel 0 4)) 8 8 a b y 4 256 4096)))
+        (progn
+          (same "failed launch" (l/cuda-llm-error d) (cons "ERR_CUDA" "XFORM_GEMM(skinny bf16): 4"))
+          (same "capture failed too" (length (calls d 'mark-graph-failed)) 1)))
+      (let* ((g (map 'gid 2 'id 8 'seq 3 'stream nil))
+             (cp (with (quiet c8) (w-st (w-st (w-st (wo (quiet c8)) 'capturing t) 'capturing-gid 2) 'graphs (list g))))
+             (d (l/cuda-llm-sk-gemm! cp 8 8 a b y 4 256 4096)) (e (l/cuda-llm-sk-gemm! (quiet d) 8 8 a b y 4 256 4096)))
+        (progn
+          (chk "graph has its own scratch" (not (= (nth 4 (params d 0)) (- ws 65536))))
+          (same "and keeps it" (nth 4 (params e 0)) (nth 4 (params d 0)))
+          (same "no allocation in a capture" (calls d 'cuMemAlloc_v2) nil)))
+      (same "module failure is final"
+            (let ((d (l/cuda-llm-sk-gemm! (start (w-fail (world0 sigs) 'cuModuleLoadDataEx 0 9)) 8 8 a b y 4 256 4096)))
+              (list (off d) (off (l/cuda-llm-sk-gemm! d 8 8 a b y 4 256 4096)) (length (calls d 'cuModuleLoadDataEx))))
+            (list nil nil 1))
+      (closed "skinny" (l/cuda-llm-sk-preinit! c8))
+      (covs (list (skinny-kernels c8 a b y))))))
+;; Strict FP32 GEMM with alpha 1.
+(def- sk-f32 ((c (l/LlmCtx World)) (a int) (b int) (y int) (dims list) (tb bool) (lds list) (beta i64)) -> (l/LlmCtx World)
+  (l/cuda-llm-sk-gemm-f32! c a b y dims tb lds 1065353216 beta nil))
+;; The skinny kernels that t-skinny does not launch, and the parameters of all of them by name.
+(def- skinny-kernels ((c0 (l/LlmCtx World)) (a int) (b int) (y int)) -> (l/LlmCtx World)
+  (let* ((one 1065353216) (f "skinny-f32/alien_sk_f32_") (q (quiet c0)) (c1 (l/cuda-llm-sk-gemm! q 8 0 a b y 3 16384 512))
+         (e (w-env (wo c1) "ALIEN_ML_SKINNY_GEMM" "2")) (c2 (sk-f32 (with c1 e) a b y (list 1 64 512) nil (list 512 64 64) one))
+         (c3 (sk-f32 c2 a b y (list 16 512 256) t (list 256 260 516) 0)) (c4 (sk-f32 c3 a b y (list 40 2048 256) t
+                                                                                     (list 256 256 2048) 0))
+         (c5 (sk-f32 c4 a b y (list 40 2048 256) nil (list 256 2048 2050) 0)) (c6 (l/cuda-llm-sk-gemm! c5 0 0 a b y 2 64 32))
+         (c7 (l/cuda-llm-sk-rope-qkv! c6 (list 1024 2048 3072 4096 5120 6144) (list 128 32 8 64 3072 9) nil))
+         (g (lambda (m n k la lb lc bt fl) -> any
+              (map "a" a "b" b "c" y "M" m "N" n "K" k "lda" la "ldb" lb "ldc" lc "alpha" one "beta" bt "flags" fl))))
+    (progn
+      (vals c1 "skinny-base/alien_sk_bf16_w4" 0 (map "x" a "w" b "y" y "ws" 0 "cnt" 0 "M" 3 "N" 16384 "K" 512 "S" 1 "of32" 1))
+      (vals c2 (cat f "gemv_nn") 0 (map "a" a "b" b "c" y "N" 64 "K" 512 "ldb" 64 "alpha" one "beta" one "flags" 3))
+      (vals c3 (cat f "nt_16x16") 0 (g 16 512 256 256 260 516 0 3))
+      (vals c4 (cat f "nt_16x32") 0 (g 40 2048 256 256 256 2048 0 3))
+      (vals c5 (cat f "nn_16x32") 0 (g 40 2048 256 256 2048 2050 0 3))
+      (vals c6 "skinny-base/alien_sk_f32" 0 (map "x" a "w" b "y" y "ws" 0 "cnt" 0 "M" 2 "N" 64 "K" 32 "S" 1))
+      (vals c7 "skinny-swiglu/alien_sk_rope_qkv_bshd" 0
+            (map "qkv" 1024 "q_out" 2048 "k_out" 3072 "v_out" 4096 "cos_tab" 5120 "sin_tab" 6144 "S" 128 "Hq" 32 "Hkv" 8 "Dh"
+                 64 "ld" 3072 "pos_off" 9
+                 "is_bf16" 0))
+      (closed "skinny kernels" c7)
+      c7)))
+;; Prefill plan cache: a hot shape is tuned once and then runs its plan; static weights add transposed copies that are revoked
+;; together.
+(def- t-prefill ((sigs map)) -> map
+  (let* ((w (w-tens (world0 sigs) '((3 0 262144) (4 0 262144) (5 0 262144)))) (dims (list 64 512 512))
+         (go (lambda ((c (l/LlmCtx World))) -> (l/LlmCtx World) (l/cuda-llm-sk-prefill! c 0 (adr 3) (adr 4) (adr 5) dims t 4)))
+         (c1 (go (start w))) (c2 (go c1))
+         (_a (same "cold calls defer" (list (l/cuda-llm-ret c1) (l/cuda-llm-ret c2) (calls c2 'cublasSgemm_v2))
+                   (list nil nil nil)))
+         (c3 (go c2))
+         (_b (chk "the third call tunes"
+                  (and (l/cuda-llm-ret c3) (null (l/cuda-llm-error c3)) (> (length (calls c3 'cublasLtMatmul)) 3))))
+         (c4 (go (quiet c3)))
+         (_c (same "then one launch"
+                   (list (l/cuda-llm-ret c4) (+ (length (calls c4 'cublasLtMatmul)) (length (calls c4 'cublasSgemm_v2))))
+                   (list t 1)))
+         (_d (closed "prefill" c4))
+         (s1 (ok-l (start (w-env w "ALIEN_ML_SK_PREFER_F32_INPLACE" "0")) "XFORM_STATIC_WEIGHTS 1" nil)) (s2 (go s1))
+         (s3 (go (quiet s2)))
+         (_e (chk "static weights tune at once" (and (l/cuda-llm-ret s2) (> (length (calls s2 'cublasLtMatrixTransform)) 0))))
+         (_f (same "static plan runs" (l/cuda-llm-ret s3) t)) (s4 (ok-l s3 "XFORM_STATIC_WEIGHTS 0" nil))
+         (big (list 512 4096 4096))
+         (ff (lambda ((c (l/LlmCtx World))) -> (l/LlmCtx World) (l/cuda-llm-sk-prefill! c 0 (adr 6) (adr 7) (adr 8) big t 7)))
+         (wb (w-env (w-tens w '((6 0 2097152) (7 0 16777216) (8 0 2097152))) "ALIEN_ML_SK_PREFER_F32_INPLACE" "1"))
+         (p3 (ff (ff (ff (start wb))))) (_g (same "forced in-place split-K" (get (l/cuda-llm-sk-info p3) 'inplace-splitk) 4))
+         (bf (lambda ((c (l/LlmCtx World))) -> (l/LlmCtx World) (l/cuda-llm-sk-prefill! c 8 (adr 6) (adr 7) (adr 8) big t 7)))
+         (h3 (bf (bf (bf (start (w-st wb 'sm-arch "sm_90")))))) (_h (chk "bf16 duel" (null (l/cuda-llm-error h3))))
+         (inv "ERR_PARSE"))
+    (progn
+      (bads s4
+            (list (list "XFORM_STATIC_WEIGHTS" inv "XFORM_STATIC_WEIGHTS: bad arg count")
+                  (list "XFORM_STATIC_WEIGHTS 2" inv "XFORM_STATIC_WEIGHTS: bad arguments")))
+      (same "graphs of a revoked epoch"
+            (list (l/cuda-llm-sk-graph-ok-p s3 (map 'static-epoch 0)) (l/cuda-llm-sk-graph-ok-p s4 (map 'static-epoch 0))
+                  (l/cuda-llm-sk-graph-ok-p s4 (map 'static-epoch nil)))
+            (list t nil t))
+      (bad-l (start (w-st w 'capturing t)) "XFORM_STATIC_WEIGHTS 1" "ERR_INVALID_STATE"
+             "XFORM_STATIC_WEIGHTS illegal during capture")
+      (bad-l (start (w-st w 'poisoned t)) "XFORM_STATIC_WEIGHTS 1" "ERR_SESSION_POISONED"
+             "session is poisoned")
+      (bad-l (start (w-fail w 'cuModuleLoadDataEx 0 2)) "XFORM_STATIC_WEIGHTS 1" "ERR_OOM"
+             "XFORM_STATIC_WEIGHTS: out of memory loading skinny PTX module")
+      (same "timing fault" (l/cuda-llm-error (let ((c (go c1))) (go (with c (w-fail (wo c) 'cuEventElapsedTime 0 1)))))
+            (cons "ERR_SESSION_POISONED" "CUDA fault while timing prefill GEMM plans"))
+      (same "a fault inside a cuBLASLt trial leaves its descriptors alone"
+            (let ((c (go (with c2 (w-fail (wo c2) 'cublasLtMatmul 0 3)))))
+              (list (l/cuda-llm-error c) (get (get (wo c) 'st) 'poisoned)))
+            (list (cons "ERR_SESSION_POISONED" "CUDA fault while timing prefill GEMM plans") t))
+      (closed "static" s4)
+      (closed "forced" p3)
+      (closed "duel" h3)
+      (covs (list s4 p3 h3)))))
+
+;; ---- Llama-3 engine ----
+
+;; Expects a successful request with a given payload and returns the session.
+(def- okp ((c (l/LlmCtx World)) (line str) (want str)) -> (l/LlmCtx World)
+  (let ((r (rq (quiet c) line))) (progn (same line (car r) (cons 'ok want)) (cdr r))))
+;; Number of launches of an entry in the log.
+(def- count-l ((c (l/LlmCtx World)) (name str)) -> i64
+  (let ((go (lambda (self xs n) -> any (if (null xs) n (self self (cdr xs) (if (string-eq-at (car xs) 0 name) (fx+ n 1) n))))))
+    (go go (launches c) 0)))
+;; Mode word of the engine.
+(def- mode-of ((c (l/LlmCtx World))) -> any (get (l/cuda-llm-llama3-mode c) 'mode))
+;; A poisoned session refuses every verb, CLOSE, INFO and XFORM_STATIC_WEIGHTS included, with the reply of the runtime's gate. The
+;; mock sees no op at all, neither from the verbs nor from the teardown, which only forgets the module's records.
+(def- poisoned-session ((c0 (l/LlmCtx World))) -> bool
+  (let* ((c (with c0 (put (w-st (wo c0) 'poisoned t) 'log nil)))
+         (go (lambda (self xs) -> any
+               (or (null xs)
+                   (let ((d (bad-l c (car xs) "ERR_SESSION_POISONED" "session is poisoned")))
+                     (progn (same (cat "poisoned log of " (car xs)) (get (wo d) 'log) nil)
+                            (chk (cat "poisoned state after " (car xs)) (equal (l/llmctx-mods d) (l/llmctx-mods c)))
+                            (self self (cdr xs)))))))
+         (d (l/cuda-llm-teardown! c)))
+    (progn
+      (go go (l/cuda-llm-verb-names))
+      (same "poisoned teardown calls nothing" (get (wo d) 'log) nil)
+      (same "poisoned teardown forgets everything" (list (mode-of d) (len (l/llmctx-mods d))) (list "none" 0))
+      (same "poisoned exports"
+            (list (l/cuda-llm-error (l/cuda-llm-sample-argmax! c nil nil 1 10)) (l/cuda-llm-ret (l/cuda-llm-sym-ensure! c))
+                  (l/cuda-llm-ret (l/cuda-llm-sk-gemm! c 8 8 4096 8192 12288 4 256 4096))
+                  (l/cuda-llm-ret (l/cuda-llm-topk-bind! c 5)))
+            (list (cons "ERR_SESSION_POISONED" "session is poisoned") nil nil nil)))))
+;; Every driver call that creates an object may report success with handle 0. That is a failure with status 400: the strict mock
+;; stops the test when the 0 comes back in a later call.
+(def- t-null-handles ((sigs map)) -> bool
+  (let* ((w (world0 sigs)) (null1 (lambda (op n) -> map (w-fail w op n 0))) (i1 "LLAMA3_INIT scaled 0 2 64 1 fixture")
+         (e "ERR_CUDA") (sw (smp-world sigs)) (lw (lora-world sigs 8 8)))
+    (progn
+      (closed "null engine module" (bad-l (start (null1 'cuModuleLoadDataEx 0)) i1 e "cuModuleLoadDataEx(Llama 3) failed: 400"))
+      (closed "null engine entry" (bad-l (start (null1 'cuModuleGetFunction 1)) i1 e "alien_llama3_embed failed: 400"))
+      (closed "null engine memory" (bad-l (start (null1 'cuMemAlloc_v2 9)) i1 e "Llama-3 device allocation failed: 400"))
+      (closed "null event" (bad-l (start (null1 'cuEventCreate 5)) i1 e "Llama-3 timing event creation failed: 400"))
+      (closed "null graph" (bad-l (start (null1 'cuStreamEndCapture 0)) i1 e "Llama-3 control end capture failed: 400"))
+      (closed "null executable"
+              (bad-l (start (null1 'cuGraphInstantiateWithFlags 0)) i1 e "Llama-3 control instantiate failed: 400"))
+      (closed "null overlap stream"
+              (bad-l (start (null1 'cuStreamCreateWithPriority 0)) "LLAMA3_INIT scaled 0 4 64 1 fixture mb=2" e
+                     "Llama-3 overlap stream failed: 400"))
+      (closed "null sampling module"
+              (bad-l (start (w-fail sw 'cuModuleLoadDataEx 0 0)) "SAMPLE_ARGMAX 3 4 4 1000" e
+                     "cuModuleLoadDataEx(sampling) failed: 400"))
+      (closed "null sampling entry"
+              (bad-l (start (w-fail sw 'cuModuleGetFunction 2 0)) "SAMPLE_ARGMAX 3 4 4 1000" e
+                     "cuModuleGetFunction(alien_sample_argmax_bf16) failed"))
+      (closed "null workspace"
+              (bad-l (start (w-fail sw 'cuMemAlloc_v2 0 0)) "SAMPLE_ARGMAX 3 4 4 1000" "ERR_OOM" "sampling cuMemAlloc failed"))
+      (closed "null LoRA module"
+              (bad-l (start (w-fail lw 'cuModuleLoadDataEx 1 0)) "LORA_WARMUP" e "LoRA module 1 load failed: 400"))
+      (closed "null LoRA entry"
+              (bad-l (start (w-fail lw 'cuModuleGetFunction 7 0)) "LORA_WARMUP" e
+                     "LoRA entry lora_sgmv_shrink lookup failed: 400"))
+      (closed "null LoRA event"
+              (bad-l (start (w-fail lw 'cuEventCreate 0 0)) "LORA_WARMUP 1048576" "ERR_INVALID_ARG"
+                     "LoRA scratch unavailable for requested size"))
+      (same "null stream" (car (car (rq (start (w-st sw 'stream 0)) "SAMPLE_ARGMAX 3 4 4 1000"))) 'err)
+      (bad-l (start sw) "SAMPLE_ARGMAX 0 4 4 1000" "ERR_INVALID_ARG" "logits must be a CUDA f32/bf16 slot with numel >= B*V")
+      (bad-l (start sw) "SAMPLE_ARGMAX 3 0 4 1000" "ERR_INVALID_ARG" "token output must be a CUDA i32 slot with numel >= B")
+      t)))
+;; Tensor handles, streams and addresses above 2^60 pass through every layer unchanged.
+(def- t-wide-handles ((sigs map)) -> bool
+  (let* ((h1 1152921504606846979) (h2 18446744073709551108) (s1 9223372036854775809)
+         (w (w-ten (w-ten (w-st (w-st (world0 sigs) 'stream s1) 'default-stream s1) h1 0 4000) h2 2 64))
+         (c (ok-l (start w) (cat "SAMPLE_ARGMAX " (str h1) " " (str h2) " 4 1000")
+                  (list "sampling/alien_sample_zero_u32 2048 1 1 256" "sampling/alien_sample_argmax_f32 1 4 1 256")))
+         (a (nth 1 (calls c 'cuLaunchKernel))))
+    (progn
+      (chk "the test really is above the fixnum range" (and (> h1 1152921504606846975) (not (fixnump (nth 0 a)))))
+      (same "wide launch" (list (nth 8 a) (nth 0 (params c 1)) (nth 1 (params c 1))) (list s1 (adr h1) (adr h2)))
+      (closed "wide" c))))
+;; Eager and per-layer engines: INIT, INPUT, RUN, LOGITS, PROFILE, INFO and CLOSE.
+(def- t-llama-eager ((sigs map)) -> map
+  (let* ((w (put (world0 sigs) 'dtoh (u32s '(7 1023)))) (c1 (okp (start w) "LLAMA3_INIT scaled 0 2 64 0 fixture" ""))
+         (_a (same "mode"
+                   (let ((m (l/cuda-llm-llama3-mode c1)))
+                     (list (get m 'mode) (get m 'reason) (get m 'gemm) (get m 'oneshot) (get m 'rope)))
+                   (list "eager" "eager" "l3:o2,d2,h1,qkv1,gu2|fuse=qkv+gu|norm=fast" "none" "unscaled(theta=500000)")))
+         (_b (same "both exchanges" (get (wo c1) 'joins) (list (list 72 0 0) (list 71 0 (nth 2 (nth 1 (get (wo c1) 'joins)))))))
+         (_c (bad-l c1 "LLAMA3_RUN 1" "ERR_INVALID_ARG" "Llama-3 session not ready or context capacity exceeded"))
+         (c2 (okp c1 "LLAMA3_RESET 0 5 6" ""))
+         (_d (same "tokens uploaded" (nth 1 (car (calls c2 'cuMemcpyHtoD_v2))) (u32s '(5 6))))
+         (r3 (rq (quiet c2) "LLAMA3_RUN 2")) (c3 (cdr r3)) (ws (words (cdr (car r3))))
+         (_e (same "reply" (cdr ws) (list "24000" "5000000000" "0" "7" "1023")))
+         (_f (same "collectives" (length (calls c3 'dist-launch)) 20))
+         (_g (same "decode kernels"
+                   (list (count-l c3 "llama3-tp4/alien_llama3_embed") (count-l c3 "llama3-tp4/alien_llama3_add_rmsnorm")
+                         (count-l c3 "llama3-tp4/alien_llama3_qkv_split")
+                         (count-l c3 "llama3-tp4/alien_llama3_transpose_logits")
+                         (count-l c3 "sampling/alien_sample_argmax_bf16"))
+                   (list 2 18 8 2 2)))
+         (c4 (okp c3 "LLAMA3_PROFILE" "3000 24000 6000 0"))
+         (_h (logits-reply c4 (get (named c3 "sampling/alien_sample_argmax_bf16" 1) "x"))) (c5 (okp c4 "LLAMA3_INPUT 1 2" ""))
+         (info (words (cdr (car (rq c5 "LLAMA3_INFO")))))
+         (_i (same "weight, cache and graph counts" info
+                   (list (str (* 4 (model-words 2))) (str (* 4 (* 4 (* (* 2 64) (* 4 32))))) "0")))
+         (_i2 (same "INPUT uploads its tokens" (nth 1 (car (calls c5 'cuMemcpyHtoD_v2))) (u32s '(1 2))))
+         (c6 (okp c5 "LLAMA3_CLOSE" ""))
+         (_i3 (same "CLOSE leaves only the sampling engine" (kinds-of (map-keys (get (wo c6) 'live)) (map))
+                    (map "mod" 1 "mem" 1 "event"
+                         1))) (_j (closed "eager" c6)) (_k (closed "eager, open" c5)) (_p (poisoned-session c5))
+         (d1 (okp (start w) "LLAMA3_INIT scaled8 0 2 64 2 fixture kv=fp8,am=local" ""))
+         (_l (same "layer mode" (list (mode-of d1) (get (l/cuda-llm-llama3-mode d1) 'reason))
+                   (list "layer" "layer_graphs_requested")))
+         (d2 (cdr (rq (quiet (okp d1 "LLAMA3_RESET 0 5 6" "")) "LLAMA3_RUN 1")))
+         (_m (same "graph launches" (length (calls d2 'cuGraphLaunch)) 8)) (_n (closed "layer" d2)))
+    (progn
+      (bads c5
+            (list (list "LLAMA3_RESET 64 1 2" "ERR_INVALID_ARG" "invalid Llama-3 request or arguments")
+                  (list "LLAMA3_INPUT 1" "ERR_INVALID_ARG" "invalid Llama-3 request or arguments")
+                  (list "LLAMA3_INPUT 1 1024" "ERR_INVALID_ARG" "input token outside vocabulary")
+                  (list "LLAMA3_RUN 129" "ERR_INVALID_ARG" "invalid Llama-3 request or arguments")
+                  (list "LLAMA3_SPEC 1 2 3" "ERR_INVALID_ARG" "invalid Llama-3 request or arguments")))
+      (bad-l c6 "LLAMA3_RUN 1" "ERR_INVALID_ARG" "no active Llama-3 model or external capture in progress")
+      (same "swap" (car (rq c5 "LLAMA3_AUX_SWAP")) (cons 'ok "0 1"))
+      (same "failed collective aborts"
+            (length (calls (cdr (rq (with c5 (w-fail (wo c5) 'dist-launch 3 1)) "LLAMA3_RUN 1")) 'dist-abort)) 1)
+      (covs (list (cdr (rq (cdr (rq (cdr (rq c4 "LLAMA3_LOGITS")) "LLAMA3_INFO")) "LLAMA3_CLOSE"))
+                  (cdr (rq c5 "LLAMA3_INPUT 1 2")) d2)))))
+;; LLAMA3_LOGITS answers with the handle of a live bf16 tensor of batch x vocabulary elements: the one at address read, which
+;; the last argmax took.
+(def- logits-reply ((c (l/LlmCtx World)) (read any)) -> bool
+  (let* ((txt (cdr (car (rq c "LLAMA3_LOGITS")))) (s (get (get (wo c) 'tensors) (or (p/parse-u64 txt) 0))))
+    (progn
+      (chk (cat "logits handle " txt) (p/llmslot-p s))
+      (same "logits tensor" (list (p/llmslot-dt s) (p/llmslot-numel s) (p/llmslot-ptr s)) (list 8 2048 read)))))
+;; 32-bit words of the weights and gains of the shape "scaled" on a group of w ranks: packed nibbles and one scale per row and
+;; 128 columns.
+(def- model-words ((w int)) -> int
+  (let* ((m (lambda (n k) -> int (+ (/ (* n k) 8) (* n (p/ceil-div k 128))))) (q (/ 1024 w)) (kv (/ 256 w)) (f (/ 2816 w)))
+    (+ (* 2 (m q 1024)) (+ (* 9 512) (* 4 (+ (+ (m q 1024) (* 2 (m kv 1024))) (+ (m 1024 q) (+ (* 2 (m f 1024)) (m 1024 f)))))))))
+;; How many live objects there are of each kind, from their keys.
+(def- kinds-of ((ks list) (acc map)) -> map
+  (if (null ks)
+    acc
+    (let ((k (sub (car ks) 0 (string-find (car ks) ":" 0)))) (kinds-of (cdr ks) (put acc k (+ 1 (or (get acc k) 0)))))))
+;; Whole-step graph: captured collectives, one exchange per RUN, speculative verify, overlap and the share twin.
+(def- t-llama-step ((sigs map)) -> map
+  (let* ((w (put (world0 sigs) 'dtoh (u32s '(7 9)))) (c1 (okp (start w) "LLAMA3_INIT scaled 0 2 64 1 fixture" ""))
+         (_a (same "step mode"
+                   (list (mode-of c1) (get (l/cuda-llm-llama3-mode c1) 'reason) (get (l/cuda-llm-llama3-mode c1) 'oneshot))
+                   (list "step" "step_graph" "nccl_shm_on(default)")))
+         (seqs (lambda (self xs) -> any (if (null xs) nil (cons (nth 1 (car xs)) (self self (cdr xs))))))
+         (_b (same "capture sequence" (seqs seqs (calls c1 'dist-capture-allreduce)) '(0 1 2 3 4 5 6 7 8)))
+         (_c (same "gather" (nth 1 (car (calls c1 'dist-capture-allgather))) 9))
+         (_d (same "device metadata" (count-l c1 "llama3-tp4/alien_llama3_metadata_dev") 1))
+         (c2 (okp c1 "LLAMA3_RESET 3 5 6" "")) (_e (same "caches filled" (length (calls c2 'cuMemsetD16Async)) 8))
+         (r (rq (quiet c2) "LLAMA3_RUN 4")) (c3 (cdr r)) (_f (same "one token download" (length (calls c3 'cuMemcpyDtoH_v2)) 1))
+         (_f2 (same "replay"
+                    (list (length (calls c3 'dist-graph-run)) (length (calls c3 'dist-preflight)) (cdr (words (cdr (car r)))))
+                    (list 1 1 (list "2000" "5000000000" "1" "7" "9"))))
+         (_g (same "control runs once" (length (calls (cdr (rq (quiet c3) "LLAMA3_RUN 1")) 'cuGraphLaunch)) 0))
+         (_h (closed "step" c3)) (s0 (put w 'dtoh (u32s (list (fb 3.0) (fb 5.0) (fb 6.0)))))
+         (s1 (okp (start s0) "LLAMA3_INIT scaled 0 2 64 1 fixture spec=2" "")) (s2 (okp s1 "LLAMA3_RESET 0 1 2" ""))
+         (_i (same "spec reply" (cdr (words (cdr (car (rq s2 "LLAMA3_SPEC 3 5 6")))))
+                   (list "3" "5" "6" (str (fb 3.0)) (str (fb 5.0)))))
+         (_j (same "fill reply" (cdr (words (cdr (car (rq s2 "LLAMA3_SPEC_FILL 2 3 5 6"))))) (list "3" (str (fb 5.0)))))
+         (_k (bad-l s2 "LLAMA3_SPEC 63 5 6" "ERR_INVALID_ARG"
+                    "Llama-3 speculative record outside the context capacity or the vocabulary"))
+         (_l (same "rejection joins poisoned" (nth 0 (car (get (wo _k) 'joins))) -1)) (_m (closed "spec" s2))
+         (o1 (okp (start w) "LLAMA3_INIT scaled 0 4 64 1 fixture mb=2" ""))
+         (_n (same "overlap" (list (length (calls o1 'dist-capture-allreduce)) (length (calls o1 'cuStreamWaitEvent)))
+                   (list 17 32)))
+         (_o (same "stream restored" (get (get (wo o1) 'st) 'stream) 1)) (_p (closed "overlap" o1))
+         (t1 (okp (start w) "LLAMA3_INIT scaled 0 1 64 1 fixture" "")) (t2 (okp t1 "LLAMA3_AUX_SWAP" "0 1"))
+         (t3 (okp t2 "LLAMA3_INIT scaled 0 2 64 1 fixture share,spec=2" ""))
+         (_q (same "twin loads nothing" (count-l t3 "llama3-tp4/alien_llama3_fill_words") 0))
+         (t4 (okp t3 "LLAMA3_AUX_SWAP" "1 1"))
+         (_r (bad-l t4 "LLAMA3_CLOSE" "ERR_INVALID_ARG" "close the parked share twin before its lender"))
+         (t5 (okp t4 "LLAMA3_RESUME 2 5" "")) (p1 (okp (start w) "LLAMA3_INIT scaled 0 2 64 0 fixture pp,spec=2" ""))
+         (_s (same "pipeline stage" (list (length (calls p1 'pp-fixture-rowpar)) (length (calls p1 'pp-warm))) (list 8 1)))
+         (p2 (okp p1 "LLAMA3_PP_FILL 5 40" "9 5 40")) (_t (closed "pipeline" p2))
+         (msg "Llama-3 step graph unusable (close and re-open the model): stale"))
+    (progn
+      (closed "twin" t5)
+      (closed "stale"
+              (bad-l (with c3 (put (wo c3) 'graph-check (cons 'err (cons "ERR_STALE_HANDLE" "stale")))) "LLAMA3_RUN 1"
+                     "ERR_STALE_HANDLE" msg))
+      (let ((d (cdr (rq (quiet (with c3 (w-fail (wo c3) 'dist-graph-run 0 1))) "LLAMA3_RUN 1"))))
+        (same "a failed replay is recorded too" (sub-list (ops-after d 'dist-graph-run 0) 1) '(cuEventRecord)))
+      (closed "failed replay"
+              (bad-l (with c3 (w-fail (wo c3) 'dist-graph-run 0 1)) "LLAMA3_RUN 1" "ERR_MOCK" "dist-graph-run refused"))
+      (same "PP_FILL hands over the lender, the tensor and the length" (cdr (car (calls p2 'pp-fill))) (list nil 5 40))
+      (same "SPEC uploads its record" (nth 1 (car (calls (cdr (rq (quiet s2) "LLAMA3_SPEC 3 5 6")) 'cuMemcpyHtoD_v2)))
+            (u32s (list (fb 3.0) (fb 5.0) (fb 6.0))))
+      (let* ((r5 (rq (quiet t5) "LLAMA3_RUN 1")) (st (car (calls (cdr r5) 'cuMemsetD32Async))))
+        (progn
+          (same "RESUME continues at its position" (list (car (car r5)) (sub-list (cdr st) 2)) (list 'ok (list 2 1)))
+          (same "INFO counts the step graph" (nth 2 (words (cdr (car (rq t5 "LLAMA3_INFO"))))) "1")
+          (covs (list (cdr r5) (cdr (rq (cdr (rq s2 "LLAMA3_SPEC 3 5 6")) "LLAMA3_SPEC_FILL 2 3 5 6")) p2 o1 c3)))))))
+;; INIT refusals and rank-local failures, which still join both sides of the exchange and leave nothing behind.
+(def- t-llama-errors ((sigs map)) -> map
+  (let* ((w (world0 sigs)) (inv "ERR_INVALID_ARG") (i (lambda (s) -> str (cat "LLAMA3_INIT " s)))
+         (stuck (bad-l (start (w-fail w 'cgraph-confirm-ended 0 1)) (i "scaled 0 2 64 1 fixture") "ERR_SESSION_POISONED"
+                       "graph end capture failed without confirmed exit"))
+         (_s (same "stuck capture"
+                   (list (get (get (wo stuck) 'st) 'poisoned) (get (get (wo stuck) 'st) 'capture-stuck) (get (wo stuck) 'joins))
+                   (list t t nil)))
+         (m1 "invalid Llama-3 model, batch, context or graph mode"))
+    (progn
+      (bads (start w)
+            (list (list (i "scaled 0 2 64 0") inv "invalid Llama-3 request or arguments")
+                  (list (i "scaled 16 2 64 0 fixture") inv "invalid Llama-3 rank group")
+                  (list (i "tiny 0 2 64 0 fixture") inv m1) (list (i "scaled 0 65 64 0 fixture") inv m1)
+                  (list (i "scaled 0 2 64 3 fixture") inv m1)
+                  (list (i "scaled 0 2 64 0 ckpt") inv "checkpoint prefix must be an absolute path")
+                  (list (i "scaled 0 2 64 0 fixture kv=fp4") inv
+                        "Llama-3 options: kv=bf16|int8|fp8, spec=2..64, bi, share, am=local, mb=2, pp")
+                  (list (i "scaled 0 2 64 0 fixture spec=2") "ERR_UNSUPPORTED"
+                        "Llama-3 spec mode requires the whole-step graph")
+                  (list (i "scaled 0 4 64 2 fixture mb=2") "ERR_UNSUPPORTED" "Llama-3 mb=2 requires the whole-step graph")
+                  (list (i "scaled 0 2 64 1 fixture mb=2") inv "Llama-3 mb=2 requires an even batch (verify width) >= 4")
+                  (list (i "scaled 0 2 64 1 fixture share") inv
+                        "Llama-3 share needs a parked non-spec engine on the same group, capacity and KV dtype")))
+      (bad-l (start (put w 'group (map 'id 0 'nccl t 'rank 0 'world 8))) (i "scaled 0 2 64 0 fixture") inv
+             "Llama-3 shape does not shard evenly over the group's ranks")
+      (bad-l (start (put w 'group (map 'id 0 'nccl nil 'rank 0 'world 2))) (i "scaled 0 2 64 0 fixture") "ERR_UNSUPPORTED"
+             "Llama-3 requires a TP=2, 4 or 8 real NCCL group")
+      (bad-l (start (put w 'group (map 'id 0 'nccl 0 'rank 0 'world 2))) (i "scaled 0 2 64 0 fixture") "ERR_UNSUPPORTED"
+             "Llama-3 requires a TP=2, 4 or 8 real NCCL group")
+      (bad-l (start (put w 'no-group t)) (i "scaled 0 2 64 0 fixture") inv "invalid or inactive pg_id")
+      (bad-l (start (w-st w 'epoch-depth 1)) (i "scaled 0 2 64 0 fixture") inv
+             "Llama-3 requires an unopened model and no outer epoch")
+      (bad-l (start (w-st w 'library t)) "LLAMA3_INFO" inv "native Llama-3 engine requires the daemon")
+      (bad-l (start (w-env w "ALIEN_ML_LLAMA3_L3_SPLITS" "1,x")) (i "scaled 0 2 64 0 fixture") inv
+             "ALIEN_ML_LLAMA3_L3_SPLITS expects up to 10 integers in -1..64")
+      (bad-l (start (put w 'wants '(1 0))) (i "scaled 0 2 64 1 fixture spec=2") "ERR_UNSUPPORTED"
+             "Llama-3 spec mode requires the whole-step graph")
+      (bad-l (start (w-fail w 'dist-preflight 0 1)) (i "scaled 0 2 64 0 fixture") "ERR_MOCK"
+             "Llama-3 INIT agreement on pg 0: dist-preflight refused")
+      (bad-l (start (w-fail w 'dist-preflight 1 1)) (i "scaled 0 2 64 0 fixture") "ERR_MOCK"
+             "Llama-3 INIT commit on pg 0: dist-preflight refused")
+      (init-faults w
+        (list (list 'cuMemAlloc_v2 0 "Llama-3 device allocation failed: 2")
+              (list 'cuMemAlloc_v2 9 "Llama-3 device allocation failed: 2")
+              (list 'cuMemAlloc_v2 60 "Llama-3 device allocation failed: 2")
+              (list 'cuModuleLoadDataEx 0 "cuModuleLoadDataEx(Llama 3) failed: 2")
+              (list 'cuModuleGetFunction 1 "alien_llama3_embed failed: 2")
+              (list 'cuMemcpyDtoDAsync_v2 3 "Llama-3 fused scale copy failed: 2")
+              (list 'cuMemcpyHtoD_v2 1 "Llama-3 sine upload failed: 2")
+              (list 'cuEventCreate 5 "Llama-3 timing event creation failed: 2")
+              (list 'cuStreamBeginCapture_v2 0 "Llama-3 control capture failed: 2")
+              (list 'cuGraphInstantiateWithFlags 0 "Llama-3 control instantiate failed: 2")))
+      (let* ((d (bad-l (start (w-fail w 'dist-capture-allreduce 4 1)) (i "scaled 0 2 64 1 fixture") "ERR_MOCK"
+                       "dist-capture-allreduce refused")))
+        (progn
+          (same "failed capture is aborted and ended" (list (length (calls d 'cgraph-abort)) (length (calls d 'cgraph-end)))
+                (list 1 1))
+          (same "no commit after a collective failure" (length (get (wo d) 'joins)) 1)
+          (closed "failed capture" d)
+          (covs nil))))))
+;; Injects (op after-n message) into step-graph INITs: the error is ERR_CUDA, the rank joins poisoned and all objects are gone.
+(def- init-faults ((w map) (fs list)) -> bool
+  (if (null fs)
+    t
+    (let* ((f (car fs)) (r (rq (start (w-fail w (nth 0 f) (nth 1 f) 2)) "LLAMA3_INIT scaled 0 2 64 1 fixture")))
+      (progn
+        (same (cat "fault " (format-sexp f)) (car r) (cons 'err (cons "ERR_CUDA" (nth 2 f))))
+        (same "joined poisoned" (nth 0 (car (get (wo (cdr r)) 'joins))) -1)
+        (same (cat "leaks after " (format-sexp f)) (live-keys (cdr r)) nil)
+        (init-faults w (cdr fs))))))
+;; Objects that are still alive after the teardown of a session.
+(def- live-keys ((c (l/LlmCtx World))) -> list (map-keys (get (wo (l/cuda-llm-teardown! c)) 'live)))
+;; Binary and Hugging Face checkpoints.
+(def- t-llama-checkpoints ((sigs map)) -> map
+  (let* ((w0 (world0 sigs)) (hdr (bytes-concat (list "L3T1" (u32s '(1 0 2 4 1024 16 4 2816 1024))))) (g (zeros 2048))
+         (mat (lambda (n k) -> str (zeros (+ (/ (* n k) 2) (* 4 (* n (p/ceil-div k 128)))))))
+         (layer (bytes-concat
+                  (list g g (mat 512 1024) (mat 128 1024) (mat 128 1024) (mat 1024 512) (mat 1408 1024) (mat 1408 1024)
+                        (mat 1024 1408))))
+         (body (bytes-concat (list hdr (mat 512 1024) layer layer layer layer g (mat 512 1024))))
+         (file (lambda (s) -> any (put w0 'files (map "/ck/m.0.bin" s)))) (ln "LLAMA3_INIT scaled 0 2 64 0 /ck/m")
+         (b1 (okp (start (funcall file body)) ln "")) (_a (closed "binary" b1))
+         (_b (same "file closed" (length (calls b1 'file-close)) 1))
+         (e1 (bad-l (start (funcall file (cat body "x"))) ln "ERR_IO" "unexpected trailing data in Llama-3 shard"))
+         (e2 (bad-l (start (funcall file (sub body 0 100000))) ln "ERR_IO" "incomplete Llama-3 checkpoint"))
+         (e3 (bad-l (start (funcall file (cat "XXXX" body))) ln "ERR_INVALID_ARG"
+                    "Llama-3 checkpoint header, shape or rank mismatch"))
+         (_c (bad-l (start w0) ln "ERR_IO" "path is not reachable"))
+         (cfg (cat "{\"num_hidden_layers\":4,\"hidden_size\":1024,\"num_attention_heads\":16,\"num_key_value_heads\":4,\"intermediate_size\":2816,\"vocab_size\":1024,"
+                   "\"tie_word_embeddings\":true,\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":8.0,"
+                   "\"low_freq_factor\":1.0,\"high_freq_factor\":4.0,\"original_max_position_embeddings\":8192}}"))
+         (rec (lambda (a b) -> any
+                (map 'fc 1 'dt 8 'rank (if (= b 0) 1 2) 'sh0 a 'sh1 b 'es 2 'data-off 100 'begin 0 'end (* 2 a) 'map-len
+                     100000000 'shard 0)))
+         (nm (lambda (i k) -> str (cat "model.layers." (str i) "." k ".weight")))
+         (lay (lambda (self i m) -> any
+                (if (fx>= i 4)
+                  m
+                  (self self (fx+ i 1)
+                        (put (put (put (put (put (put (put (put (put m (nm i "input_layernorm") (rec 1024 0))
+                                                                (nm i "post_attention_layernorm") (rec 1024 0))
+                                                           (nm i "self_attn.q_proj") (rec 1024 1024))
+                                                      (nm i "self_attn.k_proj") (rec 256 1024))
+                                                 (nm i "self_attn.v_proj") (rec 256 1024))
+                                            (nm i "self_attn.o_proj") (rec 1024 1024))
+                                       (nm i "mlp.gate_proj") (rec 2816 1024))
+                                  (nm i "mlp.up_proj") (rec 2816 1024))
+                             (nm i "mlp.down_proj") (rec 1024 2816))))))
+         (hf (lay lay 0 (map "model.embed_tokens.weight" (rec 1024 1024) "model.norm.weight" (rec 1024 0))))
+         (hw (lambda (c h) -> any (put (put w0 'files (map "/hf/config.json" c)) 'hf h))) (hl "LLAMA3_INIT scaled 0 2 64 0 /hf")
+         (h1 (okp (start (funcall hw cfg hf)) hl ""))
+         (_d (same "rotary text" (get (l/cuda-llm-llama3-mode h1) 'rope) "llama3(f=8.0,lo=1.0,hi=4.0,orig=8192)"))
+         (_e (same "folded norms" (count-l h1 "llama3-tp4/alien_llama3_fold_gain_bf16") 21))
+         (_f (same "single file" (nth 0 (calls h1 'st-open)) (list "/hf/model.safetensors" nil)))
+         (q (nth 1 (calls h1 'st-upload))) (_g (same "row shard offset" (list (nth 2 q) (nth 3 q)) (list 100 1048576)))
+         (o (nth 0 (calls h1 'st-upload-rows)))
+         (_h (same "column shard" (list (nth 3 o) (nth 4 o) (nth 5 o) (nth 6 o) (nth 7 o)) (list 1024 2048 0 1024 1024)))
+         (_i (closed "hf" h1)))
+    (progn
+      (closed "trailing data" e1)
+      (closed "short file" e2)
+      (closed "bad header" e3)
+      (closed "missing tensor"
+              (bad-l (start (funcall hw cfg (del hf "model.norm.weight"))) hl "ERR_NOT_FOUND"
+                     "HF checkpoint missing tensor model.norm.weight"))
+      (closed "wrong shape"
+              (bad-l (start (funcall hw cfg (put hf "model.norm.weight" (rec 512 0)))) hl "ERR_INVALID_ARG"
+                     "HF norm tensor bad shape/dtype"))
+      (closed "non-finite"
+              (bad-l (start (put (funcall hw cfg hf) 'quant-error 1)) hl "ERR_INVALID_ARG"
+                     "non-finite weights found while quantizing HF checkpoint"))
+      (let ((w (funcall hw cfg hf)) (msg "HF quantization sync / error readback failed"))
+        (progn
+          (let ((d (bad-l (start (put w 'missing '(cuMemcpyDtoHAsync_v2))) hl "ERR_CUDA" msg)))
+            (progn (same "a missing entry point is not called" (calls d 'cuMemcpyDtoHAsync_v2) nil) (closed "no readback" d)))
+          (closed "failed readback" (bad-l (start (w-fail w 'cuMemcpyDtoHAsync_v2 0 2)) hl "ERR_CUDA" msg))
+          (closed "failed sync" (bad-l (start (w-fail w 'sync 0 1)) hl "ERR_CUDA" msg))
+          (same "the value of sync does not matter"
+                (map-of (lambda (v) -> any
+                          (list (car (rq (start (put w 'sync-value v)) hl))
+                                (car (rq (start (put (put w 'sync-value v) 'quant-error 1)) hl))))
+                        (list 0 t "" (bytes-u32 0) (bytes-u32 9)))
+                (repeat-of (list (cons 'ok "")
+                                 (cons 'err (cons "ERR_INVALID_ARG"
+                                                  "non-finite weights found while quantizing HF checkpoint"))) 5))))
+      (bad-l (start (funcall hw "{\"hidden_size\":1}" hf)) hl "ERR_INVALID_ARG"
+             "HF config.json dimensions do not match requested Llama-3 shape")
+      (closed "bad json"
+              (bad-l (start (funcall hw "[1]" hf)) hl "ERR_INVALID_ARG" "HF config.json: config.json must start with '{'"))
+      (covs (list b1 h1)))))
+
+;; Ops of the log that follow call n of op, in order.
+(def- ops-after ((c (l/LlmCtx World)) (op sym) (n i64)) -> list
+  (let ((go (lambda (self xs n) -> any
+              (cond ((null xs) nil)
+                    ((not (eq (car (car xs)) op)) (self self (cdr xs) n))
+                    ((fx> n 0) (self self (cdr xs) (fx- n 1)))
+                    (t (map-of (lambda (e) -> any (car e)) (cdr xs)))))))
+    (go go (reverse (get (wo c) 'log)) n)))
+;; Fails call i and later ones of op in an eager INIT, for i from i to n - 1: the reply is an error that starts with msg, the
+;; rank joins the exchange poisoned, and nothing that INIT created is alive when it returns.
+(def- init-sweep ((w map) (op sym) (status i64) (i i64) (n i64) (msg str)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((what (cat "INIT with " (str op) " " (str i) " failing"))
+           (r (rq (start (w-fail w op i status)) "LLAMA3_INIT scaled 0 2 64 0 fixture")) (e (cdr (car r))))
+      (progn
+        (same what (list (car (car r)) (car e)) (list 'err "ERR_CUDA"))
+        (chk (cat what ": " (cdr e)) (string-eq-at (cdr e) 0 msg))
+        (same (cat what " joins poisoned") (map-of (lambda (j) -> any (car j)) (get (wo (cdr r)) 'joins)) (list -1))
+        (same (cat what " leaves nothing") (map-keys (get (wo (cdr r)) 'live)) nil)
+        (init-sweep w op status (fx+ i 1) n msg)))))
+;; Weight fusion under failures. INIT makes 70 allocations before it fuses: the staging buffer, two per matrix and one per
+;; gain.
+(def- t-llama-fuse ((sigs map)) -> map
+  (let* ((w (world0 sigs)) (ln "LLAMA3_INIT scaled 0 2 64 0 fixture") (c (okp (start w) ln ""))
+         (n (lambda (op) -> any (length (calls c op))))
+         (after (lambda (w op i k) -> any (sub-list (ops-after (cdr (rq (start w) ln)) op i)
+                                                    k))) (free 'cuMemFree_v2) (copy 'cuMemcpyDtoDAsync_v2))
+    (progn
+      (same "allocations before the first copy" (length (ops-of (ops-until (reverse (get (wo c) 'log)) copy) 'cuMemAlloc_v2)) 72)
+      (init-sweep w 'cuMemAlloc_v2 2 0 (n 'cuMemAlloc_v2) "Llama-3 device allocation failed: 2")
+      (init-sweep w 'cuMemAlloc_v2 0 70 78 "Llama-3 device allocation failed: 400")
+      (init-sweep w copy 2 0 (n copy) "Llama-3 fused ")
+      (init-sweep w 'sync 1 0 (n 'sync) "Llama-3 ")
+      (same "copies" (n copy) 40)
+      (same "a failed first block starts no copy" (member copy (after (w-fail w 'cuMemAlloc_v2 70 2) 'cuMemAlloc_v2 70 999)) nil)
+      (same "a failed second block frees the first at once" (after (w-fail w 'cuMemAlloc_v2 71 2) 'cuMemAlloc_v2 71 1) (list free))
+      (same "a failed copy ends before its blocks are freed" (after (w-fail w copy 3 2) copy 3 3) (list 'sync free free))
+      (same "blocks that cannot be awaited stay until CLOSE has synchronized the stream"
+            (sub-list (ops-after (cdr (rq (start (w-fail (w-fail w copy 3 2) 'sync 1 1)) ln)) copy 3)
+                      3) (list 'sync 'dist-preflight 'cuStreamSynchronize))
+      (covs (list c)))))
+;; Entries of xs before the first call of op.
+(def- ops-until ((xs list) (op sym)) -> list (if (or (null xs) (eq (car (car xs)) op)) nil (cons (car xs) (ops-until (cdr xs) op))))
+;; Entries of the log xs that are calls of op.
+(def- ops-of ((xs list) (op sym)) -> list (cond ((null xs) nil) ((eq (car (car xs)) op) (cons (car xs) (ops-of (cdr xs) op)))
+                                                (t (ops-of (cdr xs) op))))
+;; A share twin writes the caches of its lender, so they must hold its batch.
+(def- t-llama-share ((sigs map)) -> map
+  (let* ((w (put (world0 sigs) 'dtoh (u32s '(7 9))))
+         (init (lambda (b opts) -> str (cat "LLAMA3_INIT scaled 0 " (str b) " 64 0 fixture " opts)))
+         (parked (lambda (b opts) -> (l/LlmCtx World) (okp (okp (start w) (init b opts) "") "LLAMA3_AUX_SWAP" "0 1")))
+         (msg "Llama-3 share twin needs a larger KV cache than the parked engine has (its batch is too small)")
+         (small1 (lambda (b kv) -> any
+                   (let* ((c (funcall parked 1 (cat "kv=" kv)))
+                          (d (bad-l (quiet c) (init b (cat "kv=" kv ",share")) "ERR_INVALID_ARG" msg)))
+                     (progn (same "a refused twin joins poisoned and leaves the lender"
+                                  (list (car (car (get (wo d) 'joins))) (okp-word d "LLAMA3_AUX_SWAP")) (list -1 "1 0"))
+                            (closed "refused twin" d)))))
+         (keys (lambda ((c (l/LlmCtx World))) -> any
+                 (let ((b (nth 2 (car (calls c 'paged-step)))))
+                   (map-of (lambda (k) -> any (list (p/llmslot-ptr (get b k)) (p/llmslot-numel (get b k)))) '(keys values)))))
+         (step (lambda ((c (l/LlmCtx World)) reset) -> (l/LlmCtx World) (cdr (rq (quiet (okp c reset "")) "LLAMA3_RUN 1"))))
+         (a (funcall step (okp (start w) (init 2 "") "") "LLAMA3_RESET 0 5 6")) (l2 (okp a "LLAMA3_AUX_SWAP" "0 1"))
+         (t2 (funcall step (okp l2 (init 2 "share") "") "LLAMA3_RESET 0 5 6")) (t1 (funcall step (okp l2 (init 1 "share") "")
+                                                                                            "LLAMA3_RESET 0 5")))
+    (progn
+      (small1 2 "bf16")
+      (small1 3 "int8")
+      (small1 64 "fp8")
+      (same "a cache for two rows" (map-of (lambda (x) -> any (nth 1 x)) (keys a)) (list 16384 16384))
+      (same "twins of a fitting batch use the lender's cache" (list (keys t2) (keys t1)) (list (keys a) (keys a)))
+      (closed "twin of the same batch" t2)
+      (closed "twin of a smaller batch" t1)
+      (covs (list t2 t1)))))
+;; Payload of a successful request.
+(def- okp-word ((c (l/LlmCtx World)) (line str)) -> any (cdr (car (rq c line))))
+;; CLOSE without a loaded driver touches nothing. Under a stuck capture the handles are deferred.
+(def- t-llama-close ((sigs map)) -> map
+  (let* ((w (world0 sigs)) (open (lambda (line) -> (l/LlmCtx World) (okp (start w) (cat "LLAMA3_INIT scaled 0 " line) "")))
+         (step (funcall open "2 64 1 fixture")) (layer (funcall open "2 64 2 fixture")) (mb (funcall open "4 64 1 fixture mb=2"))
+         (ops (lambda ((c (l/LlmCtx World))) -> any (map-of (lambda (e) -> any (car e)) (get (wo c) 'log))))
+         (bare (lambda ((c (l/LlmCtx World))) -> any
+                 (let ((d (okp (edit c (lambda (w) -> any (w-st w 'loaded nil))) "LLAMA3_CLOSE" ""))) (list (ops d) (mode-of d)))))
+         (stuck (l/cuda-llm-teardown! (quiet (edit mb (lambda (w) -> any (w-st w 'capture-stuck t))))))
+         (d (okp layer "LLAMA3_CLOSE" "")))
+    (progn
+      (same "nothing loaded" (list (bare step) (bare layer) (bare mb)) (repeat-of (list '(paged-close free-tensor) "none") 3))
+      (same "a stuck capture defers graphs, events, the stream and the modules"
+            (list (kinds-of (map-of (lambda (x) -> any (cat (str (car x)) ":")) (get (wo stuck) 'deferred)) (map))
+                  (length (calls stuck 'cuStreamSynchronize)))
+            (list (map "exec" 1 "event" 30 "stream" 1 "mod" 2 "mem" 1) 0))
+      (same "CLOSE synchronizes, then destroys graphs before events"
+            (list (sub-list (reverse (ops d)) 2) (length (calls d 'cuGraphExecDestroy)) (length (calls d 'cuEventDestroy_v2)))
+            (list '(cuStreamSynchronize cuGraphExecDestroy) 8 22))
+      (covs (list d)))))
+;; The engine's captured steps use the sampling scratch of the stream that captured them, so RUN on another stream orders them,
+;; and the scratch lives as long as either graph.
+(def- t-llama-scratch ((sigs map)) -> map
+  (let* ((w (put (put (smp-world sigs) 'dtoh (u32s '(7))) 'busy t)) (idle (lambda (w) -> any (del w 'busy))) (all '(1 101))
+         (a (okp (start w) "LLAMA3_INIT scaled 0 1 64 1 fixture" "")) (b (okp (on a 101 all) "LLAMA3_RESET 3 5"
+                                                                              "")) (r (rq (quiet b) "LLAMA3_RUN 2")) (c (cdr r))
+         (order (lambda ((c (l/LlmCtx World)) ops) -> any
+                  (let ((go (lambda (self xs) -> any
+                              (cond ((null xs) nil)
+                                    ((member (car (car xs)) ops) (cons (car (car xs)) (self self (cdr xs))))
+                                    (t (self self (cdr xs)))))))
+                    (go go (reverse (get (wo c) 'log))))))
+         (_a (same "RUN waits for the capture stream once"
+                   (list (car (car r)) (order c '(cuStreamWaitEvent cuGraphLaunch dist-graph-run)))
+                   (list 'ok '(cuStreamWaitEvent cuGraphLaunch cuGraphLaunch dist-graph-run))))
+         (ev (car (cdr (car (calls c 'cuStreamWaitEvent)))))
+         (_b (same "and records both replays" (length (ops-with ev (calls c 'cuEventRecord))) 2)) (d (go1 (on c 1 all) (small)))
+         (_c (same "a request on the capture stream waits for RUN" (tally d) '(0 0 1 0 0))) (e (go1 d (big)))
+         (_d (same "growth" (tally e) '(2 0 0 0 0))) (f (go1 (edit e idle) (small))) (_e (same "the replaced block stays"
+                                                                                               (nth 1 (tally f)) 0))
+         (g (rq (okp (on (edit f (lambda (w) -> any (put w 'busy t))) 101 all) "LLAMA3_RESET 3 5" "")
+                "LLAMA3_RUN 1")) (_f (same "and can be replayed" (car (car g)) 'ok))
+         (only (go1 (edit (edit f idle) (lambda (w) -> any (w-st w 'graphs nil))) (small)))
+         (_g (same "also for the control graph alone" (nth 1 (tally only)) 0))
+         (h (go1 (edit (okp (cdr g) "LLAMA3_CLOSE" "") idle) (small))) (_h (same "CLOSE lets go of it" (nth 1 (tally h)) 1))
+         (hang (lambda ((c (l/LlmCtx World))) -> (l/LlmCtx World) (quiet (edit c (lambda (w) -> any (put (put w 'hang t) 'missing '(cuStreamWaitEvent)))))))
+         (x (bad-l (funcall hang b) "LLAMA3_RUN 1" "ERR_SESSION_POISONED" "session is poisoned"))
+         (y (bad-l (funcall hang (edit b (lambda (w) -> any (w-env w "ALIEN_ML_LLAMA3_CONTROL" "0")))) "LLAMA3_RUN 1"
+                   (car (lost)) (cdr (lost)))))
+    (progn
+      (same "a control replay that cannot be ordered"
+            (list (car (car (get (wo x) 'joins))) (calls x 'cuGraphLaunch) (calls x 'dist-graph-run)) (list -1 nil nil))
+      (same "a step replay that cannot be ordered joins with its error" (calls y 'dist-graph-run) (list (list 1 1 (lost))))
+      (closed "engine scratch" h)
+      (closed "engine scratch, open" (cdr g))
+      (covs (list h)))))
+;; Calls whose first argument is x.
+(def- ops-with ((x any) (xs list)) -> list
+  (cond ((null xs) nil) ((equal (car (car xs)) x) (cons (car xs) (ops-with x (cdr xs)))) (t (ops-with x (cdr xs)))))
+
+;; The linear of layer 0 whose weight words are at address words, as its output address.
+(def- lin-out ((c (l/LlmCtx World)) (words any)) -> any
+  (let ((go (lambda (self xs) -> any (cond ((null xs) nil) ((equal (nth 1 (car xs)) words) (nth 4 (car xs)))
+                                           (t (self self (cdr xs)))))))
+    (go go (calls c 'l3-w4-linear))))
+;; Follows queries, keys and values of layer 0 from the weights to the KV cache, by address: seed of the synthetic weight,
+;; packed matrix, product, rotation and cache write. A swap anywhere on the way changes one of the addresses.
+(def- t-kv-flow ((sigs map)) -> map
+  (let* ((w (put (world0 sigs) 'dtoh (u32s '(7 9)))) (ln "LLAMA3_INIT scaled 0 2 64 0 fixture") (l3 "llama3-tp4/alien_llama3_")
+         (pk "w4t/w4t_pack") (rope "xform/alien_xf_rope")
+         (i1 (okp (start (w-env w "ALIEN_ML_LLAMA3_FUSE" "0")) ln "")) (i2 (okp (start w) ln ""))
+         (seeds (lambda ((c (l/LlmCtx World))) -> any (map-of (lambda (i) -> any (get (named c (cat l3 "fill_words") i)
+                                                                                      "seed")) '(1 2 3))))
+         (mats (lambda ((c (l/LlmCtx World))) -> any (map-of (lambda (i) -> any (get (named c pk i) "dst")) '(0 1 2))))
+         (reset (lambda ((c (l/LlmCtx World))) -> (l/LlmCtx World) (okp c "LLAMA3_RESET 3 5 6"
+                                                                        ""))) (s1 (funcall reset i1)) (s2 (funcall reset i2))
+         (r1 (cdr (rq (quiet s1) "LLAMA3_RUN 2"))) (r2 (cdr (rq (quiet s2)
+                                                                "LLAMA3_RUN 2"))) (bufs (lambda ((c (l/LlmCtx World)) i) -> any (nth 2 (nth i (calls c 'paged-step)))))
+         (ptrs (lambda (b ks) -> any (map-of (lambda (k) -> any (p/llmslot-ptr (get b k)))
+                                             ks))) (b1 (bufs r1 0)) (b2 (bufs r2 0)) (m1 (mats i1)) (m2 (mats i2))
+         (rot (lambda ((c (l/LlmCtx World)) i) -> any (map-of (lambda (k) -> any (get (named c rope i) k))
+                                                              (list "in0" "out0" "H" "in_ld" "pos_ptr"))))
+         (pos (get (named r2 (cat l3 "metadata") 0) "pos")) (cp (map-of (lambda (a) -> any (sub-list a 3))
+                                                                        (sub-list (calls i2 'cuMemcpyDtoDAsync_v2) 6)))
+         (fw (nth 0 (nth 0 cp))) (fs (nth 0 (nth 1 cp))) (sc (map-of (lambda (e) -> any (nth 2 e))
+                                                                     (sub-list (calls r1 'l3-w4-linear) 3))) (qkv (lin-out r2 fw)))
+    (progn
+      (same "seeds of q, k and v" (list (seeds i1) (seeds i2)) (repeat-of '(1000 1001 1002) 2))
+      (same "each product goes to its own buffer" (map-of (lambda (m) -> any (lin-out r1 m)) m1) (ptrs b1 '(q k v)))
+      (chk "three buffers" (fx= (len (union-ptrs (append (ptrs b1 '(q k v keys values)) nil) (map))) 5))
+      (same "queries and keys are rotated, values are not"
+            (list (rot r1 0) (rot r1 1) (length (calls r1 'xf-launch)))
+            (list (list (nth 0 (ptrs b1 '(q))) (nth 0 (ptrs b1 '(q))) 8 512 (get (named r1 (cat l3 "metadata") 0) "pos"))
+                  (list (nth 0 (ptrs b1 '(k))) (nth 0 (ptrs b1 '(k))) 2 128 (get (named r1 (cat l3 "metadata") 0) "pos")) 24))
+      (same "fused weights hold q, k and v in this order" cp
+            (list (list fw (nth 0 m2) 262144) (list fs (scale-of i2 0) 16384) (list (+ fw 262144) (nth 1 m2) 65536)
+                  (list (+ fs 16384) (scale-of i2 1) 4096)
+                  (list (+ fw 327680) (nth 2 m2) 65536) (list (+ fs 20480) (scale-of i2 2) 4096)))
+      (vals r2 (cat l3 "qkv_split") 0
+            (map "qkv" qkv "q" (nth 0 (ptrs b2 '(q))) "k" (nth 0 (ptrs b2 '(k))) "v" (nth 0 (ptrs b2 '(v))) "nq8" 64 "nk8" 16))
+      (same "the fused rotation covers q and k only" (rot r2 0) (list qkv qkv 10 768 pos))
+      (same "keys and values go to their caches"
+            (map-of (lambda (a) -> any (sub-list a 3)) (sub-list (calls s2 'cuMemsetD16Async) 2))
+            (list (list (nth 0 (ptrs b2 '(keys))) 15488 16384) (list (nth 0 (ptrs b2 '(values))) 48256 16384)))
+      (same "scales follow their words" sc (list (scale-of i1 0) (scale-of i1 1) (scale-of i1 2)))
+      (kv-flow-rest sigs w i2 r2)
+      (closed "kv flow" r1)
+      (closed "fused kv flow" r2)
+      (covs (list r1 r2)))))
+;; Address of the scales of packed matrix i of INIT, which are allocated right after the words.
+(def- scale-of ((c (l/LlmCtx World)) (i i64)) -> any
+  (let ((dst (get (named c "w4t/w4t_pack" i) "dst"))) (scale-after dst (reverse (get (wo c) 'log)))))
+;; Destination of the first 32-bit fill after the pack of dst in the log; synthetic scales are written just before it.
+(def- scale-after ((dst any) (log list)) -> any
+  (let ((go (lambda (self xs last) -> any
+              (cond ((null xs) nil)
+                    ((and (eq (car (car xs)) 'w4t-launch) (equal (cdr (nth 1 (nth 4 (car xs)))) dst)) last)
+                    ((eq (car (car xs)) 'cuMemsetD32Async) (self self (cdr xs) (nth 1 (car xs))))
+                    (t (self self (cdr xs) last))))))
+    (go go log nil)))
+;; The distinct values of xs as a map.
+(def- union-ptrs ((xs list) (m map)) -> map (if (null xs) m (union-ptrs (cdr xs) (put m (car xs) t))))
+;; Offsets into the caches: page table, sequence positions, the views of q, k and v for one row, and the halves of an
+;; overlapped step.
+(def- kv-flow-rest ((sigs map) (w map) (i2 (l/LlmCtx World)) (r2 (l/LlmCtx World))) -> bool
+  (let* ((l3 "llama3-tp4/alien_llama3_") (b (nth 2 (car (calls r2 'paged-step))))
+         (at-b (lambda (b k) -> any (p/llmslot-ptr (get b k)))) (tab (nth 2 (calls i2 'cuMemcpyHtoD_v2)))
+         (meta (lambda (step) -> any (map "pos" (get (named r2 (cat l3 "metadata") 0) "pos") "ctx" (at-b b 'lengths) "slots"
+                                          (at-b b 'slots) "step" step "batch" 2 "capacity" 64)))
+         (one (cdr (rq (quiet (okp (okp (start w) "LLAMA3_INIT scaled 0 1 64 0 fixture" "") "LLAMA3_RESET 0 5" ""))
+                       "LLAMA3_RUN 1")))
+         (o (nth 2 (car (calls one 'paged-step)))) (qkv (get (named one "xform/alien_xf_rope" 0) "in0"))
+         (mb (okp (start w) "LLAMA3_INIT scaled 0 4 64 1 fixture mb=2" "")) (ps (last-n (calls mb 'paged-step)
+                                                                                        8)) (h0 (nth 0 ps)) (h1 (nth 1 ps))
+         (gap (lambda (k) -> any (- (at-b (nth 2 h1) k) (at-b (nth 2 h0) k))))
+         (sp (okp (start w) "LLAMA3_INIT scaled 0 2 64 1 fixture spec=2" "")) (sc (car (last-n (calls sp 'paged-step) 1))))
+    (progn
+      (same "page table" (list (nth 0 tab) (nth 1 tab)) (list (at-b b 'table) (u32s '(0 1 2 3 4 5 6 7))))
+      (same "rows of a speculative step share one sequence" (nth 1 (nth 2 (calls sp 'cuMemcpyHtoD_v2))) (u32s '(0 1 2 3 0 1 2 3)))
+      (vals r2 (cat l3 "metadata") 0 (meta 3))
+      (vals r2 (cat l3 "metadata") 1 (meta 4))
+      (same "cache geometry" (list (nth 3 (car (calls r2 'paged-step))) (nth 3 h0) (nth 3 h1) (nth 3 sc))
+            (list '(2 8 2 64 16 4) '(2 8 2 64 16 4) '(2 8 2 64 16 4) '(2 8 2 64 16 4)))
+      (same "views of one row" (map-of (lambda (k) -> any (- (at-b o k) qkv)) '(q k v)) (list 0 1024 1280))
+      (same "no split for one row" (count-l one (cat l3 "qkv_split")) 0)
+      (same "the second half works on its own rows" (map-of gap '(q k v out slots lengths table keys values))
+            (list 2048 512 512 2048 8 8 32 0 0))
+      (let ((d (named mb (cat l3 "metadata_dev") 0)))
+        (same "device positions" (list (get d "ctx") (get d "slots") (get d "batch") (get d "capacity"))
+              (list (at-b (nth 2 h0) 'lengths) (at-b (nth 2 h0) 'slots) 4 64)))
+      (closed "one row" one)
+      (closed "halves" mb))))
+;; Last n elements of xs.
+(def- last-n ((xs list) (n i64)) -> list (if (fx<= (length xs) n) xs (last-n (cdr xs) n)))
+;; No request may start or end past the context capacity, whatever verb sets the position.
+(def- t-positions ((sigs map)) -> map
+  (let* ((w (put (world0 sigs) 'dtoh (u32s '(7 9)))) (inv "ERR_INVALID_ARG") (req "invalid Llama-3 request or arguments")
+         (full "Llama-3 session not ready or context capacity exceeded") 
+         (rec "Llama-3 speculative record outside the context capacity or the vocabulary")
+         (each (lambda (g) -> any
+                 (let* ((a (okp (start w) (cat "LLAMA3_INIT scaled 0 2 64 " g " fixture") ""))
+                        (b (okp a "LLAMA3_RESET 60 5 6" "")) (c (cdr (rq b "LLAMA3_RUN 4")))
+                        (d (okp a "LLAMA3_RESUME 63 5 6" "")) (e (bad-l (quiet c) "LLAMA3_RUN 1" inv full)))
+                   (progn
+                     (bads b (list (list "LLAMA3_RUN 5" inv full) (list "LLAMA3_RESET 64 5 6" inv req)
+                                   (list "LLAMA3_RESUME 64 5 6" inv req) (list "LLAMA3_RESUME -1 5 6" inv req)))
+                     (bad-l d "LLAMA3_RUN 2" inv full)
+                     (same "the last position is usable"
+                           (map-of (lambda (x) -> any (car (car x))) (list (rq b "LLAMA3_RUN 4") (rq d "LLAMA3_RUN 1"))) '(ok ok))
+                     (same "a refused RUN joins poisoned and runs nothing"
+                           (list (car (car (get (wo e) 'joins))) (launches e) (calls e 'dist-graph-run)) (list -1 nil nil))
+                     (closed "positions" c)))))
+         (s (okp (okp (start (put w 'dtoh (u32s (list (fb 62.0) (fb 5.0) (fb 6.0)))))
+                      "LLAMA3_INIT scaled 0 2 64 1 fixture spec=2" "") "LLAMA3_RESET 0 1 2" ""))
+         (good (rq s "LLAMA3_SPEC 62 5 6")) (far (edit s (lambda (w) -> any (put w 'dtoh (u32s (list (fb 63.0) (fb 5.0) (fb 6.0)))))))
+         (cap (okp (start (w-env w "ALIEN_ML_LLAMA3_ALLOW_PRESEED" "1")) "LLAMA3_INIT scaled 0 2 50 0 fixture" "")))
+    (progn
+      (each "0")
+      (each "1")
+      (each "2")
+      (same "the last record that fits" (car (car good)) 'ok)
+      (bads s (list (list "LLAMA3_SPEC 63 5 6" inv rec) (list "LLAMA3_SPEC -1 5 6" inv rec)
+                    (list "LLAMA3_SPEC 0 5 1024" inv rec) (list "LLAMA3_SPEC_FILL 3 0 5 6" inv req)))
+      (bad-l far "LLAMA3_SPEC 62 5 6" "ERR_INTERNAL" "Llama-3 broadcast speculative record out of range")
+      (bads cap (list (list "LLAMA3_RESET 50 5 6" inv req) (list "LLAMA3_RESUME 50 5 6" inv req)))
+      (bad-l (okp cap "LLAMA3_RESUME 49 5 6" "") "LLAMA3_RUN 2" inv full)
+      (closed "speculative positions" (cdr good))
+      (covs (list (cdr good))))))
+;; The other GEMM and norm routes of a decode step: batch-invariant tensor-core kernels by batch size, W4T kernels for shapes
+;; the split-K plan does not take, and the RMSNorm of the transformer module.
+(def- t-llama-routes ((sigs map)) -> map
+  (let* ((w (world0 sigs)) (toks (lambda (b) -> str (repeated " 1" b)))
+         (go (lambda (w b opts) -> (l/LlmCtx World)
+               (cdr (rq (quiet (okp (okp (start w) (cat "LLAMA3_INIT scaled 0 " (str b) " 64 0 fixture " opts) "")
+                                    (cat "LLAMA3_RESET 0" (toks b)) "")) "LLAMA3_RUN 1"))))
+         (m16 (funcall go w 2 "bi")) (m32 (funcall go w 20 "bi")) (m64 (funcall go w 40 "bi")) (lw (w-env w "ALIEN_ML_LLAMA3_GEMM" "w4t"))
+         (wt (funcall go (put lw 'group (map 'id 0 'nccl t 'rank 1 'world 4)) 12
+                      "")) (nm (funcall go (w-env w "ALIEN_ML_LLAMA3_FAST_NORM" "0") 2 ""))
+         (inv (lambda ((c (l/LlmCtx World)) f b) -> any
+                (let ((m (named c f 0)) (g (nth 1 (run-of c f 0))))
+                  (progn
+                    (same (cat f " shape")
+                          (map-of (lambda (k) -> any (get m k))
+                                  (list "M" "N" "K" "splits" "out_f32" "residual")) (list b 768 1024 2 0 0))
+                    (same (cat f " grid") (sub-list g 4) (list 6 2 1 256)) (chk (cat f " partial sums")
+                                                                                (> (* (get m "ws") (get m "sem")) 0))))))
+         (g0 (named wt "w4t/w4t_gemv_bf16" 0)) (g1 (named wt "w4t/w4t_gemv_bf16"
+                                                          1)) (gg (named wt "w4t/w4t_gemv_general"
+                                                                         0)) (n0 (named nm "xform/alien_xf_norm_fwd" 0)))
+    (progn
+      (inv m16 "l3/l3_w4_gemm_m16" 2)
+      (inv m32 "l3/l3_w4_gemm_m32" 20)
+      (inv m64 "l3/l3_w4_gemm_m64" 40)
+      (same "rows in groups of eight"
+            (list (get g0 "m") (get g1 "m") (- (get g1 "x") (get g0 "x"))
+                  (- (get g1 "out") (get g0 "out"))) (list 8 4 (* 16 1024) (* 16 384)))
+      (same "an unaligned width takes the general kernel"
+            (map-of (lambda (k) -> any (get gg k)) (list "n" "k" "padded_k" "group_size")) (list 1024 704 768 128))
+      (chk "transformer norm" (> (get n0 (car (cdr (get (get (wo nm) 'sigs) "xform/alien_xf_norm_fwd")))) 0))
+      (closed "m16" m16)
+      (closed "m32" m32)
+      (closed "m64" m64)
+      (closed "w4t" wt)
+      (closed "norm" nm)
+      (covs (list m16 m32 m64 wt nm)))))
+
+;; ---- registration ----
+
+;; Every verb is unique, claimed and routed; other verbs are left alone.
+(def- t-registry ((sigs map)) -> bool
+  (let* ((ns (l/cuda-llm-verb-names)) (reg (l/cuda-llm-register-verbs! (map "GEMM" 100))) (m (cdr reg))
+         (all (lambda (self xs) -> any
+                (or (null xs)
+                    (and (l/cuda-llm-verb-p (car xs)) (not (member (car xs) (cdr xs))) (equal (get m (car xs)) 101)
+                         (self self (cdr xs))))))
+         (c (start (smp-world sigs))))
+    (progn
+      (chk "verb table"
+           (and (eq (car reg) 'ok) (all all ns) (fx= (length ns) 46) (fx= (len m) 47) (equal (get m "GEMM") 100)))
+      (same "a second owner is refused"
+            (list (l/cuda-llm-register-verbs! (map "LLAMA3_RUN" 102)) (l/cuda-llm-register-verbs! m))
+            (list (cons 'err "duplicate verb LLAMA3_RUN") (cons 'err "duplicate verb SAMPLE_ARGMAX")))
+      (same "foreign verbs"
+            (list (l/cuda-llm-try-dispatch c "GEMM" nil) (l/cuda-llm-try-dispatch c "SAMPLE_OTHER" nil)
+                  (l/cuda-llm-verb-p "LT_GEMM"))
+            (list nil nil nil))
+      (same "verbs behind a shared prefix"
+            (list (l/cuda-llm-try-dispatch c "LLAMA3_MIG_INFO" nil) (l/cuda-llm-try-dispatch c "LLAMA3_KV_SEND" nil)
+                  (l/cuda-llm-verb-p "LLAMA3_MIG_SEND"))
+            (list nil nil nil))
+      (same "unknown verbs under a prefix of this module"
+            (list (l/cuda-llm-try-dispatch c "LLAMA3_NOPE" nil) (l/cuda-llm-try-dispatch c "RL_NOPE" nil)
+                  (l/cuda-llm-try-dispatch c "L3_ARGMAX_X" nil) (l/cuda-llm-try-dispatch c "Q3_EP_X" nil)
+                  (l/cuda-llm-try-dispatch c "RL_WARMUP2" nil))
+            (list nil nil nil nil nil)))))
+
+;; Entry points that this module can launch: every kernel of its twelve PTX modules, and nine of the modules of its siblings,
+;; which it launches through their services. The other entry points of those siblings belong to verbs of other modules.
+(def- reachable ((sigs map)) -> (list str)
+  (let* ((mine '("sampling/" "llama3-argmax/" "qwen3-tp8/" "llama3-tp4/" "lora-linear/" "lora-sgmv/" "rl/" "skinny-base/"
+                 "skinny-f32/" "skinny-swiglu/"
+                 "gemm-sym/" "topk-fast/"))
+         (own (lambda (self ms k) -> any (and ms (or (string-eq-at k 0 (car ms)) (self self (cdr ms) k)))))
+         (go (lambda (self ks) -> any (cond ((null ks) nil) ((own own mine (car ks)) (cons (car ks) (self self (cdr ks))))
+                                            (t (self self (cdr ks)))))))
+    (append '("w4t/w4t_pack" "w4t/w4t_gemv_bf16" "w4t/w4t_gemv_general" "xform/alien_xf_norm_fwd" "xform/alien_xf_rope"
+              "xform/alien_xf_swiglu_fwd"
+              "l3/l3_w4_gemm_m16" "l3/l3_w4_gemm_m32" "l3/l3_w4_gemm_m64")
+            (go go (map-keys sigs)))))
+;; Elements of xs that m has no entry for, each after pre.
+(def- absent ((xs list) (m map) (pre str)) -> list
+  (cond ((null xs) nil) ((has m (cat pre (car xs))) (absent (cdr xs) m pre)) (t (cons (car xs) (absent (cdr xs) m pre)))))
+;; Runs every group and merges what they covered; the first broken expectation raises.
+(def- groups ((sigs map)) -> map
+  (progn
+    (t-numbers)
+    (t-long-numbers)
+    (t-sampling-errors sigs)
+    (t-argmax-overlap sigs)
+    (t-sampling-graphs sigs)
+    (t-null-handles sigs)
+    (t-wide-handles sigs)
+    (t-registry sigs)
+    (union-maps
+      (list (t-sampling sigs) (t-swiglu sigs) (t-streams sigs) (t-ownership sigs) (t-replays sigs) (t-per-thread sigs)
+            (t-sampling-close sigs)
+            (t-argmax-ep sigs) (t-rl sigs) (t-lora sigs) (t-sym sigs) (t-topk sigs) (t-skinny sigs) (t-prefill sigs) (t-llama-eager sigs) (t-llama-step sigs)
+            (t-llama-errors sigs) (t-llama-checkpoints sigs) (t-llama-fuse sigs) (t-llama-share sigs) (t-llama-close sigs) (t-llama-scratch sigs)
+            (t-kv-flow sigs) (t-positions sigs) (t-llama-routes sigs))
+      (map))))
+;; Milliseconds that parsing one 300,000-digit token takes.
+(def- long-token-ms () -> int !io
+  (let* ((s (cat "1." (repeated "7" 300000))) (t0 (sys-time-ns)) (v (p/parse-f32 s)))
+    (if (null v) 999999 (/ (- (sys-time-ns) t0) 1000000))))
+;; Runs the groups, then checks that they launched each reachable entry point and ran each verb successfully.
+(def xa-cli-main () (!io !fs !fs-ro !exec !try)
+  (let ((sigs (load-sigs)))
+    (progn
+      (chk "PTX entries found" (fx>= (len sigs) 80))
+      (chk "effectful driver" (has sigs "driver/ok"))
+      (let* ((ms (long-token-ms)) (cov (groups sigs)) (want (reachable sigs)) (vs (l/cuda-llm-verb-names)))
+        (progn
+          (chk (cat "300,000 digits took " (str ms) " ms") (< ms 900))
+          (same "entry points never launched" (absent want cov "") nil)
+          (same "verbs that never succeeded" (absent vs cov "verb ") nil)
+          (same "nothing else was launched" (len cov) (fx+ (length want) (length vs)))
+          (print (cat "PASS cuda_llm_test: " (str (length vs)) " verbs launched " (str (length want)) " of "
+                      (str (fx- (len sigs) 1)) " PTX entry points"))
+          t)))))
