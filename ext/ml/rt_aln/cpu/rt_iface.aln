@@ -32,6 +32,7 @@
           rt-tensor-alloc-borrowed! rt-tensor-free!
           rt-tensor-mark-borrowed! rt-tensor-borrowed?
           rt-next-handle!
+          rt-dyn-emb-root-get rt-dyn-emb-root-set!
           rt-host-alloc! rt-host-free! rt-host-ws!
           VerbRegistry make-verbregistry
           verb-registry-new verb-register! verb-register-prefix! verb-dispatch verb-names
@@ -67,6 +68,8 @@
   (def- MAX-SAFE-I64 () -> i64 1152921504606846975)
   (def- MAX-ALLOC-BYTES () -> i64 68719476736)
   (def- LC-NUMERIC-MASK () -> i64 2)
+  ;; Header word that holds the dynamic embedding root; see the header map above RtState.
+  (def- HDR-OFF-DYN-EMB-ROOT () -> i64 184)
 
   (def dtype-size ((dt i64)) -> i64
     (cond
@@ -132,12 +135,15 @@
     (pinned bool)
     (borrowed bool))
 
-  ;; Flat RtState header (512B; bytes 192..511 reserved for sibling IO session anchors):
+  ;; Flat RtState header (512B, zeroed by rt-state-new). Claim a word here before using it:
   ;;   +0 next_handle, +8 count, +16 slot_cap, +24 num_threads,
   ;;   +32 flags (bit0=is_cuda, bit1=deterministic, bit2=poisoned),
   ;;   +40 device_id, +48 ws_ptr, +56 ws_cap,
   ;;   +64 slots_ptr, +72 ht_ptr, +80 ht_cap, +88 ht_used,
-  ;;   +96 free_head, +104 hwm, +112 handle_end
+  ;;   +96 free_head, +104 hwm, +112 handle_end, +120..+183 free for this module,
+  ;;   +184 dyn_emb root (FFI handle or 0), owned by the state and freed by rt-state-destroy!,
+  ;;   +192..+511 sibling IO anchors, which io-teardown-all! releases before the destroy:
+  ;;     +192 io.dlpack ledger, +200 io.shm ledger, +336 io.register ledger, others unassigned
   ;; Each slot at slots_ptr + idx*144:
   ;;   +0 handle, +8 host_ptr, +16 dev_ptr, +24 dtype, +32 numel, +40 nbytes,
   ;;   +48 ndim, +56 flags (bit0=alive, bit1=is_cuda, bit2=pinned, bit3=borrowed),
@@ -218,6 +224,34 @@
       (if (fx<= h 0)
         (error "rt-next-handle!: exhausted FFI handle table")
         h)))
+
+  ;; The FFI handle that roots this session's dynamic embedding tables, or 0 when it has none. The state
+  ;; only lends it: put it back after a take, and never free it. Invalid once the state is destroyed.
+  (def rt-dyn-emb-root-get ((st RtState)) -> i64 !ffi
+    (ffi-read-i64-fx (rtstate-raw st) (HDR-OFF-DYN-EMB-ROOT)))
+
+  ;; Frees the root the state holds. Raises, with the root still in place, if it is busy (taken and not put
+  ;; back), or if it is not live here: freed behind the state's back or made by another thread.
+  (def- dyn-emb-root-release! ((old i64)) -> i64 !ffi
+    (cond
+      ((fx= (ffi-handle-free old) 1) 0)
+      ((fx= (ffi-handle-valid-p old) 2)
+       (error "rt-dyn-emb-root-set!: existing dyn-emb root handle is busy"))
+      (t (error "rt-dyn-emb-root-set!: existing dyn-emb root handle is not live on this thread"))))
+
+  ;; Gives the state ownership of root, a live idle FFI handle or 0 for none, and frees the handle it
+  ;; replaces. Storing the current root again changes nothing. On an error the state keeps its old root and
+  ;; the caller keeps the new one. FFI handles are per thread: set, replace and destroy on the same thread.
+  (def rt-dyn-emb-root-set! ((st RtState) (root i64)) -> i64 !ffi
+    (let ((old (rt-dyn-emb-root-get st)))
+      (cond
+        ((fx= root old) 0)
+        ((and (not (fx= root 0)) (not (fx= (ffi-handle-valid-p root) 1)))
+         (error "rt-dyn-emb-root-set!: new dyn-emb root is not a live idle FFI handle"))
+        (t
+         (if (fx= old 0) 0 (dyn-emb-root-release! old))
+         (ffi-write-i64 (rtstate-raw st) (HDR-OFF-DYN-EMB-ROOT) root)
+         0))))
 
   (def- ht-hash ((h i64) (mask i64)) -> i64
     (let* ((x (fxxor h (fxshr h 16)))
@@ -644,12 +678,16 @@
           0)
         (destroy-slots! slots (fx+ i 1) hwm))))
 
+  ;; Frees everything the state owns, poisoned or not. The dynamic embedding root goes first: if it cannot be
+  ;; freed (see rt-dyn-emb-root-set!) this raises with the whole state intact, so put the handle back and
+  ;; retry. After a successful destroy no RtState function may be called on st.
   (def rt-state-destroy! ((st RtState)) -> i64 !ffi
     (let* ((raw (rtstate-raw st))
            (hwm (ffi-read-i64-fx raw 104))
            (slots (ffi-read-ptr raw 64))
            (ht (ffi-read-ptr raw 72))
            (ws (ffi-read-i64-fx raw 48)))
+      (rt-dyn-emb-root-set! st 0)
       (if (not (= slots 0))
         (progn (destroy-slots! slots 0 hwm) (c-free slots))
         0)
