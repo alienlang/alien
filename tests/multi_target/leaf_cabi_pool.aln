@@ -1,0 +1,67 @@
+;;; Shared bounded build pool for the leaf cabi suites: build every object exactly once in a sh/run-parallel
+;;; batch and keep the (path -> (rc, stdout, stderr)) results in memory. Checks read only the in-memory
+;;; (rc, stdout, stderr) so partial writes and transient crashes surface
+;;; as immediate failures with their exact (rc, stdout, stderr).
+(module leaf_cabi_pool
+  (import sh :as sh)
+  (import str :as s)
+  (export pool-jobs pool-commands pool-build pool-lookup pool-built-p pool-fail-entry pool-clean-failed)
+
+  ;; Bounded pool width: LEAF_CABI_JOBS (1..4) when set, else min(4, nproc) when ALIEN_MT_JOBS is unset or
+  ;; "1", else 2 when ALIEN_MT_JOBS is greater than 1. The 2-wide fallback keeps outer-parallel CI RAM low.
+  (def pool-jobs () (!fs-ro !exec)
+    (let ((v (sh/getenv "LEAF_CABI_JOBS")))
+      (if (and (stringp v) (fx> (len v) 0))
+        (let ((n (s/parse-int-strict v)))
+          (cond ((null n) 2) ((and (fx>= n 1) (fx<= n 4)) n) (t 2)))
+        (let ((m (sh/getenv "ALIEN_MT_JOBS")))
+          (if (and (stringp m) (fx> (len m) 0))
+            (let ((n (s/parse-int-strict m)))
+              (cond ((null n) 2) ((fx= n 1) (let ((k (sh/nproc))) (cond ((fx< k 1) 1) ((fx> k 4) 4) (t k))))
+                    (t 2)))
+            (let ((n (sh/nproc))) (cond ((fx< n 1) 1) ((fx> n 4) 4) (t n))))))))
+
+  ;; Run one batch of build specs #(tag argv nil nil timeout) and return the fresh result map. Partial outputs
+  ;; from failing jobs are removed here. specs and outs are parallel lists in submission order.
+  (def pool-commands (specs outs) (!io !fs-ro !exec !actors !try)
+    (let ((rs (sh/run-parallel (pool-jobs) specs)))
+      (progn (pool-clean-failed rs outs) (pool-merge outs rs nil))))
+
+  ;; Run the batch and merge (path -> (rc, stdout, stderr)) into acc, returned as the new map. Failed outputs
+  ;; are removed so no partial lingers.
+  (def pool-build (acc specs outs) (!io !fs-ro !exec !actors !try)
+    (let ((rs (sh/run-parallel (pool-jobs) specs)))
+      (progn (pool-clean-failed rs outs) (pool-merge outs rs acc))))
+
+  ;; Delete every output whose build failed so no partial lingers.
+  (def pool-clean-failed (rs outs) (!fs-ro !exec)
+    (if (or (null rs) (null outs))
+      nil
+      (progn (if (fx= (at (car rs) 1) 0) nil (sh/rm-rf (car outs))) (pool-clean-failed (cdr rs) (cdr outs)))))
+
+  ;; Merge parallel results into the map without touching the filesystem.
+  (def pool-merge (outs rs acc)
+    (if (or (null outs) (null rs))
+      acc
+      (pool-merge (cdr outs) (cdr rs) (pool-store acc (car outs) (car rs)))))
+
+  ;; Store one (path -> #(rc stdout stderr)) entry in the map.
+  (def pool-store (acc path res)
+    (cons (cons path res) acc))
+
+  ;; Look up the build result for path in the map, or nil when this run never attempted it.
+  (def pool-lookup (acc path)
+    (cond ((null acc) nil)
+          ((equal (car (car acc)) path) (cdr (car acc)))
+          (t (pool-lookup (cdr acc) path))))
+
+  ;; True only when this run attempted path and its compiler exited 0.
+  (def pool-built-p (acc path)
+    (let ((r (pool-lookup acc path))) (and (not (null r)) (fx= (at r 1) 0))))
+
+  ;; The failure entry for path when it was attempted and failed, else nil.
+  (def pool-fail-entry (acc path)
+    (let ((r (pool-lookup acc path)))
+      (if (and (not (null r)) (not (fx= (at r 1) 0))) r nil)))
+
+)

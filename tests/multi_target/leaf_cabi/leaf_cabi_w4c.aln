@@ -11,6 +11,7 @@
 (module leaf_cabi_w4c
   (import sh :as sh)
   (import str :as s)
+  (import leaf_cabi_pool :as pool)
   (import cabi_host_build :as hb)
   (export w4c-run)
 
@@ -43,8 +44,26 @@
       ((pairp fbs) (if (sh/file-p (car fbs)) (car fbs) (w4c-tool-scan nil (cdr fbs))))
       (t nil)))
 
-  (def w4c-build-res (alien src tgt flags out) (!fs-ro !exec)
+  (def w4c-build-res (m alien src tgt flags out)
+    (let ((r (pool/pool-lookup m out))) (if (null r) (vec 1 "" "build not attempted") (vec (at r 1) (at r 2) (at r 3)))))
+  (def w4c-build-serial (alien src tgt flags out) (!fs-ro !exec)
     (w4c-run-cmd (append (list alien "--target" tgt) (append flags (list "--out-obj" out "--file" src)))))
+  ;; Bounded pool width for the parallel build pre-pass: LEAF_CABI_JOBS (1..4) when set, else 2 when the outer
+  ;; runner is active (ALIEN_MT_JOBS is set), else min(4, nproc). The 2-wide fallback keeps outer-parallel CI RAM
+  ;; well below 8 GiB.
+  ;; Pool width is pool/pool-jobs (shared bounded pool).
+  ;; Argv of one `w4c-build-res` job for target with flags into out, mirroring `w4c-build-res` order.
+  (def w4c-obj-argv (alien src tgt flags out)
+    (append (list alien "--target" tgt) (append flags (list "--out-obj" out "--file" src))))
+
+  ;; Delete every output whose parallel build failed so no partial lingers.
+  ;; One parallel build spec #(tag argv nil nil 180).
+  (def w4c-par-spec (alien src tgt flags out)
+    (vec (cat tgt ":" out) (w4c-obj-argv alien src tgt flags out) nil nil 180))
+
+  ;; Run `specs` (parallel build jobs) with the bounded pool, then delete failed outputs. Returns the (path -> (rc, stdout, stderr)) map.
+  (def w4c-par-builds (specs outs) (!io !fs-ro !exec !actors !try)
+    (pool/pool-commands specs outs))
 
   (def w4c-slow-names ()
     '("w4c_fsm_140" "w4c_varint_dec" "w4c_pkt_hdr_parse" "w4c_hash_chunk4"
@@ -64,7 +83,7 @@
   (def w4c-slow-flags () (w4c-slow-flags-loop (w4c-slow-names) nil))
 
   ;; Live x86-64 ELF parity arm (SysV gs:, Linux --lib-tc=r15, or Android tc-r15); preserves exact failing step stderr.
-  (def w4c-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
+  (def w4c-live-x64 (st m alien oc gcc dir tag tgt extra) (!io !fs-ro !exec !actors !try)
     (let* ((src (cat (w4c-fix) "/pc_w4c.aln"))
            (host (cat (w4c-fix) "/hosts/host_w4c.aln"))
            (rt (cat dir "/w4c_x64_rt.o"))
@@ -72,7 +91,7 @@
            (obj (cat dir "/w4c_" tag ".o"))
            (gobj (cat dir "/w4c_" tag "_g.o"))
            (exe (cat dir "/w4c_" tag "_exe"))
-           (br (w4c-build-res alien src tgt
+           (br (w4c-build-res m alien src tgt
                  (append '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
            (hr (cond ((not (w4c-ok-p br)) br)
                      ((sh/file-p hobj) (vec 0 "" ""))
@@ -88,7 +107,7 @@
 
   ;; Live freestanding AArch64 parity arm under qemu-aarch64 (resolves multi-arch llvm-objcopy / aarch64-linux-gnu-objcopy
   ;; independently so host-only /usr/bin/objcopy is never picked; preserves failing step stderr).
-  (def w4c-live-a64 (st alien dir) (!io !fs-ro !exec)
+  (def w4c-live-a64 (st m alien dir) (!io !fs-ro !exec !actors !try)
     (let* ((oc (w4c-tool "OBJCOPY" '("llvm-objcopy" "aarch64-linux-gnu-objcopy")
                  '("/opt/llvm/bin/llvm-objcopy" "/usr/bin/llvm-objcopy" "/usr/bin/aarch64-linux-gnu-objcopy")))
            (clang (w4c-tool "CLANG" '("clang") '("/opt/llvm/bin/clang" "/usr/bin/clang")))
@@ -103,7 +122,7 @@
                (ho (cat dir "/w4c_a64_host.o"))
                (so (cat dir "/w4c_a64_stub.o"))
                (exe (cat dir "/w4c_a64_exe"))
-               (br (w4c-build-res alien src "aarch64-linux"
+               (br (w4c-build-res m alien src "aarch64-linux"
                      '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
                (gr (if (w4c-ok-p br) (w4c-run-cmd (append (cons oc (w4c-slow-flags)) (list obj gobj))) br))
                (hr (if (w4c-ok-p gr)
@@ -118,14 +137,14 @@
           (w4c-chk st "W4C live aarch64-linux (qemu-aarch64): --verify-ir, zero TC reads on fast, real bailouts on add/sub/mul/div/mod/ccmp/csel" ok)))))
 
   ;; Live Win64 COFF ms_abi parity arm.
-  (def w4c-live-win64 (st alien gcc dir) (!io !fs-ro !exec)
+  (def w4c-live-win64 (st m alien gcc dir) (!io !fs-ro !exec)
     (let* ((src (cat (w4c-fix) "/pc_w4c.aln"))
            (host (cat (w4c-fix) "/hosts/host_w4c_win64.aln"))
            (bridge (cat (w4c-fix) "/win64_msabi_bridge.c"))
            (obj (cat dir "/w4c_win64.obj"))
            (hobj (cat dir "/w4c_win64_host.o"))
            (exe (cat dir "/w4c_win64_exe"))
-           (br (w4c-build-res alien src "x86-64-pc-windows-msvc"
+           (br (w4c-build-res m alien src "x86-64-pc-windows-msvc"
                  '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
            (hr (if (w4c-ok-p br)
                  (w4c-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (w4c-fix)
@@ -160,22 +179,30 @@
                       "(export-c \"w4c_stress_500\" w4c-stress-500 ((a i64) (b i64) (c i64)) -> i64 :on-error -77)\n"))
            (_w (write-file src code))
            (t0 (sys-time-ns))
-           (br (w4c-build-res alien src "x86-64-linux" '("-O2" "--lib" "--strict-c-abi" "--strict-types") obj))
+           (br (w4c-build-serial alien src "x86-64-linux" '("-O2" "--lib" "--strict-c-abi" "--strict-types") obj))
            (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
            (ok (and (w4c-ok-p br) (fx< ms 1000))))
       (if (not ok) (print (cat "    w4c-stress-500: rc=" (str (at br 0)) " ms=" (str ms) " " (s/trim (w4c-out br)))) nil)
       (w4c-chk st (cat "W4C compile-time guard: ~500-block guarded / mod * + Tier-0 export compiles in < 1.0 s (" (str ms) " ms)") ok)))
 
-  (def w4c-run (st comp alien dir) (!io !fs !fs-ro !exec)
+  (def w4c-run (st comp alien dir) (!io !fs !fs-ro !exec !actors !try)
     (let* ((oc-x64 (w4c-tool "OBJCOPY" '("llvm-objcopy") '("/opt/llvm/bin/llvm-objcopy" "/usr/bin/llvm-objcopy" "/usr/bin/objcopy")))
            (gcc (w4c-tool "GCC" '("gcc") '("/usr/bin/gcc"))))
       (cond
         ((null oc-x64) (w4c-skip st "W4C live parity hosts" "objcopy"))
         ((null gcc) (w4c-skip st "W4C live parity hosts" "gcc"))
         (t
-         (let* ((s1 (w4c-live-x64 st alien oc-x64 gcc dir "linux-gs" "x86-64-linux" nil))
-                (s2 (w4c-live-x64 s1 alien oc-x64 gcc dir "linux-r15" "x86-64-linux" '("--lib-tc=r15")))
-                (s3 (w4c-live-x64 s2 alien oc-x64 gcc dir "android-r15" "x86-64-linux-android" nil))
-                (s4 (w4c-live-a64 s3 alien dir))
-                (s5 (w4c-live-win64 s4 alien gcc dir)))
+         (let* ((m (w4c-par-builds
+                   (list (w4c-par-spec alien (cat (w4c-fix) "/pc_w4c.aln") "x86-64-linux" (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") (cat dir "/w4c_linux-gs.o"))
+                         (w4c-par-spec alien (cat (w4c-fix) "/pc_w4c.aln") "x86-64-linux" (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir" "--lib-tc=r15") (cat dir "/w4c_linux-r15.o"))
+                         (w4c-par-spec alien (cat (w4c-fix) "/pc_w4c.aln") "x86-64-linux-android" (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") (cat dir "/w4c_android-r15.o"))
+                         (w4c-par-spec alien (cat (w4c-fix) "/pc_w4c.aln") "aarch64-linux" (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") (cat dir "/w4c_a64.o"))
+                         (w4c-par-spec alien (cat (w4c-fix) "/pc_w4c.aln") "x86-64-pc-windows-msvc" (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") (cat dir "/w4c_win64.obj")))
+                   (list (cat dir "/w4c_linux-gs.o") (cat dir "/w4c_linux-r15.o") (cat dir "/w4c_android-r15.o")
+                         (cat dir "/w4c_a64.o") (cat dir "/w4c_win64.obj"))))
+                (s1 (w4c-live-x64 st m alien oc-x64 gcc dir "linux-gs" "x86-64-linux" nil))
+                (s2 (w4c-live-x64 s1 m alien oc-x64 gcc dir "linux-r15" "x86-64-linux" '("--lib-tc=r15")))
+                (s3 (w4c-live-x64 s2 m alien oc-x64 gcc dir "android-r15" "x86-64-linux-android" nil))
+                (s4 (w4c-live-a64 s3 m alien dir))
+                (s5 (w4c-live-win64 s4 m alien gcc dir)))
            (w4c-compile-time-guard s5 alien dir)))))))
