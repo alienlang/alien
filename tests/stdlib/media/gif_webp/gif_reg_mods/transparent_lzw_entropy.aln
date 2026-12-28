@@ -1,0 +1,54 @@
+;;; tests/stdlib/media/gif_webp/gif_reg_mods/transparent_lzw_entropy.aln -- LZW entropy fold budget bombs and delta index filler.
+
+(module gif_webp.gif_reg_mods.transparent_lzw_entropy
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import gif_lzw :as lzw)
+  (import gif_webp.common :only (err? hex when-ok))
+  (import gif_webp.bmp_gif :only (gif-hdr gif-img gif-lzw-blocks gif-lzw-subblocks rep-str))
+  (export gif-fold-entropy-budget)
+
+  ;; Builds a deterministic noisy 32x32 index vector for realistic delta-cinemagraph LZW testing.
+  (def- fill-delta-idx ((i i64) (st i64) (v !u8-vec)) -> u8-vec
+    (if (fx>= i 1024) v
+      (let ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+        (fill-delta-idx (fx+ i 1) ns (u8-vec-set v i (fxand (fxshr ns 16) 3))))))
+
+  ;; Verifies real-LZW entropy fold budget: accepts legitimate >256:1 flat-art and delta cinemagraphs
+  ;; (<= 4096 B/LZW-byte) while rejecting >4096 B/byte bombs, comment-padded bombs, and >64*max-bytes streams.
+  (def gif-fold-entropy-budget () -> bool
+    (let* ((lim (c/codec-limits 256 256 65536 262144 1048576 256 16384))
+           (hdr (gif-hdr 256 256 129 (hex "000000ff000000ff000000ff")))
+           ;; Solid 256x256 flat-art frame (~410 B LZW -> ~639 B/byte) and noisy 32x32 delta frame (~300+ B LZW).
+           (flat-f (gif-img 0 0 256 256 0 (gif-lzw-subblocks (u8-vec-make 65536 1) 2)))
+           (delta-f (gif-img 16 16 32 32 0 (gif-lzw-subblocks (fill-delta-idx 0 1337 (u8-vec-make 1024 0)) 2)))
+           ;; Hostile 1x1 delta frame (2 B LZW -> 131,072 B/byte >> 4096).
+           (tiny-f (gif-img 0 0 1 1 0 (gif-lzw-blocks (u8-vec-from-list (list 2)) 2)))
+           (cnt (lambda ((acc i64) (_fr gif/GifFrame)) -> i64 (fx+ acc 1)))
+           (flat-12 (cat hdr (rep-str flat-f 12 (strbuf-new 8192)) ";"))
+           (cinema-20 (cat hdr flat-f (rep-str delta-f 19 (strbuf-new 8192)) ";"))
+           (bomb-12 (cat hdr (rep-str tiny-f 12 (strbuf-new 512)) ";"))
+           ;; Comment-padded bomb (4 KB comment + 12 tiny frames) & trailing-sub-block LZW padding bomb (capped at 6 B credit).
+           (cmt-blk (cat (bytes-byte 200) (rep-str "A" 200 (strbuf-new 200))))
+           (cmt-ext (cat "!" (bytes-byte 254) (rep-str cmt-blk 20 (strbuf-new 4200)) (bytes-byte 0)))
+           (bomb-padded (cat hdr cmt-ext (rep-str tiny-f 12 (strbuf-new 512)) ";"))
+           (junk-blk (cat (bytes-byte 255) (rep-str (bytes-byte 255) 255 (strbuf-new 255))))
+           (tiny-junk-f (gif-img 0 0 1 1 0 (cat (bytes-byte 2) (bytes-byte 2) (lzw/lzw-encode (u8-vec-from-list (list 2)) 2)
+                                                (rep-str junk-blk 16 (strbuf-new 4200)) (bytes-byte 0))))
+           (bomb-lzw-pad (cat hdr tiny-junk-f (rep-str tiny-f 11 (strbuf-new 512)) ";"))
+           ;; Over 64*max-bytes hard cap: 65 solid 256x256 frames (<= 4096 B/byte, but > 64*mb -> Err).
+           (over-cap (cat hdr (rep-str flat-f 65 (strbuf-new 32768)) ";"))
+           (no-eoi-raw (hex "028c1600")) (trunc-sub-raw (hex "028c1605")))
+      (and (fx> (fx* 12 262144) (fx* (len flat-12) 256))
+           (fx> (fx* 20 262144) (fx* (len cinema-20) 256))
+           (when-ok (p (gif/gif-decode-fold flat-12 lim 0 cnt)) (fx= (car p) 12))
+           (when-ok (p (gif/gif-decode-fold cinema-20 lim 0 cnt)) (fx= (car p) 20))
+           (err? (gif/gif-decode-fold bomb-12 lim 0 cnt))
+           (err? (gif/gif-decode-fold bomb-padded lim 0 cnt))
+           (err? (gif/gif-decode-fold bomb-lzw-pad lim 0 cnt))
+           (err? (gif/gif-decode-fold over-cap lim 0 cnt))
+           ;; Strict lzw-decode rejects missing-EOI and truncated trailing sub-blocks; lzw-decode-bytes accepts missing-EOI.
+           (err? (lzw/lzw-decode no-eoi-raw 0 4 4 2))
+           (err? (lzw/lzw-decode trunc-sub-raw 0 4 4 2))
+           (when-ok (b (lzw/lzw-decode-bytes no-eoi-raw 0 4 4 2)) (fx= (len b) 4)))))
+)

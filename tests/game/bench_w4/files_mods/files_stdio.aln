@@ -1,0 +1,40 @@
+;;; tests/game/bench_w4/files_mods/files_stdio.aln -- Closed standard stream checks.
+
+(module bench_w4.files_mods.files_stdio
+  (import bench_w4.support :only (check-dir-entries Ctx ctx-mock-worker ctx-node ctx-wasm has-text in-root invoke require StrList tool! under))
+  (export check-closed-stdio)
+
+  ;; ---- Closed standard streams ----
+
+  ;; Exercises closed stdio (0<&- 1>&-, 1>&-, 2>&-, 0<&-) across compiled ELF and alien-run.
+  (def check-closed-stdio ((c Ctx) (want-json str) (tag str)) -> bool (!fs !fs-ro !exec)
+    (let* ((work (in-root c "work"))
+           (odir (in-root c (cat "stdio_" tag)))
+           (out-f (cat odir "/out.json"))
+           (sh-c (lambda ((redir str)) -> StrList (list "/bin/sh" "-c" (cat "exec \"$@\" " redir) "sh")))
+           (run-args (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c) "--worker-script" (ctx-mock-worker c)
+                           "--out-json" out-f)))
+      (tool! (list "mkdir" "-p" "--" odir))
+      (write-file out-f "untouched")
+      ;; Closed fd 1 on --help and normal run MUST fail closed (exit 1) and leave --out-json untouched!
+      (let ((r1 (invoke (under c (sh-c "1>&-")) work (list "--help")))
+            (r2 (invoke (under c (sh-c "0<&- 1>&-")) work run-args)))
+        (require (and (fx= (at r1 0) 1)
+                      (or (has-text (at r1 2) "standard output is closed")
+                          (has-text (at r1 2) "Cannot write to stdout")))
+          (cat tag ": --help 1>&- fail closed: rc=" (str (at r1 0)) " err=" (at r1 2)))
+        (require (and (fx= (at r2 0) 1)
+                      (or (has-text (at r2 2) "standard output is closed")
+                          (has-text (at r2 2) "Cannot write to stdout")))
+          (cat tag ": run 0<&- 1>&- fail closed: rc=" (str (at r2 0)) " err=" (at r2 2)))
+        (require (equal (read-file out-f) "untouched") (cat tag ": closed fd 1 preserved out-json"))
+        (check-dir-entries odir (list "out.json") (cat tag ": closed fd 1 zero temps")))
+      ;; Closed fd 0 and closed fd 2 succeed on valid run; closed fd 2 fails cleanly on --bogus (exit 2).
+      (let ((r3 (invoke (under c (sh-c "0<&-")) work run-args))
+            (r4 (invoke (under c (sh-c "2>&-")) work run-args))
+            (r5 (invoke (under c (sh-c "2>&-")) work (list "--bogus"))))
+        (require (and (fx= (at r3 0) 0) (equal (at r3 1) want-json)) (cat tag ": run 0<&- ok"))
+        (require (and (fx= (at r4 0) 0) (equal (at r4 1) want-json)) (cat tag ": run 2>&- ok"))
+        (require (and (fx= (at r5 0) 2) (equal (at r5 1) "")) (cat tag ": --bogus 2>&- exit 2")))
+      (tool! (list "rm" "-rf" "--" odir))))
+)

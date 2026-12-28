@@ -1559,7 +1559,20 @@
       "tests/media/runner/support_mods/records.aln"
       "tests/stdlib/media/audio_regress/bounds_mods/pcm_and_wave_flac_limits.aln"
       "tests/stdlib/media/audio_regress/bounds_mods/pcm_and_wave_pcm.aln"
-      "tests/stdlib/media/audio_regress/bounds_mods/pcm_and_wave_roundtrip.aln"))
+      "tests/stdlib/media/audio_regress/bounds_mods/pcm_and_wave_roundtrip.aln"
+      "tests/game/bench_w4/files_mods/files_locked.aln"
+      "tests/game/bench_w4/files_mods/files_special.aln"
+      "tests/game/bench_w4/files_mods/files_stdio.aln"
+      "tests/media/gif_bmp_hardening_mods/bmp_cases_geom.aln"
+      "tests/media/gif_bmp_hardening_mods/bmp_cases_malformed.aln"
+      "tests/media/gif_bmp_hardening_mods/bmp_cases_valid.aln"
+      "tests/stdlib/media/gif_webp/gif_reg_mods/transparent_lzw_disposal.aln"
+      "tests/stdlib/media/gif_webp/gif_reg_mods/transparent_lzw_entropy.aln"
+      "tests/stdlib/media/gif_webp/gif_reg_mods/transparent_lzw_lzw.aln"
+      "tests/stdlib/media/gif_webp/vp8l_cases_mods/w7_arith.aln"
+      "tests/stdlib/media/gif_webp/vp8l_cases_mods/w7_builders.aln"
+      "tests/stdlib/media/gif_webp/vp8l_cases_mods/w7_checks.aln"
+      "tests/stdlib/media/gif_webp/vp8l_cases_mods/w7_regression.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

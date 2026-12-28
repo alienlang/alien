@@ -1,0 +1,82 @@
+;;; tests/stdlib/media/gif_webp/gif_reg_mods/transparent_lzw_disposal.aln -- Disposal and transparent background canvas checks.
+
+(module gif_webp.gif_reg_mods.transparent_lzw_disposal
+  (import image :as img)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import gif_webp.common :only (hex ok samples-ok?))
+  (import gif_webp.bmp_gif :only (gif-frame gif-hdr))
+  (export gif-disposal2-transparent-bg gif-transparent-bg-mode)
+
+  ;; Verifies GIF89a Disposal-2 (RESTORE_TO_BACKGROUND) clears to transparent [0,0,0,0] when has_transparency=1
+  ;; and transparent_index == logical_screen_bg_index, and clears to opaque GCT[bg] otherwise.
+  (def gif-disposal2-transparent-bg () -> bool
+    (let* (;; GCT: idx 0 = magenta (255,0,128), idx 1 = red, idx 2 = green, idx 3 = blue; bg_index = 0
+           (hdr (gif-hdr 2 2 129 (hex "ff0080ff000000ff000000ff")))
+           (dec (lambda ((body str)) -> (list gif/GifFrame)
+                  (gif/gifanimation-frames (ok (gif/gif-decode-frames (cat hdr body ";"))))))
+           (g1 (gif-frame 0 -1 1 1 1 1 (list 2)))
+           ;; Case 1: disp=2 trans=0==bg then opaque Frame 1; Case 2: full disp=2 trans=0 -> disp=3 -> disp=0.
+           (fa (funcall dec (cat (gif-frame 2 0 0 0 1 1 (list 1)) (gif-frame 1 -1 1 1 1 1 (list 2)))))
+           (fb (funcall dec (cat (gif-frame 2 0 0 0 2 2 (list 1 1 1 1)) (gif-frame 3 -1 0 0 1 1 (list 3)) g1)))
+           ;; Case 3: disp=2 trans=3!=bg -> opaque GCT[0]; Case 4: disp=2 has_trans=0 -> opaque GCT[0].
+           (fc (funcall dec (cat (gif-frame 2 3 0 0 2 2 (list 1 1 1 1)) g1)))
+           (fd (funcall dec (cat (gif-frame 2 -1 0 0 1 1 (list 1)) g1)))
+           ;; Case 5 (G1): Frame-0 disp=3 trans=0 -> stays [0,0,0,0]; Case 6 (G2): Frame-0 disp=3 opaque -> stays GCT[0].
+           (fe (funcall dec (cat (gif-frame 3 0 0 0 1 1 (list 1)) g1)))
+           (ff (funcall dec (cat (gif-frame 3 -1 0 0 1 1 (list 1)) (gif-frame 0 0 1 1 1 1 (list 2)))))
+           (a0 (gif/gifframe-image (nth 0 fa))) (a1 (gif/gifframe-image (nth 1 fa)))
+           (b1 (gif/gifframe-image (nth 1 fb))) (b2 (gif/gifframe-image (nth 2 fb)))
+           (c1 (gif/gifframe-image (nth 1 fc))) (d1 (gif/gifframe-image (nth 1 fd)))
+           (e1 (gif/gifframe-image (nth 1 fe))) (f1 (gif/gifframe-image (nth 1 ff))))
+      (samples-ok?
+        ;; Case 1: initial (1,0) and disposed (0,0) are [0,0,0,0].
+        (a0 0 0 0 255) (a0 0 0 3 255) (a0 1 0 0 0) (a0 1 0 3 0)
+        (a1 0 0 0 0 0 0) (a1 1 1 1 255) (a1 1 1 3 255)
+        ;; Case 2: full-canvas disp=2 cleared to [0,0,0,0] before disp=3; disp=3 restores (0,0) to [0,0,0,0].
+        (b1 0 0 2 255) (b1 1 0 3 0) (b2 0 0 0 0) (b2 0 0 2 0) (b2 0 0 3 0) (b2 1 1 1 255)
+        ;; Case 3 & 4: trans != bg_index or has_trans=0 -> opaque GCT[0] = (255,0,128,255).
+        (c1 0 0 255 0 128 255) (d1 0 0 255 0 128 255)
+        ;; Case 5 (G1): Frame-0 disp=3 preserves initial transparent canvas even when Frame-1 has no GCE transparency.
+        (e1 0 0 0 0) (e1 0 0 3 0) (e1 1 0 0 0) (e1 1 0 3 0) (e1 1 1 1 255) (e1 1 1 3 255)
+        ;; Case 6 (G2): Frame-0 disp=3 preserves initial opaque GCT[0] canvas even when Frame-1 has trans=0.
+        (f1 0 0 255 0 128 255) (f1 1 0 0 255) (f1 1 0 2 128) (f1 1 0 3 255) (f1 1 1 1 255))))
+
+  ;; Verifies opt-in web/mobile transparent-bg mode vs default spec GIF89a across initial canvas,
+  ;; disposal-2 (with trans != bg_index and no-transparency frames), disposal-3, and fold APIs.
+  (def gif-transparent-bg-mode () -> bool
+    (let* ((lim (c/codec-default-limits))
+           (opts-spec (gif/gif-decode-opts-make lim nil))
+           (opts-web (gif/gif-decode-opts-make lim t))
+           (hdr (gif-hdr 2 2 129 (hex "ff0080ff000000ff000000ff")))
+           (a1 (gif-frame 0 -1 1 1 1 1 (list 2)))
+           ;; Case A: disp=2 opaque idx 0; Case B: full 2x2 disp=2 trans=3!=bg; Case C: disp=3 opaque red.
+           (raw-a (cat hdr (gif-frame 2 -1 0 0 1 1 (list 0)) a1 ";"))
+           (raw-b (cat hdr (gif-frame 2 3 0 0 2 2 (list 1 3 1 1)) a1 ";"))
+           (raw-c (cat hdr (gif-frame 3 -1 0 0 1 1 (list 1)) a1 ";"))
+           (fr-at (lambda ((raw str) (opts gif/GifDecodeOpts) (idx i64)) -> img/Image
+                    (gif/gifframe-image (nth idx (gif/gifanimation-frames (ok (gif/gif-decode-frames-ex raw opts)))))))
+           (ex0-s (ok (gif/gif-decode-ex raw-a opts-spec))) (ex0-w (ok (gif/gif-decode-ex raw-a opts-web)))
+           (fa1-s (funcall fr-at raw-a opts-spec 1)) (fa1-w (funcall fr-at raw-a opts-web 1))
+           (fb0-s (funcall fr-at raw-b opts-spec 0)) (fb0-w (funcall fr-at raw-b opts-web 0))
+           (fb1-s (funcall fr-at raw-b opts-spec 1)) (fb1-w (funcall fr-at raw-b opts-web 1))
+           (fc1-s (funcall fr-at raw-c opts-spec 1)) (fc1-w (funcall fr-at raw-c opts-web 1))
+           (last-alpha (lambda ((acc i64) (fr gif/GifFrame)) -> i64
+                         (let ((a (img/image-sample-at (gif/gifframe-image fr) 0 0 3))) (if (fx>= acc -1) a a))))
+           (fold-s (car (ok (gif/gif-decode-fold-ex raw-a opts-spec -1 last-alpha))))
+           (fold-w (car (ok (gif/gif-decode-fold-ex raw-a opts-web -1 last-alpha)))))
+      (and (not (gif/gifdecodeopts-transparent-bg opts-spec))
+           (gif/gifdecodeopts-transparent-bg opts-web)
+           (fx= (c/codeclimits-max-bytes (gif/gifdecodeopts-limits opts-web)) (c/codeclimits-max-bytes lim))
+           (samples-ok?
+             ;; Case A: painted idx 0 stays opaque magenta; uncovered/disposed become [0,0,0,0] in web mode.
+             (ex0-s 1 0 0 255) (ex0-s 1 0 3 255)
+             (ex0-w 0 0 0 255) (ex0-w 0 0 2 128) (ex0-w 0 0 3 255) (ex0-w 1 0 0 0) (ex0-w 1 0 3 0)
+             (fa1-s 0 0 0 255) (fa1-s 0 0 3 255) (fa1-w 0 0 0 0) (fa1-w 0 0 3 0) (fa1-w 1 1 1 255)
+             ;; Case B (trans != bg_index): web mode clears both transparent (1,0) and disposed (0,0) to [0,0,0,0].
+             (fb0-s 1 0 0 255) (fb0-s 1 0 3 255) (fb0-w 1 0 3 0) (fb1-s 0 0 3 255) (fb1-w 0 0 3 0)
+             ;; Case C (disposal-3 from initial canvas): web mode restores [0,0,0,0], spec mode restores GCT[0].
+             (fc1-s 0 0 3 255) (fc1-w 0 0 3 0))
+           ;; Case D (fold-ex parity).
+           (fx= fold-s 255) (fx= fold-w 0))))
+)

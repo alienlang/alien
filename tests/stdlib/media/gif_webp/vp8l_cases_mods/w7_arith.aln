@@ -1,0 +1,21 @@
+;;; tests/stdlib/media/gif_webp/vp8l_cases_mods/w7_arith.aln -- Exhaustive VP8L color delta and half diff arithmetic checks.
+
+(module gif_webp.vp8l_cases_mods.w7_arith
+  (export check-color-delta-all check-half-diff-all)
+
+  ;; Exhaustively verifies (fxshr (fx* a b) 5) == (fx/ (fx* a b) 32) across all 256 x 256 signed 8-bit pairs.
+  (def check-color-delta-all ((a i64) (b i64)) -> bool
+    (cond
+      ((fx> a 127) t)
+      ((fx> b 127) (check-color-delta-all (fx+ a 1) -128))
+      ((not (fx= (fxshr (fx* a b) 5) (fx/ (fx* a b) 32))) nil)
+      (t (check-color-delta-all a (fx+ b 1)))))
+
+  ;; Exhaustively verifies division-free clamp-mix half-diff across all d in [-255, 255].
+  (def check-half-diff-all ((d i64)) -> bool
+    (if (fx> d 255)
+      t
+      (let ((fast (fxshr (fx+ d (if (fx< d 0) 1 0)) 1))
+            (ref (if (fx< d 0) (fx- 0 (fx/ (fx- 0 d) 2)) (fx/ d 2))))
+        (if (fx= fast ref) (check-half-diff-all (fx+ d 1)) nil))))
+)

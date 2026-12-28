@@ -1,0 +1,60 @@
+;;; tests/game/bench_w4/files_mods/files_locked.aln -- Locked cwd and read-only output preflight checks.
+
+(module bench_w4.files_mods.files_locked
+  (import bench_w4.support :only (check-dir-entries Ctx ctx-cmd ctx-env ctx-mock-worker ctx-node ctx-repo ctx-root
+                                  ctx-wasm ctx-worker has-text in-root invoke make-ctx require skip-check StrList
+                                  tool! under))
+  (import bench_w4.preflight :only (Tools tools-is-root tools-setpriv))
+  (export check-locked-cwd-loop check-ro-out-preflight)
+
+  ;; ---- Locked working directory and read-only output directory ----
+
+  ;; Verifies compiled ELF runs cleanly with relative --out-json when cwd parent has mode 000/600/444.
+  (def check-locked-cwd-loop ((c Ctx) (tools Tools) (want-json str) (modes StrList) (skips i64))
+    -> i64 (!io !fs !fs-ro !exec)
+    (if (null modes)
+      skips
+      (let* ((mode (car modes))
+             (locked (in-root c (cat "locked_" mode)))
+             (inner (cat locked "/in"))
+             (sp (tools-setpriv tools))
+             (drop (if (tools-is-root tools) (if (null sp) nil (list sp "--bounding-set=-dac_override,-dac_read_search")) nil))
+             (script (cat "set -eu; l=$1; m=$2; shift 2; "
+                          "cd -- \"$l/in\"; chmod \"$m\" -- \"$l\"; "
+                          "rc=0; \"$@\" || rc=$?; chmod 755 -- \"$l\"; exit \"$rc\"")))
+        (if (and (tools-is-root tools) (null sp))
+          (check-locked-cwd-loop c tools want-json (cdr modes) (fx+ skips (skip-check (cat "locked-cwd-" mode) "setpriv")))
+          (progn
+            (tool! (list "mkdir" "-p" "--" inner))
+            (let* ((wrap (append (list "/bin/sh" "-c" script "sh" locked mode) drop))
+                   (r (invoke (under c wrap) (in-root c "work")
+                        (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c) "--worker-script" (ctx-mock-worker c)
+                              "--out-json" "rel_out.json"))))
+              (require (and (fx= (at r 0) 0) (equal (at r 1) want-json)
+                            (equal (read-file (cat inner "/rel_out.json")) want-json))
+                (cat "locked cwd " mode " failed: rc=" (str (at r 0)) " err=" (at r 2)))
+              (tool! (list "rm" "-rf" "--" locked))
+              (check-locked-cwd-loop c tools want-json (cdr modes) skips)))))))
+
+  ;; Verifies 0555 unwritable output dir fails BEFORE spawning the worker and leaves 0 files.
+  (def check-ro-out-preflight ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((ro (in-root c "ro_out"))
+           (sentinel (in-root c "ro_worker_ran"))
+           (sp (tools-setpriv tools))
+           (drop (if (tools-is-root tools) (if (null sp) nil (list sp "--bounding-set=-dac_override")) nil)))
+      (if (and (tools-is-root tools) (null sp))
+        (skip-check "0555-out-preflight" "setpriv")
+        (progn
+          (tool! (list "mkdir" "-m" "555" "--" ro))
+          (let* ((c2 (make-ctx (ctx-repo c) (ctx-root c) (ctx-wasm c) (ctx-worker c) (ctx-mock-worker c) (ctx-node c)
+                       (append drop (ctx-cmd c)) (cons (cons "MOCK_W4_TOUCH" sentinel) (ctx-env c))))
+                 (r (invoke c2 (in-root c "work")
+                      (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c) "--worker-script" (ctx-mock-worker c)
+                            "--out-json" (cat ro "/out.json")))))
+            (tool! (list "chmod" "755" "--" ro))
+            (require (and (fx= (at r 0) 1) (has-text (at r 2) "cannot create files in the output directory"))
+              (cat "0555 preflight failed: rc=" (str (at r 0)) " err=" (at r 2)))
+            (require (null (sys-lstat sentinel)) "0555 preflight must fail BEFORE spawning worker")
+            (check-dir-entries ro nil "0555 preflight zero files")
+            (tool! (list "rm" "-rf" "--" ro))
+            0))))))
