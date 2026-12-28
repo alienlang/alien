@@ -24,6 +24,7 @@
     sync-broker-info sync-broker-stop)
 
   (import result :as res)
+  (import ct :as ct)
   (import acr_ref :as ref)
   (import mvc.sync :as sy)
 
@@ -265,7 +266,7 @@
               (cons st0 (res/Err "sync-attach: credential expired")))
              ((or (not (fx= (syncattachreq-uid req) (syncattachgrant-uid g)))
                   (not (fx= (syncattachreq-auth-epoch req) (syncattachgrant-auth-epoch g)))
-                  (not (equal (syncattachreq-principal-key req) (syncattachgrant-principal-key g)))
+                  (not (ct/ct-eq (syncattachreq-principal-key req) (syncattachgrant-principal-key g)))
                   (not (equal (syncattachreq-channel req) (syncattachgrant-channel g))))
               (cons st0 (res/Err "sync-attach: live credential or channel mismatch")))
              ((revoked-p st0 (syncattachgrant-uid g) (syncattachgrant-auth-epoch g)
@@ -394,7 +395,7 @@
           (let ((hit (if (fx> now 0)
                        (fx>= now (syncsub-auth-exp sub))
                        (or (and (fx> uid 0) (fx= (syncsub-uid sub) uid) (fx< (syncsub-epoch sub) min-ep))
-                           (and (not (null rev-pk)) (equal (syncsub-pkey sub) rev-pk))))))
+                           (and (not (null rev-pk)) (ct/ct-eq (syncsub-pkey sub) rev-pk))))))
             (if hit
               (let ((_ (safe-send (syncsub-pid sub) (SyncSubRevoked reason))))
                 (collect-revoked-chan (cdr ids) subs uid min-ep rev-pk now reason (cons id acc)))

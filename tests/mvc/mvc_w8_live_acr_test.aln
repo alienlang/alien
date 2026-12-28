@@ -1220,6 +1220,167 @@
     (send lane (lr/LnStop))
     t))
 
+;; Current session count from registry stats (-1 on timeout).
+(def- sessions-of ((reg lr/LiveRegistry)) -> i64 (!io !actors !try)
+  (let ((s (lr/live-registry-stats reg))) (if (null s) -1 (lr/livestats-sessions s))))
+
+;; Reserve an explicit key for (uid, sid) in tenant t0, so a reserve can join a retiring entry whose own sid differs.
+(def- reserve-key ((reg lr/LiveRegistry) (key str) (uid i64) (sid str) (t0 str)) -> lr/LiveReply (!io !actors !try)
+  (call reg (lambda ((r i64) (dl i64) (p (pid lr/LiveReply))) -> lr/LiveRegCmd
+              (lr/LrReserve r key (bnd uid t0) sid "m" (cat "u:" (str uid)) t0 nil 300000 dl p))))
+
+;; Deterministic join confirmation, replacing any fixed sleep: poll registry stats until at least want entries are
+;; retiring, giving up at deadline. A joined reserve retires the entry it joins within the same core turn, so
+;; reaching want proves the core processed the reserve before the test goes on to revoke; t iff reached, else nil,
+;; so a timeout always fails the caller (assert it, never ignore it).
+(def- wait-retiring ((reg lr/LiveRegistry) (want i64) (deadline i64)) -> bool (!io !actors !try)
+  (let ((s (lr/live-registry-stats reg)))
+    (cond
+      ((and (not (null s)) (fx>= (lr/livestats-retiring s) want)) t)
+      ((fx>= (net/acr-monotonic-ns) deadline) nil)
+      (t (progn (sleep-ms 5) (wait-retiring reg want deadline))))))
+
+;; A string of n "x" bytes, for oversized session ids.
+(def- fill ((n i64) (acc str)) -> str (if (fx<= n 0) acc (fill (fx- n 1) (cat acc "x"))))
+
+;; A distinct 129-byte session id for flood index i: 'x' padding plus the decimal suffix, exactly 129 bytes.
+(def- sid129 ((i i64)) -> str
+  (let ((suf (str i))) (cat (fill (fx- 129 (len suf)) "") suf)))
+
+;; Revoke n distinct oversized session ids: each is exactly 129 bytes, the first length above the 128-byte ledger
+;; limit, so none of them enters the ledger. If longer ids were recorded, more than the ledger's 4,096-entry cap
+;; of them would push a real revocation out of the capped ledger. Each revoke awaits its LrRevokeAck, so t means
+;; every one was processed by the registry.
+(def- flood-revokes ((reg lr/LiveRegistry) (i i64) (n i64)) -> bool (!io !actors !try)
+  (if (fx>= i n) t (and (lr/live-registry-revoke-sid! reg (sid129 i)) (flood-revokes reg (fx+ i 1) n))))
+
+;; A stand-in session that holds its stop acknowledgment until the test releases it with a heartbeat ack, ignoring
+;; the registry's once-a-second LsStop retries meanwhile. Its retirement cannot settle before that release.
+(def- fake-session-held ((core (pid lr/LiveRegCmd)) (key str)) -> bool !actors
+  (recv-match
+    ((lr/LsBound _ _) (fake-session-held core key))
+    ((lr/LsStop g _) (held-stop core key g))
+    ((:after 30000) t)))
+
+;; The held half of fake-session-held: ack the stop of generation g only once the test releases this session.
+(def- held-stop ((core (pid lr/LiveRegCmd)) (key str) (g i64)) -> bool !actors
+  (recv-match
+    ((lr/LrHeartbeatAck _) (send core (lr/LrStopAck key g 'quiesced)) (send core (lr/LrGone key g)) t)
+    ((lr/LsStop _ _) (held-stop core key g))
+    ((:after 30000) t)))
+
+;; Reserve and bind a held stand-in session, returning its pid so the test decides when its retirement can settle.
+(def- bind-held ((reg lr/LiveRegistry) (uid i64) (sid str)) -> (pid lr/LsMsg) (!io !actors !try)
+  (match (reserve reg uid sid "t1" 300000)
+    ((lr/LrReserved _ g)
+     (let* ((key (lr/live-key uid sid "m")) (core (lr/liveregistry-core reg))
+            ((sp (pid lr/LsMsg)) (spawn (lambda () -> bool (fake-session-held core key)) nil))
+            (b (call reg (lambda ((r i64) (dl i64) (p (pid lr/LiveReply))) -> lr/LiveRegCmd (lr/LrBind r key g sp "0123456789abcdef" dl p)))))
+       (chk "ct held stand-in bound" (fx= (status b) 3))
+       sp))
+    (_ (error "FAIL: ct held reserve"))))
+
+;; Session-id comparisons on revocation must be exact, not length-only or prefix-only. Near misses (first byte, last
+;; byte, strict prefix, a byte appended, empty) leave a bound entry in place and leave a joined reserve admitted
+;; once its retiring entry settles, while the exact sid retires the entry and cancels a joined reserve with 404.
+;; Both joined cases hold the retiring session's stop acknowledgment until the test releases it, because the
+;; revocation ledger would answer a reserve that survived to settlement with the same 404. Only an answer collected
+;; before the release proves the joined reserve itself was cancelled; the joiner is live before every revocation,
+;; from the retiring count.
+(def- test-ct-revoke () -> bool (!io !actors !try !fs-ro)
+  (let* ((br (reg-start (lr/live-cfg-default (key32)))) (reg (cdr br))
+         (g (bind-fake reg 121 "abcdefghijklmnop" "t1" 0 t))
+         (_n1 (lr/live-registry-revoke-sid! reg "xbcdefghijklmnop"))
+         (_n2 (lr/live-registry-revoke-sid! reg "abcdefghijklmnoq"))
+         (_n3 (lr/live-registry-revoke-sid! reg "abcdefghijklmno"))
+         (_n4 (lr/live-registry-revoke-sid! reg "abcdefghijklmnopq"))
+         (_n5 (lr/live-registry-revoke-sid! reg ""))
+         (kept (sessions-of reg))
+         (gone (lr/live-registry-revoke-sid! reg "abcdefghijklmnop"))
+         (empty (sessions-of reg))
+         ((me (pid FenceLog)) (self))
+         (held1 (bind-held reg 122 "entry-session-0001")))
+    (chk "ct revoke leaves the entry on every near miss" (and (fx> g 0) (fx= kept 1)))
+    (chk "ct revoke retires the entry on the exact sid" (and gone (fx= empty 0)))
+    (spawn (lambda () -> bool (progn (send me (FenceAt 1 (status (reserve-key reg (lr/live-key 122 "entry-session-0001" "m") 122 "joined-session-aa" "t2")) (net/acr-monotonic-ns))) t)) nil)
+    (chk "ct joined reserve actually joined (retiring)" (wait-retiring reg 1 (fx+ (net/acr-monotonic-ns) 5000000000)))
+    (chk "ct near-miss joined revokes are acknowledged before the held release"
+      (and (lr/live-registry-revoke-sid! reg "xoined-session-aa")
+           (lr/live-registry-revoke-sid! reg "joined-session-ab")
+           (lr/live-registry-revoke-sid! reg "joined-session-a")
+           (lr/live-registry-revoke-sid! reg "joined-session-aaa")
+           (lr/live-registry-revoke-sid! reg "")))
+    (send held1 (lr/LrHeartbeatAck 0))
+    (let ((joined (fence-logs 1 nil)) (held (bind-held reg 123 "entry-session-0002")))
+      (chk "ct revoke leaves a joined reserve admitted on every near miss"
+        (and (not (null held1)) (fx= (log-status joined 1) 1)))
+      (spawn (lambda () -> bool (progn (send me (FenceAt 2 (status (reserve-key reg (lr/live-key 123 "entry-session-0002" "m") 123 "joined-session-bb" "t2")) (net/acr-monotonic-ns))) t)) nil)
+      (chk "ct held joined reserve actually joined (retiring)" (wait-retiring reg 1 (fx+ (net/acr-monotonic-ns) 5000000000)))
+      (lr/live-registry-revoke-sid! reg "joined-session-bb")
+      (let ((cancelled (fence-logs 1 nil)))
+        (chk "ct revoke cancels a joined reserve before the held stop ack"
+          (fx= (log-status cancelled 2) 404))
+        (send held (lr/LrHeartbeatAck 0))
+        (chk "ct held retirement settles after the release"
+          (fx= (fence-wait reg (lr/live-key 123 "entry-session-0002" "m") nil 2500 3000) 4))))
+    (lr/live-registry-stop reg)
+    (ms/stream-broker-stop (car br))
+    t))
+
+;; An LrReserve with an oversized session id is refused before any candidate scan: no entry is admitted, no
+;; charge is taken, a 4 KiB revocation sid of the same value stays harmless, and normal reserves and exact
+;; revocations keep working afterwards. Boundary: 22-byte and 128-byte ids are accepted, 129-byte and 4 KiB are
+;; refused. Revoking a 22-byte and a 128-byte id fences a later reserve of each with 404, which pins the ledger's
+;; lower bound: a limit below 22 or below 128 would drop one of those revocations and admit the reserve instead.
+;; Oversized revocations are never recorded, so they cannot evict a real revocation from the capped ledger.
+;; 4,200 distinct 129-byte revocations, exactly the first forbidden length and more than the 4,096-entry ledger
+;; cap, are each acknowledged by their synchronous revoke call and fenced by a stats round trip before the real
+;; revocation is probed: with a limit of 129 those ids would be recorded and would evict real-rev-sid (the oldest
+;; entry), so the probe reserve would be admitted instead of fenced.
+(def- test-ct-reserve-bound () -> bool (!io !actors !try !fs-ro)
+  (let* ((br (reg-start (lr/live-cfg-default (key32)))) (reg (cdr br))
+         (bigsid (fill 4096 ""))
+         (big (reserve reg 131 bigsid "t1" 300000))
+         (edge (reserve reg 133 (fill 129 "") "t1" 300000))
+         (n (sessions-of reg))
+         (big-revoke (lr/live-registry-revoke-sid! reg bigsid))
+         (ok (reserve reg 132 "s132" "t1" 300000))
+         (okn (sessions-of reg))
+         (sid22 (fill 22 ""))
+         (sid128 (fill 128 ""))
+         (ok22 (reserve reg 136 sid22 "t1" 300000))
+         (ok128 (reserve reg 137 sid128 "t1" 300000))
+         (okn2 (sessions-of reg))
+         (gone22 (lr/live-registry-revoke-sid! reg sid22))
+         (gone128 (lr/live-registry-revoke-sid! reg sid128))
+         (gone (lr/live-registry-revoke-sid! reg "s132"))
+         (empty (sessions-of reg))
+         (re22 (reserve reg 140 sid22 "t1" 300000))
+         (re128 (reserve reg 141 sid128 "t1" 300000))
+         (keep (lr/live-registry-revoke-sid! reg "real-rev-sid"))
+         (flood-ok (flood-revokes reg 0 4200))
+         (fenced (lr/live-registry-stats reg))
+         (kept (status (reserve reg 138 "real-rev-sid" "t1" 300000))))
+    (chk "ct oversized reserve sid refused before admission (503, no entry)"
+      (and (fx= (status big) 503) (fx= (status edge) 503) (fx= n 0)))
+    (chk "ct boundary sids admitted, exact revocations remove them"
+      (and (fx= (status ok) 1) (fx= okn 1) (fx= (status ok22) 1) (fx= (status ok128) 1) (fx= okn2 3)
+           gone22 gone128 gone (fx= empty 0)))
+    (chk "ct revoking a 22-byte and a 128-byte sid fences each later reserve with 404 (pins the ledger lower bound)"
+      (and (fx= (status re22) 404) (fx= (status re128) 404)))
+    (chk "ct oversized revocations never evict a real revocation"
+      (and keep flood-ok (not (null fenced)) (fx= kept 404)))
+    (lr/live-registry-stop reg)
+    (ms/stream-broker-stop (car br))
+    t))
+
+;; The constant-time revocation section on its own; 42 on success.
+(def main-ct-revoke () -> i64 (!io !actors !try !fs-ro)
+  (test-ct-revoke)
+  (test-ct-reserve-bound)
+  (print "MVC LIVE CT REVOKE TEST PASSED!")
+  42)
+
 ;; Run every section; 42 on success.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (test-cfg)
@@ -1240,5 +1401,7 @@
   (test-late-results)
   (test-forwarded-calls)
   (test-ingress)
+  (test-ct-revoke)
+  (test-ct-reserve-bound)
   (print "ALL MVC W8 LIVE ACR TESTS PASSED!")
   42)

@@ -1,5 +1,6 @@
 ;;; Phase 1B pure MVC integration and adversarial tests. main returns 42 on success.
 (import result :as res)
+(import ct :as ct)
 (import mvc.core :as core)
 (import mvc.changeset :as cs)
 (import mvc.types :as mt)
@@ -804,7 +805,218 @@
              (not (has-p js1 "secret-val"))
              (not (has-p js1 "API-Key")))))))
 
+;; A canonical 22-byte session id and the distinct entropy sid rotations draw on.
+(def- ct-sid () -> str "AAAAAAAAAAAAAAAAAAAAAA")
+(def- ct-entropy ((sid str)) -> mt/MvcEntropy (ok (mt/mvc-entropy-make "AAAAAAAAAAAAAAAAAAAAAA" sid (crypto/sha256 "ct-mask"))))
+(def- ct-nonce () -> str (ok (s/mvc-nonce-encode 0 91 0)))
+(def- ct-env () -> w/ReqEnv (w/make-reqenv 1000 0 "" nil "" ""))
+
+;; A sealed session cookie header value for sid, uid and epoch.
+(def- ct-cookie ((sid str) (uid i64) (epoch i64)) -> str
+  (cat "__Host-session="
+    (value-of (ok (s/session-cookie-seal (s/sessioncfg-cookie (make-cfg t)) (ok (s/mvc-nonce-encode 0 90 uid))
+                    (mt/make-sessiondata sid uid epoch 1100 (mt/FlashNone) t) 1000)))))
+
+;; The sid sealed into a response cookie, or the empty string when it wrote none.
+(def- ct-sealed-sid ((r w/WebResp)) -> str
+  (let ((h (tc/test-header r "Set-Cookie")))
+    (if (null h) "" (mt/sessiondata-sid (ok (s/session-cookie-open (s/sessioncfg-cookie (make-cfg t)) (value-of h) 1000))))))
+
+(def- ct-req ((method str) (path str) (hs (list (pair str str))) (body w/ReqBody)) -> w/WebReq
+  (w/make-webreq (w/ProtoLocal) method path "" "" hs #() body "" "" 0 "ct"))
+
+;; s with its last byte replaced by a different one.
+(def- ct-flip-last ((s str)) -> str
+  (cat (sub s 0 (fx- (len s) 1)) (if (equal (sub s (fx- (len s) 1) (len s)) "A") "B" "A")))
+
+;; An anonymous request whose action logs in as uid 7 while carrying candidate as the outgoing sid. The dispatcher
+;; rotates only on an exact match with the incoming sid, so a near miss seals candidate itself.
+(def- ct-rotate ((candidate str)) -> w/WebResp
+  (c/mvc-dispatch-pure (dispatcher-cfg) (ok (app-routes))
+    (ct-req "GET" "/posts" (list (cons "Cookie" (ct-cookie (ct-sid) 0 0))) (w/ReqEmpty))
+    (ct-env) (ct-entropy "QAAAAAAAAAAAAAAAAAAAAA") (ct-nonce) valid-user
+    (lambda ((_id i64) (_ctx mt/MvcCtx)) -> mt/MvcResp
+      (mt/make-mvcresp (mt/mvcresp-web (c/render-status 200 "ok"))
+        (mt/make-sessiondata candidate 7 9 1100 (mt/FlashNone) nil) (mt/FlashNone)))))
+
+;; A revoked authenticated GET whose fresh anonymous sid is ct-sid; recovery refuses only an exact reuse.
+(def- ct-recover ((old-sid str)) -> w/WebResp
+  (c/mvc-dispatch-pure (dispatcher-cfg) (ok (app-routes))
+    (ct-req "GET" "/posts" (list (cons "Cookie" (ct-cookie old-sid 7 9))) (w/ReqEmpty))
+    (ct-env) (ct-entropy (ct-sid)) (ct-nonce) revoked
+    (lambda ((_id i64) (_ctx mt/MvcCtx)) -> mt/MvcResp (c/render-status 200 "ok"))))
+
+;; Dispatch hs under a pre-verified session proof that caches a good lookup, while dispatch itself gets a failing
+;; lookup and the action reports the session uid. Only the exact credential headers can still answer as uid 7.
+(def- ct-pv-session ((hs (list (pair str str)))) -> w/WebResp
+  (let* ((cfg (dispatcher-cfg))
+         (orig (ct-req "GET" "/posts" (list (cons "Cookie" (ct-cookie (ct-sid) 7 9))) (w/ReqEmpty)))
+         (pv (cdr (c/mvc-pre-verify-rate-session cfg orig 1000 nil valid-user))))
+    (c/mvc-dispatch-pure-pre cfg (ok (app-routes)) (ct-req "GET" "/posts" hs (w/ReqEmpty))
+      (ct-env) (ct-entropy "QAAAAAAAAAAAAAAAAAAAAA") (ct-nonce) pv lookup-failed
+      (lambda ((_id i64) (ctx mt/MvcCtx)) -> mt/MvcResp
+        (c/render-status 200 (str (mt/sessiondata-uid (mt/mvcctx-session ctx))))))))
+
+;; Dispatch a bearer POST carrying name and value under a proof minted for the exact Authorization header.
+(def- ct-pv-bearer ((name str) (value str)) -> w/WebResp
+  (let* ((cfg (dispatcher-cfg)) (path "/api/v1/posts")
+         (orig (ct-req "POST" path (list (cons "Authorization" (cat "Bearer " (signed-token))) (cons "Content-Type" (form-ct)))
+                 (w/ReqBytes "u-title=ok")))
+         (pv (c/mvc-pre-verify-bearer cfg orig 1000)))
+    (c/mvc-dispatch-pure-pre cfg (ok (app-routes))
+      (ct-req "POST" path (list (cons name value) (cons "Content-Type" (form-ct))) (w/ReqBytes "u-title=ok"))
+      (ct-env) (ct-entropy "QAAAAAAAAAAAAAAAAAAAAA") (ct-nonce) pv valid-user dispatch)))
+
+;; The subject a bearer proof binds to hs, asked directly. Dispatch verifies the token again whenever the proof
+;; does not bind, so a dispatch status alone cannot tell a working binding from one that always says no.
+(def- ct-bearer-subject ((hs (list (pair str str)))) -> (? str)
+  (let* ((cfg (dispatcher-cfg)) (path "/api/v1/posts")
+         (orig (ct-req "POST" path (list (cons "Authorization" (cat "Bearer " (signed-token)))
+                                     (cons "Content-Type" (form-ct)) (cons "X-Empty" ""))
+                 (w/ReqBytes "u-title=ok")))
+         (pv (c/mvc-pre-verify-bearer cfg orig 1000)))
+    (c/mvc-pre-verified-bearer-subject cfg pv (ct-req "POST" path hs (w/ReqBytes "u-title=ok")) 1000)))
+
+;; A sealed anonymous cookie under 'epoch-checked-all, whose action reports the session uid. The sid length guard
+;; is all that sends this cookie to lookup, so a failing lookup must surface and a revoked one must recover.
+(def- ct-anon-cookie ((lookup (fn (mt/SessionData) (res/Result mt/AuthUser w/WebErr)))) -> w/WebResp
+  (c/mvc-dispatch-pure
+    (c/make-mvcdispatchcfg (make-cfg t) 'epoch-checked-all (mw/make-jwtprofile (mw/PinHs256) (jwt-key) "issuer" "audience" 90))
+    (ok (app-routes))
+    (ct-req "GET" "/posts" (list (cons "Cookie" (ct-cookie (ct-sid) 0 0))) (w/ReqEmpty))
+    (ct-env) (ct-entropy "QAAAAAAAAAAAAAAAAAAAAA") (ct-nonce) lookup
+    (lambda ((_id i64) (ctx mt/MvcCtx)) -> mt/MvcResp
+      (c/render-status 200 (str (mt/sessiondata-uid (mt/mvcctx-session ctx)))))))
+
+;; A cookie-less HEAD sees the empty session, so its action answers 200 only for an empty sid with no CSRF token.
+(def- ct-empty-session () -> w/WebResp
+  (c/mvc-dispatch-pure (dispatcher-cfg) (ok (app-routes)) (ct-req "HEAD" "/posts" nil (w/ReqEmpty))
+    (ct-env) (ct-entropy (ct-sid)) (ct-nonce) valid-user
+    (lambda ((_id i64) (ctx mt/MvcCtx)) -> mt/MvcResp
+      (c/render-status (if (and (equal (mt/sessiondata-sid (mt/mvcctx-session ctx)) "") (equal (mt/mvcctx-csrf-token ctx) "")) 200 500) "ok"))))
+
+;; Session-id and credential-header comparisons must be exact, not length-only or prefix-only. Recovery can only
+;; see canonical 22-byte sids on both sides (a decoded cookie and session-start entropy, each checked by
+;; sid-valid-p), so no prefix can reach it. The prefix, appended-byte and empty cases therefore ride the rotation
+;; path and a direct ct/ct-eq check, while recovery itself covers the exact sid and first and last byte changes.
+(def- ct-tests () -> bool
+  (let* ((cookie (ct-cookie (ct-sid) 7 9))
+         (token (signed-token))
+         (uid (lambda ((r w/WebResp)) -> str (tc/test-body r))))
+    (and
+      (check "ct rotation uses the entropy sid on the exact sid"
+        (equal (ct-sealed-sid (ct-rotate (ct-sid))) "QAAAAAAAAAAAAAAAAAAAAA"))
+      (check "ct rotation seals a first-byte difference itself"
+        (equal (ct-sealed-sid (ct-rotate "BAAAAAAAAAAAAAAAAAAAAA")) "BAAAAAAAAAAAAAAAAAAAAA"))
+      (check "ct rotation seals a last-byte difference itself"
+        (equal (ct-sealed-sid (ct-rotate "AAAAAAAAAAAAAAAAAAAAAQ")) "AAAAAAAAAAAAAAAAAAAAAQ"))
+      (check "ct rotation rejects prefix, appended byte and empty sids"
+        (and (tc/assert-status (ct-rotate "AAAAAAAAAAAAAAAAAAAAA") 500)
+             (tc/assert-status (ct-rotate "AAAAAAAAAAAAAAAAAAAAAAA") 500)
+             (tc/assert-status (ct-rotate "") 500)))
+      (check "ct recovery refuses reusing the exact revoked sid" (tc/assert-status (ct-recover (ct-sid)) 500))
+      (check "ct recovery replaces first and last byte differences"
+        (and (equal (ct-sealed-sid (ct-recover "BAAAAAAAAAAAAAAAAAAAAA")) (ct-sid))
+             (equal (ct-sealed-sid (ct-recover "AAAAAAAAAAAAAAAAAAAAAQ")) (ct-sid))))
+      (check "ct pre-verified session accepts a copy of the exact headers"
+        (equal (funcall uid (ct-pv-session (list (cons "Cookie" cookie)))) "7"))
+      (check "ct pre-verified session rejects an extra header"
+        (tc/assert-status (ct-pv-session (list (cons "Cookie" cookie) (cons "X-Extra" "1"))) 500))
+      (check "ct pre-verified session rejects cookie first and last byte differences"
+        (and (equal (funcall uid (ct-pv-session (list (cons "Cookie" (cat "X" (sub cookie 1 (len cookie))))))) "0")
+             (equal (funcall uid (ct-pv-session (list (cons "Cookie" (ct-flip-last cookie))))) "0")))
+      (check "ct pre-verified session rejects prefix, appended byte, empty and renamed cookies"
+        (and (equal (funcall uid (ct-pv-session (list (cons "Cookie" (sub cookie 0 (fx- (len cookie) 1)))))) "0")
+             (equal (funcall uid (ct-pv-session (list (cons "Cookie" (cat cookie "A"))))) "0")
+             (equal (funcall uid (ct-pv-session (list (cons "Cookie" "")))) "0")
+             (equal (funcall uid (ct-pv-session (list (cons "Cookif" cookie)))) "0")))
+      (check "ct pre-verified bearer accepts a copy of the exact headers"
+        (tc/assert-status (ct-pv-bearer "Authorization" (cat "Bearer " token)) 201))
+      (check "ct pre-verified bearer rejects token first and last byte differences"
+        (and (tc/assert-status (ct-pv-bearer "Authorization" (cat "Xearer " token)) 401)
+             (tc/assert-status (ct-pv-bearer "Authorization" (cat "Bearer " (ct-flip-last token))) 401)))
+      (check "ct pre-verified bearer rejects prefix, appended byte and renamed tokens"
+        (and (tc/assert-status (ct-pv-bearer "Authorization" (cat "Bearer " (sub token 0 (fx- (len token) 1)))) 401)
+             (tc/assert-status (ct-pv-bearer "Authorization" (cat "Bearer " token "A")) 401)
+             (tc/assert-status (ct-pv-bearer "Authorizatioo" (cat "Bearer " token)) 401)))
+      (check "ct helper rejects prefixes in both directions, an appended byte and empty strings"
+        (and (ct/ct-eq (ct-sid) (ct-sid)) (not (ct/ct-eq "AAAAAAAAAAAAAAAAAAAAA" (ct-sid)))
+             (not (ct/ct-eq (ct-sid) "AAAAAAAAAAAAAAAAAAAAA")) (not (ct/ct-eq (ct-sid) "AAAAAAAAAAAAAAAAAAAAAAA"))
+             (not (ct/ct-eq "" (ct-sid))) (not (ct/ct-eq (ct-sid) "")) (ct/ct-eq "" "")))
+      (check "ct anonymous cookie reaches lookup, so an internal error surfaces"
+        (tc/assert-status (ct-anon-cookie lookup-failed) 500))
+      (check "ct anonymous cookie reaches lookup, so a revocation replaces the sid"
+        (equal (ct-sealed-sid (ct-anon-cookie revoked)) "QAAAAAAAAAAAAAAAAAAAAA"))
+      (check "ct empty session gets no csrf token" (tc/assert-status (ct-empty-session) 200))
+      (check "ct pre-verified session rejects a pair whose name and value both differ"
+        (equal (funcall uid (ct-pv-session (list (cons "Cookif" (ct-flip-last cookie))))) "0"))
+      (check "ct pre-verified session rejects header name first byte and prefix differences"
+        (and (equal (funcall uid (ct-pv-session (list (cons "Xookie" cookie)))) "0")
+             (equal (funcall uid (ct-pv-session (list (cons "Cooki" cookie)))) "0")
+             (equal (funcall uid (ct-pv-session (list (cons "Cookies" cookie)))) "0")))
+      (check "ct pre-verified session rejects an extra header with an empty value"
+        (tc/assert-status (ct-pv-session (list (cons "Cookie" cookie) (cons "X-Empty" ""))) 500))
+      (ct-bearer-binding-tests token)
+      (ct-proof-cfg-tests token))))
+
+;; Dispatch the exact cookie under use-cfg with a session proof minted under mint-cfg and a failing lookup, so the
+;; status shows whether the proof bound: only an identity match on the config answers as uid 7 through the proof.
+(def- ct-pv-session-with ((mint-cfg c/MvcDispatchCfg) (use-cfg c/MvcDispatchCfg)) -> w/WebResp
+  (let* ((orig (ct-req "GET" "/posts" (list (cons "Cookie" (ct-cookie (ct-sid) 7 9))) (w/ReqEmpty)))
+         (pv (cdr (c/mvc-pre-verify-rate-session mint-cfg orig 1000 nil valid-user))))
+    (c/mvc-dispatch-pure-pre use-cfg (ok (app-routes)) (ct-req "GET" "/posts" (list (cons "Cookie" (ct-cookie (ct-sid) 7 9))) (w/ReqEmpty))
+      (ct-env) (ct-entropy "QAAAAAAAAAAAAAAAAAAAAA") (ct-nonce) pv lookup-failed
+      (lambda ((_id i64) (ctx mt/MvcCtx)) -> mt/MvcResp
+        (c/render-status 200 (str (mt/sessiondata-uid (mt/mvcctx-session ctx))))))))
+
+;; The proof binding compares the config by object identity only, never by contents: the config carries the JWT
+;; secret, so a separate config copy with equal fields must not reuse a proof minted under another config.
+(def- ct-proof-cfg-tests ((token str)) -> bool
+  (let* ((cfgA (dispatcher-cfg)) (cfgB (dispatcher-cfg)) (path "/api/v1/posts")
+         (req (ct-req "POST" path (list (cons "Authorization" (cat "Bearer " token)) (cons "Content-Type" (form-ct)))
+                    (w/ReqBytes "u-title=ok")))
+         (pv (c/mvc-pre-verify-bearer cfgA req 1000)))
+    (and
+      (check "ct proof binds under its own config object"
+        (and (not (eq cfgA cfgB))
+             (equal (c/mvc-pre-verified-bearer-subject cfgA pv req 1000) "bearer-user")))
+      (check "ct proof refuses a separate config copy"
+        (null (c/mvc-pre-verified-bearer-subject cfgB pv req 1000)))
+      (check "ct session proof binds under its own config"
+        (equal (tc/test-body (ct-pv-session-with cfgA cfgA)) "7"))
+      (check "ct session proof refuses a separate config copy"
+        (tc/assert-status (ct-pv-session-with cfgA cfgB) 500)))))
+
+;; The bearer proof binding itself, where a dispatch status would hide it: only a copy of the exact headers binds.
+;; A pair whose name and value both differ catches an exclusive or in the difference accumulator, and the empty
+;; header cases catch a scan that stops at the shorter list or skips empty values.
+(def- ct-bearer-binding-tests ((token str)) -> bool
+  (let* ((auth (cat "Bearer " token)) (kind (cons "Content-Type" (form-ct))) (empty (cons "X-Empty" ""))
+         (exact (list (cons "Authorization" auth) kind empty)))
+    (and
+      (check "ct bearer proof binds to a copy of the exact headers"
+        (equal (ct-bearer-subject exact) "bearer-user"))
+      (check "ct bearer proof rejects a pair whose name and value both differ"
+        (null (ct-bearer-subject (list (cons "Authorizatioo" (cat "Bearer " (ct-flip-last token))) kind empty))))
+      (check "ct bearer proof rejects an extra header and an extra empty header"
+        (and (null (ct-bearer-subject (append exact (list (cons "X-Extra" "1")))))
+             (null (ct-bearer-subject (append exact (list (cons "X-More" "")))))))
+      (check "ct bearer proof rejects a dropped empty header and a filled empty value"
+        (and (null (ct-bearer-subject (list (cons "Authorization" auth) kind)))
+             (null (ct-bearer-subject (list (cons "Authorization" auth) kind (cons "X-Empty" "1"))))
+             (null (ct-bearer-subject (list (cons "Authorization" auth) (cons "Content-Type" "") empty)))))
+      (check "ct bearer proof rejects header name first byte and prefix differences"
+        (and (null (ct-bearer-subject (list (cons "Xuthorization" auth) kind empty)))
+             (null (ct-bearer-subject (list (cons "Authorizatio" auth) kind empty)))
+             (null (ct-bearer-subject (list (cons "Authorizations" auth) kind empty)))
+             (null (ct-bearer-subject (list (cons "Authorization" auth) (cons "Xontent-Type" (form-ct)) empty)))
+             (null (ct-bearer-subject (list (cons "Authorization" auth) (cons "Content-Typ" (form-ct)) empty)))))
+      (check "ct bearer proof rejects token prefix, appended byte and empty values"
+        (and (null (ct-bearer-subject (list (cons "Authorization" (cat "Bearer " (sub token 0 (fx- (len token) 1)))) kind empty)))
+             (null (ct-bearer-subject (list (cons "Authorization" (cat auth "A")) kind empty)))
+             (null (ct-bearer-subject (list (cons "Authorization" "") kind empty))))))))
+
 (def main () -> i64
   (if (and (params-tests) (header-method-tests) (view-tests) (session-tests) (route-tests) (redirect-accept-tests)
         (flow-tests) (session-pipeline-tests) (rotation-tests) (rejection-tests) (bearer-tests) (sliding-tests)
-        (changeset-linear-tests)) 42 0))
+        (changeset-linear-tests) (ct-tests)) 42 0))
