@@ -1,9 +1,7 @@
 ;;; src/be/wasm/xa_be_wasm_isel_b.aln -- wasm32 Backend Instruction Selection Part B (sections 6-7: terminators, frames, CFG dispatcher, per-function compilation; companion shard of src/be/wasm/xa_be_wasm_isel.aln)
-
 ;;; ============================================================================
 ;;; 6. Terminators, frames and the CFG dispatcher
 ;;; ============================================================================
-
 ;; True when a hot non-compact `-O2` user function under `--wasm-compact` should emit inline frame push/pop.
 (def- xa-be-wasm-hot-inline-frame-p (fx mc)
   (and (xa-be-wasm-o mc "compact") (not (get fx "fn-compact")) (not (get fx "rt-p"))
@@ -665,11 +663,9 @@
         (xa-be-wasm-switch-arms scrut valp (cdr arms) dflt bi d fx (cdr r1) (xa-be-wasm-brif bref bi d fx (cons 81 (car r1))))
         (let ((r2 (xa-be-wasm-edge bref bi (fx+ d 1) fx (cdr r1) (xa-obj-wasm-if 64 (cons 81 (car r1))))))
           (xa-be-wasm-switch-arms scrut valp (cdr arms) dflt bi d fx (cdr r2) (xa-obj-wasm-end (car r2))))))))
-
 ;;; ============================================================================
 ;;; 7. Per-function compilation
 ;;; ============================================================================
-
 ;; Ops the lowering dispatcher implements (zero-alloc O(1) first-byte dispatch for fail-closed pre-scan).
 (def- xa-be-wasm-op-supported-p ((op str)) -> bool
   (let ((n (len op)))
@@ -703,49 +699,63 @@
   (if (equal nm "rt_b_xa_try") "xa-try" (cat kind " to native-only routine " (str nm))))
 ;; Scan instructions for unsupported constructs (dispatched by leading opcode byte).
 (def- xa-be-wasm-unsup-insts ((insts vec) (i i64) (n i64) mc)
-  (if (fx>= i n) nil
-    (let* (((ins vec) (vec-ref insts i)) (op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0)))
+  (if (fx>= i n)
+    nil
+    (let* (((ins vec) (vec-ref insts i))
+           (op0 (vec-ref ins 2))
+           (op (if (stringp op0) op0 (str op0)))
            (c0 (if (fx> (len op) 0) (byte op 0) 0))
-           (m (if (not (xa-be-wasm-op-supported-p op)) (cat "AIR-L op " op)
-                (case c0
-                  (108
-                   (let ((c2 (if (fx> (len op) 2) (byte op 2) 0)))
-                     (cond ((and (fx= c2 102) (equal op "l.fence") (xa-air-v-io-fence-ord (vec-ref ins 3) (vec-ref ins 6)))
-                            "native hardware I/O fence")
-                           ((and (fx= c2 115) (equal op "l.sym.addr"))
-                            (let ((s (str (xa-air-v-op-arg1 (car (vec-ref ins 3))))))
-                              (if (and (null (xa-be-wasm-code-lbl-name s mc)) (not (xa-be-wasm-data-lbl-known-p s mc)))
-                                (cat "address of native-only symbol " s) nil)))
-                           (t nil))))
-                  (99
+           (m
+             (if (not (xa-be-wasm-op-supported-p op))
+               (cat "AIR-L op " op)
+               (case c0
+                 (108
+                  (let ((c2 (if (fx> (len op) 2) (byte op 2) 0)))
+                    (cond ((and (fx= c2 102) (equal op "l.fence") (xa-air-v-io-fence-ord (vec-ref ins 3) (vec-ref ins 6)))
+                           "native hardware I/O fence")
+                          ((and (fx= c2 115) (equal op "l.sym.addr"))
+                           (let ((s (str (xa-air-v-op-arg1 (car (vec-ref ins 3))))))
+                             (if (and (null (xa-be-wasm-code-lbl-name s mc)) (not (xa-be-wasm-data-lbl-known-p s mc)))
+                               (cat "address of native-only symbol " s) nil)))
+                          (t nil))))
+                 (99
                    (let ((args (vec-ref ins 3)))
-                     (cond ((or (equal op "call") (equal op "call.u") (equal op "call.rt"))
-                            (let ((nm (xa-air-v-callee-name args)))
-                              (if (null (xa-be-wasm-fn-info nm mc)) (xa-be-wasm-unsup-rt-msg nm "call") nil)))
-                           ((equal op "call.ext.raw") (cat "native-only call.ext.raw " (str (xa-air-v-op-arg1 (car args)))))
-                           ((equal op "call.ext")
-                            (let* ((s (str (xa-air-v-op-arg1 (car args)))) (imp (get (get mc "imports") s)))
-                              (if (or (null imp) (not (= (xa-air-v-op-arg1 (cadr args)) 0))
-                                      (not (= (xa-list-len (cddr args)) (xa-list-len (cadr imp)))))
-                                (cat "undeclared or mismatched host import " s) nil)))
-                           ((equal op "call.ext.ind")
-                            (let* ((s (str (xa-air-v-op-arg1 (car args)))) (dec (xa-ffi-call-ind-decode-sig s)))
-                              (if (or (null dec) (not (= (xa-air-v-op-arg1 (cadr args)) 0))
-                                      (not (= (xa-list-len (cdr (cddr args))) (xa-list-len (car dec)))))
-                                (cat "invalid call.ext.ind signature " s) nil)))
-                           (t nil))))
-                  (118
-                   (cond ((and (not (equal op "v.zeroupper")) (xa-be-wasm-o mc "no-simd"))
-                          (cat "SIMD op " op " under --wasm-no-simd"))
-                         ((xa-be-wasm-v-wide-p op (vec-ref ins 3) (vec-ref ins 1))
-                          (cat op " of a vector that is not 128 bits wide"))
-                         (t nil)))
-                  (104
-                   (let ((args (vec-ref ins 3)))
-                     (if (and (equal op "h.clo.new") (null (cdr args))
-                              (null (xa-be-x64-clo-lbl (xa-air-v-callee-name args) (get mc "flm-any"))))
-                       (cat "closure of " (xa-air-v-callee-name args)) nil)))
-                  (else nil)))))
+                     (cond
+                       ((or (equal op "call") (equal op "call.u") (equal op "call.rt"))
+                        (let ((nm (xa-air-v-callee-name args)))
+                          (if (null (xa-be-wasm-fn-info nm mc)) (xa-be-wasm-unsup-rt-msg nm "call") nil)))
+                       ((equal op "call.ext.raw") (cat "native-only call.ext.raw " (str (xa-air-v-op-arg1 (car args)))))
+                       ((equal op "call.ext")
+                        (let* ((s (str (xa-air-v-op-arg1 (car args))))
+                               (imp (get (get mc "imports") s))
+                               (dec (let ((g (xa-ffi-attrs-c-sig (vec-ref ins 6)))) (if g (xa-ffi-call-ind-decode-sig g) nil)))
+                               (want
+                                 (cond
+                                   (dec
+                                    (fx+ (xa-list-len (car dec)) (if (xa-ffi-cs-token-p (cdr dec)) 1 0)))
+                                   (imp (xa-list-len (cadr imp)))
+                                   (t -1))))
+                          (if (or (null imp) (not (= (xa-air-v-op-arg1 (cadr args)) 0))
+                                  (not (= (xa-list-len (cddr args)) want)))
+                            (cat "undeclared or mismatched host import " s) nil)))
+                       ((equal op "call.ext.ind")
+                        (let* ((s (str (xa-air-v-op-arg1 (car args)))) (dec (xa-ffi-call-ind-decode-sig s)))
+                          (if (or (null dec) (not (= (xa-air-v-op-arg1 (cadr args)) 0))
+                                  (not (= (xa-list-len (cdr (cddr args))) (fx+ (xa-list-len (car dec)) (if (xa-ffi-cs-token-p (cdr dec)) 1 0)))))
+                            (cat "invalid call.ext.ind signature " s) nil)))
+                       (t nil))))
+                 (118
+                  (cond ((and (not (equal op "v.zeroupper")) (xa-be-wasm-o mc "no-simd"))
+                         (cat "SIMD op " op " under --wasm-no-simd"))
+                        ((xa-be-wasm-v-wide-p op (vec-ref ins 3) (vec-ref ins 1))
+                         (cat op " of a vector that is not 128 bits wide"))
+                        (t nil)))
+                 (104
+                  (let ((args (vec-ref ins 3)))
+                    (if (and (equal op "h.clo.new") (null (cdr args))
+                             (null (xa-be-x64-clo-lbl (xa-air-v-callee-name args) (get mc "flm-any"))))
+                      (cat "closure of " (xa-air-v-callee-name args)) nil)))
+                 (else nil)))))
       (if (not (null m)) m (xa-be-wasm-unsup-insts insts (fx+ i 1) n mc)))))
 ;; Scan a terminator for unsupported constructs.
 (def- xa-be-wasm-unsup-term (tm mc)
@@ -1438,11 +1448,9 @@
     (cons acc mc)
     (let ((r (xa-be-wasm-compile-fn (car fns) dm flm rt-p mc)))
       (xa-be-wasm-compile-fns (cdr fns) dm flm rt-p (cdr r) (cons (car r) acc)))))
-
 ;;; ============================================================================
 ;;; 8. SIMD128 (v128) lowering
 ;;; ============================================================================
-
 ;; (ety lanes lane-bytes bytes) of a 16-byte AIR vector type, failing closed on any other type or width: wasm32
 ;; SIMD128 has only 128-bit vectors (256-bit AIR vectors are x86-64 AVX only).
 (def xa-be-wasm-vinfo (vty)
@@ -1585,7 +1593,6 @@
               (r1 (xa-be-wasm-op a1 124 nil fx (cdr r0) s0))
               (s1 (xa-obj-wasm-simd-lane 34 1 (car r1))))
          (cons (xa-be-wasm-set (xa-air-v-dst-name d) 123 fx s1) (cdr r1)))))))
-
 (def xa-be-wasm-emit-vbcast (ins fx mc acc)
   (let* ((args (xa-air-inst-args ins))
          (has-ty (eq (xa-air-v-op-tag (car args)) 'imm-type))
@@ -1807,11 +1814,9 @@
                              (list (cdr r6) nil a1))
                            nil)))))
                   (t nil))))))))))
-
 ;;; ============================================================================
 ;;; 8. Compact Wasm32 LZ77 Clustering, Immediate Non-Rooting & `$g_tsb` Sync
 ;;; ============================================================================
-
 ;; Classify function name `nm` + approximate token count `ntok` into a 1-char LZ77 cluster prefix:
 ;; "0" = runtime `rt_*`, "1" = small getters/stubs (`<= 45` tokens), "2" = `make-*` constructors, "3" = other.
 (def- xa-be-wasm-kind-pfx (nm ntok)
@@ -2499,7 +2504,6 @@
   (let ((df (if (and (get fx "size") (eq (xa-air-v-op-tag op) 'var)) (get (get fx "dfr") (xa-air-v-op-arg1 op)) nil)))
     (or (and df (xa-fs-wasm-low32 df (xa-fs-wasm-op-aty op fx) fx acc))
         (xa-fs-wasm-push-i32-op op fx acc))))
-
 ;; Add/sub/mul/bitwise ops commute with truncation. Right shifts and variable i64 shift counts do not.
 (def- xa-fs-wasm-low32 (ins dt fx acc)
   (if (not (xa-set-has dt " i32 i64 ptr ")) nil
@@ -2519,7 +2523,6 @@
              (and (xa-set-has op " l.zext l.sext ") (equal (xa-fs-wasm-op-aty b fx) "i32")))
          (xa-fs-wasm-push-low32 b fx acc))
         (t nil)))))
-
 ;; Extend interval end `e` past every loop `(ls . le)` entered from before `ls`.
 (def xa-be-wasm-clr-ext-loops2 (loops s e)
   (if (null loops)
@@ -2964,7 +2967,6 @@
     (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk))
            (m1 (xa-be-wasm-ucnt-insts is 0 (vec-len is) m)))
       (xa-be-wasm-ucnt-blks blks (fx+ b 1) nb (if (null tm) m1 (xa-be-wasm-ucnt-ops (xa-air-term-args tm) m1))))))
-;; Collect single-use `(l.ne x 0)` vars feeding `l.select` in `insts[i..n-1]` into `flips`.
 (def- xa-be-wasm-flips-find (insts i n bdef uc flips)
   (if (fx>= i n) flips
     (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)))
@@ -2975,7 +2977,6 @@
             (xa-be-wasm-flips-find insts (fx+ i 1) n bdef uc (put flips cn t))
             (xa-be-wasm-flips-find insts (fx+ i 1) n bdef uc flips)))
         (xa-be-wasm-flips-find insts (fx+ i 1) n bdef uc flips)))))
-;; Rewrite flipped `(l.ne x 0)` -> `(l.eq x 0)` and swap `l.select` arms inside `insts[i..n-1]`.
 (def- xa-be-wasm-flips-rw (insts i n flips acc)
   (if (fx>= i n) (xa-air-list-to-vec (reverse acc))
     (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
@@ -2988,7 +2989,6 @@
                     (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))
                  (t ins))))
       (xa-be-wasm-flips-rw insts (fx+ i 1) n flips (cons ni acc)))))
-;; Rewrite single-use `(l.ne x 0)` feeding `l.select` across `blks[b..nb-1]`.
 (def xa-be-wasm-flip-select-blks (blks b nb uc acc chg)
   (if (fx>= b nb) (cons (xa-air-list-to-vec (reverse acc)) chg)
     (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk)) (n (vec-len is))

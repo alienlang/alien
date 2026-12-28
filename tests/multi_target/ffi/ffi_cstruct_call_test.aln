@@ -1,0 +1,626 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/ffi/ffi_cstruct_call_test.aln -- outbound C struct-by-value calls on every hosted target.
+;;; One full 19-shape fixture covers Rect and Point, mixed (i64+f64), odd 12-byte, indirect 32-byte, stack 16-byte
+;;; with trailing scalar, floating exhaustion, packed 16-byte, sret 32-byte, i64/u64 single-field, 1/2/3/5/7-byte
+;;; canary-guarded narrow shapes, 16-parameter calls, indirect call-c-fn, reentrant GC with live roots, null
+;;; buffers and source immutability. Checks pin i64/u64 returns via extern-c and call-c-fn at -O1/-O2/-Os, real
+;;; GC collections (GC_COLLECTIONS > 0), canary overrun checks, a Wasm32 shadow 100k loop with one struct call per
+;;; iteration, call-site disassembly, and c-sig mismatch rejection (count and size). SysV, Wasm32 Node and
+;;; AArch64 qemu live run the full 19 shapes; Apple and Win64 get verified objects with disassembly, and Win64
+;;; also runs live under wine when present. Reentrant GC is tested natively and in Wasm; result buffers are
+;;; cleared before each call and every field and byte is compared. The frontend does not size-check raw pointer
+;;; arguments, so each call passes a buffer of at least the struct's layout size. Total embedded C is 180
+;;; formatted lines (164 fixture plus 16 freestanding stubs) by balanced-paren extraction and
+;;; `clang-format --style="{BasedOnStyle: LLVM, ColumnLimit: 100}"`; start stub is 6 lines.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (no-skip-mode-p))
+
+;; Record one check in `#(pass fail)`.
+(def- chk ((st vec) (ok bool) (msg str)) -> vec !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") msg))
+         (vec (fx+ (at st 0) (if ok 1 0)) (fx+ (at st 1) (if ok 0 1)))))
+
+;; Record a skip, or a failure under --no-skip / ALIEN_NO_SKIP (H4c).
+(def- skp ((st vec) (msg str)) -> vec (!io !exec)
+  (if (no-skip-mode-p)
+    (chk st nil (cat msg " (ALIEN_NO_SKIP=1/--no-skip)"))
+    (progn (print (cat "[SKIP] " msg)) st)))
+
+;; Run a command with no standard input.
+(def- run ((argv (list str))) -> vec !exec (sh/exec-cmd argv ""))
+
+;; True when a command result succeeded.
+(def- ok-p ((r vec)) -> bool (fx= (at r 0) 0))
+
+;; Resolve a tool on PATH, or return an empty string.
+(def- which ((name str)) -> str !exec
+  (let ((r (run (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null")))))
+    (if (and (ok-p r) (fx> (len (at r 1)) 1)) (sub (at r 1) 0 (fx- (len (at r 1)) 1)) "")))
+
+;; Scan forward over ASCII digits starting at `i` in `text`.
+(def- scan-digits ((text str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx< (byte text i) 48) (fx> (byte text i) 57)) i (scan-digits text (fx+ i 1) n)))
+
+;; Parse an integer field like `GC_COLLECTIONS=12` from combined output, or -1 when absent.
+(def- parse-kv-i64 ((text str) (key str)) -> i64
+  (let ((pos (string-find text key 0)))
+    (if (fx< pos 0)
+      -1
+      (let* ((i0 (fx+ pos (len key)))
+             (i1 (scan-digits text i0 (len text))))
+        (if (fx> i1 i0) (int (sub text i0 i1)) -1)))))
+
+;; The Alien fixture. Result buffers come first, and every callee mutates its copy where it can.
+(def- alien-src () -> str
+  (cat
+    "(extern-c c-rect \"c_rect\" ((r (c-struct \"Rect\" (x f64) (y f64) (w f64) (h f64))) (k i64)) -> (c-struct \"Rect\" (x f64) (y f64) (w f64) (h f64)))\n"
+    "(extern-c c-point \"c_point\" ((p (c-struct \"Point\" (x f64) (y f64))) (k i64)) -> (c-struct \"Point\" (x f64) (y f64)))\n"
+    "(extern-c c-mix \"c_mix\" ((m (c-struct \"Mix\" (a i64) (b f64)))) -> (c-struct \"Mix\" (a i64) (b f64)))\n"
+    "(extern-c c-odd \"c_odd\" ((m (c-struct \"Odd\" (a i32) (b i32) (c i32)))) -> (c-struct \"Odd\" (a i32) (b i32) (c i32)))\n"
+    "(extern-c c-big \"c_big\" ((a i64) (b (c-struct \"Big\" (a i64) (b i64) (c i64) (d i64))) (k i64)) -> i64)\n"
+    "(extern-c c-stack \"c_stack\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (p (c-struct \"Big\" (a i64) (b i64) (c i64) (d i64))) (k i32)) -> i64)\n"
+    "(extern-c c-fp \"c_fp\" ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (p (c-struct \"Point\" (x f64) (y f64))) (k i64)) -> f64)\n"
+    "(extern-c c-one \"c_one\" ((p (c-struct \"One\" (x i32)))) -> (c-struct \"One\" (x i32)))\n"
+    "(extern-c c-spring \"c_spring\" ((id i32) (s (c-struct \"Spring\" (x f64) (v f64) (t f64) (n i32))) (dt f64)) -> i32)\n"
+    "(def cs-rect ((o int) (p int)) -> int !ffi (c-rect o p 10))\n"
+    "(def cs-point ((o int) (p int)) -> int !ffi (c-point o p 5))\n"
+    "(def cs-mix ((o int) (p int)) -> int !ffi (c-mix o p))\n"
+    "(def cs-odd ((o int) (p int)) -> int !ffi (c-odd o p))\n"
+    "(def cs-big ((p int)) -> int !ffi (c-big 1000 p 7))\n"
+    "(def cs-stack ((p int)) -> int !ffi (c-stack 1 2 3 4 5 6 7 8 p 123))\n"
+    "(def cs-fp ((p int)) -> f64 !ffi (c-fp 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 p 9))\n"
+    "(def cs-one ((o int) (p int)) -> int !ffi (c-one o p))\n"
+    "(def cs-spring ((p int)) -> i64 !ffi (c-spring 7 p 0.5))\n"
+    "(def cs-ind ((fp int) (o int) (p int)) -> int !ffi (call-c-fn (c-fn ((p (c-struct \"Point\" (x f64) (y f64))) (k i64)) -> (c-struct \"Point\" (x f64) (y f64))) fp o p 5))\n"
+    "(def- churn-go ((i i64) (n i64) (a (list str))) -> i64 (if (fx>= i n) (len a) (churn-go (fx+ i 1) n (cons (cat \"s\" (str i)) a))))\n"
+    "(def cs-churn ((n i64)) -> i64 (progn (churn-go 0 n nil) (gc-trim!) n))\n"
+    "(def- cs-build ((n i64) (acc (list str))) -> (list str) (if (fx= n 0) acc (cs-build (fx- n 1) (cons (cat \"s\" (str n)) acc))))\n"
+    "(def- cs-lens ((l (list str)) (acc i64)) -> i64 (if (null l) acc (cs-lens (cdr l) (fx+ acc (len (car l))))))\n"
+    "(def- cs-hop ((k i64) (p int)) -> int !ffi (if (fx= k 0) (c-big 0 p 0) (+ 1 (cs-hop (fx- k 1) p))))\n"
+    "(def cs-live ((p int)) -> int !ffi (let* ((s (cat \"keep-\" (str 9))) (v (vec 1 2 s)) (r (c-big 0 p 0))) (if (equal (at v 2) s) r -1)))\n"
+    "(def cs-live-hop ((p int)) -> int !ffi (let* ((l (cs-build 50 nil)) (s (cat \"hello-\" (str 10))) (v (vec s l)) (r (cs-hop 3 p))) (if (and (equal (at v 0) s) (fx> (cs-lens l 0) 100)) (+ r (cs-lens l 0)) -1)))\n"
+    "(def cs-outer ((i i64) (tot int) (p int)) -> int !ffi (if (fx= i 0) tot (let* ((l (cs-build 50 nil)) (s (cat \"hello-\" (str (fx+ 10 i)))) (v (vec s l)) (r (cs-hop 3 p))) (cs-outer (fx- i 1) (+ tot (+ r (+ (cs-lens l 0) (+ (len s) (cs-lens (at v 1) (len (at v 0))))))) p))))\n"
+    "(def cs-outer-run ((p int)) -> int !ffi (cs-outer 20 0 p))\n"
+    "(def cs-null ((p int)) -> i64 (!ffi !try) (let ((r (xa-try (lambda () (c-big 0 p 0))))) (if (eq (at r 0) 'err) 1 0)))\n"
+    "(export-c \"cs_rect\" cs-rect ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_point\" cs-point ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_mix\" cs-mix ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_odd\" cs-odd ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_big\" cs-big ((p c-ptr)) -> i64)\n"
+    "(export-c \"cs_stack\" cs-stack ((p c-ptr)) -> i64)\n"
+    "(export-c \"cs_fp\" cs-fp ((p c-ptr)) -> f64)\n"
+    "(export-c \"cs_one\" cs-one ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_spring\" cs-spring ((p c-ptr)) -> i32)\n"
+    "(export-c \"cs_ind\" cs-ind ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_churn\" cs-churn ((n i64)) -> i64)\n"
+    "(export-c \"cs_live\" cs-live ((p c-ptr)) -> i64)\n"
+    "(export-c \"cs_live_hop\" cs-live-hop ((p c-ptr)) -> i64)\n"
+    "(export-c \"cs_outer\" cs-outer-run ((p c-ptr)) -> i64)\n"
+    "(export-c \"cs_null\" cs-null ((p c-ptr)) -> i32)\n"
+    "(extern-c c-packed \"c_packed\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (n bool) (m i32) (p (c-struct \"Pair\" (x i64) (y i64))) (z bool)) -> i64)\n"
+    "(extern-c c-bigret \"c_bigret\" ((b (c-struct \"Big\" (a i64) (b i64) (c i64) (d i64)))) -> (c-struct \"Big\" (a i64) (b i64) (c i64) (d i64)))\n"
+    "(def cs-packed ((p int)) -> int !ffi (c-packed 1 2 3 4 5 6 7 8 t 10 p t))\n"
+    "(def cs-bigret ((o int) (p int)) -> int !ffi (c-bigret o p))\n"
+    "(export-c \"cs_packed\" cs-packed ((p c-ptr)) -> i64)\n"
+    "(export-c \"cs_bigret\" cs-bigret ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(extern-c c-s64 \"c_s64\" ((p (c-struct \"S64\" (x i64)))) -> (c-struct \"S64\" (x i64)))\n"
+    "(extern-c c-su64 \"c_su64\" ((p (c-struct \"SU64\" (x u64)))) -> (c-struct \"SU64\" (x u64)))\n"
+    "(extern-c c-n1 \"c_n1\" ((p (c-struct \"N1\" (a i8)))) -> (c-struct \"N1\" (a i8)))\n"
+    "(extern-c c-n2 \"c_n2\" ((p (c-struct \"N2\" (a i16)))) -> (c-struct \"N2\" (a i16)))\n"
+    "(extern-c c-n3 \"c_n3\" ((p (c-struct \"N3\" (a i8) (b i8) (c i8)))) -> (c-struct \"N3\" (a i8) (b i8) (c i8)))\n"
+    "(extern-c c-n5 \"c_n5\" ((p (c-struct \"N5\" (a i8) (b i8) (c i8) (d i8) (e i8)))) -> (c-struct \"N5\" (a i8) (b i8) (c i8) (d i8) (e i8)))\n"
+    "(extern-c c-n7 \"c_n7\" ((p (c-struct \"N7\" (a i8) (b i8) (c i8) (d i8) (e i8) (f i8) (g i8)))) -> (c-struct \"N7\" (a i8) (b i8) (c i8) (d i8) (e i8) (f i8) (g i8)))\n"
+    "(extern-c c-16 \"c_16\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64) (k i64) (l i64) (m i64) (n i64) (o i64) (p i64)) -> (c-struct \"Pair\" (x i64) (y i64)))\n"
+    "(def cs-s64 ((o int) (p int)) -> int !ffi (c-s64 o p))\n"
+    "(def cs-su64 ((o int) (p int)) -> int !ffi (c-su64 o p))\n"
+    "(def cs-n1 ((o int) (p int)) -> int !ffi (c-n1 o p))\n"
+    "(def cs-n2 ((o int) (p int)) -> int !ffi (c-n2 o p))\n"
+    "(def cs-n3 ((o int) (p int)) -> int !ffi (c-n3 o p))\n"
+    "(def cs-n5 ((o int) (p int)) -> int !ffi (c-n5 o p))\n"
+    "(def cs-n7 ((o int) (p int)) -> int !ffi (c-n7 o p))\n"
+    "(def cs-16 ((o int)) -> int !ffi (c-16 o 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))\n"
+    "(def cs-s64-ind ((fp int) (o int) (p int)) -> int !ffi (call-c-fn (c-fn ((p (c-struct \"S64\" (x i64)))) -> (c-struct \"S64\" (x i64))) fp o p))\n"
+    "(def cs-su64-ind ((fp int) (o int) (p int)) -> int !ffi (call-c-fn (c-fn ((p (c-struct \"SU64\" (x u64)))) -> (c-struct \"SU64\" (x u64))) fp o p))\n"
+    "(def cs-16ind ((fp int) (o int)) -> int !ffi (call-c-fn (c-fn ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64) (k i64) (l i64) (m i64) (n i64) (o i64) (p i64)) -> (c-struct \"Pair\" (x i64) (y i64))) fp o 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))\n"
+    "(export-c \"cs_s64\" cs-s64 ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_su64\" cs-su64 ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_n1\" cs-n1 ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_n2\" cs-n2 ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_n3\" cs-n3 ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_n5\" cs-n5 ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_n7\" cs-n7 ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_16\" cs-16 ((o c-ptr)) -> c-ptr)\n"
+    "(def cs-rect-ind ((fp int) (o int) (p int)) -> int !ffi (call-c-fn (c-fn ((r (c-struct \"Rect\" (x f64) (y f64) (w f64) (h f64))) (k i64)) -> (c-struct \"Rect\" (x f64) (y f64) (w f64) (h f64))) fp o p 10))\n"
+    "(def cs-mix-ind ((fp int) (o int) (p int)) -> int !ffi (call-c-fn (c-fn ((m (c-struct \"Mix\" (a i64) (b f64)))) -> (c-struct \"Mix\" (a i64) (b f64))) fp o p))\n"
+    "(def cs-odd-ind ((fp int) (o int) (p int)) -> int !ffi (call-c-fn (c-fn ((p (c-struct \"Odd\" (a i32) (b i32) (c i32)))) -> (c-struct \"Odd\" (a i32) (b i32) (c i32))) fp o p))\n"
+    "(def cs-bigind ((fp int) (o int) (p int)) -> int !ffi (call-c-fn (c-fn ((b (c-struct \"Big\" (a i64) (b i64) (c i64) (d i64)))) -> (c-struct \"Big\" (a i64) (b i64) (c i64) (d i64))) fp o p))\n"
+    "(def cs-one-ind ((fp int) (o int) (p int)) -> int !ffi (call-c-fn (c-fn ((p (c-struct \"One\" (x i32)))) -> (c-struct \"One\" (x i32))) fp o p))\n"
+    "(def cs-n1-ind ((fp int) (o int) (p int)) -> int !ffi (call-c-fn (c-fn ((p (c-struct \"N1\" (a i8)))) -> (c-struct \"N1\" (a i8))) fp o p))\n"
+    "(def cs-n2-ind ((fp int) (o int) (p int)) -> int !ffi (call-c-fn (c-fn ((p (c-struct \"N2\" (a i16)))) -> (c-struct \"N2\" (a i16))) fp o p))\n"
+    "(def cs-n3-ind ((fp int) (o int) (p int)) -> int !ffi (call-c-fn (c-fn ((p (c-struct \"N3\" (a i8) (b i8) (c i8)))) -> (c-struct \"N3\" (a i8) (b i8) (c i8))) fp o p))\n"
+    "(def cs-n5-ind ((fp int) (o int) (p int)) -> int !ffi (call-c-fn (c-fn ((p (c-struct \"N5\" (a i8) (b i8) (c i8) (d i8) (e i8)))) -> (c-struct \"N5\" (a i8) (b i8) (c i8) (d i8) (e i8))) fp o p))\n"
+    "(def cs-n7-ind ((fp int) (o int) (p int)) -> int !ffi (call-c-fn (c-fn ((p (c-struct \"N7\" (a i8) (b i8) (c i8) (d i8) (e i8) (f i8) (g i8)))) -> (c-struct \"N7\" (a i8) (b i8) (c i8) (d i8) (e i8) (f i8) (g i8))) fp o p))\n"
+    "(export-c \"cs_s64_ind\" cs-s64-ind ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_su64_ind\" cs-su64-ind ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)\n"    "(export-c \"cs_rect_ind\" cs-rect-ind ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_mix_ind\" cs-mix-ind ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_odd_ind\" cs-odd-ind ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_bigind\" cs-bigind ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_one_ind\" cs-one-ind ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_n1_ind\" cs-n1-ind ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_n2_ind\" cs-n2-ind ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_n3_ind\" cs-n3-ind ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_n5_ind\" cs-n5-ind ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_n7_ind\" cs-n7-ind ((fp c-ptr) (o c-ptr) (p c-ptr)) -> c-ptr)\n"
+
+    "(def- cs-loop-go ((p int) (n i64) (acc i64)) -> i64 !ffi (if (fx= n 0) acc (cs-loop-go p (fx- n 1) (+ acc (c-stack 1 2 3 4 5 6 7 8 p 123)))))\n"
+    "(def cs-loop ((p int)) -> i64 !ffi (cs-loop-go p 100000 0))\n"
+    "(export-c \"cs_16ind\" cs-16ind ((fp c-ptr) (o c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_loop\" cs-loop ((p c-ptr)) -> i64)\n"))
+
+;; Legacy compact smoke (Rect, Point, S64, N1) kept for object smoke; live lanes now use the full 19-shape fixture.
+(def- smoke-src () -> str
+  (cat
+    "(extern-c c-rect \"c_rect\" ((r (c-struct \"Rect\" (x f64) (y f64) (w f64) (h f64))) (k i64)) -> (c-struct \"Rect\" (x f64) (y f64) (w f64) (h f64)))\n"
+    "(extern-c c-point \"c_point\" ((p (c-struct \"Point\" (x f64) (y f64))) (k i64)) -> (c-struct \"Point\" (x f64) (y f64)))\n"
+    "(extern-c c-s64 \"c_s64\" ((p (c-struct \"S64\" (x i64)))) -> (c-struct \"S64\" (x i64)))\n"
+    "(extern-c c-n1 \"c_n1\" ((p (c-struct \"N1\" (a i8)))) -> (c-struct \"N1\" (a i8)))\n"
+    "(def cs-rect ((o int) (p int)) -> int !ffi (c-rect o p 10))\n"
+    "(def cs-point ((o int) (p int)) -> int !ffi (c-point o p 5))\n"
+    "(def cs-s64 ((o int) (p int)) -> int !ffi (c-s64 o p))\n"
+    "(def cs-n1 ((o int) (p int)) -> int !ffi (c-n1 o p))\n"
+    "(export-c \"cs_rect\" cs-rect ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_point\" cs-point ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_s64\" cs-s64 ((o c-ptr) (p c-ptr)) -> c-ptr)\n"
+    "(export-c \"cs_n1\" cs-n1 ((o c-ptr) (p c-ptr)) -> c-ptr)\n"))
+
+;; Typed Alien-S leaf (scalar toolchain proof; struct callees by value stay in tiny C + Alien).
+(def- als-src () -> str
+  "(def c_add ((a i64) (b i64)) -> i64 (return (+ a b)))\n")
+
+;; Pure Alien AArch64 ELF smoke (no extern-c: static --out-elf forbids extern-c).
+(def- a64-src () -> str
+  "(def main () -> i64 (if (= (+ 1 2) 3) 0 1))\n")
+
+(def- c-src () -> str
+  (cat
+    "#define _d double\n"
+    "typedef long long i64;\n"
+    "typedef struct { double x, y, w, h; } Rect;\n"
+    "typedef struct { double x, y; } Point;\n"
+    "typedef struct { i64 a; double b; } Mix;\n"
+    "typedef struct { int a, b, c; } Odd;\n"
+    "typedef struct { i64 a, b, c, d; } Big;\n"
+    "typedef struct { i64 x, y; } Pair;\n"
+    "typedef struct { int x; } One;\n"
+    "typedef struct { double x, v, t; int n; } Spring;\n"
+    "typedef struct { i64 x; } S64, SU64;\n"
+    "typedef struct { signed char a; } N1;\n"
+    "typedef struct { short a; } N2;\n"
+    "typedef struct { signed char a, b, c; } N3;\n"
+    "typedef struct { signed char a, b, c, d, e; } N5;\n"
+    "typedef struct { signed char a, b, c, d, e, f, g; } N7;\n"
+    "Rect c_rect(Rect r, i64 k) { return (Rect){r.x + (double)k, r.y + 1, r.w * 2, r.h - 1}; }\n"
+    "Point c_point(Point p, i64 k) { return (Point){p.x + (double)k, p.y * 3}; }\n"
+    "Mix c_mix(Mix m) { return (Mix){m.a + 10, m.b + 2.5}; }\n"
+    "Odd c_odd(Odd m) { return (Odd){m.a + 1, m.b + 2, m.c + 3}; }\n"
+    "i64 cs_churn(i64 n);\n"
+    "i64 c_big(i64 a,Big b,i64 k){volatile i64*vp=&b.a;*vp+=777;\n"
+    "  return a+k+b.b*2+b.c*3+b.d*5+cs_churn(5000)-5000+(vp[0]-788); }\n"
+    "i64 c_stack(i64 a,i64 b,i64 c,i64 d,i64 e,i64 f,i64 g,i64 h,Big p,int k){\n"
+    "  volatile i64*vp=&p.a;*vp+=777; return a+b+c+d+e+f+g+h+p.b*3+k; }\n"
+    "double c_fp(_d a,_d b,_d c,_d d,_d e,_d f,_d g,_d h,Point p,i64 k){\n"
+    "  return a+b+c+d+e+f+g+h+p.x+p.y*3+(double)k; }\n"
+    "One c_one(One p) { return (One){p.x + 41}; }\n"
+    "int c_spring(int id,Spring s,double dt){return id+(int)(s.x+s.v*2+s.t*3+dt*4)+s.n;}\n"
+    "i64 c_packed(i64 a,i64 b,i64 c,i64 d,i64 e,i64 f,i64 g,i64 h,_Bool n,int m,Pair p,_Bool z){\n"
+    "  return a+b+c+d+e+f+g+h+(i64)n+m+p.x+p.y+(i64)z; }\n"
+    "Big c_bigret(Big b) { return (Big){b.a + 1, b.b, b.c, b.d + 4}; }\n"
+    "S64 c_s64(S64 s) { return (S64){s.x + 1}; }\n"
+    "SU64 c_su64(SU64 s) { return (SU64){s.x + 1}; }\n"
+    "N1 c_n1(N1 s) { return (N1){s.a + 1}; }\n"
+    "N2 c_n2(N2 s) { return (N2){s.a + 1}; }\n"
+    "N3 c_n3(N3 s) { return (N3){s.a + 1, s.b + 2, s.c + 3}; }\n"
+    "N5 c_n5(N5 s) { return (N5){s.a + 1, s.b, s.c, s.d, s.e + 5}; }\n"
+    "N7 c_n7(N7 s) { return (N7){s.a + 1, s.b, s.c, s.d, s.e, s.f, s.g + 7}; }\n"
+    "Pair c_16(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 g, i64 h, i64 i, i64 j, i64 k, i64 l, i64 m,\n"
+    "          i64 n, i64 o, i64 p) { return (Pair){a + b + c + d + e + f + g + h, i + j + k + l + m + n + o + p}; }\n"
+    "int alien_lib_init(void);\n"
+    "void exit(int);\n"
+    "void*cs_rect(void*o,void*p),*cs_point(void*o,void*p),*cs_mix(void*o,void*p);\n"
+    "void *cs_odd(void *o, void *p), *cs_one(void *o, void *p), *cs_bigret(void *o, void *p);\n"
+    "void *cs_s64(void *o, void *p), *cs_su64(void *o, void *p), *cs_n1(void *o, void *p);\n"
+    "void*cs_n2(void*o,void*p),*cs_n3(void*o,void*p),*cs_n5(void*o,void*p);\n"
+    "void *cs_n7(void *o, void *p), *cs_16(void *o), *cs_ind(void *fp, void *o, void *p);\n"
+    "void *cs_rect_ind(void *fp, void *o, void *p), *cs_mix_ind(void *fp, void *o, void *p);\n"
+    "void *cs_odd_ind(void *fp, void *o, void *p), *cs_bigind(void *fp, void *o, void *p);\n"
+    "void*cs_one_ind(void*fp,void*o,void*p),*cs_n1_ind(void*fp,void*o,void*p);\n"
+    "void *cs_n2_ind(void *fp, void *o, void *p), *cs_n3_ind(void *fp, void *o, void *p);\n"
+    "void *cs_n5_ind(void *fp, void *o, void *p), *cs_n7_ind(void *fp, void *o, void *p);\n"
+    "void *cs_s64_ind(void *fp, void *o, void *p), *cs_su64_ind(void *fp, void *o, void *p);\n"
+    "void *cs_16ind(void *fp, void *o);\n"
+    "i64 cs_big(void *p), cs_stack(void *p), cs_packed(void *p), cs_live(void *p);\n"
+    "i64 cs_live_hop(void *p), cs_outer(void *p);\n"
+    "double cs_fp(void *p);\n"
+    "int cs_spring(void *p), cs_null(void *p);\n"
+    "static char SO[64];\n"
+    "static char *mt(char *q, int n) { return (char *)((__builtin_memset(q, 0xAA, n)), q); }\n"
+    "#define T(c,n) ((c)?0:(exit(n),0))\n"
+    "#define EQ(ty,...) (!__builtin_memcmp(SO,&(ty){__VA_ARGS__},sizeof(ty)))\n"
+    "#define OO(n,ty,in,cl,...) T(cl(mt(SO,sizeof(ty)),&in)==SO && EQ(ty,__VA_ARGS__),n)\n"
+    "#define OI(n,t,i,f,c,...) T(c(f,mt(SO,sizeof(t)),&i)==SO&&EQ(t,__VA_ARGS__),n)\n"
+    "#define CAN(n,t,c,i,...) T((__builtin_memset(cbo,0xAA,64),__builtin_memset(cb,0xAA,64),*(t*)(cb+16)=(i),c(cbo+16,cb+16),!__builtin_memcmp(cbo+16,&(t){__VA_ARGS__},sizeof(t)) && cbo[15]==0xAA && cbo[16+sizeof(t)]==0xAA),n)\n"
+    "int main(void) { T(!alien_lib_init(), 1);\n"
+    "  OO(2, Rect, ((Rect){1, 2, 3, 4}), cs_rect, 11, 3, 6, 3);\n"
+    "  OO(3, Point, ((Point){2, 4}), cs_point, 7, 12);\n"
+    "  OO(4, Mix, ((Mix){32, 1.5}), cs_mix, 42, 4);\n"
+    "  OO(5, Odd, ((Odd){1, 2, 3}), cs_odd, 2, 4, 6);\n"
+    "  Big bi = {11, 22, 33, 44}; T(cs_big(&bi) == 1370 && bi.a == 11, 6);\n"
+    "  T((cs_stack(&bi)) == 225 && bi.a == 11, 7);\n"
+    "  T((cs_fp(&((Point){2, 4}))) == 59, 8);\n"
+    "  OO(9, One, ((One){1}), cs_one, 42);\n"
+    "  T((cs_spring(&((Spring){10, 2, 3, 5}))) == 37, 10);\n"
+    "  T((cs_packed(&((Pair){1000, 2000}))) == 3048, 11);\n"
+    "  OO(12, Big, ((Big){11, 22, 33, 44}), cs_bigret, 12, 22, 33, 48);\n"
+    "  OO(13, S64, ((S64){42}), cs_s64, 43);\n"
+    "  OO(14, SU64, ((SU64){42}), cs_su64, 43);\n"
+    "  OO(15, N1, ((N1){42}), cs_n1, 43);\n"
+    "  OO(16, N2, ((N2){1000}), cs_n2, 1001);\n"
+    "  OO(17, N3, ((N3){1, 2, 3}), cs_n3, 2, 4, 6);\n"
+    "  OO(18, N5, ((N5){10, 20, 30, 40, 50}), cs_n5, 11, 20, 30, 40, 55);\n"
+    "  OO(19, N7, ((N7){1, 2, 3, 4, 5, 6, 7}), cs_n7, 2, 2, 3, 4, 5, 6, 14);\n"
+    "  T(cs_16(mt(SO, sizeof(Pair))) == SO && EQ(Pair, 36, 100), 20);\n"
+    "  OI(21, Point, ((Point){2, 4}), (void *)c_point, cs_ind, 7, 12);\n"
+    "  OI(22, S64, ((S64){42}), (void *)c_s64, cs_s64_ind, 43);\n"
+    "  OI(23, SU64, ((SU64){42}), (void *)c_su64, cs_su64_ind, 43);\n"
+    "  OI(24, Rect, ((Rect){1, 2, 3, 4}), (void *)c_rect, cs_rect_ind, 11, 3, 6, 3);\n"
+    "  OI(25, Mix, ((Mix){32, 1.5}), (void *)c_mix, cs_mix_ind, 42, 4);\n"
+    "  OI(26, Odd, ((Odd){1, 2, 3}), (void *)c_odd, cs_odd_ind, 2, 4, 6);\n"
+    "  OI(27, Big, ((Big){11, 22, 33, 44}), (void *)c_bigret, cs_bigind, 12, 22, 33, 48);\n"
+    "  OI(28, One, ((One){1}), (void *)c_one, cs_one_ind, 42);\n"
+    "  OI(29, N1, ((N1){42}), (void *)c_n1, cs_n1_ind, 43);\n"
+    "  OI(30, N2, ((N2){1000}), (void *)c_n2, cs_n2_ind, 1001);\n"
+    "  OI(31, N3, ((N3){1, 2, 3}), (void *)c_n3, cs_n3_ind, 2, 4, 6);\n"
+    "  OI(32, N5, ((N5){10, 20, 30, 40, 50}), (void *)c_n5, cs_n5_ind, 11, 20, 30, 40, 55);\n"
+    "  OI(33, N7, ((N7){1, 2, 3, 4, 5, 6, 7}), (void *)c_n7, cs_n7_ind, 2, 2, 3, 4, 5, 6, 14);\n"
+    "  T(cs_16ind((void *)c_16, mt(SO, sizeof(Pair))) == SO && EQ(Pair, 36, 100), 34);\n"
+    "  T(cs_live(&bi) == 363, 35);\n"
+    "  T(cs_live_hop(&bi) == 507, 36);\n"
+    "  T(cs_outer(&bi) != 0, 37);\n"
+    "  T(cs_null(0) == 1, 38);\n"
+    "  unsigned char cb[64], cbo[64];\n"
+    "  CAN(39, N1, cs_n1, ((N1){42}), 43);\n"
+    "  CAN(40, N3, cs_n3, ((N3){1, 2, 3}), 2, 4, 6);\n"
+    "  CAN(41, N5, cs_n5, ((N5){10, 20, 30, 40, 50}), 11, 20, 30, 40, 55);\n"
+    "  CAN(42, N7, cs_n7, ((N7){1, 2, 3, 4, 5, 6, 7}), 2, 2, 3, 4, 5, 6, 14);\n"
+    "  CAN(43, N2, cs_n2, ((N2){1000}), 1001);\n"
+    "  CAN(44, One, cs_one, ((One){1}), 42);\n"
+    "  CAN(45, Odd, cs_odd, ((Odd){1, 2, 3}), 2, 4, 6);\n"
+    "  return 0; }\n"
+    ))
+
+;; Freestanding pthread stubs (16 C lines) let the AArch64 object link with -nostdlib.
+(def- stubs-src () -> str
+  (cat
+    "typedef unsigned long ul;\n"
+    "typedef unsigned char u8;\n"
+    "static void *tls[16];\n"
+    "void exit(int n) { (__builtin_trap(), (void)n); }\n"
+    "int memcmp(const void *a, const void *b, unsigned long n) { const u8 *x = a, *y = b;\n"
+    "  return (n && x[0] != y[0]) ? 1 : (n ? memcmp(x + 1, y + 1, n - 1) ? 1 : 0 : 0); }\n"
+    "void *pthread_getattr_np(void *p) { return (void *)0; }\n"
+    "int pthread_attr_destroy(void *a) { return 0; }\n"
+    "void *pthread_self(void) { return (void *)0; }\n"
+    "int pthread_getspecific(ul k) { return (int)(long)tls[k]; }\n"
+    "int pthread_setspecific(ul k, void *v) { return (tls[k] = v, 0); }\n"
+    "int pthread_key_create(ul *k, void *f) { return (*k = 0, 0); }\n"
+    "int pthread_key_delete(ul k) { return 0; }\n"
+    "int pthread_attr_getstack(void *a, void **b, long *c) { return 0; }\n"
+    ))
+
+;; Tiny assembly entry (6 lines): call main, then exit_group with the result.
+(def- start-src () -> str
+  (cat
+    ".text\n"
+    ".globl _start\n"
+    "_start:\n"
+    "    bl main\n"
+    "    mov x8, #94\n"
+    "    svc #0\n"))
+
+(def- js-src () -> str
+  (cat
+    "const fs=require('fs');let e;const d=()=>new DataView(e.memory.buffer);\n"
+    "const point=(o,p,k)=>{let x=d().getFloat64(p,true),y=d().getFloat64(p+8,true);d().setFloat64(p,-999,true);d().setFloat64(o,x+Number(k),true);d().setFloat64(o+8,y*3,true)};\n"
+    "const env={c_rect:(o,p,k)=>{let v=[0,1,2,3].map(i=>d().getFloat64(p+i*8,true));d().setFloat64(p,-999,true);[v[0]+Number(k),v[1]+1,v[2]*2,v[3]-1].forEach((x,i)=>d().setFloat64(o+i*8,x,true))},\n"
+    "c_point:point,c_mix:(o,p)=>{d().setBigInt64(o,d().getBigInt64(p,true)+10n,true);d().setFloat64(o+8,d().getFloat64(p+8,true)+2.5,true)},\n"
+    "c_odd:(o,p)=>{[1,2,3].forEach((v,i)=>d().setInt32(o+i*4,d().getInt32(p+i*4,true)+v,true))},\n"
+    "c_big:(a,b,k)=>{let v=[0,1,2,3].map(i=>d().getBigInt64(b+i*8,true));d().setBigInt64(b,-999n,true);d().setBigInt64(b,v[0]+777n,true);return a+k+v[1]*2n+v[2]*3n+v[3]*5n+(e.cs_churn(5000n)-5000n)+(v[0]-11n)},\n"
+    "c_stack:(a,b,c,f,g,h,i,j,p,k)=>a+b+c+f+g+h+i+j+d().getBigInt64(p,true)+d().getBigInt64(p+8,true)*3n+BigInt(k),\n"
+    "c_fp:(a,b,c,f,g,h,i,j,p,k)=>a+b+c+f+g+h+i+j+d().getFloat64(p,true)+d().getFloat64(p+8,true)*3+Number(k),\n"
+    "c_one:x=>x+41,c_spring:(id,p,dt)=>id+Math.trunc(d().getFloat64(p,true)+d().getFloat64(p+8,true)*2+d().getFloat64(p+16,true)*3+dt*4)+d().getInt32(p+24,true),\n"
+    "c_packed:(a,b,c,f,g,h,i,j,n,m,p,z)=>a+b+c+f+g+h+i+j+BigInt(n+m+z)+d().getBigInt64(p,true)+d().getBigInt64(p+8,true),\n"
+    "c_bigret:(o,p)=>{new Uint8Array(e.memory.buffer).copyWithin(o,p,p+32);d().setBigInt64(o,d().getBigInt64(o,true)+1n,true);d().setBigInt64(o+24,d().getBigInt64(o+24,true)+4n,true)},\n"
+    "c_s64:x=>x+1n,c_su64:x=>x+1n,\n"
+    "c_n1:x=>x+1,c_n2:x=>x+1,\n"
+    "c_n3:(o,p)=>{[1,2,3].forEach((v,i)=>d().setInt8(o+i,d().getInt8(p+i,true)+v))},\n"
+    "c_n5:(o,p)=>{[1,0,0,0,5].forEach((v,i)=>d().setInt8(o+i,d().getInt8(p+i,true)+v))},\n"
+    "c_n7:(o,p)=>{[1,0,0,0,0,0,7].forEach((v,i)=>d().setInt8(o+i,d().getInt8(p+i,true)+v))},\n"
+    "c_16:(o,a,b,c,f,g,h,i,j,k,l,m,n2,o2,p2,q2,r2)=>{d().setBigInt64(o,a+b+c+f+g+h+i+j,true);d().setBigInt64(o+8,k+l+m+n2+o2+p2+q2+r2,true)}};\n"
+    "(async()=>{e=(await WebAssembly.instantiate(fs.readFileSync(process.argv[2]),{env})).instance.exports;\n"
+    "const A=n=>e.alien_wasm_alloc(n),ok=(c,m)=>{if(!c)throw Error(m)};ok(e.alien_lib_init()===0,'init');\n"
+    "let o=A(64),p=A(64);const Z=()=>{for(let i=0;i<32;i++)d().setInt8(o+i,-86)};[1,2,3,4].forEach((v,i)=>d().setFloat64(p+i*8,v,true));Z();ok(e.cs_rect(o,p)===o&&d().getFloat64(o,true)===11&&d().getFloat64(o+8,true)===3&&d().getFloat64(o+16,true)===6&&d().getFloat64(o+24,true)===3&&d().getFloat64(p,true)===1,'rect');\n"
+    "d().setFloat64(p,2,true);d().setFloat64(p+8,4,true);Z();e.cs_point(o,p);ok(d().getFloat64(o,true)===7&&d().getFloat64(o+8,true)===12&&d().getFloat64(p,true)===2,'point');\n"
+    "d().setBigInt64(p,32n,true);d().setFloat64(p+8,1.5,true);Z();e.cs_mix(o,p);ok(d().getBigInt64(o,true)===42n&&d().getFloat64(o+8,true)===4,'mix');\n"
+    "[1,2,3].forEach((v,i)=>d().setInt32(p+i*4,v,true));Z();e.cs_odd(o,p);ok(d().getInt32(o,true)===2&&d().getInt32(o+4,true)===4&&d().getInt32(o+8,true)===6,'odd');\n"
+    "[11n,22n,33n,44n].forEach((v,i)=>d().setBigInt64(p+i*8,v,true));ok(e.cs_big(p)===1370n&&d().getBigInt64(p,true)===11n&&e.cs_live(p)===363n&&e.cs_live_hop(p)===507n,'big');\n"
+    "Z();e.cs_bigret(o,p);ok(d().getBigInt64(o,true)===12n&&d().getBigInt64(o+8,true)===22n&&d().getBigInt64(o+16,true)===33n&&d().getBigInt64(o+24,true)===48n,'bigret');\n"
+    "d().setBigInt64(p,1000n,true);d().setBigInt64(p+8,2000n,true);ok(e.cs_stack(p)===7159n&&e.cs_packed(p)===3048n,'stack');\n"
+    "d().setFloat64(p,2,true);d().setFloat64(p+8,4,true);ok(e.cs_fp(p)===59,'fp');\n"
+    "d().setInt32(p,1,true);Z();e.cs_one(o,p);ok(d().getInt32(o,true)===42,'one');\n"
+    "[10,2,3].forEach((v,i)=>d().setFloat64(p+i*8,v,true));d().setInt32(p+24,5,true);ok(e.cs_spring(p)===37,'spring');\n"
+    "// tiny typed host module importing JS point: type (i32,i32,i64)->(), import e.p, export p\n"
+    "const host=new Uint8Array([0,97,115,109,1,0,0,0,1,7,1,96,3,127,127,126,0,2,7,1,1,101,1,112,0,0,7,5,1,1,112,0,0]);\n"
+    "let h=(await WebAssembly.instantiate(host,{e:{p:point}})).instance.exports.p,t=e.__indirect_function_table,i=t.grow(1);t.set(i,h);\n"
+    "d().setFloat64(p,2,true);d().setFloat64(p+8,4,true);Z();e.cs_ind(i,o,p);ok(d().getFloat64(o,true)===7&&d().getFloat64(o+8,true)===12&&d().getFloat64(p,true)===2,'ind');\n"
+    "const h2=new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,126,1,126,2,7,1,1,101,1,113,0,0,7,5,1,1,113,0,0]);\n"
+    "let hq=(await WebAssembly.instantiate(h2,{e:{q:x=>x+1n}})).instance.exports.q;let j=t.grow(1);t.set(j,hq);\n"
+    "d().setBigInt64(p,42n,true);Z();ok(e.cs_s64_ind(j,o,p)===o&&d().getBigInt64(o,true)===43n&&d().getBigInt64(p,true)===42n,'s64-ind');\n"
+    "d().setBigInt64(p,42n,true);Z();ok(e.cs_su64_ind(j,o,p)===o&&d().getBigInt64(o,true)===43n&&d().getBigInt64(p,true)===42n,'su64-ind');\n"
+    "d().setBigInt64(p,42n,true);Z();ok(e.cs_s64(o,p)===o&&d().getBigInt64(o,true)===43n&&d().getBigInt64(p,true)===42n,'s64');\n"
+    "d().setBigInt64(p,42n,true);Z();ok(e.cs_su64(o,p)===o&&d().getBigInt64(o,true)===43n&&d().getBigInt64(p,true)===42n,'su64');\n"
+    "const M=()=>[0,97,115,109,1,0,0,0,1,6,1,96,2,127,127,0,2,7,1,1,101,1,112,0,0,7,5,1,1,112,0,0];\n"
+    "const ind=async(fn,cs)=>{const k=t.grow(1);t.set(k,(await WebAssembly.instantiate(new Uint8Array(M()),{e:{p:fn}})).instance.exports.p);return e[cs](k,o,p)}\n"
+
+
+    "[1,2,3,4].forEach((v,i)=>d().setFloat64(p+i*8,v,true));Z();await (async()=>{const k=t.grow(1);t.set(k,(await WebAssembly.instantiate(host,{e:{p:env.c_rect}})).instance.exports.p);e.cs_rect_ind(k,o,p)})();ok(d().getFloat64(o,true)===11&&d().getFloat64(o+8,true)===3&&d().getFloat64(o+16,true)===6&&d().getFloat64(o+24,true)===3,'rect-ind');\n"
+    "d().setBigInt64(p,32n,true);d().setFloat64(p+8,1.5,true);Z();await ind(env.c_mix,'cs_mix_ind');ok(d().getBigInt64(o,true)===42n&&d().getFloat64(o+8,true)===4,'mix-ind');\n"
+    "[1,2,3].forEach((v,i)=>d().setInt32(p+i*4,v,true));Z();await ind(env.c_odd,'cs_odd_ind');ok(d().getInt32(o,true)===2&&d().getInt32(o+4,true)===4&&d().getInt32(o+8,true)===6&&d().getInt32(p,true)===1,'odd-ind');\n"
+    "[11n,22n,33n,44n].forEach((v,i)=>d().setBigInt64(p+i*8,v,true));Z();await ind(env.c_bigret,'cs_bigind');ok(d().getBigInt64(o,true)===12n&&d().getBigInt64(o+8,true)===22n&&d().getBigInt64(o+16,true)===33n&&d().getBigInt64(o+24,true)===48n,'big-ind');\n"
+    "d().setInt32(p,1,true);Z();await (async()=>{const k=t.grow(1);t.set(k,(await WebAssembly.instantiate(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,7,1,1,101,1,112,0,0,7,5,1,1,112,0,0]),{e:{p:env.c_one}})).instance.exports.p);e.cs_one_ind(k,o,p)})();ok(d().getInt32(o,true)===42&&d().getInt32(p,true)===1,'one-ind');\n"
+    "d().setInt8(p,42);Z();await (async()=>{const k=t.grow(1);t.set(k,(await WebAssembly.instantiate(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,7,1,1,101,1,112,0,0,7,5,1,1,112,0,0]),{e:{p:env.c_n1}})).instance.exports.p);e.cs_n1_ind(k,o,p)})();ok(d().getInt8(o,true)===43&&d().getInt8(p,true)===42,'n1-ind');\n"
+    "d().setInt16(p,1000,true);Z();await (async()=>{const k=t.grow(1);t.set(k,(await WebAssembly.instantiate(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,7,1,1,101,1,112,0,0,7,5,1,1,112,0,0]),{e:{p:env.c_n2}})).instance.exports.p);e.cs_n2_ind(k,o,p)})();ok(d().getInt16(o,true)===1001&&d().getInt16(p,true)===1000,'n2-ind');\n"
+    "[1,2,3].forEach((v,i)=>d().setInt8(p+i,v));Z();await ind(env.c_n3,'cs_n3_ind');ok(d().getInt8(o,true)===2&&d().getInt8(o+1,true)===4&&d().getInt8(o+2,true)===6&&d().getInt8(p,true)===1,'n3-ind');\n"
+    "[10,20,30,40,50].forEach((v,i)=>d().setInt8(p+i,v));Z();await ind(env.c_n5,'cs_n5_ind');ok(d().getInt8(o,true)===11&&d().getInt8(o+1,true)===20&&d().getInt8(o+2,true)===30&&d().getInt8(o+3,true)===40&&d().getInt8(o+4,true)===55,'n5-ind');\n"
+    "[1,2,3,4,5,6,7].forEach((v,i)=>d().setInt8(p+i,v));Z();await ind(env.c_n7,'cs_n7_ind');ok(d().getInt8(o,true)===2&&d().getInt8(o+1,true)===2&&d().getInt8(o+2,true)===3&&d().getInt8(o+3,true)===4&&d().getInt8(o+4,true)===5&&d().getInt8(o+5,true)===6&&d().getInt8(o+6,true)===14,'n7-ind');\n"
+    "const nb=new Uint8Array(e.memory.buffer),O=o+8,P=p+8;nb.fill(0xAA,P-8,P+32);nb.fill(0xAA,O-8,O+32);d().setInt8(P,42);e.cs_n1(O,P);ok(d().getInt8(O,true)===43&&nb[P-1]===0xAA&&nb[P+1]===0xAA&&nb[O-1]===0xAA&&nb[O+1]===0xAA&&d().getInt8(P,true)===42,'n1');\n"
+    "nb.fill(0xAA,P-8,P+32);nb.fill(0xAA,O-8,O+32);d().setInt16(P,1000,true);e.cs_n2(O,P);ok(d().getInt16(O,true)===1001&&nb[P-1]===0xAA&&nb[P+2]===0xAA&&nb[O-1]===0xAA&&nb[O+2]===0xAA&&d().getInt16(P,true)===1000,'n2');\n"
+    "nb.fill(0xAA,P-8,P+32);nb.fill(0xAA,O-8,O+32);[1,2,3].forEach((v,i)=>d().setInt8(P+i,v));e.cs_n3(O,P);ok(d().getInt8(O,true)===2&&d().getInt8(O+1,true)===4&&d().getInt8(O+2,true)===6&&nb[P-1]===0xAA&&nb[P+3]===0xAA&&nb[O-1]===0xAA&&nb[O+3]===0xAA&&d().getInt8(P,true)===1,'n3');\n"
+    "nb.fill(0xAA,P-8,P+32);nb.fill(0xAA,O-8,O+32);[10,20,30,40,50].forEach((v,i)=>d().setInt8(P+i,v));e.cs_n5(O,P);ok(d().getInt8(O,true)===11&&d().getInt8(O+1,true)===20&&d().getInt8(O+2,true)===30&&d().getInt8(O+3,true)===40&&d().getInt8(O+4,true)===55&&nb[P-1]===0xAA&&nb[P+5]===0xAA&&nb[O-1]===0xAA&&nb[O+5]===0xAA&&d().getInt8(P,true)===10,'n5');\n"
+    "nb.fill(0xAA,P-8,P+32);nb.fill(0xAA,O-8,O+32);[1,2,3,4,5,6,7].forEach((v,i)=>d().setInt8(P+i,v));e.cs_n7(O,P);ok(d().getInt8(O,true)===2&&d().getInt8(O+1,true)===2&&d().getInt8(O+2,true)===3&&d().getInt8(O+3,true)===4&&d().getInt8(O+4,true)===5&&d().getInt8(O+5,true)===6&&d().getInt8(O+6,true)===14&&nb[P-1]===0xAA&&nb[P+7]===0xAA&&nb[O-1]===0xAA&&nb[O+7]===0xAA&&d().getInt8(P,true)===1,'n7');\n"
+    "nb.fill(0xAA,P-8,P+32);nb.fill(0xAA,O-8,O+32);d().setInt32(P,1,true);e.cs_one(O,P);ok(d().getInt32(O,true)===42&&nb[P-1]===0xAA&&nb[P+4]===0xAA&&nb[O-1]===0xAA&&nb[O+4]===0xAA&&d().getInt32(P,true)===1,'one');\n"
+    "Z();ok(e.cs_16(o)===o&&d().getBigInt64(o,true)===36n&&d().getBigInt64(o+8,true)===100n,'16');\n"
+    "// wasm shadow tight loop: 100000 struct calls (Wasm loop) must keep SP balanced\n"
+    "d().setBigInt64(p,1000n,true);d().setBigInt64(p+8,2000n,true);ok(e.cs_loop(p)===715900000n,'wasm-loop');\n"
+    "ok(e.cs_null(0)===1,'null');console.log('WASM_CS_OK')})();\n"))
+
+
+;; Compile the fixture for each target with IR verification.
+(def- compile-targets ((st vec) (dir str) (src str) (tgts (list str))) -> vec (!io !exec)
+  (if (null tgts) st
+    (let* ((tgt (car tgts)) (obj (sh/path-join dir (cat "u." tgt ".o")))
+           (r (run (list "./build/alien" "--target" tgt "--lib" "-O2" "--caps" "ffi,try" "--gc-size" "65536"
+                         "--verify-ir" "--file" src "--out-obj" obj))))
+      (compile-targets (chk st (ok-p r) (cat tgt " verified struct-call object " (at r 2))) dir src (cdr tgts)))))
+
+;; Check that a disassembly contains every call-site needle.
+(def- disasm-chk ((st vec) (tool str) (obj str) (needles (list str)) (msg str)) -> vec (!io !exec)
+  (if (fx= (len tool) 0)
+    (skp st msg)
+    (let ((r (run (list tool "-dr" obj))))
+      (chk st (and (ok-p r) (all-contains (at r 1) needles)) msg))))
+
+;; True when `text` contains every needle.
+(def- all-contains ((text str) (needles (list str))) -> bool
+  (or (null needles) (and (s/contains text (car needles)) (all-contains text (cdr needles)))))
+
+;; Rejected frontend shapes as `(label source needle)`.
+(def- reject-cases () -> (list any)
+  (list
+    (list "callback struct" "(def f ((p int)) -> i64 !ffi (ffi-callback f ((p (c-struct \"P\" (a i64) (b i64)))) -> i64))\n" "not supported in ffi-callback")
+    (list "missing result buffer" "(extern-c g \"g\" ((n i64)) -> (c-struct \"P\" (a i64) (b i64)))\n(def f ((n int)) !ffi (g n))\n" "Arity mismatch")
+    (list "seventeen parameters" "(extern-c g \"g\" ((p (c-struct \"P\" (a i64) (b i64))) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64) (k i64) (l i64) (m i64) (n i64) (o i64) (q i64)) -> i64)\n(def f () 0)\n" "exceeds 16 C parameters")
+    (list "conflicting named struct" "(extern-c g \"g\" ((p (c-struct \"P\" (a i64)))) -> i64)\n(extern-c h \"h\" ((p (c-struct \"P\" (a f64)))) -> i64)\n(def f () 0)\n" "conflicting c-struct")
+    (list "call-c-fn arity" "(def f ((fp int) (o int)) !ffi (call-c-fn (c-fn ((n i64)) -> (c-struct \"P\" (a i64) (b i64))) fp o))\n" "arity mismatch")
+    (list "struct with bad field" "(extern-c g \"g\" ((p (c-struct \"P\" (a c-str)))) -> i64)\n(def f () 0)\n" "unsupported")
+    (list "call-c-fn seventeen" "(def f ((fp int) (o int)) !ffi (call-c-fn (c-fn ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64) (k i64) (l i64) (m i64) (n i64) (o i64) (p i64) (q i64)) -> i64) fp 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17))\n" "too many parameters")))
+
+;; Every rejected shape fails with its diagnostic.
+(def- rejects ((st vec) (dir str) (cases (list any))) -> vec (!io !fs !exec)
+  (if (null cases) st
+    (let* ((c (car cases)) (src (sh/path-join dir "reject.aln")) (_w (write-file src (nth 1 c)))
+           (r (run (list "./build/alien" "--target" "x86-64-linux" "--lib" "--caps" "ffi" "--file" src
+                         "--out-obj" (sh/path-join dir "reject.o")))))
+      (rejects (chk st (and (not (ok-p r)) (s/contains (cat (at r 1) (at r 2)) (nth 2 c)))
+                      (cat "rejects " (nth 0 c) ": " (at r 2))) dir (cdr cases)))))
+
+;; Actual c-sig mismatch rejection via alien-ir-verify: a hand-written AIR module whose
+;; call.ext claims a 1-byte struct but passes 2 words must be rejected (count), and one
+;; whose 1-byte struct takes a single f64 word must be rejected (size) with matching arity,
+;; so disabling the verifier c-sig check turns the suite RED (M1).
+(def- csig-air-src () -> str
+  (cat
+    "(air-module m (func f ((x val)) -> (val) (block entry ((x val)) (= (fp i64) (l.val.bits x)) (call.ext (sym c_fn) (i 0) fp fp (attr c-sig \"s:i8->void\")) (ret x))))\n"))
+
+;; Matching-arity wrong-size c-sig: the 1-byte struct parameter receives one f64 word.
+(def- csig-size-air-src () -> str
+  (cat
+    "(air-module m (func f ((x f64)) -> (f64) (block entry ((x f64)) (call.ext (sym c_fn) (i 0) x (attr c-sig \"s:i8->void\")) (ret x))))\n"))
+
+;; Compiler-verifier (M1) form of the size module: privileged, effect-covered, so only
+;; xa-air-v-check-c-sig can reject it when the arity matches but the size is wrong.
+(def- csig-comp-air () -> str
+  "(air-module m (attrs privileged) (func f ((x f64)) -> (f64) (attrs (effects read write alloc move hp sync trap div) (caps)) (block entry ((x f64)) (call.ext (sym c_fn) (i 0) x (attr c-sig \"s:i8->void\")) (ret x))))")
+
+;; Run argv with environment pairs.
+(def- run-env ((pairs any) (argv (list str))) -> vec !exec (sh/exec-env pairs argv ""))
+
+;; Compile the fixture for one live lane at `-O1`, `-O2` or `-Os` and run it.
+(def- live-sysv-opt ((st vec) (dir str) (src str) (cfile str) (cc str) (opt str)) -> vec (!io !fs !exec)
+  (if (fx= (len cc) 0)
+    (skp st (cat "SysV " opt " (no gcc)"))
+    (let* ((obj (sh/path-join dir (cat "u." opt ".sysv.o")))
+           (exe (sh/path-join dir (cat "u." opt ".sysv")))
+           (cr (run (list "./build/alien" "--target" "x86-64-linux" "--lib" opt "--caps" "ffi,try" "--gc-size" "65536"
+                          "--verify-ir" "--file" src "--out-obj" obj)))
+           (stc (chk st (ok-p cr) (cat "SysV " opt " verified struct-call object " (at cr 2))))
+           (lr (if (ok-p cr) (run (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" cfile obj "-o" exe "-lm" "-lpthread")) (vec 1 "" "compile failed")))
+           (rr (if (ok-p lr) (run (list exe)) (vec 1 "" "link failed")))
+           (st1 (chk stc (and (ok-p lr) (ok-p rr))
+                     (cat "SysV live " opt " full 19 shapes, GC reentry, canaries (link=" (str (at lr 0)) " run=" (str (at rr 0)) ") " (at lr 2)))))
+      st1)))
+
+;; Compile the fixture for Wasm32 at one opt level and run it in Node.
+(def- live-wasm-opt ((st vec) (dir str) (src str) (node str) (js str) (opt str)) -> vec (!io !fs !exec)
+  (if (fx= (len node) 0)
+    (skp st (cat "Wasm32 " opt " (no node)"))
+    (let* ((obj (sh/path-join dir (cat "u." opt ".wasm32.o")))
+           (cr (run (list "./build/alien" "--target" "wasm32" "--lib" opt "--caps" "ffi,try" "--gc-size" "65536"
+                          "--verify-ir" "--file" src "--out-obj" obj)))
+           (stc (chk st (ok-p cr) (cat "wasm32 " opt " verified struct-call object " (at cr 2))))
+           (jr (if (ok-p cr) (run (list node js obj)) (vec 1 "" "compile failed"))))
+      (chk stc (and (ok-p jr) (s/contains (at jr 1) "WASM_CS_OK"))
+           (cat "Wasm32 live " opt " full 19 shapes, 100k-loop, canaries (run=" (str (at jr 0)) ") " (at jr 2))))))
+
+;; Run both live lanes at every opt level.
+(def- live-opts ((st vec) (dir str) (src str) (cfile str) (cc str) (node str) (js str) (opts (list str))) -> vec (!io !fs !exec)
+  (if (null opts)
+    st
+    (live-opts (live-wasm-opt (live-sysv-opt st dir src cfile cc (car opts)) dir src node js (car opts))
+               dir src cfile cc node js (cdr opts))))
+
+;; Standalone GC probe source: heavy churn plus a forced trim, so GC_COLLECTIONS must be > 0.
+(def- gc-probe-src () -> str
+  (cat
+    "(def- churn-go ((i i64) (n i64) (a (list str))) -> i64 (if (fx>= i n) (len a) (churn-go (fx+ i 1) n (cons (cat \"s\" (str i)) a))))\n"
+    "(def main () -> i64 (let ((n (churn-go 0 20000 nil))) (progn (gc-trim!) n)))\n"))
+
+;; Build and run the standalone GC probe with --gc-stats and require a real collection.
+(def- gc-probe ((st vec) (dir str) (opt str)) -> vec (!io !fs !exec)
+  (let* ((psrc (sh/path-join dir (cat "gcprobe" opt ".aln"))) (_w (write-file psrc (gc-probe-src)))
+         (exe (sh/path-join dir (cat "gcprobe" opt)))
+         (br (run (list "./build/alien" "--file" psrc opt "--out-elf" exe)))
+         (stc (chk st (ok-p br) (cat "GC probe builds as standalone exe " (at br 2))))
+         (rr (if (ok-p br) (run (list exe "--call" "main" "--gc-size" "65536" "--gc-stats")) (vec 1 "" "build failed")))
+         (gcnt (parse-kv-i64 (cat (at rr 1) "\n" (at rr 2)) "GC_COLLECTIONS=")))
+    (chk stc (and (ok-p rr) (fx>= gcnt 1))
+         (cat "standalone " opt " GC_COLLECTIONS=" (str gcnt) " > 0 (churn forces rt_gc_run)"))))
+
+;; Run the complete cross-target suite in a private directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-cs-call"
+    (lambda ((dir str))
+      (let* ((src (sh/path-join dir "u.aln")) (_w (write-file src (alien-src)))
+             (smoke (sh/path-join dir "s.aln")) (_sw (write-file smoke (smoke-src)))
+             (alsfile (sh/path-join dir "leaf.als")) (_aw (write-file alsfile (als-src)))
+             (a64file (sh/path-join dir "a64.aln")) (_a64w (write-file a64file (a64-src)))
+             (_c (write-file (sh/path-join dir "u.c") (c-src)))
+             (_st (write-file (sh/path-join dir "p.c") (stubs-src)))
+             (_ss (write-file (sh/path-join dir "s.S") (start-src)))
+             (_j (write-file (sh/path-join dir "u.js") (js-src)))
+             (st0 (compile-targets (vec 0 0) dir src
+                    (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "aarch64-apple-ios" "x86-64-windows" "wasm32")))
+             (cc (which "gcc")) (mingw (which "x86_64-w64-mingw32-gcc")) (acc (which "aarch64-linux-gnu-gcc"))
+             (qemu (which "qemu-aarch64")) (node (which "node"))
+             (s64o (sh/path-join dir "s.aarch64-linux.o"))
+             (s64r (run (list "./build/alien" "--target" "aarch64-linux" "--lib" "-O2" "--caps" "ffi,try"
+                                  "--gc-size" "65536" "--verify-ir" "--file" src "--out-obj" s64o)))
+             (st_s64o (chk st0 (ok-p s64r) (cat "AArch64 verified full 19-shape object " (at s64r 2))))
+             (c64o (sh/path-join dir "u.a64c.o"))
+             (ar (if (fx> (len acc) 0)
+                   (run (list acc "-O2" "-std=c11" "-ffreestanding" "-c" (sh/path-join dir "u.c") "-o" c64o))
+                   (vec 0 "" "")))
+             (st3pre (if (fx= (len acc) 0)
+                         (skp st_s64o "AArch64 C fixture (aarch64-linux-gnu-gcc missing)")
+                         (chk st_s64o (ok-p ar)
+                              (cat "AArch64 C fixture compiles with the cross compiler " (at ar 2)))))
+             (c64w (sh/path-join dir "u.wasm32.o"))
+             (cfile (sh/path-join dir "u.c"))
+             (sxobj (sh/path-join dir "s.x86-64-linux.o"))
+             (sxR (run (list "./build/alien" "--target" "x86-64-linux" "--lib" "-O2" "--caps" "ffi,try" "--gc-size" "65536" "--verify-ir" "--file" src "--out-obj" sxobj)))
+             (xobj (if (ok-p sxR) sxobj (sh/path-join dir "u.x86-64-linux.o")))
+             (lr (if (and (fx> (len cc) 0) (ok-p sxR))
+                   (run (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" cfile xobj "-o" (sh/path-join dir "u") "-lm" "-lpthread"))
+                   (vec 0 "" "")))
+             (rr (if (and (fx> (len cc) 0) (ok-p lr)) (run (list (sh/path-join dir "u"))) (vec 0 "" "")))
+             (st1 (if (fx= (len cc) 0) (skp st3pre "SysV live (host C compiler missing)")
+                    (chk st3pre (and (ok-p lr) (ok-p rr)) (cat "SysV live full 19 shapes against host C compiler " (at lr 2)))))
+             (swobj (sh/path-join dir "s.x86-64-windows.o"))
+             (swR (run (list "./build/alien" "--target" "x86-64-windows" "--lib" "-O2" "--caps" "ffi,try" "--gc-size" "65536" "--verify-ir" "--file" src "--out-obj" swobj)))
+             (wr (if (and (fx> (len mingw) 0) (ok-p swR))
+                   (run (list mingw "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" cfile swobj "-o" (sh/path-join dir "u.exe") "-lws2_32"))
+                   (vec 0 "" "")))
+             (st2 (if (fx= (len mingw) 0) (skp st1 "Win64 MinGW link (no MinGW compiler; install x86_64-w64-mingw32-gcc or set ALIEN_WIN64_CC)")
+                    (chk st1 (ok-p wr) (cat "Win64 full 19-shape object links against MinGW C " (at wr 2)))))
+             (wine-env (sh/getenv "ALIEN_WINE"))
+             (wine64 (if (and (not (null wine-env)) (fx> (len wine-env) 0)) wine-env (which "wine64")))
+             (wine (if (fx> (len wine64) 0) wine64 (which "wine")))
+             (wexe (sh/path-join dir "u.exe"))
+             (wrun (if (and (fx> (len wine) 0) (fx> (len mingw) 0) (ok-p wr))
+                   (run (list wine wexe))
+                   nil))
+             (st2b (if (null wrun)
+                    (skp st2 "Win64 live via wine (ALIEN_WINE/wine absent)")
+                    (chk st2 (ok-p wrun) (cat "Win64 live full 19 shapes via wine " (at wrun 2)))))
+             (st3 (if (fx= (len acc) 0)
+                    (skp st2b "AArch64 C compiler (aarch64-linux-gnu-gcc missing)")
+                    (chk st2b (ok-p ar) (cat "AArch64 C fixture compiles with the cross compiler " (at ar 2)))))
+             (fst (sh/path-join dir "u.a64.stubs.o"))
+             (fstR (if (fx> (len acc) 0)
+                   (run (list acc "-O2" "-ffreestanding" "-c" (sh/path-join dir "p.c") "-o" fst))
+                   (vec 0 "" "")))
+             (s64s (sh/path-join dir "u.a64.start.o"))
+             (s64sR (if (fx> (len acc) 0)
+                   (run (list acc "-c" (sh/path-join dir "s.S") "-o" s64s))
+                   (vec 0 "" "")))
+             (a64elf (sh/path-join dir "u.a64.elf"))
+             (a64lR (if (and (fx> (len acc) 0) (ok-p fstR) (ok-p s64sR) (ok-p s64r))
+                   (run (list acc "-nostdlib" "-static" "-o" a64elf s64s c64o s64o fst))
+                   (vec 1 "" "AArch64 freestanding prep failed")))
+             (st3b (if (fx= (len acc) 0)
+                    (skp st3 "AArch64 freestanding link (no cross compiler)")
+                    (chk st3 (ok-p a64lR) (cat "AArch64 freestanding -nostdlib link " (at a64lR 2)))))
+             (st4 (disasm-chk st3b (which "aarch64-linux-gnu-objdump") (sh/path-join dir "u.aarch64-linux.o")
+                    (list "d2, d3, [x9, #16]" "c_bigret" "x8, x" "c_packed" "c_fp" "c_stack" "c_s64" "c_n1" "c_n3" "c_16")
+                    "AArch64 disassembly has HFA registers, x8 sret, narrow and 16-param call sites"))
+             (st5 (disasm-chk st4 (which "objdump") (sh/path-join dir "u.x86-64-windows.o")
+                    (list "c_rect" "%rcx" "0x20(%rsp)" "c_stack" "c_one" "c_s64" "c_n1" "c_n2" "c_16")
+                    "Win64 disassembly has rcx sret, shadow space, narrow reg and 16-param call sites"))
+             (als64 (run (list "./build/alien" "--file" alsfile "--target" "aarch64-linux" "--alien-s" "--hidden" "-O2" "--verify-ir" "--out-obj" (sh/path-join dir "leaf.a64.o"))))
+             (st_als (chk st5 (ok-p als64) (cat "Typed Alien-S leaf compiles to AArch64 .o " (at als64 2))))
+             (a64build (run (list "./build/alien" "--target" "aarch64-linux" "--file" a64file "--out-elf" (sh/path-join dir "a64.elf"))))
+             (st_a64b (chk st_als (ok-p a64build) (cat "Pure Alien host builds AArch64 static ELF without gcc/crt " (at a64build 2))))
+             (qr (if (or (fx= (len qemu) 0) (fx= (len acc) 0) (not (ok-p a64lR)))
+                    nil
+                    (run (list qemu "-cpu" "max" a64elf))))
+             (st5b (if (null qr)
+                    (skp st_a64b "AArch64 freestanding live (qemu-aarch64 or cross compiler or link missing)")
+                    (chk st_a64b (ok-p qr) (cat "AArch64 freestanding full 19-shape live under qemu-aarch64 -cpu max " (at qr 2)))))
+             (jr (if (fx> (len node) 0)
+                   (run (list node (sh/path-join dir "u.js") (sh/path-join dir "u.wasm32.o"))) (vec 0 "" "")))
+             (st6 (if (fx= (len node) 0) (skp st5b "Wasm32 live (no node)")
+                    (chk st5b (and (ok-p jr) (s/contains (at jr 1) "WASM_CS_OK"))
+                         (cat "Wasm32 live sret, copies, scalarization and call_indirect " (at jr 2)))))
+             (st7 (rejects st6 dir (reject-cases)))
+             (csig-f (sh/path-join dir "csig.air"))
+             (_csigw (write-file csig-f (csig-air-src)))
+             (csigr (run (list "./build/alien-ir-verify" "--air-file" csig-f)))
+             (st7b (chk st7 (and (not (ok-p csigr)) (s/contains (cat (at csigr 1) (at csigr 2)) "argument count mismatches")) "rejects c-sig wrong-size via alien-ir-verify"))
+             (csiz-f (sh/path-join dir "csig-size.air"))
+             (_csizw (write-file csiz-f (csig-size-air-src)))
+             (csizr (run (list "./build/alien-ir-verify" "--air-file" csiz-f)))
+             (st7c (chk st7b (and (not (ok-p csizr)) (s/contains (cat (at csizr 1) (at csizr 2)) "mismatches FFI type")) "rejects c-sig matching-arity wrong-size (f64 for 1-byte struct) via alien-ir-verify"))
+             (comp-r (run (list "./build/alien-compiler" "--call" "xa-air-verify-str-priv"
+                                "--args" (cat "(\"" (s/replace-all (csig-comp-air) "\"" "\\\"") "\")"))))
+             (st7d (chk st7c (and (ok-p comp-r) (s/contains (cat (at comp-r 1) (at comp-r 2)) "mismatches FFI type")) "rejects c-sig wrong-size via compiler xa-air-v-check-c-sig (M1)"))
+             (st8a (live-sysv-opt st7d dir src cfile cc "-O1"))
+             (st8b (live-sysv-opt st8a dir src cfile cc "-O2"))
+             (st8c (live-sysv-opt st8b dir src cfile cc "-Os"))
+             (st8d (live-wasm-opt st8c dir src node (sh/path-join dir "u.js") "-O1"))
+             (st8e (live-wasm-opt st8d dir src node (sh/path-join dir "u.js") "-O2"))
+             (st8 (live-wasm-opt st8e dir src node (sh/path-join dir "u.js") "-Os"))
+             (st9a (gc-probe st8 dir "-O1"))
+             (st9b (gc-probe st9a dir "-O2"))
+              (st9 (gc-probe st9b dir "-Os")))
+        (progn (print (cat (str (at st9 0)) " passed, " (str (at st9 1)) " failed")) (at st9 1))))))

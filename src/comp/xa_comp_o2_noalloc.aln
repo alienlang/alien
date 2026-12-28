@@ -1986,7 +1986,7 @@
                ((equal hn "__xa_par_vec") t)
                ((equal hn "__xa_par_ref") (xa-arity-check hn (cons 2 2) argc))
                ((equal hn "__xa_ffi_cb") (progn (xa-o2-pre-cap-guard hn cspec) (xa-arity-check hn (cons 3 3) argc)))
-               ((equal hn "__xa_ffi_call_ind") (progn (xa-o2-pre-cap-guard hn cspec) (xa-arity-check hn (cons 2 18) argc)))
+               ((equal hn "__xa_ffi_call_ind") (progn (xa-o2-pre-cap-guard hn cspec) (xa-arity-check hn (cons 2 19) argc)))
                (t (xa-arity-check hn (cons 1 1) argc)))))
        (xa-o2-pre-loop (xa-push-exprs-with lex rem (if (equal hn "__xa_ffi_call_ind") (cdr args) args)) funs globs cspec intop)))
     ((not (null (xa-sb-has-p hn lex))) (xa-o2-pre-loop (xa-push-exprs-with lex rem args) funs globs cspec intop))
@@ -2164,7 +2164,7 @@
 (def xa-o2-pre-seed-ffi-externs (exts funs)
   (if (null exts)
     funs
-    (let* ((d (car exts)) (anm (xa-ffi-ext-alien-name d)) (ar (xa-ffi-list-len (xa-ffi-ext-params d))))
+    (let* ((d (car exts)) (anm (xa-ffi-ext-alien-name d)) (ar (xa-ffi-ext-alien-arity d)))
       (xa-o2-pre-seed-ffi-externs (cdr exts) (xa-sb-put anm (list nil ar) funs)))))
 
 ;; Entry point running `-O1`-equivalent compile-time validation reusing precomputed `mres-tbl`.

@@ -1,0 +1,95 @@
+;;; tools/ir_verify/cstruct/xa_irv_air_cstruct.aln -- Independent checks for outbound C struct-by-value calls
+;;; A struct parameter or result appears in a call signature as `s:<field>.<field>...`. This
+;;; shard recomputes the widest supported layout without compiler code, so malformed fields,
+;;; oversized structs, duplicate attributes and mismatched raw operands fail closed. A struct
+;;; result has a caller-owned buffer as its first raw operand and defines no AIR destination.
+
+;; True when signature token `ty` has the struct prefix.
+(def xav-air-cs-token-p ((ty str)) -> bool
+  (and (fx> (len ty) 2) (fx= (at ty 0) 115) (fx= (at ty 1) 58)))
+
+;; Size and natural alignment of a struct field, using eight-byte pointers for the widest layout.
+(def- xav-air-cs-field-sa ((ty str))
+  (cond
+    ((or (equal ty "i8") (equal ty "u8") (equal ty "bool")) '(1 . 1))
+    ((or (equal ty "i16") (equal ty "u16")) '(2 . 2))
+    ((or (equal ty "i32") (equal ty "u32") (equal ty "f32")) '(4 . 4))
+    ((or (equal ty "i64") (equal ty "u64") (equal ty "f64") (equal ty "c-ptr")) '(8 . 8))
+    (t nil)))
+
+;; Lay out fields at natural alignment and return the padded size, or -1 for an invalid struct.
+;; The compiler caps a struct at 4096 bytes; checking during the walk also bounds hostile input.
+(def- xav-air-cs-size-loop ((tys xai-str-list) (n i64) (off i64) (mx i64)) -> i64
+  (if (null tys)
+    (let ((tot (fxand (fx+ off (fx- mx 1)) (fx- 0 mx))))
+      (if (or (fx= n 0) (fx> tot 4096)) -1 tot))
+    (let ((sa (xav-air-cs-field-sa (car tys))))
+      (if (or (null sa) (fx>= n 4096))
+        -1
+        (let* ((al (cdr sa)) (fo (fxand (fx+ off (fx- al 1)) (fx- 0 al))))
+          (xav-air-cs-size-loop (cdr tys) (fx+ n 1) (fx+ fo (car sa)) (if (fx> al mx) al mx)))))))
+
+;; True when `ty` is a well-formed struct token within the source language's size cap.
+(def xav-air-cs-token-ok-p ((ty str)) -> bool
+  (and (xav-air-cs-token-p ty)
+       (fx> (xav-air-cs-size-loop
+              (xav-air-split-byte (sub ty 2 (len ty)) 46 0 0 (fx- (len ty) 2) nil) 0 0 1) 0)))
+
+;; True when a token list contains a struct.
+(def- xav-air-cs-tokens-p ((tys xai-str-list)) -> bool
+  (and (pairp tys) (or (xav-air-cs-token-p (car tys)) (xav-air-cs-tokens-p (cdr tys)))))
+
+;; True when decoded signature `dec` uses a struct parameter or result.
+(def xav-air-cs-dec-p (dec) -> bool
+  (and (pairp dec) (or (xav-air-cs-tokens-p (car dec)) (xav-air-cs-token-p (cdr dec)))))
+
+;; Collect every top-level `c-sig` claim. Malformed claims stay in the list as nil, which lets
+;; the caller report them instead of treating them as an ordinary scalar call.
+(def- xav-air-c-sigs-loop (cls acc)
+  (if (not (pairp cls))
+    (reverse acc)
+    (let* ((c (car cls)) (h (if (pairp c) (xav-air-id (car c)) nil))
+           (claim (and (pairp c)
+                       (or (and (equal h "attr") (pairp (cdr c)) (equal (xav-air-id (nth 1 c)) "c-sig"))
+                           (equal h "c-sig"))))
+           (v (if (and claim (equal h "attr") (fx= (xav-list-len c) 3) (stringp (nth 2 c))) (nth 2 c) nil)))
+      (xav-air-c-sigs-loop (cdr cls) (if claim (cons v acc) acc)))))
+
+;; Check destinations and raw operands against a decoded struct signature for `op`.
+(def xav-air-cs-call-err ((op str) (dsts xai-str-pair-list) xs dec (val-ty xai-str-str-map)) -> (? str)
+  (let* ((rty (cdr dec)) (d0 (if (pairp dsts) (cdr (car dsts)) nil))
+         (want (cond ((equal rty "f64") "f64") ((equal rty "f32") "f32") (t "i64"))))
+    (cond
+      ((and (or (equal rty "void") (xav-air-cs-token-p rty)) (pairp dsts))
+       (cat op " void or c-struct signature cannot define a result"))
+      ((and (not (or (equal rty "void") (xav-air-cs-token-p rty)))
+            (or (null dsts) (pairp (cdr dsts))))
+       (cat op " scalar c-struct signature must define exactly 1 result"))
+      ((equal d0 "ptr") (cat op " cannot define a ptr destination (a C result is unchecked)"))
+      ((and (pairp dsts) (not (equal d0 want)))
+       (cat op " return must be raw " want " (got " (xav-air-ty-name d0) ")"))
+      (t (xav-air-ext-ind-args-err op xs
+           (if (xav-air-cs-token-p rty) (cons rty (car dec)) (car dec)) 0 0 val-ty)))))
+
+;; Validate the `c-sig` attribute discipline for a foreign call. Only `call.ext` may carry
+;; exactly one signature, and it must describe a fixed-arity struct call exactly.
+(def xav-air-c-sig-err ((op str) (dsts xai-str-pair-list) args cls (val-ty xai-str-str-map)) -> (? str)
+  (let ((sigs (xav-air-c-sigs-loop cls nil)))
+    (cond
+      ((null sigs) nil)
+      ((equal op "call.ext.raw") "call.ext.raw cannot carry a c-sig attribute")
+      ((equal op "call.ext.ind") "call.ext.ind carries its signature as operand 0, not c-sig")
+      ((not (equal op "call.ext")) (cat op " cannot carry a c-sig attribute"))
+      ((or (pairp (cdr sigs)) (null (car sigs)))
+       "call.ext c-sig attribute must appear exactly once as (attr c-sig \"SIG\")")
+      (t
+       (let* ((dec (xav-air-ext-ind-decode-sig (car sigs)))
+              (nf (xav-air-nth-opnd args 1)))
+         (cond
+           ((null dec) "call.ext c-sig attribute must be a valid C call signature")
+           ((not (xav-air-cs-dec-p dec))
+            "call.ext c-sig attribute requires a c-struct parameter or result")
+           ((not (and (xav-air-int-imm-p nf) (equal (nth 1 nf) 0)))
+            "call.ext c-struct call must be fixed-signature (i 0)")
+           (t (xav-air-cs-call-err op dsts
+                (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil) dec val-ty))))))))

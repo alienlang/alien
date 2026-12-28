@@ -1341,7 +1341,19 @@
       ("ext-ind-arg-ty" "call.ext.ind C argument 0 mismatches FFI type f64")
       ("ext-ind-ptr-ret" "call.ext.ind cannot define a ptr destination")
       ("ext-ind-void-dst" "call.ext.ind void signature cannot define a result")
-      ("ext-ind-p1-safepoint" "Rule P1"))
+      ("ext-ind-p1-safepoint" "Rule P1")
+      ("ext-ind-cs-bad-field" "call.ext.ind operand 0 must be a valid (str SIG)")
+      ("ext-ind-cs-missing-out" "call.ext.ind argument count mismatches signature")
+      ("ext-ind-cs-dst" "call.ext.ind void or c-struct signature cannot define a result")
+      ("ext-ind-cs-arg-ty" "call.ext.ind C argument 0 mismatches FFI type s:f64.f64")
+      ("ext-ind-cs-attr" "call.ext.ind carries its signature as operand 0, not c-sig")
+      ("ext-ind-cs-direct-dup" "c-sig attribute must appear exactly once")
+      ("ext-ind-cs-direct-scalar" "c-sig attribute requires a c-struct")
+      ("ext-ind-cs-direct-variadic" "c-struct call must be fixed-signature")
+      ("ext-ind-cs-raw" "call.ext.raw cannot carry a c-sig")
+      ("ext-ind-cs-direct-arity" "call.ext argument count mismatches signature")
+      ("ext-ind-cs-direct-wrong-size" "call.ext argument count mismatches signature")
+      ("ext-ind-cs-direct-invalid" "call.ext c-sig attribute must be a valid C call signature"))
     (xav-air-neg-fpx-all-expected (xav-air-neg-fpx-all-shapes))))
 
 ;; Expected rejection reasons for preserve-all soft-FMA negative cases (`S-14b..f`).
@@ -2028,7 +2040,21 @@
       ("ptr-ret" ((= (fp i64) (l.val.bits x)) (= (r ptr) (call.ext.ind (str "->c-ptr") (i 0) fp)) (ret x)))
       ("void-dst" ((= (fp i64) (l.val.bits x)) (= (r i64) (call.ext.ind (str "->void") (i 0) fp)) (ret x)))
       ("p1-safepoint" ((= (p ptr) (l.addr x)) (= (fp i64) (l.val.bits x)) (call.ext.ind (str "->void") (i 0) fp)
-                       (= (w i64) (l.load (type i64) p (i 0))) (ret x)))) nil))
+                       (= (w i64) (l.load (type i64) p (i 0))) (ret x)))
+      ("cs-bad-field" ((= (fp i64) (l.val.bits x)) (call.ext.ind (str "s:i64.c-str->void") (i 0) fp fp) (ret x)))
+      ("cs-missing-out" ((= (fp i64) (l.val.bits x)) (call.ext.ind (str "i64->s:f64.f64") (i 0) fp fp) (ret x)))
+      ("cs-dst" ((= (fp i64) (l.val.bits x)) (= (r i64) (call.ext.ind (str "->s:f64.f64") (i 0) fp fp)) (ret x)))
+      ("cs-arg-ty" ((= (fp i64) (l.val.bits x)) (call.ext.ind (str "s:f64.f64->void") (i 0) fp x) (ret x)))
+      ("cs-attr" ((= (fp i64) (l.val.bits x)) (call.ext.ind (str "s:i64.i64->void") (i 0) fp fp (attr c-sig "s:i64.i64->void")) (ret x)))
+      ("cs-direct-dup" ((= (fp i64) (l.val.bits x)) (call.ext (sym c_fn) (i 0) fp (attr c-sig "s:i64.i64->void") (attr c-sig "s:i64.i64->void")) (ret x)))
+      ("cs-direct-scalar" ((= (fp i64) (l.val.bits x)) (= (r i64) (call.ext (sym c_fn) (i 0) fp (attr c-sig "i64->i64"))) (ret x)))
+      ("cs-direct-variadic" ((= (fp i64) (l.val.bits x)) (call.ext (sym c_fn) (i 1) fp (attr c-sig "s:i64.i64->void")) (ret x)))
+      ("cs-raw" ((= (fp i64) (l.val.bits x)) (call.ext.raw (sym c_fn) (i 0) fp (attr c-sig "s:i64.i64->void")) (ret x)))
+      ("cs-direct-arity" ((= (fp i64) (l.val.bits x)) (call.ext (sym c_fn) (i 0) (attr c-sig "s:i64.i64->void")) (ret x)))
+      ;; A 16-byte struct (two words of operands) whose c-sig claims a 1-byte struct must fail closed on arity.
+      ("cs-direct-wrong-size" ((= (fp i64) (l.val.bits x)) (call.ext (sym c_fn) (i 0) fp fp (attr c-sig "s:i8->void")) (ret x)))
+      ;; A 16-byte struct with a missing arrow (invalid signature) must fail closed.
+      ("cs-direct-invalid" ((= (fp i64) (l.val.bits x)) (call.ext (sym c_fn) (i 0) fp (attr c-sig "s:i64.i64")) (ret x)))) nil))
 
 ;; AIR-L module of `xfn_xc` making no C call and naming a value `nm` (a symbol or string) at `site`: a `block`, `func` or
 ;; `result` name. A parameter list is bare `(NM)`, or `(= x (NM val))` for a string, which must carry a type: read as an

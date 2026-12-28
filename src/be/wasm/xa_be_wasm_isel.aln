@@ -1720,9 +1720,11 @@
   (let* ((args (xa-air-inst-args ins))
          (sym (str (xa-air-v-op-arg1 (car args))))
          (imp (get (get mc "imports") sym)))
-    (if (null imp)
-      (error (cat "unsupported on wasm32: call.ext " sym " (only declared extern-c host imports are callable)"))
-      (let* ((cargs (cdr (cdr args)))
+    (cond
+      ((null imp) (error (cat "unsupported on wasm32: call.ext " sym " (only declared extern-c host imports are callable)")))
+      ((xa-ffi-attrs-c-sig (xa-air-inst-attrs ins))
+       (xa-be-wasm-emit-call-cs ins bi ii fx mc acc (xa-ffi-attrs-c-sig (xa-air-inst-attrs ins)) nil (nth 0 imp) (nth 3 imp)))
+      (t (let* ((cargs (cdr (cdr args)))
              (pvts (nth 1 imp))
              (xs (xa-be-wasm-across bi ii fx))
              (a0 (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx acc))
@@ -1742,7 +1744,7 @@
                    ((fx= rvt 127)
                     (xa-be-wasm-set (xa-air-v-dst-name (car dsts)) 126 fx (cons (if (nth 3 imp) 172 173) a1)))
                    (t (xa-be-wasm-set (xa-air-v-dst-name (car dsts)) rvt fx a1)))))
-        (cons (xa-be-wasm-reload-at bi ii xs fx (xa-be-wasm-try-chk fx (cdr r) a2)) (cdr r))))))
+        (cons (xa-be-wasm-reload-at bi ii xs fx (xa-be-wasm-try-chk fx (cdr r) a2)) (cdr r)))))))
 ;; Push extern-call arguments converted to their host valtypes (folding constant i32 directly without i64+wrap).
 (def xa-be-wasm-ext-args (ops vts fx mc acc)
   (cond

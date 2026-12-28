@@ -23,9 +23,8 @@
 ;;; no actor route; the per-function saves and reloads are the same code on every thread.
 ;;; Lanes: x86-64 standalone and --lib (TC in gs: and in r15) objects linked by cc, and AArch64 standalone and --lib objects
 ;;; linked freestanding and run under qemu-aarch64, at -O1, -O2 and -Os, each also with --gc-size 65536.
-;;; Win64 objects are compiled with --verify-ir at each level, and extern-c and call-c-fn must reject struct returns,
-;;; struct arguments, variadic parameters and c-str returns on both Linux targets, so no other C call form reaches the
-;;; allocator.
+;;; Win64 objects are compiled with --verify-ir at each level, and extern-c and call-c-fn must reject variadic
+;;; parameters and c-str returns on both Linux targets.
 ;;; Usage: [BUILD=build] [ALIEN_NO_SKIP=1] ./tests/multi_target/ffi/gc_reentry_roots_test.aln [--no-skip]
 ;;; Optional tools (each missing tool prints [SKIP], a failure under --no-skip, ALIEN_NO_SKIP or CI=1): cc, clang or
 ;;; aarch64-linux-gnu-gcc, ld.lld or aarch64-linux-gnu-ld, qemu-aarch64.
@@ -311,18 +310,11 @@
     (vec3-chk st (fx= (at r 0) 0)
       (cat "win64 compile " (string-join flags " ") (if lib-p " --lib" "") (if (fx= (at r 0) 0) "" (cat " " (s/trim (combined-out r))))))))
 
-;; Rejected C call shapes as `(label source needle)`: no sret, struct-argument, variadic or c-str-returning extern-c or
-;; call-c-fn exists.
+;; Rejected C call shapes as `(label source needle)`: variadic and c-str-returning calls still do not exist. Struct
+;; calls have their own cross-target suite, including reentrant GC.
 (def- gr-reject-cases () -> (list any)
   (list
-    (list "extern-c struct return" "(extern-c c-s \"c_s\" ((n i64)) -> (c-struct \"P\" (a i64) (b i64) (c i64)))\n(def f () 0)\n"
-      "invalid FFI return type (c-struct")
-    (list "extern-c struct argument" "(extern-c c-s \"c_s\" ((p (c-struct \"P\" (a i64) (b i64) (c i64)))) -> i64)\n(def f () 0)\n"
-      "c-struct by-value is only supported in export-c")
     (list "extern-c variadic" "(extern-c c-v \"c_v\" ((n i64) &rest) -> i64)\n(def f () 0)\n" "parameter must be (name type)")
-    (list "call-c-fn struct return"
-      "(def f () !ffi (call-c-fn (c-fn ((x i64)) -> (c-struct \"P\" (a i64) (b i64) (c i64))) 0 1))\n"
-      "invalid FFI return type (c-struct")
     (list "call-c-fn variadic" "(def f () !ffi (call-c-fn (c-fn ((x i64) &rest) -> i64) 0 1 2))\n"
       "invalid FFI parameter type &rest")
     (list "extern-c c-str return" "(extern-c c-s \"c_s\" ((n i64)) -> c-str)\n(def f () 0)\n"

@@ -2509,3 +2509,34 @@
     (t
      (let* ((blk (vec-ref blocks b)) (is (vec-ref blk 4)) (tm (vec-ref blk 5)))
        (xa-air-opt-count-uses-blks-go blocks (fx+ b 1) nb is 0 (vec-len is) (if (null tm) nil (vec-ref tm 2)) uses-m)))))
+
+;; Check a `call.ext` struct signature against its raw operands and destination. The attribute is
+;; present only for struct calls, the signature must be fixed-arity, a struct or void result
+;; defines no AIR value, and the leading result buffer is part of the operand check.
+(def xa-air-v-check-c-sig (sig args dsts valtbl fn-name blk-name src errs)
+  (let* ((dec (xa-ffi-call-ind-decode-sig sig))
+         (a1 (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil))
+         (cargs (if (and (pairp args) (pairp (cdr args))) (cdr (cdr args)) nil)))
+    (cond
+      ((null dec)
+       (xa-air-v-push-err errs fn-name blk-name src "call.ext c-sig attribute must be a valid C call signature"))
+      ((not (xa-ffi-dec-cs-p dec))
+       (xa-air-v-push-err errs fn-name blk-name src "call.ext c-sig attribute requires a c-struct parameter or result"))
+      ((not (and (eq (xa-air-v-op-tag a1) 'imm-i) (fx= (xa-air-v-op-arg1 a1) 0)))
+       (xa-air-v-push-err errs fn-name blk-name src "call.ext c-struct call must be fixed-signature (i 0)"))
+      (t
+       (let* ((rty (cdr dec))
+              (e1 (cond
+                    ((or (equal rty "void") (xa-ffi-cs-token-p rty))
+                     (if (null dsts) errs
+                       (xa-air-v-push-err errs fn-name blk-name src "call.ext c-struct or void signature cannot define a result")))
+                    ((or (null dsts) (pairp (cdr dsts)))
+                     (xa-air-v-push-err errs fn-name blk-name src "call.ext scalar c-sig must define exactly 1 result"))
+                    (t
+                     (let* ((dty (xa-air-v-param-type (car dsts)))
+                            (want (cond ((equal rty "f64") "f64") ((equal rty "f32") "f32") (t "i64"))))
+                       (if (xa-air-v-type-is-p dty want) errs
+                         (xa-air-v-push-err errs fn-name blk-name src (cat "call.ext c-sig return must be raw " want))))))))
+         (xa-air-v-check-ext-ind-args cargs
+           (if (xa-ffi-cs-token-p rty) (cons rty (car dec)) (car dec))
+           0 0 valtbl fn-name blk-name src e1))))))

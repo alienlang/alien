@@ -2918,7 +2918,8 @@
   (cond
     ((fx> cnt 16) nil)
     ((null tys) t)
-    ((member (car tys) '("i8" "u8" "i16" "u16" "i32" "u32" "i64" "u64" "f32" "f64" "bool" "c-ptr" "c-str"))
+    ((or (member (car tys) '("i8" "u8" "i16" "u16" "i32" "u32" "i64" "u64" "f32" "f64" "bool" "c-ptr" "c-str"))
+         (xav-air-cs-token-ok-p (car tys)))
      (xav-air-ext-ind-ptys-ok-p (cdr tys) (fx+ cnt 1)))
     (t nil)))
 
@@ -2930,7 +2931,7 @@
       (let* ((ps-str (sub sig 0 ai))
              (rty (sub sig (fx+ ai 2) (len sig)))
              (tys (if (fx= (len ps-str) 0) nil (xav-air-split-byte ps-str 44 0 0 (len ps-str) nil))))
-        (if (and (member rty '("i8" "u8" "i16" "u16" "i32" "u32" "i64" "u64" "f32" "f64" "bool" "c-ptr" "void"))
+        (if (and (or (member rty '("i8" "u8" "i16" "u16" "i32" "u32" "i64" "u64" "f32" "f64" "bool" "c-ptr" "void")) (xav-air-cs-token-ok-p rty))
                  (xav-air-ext-ind-ptys-ok-p tys 0))
           (cons tys rty)
           nil)))))
@@ -2952,20 +2953,20 @@
          (t nil))))))
 
 ;; Type-check `call.ext.ind` C arguments `xs` against decoded signature param types `ptys`.
-(def- xav-air-ext-ind-args-err (xs (ptys xai-str-list) (i i64) (nfixed i64) (val-ty xai-str-str-map)) -> (? str)
+(def xav-air-ext-ind-args-err ((op str) xs (ptys xai-str-list) (i i64) (nfixed i64) (val-ty xai-str-str-map)) -> (? str)
   (cond
     ((and (null xs) (null ptys)) nil)
-    ((or (null xs) (null ptys)) "call.ext.ind argument count mismatches signature")
+    ((or (null xs) (null ptys)) (cat op " argument count mismatches signature"))
     (t
      (let* ((ty (xav-air-opnd-ty (car xs) val-ty)) (fty (car ptys))
             (ok (cond ((equal fty "f64") (equal ty "f64"))
                       ((equal fty "f32") (equal ty "f32"))
                       (t (or (equal ty "i64") (equal ty "ptr"))))))
        (cond
-         ((not ok) (cat "call.ext.ind C argument " (str i) " mismatches FFI type " fty " (got " (xav-air-ty-name ty) ")"))
+         ((not ok) (cat op " C argument " (str i) " mismatches FFI type " fty " (got " (xav-air-ty-name ty) ")"))
          ((and (fx> nfixed 0) (fx>= i nfixed) (equal ty "f32"))
-          "call.ext.ind variadic C argument must be promoted (not f32)")
-         (t (xav-air-ext-ind-args-err (cdr xs) (cdr ptys) (fx+ i 1) nfixed val-ty)))))))
+          (cat op " variadic C argument must be promoted (not f32)"))
+         (t (xav-air-ext-ind-args-err op (cdr xs) (cdr ptys) (fx+ i 1) nfixed val-ty)))))))
 
 ;; Typing check for `call.ext.ind`: `fn-ptr` is raw `i64`, args match decoded `SIG`, result matches `SIG` return type.
 (def xav-air-ext-ind-call-typing-err ((dsts xai-str-pair-list) args (val-ty xai-str-str-map)) -> (? str)
@@ -2982,13 +2983,14 @@
       ((not (and (xav-air-int-imm-p nf) (equal (nth 1 nf) 0)))
        "call.ext.ind operand 1 must be (i 0) (fixed-signature only)")
       ((not (equal fpty "i64")) (cat "call.ext.ind fn-ptr must be raw i64 (got " (xav-air-ty-name fpty) ")"))
+      ((xav-air-cs-dec-p dec) (xav-air-cs-call-err "call.ext.ind" dsts (cdr (cdr (cdr args))) dec val-ty))
       ((and (equal rty "void") (pairp dsts)) "call.ext.ind void signature cannot define a result")
       ((and (not (equal rty "void")) (or (null dsts) (pairp (cdr dsts))))
        "call.ext.ind non-void signature must define exactly 1 result")
       ((equal d0 "ptr") "call.ext.ind cannot define a ptr destination (a C result is unchecked)")
       ((and (not (equal rty "void")) (not (equal d0 want)))
        (cat "call.ext.ind return must be raw " want " (got " (xav-air-ty-name d0) ")"))
-      (t (xav-air-ext-ind-args-err (cdr (cdr (cdr args))) (car dec) 0 nfixed val-ty)))))
+      (t (xav-air-ext-ind-args-err "call.ext.ind" (cdr (cdr (cdr args))) (car dec) 0 nfixed val-ty)))))
 
 (def xav-run-check-reshape-pair-mode ((cfg xai-cfg-map) (t0 i64)) -> i64 (!io !fs-ro !exec !try)
   (let* ((pair (get cfg "check-reshape-pair"))

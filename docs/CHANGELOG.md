@@ -293,6 +293,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   The `make verify` wiring check again accepts only one set of cache macro bodies, the current one.
   It still reads the set before it in the Makefile of a base commit, so harnesses that already ran there do not look new.
 
+- **C structs by value on outbound calls:** `extern-c` and `call-c-fn` now pass and return
+  `c-struct` values on SysV x86-64, Win64 live via Wine, AArch64 Linux via qemu and Apple objects,
+  and Wasm32. Alien code supplies caller-owned buffers; the backend copies each parameter before
+  C can touch it, and the frontend does not size-check raw pointer or integer arguments, so the
+  caller must pass a buffer of at least the struct's layout size. That covers Rect and Point
+  shapes, mixed composites, register exhaustion, sret and spring-style animation calls without a
+  hand-written C wrapper. Both AIR verifiers check the exact signature, and the cross-target
+  suite runs the 19 shapes live on SysV, Wasm32 and AArch64 with a reentrant-GC check natively
+  and in Wasm, full-field result comparisons, and canary guards around every narrow shape.
 - **`AlienJniBridge.loadLibrary()` in a packed Android module:** The call failed when it came first in an app that has only
   the packed module, because it asked only for `libalien_touch_jni.so` and the module ships `libalientouch.so`. It now
   takes the second one when the first is absent. A library that is there (if it can be seen to be there) but does not

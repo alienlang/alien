@@ -567,6 +567,111 @@
        (let ((r (xa-ffi-cb-rewrite-body (list f))))
          (if (null (cdr r)) (cons f nil) (cons (car (car r)) (cdr r))))))))
 
+;;; Outbound C struct-by-value signatures (`extern-c` / `call-c-fn`)
+;;; A struct result takes a caller-owned result buffer as the first Alien argument (after the
+;;; function pointer for `call-c-fn`) and returns that buffer. Struct parameters are pointers
+;;; to caller-owned buffers, which every backend copies, so a callee cannot mutate the source.
+;;; AIR keeps the C signature as text: scalars keep their token and a struct is
+;;; `s:<field>.<field>...` in field order. Field names do not affect layout, while the token
+;;; still lets each backend recompute the layout for its pointer width and lets both AIR
+;;; verifiers reject malformed or mismatched calls without trusting the frontend.
+
+;; True when call-signature token `ty` names a by-value C struct.
+(def xa-ffi-cs-token-p (ty)
+  (and (stringp ty) (fx> (len ty) 2) (fx= (at ty 0) 115) (fx= (at ty 1) 58)))
+
+;; Join the field types of parsed struct fields `fs` with dots for a call-signature token.
+(def- xa-ffi-cs-token-fields (fs acc)
+  (if (null fs) (string-join (reverse acc) ".")
+    (xa-ffi-cs-token-fields (cdr fs) (cons (nth 1 (car fs)) acc))))
+
+;; Encode one parsed FFI call type as a signature token. A callback is one C pointer at the
+;; machine boundary, and its callback signature has already been checked at the call site.
+(def xa-ffi-call-ty-token (ty)
+  (cond
+    ((xa-ffi-c-struct-ty-p ty) (cat "s:" (xa-ffi-cs-token-fields (nth 2 ty) nil)))
+    ((xa-ffi-c-fn-ty-p ty) "c-ptr")
+    (t (str ty))))
+
+;; Encode parameter types `ps` as comma-separated call-signature tokens.
+(def- xa-ffi-call-sig-ps (ps acc)
+  (if (null ps) (string-join (reverse acc) ",")
+    (xa-ffi-call-sig-ps (cdr ps) (cons (xa-ffi-call-ty-token (cdr (car ps))) acc))))
+
+;; Canonical outbound C call signature for parsed parameters `ps` and result type `rty`.
+(def xa-ffi-call-sig-key (ps rty)
+  (cat (xa-ffi-call-sig-ps ps nil) (cat "->" (xa-ffi-call-ty-token rty))))
+
+;; True when parsed parameters `ps` contain a by-value struct.
+(def xa-ffi-ps-cs-p (ps)
+  (and (pairp ps) (or (xa-ffi-c-struct-ty-p (cdr (car ps))) (xa-ffi-ps-cs-p (cdr ps)))))
+
+;; True when a parsed outbound signature uses a struct parameter or result.
+(def xa-ffi-call-cs-p (ps rty) (or (xa-ffi-ps-cs-p ps) (xa-ffi-c-struct-ty-p rty)))
+
+;; Alien-facing arity of an `extern-c` declaration, including the result buffer when present.
+(def xa-ffi-ext-alien-arity (d)
+  (fx+ (xa-ffi-list-len (xa-ffi-ext-params d)) (if (xa-ffi-c-struct-ty-p (xa-ffi-ext-ret d)) 1 0)))
+
+;; Size and alignment of struct field type `fty` for a target whose pointers occupy `ptr-bytes`, or nil.
+(def- xa-ffi-cs-szal-for (fty ptr-bytes)
+  (cond
+    ((or (equal fty "i8") (equal fty "u8") (equal fty "bool")) '(1 . 1))
+    ((or (equal fty "i16") (equal fty "u16")) '(2 . 2))
+    ((or (equal fty "i32") (equal fty "u32") (equal fty "f32")) '(4 . 4))
+    ((or (equal fty "i64") (equal fty "u64") (equal fty "f64")) '(8 . 8))
+    ((equal fty "c-ptr") (cons ptr-bytes ptr-bytes))
+    (t nil)))
+
+;; Lay out struct field types `tys` at natural alignment, or nil for an invalid or oversized struct.
+;; The 4096-byte cap matches the source parser, and fields keep synthetic names by position.
+(def- xa-ffi-cs-layout-loop (tys ptr-bytes i off max-al acc)
+  (if (null tys)
+    (let ((tot (xa-ffi-cs-align-pub off max-al)))
+      (if (or (null acc) (fx> tot 4096)) nil (list (reverse acc) tot max-al)))
+    (let ((sa (xa-ffi-cs-szal-for (car tys) ptr-bytes)))
+      (if (or (null sa) (fx>= i 4096))
+        nil
+        (let* ((sz (car sa)) (al (cdr sa)) (fo (xa-ffi-cs-align-pub off al)))
+          (xa-ffi-cs-layout-loop (cdr tys) ptr-bytes (fx+ i 1) (fx+ fo sz)
+            (if (fx> al max-al) al max-al)
+            (cons (list (cat "f" (str i)) (car tys) fo sz al) acc)))))))
+
+;; Decode struct token `ty` into `(c-struct nil fields size align)` for `ptr-bytes`, or nil when malformed.
+(def xa-ffi-cs-token-ast (ty ptr-bytes)
+  (if (not (xa-ffi-cs-token-p ty))
+    nil
+    (let* ((tys (xa-ffi-split (sub ty 2 (len ty)) 46))
+           (lay (xa-ffi-cs-layout-loop tys ptr-bytes 0 0 1 nil)))
+      (if (null lay) nil (list 'c-struct nil (nth 0 lay) (nth 1 lay) (nth 2 lay))))))
+
+;; True when `ty` is a well-formed struct token under the widest supported pointer layout.
+(def xa-ffi-cs-token-ok-p (ty) (not (null (xa-ffi-cs-token-ast ty 8))))
+
+;; Convert one decoded signature token to a classifier type, using `ptr-bytes` for struct layout.
+(def xa-ffi-call-token-ast (ty ptr-bytes)
+  (if (xa-ffi-cs-token-p ty) (xa-ffi-cs-token-ast ty ptr-bytes) ty))
+
+;; Convert decoded parameter tokens to classifier parameters `((a . ty) ...)`.
+(def xa-ffi-call-token-ps (tys ptr-bytes acc)
+  (if (null tys) (reverse acc)
+    (xa-ffi-call-token-ps (cdr tys) ptr-bytes
+      (cons (cons "a" (xa-ffi-call-token-ast (car tys) ptr-bytes)) acc))))
+
+;; True when decoded token list `tys` contains a struct.
+(def- xa-ffi-tokens-cs-p (tys)
+  (and (pairp tys) (or (xa-ffi-cs-token-p (car tys)) (xa-ffi-tokens-cs-p (cdr tys)))))
+
+;; True when decoded call signature `dec` uses a struct parameter or result.
+(def xa-ffi-dec-cs-p (dec)
+  (and (pairp dec) (or (xa-ffi-tokens-cs-p (car dec)) (xa-ffi-cs-token-p (cdr dec)))))
+
+;; Call signature carried by instruction attributes `attrs`, or nil for an ordinary scalar `call.ext`.
+(def xa-ffi-attrs-c-sig (attrs)
+  (let ((a (xa-air-v-get-attr attrs "c-sig")))
+    (if (and (pairp a) (stringp (cdr a))) (cdr a) nil)))
+
+
 ;; Parse `call-c-fn` parameter specs: accepts bare type tokens `(ty0 ...)` or named pairs `((p0 ty0) ...)`.
 (def- xa-ffi-parse-call-ind-params (ps seen idx acc)
   (if (null ps)
@@ -575,6 +680,9 @@
       (cond
         ((xa-ffi-raw-c-fn-form-p p)
          (error "FFI error in call-c-fn: nested c-fn parameter types are not supported"))
+        ((xa-ffi-raw-c-struct-form-p p)
+         (xa-ffi-parse-call-ind-params (cdr ps) seen (fx+ idx 1)
+           (cons (cons (cat "a" (str idx)) (xa-ffi-parse-c-struct-type p "call-c-fn")) acc)))
         ((pairp p)
          (if (or (not (fx= (xa-ffi-list-len p) 2)) (null (symbolp (car p))))
            (error "FFI error in call-c-fn: parameter must be a type or (name type)")
@@ -584,6 +692,9 @@
                 (error (cat "FFI error in call-c-fn: duplicate parameter name " pnm)))
                ((xa-ffi-raw-c-fn-form-p raw-ty)
                 (error "FFI error in call-c-fn: nested c-fn parameter types are not supported"))
+               ((xa-ffi-raw-c-struct-form-p raw-ty)
+                (xa-ffi-parse-call-ind-params (cdr ps) (cons pnm seen) (fx+ idx 1)
+                  (cons (cons pnm (xa-ffi-parse-c-struct-type raw-ty "call-c-fn")) acc)))
                ((equal ty "void") (error "FFI error in call-c-fn: void is only allowed as a return type"))
                ((null (xa-ffi-call-ind-param-type-valid-p ty))
                 (error (cat "FFI error in call-c-fn: invalid FFI parameter type " (str raw-ty))))
@@ -616,25 +727,27 @@
                (error "FFI error in call-c-fn: nested c-fn return types are not supported"))
               (t
                (let* ((ps (xa-ffi-parse-call-ind-params raw-ps nil 0 nil))
-                      (rty (xa-ffi-call-ind-type-tok raw-ret))
-                      (nexp (xa-ffi-list-len ps))
+                      (cs-ret (xa-ffi-raw-c-struct-form-p raw-ret))
+                      (rty (if cs-ret (xa-ffi-parse-c-struct-type raw-ret "call-c-fn") (xa-ffi-call-ind-type-tok raw-ret)))
+                      (nexp (fx+ (xa-ffi-list-len ps) (if cs-ret 1 0)))
                       (ngot (xa-ffi-list-len arg-es)))
                  (cond
-                   ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-bytes-view") (equal rty "c-mut-bytes"))
+                   ((and (not cs-ret) (or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-bytes-view") (equal rty "c-mut-bytes")))
                     (error (cat "FFI error in call-c-fn: " (cat rty " is param-only and disallowed as return type"))))
-                   ((null (xa-ffi-call-ind-ret-type-valid-p rty))
+                   ((and (not cs-ret) (null (xa-ffi-call-ind-ret-type-valid-p rty)))
                     (error (cat "FFI error in call-c-fn: invalid FFI return type " (str raw-ret))))
                    ((not (fx= nexp ngot))
                     (error (cat "FFI error in call-c-fn: arity mismatch (expected "
                              (cat (str nexp) (cat ", got " (cat (str ngot) ")"))))))
-                   (t (list 'call-c-fn (xa-ffi-sig-type-key ps rty) ptr-e arg-es))))))))))))
+                   (t (list 'call-c-fn (xa-ffi-call-sig-key ps rty) ptr-e arg-es))))))))))))
 
 ;; Validate every param type string in a decoded `call.ext.ind` signature list.
 (def- xa-ffi-call-ind-ptys-ok-p (tys cnt)
   (cond
     ((fx> cnt 16) nil)
     ((null tys) t)
-    ((xa-ffi-call-ind-param-type-valid-p (car tys)) (xa-ffi-call-ind-ptys-ok-p (cdr tys) (fx+ cnt 1)))
+    ((or (xa-ffi-call-ind-param-type-valid-p (car tys)) (xa-ffi-cs-token-ok-p (car tys)))
+     (xa-ffi-call-ind-ptys-ok-p (cdr tys) (fx+ cnt 1)))
     (t nil)))
 
 ;; Decode canonical `call.ext.ind` signature `"t0,t1->ret"` into `(cons param-ty-list ret-ty)`, or nil if malformed.
@@ -647,7 +760,7 @@
         (let* ((ps-str (sub sig 0 ai))
                (rty (sub sig (fx+ ai 2) (len sig)))
                (tys (xa-ffi-split ps-str 44)))
-          (if (and (xa-ffi-call-ind-ret-type-valid-p rty) (xa-ffi-call-ind-ptys-ok-p tys 0))
+          (if (and (or (xa-ffi-call-ind-ret-type-valid-p rty) (xa-ffi-cs-token-ok-p rty)) (xa-ffi-call-ind-ptys-ok-p tys 0))
             (cons tys rty)
             nil))))))
 
@@ -689,7 +802,8 @@
          (exts0 (if (pairp ffi0) (car ffi0) nil))
          (exps0 (if (pairp ffi0) (cdr ffi0) nil))
          (mod1 (xa-cmod-set-ffi mod (cons (cons decl exts0) exps0)))
-         (pnorms (xa-scan-ffi-param-norms ps nil))
+         (pnorms0 (xa-scan-ffi-param-norms ps nil))
+         (pnorms (if (xa-ffi-c-struct-ty-p rty) (cons 0 pnorms0) pnorms0))
          (rnorm (xa-ffi-type-to-alien-norm rty))
          (mod2 (xa-scan-record-fntype anm pnorms rnorm t mod1))
          (tt (xa-cmod-typtbl mod2))

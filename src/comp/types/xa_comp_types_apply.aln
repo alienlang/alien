@@ -1349,7 +1349,7 @@
     ((equal hn "__xa_ffi_call_ind")
      (let* ((dec (if (pairp args_orig) (xa-ffi-call-ind-decode-sig (car args_orig)) nil))
             (dyn2 (if (and (not (null dec)) (pairp arg_vals))
-                    (xa-gtyp-chk-arg-pairs "call-c-fn" (cdr arg_vals) (xa-gtyp-ffi-ind-ptypes (car dec) nil) state dyn)
+                    (xa-gtyp-chk-arg-pairs "call-c-fn" (cdr arg_vals) (xa-gtyp-ffi-ind-ptypes (if (xa-ffi-cs-token-p (cdr dec)) (cons "c-ptr" (car dec)) (car dec)) nil) state dyn)
                     dyn))
             (nt (if (null dec) 0 (xa-ffi-type-to-alien-norm (cdr dec)))))
        (cons (xa-gtyp-norm-base nt) dyn2)))

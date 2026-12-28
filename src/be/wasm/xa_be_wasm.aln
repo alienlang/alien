@@ -2402,9 +2402,15 @@
     (list (reverse ents) m idx)
     (let* ((d (car exts))
            (sym (xa-ffi-ext-c-sym d))
-           (pvts (xa-be-wasm-ffi-pvts (xa-ffi-ext-params d) nil))
            (rt (xa-ffi-ext-ret d))
-           (rvt (if (equal (str rt) "void") nil (xa-be-wasm-ffi-vt rt)))
+           (cvts (if (xa-ffi-call-cs-p (xa-ffi-ext-params d) rt)
+                   (xa-cs-wasm-dec-vts (xa-ffi-call-ind-decode-sig (xa-ffi-call-sig-key (xa-ffi-ext-params d) rt))) nil))
+           (pvts (if (null cvts) (xa-be-wasm-ffi-pvts (xa-ffi-ext-params d) nil) (car cvts)))
+           (rvt
+             (cond
+               ((not (null cvts)) (cdr cvts))
+               ((equal (str rt) "void") nil)
+               (t (xa-be-wasm-ffi-vt rt))))
            (signed (or (equal (str rt) "i32") (equal (str rt) "int"))))
       (if (not (null (get m sym)))
         (xa-be-wasm-ext-imports (cdr exts) idx ents m)

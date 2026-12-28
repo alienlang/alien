@@ -149,6 +149,8 @@
          (error (cat "FFI error in " (cat ctx ": c-fn expected -> before return type"))))
         ((xa-ffi-raw-c-fn-form-p raw-ret)
          (error (cat "FFI error in " (cat ctx ": nested c-fn return types are not supported in v2.0"))))
+        ((xa-ffi-raw-c-struct-form-p raw-ret)
+         (error (cat "FFI error in " (cat ctx ": c-struct by-value is not supported in c-fn callback types"))))
         (t
          (let* ((ps (xa-ffi-parse-params-loop-opts raw-ps (map) nil (cat ctx " c-fn") nil t))
                 (rty (xa-ffi-type-tok raw-ret)))
@@ -170,8 +172,8 @@
             ((has seen pnm)
              (error (cat "FFI error in " (cat ctx (cat ": duplicate parameter name " pnm)))))
             ((xa-ffi-raw-c-struct-form-p raw-ty)
-             (if (or allow-cfn in-cfn)
-               (error (cat "FFI error in " (cat ctx ": c-struct by-value is only supported in export-c")))
+             (if in-cfn
+               (error (cat "FFI error in " (cat ctx ": c-struct by-value is not supported in ffi-callback or c-fn callback types")))
                (let ((cs (xa-ffi-parse-c-struct-type raw-ty ctx)))
                  (xa-ffi-parse-params-loop-opts (cdr ps) (put seen pnm t) (cons (cons pnm cs) acc) ctx allow-cfn in-cfn))))
             ((xa-ffi-raw-c-fn-form-p raw-ty)
@@ -234,12 +236,15 @@
          (let* ((_ns (xa-ffi-check-c-symbol-namespace c-sym))
                 (ctx (cat "extern-c " (str aname-sym)))
                 (params (xa-ffi-parse-params-loop-opts raw-ps (map) nil ctx t nil))
-                (rty (xa-ffi-type-tok raw-ret)))
+                (cs-ret (xa-ffi-raw-c-struct-form-p raw-ret))
+                (rty (if cs-ret (xa-ffi-parse-c-struct-type raw-ret ctx) (xa-ffi-type-tok raw-ret))))
            (cond
-             ((or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-bytes-view") (equal rty "c-mut-bytes"))
+             ((and (not cs-ret) (or (equal rty "c-str") (equal rty "c-bytes") (equal rty "c-bytes-view") (equal rty "c-mut-bytes")))
               (error (cat "FFI error in " (cat ctx (cat ": " (cat rty " is param-only and disallowed as return type in v1"))))))
-             ((null (xa-ffi-ret-type-valid-p rty))
+             ((and (not cs-ret) (null (xa-ffi-ret-type-valid-p rty)))
               (error (cat "FFI error in " (cat ctx (cat ": invalid FFI return type " (str raw-ret))))))
+             ((and (xa-ffi-call-cs-p params rty) (fx> (xa-ffi-list-len params) 16))
+              (error (cat "FFI error in " (cat ctx ": c-struct call exceeds 16 C parameters"))))
              (t (xa-ffi-mk-extern (str aname-sym) c-sym params rty)))))))))
 ;; Return true when FFI return type `rty` supports a custom `:on-error` sentinel.
 (def- xa-ffi-on-error-ret-valid-p (rty)
@@ -347,6 +352,8 @@
          (error (cat "FFI error in ffi-callback " (cat (str afn-sym) ": expected -> before return type"))))
         ((xa-ffi-raw-c-fn-form-p raw-ret)
          (error (cat "FFI error in ffi-callback " (cat (str afn-sym) ": c-fn is not allowed as a return type in v2.0"))))
+        ((xa-ffi-raw-c-struct-form-p raw-ret)
+         (error (cat "FFI error in ffi-callback " (cat (str afn-sym) ": c-struct by-value is not supported in ffi-callback"))))
         (t
          (let* ((ctx (cat "ffi-callback " (str afn-sym)))
                 (params (xa-ffi-parse-params-loop-opts raw-ps (map) nil ctx nil t))
@@ -894,8 +901,9 @@
 (def- xa-ffi-extern-params-map-loop (exts tbl)
   (if (null exts)
     tbl
-    (let ((d (car exts)))
-      (xa-ffi-extern-params-map-loop (cdr exts) (put tbl (xa-ffi-ext-alien-name d) (xa-ffi-ext-params d))))))
+    (let* ((d (car exts)) (ps (xa-ffi-ext-params d))
+           (eps (if (xa-ffi-c-struct-ty-p (xa-ffi-ext-ret d)) (cons (cons " ?out" "c-ptr") ps) ps)))
+      (xa-ffi-extern-params-map-loop (cdr exts) (put tbl (xa-ffi-ext-alien-name d) eps)))))
 ;; Reject extern-c binding nm used as a value: it names a C symbol with no closure object, so it can only be called
 ;; directly (a direct call is also what lets the checker verify c-fn callback arguments).
 (def- xa-ffi-first-class-extern-err (nm ps)
@@ -1127,8 +1135,9 @@
                   (pal-imports (if (null exps) nil (xa-air-rt-pal-import-names)))
                   (_t3 (xa-ffi-validate-exports-loop exps mod isa sym-pfx
                          (xa-cmod-xcmfuns mod) ftypes stypes (xa-cmod-utbl mod) pal-imports t2))
-                  (_t3b (if (xa-ffi-exps-has-cstruct-p exps)
-                          (xa-ffi-validate-cstruct-names exps (xa-ffi-header-export-names exps (map) nil) (map)) nil))
+                  (_t3b (if (or (xa-ffi-exps-has-cstruct-p exps) (xa-ffi-exps-has-cstruct-p exts))
+                          (xa-ffi-validate-cstruct-names (xa-append-fast exts exps)
+                            (xa-ffi-header-export-names exps (map) nil) (map)) nil))
                   (_t4 (xa-ffi-validate-callbacks-loop cbs mod isa
                          (xa-cmod-xcmfuns mod) ftypes stypes (xa-cmod-utbl mod)))
                   (_t5 (if (and (null exts) (null cbs)) t (xa-ffi-check-callback-call-sites mod exts cbs))))

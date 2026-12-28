@@ -1769,7 +1769,7 @@
         "hosted fail-closed: c-struct parameters without --lib rejected" (at r2 2))
       (chk-opt-detail (not (fx= (at r3 0) 0)) "hosted fail-closed: c-struct parameters on Win64 rejected" "")
       (chk-opt-detail (not (fx= (at r4 0) 0)) "hosted fail-closed: c-struct parameters on wasm32 rejected" "")
-      (chk-opt-detail (not (fx= (at r5 0) 0)) "hosted fail-closed: c-struct in extern-c rejected" "")
+      (chk-opt-detail (fx= (at r5 0) 0) "hosted c-struct in extern-c compiles" (at r5 2))
       (chk-opt-detail (and (not (fx= (at r6 0) 0)) (s/contains (at r6 2) "unsupported c-struct field type"))
         "hosted fail-closed: malformed c-struct field type rejected" (at r6 2)))))
 
