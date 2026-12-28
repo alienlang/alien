@@ -1,0 +1,406 @@
+;;; Fourier transforms and filters with known spectra and impulse responses, for
+;;; win64_linalg_dsp_parity_test.aln. The planned real inverse, the parallel inverse in two
+;;; dimensions, parallel short-time and mel analysis, explicit filter state and padded zero-phase
+;;; filtering had no Windows coverage at all before this program.
+
+(import ld_show :as w)
+(import ml.math_pure :as mp)
+(import num.dsp :as dsp)
+(import num.dsp_filter :as df)
+(import num.fft :as fft)
+(import result :as res)
+
+;; Pi, for the reference transforms and responses written in this fixture.
+(def- pi () -> f64 3.141592653589793)
+
+;; Absolute value of a finite response lane.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Sum of squares from i, for Parseval.
+(def- energy-from ((v f64-vec) (i i64) (sum f64)) -> f64
+  (if (fx>= i (len v)) sum
+    (energy-from v (fx+ i 1) (f64+ sum (f64* (f64-vec-ref v i) (f64-vec-ref v i))))))
+
+;; Sum of lanes from i.
+(def- sum-from ((v f64-vec) (i i64) (sum f64)) -> f64
+  (if (fx>= i (len v)) sum (sum-from v (fx+ i 1) (f64+ sum (f64-vec-ref v i)))))
+
+;; True when lanes mirror each other within tol.
+(def- symmetric? ((v f64-vec) (i i64) (tol f64)) -> bool
+  (or (fx>= i (len v))
+      (and (w/close? (w/fv (list (f64-vec-ref v i))) (w/fv (list (f64-vec-ref v (fx- (fx- (len v) 1) i)))) tol)
+           (symmetric? v (fx+ i 1) tol))))
+
+;; Spectrum lanes and length.
+(def- spectrum ((c fft/ComplexVec)) -> any (list (fft/complex-vec-len c) (fft/complexvec-re c) (fft/complexvec-im c)))
+
+;; A cosine and a sine that each land in two bins, and Parseval on generated data. The cosine
+;; alone would not pin the sign, because it is even and its transform is real, so a conjugated
+;; transform would pass it; the sine puts -4i and +4i in bins 2 and 6, which conjugation swaps.
+(def- fft-cases () -> str
+  (let* ((cos8 (w/fv (list 1.0 0.0 -1.0 0.0 1.0 0.0 -1.0 0.0)))
+         (sin8 (w/fv (list 0.0 1.0 0.0 -1.0 0.0 1.0 0.0 -1.0)))
+         (f (w/must (fft/fft-real cos8))) (fs (w/must (fft/fft-real sin8)))
+         (x (w/gen 1024 61)) (g (w/must (fft/fft-real x)))
+         (time (energy-from x 0 0.0))
+         (freq (f64/ (f64+ (energy-from (fft/complexvec-re g) 0 0.0) (energy-from (fft/complexvec-im g) 0 0.0)) 1024.0)))
+    (cat (w/holds "cosine lands in two bins"
+           (and (w/close? (fft/complexvec-re f) (w/fv (list 0.0 0.0 4.0 0.0 0.0 0.0 4.0 0.0)) 1.0e-13)
+                (w/close? (fft/complexvec-im f) (f64-vec-make 8 0.0) 1.0e-13))
+           (spectrum f))
+      (w/holds "sine pins the sign"
+        (and (w/close? (fft/complexvec-re fs) (f64-vec-make 8 0.0) 1.0e-13)
+             (w/close? (fft/complexvec-im fs) (w/fv (list 0.0 0.0 -4.0 0.0 0.0 0.0 4.0 0.0)) 1.0e-13))
+        (spectrum fs))
+      (w/holds "parseval holds"
+        (w/close? (w/fv (list freq)) (w/fv (list time)) (f64* time 1.0e-12))
+        (list time freq (w/digest (fft/complexvec-re g)) (w/digest (fft/complexvec-im g)))))))
+
+;; Prime and composite lengths through the chirp transform, back to the samples they came from.
+(def- round-cases () -> str
+  (let* ((x (w/gen 127 67)) (y (w/gen 360 71))
+         (a (w/must (fft/irfft (w/must (fft/rfft x)) 127)))
+         (b (w/must (fft/ifft (w/must (fft/fft (w/must (fft/complex-vec-new y (w/gen 360 73)))))))))
+    (w/holds "prime and composite round trips"
+      (and (w/close? a x 1.0e-12) (w/close? (fft/complexvec-re b) y 1.0e-12)
+           (w/close? (fft/complexvec-im b) (w/gen 360 73) 1.0e-12))
+      (list a (w/digest (fft/complexvec-re b)) (w/digest (fft/complexvec-im b))))))
+
+;; The planned real inverse at even and odd lengths. An even plan is half the length and an odd
+;; one isn't, and both have to give the samples back.
+(def- planned-cases () -> str
+  (let* ((x (w/gen 512 79)) (o (w/gen 129 83))
+         (a (w/must (fft/irfft-with-plan (w/must (fft/rfft x)) 512 (w/must (fft/fft-plan-create 256)))))
+         (b (w/must (fft/irfft-with-plan (w/must (fft/rfft o)) 129 (w/must (fft/fft-plan-create 129))))))
+    (w/holds "planned real inverse even and odd"
+      (and (w/close? a x 1.0e-12) (w/close? b o 1.0e-12) (fft/fftplan-p (w/must (fft/fft-plan-create 256))))
+      (list (w/digest a) b))))
+
+;; Two dimensions, serial and parallel, with the parallel inverse recovering the serial input.
+;; The size is the one the older suite found the pool needs before it splits the work.
+(def- two-d-cases () -> str
+  (let* ((re (w/gen 65536 89)) (im (w/gen 65536 97))
+         (m (w/must (fft/complex-matrix-new 256 256 re im))) (f (w/must (fft/fft2-par m)))
+         (back (w/must (fft/ifft2-par f))) (serial (w/must (fft/ifft2 f))))
+    (w/holds "parallel inverse in two dimensions"
+      (and (w/close? (fft/complexmatrix-re back) re 1.0e-11) (w/close? (fft/complexmatrix-im back) im 1.0e-11)
+           (w/same? (list (w/digest (fft/complexmatrix-re back)) (w/digest (fft/complexmatrix-im back)))
+                    (list (w/digest (fft/complexmatrix-re serial)) (w/digest (fft/complexmatrix-im serial)))))
+      (list (w/digest (fft/complexmatrix-re f)) (w/digest (fft/complexmatrix-im f))
+        (w/digest (fft/complexmatrix-re back)) (w/max-diff (fft/complexmatrix-re back) re)))))
+
+;; Linear, circular and correlation answers worked out by hand, plus the FFT convolution of
+;; generated data against the direct one.
+(def- convolution-cases () -> str
+  (let* ((x (w/gen 517 101)) (h (w/gen 131 103))
+         (fast (w/must (dsp/dsp-fft-convolve x h))) (direct (w/must (dsp/dsp-convolve-direct x h))))
+    (w/holds "convolutions and correlation"
+      (and (w/close? (w/must (fft/convolve (w/fv (list 1.0 2.0 3.0)) (w/fv (list 4.0 5.0))))
+                     (w/fv (list 4.0 13.0 22.0 15.0)) 1.0e-12)
+           (w/close? (w/must (fft/convolve-circular (w/fv (list 1.0 2.0 3.0)) (w/fv (list 4.0 5.0 6.0))))
+                     (w/fv (list 31.0 31.0 28.0)) 1.0e-12)
+           (w/close? (w/must (fft/correlate (w/fv (list 1.0 2.0 3.0)) (w/fv (list 4.0 5.0))))
+                     (w/fv (list 5.0 14.0 23.0 12.0)) 1.0e-12)
+           (w/close? fast direct 1.0e-12))
+      (list (fft/convolve (w/fv (list 1.0 2.0 3.0)) (w/fv (list 4.0 5.0)))
+        (fft/convolve-circular (w/fv (list 1.0 2.0 3.0)) (w/fv (list 4.0 5.0 6.0)))
+        (fft/correlate (w/fv (list 1.0 2.0 3.0)) (w/fv (list 4.0 5.0))) (w/digest fast)))))
+
+;; Windows at lengths where the defining cosines are exact, and the periodic Hann sum.
+(def- window-cases () -> str
+  (let* ((hann (w/must (fft/window-hann 5))) (per (w/must (fft/window-hann-periodic 256)))
+         (ham (w/must (fft/window-hamming 5))) (blk (w/must (fft/window-blackman 5)))
+         (kai (w/must (fft/window-kaiser 9 0.0))))
+    (w/holds "window shapes"
+      (and (w/close? hann (w/fv (list 0.0 0.5 1.0 0.5 0.0)) 1.0e-14)
+           (w/close? ham (w/fv (list 0.08 0.54 1.0 0.54 0.08)) 1.0e-14)
+           (w/close? blk (w/fv (list 0.0 0.34 1.0 0.34 0.0)) 1.0e-14)
+           (w/close? kai (f64-vec-make 9 1.0) 1.0e-14)
+           (w/close? (w/fv (list (sum-from per 0 0.0))) (w/fv (list 128.0)) 1.0e-11))
+      (list hann ham blk kai (w/digest per) (sum-from per 0 0.0)))))
+
+;; Normalized sinc, sin(pi x) / (pi x), with the removable point at zero.
+(def- sinc ((x f64)) -> f64
+  (if (f64= x 0.0) 1.0 (let ((px (f64* (pi) x))) (f64/ (mp/sin px) px))))
+
+;; Unnormalized windowed-sinc tap k of the 129-tap Hamming lowpass at 4 kHz and 48 kHz: the
+;; cutoff is a sixth of Nyquist, the center is lane 64, and the window is 0.54 - 0.46 cos.
+(def- fir-tap ((k i64)) -> f64
+  (let* ((m (f64 (fx- k 64))) (r (f64/ 4000.0 24000.0)))
+    (f64* (f64* r (sinc (f64* r m)))
+          (f64- 0.54 (f64* 0.46 (mp/cos (f64/ (f64* (f64* 2.0 (pi)) (f64 k)) 128.0)))))))
+
+;; Taps from k, before normalization.
+(def- fir-taps-into ((k i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= k (len out)) out (fir-taps-into (fx+ k 1) (f64-vec-set out k (fir-tap k)))))
+
+;; Lanes from i of v divided by d.
+(def- scaled-into ((v f64-vec) (d f64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i (len out)) out (scaled-into v d (fx+ i 1) (f64-vec-set out i (f64/ (f64-vec-ref v i) d)))))
+
+;; The reference taps, scaled to unit gain at zero frequency as the design promises.
+(def- fir-reference-taps () -> f64-vec
+  (let ((h (fir-taps-into 0 (f64-vec-make 129 0.0))))
+    (scaled-into h (sum-from h 0 0.0) 0 (f64-vec-make 129 0.0))))
+
+;; Zero-phase response of symmetric lanes h at f Hz, summed from k: their cosine transform
+;; around lane center, which is real because the lanes mirror around it. The FIR taps center on
+;; lane 64 and the zero-phase impulse below on lane 256, both at 48 kHz.
+(def- centered-response-from ((h f64-vec) (center i64) (f f64) (k i64) (sum f64)) -> f64
+  (if (fx>= k (len h)) sum
+    (centered-response-from h center f (fx+ k 1)
+      (f64+ sum (f64* (f64-vec-ref h k)
+                      (mp/cos (f64/ (f64* (f64* (f64* 2.0 (pi)) f) (f64 (fx- k center))) 48000.0)))))))
+
+;; One causal output sample by direct convolution, over taps from k. Samples before the
+;; signal starts are the zero state, so the sum stops at the first sample.
+(def- naive-fir-sample ((h f64-vec) (x f64-vec) (n i64) (k i64) (sum f64)) -> f64
+  (if (or (fx>= k (len h)) (fx> k n)) sum
+    (naive-fir-sample h x n (fx+ k 1) (f64+ sum (f64* (f64-vec-ref h k) (f64-vec-ref x (fx- n k)))))))
+
+;; Direct-convolution output samples from n.
+(def- naive-fir-into ((h f64-vec) (x f64-vec) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= n (len out)) out
+    (naive-fir-into h x (fx+ n 1) (f64-vec-set out n (naive-fir-sample h x n 0 0.0)))))
+
+;; Magnitude response of second-order sections from s, at angular frequency w. Each section
+;; contributes the magnitude of its numerator over its denominator on the unit circle.
+(def- sos-gain-from ((c f64-vec) (s i64) (n i64) (w f64) (acc f64)) -> f64
+  (if (fx>= s n) acc
+    (let* ((o (fx* s 6)) (cw (mp/cos w)) (sw (mp/sin w)) (c2 (mp/cos (f64* 2.0 w))) (s2 (mp/sin (f64* 2.0 w)))
+           (nr (f64+ (f64+ (f64-vec-ref c o) (f64* (f64-vec-ref c (fx+ o 1)) cw)) (f64* (f64-vec-ref c (fx+ o 2)) c2)))
+           (ni (f64- 0.0 (f64+ (f64* (f64-vec-ref c (fx+ o 1)) sw) (f64* (f64-vec-ref c (fx+ o 2)) s2))))
+           (dr (f64+ (f64+ (f64-vec-ref c (fx+ o 3)) (f64* (f64-vec-ref c (fx+ o 4)) cw)) (f64* (f64-vec-ref c (fx+ o 5)) c2)))
+           (di (f64- 0.0 (f64+ (f64* (f64-vec-ref c (fx+ o 4)) sw) (f64* (f64-vec-ref c (fx+ o 5)) s2)))))
+      (sos-gain-from c (fx+ s 1) n w
+        (f64* acc (f64/ (f64sqrt (f64+ (f64* nr nr) (f64* ni ni)))
+                        (f64sqrt (f64+ (f64* dr dr) (f64* di di)))))))))
+
+;; Tangent through the sine and cosine the fixture already trusts.
+(def- ftan ((x f64)) -> f64 (f64/ (mp/sin x) (mp/cos x)))
+
+;; Exact magnitude of a fourth-order Butterworth lowpass at 1 kHz and 48 kHz. The bilinear
+;; transform prewarps both frequencies, so the squared gain is 1 / (1 + q^8) with q the ratio
+;; of tangents, and at the cutoff itself the gain is one over the square root of two.
+(def- butter-theory ((f f64)) -> f64
+  (let* ((q (f64/ (ftan (f64/ (f64* (pi) f) 48000.0)) (ftan (f64/ (pi) 48.0))))
+         (q2 (f64* q q)) (q4 (f64* q2 q2)))
+    (f64/ 1.0 (f64sqrt (f64+ 1.0 (f64* q4 q4))))))
+
+;; A designed lowpass: symmetric taps with unit direct-current gain, and filtering that delays
+;; an impulse by exactly one sample when the taps say so.
+(def- fir-cases () -> str
+  (let* ((h (w/must (dsp/dsp-firwin 129 (list 4000.0) 48000.0 'hamming 0.0 t)))
+         (x (w/gen 4099 107)) (y (w/must (dsp/dsp-fir-filter h x)))
+         (want (naive-fir-into h x 0 (f64-vec-make (len x) 0.0)))
+         (gains (w/fv (list (centered-response-from h 64 1000.0 0 0.0) (centered-response-from h 64 4000.0 0 0.0)
+                            (centered-response-from h 64 6000.0 0 0.0) (centered-response-from h 64 12000.0 0 0.0))))
+         (delay (w/must (dsp/dsp-fir-filter (w/fv (list 0.0 1.0)) (w/fv (list 3.0 1.0 4.0 1.0 5.0))))))
+    (w/holds "fir design and delay"
+      (and (symmetric? h 0 1.0e-15)
+           ;; Every tap against the windowed sinc above, then the response those taps make:
+           ;; near one in the passband, a half at the 4 kHz cutoff, and under a thousandth
+           ;; through the stopband. The printed gains are the independently known ones.
+           (w/close? h (fir-reference-taps) 1.0e-12)
+           (w/close? gains (w/fv (list 0.998204571927152 0.4994965595300888 -0.00015828025783216277 0.000224714989307695)) 1.0e-11)
+           (f64< (fabs (f64-vec-ref gains 2)) 0.001) (f64< (fabs (f64-vec-ref gains 3)) 0.001)
+           (w/close? (w/fv (list (sum-from h 0 0.0))) (w/fv (list 1.0)) 1.0e-12)
+           ;; All 4,099 output samples against direct convolution, plus their sum, so one
+           ;; wrong interior sample cannot hide in a digest only the targets compare.
+           (w/close? y want 1.0e-12)
+           (w/close? (w/fv (list (sum-from y 0 0.0))) (w/fv (list (sum-from want 0 0.0))) 1.0e-10)
+           (w/same? delay (w/fv (list 0.0 3.0 1.0 4.0 1.0)))
+           (fx= (len y) (len x)))
+      (list h gains delay (w/digest y) (sum-from y 0 0.0) (w/max-diff y want)))))
+
+;; One recursive section, y[n] = x[n] + y[n-1]/2. Its impulse response is the powers of a half,
+;; and starting it from the steady state has to leave a constant where it was.
+(def- iir-cases () -> str
+  (let* ((s (w/must (dsp/dsp-sos-new (w/fv (list 1.0 0.0 0.0 1.0 -0.5 0.0)))))
+         (imp (w/must (dsp/dsp-sos-filter s (w/fv (list 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))))
+         (zi (dsp/dsp-sos-zi s))
+         (steady (w/must (df/dsp-sos-filter-zi s (f64-vec-make 16 2.0) (f64-vec-scale zi 2.0)))))
+    (w/holds "recursive impulse and steady state"
+      (and (w/same? imp (w/fv (list 1.0 0.5 0.25 0.125 0.0625 0.03125 0.015625 0.0078125)))
+           (w/close? steady (f64-vec-make 16 4.0) 1.0e-13) (dsp/dsp-sos-stable-p s))
+      (list imp zi steady))))
+
+;; Zero-phase filtering with explicit padding, on a Butterworth design whose coefficients are
+;; judged before they filter anything. A constant stays constant and an impulse stays symmetric
+;; even when the filtering does nothing at all, so neither shape check stands alone. The response
+;; of the sections is compared with the exact bilinear formula at the cutoff and on both sides of
+;; it, as ratios because the stopband gain is about 2e-5, and the cosine transform of the impulse
+;; output itself is judged below.
+(def- filtfilt-cases () -> str
+  (let* ((s (w/must (dsp/dsp-butter-sos 4 1000.0 48000.0 'lowpass)))
+         (coefs (dsp/dsp-sos-coefs s)) (sections (dsp/dsp-sos-sections s))
+         (gain (lambda ((f f64)) -> f64 (sos-gain-from coefs 0 sections (f64/ (f64* (f64* 2.0 (pi)) f) 48000.0) 1.0)))
+         (flat (w/must (df/dsp-sos-filtfilt-pad s (f64-vec-make 512 3.0) 37)))
+         (imp (f64-vec-set (f64-vec-make 513 0.0) 256 1.0))
+         (y (w/must (df/dsp-sos-filtfilt-pad s imp 200)))
+         (response (lambda ((f f64)) -> f64 (centered-response-from y 256 f 0 0.0))))
+    (w/holds "padded zero phase filtering"
+      (and (w/close? (w/fv (list (f64/ (gain 0.0) (butter-theory 0.0)) (f64/ (gain 250.0) (butter-theory 250.0))
+                                 (f64/ (gain 500.0) (butter-theory 500.0)) (f64/ (gain 1000.0) (butter-theory 1000.0))
+                                 (f64/ (gain 2000.0) (butter-theory 2000.0)) (f64/ (gain 4000.0) (butter-theory 4000.0))
+                                 (f64/ (gain 12000.0) (butter-theory 12000.0))))
+                     (f64-vec-make 7 1.0) 1.0e-9)
+           (w/close? (w/fv (list (gain 1000.0))) (w/fv (list 0.7071067811865475)) 1.0e-12)
+           ;; Filtering forward and then backward applies the magnitude twice while the phases
+           ;; cancel, so the output answers the squared gain: one at zero frequency, 0.5 at the
+           ;; 1 kHz cutoff and 1.2818e-5 at 4 kHz, where an unfiltered impulse answers one at
+           ;; every frequency. The 513 samples truncate the tails of the true impulse response,
+           ;; which moves the first sums by about a millionth and the 4 kHz sum by about 0.3 per
+           ;; cent, so that one is judged as a ratio rather than with a tolerance the passband
+           ;; would need.
+           (w/close? (w/fv (list (response 0.0) (response 500.0) (response 1000.0) (response 2000.0)))
+                     (w/fv (list 1.0 0.9961420562008405 0.5 0.0037598134370437973)) 1.0e-5)
+           (w/close? (w/fv (list (f64/ (response 4000.0) 1.2817693227755574e-05))) (w/fv (list 1.0)) 0.01)
+           (w/close? flat (f64-vec-make 512 3.0) 1.0e-10) (symmetric? y 0 1.0e-12))
+      (list coefs (list (gain 250.0) (gain 1000.0) (gain 4000.0) (gain 12000.0))
+        (list (response 0.0) (response 500.0) (response 1000.0) (response 2000.0) (response 4000.0))
+        (w/digest flat) y))))
+
+;; Short-time analysis in parallel and its inverse at a requested length. 66,048 samples give
+;; 513 frames of 512, for a work size of 262,656. That sits one frame past the threshold rather
+;; than at the first parallel size, because the route delegates to the serial one only below
+;; 262,144, so 512 frames and 262,144 itself already run in parallel. The window is periodic
+;; Hann at a quarter hop, so the overlap-add is exact away from the edges.
+(def- stft-cases () -> str
+  (let* ((x (w/gen 66048 109)) (win (w/must (fft/window-hann-periodic 512)))
+         (a (w/must (fft/stft x 512 128 win))) (b (w/must (fft/stft-par x 512 128 win)))
+         (back (w/must (fft/istft-opts b 512 128 win nil 66048))))
+    (w/holds "parallel short time and inverse length"
+      (and (fx= (fft/stftresult-frames b) 513)
+           (fx= (fft/stftresult-frames a) (fft/stftresult-frames b))
+           (w/same? (list (w/digest (fft/stftresult-re a)) (w/digest (fft/stftresult-im a)))
+                    (list (w/digest (fft/stftresult-re b)) (w/digest (fft/stftresult-im b))))
+           (fx= (len back) 66048)
+           (w/close? (slice back 512 65536) (slice x 512 65536) 1.0e-11))
+      (list (fft/stftresult-frames b) (fft/stftresult-bins b) (w/digest (fft/stftresult-re b))
+        (w/digest (fft/stftresult-im b)) (w/digest back) (w/max-diff (slice back 512 65536) (slice x 512 65536))))))
+
+;; Lanes [a, b) of v.
+(def- slice ((v f64-vec) (a i64) (b i64)) -> f64-vec (slice-into v a b (f64-vec-make (fx- b a) 0.0) 0))
+
+;; Lanes from i of a slice.
+(def- slice-into ((v f64-vec) (a i64) (b i64) (out !f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i (len out)) out (slice-into v a b (f64-vec-set out i (f64-vec-ref v (fx+ a i))) (fx+ i 1))))
+
+;; Slaney filterbank for the reference mel case, as four rows of nine bin weights. At 3.2 kHz
+;; with a 32-point transform the bins are 100 Hz apart, and four bands from 0 to 800 Hz stay in
+;; the linear part of the Slaney scale, so the band edges are 0, 160, 320, 480, 640 and 800 Hz.
+;; Each triangle takes its area factor 2/320, and bins above 800 Hz belong to no band.
+(def- mel-reference-weights () -> f64-vec
+  (w/fv (list 0.0 0.00390625 0.0046875 0.00078125 0.0 0.0 0.0 0.0 0.0
+              0.0 0.0 0.0015625 0.00546875 0.003125 0.0 0.0 0.0 0.0
+              0.0 0.0 0.0 0.0 0.003125 0.00546875 0.0015625 0.0 0.0
+              0.0 0.0 0.0 0.0 0.0 0.00078125 0.0046875 0.00390625 0.0)))
+
+;; The same four bands spanning 0 to 3,200 Hz, as four rows of seventeen bin weights. At 6.4 kHz
+;; the bins are 200 Hz apart and the evenly spaced mel points land at 0, 425.5749312358891,
+;; 851.1498624717782, 1330.2671960711464, 2063.214731293781 and 3,200 Hz. Only the first three lie
+;; in the linear part of the Slaney scale, while the rest come from its logarithmic branch above
+;; 1 kHz, so a fault in that branch moves these bands even though the 800 Hz case can't see it.
+;; Each triangle takes the area factor 2 / (f2 - f0) of its own edges.
+(def- mel-high-reference-weights () -> f64-vec
+  (w/fv (list 0.0 0.0011042767295704617 0.0022085534591409235 0.0013866947438120323 0.0002824180142415706
+              0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+              0.0 0.0 0.0 0.0009060704853747361 0.001944992805193441 0.0015238866863241981 0.0006010661916142594
+              0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+              0.0 0.0 0.0 0.0 0.0 0.0005126388185815112 0.0012014374009601343 0.001493088008620893
+              0.0010428302148266513 0.0005925724210324095 0.000142314627238168 0.0 0.0 0.0 0.0 0.0 0.0
+              0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.00010176880797693539 0.00039365097029688787
+              0.0006855331326168404 0.0009774152949367928 0.0009409618392193885 0.0007527694713755109
+              0.0005645771035316332 0.0003763847356877556 0.00018819236784387806 0.0)))
+
+;; Windowed sample j of centered frame f. Centering pads sixteen zeros on each side and the hop
+;; is eight, so the frame reads the signal from 8f - 16, under a periodic Hann window.
+(def- mel-sample ((x f64-vec) (f i64) (j i64)) -> f64
+  (let ((i (fx+ (fx- (fx* 8 f) 16) j)))
+    (if (or (fx< i 0) (fx>= i (len x))) 0.0
+      (f64* (f64-vec-ref x i) (f64- 0.5 (f64* 0.5 (mp/cos (f64/ (f64* (f64* 2.0 (pi)) (f64 j)) 32.0))))))))
+
+;; Direct discrete transform of frame f at bin k, from sample j, ending in the bin power.
+(def- mel-power-from ((x f64-vec) (f i64) (k i64) (j i64) (re f64) (im f64)) -> f64
+  (if (fx>= j 32) (f64+ (f64* re re) (f64* im im))
+    (let* ((v (mel-sample x f j))
+           (ang (f64/ (f64* (f64* (f64* 2.0 (pi)) (f64 k)) (f64 j)) 32.0)))
+      (mel-power-from x f k (fx+ j 1) (f64+ re (f64* v (mp/cos ang))) (f64- im (f64* v (mp/sin ang)))))))
+
+;; Band b of frame f, summed over the bins of its weights row from k. A bin no band uses
+;; costs no transform.
+(def- mel-lane-from ((x f64-vec) (weights f64-vec) (bins i64) (f i64) (b i64) (k i64) (sum f64)) -> f64
+  (if (fx>= k bins) sum
+    (let ((weight (f64-vec-ref weights (fx+ (fx* bins b) k))))
+      (mel-lane-from x weights bins f b (fx+ k 1)
+        (if (f64= weight 0.0) sum (f64+ sum (f64* weight (mel-power-from x f k 0 0.0 0.0))))))))
+
+;; Reference mel lanes from t, in frame-major order with four bands to a frame.
+(def- mel-reference-into ((x f64-vec) (weights f64-vec) (bins i64) (t i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= t (len out)) out
+    (mel-reference-into x weights bins (fx+ t 1)
+      (f64-vec-set out t (mel-lane-from x weights bins (/ t 4) (fxmod t 4) 0 0.0)))))
+
+;; The parallel mel spectrogram against the serial one, and silence, which must stay silent.
+(def- mel-cases () -> str
+  (let* ((x (w/must (dsp/dsp-osc-sine 440.0 16000.0 16000 0.0)))
+         (a (w/must (dsp/dsp-mel-spectrogram x 16000.0 512 160 40 20.0 8000.0 nil)))
+         (b (w/must (dsp/dsp-mel-spectrogram-par x 16000.0 512 160 40 20.0 8000.0 nil 4)))
+         ;; 512 samples at a hop of eight make 65 centered frames, enough for four workers,
+         ;; and the direct transform above judges every lane of both routes. It does so for the
+         ;; bands below 800 Hz and again for the same framing with bands to 3,200 Hz, because
+         ;; only the second filterbank crosses 1 kHz and reaches the logarithmic mel branch.
+         (g (w/gen 512 139))
+         (known (w/must (dsp/dsp-mel-spectrogram-par g 3200.0 32 8 4 0.0 800.0 nil 4)))
+         (serial (w/must (dsp/dsp-mel-spectrogram g 3200.0 32 8 4 0.0 800.0 nil)))
+         (want (mel-reference-into g (mel-reference-weights) 9 0 (f64-vec-make 260 0.0)))
+         (high (w/must (dsp/dsp-mel-spectrogram-par g 6400.0 32 8 4 0.0 3200.0 nil 4)))
+         (high-serial (w/must (dsp/dsp-mel-spectrogram g 6400.0 32 8 4 0.0 3200.0 nil)))
+         (want-high (mel-reference-into g (mel-high-reference-weights) 17 0 (f64-vec-make 260 0.0)))
+         (q (w/must (dsp/dsp-mel-spectrogram-par (f64-vec-make 4000 0.0) 16000.0 512 160 40 20.0 8000.0 nil 4))))
+    (w/holds "parallel mel and silence"
+      (and (fx= (dsp/dsp-frames-rows a) (dsp/dsp-frames-rows b)) (fx= (dsp/dsp-frames-cols b) 40)
+           (w/same? (w/digest (dsp/dsp-frames-data a)) (w/digest (dsp/dsp-frames-data b)))
+           (fx= (dsp/dsp-frames-rows known) 65) (fx= (dsp/dsp-frames-cols known) 4)
+           (w/close? (dsp/dsp-frames-data known) want 1.0e-11)
+           (w/close? (dsp/dsp-frames-data serial) want 1.0e-11)
+           (fx= (dsp/dsp-frames-rows high) 65) (fx= (dsp/dsp-frames-cols high) 4)
+           (w/close? (dsp/dsp-frames-data high) want-high 1.0e-11)
+           (w/close? (dsp/dsp-frames-data high-serial) want-high 1.0e-11)
+           ;; Silence still has its 26 frames, and the digest of its lanes equals the digest
+           ;; of positive zeros, which a tolerance check could not say about -0.0.
+           (fx> (dsp/dsp-frames-rows q) 0) (fx= (dsp/dsp-frames-rows q) 26) (fx= (dsp/dsp-frames-cols q) 40)
+           (w/same? (w/digest (dsp/dsp-frames-data q)) (w/digest (f64-vec-make 1040 0.0)))
+           (f64> (energy-from (dsp/dsp-frames-data b) 0 0.0) 0.0))
+      (list (dsp/dsp-frames-rows b) (dsp/dsp-frames-cols b) (w/digest (dsp/dsp-frames-data b))
+        (dsp/dsp-frames-data known) (w/max-diff (dsp/dsp-frames-data known) want)
+        (dsp/dsp-frames-data high) (w/max-diff (dsp/dsp-frames-data high) want-high)
+        (dsp/dsp-frames-rows q) (w/digest (dsp/dsp-frames-data q))))))
+
+;; Refusals with their whole messages, including the plan and state shapes this program adds.
+(def- refusals () -> str
+  (let* ((s (w/must (dsp/dsp-sos-new (w/fv (list 1.0 0.0 0.0 1.0 -0.5 0.0)))))
+         (win (w/must (fft/window-hann-periodic 64)))
+         (spec (w/must (fft/stft (w/gen 512 113) 64 16 win))))
+    (w/check "signal refusals"
+      (list (w/err-of (fft/fft-real (f64-vec-make 0 0.0)))
+        (w/err-of (fft/fft-real (w/fv (list 1.0 (w/nan)))))
+        (w/err-of (fft/fft-real (w/fv (list 1.0 (w/inf)))))
+        (w/err-of (fft/convolve-circular (w/fv (list 1.0 2.0)) (w/fv (list 1.0))))
+        (w/err-of (fft/irfft-with-plan (w/must (fft/rfft (w/gen 64 127))) 64 (w/must (fft/fft-plan-create 64))))
+        (w/err-of (fft/istft-opts spec 64 16 win nil 99999))
+        (w/err-of (fft/istft-opts spec 64 16 (f64-vec-make 32 1.0) nil 0))
+        (w/err-of (df/dsp-sos-filter-zi s (w/fv (list 1.0 2.0)) (w/fv (list 0.0))))
+        (w/err-of (df/dsp-sos-filtfilt-pad s (w/gen 64 131) 64))
+        (w/err-of (fft/window-kaiser 8 (w/nan))))
+      (list "fft: input must be non-empty" "fft: input contains non-finite values"
+        "fft: input contains non-finite values" "fft: circular convolution requires equal lengths"
+        "fft: irfft even-length plan must have length n/2" "fft: istft requested length exceeds available frames"
+        "fft: istft window length must match win-size" "dsp: zi must hold 2 states per section"
+        "dsp: filtfilt needs 0 <= padlen < signal length" "fft: kaiser beta must be finite"))))
+
+;; Print every checked case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (fft-cases) (round-cases) (planned-cases) (two-d-cases) (convolution-cases)
+              (window-cases) (fir-cases) (iir-cases) (filtfilt-cases) (stft-cases) (mel-cases) (refusals))))

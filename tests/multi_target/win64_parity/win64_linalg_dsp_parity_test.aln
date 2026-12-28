@@ -1,0 +1,76 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_linalg_dsp_parity_test.aln -- linear algebra, signal
+;;; processing, statistics and geometry answer known questions on Linux and Windows x64
+;;; The older numerical and geometry suites print broad generated transcripts, and a fault both
+;;; targets share would print the same wrong bytes twice in most of those lines. This suite takes
+;;; the other half of the job. Every named claim carries an independently known answer: products
+;;; against a naive reference written in the fixture, factorizations judged by reconstruction,
+;;; residuals and orthonormal factors, a sine that pins the transform sign beside Parseval,
+;;; filter taps, responses and every filtered sample against their closed forms, a direct
+;;; transform behind the mel bands and a direct sinc product behind every resampled pixel,
+;;; variance that survives a shift of a billion, compensated sums that keep lanes a plain sum
+;;; cancels away, and collision normals at coordinates whose squares overflow. Parallel cases
+;;; are sized above the work where those routes stop delegating to the serial ones, and tails
+;;; are judged as ratios, because an absolute tolerance would accept almost anything at 1e-23.
+;;; It also calls
+;;; the entry points no Windows suite had reached, among them exact rational matrix operations,
+;;; the planned real inverse transform, the parallel inverse in two dimensions, parallel
+;;; short-time and mel analysis, explicit filter state and padded zero-phase filtering, the small
+;;; distribution tails, explicit vision limits and flat exact vector search.
+;;; Alien has no quaternion, slerp, convex-hull or standalone Kahan module. The fixtures cover
+;;; the camera, collision and affine geometry that exists and the Neumaier accumulator the query
+;;; engine ships, rather than inventing a module to test. Each output on Linux at -O1 is compared
+;;; byte for byte with Linux at -O2 and with a stock Windows program at -O1 and -O2, so the XMM
+;;; callee-save convention, the vectorized and fused multiply-add paths and the IEEE-754 rounding
+;;; all have to agree, signed zeros, subnormals and refusal text included. Only Linux has worker
+;;; threads, so a parallel entry point runs its parts in the caller on Windows and still has to
+;;; give the same bits.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_linalg_dsp_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
+;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
+;;; objects are always compiled and checked.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite, slowest compile first.
+(def- programs () -> (list str) (list "signal" "stats" "linalg" "geometry"))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_linalg_dsp_parity")
+
+;; Negative control: the comparison must refuse damaged copies of the output of each build.
+(def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") "")))
+      (check-damage (tally3-check st (cat (h/label b) " fails when its output is changed") (h/tampered-ok out)) env (cdr bs)))))
+
+;; The same control through same? itself, which is the comparison the suite actually trusts.
+;; tampered-ok only reaches same-bytes?, so a same? that swallowed a difference while printing
+;; it would otherwise go unseen. It prints the difference it found, which is why this runs on
+;; the references rather than on every build.
+(def- check-same-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") "")))
+      ;; The harness control checks the length before it reads any byte, so an empty or cut
+      ;; output is a counted failure here rather than a crash while building a damaged copy.
+      (check-same-damage
+        (tally3-check st (cat (h/label b) " same? refuses a changed and a cut output") (h/tampering-refused? out))
+        env (cdr bs)))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow. When a tool is
+;; missing, the harness counts the skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil)) (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t))
+         (wins (append w1 w2)) (all (append w2 l2 w1 l1)) (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (ref (h/references st1 env l1 (map)))
+         (st2 (check-same-damage (check-damage (h/check-outputs (car ref) env l2 nil nil (cdr ref)) env (append l1 l2)) env l1)))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (check-damage (h/check-outputs st3 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref)) env wins))))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_linalg_dsp_parity" (cdr (sys-argv)) 520 suite))

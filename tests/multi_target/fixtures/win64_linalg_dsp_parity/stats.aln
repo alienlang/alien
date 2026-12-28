@@ -1,0 +1,269 @@
+;;; Statistics and compensated summation where cancellation decides the answer, for
+;;; win64_linalg_dsp_parity_test.aln. Alien has no standalone Kahan module, so the compensated
+;;; sum under test is the Neumaier accumulator the query engine really ships.
+
+(import db.aql :as aql)
+(import db.types :as dbt)
+(import ld_show :as w)
+(import result :as res)
+(import stats.core :as s)
+(import stats.dist :as d)
+
+;; Count and central moments.
+(def- moments ((m s/Moments)) -> any
+  (list (s/moments-count m) (s/moments-mean m) (s/moments-m2 m) (s/moments-m3 m) (s/moments-m4 m)))
+
+;; Samples shifted far from zero. The textbook sum-of-squares formula loses every digit of the
+;; variance here, while Welford and the merged accumulators keep it, and both routes have to agree.
+(def- welford-cases () -> str
+  (let* ((base 1000000000.0)
+         (x (w/fv (list (f64+ base 1.0) (f64+ base 2.0) (f64+ base 3.0) (f64+ base 4.0) (f64+ base 5.0))))
+         (m (w/must (s/summarize x)))
+         (merged (w/must (s/merge-moments (w/must (s/summarize (w/fv (list (f64+ base 1.0) (f64+ base 2.0)))))
+                                           (w/must (s/summarize (w/fv (list (f64+ base 3.0) (f64+ base 4.0) (f64+ base 5.0))))))))
+         (plain (w/must (s/summarize (w/fv (list 1.0 2.0 3.0 4.0 5.0))))))
+    (w/holds "welford survives a large shift"
+      (and (w/close? (w/fv (list (s/moments-m2 m) (s/moments-m3 m) (s/moments-m4 m)
+                                 (w/must (s/variance x 0)) (w/must (s/variance x 1))))
+                     (w/fv (list 10.0 0.0 34.0 2.0 2.5)) 1.0e-12)
+           (w/close? (w/fv (list (s/moments-mean merged) (s/moments-m2 merged) (s/moments-m4 merged)))
+                     (w/fv (list 1000000003.0 10.0 34.0)) 1.0e-12)
+           (w/close? (w/fv (list (s/moments-m2 plain))) (w/fv (list 10.0)) 1.0e-14))
+      (list (moments m) (moments merged) (s/variance x 0) (s/variance x 1) (s/stddev x 1)))))
+
+;; Fold reals into the query engine's compensated aggregate.
+(def- agg-of ((xs (list f64)) (a aql/AqlAgg)) -> aql/AqlAgg
+  (if (null xs) a
+    (match (aql/aql-agg-step a (dbt/DbReal (car xs)))
+      ((res/Ok b) (agg-of (cdr xs) b))
+      ((res/Err _) (error "aggregate refused")))))
+
+;; Real payload of an aggregate result.
+(def- agg-real ((r (res/Result dbt/DbVal dbt/DbErr))) -> f64
+  (match r ((res/Ok v) (match v ((dbt/DbReal x) x) (_ (error "not real")))) ((res/Err _) (error "aggregate error"))))
+
+;; Catastrophic cancellation in both orders, and across a merge of partial aggregates. A plain
+;; running sum answers zero or one where the compensated one answers two.
+(def- neumaier-cases () -> str
+  (let* ((a (agg-of (list 1.0e16 1.0 1.0 -1.0e16) (aql/aql-agg-empty)))
+         (b (agg-of (list 1.0 1.0e16 -1.0e16 1.0) (aql/aql-agg-empty)))
+         (c (match (aql/aql-agg-merge (agg-of (list 1.0e16 1.0) (aql/aql-agg-empty))
+                                      (agg-of (list 1.0 -1.0e16) (aql/aql-agg-empty)))
+              ((res/Ok v) v) ((res/Err _) (error "merge refused"))))
+         (many (agg-of (list 1.0e16 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5 -1.0e16) (aql/aql-agg-empty))))
+    (w/check "neumaier keeps cancelled lanes"
+      (list (agg-real (aql/aql-agg-sum a)) (agg-real (aql/aql-agg-sum b)) (agg-real (aql/aql-agg-sum c))
+        (agg-real (aql/aql-agg-sum many)) (agg-real (aql/aql-agg-avg a)) (aql/aqlagg-count a))
+      (list 2.0 2.0 2.0 4.0 0.5 4))))
+
+;; Quantiles of an unsorted sample with ties, at the ends and between ranks.
+(def- quantile-cases () -> str
+  (let ((x (w/fv (list 30.0 0.0 20.0 10.0))) (ties (w/fv (list 5.0 1.0 5.0 1.0 9.0))))
+    (w/holds "quantile interpolation"
+      (w/close? (w/fv (list (w/must (s/quantile x 0.0)) (w/must (s/quantile x 0.25)) (w/must (s/quantile x 0.5))
+                            (w/must (s/quantile x 0.75)) (w/must (s/quantile x 1.0)) (w/must (s/median x))
+                            (w/must (s/percentile x 10.0)) (w/must (s/quantile ties 0.5))))
+                (w/fv (list 0.0 7.5 15.0 22.5 30.0 15.0 3.0 5.0)) 1.0e-14)
+      (list (s/quantile x 0.25) (s/quantile x 0.5) (s/quantile x 0.75) (s/percentile x 10.0) (s/quantile ties 0.5)))))
+
+;; Sum of lanes from i, for the naive correlation reference.
+(def- sum-from ((v f64-vec) (i i64) (sum f64)) -> f64
+  (if (fx>= i (len v)) sum (sum-from v (fx+ i 1) (f64+ sum (f64-vec-ref v i)))))
+
+;; Lanes of 2x + noise from i, so the correlation is far from zero and from one.
+(def- blend-into ((x f64-vec) (noise f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i (len out)) out
+    (blend-into x noise (fx+ i 1)
+      (f64-vec-set out i (f64+ (f64* 2.0 (f64-vec-ref x i)) (f64-vec-ref noise i))))))
+
+;; Every lane of v shifted by d, from i.
+(def- shifted-into ((v f64-vec) (d f64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i (len out)) out (shifted-into v d (fx+ i 1) (f64-vec-set out i (f64+ (f64-vec-ref v i) d)))))
+
+;; Centered cross and square sums from i, as (xy xx yy). This is the textbook two-pass definition,
+;; written here, so it shares no code with the vectorized or rescaled library routes.
+(def- centered-sums ((x f64-vec) (y f64-vec) (i i64) (mx f64) (my f64) (xy f64) (xx f64) (yy f64)) -> (list f64)
+  (if (fx>= i (len x)) (list xy xx yy)
+    (let ((dx (f64- (f64-vec-ref x i) mx)) (dy (f64- (f64-vec-ref y i) my)))
+      (centered-sums x y (fx+ i 1) mx my (f64+ xy (f64* dx dy)) (f64+ xx (f64* dx dx)) (f64+ yy (f64* dy dy))))))
+
+;; Pearson's r by the two-pass centered definition.
+(def- naive-pearson ((x f64-vec) (y f64-vec)) -> f64
+  (let* ((n (f64 (len x)))
+         (sums (centered-sums x y 0 (f64/ (sum-from x 0 0.0) n) (f64/ (sum-from y 0 0.0) n) 0.0 0.0 0.0)))
+    (f64/ (car sums) (f64sqrt (f64* (car (cdr sums)) (car (cdr (cdr sums))))))))
+
+;; Correlation with and without ties. The tied ranks are the average ones, which is the part an
+;; implementation most easily gets wrong while still looking plausible.
+(def- correlation-cases () -> str
+  (let* ((x (w/gen 1000 151)) (y (blend-into x (w/gen 1000 157) 0 (f64-vec-make 1000 0.0)))
+         (want (naive-pearson x y))
+         (big (w/must (s/pearson x y)))
+         ;; A thousand lanes take the vectorized route, and shifting both samples by millions
+         ;; forces the rescaled route. Correlation does not move under a shift, so the same
+         ;; naive value judges both; the shifted lanes themselves round at about 1e-10.
+         (moved (w/must (s/pearson (shifted-into x 1000000.0 0 (f64-vec-make 1000 0.0))
+                                    (shifted-into y -2000000.0 0 (f64-vec-make 1000 0.0))))))
+    (w/holds "pearson and tied spearman"
+      (and (w/close? (w/fv (list (w/must (s/pearson (w/fv (list 1.0 2.0 3.0 4.0)) (w/fv (list 2.0 4.0 5.0 9.0))))
+                                 (w/must (s/spearman (w/fv (list 1.0 2.0 2.0 4.0)) (w/fv (list 10.0 20.0 30.0 40.0))))
+                                 (w/must (s/pearson (w/fv (list 1.0 2.0 3.0)) (w/fv (list 3.0 2.0 1.0))))))
+                     (w/fv (list 0.9647638212377322 0.9486832980505138 -1.0)) 1.0e-14)
+           (w/close? (w/fv (list big)) (w/fv (list want)) 1.0e-12)
+           (w/close? (w/fv (list moved)) (w/fv (list want)) 1.0e-9))
+      (list (s/pearson (w/fv (list 1.0 2.0 3.0 4.0)) (w/fv (list 2.0 4.0 5.0 9.0)))
+        (s/spearman (w/fv (list 1.0 2.0 2.0 4.0)) (w/fv (list 10.0 20.0 30.0 40.0))) big moved want))))
+
+;; Distributions at points with closed forms, including the small tails the older suite never
+;; called directly. A tail computed as one minus a distribution function would be zero here, and
+;; each tail is judged as a ratio to its known value, because any absolute tolerance that suits
+;; 0.25 would also accept three times a tail of 6e-16, or 1e-300 in place of it.
+(def- distribution-cases () -> str
+  (cat (w/holds "small tails stay small"
+         (w/close? (w/fv (list (f64/ (d/normal-tail 10.0) 7.619853024160527e-24)
+                               (f64/ (d/normal-tail 8.0) 6.220960574271819e-16)
+                               (f64/ (d/normal-tail 6.0) 9.865876450377012e-10)
+                               (f64/ (d/chi2-tail 20.0 2.0) 4.5399929762484854e-05)
+                               (f64/ (d/student-tail 1.0 1.0) 0.25)
+                               (f64/ (d/student-tail 3.0 1.0) 0.10241638234956674)))
+                   (f64-vec-make 6 1.0) 1.0e-12)
+         (list (d/normal-tail 10.0) (d/normal-tail 8.0) (d/normal-tail 6.0) (d/chi2-tail 20.0 2.0)
+           (d/student-tail 1.0 1.0) (d/student-tail 3.0 1.0)))
+    (w/holds "closed form distributions"
+      (w/close? (w/fv (list (w/must (s/poisson-pmf 1 2.0)) (w/must (s/poisson-cdf 2 2.0))
+                            (w/must (s/binomial-pmf 2 10 0.25)) (w/must (s/binomial-cdf 2 10 0.25))
+                            (w/must (s/beta-cdf 0.4 2.0 3.0)) (w/must (s/gamma-cdf 6.0 2.0 3.0))
+                            (w/must (s/erf 1.0)) (w/must (s/lgamma 5.0)) (w/must (s/normal-cdf 0.0))))
+                (w/fv (list 0.2706705664732254 0.6766764161830635 0.2815675735473633 0.5255928039550781
+                            0.5248 0.5939941502901619 0.8427007929497149 3.1780538303479458 0.5)) 1.0e-13)
+      (list (s/poisson-pmf 1 2.0) (s/binomial-cdf 2 10 0.25) (s/beta-cdf 0.4 2.0 3.0)
+        (s/gamma-cdf 6.0 2.0 3.0) (s/erf 1.0) (s/lgamma 5.0)))
+    (w/holds "quantile functions invert"
+      (w/close? (w/fv (list (w/must (s/normal-cdf (w/must (s/normal-ppf 0.001))))
+                            (w/must (s/chi2-cdf (w/must (s/chi2-ppf 0.95 7.0)) 7.0))
+                            (w/must (s/beta-cdf (w/must (s/beta-ppf 0.3 2.0 5.0)) 2.0 5.0))
+                            (w/must (s/gamma-cdf (w/must (s/gamma-ppf 0.9 3.0 2.0)) 3.0 2.0))
+                            (w/must (s/normal-ppf 0.975))))
+                (w/fv (list 0.001 0.95 0.3 0.9 1.959963984540054)) 1.0e-11)
+      (list (s/normal-ppf 0.001) (s/chi2-ppf 0.95 7.0) (s/beta-ppf 0.3 2.0 5.0) (s/gamma-ppf 0.9 3.0 2.0)))))
+
+;; A design whose answer is exact, a ridge penalty with a closed form, and a shifted design where
+;; centering has to happen before anything else. Generated rows keep the parallel route honest.
+(def- regression-cases () -> str
+  (let* ((x (w/fv (list 0.0 0.0 1.0 0.0 0.0 1.0 1.0 1.0 2.0 3.0 3.0 1.0)))
+         (y (w/fv (list 2.0 5.0 1.0 4.0 5.0 10.0)))
+         (m (w/must (s/ols x y 6 2)))
+         (r (w/must (s/ridge (w/fv (list -1.0 1.0)) (w/fv (list -2.0 2.0)) 2 1 2.0)))
+         (shift (w/must (s/ols (w/fv (list 100000001.0 100000002.0 100000003.0 100000004.0))
+                               (w/fv (list 3.0 5.0 7.0 9.0)) 4 1))))
+    (w/holds "least squares ridge and shift"
+      (and (w/close? (w/fv (list (s/linearmodel-intercept m))) (w/fv (list 2.0)) 1.0e-12)
+           (w/close? (s/linearmodel-coefficients m) (w/fv (list 3.0 -1.0)) 1.0e-12)
+           (w/close? (w/fv (list (s/linearmodel-intercept r))) (w/fv (list 0.0)) 1.0e-13)
+           (w/close? (s/linearmodel-coefficients r) (w/fv (list 1.0)) 1.0e-13)
+           (w/close? (s/linearmodel-coefficients shift) (w/fv (list 2.0)) 1.0e-9)
+           ;; The shifted line is y = 2x - 199999999, so its large negative intercept is known
+           ;; too; judging only the slope would let a centering fault move the line freely.
+           (w/close? (w/fv (list (s/linearmodel-intercept shift))) (w/fv (list -199999999.0)) 1.0e-6))
+      (list (s/linearmodel-intercept m) (s/linearmodel-coefficients m)
+        (s/linearmodel-intercept r) (s/linearmodel-coefficients r)
+        (s/linearmodel-intercept shift) (s/linearmodel-coefficients shift)))))
+
+;; The SplitMix64 output finalizer, as the bootstrap stream defines it.
+(def- splitmix-mix ((z int)) -> int
+  (let* ((a (u64* (u64-xor z (u64-shr z 30)) 13787848793156543929))
+         (b (u64* (u64-xor a (u64-shr a 27)) 10723151780598845931)))
+    (u64-xor b (u64-shr b 31))))
+
+;; Draw c of the stream based at base, mapped into [0, n). State after c steps is base + c * gamma.
+(def- splitmix-draw ((base int) (c i64) (n i64)) -> i64
+  (let ((u (u64->i64 (u64-and (u64-mulhi (u64-shl (splitmix-mix (u64+ base (u64* (u64 c) 11400714819323198485))) 4)
+                                         (u64 n))
+                              1073741823))))
+    (if (fixnump u) u 0)))
+
+;; Mean of draws [c, end) of xs, summed in draw order.
+(def- naive-replicate ((xs f64-vec) (base int) (c i64) (end i64) (sum f64)) -> f64
+  (if (fx>= c end) (f64/ sum (f64 (len xs)))
+    (naive-replicate xs base (fx+ c 1) end (f64+ sum (f64-vec-ref xs (splitmix-draw base c (len xs)))))))
+
+;; Replicate means from i. Replicate i owns draws i * 2^40 + 1 onward, which is the documented
+;; stream layout; everything after that, the draws and the means, is worked out here.
+(def- naive-bootstrap-into ((xs f64-vec) (base int) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i (len out)) out
+    (let ((c (fx+ (fxshl i 40) 1)))
+      (naive-bootstrap-into xs base (fx+ i 1) (f64-vec-set out i (naive-replicate xs base c (fx+ c (len xs)) 0.0))))))
+
+;; The whole deterministic bootstrap for a seed, by the naive route above.
+(def- naive-bootstrap ((xs f64-vec) (replicates i64) (seed i64)) -> f64-vec
+  (naive-bootstrap-into xs (splitmix-mix (u64 seed)) 0 (f64-vec-make replicates 0.0)))
+
+;; Lanes from i of column j of a row-major matrix with cols columns.
+(def- column-into ((x f64-vec) (cols i64) (j i64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i (len out)) out
+    (column-into x cols j (fx+ i 1) (f64-vec-set out i (f64-vec-ref x (fx+ (fx* i cols) j))))))
+
+;; Column j of a row-major matrix, as a sample of its own.
+(def- column ((x f64-vec) (rows i64) (cols i64) (j i64)) -> f64-vec
+  (column-into x cols j 0 (f64-vec-make rows 0.0)))
+
+;; Generated samples through the parallel rank and correlation routes, judged against the serial
+;; ones lane for lane and against the naive references above. Only Linux has workers, so Windows
+;; still has to give the same bits.
+(def- parallel-cases () -> str
+  ;; 600 lanes times 64 replicates is 38,400 draws, above the 32,768 where the parallel
+  ;; bootstrap stops delegating to the serial one. The two routes must agree bit for bit, since
+  ;; that is what the parallel one promises, while the naive stream judges every replicate mean
+  ;; with a tolerance of 1e-15 rather than exactly. The same draws summed with Kahan compensation
+  ;; give a better mean that differs by under 1e-16 here, so an exact comparison would reject an
+  ;; improvement, and a mean divided by n + 1 instead of n still misses by far more.
+  (let* ((x (w/gen 20000 137)) (y (w/gen 20000 139)) (table (w/gen 24000 149))
+         (sample (slice x 0 600)) (want (naive-bootstrap sample 64 12345))
+         (boot (s/bootstrap-mean-par sample 64 12345)) (boot-serial (s/bootstrap-mean sample 64 12345))
+         (matrix (s/pearson-matrix-par table 3000 8)) (m (w/must matrix))
+         ;; Serial and parallel matrices sharing a scaled pair would still match each other, so
+         ;; three entries face the two-pass reference directly. Lanes 5, 31 and 50 of the flat
+         ;; 8 by 8 result are the pairs (0, 5), (3, 7) and (6, 2), and the last of those also
+         ;; pins the mirrored half to the same value.
+         (pairs (w/fv (list (f64-vec-ref m 5) (f64-vec-ref m 31) (f64-vec-ref m 50))))
+         (want-pairs (w/fv (list (naive-pearson (column table 3000 8 0) (column table 3000 8 5))
+                                 (naive-pearson (column table 3000 8 3) (column table 3000 8 7))
+                                 (naive-pearson (column table 3000 8 6) (column table 3000 8 2))))))
+    (w/holds "parallel statistics agree"
+      (and (w/same? (s/spearman-par x y) (s/spearman x y))
+           (w/same? matrix (s/pearson-matrix table 3000 8))
+           (w/close? pairs want-pairs 1.0e-12)
+           (w/same? boot boot-serial)
+           (w/close? (w/must boot) want 1.0e-15)
+           (w/close? (w/must boot-serial) want 1.0e-15))
+      (list (s/spearman-par x y) matrix pairs want-pairs (w/must boot) (w/digest (w/must boot))
+        (w/max-diff (w/must boot) want)))))
+
+;; Lanes [a, b) of v.
+(def- slice ((v f64-vec) (a i64) (b i64)) -> f64-vec (slice-into v a b (f64-vec-make (fx- b a) 0.0) 0))
+
+;; Lanes from i of a slice.
+(def- slice-into ((v f64-vec) (a i64) (b i64) (out !f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i (len out)) out (slice-into v a b (f64-vec-set out i (f64-vec-ref v (fx+ a i))) (fx+ i 1))))
+
+;; Refusals with their whole messages.
+(def- refusals () -> str
+  (let ((x (w/fv (list 1.0 2.0 3.0))))
+    (w/check "statistics refusals"
+      (list (w/err-of (s/mean (f64-vec-make 0 0.0))) (w/err-of (s/quantile x 1.5))
+        (w/err-of (s/quantile (w/fv (list 1.0 (w/nan))) 0.5)) (w/err-of (s/variance x 3))
+        (w/err-of (s/normal-ppf 0.0)) (w/err-of (s/normal-cdf (w/inf)))
+        (w/err-of (s/poisson-pmf 1 -1.0)) (w/err-of (s/binomial-pmf 1 10 1.5))
+        (w/err-of (s/ols x x 3 2)) (w/err-of (s/ridge x x 3 1 -1.0))
+        (w/err-of (s/pearson x (w/fv (list 1.0 2.0)))))
+      (list "mean: empty sample" "quantile: need nonempty finite sample and q in [0,1]"
+        "quantile: need nonempty finite sample and q in [0,1]" "variance: need 0 <= ddof < sample size"
+        "normal-ppf: need 0 < p < 1" "normal-cdf: non-finite input" "poisson: invalid rate"
+        "binomial: invalid trials or p" "least squares: invalid shape, data or penalty"
+        "least squares: invalid shape, data or penalty"
+        "pearson: need equally sized samples of length at least two"))))
+
+;; Print every checked case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (welford-cases) (neumaier-cases) (quantile-cases) (correlation-cases)
+              (distribution-cases) (regression-cases) (parallel-cases) (refusals))))
