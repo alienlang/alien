@@ -49,13 +49,6 @@
   (let ((v (strx/parse-int-strict (map-get-or (assert-ok "rt-info" (rt/rt-info sess)) key "0"))))
     (if (fixnump v) v 0)))
 
-;; True iff a probe file can be created and unlinked inside directory d.
-(def- writable-dir-p ((d str)) -> bool (!io !fs !fs-ro !try)
-  (let* ((probe (sh/path-join d (cat ".m18_probe." (str (sys-time-ns)))))
-         (r (xa-try (lambda () (write-file probe "") t)))
-         (ok (and (vecp r) (eq (at r 0) 'ok) (sh/file-p probe))))
-    (if ok (progn (sys-unlink probe) t) nil)))
-
 ;; Scans /proc/cpuinfo lines for a flags line containing token "avx512_bf16".
 (def- cpuinfo-has-bf16-loop ((lines (list str))) -> bool
   (cond
@@ -71,16 +64,14 @@
     (let ((r (xa-try (lambda () (cpuinfo-has-bf16-loop (strx/split-lines (read-file "/proc/cpuinfo")))))))
       (and (vecp r) (eq (at r 0) 'ok) (at r 1)))))
 
-;; Resolves ALIEN_ML_RT_BIN or builds a native BF16 daemon via canonical rt/rt-build-daemon
-;; into a writable ext/ml/build/ path or tmpdir fallback on read-only checkouts.
+;; Resolves ALIEN_ML_RT_BIN or builds a native BF16 daemon via canonical rt/rt-build-daemon, in the folder ALIEN_ML_RT_DIR or
+;; in tmpdir. run_ml_tests.aln makes that folder for one run, and all modes of this suite share the daemon in it. A daemon that
+;; is kept for longer could come from another C compiler, which its hash does not cover.
 (def- resolve-rt-bin ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
   (let ((env-b (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
     (if (fx> (len env-b) 0)
       env-b
-      (let ((out (if (and (sh/dir-p "ext/ml/build") (writable-dir-p "ext/ml/build"))
-                   "ext/ml/build/alien-ml-rt-m18-bf16-native"
-                   (sh/path-join tmpdir "alien-ml-rt"))))
-        (assert-ok "build-daemon" (rt/rt-build-daemon out nil))))))
+      (assert-ok "build-daemon" (rt/rt-build-daemon (sh/path-join (sh/getenv-or "ALIEN_ML_RT_DIR" tmpdir) "alien-ml-rt") nil)))))
 
 ;; Writes a wrapper launching rt-bin with given thread count and extra NAME=value assignments (each value quoted).
 (def- make-wrap! ((dir str) (name str) (rt-bin str) (threads i64) (envs (list str))) -> str (!fs !fs-ro !exec)

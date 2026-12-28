@@ -1,0 +1,605 @@
+;;; tests/ml/cpu/suite/suite_runner_test.aln -- Checks how run_ml_tests.aln plans a run, what it starts, and that it leaves
+;;; nothing running. For that it runs run_ml_tests.aln itself in a repository of stubs. The only real suite that it starts is
+;;; m18, which gets a stub for its daemon and ends there.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir tests/ml tests/ml/cpu/suite/suite_runner_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import cpu.suite.schedule :as sched)
+(import cpu.suite.limits :as limits)
+(import cpu.suite.session :as session)
+(import ml.runtime_build :as build)
+
+;; Stop with an error unless got is what want says.
+(def- check ((name str) (got any) (want any)) -> bool
+  (if (equal got want) t (error (cat name ": " (format-sexp got) " instead of " (format-sexp want)))))
+
+;; CPU quotas, control group folders and memory limits, as the kernel writes them.
+(def- limit-checks () -> bool
+  (check "no CPU quota, version 2" (limits/quota-cpus "max" "100000") 0)
+  (check "no CPU quota, version 1" (limits/quota-cpus "-1" "100000") 0)
+  (check "half a CPU" (limits/quota-cpus "50000" "100000") 1)
+  (check "less than half a CPU" (limits/quota-cpus "0" "100000") 1)
+  (check "no period" (limits/quota-cpus "50000" "0") 0)
+  (check "four and a half CPUs" (limits/quota-cpus "450000\n" "100000\n") 4)
+  (let ((v1 "33 30 0:30 /docker/x /sys/fs/cgroup/cpu,cpuacct ro,nosuid master:11 - cgroup cgroup rw,cpu,cpuacct")
+        (v2 "30 24 0:26 / /sys/fs/cgroup rw,nosuid shared:4 - cgroup2 cgroup2 rw,nsdelegate")
+        (part "30 24 0:26 /pod/a /my\\040groups/top rw - cgroup2 none rw")
+        (other "24 1 0:22 / /sys rw shared:7 - sysfs sysfs rw"))
+    (check "folders, version 2" (limits/cgroup-dirs (list other v2) (list "3:cpu,cpuacct:/a/b" "0::/c:d/e") "")
+      (list "/sys/fs/cgroup/c:d/e" "/sys/fs/cgroup/c:d" "/sys/fs/cgroup"))
+    (check "folders, version 1 in a container" (limits/cgroup-dirs (list v2 v1 other) (list "3:cpu,cpuacct:/docker/x/job" "0::/") "cpu")
+      (list "/sys/fs/cgroup/cpu,cpuacct/job" "/sys/fs/cgroup/cpu,cpuacct"))
+    (check "folders, only a part mounted elsewhere" (limits/cgroup-dirs (list part) (list "0::/pod/a/b") "")
+      (list "/my groups/top/b" "/my groups/top"))
+    (check "folders, group outside of the part" (limits/cgroup-dirs (list part) (list "0::/pod/ab") "") (list "/my groups/top"))
+    (check "folders, group outside of the namespace" (limits/cgroup-dirs (list v2) (list "0::/../x") "") (list "/sys/fs/cgroup"))
+    (check "no folder for the controller" (limits/cgroup-dirs (list v2 v1) (list "4:cpuset:/x" "") "cpu") nil))
+  (check "no memory limit" (limits/room "max\n" "5" "") -1)
+  (check "memory left" (limits/room "1000\n" "700\n" "active_file 9\ninactive_file 200\n") 500)
+  (check "memory left, version 1" (limits/room "1000" "700" "inactive_file 1\ntotal_inactive_file 300\n") 600)
+  (check "no memory left" (limits/room "1000" "7000" "inactive_file 0\n") 0)
+  (check "available memory" (limits/available-mib "MemFree: 9 kB\nMemAvailable:   8192 kB\n") 8)
+  (check "no available memory" (limits/available-mib "MemAvailable:   0 kB\n") 0)
+  (check "unknown available memory" (limits/available-mib "MemFree: 9 kB\n") -1))
+
+;; Sections at a time and suites of pure_gpu side by side, for a number of jobs, CPUs and MiB of memory.
+(def- plan-checks () -> bool
+  (check "one job on a large machine" (sched/cpu-plan 1 nil 192 -1) (vec 1 0))
+  (check "one job for a part" (sched/cpu-plan 1 t 192 -1) (vec 1 0))
+  (check "two jobs for a part" (sched/cpu-plan 2 t 192 -1) (vec 2 0))
+  (check "eight jobs on a large machine" (sched/cpu-plan 8 nil 192 200000) (vec 8 16))
+  (check "eight jobs on 63 CPUs" (sched/cpu-plan 8 nil 63 200000) (vec 8 0))
+  (check "eight jobs, memory for 22 suites" (sched/cpu-plan 8 nil 192 70000) (vec 8 0))
+  (check "eight jobs, memory for two suites" (sched/cpu-plan 8 nil 192 8192) (vec 2 0))
+  (check "eight jobs, memory for less than one" (sched/cpu-plan 8 nil 192 0) (vec 1 0))
+  (check "32 jobs, but 16 is the most" (sched/cpu-plan 32 nil 192 -1) (vec 16 16))
+  (check "pure_gpu alone" (sched/pure-gpu-width 0 nil 192 -1) 16)
+  (check "pure_gpu alone, one job" (sched/pure-gpu-width 1 nil 192 -1) 1)
+  (check "pure_gpu alone on 4 CPUs" (sched/pure-gpu-width 0 nil 4 16000) 2)
+  (check "pure_gpu alone, memory for two suites" (sched/pure-gpu-width 0 nil 192 8192) 2)
+  (check "a part of pure_gpu on 4 CPUs" (sched/pure-gpu-width 0 t 4 -1) 1)
+  (let ((secs (list "m0_f" "m3b" "pure_gpu_b" "pure_gpu_z" "m2b" "m1a" "m3a" "pure_gpu_t" "serve_a" "m1b")))
+    (check "order with CPUs to spare" (sched/start-order secs t)
+      (list "m3a" "pure_gpu_t" "pure_gpu_z" "pure_gpu_b" "m1a" "serve_a" "m1b" "m2b" "m3b" "m0_f"))
+    (check "order without, as the parts come" (sched/start-order secs nil)
+      (list "m3a" "pure_gpu_b" "pure_gpu_z" "m1a" "pure_gpu_t" "serve_a" "m1b" "m2b" "m3b" "m0_f"))
+    (check "one section for the parts" (sched/join-pure-gpu secs (list "pure_gpu_b" "pure_gpu_t" "pure_gpu_z"))
+      (list "pure_gpu" "m0_f" "m3b" "m2b" "m1a" "m3a" "serve_a" "m1b"))))
+
+;; The real m18 starts the daemon in the folder that run_ml_tests.aln names, when that fits the sources. Here it is a script that
+;; notes its start and ends. ALIEN_ML_SAN_CC names a file that does not exist, which must not matter.
+(def- daemon-checks ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((bin (sh/path-join dir "alien-ml-rt")) (log (sh/path-join dir "log")) (body (cat "#!/bin/sh\necho started >>'" log "'\nexit 1\n"))
+         (_1 (write-file bin body)) (_2 (sh/exec-cmd (list "chmod" "755" bin) ""))
+         (_3 (write-file (cat bin ".rt_src.sha256") (cat (build/compute-rt-src-hash "." "ext/ml" nil t t t) ":" (s/bytes-to-hex (sha256 body)) "\n")))
+         (r (sh/exec-env (list (cons "ALIEN_ML_RT_DIR" dir) (cons "ALIEN_ML_SAN_CC" (sh/path-join dir "none")) (cons "ALIEN_ML_RT_BIN" nil)
+                               (cons "ALIEN_ML_NO_GEN_PTX" nil) (cons "ALIEN_ML_NO_GEN_SPIRV" nil) (cons "ALIEN_ML_NO_GEN_MSL" nil))
+              (list "build/alien" "-O1" "--lib-dir" "lib" "--lib-dir" "tests/ml" "--file" "tests/ml/cpu/m18_qdecode_bf16_fast_test.aln"
+                    "--run" "main") "")))
+    (if (s/contains (at r 1) "[SKIP-SUITE]")
+      (progn (print "[SKIP] the daemon that m18 starts: m18 does not run on this CPU") t)
+      (progn
+        (check (cat "daemon that m18 starts, after it said " (at r 1) (at r 2)) (sh/read-file-or log "") "started\n")
+        (print "[PASS] m18 starts the daemon of its run")))))
+
+;;; ---- run_ml_tests.aln in a repository of stubs ----
+
+;; The program behind every tool of the stub repository. It notes in $STUB_LOG where its output goes, some of its environment, its
+;; name and its arguments, and at last its end. It makes a temporary folder and leaves it there. With STUB_HANG it waits for a
+;; process in another process group, one that ignores SIGTERM and holds the output. With STUB_HANG=2, test_1 and test_2 also leave
+;; one in another session, which holds the output too, and test_1 ends then.
+(def- stub-script () -> str
+  (cat "#!/bin/sh\nout=$(readlink /proc/$$/fd/1)$(readlink /proc/$$/fd/2)\n"
+       "IFS=$(printf '\\t'); args=$*; unset IFS; mktemp -d \"$TMPDIR/stub.XXXXXX\" >/dev/null\n"
+       "printf '+\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$out\" \"$TMPDIR\" \"${ALIEN_ML_RT_DIR-}\" \"${0##*/}\" \"$args\" >>\"$STUB_LOG\"\n"
+       "case $STUB_HANG$args in 2*/test_[12].aln*) setsid sleep 80 & echo \"k $!\" >>\"$STUB_LOG\" ;; esac\n"
+       "case $STUB_HANG$args in 2*/test_1.aln*) exit ;; esac\n"
+       "[ -z \"$STUB_HANG\" ] || timeout 90 /bin/sh -c 'trap \"\" TERM; echo \"h $1 $$\" >>\"$STUB_LOG\"; sleep 80; sleep 80' sh $$\n"
+       "sleep 0.01; echo - >>\"$STUB_LOG\"\n"))
+
+;; Make a repository in dir/repo that has just what run_ml_tests.aln looks for, with stubs for the tools, and four suites of
+;; rt_aln. dir/tmp is for temporary files.
+(def- make-stubs ((dir str)) -> bool (!fs !exec)
+  (write-file (sh/path-join dir "stub") (stub-script))
+  (check "stub repository"
+    (at (sh/exec-cmd (list "/bin/sh" "-ec"
+          (cat "cd \"$1\"; chmod 755 stub; mkdir -p repo/build repo/tests/ml/core repo/tests/ml/rt_aln bin tmp\n"
+               ": >repo/tests/ml/core/m0_num_test.aln; for i in 1 2 3 4; do echo ';;; Runner: alien-run' >repo/tests/ml/rt_aln/test_$i.aln; done\n"
+               "for t in alien alien-run alien-ir-verify; do ln -s ../../stub repo/build/$t; done; for t in make gcc cc clang; do ln -s ../stub bin/$t; done")
+          "sh" dir) "") 0) 0))
+
+;; Environment for run_ml_tests.aln in the stub repository of dir. hang is "", or "1" or "2" for stubs that hang. The C compiler that
+;; ALIEN_ML_SAN_CC names is not there.
+(def- stub-env ((dir str) (hang str)) -> (list (pair str (? str))) !exec
+  (list (cons "PATH" (cat (sh/path-join dir "bin") ":" (sh/getenv-or "PATH" ""))) (cons "TMPDIR" (sh/path-join dir "tmp"))
+        (cons "STUB_LOG" (sh/path-join dir "log")) (cons "STUB_HANG" hang) (cons "ALIEN_BIN" nil) (cons "ALIEN" nil)
+        (cons "ALIEN_ML_SAN_CC" (sh/path-join dir "none"))))
+
+;; Every check of the whole CPU suite with --fast: the name of its Alien file, or for make the folder and the target. "*2" says
+;; that it runs twice, in two modes. A check that is not there any more, or not as often, fails this suite.
+(def- expected-checks () -> (list str)
+  (s/split-ws (string-join
+    (list
+      "ci_ml_shard_coverage_test ext/ml/fsm:fuzz ext/ml/fsm:test ext/ml/fsm:test-adversarial gen_unicode_tables"
+      "m0_num_test*2 m0_pure_probe m12_bh3_dist_ckpt_ag_test m12_ptx_interp_r16_test*2 m15_tp4_itl_p99_sched_test"
+      "m17_sm90a_wgmma_ffi_test m18_ann_awq_load_steps_fs_test m18_ann_rl_verb_frames_fs_test m18_bd2_dma_ops_fs_test"
+      "m18_c7a_rt_lib_fs_test m18_c7b_interact_recsys_fs_test m18_c7c_vulkan_ops_fs_test m18_c7d_dw_stream_hsoc_fs_test"
+      "m18_c7e_mock_cuda_fs_test m18_c8b_audio_omni_tts_fs_test m18_c9d_dw_arena_guards_fs_test"
+      "m18_c9e_pass2_cuda_dist_fs_test m18_etbe_frames_fs_test m18_flash_xform_trace_test m18_gemm_qmm_dispatch_fs_test"
+      "m18_gir_cuda_kernels_test m18_gir_plan_ops_pr_test m18_gir_recsys_part2_test m18_gpu_launch_trace_fs_test"
+      "m18_io_steps_fs_test m18_jagged_frames_fs_test m18_leaf_seed_cache_test m18_mxfp4_quant_ptx_exec_test"
+      "m18_p1a_ptx_emit_test m18_p1b_ptx_emit_test m18_p1c_ptx_emit_test m18_p2w3f1_elastic_tbe_gir_test"
+      "m18_p2w3f2_optim_plan_gir_test m18_parquet_programs_fs_test m18_plan_traces_fs_test m18_qdecode_bf16_fast_test"
+      "m18_quant_verb_frames_fs_test m18_rt_cpu_bf16_fs_test m18_w10a_plan_p2_fs_test m18_w10b_path_cluster_fs_test"
+      "m18_w10c_cuda_attn_opt_fs_test m18_w10d_cuda_shampoo_cg_fs_test m18_w3a_safetensors_bulkio_fs_test"
+      "m18_w3b_cublaslt_fs_test m18_w3c_nccl_oneshot_8gpu_fs_test m18_w3d_streams_tp4_ep8_skinny_fs_test"
+      "m18_w4b_gpu_tbe_sr_test m18_w4d_vlm_qmm_fa4_vk_fs_test m18_w4e_metal_ffi_lora_fs_test"
+      "m18_w5b1_gir_cublaslt_lora_test m18_w5b2_gir_recsysv2_swish_test m18_w5b3_gir_jagged_bmm_test"
+      "m18_w5b4_gir_plan_nccl_paged_dma_test m18_w5b5_gir_batch_test m18_w5b6_gir_batch_test m18_w5b7_gir_final_test"
+      "m18_w6_rt_plan_fs_test m18_w7_cpu_fused_fs_test m18_w7_postptx_cuda_fs_test m18_w7_rt_daemon_fs_test"
+      "m18_w7_tbe_ann_fs_test m18_w7a_parquet_dynemb_fs_test m18_w7b_hybrid_tbe_hstu_fs_test m18_w7c_cpu_pr1_fs_test"
+      "m18_w8a_cublas_fs_test m18_w8b_cuda_core_fs_test m18_w8c_dist_suite_fs_test m18_w8d_nccl_tp_ep_fs_test"
+      "m18_w8d_teardown_probes_test m18_w8e_io_ckpt_fs_test m18_w8f_shampoo_pretrain_fs_test m18_w9a_cpu_bf16_fs_test"
+      "m18_w9b_cuda_kv_fs_test m18_w9c_cuda_recsys_fast_fs_test m18_w9d_dist_llm_fs_test m1a_gpu_sim_test*2 m1a_pure_probe"
+      "m1b_ptx_test*2 m1b_pure_probe m20_rt_cpu_selftest_ffi_test m2b_pure_probe m2b_tensor_ops_test*2"
+      "m31_pure_aln_gpu_lint_test m35_rocm_pure_aln_test m36_diffusion_cuda_pure_aln_test m3a_autograd_test*2"
+      "m3a_pure_probe m3b_fuse_test*2 m3b_pure_probe m40_serve_cuda_pure_aln_test m40_serve_ptx_setup_test"
+      "m43_deferred_ops_test*2 m44_cpu_opt_hot_test*2 m45_cpu_opt_hot_batch2_test*2 m46_cpu_opt_hot_batch3_test*2"
+      "m47_cpu_opt_hot_batch4_test*2 m48_cpu_opt_hot_batch5_test*2 m49_bigo_fixes_test*2 m4_model_train_test*3"
+      "m4_numerical_edges_test*2 m4_pure_probe m50_cpu_opt_hot_batch6_test*2 m51_cpu_opt_hot_batch7_test*2"
+      "m52_cpu_opt_hot_batch8_test*2 m53_cpu_opt_hot_batch9_test*2 m54_cpu_opt_hot_batch10_test*2"
+      "m55_cpu_opt_hot_batch11_test*2 m56_cpu_opt_hot_batch12_test*2 m57_cpu_opt_hot_batch13_test*2"
+      "m58_ocp_mxfp_cdna4_xattn_test*2 m59_cdna4_rocm7_plan_test*2 m60_cpu_opt_hot_batch14_test*2"
+      "m61_cpu_opt_hot_batch15_test*2 m62_cpu_opt_hot_batch16_test*2 m63_cpu_opt_hot_batch17_test*2"
+      "m64_cpu_opt_hot_batch18_test*2 m65_cpu_opt_hot_batch19_test*2 m66_cpu_opt_hot_batch20_test*2"
+      "m67_cpu_opt_hot_batch21_test*2 m68_hstu_aliens_test m6_cuda_cert_test m70_pr1_istft_aliens_test"
+      "m71_aarch64_ml_parity_test m9_cgraph_ptx_audit_test m9_cudagraph_r12_test ml_deferred_ops ml_num_cast_test*2"
+      "ptx_emit_cabi_test pure_aln_gpu_bridge_test pure_aln_gpu_sm90a_bridge_test suite_runner_test"
+      "test_h100_infer_pure_aln_cert test_h100_oss_frameworks_pure_aln_cert test_h100_w4a16_pure_aln_cert test_pure_aln")
+    " ")))
+
+;; The entries of want that ran has less often than they say.
+(def- gone ((want (list str)) (ran (list str))) -> (list str)
+  (if (null want) nil
+    (let* ((f (s/split-str (car want) "*")) (n (if (null (cdr f)) 1 (s/parse-uint (cadr f)))) (rest (gone (cdr want) ran)))
+      (if (fx< (times (car f) ran 0) n) (cons (car want) rest) rest))))
+
+;; How often x is in xs, and n more.
+(def- times ((x str) (xs (list str)) (n i64)) -> i64
+  (if (null xs) n (times x (cdr xs) (if (equal (car xs) x) (fx+ n 1) n))))
+
+;; Those of ran that are not in want, each once, for a note: a new check should get into expected-checks.
+(def- added ((ran (list str)) (want (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null ran) (reverse acc))
+    ((or (member (car ran) acc) (not (null (known (car ran) want)))) (added (cdr ran) want acc))
+    (t (added (cdr ran) want (cons (car ran) acc)))))
+
+;; The entry of want for the check x, with or without a number, or nil.
+(def- known ((x str) (want (list str))) -> (? str)
+  (cond ((null want) nil) ((equal (car (s/split-str (car want) "*")) x) (car want)) (t (known x (cdr want)))))
+
+;; Commands that ran at a time at most, and all commands in their order, from the lines of the log. A command is the list of all
+;; that its line says: where its output goes, TMPDIR, ALIEN_ML_RT_DIR, the tool and its arguments.
+(def- read-log ((lines (list str)) (now i64) (most i64) (acc (list (list str)))) -> (pair i64 (list (list str)))
+  (cond
+    ((null lines) (cons most (reverse acc)))
+    ((s/starts-with (car lines) "+\t")
+     (read-log (cdr lines) (fx+ now 1) (if (fx> (fx+ now 1) most) (fx+ now 1) most) (cons (cdr (s/split-str (car lines) "\t")) acc)))
+    ((equal (car lines) "-") (read-log (cdr lines) (fx- now 1) most acc))
+    (t (read-log (cdr lines) now most acc))))
+
+;; The names of all that commands check, as in expected-checks.
+(def- names ((commands (list (list str)))) -> (list str)
+  (if (null commands) nil
+    (let* ((c (car commands)) (args (cddr (cddr c))))
+      (append (if (equal (nth 3 c) "make") (targets (cadr args) (cddr args)) (list (alien-file args))) (names (cdr commands))))))
+
+;; The targets in args of make, each after the folder dir.
+(def- targets ((dir str) (args (list str))) -> (list str)
+  (cond
+    ((null args) nil)
+    ((s/contains (car args) "=") (targets dir (cdr args)))
+    (t (cons (cat dir ":" (car args)) (targets dir (cdr args))))))
+
+;; Name of the first Alien file in args.
+(def- alien-file ((args (list str))) -> str
+  (cond
+    ((null args) "no file")
+    ((s/ends-with (car args) ".aln") (let ((b (sh/basename (car args)))) (sub b 0 (fx- (len b) 4))))
+    (t (alien-file (cdr args)))))
+
+;; Those of commands for which ok says yes.
+(def- keep ((ok (fn ((list str)) bool)) (commands (list (list str)))) -> (list (list str))
+  (cond ((null commands) nil) ((ok (car commands)) (cons (car commands) (keep ok (cdr commands)))) (t (keep ok (cdr commands)))))
+
+;; Tool and arguments of each command in one string.
+(def- texts ((commands (list (list str)))) -> (list str)
+  (if (null commands) nil (cons (string-join (cdr (cddr (car commands))) " ") (texts (cdr commands)))))
+
+;; Run the program runner with args in the stub repository of dir, and return the number of sections at a time that it names,
+;; how many commands ran at a time at most, and all commands. No command may run twice or outside of what the run cleans up, and
+;; nothing may stay behind.
+(def- stub-run ((dir str) (runner str) (args (list str))) -> (tuple i64 i64 (list (list str))) (!fs !fs-ro !exec !actors !try)
+  (write-file (sh/path-join dir "log") "")
+  (let* ((what (string-join args " ")) (run (sh/path-join dir "tmp/ml_test."))
+         (r (sh/exec-in-dir (sh/path-join dir "repo") (stub-env dir "") (cons runner args) ""))
+         (i (string-find (at r 1) "(jobs=" 0))
+         (log (read-log (s/split-lines (sh/read-file-or (sh/path-join dir "log") "")) 0 0 nil)))
+    (check (cat what ": exit status with stubs that print nothing") (at r 0) 1)
+    (check (cat what ": commands that ran twice") (repeated (s/sort-strings (texts (cdr log))) nil) nil)
+    (check (cat what ": commands whose output does not go to the pipes for it, or with TMPDIR outside of the run")
+      (keep (lambda (c) (not (and (s/starts-with (car c) run) (s/contains (car c) (cat ".out.p" run)) (s/ends-with (car c) ".err.p") (s/starts-with (cadr c) run))))
+        (cdr log)) nil)
+    (wait-for (cat what ": processes left") dir 300 (lambda (pids) (null pids)))
+    (check (cat what ": files left") (sys-readdir (sh/path-join dir "tmp")) nil)
+    (vec (if (fx< i 0) 0 (s/parse-uint (sub (at r 1) (fx+ i 6) (digits-end (at r 1) (fx+ i 6))))) (car log) (cdr log))))
+
+;; Index of the first byte of s from i on that is no digit.
+(def- digits-end ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (fx>= (at s i) 48) (fx<= (at s i) 57)) (digits-end s (fx+ i 1)) i))
+
+;; Each of the sorted xs that is there more than once.
+(def- repeated ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((or (null xs) (null (cdr xs))) (reverse acc)) ((equal (car xs) (cadr xs)) (repeated (cdr xs) (cons (car xs) acc))) (t (repeated (cdr xs) acc))))
+
+;; The folder for the daemon of m18 in commands, where m18 must run n times, each time with the folder of its worker, which TMPDIR
+;; names too.
+(def- daemon-folder ((commands (list (list str))) (n i64)) -> str
+  (let ((m18 (keep (lambda (c) (equal (names (list c)) (list "m18_qdecode_bf16_fast_test"))) commands)))
+    (check "commands of m18" (len m18) n)
+    (let ((dir (cadr (car m18))))
+      (check (cat "commands of m18 that do not get " dir " for the daemon") (keep (lambda (c) (not (equal (nth 2 c) dir))) m18) nil)
+      dir)))
+
+;; The whole suite with one job runs one command at a time. With eight jobs, where all of pure_gpu may be one section, it runs the
+;; same checks. A CI part with two jobs runs two at a time, or one when memory is short. Every run has a daemon of its own for
+;; m18, also when m18 runs in two modes.
+(def- width-checks ((dir str) (runner str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((want (append (list "test_1" "test_2" "test_3" "test_4") (expected-checks)))
+         (one (stub-run dir runner (list "--fast" "--jobs" "1" "cpu")))
+         (eight (stub-run dir runner (list "--fast" "--jobs" "8" "cpu")))
+         (full (stub-run dir runner (list "--full" "--jobs" "8" "cpu")))
+         (part (stub-run dir runner (list "--fast" "--jobs" "2" "cpu_c")))
+         (new (added (names (at one 2)) want nil)))
+    (check "sections and commands at a time with --jobs 1" (list (at one 0) (at one 1)) (list 1 1))
+    (check "missing checks with --jobs 1" (gone want (names (at one 2))) nil)
+    (check "missing checks with --jobs 8" (gone want (names (at eight 2))) nil)
+    (check "missing checks with --full" (gone want (names (at full 2))) nil)
+    (check "commands with --jobs 8" (len (at eight 2)) (len (at one 2)))
+    (check "--jobs 8: at most 7 sections beside 16 suites of pure_gpu" (fx<= (at eight 1) 23) t)
+    (check "--jobs 2 of a part: commands at a time" (at part 1) (at part 0))
+    (check "--jobs 2 of a part: more than two sections" (fx> (at part 0) 2) nil)
+    (check "one daemon for two runs" (equal (daemon-folder (at one 2) 1) (daemon-folder (at eight 2) 1)) nil)
+    (daemon-folder (at full 2) 2)
+    (if (null new) t (progn (print (cat "[NOTE] expected-checks does not have " (string-join new " "))) t))))
+
+;; Processes with the log of the stub repository in dir in their environment: a run, all below it, and the watchers.
+(def- run-pids ((dir str)) -> (list str) !exec
+  (s/split-ws (at (sh/exec-cmd (list "/bin/sh" "-c" "grep -lszxF -- \"$1\" /proc/[0-9]*/environ | sed 's/[^0-9]//g'" "sh"
+                                 (cat "STUB_LOG=" (sh/path-join dir "log"))) "") 1)))
+
+;; Look every 0.1 s, up to n times, until ok says yes to run-pids, and return those.
+(def- wait-for ((what str) (dir str) (n i64) (ok (fn ((list str)) bool))) -> (list str) (!fs-ro !exec !actors !try)
+  (let ((pids (run-pids dir)))
+    (cond
+      ((ok pids) pids)
+      ((fx= n 0) (error (cat what ": " (str (len pids)) " processes, among them " (command-line (if (null pids) "" (car pids))))))
+      (t (recv-match ((:after 100) nil)) (wait-for what dir (fx- n 1) ok)))))
+
+;; Command line of process pid with blanks between the arguments.
+(def- command-line ((pid str)) -> str (!fs-ro !try)
+  (string-join (s/split-str (sh/read-file-or (cat "/proc/" pid "/cmdline") "") (bytes-byte 0)) " "))
+
+;; The lines of the log for stubs that hang, each as (stub . process below it that ignores SIGTERM).
+(def- hanging ((lines (list str))) -> (list (pair str str))
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) "h ") (let ((f (s/split-str (car lines) " "))) (cons (cons (nth 1 f) (nth 2 f)) (hanging (cdr lines)))))
+    (t (hanging (cdr lines)))))
+
+;; The stubs of dir that hang so far.
+(def- hanging-now ((dir str)) -> (list (pair str str)) (!fs-ro !try) (hanging (s/split-lines (sh/read-file-or (sh/path-join dir "log") ""))))
+
+;; Look every 0.1 s, up to left times, until n stubs of dir hang.
+(def- wait-hanging ((dir str) (n i64) (left i64)) -> bool (!fs-ro !actors !try)
+  (cond
+    ((fx>= (len (hanging-now dir)) n) t)
+    ((fx= left 0) (error (cat "only " (str (len (hanging-now dir))) " of " (str n) " stubs started")))
+    (t (recv-match ((:after 100) nil)) (wait-hanging dir n (fx- left 1)))))
+
+;; Field n of /proc/pid/stat after the name of the process: 1 is its state, 2 its parent and 4 its session. "" for none.
+(def- stat-field ((pid str) (n i64)) -> str (!fs-ro !try)
+  (let* ((st (sh/read-file-or (cat "/proc/" pid "/stat") "")) (cut (s/last-index-of st ") ")))
+    (if (fx< cut 0) "" (nth n (s/split-str (sub st cut (len st)) " ")))))
+
+;; The worker above process pid.
+(def- worker-above ((pid str)) -> str (!fs-ro !try)
+  (cond
+    ((equal pid "") (error "no worker"))
+    ((s/contains (command-line pid) " --worker ") pid)
+    (t (worker-above (stat-field pid 2)))))
+
+;; The worker above the stub h, after a check that the worker leads a session and the stub is in another one, which ends with
+;; the time limit of the suite.
+(def- worker-of ((h (pair str str))) -> str (!fs-ro !try)
+  (let ((w (worker-above (car h))))
+    (check "session of the worker" (stat-field w 4) w)
+    (check "suite in the session of its worker" (equal (stat-field (car h) 4) w) nil)
+    w))
+
+;; Send SIGTERM to process pid.
+(def- stop ((pid str)) -> bool !exec (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "kill -s TERM \"$1\"" "sh" pid) "") 0) 0))
+
+;; Start argv in the stub repository of dir, with stubs that hang as hang says, and return its process id once n of them do.
+(def- start-hanging ((dir str) (hang str) (n i64) (argv (list str))) -> str (!fs !fs-ro !exec !actors !try)
+  (write-file (sh/path-join dir "log") "")
+  (let ((r (sh/exec-in-dir (sh/path-join dir "repo") (stub-env dir hang)
+             (append (list "/bin/sh" "-c" "\"$@\" </dev/null >/dev/null 2>&1 & echo $!" "sh") argv) "")))
+    (wait-hanging dir n 600)
+    (s/trim (at r 1))))
+
+;; With two sections at a time, stop the worker of one: what is below it must end, and the other must go on. Then stop
+;; alien-run: everything must end. So it must when the program runner itself is stopped, here in a run of one section, whose
+;; worker has no time limit. Of that, only the processes go on that two stubs have left in other sessions, but not the readers
+;; of what those may still print, neither for the stub that hangs nor for the one that has ended. The stop comes after 2 s, when
+;; the watcher of that one waits for its readers.
+(def- stop-checks ((root str) (dir str) (runner str)) -> bool (!fs !fs-ro !exec !actors !try)
+  (let* ((top (start-hanging dir "1" 2
+                (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                      (sh/path-join root "tests/ml/run_ml_tests.aln") "--fast" "--jobs" "2" "cpu_e")))
+         (h (hanging-now dir)) (a (car h)) (b (cadr h)))
+    (check "stopped a worker" (stop (worker-of a)) t)
+    (let ((left (wait-for "processes go on without their worker" dir 300
+                  (lambda (pids) (and (null (member (car a) pids)) (null (member (cdr a) pids)))))))
+      (check "the other section goes on" (or (null (member (car b) left)) (null (member (cdr b) left))) nil))
+    (check "stopped alien-run" (stop top) t)
+    (wait-for "processes go on without alien-run" dir 300 (lambda (pids) (null pids)))
+    (check "temporary files of the run and its suites" (sys-readdir (sh/path-join dir "tmp")) nil)
+    (let* ((top2 (start-hanging dir "2" 3 (list runner "--jobs" "4" "rt_aln"))) (away (kept (s/split-lines (sh/read-file-or (sh/path-join dir "log") "")))))
+      (worker-of (car (hanging-now dir)))
+      (sh/exec-cmd (list "sleep" "2") "")
+      (check "stopped a run of one section" (stop top2) t)
+      (wait-for "processes of a run of one section go on" dir 300 (lambda (pids) (within pids away)))
+      (check "processes in other sessions that go on" (running away) 2)
+      (kill-all away)
+      (wait-for "processes in other sessions go on" dir 300 (lambda (pids) (null pids)))
+      (check "temporary files of a run of one section" (sys-readdir (sh/path-join dir "tmp")) nil))))
+
+;; Program that waits for any child, although it has started none, and says so when there is none.
+(def- wait-program () -> str
+  (string-join (list
+    "(extern-c c-wait \"wait\" ((status c-ptr)) -> i32)"
+    "(def main () -> any (!io !ffi) (print (if (fx< (c-wait 0) 0) \"no child\" \"a child\")))") "\n"))
+
+;; Program whose first thread ends while another one sleeps for 80 s and keeps the open files.
+(def- thread-program () -> str
+  (string-join (list
+    "(extern-c c-calloc \"calloc\" ((n u64) (size u64)) -> c-ptr)"
+    "(extern-c c-dlsym \"dlsym\" ((library c-ptr) (name c-str)) -> c-ptr)"
+    "(extern-c c-create \"pthread_create\" ((thread c-ptr) (attributes c-ptr) (start c-ptr) (argument i64)) -> i32)"
+    "(extern-c c-leave \"pthread_exit\" ((result c-ptr)) -> void)"
+    "(def main () -> any (!io !ffi) (if (fx= (c-create (c-calloc 1 8) 0 (c-dlsym 0 \"sleep\") 80) 0) (c-leave 0) (error \"no thread\")))") "\n"))
+
+;; Jobs come back in time, each with its own exit status, and those whose output stays open have failed. No process gets a signal
+;; because of that. jobs says what each of them does. The name of the folder has characters that are special in a pattern.
+(def- session-checks ((dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (write-file (sh/path-join dir "log") "")
+  (write-file (sh/path-join dir "thread.aln") (thread-program))
+  (write-file (sh/path-join dir "wait.aln") (wait-program))
+  (let* ((t0 (sys-time-ns)) (home (sh/path-join dir "jobs [1]*")) (_d (sh/mkdir-p home))
+         (made (sh/exec-cmd (list "/bin/sh" "-c" (cat "for f in wait thread; do build/alien --lib-dir lib --file \"$1/$f.aln\" --link-exe \"$1/$f\"; done\n"
+                                                      "cp \"$(command -v sleep)\" \"$1/secret\" && chmod 111 \"$1/secret\"\n"
+                                                      "mkdir \"$1/slow\" && printf '#!/bin/sh\\n[ -e \"$0.ran\" ] || { : >\"$0.ran\"; sleep 10; }; exec %s \"$@\"\\n' \"$(command -v grep)\" >\"$1/slow/grep\" && chmod 755 \"$1/slow/grep\"") "sh" dir) ""))
+         (linked (and (sh/file-p (sh/path-join dir "thread")) (sh/file-p (sh/path-join dir "wait"))))
+         ;; Two processes that no job has started. One writes to the file of the output of a job, the other opens a pipe.
+         (others (s/split-ws (at (sh/exec-cmd (list "/bin/sh" "-c"
+                   (cat "cd \"$1\"; (until [ -e other.out ]; do sleep 0.01; done; exec sleep 80 >>other.out) </dev/null >/dev/null 2>&1 & echo $!\n"
+                        "(until [ -p pipe.out.p ]; do sleep 0.01; done; exec sleep 80 >pipe.out.p) </dev/null >/dev/null 2>&1 & echo $!") "sh" home) "") 1)))
+         (all (append (jobs dir (append (stub-env dir "1") (list (cons "TMPDIR" home) (cons "DIR" dir)))) (if linked (linked-jobs dir) nil)))
+         (rs (session/run-jobs (session/worker-place home) (len all) (labels all) nil all))
+         (go-on (append others (kept (s/split-lines (sh/read-file-or (sh/path-join dir "log") ""))))))
+    (check (cat "exit status and output of the jobs, and why they have failed, " (at made 2)) (outcomes rs)
+      (append
+        (list (list 0 "late\n" "") (list 124 "" "") (list 7 "a  b\nc\nd\n" "") (list 0 "other\n" "") (list 0 "secret\n" "") (list 0 "direct\n" "") (list 0 "slow\n" "")
+              (list 1 "" "not read") (list 1 "" "not read") (list 1 "away\n" "open") (list 1 "hidden\n" "open") (list 1 "alone\n" "open") (list 1 "pipe\n" "open"))
+        (if linked (list (list 0 "own\n" "") (list 124 "" "") (list 0 "no child\n" "") (list 1 "thread\n" "open")) nil)))
+    (check "all came back within 60 s" (fx< (fx- (sys-time-ns) t0) 60000000000) t)
+    (wait-for "processes left by jobs, beside those that go on" dir 300 (lambda (pids) (within pids go-on)))
+    (check "processes that go on" (running go-on) (if linked 7 6))
+    (kill-all go-on)
+    (wait-for "processes left by jobs" dir 300 (lambda (pids) (null pids)))
+    (if linked nil (print "[SKIP] threads that outlive the first one, and a program that waits for children: they could not be linked"))
+    (sh/rm-rf home)))
+
+;; A job whose watcher or readers cannot start, as what says, comes back in time with an error, and its program does not run. The
+;; `setsid` here fails for that one. With a runner that waits for the readers for ever, a helper opens the pipes after 30 s, so the
+;; checks fail and do not hang. The helper ends with the folder.
+(def- unstarted-check ((dir str) (what str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((base (sh/path-join dir (cat "no " what))) (home (sh/path-join base "jobs")) (bin (sh/path-join base "bin")) (mark (sh/path-join base "ran"))
+         (_1 (sh/mkdir-p home)) (_2 (sh/mkdir-p bin)) (real (or (sh/which "setsid") "setsid")) (fake (sh/path-join bin "setsid"))
+         (_3 (write-file fake (cat "#!/bin/sh\n[ \"$4\" != " what " ] || { echo x >>\"${0%/*}/../failed\"; exit 1; }\nexec " real " \"$@\"\n")))
+         (_4 (sh/exec-cmd (list "/bin/sh" "-c"
+               (cat "chmod 755 \"$2\"; { n=300; while [ -d \"$1\" ] && [ $n -gt 0 ]; do n=$((n-1)); sleep 0.1; done\n"
+                    "for p in \"$1\"/*.out.p; do [ ! -p \"$p\" ] || { exec 3<>\"$p\" 4<>\"${p%.out.p}.err.p\"; sleep 5; }; done; } </dev/null >/dev/null 2>&1 &")
+               "sh" home fake) ""))
+         (env (append (stub-env dir "") (list (cons "PATH" (cat bin ":" (sh/getenv-or "PATH" "")))))) (t0 (sys-time-ns))
+         (r (session/run-one (session/worker-place home) (or (sh/cwd) ".") env (list "touch" mark))) (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (check (cat "starts of the " what " that failed") (sh/read-file-or (sh/path-join base "failed") "") "x\n")
+    (check (cat "exit status and output without the " what) (list (at r 0) (at r 1)) (list 1 ""))
+    (check (cat "reason without the " what ": " (at r 2)) (s/contains (at r 2) "[FAIL] nobody reads the output, so the job did not start") t)
+    (check (cat "the job ran without the " what) (sh/exists-p mark) nil)
+    (check (cat "back in time without the " what ", after " (str ms) " ms") (fx< ms 20000) t)
+    (wait-for (cat "processes left without the " what) dir 300 (lambda (pids) (null pids)))
+    (check (cat "files left without the " what) (sys-readdir home) nil)
+    (sh/rm-rf base)))
+
+;; Jobs for session-checks with env. The first seven pass or fail by themselves: a process in another session writes its last
+;; line after a second, which is early enough, a job is out of time, one leaves two processes in its session, which end,
+;; another process writes to the file with the output of one, one leaves a process whose open files nobody may read but which
+;; does not have the output, one runs without setsid, and one leaves a process that the watcher needs over 10 s to end, because
+;; the first `grep` takes that long, as on a very busy machine. The next two have lost their output: one ends its readers, one
+;; removes its file. That of the last four stays open: in a process of another session, in one whose open files nobody may
+;; read, in a process of the session after the job has killed its watcher, and in a process that has opened the pipe by its
+;; name.
+(def- jobs ((dir str) (env (list (pair str (? str))))) -> (list any) !exec
+  (let ((left (note-left)))
+    (list (shell-job "late" env 60 "sleep 5; setsid /bin/sh -c 'sleep 1; echo late' & sleep 0.5")
+          (vec "time" (list (sh/path-join dir "stub")) env nil 1)
+          (shell-job "two" env 60 "echo 'a  b'; echo c >>/dev/stdout; echo d; (trap '' TERM; sleep 80) & (trap '' TERM; sleep 80) >/dev/null 2>&1 & exit 7")
+          (shell-job "other" env 60 "echo other; sleep 2")
+          (shell-job "secret" env 60 (cat "echo secret; setsid \"$DIR/secret\" 80 </dev/null >/dev/null 2>&1 & " left))
+          (shell-job "direct" (append env (list (cons "PATH" "/none"))) 60 "echo direct")
+          (shell-job "slow" (append env (list (cons "PATH" (cat (sh/path-join dir "slow") ":" (sh/getenv-or "PATH" ""))))) 60
+            "echo slow; (trap '' TERM; sleep 80) & exit 0")
+          (shell-job "lost" env 60 "read -r r <\"$TMPDIR/lost.r\"; kill -KILL \"-${r%:*}\"; exit 0")
+          (shell-job "gone" env 60 "rm \"$TMPDIR/gone.out\"")
+          (shell-job "away" env 60 (cat "echo away; setsid sleep 80 & " left))
+          (shell-job "hidden" env 60 (cat "echo hidden; setsid \"$DIR/secret\" 80 & " left))
+          (shell-job "alone" env 60
+            (cat "until kill -s KILL $(grep -lsz \"^$$:\" /proc/[0-9]*/cmdline | sed 's/[^0-9]//g'); do sleep 0.1; done 2>/dev/null\n"
+                 "echo alone; (trap '' TERM; exec sleep 80) & echo \"k $!\" >>\"$STUB_LOG\"; exit 0"))
+          (shell-job "pipe" env 60 "echo pipe; sleep 2"))))
+
+;; More jobs, with the programs of session-checks. One leaves a process in its session whose first thread has ended, and which ends
+;; now. One is such a process itself, so it goes on until it is out of time. One waits for children, of which it must have none.
+;; The last one leaves a process like that in another session, with the output.
+(def- linked-jobs ((dir str)) -> (list any) !exec
+  (let ((env (append (stub-env dir "") (list (cons "DIR" dir)))))
+    (list (shell-job "own" env 60 "echo own; \"$DIR/thread\" & sleep 0.5")
+          (vec "lasting" (list (sh/path-join dir "thread")) env nil 2)
+          (vec "wait" (list (sh/path-join dir "wait")) env nil 30)
+          (shell-job "thread" env 60 (cat "echo thread; setsid \"$DIR/thread\" >/dev/null & " (note-left))))))
+
+;; Shell program that notes the last process in the log and waits until that has a session of its own.
+(def- note-left () -> str "echo \"k $!\" >>\"$STUB_LOG\"; until grep -q \") . [0-9]* $! $! \" \"/proc/$!/stat\"; do sleep 0.05; done")
+
+;; The names of jobs.
+(def- labels ((jobs (list any))) -> (list str) (if (null jobs) nil (cons (str (at (car jobs) 0)) (labels (cdr jobs)))))
+
+;; True when each of xs is in ys.
+(def- within ((xs (list str)) (ys (list str))) -> bool (or (null xs) (and (not (null (member (car xs) ys))) (within (cdr xs) ys))))
+
+;; Job name for the shell program script, with env and a time limit in seconds.
+(def- shell-job ((name str) (env (list (pair str (? str)))) (limit i64) (script str)) -> any (vec name (list "/bin/sh" "-c" script) env nil limit))
+
+;; The processes that go on on purpose, which jobs have noted in the lines of the log.
+(def- kept ((lines (list str))) -> (list str)
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) "k ") (cons (sub (car lines) 2 (len (car lines))) (kept (cdr lines))))
+    (t (kept (cdr lines)))))
+
+;; How many of the processes pids have a thread that sleeps.
+(def- running ((pids (list str))) -> i64 !exec
+  (len (s/split-ws (at (sh/exec-cmd (append (list "/bin/sh" "-c" "for p; do ! grep -qs ') S ' /proc/$p/task/*/stat || echo \"$p\"; done" "sh") pids) "") 1))))
+
+;; Send SIGKILL to the processes pids.
+(def- kill-all ((pids (list str))) -> bool !exec
+  (fx= (at (sh/exec-cmd (append (list "/bin/sh" "-c" "kill -s KILL \"$@\"" "sh") pids) "") 0) 0))
+
+;; For each result of a job its exit status, its output, and what its errors say about that: "open", "not read" or "".
+(def- outcomes ((rs (list any))) -> (list any)
+  (if (null rs) nil
+    (let* ((r (car rs)) (err (at r 3)))
+      (cons (list (at r 1) (at r 2)
+              (cond ((s/contains err "[FAIL] the output was still open 3 s after the end, in a process that this run leaves alone") "open")
+                    ((s/contains err "[FAIL] the output is not there, or was not read to its end") "not read")
+                    (t "")))
+            (outcomes (cdr rs))))))
+
+;; Nothing starts when alien-run has ended before the program asks for it. That is so when its parent is another process, whose
+;; command line names the program as well, or an alien-run that runs another program and only has the name of this one in its
+;; arguments. With the right alien-run above, the run starts. Nor does anything start when alien-run has ended before the first
+;; job. When it ends just after that, the watcher ends the job and the runner, for which a `sleep` stands here.
+(def- ended-checks ((dir str) (runner str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (write-file (sh/path-join dir "log") "")
+  (let* ((env (stub-env dir "")) (home (sh/path-join dir "jobs")) (_d (sh/mkdir-p home)) (mark (sh/path-join dir "ran"))
+         (r (run-below dir runner (list "sh" "/x/run_ml_tests.aln"))) (r2 (run-below dir runner (list "alien-run" "/x/other.aln" "/x/run_ml_tests.aln")))
+         (none (sh/read-file-or (sh/path-join dir "log") "")) (_r3 (run-below dir runner (list "alien-run" "-O2" "y/run_ml_tests.aln" "/x/other.aln")))
+         (a (xa-try (lambda () (session/run-jobs (vec "1:1" "gone" home dir) 1 (list "a") nil (list (vec "a" (list "touch" mark) env nil 9))))))
+         (pid (s/trim (at (sh/exec-env env (list "/bin/sh" "-c" "sleep 80 </dev/null >/dev/null 2>&1 & echo $!") "") 1)))
+         (b (session/run-one (vec (cat pid ":" (stat-field pid 20)) "gone" home dir) (or (sh/cwd) ".") env (list "sleep" "80"))))
+    (check "exit status without alien-run, or with that of another program" (list (at r 0) (at r2 0)) (list 1 1))
+    (check (cat "reason without alien-run: " (at r 2)) (s/contains (at r 2) "alien-run, which started this run, has ended") t)
+    (check (cat "reason with the alien-run of another program: " (at r2 2)) (s/contains (at r2 2) "alien-run, which started this run, has ended") t)
+    (check "commands without alien-run, or with that of another program" none "")
+    (check "commands with the right alien-run" (names (cdr (read-log (s/split-lines (sh/read-file-or (sh/path-join dir "log") "")) 0 0 nil)))
+      (list "m68_hstu_aliens_test"))
+    (check "files left without alien-run" (sys-readdir (sh/path-join dir "tmp")) nil)
+    (check "jobs without alien-run" (list (at a 0) (sh/exists-p mark)) (list 'err nil))
+    (check "exit status of a job after SIGTERM from its watcher" (at b 0) 143)
+    (wait-for "a job or its runner goes on without alien-run" dir 300 (lambda (pids) (null pids)))
+    t))
+
+;; Run the program runner for one suite in the stub repository of dir, with ALIEN_SCRIPT_PATH for run_ml_tests.aln, below a shell
+;; script that has the first of parent as its name and the others on its command line.
+(def- run-below ((dir str) (runner str) (parent (list str))) -> (tuple i64 str str) (!fs !exec)
+  (let* ((names (sh/path-join dir "parents")) (_1 (sh/mkdir-p names)) (prog (sh/path-join names (car parent)))
+         (_2 (write-file prog "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done; shift; \"$@\"; exit $?\n")) (_3 (sh/exec-cmd (list "chmod" "755" prog) "")))
+    (sh/exec-in-dir (sh/path-join dir "repo") (append (stub-env dir "") (list (cons "ALIEN_SCRIPT_PATH" "/x/run_ml_tests.aln")))
+      (append (cons prog (cdr parent)) (list "--" runner "--fast" "m68")) "")))
+
+;; A newline in TMPDIR is refused before anything starts, and the folder that its first line names stays as it is. So does a
+;; folder that is there already when a worker gets it for its files. A relative TMPDIR is as good as another one, also when the
+;; run does not start in the repository, where the suites run.
+(def- folder-checks ((dir str) (runner str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((victim (sh/path-join dir "victim")) (_1 (sh/mkdir-p (cat victim "\nx"))) (_2 (sh/mkdir-p victim)) (env (stub-env dir ""))
+         (_3 (write-file (sh/path-join victim "data") "kept")) (_4 (write-file (sh/path-join dir "log") "")) (repo (sh/path-join dir "repo"))
+         (r (sh/exec-in-dir repo (append env (list (cons "TMPDIR" (cat victim "\nx")))) (list runner "--fast" "m68") "")))
+    (check "a newline in TMPDIR" (at r 0) 2)
+    (check "commands with a newline in TMPDIR" (sh/read-file-or (sh/path-join dir "log") "") "")
+    (check "the folder that its first line names" (sys-readdir victim) (list "data"))
+    (check "a worker with a folder in use" (at (sh/exec-in-dir repo env (list runner "--worker" victim "--fast" "m68") "") 0) 1)
+    (check "the folder in use" (sys-readdir victim) (list "data"))
+    (sh/exec-in-dir (sh/path-join repo "build") (append env (list (cons "TMPDIR" "../../tmp"))) (list runner "--fast" "m68") "")
+    (let ((ran (cdr (read-log (s/split-lines (sh/read-file-or (sh/path-join dir "log") "")) 0 0 nil))))
+      (check "commands with a relative TMPDIR" (names ran) (list "m68_hstu_aliens_test"))
+      (check "relative TMPDIR for a suite" (s/starts-with (cadr (car ran)) "/") t))))
+
+;; What of the tools and folders that the checks with processes need is missing, or "".
+(def- missing () -> str (!fs-ro !exec !try)
+  (cond
+    ((not (sh/file-p "/proc/self/environ")) "/proc")
+    ((null (sh/which "setsid")) "setsid")
+    ((null (sh/which "mkfifo")) "mkfifo")
+    ((null (sh/find-timeout)) "timeout")
+    ((fx< (at (sched/cpu-plan 2 t 1 (limits/free-mib)) 0) 2) "memory for two sections")
+    (t "")))
+
+;; Entry point for alien-run.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (limit-checks)
+  (plan-checks)
+  (print "[PASS] CPU and memory limits, and plans")
+  (sh/with-temp-dir "ml-suite" (lambda (dir) (daemon-checks dir)))
+  (sh/with-temp-dir "ml-suite"
+    (lambda (dir)
+      (let* ((root (or (sh/cwd) "."))
+             (b (sh/exec-cmd (list "build/alien-run" "--build-only" "--lib-dir" "lib" "tests/ml/run_ml_tests.aln") ""))
+             (runner (last-line (s/split-lines (s/trim (at b 1))))) (none (missing)))
+        (check (cat "run_ml_tests.aln does not compile: " (at b 2)) (at b 0) 0)
+        (make-stubs dir)
+        (folder-checks dir runner)
+        (print "[PASS] a newline in TMPDIR and a folder in use are refused, and a relative TMPDIR works")
+        (if (not (equal none "")) (print (cat "[SKIP] commands at a time, time limits and SIGTERM: " none " not found"))
+          (progn
+            (session-checks dir)
+            (unstarted-check dir "watch")
+            (unstarted-check dir "readers")
+            (print "[PASS] jobs come back in time, and have failed when their output stays open, which ends nobody")
+            (width-checks dir runner)
+            (print "[PASS] every check, no command twice, and as many at a time as --jobs says")
+            (ended-checks dir runner)
+            (stop-checks root dir runner)
+            (print "[PASS] nothing goes on without its worker, its runner or alien-run"))))))
+  (print "ML_SUITE_RUNNER_OK")
+  0)
+
+;; Last of xs, or "".
+(def- last-line ((xs (list str))) -> str (cond ((null xs) "") ((null (cdr xs)) (car xs)) (t (last-line (cdr xs)))))
+
+(main)

@@ -1,0 +1,102 @@
+;;; tests/ml/cpu/suite/schedule.aln -- When run_ml_tests.aln starts its sections and suites, and how many at a time.
+;;; Nothing here decides whether one runs: every section or job comes back once, and the parts of pure_gpu are at most
+;;; replaced by the one section that runs all of them. The times behind the lists are those of a 192-CPU machine.
+
+(module cpu.suite.schedule
+  (import sh :as sh)
+  (import str :as s)
+  (export roomy-p start-order start-suites cpu-plan join-pure-gpu pure-gpu-width)
+
+  ;; The members of xs that name-of names in names (want t), or all others (want nil), in the order of xs.
+  (def- (pick a) ((name-of (fn (a) str)) (xs (list a)) (names (list str)) (want bool)) -> (list a)
+    (cond
+      ((null xs) nil)
+      ((eq want (not (null (member (name-of (car xs)) names)))) (cons (car xs) (pick name-of (cdr xs) names want)))
+      (t (pick name-of (cdr xs) names want))))
+
+  ;; The members of xs that name-of names in names, in the order of names.
+  (def- (pick-each a) ((name-of (fn (a) str)) (xs (list a)) (names (list str))) -> (list a)
+    (if (null names) nil
+      (append (pick name-of xs (list (car names)) t) (pick-each name-of xs (cdr names)))))
+
+  ;; xs with those named in first at the front, in the order of first, and those named in last at the end.
+  (def- (arrange a) ((name-of (fn (a) str)) (first (list str)) (last (list str)) (xs (list a))) -> (list a)
+    (append (pick-each name-of xs first) (pick name-of xs (append first last) nil) (pick-each name-of xs last)))
+
+  ;; True when each of jobs workers has eight of cpus CPUs or more, so that they do not slow each other down.
+  (def roomy-p ((jobs i64) (cpus i64)) -> bool (fx>= cpus (fx* 8 jobs)))
+
+  ;; The sections secs in the order to start them. m3a builds the cached alien-ml-rt daemon and starts first. Those that
+  ;; reuse the daemon start last: one that starts before m3a is done compiles its own. When roomy, the parts of pure_gpu
+  ;; with a suite of two minutes or more go in between, longest suite first, so that none is left to run alone at the end.
+  ;; Otherwise they keep their order. On four CPUs, pure_gpu_z beside pure_gpu_t needs nearly all the time a worker has.
+  (def start-order ((secs (list str)) (roomy bool)) -> (list str)
+    (arrange (lambda ((sec str)) -> str sec)
+      (append (list "m3a" "pure_gpu")
+        (if (not roomy) nil
+          (list "pure_gpu_t" "pure_gpu_g" "pure_gpu_z" "pure_gpu_r" "pure_gpu_f" "pure_gpu_v" "pure_gpu_a" "pure_gpu_u"
+                "pure_gpu_o" "pure_gpu_e" "pure_gpu_j" "pure_gpu_s" "pure_gpu_q" "pure_gpu_i" "pure_gpu_k")))
+      (list "m2b" "m3b" "m4" "m0_f" "m0_g")
+      secs))
+
+  ;; One job of sh/run-parallel, as run_ml_tests.aln makes them: #(#(label marker) argv env cwd limit).
+  (type Job (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))
+
+  ;; File name, without folder and extension, of the first .aln file in argv, or "" when there is none.
+  (def- first-stem ((argv (list str))) -> str
+    (cond
+      ((null argv) "")
+      ((s/ends-with (car argv) ".aln") (let ((b (sh/basename (car argv)))) (sub b 0 (fx- (len b) 4))))
+      (t (first-stem (cdr argv)))))
+
+  ;; The jobs of pure_gpu, or of a part of it, in the order to start them. The sixteen longest suites start at once.
+  ;; Then come the short ones and any suite not named here, so that a new one is never left to run alone at the end.
+  ;; After them start the others of 80 s or more, longest first, and last the short ones that reuse the daemon of m3a.
+  ;; m18_w8b and m18_w8e reuse it too, but only in their last step.
+  (def start-suites ((jobs (list Job))) -> (list Job)
+    (arrange (lambda ((job Job)) -> str (first-stem (at job 1)))
+      (list "m18_gemm_qmm_dispatch_fs_test" "m18_w10a_plan_p2_fs_test" "m18_w7b_hybrid_tbe_hstu_fs_test"
+            "m18_w10d_cuda_shampoo_cg_fs_test" "m18_c7a_rt_lib_fs_test" "m18_c8b_audio_omni_tts_fs_test"
+            "m9_cgraph_ptx_audit_test" "m18_w8d_teardown_probes_test" "m18_w10b_path_cluster_fs_test"
+            "m18_gpu_launch_trace_fs_test" "m18_parquet_programs_fs_test" "m6_cuda_cert_test" "m18_bd2_dma_ops_fs_test"
+            "m20_rt_cpu_selftest_ffi_test" "m18_w8d_nccl_tp_ep_fs_test" "m18_w8f_shampoo_pretrain_fs_test")
+      (list "m18_etbe_frames_fs_test" "m18_w8b_cuda_core_fs_test" "m18_jagged_frames_fs_test"
+            "m18_w7_rt_daemon_fs_test" "m18_quant_verb_frames_fs_test" "m18_w8e_io_ckpt_fs_test"
+            "m18_ann_rl_verb_frames_fs_test" "m18_w10c_cuda_attn_opt_fs_test" "m18_w4e_metal_ffi_lora_fs_test"
+            "m18_w8c_dist_suite_fs_test" "m18_w8a_cublas_fs_test" "m18_w7_postptx_cuda_fs_test"
+            "m18_w6_rt_plan_fs_test" "m18_flash_xform_trace_test" "m18_plan_traces_fs_test"
+            "m36_diffusion_cuda_pure_aln_test" "m17_sm90a_wgmma_ffi_test" "m18_w4d_vlm_qmm_fa4_vk_fs_test"
+            "m18_w7_tbe_ann_fs_test" "m18_w7_cpu_fused_fs_test" "m18_w7a_parquet_dynemb_fs_test"
+            "m12_bh3_dist_ckpt_ag_test" "m18_w4b_gpu_tbe_sr_test")
+      jobs))
+
+  ;; MiB of memory that must be free for each suite that runs. Side by side they take 1.3 GB each on average and at most
+  ;; 2.2 GB, but the largest alone takes 9.6 GB.
+  (def- suite-mib () -> i64 3072)
+
+  ;; n, but at least 1, at most the 16 jobs that sh/run-parallel runs at a time, and at most the suites that fit into mib MiB
+  ;; of memory (-1 when nobody knows how much there is).
+  (def- in-pool ((n i64) (mib i64)) -> i64
+    (let* ((fit (fx/ mib (suite-mib))) (most (if (or (fx< mib 0) (fx> fit 16)) 16 fit)))
+      (cond ((or (fx< n 1) (fx< most 1)) 1) ((fx> n most) most) (t n))))
+
+  ;; How the cpu suite, or a part of it, runs with --jobs jobs on cpus CPUs and mib MiB of free memory: #(workers width),
+  ;; with workers sections at a time and one suite at a time in each. When width is not 0, one worker runs all of pure_gpu
+  ;; instead, width suites at a time. Most parts of pure_gpu hold a single suite, so they would take up nearly every worker
+  ;; and still leave most of the CPUs idle. That needs the whole suite, two workers or more, eight CPUs for each, and memory
+  ;; for all suites. In every other case no more than jobs suites run at a time, and with jobs 1 only ever one.
+  (def cpu-plan ((jobs i64) (part-p bool) (cpus i64) (mib i64)) -> (tuple i64 i64)
+    (let* ((n (in-pool jobs mib)) (width (in-pool (fx* 2 n) mib))
+           (room (or (fx< mib 0) (fx>= mib (fx* (suite-mib) (fx+ n (fx- width 1)))))))
+      (vec n (if (and (not part-p) (fx> n 1) (roomy-p n cpus) room) width 0))))
+
+  ;; The sections secs with the one section pure_gpu in place of its parts.
+  (def join-pure-gpu ((secs (list str)) (parts (list str))) -> (list str)
+    (cons "pure_gpu" (pick (lambda ((sec str)) -> str sec) secs parts nil)))
+
+  ;; How many suites of pure_gpu, or of a part of it, to run side by side when nothing else runs, on cpus CPUs with mib MiB
+  ;; of free memory: one per four CPUs, because each compiles in parallel itself. Below 16 CPUs all of pure_gpu takes one
+  ;; per two, up to four. A jobs other than 0 is an upper limit.
+  (def pure-gpu-width ((jobs i64) (part-p bool) (cpus i64) (mib i64)) -> i64
+    (let ((w (in-pool (cond ((or part-p (fx>= cpus 16)) (fx/ cpus 4)) ((fx> cpus 8) 4) (t (fx/ cpus 2))) mib)))
+      (if (and (fx> jobs 0) (fx< jobs w)) jobs w))))

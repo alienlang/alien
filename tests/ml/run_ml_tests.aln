@@ -14,6 +14,9 @@
 (import sjson :as j)
 (import testkit :as tk)
 (import ml.cabi_harness :as ch)
+(import cpu.suite.schedule :as sched)
+(import cpu.suite.limits :as limits)
+(import cpu.suite.session :as session)
 
 ;;; ============================================================================
 ;;; Section 0: Hygienic Macros & Compile-Time Suite Table Builders
@@ -358,6 +361,9 @@
   (let ((root (suite-helper-root argv)))
     (if (null root) argv (add-lib-root argv root nil))))
 
+;; Where this worker starts its suites: its folder is its second argument, after "--worker".
+(def- here () -> session/Place (!io !exec) (session/worker-place (nth 2 (sys-argv))))
+
 ;; Run argv in repo-dir and verify rc==0 and marker in stdout, updating tally. Skips checks outside the tally's part.
 (def run-marker-check (repo-dir desc argv env-pairs marker tally) (!io !exec)
   (let* ((ord (at tally 3))
@@ -365,7 +371,7 @@
     (if (not (fx= (fxmod ord (at tally 5)) (at tally 4)))
       next
       (let* ((start (sys-time-ns))
-             (res (sh/exec-in-dir repo-dir env-pairs (with-helper-root argv) ""))
+             (res (session/run-one (here) repo-dir env-pairs (with-helper-root argv)))
              (ms-i (fx/ (fx- (sys-time-ns) start) 1000000)))
         (report-marker-result desc marker (at res 0) (at res 1) (at res 2) ms-i next)))))
 
@@ -2658,9 +2664,9 @@
              (width (rt-aln-width jobs))
              (lib-flags (rt-aln-lib-flags repo-dir))
              (s1-jobs (rt-aln-stage1-jobs repo-dir alien alien-run tbin tmp-dir lib-flags suites 0 nil))
-             (s1-res (sh/run-parallel width s1-jobs))
+             (s1-res (session/run-jobs (here) width (numbered "a" 0 s1-jobs) nil s1-jobs))
              (s2-jobs (rt-aln-stage2-jobs repo-dir tbin s1-res nil))
-             (s2-res (if (null s2-jobs) nil (sh/run-parallel width s2-jobs)))
+             (s2-res (if (null s2-jobs) nil (session/run-jobs (here) width (numbered "b" 0 s2-jobs) nil s2-jobs)))
              (s2-map (rt-aln-index-s2 s2-res (make-map))))
         (rt-aln-fold-results s1-res s2-map t0)))))
 
@@ -2681,7 +2687,7 @@
       (t
        (let* ((t0 (if (or (equal section "m13") (equal section "m14"))
                     (tally-init)
-                    (run-section repo-dir alien tmp-dir section)))
+                    (run-section repo-dir alien tmp-dir section jobs)))
               (t1 (if (or (equal section "m13") (equal section "all"))
                     (run-m13 repo-dir alien tmp-dir t0)
                     t0))
@@ -3117,8 +3123,8 @@
          (base (ml-pick-exec-base cands)))
     (if (null base) nil (list (cons "TMPDIR" base)))))
 
-;; Run the requested ML test section or section part, returning its tally.
-(def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !actors !try)
+;; Run the requested ML test section or section part, returning its tally. Only pure_gpu uses jobs.
+(def run-section (repo-dir alien tmp-dir section jobs) (!io !fs !fs-ro !exec !actors !try)
   (cond
     ((equal section "p1b_frontier")
      (let ((t0 (run-marker-check repo-dir "p1b_frontier_sm90a_ptxas Gate S"
@@ -3196,9 +3202,9 @@
          (("m11") (run-modes repo-dir alien "m11_bug_swarm_neon2_r42_test"
                     "tests/ml/cpu/m11_bug_swarm_neon2_r42_test.aln"
                     nil "M11_BUG_SWARM_NEON2_R42_ALL_PASSED" (ml-modes)))
-         (("serve") (run-serve repo-dir alien))
+         (("serve") (run-serve repo-dir alien tmp-dir))
          (("train") (run-train-host repo-dir alien))
-         (("pure_gpu") (run-pure-gpu repo-dir))
+         (("pure_gpu") (run-pure-gpu repo-dir jobs))
          (("cli") (run-cli repo-dir alien tmp-dir)))))))
 
 ;; Fold sh/run-parallel marker-check results in deterministic order into tally.
@@ -3209,16 +3215,17 @@
       (fold-par-markers (cdr rs)
         (report-marker-result (at meta 0) (at meta 1) (at r 1) (at r 2) (at r 3) (at r 4) tally)))))
 
+;; Names prefix0, prefix1, ... from number i on, one for each of xs.
+(def- numbered ((prefix str) (i i64) (xs (list any))) -> (list str)
+  (if (null xs) nil (cons (cat prefix (str i)) (numbered prefix (fx+ i 1) (cdr xs)))))
+
 ;; Build alien-run parallel job list from (desc args marker) specs.
-(def- build-pgpu-jobs ((repo-dir str) (specs (list (list any)))
-                       (acc (list (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))))
+(def- build-pgpu-jobs ((repo-dir str) (specs (list (list any))))
     -> (list (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))
-  (if (null specs)
-    (reverse acc)
-    (let ((sp (car specs)))
-      (build-pgpu-jobs repo-dir (cdr specs)
-        (cons (vec (vec (str (nth 0 sp)) (str (nth 2 sp)))
-                   (with-helper-root (cons "build/alien-run" (cons "--lib-dir" (cons "lib" (nth 1 sp))))) nil repo-dir (job-limit-s)) acc)))))
+  (if (null specs) nil
+    (let* ((sp (car specs)) (argv (cons "build/alien-run" (cons "--lib-dir" (cons "lib" (nth 1 sp))))))
+      (cons (vec (vec (str (nth 0 sp)) (str (nth 2 sp))) (with-helper-root argv) nil repo-dir (job-limit-s))
+            (build-pgpu-jobs repo-dir (cdr specs))))))
 
 ;; Elements of xs with index in [lo, hi), where i is the index of its first element.
 (def- slice-list (xs (i i64) (lo i64) (hi i64))
@@ -3233,10 +3240,9 @@
     (if (fx= parts 1) xs
       (slice-list xs 0 (nth part cuts) (if (fx= next parts) (len xs) (nth next cuts))))))
 
-;; Run Pure-Alien GPU CPU regressions (CPU CUDA/runtime suites, Wave 1A + Wave 5B Batch 1 GIR + bridges + ROCm + diffusion + FSM), up to
-;; four at a time but no more than one per two CPUs, since each compiles in parallel itself. A part runs its slice serially
-;; because the cpu suite already runs parts side by side.
-(def- run-pure-gpu ((repo-dir str) (tally (list i64))) -> (list i64) (!io !fs-ro !exec !actors !try)
+;; Run Pure-Alien GPU CPU regressions (CPU CUDA/runtime suites, Wave 1A + Wave 5B Batch 1 GIR + bridges + ROCm + diffusion + FSM),
+;; as many side by side as sched/pure-gpu-width allows with --jobs max-jobs, in the order of sched/start-suites.
+(def- run-pure-gpu ((repo-dir str) (max-jobs i64) (tally (list i64))) -> (list i64) (!io !fs-ro !exec !actors !try)
   (let* ((specs
            (ml-pgpu-specs
              ("CUDA PTX catalog, mock driver parity, faults and collectives (m6_cuda_cert_test)" "gpu" "m6_cuda_cert_test" "M6_ALL_TESTS_PASSED")
@@ -3324,19 +3330,21 @@
              ("Wave 8D bounded teardown & no-ncclCommDestroy probes (m18_w8d_teardown_probes_test)" "runtime_leaves" "m18_w8d_teardown_probes_test" ok)
              ("Wave C8B Conv1D/TTS/Whisper/Omni/Omni-Talker freestanding leaves (m18_c8b)" "ffi/host_leaves" "m18_c8b_audio_omni_tts_fs_test" ok)
              ("MXFP4 quantizer PTX against the reference (m18_mxfp4_quant_ptx_exec_test)" raw
-              ("--lib-dir" "ext/ml/kernels" "tests/ml/gpu/m18_mxfp4_quant_ptx_exec_test.aln") "M18_MXFP4_QUANT_PTX_EXEC_ALL_PASSED")))
+              ("--lib-dir" "ext/ml/kernels" "tests/ml/gpu/m18_mxfp4_quant_ptx_exec_test.aln") "M18_MXFP4_QUANT_PTX_EXEC_ALL_PASSED")
+             ("How this runner plans a run, what it starts, and how it ends its suites (suite_runner_test)" raw
+              ("--lib-dir" "tests/ml" "tests/ml/cpu/suite/suite_runner_test.aln") "ML_SUITE_RUNNER_OK")))
          (fsm-job (vec (vec "Pure-Alien AlienFSM smoke, adversarial ABI & fuzz suite (ext/ml/fsm)" "DIFFERENTIAL FUZZING COMPLETE")
                        (list "/bin/sh" "-c"
                              "set -eu; if ! command -v make >/dev/null 2>&1; then echo '[SKIP] ext/ml/fsm: make not found'; echo '[SKIP-SUITE] ext/ml/fsm: make not found'; exit 0; fi; d=$(mktemp -d); trap 'rm -rf -- \"$d\"' EXIT; make -C ext/ml/fsm BUILD_DIR=\"$d\" test test-adversarial fuzz")
                        nil repo-dir (job-limit-s)))
-         (jobs (append (build-pgpu-jobs repo-dir specs nil) (list fsm-job)))
-         (half (fx/ (sh/nproc) 2))
-         (width (cond ((or (fx> (at tally 5) 1) (fx< half 2)) 1) ((fx> half 4) 4) (t half))))
+         (jobs (append (build-pgpu-jobs repo-dir specs) (list fsm-job)))
+         (mine (sched/start-suites (part-slice jobs "pure_gpu" (at tally 4) (at tally 5))))
+         (width (sched/pure-gpu-width max-jobs (fx> (at tally 5) 1) (limits/cpu-count) (limits/free-mib))))
     (if (fx= (at tally 4) 0)
       (print (cat "[INFO] pure_gpu: m18_wave5_dlpack_fs_test now runs via "
                   "`make test-ml-serve` and `make test-ml-vulkan`"))
       nil)
-    (fold-par-markers (sh/run-parallel width (part-slice jobs "pure_gpu" (at tally 4) (at tally 5))) tally)))
+    (fold-par-markers (session/run-jobs (here) width (numbered "p" 0 mine) nil mine) tally)))
 
 ;; Run AlienTrain-GPU compiled Pure-Alien control-plane tests and the Shard-10 CI coverage guard.
 ;; Shard 10 targets (test-ml-train, test-ml-dw-gpu, test-moe) already run test-pinned-async-lt,
@@ -3358,7 +3366,7 @@
 ;; Runs the CPU-only AlienServe PTX gates, M40, TP4 scheduler, and QDecode checks.
 ;; Shard 10 test-ml-serve already runs ext/ml/serve test-host and alien_serve_e2e_test (--acr -O2);
 ;; --full mode still exercises alien_serve_e2e_test at -O1 which Shard 10 does not run.
-(def- run-serve ((repo-dir str) (alien str) (tally (list i64))) -> (list i64) (!io !fs-ro !exec)
+(def- run-serve ((repo-dir str) (alien str) (tmp-dir str) (tally (list i64))) -> (list i64) (!io !fs-ro !exec)
   (let* ((modes (if (ml-fast-p) (list 'o2) (list 'o1 'o2)))
          (_info (if (fx= (at tally 4) 0)
                   (print (cat "[INFO] serve: ext/ml/serve test-host and -O2 alien_serve_e2e_test "
@@ -3375,10 +3383,16 @@
                    ("M40 AlienServe Pure-Alien 76-kernel PTX + 48-export C11 ABI + Mock-libcuda E2E" "llm" "m40_serve_cuda_pure_aln_test" ok)))
                (run-modes repo-dir alien "m15_tp4_itl_p99_sched_test" "tests/ml/llm/multi_gpu/m15_tp4_itl_p99_sched_test.aln"
                  (list "--acr") "M15_TP4_ITL_P99_SCHED_PASS" modes)))
-         (miss-cc (missing-tool (list (list "clang" "gcc" "cc")))))
-    (ml-need-cc miss-cc "m18_qdecode_bf16_fast_test" modes t2
-      (run-modes repo-dir alien "m18_qdecode_bf16_fast_test"
-        "tests/ml/cpu/m18_qdecode_bf16_fast_test.aln" nil "M18_QDECODE_BF16_FAST_PASSED" modes t2))))
+         (miss-cc (missing-tool (list (list "clang" "gcc" "cc"))))
+         ;; m18 in all modes counts as one check for the split into parts, because the modes share one native daemon. It is new in
+         ;; every run and stays in the folder of the run: no hash of the sources can tell what C compiler built a cached one.
+         (ord (at t2 3))
+         (all (list (at t2 0) (at t2 1) (at t2 2) 0 0 1))
+         (t3 (if (not (fx= (fxmod ord (at t2 5)) (at t2 4))) all
+               (ml-need-cc miss-cc "m18_qdecode_bf16_fast_test" modes all
+                 (run-modes-entry-env repo-dir alien "m18_qdecode_bf16_fast_test" "tests/ml/cpu/m18_qdecode_bf16_fast_test.aln" nil
+                   "main" "M18_QDECODE_BF16_FAST_PASSED" modes (list (cons "ALIEN_ML_RT_DIR" tmp-dir)) all)))))
+    (append (list (at t3 0) (at t3 1) (at t3 2) (fx+ ord 1)) (cddr (cddr t2)))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
@@ -3387,13 +3401,11 @@
        "|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli"
        "|verify [--cert <path>]|cuda|p1b_frontier|vlm_sm90a|multigpu]"))
 
-;; CPU milestone sections executed by `cpu` (fast omits slow C/Triton build benchmarks m2a & m8). m3a comes first because it
-;; builds the cached alien-ml-rt daemon that m2b, m3b, m4 and m46 reuse; started together, each would compile its own.
+;; CPU milestone sections executed by `cpu` (fast omits slow C/Triton build benchmarks m2a & m8), in the order that the cuts
+;; of part-cut-table count. sched/start-order decides which of them start first.
 (def- cpu-ml-sections ((fast bool)) -> (list str)
-  (if fast
-    (list "m3a" "train" "m1a" "m1b" "m68" "m70" "m71" "serve" "m2b" "m3b" "m4" "m0" "pure_gpu")
-    (list "m3a" "train" "m1a" "m1b" "m68" "m70" "m71" "serve" "m2b" "m3b" "m4" "m0" "pure_gpu"
-          "m2a" "m8")))
+  (append (list "m3a" "train" "m1a" "m1b" "m68" "m70" "m71" "serve" "m2b" "m3b" "m4" "m0" "pure_gpu")
+          (if fast nil (list "m2a" "m8"))))
 
 ;; Part names base_a..base_z, base_aa..base_zz for parts k..n-1.
 (def- part-names ((base str) (k i64) (n i64)) -> (list str)
@@ -3423,7 +3435,7 @@
      (if (null (cdr args))
        (vec jobs fmode nil "missing integer argument for --jobs")
        (let ((n (s/parse-uint (cadr args))))
-         (if (or (null n) (fx< n 1) (fx> n 32))
+         (if (or (not (fixnump n)) (fx< n 1) (fx> n 32))
            (vec jobs fmode nil "invalid --jobs value (expected 1..32)")
            (parse-ml-flags (cddr args) n fmode sec)))))
     ((not (equal sec "")) (vec jobs fmode nil "--section cannot be combined with another section or command"))
@@ -3458,16 +3470,20 @@
        (vec 'run (car rest0) "" jobs fmode))
       (t (vec 'err "" "" jobs fmode)))))
 
-;; Build parallel worker jobs invoking this runner for each ML milestone section.
-(def- build-ml-par-jobs ((self-bin str) (env (list (pair str str))) (cwd str) (fast bool)
-                         (secs (list str)) (acc (list (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))))
+;; Environment of the worker with the folder dir. The temporary files of all its suites are in there too, so they go with it when
+;; the run is stopped.
+(def- worker-env ((fast bool) (dir str)) -> (list (pair str str)) (list (cons "ALIEN_ML_FAST" (if fast "1" "0")) (cons "TMPDIR" dir)))
+
+;; Build parallel worker jobs invoking this runner for each ML milestone section, with a folder below run-dir for each. A worker
+;; runs one suite at a time, but the one for all of pure_gpu runs width side by side and has the time of the workers for its
+;; parts, by width.
+(def- build-ml-par-jobs ((self-bin str) (cwd str) (fast bool) (width i64) (run-dir str) (secs (list str)))
     -> (list (tuple (tuple str str) (list str) (? (list (pair str str))) str i64))
-  (if (null secs)
-    (reverse acc)
-    (let* ((sec (car secs))
-           (argv (if fast (list self-bin "--fast" "--jobs" "1" sec) (list self-bin "--full" "--jobs" "1" sec))))
-      (build-ml-par-jobs self-bin env cwd fast (cdr secs)
-                         (cons (vec (vec sec "") argv env cwd (worker-limit-s)) acc)))))
+  (if (null secs) nil
+    (let* ((sec (car secs)) (whole (equal sec "pure_gpu")) (dir (sh/path-join run-dir sec))
+           (limit (if whole (fx/ (fx* (len (cpu-workers (list sec))) (worker-limit-s)) width) (worker-limit-s)))
+           (argv (list self-bin "--worker" dir (if fast "--fast" "--full") "--jobs" (str (if whole width 1)) sec)))
+      (cons (vec (vec sec "") argv (worker-env fast dir) cwd limit) (build-ml-par-jobs self-bin cwd fast width run-dir (cdr secs))))))
 
 ;; Collect and print distinct [SKIP] lines from an ML worker's output.
 (def- collect-ml-skips ((lines (list str)) (seen (map str bool)) (nskip i64)) -> (pair (map str bool) i64) !io
@@ -3522,10 +3538,15 @@
                              (or saw-pass (and (fx= rc 0) (lines-have-rt-aln-pass? (s/split-lines out)))))
         (rt-aln-split-status (cdr results) saw-part saw-pass)))))
 
-;; Execute CPU milestone suites via sh/run-parallel (respects explicit --jobs 1..32; default 8 when unspecified).
-(def- run-cpu-parallel ((jobs-arg i64) (fast bool) (sp (tuple str i64 i64))) -> i64 (!io !fs-ro !exec !actors !try)
+;; Execute CPU milestone suites via sh/run-parallel (respects explicit --jobs 1..32; default 8 when unspecified), or fewer at
+;; a time when memory is short.
+(def- run-cpu-parallel ((jobs-arg i64) (fast bool) (sp (tuple str i64 i64)) (from session/Place)) -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((start (sys-time-ns))
-         (jobs (if (fx> jobs-arg 0) jobs-arg 8))
+         (want (if (fx> jobs-arg 0) jobs-arg 8))
+         (cpus (limits/cpu-count))
+         (plan (sched/cpu-plan want (fx> (at sp 2) 1) cpus (limits/free-mib)))
+         (jobs (at plan 0))
+         (width (at plan 1))
          (repo-dir (resolve-repo-dir))
          (base-secs (cpu-ml-sections fast))
          (rt-found (if (stringp repo-dir) (discover-rt-aln-suites repo-dir) (cons nil nil)))
@@ -3536,13 +3557,15 @@
              ((fx>= rt-n 4) (cpu-workers (append base-secs (list "rt_aln"))))
              (rt-has-any (append (cpu-workers base-secs) (list "rt_aln")))
              (t (cpu-workers base-secs))))
-         (secs (part-slice all-workers "cpu" (at sp 1) (at sp 2)))
-         (env (list (cons "ALIEN_ML_FAST" (if fast "1" "0"))))
-         (cwd (or (sh/cwd) "."))
-         (jlist (build-ml-par-jobs (car (sys-argv)) env cwd fast secs nil))
+         (mine (part-slice all-workers "cpu" (at sp 1) (at sp 2)))
+         (secs (sched/start-order (if (fx> width 0) (sched/join-pure-gpu mine (cpu-workers (list "pure_gpu"))) mine)
+                                  (sched/roomy-p jobs cpus)))
+         (jlist (build-ml-par-jobs (car (sys-argv)) (or (sh/cwd) ".") fast width (at from 2) secs))
          (_ (print (cat "=== Running " (str (len secs)) " ML CPU suites (jobs="
-                        (str jobs) (if fast ", --fast: m0..m1b,m2b,m3a..m4,serve,train (-O2+GC64K)" ", --full: m0..m4,m8,serve,train") ") ===")))
-         (results (sh/run-parallel jobs jlist))
+                        (str jobs) (if (fx< jobs (if (fx< want 16) want 16)) (cat " for lack of memory, not " (str want)) "")
+                        (if (fx> width 0) (cat ", pure_gpu " (str width) " side by side") "")
+                        (if fast ", --fast: m0..m1b,m2b,m3a..m4,serve,train (-O2+GC64K)" ", --full: m0..m4,m8,serve,train") ") ===")))
+         (results (session/run-jobs from jobs secs t jlist))
          (tally (report-ml-par results 0 0 (map) 0))
          (rt-st (rt-aln-split-status results nil nil))
          (rt-all-skip (and (car rt-st) (not (cdr rt-st))))
@@ -3571,7 +3594,9 @@
   (print-lines
     (cons (usage-str)
       '("  --fast / --full  Select 2-mode (-O2, GC64K) or full 3-mode (-O1, -O2, GC64K) matrix"
-        "  --jobs N         Workers for cpu/rt_aln (1..32, capped at 16 at runtime; default 8 cpu, min(4,nproc) rt_aln)"
+        "  --jobs N         Most suites side by side in cpu (1..32, capped at 16 at runtime; default 8), pure_gpu (default one per"
+        "                   four CPUs) and rt_aln (default min(4,nproc)); from 2 on and with 8 N CPUs, all of cpu runs up to 2 N"
+        "                   suites of pure_gpu beside N - 1 others"
         "  --section NAME   Run section NAME; same as naming it last, but may come before other flags"
         "  cpu              Run CPU milestones (m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train in --fast; adds m2a,m8 in --full; adds rt_aln when tests exist)"
         "  SECTION_a, _b..  Part of cpu (5), m0, m2a, m8, serve (4), pure_gpu or rt_aln; SECTION runs all parts"
@@ -3596,15 +3621,16 @@
 ;; A whole section where nothing passed fails, so a broken selection cannot look green. One part of a
 ;; section is different: the cpu suite runs the parts side by side and collects their skips, and a part
 ;; can hold a single suite (the runtime selftest) that a missing optional tool skips outright.
-(def- run-cli-section ((section str) (cert-path str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+(def- run-cli-section ((section str) (cert-path str) (jobs i64) (tmp-dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((repo-dir (resolve-repo-dir)))
     (if (or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/ml/core/m0_num_test.aln"))))
       (progn (print-err "Error: could not locate Alien repository root (missing tests/ml/core/m0_num_test.aln)") 1)
       (let ((alien (resolve-alien-bin repo-dir)))
         (if (or (null alien) (not (and (sh/file-p alien) (sh/exec-p alien))))
           (progn (print-err "Error: alien binary not found (set ALIEN_BIN=/path/to/alien)") 1)
-          (let ((tmp-dir (sh/mktemp-dir "ml_test")))
-            (if (null tmp-dir)
+          ;; tmp-dir goes at the end, so it must be a new folder.
+          (let ((made (and (not (sh/exists-p tmp-dir)) (sh/mkdir-p tmp-dir))))
+            (if (not made)
               (progn (print-err "Error: failed to create temporary directory") 1)
               (let* ((_h (print (cat "=== Running ml test suites (" section ") with " alien " ===")))
                      (tr (xa-try (lambda ()
@@ -3625,9 +3651,37 @@
                       ((fx> s-cnt 0) (print (cat "All executed ML tests PASSED-WITH-SKIPS (" (str s-cnt) " skipped)")) 0)
                       (t (print "All executed ML tests PASSED!") 0))))))))))))
 
-;; Entry point parsing CLI arguments, running selected ML suites (or parallel cpu suite), and returning 0 iff zero failures.
+;; Run section in a worker of its own, with a folder of its own in the home of from, and show what it printed at its end.
+(def- run-in-worker ((section str) (cert-path str) (jobs i64) (fast bool) (from session/Place)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let* ((dir (sh/path-join (at from 2) section))
+         (argv (append (append (list (car (sys-argv)) "--worker" dir) (if (fx> jobs 0) (list "--jobs" (str jobs)) nil))
+                       (cons section (if (equal section "verify") (list "--cert" cert-path) nil))))
+         (r (car (session/run-jobs from 1 (list section) t (list (vec section argv (worker-env fast dir) (or (sh/cwd) ".") nil))))))
+    (print (s/rstrip-nl (at r 2)))
+    (if (not (equal (at r 3) "")) (print-err (s/rstrip-nl (at r 3))) nil)
+    (at r 1)))
+
+;; Run section in workers, each in a session of its own that ends when this process does, and with its files in one folder. by
+;; is this process and the alien-run that started it, from session/origin. Suites run in the repository, so the path of the folder
+;; must not depend on where this process runs, as it does with a relative TMPDIR.
+(def- run-outermost ((by (pair str str)) (section str) (cert-path str) (jobs i64) (fast bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((run-dir (sh/abs-path (sh/mktemp-dir "ml_test"))) (sp (split-section section)))
+    (if (null run-dir)
+      (progn (print-err "Error: failed to create temporary directory") 1)
+      (let* ((from (vec (car by) (cdr by) run-dir run-dir))
+             (r (xa-try (lambda ()
+                  (if (equal (at sp 0) "cpu") (run-cpu-parallel jobs fast sp from) (run-in-worker section cert-path jobs fast from)))))
+             (_rm (sh/rm-rf run-dir)))
+        (if (eq (at r 0) 'ok) (at r 1)
+          (progn (print-err (cat "Error: ML test runner aborted: " (str (at r 1)))) 1))))))
+
+;; Entry point parsing CLI arguments, running selected ML suites (or parallel cpu suite), and returning 0 iff zero failures. A
+;; worker gets "--worker" and its folder first. The first step is to note the alien-run above.
 (def xa-cli-main () (!io !fs !fs-ro !exec !actors !try)
-  (let* ((parsed (parse-cli-args (cdr (sys-argv))))
+  (let* ((by (session/origin "run_ml_tests.aln"))
+         (args (cdr (sys-argv)))
+         (worker (and (pairp args) (pairp (cdr args)) (equal (car args) "--worker")))
+         (parsed (parse-cli-args (if worker (cddr args) args)))
          (kind (at parsed 0)) (section (at parsed 1)) (cert-path (at parsed 2))
          (jobs (at parsed 3)) (fmode (at parsed 4))
          (cur-fast (equal (or (sh/getenv "ALIEN_ML_FAST") "") "1"))
@@ -3635,13 +3689,6 @@
     (cond
       ((eq kind 'help) (print-help))
       ((eq kind 'err) (print-err (usage-str)) 2)
-      ((equal (at (split-section section) 0) "cpu") (run-cpu-parallel jobs want-fast (split-section section)))
-      ((and (or (eq fmode 'fast) (eq fmode 'full)) (not (eq want-fast cur-fast)))
-       (let* ((re-argv (if (fx> jobs 0)
-                         (list (car (sys-argv)) "--jobs" (str jobs) section)
-                         (list (car (sys-argv)) section)))
-              (r (sh/exec-in-dir (or (sh/cwd) ".") (list (cons "ALIEN_ML_FAST" (if want-fast "1" "0"))) re-argv "")))
-         (print (s/rstrip-nl (at r 1)))
-         (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) nil)
-         (at r 0)))
-      (t (run-cli-section section cert-path jobs)))))
+      ((not (equal (session/env-problem) "")) (print-err (cat "Error: " (session/env-problem))) 2)
+      (worker (run-cli-section section cert-path jobs (cadr args)))
+      (t (run-outermost by section cert-path jobs want-fast)))))
