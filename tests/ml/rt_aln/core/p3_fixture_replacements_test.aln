@@ -1,0 +1,950 @@
+;;; tests/ml/rt_aln/core/p3_fixture_replacements_test.aln -- Pure-Alien checks of what three C fixtures used to cover.
+;;;
+;;; 1. m10_ml_pool_stress: the worker pool behind pmap-vec, which the pure runtime uses for host-reduced allreduce.
+;;;    Widths, bursts, gaps around parking, slow workers, traps, quick exits, idle CPU, equal bits on 1 and 8 threads, and
+;;;    jobs that really run on every thread.
+;;; 2. m10_shm_ipc: the XALNSHM1 v2 ring client (shm-ring-attach, shm-ring-call, shm-ring-close). Header bounds, frames,
+;;;    timeouts, late replies, closes and dead servers. The server is a second process of this binary and never outlives it.
+;;; 3. m12_gpu_plan_recsys: the plan kernels that emit_plan_ops emits. They run in ml.ptx_interp and must match host
+;;;    references. Also the 64-bit dense-bias index, the KERNEL_LAUNCH relu kernel and the plan op lines.
+;;;
+;;; No C is compiled and no leaf module is imported. The binary starts itself through /proc/self/exe, so it must be linked
+;;; (--link-exe), as run_ml_tests.aln does. The pinned digests must be the same at every optimization level and GC size.
+
+(import ml.cuda_ops :as cops)
+(import dist_nccl_host :as h)
+(import dist_nccl_plan :as dp)
+(import emit_hstu_fast :as hf)
+(import emit_plan_ops :as po)
+(import emit_tbe_fast :as tf)
+(import emit_topk_fast :as tk)
+(import ml.bin_codec :as bc)
+(import ml.gpu_ir :as ir)
+(import ml.math_pure :as mp)
+(import ml.num :as n)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import ml.tbe :as tbe)
+(import ml.tbe_rt :as tr)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+(extern-c c-clock "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-read "read" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-poll "poll" ((fds c-ptr) (n u64) (ms i32)) -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-ftruncate "ftruncate" ((fd i32) (n i64)) -> i32)
+(extern-c c-flock "flock" ((fd i32) (op i32)) -> i32)
+(extern-c c-mmap "mmap" ((a c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+(extern-c c-syscall "syscall" ((nr i64) (a c-ptr) (op i64) (v i64) (ts c-ptr) (b c-ptr) (v3 i64)) -> i64)
+
+;; ---- Shared helpers ----
+
+;; Counts one passed check, or stops the test.
+(def- ck ((label str) (ok bool)) -> i64 (if ok 1 (error (cat "p3_fixture_replacements: " label))))
+;; Checks that two values are equal and shows both when they are not.
+(def- same ((label str) (got any) (want any)) -> i64
+  (if (equal got want) 1 (error (cat "p3_fixture_replacements: " label ": got " (format-sexp got) ", want " (format-sexp want)))))
+;; Sum of check counts.
+(def- sum ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))
+;; f applied to each element, in order.
+(def- (each !e) ((f (fn (any) any !e)) (xs (list any)) (acc (list any))) -> (list any) !e
+  (if (null xs) (reverse acc) (each f (cdr xs) (cons (f (car xs)) acc))))
+;; Integers a..b-1.
+(def- upto ((a i64) (b i64)) -> (list i64) (upto-from a (fx- b 1) nil))
+(def- upto-from ((a i64) (i i64) (acc (list i64))) -> (list i64) (if (fx< i a) acc (upto-from a (fx- i 1) (cons i acc))))
+;; First 16 hex digits of the SHA-256 of a byte string.
+(def- digest ((b str)) -> str (sub (s/bytes-to-hex (sha256 b)) 0 16))
+;; Path of this binary. The link itself would name another program once a wrapper such as env runs.
+(def- self-path () -> str !fs-ro (or (sys-readlink "/proc/self/exe") (error "p3_fixture_replacements: no /proc/self/exe")))
+;; Runs this binary again in a role, with extra environment, and returns its trimmed output.
+(def- self-run! ((env (list (pair str str))) (args (list str))) -> str (!io !fs-ro !exec)
+  (let ((r (sh/exec-env env (cons (self-path) args) "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) (error (cat "p3_fixture_replacements: role " (car args) " rc " (str (at r 0)) ": " (at r 1) (at r 2))))))
+;; Milliseconds since a sys-time-ns reading.
+(def- ms-since ((t0 i64)) -> i64 !io (fx/ (fx- (sys-time-ns) t0) 1000000))
+;; Next value of the 31-bit generator behind all test data.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+;; Rounds to f32.
+(def- r32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+;; k f32 values in (-scale, scale).
+(def- rnd ((seed i64) (k i64) (scale f64)) -> (list f64) (rnd-from (lcg (fx+ seed 7)) k scale nil))
+(def- rnd-from ((x i64) (k i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx= k 0) (reverse acc)
+    (rnd-from (lcg x) (fx- k 1) scale (cons (r32 (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0))) acc))))
+;; k copies of a value.
+(def- reps ((x any) (k i64)) -> (list any) (each (lambda ((i i64)) -> any x) (upto 0 k) nil))
+;; Absolute value.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; ---- 1. Worker pool ----
+
+;; SplitMix64 of a job seed, a slot and the job width: the value each worker must return, as in the C fixture.
+(def- mix ((seed int) (tid i64) (nt i64)) -> int
+  (let* ((a (u64-xor seed (u64-xor (u64* tid 11400714819323198485) (u64* nt 13787848793156543929))))
+         (b (u64* (u64-xor a (u64-shr a 30)) 13787848793156543929))
+         (c (u64* (u64-xor b (u64-shr b 27)) 10723151780598845931)))
+    (u64-xor c (u64-shr c 31))))
+;; Keeps a worker busy for k steps and returns a value that is never negative.
+(def- burn ((k i64) (x i64)) -> i64 (if (fx<= k 0) x (burn (fx- k 1) (lcg x))))
+
+;; Runs one job of nt slots, where slot slow is delayed, checks every result and folds them into an FNV-1a trace.
+(def- job ((trace int) (nt i64) (seed i64) (slow i64)) -> int
+  (let ((out (pmap-vec (lambda ((tid i64)) -> int (if (fx< (if (fx= tid slow) (burn 300000 seed) 0) 0) 0 (mix seed tid nt)))
+                       (apply vec (upto 0 nt)))))
+    (ck (cat "job width " (str nt)) (fx= (len out) nt))
+    (job-trace out 0 nt seed trace)))
+(def- job-trace ((out vec) (i i64) (nt i64) (seed i64) (trace int)) -> int
+  (if (fx= i nt) trace
+    (let ((v (at out i)))
+      (ck (cat "slot " (str i) " of " (str nt)) (= v (mix seed i nt)))
+      (job-trace out (fx+ i 1) nt seed (u64* (u64-xor trace v) 1099511628211)))))
+;; Runs jobs i..k-1, whose width, seed, slow slot and gap before them come from f as #(width seed slow gap-us).
+(def- jobs ((trace int) (i i64) (k i64) (f any)) -> int (!io !ffi)
+  (if (fx= i k) trace
+    (let* ((j (f i)) (gap (at j 3)))
+      (if (fx> gap 0) (c-usleep gap) 0)
+      (jobs (job trace (at j 0) (at j 1) (at j 2)) (fx+ i 1) k f))))
+
+;; Traps inside a job reach the caller, and the pool still works afterwards.
+(def- trap-jobs ((i i64) (trace int)) -> int !try
+  (if (fx= i 8) trace
+    (let ((r (xa-try (lambda () (pmap-vec (lambda ((t1 i64)) -> i64 (if (fx= t1 i) (error "planted trap") t1)) (vec 0 1 2 3 4 5 6 7))))))
+      (ck "a trap in one slot reaches the caller" (and (not (eq (at r 0) 'ok)) (s/contains (format-sexp (at r 1)) "planted trap")))
+      (trap-jobs (fx+ i 1) (job trace 8 (fx+ 50000 i) -1)))))
+
+;; The fixture's schedule: every width, wide jobs, a burst, narrow and mixed jobs, gaps around parking, and slow slots.
+(def- pool-trace () -> int (!io !ffi !try)
+  (let* ((gaps (vec 0 10 50 150 200 220 250 400 1000 2500))
+         (a (jobs 14695981039346656037 0 13 (lambda ((i i64)) -> vec (vec i (fx+ 1000 i) -1 0))))
+         (b (jobs a 0 4 (lambda ((i i64)) -> vec (vec (at (vec 126 127 1000 4097) i) (fx+ 1900 i) -1 0))))
+         (c (jobs b 0 1500 (lambda ((i i64)) -> vec (vec 8 (fx+ 2000 i) -1 0))))
+         (d (jobs c 0 40 (lambda ((i i64)) -> vec (vec 2 (fx+ 10000 i) -1 20))))
+         (e (jobs d 0 20 (lambda ((i i64)) -> vec (vec (if (fx= (fxand i 1) 0) 8 (fx+ 2 (fxmod i 7))) (fx+ 11000 i) -1 0))))
+         (f (jobs e 0 100 (lambda ((i i64)) -> vec (vec 8 (fx+ 20000 i) -1 (at gaps (fx/ i 10))))))
+         (g (jobs f 0 8 (lambda ((i i64)) -> vec (vec 8 (fx+ 30000 i) i 0)))))
+    (trap-jobs 0 g)))
+
+;; Row r of a k-column matrix from a function of the flat index, as f32.
+(def- row-of ((f any) (r i64) (k i64)) -> f32-vec (f32-vec-from-list (each (lambda ((c i64)) -> any (f (fx+ (fx* r k) c))) (upto 0 k) nil)))
+;; Entries of the fixture's GEMM inputs.
+(def- in-a ((i i64)) -> f64 (f64* (f64 (fx- (fxmod i 19) 9)) 0.05))
+(def- in-b ((i i64)) -> f64 (f64* (f64 (fx- (fxmod (fx+ (fx* i 7) 3) 19) 9)) 0.05))
+;; Bytes of one product row: the sum over k of a[k] * b-row k, in f32 and in order.
+(def- gemm-row ((a f32-vec) (bs vec) (k i64) (n1 i64) (acc f32-vec)) -> str
+  (if (fx= k (len bs)) (bytes-from-tvec acc 0 n1)
+    (gemm-row a bs (fx+ k 1) n1 (f32-vec-add acc (f32-vec-scale (at bs k) (f32-vec-ref a k))))))
+;; Bytes of the n x n product of rows as and bs, one job slot for each row.
+(def- gemm ((as vec) (bs vec) (n1 i64)) -> str
+  (bytes-concat (vec-list (pmap-vec (lambda ((a f32-vec)) -> str (gemm-row a bs 0 n1 (f32-vec-make n1 0.0))) as) (len as) nil)))
+(def- vec-list ((v vec) (i i64) (acc (list any))) -> (list any) (if (fx= i 0) acc (vec-list v (fx- i 1) (cons (at v (fx- i 1)) acc))))
+;; Checks sample entries of a product of in-a and in-b against sums in f64.
+(def- gemm-near ((g str) (n1 i64) (batch i64)) -> i64
+  (let ((o (fx* (fx* batch n1) n1)))
+    (sum (each (lambda ((e i64)) -> any
+           (let ((want (total (lambda ((k i64)) -> any (f64* (in-a (fx+ o (fx+ (fx* (fx/ e n1) n1) k))) (in-b (fx+ o (fx+ (fx* k n1) (fxmod e n1)))))) 0 n1 0.0)))
+             (ck (cat "GEMM entry " (str e)) (f64< (fabs (f64- (bytes-f32-at g (fx* 4 e)) want)) 1.0e-3))))
+         (list 0 1 (fx- n1 1) n1 (fx+ n1 77) (fx/ (fx* n1 n1) 2) (fx- (fx* n1 n1) 1)) nil) 0)))
+;; n rows of an input, offset by a batch number.
+(def- rows-of ((f any) (n1 i64) (batch i64)) -> vec
+  (apply vec (each (lambda ((r i64)) -> any (row-of f (fx+ r (fx* batch n1)) n1)) (upto 0 n1) nil)))
+
+;; Rank buffers for the host reduction: count f32 values, or their bf16 form.
+(def- rank-bytes ((rank i64) (count i64) (bf bool)) -> str
+  (let ((b (bytes-from-tvec (f32-vec-from-list (rnd (fx+ 600 rank) count 3.0)) 0 count))) (if bf (h/narrow-half b t) b)))
+;; Splits the ranks' buffers into helper shares with the production hr-part, as dist_nccl_core does.
+(def- shares ((xs (list str)) (es i64) (count i64) (help i64)) -> vec
+  (apply vec (each (lambda ((p i64)) -> any
+                     (let ((ab (dp/hr-part 0 count help p))) (each (lambda ((x str)) -> any (sub x (fx* es (car ab)) (fx* es (cdr ab)))) xs nil)))
+                   (upto 0 (fx+ help 1)) nil)))
+;; Bytes of the reduction of three ranks, after checking that 1 to 8 parallel shares give the bits of the serial loop.
+(def- host-reduce ((bf bool) (w i64)) -> str
+  (let* ((count 50001) (es (if bf 2 4)) (xs (each (lambda ((r i64)) -> any (rank-bytes r count bf)) (upto 0 3) nil)) (want (h/reduce-many xs bf w)))
+    (each (lambda ((help i64)) -> any
+            (ck (cat "host reduction in " (str (fx+ help 1)) " shares")
+                (equal want (bytes-concat (vec-list (pmap-vec (lambda ((ys (list str))) -> str (h/reduce-many ys bf w)) (shares xs es count help)) (fx+ help 1) nil)))))
+          (upto 0 8) nil)
+    want))
+
+;; CPU time of this process, in nanoseconds.
+(def- cpu-ns () -> i64 !ffi
+  (let* ((p (c-calloc 1 16)) (_c (c-clock 2 p)) (v (fx+ (fx* 1000000000 (ffi-read-i64-fx p 0)) (ffi-read-i64-fx p 8)))) (c-free p) v))
+;; Threads of this process.
+(def- threads () -> i64 !fs-ro
+  (len (each (lambda ((x str)) -> any x) (drop-dots (sys-readdir "/proc/self/task") nil) nil)))
+(def- drop-dots ((xs (list str)) (acc (list str))) -> (list str)
+  (cond ((null xs) acc) ((s/starts-with (car xs) ".") (drop-dots (cdr xs) acc)) (t (drop-dots (cdr xs) (cons (car xs) acc)))))
+
+;; CPU time that each thread of this process has used, by thread id, in clock ticks (utime + stime).
+(def- thread-ticks () -> (list (pair str i64)) !fs-ro
+  (each (lambda ((tid str)) -> any
+          (let* ((st (or (read-file (cat "/proc/self/task/" tid "/stat")) "")) (f (s/split-char (sub st (fx+ (string-find st ") " 0) 2) (len st)) 32)))
+            (cons tid (fx+ (s/parse-int-strict (nth 11 f)) (s/parse-int-strict (nth 12 f))))))
+        (drop-dots (sys-readdir "/proc/self/task") nil) nil))
+(def- ticks-of ((tid str) (xs (list (pair str i64)))) -> i64 (cond ((null xs) 0) ((equal (car (car xs)) tid) (cdr (car xs))) (t (ticks-of tid (cdr xs)))))
+(def- peak ((xs (list i64)) (m i64)) -> i64 (if (null xs) m (peak (cdr xs) (if (fx> (car xs) m) (car xs) m))))
+;; Number of threads that ran a slot of a job with one long slot for each thread, but at least four, because the runtime
+;; runs a narrower job in its caller. A worker function must be pure, so it cannot ask for its thread id. The kernel's CPU
+;; time by thread id tells: a pool that runs jobs in the caller charges every slot to one id, and idle or parked workers
+;; stay far below a quarter of what the busiest thread used.
+(def- crew () -> i64 (!io !fs-ro)
+  (let* ((nt (threads)) (k (if (fx< nt 4) 4 nt)) (before (thread-ticks)) (out (pmap-vec (lambda ((i i64)) -> i64 (burn 60000000 i)) (apply vec (upto 0 k))))
+         (used (each (lambda ((x (pair str i64))) -> any (fx- (cdr x) (ticks-of (car x) before))) (thread-ticks) nil)) (top (peak used 0)))
+    (ck "the long slots return their values and take CPU time" (and (fx= (len out) k) (fx>= (peak (vec-list out k nil) -1) 0) (fx>= top 2)))
+    (sum (each (lambda ((u i64)) -> any (if (fx>= (fx* 4 u) top) 1 0)) used nil) 0)))
+
+;; Role "pool": every pool workload once. Prints thread counts, digests and the idle CPU share in tenths of a percent.
+(def- role-pool () -> i64 (!io !ffi !fs-ro !try)
+  (let* ((trace (pool-trace)) (ran (crew))
+         (g (gemm (rows-of in-a 256 0) (rows-of in-b 256 0) 256))
+         (_g (gemm-near g 256 0))
+         (b (bytes-concat (each (lambda ((i i64)) -> any (let ((x (gemm (rows-of in-a 128 i) (rows-of in-b 128 i) 128))) (gemm-near x 128 i) x)) (upto 0 8) nil)))
+         (r (cat (host-reduce nil 1) (host-reduce nil 3) (host-reduce t 1) (host-reduce t 3)))
+         (nt (threads)) (_w (c-usleep 400000)) (c0 (cpu-ns)) (t0 (sys-time-ns)) (_s (c-usleep 200000)) (c1 (cpu-ns)) (t1 (sys-time-ns)))
+    (print (string-join (list (str nt) (str ran) (digest (bytes-u64 trace)) (digest g) (digest b) (digest r) (str (fx/ (fx* 1000 (fx- c1 c0)) (fx- t1 t0)))) " "))
+    0))
+;; Role "width": the thread count that the environment gives the pool.
+(def- role-width () -> i64 (!io !fs-ro) (job 0 64 1 -1) (print (str (threads))) 0)
+;; Role "exit": k jobs, a gap, and an exit while workers spin, park or sleep.
+(def- role-exit ((k i64) (gap i64)) -> i64 (!io !ffi) (jobs 0 0 k (lambda ((i i64)) -> vec (vec 8 (fx+ 40000 i) -1 0))) (if (fx> gap 0) (c-usleep gap) 0) (print "bye") 0)
+
+;; Threads for one ALIEN_POOL_MAX_WORKERS value.
+(def- width-for! ((v str)) -> i64 (!io !fs-ro !exec) (s/parse-int-strict (self-run! (list (cons "ALIEN_POOL_MAX_WORKERS" v)) (list "width"))))
+;; 36 processes that exit soon after 0 to 4 jobs. Each must end cleanly, and none may hang.
+(def- exits! ((i i64) (cnt i64)) -> i64 (!io !fs-ro !exec)
+  (if (fx= i 36) cnt
+    (let* ((t0 (sys-time-ns)) (gap (at (vec 0 20 150 220 500 2000) (fxmod i 6)))
+           (out (self-run! (list (cons "ALIEN_POOL_MAX_WORKERS" "8")) (list "exit" (str (fxmod i 5)) (str gap)))))
+      (exits! (fx+ i 1) (fx+ cnt (ck (cat "exit " (str i) " is clean and prompt") (and (equal out "bye") (fx< (ms-since t0) 10000))))))))
+
+;; Pool checks. The trace, GEMM, BMM and reduction digests are pinned and must not depend on the thread count.
+(def- pool-suite! () -> i64 (!io !fs-ro !exec)
+  (let* ((full (width-for! "")) (cap (lambda ((k i64)) -> i64 (if (fx< k full) k full)))
+         (one (s/split-ws (self-run! (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) (list "pool"))))
+         (many (s/split-ws (self-run! (list (cons "ALIEN_POOL_MAX_WORKERS" "8")) (list "pool"))))
+         (want (list "dffa0eae79131fc4" "a08f0f77b96b516b" "727e27299cc7fb45" "7d8e09f9eccbc4fe"))
+         (four (lambda ((xs (list str))) -> (list str) (list (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs))))
+         (k (sum (list (same "thread counts for 1, 2, 8, 0, -5, notanumber, 999999999999 and a value past 64 bits"
+                             (each width-for! '("1" "2" "8" "0" "-5" "notanumber" "999999999999" "99999999999999999999999") nil)
+                             (list 1 (cap 2) (cap 8) 1 1 1 full 1))
+                       (same "the pool runs on the threads it was given" (list (car one) (car many)) (list "1" (str (cap 8))))
+                       (same "threads that ran a slot of one job" (list (nth 1 one) (nth 1 many)) (list "1" (str (cap 8))))
+                       (same "trace, GEMM 256^3, BMM 8x128^3 and host reduction on one thread" (four one) want)
+                       (same "the same bits on every thread count" (four many) want)
+                       (ck (cat "idle CPU after a burst: " (nth 6 many) " tenths of a percent") (fx< (s/parse-int-strict (nth 6 many)) 20)))
+                 (exits! 0 0))))
+    (print (cat "[PASS] pool: " (str k) " checks, 1 == " (car many) " threads, slots ran on " (nth 1 many) " of them, trace " (car want) ", gemm " (nth 1 want) ", bmm " (nth 2 want)
+                ", host reduction " (nth 3 want) ", idle " (nth 6 many) "/1000 CPU"))
+    k))
+
+;; ---- 2. Shared-memory ring client ----
+
+;; Bytes of a ring header: magic, version, flags, buffer offsets and sizes, then the sequence words. edits is a list of
+;; (word . value) over the valid header for buffers of cap bytes.
+(def- ring-header ((cap i64) (edits (list (pair i64 i64)))) -> str
+  (let ((base (list 1313620312 827148371 2 0 64 cap (fx+ 64 cap) cap 0 0 0 0 0 0 0 0)))
+    (bytes-concat (each (lambda ((w i64)) -> any (bytes-u32 (or (assoc-i64 w edits) (nth w base)))) (upto 0 16) nil))))
+(def- assoc-i64 ((k i64) (xs (list (pair i64 i64)))) -> (? i64)
+  (cond ((null xs) nil) ((fx= (car (car xs)) k) (cdr (car xs))) (t (assoc-i64 k (cdr xs)))))
+;; n zero bytes.
+(def- zeros ((n1 i64)) -> str (grow (bytes-byte 0) n1))
+;; A byte string repeated up to n bytes.
+(def- grow ((b str) (n1 i64)) -> str (if (fx>= (len b) n1) (sub b 0 n1) (grow (cat b b) n1)))
+;; A complete 64 KiB ring file with an edited header. The buffers touch, and the reply buffer ends with the file.
+(def- ring-file ((edits (list (pair i64 i64)))) -> str (cat (ring-header 32704 (append edits (list (cons 7 32768)))) (zeros 65472)))
+
+;; Attaches to a file with these bytes and closes the handle again. True when the attach was accepted.
+(def- attaches! ((path str) (bytes str)) -> bool (!io !fs !net)
+  (write-file path bytes)
+  (let ((r (shm-ring-attach path))) (if (null r) nil (progn (ck "a fresh handle closes" (eq (shm-ring-close r) t)) t))))
+;; Header words, their value, and whether a client may attach.
+(def- header-cases () -> (list any)
+  (list (list "valid" nil t) (list "magic low word" '((0 . 1313620313)) nil) (list "magic high word" '((1 . 827148372)) nil)
+        (list "version 1" '((2 . 1)) nil) (list "version 3" '((2 . 3)) nil) (list "closed flag" '((3 . 1)) nil)
+        (list "liveness flag without a server" '((3 . 2)) nil)
+        (list "request buffer inside the header" '((4 . 0) (5 . 4096)) nil) (list "request buffer not aligned" '((4 . 96) (5 . 4096)) nil)
+        (list "request buffer too small" '((5 . 4095)) nil) (list "smallest request buffer" '((5 . 4096)) t)
+        (list "request buffer past the file" '((4 . 65472)) nil) (list "request size that wraps 32 bits" '((5 . 4294967295)) nil)
+        (list "reply buffer inside the header" '((4 . 8192) (5 . 4096) (6 . 0) (7 . 4096)) nil) (list "reply buffer not aligned" '((6 . 32800) (7 . 4096)) nil)
+        (list "reply buffer too small" '((7 . 4095)) nil) (list "smallest reply buffer" '((7 . 4096)) t)
+        (list "reply buffer one byte past the file" '((7 . 32769)) nil) (list "reply buffer over the request buffer" '((6 . 32704) (7 . 4096)) nil)
+        (list "request buffer behind the reply buffer" '((4 . 32768) (6 . 64) (7 . 32704)) t)
+        (list "reply waiting" '((8 . 1)) nil) (list "reply ahead of the request" '((11 . 1)) nil)
+        (list "highest sequence number" '((8 . 2147483647) (11 . 2147483647)) t)
+        (list "sequence number with the closed bit" '((8 . 2147483648) (11 . 2147483648)) nil)))
+;; Attach checks over header words, file sizes and file kinds.
+(def- attach-checks! ((dir str)) -> i64 (!io !fs !fs-ro !net !exec)
+  (let* ((p (sh/path-join dir "header.shm")) (link (sh/path-join dir "link.shm")) (good (ring-file nil))
+         (k (sum (each (lambda ((c any)) -> any (same (cat "attach: " (nth 0 c)) (attaches! p (ring-file (nth 1 c))) (nth 2 c))) (header-cases) nil) 0)))
+    (sum (list (ck "attach: missing file" (null (shm-ring-attach (sh/path-join dir "missing.shm"))))
+               (ck "attach: directory" (null (shm-ring-attach dir)))
+               (ck "attach: one byte short of 64 KiB" (not (attaches! p (sub good 0 65535))))
+               (ck "attach: text file" (not (attaches! p "XALNSHM1short")))
+               (ck "attach: exactly 64 KiB" (attaches! p good))
+               (ck "make a symbolic link" (fx= 0 (car (sys-exec (list "ln" "-s" p link) ""))))
+               (ck "attach: symbolic link" (null (shm-ring-attach link))))
+         k)))
+
+;; Without a server: a timeout poisons the handle, the next call fails at once, and the pending request stays in place.
+(def- timeout-checks! ((dir str)) -> i64 (!io !fs !fs-ro !net)
+  (let* ((p (sh/path-join dir "quiet.shm")) (_w (write-file p (ring-file nil))) (r (shm-ring-attach p))
+         (big (shm-ring-call r (zeros 32705) 100)) (img0 (read-file p))
+         (t0 (sys-time-ns)) (a (shm-ring-call r "V1 1 PING" 25)) (ms (ms-since t0))
+         (t1 (sys-time-ns)) (b (shm-ring-call r "V1 2 PING" 5000)) (ms2 (ms-since t1)) (img (read-file p)))
+    (sum (list (ck "a request larger than its buffer is refused" (and (null big) (fx= (bytes-u32-at img0 32) 0)))
+               (ck (cat "a call without a server times out after " (str ms) " ms") (and (null a) (fx>= ms 24)))
+               (ck (cat "a poisoned handle fails at once, after " (str ms2) " ms") (and (null b) (fx< ms2 2000)))
+               (same "the pending request is not replaced" (list (bytes-u32-at img 32) (bytes-u32-at img 36) (sub img 64 73)) (list 1 9 "V1 1 PING"))
+               (same "close, close again, close of handle 0" (list (shm-ring-close r) (shm-ring-close r) (shm-ring-close 0)) (list t nil nil))
+               (ck "a call on a closed handle fails" (null (shm-ring-call r "V1 3 PING" 5000)))) 0)))
+;; The client keeps 32 rings. One more is refused, a closed slot can be used again, and its old handle stays dead.
+(def- table-checks! ((dir str)) -> i64 (!io !fs !net)
+  (let* ((p (sh/path-join dir "table.shm")) (_w (write-file p (ring-file nil)))
+         (hs (each (lambda ((i i64)) -> any (shm-ring-attach p)) (upto 0 32) nil)) (more (shm-ring-attach p)) (old (car hs))
+         (_c (shm-ring-close old)) (again (shm-ring-attach p)))
+    (sum (list (ck "32 rings attach" (null (keep-nil hs nil))) (ck "ring 33 is refused" (null more))
+               (ck "a closed slot is used again under a new handle" (and (numberp again) (not (= again old))))
+               (ck "the old handle stays closed" (and (null (shm-ring-call old "x" 10)) (null (shm-ring-close old))))
+               (same "all rings close" (each (lambda ((r i64)) -> any (shm-ring-close r)) (cons again (cdr hs)) nil) (reps t 32))) 0)))
+(def- keep-nil ((xs (list any)) (acc (list any))) -> (list any) (cond ((null xs) acc) ((null (car xs)) (keep-nil (cdr xs) (cons nil acc))) (t (keep-nil (cdr xs) acc))))
+
+;; Server state: #(ring base, buffer size, futex syscall number, 64 private zero bytes: the barrier word at 0, a byte to
+;; read into at 8, and at 16 a pollfd for stdin).
+(struct Srv (base int) (cap i64) (nr i64) (gate int))
+;; Full memory barrier: the kernel does an atomic add of 0 to a private word (FUTEX_WAKE_OP).
+(def- barrier! ((v Srv)) -> i64 !ffi (c-syscall (srv-nr v) (srv-gate v) 5 0 0 (srv-gate v) 268435456))
+;; Stores a 32-bit header word.
+(def- put32! ((v Srv) (off i64) (x i64)) -> i64 !ffi (ffi-write-i32 (srv-base v) off (if (fx>= x 2147483648) (fx- x 4294967296) x)) 0)
+;; Stores a header word after everything before it, then wakes its waiters.
+(def- publish! ((v Srv) (off i64) (x i64)) -> i64 !ffi
+  (barrier! v) (put32! v off x) (barrier! v) (c-syscall (srv-nr v) (+ (srv-base v) off) 1 2147483647 0 0 0))
+;; Reads a header word.
+(def- hdr ((v Srv) (off i64)) -> i64 !ffi (ffi-read-u32 (srv-base v) off))
+;; Writes a reply that claims n bytes, and publishes it under a sequence word.
+(def- reply! ((v Srv) (b str) (n1 i64) (seq i64)) -> i64 !ffi
+  (if (fx> (len b) 0) (ffi-write-bytes (+ (srv-base v) (fx+ 64 (srv-cap v))) (len b) b) 0)
+  (put32! v 48 n1) (publish! v 44 seq))
+;; Marks the ring closed like the daemon: the flag first, then the closed bit in the reply sequence word.
+(def- close-ring! ((v Srv) (seq i64)) -> i64 !ffi (publish! v 12 3) (publish! v 44 (fxor seq 2147483648)))
+
+;; Handles one request "V1 id VERB arg". True when the server should go on. The verbs are the faults the tests need.
+(def- answer! ((v Srv) (rq str) (seq i64)) -> bool !ffi
+  (let* ((w (if (s/starts-with rq "V1 ") (s/split-char rq 32) (list "" "" "ECHO"))) (id (nth 1 w)) (verb (nth 2 w))
+         (arg (if (fx> (length w) 3) (s/parse-int-strict (nth 3 w)) 0)) (pong (cat "OK " id " PONG\n")) (ok (lambda ((b str)) (progn (reply! v b (len b) seq) t))))
+    (cond
+      ((equal verb "PING") (ok pong))
+      ((equal verb "HOLD") (c-read 0 (+ (srv-gate v) 8) 1) (ok pong))
+      ((equal verb "DIE") (c-usleep (fx* 1000 arg)) (c-kill (c-getpid) 9) nil)
+      ((equal verb "PARKED") (c-usleep 80000) (barrier! v) (ok (cat "OK " id " " (str (hdr v 52)) "\n")))
+      ((equal verb "FILL") (reply! v (grow "0123456789abcdef" (if (fx> arg (srv-cap v)) (srv-cap v) arg)) arg seq) t)
+      ((equal verb "SKIP") (reply! v pong (len pong) (fxand (fx+ seq 1) 2147483647)) t)
+      ((equal verb "MUTE") t)
+      ((equal verb "CLOSE") (c-usleep (fx* 1000 arg)) (close-ring! v (fxand (fx- seq 1) 2147483647)) nil)
+      ((equal verb "BYE") (reply! v pong (len pong) (fxor seq 2147483648)) (publish! v 12 3) nil)
+      (t (ok rq)))))
+;; True when the other end of stdin is closed: the test is gone or waits for this server to end.
+(def- hung-up! ((v Srv)) -> bool !ffi (fx> (c-poll (+ (srv-gate v) 16) 1 0) 0))
+;; Polls for requests until one ends the server, the test hangs up or nothing arrives for about 30 s.
+(def- serve! ((v Srv) (seq i64) (idle i64)) -> i64 !ffi
+  (let ((rq (hdr v 32)))
+    (cond
+      ((not (fx= rq seq))
+       (barrier! v)
+       (if (answer! v (let ((n1 (hdr v 36))) (if (fx= n1 0) "" (ffi-read-str (+ (srv-base v) 64) n1))) rq) (serve! v rq 0) 0))
+      ((or (fx> idle 700000) (and (fx> idle 100000) (hung-up! v))) 3)
+      (t (if (fx> idle 100000) (c-usleep 50) 0) (serve! v seq (fx+ idle 1))))))
+;; True when mmap gave a mapping. MAP_FAILED is -1, which a c-ptr shows as 2^64 - 1.
+(def- mapped-p ((p int)) -> bool (not (or (= p 0) (= p -1) (= p 18446744073709551615))))
+;; Role "ring": creates the ring file under a lock, prints its process id and serves. PR_SET_PDEATHSIG kills the server when
+;; the test dies, even while the server is stopped.
+(def- role-ring ((path str) (cap i64) (seq i64)) -> i64 (!io !ffi)
+  (let* ((size (fx+ 64 (fx* 2 cap))) (fd (c-open path 194 384)) (_f (ck "server file" (fx>= fd 0))) (_l (ck "server lock" (fx= 0 (c-flock fd 6))))
+         (_d (ck "server dies with the test" (fx= 0 (c-prctl 1 9 0 0 0))))
+         (_t (ck "server file size" (fx= 0 (c-ftruncate fd size)))) (b (c-mmap 0 size 3 1 fd 0)) (_m (ck "server mapping" (mapped-p b))) (u (c-calloc 1 512)) (_u (c-uname u)))
+    (ffi-write-bytes b 64 (ring-header cap (list (cons 3 2) (cons 8 seq) (cons 11 seq))))
+    (print (str (c-getpid)))
+    (serve! (make-srv b cap (if (equal (ffi-read-cstr (+ u 260) 16) "aarch64") 98 202) (c-calloc 1 64)) seq 0)))
+
+;; A running server and the client's handle.
+(struct Ring (h i64) (proc any) (pid i64) (path str))
+;; Runs f on a new server with buffers of cap bytes and sequence number seq. On every way out the server is killed and then
+;; reaped, once and only here, so its process id cannot name another process. A server whose id is unknown ends by itself,
+;; because proc-wait closes its stdin first.
+(def- (with-ring! a !e) ((dir str) (cap i64) (seq i64) (f (fn (Ring) a !e))) -> a (!io !fs-ro !net !ffi !exec !e)
+  (let* ((path (sh/path-join dir (cat "ring-" (str (sys-time-ns)) ".shm"))) (p (proc-spawn (list (self-path) "ring" path (str cap) (str seq))))
+         (pid (or (s/parse-int-strict (or (proc-read-line p) "")) 0)))
+    (unwind-protect
+      (let ((h (shm-ring-attach path)))
+        (ck "the server prints its process id" (fx> pid 1))
+        (ck "attach to a live server" (and (numberp h) (fx> h 0)))
+        (unwind-protect (f (make-ring h p pid path)) (shm-ring-close h)))
+      (if (fx> pid 1) (c-kill pid 9) 0)
+      (proc-wait p))))
+;; One call.
+(def- call! ((r Ring) (rq str) (ms i64)) -> any (!io !net) (shm-ring-call (ring-h r) rq ms))
+;; Checks that a call returned nothing within limit ms and that the handle is poisoned from then on.
+(def- dead! ((label str) (r Ring) (rq str) (tmo i64) (limit i64)) -> i64 (!io !net)
+  (let* ((t0 (sys-time-ns)) (a (call! r rq tmo)) (ms (ms-since t0)) (t1 (sys-time-ns)) (b (call! r "V1 99 PING" 5000)) (ms2 (ms-since t1)))
+    (fx+ (ck (cat label ": no reply, after " (str ms) " ms") (and (null a) (fx< ms limit)))
+         (ck (cat label ": poisoned") (and (null b) (fx< ms2 2000))))))
+
+;; n PINGs with increasing ids. Each must get its own reply.
+(def- pings! ((r Ring) (i i64) (k i64) (tmo i64)) -> i64 (!io !net)
+  (if (fx= i k) 1 (progn (same "PING" (call! r (cat "V1 " (str i) " PING") tmo) (cat "OK " (str i) " PONG\n")) (pings! r (fx+ i 1) k tmo))))
+;; Payloads that a text protocol could damage: all byte values, LF, NUL, CR, empty and the size limits.
+(def- payloads () -> (list str)
+  (list "" "a" "V2\nV1 8 PING" (cat "PI" (bytes-byte 0) "NG") (cat "PING" (bytes-byte 13)) (bytes-concat (each (lambda ((i i64)) -> any (bytes-byte i)) (upto 0 256) nil))
+        (cat (bytes-byte 1) (bytes-byte 9) (zeros 2) (bytes-u64 16) "0123456789abcdef") (grow "xyz" 4095) (grow "0123456789abcde" 32767) (grow "0123456789abcde" 32768)))
+;; Calls a ring function that is passed as a value.
+(def- (via !e) ((f (fn (i64 str i64) any !e)) (r1 i64) (rq str)) -> any !e (f r1 rq 5000))
+;; Round trips on a live ring.
+(def- live-checks! ((r Ring)) -> i64 (!io !fs-ro !net !dyn)
+  (let* ((r1 (ring-h r)) (a (pings! r 0 300 5000)) (img (read-file (ring-path r)))
+         (t0 (sys-time-ns)) (b (pings! r 300 5300 5000)) (ns (fx/ (fx- (sys-time-ns) t0) 5000)))
+    (print (cat "[INFO] ring PING: " (str ns) " ns for each call"))
+    (sum (list a b (same "sequence words count the calls" (list (bytes-u32-at img 32) (bytes-u32-at img 44)) (list 300 300))
+               (ck (cat "a PING needs no 100 ms wait slice: " (str ns) " ns") (fx< ns 5000000))
+               (same "shm-ring-call as a function value" (via shm-ring-call r1 "V1 7 PING") "OK 7 PONG\n")
+               (same "every payload comes back unchanged" (each (lambda ((p str)) -> any (call! r p 5000)) (payloads) nil) (payloads))
+               (same "a waiting client sets its sleep word" (call! r "V1 9 PARKED" 5000) "OK 9 1\n")
+               (same "empty and full replies" (each (lambda ((k i64)) -> any (len (call! r (cat "V1 9 FILL " (str k)) 5000))) '(0 1 32767 32768) nil) '(0 1 32767 32768))) 0)))
+
+;; Ring file once its reply sequence word is seq, or after 10 s.
+(def- await-reply! ((path str) (seq i64) (t0 i64)) -> str (!io !fs-ro !ffi)
+  (let ((img (read-file path))) (if (or (fx= (bytes-u32-at img 44) seq) (fx> (ms-since t0) 10000)) img (progn (c-usleep 1000) (await-reply! path seq t0)))))
+;; Waits until the late reply to request seq is in the ring, and checks that no later call takes it.
+(def- lands! ((r Ring) (seq i64) (id i64)) -> i64 (!io !fs-ro !net !ffi)
+  (let* ((img (await-reply! (ring-path r) seq (sys-time-ns))) (want (cat "OK " (str id) " PONG\n")) (t0 (sys-time-ns)) (b (call! r "V1 8002 PING" 5000)) (ms (ms-since t0)))
+    (fx+ (same "the late reply is in the ring" (list (bytes-u32-at img 44) (sub img 32832 (fx+ 32832 (len want)))) (list seq want))
+         (ck (cat "no call takes the late reply, after " (str ms) " ms") (and (null b) (fx< ms 2000))))))
+
+;; Request 21 of a ring gets its reply only after the call has failed: the server holds it until it reads a byte.
+(def- late! ((label str) (r Ring) (tmo i64)) -> i64 (!io !fs-ro !net !ffi !exec)
+  (let ((d (dead! label r "V1 50 HOLD" tmo 5000))) (proc-write (ring-proc r) "\n") (fx+ d (lands! r 21 50))))
+;; Checks of one stress round. The scenarios of the C stress fixture are quit, spin only, late replies with and without
+;; waiting, and close.
+(def- round! ((r Ring) (sc i64)) -> i64 (!io !fs-ro !net !ffi !exec)
+  (let ((k (if (fx= sc 1) (spin-pings! r 0) (pings! r 100 120 5000))))
+    (fx+ k (case sc
+      (0 (fx+ (same "last reply before the close" (call! r "V1 11 BYE" 5000) "OK 11 PONG\n") (ck "a call after the close fails" (null (call! r "V1 12 PING" 5000)))))
+      (1 0)
+      (2 (late! "late reply" r 1))
+      (3 (late! "late reply, spin only" r 0))
+      (else (dead! "close under a waiting client" r "V1 60 CLOSE 5" 20000 5000))))))
+;; 60 stress rounds, each on its own server: (checks . rounds that end with the late reply in the ring).
+(def- stress! ((dir str) (i i64) (cnt i64) (landed i64)) -> (pair i64 i64) (!io !fs-ro !net !ffi !exec)
+  (if (fx= i 60) (cons cnt landed)
+    (let ((x (with-ring! dir 32768 0 (lambda ((r Ring)) -> (pair i64 i64)
+               (let* ((k (round! r (fxmod i 5))) (img (read-file (ring-path r)))) (cons k (if (and (fx= (bytes-u32-at img 44) 21) (equal (sub img 32832 32843) "OK 50 PONG\n")) 1 0)))))))
+      (stress! dir (fx+ i 1) (fx+ cnt (car x)) (fx+ landed (cdr x))))))
+;; Spin-only PINGs. A miss is allowed, but it must poison the handle, and a hit must be the right reply.
+(def- spin-pings! ((r Ring) (i i64)) -> i64 (!io !net)
+  (if (fx= i 20) 1
+    (let ((a (call! r (cat "V1 " (str i) " PING") 0)))
+      (if (null a) (ck "a spin-only miss poisons" (null (call! r "V1 99 PING" 5000)))
+        (progn (same "spin-only PING" a (cat "OK " (str i) " PONG\n")) (spin-pings! r (fx+ i 1)))))))
+
+;; A stopped server that goes on later: its late reply lands in the ring but never reaches a call.
+(def- late-checks! ((r Ring)) -> i64 (!io !fs-ro !net !ffi)
+  (let* ((_a (pings! r 0 3 5000)) (_s (c-kill (ring-pid r) 19)) (a (call! r "V1 8001 PING" 300)) (_c (c-kill (ring-pid r) 18)))
+    (fx+ (ck "a stopped server times out" (null a)) (lands! r 4 8001))))
+;; A server that dies while the client waits: its lock goes away and the call returns long before its timeout. The server
+;; kills itself, so no other process holds an id that may be reused.
+(def- kill-checks! ((r Ring)) -> i64 (!io !net) (dead! "killed server" r "V1 9 DIE 400" 60000 10000))
+;; Calls across the wrap of the 31-bit sequence number.
+(def- wrap-checks! ((r Ring)) -> i64 (!io !fs-ro !net)
+  (same "sequence numbers wrap to 0" (each (lambda ((i i64)) -> any (progn (pings! r i (fx+ i 1) 5000) (bytes-u32-at (read-file (ring-path r)) 32))) (upto 0 4) nil)
+        '(2147483646 2147483647 0 1)))
+;; Megabyte payloads on a ring with larger buffers.
+(def- large-checks! ((r Ring)) -> i64 (!io !net)
+  (let* ((p (grow "0123456789abcdefABCDEF!@#$%^&*()+" 4194304)) (a (call! r p 20000)) (b (call! r (sub p 0 1000001) 20000)))
+    (fx+ (ck "4 MiB round trip" (equal a p)) (ck "1000001 byte round trip" (equal b (sub p 0 1000001))))))
+
+;; True when this process has no child, running or unreaped.
+(def- childless! () -> bool !ffi (fx= (c-waitpid -1 0 1) -1))
+;; A test that fails around a server with buffers of cap bytes fails with msg, and still ends and reaps the server.
+(def- fails! ((dir str) (cap i64) (msg str)) -> i64 (!io !fs-ro !net !ffi !exec !try)
+  (let* ((t0 (sys-time-ns)) (v (xa-try (lambda () (with-ring! dir cap 0 (lambda ((r Ring)) -> i64 (error "planted failure")))))))
+    (fx+ (ck (cat "failure: " msg) (and (not (eq (at v 0) 'ok)) (s/contains (format-sexp (at v 1)) msg)))
+         (ck (cat "no server is left after: " msg) (and (childless!) (fx< (ms-since t0) 5000))))))
+;; A server that cannot set up its file prints no process id, says why and exits.
+(def- dies! ((dir str) (cap i64) (msg str)) -> i64 (!io !fs-ro !exec)
+  (let ((x (sh/exec-env nil (list (self-path) "ring" (sh/path-join dir (cat "bad" (str cap) ".shm")) (str cap) "0") "")))
+    (ck (cat "a server fails cleanly: " msg) (and (fx> (at x 0) 0) (fx< (at x 0) 126) (equal (at x 1) "") (s/contains (at x 2) msg)))))
+;; A failing body, a ring too small for any client, and files of 64 + 2 * cap = -64 bytes (for ftruncate) or 0 (for mmap).
+(def- failure-checks! ((dir str)) -> i64 (!io !fs-ro !net !ffi !exec !try)
+  (sum (list (fails! dir 32768 "planted failure") (fails! dir 4032 "attach to a live server") (dies! dir -64 "server file size") (dies! dir -32 "server mapping")) 0))
+
+;; Ring checks.
+(def- ring-suite! ((dir str)) -> i64 (!io !fs !fs-ro !net !ffi !exec !try !dyn)
+  (let* ((a (attach-checks! dir)) (b (timeout-checks! dir)) (c (table-checks! dir)) (d (with-ring! dir 32768 0 live-checks!))
+         (e (with-ring! dir 32768 2147483645 wrap-checks!)) (f (with-ring! dir 4194304 0 large-checks!)) (fl (failure-checks! dir))
+         (bad (sum (each (lambda ((rq str)) -> any (with-ring! dir 32768 0 (lambda ((r Ring)) -> i64 (dead! rq r rq 200 3000))))
+                         '("V1 1 FILL 32769" "V1 1 FILL 4294967295" "V1 1 SKIP" "V1 1 MUTE") nil) 0))
+         (g (fx+ (with-ring! dir 32768 0 late-checks!) (with-ring! dir 32768 0 kill-checks!))) (st (stress! dir 0 0 0)) (landed (cdr st))
+         (z (fx+ (ck (cat "late replies landed in " (str landed) " of 24 late rounds") (and (fx> landed 0) (fx= landed 24))) (ck "no server outlives the ring checks" (childless!))))
+         (k (sum (list a b c d e f fl bad g (car st) z) 0)))
+    (print (cat "[PASS] ring: " (str k) " checks (" (str a) " attach, " (str (fx+ b c)) " timeout and table, " (str (sum (list d e f) 0)) " round trip, "
+                (str (sum (list fl bad g) 0)) " fault, " (str (car st)) " in 60 stress rounds with " (str landed) " late replies in the ring)"))
+    k))
+
+;; ---- 3. RecSys plan kernels ----
+
+;; (name . text) of each kernel of a PTX module, in order.
+(def- entries ((ptx str) (from i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (let ((a (string-find ptx ".visible .entry " from)))
+    (if (fx< a 0) (reverse acc)
+      (let* ((nx (string-find ptx ".visible .entry " (fx+ a 16))) (e (if (fx< nx 0) (len ptx) nx)))
+        (entries ptx e (cons (cons (sub ptx (fx+ a 16) (string-find ptx "(" a)) (sub ptx a e)) acc))))))
+;; Text of one kernel.
+(def- entry-of ((es (list (pair str str))) (name str)) -> str
+  (cond ((null es) (error (cat "no kernel " name))) ((equal (car (car es)) name) (cdr (car es))) (t (entry-of (cdr es) name))))
+;; Operands of an instruction, without opcode and semicolon.
+(def- operands ((line str)) -> (list str)
+  (each (lambda ((x str)) -> any (s/trim x)) (s/split-str (sub line (string-find line " " 0) (string-find line ";" 0)) ",") nil))
+
+;; body as one atomic step, guarded by a lock word in global memory. The interpreter runs the threads of a block
+;; in lockstep, one instruction each, so a plain load and store would let every thread see the same old value. With the lock
+;; exactly one thread at a time is inside, and the others spin. n1 makes the label unique.
+(def- locked ((n1 i64) (body str)) -> str
+  (cat "$x_spin" (str n1) ":\natom.global.or.b32 %x_l, [%x_lock], 1;\nsetp.ne.u32 %x_p, %x_l, 0;\n@%x_p bra $x_spin" (str n1) ";\n" body "\nst.global.u32 [%x_lock], 0;"))
+;; ml.ptx_interp lacks some instructions of these kernels, so each becomes others with the same result where it is used: CAS,
+;; the global max and the shared add run under a lock, clz sees a single set bit, and the approximate reciprocal, which takes
+;; 1 to 2 here, becomes the exact one. n1 is the line number.
+(def- lower ((n1 i64) (line str)) -> str
+  (let ((o (if (or (s/starts-with line "atom.global.cas.b64 ") (s/starts-with line "atom.global.max.s64 ") (s/starts-with line "clz.b32 ") (s/starts-with line "rcp.approx.ftz.f32 ")
+                   (s/starts-with line "red.shared.add.f32 ") (s/starts-with line "cvt.rn.bf16x2.f32 ")) (operands line) nil)))
+    (cond
+      ((s/starts-with line ".minnctapersm") "")
+      ((null o) line)
+      ((s/starts-with line "rcp.approx.ftz.f32 ") (cat "rcp.rn.f32 " (nth 0 o) ", " (nth 1 o) ";"))
+      ((s/starts-with line "atom.global.cas.b64 ")
+       (cat (locked n1 (cat "ld.global.u64 %x_old, " (nth 1 o) ";\nsetp.eq.u64 %x_p, %x_old, " (nth 2 o) ";\n@%x_p st.global.u64 " (nth 1 o) ", " (nth 3 o) ";"))
+            "\nmov.b64 " (nth 0 o) ", %x_old;"))
+      ((s/starts-with line "atom.global.max.s64 ")
+       (let ((r (reverse o))) (locked n1 (cat "ld.global.s64 %x_s, " (nth 1 r) ";\nmax.s64 %x_s, %x_s, " (nth 0 r) ";\nst.global.s64 " (nth 1 r) ", %x_s;"))))
+      ((s/starts-with line "red.shared.add.f32 ")
+       (locked n1 (cat "ld.shared.f32 %x_f, " (nth 0 o) ";\nadd.rn.f32 %x_f, %x_f, " (nth 1 o) ";\nst.shared.f32 " (nth 0 o) ", %x_f;")))
+      ((s/starts-with line "clz.b32 ") (cat "sub.u32 %x_u, " (nth 1 o) ", 1;\npopc.b32 %x_u, %x_u;\nsub.u32 " (nth 0 o) ", 31, %x_u;"))
+      (t (cat "cvt.rn.bf16.f32 %x_h, " (nth 1 o) ";\ncvt.u32.u16 %x_u, %x_h;\nshl.b32 %x_u, %x_u, 16;\ncvt.rn.bf16.f32 %x_h, " (nth 2 o)
+              ";\ncvt.u32.u16 %x_v, %x_h;\nor.b32 " (nth 0 o) ", %x_u, %x_v;")))))
+;; Lines of a kernel, lowered.
+(def- lowered ((ls (list str)) (n1 i64) (acc (list str))) -> (list str) (if (null ls) (reverse acc) (lowered (cdr ls) (fx+ n1 1) (cons (lower n1 (s/trim (car ls))) acc))))
+;; A kernel as a module of its own for blocks of bx x by threads, 16 KiB of shared memory and one more parameter, the lock.
+(def- module-of ((entry str) (bx i64) (by i64)) -> str
+  (let* ((e (string-join (lowered (s/split-lines entry) 0 nil) "\n")) (b (string-find e "\n{" 0)) (hd (sub e 0 (string-find e "\n)" 0))))
+    (cat ".version 7.0\n.target sm_80\n.address_size 64\n" hd ",\n.param .u64 x_lock\n)\n.maxntid " (str bx) ", " (str by)
+         ", 1\n{\n.shared .align 16 .b8 smem_pr[16384];\n.reg .u64 %x_old;\n.reg .s64 %x_s;\n.reg .u32 %x_u, %x_v, %x_l;\n.reg .b16 %x_h;\n.reg .f32 %x_f;\n.reg .pred %x_p;\n.reg .u64 %x_lock;\nld.param.u64 %x_lock, [x_lock];"
+         (sub e (fx+ b 2) (len e)))))
+;; Launches a kernel and returns its buffers by parameter name.
+(def- launch ((es (list (pair str str))) (name str) (grid (list i64)) (block (list i64)) (args (list any))) -> any
+  (let ((r (pi/ptx-launch (module-of (entry-of es name) (nth 0 block) (nth 1 block)) grid block (append args (list (cells 'u32 '(0)))) 50000000)))
+    (if (eq (car r) 'ok) (nth 1 (cdr r)) (error (cat "p3_fixture_replacements: " name ": " (format-sexp (cdr r)))))))
+
+;; Kernel arguments: f32 and i64 buffers, a buffer of any type from cells, and i64, i32 and f32 scalars. A null pointer is (l6 0).
+(def- fb ((xs (list f64))) -> any (pi/ptx-arg-ptr (sim/buf-f32-from-list xs)))
+(def- cells ((ty sym) (xs (list any))) -> any (pi/ptx-arg-ptr (sim/make-simbuf -1 ty (push-all xs (pvec-empty)))))
+(def- push-all ((xs (list any)) (pv any)) -> any (if (null xs) pv (push-all (cdr xs) (pvec-push pv (car xs)))))
+(def- lb ((xs (list i64))) -> any (cells 'i64 (each (lambda ((x i64)) -> any (n/u64-from-fixnum x)) xs nil)))
+(def- ib ((xs (list i64)) (wide bool)) -> any (if wide (lb xs) (cells 'i32 xs)))
+(def- l6 ((v i64)) -> any (sim/sim-arg-scalar 'i64 v))
+(def- l3 ((v i64)) -> any (sim/sim-arg-scalar 'i32 v))
+(def- fs ((v f64)) -> any (sim/sim-arg-scalar 'f32 v))
+;; Embedding table types by the kernels' type code: 0 f32, 1 bf16, 2 f16. A value rounded to one, a table as a kernel argument
+;; and the values of such an argument.
+(def- half-bits ((code i64) (x f64)) -> i64 (if (fx= code 1) (bc/bf16-to-bits x) (bc/f16-to-bits x)))
+(def- half-val ((code i64) (u i64)) -> f64 (if (fx= code 1) (bc/bits-to-bf16 u) (bc/bits-to-f16 u)))
+(def- rounded ((code i64) (x f64)) -> f64 (if (fx= code 0) x (half-val code (half-bits code x))))
+(def- table ((code i64) (xs (list f64))) -> any (if (fx= code 0) (fb xs) (cells 'u16 (each (lambda ((x f64)) -> any (half-bits code x)) xs nil))))
+(def- table-vals ((code i64) (a any)) -> (list f64)
+  (let ((xs (sim/buf-f32-to-list (nth 2 a)))) (if (fx= code 0) xs (each (lambda ((u i64)) -> any (half-val code u)) xs nil))))
+;; Contents of an f32 or i64 result buffer.
+(def- fout ((r any) (name str)) -> (list f64) (sim/buf-f32-to-list (get r name)))
+(def- lout ((r any) (name str)) -> (list i64) (i64s (get r name)))
+(def- i64s ((buf any)) -> (list i64)
+  (each (lambda ((p any)) -> any (let ((u (n/u64-hi p))) (fx+ (n/u64-lo p) (fx* 4294967296 (if (fx>= u 2147483648) (fx- u 4294967296) u))))) (sim/buf-i64-to-list buf) nil))
+;; A result buffer as the argument of the next kernel.
+(def- again ((r any) (name str)) -> any (pi/ptx-arg-ptr (get r name)))
+
+;; Largest |a - b| / (1 + |b|), or 1e30 for a NaN or a length mismatch.
+(def- worst ((a (list f64)) (b (list f64)) (m f64)) -> f64
+  (cond ((and (null a) (null b)) m) ((or (null a) (null b)) 1.0e30)
+        (t (let ((d (f64/ (fabs (f64- (car a) (car b))) (f64+ 1.0 (fabs (car b)))))) (if (f64= d d) (worst (cdr a) (cdr b) (if (f64> d m) d m)) 1.0e30)))))
+;; Checks a kernel result against its reference and returns it as a list of one (label . values).
+(def- near ((label str) (got (list f64)) (want (list f64)) (tol f64)) -> (list any)
+  (let ((e (worst got want 0.0))) (ck (cat label ": relative error " (str e)) (f64< e tol)) (list (cons label got))))
+;; Sum of f over a..b-1.
+(def- total ((f any) (a i64) (b i64) (acc f64)) -> f64 (if (fx>= a b) acc (total f (fx+ a 1) b (f64+ acc (f a)))))
+(def- fv ((xs (list f64))) -> f64-vec (f64-vec-from-list xs))
+(def- iv ((xs (list i64))) -> vec (apply vec xs))
+
+;; Embedding bags: b batches, nt tables, dimension d, row offsets, indices, bag offsets (batches within tables), mean mode.
+(struct Bags (b i64) (nt i64) (d i64) (ro vec) (idx vec) (bo vec) (mean bool))
+;; (row . position) of each index of bag (b, t) that lies in its table. A bag with bad offsets is empty.
+(def- members ((g Bags) (b i64) (t1 i64)) -> (list (pair i64 i64))
+  (let* ((k (fx+ (fx* t1 (bags-b g)) b)) (s0 (at (bags-bo g) k)) (s1 (at (bags-bo g) (fx+ k 1))) (r0 (at (bags-ro g) t1)) (r1 (at (bags-ro g) (fx+ t1 1))))
+    (if (or (fx< s0 0) (fx> s1 (len (bags-idx g)))) nil (members-at (bags-idx g) s0 s1 r0 (fx- r1 r0) nil))))
+(def- members-at ((idx vec) (k i64) (e i64) (r0 i64) (rows i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= k e) (reverse acc)
+    (let ((x (at idx k))) (members-at idx (fx+ k 1) e r0 rows (if (and (fx>= x 0) (fx< x rows)) (cons (cons (fx+ x r0) k) acc) acc)))))
+;; Weight of each entry of bag (b, t): 1, or 1 / length in mean mode.
+(def- bag-scale ((g Bags) (b i64) (t1 i64)) -> f64
+  (let* ((k (fx+ (fx* t1 (bags-b g)) b)) (c (fx- (at (bags-bo g) (fx+ k 1)) (at (bags-bo g) k)))) (if (and (bags-mean g) (fx> c 1)) (f64/ 1.0 (f64 c)) 1.0)))
+;; The CSR arguments that both directions share, with 64-bit or 32-bit integers.
+(def- csr ((g Bags) (wide bool)) -> (list any)
+  (list (ib (vec-list (bags-ro g) (len (bags-ro g)) nil) wide) (ib (vec-list (bags-idx g) (len (bags-idx g)) nil) wide) (ib (vec-list (bags-bo g) (len (bags-bo g)) nil) wide)))
+;; Reference pooled output [b, nt, d] of a table w with optional per-sample weights.
+(def- pooled ((g Bags) (w f64-vec) (psw (? f64-vec))) -> (list f64)
+  (let ((d (bags-d g)) (nt (bags-nt g)))
+    (each (lambda ((i i64)) -> any
+            (let* ((bag (fx/ i d)) (b (fx/ bag nt)) (t1 (fxmod bag nt)))
+              (f64* (bag-scale g b t1) (pool-sum (members g b t1) w (fxmod i d) d psw 0.0))))
+          (upto 0 (fx* (fx* (bags-b g) nt) d)) nil)))
+(def- pool-sum ((ms (list (pair i64 i64))) (w f64-vec) (c i64) (d i64) (psw (? f64-vec)) (acc f64)) -> f64
+  (if (null ms) acc
+    (let ((x (f64-vec-ref w (fx+ (fx* (car (car ms)) d) c)))) (pool-sum (cdr ms) w c d psw (f64+ acc (if (null psw) x (f64* x (f64-vec-ref psw (cdr (car ms))))))))))
+;; Runs TBE_FWD on table cells of a type (code 0 f32, 1 bf16, 2 f16).
+(def- run-fwd ((es (list (pair str str))) (g Bags) (w any) (code i64) (psw any) (rows i64) (wide bool)) -> (list f64)
+  (let ((nb (fx* (bags-b g) (bags-nt g))) (d (bags-d g)) (k (if wide 1 0)))
+    (fout (launch es "alien_pr_tbe_fwd" (list nb (fx/ (fx+ d 7) 8) 1) '(8 1 1)
+            (append (cons w (csr g wide)) (list psw (fb (reps -7.0 (fx* nb d))) (l6 (bags-b g)) (l6 (bags-nt g)) (l6 d) (l6 (len (bags-idx g))) (l6 rows)
+                                                (l3 (if (bags-mean g) 1 0)) (l3 code) (l3 k) (l3 k) (l3 k)))) "out")))
+;; TBE_FWD: sum and mean, 32-bit and 64-bit indices, sample weights, bf16 and f16 tables, indices outside a table and bad bags.
+(def- fwd-checks ((es (list (pair str str)))) -> (list any)
+  (let* ((ro (vec 0 11 22 33)) (idx (vec 3 10 0 0 7 -1 11 5 2 9 1 1 4 6 8 10)) (bo (vec 0 3 3 4 7 8 12 11 14 15 16))
+         (sums (make-bags 3 3 12 ro idx bo nil)) (means (make-bags 3 3 12 ro idx bo t))
+         (w (rnd 23 396 1.0)) (v (fv w)) (p (rnd 24 16 2.0))
+         (b16 (each bc/bf16-to-bits w nil)) (h16 (each bc/f16-to-bits w nil)))
+    (append (near "TBE_FWD sum" (run-fwd es sums (fb w) 0 (l6 0) 33 t) (pooled sums v nil) 1.0e-5)
+      (append (near "TBE_FWD mean, i32 indices" (run-fwd es means (fb w) 0 (l6 0) 33 nil) (pooled means v nil) 1.0e-5)
+        (append (near "TBE_FWD sample weights" (run-fwd es sums (fb w) 0 (fb p) 33 t) (pooled sums v (fv p)) 1.0e-5)
+          (append (near "TBE_FWD bf16" (run-fwd es sums (cells 'u16 b16) 1 (l6 0) 33 t) (pooled sums (fv (each bc/bits-to-bf16 b16 nil)) nil) 1.0e-5)
+                  (near "TBE_FWD f16 mean" (run-fwd es means (cells 'u16 h16) 2 (l6 0) 33 t) (pooled means (fv (each bc/bits-to-f16 h16 nil)) nil) 1.0e-5)))))))
+
+;; Reference gradient of each touched row: the bag gradients of its entries, summed per row.
+(def- grads-of ((g Bags) (dout f64-vec) (bag i64) (acc (map i64 (list f64)))) -> (map i64 (list f64))
+  (if (fx= bag (fx* (bags-b g) (bags-nt g))) acc
+    (let* ((d (bags-d g)) (b (fx/ bag (bags-nt g))) (t1 (fxmod bag (bags-nt g))) (sc (bag-scale g b t1))
+           (row (each (lambda ((c i64)) -> any (f64* sc (f64-vec-ref dout (fx+ (fx* bag d) c)))) (upto 0 d) nil)))
+      (grads-of g dout (fx+ bag 1) (add-grads (members g b t1) row acc)))))
+(def- add-grads ((ms (list (pair i64 i64))) (row (list f64)) (acc (map i64 (list f64)))) -> (map i64 (list f64))
+  (if (null ms) acc
+    (let* ((r (car (car ms))) (old (map-get-or acc r nil))) (add-grads (cdr ms) row (put acc r (if (null old) row (add-lists old row nil)))))))
+(def- add-lists ((a (list f64)) (b (list f64)) (acc (list f64))) -> (list f64) (if (null a) (reverse acc) (add-lists (cdr a) (cdr b) (cons (f64+ (car a) (car b)) acc))))
+
+;; Table, accumulator and scratch of a TBE backward run, and the hash keys that the insert kernel left.
+(struct Upd (w any) (acc any) (grads any) (rows (list i64)) (cnt i64) (keys (list i64)))
+;; Hash keys after TBE_BWD_ADAGRAD's insert kernel, in blocks of 128 threads as the runtime launches it: one thread for each
+;; bag, and all of them try to claim their slots at the same time.
+(def- insert ((es (list (pair str str))) (g Bags) (rows i64) (slots i64)) -> any
+  (let ((b (bags-b g)) (nt (bags-nt g)))
+    (again (launch es "alien_pr_tbe_insert" (list (blocks (fx* b nt) 128) 1 1) '(128 1 1)
+             (append (csr g t) (list (lb (reps -1 slots)) (l6 b) (l6 nt) (l6 (len (bags-idx g))) (l6 rows) (l6 (fx- slots 1)) (l3 1) (l3 1) (l3 1)))) "keys")))
+;; Blocks of k threads that cover n.
+(def- blocks ((n1 i64) (k i64)) -> i64 (fx/ (fx+ n1 (fx- k 1)) k))
+;; Keys in use of a key buffer.
+(def- used-keys ((keys any)) -> (list i64) (drop-free (i64s (nth 2 keys)) nil))
+(def- drop-free ((xs (list i64)) (acc (list i64))) -> (list i64) (if (null xs) acc (drop-free (cdr xs) (if (fx= (car xs) -1) acc (cons (car xs) acc)))))
+;; TBE_BWD_ADAGRAD on a table of type code with the runtime's block sizes: insert, assign (256 threads, one warp for each 32
+;; slots), accumulate (32 components by 8 bags), update (a warp for each row, four to a block), with rows-cap scratch rows,
+;; fresh keys and counters, and garbage in the other scratch. grads is the gradient window from the last run.
+(def- run-bwd ((es (list (pair str str))) (g Bags) (code i64) (w any) (acc any) (grads any) (dout (list f64)) (rows i64) (slots i64) (rows-cap i64) (wd f64)) -> Upd
+  (let* ((b (bags-b g)) (nt (bags-nt g)) (d (bags-d g)) (l (len (bags-idx g))) (junk 8209686820727) (keys (insert es g rows slots))
+         (r2 (launch es "alien_pr_tbe_assign" (list (blocks slots 256) 1 1) '(256 1 1) (list keys (lb (reps junk slots)) (lb (reps junk rows-cap)) (lb '(0)) (l6 slots) (l6 rows-cap) (lb '(0)))))
+         (r3 (launch es "alien_pr_tbe_accum" (list (blocks (fx* b nt) 8) (blocks d 32) 1) '(32 8 1)
+               (append (csr g t) (list (l6 0) (fb dout) keys (again r2 "vals") grads (l6 b) (l6 nt) (l6 d) (l6 l) (l6 rows) (l6 (fx- slots 1)) (l3 (if (bags-mean g) 1 0)) (l3 1) (l3 1) (l3 1)))))
+         (r4 (launch es "alien_pr_tbe_adagrad" (list (blocks rows-cap 4) 1 1) '(128 1 1)
+               (list w acc (again r2 "rows") (again r3 "grads") (again r2 "cnt") (l6 d) (l6 rows-cap) (l6 rows) (fs 0.1) (fs 1.0e-5) (fs wd) (fs (f64/ 1.0 (f64 d))) (l3 code)))))
+    (make-upd (again r4 "w") (again r4 "acc") (again r4 "grads") (lout r2 "rows") (nth 0 (lout r2 "cnt")) (used-keys keys))))
+;; Values of an f32 buffer argument.
+(def- vals ((a any)) -> (list f64) (sim/buf-f32-to-list (nth 2 a)))
+;; Reference Adagrad step on the rows in only: (weights . accumulators).
+(def- stepped ((w f64-vec) (acc f64-vec) (d i64) (gs (map i64 (list f64))) (only (list i64)) (wd f64)) -> (pair (list f64) (list f64))
+  (let* ((eff (lambda ((r i64)) -> any (if (has-i64 only r) (add-lists (get gs r) (each (lambda ((c i64)) -> any (f64* wd (f64-vec-ref w (fx+ (fx* r d) c)))) (upto 0 d) nil) nil) nil)))
+         (es (iv (each eff (upto 0 (f64-vec-len acc)) nil)))
+         (a2 (each (lambda ((r i64)) -> any (f64+ (f64-vec-ref acc r) (f64/ (squares (at es r) 0.0) (f64 d)))) (upto 0 (f64-vec-len acc)) nil)) (av (fv a2)))
+    (cons (each (lambda ((i i64)) -> any
+                  (let* ((r (fx/ i d)) (e (at es r)) (x (f64-vec-ref w i))) (if (null e) x (f64- x (f64/ (f64* 0.1 (nth (fxmod i d) e)) (f64+ (f64sqrt (f64-vec-ref av r)) 1.0e-5))))))
+                (upto 0 (f64-vec-len w)) nil) a2)))
+(def- squares ((xs (list f64)) (acc f64)) -> f64 (if (null xs) acc (squares (cdr xs) (f64+ acc (f64* (car xs) (car xs))))))
+(def- has-i64 ((xs (list i64)) (x i64)) -> bool (cond ((null xs) nil) ((fx= (car xs) x) t) (t (has-i64 (cdr xs) x))))
+;; Checks one run on a table of type code: the hash table holds every touched row once, the rows that got scratch are different
+;; touched rows, only they change, to the reference values, and the gradient window is zero again. Returns the new weights and
+;; accumulators.
+(def- check-bwd ((label str) (g Bags) (code i64) (w0 (list f64)) (a0 (list f64)) (dout (list f64)) (u Upd) (active i64) (wd f64)) -> (list any)
+  (let* ((gs (grads-of g (fv dout) 0 (map))) (rows (s/sort-i64s (take (upd-rows u) active))) (ref (stepped (fv w0) (fv a0) (bags-d g) gs rows wd)))
+    (ck (cat label ": the hash table holds every row once") (all-rows (upd-keys u) gs))
+    (same (cat label ": active rows") (upd-cnt u) active)
+    (ck (cat label ": the active rows are different rows of the bags") (and (rising rows) (touched rows gs)))
+    (ck (cat label ": the gradient window is zero again") (equal (vals (upd-grads u)) (reps 0.0 (len (vals (upd-grads u))))))
+    (append (near (cat label ": weights") (table-vals code (upd-w u)) (each (lambda ((x f64)) -> any (rounded code x)) (car ref) nil) 1.0e-6)
+            (near (cat label ": accumulators") (vals (upd-acc u)) (cdr ref) 1.0e-6))))
+;; True when every row has a gradient, and when keys are exactly the rows with one.
+(def- touched ((rows (list i64)) (gs (map i64 (list f64)))) -> bool (null (keep-nil (each (lambda ((r i64)) -> any (get gs r)) rows nil) nil)))
+(def- all-rows ((keys (list i64)) (gs (map i64 (list f64)))) -> bool (and (fx= (length keys) (len gs)) (rising (s/sort-i64s keys)) (touched keys gs)))
+(def- take ((xs (list any)) (k i64)) -> (list any) (if (or (fx<= k 0) (null xs)) nil (cons (car xs) (take (cdr xs) (fx- k 1)))))
+(def- rising ((xs (list i64))) -> bool (cond ((or (null xs) (null (cdr xs))) t) ((fx< (car xs) (cadr xs)) (rising (cdr xs))) (t nil)))
+;; The insert kernel with its CAS split into a load, a compare and a store.
+(def- split-cas ((entry str)) -> str
+  (string-join (each (lambda ((l str)) -> any
+    (if (s/starts-with (s/trim l) "atom.global.cas.b64 ")
+      (let ((o (operands (s/trim l))))
+        (cat "ld.global.u64 " (nth 0 o) ", " (nth 1 o) ";\nsetp.eq.u64 %x_p, " (nth 0 o) ", " (nth 2 o) ";\n@%x_p st.global.u64 " (nth 1 o) ", " (nth 3 o) ";")) l)) (s/split-lines entry) nil) "\n"))
+;; 160 bags of two rows each, 80 for each of two tables of 50 rows. The rows of bag k are steps 7 and 11 through its table.
+(def- crowd () -> Bags
+  (make-bags 80 2 4 (vec 0 50 100) (iv (flat (each (lambda ((k i64)) -> any (list (fxmod (fx* 7 k) 50) (fxmod (fx+ 3 (fx* 11 k)) 47))) (upto 0 160) nil) nil))
+    (iv (each (lambda ((k i64)) -> any (fx* 2 k)) (upto 0 161) nil)) nil))
+;; A crowd of 128 threads in one block, which races for the slots of 100 rows. One thread wins each slot and the others move on.
+;; The same launch without an atomic CAS loses rows, so the threads really compete.
+(def- crowd-checks ((es (list (pair str str)))) -> (list any)
+  (let* ((g (crowd)) (w (rnd 211 400 0.5)) (a (each fabs (rnd 212 100 0.1) nil)) (dout (rnd 213 640 1.0)) (gs (grads-of g (fv dout) 0 (map)))
+         (torn (used-keys (insert (list (cons "alien_pr_tbe_insert" (split-cas (entry-of es "alien_pr_tbe_insert")))) g 100 256))))
+    (ck (cat "a split CAS loses rows: " (str (length torn)) " of " (str (len gs))) (fx< (length torn) (len gs)))
+    (append (check-bwd "TBE_BWD_ADAGRAD crowd" g 0 w a dout (run-bwd es g 0 (fb w) (fb a) (fb (reps 0.0 400)) dout 100 256 100 0.0) 100 0.0)
+            (check-bwd "TBE_BWD_ADAGRAD crowd in 40 scratch rows" g 0 w a dout (run-bwd es g 0 (fb w) (fb a) (fb (reps 0.0 160)) dout 100 256 40 0.0) 40 0.0))))
+;; One backward run with wide rows on a table of type code. From 16 components on, 16 lanes sum the squares and the rest of a
+;; row follows one by one.
+(def- wide-row ((es (list (pair str str))) (code i64) (d i64) (wd f64)) -> (list any)
+  (let* ((g (make-bags 2 2 d (vec 0 3 7) (vec 2 0 2 1 3 0) (vec 0 2 3 5 6) t)) (w (each (lambda ((x f64)) -> any (rounded code x)) (rnd (fx+ 220 d) (fx* 7 d) 1.0) nil))
+         (a (each fabs (rnd 221 7 1.0) nil)) (dout (rnd 222 (fx* 4 d) 1.0)))
+    (check-bwd (cat "TBE_BWD_ADAGRAD D=" (str d) " " (nth code '("f32" "bf16" "f16")) (if (f64= wd 0.0) "" ", decay")) g code w a dout
+      (run-bwd es g code (table code w) (fb a) (fb (reps 0.0 (fx* 6 d))) dout 7 16 6 wd) 5 wd)))
+;; TBE_BWD_ADAGRAD: repeated rows, mean and weight decay, ten rows that compete for five scratch rows, twice, wide rows of
+;; every table type, and a crowd of bags.
+(def- bwd-checks ((es (list (pair str str)))) -> (list any)
+  (let* ((ro (vec 0 7 14)) (idx (vec 3 0 3 6 6 2 5 1 5 9)) (bo (vec 0 3 3 5 8 9 10)) (w (rnd 31 112 1.0)) (a (each fabs (rnd 32 14 1.0) nil)) (dout (rnd 33 48 1.0))
+         (sums (make-bags 3 2 8 ro idx bo nil)) (means (make-bags 3 2 8 ro idx bo t)) (z (lambda ((k i64)) -> any (fb (reps 0.0 k))))
+         (o1 (check-bwd "TBE_BWD_ADAGRAD sum" sums 0 w a dout (run-bwd es sums 0 (fb w) (fb a) (z 80) dout 14 64 10 0.0) 6 0.0))
+         (o2 (check-bwd "TBE_BWD_ADAGRAD mean, decay" means 0 w a dout (run-bwd es means 0 (fb w) (fb a) (z 80) dout 14 64 10 0.01) 6 0.01))
+         (tight (make-bags 2 2 8 (vec 0 50 100) (vec 0 1 2 3 4) (vec 0 5 0 5 0) nil)) (w2 (rnd 201 800 0.5)) (a2 (each fabs (rnd 202 100 0.1) nil)) (d2 (rnd 203 32 1.0))
+         (u1 (run-bwd es tight 0 (fb w2) (fb a2) (z 40) d2 100 16 5 0.0)) (o3 (check-bwd "TBE_BWD_ADAGRAD in five scratch rows" tight 0 w2 a2 d2 u1 5 0.0))
+         (u2 (run-bwd es tight 0 (upd-w u1) (upd-acc u1) (upd-grads u1) d2 100 16 5 0.0))
+         (o4 (check-bwd "TBE_BWD_ADAGRAD in used scratch" tight 0 (vals (upd-w u1)) (vals (upd-acc u1)) d2 u2 5 0.0))
+         (o5 (flat (list (wide-row es 0 16 0.0) (wide-row es 1 16 0.0) (wide-row es 1 16 0.01) (wide-row es 0 32 0.01) (wide-row es 1 40 0.01) (wide-row es 2 40 0.01)) nil)))
+    (flat (list o1 o2 o3 o4 o5 (crowd-checks es)) nil)))
+
+;; Byte codes, two to a 16-bit cell.
+(def- halves ((xs (list i64)) (acc (list i64))) -> (list i64) (if (null xs) (reverse acc) (halves (cddr xs) (cons (fx+ (car xs) (fx* 256 (cadr xs))) acc))))
+;; TBE_QUANT_FWD of the codes that the library packs, against pooling of its dequantized table.
+(def- quant-checks ((es (list (pair str str)))) -> (list any)
+  (let* ((g (make-bags 2 2 6 (vec 0 5 10) (vec 4 0 0 2 1 3) (vec 0 2 3 5 6) nil)) (w (rnd 41 60 1.0)) (m (make-bags 2 2 6 (bags-ro g) (bags-idx g) (bags-bo g) t))
+         (run (lambda ((q any) (stride i64) (bits i64) (x Bags)) -> any
+                (fout (launch es "alien_pr_tbe_quant_fwd" '(4 1 1) '(8 1 1)
+                        (append (cons (cells 'u16 (halves (car q) nil)) (cons (fb (cdr q)) (csr x t)))
+                                (list (l6 0) (fb (reps -7.0 24)) (l6 2) (l6 2) (l6 6) (l6 6) (l6 10) (l6 stride) (l3 bits) (l3 (if (bags-mean x) 1 0)) (l3 1) (l3 1) (l3 1)))) "out")))
+         (q8 (tbe/tbe-quantize-int8-ref w 10 6)) (q4 (tbe/tbe-quantize-int4-ref w 10 6)) (t8 (tbe/tbe-dequantize-int8-ref (car q8) (cdr q8) 10 6)))
+    (append (append (near "INT8 codes keep the table" t8 w 0.01) (near "TBE_QUANT_FWD int8" (run q8 6 8 g) (pooled g (fv t8) nil) 1.0e-5))
+            (near "TBE_QUANT_FWD int4 mean" (run q4 3 4 m) (pooled m (fv (tbe/tbe-dequantize-int4-ref (car q4) (cdr q4) 10 6)) nil) 1.0e-5))))
+
+;; Vector v (0 dense, else sparse v - 1) of batch b, component c.
+(def- part ((x f64-vec) (y f64-vec) (nt i64) (d i64) (b i64) (v i64) (c i64)) -> f64
+  (if (fx= v 0) (f64-vec-ref x (fx+ (fx* b d) c)) (f64-vec-ref y (fx+ (fx* (fx+ (fx* b nt) (fx- v 1)) d) c))))
+;; Index pairs (i . j), i < j <= nt, in output order.
+(def- pairs-of ((nt i64)) -> (list (pair i64 i64))
+  (flat (each (lambda ((i i64)) -> any (each (lambda ((j i64)) -> any (cons i j)) (upto (fx+ i 1) (fx+ nt 1)) nil)) (upto 0 (fx+ nt 1)) nil) nil))
+(def- flat ((xs (list any)) (acc (list any))) -> (list any) (if (null xs) (reverse acc) (flat (cdr xs) (rev-onto (car xs) acc))))
+(def- rev-onto ((xs (list any)) (acc (list any))) -> (list any) (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+;; INTERACT_DOT_FWD and BWD: both launch variants against pairwise dot products and their gradient, and against each other.
+(def- interact-checks ((es (list (pair str str)))) -> (list any)
+  (let* ((b 3) (nt 4) (d 5) (ps (pairs-of nt)) (od (fx+ d (len ps))) (x (rnd 51 15 1.0)) (y (rnd 52 60 1.0)) (z (rnd 53 (fx* b od) 1.0)) (xv (fv x)) (yv (fv y)) (zv (fv z))
+         (tail (list (l6 b) (l6 nt) (l6 d))) (go (lambda ((name str) (k i64) (args (list any)) (grid i64)) -> any
+                 (fout (launch es name (list grid 1 1) '(32 1 1) (append args (cons (fb (reps -7.0 k)) tail))) "out")))
+         (fwd (flat (each (lambda ((q i64)) -> any
+                (append (each (lambda ((c i64)) -> any (part xv yv nt d q 0 c)) (upto 0 d) nil)
+                        (each (lambda ((p any)) -> any
+                                (total (lambda ((c i64)) -> any (f64* (part xv yv nt d q (car p) c) (part xv yv nt d q (cdr p) c))) 0 d 0.0)) ps nil))) (upto 0 b) nil) nil))
+         (grad (lambda ((q i64) (v i64) (c i64)) -> any
+                 (total (lambda ((k i64)) -> any
+                          (let* ((p (nth k ps)) (o (cond ((fx= (car p) v) (cdr p)) ((fx= (cdr p) v) (car p)) (t -1))))
+                            (if (fx< o 0) 0.0 (f64* (f64-vec-ref zv (fx+ (fx+ (fx* q od) d) k)) (part xv yv nt d q o c)))))
+                        0 (len ps) (if (fx= v 0) (f64-vec-ref zv (fx+ (fx* q od) c)) 0.0))))
+         (bwd (append (each (lambda ((i i64)) -> any (grad (fx/ i d) 0 (fxmod i d))) (upto 0 15) nil)
+                      (each (lambda ((i i64)) -> any (grad (fx/ i 20) (fx+ 1 (fxmod (fx/ i d) nt)) (fxmod i d))) (upto 0 60) nil)))
+         (f1 (near "INTERACT_DOT_FWD" (go "alien_pr_interact_fwd" (fx* b od) (list (fb x) (fb y)) 2) fwd 1.0e-6))
+         (b1 (near "INTERACT_DOT_BWD" (go "alien_pr_interact_bwd" 75 (list (fb z) (fb x) (fb y)) 3) bwd 1.0e-6)))
+    (append (append f1 (near "INTERACT_DOT_FWD in shared memory" (go "alien_pr_interact_fwd_smem" (fx* b od) (list (fb x) (fb y)) b) fwd 1.0e-6))
+            (append b1 (near "INTERACT_DOT_BWD in shared memory" (go "alien_pr_interact_bwd_smem" 75 (list (fb z) (fb x) (fb y)) b) bwd 1.0e-6)))))
+
+;; Reference activation by code: none, relu, silu, gelu, gelu-tanh, sigmoid.
+(def- act ((k i64) (x f64)) -> f64
+  (case k (0 x) (1 (if (f64> x 0.0) x 0.0)) (2 (f64* x (mp/sigmoid x))) (3 (f64* (f64* 0.5 x) (f64+ 1.0 (mp/erf (f64/ x (f64sqrt 2.0))))))
+    (4 (f64* (f64* 0.5 x) (f64+ 1.0 (mp/tanh (f64* (f64sqrt (f64/ 2.0 3.141592653589793)) (f64+ x (f64* 0.044715 (f64* x (f64* x x))))))))) (else (mp/sigmoid x))))
+;; GEMM_EPI on a 9 x 7 product: every activation with bias and with bias and residual, the relu gradient mask and K = 1.
+(def- epi-checks ((es (list (pair str str)))) -> (list any)
+  (let* ((c (rnd 61 63 4.0)) (bias (rnd 62 7 1.0)) (res (rnd 63 63 1.0)) (a1 (rnd 64 9 1.0)) (b1 (rnd 65 7 1.0)) (cv (fv c)) (bv (fv bias)) (rv (fv res)) (av (fv a1)) (wv (fv b1))
+         (run (lambda ((k i64) (bi any) (rs any) (a any) (b any)) -> any
+                (fout (launch es "alien_pr_gemm_epi" '(2 1 1) '(32 1 1) (list (fb c) bi rs (l6 9) (l6 7) (l3 k) a b)) "c")))
+         (want (lambda ((f any)) -> any (each f (upto 0 63) nil))) (no (l6 0))
+         (acts (flat (each (lambda ((k i64)) -> any
+                 (append (near (cat "GEMM_EPI act " (str k) " bias") (run k (fb bias) no no no)
+                               (want (lambda ((i i64)) -> any (act k (f64+ (f64-vec-ref cv i) (f64-vec-ref bv (fxmod i 7)))))) 1.0e-5)
+                         (near (cat "GEMM_EPI act " (str k) " bias, residual") (run k (fb bias) (fb res) no no)
+                               (want (lambda ((i i64)) -> any (act k (f64+ (f64+ (f64-vec-ref cv i) (f64-vec-ref bv (fxmod i 7))) (f64-vec-ref rv i))))) 1.0e-5))) (upto 0 6) nil) nil)))
+    (append acts (append (near "GEMM_EPI relu_bwd" (run 6 no (fb res) no no) (want (lambda ((i i64)) -> any (if (f64> (f64-vec-ref rv i) 0.0) (f64-vec-ref cv i) 0.0))) 1.0e-7)
+                         (near "GEMM_EPI K=1 residual" (run 0 no (fb res) (fb a1) (fb b1))
+                               (want (lambda ((i i64)) -> any (f64+ (f64* (f64-vec-ref av (fx/ i 7)) (f64-vec-ref wv (fxmod i 7))) (f64-vec-ref rv i)))) 1.0e-6)))))
+
+;; PADDED_TO_JAGGED: sequences 3, 0, 6 and 2 of up to 6 rows, then a row past the padding, which stays zero.
+(def- p2j-checks ((es (list (pair str str)))) -> (list any)
+  (let* ((pad (rnd 71 120 1.0)) (pv (fv pad))
+         (run (lambda ((off (list i64)) (l i64) (wide bool)) -> any
+                (fout (launch es "alien_pr_p2j_bsearch" (list l 1 1) '(32 1 1)
+                        (list (fb pad) (ib off wide) (fb (reps -7.0 (fx* l 5))) (l6 5) (l6 l) (l6 4) (l6 6) (l3 (if wide 1 0)) (l3 0))) "out")))
+         (want (lambda ((rows (list i64))) -> any (flat (each (lambda ((r i64)) -> any
+                 (each (lambda ((c i64)) -> any (if (fx< r 0) 0.0 (f64-vec-ref pv (fx+ (fx* r 5) c)))) (upto 0 5) nil)) rows nil) nil))))
+    (append (near "PADDED_TO_JAGGED" (run '(0 3 3 9 11) 13 t) (want '(0 1 2 12 13 14 15 16 17 18 19 -1 -1)) 1.0e-9)
+            (near "PADDED_TO_JAGGED past the padding, i32 offsets" (run '(0 0 7 7 8) 8 nil) (want '(6 7 8 9 10 11 -1 18)) 1.0e-9))))
+
+;; One HSTU case: sequence offsets, heads, head size, longest sequence, bias mode (0 none, 1 relative, 2 dense), heads in a
+;; relative bias, dense bias per batch and per head, norm mode, causal.
+(struct Hstu (off vec) (hn i64) (d i64) (ms i64) (bmode i64) (bh i64) (db i64) (dh i64) (norm i64) (causal bool))
+;; Bias index of (batch, head, query i, key j).
+(def- bias-at ((c Hstu) (b i64) (h1 i64) (i i64) (j i64)) -> i64
+  (let ((ms (hstu-ms c)))
+    (if (fx= (hstu-bmode c) 1) (fx+ (fx* (if (fx= (hstu-bh c) 1) 0 h1) (fx- (fx* 2 ms) 1)) (fx+ (fx- i j) (fx- ms 1)))
+      (fx+ (fx* (fx* (fx+ (fx* (fx* (hstu-db c) b) (if (fx= (hstu-dh c) 1) (hstu-hn c) 1)) (fx* (hstu-dh c) h1)) ms) ms) (fx+ (fx* i ms) j)))))
+(def- bias-len ((c Hstu)) -> i64
+  (let ((ms (hstu-ms c)) (nb (fx- (len (hstu-off c)) 1)))
+    (case (hstu-bmode c) (0 0) (1 (fx* (hstu-bh c) (fx- (fx* 2 ms) 1))) (else (fx* (fx* (if (fx= (hstu-db c) 1) nb 1) (if (fx= (hstu-dh c) 1) (hstu-hn c) 1)) (fx* ms ms))))))
+;; Inputs of an HSTU case as vectors: queries, keys, values, bias, output gradient.
+(struct Hin (q f64-vec) (k f64-vec) (v f64-vec) (bias f64-vec) (o f64-vec))
+;; Dot product of row i of x and row j of y in head h1, as flat rows of the whole batch.
+(def- hdot ((x f64-vec) (y f64-vec) (c Hstu) (h1 i64) (i i64) (j i64)) -> f64
+  (let* ((d (hstu-d c)) (w (fx* (hstu-hn c) d)))
+    (total (lambda ((k i64)) -> any (f64* (f64-vec-ref x (fx+ (fx+ (fx* i w) (fx* h1 d)) k)) (f64-vec-ref y (fx+ (fx+ (fx* j w) (fx* h1 d)) k)))) 0 d 0.0)))
+;; Every attention edge as #(head row-i row-j weight slope bias-index scaled-slope): the SiLU of the score and the output
+;; gradient times the SiLU's slope, both normalized. With type code 1 the kernels round weight and scaled slope to bf16. Rows
+;; count over the whole batch.
+(def- edges ((c Hstu) (x Hin) (code i64)) -> (list any)
+  (flat (each (lambda ((b i64)) -> any (flat (each (lambda ((h1 i64)) -> any (head-edges c x code b h1)) (upto 0 (hstu-hn c)) nil) nil))
+              (upto 0 (fx- (len (hstu-off c)) 1)) nil) nil))
+(def- head-edges ((c Hstu) (x Hin) (code i64) (b i64) (h1 i64)) -> (list any)
+  (let* ((s0 (at (hstu-off c) b)) (l (fx- (at (hstu-off c) (fx+ b 1)) s0)) (inv (case (hstu-norm c) (0 (f64/ 1.0 (f64 (hstu-ms c)))) (1 (f64/ 1.0 (f64 l))) (else 1.0)))
+         (edge (lambda ((i i64) (j i64)) -> any
+                 (let* ((ri (fx+ s0 i)) (rj (fx+ s0 j)) (m (if (fx= (hstu-bmode c) 0) -1 (bias-at c b h1 i j)))
+                        (sc (f64+ (f64* 0.25 (hdot (hin-q x) (hin-k x) c h1 ri rj)) (if (fx< m 0) 0.0 (f64-vec-ref (hin-bias x) m)))) (g (mp/sigmoid sc))
+                        (slope (f64* inv (f64* (hdot (hin-o x) (hin-v x) c h1 ri rj) (f64* g (f64+ 1.0 (f64* sc (f64- 1.0 g))))))))
+                   (vec h1 ri rj (rounded code (f64* inv (f64* sc g))) slope m (rounded code (f64* 0.25 slope)))))))
+    (flat (each (lambda ((i i64)) -> any (each (lambda ((j i64)) -> any (edge i j)) (upto 0 (if (hstu-causal c) (fx+ i 1) l)) nil)) (upto 0 l) nil) nil)))
+;; Sum over the edges of head h1 whose row in slot at is r of weight w times component k of row from of y.
+(def- gather ((es (list any)) (h1 i64) (at1 i64) (r i64) (w i64) (y f64-vec) (from i64) (row-w i64) (k i64) (acc f64)) -> f64
+  (if (null es) acc
+    (let ((e (car es)))
+      (gather (cdr es) h1 at1 r w y from row-w k
+        (if (and (fx= (at e 0) h1) (fx= (at e at1) r)) (f64+ acc (f64* (at e w) (f64-vec-ref y (fx+ (fx* (at e from) row-w) k)))) acc)))))
+(def- bias-sum ((es (list any)) (m i64) (acc f64)) -> f64 (if (null es) acc (bias-sum (cdr es) m (if (fx= (at (car es) 5) m) (f64+ acc (at (car es) 4)) acc))))
+;; Runs one HSTU case forward and backward on blocks of 32 << lg threads and checks output and gradients. With type code 1
+;; queries, keys, values, output and output gradient are bf16, and the other gradients f32.
+(def- hstu-case ((es (list (pair str str))) (label str) (code i64) (c Hstu) (lg i64) (smdb i64) (wide bool)) -> (list any)
+  (let* ((hn (hstu-hn c)) (d (hstu-d c)) (rw (fx* hn d)) (nb (fx- (len (hstu-off c)) 1)) (l (at (hstu-off c) nb)) (n1 (fx* l rw)) (nbias (bias-len c))
+         (in (lambda ((seed i64) (scale f64)) -> any (each (lambda ((y f64)) -> any (rounded code y)) (rnd seed n1 scale) nil))) (q (in 81 0.6)) (k (in 82 0.6)) (v (in 83 1.0)) (o (in 85 1.0))
+         (bi (rnd 84 nbias 0.3)) (x (make-hin (fv q) (fv k) (fv v) (fv bi) (fv o))) (ed (edges c x code))
+         (th (fxshl 32 lg)) (all (lambda ((at1 i64) (w i64) (y f64-vec) (from i64)) -> any
+                (each (lambda ((i i64)) -> any (let ((k1 (fxmod i rw))) (gather ed (fx/ k1 d) at1 (fx/ i rw) w y from rw k1 0.0))) (upto 0 n1) nil)))
+         (bp (if (fx= nbias 0) (l6 0) (fb bi)))
+         (run (lambda ((name str) (out any) (sm i64)) -> any
+                (launch es name (list 1 hn nb) (list th 1 1)
+                  (list (table code q) (table code k) (table code v) (ib (vec-list (hstu-off c) (fx+ nb 1) nil) wide) bp out (table code o) (if (fx= nbias 0) (l6 0) (fb (reps 0.0 nbias)))
+                        (l6 l) (l3 hn) (l3 d) (l3 (hstu-ms c)) (l3 (hstu-bmode c)) (l3 (hstu-bh c)) (l3 (hstu-db c)) (l3 (hstu-dh c)) (l3 (hstu-norm c)) (l3 (if (hstu-causal c) 1 0))
+                        (l3 code) (l3 (if wide 1 0)) (l3 lg) (l3 sm) (fs 0.25)))))
+         (dq (run "alien_pr_hstu_dq" (fb (reps -7.0 n1)) smdb)) (dkv (drop (fout (run "alien_pr_hstu_dkv" (fb (reps -7.0 (fx* 3 n1))) 0) "out") n1))
+         (fwd (table-vals code (again (run "alien_pr_hstu_fwd" (table code (reps -7.0 n1)) 0) "out"))))
+    (append (near (cat label " fwd") fwd (each (lambda ((y f64)) -> any (rounded code y)) (all 1 3 (hin-v x) 2) nil) 1.0e-5)
+      (append (near (cat label " dQ") (fout dq "out") (all 1 6 (hin-k x) 2) 1.0e-5)
+        (append (near (cat label " dK, dV") dkv (append (all 2 6 (hin-q x) 1) (all 2 3 (hin-o x) 1)) 1.0e-5)
+                (if (fx= nbias 0) nil (near (cat label " dBias") (fout dq "dbias") (each (lambda ((m i64)) -> any (bias-sum ed m 0.0)) (upto 0 nbias) nil) 1.0e-5)))))))
+(def- drop ((xs (list any)) (k i64)) -> (list any) (if (or (fx<= k 0) (null xs)) xs (drop (cdr xs) (fx- k 1))))
+;; HSTU attention without a bias, with a relative bias (one row or one per head) and with a dense bias per batch and head, on
+;; f32 and on bf16. Head sizes that are a multiple of 4 use the vector loads and stores, the others go one by one.
+(def- hstu-checks ((es (list (pair str str)))) -> (list any)
+  (let ((off (vec 0 4 4 7)))
+    (flat (each (lambda ((code i64)) -> any
+      (let ((ty (if (fx= code 0) "HSTU " "HSTU bf16 ")))
+        (flat (list (hstu-case es (cat ty "causal") code (make-hstu off 2 8 4 0 0 0 0 0 t) 0 0 t)
+                    (hstu-case es (cat ty "relative bias") code (make-hstu off 2 8 4 1 2 0 0 1 t) 0 1 nil)
+                    (hstu-case es (cat ty "shared relative bias") code (make-hstu off 2 6 5 1 1 0 0 1 nil) 0 0 t)
+                    (hstu-case es (cat ty "dense bias") code (make-hstu off 3 8 4 2 0 1 1 1 t) 0 0 t)
+                    (hstu-case es (cat ty "head size 24") code (make-hstu off 1 24 4 0 0 0 0 2 nil) 1 0 t)) nil))) '(0 1) nil) nil)))
+
+;; Operands of a line with this opcode, else nil.
+(def- op-args ((ls (list str)) (k i64) (op str)) -> (list str) (let ((l (nth k ls))) (if (s/starts-with l (cat op " ")) (operands l) nil)))
+;; True when lines ls start with the dense-bias address: b * H widened to 64 bits, plus h, times maxS^2, times 4, plus the base.
+;; A 32-bit product here overflows for large batches, which no small run can show.
+(def- wide-chain-p ((ls (list str))) -> bool
+  (let* ((o (lambda ((k i64) (op str) (n1 i64)) -> any (let ((a (op-args ls k op))) (if (fx= (length a) n1) a (reps "" n1)))))
+         (mw (o 0 "mul.wide.u32" 3)) (cv (o 1 "cvt.u64.u32" 2)) (ad (o 2 "add.u64" 3)) (mv (o 3 "mov.u64" 2)) (sq (o 4 "mul.lo.s64" 3)) (sm (o 5 "mov.s64" 2))
+         (b1 (o 6 "mov.b64" 2)) (ml (o 7 "mul.lo.s64" 3)) (b2 (o 8 "mov.b64" 2)) (sh1 (o 9 "shl.b64" 3)) (mo (o 10 "mov.u64" 2)) (pa (o 11 "add.u64" 3))
+         (link (lambda ((a (list str)) (b (list str)) (k i64)) -> any (and (not (equal (car a) "")) (equal (car a) (nth k b))))))
+    (and (link mw ad 1) (link cv ad 2) (link ad mv 1) (equal (nth 1 sq) (nth 2 sq)) (link sq sm 1) (link mv b1 1) (link b1 ml 1) (link sm ml 2)
+         (link ml b2 1) (link b2 sh1 1) (equal (nth 2 sh1) "2") (link sh1 mo 1) (link mo pa 2))))
+(def- has-chain ((ls (list str)) (k i64)) -> bool (cond ((fx< k 12) nil) ((wide-chain-p ls) t) (t (has-chain (cdr ls) (fx- k 1)))))
+;; The three HSTU kernels index the dense bias in 64 bits, and the check rejects a 32-bit product.
+(def- bias-index-checks ((es (list (pair str str)))) -> i64
+  (sum (each (lambda ((name str)) -> any
+         (let* ((e (entry-of es name)) (ls (each (lambda ((l str)) -> any (s/trim l)) (s/split-lines e) nil))
+                (bad (s/split-lines (s/replace-all (string-join ls "\n") "mul.wide.u32 " "mul.lo.u32 "))))
+           (sum (list (ck (cat name " computes b * H + h in 64 bits") (has-chain ls (length ls))) (ck (cat name " with a 32-bit product is rejected") (not (has-chain bad (length bad))))
+                      (ck (cat name " has no 32-bit multiply-add") (not (s/contains e "mad.lo.s32 ")))) 0)))
+       '("alien_pr_hstu_fwd" "alien_pr_hstu_dq" "alien_pr_hstu_dkv") nil) 0))
+
+;; The module that the plan verbs load: its parts have the kernels below, no name twice, no stack and one shared array.
+(def- module-checks ((core str)) -> i64
+  (let* ((parts (list core (po/emit-topk-f32-entries) (po/emit-batch-copy-entries) (tf/emit-tbe-fast-ptx) (tf/emit-tbe-sr-ptx) (hf/emit-hstu-fast-ptx) (tk/emit-topk-fast-body)))
+         (names (each (lambda ((p str)) -> any (each (lambda ((e any)) -> any (car e)) (entries p 0 nil) nil)) parts nil)) (all (flat names nil)))
+    (sum (list (same "kernels of the core module" (car names)
+                 '("alien_pr_tbe_fwd" "alien_pr_tbe_insert" "alien_pr_tbe_assign" "alien_pr_tbe_accum" "alien_pr_tbe_adagrad" "alien_pr_tbe_quant_fwd" "alien_pr_interact_fwd"
+                   "alien_pr_interact_bwd" "alien_pr_gemm_epi" "alien_pr_p2j_bsearch" "alien_pr_hstu_fwd" "alien_pr_hstu_dq" "alien_pr_hstu_dkv" "alien_pr_interact_fwd_smem"
+                   "alien_pr_interact_bwd_smem"))
+               (ck "every part has kernels" (null (keep-nil names nil)))
+               (ck "no kernel name twice" (fx= (len all) (len (s/uniq-sorted (s/sort-strings all)))))
+               (ck "no kernel uses the stack" (null (keep-nil (each (lambda ((p str)) -> any (if (or (s/contains p ".local") (s/contains p "%SP")) nil t)) parts nil) nil)))
+               (ck "one shared array" (fx= (length (s/split-str core ".extern .shared")) 2))) 0)))
+;; The relu kernel that a KERNEL_LAUNCH plan op runs on 64 values, in ceil(n / block) blocks.
+(def- relu-checks () -> (list any)
+  (let* ((k (ir/gir-with-checked (cops/cuda-op-unary-kernel 'relu 'f32) nil)) (p (pe/emit-ptx k 'sm_80)) (_p (ck "relu PTX" (eq (car p) 'ok))) (bx (ir/girkernel-bx k)) (x (rnd 91 64 1.0))
+         (r (pi/ptx-launch-for-kernel (cdr p) k (list (fx/ (fx+ 64 (fx- bx 1)) bx) 1 1)
+              (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list x)) (sim/sim-arg-slice 'f32 (sim/buf-f32-make 64 -7.0)) (l6 64)) 1000000)))
+    (ck (cat "relu launch: " (if (eq (car r) 'ok) "ok" (str (cdr r)))) (eq (car r) 'ok))
+    (near "KERNEL_LAUNCH relu" (fout (nth 1 (cdr r)) "out") (each (lambda ((v f64)) -> any (if (f64> v 0.0) v 0.0)) x nil) 1.0e-9)))
+;; Plan op lines that the library writes for these kernels.
+(def- line-checks () -> i64
+  (same "plan op lines"
+    (list (tr/interact-dot-fwd-plan-op "r:1" "r:0" 6 4 8) (tr/interact-dot-bwd-plan-op "r:9" "r:1" "r:0" 6 4 8)
+          (tr/tbe-bwd-adagrad-sr-plan-op "h:1" "h:2" "p:0" "h:3" "p:1" "p:2" "none" 6 4 8 0.05 1.0e-8 0.0 0 1 7 3)
+          (tr/tbe-bwd-adagrad-sr-plan-op-ref "h:1" "h:2" "p:0" "h:3" "p:1" "p:2" "h:4" 6 4 8 0.5 0.25 0.125 1 0 7 "p:7"))
+    '("INTERACT_DOT_FWD r:1 r:0 6 4 8" "INTERACT_DOT_BWD r:9 r:1 r:0 6 4 8"
+      "TBE_BWD_ADAGRAD_SR h:1 h:2 p:0 h:3 p:1 p:2 none 6 4 8 0x3fa999999999999a 0x3e45798ee2308c3a 0x0000000000000000 0 1 1 7 3"
+      "TBE_BWD_ADAGRAD_SR h:1 h:2 p:0 h:3 p:1 p:2 h:4 6 4 8 0x3fe0000000000000 0x3fd0000000000000 0x3fc0000000000000 1 1 0 7 p:7")))
+
+;; Plan checks. The digest covers every f32 the kernels produced.
+(def- plan-suite () -> i64 !io
+  (let* ((core (po/emit-plan-recsys-ptx)) (es (entries core 0 nil))
+         (a (module-checks core)) (b (bias-index-checks es)) (c (line-checks))
+         (outs (list (fwd-checks es) (bwd-checks es) (quant-checks es) (interact-checks es) (epi-checks es) (p2j-checks es) (hstu-checks es) (relu-checks)))
+         (runs (flat outs nil)) (all (flat (each (lambda ((r any)) -> any (cdr r)) runs nil) nil))
+         (dg (digest (bytes-from-tvec (f32-vec-from-list all) 0 (len all))))
+         (k (sum (list a b c (len runs) (same "digest of all kernel results" dg "dc763e906c8aa505")) 0)))
+    (print (cat "[PASS] plan kernels: " (str k) " checks, " (str (len all)) " result values, digest " dg ", core PTX " (digest core)))
+    k))
+
+;; Test entry point, or one of the roles this binary runs itself in.
+(def main () -> i64 (!io !ffi !fs !fs-ro !net !exec !try !dyn)
+  (let* ((av (sys-argv)) (role (if (fx> (len av) 1) (nth 1 av) "")) (num (lambda ((i i64)) -> i64 (s/parse-int-strict (nth i av)))))
+    (cond
+      ((equal role "pool") (role-pool))
+      ((equal role "width") (role-width))
+      ((equal role "exit") (role-exit (num 2) (num 3)))
+      ((equal role "ring") (role-ring (nth 2 av) (num 3) (num 4)))
+      (t
+       (let ((k (sum (list (plan-suite) (pool-suite!) (sh/with-temp-dir "p3fix" (lambda ((dir str)) -> i64 (ring-suite! dir)))) 0)))
+         (print (cat "[PASS] p3_fixture_replacements: " (str k) " checks")) 0)))))
