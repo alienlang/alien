@@ -1,4 +1,4 @@
-;;; bench/ml/bench_h100_oss_frameworks_collect_pure_aln.aln -- Pure-Alien Fail-Closed Collector for Wave B H100 OSS Frameworks.
+;;; bench/ml/h100/bench_h100_oss_frameworks_collect_pure_aln.aln -- Pure-Alien Fail-Closed Collector for Wave B H100 OSS Frameworks.
 ;;;
 ;;; Canonical single-writer collector for bench/ml/results/h100/results_h100_oss_frameworks.json.
 ;;; Enforces the approved Wave B 3-pair alternating matched-subpair protocol across all 45 cells

@@ -47,9 +47,9 @@ CANONICAL_SOURCE_FILES = frozenset({
 })
 
 CANONICAL_CLOSURE_FILES = frozenset(CANONICAL_SOURCE_FILES | {
-    "bench/ml/bench_p1b_b2b_pipelines_pure_aln.aln",
-    "bench/ml/bench_p1b_b2b_pipelines_pt.py",
-    "bench/ml/test_p1b_b2b_pure_aln_cert.aln",
+    "bench/ml/recsys_p1b/bench_p1b_b2b_pipelines_pure_aln.aln",
+    "bench/ml/recsys_p1b/bench_p1b_b2b_pipelines_pt.py",
+    "bench/ml/recsys_p1b/test_p1b_b2b_pure_aln_cert.aln",
 })
 
 CANONICAL_BINARY_FILES = frozenset({
@@ -464,7 +464,7 @@ def compute_b2b_manifest(repo_root: pathlib.Path, bins_dir: pathlib.Path) -> Dic
         "reproduce_build": (
             "make ml-runtime && ./build/alien --lib-dir lib --lib-dir lib/ml/cuda_recsys_mods "
             "--lib-dir lib/ml/cuda_ops_mods --lib-dir lib/ml/cuda_rank_mods --lib-dir lib/ml/cuda_attn_mods "
-            "--lib-dir lib/ptx_mods --file bench/ml/bench_p1b_b2b_pipelines_pure_aln.aln --bin <out>"
+            "--lib-dir lib/ptx_mods --file bench/ml/recsys_p1b/bench_p1b_b2b_pipelines_pure_aln.aln --bin <out>"
         ),
         "closure_scope": (
             "14 selected Batch-2B files (11 kernel modules plus pipeline benchmark driver, Python "
@@ -477,7 +477,7 @@ def compute_b2b_manifest(repo_root: pathlib.Path, bins_dir: pathlib.Path) -> Dic
         "source_manifest_sha256": hs,
         "closure_manifest_sha256": hc,
         "binary_manifest_sha256": hb,
-        "runner_sha256": cfiles["bench/ml/bench_p1b_b2b_pipelines_pt.py"],
+        "runner_sha256": cfiles["bench/ml/recsys_p1b/bench_p1b_b2b_pipelines_pt.py"],
         "source_files": sfiles,
         "closure_files": cfiles,
         "binary_files": bfiles,
@@ -503,7 +503,7 @@ def _verify_manifest(manifest: Dict[str, Any], runner_sha: str, repo_root: Optio
     for k, v in bfiles.items():
         if not _valid_sha256(v):
             raise ValueError(f"Manifest binary digest invalid: {k}")
-    if cfiles["bench/ml/bench_p1b_b2b_pipelines_pt.py"] != runner_sha:
+    if cfiles["bench/ml/recsys_p1b/bench_p1b_b2b_pipelines_pt.py"] != runner_sha:
         raise ValueError("Manifest runner closure mismatch")
     hs = hashlib.sha256("".join(f"{k}:{sfiles[k]}\n" for k in sorted(sfiles)).encode()).hexdigest()
     hc = hashlib.sha256("".join(f"{k}:{cfiles[k]}\n" for k in sorted(cfiles)).encode()).hexdigest()
@@ -1173,7 +1173,7 @@ def run_full_suite(bins_dir: pathlib.Path, out_path: Optional[pathlib.Path], war
         raise RuntimeError(f"Missing manifest: {mpath}")
     manifest = json.loads(mpath.read_text(encoding="utf-8"))
     runner_sha = hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()
-    cand_root = pathlib.Path(__file__).resolve().parents[2] if len(pathlib.Path(__file__).resolve().parents) >= 3 else None
+    cand_root = pathlib.Path(__file__).resolve().parents[3] if len(pathlib.Path(__file__).resolve().parents) >= 4 else None
     _verify_manifest(manifest, runner_sha, cand_root, bins_dir)
 
     expected_cells = [c[1] for c in CELLS]
@@ -1976,7 +1976,7 @@ def _validate_and_reduce_b2b(
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["write_manifest", "run_full", "reduce"], default="run_full")
-    ap.add_argument("--repo", default=str(pathlib.Path(__file__).resolve().parents[2]))
+    ap.add_argument("--repo", default=str(pathlib.Path(__file__).resolve().parents[3]))
     ap.add_argument("--bins", required=True)
     ap.add_argument("--out", default="")
     ap.add_argument("--h100-raw", default="")

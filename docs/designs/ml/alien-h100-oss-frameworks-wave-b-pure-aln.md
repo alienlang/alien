@@ -12,7 +12,7 @@ Wave B also eliminates the legacy PyTorch SDPA fallback on llama3_1b (Dh=64) dec
 
 Zero edits are permitted to ext/, src/, tools/, README.md, docs/assets/, bench/perf_guard/budgets.json, or lib/ml/. Because lib/ml/*.aln already exceeds the size.lib_ml.loc budget ceiling (253344 physical lines against the 251256 budget pin in bench/perf_guard/budgets.json, pre-existing before Wave B3), all Wave B Pure-Alien PTX generators, host driver, and fail-closed collector reside under bench/ml/ (honestly disclosed via kernel_location = benchmark_local_kernels), and the Pure-Alien certifier resides under tests/ml/ (wired into tests/ml/run_ml_tests.aln and passing under build/alien-run, keeping size.tests_non_aln.loc strictly +0 and non-.aln bench LOC strictly +0 at 1135 lines).
 
-Canonical single-writer cutover: bench/ml/h100/bench_h100_batch2.py Suite B2-4 (--suites 4) is redirected to write bench/ml/results_h100_oss_frameworks_legacy_batch2.json. The sole canonical writer of bench/ml/results/h100/results_h100_oss_frameworks.json is bench/ml/bench_h100_oss_frameworks_collect_pure_aln.aln.
+Canonical single-writer cutover: bench/ml/h100/bench_h100_batch2.py Suite B2-4 (--suites 4) is redirected to write bench/ml/results_h100_oss_frameworks_legacy_batch2.json. The sole canonical writer of bench/ml/results/h100/results_h100_oss_frameworks.json is bench/ml/h100/bench_h100_oss_frameworks_collect_pure_aln.aln.
 
 ## 3. Pure-Alien PTX Kernel Architecture
 

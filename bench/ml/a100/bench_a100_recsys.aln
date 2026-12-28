@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/ml/bench_a100_recsys.aln -- OSS A100 GPU RecSys & 16-bit sequence-op benchmark.
+;;; bench/ml/a100/bench_a100_recsys.aln -- OSS A100 GPU RecSys & 16-bit sequence-op benchmark.
 ;;;
 ;;; Measures batched steady-state GPU latency (median over windows of K synchronized replays)
 ;;; on deterministic seeded random data (bit-identical to bench/ml/a100/bench_a100_recsys_pt.py) for:
@@ -11,7 +11,7 @@
 ;;;   6. 16-bit sequence ops ([65536, 384], bf16 & f16): ln_fwd, colsum, bar_silu, ams_silu, ln_dwdb
 ;;;
 ;;; Usage:
-;;;   build/alien-run -O2 --lib-dir lib bench/ml/bench_a100_recsys.aln \
+;;;   build/alien-run -O2 --lib-dir lib --lib-dir bench/ml bench/ml/a100/bench_a100_recsys.aln \
 ;;;     --windows 15 --warmup 5 --k-model 10 --k-seq 50 \
 ;;;     [--only dlrm,dcnv2,mmoe,hstu,sparse_moe,seq_ops] \
 ;;;     [--parity-dir /tmp/recsys_parity] [--out /tmp/aln_recsys.json]

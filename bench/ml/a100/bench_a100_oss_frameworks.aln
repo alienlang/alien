@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/ml/bench_a100_oss_frameworks.aln -- A100-80GB Alien-ML vs open-source GPU frameworks (OSS-GPU-BENCH)
+;;; bench/ml/a100/bench_a100_oss_frameworks.aln -- A100-80GB Alien-ML vs open-source GPU frameworks (OSS-GPU-BENCH)
 ;;;
 ;;; Orchestrates the matched Llama-3 1B / 3B / 8B head-to-head of Alien-ML against upstream open-source GPU
 ;;; stacks on one NVIDIA A100-SXM4-80GB, each on its strongest native path (see bench_a100_oss_frameworks.py):
@@ -19,7 +19,7 @@
 ;;; --rt, $ALIEN_ML_RT / $ALIEN_ML_RT_BIN, or rt-build-daemon (content-hash cached build of ext/ml).
 ;;;
 ;;; Run from any directory (repo root auto-discovered via --repo-root, CWD, $ALIEN_REPO_ROOT, or $ALIEN_SCRIPT_PATH):
-;;;   ./bench/ml/bench_a100_oss_frameworks.aln --work /scratch/oss --py-jax /scratch/venv/bin/python \
+;;;   ./bench/ml/a100/bench_a100_oss_frameworks.aln --work /scratch/oss --py-jax /scratch/venv/bin/python \
 ;;;     --py-ort /scratch/venv_ort/bin/python --py-pt /scratch/venv_pt/bin/python --py-vllm /scratch/venv_vllm/bin/python \
 ;;;     --llama-cpp /scratch/llama.cpp --llama-lib /scratch/cuda/lib64 --aln-lib /opt/cuda/lib \
 ;;;     --gpu 1 --lock /tmp/gpu1.lock --out-json bench/ml/results_a100_oss_frameworks.json
@@ -125,11 +125,11 @@
       ((fx= idx 0) "/")
       (t (sub trimmed 0 idx)))))
 
-;; Walks up to depth ancestor directories from dir looking for bench/ml/bench_a100_oss_frameworks.py.
+;; Walks up to depth ancestor directories from dir looking for bench/ml/a100/bench_a100_oss_frameworks.py.
 (def- find-repo-anc ((dir str) (depth i64)) -> str !fs-ro
   (cond
     ((or (fx<= depth 0) (fx= (len dir) 0)) "")
-    ((sh/file-p (cat dir "/bench/ml/bench_a100_oss_frameworks.py")) dir)
+    ((sh/file-p (cat dir "/bench/ml/a100/bench_a100_oss_frameworks.py")) dir)
     (t (let ((par (parent-dir dir)))
          (if (equal par dir) "" (find-repo-anc par (fx- depth 1)))))))
 
@@ -152,12 +152,12 @@
          (from-argv (if (fx= (len from-script) 0) (repo-from-script! argv0) "")))
     (cond
       ((fx> (len cli-root) 0)
-       (if (sh/file-p (cat cli-root "/bench/ml/bench_a100_oss_frameworks.py"))
+       (if (sh/file-p (cat cli-root "/bench/ml/a100/bench_a100_oss_frameworks.py"))
          cli-root
          (error (cat "bench_a100_oss_frameworks: invalid --repo-root: " cli-root))))
-      ((sh/file-p "bench/ml/bench_a100_oss_frameworks.py") ".")
+      ((sh/file-p "bench/ml/a100/bench_a100_oss_frameworks.py") ".")
       ((and (stringp env-root) (fx> (len env-root) 0)
-            (sh/file-p (cat env-root "/bench/ml/bench_a100_oss_frameworks.py")))
+            (sh/file-p (cat env-root "/bench/ml/a100/bench_a100_oss_frameworks.py")))
        env-root)
       ((fx> (len from-script) 0) from-script)
       ((fx> (len from-argv) 0) from-argv)
@@ -308,7 +308,7 @@
 
 ;; Python harness invocation prefix for one interpreter.
 (def- harness ((c OssCfg) (py str)) -> str
-  (cat (sh-quote py) " " (sh-quote (rpath c "bench/ml/bench_a100_oss_frameworks.py"))))
+  (cat (sh-quote py) " " (sh-quote (rpath c "bench/ml/a100/bench_a100_oss_frameworks.py"))))
 
 ;; Command for the compiled Alien-ML bench binary with the daemon's cuBLAS library path. The benchmark models are
 ;; inference deployments whose weights are never written after loading, so the daemon runs in its declared
@@ -613,13 +613,17 @@
                              nil)))
         (fx= (at dr 0) 0)))))
 
+;; Repo path of a hashed script. The two harness files sit in bench/ml/a100/ and the inference pair in bench/ml/.
+(def- script-rel ((name str)) -> str
+  (cat (if (s/starts-with name "bench_a100_oss_frameworks.") "bench/ml/a100/" "bench/ml/") name))
+
 ;; Computes script_sha256 map and verifies scripts plus ext/ml, lib/ml, and bench/ml sources match target commit.
 (def- compute-script-hashes! ((c OssCfg) (target str) (names (list str)) (hmap (map str any)) (all-match bool))
   -> (pair (map str any) bool) (!io !fs-ro !exec)
   (if (null names)
     (cons hmap (and all-match (tree-sources-match-commit! (osscfg-repo c) target)))
     (let* ((name (car names))
-           (rel (cat "bench/ml/" name))
+           (rel (script-rel name))
            (live-h (file-sha256! (rpath c rel)))
            (blob-h (git-blob-sha256! (osscfg-repo c) target rel))
            (matched (and (fx> (len live-h) 0) (equal live-h blob-h)))
@@ -1157,7 +1161,7 @@
 ;; Builds the self-contained pure-Alien merge-only reproduction command (zero Python/NumPy dependency).
 (def- build-repro-alien-merge ((c OssCfg) (base-sha str) (target str)) -> str
   (cat "mkdir -p /tmp/oss_work && git show " base-sha ":bench/ml/results_a100_oss_frameworks.json > /tmp/oss_work/base_results.json && "
-       "./bench/ml/bench_a100_oss_frameworks.aln --work /tmp/oss_work"
+       "./bench/ml/a100/bench_a100_oss_frameworks.aln --work /tmp/oss_work"
        " --reuse-baseline-json /tmp/oss_work/base_results.json --base-commit " base-sha
        " --gpu " (osscfg-gpu c) " --ctx-len " (osscfg-ctx c) " --iters " (osscfg-iters c)
        " --trials " (str (osscfg-trials c)) " --git-commit " target
@@ -1166,7 +1170,7 @@
 ;; Builds the self-contained full A100 Alien-ML capture + baseline-reuse merge reproduction command.
 (def- build-repro-alien-capture ((c OssCfg) (base-sha str) (target str)) -> str
   (cat "mkdir -p /tmp/oss_work && git show " base-sha ":bench/ml/results_a100_oss_frameworks.json > /tmp/oss_work/base_results.json && "
-       "./bench/ml/bench_a100_oss_frameworks.aln --work /tmp/oss_work --rt ext/ml/build/alien-ml-rt"
+       "./bench/ml/a100/bench_a100_oss_frameworks.aln --work /tmp/oss_work --rt ext/ml/build/alien-ml-rt"
        " --reuse-baseline-json /tmp/oss_work/base_results.json --base-commit " base-sha
        " --py-pt python3 --gpu " (osscfg-gpu c) " --ctx-len " (osscfg-ctx c) " --iters " (osscfg-iters c)
        " --trials " (str (osscfg-trials c)) " --git-commit " target
@@ -1204,7 +1208,7 @@
 (def- build-provenance ((c OssCfg) (target str) (n i64) (ctx i64) (reuse bool) (base (map str any))
                         (sh-res (pair (map str any) bool)) (dirty sym)) -> (map str any) (!io !exec)
   (let* ((bprov (if reuse (sjson/jget-map base "provenance" (map)) (map)))
-         (default-repro "./bench/ml/bench_a100_oss_frameworks.aln --steps parity,bench,merge (interpreters, llama.cpp build, GPU and lock flags in its header); each harness mode is also runnable on its own")
+         (default-repro "./bench/ml/a100/bench_a100_oss_frameworks.aln --steps parity,bench,merge (interpreters, llama.cpp build, GPU and lock flags in its header); each harness mode is also runnable on its own")
          (repro-full (let ((r (sjson/jget-str bprov "reproduce" "")))
                        (if (fx> (len r) 0) r default-repro)))
          (tpe-pair (build-trials-per-engine c n reuse bprov))
@@ -1219,7 +1223,7 @@
                      (t (cat "winner='tie' unless one side's median (carried-forward framework baseline vs "
                              (str n) "-trial Alien-ML) is more than 3.0% faster"))))
          (p0 (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map)
-               "generated_by" "bench/ml/bench_a100_oss_frameworks.aln --steps merge")
+               "generated_by" "bench/ml/a100/bench_a100_oss_frameworks.aln --steps merge")
                "date_utc" (utc-now!))
                "git_commit" target)
                "capture_commit" target)

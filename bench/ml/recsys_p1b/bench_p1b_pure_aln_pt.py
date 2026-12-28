@@ -78,7 +78,7 @@ def compute_pure_aln_manifest(repo_root: pathlib.Path) -> Dict[str, Any]:
     cfiles, hc = _hs(CANONICAL_CLOSURE_FILES)
     return {
         "source_count": len(files), "closure_count": len(cfiles),
-        "runner_sha256": cfiles["bench/ml/bench_p1b_pure_aln_pt.py"],
+        "runner_sha256": cfiles["bench/ml/recsys_p1b/bench_p1b_pure_aln_pt.py"],
         "source_manifest_sha256": hs, "closure_manifest_sha256": hc,
         "files": files, "closure_files": cfiles,
     }
@@ -873,11 +873,11 @@ def _shim_env(rt_bin: str, shim_dir: pathlib.Path) -> Dict[str, str]:
 CANONICAL_SOURCE_FILES = frozenset(CANONICAL_PURE_ALN_SRCS)
 
 CANONICAL_CLOSURE_FILES = frozenset(CANONICAL_SOURCE_FILES | {
-    "bench/ml/bench_a100_pr1_ops.aln",
-    "bench/ml/bench_a100_pr1_ops.py",
-    "bench/ml/bench_p1b_pure_aln_pt.py",
-    "bench/ml/bench_p1b_recsys_pure_aln.aln",
-    "bench/ml/test_p1b_pure_aln_cert.aln",
+    "bench/ml/a100/bench_a100_pr1_ops.aln",
+    "bench/ml/a100/bench_a100_pr1_ops.py",
+    "bench/ml/recsys_p1b/bench_p1b_pure_aln_pt.py",
+    "bench/ml/recsys_p1b/bench_p1b_recsys_pure_aln.aln",
+    "bench/ml/recsys_p1b/test_p1b_pure_aln_cert.aln",
     "tests/ml/m42_pr1_cuda_ops_test.aln",
     "tests/ml/m45_wip_sweeper_pure_aln_test.aln",
 })
@@ -903,7 +903,7 @@ def _verify_manifest(
         raise AssertionError(f"Manifest closure_files set mismatch: got={len(cfiles)} expected={len(CANONICAL_CLOSURE_FILES)}")
     if manifest.get("source_count") != len(files) or manifest.get("closure_count") != len(cfiles):
         raise AssertionError("Manifest source_count / closure_count mismatch")
-    if cfiles.get("bench/ml/bench_p1b_pure_aln_pt.py") != runner_sha:
+    if cfiles.get("bench/ml/recsys_p1b/bench_p1b_pure_aln_pt.py") != runner_sha:
         raise AssertionError("Manifest closure_files runner hash does not match live runner SHA-256")
     for k, v in files.items():
         if cfiles.get(k) != v:
@@ -914,8 +914,8 @@ def _verify_manifest(
             raise AssertionError(f"PR1 comparator missing: {pr1_py}")
         pr1_bytes = pr1_py.read_bytes()
         got_pr1 = hashlib.sha256(pr1_bytes).hexdigest()
-        if got_pr1 != cfiles["bench/ml/bench_a100_pr1_ops.py"]:
-            raise AssertionError(f"PR1 comparator SHA mismatch: live={got_pr1} manifest={cfiles['bench/ml/bench_a100_pr1_ops.py']}")
+        if got_pr1 != cfiles["bench/ml/a100/bench_a100_pr1_ops.py"]:
+            raise AssertionError(f"PR1 comparator SHA mismatch: live={got_pr1} manifest={cfiles['bench/ml/a100/bench_a100_pr1_ops.py']}")
     hs = hashlib.sha256()
     for rel in sorted(files.keys()):
         hs.update(f"{rel}:{files[rel]}\n".encode())
@@ -956,7 +956,7 @@ def run_full_suite(bins_dir: pathlib.Path, py_dir: pathlib.Path, out_json: Optio
     manifest = json.loads((bins_dir / "pure_aln_manifest.json").read_text())
     runner_sha = hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()
     pr1_p = py_dir / "bench_a100_pr1_ops.py"
-    cand_root = pathlib.Path(__file__).resolve().parents[2] if len(pathlib.Path(__file__).resolve().parents) >= 3 else None
+    cand_root = pathlib.Path(__file__).resolve().parents[3] if len(pathlib.Path(__file__).resolve().parents) >= 4 else None
     pr1_bytes = _verify_manifest(manifest, runner_sha, pr1_py=pr1_p, repo_root=cand_root)
     assert pr1_bytes is not None
     pr1_mod = types.ModuleType("bench_a100_pr1_ops")
@@ -1091,7 +1091,7 @@ def main() -> None:
     if args.mode == "run_full":
         if not args.bins_dir:
             raise SystemExit("--bins-dir is required for --mode run_full")
-        py_dir = pathlib.Path(args.py_dir) if args.py_dir else pathlib.Path(__file__).resolve().parent
+        py_dir = pathlib.Path(args.py_dir) if args.py_dir else pathlib.Path(__file__).resolve().parents[1] / "a100"
         out_p = pathlib.Path(args.out) if args.out else None
         run_full_suite(pathlib.Path(args.bins_dir), py_dir, out_p)
     elif args.mode == "gen_recsys":

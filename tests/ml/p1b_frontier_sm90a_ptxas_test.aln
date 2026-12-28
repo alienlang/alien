@@ -174,7 +174,7 @@
                       (pf/p1b-fa3-sm90a-ptx-str))))
 
 (def- worker-sha () -> str (!io !fs-ro !exec)
-  (let ((p "bench/ml/bench_p1b_frontier_pt_worker.py"))
+  (let ((p "bench/ml/recsys_p1b/bench_p1b_frontier_pt_worker.py"))
     (if (sh/file-p p) (cr/sha256-hex (read-file p)) "pending")))
 
 (def- check-structural () -> str

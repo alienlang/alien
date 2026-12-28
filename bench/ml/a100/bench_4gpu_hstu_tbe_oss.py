@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""bench/ml/bench_4gpu_hstu_tbe_oss.py -- PyTorch 2.8 HSTU + Sharded TBE Baseline.
+"""bench/ml/a100/bench_4gpu_hstu_tbe_oss.py -- PyTorch 2.8 HSTU + Sharded TBE Baseline.
 
 Strongest apples-to-apples PyTorch baseline for 4x A100-SXM4-80GB generative
 recommender system benchmarks, matching Alien-ML's exact architectures:
@@ -821,11 +821,11 @@ def main():
     p.add_argument("--train-json", type=Path, default=None)
     p.add_argument(
         "--aln-path", type=Path,
-        default=Path("bench/ml/bench_4gpu_hstu_tbe_oss.aln"),
+        default=Path("bench/ml/a100/bench_4gpu_hstu_tbe_oss.aln"),
     )
     p.add_argument(
         "--py-path", type=Path,
-        default=Path("bench/ml/bench_4gpu_hstu_tbe_oss.py"),
+        default=Path("bench/ml/a100/bench_4gpu_hstu_tbe_oss.py"),
     )
     args = p.parse_args()
 

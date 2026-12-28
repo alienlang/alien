@@ -5,9 +5,9 @@ for zero-sandbag fair comparison across int4pack, Triton grouped MoE, sink FA2/d
 """
 import ctypes, gc, hashlib, json, math, os, sys, time
 import torch, torch.nn as nn, torch.nn.functional as F, triton, triton.language as tl
-_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
-if _SELF_DIR not in sys.path:
-    sys.path.insert(0, _SELF_DIR)
+_ML_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The baseline kernels sit in bench/ml/ or its msl/ folder.
+sys.path[:0] = [_ML_DIR, os.path.join(_ML_DIR, "msl")]
 from bench_msl_frontier_arch_oss import _w4_mm
 from bench_msl_gemma4_31b_nvfp4_oss import _build_e2m1_lut, _build_e4m3_lut
 from bench_msl_gpt_oss_120b_mxfp4_oss import (

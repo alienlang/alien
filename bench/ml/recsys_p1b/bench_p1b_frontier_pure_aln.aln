@@ -1364,7 +1364,7 @@
          (do-asm (has-flag args "--assemble-scorecards"))
          (suite (flag-val args "--suite=" "4a_llama31"))
          (worker-bin (flag-val args "--worker-bin=" ""))
-         (worker-src (flag-val args "--worker-src=" "bench/ml/bench_p1b_frontier_pt_worker.py"))
+         (worker-src (flag-val args "--worker-src=" "bench/ml/recsys_p1b/bench_p1b_frontier_pt_worker.py"))
          (gz-so (flag-val args "--gate-z-so=" ""))
          (n-blk (let ((s0 (flag-val args "--blocks=" "20"))) (int s0)))
          (n-steps (let ((s0 (flag-val args "--steps=" "32"))) (int s0)))
