@@ -12,30 +12,24 @@
 (import step_cases.fast_paths :as fast)
 (import step_cases.live_queries :as live)
 
-;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..21.
+;; Expand the ordered groups inline so a trap still reports main as its caller.
+(defmacro run-groups (code group &rest remaining)
+  (if (not (and (fixnump code) (fx>= code 1)))
+    (error "run-groups requires a positive fixnum code")
+    `(let (((ok# bool) (,group)))
+       (if ok#
+         ,(if (null remaining) 0 `(run-groups ,(fx+ code 1) ,@remaining))
+         ,code))))
+
+;; Run the 23 Wave 2A step and FFI-slot test groups.
 (def main () -> i64
-  (cond
-    ((not (profiles/test-ffi-slot)) 1)
-    ((not (profiles/test-core-crud-query-live)) 2)
-    ((not (recovery/test-checkpoint-and-reopen)) 3)
-    ((not (sync/test-two-peer-sync)) 4)
-    ((not (profiles/test-profile-gates-and-poison)) 5)
-    ((not (profiles/test-search-profile)) 6)
-    ((not (profiles/test-full-profile)) 7)
-    ((not (profiles/test-local-profile)) 8)
-    ((not (sync/test-sync-persist-hardening)) 9)
-    ((not (sync/test-sync-merge-quarantine-replay)) 10)
-    ((not (fast/test-wave-a-fast-path-parity)) 11)
-    ((not (fast/test-wave-a-audit-regressions)) 12)
-    ((not (fast/test-chunk-range-and-iit-parity)) 13)
-    ((not (fast/test-write-ok-crc-edge-lengths)) 14)
-    ((not (sync/test-sync-heap-clamp-accounting)) 15)
-    ((not (recovery/test-ckpt-read-chunk-i61-wrap)) 16)
-    ((not (fast/test-patch-row-vals-linear)) 17)
-    ((not (fast/test-direct-write-ok-resp-parity)) 18)
-    ((not (recovery/test-full-dur-out-of-order-flush)) 19)
-    ((not (fast/test-text-fast-path)) 20)
-    ((not (live/test-live-visible-change)) 21)
-    ((not (fast/test-get-wire-guards)) 22)
-    ((not (fast/test-sparse-range-count)) 23)
-    (t 0)))
+  (run-groups 1 profiles/test-ffi-slot profiles/test-core-crud-query-live recovery/test-checkpoint-and-reopen
+              sync/test-two-peer-sync profiles/test-profile-gates-and-poison profiles/test-search-profile
+              profiles/test-full-profile profiles/test-local-profile sync/test-sync-persist-hardening
+              sync/test-sync-merge-quarantine-replay fast/test-wave-a-fast-path-parity
+              fast/test-wave-a-audit-regressions fast/test-chunk-range-and-iit-parity
+              fast/test-write-ok-crc-edge-lengths sync/test-sync-heap-clamp-accounting
+              recovery/test-ckpt-read-chunk-i61-wrap fast/test-patch-row-vals-linear
+              fast/test-direct-write-ok-resp-parity recovery/test-full-dur-out-of-order-flush
+              fast/test-text-fast-path live/test-live-visible-change fast/test-get-wire-guards
+              fast/test-sparse-range-count))
