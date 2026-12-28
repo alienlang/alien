@@ -1,6 +1,5 @@
 ;;; Pure YAML 1.2.2 Core Schema parser, canonical emitter, and JSON bridge (--caps none --strict-types).
 ;;; Usage: (import data.yaml :as yaml) -> (yaml/yaml-parse src), (yaml/yaml-emit doc)
-
 (module data.yaml
   (export YVal YNull YBool YInt YFloat YStr YSeq YMap
           yval-p ynull-p ybool-p yint-p yfloat-p ystr-p yseq-p ymap-p
@@ -34,7 +33,7 @@
   ;; Emitter indentation, byte cap, and explicit document marker settings. Raw constructor stays private.
   (struct YamlEmitOpts (e-indent i64) (e-max-bytes i64) (e-doc-markers bool))
   ;; Hard input and output byte ceiling matching the runtime 64 MiB string limit.
-  (def yaml-max-bytes-ceiling () -> i64 67108864)
+  (def yaml-max-bytes-ceiling () -> i64 (lex/max-text-bytes))
   ;; Hard container nesting ceiling preventing deep recursion and alias depth amplification.
   (def yaml-max-depth-ceiling () -> i64 128)
   ;; Hard ceiling on distinct parsed AST nodes in a single stream.
@@ -49,7 +48,7 @@
   (def yaml-default-opts () -> YamlOpts (make-yamlopts 16777216 64 100000 100000 1024 t))
   ;; Builds validated parser options from arbitrary numeric/boolean values, clamping all limits without raising.
   (def (yaml-opts a b c d e f) ((max-bytes a) (max-depth b) (max-nodes c) (max-expanded-nodes d) (max-anchors e) (reject-dup f)) -> YamlOpts
-    (make-yamlopts (codec/clamp-limit max-bytes 67108864) (codec/clamp-limit max-depth 128) (codec/clamp-limit max-nodes 200000)
+    (make-yamlopts (codec/clamp-limit max-bytes (lex/max-text-bytes)) (codec/clamp-limit max-depth 128) (codec/clamp-limit max-nodes 200000)
                    (codec/clamp-limit max-expanded-nodes 200000) (codec/clamp-limit max-anchors 4096) (not (null reject-dup))))
   ;; Returns the configured input byte limit of opts.
   (def yamlopts-max-bytes ((o YamlOpts)) -> i64 (yamlopts-lim-bytes o))
@@ -64,7 +63,7 @@
   ;; Returns t when duplicate mapping keys are rejected.
   (def yamlopts-reject-duplicate-keys? ((o YamlOpts)) -> bool (yamlopts-lim-reject-dup o))
   ;; Returns a copy of opts with max-bytes clamped to [0, 64 MiB].
-  (def (yamlopts-with-max-bytes a) ((o YamlOpts) (n a)) -> YamlOpts (yamlopts-with-lim-bytes o (codec/clamp-limit n 67108864)))
+  (def (yamlopts-with-max-bytes a) ((o YamlOpts) (n a)) -> YamlOpts (yamlopts-with-lim-bytes o (codec/clamp-limit n (lex/max-text-bytes))))
   ;; Returns a copy of opts with max-depth clamped to [0, 128].
   (def (yamlopts-with-max-depth a) ((o YamlOpts) (n a)) -> YamlOpts (yamlopts-with-lim-depth o (codec/clamp-limit n 128)))
   ;; Returns a copy of opts with max-nodes clamped to [0, 200,000].
@@ -76,10 +75,10 @@
   ;; Returns a copy of opts with the duplicate-key rejection policy updated.
   (def (yamlopts-with-reject-duplicate-keys a) ((o YamlOpts) (flag a)) -> YamlOpts (yamlopts-with-lim-reject-dup o (not (null flag))))
   ;; Returns default emitter options: 2-space indent, 64 MiB output cap, and no explicit document markers.
-  (def yaml-default-emit-opts () -> YamlEmitOpts (make-yamlemitopts 2 67108864 nil))
+  (def yaml-default-emit-opts () -> YamlEmitOpts (make-yamlemitopts 2 (lex/max-text-bytes) nil))
   ;; Builds validated emitter options, clamping indent to [1, 8] (default 2) and max-bytes to [0, 64 MiB].
   (def (yaml-emit-opts-make a b c) ((indent a) (max-bytes b) (doc-markers c)) -> YamlEmitOpts
-    (make-yamlemitopts (codec/clamp-range indent 1 8 2) (codec/clamp-limit max-bytes 67108864) (not (null doc-markers))))
+    (make-yamlemitopts (codec/clamp-range indent 1 8 2) (codec/clamp-limit max-bytes (lex/max-text-bytes)) (not (null doc-markers))))
   ;; Returns the configured indentation width (1..8 spaces) of emitter options.
   (def yamlemitopts-indent ((o YamlEmitOpts)) -> i64 (yamlemitopts-e-indent o))
   ;; Returns the configured maximum output byte budget of emitter options.
@@ -89,7 +88,7 @@
   ;; Returns a copy of emitter options with indent clamped to [1, 8].
   (def (yamlemitopts-with-indent a) ((o YamlEmitOpts) (n a)) -> YamlEmitOpts (yamlemitopts-with-e-indent o (codec/clamp-range n 1 8 2)))
   ;; Returns a copy of emitter options with max-bytes clamped to [0, 64 MiB].
-  (def (yamlemitopts-with-max-bytes a) ((o YamlEmitOpts) (n a)) -> YamlEmitOpts (yamlemitopts-with-e-max-bytes o (codec/clamp-limit n 67108864)))
+  (def (yamlemitopts-with-max-bytes a) ((o YamlEmitOpts) (n a)) -> YamlEmitOpts (yamlemitopts-with-e-max-bytes o (codec/clamp-limit n (lex/max-text-bytes))))
   ;; Returns a copy of emitter options with explicit document markers toggled.
   (def (yamlemitopts-with-doc-markers a) ((o YamlEmitOpts) (flag a)) -> YamlEmitOpts (yamlemitopts-with-e-doc-markers o (not (null flag))))
   ;; YAML 1.2 Core Schema (section 10.3.2) scalar resolver
@@ -100,7 +99,7 @@
   (def- resolve-core-scalar ((s str)) -> (values (? YVal) str)
     (bind (k iv fv) (codec/classify-core-slice s 0 (len s))
       (case k (0 (values (YStr s) "")) (1 (values (YNull) "")) (2 (values (YBool (not (fx= iv 0))) ""))
-            (3 (values (YInt iv) "")) (4 (values (YFloat fv) "")) (else (values nil "yaml: integer exceeds 61-bit i64 range")))))
+            (3 (values (YInt iv) "")) (4 (values (YFloat fv) "")) (-2 (values nil "yaml: float scalar overflows finite f64 range")) (else (values nil "yaml: integer exceeds 61-bit i64 range")))))
   ;; Resolves a scalar string with its quoting flag and optional explicit Core Schema tag.
   (def- resolve-scalar ((raw str) (plain? bool) (tag str)) -> (values (? YVal) str)
     (if (fx= (len tag) 0) (if plain? (resolve-core-scalar raw) (values (YStr raw) ""))
@@ -133,26 +132,27 @@
         ((fx>= rn (yamlopts-max-nodes opts)) (values nil "yaml: maximum node count exceeded"))
         ((fx>= en (yamlopts-max-expanded-nodes opts)) (values nil "yaml: maximum expanded node count exceeded"))
         (t (values (lex/make-ystate p ls (fx+ rn 1) (fx+ en 1) (lex/ystate-eb st) (lex/ystate-anc st)) "")))))
-  ;; Charges one anchor definition against max-anchors and marks anchor active.
-  (def- begin-anchor ((ctx Ctx) (st YSt) (anchor str)) -> (values (? YSt) str (map str bool))
-    (let* ((anc (lex/ystate-anc st)) (ac (lex/panc-count anc)) (prev (lex/panc-active anc)))
+  ;; Charges an anchor definition, counts open nodes of that name, and marks its latest declaration incomplete.
+  (def- begin-anchor ((ctx Ctx) (st YSt) (anchor str)) -> (values (? YSt) str (map str i64))
+    (let* ((anc (lex/ystate-anc st)) (ac (lex/panc-count anc)) (prev (lex/panc-active anc)) (open (if (has prev anchor) (get prev anchor) 0)))
       (if (fx>= ac (yamlopts-max-anchors (lex/pctx-opts ctx)))
         (values nil "yaml: anchor limit exceeded" prev)
-        (let ((anc1 (lex/make-panc (fx+ ac 1) (lex/panc-anchors anc) (put prev anchor t))))
+        (let ((anc1 (lex/make-panc (fx+ ac 1) (lex/panc-anchors anc) (put prev anchor (fx+ (if (fx< open 0) (fx- 0 open) open) 1)))))
           (values (lex/make-ystate (lex/ystate-pos st) (lex/ystate-ls st) (lex/ystate-rn st)
                                    (lex/ystate-en st) (lex/ystate-eb st) anc1) "" prev)))))
-  ;; Records a completed anchored node in anchors and restores the enclosing active-anchor set.
+  ;; Closes one node named name. It binds e only if no nested node reused the name, because the latest declaration wins. The
+  ;; other names keep their counts from act, not prev, since a nested node may have completed one of them.
+  (def- complete-anchor ((anc Anc) (name str) (prev (map str i64)) (e AnchorEntry)) -> Anc
+    (let* ((act (lex/panc-active anc)) (defs (lex/panc-anchors anc)) (open (if (has prev name) (get prev name) 0)))
+      (lex/make-panc (lex/panc-count anc) (if (fx> (get act name) 0) (put defs name e) defs)
+                     (cond ((fx= (len prev) 0) prev) ((fx= open 0) (del act name)) (t (put act name (if (fx> open 0) (fx- 0 open) open)))))))
+  ;; Records a completed anchored node in anchors.
   (def- finish-anchor ((v (? YVal)) (err str) (sz i64) (h i64) (nb i64) (st YSt)
-                       (anchor str) (prev-active (map str bool))) -> (values (? YVal) str i64 i64 i64 YSt)
+                       (anchor str) (prev-active (map str i64))) -> (values (? YVal) str i64 i64 i64 YSt)
     (if (or (null v) (fx= (len anchor) 0))
       (values v err sz h nb st)
-      (let* ((anc (lex/ystate-anc st))
-             (anc1 (lex/make-panc (lex/panc-count anc)
-                                  (put (lex/panc-anchors anc) anchor (make-anchorentry v sz h nb))
-                                  prev-active))
-             (st1 (lex/make-ystate (lex/ystate-pos st) (lex/ystate-ls st) (lex/ystate-rn st)
-                                   (lex/ystate-en st) (lex/ystate-eb st) anc1)))
-        (values v "" sz h nb st1))))
+      (let ((anc1 (complete-anchor (lex/ystate-anc st) anchor prev-active (make-anchorentry v sz h nb))))
+        (values v "" sz h nb (lex/make-ystate (lex/ystate-pos st) (lex/ystate-ls st) (lex/ystate-rn st) (lex/ystate-en st) (lex/ystate-eb st) anc1)))))
   ;; Charges scalar string bytes against max-bytes and returns a completed scalar node tuple.
   (def- scalar-node-ok ((ctx Ctx) (v YVal) (p i64) (ls i64) (st YSt)) -> (values (? YVal) str i64 i64 i64 YSt)
     (let* ((nb (match v ((YStr s) (len s)) (_ 0)))
@@ -256,18 +256,17 @@
               (let ((h0 (fx+ mh-eff 1))) (values mval "" (fx+ sz msz) (if (fx> mh1 h0) mh1 h0) (fx+ nb mnb) st))))))))
   ;; Resolves *name at current depth, enforcing cycle detection, max-depth, max-expanded-nodes, and max-bytes in O(1).
   (def- resolve-alias ((ctx Ctx) (st YSt) (name str) (next-p i64) (depth i64)) -> (values (? YVal) str i64 i64 i64 YSt)
-    (let* ((anc (lex/ystate-anc st)) (active (lex/panc-active anc)) (anchors (lex/panc-anchors anc)))
-      (cond
-        ((has active name) (values nil (cat "yaml: circular alias reference *" (lex/err-snippet name)) 0 0 0 st))
-        ((not (has anchors name)) (values nil (cat "yaml: undefined alias *" (lex/err-snippet name)) 0 0 0 st))
-        (t (let* ((entry (get anchors name)) (sub-sz (anchorentry-size entry)) (sub-h (anchorentry-height entry)) (sub-b (anchorentry-bytes entry))
+    (let* ((anc (lex/ystate-anc st)) (active (lex/panc-active anc)) (anchors (lex/panc-anchors anc)) (incomplete? (and (has active name) (fx> (get active name) 0))))
+      (if (or incomplete? (not (has anchors name)))
+        (values nil (cat (if incomplete? "yaml: circular alias reference *" "yaml: undefined alias *") (lex/err-snippet name)) 0 0 0 st)
+        (let* ((entry (get anchors name)) (sub-sz (anchorentry-size entry)) (sub-h (anchorentry-height entry)) (sub-b (anchorentry-bytes entry))
                   (opts (lex/pctx-opts ctx)) (cur-exp (lex/ystate-en st)) (cur-b (lex/ystate-eb st)))
              (cond
                ((fx> (fx+ depth sub-h) (yamlopts-max-depth opts)) (values nil "yaml: maximum nesting depth exceeded via alias" 0 0 0 st))
                ((fx> sub-sz (fx- (yamlopts-max-expanded-nodes opts) cur-exp)) (values nil "yaml: alias expansion exceeds max-expanded-nodes" 0 0 0 st))
                ((fx> sub-b (fx- (yamlopts-max-bytes opts) cur-b)) (values nil "yaml: alias expansion exceeds max-bytes" 0 0 0 st))
                (t (values (anchorentry-val entry) "" sub-sz sub-h sub-b
-                          (lex/make-ystate next-p (lex/ystate-ls st) (lex/ystate-rn st) (fx+ cur-exp sub-sz) (fx+ cur-b sub-b) anc)))))))))
+                          (lex/make-ystate next-p (lex/ystate-ls st) (lex/ystate-rn st) (fx+ cur-exp sub-sz) (fx+ cur-b sub-b) anc))))))))
   ;; Parses *name starting at '*' and resolves it through resolve-alias.
   (def- parse-alias ((ctx Ctx) (st YSt) (p i64) (depth i64)) -> (values (? YVal) str i64 i64 i64 YSt)
     (let* ((s (lex/pctx-src ctx)) (n (lex/pctx-len ctx)) (e (lex/scan-anchor-end s (fx+ p 1) n)))
@@ -282,7 +281,7 @@
   (def- macc-empty () -> MAcc (make-macc 0 nil nil nil nil nil 1 0 0 nil nil nil))
   ;; Explicit heap continuation frames eliminating mutual recursion across all YAML nesting depths.
   (data PFrame
-    (PFAnchor (anchor str) (prev-act (map str bool)))
+    (PFAnchor (anchor str) (prev-act (map str i64)))
     (PFFlowInBlock)
     (PFFlowSeq (depth i64) (acc (list YVal)) (sz i64) (mh i64) (nb i64))
     (PFFlowSeqElem (depth i64) (jl? bool) (pmc? bool))
@@ -352,7 +351,7 @@
                                        sz1 mh1 nb1 d1 nil (put (codec/kvs->map km-rev (map)) kstr ent)))
               ((not (null old)) (make-macc cnt nil rev-kvs merges-rev saw-merge? t sz1 mh1 nb1 d1 nil (put kmeta kstr ent)))
               (t (make-macc (fx+ cnt 1) nil (cons (cons kstr val) rev-kvs) merges-rev saw-merge? had-dup? sz1 mh1 nb1 d1 nil (put kmeta kstr ent)))))))
-  ;; Commits one mapping entry into MAcc (handling merge keys, duplicate checks, and O(1) anchored metrics).
+  ;; Commits mapping entries without switching storage after the first explicit key; tracked metrics stay exact across anchor reuse.
   (def- commit-macc ((ctx Ctx) (st YSt) (ma MAcc) (kstr str) (is-merge? bool) (val YVal) (vsz i64) (vh i64) (vb i64)) -> (values str MAcc)
     (let ((rej-dup (yamlopts-reject-duplicate-keys? (lex/pctx-opts ctx)))
           (cnt (macc-cnt ma)) (vals (macc-vals ma)) (rev-kvs (macc-rev-kvs ma))
@@ -363,7 +362,7 @@
         ((and is-merge? saw-merge? rej-dup) (values "yaml: duplicate mapping key: <<" ma))
         (is-merge? (match (extract-merge-maps val) ((res/Err msg) (values msg ma))
                      ((res/Ok mlist) (values "" (make-macc cnt vals rev-kvs (codec/rev-prepend mlist merges-rev) t had-dup? sz mh nb mh-dirty? km-rev kmeta)))))
-        ((and (not rej-dup) (fx> (len (lex/panc-active (lex/ystate-anc st))) 0))
+        ((and (not rej-dup) (or (not (null km-rev)) (not (null kmeta)) (and (fx= cnt 0) (fx> (len (lex/panc-active (lex/ystate-anc st))) 0))))
          (values "" (commit-tracked-entry cnt rev-kvs merges-rev saw-merge? had-dup? sz mh nb mh-dirty? km-rev kmeta kstr val vsz vh vb)))
         (t (bind (derr cnt1 vals1 rev1 hd1) (map-insert-entry rej-dup cnt vals rev-kvs had-dup? kstr val)
              (if (fx> (len derr) 0) (values derr ma)
@@ -488,7 +487,7 @@
                    (values (TFlowNode p1 ls1 depth) st (cons (PFFlowMapKey depth jl? pmc? ma) frames)))))))))))
   ;; Finishes a parsed implicit key value (anchor registration, byte budget, stringification).
   (def- finish-implicit-key ((ctx Ctx) (kv (? YVal)) (verr str) (p i64) (ls i64) (st YSt)
-                             (anchor str) (prev-act (map str bool)) (is-merge? bool)) -> (values str str bool YSt)
+                             (anchor str) (prev-act (map str i64)) (is-merge? bool)) -> (values str str bool YSt)
     (if (null kv) (values verr "" nil st)
       (bind (v1 serr sz h nb st4) (scalar-node-ok ctx kv p ls st)
         (bind (v2 ferr _sz _h _nb st5) (finish-anchor v1 serr sz h nb st4 anchor prev-act)
@@ -1118,7 +1117,7 @@
           (let* ((ae (lex/scan-anchor-end s st n)) (nx (if (fx> ae st) (codec/fast-tail-ok? s ae n) -1)))
             (if (fx< nx 0) (values nil -1 ch)
               (let ((aname (sub s st ae)) (defs (lex/panc-anchors anc)))
-                (if (or (has (lex/panc-active anc) aname) (not (has defs aname))) (values nil -1 ch)
+                (if (or (and (has (lex/panc-active anc) aname) (fx> (get (lex/panc-active anc) aname) 0)) (not (has defs aname))) (values nil -1 ch)
                   (let ((e (get defs aname)))
                     (values e nx (make-kcache (kcache-kc ch) (put (kcache-sv ch) 128 aname) (kcache-tv ch) e (kcache-sh ch)))))))))
         (if (or (null ent) (fx< nxt 0)) (values nil -1 rn en eb0 ch1)
@@ -1190,18 +1189,16 @@
         ((fx= b1 42)
          (bind (av nxt rn1 en1 eb1 ch1) (fast-alias-lookup cfg depth p1 eb0 rn en anc ch)
            (values av nxt rn1 en1 eb1 anc ch1)))
-        ((fx= b1 38) (let* ((ae (lex/scan-anchor-end s (fx+ p1 1) n)) (vp (codec/skip-sp1 s ae n)))
-           (if (or (fx<= ae (fx+ p1 1)) (fx>= (lex/panc-count anc) (yfastcfg-max-a cfg))
+        ((fx= b1 38) (let* ((ae (lex/scan-anchor-end s (fx+ p1 1) n)) (vp (codec/skip-sp1 s ae n)) (aname (sub s (fx+ p1 1) ae)))
+           (if (or ;; Replay caches are keyed by text that may hold aliases, so a reused name must leave the fast path.
+                   (fx<= ae (fx+ p1 1)) (fx>= (lex/panc-count anc) (yfastcfg-max-a cfg))
                    (and (fx< ae n) (let ((c (byte s ae))) (and (not (fx= c 32)) (not (fx= c 9)) (not (fx= c 10)))))
-                   (and (fx< vp n) (or (fx= (byte s vp) 42) (fx= (byte s vp) 38) (and (or (fx= (byte s vp) 10) (fx= (byte s vp) 35)) (codec/anchor-next-prop? s vp n)))) (has (lex/panc-anchors anc) (sub s (fx+ p1 1) ae)))
-             (values nil -1 0 0 0 anc ch) (let* ((aname (sub s (fx+ p1 1) ae))
-                    (anc-in (lex/make-panc (fx+ (lex/panc-count anc) 1) (lex/panc-anchors anc) (put (lex/panc-active anc) aname t))))
+                   (and (fx< vp n) (or (fx= (byte s vp) 42) (fx= (byte s vp) 38) (and (or (fx= (byte s vp) 10) (fx= (byte s vp) 35)) (codec/anchor-next-prop? s vp n)))) (has (lex/panc-anchors anc) aname) (has (lex/panc-active anc) aname))
+             (values nil -1 0 0 0 anc ch) (let ((anc-in (lex/make-panc (fx+ (lex/panc-count anc) 1) (lex/panc-anchors anc) (put (lex/panc-active anc) aname 1))))
                (bind (mv mls rn1 en1 eb1 anc1 ch1) (if (and (fx< vp n) (not (fx= (byte s vp) 10)) (not (fx= (byte s vp) 35)))
                        (fast-bmap-any-val cfg mi depth vp eb0 rn en anc-in ch) (fast-bmap-value cfg mi depth vp eb0 rn en anc-in ch mru))
                  (if (or (null mv) (and (fx> (len (lex/panc-active anc)) 2) (fx> (fx- en1 en) 256))) (values nil -1 0 0 0 anc1 ch1)
-                   (bind (msz mh mnb) (yval-metrics mv) (values mv mls rn1 en1 eb1
-                             (lex/make-panc (lex/panc-count anc1) (put (lex/panc-anchors anc1) aname (make-anchorentry mv msz mh mnb)) (lex/panc-active anc))
-                             ch1)))))))) (t (values nil -1 0 0 0 anc ch)))))
+                   (bind (msz mh mnb) (yval-metrics mv) (values mv mls rn1 en1 eb1 (complete-anchor anc1 aname (lex/panc-active anc) (make-anchorentry mv msz mh mnb)) ch1)))))))) (t (values nil -1 0 0 0 anc ch)))))
   ;; Shared warmup helper parsing one block mapping value (plain, quoted, block text, or complex) and populating YStr/YInt caches in ch.
   (def- fast-bmap-any-val ((cfg YFastCfg) (mi i64) (depth i64) (vp i64) (eb0 i64)
                            (rn i64) (en i64) (anc (lex/PAnc AnchorEntry)) (ch KCache))
@@ -1294,7 +1291,7 @@
         (cond ((fx= done? 2) (values (YSeq acc) ls rn en eb anc ch)) (t
            (let ((fp (codec/fast-seq-at-indent s ls n seq-indent)))
              (bind (p ls0) (if (fx>= fp 0) (values fp ls) (codec/fast-skip-lines s ls n))
-               (let ((c (if (fx< p 0) 67108864 (fx- p ls0))))
+               (let ((c (if (fx< p 0) (lex/max-text-bytes) (fx- p ls0))))
                    (cond
                      ((or (fx>= p n) (fx< c seq-indent))
                       (let* ((fwd (codec/rev-small acc))
@@ -1988,13 +1985,13 @@
     (match val
       ((YNull) (res/Ok "null")) ((YBool b) (res/Ok (if b "true" "false"))) ((YInt n) (res/Ok (str n)))
       ((YFloat x) (if (codec/f64-finite? x) (res/Ok (codec/format-yaml-f64 x)) (res/Err "yaml: non-finite float cannot be represented in JSON")))
-      ((YStr s) (let* (((sb !strbuf) (lex/push-json-str! s (strbuf-new (fx+ (len s) 2)) 67108864)) (n (strbuf-len sb)))
+      ((YStr s) (let* (((sb !strbuf) (lex/push-json-str! s (strbuf-new (fx+ (len s) 2)) (lex/max-text-bytes))) (n (strbuf-len sb)))
                   (cond ((fx= n 0) (res/Err "yaml: emitted output exceeds max-bytes")) ((fx= n 1) (res/Err "yaml: invalid UTF-8 string for JSON")) (t (res/Ok (strbuf-to-str sb))))))
-      (_ (let* (((sb !strbuf) (emit-json-loop (list (JFVal val 0)) (strbuf-new 256) 67108864)) (n (strbuf-len sb)))
+      (_ (let* (((sb !strbuf) (emit-json-loop (list (JFVal val 0)) (strbuf-new 256) (lex/max-text-bytes))) (n (strbuf-len sb)))
            (cond ((fx= n 0) (res/Err "yaml: emitted output exceeds max-bytes")) ((fx= n 1) (res/Err (diagnose-loop (list (DFVal val 0)) t))) (t (res/Ok (strbuf-to-str sb))))))))
   ;; Parses an RFC 8259 JSON string through lib/json.aln (rejecting duplicate keys) and converts to YVal.
   (def (yaml-from-json-str a) ((src a)) -> (res/Result YVal str)
     (if (not (stringp src)) (res/Err "yaml: input must be a string")
       (let ((s (str src)))
-        (if (fx> (len s) 67108864) (res/Err "yaml: input exceeds max-bytes")
+        (if (fx> (len s) (lex/max-text-bytes)) (res/Err "yaml: input exceeds max-bytes")
           (let ((p (json/parse-unique s))) (if (car p) (yaml-from-json (cdr p)) (res/Err (cat "yaml: invalid JSON: " (lex/err-snippet (str (cdr p))))))))))))
