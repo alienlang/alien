@@ -1,0 +1,86 @@
+;;; tests/media/r5_simd/pixel_rows_mods/decode_resize_rgba.aln -- Scalar references, SIMD parity and bounds tests for RGBA downscaling.
+
+(module r5_simd.pixel_rows_mods.decode_resize_rgba
+  (export test-m4b-resize-simd)
+  (import media_simd_helpers :as simd)
+  (import r5_simd.common :only (dup-u8 chk chk-err))
+
+  ;; Exact scalar reference for flt=12 bpp=5 (4x4 RGBA box downscale) across output pixels [x, w).
+  (def- ref-m4b-box ((src u8-vec) (roff i64) (ss i64) (dst !u8-vec) (doff i64) (x i64) (w i64)) -> !u8-vec
+    (if (fx>= x w) dst
+      (let* ((rc (lambda ((c i64))
+                   (let ((sum (lambda ((r i64))
+                                (let ((p (fx+ roff (fx+ (fx* r ss) (fx+ (fxshl x 4) c)))))
+                                  (fx+ (fx+ (u8-vec-ref src p) (u8-vec-ref src (fx+ p 4)))
+                                       (fx+ (u8-vec-ref src (fx+ p 8)) (u8-vec-ref src (fx+ p 12))))))))
+                     (fxshr (fx+ (fx+ (fx+ (funcall sum 0) (funcall sum 1)) (fx+ (funcall sum 2) (funcall sum 3))) 8) 4))))
+             (px (fxor (funcall rc 0) (fxor (fxshl (funcall rc 1) 8) (fxor (fxshl (funcall rc 2) 16) (fxshl (funcall rc 3) 24))))))
+        (ref-m4b-box src roff ss (u8-vec-set-u32 dst (fx+ doff (fxshl x 2)) px) doff (fx+ x 1) w))))
+
+  ;; Exact scalar reference for flt=12 bpp=6 (3:2 RGBA bilinear) across pairs [j, pairs) and channels [c, 4).
+  (def- ref-m4b-bil ((src u8-vec) (roff i64) (ss i64) (dst !u8-vec) (d0 i64) (ds i64) (j i64) (c i64) (pairs i64)) -> !u8-vec
+    (cond
+      ((fx>= j pairs) dst)
+      ((fx>= c 4) (ref-m4b-bil src roff ss dst d0 ds (fx+ j 1) 0 pairs))
+      (t (let* ((o0 (fx+ roff (fx+ (fx* j 12) c))) (o1 (fx+ o0 ss)) (o2 (fx+ o1 ss))
+                (h0a (fx+ (fx* 3 (u8-vec-ref src o0)) (u8-vec-ref src (fx+ o0 4))))
+                (h0b (fx+ (u8-vec-ref src (fx+ o0 4)) (fx* 3 (u8-vec-ref src (fx+ o0 8)))))
+                (h1a (fx+ (fx* 3 (u8-vec-ref src o1)) (u8-vec-ref src (fx+ o1 4))))
+                (h1b (fx+ (u8-vec-ref src (fx+ o1 4)) (fx* 3 (u8-vec-ref src (fx+ o1 8)))))
+                (h2a (fx+ (fx* 3 (u8-vec-ref src o2)) (u8-vec-ref src (fx+ o2 4))))
+                (h2b (fx+ (u8-vec-ref src (fx+ o2 4)) (fx* 3 (u8-vec-ref src (fx+ o2 8)))))
+                (dx (fxshl j 3)) (d1 (fx+ d0 ds))
+                ((b0 !u8-vec) (u8-vec-set dst (fx+ d0 (fx+ dx c)) (fxshr (fx+ (fx+ (fx* 3 h0a) h1a) 8) 4)))
+                ((b1 !u8-vec) (u8-vec-set b0 (fx+ d0 (fx+ dx (fx+ 4 c))) (fxshr (fx+ (fx+ (fx* 3 h0b) h1b) 8) 4)))
+                ((b2 !u8-vec) (u8-vec-set b1 (fx+ d1 (fx+ dx c)) (fxshr (fx+ (fx+ h1a (fx* 3 h2a)) 8) 4)))
+                ((b3 !u8-vec) (u8-vec-set b2 (fx+ d1 (fx+ dx (fx+ 4 c))) (fxshr (fx+ (fx+ h1b (fx* 3 h2b)) 8) 4))))
+           (ref-m4b-bil src roff ss b3 d0 ds j (fx+ c 1) pairs)))))
+
+  ;; Checks exact parity for flt=12 bpp=5/6 across widths/pair counts (tight & padded strides) and folds SHA-256.
+  (def- chk-m4b-widths ((ws (list i64)) (k i64) (acc str)) -> str
+    (if (null ws) acc
+      (let* ((w (car ws)) (odd (fx= (fxand k 1) 1))
+             (ss5 (fx+ (fxshl w 4) (if odd 19 0))) (ro5 (if odd 7 0)) (do5 (if odd 5 0))
+             (s5 (simd/make-rand-u8 (fx+ ro5 (fx+ (fx* 3 ss5) (fxshl w 4))) (fx+ 600 k)))
+             (d5 (simd/make-rand-u8 (fx+ do5 (fxshl w 2)) (fx+ 700 k)))
+             (g5 (u8-vec-png-unfilter-row 12 5 (dup-u8 d5) do5 s5 ro5 s5 ss5 w))
+             (e5 (ref-m4b-box s5 ro5 ss5 (dup-u8 d5) do5 0 w))
+             (ss6 (fx+ (fx* w 12) (if odd 17 0))) (ds6 (fx+ (fxshl w 3) (if odd 13 0)))
+             (ro6 (if odd 11 0)) (do6 (if odd 9 0))
+             (s6 (simd/make-rand-u8 (fx+ ro6 (fx+ (fxshl ss6 1) (fx* w 12))) (fx+ 800 k)))
+             (d6 (simd/make-rand-u8 (fx+ do6 (fx+ ds6 (fxshl w 3))) (fx+ 900 k)))
+             (g6 (u8-vec-png-unfilter-row 12 6 (dup-u8 d6) do6 s6 ro6 s6 (fxor ss6 (fxshl ds6 24)) w))
+             (e6 (ref-m4b-bil s6 ro6 ss6 (dup-u8 d6) do6 ds6 0 0 w)))
+        (chk (and (equal (simd/u8->str g5) (simd/u8->str e5)) (equal (simd/u8->str g6) (simd/u8->str e6))) (cat "m4b w=" (str w)))
+        (chk-m4b-widths (cdr ws) (fx+ k 1) (sha256 (cat acc (simd/u8->str g5) (simd/u8->str g6)))))))
+
+  ;; Verifies Wave M4B flt=12 bpp=5 (box4x4) and bpp=6 (bilin32) bit-exactness, overlap safety, and bounds traps.
+  (def test-m4b-resize-simd () -> str !try
+    (let* ((d0 (chk-m4b-widths '(1 2 3 4 5 7 8 9 15 16 17 480) 0 ""))
+           (ov (simd/make-rand-u8 512 977))
+           (e5 (ref-m4b-box ov 0 112 (dup-u8 ov) 16 0 7)) ((s5 !u8-vec) (dup-u8 ov))
+           (g5 (u8-vec-png-unfilter-row 12 5 s5 16 s5 0 s5 112 7))
+           (e6 (ref-m4b-bil ov 0 84 (dup-u8 ov) 12 60 0 0 7)) ((s6 !u8-vec) (dup-u8 ov))
+           (g6 (u8-vec-png-unfilter-row 12 6 s6 12 s6 0 s6 (fxor 84 (fxshl 60 24)) 7))
+           (z5 (u8-vec-png-unfilter-row 12 5 ov 0 ov 0 ov 16 0))
+           (z6 (u8-vec-png-unfilter-row 12 6 ov 0 ov 0 ov (fxor 16 (fxshl 8 24)) 0))
+           (d64 (u8-vec-make 64 0)) (s256 (u8-vec-make 256 0)) (iv (i32-vec-make 64 0))
+           (p6 (fxor 48 (fxshl 32 24))))
+      (chk (and (equal (simd/u8->str g5) (simd/u8->str e5)) (equal (simd/u8->str g6) (simd/u8->str e6))
+                (equal (simd/u8->str z5) (simd/u8->str ov)) (equal (simd/u8->str z6) (simd/u8->str ov))) "m4b overlap/rb=0")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 (u8-vec-make 15 0) 0 s256 0 s256 64 4)) "m4b bpp5 dst OOB")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 (u8-vec-make 255 0) 0 s256 64 4)) "m4b bpp5 src OOB")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 s256 0 s256 -1 4)) "m4b bpp5 neg stride")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 s256 0 s256 16777216 0)) "m4b bpp5 huge stride")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 s256 0 s256 (fxshl 1 59) 0)) "m4b bpp5 ovf stride")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 s256 0 s256 64 288230376151711744)) "m4b bpp5 huge rb")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 5 d64 0 iv 0 s256 64 4)) "m4b bpp5 i32-vec")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 (u8-vec-make 63 0) 0 s256 0 s256 p6 4)) "m4b bpp6 dst OOB")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 (u8-vec-make 143 0) 0 s256 p6 4)) "m4b bpp6 src OOB")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 s256 0 s256 (fxor 48 (fxshl 31 24)) 4)) "m4b bpp6 ds<8*rb")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 s256 0 s256 -1 4)) "m4b bpp6 neg poff")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 s256 0 s256 (fxshl 1 48) 0)) "m4b bpp6 huge ds")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 6 d64 0 iv 0 s256 p6 4)) "m4b bpp6 i32-vec")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 12 7 d64 0 s256 0 s256 64 4)) "m4b bpp7 bad")
+      (sha256 (cat d0 (simd/u8->str g5) (simd/u8->str g6)))))
+)

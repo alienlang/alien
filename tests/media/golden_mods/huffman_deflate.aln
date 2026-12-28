@@ -1,0 +1,95 @@
+;;; tests/media/golden_mods/huffman_deflate.aln -- DEFLATE bit and code-length decoding and coverage labels.
+
+(module golden_mods.huffman_deflate
+  (export deflate-labels has-label deflate-has)
+  (import golden_paths :as gp)
+  (import golden_mods.manifest :only (Golden golden-kind golden-file golden-details detail idat-bytes))
+
+  ;; Bit i (least significant first, RFC 1951 3.1.1) of s from byte offset b.
+  (def- bit-at ((s str) (b i64) (i i64)) -> i64
+    (let ((k (fx+ b (fxshr i 3)))) (if (fx>= k (len s)) -1 (fxand (fxshr (byte s k) (fxand i 7)) 1))))
+
+  ;; k bits from bit i as a number (least significant first); -1 past the end.
+  (def- bits ((s str) (b i64) (i i64) (k i64) (j i64) (acc i64)) -> i64
+    (if (fx>= j k) acc (let ((x (bit-at s b (fx+ i j)))) (if (fx< x 0) -1 (bits s b i k (fx+ j 1) (fxor acc (fxshl x j)))))))
+
+  ;; The code-length code lengths in RFC 1951 order: (symbol length) for the first hclen positions.
+  (def- cl-lengths ((s str) (b i64) (i i64) (ord (list i64)) (n i64) (acc (list (list i64)))) -> (list (list i64))
+    (if (or (null ord) (fx<= n 0)) acc (cl-lengths s b (fx+ i 3) (cdr ord) (fx- n 1) (cons (list (car ord) (bits s b i 3 0 0)) acc))))
+
+  ;; The canonical code of (symbol length) pairs as ((length code symbol) ...), RFC 1951 3.2.2.
+  (def- canon ((ls (list (list i64)))) -> (list (list i64))
+    (canon-len ls 1 0 nil))
+
+  ;; Assigns codes for lengths len..7 (code-length codes are at most 7 bits).
+  (def- canon-len ((ls (list (list i64))) (ln i64) (code i64) (acc (list (list i64)))) -> (list (list i64))
+    (if (fx> ln 7) acc
+      (let ((r (canon-sym ls ln code 0 acc)))
+        (canon-len ls (fx+ ln 1) (fxshl (car r) 1) (cdr r)))))
+
+  ;; Assigns consecutive codes to the symbols of length ln in symbol order; returns (next-code . acc).
+  (def- canon-sym ((ls (list (list i64))) (ln i64) (code i64) (sym i64) (acc (list (list i64)))) -> (pair i64 (list (list i64)))
+    (cond
+      ((fx> sym 18) (cons code acc))
+      ((fx= (sym-len ls sym) ln)
+       (canon-sym ls ln (fx+ code 1) (fx+ sym 1) (cons (list ln code sym) acc)))
+      (t (canon-sym ls ln code (fx+ sym 1) acc))))
+
+  ;; The length of symbol sym in (symbol length) pairs, 0 when absent.
+  (def- sym-len ((ls (list (list i64))) (sym i64)) -> i64
+    (cond ((null ls) 0) ((fx= (nth 0 (car ls)) sym) (nth 1 (car ls))) (t (sym-len (cdr ls) sym))))
+
+  ;; Decodes one code-length symbol from bit i: (symbol next-bit), or (-1 i) when no code matches.
+  (def- read-cl ((s str) (b i64) (i i64) (codes (list (list i64))) (ln i64) (acc i64)) -> (list i64)
+    (if (fx> ln 7) (list -1 i)
+      (let* ((x (bit-at s b (fx+ i (fx- ln 1)))) (c (fxor (fxshl acc 1) x)) (hit (find-code codes ln c)))
+        (cond ((fx< x 0) (list -1 i)) ((fx>= hit 0) (list hit (fx+ i ln))) (t (read-cl s b i codes (fx+ ln 1) c))))))
+
+  ;; The symbol with code c of length ln, or -1.
+  (def- find-code ((codes (list (list i64))) (ln i64) (c i64)) -> i64
+    (cond ((null codes) -1) ((and (fx= (nth 0 (car codes)) ln) (fx= (nth 1 (car codes)) c)) (nth 2 (car codes))) (t (find-code (cdr codes) ln c))))
+
+  ;; Reads n literal/length and distance code lengths from bit i; returns their maximum, or -1 when malformed.
+  (def- max-code-len ((s str) (b i64) (i i64) (codes (list (list i64))) (n i64) (prev i64) (mx i64)) -> i64
+    (if (fx<= n 0)
+      (if (fx= n 0) mx -1)
+      (let* ((r (read-cl s b i codes 1 0)) (sym (nth 0 r)) (j (nth 1 r)))
+        (cond ((fx< sym 0) -1)
+              ((fx< sym 16) (max-code-len s b j codes (fx- n 1) sym (if (fx> sym mx) sym mx)))
+              ((fx= sym 16) (if (fx< prev 0) -1 (max-code-len s b (fx+ j 2) codes (fx- n (fx+ 3 (bits s b j 2 0 0))) prev mx)))
+              ((fx= sym 17) (max-code-len s b (fx+ j 3) codes (fx- n (fx+ 3 (bits s b j 3 0 0))) 0 mx))
+              (t (max-code-len s b (fx+ j 7) codes (fx- n (fx+ 11 (bits s b j 7 0 0))) 0 mx))))))
+
+  ;; The deflate= label of a PNG re-derived from its first DEFLATE block: "btype<t>,hlit<n>,hdist<n>,maxlen<n>".
+  (def- deflate-label ((raw str)) -> str
+    (let* ((z (idat-bytes raw 8 "")) (bt (bits z 2 1 2 0 0)))
+      (if (not (fx= bt 2))
+        (cat "btype" (str bt))
+        (let* ((hlit (fx+ 257 (bits z 2 3 5 0 0))) (hdist (fx+ 1 (bits z 2 8 5 0 0))) (hclen (fx+ 4 (bits z 2 13 4 0 0)))
+               (codes (canon (cl-lengths z 2 17 (list 16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15) hclen nil))))
+          (cat "btype2,hlit" (str hlit) ",hdist" (str hdist) ",maxlen" (str (max-code-len z 2 (fx+ 17 (fx* 3 hclen)) codes (fx+ hlit hdist) -1 0)))))))
+
+  ;; "" when every PNG row's deflate= label equals the label re-derived from its file, else the first mismatch.
+  (def deflate-labels ((gs (list Golden))) -> str (!fs-ro)
+    (cond ((null gs) "")
+          ((and (equal (golden-kind (car gs)) "png") (fx> (len (detail (golden-details (car gs)) "deflate")) 0)
+                (not (equal (deflate-label (read-file (gp/golden-path (golden-file (car gs))))) (detail (golden-details (car gs)) "deflate"))))
+           (cat (golden-file (car gs)) ": deflate label " (detail (golden-details (car gs)) "deflate") " differs from the file ("
+                (deflate-label (read-file (gp/golden-path (golden-file (car gs))))) ")"))
+          (t (deflate-labels (cdr gs)))))
+
+  ;; True when some golden row's key label equals x exactly.
+  (def has-label ((gs (list Golden)) (key str) (x str)) -> bool
+    (cond ((null gs) nil) ((equal (detail (golden-details (car gs)) key) x) t) (t (has-label (cdr gs) key x))))
+
+  ;; True when some PNG row's deflate label has the given HLIT, HDIST, or longest code (field "hlit286" and so on).
+  (def deflate-has ((gs (list Golden)) (field str)) -> bool
+    (cond ((null gs) nil) ((member field (split-commas (detail (golden-details (car gs)) "deflate") 0 0 nil)) t) (t (deflate-has (cdr gs) field))))
+
+  ;; The comma-separated fields of s.
+  (def- split-commas ((s str) (start i64) (i i64) (acc (list str))) -> (list str)
+    (cond ((fx>= i (len s)) (reverse (if (fx> i start) (cons (sub s start i) acc) acc)))
+          ((fx= (byte s i) 44) (split-commas s (fx+ i 1) (fx+ i 1) (cons (sub s start i) acc)))
+          (t (split-commas s start (fx+ i 1) acc))))
+
+)

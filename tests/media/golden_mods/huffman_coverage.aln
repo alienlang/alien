@@ -1,0 +1,79 @@
+;;; tests/media/golden_mods/huffman_coverage.aln -- Digest-bound Huffman vectors, table size limits and manifest uniqueness.
+
+(module golden_mods.huffman_coverage
+  (export huffman-limits repeated)
+  (import golden_paths :as gp)
+  (import golden_mods.manifest :only (Golden golden-kind golden-file golden-details detail hex-of))
+  (import golden_mods.huffman_deflate :only (deflate-labels has-label deflate-has))
+
+  ;; The coverage-critical files: (file sha256 transforms cache maxlen). Every VP8L vector is bound to the SHA-256 of its
+  ;; bytes and to the transform, color-cache, and longest-code labels the bench oracle job derived from libwebp's own
+  ;; header decode of exactly those bytes; the DEFLATE Huffman-limit vectors are bound by bytes ("-" labels: the test
+  ;; re-derives their deflate= labels). A manifest label edit therefore cannot claim coverage the online check never saw;
+  ;; regenerating the set updates this table in the same reviewed change.
+  (def- bound-files () -> (list (list str))
+    (list (list "vp8l_photo_m0.webp" "9d30055785e0ab2b074574d57c92847e52602be83119ea568cf61225693d3576" "5" "0" "9")
+          (list "vp8l_photo_m4.webp" "cea9f290c2865295bd65e2b4cd205d21009bf83c19046bd8dd99f55069b775c4" "3" "32" "10")
+          (list "vp8l_photo_m6.webp" "d634647dce9e5be89999006943f5070ebc070bc92ddd1a6f6cf4bfc76eeeac71" "7" "128" "10")
+          (list "vp8l_colors2.webp" "75ea144fccc1c3ed881879f6cea70f8803f59f7c2a18cfcd6ed6b4ed09012c3b" "8" "0" "8")
+          (list "vp8l_colors4.webp" "f56a9a11b1e79857e7c891017a014b2a1dec4f54657d74f47db7989bc2da749e" "8" "0" "8")
+          (list "vp8l_colors16.webp" "eb95765983b47224c6d121cda23666e4f7d5653af397ee72678e86153bcff55d" "8" "0" "10")
+          (list "vp8l_colors200.webp" "84bd289d25e113cbd77bbaaaab33919f842d5097d7c3b263636a5bcb8736b7cb" "8" "2" "9")
+          (list "vp8l_alpha_m2.webp" "9b25b4c33838a58b4a3efec0cce3c8a20f790be33b353bf9e8261d9368ec5f01" "3" "512" "11")
+          (list "vp8l_alpha_m6.webp" "790e763deed9815ac62b03623459f5207ff288777fa693f346ec4dce4816e86d" "3" "0" "11")
+          (list "vp8l_tiles_m4.webp" "de6654cf287db2a5be5e6a90fd765bfab7bf97cc4e55f2d50074377a1d02558a" "8" "2" "6")
+          (list "vp8l_tiles_m6.webp" "38c270ff8ba8083ed2ff92678a9a8f97033fd3662b877d2f6ddc69347954fd26" "0" "2" "7")
+          (list "vp8l_1x1.webp" "dc380c784e1e598b052ae5035567e57cac39700254dc2ab80cce60599c759048" "8" "0" "0")
+          (list "vp8l_1x29.webp" "6ea1884a2a87d613f3bdcec598a1c8ac7ecbcb59994affe752687f05cea37979" "3" "0" "6")
+          (list "vp8l_29x1.webp" "fb28ca047fb7af0500ac6da230b180a539659a17531719d48e723fee4c7db27c" "8" "0" "4")
+          (list "vp8l_huff_len15.webp" "f83a1a3ff23a111254867fe528cdbcbd0f19e1cb7da7efbd4a767688e252cdcf" "8" "0" "15")
+          (list "vp8l_cache11_len15.webp" "227eb24a7c1199201011d54b4a1af596c1d91c283c60f816252101c71c4d3078" "0" "2048" "15")
+          (list "png_huff_len15_ct2_bd8.png" "9c9bd2d4cb75144e21940972adb20de0071ffdfed086fb4fbeadee6c878ef3f2" "-" "-" "-")
+          (list "png_huff_alphabets_ct2_bd8.png" "cebd42736fe02cd0e612d782f3b9df64d69a5d5a08535a0aa9645a0641493ef8" "-" "-" "-")))
+
+  ;; "" when every bound file is listed in the manifest with its bound labels and has its bound digest, and every VP8L
+  ;; row is bound, else the first problem.
+  (def- bound-ok ((gs (list Golden)) (bs (list (list str)))) -> str (!fs-ro)
+    (cond ((null bs) (unbound-webp gs (bound-files)))
+          ((not (listed gs (nth 0 (car bs)))) (cat "coverage: " (nth 0 (car bs)) " is missing from the manifest"))
+          ((not (labels-match gs (car bs))) (cat "coverage: " (nth 0 (car bs)) "'s labels differ from those verified on its bytes"))
+          ((not (equal (hex-of (sha256 (read-file (gp/golden-path (nth 0 (car bs)))))) (nth 1 (car bs))))
+           (cat "coverage: " (nth 0 (car bs)) " differs from the bytes its labels were verified on"))
+          (t (bound-ok gs (cdr bs)))))
+
+  ;; True when the file's manifest labels equal the bound transforms, cache, and maxlen ("-" binds none).
+  (def- labels-match ((gs (list Golden)) (b (list str))) -> bool
+    (cond ((null gs) nil)
+          ((equal (golden-file (car gs)) (nth 0 b))
+           (or (equal (nth 2 b) "-")
+               (let ((ds (golden-details (car gs))))
+                 (and (equal (detail ds "transforms") (nth 2 b)) (equal (detail ds "cache") (nth 3 b)) (equal (detail ds "maxlen") (nth 4 b))))))
+          (t (labels-match (cdr gs) b))))
+
+  ;; "" when every webp row is a bound file, else the first unbound one (an unbound vector could carry unverified labels).
+  (def- unbound-webp ((gs (list Golden)) (bs (list (list str)))) -> str
+    (cond ((null gs) "")
+          ((and (equal (golden-kind (car gs)) "webp") (not (bound-name bs (golden-file (car gs))))) (cat "coverage: " (golden-file (car gs)) " is not bound"))
+          (t (unbound-webp (cdr gs) bs))))
+
+  ;; True when some bound entry names file.
+  (def- bound-name ((bs (list (list str))) (file str)) -> bool
+    (cond ((null bs) nil) ((equal (nth 0 (car bs)) file) t) (t (bound-name (cdr bs) file))))
+
+  ;; True when the manifest lists file.
+  (def- listed ((gs (list Golden)) (file str)) -> bool
+    (cond ((null gs) nil) ((equal (golden-file (car gs)) file) t) (t (listed (cdr gs) file))))
+
+  ;; "" when the Huffman tables at their size limits are covered, else a reason.
+  (def huffman-limits ((gs (list Golden))) -> str (!fs-ro)
+    (cond ((fx> (len (bound-ok gs (bound-files))) 0) (bound-ok gs (bound-files)))
+          ((fx> (len (deflate-labels gs)) 0) (cat "coverage: " (deflate-labels gs)))
+          ((not (deflate-has gs "maxlen15")) "coverage: no PNG golden with a 15-bit DEFLATE code")
+          ((not (and (deflate-has gs "hlit286") (deflate-has gs "hdist30"))) "coverage: no PNG golden with HLIT 286 and HDIST 30")
+          ((not (has-label gs "maxlen" "15")) "coverage: no VP8L golden with a 15-bit code")
+          (t "")))
+
+  ;; The first file the manifest lists more than once, or "".
+  (def repeated ((gs (list Golden))) -> str
+    (cond ((null gs) "") ((listed (cdr gs) (golden-file (car gs))) (golden-file (car gs))) (t (repeated (cdr gs)))))
+)
