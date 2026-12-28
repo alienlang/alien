@@ -1,0 +1,158 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_stdlib_core_parity_test.aln -- core library values stay the same
+;;; on Linux and Windows x64 while a tiny nursery keeps moving them
+;;; The programs in fixtures/win64_stdlib_core_parity keep boxed float specials beside decimals, rationals
+;;; and big integers, old HAMT and persistent-vector versions beside a Swiss table, a heap and radix sorts,
+;;; parsed timestamps, URIs and templates, and codec tables with a parsed JSON tree. Each round allocates
+;;; and drops megabytes of garbage first, then reads everything that was live across it and prints the whole
+;;; result, floats by their IEEE bits. A collector that rewrote shared structure, lost a tombstone or
+;;; mangled a NaN payload would move a value here even though the same library looks fine at rest. Every
+;;; program also tenures a mutable boxed vector before its rounds, then stores fresh strings, floats and
+;;; lists into it before each churn and checks every slot afterwards, which is the write barrier's own case.
+;;; Printed agreement alone would not be enough, since both targets could share a fault. The Swiss table
+;;; therefore runs a dense key range against a plain reference map, and fixed answers after the churn cover
+;;; the float specials bit for bit, long decimals and half-even ties, every base64 symbol, URI escapes and
+;;; every HAMT snapshot.
+;;; Earlier suites already pin these libraries at the default nursery, and none of that is repeated as the
+;;; point. The IEEE suite holds the float tables, the text and search suites print the encodings, URIs and
+;;; calendar, and the standard library suite runs the Swiss map and datetime conformance suites. The new
+;;; condition is the nursery: every program compiles at -O1 and -O2 for both targets, once with the default
+;;; nursery and once with --gc-size 65536, and all eight builds must print the same bytes. Linux reports its
+;;; collections for the small-nursery runs, and this suite requires hundreds of minor ones, because churn
+;;; that an optimizer had deleted would otherwise pass quietly. The Windows runtime does not report
+;;; statistics, so this suite does not claim a count there. The Linux statistics do prove the flag reaches
+;;; the compiler for a small build, since both targets share that one construction in the harness, and
+;;; win64_gc_exc_stack_stress_test.aln already proves a stock Windows program gets the nursery it asks for.
+;;; Two things cannot print their values. The clocks and the operating system random source are judged by
+;;; invariant inside the programs: monotonic readings never go backwards and do advance across real work,
+;;; the wall clock round trips through the calendar, and random blocks are distinct and round trip through
+;;; their UUID text. Alien has no UUID generator, so the fixture checks the published v4, v5 and v7 text
+;;; rather than inventing one. Wine stands in for Windows.
+;;; win64_parity_harness.aln finds the tools, compiles, links and runs everything, checks whole AMD64 COFF
+;;; and PE32+ programs that load Windows DLLs only, and cleans up through its supervisor, which stops Wine
+;;; and removes a private prefix beside the scratch directory also after a signal. Its own test covers the
+;;; cancellation cases, so this suite does not carry copies of them.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_stdlib_core_parity_test.aln [--no-skip]
+;;; Without a linker or a runner for Windows programs, only linking or running those is skipped, and the
+;;; suite says PASSED-WITH-SKIPS. --no-skip and ALIEN_REQUIRE_WINE make a missing tool an error, and so do
+;;; ALIEN_NO_SKIP and CI=1. Exactly CI=true excuses ALIEN_NO_SKIP, because hosted Linux CI sets both and
+;;; has no Wine. An unknown argument gives exit code 2, and a TMPDIR whose path holds a line feed is an
+;;; error. The harness header names every environment variable.
+
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+(import mt_test_helpers :only (parse-kv-int tally3-check tally3-skip))
+
+;; Programs below fixtures/win64_stdlib_core_parity, slowest compile first.
+(def- programs () -> (list str) (list "numbers" "codecs_ids" "time_uri" "collections"))
+
+;; The 64 KiB nursery, as the harness spells a build that needs more than the rest. The tag keeps its files
+;; apart, which also keeps its title apart, so the small builds are compared by program name below.
+(def- small ((bs (list h/Build))) -> (list h/Build)
+  (h/with-more bs (h/make-more "+gc64k" (list "--gc-size" "65536") nil nil 0)))
+
+;; True when every byte of x from i on is a decimal digit, and x is not empty.
+(def- digits? ((x str) (i i64)) -> bool
+  (if (fx>= i (len x)) (fx> (len x) 0)
+    (and (fx>= (byte x i) 48) (fx<= (byte x i) 57) (digits? x (fx+ i 1)))))
+
+;; True when the fields are exactly these keys in this order, each with a plain unsigned number. Naming the
+;; whole line is the point, since trailing text after the last number would otherwise look like part of it.
+(def- gc-fields-ok? ((fields (list str)) (keys (list str))) -> bool
+  (cond ((null keys) (null fields))
+        ((null fields) nil)
+        (t (and (s/starts-with (car fields) (car keys))
+                (digits? (sub (car fields) (len (car keys)) (len (car fields))) 0)
+                (gc-fields-ok? (cdr fields) (cdr keys))))))
+
+;; True when text is exactly the one statistics line a small-nursery Linux run owes, with enough minor
+;; collections and allocated bytes to show the churn really happened. The bounds sit well below what the
+;; fixtures report, so a compiler that allocated somewhat less would not fail, while deleted churn would.
+(def- gc-stats-ok? ((text str)) -> bool
+  (and (s/ends-with text "\n") (fx< (s/index-of (sub text 0 (fx- (len text) 1)) "\n") 0)
+       (gc-fields-ok? (s/split-char (sub text 0 (fx- (len text) 1)) " ")
+         (list "GC_COLLECTIONS=" "PEAK_LIVE=" "ALLOC_BYTES=" "MINOR=" "MAJOR=" "WEAK_SWEPT=" "TRUE_PEAK_LIVE="
+               "PEAK_LOS=" "ARENA_PEAK="))
+       (fx>= (parse-kv-int text "MINOR=") 250) (fx>= (parse-kv-int text "MAJOR=") 1)
+       (fx>= (parse-kv-int text "ALLOC_BYTES=") 16777216)))
+
+;; The statistics check must accept a real line and reject silence, a quiet run, and a line with company.
+;; Company includes text glued to the last number and text after a space, which a field count alone misses.
+(def- gc-stats-check-ok () -> bool
+  (let ((good (cat "GC_COLLECTIONS=1025 PEAK_LIVE=1 ALLOC_BYTES=67227496 MINOR=1019 MAJOR=6 "
+                   "WEAK_SWEPT=0 TRUE_PEAK_LIVE=2 PEAK_LOS=0 ARENA_PEAK=0\n")))
+    (and (gc-stats-ok? good) (not (gc-stats-ok? ""))
+         (not (gc-stats-ok? "GC_COLLECTIONS=3 PEAK_LIVE=1 ALLOC_BYTES=1000 MINOR=2 MAJOR=1 WEAK_SWEPT=0 TRUE_PEAK_LIVE=2 PEAK_LOS=0 ARENA_PEAK=0\n"))
+         (not (gc-stats-ok? "GC_COLLECTIONS=999 PEAK_LIVE=1 ALLOC_BYTES=99999999 MINOR=999 MAJOR=0 WEAK_SWEPT=0 TRUE_PEAK_LIVE=2 PEAK_LOS=0 ARENA_PEAK=0\n"))
+         (not (gc-stats-ok? (cat good "warning\n"))) (not (gc-stats-ok? (cat "noise " good)))
+         (not (gc-stats-ok? (cat (sub good 0 (fx- (len good) 1)) " extra\n")))
+         (not (gc-stats-ok? (cat (sub good 0 (fx- (len good) 1)) "x\n")))
+         (not (gc-stats-ok? (cat (sub good 0 (fx- (len good) 1)) " \n")))
+         (not (gc-stats-ok? "GC_COLLECTIONS=1025 PEAK_LIVE=1 ALLOC_BYTES=67227496 MINOR=1019 MAJOR=6\n")))))
+
+;; Output of a small-nursery Linux program, or "" when it failed or its collections do not show the churn.
+;; The harness refuses any standard error, and this run owes exactly one line of it, so it runs through
+;; `run-file` here instead. Everything else about the command still belongs to the harness.
+(def- small-linux-output ((env h/Env) (b h/Build)) -> str (!io !fs-ro !exec !try)
+  (if (not (sh/file-p (h/file-of env b ".exe"))) ""
+    (let ((r (h/run-file env (list (cons "ALIEN_GC_STATS" "1") (cons "ALIEN_POOL_MAX_WORKERS" nil)) 120
+                         (h/file-of env b ".run") (list (h/file-of env b ".exe")))))
+      (if (and (fx= (at r 0) 0) (gc-stats-ok? (at r 2))) (at r 1)
+        (progn (print (cat "    rc=" (str (at r 0)) " " (at r 2))) "")))))
+
+;; The Linux -O1 reference outputs, with ALIEN_GC_STATS unset for every run. The harness version inherits
+;; the caller's environment, so a caller who happened to set that variable would turn each reference into a
+;; program with statistics on standard error, and the suite would fail for a reason of its own making.
+(def- references ((st (list i64)) (env h/Env) (bs (list h/Build)) (acc (map str str)))
+    -> (pair (list i64) (map str str)) (!io !fs-ro !exec !try)
+  (if (null bs) (cons st acc)
+    (let* ((b (car bs)) (got (h/output env b (list (cons "ALIEN_GC_STATS" nil)) nil)) (ok (h/same? got got)))
+      (references (tally3-check st (cat (h/label b) " gives the known answers") ok) env (cdr bs)
+        (if ok (put acc (h/title b) got) acc)))))
+
+;; Run the small-nursery builds and compare each with the default-nursery Linux -O1 output of its program.
+;; Windows builds go through the harness, which also refuses standard error there, and ALIEN_GC_STATS is
+;; unset for them so a caller's setting cannot leak in.
+(def- check-small ((st (list i64)) (env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))
+                   (wants (map str str)))
+    -> (list i64) (!io !fs-ro !exec !try)
+  (if (null bs) st
+    (let* ((b (car bs))
+           (got (if (h/build-win b)
+                  (h/output env b (cons (cons "ALIEN_GC_STATS" nil) vars) runner)
+                  (small-linux-output env b)))
+           (ok (h/same? (get-or wants (h/build-name b) "") got)))
+      (check-small (tally3-check st (cat (h/label b) " prints the same bytes") ok) env (cdr bs) vars runner wants))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools
+;; allow. The harness counts a skip when no Windows program could run and this body did not.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs))
+         (l1 (h/builds names "-O1" nil))
+         (plain (h/builds names "-O2" nil))
+         (linux-small (append (small (h/builds names "-O1" nil)) (small (h/builds names "-O2" nil))))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (win-small (append (small (h/builds names "-O1" t)) (small (h/builds names "-O2" t))))
+         (all (append wins win-small plain linux-small l1))
+         (st0 (tally3-check (list 0 0 0) "the collection check sees silence, a quiet run and company"
+                            (gc-stats-check-ok)))
+         (st1 (h/check-compiled st0 env all (h/compile-all env "tests/multi_target/fixtures/win64_stdlib_core_parity" all)))
+         (ref (references st1 env l1 (map)))
+         (st2 (tally3-check (car ref) "a tampered real output fails the comparison"
+                            (h/tampered-ok (get-or (cdr ref) (car names) ""))))
+         (st3 (h/check-outputs st2 env plain (list (cons "ALIEN_GC_STATS" nil)) nil (cdr ref)))
+         (st4 (check-small st3 env linux-small nil nil (cdr ref))))
+    (if (not (equal (h/tools-no-linker tools) "")) st4
+      (let ((st5 (h/link-all st4 env (append wins win-small) tools)))
+        (if (not (equal (h/tools-no-runner tools) ""))
+          (tally3-skip st5 "running Windows programs" (h/tools-no-runner tools))
+          (check-small (h/check-outputs st5 env wins
+                                        (cons (cons "ALIEN_GC_STATS" nil) (h/wine-vars env tools))
+                                        (list (h/tools-runner tools)) (cdr ref))
+                       env win-small (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref)))))))
+
+;; The harness owns the arguments, the tools, the scratch directory and the exit code. Its commands get 520
+;; seconds, which leaves time to stop Wine inside the 600 run-mt-ci.aln allows.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_stdlib_core_parity" (cdr (sys-argv)) 520 suite))

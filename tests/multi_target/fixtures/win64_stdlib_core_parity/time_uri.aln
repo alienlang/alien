@@ -1,0 +1,191 @@
+;;; Calendar values, parsed URIs and templates kept live across garbage, plus the real clocks, for
+;;; win64_stdlib_core_parity_test.aln. The search and text suites already print these libraries at the
+;;; default nursery. Here parsed structures stay live while churn moves them, and each round expands,
+;;; resolves and reformats them again with values that depend on the round.
+;;; The clocks cannot print their readings, because no two runs share one. The program checks the
+;;; invariants a clock owes instead: monotonic readings never go backwards and do advance across real
+;;; work, and the wall clock lands in the calendar domain and survives a format and parse round trip.
+
+(import core_show :as w)
+(import datetime :as dt)
+(import path :as pth)
+(import result :as res)
+(import str :as s)
+(import uri :as u)
+
+;; A civil date in fields.
+(def- date-of ((r (res/Result (dt/CivilDate i64) str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok v) (list (dt/civildate-year v) (dt/civildate-month v) (dt/civildate-day v)
+                      (dt/date-format v) (dt/day-of-week v) (dt/day-of-year v)
+                      (match (dt/date-to-iso-week v)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok q) (list (dt/isoweek-iso-year q) (dt/isoweek-iso-week q)
+                                          (dt/isoweek-iso-weekday q) (dt/iso-week-to-date q))))))))
+
+;; A timestamp in fields, with its text and its epoch seconds.
+(def- stamp-of ((r (res/Result (dt/DateTime i64 i64 i64) str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok v)
+     (let ((d (dt/datetime-date v)) (t (dt/datetime-time v)))
+       (list (dt/civildate-year d) (dt/civildate-month d) (dt/civildate-day d)
+             (dt/civiltime-hour t) (dt/civiltime-minute t) (dt/civiltime-second t) (dt/civiltime-nanos t)
+             (dt/datetime-offset-secs v) (dt/datetime-format v) (dt/datetime-to-epoch-secs v))))))
+
+;; A parsed URI in fields, keeping absent and empty parts apart.
+(def- uri-of ((v u/Uri)) -> any
+  (list (u/uri-p v) (u/uri-scheme v) (u/uri-userinfo v) (u/uri-host v) (u/uri-port v)
+        (u/uri-path v) (u/uri-query v) (u/uri-fragment v)))
+
+;; Instants that stay live: the epoch and its neighbours, leap days in the three kinds of leap year,
+;; the 32-bit edges, the FILETIME origin and both ends of the calendar.
+(def- instants () -> (list i64)
+  (list 0 -1 1 951782400 1709164800 4107542400 2147483647 2147483648 -2147483648
+        -11644473600 -62135596800 253402300799 1234567890 -1234567890))
+
+;; Calendar work for one round. The offsets and shifts move with the round, so a value that the collector
+;; quietly replaced with a neighbour has nowhere to hide.
+(def- calendar ((live any) (round i64)) -> any
+  (let* ((stamps (nth 0 live)) (off (nth round (list 0 3600 -19800 50400 -43200 20700)))
+         (leap (w/must (dt/date-parse "2024-02-29"))))
+    (list
+      (w/map-list (lambda ((v any)) -> any (stamp-of (res/Ok v))) stamps)
+      (w/map-list (lambda ((secs i64)) -> any (stamp-of (dt/epoch-secs-to-datetime secs off))) (instants))
+      (date-of (dt/date-add-days leap (fx* round 366)))
+      (date-of (dt/date-add-months leap (fx- (fx* round 13) 30)))
+      (date-of (dt/date-add-months (w/must (dt/date-parse "2023-01-31")) (fx+ round 1)))
+      (dt/date-diff-days leap (w/must (dt/date-parse "2000-02-29")))
+      (match (dt/duration-parse (cat "P" (str round) "DT23H59M59.999999999S"))
+        ((res/Err e) (res/Err e))
+        ((res/Ok v) (list (dt/duration-sign v) (dt/duration-days v) (dt/duration-secs v)
+                          (dt/duration-nanos v) (dt/duration-format v))))
+      (w/map-list (lambda ((x str)) -> any (stamp-of (dt/datetime-parse x)))
+        (list "2023-02-29T00:00:00Z" "2024-02-29T24:00:00Z" "2024-02-29T23:59:60Z"
+              "0000-02-29T12:00:00+00:00" "9999-12-31T23:59:59.999999999Z" "2024-02-29 00:00:00Z"
+              "2024-02-29T00:00:00+24:00" "2024-13-01T00:00:00Z" ""))
+      (packed leap round))))
+
+;; The packed date forms beside the unpacked ones, since the two must agree and only one of them allocates.
+(def- packed ((leap (dt/CivilDate i64)) (round i64)) -> any
+  (let ((pd (dt/date-pack 2024 2 29)))
+    (list pd (dt/date-packed-add-days pd (fx* round 731)) (dt/date-packed-add-months pd (fx- round 7))
+          (dt/date-packed-dow pd) (dt/date-packed-doy pd)
+          (strbuf-to-str (dt/date-packed-append! (strbuf-new 32) (dt/date-packed-add-days pd round)))
+          (strbuf-to-str (dt/epoch-secs-append-rfc3339! (strbuf-new 32) (fx+ 1709164800 round) 0))
+          (dt/day-of-week leap))))
+
+;; URI and path work for one round, reading the parsed structures that stayed live.
+(def- names ((live any) (round i64)) -> any
+  (let* ((uris (nth 1 live)) (templates (nth 2 live))
+         (env (map "n" (str round) "who" "fred" "list" (list "red" "green" (str round))
+                   "keys" (map "semi" ";" "dot" ".") "path" "/a b/c" "win" "C:\\a b" "empty" ""))
+         (bytes (w/bytes-of (fx+ 40 round) 96)))
+    (list
+      (w/map-list uri-of uris)
+      (w/map-list (lambda ((t any)) -> any (u/uri-template-expand t env)) templates)
+      (w/map-list (lambda ((r str)) -> any (u/uri-resolve "http://a/b/c/d;p?q" (cat r (str round))))
+        (list "g" "../g" "/g" "?y" "#s" "../../../g" "%2e%2e/g" "g%2fh" "g\\h" ""))
+      (u/uri-normalize "HTTPS://Name@EX%41MPLE.TEST:443/a/%2E%2e/%7e?q=%2f#%41")
+      (list (u/uri-encode-component bytes)
+            (match (u/uri-encode-component bytes) ((res/Ok y) (u/uri-decode-component y)) ((res/Err e) (res/Err e)))
+            (w/map-list (lambda ((x str)) -> any (u/uri-decode-component x))
+              (list "%" "%1" "%zz" "%00" "a+b" "100%" "%ff%fe" "")))
+      (w/map-list (lambda ((q str)) -> any
+                    (list (u/uri-query-parse q 'form) (u/uri-query-parse q 'rfc3986)
+                          (match (u/uri-query-parse q 'form)
+                            ((res/Ok ps) (list (u/uri-query-encode ps 'form) (u/uri-query-encode ps 'rfc3986)))
+                            ((res/Err e) (res/Err e)))))
+        (list (cat "n=" (str round) "&a=1&a=2&b&c=&x+y=a%26b") "" "&" "=v" "a=%zz" "a=b=c"))
+      (list (u/punycode-encode "bcher") (u/punycode-decode "bcher-kva")
+            (u/idna-to-unicode "xn--bcher-kva.example.") (u/idna-to-ascii "EXAMPLE.test."))
+      (w/map-list (lambda ((x str)) -> any
+                    (list (pth/normalize-lexical x) (pth/split-segments x)
+                          (pth/resolve-lexical "/work/root" x) (pth/has-nul-p x)))
+        (list (cat "a/b/../c" (str round)) "/a//b/./c/" "../../etc/passwd" "a/../../b" "" "." ".."
+              "C:\\work\\a.txt" "\\\\srv\\share\\a" (cat "a/" (bytes-byte 0) "b") "deep/x/../../y")))))
+
+;; Sample the monotonic clock around real work, folding each churn word into the result. The fold is what
+;; keeps that work real, because a discarded churn is work an optimizer may decide nobody needed.
+(def- samples ((i i64) (acc (list i64)) (word i64)) -> any !io
+  (if (fx>= i 24) (list (reverse acc) word)
+    (let* ((t (sys-time-ns)) (noise (w/churn (fx+ 9000 i) 60)))
+      (samples (fx+ i 1) (cons t acc) (fxand (fx+ (fx* word 31) noise) 1073741823)))))
+
+;; True when readings never go backwards.
+(def- nondecreasing? ((xs (list i64))) -> bool
+  (or (null xs) (null (cdr xs)) (and (fx<= (car xs) (car (cdr xs))) (nondecreasing? (cdr xs)))))
+
+;; The clocks, judged by invariant. A stuck monotonic clock fails the advance check even though it would
+;; pass the ordering one, and a wall clock outside the calendar domain fails rather than printing nonsense.
+(def- clocks () -> str !io
+  (let* ((taken (samples 0 nil 17)) (xs (car taken))
+         (wall (sys-wall-seconds))
+         (round-trip (match (dt/epoch-secs-to-datetime wall 0)
+                       ((res/Err _) nil)
+                       ((res/Ok v) (match (dt/datetime-format v)
+                                     ((res/Err _) nil)
+                                     ((res/Ok text) (match (dt/datetime-parse text)
+                                                      ((res/Err _) nil)
+                                                      ((res/Ok back)
+                                                       (equal (dt/datetime-to-epoch-secs back) (res/Ok wall))))))))))
+    (cat (w/holds "monotonic order" (nondecreasing? xs) (list (len xs) (nth 1 taken)))
+         (w/holds "monotonic advances" (fx> (nth (fx- (len xs) 1) xs) (car xs)) t)
+         (w/holds "wall clock in domain" (and (fx> wall 0) round-trip) t))))
+
+;; Rounds of churn beside the parsed structures. The fresh young values go into the old vector first, so
+;; the churn that follows is the one that has to keep them.
+(def- rounds ((live any) (old (!vec any)) (round i64) (acc (list str))) -> (list str)
+  (if (fx>= round 6) (reverse acc)
+    (let* (((old1 (!vec any)) (w/store-young old round))
+           (noise (w/churn (fx+ 5000 (fx* round 31337)) 700))
+           (text (cat (w/line (cat "round " (str round) " churn") noise)
+                      (w/holds (cat "round " (str round) " old vector holds young values") (w/young-ok? old1 round)
+                        (w/digest (w/young-values old1)))
+                      (w/line (cat "round " (str round) " calendar") (calendar live round))
+                      (w/line (cat "round " (str round) " names") (names live round)))))
+      (rounds live old1 (fx+ round 1) (cons text acc)))))
+
+;; Calendar and URI answers for after the churn, read from the timestamps and URIs that stayed live. Fixed
+;; answers matter here in their own right, because a fault both targets share prints the same wrong bytes.
+(def- time-known ((live any)) -> any
+  (list (dt/datetime-format (nth 4 (nth 0 live))) (dt/datetime-to-epoch-secs (nth 4 (nth 0 live)))
+        (dt/datetime-format (nth 9 (nth 0 live)))
+        (uri-of (nth 0 (nth 1 live)))
+        (u/uri-resolve "http://a/b/c/d;p?q" "../../../g")
+        (u/uri-normalize "HTTPS://Name@EX%41MPLE.TEST:443/a/%2E%2e/%7e?q=%2f#%41")
+        (u/uri-encode-component "a b/c?d#e+f%g~h")
+        (u/uri-decode-component "a%20b%2Fc%3Fd%23e%2Bf%25g~h")
+        (dt/leap-year? 1900) (dt/leap-year? 2000)))
+
+;; Known answers, the clocks, the live rounds, then the answers that only count after the churn.
+(def- cases () -> str !io
+  (let* (((old (!vec any)) (w/old-vector)) (refs (list "http://a/b/c/d;p?q" "HTTPS://Name:p@[2001:DB8::1]:00080/a%20b?#"
+                     "file:///C:/work/a.txt" "urn:isbn:0451450523" "https://a.test/%41%42/%2e%2E/x"
+                     "mailto:ann@example.test?subject=Hi%20there" "//srv/share/a" "?q"))
+         (live (list (w/map-list (lambda ((secs i64)) -> any (w/must (dt/epoch-secs-to-datetime secs 0))) (instants))
+                     (w/map-list (lambda ((x str)) -> u/Uri (w/must (u/uri-parse x))) refs)
+                     (w/map-list (lambda ((x str)) -> any (w/must (u/uri-template-parse x)))
+                       (list "{?n,who}" "{/list*}" "X{.keys*}" "{+path}/here" "{win}" "O{empty}X{?n}"))))
+         (tenure (w/churn 3333 300)))
+    (cat
+      (w/check "leap years" (list (dt/leap-year? 1900) (dt/leap-year? 2000) (dt/leap-year? 2024) (dt/leap-year? 2100))
+        (list (res/Ok nil) (res/Ok t) (res/Ok t) (res/Ok nil)))
+      (w/check "epoch text" (dt/datetime-format (w/must (dt/epoch-secs-to-datetime 1709164800 0)))
+        (res/Ok "2024-02-29T00:00:00Z"))
+      (w/check "uri resolve known" (u/uri-resolve "http://a/b/c/d;p?q" "../../../g") (res/Ok "http://a/g"))
+      (w/check "path known" (list (pth/normalize-lexical "/a/b/../../c") (car (pth/resolve-lexical "/work" "../etc")))
+        (list "/c" nil))
+      (w/line "tenuring churn" tenure)
+      (clocks)
+      (string-join (rounds live old 0 nil) "")
+      (w/check "time and uri after churn" (time-known live)
+        (list (res/Ok "2024-02-29T00:00:00Z") (res/Ok 1709164800) (res/Ok "1601-01-01T00:00:00Z")
+              (list t "http" nil "a" nil "/b/c/d;p" "q" nil) (res/Ok "http://a/g")
+              (res/Ok "https://Name@example.test/~?q=%2F#A") (res/Ok "a%20b%2Fc%3Fd%23e%2Bf%25g~h")
+              (res/Ok "a b/c?d#e+f%g~h") (res/Ok nil) (res/Ok t)))
+      (clocks))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cases)))

@@ -1,0 +1,189 @@
+;;; Byte codecs, identifiers, a Reed-Solomon codec and a parsed JSON tree kept live across garbage, for
+;;; win64_stdlib_core_parity_test.aln. The text suite already prints the encodings at the default nursery.
+;;; What is new here is that lookup tables and a parsed tree stay live while churn moves them, and that the
+;;; operating system random source gets exercised on both targets.
+;;; Alien has no UUID generator, so this file does not invent one. It checks the published v4, v5 and v7
+;;; text, that distinct byte blocks format to distinct text, and that random blocks from the operating
+;;; system are distinct and round trip through their UUID text. Only the invariants print, never the bytes.
+
+(import base32 :as b32)
+(import base64 :as b64)
+(import binfmt_wire :as wire)
+(import core_show :as w)
+(import json :as json)
+(import jsonschema_format :as fmt)
+(import reed_solomon :as rs)
+(import result :as res)
+(import sjson :as sj)
+(import str :as s)
+(import uri :as u)
+
+;; Bytes from a list, so published vectors stay readable in ASCII.
+(def- raw ((bs (list i64))) -> str
+  (if (null bs) "" (cat (bytes-byte (car bs)) (raw (cdr bs)))))
+
+;; One payload through every codec, each encoding decoded back beside it.
+(def- codecs ((x str)) -> any
+  (list (b64/base64-encode x) (b64/base64-decode (b64/base64-encode x))
+        (b64/base64url-encode x) (b64/base64url-decode (b64/base64url-encode x))
+        (b64/base64url-nopad-encode x) (b64/base64url-nopad-decode (b64/base64url-nopad-encode x))
+        (b64/base64-encode-ct x) (b64/base64-decode-ct (b64/base64-encode-ct x))
+        (b32/base32-encode-ct x t) (b32/base32-encode-ct x nil)
+        (let ((y (b32/base32-encode-ct x t)))
+          (b32/base32-decode-ct y (fx- (len y) (b32/base32-pads-ct y)) t "char" "bits" "len"))
+        (s/bytes-to-hex x) (s/hex-to-bytes (s/bytes-to-hex x))))
+
+;; Corrupt a codeword at chosen positions, which is the only honest way to ask a codec to correct it.
+(def- damage ((word str) (positions (list i64))) -> str
+  (if (null positions) word
+    (let ((i (car positions)))
+      (damage (cat (sub word 0 i) (bytes-byte (fxxor (byte word i) (fx+ i 37))) (sub word (fx+ i 1) (len word)))
+              (cdr positions)))))
+
+;; Reed-Solomon work for one round through the codec that stayed live: clean, correctable, erasures and
+;; damage past the bound.
+(def- ecc ((codec rs/RsCodec) (round i64)) -> any
+  (let* ((msg (cat "round-" (str round) "-" (w/bytes-of (fx+ 60 round) 80)))
+         (word (w/must (rs/rs-encode-with codec msg)))
+         (hurt (damage word (list 0 5 17 (fx+ 30 round) 63 (fx- (len word) 1)))))
+    (list (s/bytes-to-hex word)
+          (rs/rs-decode-with codec word (i64-vec-make 0 0))
+          (if (equal (rs/rs-decode-with codec hurt (i64-vec-make 0 0)) (res/Ok msg)) "corrected" (error "ecc did not correct"))
+          (rs/rs-decode-with codec hurt (i64-vec-from-list (list 0 5 17)))
+          (w/digest (rs/rs-decode-with codec (damage word (positions 0 40 nil)) (i64-vec-make 0 0)))
+          (rs/rs-encode-with codec "") (rs/rs-encode-with codec (s/repeat "x" 300)))))
+
+;; Every second position from i to n.
+(def- positions ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (positions (fx+ i 2) n (cons i acc))))
+
+;; A JSON document with enough nesting, escapes and number spellings to be worth keeping live.
+(def- document ((round i64)) -> str
+  (cat "{\"n\":" (str round) ",\"a\":[1,-2.5e-10,1e308,5e-324,0.1,true,false,null,\"x\\u00e9\\ud83d\\ude00\"],"
+       "\"o\":{\"b\":{\"c\":[{\"d\":\"" (s/repeat "z" 40) "\"}]}},\"win\":\"C:\\\\a b\\\\\","
+       "\"big\":123456789012345678901234567890,\"neg\":-0.0}"))
+
+;; Codec, identifier and JSON work for one round.
+(def- round-work ((live any) (round i64)) -> any
+  (let* ((tree (nth 0 live)) (stree (nth 1 live)) (codec (nth 2 live))
+         (payloads (list "" "f" "foobar" (w/bytes-of (fx+ 20 round) (fx+ 130 (fx* round 17)))
+                         (s/repeat (bytes-byte 255) 99) (s/repeat (bytes-byte 0) 99))))
+    (list
+      (w/map-list codecs payloads)
+      (w/digest (codecs (w/bytes-of (fx+ 7 round) 4099)))
+      (w/map-list (lambda ((x str)) -> any
+                    (list (b64/base64-decode x) (b64/base64url-decode x) (b64/base64url-nopad-decode x)
+                          (b64/base64-decode-ct x) (s/hex-to-bytes x)
+                          (b32/base32-decode-ct x (len x) t "char" "bits" "len")))
+        (list "Zg==" "Zg" "Zh==" "Zm9v\r\n" "====" "AB=C" "-_-_" "MY======" "my======" "0" "0g" "00FF" "0189" ""))
+      (let* ((body (strbuf-to-str (b64/base64-encode-pem-into! (w/bytes-of (fx+ 3 round) 200) (strbuf-new 64))))
+             (doc (cat "-----BEGIN TEST-----\n" body "-----END TEST-----\n")))
+        (list body (b64/base64-decode-pem-into! doc 21 (strbuf-new 64))
+              (b64/base64-decode-pem-into! (s/replace-all doc "\n" "\r\n") 22 (strbuf-new 64))))
+      (ecc codec round)
+      (list (json/stringify tree) (sj/encode stree) (sj/encode-pretty stree)
+            (json/get-str tree "win" "?")
+            (let ((fresh (json/parse (document round))))
+              (list (car fresh) (json/stringify (cdr fresh))))
+            (w/map-list (lambda ((x str)) -> any (list (json/parse x) (sj/decode x)))
+              (list "{\"a\":}" "[1,]" "'x'" "{\"a\":1} trailing" "01" "1e9999" "\"\\ud800\"" "" "nul")))
+      (ids round))))
+
+;; Published identifier text and distinct deterministic blocks.
+(def- ids ((round i64)) -> any
+  (let ((blocks (w/bytes-of (fx+ 80 round) 320)))
+    (list (uuid-blocks blocks 0 nil)
+          (w/map-list (lambda ((x str)) -> any (list (fmt/format-check "uuid" x) (fmt/format-known? "uuid")))
+            (list "919108f7-52d1-4320-9bac-f847db4148a8" "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"
+                  "919108F7-52D1-4320-9BAC-F847DB4148A8" "{919108f7-52d1-4320-9bac-f847db4148a8}"
+                  "919108f752d143209bacf847db4148a8" "919108f7-52d1-8320-9bac-f847db4148a8" "")))))
+
+;; UUID text for each sixteen bytes from i on.
+(def- uuid-blocks ((bs str) (i i64) (acc (list any))) -> (list any)
+  (if (fx> (fx+ i 16) (len bs)) (reverse acc)
+    (uuid-blocks bs (fx+ i 16) (cons (wire/format-uuid bs i) acc))))
+
+;; How many distinct strings a list holds.
+(def- distinct ((xs (list any)) (m any)) -> i64
+  (if (null xs) (len (map-keys m)) (distinct (cdr xs) (put m (car xs) t))))
+
+;; Random blocks from the operating system. A source that handed back zeros or repeated itself would fail
+;; the distinct count, and a formatter that dropped a nibble would fail the round trip through hex.
+(def- random-ids ((i i64) (texts (list any)) (ok bool)) -> any !fs-ro
+  (if (fx>= i 64) (list (distinct texts (map)) ok)
+    (let* ((bs (sys-random-bytes 16)) (text (wire/format-uuid bs 0))
+           (back (s/hex-to-bytes (s/replace-all text "-" ""))))
+      (random-ids (fx+ i 1) (cons text texts)
+                  (and ok (fx= (len bs) 16) (fx= (len text) 36) (equal back bs))))))
+
+;; Rounds of churn beside the tables and the tree. The fresh young values go into the old vector first, so
+;; the churn that follows is the one that has to keep them.
+(def- rounds ((live any) (old (!vec any)) (round i64) (acc (list str))) -> (list str)
+  (if (fx>= round 6) (reverse acc)
+    (let* (((old1 (!vec any)) (w/store-young old round))
+           (noise (w/churn (fx+ 7000 (fx* round 65599)) 700))
+           (text (cat (w/line (cat "round " (str round) " churn") noise)
+                      (w/holds (cat "round " (str round) " old vector holds young values") (w/young-ok? old1 round)
+                        (w/digest (w/young-values old1)))
+                      (w/line (cat "round " (str round) " codecs") (round-work live round)))))
+      (rounds live old1 (fx+ round 1) (cons text acc)))))
+
+;; The 48 bytes whose 64 sextets are 0, 1, and so on through 63. Their encoding is the whole alphabet in
+;; order, which leaves no symbol untested, '/' and '+' included.
+(def- alphabet-payload () -> str
+  (raw (list 0 16 131 16 81 135 32 146 139 48 211 143 65 20 147 81 85 151 97 150 155 113 215 159
+             130 24 163 146 89 167 162 154 171 178 219 175 195 28 179 211 93 183 227 158 187 243 223 191)))
+
+;; Base64 and URI answers for after the churn. Every Result decode is compared with an exact Ok, because one
+;; that answered Err where bytes belong would otherwise print an error on both targets and still leave exit
+;; code 0. The repeated payload is long enough for the lookup-table paths, where the short one is not.
+(def- codecs-known () -> any
+  (let ((x (alphabet-payload)) (std "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))
+    (list (b64/base64-encode x) (b64/base64-decode std) (b64/base64-decode (b64/base64-encode x))
+          (b64/base64url-encode x)
+          (b64/base64url-decode "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+          (b64/base64-encode-ct x) (b64/base64-decode-ct (b64/base64-encode-ct x))
+          (b64/base64-encode (s/repeat x 100)) (b64/base64-decode (s/repeat std 100))
+          (list (b64/base64-encode (raw (list 255 255 255))) (b64/base64-encode (raw (list 251 255)))
+                (b64/base64-encode (raw (list 251))) (b64/base64-decode "////") (b64/base64-decode "+/8="))
+          (u/uri-encode-component "AZaz09-._~ !\"#$%&'()*+,/:;<=>?@[\\]^`{|}")
+          (u/uri-decode-component "%41%2f%2F%20%2B~%7e")
+          (u/uri-encode-component (cat "caf" (raw (list 195 169)) " +/~")))))
+
+;; Known answers, the random source, the live rounds, then the answers that only count after the churn.
+(def- cases () -> str !fs-ro
+  (let* (((old (!vec any)) (w/old-vector)) (doc (document 0))
+         (live (list (cdr (json/parse doc)) (cdr (sj/decode doc)) (w/must (rs/rs-default-codec 16))))
+         (blocks (uuid-blocks (w/bytes-of 5 320) 0 nil)) (tenure (w/churn 2222 300)))
+    (cat
+      (w/check "base64 rfc" (w/map-list b64/base64-encode (list "" "f" "fo" "foo" "fooba" "foobar"))
+        (list "" "Zg==" "Zm8=" "Zm9v" "Zm9vYmE=" "Zm9vYmFy"))
+      (w/check "base32 rfc" (b32/base32-encode-ct "foobar" t) "MZXW6YTBOI======")
+      (w/check "reed solomon known" (s/bytes-to-hex (w/must (rs/rs-encode "123456789" 6)))
+        "3132333435363738392ff7fafbdc34")
+      (w/check "uuid published"
+        (list (wire/format-uuid (raw (list 145 145 8 247 82 209 67 32 155 172 248 71 219 65 72 168)) 0)
+              (wire/format-uuid (raw (list 46 214 101 125 233 39 86 139 149 225 38 101 168 174 166 162)) 0)
+              (wire/format-uuid (raw (list 1 127 34 226 121 176 124 195 152 196 220 12 12 7 57 143)) 0))
+        (list "919108f7-52d1-4320-9bac-f847db4148a8" "2ed6657d-e927-568b-95e1-2665a8aea6a2"
+              "017f22e2-79b0-7cc3-98c4-dc0c0c07398f"))
+      (w/check "uuid blocks distinct" (distinct blocks (map)) 20)
+      (let ((r (random-ids 0 nil t)))
+        (w/holds "operating system random blocks" (and (fx= (car r) 64) (nth 1 r)) r))
+      (w/line "tenuring churn" tenure)
+      (string-join (rounds live old 0 nil) "")
+      (let* ((x (alphabet-payload)) (std "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+             (got (codecs-known)))
+        (w/holds "codecs after churn"
+          (equal got
+            (list std (res/Ok x) (res/Ok x)
+                  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" (res/Ok x) std x
+                (s/repeat std 100) (res/Ok (s/repeat x 100))
+                (list "////" "+/8=" "+w==" (res/Ok (raw (list 255 255 255))) (res/Ok (raw (list 251 255))))
+                (res/Ok "AZaz09-._~%20%21%22%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3C%3D%3E%3F%40%5B%5C%5D%5E%60%7B%7C%7D")
+                (res/Ok "A// +~~") (res/Ok "caf%C3%A9%20%2B%2F~"))) (w/digest got)))
+      (let ((r (random-ids 0 nil t)))
+        (w/holds "operating system random blocks again" (and (fx= (car r) 64) (nth 1 r)) r)))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec !fs-ro) (w/finish (cases)))

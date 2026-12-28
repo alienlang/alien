@@ -1,0 +1,166 @@
+;;; Lossless text form and garbage churn for win64_stdlib_core_parity_test.aln.
+;;; The churn here is deliberately plain allocation: strings, lists, vectors and small maps that die at once.
+;;; A fixture keeps its real library values live across a call to it, so a 64 KiB nursery has to move or promote
+;;; those values many times before the fixture reads them again. The returned word depends on every round, which
+;;; keeps an optimizer from deleting the allocation as dead work. The old-vector helpers below also give every
+;;; fixture the same write-barrier case, since each program has to reach that path in its own binary.
+
+(module core_show
+  (export must show line check holds finish lcg bytes-of digest churn map-list old-vector store-young young-ok? young-values)
+  (import result :as res)
+
+  ;; Value of a call that must succeed, stopping the program with its error when it does not.
+  (def (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; One hex digit.
+  (def- hex-digit ((n i64)) -> str (sub "0123456789abcdef" n (fx+ n 1)))
+
+  ;; Append the bytes of s from i, escaping everything that is not printable ASCII.
+  (def- put-bytes! ((b !strbuf) (s str) (i i64)) -> !strbuf
+    (if (fx>= i (len s)) b
+      (let ((c (byte s i)))
+        (put-bytes!
+          (strbuf-push-str! b
+            (if (and (fx>= c 32) (fx< c 127) (not (fx= c 92))) (bytes-byte c)
+              (cat "\\x" (hex-digit (fxshr c 4)) (hex-digit (fxand c 15)))))
+          s (fx+ i 1)))))
+
+  ;; Append every element of an indexable value between delimiters.
+  (def- put-items! ((b !strbuf) (x any) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (put-items! (put! (strbuf-push-str! b (if (fx= i 0) "" " ")) (at x i)) x (fx+ i 1) n)))
+
+  ;; Append list elements and an improper tail.
+  (def- put-list! ((b !strbuf) (x any) (first bool)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b ")"))
+      ((pairp x) (put-list! (put! (strbuf-push-str! b (if first "" " ")) (car x)) (cdr x) nil))
+      (t (strbuf-push-str! (put! (strbuf-push-str! b " . ") x) ")"))))
+
+  ;; Append map entries in the order map-keys gives them, since that order is itself part of the answer.
+  (def- put-keys! ((b !strbuf) (m any) (ks any)) -> !strbuf
+    (if (null ks) (strbuf-push-str! b "}")
+      (put-keys! (strbuf-push-str! (put! (strbuf-push-str! (put! b (car ks)) "=") (get m (car ks))) ";") m (cdr ks))))
+
+  ;; Append x, naming a Result or an Option at any depth so a failure stays readable in a diff.
+  (def- put! ((b !strbuf) (x any)) -> !strbuf
+    (match x
+      ((res/Ok v) (put! (strbuf-push-str! b "Ok ") v))
+      ((res/Err e) (put! (strbuf-push-str! b "Err ") e))
+      ((res/Some v) (put! (strbuf-push-str! b "Some ") v))
+      ((res/None) (strbuf-push-str! b "None"))
+      (_ (put-plain! b x))))
+
+  ;; Append a plain value. A float carries its decimal text and its IEEE bits, because the text alone cannot
+  ;; tell a NaN payload or a signed zero apart, and a string carries its length with odd bytes escaped.
+  (def- put-plain! ((b !strbuf) (x any)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b "nil"))
+      ((stringp x) (put-bytes! (strbuf-push-str! (strbuf-push-str! b (str (len x))) ":") x 0))
+      ((f64p x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str x)) "/") (str (f64->bits x))))
+      ((pairp x) (put-list! (strbuf-push-str! b "(") x t))
+      ((or (vecp x) (i64-vecp x) (i32-vecp x) (f64-vecp x) (f32-vecp x) (u8-vecp x))
+       (strbuf-push-str! (put-items! (strbuf-push-str! b "#(") x 0 (len x)) ")"))
+      ((mapp x) (put-keys! (strbuf-push-str! b "{") x (map-keys x)))
+      (t (strbuf-push-str! b (str x)))))
+
+  ;; Render any value the fixtures print.
+  (def show ((x any)) -> str (strbuf-to-str (put! (strbuf-new 256) x)))
+
+  ;; One named case.
+  (def line ((name str) (x any)) -> str (cat name " = " (show x) "\n"))
+
+  ;; Record a case whose answer is known independently, and stop when it is wrong. Without a few of these in
+  ;; every program, a fault both targets share would print the same wrong bytes twice and pass.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (line name got)
+      (error (cat "wrong " name ": " (show got) ", expected " (show want)))))
+
+  ;; Record a case that must hold, printing the value it was judged on. Clock and random-byte cases print only
+  ;; the invariant they established, never the reading itself.
+  (def holds ((name str) (ok-p bool) (x any)) -> str
+    (if ok-p (line name x) (error (cat "wrong " name ": " (show x)))))
+
+  ;; Results of f for each element, in order.
+  (def (map-list a b !e) ((f (fn (a) b !e)) (xs (list a))) -> (list b) !e
+    (if (null xs) nil (let ((y (f (car xs)))) (cons y (map-list f (cdr xs))))))
+
+  ;; Next state of the 31-bit generator every trace draws from.
+  (def lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+  ;; Append n generated bytes, high bytes and NUL bytes included.
+  (def- gen ((seed i64) (n i64) (out !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str out)
+      (let ((s (lcg seed))) (gen s (fx- n 1) (strbuf-push-byte! out (fxand (fxshr s 16) 255))))))
+
+  ;; n generated bytes from a seed, the same bytes on both targets.
+  (def bytes-of ((seed i64) (n i64)) -> str (gen seed n (strbuf-new n)))
+
+  ;; Fold the bytes of s from i into an order-dependent word, so a long result is still compared whole.
+  (def- digest-from ((s str) (i i64) (h int)) -> int
+    (if (fx>= i (len s)) h
+      (digest-from s (fx+ i 1) (u64* (u64-rotl (u64-xor h (byte s i)) 23) 11400714819323198485))))
+
+  ;; Length and digest of a rendering, for blocks too wide to print in full.
+  (def digest ((x any)) -> any (let ((s (show x))) (list (len s) (digest-from s 0 1469598103934665603))))
+
+  ;; One round of garbage: a list of strings, a small map built from them and a vector of their lengths.
+  ;; The word mixes a byte of each string with the map and vector reads, so none of it is dead.
+  (def- garbage ((seed i64) (i i64) (acc i64)) -> i64
+    (if (fx>= i 24) acc
+      (let* ((s (cat "churn/" (str (fxand seed 1048575)) "/" (bytes-of (fx+ seed i) 40)))
+             (m (put (put (map) s (list i (len s) (bytes-of seed 24))) (cat s "!") (vec i seed)))
+             (v (vec s m (list (f64 seed) i))))
+        (garbage (lcg seed) (fx+ i 1)
+          (fxand (fx+ (fx* acc 31) (fx+ (byte s 9) (fx+ (len (map-keys m)) (len v)))) 1073741823)))))
+
+  ;; Allocate and drop a few kilobytes per round, returning a word every round fed into. Fixtures ask for
+  ;; thousands of rounds, so the Linux 64 KiB runs report hundreds of minor collections.
+  (def churn ((seed i64) (rounds i64)) -> i64 (churn-from seed rounds 17))
+
+  ;; The rounds themselves, each seeded from the one before it.
+  (def- churn-from ((seed i64) (rounds i64) (acc i64)) -> i64
+    (if (fx<= rounds 0) acc (churn-from (lcg seed) (fx- rounds 1) (garbage seed 0 acc))))
+
+  ;; The one mutable boxed vector each fixture keeps for the whole program. A fixture makes it before its first
+  ;; churn, and that churn runs many minor collections in a 64 KiB nursery, which promote the survivors. The
+  ;; vector is affine, so vec-set writes it in place rather than copying it into the nursery again.
+  (def old-vector () -> (!vec any) (vec-make 48 nil))
+
+  ;; Fresh value for one slot in one round: a long string, a boxed float, or a list holding both and a vector.
+  ;; The store builds each value once and keeps no other name for it, while the expected value is rebuilt only
+  ;; after the churn. A young object therefore reaches the old vector through the write barrier or not at all.
+  (def- young-of ((round i64) (i i64)) -> any
+    (cond ((fx= (fxmod i 3) 0)
+           (cat "young/" (str round) "/" (str i) "/" (bytes-of (fx+ (fx* round 977) i) 56)))
+          ((fx= (fxmod i 3) 1) (f64+ (f64* (f64 (fx+ (fx* round 1000) (fx* i 17))) 0.375) 0.125))
+          (t (list round i (cat "leaf/" (str i) "/" (bytes-of (fx+ 40 i) 24))
+                   (f64- (f64* (f64 (fx+ i 3)) 1.25) (f64 round))
+                   (vec (bytes-of (fx+ (fx* round 31) i) 18) (list i (fx* i i)))))))
+
+  ;; Store a newly allocated young value in every slot of the old vector.
+  (def store-young ((v (!vec any)) (round i64)) -> (!vec any) (store-young-from v round 0))
+
+  ;; The stores themselves, in slot order.
+  (def- store-young-from ((v (!vec any)) (round i64) (i i64)) -> (!vec any)
+    (if (fx>= i 48) v (store-young-from (vec-set v i (young-of round i)) round (fx+ i 1))))
+
+  ;; True when every slot still holds the exact value its round stored there.
+  (def young-ok? ((v (&vec any)) (round i64)) -> bool
+    (and (fx= (len v) 48) (young-ok-from? v round 0)))
+
+  ;; Slot checks from i on. Equality reaches through the lists and vectors, and the floats are finite, so it
+  ;; decides them rather than calling two NaNs different.
+  (def- young-ok-from? ((v (&vec any)) (round i64) (i i64)) -> bool
+    (or (fx>= i 48) (and (equal (vec-ref v i) (young-of round i)) (young-ok-from? v round (fx+ i 1)))))
+
+  ;; Every slot, for the printed digest.
+  (def young-values ((v (&vec any))) -> (list any) (young-values-from v 0 nil))
+
+  ;; Slots from i on.
+  (def- young-values-from ((v (&vec any)) (i i64) (acc (list any))) -> (list any)
+    (if (fx>= i (len v)) (reverse acc) (young-values-from v (fx+ i 1) (cons (vec-ref v i) acc))))
+
+  ;; Print the cases and a last line that shows nothing is missing.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases) (write-stdout "complete\n") 0)))

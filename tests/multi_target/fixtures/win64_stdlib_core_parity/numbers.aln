@@ -1,0 +1,175 @@
+;;; Floats, decimals, rationals and big integers kept live across garbage, for
+;;; win64_stdlib_core_parity_test.aln. The IEEE suite already pins these functions against outside tables at
+;;; the default nursery. What is new here is the shape of the work: boxed specials sit in lists, maps and
+;;; vectors beside exact values, churn moves them, errors unwind past them, and only then does the program
+;;; read them again and print every bit.
+
+(import core_show :as w)
+(import f32_math :as f)
+(import ml.math_pure :as m)
+(import num.decimal :as d)
+(import num.rational :as q)
+(import result :as res)
+(import str :as s)
+
+;; IEEE words for each class a collector could plausibly mangle: zeros, subnormals at both ends, the
+;; smallest normal, ordinary values, infinities and NaNs with payloads and both signs.
+(def- words () -> (list int)
+  (list 0 9223372036854775808 1 9223372036854775809 4503599627370495 4503599627370496 9671406556917033392
+        4607182418800017408 13830554455654793216 4602678819172646912 4611686018427387904 9218868437227405312
+        18442240474082181120 9221120237041090560 18446744069414584320 9221120237041097519 9218868437227405313
+        4591870180066957722 4652007308841189376 9218868437227405311))
+
+;; A decimal literal.
+(def- dx ((x str)) -> d/Dec (w/must (d/dec-parse-exact (d/dec-limits-default) x)))
+
+;; A rational literal.
+(def- qx ((x str)) -> q/Rat (w/must (q/rat-from-str (q/rat-limits-default) x)))
+
+;; A decimal in full: sign, coefficient, exponent and text, because equal text can hide a moved coefficient.
+(def- dec ((r (res/Result d/Dec str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok v) (list (d/dec-sign v) (d/dec-coef v) (d/dec-ex v) (d/dec-nd v) (d/dec-to-sci v) (d/dec-format v)))))
+
+;; A rational in full.
+(def- rat ((r (res/Result q/Rat str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok v) (list (q/rat-num v) (q/rat-den v) (q/rat-to-str v) (q/rat-to-f64 v)))))
+
+;; n factorial as an exact integer, well past a fixnum.
+(def- fact ((n i64) (acc int)) -> int (if (fx<= n 1) acc (fact (fx- n 1) (* acc n))))
+
+;; The k-th power of an exact integer.
+(def- ipow ((a int) (k i64) (acc int)) -> int (if (fx<= k 0) acc (ipow a (fx- k 1) (* acc a))))
+
+;; Binary32 lanes drawn from the IEEE words and from ordinary arguments, with an odd tail.
+(def- lanes ((v !f32-vec) (i i64)) -> !f32-vec
+  (if (fx>= i (f32-vec-len v)) v
+    (lanes (f32-vec-set v i (if (fx< i (len (words))) (f32-round (bits->f64 (nth i (words))))
+                             (f64* (f64- (f64 (fxmod (fx* i 37) 251)) 125.0) 0.0625)))
+           (fx+ i 1))))
+
+;; Every unary function on one double, plus the rounding family and the text round trip.
+(def- unary ((x f64)) -> any !try
+  (list (f64->bits x) (str x) (m/sin x) (m/cos x) (m/exp x) (m/exp2 x) (m/log x) (m/log2 x) (m/tanh x)
+        (m/erf x) (f64sqrt x) (f64-floor x) (f64-ceil x) (f64-trunc x) (f64-fma x 1.5 -0.25)
+        (f/expf (f32-round x)) (f/logf (f32-round x)) (f/sinf (f32-round x)) (f/cosf (f32-round x))
+        (f/cbrtf (f32-round x)) (outcome (lambda () -> any (f64->int x)))
+        (let ((back (f64 (f64->str x)))) (if (f64= x x) (f64->bits back) (list "nan" (f64= back back))))))
+
+;; An outcome as data, so an error message reaches the comparison and the live values survive the unwind.
+(def- outcome ((g (fn () any))) -> any !try
+  (let ((r (xa-try g))) (if (eq (at r 0) 'ok) (list "ok" (at r 1)) (list "err" (at r 1)))))
+
+;; Pairs chosen so the interesting cases come from the operands meeting: signed zeros, infinities cancelling,
+;; a subnormal scaled back into the normals, and NaN payloads arriving from either side.
+(def- binary ((xs (list f64))) -> any
+  (let ((pair (lambda ((i i64) (j i64)) -> any
+                (let ((a (nth i xs)) (b (nth j xs)))
+                  (list i j (f64+ a b) (f64- a b) (f64* a b) (f64/ a b) (f64-fma a b a) (m/pow a b)
+                        (f/powf (f32-round a) (f32-round b)) (f/hypotf (f32-round a) (f32-round b))
+                        (f64< a b) (f64= a b) (equal a b))))))
+    (list (pair 0 1) (pair 1 0) (pair 2 5) (pair 5 2) (pair 4 4) (pair 11 11) (pair 11 12) (pair 13 7)
+          (pair 7 13) (pair 14 15) (pair 16 7) (pair 19 7) (pair 18 18) (pair 17 9) (pair 6 10))))
+
+;; Exact work that reads the live values and the round number, so no round repeats a cached answer.
+(def- exact ((live any) (round i64)) -> any
+  (let* ((ctx (w/must (d/dec-ctx (fx+ 24 round) (d/rnd-half-even))))
+         (half (w/must (d/dec-ctx 17 (d/rnd-half-up))))
+         (floor-ctx (w/must (d/dec-ctx 17 (d/rnd-floor))))
+         (decs (nth 1 live)) (rats (nth 2 live)) (bigs (nth 3 live)) (lim (q/rat-limits-default)))
+    (list
+      (dec (d/dec-add ctx (nth 0 decs) (dx (cat "0." (s/repeat "0" round) "1"))))
+      (dec (d/dec-mul ctx (nth 1 decs) (nth 2 decs)))
+      (dec (d/dec-div ctx (dx (str (fx+ round 22))) (dx "7")))
+      (dec (d/dec-sqrt ctx (nth 3 decs)))
+      (dec (d/dec-exp half (dx "-1.25"))) (dec (d/dec-ln half (dx "0.125")))
+      (dec (d/dec-quantize floor-ctx (nth 0 decs) (dx "0.001")))
+      (dec (d/dec-quantize half (dx "-2.675") (dx "0.01")))
+      (dec (d/dec-fma ctx (nth 1 decs) (dx "1.5") (nth 2 decs)))
+      (dec (d/dec-div ctx (dx "1") (dx "0"))) (dec (d/dec-sqrt ctx (dx "-4")))
+      (rat (res/Ok (q/rat-add (nth 0 rats) (qx (cat (str (fx+ round 1)) "/97")))))
+      (rat (res/Ok (q/rat-mul (nth 1 rats) (nth 2 rats))))
+      (rat (q/rat-pow lim (qx "3/5") (fx+ 31 round)))
+      (rat (q/rat-limit-denom (nth 0 rats) 1000))
+      (q/rat-cf (nth 1 rats)) (q/rat-to-fixed lim (nth 0 rats) 35)
+      (rat (q/rat-from-f64 (nth 2 (nth 0 live)))) (rat (q/rat-from-f64 (nth 1 (nth 0 live))))
+      (dec (d/dec-from-f64 (nth 4 (nth 0 live)))) (d/dec-to-f64 (nth 4 decs))
+      (list (* (nth 0 bigs) (fx+ round 3)) (mod (nth 1 bigs) 1000000007) (/ (nth 2 bigs) (nth 0 bigs))
+            (q/igcd (nth 0 bigs) (nth 1 bigs)) (str (nth 2 bigs))))))
+
+;; One round: churn first, then read everything that was live across it. The float table prints in full on
+;; the last round and as a digest before that, which keeps the output bounded without dropping a value.
+(def- rounds ((live any) (old (!vec any)) (round i64) (acc (list str))) -> (list str) !try
+  (if (fx>= round 6) (reverse acc)
+    (let* (((old1 (!vec any)) (w/store-young old round))
+           (noise (w/churn (fx+ 1000 (fx* round 7919)) 700))
+           (xs (nth 0 live)) (v (nth 4 live))
+           (batch (list (w/digest (f/f32-vec-exp! v (f32-vec-make (f32-vec-len v) 0.0)))
+                        (w/digest (f/f32-vec-sin! v (f32-vec-make (f32-vec-len v) 0.0)))
+                        (w/digest (f/f32-vec-log! v (f32-vec-make (f32-vec-len v) 0.0)))))
+           (table (list (w/map-list unary xs) (binary xs)))
+           (errs (list (outcome (lambda () -> any (/ 1 0)))
+                       (outcome (lambda () -> any (error (cat "planted " (str round) " " (str (f64->bits (nth 13 xs)))))))
+                       (outcome (lambda () -> any (nth 99 xs)))))
+           (text (cat (w/line (cat "round " (str round) " churn") noise)
+                      (w/holds (cat "round " (str round) " old vector holds young values") (w/young-ok? old1 round)
+                        (w/digest (w/young-values old1)))
+                      (w/line (cat "round " (str round) " exact") (exact live round))
+                      (w/line (cat "round " (str round) " batch and errors") (list batch errs))
+                      (if (fx= round 5) (w/line "floats in full" table)
+                        (w/line (cat "round " (str round) " floats") (w/digest table))))))
+      (rounds live old1 (fx+ round 1) (cons text acc)))))
+
+;; Decimal answers worked out outside this program, read from a live decimal after every churn round. The
+;; product is 36 digits and exact at 50 digits, the divisions round a repeating tail, and the quantize cases
+;; sit exactly on a tie, where half-even has to part company with half-up in half of them.
+(def- decimal-known ((live any)) -> any
+  (let* ((wide (w/must (d/dec-ctx 50 (d/rnd-half-even))))
+         (ctx (w/must (d/dec-ctx 28 (d/rnd-half-even))))
+         (ties (w/must (d/dec-ctx 17 (d/rnd-half-even))))
+         (q (lambda ((x str)) -> str (d/dec-to-sci (w/must (d/dec-quantize ties (dx x) (dx "0.01")))))))
+    (list (d/dec-to-sci (w/must (d/dec-mul wide (nth 0 (nth 1 live)) (dx "987654321.123456789"))))
+          (d/dec-to-sci (w/must (d/dec-div ctx (dx "1") (dx "7"))))
+          (d/dec-to-sci (w/must (d/dec-div ctx (dx "355") (dx "113"))))
+          (d/dec-to-sci (w/must (d/dec-div ctx (dx "22") (dx "7"))))
+          (w/map-list q (list "2.675" "2.665" "-2.665" "-2.675" "0.125" "0.375")))))
+
+;; Known answers first, then the live rounds, then the answers that only count after the churn.
+(def- cases () -> str !try
+  (let* (((old (!vec any)) (w/old-vector)) (xs (w/map-list bits->f64 (words)))
+         (live (list xs
+                     (list (dx "123456789.987654321") (dx "-0.00000000000000000000000000016777216")
+                           (dx "602214076000000000000000") (dx "2.000000000000000000000001") (dx "5E-324"))
+                     (list (qx "355/113") (qx "-1234567/7654321") (qx "1/18014398509481984"))
+                     (list (fact 60 1) (ipow 7 111 1) (ipow 2 200 1))
+                     (lanes (f32-vec-make 259 0.0) 0)
+                     (map "specials" xs "round" 0)))
+         (tenure (w/churn 1111 300)))
+    (cat
+      (w/check "math at the origin" (list (m/sin 0.0) (m/cos 0.0) (m/exp 0.0) (m/log 1.0) (m/pow 2.0 10.0)
+                                          (f64sqrt 2.25) (f64-fma 1.5 2.5 0.25))
+        (list 0.0 1.0 1.0 0.0 1024.0 1.5 4.0))
+      (w/check "signed zeros" (list (f64->bits (nth 1 xs)) (f64->bits (f64/ 1.0 (nth 1 xs)))
+                                    (f64->bits (f64sqrt (nth 1 xs))) (f64= (nth 0 xs) (nth 1 xs)))
+        (list 9223372036854775808 18442240474082181120 9223372036854775808 t))
+      (w/check "subnormal steps" (f64->bits (f64+ (nth 4 xs) (nth 2 xs))) 4503599627370496)
+      (w/check "decimal tenth" (d/dec-to-sci (w/must (d/dec-add (w/must (d/dec-ctx 28 (d/rnd-half-even)))
+                                                                (dx "0.1") (dx "0.2")))) "0.3")
+      (w/check "rational known" (list (q/rat-to-str (q/rat-add (qx "1/3") (qx "1/6")))
+                                      (q/rat-cf (qx "355/113")) (fact 20 1))
+        (list "1/2" (list 3 7 16) 2432902008176640000))
+      (w/line "sorting floats" (s/sort-f64s (list 2.5 -0.0 0.0 -1.25 100.0 0.5)))
+      (w/line "tenuring churn" tenure)
+      (string-join (rounds live old 0 nil) "")
+      (w/line "live at the end" (list (w/digest (nth 0 live)) (nth 5 live) (w/digest (nth 4 live))))
+      (w/check "special words survive" (w/map-list f64->bits (nth 0 live)) (words))
+      (w/check "decimal answers after churn" (decimal-known live)
+        (list "121932632103337905.662094193112635269" "0.1428571428571428571428571429"
+              "3.141592920353982300884955752" "3.142857142857142857142857143"
+              (list "2.68" "2.66" "-2.66" "-2.68" "0.12" "0.38"))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec !try) (w/finish (cases)))
