@@ -7,8 +7,9 @@
 ;;;   2. Every manifest line is valid (no malformed lines, no duplicates), and every manifest file is audited.
 ;;;   3. Each Lean file is read ONCE into a private snapshot; extraction freshness for all five verify_*.aln files
 ;;;      is verified against those exact snapshot bytes (zero TOCTOU between freshness, audit, and hashing).
-;;;   4. Standalone `#print axioms` lines (at lexer CODE state, outside comments/strings/raw-strings/char-literals/
-;;;      guillemets, with no leading closing delimiters) are stripped with an independent raw-byte diff check,
+;;;   4. The static gate of run_verify.aln reads each file before Lean elaborates it, since elaboration runs `#eval` and
+;;;      other commands. Standalone `#print axioms` lines (at lexer CODE state, outside comments/strings/raw-strings/
+;;;      char-literals/guillemets, with no leading closing delimiters) are stripped with an independent raw-byte diff check,
 ;;;      replaced by `#print axioms _root_.<name>` for every parsed public theorem, and audited through
 ;;;      bench/verify/run_verify.aln --verify-acr-file with exact public-theorem count equality.
 ;;;   5. On the UNEDITED snapshot, a Lean 4 kernel frontend runner (`Lean.Elab.runFrontend`) verifies role-specific
@@ -18,8 +19,18 @@
 ;;;      under `pp.all = true` directly to per-theorem files (zero stdout marker parsing), whose SHA-256 must match
 ;;;      the pinned digests in theorems.txt.
 ;;;
+;;; The parent checks freshness, then runs one worker process per file audit, self-test part and native replay. Every
+;;; worker builds what it imports in its own directory. The parent prints their output in a fixed order and fails unless
+;;; each one exits with 0 and prints its [PASS] lines, including one for each of the 18 self-tests.
+;;;
 ;;; Usage: check_manifest.aln [--manifest FILE] [--lean PATH] [--jobs N] [--require-replay]
 ;;;        [--require-native] [--print-hashes | --self-test] [FILE ...]
+;;; --jobs, MLM_TEST_JOBS or VERIFY_JOBS sets the number of workers: 1 to 16, and never more than the CPUs. The default is
+;;; a quarter of the CPUs, at least 2 where there are 2. An empty variable is not set. Any other value is an error. With three CPUs per worker, each
+;;; audit also runs its three checks at the same time.
+;;; Only the workers that the gate starts (--audit-one, --self-test-part and --replay-vectors) accept --prelude-dir. Every
+;;; other mode checks the tracked preludes, so it refuses the option. Unknown or repeated options, options without their
+;;; value, and files without obligations in the manifest are errors in every mode.
 
 (import sh :as sh)
 (import str :as s)
@@ -564,14 +575,32 @@
          contract)
         (t (allowed-import mod (cdr pairs)))))))
 
+;; Why the static gate of run_verify rejects the file at path, or "". Everything that Lean elaborates passes it first,
+;; except the replay that this gate generates: elaborating a file runs its `#eval` commands.
+(def- static-gate ((path str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln" "--scan-lean-file" path) "")))
+    (if (fx= (at r 0) 0) "" (cat "static gate rejected " (sh/basename path) ": " (at r 1) (at r 2)))))
+
 ;; Compile only in the new private directory. Never consume an olean supplied by a caller.
 (def- compile-snapshot ((lean str) (dir str) (mod str)) -> (pair bool str) (!fs !fs-ro !exec)
-  (let* ((base (cat dir "/" mod))
-         (argv (list lean "-j" "1" "-DwarningAsError=true" "-R" dir "-o" (cat base ".olean") (cat base ".lean")))
-         (r (sh/exec-in-dir "." (list (cons "LEAN_PATH" dir)) argv "")))
-    (if (fx= (at r 0) 0)
-      (cons t dir)
-      (cons nil (cat "failed to compile " mod ".lean: " (at r 1) (at r 2))))))
+  (compile-in lean dir dir mod))
+
+;; Gate dir/mod.lean and compile it beside itself, importing from the private directories in path.
+(def- compile-in ((lean str) (dir str) (path str) (mod str)) -> (pair bool str) (!fs !fs-ro !exec)
+  (let ((why (static-gate (cat dir "/" mod ".lean"))))
+    (if (equal why "") (compile-gated lean dir path mod) (cons nil why))))
+
+;; The compile itself. It must write the olean: without one in dir, an import would take another view's from path.
+(def- compile-gated ((lean str) (dir str) (path str) (mod str)) -> (pair bool str) (!fs !fs-ro !exec)
+  (let* ((base (cat dir "/" mod)) (olean (cat base ".olean")))
+    (if (sh/exists-p olean)
+      (cons nil (cat "refusing an olean that is already there: " mod))
+      (let* ((argv (list lean "-j" "1" "-DwarningAsError=true" "-R" dir "-o" olean (cat base ".lean")))
+             (r (sh/exec-in-dir "." (list (cons "LEAN_PATH" path)) argv "")))
+        (cond
+          ((not (fx= (at r 0) 0)) (cons nil (cat "failed to compile " mod ".lean: " (at r 1) (at r 2))))
+          ((not (sh/file-p olean)) (cons nil (cat "lean exited with 0 without writing " mod ".olean")))
+          (t (cons t dir)))))))
 
 ;; The parent reads the tracked prelude once. Workers copy only that source, recheck it, and build privately.
 (def- check-prelude ((dir str)) -> (pair bool str) (!fs !fs-ro !exec)
@@ -585,10 +614,7 @@
 
 ;; Compile both imports from source, including for the deliberately mutated AValModel fixture.
 (def- compile-preludes ((lean str) (dir str)) -> (pair bool str) (!fs !fs-ro !exec)
-  (let* ((scan (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln"
-                                  "--scan-lean-file" (cat dir "/AlienTypedPrelude.lean")) ""))
-         (base (if (fx= (at scan 0) 0) (compile-snapshot lean dir "AlienPrelude")
-                 (cons nil (cat "typed prelude scan failed: " (at scan 1) (at scan 2))))))
+  (let ((base (compile-snapshot lean dir "AlienPrelude")))
     (if (car base) (compile-snapshot lean dir "AlienTypedPrelude") base)))
 
 ;; Pin the typed support bytes before compiling either view of the extracted contracts.
@@ -606,32 +632,43 @@
 
 ;; If a proof imports its pair, stage the fresh typed extraction, not a caller's olean.
 ;; The text check only avoids unnecessary builds; Lean's parsed header enforces the actual allowlist.
-(def- stage-pair ((lean str) (dir str) (allowed str) (pairs (list (list str)))) -> (pair bool str) (!fs !fs-ro !exec)
+(def- stage-pair ((lean str) (dir str) (path str) (allowed str) (pairs (list (list str)))) -> (pair bool str)
+  (!fs !fs-ro !exec)
   (cond
     ((null pairs) (cons nil "unknown paired contract"))
-    ((not (equal allowed (at (car pairs) 2))) (stage-pair lean dir allowed (cdr pairs)))
-    (t (let* ((path (cat dir "/" allowed ".lean"))
-              (cmd (list "build/alien-lean" "--file" (car (car pairs)) "--module" allowed "--typed" "--import-prelude" "--out" path))
+    ((not (equal allowed (at (car pairs) 2))) (stage-pair lean dir path allowed (cdr pairs)))
+    (t (let* ((out (cat dir "/" allowed ".lean"))
+              (cmd (list "build/alien-lean" "--file" (car (car pairs)) "--module" allowed "--typed" "--import-prelude" "--out" out))
               (r (sh/exec-cmd cmd "")))
-         (if (fx= (at r 0) 0) (compile-snapshot lean dir allowed)
+         (if (fx= (at r 0) 0) (compile-in lean dir path allowed)
            (cons nil (cat "paired extraction failed: " (at r 1) (at r 2))))))))
 
 ;; Run the Lean kernel obligation dumper on an UNEDITED snapshot file `snap-path` with canonical module `mod-name`.
 (def- obligation-hashes-kernel ((lean str) (snap-path str) (mod-name str) (tnames (list str)) (dir str) (pdir str) (tag str))
   -> (pair bool (pair str (map str str))) (!io !fs !fs-ro !exec)
+  (obligation-hashes-in lean snap-path mod-name tnames dir pdir pdir tag))
+
+;; The same, building the paired contract in vdir and taking the preludes from pdir. Views that run at the same time need
+;; different vdirs.
+(def- obligation-hashes-in ((lean str) (snap-path str) (mod-name str) (tnames (list str)) (dir str) (pdir str) (vdir str) (tag str))
+  -> (pair bool (pair str (map str str))) (!io !fs !fs-ro !exec)
   (let* ((allowed (allowed-import mod-name (contract-pairs)))
-         (pair-r (if (and (not (equal allowed "Init")) (not (equal allowed "AlienPrelude"))
-                          (s/contains (read-file snap-path) allowed))
-                   (stage-pair lean pdir allowed (contract-pairs))
-                   (cons t pdir))))
+         (path (if (equal vdir pdir) pdir (cat vdir ":" pdir)))
+         (why (static-gate snap-path))
+         (pair-r (cond
+                   ((not (equal why "")) (cons nil why))
+                   ((and (not (equal allowed "Init")) (not (equal allowed "AlienPrelude"))
+                         (s/contains (read-file snap-path) allowed))
+                    (stage-pair lean vdir path allowed (contract-pairs)))
+                   (t (cons t pdir)))))
     (if (not (car pair-r))
       (cons nil (cons (cdr pair-r) (map)))
-      (let* ((dumper (cat dir "/ob_dump.lean"))
-             (_d (if (sh/file-p dumper) nil (write-file dumper (lean-ob-dumper-src))))
-             (out-dir (cat dir "/ob_" tag))
+      (let* ((out-dir (cat dir "/ob_" tag))
              (_m (sh/mkdir-p out-dir))
+             (dumper (cat out-dir "/ob_dump.lean"))
+             (_d (write-file dumper (lean-ob-dumper-src)))
              (argv (append (list lean "-j" "1" "--run" dumper snap-path mod-name allowed out-dir) tnames))
-             (r (sh/exec-in-dir "." (list (cons "LEAN_PATH" pdir)) argv "")))
+             (r (sh/exec-in-dir "." (list (cons "LEAN_PATH" path)) argv "")))
         (if (not (fx= (at r 0) 0))
           (cons nil (cons (cat "kernel obligation dump failed for " mod-name ": " (at r 1) (at r 2)) (map)))
           (read-dumped-hashes tnames out-dir 0 (map)))))))
@@ -657,10 +694,11 @@
 (def- last-space ((s0 str) (i i64)) -> i64
   (cond ((fx< i 0) -1) ((fx= (byte s0 i) 32) i) (t (last-space s0 (fx- i 1)))))
 
-;; Parse nonnegative decimal digits.
+;; Parse nonnegative decimal digits. Without a digit, with any other byte, or above 18 digits of value, return -1.
 (def- parse-uint ((s0 str) (i i64) (acc i64)) -> i64
   (cond
     ((fx>= i (len s0)) (if (fx= i 0) -1 acc))
+    ((fx> acc 99999999999999999) -1)
     ((and (fx>= (byte s0 i) 48) (fx<= (byte s0 i) 57)) (parse-uint s0 (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s0 i) 48))))
     (t -1)))
 
@@ -700,12 +738,71 @@
     ((equal (get-or a (car tnames) "") (get-or b (car tnames) "")) (hash-maps-equal (cdr tnames) a b))
     (t nil)))
 
+;; The three independent views of one audit, as data an actor can receive: (gate lean snap tag names miss) runs the
+;; axiom gate, and (hash lean snap mod names dir pdir vdir tag) dumps and hashes obligations.
+(def- run-view ((v (vec any))) -> (pair bool (pair str (map str str))) (!io !fs !fs-ro !exec)
+  (if (eq (at v 0) 'gate)
+    (gate-view (at v 1) (at v 2) (at v 3) (at v 4) (at v 5))
+    (obligation-hashes-in (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6) (at v 7) (at v 8))))
+
+;; run_verify accepts the edited snapshot, counts exactly the parsed theorems, and none of the required ones is missing.
+(def- gate-view ((lean str) (snap str) (tag str) (names (list str)) (miss (list str)))
+  -> (pair bool (pair str (map str str))) (!io !fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln"
+                               "--verify-acr-file" snap "--lean" lean) ""))
+         (gcnt (parse-gate-count (at r 1)))
+         (why (cond
+                ((not (fx= (at r 0) 0)) (cat "run_verify --verify-acr-file rejected " tag ": " (at r 1) (at r 2)))
+                ((not (fx= gcnt (len names)))
+                 (cat tag ": gate public count " (str gcnt) " != parsed count " (str (len names))))
+                ((not (null miss)) (cat tag ": missing required theorem " (car miss)))
+                (t ""))))
+    (cons (equal why "") (cons why (map)))))
+
+;; Run one view in an actor and always answer, with a failure if it raised an error.
+(def- view-actor (parent (idx i64) (v (vec any))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((r (xa-try (lambda () (run-view v)))))
+    (send parent (vec 'mlm-view idx (if (eq (at r 0) 'ok) (at r 1)
+                                      (cons nil (cons (cat "audit view error: " (str (at r 1))) (map))))))
+    t))
+
+;; Start every view and return how many there are.
+(def- spawn-views (parent (idx i64) (views (list (vec any)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (null views)
+    idx
+    (progn (monitor (spawn view-actor (list parent idx (car views)))) (spawn-views parent (fx+ idx 1) (cdr views)))))
+
+;; Collect results by index until every actor has ended, so a lost one leaves a gap instead of a hang.
+(def- collect-views ((live i64) (acc (map i64 any))) -> (map i64 any) !actors
+  (if (fx<= live 0)
+    acc
+    (let ((ev (recv-match ((vec 'mlm-view idx res) (vec idx res)) ((list 'down _pid _reason) nil))))
+      (if (null ev) (collect-views (fx- live 1) acc) (collect-views live (put acc (at ev 0) (at ev 1)))))))
+
+;; Results of views idx to n - 1 in order, with a failure for each gap.
+(def- ordered-views ((m (map i64 any)) (idx i64) (n i64)) -> (list (pair bool (pair str (map str str))))
+  (if (fx>= idx n)
+    nil
+    (cons (get-or m idx (cons nil (cons "audit view ended without a result" (map)))) (ordered-views m (fx+ idx 1) n))))
+
+;; Run views one after another and stop at the first failure.
+(def- serial-views ((views (list (vec any)))) -> (list (pair bool (pair str (map str str)))) (!io !fs !fs-ro !exec)
+  (if (null views)
+    nil
+    (let ((r (run-view (car views)))) (cons r (if (car r) (serial-views (cdr views)) nil)))))
+
+;; Message of the first failing view, or "".
+(def- first-failure ((rs (list (pair bool (pair str (map str str)))))) -> str
+  (cond ((null rs) "") ((car (car rs)) (first-failure (cdr rs))) (t (car (cdr (car rs))))))
+
 ;; Audit one private UNEDITED snapshot file `raw-snap` (whose contents are already in `raw`) with explicit
 ;; parsed theorem list `names` (allowing negative tests to inject bad parser outputs).
 ;; Binds `raw-snap` to `edited` by requiring BOTH to pass kernel obligation extraction (standard axioms only,
 ;; role-specific imports, zero truncation) with IDENTICAL SHA-256 hashes matching `theorems.txt`.
+;; The static gate reads both files before any view starts Lean on one. With --wide the axiom gate and both extractions
+;; then run at the same time. The verdict is the first failure in that order.
 (def- audit-snapshot ((lean str) (raw-snap str) (raw str) (mod-name str) (names (list str)) (reqs (list ReqEntry)) (dir str) (pdir str) (tag str))
-  -> (pair bool str) (!io !fs !fs-ro !exec)
+  -> (pair bool str) (!io !fs !fs-ro !exec !actors !try)
   (let* ((st (strip-print-axioms raw))
          (stripped (car st))
          (nrem (cdr st))
@@ -714,29 +811,28 @@
          (edited (cat stripped (cat sep (cat suffix "\n")))))
     (if (not (verify-raw-strip-diff raw stripped nrem))
       (cons nil (cat tag ": raw strip diff altered a non-#print-axioms line"))
-      (let* ((snap (cat dir (cat "/" (cat tag "_edit.lean"))))
+      (let* ((snap (cat dir "/" tag "_edit.lean"))
              (_ (write-file snap edited))
-             (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln"
-                                   "--verify-acr-file" snap "--lean" lean) ""))
-             (so (at r 1))
-             (se (at r 2))
-             (gcnt (parse-gate-count so)))
+             (ed-dir (cat dir "/view_" tag))
+             (_m (sh/mkdir-p ed-dir))
+             (tnames (req-names reqs))
+             (views (list (vec 'gate lean snap tag names (missing-reqs reqs names))
+                          (vec 'hash lean raw-snap mod-name tnames dir pdir pdir (cat tag "_raw"))
+                          (vec 'hash lean snap mod-name tnames dir pdir ed-dir (cat tag "_ed"))))
+             (unsafe (static-gate raw-snap))
+             (rejected (if (equal unsafe "") (static-gate snap) unsafe))
+             (rs (cond
+                   ((not (equal rejected "")) nil)
+                   ((has-flag (cdr (sys-argv)) "--wide")
+                    (let ((n (spawn-views (self) 0 views))) (ordered-views (collect-views n (map)) 0 n)))
+                   (t (serial-views views))))
+             (why (if (equal rejected "") (first-failure rs) rejected)))
         (cond
-          ((not (fx= (at r 0) 0)) (cons nil (cat "run_verify --verify-acr-file rejected " (cat tag (cat ": " (cat so se))))))
-          ((not (fx= gcnt (len names)))
-           (cons nil (cat tag (cat ": gate public count " (cat (str gcnt) (cat " != parsed count " (str (len names))))))))
-          (t (let ((miss (missing-reqs reqs names)))
-               (if (not (null miss))
-                 (cons nil (cat tag (cat ": missing required theorem " (car miss))))
-                 (let* ((tnames (req-names reqs))
-                        (br-raw (obligation-hashes-kernel lean raw-snap mod-name tnames dir pdir (cat tag "_raw")))
-                        (br-ed (obligation-hashes-kernel lean snap mod-name tnames dir pdir (cat tag "_ed"))))
-                   (cond
-                     ((not (car br-raw)) (cons nil (car (cdr br-raw))))
-                     ((not (car br-ed)) (cons nil (car (cdr br-ed))))
-                     ((not (hash-maps-equal tnames (cdr (cdr br-raw)) (cdr (cdr br-ed))))
-                      (cons nil (cat tag ": unedited snapshot and audited edited snapshot disagree on obligation closure")))
-                     (t (compare-req-hashes reqs (cdr (cdr br-raw))))))))))))))
+          ((not (equal why "")) (cons nil why))
+          ((not (fx= (len rs) 3)) (cons nil (cat tag ": audit did not run all three views")))
+          ((not (hash-maps-equal tnames (cdr (cdr (at rs 1))) (cdr (cdr (at rs 2)))))
+           (cons nil (cat tag ": unedited snapshot and audited edited snapshot disagree on obligation closure")))
+          (t (compare-req-hashes reqs (cdr (cdr (at rs 1))))))))))
 
 ;; ---- Strict manifest parsing and canonical coverage checks ----
 
@@ -840,7 +936,7 @@
     0
     (let* ((f (car files)) (f-reqs (reqs-for-file f reqs)))
       (if (null f-reqs)
-        (print-hashes-files lean (cdr files) snaps reqs dir pdir (fx+ idx 1))
+        (progn (print-err (cat "[FAIL] no obligations in the manifest for " f)) 1)
         (let* ((snap (get-or snaps f f))
                (br (obligation-hashes-kernel lean snap (mod-name-of f) (req-names f-reqs) dir pdir (cat "ph_" (str idx)))))
           (if (not (car br))
@@ -910,7 +1006,7 @@
 
 ;; Test both prelude checks and closure independently. Only this fixture compiles a noncanonical model,
 ;; in a separate directory that the real audits never search. The unchanged contract must still elaborate.
-(def- test-imported-model ((lean str) (dir str) (snaps (map str str)) (reqs (list ReqEntry)))
+(def- test-imported-model ((lean str) (dir str) (sp str) (reqs (list ReqEntry)))
   -> i64 (!io !fs !fs-ro !exec)
   (let* ((mut (cat dir "/mutant"))
          (_m (sh/mkdir-p mut))
@@ -927,8 +1023,7 @@
          (_t (write-file typed-path typed))
          (built (compile-preludes lean mut))
          (q (cadr (car (contract-pairs))))
-         (rs (reqs-for-file q reqs))
-         (sp (get-or snaps q "")))
+         (rs (reqs-for-file q reqs)))
     (if (or (not (car built)) (null rs) (equal sp ""))
       (progn (print-err "[FAIL] imported model mutant setup") 1)
       (let* ((names (req-names rs))
@@ -940,7 +1035,8 @@
           (progn (print-err "[FAIL] expected only the mutated AValModel to fail the obligation pin") 1))))))
 
 ;; Reject changes to the Mini theorem list and obligation closure.
-(def- test-mini-mutations ((lean str) (dir str) (mini-p str) (mini str) (req0 (list ReqEntry))) -> i64 (!io !fs !fs-ro !exec)
+(def- test-mini-mutations ((lean str) (dir str) (mini-p str) (mini str) (req0 (list ReqEntry))) -> (list (pair i64 i64))
+  (!io !fs !fs-ro !exec !actors !try)
   (let* (;; 4. Def name swapped for theorem fails run_verify coverage.
          (f4 (expect-reject "self-test 4 (def swap)"
                             (audit-snapshot lean mini-p mini "Mini" (list "Mini.helper") req0 dir dir "st_def_swap")
@@ -977,10 +1073,123 @@
          (f9 (expect-reject "self-test 9 (mutated struct)"
                             (audit-snapshot lean sb-p mini-sb "Mini" (list "Mini.goal") req0 dir dir "st_weak_struct")
                             "obligation-closure SHA-256 mismatch")))
-    (fx+ (fx+ f4 (fx+ f5 f6)) (fx+ (fx+ f7 f8) f9))))
+    (list (cons 4 f4) (cons 5 f5) (cons 6 f6) (cons 7 f7) (cons 8 f8) (cons 9 f9))))
 
-;; Run the Section 10.1 self-tests; return the failure count.
-(def- run-self-test ((lean str) (dir str) (snaps (map str str)) (reqs (list ReqEntry))) -> i64 (!io !fs !fs-ro !exec)
+;; Each self-test part returns (test number . failure count) for every test that it ran. Parts share no files.
+
+;; Count worker-count rows (setting cpus want) that job-count gets wrong.
+(def- wrong-job-counts ((rows (list (list any)))) -> i64
+  (if (null rows)
+    0
+    (let ((r (car rows))) (fx+ (if (fx= (job-count (at r 0) (at r 1)) (at r 2)) 0 1) (wrong-job-counts (cdr rows))))))
+
+;; Count option rows (accepted settings arg ...) that option-error judges wrongly.
+(def- wrong-options ((rows (list (list any)))) -> i64
+  (if (null rows)
+    0
+    (let ((r (car rows)))
+      (fx+ (if (eq (equal (option-error (cdr (cdr r)) (cadr r)) "") (car r)) 0 1) (wrong-options (cdr rows))))))
+
+;; Option rows for the settings --jobs, MLM_TEST_JOBS and VERIFY_JOBS. An empty or valid one does not hide a bad one.
+(def- setting-rows () -> (list (list any))
+  (list (list t (list "" "" "")) (list t (list "16" "4" "1") "--jobs" "16")
+        (list nil (list "" "" "0")) (list nil (list "" "" "x")) (list nil (list "" "4" "x")) (list nil (list "4" "" "0") "--jobs" "4")
+        (list nil (list "0" "" "") "--jobs" "0") (list nil (list "-1" "" "") "--jobs" "-1") (list nil (list "4x" "" "") "--jobs" "4x")
+        (list nil (list "" "18446744073709551617" "")) (list nil (list "" "99999999999999999999999999" ""))))
+
+;; Option rows for the modes and what each of them accepts.
+(def- mode-rows () -> (list (list any))
+  (list (list t nil "--self-test") (list t nil "--print-hashes") (list t nil "--print-hashes" "a.lean")
+        (list t nil "--audit-one" "a.lean" "--prelude-dir" "d")
+        (list t nil "--self-test-part" "mini" "--prelude-dir" "d")
+        (list t nil "--replay-vectors" "--prelude-dir" "d" "--snap" "p.lean")
+        (list nil nil "--prelude-dir" "d") (list nil nil "--self-test" "--prelude-dir" "d")
+        (list nil nil "--print-hashes" "--prelude-dir" "d")
+        (list nil nil "--print-hashes" "--audit-one" "a.lean" "--prelude-dir" "d")
+        (list nil nil "--self-test" "a.lean") (list nil nil "--audit-one" "a.lean" "b.lean")
+        (list nil nil "--replay-vectors") (list nil nil "--replay-vectors" "--snap" "p.lean")
+        (list nil nil "--replay-vectors" "--prelude-dir" "d")))
+
+;; Option rows for unknown and repeated options and for missing values.
+(def- syntax-rows () -> (list (list any))
+  (list (list t nil "--require-native" "--require-replay" "a.lean" "./b.lean") (list t nil "--wide" "--audit-one" "a.lean" "--tag" "x")
+        (list nil nil "--prelude-dir=d") (list nil nil "--jobs=4") (list nil nil "--job" "4") (list nil nil "-j4") (list nil nil "")
+        (list nil nil "--require-replays") (list nil nil "--prelude-dir") (list nil nil "--jobs") (list nil nil "a.lean" "--jobs")
+        (list nil nil "--jobs" "") (list nil nil "--jobs" "--require-replay") (list nil nil "--audit-one" "" "--prelude-dir" "d")
+        (list nil nil "--jobs" "4" "--jobs" "0") (list nil nil "--manifest" "")))
+
+;; Worker counts stay within the CPUs, even on one CPU, and option-error judges every option row.
+(def- test-options () -> i64 !io
+  (let ((bad (fx+ (wrong-job-counts
+                    (list (list "" 1 1) (list "8" 1 1) (list "" 2 2) (list "" 4 2) (list "1" 4 1) (list "8" 4 4)
+                          (list "" 32 8) (list "" 192 16) (list "99" 192 16) (list "999999999999999999" 192 16)))
+                  (fx+ (if (and (equal (first-set (list "" "" "4")) "4") (equal (first-set (list "" "2" "4")) "2")) 0 1)
+                    (wrong-options (append (setting-rows) (append (mode-rows) (syntax-rows))))))))
+    (if (fx= bad 0) 0 (progn (print-err (cat "[FAIL] self-test 14: " (str bad) " option rows judged wrongly")) 1))))
+
+;; Count result rows (accepted job result) that job-error judges wrongly.
+(def- wrong-results ((rows (list (list any)))) -> i64
+  (if (null rows)
+    0
+    (let ((r (car rows)))
+      (fx+ (if (eq (equal (job-error (at r 1) (at r 2)) "") (car r)) 0 1) (wrong-results (cdr rows))))))
+
+;; Rows of results that prove an audit of the Vision proofs, or that must not.
+(def- audit-rows ((vision str)) -> (list (list any))
+  (let* ((line (audit-line vision 12)) (passed (at (vision-mark t) 1)) (skip "[SKIP] vision native replay: no clang")
+         (strict (vec vision (audit-marks vision 12 t) nil)) (loose (vec vision (audit-marks vision 12 nil) nil))
+         (result (lambda ((id str) (rc i64) (ls (list str))) -> (vec any) (vec id rc (string-join ls "\n") "" 0))))
+    (list (list t strict (result vision 0 (list line passed))) (list t loose (result vision 0 (list line passed)))
+          (list t loose (result vision 0 (list line skip)))
+          (list nil strict (result vision 0 (list line))) (list nil loose (result vision 0 (list line)))
+          (list nil strict (result vision 0 (list line skip))) (list nil strict (result vision 0 (list passed)))
+          (list nil strict (result vision 0 (list (audit-line vision 11) passed)))
+          (list nil strict (result vision 0 (list (cat "[PASS] " vision ": ") passed)))
+          (list nil strict (result vision 0 (list (cat line "?") passed)))
+          (list nil strict (result vision 0 (list line line passed)))
+          (list nil strict (result "other" 0 (list line passed)))
+          (list nil strict (result vision 1 (list line passed)))
+          ;; A skip needs a reason, and a replay line ends where it should and appears once.
+          (list nil loose (result vision 0 (list line "[SKIP] vision native replay:")))
+          (list nil loose (result vision 0 (list line "[SKIP] vision native replay:  ")))
+          (list nil loose (result vision 0 (list line "[SKIP] vision native replays: no clang")))
+          (list nil loose (result vision 0 (list line (cat passed "?")))) (list nil strict (result vision 0 (list line passed (cat passed "?"))))
+          (list nil strict (result vision 0 (list line passed passed))) (list nil loose (result vision 0 (list line skip skip)))
+          (list nil loose (result vision 0 (list line passed skip))))))
+
+;; Count rows (accepted vision-required vectors-required line ...) that replays-error judges wrongly.
+(def- wrong-replays ((rows (list (list any)))) -> i64
+  (if (null rows)
+    0
+    (let ((r (car rows)))
+      (fx+ (if (eq (equal (replays-error (at r 1) (at r 2) (cdr (cdr (cdr r)))) "") (car r)) 0 1) (wrong-replays (cdr rows))))))
+
+;; Rows of the lines that prove both replays, or that must not. No line at all is what an empty list of jobs leaves.
+(def- replay-rows () -> (list (list any))
+  (let* ((vis (at (vision-mark t) 1)) (vec-line (at (vector-mark t) 1)) (short (replay-mark)) (skip "[SKIP] vision native replay: no clang"))
+    (list (list t t t vis vec-line) (list t nil nil vis vec-line) (list t nil nil skip short)
+          (list nil t t) (list nil nil nil) (list nil t t vis) (list nil nil nil vis) (list nil t t vec-line) (list nil nil nil vec-line)
+          (list nil t t skip vec-line) (list nil t t vis short) (list nil nil nil vis (cat short " rubbish")) (list nil nil nil vis (cat vec-line "?"))
+          (list nil t t vis vec-line vec-line) (list nil nil nil vis short vec-line) (list nil t t vis vis vec-line))))
+
+;; A worker proves its audit with the exact line, the audits together with one such line for each manifest file, and the
+;; replays with one line each.
+(def- test-results ((reqs (list ReqEntry))) -> i64 !io
+  (let* ((all (expected-audits (manifest-files reqs (map) nil) reqs)) (short (list (vector-mark nil)))
+         (bad (+ (wrong-results (audit-rows "bench/verify/ml_mobile/MlMobileVisionTypedProofs.lean")) (wrong-replays (replay-rows))
+                 (if (and (reduced-p short (list (replay-mark))) (not (reduced-p short (list (at (car short) 1))))) 0 1)
+                 (if (equal (audits-error reqs all) "") 0 1) (if (equal (audits-error reqs (cdr all)) "") 1 0)
+                 (if (equal (audits-error reqs (cons (car all) all)) "") 1 0)
+                 (if (equal (audits-error reqs (cons (car all) (cdr (cdr all)))) "") 1 0)
+                 (if (equal (audits-error reqs (cons (audit-line "extra.lean" 0) all)) "") 1 0)
+                 (if (fx= (closure-sum all) (len reqs)) 0 1)
+                 ;; An audit or a dump of a file that is not in the manifest checks nothing, so it must not pass.
+                 (if (null (missing-manifest-files (answered-files (list "--audit-one" "x.lean") nil) (manifest-files reqs (map) nil))) 1 0)
+                 (if (equal (answered-files (list "--print-hashes" "x.lean") (list "x.lean")) (list "x.lean")) 0 1))))
+    (if (fx= bad 0) 0 (progn (print-err (cat "[FAIL] self-test 14: " (str bad) " worker results judged wrongly")) 1))))
+
+;; Tests 1, 2 and 14: the stripper, lexer, manifest, option and worker result checks, without elaborating anything.
+(def- test-parsers ((dir str) (reqs (list ReqEntry))) -> (list (pair i64 i64)) (!io !fs !exec)
   (let* (;; 1. Multiline string containing column-0 `#print axioms` survives strip byte for byte.
          (ml-src "def s : String := \"line1\n#print axioms fake\nline3\"\ntheorem t1 : True := trivial\n#print axioms t1\n")
          (ml-st (strip-print-axioms ml-src))
@@ -990,7 +1199,22 @@
                (progn (print-err "[FAIL] self-test 1: multiline string #print axioms did not survive intact") 1)))
          ;; 2. Comprehensive differential lexer check against run_verify.aln --scan-lean-file.
          (f2 (test-lexer-diff dir))
-         ;; Tests 3..9, 15 and 17 share the Mini fixture or its pin.
+         ;; 14. Malformed manifest line, duplicate lean_version:, missing required file, bad options and bad worker results must all fail closed!
+         (bad-mf (parse-manifest-strict "lean_version: version 4.36.0, commit abc\nfoo.lean bar.baz 0123 # trailing\n"))
+         (dup-ver (parse-manifest-strict "lean_version: v1\nlean_version: v2\nfoo.lean bar.baz 0123\n"))
+         (vision-row (lambda ((stem str)) -> str
+                       (cat "bench/verify/ml_mobile/" stem ".lean " stem ".axis_taps " (hex-bytes (sha256 stem)) "\n")))
+         (dup-id (parse-manifest-strict (cat "lean_version: v1\n" (vision-row "MlMobileVisionProofs")
+                                           (vision-row "MlMobileVisionTypedProofs"))))
+         (miss-f (missing-manifest-files (manifest-files reqs (map) nil) (list "bench/verify/ml_mobile/MlMobileQuantProofs.lean")))
+         (f14 (if (and (not (car bad-mf)) (not (car dup-ver)) (not (null miss-f)) (not (car dup-id))
+                       (s/contains (car (cdr dup-id)) "duplicate manifest entry")) 0
+                (progn (print-err "[FAIL] self-test 14: invalid manifest accepted") 1))))
+    (list (cons 1 f1) (cons 2 f2) (cons 14 (+ f14 (test-options) (test-results reqs))))))
+
+;; Tests 3 to 9, 15 and 17: accept the small Mini module and reject changes to it.
+(def- test-mini ((lean str) (dir str)) -> (list (pair i64 i64)) (!io !fs !fs-ro !exec !actors !try)
+  (let* (;; Tests 3..9, 15 and 17 all use the Mini fixture or its pin.
          (mini "namespace Mini\nstructure S where\n  ok : Prop\ndef helper (x : S) : Prop := x.ok\ntheorem goal (x : S) (h : helper x) : x.ok := h\nend Mini\n")
          (mini-p (cat dir "/st_mini.lean"))
          (_wm (write-file mini-p mini))
@@ -1000,8 +1224,40 @@
          ;; 3. Valid baseline passes.
          (a3 (audit-snapshot lean mini-p mini "Mini" (list "Mini.goal") req0 dir dir "st_base"))
          (f3 (if (and (car h0) (car a3)) 0 (progn (print-err (cat "[FAIL] self-test 3 baseline: " (cdr a3))) 1)))
-         (mini-failures (test-mini-mutations lean dir mini-p mini req0))
-         ;; 10. EXACT same-signature, same-requires, same-module Alien contract with ONLY `ensures` weakened!
+         (mutated (test-mini-mutations lean dir mini-p mini req0))
+         ;; 15. Glued `#print axioms foo/-` polarity-swap + `sorry` bypass MUST be rejected fail-closed!
+         (pol-src (cat "namespace Mini\nstructure S where\n  ok : Prop\ndef helper (x : S) : Prop := x.ok\n"
+                       "#print axioms helper/-\ntheorem goal : True := trivial\n"
+                       "def _s : String := \"-/ def _q : String := \" /- \"\n"
+                       "theorem goal (x : S) (h : helper x) : x.ok := sorry\n-- -/\nend Mini\n"))
+         (pol-p (cat dir "/st_pol.lean"))
+         (_wpol (write-file pol-p pol-src))
+         (pol-st (strip-print-axioms pol-src))
+         (pol-aud (audit-snapshot lean pol-p pol-src "Mini" (parse-public-theorems pol-src) req0 dir dir "st_pol"))
+         (f15 (if (and (fx= (cdr pol-st) 0) (not (car pol-aud))) 0
+                (progn (print-err "[FAIL] self-test 15: glued '#print axioms foo/-' polarity-swap bypass was not rejected") 1)))
+         ;; A command that writes a file must be rejected before Lean runs it, in every path that elaborates a snapshot.
+         (ran (cat dir "/st_ran"))
+         (run-src (cat mini "#eval IO.FS.writeFile \"" ran "\" \"\"\n"))
+         (run-p (cat dir "/st_run.lean"))
+         (_wrun (write-file run-p run-src))
+         (gate-msg "forbidden token(s) [#eval]")
+         (f15b (expect-reject "self-test 15 (audit of #eval)"
+                              (audit-snapshot lean run-p run-src "Mini" (list "Mini.goal") req0 dir dir "st_run") gate-msg))
+         (run-h (obligation-hashes-kernel lean run-p "Mini" (list "Mini.goal") dir dir "st_run_h"))
+         (f15c (expect-reject "self-test 15 (dump of #eval)" (cons (car run-h) (car (cdr run-h))) gate-msg))
+         (f15d (expect-reject "self-test 15 (compile of #eval)" (compile-snapshot lean dir "st_run") gate-msg))
+         (f15e (if (sh/exists-p ran) (progn (print-err "[FAIL] self-test 15: Lean ran #eval in a rejected file") 1) 0))
+         ;; 17. Importing the prelude directly is forbidden even for a valid [M] theorem.
+         (imp-path (cat dir "/st_import.lean"))
+         (_wi (write-file imp-path (cat "import AlienPrelude\n" mini)))
+         (imp (obligation-hashes-kernel lean imp-path "MlMobileQuantProofs" (list "Mini.goal") dir dir "st_import"))
+         (f17 (expect-reject "handwritten direct import" (cons (car imp) (car (cdr imp))) "forbidden import for MlMobileQuantProofs: AlienPrelude")))
+    (cons (cons 3 f3) (append mutated (list (cons 15 (+ f15 f15b f15c f15d f15e)) (cons 17 f17))))))
+
+;; Test 10: a weaker postcondition of a real contract.
+(def- test-ensures ((lean str) (dir str) (reqs (list ReqEntry))) -> (list (pair i64 i64)) (!io !fs !fs-ro !exec !actors !try)
+  (let* (;; 10. EXACT same-signature, same-requires, same-module Alien contract with ONLY `ensures` weakened!
          (q-src (read-file "bench/verify/ml_mobile/verify_quant.aln"))
          (q-weak (s/replace-all q-src "(<= (+ result kv-row-bytes) region3-bytes)" "(>= result 0)"))
          (q-aln (cat dir "/weak_quant.aln"))
@@ -1016,8 +1272,12 @@
                   (expect-reject "self-test 10 (ensures-only weakening)"
                                  (audit-snapshot lean q-lean wraw "MlMobileQuantTypedExtracted"
                                                  (parse-public-theorems wraw) q-req dir dir "st_weak_ens")
-                                 "obligation-closure SHA-256 mismatch"))))
-         ;; 11. Weakening definitions referenced ONLY after destructuring `let (a, b) := ...` (exact B33 pattern)
+                                 "obligation-closure SHA-256 mismatch")))))
+    (list (cons 10 f10))))
+
+;; Tests 11, 12, 13 and 16: changes that a digest of the obligations must see.
+(def- test-closures ((lean str) (dir str)) -> (list (pair i64 i64)) (!io !fs !fs-ro !exec)
+  (let* (;; 11. Weakening definitions referenced ONLY after destructuring `let (a, b) := ...` (exact B33 pattern)
          ;;     while keeping the theorem compiling MUST change its obligation-closure SHA-256!
          (l1 "namespace LetRef\ndef runA (x : Nat) : Prod Nat Nat := (x + 1, x + 2)\ndef runB (x : Nat) : Prod Nat Nat := (x + 1, x + 2)\ntheorem eq_ab (x : Nat) : let (a1, b1) := runA x; let (a2, b2) := runB x; a1 = a2 /\\ b1 = b2 := And.intro rfl rfl\nend LetRef\n")
          (l2 "namespace LetRef\ndef runA (_x : Nat) : Prod Nat Nat := (0, 0)\ndef runB (_x : Nat) : Prod Nat Nat := (0, 0)\ntheorem eq_ab (x : Nat) : let (a1, b1) := runA x; let (a2, b2) := runB x; a1 = a2 /\\ b1 = b2 := And.intro rfl rfl\nend LetRef\n")
@@ -1054,28 +1314,6 @@
                                    (get-or (cdr (cdr hsp2)) "Sp.goal" ""))))
                 0
                 (progn (print-err "[FAIL] self-test 13: marker-spoofing string froze obligation hash") 1)))
-         ;; 14. Malformed manifest line, duplicate lean_version:, and missing required file must all fail closed!
-         (bad-mf (parse-manifest-strict "lean_version: version 4.36.0, commit abc\nfoo.lean bar.baz 0123 # trailing\n"))
-         (dup-ver (parse-manifest-strict "lean_version: v1\nlean_version: v2\nfoo.lean bar.baz 0123\n"))
-         (vision-row (lambda ((stem str)) -> str
-                       (cat "bench/verify/ml_mobile/" stem ".lean " stem ".axis_taps " (hex-bytes (sha256 stem)) "\n")))
-         (dup-id (parse-manifest-strict (cat "lean_version: v1\n" (vision-row "MlMobileVisionProofs")
-                                           (vision-row "MlMobileVisionTypedProofs"))))
-         (miss-f (missing-manifest-files (manifest-files reqs (map) nil) (list "bench/verify/ml_mobile/MlMobileQuantProofs.lean")))
-         (f14 (if (and (not (car bad-mf)) (not (car dup-ver)) (not (null miss-f)) (not (car dup-id))
-                       (s/contains (car (cdr dup-id)) "duplicate manifest entry")) 0
-                (progn (print-err "[FAIL] self-test 14: invalid manifest accepted") 1)))
-         ;; 15. Glued `#print axioms foo/-` polarity-swap + `sorry` bypass MUST be rejected fail-closed!
-         (pol-src (cat "namespace Mini\nstructure S where\n  ok : Prop\ndef helper (x : S) : Prop := x.ok\n"
-                       "#print axioms helper/-\ntheorem goal : True := trivial\n"
-                       "def _s : String := \"-/ def _q : String := \" /- \"\n"
-                       "theorem goal (x : S) (h : helper x) : x.ok := sorry\n-- -/\nend Mini\n"))
-         (pol-p (cat dir "/st_pol.lean"))
-         (_wpol (write-file pol-p pol-src))
-         (pol-st (strip-print-axioms pol-src))
-         (pol-aud (audit-snapshot lean pol-p pol-src "Mini" (parse-public-theorems pol-src) req0 dir dir "st_pol"))
-         (f15 (if (and (fx= (cdr pol-st) 0) (not (car pol-aud))) 0
-                (progn (print-err "[FAIL] self-test 15: glued '#print axioms foo/-' polarity-swap bypass was not rejected") 1)))
          ;; 16. Deep nested term (beyond default pp.maxSteps=5000) must hash WITHOUT ellipsis truncation and distinguish changes!
          (dp1 (deep-term-src "1"))
          (dp2 (deep-term-src "2"))
@@ -1087,21 +1325,33 @@
                        (not (equal (get-or (cdr (cdr hdp1)) "Deep.goal" "")
                                    (get-or (cdr (cdr hdp2)) "Deep.goal" ""))))
                 0
-                (progn (print-err "[FAIL] self-test 16: deep term truncated or collided in obligation hash") 1)))
-         ;; 17. Importing the prelude directly is forbidden even for a valid [M] theorem.
-         (imp-path (cat dir "/st_import.lean"))
-         (_wi (write-file imp-path (cat "import AlienPrelude\n" mini)))
-         (imp (obligation-hashes-kernel lean imp-path "MlMobileQuantProofs" (list "Mini.goal") dir dir "st_import"))
-         (f17 (expect-reject "handwritten direct import" (cons (car imp) (car (cdr imp))) "forbidden import for MlMobileQuantProofs: AlienPrelude"))
-         ;; 18. Reject typed support drift and require an imported class change to alter an obligation digest.
-         (f18 (test-imported-model lean dir snaps reqs))
-         (prior (fx+ (fx+ (fx+ f1 f2) (fx+ f3 mini-failures))
-                     (fx+ (fx+ f10 (fx+ f11 f12)) (fx+ (fx+ f13 f14) (fx+ f15 f16)))))
-         (bad (fx+ prior (fx+ f17 f18))))
-    (if (fx= bad 0)
-      (print "[PASS] check_manifest self-test: all 18 Section 10.1 positive, negative, lexer, and bypass fixtures passed")
-      nil)
-    bad))
+                (progn (print-err "[FAIL] self-test 16: deep term truncated or collided in obligation hash") 1))))
+    (list (cons 11 f11) (cons 12 f12) (cons 13 f13) (cons 16 f16))))
+
+;; Names of the self-test parts, in the order of their output.
+(def- self-test-parts () -> (list str) (list "parsers" "mini" "ensures" "closures" "prelude"))
+
+;; Run one part and print a line for each test that passed. quant is the snapshot of the first extracted contract.
+(def- run-self-test-part ((part str) (lean str) (dir str) (quant str) (reqs (list ReqEntry))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (report-tests
+    (cond
+      ((equal part "parsers") (test-parsers dir reqs))
+      ((equal part "mini") (test-mini lean dir))
+      ((equal part "ensures") (test-ensures lean dir reqs))
+      ((equal part "closures") (test-closures lean dir))
+      ;; 18. Reject typed support drift and require an imported class change to alter an obligation digest.
+      ((equal part "prelude") (list (cons 18 (test-imported-model lean dir quant reqs))))
+      (t (print-err (cat "[FAIL] unknown self-test part " part)) (list (cons 0 1))))))
+
+;; The line that proves self-test n passed.
+(def- test-line ((n i64)) -> str (cat "[PASS] check_manifest self-test " (str n)))
+
+;; Print the line of each test without failures; return the number of failures.
+(def- report-tests ((ts (list (pair i64 i64)))) -> i64 !io
+  (if (null ts)
+    0
+    (let* ((bad (cdr (car ts))) (_ (if (fx= bad 0) (print (test-line (car (car ts)))) nil)))
+      (fx+ bad (report-tests (cdr ts))))))
 
 ;; Build a deep nested Nat expression (`+ 1` repeated 120 times around `tail`) to verify zero `pp.maxSteps` truncation.
 (def- deep-term-src ((tail str)) -> str
@@ -1127,53 +1377,212 @@
     (if (> (len (at r 1)) 0) (print (s/trim-right (at r 1))) nil)
     (if (> (len (at r 2)) 0) (print-err (s/trim-right (at r 2))) nil)
     (if (and (= (at r 0) 0)
-             (or (s/contains (at r 1) "[PASS] vision native replay:")
-                 (and (null (replay-args)) (s/contains (at r 1) "[SKIP] vision native replay:")))) 0 1)))
+             (equal (unprinted (list (vision-mark (not (null (replay-args))))) (s/split-lines (at r 1))) "")) 0 1)))
+
+;; A mark is #(about line other), for a line that a job must print exactly once. Only one line of the output may contain
+;; about, and it must be line or, unless other is "", other. If other ends in a colon, a reason must follow it.
+
+;; The replay after the Vision audit prints its pass line, or a skip with its reason unless the replay is required.
+(def- vision-mark ((required bool)) -> (vec str)
+  (vec "] vision native replay" "[PASS] vision native replay: seven leaves, 30 mutants killed, clean replay restored"
+       (if required "" "[SKIP] vision native replay:")))
+
+;; The vector replay prints its pass line, which may lack the native I8MM paths unless they are required.
+(def- vector-mark ((required bool)) -> (vec str)
+  (vec "differential guards per view" (cat (replay-mark) (i8mm-mark)) (if required "" (replay-mark))))
+
+;; The marks of every replay that a full gate has to run, whatever is in its list of jobs.
+(def- expected-replays ((vision bool) (vectors bool)) -> (list (vec str)) (list (vision-mark vision) (vector-mark vectors)))
+
+;; The line that proves the audit of one file with n theorems passed.
+(def- audit-line ((canon-file str) (n i64)) -> str
+  (cat "[PASS] " canon-file ": " (str n) " public theorems audited, " (str n) (closures-verified)))
+
+;; How every audit line ends, after its number of closures.
+(def- closures-verified () -> str " pinned obligation closures verified")
+
+;; Lines that the audit worker of one file with n theorems must print.
+(def- audit-marks ((canon-file str) (n i64) (required bool)) -> (list (vec str))
+  (cons (vec (cat "] " canon-file) (audit-line canon-file n) "")
+        (if (equal (mod-name-of canon-file) "MlMobileVisionTypedProofs") (list (vision-mark required)) nil)))
 
 ;; Audit one already-snapshotted file `snap-path` with canonical path `canon-file`; returns 0 on pass, 1 on fail.
 (def- audit-one-snapshot ((lean str) (snap-path str) (canon-file str) (reqs (list ReqEntry)) (dir str) (pdir str) (tag str))
-  -> i64 (!io !fs !fs-ro !exec)
+  -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((raw (read-file snap-path))
          (names (parse-public-theorems raw))
          (f-reqs (reqs-for-file canon-file reqs))
-         (res (if (fx= (len names) (len f-reqs))
-                (audit-snapshot lean snap-path raw (mod-name-of canon-file) names f-reqs dir pdir tag)
-                (cons nil "public theorem count differs from manifest"))))
+         (res (cond
+                ((null f-reqs) (cons nil "no obligations in the manifest"))
+                ((fx= (len names) (len f-reqs))
+                 (audit-snapshot lean snap-path raw (mod-name-of canon-file) names f-reqs dir pdir tag))
+                (t (cons nil "public theorem count differs from manifest")))))
     (if (car res)
-      (progn (print (cat "[PASS] " canon-file ": " (str (len names)) " public theorems audited, "
-                         (str (len f-reqs)) " pinned obligation closures verified"))
+      (progn (print (audit-line canon-file (len f-reqs)))
              (if (equal (mod-name-of canon-file) "MlMobileVisionTypedProofs") (replay-vision lean pdir) 0))
       (progn (print-err (cat "[FAIL] " (cat canon-file (cat ": " (cdr res)))))
              1))))
 
-;; Build parallel worker specs `#(id argv env dir timeout)` passing private snapshot paths (zero TOCTOU).
-(def- parallel-audit-specs ((lean str) (manifest-snap str) (files (list str)) (snaps (map str str)) (pdir str) (idx i64))
+;; Command of a worker over the parent's private snapshots (zero TOCTOU).
+(def- worker-cmd ((lean str) (manifest-snap str) (pdir str) (wide bool) (rest (list str))) -> (list str)
+  (append (list "build/alien-run" "--lib-dir" "lib" "bench/verify/ml_mobile/check_manifest.aln"
+                "--manifest" manifest-snap "--lean" lean "--prelude-dir" pdir)
+          (append (if wide (list "--wide") nil) rest)))
+
+;; One audit job for each file. A job is #(id marks argv), with an id for its result and the marks of the lines it must
+;; print when it passes.
+(def- audit-jobs ((lean str) (manifest-snap str) (files (list str)) (snaps (map str str)) (reqs (list ReqEntry)) (pdir str) (wide bool) (idx i64))
   -> (list (vec any)) !io
   (if (null files)
     nil
     (let* ((f (car files)) (sp (get-or snaps f f)) (tag (cat "snap_" (str idx)))
-           (cmd (list "build/alien-run" "--lib-dir" "lib" "bench/verify/ml_mobile/check_manifest.aln"
-                      "--manifest" manifest-snap "--lean" lean "--prelude-dir" pdir
-                      "--audit-one" f "--snap" sp "--tag" tag)))
-      (cons (vec f (append cmd (replay-args)) nil nil nil)
-            (parallel-audit-specs lean manifest-snap (cdr files) snaps pdir (fx+ idx 1))))))
+           (args (append (list "--audit-one" f "--snap" sp "--tag" tag) (replay-args))))
+      (cons (vec f (audit-marks f (len (reqs-for-file f reqs)) (not (null (replay-args))))
+                 (worker-cmd lean manifest-snap pdir wide args))
+            (audit-jobs lean manifest-snap (cdr files) snaps reqs pdir wide (fx+ idx 1))))))
 
-;; Preserve worker output and report failures separately from optional skips.
-(def- report-parallel-results ((rs (list (vec any)))) -> (pair i64 bool) !io
-  (if (null rs)
-    (cons 0 nil)
-    (let* ((r (car rs)) (rc (at r 1)) (so (at r 2)) (se (at r 3)))
-      (if (fx> (len so) 0) (print (s/trim-right so)) nil)
-      (if (fx> (len se) 0) (print-err (s/trim-right se)) nil)
-      (let ((rest (report-parallel-results (cdr rs))))
-        (cons (fx+ (if (fx= rc 0) 0 1) (car rest))
-              (or (cdr rest) (s/contains so "[SKIP]") (s/contains se "[SKIP]")))))))
+;; One job for each self-test part. report-self-tests checks the lines of the tests over all of them.
+(def- self-test-jobs ((lean str) (manifest-snap str) (parts (list str)) (snaps (map str str)) (pdir str) (wide bool)) -> (list (vec any))
+  (if (null parts)
+    nil
+    (let ((quant (get-or snaps (cadr (car (contract-pairs))) "")))
+      (cons (vec (cat "self-test part " (car parts)) nil
+                 (worker-cmd lean manifest-snap pdir wide (list "--self-test-part" (car parts) "--snap" quant)))
+            (self-test-jobs lean manifest-snap (cdr parts) snaps pdir wide)))))
 
-;; Verify all `files` in parallel using up to `jobs` workers over their parent-taken private snapshots.
-(def- verify-files-parallel ((lean str) (manifest-snap str) (files (list str)) (snaps (map str str)) (pdir str) (jobs i64))
-  -> (pair i64 bool) (!io !fs-ro !exec !actors !try)
-  (let ((specs (parallel-audit-specs lean manifest-snap files snaps pdir 0)))
-    (report-parallel-results (sh/run-parallel jobs specs))))
+;; The job that replays the live vectors in both views.
+(def- replay-job ((lean str) (manifest-snap str) (snaps (map str str)) (pdir str) (required bool)) -> (vec any)
+  (vec "vector replay" (list (vector-mark required))
+       (worker-cmd lean manifest-snap pdir nil
+         (append (list "--replay-vectors" "--snap" (get-or snaps "bench/verify/ml_mobile/MlMobilePlanProofs.lean" ""))
+                 (if required (list "--require-native") nil)))))
+
+;; Specs `#(id argv env dir timeout)` of sh/run-parallel.
+(def- job-specs ((jobs (list (vec any)))) -> (list (vec any))
+  (if (null jobs) nil (cons (vec (at (car jobs) 0) (at (car jobs) 2) nil nil nil) (job-specs (cdr jobs)))))
+
+;; Run every job with at most n workers and return the results in order. The last jobs start first, since the proof
+;; audits near the end of the list are the longest.
+(def- run-jobs ((jobs (list (vec any))) (n i64)) -> (list (vec any)) (!io !fs-ro !exec !actors !try)
+  (reverse (sh/run-parallel n (reverse (job-specs jobs)))))
+
+;; Lines of ls that contain about.
+(def- lines-about ((about str) (ls (list str))) -> (list str)
+  (cond
+    ((null ls) nil)
+    ((s/contains (car ls) about) (cons (car ls) (lines-about about (cdr ls))))
+    (t (lines-about about (cdr ls)))))
+
+;; True when ln is the line of mark or its other line, with a reason where that needs one.
+(def- mark-line-p ((ln str) (mark (vec str))) -> bool
+  (let ((other (at mark 2)))
+    (cond
+      ((equal ln (at mark 1)) t)
+      ((equal other "") nil)
+      ((s/ends-with other ":")
+       (and (s/starts-with ln (cat other " ")) (not (equal (s/trim (sub ln (len other) (len ln))) ""))))
+      (t (equal ln other)))))
+
+;; Line of the first mark that ls does not meet exactly once, or "".
+(def- unprinted ((marks (list (vec str))) (ls (list str))) -> str
+  (if (null marks)
+    ""
+    (let ((found (lines-about (at (car marks) 0) ls)))
+      (if (and (fx= (len found) 1) (mark-line-p (car found) (car marks))) (unprinted (cdr marks) ls) (at (car marks) 1)))))
+
+;; True when some mark was not met by its own line, so that the job skipped something.
+(def- reduced-p ((marks (list (vec str))) (ls (list str))) -> bool
+  (cond ((null marks) nil) ((str-member-p (at (car marks) 1) ls) (reduced-p (cdr marks) ls)) (t t)))
+
+;; Why the result r does not prove that job passed, or "".
+(def- job-error ((job (vec any)) (r (vec any))) -> str
+  (let ((lost (unprinted (at job 1) (s/split-lines (at r 2)))))
+    (cond
+      ((not (equal (at r 0) (at job 0))) (cat "no result for " (at job 0)))
+      ((not (fx= (at r 1) 0)) (cat (at job 0) " exited with " (str (at r 1))))
+      ((not (equal lost "")) (cat (at job 0) " exited with 0 without printing once: " lost))
+      (t ""))))
+
+;; Print the output of each job and return (failures . skipped).
+(def- report-jobs ((jobs (list (vec any))) (rs (list (vec any)))) -> (pair i64 bool) !io
+  (cond
+    ((and (null jobs) (null rs)) (cons 0 nil))
+    ((or (null jobs) (null rs)) (print-err "[FAIL] a worker returned no result") (cons 1 nil))
+    (t (let* ((r (car rs)) (so (at r 2)) (se (at r 3)) (why (job-error (car jobs) r))
+              (_o (if (fx> (len so) 0) (print (s/trim-right so)) nil))
+              (_e (if (fx> (len se) 0) (print-err (s/trim-right se)) nil))
+              (_w (if (equal why "") nil (print-err (cat "[FAIL] worker: " why))))
+              (rest (report-jobs (cdr jobs) (cdr rs)))
+              (out (cat so se)))
+         (cons (fx+ (if (equal why "") 0 1) (car rest))
+               (or (cdr rest) (s/contains out "[SKIP]") (s/contains out "[PASS-WITH-SKIPS]")
+                   (reduced-p (at (car jobs) 1) (s/split-lines so))))))))
+
+;; Lines printed by all jobs.
+(def- output-lines ((rs (list (vec any)))) -> (list str)
+  (if (null rs) nil (append (s/split-lines (at (car rs) 2)) (output-lines (cdr rs)))))
+
+;; Number of lines equal to x.
+(def- count-line ((x str) (ls (list str))) -> i64
+  (if (null ls) 0 (fx+ (if (equal x (car ls)) 1 0) (count-line x (cdr ls)))))
+
+;; Audit lines among the lines of the workers.
+(def- audit-lines ((ls (list str))) -> (list str)
+  (cond
+    ((null ls) nil)
+    ((and (s/starts-with (car ls) "[PASS] ") (s/ends-with (car ls) (closures-verified))) (cons (car ls) (audit-lines (cdr ls))))
+    (t (audit-lines (cdr ls)))))
+
+;; The audit line of each file, with the number of its obligations in the manifest.
+(def- expected-audits ((files (list str)) (reqs (list ReqEntry))) -> (list str)
+  (if (null files)
+    nil
+    (cons (audit-line (car files) (len (reqs-for-file (car files) reqs))) (expected-audits (cdr files) reqs))))
+
+;; Sum of the closures that audit lines report.
+(def- closure-sum ((audits (list str))) -> i64
+  (if (null audits)
+    0
+    (let* ((ln (car audits)) (e (fx- (len ln) (len (closures-verified)))))
+      (fx+ (parse-uint (sub ln (fx+ (last-space ln (fx- e 1)) 1) e) 0 0) (closure-sum (cdr audits))))))
+
+;; First of xs that is not in ls exactly once, or "".
+(def- not-once ((xs (list str)) (ls (list str))) -> str
+  (cond ((null xs) "") ((fx= (count-line (car xs) ls) 1) (not-once (cdr xs) ls)) (t (car xs))))
+
+;; Why the audit lines of the workers do not cover the manifest, or "". Each file needs its line once, with nothing else.
+(def- audits-error ((reqs (list ReqEntry)) (audits (list str))) -> str
+  (let* ((want (expected-audits (manifest-files reqs (map) nil) reqs)) (lost (not-once want audits)))
+    (cond
+      ((not (equal lost "")) (cat "the workers did not report once: " lost))
+      ((not (fx= (len audits) (len want))) (cat "the workers audited " (str (len audits)) " files, not " (str (len want))))
+      ((not (fx= (closure-sum audits) (len reqs)))
+       (cat "the workers verified " (str (closure-sum audits)) " obligations, not " (str (len reqs))))
+      (t ""))))
+
+;; Why the lines of the workers do not prove both replays of a full gate, or "". Each needs its line once.
+(def- replays-error ((vision bool) (vectors bool) (ls (list str))) -> str
+  (let ((lost (unprinted (expected-replays vision vectors) ls)))
+    (if (equal lost "") "" (cat "the workers did not report this replay once: " lost))))
+
+;; Count self-tests n to 18 that did not report success exactly once.
+(def- unproved-tests ((n i64) (ls (list str))) -> i64 !io
+  (if (fx> n 18)
+    0
+    (let ((here (if (fx= (count-line (test-line n) ls) 1) 0
+                  (progn (print-err (cat "[FAIL] check_manifest self-test " (str n) " did not report success once")) 1))))
+      (fx+ here (unproved-tests (fx+ n 1) ls)))))
+
+;; Report the self-test workers and require each of the 18 tests to have passed; return (failures . skipped).
+(def- report-self-tests ((jobs (list (vec any))) (rs (list (vec any)))) -> (pair i64 bool) !io
+  (let* ((r (report-jobs jobs rs)) (tot (fx+ (car r) (unproved-tests 1 (output-lines rs)))))
+    (if (fx= tot 0)
+      (print (cat (pass-mark (cdr r)) " check_manifest self-test: all 18 Section 10.1 positive, negative, lexer, and bypass fixtures passed"))
+      nil)
+    (cons tot (cdr r))))
+
+;; Verdict of a pass, which has to show a skip.
+(def- pass-mark ((skipped bool)) -> str (if skipped "[PASS-WITH-SKIPS]" "[PASS]"))
 
 ;; ---- CLI parsing & entry point ----
 
@@ -1188,29 +1597,65 @@
     ((equal (car args) flag) (cadr args))
     (t (opt-val (cdr args) flag def))))
 
-;; Collect positional file arguments.
+;; Options that take a value.
+(def- value-options () -> (list str)
+  (list "--manifest" "--lean" "--jobs" "--audit-one" "--snap" "--tag" "--prelude-dir" "--self-test-part"))
+
+;; Options without a value. --wide is for the workers.
+(def- flag-options () -> (list str)
+  (list "--require-replay" "--require-native" "--print-hashes" "--self-test" "--replay-vectors" "--wide"))
+
+;; Collect positional file arguments. syntax-error has checked the options.
 (def- pos-args ((args (list str))) -> (list str)
   (cond
     ((null args) nil)
-    ((or (equal (car args) "--manifest") (equal (car args) "--lean") (equal (car args) "--jobs")
-         (equal (car args) "--audit-one") (equal (car args) "--snap") (equal (car args) "--tag")
-         (equal (car args) "--prelude-dir"))
-     (pos-args (if (null (cdr args)) nil (cdr (cdr args)))))
-    ((s/starts-with (car args) "--") (pos-args (cdr args)))
+    ((str-member-p (car args) (value-options)) (pos-args (cdr (cdr args))))
+    ((str-member-p (car args) (flag-options)) (pos-args (cdr args)))
     (t (cons (car args) (pos-args (cdr args))))))
 
+;; Why args is not a list of known options, each given once and with its value, and file names, or "".
+(def- syntax-error ((args (list str)) (seen (list str))) -> str
+  (if (null args)
+    ""
+    (let* ((a (car args)) (rest (cdr args)) (valued (str-member-p a (value-options))))
+      (cond
+        ((str-member-p a seen) (cat a " is given twice"))
+        ((and valued (or (null rest) (equal (car rest) "") (s/starts-with (car rest) "--"))) (cat a " needs a value"))
+        (valued (syntax-error (cdr rest) (cons a seen)))
+        ((str-member-p a (flag-options)) (syntax-error rest (cons a seen)))
+        ((or (equal a "") (s/starts-with a "-")) (cat "unknown option '" a "'"))
+        (t (syntax-error rest seen))))))
+
 ;; Both views live in the same freshness-checked typed module. Do not re-read the production files.
-(def- replay-module ((lean str) (dir str) (mod str)) -> (pair bool str) (!fs !fs-ro !exec)
-  (write-file (cat dir "/" mod ".lean") (read-file (cat dir "/ext_" mod ".lean")))
+(def- replay-module ((lean str) (dir str) (src-dir str) (mod str)) -> (pair bool str) (!fs !fs-ro !exec)
+  (write-file (cat dir "/" mod ".lean") (read-file (cat src-dir "/ext_" mod ".lean")))
   (compile-snapshot lean dir mod))
 
-;; Replay identical operands in both views. Return (failures . native-skipped) so skips cannot hide failures.
-(def- replay-vectors ((lean str) (dir str) (required bool) (snaps (map str str)))
-  -> (pair i64 bool) (!io !fs !fs-ro !exec)
-  (let* ((q (replay-module lean dir "MlMobileQuantTypedExtracted"))
-         (l (replay-module lean dir "MlMobileLayoutTypedExtracted"))
-         (p (replay-module lean dir "MlMobilePlanTypedExtracted"))
-         (src (get snaps "bench/verify/ml_mobile/MlMobilePlanProofs.lean"))
+;; The line that proves the replay passed without the native I8MM paths.
+(def- replay-mark () -> str "[PASS] 196 differential guards per view (Int and Int64)")
+
+;; Rest of that line when the native I8MM paths ran too.
+(def- i8mm-mark () -> str " + 2 measured I8MM paths")
+
+;; Replay identical operands in both views, with the extractions that the parent checked in src-dir and its snapshot src of
+;; the plan proofs. Return the failure count; report-jobs sees a skip in the output, so skips cannot hide failures.
+(def- replay-vectors ((lean str) (dir str) (required bool) (src-dir str) (src str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((lost (missing-file (list (cat src-dir "/ext_MlMobileQuantTypedExtracted.lean")
+                                  (cat src-dir "/ext_MlMobileLayoutTypedExtracted.lean")
+                                  (cat src-dir "/ext_MlMobilePlanTypedExtracted.lean") src))))
+    (if (equal lost "")
+      (replay-checked lean dir required src-dir src)
+      (progn (print-err (cat "[FAIL] --replay-vectors: no such file: " lost)) 1))))
+
+;; First path that is not a regular file, or "".
+(def- missing-file ((ps (list str))) -> str !fs-ro
+  (cond ((null ps) "") ((sh/file-p (car ps)) (missing-file (cdr ps))) (t (car ps))))
+
+;; The replay, once its inputs are known to exist.
+(def- replay-checked ((lean str) (dir str) (required bool) (src-dir str) (src str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((q (replay-module lean dir src-dir "MlMobileQuantTypedExtracted"))
+         (l (replay-module lean dir src-dir "MlMobileLayoutTypedExtracted"))
+         (p (replay-module lean dir src-dir "MlMobilePlanTypedExtracted"))
          (_ (write-file (cat dir "/MlMobilePlanProofs.lean") (read-file src)))
          (proof (compile-snapshot lean dir "MlMobilePlanProofs"))
          (cmd (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "bench/verify"
@@ -1222,113 +1667,180 @@
     (if skipped (print-err (at r 2)) nil)
     (cond
       ((not (and (car q) (car l) (car p) (car proof)))
-       (print-err (cat "[FAIL] replay imports: " (cdr q) (cdr l) (cdr p) (cdr proof))) (cons 1 nil))
-      ((and required skipped) (print-err "[FAIL] required native replay skipped") (cons 1 nil))
+       (print-err (cat "[FAIL] replay imports: " (cdr q) (cdr l) (cdr p) (cdr proof))) 1)
+      ((and required skipped) (print-err "[FAIL] required native replay skipped") 1)
       ((or (not (fx= (at r 0) 0)) (fx< start 0) (fx<= end start)
            (not (fx= (len (s/split-str (sub guards start end) "#guard ")) 197))
            (not (fx= (len (s/split-str guards "#guard ml_mobile_verify_quant_kv_row_index_bound_typed ")) 13))
            (not (fx= (len (s/split-str guards "#guard ml_mobile_verify_layout_scale_index_bound_typed ")) 7))
            (not (fx= (len (s/split-str guards "#guard ml_mobile_verify_plan_scratch_fits_typed ")) 4))
            (and (not skipped) (not (fx= (len (s/split-str guards "#guard i8mmPathStack ")) 3))))
-       (print-err (cat "[FAIL] missing or incomplete live replay corpus: " (at r 2))) (cons 1 nil))
+       (print-err (cat "[FAIL] missing or incomplete live replay corpus: " (at r 2))) 1)
       (t (let* ((body (sub guards start end))
                 (qualified (s/replace-all body "#guard ml_mobile_verify_" "#guard AlienNative.ml_mobile_verify_"))
                 (native (s/replace-all qualified "_typed " " ")))
            (write-file (cat dir "/Replay.lean") (cat guards "\n" native))
-           (let ((checked (compile-snapshot lean dir "Replay")))
+           (let ((checked (compile-gated lean dir dir "Replay")))
              (if (car checked)
-               (progn (print (cat "[PASS] 196 differential guards per view (Int and Int64)"
-                                  (if skipped "" " + 2 measured I8MM paths"))) (cons 0 skipped))
-               (progn (print-err (cat "[FAIL] " (cdr checked))) (cons 1 nil)))))))))
+               (progn (print (cat (replay-mark) (if skipped "" (i8mm-mark)))) 0)
+               (progn (print-err (cat "[FAIL] " (cdr checked))) 1))))))))
 
-;; Parse jobs cap (clamped to [1, 4]).
-(def- parse-jobs ((raw str)) -> i64
-  (let ((v (parse-uint raw 0 0)))
-    (cond ((fx<= v 0) 4) ((fx> v 4) 4) (t v))))
+;; Worker count: the setting, or a quarter of the CPUs and at least 2 without one. Never above 16 or the CPU count.
+(def- job-count ((raw str) (cpus i64)) -> i64
+  (let* ((n (cond ((not (equal raw "")) (parse-uint raw 0 0)) ((fx< cpus 8) 2) (t (fxshr cpus 2))))
+         (cap (if (fx> cpus 16) 16 cpus))
+         (k (if (fx> n cap) cap n)))
+    (if (fx< k 1) 1 k)))
+
+;; Number of the flags in args.
+(def- count-flags ((args (list str)) (flags (list str))) -> i64
+  (if (null flags) 0 (fx+ (if (has-flag args (car flags)) 1 0) (count-flags args (cdr flags)))))
+
+;; First string that is not empty, or "".
+(def- first-set ((xs (list str))) -> str
+  (cond ((null xs) "") ((equal (car xs) "") (first-set (cdr xs))) (t (car xs))))
+
+;; First worker-count setting that is neither empty nor a whole number from 1, or "".
+(def- bad-setting ((xs (list str))) -> str
+  (cond
+    ((null xs) "")
+    ((and (not (equal (car xs) "")) (fx< (parse-uint (car xs) 0 0) 1)) (car xs))
+    (t (bad-setting (cdr xs)))))
+
+;; Why the options or the worker-count settings are not valid, or "". A setting that another one overrides counts too, since
+;; the workers inherit it. Only workers may name their prelude directory: the other modes answer for the tracked preludes,
+;; and another copy would hide a change to them.
+(def- option-error ((args (list str)) (settings (list str))) -> str
+  (let* ((workers (count-flags args (list "--audit-one" "--self-test-part" "--replay-vectors")))
+         (syntax (syntax-error args nil)) (setting (bad-setting settings)))
+    (cond
+      ((not (equal syntax "")) syntax)
+      ((and (fx= workers 0) (has-flag args "--prelude-dir"))
+       "--prelude-dir is only for --audit-one, --self-test-part and --replay-vectors; this mode checks the tracked preludes")
+      ((fx> (fx+ workers (count-flags args (list "--self-test" "--print-hashes"))) 1)
+       "use only one of --self-test, --print-hashes, --audit-one, --self-test-part and --replay-vectors")
+      ((and (or (fx> workers 0) (has-flag args "--self-test")) (not (null (pos-args args))))
+       (cat "this mode takes no FILE, got '" (car (pos-args args)) "'"))
+      ((and (has-flag args "--replay-vectors") (or (not (has-flag args "--prelude-dir")) (not (has-flag args "--snap"))))
+       "usage: --replay-vectors --prelude-dir DIR --snap FILE, with the checked extractions in DIR and the plan proofs in FILE")
+      ((not (equal setting "")) (cat "worker count must be a whole number from 1 to 999999999999999999, got '" setting "'"))
+      (t ""))))
+
+;; Files whose obligations the mode of args answers for. The manifest must have some for each of them, or the mode would
+;; pass without a check.
+(def- answered-files ((args (list str)) (files (list str))) -> (list str)
+  (cond
+    ((has-flag args "--audit-one") (list (canon-path (opt-val args "--audit-one" ""))))
+    ((fx> (count-flags args (list "--self-test" "--self-test-part" "--replay-vectors")) 0) nil)
+    (t files)))
+
+;; First n elements of xs, and the rest.
+(def- split-n ((n i64) (xs (list (vec any))) (acc (list (vec any)))) -> (pair (list (vec any)) (list (vec any)))
+  (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (split-n (fx- n 1) (cdr xs) (cons (car xs) acc))))
+
+;; Audit, self-test and replay with one pool of workers; return #(failures skipped files obligations), the last two counted
+;; from the audit lines. The lines must also prove both replays. After extraction drift only the self-tests run. A skipped audit also fails under --require-replay.
+(def- run-gate ((lean str) (dir str) (mf-snap str) (files (list str)) (snaps (map str str)) (reqs (list ReqEntry)) (d-bad i64) (jobs i64) (wide bool) (required bool))
+  -> (vec any) (!io !fs-ro !exec !actors !try)
+  (let* ((fresh (fx= d-bad 0))
+         (a-jobs (if fresh (audit-jobs lean mf-snap files snaps reqs dir wide 0) nil))
+         (t-jobs (self-test-jobs lean mf-snap (self-test-parts) snaps dir wide))
+         (r-jobs (if fresh (list (replay-job lean mf-snap snaps dir required)) nil))
+         (rs (run-jobs (append a-jobs (append t-jobs r-jobs)) jobs))
+         (a-rest (split-n (len a-jobs) rs nil))
+         (t-rest (split-n (len t-jobs) (cdr a-rest) nil))
+         (audit (report-jobs a-jobs (car a-rest)))
+         (audits (audit-lines (output-lines (car a-rest))))
+         (why (if fresh (audits-error reqs audits) ""))
+         (_w (if (equal why "") nil (print-err (cat "[FAIL] " why))))
+         (tests (report-self-tests t-jobs (car t-rest)))
+         (replay (report-jobs r-jobs (cdr t-rest)))
+         (why-r (if fresh (replays-error (not (null (replay-args))) required (output-lines rs)) ""))
+         (_wr (if (equal why-r "") nil (print-err (cat "[FAIL] " why-r)))))
+    (vec (+ d-bad (car audit) (if (equal why "") 0 1) (if (equal why-r "") 0 1) (car tests) (car replay) (if (and (cdr audit) (replay-args)) 1 0))
+         (or (cdr audit) (cdr tests) (cdr replay)) (len audits) (closure-sum audits))))
 
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
-         (manifest (opt-val args "--manifest" "bench/verify/ml_mobile/theorems.txt"))
+         (settings (list (opt-val args "--jobs" "") (sh/getenv-or "MLM_TEST_JOBS" "") (sh/getenv-or "VERIFY_JOBS" "")))
+         (bad (option-error args settings))
          (lean-opt (opt-val args "--lean" ""))
-         (lean (if (fx> (len lean-opt) 0) lean-opt (sh/find-lean)))
+         (lean (if (fx> (len lean-opt) 0) lean-opt (sh/find-lean))))
+    (cond
+      ((not (equal bad "")) (print-err (cat "[FAIL] verify-ml-mobile: " bad)) 1)
+      ((null lean) (print-err "[FAIL] verify-ml-mobile: lean not found (fail closed per Section 10.1)") 1)
+      ;; The directory goes away even when an input cannot be read.
+      (t (sh/with-temp-dir "mlm-verify" (lambda ((dir str)) -> i64 (run-mode args lean dir (first-set settings))))))))
+
+;; Run the mode that args select in the private directory dir and return the exit code.
+(def- run-mode ((args (list str)) (lean str) (dir str) (jobs-opt str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((manifest (opt-val args "--manifest" "bench/verify/ml_mobile/theorems.txt"))
          (audit-one (opt-val args "--audit-one" ""))
          (snap-opt (opt-val args "--snap" ""))
-         (pdir-opt (opt-val args "--prelude-dir" ""))
          (tag (opt-val args "--tag" "snap_0"))
-         (jobs (parse-jobs (opt-val args "--jobs" (sh/getenv-or "VERIFY_JOBS" "2"))))
+         (part (opt-val args "--self-test-part" ""))
+         (replay-w (has-flag args "--replay-vectors"))
+         (cpus (sh/nproc))
+         (jobs (job-count jobs-opt cpus))
+         (wide (fx>= cpus (fx* 3 jobs)))
          (print-h (has-flag args "--print-hashes"))
-         (self-t (has-flag args "--self-test"))
          (pos (pos-args args))
-         (files (canon-files (if (null pos) (default-files) pos) (map) nil)))
-    (if (null lean)
-      (progn (print-err "[FAIL] verify-ml-mobile: lean not found (fail closed per Section 10.1)") 1)
-      (let* ((v-res (sh/exec-cmd (list lean "--version") ""))
-             (got-ver (portable-lean-ver (at v-res 1)))
-             (dir (sh/mktemp-dir "mlm-verify"))
-             (mf-raw (read-file manifest))
-             (mf-parsed (parse-manifest-strict mf-raw)))
-        (cond
-          ((not (fx= (at v-res 0) 0))
-           (print-err "[FAIL] verify-ml-mobile: lean --version failed")
-           (if (null dir) nil (sh/rm-rf dir)) 1)
-          ((null dir) (print-err "[FAIL] verify-ml-mobile: could not create temp dir") 1)
-          ((not (car mf-parsed))
-           (print-err (cat "[FAIL] verify-ml-mobile: " (car (cdr mf-parsed))))
-           (sh/rm-rf dir) 1)
-          (t
-           (let* ((want-ver (portable-lean-ver (car (cdr (cdr mf-parsed)))))
-                  (reqs (cdr (cdr (cdr mf-parsed))))
-                  (mf-snap (cat dir "/manifest.txt"))
-                  (_wm (write-file mf-snap mf-raw))
-                  (worker (fx> (len audit-one) 0))
-                  (source-dir (if (and worker (fx> (len pdir-opt) 0)) pdir-opt "bench/verify"))
-                  (input (if worker (read-file (if (fx> (len snap-opt) 0) snap-opt audit-one)) ""))
-                  (pre-r (prepare-prelude lean dir source-dir (or (not worker) (s/contains input "import")))))
-             (cond
-               ((not (car pre-r)) (print-err (cat "[FAIL] " (cdr pre-r))) (sh/rm-rf dir) 1)
-               (print-h
-                (let* ((snaps (snapshot-inputs files dir 0 (map)))
-                       (rc (progn (print (cat "lean_version: " got-ver))
-                                  (print-hashes-files lean files snaps reqs dir dir 0))))
-                  (sh/rm-rf dir) rc))
-               ((not (equal got-ver want-ver))
-                (print-err (cat "[FAIL] verify-ml-mobile: Lean version mismatch (got '"
-                                (cat got-ver (cat "', pinned '" (cat want-ver "'; re-pin bench/verify/ml_mobile/theorems.txt after review)")))))
-                (sh/rm-rf dir) 1)
-               (worker
-                (let* ((cf (canon-path audit-one))
-                       (sp (cat dir "/input.lean"))
-                       (_ (write-file sp input))
-                       (rc (audit-one-snapshot lean sp cf reqs dir dir tag)))
-                  (sh/rm-rf dir) rc))
-               (self-t
-                (let* ((snaps (snapshot-inputs files dir 0 (map)))
-                       (bad (run-self-test lean dir snaps reqs)))
-                  (sh/rm-rf dir) (if (fx= bad 0) 0 1)))
-               ;; Keep the standalone gate fail-closed if both a theorem and its manifest row disappear.
-               ((not (fx= (len reqs) 132))
-                (print-err (cat "[FAIL] verify-ml-mobile: expected 132 pinned obligations, got " (str (len reqs))))
-                (sh/rm-rf dir) 1)
-               (t
-                (let ((miss-files (missing-manifest-files (manifest-files reqs (map) nil) files)))
-                  (if (not (null miss-files))
-                    (progn (print-err (cat "[FAIL] verify-ml-mobile: required manifest file omitted from audit: " (car miss-files)))
-                           (sh/rm-rf dir) 1)
-                    (let* ((snaps (snapshot-inputs files dir 0 (map)))
-                           (d-bad (check-extraction-drift (contract-pairs) snaps dir))
-                           (audit (if (fx= d-bad 0) (verify-files-parallel lean mf-snap files snaps dir jobs) (cons 0 nil)))
-                           (st-bad (run-self-test lean dir snaps reqs))
-                           (replay (if (fx= d-bad 0)
-                                     (replay-vectors lean dir (has-flag args "--require-native") snaps)
-                                     (cons 0 nil)))
-                           (skipped (or (cdr audit) (cdr replay)))
-                           (tot (+ d-bad (car audit) st-bad (car replay) (if (and (cdr audit) (replay-args)) 1 0))))
-                      (sh/rm-rf dir)
-                      (if (fx= tot 0)
-                        (progn (print (cat (if skipped "[PASS-WITH-SKIPS]" "[PASS]") " verify-ml-mobile: "
-                                           (cat (str (len files))
-                                                (cat " Lean files, "
-                                                     (cat (str (len reqs)) " pinned obligations + extraction drift + 18 self-tests verified")))))
-                               0)
-                        (progn (print-err (cat "[FAIL] verify-ml-mobile: " (cat (str tot) " check(s) failed"))) 1))))))))))))))
+         (files (canon-files (if (null pos) (default-files) pos) (map) nil))
+         (v-res (sh/exec-cmd (list lean "--version") ""))
+         (got-ver (portable-lean-ver (at v-res 1)))
+         (mf-raw (read-file manifest))
+         (mf-parsed (parse-manifest-strict mf-raw))
+         (extra-files (missing-manifest-files (answered-files args files) (manifest-files (cdr (cdr (cdr mf-parsed))) (map) nil))))
+    (cond
+      ((not (fx= (at v-res 0) 0)) (print-err "[FAIL] verify-ml-mobile: lean --version failed") 1)
+      ((not (car mf-parsed)) (print-err (cat "[FAIL] verify-ml-mobile: " (car (cdr mf-parsed)))) 1)
+      ((not (null extra-files))
+       (print-err (cat "[FAIL] verify-ml-mobile: no obligations in the manifest for " (car extra-files))) 1)
+      (t
+       (let* ((want-ver (portable-lean-ver (car (cdr (cdr mf-parsed)))))
+              (reqs (cdr (cdr (cdr mf-parsed))))
+              (mf-snap (cat dir "/manifest.txt"))
+              (_wm (write-file mf-snap mf-raw))
+              (worker (fx> (len audit-one) 0))
+              ;; option-error allows --prelude-dir only in a worker.
+              (source-dir (opt-val args "--prelude-dir" "bench/verify"))
+              (input (if worker (read-file (if (fx> (len snap-opt) 0) snap-opt audit-one)) ""))
+              ;; Only a process that elaborates an import needs compiled preludes. The gate leaves that to its workers.
+              (need-olean (or print-h replay-w (equal part "ensures") (equal part "prelude") (s/contains input "import")))
+              (pre-r (prepare-prelude lean dir source-dir need-olean)))
+         (cond
+           ((not (car pre-r)) (print-err (cat "[FAIL] " (cdr pre-r))) 1)
+           (print-h
+            (print (cat "lean_version: " got-ver))
+            (print-hashes-files lean files (snapshot-inputs files dir 0 (map)) reqs dir dir 0))
+           ((not (equal got-ver want-ver))
+            (print-err (cat "[FAIL] verify-ml-mobile: Lean version mismatch (got '"
+                            (cat got-ver (cat "', pinned '" (cat want-ver "'; re-pin bench/verify/ml_mobile/theorems.txt after review)")))))
+            1)
+           (worker
+            (let* ((sp (cat dir "/input.lean")) (_ (write-file sp input)))
+              (audit-one-snapshot lean sp (canon-path audit-one) reqs dir dir tag)))
+           ((fx> (len part) 0) (if (fx= (run-self-test-part part lean dir snap-opt reqs) 0) 0 1))
+           (replay-w
+            (if (fx= (replay-vectors lean dir (has-flag args "--require-native") source-dir snap-opt) 0) 0 1))
+           ((has-flag args "--self-test")
+            (let ((t-jobs (self-test-jobs lean mf-snap (self-test-parts) (snapshot-inputs files dir 0 (map)) dir wide)))
+              (if (fx= (car (report-self-tests t-jobs (run-jobs t-jobs jobs))) 0) 0 1)))
+           ;; Keep the standalone gate fail-closed if both a theorem and its manifest row disappear.
+           ((not (fx= (len reqs) 132))
+            (print-err (cat "[FAIL] verify-ml-mobile: expected 132 pinned obligations, got " (str (len reqs)))) 1)
+           (t
+            (let ((miss-files (missing-manifest-files (manifest-files reqs (map) nil) files)))
+              (cond
+                ((not (null miss-files))
+                 (print-err (cat "[FAIL] verify-ml-mobile: required manifest file omitted from audit: " (car miss-files))) 1)
+                (t
+                 (let* ((snaps (snapshot-inputs files dir 0 (map)))
+                        (d-bad (check-extraction-drift (contract-pairs) snaps dir))
+                        (gate (run-gate lean dir mf-snap files snaps reqs d-bad jobs wide (has-flag args "--require-native"))))
+                   (if (fx= (at gate 0) 0)
+                     (progn (print (cat (pass-mark (at gate 1)) " verify-ml-mobile: " (str (at gate 2)) " Lean files, " (str (at gate 3))
+                                        " pinned obligations + extraction drift + 18 self-tests verified"))
+                            0)
+                     (progn (print-err (cat "[FAIL] verify-ml-mobile: " (str (at gate 0)) " check(s) failed")) 1)))))))))))))

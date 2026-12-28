@@ -1357,6 +1357,21 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     projection with `per-thread-scratch` and, on supported Linux hosts, with native `ampk_view_scratch` on
     three META prefixes (including an already-aligned 3,072-byte vision request). The manifest runs 18
     self-tests and requires `lean`.
+  - Runs the ten file audits, the self-tests and the replay in parallel worker processes, each with its own build
+    directory, and prints their output in a fixed order. The default is a quarter of the CPUs, at least 2 workers. Set
+    `MLM_TEST_JOBS` or `VERIFY_JOBS` to a whole number from 1 to change it. The gate never runs more than 16 workers or
+    more than there are CPUs, so one CPU gets one worker. An empty variable counts as not set. Any other setting is an
+    error, even when `--jobs` or the other variable overrides it.
+  - Lean elaborates no proof file that the static gate of `run_verify.aln` has not passed, since elaboration runs
+    `#eval` and other commands. This also holds for the replay, the self-tests and `--print-hashes`.
+  - Every audit worker must print its exact result line, and the Vision worker the result line of its native replay too.
+    The gate checks these lines against the files in `theorems.txt` and counts its totals from them. It also needs the
+    result lines of the vision and vector replays, once each, whatever its own list of jobs says. A skip in any worker
+    turns the final `[PASS]` into `[PASS-WITH-SKIPS]`.
+  - Only the worker modes (`--audit-one`, `--self-test-part` and `--replay-vectors`) accept `--prelude-dir`. The full
+    gate, `--self-test` and `--print-hashes` check the tracked preludes, so they refuse it.
+  - A Lean file without obligations in `theorems.txt` is an error in every mode, including `--audit-one` and
+    `--print-hashes`. So are unknown or repeated options and options without their value.
   - [Control vectors](../bench/verify/ml_mobile/control_vectors.aln) compare fresh Lean results with Pure Alien
     on 154 transitions, three traces and 53 boundaries. The native probe checks Whisper, BPE and sampling,
     including byte-boundary suppression and heap ties. The self-test requires 28 native kills, one re-extracted
