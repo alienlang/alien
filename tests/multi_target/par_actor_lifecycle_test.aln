@@ -570,12 +570,13 @@
 ;; Minimal C-ABI caller, part 4: the linker routes pthread_create here. While node-listen starts
 ;; its accept thread, hold it there until another thread has polled (self) 2000 times: first with
 ;; a failing pthread_create, then with a good one while a client already connects and sends. Linux
-;; --lib never sets rt_cli_envp, where node-listen reads its cookie, so the host does.
+;; --lib records no argv, and without one node-listen finds no environment, so the host sets one.
 (def- src-host-d () -> str
   (cat "enum { PASS_THROUGH, FAIL, GOOD, STOP };\n"
        "static _Atomic int mode, held, stop, off_zero; static _Atomic long polls;\n"
        "static pthread_t lister; static const char *cli; static int port;\n"
-       "extern char **environ, **rt_cli_envp;\n"
+       "extern char **rt_cli_argv; extern long rt_cli_argc; static char *no_args[1];\n"
+       "static void use_env(void) { rt_cli_argc = 0; rt_cli_argv = no_args; }\n"
        "int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);\n"
        "int __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), "
        "void *x) {\n"
@@ -600,7 +601,7 @@
        "static int listenrace(void) {\n"
        "  int bad = 0; pthread_t t;\n"
        "  if (alien_lib_init() != 0) return 1;\n"
-       "  self_touch(); rt_cli_envp = environ; lister = pthread_self(); port = 32000 + getpid() % 700;\n"
+       "  self_touch(); use_env(); lister = pthread_self(); port = 32000 + getpid() % 700;\n"
        "  if (pthread_create(&t, 0, poller, 0) != 0) return 2;\n"
        "  while (polls < 10) sched_yield();\n"
        "  mode = FAIL;  /* a taken port fails before pthread_create, so try the next one */\n"
@@ -637,7 +638,7 @@
        "static int stopflood(void) {\n"
        "  char cmd[600]; int port = 32400 + getpid() % 300, up = 0;\n"
        "  if (alien_lib_init() != 0) return 1;\n"
-       "  self_touch(); rt_cli_envp = environ;\n"
+       "  self_touch(); use_env();\n"
        "  for (int i = 0; i < 50 && !up; i++) up = node_up(++port);\n"
        "  snprintf(cmd, sizeof cmd, \"'%s' --call main --args '(%d 2 0 1 4097)' >/dev/null\", "
        "cli, port);\n"
@@ -649,7 +650,7 @@
        "static int stoplisten(void) {\n"
        "  int port = 32700 + getpid() % 300;\n"
        "  if (alien_lib_init() != 0) return 1;\n"
-       "  self_touch(); rt_cli_envp = environ; lister = pthread_self(); mode = STOP;\n"
+       "  self_touch(); use_env(); lister = pthread_self(); mode = STOP;\n"
        "  for (int i = 0; i < 50 && !held; i++) {  /* a taken port ends the actor early */\n"
        "    spawn_listen(port++);\n"
        "    for (int j = 0; j < 200 && !held; j++) usleep(1000);\n  }\n"
@@ -733,7 +734,7 @@
       (run-host-modes exe cli (cdr modes)))))
 
 ;; Build module src as a --lib object, link it with the C caller host and return the program. Extra
-;; link flags ld also make rt_cli_envp and rt_remote_pend visible to the host.
+;; link flags ld also make rt_cli_argc, rt_cli_argv and rt_remote_pend visible to the host.
 (def- build-lib ((alien str) (flags (list str)) (td str) (cc str) (ld (list str)) (tc str)
                 (src str) (host str))
   -> str (!fs !exec)
@@ -745,7 +746,7 @@
                                             "--out-obj" o)))
             (cat "compile --lib-tc=" tc))
     (if (null ld) nil
-      (run-ok (list "objcopy" "--globalize-symbol=rt_cli_envp"
+      (run-ok (list "objcopy" "--globalize-symbol=rt_cli_argc" "--globalize-symbol=rt_cli_argv"
                     "--globalize-symbol=rt_remote_pend" o) "objcopy"))
     (run-ok (append (list cc "-O2" c o "-o" exe "-lpthread" "-lm") ld) "link host")
     exe))
