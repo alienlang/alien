@@ -1,8 +1,8 @@
 ;;; C ABI records of the engine, for the Typed Alien-S files that reach them by offset. compile_layout.aln puts this file
-;;; before one of those. Keep field names and order as in am_runtime.h and the headers it includes. test_layout_offsets.aln
-;;; checks the full field inventory, field offsets and field sizes on each supported ABI. C bool is u8, the busy atomic has
-;;; u32 layout (not atomic access), and the forward AmApp pointer in AmExecCtx is opaque to Alien-S. A C field named _pad
-;;; is abi_pad here, because an emitted header may not contain its macro name.
+;;; before one of those. Keep field names and order as in am_runtime.h, am_runtime.c and the headers they include.
+;;; test_layout_offsets.aln checks the full field inventory, field offsets and field sizes on each supported ABI. C bool is
+;;; u8, the busy atomic has u32 layout (not atomic access), and the forward AmApp pointer in AmExecCtx is opaque to Alien-S.
+;;; A C field named _pad or _pad1 is abi_pad or abi_pad1 here, because an emitted header may not contain its macro name.
 
 (struct-layout AmObjHdr (kind_tag u8) (arena_id u8) (flags u16) (payload_len u32))
 
@@ -144,3 +144,59 @@
 (struct-layout AmPrimSection (id i64) (top i64) (height i64))
 
 (struct-layout AmPrimPinned (id i64) (y i64))
+
+;; Trees, layout input, view nodes and the private NodeIdx of am_runtime.c.
+(struct-layout AmWave3EnvBlock (safe_left i32) (safe_right i32) (keyboard_bot i32) (reserved u32))
+
+(struct-layout AmTreeHdr (magic u32) (node_count u32) (next_node_id u32) (main_root u32)
+  (present_count u32) (present_off u32) (back_bytes u32) (cap u32) (measure_env_gen u32)
+  (vp_w i32) (vp_h i32) (vp_safe_top i32) (vp_safe_bot i32) (display_scale i32) (env_off u32)
+  (abi_pad u32))
+
+(struct-layout AmTProp (prop_id u16) (is_str u8) (abi_pad u8) (i32 i32) (str_off u32) (str_len u32))
+
+(struct-layout AmTBind (ev_kind u8) (abi_pad (array u8 3)) (handler_id u32))
+
+(struct-layout AmTPresent (screen_id u32) (root u32) (pres_kind u8) (abi_pad u8) (title_len u16)
+  (title_off u32))
+
+(struct-layout AmMKey (font_id u16) (font_weight u16) (max_lines u16) (font_size_q4 i32)
+  (max_w_q4 i32) (text (ptr u8)) (text_len u16))
+
+(struct-layout AmBcView (hdr AmBcHeader) (consts (ptr u8)) (str_pool_bytes u32)
+  (str_entries (ptr u8)) (str_bytes (ptr u8)) (fn_table (ptr u8)) (code (ptr u8)) (desc (ptr u8))
+  (desc_len u32))
+
+(struct-layout AmFlexItem (base i64) (min i64) (max i64) (grow i32) (shrink i32))
+
+(struct-layout AmLazyIn (total u32) (item_h i32) (viewport_h i32) (display_scale i32)
+  (base_ov u16) (max_ov u16) (velocity i32) (committed_eff i64) (committed_max_scroll i64)
+  (committed_jump_seq u32) (req_jump_seq u32) (req_jump_target i64))
+
+(struct-layout AmLazyOut (max_scroll i64) (clamped_scroll i64) (staged_jump_seq u32)
+  (gen_bumped u8) (new_jump u8) (vis_first u32) (vis_end u32) (first_idx u32) (end_idx u32)
+  (content_h i64) (window_origin i64))
+
+(struct-layout AmStrObj (hdr AmObjHdr))
+
+(struct-layout AmVecObj (hdr AmObjHdr))
+
+(struct-layout AmStructObj (hdr AmObjHdr) (type_tag u32) (field_count u32))
+
+(struct-layout AmLayoutStyle (w_q4 i32) (h_q4 i32) (min_w_q4 i32) (max_w_q4 i32) (min_h_q4 i32)
+  (max_h_q4 i32) (pad_top_q4 i32) (pad_right_q4 i32) (pad_bot_q4 i32) (pad_left_q4 i32)
+  (gap_q4 i32) (flex_grow i32) (flex_shrink i32) (flex_basis_q4 i32) (align_items u8)
+  (justify u8) (align_self u8) (layout_flags u8))
+
+(struct-layout AmPropEntry (prop_id u16) (is_str u8) (abi_pad u8) (i32_val i32) (str_val u64))
+
+(struct-layout AmBindEntry (ev_kind u8) (abi_pad (array u8 3)) (handler_id u32))
+
+(struct-layout AmVNodeObj (hdr AmObjHdr) (kind u8) (prop_count u8) (bind_count u8) (flags u8)
+  (child_count u32) (key i64) (field_id u32) (list_id u32) (lazy_total_items u32)
+  (lazy_item_h_q4 i32) (lazy_base_overscan u16) (lazy_max_overscan u16) (scroll_target_y_q4 i64)
+  (scroll_jump_seq u32) (abi_pad1 u32) (style AmLayoutStyle) (props (ptr AmPropEntry))
+  (binds (ptr AmBindEntry)) (children (ptr u64)))
+
+(struct-layout NodeIdx (built u8) (ht (ptr u32 mut)) (cap u32) (tb (ptr u8 mut))
+  (ev_ht (array (ptr u32 mut) 3)) (ev_cap u32))
