@@ -1,0 +1,10 @@
+;;; tests/multi_target/fixtures/win64_sh_exec_parity/planted.aln -- a program under the name of a POSIX tool, which nothing may start
+;;; The suite puts it at \usr\bin\env.exe and at other such names on a drive. It leaves its name in planted.log, and answers
+;;; like a tool that found /usr/bin/time, so that a caller which trusts it goes on and starts the next one. `env -0` fails, which
+;;; makes lib/sh ask printenv.
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs)
+  (append-file "planted.log" (cat " " (car (sys-argv))))
+  (print "/usr/bin/time")
+  (if (equal (cdr (sys-argv)) (list "-0")) 1 0))

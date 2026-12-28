@@ -899,9 +899,13 @@
     (if (null g) "NIL" g)))
 
 ;; Subprocess helper (run with a poisoned PATH and a planted `true` in its cwd) returning the stdout of every exec
-;; wrapper for a bare "true", which must always be /usr/bin/true (empty output) (M2).
-(def helper-m2-wrappers () (!io !fs !exec !try)
-  (list (at (sh/exec-env (list (cons "W1X" "1")) (list "true") "") 1)
+;; wrapper for a bare "true", which must always be /usr/bin/true (empty output) (M2). Where a shell or `timeout` starts env, that
+;; env must have its directory, because both search $PATH, and the shell does so in the new directory.
+(def helper-m2-wrappers () (!io !fs !exec !actors !try)
+  (list (at (sh/exec-in-dir "." (list (cons "W1X" "1")) (list "true") "") 1)
+        (at (sh/exec-timeout 5 (list (cons "W1X" "1")) (list "true") "") 1)
+        (at (car (sh/run-parallel 1 (list (vec 0 (list "true") (list (cons "W1X" "1")) "." 5)))) 2)
+        (at (sh/exec-env (list (cons "W1X" "1")) (list "true") "") 1)
         (at (sh/exec-in-dir "." nil (list "true") "") 1)
         (at (sh/exec-timeout 5 nil (list "true") "") 1)
         (at (sh/exec-ulimit-v 4000000 (list "true") "") 1)
@@ -1044,9 +1048,11 @@
     ((fh-home "fh/users/me") (_mp "fh/users/me/precious" mkdir) (_w1 "fh/users/me/precious/data" file "keep")
      (fake-tmp "tmpx" mkdir) (hl "hl" link (sh/path-join td "fh/users"))
      (untrusted "untrusted" mkdir) (evilbin "evilbin" mkdir)
-     (_w2 "untrusted/true" script "#!/bin/sh\necho PLANTED-$0\n")
-     (_w3 "evilbin/true" script "#!/bin/sh\necho EVIL-$0\n"))
-    (let* ((all-empty (call-out (list "" "" "" "" "" "")))
+     (_w2 "untrusted/true" script "#!/bin/sh\necho PLANTED-$0\n") (_e2 "untrusted/env" script "#!/bin/sh\necho PLANTED-$0\n")
+     (_w3 "evilbin/true" script "#!/bin/sh\necho EVIL-$0\n") (_e3 "evilbin/env" script "#!/bin/sh\necho EVIL-$0\n"))
+    (let* ((all-empty (call-out (list "" "" "" "" "" "" "" "" "")))
+           ;; Inherited shell options make every wrapper that has a shell put env inside it too.
+           (options (list (cons "PATH" ":/usr/bin:/bin") (cons "SHELLOPTS" "nounset") (cons "BASHOPTS" "extglob")))
            (r-par (sh/run-parallel 1 (list (vec "j" (list "true") (list (cons "PATH" ":/usr/bin:/bin")) untrusted nil))))
            (r-missing (sh/exec-in-dir td nil (list "definitely-no-such-cmd-w1-999") ""))
            (tbin (sh/find-timeout))
@@ -1063,6 +1069,8 @@
             (at (sh/exec-in-dir untrusted (list (cons "PATH" ":/usr/bin:/bin"))
                   (list self-bin "--call" "helper-m2-wrappers") "") 1)
             all-empty)
+        (eq "M2 nor when inherited shell options put env inside the shell"
+            (at (sh/exec-in-dir untrusted options (list self-bin "--call" "helper-m2-wrappers") "") 1) all-empty)
         (eq "M2 hostile PATH never selects an attacker binary (all wrappers)"
             (at (sh/exec-env (list (cons "PATH" (cat evilbin ":/usr/bin:/bin")))
                   (list self-bin "--call" "helper-m2-wrappers") "") 1)
@@ -1225,6 +1233,7 @@
       ((eq-bin "a=b" script "#!/bin/sh\nprintf 'eq-ok:%s' \"$W1B_EQ\"\n")
        (dash-bin-dir "dbin" mkdir)
        (dash-bin "dbin/-dashcmd" script "#!/bin/sh\nprintf 'dashcmd-ok'\n")
+       (_back-bin "dbin/back\\slash" script "#!/bin/sh\nprintf 'back-ok'\n") (_drive-bin "dbin/C:tool" script "#!/bin/sh\nprintf 'drive-ok'\n")
        (decoy-dir "decoy") (_mdec "decoy/relsub" mkdir) (dash-dir "-" mkdir))
       (let* ((r-cat (sh/exec-cmd (list "cat") "stdin-payload-42"))
              (r-env (sh/exec-env (list (cons "W1B_K1" "val one; $(bad)") (cons "W1B_EMPTY" "") (cons "HOME" nil))
@@ -1266,6 +1275,12 @@
               (rc-out-eq-p (sh/exec-in-dir td (list (cons "PATH" dash-path)) (list dash-bin) "") "dashcmd-ok"))
           (ok "exec-in-dir resolves a bare argv[0] via an absolute PATH entry"
               (rc-out-eq-p (sh/exec-in-dir td (list (cons "PATH" dash-path)) (list "-dashcmd") "") "dashcmd-ok"))
+          (ok "names with a backslash or a drive are ordinary bare names here and are found on PATH"
+              (and (rc-out-eq-p (sh/exec-in-dir td (list (cons "PATH" dash-path)) (list "back\\slash") "") "back-ok")
+                   (rc-out-eq-p (sh/exec-env (list (cons "PATH" dash-path)) (list "C:tool") "") "drive-ok")))
+          (eq "exec-timed-rss names a missing program with a drive and a backslash"
+              (at (sh/exec-timed-rss nil nil (list "C:\\no such dir\\tool") "") 2)
+              "sh: command not found in /usr/bin, /bin, /usr/local/bin or an absolute PATH entry: C:\\no such dir\\tool\n")
           (ok "M2 exec-in-dir never runs a target-dir binary via an empty, \".\" or relative PATH entry"
               (and (rc-empty-out-p (sh/exec-in-dir dash-bin-dir (list (cons "PATH" ":/usr/bin:/bin")) (list "-dashcmd") "") 127)
                    (rc-empty-out-p (sh/exec-in-dir dash-bin-dir (list (cons "PATH" ".:/usr/bin:/bin")) (list "-dashcmd") "") 127)

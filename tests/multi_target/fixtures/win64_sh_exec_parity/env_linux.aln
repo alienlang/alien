@@ -1,0 +1,15 @@
+;;; tests/multi_target/fixtures/win64_sh_exec_parity/env_linux.aln -- print variables, the Linux half
+;;; env_windows.aln prints the same report for the same environment.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Name, length and hex of each variable, or that there is none.
+(def- show ((names (list str))) -> i64 (!io !exec)
+  (if (null names) 0
+    (let ((v (sh/getenv (car names))))
+      (print (cat (car names) (if (null v) " is not set" (cat "=" (str (len v)) ":" (s/bytes-to-hex v)))))
+      (show (cdr names)))))
+
+;; Entry point: the arguments are names.
+(def xa-cli-main () -> i64 (!io !exec) (show (cdr (sys-argv))))
