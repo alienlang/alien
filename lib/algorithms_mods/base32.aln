@@ -26,22 +26,31 @@
   ;; ct-check: 0x
   (def- sym-ch ((v i64)) -> i64 (fx- (fx+ v 65) (fxand (fxshr (fx- 25 v) 60) 41)))
 
-  ;; Append symbols j..end-1 of the 40-bit group w, with '=' from symbol k on.
-  (def- push-syms ((out !strbuf) (w i64) (j i64) (k i64) (end i64)) -> !strbuf
-    (if (fx>= j end) out
-      (push-syms (strbuf-push-byte! out (if (fx< j k) (sym-ch (fxand (fxshr w (fx- 35 (fx* 5 j))) 31)) 61))
-                 w (fx+ j 1) k end)))
+  ;; Appends n '=' signs.
+  (def- push-pads ((out !strbuf) (n i64)) -> !strbuf
+    (if (fx= n 0) out (push-pads (strbuf-push-byte! out 61) (fx- n 1))))
+
+  ;; Appends k symbols from the high bits of the 40-bit group w, two at a time.
+  (def- push-syms ((out !strbuf) (w i64) (k i64)) -> !strbuf
+    (cond
+      ((fx>= k 2)
+       (let (((o !strbuf) (strbuf-push-byte! out (sym-ch (fxshr w 35)))))
+         (push-syms (strbuf-push-byte! o (sym-ch (fxand (fxshr w 30) 31))) (fxshl (fxand w 1073741823) 10) (fx- k 2))))
+      ((fx= k 0) out)
+      (t (strbuf-push-byte! out (sym-ch (fxshr w 35))))))
 
   ;; Big-endian value of s[i..e), shifted left by one zero byte for each missing byte up to five.
   (def- group-of ((s str) (i i64) (e i64) (left i64) (w i64)) -> i64
     (if (fx= left 0) w
       (group-of s (fx+ i 1) e (fx- left 1) (fxor (fxshl w 8) (if (fx< i e) (byte s i) 0)))))
 
-  ;; Encode s[i..n) in groups of five bytes.
+  ;; Encode s[i..n) in groups of five bytes, reading four bytes of each full group at once.
   (def- encode-loop ((out !strbuf) (s str) (i i64) (n i64) (pad? bool)) -> str
     (if (fx>= i n) (strbuf-to-str out)
-      (let* ((rem (fx- n i)) (k (if (fx>= rem 5) 8 (fx/ (fx+ (fx* 8 rem) 4) 5))))
-        (encode-loop (push-syms out (group-of s i n 5 0) 0 k (if pad? 8 k)) s (fx+ i 5) n pad?))))
+      (let* ((rem (fx- n i)) (full (fx>= rem 5)) (k (if full 8 (fx/ (fx+ (fx* 8 rem) 4) 5)))
+             (w (if full (fxor (fxshl (bytes-u32be-at s i) 8) (byte s (fx+ i 4))) (group-of s i n 5 0)))
+             ((o !strbuf) (push-syms out w k)))
+        (encode-loop (if pad? (push-pads o (fx- 8 k)) o) s (fx+ i 5) n pad?))))
 
   ;; Upper-case Base32 of secret bytes, with '=' padding when pad? is set.
   ;; ct-check: 0s
@@ -64,9 +73,16 @@
   (def- word-of ((s str) (i i64) (e i64) (upper i64) (w i64)) -> i64
     (if (fx>= i e) w (word-of s (fx+ i 1) e upper (fxor (fxshl w 5) (sym-val (byte s i) upper)))))
 
-  ;; -1 when s[i..n) contains '=', else 0.
+  ;; -1 when s[i..n) contains '=', else 0. Subtracting one per byte after XOR with '=' detects any zero byte;
+  ;; a borrow into the next lane can only add a match once a zero byte already exists.
   (def- eq-marks ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc (eq-marks s (fx+ i 1) n (fxor acc (fxxor (out-of (byte s i) 61 61) -1)))))
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((w (fxxor (bytes-u32-at s i) 1027423549))
+              (hits (fxand (fxand (fx- w 16843009) (fxxor w -1)) 2155905152)))
+         (eq-marks s (fx+ i 4) n (fxor acc (some-of hits)))))
+      ((fx< i n) (eq-marks s (fx+ i 1) n (fxor acc (fxxor (out-of (byte s i) 61 61) -1))))
+      (t acc)))
 
   ;; Append the k bytes of w that lie above its low `spare` bits.
   (def- push-octets ((out !strbuf) (w i64) (spare i64) (k i64)) -> !strbuf

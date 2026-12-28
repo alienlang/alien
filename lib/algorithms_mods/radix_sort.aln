@@ -600,11 +600,11 @@
           (if (or (fx= k lo) (fx>= x (i32-vec-ref v (fx- k 1))))
             (ins-range-i32 (i32-vec-set (i32-vec-set v (fx+ k 1) prev) k x) lo (fx+ k 2) hi)
             (ins-range-i32 (ins-shift-i32 (i32-vec-set v (fx+ k 1) prev) lo (fx- k 1) x) lo (fx+ k 2) hi))))))
-  ;; @opt-hot Single-pass prescan over i32-vec returning #(bad mn mx) in pure fixnum arithmetic.
-  (def- prescan-i32 ((v &i32-vec) (i i64) (n i64) (prev i64) (bad i64) (mn i64) (mx i64)) -> (tuple i64 i64 i64)
-    (if (fx>= i n) (vec bad mn mx)
+  ;; @opt-hot Single-pass minimum and maximum over i32-vec after the order check.
+  (def- minmax-i32 ((v &i32-vec) (i i64) (n i64) (mn i64) (mx i64)) -> (values i64 i64)
+    (if (fx>= i n) (values mn mx)
       (let ((x (i32-vec-ref v i)))
-        (prescan-i32 v (fx+ i 1) n x (if (fx< x prev) 1 bad) (if (fx< x mn) x mn) (if (fx> x mx) x mx)))))
+        (minmax-i32 v (fx+ i 1) n (if (fx< x mn) x mn) (if (fx> x mx) x mx)))))
   ;; Dense counting histogram for i32-vec with span <= 65536 (PWF/BW/SROA clean; LICM GP-capped on x86-64).
   (def- count-hist-i32 ((v &i32-vec) (cnt !i32-vec) (i i64) (n i64) (mn i64)) -> !i32-vec
     (if (fx>= i n) cnt
@@ -887,13 +887,14 @@
         (msd-i32-m8-run v h8 n)
         (let ((h16 (if (fx= ts 16) (i32-top-hist16 v n v0) (i32-vec-make 0 0))))
           (if (fx> (i32-vec-len h16) 0) (msd-i32-run v h16 n 16)
-            (let* ((mm (prescan-i32 v 1 n v0 0 v0 v0)) (mn (vec-ref mm 1)) (mx (vec-ref mm 2)) (span (fx- mx mn)))
-              (cond
-                ((fx= mn mx) (copy-i32-range v 0 (i32-vec-make n 0) 0 n))
-                ((and (fx<= span 65536) (fx>= n 128) (fx<= span (fxshl n 2)))
-                 (let* ((sp1 (fx+ span 1)) (cnt (count-hist-i32 v (i32-vec-make sp1 0) 0 n mn))) (count-emit-i32 cnt (i32-vec-make n 0) -1 sp1 0 0 mn)))
-                (t (let* ((ts2 (top-diff-i32 (fxxor (fx+ mn 2147483648) (fx+ mx 2147483648)))) (hb (hist-i32-u8 v (i32-vec-make 256 0) 0 n ts2)))
-                     (msd-i32-run v hb n ts2))))))))))
+            (bind (mn mx) (minmax-i32 v 1 n v0 v0)
+              (let ((span (fx- mx mn)))
+                (cond
+                  ((fx= mn mx) (copy-i32-range v 0 (i32-vec-make n 0) 0 n))
+                  ((and (fx<= span 65536) (fx>= n 128) (fx<= span (fxshl n 2)))
+                   (let* ((sp1 (fx+ span 1)) (cnt (count-hist-i32 v (i32-vec-make sp1 0) 0 n mn))) (count-emit-i32 cnt (i32-vec-make n 0) -1 sp1 0 0 mn)))
+                  (t (let* ((ts2 (top-diff-i32 (fxxor (fx+ mn 2147483648) (fx+ mx 2147483648)))) (hb (hist-i32-u8 v (i32-vec-make 256 0) 0 n ts2)))
+                       (msd-i32-run v hb n ts2)))))))))))
   ;; Dispatch unsorted i32-vec (n > 32): two-half merge at 512 MiB ceiling (134,217,723..724) or direct body.
   (def- radix-i32-run ((v &i32-vec) (n i64)) -> !i32-vec
     (if (fx> n (I32-ARENA-MAX))
@@ -1391,21 +1392,21 @@
         (msd-argsort-i32-m8-run keys h8 n)
         (let ((h16 (if (fx= ts0 16) (i32-top-hist16 keys n v0) (i32-vec-make 0 0))))
           (if (fx> (i32-vec-len h16) 0) (msd-argsort-i32-run keys h16 n 16)
-            (let* ((mm (prescan-i32 keys 1 n v0 0 v0 v0))
-                   (mn (vec-ref mm 1)) (mx (vec-ref mm 2)) (span (fx- mx mn)))
-              (cond
-                ((fx= mn mx) (iota-i32-off (i32-vec-make n 0) 0 0 n))
-                ((and (fx<= span 65536) (fx>= n 128) (fx<= span (fxshl n 2)))
-                 (scatter-dense-i32-iota keys (dense-offsets-i32 keys n mn (fx+ span 1)) (i32-vec-make n 0) 0 n mn))
-                ((fx> n (PACK64-MAX))
-                 (let ((h (hist4-i32 keys (i32-vec-make 1024 0) 0 n mn 0))
-                       (nb (cond ((fx<= span 65535) 2) ((fx<= span 16777215) 3) (t 4))))
-                   (split-argsort-i32-pp (copy-i32-range keys 0 (i32-vec-make n 0) 0 n) (iota-i32-off (i32-vec-make n 0) 0 0 n)
-                                         (i32-vec-make n 0) (i32-vec-make n 0) h n mn (fx- v0 mn) 0 nb)))
-                (t
-                 (let* ((ts2 (top-diff-i32 (fxxor (fx+ mn 2147483648) (fx+ mx 2147483648))))
-                        (hb (hist-i32-u8 keys (i32-vec-make 256 0) 0 n ts2)))
-                   (msd-argsort-i32-run keys hb n ts2))))))))))
+            (bind (mn mx) (minmax-i32 keys 1 n v0 v0)
+              (let ((span (fx- mx mn)))
+                (cond
+                  ((fx= mn mx) (iota-i32-off (i32-vec-make n 0) 0 0 n))
+                  ((and (fx<= span 65536) (fx>= n 128) (fx<= span (fxshl n 2)))
+                   (scatter-dense-i32-iota keys (dense-offsets-i32 keys n mn (fx+ span 1)) (i32-vec-make n 0) 0 n mn))
+                  ((fx> n (PACK64-MAX))
+                   (let ((h (hist4-i32 keys (i32-vec-make 1024 0) 0 n mn 0))
+                         (nb (cond ((fx<= span 65535) 2) ((fx<= span 16777215) 3) (t 4))))
+                     (split-argsort-i32-pp (copy-i32-range keys 0 (i32-vec-make n 0) 0 n) (iota-i32-off (i32-vec-make n 0) 0 0 n)
+                                           (i32-vec-make n 0) (i32-vec-make n 0) h n mn (fx- v0 mn) 0 nb)))
+                  (t
+                   (let* ((ts2 (top-diff-i32 (fxxor (fx+ mn 2147483648) (fx+ mx 2147483648))))
+                          (hb (hist-i32-u8 keys (i32-vec-make 256 0) 0 n ts2)))
+                     (msd-argsort-i32-run keys hb n ts2)))))))))))
   ;; Stably merge first lim argsort indices from left half pa and right half pb (offset mid) into dst.
   (def- merge-argsort-i32-lo ((keys &i32-vec) (pa &i32-vec) (pb &i32-vec) (mid i64) (nb i64)
                               (ia i64) (ib i64) (dst !i32-vec) (k i64) (lim i64)) -> (tuple i32-vec i64 i64)

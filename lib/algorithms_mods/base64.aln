@@ -220,11 +220,13 @@
   (def- encode-tail-into! ((s str) (alpha str) (pad bool) (i i64) (rem i64) (out !strbuf)) -> !strbuf
     (if (fx= rem 0) out
       (let* ((a (byte s i)) (b (if (fx= rem 2) (byte s (fx+ i 1)) 0))
-             ((out !strbuf) (strbuf-push-byte! out (byte alpha (fxshr a 2))))
-             ((out !strbuf) (strbuf-push-byte! out (byte alpha (fxor (fxshl (fxand a 3) 4) (fxshr b 4)))))
-             ((out !strbuf) (cond ((fx= rem 2) (strbuf-push-byte! out (byte alpha (fxshl (fxand b 15) 2))))
-                                  (pad (strbuf-push-byte! out 61)) (t out))))
-        (if pad (strbuf-push-byte! out 61) out))))
+             (x (byte alpha (fxshr a 2))) (y (byte alpha (fxor (fxshl (fxand a 3) 4) (fxshr b 4))))
+             (lo (fxor x (fxshl y 8)))
+             (z (if (fx= rem 2) (byte alpha (fxshl (fxand b 15) 2)) 61)))
+        (cond
+          (pad (strbuf-push-u32! out (fxor lo (fxor (fxshl z 16) (fxshl 61 24)))))
+          ((fx= rem 2) (strbuf-push-byte! (strbuf-push-u16! out lo) z))
+          (t (strbuf-push-u16! out lo))))))
   ;; Scalar tail loop encoding remaining full 3-byte triples and final partial quantum into out.
   (def- encode-loop-into! ((s str) (alpha str) (pad bool) (i i64) (n i64) (out !strbuf)) -> !strbuf
     (let ((rem (fx- n i)))

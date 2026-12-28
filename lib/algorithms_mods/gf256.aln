@@ -34,9 +34,10 @@
     (let ((i (fxmod n 255))) (u8-vec-ref (gffield-ex f) (if (fx< i 0) (fx+ i 255) i))))
 
   ;; Multiplies polynomial-basis bytes, returning -1 for an invalid operand.
+  ;; Unsigned comparison rejects negative operands and bounds each table index.
   (def gf-mul ((f GfField) (a i64) (b i64)) -> i64
     (cond
-      ((or (not (fx= a (fxand a 255))) (not (fx= b (fxand b 255)))) -1)
+      ((or (u64> a 255) (u64> b 255)) -1)
       ((or (fx= a 0) (fx= b 0)) 0)
       (t (let ((lg (gffield-lg f)))
            (u8-vec-ref (gffield-ex f) (fx+ (u8-vec-ref lg a) (u8-vec-ref lg b)))))))
@@ -44,7 +45,7 @@
   ;; Divides polynomial-basis bytes, returning -1 for zero divisor or an invalid operand.
   (def gf-div ((f GfField) (a i64) (b i64)) -> i64
     (cond
-      ((or (not (fx= a (fxand a 255))) (not (fx= b (fxand b 255))) (fx= b 0)) -1)
+      ((or (u64> a 255) (u64> b 255) (fx= b 0)) -1)
       ((fx= a 0) 0)
       (t (let ((lg (gffield-lg f)))
            (u8-vec-ref (gffield-ex f) (fx+ 255 (fx- (u8-vec-ref lg a) (u8-vec-ref lg b))))))))

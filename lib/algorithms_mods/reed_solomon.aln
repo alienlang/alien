@@ -186,13 +186,15 @@
       (t (let (((s1 !u8-vec) (u8-vec-set-u64 st (fx+ w 8) (u64-xor (bytes-u64-at msg i) (u8-vec-u64-at st 0)))))
            (parity-wide tbs tbs msg (fx+ i 8) 0 (u8-vec-copy s1 0 s1 8 w))))))
 
-  ;; Packs msg[i..r) into the high bytes of a word; the zero bytes below act as leading zero coefficients.
+  ;; Packs a message shorter than eight bytes into the high bytes of a word, leaving leading zero coefficients.
   (def- head-word ((msg str) (i i64) (r i64) (x int)) -> int
     (if (fx>= i r) x (head-word msg (fx+ i 1) r (u64-or (u64-shr x 8) (u64-shl (byte msg i) 56)))))
 
   ;; Returns msg(x) * x^nsym mod G as nsym bytes, high coefficient first, followed by at least 8 zero bytes.
   (def- parity ((c RsCodec) (msg str)) -> !u8-vec
-    (let* ((s (rscodec-nsym c)) (n (len msg)) (r (fx+ (fxand (fx- n 1) 7) 1)) (x (head-word msg 0 r 0)) (tbs (rscodec-par c)))
+    (let* ((s (rscodec-nsym c)) (n (len msg)) (r (fx+ (fxand (fx- n 1) 7) 1))
+           (x (if (fx>= n 8) (u64-shl (bytes-u64-at msg 0) (fxshl (fx- 8 r) 3)) (head-word msg 0 r 0)))
+           (tbs (rscodec-par c)))
       (if (fx<= s 32) (parity-32 (car tbs) msg r n x 0 0 0 0 (u8-vec-make 40 0))
         (let ((fb (fx+ (fxand (fx+ s 31) -32) 8)))
           (parity-wide tbs tbs msg r 0 (u8-vec-set-u64 (u8-vec-make (fx+ fb 8) 0) fb x))))))
@@ -233,13 +235,14 @@
         (sweep-terms tb b0 odd (fx+ off 8) (u64-shr w0 56) (u64-shr w1 56) (u64-shr w2 56) (u64-shr w3 56)
           (u8-vec-set-u64 o1 p (u64-xor (u8-vec-u64-at o1 p) (u64-xor w0 w2)))))))
 
-  ;; Evaluates the terms k..deg of a polynomial at alpha^(lx + j) for j = 0, 1, .. in the word layout of sweep-terms.
+  ;; Evaluates the terms k..deg at alpha^(lx + j), in the sweep-terms layout. A group with four zero terms adds nothing.
   (def- eval-terms ((ex u8-vec) (tbs (list u8-vec)) (clg &i32-vec) (k i64) (deg i64) (lx i64) (odd i64) (out !u8-vec)) -> !u8-vec
     (if (fx> k deg) out
-      (let ((k4 (fx+ k 4)))
+      (let* ((k4 (fx+ k 4)) (r0 (term-at ex clg deg lx k)) (r1 (term-at ex clg deg lx (fx+ k 1)))
+             (r2 (term-at ex clg deg lx (fx+ k 2))) (r3 (term-at ex clg deg lx (fx+ k 3))))
         (eval-terms ex (if (fx= (fxand k4 31) 1) (cdr tbs) tbs) clg k4 deg lx odd
-          (sweep-terms (car tbs) (fxshl (fx- k 1) 8) odd 0 (term-at ex clg deg lx k) (term-at ex clg deg lx (fx+ k 1))
-            (term-at ex clg deg lx (fx+ k 2)) (term-at ex clg deg lx (fx+ k 3)) out)))))
+          (if (fx= (fxor (fxor r0 r1) (fxor r2 r3)) 0) out
+            (sweep-terms (car tbs) (fxshl (fx- k 1) 8) odd 0 r0 r1 r2 r3 out))))))
 
   ;; Byte length of one parity half that holds n points, seven to a word.
   (def- points-len ((n i64)) -> i64 (fxshl (fx/ (fx+ n 6) 7) 3))
