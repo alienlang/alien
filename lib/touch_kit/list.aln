@@ -83,8 +83,9 @@
 
   ;; Wrap row cell VNodes in an equal-spacing horizontal grid row container.
   (def kit-grid-row ((key i64) (th th/ThemeTokens) (cells (list ui/VNode))) -> ui/VNode
-    (let ((st (ui/style-with-gap (ui/default-style) (th/themetokens-space-sm-q4 th))))
-      (ui/v-hstack key st cells)))
+    (th/kit-vnode (p/AM-VIEW-HSTACK) key
+      (th/kit-style -1 -1 0 (th/themetokens-space-sm-q4 th) 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
+      nil nil nil cells))
 
   ;; Initialize an empty FeedState with ascending (0) or descending (1) provider ID order.
   (def feed-init ((sort-dir i64)) -> FeedState
@@ -195,53 +196,51 @@
   (def kit-empty-state ((key i64) (th th/ThemeTokens) (title str) (subtitle str)
                         (action-label str) (action-hid i64)) -> ui/VNode
     (let* ((pad (th/themetokens-space-lg-q4 th))
-           (st (ui/style-with-align
-                 (ui/style-with-gap (ui/style-with-pad (ui/default-style) pad pad pad pad) 128)
-                 (p/AM-ALIGN-CENTER)))
-           (base (list (th/kit-text-title (fx+ key 1) th title)
-                       (th/kit-text-caption (fx+ key 2) th subtitle)))
+           (st (th/kit-style -1 -1 0 128 pad pad (p/AM-ALIGN-CENTER) (p/AM-JUSTIFY-START)))
+           (t1 (th/kit-text-title (fx+ key 1) th title))
+           (t2 (th/kit-text-caption (fx+ key 2) th subtitle))
            (cs (if (and (fx> (len action-label) 0) (not (fx= action-hid 0)))
-                 (append base
-                         (list (ui/vnode-set-i32
-                                 (ui/vnode-set-i32
-                                   (ui/v-button (fx+ key 3) (ui/style-with-min (ui/default-style) 704 704)
-                                                action-label action-hid)
-                                   (p/AM-PROP-BG-RGBA) (th/themetokens-accent th))
-                                 (p/AM-PROP-FG-RGBA) (th/themetokens-accent-fg th))))
-                 base)))
-      (ui/v-vstack key st cs)))
+                 (list t1 t2
+                       (th/kit-vnode (p/AM-VIEW-BUTTON) (fx+ key 3)
+                         (th/kit-style -1 -1 704 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
+                         (th/kit-pi (p/AM-PROP-BG-RGBA) (th/themetokens-accent th)
+                           (th/kit-pi (p/AM-PROP-FG-RGBA) (th/themetokens-accent-fg th) nil))
+                         (th/kit-ps (p/AM-PROP-TEXT) action-label nil) (th/kit-eb (p/AM-EV-TAP) action-hid nil) nil))
+                 (list t1 t2))))
+      (th/kit-vnode (p/AM-VIEW-VSTACK) key st nil nil nil cs)))
 
   ;; Build an inline error banner with a retry button bound to AM_EV_TAP.
   (def kit-error-banner ((key i64) (th th/ThemeTokens) (message str) (retry-hid i64)) -> ui/VNode
-    (let* ((st (ui/style-with-align
-                 (ui/style-with-justify
-                   (ui/style-with-pad (ui/default-style) 128 192 128 192) (p/AM-JUSTIFY-BETWEEN))
-                 (p/AM-ALIGN-CENTER)))
-           (txt (ui/vnode-set-i32 (ui/v-text (fx+ key 1) (ui/default-style) message)
-                                  (p/AM-PROP-FG-RGBA) (th/themetokens-danger-fg th)))
-           (btn (ui/vnode-set-i32
-                  (ui/v-button (fx+ key 2) (ui/style-with-size (ui/default-style) 704 704) "Retry" retry-hid)
-                  (p/AM-PROP-FG-RGBA) (th/themetokens-danger-fg th))))
-      (ui/vnode-set-i32
-        (ui/vnode-set-i32 (ui/v-hstack key st (list txt btn)) (p/AM-PROP-BG-RGBA) (th/themetokens-danger th))
-        (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-sm-q4 th))))
+    (let* ((fg (th/themetokens-danger-fg th))
+           (st (th/kit-style -1 -1 0 0 128 192 (p/AM-ALIGN-CENTER) (p/AM-JUSTIFY-BETWEEN)))
+           (txt (th/kit-vnode (p/AM-VIEW-TEXT) (fx+ key 1)
+                  (th/kit-style -1 -1 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
+                  (th/kit-pi (p/AM-PROP-FG-RGBA) fg nil) (th/kit-ps (p/AM-PROP-TEXT) message nil) nil nil))
+           (btn (th/kit-vnode (p/AM-VIEW-BUTTON) (fx+ key 2)
+                  (th/kit-style 704 704 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
+                  (th/kit-pi (p/AM-PROP-FG-RGBA) fg nil) (th/kit-ps (p/AM-PROP-TEXT) "Retry" nil)
+                  (if (fx= retry-hid 0) nil (th/kit-eb (p/AM-EV-TAP) retry-hid nil)) nil)))
+      (th/kit-vnode (p/AM-VIEW-HSTACK) key st
+        (th/kit-pi (p/AM-PROP-BG-RGBA) (th/themetokens-danger th)
+          (th/kit-pi (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-sm-q4 th) nil))
+        nil nil (list txt btn))))
 
   ;; Build a placeholder skeleton row box with rounded chip surface fill.
   (def kit-skeleton-row ((key i64) (th th/ThemeTokens) (height-q4 i64)) -> ui/VNode
     (let ((h (p/am-clamp-i64 height-q4 160 (p/AM-Q4-COORD-MAX))))
-      (ui/vnode-set-i32
-        (ui/vnode-set-i32 (ui/v-box key (ui/style-with-size (ui/default-style) -1 h) nil)
-                          (p/AM-PROP-BG-RGBA) (th/themetokens-chip th))
-        (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-sm-q4 th))))
+      (th/kit-vnode (p/AM-VIEW-BOX) key (th/kit-style -1 h 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
+        (th/kit-pi (p/AM-PROP-BG-RGBA) (th/themetokens-chip th)
+          (th/kit-pi (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-sm-q4 th) nil)) nil nil nil)))
 
   ;; Build a section header row displaying a bold title and optional trailing caption.
   (def kit-section-header ((key i64) (th th/ThemeTokens) (title str) (trailing str)) -> ui/VNode
-    (let* ((st (ui/style-with-align
-                 (ui/style-with-justify
-                   (ui/style-with-pad (ui/default-style) 128 192 96 192) (p/AM-JUSTIFY-BETWEEN))
-                 (p/AM-ALIGN-CENTER)))
-           (t-node (ui/vnode-set-i32 (th/kit-text-title (fx+ key 1) th title) (p/AM-PROP-A11Y-TRAITS) 1))
-           (cs (if (fx> (len trailing) 0)
-                 (list t-node (th/kit-text-caption (fx+ key 2) th trailing))
-                 (list t-node))))
-      (ui/v-hstack key st cs))))
+    (let* ((st (ui/make-style -1 -1 0 0 (p/AM-Q4-COORD-MAX) (p/AM-Q4-COORD-MAX) 0 1 -1 0 128 192 96 192
+                              (p/AM-ALIGN-CENTER) (p/AM-JUSTIFY-BETWEEN) 255))
+           (t-node (th/kit-vnode (p/AM-VIEW-TEXT) (fx+ key 1)
+                     (th/kit-style -1 -1 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
+                     (th/kit-pi (p/AM-PROP-FG-RGBA) (th/themetokens-fg th)
+                       (th/kit-pi (p/AM-PROP-FONT-SIZE-Q4) (th/themetokens-font-title-q4 th)
+                         (th/kit-pi (p/AM-PROP-FONT-WEIGHT) 700 (th/kit-pi (p/AM-PROP-A11Y-TRAITS) 1 nil))))
+                     (th/kit-ps (p/AM-PROP-TEXT) title nil) nil nil))
+           (cs (if (fx> (len trailing) 0) (list t-node (th/kit-text-caption (fx+ key 2) th trailing)) (list t-node))))
+      (th/kit-vnode (p/AM-VIEW-HSTACK) key st nil nil nil cs))))

@@ -49,17 +49,20 @@
   (def kit-text-field ((key i64) (th th/ThemeTokens) (f FormField) (change-hid i64)) -> ui/VNode
     (let* ((fid (p/am-clamp-i64 (formfield-field-id f) 1 4294967295))
            (bdr (if (fx> (len (formfield-error-msg f)) 0) (th/themetokens-danger th) (th/themetokens-border th)))
-           (st (ui/style-with-min (ui/style-with-pad (ui/default-style) 144 192 144 192) 704 704))
-           (n0 (ui/vnode-set-str (ui/v-text-field key st fid (formfield-value f) change-hid)
-                                 (p/AM-PROP-PLACEHOLDER) (formfield-placeholder f)))
-           (n1 (if (fx> (len (formfield-label f)) 0) (ui/vnode-set-str n0 (p/AM-PROP-A11Y-LABEL) (formfield-label f)) n0)))
-      (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/vnode-set-i32
-        (ui/vnode-set-i32 (ui/vnode-set-i32 n1 (p/AM-PROP-BG-RGBA) (th/themetokens-surface th))
-          (p/AM-PROP-FG-RGBA) (th/themetokens-fg th)) (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-sm-q4 th))
-        (p/AM-PROP-BORDER-W-Q4) 16) (p/AM-PROP-BORDER-RGBA) bdr)
-        (p/AM-PROP-INPUT-TYPE) (p/am-clamp-i64 (formfield-input-type f) 0 4))
-        (p/AM-PROP-RETURN-KEY) (p/am-clamp-i64 (formfield-return-key f) 0 4))
-        (p/AM-PROP-FOCUSED) (if (formfield-focused f) 1 0))))
+           (lbl (formfield-label f))
+           (st (th/kit-style -1 -1 704 0 144 192 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START)))
+           (ps0 (if (fx> (len lbl) 0) (th/kit-ps (p/AM-PROP-A11Y-LABEL) lbl nil) nil))
+           (ps (th/kit-ps (p/AM-PROP-TEXT) (formfield-value f) (th/kit-ps (p/AM-PROP-PLACEHOLDER) (formfield-placeholder f) ps0)))
+           (pi (th/kit-pi (p/AM-PROP-BG-RGBA) (th/themetokens-surface th)
+                 (th/kit-pi (p/AM-PROP-FG-RGBA) (th/themetokens-fg th)
+                   (th/kit-pi (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-sm-q4 th)
+                     (th/kit-pi (p/AM-PROP-BORDER-W-Q4) 16 (th/kit-pi (p/AM-PROP-BORDER-RGBA) bdr
+                       (th/kit-pi (p/AM-PROP-FIELD-ID) fid
+                         (th/kit-pi (p/AM-PROP-INPUT-TYPE) (p/am-clamp-i64 (formfield-input-type f) 0 4)
+                           (th/kit-pi (p/AM-PROP-RETURN-KEY) (p/am-clamp-i64 (formfield-return-key f) 0 4)
+                             (th/kit-pi (p/AM-PROP-FOCUSED) (if (formfield-focused f) 1 0) nil)))))))))))
+      (th/kit-vnode (p/AM-VIEW-TEXT-FIELD) key st pi ps
+        (if (fx= change-hid 0) nil (th/kit-eb (p/AM-EV-TEXT-CHANGE) change-hid nil)) nil)))
 
   ;; Wrap a kit-text-field with its visible label and optional validation error caption.
   (def kit-field-group ((key i64) (th th/ThemeTokens) (f FormField) (change-hid i64)) -> ui/VNode
@@ -67,10 +70,16 @@
            (lbl (th/kit-text-caption (fx+ key 2) th (formfield-label f)))
            (emsg (formfield-error-msg f))
            (cs (if (fx> (len emsg) 0)
-                 (list lbl fld (ui/vnode-set-i32 (th/kit-text-caption (fx+ key 3) th emsg)
-                                                 (p/AM-PROP-FG-RGBA) (th/themetokens-danger th)))
+                 (list lbl fld
+                       (th/kit-vnode (p/AM-VIEW-TEXT) (fx+ key 3)
+                         (th/kit-style -1 -1 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
+                         (th/kit-pi (p/AM-PROP-FG-RGBA) (th/themetokens-danger th)
+                           (th/kit-pi (p/AM-PROP-FONT-SIZE-Q4) (th/themetokens-font-caption-q4 th)
+                             (th/kit-pi (p/AM-PROP-FONT-WEIGHT) 500 nil)))
+                         (th/kit-ps (p/AM-PROP-TEXT) emsg nil) nil nil))
                  (list lbl fld))))
-      (ui/v-vstack key (ui/style-with-gap (ui/default-style) 64) cs)))
+      (th/kit-vnode (p/AM-VIEW-VSTACK) key (th/kit-style -1 -1 0 64 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
+                    nil nil nil cs)))
 
   ;; Return true iff string s contains at least one non-ASCII-whitespace byte.
   (def- has-non-ws? ((s str) (i i64) (n i64)) -> bool
@@ -135,118 +144,101 @@
 
   ;; Build a themed touch button meeting the >= 704 Q4 (44 pt) target floor and bound to AM_EV_TAP.
   (def kit-button ((key i64) (th th/ThemeTokens) (label str) (tap-hid i64) (primary bool) (enabled bool)) -> ui/VNode
-    (let* ((bg (if primary (th/themetokens-accent th) (th/themetokens-chip th)))
-           (fg (if primary (th/themetokens-accent-fg th) (th/themetokens-fg th)))
-           (st (ui/style-with-min (ui/style-with-pad (ui/default-style) 144 256 144 256) 704 704)))
-      (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/vnode-set-i32
-        (ui/v-button key st label (if enabled tap-hid 0)) (p/AM-PROP-BG-RGBA) bg)
-        (p/AM-PROP-FG-RGBA) fg) (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-sm-q4 th))
-        (p/AM-PROP-ENABLED) (if enabled 1 0))))
+    (let ((bg (if primary (th/themetokens-accent th) (th/themetokens-chip th)))
+          (fg (if primary (th/themetokens-accent-fg th) (th/themetokens-fg th))))
+      (th/kit-vnode (p/AM-VIEW-BUTTON) key (th/kit-style -1 -1 704 0 144 256 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
+        (th/kit-pi (p/AM-PROP-BG-RGBA) bg (th/kit-pi (p/AM-PROP-FG-RGBA) fg
+          (th/kit-pi (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-sm-q4 th)
+            (th/kit-pi (p/AM-PROP-ENABLED) (if enabled 1 0) nil))))
+        (th/kit-ps (p/AM-PROP-TEXT) label nil)
+        (if (and enabled (not (fx= tap-hid 0))) (th/kit-eb (p/AM-EV-TAP) tap-hid nil) nil) nil)))
 
   ;; Build a 44x44 pt circular icon button carrying chrome:action_btn and AM_EV_TAP.
   (def kit-icon-button ((key i64) (th th/ThemeTokens) (ico ic/IconId) (a11y-label str) (tap-hid i64)) -> ui/VNode
-    (let ((st (ui/style-with-align (ui/style-with-justify (ui/style-with-size (ui/default-style) 704 704)
-                (p/AM-JUSTIFY-CENTER)) (p/AM-ALIGN-CENTER))))
-      (ui/vnode-bind (ui/vnode-set-str (ui/vnode-set-str (ui/vnode-set-i32 (ui/vnode-set-i32
-        (ui/v-box key st (list (ic/kit-icon (fx+ key 1) ico 320 (th/themetokens-fg th) a11y-label)))
-        (p/AM-PROP-BG-RGBA) (th/themetokens-chip th)) (p/AM-PROP-RADIUS-Q4) 352)
-        (p/AM-PROP-A11Y-ROLE) (th/CHROME-ACTION-BTN)) (p/AM-PROP-A11Y-LABEL) a11y-label) (p/AM-EV-TAP) tap-hid)))
+    (th/kit-vnode (p/AM-VIEW-BOX) key (th/kit-style 704 704 0 0 0 0 (p/AM-ALIGN-CENTER) (p/AM-JUSTIFY-CENTER))
+      (th/kit-pi (p/AM-PROP-BG-RGBA) (th/themetokens-chip th) (th/kit-pi (p/AM-PROP-RADIUS-Q4) 352 nil))
+      (th/kit-ps (p/AM-PROP-A11Y-LABEL) a11y-label (th/kit-ps (p/AM-PROP-A11Y-ROLE) (th/CHROME-ACTION-BTN) nil))
+      (th/kit-eb (p/AM-EV-TAP) tap-hid nil)
+      (list (ic/kit-icon (fx+ key 1) ico 320 (th/themetokens-fg th) a11y-label))))
 
   ;; Build a native AM_VIEW_TOGGLE setting AM_PROP_CHECKED and AM_PROP_A11Y_TRAITS.
   (def kit-toggle ((key i64) (th th/ThemeTokens) (checked bool) (a11y-label str) (toggle-hid i64)) -> ui/VNode
-    (let ((n0 (ui/vnode-set-i32 (ui/vnode-set-i32
-                (ui/v-toggle key (ui/style-with-min (ui/default-style) 704 704) checked toggle-hid)
-                (p/AM-PROP-A11Y-TRAITS) (if checked 2 0)) (p/AM-PROP-FG-RGBA) (th/themetokens-accent th))))
-      (if (fx> (len a11y-label) 0) (ui/vnode-set-str n0 (p/AM-PROP-A11Y-LABEL) a11y-label) n0)))
+    (th/kit-vnode (p/AM-VIEW-TOGGLE) key (th/kit-style -1 -1 704 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
+      (th/kit-pi (p/AM-PROP-FG-RGBA) (th/themetokens-accent th)
+        (th/kit-pi (p/AM-PROP-CHECKED) (if checked 1 0) (th/kit-pi (p/AM-PROP-A11Y-TRAITS) (if checked 2 0) nil)))
+      (if (fx> (len a11y-label) 0) (th/kit-ps (p/AM-PROP-A11Y-LABEL) a11y-label nil) nil)
+      (if (fx= toggle-hid 0) nil (th/kit-eb (p/AM-EV-TOGGLE) toggle-hid nil)) nil))
 
   ;; Build a filter chip carrying chrome:chip or chrome:chip_active and AM_EV_TAP.
   (def kit-chip ((key i64) (th th/ThemeTokens) (label str) (active bool) (tap-hid i64)) -> ui/VNode
     (let* ((bg (if active (th/themetokens-accent th) (th/themetokens-chip th)))
            (fg (if active (th/themetokens-accent-fg th) (th/themetokens-fg th)))
            (role (if active (th/CHROME-CHIP-ACTIVE) (th/CHROME-CHIP)))
-           (st (ui/style-with-align (ui/style-with-pad (ui/style-with-min (ui/default-style) 704 704) 96 192 96 192)
-                                    (p/AM-ALIGN-CENTER))))
-      (ui/vnode-bind (ui/vnode-set-str (ui/vnode-set-i32 (ui/vnode-set-i32
-        (ui/v-box key st (list (ui/vnode-set-i32 (ui/v-text (fx+ key 1) (ui/default-style) label)
-                                                 (p/AM-PROP-FG-RGBA) fg)))
-        (p/AM-PROP-BG-RGBA) bg) (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-lg-q4 th))
-        (p/AM-PROP-A11Y-ROLE) role) (p/AM-EV-TAP) tap-hid)))
+           (txt (th/kit-vnode (p/AM-VIEW-TEXT) (fx+ key 1)
+                  (th/kit-style -1 -1 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
+                  (th/kit-pi (p/AM-PROP-FG-RGBA) fg nil) (th/kit-ps (p/AM-PROP-TEXT) label nil) nil nil)))
+      (th/kit-vnode (p/AM-VIEW-BOX) key (th/kit-style -1 -1 704 0 96 192 (p/AM-ALIGN-CENTER) (p/AM-JUSTIFY-START))
+        (th/kit-pi (p/AM-PROP-BG-RGBA) bg (th/kit-pi (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-lg-q4 th) nil))
+        (th/kit-ps (p/AM-PROP-A11Y-ROLE) role nil) (th/kit-eb (p/AM-EV-TAP) tap-hid nil) (list txt))))
 
   ;; Build the zero-size AM_VIEW_NATIVE "touch_kit.caps" probe reporting host_native_views_mask and code_epoch.
   (def kit-caps-probe ((key i64) (probe-hid i64)) -> ui/VNode
-    (ui/vnode-bind (ui/v-native key (ui/style-with-size (ui/default-style) 0 0) "touch_kit.caps" "{}")
-                   (p/AM-EV-NATIVE-EVENT) probe-hid))
+    (th/kit-vnode (p/AM-VIEW-NATIVE) key (th/kit-style 0 0 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
+      nil (th/kit-ps (p/AM-PROP-NATIVE-KIND) "touch_kit.caps" (th/kit-ps (p/AM-PROP-NATIVE-CONFIG) "{}" nil))
+      (th/kit-eb (p/AM-EV-NATIVE-EVENT) probe-hid nil) nil))
 
   ;; Pure fallback stepper slider when host_native_views_mask bit 0 is clear.
   (def kit-slider-stepper ((key i64) (th th/ThemeTokens) (val-q4 i64) (lo-q4 i64) (hi-q4 i64) (step-q4 i64)
                            (dec-hid i64) (inc-hid i64)) -> ui/VNode
-    (let* ((sn (k/slider-snap-q4 val-q4 lo-q4 hi-q4 step-q4))
-           (st (ui/style-with-align (ui/style-with-gap (ui/default-style) 128) (p/AM-ALIGN-CENTER))))
-      (ui/v-hstack key st (list (kit-button (fx+ key 1) th "-" dec-hid nil (fx> sn lo-q4))
-                                (th/kit-text-body (fx+ key 2) th (str sn))
-                                (kit-button (fx+ key 3) th "+" inc-hid nil (fx< sn hi-q4))))))
+    (let ((sn (k/slider-snap-q4 val-q4 lo-q4 hi-q4 step-q4)))
+      (th/kit-vnode (p/AM-VIEW-HSTACK) key (th/kit-style -1 -1 0 128 0 0 (p/AM-ALIGN-CENTER) (p/AM-JUSTIFY-START))
+        nil nil nil (list (kit-button (fx+ key 1) th "-" dec-hid nil (fx> sn lo-q4))
+                          (th/kit-text-body (fx+ key 2) th (str sn))
+                          (kit-button (fx+ key 3) th "+" inc-hid nil (fx< sn hi-q4))))))
 
   ;; Host-negotiated slider emitting AM_VIEW_NATIVE "touch_kit.slider" with bind_id/seq or pure stepper fallback.
   (def kit-slider ((key i64) (th th/ThemeTokens) (host-mask i64) (val-q4 i64) (lo-q4 i64) (hi-q4 i64)
                    (step-q4 i64) (seq i64) (native-hid i64) (dec-hid i64) (inc-hid i64)) -> ui/VNode
     (let ((sn (k/slider-snap-q4 val-q4 lo-q4 hi-q4 step-q4)))
       (if (and (not (fx= (fxand host-mask (NATIVE-VIEW-SLIDER)) 0)) (not (fx= native-hid 0)))
-        (let ((cfg (cat "{\"bind_id\":" (str native-hid) ",\"seq\":" (str seq) ",\"val\":" (str sn)
-                        ",\"min\":" (str lo-q4) ",\"max\":" (str hi-q4) ",\"step\":" (str step-q4) "}")))
+        (let* (((s0 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-new 128) "{\"bind_id\":") native-hid) ",\"seq\":") seq))
+               ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s0 ",\"val\":") sn) ",\"min\":") lo-q4))
+               ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s1 ",\"max\":") hi-q4) ",\"step\":") step-q4))
+               (cfg (strbuf-to-str (strbuf-push-byte! s2 125))))
           (if (fx<= (len cfg) 256)
-            (ui/vnode-bind (ui/v-native key (ui/style-with-size (ui/default-style) -1 704) "touch_kit.slider" cfg)
-                           (p/AM-EV-NATIVE-EVENT) native-hid)
+            (th/kit-vnode (p/AM-VIEW-NATIVE) key (th/kit-style -1 704 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
+              nil (th/kit-ps (p/AM-PROP-NATIVE-KIND) "touch_kit.slider" (th/kit-ps (p/AM-PROP-NATIVE-CONFIG) cfg nil))
+              (th/kit-eb (p/AM-EV-NATIVE-EVENT) native-hid nil) nil)
             (kit-slider-stepper key th sn lo-q4 hi-q4 step-q4 dec-hid inc-hid)))
         (kit-slider-stepper key th sn lo-q4 hi-q4 step-q4 dec-hid inc-hid))))
-
-  ;; Return true iff option label s contains no NUL, ASCII control (< 0x20), or DEL (0x7F) bytes.
-  (def- opt-clean? ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((b (byte s i)))
-        (if (or (fx< b 32) (fx= b 127)) nil (opt-clean? s (fx+ i 1) n)))))
-
-  ;; Verify all picker option labels are free of NUL, < 0x20 controls, and 0x7F.
-  (def- opts-clean? ((opts (list str))) -> bool
-    (if (null opts) t (and (opt-clean? (car opts) 0 (len (car opts))) (opts-clean? (cdr opts)))))
-
-  ;; Escape a pre-validated UTF-8 string into JSON double-quoted form using affine !strbuf in O(n) time.
-  (def- json-esc ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n) (strbuf-push-byte! sb 34)
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 34) (json-esc s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
-          ((fx= b 92) (json-esc s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
-          (t (json-esc s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
-
-  ;; Encode up to 32 picker option strings as a JSON array into !strbuf.
-  (def- json-opts ((opts (list str)) (first bool) (sb !strbuf)) -> !strbuf
-    (if (null opts) (strbuf-push-byte! sb 93)
-      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
-             ((s2 !strbuf) (json-esc (car opts) 0 (len (car opts)) (strbuf-push-byte! s1 34))))
-        (json-opts (cdr opts) nil s2))))
-
-  ;; Return the idx-th option label or fallback when out of range.
+  ;; Validate and JSON-encode up to 32 picker options ("" on invalid byte). The loop handles an
+  ;; escape where it stands, with one two-byte push, in the same pass that checks each byte.
+  (def- json-opts ((sb !strbuf) (opts (list str)) (cur str) (i i64)) -> str
+    (if (fx>= i (len cur))
+      (if (null opts) (strbuf-to-str (strbuf-push-str! sb "\"]}"))
+        (json-opts (strbuf-push-str! sb "\",\"") (cdr opts) (car opts) 0))
+      (let ((b (byte cur i)))
+        (cond ((or (fx< b 32) (fx= b 127)) (let ((_ (strbuf-to-str sb))) ""))
+              ((or (fx= b 34) (fx= b 92)) (json-opts (strbuf-push-u16! sb (fxor 92 (fxshl b 8))) opts cur (fx+ i 1)))
+              (t (json-opts (strbuf-push-byte! sb b) opts cur (fx+ i 1)))))))
+  ;; Return the idx-th option label or fallback when out of range, and pure sheet-button fallback.
   (def- nth-opt ((opts (list str)) (idx i64)) -> str
     (cond ((null opts) "Select") ((fx<= idx 0) (car opts)) (t (nth-opt (cdr opts) (fx- idx 1)))))
-
-  ;; Pure fallback picker button opening a selection sheet when host_native_views_mask bit 1 is clear.
-  (def kit-picker-sheet ((key i64) (th th/ThemeTokens) (selected-idx i64) (options (list str))
-                         (open-hid i64)) -> ui/VNode
+  ;; Pure fallback picker button for hosts without the native picker view.
+  (def kit-picker-sheet ((key i64) (th th/ThemeTokens) (selected-idx i64) (options (list str)) (open-hid i64)) -> ui/VNode
     (kit-button key th (nth-opt options selected-idx) open-hid nil t))
 
   ;; Host-negotiated picker emitting AM_VIEW_NATIVE "touch_kit.picker" (<= 32 opts, <= 1024 B) or pure fallback.
   (def kit-picker ((key i64) (th th/ThemeTokens) (host-mask i64) (selected-idx i64) (options (list str))
                    (seq i64) (native-hid i64) (open-hid i64)) -> ui/VNode
     (let ((n (len options)))
-      (if (and (not (fx= (fxand host-mask (NATIVE-VIEW-PICKER)) 0))
-               (not (fx= native-hid 0)) (fx>= n 1) (fx<= n 32) (opts-clean? options))
-        (let* (((sb !strbuf) (strbuf-new 256))
-               ((s1 !strbuf) (strbuf-push-str! sb (cat "{\"bind_id\":" (str native-hid) ",\"seq\":" (str seq)
-                                                       ",\"selected\":" (str (p/am-clamp-i64 selected-idx 0 (fx- n 1)))
-                                                       ",\"options\":[")))
-               (cfg (strbuf-to-str (strbuf-push-byte! (json-opts options t s1) 125))))
-          (if (fx<= (len cfg) 1024)
-            (ui/vnode-bind (ui/v-native key (ui/style-with-size (ui/default-style) -1 704) "touch_kit.picker" cfg)
-                           (p/AM-EV-NATIVE-EVENT) native-hid)
+      (if (and (not (fx= (fxand host-mask (NATIVE-VIEW-PICKER)) 0)) (not (fx= native-hid 0)) (fx>= n 1) (fx<= n 32))
+        (let* (((s0 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-new 256) "{\"bind_id\":") native-hid) ",\"seq\":") seq))
+               ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s0 ",\"selected\":") (p/am-clamp-i64 selected-idx 0 (fx- n 1))) ",\"options\":[\""))
+               (hd (car options)) (cfg (json-opts s1 (cdr options) hd 0)))
+          (if (and (fx> (len cfg) 0) (fx<= (len cfg) 1024))
+            (th/kit-vnode (p/AM-VIEW-NATIVE) key (th/kit-style -1 704 0 0 0 0 (p/AM-ALIGN-STRETCH) (p/AM-JUSTIFY-START))
+              nil (th/kit-ps (p/AM-PROP-NATIVE-KIND) "touch_kit.picker" (th/kit-ps (p/AM-PROP-NATIVE-CONFIG) cfg nil))
+              (th/kit-eb (p/AM-EV-NATIVE-EVENT) native-hid nil) nil)
             (kit-picker-sheet key th selected-idx options open-hid)))
         (kit-picker-sheet key th selected-idx options open-hid)))))
