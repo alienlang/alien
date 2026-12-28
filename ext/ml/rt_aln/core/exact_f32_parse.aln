@@ -1,0 +1,142 @@
+;;; core.exact_f32_parse -- Full-token ASCII decimal to IEEE-754 binary32, round-to-nearest-even.
+;;; Grammar: [+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?
+;;; No whitespace, hexadecimal, Inf, or NaN spellings. Overflow and underflow to zero preserve the sign.
+(module core.exact_f32_parse
+  (import result :as r)
+  (export parse-f32-bits parse-f32)
+
+  ;; Recognizes four ASCII digits: high nibbles are 3, and adding 6 must not set any bit 6.
+  ;; The lane masks are 0xf0f0f0f0, 0x30303030, 0x06060606 and 0x40404040, respectively.
+  (def- digit-word? ((w i64)) -> bool
+    (and (fx= (fxand w 4042322160) 808464432)
+         (fx= (fxand (fx+ w 101058054) 1077952576) 0)))
+
+  ;; Finds the end of a digit run without allocating or reading beyond the string.
+  (def- digit-end ((s str) (i i64) (end i64)) -> i64
+    (cond
+      ((fx>= i end) i)
+      ((and (fx<= (fx+ i 4) end) (digit-word? (bytes-u32-at s i))) (digit-end s (fx+ i 4) end))
+      ((fx<= (fxand (fx- (byte s i) 48) 255) 9) (digit-end s (fx+ i 1) end))
+      (t i)))
+
+  ;; Skips ASCII zeroes in a validated digit span, for leading-zero and sticky-tail checks.
+  (def- zero-end ((s str) (i i64) (end i64)) -> i64
+    (cond
+      ((fx>= i end) i)
+      ((and (fx<= (fx+ i 4) end) (fx= (bytes-u32-at s i) 808464432)) (zero-end s (fx+ i 4) end))
+      ((fx= (byte s i) 48) (zero-end s (fx+ i 1) end))
+      (t i)))
+
+  ;; Reads a byte at a grammar boundary, using 0 as the end-of-input sentinel.
+  (def- boundary-byte ((s str) (i i64) (end i64)) -> i64
+    (if (fx< i end) (byte s i) 0))
+
+  ;; Reads an already-validated exponent. The cap is the input length plus 46, so even maximal
+  ;; cancellation with the decimal point offset leaves the value outside the relevant orders.
+  (def- exponent-value ((s str) (i i64) (end i64) (cap i64) (acc i64)) -> i64
+    (cond ((fx>= acc cap) cap)
+          ((fx>= i end) acc)
+          (t
+           (let ((digit (fx- (byte s i) 48)))
+             (if (fx> acc (fx/ (fx- cap digit) 10)) cap
+               (exponent-value s (fx+ i 1) end cap (fx+ (fx* acc 10) digit)))))))
+
+  ;; An absent exponent is zero; a present exponent must consume the entire suffix.
+  (def- parse-exponent ((s str) (i i64) (end i64)) -> (? i64)
+    (cond
+      ((fx= i end) 0)
+      ((fx= (fxand (byte s i) 223) 69)
+       (let* ((start (fx+ i 1)) (c (boundary-byte s start end))
+              (a (if (or (fx= c 43) (fx= c 45)) (fx+ start 1) start)))
+         (if (or (fx= a end) (not (fx= (digit-end s a end) end))) nil
+           (let ((e (exponent-value s (zero-end s a end) end (fx+ end 46) 0)))
+             (if (fx= c 45) (fx- 0 e) e)))))
+      (t nil)))
+
+  ;; Picks the shorter of two spans without promoting their lengths.
+  (def- fxmin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Accumulates up to 16 digits in a fixnum before a single exact-integer update.
+  (def- digit-chunk ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (digit-chunk s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Computes acc * base^k by repeated squaring, with no precision limit.
+  (def- scale-power ((acc int) (base int) (k i64)) -> int
+    (requires (fx>= k 0))
+    (decreases k)
+    (cond ((fx= k 0) acc)
+          ((fx= k 1) (* acc base))
+          (t (scale-power (if (fx= (fxand k 1) 0) acc (* acc base)) (* base base) (fxshr k 1)))))
+
+  ;; Appends a validated digit span to an exact integer; callers retain at most 800 digits.
+  (def- append-digits ((s str) (i i64) (end i64) (acc int)) -> int
+    (if (fx>= i end) acc
+      (let* ((j (fxmin end (fx+ i 16)))
+             (scale (if (fx= (fx- j i) 16) (* acc 10000000000000000) (scale-power acc 10 (fx- j i)))))
+        (append-digits s j end (+ scale (digit-chunk s i j 0))))))
+
+  ;; Rounds an exact positive ratio at a binary32 unit. The quotient fits in 25 bits, including carry.
+  (def- round-ratio ((n int) (d int)) -> i64
+    (requires (and (>= n 0) (> d 0) (< n (* d 16777216))))
+    (ensures (and (fx>= result 0) (fx<= result 16777216)))
+    (let* ((q (/ n d)) (twice (* 2 (- n (* q d))))
+           (rounded (if (or (> twice d) (and (= twice d) (= (mod q 2) 1))) (+ q 1) q)))
+      (if (fixnump rounded) rounded (error "binary32 significand out of range"))))
+
+  ;; Normalizes n/d to [1, 2), keeping the exact value (n/d) * 2^e. The decimal-order seed is within four binades.
+  (def- round-binade ((n int) (d int) (e i64)) -> i64
+    (cond
+      ((< n d) (round-binade (* n 2) d (fx- e 1)))
+      ((>= n (* d 2)) (round-binade n (* d 2) (fx+ e 1)))
+      ((fx> e 127) 2139095040)
+      ((fx< e -150) 0)
+      ((fx< e -126)
+       (let ((shift (fx+ e 149)))
+         (if (fx< shift 0) (round-ratio n (* d 2)) (round-ratio (scale-power n 2 shift) d))))
+      ;; Adding the rounded significand lets a carry reach the next exponent, including infinity.
+      (t (fx+ (fxshl (fx+ e 126) 23) (round-ratio (* n 8388608) d)))))
+
+  ;; Converts c * 10^exp10. The decimal order provides a cheap log2 seed; exact comparisons correct it.
+  (def- decimal-bits ((c int) (exp10 i64) (order i64)) -> i64
+    (let* ((n (if (fx< exp10 0) c (scale-power c 10 exp10)))
+           (d (if (fx< exp10 0) (scale-power 1 10 (fx- 0 exp10)) 1))
+           (e (fx/ (fx* order 3322) 1000)))
+      (if (fx< e 0) (round-binade (scale-power n 2 (fx- 0 e)) d e)
+        (round-binade n (scale-power d 2 e) e))))
+
+  ;; Keeps 800 significant digits and replaces a nonzero discarded tail with one digit '1'.
+  ;; Every binary32 rounding boundary is odd * 2^k with odd < 2^25 and k >= -150.
+  ;; Its decimal expansion has at most 150 fractional places and at most 39 integer places.
+  ;; Thus a boundary cannot lie strictly between adjacent 800-digit prefixes of the same order.
+  ;; Both the real tail and the replacement lie in that open interval (or both are zero).
+  (def- significand-bits ((s str) (a i64) (b i64) (c i64) (d i64) (exp i64)) -> i64
+    (let* ((left (zero-end s a b)) (right (if (fx< left b) c (zero-end s c d)))
+           (order (fx+ exp (if (fx< left b) (fx- (fx- b left) 1) (fx- b right)))))
+      (cond
+        ((and (fx= left b) (fx= right d)) 0)
+        ((fx< order -46) 0)
+        ((fx> order 38) 2139095040)
+        (t
+         (let* ((nl (fxmin 800 (fx- b left))) (nr (fxmin (fx- 800 nl) (fx- d right)))
+                (l (fx+ left nl)) (rr (fx+ right nr))
+                (sticky (or (fx< (zero-end s l b) b) (fx< (zero-end s rr d) d)))
+                (prefix (append-digits s right rr (append-digits s left l 0)))
+                (power (fx- (fx+ order 1) (fx+ nl nr))))
+           (if sticky (decimal-bits (+ (* prefix 10) 1) (fx- power 1) order)
+             (decimal-bits prefix power order)))))))
+
+  ;; Returns the exact unsigned binary32 bit pattern, or Err if any byte is outside the decimal grammar.
+  (def parse-f32-bits ((s str)) -> (r/Result i64 str)
+    (let* ((end (len s)) (sign (boundary-byte s 0 end))
+           (a (if (or (fx= sign 43) (fx= sign 45)) 1 0)) (b (digit-end s a end))
+           (c (if (fx= (boundary-byte s b end) 46) (fx+ b 1) b)) (d (if (fx= c b) b (digit-end s c end)))
+           (exp (parse-exponent s d end)))
+      (if (or (and (fx= a b) (fx= c d)) (null exp)) (r/Err "invalid binary32 decimal")
+        (r/Ok (fxor (if (fx= sign 45) 2147483648 0) (significand-bits s a b c d exp))))))
+
+  ;; Widens the rounded binary32 result exactly for Alien callers, preserving signed zero and infinity.
+  (def parse-f32 ((s str)) -> (r/Result f64 str)
+    (match (parse-f32-bits s)
+      ((r/Ok bits) (r/Ok (f32-bits->f64 bits)))
+      ((r/Err msg) (r/Err msg)))))

@@ -1,0 +1,115 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln
+;;; Bit-pattern regression tests for core.exact_f32_parse, discovered by run_ml_tests.aln rt_aln.
+;;; Runner: alien-run
+(import core.exact_f32_parse :as f)
+(import result :as r)
+
+;; Decimal oracle vectors checked with C-locale strtof, including inputs that double-round via binary64.
+(def- vectors () -> (list (pair str i64))
+  (list
+    (cons "0" 0)
+    (cons "-0" 2147483648)
+    (cons "+0." 0)
+    (cons "-.0" 2147483648)
+    (cons "000.000e+9999999999999999999999" 0)
+    (cons "+.5" 1056964608)
+    (cons "2." 1073741824)
+    (cons "00012.50E-01" 1067450368)
+    (cons "16777217.0" 1266679808)
+    (cons "16777219.0" 1266679810)
+    (cons "1.000000059604644775390625000001" 1065353217)
+    (cons "1.000000178813934326171874999999" 1065353217)
+    (cons "-1.000000059604644775390625000001" 3212836865)
+    (cons "16777217.000000000000001" 1266679809)
+    (cons "16777218.999999999999999" 1266679809)
+    (cons "0.99999997019767761230468749" 1065353215)
+    (cons "0.9999999701976776123046875" 1065353216)
+    (cons "0.99999997019767761230468751" 1065353216)
+    (cons "1e-45" 1)
+    (cons "1.401298464324817e-45" 1)
+    (cons "1e-46" 0)
+    (cons "-1e-46" 2147483648)
+    (cons "7.006492321624085354618647916449580656401309709382578858785341419448955413429303007433190941810607910156249e-46" 0)
+    (cons "7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625e-46" 0)
+    (cons "7.006492321624085354618647916449580656401309709382578858785341419448955413429303007433190941810607910156251e-46" 1)
+    (cons "2.1019476964872256063855943749348741969203929128147736576356024258346866240287909022299572825431823730468749e-45" 1)
+    (cons "2.101947696487225606385594374934874196920392912814773657635602425834686624028790902229957282543182373046875e-45" 2)
+    (cons "1.17549428075736429172788299103576651332285899275899042768296311842500306496517303855853242566809058189392089843749e-38" 8388607)
+    (cons "1.1754942807573642917278829910357665133228589927589904276829631184250030649651730385585324256680905818939208984375e-38" 8388608)
+    (cons "1.17549428075736429172788299103576651332285899275899042768296311842500306496517303855853242566809058189392089843751e-38" 8388608)
+    (cons "3.4028234663852886e+38" 2139095039)
+    (cons "3.40282356779733661637539395458142568447e38" 2139095039)
+    (cons "3.40282356779733661637539395458142568448e38" 2139095040)
+    (cons "-3.40282356779733661637539395458142568448e38" 4286578688)
+    (cons "-3.40282356779733661637539395458142568447e38" 4286578687)
+    (cons "1e39" 2139095040)
+    (cons "1e+9999999999999999999" 2139095040)
+    (cons "-1e+9999999999999999999" 4286578688)
+    (cons "1e-9999999999999999999" 0)
+    (cons "-1e-9999999999999999999" 2147483648)
+    (cons "0.1000000000000000000000000000001" 1036831949)
+    (cons "1e+38" 2123789977)))
+
+;; Rejects empty, partial, non-ASCII, and non-decimal spellings rather than accepting a prefix.
+(def- malformed () -> (list str)
+  (list "" "+" "-" "." "+." "-." "e1" ".e1" "1e" "1e+" "1e-" "1e2e3" "1.2.3" "1e1.0"
+        "1e+-2" "--1" "++1" " 1" "1 " "1\n" "x1" "1x" "1_0" "1,0" "0x1p0" "inf" "-infinity" "nan"
+        "123:456" "123/456" "123A456" "12@3456" "1e999999999999999999x" (cat "123" (bytes-byte 0) "456")
+        (cat "123" (bytes-byte 255) "456")))
+
+;; Uses O(n) construction so long input generation does not obscure parser behavior.
+(def- zeroes ((n i64)) -> str (bytes-from-tvec (u8-vec-make n 48) 0 n))
+
+;; At exactly 300,000 mantissa digits, a final 1 moves an even tie up; a zero must not.
+;; Also crosses the cutoff before the dot, checks exponent cancellation, and exercises leading zeroes.
+(def- long-vectors () -> (list (pair str i64))
+  (let* ((tie "1.000000059604644775390625") (pad (zeroes (fx- 300000 (len tie))))
+         (cutoff-pad (zeroes (fx- 800 (len tie))))
+         (nines (bytes-from-tvec (u8-vec-make (fx+ 1 (len pad)) 57) 0 (fx+ 1 (len pad))))
+         (integer-pad (zeroes 299991)) (leading (zeroes 299999)))
+    (list (cons (cat tie pad "0") 1065353216)
+          (cons (cat tie pad "1") 1065353217)
+          (cons (cat "1.000000059604644775390624" nines) 1065353216)
+          (cons (cat tie cutoff-pad "1") 1065353217)
+          (cons (cat tie cutoff-pad "01") 1065353217)
+          (cons (cat "16777217" integer-pad "1.e-299992") 1266679809)
+          (cons (cat "." leading "1e300000") 1065353216)
+          (cons (cat "1e-" leading "1") 1036831949))))
+
+;; Clips untrusted test input for a compact failure message.
+(def- preview ((s str)) -> str (sub s 0 (if (fx< (len s) 64) (len s) 64)))
+
+;; Checks both the raw pattern and the exact widened API, including the signs of zero and infinity.
+(def- check-bits ((s str) (expected i64)) -> i64
+  (match (f/parse-f32-bits s)
+    ((r/Ok b)
+     (match (f/parse-f32 s)
+       ((r/Ok v)
+        (if (and (fx= b expected) (fx= (f64->f32-bits v) expected)) 1
+          (error (cat "binary32 bits for " (preview s) ": expected " (str expected) ", got " (str b)))))
+       ((r/Err msg) (error msg))))
+    ((r/Err msg) (error (cat msg ": " (preview s))))))
+
+;; A malformed input must produce Err, including garbage beyond the retained 800 digits.
+(def- check-bad ((s str)) -> i64
+  (if (and (r/err-p (f/parse-f32-bits s)) (r/err-p (f/parse-f32 s))) 1
+    (error (cat "accepted malformed decimal: " (preview s)))))
+
+;; Checks each input against its reference pattern and returns the number of successes.
+(def- check-vectors ((xs (list (pair str i64))) (n i64)) -> i64
+  (if (null xs) n (let ((v (car xs))) (check-vectors (cdr xs) (fx+ n (check-bits (car v) (cdr v)))))))
+
+;; Counts malformed-token refusals.
+(def- check-malformed ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n (check-malformed (cdr xs) (fx+ n (check-bad (car xs))))))
+
+;; Pure entry for the no-capabilities profile matrix.
+(def check-count () -> i64
+  (fx+ (check-vectors (vectors) (check-vectors (long-vectors) 0))
+       (check-malformed (malformed) (check-bad (cat "1." (zeroes 299999) ":")))))
+
+;; Emits the runtime runner's pass marker after every pure check has succeeded.
+(def xa-cli-main () -> i64 !io
+  (let ((n (check-count)))
+    (print (cat "[PASS] exact binary32 decimal parser: " (str n) " checks"))
+    0))
