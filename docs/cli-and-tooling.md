@@ -1464,6 +1464,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `test-lib`, and then by `--exclude dw` when CI runs DW separately.
     The checker requires the covering targets to run their full recipes from
     reachable arms of the `linux-domain-suites` shard case.
+  - [`tools/ci/ci_required.aln`](../tools/ci/ci_required.aln) requires `make templates-check` in
+    `core-and-mt` and `make compiler-repeat-check` in `cold-bootstrap-x64`, and pins the recipes of both.
 - **`make check-perf-guard-coverage`:** Runs [`tools/scripts/check_perf_guard_coverage.aln`](../tools/scripts/check_perf_guard_coverage.aln) (also enforced from the trusted ref by `check_pre_push.aln` on `--staged` and `<base>..<head>` whenever any file is deleted or moved, or `bench/**`, shared workload sources outside `bench/`, `catalog.aln`, `perf_guard_verdict.aln`, or coverage-gate files change, with Tier-3 review required on manifest/gate edits): fails closed when a `bench/<suite>/` directory has no verified binding in [`coverage_manifest.sexp`](../bench/perf_guard/coverage_manifest.sexp). See the [coverage gate](../bench/perf_guard/README.md#benchmark-coverage-gate-make-check-perf-guard-coverage).
 - **`make check-lean-extraction`:** Runs
   [`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln) (`~5-10 s` full

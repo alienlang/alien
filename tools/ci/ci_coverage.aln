@@ -39,9 +39,9 @@
     check-ci-coverage
     run-self-test
     ;; For ci_required.aln.
-    leading-spaces yaml-block-scalar-p unquote-yaml-scalar find-yaml-kv-colon wf-st
-    scan-workflow-yaml join-mk-cont-loop collect-summary-result-map strip-unquoted-comment advance-quote-state
-    split-shell-cmds-loop tokenize-shell-cmd shell-assign-p st-assert st-sum)
+    split-hws strip-unquoted-comment strip-grouped-amp join-mk-cont-loop find-mk-rule-colon mk-directive-line-p mk-define-start-p
+    mk-conditional-depth leading-spaces find-yaml-kv-colon yaml-block-scalar-p unquote-yaml-scalar wf-st scan-workflow-yaml
+    collect-summary-result-map advance-quote-state split-shell-cmds-loop tokenize-shell-cmd shell-assign-p target-char-p st-assert st-sum)
 
   ;; ===========================================================================
   ;; Character & Token Helpers
@@ -51,7 +51,7 @@
   (def- hws-p ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
 
   ;; True when byte `b` is valid inside a Makefile target identifier (`[a-zA-Z0-9_-]`).
-  (def- target-char-p ((b i64)) -> bool
+  (def target-char-p ((b i64)) -> bool
     (or (and (fx>= b 97) (fx<= b 122))
         (and (fx>= b 65) (fx<= b 90))
         (and (fx>= b 48) (fx<= b 57))
@@ -118,7 +118,7 @@
          (split-hws-loop s j n (cons (sub s i j) acc))))))
 
   ;; Split `s` into non-empty horizontal-whitespace-delimited tokens.
-  (def- split-hws ((s str)) -> (list str) (split-hws-loop s 0 (len s) nil))
+  (def split-hws ((s str)) -> (list str) (split-hws-loop s 0 (len s) nil))
 
   ;; Sort and deduplicate a string list using `str`'s O(N log N) `sort-strings` and `uniq-sorted`.
   (def- sort-uniq ((xs (list str))) -> (list str) (s/uniq-sorted (s/sort-strings xs)))
@@ -160,7 +160,7 @@
 
   ;; Find index of rule separator `:` (supporting `::` and grouped `&:`) on a non-tab Makefile line,
   ;; returning -1 if it is a variable assignment (`:=`, `::=`, `?=`, `+=`, `!=`, or `=` before `:`) or has no colon.
-  (def- find-mk-rule-colon ((ln str) (i i64) (n i64)) -> i64
+  (def find-mk-rule-colon ((ln str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       -1
       (let ((b (at ln i)))
@@ -175,7 +175,7 @@
           (t (find-mk-rule-colon ln (fx+ i 1) n))))))
 
   ;; Strip trailing `&` from grouped target syntax (`test-a test-b&:`).
-  (def- strip-grouped-amp ((lhs str)) -> str
+  (def strip-grouped-amp ((lhs str)) -> str
     (let* ((tr (s/trim-right lhs))
            (n (len tr)))
       (if (and (fx> n 0) (fx= (at tr (fx- n 1)) 38))
@@ -224,7 +224,7 @@
       (t (mk-lhs-static-rule-p (cdr toks)))))
 
   ;; True when `tr` is a GNU Make conditional directive that preserves active rule association across recipe lines.
-  (def- mk-directive-line-p ((tr str)) -> bool
+  (def mk-directive-line-p ((tr str)) -> bool
     (or (equal tr "else")
         (equal tr "endif")
         (s/starts-with tr "ifeq ")
@@ -236,7 +236,7 @@
         (s/starts-with tr "else ")))
 
   ;; True when `tr` opens a GNU Make multi-line `define` macro block (whose body is not a rule).
-  (def- mk-define-start-p ((tr str)) -> bool
+  (def mk-define-start-p ((tr str)) -> bool
     (or (s/starts-with tr "define ")
         (s/starts-with tr "override define ")
         (s/starts-with tr "export define ")))
@@ -278,7 +278,7 @@
       (strip-shell-comment-loop body 0 (len body) 0 t)))
 
   ;; Update nesting for a Make directive. An else-if is still part of the same conditional.
-  (def- mk-conditional-depth ((tr str) (depth i64)) -> i64
+  (def mk-conditional-depth ((tr str) (depth i64)) -> i64
     (cond ((equal tr "endif") (fx- depth 1))
           ((s/starts-with tr "else") depth)
           (t (fx+ depth 1))))

@@ -16,15 +16,16 @@
 #                             GIF check, and post-push `check_pre_push` audit on pushes to `main`) using
 #                             exact-hash cold-bootstrapped tools; bootstraps on cache miss.
 #   bootstrap-and-crossbuild  warm-seeded Stage-1 -> Stage-2 -> Stage-3 exact fixed point (falls back to cold
-#                             `stage0_vm` on miss/failure), parallel `make -j$(nproc) tools`, `templates-check`,
+#                             `stage0_vm` on miss/failure), parallel `make -j$(nproc) tools`,
 #                             cross-builds AArch64 Linux & Apple artifacts (including `stage1_macos.o` and native
 #                             ARM64 ACR ELFs), uploads `linux-x64-build.tar.zst` and `multi-target-artifacts`.
 #   arm-host-crossbuild       downloads `linux-x64-build`: cross-builds the AArch64 Linux host tools (`alien-compiler`,
 #                             `alien`, `alien-run`) and uploads `arm-host-tools` for `linux-aarch64`.
 #   cold-bootstrap-x64        runs in parallel from t=0: full README from-scratch C `stage0_vm --bootstrap`
 #                             (Stage-0 -> Stage-1 == Stage-2 == Stage-3) + clean `alien`/`alien-run` build,
-#                             publishes the exact-hash docs-fast cache, and uploads `cold-toolchain.sha256`.
-#   core-and-mt               downloads `linux-x64-build`: Core gates (Phase 0, air-m2, air-m5a, examples,
+#                             publishes the exact-hash docs-fast cache, which also seeds `bootstrap-and-crossbuild`, and
+#                             uploads `cold-toolchain.sha256`.
+#   core-and-mt               downloads `linux-x64-build`: Core gates (Phase 0, air-m2, templates-check, air-m5a, examples,
 #                             test-hygiene, ci-coverage, `check_pre_push --self-test`, offline installer tests, NEON/SDOT,
 #                             side by side via `tools/ci/run_gates.aln`, plus post-push
 #                             `check_pre_push` audit on pushes to `main`), every executable
@@ -324,36 +325,87 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Everything this job reads, checked with a file trace of the whole job. Cone mode adds the files directly in / and
+          # tests/. Only wildcards in the Makefile look into ext/; with these two folders they see the same as in a full tree.
+          sparse-checkout: |
+            src
+            lib
+            tools
+            ext/ml
+            ext/ml_mobile
+            tests/acr
+            tests/compiler
+            tests/ir_verify
+            tests/tools
+
+      - name: Check that no listed directory is partial
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Each folder must hold tracked files, none left out by the sparse checkout (tag S), and every file that is not left
+          # out must be on disk unchanged. An error in git or awk fails the step.
+          git ls-files -t --error-unmatch -- src lib tools ext/ml ext/ml_mobile tests/acr tests/compiler tests/ir_verify tests/tools \
+            | awk '$1 != "H" { print "FAIL: not checked out: " $0; bad = 1 } END { exit bad }'
+          git diff --exit-code --stat
 
       - name: Install build tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential clang llvm zstd
-
-      - name: Restore compiler seed cache
-        id: seed
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
-        with:
-          path: .ci-seed-cache
-          key: alien-seed-linux-x64-${{ hashFiles('src/**/*.aln', 'Makefile') }}
-          restore-keys: |
-            alien-seed-linux-x64-
-
-      - name: Fresh Stage-1 -> Stage-2 == Stage-3 fixed point, templates check & parallel tools
         shell: bash
+        run: |
+          set -euo pipefail
+          # The cold fallback needs a C11 compiler with libm, the archive needs zstd; nothing here runs clang or llvm.
+          if command -v make > /dev/null && command -v zstd > /dev/null \
+             && printf '#include <math.h>\nint main(int c, char **v) { (void)v; return (int)floor(c / 2.0); }\n' \
+                | cc -std=c11 -x c - -o /dev/null -lm; then
+            echo "[OK] make, zstd and a C11 compiler with libm are on the image"
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq build-essential zstd
+          fi
+
+      # The seed is a compiler that cold-bootstrap-x64 built from the C VM. This job never saves one. cold-bootstrap-x64 saves only
+      # under a key that has no entry yet, so a bad entry under the exact key comes back in every run with the same sources until
+      # someone deletes it by hand. If this job accepts it, ci-summary fails, because it compares the compiler with the cold one.
+      - name: Restore the newest cold-built compiler as the seed (read-only)
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: .ci-docs-tools
+          key: alien-cold-docs-tools-v2-linux-x64-${{ hashFiles('src/**/*.aln', 'Makefile', 'tools/bootstrap/stage0_vm.c', 'tools/**/*.aln', 'lib/**/*.aln') }}
+          restore-keys: |
+            alien-cold-docs-tools-v2-linux-x64-
+
+      - name: Fresh Stage-1 -> Stage-2 == Stage-3 fixed point & parallel tools
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
           NPROC=$(nproc)
           mkdir -p build
           make assemble
 
+          # One compile is enough here when the seed turns this source into itself byte for byte: Stage-2 and Stage-3 would run
+          # the same compiler on the same source again. cold-bootstrap-x64 runs these two instead, with the same file names
+          # (`make compiler-repeat-check`). The key of the seed does not matter. Tags run all three stages.
+          one_compile_proof() {
+            [ "$REF_TYPE" != "tag" ] && cmp -s .ci-docs-tools/alien-compiler "$1"
+          }
+
           WARM_OK=0
-          if [ -x .ci-seed-cache/alien-compiler ]; then
+          if [ -x .ci-docs-tools/alien-compiler ]; then
             WDIR=$(mktemp -d build/.warm.XXXXXX)
+            S1_OK=0
             echo "[warm-bootstrap] Seeding Stage-1 from cached alien-compiler, then proving explicit Stage-2 == Stage-3 on HEAD"
-            if .ci-seed-cache/alien-compiler --call xa-compile-air-m4b-elf-packed \
+            if .ci-docs-tools/alien-compiler --call xa-compile-air-m4b-elf-packed \
                  --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s1" -- --compiler-host \
-               && chmod +x "$WDIR/s1" \
+               && chmod +x "$WDIR/s1"; then
+              S1_OK=1
+            fi
+            if [ "$S1_OK" -eq 1 ] && one_compile_proof "$WDIR/s1"; then
+              # Stage-1 is the seed, so Stage-2 would repeat the compile that just ran, and Stage-3 with it.
+              mv -f "$WDIR/s1" build/alien-compiler
+              echo "[PASS] Exact warm fixed point (one compile): seed == Stage-1 ($(wc -c < build/alien-compiler) B, sha256=$(sha256sum build/alien-compiler | awk '{print $1}'))"
+              WARM_OK=1
+            elif [ "$S1_OK" -eq 1 ] \
                && "$WDIR/s1" --call xa-compile-air-m4b-elf-packed \
                  --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s2" -- --compiler-host \
                && chmod +x "$WDIR/s2" \
@@ -383,12 +435,6 @@ jobs:
           if [ ! -x build/alien-compiler-selftest ]; then
             make -j"$NPROC" NO_CACHE=1 COMPILER=build/alien-compiler build/alien-compiler-selftest
           fi
-          make templates-check
-
-          # Populate warm seed cache (compiler only; docs-fast cache is published strictly from cold-bootstrap-x64).
-          mkdir -p .ci-seed-cache
-          cp -f build/alien-compiler .ci-seed-cache/alien-compiler
-          chmod +x .ci-seed-cache/alien-compiler
 
       - name: Cross-build AArch64 Linux and Apple artifacts
         shell: bash
@@ -509,6 +555,9 @@ jobs:
           sha256sum build/alien-compiler build/alien build/alien-run | tee cold-sha/cold-toolchain.sha256
           cp -f build/alien-compiler build/alien build/alien-run .ci-docs-tools/
           chmod +x .ci-docs-tools/alien-compiler .ci-docs-tools/alien .ci-docs-tools/alien-run
+
+      - name: Repeat Stage-2 and Stage-3 of the warm build, since the bootstrap job may stop after one compile
+        run: make compiler-repeat-check
 
       - name: Publish exact-hash cold-bootstrapped docs toolchain (save-only after cold build succeeds)
         if: steps.cold-docs-lookup.outputs.cache-hit != 'true'
@@ -825,6 +874,7 @@ jobs:
             'lean-extraction@600: make check-lean-extraction' \
             'phase-0@300: build/alien-test --only 0 --dir src' \
             'air-m2-selftest@300: make air-m2-selftest' \
+            'templates-check@300: make templates-check' \
             'examples@300: make examples' \
             'test-hygiene@120: make check-test-hygiene' \
             'ci-coverage@120: make check-ci-coverage' \

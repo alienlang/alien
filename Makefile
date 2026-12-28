@@ -5973,6 +5973,28 @@ stage0-verify: build/xa_compiler_all.aln
 	PATH="$$HOME/.local/bin:$$PATH" $(CC) -O3 -std=c11 -Wall -Wextra -Werror -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
 	"$$s0d/stage0_vm" --verify-stage1 --bootstrap build/xa_compiler_all.aln "$$s0d/alien-compiler"
 
+# Let the compiler repeat Stage-2 and Stage-3 of the warm build and require the bytes of build/alien-compiler each time. The
+# bootstrap job in CI may accept its seed after one compile, so the cold bootstrap job runs this to catch output that changes
+# between runs or that depends on the paths of the warm build. The compile sees its source, its command line and its
+# environment, so the names, and the variables that make would add, must stay as in the step of that job. What still differs,
+# and so stays unchecked: s1 is a copy of the compiler and not the output of a seed, the random part of the directory name, and
+# the environment that GitHub gives each job, with the REF_TYPE of that step.
+.PHONY: compiler-repeat-check
+compiler-repeat-check:
+	@set -eu; \
+	if [ "$$(uname -s)-$$(uname -m)" != Linux-x86_64 ]; then echo "[SKIP] compiler-repeat-check: needs Linux x86-64"; exit 0; fi; \
+	[ -x build/alien-compiler ] && [ -f build/xa_compiler_all.aln ] || { echo "compiler-repeat-check: build the compiler first" >&2; exit 1; }; \
+	unset MAKEFLAGS MFLAGS MAKELEVEL ALIEN_DERIVED_CACHE DERIVED_CACHE_DIR PRE_PUSH_BASE; \
+	WDIR=$$(mktemp -d build/.warm.XXXXXX); trap 'rm -rf -- "$$WDIR"' EXIT; trap 'exit 1' HUP INT TERM; \
+	cp build/alien-compiler "$$WDIR/s1"; \
+	for i in 1 2; do \
+		out="$$WDIR/s$$((i + 1))"; \
+		"$$WDIR/s$$i" --call xa-compile-air-m4b-elf-packed --aln-file-arg build/xa_compiler_all.aln --out-elf "$$out" -- --compiler-host; \
+		chmod +x "$$out"; \
+		cmp build/alien-compiler "$$out"; \
+	done; \
+	echo "[PASS] compiler-repeat-check: Stage-2 and Stage-3 of the warm build gave the same bytes"
+
 # Check or install optional dev/test/verify/bench host dependencies (supports rootless ~/.local)
 check-deps:
 	./tools/scripts/setup-deps.sh --check
