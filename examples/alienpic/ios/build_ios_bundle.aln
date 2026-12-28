@@ -54,6 +54,16 @@
               "--file" (sh/path-join root "ext/touch/ios/sdk/sdk_symbols.als")
               "--out-obj" out)))))
 
+;; Emit the two objects of the UIKit host that a release has: project.yml builds every configuration as one.
+(def- emit-ios-host ((alien-bin str) (root str) (leaf-dir str) (prefix str) (target str)) -> i64 (!io !exec !fs-ro)
+  (let* ((base (sh/path-join leaf-dir prefix)) (out (cat base "uikit_host.o")) (symbols (cat base "uikit_host_symbols.o")))
+    (if (or (sh/symlink-p leaf-dir) (sh/symlink-p out) (sh/dir-p out) (sh/symlink-p symbols) (sh/dir-p symbols))
+      (progn (print-err (cat "[FAIL] unsafe output path: " out)) 1)
+      (ic/run-cmd (cat "emit UIKit host (" target ")")
+        (list "env" (cat "HOST_DIR=" (sh/path-join root "ext/touch/ios/host"))
+              (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+              (sh/path-join root "ext/touch/ios/host/join_host.aln") "objects" alien-bin target "17.0" base)))))
+
 ;; Emit the Pure Alien AlienPic iOS entry object (bundled bytecode or embedded AOT).
 (def- emit-ios-app ((alien-bin str) (root str) (leaf-dir str)
                     (entry-src str) (out-name str) (target str)) -> i64 (!io !exec !fs-ro)
@@ -233,7 +243,11 @@
                         (let ((r (emit-ios-symbols alien-bin root leaf-dir "am_sdk_symbols_ios_arm64.o" "aarch64-apple-ios")))
                           (if (not (fx= r 0)) r
                             (emit-ios-symbols alien-bin root leaf-dir "am_sdk_symbols_sim_arm64.o" "aarch64-apple-ios-sim")))))
-                (rc1a (if (not (fx= rc1s 0)) rc1s
+                (rc1h (if (not (fx= rc1s 0)) rc1s
+                        (let ((r (emit-ios-host alien-bin root leaf-dir "am_ios_arm64_" "aarch64-apple-ios")))
+                          (if (not (fx= r 0)) r
+                            (emit-ios-host alien-bin root leaf-dir "am_sim_arm64_" "aarch64-apple-ios-sim")))))
+                (rc1a (if (not (fx= rc1h 0)) rc1h
                         (let ((r (emit-ios-app alien-bin root leaf-dir entry-src "alienpic_app_ios_arm64.o" "aarch64-apple-ios")))
                           (if (not (fx= r 0)) r
                             (emit-ios-app alien-bin root leaf-dir entry-src "alienpic_app_sim_arm64.o" "aarch64-apple-ios-sim")))))

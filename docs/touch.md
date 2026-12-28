@@ -260,7 +260,7 @@ Every widget takes a stable integer `key` (preserving native view identity and a
 
 ### Native Platform Chrome Delegation (`chrome:*` Roles)
 
-Setting `AM_PROP_A11Y_ROLE` (`104`, or `dsl/p-a11y-role`) to a `chrome:*` token delegates authentic platform surface styling to the host ([`ext/touch/ios/AMUIKitHostChrome.h`](../ext/touch/ios/AMUIKitHostChrome.h) on iOS, [`AndroidViewChromeStyle.java`](../ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidViewChromeStyle.java) on Android) without branching your `.aln` code per OS:
+Setting `AM_PROP_A11Y_ROLE` (`104`, or `dsl/p-a11y-role`) to a `chrome:*` token delegates authentic platform surface styling to the host ([`host_chrome.als`](../ext/touch/ios/host/host_chrome.als) on iOS, [`AndroidViewChromeStyle.java`](../ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidViewChromeStyle.java) on Android) without branching your `.aln` code per OS:
 
 - **Screen & Navigation Chrome:**
   - `chrome:root`: Root page surface and system-bar background coordination.

@@ -31,11 +31,11 @@ AlienTouch renders **real native platform views** on both mobile operating syste
 
 - **iOS ([`ext/touch/ios/`](../ext/touch/ios/)):**
   [`am_ios_reconciler.c`](../ext/touch/ios/am_ios_reconciler.c) validates binary `AMBP v1` patches and
-  drives [`AMUIKitHost.m`](../ext/touch/ios/AMUIKitHost.m), which mounts native `UIKit` controls
+  drives the UIKit host, written in Typed Alien-S ([`ios/host/`](../ext/touch/ios/host/)), which mounts native `UIKit` controls
   (`UIScrollView`, `UILabel`, `UIButton`, `UITextField`, `UISwitch`, `UIImageView`, and native
   `UISheetPresentationController` sheets) with `CATransaction` batching and Core Animation compositing.
   Navigation pushes and pops use a host-managed Core Animation stack
-  ([`AMUIKitHostPresent.h`](../ext/touch/ios/AMUIKitHostPresent.h)) rather than `UINavigationController`.
+  ([`host_present.als`](../ext/touch/ios/host/host_present.als)) rather than `UINavigationController`.
 - **Android ([`ext/touch/android/`](../ext/touch/android/)):** [`am_jni_bridge.c`](../ext/touch/android/am_jni_bridge.c) and [`AndroidViewBackend.java`](../ext/touch/android/sdk/java/com/alien/touch/sdk/AndroidViewBackend.java) mount real Android Material 3 views (`AlienLayoutViewGroup`, pooled drawables, native scroll containers, inputs, and dialogs).
 - **What stays authentic out of the box:** native scroll deceleration and bounce physics, platform IME composition and default spellcheck, Dynamic Type / font scaling, VoiceOver, TalkBack, and GPU-composited native transitions.
 
@@ -47,7 +47,7 @@ This is an honest trade-off of any cross-platform view abstraction:
 - Several platform-specific UI details are not automatically available in portable `.aln` code:
   - Explicit autofill and password-manager hints (`UITextContentType` on iOS, `autofillHints` on Android) are not yet exposed as portable view props (only the OS's default heuristics on native text fields apply today).
   - On iOS, because navigation is host-managed rather than backed by `UINavigationController`, system navigation bars, large collapsing titles, and interactive edge-pan pop gestures are not provided automatically unless you embed screens inside a native `UINavigationController`.
-  - Brand-new OS surfaces (iOS Widgets, Live Activities, App Intents, newly introduced sheet detents, or platform-specific Material components) require either a thin binding in the native host shell (`AMUIKitHost.m` / `AndroidViewBackend.java`) or mounting the native view directly inside an `AM_VIEW_NATIVE` slot using Swift/SwiftUI or Kotlin/Compose.
+  - Brand-new OS surfaces (iOS Widgets, Live Activities, App Intents, newly introduced sheet detents, or platform-specific Material components) require either a thin binding in the native host (`ext/touch/ios/host` / `AndroidViewBackend.java`) or mounting the native view directly inside an `AM_VIEW_NATIVE` slot using Swift/SwiftUI or Kotlin/Compose.
 
 ---
 

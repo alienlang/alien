@@ -3,7 +3,9 @@
 ;;; Targets: aarch64-apple-ios and aarch64-apple-ios-sim, both with --alien-s --hidden --verify-ir and -O2. Only the codec
 ;;; takes -Os, which is faster for it (opt-flag in lib/touch/layout_build.aln). Only the FP am_uikit_leaf_s.aln and
 ;;; am_anim_abi.als add --allow-fp-simd, the integer-only leaves stay GPR-only.
-;;; AlienTouchIosLeafS bundles the reconciler, UIKit projection and registry, and native-service leaves.
+;;; AlienTouchIosLeafS bundles the UIKit host of ios/host and the reconciler, UIKit projection and registry, and native-service leaves.
+;;; One archive serves every configuration. Reload, gesture tapes and the error label are in a member of their own, uikit_host_dev.o. Only
+;;; AMUIKitHost.m compiled for a debug build refers to it, so the linker leaves it out of a release.
 ;;; Its single staged header is standalone, with no core header dependency.
 ;;; AlienTouchCoreLeafS also defines the C APIs of am_primitives.h (am_prim_*) and am_layout_v2.h (am_varlist_*).
 ;;; AlienTouchCoreLeafS bundles am_core_s_*, am_anim_s_*, am_layout_s_*, am_rec_s_*, am_reload_s_*
@@ -45,16 +47,29 @@
                                (at r1 2)))
                nil)))))
 
+;; One mode of the UIKit host's own script: its status, output and messages.
+(def- host-mode ((mode str) (alien-bin str) (target str) (prefix str)) -> (tuple i64 str str) (!exec !fs-ro)
+  (sh/exec-cmd (list (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run") "--lib-dir" "lib"
+                     "ext/touch/ios/host/join_host.aln" mode alien-bin target "17.0" prefix) ""))
+;; The UIKit host for a slice. Returns its three objects, or nil on failure.
+(def- host-objs ((alien-bin str) (sdir str) (target str)) -> (? (list str)) (!exec !fs-ro !io)
+  (let* ((prefix (cat sdir "/am_")) (r0 (host-mode "objects" alien-bin target prefix))
+         (r (if (= (at r0 0) 0) (host-mode "dev" alien-bin target prefix) r0)))
+    (if (= (at r 0) 0) (list (cat prefix "uikit_host.o") (cat prefix "uikit_host_symbols.o") (cat prefix "uikit_host_dev.o"))
+      (progn (print-err (cat "build_leaf_xcframework: the UIKit host failed for " target ":\n" (at r 2))) nil))))
+
 ;; Build one or more arm64 Mach-O slices from `srcs` and archive them into a static library.
 (def- build-slice-multi ((alien-bin str) (srcs (list str)) (stem str) (lib-name str)
                          (target str) (out-dir str) (slice-name str)) -> i64 (!exec !fs !io)
   (let* ((sdir (cat out-dir "/" slice-name))
          (lib-a (cat sdir "/" lib-name))
          (_ (sh/mkdir-p sdir))
-         (objs (compile-slice-objs alien-bin srcs sdir stem target slice-name 0 nil)))
-    (if (null objs)
+         (objs (compile-slice-objs alien-bin srcs sdir stem target slice-name 0 nil))
+         (with-host (equal stem "am_ios_leaf_s"))
+         (host (if (and with-host (not (null objs))) (host-objs alien-bin sdir target) nil)))
+    (if (or (null objs) (and with-host (null host)))
       1
-      (let ((r2 (sh/exec-cmd (append (list "libtool" "-static" "-o" lib-a) (reverse objs)) "")))
+      (let ((r2 (sh/exec-cmd (append (list "libtool" "-static" "-o" lib-a) (append (reverse objs) host)) "")))
         (if (= (at r2 0) 0)
           0
           (progn (print-err (cat "build_leaf_xcframework: libtool failed for " stem " " slice-name ":\n" (at r2 2)))

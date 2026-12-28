@@ -31,6 +31,14 @@
         " | 1U << AM_EV_DOUBLE_TAP;"
         ";"
         "81")
+      (vec "dismissal of a stale epoch admitted" "am_ios_reconciler_events.h"
+        "AM_EV_NAV_POP, 0, 0, ep, ts"
+        "AM_EV_NAV_POP, 0, 0, h ? h->w[W_EPOCH] : ep, ts"
+        "90")
+      (vec "dismissal depth cut" "am_ios_reconciler_events.h"
+        "ts, 0, depth, 0"
+        "ts, 0, h && depth > 1U ? 1U : depth, 0"
+        "90")
       (vec "send_gesture scroll refused" "am_ios_reconciler_events.h"
         "const uint32_t evs = 1U << AM_EV_TAP |"
         "const uint32_t evs = 1U << AM_EV_SCROLL | 1U << AM_EV_TAP |"

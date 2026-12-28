@@ -12,25 +12,25 @@
 
 ;; Call the real host callback table; the numbers are the slots of AMUIKitOps.
 (def- create ((c int) (id i64) (kind i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32 u32) -> i32) (h/op c 1) c id kind))
+  (call-c-fn (c-fn (c-ptr u32 u32) -> i32) (h/op c 1) (h/ctx c) id kind))
 (def- destroy ((c int) (id i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32) -> i32) (h/op c 2) c id))
+  (call-c-fn (c-fn (c-ptr u32) -> i32) (h/op c 2) (h/ctx c) id))
 (def- root ((c int) (id i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32) -> i32) (h/op c 3) c id))
+  (call-c-fn (c-fn (c-ptr u32) -> i32) (h/op c 3) (h/ctx c) id))
 (def- frame ((c int) (id i64) (w i64) (h i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32 i32 i32 i32 i32) -> i32) (h/op c 7) c id 0 0 w h))
+  (call-c-fn (c-fn (c-ptr u32 i32 i32 i32 i32) -> i32) (h/op c 7) (h/ctx c) id 0 0 w h))
 (def- reset ((c int)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr) -> i32) (h/op c 0) c))
+  (call-c-fn (c-fn (c-ptr) -> i32) (h/op c 0) (h/ctx c)))
 (def- bind-scroll ((c int) (jump i64) (incarnation i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32 u8 u32 u32 u64 u32 u32) -> i32) (h/op c 13) c 1 (p/AM-EV-SCROLL) 0 1 incarnation 0 jump))
+  (call-c-fn (c-fn (c-ptr u32 u8 u32 u32 u64 u32 u32) -> i32) (h/op c 13) (h/ctx c) 1 (p/AM-EV-SCROLL) 0 1 incarnation 0 jump))
 (def- scroll ((c int) (y i64) (jump i64) (incarnation i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32 i64 u32 u64 bool) -> i32) (h/op c 16) c 1 y jump incarnation nil))
+  (call-c-fn (c-fn (c-ptr u32 i64 u32 u64 bool) -> i32) (h/op c 16) (h/ctx c) 1 y jump incarnation nil))
 (def- z-index ((c int) (z i64)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32 u16 i32) -> i32) (h/op c 8) c 2 (p/AM-PROP-Z-INDEX) z))
+  (call-c-fn (c-fn (c-ptr u32 u16 i32) -> i32) (h/op c 8) (h/ctx c) 2 (p/AM-PROP-Z-INDEX) z))
 (def- unset-z ((c int)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32 u16) -> i32) (h/op c 10) c 2 (p/AM-PROP-Z-INDEX)))
+  (call-c-fn (c-fn (c-ptr u32 u16) -> i32) (h/op c 10) (h/ctx c) 2 (p/AM-PROP-Z-INDEX)))
 (def- child ((c int) (id i64) (index i64) (move bool)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (h/op c (if move 6 4)) c 1 id index))
+  (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (h/op c (if move 6 4)) (h/ctx c) 1 id index))
 
 ;; The low bit is the real visibility walk; bit 1 is the UIKit intersection reference.
 (def- check-visibility () -> bool !ffi

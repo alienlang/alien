@@ -316,6 +316,8 @@
       (vec "q4_vec NULL output" "trap" "(and (> n 0) (or (ptr-null? in) (ptr-null? out)))" "(and (> n 0) (ptr-null? in))")
       (vec "node_index truncated table" "trap" "(< (len e) (+ (* (- cap 1) stride) 4))" "(< (len e) (+ (* (- cap 1) stride) 3))")
       (vec "presentation NULL packet" "trap" "(if (or (ptr-null? buf) (< n 1) (ptr-null? roots) (ptr-null? entries)) (return -1))\n  (let ((depth" "(if (or (< n 1) (ptr-null? roots) (ptr-null? entries)) (return -1))\n  (let ((depth")
+      (vec "VoiceOver implicit tap keeps static text" "179" "(set! base (bit-or role (bit-and base (bit-xor replaceable -1))))" "(set! base (bit-or role (if (= row 0) base (bit-and base (bit-xor replaceable -1)))))")
+      (vec "VoiceOver passive text blocks the caption" "180" "(= (bit-and nested 4294967295) 0) (!= (bit-and bindings 4) 0)" "(= nested 0) (!= (bit-and bindings 4) 0)")
       (vec "symbol row search" "205" "\nsearch=magnifyingglass\n" "\nsearch=magnifyingglasz\n")
       (vec "symbol row expand" "205" "\nexpand=arrow.up.left" "\nexpand=arrow.up.lift")))
 

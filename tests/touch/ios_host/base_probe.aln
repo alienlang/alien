@@ -248,6 +248,28 @@
       (k/check "operations let go of the node and the controller" (and (= (h/node-refs n) 1) (= (h/node-refs list0) 1) (= (k/refs (h/controller s)) 1)))
       (progn (c-destroy h0) 0)))))
 
+;; What an app outside the host gets: the 17 operations, whose context may be the controller, and the transform of a node. x86-64 passes the
+;; place of a struct result like a first argument.
+(extern-c c-host-ops "am_uikit_host_ops" ((out c-ptr)) -> c-ptr)
+(extern-c c-build "am_uikit_build_transform" ((out c-ptr) (tx i32) (ty i32) (rot i32) (scale i32)) -> c-ptr)
+(def- table-of ((x i64)) -> int !ffi (let ((p (+ (k/area) 1500))) (ffi-memset p x 144) (c-host-ops p)))
+(def- all-zero ((p int) (i i64)) -> bool !ffi (or (fx= i 17) (and (= (ffi-read-i64 p (fx* 8 i)) 0) (all-zero p (fx+ i 1)))))
+(def- like-table ((p int) (s int) (i i64)) -> bool !ffi (or (fx= i 17) (and (= (ffi-read-ptr p (fx* 8 i)) (ffi-read-ptr (h/ops-calls s) (fx* 8 i))) (like-table p s (fx+ i 1)))))
+(def- same-six ((a int) (b int) (i i64)) -> bool !ffi (or (fx= i 6) (and (f64= (ffi-read-f64 a (fx* 8 i)) (ffi-read-f64 b (fx* 8 i))) (same-six a b (fx+ i 1)))))
+(def- outside ((s int)) -> i64 !ffi
+  (let* ((p (table-of 7)) (ops-ok (and (like-table p s 0) (= (ffi-read-i64 p 136) 506381209866536711))) (c (h/controller s)) (bare (k/new "AMUIKitViewController")) (n (k/view-node s 43 0 "UIView")) (list0 (k/view-node s 44 9 "UIScrollView"))
+         (reset (lambda ((x int)) -> i64 (call-c-fn (c-fn (c-ptr) -> i32) (ffi-read-ptr p 0) x))) (num (lambda ((x int)) -> i64 (call-c-fn (c-fn (c-ptr u32 u16 i32) -> i32) (ffi-read-ptr p 64) x 43 8 51)))
+         (tap (lambda ((x int)) -> i64 (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (ffi-read-ptr p 88) x 43 9 0))) (present (lambda ((x int)) -> i64 (call-c-fn (c-fn (c-ptr c-ptr u8 u32) -> i32) (ffi-read-ptr p 112) x 0 1 1)))
+         (window (lambda ((x int)) -> i64 (call-c-fn (c-fn (c-ptr u32 c-ptr) -> i32) (ffi-read-ptr p 120) x 44 0))) (scroll (lambda ((x int) (id i64)) -> i64 (call-c-fn (c-fn (c-ptr u32 i64 u32 u64 i32) -> i32) (ffi-read-ptr p 128) x id 0 0 0 0)))
+         (measure (lambda ((x int)) -> i64 (call-c-fn (c-fn (c-ptr u16 u16 i32 i32 u16 c-ptr u16 c-ptr c-ptr) -> i32) (ffi-read-ptr p 96) x 0 400 256 1000 0 p 3 0 0)))
+         (served (and (fx= (num c) 0) (f64= (k/prop (h/node-view n) "alpha" 0) 0.2) (fx= (tap c) 0) (fx= (h/handler n 2) 9) (fx= (scroll c 44) 0) (fx= (scroll c 43) -1) (fx= (window c) -1) (fx= (present c) -1) (fx= (measure c) -1)))
+         (refused (and (fx= (reset bare) -1) (fx= (num bare) -1) (fx= (tap bare) -1) (fx= (present bare) -1) (fx= (measure bare) -1) (fx= (reset 0) -1) (fx= (measure 0) -1) (fx= (present 0) -1))) (held (and (= (k/refs c) 1) (= (h/node-refs n) 1)))
+         (m (+ (k/area) 1700)) (r (c-build m 160 -80 1440 384)) (_x (h/xform 160 -80 1440 384 (+ m 64))))
+    (k/release bare)
+    (k/total (list (k/check "an app gets the 17 operations" ops-ok) (k/check "they take the controller" (and served held)) (k/check "but not one without a state" refused) (k/check "the transform of a node" (and (= r m) (same-six m (+ m 64) 0) (f64= (ffi-read-f64 m 32) 10.0)))
+      (list-goes s list0)))))
+(def- list-goes ((s int) (list0 int)) -> i64 !ffi (progn (h/erase s 44) (h/erase s 43) 0))
+
 ;; ---- Method shapes: shapes.als ----
 
 (extern-c x-shape "x_shape_class" () -> c-ptr)
@@ -268,10 +290,10 @@
         (k/release x) (k/release v) r))))
 
 (def- probe ((name int)) -> i64 !ffi
-  (let* ((f (category!)) (s (k/setup)) (plain (k/new "UIView")) (_d (h/unused-like s plain)) (_p (k/release plain)) (_c (h/color s 1)) (base (k/live)) (pool (o/pool-push))
+  (let* ((early (k/check "no operations before the class has its methods" (all-zero (table-of 7) 0))) (f (category!)) (s (k/setup)) (plain (k/new "UIView")) (_d (h/unused-like s plain)) (_p (k/release plain)) (_c (h/color s 1)) (base (k/live)) (pool (o/pool-push))
          (bad (k/total (list (attachment) (category-stays f) (registry s) (children s) (deep s) (owned s) (failures s) (contexts s) (context-ends s) (odd-ends s))))
          (_p2 (o/pool-pop pool)) (_q (h/clear s)) (gone (k/check (cat "leaks " (str (- (k/live) base))) (= (k/live) base)))
-         (pool-2 (o/pool-push)) (more (k/total (list (table s) (views s) (nested s) (orphan) (app-blocks s) (operations s) (shapes)))))
+         (pool-2 (o/pool-push)) (more (k/total (list (table s) (views s) (nested s) (orphan) (app-blocks s) (operations s) (outside s) (shapes)))))
     (o/pool-pop pool-2) (k/finish s)
-    (k/total (list bad gone more (k/check "blocks freed" (= (k/blocks) 0))))))
+    (k/total (list early bad gone more (k/check "blocks freed" (= (k/blocks) 0))))))
 (export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

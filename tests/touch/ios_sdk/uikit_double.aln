@@ -261,7 +261,7 @@
      (print (cat "controller profile " (str (mod a 4294967296)) " mask " (str (mod b 4294967296)) " slab " (str (g c 0))))
      (p! o 16 (make "UIView")) o)
     ((equal n "registerAotModule:") (dirty-i32 (on-aot (g (st-get) 136) a)))
-    ((equal n "alienHost") (g (st-get) 136)) ((equal n "view") (g o 16)) ((equal n "primaryScrollView") (g o 24))
+    ((equal n "alienHost") (let ((h0 (g (st-get) 136))) (p! h0 904 o) h0)) ((equal n "view") (g o 16)) ((equal n "primaryScrollView") (g o 24))
     ((equal n "loadBytecodeData:") (print (cat "load " (cs (g a 16)))) (dirty-i32 (if (case-p "bad-bytecode") -7 0)))
     ((equal n "showDevErrorHud:")
      (print (cat "hud " (text a)))
@@ -392,14 +392,16 @@
 
 ;; The host operations that sim_projection.aln calls: each refuses, except the four that the probe drives.
 (def- on-op ((ctx int)) -> i64 (if (= ctx 0) 0 -1))
-(def- on-reset ((c int)) -> i64 (!ffi !io) (if (case-p "probe") (let ((v (g c 24))) (p! c 24 0) (if (case-p "faulty") 0 (detach v)) 0) -1))
+;; The context of the operations is no controller, as in the real host: byte 904 of AmIosHost, whose word is the controller asked last.
+(def- ctx-p ((c int)) -> bool (!ffi !io) (or (= c (+ (g (st-get) 136) 904)) (progn (print "operation without the host's context") nil)))
+(def- on-reset ((c int)) -> i64 (!ffi !io) (if (and (case-p "probe") (ctx-p c)) (let* ((o (g c 0)) (v (g o 24))) (p! o 24 0) (if (case-p "faulty") 0 (detach v)) 0) -1))
 (def- on-present ((c int) (e int) (depth i64) (epoch i64)) -> i64 (!ffi !io)
   (progn
     (print (cat "present screen " (str (ffi-read-u32 e 0)) " root " (str (ffi-read-u32 e 4)) " kind " (str (ffi-read-u8 e 8))
                 " title " (str (g e 16)) " depth " (str (mod depth 256)) " epoch " (str epoch)))
-    (if (case-p "probe") 0 -1)))
+    (if (and (case-p "probe") (ctx-p c)) 0 -1)))
 (def- on-window ((c int) (id i64) (w int)) -> i64 (!ffi !io)
-  (progn (print (cat "window " (str id) ":" (words w 0 ""))) (if (case-p "probe") 0 -1)))
+  (progn (print (cat "window " (str id) ":" (words w 0 ""))) (if (and (case-p "probe") (ctx-p c)) 0 -1)))
 (def- words ((w int) (i i64) (acc str)) -> str !ffi
   (if (fx= i 18) acc (words w (fx+ i 1) (cat acc " " (str (ffi-read-u32 w (fx* 4 i)))))))
 
@@ -433,9 +435,9 @@
 (export-c "alien_touch_aot_get_vtable" on-vtable () -> c-ptr)
 (export-c "UIApplicationMain" on-app-main ((n i32) (v c-ptr) (p c-ptr) (d c-ptr)) -> i32)
 
-;; Fills the 17 slots of AMUIKitOps, which struct AmIosHost keeps at offset 592.
+;; Fills the 17 slots of AMUIKitOps, which struct AmIosHost keeps at offset 592, and the context behind them.
 (def- fill-ops ((host int) (i i64)) -> int !ffi
-  (if (fx= i 17) host
+  (if (fx= i 17) (progn (p! host 728 (+ host 904)) host)
     (progn
       (p! host (fx+ 592 (fx* 8 i))
         (case i

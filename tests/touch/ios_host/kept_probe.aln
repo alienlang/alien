@@ -1,0 +1,172 @@
+;;; tests/touch/ios_host/kept_probe.aln -- Checks of the suite that ran the shipped Objective-C host on Linux, for the host that took its place.
+;;;
+;;; - That suite had 140 faults of the host, and one for each statement of the pool's reset. All were planted again, in the Alien host. The probes
+;;;   beside this one caught most. The cases here, and a few in tree_probe, base_probe, part_d_probe and chrome_present_probe, are for the others.
+;;; - The controllers here start with their initializer, end with their dealloc and have the real engine, as in joint_probe.aln.
+
+(import objc_rt :as o)
+(import probe_kit :as k)
+(import host_api :as h)
+(import objc_blocks :as ob)
+(import joint_script :as j)
+
+(extern-c x-implement "double_implement" ((c c-str) (s c-str) (i c-ptr)) -> i64)
+(extern-c x-stack-block "x_stack_block" () -> c-ptr)
+(extern-c x-autorelease "objc_autorelease" ((o c-ptr)) -> c-ptr)
+(extern-c c-prop-state "am_uikit_s_prop_state" ((st c-ptr) (op i64) (p i64) (x i64)) -> i64)
+
+;; Words of the probe buffer: 0 the view that the create block answers, 1 the label that the update block sets, 2 the one that a block saw,
+;; 3 creates, 4 updates and 5 destroys.
+(def- slot ((i i64)) -> int !ffi (+ (k/area) (fx+ 1000 (fx* 8 i))))
+(def- val ((i i64)) -> int !ffi (ffi-read-ptr (slot i) 0))
+(def- slot! ((i i64) (v int)) -> bool !ffi (progn (ffi-write-ptr (slot i) 0 v) t))
+(def- count! ((i i64)) -> bool !ffi (slot! i (+ (val i) 1)))
+(def- text ((x int)) -> str !ffi (if (= x 0) "" (or (ffi-read-cstr (ffi-read-ptr (k/addr x) 48) 256) "")))
+(def- node ((c int) (id i64)) -> int !ffi (h/find (h/of c) id))
+(def- pooled ((body (fn (int) i64 !ffi))) -> i64 !ffi
+  (let* ((pool (o/pool-push)) (c (j/boot t)) (r (body c))) (j/end! c) (o/pool-pop pool) (j/settle) (j/text-now) r))
+
+;; ---- Hosted views ----
+
+;; A view of a class that decorates its label (KeptSuffix), or that keeps it where UIView's getter sees nothing (KeptHidden). Without one both
+;; answer what a UIKit control computes, property `computed`.
+(def- decorated ((self int) (l int)) -> int !ffi
+  (cond ((= l 0) (k/word self "computed")) ((= (k/word self "suffixes") 1) (o/nsstr (cat (text l) " [custom]"))) (t l)))
+(def- on-label ((self int) (cmd int)) -> int !ffi (decorated self (k/word self "accessibilityLabel")))
+(def- on-hidden ((self int) (cmd int)) -> int !ffi (decorated self (k/word self "name")))
+(def- on-set-hidden ((self int) (cmd int) (x int)) -> bool !ffi (progn (k/send-1 self "setName:" x) t))
+(def- classes! () -> i64 !ffi
+  (x-implement "KeptSuffix" "accessibilityLabel" (ffi-callback on-label ((self c-ptr) (cmd c-ptr)) -> c-ptr))
+  (x-implement "KeptHidden" "accessibilityLabel" (ffi-callback on-hidden ((self c-ptr) (cmd c-ptr)) -> c-ptr))
+  (x-implement "KeptHidden" "setAccessibilityLabel:" (ffi-callback on-set-hidden ((self c-ptr) (cmd c-ptr) (x c-ptr)) -> void)))
+(def- new-view ((hides bool) (suffixes i64)) -> int !ffi (let ((v (k/new (if hides "KeptHidden" "KeptSuffix")))) (k/send-1 v "setSuffixes:" suffixes) v))
+(def- relabel ((v int) (x str)) -> bool !ffi (progn (k/send-1 v "setAccessibilityLabel:" (if (equal x "") 0 (o/nsstr x))) t))
+(def- compute! ((v int) (x str)) -> bool !ffi (progn (k/send-1 v "setComputed:" (o/retain (o/nsstr x))) t))
+(def- said ((v int)) -> str !ffi (text (k/send v "accessibilityLabel")))
+;; What the view has stored, whether UIView's getter sees it or not.
+(def- stored ((v int)) -> str !ffi (let ((x (k/word v "name"))) (text (if (= x 0) (k/word v "accessibilityLabel") x))))
+
+(def- on-create ((b int) (kind int) (config int) (parent int) (emit int)) -> int !ffi (progn (count! 3) (if (= (val 0) 0) 0 (x-autorelease (k/retain (val 0))))))
+(def- on-update ((b int) (v int) (config int)) -> bool !ffi
+  (count! 4) (slot! 2 (k/retain (k/send v "accessibilityLabel"))) (if (= (val 1) 0) t (progn (k/send-1 v "setAccessibilityLabel:" (val 1)) t)))
+(def- on-destroy ((b int) (v int)) -> bool !ffi (progn (count! 5) (slot! 2 (k/retain (k/send v "accessibilityLabel")))))
+;; The label that the last block saw. The probe keeps it, as the view may let go of it.
+(def- saw ((x str)) -> bool !ffi (equal (text (val 2)) x))
+(def- sets! ((x str)) -> bool !ffi (slot! 1 (if (equal x "") 0 (k/retain (o/nsstr x)))))
+(def- block ((f int)) -> int !ffi (let* ((x (k/new "NSObject")) (b (ob/make-block (ob/block-descriptor (k/alloc 32)) (x-stack-block) f x))) (k/release x) b))
+;; A controller whose kind "map" hosts the view of word 0, with an update block or without.
+(def- map! ((c int) (updates bool)) -> bool !ffi
+  (let ((make (block (ffi-callback on-create ((b c-ptr) (k0 c-ptr) (f c-ptr) (p c-ptr) (e c-ptr)) -> c-ptr)))
+        (up (if updates (block (ffi-callback on-update ((b c-ptr) (v c-ptr) (f c-ptr)) -> void)) 0)) (end (block (ffi-callback on-destroy ((b c-ptr) (v c-ptr)) -> void))))
+    (o/msg-4 c "registerNativeViewKind:create:update:destroy:" (o/nsstr "map") make up end) (k/release make) (k/release up) (k/release end)))
+(def- host! ((c int) (id i64) (v int)) -> bool !ffi (progn (slot! 0 v) (if (= (node c id) 0) (j/create c id 12) 0) (fx= (j/text c id 108 "map") 0)))
+(def- name! ((c int) (id i64) (x str)) -> bool !ffi (fx= (j/text c id 103 x) 0))
+(def- config! ((c int) (id i64) (x str)) -> bool !ffi (fx= (j/text c id 109 x) 0))
+(def- lent ((c int) (id i64)) -> bool !ffi (not (= (h/node-applied-label (node c id)) 0)))
+(def- kept ((c int) (id i64)) -> str !ffi (text (h/node-host-label (node c id))))
+;; Unmounts the view: the node goes. Runs step before `ok` is read, so that a list of these is a story.
+(def- drop! ((c int) (id i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32) -> i32) (j/op c 2) (h/of c) id))
+(def- then ((name str) (step bool) (ok bool)) -> i64 !ffi (k/check name ok))
+
+;; A view whose own label is set (0), computed by UIKit (1), missing (2), set to the text that UIKit computes too (3), kept where UIView's getter
+;; misses it (4), or decorated (5).
+(def- own-view ((own i64)) -> int !ffi
+  (let ((v (new-view (fx= own 4) (if (fx= own 5) 1 0))))
+    (if (or (fx= own 1) (fx= own 2)) t (relabel v "Map")) (if (or (fx= own 1) (fx= own 3)) (compute! v "Map") t) v))
+;; The node's label reaches the hosted view through every order of mount, relabel, update and unmount. The view gets its own back, or keeps the
+;; one that it has set since.
+(def- hosted-in ((c int) (own i64) (first bool)) -> i64 !ffi
+  (let* ((v (own-view own))
+         (was (said v))
+         (at0 (stored v))
+         (tail (if (fx= own 5) " [custom]" ""))
+         (what (lambda ((x str)) -> str (cat "own label " (str own) (if first ", named first: " ": ") x)))
+         (_m (map! c t))
+         (_s (sets! ""))
+         (_c (j/create c 1 12))
+         (_n (if first (name! c 1 "Map of Xenoterra") t))
+         (r (k/total (list
+       (then (what "nothing is lent before the view is there") t (and (not (lent c 1)) (equal (kept c 1) "")))
+       (then (what "mounted") (host! c 1 v) (if first (equal (said v) (cat "Map of Xenoterra" tail)) (and (equal (said v) was) (equal (stored v) at0) (not (lent c 1)))))
+       (then (what "updated") (config! c 1 "a") (saw was))
+       (then (what "named") (name! c 1 "Map of Xenoterra") (and (equal (said v) (cat "Map of Xenoterra" tail)) (= (k/send v "superview") (h/node-view (node c 1)))))
+       (then (what "renamed") (name! c 1 "Map of Yavin") (equal (said v) (cat "Map of Yavin" tail)))
+       (then (what "updated with a name") (config! c 1 "b") (and (equal (said v) (cat "Map of Yavin" tail)) (saw was)))
+       (then (what "the name goes") (progn (if (= (k/word v "computed") 0) t (compute! v "Globe")) (name! c 1 "")) (and (equal (stored v) at0) (not (lent c 1)) (equal (kept c 1) "")))
+       (then (what "what UIKit computes shows again") t (equal (said v) (if (fx= own 1) "Globe" (if (fx= own 2) "" was))))
+       (then (what "the view's own change stays") (progn (name! c 1 "Map of Xenoterra") (relabel v "Favorited") (name! c 1 "")) (and (equal (stored v) "Favorited") (not (lent c 1)) (equal (kept c 1) "")))
+       (then (what "a change is kept under a new name") (progn (name! c 1 "Map of Xenoterra") (relabel v "Favorite") (name! c 1 "Map of Yavin")) (and (equal (said v) (cat "Map of Yavin" tail)) (equal (kept c 1) "Favorite")))
+       (then (what "and its update sees it") (progn (relabel v "Favorited") (config! c 1 "c")) (and (saw (cat "Favorited" tail)) (equal (said v) (cat "Map of Yavin" tail))))
+       (then (what "a label that the view drops stays dropped") (progn (relabel v "") (name! c 1 "")) (equal (stored v) ""))
+       (then (what "an update may set the view's own") (progn (name! c 1 "Map of Xenoterra") (sets! "Atlas") (config! c 1 "d")) (and (equal (said v) (cat "Map of Xenoterra" tail)) (equal (kept c 1) "Atlas")))
+       (then (what "the destroy block sees it") (progn (sets! "") (fx= (drop! c 1) 0)) (and (saw (cat "Atlas" tail)) (= (k/send v "superview") 0) (equal (stored v) "Atlas")))
+       (then (what "the next node lends its own") (progn (host! c 2 v) (name! c 2 "Map of Yavin") (relabel v "Favorited") (fx= (drop! c 2) 0)) (and (saw (cat "Favorited" tail)) (equal (stored v) "Favorited")))))))
+    (k/release v)
+    r))
+(def- hosted ((own i64) (first bool)) -> i64 !ffi (pooled (lambda ((c int)) -> i64 (hosted-in c own first))))
+
+;; A view that drops its label while it has the node's keeps it dropped, whether the node or the controller goes first, also when UIKit then
+;; computes the very text that the node gave it. A class that hides and decorates its label ends with its own.
+(def- ended ((first bool) (hides bool) (own str) (want str)) -> i64 !ffi
+  (let* ((pool (o/pool-push)) (c (j/boot t)) (v (new-view hides (if hides 1 0))) (last-name (if hides "Map of Yavin" "Map")) (_c (compute! v (if hides "Globe" "Map"))) (_l (relabel v own)) (_m (map! c t)) (_s (sets! ""))
+         (_h (host! c 1 v)) (_a (name! c 1 "Map of Xenoterra")) (_b (name! c 1 last-name)) (shown (said v)) (_d (if hides t (relabel v ""))) (_e (if first t (name! c 1 ""))))
+    (j/end! c) (o/pool-pop pool) (j/settle)
+    (let ((p2 (o/pool-push)) (last (stored v))) (o/pool-pop p2) (k/release v)
+      (k/check (cat "a view that " (if hides "hides and decorates" "drops") " its label ends with '" last "'") (and (equal shown (if hides "Map of Yavin [custom]" "Map")) (equal last want))))))
+
+;; The controller goes while the app keeps two hosted views. Their nodes are neighbors in the registry. The next controller starts from what the
+;; views say then.
+(def- disposed ((own i64) (self bool)) -> i64 !ffi
+  (let* ((pool (o/pool-push)) (c (j/boot t)) (a (own-view own)) (b (own-view own)) (want (cond (self "Favorited") ((or (fx= own 1) (fx= own 2)) "") (t "Map"))) (_m (map! c t)) (_s (sets! ""))
+         (_1 (host! c 1 a)) (_2 (host! c 8 b)) (_n (name! c 1 "Map of Xenoterra")) (_n2 (name! c 8 "Map of Xenoterra")) (_f (if self (progn (relabel a "Favorited") (relabel b "Favorited")) t)))
+    (j/end! c) (o/pool-pop pool) (j/settle)
+    (let ((r (k/total (list (after a want own) (after b want own))))) (k/release a) (k/release b) r)))
+(def- after-in ((c int) (v int) (want str) (own i64)) -> i64 !ffi
+  (progn (map! c t) (sets! "")
+    (k/total (list (then (cat "own label " (str own) ": the controller has gone") t (equal (stored v) want))
+      (then "the next one lends nothing yet" (host! c 1 v) (and (equal (stored v) want) (not (lent c 1)))) (then "it lends its label" (name! c 1 "Map of Yavin") (equal (stored v) "Map of Yavin"))
+      (then "and gives the last own one back" (name! c 1 "") (equal (stored v) want))))))
+(def- after ((v int) (want str) (own i64)) -> i64 !ffi (pooled (lambda ((c int)) -> i64 (after-in c v want own))))
+
+;; A kind without an update block leaves the view and its label alone. A factory that has no view leaves the node empty, with nothing to destroy.
+(def- bare-in ((c int)) -> i64 !ffi
+  (let* ((v (own-view 0)) (_m (map! c nil)) (_h (host! c 1 v)) (_n (name! c 1 "Map of Yavin")) (_c (config! c 1 "x")) (calm (and (equal (said v) "Map of Yavin") (lent c 1)))
+         (_d (drop! c 1)) (_z (slot! 5 0)) (_e (host! c 2 0)) (_f (drop! c 2)) (none (= (val 5) 0)))
+    (k/release v) (k/total (list (k/check "no update block" calm) (k/check "no view, no destroy" none)))))
+(def- bare () -> i64 !ffi (pooled (lambda ((c int)) -> i64 (bare-in c))))
+
+(def- owns ((i i64)) -> i64 !ffi (if (fx= i 6) 0 (k/total (list (hosted i nil) (hosted i t) (disposed i nil) (disposed i t) (owns (fx+ i 1))))))
+
+;; ---- Focus ----
+
+;; Two fields in a window with handlers. The first waits for the keyboard: a call for the other one does nothing, and one that comes after the app
+;; no longer wants the focus takes nothing away.
+(def- raw-want! ((c int) (id i64) (x i64)) -> i64 !ffi (c-prop-state (h/node-props-mask (node c id)) 0 32 x))
+(def- focus-in ((c int)) -> i64 !ffi
+  (let* ((s (h/of c)) (_a (j/create c 2 6)) (_b (j/create c 3 6)) (a (h/node-view (node c 2))) (b (h/node-view (node c 3))) (window (k/new "UIWindow"))
+         (_w (k/send-1 a "setWindow:" window)) (_x (k/send-1 b "setWindow:" window)) (_h (j/handle! c 2 4 1)) (_i (j/handle! c 3 4 2)) (first (lambda ((v int)) -> bool (= (k/word v "firstResponder") 1)))
+         (_r (k/send-1 a "setRefuses:" 1)) (_f (j/num c 2 32 1)) (_s (j/settle)) (waits (= (h/pending-focus s) (node c 2)))
+         (_o (raw-want! c 3 1)) (_c (j/handle! c 3 4 3)) (other (and (not (first b)) (= (h/pending-focus s) (node c 2))))
+         (_g (k/send-1 a "setFirstResponder:" 1)) (_n (raw-want! c 2 0)) (_v (k/send-1 c "viewDidAppear:" 1)) (kept0 (and (first a) (= (h/pending-focus s) 0))))
+    (k/release window)
+    (k/total (list (k/check "a field waits" waits) (k/check "a field that does not wait gets nothing" other) (k/check "a change of window takes no focus away" kept0)))))
+(def- focus () -> i64 !ffi (pooled (lambda ((c int)) -> i64 (focus-in c))))
+
+;; ---- Presentation ----
+
+;; A sheet's delegate does not keep the controller. The epoch of a screen is that of its push, also after a frame that only changes its title.
+(def- sheets-in ((c int)) -> i64 !ffi
+  (let* ((_1 (j/create c 1 0)) (_r (j/root c 1)) (_2 (j/create c 2 0)) (_3 (j/create c 3 0)) (before (k/refs c)) (_e (j/entry! 0 11 2 1 "One")) (rc (j/present c 1 3)) (_s (j/settle)) (epoch (lambda () -> int (o/i32-of (k/send c "presentationEpoch"))))
+         (e3 (epoch)) (_e2 (j/entry! 0 11 2 1 "Two")) (_t (j/num c 2 21 1)) (rc2 (j/present c 1 4)) (e4 (epoch)) (_e3 (j/entry! 1 12 3 2 "Sheet")) (rc3 (j/present c 2 5)) (_s2 (j/settle))
+         (sheet (k/send c "topPresentationSheet")) (pc (k/send sheet "sheetPresentationController")) (delegate (k/send pc "delegate")) (now (k/refs c)))
+    (k/total (list (k/check "a push has its epoch" (and (fx= rc 0) (= e3 3))) (k/check "a title keeps it" (and (fx= rc2 0) (= e4 3))) (k/check "a sheet comes with a delegate" (and (fx= rc3 0) (not (= delegate 0))))
+      (k/check (cat "a sheet keeps the controller " (str (- now before)) " times") (= now before))
+        (k/check "an entry that has gone leaves no epoch" (and (fx= (j/present c 0 6) 0) (= (ffi-read-i64 (h/screen-epochs (h/of c)) 0) 0) (= (ffi-read-i64 (h/screen-epochs (h/of c)) 8) 0) (= (epoch) 0)))))))
+(def- sheets () -> i64 !ffi (pooled (lambda ((c int)) -> i64 (sheets-in c))))
+
+(def- probe ((name int)) -> i64 !ffi
+  (let ((pool (o/pool-push)))
+    (classes!)
+    (let ((r (k/total (list (owns 0) (ended nil nil "Atlas" "") (ended t nil "Atlas" "") (ended nil t "" "") (ended t t "" "") (ended nil t "Map" "Map [custom]") (ended t t "Map" "Map [custom]") (bare) (focus) (sheets)))))
+      (o/pool-pop pool) (fx+ r (k/check "no violation" (= (k/violations) 0))))))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

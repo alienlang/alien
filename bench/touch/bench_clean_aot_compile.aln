@@ -1662,6 +1662,9 @@
                  "alien-s am_uikit_leaf_s ios arm64")
       (must-exec (ios-scalar-leaf "ext/touch/ios/am_uikit_node_index.als" node-o) "alien-s UIKit registry ios arm64")
       (must-exec (ios-scalar-leaf "ext/touch/core/am_native_service.als" nsv-o) "alien-s native service ios arm64")
+      (must-exec (ios-uikit-host (cat d-dbg "/")) "alien-s UIKit host ios arm64")
+      (must-exec (ios-uikit-dev (cat d-dbg "/")) "alien-s UIKit host ios arm64, debug part")
+      (must-exec (ios-uikit-host (cat d-rel "/")) "alien-s release UIKit host ios arm64")
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o)
                  "alien-s am_core_leaf_s ios arm64")
@@ -1688,12 +1691,14 @@
       (must-exec (ios-scalar-leaf "ext/touch/core/am_ambp_stream.als" stream-o) "alien-s AMBS stream ios arm64")
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_dbg.a")
         d-dbg "c_" (len (core-ios-uikit-dbg-srcs))
-        (append (ios-entry-objs d-dbg) (list (cat d-dbg "/AMUIKitHost.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
-                                         rl-o delta-o codec-o rt-o runtime-o vm-o stream-o)))
+        (append (uikit-dev-objs (cat d-dbg "/"))
+          (append (ios-entry-objs d-dbg) (list (cat d-dbg "/AMUIKitHost.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
+                                           rl-o delta-o codec-o rt-o runtime-o vm-o stream-o))))
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_rel.a")
         d-rel "c_" (len (core-ios-uikit-aot-srcs))
-        (append (ios-entry-objs d-rel) (list (cat d-rel "/AMUIKitHost.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
-                                         codec-o rt-o runtime-o stream-o))))
+        (append (uikit-host-objs (cat d-rel "/"))
+          (append (ios-entry-objs d-rel) (list (cat d-rel "/AMUIKitHost.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
+                                           codec-o rt-o runtime-o stream-o)))))
     0))
 
 ;; Compile an integer-only leaf for a device link.
@@ -1701,9 +1706,17 @@
   (list "build/alien" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0" "-O2" "--verify-ir"
         "--file" src "--out-obj" obj))
 
+;; The UIKit host's two objects, PREFIXuikit_host.o and PREFIXuikit_host_symbols.o, and the one that only a debug build links.
+(def- ios-uikit-host ((prefix str)) -> (list str)
+  (list "build/alien-run" "--lib-dir" "lib" "ext/touch/ios/host/join_host.aln" "objects" "build/alien" "aarch64-apple-ios" "17.0" prefix))
+(def- ios-uikit-dev ((prefix str)) -> (list str)
+  (list "build/alien-run" "--lib-dir" "lib" "ext/touch/ios/host/join_host.aln" "dev" "build/alien" "aarch64-apple-ios" "17.0" prefix))
+(def- uikit-host-objs ((prefix str)) -> (list str) (list (cat prefix "uikit_host.o") (cat prefix "uikit_host_symbols.o")))
+(def- uikit-dev-objs ((prefix str)) -> (list str) (cons (cat prefix "uikit_host_dev.o") (uikit-host-objs prefix)))
+
 ;; Keep the UIKit class that the Alien entry finds by name, including when it is an archive member.
 (def- ios-uikit-link-flags () -> (list str)
-  (list "-Wl,-e,_am_clean_aot_uikit_main" "-Wl,-u,_am_uikit_host_ops"
+  (list "-Wl,-e,_am_clean_aot_uikit_main" "-Wl,-u,_am_uikit_host_start"
         "-framework" "UIKit" "-framework" "Foundation"
         "-framework" "CoreGraphics" "-framework" "QuartzCore" "-framework" "ImageIO"))
 
@@ -1740,8 +1753,9 @@
          (runtime-o (cat d "/am_runtime_leaf_s.o"))
          (stream-o (cat d "/am_ambp_stream.o"))
          (rt-o (cat d "/am_rt_leaf_s.o"))
-         (rel-objs (append (ios-entry-objs d) (list leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o codec-o rt-o runtime-o stream-o)))
-         (dbg-objs (append rel-objs (list rl-o delta-o vm-o)))
+         (leaf-objs (append (ios-entry-objs d) (list leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o codec-o rt-o runtime-o stream-o)))
+         (rel-objs (append (uikit-host-objs (cat d "/rel_")) leaf-objs))
+         (dbg-objs (append (uikit-dev-objs (cat d "/dbg_")) (append leaf-objs (list rl-o delta-o vm-o))))
          (leaf-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                          "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o))
          (uk-cmd (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" "aarch64-apple-ios" "--minos"
@@ -1762,12 +1776,13 @@
          (rt-cmd (kernel-cmd "aarch64-apple-ios" "rt" rt-o))
          (codec-cmd (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                           "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)))
-         (rel-cmds (list leaf-cmd uk-cmd (ios-scalar-leaf "ext/touch/ios/am_uikit_node_index.als" node-o)
+         (leaf-cmds (list leaf-cmd uk-cmd (ios-scalar-leaf "ext/touch/ios/am_uikit_node_index.als" node-o)
                          (ios-scalar-leaf "ext/touch/core/am_native_service.als" nsv-o)
                          (ios-scalar-leaf "ext/touch/core/am_runtime_leaf_s.als" runtime-o)
                          core-cmd aot-cmd an-cmd layout-cmd rec-cmd codec-cmd rt-cmd
                          (ios-scalar-leaf "ext/touch/core/am_ambp_stream.als" stream-o)))
-         (dbg-cmds (append rel-cmds (list rl-cmd delta-cmd vm-cmd)))
+         (rel-cmds (cons (ios-uikit-host (cat d "/rel_")) leaf-cmds))
+         (dbg-cmds (cons (ios-uikit-host (cat d "/dbg_")) (cons (ios-uikit-dev (cat d "/dbg_")) (append leaf-cmds (list rl-cmd delta-cmd vm-cmd)))))
          (c-file (cat d "/fs_app.c"))
          (b-arm-o1 (cat d "/fs_arm_o1"))
          (b-arm-os (cat d "/fs_arm_os"))

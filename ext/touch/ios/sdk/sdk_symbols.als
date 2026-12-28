@@ -6,7 +6,7 @@
 (extern-data slab-feed "AM_SLAB_FEED")
 (extern-data slab-compact "AM_SLAB_COMPACT")
 (extern-data slab-max "AM_SLAB_MAX")
-(extern-data uikit-host "am_uikit_host_ops")
+(extern-data uikit-host "am_uikit_host_start")
 
 ;; objc_msgSend itself, so that one symbol can be called with several signatures.
 (def am_sdk_s_msg_send () -> i64 (return (extern-addr msg-send)))

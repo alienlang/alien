@@ -60,7 +60,7 @@
 ;; C names of the double's data symbols. `unused` is the one entry point that the other kind of run calls.
 (def- names ((unused str)) -> str
   (cat "-Wl,--defsym=_dispatch_main_q=double_main_queue,--defsym=AM_SLAB_FEED=double_slab_feed,--defsym=AM_SLAB_COMPACT="
-       "double_slab_compact,--defsym=am_uikit_host_ops=double_get,--defsym=AM_SLAB_MAX=double_slab_max,--defsym=UIContentSizeCategoryDidChangeNotification="
+       "double_slab_compact,--defsym=am_uikit_host_start=double_get,--defsym=AM_SLAB_MAX=double_slab_max,--defsym=UIContentSizeCategoryDidChangeNotification="
        "double_size_category,--defsym=" unused "=double_get"))
 
 ;; Compiles of the objects that every run shares.
@@ -333,6 +333,7 @@
     (vec "failed check" "app_scene.aln" "(not (= (call-c-fn (c-fn () -> i32) check) 0))" "nil")
     (vec "views replaced" "app_scene.aln" "(scroller (o/msg controller \"primaryScrollView\" 0) (Scroller-block s))" "s")
     (vec "hooks" "sim_host.aln" "(op c 14)" "(op c 13)")
+    (vec "hooks" "sim_host.aln" "(def ctx ((c int)) -> int !ffi (op c 17))" "(def ctx ((c int)) -> int c)")
     (vec "hooks" "sim_host.aln" "(ffi-write-i32 w 60 jump)" "(ffi-write-i32 w 56 jump)")
     (vec "hooks" "sim_host.aln" "(ffi-write-f64 b 32 x)" "(ffi-write-f64 b 40 x)")
     (vec "hooks on a faulty host" "sim_host.aln" "(and reset (= left 0) " "(and reset ")
@@ -435,11 +436,13 @@
          (swift (read-file "examples/alienpic/ios/AlienPicApp/AlienPicNativeViews.swift"))
          (yml (read-file "examples/alienpic/ios/project.yml"))
          (ok (and (goes-on c (list "W_COUNT" "144")) (not (null at-host))
-                  (goes-on (sub c at-host (len c)) (list "struct" "AmIosHost" "_Alignas" "8" "uint32_t" "w" "W_COUNT" "AmApp" "app" "uint32_t" "profile" "AMUIKitOps" "ops"))
+                  (goes-on (sub c at-host (len c)) (list "struct" "AmIosHost" "_Alignas" "8" "uint32_t" "w" "W_COUNT" "AmApp" "app" "uint32_t" "profile" "AMUIKitOps" "ops" "void" "ops_ctx"))
                   (equal (host-slots h)
                          (list "reset_all" "create_view" "destroy_view" "set_root" "insert_child" "remove_child" "move_child" "set_frame"
                                "set_prop_i32" "set_prop_str" "unset_prop" "bind_tap" "measure_text" "bind_event" "present_stack"
                                "list_window" "scroll_to"))
+                  ;; The app object links to the shell's hidden constructor, so ld -r must keep it.
+                  (s/contains (read-file "ext/touch/ios/sdk/sim_smoke.aln") "\"ld\" \"-r\" \"-arch\" \"arm64\" \"-keep_private_externs\"")
                   (s/contains (read-file "ext/touch/ios/sdk/Info.plist") "<string>AMSceneDelegate</string>")
                   (s/contains swift "@objc(AlienPicNativeBridge)\npublic final class AlienPicNativeBridge: NSObject")
                   (s/contains swift "@MainActor @objc public static func register(on hostController: AMUIKitViewController)")
@@ -518,7 +521,7 @@
 (def- clean-aot-link ((tmp str) (ld str)) -> Job
   (let ((o (lambda ((n str)) -> str (cat tmp "/clean-aot-" n))))
     (ld-job "clean AOT UIKit archive link" ld "ios" "_am_clean_aot_uikit_main" (o "app")
-            (list "-dead_strip" "-why_load" "-u" "_am_uikit_host_ops" (o "module.o") (o "uikit.a")))))
+            (list "-dead_strip" "-why_load" "-u" "_am_uikit_host_start" (o "module.o") (o "uikit.a")))))
 
 ;; Raises unless the linker reports each of these.
 (def- loads ((r Done) (names (list str))) -> i64
@@ -544,7 +547,7 @@
     (let ((rs (if (or (null ld) (null ar)) nil (build (list (clean-aot-link tmp ld) (library-link dev ld) (library-link sim ld))))))
       (report-ios ps ld (if (null rs) nil (cdr rs)))
       (if (null rs) (print (cat "[SKIP] clean AOT UIKit archive link: " (if (null ld) "ld64.lld" "llvm-ar") " not found"))
-        (progn (loads (car rs) (list "_am_clean_aot_uikit_main forced load" "_am_sdk_s_msg_send forced load" "_am_uikit_host_ops forced load"))
+        (progn (loads (car rs) (list "_am_clean_aot_uikit_main forced load" "_am_sdk_s_msg_send forced load" "_am_uikit_host_start forced load"))
                (print "[OK] clean AOT UIKit archive link takes entry, symbols and host")))
       (if (null ld) (print "[SKIP] iOS entry point link: ld64.lld not found") nil)
       0)))
