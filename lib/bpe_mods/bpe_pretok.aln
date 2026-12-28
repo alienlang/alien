@@ -61,30 +61,29 @@
           (let ((d (classify s i n)))
             (if (fx= (fxshr d 3) 2) (run-num s n (fx+ i (fxand d 7)) (fx- left 1)) i))))))
 
+  ;; Carry-free 8B SWAR range test: the high bit of each lane is set iff that byte lies outside
+  ;; the ASCII range the two addends encode (a = 128 - lo, b = 128 - hi - 1), non-ASCII included.
+  (defmacro range8-bad (w a b)
+    `(let* ((w# ,w) (lo# (u64-and w# (swar8-splat 127))))
+       (u64-and (u64-or w# (u64-or (u64-not (u64+ lo# (swar8-splat ,a))) (u64+ lo# (swar8-splat ,b))))
+                (swar8-splat 128))))
+
   ;; Inline UTF-8 continuation macro inside letters so letters stays strictly self-tail-recursive (O(1) Wasm32 stack).
   (defmacro letters-utf8-m (s n i)
     `(let* ((d# (classify ,s ,i ,n)) (k# (fxshr d# 3)))
        (if (and (fx>= k# 3) (fx<= k# 5)) (letters ,s ,n (fx+ ,i (fxand d# 7))) ,i)))
 
-  ;; Scans a GPT-2 or cl100k letter run with carry-free 8B u64 SWAR ASCII fast path + O(1)-stack UTF-8 path.
+  ;; Scans a GPT-2 or cl100k letter run: 8 ASCII bytes per SWAR step, and one scalar per step (O(1) stack) for UTF-8.
+  ;; A lead byte goes straight to the classifier, so text outside ASCII never pays for a SWAR load it cannot use.
   (def- letters ((s str) (n i64) (i i64)) -> i64
-    (cond
-      ((fx<= 8 (fx- n i))
-       (let* ((w (bytes-u64-at s i))
-              (lo7 (u64-and (u64-or w (swar8-splat 32)) (swar8-splat 127)))
-              (bad (u64-and (u64-or w (u64-or (u64-not (u64+ lo7 (swar8-splat 31)))
-                                              (u64+ lo7 (swar8-splat 5))))
-                            (swar8-splat 128))))
-         (if (u64= bad (u64 0))
-           (letters s n (fx+ i 8))
-           (let ((j (fx+ i (fxshr (i64-ctz bad) 3))))
-             (if (fx< (byte s j) 128) j (letters-utf8-m s n j))))))
-      ((fx>= i n) i)
-      (t (let ((b (byte s i)))
-           (cond
-             ((ascii-letter? b) (letters s n (fx+ i 1)))
-             ((fx< b 128) i)
-             (t (letters-utf8-m s n i)))))))
+    (let ((b (if (fx< i n) (byte s i) 0)))
+      (cond
+        ((fx>= b 128) (letters-utf8-m s n i))
+        ((not (ascii-letter? b)) i)
+        ((fx<= 8 (fx- n i))
+         (let ((bad (range8-bad (u64-or (bytes-u64-at s i) (swar8-splat 32)) 31 5)))
+           (letters s n (if (u64= bad (u64 0)) (fx+ i 8) (fx+ i (fxshr (i64-ctz bad) 3))))))
+        (t (letters s n (fx+ i 1))))))
 
   ;; Advances over the punctuation alternative's trailing CR/LF (and slash for o200k).
   (def- punct-tail ((s str) (n i64) (i i64) (o bool)) -> i64
@@ -146,61 +145,39 @@
                 ((fx= k 0) (run-other s n (fx+ j (fxand d 7))))
                 (t (run-num s n (fx+ j (fxand d 7)) -1)))))))))
 
-  ;; Carry-free 8B SWAR range test: the high bit of each lane is set iff that byte lies outside
-  ;; the ASCII range the two addends encode (a = 128 - lo, b = 128 - hi - 1), non-ASCII included.
-  (defmacro range8-bad (w a b)
-    `(let* ((w# ,w) (lo# (u64-and w# (swar8-splat 127))))
-       (u64-and (u64-or w# (u64-or (u64-not (u64+ lo# (swar8-splat ,a))) (u64+ lo# (swar8-splat ,b))))
-                (swar8-splat 128))))
-
-  ;; End of the ASCII range run inside s[i..i+8), or i when fewer than eight bytes remain
-  ;; or the first byte already lies outside the range. Both o200k runs share this scan.
+  ;; End of the ASCII range run starting at s[i], which the caller has already matched: eight bytes per step
+  ;; while they fit, otherwise one. Both o200k runs share this scan.
   (def- scan-range8 ((s str) (n i64) (i i64) (a i64) (b i64)) -> i64
     (if (fx<= 8 (fx- n i))
       (let ((bad (range8-bad (bytes-u64-at s i) a b)))
         (if (u64= bad (u64 0)) (fx+ i 8) (fx+ i (fxshr (i64-ctz bad) 3))))
-      i))
+      (fx+ i 1)))
 
-  ;; One scalar step of upper-run at i, where i < n and s[i] is not an ASCII capital the SWAR
-  ;; scan could skip. A macro, so upper-run stays strictly self-tail-recursive (O(1) Wasm32 stack).
-  (defmacro upper-byte-m (s n i last)
-    `(let ((b# (byte ,s ,i)))
-       (if (fx< b# 128)
-         (cond ((and (fx>= b# 97) (fx<= b# 122)) (lower-run ,s ,n (fx+ ,i 1)))
-               ((and (fx>= b# 65) (fx<= b# 90)) (upper-run ,s ,n (fx+ ,i 1) ,last))
-               ((fx>= ,last 0) ,last)
-               (t (fx- -1 ,i)))
-         (let* ((d# (classify ,s ,i ,n)) (k# (fxshr d# 3)) (j# (fx+ ,i (fxand d# 7))))
-           (cond ((fx= k# 3) (lower-run ,s ,n j#))
-                 ((fx= k# 4) (upper-run ,s ,n j# ,last))
-                 ((or (fx= k# 5) (fx= k# 6)) (upper-run ,s ,n j# j#))
-                 ((fx>= ,last 0) ,last)
-                 (t (fx- -1 ,i)))))))
-
-  ;; Recalls the last lower-compatible point before a trailing run of capitals.
-  ;; A negative result records the end of an upper-only run for the second alternative.
-  ;; ASCII capitals go eight bytes at a time. A short scan already found the
-  ;; first other byte, so the scalar step takes it without scanning it again.
+  ;; Recalls the last lower-compatible point before a trailing run of capitals. A negative result records
+  ;; the end of an upper-only run for the second alternative. Bytes outside ASCII skip the range scan.
   (def- upper-run ((s str) (n i64) (i i64) (last i64)) -> i64
-    (if (fx>= i n) (if (fx>= last 0) last (fx- -1 i))
-      (let ((j (scan-range8 s n i 63 37)))
-        (if (fx< (fx- j i) 8) (upper-byte-m s n j last) (upper-run s n j last)))))
+    (let ((b (if (fx< i n) (byte s i) 0)))
+      (cond
+        ((fx>= b 128)
+         (let* ((d (classify s i n)) (k (fxshr d 3)) (j (fx+ i (fxand d 7))))
+           (cond ((fx= k 3) (lower-run s n j))
+                 ((and (fx>= k 4) (fx<= k 6)) (upper-run s n j (if (fx= k 4) last j)))
+                 ((fx>= last 0) last)
+                 (t (fx- -1 i)))))
+        ((and (fx>= b 65) (fx<= b 90)) (upper-run s n (scan-range8 s n i 63 37) last))
+        ((and (fx>= b 97) (fx<= b 122)) (lower-run s n (fx+ i 1)))
+        ((fx>= last 0) last)
+        (t (fx- -1 i)))))
 
-  ;; One scalar step of lower-run at i, where i < n. A macro for the same stack reason as above.
-  (defmacro lower-byte-m (s n i)
-    `(let ((b# (byte ,s ,i)))
-       (if (fx< b# 128)
-         (if (and (fx>= b# 97) (fx<= b# 122)) (lower-run ,s ,n (fx+ ,i 1)) ,i)
-         (let* ((d# (classify ,s ,i ,n)) (k# (fxshr d# 3)))
-           (if (or (fx= k# 3) (fx= k# 5) (fx= k# 6)) (lower-run ,s ,n (fx+ ,i (fxand d# 7))) ,i)))))
-
-  ;; Consumes the lower/uncased portion of the first o200k word alternative, scanning
-  ;; ASCII lowercase eight bytes at a time, classifying only the first other byte
-  ;; and never scanning that byte a second time after a short run.
+  ;; Consumes the lower/uncased portion of the first o200k word alternative.
   (def- lower-run ((s str) (n i64) (i i64)) -> i64
-    (if (fx>= i n) i
-      (let ((j (scan-range8 s n i 31 5)))
-        (if (fx< (fx- j i) 8) (lower-byte-m s n j) (lower-run s n j)))))
+    (let ((b (if (fx< i n) (byte s i) 0)))
+      (cond
+        ((fx>= b 128)
+         (let* ((d (classify s i n)) (k (fxshr d 3)))
+           (if (or (fx= k 3) (fx= k 5) (fx= k 6)) (lower-run s n (fx+ i (fxand d 7))) i)))
+        ((and (fx>= b 97) (fx<= b 122)) (lower-run s n (scan-range8 s n i 31 5)))
+        (t i))))
 
   ;; A combining mark is eligible both as an optional prefix and as part of the word.
   (def- o-word ((s str) (n i64) (i i64) (start i64) (k i64)) -> i64
