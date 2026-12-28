@@ -1,0 +1,749 @@
+;;; Tests for lib/checked_mods/flatbuffers_checked.aln (--strict-types --caps none):
+;;; - little-endian readers and writers at every offset and range limit, with untouched output on refusal
+;;; - hostile roots, vtables, field offsets, references, vectors and strings with exact error codes
+;;; - strict UTF-8 against an independent code point decoder over all 1- and 2-byte inputs and boundary sets
+;;; - the bounded walker: every field kind, exact depth and work limits, reference loops and shared subtrees
+;;; - emitters at every destination size, read back by lib/data/flatbuffers.aln
+;;; - differential parity with lib/data/flatbuffers.aln over single-byte mutations of three buffers
+(import flatbuffers_checked :as fc)
+(import data.flatbuffers :as fb)
+(import cbor_checked :as cb)
+(import result :as r)
+
+;; Assert `got == want` for test `name`.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert that `ok` holds for test `name`.
+(def- ok! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name))))
+
+;; Copy the bytes of `s` from index `i` down to 0.
+(def- fill-str ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (fill-str s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Fresh byte vector holding `s`.
+(def- u8s ((s str)) -> !u8-vec
+  (let ((n (len s))) (fill-str s (fx- n 1) (u8-vec-make n 0))))
+
+;; Append `v[i..n)` to `sb` and freeze it.
+(def- str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; The bytes of `v` as a string.
+(def- u8->str ((v &u8-vec)) -> str (str-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v))))
+
+;; Store list items into `out` from index `i`.
+(def- fill-i64 ((xs (list i64)) (i i64) (out !i64-vec)) -> !i64-vec
+  (if (null xs) out (fill-i64 (cdr xs) (fx+ i 1) (i64-vec-set out i (car xs)))))
+
+;; Fresh integer vector holding `xs`.
+(def- i64s ((xs (list i64))) -> !i64-vec (fill-i64 xs 0 (i64-vec-make (len xs) 0)))
+
+;; A canary buffer of `n` bytes.
+(def- canary ((n i64)) -> !u8-vec (u8-vec-make n 170))
+
+;; The two UTF-8 bytes of U+00E9.
+(def- e-acute () -> str (cat (bytes-byte 195) (bytes-byte 169)))
+
+;; Little-endian 16-bit bytes.
+(def- u16 ((x i64)) -> str (sub (bytes-u32 x) 0 2))
+
+;; Replace the bytes of `s` at `p` with `x`.
+(def- patch ((s str) (p i64) (x str)) -> str (cat (sub s 0 p) x (sub s (fx+ p (len x)) (len s))))
+
+;; Replace the 16-bit word at `p`.
+(def- p16 ((s str) (p i64) (x i64)) -> str (patch s p (u16 x)))
+
+;; Replace the 32-bit word at `p`.
+(def- p32 ((s str) (p i64) (x i64)) -> str (patch s p (bytes-u32 x)))
+
+;; Hand-assembled table: root 12, vtable at 4 (sizes 6 and 8, slot 0 at 4), table at 12, int32 42 at 16.
+(def- spec () -> str
+  (cat (bytes-u32 12) (u16 6) (u16 8) (u16 4) (u16 0) (bytes-u32 8) (bytes-u32 42)))
+
+;; Root check of a string buffer without an identifier.
+(def- root-of ((s str)) -> i64 (fc/fb-root-checked (u8s s) -1))
+
+;; Field lookup in the table at 12 of a string buffer.
+(def- field-of ((s str) (slot i64) (w i64) (a i64)) -> i64 (fc/fb-field-checked (u8s s) 12 slot w a))
+
+;; Serialize a value tree with the unchecked-size builder from the stdlib.
+(def- built ((x fb/Fb)) -> str
+  (match (fb/finish x) ((r/Ok s) s) ((r/Err e) (error e))))
+
+;; Readers return exact values and distinct bounds sentinels.
+(def- test-readers () -> i64
+  (let* ((v (u8s (cat (u16 65535) (bytes-u32 2147483648) (u16 32768) (bytes-u32 4294967295)))) (n (u8-vec-len v))
+         ((a !i64-vec) (fc/fb-read-u64-checked v 4 (i64-vec-make 3 9)))
+         ((b !i64-vec) (fc/fb-read-u64-checked v (fx- n 7) (i64-vec-make 3 9)))
+         ((c !i64-vec) (fc/fb-read-u64-checked v 0 (i64-vec-make 2 9))))
+    (progn
+      (eq! "u16 max" (fc/fb-read-u16-checked v 0) 65535)
+      (eq! "i16 -1" (fc/fb-read-i16-checked v 0) -1)
+      (eq! "i16 min" (fc/fb-read-i16-checked v 6) -32768)
+      (eq! "u32 high bit" (fc/fb-read-u32-checked v 2) 2147483648)
+      (eq! "i32 min" (fc/fb-read-i32-checked v 2) -2147483648)
+      (eq! "u32 max" (fc/fb-read-u32-checked v 8) 4294967295)
+      (eq! "i32 -1" (fc/fb-read-i32-checked v 8) -1)
+      (eq! "u16 last" (fc/fb-read-u16-checked v (fx- n 2)) 65535)
+      (eq! "u16 past end" (fc/fb-read-u16-checked v (fx- n 1)) -1)
+      (eq! "u32 past end" (fc/fb-read-u32-checked v (fx- n 3)) -1)
+      (eq! "u16 negative" (fc/fb-read-u16-checked v -1) -1)
+      (eq! "u32 huge" (fc/fb-read-u32-checked v 1152921504606846975) -1)
+      (eq! "i16 bounds" (fc/fb-read-i16-checked v n) -65537)
+      (eq! "i32 bounds" (fc/fb-read-i32-checked v n) -4294967297)
+      (eq! "u64 rc" (i64-vec-ref a 0) 0)
+      (eq! "u64 lo" (i64-vec-ref a 1) 2147516416)
+      (eq! "u64 hi" (i64-vec-ref a 2) 4294967295)
+      (eq! "u64 bounds" (i64-vec-ref b 0) -1)
+      (eq! "u64 cleared" (fx+ (i64-vec-ref b 1) (i64-vec-ref b 2)) 0)
+      (eq! "u64 short scratch" (i64-vec-ref c 0) -1)
+      (ok! "span empty at end" (fc/fb-span? 4 4 0))
+      (ok! "span wrap" (not (fc/fb-span? 4 1 1152921504606846975)))
+      (ok! "span negative" (not (or (fc/fb-span? 4 -1 2) (fc/fb-span? 4 0 -1) (fc/fb-span? -1 0 0)))))))
+
+;; Assert that a refused write left the 12 canary bytes alone.
+(def- untouched ((name str) (got str)) -> i64 (ok! name (equal got (u8->str (canary 12)))))
+
+;; Each writer must equal the expected bytes at `p` in a canary-filled 12-byte buffer, or leave it untouched.
+(def- test-writers () -> i64
+  (let* ((c (u8->str (canary 12))))
+    (progn
+      (ok! "w16" (equal (u8->str (fc/fb-write-u16-checked (u8s c) 3 4660)) (p16 c 3 4660)))
+      (ok! "w16 end" (equal (u8->str (fc/fb-write-u16-checked (u8s c) 10 65535)) (p16 c 10 65535)))
+      (ok! "wi16" (equal (u8->str (fc/fb-write-i16-checked (u8s c) 3 -32768)) (p16 c 3 32768)))
+      (ok! "w32" (equal (u8->str (fc/fb-write-u32-checked (u8s c) 8 4294967295)) (p32 c 8 4294967295)))
+      (ok! "wi32" (equal (u8->str (fc/fb-write-i32-checked (u8s c) 1 -2147483648)) (p32 c 1 2147483648)))
+      (ok! "w64" (equal (u8->str (fc/fb-write-u64-checked (u8s c) 4 1 4294967295)) (p32 (p32 c 4 1) 8 4294967295)))
+      (untouched "w16 range" (u8->str (fc/fb-write-u16-checked (u8s c) 0 65536)))
+      (untouched "w16 negative" (u8->str (fc/fb-write-u16-checked (u8s c) 0 -1)))
+      (untouched "w16 bounds" (u8->str (fc/fb-write-u16-checked (u8s c) 11 1)))
+      (untouched "wi16 high" (u8->str (fc/fb-write-i16-checked (u8s c) 0 32768)))
+      (untouched "wi16 low" (u8->str (fc/fb-write-i16-checked (u8s c) 0 -32769)))
+      (untouched "w32 range" (u8->str (fc/fb-write-u32-checked (u8s c) 0 4294967296)))
+      (untouched "w32 bounds" (u8->str (fc/fb-write-u32-checked (u8s c) 9 1)))
+      (untouched "wi32 high" (u8->str (fc/fb-write-i32-checked (u8s c) 0 2147483648)))
+      (untouched "wi32 low" (u8->str (fc/fb-write-i32-checked (u8s c) 0 -2147483649)))
+      (untouched "w64 bounds" (u8->str (fc/fb-write-u64-checked (u8s c) 5 1 1)))
+      (untouched "w64 limb" (u8->str (fc/fb-write-u64-checked (u8s c) 0 1 4294967296)))
+      (eq! "check width" (fc/fb-write-check 12 0 3 0 0) -1)
+      (eq! "check u32 hi" (fc/fb-write-check 12 0 4 0 1) -1))))
+
+;; Every strict prefix of the 20-byte buffer is refused.
+(def- truncations ((n i64)) -> i64
+  (if (fx< n 0) 0
+    (progn (ok! (cat "truncated " (str n)) (fx< (root-of (sub (spec) 0 n)) 0)) (truncations (fx- n 1)))))
+
+;; Root and vtable checks: hostile offsets, alignment, sizes and overlap, each with its exact code.
+(def- test-tables () -> i64
+  (let ((g (spec)) (id (cat (bytes-u32 16) "TEST" (sub (spec) 4 20))))
+    (progn
+      (truncations 19)
+      (eq! "root" (root-of g) 12)
+      (eq! "root zero" (root-of (p32 g 0 0)) -4)
+      (eq! "root misaligned" (root-of (p32 g 0 10)) -2)
+      (eq! "root at end" (root-of (p32 g 0 20)) -1)
+      (eq! "root max" (root-of (p32 g 0 4294967295)) -1)
+      (eq! "id match" (fc/fb-root-checked (u8s id) 1414743380) 16)
+      (eq! "id mismatch" (fc/fb-root-checked (u8s id) 1414743381) -4)
+      (eq! "id ignored" (fc/fb-root-checked (u8s id) -1) 16)
+      (eq! "id bad arg" (fc/fb-root-checked (u8s id) 4294967296) -1)
+      (eq! "id root inside header" (fc/fb-root-checked (u8s (p32 id 0 4)) 1414743380) -4)
+      (eq! "table misaligned" (fc/fb-table-checked (u8s g) 14) -2)
+      (eq! "table negative" (fc/fb-table-checked (u8s g) -4) -1)
+      ;; soffset: self, before zero, past the end and both signed extremes.
+      (eq! "soffset zero" (root-of (p32 g 12 0)) -3)
+      (eq! "soffset before 0" (root-of (p32 g 12 14)) -3)
+      (eq! "soffset max" (root-of (p32 g 12 2147483647)) -3)
+      (eq! "soffset min" (root-of (p32 g 12 2147483648)) -3)
+      (eq! "soffset past end" (root-of (p32 g 12 4294967286)) -3)
+      (eq! "soffset at end" (root-of (p32 g 12 4294967288)) -3)
+      (eq! "vtable misaligned" (root-of (p32 g 12 7)) -2)
+      (eq! "vtable size 0" (root-of (p16 g 4 0)) -3)
+      (eq! "vtable size 2" (root-of (p16 g 4 2)) -3)
+      (eq! "vtable size odd" (root-of (p16 g 4 5)) -3)
+      (eq! "vtable size 4" (root-of (p16 g 4 4)) 12)
+      (eq! "vtable reaches table" (root-of (p16 g 4 8)) 12)
+      (eq! "vtable overlaps table" (root-of (p16 g 4 10)) -3)
+      (eq! "vtable past end" (root-of (p16 g 4 18)) -3)
+      (eq! "object size 3" (root-of (p16 g 6 3)) -3)
+      (eq! "object size 4" (root-of (p16 g 6 4)) 12)
+      (eq! "object past end" (root-of (p16 g 6 9)) -3)
+      (eq! "vtable after table" (root-of (cat (bytes-u32 4) (bytes-u32 4294967288) (bytes-u32 42) (u16 6) (u16 8) (u16 4))) 4))))
+
+;; Field lookup: absent slots, limits against the object size and alignment.
+(def- test-fields () -> i64
+  (let ((g (spec)))
+    (progn
+      (eq! "field" (field-of g 0 4 4) 16)
+      (eq! "field absent" (field-of (p16 g 8 0) 0 4 4) 0)
+      (eq! "field past vtable" (field-of g 1 4 4) 0)
+      (eq! "field huge slot" (field-of g 1152921504606846975 4 4) 0)
+      (eq! "field negative slot" (field-of g -1 4 4) -1)
+      (eq! "field zero width" (field-of g 0 0 4) -1)
+      (eq! "field alignment 3" (field-of g 0 4 3) -1)
+      (eq! "field over soffset" (field-of (p16 g 8 3) 0 1 1) -4)
+      (eq! "field too wide" (field-of g 0 5 1) -4)
+      (eq! "field huge width" (field-of g 0 1152921504606846975 1) -4)
+      (eq! "field last byte" (field-of (p16 g 8 7) 0 1 1) 19)
+      (eq! "field at object end" (field-of (p16 g 8 8) 0 1 1) -4)
+      (eq! "field offset max" (field-of (p16 g 8 65535) 0 1 1) -4)
+      (eq! "field misaligned" (field-of (p16 g 8 6) 0 2 4) -2)
+      (eq! "field bad table" (field-of (p32 g 12 0) 0 4 4) -3))))
+
+;; Vector and string checks on `[uoffset 4][count][payload]`.
+(def- test-vectors () -> i64
+  (let* ((s (cat (bytes-u32 4) (bytes-u32 2) "abcdefgh"))
+         (at (lambda ((x str) (size i64) (a i64) (mx i64)) -> i64 (fc/fb-vector-checked (u8s x) 0 size a mx)))
+         (st (lambda ((x str) (mx i64)) -> i64 (fc/fb-string-checked (u8s x) 0 mx)))
+         (text (cat (bytes-u32 4) (bytes-u32 3) "abc" (bytes-byte 0))))
+    (progn
+      (eq! "vector exact" (at s 4 4 2) 2)
+      (eq! "vector limit" (at s 4 4 1) -5)
+      (eq! "vector one over" (at (p32 s 4 3) 4 4 9) -5)
+      (eq! "vector zero" (at (p32 s 4 0) 8 8 0) 0)
+      (eq! "vector count max" (at (p32 s 4 4294967295) 1 1 4294967295) -5)
+      ;; 2^30 * 4 would wrap 32 bits and 2^29 * 2^34 would wrap 63 bits; both are refused.
+      (eq! "vector 32-bit wrap" (at (p32 s 4 1073741824) 4 4 4294967295) -5)
+      (eq! "vector 63-bit wrap" (at (p32 s 4 536870912) 17179869184 1 4294967295) -5)
+      (eq! "vector size 0" (at s 0 1 9) -1)
+      (eq! "vector limit negative" (at s 1 1 -1) -1)
+      (eq! "vector alignment" (fc/fb-vector-at-checked (u8s (cat s "abcd")) 8 1 8 -0) -2)
+      (eq! "vector header misaligned" (fc/fb-vector-at-checked (u8s s) 2 1 1 9) -2)
+      (eq! "vector header bounds" (fc/fb-vector-at-checked (u8s s) 16 1 1 9) -1)
+      (eq! "ref self" (fc/fb-ref-checked (u8s (p32 s 0 0)) 0) -4)
+      (eq! "ref inside itself" (fc/fb-ref-checked (u8s (p32 s 0 3)) 0) -4)
+      (eq! "ref backward" (fc/fb-ref-checked (u8s (p32 s 4 4294967292)) 4) -4)
+      (eq! "ref at end" (fc/fb-ref-checked (u8s (p32 s 0 16)) 0) -4)
+      (eq! "ref last byte" (fc/fb-ref-checked (u8s (p32 s 0 15)) 0) 15)
+      (eq! "ref misaligned" (fc/fb-ref-checked (u8s s) 2) -2)
+      (eq! "ref bounds" (fc/fb-ref-checked (u8s s) 16) -1)
+      (eq! "string" (st text 3) 3)
+      (eq! "string limit" (st text 2) -5)
+      (eq! "string no room for NUL" (st (p32 text 4 4) 9) -6)
+      (eq! "string wrong terminator" (st (patch text 11 "x") 9) -6)
+      (eq! "string invalid UTF-8" (st (patch text 8 (bytes-byte 255)) 9) -6)
+      (eq! "string cut code point" (st (patch text 10 (bytes-byte 195)) 9) -6)
+      (eq! "string embedded NUL" (st (patch text 9 (bytes-byte 0)) 9) 3)
+      (eq! "string empty" (st (cat (bytes-u32 4) (bytes-u32 0) (bytes-byte 0)) 0) 0)
+      (eq! "string empty, no NUL" (st (cat (bytes-u32 4) (bytes-u32 0)) 0) -6))))
+
+;; Reference decoder: true when `b` (n bytes) is exactly one code point, judged by its decoded value.
+(def- one-cp? ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (n i64)) -> bool
+  (let ((c1 (fx= (fxand b1 192) 128)) (c2 (fx= (fxand b2 192) 128)) (c3 (fx= (fxand b3 192) 128)))
+    (case n
+      (1 (fx< b0 128))
+      (2 (and (fx= (fxand b0 224) 192) c1 (fx>= (fxand b0 31) 2)))
+      (3 (let ((cp (fx+ (fxshl (fxand b0 15) 12) (fx+ (fxshl (fxand b1 63) 6) (fxand b2 63)))))
+           (and (fx= (fxand b0 240) 224) c1 c2 (fx>= cp 2048) (or (fx< cp 55296) (fx> cp 57343)))))
+      (else (let ((cp (fx+ (fx+ (fxshl (fxand b0 7) 18) (fxshl (fxand b1 63) 12))
+                           (fx+ (fxshl (fxand b2 63) 6) (fxand b3 63)))))
+              (and (fx= (fxand b0 248) 240) c1 c2 c3 (fx>= cp 65536) (fx<= cp 1114111)))))))
+
+;; Compare one byte sequence of length `n`; short sequences may also split into shorter code points.
+(def- utf8-case ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (n i64)) -> i64
+  (let* (((v !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 0 b0) 1 b1) 2 b2) 3 b3))
+         (want (case n
+                 (1 (one-cp? b0 0 0 0 1))
+                 (2 (or (one-cp? b0 b1 0 0 2) (and (fx< b0 128) (fx< b1 128))))
+                 ;; Callers pass multi-byte leads for lengths 3 and 4.
+                 (3 (or (one-cp? b0 b1 b2 0 3) (and (one-cp? b0 b1 0 0 2) (fx< b2 128))))
+                 (else (or (one-cp? b0 b1 b2 b3 4) (and (one-cp? b0 b1 b2 0 3) (fx< b3 128))
+                           (and (one-cp? b0 b1 0 0 2) (or (one-cp? b2 b3 0 0 2) (and (fx< b2 128) (fx< b3 128)))))))))
+    (if (eq (fc/fb-utf8-valid? v 0 n) want) 0
+      (error (cat "FAIL utf8 " (str n) ": " (str b0) " " (str b1) " " (str b2) " " (str b3))))))
+
+;; All one- and two-byte sequences.
+(def- utf8-pairs ((i i64)) -> i64
+  (if (fx>= i 65536) 0
+    (progn (utf8-case (fxshr i 8) (fxand i 255) 0 0 2)
+           (if (fx< i 256) (utf8-case i 0 0 0 1) 0)
+           (utf8-pairs (fx+ i 1)))))
+
+;; Continuation-byte boundary values.
+(def- edge ((i i64)) -> i64
+  (case i (0 0) (1 127) (2 128) (3 143) (4 144) (5 159) (6 160) (7 191) (8 192) (else 255)))
+
+;; Lengths 3 and 4 for every lead 192..255 crossed with the boundary values.
+(def- utf8-long ((i i64)) -> i64
+  (if (fx>= i 64000) 0
+    (let ((b0 (fx+ 192 (fx/ i 1000))) (b1 (edge (fxmod i 10))) (b2 (edge (fxmod (fx/ i 10) 10)))
+          (b3 (edge (fxmod (fx/ i 100) 10))))
+      (progn (utf8-case b0 b1 b2 b3 3) (utf8-case b0 b1 b2 b3 4) (utf8-long (fx+ i 1))))))
+
+;; UTF-8 span bounds and all reference comparisons.
+(def- test-utf8 () -> i64
+  (let ((v (u8s "abc")))
+    (progn
+      (ok! "utf8 empty" (fc/fb-utf8-valid? v 3 3))
+      (ok! "utf8 bounds" (not (or (fc/fb-utf8-valid? v -1 2) (fc/fb-utf8-valid? v 2 1) (fc/fb-utf8-valid? v 0 4))))
+      (utf8-pairs 0)
+      (utf8-long 0))))
+
+;; Run the walker with an explicit file identifier and return its status.
+(def- walk-id ((s str) (id i64) (schema (list i64)) (ty i64) (depth i64) (work i64) (mx i64)) -> i64
+  (let ((need (fc/fb-stack-size depth)))
+    (i64-vec-ref (fc/fb-validate-into (u8s s) id (i64s schema) ty depth work mx (i64-vec-make (if (fx< need 1) 1 need) 0)) 0)))
+
+;; Run the walker without an identifier check.
+(def- walk ((s str) (schema (list i64)) (ty i64) (depth i64) (work i64) (mx i64)) -> i64
+  (walk-id s -1 schema ty depth work mx))
+
+;; One type with one descriptor; table kinds may refer back to type zero.
+(def- descriptor ((kind i64) (w i64) (a i64)) -> (list i64) (list 1 2 1 kind w a 0))
+
+;; Isolate required enforcement: the same valid document passes when present or optional.
+(def- required-case ((name str) (kind i64) (s str)) -> i64
+  (let* ((v (u8s s)) (root (fc/fb-root-checked v -1)) (vt (fx- root (fc/fb-read-i32-checked v root)))
+         (absent (p16 s (fx+ vt 4) 0))
+         (sch (lambda ((k i64)) -> (list i64)
+                (if (or (fx= kind 1) (fx= kind 4)) (list 2 3 8 1 k 4 4 1 0) (descriptor k 4 4)))))
+    (progn
+      (eq! (cat name " present") (walk s (sch (fx+ kind 8)) 0 3 100 100) 0)
+      (eq! (cat name " optional") (walk absent (sch kind) 0 3 100 100) 0)
+      (eq! (cat name " required") (walk absent (sch (fx+ kind 8)) 0 3 100 100) -4))))
+
+;; Corrupt only the terminator or UTF-8 of a table string or its first string-vector element.
+(def- walk-string-case ((name str) (kind i64) (s str)) -> i64
+  (let* ((v (u8s s)) (root (fc/fb-root-checked v -1)) (fp (fc/fb-field-checked v root 0 4 4))
+         (target (fc/fb-ref-checked v fp)) (p (if (fx= kind 2) target (fc/fb-ref-checked v (fx+ target 4))))
+         (n (fc/fb-read-u32-checked v p)) (sch (descriptor kind 4 4)))
+    (progn
+      (eq! (cat name " valid") (walk s sch 0 2 100 100) 0)
+      (eq! (cat name " NUL") (walk (patch s (fx+ (fx+ p 4) n) "x") sch 0 2 100 100) -6)
+      (eq! (cat name " UTF-8") (walk (patch s (fx+ p 4) (bytes-byte 255)) sch 0 2 100 100) -6))))
+
+;; Even unused descriptor widths and alignments must be valid on absent optional fields.
+(def- unused-descriptor-case ((kind i64)) -> i64
+  (let ((s (p16 (spec) 8 0)) (name (cat "unused descriptor " (str kind))))
+    (progn
+      (eq! (cat name " control") (walk s (descriptor kind 4 4) 0 2 100 10) 0)
+      (eq! (cat name " width") (walk s (descriptor kind 0 4) 0 2 100 10) -1)
+      (eq! (cat name " alignment") (walk s (descriptor kind 4 16) 0 2 100 10) -1))))
+
+;; Dedicated documents isolate width, alignment, count, string, identifier and required checks.
+(def- test-walker-constraints () -> i64
+  (let* ((vec (cat (p32 (spec) 16 4) (bytes-u32 2) "12345678"))
+         (misvec (cat (p32 (spec) 16 8) (bytes-u32 0) (bytes-u32 2) "123456789abcdefg"))
+         (wide (p16 (cat (spec) (bytes-u32 0)) 6 12))
+         (mis32 (p16 (p16 wide 6 12) 8 5))
+         (mis64 (p16 (p16 (cat (spec) (bytes-u32 0) (bytes-u32 0)) 6 16) 8 8))
+         (cap (cat (p32 (spec) 16 4) (bytes-u32 3) "abcdefghijkl"))
+         (id (cat (bytes-u32 16) "TEST" (sub (spec) 4 20))) (inline (descriptor 0 4 4)))
+    (progn
+      (eq! "walk vector width control" (walk vec (descriptor 3 1 8) 0 1 100 10) 0)
+      (eq! "walk vector i64 width" (walk vec (descriptor 3 8 8) 0 1 100 10) -5)
+      (eq! "walk vector i64 fits" (walk (cat vec "abcdefgh") (descriptor 3 8 8) 0 1 100 10) 0)
+      (eq! "walk vector alignment control" (walk misvec (descriptor 3 8 4) 0 1 100 10) 0)
+      (eq! "walk vector i64 alignment" (walk misvec (descriptor 3 8 8) 0 1 100 10) -2)
+      (eq! "walk inline width control" (walk (spec) inline 0 1 100 10) 0)
+      (eq! "walk inline i64 width" (walk (spec) (descriptor 0 8 8) 0 1 100 10) -4)
+      (eq! "walk inline i64 fits" (walk wide (descriptor 0 8 8) 0 1 100 10) 0)
+      (eq! "walk inline i32 alignment control" (walk mis32 (descriptor 0 4 1) 0 1 100 10) 0)
+      (eq! "walk inline i32 alignment" (walk mis32 inline 0 1 100 10) -2)
+      (eq! "walk inline i64 alignment control" (walk mis64 (descriptor 0 8 4) 0 1 100 10) 0)
+      (eq! "walk inline i64 alignment" (walk mis64 (descriptor 0 8 8) 0 1 100 10) -2)
+      (eq! "walk plain vector at cap" (walk (p32 cap 20 2) (descriptor 3 4 4) 0 1 100 2) 0)
+      (eq! "walk plain vector over cap" (walk cap (descriptor 3 4 4) 0 1 100 2) -5)
+      (eq! "walk plain vector raised cap" (walk cap (descriptor 3 4 4) 0 1 100 3) 0)
+      (walk-string-case "walk table string" 2 (one-str "abc"))
+      (walk-string-case "walk string vector" 5 (built (fb/table-obj (list (fb/ref-slot 0 (fb/refs-obj (list (fb/string-obj "abc"))))))))
+      (eq! "walk file id match" (walk-id id 1414743380 inline 0 1 100 10) 0)
+      (eq! "walk file id ignored" (walk-id id -1 inline 0 1 100 10) 0)
+      (eq! "walk file id mismatch" (walk-id id 1414743381 inline 0 1 100 10) -4)
+      (required-case "walk inline" 0 (spec))
+      (required-case "walk table" 1 (built (fb/table-obj (list (fb/ref-slot 0 (fb/table-obj nil))))))
+      (required-case "walk string" 2 (one-str "abc"))
+      (required-case "walk plain vector" 3 (built (fb/table-obj (list (fb/ref-slot 0 (fb/vec-i32 (list 1 2)))))))
+      (required-case "walk table vector" 4 (built (fb/table-obj (list (fb/ref-slot 0 (fb/refs-obj (list (fb/table-obj nil))))))))
+      (required-case "walk string vector" 5 (built (fb/table-obj (list (fb/ref-slot 0 (fb/refs-obj (list (fb/string-obj "abc"))))))))
+      (unused-descriptor-case 0) (unused-descriptor-case 1) (unused-descriptor-case 2)
+      (unused-descriptor-case 3) (unused-descriptor-case 4) (unused-descriptor-case 5))))
+
+;; Type 0 covers every field kind; type 1 is its child (int16, string).
+(def- rich-schema () -> (list i64)
+  (list 2 3 40
+        9  0 4 4 0  2 1 1 0  3 8 8 0  1 4 4 1  4 4 4 1  5 4 4 0  0 1 1 0  0 8 8 0  2 1 1 0
+        2  0 2 2 0  2 1 1 0))
+
+;; A child table of type 1.
+(def- child ((n i64) (s str)) -> fb/Fb (fb/table-obj (list (fb/i16-slot 0 n) (fb/ref-slot 1 (fb/string-obj s)))))
+
+;; A table with every field kind; slot 8 stays absent.
+(def- rich () -> str
+  (built (fb/table-obj
+    (list (fb/i32-slot 0 -7) (fb/ref-slot 1 (fb/string-obj (cat "h" (e-acute)))) (fb/ref-slot 2 (fb/vec-i64 (list 1 -1)))
+          (fb/ref-slot 3 (child 5 "kid")) (fb/ref-slot 4 (fb/refs-obj (list (child 6 "a") (child 7 ""))))
+          (fb/ref-slot 5 (fb/refs-obj (list (fb/string-obj "x") (fb/string-obj "yz")))) (fb/u8-slot 6 255) (fb/i64-slot 7 -2)))))
+
+;; A table holding one string in slot 0.
+(def- one-str ((x str)) -> str (built (fb/table-obj (list (fb/ref-slot 0 (fb/string-obj x))))))
+
+;; A chain of `n` nested tables, each holding the next one in slot 0.
+(def- chain ((n i64) (acc fb/Fb)) -> fb/Fb
+  (if (fx<= n 1) acc (chain (fx- n 1) (fb/table-obj (list (fb/ref-slot 0 acc))))))
+
+;; A chain of `n` tables nested through one-element table vectors.
+(def- vec-chain ((n i64) (acc fb/Fb)) -> fb/Fb
+  (if (fx<= n 1) acc (vec-chain (fx- n 1) (fb/table-obj (list (fb/ref-slot 0 (fb/refs-obj (list acc))))))))
+
+;; Tables that all point twice at the next one: 2^n paths in 12n bytes.
+(def- diamond-loop ((i i64) (acc (list str))) -> str
+  (if (fx<= i 0) (bytes-concat (reverse (cons (cat (bytes-u32 12) (bytes-u32 0) (bytes-u32 0)) acc)))
+    ;; Each 12-byte table refers to the shared vtable at 4 and to the table 12 bytes ahead.
+    (diamond-loop (fx- i 1) (cons (cat (bytes-u32 (fx+ 8 (fx* 12 (fx- (len acc) 1)))) (bytes-u32 8) (bytes-u32 4)) acc))))
+
+;; Root 20, a full vtable at 4, an empty one at 12, then `n` linked tables and a final one with its own vtable.
+(def- diamond ((n i64)) -> str
+  (let* ((last (fx+ 20 (fx* n 12)))
+         (b (diamond-loop n (list (cat (bytes-u32 20) (u16 8) (u16 12) (u16 4) (u16 8) (u16 4) (u16 12) (bytes-u32 0))))))
+    (p32 (fix-diamond b 0 n) last (fx- last 12))))
+
+;; Point each linked table at the vtable at 4.
+(def- fix-diamond ((b str) (i i64) (n i64)) -> str
+  (if (fx>= i n) b (fix-diamond (p32 b (fx+ 20 (fx* i 12)) (fx+ 16 (fx* i 12))) (fx+ i 1) n)))
+
+;; Smallest work limit in `[w, 400]` that accepts `s`.
+(def- least-work ((s str) (schema (list i64)) (w i64)) -> i64
+  (cond ((fx> w 400) -1) ((fx= (walk s schema 0 8 w 100) 0) w) (t (least-work s schema (fx+ w 1)))))
+
+;; Every work limit at or above `w` up to 400 accepts `s`.
+(def- work-monotone? ((s str) (schema (list i64)) (w i64)) -> bool
+  (cond ((fx> w 400) t) ((fx= (walk s schema 0 8 w 100) 0) (work-monotone? s schema (fx+ w 1))) (t nil)))
+
+;; Walker: accepted trees, exact limits, hostile nesting, malformed schemas and scratch.
+(def- test-walker () -> i64
+  (let* ((g (rich)) (rs (rich-schema)) (one (list 1 2 1 0 4 4 0)) (self (list 1 2 1 1 4 4 0))
+         (two (list 1 2 2 1 4 4 0 1 4 4 0)) (leaf (fb/table-obj nil))
+         (kid (match (fb/root g 0 (len g)) ((r/Ok t0) (match (fb/get-table t0 3) ((r/Ok x) (if (null x) 0 (fb/table-pos x))) (_ 0))) (_ 0)))
+         (pair (built (fb/table-obj (list (fb/ref-slot 0 (fb/string-obj "abcdef")) (fb/ref-slot 1 (fb/string-obj "ghijkl"))))))
+         (w (least-work g rs 1)))
+    (progn
+      (eq! "walk rich" (walk g rs 0 2 1000 100) 0)
+      (eq! "walk rich depth" (walk g rs 0 1 1000 100) -7)
+      (eq! "walk element limit" (walk g rs 0 2 1000 2) -5)
+      ;; Frames: root 9, child 2, vector 2 with two children, vector 2: (10 + 3 + 3 + 6 + 3) steps plus the last.
+      (eq! "walk least work" w 26)
+      (ok! "walk work monotone" (work-monotone? g rs w))
+      (eq! "walk minimal" (walk (spec) one 0 1 3 0) 0)
+      (eq! "walk minimal short" (walk (spec) one 0 1 2 0) -7)
+      (ok! "walk finds nested damage" (fx> kid 0))
+      (eq! "walk nested vtable" (walk (p32 g kid 0) rs 0 2 1000 100) -3)
+      (eq! "walk root error" (walk (p32 (spec) 0 0) one 0 1 9 9) -4)
+      (eq! "walk required absent" (walk (spec) (list 1 2 2 0 4 4 0 8 4 4 0) 0 1 9 9) -4)
+      (eq! "walk required present" (walk (spec) (list 1 2 1 8 4 4 0) 0 1 9 9) 0)
+      ;; A string cost is charged before its bytes are scanned.
+      (eq! "walk string budget" (walk (one-str "0123456789") (list 1 2 1 2 1 1 0) 0 1 9 99) -7)
+      (eq! "walk string budget ok" (walk (one-str "0123456789") (list 1 2 1 2 1 1 0) 0 1 10 99) 0)
+      ;; Two 6-byte strings share one byte budget.
+      (eq! "walk shared string budget" (walk pair (list 1 2 2 2 1 1 0 2 1 1 0) 0 1 11 99) -7)
+      (eq! "walk shared string budget ok" (walk pair (list 1 2 2 2 1 1 0 2 1 1 0) 0 1 12 99) 0)
+      ;; Tables inside vectors count toward the depth limit, and scratch holds both frames of every level.
+      (eq! "walk vector chain 128" (walk (built (vec-chain 128 leaf)) (list 1 2 1 4 4 4 0) 0 128 1000 9) 0)
+      (eq! "walk vector chain 129" (walk (built (vec-chain 129 leaf)) (list 1 2 1 4 4 4 0) 0 128 1000 9) -7)
+      ;; Oversized scratch must not relax the depth limit.
+      (eq! "walk vector depth, large scratch"
+           (i64-vec-ref (fc/fb-validate-into (u8s (built (vec-chain 2 leaf))) -1 (i64s (list 1 2 1 4 4 4 0)) 0 1 99 9 (i64-vec-make 99 0)) 0) -7)
+      (eq! "walk vector depth 1" (walk (built (vec-chain 2 leaf)) (list 1 2 1 4 4 4 0) 0 1 1000 9) -7)
+      ;; Self references are refused as references; long chains stop at the depth limit.
+      (eq! "walk self loop" (walk (p32 (spec) 16 0) self 0 128 1000 9) -4)
+      (eq! "walk back loop" (walk (p32 (spec) 16 4294967292) self 0 128 1000 9) -4)
+      (eq! "walk chain 128" (walk (built (chain 128 leaf)) self 0 128 1000 9) 0)
+      (eq! "walk chain 129" (walk (built (chain 129 leaf)) self 0 128 1000 9) -7)
+      (eq! "walk chain 5 at 4" (walk (built (chain 5 leaf)) self 0 4 1000 9) -7)
+      (eq! "walk diamond 3" (walk (diamond 3) two 0 8 100 9) 0)
+      (eq! "walk diamond 60" (walk (diamond 60) two 0 128 20000 9) -7)
+      (eq! "stack size 128" (fc/fb-stack-size 128) 1539)
+      (eq! "stack size 0" (fc/fb-stack-size 0) -7)
+      (eq! "stack size 129" (fc/fb-stack-size 129) -7)
+      (eq! "walk depth 129" (walk (spec) one 0 129 9 9) -7)
+      (eq! "walk work 0" (walk (spec) one 0 1 0 9) -1)
+      (eq! "walk limit negative" (walk (spec) one 0 1 9 -1) -1)
+      (eq! "walk short scratch" (i64-vec-ref (fc/fb-validate-into (u8s (spec)) -1 (i64s one) 0 1 9 9 (i64-vec-make 14 5)) 0) -7)
+      (test-bad-schemas))))
+
+;; Malformed schemas fail with -1, even when the field they describe is absent.
+(def- test-bad-schemas () -> i64
+  (let ((bad (lambda ((name str) (schema (list i64)) (ty i64)) -> i64 (eq! name (walk (spec) schema ty 2 99 99) -1))))
+    (progn
+      (bad "schema empty" nil 0)
+      (bad "schema type range" (list 1 2 1 0 4 4 0) 1)
+      (bad "schema type negative" (list 1 2 1 0 4 4 0) -1)
+      (bad "schema type count" (list 9 2 1 0 4 4 0) 0)
+      (bad "schema position in header" (list 1 1 1 0 4 4 0) 0)
+      (bad "schema position range" (list 1 7 1 0 4 4 0) 0)
+      (bad "schema field count" (list 1 2 2 0 4 4 0) 0)
+      (bad "schema field count negative" (list 1 2 -1) 0)
+      (bad "schema kind 6" (list 1 2 1 6 4 4 0) 0)
+      (bad "schema kind 7" (list 1 2 1 7 4 4 0) 0)
+      (bad "schema kind 14" (list 1 2 1 14 4 4 0) 0)
+      (bad "schema kind negative" (list 1 2 1 -1 4 4 0) 0)
+      (bad "schema width" (list 1 2 1 0 0 4 0) 0)
+      (bad "schema alignment" (list 1 2 1 0 4 16 0) 0)
+      (bad "schema position overlaps header" (list 1 1 0 4 4 0) 0)
+      (bad "schema cut descriptor" (list 1 2 1 0 4 4) 0)
+      (bad "schema absent vector type" (list 1 2 2 0 4 4 0 4 4 4 1) 0)
+      (bad "schema absent field" (list 1 2 2 0 4 4 0 1 4 4 1) 0))))
+
+;; Build a message with the emitters: identifier, int16, string, sub-table and table vector sharing one vtable.
+(def- emitted () -> str
+  (let* ((root 24) (kid 48) (sv 60) (tv 72)
+         (vt (u8s (cat (u16 20) (u16 4) (u16 8) (u16 12)))) (kvt (u8s (u16 4))) (text (u8s (cat "h" (e-acute) "y")))
+         ((o !u8-vec) (fc/fb-emit-header-checked (u8-vec-make 80 0) root 1414743380))
+         ((o !u8-vec) (fc/fb-emit-vtable-checked o 8 24 vt))
+         ((o !u8-vec) (fc/fb-emit-table-checked o root 8))
+         ((o !u8-vec) (fc/fb-write-i16-checked o (fx+ root 20) -300))
+         ((o !u8-vec) (fc/fb-emit-ref-checked o (fx+ root 4) sv))
+         ((o !u8-vec) (fc/fb-emit-ref-checked o (fx+ root 8) kid))
+         ((o !u8-vec) (fc/fb-emit-ref-checked o (fx+ root 12) tv))
+         ;; The child's vtable follows the child, which needs a negative soffset.
+         ((o !u8-vec) (fc/fb-emit-vtable-checked o 56 8 kvt))
+         ((o !u8-vec) (fc/fb-emit-table-checked o kid 56))
+         ((o !u8-vec) (fc/fb-write-i32-checked o (fx+ kid 4) -9)))
+    (u8->str (fc/fb-emit-vector-checked (fc/fb-emit-string-checked o sv text) tv 1 4 4 (u8s "wxyz")))))
+
+;; The emitted message satisfies the checked walker and reads back through the stdlib reader.
+(def- test-emit-roundtrip () -> i64
+  (let ((s (emitted)))
+    (progn
+      (eq! "emit root" (fc/fb-root-checked (u8s s) 1414743380) 24)
+      (eq! "emit walk" (walk s (list 2 3 20 4 8 2 2 0 10 1 1 0 9 4 4 1 11 4 4 0 1 8 4 4 0) 0 2 99 9) 0)
+      (match (fb/root s 0 (len s))
+        ((r/Ok t0)
+         (progn
+           (ok! "emit i16" (match (fb/get-i16 t0 0 0) ((r/Ok x) (fx= x -300)) (_ nil)))
+           (ok! "emit string" (match (fb/get-string t0 1) ((r/Ok x) (equal x (cat "h" (e-acute) "y"))) (_ nil)))
+           (ok! "emit child" (match (fb/get-table t0 2)
+                               ((r/Ok k) (if (null k) nil (match (fb/get-i32 k 0 0) ((r/Ok x) (fx= x -9)) (_ nil)))) (_ nil)))
+           (ok! "emit vector" (match (fb/get-vector t0 3 4)
+                                ((r/Ok v) (and (fx= (fb/span-count v) 1) (equal (sub s (fb/span-pos v) (fx+ (fb/span-pos v) 4)) "wxyz")))
+                                (_ nil)))))
+        ((r/Err e) (error e))))))
+
+;; Status `rc` is 0 and `want` sits at `p` exactly when it fits in `n` bytes; otherwise nothing changed.
+(def- emit-case ((name str) (n i64) (got str) (rc i64) (p i64) (want str)) -> i64
+  (let ((fits (fx<= (fx+ p (len want)) n)) (blank (u8->str (canary n))))
+    (progn (ok! (cat name " status " (str n)) (eq (fx= rc 0) fits))
+           (ok! (cat name " bytes " (str n)) (equal got (if fits (patch blank p want) blank))))))
+
+;; At destination size `n`, emitters write exactly `want` when it fits and nothing otherwise.
+(def- emit-size ((n i64)) -> i64
+  (let* ((text (u8s "abc")) (fields (u8s (cat (u16 4) (u16 0)))))
+    (if (fx> n 24) 0
+      (progn
+        (emit-case "string" n (u8->str (fc/fb-emit-string-checked (canary n) 4 text)) (fc/fb-emit-string-check n 4 text)
+             4 (cat (bytes-u32 3) "abc" (bytes-byte 0)))
+        (emit-case "vector" n (u8->str (fc/fb-emit-vector-checked (canary n) 4 3 1 1 text)) (fc/fb-emit-vector-check n 4 3 1 1 text)
+             4 (cat (bytes-u32 3) "abc"))
+        (emit-case "vtable" n (u8->str (fc/fb-emit-vtable-checked (canary n) 6 5 fields)) (fc/fb-emit-vtable-check n 6 5 fields)
+             6 (cat (u16 8) (u16 5) (u16 4) (u16 0)))
+        (emit-size (fx+ n 1))))))
+
+;; Check the exact refusal code and compare every destination byte with its original value.
+(def- refused ((name str) (rc i64) (want i64) (got str) (original str)) -> i64
+  (progn (eq! (cat name " status") rc want) (ok! (cat name " untouched") (equal got original))))
+
+;; Vtable refusal must be atomic, even when other arguments and packed offsets are valid.
+(def- refuse-vtable ((name str) (p i64) (os i64) (fields str)) -> i64
+  (let ((src (u8s fields)) (blank (u8->str (canary 40))))
+    (refused name (fc/fb-emit-vtable-check 40 p os src) -1
+      (u8->str (fc/fb-emit-vtable-checked (u8s blank) p os src)) blank)))
+
+;; Table refusal must preserve the supplied buffer, not just the soffset word.
+(def- refuse-table ((name str) (s str) (p i64) (vt i64)) -> i64
+  (refused name (fc/fb-emit-table-check (u8s s) p vt) -1
+    (u8->str (fc/fb-emit-table-checked (u8s s) p vt)) s))
+
+;; Vector refusal must not write the count or any payload byte.
+(def- refuse-vector ((name str) (p i64) (count i64) (size i64) (a i64) (src str) (rc i64)) -> i64
+  (let ((v (u8s src)) (blank (u8->str (canary 40))))
+    (refused name (fc/fb-emit-vector-check 40 p count size a v) rc
+      (u8->str (fc/fb-emit-vector-checked (u8s blank) p count size a v)) blank)))
+
+;; String refusal must preserve its count, payload, terminator and surrounding bytes.
+(def- refuse-string ((name str) (p i64) (src str) (rc i64)) -> i64
+  (let ((v (u8s src)) (blank (u8->str (canary 40))))
+    (refused name (fc/fb-emit-string-check 40 p v) rc
+      (u8->str (fc/fb-emit-string-checked (u8s blank) p v)) blank)))
+
+;; Independent header, reference and table documents isolate the missing writer guards.
+(def- test-emit-guards () -> i64
+  (let* ((blank (u8->str (canary 40)))
+         (table (p16 (p16 blank 4 6) 6 8))
+         (misvt (p16 (p16 blank 5 6) 7 8))
+         (endvt (p16 (p16 blank 28 14) 30 8)))
+    (progn
+      ;; Synthetic lengths isolate u32 range from bounds without allocating multi-gigabyte buffers.
+      (eq! "header root u32 boundary" (fc/fb-emit-header-check 4294967300 4294967292 -1) 0)
+      (eq! "header root u32 overflow" (fc/fb-emit-header-check 4294967300 4294967296 -1) -1)
+      (eq! "ref u32 boundary" (fc/fb-emit-ref-check 4294967300 0 4294967292) 0)
+      (eq! "ref u32 overflow" (fc/fb-emit-ref-check 4294967300 0 4294967296) -4)
+      (ok! "header without id exact bytes"
+        (equal (u8->str (fc/fb-emit-header-checked (u8s blank) 8 -1)) (p32 blank 0 8)))
+      (ok! "header with id exact bytes"
+        (equal (u8->str (fc/fb-emit-header-checked (u8s blank) 8 1414743380)) (p32 (p32 blank 0 8) 4 1414743380)))
+      (eq! "table guard control" (fc/fb-emit-table-check (u8s table) 16 4) 0)
+      (refuse-table "table position alignment" table 17 4)
+      (refuse-table "table vtable alignment" misvt 16 5)
+      (refuse-table "table vtable odd size" (p16 table 4 7) 16 4)
+      (refuse-table "table vtable zero size" (p16 table 4 0) 16 4)
+      (refuse-table "table vtable size two" (p16 table 4 2) 16 4)
+      (refuse-table "table vtable past buffer" endvt 8 28)
+      (eq! "table vtable extent control" (fc/fb-emit-table-check (u8s (p16 endvt 28 12)) 8 28) 0)
+      (refuse-table "table object below four" (p16 table 6 3) 16 4)
+      (refuse-table "table object past buffer" (p16 table 6 26) 16 4)
+      (refuse-table "table extent overlap" (p16 table 4 14) 16 4)
+      (refuse-vtable "vtable position alignment" 1 8 "")
+      (refuse-vtable "vtable packed odd size" 0 8 (bytes-byte 0))
+      (refuse-vtable "vtable header bounds" 38 8 "")
+      (refuse-vtable "vtable object below four" 0 3 "")
+      (refuse-vtable "vtable object u16 overflow" 0 65536 "")
+      (refuse-vtable "vtable offset below four" 0 8 (u16 3))
+      (refuse-vtable "vtable offset at object end" 0 8 (u16 8))
+      (refuse-vector "vector header alignment" 2 3 1 1 "abc" -2)
+      (refuse-vector "vector payload alignment" 0 1 8 8 "12345678" -2)
+      (refuse-vector "vector invalid alignment" 0 3 1 16 "abc" -2)
+      (refuse-vector "vector header bounds" 38 0 1 1 "" -1)
+      (refuse-vector "vector negative count" 0 -1 1 1 "" -1)
+      (refuse-vector "vector invalid size" 0 0 0 1 "" -1)
+      (refuse-vector "vector payload room" 4 33 1 1 (u8->str (u8-vec-make 33 0)) -5)
+      (refuse-vector "vector exact payload size" 0 2 1 1 "abc" -5)
+      (refused "ref source alignment" (fc/fb-emit-ref-check 40 2 8) -2
+        (u8->str (fc/fb-emit-ref-checked (u8s blank) 2 8)) blank)
+      (refused "ref target alignment" (fc/fb-emit-ref-check 40 0 6) -2
+        (u8->str (fc/fb-emit-ref-checked (u8s blank) 0 6)) blank)
+      (refused "ref source bounds" (fc/fb-emit-ref-check 40 40 8) -1
+        (u8->str (fc/fb-emit-ref-checked (u8s blank) 40 8)) blank)
+      (refuse-string "string header bounds" 40 "" -1)
+      (refuse-string "string header alignment" 2 "abc" -2)
+      (refuse-string "string payload room" 4 (u8->str (u8-vec-make 32 65)) -5)
+      (refuse-string "string strict UTF-8" 4 (bytes-byte 255) -6))))
+
+;; Emitter refusals that do not depend on the destination size.
+(def- test-emit-refusals () -> i64
+  (let* ((none (u8s "")) (abc (u8s "abc")) (g (u8s (spec))) (blank (u8->str (canary 40))))
+    (progn
+      (emit-size 0)
+      (eq! "header" (fc/fb-emit-header-check 8 4 -1) 0)
+      (eq! "header short" (fc/fb-emit-header-check 7 4 -1) -1)
+      (eq! "header id overlap" (fc/fb-emit-header-check 40 4 0) -1)
+      (eq! "header id" (fc/fb-emit-header-check 12 8 4294967295) 0)
+      (eq! "header id range" (fc/fb-emit-header-check 40 8 4294967296) -1)
+      (eq! "header id negative" (fc/fb-emit-header-check 40 8 -2) -1)
+      (eq! "header misaligned" (fc/fb-emit-header-check 40 10 -1) -1)
+      (eq! "vtable odd bytes" (fc/fb-emit-vtable-check 40 0 8 abc) -1)
+      (eq! "vtable misaligned" (fc/fb-emit-vtable-check 40 1 8 none) -1)
+      (eq! "vtable object 3" (fc/fb-emit-vtable-check 40 0 3 none) -1)
+      (eq! "vtable object max" (fc/fb-emit-vtable-check 40 0 65535 none) 0)
+      (eq! "vtable object over" (fc/fb-emit-vtable-check 40 0 65536 none) -1)
+      (eq! "vtable offset 3" (fc/fb-emit-vtable-check 40 0 8 (u8s (u16 3))) -1)
+      (eq! "vtable offset 7" (fc/fb-emit-vtable-check 40 0 8 (u8s (u16 7))) 0)
+      (eq! "vtable offset 8" (fc/fb-emit-vtable-check 40 0 8 (u8s (cat (u16 4) (u16 8)))) -1)
+      (eq! "vtable slots max" (fc/fb-emit-vtable-check 70000 0 8 (u8-vec-make 65530 0)) 0)
+      (eq! "vtable slots over" (fc/fb-emit-vtable-check 70000 0 8 (u8-vec-make 65532 0)) -1)
+      (eq! "table" (fc/fb-emit-table-check g 12 4) 0)
+      (eq! "table overlap" (fc/fb-emit-table-check g 8 4) -1)
+      (eq! "table past end" (fc/fb-emit-table-check g 16 4) -1)
+      (eq! "table no vtable" (fc/fb-emit-table-check g 12 20) -1)
+      (eq! "table misaligned" (fc/fb-emit-table-check g 10 4) -1)
+      (eq! "ref" (fc/fb-emit-ref-check 12 0 8) 0)
+      (eq! "ref self" (fc/fb-emit-ref-check 12 4 4) -4)
+      (eq! "ref backward" (fc/fb-emit-ref-check 12 8 0) -4)
+      (eq! "ref target bounds" (fc/fb-emit-ref-check 12 0 12) -1)
+      (eq! "ref target misaligned" (fc/fb-emit-ref-check 12 0 6) -2)
+      (ok! "ref untouched" (equal (u8->str (fc/fb-emit-ref-checked (canary 40) 8 0)) blank))
+      (ok! "header untouched" (equal (u8->str (fc/fb-emit-header-checked (canary 40) 10 -1)) blank))
+      (ok! "table untouched" (equal (u8->str (fc/fb-emit-table-checked (canary 40) 0 8)) blank))
+      (eq! "vector payload short" (fc/fb-emit-vector-check 40 0 2 4 4 abc) -5)
+      (eq! "vector count wrap" (fc/fb-emit-vector-check 40 0 536870912 17179869184 1 none) -5)
+      (eq! "vector count range" (fc/fb-emit-vector-check 40 0 4294967296 1 1 none) -1)
+      (eq! "vector size 0" (fc/fb-emit-vector-check 40 0 0 0 1 none) -1)
+      (eq! "vector 8-byte data" (fc/fb-emit-vector-check 40 0 1 8 8 (u8s "12345678")) -2)
+      (eq! "vector 8-byte data at 4" (fc/fb-emit-vector-check 40 4 1 8 8 (u8s "12345678")) 0)
+      (eq! "string misaligned" (fc/fb-emit-string-check 40 2 abc) -2)
+      (eq! "string surrogate" (fc/fb-emit-string-check 40 0 (u8s (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))) -6))))
+
+;; Compare one field reader: `p` is the checked position and `want` the stdlib result with default 77.
+(def- same-scalar ((name str) (p i64) (value int) (want (r/Result int str))) -> i64
+  (match want
+    ((r/Ok x) (ok! name (and (fx>= p 0) (= x (if (fx= p 0) 77 value)))))
+    ((r/Err _e) (ok! name (fx< p 0)))))
+
+;; Full signed 64-bit value at `p` from the two checked limbs.
+(def- i64-value ((v &u8-vec) (p i64)) -> int
+  (let* (((o !i64-vec) (fc/fb-read-u64-checked v p (i64-vec-make 3 0))) (hi (i64-vec-ref o 2)))
+    (+ (* (if (fx>= hi 2147483648) (fx- hi 4294967296) hi) 4294967296) (i64-vec-ref o 1))))
+
+;; Compare u8, i16, i32, i64, struct, string, vector and table accessors on slots `i..9`.
+(def- same-slots ((name str) (s str) (v &u8-vec) (t0 fb/Table) (tp i64) (i i64)) -> i64
+  (if (fx> i 9) 0
+    (let* ((p1 (fc/fb-field-checked v tp i 1 1)) (p2 (fc/fb-field-checked v tp i 2 2))
+           (p4 (fc/fb-field-checked v tp i 4 4)) (p8 (fc/fb-field-checked v tp i 8 8)) (p6 (fc/fb-field-checked v tp i 6 1))
+           (sl (if (fx> p4 0) (fc/fb-string-checked v p4 67108864) p4))
+           (vl (if (fx> p4 0) (fc/fb-vector-checked v p4 8 1 4294967295) p4))
+           (rf (if (fx> p4 0) (fc/fb-ref-checked v p4) p4))
+           (tb (if (fx> rf 0) (fc/fb-table-checked v rf) rf)))
+      (progn
+        (same-scalar (cat name " u8") p1 (if (fx> p1 0) (u8-vec-ref v p1) 0) (fb/get-u8 t0 i 77))
+        (same-scalar (cat name " i16") p2 (fc/fb-read-i16-checked v p2) (fb/get-i16 t0 i 77))
+        (same-scalar (cat name " i32") p4 (fc/fb-read-i32-checked v p4) (fb/get-i32 t0 i 77))
+        (same-scalar (cat name " i64") p8 (i64-value v p8) (fb/get-i64 t0 i 77))
+        (match (fb/get-struct t0 i 6)
+          ((r/Ok p) (eq! (cat name " struct") p6 (if (fx< p 0) 0 p))) ((r/Err _e) (ok! (cat name " struct") (fx< p6 0))))
+        ;; The stdlib reader returns raw bytes; the checked one also requires UTF-8.
+        (match (fb/get-string t0 i)
+          ((r/Ok x) (cond ((null x) (eq! (cat name " no string") sl 0))
+                          ((cb/cbor-utf8-valid? (u8s x) 0 (len x)) (eq! (cat name " string") sl (len x)))
+                          (t (eq! (cat name " string UTF-8") sl -6))))
+          ((r/Err _e) (ok! (cat name " string") (fx< sl 0))))
+        (match (fb/get-vector t0 i 8)
+          ((r/Ok x) (eq! (cat name " vector") vl (fb/span-count x))) ((r/Err _e) (ok! (cat name " vector") (fx< vl 0))))
+        (match (fb/get-table t0 i)
+          ((r/Ok x) (eq! (cat name " table") tb (if (null x) 0 (fb/table-pos x)))) ((r/Err _e) (ok! (cat name " table") (fx< tb 0))))
+        (same-slots name s v t0 tp (fx+ i 1))))))
+
+;; Both readers must agree on the root and the tested accessors on every slot of `s`.
+(def- same ((name str) (s str)) -> i64
+  (let* ((v (u8s s)) (p (fc/fb-root-checked v -1)))
+    (match (fb/root s 0 (len s))
+      ((r/Ok t0) (progn (eq! (cat name " root") p (fb/table-pos t0)) (same-slots name s v t0 p 0)))
+      ((r/Err _e) (ok! (cat name " root refused") (fx< p 0))))))
+
+;; Byte values for mutation `k`: every value for small buffers, boundary values for large ones.
+(def- mut-byte ((k i64)) -> i64
+  (case k (0 0) (1 1) (2 2) (3 4) (4 5) (5 8) (6 12) (7 127) (8 128) (9 252) (else 255)))
+
+;; Mutate each byte of `s` to each of `ks` values.
+(def- mutate ((name str) (s str) (p i64) (k i64) (ks i64)) -> i64
+  (cond ((fx>= p (len s)) 0)
+        ((fx>= k ks) (mutate name s (fx+ p 1) 0 ks))
+        (t (let ((b (if (fx= ks 256) k (mut-byte k))))
+             (progn (same (cat name " [" (str p) "]=" (str b)) (patch s p (bytes-byte b))) (mutate name s p (fx+ k 1) ks))))))
+
+;; Compare both readers on each truncation of `s`.
+(def- cuts ((name str) (s str) (n i64)) -> i64
+  (if (fx< n 0) 0 (progn (same (cat name " cut " (str n)) (sub s 0 n)) (cuts name s (fx- n 1)))))
+
+;; Differential parity on valid, truncated and mutated buffers.
+(def- test-parity () -> i64
+  (let ((g (rich)) (e (emitted)))
+    (progn (same "rich" g) (cuts "rich" g (len g)) (cuts "emitted" e (len e))
+           (mutate "spec" (spec) 0 0 256) (mutate "rich" g 0 0 11) (mutate "emitted" e 0 0 11))))
+
+;; Repeat validation with the same scratch, returning -1 on any refusal.
+(def- reuse ((v &u8-vec) (sch &i64-vec) (n i64) (stk !i64-vec)) -> i64
+  (if (fx<= n 0) 0
+    (let (((next !i64-vec) (fc/fb-validate-into v -1 sch 0 2 1000 100 stk)))
+      (if (fx= (i64-vec-ref next 0) 0) (reuse v sch (fx- n 1) next) -1))))
+
+;; Scratch-reuse probe: `n` validations of one buffer; does not measure heap allocation.
+(def gc-probe ((n i64)) -> i64
+  (reuse (u8s (rich)) (i64s (rich-schema)) n (i64-vec-make (fc/fb-stack-size 2) 0)))
+
+;; Run every group and return the success marker.
+(def main () -> str
+  (progn (test-walker-constraints) (test-emit-guards)
+         (test-readers) (test-writers) (test-tables) (test-fields) (test-vectors) (test-utf8) (test-walker)
+         (test-emit-roundtrip) (test-emit-refusals) (test-parity) (eq! "scratch reuse" (gc-probe 100) 0)
+         "FLATBUFFERS_CHECKED_OK ALL_TESTS_PASSED"))

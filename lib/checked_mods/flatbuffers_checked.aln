@@ -1,0 +1,434 @@
+;;; Clean-room, pure FlatBuffers wire leaves and affine checked emitters.
+;;; --caps none --strict-types; no imports, strings, ADTs or GC allocations.
+;;; Positions are absolute in the complete buffer, whose origin is alignment zero.
+;;; Reader/walker errors: -1 bounds/args (including invalid alignment), -2 position
+;;; alignment, -3 table/vtable, -4 field/reference, -5 vector/limit, -6 NUL/UTF-8,
+;;; -7 depth/work/scratch. Signed i16/i32 bounds sentinels are -65537/-4294967297.
+;;; Absent fields return 0. Writer checks return 0 on success:
+;;; - fb-write-check: -1 bounds/width/limbs; unaligned scalar stores are allowed.
+;;; - header/vtable/table checks: -1 for every refusal, including misalignment.
+;;; - reference check: -1 bounds, -2 position alignment, -4 offset range.
+;;; - vector check: -1 bounds/size/count, -2 position or invalid alignment, -5 room/payload.
+;;; - string check: -1 bounds/length, -2 position alignment, -5 room, -6 UTF-8.
+;;; Checked writers return dst, not a status; signed scalar writers also refuse out-of-range values.
+;;; Full u64 values use exact unsigned (lo, hi) u32 limbs, never boxed integers.
+;;; Emitters preflight all arguments and leave dst untouched on failure; call the
+;;; matching -check for status. Builders place objects at caller-selected offsets.
+;;; fb-validate-into reads a flat i64 schema: [type count, position of each type...], and at each
+;;; position [field count, then (kind, width, alignment, table type) per slot]. Kinds: 0 inline scalar
+;;; or struct, 1 table, 2 string, 3 scalar or struct vector (width per element), 4 table vector,
+;;; 5 string vector; add 8 for a required field. Slots past the schema are ignored. Unions are not
+;;; described: check their value table with the public leaves. Every descriptor must have width > 0
+;;; and alignment in {1, 2, 4, 8}, even for kinds that do not use those fields or absent slots.
+;;; Alignments > 8 are refused; scalar/struct widths are otherwise caller-selected.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module flatbuffers_checked
+  (export fb-span? fb-read-u16-checked fb-read-i16-checked fb-read-u32-checked fb-read-i32-checked
+          fb-read-u64-checked fb-write-check fb-write-u16-checked fb-write-i16-checked
+          fb-write-u32-checked fb-write-i32-checked fb-write-u64-checked
+          fb-root-checked fb-table-checked fb-field-checked fb-ref-checked
+          fb-vector-at-checked fb-vector-checked fb-string-at-checked fb-string-checked fb-utf8-valid?
+          fb-validate-into fb-stack-size
+          fb-emit-header-check fb-emit-header-checked fb-emit-vtable-check fb-emit-vtable-checked
+          fb-emit-table-check fb-emit-table-checked fb-emit-ref-check fb-emit-ref-checked
+          fb-emit-vector-check fb-emit-vector-checked fb-emit-string-check fb-emit-string-checked)
+
+  ;; Subtraction-based span check avoids forming an unchecked end position.
+  (def fb-span? ((n i64) (p i64) (size i64)) -> bool
+    (and (>= n 0) (>= p 0) (<= p n) (>= size 0) (<= size (- n p))))
+
+  ;; Safe byte load keeps every vector reference statically guarded for extraction.
+  (def- byte-at ((buf &u8-vec) (p i64)) -> i64
+    (if (and (>= p 0) (< p (u8-vec-len buf))) (u8-vec-ref buf p) 0))
+
+  ;; Safe affine byte store; internal callers preflight their complete spans first.
+  (def- byte-put ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (if (and (>= p 0) (< p (u8-vec-len out)) (>= v 0) (<= v 255)) (u8-vec-set out p v) out))
+
+  ;; True when p is a multiple of a natural alignment (1, 2, 4 or 8); any other alignment is refused.
+  (def- align? ((p i64) (a i64)) -> bool
+    (case a (1 t) (2 (= (mod p 2) 0)) (4 (= (mod p 4) 0)) (8 (= (mod p 8) 0)) (else nil)))
+
+  ;; Division for a validated positive divisor, returning 0 otherwise.
+  (def- div-pos ((n i64) (d i64)) -> i64
+    (if (<= d 0) 0 (/ n d)))
+
+  ;; Checked unsigned little-endian u16, or -1 for an invalid span.
+  (def fb-read-u16-checked ((buf &u8-vec) (p i64)) -> i64
+    (if (fb-span? (u8-vec-len buf) p 2) (+ (byte-at buf p) (* (byte-at buf (+ p 1)) 256)) -1))
+
+  ;; Checked signed i16; -65537 is an unambiguous bounds sentinel.
+  (def fb-read-i16-checked ((buf &u8-vec) (p i64)) -> i64
+    (let ((v (fb-read-u16-checked buf p)))
+      (cond ((< v 0) -65537) ((>= v 32768) (- v 65536)) (t v))))
+
+  ;; Checked unsigned little-endian u32, or -1 for an invalid span.
+  (def fb-read-u32-checked ((buf &u8-vec) (p i64)) -> i64
+    (if (fb-span? (u8-vec-len buf) p 4)
+      (+ (+ (byte-at buf p) (* (byte-at buf (+ p 1)) 256))
+         (+ (* (byte-at buf (+ p 2)) 65536) (* (byte-at buf (+ p 3)) 16777216))) -1))
+
+  ;; Checked signed i32; -4294967297 is an unambiguous bounds sentinel.
+  (def fb-read-i32-checked ((buf &u8-vec) (p i64)) -> i64
+    (let ((v (fb-read-u32-checked buf p)))
+      (cond ((< v 0) -4294967297) ((>= v 2147483648) (- v 4294967296)) (t v))))
+
+  ;; Guarded scratch read, returning -1 for an invalid slot.
+  (def- slot-get ((v &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len v))) (i64-vec-ref v i) -1))
+
+  ;; Guarded affine scratch store.
+  (def- slot-put ((v !i64-vec) (i i64) (x i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len v))) (i64-vec-set v i x) v))
+
+  ;; Read all 64 unsigned bits into caller scratch [rc, lo, hi]; no integer boxing.
+  ;; Short scratch records -1 in slot zero if it exists; failure clears both limbs.
+  (def fb-read-u64-checked ((buf &u8-vec) (p i64) (out !i64-vec)) -> !i64-vec
+    (let ((lo (fb-read-u32-checked buf p)) (hi (if (fb-span? (u8-vec-len buf) p 8) (fb-read-u32-checked buf (+ p 4)) -1)))
+      (if (or (< (i64-vec-len out) 3) (< hi 0))
+        (slot-put (slot-put (slot-put out 0 -1) 1 0) 2 0)
+        (slot-put (slot-put (slot-put out 0 0) 1 lo) 2 hi))))
+
+  ;; Preflight unsigned limb stores of width 2, 4 or 8; u64 uses lo and hi.
+  (def fb-write-check ((n i64) (p i64) (width i64) (lo i64) (hi i64)) -> i64
+    (if (and (fb-span? n p width) (>= lo 0) (>= hi 0)
+             (or (and (= width 2) (<= lo 65535) (= hi 0))
+                 (and (= width 4) (<= lo 4294967295) (= hi 0))
+                 (and (= width 8) (<= lo 4294967295) (<= hi 4294967295)))) 0 -1))
+
+  ;; Internal little-endian u16 store after complete preflight.
+  (def- put16 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (byte-put (byte-put out p (mod v 256)) (+ p 1) (/ v 256)))
+
+  ;; Internal little-endian u32 store after complete preflight.
+  (def- put32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put16 (put16 out p (mod v 65536)) (+ p 2) (/ v 65536)))
+
+  ;; Atomic checked u16 store; invalid arguments preserve the entire destination.
+  (def fb-write-u16-checked ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (if (= (fb-write-check (u8-vec-len out) p 2 v 0) 0) (put16 out p v) out))
+
+  ;; Atomic checked signed i16 store, rejecting values outside the wire range.
+  (def fb-write-i16-checked ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (if (and (>= v -32768) (<= v 32767) (fb-span? (u8-vec-len out) p 2))
+      (put16 out p (if (< v 0) (+ v 65536) v)) out))
+
+  ;; Atomic checked u32 store.
+  (def fb-write-u32-checked ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (if (= (fb-write-check (u8-vec-len out) p 4 v 0) 0) (put32 out p v) out))
+
+  ;; Atomic checked signed i32 store, including the minimum negative soffset.
+  (def fb-write-i32-checked ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (if (and (>= v -2147483648) (<= v 2147483647) (fb-span? (u8-vec-len out) p 4))
+      (put32 out p (if (< v 0) (+ v 4294967296) v)) out))
+
+  ;; Atomic full-range u64 store from unsigned lo and hi limbs.
+  (def fb-write-u64-checked ((out !u8-vec) (p i64) (lo i64) (hi i64)) -> !u8-vec
+    (if (= (fb-write-check (u8-vec-len out) p 8 lo hi) 0)
+      (put32 (put32 out p lo) (+ p 4) hi) out))
+
+  ;; Resolve signed vtable displacement without negating an unchecked integer.
+  ;; Positive offsets must fit before p; negative offsets must fit after p.
+  (def- vtable-pos ((buf &u8-vec) (p i64)) -> i64
+    (if (not (fb-span? (u8-vec-len buf) p 4)) -3
+      (let ((s (fb-read-i32-checked buf p)))
+        (cond ((>= s 0) (if (<= s p) (- p s) -3))
+              ((<= (- 0 s) (- (u8-vec-len buf) p)) (+ p (- 0 s)))
+              (t -3)))))
+
+  ;; Validate table/vtable headers, extents, alignment and non-overlap; return p.
+  (def fb-table-checked ((buf &u8-vec) (p i64)) -> i64
+    (cond
+      ((not (fb-span? (u8-vec-len buf) p 4)) -1)
+      ((not (align? p 4)) -2)
+      (t (let ((vt (vtable-pos buf p)))
+           (cond ((not (fb-span? (u8-vec-len buf) vt 4)) -3)
+                 ((not (align? vt 2)) -2)
+                 (t (let ((vs (fb-read-u16-checked buf vt)) (os (fb-read-u16-checked buf (+ vt 2))))
+                      (if (or (< vs 4) (not (= (mod vs 2) 0)) (< os 4)
+                              (not (fb-span? (u8-vec-len buf) vt vs))
+                              (not (fb-span? (u8-vec-len buf) p os))
+                              (and (< vt (+ p os)) (< p (+ vt vs)))) -3 p))))))))
+
+  ;; Root uoffset is nonzero, 4-byte aligned and points to a validated table.
+  ;; id=-1 disables the optional four-byte file identifier, otherwise id is LE u32.
+  (def fb-root-checked ((buf &u8-vec) (id i64)) -> i64
+    (cond ((or (< id -1) (> id 4294967295) (< (u8-vec-len buf) 8)) -1)
+          ((and (>= id 0) (not (= (fb-read-u32-checked buf 4) id))) -4)
+          (t (let ((p (fb-read-u32-checked buf 0)))
+               (if (< p (if (>= id 0) 8 4)) -4 (fb-table-checked buf p))))))
+
+  ;; Lookup zero-based vtable slot, returning absolute field position or 0 absent.
+  ;; Width and alignment are explicit; a huge slot is absent without multiplication.
+  (def fb-field-checked ((buf &u8-vec) (p i64) (slot i64) (width i64) (alignment i64)) -> i64
+    (let ((rc (fb-table-checked buf p)))
+      (cond ((< rc 0) rc)
+            ((or (< slot 0) (<= width 0) (not (align? 0 alignment))) -1)
+            (t (let* ((vt (vtable-pos buf p)) (vs (fb-read-u16-checked buf vt))
+                      (os (fb-read-u16-checked buf (+ vt 2))))
+                 (if (>= slot (/ (- vs 4) 2)) 0
+                   (let ((off (fb-read-u16-checked buf (+ vt (+ 4 (* slot 2))))))
+                     (cond ((= off 0) 0)
+                           ((or (< off 4) (> off os) (> width (- os off))) -4)
+                           ((not (align? (+ p off) alignment)) -2)
+                           (t (+ p off))))))))))
+
+  ;; Follow a uoffset word. Forward-only offsets >=4 rule out self/cyclic pointers.
+  (def fb-ref-checked ((buf &u8-vec) (p i64)) -> i64
+    (cond ((not (fb-span? (u8-vec-len buf) p 4)) -1)
+          ((not (align? p 4)) -2)
+          (t (let ((u (fb-read-u32-checked buf p)))
+               (if (or (< u 4) (>= u (- (u8-vec-len buf) p))) -4 (+ p u))))))
+
+  ;; Validate vector at its header; count is compared with room / size, so no product can overflow.
+  ;; Return count, including zero, or a negative error.
+  (def fb-vector-at-checked ((buf &u8-vec) (p i64) (size i64) (alignment i64) (max-elements i64)) -> i64
+    (cond ((or (<= size 0) (< max-elements 0) (not (align? 0 alignment))) -1)
+          ((not (fb-span? (u8-vec-len buf) p 4)) -1)
+          ((or (not (align? p 4)) (not (align? (+ p 4) alignment))) -2)
+          (t (let ((count (fb-read-u32-checked buf p)) (room (- (- (u8-vec-len buf) p) 4)))
+               (if (or (> count max-elements) (> count (div-pos room size))) -5 count)))))
+
+  ;; Follow uoffset then validate its vector span with the configured element cap.
+  (def fb-vector-checked ((buf &u8-vec) (ref i64) (size i64) (alignment i64) (max-elements i64)) -> i64
+    (let ((p (fb-ref-checked buf ref)))
+      (if (< p 0) p (fb-vector-at-checked buf p size alignment max-elements))))
+
+  ;; Continuation byte check used by the strict RFC 3629 UTF-8 scanner.
+  (def- cont? ((buf &u8-vec) (p i64) (end i64) (lo i64) (hi i64)) -> bool
+    (and (< p end) (>= (byte-at buf p) lo) (<= (byte-at buf p) hi)))
+
+  ;; Return valid code point width or zero, rejecting overlongs/surrogates/>10FFFF.
+  (def- utf8-step ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((b (byte-at buf p)) (room (- end p)))
+      (cond ((< b 128) 1) ((< b 194) 0)
+            ((< b 224) (if (and (>= room 2) (cont? buf (+ p 1) end 128 191)) 2 0))
+            ((< b 240) (if (and (>= room 3)
+                                (cont? buf (+ p 1) end (if (= b 224) 160 128) (if (= b 237) 159 191))
+                                (cont? buf (+ p 2) end 128 191)) 3 0))
+            ((< b 245) (if (and (>= room 4)
+                                (cont? buf (+ p 1) end (if (= b 240) 144 128) (if (= b 244) 143 191))
+                                (cont? buf (+ p 2) end 128 191) (cont? buf (+ p 3) end 128 191)) 4 0))
+            (t 0))))
+
+  ;; Tail loop with explicit decreasing byte fuel; constant native call stack.
+  (def- utf8-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond ((>= p end) (= p end)) ((<= rem 0) nil)
+          (t (let ((s (utf8-step buf p end)))
+               (if (> s 0) (utf8-loop buf (+ p s) end (- rem 1)) nil)))))
+
+  ;; Strict UTF-8 span validator, accepting embedded NUL code points.
+  (def fb-utf8-valid? ((buf &u8-vec) (p i64) (end i64)) -> bool
+    (if (and (>= p 0) (>= end p) (<= end (u8-vec-len buf)))
+      (utf8-loop buf p end (- end p)) nil))
+
+  ;; String header validation includes its mandatory trailing zero and strict UTF-8.
+  (def fb-string-at-checked ((buf &u8-vec) (p i64) (max-bytes i64)) -> i64
+    (let ((n (fb-vector-at-checked buf p 1 1 max-bytes)))
+      (cond ((< n 0) n)
+            ((>= n (- (- (u8-vec-len buf) p) 4)) -6)
+            ((not (= (byte-at buf (+ (+ p 4) n)) 0)) -6)
+            ((not (fb-utf8-valid? buf (+ p 4) (+ (+ p 4) n))) -6)
+            (t n))))
+
+  ;; Follow uoffset then validate string, returning its byte length or an error.
+  (def fb-string-checked ((buf &u8-vec) (ref i64) (max-bytes i64)) -> i64
+    (let ((p (fb-ref-checked buf ref))) (if (< p 0) p (fb-string-at-checked buf p max-bytes))))
+
+  ;; Scratch length for the walker: 3 state slots plus two 6-slot frames per table level; -7 for a bad depth.
+  (def fb-stack-size ((depth i64)) -> i64
+    (if (and (>= depth 1) (<= depth 128)) (+ 3 (* depth 12)) -7))
+
+  ;; Position of table type `ty` in the schema, or -1 unless its field count and descriptors fit.
+  (def- schema-pos ((schema &i64-vec) (ty i64)) -> i64
+    (let ((n (i64-vec-len schema)) (types (slot-get schema 0)))
+      (if (or (< ty 0) (>= ty types) (>= types n)) -1
+        (let* ((off (slot-get schema (+ ty 1))) (cnt (slot-get schema off)))
+          (if (or (<= off types) (>= off n) (< cnt 0) (> cnt (/ (- (- n off) 1) 4))) -1 off)))))
+
+  ;; Record a walker error, which stops the loop.
+  (def- walk-fail ((stk !i64-vec) (rc i64)) -> !i64-vec
+    (slot-put stk 0 rc))
+
+  ;; Push one frame [kind, pos, type, next index, count, depth]; a full stack fails closed.
+  (def- push-frame ((stk !i64-vec) (kind i64) (pos i64) (ty i64) (cnt i64) (depth i64)) -> !i64-vec
+    (let* ((sp (+ (slot-get stk 1) 1)) (b (+ 3 (* sp 6))))
+      (if (or (< sp 0) (> (+ b 6) (i64-vec-len stk))) (walk-fail stk -7)
+        (slot-put (slot-put (slot-put (slot-put (slot-put (slot-put (slot-put stk 1 sp)
+          b kind) (+ b 1) pos) (+ b 2) ty) (+ b 3) 0) (+ b 4) cnt) (+ b 5) depth))))
+
+  ;; Enter a table at nesting level `depth` after checking the level, the header and its schema entry.
+  (def- enter-table ((buf &u8-vec) (schema &i64-vec) (max-depth i64) (p i64) (ty i64) (depth i64)
+                     (stk !i64-vec)) -> !i64-vec
+    (if (> depth max-depth) (walk-fail stk -7)
+      (let ((rc (fb-table-checked buf p)) (off (schema-pos schema ty)))
+        (cond ((< rc 0) (walk-fail stk rc))
+              ((< off 0) (walk-fail stk -1))
+              (t (push-frame stk 0 p ty (slot-get schema off) depth))))))
+
+  ;; Charge a string to the byte budget before scanning it, so shared strings cannot multiply work.
+  (def- walk-string ((buf &u8-vec) (p i64) (max-elements i64) (stk !i64-vec)) -> !i64-vec
+    (let ((n (fb-vector-at-checked buf p 1 1 max-elements)) (left (slot-get stk 2)))
+      (cond ((< n 0) (walk-fail stk n))
+            ((> n left) (walk-fail stk -7))
+            (t (let ((rc (fb-string-at-checked buf p max-elements)))
+                 (if (< rc 0) (walk-fail stk rc) (slot-put stk 2 (- left n))))))))
+
+  ;; Check the target of a present reference field of kind 1..5 and queue nested work.
+  (def- walk-target ((buf &u8-vec) (schema &i64-vec) (max-depth i64) (max-elements i64) (desc i64)
+                     (kind i64) (p i64) (depth i64) (stk !i64-vec)) -> !i64-vec
+    (let ((ty (slot-get schema (+ desc 3))))
+      (cond ((< p 0) (walk-fail stk p))
+            ((= kind 1) (enter-table buf schema max-depth p ty (+ depth 1) stk))
+            ((= kind 2) (walk-string buf p max-elements stk))
+            (t (let* ((raw (= kind 3))
+                      (n (fb-vector-at-checked buf p (if raw (slot-get schema (+ desc 1)) 4)
+                           (if raw (slot-get schema (+ desc 2)) 4) max-elements)))
+                 (cond ((< n 0) (walk-fail stk n)) (raw stk)
+                       (t (push-frame stk (- kind 3) p ty n depth))))))))
+
+  ;; Check one described field. The descriptor is checked even when the field is absent.
+  (def- walk-field ((buf &u8-vec) (schema &i64-vec) (max-depth i64) (max-elements i64) (p i64) (slot i64)
+                    (desc i64) (depth i64) (stk !i64-vec)) -> !i64-vec
+    (let* ((k (slot-get schema desc)) (kind (if (>= k 8) (- k 8) k))
+           (w (slot-get schema (+ desc 1))) (a (slot-get schema (+ desc 2))))
+      (if (or (< kind 0) (> kind 5) (<= w 0) (not (align? 0 a))
+              (and (or (= kind 1) (= kind 4)) (< (schema-pos schema (slot-get schema (+ desc 3))) 0)))
+        (walk-fail stk -1)
+        (let ((fp (fb-field-checked buf p slot (if (= kind 0) w 4) (if (= kind 0) a 4))))
+          (cond ((< fp 0) (walk-fail stk fp))
+                ((= fp 0) (if (>= k 8) (walk-fail stk -4) stk))
+                ((= kind 0) stk)
+                (t (walk-target buf schema max-depth max-elements desc kind (fb-ref-checked buf fp) depth stk)))))))
+
+  ;; Advance the top frame by one field or vector element, or pop it when it is finished.
+  (def- walk-step ((buf &u8-vec) (schema &i64-vec) (max-depth i64) (max-elements i64) (stk !i64-vec)) -> !i64-vec
+    (let ((sp (slot-get stk 1)))
+      (if (< sp 0) (slot-put stk 0 0)
+        (let* ((b (+ 3 (* sp 6))) (kind (slot-get stk b)) (p (slot-get stk (+ b 1))) (ty (slot-get stk (+ b 2)))
+               (i (slot-get stk (+ b 3))) (cnt (slot-get stk (+ b 4))) (depth (slot-get stk (+ b 5)))
+               ;; A table frame needs its descriptor position; a vector frame needs its element target.
+               (q (cond ((>= i cnt) 0)
+                        ((= kind 0) (+ (+ (schema-pos schema ty) 1) (* i 4)))
+                        (t (fb-ref-checked buf (+ (+ p 4) (* i 4)))))))
+          (cond ((>= i cnt) (slot-put stk 1 (- sp 1)))
+                ((< q 0) (walk-fail stk q))
+                (t (let (((next !i64-vec) (slot-put stk (+ b 3) (+ i 1))))
+                     (cond ((= kind 0) (walk-field buf schema max-depth max-elements p i q depth next))
+                           ((= kind 1) (enter-table buf schema max-depth q ty (+ depth 1) next))
+                           (t (walk-string buf q max-elements next))))))))))
+
+  ;; Run walker steps until success, an error or exhausted fuel (-7). State 1 means still running.
+  (def- walk-loop ((buf &u8-vec) (schema &i64-vec) (max-depth i64) (max-elements i64) (fuel i64)
+                   (stk !i64-vec)) -> !i64-vec
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (cond ((not (= (slot-get stk 0) 1)) stk)
+          ((<= fuel 0) (walk-fail stk -7))
+          (t (walk-loop buf schema max-depth max-elements (- fuel 1)
+               (walk-step buf schema max-depth max-elements stk)))))
+
+  ;; Validate the root and every described nested table, vector and string; stk[0] becomes 0 or an error.
+  ;; max-work bounds both walker steps and scanned string bytes, so shared subtrees cannot blow up.
+  (def fb-validate-into ((buf &u8-vec) (id i64) (schema &i64-vec) (root-type i64) (max-depth i64)
+                         (max-work i64) (max-elements i64) (stk !i64-vec)) -> !i64-vec
+    (let ((need (fb-stack-size max-depth)) (root (fb-root-checked buf id)))
+      (cond ((or (< need 0) (< (i64-vec-len stk) need)) (walk-fail stk -7))
+            ((or (<= max-work 0) (< max-elements 0)) (walk-fail stk -1))
+            ((< root 0) (walk-fail stk root))
+            (t (walk-loop buf schema max-depth max-elements max-work
+                 (enter-table buf schema max-depth root root-type 1
+                   (slot-put (slot-put (slot-put stk 0 1) 1 -1) 2 max-work)))))))
+
+  ;; Header preflight: canonical nonzero aligned root and optional LE identifier.
+  (def fb-emit-header-check ((n i64) (root i64) (id i64)) -> i64
+    (if (and (>= id -1) (<= id 4294967295) (<= root 4294967295)
+             (>= root (if (>= id 0) 8 4)) (align? root 4) (fb-span? n root 4)
+             (fb-span? n 0 (if (>= id 0) 8 4))) 0 -1))
+
+  ;; Emit root header and optional four-byte identifier, preserving other bytes.
+  (def fb-emit-header-checked ((out !u8-vec) (root i64) (id i64)) -> !u8-vec
+    (if (= (fb-emit-header-check (u8-vec-len out) root id) 0)
+      (let (((v !u8-vec) (put32 out 0 root))) (if (>= id 0) (put32 v 4 id) v)) out))
+
+  ;; Validate packed LE u16 field-offset source against object size.
+  (def- offsets-ok? ((fields &u8-vec) (p i64) (os i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) t
+      (let ((v (fb-read-u16-checked fields p)))
+        (and (or (= v 0) (and (>= v 4) (< v os))) (offsets-ok? fields (+ p 2) os (- rem 1))))))
+
+  ;; Vtable preflight: even packed offsets, u16 sizes and at least one-byte fields.
+  (def fb-emit-vtable-check ((n i64) (p i64) (os i64) (fields &u8-vec)) -> i64
+    (let ((sz (u8-vec-len fields)))
+      (if (and (<= sz 65530) (= (mod sz 2) 0) (>= os 4) (<= os 65535)
+               (align? p 2) (fb-span? n p (+ 4 sz)) (offsets-ok? fields 0 os (/ sz 2))) 0 -1)))
+
+  ;; Tail byte copy; every source and destination access remains statically bounded.
+  (def- copy-loop ((out !u8-vec) (p i64) (src &u8-vec) (i i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) out
+      (copy-loop (byte-put out p (byte-at src i)) (+ p 1) src (+ i 1) (- rem 1))))
+
+  ;; Emit canonical vtable header and packed offsets, leaving dst untouched on error.
+  (def fb-emit-vtable-checked ((out !u8-vec) (p i64) (os i64) (fields &u8-vec)) -> !u8-vec
+    (if (= (fb-emit-vtable-check (u8-vec-len out) p os fields) 0)
+      (copy-loop (put16 (put16 out p (+ 4 (u8-vec-len fields))) (+ p 2) os) (+ p 4) fields 0 (u8-vec-len fields)) out))
+
+  ;; Table preflight checks signed displacement and complete disjoint extents.
+  (def fb-emit-table-check ((out &u8-vec) (p i64) (vt i64)) -> i64
+    (let ((vs (fb-read-u16-checked out vt)) (os (if (fb-span? (u8-vec-len out) vt 4)
+                                                              (fb-read-u16-checked out (+ vt 2)) -1)))
+      (if (and (fb-span? (u8-vec-len out) p os) (>= os 4) (>= vs 4) (= (mod vs 2) 0)
+               (fb-span? (u8-vec-len out) vt vs) (align? p 4) (align? vt 2)
+               (>= (- p vt) -2147483648) (<= (- p vt) 2147483647)
+               (or (<= (+ vt vs) p) (<= (+ p os) vt))) 0 -1)))
+
+  ;; Emit a checked signed table soffset, supporting a shared vtable after the table.
+  (def fb-emit-table-checked ((out !u8-vec) (p i64) (vt i64)) -> !u8-vec
+    (if (= (fb-emit-table-check out p vt) 0) (fb-write-i32-checked out p (- p vt)) out))
+
+  ;; Reference preflight: both ends are aligned in-buffer words and the target lies at least 4 bytes ahead.
+  (def fb-emit-ref-check ((n i64) (p i64) (target i64)) -> i64
+    (cond ((or (not (fb-span? n p 4)) (not (fb-span? n target 4))) -1)
+          ((or (not (align? p 4)) (not (align? target 4))) -2)
+          ((or (< (- target p) 4) (> (- target p) 4294967295)) -4)
+          (t 0)))
+
+  ;; Emit a forward uoffset from the field or vector element at p to target.
+  (def fb-emit-ref-checked ((out !u8-vec) (p i64) (target i64)) -> !u8-vec
+    (if (= (fb-emit-ref-check (u8-vec-len out) p target) 0) (put32 out p (- target p)) out))
+
+  ;; Vector emitter preflight divides room before multiplying count by element size.
+  ;; Payload bytes must exactly equal count*size; padding is caller-owned.
+  (def fb-emit-vector-check ((n i64) (p i64) (count i64) (size i64) (alignment i64) (src &u8-vec)) -> i64
+    (cond ((or (<= size 0) (< count 0) (> count 4294967295) (not (fb-span? n p 4))) -1)
+          ((or (not (align? p 4)) (not (align? (+ p 4) alignment))) -2)
+          ((> count (div-pos (- (- n p) 4) size)) -5)
+          ((not (= (u8-vec-len src) (* count size))) -5)
+          (t 0)))
+
+  ;; Emit vector count and exact payload in one affine pass after complete preflight.
+  (def fb-emit-vector-checked ((out !u8-vec) (p i64) (count i64) (size i64) (alignment i64) (src &u8-vec)) -> !u8-vec
+    (if (= (fb-emit-vector-check (u8-vec-len out) p count size alignment src) 0)
+      (copy-loop (put32 out p count) (+ p 4) src 0 (u8-vec-len src)) out))
+
+  ;; String emitter preflight includes room for NUL and strict UTF-8 validation.
+  (def fb-emit-string-check ((n i64) (p i64) (src &u8-vec)) -> i64
+    (let ((sz (u8-vec-len src)))
+      (cond ((or (> sz 4294967295) (not (fb-span? n p 5))) -1)
+            ((not (align? p 4)) -2)
+            ((> sz (- (- n p) 5)) -5)
+            ((not (fb-utf8-valid? src 0 sz)) -6)
+            (t 0))))
+
+  ;; Emit length, UTF-8 payload and mandatory NUL, preserving all surrounding bytes.
+  (def fb-emit-string-checked ((out !u8-vec) (p i64) (src &u8-vec)) -> !u8-vec
+    (if (= (fb-emit-string-check (u8-vec-len out) p src) 0)
+      (byte-put (copy-loop (put32 out p (u8-vec-len src)) (+ p 4) src 0 (u8-vec-len src))
+                (+ (+ p 4) (u8-vec-len src)) 0) out)))

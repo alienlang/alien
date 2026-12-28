@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Added `lib/checked_mods/flatbuffers_checked.aln`, a pure, allocation-free FlatBuffers validator and emitter. It checks
+  roots, vtables, fields, vectors and strings, and walks nested tables described by a small schema under depth and work
+  limits, so deep chains and shared subtrees cannot run away. The suite compares it with `data.flatbuffers` on truncated
+  and mutated buffers. It extracts to Lean but has no proofs yet, and the walker does not follow unions.
 - Added [checked XML 1.0 validation](../lib/checked_mods/xml_checked.aln): well-formedness with depth, attribute, node and
   name limits, fail-closed DOCTYPE and ENTITY rejection, and a canonical escaping encoder, all allocation-free with a reused
   work vector. Tests check parity with `data.xml`. It has no Lean proofs yet.
