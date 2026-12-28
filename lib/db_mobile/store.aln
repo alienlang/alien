@@ -37,6 +37,7 @@
   (import db.types :as dbt)
   (import db_mobile.log :as lg)
   (import db_mobile.segment :as sg)
+  (import db_mobile.scalar :as sl)
 
   ;; Forward the error payload (the success type can change across a step), evaluate expr once
   ;; and keep body in tail position.
@@ -150,7 +151,8 @@
   ;; Validators (Edition ID, Encoded DB Name, Boot ID, Engine Filenames)
 
   ;; True iff byte c is lowercase ASCII hex [0-9a-f].
-  (def- lower-hex-p ((c i64)) -> bool (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))))
+  (def- lower-hex-p ((c i64)) -> bool
+    (or (fx<= (fxand (fx- c 48) 255) 9) (fx<= (fxand (fx- c 97) 255) 5)))
 
   ;; Check s[i..end) are all lowercase hex digits.
   (def- hex-range-p ((s str) (i i64) (end i64)) -> bool
@@ -205,30 +207,35 @@
            (not (and (fx= n 7) (fx= (fxor (bytes-u32-at s 0) 538976288) 1852534389)
                      (fx= (fxor (bytes-u32-at s 3) 538976288) 1853321070))))))
 
-  ;; Walk decimal digits, refusing overflow before multiplying the prefix by ten.
-  (def- u60-digits-p ((s str) (i i64) (end i64) (acc i64)) -> bool
+  ;; Read at most 18 decimal digits, a range that fits even before the u60 check.
+  (def- decimal-prefix ((s str) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end)
-      t
-      (let ((d (fx- (byte s i) 48)))
-        (and (fx>= d 0) (fx<= d 9)
-             (or (fx< acc 115292150460684697) (and (fx= acc 115292150460684697) (fx<= d 5)))
-             (u60-digits-p s (fx+ i 1) end (fx+ (fx* acc 10) d))))))
-
-  ;; The sequence is a positive u60 with no leading zero.
-  (def- pos-u60-dec-p ((s str) (off i64) (end i64)) -> bool
-    (and (fx> end off) (fx<= (fx- end off) 19) (not (fx= (byte s off) 48))
-         (u60-digits-p s off end 0)))
+      acc
+      (let ((d (fxand (fx- (byte s i) 48) 255)))
+        (if (fx> d 9) -1 (decimal-prefix s (fx+ i 1) end (fx+ (fx* acc 10) d))))))
 
   ;; True iff fname matches `log-<seq>.adml` for any canonical positive u60 sequence number.
   (def- any-log-filename-p ((fname str)) -> bool
-    (let ((n (len fname)))
+    (let* ((n (len fname)) (end (fx- n 5)))
       (and (fx>= n 10) (fx<= n 28) (string-eq-at fname 0 "log-")
-           (string-eq-at fname (fx- n 5) ".adml") (pos-u60-dec-p fname 4 (fx- n 5)))))
+           (string-eq-at fname end ".adml") (not (fx= (byte fname 4) 48))
+           (if (fx< n 28)
+             (fx>= (decimal-prefix fname 4 end 0) 0)
+             (let* ((last (fx- end 1))
+                    (prefix (decimal-prefix fname 4 last 0))
+                    (d (fxand (fx- (byte fname last) 48) 255)))
+               (and (fx>= prefix 0) (fx<= d 9)
+                    (or (fx< prefix 115292150460684697) (and (fx= prefix 115292150460684697) (fx<= d 5)))))))))
 
   ;; True iff fname matches one of the engine's file naming patterns (storage design section 3.2 / S1).
   (def engine-file-name-p ((fname str)) -> bool
-    (or (equal fname "manifest.0") (equal fname "manifest.1") (equal fname "genesis.adms")
-        (any-log-filename-p fname) (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) fname)))
+    (and (fx> (len fname) 0)
+         (let ((first (byte fname 0)))
+           (cond
+             ((fx= first 108) (any-log-filename-p fname))
+             ((fx= first 115) (sg/seg-filename-valid-p (sg/SEG-KIND-ROWS) fname))
+             ((fx= first 109) (or (equal fname "manifest.0") (equal fname "manifest.1")))
+             (t (equal fname "genesis.adms"))))))
 
   ;; Only logs other than log-1 and row segments are evidence of use.
   (def- post-create-engine-file-p ((fname str)) -> bool
@@ -554,9 +561,9 @@
   ;; Mark an edition key as quarantined; inserting a 65th distinct key engages the fail-closed latch without evicting.
   (def quar-mark ((q QuarReg) (key str)) -> QuarReg
     (cond
-      ((has (quarreg-entries q) key) q)
+      ((or (quarreg-latched q) (has (quarreg-entries q) key)) q)
       ((fx>= (quarreg-count q) (STORE-QUAR-CAP)) (make-quarreg (quarreg-entries q) (quarreg-count q) t))
-      (t (make-quarreg (put (quarreg-entries q) key t) (fx+ (quarreg-count q) 1) (quarreg-latched q)))))
+      (t (make-quarreg (put (quarreg-entries q) key t) (fx+ (quarreg-count q) 1) nil))))
 
   ;; True iff key is quarantined or the registry overflow latch is engaged.
   (def quar-has-p ((q QuarReg) (key str)) -> bool
@@ -590,12 +597,48 @@
       ((equal (car xs) target) t)
       (t (list-mem-p (cdr xs) target))))
 
-  ;; Remove target from a string list, preserving order.
-  (def- list-rm-loop ((xs (list str)) (target str) (acc (list str))) -> (list str)
+  ;; True iff xs has strictly more than lim elements (O(min(|xs|, lim+1)), never walks a huge tail).
+  (def- list-tail-longer-p ((xs (list str)) (lim i64)) -> bool
+    (cond ((null xs) nil) ((fx= lim 0) t) (t (list-tail-longer-p (cdr xs) (fx- lim 1)))))
+
+  ;; Copy the first i entries in reverse, then splice them onto the shared suffix rest.
+  (def- list-rm-splice ((xs (list str)) (i i64) (acc (list str)) (rest (list str))) -> (list str)
+    (if (fx= i 0)
+      (sl/dbm-rev-append acc rest)
+      (list-rm-splice (cdr xs) (fx- i 1) (cons (car xs) acc) rest)))
+
+  ;; Copy every entry except index skip into acc (index-skip, no string compares) and reverse in place.
+  (def- list-rm-full-skip ((xs (list str)) (skip i64) (j i64) (acc (list str))) -> (list str)
     (cond
       ((null xs) (reverse acc))
-      ((equal (car xs) target) (list-rm-loop (cdr xs) target acc))
-      (t (list-rm-loop (cdr xs) target (cons (car xs) acc)))))
+      ((fx= j skip) (list-rm-full-skip (cdr xs) skip (fx+ j 1) acc))
+      (t (list-rm-full-skip (cdr xs) skip (fx+ j 1) (cons (car xs) acc)))))
+
+  ;; Single-pass search dispatching directly on a hit, so no pair cell is boxed on any path and a miss
+  ;; returns the original list pointer itself. A last-element hit skips the tail check and copies the
+  ;; prefix in one pass; otherwise a bounded tail check picks the copy: splice onto the shared suffix
+  ;; when the suffix is longer than the prefix (2i stays <= base), else single-copy skip (N-1 like
+  ;; base, never 2i on second-half hits).
+  (def- list-rm-search ((xs (list str)) (cur (list str)) (target str) (i i64)) -> (list str)
+    (cond
+      ((null cur) xs)
+      ((equal (car cur) target)
+       (cond
+         ((null (cdr cur)) (list-rm-full-skip xs i 0 nil))
+         ((list-tail-longer-p (cdr cur) i) (list-rm-splice xs i nil (cdr cur)))
+         (t (list-rm-full-skip xs i 0 nil))))
+      (t (list-rm-search xs (cdr cur) target (fx+ i 1)))))
+
+  ;; Remove target from xs, preserving order; zero allocation and the identical list pointer on a miss.
+  (def- list-rm ((xs (list str)) (target str)) -> (list str)
+    (list-rm-search xs xs target 0))
+
+  ;; Single-pass remove (compare + cons in one walk) for callers that already proved membership with `has`.
+  (def- list-rm-known ((xs (list str)) (target str) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (car xs) target) (list-rm-known (cdr xs) target acc))
+      (t (list-rm-known (cdr xs) target (cons (car xs) acc)))))
 
   ;; Split off the last element of a non-empty list, returning (init . last).
   (def- split-last-loop ((xs (list str)) (acc (list str))) -> (pair (list str) str)
@@ -605,7 +648,7 @@
 
   ;; Record a succeeded early flush in the 448-entry table, evicting the oldest clean entry if full.
   (def- early-add ((early (list str)) (eset (map str bool)) (fname str)) -> (pair (list str) (map str bool))
-    (let ((e1 (if (has eset fname) (list-rm-loop early fname nil) early))
+    (let ((e1 (if (has eset fname) (list-rm-known early fname nil) early))
           (es1 (put eset fname t)))
       (if (fx< (len e1) (STORE-EARLY-FLUSH-CAP))
         (cons (cons fname e1) es1)
@@ -622,10 +665,13 @@
     (let ((lru (handlecache-lru hc)))
       (cond
         ((handlecache-poisoned hc) (res/Err (cons hc (StorePersistFailed))))
-        ((list-mem-p lru fname)
-         (res/Ok (cons (handlecache-with-lru hc (cons fname (list-rm-loop lru fname nil))) nil)))
-        ((fx< (len lru) (STORE-HANDLE-CACHE-CAP))
-         (res/Ok (cons (handlecache-with-lru hc (cons fname lru)) nil)))
+        ((and (not (null lru)) (equal (car lru) fname)) (res/Ok (cons hc nil)))
+        (t (let ((new-lru (list-rm lru fname)))
+             (cond
+               ((not (eq new-lru lru))
+                (res/Ok (cons (handlecache-with-lru hc (cons fname new-lru)) nil)))
+               ((fx< (len lru) (STORE-HANDLE-CACHE-CAP))
+                (res/Ok (cons (handlecache-with-lru hc (cons fname lru)) nil)))
         (t (let* ((pr (split-last-loop lru nil)) (ev-name (cdr pr))
                   (dirty (handlecache-dirty hc))
                   (need-fl (and (has dirty ev-name) (not (fx= (handlecache-mode hc) (sg/DUR-MODE-NONE))))))
@@ -636,7 +682,7 @@
                            (cons (handlecache-early hc) (handlecache-early-set hc)))))
                  (res/Ok (cons (make-handlecache (handlecache-mode hc) (cons fname (car pr)) (del dirty ev-name)
                                                  (car ep) (cdr ep) nil)
-                               need-fl)))))))))
+                               need-fl))))))))))))
 
   ;; Mark an open cached file dirty (ignores files not currently in the LRU cache so the 16-handle cap holds;
   ;; invalidates any earlier succeeded early-flush entry for fname).
@@ -644,7 +690,7 @@
     (if (not (list-mem-p (handlecache-lru hc) fname))
       hc
       (let ((e1 (if (has (handlecache-early-set hc) fname)
-                  (list-rm-loop (handlecache-early hc) fname nil)
+                  (list-rm-known (handlecache-early hc) fname nil)
                   (handlecache-early hc)))
             (es1 (del (handlecache-early-set hc) fname)))
         (make-handlecache (handlecache-mode hc) (handlecache-lru hc) (put (handlecache-dirty hc) fname t)
@@ -660,16 +706,18 @@
         ((handlecache-poisoned hc) (res/Err (cons hc (StorePersistFailed))))
         ((and (not none-mode) (not (has dirty fname)) (has early-set fname))
          (res/Ok (cons (make-handlecache (handlecache-mode hc) (handlecache-lru hc) dirty
-                                         (list-rm-loop (handlecache-early hc) fname nil) (del early-set fname) nil)
+                                         (list-rm-known (handlecache-early hc) fname nil) (del early-set fname) nil)
                        nil)))
         ((and (not none-mode) flush-fails) (res/Err (cons (hcache-poison hc) (StorePersistFailed))))
         (t (res/Ok (cons (handlecache-with-dirty hc (del dirty fname)) (not none-mode)))))))
 
   ;; Close handle and retire early-flush entry before deleting fname (storage design section 3.3).
   (def hcache-delete-file ((hc HandleCache) (fname str)) -> HandleCache
-    (make-handlecache (handlecache-mode hc) (list-rm-loop (handlecache-lru hc) fname nil)
+    (make-handlecache (handlecache-mode hc) (list-rm (handlecache-lru hc) fname)
                       (del (handlecache-dirty hc) fname)
-                      (list-rm-loop (handlecache-early hc) fname nil)
+                      (if (has (handlecache-early-set hc) fname)
+                        (list-rm-known (handlecache-early hc) fname nil)
+                        (handlecache-early hc))
                       (del (handlecache-early-set hc) fname)
                       (handlecache-poisoned hc)))
 
@@ -705,13 +753,17 @@
                 (quar-empty) (quar-empty) 0 0 0 0 0))
 
   ;; Full path key inside the simulator: "<enc-name>/<ed-id>/<fname>".
-  (def- sim-key ((nm str) (ed str) (fnm str)) -> str (cat nm (cat "/" (cat ed (cat "/" fnm)))))
+  (def- sim-key ((nm str) (ed str) (fnm str)) -> str
+    (let* (((sb !strbuf) (strbuf-new (fx+ (fx+ (len nm) (len ed)) (fx+ (len fnm) 2))))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb nm) 47))
+           ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-str! s1 ed) 47)))
+      (strbuf-to-str (strbuf-push-str! s2 fnm))))
 
   ;; Edition prefix "<enc-name>/<ed-id>/".
-  (def- ed-pref ((nm str) (ed str)) -> str (cat nm (cat "/" (cat ed "/"))))
+  (def- ed-pref ((nm str) (ed str)) -> str (sim-key nm ed ""))
 
   ;; Edition key for quarantine registries: "<enc-name>/<ed-id>".
-  (def- ed-key ((nm str) (ed str)) -> str (cat nm (cat "/" ed)))
+  (def- ed-key ((nm str) (ed str)) -> str (sl/dbm-cat3 nm "/" ed))
 
   ;; Single-allocation SimFs updater macro validating keys at macro-expansion time and evaluating fs once.
   (defmacro upd-simfs (fs &rest kvs)
@@ -839,10 +891,10 @@
   ;; Read one file from pending as ReadVal.
   (def sim-read ((fs SimFs) (nm str) (ed str) (fnm str)) -> ReadVal
     (let ((k (sim-key nm ed fnm)))
-      (cond
-        ((has (simfs-unreadable fs) k) (ReadUnreadable))
-        ((has (simfs-pending fs) k) (ReadOk (get (simfs-pending fs) k)))
-        (t (ReadAbsent)))))
+      (if (has (simfs-unreadable fs) k)
+        (ReadUnreadable)
+        (let ((b (get (simfs-pending fs) k)))
+          (if (null b) (ReadAbsent) (ReadOk b))))))
 
   ;; Stat one file's length from pending as StatVal.
   (def sim-stat ((fs SimFs) (nm str) (ed str) (fnm str)) -> StatVal
@@ -901,23 +953,23 @@
       (t (with-ok f1 (sim-unlink-step fs nm ed (car files))
            (sim-unlink-except-step f1 nm ed (cdr files) keep-fn)))))
 
-  ;; Promote pending keys matching `pref` (excluding keys in `lost`) into durable.
-  (def- flush-copy-pref ((ks (list str)) (pref str) (plen i64) (pend (map str str)) (lost (map str bool))
-                         (dur (map str str))) -> (map str str)
-    (if (null ks)
-      dur
-      (let ((k (car ks)))
-        (flush-copy-pref (cdr ks) pref plen pend lost
-          (if (and (edition-key-p k pref plen) (not (has lost k))) (put dur k (get pend k)) dur)))))
-
-  ;; Remove durable keys matching `pref` that were unlinked from pending (excluding keys in `lost`, 100% tail-rec).
-  (def- flush-del-pref ((ks (list str)) (pref str) (plen i64) (pend (map str str)) (lost (map str bool))
-                        (dur (map str str))) -> (map str str)
-    (if (null ks)
-      dur
-      (let ((k (car ks)))
-        (flush-del-pref (cdr ks) pref plen pend lost
-          (if (and (edition-key-p k pref plen) (not (has pend k)) (not (has lost k))) (del dur k) dur)))))
+  ;; Apply this edition's changed files and tombstones. Independent keys can be visited in any order.
+  (def- flush-pref ((pref str) (pend (map str str)) (lost (map str bool)) (dur (map str str)))
+      -> (map str str)
+    (let* ((plen (len pref))
+           (written
+             (map-fold
+               (lambda ((acc (map str str)) (k str) (b str)) -> (map str str)
+                 (if (and (edition-key-p k pref plen) (not (has lost k)) (not (equal (get dur k) b)))
+                   (put acc k b)
+                   acc))
+               dur pend)))
+      (map-fold
+        (lambda ((acc (map str str)) (k str) (_ str)) -> (map str str)
+          (if (and (edition-key-p k pref plen) (not (has pend k)) (not (has lost k)))
+            (del acc k)
+            acc))
+        written dur)))
 
   ;; Mark every dirty (pending != durable) key matching `pref` as lost write-back (section 6.4 hazard).
   (def- mark-lost-pref ((ks (list str)) (pref str) (plen i64) (pend (map str str)) (dur (map str str))
@@ -951,10 +1003,8 @@
              (res/Err (cons f-lost (StorePersistFailed)))))
           (t (let* ((ca1 (advance-fault ca))
                     (ff1 (advance-fault ff))
-                    (d1 (flush-copy-pref (map-keys (simfs-pending fs)) pref (len pref)
-                                         (simfs-pending fs) (simfs-lost fs) (simfs-durable fs)))
-                    (d2 (flush-del-pref (map-keys d1) pref (len pref) (simfs-pending fs) (simfs-lost fs) d1)))
-               (res/Ok (upd-simfs fs durable d2 flushes (fx+ (simfs-flushes fs) 1)
+                    (d (flush-pref pref (simfs-pending fs) (simfs-lost fs) (simfs-durable fs))))
+               (res/Ok (upd-simfs fs durable d flushes (fx+ (simfs-flushes fs) 1)
                                   fail-flush-at ff1 crash-after-op ca1))))))))
 
   ;; Flush one edition, recording quarantine for an actual storage fault only.
@@ -1328,7 +1378,7 @@
       -> (res/Result SimFs (pair SimFs StoreErr))
     (if (list-mem-p files ".created")
       (with-ok f1 (sim-unlink-step fs nm ed ".created")
-        (sim-unlink-except-step f1 nm ed (list-rm-loop files ".created" nil) ".destroying"))
+        (sim-unlink-except-step f1 nm ed (list-rm files ".created") ".destroying"))
       (sim-unlink-except-step fs nm ed files ".destroying")))
 
   ;; Step 4: finish destruction of every planned edition (inherited destruction barrier -> crash-steppable unlink of

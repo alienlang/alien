@@ -303,13 +303,42 @@
         ((res/Err _) hc)
         ((res/Ok pr) (fill-hcache (st/hcache-mark-dirty (car pr) nm) (fx+ i 1) n))))))
 
+;; Open each name in order as a clean handle (100% tail-recursive).
+(def- open-files ((hc st/HandleCache) (names (list str))) -> st/HandleCache
+  (if (null names)
+    hc
+    (match (st/hcache-open hc (car names) nil)
+      ((res/Err _) hc)
+      ((res/Ok pr) (open-files (car pr) (cdr names))))))
+
+;; Verify the LRU tail order by repeated dirty eviction: each step marks the expected tail dirty and opens a fresh
+;; handle, requiring an early flush of the tail. (100% tail-recursive)
+(def- evict-walk-p ((hc st/HandleCache) (tails (list str)) (k i64)) -> bool
+  (or (null tails)
+      (let* ((hc1 (st/hcache-mark-dirty hc (car tails)))
+             (fresh (cat "w" (rep-b 99 (fx+ k 1) (strbuf-new (fx+ k 1)))))
+             (e0 (st/hcache-early-count hc1)))
+        (match (st/hcache-open hc1 fresh nil)
+          ((res/Err _) nil)
+          ((res/Ok pr)
+           (and (cdr pr)
+                (fx= (st/hcache-early-count (car pr)) (fx+ e0 1))
+                (fx= (st/hcache-open-count (car pr)) 16)
+                (evict-walk-p (car pr) (cdr tails) (fx+ k 1))))))))
+
 ;; Group 4: 64-entry quarantine registry overflow latch + 16-handle LRU (strict cap) / 448-entry early-flush cache.
 (def- g-quar-hcache () -> bool
   (let* ((q64 (fill-quar (st/quar-empty) 0 64))
          (q65 (st/quar-mark q64 "overflow-key"))
          (hc16 (fill-hcache (st/hcache-empty (sg/DUR-MODE-FULL)) 0 16))
          (hc-none (fill-hcache (st/hcache-empty (sg/DUR-MODE-NONE)) 0 16))
-         (hc-big (fill-hcache (st/hcache-empty (sg/DUR-MODE-FULL)) 0 470)))
+         (hc-big (fill-hcache (st/hcache-empty (sg/DUR-MODE-FULL)) 0 470))
+         (hc-lru16 (open-files (st/hcache-empty (sg/DUR-MODE-FULL))
+                               (list "f00" "f01" "f02" "f03" "f04" "f05" "f06" "f07"
+                                     "f08" "f09" "f10" "f11" "f12" "f13" "f14" "f15")))
+         (hit-front (st/hcache-open hc-lru16 "f14" nil))
+         (hc-small (open-files (st/hcache-empty (sg/DUR-MODE-FULL)) (list "alfa" "bravo" "charlie" "delta")))
+         (del-ghost (st/hcache-delete-file hc-small "ghost")))
     (and (chk "64-entry quarantine registry holds 64 without latching; 65th latches fail-closed"
               (and (fx= (st/quar-count q64) 64) (not (st/quar-latched-p q64))
                    (st/quar-has-p q64 "ka") (not (st/quar-has-p q64 "unseen"))
@@ -337,7 +366,17 @@
                 (and (not flushed) (fx= (st/hcache-early-count hc) 0) (fx= (st/hcache-open-count hc-big) 16)
                      (fx= (st/hcache-early-count hc-big) 448)
                      (fx= 447 (st/hcache-early-count
-                                (st/hcache-delete-file hc-big "fbbbbbbbbbbbbbbbbbbbbbbbbbbb")))))))))
+                                (st/hcache-delete-file hc-big "fbbbbbbbbbbbbbbbbbbbbbbbbbbb"))))))
+         (chk "hit near front restores the exact LRU order (count, did-flush, tail eviction walk)"
+              (steps (((res/Ok (cons hc flushed)) hit-front))
+                (and (not flushed) (fx= (st/hcache-open-count hc) 16) (fx= (st/hcache-early-count hc) 0)
+                     (evict-walk-p hc (list "f00" "f01" "f02" "f03" "f04" "f05" "f06" "f07" "f08"
+                                            "f09" "f10" "f11" "f12" "f13" "f15" "f14") 0))))
+         (chk "delete-file on a file that is not open keeps the exact open handle count and cache"
+              (and (fx= (st/hcache-open-count del-ghost) 4) (fx= (st/hcache-early-count del-ghost) 0)
+                   (steps (((res/Ok (cons hc flushed)) (st/hcache-open del-ghost "bravo" nil)))
+                     (and (not flushed) (fx= (st/hcache-open-count hc) 4)))
+                   (fx= (st/hcache-open-count (st/hcache-delete-file del-ghost "charlie")) 3))))))
 
 ;; Empty simulator of a native adapter with durability class cls on a device whose strongest class is 2.
 (def- native-fs ((cls i64) (boot str)) -> st/SimFs (st/sim-fs-new cls 2 nil t boot))
