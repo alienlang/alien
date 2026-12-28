@@ -1,5 +1,5 @@
 /* AMPK tokenizer validation, Region-1 trie, Lean-verified piece scanning, bounded-heap BPE & decode.
- * Thin target-independent C11 wrapper over Typed Alien-S leaves (ampk_view_s.aln + ml_mobile_tok_native.aln). Cold (-Os). */
+ * Thin target-independent C11 wrapper over Typed Alien-S leaves (ampk_view_leaf_s.als + ampk_tok_e9_s.als). Cold (-Os). */
 #include "ampk_rt_internal.h"
 #if defined(__clang__)
 #pragma clang attribute push (__attribute__((minsize)), apply_to = function)
@@ -27,12 +27,12 @@ _Static_assert(sizeof(ampk_trie_node) == 16u && sizeof(((ampk_tok_info *)0)->byt
                AMPK_META_PREFIX_BYTES == 512u && AMPK_TOK_PARSE_SPECIAL == 1u &&
                SIZE_MAX == UINTPTR_MAX, "tokenizer ABI constant mismatch");
 
-/* Section 7.8. Lean-verified pre-tokenizer piece scanner in ampk_view_s.aln (hidden definition). */
+/* Section 7.8. Tokenizer piece scanner and argument checks in ampk_view_leaf_s.als. */
 AMPK_INTERNAL int64_t ampk_view_piece(const uint8_t *s_base, int64_t s_len, const uint8_t *r_base,
                                       int64_t r_len, int64_t family);
 AMPK_INTERNAL int64_t ampk_view_tokenize_args(uint64_t text, uint64_t size, int64_t flags, uint64_t out,
                                             int64_t cap, int64_t family, int64_t ranges, uint64_t address_max);
-/* Validation, vocab index, trie scan and BPE leaves in ml_mobile_tok_native.aln (hidden definitions). */
+/* Validation, vocab index, trie scan and BPE leaves in ampk_tok_e9_s.als (hidden definitions). */
 int64_t ampk_tok_e9_validate(const uint8_t *meta, int64_t meta_len, const uint8_t *sec, int64_t sec_len,
                              uint8_t *rank_bmp, int64_t rank_bmp_len, uint8_t *trie_mem, int64_t trie_len,
                              uint8_t *desc, int64_t desc_len, uint8_t *byte_tok, int64_t byte_tok_len);

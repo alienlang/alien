@@ -1,4 +1,4 @@
-/* AMPK prefix and TENSORS C ABI adapters. Validation lives in ampk_view_s.aln. */
+/* AMPK prefix and TENSORS C ABI adapters. Validation lives in ampk_view_leaf_s.als. */
 #include "ampk_internal.h"
 #define REJ(k, w) ampk_reject(d, AMPK_CHK_##k, (w))
 /* All runtime targets are little-endian; the zero reserved slot word becomes struct padding. */

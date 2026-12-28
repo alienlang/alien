@@ -1395,20 +1395,24 @@ Opt-in full-stack machine learning extension under `lib/ml/` (with optional nati
 
 ### `ml_mobile`
 
-These 36 opt-in modules of the [on-device ML runtime](../docs/designs/ml/alien-ml-mobile-design.md)
-are separate from the `ml.*` extension. They include 20 pure `--caps none --strict-types` modules,
-12 freestanding Typed Alien-S modules (eight integer-only `--strict-unpriv` modules and four
-floating-point/SIMD `--allow-fp-simd` leaves), three packer I/O modules (`!fs,!fs-ro`), and `rt` (`!ffi`):
+The [on-device ML runtime](../docs/designs/ml/alien-ml-mobile-design.md) has 25 opt-in `.aln` modules in
+`lib/ml_mobile/`, separate from the `ml.*` extension. The runtime and its build helpers use 23 standalone
+Typed Alien-S `.als` files under `ext/ml_mobile/`:
 
 - References, Alien-native kernels & Unicode tables (8): [`ml_mobile.ref_numerics`](ml_mobile/ref_numerics.aln) (CPU numerics contract), [`ml_mobile.kernels_q8`](ml_mobile/kernels_q8.aln) (pure Alien-native `Q8_0` Layout-0 dot product and GEMV kernels with native `f16-bits->f32` widening and 4-wide `i32-vec` SIMD), [`ml_mobile.ref_layout`](ml_mobile/ref_layout.aln) (layout 1/2/3 repacking), [`ml_mobile.ref_sample`](ml_mobile/ref_sample.aln) (binary64 Philox sampler), [`ml_mobile.tok_unicode`](ml_mobile/tok_unicode.aln) (pinned Unicode category ranges), [`ml_mobile.ref_tok`](ml_mobile/ref_tok.aln) (byte-level BPE & pre-tokenizer reference), [`ml_mobile.ref_speech`](ml_mobile/ref_speech.aln) (bit-exact Whisper STFT/mel/conv/attention/logit-rules & Silero VAD v5 LSTM reference), [`ml_mobile.ref_vision`](ml_mobile/ref_vision.aln) (bit-exact AMPK-RS1 fixed-point resize, SigLIP/CLIP vision ops and an IMAGE_ENCODE plan interpreter).
 - AMPK container, plan & Metal table validators (6): [`ml_mobile.ampk_defs`](ml_mobile/ampk_defs.aln), [`ml_mobile.ampk_format`](ml_mobile/ampk_format.aln), [`ml_mobile.ampk_check`](ml_mobile/ampk_check.aln), [`ml_mobile.ampk_plan_check`](ml_mobile/ampk_plan_check.aln), [`ml_mobile.ampk_plan_ops_check`](ml_mobile/ampk_plan_ops_check.aln), [`ml_mobile.metal_qual`](ml_mobile/metal_qual.aln).
 - Streaming GGUF/ggml/safetensors packers & planner (9): [`ml_mobile.pack_io_common`](ml_mobile/pack_io_common.aln) (shared streaming XXH64 and bounded `fd-pread`/`fd-pwrite`/atomic-rename I/O helpers), [`ml_mobile.gguf_stream`](ml_mobile/gguf_stream.aln), [`ml_mobile.packer_plan`](ml_mobile/packer_plan.aln), [`ml_mobile.gguf_pack_io`](ml_mobile/gguf_pack_io.aln) (`fd-pread`/`fd-pwrite` bounded-memory streaming file packer, plus the file-backed `.safetensors` vision entry point for checkpoints above the 64 MiB `read-file` limit), [`ml_mobile.ggml_stream`](ml_mobile/ggml_stream.aln) (streaming whisper.cpp ggml reader/writer), [`ml_mobile.packer_speech`](ml_mobile/packer_speech.aln) (Whisper + Silero VAD v5 ggml-to-AMPK packer), [`ml_mobile.whisper_pack_io`](ml_mobile/whisper_pack_io.aln) (standalone opt-in bounded-memory tiled `fd-pread`/`fd-pwrite` Whisper file packer for > 64 MiB checkpoints and tensors, tiny through large-v3-turbo), [`ml_mobile.safetensors_stream`](ml_mobile/safetensors_stream.aln) (strict streaming `.safetensors` reader/writer, exact F16/BF16 widening and the GGUF reference Q8_0 quantizer), [`ml_mobile.packer_vision`](ml_mobile/packer_vision.aln) (SigLIP base patch16 224 + CLIP ViT-B/32 `.safetensors`-to-AMPK packer).
-- The four [Lean contract sources](../bench/verify/ml_mobile/) are verification inputs, not runtime modules.
-- Floating-point and SIMD leaves (4): [`ampk_sample_s.als`](../ext/ml_mobile/ampk_sample_s.als) selects tokens,
+- The [Lean contract sources](../bench/verify/ml_mobile/) provide verification inputs.
+- The standalone [view](../ext/ml_mobile/leaves/ampk_view_leaf_s.als) and [PLAN](../ext/ml_mobile/leaves/ampk_plan_leaf_s.als)
+  validators ship in the native runtime. The [packed scalar kernels](../ext/ml_mobile/ampk_scalar_s.als)
+  implement quantization and dot products. The [tokenizer view subset](../ext/ml_mobile/leaves/ampk_tokenize_view_s.als)
+  measures the tokenizer footprint and checks the shared argument guard against the shipped view leaf.
+- Floating-point and SIMD leaves (6): [`ampk_sample_s.als`](../ext/ml_mobile/ampk_sample_s.als) selects tokens,
   [`ampk_scalar_s.als`](../ext/ml_mobile/ampk_scalar_s.als) handles scalar-tier kernels,
-  [`ml_mobile_vision_native`](ml_mobile_mods/ml_mobile_vision_native.aln) processes images and pools embeddings, and
+  [`ampk_vision_e10_s.als`](../ext/ml_mobile/leaves/ampk_vision_e10_s.als) processes images and pools embeddings,
   [`ampk_math_e10_s.als`](../ext/ml_mobile/ampk_math_e10_s.als) supplies binary32 math for inference and Metal parity checks.
-  Speech and voice activity detection run in [`ampk_ops_speech_s.als`](../ext/ml_mobile/ampk_ops_speech_s.als), next to the runtime.
+  Speech and voice activity detection run in [`ampk_ops_speech_s.als`](../ext/ml_mobile/ampk_ops_speech_s.als).
+  [`ampk_whisper_s.als`](../ext/ml_mobile/ampk_whisper_s.als) handles Whisper META, grammar and timestamp masks.
 - Native FFI bindings & freestanding Typed Alien-S leaves (9): [`ml_mobile.rt`](ml_mobile/rt.aln)
   (generation-checked handle-table FFI over `libampk.a`, `--caps ffi`),
   [`ml_mobile.open_native`](../ext/ml_mobile/ampk_open_fits_s.als) (freestanding Typed Alien-S `--strict-unpriv` six-region
@@ -1426,8 +1430,8 @@ floating-point/SIMD `--allow-fp-simd` leaves), three packer I/O modules (`!fs,!f
   [`ml_mobile.rt_native`](ml_mobile/rt_native.aln) (hosted argument marshaling and temporary buffer lifetimes,
   with the generation-checked handle table and diagnostic key publication in
   [`ampk_ffi_state_s.als`](../ext/ml_mobile/ampk_ffi_state_s.als)),
-  [`ml_mobile_xxh64_native`](../ext/ml_mobile/ampk_xxh64_e11_s.als) (`xxh64_native.o`: streaming package and KV hashes),
-  [`ml_mobile_tok_native`](ml_mobile_mods/ml_mobile_tok_native.aln) (`tok_native.o`: tokenizer validation, trie and BPE),
+  [`ampk_xxh64_e11_s.als`](../ext/ml_mobile/ampk_xxh64_e11_s.als) (`xxh64_native.o`: streaming package and KV hashes),
+  [`ampk_tok_e9_s.als`](../ext/ml_mobile/leaves/ampk_tok_e9_s.als) (`tok_native.o`: tokenizer validation, trie and BPE),
   and [`ml_mobile_metal_native`](../ext/ml_mobile/ampk_metal_e3_s.als) (`metal_e3_native.o` portable stats/footprint/argmax and
   `metal_apple_e3_native.o` Apple math/kernel probe tables, verifiers, 33 probe packets, view resolvers,
   14-opcode STEP decoder, argmax/post-step/op-meta host helpers, and logits builder).

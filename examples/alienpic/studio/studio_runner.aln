@@ -158,13 +158,11 @@
                 (view (cat odir "/ampk_view_s.o"))
                 (vr (run "Build Wasm32 PLAN geometry"
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os" "--verify-ir"
-                            "--file" "ext/ml_mobile/ampk_view_s.aln"
-                            "--quoted-def" "xa-mlm-view-src" "--out-obj" view)))
+                            "--file" "ext/ml_mobile/leaves/ampk_view_leaf_s.als" "--out-obj" view)))
                 (ops (cat odir "/ampk_plan_s.o"))
                 (pr (run "Build Wasm32 PLAN operations"
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os" "--verify-ir"
-                            "--file" "ext/ml_mobile/ampk_plan_s.aln"
-                            "--quoted-def" "xa-mlm-ops-src" "--out-obj" ops)))
+                            "--file" "ext/ml_mobile/leaves/ampk_plan_leaf_s.als" "--out-obj" ops)))
                 (layout (cat odir "/layout.o"))
                 (lr (run "Build Wasm32 slab layout"
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
@@ -173,7 +171,7 @@
                 (tok (cat odir "/tok_native.o"))
                 (tr (run "Build Wasm32 tokenizer"
                       (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "--verify-ir" "-Os"
-                            "--file" "lib/ml_mobile_mods/ml_mobile_tok_native.aln" "--quoted-def" "xa-mlm-tok-e9-src"
+                            "--file" "ext/ml_mobile/leaves/ampk_tok_e9_s.als"
                             "--out-obj" tok)))
                 (xxh (cat odir "/xxh64_native.o"))
                 (xr (run "Build Wasm32 streaming XXH64"
@@ -383,12 +381,12 @@
   (if (null specs)
     0
     (let* ((s (car specs))
-           (size-opt (cond ((or (equal (nth 2 s) "xa-mlm-view-src") (equal (nth 2 s) "xa-mlm-ops-src"))
-                            (list "--optimize-size")) (t nil)))
-           (rc (run (cat "Build ml_mobile " (nth 0 s))
+           (name (nth 0 s)) (src (nth 1 s)) (qdef (nth 2 s))
+           (size-opt (if (or (equal name "ampk_view_s.o") (equal name "ampk_plan_s.o")) (list "--optimize-size") nil))
+           (rc (run (cat "Build ml_mobile " name)
                  (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                               "--src" (nth 1 s) "--visibility" "hidden" "--out" (nth 3 s))
-                         (if (equal (nth 2 s) "") nil (list "--quoted-def" (nth 2 s)))
+                               "--visibility" "hidden" "--out" (nth 3 s))
+                         (if (equal qdef "") (list "--file" src) (list "--src" src "--quoted-def" qdef))
                          minos size-opt))))
       (if (= rc 0) (build-mlm-fs-leaves (cdr specs) minos) rc))))
 
@@ -528,9 +526,9 @@
                                   (list "metal_meta.o" "ext/ml_mobile/ampk_metal_meta_leaf_s.als" "" op-m)
                                   (list "metal_e3.o" "ext/ml_mobile/ampk_metal_e3_s.als" "" op-m3)
                                   (list "host_e3.o" "ext/ml_mobile/ampk_host_e3_s.als" "" op-h3)
-                                  (list "ampk_view_s.o" "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-view-src" view)
-                                  (list "ampk_plan_s.o" "ext/ml_mobile/ampk_plan_s.aln" "xa-mlm-ops-src" ops)
-                                  (list "tok_native.o" "lib/ml_mobile_mods/ml_mobile_tok_native.aln" "xa-mlm-tok-e9-src" tok)
+                                  (list "ampk_view_s.o" "ext/ml_mobile/leaves/ampk_view_leaf_s.als" "" view)
+                                  (list "ampk_plan_s.o" "ext/ml_mobile/leaves/ampk_plan_leaf_s.als" "" ops)
+                                  (list "tok_native.o" "ext/ml_mobile/leaves/ampk_tok_e9_s.als" "" tok)
                                   (list "xxh64_native.o" "ext/ml_mobile/ampk_xxh64_e11_s.als" "" xxh))
                             (darwin-minos-flags))
                           (build-mlm-e10-leaves (host-e10-target)

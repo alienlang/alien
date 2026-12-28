@@ -512,13 +512,13 @@
 
 ;; Reuse the two independent oracles built for PLAN. Compilation, link failures and traps never count.
 (def- probe ((cc str) (dir str) (objs (list str)) (args (list str)) (old str) (new str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((text (tc/mutate-source (read-file "ext/ml_mobile/ampk_view_s.aln") old new))
+  (let* ((text (tc/mutate-source (read-file "ext/ml_mobile/leaves/ampk_view_leaf_s.als") old new))
          (bin (cat dir "/probe"))
-         (src (cat bin ".aln"))
+         (src (cat bin ".als"))
          (obj (cat bin ".o")))
     (if (null text) (error (cat "PLAN mutation drift: " old)) (write-file src text))
     (let ((c (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-O2" "--verify-ir" "--target"
-                                (tc/host-alien-target) "--file" src "--quoted-def" "xa-mlm-view-src"
+                                (tc/host-alien-target) "--file" src
                                 "--out-obj" obj) "")))
       (if (not (fx= (at c 0) 0)) (error (cat old (at c 1) (at c 2))) nil))
     (let ((l (sh/exec-cmd (append (cons cc objs) (list obj "-o" bin "-lm") (tc/host-link-libs)) "")))

@@ -315,8 +315,9 @@
         (if (= rc 0) (set! rc (call-leaf probe_sample)))
         (return (linux-syscall 60 rc))))))
 
-;; Use the complete native modules, including their private callees.
+;; Use the complete native modules, including their private callees. The replay wraps
+;; the standalone sources here to compose them with the existing quoted sampler.
 (def xa-mlm-control-src ()
-  (append (xa-mlm-whisper-replay-src) (xa-mlm-tok-e9-src) (xa-mlm-sample-e10-src)
+  (append (xa-mlm-replay-mobile-leaves) (xa-mlm-sample-e10-src)
           (xa-mlm-expected) (xa-mlm-control-wh) (xa-mlm-control-cached) (xa-mlm-control-tok) (xa-mlm-control-sample)
           (xa-mlm-control-entry)))

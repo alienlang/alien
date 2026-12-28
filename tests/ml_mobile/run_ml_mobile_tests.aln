@@ -22,6 +22,7 @@
     ((equal id "manifest") (list (list "ml_mobile manifest")))
     ((equal id "pure")
      (list (list "proc leaf const-bytes audit")
+           (list "shipped const-bytes audit")
            (list "strict build (none) bench/verify/ml_mobile/verify_quant.aln")
            (list "strict build (none) bench/verify/ml_mobile/verify_layout.aln")
            (list "strict build (none) bench/verify/ml_mobile/verify_control.aln")
@@ -221,11 +222,6 @@
       (progn (print (s/trim (at r 1))) (check-typed-source-manifest))
       (progn (print-err (cat "[FAIL] manifest: " (cat (at r 1) (at r 2)))) 1))))
 
-;; Keep the pure, formatter and size suites in sync for flat freestanding leaves.
-(def- flat-modules () -> (list str)
-  (list "lib/ml_mobile_mods/ml_mobile_vision_native.aln"
-        "lib/ml_mobile_mods/ml_mobile_tok_native.aln"))
-
 ;; Read a table at a dynamic index so the compiler emits a nonempty .rodata section.
 (def- check-proc-leaf-audit ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((host (sh/exec-cmd (list "uname" "-s") "")))
@@ -249,17 +245,43 @@
            (progn (print (cat "[PASS] proc leaf const-bytes audit: " why)) 0)
            (progn (print-err (cat "[FAIL] proc leaf const-bytes audit: " (at r 1) (at r 2))) 1)))))))
 
+;; Plant an indexed read so the compiler retains the added .rodata section and its relocation.
+(def- check-view-table ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((scratch (cat dir "/view-audit"))
+         (src (cat scratch ".als"))
+         (why "build_fs_leaf_obj: non-empty data/rodata/bss section refused: .rodata")
+         (plant "(const-bytes audit_table \"shipped leaf audit\")\n(def ampk_audit_table ((i i64)) -> i64 (return (at audit_table i)))\n")
+         (_write (write-file src (cat plant (read-file "ext/ml_mobile/leaves/ampk_view_leaf_s.als"))))
+         (obj (cat scratch "/ampk_view_s.o"))
+         (r (sh/exec-cmd (list "make" "-o" "build/alien" "-o" "build/alien-run" "-o" "build/alien-ir-verify"
+                               obj (cat "MLM_BUILD=" scratch) (cat "MLM_VIEW_SRC=" src)) "")))
+    (if (and (fx= (at r 0) 2) (s/contains (at r 2) why)
+             (not (sh/file-p obj)))
+      (progn (print (cat "[PASS] shipped const-bytes audit (ampk_view_s): " why)) 0)
+      (progn (print-err (cat "[FAIL] shipped const-bytes audit (ampk_view_s): " (at r 1) (at r 2))) 1))))
+
+;; Exercise the archive's view-object rule under the native test prerequisites.
+(def- check-shipping-audit ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((host (sh/exec-cmd (list "uname" "-s") "")))
+    (cond
+      ((not (fx= (at host 0) 0)) (progn (print-err "[FAIL] shipped const-bytes audit: uname failed") 1))
+      ((not (equal (s/trim (at host 1)) "Linux"))
+       (progn (print "[SKIP] shipped const-bytes audit: requires Linux") 0))
+      ((not (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "command -v make") "") 0) 0))
+       (progn (print "[SKIP] shipped const-bytes audit: make not found on PATH") 0))
+      (t (check-view-table dir)))))
+
 ;; Build the verification-only contracts just as strictly as the runtime and benchmark modules.
 (def- run-pure ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((lib-mods (append (with-suffix (walk-dirs (list "lib/ml_mobile")) ".aln")
-                           (flat-modules)))
+  (let* ((lib-mods (with-suffix (walk-dirs (list "lib/ml_mobile")) ".aln"))
          (bench-mods (keep-bench-pure (with-suffix (walk-dirs (list "bench/ml_mobile")) ".aln"))))
-    (fx+ (fx+ (check-proc-leaf-audit dir) (verify-typed-leaves dir))
+    (fx+ (fx+ (check-shipping-audit dir) (check-proc-leaf-audit dir))
+      (fx+ (verify-typed-leaves dir)
       (pure-loop (append lib-mods (append (list "bench/verify/ml_mobile/verify_quant.aln"
                                               "bench/verify/ml_mobile/verify_layout.aln"
                                               "bench/verify/ml_mobile/verify_control.aln"
                                               "bench/verify/ml_mobile/verify_plan.aln"
-                                              "bench/verify/ml_mobile/verify_vision.aln") bench-mods)) dir 0))))
+                                              "bench/verify/ml_mobile/verify_vision.aln") bench-mods)) dir 0)))))
 
 ;; Keep pure bench/ml_mobile/bench_*.aln library modules.
 (def- keep-bench-pure ((paths (list str))) -> (list str)
@@ -278,27 +300,35 @@
 (def- verify-typed-leaves ((dir str)) -> i64 (!io !exec)
   (let ((srcs (list "open_fits" "open_proc" "open_layout" "open_wasm"
                     "metal_meta_leaf" "metal_e3" "metal_apple_e3" "host_e3"
-                    "math_e10" "sample" "scalar" "ops_speech" "xxh64_e11" "jni")))
+                    "math_e10" "vision_e10" "sample" "scalar" "ops_speech" "xxh64_e11" "jni"
+                    "view_leaf" "plan_leaf" "tokenize_view" "tok_e9" "whisper" "run" "ffi_state")))
     (verify-typed-loop dir srcs 0)))
 
 (def- verify-typed-loop ((dir str) (srcs (list str)) (fails i64)) -> i64 (!io !exec)
   (if (null srcs) fails
     (let* ((name (car srcs))
-           (src (cat (if (equal name "metal_apple_e3") "ext/ml_mobile/metal/" "ext/ml_mobile/") "ampk_" name "_s.als"))
+           (src (cat (cond
+                        ((equal name "metal_apple_e3") "ext/ml_mobile/metal/")
+                        ((member name (list "view_leaf" "plan_leaf" "tokenize_view" "tok_e9" "vision_e10"))
+                         "ext/ml_mobile/leaves/")
+                        (t "ext/ml_mobile/")) "ampk_" name "_s.als"))
            (out (cat dir "/" name ".o"))
-           (fp (member name (list "math_e10" "sample" "ops_speech")))
+           (fp (member name (list "math_e10" "vision_e10" "sample" "ops_speech" "whisper")))
            (r (cond
                 ((equal name "jni")
                  (verify-jni-targets src out (list "x86-64-none" "aarch64-none" "aarch64-apple-none")))
                 ((equal name "scalar")
                  (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" "x86-64-none" out) ""))
-                ((or fp (equal name "xxh64_e11") (equal name "open_wasm"))
+                ((equal name "ffi_state")
+                 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" "x86-64-none" out) ""))
+                ((or fp (member name (list "xxh64_e11" "open_wasm" "tok_e9" "tokenize_view" "run")))
                  (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir"
                                            "--target" (if (equal name "open_wasm") "wasm32-none" "x86-64-none")
                                            "--file" src "--out-obj" out)
                                       (if fp (list "--allow-fp-simd") nil)) ""))
-                (t (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                                      "--src" src "--visibility" "hidden" "--out" out) "")))))
+                (t (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                              "--file" src "--visibility" "hidden" "--out" out)
+                                      (if (member name (list "view_leaf" "plan_leaf")) (list "--optimize-size") nil)) "")))))
       (if (fx= (at r 0) 0)
         (progn (print (cat "[PASS] Typed Alien-S build " src)) (verify-typed-loop dir (cdr srcs) fails))
         (progn (print-err (cat "[FAIL] Typed Alien-S build " src ": " (at r 2)))
@@ -309,24 +339,15 @@
   (if (null mods)
     fails
     (let* ((m (car mods))
-           (wt (if (equal m "lib/ml_mobile_mods/ml_mobile_tok_native.aln") "xa-mlm-tok-e9-src" nil))
-           (fp (if (equal m "lib/ml_mobile_mods/ml_mobile_vision_native.aln") "xa-mlm-vision-e10-src" nil))
            (caps (cond
-                   ((or wt fp) "strict-unpriv")
                    ((or (equal m "lib/ml_mobile/rt.aln") (equal m "lib/ml_mobile/rt_native.aln")) "ffi")
                    ((or (equal m "lib/ml_mobile/pack_io_common.aln")
                         (equal m "lib/ml_mobile/gguf_pack_io.aln")
                         (equal m "lib/ml_mobile/whisper_pack_io.aln")) "fs,fs-ro")
                    (t "none")))
            (out (cat dir (cat "/" (cat (sh/basename m) ".o"))))
-           (r (cond
-                (wt (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "x86-64-none" "--hidden" "-Os"
-                                       "--verify-ir" "--file" m "--quoted-def" wt "--out-obj" out) ""))
-                (fp (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" "x86-64-none"
-                                       "--hidden" "-Os" "--verify-ir" "--file" m "--quoted-def" fp
-                                       "--out-obj" out) ""))
-                (t (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" caps
-                                      "--file" m "--lib" "--out-obj" out) "")))))
+           (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" caps
+                                 "--file" m "--lib" "--out-obj" out) "")))
       (if (fx= (at r 0) 0)
         (progn (print (cat "[PASS] strict build (" (cat caps (cat ") " m)))) (pure-loop (cdr mods) dir fails))
         (progn (print-err (cat "[FAIL] strict build " (cat m (cat ": " (at r 2))))) (pure-loop (cdr mods) dir (fx+ fails 1)))))))
@@ -335,12 +356,11 @@
 (def- alien-sources ((paths (list str))) -> (list str)
   (append (with-suffix paths ".aln") (with-suffix paths ".als")))
 
-;; Run alien-fmt --check on both dialects, including flat modules.
+;; Run alien-fmt --check on both dialects.
 (def- run-fmt () -> i64 (!io !fs-ro !exec !try)
   (if (not (sh/exec-p "build/alien-fmt"))
     (progn (print "[SKIP] alien-fmt --check: build/alien-fmt not found") 0)
-    (let* ((files (append (alien-sources (walk-dirs (owned-dirs)))
-                          (with-suffix (flat-modules) ".aln")))
+    (let* ((files (alien-sources (walk-dirs (owned-dirs))))
            (r (sh/exec-cmd (cons "build/alien-fmt" (cons "--check" files)) "")))
       (if (fx= (at r 0) 0)
         (progn (print (cat "[PASS] alien-fmt --check: " (cat (str (len files)) " owned .aln and .als files"))) 0)
@@ -608,8 +628,7 @@
 ;; failure count.
 (def- run-size () -> i64 (!io !fs-ro !try)
   (let* ((canary-fails (size-canaries))
-         (files (append (with-suffix (flat-modules) ".aln")
-                        (walk-dirs (owned-dirs))))
+         (files (walk-dirs (owned-dirs)))
          (srcs (append (alien-sources files)
                        (with-suffix files ".c") (with-suffix files ".h")
                        (with-suffix files ".m") (with-suffix files ".cpp") (with-suffix files ".metal")))
