@@ -1,0 +1,234 @@
+;;; Compare the native Alien-S, C, and optional Rust exports in one process.
+;;; Fixture setup, parity and sampling stay here. A native leaf measures each sample.
+
+(import str :as s)
+
+(extern-c c-symbol "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-alloc "malloc" ((bytes u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-atoi "atoi" ((arg c-str)) -> i32)
+(extern-c c-format "strfromd" ((buf c-ptr) (size u64) (fmt c-str) (value f64)) -> i32)
+
+;; Match the native fixture contract, including eight exponent descriptors at the end.
+(def- fixture-size () -> i64 2896)
+
+;; Allocate fixture memory outside every timed region.
+(def- mem ((size i64)) -> int !ffi
+  (let ((p (c-alloc size)))
+    (if (= p 0) (error "harness: malloc failed") p)))
+
+;; Set up the five 512-byte buffers, including the late mismatch and late needle.
+(def- fill ((p int) (i i64)) -> int !ffi
+  (if (fx= i 512)
+    (progn
+      (ffi-write-u8 p 255 127) (ffi-write-u8 p 767 128) (ffi-write-u8 p 1279 127)
+      (ffi-write-u8 p 1789 254) p)
+    (let ((v (fxand (fx+ (fx* i 37) 11) 255)))
+      (ffi-write-u8 p i v)
+      (ffi-write-u8 p (fx+ i 512) v)
+      (ffi-write-u8 p (fx+ i 1024) v)
+      (ffi-write-u8 p (fx+ i 1536) (fx+ 32 (fxmod i 90)))
+      (ffi-write-u8 p (fx+ i 2048) (fxand (fx+ (fx* i 131) 7) 255))
+      (fill p (fx+ i 1)))))
+
+;; Write a NUL-terminated fixture, including the original terminator when its logical length includes it.
+(def- copy-case ((p int) (raw str)) -> int !ffi
+  (ffi-write-bytes p (len raw) raw)
+  (ffi-write-u8 p (len raw) 0)
+  p)
+
+;; Write two 16-byte ordering fixtures with a mismatch at the high bit of byte seven.
+(def- fill-high ((p int) (i i64)) -> i64 !ffi
+  (if (fx= i 16) 0
+    (progn
+      (ffi-write-u8 p i (if (fx= i 7) 127 (fx+ i 1)))
+      (ffi-write-u8 p (fx+ 17 i) (if (fx= i 7) 128 (fx+ i 1)))
+      (fill-high p (fx+ i 1)))))
+
+;; Exponent fixture slots begin at 2624, with one 32-byte slot per case.
+;; The native sample loop reads the trailing size and position pairs.
+(def- write-exp-specs ((p int) (i i64) (sizes (list i64)) (positions (list i64))) -> i64 !ffi
+  (if (null sizes) 0
+    (progn
+      (ffi-write-u8 p i (car sizes))
+      (ffi-write-u8 p (fx+ i 1) (car positions))
+      (write-exp-specs p (fx+ i 2) (cdr sizes) (cdr positions)))))
+
+;; Populate the parity fixtures and the exponent batch used by the native loop.
+(def- setup-cases ((p int)) -> i64 !ffi
+  (fill-high (+ p 2560) 0)
+  (copy-case (+ p 2594) "123456789")
+  (copy-case (+ p 2604) "noexp")
+  (copy-case (+ p 2624) "1.23e-308")
+  (copy-case (+ p 2656) "9.87E+12345")
+  (copy-case (+ p 2688) "42e0")
+  (copy-case (+ p 2720) "3.14159e-42xyz")
+  (copy-case (+ p 2752) "1e+1000000000000000")
+  (copy-case (+ p 2784) "7.5E-9")
+  (copy-case (+ p 2816) "0.001e+77")
+  (copy-case (+ p 2848) "12345.6789E-19")
+  (write-exp-specs p 2880 '(9 11 4 14 19 6 9 14) '(4 4 2 7 1 3 5 10)))
+
+;; Use the native C-ABI signatures for the untimed parity cases.
+(defmacro apply-cmp (f a la b lb) `(call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) ,f ,a ,la ,b ,lb))
+(defmacro apply-find (f p n i b) `(call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) ,f ,p ,n ,i ,b))
+(defmacro apply-exp (f p n i) `(call-c-fn (c-fn (c-ptr i64 i64) -> i64) ,f ,p ,n ,i))
+(defmacro apply-crc (f p n) `(call-c-fn (c-fn (c-ptr i64) -> i64) ,f ,p ,n))
+
+;; Resolve kernel or sample symbols once. The runner supplies Rust only when linked.
+(def- arms ((name str) (rust bool)) -> (vec int) !ffi
+  (let ((a (c-symbol 0 (cat "as_" name))) (c (c-symbol 0 (cat "c_" name)))
+        (r (if rust (c-symbol 0 (cat "rs_" name)) 0)))
+    (if (or (= a 0) (= c 0) (and rust (= r 0)))
+      (error (cat "harness: missing export for " name))
+      (vec a c r))))
+
+;; Abort before timing any workload if a result fails the expected-value or rival check.
+(def- parity-fail ((name str)) -> bool !io
+  (print-err (cat "PARITY FAIL " name))
+  nil)
+
+;; Compare the rivals for one ordering fixture, retaining the per-case diagnostics.
+(def- cmp-case ((fs (vec int)) (i i64) (a int) (la i64) (b int) (lb i64)) -> bool (!ffi !io)
+  (let* ((av (apply-cmp (at fs 0) a la b lb))
+         (cv (apply-cmp (at fs 1) a la b lb))
+         (rp (at fs 2))
+         (rv (if (= rp 0) av (apply-cmp rp a la b lb))))
+    (if (= av cv) nil (print-err (cat "PARITY FAIL cmp_bytes case " (str i) ": as=" (str av) " c=" (str cv))))
+    (if (= av rv) nil (print-err (cat "PARITY FAIL cmp_bytes case " (str i) ": as=" (str av) " rs=" (str rv))))
+    (and (= av cv) (= av rv))))
+
+;; Check unsigned ordering, short lengths, prefix ties, and the late mismatch.
+(def- check-cmp ((fs (vec int)) (p int)) -> bool (!ffi !io)
+  (let* ((f (at fs 0)) (b (+ p 512)) (hi-a (+ p 2560)) (hi-b (+ p 2577))
+         (ok0 (cmp-case fs 0 p 0 b 0)) (ok1 (cmp-case fs 1 p 1 b 1))
+         (ok2 (cmp-case fs 2 p 4 b 4)) (ok3 (cmp-case fs 3 p 7 b 7))
+         (ok4 (cmp-case fs 4 p 256 b 256)) (ok5 (cmp-case fs 5 hi-a 16 hi-b 16))
+         (ok6 (cmp-case fs 6 hi-b 16 hi-a 16)) (ok7 (cmp-case fs 7 p 15 p 16))
+         (ok8 (cmp-case fs 8 p 64 p 63))
+         (want (and (= (apply-cmp f p 256 b 256) -1) (= (apply-cmp f hi-a 16 hi-b 16) -1))))
+    (if want nil (print-err "PARITY FAIL cmp_bytes expected -1 on unsigned 0x7f < 0x80"))
+    (and ok0 ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 want)))
+
+;; Check equal buffers over the original lengths, then test a flip and unequal lengths.
+(def- check-eq ((f int) (a int) (b int) (same int) (sizes (list i64))) -> bool !ffi
+  (if (null sizes)
+    (and (= (apply-cmp f a 256 b 256) 0) (= (apply-cmp f a 255 same 256) 0))
+    (and (= (apply-cmp f a (car sizes) same (car sizes)) 1) (check-eq f a b same (cdr sizes)))))
+
+;; Check hits, misses, edge starts, and invalid byte targets.
+(def- check-find ((f int) (p int)) -> bool !ffi
+  (and (= (apply-find f p 256 0 254) 253)
+       (= (apply-find f p 256 -5 254) 253)
+       (= (apply-find f p 256 7 254) 253)
+       (= (apply-find f p 256 250 254) 253)
+       (= (apply-find f p 256 253 254) 253)
+       (= (apply-find f p 256 254 254) -1)
+       (= (apply-find f p 256 0 255) -1)
+       (= (apply-find f p 256 0 256) -1)))
+
+;; Compare all timed exponent cases, with per-case expected-value diagnostics on Alien-S.
+(def- check-exp ((f int) (p int) (i i64) (want (list int)) (alien bool)) -> bool (!ffi !io)
+  (if (null want)
+    (let ((bad (+ p 2604)))
+      (and (= (apply-exp f bad 5 0) 0) (= (apply-exp f bad 5 -1) 0) (= (apply-exp f bad 5 5) 0)))
+    (let* ((spec (fx+ 2880 (fx* i 2)))
+           (v (apply-exp f (+ p 2624 (fx* i 32)) (ffi-read-u8 p spec) (ffi-read-u8 p (fx+ spec 1))))
+           (ok (= v (car want))))
+      (if (and alien (not ok))
+        (print-err (cat "PARITY FAIL scan_dec_exp case " (str i) ": got=" (str v) " want=" (str (car want))))
+        nil)
+      (let ((remaining (check-exp f p (fx+ i 1) (cdr want) alien)))
+        (and ok remaining)))))
+
+;; Check the Castagnoli vector and compare the two arbitrary-prefix CRCs to Alien-S.
+(def- check-crc ((f int) (ref int) (p int)) -> bool !ffi
+  (let ((check (+ p 2594)) (buf (+ p 2048)))
+    (and (= (apply-crc f check 0) 0) (= (apply-crc f check 9) 3808858755)
+         (= (apply-crc f buf 64) (apply-crc ref buf 64))
+         (= (apply-crc f buf 256) (apply-crc ref buf 256)))))
+
+;; Check one workload on every linked arm, including Alien-S.
+(def- check-arms ((kind i64) (fs (vec int)) (p int) (arm i64)) -> bool (!ffi !io)
+  (if (fx= arm 3) t
+    (let ((f (at fs arm)))
+      (and (or (= f 0)
+               (cond
+                 ((fx= kind 1) (check-eq f p (+ p 512) (+ p 1024) '(0 1 2 3 4 5 7 8 9 15 16 64 256)))
+                 ((fx= kind 2) (check-find f (+ p 1536)))
+                 ((fx= kind 3) (check-exp f p 0 '(-308 12345 0 -42 1000000000000000 -9 77 -19) (fx= arm 0)))
+                 (t (check-crc f (at fs 0) p))))
+           (check-arms kind fs p (fx+ arm 1))))))
+
+;; Pass one sample to the native loop and convert its elapsed nanoseconds to ns/call.
+(def- trial ((f int) (p int) (ts int) (n i64)) -> f64 !ffi
+  (let ((ns (call-c-fn (c-fn (c-ptr i64 i64 c-ptr) -> i64) f p (fixture-size) n ts)))
+    (if (fx< ns 0)
+      (error "harness: clock_gettime failed")
+      (f64/ (f64 ns) (f64 n)))))
+
+;; Rotate the first arm each round and collect samples for the selected arm.
+(def- round-samples ((fs (vec int)) (p int) (ts int) (n i64) (r i64) (k i64) (samples (vec (list f64))))
+    -> (vec (list f64)) !ffi
+  (if (fx= k 3) samples
+    (let* ((arm (fxmod (fx+ r k) 3)) (f (at fs arm)))
+      (round-samples fs p ts n r (fx+ k 1)
+        (if (= f 0) samples (vec-set samples arm (cons (trial f p ts n) (at samples arm))))))))
+
+;; Repeat the interleaved schedule with unchanged workloads.
+(def- trials ((fs (vec int)) (p int) (ts int) (n i64) (rounds i64) (r i64) (samples (vec (list f64))))
+    -> (vec (list f64)) !ffi
+  (if (fx= r rounds) samples
+    (trials fs p ts n rounds (fx+ r 1) (round-samples fs p ts n r 0 samples))))
+
+;; Format the median of the best three, or the fastest when fewer than three rounds ran.
+(def- summary ((samples (list f64)) (rounds i64) (buf int)) -> str !ffi
+  (if (null samples) "-1.000"
+    (let* ((x (nth (if (fx>= rounds 3) 1 0) (s/sort-f64s samples)))
+           (n (c-format buf 64 "%.3f" x)))
+      (if (or (fx< n 0) (fx>= n 64))
+        (error "harness: cannot format latency")
+        (or (ffi-read-cstr buf 64) (error "harness: missing formatted latency"))))))
+
+;; Warm every enabled arm and print the exact BENCH row shape.
+(def- run-bench ((name str) (fs (vec int)) (p int) (ts int) (rounds i64) (n i64)) -> bool (!io !ffi)
+  (trial (at fs 0) p ts (fx/ n 8))
+  (trial (at fs 1) p ts (fx/ n 8))
+  (if (= (at fs 2) 0) 0.0 (trial (at fs 2) p ts (fx/ n 8)))
+  (let ((rs (trials fs p ts n rounds 0 (vec nil nil nil))) (buf (+ ts 24)))
+    (print (cat "BENCH " name " " (summary (at rs 0) rounds buf) " " (summary (at rs 1) rounds buf) " " (summary (at rs 2) rounds buf)))))
+
+;; Verify each kernel and resolve its native sample loops before emitting samples.
+(def- prepare ((names (list str)) (p int) (rust bool) (kind i64) (acc (list (vec int)))) -> (list (vec int)) (!io !ffi)
+  (if (null names) (reverse acc)
+    (let ((fs (arms (car names) rust)))
+      (if (if (fx= kind 0) (check-cmp fs p) (check-arms kind fs p 0))
+        (prepare (cdr names) p rust (fx+ kind 1) (cons (arms (cat "bench_" (car names)) rust) acc))
+        (progn (if (fx= kind 0) nil (parity-fail (car names))) nil)))))
+
+;; Benchmark with exactly the original per-workload call counts.
+(def- run-all ((names (list str)) (fs (list (vec int))) (p int) (ts int) (rounds i64) (counts (list i64)))
+    -> i64 (!io !ffi)
+  (if (null names) 0
+    (progn
+      (run-bench (car names) (car fs) p ts rounds (car counts))
+      (run-all (cdr names) (cdr fs) p ts rounds (cdr counts)))))
+
+;; Keep direct invocations at the original 1..64 round bounds.
+(def- parse-rounds ((args (list str)) (n i64)) -> i64 !ffi
+  (cond ((or (null args) (null (cdr args))) (cond ((fx< n 1) 1) ((fx> n 64) 64) (t n)))
+        ((equal (car args) "--rounds") (parse-rounds (cdr (cdr args)) (c-atoi (nth 1 args))))
+        (t (parse-rounds (cdr args) n))))
+
+;; Own the fixtures and run all checks before timing any arm.
+(def main () -> i64 (!io !ffi)
+  (let* ((args (cdr (sys-argv))) (rounds (parse-rounds args 9))
+         (p (mem (fixture-size))) (ts (mem 88))
+         (names '("cmp_bytes" "eq_bytes" "find_byte" "scan_dec_exp" "crc32c_sw"))
+         (_ (fill p 0)) (_ (setup-cases p))
+         (fs (prepare names p (if (member "--rust" args) t nil) 0 nil))
+         (rc (if (null fs) 1
+               (progn (print "PARITY 5/5 PASS")
+                      (run-all names fs p ts rounds '(1200000 1200000 1000000 3000000 18000))))))
+    (c-free ts) (c-free p)
+    rc))
