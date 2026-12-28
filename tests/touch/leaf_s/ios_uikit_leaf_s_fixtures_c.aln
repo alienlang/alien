@@ -149,17 +149,16 @@
                       "static void captionMask(AMUIKitNode *n, int mask) { n->_ps[AM_PROP_A11Y_TRAITS] = mask;\n"
                       visibility "\n}\n"))
            (a (s/replace-all body "[v isKindOfClass:UIControl.class]" "v.control"))
-           (b (s/replace-all a "n->_role ?:" "n->_role ? n->_role :"))
-           (c (s/replace-all b "name.length" "(name && *name)"))
+           (c (s/replace-all a "name.length" "(name && *name)"))
            (d (s/replace-all c "PS_VAL(n," "PS_VAL(n->_ps,"))
            (e (s/replace-all d "PS_HAS(n," "PS_HAS(n->_ps,"))
            (f (s/replace-all e "." "->")))
       (cat
         "#define AMUIKitNode AccessibleNode\n"
         "typedef int BOOL; typedef const char NSString; typedef uint64_t UIAccessibilityTraits;\n"
-        "enum { UIAccessibilityTraitStaticText=1, UIAccessibilityTraitButton=2, UIAccessibilityTraitLink=4,\n"
+        "enum { UIAccessibilityTraitNone=0, UIAccessibilityTraitStaticText=1, UIAccessibilityTraitButton=2, UIAccessibilityTraitLink=4,\n"
         " UIAccessibilityTraitImage=8, UIAccessibilityTraitHeader=16, UIAccessibilityTraitSearchField=32,\n"
-        " UIAccessibilityTraitNotEnabled=64, UIAccessibilityTraitSelected=128 };\n"
+        " UIAccessibilityTraitNotEnabled=64, UIAccessibilityTraitSelected=128, UIAccessibilityTraitUpdatesFrequently=1024 };\n"
         "typedef struct { int control, enabled, accessibilityElementsHidden, isAccessibilityElement;\n"
         " uint64_t accessibilityTraits;\n"
         " const char *text, *accessibilityLabel, *computed; int hides, suffixes; } UIView, UIControl, UILabel;\n"
@@ -167,7 +166,8 @@
         "  int kind, isIcon, refreshControl, _hostBase; uint32_t _ps[33], _handlers[19], _bindings;\n"
         "  UIView *view, *nativeHostedView; AMUIKitNode *parent;\n"
         "  struct { int count; AMUIKitNode *firstObject; } children;\n"
-        "  const char *_label, *_hostLabel, *_appliedLabel; uint64_t _role, _intrinsic, _nested, _weight;\n};\n"
+        "  const char *_source, *_label, *_hostLabel, *_appliedLabel; uint16_t _sourceProp;"
+        " uint8_t _role; uint64_t _intrinsic, _nested, _weight;\n};\n"
         (s/replace-all f "children->" "children.")
         (hosted-label-c hosted)
         (group-cases) (held-cases) (dispose-cases) (hosted-cases) (accessibility-cases) "#undef AMUIKitNode\n")))
@@ -245,7 +245,7 @@
       "    for (int j=0; j<5; ++j) CHK(!star[j].view->isAccessibilityElement, 402);\n"
       "    labelNode(card, \"Venue\"); CHK(!card->view->isAccessibilityElement && v->isAccessibilityElement, 403);\n"
       "    labelNode(row, \"\"); CHK(!v->isAccessibilityElement && card->view->isAccessibilityElement, 404);\n"
-      "    labelNode(row, \"Rated 5 of 5\"); row->_role = 16; syncAccessibility(row);\n"
+      "    labelNode(row, \"Rated 5 of 5\"); row->_role = 3; syncAccessibility(row);\n"
       "    CHK(v->isAccessibilityElement && v->accessibilityTraits == 16, 405);\n"
       "    /* Labelled photo and icon, text, button, field, switch, list and native view, direct or in a box. */\n"
       "    const int in[] = {AM_VIEW_IMAGE, AM_VIEW_IMAGE, AM_VIEW_TEXT, AM_VIEW_BUTTON, AM_VIEW_TEXT_FIELD,\n"
@@ -401,7 +401,7 @@
       "    }\n"
       "    if (tree>=2) {\n"
       "      CHK(!v->accessibilityLabel && title->view->isAccessibilityElement, 375);\n"
-      "      p->_role=2; syncAccessibility(p); CHK(!v->isAccessibilityElement, 376);\n"
+      "      p->_role=1; syncAccessibility(p); CHK(!v->isAccessibilityElement, 376);\n"
       "      p->_label=\"Open\"; syncAccessibility(p); CHK(v->isAccessibilityElement, 377);\n"
       "      tapBinding(title,8); CHK(!v->isAccessibilityElement && (uint32_t)p->_nested == 1, 378);\n"
       "      tapBinding(title,0); CHK(v->isAccessibilityElement && !(uint32_t)p->_nested, 379);\n"
@@ -683,13 +683,11 @@
   ;; Kill host-model mistakes independently of mutations to the leaf source.
   (def uikit-write-host-mutants () -> (list (vec str))
     (list (vec "tap without UIKit route" "364" "ev != AM_EV_TAP || gb > 0" "ev != AM_EV_TAP || gb >= 0")
-          (vec "implicit tap keeps static text" "365" "if (role) base &=" "if (n->_role) base &=")
           (vec "hidden chip caption" "372" "!child->view->accessibilityElementsHidden" "1")
           (vec "child weight accumulates" "379" "n->parent->_nested += weight - n->_weight;"
                "n->parent->_nested += weight;")
           (vec "ancestor misses a stop" "406" "if (weight == n->_weight) break;"
                "if ((uint32_t)weight == (uint32_t)n->_weight) break;")
-          (vec "passive text blocks the caption" "368" "!(uint32_t)n->_nested" "!n->_nested")
           (vec "hosted own label not saved" "426" "if (op == 3) {" "if (op == 4) {")
           (vec "hosted computed label frozen" "427" "stored || !sameName(now, hostName(hv)) ? now : NULL" "now")
           (vec "hosted label equal to its text lost" "427" "stored || !sameName(now, hostName(hv)) ? now : NULL"

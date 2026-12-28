@@ -1,0 +1,318 @@
+;;; Compare the UIKit accessibility leaves with the former host policy and exercise their live host call sites.
+
+(module helpers.ios_uikit_accessibility_cases
+  (import str :as s)
+  (import ios_leaf_s_common)
+  (import ios_uikit_leaf_s_fixtures_c :as ufxc)
+  (export host-order reuse-wired accessibility-source a11y-policy-checks a11y-leaf-mutants a11y-host-mutants)
+
+  ;; Match ordered statements inside one production method, not a similarly named helper or another event path.
+  (def host-order ((body str) (parts (list str)) (pos i64)) -> bool
+    (or (null parts)
+        (let ((i (string-find body (car parts) pos)))
+          (and (fx>= i 0) (host-order body (cdr parts) (fx+ i (len (car parts))))))))
+
+  ;; Extract only property writes that do not need UIKit's target/action and recognizer machinery.
+  (def accessibility-source ((m str)) -> str
+    (cat (ufxc/accessibility-checks
+      (c-fn-body m "static void syncAccessibility(")
+      (c-span (c-fn-body m "static int ui_bind(") "int64_t gb = am_uikit_s_bind(" "  if (gb == 1)")
+      (c-span (c-fn-body m "static int ui_str(") "lb.text = x;" "\n    }")
+      (c-span (c-fn-body m "static int ui_i32(") "syncAccessibility(n);\n    if (n.kind == AM_VIEW_TEXT &&" "\n  }")
+      (hosted-source m)) (image-source m) (a11y-image-checks) (a11y-host-checks)) )
+
+  ;; The placeholder and image branches of ui_str, from the first check to the icon flag, as one function on a node.
+  ;; It starts at the end of the text field branch, so a changed check still reaches the assertions.
+  ;; Only the drawing and load-cancel calls are replaced, so property routing and the leaf flags are the shipped lines.
+  (def- image-source ((m str)) -> str
+    (let* ((body (c-fn-body m "static int ui_str("))
+           (src (cat (c-span body "    ((UITextField *)n.view).placeholder = x;" "    UIImageView *iv")
+                     (c-span body "    n.isIcon = (r & 7) == 1;" "    UIViewContentMode mode")))
+           (z (s/replace-all src "    ((UITextField *)n.view).placeholder = x;\n" "  if (0) {}\n"))
+           (a (s/replace-all z (cat "    if (!((UIImageView *)n.view).image)\n"
+                                    "      showPlaceholder(vc, n, (UIImageView *)n.view);\n") ""))
+           (b (s/replace-all a "    uint64_t reqGen = cancelImageLoad(vc, n);\n" ""))
+           (c (s/replace-all b "n.imagePlaceholder" "placeholderName"))
+           (d (s/replace-all (s/replace-all c "PS_VAL(n," "PS_VAL(n->_ps,") "PS_HAS(n," "PS_HAS(n->_ps,")))
+      (cat "static const char *placeholderName;\n"
+           "bool am_ios_valid_image_uri(const uint8_t *b, size_t n) { return img_valid(b, (int)n, 1); }\n"
+           "static int imageAsset(AccessibleNode *n, uint16_t p, const char *x) {\n"
+           "  const uint8_t *b = (const uint8_t *)x;\n  int64_t bl = (int64_t)strlen(x);\n"
+           (s/replace-all (s/replace-all d "n.isIcon" "n->isIcon") "n.kind" "n->kind")
+           "  }\n  return AM_OK;\n}\n")))
+
+  ;; nameHosted, then the label, mount, config and teardown statements that call it, as functions on one node.
+  (def- hosted-source ((m str)) -> str
+    (let ((str-body (c-fn-body m "static int ui_str(")))
+      (cat (c-span m "static NSString *heldLabel(" "\n") "\n" (c-fn-body m "static void nameHosted(") "\n}\n"
+           "static void labelNode(AMUIKitNode *n, const char *x) {\n"
+           (c-span str-body "    n->_label = x.length" "\n  } else if (p == AM_PROP_A11Y_ROLE)")
+           "\n}\nstatic void mountHosted(AMUIKitNode *n, UIView *hv) {\n"
+           (c-span m "  if (!hv) return;\n  hv.frame" "\n}")
+           "\n}\nstatic void updateNode(AMUIKitNode *n) {\n"
+           (c-span str-body "    nameHosted(n, nil);" "\n  }\n  return AM_OK;")
+           "\n}\nstatic void unmountHosted(AMUIKitNode *n) {\n  UIView *hv = n.nativeHostedView;\n"
+           (c-span (c-fn-body m "static void destroyNativeHostedView(") "  nameHosted(n, nil);"
+                   "\n  [hv removeFromSuperview];")
+           "\n}\nstatic void disposeHosted(void) {\n"
+           (c-span (c-fn-body m "- (void)dealloc {") "  AMUIKitNode *n;" "  node_map_dispose(&_nodes);")
+           "}\n")))
+
+  ;; The hosted view takes the node label only after it is mounted, returns its own label before the update and destroy
+  ;; blocks run, and a throwing update still tears the view down. A host that goes away returns every label before its
+  ;; node map, on the main thread and through a block that holds the view, the read flag and two strings, never the
+  ;; host or a node. The label held now is read the way the applied one was: UIView's getter alone, or the view's.
+  (def- hosted-label-wired ((m str)) -> bool
+    (and (s/contains m (cat "static NSString *storedLabel(UIView *v) {\n  SEL get = @selector(accessibilityLabel);\n"
+                            "  return ((id (*)(id, SEL))[UIView instanceMethodForSelector:get])(v, get);\n}\n"))
+         (s/contains m "stored = hv ? storedLabel(hv) : nil,")
+         (s/contains m (cat "static NSString *heldLabel(UIView *hv, BOOL base) { "
+                            "return base ? storedLabel(hv) : hv.accessibilityLabel; }\n"))
+         (s/contains m (cat "    BOOL base = n->_hostBase;\n"
+                            "    NSString *applied = n->_appliedLabel, *own = n->_hostLabel;\n"
+                            "    if (applied) onMain(^{\n      if ([applied isEqual:heldLabel(hv, base)]) "
+                            "hv.accessibilityLabel = own;\n    });\n  }\n  node_map_dispose(&_nodes);\n}\n@end"))
+         (host-order (c-fn-body m "static void nameHosted(")
+                     (list "[n->_appliedLabel isEqual:heldLabel(hv, n->_hostBase)]" "? [now copy] : nil;"
+                           "n->_hostBase = op & 2 && storedLabel(hv);" "? [heldLabel(hv, n->_hostBase) copy] : nil;") 0)
+         (host-order (c-fn-body m "static void mountNativeHostedViewIfReady(")
+                     (list "f.createBlock(" "if (!hv) return;" "[n.view addSubview:hv];" "n.nativeHostedView = hv;"
+                           "nameHosted(n, n->_label);") 0)
+         (host-order (c-fn-body m "static void destroyNativeHostedView(")
+                     (list "UIView *hv = n.nativeHostedView;" "if (!hv) return;" "nameHosted(n, nil);"
+                           "n.nativeHostedView = nil;" "n.nativeMounted = NO;" "f.destroyBlock(hv);"
+                           "[hv removeFromSuperview];") 0)
+         (host-order (c-fn-body m "static int ui_str(")
+                     (list "n->_label = x.length ? x : nil;" "syncAccessibility(n);" "nameHosted(n, n->_label);"
+                           "n.nativeConfig = x;" "if (!f.updateBlock) return AM_OK;" "nameHosted(n, nil);" "@try {"
+                           "f.updateBlock(n.nativeHostedView, x);" "nameHosted(n, n->_label);"
+                           "destroyNativeHostedView(vc, n);") 0)))
+
+  ;; Verify both teardown paths, a reset before pooling (ios_view_pool_cases.aln checks what it resets), and checkout/role/child transitions that restore accessibility.
+  (def reuse-wired ((m str)) -> bool
+    (and (host-order (c-fn-body m "static void detachNode(")
+                     (list "if (vc->_pendingFocus == n) vc->_pendingFocus = nil;" "UITextField *)v).delegate = nil;"
+                           "UIScrollView *)v).delegate = nil;" "if (v.isFirstResponder) [v resignFirstResponder];"
+                           "objc_setAssociatedObject(v, &nodeIdKey, nil" "[v removeFromSuperview];") 0)
+         (s/contains (c-fn-body m "static int ui_reset(") "detachNode(v, n);")
+         (host-order (c-fn-body m "static int ui_destroy(")
+                     (list "detachNode(v, n);" "resetPooledView(n.view, pool);" "[pl addObject:n.view];") 0)
+         (host-order (c-fn-body m "static int ui_create(")
+                     (list "popPooled(" "UIAccessibilityTraitStaticText" "UIAccessibilityTraitImage"
+                           "syncAccessibility(n);") 0)
+         (host-order (c-fn-body m "static int ui_insert(")
+                     (list "b.parent = a;" "a->_nested += b->_weight;" "syncAccessibility(a);") 0)
+         (host-order (c-fn-body m "static int ui_remove(")
+                     (list "a->_nested -= b->_weight;" "syncAccessibility(a);" "b.parent = nil;") 0)
+         ;; The leaf never reads traits[0], so pin the whole positional table here. t_a11y_host exercises
+         ;; every entry the leaf does read through the shipped syncAccessibility body.
+         (s/contains (c-fn-body m "static void syncAccessibility(")
+                     (cat "  const int64_t traits[] = {UIAccessibilityTraitNone, UIAccessibilityTraitButton, "
+                          "UIAccessibilityTraitImage,\n      UIAccessibilityTraitHeader, UIAccessibilityTraitLink, "
+                          "UIAccessibilityTraitStaticText,\n      UIAccessibilityTraitUpdatesFrequently, "
+                          "UIAccessibilityTraitSearchField,\n      UIAccessibilityTraitNotEnabled, "
+                          "UIAccessibilityTraitSelected};\n"))
+         (host-order (c-fn-body m "static void syncAccessibility(")
+                     (list "n = n.parent" "am_uikit_s_a11y_project(n->_intrinsic, n->_role, n->_bindings, mask, traits,"
+                           "PS_HAS(n, AM_PROP_ENABLED) && !PS_VAL(n, AM_PROP_ENABLED)" "((UIControl *)v).enabled"
+                           "am_uikit_s_a11y_caption(n.children.count, n->_nested, n->_bindings)"
+                           "((UILabel *)child.view).text" "n.isIcon && !n->_role ? 1 : 2" "am_uikit_s_element("
+                           "plan & 1;" "v.accessibilityLabel = (plan & 1) && name.length"
+                           "uint64_t weight = plan >> 1;" "if (weight == n->_weight) break;"
+                           "if (n.parent) n.parent->_nested += weight - n->_weight;" "n->_weight = weight;") 0)
+         (hosted-label-wired m)
+         (host-order (c-fn-body m "static int ui_str(")
+                     (list "n->_label = x.length ? x : nil;" "syncAccessibility(n);" "n->_role = 0;"
+                           "n->_role = (uint8_t)am_uikit_s_a11y_role(b, bl);" "syncAccessibility(n);") 0)
+         (host-order (c-fn-body m "static int ui_i32(")
+                     (list "p == AM_PROP_FOCUSED && x && PS_VAL(n, AM_PROP_FOCUSED)" "am_uikit_s_prop_state("
+                           "else v.userInteractionEnabled = b;\n    syncAccessibility(n);"
+                           "focusIfDesired(vc, n, NO);" "focusIfDesired(vc, n, YES);"
+                           "op == AM_PROP_A11Y_TRAITS) {" "syncAccessibility(n);") 0)
+         (host-order (c-fn-body m "static int ui_bind(")
+                     (list "if (hd && (ev != AM_EV_TAP || gb > 0)) n->_bindings |= 1U << ev;"
+                           "else n->_bindings &= ~(1U << ev);"
+                           "syncAccessibility(n);" "if (gb == 5) focusIfDesired(vc, n, NO);") 0)
+         (s/contains m "textFieldDidBeginEditing:(UITextField *)field { (void)field; _pendingFocus = nil; }")
+         (s/contains (c-fn-body m "- (void)viewDidAppear:") "focusIfDesired(self, _pendingFocus, NO);")))
+
+
+  ;; Check the original trait replacement against every subset of the nine SDK traits and one unknown bit.
+  ;; The SDK masks are deliberately shuffled, with one in bit 63, to catch narrowed or assumed native values.
+  (def a11y-policy-checks () -> str
+    (cat
+      "static int t_a11y_policy(void) {\n"
+      "  const int64_t sdk[] = {0, 1LL<<43, 1LL<<2, 1LL<<51, 1LL<<12, INT64_MIN, 1LL<<31,\n"
+      "                         1LL<<4, 1LL<<47, 1LL<<19};\n"
+      "  uint64_t roles = sdk[1] | sdk[2] | sdk[3] | sdk[4] | sdk[5] | sdk[7];\n"
+      "  for (unsigned bits = 0; bits < 1024; ++bits) {\n"
+      "    uint64_t base = bits & 512U ? 1ULL<<61 : 0;\n"
+      "    for (int i = 1; i <= 9; ++i) if (bits & (1U << (i - 1))) base |= (uint64_t)sdk[i];\n"
+      "    for (int row = 0; row < 8; ++row) for (int bindings = 0; bindings < 8; bindings += 2)\n"
+      "      for (int mask = 0; mask < 8; ++mask) for (int disabled = 0; disabled < 2; ++disabled) {\n"
+      "        uint64_t role = row ? (uint64_t)sdk[row] : bindings & 4 ? (uint64_t)sdk[1] : 0;\n"
+      "        uint64_t want = base;\n"
+      "        if (role) want = (want & ~roles) | role;\n"
+      "        if (disabled) want |= (uint64_t)sdk[8];\n"
+      "        if (mask & 1) want |= (uint64_t)sdk[3];\n"
+      "        if (mask & 2) want |= (uint64_t)sdk[9];\n"
+      "        CHK((uint64_t)am_uikit_s_a11y_project((int64_t)base, row, bindings, mask, sdk, disabled) == want, 451);\n"
+      "      }\n"
+      "  }\n"
+      "  CHK(am_uikit_s_a11y_project(sdk[5], -1, 4, 0, sdk, 0) == sdk[1] &&\n"
+      "      am_uikit_s_a11y_project(sdk[5], 8, 0, 0, sdk, 0) == sdk[5], 451);\n"
+      "  CHK(am_uikit_s_a11y_project(INT64_MIN, 1, 4, 3, NULL, 1) == INT64_MIN &&\n"
+      "      am_uikit_s_a11y_project(512, 0, 0, 0, NULL, 0) == 512 &&\n"
+      "      am_uikit_s_a11y_project(0, -1, 4, 3, NULL, 1) == 0, 458);\n"
+      "  const int64_t nested[] = {0, 1, 2, 0xffffffff, 1LL<<31, 1LL<<32, (1LL<<32) + 1, INT64_MIN, INT64_MAX, -1};\n"
+      "  for (int children = 0; children < 5; ++children) for (unsigned i = 0; i < 10; ++i)\n"
+      "    for (int bindings = 0; bindings < 8; bindings += 2) {\n"
+      "      int want = (bindings & 4) && !(uint32_t)nested[i] && children == 1;\n"
+      "      CHK(am_uikit_s_a11y_caption(children, nested[i], bindings) == want, 452);\n"
+      "    }\n"
+      "  for (int bit = 0; bit < 64; ++bit) {\n"
+      "    uint64_t one = 1ULL << bit;\n"
+      "    CHK(am_uikit_s_a11y_caption(1, (int64_t)one, 4) == (bit >= 32), 452);\n"
+      "    CHK(am_uikit_s_a11y_caption(1, (int64_t)(one | (1ULL<<32)), 4) == (bit >= 32), 452);\n"
+      "  }\n"
+      "  out_s(\"[OK] UIKit accessibility policy: 524621 differential cases\\n\");\n"
+      "  return 0;\n}\n"))
+
+  ;; A tapped box takes its caption from a text child only: UIImageView has no text, so the C view holds a decoy there.
+  ;; A labelled photo is a stop of its own, and the same node as a labelled icon joins the tapped box around it.
+  ;; The photo arrives as an asset and then as a URI, and a box ignores both. An empty URI is refused on an icon,
+  ;; which keeps its name, and a placeholder name changes neither the icon nor its source.
+  (def- a11y-image-checks () -> str
+    (cat
+      "static int t_a11y_image(void) {\n"
+      "  for (int icon = 0; icon < 2; ++icon) {\n"
+      "    UIView v = {0}, iv = {.text = \"Not a caption\"};\n"
+      "    AccessibleNode box = {.kind = AM_VIEW_BOX, .view = &v};\n"
+      "    AccessibleNode image = {.kind = AM_VIEW_IMAGE, .view = &iv, .isIcon = icon};\n"
+      "    syncAccessibility(&image); attachChild(&box, &image); tapBinding(&box, 7);\n"
+      "    CHK(box._bindings == 4 && !box._nested && !iv.isAccessibilityElement, 459);\n"
+      "    CHK(!v.isAccessibilityElement && !v.accessibilityLabel, 459);\n"
+      "  }\n"
+      "  UIView v = {0}, iv = {0};\n"
+      "  AccessibleNode box = {.kind = AM_VIEW_BOX, .view = &v, ._label = \"Open\"};\n"
+      "  AccessibleNode image = {.kind = AM_VIEW_IMAGE, .view = &iv, ._label = \"Star\"};\n"
+      "  syncAccessibility(&image); attachChild(&box, &image); tapBinding(&box, 7);\n"
+      "  for (int turn = 0; turn < 4; ++turn) {\n"
+      "    int icon = turn & 1;\n"
+      "    uint16_t p = turn == 2 ? AM_PROP_IMAGE_URI : AM_PROP_ASSET_ID;\n"
+      "    const char *x = icon ? \"icon:star\" : turn ? \"bundle://photo_1\" : \"photo_1\";\n"
+      "    CHK(imageAsset(&image, p, x) == AM_OK && image.isIcon == icon, 460);\n"
+      "    CHK(image._source == x && image._sourceProp == p && !placeholderName, 460);\n"
+      "    CHK(imageAsset(&box, p, \"icon:star\") == AM_OK && !box.isIcon, 460);\n"
+      "    CHK(image._weight == (icon ? 1ULL << 32 : 1) && box._nested == image._weight, 460);\n"
+      "    CHK(iv.isAccessibilityElement && iv.accessibilityLabel == image._label, 460);\n"
+      "    CHK(v.isAccessibilityElement == icon && v.accessibilityLabel == box._label, 460);\n"
+      "  }\n"
+      "  const char *was = image._source;\n"
+      "  CHK(imageAsset(&image, AM_PROP_IMAGE_URI, \"\") == AM_OK && image.isIcon && image._source == was, 461);\n"
+      "  CHK(image._sourceProp == AM_PROP_ASSET_ID && image._weight == 1ULL << 32, 461);\n"
+      "  CHK(imageAsset(&image, AM_PROP_IMAGE_PLACEHOLDER, \"photo_2\") == AM_OK && placeholderName, 462);\n"
+      "  CHK(image.isIcon && image._source == was, 462);\n"
+      "  return 0;\n}\n"))
+
+  ;; Feed the shipped syncAccessibility body real transitions, with UIKit accessors replaced by C properties.
+  ;; A clean intrinsic base identifies each role slot in the host table on its own, because an intrinsic base
+  ;; holding every trait would mask a swap between a replaceable trait and one that survives a role override.
+  (def- a11y-host-checks () -> str
+    (cat
+      "static int t_a11y_host(void) {\n"
+      "  UIView v = {0}, caption = {.text = \"From child\"};\n"
+      "  AccessibleNode child = {.kind = AM_VIEW_TEXT, .view = &caption};\n"
+      "  AccessibleNode n = {.view = &v, ._intrinsic = UIAccessibilityTraitStaticText,\n"
+      "                      .children = {.count = 1, .firstObject = &child}, ._bindings = 4};\n"
+      "  n._ps[AM_PROP_A11Y_TRAITS] = 1;\n"
+      "  for (int control = 0; control < 2; ++control) for (int enabled = 0; enabled < 2; ++enabled)\n"
+      "    for (int prop = 0; prop < 3; ++prop) {\n"
+      "      v.control = control; v.enabled = enabled;\n"
+      "      n._ps[0] = prop ? 1U << (AM_PROP_ENABLED - 1) : 0;\n"
+      "      n._ps[AM_PROP_ENABLED] = prop == 2;\n"
+      "      syncAccessibility(&n);\n"
+      "      uint64_t want = UIAccessibilityTraitButton | UIAccessibilityTraitHeader;\n"
+      "      if (prop == 1 || (control && !enabled)) want |= UIAccessibilityTraitNotEnabled;\n"
+      "      CHK(v.accessibilityTraits == want && v.isAccessibilityElement && v.accessibilityLabel == caption.text, 453);\n"
+      "    }\n"
+      "  n._label = \"Explicit\";\n"
+      "  syncAccessibility(&n);\n"
+      "  CHK(v.isAccessibilityElement && v.accessibilityLabel == n._label, 454);\n"
+      "  const uint64_t role_traits[] = {UIAccessibilityTraitNone, UIAccessibilityTraitButton,\n"
+      "      UIAccessibilityTraitImage, UIAccessibilityTraitHeader, UIAccessibilityTraitLink,\n"
+      "      UIAccessibilityTraitStaticText, UIAccessibilityTraitUpdatesFrequently, UIAccessibilityTraitSearchField};\n"
+      "  for (int role = 0; role < 8; ++role) {\n"
+      "    UIView x = {0};\n"
+      "    AccessibleNode m = {.view = &x, ._intrinsic = 512, ._role = (uint8_t)role};\n"
+      "    syncAccessibility(&m);\n"
+      "    CHK(x.accessibilityTraits == (512U | role_traits[role]), 455);\n"
+      "    m._intrinsic = 512 | UIAccessibilityTraitImage | UIAccessibilityTraitUpdatesFrequently;\n"
+      "    syncAccessibility(&m);\n"
+      "    CHK(x.accessibilityTraits == (512U | UIAccessibilityTraitUpdatesFrequently |\n"
+      "        (role ? role_traits[role] : UIAccessibilityTraitImage)), 456);\n"
+      "  }\n"
+      "  for (int mask = 0; mask < 4; ++mask) for (int disabled = 0; disabled < 2; ++disabled) {\n"
+      "    UIView x = {0};\n"
+      "    AccessibleNode m = {.view = &x, ._intrinsic = 512};\n"
+      "    m._ps[AM_PROP_A11Y_TRAITS] = (uint32_t)mask;\n"
+      "    if (disabled) m._ps[0] = 1U << (AM_PROP_ENABLED - 1);\n"
+      "    syncAccessibility(&m);\n"
+      "    uint64_t want = 512 | (mask & 1 ? UIAccessibilityTraitHeader : 0) |\n"
+      "        (mask & 2 ? UIAccessibilityTraitSelected : 0) | (disabled ? UIAccessibilityTraitNotEnabled : 0);\n"
+      "    CHK(x.accessibilityTraits == want, 457);\n"
+      "  }\n"
+      "  return t_a11y_image();\n}\n"))
+
+  ;; Compile each planted policy change and require its own failing assertion.
+  (def a11y-leaf-mutants () -> (list (vec str))
+    (list (vec "implicit tap keeps static text" "365" "(if (!= role 0)\n      (let ((replaceable"
+               "(if (!= row 0)\n      (let ((replaceable")
+          (vec "explicit role loses to tap" "366" "(if (!= row 0) (ptr-load-i64 ui row)"
+               "(if (and (!= row 0) (= (bit-and bindings 4) 0)) (ptr-load-i64 ui row)")
+          (vec "disabled trait dropped" "453" "(bit-or base (ptr-load-i64 ui 8))" "base")
+          (vec "progress trait stripped" "456" "(bit-or replaceable (ptr-load-i64 ui 7))"
+               "(bit-or replaceable (bit-or (ptr-load-i64 ui 7) (ptr-load-i64 ui 6)))")
+          (vec "passive text blocks the caption" "368" "(= (bit-and nested 4294967295) 0) (!= (bit-and bindings 4) 0)"
+               "(= nested 0) (!= (bit-and bindings 4) 0)")
+          (vec "two children can supply one caption" "452" "(and (= children 1) (= (bit-and nested 4294967295) 0)"
+               "(and (>= children 1) (<= children 2) (= (bit-and nested 4294967295) 0)")
+          (vec "caption nested mask narrowed to bit 0" "452"
+               "(and (= children 1) (= (bit-and nested 4294967295) 0)"
+               "(and (= children 1) (= (bit-and nested 1) 0)")
+          (vec "caption nested mask drops bit 31" "452"
+               "(and (= children 1) (= (bit-and nested 4294967295) 0)"
+               "(and (= children 1) (= (bit-and nested 2147483647) 0)")))
+
+  ;; Corrupt the production-call inputs or bypass the explicit-label check in the transported host body.
+  (def a11y-host-mutants () -> (list (vec str))
+    (list (vec "host loses the role row" "366" "n->_intrinsic, n->_role, n->_bindings, mask, traits,"
+               "n->_intrinsic, 0, n->_bindings, mask, traits,")
+          (vec "host loses the enabled prop" "453" "(PS_HAS(n->_ps, AM_PROP_ENABLED) && !PS_VAL(n->_ps, AM_PROP_ENABLED))"
+               "0")
+          (vec "host overwrites the explicit label" "454" "if (!name && am_uikit_s_a11y_caption("
+               "if (am_uikit_s_a11y_caption(")
+          (vec "host captions a box from its image" "459" "child->kind == AM_VIEW_TEXT && !child->view" "!child->view")
+          (vec "host keeps a photo stop on an icon" "460" "    if (n->_label) syncAccessibility(n);\n" "")
+          (vec "host image branch takes only a URI" "460" "(p == AM_PROP_ASSET_ID || p == AM_PROP_IMAGE_URI) &&"
+               "(p == AM_PROP_IMAGE_URI) &&")
+          (vec "host image branch takes only an asset" "460" "(p == AM_PROP_ASSET_ID || p == AM_PROP_IMAGE_URI) &&"
+               "(p == AM_PROP_ASSET_ID) &&")
+          (vec "host image branch takes any view" "460" "p == AM_PROP_IMAGE_URI) && n->kind == AM_VIEW_IMAGE)"
+               "p == AM_PROP_IMAGE_URI))")
+          (vec "host placeholder branch takes a URI" "460" "else if (p == AM_PROP_IMAGE_PLACEHOLDER &&"
+               "else if ((p == AM_PROP_IMAGE_PLACEHOLDER || p == AM_PROP_IMAGE_URI) &&")
+          (vec "host reads an asset as a URI" "460" "BOOL uri = p == AM_PROP_IMAGE_URI;"
+               "BOOL uri = p == AM_PROP_ASSET_ID;")
+          (vec "host applies a refused picture name" "461" "    if (r <= 0)\n      return AM_OK;\n" "")
+          (vec "host table swaps image and progress" "456"
+               (cat "UIAccessibilityTraitImage,\n      UIAccessibilityTraitHeader, UIAccessibilityTraitLink, "
+                    "UIAccessibilityTraitStaticText,\n      UIAccessibilityTraitUpdatesFrequently,")
+               (cat "UIAccessibilityTraitUpdatesFrequently,\n      UIAccessibilityTraitHeader, "
+                    "UIAccessibilityTraitLink, UIAccessibilityTraitStaticText,\n      UIAccessibilityTraitImage,"))
+          (vec "host table swaps text and search" "455"
+               "UIAccessibilityTraitStaticText,\n      UIAccessibilityTraitUpdatesFrequently, UIAccessibilityTraitSearchField,"
+               "UIAccessibilityTraitSearchField,\n      UIAccessibilityTraitUpdatesFrequently, UIAccessibilityTraitStaticText,")
+          (vec "host table drops selected" "457"
+               "UIAccessibilityTraitNotEnabled, UIAccessibilityTraitSelected};"
+               "UIAccessibilityTraitNotEnabled, UIAccessibilityTraitNone};"))))

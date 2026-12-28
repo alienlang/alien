@@ -395,6 +395,27 @@
       ((!= mode 0) (set! t0 (bit-and t0 (bit-xor sel -1)))))
     (return t0)))
 
+;; Compose traits from an explicit role (or the implicit tap role), preserving unrelated intrinsic traits.
+;; ui[0..7] maps am_uikit_s_a11y_role rows to UIKit SDK trait values, followed by disabled and selected.
+(def am_uikit_s_a11y_project ((base i64) (role_row i64) (bindings i64) (mask i64) (ui (ptr i64)) (disabled i64)) -> i64
+  (if (ptr-null? ui) (return base))
+  (let* ((row i64 (if (u< role_row 8) role_row 0))
+         (button i64 (ptr-load-i64 ui 1))
+         (header i64 (ptr-load-i64 ui 3))
+         (role i64 (if (!= row 0) (ptr-load-i64 ui row) (if (!= (bit-and bindings 4) 0) button 0))))
+    (if (!= role 0)
+      (let ((replaceable i64 (bit-or button (bit-or header (ptr-load-i64 ui 2)))))
+        (set! replaceable (bit-or replaceable (bit-or (ptr-load-i64 ui 4) (ptr-load-i64 ui 5))))
+        (set! replaceable (bit-or replaceable (ptr-load-i64 ui 7)))
+        (set! base (bit-or role (bit-and base (bit-xor replaceable -1))))))
+    (if (!= disabled 0) (set! base (bit-or base (ptr-load-i64 ui 8))))
+    (return (call-leaf am_uikit_s_a11y_traits base mask header (ptr-load-i64 ui 9) 0))))
+
+;; A tappable node without an explicit label can look for a caption in its only child. Passive descendants
+;; (the upper word of nested) are allowed, but independent VoiceOver stops in the low word prevent grouping.
+(def am_uikit_s_a11y_caption ((children i64) (nested i64) (bindings i64)) -> i64
+  (return (if (and (= children 1) (= (bit-and nested 4294967295) 0) (!= (bit-and bindings 4) 0)) 1 0)))
+
 ;; Raw deep-link `absoluteString` split: requires the "https://" prefix and none of ?#%@:\ after it. Returns the
 ;; first '/' offset (host = [8, off)), the length when there is no path, or -1 to reject.
 (def am_uikit_s_deep_link ((r (slice u8))) -> i64

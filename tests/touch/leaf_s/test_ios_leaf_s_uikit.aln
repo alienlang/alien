@@ -38,11 +38,12 @@
 (import ios_uikit_leaf_s_fixtures_c :as ufxc)
 (import ios_uikit_leaf_s_fixtures_d :as ufxd)
 (import ios_uikit_leaf_s_sheet :as sheet)
+(import helpers.ios_uikit_accessibility_cases)
 (import ios_view_pool_cases :as pool)
 (import ios_leaf_s_common)
 (import ios_mock_leaf_common :as mockleaf)
 
-;; Return the 63 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
+;; Return the 65 expected `am_uikit_s_*` leaf names of `ext/touch/ios/am_uikit_leaf_s.aln` (AMUIKitHost.m kernels).
 (def- expected-uikit-names () -> (list str)
   (list "am_uikit_s_q4"
         "am_uikit_s_weight_idx" "am_uikit_s_rgba_dark" "am_uikit_s_img_magic_ok" "am_uikit_s_utf8_clamp"
@@ -50,7 +51,8 @@
         "am_uikit_s_dismiss" "am_uikit_s_nav_plan" "am_uikit_s_element" "am_uikit_s_host_label"
         "am_uikit_s_chrome_bits" "am_uikit_s_amef_next" "am_uikit_s_measure_pack"
         "am_uikit_s_photo_key" "am_uikit_s_ui_enum" "am_uikit_s_text_rev" "am_uikit_s_a11y_role"
-        "am_uikit_s_a11y_traits" "am_uikit_s_deep_link" "am_uikit_s_pres_layout" "am_uikit_s_chrome_frame_v2"
+        "am_uikit_s_a11y_traits" "am_uikit_s_a11y_project" "am_uikit_s_a11y_caption"
+        "am_uikit_s_deep_link" "am_uikit_s_pres_layout" "am_uikit_s_chrome_frame_v2"
         "am_uikit_s_hero_geom" "am_uikit_s_img_cost" "am_uikit_s_q4_vec"
         "am_uikit_s_scroll_sample" "am_uikit_s_rgba_unit" "am_uikit_s_chrome_style" "am_uikit_s_anim_out"
         "am_uikit_s_kind_bits_v2" "am_uikit_s_img_gate" "am_uikit_s_prop_state" "am_uikit_s_anim_slot"
@@ -716,14 +718,14 @@
     "  if (r == 0) r = t_w13t(BYTE_ITERS);\n"
     "  if (r == 0) r = t_write_plan();\n"
     "  if (r == 0) r = t_controls();\n"
-    "#ifdef AM_HOSTED_ABI\n  if (r == 0) r = t_accessibility();\n#endif\n"
+    "#ifdef AM_HOSTED_ABI\n  if (r == 0) r = t_accessibility();\n  if (r == 0) r = t_a11y_host();\n#endif\n  if (r == 0) r = t_a11y_policy();\n"
     "  if (r != 0) return r;\n"
     "#ifdef HAVE_FMA_REF\n"
     "  out_s(\"[INFO] uikit_leaf_s rgba_dark: FMA-contracted luma differs on \");\n"
     "  out_i(g_fma_diff);\n"
     "  out_s(\" knife-edge colors (|luma - 0.28| <= 1 ulp)\\n\");\n"
     "#endif\n"
-    "  out_s(\"[PASS] uikit_leaf_s parity (63 leaves, UIKit parity and effects)\\n\");\n"
+    "  out_s(\"[PASS] uikit_leaf_s parity (65 leaves, UIKit parity and effects)\\n\");\n"
     "  return 0;\n"
     "}\n"))
 
@@ -842,41 +844,15 @@
                 (list 0 "" "")
                 (sh/exec-cmd (append (list cxx "-std=c++20" "-x" "c++") (append base (list tu))) ""))))
     (cond
-      ((not (and (fx= (len rp) 29) (fx= (len up) 63)))
-       (progn (print-err (cat "[FAIL] expected 29 + 63 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
+      ((not (and (fx= (len rp) 29) (fx= (len up) 65)))
+       (progn (print-err (cat "[FAIL] expected 29 + 65 declarations, got " (str (len rp)) " + " (str (len up)))) -1))
       ((not (fx= miss 0))
        (progn (print-err (cat "[FAIL] leaf header: " (str miss) " prototype mismatch(es) in am_ios_leaf_s.h")) -1))
       ((not (and (fx= (at r99 0) 0) (fx= (at r11 0) 0) (fx= (at rxx 0) 0)))
        (progn (print-err (cat "[FAIL] leaf header redeclaration:\n" (at r99 2) (at r11 2) (at rxx 2))) -1))
-      (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (29 reconciler + 63 UIKit, "
+      (t (progn (print (cat "[OK] test_ios_leaf_s --emit-header == am_ios_leaf_s.h (29 reconciler + 65 UIKit, "
                             (if (null cxx) "C99/C11)" "C99/C11/C++20)")))
                 (if (null cxx) (progn (print "[SKIP] C++20 header: clang++ not found") 1) 0))))))
-
-;; Extract only property writes that do not need UIKit's target/action and recognizer machinery.
-(def- accessibility-source ((m str)) -> str
-  (ufxc/accessibility-checks
-    (c-fn-body m "static void syncAccessibility(")
-    (c-span (c-fn-body m "static int ui_bind(") "int64_t gb = am_uikit_s_bind(" "  if (gb == 1)")
-    (c-span (c-fn-body m "static int ui_str(") "lb.text = x;" "\n    }")
-    (c-span (c-fn-body m "static int ui_i32(") "syncAccessibility(n);\n    if (n.kind == AM_VIEW_TEXT &&" "\n  }")
-    (hosted-source m)))
-
-;; nameHosted, then the label, mount, config and teardown statements that call it, as functions on one node.
-(def- hosted-source ((m str)) -> str
-  (let ((str-body (c-fn-body m "static int ui_str(")))
-    (cat (c-span m "static NSString *heldLabel(" "\n") "\n" (c-fn-body m "static void nameHosted(") "\n}\n"
-         "static void labelNode(AMUIKitNode *n, const char *x) {\n"
-         (c-span str-body "    n->_label = x.length" "\n  } else if (p == AM_PROP_A11Y_ROLE)")
-         "\n}\nstatic void mountHosted(AMUIKitNode *n, UIView *hv) {\n"
-         (c-span m "  if (!hv) return;\n  hv.frame" "\n}")
-         "\n}\nstatic void updateNode(AMUIKitNode *n) {\n"
-         (c-span str-body "    nameHosted(n, nil);" "\n  }\n  return AM_OK;")
-         "\n}\nstatic void unmountHosted(AMUIKitNode *n) {\n  UIView *hv = n.nativeHostedView;\n"
-         (c-span (c-fn-body m "static void destroyNativeHostedView(") "  nameHosted(n, nil);"
-                 "\n  [hv removeFromSuperview];")
-         "\n}\nstatic void disposeHosted(void) {\n"
-         (c-span (c-fn-body m "- (void)dealloc {") "  AMUIKitNode *n;" "  node_map_dispose(&_nodes);")
-         "}\n")))
 
 ;; Assemble the am_uikit_s_* parity driver for a prelude (hosted or freestanding).
 (def- uikit-drv-src ((prelude str) (accessibility str)) -> str
@@ -887,7 +863,7 @@
        (ufxd/uikit-drv-ref-18) (ufxb/uikit-drv-ref-19) (ufxb/uikit-drv-ref-20) (ufxb/uikit-drv-ref-21)
        (ufxb/uikit-drv-ref-22) (ufxb/uikit-drv-ref-23) (ufxb/uikit-drv-ref-24)
        (ufxb/uikit-drv-ref-25) (ufxb/uikit-drv-ref-26) (ufxc/uikit-drv-ref-27) (ufxc/uikit-drv-ref-28)
-       (ufxc/uikit-write-checks) (ufxc/uikit-control-checks) (uikit-effects-checks) accessibility
+       (ufxc/uikit-write-checks) (ufxc/uikit-control-checks) (uikit-effects-checks) (a11y-policy-checks) accessibility
        (uikit-drv-chk-1) (uikit-drv-chk-2) (uikit-drv-chk-3) (uikit-drv-chk-4) (ufx/uikit-drv-chk-5)
        (ufx/uikit-drv-chk-6) (ufx/uikit-drv-chk-7) (ufx/uikit-drv-chk-8) (ufx/uikit-drv-chk-9) (ufxd/uikit-drv-chk-10)
        (ufxd/uikit-drv-chk-11) (ufxd/uikit-drv-chk-12) (ufxd/uikit-drv-chk-13) (ufxd/uikit-drv-chk-14)
@@ -987,13 +963,13 @@
                                           (append (ufxb/uikit-w13j-mutants)
                                                     (append (ufxb/uikit-w13n-mutants)
                                                             (append (ufxc/uikit-w13t-mutants)
-                                                                    (ufxc/uikit-write-mutants))))) t 0 0) 0)) -1)
+                                                                    (append (ufxc/uikit-write-mutants) (a11y-leaf-mutants)))))) t 0 0) 0)) -1)
       ((fx= (uikit-host-mutant-loop cc wd inc (read-file (sh/path-join wd "uikit_drv_lite.c"))
                                     (append (ufxb/uikit-host-mutant-specs)
                                             (append (ufxb/uikit-w13j-host-mutants)
                                                     (append (ufxb/uikit-w13n-host-mutants)
                                                             (append (ufxc/uikit-w13t-host-mutants)
-                                                                    (ufxc/uikit-write-host-mutants))))) 0 0)
+                                                                    (append (ufxc/uikit-write-host-mutants) (a11y-host-mutants)))))) 0 0)
             0)
        st)
       (t -1))))
@@ -1216,12 +1192,6 @@
          (s/contains m "NSString *key = off ? [x substringFromIndex:off] : x;") (not (s/contains m "S(s + off"))
          (s/contains m "applyCachedPhoto(iv, k, YES, YES)"))))
 
-;; Match ordered statements inside one production method, not a similarly named helper or another event path.
-(def- host-order ((body str) (parts (list str)) (pos i64)) -> bool
-  (or (null parts)
-      (let ((i (string-find body (car parts) pos)))
-        (and (fx>= i 0) (host-order body (cdr parts) (fx+ i (len (car parts))))))))
-
 ;; Check ownership and event wiring even on Linux without the Apple SDK.
 (def- effects-wired ((m str)) -> bool
   (let ((drain (c-fn-body m "- (void)dispatchCommittedEffects {"))
@@ -1257,77 +1227,6 @@
                      (list "am_ios_host_send_text_change(" "if (rc == AM_OK)" "[self dispatchCommittedEffects];"
                            "if (N(self, n.nodeId) != n) return;") 0))))
 
-;; The hosted view takes the node label only after it is mounted, returns its own label before the update and destroy
-;; blocks run, and a throwing update still tears the view down. A host that goes away returns every label before its
-;; node map, on the main thread and through a block that holds the view, the read flag and two strings, never the
-;; host or a node. The label held now is read the way the applied one was: UIView's getter alone, or the view's.
-(def- hosted-label-wired ((m str)) -> bool
-  (and (s/contains m (cat "static NSString *storedLabel(UIView *v) {\n  SEL get = @selector(accessibilityLabel);\n"
-                          "  return ((id (*)(id, SEL))[UIView instanceMethodForSelector:get])(v, get);\n}\n"))
-       (s/contains m "stored = hv ? storedLabel(hv) : nil,")
-       (s/contains m (cat "static NSString *heldLabel(UIView *hv, BOOL base) { "
-                          "return base ? storedLabel(hv) : hv.accessibilityLabel; }\n"))
-       (s/contains m (cat "    BOOL base = n->_hostBase;\n"
-                          "    NSString *applied = n->_appliedLabel, *own = n->_hostLabel;\n"
-                          "    if (applied) onMain(^{\n      if ([applied isEqual:heldLabel(hv, base)]) "
-                          "hv.accessibilityLabel = own;\n    });\n  }\n  node_map_dispose(&_nodes);\n}\n@end"))
-       (host-order (c-fn-body m "static void nameHosted(")
-                   (list "[n->_appliedLabel isEqual:heldLabel(hv, n->_hostBase)]" "? [now copy] : nil;"
-                         "n->_hostBase = op & 2 && storedLabel(hv);" "? [heldLabel(hv, n->_hostBase) copy] : nil;") 0)
-       (host-order (c-fn-body m "static void mountNativeHostedViewIfReady(")
-                   (list "f.createBlock(" "if (!hv) return;" "[n.view addSubview:hv];" "n.nativeHostedView = hv;"
-                         "nameHosted(n, n->_label);") 0)
-       (host-order (c-fn-body m "static void destroyNativeHostedView(")
-                   (list "UIView *hv = n.nativeHostedView;" "if (!hv) return;" "nameHosted(n, nil);"
-                         "n.nativeHostedView = nil;" "n.nativeMounted = NO;" "f.destroyBlock(hv);"
-                         "[hv removeFromSuperview];") 0)
-       (host-order (c-fn-body m "static int ui_str(")
-                   (list "n->_label = x.length ? x : nil;" "syncAccessibility(n);" "nameHosted(n, n->_label);"
-                         "n.nativeConfig = x;" "if (!f.updateBlock) return AM_OK;" "nameHosted(n, nil);" "@try {"
-                         "f.updateBlock(n.nativeHostedView, x);" "nameHosted(n, n->_label);"
-                         "destroyNativeHostedView(vc, n);") 0)))
-
-;; Verify both teardown paths, a reset before pooling (ios_view_pool_cases.aln checks what it resets), and checkout/role/child transitions that restore accessibility.
-(def- reuse-wired ((m str)) -> bool
-  (and (host-order (c-fn-body m "static void detachNode(")
-                   (list "if (vc->_pendingFocus == n) vc->_pendingFocus = nil;" "UITextField *)v).delegate = nil;"
-                         "UIScrollView *)v).delegate = nil;" "if (v.isFirstResponder) [v resignFirstResponder];"
-                         "objc_setAssociatedObject(v, &nodeIdKey, nil" "[v removeFromSuperview];") 0)
-       (s/contains (c-fn-body m "static int ui_reset(") "detachNode(v, n);")
-       (host-order (c-fn-body m "static int ui_destroy(")
-                   (list "detachNode(v, n);" "resetPooledView(n.view, pool);" "[pl addObject:n.view];") 0)
-       (host-order (c-fn-body m "static int ui_create(")
-                   (list "popPooled(" "UIAccessibilityTraitStaticText" "UIAccessibilityTraitImage"
-                         "syncAccessibility(n);") 0)
-       (host-order (c-fn-body m "static int ui_insert(")
-                   (list "b.parent = a;" "a->_nested += b->_weight;" "syncAccessibility(a);") 0)
-       (host-order (c-fn-body m "static int ui_remove(")
-                   (list "a->_nested -= b->_weight;" "syncAccessibility(a);" "b.parent = nil;") 0)
-       (host-order (c-fn-body m "static void syncAccessibility(")
-                   (list "n = n.parent" "base = n->_intrinsic;" "if (role) base &= ~(UIAccessibilityTraitStaticText"
-                         "UIAccessibilityTraitButton" "UIAccessibilityTraitLink" "UIAccessibilityTraitImage"
-                         "UIAccessibilityTraitHeader" "UIAccessibilityTraitSearchField" "base |= role;"
-                         "PS_HAS(n, AM_PROP_ENABLED) && !PS_VAL(n, AM_PROP_ENABLED)" "UIAccessibilityTraitNotEnabled"
-                         "am_uikit_s_a11y_traits(base" "((UILabel *)child.view).text" "n.isIcon && !n->_role ? 1 : 2"
-                         "am_uikit_s_element(" "plan & 1;" "v.accessibilityLabel = (plan & 1) && name.length"
-                         "uint64_t weight = plan >> 1;" "if (weight == n->_weight) break;"
-                         "if (n.parent) n.parent->_nested += weight - n->_weight;" "n->_weight = weight;") 0)
-       (hosted-label-wired m)
-       (host-order (c-fn-body m "static int ui_str(")
-                   (list "n->_label = x.length ? x : nil;" "syncAccessibility(n);" "n->_role = 0;"
-                         "n->_role = rt[row];" "syncAccessibility(n);") 0)
-       (host-order (c-fn-body m "static int ui_i32(")
-                   (list "p == AM_PROP_FOCUSED && x && PS_VAL(n, AM_PROP_FOCUSED)" "am_uikit_s_prop_state("
-                         "else v.userInteractionEnabled = b;\n    syncAccessibility(n);"
-                         "focusIfDesired(vc, n, NO);" "focusIfDesired(vc, n, YES);"
-                         "op == AM_PROP_A11Y_TRAITS) {" "syncAccessibility(n);") 0)
-       (host-order (c-fn-body m "static int ui_bind(")
-                   (list "if (hd && (ev != AM_EV_TAP || gb > 0)) n->_bindings |= 1U << ev;"
-                         "else n->_bindings &= ~(1U << ev);"
-                         "syncAccessibility(n);" "if (gb == 5) focusIfDesired(vc, n, NO);") 0)
-       (s/contains m "textFieldDidBeginEditing:(UITextField *)field { (void)field; _pendingFocus = nil; }")
-       (s/contains (c-fn-body m "- (void)viewDidAppear:") "focusIfDesired(self, _pendingFocus, NO);")))
-
 ;; Pin ui_i32's input flags and focus dispatch, and require the deep-link allowlist before encoding absoluteString.
 (def- prop-route-pinned ((m str) (h str)) -> bool
   (and (s/contains m "if (!vc || !n || (!direct && vc->_pendingFocus != n)) return;")
@@ -1337,7 +1236,7 @@
        (s/contains m "am_uikit_s_prop_write(p, x, n.kind, n.chromeBits, ps | (ps == 2 && v.layer.animationKeys.count")
        (s/contains m "(n.isIcon ? 32 : 0) | (n->_handlers[AM_EV_TEXT_CHANGE] ? 64 : 0) |\n")
        (s/contains m "(n.chromeTinted ? 128 : 0) | (n.blurView ? 256 : 0));\n")
-       (s/contains m "int64_t row = am_uikit_s_a11y_role(b, bl);") (s/contains h "am_uikit_s_chrome_bits(b, bl);")
+       (s/contains m "n->_role = (uint8_t)am_uikit_s_a11y_role(b, bl);") (s/contains h "am_uikit_s_chrome_bits(b, bl);")
        (not (s/contains m "applyTextFieldFormProp")) (not (s/contains (cat m h) "NSData *rd = role"))))
 
 ;; True when every (file block) pin occurs exactly once in both the parity driver source `drv` and ios/<file>.
@@ -1497,7 +1396,7 @@
          (s0 (let ((a (amc-header-scan root))) (if (fx< a 0) -1 (sf-header-scan root))))
          (specs (ios-targets))
          (names (leaf-set (expected-uikit-names) (map)))
-         (s1 (if (or (fx< s0 0) (not (fx= (len names) 63))) -1 (leaf-targets alien src wd specs names t)))
+         (s1 (if (or (fx< s0 0) (not (fx= (len names) 65))) -1 (leaf-targets alien src wd specs names t)))
          (d2 (if (fx< s1 0) -1 (audit-targets wd "am_uikit_leaf_s_" specs 0)))
          (cc (or (find-tool "clang") (find-tool "gcc")))
          (s2 (cond ((fx< d2 0) -1)
@@ -1549,7 +1448,7 @@
           (cond
             ((fx< rc 0) 1)
             ((fx= rc 0)
-             (progn (print (cat "[PASS] test_ios_leaf_s_uikit (7 targets, 63 hidden, AMC + SF header scans,"
+             (progn (print (cat "[PASS] test_ios_leaf_s_uikit (7 targets, 65 hidden, AMC + SF header scans,"
                                 " header + hosted + qemu parity)"))
                     (print "TOUCH_IOS_LEAF_S_UIKIT_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s_uikit (7 targets; see [SKIP] lines above)")
