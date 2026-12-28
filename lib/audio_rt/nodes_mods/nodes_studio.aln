@@ -14,12 +14,16 @@
 
   (import ml.math_pure :as mp)
   (import audio_rt.ir :as ir)
+  (import audio_rt.nodes_macros :only (ir-builders f-x v-x stmts onto let-f let-v let-i st-f st-v st-i out splice))
+  (import audio_rt.nodes_fft :only (frame-program))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import audio_rt.nodes_dyn :as ndyn)
   (import audio_rt.nodes_spatial :as nsp)
+
+  (ir-builders)
 
   ;; Validate supported studio sample rate `sr in {44100, 48000, 96000}` and return suffix `"44k"`/`"48k"`/`"96k"`.
   (def- rate-tag ((sr i64)) -> str
@@ -34,46 +38,30 @@
 
   ;; Read ring `dl-rn` of `2^bits` samples at `wp + off - di`.
   (def- mod-tap ((dl-rn str) (bits i64) (off i64) (di str)) -> ir/Expr
-    (ir/XLoad (ir/TF32) dl-rn (ir/IMask bits (ir/IAdd (ir/IVar "wp") (ir/IAdd (ir/IConst off) (ir/IMulc -1 (ir/IVar di)))))))
+    (f-x (ld dl-rn (mask bits (+ "wp" (+ (ir/IConst off) (* -1 (ir/IVar di))))))))
 
   ;; Emit 2-tap convex linear fractional delay read, feedback write (`[-0.9, 0.9]`), and wet/dry mix for one channel.
   ;; The delay stays in `[1, cap - 1]`, so both taps are plain masked offsets behind the shared cursor `wp`.
-  (def- emit-mod-delay-chan ((fused bool) (dl-rn str) (in-port i64) (out-port i64) (cap i64)
-                             (lfo-var str) (pfx str)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-           (vd (cat pfx "_d")) (vdi (cat pfx "_di")) (bits (log2-cap cap 0))
-           (vfr (cat pfx "_fr")) (vomf (cat pfx "_omf")) (vt0 (cat pfx "_t0"))
-           (vt1 (cat pfx "_t1")) (vy (cat pfx "_y")) (vx (cat pfx "_x"))
-           (cap-m1 (f64 (fx- cap 1))))
-      (list
-        (ir/SLet vx f32 (fc/safe-f (ir/XIn in-port)))
-        (ir/SLet vd f32
-                 (fc/clamp-f (ir/XFBin (ir/FMul) f32
-                                    (fc/fmac-f32 fused (ir/XVar "depth_ms") (ir/XVar lfo-var) (ir/XVar "delay_ms"))
-                                    (ir/XVar "ms2s"))
-                          1.0 cap-m1 1.0))
-        (ir/SLet vdi i32 (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar vd)))
-        (ir/SLet vfr f32 (ir/XFBin (ir/FSub) f32 (ir/XVar vd) (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar vdi))))
-        (ir/SLet vomf f32 (ir/XFBin (ir/FSub) f32 (fc/kf32 1.0) (ir/XVar vfr)))
-        (ir/SLet vt0 f32 (mod-tap dl-rn bits cap vdi))
-        (ir/SLet vt1 f32 (mod-tap dl-rn bits (fx- cap 1) vdi))
-        (ir/SLet vy f32
-                 (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 (ir/XVar vfr) (fc/kf32 0.0))
-                             (ir/XVar vt0)
-                             (fc/fmac-f32 fused (ir/XVar vfr) (ir/XVar vt1)
-                                   (ir/XFBin (ir/FMul) f32 (ir/XVar vomf) (ir/XVar vt0)))))
-        (ir/SStore f32 dl-rn (ir/IMask bits (ir/IVar "wp")) (fc/safe-f (fc/fmac-f32 fused (ir/XVar "fb") (ir/XVar vy) (ir/XVar vx))))
-        (ir/SOut out-port (fc/safe-f (fc/fmac-f32 fused (ir/XVar "mix") (ir/XVar vy)
-                                        (ir/XFBin (ir/FMul) f32 (ir/XVar "om_mix") (ir/XVar vx))))))))
+  (def- emit-mod-delay-chan ((after (list ir/Stmt)) (fused bool) (dl-rn str) (port i64) (cap i64) (lfo-var str)
+                             (pfx str)) -> (list ir/Stmt)
+    (let* ((v (lambda ((nm str)) -> ir/Expr (ir/XVar (cat pfx nm)))) (bits (log2-cap cap 0)) (vdi (cat pfx "_di"))
+           (d (v "_d")) (fr (v "_fr")) (t0 (v "_t0")) (y (v "_y")) (x (v "_x")))
+      (onto after
+        (let-f (cat pfx "_x") (safe (ir/XIn port)))
+        (let-f (cat pfx "_d") (fc/clamp-f (f-x (* (ma fused "depth_ms" (ir/XVar lfo-var) "delay_ms") "ms2s"))
+                                          1.0 (f64 (fx- cap 1)) 1.0))
+        (let-i vdi (f->i d)) (let-f (cat pfx "_fr") (- d (i->f (ir/XVar vdi)))) (let-f (cat pfx "_omf") (- 1.0 fr))
+        (let-f (cat pfx "_t0") (mod-tap dl-rn bits cap vdi))
+        (let-f (cat pfx "_t1") (mod-tap dl-rn bits (fx- cap 1) vdi))
+        (let-f (cat pfx "_y") (sel (f= fr 0.0) t0 (ma fused fr (v "_t1") (* (v "_omf") t0))))
+        (st-f dl-rn (mask bits "wp") (safe (ma fused "fb" y x))) (out port (safe (ma fused "mix" y (* "om_mix" x)))))))
 
   ;; Shared builder for stereo quadrature-LFO modulated fractional-delay effects (`NChorus` and `NFlanger`).
   (def- build-mod-delay-program ((kbase str) (sr i64) (cap i64) (fused bool)
                                  (def-rate f64) (def-depth f64) (max-depth f64)
                                  (def-delay f64) (min-delay f64) (max-delay f64)
                                  (def-fb f64) (def-mix f64)) -> sc/Program
-    (let* ((tag (rate-tag sr))
-           (f32 (ir/TF32)) (i32 (ir/TI32))
-           (kname (cat kbase "_" tag))
+    (let* ((kname (cat kbase "_" (rate-tag sr)))
            (ps (list (sc/make-paramspec 0 "rate_hz" "g_params" 0 0.05 10.0 def-rate t 0.0)
                      (sc/make-paramspec 1 "depth_ms" "g_params" 1 0.0 max-depth def-depth t 0.0)
                      (sc/make-paramspec 2 "delay_ms" "g_params" 2 min-delay max-delay def-delay t 0.0)
@@ -84,43 +72,24 @@
                        (ir/make-region "mod_wp" (ir/EI32) 4 16 (ir/KState) "mod")
                        (ir/make-region "dl_l" (ir/EF32) cap 16 (ir/KState) "mod")
                        (ir/make-region "dl_r" (ir/EF32) cap 16 (ir/KState) "mod")))
-           (dph-scale (f64/ 6.2831853071795864769 (f64 sr)))
-           (ms-scale (f64/ (f64 sr) 1000.0))
-           (head
-             (list
-               (ir/SLet "rate" f32 (fc/clamp-f (fc/ld-param 0) 0.05 10.0 def-rate))
-               (ir/SLet "depth_ms" f32 (fc/clamp-f (fc/ld-param 1) 0.0 max-depth def-depth))
-               (ir/SLet "delay_ms" f32 (fc/clamp-f (fc/ld-param 2) min-delay max-delay def-delay))
-               (ir/SLet "fb" f32 (fc/clamp-f (fc/ld-param 3) -0.9 0.9 def-fb))
-               (ir/SLet "mix" f32 (fc/clamp-f (fc/ld-param 4) 0.0 1.0 def-mix))
-               (ir/SLet "om_mix" f32 (ir/XFBin (ir/FSub) f32 (fc/kf32 1.0) (ir/XVar "mix")))
-               (ir/SLet "ms2s" f32 (fc/kf32 ms-scale))
-               (ir/SLet "wp" i32 (ir/XLoad i32 "mod_wp" (ir/IConst 0)))
+           (body
+             (stmts
+               (let-f "rate" (fc/clamp-f (fc/ld-param 0) 0.05 10.0 def-rate))
+               (let-f "depth_ms" (fc/clamp-f (fc/ld-param 1) 0.0 max-depth def-depth))
+               (let-f "delay_ms" (fc/clamp-f (fc/ld-param 2) min-delay max-delay def-delay))
+               (let-f "fb" (fc/clamp-f (fc/ld-param 3) -0.9 0.9 def-fb))
+               (let-f "mix" (fc/clamp-f (fc/ld-param 4) 0.0 1.0 def-mix))
+               (let-f "om_mix" (- 1.0 "mix")) (let-f "ms2s" (con (f64/ (f64 sr) 1000.0))) (let-i "wp" (ld "mod_wp" 0))
                ;; The phase starts at 0 and every update leaves it in `[-pi, pi)`.
-               (ir/SLet "ph" f32 (ir/XLoad f32 "lfo_st" (ir/IConst 0)))))
-           (lfo-sc (nsp/eval-sincos-wrapped fused "lfo" "ph" "lfo_c" "lfo_s"))
-           ;; The step is under 0.002 rad, so `wrap_pi` of the advanced phase is one conditional turn.
-           (ph-upd
-             (list
-               (ir/SLet "ph_adv" f32
-                 (ir/XFBin (ir/FAdd) f32 (ir/XVar "ph") (ir/XFBin (ir/FMul) f32 (ir/XVar "rate") (fc/kf32 dph-scale))))
-               (ir/SStore f32 "lfo_st" (ir/IConst 0)
-                 (fc/safe-f (ir/XSelect f32 (ir/XFCmp (ir/FLe) f32 (ir/XF32 (nsp/PI-F32-BITS)) (ir/XVar "ph_adv"))
-                                        (ir/XFBin (ir/FSub) f32 (ir/XVar "ph_adv") (ir/XF32 (nsp/TWO-PI-F32-BITS)))
-                                        (ir/XVar "ph_adv"))))
-               (ir/SStore i32 "mod_wp" (ir/IConst 0)
-                 (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "wp") (ir/XInt i32 1)) (ir/XInt i32 (fx- cap 1))))))
-           (body (append head
-                   (append lfo-sc
-                     (append ph-upd
-                       (append (emit-mod-delay-chan fused "dl_l" 0 0 cap "lfo_s" "l")
-                               (emit-mod-delay-chan fused "dl_r" 1 1 cap "lfo_c" "r"))))))
-           (st (ir/make-step "mod" (ir/SKFrame) 2 2 body))
-           (kern (ir/make-kernel kname 128 2 2 (list sr) 6 16 8 fused 262144 regs (list st))))
-      (sc/program-build kern 0 ps nil nil nil
-                        (list (list (sc/WireIn 0) (sc/WireIn 1)))
-                        (list (sc/WireOut 0 0) (sc/WireOut 0 1))
-                        nil nil nil)))
+               (let-f "ph" (ld "lfo_st" 0)) (splice (nsp/eval-sincos-wrapped fused "lfo" "ph" "lfo_c" "lfo_s"))
+               ;; The step is under 0.002 rad, so `wrap_pi` of the advanced phase is one conditional turn.
+               (let-f "ph_adv" (+ "ph" (* "rate" (con (f64/ 6.2831853071795864769 (f64 sr))))))
+               (st-f "lfo_st" 0
+                 (safe (sel (f<= (ir/XF32 (nsp/PI-F32-BITS)) "ph_adv") (- "ph_adv" (ir/XF32 (nsp/TWO-PI-F32-BITS)))
+                            "ph_adv")))
+               (st-i "mod_wp" 0 (and (+ "wp" 1) (con (fx- cap 1)))) (emit-mod-delay-chan fused "dl_l" 0 cap "lfo_s" "l")
+               (emit-mod-delay-chan fused "dl_r" 1 cap "lfo_c" "r"))))
+      (frame-program kname "mod" 0 2 sr 16 fused 262144 ps nil regs body nil)))
 
   ;; Build certified stereo modulated chorus Program (`NChorus`, `sr in {44100, 48000, 96000}`,
   ;; `cap = 8192` at 96 kHz so 45 ms = 4320 samples never clips, `4096` at 44.1/48 kHz).
@@ -171,49 +140,33 @@
               (append (lane-rows (butter2-coeffs 0 2500.0 srf) (butter2-coeffs 1 2500.0 srf) nil)
                       (lane-rows ap (list (ev/VF 0.0) (ev/VF 0.0) (ev/VF 0.0) (ev/VF 0.0) (ev/VF 0.0)) nil)))))
 
-  ;; Coefficient row `i` (`b0 b1 b2 a1 a2`) of section `sec`.
-  (def- xover-row ((sec i64) (i i64)) -> ir/Expr (ir/XLoad (ir/TF32x4) "xover_c" (ir/IConst (fx+ (fx* sec 20) (fx* i 4)))))
-
-  ;; Emit one TDF-II biquad section over 4 independent lanes reading `TF32x4` coefficient rows at `sec * 20` from
-  ;; `"xover_c"` and state at `st-idx * 8` from `"xover_st"`.
-  (def- emit-tdf2-bq-v4 ((fused bool) (sec i64) (st-idx i64) (in-var str) (out-var str)) -> (list ir/Stmt)
-    (let* ((v4 (ir/TF32x4))
-           (sb (fx* st-idx 8))
-           (vz1 (cat out-var "_z1")) (vz2 (cat out-var "_z2")))
-      (list
-        (ir/SLet vz1 v4 (ir/XLoad v4 "xover_st" (ir/IConst sb)))
-        (ir/SLet vz2 v4 (ir/XLoad v4 "xover_st" (ir/IConst (fx+ sb 4))))
-        (ir/SLet out-var v4 (fc/fmac-v4 fused (xover-row sec 0) (ir/XVar in-var) (ir/XVar vz1)))
-        (ir/SStore v4 "xover_st" (ir/IConst sb)
-                   (fc/safe-v4 (ir/XFBin (ir/FSub) v4 (fc/fmac-v4 fused (xover-row sec 1) (ir/XVar in-var) (ir/XVar vz2))
-                                      (ir/XFBin (ir/FMul) v4 (xover-row sec 3) (ir/XVar out-var)))))
-        (ir/SStore v4 "xover_st" (ir/IConst (fx+ sb 4))
-                   (fc/safe-v4 (ir/XFBin (ir/FSub) v4 (ir/XFBin (ir/FMul) v4 (xover-row sec 2) (ir/XVar in-var))
-                                      (ir/XFBin (ir/FMul) v4 (xover-row sec 4) (ir/XVar out-var))))))))
+  ;; Emit one TDF-II biquad section over 4 independent lanes reading `TF32x4` coefficient rows `b0 b1 b2 a1 a2` at `sec * 20`
+  ;; from `"xover_c"` and state at `st-idx * 8` from `"xover_st"`.
+  (def- emit-tdf2-bq-v4 ((after (list ir/Stmt)) (fused bool) (sec i64) (st-idx i64) (in-var str) (out-var str))
+      -> (list ir/Stmt)
+    (let* ((s1 (ir/IConst (fx* st-idx 8))) (s2 (ir/IConst (fx+ (fx* st-idx 8) 4))) (x (ir/XVar in-var))
+           (y (ir/XVar out-var))
+           (row (lambda ((i i64)) -> ir/Expr (v-x (ld "xover_c" (ir/IConst (fx+ (fx* sec 20) (fx* i 4))))))))
+      (onto after
+        (let-v (cat out-var "_z1") (ld "xover_st" s1)) (let-v (cat out-var "_z2") (ld "xover_st" s2))
+        (let-v out-var (ma fused (row 0) x (ir/XVar (cat out-var "_z1"))))
+        (st-v "xover_st" s1 (safe (- (ma fused (row 1) x (ir/XVar (cat out-var "_z2"))) (* (row 3) y))))
+        (st-v "xover_st" s2 (safe (- (* (row 2) x) (* (row 4) y)))))))
 
   ;; Emit exact stereo Split 1 (250 Hz LR4) -> Split 2 (2500 Hz LR4 on H1) + AP2(2500 Hz) on L1 as 5 `TF32x4` biquads.
   ;; Lanes: `s1 s2` = `[low L, low R, high L, high R]`, `s3 s4` = `[mid L, mid R, high L, high R]`, and `ap` =
   ;; `[low L, low R, 0, 0]`.
-  (def- emit-xover-stereo ((fused bool)) -> (list ir/Stmt)
-    (let ((v4 (ir/TF32x4)))
-      (append
-        (list (ir/SLet "x" v4 (fc/safe-v4 (ir/XInsert v4 3 (ir/XInsert v4 1 (ir/XSplat v4 (ir/XIn 0)) (ir/XIn 1)) (ir/XIn 1)))))
-        (append (emit-tdf2-bq-v4 fused 0 0 "x" "s1")
-          (append (emit-tdf2-bq-v4 fused 0 1 "s1" "s2")
-            (append (list (ir/SLet "h1" v4 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XVar "s2") (lane "s2" 2)) (lane "s2" 3))))
-              (append (emit-tdf2-bq-v4 fused 1 2 "h1" "s3")
-                (append (emit-tdf2-bq-v4 fused 1 3 "s3" "s4")
-                  (emit-tdf2-bq-v4 fused 2 4 "s2" "ap")))))))))
-
-  ;; Lane `i` of `TF32x4` local `nm`.
-  (def- lane ((nm str) (i i64)) -> ir/Expr (ir/XExtract (ir/TF32x4) i (ir/XVar nm)))
+  (def- emit-xover-stereo ((after (list ir/Stmt)) (fused bool)) -> (list ir/Stmt)
+    (onto after
+      (let-v "x" (safe (ins 3 (ins 1 (splat (ir/XIn 0)) (ir/XIn 1)) (ir/XIn 1)))) (emit-tdf2-bq-v4 fused 0 0 "x" "s1")
+      (emit-tdf2-bq-v4 fused 0 1 "s1" "s2") (let-v "h1" (ins 1 (ins 0 "s2" (lane 2 "s2")) (lane 3 "s2")))
+      (emit-tdf2-bq-v4 fused 1 2 "h1" "s3") (emit-tdf2-bq-v4 fused 1 3 "s3" "s4")
+      (emit-tdf2-bq-v4 fused 2 4 "s2" "ap")))
 
   ;; Band signals of `emit-xover-stereo` for one side as `[low, mid, high, -]`; lane 3 keeps an unused filter output.
   (def- band-lanes ((left bool)) -> ir/Expr
-    (let ((v4 (ir/TF32x4)))
-      (if left
-        (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XVar "ap") (lane "s4" 0)) (lane "s4" 2))
-        (ir/XInsert v4 2 (ir/XInsert v4 0 (ir/XVar "s4") (lane "ap" 1)) (lane "s4" 3)))))
+    (if left (v-x (ins 2 (ins 1 "ap" (lane 0 "s4")) (lane 2 "s4")))
+        (v-x (ins 2 (ins 0 "s4" (lane 1 "ap")) (lane 3 "s4")))))
 
   ;; Build 5 compressor ParamSpecs for one band (`lo`, `mid`, or `hi`) starting at parameter id `base`.
   (def- band-comp-params ((base i64) (pfx str)) -> (list sc/ParamSpec)
@@ -247,9 +200,10 @@
                    (ir/make-region "lim_dl1" (ir/EF32) 32 16 (ir/KState) "lim")))
            (dls (list (sc/make-delayspec "lim_dl0" "lim") (sc/make-delayspec "lim_dl1" "lim")))
            (st0 (ir/make-step "comp3" (ir/SKFrame) 2 2
-                              (append (emit-xover-stereo fused)
-                                      (ndyn/lower-comp3-sum fused (band-lanes t) (band-lanes nil)
-                                                            "comp_st" "comp_dl_l" "comp_dl_r" "comp_wp" 4 0))))
+                              (emit-xover-stereo
+                                (ndyn/lower-comp3-sum fused (band-lanes t) (band-lanes nil) "comp_st" "comp_dl_l"
+                                                      "comp_dl_r" "comp_wp" 4 0)
+                                fused)))
            (st1 (ir/make-step "lim" (ir/SKFrame) 2 2
                               (ndyn/lower-limiter "lim_st" (list "lim_dl0" "lim_dl1") 2 16 15 16)))
            (kern (ir/make-kernel kname 128 2 2 (list sr) 6 32 8 fused 1048576

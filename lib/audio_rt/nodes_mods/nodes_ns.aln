@@ -16,8 +16,9 @@
     w8-ns-program)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x v-x i-x stmts onto b-when b-let let-f let-v let-i set-f set-v
-    set-i st-f st-v st-i out for when-m if-m splice))
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x v-x i-x stmts onto b-when b-let let-f let-v let-i set-f
+    set-v set-i st-f st-v st-i for when-m if-m splice))
+  (import audio_rt.nodes_fft :only (cursor-frame block-program))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
@@ -287,7 +288,6 @@
                   (48000 480)
                   (else (error "audio_rt.nodes_ns: sr must be 16000, 32000, or 48000"))))
            (nb (fx/ sr 16000))
-           (kname (cat "adsp_w8_ns_" (str (fx/ sr 1000)) "k"))
            (lvl-e (i-x (f->i (min (max (guard (ld "g_params" 0) 0.0) 0.0) 3.0))))
            (in-load (let* ((q4 (ix-x (* 4 "q"))) (i0 q4) (i1 (ix-x (+ q4 1))) (i2 (ix-x (+ q4 2)))
                            (i3 (ix-x (+ q4 3)))
@@ -324,18 +324,8 @@
                                (list (ir/make-region "ns_out" (ir/EF32) blk 16 (ir/KState) "ns"))))
            (regs (append (cons (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "") (ns-const-regions sr))
                          (append (ns-state-regions sr "ns") extra-regs)))
-           (st-blk (ir/make-step "ns" (ir/SKBlock blk) 1 0
-                                 (stmts
-                                   (splice in-load)
-                                   (splice (emit-ns-analyze-process fused nb lvl-e))
-                                   (splice out-store))))
-           (st-fr (ir/make-step "ns" (ir/SKFrame) 0 1
-                                (stmts
-                                  (let-i "ri" (ld "ns_meta" 2))
-                                  (out 0 (ld "ns_out" (clamp 0 (fx- blk 1) "ri")))
-                                  (let-i "rn" (+ "ri" 1))
-                                  (st-i "ns_meta" 2 (sel (i< "rn" (con blk)) "rn" 0)))))
-           (ps (list (sc/make-paramspec 0 "level" "g_params" 0 0.0 3.0 (f64 level-def) t 0.0)))
-           (kern (ir/make-kernel kname blk 1 1 (list sr) 6 8 4 fused 67108864 regs (list st-blk st-fr))))
-      (sc/program-build kern blk ps nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0)) (ns-resets)
-                        (ns-const-inits sr) nil))))
+           (ps (list (sc/make-paramspec 0 "level" "g_params" 0 0.0 3.0 (f64 level-def) t 0.0))))
+      (block-program (cat "adsp_w8_ns_" (str (fx/ sr 1000)) "k") "ns" blk blk 1 1 (list sr) fused 67108864 ps nil regs
+                     (stmts (splice in-load) (splice (emit-ns-analyze-process fused nb lvl-e)) (splice out-store))
+                     (cursor-frame "ns_meta" 2 blk (list (f-x (ld "ns_out" (clamp 0 (fx- blk 1) "ri"))))) (ns-resets)
+                     (ns-const-inits sr)))))

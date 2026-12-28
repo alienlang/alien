@@ -16,11 +16,16 @@
   (import ml.math_pure :as mp)
   (import common_util :as _cu)
   (import audio_rt.ir :as ir)
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x v-x i-x m-x stmts onto b-when b-if let-f let-v let-i let-m
+    set-f set-v set-i st-f st-v st-i out for loop-exit when-m if-m stmt splice))
+  (import audio_rt.nodes_fft :only (zero-each))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import audio_rt.nodes_fft :as nfft)
+
+  (ir-builders)
 
   ;; Exact IEEE-754 binary32 bit patterns specified in section 4.2.
   (def PI-F32-BITS () -> i64 1078530011)       ;; 0x40490FDB
@@ -30,233 +35,132 @@
 
   ;; ---- Shared Pure-IR Math Helpers (section 4.2) ----
 
+  ;; Local `pfx + nm`.
+  (def- pv ((pfx str) (nm str)) -> ir/Expr (ir/XVar (cat pfx nm)))
+
   ;; Exact TF64-widened half-away-from-zero rounding to TI32: `CvtFI32(CvtF32F64(u) + ((u >= 0.0f) ? 0.5 : -0.5))`.
   (def round-half-away-i32-expr ((u ir/Expr)) -> ir/Expr
-    (let* ((f32 (ir/TF32)) (f64 (ir/TF64)) (i32 (ir/TI32))
-           (ge0 (ir/XFCmp (ir/FLe) f32 (fc/kf32 0.0) u))
-           (half (ir/XSelect f64 ge0 (ir/XF64 0.5) (ir/XF64 -0.5)))
-           (wid (ir/XCvt (ir/CvtF32F64) f32 f64 u)))
-      (ir/XCvt (ir/CvtFI32) f64 i32 (ir/XFBin (ir/FAdd) f64 wid half))))
+    (let ((f64 (ir/TF64)))
+      (ir/XCvt (ir/CvtFI32) f64 (ir/TI32)
+               (ir/XFBin (ir/FAdd) f64 (ir/XCvt (ir/CvtF32F64) (ir/TF32) f64 u)
+                         (ir/XSelect f64 (m-x (f<= 0.0 u)) (ir/XF64 0.5) (ir/XF64 -0.5))))))
+
+  ;; `hypot_safe` from its maximum `m`, zero test `z`, and quotients `dr`, `di`.
+  (def- hypot-out ((fused bool) (m ir/Expr) (z ir/Expr) (dr ir/Expr) (di ir/Expr)) -> ir/Expr
+    (f-x (sel z 0.0 (min (* m (sqrt (mac fused dr dr (* di di)))) (ir/XF32 2139095039)))))
 
   ;; Overflow-free, zero-safe `hypot_safe(re, im)` expression (`m == 0 -> +0.0f`, clamped `<= FLT_MAX`).
   (def hypot-safe-expr ((fused bool) (re ir/Expr) (im ir/Expr)) -> ir/Expr
-    (let* ((f32 (ir/TF32))
-           (ar (ir/XFUn (ir/FAbs) f32 re))
-           (ai (ir/XFUn (ir/FAbs) f32 im))
-           (m (ir/XFBin (ir/FPmax) f32 ar ai))
-           (z (ir/XFCmp (ir/FEq) f32 m (fc/kf32 0.0)))
-           (ms (ir/XSelect f32 z (fc/kf32 1.0) m))
-           (dr (ir/XFBin (ir/FDiv) f32 re ms))
-           (di (ir/XFBin (ir/FDiv) f32 im ms))
-           (sq (ir/XFUn (ir/FSqrt) f32 (fc/fmac fused f32 nil dr dr (ir/XFBin (ir/FMul) f32 di di))))
-           (h (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FMul) f32 m sq) (ir/XF32 2139095039))))
-      (ir/XSelect f32 z (fc/kf32 0.0) h)))
+    (let* ((m (f-x (max (abs re) (abs im)))) (z (m-x (f= m 0.0))) (ms (f-x (sel z 1.0 m))))
+      (hypot-out fused m z (f-x (/ re ms)) (f-x (/ im ms)))))
 
   ;; Statement form of `hypot_safe(re, im)` keeping eval-stack depth small, binding `out-var`.
   (def hypot-safe-stmts ((fused bool) (pfx str) (re-e ir/Expr) (im-e ir/Expr) (out-var str)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32))
-           (vr (cat pfx "_hr")) (vi (cat pfx "_hi")) (vm (cat pfx "_hm"))
-           (vz (cat pfx "_hz")) (vms (cat pfx "_hms")) (vdr (cat pfx "_hdr")) (vdi (cat pfx "_hdi")))
-      (list
-        (ir/SLet vr f32 re-e)
-        (ir/SLet vi f32 im-e)
-        (ir/SLet vm f32 (ir/XFBin (ir/FPmax) f32 (ir/XFUn (ir/FAbs) f32 (ir/XVar vr))
-                                  (ir/XFUn (ir/FAbs) f32 (ir/XVar vi))))
-        (ir/SLet vz (ir/TMask) (ir/XFCmp (ir/FEq) f32 (ir/XVar vm) (fc/kf32 0.0)))
-        (ir/SLet vms f32 (ir/XSelect f32 (ir/XVar vz) (fc/kf32 1.0) (ir/XVar vm)))
-        (ir/SLet vdr f32 (ir/XFBin (ir/FDiv) f32 (ir/XVar vr) (ir/XVar vms)))
-        (ir/SLet vdi f32 (ir/XFBin (ir/FDiv) f32 (ir/XVar vi) (ir/XVar vms)))
-        (ir/SLet out-var f32
-                 (ir/XSelect f32 (ir/XVar vz) (fc/kf32 0.0)
-                             (ir/XFBin (ir/FPmin) f32
-                                       (ir/XFBin (ir/FMul) f32 (ir/XVar vm)
-                                                 (ir/XFUn (ir/FSqrt) f32
-                                                          (fc/fmac fused f32 nil (ir/XVar vdr) (ir/XVar vdr)
-                                                                (ir/XFBin (ir/FMul) f32 (ir/XVar vdi) (ir/XVar vdi)))))
-                                       (ir/XF32 2139095039)))))))
+    (let* ((r (pv pfx "_hr")) (i (pv pfx "_hi")) (m (pv pfx "_hm")) (z (pv pfx "_hz")) (ms (pv pfx "_hms")))
+      (stmts
+        (let-f (cat pfx "_hr") re-e) (let-f (cat pfx "_hi") im-e) (let-f (cat pfx "_hm") (max (abs r) (abs i)))
+        (let-m (cat pfx "_hz") (f= m 0.0)) (let-f (cat pfx "_hms") (sel z 1.0 m)) (let-f (cat pfx "_hdr") (/ r ms))
+        (let-f (cat pfx "_hdi") (/ i ms))
+        (let-f out-var (hypot-out fused m z (pv pfx "_hdr") (pv pfx "_hdi"))))))
+
+  ;; Fold `r` just outside `[-pi_f32, +pi_f32)` back by one turn.
+  (def- fold-pi ((r ir/Expr)) -> ir/Expr
+    (let ((tpi (ir/XF32 (TWO-PI-F32-BITS))))
+      (f-x (sel (f<= (ir/XF32 (PI-F32-BITS)) r) (- r tpi) (sel (f< r (ir/XF32 (NEG-PI-F32-BITS))) (+ r tpi) r)))))
 
   ;; Deterministic binary32 range reducer `wrap_pi(x)` into canonical half-open `[-pi_f32, +pi_f32)`.
   (def wrap-pi-expr ((x ir/Expr)) -> ir/Expr
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-           (pi-e (ir/XF32 (PI-F32-BITS)))
-           (npi-e (ir/XF32 (NEG-PI-F32-BITS)))
-           (tpi-e (ir/XF32 (TWO-PI-F32-BITS)))
-           (i2p-e (ir/XF32 (INV-2PI-F32-BITS)))
-           (q (ir/XCvt (ir/CvtS) i32 f32 (round-half-away-i32-expr (ir/XFBin (ir/FMul) f32 x i2p-e))))
-           (r (ir/XFBin (ir/FSub) f32 x (ir/XFBin (ir/FMul) f32 tpi-e q)))
-           (ge-pi (ir/XFCmp (ir/FLe) f32 pi-e r))
-           (lt-npi (ir/XFCmp (ir/FLt) f32 r npi-e)))
-      (ir/XSelect f32 ge-pi (ir/XFBin (ir/FSub) f32 r tpi-e)
-                  (ir/XSelect f32 lt-npi (ir/XFBin (ir/FAdd) f32 r tpi-e) r))))
+    (fold-pi (f-x (- x (* (ir/XF32 (TWO-PI-F32-BITS))
+                          (i->f (round-half-away-i32-expr (f-x (* x (ir/XF32 (INV-2PI-F32-BITS)))))))))))
 
   ;; Statement form of `wrap_pi(x)` keeping eval-stack depth small, binding `out-var`.
   (def wrap-pi-stmts ((pfx str) (x-e ir/Expr) (out-var str)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-           (pi-e (ir/XF32 (PI-F32-BITS)))
-           (npi-e (ir/XF32 (NEG-PI-F32-BITS)))
-           (tpi-e (ir/XF32 (TWO-PI-F32-BITS)))
-           (i2p-e (ir/XF32 (INV-2PI-F32-BITS)))
-           (vx (cat pfx "_wx")) (vu (cat pfx "_wu")) (vq (cat pfx "_wq")) (vr (cat pfx "_wr")))
-      (list
-        (ir/SLet vx f32 x-e)
-        (ir/SLet vu f32 (ir/XFBin (ir/FMul) f32 (ir/XVar vx) i2p-e))
-        (ir/SLet vq f32 (ir/XCvt (ir/CvtS) i32 f32 (round-half-away-i32-expr (ir/XVar vu))))
-        (ir/SLet vr f32 (ir/XFBin (ir/FSub) f32 (ir/XVar vx) (ir/XFBin (ir/FMul) f32 tpi-e (ir/XVar vq))))
-        (ir/SLet out-var f32
-                 (ir/XSelect f32 (ir/XFCmp (ir/FLe) f32 pi-e (ir/XVar vr))
-                             (ir/XFBin (ir/FSub) f32 (ir/XVar vr) tpi-e)
-                             (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar vr) npi-e)
-                                         (ir/XFBin (ir/FAdd) f32 (ir/XVar vr) tpi-e)
-                                         (ir/XVar vr)))))))
+    (stmts
+      (let-f (cat pfx "_wx") x-e) (let-f (cat pfx "_wu") (* (pv pfx "_wx") (ir/XF32 (INV-2PI-F32-BITS))))
+      (let-f (cat pfx "_wq") (i->f (round-half-away-i32-expr (pv pfx "_wu"))))
+      (let-f (cat pfx "_wr") (- (pv pfx "_wx") (* (ir/XF32 (TWO-PI-F32-BITS)) (pv pfx "_wq"))))
+      (let-f out-var (fold-pi (pv pfx "_wr")))))
 
   ;; Octant-folded 7th-order minimax `atan2(y, x)` (`< 5e-7` rad max error, `(0, 0) -> 0`), binding `out-var`.
   (def eval-atan2-approx ((fused bool) (pfx str) (y-e ir/Expr) (x-e ir/Expr) (out-var str)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32))
-           (vy (cat pfx "_ay")) (vx (cat pfx "_ax")) (va (cat pfx "_aa")) (vb (cat pfx "_ab"))
-           (vm (cat pfx "_am")) (vn (cat pfx "_an")) (vz (cat pfx "_az")) (vt (cat pfx "_at"))
-           (vh (cat pfx "_ah")) (vu (cat pfx "_au")) (vu2 (cat pfx "_au2")) (vp (cat pfx "_ap"))
-           (vr0 (cat pfx "_ar0")) (vr1 (cat pfx "_ar1")) (vr2 (cat pfx "_ar2"))
-           (pi-e (ir/XF32 (PI-F32-BITS)))
-           (hpi-e (fc/kf32 1.5707963267948966))
-           (qpi-e (fc/kf32 0.7853981633974483)))
-      (list
-        (ir/SLet vy f32 y-e)
-        (ir/SLet vx f32 x-e)
-        (ir/SLet va f32 (ir/XFUn (ir/FAbs) f32 (ir/XVar vx)))
-        (ir/SLet vb f32 (ir/XFUn (ir/FAbs) f32 (ir/XVar vy)))
-        (ir/SLet vm f32 (ir/XFBin (ir/FPmax) f32 (ir/XVar va) (ir/XVar vb)))
-        (ir/SLet vn f32 (ir/XFBin (ir/FPmin) f32 (ir/XVar va) (ir/XVar vb)))
-        (ir/SLet vz (ir/TMask) (ir/XFCmp (ir/FEq) f32 (ir/XVar vm) (fc/kf32 0.0)))
-        (ir/SLet vt f32 (ir/XFBin (ir/FDiv) f32 (ir/XVar vn) (ir/XSelect f32 (ir/XVar vz) (fc/kf32 1.0) (ir/XVar vm))))
-        (ir/SLet vh (ir/TMask) (ir/XFCmp (ir/FLt) f32 (fc/kf32 0.41421356237309503) (ir/XVar vt)))
-        (ir/SLet vu f32 (ir/XSelect f32 (ir/XVar vh)
-                                    (ir/XFBin (ir/FDiv) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar vt) (fc/kf32 1.0))
-                                              (ir/XFBin (ir/FAdd) f32 (ir/XVar vt) (fc/kf32 1.0)))
-                                    (ir/XVar vt)))
-        (ir/SLet vu2 f32 (ir/XFBin (ir/FMul) f32 (ir/XVar vu) (ir/XVar vu)))
-        (ir/SLet vp f32 (fc/fmac fused f32 nil (ir/XVar vu2) (fc/kf32 -0.1110037221) (fc/kf32 0.1967771291)))
-        (ir/SSet vp (fc/fmac fused f32 nil (ir/XVar vu2) (ir/XVar vp) (fc/kf32 -0.3332252809)))
-        (ir/SSet vp (fc/fmac fused f32 nil (ir/XVar vu2) (ir/XVar vp) (fc/kf32 0.9999994232)))
-        (ir/SLet vr0 f32 (fc/fmac fused f32 nil (ir/XVar vu) (ir/XVar vp)
-                               (ir/XSelect f32 (ir/XVar vh) qpi-e (fc/kf32 0.0))))
-        (ir/SLet vr1 f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar va) (ir/XVar vb))
-                                     (ir/XFBin (ir/FSub) f32 hpi-e (ir/XVar vr0)) (ir/XVar vr0)))
-        (ir/SLet vr2 f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar vx) (fc/kf32 0.0))
-                                     (ir/XFBin (ir/FSub) f32 pi-e (ir/XVar vr1)) (ir/XVar vr1)))
-        (ir/SLet out-var f32
-                 (ir/XSelect f32 (ir/XVar vz) (fc/kf32 0.0)
-                             (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar vy) (fc/kf32 0.0))
-                                         (ir/XFUn (ir/FNeg) f32 (ir/XVar vr2)) (ir/XVar vr2)))))))
+    (let* ((vp (cat pfx "_ap")) (y (pv pfx "_ay")) (x (pv pfx "_ax")) (a (pv pfx "_aa")) (b (pv pfx "_ab"))
+           (m (pv pfx "_am")) (z (pv pfx "_az")) (tt (pv pfx "_at")) (h (pv pfx "_ah")) (u (pv pfx "_au"))
+           (u2 (pv pfx "_au2")) (p (ir/XVar vp)) (r0 (pv pfx "_ar0")) (r1 (pv pfx "_ar1")) (r2 (pv pfx "_ar2")))
+      (stmts
+        (let-f (cat pfx "_ay") y-e) (let-f (cat pfx "_ax") x-e) (let-f (cat pfx "_aa") (abs x))
+        (let-f (cat pfx "_ab") (abs y)) (let-f (cat pfx "_am") (max a b)) (let-f (cat pfx "_an") (min a b))
+        (let-m (cat pfx "_az") (f= m 0.0)) (let-f (cat pfx "_at") (/ (pv pfx "_an") (sel z 1.0 m)))
+        (let-m (cat pfx "_ah") (f< 0.41421356237309503 tt))
+        (let-f (cat pfx "_au") (sel h (/ (- tt 1.0) (+ tt 1.0)) tt)) (let-f (cat pfx "_au2") (* u u))
+        (let-f vp (mac fused u2 -0.1110037221 0.1967771291)) (set-f vp (mac fused u2 p -0.3332252809))
+        (set-f vp (mac fused u2 p 0.9999994232))
+        (let-f (cat pfx "_ar0") (mac fused u p (sel h 0.7853981633974483 0.0)))
+        (let-f (cat pfx "_ar1") (sel (f< a b) (- 1.5707963267948966 r0) r0))
+        (let-f (cat pfx "_ar2") (sel (f< x 0.0) (- (ir/XF32 (PI-F32-BITS)) r1) r1))
+        (let-f out-var (sel z 0.0 (sel (f< y 0.0) (neg r2) r2))))))
 
   ;; `eval-sincos-approx` for a local `x0` already in `[-pi, pi)`, where `wrap_pi` is the identity. Both quarter-wave
   ;; polynomials run in one `TF32x4` (lane 0 = cos argument, lane 1 = sin argument).
   (def eval-sincos-wrapped ((fused bool) (pfx str) (x0 str) (cos-var str) (sin-var str)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (x (ir/XVar x0))
-           (hpi-e (fc/kf32 1.5707963267948966))
-           (vxs (cat pfx "_xs")) (vxv (cat pfx "_xv")) (vx2 (cat pfx "_x2")) (vsc (cat pfx "_sc")))
-      (list
-        (ir/SLet vxs f32
-                 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 hpi-e x)
-                             (ir/XFBin (ir/FSub) f32 (ir/XF32 (PI-F32-BITS)) x)
-                             (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 x (fc/kf32 -1.5707963267948966))
-                                         (ir/XFBin (ir/FSub) f32 (ir/XF32 (NEG-PI-F32-BITS)) x)
-                                         x)))
-        (vlet vxv (ir/XInsert v4 1 (ir/XSplat v4 (ir/XFBin (ir/FSub) f32 hpi-e (ir/XFUn (ir/FAbs) f32 x))) (ir/XVar vxs)))
-        (vlet vx2 (vmul (ir/XVar vxv) (ir/XVar vxv)))
-        (vlet vsc
-          (vmul (ir/XVar vxv)
-            (vhorner fused (ir/XVar vx2)
-              (list 2.7557319223985893e-6 -1.984126984126984e-4 8.333333333333333e-3 -0.16666666666666666 1.0)
-              (fc/kf32x4 -2.505210838544172e-8))))
-        (ir/SLet cos-var f32 (ir/XExtract v4 0 (ir/XVar vsc)))
-        (ir/SLet sin-var f32 (ir/XExtract v4 1 (ir/XVar vsc))))))
+    (let* ((x (ir/XVar x0)) (xv (pv pfx "_xv")) (vsc (pv pfx "_sc")))
+      (stmts
+        (let-f (cat pfx "_xs")
+          (sel (f< 1.5707963267948966 x) (- (ir/XF32 (PI-F32-BITS)) x)
+               (sel (f< x -1.5707963267948966) (- (ir/XF32 (NEG-PI-F32-BITS)) x) x)))
+        (let-v (cat pfx "_xv") (ins 1 (splat (- 1.5707963267948966 (abs x))) (pv pfx "_xs")))
+        (let-v (cat pfx "_x2") (* xv xv))
+        (let-v (cat pfx "_sc")
+          (* xv (vhorner fused (pv pfx "_x2")
+                  (list 2.7557319223985893e-6 -1.984126984126984e-4 8.333333333333333e-3 -0.16666666666666666 1.0)
+                  (v-x -2.505210838544172e-8))))
+        (let-f cos-var (lane 0 vsc)) (let-f sin-var (lane 1 vsc)))))
 
   ;; Shared pure-IR quarter-wave 11th-order odd Taylor `(cos(x), sin(x))` (`< 3e-7` error), binding `cos-var` and `sin-var`.
   (def eval-sincos-approx ((fused bool) (pfx str) (x-e ir/Expr) (cos-var str) (sin-var str)) -> (list ir/Stmt)
     (let ((vx0 (cat pfx "_x0")))
       (append (wrap-pi-stmts (cat pfx "_w") x-e vx0) (eval-sincos-wrapped fused pfx vx0 cos-var sin-var))))
 
-  ;; Short builders for `TF32x4` expressions and statements.
-  (def- vadd ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) (ir/TF32x4) a b))
-  (def- vsub ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FSub) (ir/TF32x4) a b))
-  (def- vmul ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FMul) (ir/TF32x4) a b))
-  (def- vdiv ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FDiv) (ir/TF32x4) a b))
-  (def- vmax ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FPmax) (ir/TF32x4) a b))
-  (def- vmin ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FPmin) (ir/TF32x4) a b))
-  (def- vneg ((a ir/Expr)) -> ir/Expr (ir/XFUn (ir/FNeg) (ir/TF32x4) a))
-  (def- vabs ((a ir/Expr)) -> ir/Expr (ir/XFUn (ir/FAbs) (ir/TF32x4) a))
-  (def- vlt ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFCmp (ir/FLt) (ir/TF32x4) a b))
-  (def- vle ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFCmp (ir/FLe) (ir/TF32x4) a b))
-  (def- veq ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFCmp (ir/FEq) (ir/TF32x4) a b))
-  (def- vsel ((m ir/Expr) (a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XSelect (ir/TF32x4) m a b))
-  (def- vld ((rn str) (ix ir/IExpr)) -> ir/Expr (ir/XLoad (ir/TF32x4) rn ix))
-  (def- vst ((rn str) (ix ir/IExpr) (e ir/Expr)) -> ir/Stmt (ir/SStore (ir/TF32x4) rn ix e))
-  (def- vlet ((nm str) (e ir/Expr)) -> ir/Stmt (ir/SLet nm (ir/TF32x4) e))
-
   ;; Horner steps `acc = x * acc + c` over the coefficients `cs`, in every lane.
   (def- vhorner ((fused bool) (x ir/Expr) (cs (list f64)) (acc ir/Expr)) -> ir/Expr
-    (if (null cs) acc (vhorner fused x (cdr cs) (fc/fmac fused (ir/TF32x4) nil x acc (fc/kf32x4 (car cs))))))
-
-  ;; Local `pfx + nm`.
-  (def- pv ((pfx str) (nm str)) -> ir/Expr (ir/XVar (cat pfx nm)))
-
-  ;; Bind `TF32x4` local `pfx + nm`.
-  (def- plet ((pfx str) (nm str) (e ir/Expr)) -> ir/Stmt (ir/SLet (cat pfx nm) (ir/TF32x4) e))
+    (if (null cs) acc (vhorner fused x (cdr cs) (v-x (mac fused x acc (con (car cs)))))))
 
   ;; Splat an exact f32 bit pattern over 4 lanes.
-  (def- vbits ((bits i64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (ir/XF32 bits)))
+  (def- vbits ((bits i64)) -> ir/Expr (v-x (splat (ir/XF32 bits))))
 
   ;; Bind `mag-var` = `hypot-safe-stmts` and `phi-var` = `eval-atan2-approx` of `(re, im)` over 4 lanes, bit-identical
   ;; per lane. Both share one maximum and its quotients: `min(|re|, |im|) / m` is the smaller of `|re / m|` and
   ;; `|im / m|`. At `(0, 0)` every step already yields +0, so the scalar forms' final zero selects are not needed.
-  (def- emit-polar-v4 ((fused bool) (pfx str) (re-e ir/Expr) (im-e ir/Expr) (mag-var str) (phi-var str)) -> (list ir/Stmt)
-    (let* ((v4 (ir/TF32x4)) (zero (fc/kf32x4 0.0)) (one (fc/kf32x4 1.0)))
-      (list
-        (plet pfx "xr" re-e)
-        (plet pfx "xm" im-e)
-        (plet pfx "ax" (vabs (pv pfx "xr")))
-        (plet pfx "ay" (vabs (pv pfx "xm")))
-        (plet pfx "m" (vmax (pv pfx "ax") (pv pfx "ay")))
-        (plet pfx "ms" (vsel (veq (pv pfx "m") zero) one (pv pfx "m")))
-        (plet pfx "dx" (vdiv (pv pfx "xr") (pv pfx "ms")))
-        (plet pfx "dy" (vdiv (pv pfx "xm") (pv pfx "ms")))
-        (vlet mag-var
-          (vmin (vmul (pv pfx "m") (ir/XFUn (ir/FSqrt) v4 (fc/fmac fused v4 nil (pv pfx "dx") (pv pfx "dx") (vmul (pv pfx "dy") (pv pfx "dy")))))
-               (vbits 2139095039)))
-        (plet pfx "t" (vabs (vsel (vlt (pv pfx "ay") (pv pfx "ax")) (pv pfx "dy") (pv pfx "dx"))))
-        (ir/SLet (cat pfx "hi") (ir/TMask4) (vlt (fc/kf32x4 0.41421356237309503) (pv pfx "t")))
-        (plet pfx "u" (vsel (pv pfx "hi")
-                          (vdiv (vsub (pv pfx "t") one) (vadd (pv pfx "t") one))
-                          (pv pfx "t")))
-        (plet pfx "u2" (vmul (pv pfx "u") (pv pfx "u")))
-        (plet pfx "r0"
-          (fc/fmac fused v4 nil (pv pfx "u")
-              (vhorner fused (pv pfx "u2") (list 0.1967771291 -0.3332252809 0.9999994232) (fc/kf32x4 -0.1110037221))
-              (vsel (pv pfx "hi") (fc/kf32x4 0.7853981633974483) (fc/kf32x4 0.0))))
-        (plet pfx "r1" (vsel (vlt (pv pfx "ax") (pv pfx "ay")) (vsub (fc/kf32x4 1.5707963267948966) (pv pfx "r0")) (pv pfx "r0")))
-        (plet pfx "r2" (vsel (vlt (pv pfx "xr") zero) (vsub (vbits (PI-F32-BITS)) (pv pfx "r1")) (pv pfx "r1")))
-        (vlet phi-var (vsel (vlt (pv pfx "xm") zero) (vneg (pv pfx "r2")) (pv pfx "r2"))))))
+  (def- emit-polar-v4 ((after (list ir/Stmt)) (fused bool) (pfx str) (re-e ir/Expr) (im-e ir/Expr) (mag-var str)
+                       (phi-var str)) -> (list ir/Stmt)
+    (let* ((xr (pv pfx "xr")) (xm (pv pfx "xm")) (ax (pv pfx "ax")) (ay (pv pfx "ay")) (m (pv pfx "m"))
+           (ms (pv pfx "ms")) (dx (pv pfx "dx")) (dy (pv pfx "dy")) (tt (pv pfx "t")) (hi (pv pfx "hi"))
+           (u (pv pfx "u")) (r0 (pv pfx "r0")) (r1 (pv pfx "r1")) (r2 (pv pfx "r2")))
+      (onto after
+        (let-v (cat pfx "xr") re-e) (let-v (cat pfx "xm") im-e) (let-v (cat pfx "ax") (abs xr))
+        (let-v (cat pfx "ay") (abs xm)) (let-v (cat pfx "m") (max ax ay)) (let-v (cat pfx "ms") (sel (v= m 0.0) 1.0 m))
+        (let-v (cat pfx "dx") (/ xr ms)) (let-v (cat pfx "dy") (/ xm ms))
+        (let-v mag-var (min (* m (sqrt (mac fused dx dx (* dy dy)))) (vbits 2139095039)))
+        (let-v (cat pfx "t") (abs (sel (v< ay ax) dy dx)))
+        (stmt (ir/SLet (cat pfx "hi") (ir/TMask4) (m-x (v< 0.41421356237309503 tt))))
+        (let-v (cat pfx "u") (sel hi (/ (- tt 1.0) (+ tt 1.0)) tt)) (let-v (cat pfx "u2") (* u u))
+        (let-v (cat pfx "r0")
+          (mac fused u
+               (vhorner fused (pv pfx "u2") (list 0.1967771291 -0.3332252809 0.9999994232) (v-x -0.1110037221))
+               (sel hi 0.7853981633974483 0.0)))
+        (let-v (cat pfx "r1") (sel (v< ax ay) (- 1.5707963267948966 r0) r0))
+        (let-v (cat pfx "r2") (sel (v< xr 0.0) (- (vbits (PI-F32-BITS)) r1) r1))
+        (let-v phi-var (sel (v< xm 0.0) (neg r2) r2)))))
 
   ;; `wrap-pi-stmts` over 4 lanes for `|x| <= 15` or NaN, bit-identical there. Adding and removing `1.5 * 2^23` rounds the
   ;; turn count to nearest even; exact halves then land one turn away, which the `[-pi, pi)` fold undoes exactly.
   ;; `two_pi` is exactly `2 * pi` in f32, so `2 * r` against `+-two_pi` decides the fold without further constants.
-  (def- wrap-pi-v4 ((pfx str) (x-e ir/Expr) (out-var str)) -> (list ir/Stmt)
-    (let* ((vx (cat pfx "_wx")) (vr (cat pfx "_wr")) (vd (cat pfx "_wd"))
-           (big (ir/XVar (cat pfx "_wb"))) (tpi-e (ir/XVar (cat pfx "_wt"))) (r (ir/XVar vr)))
-      (list
-        (vlet vx x-e)
-        (vlet (cat pfx "_wb") (fc/kf32x4 12582912.0))
-        (vlet (cat pfx "_wt") (vbits (TWO-PI-F32-BITS)))
-        (vlet vr
-          (vsub (ir/XVar vx)
-            (vmul tpi-e
-              (vsub (vadd (vmul (ir/XVar vx) (vbits (INV-2PI-F32-BITS))) big) big))))
-        (vlet vd (vadd r r))
-        (vlet out-var
-                 (vsel (vle tpi-e (ir/XVar vd))
-                             (vsub r tpi-e)
-                             (vsel (vlt tpi-e (vneg (ir/XVar vd)))
-                                         (vadd r tpi-e) r))))))
+  (def- wrap-pi-v4 ((after (list ir/Stmt)) (pfx str) (x-e ir/Expr) (out-var str)) -> (list ir/Stmt)
+    (let* ((x (pv pfx "_wx")) (r (pv pfx "_wr")) (d (pv pfx "_wd")) (big (pv pfx "_wb")) (tpi (pv pfx "_wt")))
+      (onto after
+        (let-v (cat pfx "_wx") x-e) (let-v (cat pfx "_wb") 12582912.0) (let-v (cat pfx "_wt") (vbits (TWO-PI-F32-BITS)))
+        (let-v (cat pfx "_wr") (- x (* tpi (- (+ (* x (vbits (INV-2PI-F32-BITS))) big) big))))
+        (let-v (cat pfx "_wd") (+ r r))
+        (let-v out-var (sel (v<= tpi d) (- r tpi) (sel (v< tpi (neg d)) (+ r tpi) r))))))
 
   ;; ---- 1. Binaural 3D HRTF Spatializer (`NBinauralHrtf`, section 4.1) ----
 
@@ -265,170 +169,91 @@
     (if (fx>= i 128) (reverse acc)
       (ramp128-vals (fx+ i 1) (cons (ev/VF (fe/f32-round (f64/ (f64 i) 128.0))) acc))))
 
-  ;; Emit one direction's `P`-partition stereo complex MAC from mono FDL + `hrtf_atlas[dir-var]` into `(yl-r, yl-m, yr-r, yr-m)`.
-  (def- emit-hrtf-dir-mac ((n-dirs i64) (n-parts i64) (fdl-cap i64) (fused bool) (dir-var str)
-                           (yl-r str) (yl-m str) (yr-r str) (yr-m str)) -> (list ir/Stmt)
-    (let* ((i32 (ir/TI32)) (v4 (ir/TF32x4))
-           (cap-m1 (fx- fdl-cap 1))
-           (slot-stride (fx* 4 fdl-cap))
-           (dir-stride (fx* n-parts 528))
-           (arr-stride (fx* n-parts 132))
-           (j-stride (fx* n-parts 4))
-           (dcl (ir/IMulc dir-stride (ir/IClamp 0 (fx- n-dirs 1) (ir/IVar dir-var))))
-           (jp (ir/IAdd (ir/IMulc j-stride (ir/IVar "j")) (ir/IMulc 4 (ir/IVar "p"))))
-           (h-lr (ir/IAdd dcl jp))
-           (h-lm (ir/IAdd dcl (ir/IAdd (ir/IConst arr-stride) jp)))
-           (h-rr (ir/IAdd dcl (ir/IAdd (ir/IConst (fx* 2 arr-stride)) jp)))
-           (h-rm (ir/IAdd dcl (ir/IAdd (ir/IConst (fx* 3 arr-stride)) jp)))
-           (fdl-rd (ir/IAdd (ir/IMulc slot-stride (ir/IVar "j"))
-                            (ir/IMulc 4 (ir/IClamp 0 cap-m1 (ir/IVar "slot")))))
-           (bin-ix (ir/IMulc 4 (ir/IVar "j"))))
-      (list
-        (ir/SFor "j" 33
-          (list
-            (vlet "alr" (fc/kf32x4 0.0))
-            (vlet "alm" (fc/kf32x4 0.0))
-            (vlet "arr" (fc/kf32x4 0.0))
-            (vlet "arm" (fc/kf32x4 0.0))
-            (ir/SFor "p" n-parts
-              (list
-                (ir/SLet "slot" i32
-                         (ir/XIBin (ir/IAnd) i32
-                                   (ir/XIBin (ir/ISubW) i32 (ir/XVar "pos") (ir/XIdx (ir/IVar "p")))
-                                   (ir/XInt i32 cap-m1)))
-                (vlet "xr" (vld "fdl_r" fdl-rd))
-                (vlet "xm" (vld "fdl_m" fdl-rd))
-                (vlet "hlr" (vld "hrtf_atlas" h-lr))
-                (vlet "hlm" (vld "hrtf_atlas" h-lm))
-                (ir/SSet "alr" (fc/fmac fused v4 nil (ir/XVar "xr") (ir/XVar "hlr") (ir/XVar "alr")))
-                (ir/SSet "alr" (fc/fmac fused v4 t (ir/XVar "xm") (ir/XVar "hlm") (ir/XVar "alr")))
-                (ir/SSet "alm" (fc/fmac fused v4 nil (ir/XVar "xr") (ir/XVar "hlm") (ir/XVar "alm")))
-                (ir/SSet "alm" (fc/fmac fused v4 nil (ir/XVar "xm") (ir/XVar "hlr") (ir/XVar "alm")))
-                (vlet "hrr" (vld "hrtf_atlas" h-rr))
-                (vlet "hrm" (vld "hrtf_atlas" h-rm))
-                (ir/SSet "arr" (fc/fmac fused v4 nil (ir/XVar "xr") (ir/XVar "hrr") (ir/XVar "arr")))
-                (ir/SSet "arr" (fc/fmac fused v4 t (ir/XVar "xm") (ir/XVar "hrm") (ir/XVar "arr")))
-                (ir/SSet "arm" (fc/fmac fused v4 nil (ir/XVar "xr") (ir/XVar "hrm") (ir/XVar "arm")))
-                (ir/SSet "arm" (fc/fmac fused v4 nil (ir/XVar "xm") (ir/XVar "hrr") (ir/XVar "arm")))))
-            (vst yl-r bin-ix (ir/XVar "alr"))
-            (vst yl-m bin-ix (ir/XVar "alm"))
-            (vst yr-r bin-ix (ir/XVar "arr"))
-            (vst yr-m bin-ix (ir/XVar "arm")))))))
+  ;; Emit one direction's `P`-partition stereo complex MAC from mono FDL + `hrtf_atlas[dir-var]` into `(yl_r, yl_m, yr_r, yr_m)`.
+  (def- emit-hrtf-dir-mac ((after (list ir/Stmt)) (n-dirs i64) (n-parts i64) (fdl-cap i64) (fused bool) (dir-var str))
+      -> (list ir/Stmt)
+    (let* ((cap-m1 (fx- fdl-cap 1)) (arr-stride (fx* n-parts 132)) (bin-ix (ix-x (* 4 "j")))
+           (dcl (ix-x (* (fx* n-parts 528) (clamp 0 (fx- n-dirs 1) (ir/IVar dir-var)))))
+           (jp (ix-x (+ (* (fx* n-parts 4) "j") (* 4 "p")))) (h-lm (ix-x (+ dcl (+ (ir/IConst arr-stride) jp))))
+           (h-rr (ix-x (+ dcl (+ (ir/IConst (fx* 2 arr-stride)) jp))))
+           (h-rm (ix-x (+ dcl (+ (ir/IConst (fx* 3 arr-stride)) jp))))
+           (fdl-rd (ix-x (+ (* (fx* 4 fdl-cap) "j") (* 4 (clamp 0 cap-m1 "slot"))))))
+      (onto after
+        (for "j" 33
+          (let-v "alr" 0.0) (let-v "alm" 0.0) (let-v "arr" 0.0) (let-v "arm" 0.0)
+          (for "p" n-parts
+            (let-i "slot" (and (- "pos" (idx "p")) (con cap-m1))) (let-v "xr" (ld "fdl_r" fdl-rd))
+            (let-v "xm" (ld "fdl_m" fdl-rd)) (let-v "hlr" (ld "hrtf_atlas" (+ dcl jp)))
+            (let-v "hlm" (ld "hrtf_atlas" h-lm))
+            (set-v "alr" (mac fused "xr" "hlr" "alr")) (set-v "alr" (msub fused "xm" "hlm" "alr"))
+            (set-v "alm" (mac fused "xr" "hlm" "alm")) (set-v "alm" (mac fused "xm" "hlr" "alm"))
+            (let-v "hrr" (ld "hrtf_atlas" h-rr)) (let-v "hrm" (ld "hrtf_atlas" h-rm))
+            (set-v "arr" (mac fused "xr" "hrr" "arr")) (set-v "arr" (msub fused "xm" "hrm" "arr"))
+            (set-v "arm" (mac fused "xr" "hrm" "arm")) (set-v "arm" (mac fused "xm" "hrr" "arm")))
+          (st-v "yl_r" bin-ix "alr") (st-v "yl_m" bin-ix "alm") (st-v "yr_r" bin-ix "arr")
+          (st-v "yr_m" bin-ix "arm")))))
 
-  ;; Pack `(yl-r, yl-m, yr-r, yr-m)` -> 256-pt 2-in-1 stereo IFFT + scale -> `safe-f` second half into `(dst-l, dst-r)`.
-  (def- emit-hrtf-dir-ifft ((fused bool) (yl-r str) (yl-m str) (yr-r str) (yr-m str)
-                            (dst-l str) (dst-r str)) -> (list ir/Stmt)
-    (let ((v4 (ir/TF32x4)))
-      (append
-        (nfft/emit-stereo-ifft-pack 256 yl-r yl-m yr-r yr-m "pk_r" "pk_m")
-        (append
-          (nfft/emit-fft-perm-load-bufs 256 "bhr_perm" "pk_r" "pk_m" "re" "im")
-          (append
-            (nfft/emit-fft-stages 256 t fused "re" "im" "bhr_tw")
-            (append
-              (nfft/emit-fft-scale 256 "re" "im")
-              (list
-                (ir/SFor "i" 32
-                  (let ((ix (ir/IMulc 4 (ir/IVar "i")))
-                        (hi (ir/IAdd (ir/IConst 128) (ir/IMulc 4 (ir/IVar "i")))))
-                    (list
-                      (vst dst-l ix (fc/safe-t v4 (vld "re" hi)))
-                      (vst dst-r ix (fc/safe-t v4 (vld "im" hi)))))))))))))
+  ;; Pack `(yl_r, yl_m, yr_r, yr_m)` -> 256-pt 2-in-1 stereo IFFT + scale -> `safe32` second half into `(dst-l, dst-r)`.
+  (def- emit-hrtf-dir-ifft ((after (list ir/Stmt)) (fused bool) (dst-l str) (dst-r str)) -> (list ir/Stmt)
+    (let ((ix (ix-x (* 4 "i"))) (hi (ix-x (+ 128 (* 4 "i")))))
+      (onto after
+        (nfft/emit-stereo-inv 256 fused "bhr" "yl_r" "yl_m" "yr_r" "yr_m" "pk_r" "pk_m" "re" "im")
+        (for "i" 32 (st-v dst-l ix (safe (ld "re" hi))) (st-v dst-r ix (safe (ld "im" hi)))))))
 
   ;; Emit exact `(y_old == y_new) ? y_old : (y_old + w(n) * (y_new - y_old))` linear block blend for one channel, 4 frames per step `n`.
-  (def- emit-hrtf-blend-chan ((pfx str) (old-rn str) (new-rn str) (out-rn str)) -> (list ir/Stmt)
-    (let* ((ix (ir/IMulc 4 (ir/IVar "n"))) (yo (ir/XVar (cat pfx "_yo"))) (yn (ir/XVar (cat pfx "_yn"))))
-      (list
-        (vlet (cat pfx "_yo") (vld old-rn ix))
-        (vlet (cat pfx "_yn") (vld new-rn ix))
-        (vst out-rn ix (fc/safe-v4 (vsel (veq yo yn) yo (vadd yo (vmul (vld "bhr_w" ix) (vsub yn yo)))))))))
+  (def- emit-hrtf-blend-chan ((after (list ir/Stmt)) (s str)) -> (list ir/Stmt)
+    (let ((ix (ix-x (* 4 "n"))) (yo (pv s "_yo")) (yn (pv s "_yn")))
+      (onto after
+        (let-v (cat s "_yo") (ld (cat "yold_" s) ix)) (let-v (cat s "_yn") (ld (cat "ynew_" s) ix))
+        (st-v (cat "out_" s) ix (safe (sel (v= yo yn) yo (+ yo (* (ld "bhr_w" ix) (- yn yo)))))))))
 
   ;; Build regions for `binaural-hrtf-program`.
   (def- hrtf-regions ((n-dirs i64) (n-parts i64) (fdl-cap i64)) -> (list ir/Region)
-    (let ((atlas-len (fx* n-dirs (fx* n-parts 528)))
-          (fdl-len (fx* 132 fdl-cap)))
+    (append (nfft/fft-const-regions "bhr" 256)
       (append
-        (nfft/fft-const-regions "bhr" 256)
-        (append (list (ir/make-region "bhr_w" (ir/EF32) 128 16 (ir/KConst) ""))
-          (append (list (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) ""))
-          (append (list (ir/make-region "hrtf_atlas" (ir/EF32) atlas-len 16 (ir/KTable) ""))
-          (append (list (ir/make-region "in_buf" (ir/EF32) 256 16 (ir/KState) "hrtf") (ir/make-region "fdl_r" (ir/EF32) fdl-len 16 (ir/KState) "hrtf") (ir/make-region "fdl_m" (ir/EF32) fdl-len 16 (ir/KState) "hrtf"))
-          (append (list (ir/make-region "fdl_pos" (ir/EI32) 4 16 (ir/KState) "hrtf") (ir/make-region "active_dir" (ir/EI32) 4 16 (ir/KState) "hrtf"))
-          (append (list (ir/make-region "out_l" (ir/EF32) 128 16 (ir/KState) "hrtf") (ir/make-region "out_r" (ir/EF32) 128 16 (ir/KState) "hrtf"))
-          (append (list (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "hrtf"))
-          (fc/make-regions (ir/EF32) 16 (ir/KScratch) "hrtf" (list
-              (cons "re" 256) (cons "im" 256)
-              (cons "yl_r" 132) (cons "yl_m" 132) (cons "yr_r" 132) (cons "yr_m" 132)
-              (cons "pk_r" 256) (cons "pk_m" 256) (cons "yold_l" 128) (cons "yold_r" 128)
-              (cons "ynew_l" 128) (cons "ynew_r" 128)))))))))))))
+        (list (ir/make-region "bhr_w" (ir/EF32) 128 16 (ir/KConst) "")
+              (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")
+              (ir/make-region "hrtf_atlas" (ir/EF32) (fx* n-dirs (fx* n-parts 528)) 16 (ir/KTable) "")
+              (ir/make-region "in_buf" (ir/EF32) 256 16 (ir/KState) "hrtf")
+              (ir/make-region "fdl_r" (ir/EF32) (fx* 132 fdl-cap) 16 (ir/KState) "hrtf")
+              (ir/make-region "fdl_m" (ir/EF32) (fx* 132 fdl-cap) 16 (ir/KState) "hrtf")
+              (ir/make-region "fdl_pos" (ir/EI32) 4 16 (ir/KState) "hrtf")
+              (ir/make-region "active_dir" (ir/EI32) 4 16 (ir/KState) "hrtf")
+              (ir/make-region "out_l" (ir/EF32) 128 16 (ir/KState) "hrtf")
+              (ir/make-region "out_r" (ir/EF32) 128 16 (ir/KState) "hrtf")
+              (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "hrtf"))
+        (fc/make-regions (ir/EF32) 16 (ir/KScratch) "hrtf"
+          (list (cons "re" 256) (cons "im" 256) (cons "yl_r" 132) (cons "yl_m" 132) (cons "yr_r" 132) (cons "yr_m" 132)
+                (cons "pk_r" 256) (cons "pk_m" 256) (cons "yold_l" 128) (cons "yold_r" 128) (cons "ynew_l" 128)
+                (cons "ynew_r" 128))))))
 
   ;; Emit the `SKBlock 128` step body for `binaural-hrtf-program`.
   (def- hrtf-block-body ((n-dirs i64) (n-parts i64) (fdl-cap i64) (fused bool)) -> (list ir/Stmt)
-    (let* ((i32 (ir/TI32)) (v4 (ir/TF32x4))
-           (cap-m1 (fx- fdl-cap 1))
-           (slot-stride (fx* 4 fdl-cap))
-           (fdl-wr-ix (ir/IAdd (ir/IMulc slot-stride (ir/IVar "j"))
-                               (ir/IMulc 4 (ir/IClamp 0 cap-m1 (ir/IVar "pos")))))
-           (pre-init
-             (list
-               ;; Only the spectrum packer writes in an order the dominance check cannot follow; other scratch is filled by plain loops.
-               (ir/SFor "z" 64
-                 (let ((ix (ir/IMulc 4 (ir/IVar "z"))) (zv (fc/kf32x4 0.0)))
-                   (list (vst "pk_r" ix zv) (vst "pk_m" ix zv))))
-               (ir/SFor "i" 32
-                 (let ((ix (ir/IMulc 4 (ir/IVar "i"))))
-                   (list (vst "in_buf" ix (ir/XGuard v4 (vld "in_buf" (ir/IAdd ix (ir/IConst 128))) (fc/kf32x4 0.0))))))
-               (ir/SFor "i" 128
-                 (list (ir/SStore (ir/TF32) "in_buf" (ir/IAdd (ir/IVar "i") (ir/IConst 128)) (fc/safe-f (ir/XBlockIn 0 (ir/IVar "i"))))))))
-           (fft-push
-             (append
-               (nfft/emit-fft-perm-load-bufs 256 "bhr_perm" "in_buf" "" "re" "im")
-               (append
-                 (nfft/emit-fft-stages 256 nil fused "re" "im" "bhr_tw")
-                 (list
-                   ;; Bins 0..128 go to the delay line straight from the FFT. Clear pad lanes 129..131, which are filtered too.
-                   (ir/SStore (ir/TF32) "im" (ir/IConst 0) (fc/kf32 0.0))
-                   (vst "im" (ir/IConst 128) (fc/kf32x4 0.0))
-                   (vst "re" (ir/IConst 128) (ir/XInsert v4 0 (fc/kf32x4 0.0) (ir/XLoad (ir/TF32) "re" (ir/IConst 128))))
-                   (ir/SLet "pos" i32 (ir/XIBin (ir/IAnd) i32 (ir/XLoad i32 "fdl_pos" (ir/IConst 0)) (ir/XInt i32 cap-m1)))
-                   (ir/SFor "j" 33
-                     (let ((bin-ix (ir/IMulc 4 (ir/IVar "j"))))
-                       (list
-                         (vst "fdl_r" fdl-wr-ix (fc/safe-t v4 (vld "re" bin-ix)))
-                         (vst "fdl_m" fdl-wr-ix (fc/safe-t v4 (vld "im" bin-ix))))))
-                   (ir/SLet "raw_d" (ir/TF32) (ir/XLoad (ir/TF32) "g_params" (ir/IConst 0)))
-                   (ir/SLet "tgt_raw" i32 (round-half-away-i32-expr (ir/XVar "raw_d")))
-                   (ir/SLet "tgt_d" i32 (ir/XIdx (ir/IClamp 0 (fx- n-dirs 1) (ir/IVar "tgt_raw"))))
-                   (ir/SLet "act_raw" i32 (ir/XLoad i32 "active_dir" (ir/IConst 0)))
-                   (ir/SLet "act_d" i32 (ir/XIdx (ir/IClamp 0 (fx- n-dirs 1) (ir/IVar "act_raw"))))))))
-           (old-eval
-             (append (emit-hrtf-dir-mac n-dirs n-parts fdl-cap fused "act_d" "yl_r" "yl_m" "yr_r" "yr_m")
-                     (emit-hrtf-dir-ifft fused "yl_r" "yl_m" "yr_r" "yr_m" "yold_l" "yold_r")))
-           (same-arm
-             (list
-               (ir/SFor "i" 32
-                 (let ((ix (ir/IMulc 4 (ir/IVar "i"))))
-                   ;; `yold_*` are already `safe32`; the guard alone satisfies the recurrence check.
-                   (list (vst "out_l" ix (ir/XGuard v4 (vld "yold_l" ix) (fc/kf32x4 0.0)))
-                         (vst "out_r" ix (ir/XGuard v4 (vld "yold_r" ix) (fc/kf32x4 0.0))))))))
-           (xfade-arm
-             (append
-               (emit-hrtf-dir-mac n-dirs n-parts fdl-cap fused "tgt_d" "yl_r" "yl_m" "yr_r" "yr_m")
-               (append
-                 (emit-hrtf-dir-ifft fused "yl_r" "yl_m" "yr_r" "yr_m" "ynew_l" "ynew_r")
-                 (list
-                   (ir/SFor "n" 32
-                     (append (emit-hrtf-blend-chan "l" "yold_l" "ynew_l" "out_l")
-                             (emit-hrtf-blend-chan "r" "yold_r" "ynew_r" "out_r")))
-                   (ir/SStore i32 "active_dir" (ir/IConst 0) (ir/XVar "tgt_d"))))))
-           (tail
-             (list
-               (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XVar "tgt_d") (ir/XVar "act_d")) same-arm xfade-arm)
-               (ir/SStore i32 "fdl_pos" (ir/IConst 0)
-                          (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "pos") (ir/XInt i32 1))
-                                    (ir/XInt i32 cap-m1)))
-               (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0)))))
-      (append pre-init (append fft-push (append old-eval tail)))))
+    (let* ((cap-m1 (fx- fdl-cap 1)) (dir-max (fx- n-dirs 1)) (ix (ix-x (* 4 "i")))
+           (bin-ix (ix-x (* 4 "j"))) (fdl-wr-ix (ix-x (+ (* (fx* 4 fdl-cap) "j") (* 4 (clamp 0 cap-m1 "pos"))))))
+      (stmts
+        ;; Only the spectrum packer writes in an order the dominance check cannot follow; other scratch is filled by plain loops.
+        (zero-each "z" 64 (list "pk_r" "pk_m"))
+        (for "i" 32 (st-v "in_buf" ix (guard (ld "in_buf" (+ ix 128)) 0.0)))
+        (for "i" 128 (st-f "in_buf" (+ "i" 128) (safe (in 0 "i"))))
+        (splice (nfft/emit-fft-perm-load-bufs 256 "bhr_perm" "in_buf" "" "re" "im"))
+        (splice (nfft/emit-fft-stages 256 nil fused "re" "im" "bhr_tw"))
+        ;; Bins 0..128 go to the delay line straight from the FFT. Clear pad lanes 129..131, which are filtered too.
+        (st-f "im" 0 0.0) (st-v "im" 128 0.0) (st-v "re" 128 (ins 0 0.0 (ld "re" 128)))
+        (let-i "pos" (and (ld "fdl_pos" 0) (con cap-m1)))
+        (for "j" 33 (st-v "fdl_r" fdl-wr-ix (safe (ld "re" bin-ix))) (st-v "fdl_m" fdl-wr-ix (safe (ld "im" bin-ix))))
+        (let-f "raw_d" (ld "g_params" 0)) (let-i "tgt_raw" (round-half-away-i32-expr (ir/XVar "raw_d")))
+        (let-i "tgt_d" (idx (clamp 0 dir-max "tgt_raw"))) (let-i "act_raw" (ld "active_dir" 0))
+        (let-i "act_d" (idx (clamp 0 dir-max "act_raw"))) (emit-hrtf-dir-mac n-dirs n-parts fdl-cap fused "act_d")
+        (emit-hrtf-dir-ifft fused "yold_l" "yold_r")
+        (if-m (i= "tgt_d" "act_d")
+          ;; `yold_*` are already `safe32`; the guard alone satisfies the recurrence check.
+          (stmts (for "i" 32 (st-v "out_l" ix (guard (ld "yold_l" ix) 0.0))
+                      (st-v "out_r" ix (guard (ld "yold_r" ix) 0.0))))
+          (stmts
+            (emit-hrtf-dir-mac n-dirs n-parts fdl-cap fused "tgt_d") (emit-hrtf-dir-ifft fused "ynew_l" "ynew_r")
+            (for "n" 32 (emit-hrtf-blend-chan "l") (emit-hrtf-blend-chan "r")) (st-i "active_dir" 0 "tgt_d")))
+        (st-i "fdl_pos" 0 (and (+ "pos" 1) (con cap-m1))) (st-i "rd_idx" 0 0))))
 
   ;; Build certified `NBinauralHrtf` Program (`1 in -> 2 out`, `B = 128`, `latency_frames = 128`, `sr in {44100, 48000}`, `n-dirs >= 1`, `n-parts in {1, 2, 4}`, setup-loaded `M * P * 528` `KTable` atlas).
   (def binaural-hrtf-program ((sr i64) (n-dirs i64) (n-parts i64) (fused bool)) -> sc/Program
@@ -440,29 +265,21 @@
       ((not (or (fx= n-parts 1) (fx= n-parts 2) (fx= n-parts 4)))
        (error "audio_rt.nodes_spatial: n-parts must be 1, 2, or 4"))
       (t
-       (let* ((i32 (ir/TI32))
-              (fdl-cap (_cu/next-pow2-3 n-parts 1))
-              (atlas-len (fx* n-dirs (fx* n-parts 528)))
-              (kname (cat "adsp_binaural_hrtf_" (if (fx= sr 44100) "44k" "48k")))
+       (let* ((fdl-cap (_cu/next-pow2-3 n-parts 1))
               (ps (list (sc/make-paramspec 0 "dir_idx" "g_params" 0 0.0 (f64 (fx- n-dirs 1)) 0.0 t 0.0)))
-              (tables (list (sc/make-tablespec 0 "hrtf_atlas" "hrtf_atlas" atlas-len 0 nil)))
-              (consts (append (nfft/fft-const-inits "bhr" 256)
-                              (list (sc/make-constinit "bhr_w" (ramp128-vals 0 nil)))))
-              (regs (hrtf-regions n-dirs n-parts fdl-cap))
+              (tables (list (sc/make-tablespec 0 "hrtf_atlas" "hrtf_atlas" (fx* n-dirs (fx* n-parts 528)) 0 nil)))
               (st-blk (ir/make-step "hrtf" (ir/SKBlock 128) 1 0 (hrtf-block-body n-dirs n-parts fdl-cap fused)))
               (st-fr (ir/make-step "hrtf" (ir/SKFrame) 0 2
-                       (list
-                         (ir/SLet "ri" i32 (ir/XLoad i32 "rd_idx" (ir/IConst 0)))
-                         (ir/SOut 0 (ir/XLoad (ir/TF32) "out_l" (ir/IMask 7 (ir/IVar "ri"))))
-                         (ir/SOut 1 (ir/XLoad (ir/TF32) "out_r" (ir/IMask 7 (ir/IVar "ri"))))
-                         (ir/SStore i32 "rd_idx" (ir/IConst 0)
-                                    (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1))
-                                              (ir/XInt i32 127))))))
-              (kern (ir/make-kernel kname 128 1 2 (list sr) 6 16 8 fused 67108864 regs (list st-blk st-fr))))
-         (sc/program-build kern 128 ps tables nil nil
-                           (list (list (sc/WireIn 0)) nil)
-                           (list (sc/WireOut 1 0) (sc/WireOut 1 1))
-                           nil consts nil)))))
+                       (stmts
+                         (let-i "ri" (ld "rd_idx" 0)) (out 0 (ld "out_l" (mask 7 "ri")))
+                         (out 1 (ld "out_r" (mask 7 "ri"))) (st-i "rd_idx" 0 (and (+ "ri" 1) 127)))))
+              (kern (ir/make-kernel (cat "adsp_binaural_hrtf_" (if (fx= sr 44100) "44k" "48k")) 128 1 2 (list sr) 6 16 8
+                                    fused 67108864 (hrtf-regions n-dirs n-parts fdl-cap) (list st-blk st-fr))))
+         (sc/program-build kern 128 ps tables nil nil (list (list (sc/WireIn 0)) nil)
+                           (list (sc/WireOut 1 0) (sc/WireOut 1 1)) nil
+                           (append (nfft/fft-const-inits "bhr" 256)
+                                   (list (sc/make-constinit "bhr_w" (ramp128-vals 0 nil))))
+                           nil)))))
 
   ;; ---- 2. Zero-Phase Peak-Locked STFT Phase-Vocoder (`NPitchShift`, section 4.2) ----
 
@@ -472,11 +289,8 @@
       (let ((w (f64* gain (f64* 0.5 (f64- 1.0 (mp/cos (f64/ (f64* 6.2831853071795864769 (f64 i)) 1024.0)))))))
         (pv-hann-vals (fx+ i 1) gain (cons (ev/VF (fe/f32-round w)) acc)))))
 
-  ;; Compute bin angular frequency `omega_k = f32(k * (two_pi_f32 / 1024.0))` inline (0-ULP identical, -2 KB rodata).
-  (def- pv-omega-expr ((k ir/IExpr)) -> ir/Expr
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32))
-          (step (fe/f32-div (fe/f32-of-bits (TWO-PI-F32-BITS)) 1024.0)))
-      (ir/XFBin (ir/FMul) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XIdx k)) (fc/kf32 step))))
+  ;; Bin spacing `two_pi_f32 / 1024.0` in f32.
+  (def- pv-bin-step () -> f64 (fe/f32-div (fe/f32-of-bits (TWO-PI-F32-BITS)) 1024.0))
 
   ;; Build exact pre-reduced nominal hop advances `nom_adv[k & 3] in {0, pi/2, pi, -pi/2}`.
   (def- pv-nom-adv-vals () -> (list ev/Val)
@@ -487,12 +301,9 @@
 
   ;; `KConst` regions for `NPitchShift` (compact 1024-pt FFT quarter-wave, Hann window, nominal advance, lane ramp `0..3`).
   (def pv-const-regions () -> (list ir/Region)
-    (append
-      (nfft/fft-compact-const-regions "pv" 1024)
-      (list
-        (ir/make-region "pv_win" (ir/EF32) 1024 16 (ir/KConst) "")
-        (ir/make-region "pv_nom_adv" (ir/EF32) 4 16 (ir/KConst) "")
-        (ir/make-region "pv_ramp" (ir/EF32) 4 16 (ir/KConst) ""))))
+    (append (nfft/fft-compact-const-regions "pv" 1024)
+      (fc/make-regions (ir/EF32) 16 (ir/KConst) ""
+                       (list (cons "pv_win" 1024) (cons "pv_nom_adv" 4) (cons "pv_ramp" 4)))))
 
   ;; `ConstInit` payloads for `NPitchShift`.
   (def pv-const-inits () -> (list sc/ConstInit)
@@ -510,24 +321,17 @@
   ;; `TF32x4` groups in a per-bin array.
   (def- BIN-GROUPS () -> i64 129)
 
-  ;; Per-channel `KState` regions for channel `c` (`0` or `1`) of `NPitchShift`.
-  (def- pv-chan-state-regions ((c i64)) -> (list ir/Region)
-    (let ((s (str c)))
-      (list
-        (ir/make-region (cat "in_" s) (ir/EF32) 1024 16 (ir/KState) "pv")
-        (ir/make-region (cat "ola_" s) (ir/EF32) 1024 16 (ir/KState) "pv")
-        (ir/make-region (cat "out_" s) (ir/EF32) 256 16 (ir/KState) "pv")
-        (ir/make-region (cat "prev_phi_" s) (ir/EF32) (BINS-V) 16 (ir/KState) "pv")
-        (ir/make-region (cat "prev_mv_" s) (ir/EF32) (BINS-V) 16 (ir/KState) "pv"))))
+  ;; Per-channel `KState` regions for channel `s` (`"0"` or `"1"`) of `NPitchShift`.
+  (def- pv-chan-state-regions ((s str)) -> (list ir/Region)
+    (fc/make-regions (ir/EF32) 16 (ir/KState) "pv"
+      (list (cons (cat "in_" s) 1024) (cons (cat "ola_" s) 1024) (cons (cat "out_" s) 256)
+            (cons (cat "prev_phi_" s) (BINS-V)) (cons (cat "prev_mv_" s) (BINS-V)))))
 
   ;; All persistent `KState` regions for `NPitchShift` (including unpacked `pv_{perm,tw}` populated once on frame 0).
   (def pv-state-regions ((chans i64)) -> (list ir/Region)
-    (append
-      (nfft/fft-compact-state-regions "pv" 1024 "pv")
-      (append
-        (pv-chan-state-regions 0)
-        (append
-          (if (fx= chans 2) (pv-chan-state-regions 1) nil)
+    (append (nfft/fft-compact-state-regions "pv" 1024 "pv")
+      (append (pv-chan-state-regions "0")
+        (append (if (fx= chans 2) (pv-chan-state-regions "1") nil)
           (list
             (ir/make-region "prev_rot" (ir/EF32) (BINS-V) 16 (ir/KState) "pv")
             (ir/make-region "prev_rv" (ir/EI32) (BINS-V) 16 (ir/KState) "pv")
@@ -558,585 +362,360 @@
     (if (null names) rest
       (cons (ir/make-region (car names) el n 16 (ir/KScratch) "pv") (pv-scratch el n (cdr names) rest))))
 
-  ;; Statements `s0` of channel 0, followed by `s1` of channel 1 when stereo.
-  (def- for-chans ((chans i64) (s0 (list ir/Stmt)) (s1 (list ir/Stmt))) -> (list ir/Stmt)
-    (if (fx= chans 2) (append s0 s1) s0))
-
   ;; Pass 1a: compute `mag_c[k]` and `phi_c[k]`, the peak magnitude `pv_fpeak` over bins `0..512` of all channels, and the
   ;; bin center frequencies `k * two_pi / 1024`, parked in `tf_0` for pass 1b. `bn` holds the 4 bin numbers (exact).
-  (def- emit-pv-mag-phi ((chans i64) (fused bool)) -> (list ir/Stmt)
-    (let* ((k (ir/IMulc 4 (ir/IVar "k"))) (step (fe/f32-div (fe/f32-of-bits (TWO-PI-F32-BITS)) 1024.0))
-           (stereo (fx= chans 2)))
-      (list
-        (vlet "pv_fpv" (fc/kf32x4 0.0))
-        (vlet "bn" (vld "pv_ramp" (ir/IConst 0)))
-        (ir/SFor "k" (BIN-GROUPS)
-          (append
-            (list
-              (vlet "om" (vmul (ir/XVar "bn") (fc/kf32x4 step)))
-              (vst "tf_0" k (ir/XVar "om"))
-              (ir/SSet "bn" (vadd (ir/XVar "bn") (fc/kf32x4 4.0))))
-            (append
-              ;; Bin 512 sits at exactly `pi`, so pad lanes are the ones above it.
-              (if stereo nil (list (ir/SLet "in_n" (ir/TMask4) (vle (ir/XVar "om") (vbits (PI-F32-BITS))))))
-              (for-chans chans (mag-phi-chan fused stereo "0" k) (mag-phi-chan fused stereo "1" k)))))
-        (ir/SLet "pv_fpeak" (ir/TF32) (max-lanes "pv_fpv" 3 (fc/kf32 0.0))))))
+  (def- emit-pv-mag-phi ((after (list ir/Stmt)) (chans i64) (fused bool)) -> (list ir/Stmt)
+    (let ((k (ix-x (* 4 "k"))) (stereo (fx= chans 2)))
+      (onto after
+        (let-v "pv_fpv" 0.0) (let-v "bn" (ld "pv_ramp" 0))
+        (for "k" (BIN-GROUPS)
+          (let-v "om" (* "bn" (con (pv-bin-step)))) (st-v "tf_0" k "om") (set-v "bn" (+ "bn" 4.0))
+          ;; Bin 512 sits at exactly `pi`, so pad lanes are the ones above it.
+          (b-when (not stereo) (stmt (ir/SLet "in_n" (ir/TMask4) (m-x (v<= "om" (vbits (PI-F32-BITS)))))))
+          (mag-phi-chan fused stereo "0" k) (b-when stereo (mag-phi-chan fused stereo "1" k)))
+        (let-f "pv_fpeak" (max-lanes "pv_fpv" 3 (f-x 0.0))))))
 
   ;; Largest of `acc` and lanes `0..i` of vector local `nm`.
   (def- max-lanes ((nm str) (i i64) (acc ir/Expr)) -> ir/Expr
-    (if (fx< i 0) acc
-      (max-lanes nm (fx- i 1) (ir/XFBin (ir/FPmax) (ir/TF32) (ir/XExtract (ir/TF32x4) i (ir/XVar nm)) acc))))
+    (if (fx< i 0) acc (max-lanes nm (fx- i 1) (f-x (max (lane i (ir/XVar nm)) acc)))))
 
   ;; Analysis values of `rn` at bins `k ..` with silent pad lanes. Both arms of the stereo forward FFT leave zeros there; the
   ;; full mono spectrum has mirror bins.
   (def- vld-bins ((stereo bool) (rn str) (k ir/IExpr)) -> ir/Expr
-    (if stereo (vld rn k) (vsel (ir/XVar "in_n") (vld rn k) (fc/kf32x4 0.0))))
+    (if stereo (v-x (ld rn k)) (v-x (sel "in_n" (ld rn k) 0.0))))
 
   ;; Pass 1a for channel `s` at bins `k ..`.
-  (def- mag-phi-chan ((fused bool) (stereo bool) (s str) (k ir/IExpr)) -> (list ir/Stmt)
-    (append
-      (emit-polar-v4 fused (cat "p" s) (vld-bins stereo (cat "an_re_" s) k) (vld-bins stereo (cat "an_im_" s) k) (cat "mg" s) (cat "ph" s))
-      (list
-        (vst (cat "mag_" s) k (pv "mg" s))
-        (vst (cat "phi_" s) k (pv "ph" s))
-        (ir/SSet "pv_fpv" (vmax (ir/XVar "pv_fpv") (pv "mg" s))))))
+  (def- mag-phi-chan ((after (list ir/Stmt)) (fused bool) (stereo bool) (s str) (k ir/IExpr)) -> (list ir/Stmt)
+    (onto after
+      (emit-polar-v4 fused (cat "p" s) (vld-bins stereo (cat "an_re_" s) k) (vld-bins stereo (cat "an_im_" s) k)
+                     (cat "mg" s) (cat "ph" s))
+      (st-v (cat "mag_" s) k (pv "mg" s)) (st-v (cat "phi_" s) k (pv "ph" s))
+      (set-v "pv_fpv" (max "pv_fpv" (pv "mg" s)))))
 
   ;; Pass 1b: compute validity `mv_c` (magnitude above the -120 dB floor), two-hop validity `h2_c` (stereo), `dphi`, and
   ;; `tf_c` using `pv_fpeak` and exact `pv_nom_adv[k & 3]` (prior `prev_phi_c` / `prev_mv_c` remain read-only until Step 3
   ;; commit!). Validities are 1.0 or 0.0. `|phi| <= pi`, so the phase step stays within `3 pi`.
-  (def- emit-pv-freq ((chans i64)) -> (list ir/Stmt)
-    (let ((v4 (ir/TF32x4)) (k (ir/IMulc 4 (ir/IVar "k"))))
-      (list
-        (vlet "pv_thr" (ir/XSplat v4 (ir/XFBin (ir/FMul) (ir/TF32) (fc/kf32 1.0e-6) (ir/XVar "pv_fpeak"))))
-        (vlet "pv_na" (vld "pv_nom_adv" (ir/IConst 0)))
-        (ir/SFor "k" (BIN-GROUPS)
-          (cons (vlet "om" (vld "tf_0" k))
-            (for-chans chans (freq-chan (fx= chans 2) "0" k) (freq-chan t "1" k)))))))
+  (def- emit-pv-freq ((after (list ir/Stmt)) (chans i64)) -> (list ir/Stmt)
+    (let ((k (ix-x (* 4 "k"))) (stereo (fx= chans 2)))
+      (onto after
+        (let-v "pv_thr" (splat (* 1.0e-6 "pv_fpeak"))) (let-v "pv_na" (ld "pv_nom_adv" 0))
+        (for "k" (BIN-GROUPS)
+          (let-v "om" (ld "tf_0" k)) (freq-chan stereo "0" k) (b-when stereo (freq-chan t "1" k))))))
 
   ;; Shared energy `E[k]` in `[0, 1]`, needed only when the pitch moves. Overflow-safe up to `FLT_MAX`:
   ;; `(|M|^2 + |S|^2) / pv_fpeak^2 == 0.5 * ((mag_0/pv_fpeak)^2 + (mag_1/pv_fpeak)^2)`. A vector select computes both of
   ;; its sides, so a silent hop divides by 1 instead of masking `0 / 0`, which would raise the invalid exception.
-  (def- emit-pv-energy ((chans i64) (fused bool)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (k (ir/IMulc 4 (ir/IVar "k"))) (m0 (ir/XVar "m0")) (m1 (ir/XVar "m1"))
-           (peak (ir/XVar "pv_fpeak"))
-           (e (if (fx= chans 1) (vmul m0 m0)
-                (vmul (fc/kf32x4 0.5) (fc/fmac fused v4 nil m0 m0 (vmul m1 m1))))))
-      (list
-        (vlet "fp_v" (ir/XSplat v4 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (fc/kf32 0.0) peak) peak (fc/kf32 1.0))))
-        (ir/SFor "k" (BIN-GROUPS)
-          (append (for-chans chans (list (norm-mag "0" k)) (list (norm-mag "1" k)))
-                  (list (vst "en" k (fc/safe-v4 e))))))))
-
-  ;; Bind `m<s>` to the magnitudes of channel `s` relative to the peak.
-  (def- norm-mag ((s str) (k ir/IExpr)) -> ir/Stmt (plet "m" s (vdiv (vld (cat "mag_" s) k) (ir/XVar "fp_v"))))
+  (def- emit-pv-energy ((after (list ir/Stmt)) (chans i64) (fused bool)) -> (list ir/Stmt)
+    (let ((k (ix-x (* 4 "k"))) (stereo (fx= chans 2)))
+      (onto after
+        (let-v "fp_v" (splat (sel (f< 0.0 "pv_fpeak") "pv_fpeak" 1.0)))
+        (for "k" (BIN-GROUPS)
+          (let-v "m0" (/ (ld "mag_0" k) "fp_v")) (b-when stereo (let-v "m1" (/ (ld "mag_1" k) "fp_v")))
+          (st-v "en" k (safe (if stereo (v-x (* 0.5 (mac fused "m0" "m0" (* "m1" "m1")))) (v-x (* "m0" "m0")))))))))
 
   ;; Pass 1b for channel `s` at bins `k ..`: validity, two-hop validity, and measured frequency.
-  (def- freq-chan ((stereo bool) (s str) (k ir/IExpr)) -> (list ir/Stmt)
-    (let ((mg (pv "mg" s)) (pmv (pv "pmv" s)) (om (ir/XVar "om")) (thr (ir/XVar "pv_thr")))
-      (append
-        (list
-          (plet "mg" s (vld (cat "mag_" s) k))
-          (plet "pmv" s (vld (cat "prev_mv_" s) k))
-          (plet "mv" s (vsel (vlt thr mg) (fc/kf32x4 1.0) (fc/kf32x4 0.0)))
-          (vst (cat "mv_" s) k (pv "mv" s)))
-        (append
-          (if stereo (list (vst (cat "h2_" s) k (vmul (pv "mv" s) pmv))) nil)
-          (append
-            (wrap-pi-v4 (cat "dp" s) (vsub (vsub (vld (cat "phi_" s) k) (vld (cat "prev_phi_" s) k)) (ir/XVar "pv_na")) (cat "dphi" s))
-            (list
-              (vst (cat "tf_" s) k
-                (vsel (vlt thr (vmul mg pmv)) (vadd om (vmul (pv "dphi" s) (fc/kf32x4 0.00390625))) om))))))))
+  (def- freq-chan ((after (list ir/Stmt)) (stereo bool) (s str) (k ir/IExpr)) -> (list ir/Stmt)
+    (let ((mg (pv "mg" s)) (pmv (pv "pmv" s)))
+      (onto after
+        (let-v (cat "mg" s) (ld (cat "mag_" s) k)) (let-v (cat "pmv" s) (ld (cat "prev_mv_" s) k))
+        (let-v (cat "mv" s) (sel (v< "pv_thr" mg) 1.0 0.0)) (st-v (cat "mv_" s) k (pv "mv" s))
+        (b-when stereo (st-v (cat "h2_" s) k (* (pv "mv" s) pmv)))
+        (wrap-pi-v4 (cat "dp" s) (v-x (- (- (ld (cat "phi_" s) k) (ld (cat "prev_phi_" s) k)) "pv_na")) (cat "dphi" s))
+        (st-v (cat "tf_" s) k (sel (v< "pv_thr" (* mg pmv)) (+ "om" (* (pv "dphi" s) 0.00390625)) "om")))))
 
   ;; Store local `v` of vector type `ty` at group `ix` of every region in `rns`.
-  (def- fill-each ((ty ir/Ty) (v str) (ix ir/IExpr) (rns (list str)) (rest (list ir/Stmt))) -> (list ir/Stmt)
-    (if (null rns) rest
-      (cons (ir/SStore ty (car rns) ix (ir/XVar v)) (fill-each ty v ix (cdr rns) rest))))
+  (def- fill-each ((after (list ir/Stmt)) (ty ir/Ty) (v str) (ix ir/IExpr) (rns (list str))) -> (list ir/Stmt)
+    (if (null rns) after (cons (ir/SStore ty (car rns) ix (ir/XVar v)) (fill-each after ty v ix (cdr rns)))))
 
-  ;; Names `pfx0` and, for stereo, `pfx1`.
-  (def- chan-names ((chans i64) (pfx str)) -> (list str)
-    (cons (cat pfx "0") (if (fx= chans 2) (list (cat pfx "1")) nil)))
+  ;; Four lanes of i32 constant `v`.
+  (def- i4-k ((v i64)) -> ir/Expr (ir/XSplat (ir/TI32x4) (fc/ki32 v)))
 
   ;; Clear all synthesis scratch arrays unconditionally before branch dispatch (satisfies `check.aln` dominance).
-  (def- emit-pv-zero-scratch ((chans i64)) -> (list ir/Stmt)
-    (let* ((v4 (ir/TF32x4)) (i4 (ir/TI32x4)) (ix (ir/IMulc 4 (ir/IVar "z")))
-           (spec (fill-each v4 "z_f" ix (append (chan-names chans "syn_re_") (chan-names chans "syn_im_")) nil))
-           ;; Arrays indexed by target slot or filled past bin 511 have 1024 elements.
-           (wide (fill-each i4 "z_m1" ix (list "cur_pk" "sk_src") (fill-each v4 "z_low" ix (list "syn_bmag") nil)))
-           (bins (fill-each i4 "z_m1" ix (list "best_pk")
-                   (fill-each v4 "z_low" ix (list "best_pk_e")
-                     (fill-each i4 "z_i" ix (list "is_pk" "pk_delta" "pk_list" "nxt_rv")
-                       (fill-each v4 "z_f" ix (list "pk_tf" "pk_sin" "nxt_rot") (list (vst "pk_cos" ix (fc/kf32x4 1.0)))))))))
-      (list
-        (vlet "z_f" (fc/kf32x4 0.0))
-        (ir/SLet "z_i" i4 (ir/XSplat i4 (fc/ki32 0)))
-        (ir/SLet "z_m1" i4 (ir/XSplat i4 (fc/ki32 -1)))
+  (def- emit-pv-zero-scratch ((after (list ir/Stmt)) (chans i64)) -> (list ir/Stmt)
+    (let* ((v4 (ir/TF32x4)) (i4 (ir/TI32x4)) (ix (ix-x (* 4 "z"))) (stereo (fx= chans 2))
+           (spec (fill-each nil v4 "z_f" ix
+                   (if stereo (list "syn_re_0" "syn_re_1" "syn_im_0" "syn_im_1") (list "syn_re_0" "syn_im_0")))))
+      (onto after
+        (let-v "z_f" 0.0) (stmt (ir/SLet "z_i" i4 (i4-k 0))) (stmt (ir/SLet "z_m1" i4 (i4-k -1)))
         ;; Below every bin energy, so the first bid for a target always wins.
-        (vlet "z_low" (fc/kf32x4 -1.0))
-        (ir/SFor "z" 64 (fill-each v4 "z_f" ix (chan-names chans "ola_out_") nil))
+        (let-v "z_low" -1.0)
+        (for "z" 64 (fill-each v4 "z_f" ix (if stereo (list "ola_out_0" "ola_out_1") (list "ola_out_0"))))
         ;; A stereo half spectrum has as many groups as the bin arrays; the full mono spectrum has 256.
-        (ir/SFor "z" (BIN-GROUPS) (if (fx= chans 2) (append spec bins) bins))
-        (ir/SFor "z" 256 (if (fx= chans 2) wide (append spec wide))))))
+        (for "z" (BIN-GROUPS)
+          (b-when stereo (splice spec)) (fill-each i4 "z_m1" ix (list "best_pk")) (st-v "best_pk_e" ix "z_low")
+          (fill-each i4 "z_i" ix (list "is_pk" "pk_delta" "pk_list" "nxt_rv"))
+          (fill-each v4 "z_f" ix (list "pk_tf" "pk_sin" "nxt_rot")) (st-v "pk_cos" ix 1.0))
+        ;; Arrays indexed by target slot or filled past bin 511 have 1024 elements.
+        (for "z" 256
+          (b-when (not stereo) (splice spec)) (fill-each i4 "z_m1" ix (list "cur_pk" "sk_src"))
+          (st-v "syn_bmag" ix "z_low")))))
 
   ;; Unity-ratio branch: copy analysis spectrum verbatim and mark `nxt_rot = 0, nxt_rv = 1`.
   (def- emit-pv-unity-copy ((chans i64)) -> (list ir/Stmt)
-    (let* ((i4 (ir/TI32x4)) (ix (ir/IMulc 4 (ir/IVar "i")))
-           (cp (for-chans chans (copy-spec-chan "0" ix) (copy-spec-chan "1" ix)))
-           (rot (list (vst "nxt_rot" ix (fc/kf32x4 0.0))
-                      (ir/SStore i4 "nxt_rv" ix (ir/XSplat i4 (fc/ki32 1))))))
-      (if (fx= chans 2)
-        (list (ir/SFor "i" (BIN-GROUPS) (append cp rot)))
-        (list (ir/SFor "i" 256 cp) (ir/SFor "i" (BIN-GROUPS) rot)))))
+    (let ((ix (ix-x (* 4 "i"))) (stereo (fx= chans 2)))
+      (stmts
+        (b-when (not stereo) (for "i" 256 (copy-spec-chan "0" ix)))
+        (for "i" (BIN-GROUPS)
+          (b-when stereo (copy-spec-chan "0" ix) (copy-spec-chan "1" ix)) (st-v "nxt_rot" ix 0.0)
+          (stmt (ir/SStore (ir/TI32x4) "nxt_rv" ix (i4-k 1)))))))
 
   ;; Copy the analysis spectrum of channel `s` to its synthesis spectrum at group `ix`.
-  (def- copy-spec-chan ((s str) (ix ir/IExpr)) -> (list ir/Stmt)
-    (list (vst (cat "syn_re_" s) ix (vld (cat "an_re_" s) ix))
-          (vst (cat "syn_im_" s) ix (vld (cat "an_im_" s) ix))))
+  (def- copy-spec-chan ((after (list ir/Stmt)) (s str) (ix ir/IExpr)) -> (list ir/Stmt)
+    (onto after
+      (st-v (cat "syn_re_" s) ix (ld (cat "an_re_" s) ix))
+      (st-v (cat "syn_im_" s) ix (ld (cat "an_im_" s) ix))))
 
   ;; Detect local peaks of the shared energy (`E[k] > E[k-1] && E[k] >= E[k+1]`) 4 bins at a time as 0/1 flags `is_pk`, and
   ;; list the `npk` peaks in ascending order in `pk_list`; no two are adjacent, so there are at most 256.
-  (def- emit-pv-find-peaks () -> (list ir/Stmt)
-    (let* ((i32 (ir/TI32)) (i4 (ir/TI32x4)) (j4 (ir/IMulc 4 (ir/IVar "j")))
-           (no (ir/XSplat i4 (fc/ki32 0))) (ek (ir/XVar "ek"))
-           (kp (ir/IAdd (ir/IVar "k0") (ir/IConst 1))))
-      (list
-        (ir/SFor "j" 128
-          (list
-            (vlet "ek" (vld "en" (ir/IAdd j4 (ir/IConst 1))))
-            ;; Require normalized peak energy strictly above the -120 dB `mag_valid` floor (`(1e-6)^2 = 1e-12`).
-            (ir/SStore i4 "is_pk" (ir/IAdd j4 (ir/IConst 1))
-              (ir/XSelect i4 (vlt (fc/kf32x4 1.0e-12) ek)
-                (ir/XSelect i4 (vlt (vld "en" j4) ek)
-                  (ir/XSelect i4 (vle (vld "en" (ir/IAdd j4 (ir/IConst 2))) ek) (ir/XSplat i4 (fc/ki32 1)) no) no) no))))
-        (ir/SLet "npk" i32 (fc/ki32 0))
-        (ir/SFor "k0" 511
-          (list
-            (ir/SStore i32 "pk_list" (ir/IMask 9 (ir/IVar "npk")) (ir/XIdx kp))
-            (ir/SSet "npk" (ir/XIBin (ir/IAddW) i32 (ir/XVar "npk") (ir/XLoad i32 "is_pk" kp))))))))
+  (def- emit-pv-find-peaks ((after (list ir/Stmt))) -> (list ir/Stmt)
+    (let* ((i4 (ir/TI32x4)) (j4 (ix-x (* 4 "j"))) (j41 (ix-x (+ j4 1))) (no (i4-k 0)) (kp (ix-x (+ "k0" 1))))
+      (onto after
+        (for "j" 128
+          (let-v "ek" (ld "en" j41))
+          ;; Require normalized peak energy strictly above the -120 dB `mag_valid` floor (`(1e-6)^2 = 1e-12`).
+          (stmt (ir/SStore i4 "is_pk" j41
+                  (ir/XSelect i4 (m-x (v< 1.0e-12 "ek"))
+                    (ir/XSelect i4 (m-x (v< (ld "en" j4) "ek"))
+                      (ir/XSelect i4 (m-x (v<= (ld "en" (+ j4 2)) "ek")) (i4-k 1) no) no) no))))
+        (let-i "npk" 0)
+        (for "k0" 511 (st-i "pk_list" (mask 9 "npk") (idx kp)) (set-i "npk" (+ "npk" (ld "is_pk" kp)))))))
 
   ;; Give every bin its nearest peak in `cur_pk`: listed peak `p` owns the bins from `lo` through the midpoint `hi` to the
   ;; next peak (lower peak on ties), the last one through bin 511. Each step fills 8 bins; what runs past `hi` is taken over
   ;; by the next peak, or lands above bin 511. At most 256 peaks end and 64 steps continue, so 321 steps are enough.
-  (def- emit-pv-owners () -> (list ir/Stmt)
-    (let* ((i32 (ir/TI32)) (lo (ir/XVar "lo")) (hi (ir/XVar "hi")) (at-oi (ir/XLoad i32 "pk_list" (ir/IMask 9 (ir/IVar "oi")))))
-      (list
+  (def- emit-pv-owners ((after (list ir/Stmt))) -> (list ir/Stmt)
+    (let ((i4 (ir/TI32x4)) (lo (ix-x (clamp 1 511 "lo"))))
+      (onto after
         ;; A next peak at 1023 puts the last midpoint past bin 511.
-        (ir/SStore i32 "pk_list" (ir/IMask 9 (ir/IVar "npk")) (fc/ki32 1023))
-        (ir/SLet "lo" i32 (fc/ki32 1))
-        (ir/SLet "oi" i32 (fc/ki32 0))
-        (ir/SLet "hi" i32 (fc/ki32 0))
-        (ir/SLet "op" i32 (fc/ki32 0))
-        (ir/SLoopExit "w" 321 (ir/XICmp (ir/ILtS) i32 (fc/ki32 511) lo)
-          (list
-            ;; Step to the next peak once the current one is filled (at first, right away).
-            (ir/SIf (ir/XICmp (ir/ILtS) i32 hi lo)
-              (list
-                (ir/SSet "op" at-oi)
-                (ir/SSet "oi" (ir/XIBin (ir/IAddW) i32 (ir/XVar "oi") (fc/ki32 1)))
-                (ir/SSet "hi" (ir/XIBin (ir/IShrU) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "op") at-oi) (fc/ki32 1))))
-              nil)
-            (ir/SLet "pv" (ir/TI32x4) (ir/XSplat (ir/TI32x4) (ir/XVar "op")))
-            (own-fill 0)
-            (own-fill 4)
-            (ir/SSet "lo" (ir/XIBin (ir/IAddW) i32 lo (fc/ki32 8)))
-            (ir/SIf (ir/XICmp (ir/ILtS) i32 hi lo) (list (ir/SSet "lo" (ir/XIBin (ir/IAddW) i32 hi (fc/ki32 1)))) nil))))))
-
-  ;; Store owner lanes `pv` at bins `lo + d ..`.
-  (def- own-fill ((d i64)) -> ir/Stmt
-    (ir/SStore (ir/TI32x4) "cur_pk" (ir/IAdd (ir/IClamp 1 511 (ir/IVar "lo")) (ir/IConst d)) (ir/XVar "pv")))
+        (st-i "pk_list" (mask 9 "npk") 1023) (let-i "lo" 1) (let-i "oi" 0) (let-i "hi" 0) (let-i "op" 0)
+        (loop-exit "w" 321 (i< 511 "lo")
+          ;; Step to the next peak once the current one is filled (at first, right away).
+          (when-m (i< "hi" "lo")
+            (set-i "op" (ld "pk_list" (mask 9 "oi"))) (set-i "oi" (+ "oi" 1))
+            (set-i "hi" (shr (+ "op" (ld "pk_list" (mask 9 "oi"))) 1)))
+          ;; Store owner lanes `pv` at bins `lo ..`.
+          (stmt (ir/SLet "pv" i4 (ir/XSplat i4 (ir/XVar "op"))))
+          (stmt (ir/SStore i4 "cur_pk" (ix-x (+ lo 0)) (ir/XVar "pv")))
+          (stmt (ir/SStore i4 "cur_pk" (ix-x (+ lo 4)) (ir/XVar "pv"))) (set-i "lo" (+ "lo" 8))
+          (when-m (i< "hi" "lo") (set-i "lo" (+ "hi" 1)))))))
 
   ;; Run `body` for every listed peak in ascending order, with its bin in local `p`.
-  (def- for-peaks ((body (list ir/Stmt))) -> ir/Stmt
-    (let ((i32 (ir/TI32)))
-      (ir/SLoopExit "pi" 256 (ir/XICmp (ir/ILeS) i32 (ir/XVar "npk") (ir/XIdx (ir/IVar "pi")))
-        (cons (ir/SLet "p" i32 (ir/XLoad i32 "pk_list" (ir/IVar "pi"))) body))))
+  (def- for-peaks ((after (list ir/Stmt)) (body (list ir/Stmt))) -> (list ir/Stmt)
+    (onto after (loop-exit "pi" 256 (i<= "npk" (idx "pi")) (let-i "p" (ld "pk_list" "pi")) (splice body))))
 
   ;; Shared reference frequency `ref(p)` and peak collision resolution over the peaks ascending (exact energy ties preserve
   ;; lower source bin `p` via strict `>`). `best_pk_e` starts at -1, below every energy.
-  (def- emit-pv-peak-resolve ((chans i64)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-           (p (ir/IMask 9 (ir/IVar "p"))) (tp-ix (ir/IMask 9 (ir/IVar "tp")))
-           (fmax-e (fc/kf32 (f64- 3.141592653589793 (f64/ 6.283185307179586 1024.0))))
-           (bin-scale (ir/XF32 (fe/f32-bits (fe/f32-div 1024.0 (fe/f32-of-bits (TWO-PI-F32-BITS))))))
-           (tf-pick
-             (if (fx= chans 1)
-               (list (ir/SLet "tf" f32 (ir/XLoad f32 "tf_0" p)))
-               (list
-                 (ir/SLet "h2l" f32 (ir/XLoad f32 "h2_0" p))
-                 (ir/SLet "h2r" f32 (ir/XLoad f32 "h2_1" p))
-                 (ir/SLet "tfl" f32 (ir/XLoad f32 "tf_0" p))
-                 (ir/SLet "tfr" f32 (ir/XLoad f32 "tf_1" p))
-                 (ir/SLet "om" f32 (pv-omega-expr p))
-                 (ir/SLet "both" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (fc/kf32 0.0) (ir/XFBin (ir/FMul) f32 (ir/XVar "h2l") (ir/XVar "h2r"))))
-                 ;; L wins exact magnitude ties (`mag_0 < mag_1` picks R).
-                 (ir/SLet "r_gt" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (ir/XLoad f32 "mag_0" p) (ir/XLoad f32 "mag_1" p)))
-                 (ir/SLet "tf_b" f32 (ir/XSelect f32 (ir/XVar "r_gt") (ir/XVar "tfr") (ir/XVar "tfl")))
-                 (ir/SLet "tf_1" f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (fc/kf32 0.0) (ir/XVar "h2l"))
-                                                 (ir/XVar "tfl")
-                                                 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (fc/kf32 0.0) (ir/XVar "h2r"))
-                                                             (ir/XVar "tfr") (ir/XVar "om"))))
-                 (ir/SLet "tf" f32 (ir/XSelect f32 (ir/XVar "both") (ir/XVar "tf_b") (ir/XVar "tf_1")))))))
-      (list
+  (def- emit-pv-peak-resolve ((after (list ir/Stmt)) (chans i64)) -> (list ir/Stmt)
+    (let ((i32 (ir/TI32)) (p (ix-x (mask 9 "p"))) (tp-ix (ix-x (mask 9 "tp"))))
+      (onto after
         (for-peaks
-          (append
-            tf-pick
-            (list
-              (ir/SLet "fsyn" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "tf") (ir/XVar "pv_rat")))
-              (ir/SLet "du" f32 (ir/XFBin (ir/FMul) f32
-                                          (ir/XFBin (ir/FMul) f32 (ir/XVar "tf") bin-scale)
-                                          (ir/XVar "pv_rm1")))
-              (ir/SLet "del" i32 (round-half-away-i32-expr (ir/XVar "du")))
-              (ir/SLet "tp" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "p") (ir/XVar "del")))
-              (ir/SStore i32 "pk_delta" p (ir/XVar "del"))
-              (ir/SStore f32 "pk_tf" p (ir/XVar "tf"))
-              (ir/SIf (ir/XFCmp (ir/FLt) f32 (fc/kf32 0.0) (ir/XVar "fsyn"))
-                (list
-                  (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XVar "fsyn") fmax-e)
-                    (list
-                      (ir/SIf (ir/XICmp (ir/ILtU) i32 (ir/XIBin (ir/ISubW) i32 (ir/XVar "tp") (fc/ki32 1)) (fc/ki32 511))
-                        (list
-                          (ir/SLet "ep" f32 (ir/XLoad f32 "en" p))
-                          ;; Strict `>` on energy: lower source bin `p` wins exact energy ties (F77).
-                          (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XLoad f32 "best_pk_e" tp-ix) (ir/XVar "ep"))
-                            (list (ir/SStore i32 "best_pk" tp-ix (ir/XVar "p"))
-                                  (ir/SStore f32 "best_pk_e" tp-ix (ir/XVar "ep")))
-                            nil))
-                        nil))
-                    nil))
-                nil)))))))
+          (stmts
+            (b-if (fx= chans 1)
+              ((let-f "tf" (ld "tf_0" p)))
+              ((let-f "h2l" (ld "h2_0" p)) (let-f "h2r" (ld "h2_1" p)) (let-f "tfl" (ld "tf_0" p))
+               (let-f "tfr" (ld "tf_1" p)) (let-f "om" (* (i->f (idx p)) (con (pv-bin-step))))
+               (let-m "both" (f< 0.0 (* "h2l" "h2r")))
+               ;; L wins exact magnitude ties (`mag_0 < mag_1` picks R).
+               (let-m "r_gt" (f< (ld "mag_0" p) (ld "mag_1" p))) (let-f "tf_b" (sel "r_gt" "tfr" "tfl"))
+               (let-f "tf_1" (sel (f< 0.0 "h2l") "tfl" (sel (f< 0.0 "h2r") "tfr" "om")))
+               (let-f "tf" (sel "both" "tf_b" "tf_1"))))
+            (let-f "fsyn" (* "tf" "pv_rat"))
+            (let-f "du" (* (* "tf" (con (fe/f32-div 1024.0 (fe/f32-of-bits (TWO-PI-F32-BITS))))) "pv_rm1"))
+            (let-i "del" (round-half-away-i32-expr (ir/XVar "du"))) (let-i "tp" (+ "p" "del")) (st-i "pk_delta" p "del")
+            (st-f "pk_tf" p "tf")
+            (when-m (f< 0.0 "fsyn")
+              (when-m (f< "fsyn" (con (f64- 3.141592653589793 (f64/ 6.283185307179586 1024.0))))
+                (when-m (ir/XICmp (ir/ILtU) i32 (i-x (- "tp" 1)) (i-x 511))
+                  (let-f "ep" (ld "en" p))
+                  ;; Strict `>` on energy: lower source bin `p` wins exact energy ties (F77).
+                  (when-m (f< (ld "best_pk_e" tp-ix) "ep")
+                    (st-i "best_pk" tp-ix "p")
+                    (st-f "best_pk_e" tp-ix "ep"))))))))))
 
-  ;; Write rotated analysis bin `src-ix` -> destination `dst-ix` (and Hermitian mirror `mir-ix` for mono only).
-  (def- emit-pv-write-rot-chan ((s str) (chans i64) (fused bool) (src-ix ir/IExpr) (dst-ix ir/IExpr) (mir-ix ir/IExpr)
-                                (cos-v str) (sin-v str)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)))
-      (append
-        (list
-          (ir/SLet (cat "ar" s) f32 (ir/XLoad f32 (cat "an_re_" s) src-ix))
-          (ir/SLet (cat "am" s) f32 (ir/XLoad f32 (cat "an_im_" s) src-ix))
-          (ir/SLet (cat "sr" s) f32
-                   (fc/fmac fused f32 t (ir/XVar (cat "am" s)) (ir/XVar sin-v)
-                         (ir/XFBin (ir/FMul) f32 (ir/XVar (cat "ar" s)) (ir/XVar cos-v))))
-          (ir/SLet (cat "sm" s) f32
-                   (fc/fmac fused f32 nil (ir/XVar (cat "am" s)) (ir/XVar cos-v)
-                         (ir/XFBin (ir/FMul) f32 (ir/XVar (cat "ar" s)) (ir/XVar sin-v))))
-          (ir/SStore f32 (cat "syn_re_" s) dst-ix (ir/XVar (cat "sr" s)))
-          (ir/SStore f32 (cat "syn_im_" s) dst-ix (ir/XVar (cat "sm" s))))
-        (if (fx= chans 1)
-          (list
-            (ir/SStore f32 (cat "syn_re_" s) mir-ix (ir/XVar (cat "sr" s)))
-            (ir/SStore f32 (cat "syn_im_" s) mir-ix (ir/XFUn (ir/FNeg) f32 (ir/XVar (cat "sm" s)))))
-          nil))))
+  ;; Write analysis bin `src-ix` rotated by `(cr, sr)` to target `dst-ix` (and Hermitian mirror `mir-ix` for mono only).
+  (def- emit-pv-write-rot-chan ((after (list ir/Stmt)) (s str) (chans i64) (fused bool) (src-ix ir/IExpr) (dst-ix ir/IExpr)
+                                (mir-ix ir/IExpr)) -> (list ir/Stmt)
+    (let ((ar (pv "ar" s)) (am (pv "am" s)) (re-rn (cat "syn_re_" s)) (im-rn (cat "syn_im_" s)))
+      (onto after
+        (let-f (cat "ar" s) (ld (cat "an_re_" s) src-ix)) (let-f (cat "am" s) (ld (cat "an_im_" s) src-ix))
+        (let-f (cat "sr" s) (msub fused am "sr" (* ar "cr"))) (let-f (cat "sm" s) (mac fused am "cr" (* ar "sr")))
+        (st-f re-rn dst-ix (pv "sr" s)) (st-f im-rn dst-ix (pv "sm" s))
+        (b-when (fx= chans 1) (st-f re-rn mir-ix (pv "sr" s)) (st-f im-rn mir-ix (neg (pv "sm" s)))))))
 
   ;; Write rotated source bin `src-ix` to target `dst-ix` (`1..511`) in every channel.
-  (def- emit-pv-write-rot ((chans i64) (fused bool) (src-ix ir/IExpr) (dst-ix ir/IExpr) (cos-v str) (sin-v str)) -> (list ir/Stmt)
-    (let ((mir (ir/IMask 10 (ir/IAdd (ir/IConst 1024) (ir/IMulc -1 dst-ix)))))
-      (for-chans chans (emit-pv-write-rot-chan "0" chans fused src-ix dst-ix mir cos-v sin-v)
-                       (emit-pv-write-rot-chan "1" chans fused src-ix dst-ix mir cos-v sin-v))))
+  (def- emit-pv-write-rot ((after (list ir/Stmt)) (chans i64) (fused bool) (src-ix ir/IExpr) (dst-ix ir/IExpr))
+      -> (list ir/Stmt)
+    (let ((mir (ix-x (mask 10 (+ 1024 (* -1 dst-ix))))))
+      (onto after
+        (emit-pv-write-rot-chan "0" chans fused src-ix dst-ix mir)
+        (b-when (fx= chans 2) (emit-pv-write-rot-chan "1" chans fused src-ix dst-ix mir)))))
 
   ;; Tier 1: compute channel-independent `dtheta` and `(cos_r, sin_r)` for every peak `p` that won its target, write peak
   ;; centers unconditionally, and record `nxt_rot[p] = dtheta, nxt_rv[p] = 1`. A won target gets energy 2, above any skirt;
   ;; a peak that lost has its shift moved out of range, which drops its whole skirt in tier 2.
-  (def- emit-pv-tier1-peaks ((chans i64) (fused bool)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-           (p (ir/IMask 9 (ir/IVar "p"))) (tp (ir/IMask 9 (ir/IVar "tp"))))
-      (list
+  (def- emit-pv-tier1-peaks ((after (list ir/Stmt)) (chans i64) (fused bool)) -> (list ir/Stmt)
+    (let ((p (ix-x (mask 9 "p"))) (tp (ix-x (mask 9 "tp"))))
+      (onto after
         (for-peaks
-          (list
-            (ir/SLet "tp" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "p") (ir/XLoad i32 "pk_delta" p)))
-            (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XLoad i32 "best_pk" tp) (ir/XVar "p"))
-              (append
-                (list
-                  (ir/SStore f32 "syn_bmag" tp (fc/kf32 2.0))
-                  (ir/SLet "brot" f32
-                           (ir/XSelect f32 (ir/XICmp (ir/IEqI) i32 (ir/XLoad i32 "prev_rv" p) (fc/ki32 0))
-                                       (fc/kf32 0.0) (ir/XLoad f32 "prev_rot" p)))
-                  (ir/SLet "adv" f32
-                    (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "pv_rm1") (ir/XLoad f32 "pk_tf" p)) (fc/kf32 256.0)))
-                  (ir/SLet "rth" f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "brot") (ir/XVar "adv"))))
-                (append
-                  (wrap-pi-stmts "t1" (ir/XVar "rth") "dth_raw")
-                  (append
-                    (list (ir/SLet "dth" f32 (fc/safe-f (ir/XVar "dth_raw"))))
-                    (append
-                      (eval-sincos-wrapped fused "t1sc" "dth" "cr" "sr")
-                      (append
-                        (list
-                          (ir/SStore f32 "pk_cos" p (ir/XVar "cr"))
-                          (ir/SStore f32 "pk_sin" p (ir/XVar "sr"))
-                          (ir/SStore f32 "nxt_rot" p (ir/XVar "dth"))
-                          (ir/SStore i32 "nxt_rv" p (fc/ki32 1)))
-                        (emit-pv-write-rot chans fused p tp "cr" "sr"))))))
-              (list (ir/SStore i32 "pk_delta" p (fc/ki32 512)))))))))
+          (stmts
+            (let-i "tp" (+ "p" (ld "pk_delta" p)))
+            (if-m (i= (ld "best_pk" tp) "p")
+              (stmts
+                (st-f "syn_bmag" tp 2.0) (let-f "brot" (sel (i= (ld "prev_rv" p) 0) 0.0 (ld "prev_rot" p)))
+                (let-f "adv" (* (* "pv_rm1" (ld "pk_tf" p)) 256.0)) (let-f "rth" (+ "brot" "adv"))
+                (splice (wrap-pi-stmts "t1" (ir/XVar "rth") "dth_raw")) (let-f "dth" (safe "dth_raw"))
+                (splice (eval-sincos-wrapped fused "t1sc" "dth" "cr" "sr")) (st-f "pk_cos" p "cr")
+                (st-f "pk_sin" p "sr")
+                (st-f "nxt_rot" p "dth") (st-i "nxt_rv" p 1) (emit-pv-write-rot chans fused p tp))
+              (stmts (st-i "pk_delta" p 512))))))))
 
   ;; Tier 2: each bin `k` in `1..511` bids its energy for the target its owner peak shifts it to, and `sk_src[k']` keeps the
   ;; loudest (strict `>` prefers the lower source bin). Peak targets hold energy 2, so no bid takes them. Shifts stay within
   ;; +-512, so a target outside `1..511` lands (mod 1024) in a slot that tier 3 never reads. Tier 3: rotate only the
   ;; final winner into each target and record its rotation.
-  (def- emit-pv-skirts ((chans i64) (fused bool)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-           (k (ir/IAdd (ir/IVar "k0") (ir/IConst 1)))
-           (own (ir/IMask 9 (ir/IVar "own"))) (kp (ir/IMask 10 (ir/IVar "kp"))) (s (ir/IMask 9 (ir/IVar "s"))))
-      (list
-        (ir/SFor "k0" 511
-          (list
-            (ir/SLet "own" i32 (ir/XLoad i32 "cur_pk" k))
-            (ir/SLet "kp" i32 (ir/XIBin (ir/IAddW) i32 (ir/XIdx k) (ir/XLoad i32 "pk_delta" own)))
-            (ir/SLet "ek" f32 (ir/XLoad f32 "en" k))
-            (ir/SLet "ce" f32 (ir/XLoad f32 "syn_bmag" kp))
-            (ir/SLet "win" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (ir/XVar "ce") (ir/XVar "ek")))
-            (ir/SStore i32 "sk_src" kp (ir/XSelect i32 (ir/XVar "win") (ir/XIdx k) (ir/XLoad i32 "sk_src" kp)))
-            (ir/SStore f32 "syn_bmag" kp (ir/XFBin (ir/FPmax) f32 (ir/XVar "ce") (ir/XVar "ek")))))
-        (ir/SFor "k0" 511
-          (list
-            (ir/SLet "s" i32 (ir/XLoad i32 "sk_src" k))
-            (ir/SIf (ir/XICmp (ir/ILtS) i32 (fc/ki32 -1) (ir/XVar "s"))
-              (append
-                (list
-                  (ir/SLet "own" i32 (ir/XLoad i32 "cur_pk" s))
-                  (ir/SLet "cr" f32 (ir/XLoad f32 "pk_cos" own))
-                  (ir/SLet "sr" f32 (ir/XLoad f32 "pk_sin" own))
-                  (ir/SStore f32 "nxt_rot" s (ir/XLoad f32 "nxt_rot" own))
-                  (ir/SStore i32 "nxt_rv" s (fc/ki32 1)))
-                (emit-pv-write-rot chans fused s k "cr" "sr"))
-              nil))))))
+  (def- emit-pv-skirts ((after (list ir/Stmt)) (chans i64) (fused bool)) -> (list ir/Stmt)
+    (let ((k (ix-x (+ "k0" 1))) (own (ix-x (mask 9 "own"))) (kp (ix-x (mask 10 "kp"))) (s (ix-x (mask 9 "s"))))
+      (onto after
+        (for "k0" 511
+          (let-i "own" (ld "cur_pk" k)) (let-i "kp" (+ (idx k) (ld "pk_delta" own))) (let-f "ek" (ld "en" k))
+          (let-f "ce" (ld "syn_bmag" kp)) (let-m "win" (f< "ce" "ek"))
+          (st-i "sk_src" kp (sel "win" (idx k) (ld "sk_src" kp))) (st-f "syn_bmag" kp (max "ce" "ek")))
+        (for "k0" 511
+          (let-i "s" (ld "sk_src" k))
+          (when-m (i< -1 "s")
+            (let-i "own" (ld "cur_pk" s)) (let-f "cr" (ld "pk_cos" own)) (let-f "sr" (ld "pk_sin" own))
+            (st-f "nxt_rot" s (ld "nxt_rot" own)) (st-i "nxt_rv" s 1) (emit-pv-write-rot chans fused s k))))))
 
   ;; State commit: `prev_phi_c`, `prev_mv_c`, `prev_rot`, and `prev_rv` across `0..512`.
-  (def- emit-pv-commit ((chans i64)) -> (list ir/Stmt)
-    (let ((i4 (ir/TI32x4)) (k (ir/IMulc 4 (ir/IVar "k"))))
-      (list
-        (ir/SFor "k" (BIN-GROUPS)
-          (append
-            (for-chans chans (commit-chan "0" k) (commit-chan "1" k))
-            (list
-              (vst "prev_rot" k (fc/safe-v4 (vld "nxt_rot" k)))
-              (ir/SStore i4 "prev_rv" k (ir/XLoad i4 "nxt_rv" k))))))))
+  (def- emit-pv-commit ((after (list ir/Stmt)) (chans i64)) -> (list ir/Stmt)
+    (let ((i4 (ir/TI32x4)) (k (ix-x (* 4 "k"))))
+      (onto after
+        (for "k" (BIN-GROUPS)
+          (commit-chan "0" k) (b-when (fx= chans 2) (commit-chan "1" k)) (st-v "prev_rot" k (safe (ld "nxt_rot" k)))
+          (stmt (ir/SStore i4 "prev_rv" k (ir/XLoad i4 "nxt_rv" k)))))))
 
   ;; Commit phase and validity of channel `s`. `wrap_pi(phi)` for `|phi| <= pi`: only `+pi` itself moves, to `-pi`.
-  (def- commit-chan ((s str) (k ir/IExpr)) -> (list ir/Stmt)
+  (def- commit-chan ((after (list ir/Stmt)) (s str) (k ir/IExpr)) -> (list ir/Stmt)
     (let ((wp (pv "wp" s)))
-      (list
-        (plet "wp" s (vld (cat "phi_" s) k))
-        (vst (cat "prev_phi_" s) k (fc/safe-v4 (vsel (vle (vbits (PI-F32-BITS)) wp) (vneg wp) wp)))
-        (vst (cat "prev_mv_" s) k (fc/safe-v4 (vld (cat "mv_" s) k))))))
+      (onto after
+        (let-v (cat "wp" s) (ld (cat "phi_" s) k))
+        (st-v (cat "prev_phi_" s) k (safe (sel (v<= (vbits (PI-F32-BITS)) wp) (neg wp) wp)))
+        (st-v (cat "prev_mv_" s) k (safe (ld (cat "mv_" s) k))))))
 
   ;; Complete spectral-domain phase-vocoder core (Steps 1, 2, 3 of section 4.2), reading `an_re_c`/`an_im_c`,
   ;; producing `syn_re_c`/`syn_im_c`, and updating persistent `prev_phi_c`/`prev_mv_c`/`prev_rot`/`prev_rv`.
-  ;; Expects outer locals `pv_rat`, `pv_rm1`, `pv_is_uni` already bound.
+  ;; Expects outer locals `pv_rat`, `pv_rm1`, `pv_is_uni` already bound; refuses `chans` other than 1 or 2.
   (def emit-pv-spectral-core ((chans i64) (fused bool)) -> (list ir/Stmt)
-    (let* ((non-uni
-             (append
-               (append (emit-pv-energy chans fused) (emit-pv-find-peaks))
-               (list
-                 (ir/SIf (ir/XICmp (ir/ILtS) (ir/TI32) (fc/ki32 0) (ir/XVar "npk"))
-                   (append (emit-pv-owners)
-                     (append (emit-pv-peak-resolve chans)
-                       (append (emit-pv-tier1-peaks chans fused)
-                               (emit-pv-skirts chans fused))))
-                   nil)))))
-      (append
-        (emit-pv-mag-phi chans fused)
-        (append
-          (emit-pv-freq chans)
-          (append
-            (emit-pv-zero-scratch chans)
-            (append
-              (list (ir/SIf (ir/XVar "pv_is_uni") (emit-pv-unity-copy chans) non-uni))
-              (emit-pv-commit chans)))))))
+    (if (or (fx= chans 1) (fx= chans 2))
+      (stmts
+        (emit-pv-mag-phi chans fused) (emit-pv-freq chans) (emit-pv-zero-scratch chans)
+        (if-m "pv_is_uni"
+          (emit-pv-unity-copy chans)
+          (stmts
+            (emit-pv-energy chans fused) (emit-pv-find-peaks)
+            (when-m (i< 0 "npk")
+              (emit-pv-owners) (emit-pv-peak-resolve chans) (emit-pv-tier1-peaks chans fused)
+              (emit-pv-skirts chans fused))))
+        (emit-pv-commit chans))
+      (error "audio_rt.nodes_spatial: pitch-shift chans must be 1 or 2")))
 
-  ;; Scale 1024-pt complex IFFT output `(re, im)` by `(2/3)/1024 = 1/1536` in `TF32x4` (folds `pv_win_syn`).
-  (def- emit-pv-scale-1536 () -> (list ir/Stmt)
-    (let ((sv (fc/kf32x4 (f64/ 1.0 1536.0))))
-      (list
-        (ir/SFor "i" 256
-          (let ((ix (ir/IMulc 4 (ir/IVar "i"))))
-            (list
-              (vst "re" ix (vmul (vld "re" ix) sv))
-              (vst "im" ix (vmul (vld "im" ix) sv))))))))
+  ;; Unscaled inverse FFT of `src-re`/`src-im` into `re`/`im`, then scale by `(2/3)/1024 = 1/1536` (folds `pv_win_syn`).
+  (def- emit-pv-ifft ((after (list ir/Stmt)) (fused bool) (src-re str) (src-im str)) -> (list ir/Stmt)
+    (let ((sv (v-x (con (f64/ 1.0 1536.0)))) (ix (ix-x (* 4 "i"))))
+      (onto after
+        (splice (nfft/emit-fft-perm-load-bufs 1024 "pv_perm" src-re src-im "re" "im"))
+        (splice (nfft/emit-fft-stages 1024 t fused "re" "im" "pv_tw"))
+        (for "i" 256 (st-v "re" ix (* (ld "re" ix) sv)) (st-v "im" ix (* (ld "im" ix) sv))))))
 
-  ;; Shift `ola_c` out into `ola_out_c` (256 samples) and zero-fill trailing 256 samples.
-  (def- emit-pv-ola-shift-chan ((c i64)) -> (list ir/Stmt)
-    (let ((v4 (ir/TF32x4)) (s (str c)))
-      (list
-        (ir/SFor "i" 64
-          (let ((ix (ir/IMulc 4 (ir/IVar "i"))))
-            (list (vst (cat "ola_out_" s) ix (vld (cat "ola_" s) ix)))))
-        (ir/SFor "i" 192
-          (let ((ix (ir/IMulc 4 (ir/IVar "i")))
-                (hi (ir/IAdd (ir/IConst 256) (ir/IMulc 4 (ir/IVar "i")))))
-            (list (vst (cat "ola_" s) ix (fc/safe-t v4 (vld (cat "ola_" s) hi))))))
-        (ir/SFor "i" 64
-          (let ((hi (ir/IAdd (ir/IConst 768) (ir/IMulc 4 (ir/IVar "i")))))
-            (list (vst (cat "ola_" s) hi (fc/safe-t v4 (fc/kf32x4 0.0)))))))))
+  ;; Shift `ola_s` out into `ola_out_s` (256 samples) and zero-fill trailing 256 samples.
+  (def- emit-pv-ola-shift-chan ((after (list ir/Stmt)) (s str)) -> (list ir/Stmt)
+    (let ((ola (cat "ola_" s)) (ix (ix-x (* 4 "i"))))
+      (onto after
+        (for "i" 64 (st-v (cat "ola_out_" s) ix (ld ola ix))) (for "i" 192 (st-v ola ix (safe (ld ola (+ 256 ix)))))
+        (for "i" 64 (st-v ola (+ 768 ix) (safe 0.0))))))
 
   ;; Emit forward circular-`fftshift` Hann analysis FFT for mono (`in_0` -> `an_re_0`, `an_im_0`).
-  (def- emit-pv-fwd-fft-mono ((fused bool)) -> (list ir/Stmt)
-    (let ()
-      (append
-        (list
-          (ir/SFor "i" 1024
-            (let ((sh-ix (ir/IMask 10 (ir/IAdd (ir/IVar "p") (ir/IConst 512)))))
-              (list
-                (ir/SLet "p" (ir/TI32) (ir/XLoad (ir/TI32) "pv_perm" (ir/IVar "i")))
-                (ir/SStore (ir/TF32) "re" (ir/IVar "i")
-                           (ir/XFBin (ir/FMul) (ir/TF32) (ir/XLoad (ir/TF32) "in_0" sh-ix) (ir/XLoad (ir/TF32) "pv_win" sh-ix)))
-                (ir/SStore (ir/TF32) "im" (ir/IVar "i") (fc/kf32 0.0))))))
-        (append
-          (nfft/emit-fft-stages 1024 nil fused "re" "im" "pv_tw")
-          (list
-            (ir/SFor "i" 256
-              (let ((ix (ir/IMulc 4 (ir/IVar "i"))))
-                (list (vst "an_re_0" ix (vld "re" ix))
-                      (vst "an_im_0" ix (vld "im" ix))))))))))
+  (def- emit-pv-fwd-fft-mono ((after (list ir/Stmt)) (fused bool)) -> (list ir/Stmt)
+    (let ((sh-ix (ix-x (mask 10 (+ "p" 512)))) (ix (ix-x (* 4 "i"))))
+      (onto after
+        (for "i" 1024
+          (let-i "p" (ld "pv_perm" "i")) (st-f "re" "i" (* (ld "in_0" sh-ix) (ld "pv_win" sh-ix))) (st-f "im" "i" 0.0))
+        (splice (nfft/emit-fft-stages 1024 nil fused "re" "im" "pv_tw"))
+        (for "i" 256 (st-v "an_re_0" ix (ld "re" ix)) (st-v "an_im_0" ix (ld "im" ix))))))
 
   ;; Emit single 2-in-1 forward circular-`fftshift` Hann analysis FFT for stereo (`in_0 + i*in_1`), preserving 0-ULP exact `L+R==0` anti-phase symmetry via `pv_anti`.
-  (def- emit-pv-fwd-fft-stereo ((fused bool)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (z4 (fc/kf32x4 0.0)))
-      (append
-        (list
-          (ir/SFor "z" 129
-            (let ((ix (ir/IMulc 4 (ir/IVar "z"))))
-              (list (vst "an_re_0" ix z4) (vst "an_im_0" ix z4)
-                    (vst "an_re_1" ix z4) (vst "an_im_1" ix z4))))
-          ;; Anti-phase means the largest `|L + R|` of the window is exactly 0 (`in_c` never holds NaN).
-          (vlet "pv_lr" (fc/kf32x4 0.0))
-          (ir/SFor "i" 256
-            (let ((ix (ir/IMulc 4 (ir/IVar "i"))))
-              (list
-                (ir/SSet "pv_lr" (vmax (ir/XVar "pv_lr")
-                                           (vabs (vadd (vld "in_0" ix) (vld "in_1" ix))))))))
-          (ir/SLet "pv_lrs" f32 (max-lanes "pv_lr" 3 (fc/kf32 0.0)))
-          (ir/SLet "pv_anti_m" (ir/TMask) (ir/XFCmp (ir/FEq) f32 (ir/XVar "pv_lrs") (fc/kf32 0.0)))
-          (ir/SLet "pv_anti4" (ir/TMask4) (veq (ir/XSplat v4 (ir/XVar "pv_lrs")) (fc/kf32x4 0.0)))
-          (ir/SFor "i" 1024
-            (let ((sh-ix (ir/IMask 10 (ir/IAdd (ir/IVar "p") (ir/IConst 512)))))
-              (list
-                (ir/SLet "p" (ir/TI32) (ir/XLoad (ir/TI32) "pv_perm" (ir/IVar "i")))
-                (ir/SLet "w" f32 (ir/XLoad f32 "pv_win" sh-ix))
-                (ir/SStore f32 "re" (ir/IVar "i")
-                           (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "in_0" sh-ix) (ir/XVar "w")))
-                (ir/SStore f32 "im" (ir/IVar "i")
-                           (ir/XSelect f32 (ir/XVar "pv_anti_m") (fc/kf32 0.0)
-                                       (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "in_1" sh-ix) (ir/XVar "w"))))))))
-        (append
-          (nfft/emit-fft-stages 1024 nil fused "re" "im" "pv_tw")
-          (list
-            (ir/SIf (ir/XVar "pv_anti_m")
-              (list
-                ;; Keep bin 512 and clear pad lanes 513..515, which still hold mirror bins.
-                (vst "re" (ir/IConst 512) (ir/XInsert v4 0 z4 (ir/XLoad f32 "re" (ir/IConst 512))))
-                (vst "im" (ir/IConst 512) (ir/XInsert v4 0 z4 (ir/XLoad f32 "im" (ir/IConst 512))))
-                (ir/SFor "i" 129
-                  (let ((ix (ir/IMulc 4 (ir/IVar "i"))))
-                    (list
-                      (vlet "rr" (vld "re" ix))
-                      (vlet "rm" (vld "im" ix))
-                      (vst "an_re_0" ix (ir/XVar "rr"))
-                      (vst "an_im_0" ix (ir/XVar "rm"))
-                      (vst "an_re_1" ix (vneg (ir/XVar "rr")))
-                      (vst "an_im_1" ix (vneg (ir/XVar "rm")))))))
-              (nfft/emit-stereo-fft-unpack 1024 "re" "im" "an_re_0" "an_im_0" "an_re_1" "an_im_1")))))))
+  (def- emit-pv-fwd-fft-stereo ((after (list ir/Stmt)) (fused bool)) -> (list ir/Stmt)
+    (let ((sh-ix (ix-x (mask 10 (+ "p" 512)))) (ix (ix-x (* 4 "i"))))
+      (onto after
+        (zero-each "z" 129 (list "an_re_0" "an_im_0" "an_re_1" "an_im_1"))
+        ;; Anti-phase means the largest `|L + R|` of the window is exactly 0 (`in_c` never holds NaN).
+        (let-v "pv_lr" 0.0) (for "i" 256 (set-v "pv_lr" (max "pv_lr" (abs (+ (ld "in_0" ix) (ld "in_1" ix))))))
+        (let-f "pv_lrs" (max-lanes "pv_lr" 3 (f-x 0.0))) (let-m "pv_anti_m" (f= "pv_lrs" 0.0))
+        (stmt (ir/SLet "pv_anti4" (ir/TMask4) (m-x (v= (splat "pv_lrs") 0.0))))
+        (for "i" 1024
+          (let-i "p" (ld "pv_perm" "i")) (let-f "w" (ld "pv_win" sh-ix)) (st-f "re" "i" (* (ld "in_0" sh-ix) "w"))
+          (st-f "im" "i" (sel "pv_anti_m" 0.0 (* (ld "in_1" sh-ix) "w"))))
+        (splice (nfft/emit-fft-stages 1024 nil fused "re" "im" "pv_tw"))
+        (if-m "pv_anti_m"
+          (stmts
+            ;; Keep bin 512 and clear pad lanes 513..515, which still hold mirror bins.
+            (st-v "re" 512 (ins 0 0.0 (ld "re" 512))) (st-v "im" 512 (ins 0 0.0 (ld "im" 512)))
+            (for "i" 129
+              (let-v "rr" (ld "re" ix)) (let-v "rm" (ld "im" ix)) (st-v "an_re_0" ix "rr") (st-v "an_im_0" ix "rm")
+              (st-v "an_re_1" ix (neg "rr")) (st-v "an_im_1" ix (neg "rm"))))
+          (nfft/emit-stereo-fft-unpack 1024 "re" "im" "an_re_0" "an_im_0" "an_re_1" "an_im_1")))))
 
   ;; Emit inverse FFT + circular `fftshift` + Hann*(2/3) + OLA accumulation & shift for mono.
-  (def- emit-pv-inv-ola-mono ((fused bool)) -> (list ir/Stmt)
-    (let ()
-      (append
-        (nfft/emit-fft-perm-load-bufs 1024 "pv_perm" "syn_re_0" "syn_im_0" "re" "im")
-        (append
-          (nfft/emit-fft-stages 1024 t fused "re" "im" "pv_tw")
-          (append
-            (emit-pv-scale-1536)
-            (append
-              (list
-                (ir/SFor "n" 256
-                  (let* ((ix (ir/IMulc 4 (ir/IVar "n"))) (un-ix (ir/IMulc 4 (ir/IMask 8 (ir/IAdd (ir/IVar "n") (ir/IConst 128))))))
-                    (list
-                      (vlet "yn" (vmul (vld "re" un-ix) (vld "pv_win" ix)))
-                      (vst "ola_0" ix
-                                 (fc/safe-v4 (vadd (vld "ola_0" ix) (ir/XVar "yn"))))))))
-              (emit-pv-ola-shift-chan 0)))))))
+  (def- emit-pv-inv-ola-mono ((after (list ir/Stmt)) (fused bool)) -> (list ir/Stmt)
+    (let ((ix (ix-x (* 4 "n"))) (un-ix (ix-x (* 4 (mask 8 (+ "n" 128))))))
+      (onto after
+        (emit-pv-ifft fused "syn_re_0" "syn_im_0")
+        (for "n" 256
+          (let-v "yn" (* (ld "re" un-ix) (ld "pv_win" ix)))
+          (st-v "ola_0" ix (safe (+ (ld "ola_0" ix) "yn"))))
+        (emit-pv-ola-shift-chan "0"))))
 
   ;; Emit single 2-in-1 inverse FFT + circular `fftshift` + Hann*(2/3) + OLA for stereo (0-ULP anti-phase).
-  (def- emit-pv-inv-ola-stereo ((fused bool)) -> (list ir/Stmt)
-    (let ((z4 (fc/kf32x4 0.0)))
-      (append
-        (list
-          (ir/SFor "z" 256
-            (let ((ix (ir/IMulc 4 (ir/IVar "z"))))
-              (list (vst "pk_re" ix z4) (vst "pk_im" ix z4))))
-          (ir/SIf (ir/XVar "pv_anti_m")
-            (list
-              (ir/SFor "z" 129
-                (let ((ix (ir/IMulc 4 (ir/IVar "z"))))
-                  (list (vst "syn_re_1" ix z4) (vst "syn_im_1" ix z4)))))
-            nil))
-        (append
-          (nfft/emit-stereo-ifft-pack 1024 "syn_re_0" "syn_im_0" "syn_re_1" "syn_im_1" "pk_re" "pk_im")
-          (append
-            (nfft/emit-fft-perm-load-bufs 1024 "pv_perm" "pk_re" "pk_im" "re" "im")
-            (append
-              (nfft/emit-fft-stages 1024 t fused "re" "im" "pv_tw")
-              (append
-                (emit-pv-scale-1536)
-                (append
-                  (list
-                    (ir/SFor "n" 256
-                      (let* ((ix (ir/IMulc 4 (ir/IVar "n"))) (un-ix (ir/IMulc 4 (ir/IMask 8 (ir/IAdd (ir/IVar "n") (ir/IConst 128))))))
-                        (list
-                          (vlet "w" (vld "pv_win" ix))
-                          (vlet "r0" (vld "re" un-ix))
-                          (vlet "y0" (vmul (ir/XVar "r0") (ir/XVar "w")))
-                          ;; Select before the product: anti-phase must not touch the rounding residue in `im`.
-                          (vlet "y1" (vmul (vsel (ir/XVar "pv_anti4") (vneg (ir/XVar "r0")) (vld "im" un-ix)) (ir/XVar "w")))
-                          (vst "ola_0" ix (fc/safe-v4 (vadd (vld "ola_0" ix) (ir/XVar "y0"))))
-                          (vst "ola_1" ix (fc/safe-v4 (vadd (vld "ola_1" ix) (ir/XVar "y1"))))))))
-                  (append (emit-pv-ola-shift-chan 0) (emit-pv-ola-shift-chan 1))))))))))
+  (def- emit-pv-inv-ola-stereo ((after (list ir/Stmt)) (fused bool)) -> (list ir/Stmt)
+    (let ((ix (ix-x (* 4 "n"))) (un-ix (ix-x (* 4 (mask 8 (+ "n" 128))))))
+      (onto after
+        (zero-each "z" 256 (list "pk_re" "pk_im"))
+        (when-m "pv_anti_m" (zero-each "z" 129 (list "syn_re_1" "syn_im_1")))
+        (splice (nfft/emit-stereo-ifft-pack 1024 "syn_re_0" "syn_im_0" "syn_re_1" "syn_im_1" "pk_re" "pk_im"))
+        (emit-pv-ifft fused "pk_re" "pk_im")
+        (for "n" 256
+          (let-v "w" (ld "pv_win" ix)) (let-v "r0" (ld "re" un-ix)) (let-v "y0" (* "r0" "w"))
+          ;; Select before the product: anti-phase must not touch the rounding residue in `im`.
+          (let-v "y1" (* (sel "pv_anti4" (neg "r0") (ld "im" un-ix)) "w"))
+          (st-v "ola_0" ix (safe (+ (ld "ola_0" ix) "y0"))) (st-v "ola_1" ix (safe (+ (ld "ola_1" ix) "y1"))))
+        (emit-pv-ola-shift-chan "0") (emit-pv-ola-shift-chan "1"))))
 
   ;; Emit 4-hop (`1024`-sample) latency-aligned dry-delay unity handoff sharing `dry_mix_pos` across channels. The position
   ;; steps by 1 per sample toward 1024 (unity) or 0, so 4 lanes hold `wd = clamp(pos0 + dir * n) / 1024` exactly in f32.
-  (def- emit-pv-dry-blend ((chans i64)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)) (n (ir/IMulc 4 (ir/IVar "n"))) (wd (ir/XVar "wd"))
-           (tick (fc/kf32 0.0009765625)))
-      (list
-        (ir/SLet "pv_dmp" i32 (ir/XLoad i32 "pv_ctrl" (ir/IConst 1)))
-        (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XLoad i32 "pv_ctrl" (ir/IConst 2)) (ir/XInt i32 0))
-          (list
-            (ir/SSet "pv_dmp" (ir/XSelect i32 (ir/XVar "pv_is_uni") (ir/XInt i32 1024) (ir/XInt i32 0)))
-            (ir/SStore i32 "pv_ctrl" (ir/IConst 2) (ir/XInt i32 1)))
-          nil)
-        (vlet "ddir" (ir/XSplat v4 (ir/XSelect f32 (ir/XVar "pv_is_uni") tick (ir/XFUn (ir/FNeg) f32 tick))))
-        (vlet "dpos" (vadd (ir/XSplat v4 (ir/XFBin (ir/FMul) f32 (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "pv_dmp")) tick))
-                             (vmul (ir/XVar "ddir") (vadd (vld "pv_ramp" (ir/IConst 0)) (fc/kf32x4 1.0)))))
-        (vlet "wd" (fc/kf32x4 0.0))
-        (ir/SFor "n" 64
-          (append
-            (list
-              (ir/SSet "wd" (vmin (vmax (ir/XVar "dpos") (fc/kf32x4 0.0)) (fc/kf32x4 1.0)))
-              (ir/SSet "dpos" (vadd (ir/XVar "dpos") (vmul (ir/XVar "ddir") (fc/kf32x4 4.0)))))
-            (for-chans chans (blend-chan "0" n) (blend-chan "1" n))))
-        (ir/SStore i32 "pv_ctrl" (ir/IConst 1)
-                   (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XFBin (ir/FMul) f32 (ir/XExtract v4 3 wd) (fc/kf32 1024.0))))
-        (ir/SStore i32 "pv_ctrl" (ir/IConst 0) (ir/XInt i32 0)))))
+  (def- emit-pv-dry-blend ((after (list ir/Stmt)) (chans i64)) -> (list ir/Stmt)
+    (let ((n (ix-x (* 4 "n"))) (tick (f-x 0.0009765625)))
+      (onto after
+        (let-i "pv_dmp" (ld "pv_ctrl" 1))
+        (when-m (i= (ld "pv_ctrl" 2) 0) (set-i "pv_dmp" (sel "pv_is_uni" 1024 0)) (st-i "pv_ctrl" 2 1))
+        (let-v "ddir" (splat (sel "pv_is_uni" tick (neg tick))))
+        (let-v "dpos" (+ (splat (* (i->f "pv_dmp") tick)) (* "ddir" (+ (ld "pv_ramp" 0) 1.0)))) (let-v "wd" 0.0)
+        (for "n" 64
+          (set-v "wd" (min (max "dpos" 0.0) 1.0)) (set-v "dpos" (+ "dpos" (* "ddir" 4.0))) (blend-chan "0" n)
+          (b-when (fx= chans 2) (blend-chan "1" n)))
+        (st-i "pv_ctrl" 1 (f->i (* (lane 3 "wd") 1024.0))) (st-i "pv_ctrl" 0 0))))
 
   ;; Dry/wet blend of channel `s` at group `n`: pure dry at weight 1, pure wet at 0.
-  (def- blend-chan ((s str) (n ir/IExpr)) -> (list ir/Stmt)
-    (let ((dr (pv "dr" s)) (wt (pv "wt" s)) (wd (ir/XVar "wd")))
-      (list
-        (plet "dr" s (vld (cat "in_" s) n))
-        (plet "wt" s (vld (cat "ola_out_" s) n))
-        (vst (cat "out_" s) n
-          (vsel (veq wd (fc/kf32x4 1.0)) dr
-            (vsel (veq wd (fc/kf32x4 0.0)) wt
-              (fc/safe-v4 (vadd wt (vmul wd (vsub dr wt))))))))))
+  (def- blend-chan ((after (list ir/Stmt)) (s str) (n ir/IExpr)) -> (list ir/Stmt)
+    (let ((dr (pv "dr" s)) (wt (pv "wt" s)))
+      (onto after
+        (let-v (cat "dr" s) (ld (cat "in_" s) n)) (let-v (cat "wt" s) (ld (cat "ola_out_" s) n))
+        (st-v (cat "out_" s) n (sel (v= "wd" 1.0) dr (sel (v= "wd" 0.0) wt (safe (+ wt (* "wd" (- dr wt))))))))))
 
-  ;; Shift `in_c` left by 256 and load `safe-f(XBlockIn c i)` into `in_c[768..1023]` for channel `c`.
-  (def- emit-pv-shift-in ((c i64)) -> (list ir/Stmt)
-    (let ((s (str c)))
-      (list
-        (ir/SFor "i" 768
-          (list (ir/SStore (ir/TF32) (cat "in_" s) (ir/IVar "i")
-                           (fc/safe-f (ir/XLoad (ir/TF32) (cat "in_" s) (ir/IAdd (ir/IVar "i") (ir/IConst 256)))))))
-        (ir/SFor "i" 256
-          (list (ir/SStore (ir/TF32) (cat "in_" s) (ir/IAdd (ir/IVar "i") (ir/IConst 768))
-                           (fc/safe-f (ir/XBlockIn c (ir/IVar "i")))))))))
+  ;; Shift `in_c` left by 256 and load guarded block input `c` into `in_c[768..1023]` for channel `c`.
+  (def- emit-pv-shift-in ((after (list ir/Stmt)) (c i64)) -> (list ir/Stmt)
+    (let ((rn (cat "in_" (str c))))
+      (onto after
+        (for "i" 768 (st-f rn "i" (safe (ld rn (+ "i" 256))))) (for "i" 256 (st-f rn (+ "i" 768) (safe (in c "i")))))))
 
   ;; Build certified `NPitchShift` Program (`sr in {44100, 48000}`, `chans in {1, 2}`, `N = 1024`, `hop = 256`, `latency_frames = 1024`).
   (def pitch-shift-program ((sr i64) (chans i64) (fused bool)) -> sc/Program
@@ -1146,43 +725,30 @@
       ((not (or (fx= chans 1) (fx= chans 2)))
        (error "audio_rt.nodes_spatial: pitch-shift chans must be 1 or 2"))
       (t
-       (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-              (kname (cat "adsp_pitch_shift_" (if (fx= chans 1) "m_" "s_") (if (fx= sr 44100) "44k" "48k")))
+       (let* ((stereo (fx= chans 2))
+              (kname (cat "adsp_pitch_shift_" (if stereo "s_" "m_") (if (fx= sr 44100) "44k" "48k")))
               (ps (list (sc/make-paramspec 0 "pitch_ratio" "g_params" 0 0.5 2.0 1.0 t 0.0)))
               (regs (append (pv-const-regions)
                             (cons (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")
                                   (append (pv-state-regions chans) (pv-scratch-regions chans)))))
-              (blk-head
-                (list
-                  (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XLoad i32 "pv_ctrl" (ir/IConst 3)) (ir/XInt i32 0))
-                    (append (nfft/emit-unpack-fft-qcos "pv" 1024)
-                            (list (ir/SStore i32 "pv_ctrl" (ir/IConst 3) (ir/XInt i32 1))))
-                    nil)
-                  (ir/SLet "pv_rat" f32 (fc/clamp-f (ir/XLoad f32 "g_params" (ir/IConst 0)) 0.5 2.0 1.0))
-                  (ir/SLet "pv_rm1" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "pv_rat") (fc/kf32 1.0)))
-                  (ir/SLet "pv_is_uni" (ir/TMask)
-                           (ir/XFCmp (ir/FLt) f32 (ir/XFUn (ir/FAbs) f32 (ir/XVar "pv_rm1")) (fc/kf32 1.0e-6)))))
               (blk-body
-                (append blk-head
-                  (append (emit-pv-shift-in 0)
-                    (append (if (fx= chans 2) (emit-pv-shift-in 1) nil)
-                      (append (if (fx= chans 2) (emit-pv-fwd-fft-stereo fused) (emit-pv-fwd-fft-mono fused))
-                        (append (emit-pv-spectral-core chans fused)
-                          (append (if (fx= chans 2) (emit-pv-inv-ola-stereo fused) (emit-pv-inv-ola-mono fused))
-                                  (emit-pv-dry-blend chans))))))))
-              (fr-outs (if (fx= chans 1)
-                         (list (ir/SOut 0 (ir/XLoad f32 "out_0" (ir/IMask 8 (ir/IVar "ri")))))
-                         (list (ir/SOut 0 (ir/XLoad f32 "out_0" (ir/IMask 8 (ir/IVar "ri"))))
-                               (ir/SOut 1 (ir/XLoad f32 "out_1" (ir/IMask 8 (ir/IVar "ri")))))))
-              (fr-body (append (list (ir/SLet "ri" i32 (ir/XLoad i32 "pv_ctrl" (ir/IConst 0))))
-                               (append fr-outs
-                                       (list (ir/SStore i32 "pv_ctrl" (ir/IConst 0)
-                                                        (ir/XIBin (ir/IAnd) i32
-                                                                  (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1))
-                                                                  (ir/XInt i32 255)))))))
+                (stmts
+                  (when-m (i= (ld "pv_ctrl" 3) 0) (splice (nfft/emit-unpack-fft-qcos "pv" 1024)) (st-i "pv_ctrl" 3 1))
+                  (let-f "pv_rat" (fc/clamp-f (fc/ld-param 0) 0.5 2.0 1.0)) (let-f "pv_rm1" (- "pv_rat" 1.0))
+                  (let-m "pv_is_uni" (f< (abs "pv_rm1") 1.0e-6)) (emit-pv-shift-in 0)
+                  (b-if stereo
+                    ((emit-pv-shift-in 1) (emit-pv-fwd-fft-stereo fused) (splice (emit-pv-spectral-core chans fused))
+                     (emit-pv-inv-ola-stereo fused))
+                    ((emit-pv-fwd-fft-mono fused) (splice (emit-pv-spectral-core chans fused))
+                     (emit-pv-inv-ola-mono fused)))
+                  (emit-pv-dry-blend chans)))
+              (fr-body
+                (stmts
+                  (let-i "ri" (ld "pv_ctrl" 0)) (out 0 (ld "out_0" (mask 8 "ri")))
+                  (b-when stereo (out 1 (ld "out_1" (mask 8 "ri")))) (st-i "pv_ctrl" 0 (and (+ "ri" 1) 255))))
               (st-blk (ir/make-step "pv" (ir/SKBlock 256) chans 0 blk-body))
               (st-fr (ir/make-step "pv" (ir/SKFrame) 0 chans fr-body))
               (kern (ir/make-kernel kname 256 chans chans (list sr) 6 16 8 fused 134217728 regs (list st-blk st-fr)))
-              (w-ins (if (fx= chans 1) (list (sc/WireIn 0)) (list (sc/WireIn 0) (sc/WireIn 1))))
-              (w-outs (if (fx= chans 1) (list (sc/WireOut 1 0)) (list (sc/WireOut 1 0) (sc/WireOut 1 1)))))
+              (w-ins (if stereo (list (sc/WireIn 0) (sc/WireIn 1)) (list (sc/WireIn 0))))
+              (w-outs (if stereo (list (sc/WireOut 1 0) (sc/WireOut 1 1)) (list (sc/WireOut 1 0)))))
          (sc/program-build kern 1024 ps nil nil nil (list w-ins nil) w-outs nil (pv-const-inits) nil))))))

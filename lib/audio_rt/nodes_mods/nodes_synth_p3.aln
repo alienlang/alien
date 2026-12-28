@@ -17,8 +17,9 @@
 
   (import ml.math_pure :as mp)
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x v-x m-x stmts onto let-f let-v let-i set-f set-i st-f st-v
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x v-x m-x stmts onto let-f let-v let-i set-f set-i st-f st-v
     st-i out for when-m if-m stmt splice))
+  (import audio_rt.nodes_fft :only (frame-program))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
@@ -97,6 +98,22 @@
                                (sel (v= (ir/XVar v-s0) two) (sel (v<= (ir/XVar v-e2) sus-e) three two)
                                     (sel (v= (ir/XVar v-s0) four) (sel (v<= (ir/XVar v-e4) z) z four) (ir/XVar v-s0)))))))))
 
+  ;; Mix the 4 voices of `vy` into `accL`/`accR` with the gain pairs of `pan-rn`, in lane order.
+  (def- pan-mix ((after (list ir/Stmt)) (fused bool) (pan-rn str)) -> (list ir/Stmt)
+    (let* ((vg8 (ix-x (* 8 "vg")))
+           (voice (lambda ((k (list ir/Stmt)) (ln i64)) -> (list ir/Stmt)
+                    (onto k
+                      (set-f "accL"
+                             (ma fused (lane ln "vy")
+                                 (ld pan-rn (if (fx= ln 0) vg8 (ix-x (+ vg8 (ir/IConst (fx* 2 ln)))))) "accL"))
+                      (set-f "accR"
+                             (ma fused (lane ln "vy") (ld pan-rn (+ vg8 (ir/IConst (fx+ (fx* 2 ln) 1)))) "accR"))))))
+      (voice (voice (voice (voice after 3) 2) 1) 0)))
+
+  ;; Vector of the 4 scalar locals `pfx0 .. pfx3`.
+  (def- lanes4 ((pfx str)) -> ir/Expr
+    (fc/pack4 (ir/XVar (cat pfx "0")) (ir/XVar (cat pfx "1")) (ir/XVar (cat pfx "2")) (ir/XVar (cat pfx "3"))))
+
   ;; ---- 1. 8-Voice 4-Op FM Synth (`fm4-synth-program`, `adsp_fm4_synth`) ----
 
   ;; Build 6 ParamSpecs for FM operator `op` (`0..3`) starting at `base = 19 + op * 6`.
@@ -130,12 +147,9 @@
         (sin-lut-lane pfx vs 1)
         (sin-lut-lane pfx vs 2)
         (sin-lut-lane pfx vs 3)
-        (let-v vf (fc/pack4 (ir/XVar (cat pfx "_f0")) (ir/XVar (cat pfx "_f1")) (ir/XVar (cat pfx "_f2"))
-                            (ir/XVar (cat pfx "_f3"))))
-        (let-v vy0 (fc/pack4 (ir/XVar (cat pfx "_a0")) (ir/XVar (cat pfx "_a1")) (ir/XVar (cat pfx "_a2"))
-                             (ir/XVar (cat pfx "_a3"))))
-        (let-v vy1 (fc/pack4 (ir/XVar (cat pfx "_b0")) (ir/XVar (cat pfx "_b1")) (ir/XVar (cat pfx "_b2"))
-                             (ir/XVar (cat pfx "_b3"))))
+        (let-v vf (lanes4 (cat pfx "_f")))
+        (let-v vy0 (lanes4 (cat pfx "_a")))
+        (let-v vy1 (lanes4 (cat pfx "_b")))
         (let-v out-var (ma fused (ir/XVar vf) (- (ir/XVar vy1) (ir/XVar vy0)) (ir/XVar vy0))))))
 
   ;; Emit one 4-voice `TF32x4` FM operator (`op` in `0..3`, voice-group loop var `"vg"` in `0..1`).
@@ -181,7 +195,7 @@
 
   ;; Emit the 4-voice `TF32x4` FM4 synthesis loop body (`vg in 0..1`, 0-ULP bit-exact to scalar 8-voice loop).
   (def- fm4-voice-body ((after (list ir/Stmt)) (fused bool)) -> (list ir/Stmt)
-    (let* ((vg4 (ix-x (* 4 "vg"))) (vg8 (ix-x (* 8 "vg")))
+    (let* ((vg4 (ix-x (* 4 "vg")))
            ;; Op3 (index 2): modulated by Op4 in algos 0 and 2, unmodulated in algos 1 and 3.
            (m2-e (v-x (sel "is_a0" "y3" (sel "is_a2" "y3" 0.0))))
            ;; Op2 (index 1): modulated by Op3 in algo 0, by (Op3 + Op4) in algo 1, unmodulated in algos 2 and 3.
@@ -205,14 +219,7 @@
         (let-v "c2" (* "raw2" (* "o2_ad_en" "cl2")))
         (let-v "c3" (* "raw3" (* "o3_ad_en" "cl3")))
         (let-v "vy" (sel "is_a2" (* 0.5 (+ "c0" "c2")) (sel "is_a3" (* 0.25 (+ (+ "c0" "c1") (+ "c2" "c3"))) "c0")))
-        (set-f "accL" (ma fused (lane 0 "vy") (ld "fm_pan" vg8) "accL"))
-        (set-f "accR" (ma fused (lane 0 "vy") (ld "fm_pan" (+ vg8 1)) "accR"))
-        (set-f "accL" (ma fused (lane 1 "vy") (ld "fm_pan" (+ vg8 2)) "accL"))
-        (set-f "accR" (ma fused (lane 1 "vy") (ld "fm_pan" (+ vg8 3)) "accR"))
-        (set-f "accL" (ma fused (lane 2 "vy") (ld "fm_pan" (+ vg8 4)) "accL"))
-        (set-f "accR" (ma fused (lane 2 "vy") (ld "fm_pan" (+ vg8 5)) "accR"))
-        (set-f "accL" (ma fused (lane 3 "vy") (ld "fm_pan" (+ vg8 6)) "accL"))
-        (set-f "accR" (ma fused (lane 3 "vy") (ld "fm_pan" (+ vg8 7)) "accR")))))
+        (pan-mix fused "fm_pan"))))
 
   ;; Build certified 8-voice 4-op FM synthesizer Program (`adsp_fm4_synth`, 0 -> 2, 48 kHz, 128 fr).
   (def fm4-synth-program ((fused bool)) -> sc/Program
@@ -244,12 +251,10 @@
                    (let-f "mgain" (* (fc/clamp-f (fc/ld-param 18) 0.0 2.0 0.8) 0.25))
                    (fm4-op-param-loads 0 nil) (let-f "accL" 0.0) (let-f "accR" 0.0)
                    (for "vg" 2 (fm4-voice-body fused)) (out 0 (safe (* "accL" "mgain")))
-                   (out 1 (safe (* "accR" "mgain")))))
-           (st0 (ir/make-step "fm4" (ir/SKFrame) 0 2 body))
-           (kern (ir/make-kernel "adsp_fm4_synth" 128 0 2 (list 48000) 6 32 8 fused 4194304 regs (list st0)))
-           (consts (list (sc/make-constinit "fm_sin" (sine-lut-vals 0 nil))
-                         (sc/make-constinit "fm_pan" (pan8-vals 0 nil)))))
-      (sc/program-build kern 0 ps nil nil nil (list nil) (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil consts nil)))
+                   (out 1 (safe (* "accR" "mgain"))))))
+      (frame-program "adsp_fm4_synth" "fm4" 0 0 48000 32 fused 4194304 ps nil regs body
+                     (list (sc/make-constinit "fm_sin" (sine-lut-vals 0 nil))
+                           (sc/make-constinit "fm_pan" (pan8-vals 0 nil))))))
 
   ;; ---- 2. 8-Voice Morphing Wavetable Synth (`wt-synth-program`, `adsp_wt_synth`) ----
 
@@ -316,7 +321,7 @@
 
   ;; Emit 4-voice `TF32x4` morphing wavetable voice loop body (`vg in 0..1`, 0-ULP bit-exact to scalar 8-voice loop).
   (def- wt-voice-body-v4 ((after (list ir/Stmt)) (fused bool)) -> (list ir/Stmt)
-    (let* ((vg4 (ix-x (* 4 "vg"))) (vg8 (ix-x (* 8 "vg"))))
+    (let* ((vg4 (ix-x (* 4 "vg"))))
       (onto after
         (let-v "ph" (clamp-v4 (v-x (ld "wt_ph" vg4)) 0.0 0.99999994 0.0))
         (let-v "dt" (clamp-v4 (v-x (ld "g_params" vg4)) 0.0001 0.45 0.009166667))
@@ -326,11 +331,11 @@
         (wt-lane-read 1)
         (wt-lane-read 2)
         (wt-lane-read 3)
-        (let-v "pf" (fc/pack4 (ir/XVar "pf0") (ir/XVar "pf1") (ir/XVar "pf2") (ir/XVar "pf3")))
-        (let-v "s00" (safe (fc/pack4 (ir/XVar "s00_0") (ir/XVar "s00_1") (ir/XVar "s00_2") (ir/XVar "s00_3"))))
-        (let-v "s01" (safe (fc/pack4 (ir/XVar "s01_0") (ir/XVar "s01_1") (ir/XVar "s01_2") (ir/XVar "s01_3"))))
-        (let-v "s10" (safe (fc/pack4 (ir/XVar "s10_0") (ir/XVar "s10_1") (ir/XVar "s10_2") (ir/XVar "s10_3"))))
-        (let-v "s11" (safe (fc/pack4 (ir/XVar "s11_0") (ir/XVar "s11_1") (ir/XVar "s11_2") (ir/XVar "s11_3"))))
+        (let-v "pf" (lanes4 "pf"))
+        (let-v "s00" (safe (lanes4 "s00_")))
+        (let-v "s01" (safe (lanes4 "s01_")))
+        (let-v "s10" (safe (lanes4 "s10_")))
+        (let-v "s11" (safe (lanes4 "s11_")))
         (let-v "w0" (ma fused "pf" (- "s01" "s00") "s00"))
         (let-v "w1" (ma fused "pf" (- "s11" "s10") "s10"))
         (let-v "osc" (ma fused "vmf" (- "w1" "w0") "w0"))
@@ -343,14 +348,7 @@
         (st-v "wt_env" vg4 "wa_en")
         (st-v "wt_stg" vg4 "wa_sn")
         (let-v "vy" (* "osc" "wa_en"))
-        (set-f "accL" (ma fused (lane 0 "vy") (ld "wt_pan" vg8) "accL"))
-        (set-f "accR" (ma fused (lane 0 "vy") (ld "wt_pan" (+ vg8 1)) "accR"))
-        (set-f "accL" (ma fused (lane 1 "vy") (ld "wt_pan" (+ vg8 2)) "accL"))
-        (set-f "accR" (ma fused (lane 1 "vy") (ld "wt_pan" (+ vg8 3)) "accR"))
-        (set-f "accL" (ma fused (lane 2 "vy") (ld "wt_pan" (+ vg8 4)) "accL"))
-        (set-f "accR" (ma fused (lane 2 "vy") (ld "wt_pan" (+ vg8 5)) "accR"))
-        (set-f "accL" (ma fused (lane 3 "vy") (ld "wt_pan" (+ vg8 6)) "accL"))
-        (set-f "accR" (ma fused (lane 3 "vy") (ld "wt_pan" (+ vg8 7)) "accR")))))
+        (pan-mix fused "wt_pan"))))
 
   ;; Build certified 8-voice 8-frame x 256-sample morphing wavetable synth (`adsp_wt_synth`, 0 -> 2, 48 kHz, 128 fr).
   (def wt-synth-program ((fused bool)) -> sc/Program
@@ -387,11 +385,9 @@
                    (let-v "vrel" (splat (fc/clamp-f (fc/ld-param 20) 0.00001 1.0 0.0005)))
                    (let-f "mgain" (* (fc/clamp-f (fc/ld-param 21) 0.0 2.0 0.8) 0.25))
                    (let-f "accL" 0.0) (let-f "accR" 0.0) (for "vg" 2 (wt-voice-body-v4 fused))
-                   (out 0 (safe (* "accL" "mgain"))) (out 1 (safe (* "accR" "mgain")))))
-           (st0 (ir/make-step "wt" (ir/SKFrame) 0 2 body))
-           (kern (ir/make-kernel "adsp_wt_synth" 128 0 2 (list 48000) 6 32 8 fused 1048576 regs (list st0)))
-           (consts (list (sc/make-constinit "wt_pan" (pan8-vals 0 nil)))))
-      (sc/program-build kern 0 ps tables nil nil (list nil) (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil consts nil)))
+                   (out 0 (safe (* "accL" "mgain"))) (out 1 (safe (* "accR" "mgain"))))))
+      (frame-program "adsp_wt_synth" "wt" 0 0 48000 32 fused 1048576 ps tables regs body
+                     (list (sc/make-constinit "wt_pan" (pan8-vals 0 nil))))))
 
   ;; ---- 3. Stereo 8-Grain Cloud Granulator (`granular-program`, `adsp_granular`) ----
 
@@ -500,9 +496,6 @@
                    (let-f "wetL" 0.0) (let-f "wetR" 0.0) (for "g" 8 (grain-step fused))
                    (st-i "gr_wr" 0 (and (+ "wp" 1) 16383))
                    (out 0 (safe (ma fused "mix" (* "wetL" 0.5) (* "om_mix" "xinL"))))
-                   (out 1 (safe (ma fused "mix" (* "wetR" 0.5) (* "om_mix" "xinR"))))))
-           (st0 (ir/make-step "gran" (ir/SKFrame) 2 2 body))
-           (kern (ir/make-kernel "adsp_granular" 128 2 2 (list 48000) 6 16 8 fused 2097152 regs (list st0)))
-           (consts (list (sc/make-constinit "gr_hann" (hann-lut-vals 0 nil)))))
-      (sc/program-build kern 0 ps nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
-                        (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil consts nil))))
+                   (out 1 (safe (ma fused "mix" (* "wetR" 0.5) (* "om_mix" "xinR")))))))
+      (frame-program "adsp_granular" "gran" 0 2 48000 16 fused 2097152 ps nil regs body
+                     (list (sc/make-constinit "gr_hann" (hann-lut-vals 0 nil)))))))

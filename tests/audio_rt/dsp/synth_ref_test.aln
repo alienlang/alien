@@ -15,7 +15,7 @@
 (import ml.math_pure :as mp)
 (import dsp.sample_helpers :only (sample-vector xorshift32 Sig sig keep ref-soft))
 (import audio_rt.ir :as ir)
-(import audio_rt.nodes_fft :as nf)
+(import audio_rt.nodes_macros :as nf)
 (import audio_rt.sched :as sc)
 (import audio_rt.nodes_synth_p3 :as syn)
 (import audio_rt.nodes_fx_p3 :as fx)

@@ -1,0 +1,312 @@
+;;; audio_rt.nodes_macros -- Emitter shorthand for ADSP IR shared by the node modules (docs/ALIEN-AUDIO-DSP-DESIGN.md
+;;; section 5.3). Pure. Only macros, and only the IR types as an import: a module that needs just the shorthand does not
+;;; compile the FFT emitters and the scheduler behind `audio_rt.nodes_fft`.
+(module audio_rt.nodes_macros
+  (export
+    ir-builders ix-x f-x v-x i-x m-x ty-x stmts onto b-when b-if b-let let-f let-v let-i let-m let-t set-f set-v set-i
+    st-f st-v st-i out for loop-exit when-m if-m stmt splice)
+
+  (import audio_rt.ir :as ir)
+
+  ;; ---- Emitter shorthand shared by the node modules (each runs `(ir-builders)` and imports `audio_rt.ir :as ir`) ----
+  ;;
+  ;; `(f-x e)`, `(v-x e)`, `(i-x e)` and `(m-x e)` lower `e` in an f32, f32x4, i32 or mask context (type codes 0 to 3):
+  ;; a string is a local, a number a constant, and other forms use the operators of `lower-op`; code that is no
+  ;; shorthand stays as written. `(stmts s ..)` builds the statement list of forms such as `(let-f "y" e)`,
+  ;; `(st-f region index e)`, `(for "i" n s ..)` or a call of a private emitter that takes the later statements first.
+
+  ;; IR constructor of float operator `h`, or nil.
+  (def- float-op (h)
+    (case h
+      (+ 'ir/FAdd) (- 'ir/FSub) (* 'ir/FMul) (/ 'ir/FDiv) (min 'ir/FPmin) (max 'ir/FPmax) (else nil)))
+
+  ;; `(builder . selector)` of i32 arithmetic/bitwise operator `h`, or nil.
+  (def- int-op (h)
+    (case h
+      (+ '(%iadd . 0)) (- '(%iadd . 1)) (* '(%iadd . 2)) (and '(%iand . 0)) (or '(%iand . 1)) (xor '(%iand . 2))
+      (shl '(%ishl . 0)) (shr '(%ishl . 1)) (sar '(%ishl . 2)) (else nil)))
+
+  ;; `(builder . selector)` of i32 comparison `h` (produces mask), or nil.
+  (def- int-cmp-op (h)
+    (case h (i< '(%icmp . 0)) (i<= '(%icmp . 1)) (i= '(%icmp . 2)) (else nil)))
+
+  ;; IR constructor of unary float operator `h`, or nil.
+  (def- unary-op (h)
+    (case h
+      (neg 'ir/FNeg) (abs 'ir/FAbs) (sqrt 'ir/FSqrt) (canon 'ir/FCanon) (flush 'ir/FFlush) (else nil)))
+
+  ;; `(constructor operand-code)` of float comparison `h`, or nil (`t<`, `t<=`, `t=` compare in enclosing type code `tc`).
+  (def- cmp-op (h tc)
+    (case h
+      (f< (list 'ir/FLt 0)) (f<= (list 'ir/FLe 0)) (f= (list 'ir/FEq 0))
+      (v< (list 'ir/FLt 1)) (v<= (list 'ir/FLe 1)) (v= (list 'ir/FEq 1))
+      (t< (list 'ir/FLt (float-code tc))) (t<= (list 'ir/FLe (float-code tc))) (t= (list 'ir/FEq (float-code tc)))
+      (else nil)))
+
+  ;; `(constructor source-code target-code)` of conversion `h` between f32 and i32, or nil.
+  (def- cvt-op (h)
+    (case h
+      (i->f (list 'ir/CvtS 2 0)) (f->i (list 'ir/CvtFI32 0 2)) (bits->f (list 'ir/BitsIF 2 0))
+      (f->bits (list 'ir/BitsFI 0 2)) (else nil)))
+
+  ;; True iff `c` is a float type code (0, 1, or a bound type-code symbol).
+  (def- float-ctx? (c) (or (eq c 0) (eq c 1) (symbolp c)))
+
+  ;; `c` when it is a float type code (0, 1 or a symbol holding one); anything else is a compile-time error.
+  (def- float-code (c)
+    (if (and (not (null c)) (float-ctx? c)) c (error "audio_rt.nodes_macros: operator undefined in this type context")))
+
+  ;; Assert that shorthand operator `h` has exactly `n` operands `as`.
+  (def- chk-n (h as n)
+    (if (eq (length as) n) as (error (cat "audio_rt.nodes_macros: wrong operand count for " (str h)))))
+
+  ;; Assert that context `c` equals `want`.
+  (def- chk-ctx (h c want)
+    (if (eq c want) c (error (cat "audio_rt.nodes_macros: " (str h) " undefined in this type context"))))
+
+  ;; Lower every operand of `xs` in type context `c` with enclosing type-code `tc` (non-root expression position).
+  (def- lower-all (xs c tc) (if (null xs) nil (cons (lower (car xs) c tc nil) (lower-all (cdr xs) c tc))))
+
+  ;; Lower an index: a string is a variable, a number a constant, and `+`, `*`, `mask`, `clamp` build `IExpr` nodes.
+  (def- lower-ix (x)
+    (cond ((stringp x) `(ir/IVar ,x))
+          ((numberp x) `(ir/IConst ,x))
+          ((not (pairp x)) x)
+          ((eq (car x) '+) (let ((as (chk-n '+ (cdr x) 2))) `(ir/IAdd ,(lower-ix (car as)) ,(lower-ix (nth 1 as)))))
+          ((eq (car x) '*) (let ((as (chk-n '* (cdr x) 2))) `(ir/IMulc ,(car as) ,(lower-ix (nth 1 as)))))
+          ((eq (car x) 'mask) (let ((as (chk-n 'mask (cdr x) 2))) `(ir/IMask ,(car as) ,(lower-ix (nth 1 as)))))
+          ((eq (car x) 'clamp)
+           (let ((as (chk-n 'clamp (cdr x) 3))) `(ir/IClamp ,(car as) ,(nth 1 as) ,(lower-ix (nth 2 as)))))
+          (t x)))
+
+  ;; Constant `x` in numeric type context `c` (0 = f32, 1 = f32x4, 2 = i32, or dynamic float code symbol).
+  (def- con-form (x c)
+    (cond
+      ((eq c 0) (list '%k x))
+      ((eq c 1) (list '%kv x))
+      ((eq c 2) (list '%i x))
+      ((and (not (null c)) (symbolp c)) (list '%kt x c))
+      (t (error "audio_rt.nodes_macros: con undefined in mask context"))))
+
+  ;; Lower expression `x` in type context `c` with enclosing dynamic float type code `tc` (`root-cmp` allows `t<`/`t<=`/`t=` at root of `ty-x`).
+  (def- lower (x c tc root-cmp)
+    (cond ((stringp x) `(ir/XVar ,x))
+          ((numberp x)
+           (if (eq c 2) (list '%i x) (error "audio_rt.nodes_macros: integer literal in non-i32 context")))
+          ((not (pairp x)) x)
+          ((eq (car x) 'quote) (con-form x (float-code c)))
+          (t (lower-op (car x) (cdr x) x c tc root-cmp))))
+
+  ;; Multiply-add builder call `f` on operands `(fused a b z)`.
+  (def- mul-form (h f as c tc)
+    (let ((xs (chk-n h as 4))) (cons f (append (lower-all (cdr xs) c tc) (list (car xs) (float-code c))))))
+
+  ;; Lower the operator call `x` = `(h . as)`; unknown heads stay ordinary code, known shorthand heads check context & arity.
+  (def- lower-op (h as x c tc root-cmp)
+    (let ((fl (float-op h)) (io (int-op h)) (ic (int-cmp-op h)) (un (unary-op h)) (cm (cmp-op h tc)) (cv (cvt-op h)))
+      (cond
+        ((or fl io)
+         (let ((xs (chk-n h as 2)))
+           (cond
+             ((and fl (float-ctx? c)) (append (cons '%fbin (lower-all xs c tc)) (list (list fl) c)))
+             ((and io (eq c 2)) (append (cons (car io) (lower-all xs 2 tc)) (list (cdr io))))
+             (t (error (cat "audio_rt.nodes_macros: " (str h) " undefined in this type context"))))))
+        (ic
+         (let ((xs (chk-n h as 2)))
+           (if (eq c 3)
+             (append (cons (car ic) (lower-all xs 2 tc)) (list (cdr ic)))
+             (error (cat "audio_rt.nodes_macros: " (str h) " undefined in this type context")))))
+        (un
+         (let ((xs (chk-n h as 1))) (list '%fun (lower (car xs) c tc nil) (list un) (float-code c))))
+        (cm
+         (let ((xs (chk-n h as 2)) (is-t (or (eq h 't<) (eq h 't<=) (eq h 't=))))
+           (if (or (eq c 3) (and root-cmp is-t))
+             (append (cons '%fcmp (lower-all xs (nth 1 cm) tc)) (list (list (car cm)) (nth 1 cm)))
+             (error (cat "audio_rt.nodes_macros: " (str h) " undefined in this type context")))))
+        (cv
+         (let ((xs (chk-n h as 1)))
+           (if (eq c (nth 2 cv))
+             (list '%cvt (lower (car xs) (nth 1 cv) tc nil) (list (car cv)) (nth 1 cv))
+             (error (cat "audio_rt.nodes_macros: " (str h) " undefined in this type context")))))
+        (t (case h
+             (sel (let* ((xs (chk-n 'sel as 3))
+                         (ls (cons (lower (car xs) 3 tc nil) (lower-all (cdr xs) c tc))))
+                    (if (eq c 3) `(ir/XSelect (ir/TMask) ,@ls) `(%sel ,@ls ,c))))
+             (guard (let ((xs (chk-n 'guard as 2))) `(%guard ,@(lower-all xs c tc) ,(float-code c))))
+             (safe (let ((xs (chk-n 'safe as 1))) (list '%safe (lower (car xs) c tc nil) (float-code c))))
+             (ma (mul-form 'ma '%ma as c tc))
+             (mac (mul-form 'mac '%mac as c tc))
+             (msub (mul-form 'msub '%msub as c tc))
+             (ld (let ((xs (chk-n 'ld as 2)))
+                   (cond ((eq c 3) (float-code c))
+                         ((stringp (nth 1 xs)) (list '%ld-v (car xs) (nth 1 xs) c))
+                         ((numberp (nth 1 xs)) (list '%ld-c (car xs) (nth 1 xs) c))
+                         (t (list '%ld (car xs) (lower-ix (nth 1 xs)) c)))))
+             (con (let ((xs (chk-n 'con as 1))) (con-form (car xs) c)))
+             (splat (let ((xs (chk-n 'splat as 1))) (chk-ctx 'splat c 1) (list '%splat (lower (car xs) 0 tc nil))))
+             (lane (let ((xs (chk-n 'lane as 2))) (chk-ctx 'lane c 0) (list '%lane (lower (nth 1 xs) 1 tc nil) (car xs))))
+             (ins (let ((xs (chk-n 'ins as 3)))
+                    (chk-ctx 'ins c 1) (list '%ins (lower (nth 1 xs) 1 tc nil) (lower (nth 2 xs) 0 tc nil) (car xs))))
+             (hadd (let ((xs (chk-n 'hadd as 1))) (chk-ctx 'hadd c 0) `(ir/XHadd (ir/TF32x4) ,(lower (car xs) 1 tc nil))))
+             (sat16 (let ((xs (chk-n 'sat16 as 1))) (chk-ctx 'sat16 c 2) `(ir/XIUn (ir/ISat16) (ir/TI32) ,(lower (car xs) 2 tc nil))))
+             (in (let ((xs (chk-n 'in as 2))) (chk-ctx 'in c 0) `(ir/XBlockIn ,(car xs) ,(lower-ix (nth 1 xs)))))
+             (idx (let ((xs (chk-n 'idx as 1))) (chk-ctx 'idx c 2) `(ir/XIdx ,(lower-ix (car xs)))))
+             (else x))))))
+
+  ;; Thread each statement form of `fs` onto the list of the statements after it (its first argument), ending with `k`.
+  ;; Note: builder calls (%let, %set, %st, %for, %if) evaluate the tail list `k` first; `stmt`, `out`, `splice`, and `loop-exit` evaluate their own operands first.
+  (def- thread-stmts (fs k) (if (null fs) k (cons (car (car fs)) (cons (thread-stmts (cdr fs) k) (cdr (car fs))))))
+
+  ;; Index expression.
+  (defmacro ix-x (x) (lower-ix x))
+  ;; Scalar f32 expression.
+  (defmacro f-x (x) (lower x 0 nil nil))
+  ;; `f32x4` expression.
+  (defmacro v-x (x) (lower x 1 nil nil))
+  ;; i32 expression.
+  (defmacro i-x (x) (lower x 2 nil nil))
+  ;; Mask expression.
+  (defmacro m-x (x) (lower x 3 nil nil))
+  ;; Float expression in type code `c` (0 = f32, 1 = f32x4; evaluates `c` once via hygienic gensym and checks runtime values).
+  (defmacro ty-x (c x)
+    (cond
+      ((or (eq c 0) (eq c 1)) (lower x c c t))
+      ((numberp c) (error "audio_rt.nodes_macros: type code must be 0 (f32) or 1 (f32x4)"))
+      (t `(let ((ty# ,c))
+            (if (or (fx= ty# 0) (fx= ty# 1))
+              ,(lower x `ty# `ty# t)
+              (error "audio_rt.nodes_macros: invalid runtime type code"))))))
+  ;; Statement list of `fs`.
+  (defmacro stmts (&rest fs) (thread-stmts fs nil))
+  ;; Statements `fs` followed by the list `k`.
+  (defmacro onto (k &rest fs) (thread-stmts fs k))
+  ;; Statements `fs` when `c` holds at build time.
+  (defmacro b-when (k c &rest fs) `(let ((k# ,k)) (if ,c ,(thread-stmts fs `k#) k#)))
+  ;; Statements `as` or `bs` by the build-time condition `c`.
+  (defmacro b-if (k c as bs) `(let ((k# ,k)) (if ,c ,(thread-stmts as `k#) ,(thread-stmts bs `k#))))
+  ;; Statements `fs` within the build-time bindings `bs`.
+  (defmacro b-let (k bs &rest fs) `(let ((k# ,k)) (let* ,bs ,(thread-stmts fs `k#))))
+  ;; Bind f32 local `n`.
+  (defmacro let-f (k n x) (list '%let k (lower x 0 nil nil) n 0))
+  ;; Bind `f32x4` local `n`.
+  (defmacro let-v (k n x) (list '%let k (lower x 1 nil nil) n 1))
+  ;; Bind i32 local `n`.
+  (defmacro let-i (k n x) (list '%let k (lower x 2 nil nil) n 2))
+  ;; Bind scalar mask local `n`.
+  (defmacro let-m (k n x) (list '%set k (lower x 3 nil nil) n 3))
+  ;; Bind local `n` in float type code `c` (0 = f32, 1 = f32x4; evaluates `c` once via hygienic gensym and checks runtime values).
+  (defmacro let-t (k c n x)
+    (cond
+      ((or (eq c 0) (eq c 1)) (list '%let k (lower x c c nil) n c))
+      ((numberp c) (error "audio_rt.nodes_macros: type code must be 0 (f32) or 1 (f32x4)"))
+      (t `(let ((ty# ,c))
+            (if (or (fx= ty# 0) (fx= ty# 1))
+              (%let ,k ,(lower x `ty# `ty# nil) ,n ty#)
+              (error "audio_rt.nodes_macros: invalid runtime type code"))))))
+  ;; Assign f32 local `n`.
+  (defmacro set-f (k n x) (list '%set k (lower x 0 nil nil) n 4))
+  ;; Assign `f32x4` local `n`.
+  (defmacro set-v (k n x) (list '%set k (lower x 1 nil nil) n 4))
+  ;; Assign i32 local `n`.
+  (defmacro set-i (k n x) (list '%set k (lower x 2 nil nil) n 4))
+  ;; Store f32 `x` into element `i` of region `rn`.
+  (defmacro st-f (k rn i x) (list '%st k (lower-ix i) (lower x 0 nil nil) rn 0))
+  ;; Store `f32x4` `x` at element `i` of region `rn`.
+  (defmacro st-v (k rn i x) (list '%st k (lower-ix i) (lower x 1 nil nil) rn 1))
+  ;; Store i32 `x` into element `i` of region `rn`.
+  (defmacro st-i (k rn i x) (list '%st k (lower-ix i) (lower x 2 nil nil) rn 2))
+  ;; Output f32 `x` on port `p`.
+  (defmacro out (k p x) `(cons (ir/SOut ,p ,(lower x 0 nil nil)) ,k))
+  ;; Counted loop over `v` in `0 .. n - 1`.
+  (defmacro for (k v n &rest fs) (list '%for k (thread-stmts fs nil) v n))
+  ;; Loop of at most `n` rounds that leaves when mask `c` holds.
+  (defmacro loop-exit (k v n c &rest fs) `(cons (ir/SLoopExit ,v ,n ,(lower c 3 nil nil) ,(thread-stmts fs nil)) ,k))
+  ;; Run `fs` when mask `c` holds.
+  (defmacro when-m (k c &rest fs) (list '%if k (lower c 3 nil nil) (thread-stmts fs nil) nil))
+  ;; Run statement list `a` or `b` by mask `c`.
+  (defmacro if-m (k c a b) (list '%if k (lower c 3 nil nil) a b))
+  ;; Statement `s` as written.
+  (defmacro stmt (k s) `(cons ,s ,k))
+  ;; Splice the statement list `xs`.
+  (defmacro splice (k xs) `(append ,xs ,k))
+
+  ;; Replace the symbol TY by `ty` in `form`.
+  (def- put-ty (ty form)
+    (cond ((eq form 'TY) ty) ((pairp form) (cons (put-ty ty (car form)) (put-ty ty (cdr form)))) (t form)))
+
+  ;; `form` with TY as the IR type of code `c`, one whole arm per code of `cs` so that -O2 folds a constant code to
+  ;; straight-line allocation. The unreachable `dflt` arm passes an argument through, which keeps -Os from cloning the
+  ;; shared body for an unboxed return.
+  (def- by-ty (cs form dflt)
+    `(case c ,@(ty-arms cs form) (else ,dflt)))
+
+  ;; Arms of `by-ty`.
+  (def- ty-arms (cs form)
+    (if (null cs)
+      nil
+      (cons (list (car cs) (put-ty (list (case (car cs) (0 'ir/TF32) (1 'ir/TF32x4) (else 'ir/TI32))) form))
+            (ty-arms (cdr cs) form))))
+
+  ;; `form` with TY as the one of the three constructors `ops` that selector `o` names.
+  (def- by-op (ops form)
+    `(if (fx= o 0) ,(put-ty (list (car ops)) form)
+       (if (fx= o 1) ,(put-ty (list (nth 1 ops)) form) ,(put-ty (list (nth 2 ops)) form))))
+
+  ;; Define the private node builders behind the shorthand; the linker keeps one copy of equal definitions. Arguments
+  ;; run from complex to constant, and statement builders take the later statements `k` first. A type code (`c`) or
+  ;; operator selector (`o`) instead of an IR constant keeps each body outlined at -Os and inlined at -O2. Empty
+  ;; loops and branches emit nothing.
+  (defmacro ir-builders ()
+    `(progn
+       (def- %k ((x f64)) -> ir/Expr (ir/XF32 (f64->f32-bits x)))
+       (def- %kv ((x f64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (ir/XF32 (f64->f32-bits x))))
+       (def- %kt ((x f64) (c i64)) -> ir/Expr (if (fx= c 1) (%kv x) (%k x)))
+       (def- %i ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
+       (def- %fbin ((a ir/Expr) (b ir/Expr) (op ir/FBin) (c i64)) -> ir/Expr ,(by-ty '(0 1) `(ir/XFBin op TY a b) 'a))
+       (def- %iadd ((a ir/Expr) (b ir/Expr) (o i64)) -> ir/Expr
+         ,(by-op (list 'ir/IAddW 'ir/ISubW 'ir/IMulW) `(ir/XIBin TY (ir/TI32) a b)))
+       (def- %iand ((a ir/Expr) (b ir/Expr) (o i64)) -> ir/Expr
+         ,(by-op (list 'ir/IAnd 'ir/IOr 'ir/IXor) `(ir/XIBin TY (ir/TI32) a b)))
+       (def- %ishl ((a ir/Expr) (b ir/Expr) (o i64)) -> ir/Expr
+         ,(by-op (list 'ir/IShl 'ir/IShrU 'ir/IShrS) `(ir/XIBin TY (ir/TI32) a b)))
+       (def- %icmp ((a ir/Expr) (b ir/Expr) (o i64)) -> ir/Expr
+         ,(by-op (list 'ir/ILtS 'ir/ILeS 'ir/IEqI) `(ir/XICmp TY (ir/TI32) a b)))
+       (def- %fcmp ((a ir/Expr) (b ir/Expr) (op ir/FCmp) (c i64)) -> ir/Expr ,(by-ty '(0 1) `(ir/XFCmp op TY a b) 'a))
+       (def- %fun ((a ir/Expr) (op ir/FUn) (c i64)) -> ir/Expr ,(by-ty '(0 1) `(ir/XFUn op TY a) 'a))
+       (def- %cvt ((a ir/Expr) (op ir/Cvt) (c i64)) -> ir/Expr
+         (case c (0 (ir/XCvt op (ir/TF32) (ir/TI32) a)) (2 (ir/XCvt op (ir/TI32) (ir/TF32) a)) (else a)))
+       (def- %sel ((m ir/Expr) (a ir/Expr) (b ir/Expr) (c i64)) -> ir/Expr ,(by-ty '(0 1 2) `(ir/XSelect TY m a b) 'a))
+       (def- %guard ((a ir/Expr) (r ir/Expr) (c i64)) -> ir/Expr ,(by-ty '(0 1) `(ir/XGuard TY a r) 'a))
+       (def- %safe ((a ir/Expr) (c i64)) -> ir/Expr
+         (case c
+           (0 (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) a (ir/XF32 0))))
+           (1 (ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) a (ir/XSplat (ir/TF32x4) (ir/XF32 0)))))
+           (else a)))
+       (def- %ma ((a ir/Expr) (b ir/Expr) (z ir/Expr) (fused bool) (c i64)) -> ir/Expr
+         (if fused ,(by-ty '(0 1) `(ir/XFma TY a b z) 'a)
+           ,(by-ty '(0 1) `(ir/XFBin (ir/FAdd) TY (ir/XFBin (ir/FMul) TY a b) z) 'a)))
+       (def- %mac ((a ir/Expr) (b ir/Expr) (z ir/Expr) (fused bool) (c i64)) -> ir/Expr
+         (if fused ,(by-ty '(0 1) `(ir/XFma TY a b z) 'a)
+           ,(by-ty '(0 1) `(ir/XFBin (ir/FAdd) TY z (ir/XFBin (ir/FMul) TY a b)) 'a)))
+       (def- %msub ((a ir/Expr) (b ir/Expr) (z ir/Expr) (fused bool) (c i64)) -> ir/Expr
+         (if fused ,(by-ty '(0 1) `(ir/XFma TY (ir/XFUn (ir/FNeg) TY a) b z) 'a)
+           ,(by-ty '(0 1) `(ir/XFBin (ir/FSub) TY z (ir/XFBin (ir/FMul) TY a b)) 'a)))
+       (def- %ld ((rn str) (i ir/IExpr) (c i64)) -> ir/Expr
+         ,(by-ty '(0 1) `(ir/XLoad TY rn i) `(ir/XLoad (ir/TI32) rn i)))
+       (def- %ld-c ((rn str) (i i64) (c i64)) -> ir/Expr
+         ,(by-ty '(0 1) `(ir/XLoad TY rn (ir/IConst i)) `(ir/XLoad (ir/TI32) rn (ir/IConst i))))
+       (def- %ld-v ((rn str) (i str) (c i64)) -> ir/Expr
+         ,(by-ty '(0 1) `(ir/XLoad TY rn (ir/IVar i)) `(ir/XLoad (ir/TI32) rn (ir/IVar i))))
+       (def- %splat ((a ir/Expr)) -> ir/Expr (ir/XSplat (ir/TF32x4) a))
+       (def- %ins ((a ir/Expr) (x ir/Expr) (i i64)) -> ir/Expr (ir/XInsert (ir/TF32x4) i a x))
+       (def- %lane ((a ir/Expr) (i i64)) -> ir/Expr (ir/XExtract (ir/TF32x4) i a))
+       (def- %let ((k (list ir/Stmt)) (e ir/Expr) (n str) (c i64)) -> (list ir/Stmt)
+         ,(by-ty '(0 1 2) `(cons (ir/SLet n TY e) k) 'k))
+       (def- %set ((k (list ir/Stmt)) (e ir/Expr) (n str) (c i64)) -> (list ir/Stmt)
+         (case c (3 (cons (ir/SLet n (ir/TMask) e) k)) (4 (cons (ir/SSet n e) k)) (else k)))
+       (def- %st ((k (list ir/Stmt)) (i ir/IExpr) (e ir/Expr) (rn str) (c i64)) -> (list ir/Stmt)
+         ,(by-ty '(0 1 2) `(cons (ir/SStore TY rn i e) k) 'k))
+       (def- %for ((k (list ir/Stmt)) (b (list ir/Stmt)) (v str) (n i64)) -> (list ir/Stmt)
+         (if (null b) k (cons (ir/SFor v n b) k)))
+       (def- %if ((k (list ir/Stmt)) (m ir/Expr) (a (list ir/Stmt)) (b (list ir/Stmt))) -> (list ir/Stmt)
+         (if (or a b) (cons (ir/SIf m a b) k) k)))))

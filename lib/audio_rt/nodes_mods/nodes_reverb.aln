@@ -9,8 +9,9 @@
     w10a-music-chain-program)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x v-x stmts onto let-f let-v let-i let-m set-v st-v st-i out
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x v-x stmts onto let-f let-v let-i let-m set-v st-v st-i out
     splice))
+  (import audio_rt.nodes_fft :only (frame-program))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
@@ -142,15 +143,9 @@
                        (sc/make-paramspec 4 "width" "g_params" 4 0.0 1.0 1.0 t 0.0)
                        (sc/make-paramspec 5 "freeze" "g_params" 5 0.0 1.0 0.0 t 0.0)))
              (regs (cons (ir/make-region "g_params" (ir/EF32) 8 16 (ir/KParam) "")
-                         (freeverb-regions "fv" "rev")))
-             (st (ir/make-step "rev" (ir/SKFrame) 2 2 (lower-freeverb-rate sr fused "fv" 0 1 2 3 4 5)))
-             (kname (if (fx= sr 44100) "adsp_w5_freeverb_44k" "adsp_w5_freeverb"))
-             (kern (ir/make-kernel kname 128 2 2 (list sr) 6 16 8 fused 262144
-                                   regs (list st))))
-        (sc/program-build kern 0 ps nil nil (freeverb-delay-specs "fv" "rev")
-                          (list (list (sc/WireIn 0) (sc/WireIn 1)))
-                          (list (sc/WireOut 0 0) (sc/WireOut 0 1))
-                          nil nil nil))))
+                         (freeverb-regions "fv" "rev"))))
+        (frame-program (if (fx= sr 44100) "adsp_w5_freeverb_44k" "adsp_w5_freeverb") "rev" 0 2 sr 16 fused 262144 ps nil
+                       regs (lower-freeverb-rate sr fused "fv" 0 1 2 3 4 5) nil))))
 
   ;; Build certified 48 kHz W5 (`adsp_w5_freeverb`) Program (0-ULP bit-identical to existing W5).
   (def w5-freeverb-program ((fused bool)) -> sc/Program

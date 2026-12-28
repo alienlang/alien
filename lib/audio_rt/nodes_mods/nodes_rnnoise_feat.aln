@@ -17,8 +17,8 @@
     emit-interp-band-gain emit-dct22 emit-compute-frame-features)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x i-x stmts onto b-let let-f let-v let-i let-m set-f set-v
-    set-i st-f st-v st-i for loop-exit when-m if-m stmt splice))
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x i-x stmts onto b-let let-f let-v let-i set-f set-v set-i
+    st-f st-v st-i for loop-exit when-m if-m stmt splice))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.nodes_rnn_vad_fft :as rvfft)
@@ -26,20 +26,19 @@
   (ir-builders)
 
   ;; Exact scalar f32 constant expression.
-  (def kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+  (def kf32 ((x f64)) -> ir/Expr (fc/kf32 x))
 
   ;; Exact `TF32x4` splat constant expression.
-  (def kf32x4 ((x f64)) -> ir/Expr (ir/XSplat (ir/TF32x4) (kf32 x)))
+  (def kf32x4 ((x f64)) -> ir/Expr (fc/kf32x4 x))
 
   ;; Signed 32-bit integer constant expression.
-  (def ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
+  (def ki32 ((v i64)) -> ir/Expr (fc/ki32 v))
 
   ;; Guarded + denormal-flushed scalar f32 expression for persistent state stores.
-  (def safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
+  (def safe-f ((u ir/Expr)) -> ir/Expr (fc/safe-f u))
 
   ;; Guarded + denormal-flushed `TF32x4` expression for persistent vector state stores.
-  (def safe-v4 ((u ir/Expr)) -> ir/Expr
-    (ir/XFUn (ir/FFlush) (ir/TF32x4) (ir/XGuard (ir/TF32x4) u (kf32x4 0.0))))
+  (def safe-v4 ((u ir/Expr)) -> ir/Expr (fc/safe-v4 u))
 
   ;; Scale unit-range float sample `u` by `32768.0f`, flush subnormals/NaN, and clamp to `[-32768, 32767]`.
   (def scale-clamp-s16 ((u ir/Expr)) -> ir/Expr (fc/scale-clamp-s16 u))
@@ -49,14 +48,10 @@
     (fc/emit-log10 fused pfx x-e out-var))
 
   ;; Fused/unfused multiply-add (`a * b + c`) for scalar or vector `ty`.
-  (def fmac ((fused bool) (ty ir/Ty) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (if fused (ir/XFma ty a b c)
-      (ir/XFBin (ir/FAdd) ty c (ir/XFBin (ir/FMul) ty a b))))
+  (def fmac ((fused bool) (ty ir/Ty) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr (fc/fmac fused ty nil a b c))
 
   ;; Fused/unfused multiply-sub (`c - a * b`) for scalar or vector `ty`.
-  (def fmsub ((fused bool) (ty ir/Ty) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (if fused (ir/XFma ty (ir/XFUn (ir/FNeg) ty a) b c)
-      (ir/XFBin (ir/FSub) ty c (ir/XFBin (ir/FMul) ty a b))))
+  (def fmsub ((fused bool) (ty ir/Ty) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr (fc/fmac fused ty t a b c))
 
   ;; Zero scalar f32 region `rn[0..n-1]`.
   (def- zero-f32 ((rn str) (n i64)) -> ir/Stmt (ir/SFor "zi" n (stmts (st-f rn "zi" 0.0))))
@@ -107,38 +102,9 @@
           (cons "rn_nin" 92) (cons "rn_din" 116) (cons "rn_gz" 96) (cons "rn_gr" 96)
           (cons "rn_gh" 96) (cons "rn_ghr" 96) (cons "rn_gt" 24))))))))
 
-  ;; Sign-extract packed int8 lane (`sh` in `{24, 16, 8, 0}`) from `pk` and scale by exact `1/256.0f`.
-  (def- s8-lane-f32 ((sh i64)) -> ir/Expr
-    (let* ((s1 (if (fx= sh 0) (ir/XVar "pk") (i-x (shl "pk" (con sh)))))
-           (se (i-x (sar s1 24))))
-      (f-x (* (i->f se) 0.00390625))))
-
-  ;; Unpack `rn_wpk[0..21876]` into `rn_w[0..87507]` (`WEIGHTS_SCALE = 1/256.0f` pre-applied).
-  (def- unpack-weights ((after (list ir/Stmt))) -> (list ir/Stmt)
-    (let ((w4 (ix-x (* 4 "wi"))))
-      (onto after
-        (for "wi" 21877
-          (let-i "pk" (ld "rn_wpk" "wi")) (st-f "rn_w" w4 (safe (s8-lane-f32 24)))
-          (st-f "rn_w" (+ w4 1) (safe (s8-lane-f32 16))) (st-f "rn_w" (+ w4 2) (safe (s8-lane-f32 8)))
-          (st-f "rn_w" (+ w4 3) (safe (s8-lane-f32 0)))))))
-
-  ;; Unpack `rn_dct22[0..483]` from 23-pt `rn_dct_c` and `rn_eb_w`/`rn_eb_b[0..399]` from `rn_eb_nw[0..20]`.
-  (def- unpack-dct-ebands ((after (list ir/Stmt))) -> (list ir/Stmt)
+  ;; Unpack `rn_eb_w`/`rn_eb_b[0..399]` from the 21 segment widths `rn_eb_nw[0..20]` (max width 88).
+  (def- unpack-ebands ((after (list ir/Stmt))) -> (list ir/Stmt)
     (onto after
-      ;; `rn_dct22[i * 22 + j] = cos((i + 0.5) * j * pi / 22)` (`j = 0` is `sqrt(0.5)`).
-      (for "di" 22
-        (b-let ((row (ix-x (* 22 "di"))))
-          (st-f "rn_dct22" row (safe 0.7071067811865475244))
-          (let-i "dm" 0)
-          (let-i "dst" (+ (shl (idx "di") 1) 1))
-          (for "dj0" 21
-            (let-i "dm1" (+ "dm" "dst"))
-            (set-i "dm" (sel (i< "dm1" 88) "dm1" (- "dm1" 88)))
-            (let-i "dq" (sel (i< "dm" 44) "dm" (- 88 "dm")))
-            (let-m "dneg" (i< 22 "dq")) (let-i "dix" (sel "dneg" (- 44 "dq") "dq"))
-            (let-f "dv0" (ld "rn_dct_c" (clamp 0 22 "dix")))
-            (st-f "rn_dct22" (+ row (+ "dj0" 1)) (safe (sel "dneg" (neg "dv0") "dv0"))))))
-      ;; `rn_eb_w[0..399]` and `rn_eb_b[0..399]` from 21 segment widths `rn_eb_nw[0..20]` (max width 88).
       (let-i "ok" 0)
       (for "bi" 21
         (let-i "ni" (ld "rn_eb_nw" "bi")) (let-f "nif" (i->f "ni"))
@@ -150,8 +116,7 @@
   (def emit-rnnoise-unpack-once () -> (list ir/Stmt)
     (stmts
       (when-m (i= (ld "rn_i" 0) 0)
-        (unpack-weights)
-        (unpack-dct-ebands)
+        (rvfft/emit-unpack-s8 "rn_wpk" "rn_w" 21877) (rvfft/emit-unpack-dct22 "rn_dct22" "rn_dct_c" 22) (unpack-ebands)
         (splice (rvfft/emit-unpack-fft960-tables "rn_qcos960" "rn960"))
         (st-i "rn_i" 0 1))))
 
@@ -159,87 +124,42 @@
 
   ;; Emit exact NaN-catching `tansig_approx(x-e)` (`rnn.c:39-63`) reading `rn_tansig`, binding `out-var`.
   (def emit-tansig-rn ((pfx str) (x-e ir/Expr) (out-var str)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32))
-          (vx (cat pfx "_x")) (vsg (cat pfx "_sg")) (vax (cat pfx "_ax"))
-          (vi (cat pfx "_i")) (vy0 (cat pfx "_y0")) (vdx (cat pfx "_dx")))
-      (list
-        (ir/SLet vx f32 x-e)
-        (ir/SLet out-var f32 (kf32 1.0))
-        (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XVar vx) (kf32 8.0))
-          (list
-            (ir/SIf (ir/XFCmp (ir/FLt) f32 (kf32 -8.0) (ir/XVar vx))
-              (list
-                (ir/SLet vsg f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar vx) (kf32 0.0))
-                                             (kf32 -1.0) (kf32 1.0)))
-                (ir/SLet vax f32 (ir/XFUn (ir/FAbs) f32 (ir/XVar vx)))
-                (ir/SLet vi i32 (ir/XCvt (ir/CvtFI32) f32 i32
-                                         (ir/XFBin (ir/FAdd) f32 (kf32 0.5)
-                                                   (ir/XFBin (ir/FMul) f32 (kf32 25.0) (ir/XVar vax)))))
-                (ir/SLet vy0 f32 (ir/XLoad f32 "rn_tansig" (ir/IClamp 0 200 (ir/IVar vi))))
-                (ir/SLet vdx f32 (ir/XFBin (ir/FSub) f32 (ir/XVar vax)
-                                           (ir/XFBin (ir/FMul) f32 (kf32 0.04)
-                                                     (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar vi)))))
-                (ir/SSet out-var
-                         (ir/XFBin (ir/FMul) f32 (ir/XVar vsg)
-                                   (ir/XFBin (ir/FAdd) f32 (ir/XVar vy0)
-                                             (ir/XFBin (ir/FMul) f32 (ir/XVar vdx)
-                                                       (ir/XFBin (ir/FMul) f32
-                                                                 (ir/XFBin (ir/FSub) f32 (kf32 1.0)
-                                                                           (ir/XFBin (ir/FMul) f32 (ir/XVar vy0) (ir/XVar vy0)))
-                                                                 (ir/XFBin (ir/FSub) f32 (kf32 1.0)
-                                                                           (ir/XFBin (ir/FMul) f32 (ir/XVar vy0) (ir/XVar vdx)))))))))
-              (list (ir/SSet out-var (kf32 -1.0)))))
-          nil))))
+    (rvfft/emit-tansig "rn_tansig" pfx x-e out-var))
 
   ;; Emit exact `sigmoid_approx(x-e) = 0.5 + 0.5 * tansig_approx(0.5 * x-e)` binding `out-var`.
   (def emit-sigmoid-rn ((pfx str) (x-e ir/Expr) (out-var str)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (tv (cat pfx "_t")))
-      (append
-        (emit-tansig-rn (cat pfx "t") (ir/XFBin (ir/FMul) f32 (kf32 0.5) x-e) tv)
-        (list (ir/SLet out-var f32 (ir/XFBin (ir/FAdd) f32 (kf32 0.5)
-                                             (ir/XFBin (ir/FMul) f32 (kf32 0.5) (ir/XVar tv))))))))
+    (rvfft/emit-sigmoid "rn_tansig" pfx x-e out-var))
 
   ;; ---- HPF, Window, Band Energy/Correlation, Gain Interp & DCT ----
 
   ;; Exact `denoise.c:biquad` 60 Hz HPF (`b={-2,1}`, `a={-1.99599, 0.99600}`) on FloatS16 block `io_in[0]` -> `rn_xhp`.
   (def emit-hp-biquad () -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (f64 (ir/TF64))
-           (a0d (ir/XF64 (fe/f32-round -1.99599)))
-           (a1d (ir/XF64 (fe/f32-round 0.996)))
-           (b0d (ir/XF64 -2.0))
-           (b1d (ir/XF64 1.0)))
-      (list
-        (ir/SFor "shp" 1
-          (list
-            (ir/SLet "m0" f32 (ir/XLoad f32 "rn_hp" (ir/IConst 0)))
-            (ir/SLet "m1" f32 (ir/XLoad f32 "rn_hp" (ir/IConst 1)))
-            (ir/SFor "i" 480
-              (list
-                (ir/SLet "xi" f32 (scale-clamp-s16 (ir/XBlockIn 0 (ir/IVar "i"))))
-                (ir/SLet "yi" f32 (safe-f (ir/XFBin (ir/FAdd) f32 (ir/XVar "xi") (ir/XVar "m0"))))
-                (ir/SLet "xid" f64 (ir/XCvt (ir/CvtF32F64) f32 f64 (ir/XVar "xi")))
-                (ir/SLet "yid" f64 (ir/XCvt (ir/CvtF32F64) f32 f64 (ir/XVar "yi")))
-                (ir/SLet "m1d" f64 (ir/XCvt (ir/CvtF32F64) f32 f64 (ir/XVar "m1")))
-                (ir/SLet "n0d" f64 (ir/XFBin (ir/FAdd) f64 (ir/XVar "m1d")
-                                             (ir/XFBin (ir/FSub) f64 (ir/XFBin (ir/FMul) f64 b0d (ir/XVar "xid"))
-                                                       (ir/XFBin (ir/FMul) f64 a0d (ir/XVar "yid")))))
-                (ir/SLet "n1d" f64 (ir/XFBin (ir/FSub) f64 (ir/XFBin (ir/FMul) f64 b1d (ir/XVar "xid"))
-                                             (ir/XFBin (ir/FMul) f64 a1d (ir/XVar "yid"))))
-                (ir/SSet "m0" (safe-f (ir/XCvt (ir/CvtF64F32) f64 f32 (ir/XVar "n0d"))))
-                (ir/SSet "m1" (safe-f (ir/XCvt (ir/CvtF64F32) f64 f32 (ir/XVar "n1d"))))
-                (ir/SStore f32 "rn_xhp" (ir/IVar "i") (ir/XVar "yi"))))
-            (ir/SStore f32 "rn_hp" (ir/IConst 0) (safe-f (ir/XVar "m0")))
-            (ir/SStore f32 "rn_hp" (ir/IConst 1) (safe-f (ir/XVar "m1"))))))))
+    (let* ((f64 (ir/TF64)) (k64 (lambda ((c f64)) -> ir/Expr (ir/XF64 c)))
+           (wide (lambda ((nm str)) -> ir/Expr (ir/XCvt (ir/CvtF32F64) (ir/TF32) (ir/TF64) (ir/XVar nm))))
+           (narrow (lambda ((nm str)) -> ir/Expr (ir/XCvt (ir/CvtF64F32) (ir/TF64) (ir/TF32) (ir/XVar nm))))
+           (mul (lambda ((c ir/Expr) (nm str)) -> ir/Expr (ir/XFBin (ir/FMul) (ir/TF64) c (ir/XVar nm)))))
+      (stmts
+        (for "shp" 1
+          (let-f "m0" (ld "rn_hp" 0)) (let-f "m1" (ld "rn_hp" 1))
+          (for "i" 480
+            (let-f "xi" (scale-clamp-s16 (f-x (in 0 "i")))) (let-f "yi" (safe (+ "xi" "m0")))
+            (stmt (ir/SLet "xid" f64 (wide "xi"))) (stmt (ir/SLet "yid" f64 (wide "yi")))
+            (stmt (ir/SLet "m1d" f64 (wide "m1"))) (stmt (ir/SLet "n0d" f64
+                    (ir/XFBin (ir/FAdd) f64 (ir/XVar "m1d")
+                              (ir/XFBin (ir/FSub) f64 (mul (k64 -2.0) "xid")
+                                        (mul (k64 (fe/f32-round -1.99599)) "yid")))))
+            (stmt (ir/SLet "n1d" f64
+                           (ir/XFBin (ir/FSub) f64 (mul (k64 1.0) "xid") (mul (k64 (fe/f32-round 0.996)) "yid"))))
+            (set-f "m0" (safe (narrow "n0d"))) (set-f "m1" (safe (narrow "n1d"))) (st-f "rn_xhp" "i" "yi"))
+          (st-f "rn_hp" 0 (safe "m0")) (st-f "rn_hp" 1 (safe "m1"))))))
 
   ;; Symmetric half-Vorbis window applied in-place to 960-sample buffer `buf-rn`.
   (def emit-apply-window ((buf-rn str)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (mi (ir/IAdd (ir/IConst 959) (ir/IMulc -1 (ir/IVar "wi")))))
-      (list
-        (ir/SFor "wi" 480
-          (list
-            (ir/SLet "w" f32 (ir/XLoad f32 "rn_hvorb" (ir/IVar "wi")))
-            (ir/SStore f32 buf-rn (ir/IVar "wi") (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 buf-rn (ir/IVar "wi")) (ir/XVar "w")))
-            (ir/SStore f32 buf-rn mi (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 buf-rn mi) (ir/XVar "w"))))))))
+    (let ((mi (ix-x (+ 959 (* -1 "wi")))))
+      (stmts
+        (for "wi" 480
+          (let-f "w" (ld "rn_hvorb" "wi")) (st-f buf-rn "wi" (* (ld buf-rn "wi") "w"))
+          (st-f buf-rn mi (* (ld buf-rn mi) "w"))))))
 
   ;; Exact `denoise.c:compute_band_energy`: triangular 22-band energy of `re-rn`/`im-rn` -> `dst-rn[0..21]`.
   (def emit-band-energy ((fused bool) (re-rn str) (im-rn str) (dst-rn str)) -> (list ir/Stmt)
@@ -287,76 +207,75 @@
 
   ;; `pitch_downsample`: 2x LP decimation of `rn_pbuf[0..1727]` -> `rn_plp[0..863]`, 4th-order autocorr + Levinson-Durbin `_celt_lpc`, bandwidth expansion + zero, and in-place 5-tap `celt_fir5`.
   (def- pitch-downsample ((after (list ir/Stmt)) (fused bool)) -> (list ir/Stmt)
-    (let ((i2 (ix-x (* 2 "i"))))
-      (onto after
-        ;; 2x LP decimation
-        (st-f "rn_plp" 0 (* 0.5 (mac fused 0.5 (ld "rn_pbuf" 1) (ld "rn_pbuf" 0))))
-        (for "i0" 863
-          (b-let ((i1 (ix-x (+ "i0" 1))) (k0 (ix-x (* 2 "i0"))))
-            (st-f "rn_plp" i1
-              (* 0.5 (mac fused 0.5 (+ (ld "rn_pbuf" (+ k0 1)) (ld "rn_pbuf" (+ k0 3))) (ld "rn_pbuf" (+ k0 2)))))))
-        ;; 4th-order autocorrelation `rn_ac5[0..4]`
-        (for "lag" 5
-          (let-f "as" 0.0)
-          (loop-exit "n" 864 (i<= (- 864 (idx "lag")) (idx "n"))
-            (set-f "as" (mac fused (ld "rn_plp" "n") (ld "rn_plp" (clamp 0 863 (+ "n" "lag"))) "as")))
-          (st-f "rn_ac5" "lag" "as"))
-        ;; Noise floor + lag windowing
-        (st-f "rn_ac5" 0 (* (ld "rn_ac5" 0) 1.0001))
-        (for "k0" 4
-          (b-let ((k1 (ix-x (+ "k0" 1))))
-            (let-f "fk" (* 0.008 (i->f (idx k1))))
-            (let-f "av" (ld "rn_ac5" k1))
-            (st-f "rn_ac5" k1 (msub fused (* "av" "fk") "fk" "av"))))
-        ;; `_celt_lpc(rn_lpc, rn_ac5, 4)`
-        (stmt (zero-f32 "rn_lpc" 5))
-        (let-f "ac0" (ld "rn_ac5" 0))
-        (let-f "err" "ac0")
-        (when-m (f< 0.0 (abs "ac0"))
-          (let-i "bail" 0)
-          (loop-exit "i" 4 (i< 0 "bail")
-            (let-f "rr" (ld "rn_ac5" (+ "i" 1)))
-            (loop-exit "j" 4 (i<= (idx "i") (idx "j"))
-              (set-f "rr" (mac fused (ld "rn_lpc" "j") (ld "rn_ac5" (clamp 0 4 (+ "i" (* -1 "j")))) "rr")))
-            (let-f "r" (guard (/ (neg "rr") "err") 0.0)) (st-f "rn_lpc" "i" "r")
-            (let-i "half" (sar (+ (idx "i") 1) 1))
-            (loop-exit "j" 2 (i<= "half" (idx "j"))
-              (b-let ((ji (ix-x (clamp 0 3 (+ (+ "i" -1) (* -1 "j"))))))
-                (let-f "t1" (ld "rn_lpc" "j"))
-                (let-f "t2" (ld "rn_lpc" ji))
-                (st-f "rn_lpc" "j" (mac fused "r" "t2" "t1"))
-                (st-f "rn_lpc" ji (mac fused "r" "t1" "t2"))))
-            (set-f "err" (msub fused (* "r" "r") "err" "err"))
-            (when-m (f< "err" (* 0.001 "ac0")) (set-i "bail" 1))))
-        ;; Bandwidth expansion + add zero -> `n0..n4`, then `celt_fir5` in-place on `rn_plp[0..863]`
-        (let-f "pc0" (* (ld "rn_lpc" 0) 0.9))
-        (let-f "pc1" (* (ld "rn_lpc" 1) 0.81))
-        (let-f "pc2" (* (ld "rn_lpc" 2) 0.729))
-        (let-f "pc3" (* (ld "rn_lpc" 3) 0.6561))
-        (let-f "n0" (+ "pc0" 0.8))
-        (let-f "n1" (mac fused 0.8 "pc0" "pc1"))
-        (let-f "n2" (mac fused 0.8 "pc1" "pc2"))
-        (let-f "n3" (mac fused 0.8 "pc2" "pc3"))
-        (let-f "n4" (* 0.8 "pc3"))
-        (let-f "fm0" 0.0)
-        (let-f "fm1" 0.0)
-        (let-f "fm2" 0.0)
-        (let-f "fm3" 0.0)
-        (let-f "fm4" 0.0)
-        (for "i" 864
-          (let-f "xi" (ld "rn_plp" "i"))
-          (let-f "fs" (mac fused "n4" "fm4"
-                           (mac fused "n3" "fm3"
-                                (mac fused "n2" "fm2" (mac fused "n1" "fm1" (mac fused "n0" "fm0" "xi"))))))
-          (set-f "fm4" "fm3") (set-f "fm3" "fm2") (set-f "fm2" "fm1") (set-f "fm1" "fm0") (set-f "fm0" "xi")
-          (st-f "rn_plp" "i" "fs"))
-        ;; Populate 16-byte-aligned shifted copies `rn_plp1..3` for 4-wide aligned pitch dot products.
-        (for "i" 861
-          (st-f "rn_plp1" "i" (ld "rn_plp" (+ "i" 1))) (st-f "rn_plp2" "i" (ld "rn_plp" (+ "i" 2)))
-          (st-f "rn_plp3" "i" (ld "rn_plp" (+ "i" 3))))
-        (st-f "rn_plp1" 861 (ld "rn_plp" 862))
-        (st-f "rn_plp1" 862 (ld "rn_plp" 863))
-        (st-f "rn_plp2" 861 (ld "rn_plp" 863)))))
+    (onto after
+      ;; 2x LP decimation
+      (st-f "rn_plp" 0 (* 0.5 (mac fused 0.5 (ld "rn_pbuf" 1) (ld "rn_pbuf" 0))))
+      (for "i0" 863
+        (b-let ((i1 (ix-x (+ "i0" 1))) (k0 (ix-x (* 2 "i0"))))
+          (st-f "rn_plp" i1
+            (* 0.5 (mac fused 0.5 (+ (ld "rn_pbuf" (+ k0 1)) (ld "rn_pbuf" (+ k0 3))) (ld "rn_pbuf" (+ k0 2)))))))
+      ;; 4th-order autocorrelation `rn_ac5[0..4]`
+      (for "lag" 5
+        (let-f "as" 0.0)
+        (loop-exit "n" 864 (i<= (- 864 (idx "lag")) (idx "n"))
+          (set-f "as" (mac fused (ld "rn_plp" "n") (ld "rn_plp" (clamp 0 863 (+ "n" "lag"))) "as")))
+        (st-f "rn_ac5" "lag" "as"))
+      ;; Noise floor + lag windowing
+      (st-f "rn_ac5" 0 (* (ld "rn_ac5" 0) 1.0001))
+      (for "k0" 4
+        (b-let ((k1 (ix-x (+ "k0" 1))))
+          (let-f "fk" (* 0.008 (i->f (idx k1))))
+          (let-f "av" (ld "rn_ac5" k1))
+          (st-f "rn_ac5" k1 (msub fused (* "av" "fk") "fk" "av"))))
+      ;; `_celt_lpc(rn_lpc, rn_ac5, 4)`
+      (stmt (zero-f32 "rn_lpc" 5))
+      (let-f "ac0" (ld "rn_ac5" 0))
+      (let-f "err" "ac0")
+      (when-m (f< 0.0 (abs "ac0"))
+        (let-i "bail" 0)
+        (loop-exit "i" 4 (i< 0 "bail")
+          (let-f "rr" (ld "rn_ac5" (+ "i" 1)))
+          (loop-exit "j" 4 (i<= (idx "i") (idx "j"))
+            (set-f "rr" (mac fused (ld "rn_lpc" "j") (ld "rn_ac5" (clamp 0 4 (+ "i" (* -1 "j")))) "rr")))
+          (let-f "r" (guard (/ (neg "rr") "err") 0.0)) (st-f "rn_lpc" "i" "r")
+          (let-i "half" (sar (+ (idx "i") 1) 1))
+          (loop-exit "j" 2 (i<= "half" (idx "j"))
+            (b-let ((ji (ix-x (clamp 0 3 (+ (+ "i" -1) (* -1 "j"))))))
+              (let-f "t1" (ld "rn_lpc" "j"))
+              (let-f "t2" (ld "rn_lpc" ji))
+              (st-f "rn_lpc" "j" (mac fused "r" "t2" "t1"))
+              (st-f "rn_lpc" ji (mac fused "r" "t1" "t2"))))
+          (set-f "err" (msub fused (* "r" "r") "err" "err"))
+          (when-m (f< "err" (* 0.001 "ac0")) (set-i "bail" 1))))
+      ;; Bandwidth expansion + add zero -> `n0..n4`, then `celt_fir5` in-place on `rn_plp[0..863]`
+      (let-f "pc0" (* (ld "rn_lpc" 0) 0.9))
+      (let-f "pc1" (* (ld "rn_lpc" 1) 0.81))
+      (let-f "pc2" (* (ld "rn_lpc" 2) 0.729))
+      (let-f "pc3" (* (ld "rn_lpc" 3) 0.6561))
+      (let-f "n0" (+ "pc0" 0.8))
+      (let-f "n1" (mac fused 0.8 "pc0" "pc1"))
+      (let-f "n2" (mac fused 0.8 "pc1" "pc2"))
+      (let-f "n3" (mac fused 0.8 "pc2" "pc3"))
+      (let-f "n4" (* 0.8 "pc3"))
+      (let-f "fm0" 0.0)
+      (let-f "fm1" 0.0)
+      (let-f "fm2" 0.0)
+      (let-f "fm3" 0.0)
+      (let-f "fm4" 0.0)
+      (for "i" 864
+        (let-f "xi" (ld "rn_plp" "i"))
+        (let-f "fs" (mac fused "n4" "fm4"
+                         (mac fused "n3" "fm3"
+                              (mac fused "n2" "fm2" (mac fused "n1" "fm1" (mac fused "n0" "fm0" "xi"))))))
+        (set-f "fm4" "fm3") (set-f "fm3" "fm2") (set-f "fm2" "fm1") (set-f "fm1" "fm0") (set-f "fm0" "xi")
+        (st-f "rn_plp" "i" "fs"))
+      ;; Populate 16-byte-aligned shifted copies `rn_plp1..3` for 4-wide aligned pitch dot products.
+      (for "i" 861
+        (st-f "rn_plp1" "i" (ld "rn_plp" (+ "i" 1))) (st-f "rn_plp2" "i" (ld "rn_plp" (+ "i" 2)))
+        (st-f "rn_plp3" "i" (ld "rn_plp" (+ "i" 3))))
+      (st-f "rn_plp1" 861 (ld "rn_plp" 862))
+      (st-f "rn_plp1" 862 (ld "rn_plp" 863))
+      (st-f "rn_plp2" 861 (ld "rn_plp" 863))))
 
   ;; Emit 16-byte-aligned 480-sample `TF32x4` dot product `dst = dot(rn_plp[384..863], rn_plp[base..base+479])`. Dispatches once on `base & 3` into `rn_plp{,1,2,3}` so every dynamic `TF32x4` load is 16-byte aligned.
   (def- plp-dot4 ((after (list ir/Stmt)) (fused bool) (base-expr ir/Expr) (dst-v str)) -> (list ir/Stmt)

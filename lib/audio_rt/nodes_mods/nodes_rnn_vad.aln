@@ -29,10 +29,10 @@
     w7-rnn-vad-program w10b-full-program)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x v-x i-x m-x stmts onto b-let let-f let-v let-i let-m set-f
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x v-x i-x m-x stmts onto b-let let-f let-v let-i let-m set-f
     set-v set-i st-f st-v st-i out for loop-exit when-m if-m stmt splice))
+  (import audio_rt.nodes_fft :only (cursor-frame block-program))
   (import audio_rt.fft_common :as fc)
-  (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import audio_rt.nodes_fft :as nfft)
   (import audio_rt.nodes_rnn_vad_fft :as rvfft)
@@ -55,35 +55,24 @@
 
   ;; Persistent `KState` and invocation-local `KScratch` regions for one RNN-VAD node owned by `owner`.
   (def rnn-vad-state-regions ((sr i64) (owner str)) -> (list ir/Region)
-    (let* ((blk (fx/ sr 100))
-           (rlen (fx+ blk 32))
-           (resamp-regs
-             (case sr
-               (24000 nil)
-               (48000
-                 (list (ir/make-region "rv_rhist" (ir/EF32) 32 16 (ir/KState) owner)
-                       (ir/make-region "rv_rbuf" (ir/EF32) rlen 16 (ir/KScratch) owner)
-                       (ir/make-region "rv_rbuf2" (ir/EF32) rlen 16 (ir/KScratch) owner)))
-               (32000
-                 (list (ir/make-region "rv_rhist" (ir/EF32) 32 16 (ir/KState) owner)
-                       (ir/make-region "rv_rbuf" (ir/EF32) rlen 16 (ir/KScratch) owner)
-                       (ir/make-region "rv_rbuf1" (ir/EF32) rlen 16 (ir/KScratch) owner)
-                       (ir/make-region "rv_rbuf2" (ir/EF32) rlen 16 (ir/KScratch) owner)))
-               (16000
-                 (list (ir/make-region "rv_rhist" (ir/EF32) 32 16 (ir/KState) owner)
-                       (ir/make-region "rv_rbuf" (ir/EF32) rlen 16 (ir/KScratch) owner)
-                       (ir/make-region "rv_rbuf1" (ir/EF32) rlen 16 (ir/KScratch) owner)
-                       (ir/make-region "rv_rbuf2" (ir/EF32) rlen 16 (ir/KScratch) owner)
-                       (ir/make-region "rv_rbuf3" (ir/EF32) rlen 16 (ir/KScratch) owner)))
-               (else (error "audio_rt.nodes_rnn_vad: sr must be 16000, 24000, 32000, or 48000")))))
-      (append resamp-regs
-        (append (list (ir/make-region "rv_f" (ir/EF32) 4 16 (ir/KState) owner))
-          (append (list (ir/make-region "rv_i" (ir/EI32) 4 16 (ir/KState) owner))
+    (let* ((r (lambda ((nm str)) -> (pair str i64) (cons nm (fx+ (fx/ sr 100) 32))))
+           (bufs (case sr
+                   (24000 nil)
+                   (48000 (list (r "rv_rbuf") (r "rv_rbuf2")))
+                   (32000 (list (r "rv_rbuf") (r "rv_rbuf1") (r "rv_rbuf2")))
+                   (16000 (list (r "rv_rbuf") (r "rv_rbuf1") (r "rv_rbuf2") (r "rv_rbuf3")))
+                   (else (error "audio_rt.nodes_rnn_vad: sr must be 16000, 24000, 32000, or 48000")))))
+      (append (if (null bufs) nil (cons (ir/make-region "rv_rhist" (ir/EF32) 32 16 (ir/KState) owner)
+                                        (fc/make-regions (ir/EF32) 16 (ir/KScratch) owner bufs)))
+        (append (list (ir/make-region "rv_f" (ir/EF32) 4 16 (ir/KState) owner)
+                      (ir/make-region "rv_i" (ir/EI32) 4 16 (ir/KState) owner))
           (append (fc/make-regions (ir/EF32) 16 (ir/KState) owner (list
               (cons "rv_pbuf" 864) (cons "rv_cring" 176) (cons "rv_smat" 49) (cons "rv_gru_h" 24)
               (cons "rv_w" 4584) (cons "rv_dct22" 528) (cons "rv_opus_w" 480) (cons "rv_hvorb480" 480)))
-          (append (list (ir/make-region "rv_opus_b" (ir/EI32) 240 16 (ir/KState) owner) (ir/make-region "rv480_perm" (ir/EI32) 240 16 (ir/KState) owner))
-          (append (list (ir/make-region "rv480_tw" (ir/EF32) 472 16 (ir/KState) owner) (ir/make-region "rv480_unp" (ir/EF32) 240 16 (ir/KState) owner))
+          (append (list (ir/make-region "rv_opus_b" (ir/EI32) 240 16 (ir/KState) owner)
+                        (ir/make-region "rv480_perm" (ir/EI32) 240 16 (ir/KState) owner)
+                        (ir/make-region "rv480_tw" (ir/EF32) 472 16 (ir/KState) owner)
+                        (ir/make-region "rv480_unp" (ir/EF32) 240 16 (ir/KState) owner))
           (fc/make-regions (ir/EF32) 16 (ir/KScratch) owner (list
               (cons "rv_in24" 240) (cons "rv_lpr" 864) (cons "rv_lpr1" 864) (cons "rv_lpr2" 864)
               (cons "rv_lpr3" 864) (cons "rv_p12" 432) (cons "rv_p12_1" 432) (cons "rv_p12_2" 432)
@@ -92,44 +81,16 @@
               (cons "rv_lfft" 480) (cons "rv_ebref" 20) (cons "rv_eblag" 20) (cons "rv_xcc" 20)
               (cons "rv_log22" 24) (cons "rv_cep" 24) (cons "rv_dist" 7) (cons "rv_feat" 44)
               (cons "rv_u" 24) (cons "rv_hold" 24) (cons "rv_z" 24) (cons "rv_r" 24)
-              (cons "rv_hr" 24)))))))))))
+              (cons "rv_hr" 24)))))))))
 
   ;; All RNN-VAD persistent state defaults to zero on `_init`, so no non-zero reset images are required.
   (def rnn-vad-resets () -> (list sc/ResetInit) nil)
 
   ;; ---- One-Time Frame-0 Compact Table Unpackers (0-ULP exact, zero per-frame overhead after frame 0) ----
 
-  ;; Decode one signed `int8` lane from packed `i32` variable `pk` (shifted left by `shl-k`), scaled by `1/256.0f`.
-  (def- s8-lane-f32 ((shl-k i64)) -> ir/Expr
-    (let* ((s (if (fx= shl-k 0) (i-x (sar "pk" 24)) (i-x (sar (shl "pk" (con shl-k)) 24)))))
-      (f-x (safe (* (i->f s) 0.00390625)))))
-
-  ;; Unpack all 4,584 RNNoise int8 weights from `rv_wpk[0..1145]` into flat 4-wide tiled `rv_w[0..4583]`.
-  (def- unpack-rnn-weights ((after (list ir/Stmt))) -> (list ir/Stmt)
-    (let ((w4 (ix-x (* 4 "wi"))))
-      (onto after
-        (for "wi" 1146
-          (let-i "pk" (ld "rv_wpk" "wi")) (st-f "rv_w" w4 (s8-lane-f32 24)) (st-f "rv_w" (+ w4 1) (s8-lane-f32 16))
-          (st-f "rv_w" (+ w4 2) (s8-lane-f32 8)) (st-f "rv_w" (+ w4 3) (s8-lane-f32 0))))))
-
-  ;; Unpack `rv_dct22[0..527]` (22 rows padded to stride 24 for 256-bit YMM GEMV!) and `rv_opus_w`/`rv_opus_b`.
-  (def- unpack-dct-opus ((after (list ir/Stmt))) -> (list ir/Stmt)
+  ;; Unpack `rv_opus_w`/`rv_opus_b` and the symmetric window `rv_hvorb480`.
+  (def- unpack-opus-window ((after (list ir/Stmt))) -> (list ir/Stmt)
     (onto after
-      ;; `rv_dct22[i * 24 + j] = cos((2*i + 1) * j * pi / 44)` (`j = 0` is `sqrt(0.5)`, `j = 22, 23` are `0.0`).
-      (for "di" 22
-        (b-let ((row (ix-x (* 24 "di"))))
-          (st-f "rv_dct22" row (safe 0.7071067811865475244))
-          (st-f "rv_dct22" (+ row 22) 0.0)
-          (st-f "rv_dct22" (+ row 23) 0.0)
-          (let-i "dm" 0)
-          (let-i "dst" (+ (shl (idx "di") 1) 1))
-          (for "dj0" 21
-            (let-i "dm1" (+ "dm" "dst"))
-            (set-i "dm" (sel (i< "dm1" 88) "dm1" (- "dm1" 88)))
-            (let-i "dq" (sel (i< "dm" 44) "dm" (- 88 "dm")))
-            (let-m "dneg" (i< 22 "dq")) (let-i "dix" (sel "dneg" (- 44 "dq") "dq"))
-            (let-f "dv0" (ld "rv_dct_c" (clamp 0 22 "dix")))
-            (st-f "rv_dct22" (+ row (+ "dj0" 1)) (safe (sel "dneg" (neg "dv0") "dv0"))))))
       ;; `rv_opus_w[0..479]` (duplicated re/im weights for 4-wide SIMD) and `rv_opus_b[0..239]`.
       (let-i "ok" 0)
       (for "bi" 19
@@ -184,55 +145,18 @@
   (def- rnn-vad-unpack-once ((after (list ir/Stmt))) -> (list ir/Stmt)
     (onto after
       (when-m (i= (ld "rv_i" 3) 0)
-        (unpack-rnn-weights)
-        (unpack-dct-opus)
-        (unpack-fft-tables)
-        (st-i "rv_i" 3 1))))
+        (rvfft/emit-unpack-s8 "rv_wpk" "rv_w" 1146) (rvfft/emit-unpack-dct22 "rv_dct22" "rv_dct_c" 24)
+        (unpack-opus-window) (unpack-fft-tables) (st-i "rv_i" 3 1))))
 
   ;; ---- Activations & Pure-IR `log10` ----
 
   ;; Emit exact NaN-catching `TansigApproximated(x-e)` (`rnn_activations.h`), binding result to `out-var`.
   (def emit-tansig-approx ((pfx str) (x-e ir/Expr) (out-var str)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32))
-          (vx (cat pfx "_x")) (vsg (cat pfx "_sg")) (vax (cat pfx "_ax"))
-          (vi (cat pfx "_i")) (vy0 (cat pfx "_y0")) (vdx (cat pfx "_dx")))
-      (list
-        (ir/SLet vx f32 x-e)
-        (ir/SLet out-var f32 (fc/kf32 1.0))
-        ;; Ordered NaN-catching checks: `!(x < 8.0f) -> 1.0f`, `!(x > -8.0f) -> -1.0f`.
-        (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XVar vx) (fc/kf32 8.0))
-          (list
-            (ir/SIf (ir/XFCmp (ir/FLt) f32 (fc/kf32 -8.0) (ir/XVar vx))
-              (list
-                (ir/SLet vsg f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar vx) (fc/kf32 0.0))
-                                             (fc/kf32 -1.0) (fc/kf32 1.0)))
-                (ir/SLet vax f32 (ir/XFUn (ir/FAbs) f32 (ir/XVar vx)))
-                (ir/SLet vi i32 (ir/XCvt (ir/CvtFI32) f32 i32
-                                         (ir/XFBin (ir/FAdd) f32 (fc/kf32 0.5)
-                                                   (ir/XFBin (ir/FMul) f32 (fc/kf32 25.0) (ir/XVar vax)))))
-                (ir/SLet vy0 f32 (ir/XLoad f32 "rv_tansig" (ir/IClamp 0 200 (ir/IVar vi))))
-                (ir/SLet vdx f32 (ir/XFBin (ir/FSub) f32 (ir/XVar vax)
-                                           (ir/XFBin (ir/FMul) f32 (fc/kf32 0.04)
-                                                     (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar vi)))))
-                (ir/SSet out-var
-                         (ir/XFBin (ir/FMul) f32 (ir/XVar vsg)
-                                   (ir/XFBin (ir/FAdd) f32 (ir/XVar vy0)
-                                             (ir/XFBin (ir/FMul) f32 (ir/XVar vdx)
-                                                       (ir/XFBin (ir/FMul) f32
-                                                                 (ir/XFBin (ir/FSub) f32 (fc/kf32 1.0)
-                                                                           (ir/XFBin (ir/FMul) f32 (ir/XVar vy0) (ir/XVar vy0)))
-                                                                 (ir/XFBin (ir/FSub) f32 (fc/kf32 1.0)
-                                                                           (ir/XFBin (ir/FMul) f32 (ir/XVar vy0) (ir/XVar vdx)))))))))
-              (list (ir/SSet out-var (fc/kf32 -1.0)))))
-          nil))))
+    (rvfft/emit-tansig "rv_tansig" pfx x-e out-var))
 
   ;; Emit exact `SigmoidApproximated(x-e) = 0.5f + 0.5f * TansigApproximated(0.5f * x-e)` into `out-var`.
   (def emit-sigmoid-approx ((pfx str) (x-e ir/Expr) (out-var str)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (tv (cat pfx "_t")))
-      (append
-        (emit-tansig-approx (cat pfx "t") (ir/XFBin (ir/FMul) f32 (fc/kf32 0.5) x-e) tv)
-        (list (ir/SLet out-var f32 (ir/XFBin (ir/FAdd) f32 (fc/kf32 0.5)
-                                             (ir/XFBin (ir/FMul) f32 (fc/kf32 0.5) (ir/XVar tv))))))))
+    (rvfft/emit-sigmoid "rv_tansig" pfx x-e out-var))
 
   ;; ---- 1. SincResampler (`16/32/48 -> 24 kHz`, direct pass-through at `24 kHz`) ----
 
@@ -315,6 +239,12 @@
 
   ;; ---- 2. LP Residual (`864`-sample buffer -> 4th-order LPC -> `rv_lpr[0..863]`) ----
 
+  ;; Lanes `rv_pbuf[b + o .. b + o + 3]`, read one by one because the address is not 16-byte aligned.
+  (def- pbuf4 ((b ir/IExpr) (o i64)) -> ir/Expr
+    (let ((at (lambda ((k i64)) -> ir/Expr
+                      (if (fx= k 0) (f-x (ld "rv_pbuf" b)) (f-x (ld "rv_pbuf" (+ b (ir/IConst k))))))))
+      (fc/pack4 (at o) (at (fx+ o 1)) (at (fx+ o 2)) (at (fx+ o 3)))))
+
   ;; Emit 4-wide SIMD128 5-lag autocorrelation and 4-step Levinson-Durbin LPC producing `lp0..lp4`.
   (def- lp-residual-lpc ((after (list ir/Stmt)) (fused bool)) -> (list ir/Stmt)
     (let ((i4 (ix-x (* 4 "i"))))
@@ -331,18 +261,8 @@
         (for "i" 215
           (let-v "vx0" (ld "rv_pbuf" i4)) (let-v "vx4" (ld "rv_pbuf" (+ i4 4)))
           (set-v "vac0" (mac fused "vx0" "vx0" "vac0")) (set-v "vac4" (mac fused "vx0" "vx4" "vac4"))
-          (set-v "vac1" (mac fused "vx0"
-                             (fc/pack4 (f-x (ld "rv_pbuf" (+ i4 1))) (f-x (ld "rv_pbuf" (+ i4 2)))
-                                       (f-x (ld "rv_pbuf" (+ i4 3))) (f-x (ld "rv_pbuf" (+ i4 4))))
-                             "vac1"))
-          (set-v "vac2" (mac fused "vx0"
-                             (fc/pack4 (f-x (ld "rv_pbuf" (+ i4 2))) (f-x (ld "rv_pbuf" (+ i4 3)))
-                                       (f-x (ld "rv_pbuf" (+ i4 4))) (f-x (ld "rv_pbuf" (+ i4 5))))
-                             "vac2"))
-          (set-v "vac3" (mac fused "vx0"
-                             (fc/pack4 (f-x (ld "rv_pbuf" (+ i4 3))) (f-x (ld "rv_pbuf" (+ i4 4)))
-                                       (f-x (ld "rv_pbuf" (+ i4 5))) (f-x (ld "rv_pbuf" (+ i4 6))))
-                             "vac3")))
+          (set-v "vac1" (mac fused "vx0" (pbuf4 i4 1) "vac1")) (set-v "vac2" (mac fused "vx0" (pbuf4 i4 2) "vac2"))
+          (set-v "vac3" (mac fused "vx0" (pbuf4 i4 3) "vac3")))
         (let-f "ac0" (hadd "vac0"))
         (let-f "ac1" (hadd "vac1"))
         (let-f "ac2" (hadd "vac2"))
@@ -435,23 +355,11 @@
         (let-v "vl3" (splat "lp3"))
         (let-v "vl4" (splat "lp4"))
         (for "i" 214
-          (b-let ((b0 (ix-x (+ 8 i4)))
-                  (bm1 (ix-x (+ 7 i4)))
-                  (bm2 (ix-x (+ 6 i4)))
-                  (bm3 (ix-x (+ 5 i4)))
-                  (bm4 (ix-x (+ 4 i4)))
-                  (bm5 (ix-x (+ 3 i4))))
-            (let-v "x_0" (ld "rv_pbuf" b0))
-            (let-v "x_1" (fc/pack4 (f-x (ld "rv_pbuf" bm1)) (f-x (ld "rv_pbuf" (+ bm1 1)))
-                                   (f-x (ld "rv_pbuf" (+ bm1 2))) (f-x (ld "rv_pbuf" (+ bm1 3)))))
-            (let-v "x_2" (fc/pack4 (f-x (ld "rv_pbuf" bm2)) (f-x (ld "rv_pbuf" (+ bm2 1)))
-                                   (f-x (ld "rv_pbuf" (+ bm2 2))) (f-x (ld "rv_pbuf" (+ bm2 3)))))
-            (let-v "x_3" (fc/pack4 (f-x (ld "rv_pbuf" bm3)) (f-x (ld "rv_pbuf" (+ bm3 1)))
-                                   (f-x (ld "rv_pbuf" (+ bm3 2))) (f-x (ld "rv_pbuf" (+ bm3 3)))))
-            (let-v "x_4" (ld "rv_pbuf" bm4))
-            (let-v "x_5" (fc/pack4 (f-x (ld "rv_pbuf" bm5)) (f-x (ld "rv_pbuf" (+ bm5 1)))
-                                   (f-x (ld "rv_pbuf" (+ bm5 2))) (f-x (ld "rv_pbuf" (+ bm5 3)))))
-            (st-v "rv_lpr" b0 (mac fused "x_5" "vl4"
+          (b-let ((b0 (ix-x (+ 8 i4))))
+            (let-v "x_0" (ld "rv_pbuf" b0)) (let-v "x_1" (pbuf4 (ix-x (+ 7 i4)) 0))
+            (let-v "x_2" (pbuf4 (ix-x (+ 6 i4)) 0))
+            (let-v "x_3" (pbuf4 (ix-x (+ 5 i4)) 0)) (let-v "x_4" (ld "rv_pbuf" (+ 4 i4)))
+            (let-v "x_5" (pbuf4 (ix-x (+ 3 i4)) 0)) (st-v "rv_lpr" b0 (mac fused "x_5" "vl4"
                                    (mac fused "x_4" "vl3"
                                         (mac fused "x_3" "vl2" (mac fused "x_2" "vl1" (mac fused "x_1" "vl0" "x_0"))))))))
         ;; Build 3 shifted 16B-aligned views of `rv_lpr` (`rv_lpr1..3`) so all 480-sample pitch dots run 4-wide SIMD128!
@@ -751,7 +659,7 @@
                      (stmts
                        (let-v "a0" 0.0) (let-v "a1" 0.0) (let-v "a2" 0.0) (let-v "a3" 0.0) (let-v "a4" 0.0)
                        (let-v "a5" 0.0)
-                       (for "j" 22 (gemv6-mac-ix fused "rv_log22" "rv_dct22" "j" (ir/IConst 0) 24))
+                       (for "j" 22 (rvfft/gemv6-step fused "rv_log22" "rv_dct22" "j" (ir/IConst 0)))
                        (st-v "rv_cep" 0 (* "a0" 0.301511345)) (st-v "rv_cep" 4 (* "a1" 0.301511345))
                        (st-v "rv_cep" 8 (* "a2" 0.301511345)) (st-v "rv_cep" 12 (* "a3" 0.301511345))
                        (st-v "rv_cep" 16 (* "a4" 0.301511345)) (st-v "rv_cep" 20 (* "a5" 0.301511345)))))
@@ -822,29 +730,6 @@
 
   ;; ---- 5. 4-Wide SIMD128 `RnnBasedVad` (`42->24` Dense -> `24->24` GRU -> `24->1` Dense) ----
 
-  ;; Emit 6-tile contiguous row-major `TF32x4` GEMV step (`stride = 24`, offsets `0, 4, 8, 12, 16, 20`): hits 3x 256-bit YMM paired FMAs in `emit_x64_gemv` and contiguous L1 NEON streaming in `emit_a64_gemv`!
-  (def- gemv6-mac-ix ((after (list ir/Stmt)) (fused bool) (src-rn str) (w-rn str) (iv str) (w-base-ix ir/IExpr)
-                           (row-stride i64)) -> (list ir/Stmt)
-    (let ((b0 (ix-x (+ w-base-ix (* row-stride (ir/IVar iv))))))
-      (onto after
-        (let-v "xv" (splat (ld src-rn (ir/IVar iv))))
-        (set-v "a0" (mac fused "xv" (ld w-rn b0) "a0"))
-        (set-v "a1" (mac fused "xv" (ld w-rn (+ b0 4)) "a1"))
-        (set-v "a2" (mac fused "xv" (ld w-rn (+ b0 8)) "a2"))
-        (set-v "a3" (mac fused "xv" (ld w-rn (+ b0 12)) "a3"))
-        (set-v "a4" (mac fused "xv" (ld w-rn (+ b0 16)) "a4"))
-        (set-v "a5" (mac fused "xv" (ld w-rn (+ b0 20)) "a5")))))
-
-  ;; Load 6 `TF32x4` bias tiles `a0..a5` from `b-rn[b-base-ix + 0..20]`.
-  (def- load6-bias-ix ((after (list ir/Stmt)) (b-rn str) (b-base-ix ir/IExpr)) -> (list ir/Stmt)
-    (onto after
-      (let-v "a0" (ld b-rn b-base-ix))
-      (let-v "a1" (ld b-rn (+ b-base-ix 4)))
-      (let-v "a2" (ld b-rn (+ b-base-ix 8)))
-      (let-v "a3" (ld b-rn (+ b-base-ix 12)))
-      (let-v "a4" (ld b-rn (+ b-base-ix 16)))
-      (let-v "a5" (ld b-rn (+ b-base-ix 20)))))
-
   ;; Emit 4-wide SIMD128 `RnnBasedVad` with 6-tile register-resident GEMV ILP (0-ULP identical order),
   ;; folding all 3 GRU gates (`q = 0, 1, 2`) through a single shared GEMV loop reading unpacked `rv_w[0..4583]`,
   ;; reading `feat-rn[0..41]`, updating `rv_gru_h[0..23]` via `safe-v4`, and binding probability to `prob-var`.
@@ -854,17 +739,17 @@
         (stmt (zero-v4 "rv_u" 24)) (stmt (zero-v4 "rv_z" 24)) (stmt (zero-v4 "rv_r" 24))
         ;; Layer 1: Input Dense `42 -> 24` (`TansigApproximated`), reading contiguous `[i][0..23]` `rv_w[0..1031]`.
         (for "sin" 1
-          (load6-bias-ix "rv_w" (ir/IConst 1008))
-          (for "i" 42 (gemv6-mac-ix fused feat-rn "rv_w" "i" (ir/IConst 0) 24))
+          (rvfft/load6 "rv_w" (ir/IConst 1008))
+          (for "i" 42 (rvfft/gemv6-step fused feat-rn "rv_w" "i" (ir/IConst 0)))
           (splice (fc/emit-store6 "rv_u")))
         (for "o" 24 (splice (emit-tansig-approx "in" (f-x (ld "rv_u" "o")) "uv")) (st-f "rv_u" "o" "uv"))
         ;; Snapshot `h_old[0..23]` into `rv_hold` and `rv_hr` (`q=0,1` read `h_old`; `q=2` reads `h_old * r`).
         (for "g" 6 (let-v "h0" (ld "rv_gru_h" g4)) (st-v "rv_hold" g4 "h0") (st-v "rv_hr" g4 "h0"))
         ;; Layer 2: Shared 3-gate GRU loop (`q=0` -> `rv_z`, `q=1` -> `rv_r` & `rv_hr = h_old * r`, `q=2` -> `rv_r`).
         (for "q" 3
-          (load6-bias-ix "rv_w" (ix-x (+ 4488 q24)))
-          (for "i" 24 (gemv6-mac-ix fused "rv_u" "rv_w" "i" (ix-x (+ 1032 q576)) 24))
-          (for "s" 24 (gemv6-mac-ix fused "rv_hr" "rv_w" "s" (ix-x (+ 2760 q576)) 24))
+          (rvfft/load6 "rv_w" (ix-x (+ 4488 q24)))
+          (for "i" 24 (rvfft/gemv6-step fused "rv_u" "rv_w" "i" (ix-x (+ 1032 q576))))
+          (for "s" 24 (rvfft/gemv6-step fused "rv_hr" "rv_w" "s" (ix-x (+ 2760 q576))))
           (splice (fc/emit-store6 "rv_r"))
           (when-m (i< (idx "q") 2)
             (for "o" 24 (splice (emit-sigmoid-approx "gg" (f-x (ld "rv_r" "o")) "gv")) (st-f "rv_r" "o" "gv"))
@@ -943,37 +828,31 @@
 
   ;; Standalone isolated `RnnBasedVad` Program (`42`-frame `SKBlock`, `in 0` = 42 features, `param 0` = `is_silence`).
   (def rnn-net-only-program ((fused bool)) -> sc/Program
-    (let* ((kname (cat "adsp_rv_net" (if fused "_f" "_u")))
-           (regs (append (list (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")
+    (let* ((regs (append (list (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")
                                (ir/make-region "rv_wpk" (ir/EI32) 1146 16 (ir/KConst) "")
-                               (ir/make-region "rv_tansig" (ir/EF32) 201 16 (ir/KConst) ""))
-                         (append (list (ir/make-region "rv_i" (ir/EI32) 4 16 (ir/KState) "rn"))
-                                 (append (list (ir/make-region "rv_w" (ir/EF32) 4584 16 (ir/KState) "rn")
-                                               (ir/make-region "rv_gru_h" (ir/EF32) 24 16 (ir/KState) "rn")
-                                               (ir/make-region "rv_prob" (ir/EF32) 4 16 (ir/KState) "rn"))
-                                         (fc/make-regions (ir/EF32) 16 (ir/KScratch) "rn"
-                                                          (list (cons "rv_feat" 42) (cons "rv_u" 24)
-                                                                (cons "rv_hold" 24) (cons "rv_z" 24) (cons "rv_r" 24)
-                                                                (cons "rv_hr" 24)))))))
+                               (ir/make-region "rv_tansig" (ir/EF32) 201 16 (ir/KConst) "")
+                               (ir/make-region "rv_i" (ir/EI32) 4 16 (ir/KState) "rn")
+                               (ir/make-region "rv_w" (ir/EF32) 4584 16 (ir/KState) "rn")
+                               (ir/make-region "rv_gru_h" (ir/EF32) 24 16 (ir/KState) "rn")
+                               (ir/make-region "rv_prob" (ir/EF32) 4 16 (ir/KState) "rn"))
+                         (fc/make-regions (ir/EF32) 16 (ir/KScratch) "rn"
+                                          (list (cons "rv_feat" 42) (cons "rv_u" 24) (cons "rv_hold" 24)
+                                                (cons "rv_z" 24) (cons "rv_r" 24) (cons "rv_hr" 24)))))
            (consts (list (sc/make-constinit "rv_wpk" (rvw/rnn-vad-packed-weights-vals))
                          (sc/make-constinit "rv_tansig" (rvw/tansig-lut-vals))))
            (blk-body (stmts
-                       (when-m (i= (ld "rv_i" 3) 0) (unpack-rnn-weights) (st-i "rv_i" 3 1))
+                       (when-m (i= (ld "rv_i" 3) 0) (rvfft/emit-unpack-s8 "rv_wpk" "rv_w" 1146) (st-i "rv_i" 3 1))
                        (for "i" 42 (st-f "rv_feat" "i" (guard (in 0 "i") 0.0)))
                        (if-m (f< 0.5 (guard (ld "g_params" 0) 0.0))
                          (stmts (for "g" 6 (st-v "rv_gru_h" (* 4 "g") (safe 0.0))) (st-f "rv_prob" 0 (safe 0.0)))
                          (stmts (splice (emit-rnn-vad-net fused "rv_feat" "pv")) (st-f "rv_prob" 0 (safe "pv"))))))
-           (fr-body (stmts (out 0 (ld "rv_prob" 0))))
-           (ps (list (sc/make-paramspec 0 "is_silence" "g_params" 0 0.0 1.0 0.0 t 0.0)))
-           (st-blk (ir/make-step "rn" (ir/SKBlock 42) 1 0 blk-body))
-           (st-fr (ir/make-step "rn" (ir/SKFrame) 0 1 fr-body))
-           (kern (ir/make-kernel kname 42 1 1 (list 24000) 6 8 4 fused 16777216 regs (list st-blk st-fr))))
-      (sc/program-build kern 42 ps nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0)) nil consts nil)))
+           (ps (list (sc/make-paramspec 0 "is_silence" "g_params" 0 0.0 1.0 0.0 t 0.0))))
+      (block-program (cat "adsp_rv_net" (if fused "_f" "_u")) "rn" 42 42 1 1 (list 24000) fused 16777216 ps nil regs
+                     blk-body (stmts (out 0 (ld "rv_prob" 0))) nil consts)))
 
   ;; 24 kHz FloatS16 diagnostic Program exposing `[eb_ref[0..19], feat[0..41], is_sil, prob, p48]` on `out 0`.
   (def features-trace-program ((fused bool)) -> sc/Program
-    (let* ((kname (cat "adsp_rv_trace" (if fused "_f" "_u")))
-           (regs (append (rnn-vad-const-regions 24000)
+    (let* ((regs (append (rnn-vad-const-regions 24000)
                          (append (rnn-vad-state-regions 24000 "rv")
                                  (list (ir/make-region "rv_src" (ir/EF32) 240 16 (ir/KScratch) "rv")
                                        (ir/make-region "rv_tr" (ir/EF32) 240 16 (ir/KState) "rv")
@@ -984,15 +863,11 @@
                        (for "i" 20 (st-f "rv_tr" "i" (safe (ld "rv_ebref" "i"))))
                        (for "i" 42 (st-f "rv_tr" (+ 20 "i") (safe (ld "rv_feat" "i"))))
                        (st-f "rv_tr" 62 (safe (i->f (ld "rv_i" 2)))) (st-f "rv_tr" 63 (safe (ld "rv_f" 1)))
-                       (st-f "rv_tr" 64 (safe (i->f (ld "rv_i" 0)))) (st-i "rv_rd" 0 0)))
-           (fr-body (stmts
-                      (let-i "ri" (ld "rv_rd" 0)) (out 0 (ld "rv_tr" (clamp 0 239 "ri"))) (let-i "rn" (+ "ri" 1))
-                      (st-i "rv_rd" 0 (sel (i< "rn" 240) "rn" 0))))
-           (st-blk (ir/make-step "rv" (ir/SKBlock 240) 1 0 blk-body))
-           (st-fr (ir/make-step "rv" (ir/SKFrame) 0 1 fr-body))
-           (kern (ir/make-kernel kname 240 1 1 (list 24000) 6 8 4 fused 134217728 regs (list st-blk st-fr))))
-      (sc/program-build kern 240 nil nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0))
-                        (rnn-vad-resets) (rnn-vad-const-inits 24000) nil)))
+                       (st-f "rv_tr" 64 (safe (i->f (ld "rv_i" 0)))) (st-i "rv_rd" 0 0))))
+      (block-program (cat "adsp_rv_trace" (if fused "_f" "_u")) "rv" 240 240 1 1 (list 24000) fused 134217728 nil nil
+                     regs
+                     blk-body (cursor-frame "rv_rd" 0 240 (list (f-x (ld "rv_tr" (clamp 0 239 "ri"))))) (rnn-vad-resets)
+                     (rnn-vad-const-inits 24000))))
 
   ;; Certified `W7_rnn_vad` Program (`sr` in `{16000, 24000, 32000, 48000}`, `1 in -> 1 out` held speech probability). Scales normalized `[-1, 1]` input by `32768.0f` into upstream FloatS16 domain; outputs `0.0` until first block.
   (def w7-rnn-vad-program ((sr i64) (fused bool)) -> sc/Program
@@ -1002,19 +877,14 @@
                   (32000 320)
                   (48000 480)
                   (else (error "audio_rt.nodes_rnn_vad: sr must be 16000, 24000, 32000, or 48000"))))
-           (kname (cat "adsp_w7_rnn_vad_" (str (fx/ sr 1000)) "k"))
            (regs (append (rnn-vad-const-regions sr)
                          (append (rnn-vad-state-regions sr "rv")
                                  (list (ir/make-region "rv_src" (ir/EF32) blk 16 (ir/KScratch) "rv")))))
            (blk-body (stmts
                        (for "i" blk (st-f "rv_src" "i" (fc/scale-clamp-s16 (f-x (in 0 "i")))))
-                       (splice (emit-rnn-vad-block fused sr "rv_src"))))
-           (fr-body (stmts (out 0 (ld "rv_f" 1))))
-           (st-blk (ir/make-step "rv" (ir/SKBlock blk) 1 0 blk-body))
-           (st-fr (ir/make-step "rv" (ir/SKFrame) 0 1 fr-body))
-           (kern (ir/make-kernel kname blk 1 1 (list sr) 6 8 4 fused 134217728 regs (list st-blk st-fr))))
-      (sc/program-build kern blk nil nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0))
-                        (rnn-vad-resets) (rnn-vad-const-inits sr) nil)))
+                       (splice (emit-rnn-vad-block fused sr "rv_src")))))
+      (block-program (cat "adsp_w7_rnn_vad_" (str (fx/ sr 1000)) "k") "rv" blk blk 1 1 (list sr) fused 134217728 nil nil
+                     regs blk-body (stmts (out 0 (ld "rv_f" 1))) (rnn-vad-resets) (rnn-vad-const-inits sr))))
 
   ;; Exact single-rounded `a * b + c` (or `c - a * b` when `sub-p`) for scalar `f32`: uses `XFma` in `fused` and `TF64`-widened exact multiply-add in `unfused` (avoiding pole-amplified rounding drift in the 100 Hz HPF).
   (def- fmac-exact32 ((fused bool) (sub-p bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
@@ -1065,7 +935,6 @@
                   (48000 480)
                   (else (error "audio_rt.nodes_rnn_vad: W10b_full sr must be 16000, 32000, or 48000"))))
            (nb (fx/ sr 16000))
-           (kname (cat "adsp_w10b_full_" (str (fx/ sr 1000)) "k"))
            (lvl-e (i-x (f->i (min (max (guard (ld "g_params" 0) 2.0) 0.0) 3.0))))
            (ns-merge (cond
                        ((fx= nb 1) (stmts (for "i" 160 (st-f "vc_full" "i" (safe (ld "ns_b0" "i"))))))
@@ -1095,11 +964,8 @@
                        ;; Stage 4: scale back to `[-1, 1]` into `vc_out[0..blk-1]` and reset frame cursor
                        (for "i" blk (st-f "vc_out" "i" (safe (* (ld "vc_full" "i") (con (f64/ 1.0 32768.0))))))
                        (st-i "agc_i" 10 0)))
-           (fr-body (stmts
-                      (let-i "ri" (ld "agc_i" 10))
-                      (out 0 (ld "vc_out" (clamp 0 (fx- blk 1) "ri")))
-                      (out 1 (ld "rv_f" 1)) (let-i "rn" (+ "ri" 1))
-                      (st-i "agc_i" 10 (sel (i< "rn" (con blk)) "rn" 0))))
+           (fr-body (cursor-frame "agc_i" 10 blk
+                      (list (f-x (ld "vc_out" (clamp 0 (fx- blk 1) "ri"))) (f-x (ld "rv_f" 1)))))
            (consts (append (nns/ns-const-inits sr) (append (rnn-vad-const-inits sr) (nagc/agc-const-inits))))
            (resets (append (nns/ns-resets) (append (rnn-vad-resets) (nagc/agc-resets))))
            (regs (append (cons (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "")
@@ -1112,9 +978,6 @@
                                                        (ir/make-region "vc_i" (ir/EI32) 4 16 (ir/KState) "vc")
                                                        (ir/make-region "vc_full" (ir/EF32) blk 16 (ir/KState) "vc")
                                                        (ir/make-region "vc_out" (ir/EF32) blk 16 (ir/KState) "vc")))))))
-           (ps (list (sc/make-paramspec 0 "ns_level" "g_params" 0 0.0 3.0 2.0 t 0.0)))
-           (st-blk (ir/make-step "vc" (ir/SKBlock blk) 1 0 blk-body))
-           (st-fr (ir/make-step "vc" (ir/SKFrame) 0 2 fr-body))
-           (kern (ir/make-kernel kname blk 1 2 (list sr) 6 8 4 fused 268435456 regs (list st-blk st-fr))))
-      (sc/program-build kern blk ps nil nil nil (list (list (sc/WireIn 0)) nil)
-                        (list (sc/WireOut 1 0) (sc/WireOut 1 1)) resets consts nil))))
+           (ps (list (sc/make-paramspec 0 "ns_level" "g_params" 0 0.0 3.0 2.0 t 0.0))))
+      (block-program (cat "adsp_w10b_full_" (str (fx/ sr 1000)) "k") "vc" blk blk 1 2 (list sr) fused 268435456 ps nil
+                     regs blk-body fr-body resets consts))))

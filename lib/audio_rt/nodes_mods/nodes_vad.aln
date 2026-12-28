@@ -15,8 +15,9 @@
     w7-vad-program)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_fft :only (ir-builders ix-x i-x m-x stmts onto b-when b-let let-f let-i let-m set-f set-i
+  (import audio_rt.nodes_macros :only (ir-builders ix-x i-x m-x stmts onto b-when b-let let-f let-i let-m set-f set-i
     st-i out for loop-exit when-m if-m stmt splice))
+  (import audio_rt.nodes_fft :only (block-program))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
@@ -489,18 +490,14 @@
                   (32000 320)
                   (48000 480)
                   (else (error "audio_rt.nodes_vad: sr must be 8000, 16000, 32000, or 48000"))))
-           (kname (cat "adsp_w7_vad_" (str (fx/ sr 1000)) "k"))
            (mode-e (i-x (f->i (min (max (guard (ld "g_params" 0) 0.0) 0.0) 3.0))))
-           (extra-regs (case sr
-                         (8000 (list (ir/make-region "vad_nb" (ir/EI32) 80 16 (ir/KState) "vad")))
-                         (16000 (list (ir/make-region "vad_in" (ir/EI32) 160 16 (ir/KState) "vad")
-                                      (ir/make-region "vad_nb" (ir/EI32) 80 16 (ir/KState) "vad")))
-                         (32000 (list (ir/make-region "vad_in" (ir/EI32) 320 16 (ir/KState) "vad")
-                                      (ir/make-region "vad_wb" (ir/EI32) 160 16 (ir/KState) "vad")
-                                      (ir/make-region "vad_nb" (ir/EI32) 80 16 (ir/KState) "vad")))
-                         (else (list (ir/make-region "vad_in" (ir/EI32) 480 16 (ir/KState) "vad")
-                                     (ir/make-region "vad_r48_tmp" (ir/EI32) 512 16 (ir/KState) "vad")
-                                     (ir/make-region "vad_nb" (ir/EI32) 80 16 (ir/KState) "vad")))))
+           (extra-regs (fc/make-regions (ir/EI32) 16 (ir/KState) "vad"
+                         (append (case sr
+                                   (8000 nil)
+                                   (32000 (list (cons "vad_in" 320) (cons "vad_wb" 160)))
+                                   (16000 (list (cons "vad_in" 160)))
+                                   (else (list (cons "vad_in" 480) (cons "vad_r48_tmp" 512))))
+                                 (list (cons "vad_nb" 80)))))
            (prep-nb (case sr
                       (8000 (vr/emit-float-blk-to-pcm16 80 "vad_nb"))
                       (16000 (append (vr/emit-float-blk-to-pcm16 160 "vad_in")
@@ -512,11 +509,8 @@
                                     (vr/emit-resamp-48-to-8 "vad_in" "vad_nb" "vad_r48" "vad_r48_tmp")))))
            (regs (append (cons (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "") (vad-const-regions))
                          (append (vad-state-regions "vad") extra-regs)))
-           (st-blk (ir/make-step "vad" (ir/SKBlock blk) 1 0
-                                 (stmts (splice prep-nb) (splice (emit-vad-8khz-10ms "vad_nb" mode-e)))))
-           (st-fr (ir/make-step "vad" (ir/SKFrame) 0 1
-                                (stmts (let-f "vout" (sel (i< 0 (ld "vad_meta" 3)) 1.0 0.0)) (out 0 "vout"))))
-           (ps (list (sc/make-paramspec 0 "mode" "g_params" 0 0.0 3.0 (f64 mode-def) t 0.0)))
-           (kern (ir/make-kernel kname blk 1 1 (list sr) 6 8 4 fused 16777216 regs (list st-blk st-fr))))
-      (sc/program-build kern blk ps nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0)) (vad-resets)
-                        (vad-const-inits) nil))))
+           (ps (list (sc/make-paramspec 0 "mode" "g_params" 0 0.0 3.0 (f64 mode-def) t 0.0))))
+      (block-program (cat "adsp_w7_vad_" (str (fx/ sr 1000)) "k") "vad" blk blk 1 1 (list sr) fused 16777216 ps nil regs
+                     (stmts (splice prep-nb) (splice (emit-vad-8khz-10ms "vad_nb" mode-e)))
+                     (stmts (let-f "vout" (sel (i< 0 (ld "vad_meta" 3)) 1.0 0.0)) (out 0 "vout")) (vad-resets)
+                     (vad-const-inits)))))

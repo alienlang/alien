@@ -1207,9 +1207,20 @@
 (def- take-128 ((xs (list f64)) (left i64) (acc (list f64))) -> (list f64)
   (if (fx= left 0) (reverse acc) (take-128 (cdr xs) (fx- left 1) (cons (car xs) acc))))
 
+;; True when the exported phase-vocoder core refuses `chans` channels with the public diagnostic.
+(def- pv-core-refuses ((chans i64)) -> bool !try
+  (let ((r (xa-try (lambda () (nsp/emit-pv-spectral-core chans t)))))
+    (and (eq (at r 0) 'err) (equal (at r 1) "audio_rt.nodes_spatial: pitch-shift chans must be 1 or 2"))))
+
+;; The phase-vocoder core builds for 1 and 2 channels only.
+(def- test-pv-core-chans () -> bool !try
+  (need (and (pv-core-refuses 0) (pv-core-refuses 3) (not (pv-core-refuses 1)) (not (pv-core-refuses 2)))
+        "PV core must refuse channel counts other than 1 and 2"))
+
 ;; Main test entrypoint.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_m (test-spatial-math-ir))
+         (_pc (test-pv-core-chans))
          (_h (test-hrir-and-game-bridge))
          (_a (test-atan2-edge-cases))
          (_f (test-freeverb-allpass-overflow-guard))
