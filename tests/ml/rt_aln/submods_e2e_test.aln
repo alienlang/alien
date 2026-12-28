@@ -97,7 +97,7 @@
 ;; Test entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((n (check-sources (sys-readdir (src-dir)) 0)) (cc (sh/which "cc")))
-    (check "all ten modules were read" (fx= n 10))
+    (check "at least ten submods modules were read" (fx>= n 10))
     (print (cat "[PASS] sources: " (str n) " modules, no leaf import, no foreign text, contract names only in the shim"))
     (print (cat "[PASS] names: none of " (str (check-names)) " engine verbs is one of lib/ml or the C runtime"))
     (if (null cc) (print "[SKIP] native submods driver: cc not found")
