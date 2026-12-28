@@ -219,7 +219,7 @@ enum { AM_RT_DEV = 1 };
 #endif
 
 #if defined(AM_WASM_AOT_ONLY)
-/* The app module's entrypoints, imported directly (am_wasm_aot_exports.c), so the core needs no function table. */
+/* The app module's entrypoints, imported directly (see am_wasm_aot_s.als), so the core needs no function table. */
 __attribute__((import_module("app"), import_name("init")))
 extern int32_t am_aot_app_init(AmExecCtx *ctx, AmVal *out);
 __attribute__((import_module("app"), import_name("update")))

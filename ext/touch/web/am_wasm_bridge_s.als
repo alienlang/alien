@@ -6,28 +6,16 @@
 ;;; declaration below is the exact Wasm type of the C prototype it names. The mode modules
 ;;; (dev, release, AOT) supply the hooks and the exports this file does not have.
 ;;;
-;;; The record sizes and offsets used here and in the mode modules are the wasm32 layouts
-;;; of the core structs: AmApp is 197600 bytes, AmPatchEnvelope 48, AmMeasureEnvelope 24,
-;;; and the output record the host reads is 32. am_wasm_exports_s.als pins the field
-;;; offsets the policy reads. Re-audit all of them if the core structs change.
+;;; The build prepends the shared engine and browser ABI layouts.
 
-(static-buf out 32 :align 8)
+(static-buf out AmWasmOut :align 8)
 ;; The policy plans three packed words: the buffer addresses, then their capacities.
-(static-buf buf 24 :align 8)
-(static-buf patch 48 :align 8)
-(static-buf meas 24 :align 8)
-;; The borrowed effects span, as the engine writes it: an address, then a length.
-(static-buf eff 8 :align 8)
+(static-buf buf AmWasmBuffers :align 8)
 (static-u32 appw 0)
 (static-u32 gen 0)
 
-;; The three slab tiers, 17 u32 fields each in AmSlabConfig order, widget first. Typed
-;; Alien-S cannot import the AM_SLAB_* data symbols on Wasm32 yet, so the values are
-;; repeated here and build_wasm.aln refuses to build when the core definitions move.
-(static-data cfg (array u32 51)
-  (32768 16384 32768 32768 32768 12288 24576 16384 128 64 16384 32768 32768 512 512 32768 4096
-   131072 65536 131072 131072 65536 16384 98304 65536 512 256 65536 131072 131072 2048 2048 262144 32768
-   262144 262144 524288 393216 196608 32768 393216 131072 2048 1024 131072 393216 262144 4096 4096 262144 32768))
+;; Resolve the engine-owned objects, which the engine checks by address.
+(extern-c c-tier ((tier u32)) -> (ptr u32) "am_wasm_b_slab_config")
 
 ;; Engine calls. Signatures follow am_runtime.h and am_aot_rt.h.
 (extern-c c-required ((cfg u32)) -> u32 "am_app_required_bytes_for")
@@ -37,32 +25,34 @@
 (extern-c c-view-epoch ((app u32)) -> u32 "am_app_committed_view_epoch")
 (extern-c c-code-epoch ((app u32)) -> u32 "am_app_committed_code_epoch")
 (extern-c c-frame-seq ((app u32)) -> u32 "am_app_committed_frame_seq")
-(extern-c c-step ((app u32) (ev u32) (n u32) (p u32) (m u32)) -> i32 "am_app_step")
-(extern-c c-measures ((app u32) (token i64) (r u32) (n u32) (p u32) (m u32)) -> i32
-  "am_app_provide_measures")
+(extern-c c-step ((app u32) (ev u32) (n u32) (p (ptr AmPatchEnvelope mut)) (m (ptr AmMeasureEnvelope mut))) -> i32
+  "am_app_step")
+(extern-c c-measures ((app u32) (token i64) (r u32) (n u32) (p (ptr AmPatchEnvelope mut))
+                      (m (ptr AmMeasureEnvelope mut))) -> i32 "am_app_provide_measures")
 (extern-c c-commit ((app u32) (token i64)) -> i32 "am_app_commit")
 (extern-c c-abort ((app u32) (token i64) (reason i32)) -> i32 "am_app_abort")
-(extern-c c-recovery ((app u32) (p u32)) -> i32 "am_app_emit_recovery_reset")
-(extern-c c-effects ((app u32) (span u32) (n u32)) -> i32 "am_app_read_effects")
+(extern-c c-recovery ((app u32) (p (ptr AmPatchEnvelope mut))) -> i32 "am_app_emit_recovery_reset")
+(extern-c c-effects ((app u32) (span (ptr u32 mut)) (n (ptr u32 mut))) -> i32 "am_app_read_effects")
 (extern-c c-ack ((app u32)) -> i32 "am_app_ack_effects")
 
 ;; Policy and memory leaves.
 (extern-c s-state ((app u32)) -> i64 "am_wasm_s_state")
 (extern-c s-admit ((app u32) (o u32) (b u32) (op i64) (x i64) (y i64)) -> i64 "am_wasm_s_admit")
 (extern-c s-tier ((app u32) (profile i64) (tier i64) (mode i64)) -> i64 "am_wasm_s_tier")
-(extern-c s-seed ((app u32)) -> i64 "am_wasm_s_seed")
+(extern-c s-seed ((app u32) (random i64)) -> i64 "am_wasm_s_seed")
 (extern-c s-buffer ((app u32) (b u32) (k i64) (cap i64)) -> i64 "am_wasm_s_buffer")
-(extern-c s-pending ((o u32) (rc i64) (p u32) (m u32)) -> i64 "am_wasm_s_pending")
+(extern-c s-pending ((o u32) (rc i64) (p (ptr AmPatchEnvelope)) (m (ptr AmMeasureEnvelope))) -> i64 "am_wasm_s_pending")
 (extern-c s-output ((o u32) (rc i64) (flags i64) (addr i64) (n i64) (m0 i64) (m1 i64)) -> i64
   "am_wasm_s_output")
 (extern-c s-plan ((b u32) (slab i64) (bc i64) (pages i64)) -> i64 "am_wasm_s_plan")
 
 ;; What the linked mode module supplies. The mode is 0 for dev, 1 for release and 2 for
 ;; the AOT-only core, which is how am_wasm_s_tier numbers them.
-(extern-c b-mode () -> i32 "am_wasm_b_mode")
+(extern-c b-mode () -> i64 "am_wasm_b_mode")
 (extern-c b-aux-init ((pages i64)) -> i64 "am_wasm_b_aux_init")
 (extern-c b-aux-destroy () -> i64 "am_wasm_b_aux_destroy")
-(extern-c b-tape-stage ((rc i64) (ev i64) (n i64)) -> i64 "am_wasm_b_tape_stage")
+(extern-c b-tape-stage ((rc i64) (ev i64) (n i64) (p (ptr AmPatchEnvelope)) (m (ptr AmMeasureEnvelope))) -> i64
+  "am_wasm_b_tape_stage")
 (extern-c b-tape-commit ((token i64)) -> i64 "am_wasm_b_tape_commit")
 
 ;; Turn a stored Wasm32 address back into a pointer, which is the language's one
@@ -78,45 +68,21 @@
         (set! i (+ i 1))))
     (return 0)))
 
-;; Memory helpers the C compiler may call for struct copies. Nothing references them in
-;; today's link, so the linker drops them, but another compiler may synthesize a call.
-(def memcpy ((d (ptr u8 mut)) (s (ptr u8)) (n usize)) -> usize
-  (let ((i i64 0))
-    (while (< i n)
-      (ptr-put-u8! d i (ptr-load-u8 s i))
-      (set! i (+ i 1)))
-    (return (ptr-addr d))))
-
-;; Copy n bytes either way, so overlapping spans keep their original bytes.
-(def memmove ((d (ptr u8 mut)) (s (ptr u8)) (n usize)) -> usize
-  (let ((i i64 0))
-    (if (< (ptr-addr d) (ptr-addr s))
-      (while (< i n)
-        (ptr-put-u8! d i (ptr-load-u8 s i))
-        (set! i (+ i 1)))
-      (progn
-        (set! i n)
-        (while (> i 0)
-          (set! i (- i 1))
-          (ptr-put-u8! d i (ptr-load-u8 s i)))))
-    (return (ptr-addr d))))
-
-;; Fill n bytes with the low byte of c.
-(def memset ((d (ptr u8 mut)) (c i32) (n usize)) -> usize
-  (let ((i i64 0))
-    (while (< i n)
-      (ptr-put-u8! d i c)
-      (set! i (+ i 1)))
-    (return (ptr-addr d))))
+;; Compiler-generated copies and fills use the same out-of-line engine operations
+;; as the C bridge. In particular, memmove supports overlap and memset uses the low byte.
+(extern-c c-memcpy ((d (ptr u8 mut)) (s (ptr u8)) (n u32)) -> (ptr u8 mut) "am_memcpy")
+(extern-c c-memmove ((d (ptr u8 mut)) (s (ptr u8)) (n u32)) -> (ptr u8 mut) "am_memmove")
+(extern-c c-memset ((d (ptr u8 mut)) (c i32) (n u32)) -> (ptr u8 mut) "am_memset")
+(def memcpy ((d (ptr u8 mut)) (s (ptr u8)) (n u32)) -> (ptr u8 mut) (return (c-memcpy d s n)))
+(def memmove ((d (ptr u8 mut)) (s (ptr u8)) (n u32)) -> (ptr u8 mut) (return (c-memmove d s n)))
+(def memset ((d (ptr u8 mut)) (c i32) (n u32)) -> (ptr u8 mut) (return (c-memset d c n)))
 
 ;; Shared state for the mode modules. Addresses stay plain integers, as the policy and
 ;; the engine both take them that way on Wasm32.
 (def am_wasm_b_app () -> i64 (return (static-get appw)))
 (def am_wasm_b_out () -> i64 (return (static-addr out)))
-(def am_wasm_b_patch () -> i64 (return (static-addr patch)))
-(def am_wasm_b_meas () -> i64 (return (static-addr meas)))
-(def am_wasm_b_input ((k i64)) -> i64 (return (load-u32 buf (* k 4))))
-(def am_wasm_b_cap ((k i64)) -> i64 (return (load-u32 buf (+ 12 (* k 4)))))
+(def am_wasm_b_input ((k i64)) -> i64 (return (load-u32 buf (+ (offsetof AmWasmBuffers ptrs) (* k 4)))))
+(def am_wasm_b_cap ((k i64)) -> i64 (return (load-u32 buf (+ (offsetof AmWasmBuffers caps) (* k 4)))))
 
 ;; Admit an operation, preserving the old output record when the policy rejects it.
 (def am_wasm_b_admit ((op i64) (x i64) (y i64)) -> i64
@@ -124,10 +90,8 @@
 
 ;; Publish a status on its own, or the envelope a turn left pending.
 (def am_wasm_b_finish ((rc i64)) -> i64
-  (put-i32! out 0 rc)
+  (put-i32! out (offsetof AmWasmOut status) rc)
   (return rc))
-(def am_wasm_b_pending ((rc i64) (p i64) (m i64)) -> i64
-  (return (s-pending (static-addr out) rc p m)))
 (def am_wasm_b_output ((rc i64) (flags i64) (addr i64) (n i64) (m0 i64) (m1 i64)) -> i64
   (return (s-output (static-addr out) rc flags addr n m0 m1)))
 
@@ -135,22 +99,24 @@
 (def am_wasm_turn_state () -> u32 (return (s-state (static-get appw))))
 
 ;; Grow memory to the tier, carve the slab and the input buffers out of it, and start
-;; the engine in the slab. A failed init leaves only its status in the output record.
-(def am_wasm_init ((profile u32) (mask u32) (tier u32)) -> i32
+;; the engine in the slab. A failed init leaves only its status in the output record. The host passes a random number,
+;; whose bits seed the text hash.
+(def am_wasm_init ((profile u32) (mask u32) (tier u32) (random f64)) -> i32
   (let ((pages i64 (s-tier (static-get appw) profile tier (b-mode))))
     (if (< pages 0) (return pages))
-    (let* ((c i64 (+ (static-addr cfg) (* tier 68)))
+    (let* ((cfg (ptr u32) (c-tier tier))
+           (c i64 (ptr-addr cfg))
            (slab i64 (c-required c))
-           (bc i64 (if (= (b-mode) 2) 0 (table-ref cfg (+ (* tier 17) 12))))
+           (bc i64 (if (= (b-mode) 2) 0 (ptr-load-u32 cfg (shr (offsetof AmSlabConfig bc_max_bytes) 2))))
            (base i64 (s-plan (static-addr buf) slab bc pages))
            (app i64 (c-init profile mask base slab c)))
-      (if (= app 0) (return (call-leaf am_wasm_b_finish -7)))
+      (if (= app 0) (return (call-leaf am_wasm_b_finish @AM_ERR_OOM@)))
       (static-set! appw app)
-      (s-seed app)
+      (s-seed app (f64->bits random))
       (b-aux-init pages)
       ;; The AOT-only core has no bytecode buffer.
-      (if (= (b-mode) 2) (put-u32! buf 0 0))
-      (return (call-leaf am_wasm_b_finish 0)))))
+      (if (= (b-mode) 2) (put-u32! buf (offsetof AmWasmBuffers ptrs) 0))
+      (return (call-leaf am_wasm_b_finish @AM_OK@)))))
 
 ;; Destroy the instance, clear every borrowed span, and move the generation on so the
 ;; host can tell a stale pointer from a live one.
@@ -159,11 +125,11 @@
     (if (!= app 0)
       (progn
         (c-destroy app)
-        (call-leaf am_wasm_b_clear app 197600)
+        (call-leaf am_wasm_b_clear app (sizeof AmApp))
         (static-set! appw 0)))
     (b-aux-destroy)
-    (static-set! gen (+ (static-get gen) 1))
-    (slice-memset! out 0 0 32)
+    (static-set! gen (bit-and (+ (static-get gen) 1) 4294967295))
+    (slice-memset! out 0 0 (sizeof AmWasmOut))
     (return)))
 
 ;; Instance generation, output record, and the input buffers the host writes to.
@@ -177,29 +143,33 @@
 (def am_wasm_committed_code_epoch () -> u32 (return (c-code-epoch (static-get appw))))
 (def am_wasm_committed_frame_seq () -> u32 (return (c-frame-seq (static-get appw))))
 
-;; Run one event batch. The dev tape sees the batch before the envelope is published.
+;; Keep outputs per call: AOT JS imports can reenter, and destroy must also
+;; recover after an import traps with the engine's busy flag still set.
+;; The dev tape sees the batch before the envelope is published.
 (def am_wasm_step ((n u32)) -> i32
   (let ((rc i64 (call-leaf am_wasm_b_admit 0 n 0)))
     (if (!= rc 0) (return rc))
-    (set! rc (c-step (static-get appw) (load-u32 buf 4) n (static-addr patch) (static-addr meas)))
-    (b-tape-stage rc (load-u32 buf 4) n)
-    (return (call-leaf am_wasm_b_pending rc (static-addr patch) (static-addr meas)))))
+    (alloca-fixed patch AmPatchEnvelope
+      (alloca-fixed meas AmMeasureEnvelope
+        (set! rc (c-step (static-get appw) (call-leaf am_wasm_b_input 1) n patch meas))
+        (if (= @WASM_DEV@ 1) (b-tape-stage rc (call-leaf am_wasm_b_input 1) n patch meas))
+        (return (s-pending (static-addr out) rc patch meas))))))
 
 ;; Answer a pending measure round with the host's measurements.
 (def am_wasm_provide_measures ((token i64) (n u32)) -> i32
   (let ((rc i64 (call-leaf am_wasm_b_admit 1 token n)))
     (if (!= rc 0) (return rc))
-    (return (call-leaf am_wasm_b_pending
-                       (c-measures (static-get appw) token (load-u32 buf 8) n
-                                   (static-addr patch) (static-addr meas))
-                       (static-addr patch) (static-addr meas)))))
+    (alloca-fixed patch AmPatchEnvelope
+      (alloca-fixed meas AmMeasureEnvelope
+        (set! rc (c-measures (static-get appw) token (call-leaf am_wasm_b_input 2) n patch meas))
+        (return (s-pending (static-addr out) rc patch meas))))))
 
 ;; Commit a pending patch. Only a commit that lands reaches the dev tape.
 (def am_wasm_commit ((token i64)) -> i32
   (let ((rc i64 (call-leaf am_wasm_b_admit 2 token 0)))
     (if (!= rc 0) (return rc))
     (set! rc (c-commit (static-get appw) token))
-    (if (= rc 0) (b-tape-commit token))
+    (if (and (= @WASM_DEV@ 1) (= rc 0)) (b-tape-commit token))
     (return (call-leaf am_wasm_b_finish rc))))
 
 ;; Roll a pending turn back for the host's reason.
@@ -212,17 +182,19 @@
 (def am_wasm_emit_recovery_reset () -> i32
   (let ((rc i64 (call-leaf am_wasm_b_admit 4 0 0)))
     (if (!= rc 0) (return rc))
-    (return (call-leaf am_wasm_b_pending (c-recovery (static-get appw) (static-addr patch))
-                       (static-addr patch) 0))))
+    (alloca-fixed patch AmPatchEnvelope
+      (set! rc (c-recovery (static-get appw) patch))
+      (return (s-pending (static-addr out) rc patch (null-ptr))))))
 
 ;; Borrow the committed effects span until the host acknowledges it.
 (def am_wasm_read_effects () -> i32
   (let ((rc i64 (call-leaf am_wasm_b_admit 5 0 0)))
     (if (!= rc 0) (return rc))
-    (slice-memset! eff 0 0 8)
-    (set! rc (c-effects (static-get appw) (static-addr eff) (+ (static-addr eff) 4)))
-    (return (call-leaf am_wasm_b_output rc 4 (load-u32 eff 0) (load-u32 eff 4)
-                       (c-code-epoch (static-get appw)) 0))))
+    (alloca-fixed addr (array u32 1)
+      (alloca-fixed len (array u32 1)
+        (set! rc (c-effects (static-get appw) addr len))
+        (return (call-leaf am_wasm_b_output rc 4 (ptr-load-u32 addr 0) (ptr-load-u32 len 0)
+                           (c-code-epoch (static-get appw)) 0))))))
 
 ;; Release the effects span, which also unblocks the next turn.
 (def am_wasm_ack_effects () -> i32

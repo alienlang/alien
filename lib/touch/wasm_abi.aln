@@ -1,0 +1,27 @@
+;;; Facts shared by the Wasm builder and the Clang ABI comparison. Values are
+;;; frozen to the bridge policy, not silently adopted from changing C headers.
+(module touch.wasm_abi
+  (export wasm-abi-rows wasm-abi-source)
+  (import str :as s)
+
+  ;; C enum and macro values read by the browser bridge, and the depth and profile numbers that it was reviewed with.
+  (def wasm-abi-rows () -> (list (tuple str i64))
+    (list (vec "AM_OK" 0) (vec "AM_STATUS_MEASURE_PENDING" 1) (vec "AM_STATUS_PATCH_PENDING" 2)
+          (vec "AM_ERR_INVALID" -1) (vec "AM_ERR_OOM" -7) (vec "AM_ERR_PENDING" -16)
+          (vec "AM_ERR_EFFECTS_PENDING" -17) (vec "AM_ERR_BUSY" -21)
+          (vec "AM_PROFILE_LEGACY_V1" 0) (vec "AM_PROFILE_WAVE3_V1" 1) (vec "AM_PROFILE_UI_V1" 2)
+          (vec "AM_PROFILE_MAX" 2) (vec "AM_TURN_IDLE" 0) (vec "AM_TURN_MEASURE" 1) (vec "AM_TURN_PATCH" 2)
+          (vec "AM_ABORT_VALIDATION" 1) (vec "AM_ABORT_HOST_RESET" 2)
+          (vec "AM_MAX_TREE_DEPTH" 256)
+          (vec "AM_AMMR_HDR_SIZE" 24) (vec "AM_MAX_MEASURE_BATCH" 512) (vec "AM_MAX_LAZY_ROWS" 256)
+          (vec "AM_DEV_TAPE_BUF_BYTES" 65536) (vec "AM_ANIM_MAX_SLOTS" 64) (vec "AM_ANIM_FMT_Q4" 0)
+          (vec "AM_ANIM_FMT_Q8" 1) (vec "AM_VARLIST_COORD_MAX" 70368744177664) (vec "AM_PRIM_MAX_EXTENT_Q4" 1000000000)))
+
+  ;; Alien-S has no symbolic constants. Substitute only explicit @C_NAME@ tokens.
+  (def- resolve ((source str) (rows (list (tuple str i64)))) -> str
+    (if (null rows) source
+      (let ((r (car rows)))
+        (resolve (s/replace-all source (cat "@" (at r 0) "@") (str (at r 1))) (cdr rows)))))
+
+  ;; Used for production objects and standalone policy verification alike.
+  (def wasm-abi-source ((source str)) -> str (resolve source (wasm-abi-rows))))

@@ -612,7 +612,7 @@ Android and the web share the core, so they see the vocabulary table, the versio
 check and the comparison, but neither binds a host mask yet. Android objects
 stay at version 1
 because the direct ELF emitter doesn't offer selection, and the web bridge builds
-its own vtable with version 1 in `am_wasm_aot_exports.c`. With no mask bound, the
+its own vtable with version 1 in `am_wasm_aot_s.als`. With no mask bound, the
 core accepts either version and compares nothing, which is why the check isn't
 guarded by a platform flag: a flag that one translation unit missed would turn
 the check off silently. Phase 1 records what the shared code costs Android and

@@ -94,14 +94,60 @@
         (b/s-let "_im" (b/jmap nil))
         (b/s-if (b/ropt (list "c" "aot")) (list
           (b/s-let "_stub" (b/jfn nil nil -1))
-          (b/s-let "_meta" (b/jfn (list "key") (list (b/s-push "metaLog" (b/r "key")))
-                             (b/bi (b/rp (list "metaArgs" (b/r "key"))))))
+          (b/s-let "_init" (b/jfn (list "ctx" "val") (list
+            (b/s-let "live" (b/jor (list (b/jeq (b/r "metaAction") "view-trap")
+                                         (b/jeq (b/r "metaAction") "view-reenter"))))
+            (b/s-if (b/r "live") (list
+              (b/s-new "slot" "DataView" (list (b/rp (list "w" "memory" "buffer")) (b/r "val") 8))
+              (b/s-call0 (list "slot" "setBigUint64") (list 0 (b/bi 1) (b/jt))))))
+            (b/jcond (b/r "live") 0 -1)))
+          (b/s-let "_view" (b/jfn nil (list
+            (b/s-if (b/jeq (b/r "metaAction") "view-reenter") (list
+              (b/s-call "busy" (list "w" "am_wasm_step") (list 0))
+              (b/s-push "metaLog" (b/r "busy"))
+              (b/s-call "init-busy" (list "w" "am_wasm_init") (list 0 0 0))
+              (b/s-push "metaLog" (b/r "init-busy"))
+              (b/s-call "gen" (list "w" "am_wasm_instance_gen") nil)
+              (b/s-push "metaLog" (b/r "gen"))))
+            (b/s-if (b/jeq (b/r "metaAction") "view-trap") (list
+              (b/s-call "busy" (list "w" "am_wasm_init") (list 0 0 0))
+              (b/s-push "metaLog" (b/r "busy"))
+              (b/s-new "fault" (list "WebAssembly" "RuntimeError") (list "app.view test trap"))
+              (b/s-throw-val (b/r "fault"))))) -1))
+          (b/s-let "_meta" (b/jfn (list "key") (list
+            (b/s-push "metaLog" (b/r "key"))
+            (b/s-if (b/jand (list (b/jeq (b/r "metaAction") "reenter") (b/jeq (b/r "key") 0))) (list
+              (b/s-mut "metaAction" "")
+              (b/s-call "nested" (list "w" "am_wasm_register_aot") nil)
+              (b/s-push "metaLog" (b/r "nested"))))
+            (b/s-if (b/jand (list (b/jeq (b/r "metaAction") "trap") (b/jeq (b/r "key") 1))) (list
+              (b/s-new "fault" (list "WebAssembly" "RuntimeError") (list "app.meta test trap"))
+              (b/s-throw-val (b/r "fault")))))
+            (b/bi (b/rp (list "metaArgs" (b/r "key"))))))
           (b/s-mut "_im" (b/jmap (list (cons "app" (b/jmap (list
-            (cons "init" (b/r "_stub")) (cons "update" (b/r "_stub"))
-            (cons "view" (b/r "_stub")) (cons "render_row" (b/r "_stub")) (cons "meta" (b/r "_meta"))))))))))
+            (cons "init" (b/r "_init")) (cons "update" (b/r "_stub"))
+            (cons "view" (b/r "_view")) (cons "render_row" (b/r "_stub")) (cons "meta" (b/r "_meta"))))))))))
         (b/s-wasm-inst "_i" (b/r "_b") (b/r "_im"))
         (b/s-mut "inst" (b/r "_i")) (b/s-mut "w" (b/rp (list "_i" "exports")))
         (b/s-push "out" (b/jmap (list (cons "mem" (b/rp (list "w" "memory" "buffer" "byteLength"))))))))
+      (b/s-if (b/jeq (b/r "op") "grow") (list
+        (b/s-let "mem" (b/rp (list "w" "memory")))
+        (b/s-call0 (list "mem" "grow") (list (b/jsub (b/rp (list "c" "pages"))
+                  (b/jdiv (b/rp (list "mem" "buffer" "byteLength")) 65536))))
+        (b/s-push "out" (b/jmap (list (cons "bytes" (b/rp (list "mem" "buffer" "byteLength"))))))))
+      (b/s-if (b/jeq (b/r "op") "read_u32") (list
+        (b/s-new "word" "DataView" (list (b/rp (list "w" "memory" "buffer")) (b/rp (list "c" "at")) 4))
+        (b/s-call "value" (list "word" "getUint32") (list 0 (b/jt)))
+        (b/s-push "out" (b/jmap (list (cons "u32" (b/r "value")))))))
+      (b/s-if (b/jeq (b/r "op") "spring_handles") (list
+        (b/s-let "handle" 0) (b/s-let "canon" (b/jt))
+        (b/s-for "i" 0 32770 (list
+          (b/s-call "h" (list "w" "am_wasm_anim_start_spring") (list 1 1 0 0 0 100 300 26))
+          (b/s-call "ok" (list "w" "am_wasm_anim_cancel") (list (b/r "h")))
+          (b/s-call "stale" (list "w" "am_wasm_anim_cancel") (list (b/r "h")))
+          (b/s-if (b/jlt (b/r "h") 0) (list (b/s-mut "handle" (b/r "h"))))
+          (b/s-mut "canon" (b/jand (list (b/r "canon") (b/jne (b/r "h") 0) (b/jeq (b/r "ok") 1) (b/jeq (b/r "stale") 0))))))
+        (b/s-push "out" (b/jmap (list (cons "handle" (b/r "handle")) (cons "canonical" (b/r "canon")))))))
       (b/s-if (b/jeq (b/r "op") "stage") (list
         (b/s-call "_l" "stageBytes" (list (b/r "w") (b/rp (list "c" "kind")) (b/hex (b/rp (list "c" "hex")))))
         (b/s-push "out" (b/jmap (list (cons "len" (b/r "_l")))))))
@@ -124,14 +170,19 @@
         (b/s-let "bef" (b/jn))
         (b/s-if (b/ropt (list "c" "chk")) (list (b/s-call "_bf" "snap" (list (b/r "w"))) (b/s-mut "bef" (b/r "_bf"))))
         (b/s-if (b/ropt (list "c" "meta")) (list
-          (b/s-mut "metaArgs" (b/rp (list "c" "meta"))) (b/s-mut "metaLog" (b/jvec))))
+          (b/s-mut "metaArgs" (b/rp (list "c" "meta"))) (b/s-mut "metaLog" (b/jvec))
+          (b/s-mut "metaAction" (b/ropt (list "c" "metaAction")))))
         (b/s-let "_fn" (b/rp (list "w" (b/jcat (list "am_wasm_" (b/rp (list "c" "fn")))))))
-        (b/s-call "rc" (list "_fn" "apply") (list (b/r "w") (b/r "args")))
+        (b/s-try "called" (list "_fn" "apply") (list (b/r "w") (b/r "args")))
+        (b/s-let "rc" (b/jcond (b/rp (list "called" "ok")) (b/rp (list "called" "v")) (b/jn)))
         (b/s-if (b/jeq (b/jtypeof (b/r "rc")) "number") (list (b/s-mut "lastRc" (b/r "rc"))))
         (b/s-let "same" (b/jt))
         (b/s-if (b/ropt (list "c" "chk")) (list (b/s-call "_af" "snap" (list (b/r "w"))) (b/s-mut "same" (b/jeq (b/r "_af") (b/r "bef")))))
         (b/s-let "result" (b/jmap (list (cons "rc" (b/jcond (b/jeq (b/jtypeof (b/r "rc")) "bigint") (b/jcat (list (b/r "rc") "n")) (b/r "rc")))
           (cons "same" (b/r "same")) (cons "mem" (b/rp (list "w" "memory" "buffer" "byteLength"))))))
+        (b/s-if (b/jnot (b/rp (list "called" "ok"))) (list
+          (b/s-if (b/jne (b/rp (list "called" "name")) "RuntimeError") (list (b/s-throw-val (b/rp (list "called" "raw")))))
+          (b/s-set "result" "trap" (b/rp (list "called" "name")))))
         (b/s-if (b/ropt (list "c" "capture")) (list
           (b/s-call "_after" "readOut" (list (b/r "w")))
           (b/s-set "result" "out" (b/r "_after")) (b/s-set "result" "meta" (b/r "metaLog"))
@@ -333,7 +384,7 @@
                              (b/s-let "savedTok" (b/bi 0)) (b/s-let "phys" (b/jn)) (b/s-let "physH" (b/jmap nil))
                              (b/s-let "physLog" (b/jmap nil)) (b/s-let "rafQ" (b/jvec)) (b/s-let "xport" (b/jn))
                              (b/s-let "xApplied" 0) (b/s-let "xFailNext" (b/jf)) (b/s-let "xReenterRc" 0) (b/s-let "vl" (b/jn))
-                             (b/s-let "metaArgs" (b/jvec)) (b/s-let "metaLog" (b/jvec))
+                             (b/s-let "metaArgs" (b/jvec)) (b/s-let "metaLog" (b/jvec)) (b/s-let "metaAction" "")
                              (b/s-let "out" (b/jvec))))
            (loop-step (list (b/s-each "c" (b/jraw (cdr dec)) (cons (b/s-let "op" (b/rp (list "c" "op"))) (append (dispatch-core-ops) (dispatch-anim-ops))))
                             (b/s-out "out" (b/r "out"))))

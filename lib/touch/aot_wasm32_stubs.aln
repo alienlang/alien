@@ -6,7 +6,7 @@
 ;;; struct allocation and reads across both nursery and old_gen spaces while
 ;;; falling back to env.am_rt_* on any OOM, fuel exhaustion, or provenance miss.
 ;;;
-;;; Pinned wasm32 offsets (verified by _Static_assert in am_wasm_aot_exports.c):
+;;; Pinned wasm32 offsets (verified by tests/touch/unit/test_layout_offsets.aln):
 ;;;   AmExecCtx: arena=4, spaces=8 (8*4B), nspaces=40, depth=44, fuel=48, work=56, cap_mask=64, trap=68.
 ;;;   AmArena:   base=0, cap=4, used=8, arena_id=12.
 ;;;   AmObjHdr:  kind_tag=0(u8), arena_id=1(u8), flags=2(u16), payload_len=4(u32).

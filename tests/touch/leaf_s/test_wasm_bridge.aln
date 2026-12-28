@@ -3,6 +3,7 @@
 
 (import sh)
 (import str :as s)
+(import touch.wasm_abi :only (wasm-abi-source))
 (import leaf_obj_audit :as oa)
 (import wasm_bridge_trace :as trace)
 
@@ -14,7 +15,8 @@
 
 ;; Sources needed to build an isolated set of Wasm bridge objects.
 (def- sources () -> (vec str)
-  (vec "am_wasm_exports_s.als" "am_wasm_memory_s.als" "am_wasm_exports.c" "am_wasm_aot_exports.c" "build_wasm.aln"))
+  (vec "am_wasm_exports_s.als" "am_wasm_memory_s.als" "am_wasm_bridge_s.als" "am_wasm_aot_s.als"
+       "am_wasm_vm_s.als" "am_wasm_dev_s.als" "am_wasm_release_s.als" "build_wasm.aln" "am_wasm_layouts.als"))
 
 ;; The allowlist distinguishes local helpers and hidden leaf entries from undeclared symbols. The linker supplies
 ;; __heap_base.
@@ -25,15 +27,19 @@
             "am_wasm_s_handle" "am_wasm_s_varlist_valid" "am_wasm_s_window" "am_wasm_s_varlist_clear" "am_wasm_s_tape_stage" "am_wasm_s_tape_commit" "am_wasm_s_tape_info" "am_wasm_s_sticky"))))
 
 ;; Verify the compiled object and its exact hidden symbols. The memory leaf uses Wasm instructions.
-(def- audit ((tmp str) (target str) (mach i64) (mem bool)) -> i64 (!exec !fs-ro !io)
+(def- audit ((tmp str) (target str) (mach i64) (mem bool)) -> i64 (!exec !fs !fs-ro !io)
   (let* ((stem (if mem "am_wasm_memory_s" "am_wasm_exports_s"))
          (obj (cat tmp "/" stem "-" target ".o"))
          (mir (cat obj ".mir"))
          (wasm (= mach 0))
          (grow (if mem (list "--allow-wasm-grow") nil))
+         (src (cat tmp "/" stem "-" target ".als"))
+         (_ (write-file src (wasm-abi-source (cat (read-file "ext/touch/core/am_layouts.als") "\n"
+                                               (read-file "ext/touch/web/am_wasm_layouts.als") "\n"
+                                               (read-file (cat "ext/touch/web/" stem ".als"))))))
          (_ (command
               (append (list "build/alien" "--alien-s" "--hidden" "-Os" "--verify-ir" "--target" target
-                            "--file" (cat "ext/touch/web/" stem ".als") "--out-obj" obj)
+                            "--file" src "--out-obj" obj)
                       (append grow (if wasm nil (list "--emit-mir" mir))))))
          (_ (command
               (append (list "build/alien-ir-verify" "--strict-unpriv" "--target" target)
@@ -77,43 +83,57 @@
 ;; Each fault edits one source site and still has to pass the normal compilation and Wasm audits.
 (def- mutations () -> (list (tuple str str i64 str str))
   (list
-    (vec "wrong effects rejection" "release" 0 "(return -17)" "(return -1)")
-    (vec "truncated commit token" "release" 0 "(!= x (ptr-load-u64 a 24406))"
-         "(!= (if (= op 2) (bit-and (bit-xor x (ptr-load-u64 a 24406)) 4294967295) (bit-xor x (ptr-load-u64 a 24406))) 0)")
+    (vec "wrong effects rejection" "release" 0 "(return @AM_ERR_EFFECTS_PENDING@)" "(return @AM_ERR_INVALID@)")
+    (let ((token "(ptr-load-u64 a (shr (+ (offsetof AmApp turn) (offsetof AmTurn token)) 3))"))
+      (vec "truncated commit token" "release" 0 (cat "(!= x " token ")")
+           (cat "(!= (if (= op 2) (bit-and (bit-xor x " token ") 4294967295) (bit-xor x " token ")) 0)")))
     (vec "wrapping delta length" "dev" 0 "(u> (+ x y) events)" "(u> (bit-and (+ x y) 4294967295) events)")
     (vec "wrong pending flags" "release" 0 "(shl (- 3 rc) 32)" "(shl (- 4 rc) 32)")
-    (vec "exclusive list maximum" "release" 0 "(u<= count 4096)" "(u< count 4096)")
+    (vec "exclusive list maximum" "release" 0 "(u<= count (countof AmWasmVarListStorage heights))"
+         "(u< count (countof AmWasmVarListStorage heights))")
     (vec "wrong handle generation shift" "release" 0 "(shl gen 16)" "(shl gen 15)")
-    (vec "stale tape event accepted" "dev" 0 "(or (= n 0) (!= token (ptr-load-u64 tape 24644)))" "(= n 0)")
+    (vec "stale tape event accepted" "dev" 0
+         "(or (= n 0) (!= token (ptr-load-u64 tape (shr (offsetof AmWasmDevTape pending_token) 3))))" "(= n 0)")
     (vec "exclusive AOT capability maximum" "aot" 0 "(u> cap 4294967295)" "(u> cap 4294967294)")
-    (vec "stale region reuse" "release" 1 "(>= at end)" "(< at end)")
+    (vec "stale region reuse" "release" 1 "(u>= at end)" "(u< at end)")
     (vec "random seed dropped" "release" 0 "(shl (bit-xor random (shr random 32)) 32)" "0")
     (vec "random seed cut to its low half" "release" 0 "(shl (bit-xor random (shr random 32)) 32)" "(shl random 32)")
-    (vec "step reads bytecode buffer" "release" 2 "am_app_step(app, input(AM_WASM_BUF_AMEV)"
-         "am_app_step(app, input(AM_WASM_BUF_BC)")
-    (vec "wrong measure reply buffer" "release" 2 "am_app_provide_measures(app, token, input(AM_WASM_BUF_AMMR)"
-         "am_app_provide_measures(app, token, input(AM_WASM_BUF_AMEV)")
-    (vec "wrong delta output buffer" "dev" 2 "rc, 0, buf.ptrs[AM_WASM_BUF_BC], len"
-         "rc, 0, buf.ptrs[AM_WASM_BUF_AMEV], len")
-    (vec "wrong animation slot passed to encoder" "release" 2 "am_wasm_s_handle(h & 0xFFFF, h >> 16)"
-         "am_wasm_s_handle(0, h >> 16)")
-    (vec "shifted window overscan" "release" 2 "viewport_h_q4, overscan, win" "viewport_h_q4, overscan + 1U, win")
+    (vec "step reads bytecode buffer" "release" 2 "(c-step (static-get appw) (call-leaf am_wasm_b_input 1)"
+         "(c-step (static-get appw) (call-leaf am_wasm_b_input 0)")
+    (vec "wrong measure reply buffer" "release" 2 "(c-measures (static-get appw) token (call-leaf am_wasm_b_input 2)"
+         "(c-measures (static-get appw) token (call-leaf am_wasm_b_input 1)")
+    (vec "wrong delta output buffer" "dev" 5 "(b-output rc 0 (b-input 0) (load-u32 scratch 0)"
+         "(b-output rc 0 (b-input 1) (load-u32 scratch 0)")
+    (vec "wrong animation slot passed to encoder" "release" 4 "(s-handle (bit-and h 65535) (shr h 16))"
+         "(s-handle 0 (shr h 16))")
+    (vec "shifted window overscan" "release" 4 "y vp overscan" "y vp (+ overscan 1)")
     (vec "measures admitted during patch" "release" 0 "0xf78a428885c4105" "0xf78a428885c4305")
     (vec "delta admitted without code" "dev" 0 "0xf78a428885c4105" "0xf78a628885c4105")
     (vec "stream feed denied during patch" "release" 0 "0xf78a428885c4105" "0x778a428885c4105")
-    (vec "abort reason three passed to core" "release" 0 "(u> (- y 1) 1)" "(u> (- y 1) 2)")
+    (vec "abort reason three passed to core" "release" 0 "(- @AM_ABORT_HOST_RESET@ @AM_ABORT_VALIDATION@)" "2")
     (vec "step rejects exact capacity" "dev" 0 "(or (u> x events) (and (= op 11)" "(or (if (= op 0) (u>= x events) (u> x events)) (and (= op 11)")
     (vec "step accepts one byte past capacity" "dev" 0 "(or (u> x events) (and (= op 11)" "(or (if (= op 0) (u> x (+ events 1)) (u> x events)) (and (= op 11)")
-    (vec "live reload runs plain reload" "dev" 2
-         "reload_turn(bc_len, vp_len, true, flags)" "reload_turn(bc_len, vp_len, false, flags)")
+    (vec "live reload runs plain reload" "dev" 5 "(call-leaf reload n vn 1 flags)" "(call-leaf reload n vn 0 flags)")
     (vec "delta rejects exact capacity" "dev" 0 "(u> (+ x y) events)" "(u>= (+ x y) events)")
     (vec "delta accepts one byte past capacity" "dev" 0 "(u> (+ x y) events)" "(u> (+ x y) (+ 1 events))")
-    (vec "measure-pending turn omitted from tape" "dev" 0 "(and (!= rc 1) (!= rc 2))" "(!= rc 2)")
-    (vec "tape rejects exact capacity" "dev" 0 "(u> n 65536)" "(u>= n 65536)")
-    (vec "tape accepts one byte past capacity" "dev" 0 "(u> n 65536)" "(u> n 65537)")
-    (vec "wrong render-row metadata selector" "aot" 3 "am_aot_app_meta(4U)" "am_aot_app_meta(2U)")
-    (vec "swapped AOT capability and row values" "aot" 3 "(int64_t)cap, (int64_t)rrow"
-         "(int64_t)rrow, (int64_t)cap")))
+    (vec "measure-pending turn omitted from tape" "dev" 0
+         "(and (!= rc @AM_STATUS_MEASURE_PENDING@) (!= rc @AM_STATUS_PATCH_PENDING@))" "(!= rc @AM_STATUS_PATCH_PENDING@)")
+    (vec "tape rejects exact capacity" "dev" 0 "(u> n @AM_DEV_TAPE_BUF_BYTES@)" "(u>= n @AM_DEV_TAPE_BUF_BYTES@)")
+    (vec "tape accepts one byte past capacity" "dev" 0 "(u> n @AM_DEV_TAPE_BUF_BYTES@)" "(u> n (+ @AM_DEV_TAPE_BUF_BYTES@ 1))")
+    (vec "wrong render-row metadata selector" "aot" 3 "(call-leaf app-meta 4)" "(call-leaf app-meta 2)")
+    (vec "swapped AOT capability and row values" "aot" 3 "off n cap row))" "off n row cap))")
+    (vec "signed high region" "release" 1 "(u>= at end)" "(>= (sar (shl at 32) 32) end)")
+    (vec "lost high handle bit" "release" 4 "(s-handle (bit-and h 65535) (shr h 16))"
+         "(bit-and (s-handle (bit-and h 65535) (shr h 16)) 2147483647)")
+    (vec "noncanonical cancel boolean" "release" 4 "(return (anim-cancel (static-addr anim) (len anim) p))"
+         "(return (* 2 (anim-cancel (static-addr anim) (len anim) p)))")
+    (vec "dead instance exposes capacity" "release" 2 "(return (s-buffer (static-get appw) (static-addr buf) k 1))"
+         "(return (if (= (static-get appw) 0) 6168 (s-buffer (static-get appw) (static-addr buf) k 1)))")
+    (vec "reentrant metadata denied" "aot" 3 "(static-buf vt AmAotVTable :align 8)"
+         "(static-buf vt AmAotVTable :align 8)\n(static-u32 active 0)")
+    (vec "trap leaves stale output" "aot" 3 "(b-admit 6 0 0)" "(if (= (b-app) 0) -1 0)")
+    (vec "step publishes status before app callback" "aot" 2 "(set! rc (c-step"
+         "(put-i32! out (offsetof AmWasmOut status) -123)\n        (set! rc (c-step")))
 
 ;; Prefix the staged source names for one copy command.
 (def- source-paths ((dir str) (names (vec str)) (i i64)) -> (list str)
@@ -137,7 +157,12 @@
          (site (string-find original text 0)))
     (if (or (< site 0) (>= (string-find original text (+ site (len text))) 0))
       (error (cat "Expected exactly one mutation site: " (at m 0))) nil)
-    (write-file file (s/replace-all original text (at m 4)))
+    (let ((mutated (s/replace-all original text (at m 4))))
+      (write-file file (if (equal (at m 0) "reentrant metadata denied")
+        (s/replace-all (s/replace-all mutated "(let ((off i64 (call-leaf app-meta 0))"
+                                     "(if (!= (static-get active) 0) (return -21))\n    (static-set! active 1)\n    (let ((off i64 (call-leaf app-meta 0))")
+                       "(set! rc (s-aot" "(static-set! active 0)\n      (set! rc (s-aot")
+        mutated)))
     ;; The three correct engines above are built as shipped. A faulty one needs no size search.
     (let* ((build (build-one path out (at m 1) (list "--test-no-search")))
            (_ (write-file file original)))
@@ -147,6 +172,10 @@
                   ((s/starts-with (at m 0) "random seed ") (trace/seeds node (cat out "/alien_touch_vm.wasm") (car bc)))
                   ((equal (at m 0) "step reads bytecode buffer") (trace/probe node out normal (car bc) nil))
                   ((equal (at m 0) "wrong measure reply buffer") (trace/probe node out normal (car bc) t))
+                  ((or (equal (at m 0) "signed high region") (equal (at m 0) "lost high handle bit")
+                       (equal (at m 0) "noncanonical cancel boolean") (equal (at m 0) "reentrant metadata denied")
+                       (equal (at m 0) "trap leaves stale output") (equal (at m 0) "step publishes status before app callback"))
+                   (trace/boundaries node out (at m 1)))
                   (t (trace/run node out bc (at m 1) "")))))
         (if (= rc 42)
           (progn (print (cat "[OK] mutation detected: " (at m 0))) 0)
@@ -193,7 +222,9 @@
       (let* ((bc (fixtures tmp))
              (check (lambda ((mode str)) -> i64
                       (let ((rc (trace/run node out bc mode ref)))
-                        (if (= rc 0) 0 (error (cat "Wasm trace differed: " mode))))))
+                        (if (and (= rc 0) (= (trace/boundaries node out mode) 0)
+                                 (or (not (equal mode "aot")) (= (trace/reentrant-turn node out) 0))) 0
+                          (error (cat "Wasm trace differed: " mode))))))
              (_ (if (= (trace/seeds node (cat out "/alien_touch_vm.wasm") (car bc)) 0) 0 (error "Wasm text hash ignores its seed")))
              (_ (check "release")) (_ (check "dev")) (_ (check "aot"))
              (path (mutation-tree (or (sh/cwd) ".") (cat tmp "/variants"))))

@@ -8,5 +8,3 @@
 (def am_wasm_b_mode () -> i64 (return 1))
 (def am_wasm_b_aux_init ((pages i64)) -> i64 (return (b-vm-init pages)))
 (def am_wasm_b_aux_destroy () -> i64 (return (b-vm-destroy)))
-(def am_wasm_b_tape_stage ((rc i64) (ev i64) (n i64)) -> i64 (return 0))
-(def am_wasm_b_tape_commit ((token i64)) -> i64 (return 0))

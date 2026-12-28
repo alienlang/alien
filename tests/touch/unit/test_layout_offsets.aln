@@ -6,14 +6,22 @@
 
 (import sh :as sh)
 (import str :as s)
+(import touch.wasm_abi :only (wasm-abi-rows))
 
 ;; Independent inventory: deleting a whole layout must not shrink the test.
 (def- records () -> (list str)
   (list "amobjhdr" "ampairobj" "amarena" "amexecctx" "amaotvtable" "amevhdr" "amevrec"
         "amasyncreceipt" "amtextrevreceipt" "amscrollackreceipt" "ampatchenvelope" "ammeasureenvelope"
         "amslabconfig" "ammentry" "ammreq" "amasyncslot" "amviewport" "amstagedscroll"
-        "amstagedsv" "amstagededit" "amtnode" "amefwriter" "ampw" "ambcheader" "amcodeslot" "amturn" "amappstats"
-        "amapp" "amdevtape" "amlivereloadreport" "amtapereplayreport" "amreloadauth" "ambpop"))
+        "amstagedsv" "amstagededit" "amtnode" "amefwriter" "ampw" "ambcheader" "amcodeslot" "amturn" "amappstats" "amapp"
+        "amdevtape" "amlivereloadreport" "amtapereplayreport" "amreloadauth" "amambpstreamreader" "amambshostgate"
+        "amvarlist" "amvarlistwindow" "amanimengine" "amanimout" "amspringconfig" "amprimsection" "amprimpinned"
+        "ambpop"))
+
+;; Force inclusion of the C headers that own the bridge records and constants.
+(def- web-headers () -> (list str)
+  (list "-include" "ext/touch/core/am_ambp_stream.h" "-include" "ext/touch/core/am_anim.h"
+        "-include" "ext/touch/core/am_layout_v2.h" "-include" "ext/touch/core/am_primitives.h"))
 
 ;; Take the text between a key and the next delimiter, or empty when absent.
 (def- part ((line str) (key str) (end str)) -> str
@@ -68,26 +76,130 @@
                                      "-o" "-") flags (list header)) "")))
     (if (= (at r 0) 0) (at r 1) (progn (print-err (at r 2)) ""))))
 
-;; Parse a dump with the same inventory for the original and emitted headers.
-(def- read-dump ((text str)) -> (map str i64)
-  (let ((lines (s/split-lines text))) (layout lines (scopes lines (records) (map)) (map))))
+;; These declarations are absent from the C headers in both release variants.
+(def- dev-record? ((name str)) -> bool
+  (member name '("amdevtape" "amlivereloadreport" "amtapereplayreport" "amreloadauth")))
+
+;; Drop development-only records from the expected release inventory.
+(def- release-records ((xs (list str))) -> (list str)
+  (cond ((null xs) nil)
+        ((dev-record? (car xs)) (release-records (cdr xs)))
+        (t (cons (car xs) (release-records (cdr xs))))))
+
+;; The C side always scans all names, so unexpectedly present release records fail too.
+(def- read-dump ((text str) (wanted (list str))) -> (map str i64)
+  (let ((lines (s/split-lines text))) (layout lines (scopes lines wanted (map)) (map))))
 
 ;; Fail even when both dumps are empty or omit the same record.
 (def- complete? ((xs (list str)) (m (map str i64))) -> bool
   (or (null xs) (and (> (get-or m (cat (car xs) ".size") -1) 0) (complete? (cdr xs) m))))
 
-;; Compile the ABI header, then compare it with the real C header on one target.
-(def- check-target ((dir str) (clang str) (ct str) (atgt str) (flags (list str))) -> i64 (!exec !io)
+;; Read enum facts from the same Clang dump as the layout.
+(def- enum-values ((lines (list str)) (out (map str i64))) -> (map str i64)
+  (if (null lines) out
+    (let ((line (car lines)))
+      (enum-values (cdr lines)
+        (if (s/contains line "!DIEnumerator(")
+          (put out (part line "name: \"" "\"") (number line ", value: " -999999999)) out)))))
+
+;; Preprocess the requested macro tokens, not generated C. Check the unsigned
+;; and signed decimal forms, plus the parenthesized shift used by the Q4 limit.
+(def- macro-number ((text str)) -> (? i64)
+  (let ((end (s/trim text)))
+    (cond ((s/ends-with end "LL") (s/parse-int-strict (sub end 0 (- (len end) 2))))
+          ((s/ends-with end "U") (s/parse-int-strict (sub end 0 (- (len end) 1))))
+          ((and (s/starts-with end "(") (s/ends-with end ")"))
+           (let* ((base (macro-number (part end "(" " << ")))
+                  (shift (s/parse-int-strict (part end " << " ")"))))
+             (if (and base shift (>= shift 0) (< shift 63)) (fxshl base shift) nil)))
+          (t (s/parse-int-strict end)))))
+
+;; Mark each query so preprocessing unrelated declarations cannot supply a value.
+(def- macro-queries ((rows (list (tuple str i64)))) -> str
+  (if (null rows) ""
+    (cat "WASM_ABI_" (at (car rows) 0) " " (at (car rows) 0) "\n" (macro-queries (cdr rows)))))
+
+;; Accept each pinned value from an enum or an expanded macro; absence is a failure.
+(def- check-values ((rows (list (tuple str i64))) (enums (map str i64)) (pp str)) -> i64 !io
+  (if (null rows) 0
+    (let* ((row (car rows)) (name (at row 0)) (key (cat "\nWASM_ABI_" name " "))
+           (text (part pp key "\n")) (actual (if (equal text name) (get enums name) (macro-number text))))
+      (+ (if (equal actual (at row 1)) 0
+           (progn (print (cat "[FAIL] " name ": expected " (str (at row 1)) ", got " (str actual))) 1))
+         (check-values (cdr rows) enums pp)))))
+
+;; The C tape limit is private to development builds.
+(def- release-values ((xs (list (tuple str i64)))) -> (list (tuple str i64))
+  (cond ((null xs) nil)
+        ((equal (at (car xs) 0) "AM_DEV_TAPE_BUF_BYTES") (release-values (cdr xs)))
+        (t (cons (car xs) (release-values (cdr xs))))))
+
+;; Compare the facts in the exact profile/VM/AOT preprocessor configuration.
+(def- check-constants ((clang str) (ct str) (flags (list str)) (dump str)) -> i64 (!exec !io)
+  (let* ((rows (if (member "-DALIEN_TOUCH_RELEASE" flags)
+                 (release-values (wasm-abi-rows))
+                 (wasm-abi-rows)))
+         (r (sh/exec-cmd (append (list clang (cat "--target=" ct) "-ffreestanding" "-x" "c" "-E" "-P")
+                                flags (list "-")) (macro-queries rows))))
+    (if (not (= (at r 0) 0)) (progn (print-err (at r 2)) 1)
+      (check-values rows (enum-values (s/split-lines dump) (map)) (cat "\n" (at r 1) "\n")))))
+
+;; The policy combines adjacent scalars into Wasm i64 loads and uses one
+;; publication path for both envelopes. Check the packing assumptions too.
+(def- packed-bridge? ((m (map str i64)) (release bool)) -> bool
+  (let ((off (lambda ((field str)) -> i64 (get-or m (cat field ".offset") -1))))
+    (and (= (fxmod (off "amapp.turn_state") 64) 0) (= (fxmod (off "amapp.code_active") 64) 0)
+         (= (fxmod (off "amapp.has_tree") 64) 0)
+         (= (fxmod (off "amapp.mcache_env_gen") 64) 0)
+         (= (+ (off "amapp.mcache_env_gen") 32) (off "amapp.mcache_seed"))
+         (= (fxmod (+ (off "amapp.code") (off "amcodeslot.loaded")) 64) 0)
+         (= (fxmod (get-or m "amcodeslot.size" -1) 64) 0)
+         (or release (= (fxmod (off "amdevtape.has_ckpt") 32) 0))
+         (= (off "ampatchenvelope.pending_token") (off "ammeasureenvelope.pending_token"))
+         (= (off "ampatchenvelope.code_epoch") (off "ammeasureenvelope.measure_env_gen"))
+         (= (off "ampatchenvelope.patch_bytes") (off "ammeasureenvelope.ammq_bytes"))
+         (= (+ (off "ampatchenvelope.code_epoch") 32) (off "ampatchenvelope.measure_env_gen"))
+         (= (off "ampatchenvelope.measure_env_gen") (off "ammeasureenvelope.round"))
+         (= (+ (off "ampatchenvelope.patch_bytes") 32) (off "ampatchenvelope.patch_len"))
+         (= (off "ampatchenvelope.patch_len") (off "ammeasureenvelope.ammq_len")))))
+
+;; The byte offsets that lib/touch/aot_wasm32.aln and its stubs write into every compiled app module.
+(def- app-offsets () -> (list (tuple str i64))
+  (list (vec "amexecctx.arena" 4) (vec "amexecctx.spaces" 8) (vec "amexecctx.nspaces" 40) (vec "amexecctx.depth" 44)
+        (vec "amexecctx.fuel" 48) (vec "amexecctx.work" 56) (vec "amexecctx.cap_mask" 64) (vec "amexecctx.trap" 68)
+        (vec "amarena.base" 0) (vec "amarena.cap" 4) (vec "amarena.used" 8) (vec "amarena.arena_id" 12)
+        (vec "amobjhdr.kind_tag" 0) (vec "amobjhdr.arena_id" 1) (vec "amobjhdr.flags" 2) (vec "amobjhdr.payload_len" 4)))
+(def- app-abi? ((xs (list (tuple str i64))) (m (map str i64))) -> bool
+  (or (null xs) (and (= (get-or m (cat (at (car xs) 0) ".offset") -1) (* 8 (at (car xs) 1))) (app-abi? (cdr xs) m))))
+
+;; Compile the ABI header, then compare it with the real C headers on one target.
+(def- check-target ((dir str) (clang str) (label str) (ct str) (atgt str) (flags (list str))) -> i64 (!exec !io)
   (let* ((header (cat dir "/layouts.h"))
          (r (sh/exec-cmd (list "build/alien" "--alien-s" "--target" atgt "--file" (cat dir "/layouts.als")
                               "--emit-struct-defs" "--emit-header" header "--out-obj" (cat dir "/layouts.o")) "")))
     (if (not (= (at r 0) 0)) (progn (print-err (cat "[FAIL] " atgt ": " (at r 2))) 1)
-      (let* ((c (read-dump (clang-dump clang ct "ext/touch/core/am_runtime.h" flags)))
-             (alien (read-dump (clang-dump clang ct header nil))))
-        (if (not (and (complete? (records) c) (complete? (records) alien)))
-          (progn (print (cat "[FAIL] " ct ": a dump is empty or missing an engine record")) 1)
-          (let ((bad (+ (compare "C" (map-keys c) c alien 0) (compare "Alien-S" (map-keys alien) alien c 0))))
-            (progn (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") ct ": " (str (map-len c)) " layout checks")) bad)))))))
+      (let* ((c-flags (append flags (web-headers)))
+             (dump (clang-dump clang ct "ext/touch/core/am_runtime.h" c-flags))
+             (release (member "-DALIEN_TOUCH_RELEASE" flags))
+             (wanted (if release (release-records (records)) (records)))
+             (c (read-dump dump (records))) (alien (read-dump (clang-dump clang ct header nil) wanted))
+             (web (equal atgt "wasm32-none")))
+        (if (not (and (complete? wanted c) (complete? wanted alien)))
+          (progn (print (cat "[FAIL] " label ": a dump is empty or missing an engine record")) 1)
+          (let ((bad (+ (compare "C" (map-keys c) c alien 0) (compare "Alien-S" (map-keys alien) alien c 0)
+                        (if web (+ (check-constants clang ct c-flags dump)
+                                   (if (packed-bridge? c release) 0
+                                     (progn (print "[FAIL] packed Wasm bridge field relationship changed") 1))
+                                   (if (app-abi? (app-offsets) c) 0
+                                     (progn (print "[FAIL] offsets in compiled Wasm32 app modules changed") 1))) 0))))
+            (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") label ": " (str (map-len c)) " layout checks"
+                        (if web (cat ", " (str (- (len (wasm-abi-rows)) (if release 1 0))) " constant checks") "")))
+            bad))))))
+
+;; All web modes share a target but must each match their own C preprocessor flags.
+(def- check-web ((dir str) (clang str) (mode str) (flags (list str))) -> i64 (!exec !io)
+  (check-target dir clang (cat "wasm32 " mode) "wasm32" "wasm32-none"
+    (append (list "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS") flags)))
 
 ;; Emit the shared declarations verbatim, and AmBpOp from the core leaf, which fills one in and is built without them.
 ;; Their abi_pad fields are the C ones named _pad.
@@ -97,13 +209,16 @@
     (progn
       (write-file (cat dir "/layouts.als") (cat src "\n(struct-layout AmBpOp " op
                                                 "\n(def engine_layout_probe () -> i64 (return (sizeof AmApp)))\n"))
-      (if (= 0 (+ (check-target dir clang "x86_64-linux-gnu" "x86-64-linux" nil)
-                  (check-target dir clang "aarch64-linux-gnu" "aarch64-linux" (list "-DAM_NO_HOST_ALLOC"))
-                  (check-target dir clang "aarch64-linux-android28" "aarch64-linux-android" (list "-DAM_NO_HOST_ALLOC"))
-                  (check-target dir clang "x86_64-linux-android28" "x86-64-linux-android" (list "-DAM_NO_HOST_ALLOC"))
-                  (check-target dir clang "arm64-apple-ios17.0" "aarch64-apple-ios" (list "-DAM_NO_HOST_ALLOC"))
-                  (check-target dir clang "arm64-apple-ios17.0-simulator" "aarch64-apple-ios-sim" (list "-DAM_NO_HOST_ALLOC"))
-                  (check-target dir clang "wasm32" "wasm32-none" (list "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES")))) 0 1))))
+      (let ((freestanding (list "-DAM_NO_HOST_ALLOC")))
+        (if (= 0 (+ (check-target dir clang "x86-64 Linux" "x86_64-linux-gnu" "x86-64-linux" nil)
+                    (check-target dir clang "AArch64 Linux" "aarch64-linux-gnu" "aarch64-linux" freestanding)
+                    (check-target dir clang "AArch64 Android" "aarch64-linux-android28" "aarch64-linux-android" freestanding)
+                    (check-target dir clang "x86-64 Android" "x86_64-linux-android28" "x86-64-linux-android" freestanding)
+                    (check-target dir clang "arm64 iOS" "arm64-apple-ios17.0" "aarch64-apple-ios" freestanding)
+                    (check-target dir clang "arm64 iOS simulator" "arm64-apple-ios17.0-simulator" "aarch64-apple-ios-sim" freestanding)
+                    (check-web dir clang "dev VM" nil)
+                    (check-web dir clang "release VM" (list "-DALIEN_TOUCH_RELEASE"))
+                    (check-web dir clang "AOT core" (list "-DALIEN_TOUCH_RELEASE" "-DAM_WASM_AOT_ONLY")))) 0 1)))))
 
 ;; No Android 32-bit target reaches this code: the SDK requires a 64-bit ABI.
 (def xa-cli-main () -> i64 (!exec !io !fs !fs-ro !try)

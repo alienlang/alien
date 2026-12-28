@@ -120,3 +120,27 @@
 (struct-layout AmTapeReplayReport (turns_replayed u32) (failed_turn_idx i32) (reload AmLiveReloadReport))
 
 (struct-layout AmReloadAuth (key (array u8 32)) (nonce_h (array u8 16)) (last_reload_seq u64) (challenge_open u8))
+
+(struct-layout AmAmbpStreamReader (dst (ptr u8 mut)) (dst_cap u32) (dst_used u32) (view_epoch u32) (frame_seq u32)
+  (total_ops u32) (expected_idx u16) (total_chunks u16) (started u8) (complete u8) (aborted u8) (full_reset u8))
+
+(struct-layout AmAmbsHostGate (reader AmAmbpStreamReader) (dst (ptr u8 mut)) (dst_cap u32) (applied_epoch u32)
+  (applied_seq u32) (inflight_epoch u32) (inflight_seq u32) (has_applied u8) (has_inflight u8) (chunk0_full_reset u8)
+  (abi_pad u8))
+
+(struct-layout AmVarList (heights (ptr i32 mut)) (bit (ptr i64 mut)) (cap u32) (count u32))
+
+(struct-layout AmVarListWindow (first_idx u32) (end_idx u32) (window_origin_y_q4 i64) (content_h_q4 i64)
+  (max_scroll_q4 i64) (clamped_scroll_q4 i64))
+
+;; The compiler has no array-of-arrays field type. C's 64 rows of 14 u64s are contiguous.
+(struct-layout AmAnimEngine (active_mask u64) (total_ticks u64) (next_gen u32) (active_count u32)
+  (slots (array u64 896)))
+
+(struct-layout AmAnimOut (node_id u32) (prop_kind u8) (value_format u8) (settled u8) (slot_index u8) (value i32))
+
+(struct-layout AmSpringConfig (stiffness f64) (damping f64) (mass f64) (pos_eps f64) (vel_eps f64))
+
+(struct-layout AmPrimSection (id i64) (top i64) (height i64))
+
+(struct-layout AmPrimPinned (id i64) (y i64))

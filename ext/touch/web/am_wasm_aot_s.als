@@ -2,7 +2,7 @@
 ;;; dead-strips the bytecode verifier and interpreter, and this module supplies the app
 ;;; module's rodata, its argument stack and registration beside the shared turn ABI.
 ;;;
-;;; The vtable is 48 wasm32 bytes. The app's own functions arrive as app.init,
+;;; The app's own functions arrive as app.init,
 ;;; app.update, app.view and app.render_row imports that the engine declares, so only
 ;;; app.meta is named here. lib/touch/aot_wasm32.aln emits the matching app module and
 ;;; pins the AmExecCtx and AmArena offsets both sides read.
@@ -10,7 +10,7 @@
 (static-buf rodata 65536 :align 8)
 ;; Headroom for one root call plus 64 nested calls of 48 arguments and guard slots.
 (static-buf argstack 32768 :align 8)
-(static-buf vt 48 :align 8)
+(static-buf vt AmAotVTable :align 8)
 
 (extern-c b-app () -> i64 "am_wasm_b_app")
 (extern-c b-admit ((op i64) (x i64) (y i64)) -> i64 "am_wasm_b_admit")
@@ -27,12 +27,10 @@
 (def am_wasm_b_mode () -> i64 (return 2))
 (def am_wasm_b_aux_init ((pages i64)) -> i64 (return 0))
 (def am_wasm_b_aux_destroy () -> i64 (return 0))
-(def am_wasm_b_tape_stage ((rc i64) (ev i64) (n i64)) -> i64 (return 0))
-(def am_wasm_b_tape_commit ((token i64)) -> i64 (return 0))
 
 ;; Where the host stages the app's constants, and where its calls keep their arguments.
 (def am_wasm_rodata_base () -> u32 (return (static-addr rodata)))
-(def am_wasm_rodata_cap () -> u32 (return 65536))
+(def am_wasm_rodata_cap () -> u32 (return (len rodata)))
 (def am_wasm_argstack_base () -> u32 (return (static-addr argstack)))
 
 ;; Register the app module after the policy validates its metadata at full width, so a

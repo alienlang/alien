@@ -2,12 +2,11 @@
 ;;; release build links am_wasm_release_s.als instead, so none of this code or the
 ;;; engine's reload path reaches a shipped module.
 ;;;
-;;; The tape record is 262704 wasm32 bytes in a lazy region. Its checkpoint and turns
-;;; come first, then the staged event's token at 197152, its length at 197160 and the
-;;; 65536 staged bytes themselves. am_wasm_exports_s.als pins the fields the policy
-;;; reads inside the checkpoint.
+;;; AmWasmDevTape keeps the engine checkpoint and the bridge's staged event in one lazy region.
 
-(static-buf rep 24 :align 8)
+(static-buf patch AmPatchEnvelope :align 8)
+(static-buf meas AmMeasureEnvelope :align 8)
+(static-buf rep AmTapeReplayReport :align 8)
 (static-buf scratch 8 :align 8)
 (static-u32 tape 0)
 (static-u32 tape-region 0)
@@ -15,13 +14,11 @@
 
 (extern-c b-app () -> i64 "am_wasm_b_app")
 (extern-c b-out () -> i64 "am_wasm_b_out")
-(extern-c b-patch () -> i64 "am_wasm_b_patch")
-(extern-c b-meas () -> i64 "am_wasm_b_meas")
 (extern-c b-input ((k i64)) -> i64 "am_wasm_b_input")
 (extern-c b-cap ((k i64)) -> i64 "am_wasm_b_cap")
 (extern-c b-admit ((op i64) (x i64) (y i64)) -> i64 "am_wasm_b_admit")
 (extern-c b-finish ((rc i64)) -> i64 "am_wasm_b_finish")
-(extern-c b-pending ((rc i64) (p i64) (m i64)) -> i64 "am_wasm_b_pending")
+(extern-c s-pending ((o u32) (rc i64) (p u32) (m u32)) -> i64 "am_wasm_s_pending")
 (extern-c b-output ((rc i64) (flags i64) (addr i64) (n i64) (m0 i64) (m1 i64)) -> i64
   "am_wasm_b_output")
 (extern-c b-clear ((addr i64) (n i64)) -> i64 "am_wasm_b_clear")
@@ -31,7 +28,7 @@
 
 (extern-c s-region ((slot u32) (end i64) (pages i64)) -> i64 "am_wasm_s_region")
 (extern-c s-replay ((o u32) (rc i64) (r u32)) -> i64 "am_wasm_s_replay")
-(extern-c s-tape-stage ((tape u32) (w u32) (rec i64) (rc i64) (n i64) (p u32) (m u32)) -> i64
+(extern-c s-tape-stage ((tape u32) (w u32) (rec i64) (rc i64) (p (ptr i64)) (m (ptr i64)) (n i64)) -> i64
   "am_wasm_s_tape_stage")
 (extern-c s-tape-commit ((tape u32) (w u32) (rec i64) (token i64)) -> i64 "am_wasm_s_tape_commit")
 (extern-c s-tape-info ((tape u32) (count i64)) -> i64 "am_wasm_s_tape_info")
@@ -60,18 +57,17 @@
 
 ;; Stage a pending turn's event while recording. An event the tape cannot hold stops
 ;; the recording, which the policy answers with a negative count.
-(def am_wasm_b_tape_stage ((rc i64) (ev i64) (n i64)) -> i64
-  (let ((k i64 (s-tape-stage (static-get tape) (static-get tape) (static-get recording)
-                             rc n (b-patch) (b-meas))))
+(def am_wasm_b_tape_stage ((rc i64) (ev i64) (n i64) (p (ptr i64) :borrowed) (m (ptr i64) :borrowed)) -> i64
+  (let ((k i64 (s-tape-stage (static-get tape) (static-get tape) (static-get recording) rc p m n)))
     (if (< k 0) (static-set! recording 0))
-    (if (> k 0) (c-memcpy (+ (static-get tape) 197164) ev k))
+    (if (> k 0) (c-memcpy (+ (static-get tape) (offsetof AmWasmDevTape pending)) ev k))
     (return 0)))
 
 ;; Record the staged event when its own token commits. A tape that refuses the turn
 ;; stops recording rather than replaying a gap later.
 (def am_wasm_b_tape_commit ((token i64)) -> i64
   (let ((n i64 (s-tape-commit (static-get tape) (static-get tape) (static-get recording) token)))
-    (if (and (!= n 0) (!= (c-record (static-get tape) (+ (static-get tape) 197164) n) 0))
+    (if (and (!= n 0) (!= (c-record (static-get tape) (+ (static-get tape) (offsetof AmWasmDevTape pending)) n) 0))
       (static-set! recording 0))
     (return 0)))
 
@@ -82,9 +78,9 @@
     (if (!= rc 0) (return rc))
     (let ((vp i64 (if (!= vn 0) (b-input 1) 0)))
       (set! rc (if (!= live 0)
-                 (c-reload-live (b-app) (b-input 0) n vp vn flags (b-patch) (b-meas) 0)
-                 (c-reload (b-app) (b-input 0) n vp vn (b-patch) (b-meas))))
-      (return (b-pending rc (b-patch) (b-meas))))))
+                 (c-reload-live (b-app) (b-input 0) n vp vn flags (static-addr patch) (static-addr meas) 0)
+                 (c-reload (b-app) (b-input 0) n vp vn (static-addr patch) (static-addr meas)))))
+      (return (s-pending (b-out) rc (static-addr patch) (static-addr meas)))))
 (def am_wasm_hot_reload ((n u32) (vn u32)) -> i32 (return (call-leaf reload n vn 0 0)))
 (def am_wasm_hot_reload_live ((n u32) (vn u32) (flags u32)) -> i32
   (return (call-leaf reload n vn 1 flags)))
@@ -109,8 +105,8 @@
     (if (!= rc 0) (return rc))
     (static-set! recording 0)
     (let ((tp i64 (s-region (static-addr tape-region) (b-tier-end) 5)))
-      (if (= tp 0) (return (b-finish -7)))
-      (b-clear tp 262704)
+      (if (= tp 0) (return (b-finish @AM_ERR_OOM@)))
+      (b-clear tp (sizeof AmWasmDevTape))
       (static-set! tape tp)
       (set! rc (c-checkpoint tp (b-app)))
       (static-set! recording (if (= rc 0) 1 0))
@@ -118,7 +114,7 @@
 
 ;; Stop recording. A staged turn only records while recording, so this drops it too.
 (def am_wasm_tape_stop () -> i32
-  (if (= (b-app) 0) (return -1))
+  (if (= (b-app) 0) (return @AM_ERR_INVALID@))
   (static-set! recording 0)
   (return 0))
 (def am_wasm_tape_count () -> u32 (return (s-tape-info (static-get tape) 1)))
@@ -128,10 +124,10 @@
 (def am_wasm_tape_replay_reload ((n u32) (flags u32)) -> i32
   (let ((rc i64 (b-admit 9 n (s-tape-info (static-get tape) 0))))
     (if (!= rc 0) (return rc))
-    (slice-memset! rep 0 0 24)
-    (put-i32! rep 4 -1)
-    (b-clear (+ (static-get tape) 197160) 4)
+    (slice-memset! rep 0 0 (sizeof AmTapeReplayReport))
+    (put-i32! rep (offsetof AmTapeReplayReport failed_turn_idx) -1)
+    (b-clear (+ (static-get tape) (offsetof AmWasmDevTape pending_len)) 4)
     (set! rc (c-replay (b-app) (static-get tape) (b-input 0) n flags
-                       (b-patch) (b-meas) (static-addr rep)))
+                       (static-addr patch) (static-addr meas) (static-addr rep)))
     (s-replay (b-out) rc (static-addr rep))
-    (return (b-pending rc (b-patch) (b-meas)))))
+    (return (s-pending (b-out) rc (static-addr patch) (static-addr meas)))))
