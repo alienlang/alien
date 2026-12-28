@@ -1,0 +1,246 @@
+;;; Checks what every part of the UIKit host builds on: attachment, the table, the registry, struct reads, later work, operations.
+
+(import probe_kit :as k)
+(import objc_rt :as o)
+(import objc_blocks :as ob)
+(import host_api :as h)
+
+(extern-c c-attach "am_uikit_host_attach" ((optional c-ptr)) -> i64)
+(extern-c c-slab "am_sdk_s_slab" ((i i64)) -> i64)
+(extern-c c-create "am_ios_host_create_with_config_profile" ((profile u32) (mask u32) (ops c-ptr) (ctx c-ptr) (cfg c-ptr)) -> c-ptr)
+(extern-c c-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
+(extern-c c-block-release "_Block_release" ((b c-ptr)) -> void)
+(extern-c try-create "am_host_try_create" ((b c-ptr) (kind c-ptr) (config c-ptr) (parent c-ptr) (emit c-ptr)) -> c-ptr)
+(extern-c try-update "am_host_try_update" ((b c-ptr) (view c-ptr) (config c-ptr)) -> i32)
+(extern-c try-destroy "am_host_try_destroy" ((b c-ptr) (view c-ptr)) -> i32)
+(extern-c try-effect "am_host_try_effect" ((b c-ptr) (id u32) (service c-ptr) (body c-ptr) (done c-ptr)) -> i32)
+
+;; ---- Attachment ----
+
+;; Every selector of AMUIKitHost.h that is always there, and those that UIKit or the host itself sends.
+(def- selectors () -> (vec str)
+  (vec "alienHost" "initWithPolicyMask:" "initWithPolicyMask:slabConfig:" "initWithProfile:policyMask:slabConfig:" "presentationEpoch"
+    "topPresentationTag" "topPresentationOverlay" "topPresentationSheet" "activeInstanceId" "dismissSheet:instance:epoch:depth:"
+    "registerAotModule:" "primaryScrollView" "startSpringForNodeId:propKind:valueFormat:from:velocity:to:stiffness:damping:"
+    "startHeroForNodeId:from:to:stiffness:damping:" "retargetSpring:to:" "cancelPhysicsAnimation:" "activePhysicsAnimations"
+    "registerNativeViewKind:create:update:destroy:" "registerNativeEffectService:handler:" "registerStandardNativeEffects"
+    "dispatchCommittedEffects" "setAllowedImageHosts:" "setAllowedDeepLinkHosts:" "handleDeepLinkURL:" "applyAmbsChunk:"
+    "varlistInitCount:defaultHeightQ4:" "varlistSetHeightAtIndex:heightQ4:anchorIndex:scrollYQ4:viewportHQ4:outDelta:outScrollQ4:"
+    "varlistWindowForScrollYQ4:viewportHQ4:overscan:outWindow:" "stickyHeaderForSections:count:scrollYQ4:outPinned:"
+    "pullStepState:event:dragQ4:" "sheetStepState:event:yQ4:velocityQ4:viewportHQ4:keyboardQ4:peekQ4:topQ4:dismiss:"
+    "swipeStepState:event:travelQ4:rowWidthQ4:actionWidthQ4:" "dealloc" "viewDidLoad" "viewDidAppear:" "viewDidLayoutSubviews"
+    "viewSafeAreaInsetsDidChange" "preferredStatusBarStyle" "contentSizeCategoryDidChange:" "keyboardWillChangeFrame:" "keyboardWillHide:"
+    "buttonTouchDown:" "buttonTouchUp:" "touchFired:" "controlChanged:" "scrollViewDidScroll:" "textFieldDidBeginEditing:" "dismissPresentation:"
+    "sendViewportRequestReset:"))
+(def- attached ((names (vec str)) (i i64)) -> i64 !ffi
+  (if (fx>= i (len names)) 0 (fx+ (k/check (cat "no method " (at names i)) (not (= (k/imp (at names i)) 0))) (attached names (fx+ i 1)))))
+(def- attachment () -> i64 !ffi
+  (k/total (list (attached (selectors) 0) (k/check "a second attach does nothing" (fx= (c-attach 0) 0))
+             (k/check "dev methods need their C functions" (and (= (k/imp "loadBytecodeData:") 0) (= (k/imp "startGestureTape") 0))))))
+
+;; ---- Table ----
+
+;; The object in a font weight or trait slot: the double keeps doubles and bits there.
+(def- text-of ((o int)) -> str !ffi (if (= o 0) "none" (or (ffi-read-cstr (ffi-read-ptr (k/addr o) 48) 4096) "")))
+;; The text of an NSString made from the first n bytes of a little-endian word.
+(def- string-of ((s int) (bytes0 int) (n i64)) -> str !ffi
+  (let* ((_w (ffi-write-i64 (k/area) 0 bytes0)) (r (h/string s (k/area) n)) (text (text-of r))) (k/release r) text))
+(def- table ((s int)) -> i64 !ffi
+  (let* ((m (h/table)) (red (h/color s -16776961)) (sends (k/sends)) (again (h/color m 4278190335)) (quiet (= (k/sends) sends)))
+    (k/total (list (k/check "a state starts with the table" (and (= (h/sel-set-alpha s) (h/sel-set-alpha m)) (= (h/class-uiview s) (o/cls "UIView"))))
+      (k/check "first and last names" (and (= (ffi-read-ptr (h/sel-alloc m) 0) (o/sel "alloc")) (= (h/sel-set-scroll-enabled m) (o/sel "setScrollEnabled:"))
+                                        (= (ffi-read-ptr (h/class-cadisplay-link m) 0) (o/cls "CADisplayLink")) (= (h/class-nsobject m) (o/cls "NSObject"))))
+      (k/check "constants" (and (f64= (ffi-read-f64 (h/weights m) 0) 0.1) (f64= (ffi-read-f64 (h/weights m) 40) 0.6) (= (ffi-read-i64 (h/trait-none m) 0) 64)
+                             (= (ffi-read-i64 (h/trait-none m) 72) 32768)))
+      (k/check "colors are kept" (and (= red again) quiet (not (= red 0)))) (k/check "another color" (not (= (h/color s 255) red)))
+      (k/check "two colors in one place" (let ((a (h/color s 287454020))) (not (= (h/color s 1144201745) a))))
+      ;; ab, nothing, a bad byte between a and b, and a byte order mark before ab.
+      (k/check "strings" (and (equal (string-of s 25185 2) "ab") (equal (string-of s 0 0) "") (equal (string-of s 6487905 3) "") (equal (string-of s 422546750447 5) "ab")))))))
+
+;; ---- Registry and children ----
+
+;; Scattered ids, so that some share a bucket.
+(def- id-of ((i i64)) -> i64 (fx+ 1 (mod (* (fx+ i 1) 40503077) 1048573)))
+
+(def- fill! ((s int) (i i64) (count i64)) -> i64 !ffi
+  (if (fx>= i count) i (progn (h/reserve s) (h/add s (h/node-new s (id-of i) 0 0)) (fill! s (fx+ i 1) count))))
+(def- found ((s int) (i i64) (count i64) (skip i64) (bad i64)) -> i64 !ffi
+  (if (fx>= i count) bad
+    (let* ((id (id-of i)) (x (h/find s id)) (gone (and (fx> skip 0) (fx= (mod i skip) 0))))
+      (found s (fx+ i 1) count skip (if (if gone (= x 0) (and (not (= x 0)) (= (h/node-id x) id))) bad (fx+ bad 1))))))
+(def- erase-some! ((s int) (i i64) (count i64) (step i64)) -> i64 !ffi
+  (if (fx>= i count) i (progn (h/erase s (id-of i)) (erase-some! s (fx+ i step) count step))))
+(def- walk ((s int) (from i64) (count i64)) -> i64 !ffi
+  (let ((k0 (h/next s from)))
+    (cond
+      ((fx< k0 0) count)
+      ((= (h/entry-node s k0) 0) -1)
+      (t (walk s (fx+ k0 1) (fx+ count 1))))))
+;; Holds every node 100 times more, with its address in the words at `held`, so that a registry that loses track shows a wrong node, not a freed one.
+(def- hold! ((s int) (held int) (i i64)) -> i64 !ffi
+  (if (fx= i 1000) i (let ((x (h/find s (id-of i)))) (h/put! (+ x (h/node-at 2)) (+ (h/node-refs x) 100)) (ffi-write-ptr held (fx* 8 i) x) (hold! s held (fx+ i 1)))))
+(def- let-go! ((held int) (i i64)) -> i64 !ffi
+  (if (fx= i 1000) i (let ((x (ffi-read-ptr held (fx* 8 i)))) (h/put! (+ x (h/node-at 2)) (- (h/node-refs x) 99)) (h/release-node x) (let-go! held (fx+ i 1)))))
+(def- registry ((s int)) -> i64 !ffi
+  (let* ((held (k/alloc 8000)) (_f (fill! s 0 1000)) (all (found s 0 1000 0 0)) (w (walk s 0 0)) (_h (hold! s held 0)) (_e (erase-some! s 0 1000 3))
+         (left (found s 0 1000 3 0)) (w2 (walk s 0 0)) (count (h/node-count s)) (none (and (fx= (h/erase s (id-of 0)) -1) (fx= (h/erase s 0) -1) (= (h/node-count s) count) (fx= (found s 0 1000 3 0) 0)))
+         (bad (k/total (list (k/check "finds 1000 nodes" (fx= all 0)) (k/check "walks 1000" (fx= w 1000)) (k/check "erases every third" (fx= left 0))
+                         (k/check "walks 666" (fx= w2 666)) (k/check "an id that is not there" none)))))
+    (if (fx= bad 0) (progn (let-go! held 0) (k/free held) (serials s)) bad)))
+(def- serials ((s int)) -> i64 !ffi
+  (let* ((b (id-of 1)) (a (h/find s b)) (serial (h/node-serial a)) (same (= (h/find-serial s b serial) a)) (_g (h/erase s b)) (_r (h/reserve s))
+         (_n (h/add s (h/node-new s b 0 0))) (stale (= (h/find-serial s b serial) 0)) (_c (h/clear s)))
+    (k/total (list (k/check "a serial names one node" (and same stale)) (k/check "clear" (and (fx= (walk s 0 0) 0) (= (h/find s (id-of 2)) 0)))))))
+
+;; A child that is destroyed before it is removed stays in its parent's list, as under ARC. A parent that goes leaves no address.
+(def- children ((s int)) -> i64 !ffi
+  (let* ((p (k/view-node s 1 1 "UIView")) (a (k/view-node s 2 0 "UIView")) (c (k/view-node s 3 0 "UIView")) (d0 (k/view-node s 4 0 "UIView")) (va (h/node-view a)))
+    (h/kid-insert p 0 a) (h/kid-insert p 0 c) (h/kid-insert p 1 d0) (h/put! (+ a (h/node-at 6)) p) (h/put! (+ c (h/node-at 6)) p) (h/put! (+ d0 (h/node-at 6)) p)
+    (let* ((order (and (= (h/kid p 0) c) (= (h/kid p 1) d0) (= (h/kid p 2) a) (fx= (h/kid-index p a) 2) (= (h/node-kid-count p) 3)))
+           (_e (h/erase s 2)) (kept (and (= (h/kid p 2) a) (= (h/node-view a) va) (= (h/node-id a) 2))) (_r (h/kid-remove p d0)) (after (and (= (h/node-kid-count p) 2) (= (h/kid p 1) a)))
+           (none (fx= (h/kid-remove p d0) -1)) (_p (h/erase s 1)) (free (= (h/node-parent c) 0)))
+      (k/total (list (k/check "order" order) (k/check "a destroyed child stays for its parent" kept) (k/check "removal" (and after none))
+        (k/check "a parent that goes is forgotten" (and free (= (h/node-id c) 3))) (many-kids s))))))
+(def- many-kids ((s int)) -> i64 !ffi
+  (let ((p (k/view-node s 20 1 "UIView")) (c (k/view-node s 21 0 "UIView")))
+    (add-kids! p c 0) (k/check "200 children" (and (= (h/node-kid-count p) 200) (= (h/kid p 199) c) (= (h/node-refs c) 201)))))
+(def- add-kids! ((p int) (c int) (i i64)) -> i64 !ffi (if (fx= i 200) i (progn (h/kid-insert p (fxshr i 1) c) (add-kids! p c (fx+ i 1)))))
+
+;; A chain of 3,000 nodes that go together, each held only by its parent.
+(def- chain! ((s int) (top int) (i i64)) -> int !ffi
+  (if (fx= i 3000) top (let ((p (h/node-new s (fx+ 100 i) 1 0))) (h/kid-insert p 0 top) (h/put! (+ top (h/node-at 6)) p) (h/release-node top) (chain! s p (fx+ i 1)))))
+(def- deep ((s int)) -> i64 !ffi
+  (let* ((v (k/new "UIView")) (leaf (h/node-new s 99 0 v)) (_r (k/release v)) (before (k/refs v)) (top (chain! s leaf 0)) (base (k/live)) (_f (h/release-node top)))
+    (k/check "a deep chain goes at once" (and (= before 1) (= (k/live) (- base 1))))))
+
+;; A record lets go of every object that its fields own.
+(def- fill-fields! ((p int) (n i64)) -> i64 !ffi
+  (if (fx= n 0) n (let ((x (k/new "UIView"))) (ffi-write-ptr p 0 x) (fill-fields! (+ p 8) (fx- n 1)))))
+(def- owned ((s int)) -> i64 !ffi
+  (let* ((base (k/live)) (x (k/view-node s 50 0 "UIView")) (_f (fill-fields! (+ x (h/node-at 25)) 25)) (_e (h/erase s 50)) (node-ok (= (k/live) base))
+         (c (k/new "NSObject")) (r (h/new c)) (_o (fill-fields! (+ r (h/host-at 14)) 10)) (_m (fill-fields! (h/modals r) 16)) (_p (fill-fields! (h/pool-views r) 192))
+         (full (= (k/live) (+ base 219))) (_r (h/free r)) (_c (k/release c)))
+    (k/total (list (k/check "a node frees its objects" node-ok) (k/check "a state frees its objects" (and full (= (k/live) base)))))))
+
+;; ---- Views, structs, defaults ----
+
+(def- views ((s int)) -> i64 !ffi
+  (let* ((x (k/view-node s 30 0 "UIView")) (v (h/node-view x)) (w (k/area)) (_m (h/mark s v 30)) (hit (= (h/of-view s v) x))
+         (other (k/view-node s 31 0 "UIView")) (_o (h/mark s (h/node-view other) 30)) (wrong (= (h/of-view s (h/node-view other)) 0)) (_u (h/mark s v 0)) (none (= (h/of-view s v) 0))
+         (_b (k/set-rect v "setBounds:" 1.0 2.0 3.0 4.0)) (before (k/sends)) (_r (h/bounds s v w)) (cost (- (k/sends) before))
+         (rect (and (f64= (ffi-read-f64 w 0) 1.0) (f64= (ffi-read-f64 w 24) 4.0))) (_z (h/bounds s 0 w)) (zero (and (f64= (ffi-read-f64 w 0) 0.0) (f64= (ffi-read-f64 w 24) 0.0)))
+         (_t (h/set-transform s v 16 32 0 256)) (same (fx= (h/transform-is s v 16 32 0 256) 1)) (differs (fx= (h/transform-is s v 16 33 0 256) 0))
+         (moved (f64= (k/prop v "transform" 5) 2.0))
+         (u (h/unused-like s v)) (body (k/new "UIScrollView")) (_s (h/put-body x body)) (b1 (h/body x)) (_d (k/release b1)) (_e (k/release body)))
+    (k/total (list (k/check "a view finds its node" hit) (k/check "a stale mark finds nothing" wrong) (k/check "an unmarked view finds nothing" none)
+      (k/check (cat "a struct read sends 2, not " (str cost)) (= cost 2)) (k/check "bounds" (and rect zero)) (k/check "transform" (and same differs moved))
+      (k/check "an unused view is kept" (and (= u (h/unused-like s v)) (not (= u v)))) (k/check "a presentation body is weak" (and (= b1 body) (= (h/body x) 0)))
+      (k/check "no body" (= (h/body other) 0)) (arguments s v w)))))
+;; Struct results of methods with arguments. The double answers with the arguments themselves.
+(def- arguments ((s int) (v int) (w int)) -> i64 !ffi
+  (let* ((_p (h/point-in s v (o/sel "locationInView:") v w)) (point (and (= (ffi-read-ptr w 0) v) (f64= (ffi-read-f64 w 8) 0.0)))
+         (_a (ffi-write-f64 w 0 1.5)) (_b (ffi-write-f64 w 8 2.5)) (_c (ffi-write-f64 w 16 3.5)) (_d (ffi-write-f64 w 24 4.5)) (_f (h/from-window s v w))
+         (window (and (f64= (ffi-read-f64 w 0) 1.5) (f64= (ffi-read-f64 w 24) 4.5))))
+    (k/total (list (k/check "a point in a view" point) (k/check "a rect from the window" window)))))
+
+;; ---- Failures ----
+
+;; Each answer to a lack of memory, and what stays as it was. A node that someone holds past the end of the registry has no host.
+(def- without ((place i64) (what (fn () i64 !ffi))) -> i64 !ffi (progn (k/arm 2 place) (let ((r (what))) (k/arm 0 0) r)))
+(def- grow! ((s int) (i i64)) -> i64 !ffi
+  (let ((r (without 1 (lambda () -> i64 (h/reserve s))))) (if (fx= r 0) (progn (h/add s (h/node-new s (fx+ 500 i) 0 0)) (grow! s (fx+ i 1))) r)))
+(def- failures ((s int)) -> i64 !ffi
+  (let* ((p (k/view-node s 60 1 "UIView")) (c (k/view-node s 61 0 "UIView")) (full (grow! s 0)) (count (h/node-count s)) (kept (= (h/find s 60) p)) (after (fx= (h/reserve s) 0))
+         (kid (without 1 (lambda () -> i64 (h/kid-insert p 0 c)))) (alone (and (= (h/node-kid-count p) 0) (= (h/node-refs c) 1)))
+         (none (without 1 (lambda () -> i64 (if (= (h/node-new s 9 0 0) 0) 0 1)))) (context (without 1 (lambda () -> i64 (if (= (h/context-new s) 0) 0 1))))
+         (state (without 1 (lambda () -> i64 (if (= (h/new (h/controller s)) 0) 0 1)))) (c0 (h/context-new s)) (block (without 1 (lambda () -> i64 (if (= (h/block s 1 c0) 0) 0 1)))) (_c (k/release c0))
+         (_h (h/put-handler c 18 7)) (last (fx= (h/handler c 18) 7)) (_r (h/put! (+ c (h/node-at 2)) 2)) (_x (h/clear s)) (owner (= (h/node-owner c) 0)) (_f (h/release-node c)))
+    (k/total (list (k/check "a full registry without memory answers -7" (and (fx= full -7) kept after (> count 2))) (k/check "a child without memory answers -7" (and (fx= kid -7) alone))
+      (k/check "nothing is made without memory" (fx= 0 (fx+ (fx+ none context) (fx+ state block)))) (k/check "the last handler" last)
+      (k/check "a held node has no host after the registry" owner)))))
+
+;; ---- Later work ----
+
+;; Adds word 1 of its context to the keyboard field of the controller, if that still exists.
+(def- work ((c int)) -> bool !ffi
+  (let* ((controller (h/context-hold c)) (s (h/of controller)))
+    (if (= s 0) t (progn (ffi-write-f64 (+ s (h/host-at 24)) 0 (f64+ (h/keyboard s) (f64 (h/context-word c 1)))) t))
+    (k/release controller) (k/release c)))
+(def- schedule! ((s int) (add int) (how i64)) -> i64 !ffi
+  (let* ((c (h/context-new s)) (_w (h/context-put c 1 add)) (f (ffi-callback work ((c c-ptr)) -> void)))
+    (cond ((fx= how 0) (h/main-or-later s c f)) ((fx= how 1) (h/later s c 0 f)) (t (h/later s c 250 f)))))
+;; A context's three objects go with it, and so does its weak slot: the double keeps the list of slots in word 40 of the object they name.
+(def- held-by ((c int) (i i64)) -> int !ffi (let* ((v (k/new "UIView")) (_k (h/context-keep c i v)) (_v (k/release v))) v))
+(def- context-ends ((s int)) -> i64 !ffi
+  (let* ((live (k/live)) (slots (lambda () -> int (ffi-read-ptr (k/addr (h/controller s)) 40))) (before (slots)) (c (h/context-new s)) (named (not (= (slots) before)))
+         (_a (held-by c 0)) (_b (held-by c 1)) (_c (held-by c 2)) (held (= (k/live) (+ live 4))) (_r (k/release c)))
+    (fx+ (k/check "a context lets go of its three objects" (and held (= (k/live) live)))
+      (k/check "a context gives its weak slot back" (and named (= (slots) before))))))
+(def- contexts ((s int)) -> i64 !ffi
+  (let* ((_a (schedule! s 1 0)) (now (h/keyboard s)) (_b (schedule! s 10 1)) (_c (schedule! s 100 2)) (held (h/keyboard s)) (ran (k/drain)) (then (h/keyboard s))
+         (c (h/context-new s)) (v (k/new "UIView")) (_k (h/context-keep c 2 v)) (_v (k/release v)) (kept (and (= (h/context-object c 2) v) (= (k/refs v) 1))) (live (k/live))
+         (fresh (fx= (h/context-cancelled c) 0)) (_x (h/context-cancel c)) (stopped (fx= (h/context-cancelled c) 1)) (_r (k/release c)))
+    (k/total (list (k/check "main runs at once" (f64= now 1.0)) (k/check "async waits" (f64= held 1.0)) (k/check "both ran in order" (and (fx= ran 2) (f64= then 111.0)))
+      (k/check "a ticket is cancelled once" (and fresh stopped)) (k/check "a context keeps an object" (and kept (= (k/live) (- live 2))))
+      (k/check "no context, no work" (and (fx= (h/later s 0 0 0) -1) (= (h/context-hold 0) 0) (= (h/context-word 0 1) 0)))))))
+;; Work that runs after the controller has gone does nothing.
+(def- orphan () -> i64 !ffi
+  (let* ((s (k/setup)) (_a (schedule! s 5 1)) (_f (k/finish s)) (ran (k/drain))) (k/check "late work finds no controller" (fx= ran 1))))
+
+;; An app's block runs in the shell, and one that throws answers false. Our own blocks keep their context.
+(def- on-update ((block int) (view int) (config int)) -> bool !ffi (progn (h/context-put (h/block-context block) 2 (+ view config)) t))
+(def- app-blocks ((s int)) -> i64 !ffi
+  (let* ((c (h/context-new s)) (good (h/block s (ffi-callback on-update ((block c-ptr) (view c-ptr) (config c-ptr)) -> void) c)) (none (h/block s 0 c))
+         (bad (h/block s 1 c)) (_z (ffi-write-ptr bad 16 0)) (ran (and (fx= (try-update good 40 2) 1) (= (h/context-word c 2) 42)))
+         (threw (and (fx= (try-update bad 1 1) 0) (fx= (try-destroy bad 1) 0) (= (try-create bad 1 1 1 1) 0) (fx= (try-effect bad 1 1 1 1) 0))) (held (= (k/refs c) 3)))
+    (c-block-release good) (c-block-release bad)
+    (let ((alone (= (k/refs c) 1)))
+      (k/release c)
+      (k/total (list (k/check "app blocks run in the shell" (and ran threw)) (k/check "a block keeps its context" (and held alone)) (k/check "no block without a function" (= none 0)))))))
+
+;; ---- Operations ----
+
+;; The engine's own copy of the table sits at byte 592 of AmIosHost and its context at 728.
+(def- op ((h0 int) (i i64)) -> int !ffi (ffi-read-ptr h0 (fx+ 592 (fx* 8 i))))
+(def- filled ((h0 int) (s int) (i i64)) -> bool !ffi
+  (or (fx= i 17) (and (not (= (op h0 i) 0)) (= (op h0 i) (ffi-read-ptr (h/ops-calls s) (fx* 8 i))) (filled h0 s (fx+ i 1)))))
+(def- operations ((s int)) -> i64 !ffi
+  (let* ((h0 (c-create 2 0 (h/ops-calls s) s (c-slab 1))) (n (k/view-node s 40 0 "UIView")) (list0 (k/view-node s 42 9 "UIScrollView")) (w (k/area))
+         (call-1 (lambda ((i i64) (id i64)) -> i64 (call-c-fn (c-fn (c-ptr u32) -> i32) (op h0 i) s id)))
+         (call-3 (lambda ((i i64) (id i64) (a i64) (z i64)) -> i64 (call-c-fn (c-fn (c-ptr u32 u16 i32) -> i32) (op h0 i) s id a z)))
+         (text (lambda ((id i64)) -> i64 (call-c-fn (c-fn (c-ptr u32 u16 c-ptr u16) -> i32) (op h0 9) s id 1 w 3)))
+         (measure (call-c-fn (c-fn (c-ptr u16 u16 i32 i32 u16 c-ptr u16 c-ptr c-ptr) -> i32) (op h0 12) s 0 400 256 1000 0 w 3 w (+ w 8))))
+    (k/total (list (k/check "the engine accepts the table" (not (= h0 0))) (k/check "17 operations" (filled h0 s 0)) (k/check "with the state as context" (= (ffi-read-ptr h0 728) s))
+      (k/check "an unknown node is invalid" (and (fx= (call-3 8 41 8 1) -1) (fx= (call-3 4 41 40 0) -1) (fx= (call-3 4 40 41 0) -1) (fx= (call-3 10 41 8 0) -1) (fx= (text 41) -1)))
+      (k/check "a part that is missing refuses" (and (fx= (call-1 1 50) -100) (fx= (call-3 8 40 8 1) -100) (fx= (text 40) -100) (fx= measure -100)))
+      (k/check "wrong kinds and places are invalid" (and (fx= (call-3 15 40 0 0) -1) (fx= (call-3 16 40 0 0) -1) (fx= (call-3 4 40 42 1) -1)))
+      (k/check "operations let go of the node and the controller" (and (= (h/node-refs n) 1) (= (h/node-refs list0) 1) (= (k/refs (h/controller s)) 1)))
+      (progn (c-destroy h0) 0)))))
+
+;; ---- Method shapes: shapes.als ----
+
+(extern-c x-shape "x_shape_class" () -> c-ptr)
+(extern-c d-imp "double_imp" ((c c-str) (s c-str)) -> c-ptr)
+(def- shape-imp ((name str)) -> int !ffi (d-imp "AMUIKitShape" name))
+(def- shapes () -> i64 !ffi
+  (let* ((c (x-shape)) (x (ob/new-indexed "AMUIKitShape" 96)) (v (k/new "UIView")))
+    (k/send-1 x "keep:" v)
+    (let ((held (= (k/refs v) 2)))
+      (k/send-1 x "keep:" 0)
+      (let ((r (k/total (list (k/check "class with leaf methods" (not (= c 0))) (k/check "void result, object argument" (and held (= (k/refs v) 1)))
+              (k/check "BOOL result, BOOL argument with undefined upper bits" (and (o/yes-p (k/send-1 x "flip:" 4294967040)) (not (o/yes-p (k/send-1 x "flip:" 4294967041)))))
+              (k/check "int result, int argument with undefined upper bits" (= (o/i32-of (k/send-1 x "quarter:" 81604378644)) 5))
+              (k/check "pointer result" (= (k/send x "words") (ob/indexed x)))
+              (k/check "double result" (f64= (call-c-fn (c-fn (c-ptr c-ptr f64) -> f64) (shape-imp "half:") x 0 3.0) 1.5))
+              (k/check "a struct argument as its doubles"
+                (f64= (call-c-fn (c-fn (c-ptr c-ptr f64 f64 f64 f64 u64) -> f64) (shape-imp "area:scale:") x 0 1.0 2.0 3.0 4.0 2) 27.0))))))
+        (k/release x) (k/release v) r))))
+
+(def- probe ((name int)) -> i64 !ffi
+  (let* ((s (k/setup)) (plain (k/new "UIView")) (_d (h/unused-like s plain)) (_p (k/release plain)) (_c (h/color s 1)) (base (k/live)) (pool (o/pool-push))
+         (bad (k/total (list (attachment) (registry s) (children s) (deep s) (owned s) (failures s) (contexts s) (context-ends s))))
+         (_p2 (o/pool-pop pool)) (_q (h/clear s)) (gone (k/check (cat "leaks " (str (- (k/live) base))) (= (k/live) base)))
+         (pool-2 (o/pool-push)) (more (k/total (list (table s) (views s) (orphan) (app-blocks s) (operations s) (shapes)))))
+    (o/pool-pop pool-2) (k/finish s)
+    (k/total (list bad gone more (k/check "blocks freed" (= (k/blocks) 0))))))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

@@ -1,0 +1,54 @@
+;;; tests/touch/ios_host/objc_blocks.aln -- Blocks, calls to super and indexed objects, which only the probes of the UIKit host need besides objc_rt.aln.
+
+(module objc_blocks
+  (import objc_rt :as o)
+  (export send-super block-descriptor make-block block-copy new-indexed indexed)
+
+  (extern-c c-superclass "class_getSuperclass" ((c c-ptr)) -> c-ptr)
+  (extern-c c-super "objc_msgSendSuper" ((info c-ptr) (s c-ptr) (a u64) (b u64) (c u64) (d u64)) -> u64)
+  (extern-c c-block-copy "_Block_copy" ((b c-ptr)) -> c-ptr)
+  (extern-c c-indexed "object_getIndexedIvars" ((o c-ptr)) -> c-ptr)
+  (extern-c c-create-instance "class_createInstance" ((c c-ptr) (extra u64)) -> c-ptr)
+
+  ;; Starts the search above the class that owns this implementation, not above the receiver's dynamic class.
+  (def send-super ((o int) (owner int) (s int) (a int) (b int) (c int) (d int)) -> int !ffi
+    (let ((info (ffi-alloc-buf 16)))
+      (ffi-write-ptr info 0 o)
+      (ffi-write-ptr info 8 (c-superclass owner))
+      (let ((r (c-super info s a b c d))) (ffi-free-buf info 16) r)))
+
+  ;; Reads an Alien-built block's borrowed context.
+  (def block-context ((b int)) -> int !ffi (ffi-read-ptr b 32))
+
+  ;; A block owns its single Objective-C context. Other captures belong to that object, not to Alien's GC.
+  (def- block-keep ((dst int) (src int)) -> int !ffi (o/retain (block-context src)))
+
+  ;; The last block release drops the context (possibly on a foreign thread).
+  (def- block-drop ((b int)) -> int !ffi (o/release (block-context b)))
+
+  ;; Initializes 32 bytes of aligned storage that must outlive every block built from this descriptor.
+  (def block-descriptor ((desc int)) -> int !ffi
+    (ffi-write-i64 desc 0 0)
+    (ffi-write-i64 desc 8 40)
+    (ffi-write-ptr desc 16 (ffi-callback block-keep ((dst c-ptr) (src c-ptr)) -> void))
+    (ffi-write-ptr desc 24 (ffi-callback block-drop ((b c-ptr)) -> void))
+    desc)
+
+  ;; Creates a +1 heap block from an ephemeral literal with BLOCK_HAS_COPY_DISPOSE. stack-isa is _NSConcreteStackBlock.
+  ;; `invoke` receives the block itself before its declared arguments. `context` is borrowed until Block_copy retains it.
+  (def make-block ((desc int) (stack-isa int) (invoke int) (context int)) -> int !ffi
+    (let ((b (ffi-alloc-buf 40)))
+      (ffi-write-ptr b 0 stack-isa)
+      (ffi-write-i64 b 8 33554432)
+      (ffi-write-ptr b 16 invoke)
+      (ffi-write-ptr b 24 desc)
+      (ffi-write-ptr b 32 context)
+      (let ((heap (c-block-copy b))) (ffi-free-buf b 40) heap)))
+
+  ;; The Blocks runtime, not Objective-C retain, promotes stack blocks supplied by a caller.
+  (def block-copy ((b int)) -> int !ffi (c-block-copy b))
+
+  ;; Storage owned by the Objective-C object, with the lifetime of an ivar and no Alien GC references.
+  (def new-indexed ((name str) (bytes i64)) -> int !ffi (c-create-instance (o/cls name) bytes))
+
+  (def indexed ((o int)) -> int !ffi (if (= o 0) 0 (c-indexed o))))

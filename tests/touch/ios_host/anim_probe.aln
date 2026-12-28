@@ -1,0 +1,180 @@
+;;; Drives the physics part of the UIKit host through its public methods, with the real am_anim_abi.als behind it.
+
+(import probe_kit :as k)
+(import objc_rt :as o)
+(import host_api :as h)
+
+;; The engine and the leaves, called directly to compare.
+(extern-c c-prop-state "am_uikit_s_prop_state" ((st c-ptr) (op i64) (p i64) (x i64)) -> i64)
+(extern-c c-hero-geom "am_uikit_s_hero_geom" ((hr c-ptr) (out c-ptr)) -> i64)
+(extern-c c-hero-rect "am_anim_s_hero_get_rect" ((engine c-ptr) (n i64) (handle i64) (out c-ptr) (out-n i64)) -> i64)
+(extern-c c-pull "am_prim_pull_step" ((state i64) (event u32) (drag i64)) -> i64)
+(extern-c c-sheet "am_prim_sheet_step"
+  ((state i64) (event u32) (y i64) (velocity i64) (view-h i64) (keyboard i64) (peek i64) (top i64) (dismiss bool)) -> i64)
+(extern-c c-swipe "am_prim_swipe_step" ((state i64) (event u32) (travel i64) (row-w i64) (action-w i64)) -> i64)
+(extern-c c-sticky "am_ios_host_sticky_header" ((sections c-ptr) (count u64) (scroll i64) (out c-ptr)) -> i32)
+
+;; ---- The public methods by their C types ----
+
+(def- spring ((s int) (id i64) (prop i64) (format i64) (from f64) (to f64) (stiffness f64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr u32 u8 u8 f64 f64 f64 f64 f64) -> u32)
+    (k/imp "startSpringForNodeId:propKind:valueFormat:from:velocity:to:stiffness:damping:")
+    (h/controller s) 0 id prop format from 0.0 to stiffness 36.0))
+(def- hero ((s int) (id i64) (from int) (to int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr u32 c-ptr c-ptr f64 f64) -> u32) (k/imp "startHeroForNodeId:from:to:stiffness:damping:")
+    (h/controller s) 0 id from to 400.0 36.0))
+(def- cancel ((s int) (h i64)) -> i64 !ffi
+  (progn (call-c-fn (c-fn (c-ptr c-ptr u32) -> void) (k/imp "cancelPhysicsAnimation:") (h/controller s) 0 h) 0))
+(def- retarget ((s int) (h i64) (to f64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr u32 f64) -> bool) (k/imp "retargetSpring:to:") (h/controller s) 0 h to))
+(def- active ((s int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr) -> u32) (k/imp "activePhysicsAnimations") (h/controller s) 0))
+
+;; One frame of 1/120 s, sent to the link's own target.
+(def- frame! ((link int) (i i64)) -> int !ffi
+  (k/set-prop link "timestamp" (f64+ 10.0 (f64/ (f64 i) 120.0)))
+  (o/msg (k/word link "target") "onTick:" link))
+
+;; Runs frames until the link stops and returns their number, or -1 after 900. each checks a frame and returns failures.
+(def- run! ((s int) (i i64) (each (fn (i64) i64 !ffi)) (bad i64)) -> i64 !ffi
+  (cond ((= (h/display-link s) 0) (if (fx> bad 0) -2 i)) ((fx> i 900) -1)
+        (t (let ((link (k/retain (h/display-link s)))) (frame! link i) (k/release link) (run! s (fx+ i 1) each (fx+ bad (each i)))))))
+
+;; ---- Cases ----
+
+;; Opacity from 0 to 1. Each frame writes the engine's value once and sends 5 messages: timestamp, begin, disable, alpha, commit.
+(def- opacity ((s int)) -> i64 !ffi
+  (let* ((node (k/view-node s 5 0 "UIView")) (v (h/node-view node)) (before (k/live)) (_p (c-prop-state (h/node-props-mask node) 0 8 77))
+         (h (spring s 5 8 1 0.0 1.0 400.0)) (link (k/retain (h/display-link s))) (target (k/word link "target"))
+         (first (k/total (list (k/check "handle" (and (fx= (fxand h 65535) 0) (fx> h 65535))) (k/check "one active" (fx= (active s) 1))
+                   (k/check "rate" (and (f64= (k/prop link "preferredFrameRateRange" 0) 60.0) (f64= (k/prop link "preferredFrameRateRange" 1) 120.0)
+                                        (f64= (k/prop link "preferredFrameRateRange" 2) 120.0)))
+                   (k/check "link keeps a context, not the controller" (and (not (= target 0)) (not (= target (h/controller s))))))))
+         (frames (run! s 0
+                   (lambda ((i i64)) -> i64
+                     (let ((want (f64/ (f64 (ffi-read-i32 (h/anim-outs s) 8)) 256.0)))
+                       (k/check "alpha is the engine's value" (f64= (k/prop v "alpha" 0) (if (f64> want 1.0) 1.0 want)))))
+                   0))
+         (ended (= (k/word link "invalidated") 1)) (_r (k/release link)))
+    (k/total (list first (k/check "the link is invalidated" ended) (k/check "settles in 0.1 to 3 s" (and (fx> frames 12) (fx< frames 360))) (k/check "ends at 1" (f64= (k/prop v "alpha" 0) 1.0))
+      (k/check "none active" (fx= (active s) 0)) (k/check "the property write that follows is not a repeat" (fx= (h/prop-set node 8) 0))
+      (k/check "slot retired" (= (ffi-read-u32 (h/anim-handles s) 0) 65535))))))
+
+;; Messages of one frame that changes one property.
+(def- frame-cost ((s int)) -> i64 !ffi
+  (let* ((_n (k/view-node s 6 0 "UIView")) (_h (spring s 6 8 1 0.0 1.0 400.0)) (link (h/display-link s)) (_f (frame! link 0))
+         (_l (o/msg (h/node-view (h/find s 6)) "layer" 0)) (before (k/sends)) (_g (frame! link 1)) (one (- (k/sends) before)) (h2 (spring s 6 5 0 0.0 20.0 400.0))
+         (before-2 (k/sends)) (_k (frame! link 2)) (two (- (k/sends) before-2)) (_c (cancel s h2)))
+    ;; frame! itself sends onTick: once, by name.
+    (k/total (list (k/check (cat "a frame with one opacity sends 6, not " (str one)) (= one 6))
+                   (k/check (cat "a radius adds 2, not " (str (- two one))) (= two 8))
+                   (progn (run! s 3 (lambda ((i i64)) -> i64 0) 0) 0)))))
+
+;; Radius, then the four transform properties, which are stored in the node and written as one transform.
+(def- transforms ((s int)) -> i64 !ffi
+  (let* ((node (k/view-node s 7 0 "UIView"))
+         (v (h/node-view node))
+         (m (ffi-alloc-buf 48))
+         (_i (c-prop-state (h/node-props-mask node) 1 0 0))
+         (_a (spring s 7 5 0 0.0 12.5 400.0))
+         (_b (spring s 7 23 1 1.0 2.0 400.0))
+         (_c (spring s 7 24 0 0.0 40.0 400.0))
+         (_d (spring s 7 25 0 0.0 -8.0 400.0))
+         (_e (spring s 7 26 0 0.0 90.0 400.0))
+         (frames (run! s 0 (lambda ((i i64)) -> i64 0) 0))
+         (_m (h/xform 640 -128 1440 512 m))
+         (layer (o/msg v "layer" 0))
+         (same (lambda ((i i64)) -> bool (f64= (k/prop v "transform" i) (ffi-read-f64 m (fx* 8 i)))))
+         (r (k/total (list (k/check "all settle" (fx> frames 12)) (k/check "radius" (f64= (k/prop layer "cornerRadius" 0) 12.5))
+              (k/check "stored" (and (fx= (h/prop node 23) 512) (fx= (h/prop node 24) 640) (fx= (h/prop node 25) -128) (fx= (h/prop node 26) 1440)))
+              (k/check "written" (and (same 0) (same 1) (same 2) (same 3) (same 4) (same 5)))
+              (k/check "rotated by 90 degrees and doubled" (and (near (k/prop v "transform" 1) 2.0) (near (k/prop v "transform" 2) -2.0)
+                                                                (near (k/prop v "transform" 0) 0.0) (f64= (k/prop v "transform" 4) 40.0)))))))
+    (ffi-free-buf m 48)
+    r))
+(def- near ((x f64) (y f64)) -> bool (f64< (f64* (f64- x y) (f64- x y)) 1.0e-20))
+
+;; Writes six floats.
+(def- rect! ((p int) (a f64) (b f64) (c f64) (d f64) (r f64) (z f64)) -> int !ffi
+  (ffi-write-f32 p 0 a) (ffi-write-f32 p 4 b) (ffi-write-f32 p 8 c) (ffi-write-f32 p 12 d) (ffi-write-f32 p 16 r) (ffi-write-f32 p 20 z) p)
+
+;; A hero in flight follows the engine's rect, and its last frame is exactly the target.
+(def- heroes ((s int)) -> i64 !ffi
+  (let* ((node (k/view-node s 8 7 "UIImageView")) (v (h/node-view node)) (b (ffi-alloc-buf 128))
+         (from (rect! b 10.0 20.0 100.0 50.0 8.0 0.5)) (to (rect! (+ b 24) 0.0 0.0 390.0 844.0 0.0 1.0))
+         (h (hero s 8 from to)) (_w (rect! b 9.0 9.0 9.0 9.0 9.0 9.0)) (_x (rect! (+ b 24) 9.0 9.0 9.0 9.0 9.0 9.0))
+         (link (h/display-link s)) (_f (frame! link 0)) (_g (frame! link 1))
+         (live (fx= (c-hero-rect (h/anim-engine-words s) 7192 h (+ b 48) 24) 1)) (_h (c-hero-geom (+ b 48) (+ b 72)))
+         (mid (and live (f64= (k/prop v "bounds" 2) (ffi-read-f64 b 72)) (f64= (k/prop v "bounds" 3) (ffi-read-f64 b 80)) (f64= (k/prop v "alpha" 0) (ffi-read-f64 b 112))
+                   (f64= (k/prop v "center" 0) (ffi-read-f64 b 88)) (f64> (k/prop v "bounds" 2) 100.0) (f64< (k/prop v "bounds" 2) 390.0)))
+         (frames (run! s 2 (lambda ((i i64)) -> i64 0) 0)))
+    (ffi-free-buf b 128)
+    (k/total (list (k/check "hero in flight" mid) (k/check "hero settles" (fx> frames 12))
+      (k/check "hero ends on the target" (and (f64= (k/prop v "bounds" 2) 390.0) (f64= (k/prop v "bounds" 3) 844.0) (f64= (k/prop v "center" 0) 195.0)
+        (f64= (k/prop v "center" 1) 422.0) (f64= (k/prop v "alpha" 0) 1.0) (f64= (k/prop (o/msg v "layer" 0) "cornerRadius" 0) 0.0)))
+      (k/check "hero mask cleared" (= (h/hero-mask s) 0))))))
+
+;; A new target in flight, cancellation, and starts that the engine or the format refuses.
+(def- control ((s int)) -> i64 !ffi
+  (let* ((v (h/node-view (k/view-node s 9 0 "UIView"))) (h (spring s 9 8 1 0.0 1.0 400.0)) (link (k/retain (h/display-link s))) (_a (frame! link 0)) (_b (frame! link 1))
+         (ok (retarget s h 0.25)) (_c (run! s 2 (lambda ((i i64)) -> i64 0) 0)) (end (k/prop v "alpha" 0)) (_r (k/release link))
+         (h1 (spring s 9 8 1 0.0 1.0 400.0)) (h2 (spring s 9 5 0 0.0 9.0 400.0)) (_d (cancel s h1)) (one (and (fx= (active s) 1) (not (= (h/display-link s) 0))))
+         (_e (cancel s h2)) (none (and (fx= (active s) 0) (= (h/display-link s) 0))) (refused (spring s 9 8 2 0.0 1.0 400.0)) (refused-2 (spring s 9 8 1 0.0 1.0 0.0)))
+    (k/total (list (k/check "retargets" (and ok (f64= end 0.25))) (k/check "a stale handle does not retarget" (not (retarget s h 1.0)))
+      (k/check "the clock runs while one is left" one) (k/check "and stops with the last" none) (k/check "handle table cleared" (= (ffi-read-u32 (h/anim-handles s) 0) 65535))
+      (k/check "refused starts give no handle and no clock" (and (fx= refused 65535) (fx= refused-2 65535) (= (h/display-link s) 0)))))))
+
+;; UIKit gives no display link, or there is no memory for its context: no handle, and nothing left in the engine.
+(def- no-clock ((s int)) -> i64 !ffi
+  (let* ((_n (k/view-node s 12 0 "UIView")) (_a (k/arm 2 1)) (h (spring s 12 8 1 0.0 1.0 400.0)) (_z (k/arm 0 0)) (none (= (h/display-link s) 0)))
+    (k/check "no clock, no animation" (and (fx= h 65535) none (fx= (active s) 0)))))
+
+;; The node goes in flight: the slot still retires. Then the host is reset.
+(def- node-gone ((s int)) -> i64 !ffi
+  (let* ((_n (k/view-node s 10 0 "UIView")) (_h (spring s 10 8 1 0.0 1.0 400.0)) (link (h/display-link s)) (_f (frame! link 0)) (_e (h/erase s 10))
+         (frames (run! s 1 (lambda ((i i64)) -> i64 0) 0)) (_m (k/view-node s 11 0 "UIView")) (_i (spring s 11 8 1 0.0 1.0 400.0)) (_r (h/anim-reset s)))
+    (k/total (list (k/check "ends without its node" (fx> frames 12)) (k/check "reset" (and (fx= (active s) 0) (= (h/display-link s) 0)))))))
+
+;; The pure functions of the public API, and the engine's answer without a host.
+(def- engine-calls ((s int)) -> i64 !ffi
+  (let ((c (h/controller s)) (b (k/area)))
+    (k/total (list
+      (k/check "pull" (= (call-c-fn (c-fn (c-ptr c-ptr i64 u32 i64) -> i64) (k/imp "pullStepState:event:dragQ4:") c 0 0 0 1600) (c-pull 0 0 1600)))
+      (k/check "pull moves" (not (= (c-pull 0 0 1600) 0)))
+      (k/check "sheet" (= (call-c-fn (c-fn (c-ptr c-ptr i64 u32 i64 i64 i64 i64 i64 i64 bool) -> i64)
+                            (k/imp "sheetStepState:event:yQ4:velocityQ4:viewportHQ4:keyboardQ4:peekQ4:topQ4:dismiss:") c 0 0 5 1 2 13504 4 1920 800 nil)
+                          (c-sheet 0 5 1 2 13504 4 1920 800 nil)))
+      (k/check "swipe" (= (call-c-fn (c-fn (c-ptr c-ptr i64 u32 i64 i64 i64) -> i64) (k/imp "swipeStepState:event:travelQ4:rowWidthQ4:actionWidthQ4:") c 0 0 0 -900 6240 1200)
+                          (c-swipe 0 0 -900 6240 1200)))
+      (k/check "varlist without a host" (fx= (call-c-fn (c-fn (c-ptr c-ptr u32 i32) -> i32) (k/imp "varlistInitCount:defaultHeightQ4:") c 0 10 640) -1))
+      (k/check "window without a host" (fx= (call-c-fn (c-fn (c-ptr c-ptr i64 i64 u32 c-ptr) -> i32) (k/imp "varlistWindowForScrollYQ4:viewportHQ4:overscan:outWindow:") c 0 0 640 2 b) -1))
+      (k/check "ambs without a host" (fx= (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (k/imp "applyAmbsChunk:") c 0 (o/nsstr "x")) -1))
+      (sticky c b)))))
+(def- sticky ((c int) (b int)) -> i64 !ffi
+  (ffi-write-i64 b 0 1) (ffi-write-i64 b 8 0) (ffi-write-i64 b 16 320) (ffi-write-i64 b 24 2) (ffi-write-i64 b 32 3200) (ffi-write-i64 b 40 320)
+  (let ((rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 i64 c-ptr) -> i32) (k/imp "stickyHeaderForSections:count:scrollYQ4:outPinned:") c 0 b 2 3000 (+ b 48)))
+        (rc-2 (c-sticky b 2 3000 (+ b 64))))
+    (k/check "sticky header" (and (fx= rc rc-2) (= (ffi-read-i64 b 48) 1) (= (ffi-read-i64 b 64) 1) (= (ffi-read-i64 b 56) (ffi-read-i64 b 72))))))
+
+;; The controller goes while the clock runs, without a dealloc of its own: the next tick ends the link.
+(def- controller-gone () -> i64 !ffi
+  (let* ((s (k/setup)) (_n (k/view-node s 3 0 "UIView")) (_h (spring s 3 8 1 0.0 1.0 400.0)) (link (k/retain (h/display-link s))) (target (k/word link "target"))
+         (c (h/controller s)))
+    (h/attach c 0) (k/release c)
+    (frame! link 0)
+    (let ((ended (= (k/word link "invalidated") 1)))
+      (h/free s) (k/release link)
+      (k/check "a tick without a controller ends the link" (and ended (= (k/violations) 0))))))
+
+(def- probe ((name int)) -> i64 !ffi
+  (let* ((s (k/setup))
+         (base (k/live))
+         (pool (o/pool-push))
+         (bad (k/total (list (opacity s) (frame-cost s) (transforms s) (heroes s) (control s) (no-clock s) (node-gone s) (engine-calls s)))))
+    (h/clear s)
+    (o/pool-pop pool)
+    (let ((gone (fx+ (k/check (cat "leaks " (str (- (k/live) base))) (= (k/live) base))
+                     (k/check "the controller is not kept" (= (k/refs (h/controller s)) 1)))))
+      (k/finish s)
+      (k/total (list bad gone (controller-gone))))))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

@@ -1,0 +1,92 @@
+#!/usr/bin/env alien-run
+;;; ext/touch/ios/host/join_host.aln -- Builds the UIKit host, which is one Typed Alien-S module in many files.
+;;;
+;;; A native .als build has no imports, so the files are joined in the order below. Every build list calls this script:
+;;; - `join OUT.als [EXTRA.als ...]` writes the joined source, with extra files at its end (tests add their own leaves).
+;;; - `objects ALIEN TARGET MINOS PREFIX` compiles PREFIXuikit_host.o and PREFIXuikit_host_symbols.o for arm64 iOS. Link both.
+;;; - `where ALIEN OUT.als [EXTRA.als ...]` names the definition of a compile error, since the compiler does not. It replaces one body
+;;;   at a time by a stub until the error goes away or changes. If several have the same error, it names those that fail on their own.
+;;; HOST_BUILD=release in the environment leaves host_dev.als out, for a release or AOT-only app. Default is a debug build.
+;;; S31A_ALIEN in the environment names a compiler with S3-1a in place of ALIEN, until every build/alien has it.
+;;; HOST_DIR in the environment replaces the folder of the files, for planted faults.
+
+(import sh :as sh)
+(import str :as s)
+
+(def- files () -> (list str) !exec
+  (list "layout" "c" "rt" "block" "state" "node" "geom" "table"
+    "tree" "frame" "access" "native" "bind" "props" "visual" "text" "font" "image" "tint" "chrome" "present" "control" "effects" "input"
+    "scroll" (if (equal (sh/getenv-or "HOST_BUILD" "debug") "release") "dev_none" "dev") "anim" "ops" "attach"))
+(def- dir () -> str !exec (sh/getenv-or "HOST_DIR" "ext/touch/ios/host"))
+(def- read-all ((paths (list str)) (acc (list str))) -> str !fs-ro
+  (if (null paths) (bytes-concat (reverse acc)) (read-all (cdr paths) (cons "\n" (cons (read-file (car paths)) acc)))))
+(def- joined ((extra (list str))) -> str (!exec !fs-ro)
+  (let ((d (dir))) (read-all (append (map-list (lambda ((f str)) -> str (cat d "/host_" f ".als")) (files)) extra) nil)))
+(def- map-list ((f (fn (str) str)) (xs (list str))) -> (list str) (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
+(def- write-joined ((out str) (extra (list str))) -> i64 (!exec !fs !fs-ro !try) (progn (sh/write-atomic out (joined extra) 420) 0))
+
+;; macOS has no timeout command.
+(def- limited () -> (list str) !exec (if (null (sh/which "timeout")) nil (list "timeout" "120")))
+;; Compiles one object, and returns the compiler's text on failure, else "".
+(def- compile ((alien str) (flags (list str)) (src str) (out str)) -> str !exec
+  (let ((r (sh/exec-cmd (append (limited) (cons (sh/getenv-or "S31A_ALIEN" alien) (list "--alien-s" "--allow-extern-c")) (append flags (list "--file" src "--out-obj" out))) "")))
+    (if (= (at r 0) 0) "" (cat (at r 1) (at r 2) "failed"))))
+(def- objects ((alien str) (target str) (minos str) (prefix str)) -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((src (cat prefix "uikit_host.als")) (_w (write-joined src nil)) (ios (list "--hidden" "--target" target "--minos" minos "-Os"))
+         (a (compile alien (append ios (list "--allow-fp-simd" "--allow-static-mut" "--verify-ir")) src (cat prefix "uikit_host.o")))
+         (b (compile alien ios (cat (dir) "/host_symbols.als") (cat prefix "uikit_host_symbols.o"))))
+    (sh/exec-cmd (list "rm" "-f" src) "")
+    (if (equal (cat a b) "") 0 (progn (print-err (cat a b)) 1))))
+
+;; ---- where ----
+
+;; End of the form that opens at i, past strings and comments.
+(def- form-end ((t str) (i i64) (depth i64)) -> i64
+  (let ((c (byte t i)))
+    (cond ((= c 34) (form-end t (string-end t (+ i 1)) depth)) ((= c 59) (form-end t (line-end t i) depth)) ((= c 40) (form-end t (+ i 1) (+ depth 1)))
+          ((= c 41) (if (= depth 1) (+ i 1) (form-end t (+ i 1) (- depth 1)))) (t (form-end t (+ i 1) depth)))))
+(def- string-end ((t str) (i i64)) -> i64 (let ((c (byte t i))) (cond ((= c 34) (+ i 1)) ((= c 92) (string-end t (+ i 2))) (t (string-end t (+ i 1))))))
+(def- line-end ((t str) (i i64)) -> i64 (if (or (>= i (len t)) (= (byte t i) 10)) i (line-end t (+ i 1))))
+(def- word-end ((t str) (i i64)) -> i64 (let ((c (byte t i))) (if (or (<= c 32) (= c 41)) i (word-end t (+ i 1)))))
+;; A definition: its name, where it starts and ends, and the text with a stub for its body.
+(struct Def (name str) (from i64) (to i64) (stub str))
+;; Each definition from i on.
+(def- defs ((t str) (i i64) (acc (list Def))) -> (list Def)
+  (cond ((>= i (len t)) (reverse acc)) ((= (byte t i) 59) (defs t (line-end t i) acc)) ((not (= (byte t i) 40)) (defs t (+ i 1) acc))
+        (t (let* ((e (form-end t i 0)) (n (cond ((s/starts-with (sub t i (min-of (+ i 5) e)) "(def ") (+ i 5)) ((s/starts-with (sub t i (min-of (+ i 6) e)) "(def- ") (+ i 6)) (t 0))))
+             (defs t e (if (= n 0) acc (cons (one-def t i e n) acc)))))))
+(def- min-of ((a i64) (b i64)) -> i64 (if (< a b) a b))
+(def- one-def ((t str) (i i64) (e i64) (n i64)) -> Def
+  (let* ((ne (word-end t n)) (ps (form-end t (+ ne 1) 0)) (r (+ ps 4)) (re (if (= (byte t r) 40) (form-end t r 0) (word-end t r))) (ty (sub t r re)))
+    (make-def (sub t n ne) i e
+      (cat (sub t i re) (cond ((s/starts-with ty "(ptr") (cat " (return (null-ptr " ty ")))")) ((s/starts-with ty "f") " (return 0.0))") (t " (return 0))"))))))
+(def- first-error ((text str)) -> str
+  (let ((i (s/index-of text "Alien-S: "))) (if (or (null i) (< i 0)) (if (equal text "") "" (sub text 0 (min-of 200 (len text)))) (sub text i (line-end text i)))))
+(def- try-text ((alien str) (out str) (text str)) -> str (!exec !fs !try)
+  (progn (sh/write-atomic out text 420)
+    (first-error (compile alien (list "--target" "aarch64-apple-ios" "--allow-fp-simd" "--allow-static-mut") out (cat out ".o")))))
+(def- hunt ((alien str) (out str) (t str) (error0 str) (ds (list Def)) (found i64)) -> i64 (!exec !fs !io !try)
+  (if (null ds) found
+    (let* ((d (car ds)) (now (try-text alien out (cat (sub t 0 (def-from d)) (def-stub d) (sub t (def-to d) (len t))))))
+      (if (equal now error0) nil (print (cat "in " (def-name d) (if (equal now "") "" (cat ", and then: " now)))))
+      (hunt alien out t error0 (cdr ds) (if (equal now error0) found (+ found 1))))))
+;; The text with every body but that of definition keep replaced.
+(def- only ((t str) (ds (list Def)) (keep str) (i i64) (acc (list str))) -> str
+  (if (null ds) (bytes-concat (reverse (cons (sub t i (len t)) acc)))
+    (let* ((d (car ds)) (a (def-from d)) (e (def-to d)))
+      (only t (cdr ds) keep e (cons (if (equal (def-name d) keep) (sub t a e) (def-stub d)) (cons (sub t i a) acc))))))
+(def- hunt-alone ((alien str) (out str) (t str) (all (list Def)) (ds (list Def))) -> i64 (!exec !fs !io !try)
+  (if (null ds) 1
+    (let ((now (try-text alien out (only t all (def-name (car ds)) 0 nil)))) (if (equal now "") nil (print (cat "in " (def-name (car ds)) ": " now))) (hunt-alone alien out t all (cdr ds)))))
+(def- where ((alien str) (out str) (extra (list str))) -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((t (joined extra)) (e (try-text alien out t)))
+    (if (equal e "") (progn (print "no error") 0)
+      (let ((ds (defs t 0 nil))) (print e) (if (= (hunt alien out t e ds 0) 0) (hunt-alone alien out t ds ds) 1)))))
+
+(def- args-from ((v (list str)) (i i64)) -> (list str) (if (= i 0) v (args-from (cdr v) (- i 1))))
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((v (sys-argv)) (n (len v)) (mode (if (> n 1) (at v 1) "")))
+    (cond ((and (equal mode "join") (>= n 3)) (write-joined (at v 2) (args-from v 3)))
+          ((and (equal mode "objects") (= n 6)) (objects (at v 2) (at v 3) (at v 4) (at v 5)))
+          ((and (equal mode "where") (>= n 4)) (where (at v 2) (at v 3) (args-from v 4)))
+          (t (print-err "usage: join_host.aln join OUT.als [EXTRA.als ...] | objects ALIEN TARGET MINOS PREFIX | where ALIEN OUT.als [EXTRA.als ...]") 1))))

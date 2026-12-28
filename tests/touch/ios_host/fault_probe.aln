@@ -1,0 +1,100 @@
+;;; tests/touch/ios_host/fault_probe.aln -- What the shared base and the animation part do, one step after another, for the sweeps.
+;;;
+;;; - A sweep breaks one message or allocation in each run, so nothing here is checked but that the process goes on: no signal, no use of a
+;;;   freed object. Without a fault the case must run to its end.
+;;; - A step finds the state and its nodes again, since a fault can have ended either. It holds the controller, as a caller of a method
+;;;   does. Each part adds a probe like this one, with its own steps.
+
+(import probe_kit :as k)
+(import objc_rt :as o)
+(import host_api :as h)
+
+;; The controller, in the first word of the probe buffer, 0 once it was let go.
+(def- controller () -> int !ffi (ffi-read-i64 (k/area) 0))
+(def- on-clear () -> bool !ffi (let ((s (h/of (controller)))) (if (= s 0) t (progn (h/clear s) t))))
+(def- on-gone () -> bool !ffi (let ((c (controller))) (h/put! (k/area) 0) (k/release c)))
+
+(def- step ((what (fn (int int) bool !ffi))) -> bool !ffi
+  (let* ((c (controller)) (s (h/of c)))
+    (if (= s 0) t (let* ((_h (k/retain c)) (ok (what s c))) (k/release c) ok))))
+(def- view-of ((s int) (id i64)) -> int !ffi (let ((n (h/find s id))) (if (= n 0) 0 (h/node-view n))))
+(def- node! ((s int) (id i64) (kind i64) (class str)) -> bool !ffi
+  (let* ((v (k/new class)) (room (h/reserve s)) (n (if (fx= room 0) (h/node-new s id kind v) 0)))
+    (if (= n 0) t (progn (h/add s n) (h/mark s v id) t))
+    (k/release v)))
+(def- child! ((s int) (p i64) (id i64)) -> bool !ffi
+  (let ((a (h/find s p)) (b (h/find s id))) (if (or (= a 0) (= b 0)) t (progn (if (fx= (h/kid-insert a 0 b) 0) (h/put! (+ b (h/node-at 6)) a) t) t))))
+
+(def- spring ((c int) (id i64) (prop i64) (format i64) (to f64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr u32 u8 u8 f64 f64 f64 f64 f64) -> u32)
+    (k/imp "startSpringForNodeId:propKind:valueFormat:from:velocity:to:stiffness:damping:") c 0 id prop format 0.0 0.0 to 9000.0 200.0)
+  t)
+(def- hero ((c int) (id i64)) -> bool !ffi
+  (let ((b (k/alloc 48)))
+    (ffi-write-f32 b 8 10.0) (ffi-write-f32 b 12 10.0) (ffi-write-f32 b 32 90.0) (ffi-write-f32 b 36 90.0) (ffi-write-f32 b 44 1.0)
+    (call-c-fn (c-fn (c-ptr c-ptr u32 c-ptr c-ptr f64 f64) -> u32) (k/imp "startHeroForNodeId:from:to:stiffness:damping:") c 0 id b (+ b 24) 9000.0 200.0)
+    (k/free b)))
+;; One frame of the clock, sent to its own target.
+(def- frame! ((i i64)) -> bool !ffi
+  (let* ((s (h/of (controller))) (link (if (= s 0) 0 (h/display-link s))))
+    (if (= link 0) t
+      (let ((_r (k/retain link)))
+        (k/set-prop link "timestamp" (f64+ 10.0 (f64/ (f64 i) 30.0))) (k/send-1 (k/word link "target") "onTick:" link) (k/release link)))))
+(def- frames! ((i i64) (to i64)) -> bool !ffi (if (fx>= i to) t (progn (frame! i) (frames! (fx+ i 1) to))))
+
+;; Later work that touches a node by id.
+(def- work ((c int)) -> bool !ffi
+  (let* ((controller0 (h/context-hold c)) (s (h/of controller0)) (n (if (= s 0) 0 (h/find-serial s (f64->int (f64 (h/context-word c 0))) (h/context-word c 1)))))
+    (if (= n 0) t (progn (k/send (h/node-view n) "layer") t))
+    (k/release controller0) (k/release c)))
+(def- later! ((s int) (id i64) (ms i64)) -> bool !ffi
+  (let ((n (h/find s id)) (c (h/context-new s)))
+    (if (or (= n 0) (= c 0)) (k/release c)
+      (progn (h/context-put c 0 id) (h/context-put c 1 (h/node-serial n)) (h/context-keep c 0 (h/node-view n)) (h/later s c ms (ffi-callback work ((c c-ptr)) -> void)) t))))
+(def- on-block ((b int)) -> bool !ffi (progn (h/context-word (h/block-context b) 0) t))
+(extern-c c-block-release "_Block_release" ((b c-ptr)) -> void)
+(def- block! ((s int)) -> bool !ffi
+  (let* ((c (h/context-new s)) (b (h/block s (ffi-callback on-block ((b c-ptr)) -> void) c)))
+    (if (= b 0) t (progn (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr b 16) b) (c-block-release b) t))
+    (k/release c)))
+
+(def- reads! ((s int) (v int)) -> bool !ffi
+  (let ((w (+ (k/area) 64)))
+    (h/bounds s v w) (h/center s v w) (h/safe-insets s v w) (h/set-transform s v 16 16 720 512) (h/transform-is s v 16 16 720 512)
+    (h/point-in s v (o/sel "locationInView:") v w) (h/from-window s v w) (h/color s 287454020) (h/unused-like s v) (k/release (h/string s w 0)) t))
+
+(def- all-steps () -> bool !ffi
+  (step (lambda ((s int) (c int)) -> bool (node! s 5 1 "UIView")))
+  (step (lambda ((s int) (c int)) -> bool (node! s 6 0 "UIView")))
+  (step (lambda ((s int) (c int)) -> bool (node! s 7 7 "UIImageView")))
+  (step (lambda ((s int) (c int)) -> bool (child! s 5 6)))
+  (step (lambda ((s int) (c int)) -> bool (child! s 5 7)))
+  ;; An operation holds its node, and so the view.
+  (step (lambda ((s int) (c int)) -> bool (let ((v (k/retain (view-of s 6)))) (reads! s v) (k/release v))))
+  (step (lambda ((s int) (c int)) -> bool (later! s 6 0)))
+  (step (lambda ((s int) (c int)) -> bool (later! s 7 50)))
+  (step (lambda ((s int) (c int)) -> bool (block! s)))
+  (step (lambda ((s int) (c int)) -> bool (spring c 6 8 1 1.0)))
+  (step (lambda ((s int) (c int)) -> bool (spring c 6 5 0 12.0)))
+  (step (lambda ((s int) (c int)) -> bool (spring c 5 24 0 40.0)))
+  (step (lambda ((s int) (c int)) -> bool (hero c 7)))
+  (frames! 0 3) (k/drain) (frames! 3 40)
+  (step (lambda ((s int) (c int)) -> bool (spring c 6 8 1 1.0)))
+  (frame! 41)
+  (step (lambda ((s int) (c int)) -> bool (progn (h/erase s 6) t)))
+  (frame! 42)
+  (step (lambda ((s int) (c int)) -> bool (progn (h/anim-reset s) t)))
+  (step (lambda ((s int) (c int)) -> bool (later! s 5 0)))
+  (step (lambda ((s int) (c int)) -> bool (spring c 5 5 0 12.0)))
+  ;; The controller goes with work and a clock that still run.
+  (let* ((s (h/of (controller))) (link (if (= s 0) 0 (k/retain (h/display-link s)))) (target (if (= link 0) 0 (k/retain (k/word link "target")))))
+    (on-gone) (k/drain)
+    (if (= target 0) t (k/send-1 target "onTick:" link))
+    (k/release target) (k/release link)))
+
+(def- probe ((name int)) -> i64 !ffi
+  (let* ((s (k/setup)) (_h (k/hooks (ffi-callback on-clear () -> void) (ffi-callback on-gone () -> void))) (memory (k/memory)) (_c (h/put! (k/area) (h/controller s)))
+         (pool (o/pool-push)) (_a (all-steps)) (_p (o/pool-pop pool)))
+    (k/total (list (k/check "the state is gone" (= (controller) 0)) (k/check (cat "the host keeps " (str (- (k/memory) memory)) " blocks of memory") (= (k/memory) (- memory 1)))
+      (k/check "no copied block is left" (= (k/blocks) 0))))))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

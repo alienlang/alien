@@ -1,0 +1,1024 @@
+;;; tests/touch/ios_host/host_double.aln -- A generic Objective-C runtime for tests of the hosted UIKit host on Linux.
+;;;
+;;; - It knows no UIKit behavior. A message `setFoo:` stores a property, `foo` or `isFoo` reads it back, and any other message
+;;;   answers 0. So a new part needs no change here unless it depends on what UIKit does by itself.
+;;; - Objects have real reference counts, associated objects, zeroing weak references, autorelease pools and copied blocks. Use of
+;;;   a freed object prints a `violation` line.
+;;; - With the trace on, every message but the bookkeeping ones prints a line. The count always runs.
+;;; - Methods that the host adds to a class receive their messages from here, with up to 4 integers and 8 doubles. A probe that
+;;;   needs more gets the method's address from double_imp and calls it with its exact type.
+;;;
+;;; - Every object is a handle with bit 63 set, except a controller and an object with indexed storage, whose memory the host reads. So a
+;;;   signed comparison of an object fails here, as it would on iOS.
+;;; - The host's calloc, realloc and free come here (test_ios_host.aln renames them). Each block ends at a page that nobody may touch,
+;;;   and a freed one is closed for good, so an overrun and a use after free end the process.
+;;; - HOST_SWEEP=nil, alloc, clear or gone runs a probe once for each message or allocation of its `sweep` case, in a process of its own.
+;;;   At that point the message answers 0, the allocation fails, or the probe's hook 0 or 1 runs. HOST_FAULT=nil:17 does it once.
+;;;
+;;; An object is 512 bytes: class at 0 (0 once freed, 1 for a class), references 8, properties 16, number 24, associations 32,
+;;; weak slots 40, text 48 and its length 56, superview 64, subview count 72 and array 80, the `_alien` variable 248, indexed
+;;; storage 256. A class has its name at 16, superclass 24, methods 32. A property is {next, key, kind, six words}.
+
+(import str :as s)
+
+(extern-c st-get "double_get" () -> i64)
+(extern-c st-set "double_set" ((p i64)) -> i64)
+(extern-c set-const "double_const" ((i i64) (v c-ptr)) -> i64)
+(extern-c c-getenv "getenv" ((n c-str)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+;; The text of an Alien error in the probe, which then answers 99.
+(extern-c last-error "probe_alien_last_error" () -> c-ptr)
+(extern-c probe "host_probe" ((name c-ptr)) -> i32)
+
+;; State words: pool depth 0, live objects 8, sends 16, trace on 24, selectors 32, classes 40, autoreleased 48, last number 56,
+;; main queue 64, violations 72, delays 80, copied blocks 88, probe buffer 96, guarded blocks 104 and their number 112, fault kind 120
+;; (1 nil, 2 alloc, 3 clear, 4 gone), its place 128, places passed 136, hooks 144 and 152, quiet 160, UIKit targets 168 and their meter 176, 1 at 184 if a frame leaves the bounds alone, text 232, 1 at 192 for the probes of part B (HOST_KIT=b),
+;; words of part B 248.
+;; A handle is the address of an object with the top byte 0xB4, as an unsigned number: bit 63 is set, as in the tagged objects of iOS and the heap
+;; addresses of Android. Signed, it is negative. addr gives the plain address of either.
+(def- tag () -> int 12970366926827028480)
+(def- addr ((p int)) -> int (if (>= p (tag)) (- p (tag)) p))
+(def- g ((p int) (at0 i64)) -> int !ffi (let ((v (ffi-read-i64 (addr p) at0))) (if (< v -5400000000000000000) (+ v 18446744073709551616) v)))
+(def- p! ((p int) (at0 i64) (v int)) -> bool !ffi
+  (progn (if (>= v (tag)) (ffi-write-ptr (addr p) at0 v) (ffi-write-i64 (addr p) at0 v)) t))
+(def- f ((p int) (at0 i64)) -> f64 !ffi (ffi-read-f64 (addr p) at0))
+(def- f! ((p int) (at0 i64) (v f64)) -> bool !ffi (progn (ffi-write-f64 (addr p) at0 v) t))
+(def- add! ((p int) (at0 i64) (d int)) -> int !ffi (let ((v (+ (g p at0) d))) (progn (p! p at0 v) v)))
+(def- cs ((p int)) -> str !ffi (or (ffi-read-cstr p 65536) ""))
+(def- block-of ((n i64)) -> int !ffi (c-calloc 1 n))
+(def- dup ((x str)) -> int !ffi (let ((p (block-of (fx+ (len x) 1)))) (if (= (len x) 0) p (progn (ffi-write-bytes p (len x) x) p))))
+(def- bad ((what str)) -> int (!ffi !io) (progn (add! (st-get) 72 1) (print (cat "violation: " what)) 0))
+
+;; ---- Memory with guard pages ----
+
+(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (at0 i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+;; n bytes that end at a closed page, at most 15 bytes early. The list has {next, address, bytes, mapping, its bytes} for each.
+(def- guarded ((n i64)) -> int !ffi
+  (let* ((size (fxand (fx+ n 15) -16)) (room (fxand (fx+ size 4095) -4096)) (base (c-mmap 0 (fx+ room 4096) 3 34 -1 0)) (p (+ base (fx- room size))) (e (block-of 40)) (d (st-get)))
+    (c-mprotect (+ base room) 4096 0)
+    (p! e 0 (g d 104)) (p! e 8 p) (p! e 16 n) (p! e 24 base) (p! e 32 (fx+ room 4096)) (p! d 104 e) (add! d 112 1) p))
+(def- entry-before ((e int) (p int)) -> int !ffi (cond ((= (g e 0) 0) 0) ((= (g (g e 0) 8) p) e) (t (entry-before (g e 0) p))))
+(def- on-free ((p int)) -> bool (!ffi !io)
+  (if (= p 0) t
+    (let* ((d (st-get)) (before (entry-before (+ d 104) p)))
+      (if (= before 0) (progn (bad "free of memory that is not allocated") nil)
+        (let ((e (g before 0))) (c-mprotect (g e 24) (g e 32) 0) (p! before 0 (g e 0)) (add! d 112 -1) t)))))
+(def- on-calloc ((n i64) (size i64)) -> int (!ffi !io) (if (fail-alloc) 0 (guarded (fx* n size))))
+(def- on-realloc ((p int) (n i64)) -> int (!ffi !io)
+  (if (fail-alloc) 0
+    (let ((q (guarded n)) (before (if (= p 0) 0 (entry-before (+ (st-get) 104) p))))
+      (if (= before 0) (if (= p 0) 0 (bad "realloc of memory that is not allocated"))
+        (let ((old (ffi-read-i64-fx (g before 0) 16))) (ffi-memcpy q p (if (fx< old n) old n)) (on-free p) 0))
+      q)))
+(export-c "guard_calloc" on-calloc ((n i64) (size i64)) -> c-ptr)
+(export-c "guard_realloc" on-realloc ((p c-ptr) (n i64)) -> c-ptr)
+(export-c "guard_free" on-free ((p c-ptr)) -> void)
+
+;; ---- Faults ----
+
+;; True once, at the place of the fault, if it is of this kind.
+(def- here ((lo i64) (hi i64)) -> bool !ffi
+  (let* ((d (st-get)) (k (g d 120))) (and (>= k lo) (<= k hi) (= (add! d 136 1) (g d 128)))))
+(def- fail-alloc () -> bool !ffi (here 2 2))
+(def- on-hook ((i i64) (f0 int)) -> i64 !ffi (progn (p! (st-get) (fx+ 144 (fx* 8 i)) f0) 0))
+(export-c "double_hook" on-hook ((i i64) (f0 c-ptr)) -> i64)
+(def- run-hook () -> bool !ffi
+  (let* ((d (st-get)) (h (g d (if (= (g d 120) 3) 144 152))) (off (= (b-word 32) 1)))
+    (if (= h 0) t (progn (if off (b-leave-main 0) 0) (call-c-fn (c-fn () -> void) h) (if off (b-leave-main 1) 0) t))))
+(def- one-of ((names str) (n str)) -> bool (s/contains names (cat " " n " ")))
+
+;; ---- Selectors and classes ----
+
+(def- intern ((node int) (name str)) -> int !ffi
+  (cond ((= node 0) (let ((n (block-of 16)) (d (st-get))) (p! n 0 (g d 32)) (p! n 8 (dup name)) (p! d 32 n) (g n 8)))
+        ((equal (cs (g node 8)) name) (g node 8))
+        (t (intern (g node 0) name))))
+(def- sel-of ((name str)) -> int !ffi (intern (g (st-get) 32) name))
+(def- on-sel ((name int)) -> int !ffi (sel-of (cs name)))
+(def- find-class ((c int) (n str)) -> int !ffi (if (or (= c 0) (equal (cs (g c 16)) n)) c (find-class (g c 40) n)))
+(def- make-class ((n str) (super int)) -> int !ffi
+  (let ((c (block-of 64)) (d (st-get))) (p! c 0 1) (p! c 16 (dup n)) (p! c 24 super) (p! c 40 (g d 40)) (p! d 40 c) c))
+(def- super-of ((n str)) -> str
+  (cond ((one-of " UILabel UIImageView UIScrollView UIControl UISnapshotView UIVisualEffectView " n) "UIView") ((one-of " UIButton UITextField UISwitch " n) "UIControl")
+        ((equal n "NSMutableArray") "NSArray") ((equal n "NSObject") "") (t "NSObject")))
+;; The context class exists only once the host has made it.
+(def- class-named ((n str)) -> int !ffi
+  (let ((c (find-class (g (st-get) 40) n)))
+    (cond ((not (= c 0)) c) ((or (equal n "") (s/starts-with n "AMUIKitContext")) 0) (t (make-class n (class-named (super-of n)))))))
+(def- on-class ((n int)) -> int !ffi (class-named (cs n)))
+(def- on-alloc-pair ((super int) (n int) (extra int)) -> int !ffi (if (fail-alloc) 0 (make-class (cs n) super)))
+(def- on-super-class ((c int)) -> int !ffi (if (= c 0) 0 (g c 24)))
+(def- on-class-of ((o int)) -> int !ffi (if (= o 0) 0 (g o 0)))
+(def- find-method ((m int) (sel int)) -> int !ffi (cond ((= m 0) 0) ((= (g m 8) sel) (g m 16)) (t (find-method (g m 0) sel))))
+(def- lookup ((c int) (sel int)) -> int !ffi
+  (if (= c 0) 0 (let ((imp (find-method (g c 32) sel))) (if (= imp 0) (lookup (g c 24) sel) imp))))
+(def- on-add-method ((c int) (sel int) (imp int) (types int)) -> bool !ffi
+  (if (or (= c 0) (not (= (find-method (g c 32) sel) 0))) nil
+    (let ((m (block-of 24))) (p! m 0 (g c 32)) (p! m 8 sel) (p! m 16 imp) (p! c 32 m) t)))
+;; Puts a method in front of one that a class has.
+(def- on-implement ((c int) (sel int) (imp int)) -> i64 !ffi
+  (let ((k (class-named (cs c))) (m (block-of 24))) (p! m 0 (g k 32)) (p! m 8 (sel-of (cs sel))) (p! m 16 imp) (p! k 32 m) 0))
+(def- kind-p ((c int) (n str)) -> bool !ffi (and (not (= c 0)) (or (equal (cs (g c 16)) n) (kind-p (g c 24) n))))
+(def- on-imp ((class int) (sel int)) -> int !ffi (lookup (class-named (cs class)) (sel-of (cs sel))))
+
+;; ---- Objects ----
+
+(def- instance ((c int)) -> int !ffi
+  (let ((o (+ (block-of 512) (if (kind-p c "AMUIKitViewController") 0 (tag)))) (d (st-get))) (p! o 0 c) (p! o 8 1) (p! o 24 (add! d 56 1)) (add! d 8 1) o))
+(def- on-create ((c int) (extra i64)) -> int !ffi
+  (if (or (= c 0) (fail-alloc)) 0
+    ;; The indexed storage ends at a closed page.
+    (let ((o (guarded (fx+ 256 extra))) (d (st-get))) (p! o 0 c) (p! o 8 1) (p! o 24 (add! d 56 1)) (add! d 8 1) (add! d 112 -1) o)))
+(def- on-indexed ((o int)) -> int (if (= o 0) 0 (+ (addr o) 256)))
+(def- label ((o int)) -> str !ffi
+  (cond ((= o 0) "nil") ((= (g o 0) 4243) "a block") ((= (g o 0) 1) (cs (g o 16))) ((kind-p (g o 0) "NSString") (cat "'" (cs (g o 48)) "'"))
+        (t (cat (cs (g (g o 0) 16)) "#" (str (g o 24))))))
+(def- auto ((o int)) -> int (!ffi !io)
+  (let ((d (st-get)) (n (block-of 16)))
+    (if (= (g d 0) 0) (bad "autorelease without a pool") 0)
+    (p! n 0 (g d 48)) (p! n 8 o) (p! d 48 n) o))
+(def- string ((x str)) -> int (!ffi !io)
+  (let ((o (instance (class-named "NSString")))) (p! o 48 (dup x)) (p! o 56 (len x)) (auto o)))
+(def- keep ((o int)) -> int (!ffi !io)
+  (cond ((= o 0) 0) ((= (g o 0) 4243) (copy-block o)) ((= (g o 0) 0) (bad "retain of a freed object")) (t (add! o 8 1) o)))
+(def- drop ((o int)) -> int (!ffi !io)
+  (cond ((= o 0) 0) ((= (g o 0) 4243) (drop-block o)) ((= (g o 0) 1) 0)
+        ((= (g o 0) 0) (bad (cat "release of freed object " (str (g o 24)))))
+        ((> (add! o 8 -1) 0) 0)
+        (t (clear-weak (g o 40)) (p! o 40 0)
+           (let ((imp (lookup (g o 0) (sel-of "dealloc"))))
+             (if (= imp 0) (finish o) (progn (call-c-fn (c-fn (c-ptr c-ptr) -> void) imp o (sel-of "dealloc")) 0))))))
+(def- finish ((o int)) -> int (!ffi !io)
+  (if (kind-p (g o 0) "UIView") (forget-recognizers (+ (st-get) 200) o 0) 0)
+  (drop-pairs (g o 32)) (drop-props (g o 16)) (if (kind-p (g o 0) "NSArray") (array-clear o) (drop-views o 0)) (p! o 0 0) (add! (st-get) 8 -1) 0)
+(def- drop-pairs ((n int)) -> int (!ffi !io)
+  (if (= n 0) 0 (progn (if (= (g n 24) 0) 0 (drop (g n 16))) (drop-pairs (g n 0)))))
+(def- drop-props ((n int)) -> int (!ffi !io) (if (= n 0) 0 (progn (if (= (g n 16) 2) (drop (g n 24)) 0) (drop-props (g n 0)))))
+(def- on-push () -> int !ffi (progn (add! (st-get) 0 1) (g (st-get) 48)))
+(def- on-pop ((token int)) -> bool (!ffi !io)
+  (let* ((d (st-get)) (n (g d 48)))
+    (if (= n token) (progn (add! d 0 -1) t) (progn (p! d 48 (g n 0)) (drop (g n 8)) (on-pop token)))))
+(def- on-store ((slot int) (o int)) -> bool (!ffi !io)
+  (let ((old (g slot 0))) (keep o) (p! slot 0 o) (drop old) t))
+(def- on-release ((o int)) -> bool (!ffi !io) (progn (drop o) t))
+
+;; Associations {next, key, value, policy}. Policy 0 stores the word as it is.
+(def- pair-of ((n int) (key int)) -> int !ffi (if (or (= n 0) (= (g n 8) key)) n (pair-of (g n 0) key)))
+(def- on-ref ((o int) (key int)) -> int !ffi (let ((n (if (= o 0) 0 (pair-of (g o 32) key)))) (if (= n 0) 0 (g n 16))))
+(def- on-set-ref ((o int) (key int) (v int) (policy int)) -> bool (!ffi !io)
+  (if (or (= policy 0) (= policy 1)) t (progn (bad "association policy") t))
+  (let* ((old (pair-of (g o 32) key)) (n (if (= old 0) (block-of 32) old)) (was (if (= (g n 24) 0) 0 (g n 16))))
+    (if (= old 0) (progn (p! n 0 (g o 32)) (p! n 8 key) (p! o 32 n)) t)
+    (p! n 16 (if (= policy 0) v (keep v))) (p! n 24 policy) (drop was) t))
+
+;; Weak slots {next, slot} hang off their object, which zeroes them when it goes.
+(def- clear-weak ((n int)) -> bool !ffi (if (= n 0) t (progn (p! (g n 8) 0 0) (clear-weak (g n 0)))))
+(def- forget-weak ((o int) (prev int) (n int) (slot int)) -> bool !ffi
+  (cond ((= n 0) t) ((= (g n 8) slot) (if (= prev 0) (p! o 40 (g n 0)) (p! prev 0 (g n 0)))) (t (forget-weak o n (g n 0) slot))))
+(def- on-store-weak ((slot int) (o int)) -> int !ffi
+  (let ((old (g slot 0)))
+    (if (= old 0) t (forget-weak old 0 (g old 40) slot))
+    (p! slot 0 o)
+    (if (= o 0) t (let ((n (block-of 16))) (p! n 0 (g o 40)) (p! n 8 slot) (p! o 40 n)))
+    o))
+(def- on-init-weak ((slot int) (o int)) -> int !ffi (progn (p! slot 0 0) (on-store-weak slot o)))
+(def- on-load-weak ((slot int)) -> int (!ffi !io) (keep (g slot 0)))
+(def- on-destroy-weak ((slot int)) -> bool !ffi (progn (on-store-weak slot 0) t))
+
+;; Blocks: a stack literal is copied, a heap block (class 4243) counts its references at 8.
+(def- copy-block ((b int)) -> int (!ffi !io)
+  (cond ((= b 0) 0) ((= (g b 0) 4243) (add! b 8 1) b) ((fail-alloc) 0)
+        ((not (= (g (g b 0) 0) 4242)) (bad "block class"))
+        (t (let* ((n (ffi-read-i64-fx (g b 24) 8)) (c (block-of n)))
+             (ffi-memcpy c b n) (p! c 0 4243) (p! c 8 1) (add! (st-get) 88 1)
+             (call-c-fn (c-fn (c-ptr c-ptr) -> void) (g (g b 24) 16) c b) c))))
+(def- drop-block ((b int)) -> int (!ffi !io)
+  (if (or (= b 0) (> (add! b 8 -1) 0)) 0
+    (progn (call-c-fn (c-fn (c-ptr) -> void) (g (g b 24) 24) b) (p! b 0 0) (add! (st-get) 88 -1) 0)))
+(def- on-drop-block ((b int)) -> bool (!ffi !io) (progn (drop-block b) t))
+
+;; The main queue runs when a probe asks for it, in order. A delay only counts.
+(def- on-async ((q int) (b int)) -> bool (!ffi !io)
+  (let ((n (block-of 16))) (p! n 8 (copy-block b)) (append! (+ (st-get) 64) n)))
+(def- append! ((slot int) (n int)) -> bool !ffi (if (= (g slot 0) 0) (p! slot 0 n) (append! (g slot 0) n)))
+(def- on-after ((when int) (q int) (b int)) -> bool (!ffi !io) (progn (add! (st-get) 80 when) (on-async q b)))
+;; dispatch_after_f and dispatch_async_f: an entry without a block has a function at 24 and its argument at 16.
+(def- on-async-f ((q int) (arg int) (work int)) -> bool (!ffi !io) (on-after-f 0 q arg work))
+(def- on-after-f ((when int) (q int) (arg int) (work int)) -> bool (!ffi !io)
+  (if (= q 0) (bad "no queue") 0)
+  (let ((n (block-of 32))) (add! (st-get) 80 when) (p! n 16 arg) (p! n 24 work) (append! (if (= q 9) (+ (b) 24) (+ (st-get) 64)) n)))
+(def- on-time ((when int) (delta int)) -> int delta)
+(def- on-drain () -> i64 (!ffi !io) (drain 0))
+(def- drain ((n i64)) -> i64 (!ffi !io)
+  (let* ((d (st-get)) (q (g d 64)))
+    (if (= q 0) n
+      (let ((pool (on-push)) (b (g q 8)))
+        (p! d 64 (g q 0))
+        (if (= b 0) (call-c-fn (c-fn (c-ptr) -> void) (g q 24) (g q 16)) (call-c-fn (c-fn (c-ptr) -> void) (g b 16) b))
+        (drop-block b) (on-pop pool) (drain (fx+ n 1))))))
+
+;; ---- Views ----
+
+(def- detach ((v int)) -> int (!ffi !io)
+  (let ((o (g v 64)))
+    (if (= o 0) 0 (progn (shift o (view-index o v 0)) (p! v 64 0) (drop v)))))
+;; The number of subviews for a view that is none: UIKit then inserts at the end.
+(def- view-index ((o int) (v int) (i i64)) -> i64 !ffi (if (or (>= i (g o 72)) (= (g (g o 80) (fx* 8 i)) v)) i (view-index o v (fx+ i 1))))
+(def- shift ((o int) (i i64)) -> int !ffi
+  (if (>= i (- (g o 72) 1)) (add! o 72 -1) (progn (p! (g o 80) (fx* 8 i) (g (g o 80) (fx+ 8 (fx* 8 i)))) (shift o (fx+ i 1)))))
+(def- insert-view ((o int) (v int) (i i64)) -> int (!ffi !io)
+  (keep v) (detach v) (if (= (g o 80) 0) (p! o 80 (block-of 2048)) t)
+  (let ((n (ffi-read-i64-fx (addr o) 72)))
+    (ffi-memmove (+ (g o 80) (fx+ 8 (fx* 8 i))) (+ (g o 80) (fx* 8 i)) (fx* 8 (fx- n i)))
+    (p! (g o 80) (fx* 8 i) v) (p! o 72 (+ n 1)) (p! v 64 o) 0))
+;; Below (0) or above (1) a subview, whose place counts once v has left its old one. The end without that subview.
+(def- insert-beside ((o int) (v int) (sibling int) (above i64)) -> int (!ffi !io)
+  (keep v) (detach v)
+  (let ((i (view-index o sibling 0))) (insert-view o v (if (>= i (g o 72)) i (fx+ i above))) (drop v)))
+(def- drop-views ((o int) (i i64)) -> int (!ffi !io)
+  (if (>= i (g o 72)) 0 (let ((v (g (g o 80) (fx* 8 i)))) (p! v 64 0) (drop v) (drop-views o (fx+ i 1)))))
+
+;; ---- Properties ----
+
+;; Kinds: 0 a word, 1 doubles, 2 an owned object.
+(def- prop-of ((n int) (key int)) -> int !ffi (if (or (= n 0) (= (g n 8) key)) n (prop-of (g n 0) key)))
+(def- prop! ((o int) (key int) (kind i64)) -> int !ffi
+  (let ((old (prop-of (g o 16) key)))
+    (if (= old 0) (let ((n (block-of 72))) (p! n 0 (g o 16)) (p! n 8 key) (p! n 16 kind) (p! o 16 n) n) old)))
+;; Doubles in the argument of a setter. Transforms come by address, C floats in the low half of a register.
+(def- doubles ((k str)) -> i64
+  (cond ((one-of " alpha cornerRadius borderWidth shadowRadius shadowOpacity zPosition minimumPressDuration allowableMovement " k) 1) ((one-of " center contentSize shadowOffset contentOffset " k) 2)
+        ((equal k "preferredFrameRateRange") 3) ((one-of " bounds frame safeAreaInsets " k) 4) ((equal k "transform") 6) (t 0)))
+(def- object-p ((k str)) -> bool
+  (one-of (cat " text font image backgroundColor textColor tintColor accessibilityLabel accessibilityIdentifier refreshControl "
+               "title placeholder name borderColor shadowColor detents presentedViewController ") k))
+(def- lower ((c str)) -> str (let ((b (byte c 0))) (if (and (>= b 65) (<= b 90)) (bytes-byte (+ b 32)) c)))
+(def- words ((p int) (i i64) (n i64)) -> str !ffi
+  (if (fx>= i n) "" (cat " " (str (f p (fx* 8 i))) (words p (fx+ i 1) n))))
+;; Stores a property and returns its trace text.
+(def- store ((o int) (k str) (a int) (x f64) (y f64) (w f64) (h f64)) -> str (!ffi !io)
+  (let* ((n (doubles k)) (kind (cond ((fx> n 0) 1) ((object-p k) 2) (t 0))) (q (prop! o (sel-of k) kind)))
+    (cond ((fx= n 6) (ffi-memcpy (+ q 24) a 48) (words (+ q 24) 0 6))
+          ((fx= n 3) (f! q 24 (low x)) (f! q 32 (low y)) (f! q 40 (low w)) (words (+ q 24) 0 3))
+          ((equal k "shadowOpacity") (f! q 24 (low x)) (words (+ q 24) 0 1))
+          ((fx> n 0) (f! q 24 x) (f! q 32 y) (f! q 40 w) (f! q 48 h) (words (+ q 24) 0 n))
+          ((fx= kind 2) (keep a) (drop (g q 24)) (p! q 24 a) (cat " " (label a)))
+          (t (p! q 24 a) (cat " " (str (if (> a 1099511627776) 1 a)))))))
+(def- low ((x f64)) -> f64 (f32-bits->f64 (f64->int (f64 (mod (f64->bits x) 4294967296)))))
+
+;; ---- Messages ----
+
+(def- note ((o int) (n str) (args str)) -> bool (!ffi !io)
+  (if (or (= (g (st-get) 24) 0)
+          (one-of " retain release autorelease alloc new init layer class bytes length isMainThread respondsToSelector: timestamp mainRunLoop count stringWithUTF8String: " n)) t
+    (progn (print (cat (label o) " " n args)) t)))
+
+;; A message, with the fault of this place: 0 instead of its answer, or a hook after it, as if UIKit had called the app.
+(def- on-send ((o int) (sel int) (a int) (b int) (c int) (e int) (x f64) (y f64) (w f64) (h f64) (x5 f64) (x6 f64) (x7 f64) (x8 f64)) -> int (!ffi !io)
+  (cond ((= o 0) (add! (st-get) 16 1) 0) ((here 1 1) (if (s/starts-with (cs sel) "init") (drop o) 0) 0)
+        ((here 3 4) (let ((r (deliver o sel a b c e x y w h x5 x6 x7 x8))) (run-hook) r)) (t (deliver o sel a b c e x y w h x5 x6 x7 x8))))
+;; Opt-in count of UIKit/Core Animation targets, including UIKit calls forwarded by NSInvocation.
+(def- count-ui ((o int)) -> bool !ffi
+  (let* ((kind (g o 0)) (name (if (= kind 0) "" (cs (g (if (= kind 1) o kind) 16)))))
+    (if (or (s/starts-with name "UI") (equal name "CALayer") (equal name "AMUIKitViewController"))
+      (progn (add! (st-get) 168 1) t) t)))
+(def- ui-meter ((on i64)) -> i64 !ffi (progn (p! (st-get) 176 on) 0))
+(export-c "double_ui_meter" ui-meter ((on i64)) -> i64)
+;; tree_parity.aln has numbers of a double in which a frame did not set the bounds.
+(def- plain-frames () -> i64 !ffi (progn (p! (st-get) 184 1) 0))
+(export-c "double_plain_frames" plain-frames () -> i64)
+(def- deliver ((o int) (sel int) (a int) (b int) (c int) (e int) (x f64) (y f64) (w f64) (h f64) (x5 f64) (x6 f64) (x7 f64) (x8 f64)) -> int (!ffi !io)
+  (b-after o (cs sel) a (answer o sel a b c e x y w h x5 x6 x7 x8)))
+(def- answer ((o int) (sel int) (a int) (b int) (c int) (e int) (x f64) (y f64) (w f64) (h f64) (x5 f64) (x6 f64) (x7 f64)
+               (x8 f64)) -> int (!ffi !io)
+  (add! (st-get) 16 1)
+  (if (= (g (st-get) 176) 1) (count-ui o) t)
+  (let* ((n (cs sel)) (imp (if (or (= o 0) (<= (g o 0) 1)) 0 (lookup (g o 0) sel))))
+    (cond ((= o 0) 0)
+          ((= (g o 0) 0) (bad (cat n " to freed object " (str (g o 24)))))
+          ((not (= imp 0))
+           (word (call-c-fn (c-fn (c-ptr c-ptr u64 u64 u64 u64 f64 f64 f64 f64 f64 f64 f64 f64) -> u64) imp o sel a b c e x y w h x5 x6 x7 x8)))
+          ((b-takes o n) (b-send o n a b c x y w h x5)) ((and (equal n "getReturnValue:") (s/starts-with (cs (g o 48)) "boundingRectWithSize:")) (b-text-rect o a))
+          ((one-of (part-c-shapes) n) (if (or (= c 0) (not (s/starts-with n "animateWith"))) t (progn (bad "a completion block") t)) (part-c-shaped o n a b x y w h))
+          ((= (g o 0) 1) (if (one-of (part-c-makers) n) (part-c-class o n a b) (class-send o n a b)))
+          ((and (fx> (len n) 4) (s/starts-with n "set") (s/ends-with n ":") (not (s/contains (sub n 0 (fx- (len n) 1)) ":")))
+           (let* ((k (cat (lower (sub n 3 4)) (sub n 4 (fx- (len n) 1)))) (line (store o k a x y w h))) (if (and (equal k "frame") (= (g (st-get) 184) 0)) (store o "bounds" 0 0.0 0.0 w h) "") (moved o n line) (if (equal k "gestureRecognizers") (forget-recognizers (+ (st-get) 200) o 0) 0) (note o n line) 0))
+          ((one-of (part-c-messages) n) (part-c-object o n a b c x))
+          ((and (not (kit-b)) (kind-p (g o 0) "NSArray") (one-of (array-messages) n)) (array-send o n a))
+          (t (object-send o n a b c x y)))))
+(def- word ((r int)) -> int r)
+(def- class-send ((o int) (n str) (a int) (b int)) -> int (!ffi !io)
+  (let ((name (cs (g o 16))))
+    (cond ((or (equal n "alloc") (equal n "new")) (instance o))
+          ((equal n "isMainThread") 1)
+          ((equal n "stringWithUTF8String:") (string (cs a)))
+          ((equal n "instanceMethodSignatureForSelector:") (let ((q (instance (class-named "NSMethodSignature")))) (p! q 48 a) (auto q)))
+          ((equal n "invocationWithMethodSignature:") (let ((q (instance (class-named "NSInvocation")))) (p! q 48 (g a 48)) (auto q)))
+          ((equal n "displayLinkWithTarget:selector:")
+           (let ((q (instance o))) (p! (prop! q (sel-of "target") 2) 24 (keep a)) (p! (prop! q (sel-of "action") 0) 24 b) (auto q)))
+          ((or (s/contains n "WithRed:") (equal n "mainRunLoop") (equal n "array") (equal n "dictionary") (equal n "buttonWithType:"))
+           (note o n "") (auto (instance (if (equal n "mainRunLoop") (class-named "NSRunLoop") o))))
+          (t (note o n (if (equal n "setDisableActions:") (cat " " (str (mod a 256))) "")) 0))))
+(def- object-send ((o int) (n str) (a int) (b int) (c int) (x f64) (y f64)) -> int (!ffi !io)
+  (cond
+    ((or (equal n "retain") (equal n "copy")) (keep o)) ((equal n "release") (drop o)) ((equal n "autorelease") (auto o)) ((equal n "init") o)
+    ((and (equal n "initWithBytes:length:encoding:") (or (not (= c 4)) (and (= a 0) (> b 0)))) (bad "string bytes"))
+    ((and (equal n "initWithBytes:length:encoding:") (> b 0) (bad-byte a (f64->int (f64 b)) 0)) (drop o) 0)
+    ((equal n "initWithBytes:length:encoding:") (p! o 48 (dup (if (= b 0) "" (ffi-read-str a (f64->int (f64 b)))))) (p! o 56 b) o)
+    ((equal n "isEqualToString:") (if (equal (cs (g o 48)) (cs (g a 48))) 1 0)) ((equal n "length") (g o 56)) ((equal n "bytes") (g o 48))
+    ((equal n "respondsToSelector:") 1) ((equal n "isKindOfClass:") (if (kind-p (g o 0) (cs (g a 16))) 1 0))
+    ((and (equal n "setSelector:") (kind-p (g o 0) "NSInvocation")) (p! o 48 a) 0)
+    ((equal n "invokeWithTarget:")
+     (if (= a 0) (bad "an invocation without a target") 0)
+     (if (= (g (st-get) 176) 1) (count-ui a) t)
+     (p! o 88 a) 0)
+    ((equal n "setArgument:atIndex:") (if (or (< b 2) (and (> b 5) (s/starts-with (cs (g o 48)) "boundingRect"))) (bad "no such argument") 0) (ffi-memcpy (+ (addr o) (fx+ 264 (fx* 40 (fx- (f64->int (f64 b)) 2)))) a (if (equal (cs (g o 48)) "convertRect:fromView:") (if (= b 2) 32 8) (if (and (= b 2) (s/starts-with (cs (g o 48)) "boundingRect")) 16 8))) (add! o 96 1) 0)
+    ;; A method with arguments answers with its first one.
+    ((and (equal n "getReturnValue:") (s/ends-with (cs (g o 48)) "InView:") (not (= (prop-of (g (g o 88) 16) (sel-of (point-key (cs (g o 48)) "0"))) 0)))
+     (point-of (g o 88) (cs (g o 48)) a))
+    ((and (equal n "getReturnValue:") (s/ends-with (cs (g o 48)) ":")) (ffi-memcpy a (+ (addr o) 264) (if (s/ends-with (cs (g o 48)) "InView:") 16 32)) 0)
+    ((equal n "getReturnValue:") (struct-result (g o 88) (g o 48) a))
+    ((equal n "layer") (let ((q (prop! o (sel-of "layer") 2))) (if (= (g q 24) 0) (p! q 24 (instance (class-named "CALayer"))) t) (g q 24)))
+    ((equal n "invalidate") (note o n "") (p! (prop! o (sel-of "invalidated") 0) 24 1) 0)
+    ((equal n "superview") (g o 64)) ((equal n "removeFromSuperview") (note o n "") (detach o))
+    ((and (= a 0) (or (equal n "addSubview:") (s/starts-with n "insertSubview:"))) (bad (cat n " nil")))
+    ((equal n "addSubview:") (note o n (cat " " (label a))) (insert-view o a (ffi-read-i64-fx (addr o) 72)))
+    ((equal n "insertSubview:atIndex:") (note o n (cat " " (label a) " " (str b))) (insert-view o a (f64->int (f64 b))))
+    ((equal n "insertSubview:belowSubview:") (note o n (cat " " (label a) " " (label b))) (insert-beside o a b 0))
+    ((equal n "insertSubview:aboveSubview:") (note o n (cat " " (label a) " " (label b))) (insert-beside o a b 1))
+    ((equal n "setContentOffset:animated:") (note o n (store o "contentOffset" 0 x y 0.0 0.0)) 0)
+    ((equal n "setObject:forKey:") (if (or (= a 0) (= b 0)) (bad "nil in a collection") 0) (note o n (cat " " (label a) " " (label b))) (let ((q (prop! o (entry b) 2))) (keep a) (drop (g q 24)) (p! q 24 a) 0))
+    ((equal n "objectForKey:") (let ((q (prop-of (g o 16) (entry a)))) (if (= q 0) 0 (g q 24))))
+    (t (other-send o n a b c))))
+;; A recognizer that a probe gave location0 and location1 answers them to locationInView:, and so on.
+(def- point-key ((n str) (i str)) -> str (cat (sub n 0 (fx- (len n) 7)) i))
+(def- point-of ((o int) (n str) (out int)) -> int !ffi
+  (let ((x (prop-of (g o 16) (sel-of (point-key n "0")))) (y (prop-of (g o 16) (sel-of (point-key n "1")))))
+    (ffi-write-f64 out 0 (f x 24)) (ffi-write-f64 out 8 (if (= y 0) 0.0 (f y 24))) 0))
+(def- inside ((v int) (o int)) -> bool !ffi (and (not (= v 0)) (or (= v o) (inside (g v 64) o))))
+;; An initializer answers its object. subviews has a count only. Data of a string is another string, since both keep bytes and a length. A value that was never set is 0, but views and controls start out enabled. The getter of a BOOL has an "is" in front.
+;; Targets and recognizers are traced with their arguments.
+(def- note-send ((o int) (n str) (a int) (b int) (c int)) -> int (!ffi !io)
+  (note o n (cond ((s/ends-with n "forControlEvents:") (cat " " (str c))) ((s/ends-with n "GestureRecognizer:") (cat " " (label a))) ((equal n "requireGestureRecognizerToFail:") (cat " " (label a)))
+                  ((equal n "setTitleColor:forState:") (cat " " (label a) " " (str b))) (t ""))) 0)
+(def- other-send ((o int) (n str) (a int) (b int) (c int)) -> int (!ffi !io)
+  (if (s/ends-with n "GestureRecognizer:") (note-recognizer o n a) 0)
+  (note-send o n a b c)
+  (let ((q (prop-of (g o 16) (sel-of (plain n)))))
+    (cond ((one-of " enabled userInteractionEnabled opaque scrollEnabled firstResponder on hidden " n) (bad (cat "UIKit has no method " n))) ((s/starts-with n "initWith") o) ((equal n "isDescendantOfView:") (if (inside o a) 1 0)) ((equal n "isEqual:") (if (or (= o a) (and (= (on-class-of o) (class-named "NSString")) (= (on-class-of a) (g o 0)) (equal (cs (g o 48)) (cs (g a 48))))) 1 0))
+          ((equal n "dataUsingEncoding:") (if (bad-byte (g o 48) (len (cs (g o 48))) 0) 0 (string (cs (g o 48))))) ((not (= q 0)) (g q 24)) ((one-of " isEnabled isUserInteractionEnabled " n) 1)
+          ((equal n "subviews") (let ((r (instance (class-named "NSArray")))) (p! (prop! r (sel-of "count") 0) 24 (g o 72)) (auto r))) (t 0))))
+;; Dictionaries and caches keep an entry as a property: strings by text, numbers by value, other keys by address.
+(def- entry ((k int)) -> int !ffi
+  (sel-of (cond ((= (g k 0) 1) (cat "entry @" (str k))) ((or (kind-p (g k 0) "NSMutableData") (kind-p (g k 0) "NSData")) (cat "entry data" (b-octets (g k 48) 0 (f64->int (f64 (g k 56)))))) ((or (kind-p (g k 0) "NSString") (kind-p (g k 0) "NSNumber")) (cat "entry " (cs (g k 48)))) (t (cat "entry @" (str k))))))
+;; isFoo reads property foo.
+(def- plain ((n str)) -> str (if (and (s/starts-with n "is") (fx> (len n) 2)) (cat (lower (sub n 2 3)) (sub n 3 (len n))) n))
+;; Copies the doubles of a stored property. One that was never set is zero, an unset transform the identity.
+(def- struct-result ((o int) (sel int) (out int)) -> int (!ffi !io)
+  (let* ((k (cs sel)) (q (prop-of (g o 16) sel)) (n (cond ((equal k "safeAreaInsets") 4) ((equal k "size") 2) (t (doubles k)))))
+    (if (fx= n 0) (bad (cat "no struct result: " k)) 0)
+    (if (= q 0) (progn (ffi-memset out 0 (fx* 8 n)) (if (fx= n 6) (progn (f! out 0 1.0) (f! out 24 1.0)) t) 0)
+      (progn (ffi-memcpy out (+ q 24) (fx* 8 n)) 0))))
+
+;; objc_msgSend for a method that returns a double: arm64 has one entry, but here the caller reads another register.
+(def- on-send-f ((o int) (sel int) (x f64)) -> f64 (!ffi !io)
+  (add! (st-get) 16 1)
+  (cond ((or (= o 0) (here 1 1)) 0.0) ((equal (cs sel) "scaledValueForValue:") (f64* x (if (= (b-word 0) 0) 1.0 2.0))) ((= (g o 0) 0) (f64 (bad "double getter of a freed object")))
+        (t (let ((q (prop-of (g o 16) sel))) (cond ((not (= q 0)) (f q 24)) ((equal (cs sel) "alpha") 1.0) (t 0.0))))))
+(def- fp-entry () -> int !ffi (ffi-callback on-send-f ((o c-ptr) (sel c-ptr) (x f64)) -> f64))
+(def- on-super ((info int) (sel int) (a int) (b int) (c int) (e int)) -> int (!ffi !io)
+  (let ((imp (lookup (g info 8) sel)))
+    (cond ((= (g (g info 0) 0) 0) (bad (cat "super " (cs sel) " of a freed object")))
+          ((not (= imp 0)) (call-c-fn (c-fn (c-ptr c-ptr u64 u64 u64 u64) -> u64) imp (g info 0) sel a b c e))
+          ((equal (cs sel) "dealloc") (finish (g info 0))) ((equal (cs sel) "init") (g info 0)) (t (b-put 184 a) (b-put 192 (+ (b-word 192) 1)) (super-send (g info 0) (cs sel))))))
+;; UIView's own getter answers what was set, for a class that overrides it too.
+(def- super-send ((o int) (n str)) -> int (!ffi !io)
+  (note o (cat "super " n) "") (let ((q (prop-of (g o 16) (sel-of n)))) (if (= q 0) 0 (g q 24))))
+;; NSLog with a line, "%@" and a line, or "%@: %d", a line and a number. The other registers hold anything.
+(def- on-log ((fmt int) (text int) (x i64)) -> bool (!ffi !io)
+  (let ((f (if (= fmt 0) "" (cs (g fmt 48)))))
+    (if (= (g (st-get) 160) 1) t
+      (let ((line (cat "log: " (cond ((equal f "%@") (cs (g text 48))) ((equal f "%@: %d") (cat (cs (g text 48)) ": " (str x))) (t f))))) (event line) (print line) t))))
+;; Core Foundation strings, at +1. A byte order mark is dropped if external.
+(def- owned-string ((x str)) -> int !ffi (let ((o (instance (class-named "NSString")))) (p! o 48 (dup x)) (p! o 56 (len x)) o))
+(def- on-cstring ((alloc int) (p int) (encoding i64)) -> int (!ffi !io) (if (or (not (= alloc 0)) (not (fx= encoding 134217984))) (bad "string arguments") 0) (if (fail-alloc) 0 (owned-string (cs p))))
+(def- on-string-bytes ((alloc int) (p int) (n i64) (encoding i64) (external i64)) -> int (!ffi !io)
+  (if (or (not (= alloc 0)) (and (= p 0) (fx> n 0)) (fx> external 1) (not (or (fx= encoding 134217984) (fx= encoding 1536)))) (bad "string arguments") 0)
+  (let ((mark (and (fx= external 1) (fx>= n 3) (fx= (ffi-read-u8 p 0) 239) (fx= (ffi-read-u8 p 1) 187) (fx= (ffi-read-u8 p 2) 191))))
+    (cond ((or (bad-byte p n 0) (fail-alloc)) 0) ((fx= n 0) (owned-string "")) (mark (owned-string (ffi-read-str (+ p 3) (fx- n 3)))) (t (owned-string (ffi-read-str p n))))))
+;; The double's idea of bad UTF-8: a byte 255.
+(def- bad-byte ((p int) (n i64) (i i64)) -> bool !ffi (and (fx< i n) (or (fx= (ffi-read-u8 p i) 255) (bad-byte p n (fx+ i 1)))))
+(export-c "CFStringCreateWithCString" on-cstring ((a c-ptr) (p c-ptr) (e u32)) -> c-ptr)
+(export-c "CFStringCreateWithBytes" on-string-bytes ((a c-ptr) (p c-ptr) (n i64) (e u32) (x u32)) -> c-ptr)
+
+;; CFStringCreateWithFormat for up to two ints and an object, at +1.
+(def- on-format ((alloc int) (options int) (fmt int) (a int) (b int)) -> int !ffi (owned-string (filled (cs (g fmt 48)) a b)))
+(def- filled ((f0 str) (a int) (b int)) -> str !ffi
+  (let ((i (s/index-of f0 "%")))
+    (if (or (null i) (< i 0)) f0
+      (cat (sub f0 0 i) (if (equal (sub f0 (+ i 1) (+ i 2)) "@") (cs (g a 48)) (str (signed a))) (filled (sub f0 (+ i 2) (len f0)) b 0)))))
+(def- signed ((x int)) -> int (let ((v (mod x 4294967296))) (if (>= v 2147483648) (- v 4294967296) v)))
+(export-c "CFStringCreateWithFormat" on-format ((a c-ptr) (o c-ptr) (f0 c-ptr) (x u64) (y u64)) -> c-ptr)
+
+;; ---- The shell's exception wrappers ----
+
+;; A block with invoke address 0 stands for one that throws.
+(def- throws-p ((b int)) -> bool !ffi (= (g b 16) 0))
+(def- try-create ((b int) (kind int) (config int) (parent int) (emit int)) -> int !ffi
+  (if (throws-p b) 0 (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr) -> c-ptr) (g b 16) b kind config parent emit)))
+(def- try-update ((b int) (view int) (config int)) -> i64 !ffi
+  (if (throws-p b) 0 (progn (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> void) (g b 16) b view config) 1)))
+(def- try-destroy ((b int) (view int)) -> i64 !ffi
+  (if (throws-p b) 0 (progn (call-c-fn (c-fn (c-ptr c-ptr) -> void) (g b 16) b view) 1)))
+(def- try-effect ((b int) (id i64) (service int) (body int) (done int)) -> i64 !ffi
+  (if (throws-p b) 0 (progn (call-c-fn (c-fn (c-ptr u32 c-ptr c-ptr c-ptr) -> void) (g b 16) b id service body done) 1)))
+
+;; ---- Part C additions to the double ----
+
+;; Private Part C control words, 128 bytes: failure mode 0, wrapped-presentation hook 8, mock engine on 16, its pops 24, epoch 32,
+;; slot 40 and result 48.
+(def- part-c-area () -> int !ffi (+ (on-area) 1920))
+(def- part-c-fault () -> str !ffi (let ((x (g (part-c-area) 0))) (if (= x 0) "" (cs x))))
+(def- part-c-shapes () -> str
+  " initWithFrame: initWithEffect: colorWithWhite:alpha: colorWithRed:green:blue:alpha: initWithDuration:dampingRatio:animations: animateWithDuration:delay:options:animations:completion: presentViewController:animated:completion: dismissViewControllerAnimated:completion: ")
+(def- part-c-makers () -> str
+  " systemBlueColor whiteColor blackColor labelColor separatorColor systemBackgroundColor secondarySystemBackgroundColor systemGroupedBackgroundColor secondarySystemFillColor clearColor effectWithStyle: arrayWithCapacity: begin commit setDisableActions: respondsToSelector: customDetentWithIdentifier:resolver: mediumDetent ")
+(def- part-c-messages () -> str
+  " subviews isDescendantOfView: view viewIfLoaded sheetPresentationController setTitleColor:forState: setTitle:forState: addTarget:action:forControlEvents: dataUsingEncoding: CGColor colorWithAlphaComponent: snapshotViewAfterScreenUpdates: addCompletion: startAnimation layoutIfNeeded setNeedsStatusBarAppearanceUpdate ")
+(def- array-messages () -> str " count objectAtIndex: objectAtIndexedSubscript: lastObject firstObject addObject: removeLastObject removeAllObjects containsObject: ")
+
+;; A color keeps its name as text, which a dump shows.
+(def- unit ((x f64)) -> i64 (f64->int (f64+ 0.5 (f64* 255.0 x))))
+(def- named-color ((class int) (name str)) -> int (!ffi !io) (let ((o (auto (instance class)))) (p! o 48 (dup name)) o))
+;; The mock records only lifetimes and messages, not UIKit rendering.
+(def- held-prop ((o int) (name str) (v int)) -> int (!ffi !io)
+  (let ((q (prop! o (sel-of name) 2)) (kept (keep v))) (drop (g q 24)) (p! q 24 kept) kept))
+;; UIKit copies a block, which may be on the stack.
+(def- held-block ((o int) (name str) (b int)) -> int (!ffi !io) (let ((c (copy-block b))) (held-prop o name c) (drop c)))
+(def- word-prop ((o int) (name str) (v int)) -> int !ffi (progn (p! (prop! o (sel-of name) 0) 24 v) 0))
+(def- read-prop ((o int) (name str)) -> int !ffi
+  (if (= o 0) 0 (let ((q (prop-of (g o 16) (sel-of name)))) (if (= q 0) 0 (g q 24)))))
+(def- keep-new ((o int) (name str) (cls str)) -> int !ffi
+  (let ((v (read-prop o name)))
+    (if (= v 0) (let ((fresh (instance (class-named cls)))) (p! (prop! o (sel-of name) 2) 24 fresh) fresh) v)))
+(def- ancestor-p ((v int) (root int)) -> bool !ffi
+  (and (not (= v 0)) (or (= v root) (ancestor-p (g v 64) root))))
+
+;; An array keeps its objects like subviews without a parent.
+(def- array-add ((arr int) (item int)) -> int (!ffi !io)
+  (if (= item 0) (bad "nil array element")
+    (let ((n (ffi-read-i64-fx (addr arr) 72)))
+      (if (= (g arr 80) 0) (p! arr 80 (block-of 2048)) t)
+      (keep item) (p! (g arr 80) (fx* 8 n) item) (p! arr 72 (+ n 1)) 0)))
+(def- array-pop ((arr int)) -> int (!ffi !io)
+  (if (= (g arr 72) 0) (bad "removeLastObject of an empty array") (let ((v (g (g arr 80) (fx* 8 (fx- (ffi-read-i64-fx (addr arr) 72) 1)))))
+                                                                    (add! arr 72 -1) (drop v) 0)))
+(def- array-at ((arr int) (i int)) -> int (!ffi !io)
+  (if (or (< i 0) (>= i (g arr 72))) (bad "array index") (g (g arr 80) (fx* 8 (f64->int (f64 i))))))
+(def- array-has ((arr int) (item int) (i i64)) -> int !ffi (cond ((>= i (g arr 72)) 0) ((= (g (g arr 80) (fx* 8 i)) item) 1)
+                                                             (t (array-has arr item (fx+ i 1)))))
+(def- array-clear ((arr int)) -> int (!ffi !io) (if (= (g arr 72) 0) 0 (progn (array-pop arr) (array-clear arr))))
+(def- array-send ((o int) (n str) (a int)) -> int (!ffi !io)
+  (cond ((equal n "count") (g o 72)) ((equal n "addObject:") (array-add o a)) ((equal n "removeLastObject") (array-pop o))
+        ((equal n "removeAllObjects") (array-clear o)) ((equal n "containsObject:") (array-has o a 0))
+        ((equal n "lastObject") (if (= (g o 72) 0) 0 (array-at o (- (g o 72) 1)))) ((equal n "firstObject") (if (= (g o 72) 0) 0 (array-at o 0)))
+        (t (array-at o a))))
+(def- subviews ((v int) (arr int) (i i64)) -> int (!ffi !io)
+  (if (>= i (g v 72)) arr (progn (array-add arr (g (g v 80) (fx* 8 i))) (subviews v arr (fx+ i 1)))))
+
+;; UIBlurEffect, colors, and detent factories return autoreleased objects. A custom detent owns its resolver.
+(def- part-c-class ((o int) (name str) (a int) (b int)) -> int (!ffi !io)
+  (cond ((equal name "respondsToSelector:") (if (equal (part-c-fault) "no-native") 0 1))
+        ((one-of " begin commit setDisableActions: " name)
+         (let ((x (if (equal name "setDisableActions:") (cat " " (str (mod a 256))) ""))) (note o name x) (event (cat (cs (g o 16)) " " name x))))
+        ((s/starts-with name "array") (note o name "") (auto (instance (class-named "NSMutableArray"))))
+        ((equal name "effectWithStyle:") (named-color o (cat "style " (str a))))
+        ((and (equal name "customDetentWithIdentifier:resolver:") (= a 0)) (bad "nil identifier"))
+        ((equal name "customDetentWithIdentifier:resolver:") (let ((v (named-color o (cat "custom " (cs (g a 48)))))) (held-block v "resolver" b) v))
+        (t (note o name "") (named-color o name))))
+
+;; Match the ABI of the few messages that need both integer and floating point argument registers.
+(def- part-c-shaped ((o int) (name str) (a int) (b int) (x f64) (y f64) (w f64) (h f64)) -> int (!ffi !io)
+  (cond ((equal name "initWithFrame:") (store o "frame" 0 x y w h) (store o "bounds" 0 0.0 0.0 w h) o)
+        ((equal name "initWithEffect:") (held-prop o "effect" a) o)
+        ((equal name "colorWithRed:green:blue:alpha:") (note o name "")
+         (named-color o (cat "rgba " (str (unit x)) " " (str (unit y)) " " (str (unit w)) " " (str (unit h)))))
+        ((equal name "colorWithWhite:alpha:") (named-color o (cat "white " (str x) " " (str y))))
+        ((equal name "presentViewController:animated:completion:") (show-controller o a b))
+        ((equal name "dismissViewControllerAnimated:completion:") (dismiss-controller o a))
+        ((equal name "animateWithDuration:delay:options:animations:completion:")
+         (event (cat "animate " (str x) " delay " (str y) " options " (str a))) (run-part-c-block b))
+        (t (held-block o "animations" a) (word-prop o "duration" (f64->bits x)) (word-prop o "damping" (f64->bits y)) o)))
+;; A controller makes its view when it is asked for. A sheet's has bounds of its own.
+(def- new-view ((o int)) -> int (!ffi !io)
+  (let ((old (read-prop o "view")) (v (keep-new o "view" "UIView"))) (if (= old 0) (store v "bounds" 0 1.0 2.0 390.0 700.0) "") v))
+(def- run-part-c-block ((b int)) -> int !ffi
+  (if (= b 0) 0 (progn (call-c-fn (c-fn (c-ptr i64) -> void) (g b 16) b 0) 0)))
+
+;; Snapshot, control and sheet semantics used by the projection probe.
+(def- part-c-object ((o int) (name str) (a int) (b int) (c int) (x f64)) -> int (!ffi !io)
+  (note-send o name a b c)
+  (cond ((equal name "subviews") (subviews o (auto (instance (class-named "NSArray"))) 0))
+        ((equal name "isDescendantOfView:") (if (ancestor-p o a) 1 0))
+        ;; What it has loaded, unless a probe says something else.
+        ((equal name "viewIfLoaded") (let ((q (prop-of (g o 16) (sel-of name)))) (if (= q 0) (read-prop o "view") (g q 24))))
+        ((equal name "view") (new-view o))
+        ((equal name "sheetPresentationController") (if (equal (part-c-fault) "no-presentation") 0 (keep-new o "sheetPresentationController"
+                                                                                                     "UIPresentationController")))
+        ((equal name "setTitleColor:forState:") (held-prop o (cat "titleColor" (if (= b 0) "" (str b))) a) 0)
+        ((equal name "setTitle:forState:") (held-prop o (cat "title" (if (= b 0) "" (str b))) a) 0)
+        ((equal name "addTarget:action:forControlEvents:") (word-prop o "target" a) (word-prop o "action" b) (word-prop o "events" c))
+        ((equal name "dataUsingEncoding:") (if (or (not (= a 4)) (bad-byte (g o 48) (len (cs (g o 48))) 0)) 0 (string (cs (g o 48)))))
+        ((equal name "CGColor") o)
+        ((equal name "colorWithAlphaComponent:") (named-color (g o 0) (cat (cs (g o 48)) " " (str x))))
+        ((equal name "snapshotViewAfterScreenUpdates:")
+         (event (cat "snapshot " (str a))) (if (equal (part-c-fault) "snapshot") 0 (auto (instance (class-named "UISnapshotView")))))
+        ((equal name "addCompletion:") (held-block o "completion" a) 0)
+        ((equal name "startAnimation")
+         (event (cat "spring " (str (bits->f64 (read-prop o "duration"))) " damping " (str (bits->f64 (read-prop o "damping")))))
+         (run-part-c-block (read-prop o "animations"))
+         (let ((d (read-prop o "completion"))) (if (= d 0) t (on-async 0 d))) 0)
+        (t (event (cat (cs (g (g o 0) 16)) " " name)))))
+
+;; UIKit's modal rules. A controller that presents another takes down that one and all above it; one that presents nothing passes the
+;; dismissal to its own presenter. A presenter has room for one controller: UIKit logs a second one and does nothing.
+(def- show-controller ((owner int) (next int) (animate int)) -> int (!ffi !io)
+  (if (or (not (= (read-prop owner "presentedViewController") 0)) (not (= (g (part-c-area) 96) 0))) (event "UIKit refuses to present")
+    (let ((pc (keep-new next "sheetPresentationController" "UIPresentationController")))
+      (event (cat "present animated " (str (mod animate 256))))
+      (held-prop owner "presentedViewController" next)
+      (word-prop next "presentingViewController" owner) (word-prop pc "presentedViewController" next))))
+(def- dismiss-controller ((o int) (animate int)) -> int (!ffi !io)
+  (event (cat "dismiss animated " (str (mod animate 256))))
+  (let ((child (read-prop o "presentedViewController")) (above (read-prop o "presentingViewController")))
+    (cond ((not (= child 0)) (take-down o)) ((not (= above 0)) (take-down above)) (t 0))))
+(def- take-down ((o int)) -> int (!ffi !io)
+  (let ((child (read-prop o "presentedViewController")))
+    (if (= child 0) 0
+      (progn (take-down child) (word-prop child "presentingViewController" 0)
+        (let ((pc (read-prop child "sheetPresentationController"))) (if (= pc 0) 0 (word-prop pc "presentedViewController" 0)))
+        (held-prop o "presentedViewController" 0) 0))))
+
+;; The shell's wrapper: it can call back into the app first, or fail as UIKit does when it throws.
+(def- part-c-try-present ((owner int) (next int) (animate i64) (done int)) -> i64 (!ffi !io)
+  (let ((hook (g (part-c-area) 8)))
+    (if (not (= hook 0)) (call-c-fn (c-fn (c-ptr c-ptr) -> void) hook owner next) t)
+    (if (or (= done 0) (= next 0)) t (progn (bad "a completion block") t))
+    (cond ((equal (part-c-fault) "presentation") 0)
+          ((and (= next 0) (= (g (part-c-area) 88) 1))
+           (if (or (= done 0) (not (= (g (part-c-area) 96) 0))) t
+             (progn (event "dismiss, not done yet") (p! (part-c-area) 96 (keep owner)) (p! (part-c-area) 104 (copy-block done)) t)) 1)
+          ((= next 0) (dismiss-controller owner animate) (run-done done) 1) (t (show-controller owner next animate) 1))))
+(def- run-done ((b int)) -> bool !ffi (if (= b 0) t (progn (call-c-fn (c-fn (c-ptr) -> void) (g b 16) b) t)))
+;; UIKit ends a dismissal in a later turn. With control word 11 set the shell's wrapper leaves it to this, and refuses new sheets until then.
+(def- part-c-left () -> i64 (!ffi !io)
+  (let* ((area (part-c-area)) (owner (g area 96)) (b (g area 104)))
+    (if (= owner 0) 0 (progn (p! area 96 0) (p! area 104 0) (dismiss-controller owner 0) (run-done b) (drop-block b) (drop owner) 1))))
+(export-c "double_part_c_left" part-c-left () -> i64)
+(export-c "am_host_try_present" part-c-try-present ((o c-ptr) (v c-ptr) (a i32) (b c-ptr)) -> i32)
+
+;; Observe the real engine boundary in the probe; delegate other cases to the real reconciler.
+(extern-c part-c-real-pop "__real_am_ios_host_send_dismiss_modal" ((engine c-ptr) (epoch u32) (slot u32) (ms u32)) -> i32)
+(def- part-c-pop ((engine int) (epoch i64) (slot i64) (ms i64)) -> i64 !ffi
+  (let ((area (part-c-area)))
+    (if (= (g area 16) 0) (part-c-real-pop engine epoch slot ms)
+      (progn (event (cat "pop to " (str slot) " at epoch " (str epoch) (if (fx= ms 0) "" " with a time"))) (add! area 24 1) (p! area 32 epoch)
+        (p! area 40 slot) (ffi-read-i64-fx area 48)))))
+(export-c "double_part_c_pop" part-c-pop ((h c-ptr) (e u32) (d u32) (t0 u32)) -> i32)
+
+;; ---- What a probe can read as text ----
+
+;; A line of the text, for what a dump can't show: the order of transactions, animations and presentations, and start values of motions.
+(def- on-event ((line int)) -> int !ffi (event (cs line)))
+(export-c "double_event" on-event ((line c-ptr)) -> c-ptr)
+(def- event ((line str)) -> int !ffi (if (= (g (st-get) 160) 1) 0 (append-text line)))
+(def- append-text ((line str)) -> int !ffi (let ((n (block-of 16)) (d (st-get))) (p! n 0 (g d 232)) (p! n 8 (dup line)) (p! d 232 n) 0))
+(def- lines ((n int) (acc (list str))) -> str !ffi (if (= n 0) (bytes-concat acc) (lines (g n 0) (cons (cs (g n 8)) (cons "\n" acc)))))
+(def- moved ((o int) (n str) (text str)) -> int !ffi (if (one-of " setAlpha: setTransform: " n) (event (cat (cs (g (g o 0) 16)) " " n text)) 0))
+;; The name of a class. That of the host's context class ends with the address of the class that it belongs to.
+(def- class-text ((o int)) -> str !ffi (let ((n (cs (g (g o 0) 16)))) (if (s/starts-with n "AMUIKitContext_") "AMUIKitContext" n)))
+;; What an object looks like as the value of a property.
+(def- shown ((o int)) -> str !ffi
+  (cond ((= o 0) "nil") ((= (g o 0) 1) (cs (g o 16))) ((not (= (g o 48) 0)) (cat "'" (cs (g o 48)) "'")) (t (class-text o))))
+(def- shown-prop ((q int)) -> str !ffi
+  (let ((k (cs (g q 8))) (v (g q 24)))
+    (cat " " k "="
+      (cond ((= (g q 16) 1) (words (+ q 24) 0 (fxmax 1 (doubles k)))) ((equal k "detents") (detents v 0)) ((= (g q 16) 2) (shown v))
+        ((equal k "action") (cs v))
+            ((one-of " delegate target selectedDetentIdentifier cornerCurve " k) (shown v)) ((> v 1000000) "set") (t (str v))))))
+(def- fxmax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+;; Each detent, and the height that a custom one gives in sheets of at most 100 and 1,000 points.
+(def- detents ((arr int) (i i64)) -> str !ffi
+  (if (or (= arr 0) (>= i (g arr 72))) ""
+    (let* ((d (g (g arr 80) (fx* 8 i))) (b (read-prop d "resolver")))
+      (cat " " (shown d) (if (= b 0) "" (cat " " (str (resolved b 100.0)) " " (str (resolved b 1000.0)))) (detents arr (fx+ i 1))))))
+(def- resolved ((b int) (max0 f64)) -> f64 !ffi
+  (let ((ctx (instance (class-named "UIDetentContext")))) (f! (prop! ctx (sel-of "maximumDetentValue") 1) 24 max0)
+    (call-c-fn (c-fn (c-ptr c-ptr) -> f64) (g b 16) b ctx)))
+;; The properties in the order of their names. Views, presentation links and blocks have lines of their own or none.
+(def- props ((n int)) -> (list str) !ffi
+  (cond
+    ((= n 0) nil)
+    ((one-of " layer view sheetPresentationController presentedViewController presentingViewController resolver " (cs (g n 8)))
+     (props (g n 0)))
+    (t (cons (shown-prop n) (props (g n 0))))))
+(def- listed ((xs (list str))) -> str (bytes-concat (s/sort-strings xs)))
+(def- dump-view ((v int) (pad str)) -> int !ffi
+  (event (cat pad (cs (g (g v 0) 16)) (listed (props (g v 16)))))
+  (let ((ly (read-prop v "layer"))) (if (or (= ly 0) (null (props (g ly 16)))) 0 (event (cat pad " layer" (listed (props (g ly 16)))))))
+  (dump-kids v pad 0))
+;; The subviews on one line each, but the last one in full.
+(def- dump-top ((v int) (pad str)) -> int !ffi (progn (event (cat pad (cs (g (g v 0) 16)) (listed (props (g v 16))))) (dump-most v (cat pad "  ") 0)))
+(def- dump-most ((v int) (pad str) (i i64)) -> int !ffi
+  (cond ((>= i (g v 72)) 0) ((= (+ i 1) (g v 72)) (dump-view (g (g v 80) (fx* 8 i)) pad))
+        (t (let ((k (g (g v 80) (fx* 8 i)))) (event (cat pad (cs (g (g k 0) 16)) (listed (props (g k 16))) " with " (str (g k 72))))
+             (dump-most v pad (fx+ i 1))))))
+(def- dump-kids ((v int) (pad str) (i i64)) -> int !ffi (if (>= i (g v 72)) 0 (progn (dump-view (g (g v 80) (fx* 8 i)) (cat pad "  "))
+                                                                                (dump-kids v pad (fx+ i 1)))))
+;; The view of a controller, its last subview in full, then what it presents.
+(def- dump-controller ((c int)) -> int !ffi
+  (event (cat (cs (g (g c 0) 16)) (listed (props (g c 16)))))
+  (let ((pc (read-prop c "sheetPresentationController")) (v (read-prop c "view")) (next (read-prop c "presentedViewController")))
+    (if (= pc 0) 0 (event (cat " presentation" (listed (props (g pc 16))))))
+    (if (= v 0) 0 (dump-top v "  "))
+    (if (= next 0) 0 (dump-controller next))))
+(def- on-dump ((o int)) -> int !ffi (if (kind-p (g o 0) "UIView") (dump-view o "") (dump-controller o)))
+;; All lines since the last call.
+(def- on-text () -> int !ffi (let ((x (lines (g (st-get) 232) nil))) (p! (st-get) 232 0) (dup x)))
+(export-c "double_dump" on-dump ((o c-ptr)) -> c-ptr)
+(export-c "double_text" on-text () -> c-ptr)
+
+;; ---- An event of a hosted view ----
+
+;; am_ios_host_send_native_event, which needs a running app. It keeps what it got at 904 of the probe buffer: node, handler, code, the two numbers,
+;; the number of bytes, their copy and how often it was called.
+(def- on-native-event ((h int) (id i64) (hd i64) (epoch i64) (code i64) (a i64) (b i64) (p int) (n i64) (ms i64)) -> i64 !ffi
+  (let ((w (+ (on-area) 904)))
+    (p! w 0 id) (p! w 8 hd) (p! w 16 code) (p! w 24 a) (p! w 32 b) (p! w 40 n) (p! w 48 (dup (if (fx= n 0) "" (ffi-read-str p n)))) (add! w 56 1) 0))
+(export-c "am_ios_host_send_native_event" on-native-event
+  ((h c-ptr) (id u32) (hd u32) (epoch u32) (code i32) (a u32) (b i32) (p c-ptr) (n u32) (ms u32)) -> i32)
+
+;; ---- What probes ask for ----
+
+(def- on-new ((class int)) -> int !ffi (instance (class-named (cs class))))
+(def- on-area () -> int !ffi (let ((d (st-get))) (if (= (g d 96) 0) (p! d 96 (block-of 2048)) t) (g d 96)))
+(def- on-count ((i i64)) -> int !ffi (g (st-get) i))
+(def- on-trace ((on i64)) -> i64 !ffi (progn (p! (st-get) 24 on) on))
+(def- on-prop ((o int) (k int) (i i64)) -> f64 !ffi
+  (let ((q (prop-of (g o 16) (sel-of (cs k))))) (if (= q 0) -1.0e9 (f q (fx+ 24 (fx* 8 i))))))
+(def- on-word ((o int) (k int)) -> int !ffi (let ((q (prop-of (g o 16) (sel-of (cs k))))) (if (= q 0) 0 (g q 24))))
+(def- on-set-double ((o int) (k int) (x f64)) -> bool !ffi (f! (prop! o (sel-of (cs k)) 1) 24 x))
+
+(export-c "sel_registerName" on-sel ((n c-ptr)) -> c-ptr)
+(export-c "objc_getClass" on-class ((n c-ptr)) -> c-ptr)
+(export-c "objc_getProtocol" on-sel ((n c-ptr)) -> c-ptr)
+(export-c "objc_allocateProtocol" on-sel ((n c-ptr)) -> c-ptr)
+(export-c "objc_registerProtocol" yes ((p c-ptr)) -> void)
+(export-c "objc_allocateClassPair" on-alloc-pair ((c c-ptr) (n c-ptr) (x u64)) -> c-ptr)
+(export-c "objc_registerClassPair" yes ((c c-ptr)) -> void)
+(def- yes ((c int)) -> bool t)
+(export-c "class_getSuperclass" on-super-class ((c c-ptr)) -> c-ptr)
+(export-c "object_getClass" on-class-of ((o c-ptr)) -> c-ptr)
+(export-c "class_addMethod" on-add-method ((c c-ptr) (s c-ptr) (i c-ptr) (t0 c-ptr)) -> bool)
+(export-c "class_addProtocol" both ((c c-ptr) (p c-ptr)) -> bool)
+(def- both ((c int) (p int)) -> bool t)
+(export-c "class_getInstanceVariable" ivar ((c c-ptr) (n c-ptr)) -> c-ptr)
+(def- ivar ((c int) (n int)) -> int !ffi (if (equal (cs n) "_alien") 248 0))
+(export-c "ivar_getOffset" same ((v c-ptr)) -> i64)
+(def- same ((v int)) -> int v)
+(export-c "class_createInstance" on-create ((c c-ptr) (x i64)) -> c-ptr)
+(export-c "double_implement" on-implement ((c c-ptr) (s c-ptr) (i c-ptr)) -> i64)
+(export-c "object_getIndexedIvars" on-indexed ((o c-ptr)) -> c-ptr)
+;; Probes other than Part D run on the main thread.
+(def- on-main-thread () -> i64 1)
+(export-c "double_main_thread" on-main-thread () -> i32)
+(export-c "objc_autoreleasePoolPush" on-push () -> c-ptr)
+(export-c "objc_autoreleasePoolPop" on-pop ((p c-ptr)) -> void)
+(export-c "objc_retain" keep ((o c-ptr)) -> c-ptr)
+(export-c "objc_release" on-release ((o c-ptr)) -> void)
+(export-c "objc_storeStrong" on-store ((slot c-ptr) (o c-ptr)) -> void)
+(export-c "objc_getAssociatedObject" on-ref ((o c-ptr) (k c-ptr)) -> c-ptr)
+(export-c "objc_setAssociatedObject" on-set-ref ((o c-ptr) (k c-ptr) (v c-ptr) (p u64)) -> void)
+(export-c "objc_initWeak" on-init-weak ((s c-ptr) (o c-ptr)) -> c-ptr)
+(export-c "objc_storeWeak" on-store-weak ((s c-ptr) (o c-ptr)) -> c-ptr)
+(export-c "objc_loadWeakRetained" on-load-weak ((s c-ptr)) -> c-ptr)
+(export-c "objc_destroyWeak" on-destroy-weak ((s c-ptr)) -> void)
+(export-c "double_block_copy" copy-block ((b c-ptr)) -> c-ptr)
+(export-c "double_block_release" on-drop-block ((b c-ptr)) -> void)
+(export-c "dispatch_async" on-async ((q c-ptr) (b c-ptr)) -> void)
+(export-c "dispatch_after" on-after ((w u64) (q c-ptr) (b c-ptr)) -> void)
+(export-c "dispatch_after_f" on-after-f ((w u64) (q c-ptr) (a c-ptr) (f0 c-ptr)) -> void)
+(export-c "dispatch_async_f" on-async-f ((q c-ptr) (a c-ptr) (f0 c-ptr)) -> void)
+(export-c "dispatch_time" on-time ((w u64) (d i64)) -> u64)
+(export-c "objc_msgSend" on-send
+  ((o c-ptr) (s c-ptr) (a u64) (b u64) (c u64) (e u64) (x f64) (y f64) (w f64) (h f64) (x5 f64) (x6 f64) (x7 f64) (x8 f64)) -> u64)
+(export-c "objc_msgSendSuper" on-super ((i c-ptr) (s c-ptr) (a u64) (b u64) (c u64) (e u64)) -> u64)
+(export-c "NSLog" on-log ((f0 c-ptr) (text c-ptr) (x i32)) -> void)
+(export-c "objc_autorelease" auto ((o c-ptr)) -> c-ptr)
+(export-c "objc_retainBlock" copy-block ((b c-ptr)) -> c-ptr)
+;; A probe can fail just this wrapper once, like a setter that raises on relabeling.
+(def- try-set-label ((v int) (label int)) -> i64 (!ffi !io)
+  (if (and (not (= label 0)) (= (g (on-area) 872) 1))
+    (progn (p! (on-area) 872 0) 0)
+    (progn (on-send v (sel-of "setAccessibilityLabel:") label 0 0 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) 1)))
+(def- label-setter () -> int !ffi (ffi-callback try-set-label ((v c-ptr) (label c-ptr)) -> i64))
+(export-c "am_host_label_setter" label-setter () -> c-ptr)
+(export-c "am_host_try_create" try-create ((b c-ptr) (k c-ptr) (c c-ptr) (p c-ptr) (e c-ptr)) -> c-ptr)
+(export-c "am_host_try_update" try-update ((b c-ptr) (v c-ptr) (c c-ptr)) -> i32)
+(export-c "am_host_try_destroy" try-destroy ((b c-ptr) (v c-ptr)) -> i32)
+(export-c "am_host_try_effect" try-effect ((b c-ptr) (id u32) (s c-ptr) (x c-ptr) (d c-ptr)) -> i32)
+(export-c "double_new" on-new ((c c-ptr)) -> c-ptr)
+(export-c "double_imp" on-imp ((c c-ptr) (s c-ptr)) -> c-ptr)
+(export-c "double_area" on-area () -> c-ptr)
+(export-c "double_count" on-count ((i i32)) -> i64)
+(export-c "double_trace" on-trace ((on i32)) -> i64)
+(export-c "double_drain" on-drain () -> i64)
+(export-c "double_fp_entry" fp-entry () -> c-ptr)
+(export-c "double_prop" on-prop ((o c-ptr) (k c-ptr) (i i32)) -> f64)
+(export-c "double_word" on-word ((o c-ptr) (k c-ptr)) -> c-ptr)
+(export-c "double_set_prop" on-set-double ((o c-ptr) (k c-ptr) (x f64)) -> void)
+
+;; ---- Part B: text, fonts, animators, images and workers ----
+
+;; Its words, in a block at state word 248: Dynamic Type doubles sizes 0, UIView animations off 8, Reduce Motion 16, workers' queue 24, off
+;; main 32, the app's files 40, newest guarded block that a worker may read 48, message of a one-shot callback 56 and its function 64,
+;; bitmap width 72, height 80 and none 88, no preparing 96 (1 answers nil, 2 no such method), 104 is free. Label color 160, text width 168 and options 176, last argument to super 184 and calls 192, queues made 200, changes in a later turn 208, a listener 216. The last started
+;; animator: count 112, duration 120, curve 128 or 99, mass 136, stiffness 144, damping 152.
+(def- b () -> int !ffi (let ((d (st-get))) (if (= (g d 248) 0) (p! d 248 (block-of 256)) t) (g d 248)))
+(def- b-word ((i i64)) -> int !ffi (g (b) i))
+(def- b-put ((i i64) (v int)) -> i64 !ffi (progn (p! (b) i v) 0))
+(def- b-double ((i i64)) -> f64 !ffi (f (b) i))
+(export-c "double_b_word" b-word ((i i64)) -> c-ptr)
+(export-c "double_b_put" b-put ((i i64) (v c-ptr)) -> i64)
+(export-c "double_b_double" b-double ((i i64)) -> f64)
+;; The app's bundle as names with a space around each: photo_1.jpg for a file, bad:photo_2.jpg for one that is no image, named:hero.
+(def- b-has ((n str)) -> bool !ffi (let ((p (b-word 40))) (and (not (= p 0)) (one-of (cs p) n))))
+(def- b-set-files ((p int)) -> i64 !ffi (b-put 40 (dup (cs p))))
+(export-c "double_b_files" b-set-files ((p c-ptr)) -> i64)
+(def- b-new ((class str)) -> int (!ffi !io) (auto (instance (class-named class))))
+(def- b-with ((o int) (k str) (kind i64) (v int)) -> int !ffi (progn (p! (prop! o (sel-of k) kind) 24 v) o))
+(def- b-text ((class str) (x str)) -> int (!ffi !io) (let ((o (b-new class))) (p! o 48 (dup x)) (p! o 56 (len x)) o))
+;; An image with the size that the probe set, and what it was made from.
+(def- b-image ((from str)) -> int (!ffi !io)
+  (let ((o (b-text "UIImage" from)))
+    (b-with (b-with (b-with o "pixelWidth" 0 (if (= (b-word 72) 0) 16 (b-word 72))) "pixelHeight" 0 (if (= (b-word 80) 0) 32 (b-word 80))) "none" 0 (b-word 88))))
+(def- b-get ((o int) (k str)) -> int !ffi (let ((q (if (= o 0) 0 (prop-of (g o 16) (sel-of k))))) (if (= q 0) 0 (g q 24))))
+;; NSData of n bytes at p, and an HTTP response.
+(def- b-data ((p int) (n i64)) -> int (!ffi !io) (let* ((o (b-new "NSData")) (q (block-of (fx+ n 1)))) (ffi-memcpy q p n) (p! o 48 q) (p! o 56 n) o))
+(export-c "double_b_data" b-data ((p c-ptr) (n i64)) -> c-ptr)
+
+(def- b-class ((o int) (n str) (a int) (b0 int) (c int) (x f64) (y f64)) -> int (!ffi !io)
+  (cond
+    ((equal n "defaultMetrics") (b-new "UIFontMetrics"))
+    ((equal n "systemFontOfSize:weight:") (let ((r (b-new "UIFont"))) (f! (prop! r (sel-of "lineHeight") 1) 24 x) (f! (prop! r (sel-of "weight") 1) 24 y) r))
+    ((equal n "numberWithUnsignedLongLong:") (let ((r (b-text "NSNumber" (cat "#" (str a))))) (b-with r "unsignedLongLongValue" 0 a)))
+    ((equal n "dictionaryWithObjects:forKeys:count:") (let ((r (b-new "NSDictionary"))) (if (= c 1) (b-keep r (g a 0) (g b0 0)) (bad "dictionary count")) r))
+    ((equal n "dataWithBytes:length:") (b-data a (f64->int (f64 b0))))
+    ((equal n "dataWithLength:") (let ((r (b-new "NSMutableData"))) (p! r 48 (block-of (fx+ (f64->int (f64 a)) 1))) (p! r 56 a) r))
+    ((equal n "setWithCapacity:") (b-new "NSMutableSet"))
+    ((equal n "labelColor") (let ((r (b-word 160))) (if (= r 0) (progn (b-put 160 (instance o)) (b-word 160)) r)))
+    ((equal n "URLWithString:") (if (= a 0) 0 (b-text "NSURL" (cs (g a 48)))))
+    ((equal n "mainBundle") (b-new "NSBundle"))
+    ((equal n "ephemeralSessionConfiguration") (b-new "NSURLSessionConfiguration"))
+    ((equal n "sessionWithConfiguration:delegate:delegateQueue:") (if (or (= a 0) (= b0 0) (not (= c 0))) (bad "session arguments") 0) (b-with (b-with (b-new "NSURLSession") "delegate" 2 (keep b0)) "configuration" 2 (keep a)))
+    ((equal n "imageNamed:") (if (= (g a 56) 0) (bad "an image without a name") 0) (if (b-has (cat "named:" (cs (g a 48)))) (b-image (cs (g a 48))) 0))
+    ((equal n "imageWithContentsOfFile:") (if (= a 0) (bad "a file without a path") 0) (if (b-has (cs (g a 48))) (b-image (cs (g a 48))) 0))
+    ((equal n "imageWithData:")
+     (cond
+       ((= a 0) 0)
+       ((= (g a 56) 0) 0)
+       (t (b-image "data"))))
+    ((equal n "configurationWithPointSize:weight:") (let ((r (b-new "UIImageSymbolConfiguration"))) (f! (prop! r (sel-of "pointSize") 1) 24 x) (b-with r "weight" 0 a)))
+    ((equal n "systemImageNamed:withConfiguration:") (if (or (= a 0) (= b0 0)) (bad "symbol arguments") 0) (if (equal (cs (g a 48)) "unknown") 0 (b-with (b-image (cs (g a 48))) "configuration" 2 (keep b0))))
+    ((equal n "setAnimationsEnabled:") (if (> a 1) (bad "a BOOL argument") 0) (b-put 8 (- 1 a)) 0)
+    ((equal n "areAnimationsEnabled") (- 1 (b-word 8)))
+    (t (bad n))))
+(def- b-keep ((o int) (value int) (key int)) -> int (!ffi !io)
+  (if (or (= value 0) (= key 0)) (bad "nil in a collection") (let ((q (prop! o (entry key) 2))) (keep value) (drop (g q 24)) (p! q 24 value) 0)))
+
+;; What only a fault explains: a violation, but not in a fault run.
+(def- b-odd ((what str)) -> int (!ffi !io) (if (= (g (st-get) 160) 1) 0 (bad what)))
+;; Object messages. The host sends each of these only to the class named here, except the ones on every view.
+(def- b-object ((o int) (n str) (a int) (b0 int) (c int) (x f64) (y f64) (w f64) (h f64) (x5 f64)) -> int (!ffi !io)
+  (cond
+    ((equal n "setObject:forKey:cost:") (b-keep o a b0) (p! (prop-of (g o 16) (entry b0)) 32 c) 0)
+    ((equal n "removeAllObjects") (b-empty o 0 (g o 16)))
+    ((equal n "containsObject:")
+     (cond
+       ((= a 0) (bad "nil in a set"))
+       ((= (prop-of (g o 16) (entry a)) 0) 0)
+       (t 1)))
+    ((equal n "addObject:") (b-keep o a a))
+    ((and (equal n "count") (kind-p (g o 0) "NSMutableSet")) (b-length (g o 16)))
+    ((equal n "dataUsingEncoding:") (if (= a 4) (b-text "NSData" (cs (g o 48))) (bad "encoding")))
+    ((equal n "mutableBytes") (g o 48))
+    ((equal n "initWithAnimationCurve:") (b-with o "curve" 0 a))
+    ((equal n "initWithMass:stiffness:damping:initialVelocity:")
+     (if (f64= (f64+ h x5) 0.0) 0 (bad "a velocity"))
+     (let ((q (prop! o (sel-of "spring") 1))) (f! q 24 x) (f! q 32 y) (f! q 40 w) o))
+    ((equal n "initWithDuration:timingParameters:") (f! (prop! o (sel-of "duration") 1) 24 x) (b-with o "timing" 2 (keep a)))
+    ((equal n "addAnimations:") (if (= a 0) (bad "no block") 0) (b-with o "changes" 2 (copy-block a)) 0)
+    ((equal n "addCompletion:") (if (= a 0) (bad "no block") 0) (b-with o "completion" 2 (copy-block a)) 0)
+    ((equal n "startAnimation") (b-start o))
+    ((equal n "removeAnimationForKey:")
+     (let* ((keys (b-get o "animationKeys")) (left (- (b-get keys "count") 1))) (if (equal (cs (g a 48)) "transform") (if (= left 0) (b-with o "animationKeys" 0 0) (b-with keys "count" 0 left)) (bad "animation key")) 0))
+    ((equal n "titleForState:") (if (= a 0) 0 (bad "a state")) (b-get o "title"))
+    ((equal n "setTitle:forState:") (if (= b0 0) 0 (bad "a state")) (if (= (b-word 8) 0) (b-odd "an animated title") 0) (store o "title" a 0.0 0.0 0.0 0.0) 0)
+    ((equal n "titleLabel") (let ((q (prop! o (sel-of "titleLabel") 2))) (if (= (g q 24) 0) (p! q 24 (instance (class-named "UILabel"))) t) (g q 24)))
+    ((equal n "setOn:animated:") (b-with o "on" 0 a) (b-with o "onAnimated" 0 b0) 0)
+    ((equal n "becomeFirstResponder") (b-with o "firstResponder" 0 (- 1 (b-get o "refuses"))) (- 1 (b-get o "refuses")))
+    ((equal n "resignFirstResponder") (b-with o "firstResponder" 0 0) 1)
+    ((equal n "CGImage") (if (= (b-get o "none") 1) 0 o))
+    ((equal n "imageByPreparingForDisplay") (if (= (b-word 96) 1) 0 (let ((r (b-image (cs (g o 48))))) (b-with (b-with r "prepared" 0 1) "pixelWidth" 0 (b-get o "pixelWidth")))))
+    ((equal n "imageWithRenderingMode:") (b-with (b-with (b-image (cs (g o 48))) "renderingMode" 0 a) "configuration" 2 (keep (b-get o "configuration"))))
+    ((equal n "addOperationWithBlock:") (let ((e (block-of 16))) (p! e 8 (copy-block a)) (append! (+ (b) 24) e) 0))
+    ((equal n "pathForResource:ofType:")
+     (let ((path (cat (cs (g a 48)) "." (cs (g b0 48))))) (if (or (b-has path) (b-has (cat "bad:" path))) (string path) 0)))
+    ((equal n "absoluteString") (string (cs (g o 48))))
+    ((equal n "host") (b-host (cs (g o 48))))
+    ((equal n "URL") (b-get o "uRL"))
+    ((equal n "CGColor") (b-get o "cGColor"))
+    ((equal n "dataTaskWithURL:completionHandler:") (b-with (b-with (b-new "NSURLSessionDataTask") "completion" 2 (copy-block b0)) "url" 2 (keep a)))
+    ((equal n "resume") (b-with o "resumed" 0 (+ (b-get o "resumed") 1)) 0)
+    ((equal n "cancel") (b-with o "cancelled" 0 (+ (b-get o "cancelled") 1)) 0)
+    (t (bad n))))
+;; Drops the entries of a cache. Its limits and its name stay.
+(def- b-empty ((o int) (kept int) (n int)) -> int (!ffi !io)
+  (if (= n 0) (progn (p! o 16 kept) 0)
+    (let ((next (g n 0)))
+      (if (s/starts-with (cs (g n 8)) "entry ") (progn (drop (g n 24)) (b-empty o kept next)) (progn (p! n 0 kept) (b-empty o n next))))))
+;; A data key by its bytes, which can be zero.
+(def- b-octets ((p int) (i i64) (n i64)) -> str !ffi (if (fx= i n) "" (cat " " (str (ffi-read-u8 p i)) (b-octets p (fx+ i 1) n))))
+(def- b-length ((n int)) -> int !ffi (if (= n 0) 0 (+ 1 (b-length (g n 0)))))
+(def- b-host ((x str)) -> int (!ffi !io)
+  (if (fx< (len x) 10) 0
+    (let* ((r (sub x (fx+ (s/index-of x "//") 2) (len x))) (i (s/index-of r "/")) (h (if (or (null i) (< i 0)) r (sub r 0 i)))) (if (equal h "") 0 (string h)))))
+;; UIKit runs the changes at once and the completion in a later turn.
+(def- b-start ((o int)) -> int (!ffi !io)
+  (let* ((timing (b-get o "timing")) (spring (prop-of (g timing 16) (sel-of "spring"))) (change (b-get o "changes")) (done (b-get o "completion")))
+    (b-put 112 (+ (b-word 112) 1)) (f! (b) 120 (f (prop! o (sel-of "duration") 1) 24)) (b-put 128 (if (= spring 0) (b-get timing "curve") 99))
+    (if (= spring 0) 0 (ffi-memcpy (+ (b) 136) (+ spring 24) 24))
+    (cond ((= change 0) 0) ((= (b-word 208) 1) (let ((e (block-of 16))) (p! e 8 (copy-block change)) (append! (+ (st-get) 64) e) 0))
+          (t (call-c-fn (c-fn (c-ptr) -> i64) (g change 16) change) 0))
+    (if (= done 0) 0 (let ((e (block-of 16))) (p! e 8 (copy-block done)) (append! (+ (st-get) 64) e) 0))))
+(def- b-names () -> str
+  (cat " defaultMetrics systemFontOfSize:weight: numberWithUnsignedLongLong: dictionaryWithObjects:forKeys:count: dataWithBytes:length: dataWithLength: setWithCapacity: labelColor "
+       "URLWithString: mainBundle ephemeralSessionConfiguration sessionWithConfiguration:delegate:delegateQueue: imageNamed: imageWithContentsOfFile: "
+       "imageWithData: configurationWithPointSize:weight: systemImageNamed:withConfiguration: setAnimationsEnabled: areAnimationsEnabled "))
+(def- b-object-names () -> str
+  (cat " setObject:forKey:cost: containsObject: addObject: dataUsingEncoding: mutableBytes initWithAnimationCurve: initWithMass:stiffness:damping:initialVelocity: "
+       "initWithDuration:timingParameters: addAnimations: addCompletion: startAnimation removeAnimationForKey: titleForState: setTitle:forState: titleLabel setOn:animated: "
+       "becomeFirstResponder resignFirstResponder CGColor CGImage imageByPreparingForDisplay imageWithRenderingMode: addOperationWithBlock: pathForResource:ofType: absoluteString host URL "
+       "dataTaskWithURL:completionHandler: resume cancel "))
+;; True for a message that this section answers. Part C has answers of its own for arrays, colors and its animators, and gives them in every
+;; probe but those of part B.
+(def- kit-b () -> bool !ffi (= (g (st-get) 192) 1))
+(def- b-shared ((o int) (n str)) -> bool !ffi
+  (cond ((= (g o 0) 1) (one-of (part-c-makers) n)) ((one-of " addCompletion: startAnimation " n) (= (b-get o "timing") 0))
+        ;; A URL that a probe made from properties.
+        ((one-of " host absoluteString " n) (= (g o 48) 0))
+        ((one-of (array-messages) n) (kind-p (g o 0) "NSArray")) (t (or (one-of (part-c-shapes) n) (one-of (part-c-messages) n)))))
+(def- b-takes ((o int) (n str)) -> bool !ffi (and (or (kit-b) (not (b-shared o n))) (b-answers o n)))
+(def- b-answers ((o int) (n str)) -> bool !ffi
+  (if (= (g o 0) 1) (one-of (b-names) n)
+    (or (one-of (b-object-names) n) (and (equal n "removeAllObjects") (or (kind-p (g o 0) "NSCache") (kind-p (g o 0) "NSMutableSet"))) (and (equal n "count") (kind-p (g o 0) "NSMutableSet")))))
+(def- b-send ((o int) (n str) (a int) (b0 int) (c int) (x f64) (y f64) (w f64) (h f64) (x5 f64)) -> int (!ffi !io)
+  (note o n "") (if (= (g o 0) 1) (b-class o n a b0 c x y) (b-object o n a b0 c x y w h x5)))
+;; What UIKit does besides, once a message has its answer. A BOOL leaves the upper bits undefined: here NO is 256. A worker may not use a view, a
+;; layer or an invocation. An image view gives its layer the contents.
+(def- b-after ((o int) (n str) (a int) (r int)) -> int (!ffi !io) (if (kit-b) (b-after-send o n a r) r))
+(def- b-after-send ((o int) (n str) (a int) (r int)) -> int (!ffi !io)
+  (if (and (= (b-word 32) 1) (> (g o 0) 1) (or (kind-p (g o 0) "UIView") (kind-p (g o 0) "CALayer") (kind-p (g o 0) "NSInvocation") (kind-p (g o 0) "UIViewController"))) (bad (cat n " off main")) 0)
+  (if (and (equal n "setImage:") (> (g o 0) 1) (kind-p (g o 0) "UIImageView")) (let ((l (object-send o "layer" 0 0 0 0.0 0.0))) (b-with l "contents" 0 a) 0) 0)
+  (let ((want (b-word 56)) (f0 (b-word 64)))
+    (if (or (= want 0) (not (equal (cs want) n))) 0
+      (let ((off (b-word 32))) (b-put 56 0) (if (= off 1) (b-leave-main 0) 0) (call-c-fn (c-fn () -> i64) f0) (if (= off 1) (b-leave-main 1) 0))))
+  (cond ((and (= r 1) (equal n "respondsToSelector:") (= (b-word 96) 2)) 256) ((and (= r 1) (equal n "isMainThread") (= (b-word 32) 1)) 256)
+        ((and (= r 0) (one-of " isEqualToString: containsObject: isKindOfClass: respondsToSelector: isFirstResponder becomeFirstResponder isEnabled areAnimationsEnabled " n)) 256) (t r)))
+;; The recognizers that views own, the newest first, as {next, recognizer} at state word 200.
+(def- note-recognizer ((o int) (n str) (a int)) -> int (!ffi !io)
+  (cond ((= a 0) 0)
+        ((equal n "addGestureRecognizer:")
+         (forget-recognizers (+ (st-get) 200) 0 a) (let ((e (block-of 16)) (d (st-get))) (keep a) (p! e 0 (g d 200)) (p! e 8 a) (p! d 200 e) (word-prop a "view" o)))
+        ((equal n "removeGestureRecognizer:") (forget-recognizers (+ (st-get) 200) 0 a)) (t 0)))
+;; Those of view o, or a alone.
+(def- forget-recognizers ((slot int) (o int) (a int)) -> int (!ffi !io)
+  (let ((e (g slot 0)))
+    (cond ((= e 0) 0) ((or (= (g e 8) a) (and (not (= o 0)) (= (read-prop (g e 8) "view") o)))
+                       (let ((x (g e 8))) (p! slot 0 (g e 0)) (word-prop x "view" 0) (drop x) (forget-recognizers slot o a)))
+          (t (forget-recognizers e o a)))))
+(def- recognizer-at ((i i64)) -> int !ffi (recognizer-from (g (st-get) 200) i))
+(def- recognizer-from ((e int) (i i64)) -> int !ffi (cond ((= e 0) 0) ((fx= i 0) (g e 8)) (t (recognizer-from (g e 0) (fx- i 1)))))
+(export-c "double_recognizer" recognizer-at ((i i64)) -> c-ptr)
+;; A probe's own finding in a fault run, where nobody reads its checks.
+(def- b-bad ((what int)) -> i64 (!ffi !io) (progn (bad (cs what)) 0))
+(export-c "double_b_bad" b-bad ((what c-ptr)) -> i64)
+;; Runs f once, after the next message with this name, as app code that UIKit calls.
+(def- b-on-message ((n int) (f0 int)) -> i64 !ffi (progn (b-put 64 f0) (b-put 56 (dup (cs n)))))
+(export-c "double_b_on_message" b-on-message ((n c-ptr) (f0 c-ptr)) -> i64)
+;; A nonempty text is 99.1 points high and half as wide as it may be. The invocation has its options at 304, attributes at 344 and context at 384.
+(def- b-text-rect ((inv int) (out int)) -> int (!ffi !io)
+  (ffi-memset out 0 32) (b-put 168 (g inv 264)) (b-put 176 (g inv 304))
+  (if (or (< (g inv 344) (tag)) (not (= (g inv 384) 0)) (not (= (g inv 96) 4)) (not (= (g inv 272) 9218868437227405311))) (b-odd "text arguments") 0)
+  (if (= (g (g inv 88) 56) 0) 0 ;; Without a limit a character is 8 points wide, but for the trace of part B.
+    (progn (f! out 16 (if (and (not (kit-b)) (f64> (f inv 264) 10000.0)) (f64* 8.0 (f64 (g (g inv 88) 56))) (f64/ (f inv 264) 2.0))) (f! out 24 99.1) 0)))
+
+;; Workers: the decode queue and the prefetch queue, which run when the probe says so. While one runs, the memory of every node and state is
+;; closed, there is no pool but its own, and views may not be used.
+(def- b-close ((e int) (prot i64)) -> i64 !ffi
+  (if (or (= e 0) (= e (b-word 48))) 0
+    (progn (if (= (g e 16) 352) 0 (progn (c-mprotect (g e 24) (- (g e 32) 4096) prot) 0)) (b-close (g e 0) prot))))
+(def- b-mark () -> i64 !ffi (b-put 48 (g (st-get) 104)))
+(export-c "double_b_mark" b-mark () -> i64)
+(def- b-leave-main ((on i64)) -> i64 !ffi (progn (b-put 32 on) (b-close (g (st-get) 104) (if (fx= on 1) 0 3))))
+(def- b-worker ((what (fn () i64 (!ffi !io)))) -> i64 (!ffi !io)
+  (let* ((d (st-get)) (depth (g d 0)))
+    (p! d 0 0) (b-leave-main 1) (what) (b-leave-main 0) (if (= (g d 0) 0) 0 (bad "a worker's pool is open")) (p! d 0 depth) 1))
+;; Runs up to n pieces of work, and says how many there were.
+(def- b-work ((n i64)) -> i64 (!ffi !io)
+  (let ((e (b-word 24)))
+    (if (or (= e 0) (fx= n 0)) 0
+      (let ((block (g e 8)))
+        (b-put 24 (g e 0))
+        (b-worker (lambda () -> i64 (if (= block 0) (call-c-fn (c-fn (c-ptr) -> i64) (g e 24) (g e 16)) (progn (call-c-fn (c-fn (c-ptr) -> i64) (g block 16) block) (drop-block block) 0))))
+        (fx+ 1 (b-work (fx- n 1)))))))
+(export-c "double_b_work" b-work ((n i64)) -> i64)
+;; Ends a task, on the session's queue. The session then lets go of the block.
+(def- b-complete ((task int) (data int) (response int) (error0 int)) -> i64 (!ffi !io)
+  (let ((block (b-get task "completion")))
+    (if (= block 0) 0
+      (progn (b-with task "completion" 2 0)
+        (b-worker (lambda () -> i64 (progn (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> i64) (g block 16) block data response error0) (drop-block block) 0)))))))
+(export-c "double_b_complete" b-complete ((task c-ptr) (data c-ptr) (response c-ptr) (error0 c-ptr)) -> i64)
+;; Asks the session's delegate about a redirect, on the session's queue.
+(def- b-redirect ((delegate int) (request int) (done int)) -> i64 (!ffi !io)
+  (let ((imp (lookup (g delegate 0) (sel-of "URLSession:task:willPerformHTTPRedirection:newRequest:completionHandler:"))))
+    (b-worker (lambda () -> i64 (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr) -> i64) imp delegate 0 1 1 1 request done)))))
+(export-c "double_b_redirect" b-redirect ((o c-ptr) (r c-ptr) (d c-ptr)) -> i64)
+(export-c "dispatch_queue_create" b-queue ((p c-ptr) (a c-ptr)) -> c-ptr)
+(def- b-queue ((p int) (attr int)) -> int (!ffi !io) (if (= attr 17) 0 (bad "queue attributes")) (if (fail-alloc) 0 (progn (b-put 200 (+ (b-word 200) 1)) 9)))
+(export-c "dispatch_queue_attr_make_with_qos_class" b-queue-attr ((a c-ptr) (q u32) (p i32)) -> c-ptr)
+(def- b-queue-attr ((attr int) (qos i64) (priority i64)) -> int (if (and (= attr 0) (fx= priority 0)) qos 0))
+(export-c "CGImageGetWidth" b-width ((o c-ptr)) -> u64)
+(def- b-width ((o int)) -> int (!ffi !io) (if (= o 0) (bad "no bitmap") 0) (b-get o "pixelWidth"))
+(export-c "CGImageGetHeight" b-height ((o c-ptr)) -> u64)
+(def- b-height ((o int)) -> int (!ffi !io) (if (= o 0) (bad "no bitmap") 0) (b-get o "pixelHeight"))
+(export-c "UIAccessibilityIsReduceMotionEnabled" b-reduce () -> i32)
+(def- b-reduce () -> i64 !ffi (if (or (= (b-word 16) 1) (equal (part-c-fault) "reduce-motion")) 257 256))
+
+;; The host of a probe of part B sends its messages here (test_ios_host.aln renames objc_msgSend): to the function in word 216, or on to the double.
+(def- b-heard ((o int) (sel int) (a int) (b0 int) (c int) (e int) (x f64) (y f64) (w f64) (h f64) (x5 f64) (x6 f64) (x7 f64) (x8 f64)) -> int (!ffi !io)
+  (let ((f0 (b-word 216)))
+    (if (= f0 0) (on-send o sel a b0 c e x y w h x5 x6 x7 x8)
+      (call-c-fn (c-fn (c-ptr c-ptr u64 u64 u64 u64 f64 f64 f64 f64 f64 f64 f64 f64) -> u64) f0 o sel a b0 c e x y w h x5 x6 x7 x8))))
+(export-c "heard_msgSend" b-heard
+  ((o c-ptr) (s c-ptr) (a u64) (b u64) (c u64) (e u64) (x f64) (y f64) (w f64) (h f64) (x5 f64) (x6 f64) (x7 f64) (x8 f64)) -> u64)
+
+;; Font weights are 0.1 to 0.6, traits are bits, the others are strings.
+(def- constants ((i i64)) -> i64 (!ffi !io)
+  (if (fx= i 24) i
+    (progn
+      (set-const i (cond ((fx< i 6) (f64->bits (f64/ (f64 (fx+ i 1)) 10.0))) ((fx< i 16) (fxshl 1 i))
+                         (t (keep (string (cat "constant " (str i)))))))
+      (constants (fx+ i 1)))))
+
+(def- run ((case0 int)) -> i64 (!ffi !io)
+  (let ((pool (on-push)))
+    (constants 0)
+    (let ((rc (probe case0))) (on-pop pool) rc)))
+
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-alarm "alarm" ((s u32)) -> u32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-exit "_exit" ((rc i32)) -> void)
+(def- kind-of ((x str)) -> i64 (cond ((s/starts-with x "nil") 1) ((s/starts-with x "alloc") 2) ((s/starts-with x "clear") 3) ((s/starts-with x "gone") 4) (t 0)))
+(def- arm! ((kind i64) (place i64)) -> bool !ffi (let ((d (st-get))) (p! d 120 kind) (p! d 128 place) (p! d 136 0)))
+;; For a probe that checks the answer to one failure: the place counts from here on. Kind 0 ends it.
+(def- on-arm ((kind i64) (place i64)) -> i64 !ffi (progn (arm! kind place) 0))
+(export-c "double_arm" on-arm ((kind i64) (place i64)) -> i64)
+;; One process for each place, for at most 2 seconds, until 3 places did harm. It answers 0 after a fault that did no harm, 1 if the place was never reached, 2 after a violation.
+(def- sweep ((name str) (place i64) (harm i64)) -> i64 (!ffi !io)
+  (let ((pid (if (fx= harm 3) -1 (c-fork))))
+    (cond ((fx= pid -1) (print (cat "sweep " name ": stopped")) harm) ((fx= pid 0)
+      (let ((d (st-get)))
+        (p! d 160 1) (c-alarm 2) (arm! (kind-of name) place) (run (dup "sweep"))
+        (c-exit (cond ((> (g d 72) 0) 2) ((< (g d 136) place) 1) (t 0))) 0))
+      (t (let* ((w (block-of 8)) (_w (c-waitpid pid w 0)) (status (ffi-read-u32 w 0)) (rc (fxshr status 8)) (signal (fxand status 127)))
+        (cond ((and (fx= signal 0) (fx= rc 1)) (print (cat "sweep " name ": " (str (fx- place 1)) " places, " (str harm) " do harm")) harm)
+              ((and (fx= signal 0) (fx= rc 0)) (sweep name (fx+ place 1) harm))
+              (t (print (cat "violation: HOST_FAULT=" name ":" (str place) (if (fx= signal 0) "" (cat " ends with signal " (str signal))))) (sweep name (fx+ place 1) (fx+ harm 1)))))))))
+
+(def- env ((n str)) -> str !ffi (let ((p (c-getenv n))) (if (= p 0) "" (cs p))))
+(def- digits ((x str) (i i64) (acc i64)) -> i64 (if (fx>= i (len x)) acc (digits x (fx+ i 1) (fx+ (fx* 10 acc) (fx- (byte x i) 48)))))
+(def- place-of ((x str)) -> i64 (let ((i (s/index-of x ":"))) (if (or (null i) (< i 0)) 0 (digits x (fx+ i 1) 0))))
+(def main () -> int (!ffi !io)
+  (let ((d (block-of 256)) (name (env "HOST_SWEEP")) (fault (env "HOST_FAULT")))
+    (st-set d) (if (equal (env "HOST_KIT") "b") (p! d 192 1) nil)
+    (if (fx> (kind-of name) 0) (sweep name 1 0)
+      (progn
+        (if (equal fault "") nil (arm! (kind-of fault) (place-of fault)))
+        (let ((rc (run (c-getenv "HOST_CASE"))))
+          (if (fx= rc 99) (print (cat "error: " (cs (last-error)))) nil)
+          (print (cat "result " (str rc) " violations " (str (g d 72)))) 0)))
+    0))
