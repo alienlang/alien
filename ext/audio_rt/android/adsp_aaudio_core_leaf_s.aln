@@ -1,57 +1,104 @@
 ;;; Pure AAudio core policy and plain state for ext/audio_rt/android/adsp_aaudio_core.c.
 ;;; Typed Alien-S has no indirect C calls, so the C shell keeps function-pointer dispatch,
-;;; synchronization atomics, allocation and RT scope hooks. Struct offsets are pinned by
-;;; _Static_assert in that shell, and an absent stats slice has length 0 and records nothing.
+;;; synchronization atomics, allocation and RT scope hooks. The layouts below mirror the C
+;;; structs in adsp_aaudio.h and native/adsp_gate.h, and _Static_assert in that shell compares
+;;; every generated size and offset with them. An absent stats slice has length 0 and records nothing.
+
+;; struct adsp_gate (12 B). C owns every access to these three words.
+(struct-layout gate_words (word u32) (ready u32) (ever_opened u32))
+
+;; struct adsp_kernel_vtable (144 B), copied whole and called only from C.
+(struct-layout kernel_vtable (fns (array c-ptr 18)))
+
+;; struct adsp_shim_stats (96 B) of relaxed telemetry counters.
+(struct-layout shim_stats
+  (callbacks_admitted u64) (callbacks_rejected_unready u64) (callbacks_rejected_closed u64)
+  (callbacks_rejected_held u64) (callbacks_oversized u64) (callbacks_bad_buffers u64)
+  (chunk_errors u64) (ts_discontinuities u64) (gap_frames_marked u64) (frames_rendered u64)
+  (restarts u64) (min_callback_frames u32) (max_callback_frames u32))
+
+;; struct adsp_aa_stream_info (36 B), read as raw 32-bit words.
+(struct-layout stream_info
+  (format u32) (sample_rate u32) (channel_count u32) (performance_mode u32) (sharing_mode u32)
+  (frames_per_burst u32) (buffer_capacity u32) (buffer_size u32) (xrun_probe_result u32))
+
+;; struct adsp_aa_ctx (264 B). scratch is zero_in_buf, validity_buf, planar_in_buf and
+;; planar_out_buf, which C declares as four adjacent pointers.
+(struct-layout aa_ctx
+  (gate gate_words) (teardown_req u32) (h_max u32) (speaker_chans u32) (input_chans u32)
+  (output_chans u32) (has_validity_bus u32) (vt kernel_vtable) (slab c-ptr) (max_frames u32)
+  (sample_rate u32) (scratch (array c-ptr 4)) (last_frame0_gap u32) (stats c-ptr)
+  (test_hook c-ptr) (test_hook_user c-ptr))
+
+;; struct adsp_aa_platform_ops (64 B).
+(struct-layout platform_ops
+  (user c-ptr) (open_stream c-ptr) (start_stream c-ptr) (get_state c-ptr) (request_stop c-ptr)
+  (wait_for_state_change c-ptr) (close_stream c-ptr) (get_xrun_count c-ptr))
+
+;; struct adsp_aa_manager (288 B).
+(struct-layout aa_manager
+  (ops platform_ops) (prod_gate u32) (stats shim_stats) (last_info stream_info) (active_ctx c-ptr)
+  (active_stream c-ptr) (retired_ctx c-ptr) (slab c-ptr) (slab_bytes u32) (slab_align u32)
+  (slab_mlocked u32) (h_max u32) (speaker_chans u32) (has_validity_bus u32)
+  (quiesce_timeout_ns u64) (stop_wait_timeout_ns u64) (failed u32))
 
 ;; Add a positive delta to a relaxed u64 telemetry counter when the slice holds it.
 (def- aa-stat-add ((st (slice u8 mut)) (off i64) (d i64)) -> i64
   (if (or (< (len st) (+ off 8)) (<= d 0)) (return 0))
   (let ((_p i64 (atomic-xadd-u64! st off d :relaxed))) (return 0)))
 
-;; Scratch sizes as input words | output words << 32. The input side keeps one
+;; Samples in scratch buffer i, or 0 past the last one. Both input-side buffers keep one
 ;; channel when the kernel takes none, because callbacks still need a zero buffer.
-(def adsp_s_aa_ctx_sizes ((h_max i64) (ci i64) (co i64)) -> i64
-  (let ((in_n i64 (* h_max (if (> ci 0) ci 1))) (out_n i64 (* h_max co)))
-    (return (bit-or (bit-and in_n 4294967295) (shl (bit-and out_n 4294967295) 32)))))
+(def adsp_s_aa_ctx_buf_samples ((ctx (slice u8)) (i i64)) -> i64
+  (if (or (< (len ctx) (sizeof aa_ctx)) (u>= i (countof aa_ctx scratch))) (return 0))
+  (let ((h_max i64 (field-get aa_ctx h_max ctx 0)) (ci i64 (field-get aa_ctx input_chans ctx 0)))
+    (if (= i 1) (return h_max))
+    (if (= i 3) (return (* h_max (field-get aa_ctx output_chans ctx 0))))
+    (return (* h_max (if (> ci 0) ci 1)))))
 
-;; A context is usable only when allocation produced all four scratch buffers.
-(def adsp_s_aa_ctx_bufs_ok ((ctx (slice u8))) -> i64
-  (if (< (len ctx) 264) (return 0))
-  (return (if (and (!= (load-u64 ctx 200) 0) (!= (load-u64 ctx 208) 0)
-                   (!= (load-u64 ctx 216) 0) (!= (load-u64 ctx 224) 0)) 1 0)))
+;; Install scratch buffer i and return the address it replaces, so creation stores each
+;; allocation and destruction takes each one back.
+(def adsp_s_aa_ctx_buf_swap ((ctx (slice u8 mut)) (i i64) (addr i64)) -> i64
+  (if (or (< (len ctx) (sizeof aa_ctx)) (u>= i (countof aa_ctx scratch))) (return 0))
+  (let ((old i64 (field-at aa_ctx scratch ctx 0 i)))
+    (field-at-put! aa_ctx scratch ctx 0 i addr)
+    (return old)))
 
 ;; A validation error admits no frames to the gate's silence or render paths.
 (def adsp_s_aa_cb_frames ((ve i64) (num_frames i64)) -> i64
   (return (if (= ve 0) num_frames 0)))
 
-;; Plan a callback after the shared gate leaf runs: 0 renders, 1 rejects and stops,
-;; 2 rejects and continues, 3 reports an invalid admitted buffer, and 4 or 5 is an
-;; empty admitted callback without or with a gap to put back.
+;; Plan a callback after the shared gate leaf runs. 0 renders; otherwise bit 0 stops the
+;; stream, bit 1 puts a gap back, bit 2 leaves the admitted gate and bit 3 is a rejection.
 (def adsp_s_aa_cb_plan ((act i64) (ve i64) (frames i64) (took_gap i64)) -> i64
-  (if (!= act 0) (return (if (= act 1) 1 2)))
-  (if (!= ve 0) (return 3))
-  (if (= frames 0) (return (if (!= took_gap 0) 5 4)))
+  (if (!= act 0) (return (if (= act 1) 9 8)))
+  (if (!= ve 0) (return 7))
+  (if (= frames 0) (return (if (!= took_gap 0) 6 4)))
   (return 0))
 
 ;; Record a callback that arrived before the context was published ready.
 (def adsp_s_aa_cb_unready ((st (slice u8 mut))) -> i64
-  (return (call-leaf aa-stat-add st 8 1)))
+  (return (call-leaf aa-stat-add st (offsetof shim_stats callbacks_rejected_unready) 1)))
 
-;; Record an admitted validation error in its oversized or bad-buffer counter.
+;; Record an admitted validation error in its oversized or bad-buffer counter. An empty
+;; callback has no error and records nothing.
 (def adsp_s_aa_cb_invalid ((st (slice u8 mut)) (ve i64)) -> i64
-  (return (call-leaf aa-stat-add st (if (= ve 1) 32 40) 1)))
+  (if (= ve 0) (return 0))
+  (return (call-leaf aa-stat-add st
+            (if (= ve 1) (offsetof shim_stats callbacks_oversized) (offsetof shim_stats callbacks_bad_buffers)) 1)))
 
 ;; Record the frames a callback finished, including the prefix before a chunk error.
 (def adsp_s_aa_cb_rendered ((st (slice u8 mut)) (frames i64)) -> i64
-  (return (call-leaf aa-stat-add st 72 frames)))
+  (return (call-leaf aa-stat-add st (offsetof shim_stats frames_rendered) frames)))
 
 ;; Plan capture and output routing for an admitted render. The low word is the
 ;; validity flags word exactly as the shared validity leaf expects it, while bits
 ;; 32, 33 and 34 say capture is usable, the gate needs a gap, and rendering can
 ;; use the interleaved kernel entry point instead of planar scratch.
 (def adsp_s_aa_cb_render_plan ((ctx (slice u8)) (in_addr i64) (took_gap i64)) -> i64
-  (if (< (len ctx) 264) (return 0))
-  (let* ((speaker i64 (load-u32 ctx 20)) (co i64 (load-u32 ctx 28)) (has i64 (load-u32 ctx 32))
+  (if (< (len ctx) (sizeof aa_ctx)) (return 0))
+  (let* ((speaker i64 (field-get aa_ctx speaker_chans ctx 0)) (co i64 (field-get aa_ctx output_chans ctx 0))
+         (has i64 (field-get aa_ctx has_validity_bus ctx 0))
          (cap_ok i64 (if (and (!= in_addr 0) (= (bit-and in_addr 3) 0)) 1 0))
          (flags i64 (bit-or has (bit-or (shl cap_ok 1) (shl took_gap 2))))
          (mark i64 (if (and (!= has 0) (= cap_ok 0)) 1 0))
@@ -74,7 +121,7 @@
 ;; finish. The C shell marks the gate gap after this leaf, as it always has.
 (def adsp_s_aa_cb_chunk_error ((st (slice u8 mut)) (out (ptr u32 mut))
                                (off i64) (frames i64) (speaker i64)) -> i64
-  (let ((_a i64 (call-leaf aa-stat-add st 48 1)))
+  (let ((_a i64 (call-leaf aa-stat-add st (offsetof shim_stats chunk_errors) 1)))
     (if (ptr-null? out) (return 0))
     (let* ((start i64 (* off speaker)) (count i64 (* (- frames off) speaker)) (i i64 0))
       (while (< i count) (ptr-put-u32! out (+ start i) 0) (set! i (+ i 1))))
@@ -82,16 +129,17 @@
 
 ;; Clear a stream-info block before the platform open call fills it.
 (def adsp_s_aa_info_reset ((info (slice u8 mut))) -> i64
-  (if (< (len info) 36) (return -1))
-  (slice-memset! info 0 0 36)
+  (if (< (len info) (sizeof stream_info)) (return -1))
+  (slice-memset! info 0 0 (sizeof stream_info))
   (return 0))
 
 ;; Decide how a stream closes: 0 has no stream, 1 can only close, and 2 has the
 ;; full get-state, request-stop and wait operations.
 (def adsp_s_aa_stop_begin ((mgr (slice u8)) (stream_addr i64)) -> i64
-  (if (or (< (len mgr) 288) (= stream_addr 0)) (return 0))
-  (return (if (and (!= (load-u64 mgr 24) 0) (!= (load-u64 mgr 32) 0)
-                   (!= (load-u64 mgr 40) 0)) 2 1)))
+  (if (or (< (len mgr) (sizeof aa_manager)) (= stream_addr 0)) (return 0))
+  (return (if (and (!= (field-get platform_ops get_state mgr (offsetof aa_manager ops)) 0)
+                   (!= (field-get platform_ops request_stop mgr (offsetof aa_manager ops)) 0)
+                   (!= (field-get platform_ops wait_for_state_change mgr (offsetof aa_manager ops)) 0)) 2 1)))
 
 ;; Classify a platform result by kind. Kind 0 says a stop result needs a fresh
 ;; state, kind 1 maps a wait to continue (0), disconnected (1) or its error,
@@ -108,91 +156,91 @@
 
 ;; Retire the active stream before quiescence, so no new work can find it.
 (def adsp_s_aa_retire_active ((mgr (slice u8 mut))) -> i64
-  (if (or (< (len mgr) 288) (= (load-u64 mgr 208) 0)) (return 0))
-  (put-u64! mgr 224 (load-u64 mgr 208))
-  (put-u64! mgr 208 0) (put-u64! mgr 216 0)
+  (if (or (< (len mgr) (sizeof aa_manager)) (= (field-get aa_manager active_ctx mgr 0) 0)) (return 0))
+  (field-put! aa_manager retired_ctx mgr 0 (field-get aa_manager active_ctx mgr 0))
+  (field-put! aa_manager active_ctx mgr 0 0) (field-put! aa_manager active_stream mgr 0 0)
   (return 1))
 
 ;; Latch the sticky failed state and keep the error that caused it.
 (def adsp_s_aa_mgr_fail ((mgr (slice u8 mut)) (rc i64)) -> i64
-  (if (>= (len mgr) 288) (put-u32! mgr 280 1))
+  (if (>= (len mgr) (sizeof aa_manager)) (field-put! aa_manager failed mgr 0 1))
   (return rc))
 
 ;; The retired context is gone once the C shell has destroyed it.
 (def adsp_s_aa_clear_retired ((mgr (slice u8 mut))) -> i64
-  (if (>= (len mgr) 288) (put-u64! mgr 224 0))
+  (if (>= (len mgr) (sizeof aa_manager)) (field-put! aa_manager retired_ctx mgr 0 0))
   (return 0))
 
 ;; Decide how an aborted new stream closes: 0 needs no call, 1 closes an
 ;; unstarted stream directly, and 2 runs the full stop, wait and close path.
 (def adsp_s_aa_abort_plan ((mgr (slice u8)) (stream_addr i64) (unstarted i64)) -> i64
-  (if (or (< (len mgr) 288) (= stream_addr 0)) (return 0))
+  (if (or (< (len mgr) (sizeof aa_manager)) (= stream_addr 0)) (return 0))
   (if (= unstarted 0) (return 2))
-  (return (if (!= (load-u64 mgr 48) 0) 1 0)))
+  (return (if (!= (field-get platform_ops close_stream mgr (offsetof aa_manager ops)) 0) 1 0)))
 
 ;; Finish an abort from the close result. An error latches failure and keeps
 ;; the context retired; otherwise the caller destroys it (1) and may resume
 ;; the producer (2) only while the manager is healthy and still owns a slab.
 (def adsp_s_aa_abort_finish ((mgr (slice u8 mut)) (ctx_addr i64) (close_rc i64)) -> i64
-  (if (< (len mgr) 288) (return 0))
+  (if (< (len mgr) (sizeof aa_manager)) (return 0))
   (if (!= close_rc 0)
-    (progn (put-u32! mgr 280 1) (put-u64! mgr 224 ctx_addr) (return 0)))
-  (return (if (and (= (load-u32 mgr 280) 0) (!= (load-u64 mgr 232) 0)) 3 1)))
+    (progn (field-put! aa_manager failed mgr 0 1) (field-put! aa_manager retired_ctx mgr 0 ctx_addr) (return 0)))
+  (return (if (and (= (field-get aa_manager failed mgr 0) 0) (!= (field-get aa_manager slab mgr 0) 0)) 3 1)))
 
 ;; Plan slab replacement: 0 reuses the slab, 1 only allocates, 2 frees the old
 ;; slab first, and 3 keeps it until its replacement exists.
 (def adsp_s_aa_slab_plan ((mgr (slice u8)) (reusable i64) (preserve_old i64)) -> i64
-  (if (or (< (len mgr) 288) (!= reusable 0)) (return 0))
-  (if (= (load-u64 mgr 232) 0) (return 1))
+  (if (or (< (len mgr) (sizeof aa_manager)) (!= reusable 0)) (return 0))
+  (if (= (field-get aa_manager slab mgr 0) 0) (return 1))
   (return (if (= preserve_old 0) 2 3)))
 
 ;; Store a slab and its metrics, or clear all four fields with zeroes.
 (def adsp_s_aa_slab_store ((mgr (slice u8 mut)) (slab_addr i64) (bytes i64)
                            (align i64) (mlocked i64)) -> i64
-  (if (< (len mgr) 288) (return -1))
-  (put-u64! mgr 232 slab_addr) (put-u32! mgr 240 bytes)
-  (put-u32! mgr 244 align) (put-u32! mgr 248 mlocked)
+  (if (< (len mgr) (sizeof aa_manager)) (return -1))
+  (field-put! aa_manager slab mgr 0 slab_addr) (field-put! aa_manager slab_bytes mgr 0 bytes)
+  (field-put! aa_manager slab_align mgr 0 align) (field-put! aa_manager slab_mlocked mgr 0 mlocked)
   (return 0))
 
 ;; The sticky failed flag gates starts, stops and destruction alike.
 (def adsp_s_aa_mgr_failed ((mgr (slice u8))) -> i64
-  (if (< (len mgr) 288) (return 1))
-  (return (if (!= (load-u32 mgr 280) 0) 1 0)))
+  (if (< (len mgr) (sizeof aa_manager)) (return 1))
+  (return (if (!= (field-get aa_manager failed mgr 0) 0) 1 0)))
 
 ;; Check start arguments after the C shell validates the kernel, returning
 ;; the argument error or whether a stream was already active.
 (def adsp_s_aa_start_ready ((mgr (slice u8)) (vt_ok i64) (req_rate i64)) -> i64
-  (if (or (< (len mgr) 288) (= vt_ok 0) (= req_rate 0)) (return -2))
-  (return (if (!= (load-u64 mgr 208) 0) 1 0)))
+  (if (or (< (len mgr) (sizeof aa_manager)) (= vt_ok 0) (= req_rate 0)) (return -2))
+  (return (if (!= (field-get aa_manager active_ctx mgr 0) 0) 1 0)))
 
 ;; Adopt the negotiated sample rate into the context and return it.
 (def adsp_s_aa_ctx_rate ((ctx (slice u8 mut)) (info (slice u8))) -> i64
-  (if (or (< (len ctx) 264) (< (len info) 36)) (return 0))
-  (let ((rate i64 (load-u32 info 4)))
-    (put-u32! ctx 196 rate)
+  (if (or (< (len ctx) (sizeof aa_ctx)) (< (len info) (sizeof stream_info))) (return 0))
+  (let ((rate i64 (field-get stream_info sample_rate info 0)))
+    (field-put! aa_ctx sample_rate ctx 0 rate)
     (return rate)))
 
 ;; Adopt a reselected kernel, its slab and its own frame limit as one change.
 (def adsp_s_aa_ctx_adopt ((ctx (slice u8 mut)) (vt (slice u8)) (slab_addr i64) (max_frames i64)) -> i64
-  (if (or (< (len ctx) 264) (< (len vt) 144)) (return -1))
-  (slice-memmove! ctx 40 vt 0 144)
-  (put-u64! ctx 184 slab_addr) (put-u32! ctx 192 max_frames)
+  (if (or (< (len ctx) (sizeof aa_ctx)) (< (len vt) (sizeof kernel_vtable))) (return -1))
+  (slice-memmove! ctx (offsetof aa_ctx vt) vt 0 (sizeof kernel_vtable))
+  (field-put! aa_ctx slab ctx 0 slab_addr) (field-put! aa_ctx max_frames ctx 0 max_frames)
   (return 0))
 
 ;; Publish a started stream and count the restart only when one replaced another.
 (def adsp_s_aa_mgr_publish ((mgr (slice u8 mut)) (info (slice u8)) (ctx_addr i64)
                             (stream_addr i64) (had_active i64)) -> i64
-  (if (or (< (len mgr) 288) (< (len info) 36)) (return -1))
-  (slice-memmove! mgr 168 info 0 36)
-  (put-u64! mgr 208 ctx_addr) (put-u64! mgr 216 stream_addr)
+  (if (or (< (len mgr) (sizeof aa_manager)) (< (len info) (sizeof stream_info))) (return -1))
+  (slice-memmove! mgr (offsetof aa_manager last_info) info 0 (sizeof stream_info))
+  (field-put! aa_manager active_ctx mgr 0 ctx_addr) (field-put! aa_manager active_stream mgr 0 stream_addr)
   (if (!= had_active 0)
-    (let ((_p i64 (atomic-xadd-u64! mgr 152 1 :relaxed))) (return 0)))
+    (let ((_p i64 (atomic-xadd-u64! mgr (+ (offsetof aa_manager stats) (offsetof shim_stats restarts)) 1 :relaxed))) (return 0)))
   (return 0))
 
 ;; A healthy active stream is the only one teardown polling or destruction stops.
 (def adsp_s_aa_mgr_live ((mgr (slice u8))) -> i64
-  (if (< (len mgr) 288) (return 0))
-  (return (if (and (= (load-u32 mgr 280) 0) (!= (load-u64 mgr 208) 0)) 1 0)))
+  (if (< (len mgr) (sizeof aa_manager)) (return 0))
+  (return (if (and (= (field-get aa_manager failed mgr 0) 0) (!= (field-get aa_manager active_ctx mgr 0) 0)) 1 0)))
 
 ;; Polling reports a restart it performed, and otherwise passes the error through.
 (def adsp_s_aa_poll_result ((rc i64)) -> i64
@@ -200,5 +248,5 @@
 
 ;; Only a quiescent, healthy manager may release its slab during destruction.
 (def adsp_s_aa_can_free_slab ((mgr (slice u8))) -> i64
-  (if (< (len mgr) 288) (return 0))
-  (return (if (and (= (load-u32 mgr 280) 0) (!= (load-u64 mgr 232) 0)) 1 0)))
+  (if (< (len mgr) (sizeof aa_manager)) (return 0))
+  (return (if (and (= (field-get aa_manager failed mgr 0) 0) (!= (field-get aa_manager slab mgr 0) 0)) 1 0)))

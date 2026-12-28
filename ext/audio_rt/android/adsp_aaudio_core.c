@@ -11,38 +11,33 @@
 #endif
 #include <stdlib.h>
 
-#define CTX(f, o) ADSP_OFFSET(aa_ctx, f, o)
-#define MGR(f, o) ADSP_OFFSET(aa_manager, f, o)
-_Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 && sizeof(struct adsp_aa_stream_info) == 36 &&
-  ADSP_OFFSET(aa_stream_info, format, 0) && ADSP_OFFSET(aa_stream_info, sample_rate, 4) &&
-  ADSP_OFFSET(aa_stream_info, channel_count, 8) && ADSP_OFFSET(aa_stream_info, buffer_capacity, 24) &&
+_Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 &&
   ADSP_DEFAULT_H_MAX == 4096u && ADSP_AA_MAX_CHANS == 32u && ADSP_AA_FORMAT_PCM_FLOAT == 2 &&
   ADSP_AA_OK == 0 && ADSP_AA_ERR_DISCONNECTED == -899 && ADSP_AA_ERR_INVALID_STATE == -895 &&
   ADSP_AA_STATE_OPEN == 2 && ADSP_AA_STATE_STOPPING == 9 && ADSP_AA_STATE_STOPPED == 10 &&
   ADSP_AA_STATE_CLOSING == 11 && ADSP_AA_STATE_CLOSED == 12 && ADSP_AA_STATE_DISCONNECTED == 13,
-  "adsp_aaudio_core ABI layout/constant mismatch");
+  "adsp_aaudio_core ABI constant mismatch");
+/* The generated header must give every leaf field the offset C gives it. */
 _Static_assert(
-  ADSP_SHIM_LAYOUT && sizeof(struct adsp_aa_ctx) == 264 && CTX(gate, 0) && CTX(teardown_req, 12) &&
-  CTX(h_max, 16) && CTX(speaker_chans, 20) && CTX(input_chans, 24) && CTX(output_chans, 28) &&
-  CTX(has_validity_bus, 32) && CTX(vt, 40) && CTX(slab, 184) && CTX(max_frames, 192) &&
-  CTX(sample_rate, 196) && CTX(zero_in_buf, 200) && CTX(validity_buf, 208) && CTX(planar_in_buf, 216) &&
-  CTX(planar_out_buf, 224) && CTX(last_frame0_gap, 232) && CTX(stats, 240) &&
-  ADSP_OFFSET(shim_stats, callbacks_rejected_unready, 8) && ADSP_OFFSET(shim_stats, chunk_errors, 48) &&
-  ADSP_OFFSET(shim_stats, frames_rendered, 72) && ADSP_OFFSET(shim_stats, restarts, 80) &&
-  sizeof(struct adsp_aa_manager) == 288 && MGR(ops, 0) && MGR(stats, 72) && MGR(last_info, 168) &&
-  MGR(active_ctx, 208) && MGR(active_stream, 216) && MGR(retired_ctx, 224) && MGR(slab, 232) &&
-  MGR(slab_bytes, 240) && MGR(slab_align, 244) && MGR(slab_mlocked, 248) && MGR(h_max, 252) &&
-  MGR(speaker_chans, 256) && MGR(has_validity_bus, 260) && MGR(quiesce_timeout_ns, 264) &&
-  MGR(stop_wait_timeout_ns, 272) && MGR(failed, 280) && sizeof(struct adsp_aa_platform_ops) == 64 &&
-  ADSP_OFFSET(aa_platform_ops, get_state, 24) && ADSP_OFFSET(aa_platform_ops, request_stop, 32) &&
-  ADSP_OFFSET(aa_platform_ops, wait_for_state_change, 40) && ADSP_OFFSET(aa_platform_ops, close_stream, 48),
-  "mobile shim leaf layout mismatch");
-#undef CTX
-#undef MGR
+  ADSP_SHIM_LAYOUT && ADSP_LEAF_LAYOUT && ADSP_SIZED(aa_stream_info, stream_info) && ADSP_SIZED(aa_ctx, aa_ctx) &&
+  ADSP_SIZED(aa_platform_ops, platform_ops) && ADSP_SIZED(aa_manager, aa_manager) &&
+  ADSP_SAME8(aa_stream_info, stream_info, format, sample_rate, channel_count, performance_mode, sharing_mode, frames_per_burst, buffer_capacity, buffer_size) &&
+  ADSP_SAME(aa_stream_info, stream_info, xrun_probe_result) &&
+  ADSP_SAME8(aa_ctx, aa_ctx, gate, teardown_req, h_max, speaker_chans, input_chans, output_chans, has_validity_bus, vt) &&
+  ADSP_SAME4(aa_ctx, aa_ctx, slab, max_frames, sample_rate, last_frame0_gap) && ADSP_SAME(aa_ctx, aa_ctx, stats) &&
+  ADSP_SAME(aa_ctx, aa_ctx, test_hook) && ADSP_SAME(aa_ctx, aa_ctx, test_hook_user) && ADSP_OFFSET(aa_ctx, zero_in_buf, aa_ctx_OFF_scratch) &&
+  ADSP_OFFSET(aa_ctx, validity_buf, aa_ctx_OFF_scratch + 8) && ADSP_OFFSET(aa_ctx, planar_in_buf, aa_ctx_OFF_scratch + 16) &&
+  ADSP_OFFSET(aa_ctx, planar_out_buf, aa_ctx_OFF_scratch + 24) &&
+  ADSP_SAME8(aa_platform_ops, platform_ops, user, open_stream, start_stream, get_state, request_stop, wait_for_state_change, close_stream, get_xrun_count) &&
+  ADSP_SAME8(aa_manager, aa_manager, ops, prod_gate, stats, last_info, active_ctx, active_stream, retired_ctx, slab) &&
+  ADSP_SAME8(aa_manager, aa_manager, slab_bytes, slab_align, slab_mlocked, h_max, speaker_chans, has_validity_bus, quiesce_timeout_ns, stop_wait_timeout_ns) &&
+  ADSP_SAME(aa_manager, aa_manager, failed),
+  "AAudio core leaf layout mismatch");
 /* Slice pairs and pointer words, as the leaves take them. */
 #define AA_SL(p) (uint8_t *)(p), sizeof(*(p))
 #define AA_ADDR(p) ((int64_t)(uintptr_t)(p))
 #define AA_ST (uint8_t *)ctx->stats, ctx->stats ? sizeof(*ctx->stats) : 0
+enum { AA_BUFS = 4 }; /* zero_in_buf to planar_out_buf, pinned above. */
 
 struct adsp_aa_ctx *adsp_aa_ctx_create(const struct adsp_kernel_vtable *vt, void *slab,
                                        uint32_t sample_rate, uint32_t h_max,
@@ -55,18 +50,18 @@ struct adsp_aa_ctx *adsp_aa_ctx_create(const struct adsp_kernel_vtable *vt, void
   if (!ctx) return NULL;
   (void)adsp_s_sh_aa_ctx_init(AA_SL(ctx), (const uint8_t *)vt, sizeof(*vt), adsp_pack_u32(h_max, speaker_chans),
         adsp_pack_u32(ci, co), adsp_pack_u32(has_validity_bus, sample_rate), AA_ADDR(slab), vt->max_frames(), AA_ADDR(stats));
-  int64_t sizes = adsp_s_aa_ctx_sizes(h_max, ci, co);
-  ctx->zero_in_buf = (float *)calloc((uint32_t)sizes, sizeof(float));
-  ctx->validity_buf = (float *)calloc((size_t)h_max, sizeof(float));
-  ctx->planar_in_buf = (float *)calloc((uint32_t)sizes, sizeof(float));
-  ctx->planar_out_buf = (float *)calloc((uint32_t)((uint64_t)sizes >> 32), sizeof(float));
-  if (!adsp_s_aa_ctx_bufs_ok(AA_SL(ctx))) { adsp_aa_ctx_destroy(ctx); return NULL; }
+  for (int64_t i = 0; i < AA_BUFS; i++) {
+    void *buf = calloc((size_t)adsp_s_aa_ctx_buf_samples(AA_SL(ctx), i), sizeof(float));
+    (void)adsp_s_aa_ctx_buf_swap(AA_SL(ctx), i, AA_ADDR(buf));
+    if (!buf) { adsp_aa_ctx_destroy(ctx); return NULL; }
+  }
   return ctx;
 }
 
 void adsp_aa_ctx_destroy(struct adsp_aa_ctx *ctx) {
   if (!ctx) return;
-  free(ctx->zero_in_buf); free(ctx->validity_buf); free(ctx->planar_in_buf); free(ctx->planar_out_buf); free(ctx);
+  for (int64_t i = 0; i < AA_BUFS; i++) free((void *)(uintptr_t)adsp_s_aa_ctx_buf_swap(AA_SL(ctx), i, 0));
+  free(ctx);
 }
 
 int adsp_aa_ctx_teardown_requested(const struct adsp_aa_ctx *ctx) {
@@ -109,21 +104,24 @@ int32_t adsp_aa_data_callback_ex(struct adsp_aa_ctx *ctx, const float *in_inter_
   int took_gap = 0;
   enum adsp_gate_decision dec = adsp_gate_try_enter(&ctx->gate, &took_gap);
   int64_t act = adsp_s_sh_aa_cb_gate(AA_ST, (uint32_t *)audio_data, dec, ve, adsp_pack_u32(frames, ctx->speaker_chans));
-  int64_t plan = adsp_s_aa_cb_plan(act, ve, frames, took_gap);
-  if (plan == 1 || plan == 2) {
+  int64_t plan = adsp_s_aa_cb_plan(act, ve, frames, took_gap); /* 1 stop, 2 gap, 4 admitted, 8 rejected */
+  if (plan & 8) {
     aa_hook(ctx, ADSP_AA_HOOK_AFTER_REJECT); ADSP_RT_SCOPE_LEAVE();
-    return (plan == 1) ? aa_stop_with_teardown(ctx) : ADSP_AA_CONTINUE;
+    return (plan & 1) ? aa_stop_with_teardown(ctx) : ADSP_AA_CONTINUE;
   }
   aa_hook(ctx, ADSP_AA_HOOK_AFTER_ADMIT);
-  if (plan == 3) { (void)adsp_s_aa_cb_invalid(AA_ST, ve); adsp_gate_mark_gap(&ctx->gate); return aa_cb_exit(ctx, 1); }
-  if (plan != 0) { if (plan == 5) adsp_gate_mark_gap(&ctx->gate); return aa_cb_exit(ctx, 0); }
+  if (plan) {
+    (void)adsp_s_aa_cb_invalid(AA_ST, ve);
+    if (plan & 2) adsp_gate_mark_gap(&ctx->gate);
+    return aa_cb_exit(ctx, plan & 1);
+  }
   if (ctx->stats) adsp_shim_stats_record_frames(ctx->stats, frames);
   uint32_t ci = ctx->input_chans;
   int64_t render = adsp_s_aa_cb_render_plan(AA_SL(ctx), AA_ADDR(in_inter_opt), took_gap);
   int cap_ok = (int)((uint64_t)render >> 32) & 1;
   if ((render >> 33) & 1) adsp_gate_mark_gap(&ctx->gate);
   (void)adsp_s_sh_core_val_prep(AA_SL(ctx), AA_ST, (uint32_t *)ctx->validity_buf, frames,
-        (uint32_t)render, 232);
+        (uint32_t)render, offsetof(struct adsp_aa_ctx, last_frame0_gap));
 
   float *out_inter = (float *)audio_data;
   const float *in_ptrs[ADSP_AA_MAX_CHANS];
@@ -147,12 +145,11 @@ int32_t adsp_aa_data_callback_ex(struct adsp_aa_ctx *ctx, const float *in_inter_
     if (rc != ADSP_OK) {
       (void)adsp_s_aa_cb_chunk_error(AA_ST, (uint32_t *)out_inter, off, frames, ctx->speaker_chans);
       adsp_gate_mark_gap(&ctx->gate);
-      (void)adsp_s_aa_cb_rendered(AA_ST, off);
-      return aa_cb_exit(ctx, 0);
+      break;
     }
     off += chunk;
   }
-  (void)adsp_s_aa_cb_rendered(AA_ST, frames);
+  (void)adsp_s_aa_cb_rendered(AA_ST, off);
   return aa_cb_exit(ctx, 0);
 }
 
@@ -216,18 +213,20 @@ static int aa_teardown_active(struct adsp_aa_manager *mgr) {
   return 0;
 }
 
-static void aa_abort_new_stream(struct adsp_aa_manager *mgr, void *stream, struct adsp_aa_ctx *nctx, int unstarted) {
+static int aa_abort_rc(struct adsp_aa_manager *mgr, void *stream, struct adsp_aa_ctx *nctx, int unstarted, int rc) {
   int64_t plan = adsp_s_aa_abort_plan(AA_SL(mgr), AA_ADDR(stream), unstarted);
-  int rc = 0;
-  if (plan == 1) rc = mgr->ops.close_stream(mgr->ops.user, stream);
-  else if (plan == 2) rc = aa_stop_wait_close_stream(mgr, stream);
-  int64_t act = adsp_s_aa_abort_finish(AA_SL(mgr), AA_ADDR(nctx), rc);
+  int crc = 0;
+  if (plan == 1) crc = mgr->ops.close_stream(mgr->ops.user, stream);
+  else if (plan == 2) crc = aa_stop_wait_close_stream(mgr, stream);
+  int64_t act = adsp_s_aa_abort_finish(AA_SL(mgr), AA_ADDR(nctx), crc);
   if (act & 1) adsp_aa_ctx_destroy(nctx);
   if (act & 2) adsp_producer_resume(&mgr->prod_gate);
+  return rc;
 }
 
-static int aa_abort_rc(struct adsp_aa_manager *mgr, void *stream, struct adsp_aa_ctx *nctx, int unstarted, int rc) {
-  aa_abort_new_stream(mgr, stream, nctx, unstarted); return rc;
+static void aa_slab_release(struct adsp_aa_manager *mgr) {
+  adsp_slab_free(mgr->slab, mgr->slab_bytes, mgr->slab_mlocked);
+  (void)adsp_s_aa_slab_store(AA_SL(mgr), 0, 0, 0, 0);
 }
 
 static int aa_ensure_slab(struct adsp_aa_manager *mgr, const struct adsp_kernel_vtable *vt, int preserve_old) {
@@ -236,10 +235,7 @@ static int aa_ensure_slab(struct adsp_aa_manager *mgr, const struct adsp_kernel_
         adsp_s_sh_slab_reusable(AA_ADDR(mgr->slab), mgr->slab_bytes, mgr->slab_align, nb, na),
         preserve_old);
   if (!plan) return 0;
-  if (plan == 2) {
-    adsp_slab_free(mgr->slab, mgr->slab_bytes, mgr->slab_mlocked);
-    (void)adsp_s_aa_slab_store(AA_SL(mgr), 0, 0, 0, 0);
-  }
+  if (plan == 2) aa_slab_release(mgr);
   int mlocked = 0;
   void *ns = adsp_slab_alloc(nb, na, &mlocked);
   if (!ns) return -1;
@@ -311,8 +307,5 @@ void adsp_aa_manager_destroy(struct adsp_aa_manager *mgr) {
   if (!adsp_s_aa_mgr_failed(AA_SL(mgr)) &&
       !adsp_producer_pause_and_wait(&mgr->prod_gate, mgr->quiesce_timeout_ns))
     (void)aa_fail(mgr, -3);
-  if (adsp_s_aa_can_free_slab(AA_SL(mgr))) {
-    adsp_slab_free(mgr->slab, mgr->slab_bytes, mgr->slab_mlocked);
-    (void)adsp_s_aa_slab_store(AA_SL(mgr), 0, 0, 0, 0);
-  }
+  if (adsp_s_aa_can_free_slab(AA_SL(mgr))) aa_slab_release(mgr);
 }

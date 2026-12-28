@@ -15,6 +15,13 @@
 (extern-c chunk "adsp_s_aa_duplex_chunk" ((ctx c-ptr) (len i64) (acct c-ptr) (alen i64) (ins c-ptr) (outs c-ptr) (done i64) (frames i64)) -> i64)
 (extern-c chunk-error "adsp_s_aa_duplex_chunk_error" ((ctx c-ptr) (len i64) (stats c-ptr) (slen i64) (spk c-ptr) (done i64) (frames i64)) -> i64)
 (extern-c complete "adsp_s_aa_duplex_complete" ((acct c-ptr) (alen i64) (stats c-ptr) (slen i64) (frames i64) (done i64) (pushed i64)) -> i64)
+(extern-c args-ok "adsp_s_aa_duplex_args_ok" ((ops c-ptr) (len i64) (ptrs c-ptr)) -> i64)
+(extern-c fifos-distinct "adsp_s_aa_duplex_fifos_distinct" ((ptrs c-ptr)) -> i64)
+(extern-c buf-samples "adsp_s_aa_duplex_buf_samples" ((ctx c-ptr) (len i64) (i i64)) -> i64)
+(extern-c buf-swap "adsp_s_aa_duplex_buf_swap" ((ctx c-ptr) (len i64) (i i64) (addr i64)) -> i64)
+(extern-c admit "adsp_s_aa_duplex_admit" ((ctx c-ptr) (len i64) (stats c-ptr) (slen i64) (act i64) (ve i64) (frames i64) (took i64)) -> i64)
+(extern-c mgr-fail "adsp_s_aa_duplex_mgr_fail" ((mgr c-ptr) (len i64) (rc i64)) -> i64)
+(extern-c stop-ready "adsp_s_aa_duplex_stop_ready" ((mgr c-ptr) (len i64)) -> i64)
 (extern-c count-race "aa_count_race" ((acct c-ptr) (stats c-ptr) (updates i64)) -> i64)
 
 ;; Select the smaller host integer.
@@ -195,6 +202,84 @@
         (and (fx= (ffi-read-u32 buf (fx* i 4)) (if (and (fx>= frame done) (fx< frame frames)) 0 2779096485))
              (check-speaker buf done frames (fx+ i 1))))))
 
+;; Write consecutive 64-bit words.
+(def- write-words ((p int) (xs (list i64)) (i i64)) -> i64 !ffi
+  (if (null xs) 0
+    (progn (ffi-write-i64 p (fx* i 8) (car xs)) (write-words p (cdr xs) (fx+ i 1)))))
+
+;; The init null checks, then the later alias check, against the old chain. Shared FIFOs must still
+;; pass the first one. Small integers stand for the slab, stream, FIFO, stats and account addresses.
+(def- check-args ((ops int) (ptrs int) (seed i64)) -> bool !ffi
+  (let* ((read (field seed 6 3)) (slab (field seed 9 3)) (cap (field seed 12 7)) (far (field seed 16 7)) (send (field seed 20 7))
+         (olen (if (fx= (field seed 24 7) 0) 31 32))
+         (good (and (fx= olen 32) (fx> read 0) (fx> slab 0) (fx> cap 0) (fx> far 0) (fx> send 0)))
+         (distinct (not (or (fx= cap far) (fx= cap send) (fx= far send)))))
+    (write-words ops (list 0 read 0 0) 0)
+    (write-words ptrs (list slab 0 cap far send 0 0) 0)
+    (and (fx= (args-ok ops olen ptrs) (if good 1 0)) (fx= (fifos-distinct ptrs) (if distinct 1 0)))))
+
+;; Compare the ten scratch sizes with the old allocation list, then install and take back every
+;; buffer. Only the ten pointer words may change.
+(def- check-bufs ((ctx int) (seed i64)) -> bool !ffi
+  (let* ((h (fx+ 1 (field seed 8 4095))) (cap (fx+ 1 (field seed 3 30))) (far (fx+ 1 (field seed 11 30)))
+         (spk (fx+ 1 (field seed 17 30))) (send (fx+ 1 (field seed 23 30)))
+         (ch (fx* cap h)) (fh (fx* far h)) (sh (fx* send h)))
+    (ffi-write-i32 ctx 16 h) (ffi-write-i32 ctx 20 cap) (ffi-write-i32 ctx 24 far)
+    (ffi-write-i32 ctx 28 spk) (ffi-write-i32 ctx 32 send)
+    (ffi-write-i64 ctx 264 77) (ffi-write-i64 ctx 352 78)
+    (and (check-sizes ctx (list ch ch ch fh fh h (fx* spk h) sh sh cap 0 0) 0)
+         (fx= (buf-samples ctx 400 -1) 0) (fx= (buf-samples ctx 399 0) 0)
+         (check-swaps ctx 1000 0 0) (check-swaps ctx 2000 1000 0) (check-swaps ctx 0 2000 0)
+         (fx= (buf-swap ctx 400 10 5) 0) (fx= (buf-swap ctx 400 -1 5) 0) (fx= (buf-swap ctx 399 0 5) 0)
+         (= (ffi-read-u64 ctx 264) 77) (= (ffi-read-u64 ctx 272) 0) (= (ffi-read-u64 ctx 352) 78))))
+
+;; Compare the sample count of each scratch buffer in order.
+(def- check-sizes ((ctx int) (want (list i64)) (i i64)) -> bool !ffi
+  (or (null want)
+      (and (fx= (buf-samples ctx 400 i) (car want)) (check-sizes ctx (cdr want) (fx+ i 1)))))
+
+;; Swap base + i into each slot and expect the address the previous round left there.
+(def- check-swaps ((ctx int) (base i64) (prev i64) (i i64)) -> bool !ffi
+  (or (fx= i 10)
+      (and (fx= (buf-swap ctx 400 i (if (fx= base 0) 0 (fx+ base i))) (if (fx= prev 0) 0 (fx+ prev i)))
+           (= (ffi-read-u64 ctx (fx+ 272 (fx* i 8))) (if (fx= base 0) 0 (fx+ base i)))
+           (check-swaps ctx base prev (fx+ i 1)))))
+
+;; Compare the callback plan with the old branches: held stops, closed continues, a validation error
+;; is counted and stops with a gap, an empty block puts its gap back, and a render keeps it.
+(def- check-admit ((ctx int) (stats int) (slen i64) (seed i64)) -> bool !ffi
+  (let* ((act (field seed 7 3)) (ve (fxmod (field seed 10 15) 3)) (frames (if (fx= (field seed 15 3) 0) 0 (field seed 18 255)))
+         (took (field seed 27 1)) (pend (field seed 28 1)) (bad (and (fx= act 0) (fx> ve 0)))
+         (want (cond ((fx= act 1) 9) ((fx> act 0) 8) (bad 7) ((fx> frames 0) 0) ((fx= took 1) 6) (t 4))))
+    (ffi-write-i32 ctx 360 pend)
+    (and (fx= (admit ctx 400 stats slen act ve frames took) want)
+         (fx= (ffi-read-u32 ctx 360) (if (and (fx= want 0) (fx= took 1)) 1 pend))
+         (= (ffi-read-u64 stats 32) (if (and bad (fx> slen 0) (fx= ve 1)) 1 0))
+         (= (ffi-read-u64 stats 40) (if (and bad (fx> slen 0) (fx= ve 2)) 1 0)))))
+
+;; Compare the paired-stop decision with the old checks and their order, then latch a failure.
+(def- check-stop ((mgr int) (seed i64)) -> bool !ffi
+  (let* ((close (field seed 6 1)) (ctx (field seed 8 3)) (in (field seed 11 1)) (out (field seed 14 1))
+         (failed (if (fx= (field seed 17 3) 0) 1 0))
+         (want (cond ((fx= ctx 0) 0) ((fx= failed 1) -3) ((and (fx= close 0) (fx> (fx+ in out) 0)) -4) (t 1))))
+    (ffi-write-i64 mgr 24 close) (ffi-write-i64 mgr 280 ctx) (ffi-write-i64 mgr 296 in) (ffi-write-i64 mgr 304 out)
+    (ffi-write-i32 mgr 328 failed)
+    (and (fx= (stop-ready mgr 335) 0) (fx= (stop-ready (ffi-null-ptr) 0) 0) (fx= (mgr-fail mgr 335 -5) -5)
+         (fx= (ffi-read-u32 mgr 328) failed)
+         (fx= (stop-ready mgr 336) want)
+         (fx= (ffi-read-u32 mgr 328) (if (fx= want -4) 1 failed))
+         (fx= (mgr-fail mgr 336 -2) -2) (fx= (ffi-read-u32 mgr 328) 1)
+         (= (ffi-read-u64 mgr 280) ctx) (= (ffi-read-u64 mgr 296) in) (= (ffi-read-u64 mgr 304) out))))
+
+;; Run the init, admission and teardown groups, each on cleared memory. Returns the failing group.
+(def- check-lifecycle ((mem int) (slen i64) (seed i64)) -> str !ffi
+  (clear mem 0 1200)
+  (cond ((not (check-args mem (ffi-ptr-add mem 32) seed)) "arguments")
+        ((progn (clear mem 0 1200) (not (check-bufs mem seed))) "buffers")
+        ((progn (clear mem 0 1200) (not (check-admit mem (ffi-ptr-add mem 512) slen seed))) "admission")
+        ((progn (clear mem 0 1200) (not (check-stop mem seed))) "stop")
+        (t "")))
+
 ;; Run each group in order, reporting the first mismatch with a stable marker.
 (def- cases ((mem int) (i i64) (seed i64)) -> i64 (!io !ffi)
   (if (fx= i 4096) 0
@@ -206,7 +291,7 @@
                         ((not (check-xrun ctx acct alen seed i)) "xrun")
                         ((not (check-capture ctx acct alen buf seed i)) "capture")
                         ((not (check-render ctx acct alen stats slen buf seed)) "render")
-                        (t ""))))
+                        (t (check-lifecycle mem slen seed)))))
       (if (equal group "") (cases mem (fx+ i 1) (next seed))
         (progn (print (cat "MISMATCH " group " case " (str i))) 1)))))
 

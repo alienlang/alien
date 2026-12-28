@@ -24,20 +24,37 @@
   (list
     (list "short-clamp" "(if (> got asked) asked got)" "(if (> got asked) (- asked 1) got)")
     (list "early-drain-stop" "(>= reads 16)" "(>= reads 15)")
-    (list "xrun-overcount" "(call-leaf add-count acct 72 delta)" "(call-leaf add-count acct 72 (+ delta 1))")
-    (list "drop-overcount" "(call-leaf add-count acct 48 1)" "(call-leaf add-count acct 48 2)")
-    (list "lost-repeat" "(call-leaf adsp_s_sh_copy_u32 ilv 0 last 0 (load-u32 ctx 20))"
+    (list "xrun-overcount" "(call-leaf add-count acct (offsetof duplex_account xrun_delta_sum) delta)"
+          "(call-leaf add-count acct (offsetof duplex_account xrun_delta_sum) (+ delta 1))")
+    (list "drop-overcount" "(call-leaf add-count acct (offsetof duplex_account dropped_frames) 1)"
+          "(call-leaf add-count acct (offsetof duplex_account dropped_frames) 2)")
+    (list "lost-repeat" "(call-leaf adsp_s_sh_copy_u32 ilv 0 last 0 (field-get duplex_ctx cap_chans ctx 0))"
           "(call-leaf adsp_s_sh_copy_u32 ilv 0 last 0 0)")
-    (list "lost-gap" "(put-u32! ctx 360 1)" "(put-u32! ctx 360 0)")
+    (list "lost-gap" "(field-put! duplex_ctx pending_next_gap ctx 0 1)" "(field-put! duplex_ctx pending_next_gap ctx 0 0)")
     (list "short-speaker-zero" "(+ (* ch stride) done) (- frames done)" "(+ (* ch stride) done) (- (- frames done) 1)")
-    (list "lost-send-drops" "(atomic-xadd-u64! acct 88 (- done pushed) :relaxed)" "(atomic-xadd-u64! acct 88 0 :relaxed)")
+    (list "lost-send-drops" "(atomic-xadd-u64! acct (offsetof duplex_account send_drops) (- done pushed) :relaxed)"
+          "(atomic-xadd-u64! acct (offsetof duplex_account send_drops) 0 :relaxed)")
     (list "capture-only-bound" (dims-guard) "(u> cap 255)")
     (list "unchecked-capture" (dims-guard) "(u> (bit-or far (bit-or spk send)) 255)")
     (list "unchecked-far" (dims-guard) "(u> (bit-or cap (bit-or spk send)) 255)")
     (list "unchecked-speaker" (dims-guard) "(u> (bit-or (bit-or cap far) send) 255)")
     (list "unchecked-send" (dims-guard) "(u> (bit-or (bit-or cap far) spk) 255)")
     (list "signed-bound" (dims-guard) "(> (bit-or (bit-or cap far) (bit-or spk send)) 255)")
-    (list "wide-bound" (dims-guard) "(u> (bit-or (bit-or cap far) (bit-or spk send)) 256)")))
+    (list "wide-bound" (dims-guard) "(u> (bit-or (bit-or cap far) (bit-or spk send)) 256)")
+    (list "missing-read-op" "(= (field-get input_ops read_nonblocking in_ops 0) 0)" "(= (field-get input_ops user in_ops 0) 1)")
+    (list "missing-slab" "(= (ptr-load-u64 ptrs 0) 0)" "(= (ptr-load-u64 ptrs 0) 1)")
+    (list "missing-fifo" "(= (ptr-load-u64 ptrs 3) 0)" "(= (ptr-load-u64 ptrs 3) 1)")
+    (list "shared-fifo" "(or (= cap far) (= cap send) (= far send))" "(or (= cap far) (= far send))")
+    (list "short-send-buffer" "((< i 9) " "((< i 8) ")
+    (list "leaked-buffer" "(return old)" "(return addr)")
+    (list "held-continues" "(if (= act 1) 9 8)" "(if (= act 1) 8 8)")
+    (list "oversized-miscounted" "(if (= ve 1) (offsetof shim_stats callbacks_oversized)" "(if (= ve 9) (offsetof shim_stats callbacks_oversized)")
+    (list "lost-empty-gap" "(if (!= took_gap 0) 6 4)" "(if (!= took_gap 0) 4 4)")
+    (list "lost-entry-gap" "(if (!= took_gap 0) (call-leaf adsp_s_aa_duplex_gap ctx))" "")
+    (list "unlatched-failure" "(field-put! duplex_manager failed_fatal mgr 0 1)" "(field-put! duplex_manager failed_fatal mgr 0 0)")
+    (list "retried-failure" "(if (!= (field-get duplex_manager failed_fatal mgr 0) 0) (return -3))" "")
+    (list "unclosable-input" "(!= (field-get duplex_manager active_in_stream mgr 0) 0)" "(= 0 1)")
+    (list "moved-field" "(dropped_frames u64) (discarded_resync_frames u64)" "(discarded_resync_frames u64) (dropped_frames u64)")))
 
 ;; The live check that every channel count fits its byte.
 (def- dims-guard () -> str "(u> (bit-or (bit-or cap far) (bit-or spk send)) 255)")
@@ -48,12 +65,16 @@
   (list
     (list "plain-add-count" "(atomic-xadd-u64! counters off delta :relaxed)"
           "(put-u64! counters off (+ (load-u64 counters off) delta))")
-    (list "plain-send-drops" "(atomic-xadd-u64! acct 88 (- done pushed) :relaxed)"
-          "(put-u64! acct 88 (+ (load-u64 acct 88) (- done pushed)))")
-    (list "plain-speaker" "(atomic-xadd-u64! acct 24 frames :relaxed)" "(put-u64! acct 24 (+ (load-u64 acct 24) frames))")
-    (list "plain-kernel-ok" "(atomic-xadd-u64! acct 16 done :relaxed)" "(put-u64! acct 16 (+ (load-u64 acct 16) done))")
-    (list "plain-callbacks" "(atomic-xadd-u64! stats 0 1 :relaxed)" "(put-u64! stats 0 (+ (load-u64 stats 0) 1))")
-    (list "plain-rendered" "(atomic-xadd-u64! stats 72 done :relaxed)" "(put-u64! stats 72 (+ (load-u64 stats 72) done))")))
+    (list "plain-send-drops" "(atomic-xadd-u64! acct (offsetof duplex_account send_drops) (- done pushed) :relaxed)"
+          "(field-put! duplex_account send_drops acct 0 (+ (field-get duplex_account send_drops acct 0) (- done pushed)))")
+    (list "plain-speaker" "(atomic-xadd-u64! acct (offsetof duplex_account speaker_frames) frames :relaxed)"
+          "(field-put! duplex_account speaker_frames acct 0 (+ (field-get duplex_account speaker_frames acct 0) frames))")
+    (list "plain-kernel-ok" "(atomic-xadd-u64! acct (offsetof duplex_account kernel_ok_frames) done :relaxed)"
+          "(field-put! duplex_account kernel_ok_frames acct 0 (+ (field-get duplex_account kernel_ok_frames acct 0) done))")
+    (list "plain-callbacks" "(atomic-xadd-u64! stats (offsetof shim_stats callbacks_admitted) 1 :relaxed)"
+          "(field-put! shim_stats callbacks_admitted stats 0 (+ (field-get shim_stats callbacks_admitted stats 0) 1))")
+    (list "plain-rendered" "(atomic-xadd-u64! stats (offsetof shim_stats frames_rendered) done :relaxed)"
+          "(field-put! shim_stats frames_rendered stats 0 (+ (field-get shim_stats frames_rendered stats 0) done))")))
 
 ;; Run the linked driver. On a busy host the threads may barely overlap and a plain add can keep every
 ;; update, so plain-add mutants get more tries. The live leaf gets one run and must be exact.
@@ -107,12 +128,73 @@
                                "--target" host "--file" driver "--out-obj" (sh/path-join dir "driver.o")))
              (command-ok (list alien "-O2" "--lib" "--lib-prefix" "aar_" "--strict-types" "--verify-ir" "--caps" "ffi"
                                "--target" host "--file" race "--out-obj" (sh/path-join dir "race.o")))
+             (check-layout root dir host cc leaf)
              (check-run cc dir obj "" "")
              (check-mutants root dir host cc src "" (mutants))
              (check-mutants root dir host cc src "4096 cases matched\n" plain))
       (progn (print (cat "[OK] strict IR and object checks on x86-64 and AArch64, "
                          (str (fx+ (len (mutants)) (len plain))) " mutation kills")) 0)
       1)))
+
+;; Static assertions that hold the leaf's named layouts to the real C structs, field by field.
+(def- layout-source () -> str
+  (cat
+    "#include \"android/adsp_aaudio_duplex.h\"\n"
+    "#include <adsp_aaudio_duplex_layout.h>\n"
+    "#define SAME(L, S, f) _Static_assert(offsetof(L, f) == offsetof(struct S, f) && \\\n"
+    "  sizeof(((L *)0)->f) == sizeof(((struct S *)0)->f), #L \".\" #f);\n"
+    "#define SIZE(L, S) _Static_assert(sizeof(L) == sizeof(struct S), #L);\n"
+    "#define ST(f) SAME(shim_stats, adsp_shim_stats, f)\n"
+    "#define AC(f) SAME(duplex_account, adsp_aa_duplex_account, f)\n"
+    "#define IO(f) SAME(input_ops, adsp_aa_input_ops, f)\n"
+    "#define CX(f) SAME(duplex_ctx, adsp_aa_duplex_ctx, f)\n"
+    "#define PO(f) SAME(pair_ops, adsp_aa_duplex_pair_ops, f)\n"
+    "#define MG(f) SAME(duplex_manager, adsp_aa_duplex_manager, f)\n"
+    "#define BUF(i, f) _Static_assert(offsetof(duplex_ctx, scratch) + 8 * (i) == offsetof(struct adsp_aa_duplex_ctx, f), #f);\n"
+    "SIZE(gate_words, adsp_gate) SIZE(kernel_vtable, adsp_kernel_vtable) SIZE(shim_stats, adsp_shim_stats)\n"
+    "SIZE(duplex_account, adsp_aa_duplex_account) SIZE(input_ops, adsp_aa_input_ops) SIZE(duplex_ctx, adsp_aa_duplex_ctx)\n"
+    "SIZE(pair_ops, adsp_aa_duplex_pair_ops) SIZE(duplex_manager, adsp_aa_duplex_manager)\n"
+    "ST(callbacks_admitted) ST(callbacks_rejected_unready) ST(callbacks_rejected_closed) ST(callbacks_rejected_held)\n"
+    "ST(callbacks_oversized) ST(callbacks_bad_buffers) ST(chunk_errors) ST(ts_discontinuities) ST(gap_frames_marked)\n"
+    "ST(frames_rendered) ST(restarts) ST(min_callback_frames) ST(max_callback_frames)\n"
+    "AC(handoff_frames) AC(kernel_attempted_frames) AC(kernel_ok_frames) AC(speaker_frames) AC(zero_filled_frames)\n"
+    "AC(repeated_frames) AC(dropped_frames) AC(discarded_resync_frames) AC(resync_events) AC(xrun_delta_sum)\n"
+    "AC(far_end_underflows) AC(send_drops) AC(xrun_probe_result) AC(capture_read_errors)\n"
+    "IO(user) IO(read_nonblocking) IO(get_xrun_count) IO(get_frames_read)\n"
+    "CX(gate) CX(teardown_req) CX(h_max) CX(cap_chans) CX(far_chans) CX(spk_chans) CX(send_chans) CX(input_capacity)\n"
+    "CX(fifo_low_water) CX(fifo_high_water) CX(vt) CX(slab) CX(max_frames) CX(sample_rate) CX(in_stream) CX(in_ops)\n"
+    "CX(cap_fifo) CX(far_fifo) CX(send_fifo) CX(last_xrun_count) CX(have_xrun_baseline) CX(pending_next_gap)\n"
+    "CX(has_last_cap_fr) CX(stats) CX(acct) CX(test_hook) CX(test_hook_user)\n"
+    "BUF(0, read_ilv_buf) BUF(1, cap_ilv_buf) BUF(2, cap_buf) BUF(3, far_ilv_buf) BUF(4, far_buf) BUF(5, val_buf)\n"
+    "BUF(6, spk_buf) BUF(7, send_buf) BUF(8, send_ilv_buf) BUF(9, last_cap_fr)\n"
+    "PO(user) PO(open_pair) PO(start_pair) PO(stop_and_close_stream)\n"
+    "MG(ops) MG(in_ops) MG(prod_gate) MG(stats) MG(acct) MG(active_ctx) MG(active_ctx_owned) MG(active_in_stream)\n"
+    "MG(active_out_stream) MG(slab) MG(slab_bytes) MG(restart_count) MG(failed_fatal)\n"
+    "/* The shared shim leaf still uses these raw offsets. */\n"
+    "#define RAW(S, f, n) _Static_assert(offsetof(struct S, f) == (n), \"shim \" #S \".\" #f);\n"
+    "RAW(adsp_aa_duplex_ctx, teardown_req, 12) RAW(adsp_aa_duplex_ctx, h_max, 16)\n"
+    "RAW(adsp_aa_duplex_ctx, cap_chans, 20) RAW(adsp_aa_duplex_ctx, far_chans, 24)\n"
+    "RAW(adsp_aa_duplex_ctx, spk_chans, 28) RAW(adsp_aa_duplex_ctx, send_chans, 32)\n"
+    "RAW(adsp_aa_duplex_ctx, input_capacity, 36) RAW(adsp_aa_duplex_ctx, fifo_low_water, 40)\n"
+    "RAW(adsp_aa_duplex_ctx, fifo_high_water, 44) RAW(adsp_aa_duplex_ctx, vt, 48)\n"
+    "RAW(adsp_aa_duplex_ctx, slab, 192) RAW(adsp_aa_duplex_ctx, max_frames, 200)\n"
+    "RAW(adsp_aa_duplex_ctx, sample_rate, 204) RAW(adsp_aa_duplex_ctx, in_stream, 208)\n"
+    "RAW(adsp_aa_duplex_ctx, in_ops, 216) RAW(adsp_aa_duplex_ctx, cap_fifo, 248)\n"
+    "RAW(adsp_aa_duplex_ctx, far_fifo, 256) RAW(adsp_aa_duplex_ctx, send_fifo, 264)\n"
+    "RAW(adsp_aa_duplex_ctx, cap_buf, 288) RAW(adsp_aa_duplex_ctx, far_buf, 304)\n"
+    "RAW(adsp_aa_duplex_ctx, val_buf, 312) RAW(adsp_aa_duplex_ctx, spk_buf, 320)\n"
+    "RAW(adsp_aa_duplex_ctx, send_buf, 328) RAW(adsp_aa_duplex_ctx, stats, 368)\n"
+    "RAW(adsp_aa_duplex_ctx, acct, 376) RAW(adsp_aa_duplex_account, zero_filled_frames, 32)\n"))
+
+;; Emit the layouts as C types beside the shipped header and compile the assertions.
+(def- check-layout ((root str) (dir str) (host str) (cc str) (leaf str)) -> bool (!io !fs !exec)
+  (write-file (sh/path-join dir "layout.c") (layout-source))
+  (and (command-ok (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--emit-struct-defs" "--target" host
+                         "--file" leaf "--out-obj" (sh/path-join dir "layout.o")
+                         "--emit-header" (sh/path-join dir "adsp_aaudio_duplex_layout.h")))
+       (command-ok (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-I" (sh/path-join root "ext/audio_rt")
+                         "-I" dir (sh/path-join dir "layout.c")))
+       (progn (print "[OK] duplex leaf layouts match the C structs") t)))
 
 ;; One CPU cannot overlap the two threads, so plain adds may keep every update there.
 (def- one-cpu () -> bool (!io !exec)

@@ -115,6 +115,17 @@ struct adsp_shim_stats {
   ADSP_OFFSET(shim_stats, callbacks_oversized, 32) && ADSP_OFFSET(shim_stats, callbacks_bad_buffers, 40) && \
   ADSP_OFFSET(shim_stats, gap_frames_marked, 64))
 
+/* Check C structs against the _SIZEOF and _OFF_ macros a generated leaf header defines for its layouts. */
+#define ADSP_SIZED(T, L) (sizeof(struct adsp_##T) == L##_SIZEOF)
+#define ADSP_SAME(T, L, f) ADSP_OFFSET(T, f, L##_OFF_##f)
+#define ADSP_SAME4(T, L, a, b, c, d) (ADSP_SAME(T, L, a) && ADSP_SAME(T, L, b) && ADSP_SAME(T, L, c) && ADSP_SAME(T, L, d))
+#define ADSP_SAME8(T, L, a, b, c, d, e, f, g, h) (ADSP_SAME4(T, L, a, b, c, d) && ADSP_SAME4(T, L, e, f, g, h))
+#define ADSP_LEAF_LAYOUT (ADSP_SIZED(gate, gate_words) && ADSP_SIZED(kernel_vtable, kernel_vtable) && ADSP_SIZED(shim_stats, shim_stats) && \
+  ADSP_SAME(gate, gate_words, word) && ADSP_SAME(gate, gate_words, ready) && ADSP_SAME(gate, gate_words, ever_opened) && \
+  ADSP_SAME8(shim_stats, shim_stats, callbacks_admitted, callbacks_rejected_unready, callbacks_rejected_closed, callbacks_rejected_held, callbacks_oversized, callbacks_bad_buffers, chunk_errors, ts_discontinuities) && \
+  ADSP_SAME4(shim_stats, shim_stats, gap_frames_marked, frames_rendered, restarts, min_callback_frames) && \
+  ADSP_SAME(shim_stats, shim_stats, max_callback_frames))
+
 #ifndef __cplusplus
 /* The generated C leaf ABI takes i64, even when the high word sets bit 63. */
 static inline int64_t adsp_pack_u32(uint32_t lo, uint32_t hi) {
