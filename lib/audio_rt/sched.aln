@@ -228,8 +228,8 @@
            (co (ir/kernel-chans-out k))
            (nd (len (program-delays p)))
            (sts (ir/kernel-steps k))
-           (nb (count-blocks sts 0))
-           (nc (count-ctrls sts 0))
+           (nb (count-periodic sts t nil 0))
+           (nc (count-periodic sts nil nil 0))
            (bp (total-block-ports sts 0))
            (mbs (max-bank-size (program-banks p) 0))
            (mrb (max-bank-reset-bytes k (program-banks p) 0))
@@ -352,15 +352,21 @@
                 (f64< (fe/f-abs a1) lim1)
                 (biquad-sections-ok (cdr (cdr (cdr (cdr (cdr vs))))) mg))))))
 
-  ;; Count steps of a given kind.
-  (def- count-blocks ((sts (list ir/Step)) (acc i64)) -> i64
-    (if (null sts) acc
-      (count-blocks (cdr sts) (match (ir/step-kind (car sts)) ((ir/SKBlock _) (fx+ acc 1)) (_ acc)))))
+  ;; Match only the selected periodic step kind.
+  (def- periodic-kind-p ((kind ir/StepKind) (blocks bool)) -> bool
+    (match kind ((ir/SKBlock _) blocks) ((ir/SKControl _) (not blocks)) (_ nil)))
 
-  ;; Count control steps.
-  (def- count-ctrls ((sts (list ir/Step)) (acc i64)) -> i64
+  ;; Count block, control, or all periodic steps without building a filtered list.
+  (def- count-periodic ((sts (list ir/Step)) (blocks bool) (all bool) (acc i64)) -> i64
     (if (null sts) acc
-      (count-ctrls (cdr sts) (match (ir/step-kind (car sts)) ((ir/SKControl _) (fx+ acc 1)) (_ acc)))))
+      (let ((hit (match (ir/step-kind (car sts))
+                   ((ir/SKBlock _) (or all blocks)) ((ir/SKControl _) (or all (not blocks))) (_ nil))))
+        (count-periodic (cdr sts) blocks all (if hit (fx+ acc 1) acc)))))
+
+  ;; Header word, one per delay/block/control, then four words per bank.
+  (def- sched-word-count ((k ir/Kernel) (nd i64) (nbanks i64)) -> i64
+    (let ((sts (ir/kernel-steps k)))
+      (fx+ 1 (fx+ nd (fx+ (count-periodic sts nil t 0) (fx* 4 nbanks))))))
 
   ;; Create block buffer regions `_adsp_blk_<step>_<port>` for every `SKBlock` step.
   (def- make-block-regions ((sts (list ir/Step)) (si i64) (regs (list ir/Region))
@@ -399,9 +405,7 @@
                         (ir/kernel-ring-log2 k) 4)))
            (eb (if (fx> (ir/kernel-budget-e k) 0) (ir/kernel-budget-e k) 1))
            (gb (if (fx> (ir/kernel-group-g k) 0) (ir/kernel-group-g k) 1))
-           (nb (count-blocks (ir/kernel-steps k) 0))
-           (nc (count-ctrls (ir/kernel-steps k) 0))
-           (sched-cnt (fx+ 1 (fx+ (len delays) (fx+ nb (fx+ nc (fx* 4 (len banks)))))))
+           (sched-cnt (sched-word-count k (len delays) (len banks)))
            (blks (make-block-regions (ir/kernel-steps k) 0 nil nil))
            (io-in-name (if (fx> ci 0) "_adsp_io_in" ""))
            (io-out-name (if (fx> co 0) "_adsp_io_out" ""))
@@ -456,42 +460,42 @@
              ((ir/SKFrame) t))
            (step-kinds-ok-p (cdr sts)))))
 
-  ;; Violations of the kernel header parameters (name, rates, ring, budgets, channels, latency, reserved node,
-  ;; periodic counter bounds, and supported step kinds).
+  ;; Append a failure to a reversed diagnostic list without allocating on success.
+  (def- require-ok ((errs (list str)) (ok bool) (msg str)) -> (list str)
+    (if ok errs (cons msg errs)))
+
+  ;; Validate the public ABI header in diagnostic order.
   (def- header-violations ((p Program)) -> (list str)
-    (let* ((k (program-kernel p))
-           (nm (ir/kernel-name k))
-           (rl (ir/kernel-ring-log2 k))
+    (let* ((k (program-kernel p)) (nm (ir/kernel-name k)) (rl (ir/kernel-ring-log2 k))
+           (mf (ir/kernel-max-frames k)) (ci (ir/kernel-chans-in k)) (co (ir/kernel-chans-out k))
            (cap (if (and (fx>= rl 4) (fx<= rl 12)) (shl1 rl) 0))
-           (eb (ir/kernel-budget-e k))
-           (gb (ir/kernel-group-g k)))
-      (append
-        (if (and (c-ident-p nm) (not (starts-with-p nm "_adsp_i_"))) nil
-          (list "kernel name must be a C identifier not starting with '_adsp_i_'"))
-        (append
-          (if (and (fx>= (ir/kernel-max-frames k) 1) (fx<= (ir/kernel-max-frames k) 4096)) nil
-            (list "max_frames must be in 1 .. 4096"))
-          (append
-            (if (and (fx>= (ir/kernel-chans-in k) 0) (fx<= (ir/kernel-chans-in k) 64)
-                     (fx>= (ir/kernel-chans-out k) 0) (fx<= (ir/kernel-chans-out k) 64))
-              nil (list "channel counts must be in 0 .. 64"))
-            (append
-              (if (rates-ok-p (ir/kernel-rates k) nil) nil (list "rates must be non-empty, unique, in 1 .. 384000"))
-              (append
-                (if (and (fx>= rl 4) (fx<= rl 12) (fx>= gb 1) (fx<= gb eb) (fx<= eb cap)) nil
-                  (list "ring_log2 must be in 4 .. 12 with 1 <= G <= E <= 2^ring_log2"))
-                (append
-                  (if (and (fx>= (program-latency p) 0) (fx<= (program-latency p) 4294967295)) nil
-                    (list "latency_frames must be in 0 .. 2^32 - 1"))
-                  (append
-                    (if (steps-no-reserved-node (ir/kernel-steps k)) nil
-                      (list "no step may use the reserved scheduler node name '_sched'"))
-                    (if (step-kinds-ok-p (ir/kernel-steps k)) nil
-                      (list "every block/control period must be in 1 .. 2^31 - 1 and SKEvent steps are not enabled yet")))))))))))
+           (eb (ir/kernel-budget-e k)) (gb (ir/kernel-group-g k)) (lat (program-latency p))
+           (v (require-ok nil (and (c-ident-p nm) (not (starts-with-p nm "_adsp_i_")))
+                          "kernel name must be a C identifier not starting with '_adsp_i_'"))
+           (v (require-ok v (and (fx>= mf 1) (fx<= mf 4096)) "max_frames must be in 1 .. 4096"))
+           (v (require-ok v (and (fx>= ci 0) (fx<= ci 64) (fx>= co 0) (fx<= co 64))
+                          "channel counts must be in 0 .. 64"))
+           (v (require-ok v (rates-ok-p (ir/kernel-rates k) nil) "rates must be non-empty, unique, in 1 .. 384000"))
+           (v (require-ok v (and (fx>= rl 4) (fx<= rl 12) (fx>= gb 1) (fx<= gb eb) (fx<= eb cap))
+                          "ring_log2 must be in 4 .. 12 with 1 <= G <= E <= 2^ring_log2"))
+           (v (require-ok v (and (fx>= lat 0) (fx<= lat 4294967295)) "latency_frames must be in 0 .. 2^32 - 1"))
+           (v (require-ok v (steps-no-reserved-node (ir/kernel-steps k))
+                          "no step may use the reserved scheduler node name '_sched'")))
+      (reverse (require-ok v (step-kinds-ok-p (ir/kernel-steps k))
+                           "every block/control period must be in 1 .. 2^31 - 1 and SKEvent steps are not enabled yet"))))
 
   ;; True when no step uses node `"_sched"`.
   (def- steps-no-reserved-node ((sts (list ir/Step))) -> bool
     (or (null sts) (and (not (equal (ir/step-node (car sts)) "_sched")) (steps-no-reserved-node (cdr sts)))))
+
+  ;; Add only the first error of a declaration, with its domain and name.
+  (def- record-decl-error ((acc (list str)) (msg str) (kind str) (name str)) -> (list str)
+    (if (equal msg "") acc (cons (cat kind " '" name "': " msg) acc)))
+
+  ;; Dense IDs take priority over field errors and have a separate diagnostic form.
+  (def- record-id-error ((acc (list str)) (msg str) (kind str) (name str) (id i64) (idx i64)) -> (list str)
+    (if (fx= id idx) (record-decl-error acc msg kind name)
+      (cons (cat kind " id " (str id) " is not sequential") acc)))
 
   ;; Violations of parameter declarations: dense ids 0..n-1, valid KParam region and element type, finite
   ;; endpoints with lo <= def <= hi, rounded endpoints satisfying any stability limit, no duplicate slots.
@@ -509,21 +513,21 @@
                            (or (f64= sl 0.0)
                                (and (f64< (fe/f-abs rlo) sl) (f64< (fe/f-abs rhi) sl) (f64< (fe/f-abs rdf) sl)))))
              (v (cond
-                  ((not (fx= (paramspec-id pr) idx)) (cat "param id " (str (paramspec-id pr)) " is not sequential"))
-                  ((null r) (cat "param '" (paramspec-name pr) "': unknown region"))
-                  ((not (equal (ir/region-kind r) (ir/KParam))) (cat "param '" (paramspec-name pr) "': region is not KParam"))
+                  ((not (fx= (paramspec-id pr) idx)) "")
+                  ((null r) "unknown region")
+                  ((not (equal (ir/region-kind r) (ir/KParam))) "region is not KParam")
                   ((not (equal (ir/region-elem r) (if (paramspec-f32-p pr) (ir/EF32) (ir/EF64))))
-                   (cat "param '" (paramspec-name pr) "': region element type mismatch"))
+                   "region element type mismatch")
                   ((or (fx< (paramspec-index pr) 0) (fx>= (paramspec-index pr) (ir/region-count r)))
-                   (cat "param '" (paramspec-name pr) "': index out of range"))
-                  ((not (null (member slot used))) (cat "param '" (paramspec-name pr) "': duplicate storage slot"))
+                   "index out of range")
+                  ((not (null (member slot used))) "duplicate storage slot")
                   ((not (and (finite-p lo) (finite-p hi) (finite-p df) (finite-p rlo) (finite-p rhi) (finite-p rdf)))
-                   (cat "param '" (paramspec-name pr) "': non-finite range or default"))
+                   "non-finite range or default")
                   ((not (and (f64<= lo df) (f64<= df hi) (f64<= rlo rdf) (f64<= rdf rhi)))
-                   (cat "param '" (paramspec-name pr) "': default outside [lo, hi]"))
-                  ((not stab-ok) (cat "param '" (paramspec-name pr) "': rounded endpoint or default violates stability limit"))
+                   "default outside [lo, hi]")
+                  ((not stab-ok) "rounded endpoint or default violates stability limit")
                   (t ""))))
-        (param-violations k (cdr ps) (fx+ idx 1) (cons slot used) (if (equal v "") acc (cons v acc))))))
+        (param-violations k (cdr ps) (fx+ idx 1) (cons slot used) (record-id-error acc v "param" (paramspec-name pr) (paramspec-id pr) idx)))))
 
   ;; Violations of table declarations.
   (def- table-violations ((k ir/Kernel) (ts (list TableSpec)) (idx i64) (used (list str)) (acc (list str))) -> (list str)
@@ -531,20 +535,20 @@
       (let* ((tb (car ts))
              (r (ir/kernel-find-region k (tablespec-region tb)))
              (v (cond
-                  ((not (fx= (tablespec-id tb) idx)) (cat "table id " (str (tablespec-id tb)) " is not sequential"))
-                  ((null r) (cat "table '" (tablespec-name tb) "': unknown region"))
-                  ((not (equal (ir/region-kind r) (ir/KTable))) (cat "table '" (tablespec-name tb) "': region is not KTable"))
-                  ((not (equal (ir/region-elem r) (ir/EF32))) (cat "table '" (tablespec-name tb) "': region must hold f32"))
-                  ((not (null (member (tablespec-region tb) used))) (cat "table '" (tablespec-name tb) "': duplicate region"))
+                  ((not (fx= (tablespec-id tb) idx)) "")
+                  ((null r) "unknown region")
+                  ((not (equal (ir/region-kind r) (ir/KTable))) "region is not KTable")
+                  ((not (equal (ir/region-elem r) (ir/EF32))) "region must hold f32")
+                  ((not (null (member (tablespec-region tb) used))) "duplicate region")
                   ((or (fx<= (tablespec-length tb) 0) (fx< (tablespec-mirror tb) 0)
                        (fx> (tablespec-mirror tb) (tablespec-length tb))
                        (not (fx= (ir/region-count r) (fx+ (tablespec-length tb) (tablespec-mirror tb)))))
-                   (cat "table '" (tablespec-name tb) "': region count must equal length + mirror"))
+                   "region count must equal length + mirror")
                   ((not (or (null (tablespec-defaults tb)) (fx= (len (tablespec-defaults tb)) (tablespec-length tb))))
-                   (cat "table '" (tablespec-name tb) "': defaults length must be 0 or length"))
+                   "defaults length must be 0 or length")
                   (t ""))))
         (table-violations k (cdr ts) (fx+ idx 1) (cons (tablespec-region tb) used)
-                          (if (equal v "") acc (cons v acc))))))
+                          (record-id-error acc v "table" (tablespec-name tb) (tablespec-id tb) idx)))))
 
   ;; True when xs is a permutation of 0 .. n - 1.
   (def- perm-p ((xs (list i64)) (n i64)) -> bool (and (fx= (len xs) n) (perm-walk xs n nil)))
@@ -650,34 +654,34 @@
              (xfe (bank-xf-error k rs b used-steps))
              (si (if (fx> (bankspec-fade-len b) 0) (bank-xf-step-idx k b) -1))
              (v (cond
-                  ((not (fx= (bankspec-id b) idx)) (cat "bank id " (str (bankspec-id b)) " is not sequential"))
+                  ((not (fx= (bankspec-id b) idx)) "")
                   ((or (fx<= sz 0) (fx<= us 0) (not (fx= (fxmod sz us) 0)))
-                   (cat "bank '" (bankspec-name b) "': size must be a positive multiple of unit_size"))
+                   "size must be a positive multiple of unit_size")
                   ((fx< (ir/kernel-group-g k) need-g)
-                   (cat "bank '" (bankspec-name b) "': group bound G is too small for its unit/bank size"))
+                   "group bound G is too small for its unit/bank size")
                   ((not (and (bank-reg-ok k (bankspec-active b) (ir/KBank) sz)
                              (bank-reg-ok k (bankspec-target b) (ir/KBank) sz)
                              (bank-reg-ok k (bankspec-pending b) (ir/KBank) sz)
                              (bank-reg-ok k (bankspec-stage b) (ir/KStage) sz)))
-                   (cat "bank '" (bankspec-name b) "': active/target/pending/stage regions invalid"))
+                   "active/target/pending/stage regions invalid")
                   ((or (equal (bankspec-active b) (bankspec-target b))
                        (equal (bankspec-active b) (bankspec-pending b))
                        (equal (bankspec-target b) (bankspec-pending b))
                        (not (disjoint-names bregs used)))
-                   (cat "bank '" (bankspec-name b) "': bank regions must be distinct across and within banks"))
+                   "bank regions must be distinct across and within banks")
                   ((not (disjoint-names sregs used-states))
-                   (cat "bank '" (bankspec-name b) "': state_regions must be disjoint across banks"))
+                   "state_regions must be disjoint across banks")
                   ((not (perm-p (bankspec-log-to-phys b) sz))
-                   (cat "bank '" (bankspec-name b) "': log_to_phys is not a bijection on 0 .. size - 1"))
+                   "log_to_phys is not a bijection on 0 .. size - 1")
                   ((not (validate-bank-f32 b (bankspec-defaults b)))
-                   (cat "bank '" (bankspec-name b) "': initial default bank fails bank validation"))
+                   "initial default bank fails bank validation")
                   ((not (state-regs-ok k sregs))
-                   (cat "bank '" (bankspec-name b) "': state_regions must name KState regions"))
-                  ((not (equal xfe "")) (cat "bank '" (bankspec-name b) "': " xfe))
+                   "state_regions must name KState regions")
+                  ((not (equal xfe "")) xfe)
                   (t ""))))
         (bank-violations k rs (cdr bs) (fx+ idx 1) (append bregs used) (append sregs used-states)
                          (if (fx>= si 0) (cons si used-steps) used-steps)
-                         (if (equal v "") acc (cons v acc))))))
+                         (record-id-error acc v "bank" (bankspec-name b) (bankspec-id b) idx)))))
 
   ;; True when every name in `ns` is a KState region of `k` sharing one single non-`"_sched"` node owner.
   (def- state-regs-ok ((k ir/Kernel) (ns (list str))) -> bool (state-regs-same-owner k ns ""))
@@ -699,16 +703,16 @@
              (rn (delayspec-region d))
              (r (ir/kernel-find-region k rn))
              (v (cond
-                  ((not (null (member rn seen))) (cat "delay '" rn "': duplicate declaration"))
-                  ((equal (delayspec-node d) "_sched") (cat "delay '" rn "': cannot be owned by reserved '_sched'"))
-                  ((null r) (cat "delay '" rn "': unknown region"))
+                  ((not (null (member rn seen))) "duplicate declaration")
+                  ((equal (delayspec-node d) "_sched") "cannot be owned by reserved '_sched'")
+                  ((null r) "unknown region")
                   ((not (and (equal (ir/region-kind r) (ir/KState)) (equal (ir/region-owner r) (delayspec-node d))
                              (equal (ir/region-elem r) (ir/EF32))))
-                   (cat "delay '" rn "': must be node's f32 KState"))
-                  ((not (and (fx> (ir/region-count r) 0) (fx= (fxand (ir/region-count r) (fx- (ir/region-count r) 1)) 0)))
-                   (cat "delay '" rn "': capacity must be a positive power of two"))
+                   "must be node's f32 KState")
+                  ((not (pow2-pos (ir/region-count r)))
+                   "capacity must be a positive power of two")
                   (t ""))))
-        (delay-violations k (cdr ds) (cons rn seen) (if (equal v "") acc (cons v acc))))))
+        (delay-violations k (cdr ds) (cons rn seen) (record-decl-error acc v "delay" rn)))))
 
   ;; Collect every delay line referenced by any step of k.
   (def- all-step-delays ((sts (list ir/Step)) (acc (list str))) -> (list str)
@@ -746,23 +750,22 @@
           (step-wire-check k (ir/kernel-steps k) sws 0 nil)
           (list "step_wires length must equal the number of steps"))
         (if (fx= (len ows) (ir/kernel-chans-out k))
-          (wires-check k (len (ir/kernel-steps k)) ows "out_wires" nil)
+          (reverse (wires-check k (len (ir/kernel-steps k)) ows "out_wires" nil))
           (list "out_wires length must equal channels_out")))))
 
-  ;; Check each step's input wire list.
+  ;; Check each step's input wires, threading a single reversed diagnostic list.
   (def- step-wire-check ((k ir/Kernel) (sts (list ir/Step)) (sws (list (list Wire))) (si i64) (acc (list str))) -> (list str)
-    (if (null sts) acc
+    (if (null sts) (reverse acc)
       (let* ((st (car sts)) (ws (car sws))
-             (want (match (ir/step-kind st) ((ir/SKFrame) (ir/step-ins st)) ((ir/SKBlock _) (ir/step-ins st)) (_ 0)))
+             (want (match (ir/step-kind st) ((or (ir/SKFrame) (ir/SKBlock _)) (ir/step-ins st)) (_ 0)))
              (limit (match (ir/step-kind st) ((ir/SKFrame) si) (_ (len (ir/kernel-steps k)))))
-             (errs (if (fx= (len ws) want)
-                     (wires-check k limit ws (cat "step " (str si) " wires") nil)
-                     (list (cat "step " (str si) ": wire count must equal " (str want))))))
-        (step-wire-check k (cdr sts) (cdr sws) (fx+ si 1) (append acc errs)))))
+             (next (if (fx= (len ws) want) (wires-check k limit ws (cat "step " (str si) " wires") acc)
+                     (cons (cat "step " (str si) ": wire count must equal " (str want)) acc))))
+        (step-wire-check k (cdr sts) (cdr sws) (fx+ si 1) next))))
 
-  ;; Check every wire in `ws`.
+  ;; Accumulate invalid wires in reverse order, including repeated diagnostics.
   (def- wires-check ((k ir/Kernel) (limit i64) (ws (list Wire)) (lbl str) (acc (list str))) -> (list str)
-    (if (null ws) (reverse acc)
+    (if (null ws) acc
       (wires-check k limit (cdr ws) lbl
         (if (wire-ok-p k limit (car ws)) acc (cons (cat lbl ": invalid or non-topological wire") acc)))))
 
@@ -786,34 +789,31 @@
   (def- init-violations ((k ir/Kernel) (rs (list ResetInit)) (cs (list ConstInit))) -> (list str)
     (append (reset-check k rs nil nil) (const-check k cs nil nil)))
 
-  ;; Check reset images.
+  ;; Check the shape and contents of one initializer, retaining kind-specific diagnostics.
+  (def- image-error ((k ir/Kernel) (rn str) (vs (list ev/Val)) (seen (list str)) (reset bool)) -> str
+    (let* ((r (ir/kernel-find-region k rn))
+           (msg (cond
+                  ((not (null (member rn seen))) "duplicate")
+                  ((null r) "unknown region")
+                  ((and reset (or (not (equal (ir/region-kind r) (ir/KState))) (equal (ir/region-owner r) "_sched")))
+                   "must target a node KState region")
+                  ((and (not reset) (not (equal (ir/region-kind r) (ir/KConst)))) "region is not KConst")
+                  ((not (fx= (len vs) (ir/region-count r))) "value count mismatch")
+                  ((not (all-vals-ok (ir/region-elem r) vs reset))
+                   (if reset "invalid or non-finite reset value" "value does not fit region element type"))
+                  (t ""))))
+      (if (equal msg "") "" (cat (if reset "reset '" "const '") rn "': " msg))))
+
+  ;; Check reset images in declaration order.
   (def- reset-check ((k ir/Kernel) (rs (list ResetInit)) (seen (list str)) (acc (list str))) -> (list str)
     (if (null rs) (reverse acc)
-      (let* ((ri (car rs)) (rn (resetinit-region ri)) (r (ir/kernel-find-region k rn))
-             (v (cond ((not (null (member rn seen))) (cat "reset '" rn "': duplicate"))
-                      ((null r) (cat "reset '" rn "': unknown region"))
-                      ((not (and (equal (ir/region-kind r) (ir/KState)) (not (equal (ir/region-owner r) "_sched"))))
-                       (cat "reset '" rn "': must target a node KState region"))
-                      ((not (fx= (len (resetinit-values ri)) (ir/region-count r)))
-                       (cat "reset '" rn "': value count mismatch"))
-                      ((not (all-vals-ok (ir/region-elem r) (resetinit-values ri) t))
-                       (cat "reset '" rn "': invalid or non-finite reset value"))
-                      (t ""))))
+      (let* ((ri (car rs)) (rn (resetinit-region ri)) (v (image-error k rn (resetinit-values ri) seen t)))
         (reset-check k (cdr rs) (cons rn seen) (if (equal v "") acc (cons v acc))))))
 
-  ;; Check constant table initializers (every KConst region must have one).
+  ;; Check declared constant images before reporting missing declarations.
   (def- const-check ((k ir/Kernel) (cs (list ConstInit)) (seen (list str)) (acc (list str))) -> (list str)
-    (if (null cs)
-      (append (reverse acc) (missing-consts (ir/kernel-const-regions k) seen nil))
-      (let* ((ci (car cs)) (rn (constinit-region ci)) (r (ir/kernel-find-region k rn))
-             (v (cond ((not (null (member rn seen))) (cat "const '" rn "': duplicate"))
-                      ((null r) (cat "const '" rn "': unknown region"))
-                      ((not (equal (ir/region-kind r) (ir/KConst))) (cat "const '" rn "': region is not KConst"))
-                      ((not (fx= (len (constinit-values ci)) (ir/region-count r)))
-                       (cat "const '" rn "': value count mismatch"))
-                      ((not (all-vals-ok (ir/region-elem r) (constinit-values ci) nil))
-                       (cat "const '" rn "': value does not fit region element type"))
-                      (t ""))))
+    (if (null cs) (append (reverse acc) (missing-consts (ir/kernel-const-regions k) seen nil))
+      (let* ((ci (car cs)) (rn (constinit-region ci)) (v (image-error k rn (constinit-values ci) seen nil)))
         (const-check k (cdr cs) (cons rn seen) (if (equal v "") acc (cons v acc))))))
 
   ;; KConst regions that lack a ConstInit entry.
@@ -834,26 +834,18 @@
            (cap (if (and (fx>= rl 4) (fx<= rl 12)) (shl1 rl) 0))
            (eb (ir/kernel-budget-e k))
            (gb (ir/kernel-group-g k))
-           (nb (count-blocks (ir/kernel-steps k) 0))
-           (nc (count-ctrls (ir/kernel-steps k) 0))
-           (scnt (fx+ 1 (fx+ (len (program-delays p)) (fx+ nb (fx+ nc (fx* 4 (len (program-banks p))))))))
+           (scnt (sched-word-count k (len (program-delays p)) (len (program-banks p))))
            (alias-io (if (and (fx> ci 0) (fx> co 0) (equal (program-io-in p) (program-io-out p)))
                        (list "io_in and io_out must name distinct KIo regions") nil)))
       (append alias-io
-        (append
-          (if (fx> ci 0) (req-reg k (program-io-in p) (ir/KIo) (ir/EF32) (fx* ci mf) "") nil)
-          (append
-            (if (fx> co 0) (req-reg k (program-io-out p) (ir/KIo) (ir/EF32) (fx* co mf) "") nil)
-            (append
+              (if (fx> ci 0) (req-reg k (program-io-in p) (ir/KIo) (ir/EF32) (fx* ci mf) "") nil)
+              (if (fx> co 0) (req-reg k (program-io-out p) (ir/KIo) (ir/EF32) (fx* co mf) "") nil)
               (req-reg k (program-ring p) (ir/KRing) (ir/EI64) (fx* 3 cap) "")
-              (append
-                (req-reg k (program-event-stage p) (ir/KEventStage) (ir/EI64) (fx* 4 (fx+ eb gb)) "")
-                (append
-                  (req-reg k (program-stats p) (ir/KStats) (ir/EI64) (STAT-COUNT) "")
-                  (append
-                    (req-reg k (program-sched p) (ir/KState) (ir/EI32) scnt "_sched")
-                    (append (block-buf-violations k (ir/kernel-steps k) (program-block-bufs p) 0 (list (program-sched p)) nil)
-                            (extra-block-buf-entries (ir/kernel-steps k) (program-block-bufs p) nil nil)))))))))))
+              (req-reg k (program-event-stage p) (ir/KEventStage) (ir/EI64) (fx* 4 (fx+ eb gb)) "")
+              (req-reg k (program-stats p) (ir/KStats) (ir/EI64) (STAT-COUNT) "")
+              (req-reg k (program-sched p) (ir/KState) (ir/EI32) scnt "_sched")
+              (block-buf-violations k (ir/kernel-steps k) (program-block-bufs p) 0 (list (program-sched p)) nil)
+              (extra-block-buf-entries (ir/kernel-steps k) (program-block-bufs p) nil nil))))
 
   ;; Check one required template region.
   (def- req-reg ((k ir/Kernel) (rn str) (kd ir/RKind) (el ir/Elem) (cnt i64) (own str)) -> (list str)
@@ -963,7 +955,7 @@
     (let* ((first (order-stmts w body))
            (may-b (wsets-may (ord-w first)))
            (w2 (if repeats (make-wsets (wsets-must w) (s-union may-b (wsets-may w))) w))
-           (again (order-stmts w2 body))
+           (again (if (and repeats (equal (ord-err first) "")) (order-stmts w2 body) first))
            (e (if (null exits) "" (mixed-in w2 (ih/used-delays-expr (car exits) nil)))))
       (cond ((not (equal (ord-err first) "")) first)
             ((not (equal (ord-err again) "")) again)
@@ -1018,30 +1010,26 @@
   (def- find-written-read ((rds (list str)) (written (list str))) -> str
     (cond ((null rds) "") ((not (null (member (car rds) written))) (car rds)) (t (find-written-read (cdr rds) written))))
 
-  ;; Every violation of a Program: header, layout, bounds, step structure/permissions, work ceiling, template
-  ;; regions, parameters, tables, banks, delays, wires, delay order, recurrence guards, resets/consts, and
-  ;; custom events.
+  ;; Validate a program and report diagnostics in ABI order; guard analysis needs valid wires.
   (def program-violations ((p Program)) -> (list str)
-    (let* ((k (program-kernel p))
-           (wv (wire-violations p)))
+    (let* ((k (program-kernel p)) (sts (ir/kernel-steps k)) (wv (wire-violations p)))
       (append (header-violations p)
-        (append (lay/layout-violations (ir/kernel-regions k) (program-layout p))
-          (append (bnd/kernel-bounds-violations k)
-            (append (chk/kernel-check-violations k)
-              (append (wk/ceiling-violations-with-xf k (sched-template-costs p) (xf-fade-lens (program-banks p) nil))
-                (append (tmpl-region-violations p)
-                  (append (param-violations k (program-params p) 0 nil nil)
-                    (append (table-violations k (program-tables p) 0 nil nil)
-                      (append (bank-violations k (program-resets p) (program-banks p) 0 nil nil nil nil)
-                        (append (delay-violations k (program-delays p) nil nil)
-                          (append (undeclared-delays (all-step-delays (ir/kernel-steps k) nil)
-                                                     (delay-names (program-delays p) nil) nil)
-                            (append (delay-order-violations (ir/kernel-steps k) 0 nil)
-                              (append (cross-step-delay-order (ir/kernel-steps k) 0 nil nil)
-                                (append wv
-                                  (append (if (null wv) (grd/guard-violations k (all-wire-refs (program-step-wires p) nil)) nil)
-                                    (append (init-violations k (program-resets p) (program-consts p))
-                                            (custom-ev-violations (program-custom-events p))))))))))))))))))))
+              (lay/layout-violations (ir/kernel-regions k) (program-layout p))
+              (bnd/kernel-bounds-violations k)
+              (chk/kernel-check-violations k)
+              (wk/ceiling-violations-with-xf k (sched-template-costs p) (xf-fade-lens (program-banks p) nil))
+              (tmpl-region-violations p)
+              (param-violations k (program-params p) 0 nil nil)
+              (table-violations k (program-tables p) 0 nil nil)
+              (bank-violations k (program-resets p) (program-banks p) 0 nil nil nil nil)
+              (delay-violations k (program-delays p) nil nil)
+              (undeclared-delays (all-step-delays sts nil) (delay-names (program-delays p) nil) nil)
+              (delay-order-violations sts 0 nil)
+              (cross-step-delay-order sts 0 nil nil)
+              wv
+              (if (null wv) (grd/guard-violations k (all-wire-refs (program-step-wires p) nil)) nil)
+              (init-violations k (program-resets p) (program-consts p))
+              (custom-ev-violations (program-custom-events p)))))
 
   ;; Lookup custom event max target, or 0 if undeclared.
   (def- custom-ev-max ((cs (list (pair i64 i64))) (kd i64)) -> i64
@@ -1079,55 +1067,41 @@
              (t (ClsBad))))
           (t (ClsBad))))))
 
+  ;; Check the fixed fields shared by both group-member kinds.
+  (def- member-header-ok ((e Event) (kind i64) (wh i64)) -> bool
+    (and (fx= (event-flags e) (EV-FLAG-MEMBER)) (fx= (event-kind e) kind)
+         (fx= (event-group e) 0) (fx= (u32 (event-when e)) wh)))
+
   ;; Validate `m` PARAM members of a PARAM_GROUP.
   (def- param-members-ok ((ps (list ParamSpec)) (ms (list Event)) (m i64) (wh i64)) -> bool
     (cond
       ((fx<= m 0) t)
       ((null ms) nil)
       (t (let ((e (car ms)))
-           (and (fx= (event-flags e) (EV-FLAG-MEMBER)) (fx= (event-kind e) (EV-PARAM))
-                (fx= (event-group e) 0) (fx= (u32 (event-when e)) wh)
+           (and (member-header-ok e (EV-PARAM) wh)
                 (fx>= (event-target e) 0) (fx< (event-target e) (len ps))
                 (param-members-ok ps (cdr ms) (fx- m 1) wh))))))
 
-  ;; Validate `m` BANK_COEF members of a BANK group in one pass: strictly increasing logical indices, complete
-  ;; contiguous joint-check units, and for whole-bank-only banks exact indices `0 .. size - 1`.
-  (def- bank-members-ok ((b BankSpec) (ms (list Event)) (m i64) (wh i64)) -> bool
-    (let ((sz (bankspec-size b)) (us (bankspec-unit-size b)))
-      (if (not (bankspec-partial-p b))
-        (and (fx= m sz) (bank-whole-ok ms 0 sz wh))
-        (and (fx> m 0) (fx= (fxmod m us) 0) (bank-units-ok ms m sz us -1 wh)))))
-
-  ;; Check exact indices `i .. sz - 1` for a whole-bank-only group.
-  (def- bank-whole-ok ((ms (list Event)) (i i64) (sz i64) (wh i64)) -> bool
-    (cond ((fx>= i sz) t) ((null ms) nil)
-          (t (let ((e (car ms)))
-               (and (fx= (event-flags e) (EV-FLAG-MEMBER)) (fx= (event-kind e) (EV-BANK-COEF))
-                    (fx= (event-group e) 0) (fx= (u32 (event-when e)) wh) (fx= (event-target e) i)
-                    (bank-whole-ok (cdr ms) (fx+ i 1) sz wh))))))
-
-  ;; Check complete contiguous joint-check units in strictly increasing order (`prev-end` = last index seen).
-  (def- bank-units-ok ((ms (list Event)) (rem i64) (sz i64) (us i64) (prev-end i64) (wh i64)) -> bool
+  ;; Check the coefficient sequence, keeping the next expected index and remaining width of its joint-check unit.
+  ;; At a partial-bank unit boundary, validate the new unit before reading its first coefficient.
+  (def- bank-coefs-ok ((ms (list Event)) (rem i64) (sz i64) (us i64) (wh i64) (idx i64) (left i64)) -> bool
     (cond
       ((fx<= rem 0) t)
       ((null ms) nil)
-      (t (let ((base (event-target (car ms))))
-           (and (fx> us 0) (fx>= base 0) (fx< base sz) (fx> base prev-end) (fx= (fxmod base us) 0)
-                (fx<= us (fx- sz base))
-                (let ((rest (bank-unit-walk ms base 0 us wh)))
-                  (and (car rest)
-                       (bank-units-ok (cdr rest) (fx- rem us) sz us (fx+ base (fx- us 1)) wh))))))))
-
-  ;; Check one contiguous unit `[base, base + us)` and return `(ok . remaining-events)`.
-  (def- bank-unit-walk ((ms (list Event)) (base i64) (k i64) (us i64) (wh i64)) -> (pair bool (list Event))
-    (cond
-      ((fx>= k us) (cons t ms))
-      ((null ms) (cons nil nil))
+      ((fx= left 0)
+       (let ((base (event-target (car ms))))
+         (and (fx> us 0) (fx>= base 0) (fx< base sz) (fx>= base idx) (fx= (fxmod base us) 0)
+              (fx<= us (fx- sz base)) (bank-coefs-ok ms rem sz us wh base us))))
       (t (let ((e (car ms)))
-           (if (and (fx= (event-flags e) (EV-FLAG-MEMBER)) (fx= (event-kind e) (EV-BANK-COEF))
-                    (fx= (event-group e) 0) (fx= (u32 (event-when e)) wh) (fx= (event-target e) (fx+ base k)))
-             (bank-unit-walk (cdr ms) base (fx+ k 1) us wh)
-             (cons nil nil))))))
+           (and (member-header-ok e (EV-BANK-COEF) wh) (fx= (event-target e) idx)
+                (bank-coefs-ok (cdr ms) (fx- rem 1) sz us wh (fx+ idx 1) (fx- left 1)))))))
+
+  ;; Whole-bank groups are one run; partial groups comprise complete, ordered joint-check units.
+  (def- bank-members-ok ((b BankSpec) (ms (list Event)) (m i64) (wh i64)) -> bool
+    (let ((sz (bankspec-size b)) (us (bankspec-unit-size b)))
+      (if (bankspec-partial-p b)
+        (and (fx> m 0) (fx= (fxmod m us) 0) (bank-coefs-ok ms m sz us wh 0 0))
+        (and (fx= m sz) (bank-coefs-ok ms sz sz us wh 0 sz)))))
 
   ;; Drop `n` elements from a list.
   (def- drop-evs ((xs (list Event)) (n i64)) -> (list Event) (if (or (fx<= n 0) (null xs)) xs (drop-evs (cdr xs) (fx- n 1))))
@@ -1156,21 +1130,22 @@
   (def- vec-from-list ((vs (list ev/Val)) (v (!vec ev/Val)) (i i64)) -> (vec ev/Val)
     (if (null vs) v (vec-from-list (cdr vs) (vec-set v i (car vs)) (fx+ i 1))))
 
-  ;; Apply all ResetInit entries to a slab.
+  ;; Overlay a typed image on an existing region using a single owned copy.
+  (def- apply-image ((sl ev/Slab) (rn str) (vs (list ev/Val))) -> ev/Slab
+    (let ((cur (ev/slab-get sl rn)))
+      (if (null cur) sl
+        (let (((v (!vec ev/Val)) (vec-sub cur 0 (len cur))))
+          (ev/slab-put sl rn (vec-from-list vs v 0))))))
+
+  ;; Apply reset images in order.
   (def- apply-resets ((rs (list ResetInit)) (sl ev/Slab)) -> ev/Slab
     (if (null rs) sl
-      (let* ((ri (car rs)) (cur (ev/slab-get sl (resetinit-region ri))))
-        (if (null cur) (apply-resets (cdr rs) sl)
-          (let (((v0 (!vec ev/Val)) (vec-sub cur 0 (len cur))))
-            (apply-resets (cdr rs) (ev/slab-put sl (resetinit-region ri) (vec-from-list (resetinit-values ri) v0 0))))))))
+      (let ((ri (car rs))) (apply-resets (cdr rs) (apply-image sl (resetinit-region ri) (resetinit-values ri))))))
 
-  ;; Apply all ConstInit entries to a slab.
+  ;; Apply constant images in order.
   (def- apply-consts ((cs (list ConstInit)) (sl ev/Slab)) -> ev/Slab
     (if (null cs) sl
-      (let* ((ci (car cs)) (cur (ev/slab-get sl (constinit-region ci))))
-        (if (null cur) (apply-consts (cdr cs) sl)
-          (let (((v0 (!vec ev/Val)) (vec-sub cur 0 (len cur))))
-            (apply-consts (cdr cs) (ev/slab-put sl (constinit-region ci) (vec-from-list (constinit-values ci) v0 0))))))))
+      (let ((ci (car cs))) (apply-consts (cdr cs) (apply-image sl (constinit-region ci) (constinit-values ci))))))
 
   ;; Write default values of every parameter into the slab.
   (def- init-params ((ps (list ParamSpec)) (sl ev/Slab)) -> ev/Slab
@@ -1252,7 +1227,7 @@
         (_ (init-periodic (cdr sts) (fx+ si 1) bc bd cc)))))
 
   ;; List of `n` empty frame buffers.
-  (def- empty-bufs ((n i64) (acc (list (list ev/Val)))) -> (list (list ev/Val))
+  (def- (empty-bufs a) ((n i64) (acc (list (list a)))) -> (list (list a))
     (if (fx<= n 0) acc (empty-bufs (fx- n 1) (cons nil acc))))
 
   ;; Sync `_adsp_stats` and `_adsp_sched` into the slab model so persistent-slab comparisons agree with C11.
@@ -1281,12 +1256,12 @@
         (let* ((ds (program-delays p))
                (sts (ir/kernel-steps (program-kernel p)))
                (i1 (fx+ 1 (len ds)))
-               (i2 (fx+ i1 (count-blocks sts 0)))
-               (i3 (fx+ i2 (count-ctrls sts 0)))
+               (i2 (fx+ i1 (count-periodic sts t nil 0)))
+               (i3 (fx+ i2 (count-periodic sts nil nil 0)))
                ((v0 (!vec ev/Val)) (vec-set (vec-sub cur 0 (len cur)) 0 (ev/VI (ev/wrap32 (schedstate-rate st)))))
                ((v1 (!vec ev/Val)) (write-delay-words v0 ds (schedstate-cursors st) 1))
-               ((v2 (!vec ev/Val)) (write-block-words v1 sts 0 (schedstate-block-ctrs st) i1))
-               ((v3 (!vec ev/Val)) (write-ctrl-words v2 sts 0 (schedstate-ctrl-ctrs st) i2))
+               ((v2 (!vec ev/Val)) (write-periodic-words v1 sts 0 (schedstate-block-ctrs st) i1 t))
+               ((v3 (!vec ev/Val)) (write-periodic-words v2 sts 0 (schedstate-ctrl-ctrs st) i2 nil))
                (v4 (write-bank-words v3 (program-banks p) (schedstate-banks st) i3)))
           (ev/slab-put sl (program-sched p) v4)))))
 
@@ -1296,21 +1271,14 @@
       (let ((c (or (map-get cs (delayspec-region (car ds))) 0)))
         (write-delay-words (vec-set v i (ev/VI c)) (cdr ds) cs (fx+ i 1)))))
 
-  ;; Write block fill counters into `_adsp_sched` in place.
-  (def- write-block-words ((v (!vec ev/Val)) (sts (list ir/Step)) (si i64) (bc (map i64 i64)) (i i64)) -> (!vec ev/Val)
+  ;; Write the block fill or control phase counters in step order.
+  (def- write-periodic-words ((v (!vec ev/Val)) (sts (list ir/Step)) (si i64) (ctrs (map i64 i64))
+                             (i i64) (blocks bool)) -> (!vec ev/Val)
     (if (null sts) v
-      (match (ir/step-kind (car sts))
-        ((ir/SKBlock _)
-         (write-block-words (vec-set v i (ev/VI (or (map-get bc si) 0))) (cdr sts) (fx+ si 1) bc (fx+ i 1)))
-        (_ (write-block-words v (cdr sts) (fx+ si 1) bc i)))))
-
-  ;; Write control phase counters into `_adsp_sched` in place.
-  (def- write-ctrl-words ((v (!vec ev/Val)) (sts (list ir/Step)) (si i64) (cc (map i64 i64)) (i i64)) -> (!vec ev/Val)
-    (if (null sts) v
-      (match (ir/step-kind (car sts))
-        ((ir/SKControl _)
-         (write-ctrl-words (vec-set v i (ev/VI (or (map-get cc si) 0))) (cdr sts) (fx+ si 1) cc (fx+ i 1)))
-        (_ (write-ctrl-words v (cdr sts) (fx+ si 1) cc i)))))
+      (let ((hit (periodic-kind-p (ir/step-kind (car sts)) blocks)))
+        (if hit
+          (write-periodic-words (vec-set v i (ev/VI (or (map-get ctrs si) 0))) (cdr sts) (fx+ si 1) ctrs (fx+ i 1) blocks)
+          (write-periodic-words v (cdr sts) (fx+ si 1) ctrs i blocks)))))
 
   ;; Write bank runtime words into `_adsp_sched` in place.
   (def- write-bank-words ((v (!vec ev/Val)) (bs (list BankSpec)) (bm (map i64 BankRt)) (i i64)) -> (vec ev/Val)
@@ -1593,6 +1561,12 @@
     (if (null ins) hv
       (write-hist-frame (vec-set hv (fx+ (fx* c hw) hp) (car ins)) hw hp (fx+ c 1) (cdr ins))))
 
+  ;; Keep site-specific failures identical across reference interpreter calls.
+  (def- eval-sched-step ((k ir/Kernel) (step ir/Step) (sl ev/Slab) (pr ev/Prims) (site str) (si i64)) -> ev/Run
+    (match (ev/eval-step k step sl pr)
+      ((res/Err msg) (error (cat "audio_rt.sched: " site " step " (str si) " failed: " msg)))
+      ((res/Ok r) r)))
+
   ;; Run one `SKFrame` step `st` (index `si`), executing Instance B + blend + history update if bound to a
   ;; crossfading bank; returns `(pair (pair slab banks) outs-map)`.
   (def- run-one-frame-step ((p Program) (st ir/Step) (si i64) (ins (list ev/Val)) (cursors (map str i64))
@@ -1600,9 +1574,7 @@
       -> (pair (pair ev/Slab (map i64 BankRt)) (map i64 ev/Val))
     (let* ((k (program-kernel p))
            (pr (ev/make-prims ins nil cursors))
-           (ra (match (ev/eval-step k st sl pr)
-                 ((res/Err m) (error (cat "audio_rt.sched: frame step " (str si) " failed: " m)))
-                 ((res/Ok r) r)))
+           (ra (eval-sched-step k st sl pr "frame" si))
            (sl1 (ev/run-slab ra))
            (oa (ev/run-outs ra)))
       (if-some (b (step-xf-bank p si))
@@ -1617,9 +1589,7 @@
                  (if fading
                    (let* ((xf-st (xf/step-subst-regions st (bankspec-active b) (bankspec-target b)
                                                         (bank-xf-active-state b) (bank-xf-target-state b)))
-                          (rb (match (ev/eval-step k xf-st sl1 pr)
-                                ((res/Err m) (error (cat "audio_rt.sched: xf step " (str si) " failed: " m)))
-                                ((res/Ok r) r))))
+                          (rb (eval-sched-step k xf-st sl1 pr "xf" si)))
                      (cons (ev/run-slab rb) (blend-step-outs oa (ev/run-outs rb) prog fl 0 (ir/step-outs st) (map))))
                    (cons sl1 oa)))
                (sl2 (car sb-pr))
@@ -1694,16 +1664,15 @@
              (cur (or (map-get cs rn) 0)))
         (advance-cursors k (cdr ds) (map-put cs rn (fxand (fx+ cur 1) (fx- cap 1)))))))
 
-  ;; Prepend one tapped sample per port onto each block step's reversed buffer list in O(P) total (O(1) per port!).
-  (def- push-blk-samples ((bufs (list (list ev/Val))) (vals (list ev/Val)) (acc (list (list ev/Val))))
-      -> (list (list ev/Val))
+  ;; Prepend one sample per channel to its reversed frame buffer in O(C) total.
+  (def- (push-samples a) ((bufs (list (list a))) (vals (list a)) (acc (list (list a)))) -> (list (list a))
     (if (null bufs) (reverse acc)
-      (push-blk-samples (cdr bufs) (cdr vals) (cons (cons (car vals) (car bufs)) acc))))
+      (push-samples (cdr bufs) (cdr vals) (cons (cons (car vals) (car bufs)) acc))))
 
-  ;; Reverse each port's accumulated block sample list back into chronological order once per block in O(P * b).
-  (def- rev-blk-bufs ((bufs (list (list ev/Val))) (acc (list (list ev/Val)))) -> (list (list ev/Val))
+  ;; Restore chronological order in each channel after filling the buffers.
+  (def- (finish-buffers a) ((bufs (list (list a))) (acc (list (list a)))) -> (list (list a))
     (if (null bufs) (reverse acc)
-      (rev-blk-bufs (cdr bufs) (cons (reverse (car bufs)) acc))))
+      (finish-buffers (cdr bufs) (cons (reverse (car bufs)) acc))))
 
   ;; Write the current sample at slot `ctr` into each block buffer region in the slab.
   (def- write-blk-slab ((sl ev/Slab) (rns (list str)) (vals (list ev/Val)) (ctr i64)) -> ev/Slab
@@ -1714,46 +1683,31 @@
 
   ;; Phase 1 + Phase 2 for periodic block and control steps after one frame.
   (def- step-periodic ((p Program) (sts (list ir/Step)) (sws (list (list Wire))) (si i64)
-                       (frame-ins (list ev/Val)) (souts (map i64 (map i64 ev/Val))) (st SchedState))
-      -> SchedState
+                       (frame-ins (list ev/Val)) (souts (map i64 (map i64 ev/Val))) (st SchedState)) -> SchedState
     (if (null sts) st
-      (let ((step (car sts)))
-        (match (ir/step-kind step)
-          ((ir/SKBlock b)
-           (let* ((ctr (or (map-get (schedstate-block-ctrs st) si) 0))
-                  (vals (resolve-wires (car sws) frame-ins souts nil))
-                  (rns (assoc-strs (program-block-bufs p) si))
-                  (sl1 (write-blk-slab (schedstate-slab st) rns vals ctr))
-                  (bufs (push-blk-samples (or (map-get (schedstate-block-data st) si) nil) vals nil))
-                  (ctr1 (fx+ ctr 1)))
-             (if (fx= ctr1 b)
-               (let ((pr (ev/make-prims nil (rev-blk-bufs bufs nil) (schedstate-cursors st))))
-                 (match (ev/eval-step (program-kernel p) step sl1 pr)
-                   ((res/Err m) (error (cat "audio_rt.sched: block step " (str si) " failed: " m)))
-                   ((res/Ok r)
-                    (let ((st1 (schedstate-with-block-data
-                                 (schedstate-with-block-ctrs (schedstate-with-slab st (ev/run-slab r))
-                                                             (map-put (schedstate-block-ctrs st) si 0))
-                                 (map-put (schedstate-block-data st) si (empty-bufs (ir/step-ins step) nil)))))
-                      (step-periodic p (cdr sts) (cdr sws) (fx+ si 1) frame-ins souts st1)))))
-               (let ((st1 (schedstate-with-block-data
-                            (schedstate-with-block-ctrs (schedstate-with-slab st sl1)
-                                                        (map-put (schedstate-block-ctrs st) si ctr1))
-                            (map-put (schedstate-block-data st) si bufs))))
-                 (step-periodic p (cdr sts) (cdr sws) (fx+ si 1) frame-ins souts st1)))))
-          ((ir/SKControl per)
-           (let* ((ctr1 (fx+ (or (map-get (schedstate-ctrl-ctrs st) si) 0) 1)))
-             (if (fx= ctr1 per)
-               (let ((pr (ev/make-prims nil nil (schedstate-cursors st))))
-                 (match (ev/eval-step (program-kernel p) step (schedstate-slab st) pr)
-                   ((res/Err m) (error (cat "audio_rt.sched: control step " (str si) " failed: " m)))
-                   ((res/Ok r)
-                    (let ((st1 (schedstate-with-ctrl-ctrs (schedstate-with-slab st (ev/run-slab r))
-                                                          (map-put (schedstate-ctrl-ctrs st) si 0))))
-                      (step-periodic p (cdr sts) (cdr sws) (fx+ si 1) frame-ins souts st1)))))
-               (step-periodic p (cdr sts) (cdr sws) (fx+ si 1) frame-ins souts
-                              (schedstate-with-ctrl-ctrs st (map-put (schedstate-ctrl-ctrs st) si ctr1))))))
-          (_ (step-periodic p (cdr sts) (cdr sws) (fx+ si 1) frame-ins souts st))))))
+      (let* ((step (car sts))
+             (st1 (match (ir/step-kind step)
+                    ((ir/SKBlock b)
+                     (let* ((ctr (or (map-get (schedstate-block-ctrs st) si) 0))
+                            (vals (resolve-wires (car sws) frame-ins souts nil))
+                            (sl (write-blk-slab (schedstate-slab st) (assoc-strs (program-block-bufs p) si) vals ctr))
+                            (bufs (push-samples (or (map-get (schedstate-block-data st) si) nil) vals nil))
+                            (next (fx+ ctr 1)) (due (fx= next b))
+                            (out (if due (ev/run-slab (eval-sched-step (program-kernel p) step sl
+                                            (ev/make-prims nil (finish-buffers bufs nil) (schedstate-cursors st)) "block" si)) sl)))
+                       (schedstate-with-block-data
+                         (schedstate-with-block-ctrs (schedstate-with-slab st out)
+                                                     (map-put (schedstate-block-ctrs st) si (if due 0 next)))
+                         (map-put (schedstate-block-data st) si (if due (empty-bufs (ir/step-ins step) nil) bufs)))))
+                    ((ir/SKControl per)
+                     (let* ((next (fx+ (or (map-get (schedstate-ctrl-ctrs st) si) 0) 1))
+                            (due (fx= next per))
+                            (out (if due (schedstate-with-slab st (ev/run-slab
+                                           (eval-sched-step (program-kernel p) step (schedstate-slab st)
+                                             (ev/make-prims nil nil (schedstate-cursors st)) "control" si))) st)))
+                       (schedstate-with-ctrl-ctrs out (map-put (schedstate-ctrl-ctrs st) si (if due 0 next)))))
+                    (_ st))))
+        (step-periodic p (cdr sts) (cdr sws) (fx+ si 1) frame-ins souts st1))))
 
   ;; Extract current head sample (rounded to f32) and remaining channel tails across all input channels in O(C).
   (def- frame-inputs-step ((in-chans (list (list f64))) (fins (list ev/Val)) (tails (list (list f64))))
@@ -1770,25 +1724,12 @@
         (frame-outputs (cdr ows) frame-ins souts
                        (cons (fe/canon32 (match v ((ev/VF x) x) (_ 0.0))) acc)))))
 
-  ;; Push one frame's channel samples onto per-channel reversed accumulators.
-  (def- push-outs ((ch-accs (list (list f64))) (fs (list f64)) (acc (list (list f64)))) -> (list (list f64))
-    (if (null ch-accs) (reverse acc)
-      (push-outs (cdr ch-accs) (cdr fs) (cons (cons (car fs) (car ch-accs)) acc))))
-
-  ;; Reverse every per-channel output list.
-  (def- finish-outs ((ch-accs (list (list f64))) (acc (list (list f64)))) -> (list (list f64))
-    (if (null ch-accs) (reverse acc) (finish-outs (cdr ch-accs) (cons (reverse (car ch-accs)) acc))))
-
-  ;; Make `n` empty f64 lists.
-  (def- empty-f64-chans ((n i64) (acc (list (list f64)))) -> (list (list f64))
-    (if (fx<= n 0) acc (empty-f64-chans (fx- n 1) (cons nil acc))))
-
   ;; Run frames `fr .. frames - 1`.
   (def- run-frames ((p Program) (in-chans (list (list f64))) (fr i64) (frames i64)
                     (us (list StagedUnit)) (st SchedState) (out-accs (list (list f64))))
       -> (pair SchedState (list (list f64)))
     (if (fx>= fr frames)
-      (cons st (finish-outs out-accs nil))
+      (cons st (finish-buffers out-accs nil))
       (let* ((au (apply-units-at p us fr st))
              (us1 (car au))
              (st1 (cdr au))
@@ -1806,7 +1747,7 @@
              (st3 (retire-due-crossfades p (program-banks p) st2))
              (st4 (step-periodic p (ir/kernel-steps (program-kernel p)) (program-step-wires p) 0
                                  fins (cdr rf) st3)))
-        (run-frames p in-next (fx+ fr 1) frames us1 st4 (push-outs out-accs fouts nil)))))
+        (run-frames p in-next (fx+ fr 1) frames us1 st4 (push-samples out-accs fouts nil)))))
 
   ;; True when every channel buffer in `chans` has length >= `frames`.
   (def- chans-len-ok ((chans (list (list f64))) (frames i64)) -> bool
@@ -1821,7 +1762,7 @@
          (let* ((st1 (bump-stat st (STAT-REJECTED-CALLS) 1))
                 (st2 (schedstate-with-slab st1 (sync-meta-slab p st1))))
            (make-schedout (ADSP-ERR-ARG) st2 nil)))
-        ((fx= frames 0) (make-schedout (ADSP-OK) st (empty-f64-chans (ir/kernel-chans-out k) nil)))
+        ((fx= frames 0) (make-schedout (ADSP-OK) st (empty-bufs (ir/kernel-chans-out k) nil)))
         ((or (not (fx= (len in-chans) (ir/kernel-chans-in k))) (not (chans-len-ok in-chans frames)))
          (let* ((st1 (bump-stat st (STAT-REJECTED-CALLS) 1))
                 (st2 (schedstate-with-slab st1 (sync-meta-slab p st1))))
@@ -1834,7 +1775,7 @@
                                              (STAT-MALFORMED-EVENTS) (drainres-malformed dr))
                                   (STAT-LATE-EVENTS) (drainres-late dr)))
                   (rf (run-frames p in-chans 0 frames (drainres-units dr) st1
-                                  (empty-f64-chans (ir/kernel-chans-out k) nil)))
+                                  (empty-bufs (ir/kernel-chans-out k) nil)))
                   (st2 (schedstate-with-pos (car rf) (u32 (+ (schedstate-pos (car rf)) frames))))
                   (st3 (schedstate-with-slab st2 (sync-meta-slab p st2))))
              (make-schedout (ADSP-OK) st3 (cdr rf))))))))
