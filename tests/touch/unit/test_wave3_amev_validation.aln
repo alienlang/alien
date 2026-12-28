@@ -416,7 +416,7 @@
     (list (build-rec 1 0 0 ts 32 w h st sb gen "")
           (build-rec 13 0 0 ts 0 sl sr kb 0 gen ""))))
 
-;; Exercise full Wave 3 §A.5.3/§A.5.4 runtime admission, offered root rect,
+;; Exercise full Wave 3 A.5.3/A.5.4 runtime admission, offered root rect,
 ;; atomic commit/abort, freshness fence, DEEP_LINK, SWIPE, and REFRESH in app.aln.
 (def- runtime-w3-parity () -> i64 !io
   (match (app/app-init-profile (p/AM-PROFILE-WAVE3-V1) (w3-spec))

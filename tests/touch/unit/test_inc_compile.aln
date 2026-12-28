@@ -134,7 +134,7 @@
          (ambc (at base 1))
          (noop (expect "comment-only" (inc/inc-update sess (cat "; NEW comment ()\n" src "\n; EOF")) (inc/INC-MODE-NOOP) 0))
          (body (s/replace-all src body-old body-new))
-         (lits (s/replace-all body lit "(str-cat \"Δ ; () \\\" new \\\\\" (int->str 98765))"))
+         (lits (s/replace-all body lit (cat "(str-cat \"" (s/hex-to-bytes "ce94") " ; () \\\" new \\\\\" (int->str 98765))")))
          (r1 (expect "body edit" (inc/inc-update sess body) (inc/INC-MODE-FAST) 1))
          (r2 (expect "new literals" (inc/inc-update (at r1 0) lits) (inc/INC-MODE-FAST) 1))
          (r3 (expect "two bodies" (inc/inc-update sess lits) (inc/INC-MODE-FAST) 2)))
@@ -198,7 +198,7 @@
 (def- test-pool-reuse () -> nil
   (let* ((src (small-app))
          (initial (expect "empty edit pool" (inc/inc-init src) (inc/INC-MODE-FULL) 4))
-         (literal (cat "\"é" (bytes-byte 0) "end\""))
+         (literal (cat "\"" (s/hex-to-bytes "c3a9") (bytes-byte 0) "end\""))
          (with-lits (s/replace-all src "(->> x (+ 1))" (cat "(progn " literal " -288230376151711744)")))
          (r1 (expect "new signed literal and NUL string" (inc/inc-update (at initial 0) with-lits) (inc/INC-MODE-FAST) 1))
          (shared (s/replace-all with-lits "(int->str (State-count s))"

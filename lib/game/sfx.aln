@@ -19,7 +19,11 @@
   (def SFX_GAME_OVER () -> i64 22)
 
   (def sfx-merge-cue ((tier i64)) -> i64
-    (let ((t0 (if (fx< tier 0) 0 (if (fx> tier 9) 9 tier))))
+    (let ((t0
+            (cond
+              ((fx< tier 0) 0)
+              ((fx> tier 9) 9)
+              (t tier))))
       (fx+ 10 t0)))
 
   ;; Harmonic Alien pentatonic scale (Hz) for deterministic synth cues.
@@ -42,5 +46,4 @@
       ((fx= cue 20) 880.00) ;; A5 world clear fanfare
       ((fx= cue 21) 554.37) ;; C#5 zap
       ((fx= cue 22) 146.83) ;; D3 game over
-      (t 330.0)))
-)
+      (t 330.0))))

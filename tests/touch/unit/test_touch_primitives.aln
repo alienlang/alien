@@ -1,6 +1,7 @@
 ;;; Wave 11D invariants and renderer-neutral parity vectors.
 (import touch.primitives :as p)
 (import result :as res)
+(import unicode :as uc)
 
 ;; Abort on a violated invariant so both script and consolidated runner fail closed.
 (def- need ((ok bool) (msg str)) -> i64
@@ -138,11 +139,14 @@
 (def- (ok a) ((r (res/Result a str))) -> a
   (match r ((res/Ok v) v) ((res/Err e) (error e))))
 
+;; Encode Unicode code points as UTF-8, so the source stays ASCII.
+(def- utf8 ((points (list i64))) -> str (ok (uc/utf8-from-code-points points)))
+
 ;; Mixed style and script, with a ZWJ emoji deliberately spanning two style runs.
 (def- sample-spans () -> (list p/TextSpan)
   (list (p/make-TextSpan "hi there " nil nil -1 160 0)
-        (p/make-TextSpan "世界👩‍" t nil 1 320 7)
-        (p/make-TextSpan "💻!" nil t 2 160 9)))
+        (p/make-TextSpan (utf8 (list 19990 30028 128105 8205)) t nil 1 320 7)
+        (p/make-TextSpan (cat (utf8 (list 128187)) "!") nil t 2 160 9)))
 
 ;; Check exact TextLine start, end, width-q4, height-q4, and ellipsis flag.
 (def- line-is ((l p/TextLine) (start i64) (end i64) (w i64) (h i64) (ell bool)) -> bool
@@ -159,9 +163,9 @@
          (hit (ok (p/text-cache memo (sample-spans) 680 0)))
          (miss (ok (p/text-cache memo spans 679 0)))
          (empty (ok (p/measure-text nil 100 4)))
-         (hard (ok (p/measure-text (list (p/make-TextSpan "你  \r\n" nil nil 0 160 0)) 64 0)))
+         (hard (ok (p/measure-text (list (p/make-TextSpan (cat (utf8 (list 20320)) "  \r\n") nil nil 0 160 0)) 64 0)))
          (hls (p/TextMeasure-lines hard))
-         (accent (ok (p/text-clusters (list (p/make-TextSpan "é🇨🇦" nil nil 0 160 0))))))
+         (accent (ok (p/text-clusters (list (p/make-TextSpan (utf8 (list 101 769 127464 127462)) nil nil 0 160 0))))))
     (need (and (= (p/TextMeasure-width-q4 m) 680) (= (p/TextMeasure-height-q4 m) 1000)
                (= (p/TextMeasure-line-count m) 3) (not (p/TextMeasure-truncated m))) "mixed text box")
     ;; Exact per-line assertions for 680-wide mixed case (pinned from parent 446f08414f).
@@ -267,7 +271,7 @@
 (def- check-a11y () -> i64
   (let* ((h1 (node 1 'heading "Feed" 0 1 1 0 20 20 nil))
          (h3 (node 3 'heading "Incorrect jump" 0 3 0 0 20 20 nil))
-         (bad (node 8 'group " " 1 0 1 5 703 704 nil))
+         (bad (node 8 'group (utf8 (list 160)) 1 0 1 5 703 704 nil))
          (good (node 9 'button "Refresh" 3 0 1 5 704 704 nil))
          (orphan (node 7 'heading "" 0 0 0 1 10 10 nil))
          (hidden (node 2 'group "" 4 0 9 0 0 0 (list good)))
