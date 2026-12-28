@@ -1,0 +1,16 @@
+;;; tests/media/w5_camera/cases_c_mods/nv21_camera_bands.aln -- Shared band executor helpers for the NV21 camera checks.
+
+(module w5_camera.cases_c_mods.nv21_camera_bands
+  (export run-bands same-bufs?)
+  (import media_pipeline :as mp)
+
+  ;; Runs all bands of plan through the general executor, or the NV21 one if cam.
+  (def run-bands ((plan mp/PipePlan) (cam bool) (b i64) (n i64) (acc (list u8-vec))) -> (list u8-vec)
+    (if (fx>= b n) (reverse acc)
+      (run-bands plan cam (fx+ b 1) n (cons (if cam (mp/nv21-camera-exec-band plan b) (mp/pipeline-exec-band plan b)) acc))))
+
+  ;; True iff the lists hold the same buffers.
+  (def same-bufs? ((xs (list u8-vec)) (ys (list u8-vec))) -> bool
+    (cond ((null xs) (null ys)) ((null ys) nil)
+          (t (and (fx= (u8-vec-len (car xs)) (u8-vec-len (car ys))) (equal (car xs) (car ys)) (same-bufs? (cdr xs) (cdr ys))))))
+)

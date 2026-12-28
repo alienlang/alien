@@ -1,0 +1,87 @@
+;;; tests/media/w5_camera/cases_c_mods/nv21_camera_parity.aln -- NV21 preset parity and padded-chroma checks.
+
+(module w5_camera.cases_c_mods.nv21_camera_parity
+  (export test-nv21-camera-parity)
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_yuv :as myuv)
+  (import media_lut :as mlut)
+  (import media_resize :as mres)
+  (import media_filter :as mfilt)
+  (import media_pipeline :as mp)
+  (import w5_camera.common :as h)
+  (import w5_camera.cases_c_mods.nv21_camera_bands :only (run-bands same-bufs?))
+
+  ;; A preset of the SDK camera entry points (5 is the G5 baseline) on a padded w x h NV21 frame (pad bytes per luma row, cpad per chroma row), resized to dw x dh in n bands: the NV21-only
+  ;; frame constructor, admission and executor must agree with the general ones on plan sizes and every byte.
+  (def- nv21-preset-same? ((pid i64) (w i64) (h i64) (dw i64) (dh i64) (pad i64) (cpad i64) (n i64)) -> bool
+    (let* ((fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits)) (uw (fxshr (fx+ w 1) 1)) (uh (fxshr (fx+ h 1) 1))
+           (ys (fx+ w pad)) (cs (fx+ (fxshl uw 1) cpad)) (bufs (vec (h/synth-u8 (fx* ys h) (fx+ pid 11)) (h/synth-u8 (fx* cs uh) (fx+ w h))))
+           (planes (vec (mf/plane-make 0 0 ys 1 w h 1) (mf/plane-make 1 0 cs 2 uw uh 2)))
+           (rsz (if (and (fx= dw w) (fx= dh h)) (mp/NoResize) (mp/DoResize dw dh (if (fx= pid 5) (mres/ResizeArea) (mres/ResizeBilinear)))))
+           (stages (if (fx= pid 5) (res/Ok (list (mfilt/FilterContrast 282) (mfilt/FilterVignette 90 96 256)))
+                     (mp/preset-stages (nth pid (list "none" "warm-film" "mono" "vivid" "vignette")) 77))))
+      (match stages
+        ((res/Err _) nil)
+        ((res/Ok st)
+         (let ((spec (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601)
+                                   (if (fx= pid 5) (res/Some (mlut/lut-g5-reference-33)) (res/None)) st rsz)))
+           (match (mf/frame-make w h 'nv21 bufs planes fl)
+             ((res/Err _) nil)
+             ((res/Ok f)
+              (match (mf/frame-make-nv21 w h bufs planes fl)
+                ((res/Err _) nil)
+                ((res/Ok g)
+                 (match (mp/pipeline-admit f spec n nil fl pl)
+                   ((res/Err _) nil)
+                   ((res/Ok p)
+                    (match (mp/nv21-camera-admit g spec n fl pl)
+                      ((res/Err _) nil)
+                      ((res/Ok q)
+                       (and (mf/frame-equal? f g) (fx= (mp/pipeplan-working-bytes p) (mp/pipeplan-working-bytes q))
+                            (fx= (mp/pipeplan-work p) (mp/pipeplan-work q)) (eq (mp/pipeplan-out-fmt p) (mp/pipeplan-out-fmt q))
+                            (same-bufs? (run-bands p nil 0 n nil) (run-bands q t 0 n nil))))))))))))))))
+
+  ;; All presets with and without resize, padding and bands, then what the NV21-only functions must refuse.
+  (def- nv21-presets-same? ((pid i64)) -> bool
+    (or (fx> pid 5)
+        (and (nv21-preset-same? pid 2 2 2 2 0 0 1) (nv21-preset-same? pid 17 9 17 9 0 0 1) (nv21-preset-same? pid 64 48 32 24 0 0 8)
+             (nv21-preset-same? pid 65 49 43 29 7 7 3) (nv21-preset-same? pid 65 49 65 49 0 5 5) (nv21-preset-same? pid 33 21 46 28 3 0 2)
+             (nv21-preset-same? pid 640 480 320 200 0 0 8) (nv21-presets-same? (fx+ pid 1)))))
+
+  ;; A 6x4 NV21 frame converts to the same pixels when only its chroma rows are padded, which rules out the one-call kernel.
+  (def- padded-chroma-same? ((fl mf/FrameLimits)) -> bool
+    (let* ((y (h/synth-u8 24 5)) (c (h/synth-u8 12 6)) (padded (u8-vec-copy (u8-vec-copy (u8-vec-make 17 200) 0 c 0 6) 11 c 6 6))
+           (frame (lambda ((cb u8-vec) (cs i64)) -> (res/Result mf/Frame str)
+                    (mf/frame-make-nv21 6 4 (vec y cb) (vec (mf/plane-make 0 0 6 1 6 4 1) (mf/plane-make 1 0 cs 2 3 2 2)) fl))))
+      (match (funcall frame c 6)
+        ((res/Err _) nil)
+        ((res/Ok a)
+         (match (funcall frame padded 11)
+           ((res/Err _) nil)
+           ((res/Ok b) (equal (myuv/nv21-convert-rows-into! a 0 4 (u8-vec-make 96 0) 0 24) (myuv/nv21-convert-rows-into! b 0 4 (u8-vec-make 96 0) 0 24))))))))
+
+  ;; The camera entry points of the media SDKs link only their NV21 path.
+  (def test-nv21-camera-parity ((errs (list str))) -> (list str)
+    (let* ((fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits)) (e1 (h/chk (nv21-presets-same? 0) "nv21-camera-presets" (h/chk (padded-chroma-same? fl) "nv21-padded-chroma" errs)))
+           (spec (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601) (res/None) nil (mp/NoResize)))
+           (planes (vec (mf/plane-make 0 0 4 1 4 4 1) (mf/plane-make 1 0 4 2 2 2 2))) (bufs (vec (h/synth-u8 16 3) (h/synth-u8 8 4)))
+           (bad (vec (mf/plane-make 0 0 3 1 4 4 1) (mf/plane-make 1 0 4 2 2 2 2)))
+           (same-err (lambda ((a (res/Result mf/Frame str)) (b (res/Result mf/Frame str))) -> bool
+                       (match a ((res/Err x) (match b ((res/Err y) (equal x y)) ((res/Ok _) nil))) ((res/Ok _) nil)))))
+      (match (mf/frame-make 4 4 'nv12 bufs planes fl)
+        ((res/Err e) (cons e e1))
+        ((res/Ok nv12)
+         (h/chk (and (h/err-eq? (mp/nv21-camera-admit nv12 spec 1 fl pl) "media: pipeline accepts only 4:2:0 YUV, straight rgba8, or rgb8")
+                     (equal (myuv/nv21-convert-rows-into! nv12 0 4 (u8-vec-make 64 9) 0 16) (u8-vec-make 64 9))
+                     (match (mf/frame-make-nv21 4 4 bufs planes fl)
+                       ((res/Err _) nil)
+                       ((res/Ok f)
+                        (and (equal (myuv/nv21-convert-rows-into! f 0 5 (u8-vec-make 80 9) 0 16) (u8-vec-make 80 9))
+                             (equal (myuv/nv21-convert-rows-into! f 0 4 (u8-vec-make 63 9) 0 16) (u8-vec-make 63 9))
+                             (equal (myuv/nv21-convert-rows-into! f 1 3 (u8-vec-make 40 9) 2 19)
+                                    (myuv/yuv-convert-rows-into! f (myuv/YuvLibyuvBt601) 1 3 (u8-vec-make 40 9) 2 19)))))
+                     (funcall same-err (mf/frame-make-nv21 4 4 bufs bad fl) (mf/frame-make 4 4 'nv21 bufs bad fl))
+                     (funcall same-err (mf/frame-make-nv21 0 4 bufs planes fl) (mf/frame-make 0 4 'nv21 bufs planes fl)))
+                "nv21-camera-refusals" e1)))))
+)

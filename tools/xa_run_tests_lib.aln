@@ -2335,7 +2335,18 @@
       "tests/stdlib/media/raster/sweep_gradient.aln"
       "tests/stdlib/media/vision_regress/parallel_cases.aln"
       "tests/stdlib/media/vision_regress/parallel_dimensions.aln"
-      "tests/stdlib/media/vision_regress/parallel_scale.aln"))
+      "tests/stdlib/media/vision_regress/parallel_scale.aln"
+      "tests/media/jpeg_thumb/parity_mods/scaled_lenient_audit.aln"
+      "tests/media/jpeg_thumb/parity_mods/scaled_lenient_baseline.aln"
+      "tests/media/jpeg_thumb/parity_mods/scaled_lenient_eoi.aln"
+      "tests/media/w5_camera/cases_a_mods/yuv_cases_golden.aln"
+      "tests/media/w5_camera/cases_a_mods/yuv_cases_limits.aln"
+      "tests/media/w5_camera/cases_c_mods/nv21_camera_bands.aln"
+      "tests/media/w5_camera/cases_c_mods/nv21_camera_parity.aln"
+      "tests/media/w5_camera/cases_c_mods/nv21_camera_preconditions.aln"
+      "tests/media/webp_anim_enc_mods/geom_predicates.aln"
+      "tests/media/webp_anim_enc_mods/roundtrips_1080p.aln"
+      "tests/media/webp_anim_enc_mods/roundtrips_core.aln"))
 
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list

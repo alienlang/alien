@@ -1,0 +1,58 @@
+;;; tests/media/w5_camera/cases_c_mods/nv21_camera_preconditions.aln -- NV21 camera admission refusal checks.
+
+(module w5_camera.cases_c_mods.nv21_camera_preconditions
+  (export test-nv21-camera-preconditions)
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_yuv :as myuv)
+  (import media_lut :as mlut)
+  (import media_resize :as mres)
+  (import media_filter :as mfilt)
+  (import media_pipeline :as mp)
+  (import w5_camera.common :as h)
+  (import w5_camera.cases_c_mods.nv21_camera_bands :only (run-bands same-bufs?))
+
+  ;; Error of nv21-camera-admit for a w x h NV21 frame, "" if it admits, or "general: ..." if pipeline-admit refuses the call too.
+  (def- camera-refusal ((w i64) (h i64) (spec mp/PipeSpec)) -> str
+    (let* ((fl (mf/frame-limits 70000 4096 16777216 67108864)) (pl (mf/pipeline-default-limits))
+           (uw (fxshr (fx+ w 1) 1)) (uh (fxshr (fx+ h 1) 1)) (cs (fxshl uw 1))
+           (bufs (vec (h/synth-u8 (fx* w h) 7) (h/synth-u8 (fx* cs uh) 8)))
+           (planes (vec (mf/plane-make 0 0 w 1 w h 1) (mf/plane-make 1 0 cs 2 uw uh 2))))
+      (match (mf/frame-make-nv21 w h bufs planes fl)
+        ((res/Err e) (cat "general: " e))
+        ((res/Ok f)
+         (match (mp/pipeline-admit f spec 1 nil fl pl)
+           ((res/Err e) (cat "general: " e))
+           ((res/Ok p)
+            (match (mp/nv21-camera-admit f spec 1 fl pl)
+              ((res/Err e) e)
+              ;; An admitted plan must run, and give the bytes of the general one.
+              ((res/Ok q) (if (same-bufs? (run-bands p nil 0 1 nil) (run-bands q t 0 1 nil)) "" "different bytes")))))))))
+
+  ;; camera-refusal of a 16 x 8 frame in libyuv mode, graded with lut and then stages.
+  (def- lut-refusal ((lut mlut/Lut3D) (stages (list mfilt/FilterStage))) -> str
+    (camera-refusal 16 8 (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601) (res/Some lut) stages (mp/NoResize))))
+
+  ;; nv21-camera-admit refuses, with its own error, each call that pipeline-admit takes and nv21-camera-exec-band has no path for.
+  (def test-nv21-camera-preconditions ((errs (list str))) -> (list str)
+    (let* ((g5 (mlut/lut-g5-reference-33)) (vig (mfilt/FilterVignette 90 96 256)) (con (mfilt/FilterContrast 282))
+           (sat (mfilt/FilterSaturation 300)) (none (mp/NoResize)) (half (mp/DoResize 8 4 (mres/ResizeBilinear)))
+           (plain (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601) (res/None) (list con) none))
+           (late (mp/pipe-spec (mp/OrderResizeThenGrade) (myuv/YuvLibyuvBt601) (res/None) (list con) half))
+           (exact (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvRef (myuv/RefBt709Full)) (res/None) (list con) none))
+           (no-fuse "media: NV21 camera LUT cannot fuse with a leading vignette")
+           (no-path "media: NV21 camera needs libyuv mode and grading before the resize"))
+      (->> errs
+        (h/chk (equal (camera-refusal 65535 2 plain) "") "nv21-camera-width-65535")
+        (h/chk (equal (camera-refusal 65536 2 plain) "media: NV21 camera frame is wider than 65535 pixels") "nv21-camera-width-65536")
+        (h/chk (equal (lut-refusal g5 (list vig)) "") "nv21-camera-lut-vignette")
+        (h/chk (equal (lut-refusal g5 (list con con vig sat)) "") "nv21-camera-lut-1d-vignette")
+        (h/chk (equal (lut-refusal g5 nil) no-fuse) "nv21-camera-lut-alone")
+        (h/chk (equal (lut-refusal g5 (list con)) no-fuse) "nv21-camera-lut-no-vignette")
+        (h/chk (equal (lut-refusal g5 (list sat vig)) no-fuse) "nv21-camera-lut-late-vignette")
+        (h/chk (match (mlut/lut-identity 9)
+                 ((res/Err _) nil)
+                 ((res/Ok lut) (equal (lut-refusal lut (list vig)) no-fuse)))
+               "nv21-camera-lut-other-mask")
+        (h/chk (equal (camera-refusal 16 8 late) no-path) "nv21-camera-late-grade")
+        (h/chk (equal (camera-refusal 16 8 exact) no-path) "nv21-camera-ref-yuv")))))
