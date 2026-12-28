@@ -1,0 +1,45 @@
+;;; Counts the messages of the hot paths in cost_ops.aln. The Objective-C host sends 15 for a new background, 19 for an opacity,
+;;; 16 for a radius, 25 for a new frame, 6 for a repeated property or frame, and 15 for a scroll step.
+
+
+(extern-c c-slab "am_sdk_s_slab" ((i i64)) -> i64)
+
+(import probe_kit :as k)
+(import objc_rt :as o)
+(import host_api :as h)
+
+(extern-c cost-i32 "cost_i32" ((s c-ptr) (id i64) (p i64) (x i64)) -> i64)
+(extern-c cost-frame "cost_frame" ((s c-ptr) (id i64) (x i64) (y i64) (w i64) (h i64)) -> i64)
+(extern-c cost-scroll "cost_scroll" ((s c-ptr) (view c-ptr)) -> i64)
+(extern-c c-slab "am_sdk_s_slab" ((i i64)) -> i64)
+(extern-c c-create "am_ios_host_create_with_config_profile" ((profile u32) (mask u32) (ops c-ptr) (ctx c-ptr) (cfg c-ptr)) -> c-ptr)
+(extern-c c-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
+(extern-c c-prop-state "am_uikit_s_prop_state" ((st c-ptr) (op i64) (p i64) (x i64)) -> i64)
+
+;; Runs an operation and checks its result and its number of messages.
+(def- cost ((name str) (want i64) (body (fn () bool !ffi))) -> i64 !ffi
+  (let* ((before (k/sends)) (ok (body)) (sent (- (k/sends) before)))
+    (fx+ (k/check (cat name " fails") ok) (k/check (cat name " sends " (str sent) ", not " (str want)) (= sent want)))))
+
+(def- probe ((name int)) -> i64 !ffi
+  (let* ((s (k/setup)) (pool (o/pool-push)) (h0 (c-create 2 0 (h/ops-calls s) s (c-slab 1))) (_h (h/put! (+ s (h/host-at 1)) h0))
+         (node (k/view-node s 5 0 "UIView")) (v (h/node-view node)) (list0 (k/view-node s 6 8 "UIScrollView")) (sv (h/node-view list0)))
+    (c-prop-state (h/node-props-mask node) 1 0 0) (h/mark s sv 6) (h/put! (+ (h/node-list-parked list0) 16) 100000)
+    (k/send v "layer") (h/color s 7) (h/color s 9) (k/set-rect sv "setBounds:" 0.0 0.0 390.0 700.0)
+    (let ((bad (k/total (list
+            (cost "a new background" 1 (lambda () -> bool (and (fx= (cost-i32 s 5 1 7) 0) (= (k/word v "backgroundColor") (h/color s 7)))))
+            (cost "another background" 1 (lambda () -> bool (fx= (cost-i32 s 5 1 9) 0)))
+            (cost "a repeated font color" 0 (lambda () -> bool (progn (c-prop-state (h/node-props-mask node) 0 2 3) (fx= (cost-i32 s 5 2 3) 0))))
+            (cost "an opacity" 2 (lambda () -> bool (and (fx= (cost-i32 s 5 8 51) 0) (f64= (k/prop v "alpha" 0) 0.2))))
+            (cost "a first radius" 3 (lambda () -> bool (fx= (cost-i32 s 5 5 100) 0)))
+            (cost "a radius" 2 (lambda () -> bool (fx= (cost-i32 s 5 5 200) 0)))
+            (cost "a new frame" 6 (lambda () -> bool (and (fx= (cost-frame s 5 16 32 1600 800) 0) (f64= (k/prop v "bounds" 2) 100.0) (f64= (k/prop v "center" 1) 27.0))))
+            (cost "a repeated frame" 0 (lambda () -> bool (fx= (cost-frame s 5 16 32 1600 800) 0)))
+            (cost "a moved frame" 5 (lambda () -> bool (fx= (cost-frame s 5 32 32 1600 800) 0)))
+            (cost "an unknown node" 0 (lambda () -> bool (and (fx= (cost-i32 s 9 1 7) -1) (fx= (cost-frame s 9 0 0 0 0) -1))))
+            ;; An engine without a committed frame refuses the sample, so the dispatch and the second pair of reads are left out.
+            (cost "a refused scroll step" 4 (lambda () -> bool (fx= (cost-scroll s sv) 0)))
+            (cost "a held-back scroll step" 0 (lambda () -> bool (progn (h/put! (+ s (h/host-at 5)) 1) (fx= (cost-scroll s sv) 0))))))))
+      (c-destroy h0) (h/clear s) (o/pool-pop pool)
+      bad)))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

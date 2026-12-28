@@ -1,0 +1,88 @@
+;;; tests/touch/ios_host/probe_kit.aln -- What the probes of the UIKit host share: checks, a controller with nodes, and the double.
+
+(module probe_kit
+  (import objc_rt :as o)
+  (import host_api :as h)
+  (export check total setup finish view-node imp live sends trace drain prop word set-prop violations blocks refs release retain new
+    send send-1 send-4 set-rect alloc free area memory hooks addr arm)
+
+  (extern-c c-attach "am_uikit_host_attach" ((optional c-ptr)) -> i64)
+  (extern-c d-new "double_new" ((c c-str)) -> c-ptr)
+  (extern-c d-imp "double_imp" ((c c-str) (s c-str)) -> c-ptr)
+  (extern-c d-count "double_count" ((i i32)) -> i64)
+  (extern-c d-trace "double_trace" ((on i32)) -> i64)
+  (extern-c d-area "double_area" () -> c-ptr)
+  (extern-c d-drain "double_drain" () -> i64)
+  (extern-c d-fp "double_fp_entry" () -> c-ptr)
+  (extern-c d-prop "double_prop" ((o c-ptr) (k c-str) (i i32)) -> f64)
+  (extern-c d-word "double_word" ((o c-ptr) (k c-str)) -> c-ptr)
+  (extern-c d-set "double_set_prop" ((o c-ptr) (k c-str) (x f64)) -> void)
+  (extern-c c-retain "objc_retain" ((o c-ptr)) -> c-ptr)
+  (extern-c c-release "objc_release" ((o c-ptr)) -> void)
+  (extern-c d-arm "double_arm" ((kind i64) (place i64)) -> i64)
+  (extern-c d-hook "double_hook" ((i i64) (f c-ptr)) -> i64)
+  (extern-c d-implement "double_implement" ((c c-str) (s c-str) (i c-ptr)) -> i64)
+  (extern-c c-anim-stop "p_anim_stop" ((s c-ptr)) -> i64)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-send4 "objc_msgSend" ((o c-ptr) (s c-ptr) (a u64) (b u64) (c u64) (d u64) (x f64) (y f64) (w f64) (h f64)) -> u64)
+
+  ;; 0 if ok, else 1 after a line with the name. Sum the results.
+  (def check ((name str) (ok bool)) -> i64 !ffi (if ok 0 (progn (o/log (cat "FAIL " name)) 1)))
+  (def total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+  ;; Attaches the host and returns the state of a new controller. A double getter has its own entry here, unlike arm64.
+  (def setup () -> int !ffi
+    (let ((rc (c-attach 0)))
+      (if (= rc 0) nil (error (cat "attach " (str rc))))
+      (ffi-write-ptr (h/table) 8 (d-fp))
+      (let* ((c (d-new "AMUIKitViewController")) (s (h/new c)))
+        (if (= s 0) (error "no state") nil)
+        (h/attach c s) s)))
+
+  ;; Frees the state as dealloc will, then the controller.
+  (def finish ((s int)) -> bool !ffi (let ((c (h/controller s))) (h/attach c 0) (h/free s) (release c)))
+
+  ;; Registers a node with a new view of a class.
+  (def view-node ((s int) (id i64) (kind i64) (class str)) -> int !ffi
+    (let* ((v (d-new class)) (_r (h/reserve s)) (x (h/node-new s id kind v)))
+      (h/add s x) (release v) x))
+
+  (def new ((class str)) -> int !ffi (d-new class))
+  (def retain ((o int)) -> int !ffi (if (= o 0) 0 (c-retain o)))
+  (def release ((o int)) -> bool !ffi (if (= o 0) t (progn (c-release o) t)))
+  (def alloc ((n i64)) -> int !ffi (c-calloc 1 n))
+  (def free ((p int)) -> bool !ffi (progn (c-free p) t))
+  ;; 1,024 bytes for a probe, and behind them 1,024 for controls of the double, the same each time.
+  (def area () -> int !ffi (d-area))
+  ;; Messages by name, without the lookup of objc_rt.
+  (def send ((o int) (name str)) -> int !ffi (c-send4 o (o/sel name) 0 0 0 0 0.0 0.0 0.0 0.0))
+  (def send-1 ((o int) (name str) (a int)) -> int !ffi (c-send4 o (o/sel name) a 0 0 0 0.0 0.0 0.0 0.0))
+  (def send-4 ((o int) (name str) (a int) (b int) (x int) (d int)) -> int !ffi (c-send4 o (o/sel name) a b x d 0.0 0.0 0.0 0.0))
+  (def set-rect ((o int) (name str) (x f64) (y f64) (w f64) (h f64)) -> int !ffi (c-send4 o (o/sel name) 0 0 0 0 x y w h))
+  (def imp ((selector str)) -> int !ffi (d-imp "AMUIKitViewController" selector))
+  (def live () -> int !ffi (d-count 8))
+  (def sends () -> int !ffi (d-count 16))
+  ;; References of an object of the double.
+  (def refs ((o int)) -> int !ffi (ffi-read-i64 (addr o) 8))
+  ;; The plain address of an object of the double, which is a handle with bit 63 set.
+  (def addr ((o int)) -> int (if (>= o 12970366926827028480) (- o 12970366926827028480) o))
+  (def violations () -> int !ffi (d-count 72))
+  (def blocks () -> int !ffi (d-count 88))
+  ;; Blocks of memory that the host holds.
+  (def memory () -> int !ffi (d-count 112))
+  ;; What a sweep does at a place: hook 0 forgets every node, hook 1 lets the controller go. Until host_control has its dealloc, this
+  ;; one ends the state.
+  (def hooks ((clear int) (gone int)) -> bool !ffi
+    (d-hook 0 clear) (d-hook 1 gone)
+    (d-implement "AMUIKitViewController" "dealloc" (ffi-callback on-dealloc ((self c-ptr) (cmd c-ptr)) -> void)) t)
+  (def- on-dealloc ((self int) (cmd int)) -> bool !ffi
+    (let ((s (h/of self))) (if (= s 0) t (progn (c-anim-stop s) (h/attach self 0) (h/free s) t))))
+  (def trace ((on i64)) -> i64 !ffi (d-trace on))
+  (def drain () -> i64 !ffi (d-drain))
+  ;; A property as a number, and as a word, 0 if it was never set.
+  (def prop ((o int) (k str) (i i64)) -> f64 !ffi (d-prop o k i))
+  (def word ((o int) (k str)) -> int !ffi (d-word o k))
+  ;; Makes message (kind 1) or allocation (kind 2) number `place` from here fail once. Kind 0 ends that.
+  (def arm ((kind i64) (place i64)) -> i64 !ffi (d-arm kind place))
+  (def set-prop ((o int) (k str) (x f64)) -> bool !ffi (progn (d-set o k x) t)))

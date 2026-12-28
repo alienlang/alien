@@ -1,0 +1,359 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/ios_host/test_ios_host.aln -- Runs the shipped files of the UIKit host on Linux against host_double.aln.
+;;;
+;;; - The host is Typed Alien-S and needs a compiler with S3-1a. S31A_ALIEN names one until build/alien has it. Without one this skips.
+;;; - join_host.aln makes the host's source, with probe_leaves.als and other test leaves at its end. The C engine is the real one.
+;;; - Planted faults run eight at a time, each in a process of its own that calls this script again as `fault DIR N`.
+;;; - HOST_ONLY=anim_probe runs that probe and its faults alone, without the iOS objects.
+;;; - Each planted fault changes one shipped file and must fail a named check, use a freed object, or end the process with a signal.
+;;;   A compile error does not count.
+;;; - fault_probe.aln runs once more for each message and each allocation of its steps, with a fault at that place: the message answers
+;;;   0, the allocation fails, every node is freed, or the controller goes. No run may end with a signal or use a freed object. The
+;;;   host's memory ends at closed pages in every probe.
+;;; - The arm64 iOS objects are compiled, checked by --verify-ir and linked. They never run here: the simulator does that.
+;;; - The parts of the host are stubs here, which log `UIKit host stub` and refuse. This tests the runtime layer below them, and the physics part.
+
+(import touch.layout_build :as layout-build)
+(import sh :as sh)
+(import str :as s)
+
+(def- host-dir () -> str "ext/touch/ios/host")
+(def- test-dir () -> str "tests/touch/ios_host")
+
+(def- command ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv ""))) (if (= (at r 0) 0) (at r 1) (error (cat (car argv) " failed: " (at r 1) (at r 2))))))
+(def- alien ((args (list str))) -> str !exec (command (append (list "timeout" "120" "build/alien") args)))
+;; The compiler for the host's own files.
+(def- s31a () -> str !exec (sh/getenv-or "S31A_ALIEN" "build/alien"))
+(def- base ((path str)) -> str (let ((i (s/index-of path "/"))) (if (or (null i) (< i 0)) path (base (sub path (+ i 1) (len path))))))
+
+;; ---- Build ----
+
+;; Alien-S sources, C sources of the engine, and leaves that --verify-ir can check.
+(def- leaves () -> (list str)
+  (list "ext/touch/ios/am_uikit_node_index.als" "ext/touch/core/am_native_service.als" "lib/touch/am_ios_leaf_s.aln" "lib/touch/am_core_leaf_s.aln"
+    "lib/touch/am_core_aot_leaf_s.aln" "lib/touch/am_core_reload_leaf_s.aln" "ext/touch/core/am_layout_leaf_s.als"
+    "ext/touch/core/am_reconcile_leaf_s.als" "ext/touch/core/am_codec_leaf_s.als" "ext/touch/core/am_reload_leaf_s.als" "ext/touch/core/am_vm_leaf_s.als"
+    "ext/touch/core/am_runtime_leaf_s.als" "ext/touch/core/am_rt_leaf_s.als" "ext/touch/core/am_ambp_stream.als"))
+(def- engine () -> (list str)
+  (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/ios/am_ios_reconciler.c"))
+
+;; One object of each kind, by its output path. The double replaces the C function that takes an event of a hosted view.
+(def- leaf ((tmp str) (flags (list str)) (file str)) -> str !exec
+  (let ((o (cat tmp "/" (base file) ".o")))
+    (command (append (list "timeout" "120") (layout-build/args "."
+               (append (list "build/alien" "--alien-s" "--target" "x86-64-linux" (layout-build/opt-flag file)) (append flags (list "--file" file "--out-obj" o))))))
+    o))
+(def- c-object ((cc str) (tmp str) (file str)) -> str !exec
+  (let ((o (cat tmp "/" (base file) ".o")))
+    (command (list "timeout" "120" cc "-std=c11" "-O2" "-Iext/touch/core" "-Iext/touch/ios"
+               "-Dam_ios_host_send_native_event=c_send_native" "-c" file "-o" o)) o))
+(def- all-leaves ((tmp str) (fs (list str))) -> (list str) !exec
+  (if (null fs) nil (cons (leaf tmp (list "--verify-ir") (car fs)) (all-leaves tmp (cdr fs)))))
+(def- all-c ((cc str) (tmp str) (fs (list str))) -> (list str) !exec
+  (if (null fs) nil (cons (c-object cc tmp (car fs)) (all-c cc tmp (cdr fs)))))
+
+;; The double's data, whose lock comes from the C library, needs the host's compiler.
+(def- data-leaf ((tmp str) (file str)) -> str !exec
+  (let ((o (cat tmp "/" (base file) ".o")))
+    (command (list "timeout" "60" (s31a) "--alien-s" "--target" "x86-64-linux" "-O2" "--allow-static-mut" "--allow-extern-c" "--file" file "--out-obj" o)) o))
+
+;; Builds what all probes share and returns the object files.
+(def- build-shared ((cc str) (tmp str)) -> (list str) !exec
+  (let ((double (cat tmp "/double.o")))
+    (alien (list "--caps" "ffi,io" "--lib-dir" "lib" "-O2" "--file" (cat (test-dir) "/host_double.aln") "--out-obj" double))
+    (append (list double (data-leaf tmp (cat (test-dir) "/double_data.als"))
+              (leaf tmp (list "--allow-extern-c") (cat (host-dir) "/host_symbols.als"))
+              (leaf tmp (list "--allow-extern-c") "ext/touch/ios/sdk/sdk_symbols.als")
+              (leaf tmp (list "--allow-fp-simd" "--verify-ir") "ext/touch/core/am_anim_abi.als")
+              (leaf tmp (list "--allow-fp-simd" "--verify-ir") "ext/touch/ios/am_uikit_leaf_s.aln"))
+      (append (all-leaves tmp (leaves)) (all-c cc tmp (engine))))))
+
+;; Quoted names after `marker` in a source, in order.
+(def- names-after ((text str) (marker str)) -> (list str)
+  (let ((i (s/index-of text marker)))
+    (if (or (null i) (< i 0)) nil
+      (let* ((rest (sub text (+ i (len marker)) (len text))) (q (s/index-of rest "\""))
+             (tail (sub rest (+ q 1) (len rest))) (e (s/index-of tail "\"")))
+        (cons (sub tail 0 e) (names-after tail marker))))))
+
+;; Linker names of the runtime symbols and of the UIKit variables, which the double keeps as double_c0 and so on.
+(def- aliases () -> str !fs-ro
+  (cat "-Wl,--defsym=_dispatch_main_q=double_queue,--defsym=_NSConcreteStackBlock=double_block_class,--defsym=_Block_copy=double_block_copy,"
+       "--defsym=_Block_release=double_block_release,--defsym=am_uikit_host_ops=double_get,--defsym=pthread_main_np=double_main_thread,"
+       "--wrap=am_ios_host_send_dismiss_modal,--defsym=__wrap_am_ios_host_send_dismiss_modal=double_part_c_pop"
+       (variables (names-after (read-file (cat (host-dir) "/host_symbols.als")) "(extern-data ") 0)))
+(def- variables ((names (list str)) (i i64)) -> str
+  (cond ((null names) "")
+        ((or (s/starts-with (car names) "UI") (s/starts-with (car names) "NS") (s/starts-with (car names) "kCA"))
+         (cat ",--defsym=" (car names) "=double_c" (str i) (variables (cdr names) (+ i 1))))
+        (t (variables (cdr names) i))))
+
+(def- strict () -> (list str) (list "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi,try" "--lib-dir" "lib" "--lib-dir" "ext/touch/ios/sdk"))
+
+;; ---- The host and its probes ----
+
+(def- join ((mode (list str)) (dir str)) -> str !exec
+  (command (append (list "env" (cat "HOST_DIR=" dir) "timeout" "300" "build/alien-run" "--lib-dir" "lib" (cat (host-dir) "/join_host.aln"))
+             (append mode (list (cat (test-dir) "/probe_leaves.als") (cat (test-dir) "/cost_ops.als") (cat (test-dir) "/shapes.als"))))))
+;; The same source with the double's allocator, whose blocks end at a closed page.
+(def- guarded ((text str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all text "\"calloc\")" "\"guard_calloc\")") "\"realloc\")" "\"guard_realloc\")") "\"free\")" "\"guard_free\")"))
+;; The host's leaves from the files of dir as one object. On a compile error, names the definition that has it.
+(def- host-object ((dir str) (level str) (out str)) -> str (!exec !fs !fs-ro !try)
+  (let* ((_j (join (list "join" (cat out ".als")) dir))
+         (_g (sh/write-atomic (cat out ".als") (guarded (read-file (cat out ".als"))) 420))
+         (r (sh/exec-cmd (list "timeout" "120" (s31a) "--alien-s" "--target" "x86-64-linux" "--allow-extern-c" "--allow-fp-simd" "--allow-static-mut" level
+                           "--file" (cat out ".als") "--out-obj" out) "")))
+    (if (= (at r 0) 0) out (error (cat "the host does not compile: " (join (list "where" (s31a) (cat out ".als")) dir))))))
+
+;; The hosted object of a probe. A planted fault only compiles the leaves again. --lib-tc=r15 leaves the processor's gs register alone,
+;; as arm64 does.
+(def- probe-object ((tmp str) (probe str)) -> str !exec
+  (let ((out (cat tmp "/" probe ".o")))
+    (alien (append (strict) (list "--lib-prefix" "probe_" "--lib-tc=r15" "--lib-dir" (test-dir) "-O2" "--file" (cat (test-dir) "/" probe ".aln") "--out-obj" out))) out))
+(def- probe-objects ((tmp str) (ps (list str))) -> i64 !exec (if (null ps) 0 (progn (probe-object tmp (car ps)) (probe-objects tmp (cdr ps)))))
+(def- trace ((cc str) (tmp str) (shared (list str)) (host str) (probe str)) -> str (!exec !fs-ro)
+  (command (append (list "timeout" "60" cc (cat tmp "/" probe ".o") host) (append shared (list (aliases) "-lpthread" "-lm" "-o" (cat host "-" probe ".run")))))
+  (let* ((exe (cat host "-" probe ".run")) (plain (run-exe exe "HOST_CASE=all"))) (if (s/starts-with probe "fault_") (cat (sweeps exe (list "nil" "alloc" "clear" "gone")) plain) plain)))
+(def- run-exe ((exe str) (env str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "timeout" "60" "env" env exe) ""))) (if (= (at r 0) 0) (at r 1) (cat (at r 1) "\nstatus " (str (at r 0)) "\n"))))
+(def- sweeps ((exe str) (kinds (list str))) -> str !exec (if (null kinds) "" (cat (run-exe exe (cat "HOST_SWEEP=" (car kinds))) (sweeps exe (cdr kinds)))))
+
+;; ---- Planted faults ----
+
+;; Probe, file, old text and new text.
+(def- faults () -> (list (vec str))
+  (list
+    (vec "anim_probe" "host_anim.als" "(call-leaf send-1 transaction (field-get Host set_disable_actions s) 1)" "(set! i 0)")
+    (vec "anim_probe" "host_anim.als" "((= act 1) (call-leaf send-f view (field-get Host set_alpha s) (ptr-load-f64 value 0)))" "((= act 1) (ptr-put-f64! value 0 0.0))")
+    (vec "anim_probe" "host_anim.als" "(l_prop_state (ptr-field Node props_mask n) 4 act 0)" "(set! slot 0)")
+    (vec "anim_probe" "host_anim.als" "(+ (offsetof Node props) 88)" "(+ (offsetof Node props) 84)")
+    (vec "anim_probe" "host_anim.als" "(offsetof Host hero_to)) (* slot 24)) 24\n" "(offsetof Host hero_from)) (* slot 24)) 24\n")
+    (vec "anim_probe" "host_anim.als" "progress rect 24)" "progress rect 23)")
+    (vec "anim_probe" "host_anim.als" "retired_handle s) rect 24)" "retired_handle s) rect 23)")
+    (vec "anim_probe" "host_anim.als" "(* 64 (sizeof AnimOut))" "(sizeof AnimOut)")
+    (vec "anim_probe" "host_anim.als" "from velocity to cfg 40)" "from velocity to cfg 39)")
+    (vec "anim_probe" "host_anim.als" "stiffness damping) 40)" "stiffness damping) 39)")
+    (vec "anim_probe" "host_anim.als" "(return (call-leaf let-go controller))" "(return 0)")
+    (vec "anim_probe" "host_anim.als" "    (c_release c)\n    (if (= link 0)" "    (if (= link 0)")
+    (vec "anim_probe" "host_anim.als" "  (call-leaf send (field-get Host display_link s) (field-get Host invalidate s))\n" "")
+    (vec "anim_probe" "host_anim.als" "(call-leaf send link (c_sel invalidate-name))" "(return 0)")
+    (vec "anim_probe" "host_anim.als" "(> f 1)" "(> f 2)")
+    (vec "anim_probe" "host_anim.als" "7192 h) 0) (call-leaf record-slot s h 3))" "7192 h) 0) (return 0))")
+    (vec "anim_probe" "host_anim.als" "(if (= (call-leaf record-slot s h 1) 1) (return (call-leaf run-handle s h)))" "(call-leaf record-slot s h 1) (call-leaf run-handle s h)")
+    (vec "anim_probe" "host_anim.als" "link rate 60.0 120.0 120.0" "link rate 60.0 60.0 120.0")
+    (vec "anim_probe" "host_anim.als" "(field-get Host retired_handle s) rect" "0 rect")
+    (vec "anim_probe" "host_anim.als" "(field-get Host set_center s) (ptr-load-f64 g 2) (ptr-load-f64 g 3)" "(field-get Host set_center s) (ptr-load-f64 g 3) (ptr-load-f64 g 2)")
+    (vec "anim_probe" "host_anim.als" "(call-leaf node-release n))))))" "0)))))")
+    (vec "anim_probe" "host_geom.als" "(f64* k (f64- 0.0 s))" "(f64* k s)")
+    (vec "anim_probe" "host_anim.als" "anim-methods 13)" "anim-methods 12)")
+    (vec "anim_probe" "host_node.als" "(return (field-at Node props n (- p 1))))" "(return (field-at Node props n (- p 2))))")
+    (vec "base_probe" "host_attach.als" "(if (not (ptr-null? m)) (return (if (= c (field-get Host controller_class m)) 0 -2)))" "(if (= optional 1) (return 0))")
+    (vec "base_probe" "host_attach.als" "  (if (!= (call-leaf host_input_methods m) 0) (return -1))\n" "")
+    (vec "base_probe" "host_state.als" "(= (field-at Cells color_keys c slot) key)" "(!= slot 64)")
+    (vec "base_probe" "host_table.als" "(call-leaf put-slot m (+ at0 i) (c_sel name))" "(call-leaf put-slot m (- (+ at0 n) i) (c_sel name))")
+    (vec "base_probe" "host_table.als" "(call-leaf load-word (s_const i))" "(call-leaf load-word (s_const (- 23 i)))")
+    (vec "base_probe" "host_state.als" "(c_memcpy s h (offsetof Host controller))" "(c_memcpy s h 1024)")
+    (vec "base_probe" "host_state.als" "(offsetof Host modals)) 16)" "(offsetof Host modals)) 15)")
+    (vec "base_probe" "host_state.als" "(offsetof Host pool_views)) 192)" "(offsetof Host pool_views)) 191)")
+    (vec "base_probe" "host_state.als" "(offsetof Host root_view)) 10)" "(offsetof Host root_view)) 9)")
+    (vec "base_probe" "host_node.als" "    (field-put! Node kid_count n (- c 1))\n    (call-leaf node-release (call-leaf to-node k))\n" "    (field-put! Node kid_count n (- c 1))\n")
+    (vec "base_probe" "host_node.als" "(field-get Entry node e from))" "(field-get Entry node e hole))")
+    (vec "base_probe" "host_node.als" "(or (ptr-null? n) (!= (field-get Node serial n) serial))" "(ptr-null? n)")
+    (vec "base_probe" "host_node.als" "(or (ptr-null? n) (!= (field-get Node view n) view))" "(ptr-null? n)")
+    (vec "base_probe" "host_node.als" "(if (= (field-get Node parent k) at0) (field-put! Node parent k 0))" "(set! i i)")
+    (vec "base_probe" "host_node.als" "(offsetof Node hosted)) 25)" "(offsetof Node hosted)) 24)")
+    (vec "base_probe" "host_node.als" "(c_memmove (+ p 8) p (* 8 (- c i)))" "(c_memmove (+ p 8) p (* 8 (- (- c i) 1)))")
+    (vec "base_probe" "host_node.als" "(set! list0 (ptr-addr k))" "(set! at0 (ptr-addr k))")
+    (vec "base_probe" "host_block.als" "(if (!= (call-leaf on-main h) 0)" "(if (= (call-leaf on-main h) 0)")
+    (vec "base_probe" "host_block.als" "(atomic-store-rel-u64! flag 0 1)" "(atomic-store-rel-u64! flag 0 0)")
+    (vec "base_probe" "host_block.als" "(call-leaf owned-put d 2 0)" "(call-leaf owned-put d 1 0)")
+    (vec "base_probe" "host_block.als" "        (c_destroy_weak (ptr-field Context weak_controller d))\n" "")
+    (vec "base_probe" "host_block.als" "(call-leaf owned-put d 0 0) (call-leaf owned-put d 1 0)" "(call-leaf owned-put d 1 0)")
+    (vec "base_probe" "host_block.als" "(return (c_retain (field-get Block context from)))" "(return 0)")
+    (vec "base_probe" "host_block.als" "(c_release (field-get Block context b)) (return 0)" "(return 0)")
+    (vec "base_probe" "host_block.als" "(return (c_super info (c_sel context-end-name) 0))" "(return 0)")
+    (vec "base_probe" "host_rt.als" "(c_string_bytes 0 s 134217984 1)" "(c_string_bytes 0 s 134217984 0)")
+    (vec "base_probe" "host_rt.als" "(set! second (- 1 second))" "(set! second 0)")
+    (vec "base_probe" "host_geom.als" "(if (and (!= o 0) (!= inv 0))" "(if (!= inv 0)")
+    (vec "base_probe" "host_geom.als" "(set! same (bit-and same (f64-eq" "(set! same (bit-or same (f64-eq")
+    (vec "base_probe" "host_geom.als" "(call-leaf set-arg s inv 0 (call-leaf args-at s 0)) (call-leaf set-arg s inv 1" "(call-leaf set-arg s inv 0 (call-leaf args-at s 1)) (call-leaf set-arg s inv 1")
+    (vec "base_probe" "host_ops.als" "    (call-leaf node-release n)\n    (c_release controller)\n" "    (call-leaf node-release n)\n")
+    (vec "base_probe" "host_ops.als" "(call-leaf node-release (call-leaf to-node k))\n  (return (call-leaf op-leave n rc))" "(return (call-leaf op-leave n rc))")
+    (vec "cost_probe" "host_geom.als" "(+ (ptr-addr s) (offsetof Host six)))))\n    (return r)" "(+ (ptr-addr s) (offsetof Host six)))\n        (call-leaf send inv 0)))\n    (return r)")
+    (vec "cost_probe" "host_state.als" "(if (!= hit 0) (return hit))" "(if (= hit 1) (return hit))")
+    (vec "fault_probe" "host_anim.als" "        (call-leaf node-retain n)\n        (cond" "        (cond")
+    (vec "anim_probe" "host_anim.als" "    (if (= link 0) (return -1))\n" "")
+    (vec "fault_probe" "host_node.als" "    (if (ptr-null? n) (return (null-ptr (ptr Node mut))))\n    (field-put! Node id n id)" "    (field-put! Node id n id)")
+    (vec "fault_probe" "host_node.als" "        (if (= p 0) (return -7))\n" "")
+    (vec "base_probe" "host_node.als" "      (if (= grown 0) (return -7))\n" "")
+    (vec "base_probe" "host_node.als" "(if (not (ptr-null? n)) (field-put! Node owner n 0))" "(set! i i)")
+    (vec "fault_probe" "host_node.als" "(field-put! Host node_count s 0) (field-put! Host entries s 0) (field-put! Host entry_cap s 0)" "(field-put! Host node_count s 0)")
+    (vec "base_probe" "host_node.als" "(c_calloc 1 (sizeof Node))" "(c_calloc 1 (offsetof Node handler_0))")
+    (vec "fault_probe" "host_state.als" "(if (or (= h 0) (= s 0)) (progn (c_free s) (return 0)))" "(if (= h 0) (return 0))")
+    (vec "fault_probe" "host_state.als" "(c_free (field-get Host entries s))" "(c_free 0)")
+    (vec "fault_probe" "host_table.als" "(if (or (= m 0) (= d 0) (= cells 0))" "(if (or (= m 0) (= cells 0))")
+    (vec "fault_probe" "host_block.als" "      (if (ptr-null? d) (progn (c_release c) (return 0)))\n      (c_init_weak" "      (c_init_weak")
+    (vec "fault_probe" "host_block.als" "(sizeof Context))) (d (ptr" "(- (sizeof Context) 16))) (d (ptr")
+    (vec "fault_probe" "host_attach.als" "(if (or (= c 0) (= p 0)) (return 0))" "(if (= c 0) (return 0))")
+    (vec "anim_probe" "host_anim.als" "        (if (= view 0) (return 0))" "        (if (<= view 0) (return 0))")
+    (vec "base_probe" "host_state.als" "(if (= fresh 0) (return 0))" "(if (<= fresh 0) (return 0))")))
+
+;; Builds the changed source in a copy of the host folder. True if a check fails, or the process ends with a signal or not at all.
+(def- caught ((cc str) (tmp str) (shared (list str)) (f (vec str)) (dir str)) -> bool (!exec !fs !fs-ro !try)
+  (let* ( (file (cat dir "/" (at f 1))))
+    (command (list "rm" "-rf" dir))
+    (command (list "cp" "-R" (host-dir) dir))
+    (let ((old (read-file file)))
+      (if (s/contains old (at f 2)) nil (error (cat "fault text not found in " (at f 1) ": " (at f 2))))
+      (sh/write-atomic file (s/replace-all old (at f 2) (at f 3)) 420))
+    (let ((got (trace cc tmp shared (host-object dir "-O2" (cat dir "/fault.o")) (at f 0))))
+      (or (s/contains got "log: FAIL ") (s/contains got "violation: ") (s/contains got "result 99 ") (s/contains got "status 1")))))
+;; Each fault runs in a process of its own, 12 at a time: this script again, with `fault DIR CC INDEX`. DIR has the probes, and the names of the shared
+;; objects in objects.txt. Prints the faults that nothing caught, and returns their number.
+(def- run-faults ((cc str) (tmp str) (shared (list str)) (fs (list str))) -> i64 (!exec !fs !io !try)
+  (sh/write-atomic (cat tmp "/objects.txt") (line-each shared) 420)
+  (let* ((r (again tmp (list "fault" tmp cc) fs))
+         (got (at r 1)) (caught (count-of got "[CAUGHT]")) (missed (- (len fs) caught)))
+    (if (= missed 0) nil (print (cat (s/replace-all got "[CAUGHT]\n" "") (at r 2))))
+    missed))
+;; Runs this script again for each line, 12 at a time, with the words of the line behind args. xargs without a line would run it once.
+(def- again ((tmp str) (args (list str)) (xs (list str))) -> (tuple i64 str str) !exec
+  (if (null xs) (vec 0 "" "")
+    (sh/exec-cmd (append (list "xargs" "-P" "12" "-L" "1" "build/alien-run" "--lib-dir" "lib" "--lib-dir" (test-dir) (cat (test-dir) "/test_ios_host.aln")) args)
+    (line-each xs))))
+(def- line-each ((xs (list str))) -> str (if (null xs) "" (cat (car xs) "\n" (line-each (cdr xs)))))
+(def- numbers ((i i64) (n i64) (acc (list str))) -> str (if (= i n) (bytes-concat acc) (numbers (+ i 1) n (cons (cat (str i) "\n") acc))))
+(def- count-of ((x str) (y str)) -> i64 (let ((i (s/index-of x y))) (if (or (null i) (< i 0)) 0 (+ 1 (count-of (sub x (+ i (len y)) (len x)) y)))))
+(def- lines-of ((x str)) -> (list str)
+  (let ((i (s/index-of x "\n"))) (if (or (null i) (< i 0)) nil (cons (sub x 0 i) (lines-of (sub x (+ i 1) (len x)))))))
+(def- number-of ((x str) (i i64) (acc i64)) -> i64 (if (= i (len x)) acc (number-of x (+ i 1) (+ (* 10 acc) (- (byte x i) 48)))))
+(def- fault-at ((fs (list (vec str))) (i i64)) -> (vec str) (if (= i 0) (car fs) (fault-at (cdr fs) (- i 1))))
+(def- one-fault ((tmp str) (cc str) (i i64)) -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((f (fault-at (faults-of (all-faults) (sh/getenv-or "HOST_ONLY" "")) i)) (dir (cat tmp "/fault-" (str i))))
+    (command (list "mkdir" dir))
+    (command (list "cp" (cat tmp "/" (at f 0) ".o") dir))
+    (let ((ok (caught cc dir (lines-of (read-file (cat tmp "/objects.txt"))) f (cat dir "/host"))))
+      (command (list "rm" "-rf" dir))
+      (print (if ok "[CAUGHT]" (cat "[FAIL] fault not caught by " (at f 0) ": " (at f 1) ": " (at f 2) " -> " (at f 3))))
+      0)))
+(def- all-faults () -> (list (vec str)) (faults))
+
+;; ---- Source rules ----
+
+;; The field of a selector or class: lower case, an underscore before each inner capital and for each inner colon.
+(def- mangle ((n str) (i i64) (acc str)) -> str
+  (if (= i (len n)) (if (s/ends-with acc "_") (sub acc 0 (- (len acc) 1)) acc)
+    (let* ((c (byte n i)) (up (and (>= c 65) (<= c 90))) (before (if (= i 0) 65 (byte n (- i 1)))))
+      (mangle n (+ i 1) (cat acc (cond ((= c 58) "_") ((and up (>= before 97) (<= before 122)) (cat "_" (bytes-byte (+ c 32)))) (up (bytes-byte (+ c 32))) (t (sub n i (+ i 1)))))))))
+(def- words-of ((x str)) -> (list str)
+  (let ((i (s/index-of x " "))) (if (or (null i) (< i 0)) (list x) (cons (sub x 0 i) (words-of (sub x (+ i 1) (len x)))))))
+;; The words of a constant in a source, and the fields from one on.
+(def- constant ((text str) (name str)) -> (list str)
+  (let* ((i (s/index-of text (cat "(const-cstr " name " \""))) (rest (sub text (+ i (len name) 14) (len text)))) (words-of (sub rest 0 (s/index-of rest " \"")))))
+(def- fields-ok ((text str) (names (list str)) (prefix str)) -> i64 !io
+  (if (null names) 0
+    (let* ((want (cat "(" prefix (mangle (car names) 0 "") " i64)")) (ok (s/starts-with text want)) (next (s/index-of (sub text 1 (len text)) "(")))
+      (if ok nil (print (cat "[FAIL] host_layout.als: expected " want " at " (sub text 0 40))))
+      (if ok (fields-ok (sub text (+ next 1) (len text)) (cdr names) prefix) 1))))
+;; The host's copies of the engine's animation structs have the fields of the C ABI table, which touch_abi_check.aln compares with C, in
+;; the same places. The names may differ, as in `alpha` for `opacity`.
+(def- c-fields ((ms (list any)) (at0 i64)) -> str
+  (if (null ms) ""
+    (let* ((m (car ms)) (ty (cond ((equal (nth 2 m) "float") "f32") (t (str (nth 2 m))))) (n (cond ((equal ty "u8") 1) (t 4))))
+      (if (= (nth 1 m) at0) (cat " " ty (c-fields (cdr ms) (+ at0 n))) " gap"))))
+;; The first form of x, which has no parenthesis in a string.
+(def- first-form ((x str) (i i64) (depth i64)) -> str
+  (let ((d (+ depth (cond ((= (byte x i) 40) 1) ((= (byte x i) 41) -1) (t 0))))) (if (= d 0) (sub x 0 (+ i 1)) (first-form x (+ i 1) d))))
+(def- row-of ((name str)) -> any !fs-ro
+  (let ((table (read-file "tests/touch/c11/touch_abi.aln")))
+    (car (parse-lisp (first-form (sub table (s/index-of table (cat "(\"" name "\" ")) (len table)) 0 0)))))
+(def- host-fields ((fs any)) -> str (if (null fs) "" (cat " " (str (nth 1 (car fs))) (host-fields (cdr fs)))))
+(def- struct-ok ((layout str) (name str) (c-name str)) -> i64 (!fs-ro !io)
+  (let* ((i (s/index-of layout (cat "(struct-layout " name " "))) (line (sub layout i (len layout)))
+         (form (car (parse-lisp (first-form line 0 0)))) (ours (host-fields (cddr form))) (theirs (c-fields (cddr (cdr (row-of c-name))) 0)))
+    (if (and (equal ours theirs) (not (equal ours ""))) 0 (progn (print (cat "[FAIL] host_layout.als: " name " has" ours ", and " c-name theirs)) 1))))
+(def- rules () -> i64 (!fs-ro !io)
+  (let* ((layout (read-file (cat (host-dir) "/host_layout.als"))) (table (read-file (cat (host-dir) "/host_table.als"))) (sels (constant table "selector-names"))
+         (classes (constant table "class-names")) (from (lambda ((x str)) -> str (sub layout (s/index-of layout x) (len layout))))
+         (bad (+ (fields-ok (from "(alloc i64)") sels "") (+ (fields-ok (from "(class_cadisplay_link i64)") classes "class_") (+ (struct-ok layout "HeroRect" "AmHeroRect") (struct-ok layout "AnimOut" "AmAnimOut"))))))
+    (if (= bad 0) (print (cat "[OK] " (str (len sels)) " selectors and " (str (len classes)) " classes in their slots, and the engine's animation structs")) nil)
+    bad))
+
+;; ---- iOS objects ----
+
+;; Compiles the shipped host for a target and links it beside the SDK app, whose hosted object has a runtime of its own.
+(def- ios-object ((tmp str) (target str) (platform str) (ld (? str))) -> i64 (!exec !io)
+  (let* ((out (lambda ((n str)) -> str (cat tmp "/" n "-" target ".o"))) (flags (list "--hidden" "--target" target "--minos" "17.0")))
+    (command (list "timeout" "300" "build/alien-run" "--lib-dir" "lib" (cat (host-dir) "/join_host.aln") "objects" (s31a) target "17.0" (cat tmp "/" target "-")))
+    (alien (append (strict) (append flags (list "-O2" "--file" "ext/touch/ios/sdk/app_main.aln" "--out-obj" (out "app")))))
+    (alien (append flags (list "--alien-s" "--allow-extern-c" "-O2" "--file" "ext/touch/ios/sdk/sdk_symbols.als" "--out-obj" (out "sdk"))))
+    (if (null ld) nil
+      (command (list "timeout" "60" ld "-arch" "arm64" "-platform_version" platform "17.0" "17.0" "-undefined" "dynamic_lookup" "-dead_strip" "-e" "_am_touch_sdk_main"
+                 "-u" "_am_uikit_host_attach" "-o" (cat tmp "/app-" target) (out "app") (out "sdk") (cat tmp "/" target "-uikit_host.o") (cat tmp "/" target "-uikit_host_symbols.o"))))
+    (print (cat "[OK] " target " host object passes --verify-ir" (if (null ld) "" " and links beside the SDK app")))
+    0))
+
+(def- probes () -> (list str) (list "base_probe" "anim_probe" "cost_probe" "fault_probe"))
+;; The lines of the sweeps in short: how many places each kind of fault had.
+(def- places ((got str)) -> str
+  (let ((i (s/index-of got "sweep ")))
+    (if (or (null i) (< i 0)) "" (let ((e (s/index-of got " places"))) (cat ", " (sub got (+ i 6) e) (places (sub got (+ e 7) (len got))))))))
+(def- run-probes ((cc str) (tmp str) (shared (list str)) (host str) (ps (list str)) (bad i64)) -> i64 (!exec !fs-ro !io)
+  (if (null ps) bad
+    (let* ((got (trace cc tmp shared host (car ps))) (ok (and (s/ends-with got "result 0 violations 0\n") (not (s/contains got "FAIL ")) (not (s/contains got "violation: ")))))
+      (print (cond (ok (cat "[OK] " (car ps) " with " (base host) (places got)))
+                   (t (cat "[FAIL] " (car ps) "\n" got))))
+      (run-probes cc tmp shared host (cdr ps) (if ok bad (+ bad 1))))))
+
+;; True if the compiler takes a call through a typed function pointer, which S3-1a brings.
+(def- s31a-p ((tmp str)) -> bool (!exec !fs !try)
+  (progn (sh/write-atomic (cat tmp "/s31a.als") "(def f ((g (c-fn ((a i64)) -> i64))) -> i64 (return (call-fn-ptr g 1)))\n" 420)
+    (= (at (sh/exec-cmd (list "timeout" "60" (s31a) "--alien-s" "--target" "x86-64-linux" "--allow-extern-c" "--file" (cat tmp "/s31a.als") "--out-obj" (cat tmp "/s31a.o")) "") 0) 0)))
+
+(def- faults-of ((fs (list (vec str))) (one str)) -> (list (vec str))
+  (cond ((or (null fs) (equal one "")) fs) ((equal (at (car fs) 0) one) (cons (car fs) (faults-of (cdr fs) one))) (t (faults-of (cdr fs) one))))
+(def- host-of ((tmp str) (level str)) -> str (cat tmp "/host" level ".o"))
+;; Every probe at both levels, each in a process of its own like the planted faults: `probe DIR CC LEVEL NAME`. Returns how many failed.
+(def- run-both ((cc str) (tmp str) (shared (list str)) (ps (list str))) -> i64 (!exec !fs !fs-ro !io !try)
+  (sh/write-atomic (cat tmp "/objects.txt") (line-each shared) 420)
+  (host-object (host-dir) "-O2" (cat tmp "/host-O2.o")) (host-object (host-dir) "-Os" (cat tmp "/host-Os.o"))
+  (let* ((r (again tmp (list "probe" tmp cc) (append (tagged "-O2" ps) (tagged "-Os" ps)))) (bad (- (* 2 (len ps)) (count-of (at r 1) "[OK]"))))
+    (print (cat (at r 1) (if (= bad 0) "" (at r 2))))
+    bad))
+(def- tagged ((level str) (ps (list str))) -> (list str) (if (null ps) nil (cons (cat level " " (car ps)) (tagged level (cdr ps)))))
+(def- one-probe ((tmp str) (cc str) (level str) (probe str)) -> i64 (!exec !fs !fs-ro !io !try)
+  (progn (run-probes cc tmp (lines-of (read-file (cat tmp "/objects.txt"))) (host-of tmp level) (list probe) 0) 0))
+;; HOST_PART=1 runs everything but the planted faults, 2 and 3 run half of the faults each, so that a run of all touch tests can share the time.
+(def- part () -> str !exec (sh/getenv-or "HOST_PART" ""))
+(def- in-part ((n i64)) -> (list str) !exec
+  (let ((p (part))) (if (equal p "1") nil (chosen (lines-of (numbers 0 n nil)) (if (equal p "") -1 (number-of p 0 0)) 0))))
+(def- chosen ((xs (list str)) (p i64) (i i64)) -> (list str)
+  (cond ((null xs) nil) ((or (= p -1) (= (+ 2 (mod i 2)) p)) (cons (car xs) (chosen (cdr xs) p (+ i 1)))) (t (chosen (cdr xs) p (+ i 1)))))
+(def- run-all ((cc str) (ld (? str)) (tmp str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((one (sh/getenv-or "HOST_ONLY" "")) (ps (if (equal one "") (probes) (list one))) (shared (build-shared cc tmp)) (_p (probe-objects tmp ps))
+         (first (or (equal (part) "") (equal (part) "1"))) (whole (and first (equal one "")))
+         (probed (if first (+ (rules) (run-both cc tmp shared ps)) 0))
+         (_i (if whole (+ (ios-object tmp "aarch64-apple-ios" "ios" ld) (ios-object tmp "aarch64-apple-ios-sim" "ios-simulator" ld)) 0))
+         (bad probed) (fs (in-part (len (faults-of (all-faults) one)))) (missed (run-faults cc tmp shared fs)))
+    (if (null ld) (print "[SKIP] iOS link: ld64.lld not found") nil)
+    (print "[SKIP] live UIKit run: needs a Mac with Xcode")
+    (print (if (= (+ bad missed) 0) (cat "[PASS-WITH-SKIPS] test_ios_host (" (str (len ps)) " probes at two levels, " (str (len fs)) " planted faults caught)")
+             (cat "[FAIL] test_ios_host: " (str bad) " checks, " (str missed) " faults not caught")))
+    (if (= (+ bad missed) 0) 0 1)))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((cc (or (sh/which "clang") (sh/which "gcc")))
+        (v (sys-argv)))
+    (cond
+      ((and (= (len v) 5) (equal (at v 1) "fault"))
+       (one-fault (at v 2) (at v 3) (number-of (at v 4) 0 0)))
+      ((and (= (len v) 6) (equal (at v 1) "probe")) (one-probe (at v 2) (at v 3) (at v 4) (at v 5)))
+      ((null cc)
+       (progn (print "[SKIP] UIKit host: clang or gcc not found") 0))
+      (t
+       (sh/with-temp-dir "ios-host"
+         (lambda ((tmp str)) -> i64
+           (if (s31a-p tmp) (run-all cc (sh/which "ld64.lld") tmp)
+             (progn (print "[SKIP] UIKit host: build/alien has no S3-1a, and S31A_ALIEN names no compiler that has it") 0))))))))
