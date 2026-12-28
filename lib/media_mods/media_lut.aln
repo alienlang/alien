@@ -1,4 +1,4 @@
-;;; lib/media_lut.aln -- 3D tetrahedral LUT (N in 2..65, Q8 i32-vec), exact 44-slot base-10
+;;; lib/media_mods/media_lut.aln -- 3D tetrahedral LUT (N in 2..65, Q8 i32-vec), exact 44-slot base-10
 ;;; .cube parser, G5 reference 33-point LUT, and proved P8 tetrahedral interpolation (Wave 5).
 
 (module media_lut
@@ -14,6 +14,7 @@
   (import media_frame :as mf)
   (import media_row :as mr)
   (import media_filter :as mfilt)
+  (import media_lut_cube :as cube)
 
   ;; Validated 3D LUT with grid size N in 2..65, 3*N^3 Q8 i32-vec entries, and exact fast tables (1D/2D or packed 3D).
   (struct Lut3D
@@ -153,13 +154,6 @@
   (def lut-fusion-work ((lut Lut3D)) -> i64
     (fx+ (u8-vec-len (lut3d-tab-r lut)) (fx+ (u8-vec-len (lut3d-tab-g lut)) (u8-vec-len (lut3d-tab-b lut)))))
 
-  ;; Clamps Q8 LUT value to [0, 65280].
-  (def- clamp-q8 ((x i64)) -> i64
-    (cond
-      ((fx< x 0) 0)
-      ((fx> x 65280) 65280)
-      (t x)))
-
   ;; Fills identity 3D LUT entries in R-fastest, G-next, B-slowest order.
   (def- fill-identity! ((v !i32-vec) (n i64) (nm1 i64) (half i64) (ir i64) (ig i64) (ib i64) (idx i64)) -> !i32-vec
     (cond
@@ -193,18 +187,24 @@
        (let* ((r0 (fx* ir 2040))
               (g0 (fx* ig 2040))
               (b0 (fx* ib 2040))
-              (or0 (clamp-q8 (fxshr (fx+ (fx+ (fx* 268 r0) (fx* 8 g0)) 128) 8)))
-              (og0 (clamp-q8 (fxshr (fx+ (fx+ (fx* 256 g0) (fx* 6 b0)) 128) 8)))
-              (ob0 (clamp-q8 (fxshr (fx+ (fx* 238 b0) 128) 8)))
+              (or0 (cube/clamp-q8 (fxshr (fx+ (fx+ (fx* 268 r0) (fx* 8 g0)) 128) 8)))
+              (og0 (cube/clamp-q8 (fxshr (fx+ (fx+ (fx* 256 g0) (fx* 6 b0)) 128) 8)))
+              (ob0 (cube/clamp-q8 (fxshr (fx+ (fx* 238 b0) 128) 8)))
               ((v0 !i32-vec) (i32-vec-set v idx or0))
               ((v1 !i32-vec) (i32-vec-set v0 (fx+ idx 1) og0))
               ((v2 !i32-vec) (i32-vec-set v1 (fx+ idx 2) ob0)))
          (fill-g5-33! v2 (fx+ ir 1) ig ib (fx+ idx 3))))))
 
   ;; Deterministic 33-point warm-contrast reference LUT specified in Addendum Section 2.
+  ;; fill-g5-33! has (RG, GB, B) dependencies by construction (mask 307), so no grid scan is needed.
   (def lut-g5-reference-33 () -> Lut3D
-    (let (((v !i32-vec) (fill-g5-33! (i32-vec-make 107811 0) 0 0 0 0)))
-      (finish-lut 33 v)))
+    (let ((entries (fill-g5-33! (i32-vec-make 107811 0) 0 0 0 0))
+          (atab (lut-build-axis-tab 33)))
+      (make-Lut3D 33 entries 307
+                  (build-2d-tab! entries atab 3 99 0 (u8-vec-make 65536 0))
+                  (build-2d-tab! entries atab 99 3267 1 (u8-vec-make 65536 0))
+                  (build-1d-tab! entries atab 2 3267 0 (u8-vec-make 256 0))
+                  (i64-vec-make 0 0))))
 
   ;; Checks all entries in i32-vec lie in [0, 65280].
   (def- check-entries ((v i32-vec) (i i64) (tot i64)) -> bool
@@ -226,226 +226,8 @@
       (t (res/Ok (finish-lut n entries)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Exact 44-slot base-10 digitwise .cube token parser (Addendum Section 6.3)
+  ;; .cube file parsing and admission (exact decimal tokens are handled by media_lut_cube)
   ;; ---------------------------------------------------------------------------
-
-  ;; Returns true iff byte b is ASCII whitespace (space, tab, CR).
-  (def- ws-byte? ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9) (fx= b 13)))
-
-  ;; Skips horizontal whitespace starting at pos up to lim.
-  (def- skip-ws ((s str) (pos i64) (lim i64)) -> i64
-    (if (and (fx< pos lim) (ws-byte? (byte s pos)))
-      (skip-ws s (fx+ pos 1) lim)
-      pos))
-
-  ;; Finds end of non-whitespace token starting at pos up to lim.
-  (def- scan-tok-end ((s str) (pos i64) (lim i64)) -> i64
-    (if (and (fx< pos lim) (not (ws-byte? (byte s pos))))
-      (scan-tok-end s (fx+ pos 1) lim)
-      pos))
-
-  ;; Finds end of current line (index of LF or n).
-  (def- find-lf ((s str) (pos i64) (n i64)) -> i64
-    (if (or (fx>= pos n) (fx= (byte s pos) 10))
-      pos
-      (find-lf s (fx+ pos 1) n)))
-
-  ;; Multiplies decimal digits stored in d[0..k-1] (MSD first) by 65280 into 44-slot p (LSD at 0).
-  (def- mul-digits-65280! ((d i32-vec) (k i64) (j i64) (p !i32-vec) (carry i64)) -> !i32-vec
-    (if (fx< j 0)
-      (mul-carry-out! p k carry)
-      (let* ((pos (fx- (fx- k 1) j))
-             (prod (fx+ (fx* (i32-vec-ref d j) 65280) carry))
-             (dig (fxmod prod 10))
-             (nc (fx/ prod 10))
-             ((p1 !i32-vec) (i32-vec-set p pos dig)))
-        (mul-digits-65280! d k (fx- j 1) p1 nc))))
-
-  ;; Propagates remaining carry digits into slots pos..43 of p.
-  (def- mul-carry-out! ((p !i32-vec) (pos i64) (carry i64)) -> !i32-vec
-    (if (or (fx<= carry 0) (fx>= pos 44))
-      p
-      (let (((p1 !i32-vec) (i32-vec-set p pos (fxmod carry 10))))
-        (mul-carry-out! p1 (fx+ pos 1) (fx/ carry 10)))))
-
-  ;; Extracts integer quotient from p[lo..hi] inclusive (MSD at hi).
-  (def- extract-range ((p i32-vec) (lo i64) (hi i64) (acc i64)) -> i64
-    (if (fx< hi lo)
-      acc
-      (extract-range p lo (fx- hi 1) (fx+ (fx* acc 10) (i32-vec-ref p hi)))))
-
-  ;; Returns true iff any digit in p[0..hi] is non-zero.
-  (def- any-nonzero? ((p i32-vec) (i i64) (hi i64)) -> bool
-    (cond
-      ((fx> i hi) nil)
-      ((not (fx= (i32-vec-ref p i) 0)) t)
-      (t (any-nonzero? p (fx+ i 1) hi))))
-
-  ;; Trims trailing zeros from d[0..k-1], returning (k' . stripped-count).
-  (def- trim-trail ((d i32-vec) (k i64) (stripped i64)) -> (pair i64 i64)
-    (if (and (fx> k 0) (fx= (i32-vec-ref d (fx- k 1)) 0))
-      (trim-trail d (fx- k 1) (fx+ stripped 1))
-      (cons k stripped)))
-
-  ;; Parses up to 3 exponent digits in [pos, end), returning (ok . exp-val).
-  (def- parse-exp-digits ((s str) (pos i64) (end i64) (cnt i64) (acc i64)) -> (pair bool i64)
-    (if (fx>= pos end)
-      (cons (and (fx>= cnt 1) (fx<= cnt 3)) acc)
-      (let ((b (byte s pos)))
-        (if (and (fx>= b 48) (fx<= b 57) (fx< cnt 3))
-          (parse-exp-digits s (fx+ pos 1) end (fx+ cnt 1) (fx+ (fx* acc 10) (fx- b 48)))
-          (cons nil 0)))))
-
-  ;; Parsed decimal mantissa + exponent parts (non-clamped, used by both value & domain parsers).
-  (struct CubeParts
-    (neg bool)
-    (digits i32-vec)
-    (k i64)
-    (exp10 i64))
-
-  ;; Parses mantissa and optional exponent into CubeParts or Err; enforces digits on both sides of '.'.
-  (def- parse-mantissa ((s str) (pos i64) (end i64) (neg? bool) (seen-dot? bool) (seen-int? bool) (seen-frac? bool)
-                        (d !i32-vec) (k i64) (frac-seen i64)) -> (res/Result CubeParts str)
-    (if (fx>= pos end)
-      (if (or (not seen-int?) (and seen-dot? (not seen-frac?)))
-        (mf/media-err "media: invalid .cube float token")
-        (res/Ok (make-CubeParts neg? d k (fx- 0 frac-seen))))
-      (let ((b (byte s pos)))
-        (cond
-          ((and (fx>= b 48) (fx<= b 57))
-           (let ((dig (fx- b 48))
-                 (si (if seen-dot? seen-int? t))
-                 (sf (if seen-dot? t seen-frac?))
-                 (nf (if seen-dot? (fx+ frac-seen 1) frac-seen)))
-             (if (and (fx= k 0) (fx= dig 0))
-               (parse-mantissa s (fx+ pos 1) end neg? seen-dot? si sf d 0 nf)
-               (let (((d1 !i32-vec) (i32-vec-set d k dig)))
-                 (parse-mantissa s (fx+ pos 1) end neg? seen-dot? si sf d1 (fx+ k 1) nf)))))
-          ((and (fx= b 46) (not seen-dot?) seen-int?)
-           (parse-mantissa s (fx+ pos 1) end neg? t seen-int? nil d k frac-seen))
-          ((and (or (fx= b 101) (fx= b 69)) seen-int? (or (not seen-dot?) seen-frac?))
-           (let* ((ep0 (fx+ pos 1))
-                  (eneg? (and (fx< ep0 end) (fx= (byte s ep0) 45)))
-                  (ep1 (if (and (fx< ep0 end) (or (fx= (byte s ep0) 45) (fx= (byte s ep0) 43)))
-                         (fx+ ep0 1) ep0))
-                  (er (parse-exp-digits s ep1 end 0 0)))
-             (if (not (car er))
-               (mf/media-err "media: invalid .cube exponent")
-               (let ((lex-exp (if eneg? (fx- 0 (cdr er)) (cdr er))))
-                 (res/Ok (make-CubeParts neg? d k (fx- lex-exp frac-seen)))))))
-          (t (mf/media-err "media: invalid .cube float token"))))))
-
-  ;; Shared sign/length check and mantissa parse for both .cube value and domain tokens.
-  (def- parse-cube-parts ((s str) (start i64) (end i64) (bad-msg str)) -> (res/Result CubeParts str)
-    (let ((tlen (fx- end start)))
-      (if (or (fx<= tlen 0) (fx> tlen 32))
-        (mf/media-err "media: .cube token length out of 1..32")
-        (let* ((b0 (byte s start))
-               (neg? (fx= b0 45))
-               (p0 (if (or (fx= b0 45) (fx= b0 43)) (fx+ start 1) start)))
-          (if (fx>= p0 end)
-            (mf/media-err bad-msg)
-            (parse-mantissa s p0 end neg? nil nil nil (i32-vec-make 32 0) 0 0))))))
-
-  ;; Converts normalized decimal digits d[0..k-1] * 10^exp10 into exact half-even Q8 [0, 65280].
-  (def- finish-cube-float ((neg? bool) (d i32-vec) (k0 i64) (exp0 i64)) -> (res/Result i64 str)
-    (let* ((tr (trim-trail d k0 0))
-           (k (car tr))
-           (exp10 (fx+ exp0 (cdr tr))))
-      (cond
-        ((or neg? (fx= k 0)) (res/Ok 0))
-        (t
-         (let ((mag (fx+ (fx- k 1) exp10)))
-           (cond
-             ((fx<= mag -7) (res/Ok 0))
-             ((fx>= mag 0) (res/Ok 65280))
-             (t
-              (let* ((fdigs (fx- 0 exp10))
-                     (p (mul-digits-65280! d k (fx- k 1) (i32-vec-make 44 0) 0))
-                     (hi-slot (let ((h0 (fx+ k 5))) (if (fx> h0 43) 43 h0)))
-                     (q (extract-range p fdigs hi-slot 0))
-                     (top-f (if (fx> fdigs 0) (i32-vec-ref p (fx- fdigs 1)) 0))
-                     (tail-nz? (if (fx> fdigs 1) (any-nonzero? p 0 (fx- fdigs 2)) nil))
-                     (round-up? (or (fx> top-f 5)
-                                    (and (fx= top-f 5) tail-nz?)
-                                    (and (fx= top-f 5) (not tail-nz?) (fx= (fxand q 1) 1)))))
-                (res/Ok (clamp-q8 (if round-up? (fx+ q 1) q)))))))))))
-
-  ;; Parses one <= 32-char .cube numeric token s[start..end) into exact Q8 [0, 65280].
-  (def- parse-cube-token ((s str) (start i64) (end i64)) -> (res/Result i64 str)
-    (match (parse-cube-parts s start end "media: invalid .cube float token")
-      ((res/Err e) (mf/media-err e))
-      ((res/Ok cp)
-       (finish-cube-float (cubeparts-neg cp) (cubeparts-digits cp)
-                          (cubeparts-k cp) (cubeparts-exp10 cp)))))
-
-  ;; Checks whether one <= 32-char domain token equals exact mathematical 0 (want=0) or 1 (want=1), without clamping.
-  (def- check-domain-tok ((s str) (start i64) (end i64) (want i64)) -> (res/Result bool str)
-    (match (parse-cube-parts s start end "media: invalid .cube domain token")
-      ((res/Err e) (mf/media-err e))
-      ((res/Ok cp)
-       (let* ((is-neg (cubeparts-neg cp))
-              (d (cubeparts-digits cp))
-              (tr (trim-trail d (cubeparts-k cp) 0))
-              (k (car tr))
-              (exp10 (fx+ (cubeparts-exp10 cp) (cdr tr)))
-              (ok (if (fx= want 0)
-                    (fx= k 0)
-                    (and (not is-neg) (fx= k 1) (fx= (i32-vec-ref d 0) 1) (fx= exp10 0)))))
-         (if ok (res/Ok t) (mf/media-err "media: .cube only supports [0, 1] domain"))))))
-
-  ;; Parses positive integer token s[start..end) (returns -1 on invalid).
-  (def- parse-uint ((s str) (pos i64) (end i64) (acc i64)) -> i64
-    (if (fx>= pos end)
-      acc
-      (let ((b (byte s pos)))
-        (if (and (fx>= b 48) (fx<= b 57) (fx< acc 1000000))
-          (parse-uint s (fx+ pos 1) end (fx+ (fx* acc 10) (fx- b 48)))
-          -1))))
-
-  ;; Splits a 3-token line s[p0..le) into (values e0 p1 e1 p2 e2); returns e0=-1 unless exactly 3 tokens exist.
-  (def- split-3-toks ((s str) (p0 i64) (le i64)) -> (values i64 i64 i64 i64 i64)
-    (let* ((e0 (scan-tok-end s p0 le))
-           (p1 (skip-ws s e0 le))
-           (e1 (scan-tok-end s p1 le))
-           (p2 (skip-ws s e1 le))
-           (e2 (scan-tok-end s p2 le))
-           (p3 (skip-ws s e2 le)))
-      (if (or (fx>= p1 le) (fx>= p2 le) (fx< p3 le))
-        (values -1 0 0 0 0)
-        (values e0 p1 e1 p2 e2))))
-
-  ;; Parses three RGB tokens from one .cube data line into packed Q8 (vr | vg<<17 | vb<<34).
-  (def- parse-rgb-triple ((s str) (p0 i64) (le i64)) -> (res/Result i64 str)
-    (bind (e0 p1 e1 p2 e2) (split-3-toks s p0 le)
-      (if (fx< e0 0)
-        (mf/media-err "media: .cube data line must have exactly 3 values")
-        (match (parse-cube-token s p0 e0)
-          ((res/Err e) (mf/media-err e))
-          ((res/Ok vr)
-           (match (parse-cube-token s p1 e1)
-             ((res/Err e) (mf/media-err e))
-             ((res/Ok vg)
-              (match (parse-cube-token s p2 e2)
-                ((res/Err e) (mf/media-err e))
-                ((res/Ok vb) (res/Ok (fxor vr (fxor (fxshl vg 17) (fxshl vb 34)))))))))))))
-
-  ;; Validates DOMAIN_MIN (want=0) or DOMAIN_MAX (want=1) 3-token line using exact unclamped comparison.
-  (def- check-domain-line ((s str) (p0 i64) (le i64) (want i64)) -> (res/Result bool str)
-    (bind (e0 p1 e1 p2 e2) (split-3-toks s p0 le)
-      (if (fx< e0 0)
-        (mf/media-err "media: invalid .cube domain line")
-        (match (check-domain-tok s p0 e0 want)
-          ((res/Err e) (mf/media-err e))
-          ((res/Ok _)
-           (match (check-domain-tok s p1 e1 want)
-             ((res/Err e) (mf/media-err e))
-             ((res/Ok _) (check-domain-tok s p2 e2 want))))))))
-
-  ;; Zero-allocation keyword equality check on s[p0..e0).
-  (def- kw-eq? ((s str) (p0 i64) (e0 i64) (kw str)) -> bool
-    (and (fx= (fx- e0 p0) (len kw)) (string-eq-at s p0 kw)))
 
   ;; Line-by-line .cube parser loop.
   (def- parse-cube-loop ((s str) (pos i64) (slen i64) (plim mf/PipelineLimits)
@@ -455,26 +237,26 @@
         ((fx= n 0) (mf/media-err "media: .cube missing LUT_3D_SIZE"))
         ((not (fx= got tot)) (mf/media-err "media: .cube entry count mismatch"))
         (t (res/Ok (finish-lut n v))))
-      (let* ((le (find-lf s pos slen))
+      (let* ((le (cube/find-lf s pos slen))
              (next (if (fx< le slen) (fx+ le 1) slen))
-             (p0 (skip-ws s pos le)))
+             (p0 (cube/skip-ws s pos le)))
         (if (or (fx>= p0 le) (fx= (byte s p0) 35))
           (parse-cube-loop s next slen plim n tot got v)
-          (let ((e0 (scan-tok-end s p0 le)))
+          (let ((e0 (cube/scan-tok-end s p0 le)))
             (cond
-              ((kw-eq? s p0 e0 "TITLE") (parse-cube-loop s next slen plim n tot got v))
-              ((kw-eq? s p0 e0 "LUT_1D_SIZE") (mf/media-err "media: 1D .cube LUTs are not supported"))
-              ((or (kw-eq? s p0 e0 "DOMAIN_MIN") (kw-eq? s p0 e0 "DOMAIN_MAX"))
-               (match (check-domain-line s (skip-ws s e0 le) le (if (kw-eq? s p0 e0 "DOMAIN_MAX") 1 0))
+              ((cube/kw-eq? s p0 e0 "TITLE") (parse-cube-loop s next slen plim n tot got v))
+              ((cube/kw-eq? s p0 e0 "LUT_1D_SIZE") (mf/media-err "media: 1D .cube LUTs are not supported"))
+              ((or (cube/kw-eq? s p0 e0 "DOMAIN_MIN") (cube/kw-eq? s p0 e0 "DOMAIN_MAX"))
+               (match (cube/check-domain-line s (cube/skip-ws s e0 le) le (if (cube/kw-eq? s p0 e0 "DOMAIN_MAX") 1 0))
                  ((res/Err e) (mf/media-err e))
                  ((res/Ok _) (parse-cube-loop s next slen plim n tot got v))))
-              ((kw-eq? s p0 e0 "LUT_3D_SIZE")
+              ((cube/kw-eq? s p0 e0 "LUT_3D_SIZE")
                (if (not (fx= n 0))
                  (mf/media-err "media: duplicate LUT_3D_SIZE")
-                 (let* ((p1 (skip-ws s e0 le))
-                        (e1 (scan-tok-end s p1 le))
-                        (p2 (skip-ws s e1 le))
-                        (sz (if (and (fx< p1 e1) (fx>= p2 le)) (parse-uint s p1 e1 0) -1)))
+                 (let* ((p1 (cube/skip-ws s e0 le))
+                        (e1 (cube/scan-tok-end s p1 le))
+                        (p2 (cube/skip-ws s e1 le))
+                        (sz (if (and (fx< p1 e1) (fx>= p2 le)) (cube/parse-uint s p1 e1 0) -1)))
                    (cond
                      ((or (fx< sz 2) (fx> sz 65)) (mf/media-err "media: LUT_3D_SIZE must be in 2..65"))
                      (t
@@ -494,7 +276,7 @@
               ((fx= n 0) (mf/media-err "media: .cube data appeared before LUT_3D_SIZE"))
               ((fx>= got tot) (mf/media-err "media: .cube has too many data entries"))
               (t
-               (match (parse-rgb-triple s p0 le)
+               (match (cube/parse-rgb-triple s p0 le)
                  ((res/Err e) (mf/media-err e))
                  ((res/Ok pk)
                   (let* ((idx (fx* 3 got))

@@ -1,0 +1,60 @@
+;;; Allocation-free resize admission accounting.
+
+(module media_resize_budget
+  (export budget-costs)
+  (import media_frame :as mf)
+
+  ;; Conservative byte cost of one paired (idx + weight) i64-vec tap table of length n (n <= 33554432).
+  (def- cap-tap2 ((n i64)) -> i64
+    (fxshl (fx+ (fxand (fx+ (fxshl n 3) 63) -64) 64) 1))
+
+  ;; Computes charges after dimensions, band count, and tap counts have passed preflight.
+  ;; p-dst packs width-1 and height-1 in 20 bits each, then bands-1. p-taps packs the two
+  ;; tap counts in 26 bits each, then channels and the parallel flag. max-sh is at most 2^20.
+  (def budget-costs ((p-dst i64) (p-taps i64) (max-sh i64) (tot-sh i64)
+                     (plim mf/PipelineLimits)) -> (values (? str) i64 i64 i64 i64 i64 i64 i64)
+    (let* ((dst-w (fx+ (fxand p-dst 1048575) 1))
+           (dst-h (fx+ (fxand (fxshr p-dst 20) 1048575) 1))
+           (bands (fx+ (fxshr p-dst 40) 1))
+           (nx-taps (fxand p-taps 67108863))
+           (ny-taps (fxand (fxshr p-taps 26) 67108863))
+           (ch (fxand (fxshr p-taps 52) 7))
+           (par? (fx= (fxshr p-taps 55) 1))
+           (row-bytes (fx* dst-w ch))
+           (nbytes (fx* dst-h row-bytes))
+           (h-bytes (fxshl (fx* max-sh row-bytes) 2)))
+      (if (fx> h-bytes 268435456)
+        (values "media: resize intermediate exceeds 256 MiB single-vector limit" 0 0 0 0 0 0 0)
+        ;; Preflight caps the destination at 256 MiB, taps at 2^25 per axis, and bands at 2^20.
+        ;; These byte terms and all work terms except tot-sh * nx-taps fit a fixnum.
+        ;; Saturating totals would not change rejection: both limits are below their sentinels.
+        (let* ((b-taps (fx+ (fx+ (cap-tap2 nx-taps) (cap-tap2 ny-taps))
+                            (fx+ (cap-tap2 (fx+ dst-w 1)) (cap-tap2 (fx+ dst-h 1)))))
+               (b-band-h (fx+ (mf/cap-align h-bytes) 320))
+               (max-dh (fx/ (fx+ dst-h (fx- bands 1)) bands))
+               (b-band-out (mf/cap-align (fx* max-dh row-bytes)))
+               (b-band-meta (fx+ (mf/cap-align (fxshl bands 3)) (fx* 224 bands)))
+               (b-final (fx+ (mf/cap-align nbytes) (mf/media-frame-meta-bytes)))
+               (b-bands (cond
+                          (par? (fx+ b-band-meta (fx* bands (fx+ b-band-h (fx+ (fxshl b-band-out 1) 4194304)))))
+                          ((fx> bands 1) (fx+ b-band-h (fx+ b-band-meta (fx* bands b-band-out))))
+                          (t b-band-h)))
+               (wb (fx+ b-taps (fx+ b-bands b-final)))
+               (w-hpass (mf/sat-work-mul tot-sh nx-taps))
+               (w-vpass (fx* dst-w ny-taps))
+               (w-kern (fx* ch (fx+ w-hpass w-vpass)))
+               (band-work (fxshl bands 6))
+               (w-asm (if (fx> bands 1) (fx+ band-work nbytes) 0))
+               (w-pxf (if par? (fx+ band-work (fxshl nbytes 1)) 0))
+               (wk (fx+ (fx+ 64 (fxshl bands 3))
+                        (fx+ (fx+ nx-taps ny-taps) (fx+ w-kern (fx+ w-asm w-pxf)))))
+               (err
+                (cond
+                  ((and par? (fx>= b-band-out 1048576))
+                   "media: parallel band output exceeds 1 MiB transfer cap; use serial media_pipeline")
+                  ((fx> wb (mf/pipelinelimits-max-working-bytes plim))
+                   "media: resize working bytes exceed limit")
+                  ((fx> wk (mf/pipelinelimits-max-work plim))
+                   "media: resize work exceeds limit")
+                  (t nil))))
+          (values err b-taps b-band-h b-band-out b-band-meta b-final wb wk))))))
