@@ -1,0 +1,37 @@
+;;; tests/media/jpeg_enc/cases_fast_mods/etab_build.aln -- Valid and hostile flt=15 encoder tables and output buffers.
+
+(module jpeg_enc.cases_fast_mods.etab_build
+  (import jpeg_fdct :as fdct)
+  (export m1g-mk-hostile-etab m1g-mk-d0 m1g-clone-base-etab)
+
+  ;; Overwrites n 8-byte (code, len) entries in an R5 flt=15 ehuf64 table at byte offset base.
+  (def- m1g-fill-ehuf64! ((v !u8-vec) (base i64) (i i64) (n i64) (code i64) (nb i64)) -> !u8-vec
+    (if (fx>= i n)
+      v
+      (let* ((o (fx+ base (fxshl i 3)))
+             ((v1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 v o code) (fx+ o 4) nb)))
+        (m1g-fill-ehuf64! v1 base (fx+ i 1) n code nb))))
+
+  ;; Builds a valid 18432B flt=15 encoder table with hostile ehuf_dc64/ehuf_ac64 bit-lengths (within runtime caps).
+  (def m1g-mk-hostile-etab ((dc-c i64) (dc-n i64) (ac-c i64) (ac-n i64)) -> u8-vec
+    (let* ((zz (fdct/zz-to-nat-vec))
+           (qp (fdct/build-qpack (i64-vec-make 64 4) zz))
+           (base (fdct/build-r5-enc-tab-u8 qp qp 3 zz (u8-vec-make 4096 0)))
+           ((t0 !u8-vec) (u8-vec-copy (u8-vec-make 18432 0) 0 base 0 18432))
+           ((t1 !u8-vec) (m1g-fill-ehuf64! t0 1792 0 32 dc-c dc-n)))
+      (m1g-fill-ehuf64! t1 14336 0 512 ac-c ac-n)))
+
+  ;; Initializes a 4096B flt=15 output buffer prefilled with byte fill and entry bit-buffer state (bb, bc).
+  (def m1g-mk-d0 ((bb i64) (bc i64) (fill i64)) -> !u8-vec
+    (let* (((o0 !u8-vec) (u8-vec-make 4096 fill))
+           ((o1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 o0 0 64) 4 4096) 8 4096))
+           ((o2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 o1 12 bb) 16 0) 20 bc))
+           ((o3 !u8-vec) (u8-vec-set-u32 o2 24 0)))
+      (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 o3 28 2048) 32 2048) 36 2048)))
+
+  ;; Clones a valid baseline 18432B flt=15 encoder table for targeted single-entry hostile-etab mutation checks.
+  (def m1g-clone-base-etab () -> !u8-vec
+    (let* ((zz (fdct/zz-to-nat-vec))
+           (qp (fdct/build-qpack (i64-vec-make 64 4) zz))
+           (base (fdct/build-r5-enc-tab-u8 qp qp 3 zz (u8-vec-make 4096 0))))
+      (u8-vec-copy (u8-vec-make 18432 0) 0 base 0 18432))))

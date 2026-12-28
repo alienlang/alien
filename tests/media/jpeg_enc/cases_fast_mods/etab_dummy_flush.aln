@@ -1,0 +1,48 @@
+;;; tests/media/jpeg_enc/cases_fast_mods/etab_dummy_flush.aln -- Dummy-block flush parity against mode 1 and exact reference bits.
+
+(module jpeg_enc.cases_fast_mods.etab_dummy_flush
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_fast_mods.decoder_fixtures :only (w40-put-bits))
+  (import jpeg_enc.cases_fast_mods.etab_build :only (m1g-mk-hostile-etab m1g-mk-d0))
+  (export m1g-chk-dummy-trigger)
+
+  ;; Computes the exact MSB-first JPEG-stuffed reference bitstream for 6 all-zero blocks (4 Y + Cb + Cr).
+  (def- m1g-ref-6blks ((k i64) (acc str) (bb i64) (bc i64) (dc-c i64) (dc-n i64) (ac-c i64) (ac-n i64)) -> (values str i64 i64)
+    (if (fx>= k 6)
+      (values acc bb bc)
+      (bind ((s1 str) (b1 i64) (c1 i64)) (w40-put-bits acc bb bc dc-c dc-n)
+        (bind ((s2 str) (b2 i64) (c2 i64)) (w40-put-bits s1 b1 c1 ac-c ac-n)
+          (m1g-ref-6blks (fx+ k 1) s2 b2 c2 dc-c dc-n ac-c ac-n)))))
+
+  ;; Verifies that no byte in v[i..end) equals forbidden sentinel bad.
+  (def- m1g-chk-no-byte ((v u8-vec) (i i64) (end i64) (bad i64) (tag str)) -> i64
+    (if (fx>= i end)
+      0
+      (progn
+        (h/chk (not (fx= (u8-vec-ref v i) bad)) (cat tag " leaked byte=" (str bad) " at " (str i)))
+        (m1g-chk-no-byte v (fx+ i 1) end bad tag))))
+
+  ;; Verifies flt=15 mode=14 dummy-block flush parity against mode=1 and exact reference bits on hostile etab lengths.
+  (def m1g-chk-dummy-trigger ((bb i64) (bc i64) (fill i64) (no-byte i64) (dc-c i64) (dc-n i64) (ac-c i64) (ac-n i64) (want-done i64) (tag str)) -> i64
+    (let* ((raw (u8-vec-make 384 128))
+           (etab (m1g-mk-hostile-etab dc-c dc-n ac-c ac-n))
+           (o14 (u8-vec-png-unfilter-row 15 14 (m1g-mk-d0 bb bc fill) 16 raw 0 etab 0 1))
+           (o1 (u8-vec-png-unfilter-row 15 1 (m1g-mk-d0 bb bc fill) 16 raw 0 etab 0 1))
+           (d14 (u8-vec-u32-at o14 56))
+           (d1 (u8-vec-u32-at o1 56)))
+      (h/chk (and (fx= d14 want-done) (fx= d1 want-done)) (cat tag " done parity"))
+      (if (fx= d14 1)
+        (bind ((ref-s str) (ref-bb i64) (ref-bc i64)) (m1g-ref-6blks 0 "" bb bc dc-c dc-n ac-c ac-n)
+          (let* ((p14 (u8-vec-u32-at o14 0))
+                 (p1 (u8-vec-u32-at o1 0))
+                 (want-p (fx+ 64 (len ref-s)))
+                 (b14 (bytes-from-tvec o14 64 (fx- p14 64)))
+                 (b1 (bytes-from-tvec o1 64 (fx- p1 64))))
+            (h/chk (and (fx= (u8-vec-u32-at o14 24) 0) (fx= (u8-vec-u32-at o1 24) 0)) (cat tag " err==0"))
+            (h/chk (and (fx= p14 want-p) (fx= p1 want-p)) (cat tag " pos==" (str want-p) " got=" (str p14)))
+            (h/chk (and (fx= (u8-vec-u32-at o14 20) ref-bc) (fx= (u8-vec-u32-at o1 20) ref-bc)) (cat tag " bc"))
+            (h/chk (and (fx= (u8-vec-u32-at o14 12) ref-bb) (fx= (u8-vec-u32-at o1 12) ref-bb)
+                      (fx= (u8-vec-u32-at o14 16) 0) (fx= (u8-vec-u32-at o1 16) 0)) (cat tag " bb"))
+            (h/chk (and (equal b14 ref-s) (equal b1 ref-s)) (cat tag " bytes == mode1 == ref"))
+            (if (fx>= no-byte 0) (m1g-chk-no-byte o14 64 p14 no-byte tag) 0)))
+        0))))

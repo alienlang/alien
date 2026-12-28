@@ -1,0 +1,28 @@
+;;; tests/media/jpeg_enc/cases_color_mods/simd_widths.aln -- R4 SIMD color and FDCT parity across odd and unaligned widths.
+
+(module jpeg_enc.cases_color_mods.simd_widths
+  (import jpeg_fdct :as fdct)
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_color_mods.reference :only (ref-rgb-pair-y420 ref-rgb-row-ycc))
+  (import jpeg_enc.cases_color_mods.modes_and_fixtures :only (check-color-modes))
+  (export test-r4-simd-widths)
+
+  ;; Verifies R4 SIMD bit-exactness of jpeg_fdct and jpeg_color across odd/unaligned widths (1..1920) and heights 4 & 5.
+  (def test-r4-simd-widths ((ws (list i64))) -> i64
+    (if (null ws)
+      0
+      (let* ((w (car ws))
+             (pw (fxand (fx+ w 15) -16))
+             (cw-enc (fxshr pw 1))
+             (s0 (h/fill-rand-u8 (u8-vec-make (fx* w 3) 0) 0 (fx* w 3) (fx+ 7001 w)))
+             (s1 (h/fill-rand-u8 (u8-vec-make (fx* w 3) 0) 0 (fx* w 3) (fx+ 9001 w)))
+             (tot420 (fx+ (fxshl pw 1) (fxshl cw-enc 1)))
+             (got420 (fdct/rgb-pair-to-y420! s0 0 s1 0 w pw (u8-vec-make tot420 0) 0 pw (fxshl pw 1) (fx+ (fxshl pw 1) cw-enc)))
+             (want420 (ref-rgb-pair-y420 s0 s1 w pw (u8-vec-make tot420 0) 0 pw (fxshl pw 1) (fx+ (fxshl pw 1) cw-enc)))
+             (got444 (fdct/rgb-row-to-ycc! s0 0 w pw (u8-vec-make (fx* pw 3) 0) 0 pw (fxshl pw 1)))
+             (want444 (ref-rgb-row-ycc s0 w pw (u8-vec-make (fx* pw 3) 0) 0 pw (fxshl pw 1) 0)))
+        (h/chk (equal got420 want420) (cat "rgb-pair-to-y420! bit-exact mismatch at w=" (str w)))
+        (h/chk (equal got444 want444) (cat "rgb-row-to-ycc! bit-exact mismatch at w=" (str w)))
+        (check-color-modes w 4 w)
+        (check-color-modes w 5 (fx+ w 50000))
+        (test-r4-simd-widths (cdr ws))))))
