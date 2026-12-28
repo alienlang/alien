@@ -1,0 +1,793 @@
+;;; tests/ml/rt_aln/p1_core_ptx_test.aln -- Native test of core.ptx_module and core.kernel_launch without a GPU.
+;;;
+;;; The driver is a set of Alien callbacks, called through the same raw C function pointers as the real one. A
+;;; callback has no context argument, so each finds its record block through what it is passed: the module or
+;;; kernel handle is the address of the block, and a PTX image starts with "//REC <address>\n".
+;;;
+;;; Build and run from the repository root:
+;;;   build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/p1_core_ptx_test.aln --link-exe /tmp/p1_core_ptx_test && /tmp/p1_core_ptx_test
+
+(import core.ptx_module :as pm)
+(import core.kernel_launch :as kl)
+(import core.error :as e)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+
+;; A named check.
+(type Check (pair str bool))
+
+;; ---- record block: words 0..31 are counters and scripted answers, the rest holds captured bytes ----
+
+;; Word numbers of the block.
+(def- w-load-n () -> i64 0)
+(def- w-load-rc () -> i64 1)
+(def- w-load-h () -> i64 2)
+(def- w-fn-n () -> i64 3)
+(def- w-fn-rc () -> i64 4)
+(def- w-fn-h () -> i64 5)
+(def- w-unload-n () -> i64 6)
+(def- w-unload-rc () -> i64 7)
+(def- w-thunk-n () -> i64 8)
+(def- w-launch-n () -> i64 9)
+(def- w-launch-rc () -> i64 10)
+(def- w-nargs () -> i64 11)
+(def- w-image-len () -> i64 12)
+(def- w-params () -> i64 13)
+(def- w-extra () -> i64 14)
+(def- w-cfg () -> i64 15)
+;; First of the nine scalar arguments of cuLaunchKernel.
+(def- w-dims () -> i64 16)
+;; Byte offsets of the captured function name, CUlaunchConfig with its attribute, and argument buffer.
+(def- o-name () -> i64 256)
+(def- o-cfg () -> i64 512)
+(def- o-args () -> i64 1024)
+
+(def- rd ((rec int) (w i64)) -> i64 !ffi (ffi-read-i64 rec (fx* w 8)))
+(def- wr! ((rec int) (w i64) (v int)) -> nil !ffi (ffi-write-i64 rec (fx* w 8) v))
+(def- bump! ((rec int) (w i64)) -> nil !ffi (wr! rec w (fx+ (rd rec w) 1)))
+
+;; A block whose driver calls succeed and return handles that lead back to it.
+(def- rec-new () -> i64 !ffi
+  (let ((rec (c-calloc 1 8192)))
+    (wr! rec (w-load-h) rec)
+    (wr! rec (w-fn-h) rec)
+    rec))
+
+;; The value of decimal digits, or 0.
+(def- int-of ((digits str)) -> i64
+  (let ((v (s/parse-uint digits))) (if (fixnump v) v 0)))
+
+;; ---- driver callbacks ----
+
+;; cuModuleLoadDataEx. A nonzero option count or option pointer counts as invalid (CUresult 1).
+(def- cb-load ((out int) (image int) (n-opts i64) (opts int) (vals int)) -> i64 !ffi
+  (let* ((img (ffi-read-cstr image 65536))
+         (txt (if (stringp img) img ""))
+         (rec (int-of (sub txt 6 (string-find txt "\n" 0)))))
+    (bump! rec (w-load-n))
+    (wr! rec (w-image-len) (len txt))
+    (if (fx= (rd rec (w-load-h)) 0) nil (ffi-write-i64 out 0 (rd rec (w-load-h))))
+    (if (and (fx= n-opts 0) (= opts 0) (= vals 0)) (rd rec (w-load-rc)) 1)))
+
+;; cuModuleGetFunction.
+(def- cb-get-fn ((out int) (cu-mod int) (name int)) -> i64 !ffi
+  (let ((nm (ffi-read-cstr name 200)))
+    (bump! cu-mod (w-fn-n))
+    (ffi-write-bytes (+ cu-mod (o-name)) 200 (cat (if (stringp nm) nm "") "\n"))
+    (if (fx= (rd cu-mod (w-fn-h)) 0) nil (ffi-write-i64 out 0 (rd cu-mod (w-fn-h))))
+    (rd cu-mod (w-fn-rc))))
+
+;; cuModuleUnload.
+(def- cb-unload ((cu-mod int)) -> i64 !ffi
+  (bump! cu-mod (w-unload-n))
+  (rd cu-mod (w-unload-rc)))
+
+;; Captures params[n] and the n slots behind it, because the caller frees the buffer after the call.
+(def- capture-launch! ((rec int) (params int) (extra int)) -> i64 !ffi
+  (bump! rec (w-launch-n))
+  (wr! rec (w-params) params)
+  (wr! rec (w-extra) extra)
+  (c-memcpy (+ rec (o-args)) params (fx* 16 (rd rec (w-nargs))))
+  (rd rec (w-launch-rc)))
+
+;; cuLaunchKernel.
+(def- cb-launch ((kernel int) (gx int) (gy int) (gz int) (bx int) (by int) (bz int) (smem int) (stream int)
+                 (params int) (extra int)) -> i64 !ffi
+  (wr! kernel 16 gx) (wr! kernel 17 gy) (wr! kernel 18 gz)
+  (wr! kernel 19 bx) (wr! kernel 20 by) (wr! kernel 21 bz)
+  (wr! kernel 22 smem) (wr! kernel 23 stream)
+  (capture-launch! kernel params extra))
+
+;; cuLaunchKernelEx. Captures the 56-byte config and the 72-byte attribute that its attrs field points to.
+(def- cb-launch-ex ((cfg int) (kernel int) (params int) (extra int)) -> i64 !ffi
+  (wr! kernel (w-cfg) cfg)
+  (c-memcpy (+ kernel (o-cfg)) cfg 56)
+  (c-memcpy (+ kernel (fx+ (o-cfg) 56)) (ffi-read-ptr cfg 40) 72)
+  (capture-launch! kernel params extra))
+
+(def- load-fn () -> i64 !ffi
+  (ffi-callback cb-load ((o c-ptr) (i c-ptr) (n u32) (k c-ptr) (v c-ptr)) -> i32))
+(def- get-fn () -> i64 !ffi (ffi-callback cb-get-fn ((o c-ptr) (m c-ptr) (n c-ptr)) -> i32))
+(def- unload-fn () -> i64 !ffi (ffi-callback cb-unload ((m c-ptr)) -> i32))
+(def- launch-fn () -> i64 !ffi
+  (ffi-callback cb-launch ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32)
+                           (st c-ptr) (p c-ptr) (e c-ptr)) -> i32))
+(def- launch-ex-fn () -> i64 !ffi (ffi-callback cb-launch-ex ((c c-ptr) (f c-ptr) (p c-ptr) (e c-ptr)) -> i32))
+
+;; ---- helpers ----
+
+;; Handle of a success, or -1.
+(def- ok-of ((r (pair sym any))) -> i64 (if (e/rt-ok? r) (cdr r) -1))
+(def- err-has? ((r (pair sym any)) (needle str)) -> bool (s/contains (e/rt-err-msg r) needle))
+;; True when r failed with this wire code.
+(def- code? ((r (pair sym any)) (code str)) -> bool (equal (e/rt-err-code r) code))
+(def- step-ok ((p pm/PtxStep)) -> i64 (ok-of (pm/ptxstep-res p)))
+(def- step-err? ((p pm/PtxStep) (needle str)) -> bool (err-has? (pm/ptxstep-res p) needle))
+
+;; Modules and functions of the cache after a step.
+(def- sizes ((p pm/PtxStep)) -> (list i64)
+  (list (pm/ptx-cache-mod-count (pm/ptxstep-cache p)) (pm/ptx-cache-fn-count (pm/ptxstep-cache p))))
+
+;; Refused modules of the cache after a step.
+(def- orphans ((p pm/PtxStep)) -> i64 (pm/ptx-cache-orphan-count (pm/ptxstep-cache p)))
+
+;; PTX of p1_vec_add_f32(a, b, out, n): out[i] = a[i] + b[i] for i < n, with i = ctaid.x * ntid.x + tid.x.
+;; Threads at or past n do nothing, so a grid may cover more than n elements.
+(def- emit-p1-hello-add-ptx () -> str
+  (string-join
+    (list
+      ".version 7.8"
+      ".target sm_80"
+      ".address_size 64"
+      ""
+      ".visible .entry p1_vec_add_f32("
+      "    .param .u64 p_a,"
+      "    .param .u64 p_b,"
+      "    .param .u64 p_out,"
+      "    .param .u64 p_n"
+      ")"
+      "{"
+      "    .reg .pred %p<2>;"
+      "    .reg .b32 %r<4>;"
+      "    .reg .f32 %f<4>;"
+      "    .reg .b64 %rd<15>;"
+      "    ld.param.u64 %rd1, [p_a];"
+      "    ld.param.u64 %rd2, [p_b];"
+      "    ld.param.u64 %rd3, [p_out];"
+      "    ld.param.u64 %rd4, [p_n];"
+      "    mov.u32 %r1, %ctaid.x;"
+      "    mov.u32 %r2, %ntid.x;"
+      "    mov.u32 %r3, %tid.x;"
+      "    mul.wide.u32 %rd5, %r1, %r2;"
+      "    cvt.u64.u32 %rd6, %r3;"
+      "    add.s64 %rd7, %rd5, %rd6;"
+      "    setp.ge.s64 %p1, %rd7, %rd4;"
+      "    @%p1 bra L_done;"
+      "    cvta.to.global.u64 %rd8, %rd1;"
+      "    cvta.to.global.u64 %rd9, %rd2;"
+      "    cvta.to.global.u64 %rd10, %rd3;"
+      "    shl.b64 %rd11, %rd7, 2;"
+      "    add.s64 %rd12, %rd8, %rd11;"
+      "    add.s64 %rd13, %rd9, %rd11;"
+      "    add.s64 %rd14, %rd10, %rd11;"
+      "    ld.global.f32 %f1, [%rd12];"
+      "    ld.global.f32 %f2, [%rd13];"
+      "    add.rn.f32 %f3, %f1, %f2;"
+      "    st.global.f32 [%rd14], %f3;"
+      "L_done:"
+      "    ret;"
+      "}"
+      "")
+    "\n"))
+
+;; The image of a block: its address, then the hello kernel.
+(def- image-of ((rec i64)) -> str (cat "//REC " (str rec) "\n" (emit-p1-hello-add-ptx)))
+
+;; Loads the image of rec under key with driver entry point `load`, counting how often the thunk runs.
+(def- load-with! ((cache pm/PtxCache) (key str) (rec i64) (load i64)) -> pm/PtxStep !ffi
+  (pm/ptx-get-or-load! cache key (lambda () (progn (bump! rec (w-thunk-n)) (image-of rec))) load))
+(def- load! ((cache pm/PtxCache) (key str) (rec i64)) -> pm/PtxStep !ffi
+  (load-with! cache key rec (load-fn)))
+
+;; Resolves function name of the image of rec under key with driver entry point `lookup`.
+(def- find-with! ((cache pm/PtxCache) (key str) (rec i64) (name str) (lookup i64)) -> pm/PtxStep !ffi
+  (pm/ptx-get-fn! cache key (lambda () (progn (bump! rec (w-thunk-n)) (image-of rec))) name (load-fn) lookup))
+(def- find! ((cache pm/PtxCache) (key str) (rec i64) (name str)) -> pm/PtxStep !ffi
+  (find-with! cache key rec name (get-fn)))
+
+;; Lower-case hex of n bytes at p.
+(def- hex-at ((p i64) (n i64)) -> str !ffi
+  (hex-loop p 0 n nil))
+(def- hex-loop ((p i64) (i i64) (n i64) (acc (list str))) -> str !ffi
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (let ((b (ffi-read-u8 p i)))
+      (hex-loop p (fx+ i 1) n
+                (cons (cat (sub "0123456789abcdef" (fxshr b 4) (fx+ (fxshr b 4) 1))
+                           (sub "0123456789abcdef" (fxand b 15) (fx+ (fxand b 15) 1))) acc)))))
+
+;; Hex of a value below 2^60 as n little-endian bytes.
+(def- le-hex ((v i64) (n i64)) -> str
+  (le-hex-loop v n ""))
+(def- le-hex-loop ((v i64) (n i64) (acc str)) -> str
+  (if (fx<= n 0)
+    acc
+    (let ((hi (fxand (fxshr v 4) 15)) (lo (fxand v 15)))
+      (le-hex-loop (fxshr v 8) (fx- n 1)
+                   (cat acc (sub "0123456789abcdef" hi (fx+ hi 1)) (sub "0123456789abcdef" lo (fx+ lo 1)))))))
+
+;; Hex of the params[] of an n-argument buffer at base: entry i is base + 8n + 8i.
+(def- params-hex ((base i64) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (params-hex base (fx+ i 1) n (cat acc (le-hex (fx+ base (fx* 8 (fx+ n i))) 8)))))
+
+;; ---- module cache ----
+
+;; Hits, misses and the function cache.
+(def- cache-checks () -> (list Check) !ffi
+  (let* ((a (rec-new))
+         (b (rec-new))
+         (c0 (pm/ptx-cache-new))
+         (s1 (load! c0 "add" a))
+         (s2 (load! (pm/ptxstep-cache s1) "add" a))
+         (s3 (load! (pm/ptxstep-cache s2) "mul" b))
+         (s4 (find! (pm/ptxstep-cache s3) "add" a "p1_vec_add_f32"))
+         (s5 (find! (pm/ptxstep-cache s4) "add" a "p1_vec_add_f32"))
+         (s6 (find! (pm/ptxstep-cache s5) "add" a "other"))
+         (loads (list (rd a (w-load-n)) (rd a (w-thunk-n)) (rd b (w-load-n)) (rd b (w-thunk-n))))
+         (finds (rd a (w-fn-n)))
+         (name (ffi-read-str (fx+ a (o-name)) 6))
+         (image-len (rd a (w-image-len)))
+         (s7 (pm/ptx-unload-all! (pm/ptxstep-cache s6) (unload-fn)))
+         (unloads (list (rd a (w-unload-n)) (rd b (w-unload-n))))
+         (s8 (load! (pm/ptxstep-cache s7) "add" a))
+         (s9 (find! c0 "fresh" b "f"))
+         (out (list
+                (cons "cache: miss loads the module" (and (fx= (step-ok s1) a) (equal (sizes s1) '(1 0))))
+                (cons "cache: hit returns the same handle" (and (fx= (step-ok s2) a) (equal (sizes s2) '(1 0))))
+                (cons "cache: second key loads its own module" (and (fx= (step-ok s3) b) (equal (sizes s3) '(2 0))))
+                (cons "cache: function miss" (and (fx= (step-ok s4) a) (equal (sizes s4) '(2 1))))
+                (cons "cache: function hit" (and (fx= (step-ok s5) a) (equal (sizes s5) '(2 1))))
+                (cons "cache: second function of a module" (and (fx= (step-ok s6) a) (equal (sizes s6) '(2 2))))
+                (cons "cache: one load and one thunk run per module" (equal loads '(1 1 1 1)))
+                (cons "cache: one driver lookup per function" (fx= finds 2))
+                (cons "cache: function name reaches the driver" (equal name "other\n"))
+                (cons "cache: whole image reaches the driver" (fx= image-len (len (image-of a))))
+                (cons "unload: every module once" (and (fx= (step-ok s7) 2) (equal unloads '(1 1))))
+                (cons "unload: cache is empty" (equal (sizes s7) '(0 0)))
+                (cons "unload: next use loads again" (and (fx= (step-ok s8) a) (fx= (rd a (w-load-n)) 2)
+                                                         (fx= (rd a (w-thunk-n)) 2)))
+                (cons "cache: function lookup loads a missing module"
+                      (and (fx= (step-ok s9) b) (equal (sizes s9) '(1 1)))))))
+    (c-free a)
+    (c-free b)
+    out))
+
+;; A module that the driver refuses to unload leaves the cache, and every later unload tries it again until one succeeds.
+;; Here the driver gives the new module the handle of the refused one, which must not be unloaded twice.
+(def- unload-retry-checks () -> (list Check) !ffi
+  (let* ((a (rec-new))
+         (b (rec-new))
+         (s1 (find! (pm/ptx-cache-new) "a" a "f"))
+         (s2 (find! (pm/ptxstep-cache s1) "b" b "f"))
+         (_1 (wr! a (w-unload-rc) 201))
+         (u1 (pm/ptx-unload-all! (pm/ptxstep-cache s2) (unload-fn)))
+         (n1 (list (rd a (w-unload-n)) (rd b (w-unload-n))))
+         (u2 (pm/ptx-unload-all! (pm/ptxstep-cache u1) (unload-fn)))
+         (n2 (list (rd a (w-unload-n)) (rd b (w-unload-n))))
+         (again (find! (pm/ptxstep-cache u2) "a" a "f"))
+         (calls (list (rd a (w-load-n)) (rd a (w-fn-n))))
+         (_2 (wr! a (w-unload-rc) 0))
+         (u3 (pm/ptx-unload-all! (pm/ptxstep-cache again) (unload-fn)))
+         (n3 (list (rd a (w-unload-n)) (rd b (w-unload-n))))
+         (u4 (pm/ptx-unload-all! (pm/ptxstep-cache u3) (unload-fn)))
+         (out (list
+                (cons "unload error: only the refused module stays, as an orphan"
+                      (and (step-err? u1 "cuModuleUnload failed for a: CUresult 201") (equal (sizes u1) '(0 0)) (fx= (orphans u1) 1)
+                           (equal n1 '(1 1))))
+                (cons "unload error: a second refusal is reported too"
+                      (and (step-err? u2 "CUresult 201") (equal (sizes u2) '(0 0)) (fx= (orphans u2) 1) (equal n2 '(2 1))))
+                (cons "unload error: the next use loads again, and a handle that comes back is no orphan"
+                      (and (fx= (step-ok again) a) (equal (sizes again) '(1 1)) (equal calls '(2 2)) (fx= (orphans again) 0)))
+                (cons "unload error: the next success counts the module and empties the cache"
+                      (and (fx= (step-ok u3) 1) (equal (sizes u3) '(0 0)) (fx= (orphans u3) 0) (equal n3 '(3 1))))
+                (cons "unload error: nothing is left after that" (and (fx= (step-ok u4) 0) (fx= (rd a (w-unload-n)) 3))))))
+    (c-free a)
+    (c-free b)
+    out))
+
+;; After a refused unload (CUresult 201) a lookup of the same key must load a new module and never return the refused
+;; handle old. Only ptx-unload-all! still sees old. img is the image that both loads read.
+(def- orphan-checks () -> (list Check) !ffi
+  (let* ((img (rec-new))
+         (old (rec-new))
+         (new (rec-new))
+         (_1 (wr! img (w-load-h) old))
+         (_2 (wr! old (w-unload-rc) 201))
+         (s1 (find! (pm/ptx-cache-new) "m" img "f"))
+         (u1 (pm/ptx-unload-all! (pm/ptxstep-cache s1) (unload-fn)))
+         (_3 (wr! img (w-load-h) new))
+         (s2 (load! (pm/ptxstep-cache u1) "m" img))
+         (s3 (find! (pm/ptxstep-cache s2) "m" img "f"))
+         (s4 (load! (pm/ptxstep-cache s3) "m" img))
+         (calls (list (rd img (w-load-n)) (rd img (w-thunk-n)) (rd old (w-fn-n)) (rd new (w-fn-n))))
+         (u-none (pm/ptx-unload-all! (pm/ptxstep-cache u1) 0))
+         (u2 (pm/ptx-unload-all! (pm/ptxstep-cache s4) (unload-fn)))
+         (n2 (list (rd old (w-unload-n)) (rd new (w-unload-n))))
+         (_4 (wr! old (w-unload-rc) 0))
+         (u3 (pm/ptx-unload-all! (pm/ptxstep-cache u2) (unload-fn)))
+         (n3 (list (rd old (w-unload-n)) (rd new (w-unload-n))))
+         (out (list
+                (cons "orphan: a refused module leaves the lookup map and is kept for cleanup"
+                      (and (fx= (step-ok s1) old) (step-err? u1 "cuModuleUnload failed for m: CUresult 201")
+                           (equal (sizes u1) '(0 0)) (fx= (orphans u1) 1)))
+                (cons "orphan: the next lookup loads a new module, not the refused handle"
+                      (and (fx= (step-ok s2) new) (not (fx= (step-ok s2) old)) (equal (sizes s2) '(1 0)) (fx= (orphans s2) 1)))
+                (cons "orphan: later lookups use the new module and keep the orphan"
+                      (and (fx= (step-ok s3) new) (fx= (step-ok s4) new) (equal (sizes s4) '(1 1)) (fx= (orphans s4) 1)
+                           (equal calls '(2 2 1 1))))
+                (cons "orphan: kept when cuModuleUnload is not resolved"
+                      (and (step-err? u-none "not resolved") (fx= (orphans u-none) 1)))
+                (cons "orphan: the next unload tries it again beside the new module"
+                      (and (step-err? u2 "CUresult 201") (equal (sizes u2) '(0 0)) (fx= (orphans u2) 1) (equal n2 '(2 1))))
+                (cons "orphan: gone once the driver unloads it"
+                      (and (fx= (step-ok u3) 1) (equal (sizes u3) '(0 0)) (fx= (orphans u3) 0) (equal n3 '(3 1)))))))
+    (c-free img)
+    (c-free old)
+    (c-free new)
+    out))
+
+
+;; One gone-handle scenario for one bad result code. Session A loads a module whose handle is the block b, and the driver
+;; refuses to unload it with code. The error is reported, but the handle is not kept, so no retry can unload it again.
+;; Session B then loads a module in the same context and gets the same handle b. Retrying A's cleanup unloads nothing,
+;; and B's function lookup still succeeds on the live module.
+(def- gone-one! ((code i64)) -> (list bool) !ffi
+  (let* ((a (rec-new))
+         (b (rec-new))
+         (_1 (wr! a (w-load-h) b))
+         (_2 (wr! b (w-unload-rc) code))
+         (s1 (load! (pm/ptx-cache-new) "m" a))
+         (u1 (pm/ptx-unload-all! (pm/ptxstep-cache s1) (unload-fn)))
+         (s2 (load! (pm/ptx-cache-new) "m" b))
+         (u2 (pm/ptx-unload-all! (pm/ptxstep-cache u1) (unload-fn)))
+         (n-unloads (rd b (w-unload-n)))
+         (s3 (find! (pm/ptxstep-cache s2) "m" b "f"))
+         (n-after-find (rd b (w-unload-n)))
+         (passed (and (fx= (step-ok s1) b) (step-err? u1 (cat "CUresult " (str code))) (fx= (orphans u1) 0)
+                      (fx= (step-ok s2) b) (fx= (step-ok u2) 0)))
+         (not-called (and (fx= n-unloads 1) (fx= n-after-find 1)))
+         (lookup-ok (fx= (step-ok s3) b)))
+    (c-free a)
+    (c-free b)
+    (list passed not-called lookup-ok)))
+
+;; CUresult 3, 4, 400 and 709 each prove a module handle gone, so none of them may keep the handle as an orphan.
+(def- gone-checks () -> (list Check) !ffi
+  (list
+    (cons "gone handles: 3 is reported and not kept" (equal (gone-one! 3) '(t t t)))
+    (cons "gone handles: 4 is reported and not kept" (equal (gone-one! 4) '(t t t)))
+    (cons "gone handles: 400 is reported and not kept, so the reused handle stays live" (equal (gone-one! 400) '(t t t)))
+    (cons "gone handles: 709 is reported and not kept" (equal (gone-one! 709) '(t t t)))))
+
+;; Makes n record blocks.
+(def- make-recs ((n i64)) -> (list i64) !ffi
+  (make-recs-loop n nil))
+;; Fold step that conses one new block onto rest.
+(def- make-recs-loop ((n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx<= n 0) acc (make-recs-loop (fx- n 1) (cons (rec-new) acc))))
+
+;; Sets the unload result of every record in recs to rc.
+(def- set-unloads! ((recs (list i64)) (rc i64)) -> nil !ffi
+  (if (null recs) nil (progn (wr! (car recs) (w-unload-rc) rc) (set-unloads! (cdr recs) rc))))
+
+;; Loads key "k<i>" from the image of record i, for i from lo to hi, threading the cache. The record images start with
+;; "//REC <address>", and each record returns its own address, so key k0 holds the first record, and so on.
+(def- load-range! ((recs (list i64)) (lo i64) (hi i64) (cache pm/PtxCache)) -> pm/PtxCache !ffi
+  (if (fx> lo hi)
+    cache
+    (load-range! recs (fx+ lo 1) hi (pm/ptxstep-cache (load! cache (cat "k" (str lo)) (nth lo recs))))))
+
+;; Looks every key of recs up again, requiring its recorded handle, for i from lo to hi.
+(def- range-ok? ((recs (list i64)) (lo i64) (hi i64) (cache pm/PtxCache)) -> bool !ffi
+  (if (fx> lo hi)
+    t
+    (and (fx= (step-ok (load! cache (cat "k" (str lo)) (nth lo recs))) (nth lo recs))
+         (range-ok? recs (fx+ lo 1) hi (pm/ptxstep-cache (load! cache (cat "k" (str lo)) (nth lo recs)))))))
+
+;; Frees every record.
+(def- free-recs! ((recs (list i64))) -> nil !ffi
+  (if (null recs) nil (progn (c-free (car recs)) (free-recs! (cdr recs)))))
+
+;; Many orphans: 220 modules are refused with CUresult 201, so they stay as 220 orphans, and each handle is kept
+;; separate. Reloading each key with the same record hands the orphan handle back to a live module, and each load
+;; drops exactly one orphan by handle, so the last load empties the orphan map while every lookup returns its own
+;; record. Loads do not scan all orphans: each one deletes one key from the handle map.
+(def- many-orphan-checks () -> (list Check) !ffi
+  (let* ((recs (make-recs 220))
+         (cache (load-range! recs 0 219 (pm/ptx-cache-new)))
+         (_1 (set-unloads! recs 201))
+         (u1 (pm/ptx-unload-all! cache (unload-fn)))
+         (cache2 (load-range! recs 0 219 (pm/ptxstep-cache u1)))
+         (ok (range-ok? recs 0 219 cache2))
+         (out (list
+                (cons "many orphans: 220 refused modules stay as 220 orphans"
+                      (and (step-err? u1 "CUresult 201") (fx= (orphans u1) 220)))
+                (cons "many orphans: reloading each handle drops one orphan, so the map ends empty"
+                      (and (fx= (pm/ptx-cache-orphan-count cache2) 0) (fx= (pm/ptx-cache-mod-count cache2) 220)))
+                (cons "many orphans: every lookup returns its own module" ok))))
+    (free-recs! recs)
+    out))
+
+;; Driver errors, NULL handles and bad arguments.
+(def- cache-error-checks () -> (list Check) !ffi
+  (let* ((a (rec-new))
+         (c0 (pm/ptx-cache-new))
+         (_1 (wr! a (w-load-h) 0))
+         (null-mod (load! c0 "m" a))
+         (_2 (wr! a (w-load-rc) 218))
+         (_3 (wr! a (w-load-h) a))
+         (bad-mod (load! c0 "m" a))
+         (_4 (wr! a (w-load-rc) 0))
+         (retry (load! (pm/ptxstep-cache bad-mod) "m" a))
+         (tries (list (rd a (w-load-n)) (rd a (w-thunk-n))))
+         (_5 (wr! a (w-fn-h) 0))
+         (null-fn (find! c0 "m" a "f"))
+         (_6 (wr! a (w-fn-h) a))
+         (_7 (wr! a (w-fn-rc) 500))
+         (bad-fn (find! (pm/ptxstep-cache null-fn) "m" a "f"))
+         (_8 (wr! a (w-unload-rc) 201))
+         (u-bad (pm/ptx-unload-all! (pm/ptxstep-cache bad-fn) (unload-fn)))
+         (u-none (pm/ptx-unload-all! (pm/ptxstep-cache retry) 0))
+         (u-empty (pm/ptx-unload-all! c0 0))
+         (n-thunk (rd a (w-thunk-n)))
+         (no-load (load-with! c0 "m" a 0))
+         (no-get (find-with! c0 "m" a "f" 0))
+         (no-key (load! c0 "" a))
+         (colon (find! c0 "m" a "a:f"))
+         (no-name (find! c0 "m" a ""))
+         (n-thunk2 (rd a (w-thunk-n)))
+         (empty (pm/ptx-get-or-load! c0 "m" (lambda () "") (load-fn)))
+         (nul (pm/ptx-get-or-load! c0 "m" (lambda () (cat (image-of a) (ffi-read-str (fx+ a 8000) 1))) (load-fn)))
+         (_9 (wr! a (w-load-rc) 2))
+         (oom (load! c0 "m" a))
+         (_10 (wr! a (w-load-rc) 0))
+         (out (list
+                (cons "wire codes of module errors"
+                      (and (code? (pm/ptxstep-res bad-mod) "ERR_CUDA") (code? (pm/ptxstep-res null-mod) "ERR_CUDA")
+                           (code? (pm/ptxstep-res bad-fn) "ERR_CUDA") (code? (pm/ptxstep-res u-bad) "ERR_CUDA")
+                           (code? (pm/ptxstep-res oom) "ERR_OOM") (code? (pm/ptxstep-res no-load) "ERR_NO_CUDA")
+                           (code? (pm/ptxstep-res no-get) "ERR_NO_CUDA") (code? (pm/ptxstep-res u-none) "ERR_NO_CUDA")
+                           (code? (pm/ptxstep-res no-key) "ERR_INVALID_ARG") (code? (pm/ptxstep-res colon) "ERR_INVALID_ARG")
+                           (code? (pm/ptxstep-res empty) "ERR_INVALID_ARG") (code? (pm/ptxstep-res nul) "ERR_INVALID_ARG")))
+                (cons "null module: rejected although the driver returns 0"
+                      (and (step-err? null-mod "NULL") (equal (sizes null-mod) '(0 0))))
+                (cons "load error: reported and not cached"
+                      (and (step-err? bad-mod "CUresult 218") (equal (sizes bad-mod) '(0 0))))
+                (cons "load error: the next call tries again" (and (fx= (step-ok retry) a) (equal tries '(3 3))))
+                (cons "null function: rejected, and its loaded module stays cached"
+                      (and (step-err? null-fn "NULL") (equal (sizes null-fn) '(1 0))))
+                (cons "function error: reported and not cached"
+                      (and (step-err? bad-fn "CUresult 500") (equal (sizes bad-fn) '(1 0))))
+                (cons "unload error: reported, and the module becomes an orphan"
+                      (and (step-err? u-bad "CUresult 201") (equal (sizes u-bad) '(0 0)) (fx= (orphans u-bad) 1)))
+                (cons "unload without a driver keeps the cache"
+                      (and (step-err? u-none "not resolved") (equal (sizes u-none) '(1 0))))
+                (cons "unload of an empty cache" (fx= (step-ok u-empty) 0))
+                (cons "unresolved driver entry points"
+                      (and (step-err? no-load "not resolved") (step-err? no-get "not resolved")))
+                (cons "bad module key and function names"
+                      (and (step-err? no-key "empty module key") (step-err? colon "invalid function name")
+                           (step-err? no-name "invalid function name")))
+                (cons "rejected calls never run the thunk" (fx= n-thunk n-thunk2))
+                (cons "empty PTX and PTX with a NUL byte"
+                      (and (step-err? empty "empty PTX") (step-err? nul "NUL byte"))))))
+    (c-free a)
+    out))
+
+;; ---- argument marshaling ----
+
+;; One argument, its slot bytes in hex.
+(def- slot-cases () -> (list (pair any str))
+  (list
+    (cons (list 'ptr 18364758544493064720) "1032547698badcfe")
+    (cons (list 'ptr 0) "0000000000000000")
+    (cons (list 'i32 -2) "feffffff00000000")
+    (cons (list 'i32 -2147483648) "0000008000000000")
+    (cons (list 'i32 2147483647) "ffffff7f00000000")
+    (cons (list 'u32 4294967295) "ffffffff00000000")
+    (cons (list 'u32 305419896) "7856341200000000")
+    (cons (list 'i64 -2) "feffffffffffffff")
+    (cons (list 'i64 -9223372036854775808) "0000000000000080")
+    (cons (list 'i64 9223372036854775807) "ffffffffffffff7f")
+    (cons (list 'u64 18446744073709551615) "ffffffffffffffff")
+    (cons (list 'u64 81985529216486895) "efcdab8967452301")
+    (cons (list 'f32 1.5) "0000c03f00000000")
+    (cons (list 'f32 0.1) "cdcccc3d00000000")
+    (cons (list 'f32 -0.0) "0000008000000000")
+    (cons (list 'f64 -2.25) "00000000000002c0")
+    (cons (list 'f64 0.1) "9a9999999999b93f")))
+
+;; The arguments of all cases, and their slots one after the other.
+(def- specs-of ((cases (list (pair any str)))) -> (list any)
+  (if (null cases) nil (cons (car (car cases)) (specs-of (cdr cases)))))
+(def- slots-of ((cases (list (pair any str)))) -> str
+  (if (null cases) "" (cat (cdr (car cases)) (slots-of (cdr cases)))))
+
+;; Frees a block of size bytes full of 0xff, which the next malloc of that size gets back from glibc.
+(def- dirty-heap! ((size i64)) -> nil !ffi
+  (let ((p (c-calloc 1 size)))
+    (c-memset p 255 size)
+    (c-free p)))
+
+;; Marshals specs and returns whether the whole buffer, params[] and slots, has exactly the expected bytes.
+(def- marshal-exact? ((specs (list any)) (slots str)) -> bool !ffi
+  (dirty-heap! (fx+ 8 (fx* 16 (length specs))))
+  (let ((n (length specs))
+        (buf (ok-of (kl/launch-marshal-args specs))))
+    (if (fx<= buf 0)
+      nil
+      (let ((got (hex-at buf (fx* 16 n)))
+            (want (cat (params-hex buf 0 n "") slots)))
+        (kl/launch-free-args! buf)
+        (and (equal got want) (fx= (fxand buf 7) 0))))))
+
+(def- slot-checks ((cases (list (pair any str))) (acc (list Check))) -> (list Check) !ffi
+  (if (null cases)
+    (reverse acc)
+    (let ((c (car cases)))
+      (slot-checks (cdr cases)
+                   (cons (cons (cat "slot bytes: " (format-sexp (car c))) (marshal-exact? (list (car c)) (cdr c))) acc)))))
+
+(def- marshal-checks () -> (list Check) !ffi
+  (let ((cases (slot-cases)))
+    (append
+      (slot-checks cases nil)
+      (list
+        (cons "marshal: all types in one buffer, byte for byte"
+              (marshal-exact? (specs-of cases) (slots-of cases)))
+        (cons "marshal: no arguments"
+              (let ((buf (ok-of (kl/launch-marshal-args nil))))
+                (if (fx> buf 0) (progn (kl/launch-free-args! buf) t) nil)))))))
+
+;; Specs that must be refused.
+(def- bad-specs () -> (list any)
+  (list
+    (list 'ptr -1) (list 'ptr 18446744073709551616) (list 'ptr 1.0)
+    (list 'i32 2147483648) (list 'i32 -2147483649) (list 'i32 1.0)
+    (list 'u32 -1) (list 'u32 4294967296)
+    (list 'i64 9223372036854775808) (list 'i64 -9223372036854775809)
+    (list 'u64 -1) (list 'u64 18446744073709551616)
+    (list 'f32 1) (list 'f64 1) (list 'f64 "1") (list 'i32 nil)
+    (list 'f16 1.0) (list 'i32) (list 'i32 1 2) (list "i32" 1) (cons 'i32 1) 'i32 7 nil))
+
+(def- all-refused? ((specs (list any))) -> bool !ffi
+  (or (null specs)
+      (and (err-has? (kl/launch-marshal-args (list (list 'i32 1) (car specs))) "kernel argument 1:")
+           (all-refused? (cdr specs)))))
+
+;; ---- launches ----
+
+;; Dimensions gx gy gz bx by bz smem at the limits.
+(def- good-dims () -> (list (list i64))
+  '((1 1 1 1 1 1 0) (2147483647 65535 65535 1024 1 1 4294967295) (1 1 1 1 1024 1 0) (1 1 1 32 8 4 0) (1 1 1 1 1 1024 0)))
+;; Dimensions one step past a limit, and block sizes whose product would overflow.
+(def- bad-dims () -> (list (list i64))
+  '((0 1 1 1 1 1 0) (1 0 1 1 1 1 0) (1 1 0 1 1 1 0) (-1 1 1 1 1 1 0)
+    (2147483648 1 1 1 1 1 0) (1 65536 1 1 1 1 0) (1 1 65536 1 1 1 0)
+    (1 1 1 0 1 1 0) (1 1 1 1 0 1 0) (1 1 1 1 1 0 0) (1 1 1 -1 -1 1 0)
+    (1 1 1 1025 1 1 0) (1 1 1 1 1025 1 0) (1 1 1 1 1 1025 0) (1 1 1 33 32 1 0) (1 1 1 2 2 257 0)
+    (1 1 1 1073741824 1073741824 1 0) (1 1 1 1 1 1 -1) (1 1 1 1 1 1 4294967296)))
+
+(def- launch-dims! ((rec i64) (d (list i64))) -> (pair sym any) !ffi
+  (kl/launch-ptx! (launch-fn) rec (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d) (nth 4 d) (nth 5 d) (nth 6 d) 0 nil))
+
+;; The nine arguments that the driver saw must be d and stream 0.
+(def- dims-accepted? ((rec i64) (ds (list (list i64)))) -> bool !ffi
+  (or (null ds)
+      (and (fx= (ok-of (launch-dims! rec (car ds))) 0)
+           (equal (words rec 16 24 nil) (append (car ds) (list 0)))
+           (dims-accepted? rec (cdr ds)))))
+(def- words ((rec i64) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i n) (reverse acc) (words rec (fx+ i 1) n (cons (rd rec i) acc))))
+
+(def- dims-refused? ((rec i64) (ds (list (list i64)))) -> bool !ffi
+  (or (null ds)
+      (and (err-has? (launch-dims! rec (car ds)) "kernel launch:") (dims-refused? rec (cdr ds)))))
+
+(def- launch-checks () -> (list Check) !ffi
+  (let* ((rec (rec-new))
+         (specs (specs-of (slot-cases)))
+         (n (length specs))
+         (_1 (wr! rec (w-nargs) n))
+         (r1 (kl/launch-ptx! (launch-fn) rec 3 4 5 6 7 8 9 77 specs))
+         (seen (words rec 16 24 nil))
+         (extra (rd rec (w-extra)))
+         (args (hex-at (fx+ rec (o-args)) (fx* 16 n)))
+         (want (cat (params-hex (rd rec (w-params)) 0 n "") (slots-of (slot-cases))))
+         (_2 (wr! rec (w-launch-rc) 700))
+         (r2 (kl/launch-ptx! (launch-fn) rec 1 1 1 1 1 1 0 0 specs))
+         (_3 (wr! rec (w-launch-rc) 0))
+         (_4 (wr! rec (w-nargs) 0))
+         (good (dims-accepted? rec (good-dims)))
+         (n-before (rd rec (w-launch-n)))
+         (bad (dims-refused? rec (bad-dims)))
+         (no-fn (kl/launch-ptx! 0 rec 1 1 1 1 1 1 0 0 nil))
+         (no-kernel (kl/launch-ptx! (launch-fn) 0 1 1 1 1 1 1 0 0 nil))
+         (bad-stream (kl/launch-ptx! (launch-fn) rec 1 1 1 1 1 1 0 -1 nil))
+         (bad-arg (kl/launch-ptx! (launch-fn) rec 1 1 1 1 1 1 0 0 (list (list 'u32 -1))))
+         (n-after (rd rec (w-launch-n)))
+         (out (list
+                (cons "launch: dimensions, shared memory and stream reach the driver"
+                      (and (fx= (ok-of r1) 0) (equal seen '(3 4 5 6 7 8 9 77)) (fx= extra 0)))
+                (cons "launch: the driver reads exact params[] and values" (equal args want))
+                (cons "launch: driver error is reported" (err-has? r2 "cuLaunchKernel failed: CUresult 700"))
+                (cons "launch: dimensions at the limits" good)
+                (cons "launch: dimensions past the limits" bad)
+                (cons "launch: bad handles and arguments"
+                      (and (err-has? no-fn "not resolved") (err-has? no-kernel "NULL function")
+                           (err-has? bad-stream "stream") (err-has? bad-arg "kernel argument 0:")))
+                (cons "launch: wire codes"
+                      (and (code? r2 "ERR_CUDA") (code? no-fn "ERR_NO_CUDA") (code? no-kernel "ERR_INVALID_ARG")
+                           (code? bad-stream "ERR_INVALID_ARG") (code? bad-arg "ERR_INVALID_ARG")))
+                (cons "launch: refused launches never reach the driver" (fx= n-before n-after))
+                (cons "marshal: bad tags and values are refused" (all-refused? (bad-specs))))))
+    (c-free rec)
+    out))
+
+(def- cluster! ((rec i64) (gx i64) (gy i64) (gz i64) (cx i64) (cy i64) (cz i64)) -> (pair sym any) !ffi
+  (dirty-heap! 168)
+  (kl/launch-ptx-cluster! (launch-ex-fn) rec gx gy gz 5 6 7 4294967295 77 cx cy cz (list (list 'i32 -2) (list 'f32 1.5))))
+
+(def- cluster-checks () -> (list Check) !ffi
+  (let* ((rec (rec-new))
+         (_1 (wr! rec (w-nargs) 2))
+         (r1 (cluster! rec 8 6 4 2 3 1))
+         (cfg (rd rec (w-cfg)))
+         (params (rd rec (w-params)))
+         (got (hex-at (fx+ rec (o-cfg)) 128))
+         (want (cat (le-hex 8 4) (le-hex 6 4) (le-hex 4 4) (le-hex 5 4) (le-hex 6 4) (le-hex 7 4) "ffffffff" (le-hex 0 4)
+                    (le-hex 77 8) (le-hex (fx+ cfg 56) 8) (le-hex 1 4) (le-hex 0 4)
+                    (le-hex 4 8) (le-hex 2 4) (le-hex 3 4) (le-hex 1 4) (le-hex 0 26) (le-hex 0 26)))
+         (args (hex-at (fx+ rec (o-args)) 32))
+         (_2 (wr! rec (w-launch-rc) 1))
+         (r2 (cluster! rec 8 6 4 1 1 1))
+         (n-before (rd rec (w-launch-n)))
+         (zeros (list (cluster! rec 8 6 4 0 1 1) (cluster! rec 8 6 4 1 0 1) (cluster! rec 8 6 4 1 1 0)))
+         (uneven (list (cluster! rec 8 6 4 3 1 1) (cluster! rec 8 6 4 1 4 1) (cluster! rec 8 6 4 1 1 3)))
+         (bad-grid (cluster! rec 8 65536 4 1 1 1))
+         (no-fn (kl/launch-ptx-cluster! 0 rec 1 1 1 1 1 1 0 0 1 1 1 nil))
+         (n-after (rd rec (w-launch-n)))
+         (out (list
+                (cons "cluster: config and attribute, byte for byte" (and (fx= (ok-of r1) 0) (equal got want)))
+                (cons "cluster: arguments, byte for byte"
+                      (and (equal args (cat (params-hex params 0 2 "") "feffffff000000000000c03f00000000"))
+                           (fx= (rd rec (w-extra)) 0)))
+                (cons "cluster: driver error is reported" (err-has? r2 "cuLaunchKernelEx failed: CUresult 1"))
+                (cons "cluster: dimensions below 1" (all-err? zeros "at least 1"))
+                (cons "cluster: dimensions that do not divide the grid"
+                      (all-err? uneven "divide the grid"))
+                (cons "cluster: bad grid and missing driver"
+                      (and (err-has? bad-grid "grid exceeds") (err-has? no-fn "not resolved")))
+                (cons "cluster: wire codes"
+                      (and (code? r2 "ERR_CUDA") (code? no-fn "ERR_NO_CUDA") (code? bad-grid "ERR_INVALID_ARG")))
+                (cons "cluster: refused launches never reach the driver" (fx= n-before n-after)))))
+    (c-free rec)
+    out))
+(def- all-err? ((rs (list (pair sym any))) (needle str)) -> bool
+  (or (null rs) (and (err-has? (car rs) needle) (all-err? (cdr rs) needle))))
+
+;; ---- leaks ----
+
+;; Resident memory in KiB, or -1.
+(def- rss-kb () -> i64 (!fs-ro)
+  (let* ((st (read-file "/proc/self/status"))
+         (i (string-find st "VmRSS:" 0))
+         (e (if (fx< i 0) i (string-find st " kB" i))))
+    (if (fx< e 0) -1 (int-of (s/trim (sub st (fx+ i 6) e))))))
+
+;; n launches of each kind that the driver refuses.
+(def- failing-launches! ((rec i64) (specs (list any)) (n i64)) -> nil !ffi
+  (if (fx<= n 0) nil
+    (progn
+      (kl/launch-ptx! (launch-fn) rec 1 1 1 1 1 1 0 0 specs)
+      (kl/launch-ptx-cluster! (launch-ex-fn) rec 1 1 1 1 1 1 0 0 1 1 1 specs)
+      (failing-launches! rec specs (fx- n 1)))))
+
+(def- many-specs ((n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (many-specs (fx- n 1) (cons (list 'i64 n) acc))))
+
+;; n module loads and n function lookups that the driver refuses.
+(def- failing-loads! ((cache pm/PtxCache) (image str) (n i64)) -> nil !ffi
+  (if (fx<= n 0) nil
+    (progn
+      (pm/ptx-get-or-load! cache "bad" (lambda () image) (load-fn))
+      (pm/ptx-get-fn! cache "m" (lambda () image) "f" (load-fn) (get-fn))
+      (failing-loads! cache image (fx- n 1)))))
+
+;; A lost buffer of either launch would keep 4000 * 200 * 16 bytes, about 13 MB, and a lost out cell of either
+;; module call 300000 malloc chunks of 32 bytes, about 9 MB.
+(def- leak-checks () -> (list Check) (!ffi !fs-ro)
+  (let* ((rec (rec-new))
+         (specs (many-specs 200 nil))
+         (_1 (wr! rec (w-launch-rc) 1))
+         (_2 (wr! rec (w-nargs) 200))
+         (_3 (failing-launches! rec specs 500))
+         (before (rss-kb))
+         (_4 (failing-launches! rec specs 4000))
+         (after (rss-kb))
+         (image (cat "//REC " (str rec) "\n"))
+         (cache (pm/ptxstep-cache (load! (pm/ptx-cache-new) "m" rec)))
+         (_5 (wr! rec (w-load-rc) 1))
+         (_6 (wr! rec (w-fn-rc) 1))
+         (_7 (failing-loads! cache image 1000))
+         (before2 (rss-kb))
+         (_8 (failing-loads! cache image 300000))
+         (after2 (rss-kb)))
+    (c-free rec)
+    (list
+      (cons (cat "leak: 8000 failing launches grow memory by " (str (fx- after before)) " KiB")
+            (and (fx> before 0) (fx< (fx- after before) 4096)))
+      (cons (cat "leak: 600000 failing module calls grow memory by " (str (fx- after2 before2)) " KiB")
+            (and (fx> before2 0) (fx< (fx- after2 before2) 4096))))))
+
+;; ---- hello kernel ----
+
+(def- pvec-of ((xs (list any)) (v any)) -> any (if (null xs) v (pvec-of (cdr xs) (pvec-push v (car xs)))))
+(def- f32-buf ((xs (list any))) -> (list any)
+  (pi/ptx-arg-ptr (sim/make-simbuf -1 'f32 (pvec-of xs (pvec-empty)))))
+(def- list-of ((v any) (i i64)) -> (list any)
+  (if (fx= i (pvec-len v)) nil (cons (pvec-ref v i) (list-of v (fx+ i 1)))))
+
+;; Runs the hello kernel in the PTX interpreter on 3 blocks of 4 threads and returns the 12 output elements. The
+;; interpreter wants a thread limit, which the kernel leaves open. It names outputs without "p_".
+(def- run-hello ((n i64)) -> any
+  (let* ((ptx (emit-p1-hello-add-ptx))
+         (at-body (string-find ptx "\n{" 0))
+         (limited (cat (sub ptx 0 at-body) "\n.maxntid 4, 1, 1" (sub ptx at-body (len ptx))))
+         (r (pi/ptx-launch limited '(3 1 1) '(4 1 1)
+              (list (f32-buf '(0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0))
+                    (f32-buf '(0.5 0.5 0.5 0.5 0.25 0.25 0.25 0.25 -8.0 -8.0 -8.0 -8.0))
+                    (f32-buf '(99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0))
+                    (list 'sim-scalar 'u64 n))
+              100000)))
+    (if (eq (car r) 'ok)
+      (list-of (sim/simbuf-data (get (cadr (cdr r)) "out")) 0)
+      (str (cdr r)))))
+
+(def- hello-checks () -> (list Check)
+  (let ((ptx (emit-p1-hello-add-ptx)))
+    (list
+      (cons "hello: header" (s/starts-with ptx ".version 7.8\n.target sm_80\n.address_size 64\n"))
+      (cons "hello: entry point" (s/contains ptx ".visible .entry p1_vec_add_f32("))
+      (cons "hello: adds the first n elements and leaves the rest"
+            (equal (run-hello 10) '(0.5 1.5 2.5 3.5 4.25 5.25 6.25 7.25 0.0 1.0 99.0 99.0)))
+      (cons "hello: adds a full grid"
+            (equal (run-hello 12) '(0.5 1.5 2.5 3.5 4.25 5.25 6.25 7.25 0.0 1.0 2.0 3.0)))
+      (cons "hello: n = 0 writes nothing"
+            (equal (run-hello 0) '(99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0 99.0))))))
+
+;; ---- report ----
+
+;; Prints each check and returns the number that failed.
+(def- report! ((cs (list Check)) (failed i64)) -> i64 !io
+  (if (null cs)
+    failed
+    (let ((c (car cs)))
+      (print (cat (if (cdr c) "[PASS] " "[FAIL] ") (car c)))
+      (report! (cdr cs) (if (cdr c) failed (fx+ failed 1))))))
+
+(def main () -> i64 (!ffi !fs-ro !io)
+  (let* ((cs (append (cache-checks) (unload-retry-checks) (orphan-checks) (gone-checks) (many-orphan-checks) (cache-error-checks)
+                     (marshal-checks) (launch-checks) (cluster-checks) (leak-checks) (hello-checks)))
+         (failed (report! cs 0)))
+    (print (cat (if (fx= failed 0) "[PASS]" "[FAIL]") " p1_core_ptx: " (str (fx- (length cs) failed)) " checks passed, "
+                (str failed) " failed"))
+    (if (fx= failed 0) 0 1)))

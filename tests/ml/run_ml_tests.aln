@@ -2043,6 +2043,7 @@
   (let ((venv (verify-env-pairs)))
     (->> tally
       (run-m13-core repo-dir alien tmp-dir)
+      (run-marker-check repo-dir "Pure Alien ML runtime (ext/ml/rt_aln)" (list "build/alien-run" "--lib-dir" "lib" "tests/ml/rt_aln/run_rt_aln_tests.aln") nil "RT_ALN_TESTS_PASSED")
       (run-m13-leaves repo-dir)
       (run-gpu-plan-perf repo-dir alien
         (list (cons "ALIEN_ML_SKIP_GPU" "1") (cons "ALIEN_ML_M13_GPU_ONLY" "0") (cons "ALIEN_ML_REQUIRE_GPU" "0")) (ml-modes))

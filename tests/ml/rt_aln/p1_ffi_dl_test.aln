@@ -1,0 +1,188 @@
+;;; tests/ml/rt_aln/p1_ffi_dl_test.aln -- Native test of the pure Alien ML runtime errors, dynamic loader and C memory.
+;;; Opens the real glibc libc.so.6 and libm.so.6, so it needs a Linux glibc host. Exits 0 only when every check passes.
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/p1_ffi_dl_test.aln \
+;;;          --link-exe /tmp/p1_ffi_dl_test --link-lib dl --link-lib pthread --link-lib m && /tmp/p1_ffi_dl_test
+
+(import str :as s)
+(import core.error :as e)
+(import ffi.dl_loader :as dl)
+
+;; Prints a failed check and returns the new failure count.
+(def- chk ((fails i64) (ok bool) (label str)) -> i64 !io
+  (if ok fails (progn (print (cat "[FAIL] " label)) (fx+ fails 1))))
+
+;; True when evaluating form raises an error whose text contains want.
+(defmacro raises (want form)
+  `(let ((r# (xa-try (lambda () ,form))))
+     (and (eq (at r# 0) 'err) (s/contains (str (at r# 1)) ,want))))
+
+;; True when r is an error with the given code and its message contains want.
+(def- err-has ((r (pair sym any)) (code str) (want str)) -> bool
+  (and (not (e/rt-ok? r)) (equal (e/rt-err-code r) code) (s/contains (e/rt-err-msg r) want)))
+
+;; Appends a NUL byte and one more byte to s. A C function would see only s.
+(def- nul-in ((s str)) -> str
+  (cat s (bytes-byte 0) "x"))
+
+;; Wire codes must match the strings that alien-ml-rt clients already parse.
+(def- wire-codes () -> (list str)
+  (list (e/ERR-INVALID-ARG) (e/ERR-NO-CUDA) (e/ERR-CUDA) (e/ERR-OOM) (e/ERR-NOT-FOUND) (e/ERR-DTYPE) (e/ERR-SHAPE)
+        (e/ERR-IO) (e/ERR-SESSION-POISONED) (e/ERR-UNKNOWN-VERB) (e/ERR-INTERNAL)))
+
+;; Checks result constructors, accessors and codes.
+(def- test-errors ((f0 i64)) -> i64 (!io !try)
+  (let* ((ok (e/rt-ok 42))
+         (bad (e/rt-err (e/ERR-SHAPE) "2x3 vs 4"))
+         (f1 (chk f0 (and (e/rt-ok? ok) (equal (e/rt-val ok) 42) (equal (e/rt-err-code ok) "") (equal (e/rt-err-msg ok) ""))
+                  "rt-ok accessors"))
+         (f2 (chk f1 (and (eq (car bad) 'err) (e/RtErr-p (cdr bad)) (err-has bad "ERR_SHAPE" "2x3 vs 4")) "rt-err accessors"))
+         (f3 (chk f2 (raises "ERR_SHAPE: 2x3 vs 4" (e/rt-val bad)) "rt-val raises on an error"))
+         (f4 (chk f3 (and (e/rt-ok? (e/rt-ok nil)) (null (e/rt-val (e/rt-ok nil)))) "rt-ok holds nil")))
+    (chk f4 (equal (string-join (wire-codes) " ")
+                   (cat "ERR_INVALID_ARG ERR_NO_CUDA ERR_CUDA ERR_OOM ERR_NOT_FOUND ERR_DTYPE ERR_SHAPE ERR_IO "
+                        "ERR_SESSION_POISONED ERR_UNKNOWN_VERB ERR_INTERNAL"))
+         "wire codes")))
+
+;; True when x and y differ by less than 1e-15.
+(def- near-p ((x f64) (y f64)) -> bool
+  (and (f64< (f64- x y) 0.000000000000001) (f64< (f64- y x) 0.000000000000001)))
+
+;; Opens libm and libc, resolves cos, abs and strlen, and calls them through their addresses.
+(def- test-calls ((f0 i64)) -> i64 (!io !ffi !try)
+  (let* ((libm (e/rt-val (dl/dl-open-first (list "libalien-missing.so.9" "libm.so.6") (dl/RTLD-LAZY-LOCAL))))
+         (libc (e/rt-val (dl/dl-open-first (list "libc.so.6") (dl/RTLD-LAZY-LOCAL))))
+         (cos-p (e/rt-val (dl/dl-sym-req libm "cos")))
+         (abs-p (e/rt-val (dl/dl-sym-req libc "abs")))
+         (len-p (e/rt-val (dl/dl-sym-req libc "strlen")))
+         (text (dl/c-alloc-cstr "alien-dl-ok"))
+         (f1 (chk f0 (and (f64= (call-c-fn (c-fn (f64) -> f64) cos-p 0.0) 1.0)
+                          (near-p (call-c-fn (c-fn (f64) -> f64) cos-p 1.0) 0.5403023058681398))
+                  "cos through call-c-fn"))
+         (f2 (chk f1 (and (fx= (call-c-fn (c-fn (i32) -> i32) abs-p -37) 37) (fx= (call-c-fn (c-fn (i32) -> i32) abs-p 5) 5))
+                  "abs through call-c-fn"))
+         (f3 (chk f2 (and (equal (call-c-fn (c-fn (c-ptr) -> u64) len-p text) 11)
+                          (equal (call-c-fn (c-fn (c-str) -> u64) len-p "four") 4))
+                  "strlen through call-c-fn"))
+         (f4 (chk f3 (fx= (dl/dl-sym libc "strlen") len-p) "dl-sym agrees with dl-sym-req"))
+         (miss (dl/dl-sym-req libm "alien_no_such_symbol"))
+         (f5 (chk f4 (and (err-has miss (e/ERR-NOT-FOUND) "undefined symbol") (err-has miss (e/ERR-NOT-FOUND) "alien_no_such_symbol"))
+                  "dl-sym-req reports a missing symbol"))
+         (f6 (chk f5 (and (fx= (dl/dl-sym libm "alien_no_such_symbol") 0)
+                          (s/contains (dl/dl-last-error) "alien_no_such_symbol") (equal (dl/dl-last-error) ""))
+                  "dl-sym returns 0 and dl-last-error reports once"))
+         (f7 (chk f6 (and (fx= (dl/dl-sym 0 "strlen") 0) (fx= (dl/dl-sym libc "") 0) (fx= (dl/dl-sym libc (nul-in "abs")) 0)
+                          (err-has (dl/dl-sym-req 0 "strlen") (e/ERR-INVALID-ARG) "NULL library handle")
+                          (err-has (dl/dl-sym-req libc "") (e/ERR-INVALID-ARG) "empty"))
+                  "a NULL handle and bad names find nothing")))
+    (dl/c-free text)
+    (dl/dl-close libm)
+    (dl/dl-close libc)
+    (dl/dl-close 0)
+    f7))
+
+;; Checks every way in which opening a library can fail.
+(def- test-open-errors ((f0 i64)) -> i64 (!io !ffi)
+  (let* ((flags (dl/RTLD-LAZY-LOCAL))
+         (one (dl/dl-open-first (list "libalien-missing.so.0") flags))
+         (two (dl/dl-open-first (list "/dev/null" "libalien-missing.so.9") flags))
+         (f1 (chk f0 (and (err-has one (e/ERR-NOT-FOUND) "libalien-missing.so.0")
+                          (err-has one (e/ERR-NOT-FOUND) "cannot open shared object file"))
+                  "a missing library carries the dlerror text"))
+         (f2 (chk f1 (and (err-has two (e/ERR-NOT-FOUND) "/dev/null") (err-has two (e/ERR-NOT-FOUND) "; libalien-missing.so.9"))
+                  "every candidate keeps its own reason"))
+         (f3 (chk f2 (err-has (dl/dl-open-first nil flags) (e/ERR-INVALID-ARG) "no candidate") "an empty candidate list"))
+         (f4 (chk f3 (and (err-has (dl/dl-open-first (list "libc.so.6") 2147483648) (e/ERR-INVALID-ARG) "flags out of range: 2147483648")
+                          (err-has (dl/dl-open-first (list "libc.so.6") 4294967297) (e/ERR-INVALID-ARG) "flags out of range")
+                          (err-has (dl/dl-open-first (list "libc.so.6") -1) (e/ERR-INVALID-ARG) "flags out of range: -1"))
+                  "flags that are no C int")))
+    (chk f4 (and (err-has (dl/dl-open-first (list "") flags) (e/ERR-INVALID-ARG) "empty")
+                 (err-has (dl/dl-open-first (list (nul-in "libc.so.6")) flags) (e/ERR-INVALID-ARG) "NUL"))
+         "an empty name does not open the main program")))
+
+;; Checks integer and pointer access at the edges of each range, and the neighbours of each write.
+(def- test-ints ((f0 i64)) -> i64 (!io !ffi !try)
+  (let ((p (dl/c-calloc 8 8)))
+    (dl/c-write-u32! p 4 4294967295)
+    (dl/c-write-i32! p 12 -2147483648)
+    (dl/c-write-i64! p 16 9223372036854775807)
+    (dl/c-write-i64! p 24 -9223372036854775808)
+    (dl/c-write-ptr! p 32 p)
+    (dl/c-write-i64! p 40 -5)
+    (let* ((f1 (chk f0 (and (fx= (dl/c-read-u32 p 0) 0) (fx= (dl/c-read-u32 p 4) 4294967295) (fx= (dl/c-read-i32 p 4) -1)
+                            (fx= (dl/c-read-u32 p 8) 0))
+                    "u32 round trip"))
+           (f2 (chk f1 (and (fx= (dl/c-read-i32 p 12) -2147483648) (fx= (dl/c-read-u32 p 12) 2147483648)) "i32 round trip"))
+           (f3 (chk f2 (and (= (dl/c-read-i64 p 16) 9223372036854775807) (= (dl/c-read-i64 p 24) -9223372036854775808))
+                    "i64 round trip"))
+           (f4 (chk f3 (and (fx= (dl/c-read-ptr p 32) p) (fx= (dl/c-read-i64-fx p 40) -5)
+                            (raises "out of range" (dl/c-read-ptr p 16)) (raises "out of range" (dl/c-read-i64-fx p 24)))
+                    "pointer round trip"))
+           (f5 (chk f4 (and (raises "out of range" (dl/c-write-u32! p 0 -1)) (raises "out of range" (dl/c-write-u32! p 0 4294967296))
+                            (raises "out of range" (dl/c-write-i32! p 0 2147483648))
+                            (raises "out of range" (dl/c-write-i32! p 0 -2147483649)) (fx= (dl/c-read-u32 p 0) 0))
+                    "u32 and i32 writes check their range"))
+           (f6 (chk f5 (raises "null" (dl/c-read-u32 0 0)) "a NULL read raises")))
+      (dl/c-free p)
+      f6)))
+
+;; Checks float access, including the rounding of a float write.
+(def- test-floats ((f0 i64)) -> i64 (!io !ffi)
+  (let ((p (dl/c-calloc 4 8)))
+    (dl/c-write-f32! p 0 1.5)
+    (dl/c-write-f32! p 4 0.1)
+    (dl/c-write-f64! p 8 0.1)
+    (let* ((f1 (chk f0 (and (fx= (dl/c-read-u32 p 0) 1069547520) (f64= (dl/c-read-f32 p 0) 1.5)
+                            (fx= (dl/c-read-u32 p 4) 1036831949))
+                    "f32 bits"))
+           (f2 (chk f1 (and (f64= (dl/c-read-f64 p 8) 0.1) (not (f64= (dl/c-read-f32 p 4) 0.1))) "f64 is exact and f32 rounds")))
+      (dl/c-free p)
+      f2)))
+
+;; True when c-alloc-cstr ends its string even in a reused block full of 255s. glibc returns the block just freed.
+(def- ends-cstr-p () -> bool !ffi
+  (let ((old (dl/c-alloc 40)))
+    (dl/c-memset! old 255 40)
+    (dl/c-free old)
+    (let* ((p (dl/c-alloc-cstr "0123456789abcdef0123456789abcdef0123456"))
+           (n (dl/c-strlen p)))
+      (dl/c-free p)
+      (equal n 39))))
+
+;; Checks C strings, block copies and fills, allocator edge cases and the guards on bad blocks.
+(def- test-blocks ((f0 i64)) -> i64 (!io !ffi !try)
+  (let* ((a (dl/c-alloc-cstr "abcdef"))
+         (empty (dl/c-alloc-cstr ""))
+         (b (dl/c-alloc 16))
+         (f1 (chk f0 (and (equal (dl/c-strlen a) 6) (equal (ffi-read-cstr a 7) "abcdef") (equal (dl/c-strlen empty) 0)
+                          (equal (dl/c-strlen 0) 0) (ends-cstr-p))
+                  "c-alloc-cstr")))
+    (dl/c-memset! b 255 16)
+    (dl/c-memcpy! b a 7)
+    (let ((f2 (chk f1 (and (equal (ffi-read-cstr b 7) "abcdef") (fx= (ffi-read-u8 b 7) 255) (fx= (dl/c-read-i32 b 12) -1))
+                   "memset and memcpy")))
+      (dl/c-memmove! (fx+ b 2) b 4)
+      (let* ((f3 (chk f2 (equal (ffi-read-str b 6) "ababcd") "memmove handles overlap"))
+             (c (dl/c-realloc b 4096))
+             (z (dl/c-alloc 0))
+             (z2 (dl/c-calloc 0 8))
+             (f4 (chk f3 (and (fx> c 0) (equal (ffi-read-str c 6) "ababcd")) "realloc keeps the contents"))
+             (f5 (chk f4 (and (fx> z 0) (fx> z2 0) (fx= (dl/c-alloc -1) 0) (fx= (dl/c-calloc -1 8) 0) (fx= (dl/c-realloc c -1) 0)
+                              (fx= (dl/c-calloc 1152921504606846975 1152921504606846975) 0))
+                      "zero, negative and overflowing sizes"))
+             (f6 (chk f5 (and (raises "NUL" (dl/c-alloc-cstr (nul-in "a"))) (raises "NULL pointer" (dl/c-memcpy! 0 a 1))
+                              (raises "NULL pointer" (dl/c-memmove! a 0 1)) (raises "negative size" (dl/c-memset! a 0 -1)))
+                      "bad blocks raise")))
+        (dl/c-memcpy! 0 0 0)
+        (dl/c-free 0)
+        (dl/c-free a)
+        (dl/c-free empty)
+        (dl/c-free c)
+        (dl/c-free z)
+        (dl/c-free z2)
+        f6))))
+
+;; Runs every group and returns the exit status: 0 when all checks pass, else 1.
+(def main () -> i64 (!io !ffi !try)
+  (let ((fails (test-blocks (test-floats (test-ints (test-open-errors (test-calls (test-errors 0))))))))
+    (print (if (fx= fails 0) "P1_FFI_DL_TEST_PASSED" (cat "P1_FFI_DL_TEST failed checks: " (str fails))))
+    (if (fx= fails 0) 0 1)))

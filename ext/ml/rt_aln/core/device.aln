@@ -1,0 +1,135 @@
+;;; ext/ml/rt_aln/core/device.aln -- Device names, CUDA driver operations and device probes of the pure Alien ML runtime.
+;;; A fallible call returns (ok . value) or (err . RtErr), with the codes and texts of alien-ml-rt.
+;;; Works under --caps none: the driver is a function argument, and a probe has just the effects of that function.
+
+(module core.device
+  (export DeviceInfo make-DeviceInfo DeviceInfo-p DeviceInfo-backend DeviceInfo-device-id DeviceInfo-is-cuda
+          DeviceInfo-name DeviceInfo-sm-major DeviceInfo-sm-minor DeviceInfo-total-mem DeviceInfo-mp-count
+          DeviceInfo-driver-version
+          cuda-start-err
+          parse-device-spec parse-digits probe-cpu-device probe-cuda-device device-sm-arch)
+  (import core.error :as e)
+
+  ;; One compute device. The CPU has sm version, total memory, MP count and driver version 0.
+  (struct DeviceInfo
+    (backend sym) (device-id i64) (is-cuda bool) (name str) (sm-major i64) (sm-minor i64)
+    (total-mem i64) (mp-count i64) (driver-version i64))
+
+  ;; This module and core.context call the CUDA driver through one function, so that tests can pass a mock driver:
+  ;;   (cu-api op a b) -> (ok . value), or (err . RtErr) with code ERR_NO_CUDA when the driver reports no device
+  ;; op names a wrapper of ffi.cuda_driver, a and b are its arguments, and unused ones are 0:
+  ;;   init flags, driver-version, device-count, device-get ordinal, device-name dev, device-total-mem dev,
+  ;;   device-attr attribute dev, ctx-retain dev, ctx-release dev, ctx-set-current context,
+  ;;   ctx-get-current
+  ;; It is not a struct of functions, because a stored function with effects makes the compiler ask for !dyn at every
+  ;; dynamic call of the program, and the PTX emitters do not have it.
+
+  ;; Device names
+
+  ;; Folds the ASCII digits of s from i on into acc; -1 on any other byte or a value above limit. It compares acc with
+  ;; what limit leaves for it before it multiplies, because a product above 2^60 - 1 would wrap.
+  (def- digits-loop ((s str) (i i64) (n i64) (acc i64) (limit i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9) (fx> d limit) (fx> acc (fx/ (fx- limit d) 10)))
+          -1
+          (digits-loop s (fx+ i 1) n (fx+ (fx* acc 10) d) limit)))))
+
+  ;; Reads s from byte i on as an unsigned decimal of at most limit; -1 if it is empty, signed, not a number or too big.
+  (def parse-digits ((s str) (i i64) (limit i64)) -> i64
+    (if (fx>= i (len s)) -1 (digits-loop s i (len s) 0 limit)))
+
+  ;; Wraps an ordinal from parse-digits as (ok . (backend . ordinal)), or reports the whole spec as invalid.
+  (def- spec-result ((backend sym) (ordinal i64) (spec str)) -> (pair sym any)
+    (if (fx< ordinal 0)
+      (e/rt-err (e/ERR-INVALID-ARG) (cat "invalid --device value: " spec))
+      (e/rt-ok (cons backend ordinal))))
+
+  ;; Parses a --device value into (ok . (backend . ordinal)). It accepts cpu, auto, cuda, metal, vulkan, a plain CUDA
+  ;; ordinal such as "0", and an ordinal up to 2^31-1 after cuda:, metal: or vulkan:, as alien-ml-rt does.
+  (def parse-device-spec ((spec str)) -> (pair sym any)
+    (let ((limit 2147483647))
+      (cond
+        ((equal spec "cpu") (spec-result 'cpu 0 spec))
+        ((equal spec "auto") (spec-result 'auto 0 spec))
+        ((equal spec "cuda") (spec-result 'cuda 0 spec))
+        ((equal spec "metal") (spec-result 'metal 0 spec))
+        ((equal spec "vulkan") (spec-result 'vulkan 0 spec))
+        ((string-eq-at spec 0 "cuda:") (spec-result 'cuda (parse-digits spec 5 limit) spec))
+        ((string-eq-at spec 0 "metal:") (spec-result 'metal (parse-digits spec 6 limit) spec))
+        ((string-eq-at spec 0 "vulkan:") (spec-result 'vulkan (parse-digits spec 7 limit) spec))
+        (t (spec-result 'cuda (parse-digits spec 0 limit) spec)))))
+
+  ;; Probes
+
+  ;; Describes the host CPU, which INFO reports as device 0 with the name "cpu".
+  (def probe-cpu-device () -> DeviceInfo
+    (make-DeviceInfo 'cpu 0 nil "cpu" 0 0 0 0 0))
+
+  ;; Collects the bytes of a device name up to a NUL, with "_" for control bytes, blanks, "=" and non-ASCII bytes,
+  ;; because INFO separates its key=value fields with blanks.
+  (def- clean-name-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (let ((c (if (fx< i n) (byte s i) 0)))
+      (if (fx= c 0)
+        (string-join (reverse acc) "")
+        (clean-name-loop s (fx+ i 1) n
+                         (cons (if (or (fx<= c 32) (fx> c 126) (fx= c 61)) "_" (sub s i (fx+ i 1))) acc)))))
+
+  ;; Name for INFO, at most 127 bytes, or cuda_device_<id> when the driver gives none.
+  (def- cuda-name ((v any) (device-id i64)) -> str
+    (let* ((raw (if (stringp v) v ""))
+           (n (len raw))
+           (name (clean-name-loop raw 0 (if (fx> n 127) 127 n) nil)))
+      (if (equal name "") (cat "cuda_device_" (str device-id)) name)))
+
+  ;; Value of a driver query that a session can do without, or dflt when the call failed.
+  (def- val-or ((r (pair sym any)) (dflt any)) -> any
+    (if (e/rt-ok? r) (cdr r) dflt))
+
+  ;; Reads the properties of driver device dev. An unknown or impossible compute capability counts as 8.0, so that
+  ;; the runtime picks sm_80 kernels, which every supported GPU can run.
+  (def- (describe-cuda !e) ((cu-api (fn (sym i64 i64) (pair sym any) !e)) (device-id i64) (dev i64)) -> DeviceInfo !e
+    (let* ((name (cuda-name (val-or (cu-api 'device-name dev 0) "") device-id))
+           (major (val-or (cu-api 'device-attr 75 dev) 0))
+           (minor (val-or (cu-api 'device-attr 76 dev) -1))
+           (cc-ok (and (> major 0) (< major 100) (>= minor 0) (< minor 10)))
+           (mps (val-or (cu-api 'device-attr 16 dev) 0))
+           (mem (val-or (cu-api 'device-total-mem dev 0) 0))
+           (version (val-or (cu-api 'driver-version 0 0) 0)))
+      (make-DeviceInfo 'cuda device-id t name (if cc-ok major 8) (if cc-ok minor 0) mem mps version)))
+
+  ;; Turns a driver error r into the error of a failed start. Only an absent device stays ERR_NO_CUDA. Any other fault
+  ;; is ERR_CUDA_INIT_FAIL, so that callers do not mistake a broken driver for a host without a GPU.
+  (def cuda-start-err ((r (pair sym any))) -> (pair sym any)
+    (if (equal (e/rt-err-code r) (e/ERR-NO-CUDA)) r (e/rt-err (e/ERR-CUDA-INIT-FAIL) (e/rt-err-msg r))))
+
+  ;; Checks device-id against the device count n, then gets and describes the device.
+  (def- (probe-counted !e) ((cu-api (fn (sym i64 i64) (pair sym any) !e)) (device-id i64) (n i64)) -> (pair sym any) !e
+    (cond
+      ((fx<= n 0)
+       (e/rt-err (if (fx= n 0) (e/ERR-NO-CUDA) (e/ERR-CUDA-INIT-FAIL)) (cat "cuDeviceGetCount failed: r=0 count=" (str n))))
+      ((fx>= device-id n)
+       (e/rt-err (e/ERR-CUDA-INIT-FAIL) (cat "CUDA device_id " (str device-id) " out of range (device_count=" (str n) ")")))
+      (t (let ((got (cu-api 'device-get device-id 0)))
+           (if (e/rt-ok? got)
+             (e/rt-ok (describe-cuda cu-api device-id (cdr got)))
+             (cuda-start-err got))))))
+
+  ;; Starts the driver and describes CUDA device device-id as (ok . DeviceInfo). It creates no CUDA context.
+  (def (probe-cuda-device !e) ((cu-api (fn (sym i64 i64) (pair sym any) !e)) (device-id i64)) -> (pair sym any) !e
+    (if (fx< device-id 0)
+      (e/rt-err (e/ERR-CUDA-INIT-FAIL) (cat "invalid CUDA device_id: " (str device-id)))
+      (let ((started (cu-api 'init 0 0)))
+        (if (not (e/rt-ok? started))
+          (cuda-start-err started)
+          (let ((counted (cu-api 'device-count 0 0)))
+            (if (e/rt-ok? counted)
+              (probe-counted cu-api device-id (cdr counted))
+              (cuda-start-err counted)))))))
+
+  ;; PTX target of the device, such as "sm_90", or "none" for a device without CUDA.
+  (def device-sm-arch ((dev DeviceInfo)) -> str
+    (if (DeviceInfo-is-cuda dev)
+      (cat "sm_" (str (DeviceInfo-sm-major dev)) (str (DeviceInfo-sm-minor dev)))
+      "none")))

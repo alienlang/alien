@@ -1,0 +1,193 @@
+;;; ext/ml/rt_aln/core/kernel_launch.aln -- Kernel argument marshaling and checked CUDA kernel launches.
+;;;
+;;; The driver entry points are raw C function pointers (dlsym results), called in place with call-c-fn:
+;;;   launch-fn     cuLaunchKernel(f, gx, gy, gz, bx, by, bz, smem, stream, void **params, void **extra)
+;;;   launch-ex-fn  cuLaunchKernelEx(const CUlaunchConfig *, f, void **params, void **extra)
+;;;
+;;; Everything is checked before the one host allocation of a launch. After it nothing can trap, so the buffer
+;;; is freed on every path. The driver copies the arguments before it returns.
+;;; A call that can fail returns (ok . value) or (err . RtErr).
+
+(module core.kernel_launch
+  (export launch-marshal-args launch-free-args!
+          launch-dims-err launch-cluster-err launch-args-err
+          launch-ptx! launch-ptx-cluster!)
+  (import core.error :as e)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; Bytes in front of params[] for a cluster launch: CUlaunchConfig (56) and one CUlaunchAttribute (72).
+  (def- ex-head-bytes () -> i64 128)
+
+  ;; True when v is an integer in lo..hi.
+  (def- int-in? ((v any) (lo int) (hi int)) -> bool
+    (and (integerp v) (>= v lo) (<= v hi)))
+
+  ;; True when v fits the C type that tag names. An unknown tag never fits.
+  (def- arg-ok? ((tag any) (v any)) -> bool
+    (cond
+      ((or (eq tag 'ptr) (eq tag 'u64)) (int-in? v 0 18446744073709551615))
+      ((eq tag 'i64) (int-in? v -9223372036854775808 9223372036854775807))
+      ((eq tag 'i32) (int-in? v -2147483648 2147483647))
+      ((eq tag 'u32) (int-in? v 0 4294967295))
+      ((or (eq tag 'f32) (eq tag 'f64)) (f64p v))
+      (t nil)))
+
+  ;; Checks argument i and the ones after it.
+  (def- args-err-loop ((specs (list any)) (i i64)) -> str
+    (if (null specs)
+      ""
+      (let ((s (car specs)))
+        (if (and (pairp s) (pairp (cdr s)) (null (cddr s)) (arg-ok? (car s) (cadr s)))
+          (args-err-loop (cdr specs) (fx+ i 1))
+          (cat "kernel argument " (str i) ": bad tag or value out of range: " (format-sexp s))))))
+
+  ;; Returns "" when every argument is (tag value) with a known tag and a value that fits it, else the error.
+  (def launch-args-err ((arg-specs (list any))) -> str
+    (args-err-loop arg-specs 0))
+
+  ;; Writes one checked value. The slot is cleared first, so the upper half of a 4-byte value is always 0. A u32
+  ;; written as a little-endian u64 has the same bytes.
+  (def- write-slot! ((slot i64) (tag any) (v any)) -> nil !ffi
+    (ffi-write-i64 slot 0 0)
+    (cond
+      ((eq tag 'i32) (ffi-write-i32 slot 0 v))
+      ((eq tag 'i64) (ffi-write-i64 slot 0 v))
+      ((eq tag 'f32) (ffi-write-f32 slot 0 v))
+      ((eq tag 'f64) (ffi-write-f64 slot 0 v))
+      (t (ffi-write-u64 slot 0 v))))
+
+  ;; Fills params[i..] and the value slots behind it: params[i] points to slot i.
+  (def- fill-args-loop! ((specs (list any)) (params i64) (slots i64) (i i64)) -> nil !ffi
+    (if (null specs)
+      nil
+      (let ((slot (fx+ slots (fx* i 8)))
+            (s (car specs)))
+        (ffi-write-ptr params (fx* i 8) slot)
+        (write-slot! slot (car s) (cadr s))
+        (fill-args-loop! (cdr specs) params slots (fx+ i 1)))))
+
+  ;; Allocates head bytes, params[n] and n value slots, and fills the last two. Returns the buffer.
+  (def- marshal-after-head ((head i64) (arg-specs (list any))) -> (pair sym any) !ffi
+    (let ((why (launch-args-err arg-specs))
+          (n (length arg-specs)))
+      (if (not (equal why ""))
+        (e/rt-err (e/ERR-INVALID-ARG) why)
+        (let ((buf (c-malloc (fx+ (fx+ head 8) (fx* n 16)))))
+          (if (fx= buf 0)
+            (e/rt-err (e/ERR-OOM) "kernel arguments: out of host memory")
+            (let ((params (fx+ buf head)))
+              (fill-args-loop! arg-specs params (fx+ params (fx* n 8)) 0)
+              (e/rt-ok buf)))))))
+
+  ;; Marshals tagged arguments into one malloc buffer: void *params[n], then n 8-byte value slots. The returned
+  ;; address is both the kernelParams of the driver call and what launch-free-args! takes.
+  ;; Tags: (ptr u64) (i32 v) (u32 v) (i64 v) (u64 v) (f32 f64-value) (f64 f64-value).
+  (def launch-marshal-args ((arg-specs (list any))) -> (pair sym any) !ffi
+    (marshal-after-head 0 arg-specs))
+
+  ;; Frees a buffer of launch-marshal-args.
+  (def launch-free-args! ((buf i64)) -> nil !ffi
+    (c-free buf)
+    nil)
+
+  ;; Returns "" when the driver accepts these dimensions, else the error. The size of each block dimension is
+  ;; checked before the product, so the product cannot overflow.
+  (def launch-dims-err ((gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64)) -> str
+    (cond
+      ((or (fx< gx 1) (fx< gy 1) (fx< gz 1)) "kernel launch: grid dimensions must be at least 1")
+      ((or (fx> gx 2147483647) (fx> gy 65535) (fx> gz 65535))
+       "kernel launch: grid exceeds 2147483647 x 65535 x 65535")
+      ((or (fx< bx 1) (fx< by 1) (fx< bz 1)) "kernel launch: block dimensions must be at least 1")
+      ((or (fx> bx 1024) (fx> by 1024) (fx> bz 1024) (fx> (fx* (fx* bx by) bz) 1024))
+       "kernel launch: block exceeds 1024 threads")
+      ((or (fx< smem 0) (fx> smem 4294967295)) "kernel launch: shared memory size out of range")
+      (t "")))
+
+  ;; Returns "" when the cluster dimensions are positive and divide the grid, else the error. The largest cluster
+  ;; depends on the device and the kernel, so the driver checks that.
+  (def launch-cluster-err ((gx i64) (gy i64) (gz i64) (cx i64) (cy i64) (cz i64)) -> str
+    (cond
+      ((or (fx< cx 1) (fx< cy 1) (fx< cz 1)) "kernel launch: cluster dimensions must be at least 1")
+      ((not (and (fx= (fxmod gx cx) 0) (fx= (fxmod gy cy) 0) (fx= (fxmod gz cz) 0)))
+       "kernel launch: cluster dimensions must divide the grid")
+      (t "")))
+
+  ;; Checks the handles that both launches take. Stream 0 is the default stream.
+  (def- handles-err ((launch-fn i64) (kernel i64) (stream i64)) -> str
+    (cond
+      ((fx<= launch-fn 0) "kernel launch: the driver entry point is not resolved")
+      ((fx<= kernel 0) "kernel launch: NULL function handle")
+      ((fx< stream 0) "kernel launch: invalid stream handle")
+      (t "")))
+
+  ;; Turns the CUresult of a launch into (ok . 0) or an error.
+  (def- launch-result ((what str) (rc i64)) -> (pair sym any)
+    (if (fx= rc 0) (e/rt-ok 0) (e/rt-err (e/cuda-rc-code rc) (cat what " failed: CUresult " (str rc)))))
+
+  ;; Error of a launch that was refused before the driver call.
+  (def- refused ((launch-fn i64) (why str)) -> (pair sym any)
+    (e/rt-err (if (fx<= launch-fn 0) (e/ERR-NO-CUDA) (e/ERR-INVALID-ARG)) why))
+
+  ;; Returns the first of two errors that is not empty.
+  (def- first-err ((a str) (b str)) -> str
+    (if (equal a "") b a))
+
+  ;; Launches a kernel with cuLaunchKernel. Returns (ok . 0), or an error with nothing launched.
+  (def launch-ptx! ((launch-fn i64) (kernel i64) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64)
+                    (smem i64) (stream i64) (arg-specs (list any))) -> (pair sym any) !ffi
+    (let ((why (first-err (handles-err launch-fn kernel stream) (launch-dims-err gx gy gz bx by bz smem))))
+      (if (not (equal why ""))
+        (refused launch-fn why)
+        (let ((m (launch-marshal-args arg-specs)))
+          (if (not (e/rt-ok? m))
+            m
+            (let* (((buf i64) (cdr m))
+                   (rc (call-c-fn (c-fn (ptr u32 u32 u32 u32 u32 u32 u32 ptr ptr ptr) -> i32)
+                         launch-fn kernel gx gy gz bx by bz smem stream buf 0)))
+              (c-free buf)
+              (launch-result "cuLaunchKernel" rc)))))))
+
+  ;; Writes three checked dimensions, all below 2^31, as unsigned ints at p + off.
+  (def- write-dim3! ((p i64) (off i64) (x i64) (y i64) (z i64)) -> nil !ffi
+    (ffi-write-i32 p off x)
+    (ffi-write-i32 p (fx+ off 4) y)
+    (ffi-write-i32 p (fx+ off 8) z))
+
+  ;; Sets words i..n-1 at p to 0.
+  (def- zero-words! ((p i64) (i i64) (n i64)) -> nil !ffi
+    (if (fx>= i n)
+      nil
+      (progn (ffi-write-i64 p (fx* i 8) 0)
+             (zero-words! p (fx+ i 1) n))))
+
+  ;; Launches a kernel on clusters of cx x cy x cz blocks with cuLaunchKernelEx (sm_90 and later). The buffer
+  ;; starts with CUlaunchConfig {grid[3], block[3], smem, pad, stream @32, attrs @40, numAttrs @48}, then has
+  ;; CUlaunchAttribute {id, pad, value[64]} with id 4 (cluster dimension), then the arguments.
+  (def launch-ptx-cluster! ((launch-ex-fn i64) (kernel i64) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64)
+                            (smem i64) (stream i64) (cx i64) (cy i64) (cz i64) (arg-specs (list any)))
+      -> (pair sym any) !ffi
+    (let ((why (first-err (handles-err launch-ex-fn kernel stream)
+                          (first-err (launch-dims-err gx gy gz bx by bz smem)
+                                     (launch-cluster-err gx gy gz cx cy cz)))))
+      (if (not (equal why ""))
+        (refused launch-ex-fn why)
+        (let ((m (marshal-after-head (ex-head-bytes) arg-specs)))
+          (if (not (e/rt-ok? m))
+            m
+            (let* (((buf i64) (cdr m))
+                   (attr (fx+ buf 56)))
+              (zero-words! buf 0 (fx/ (ex-head-bytes) 8))
+              (write-dim3! buf 0 gx gy gz)
+              (write-dim3! buf 12 bx by bz)
+              (ffi-write-i64 buf 24 smem)
+              (ffi-write-ptr buf 32 stream)
+              (ffi-write-ptr buf 40 attr)
+              (ffi-write-i32 buf 48 1)
+              (ffi-write-i32 attr 0 4)
+              (write-dim3! attr 8 cx cy cz)
+              (let ((rc (call-c-fn (c-fn (ptr ptr ptr ptr) -> i32)
+                          launch-ex-fn buf kernel (fx+ buf (ex-head-bytes)) 0)))
+                (c-free buf)
+                (launch-result "cuLaunchKernelEx" rc)))))))))

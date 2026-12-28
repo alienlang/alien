@@ -1,0 +1,516 @@
+;;; ext/ml/rt_aln/core/tensor_table.aln -- Tensor handles of the pure Alien ML runtime.
+;;; Clients name a tensor by an opaque handle. Each allocation gets a new generation number as part of its handle, so a
+;;; handle is never reused and every use after a free is rejected with ERR_STALE_HANDLE.
+;;;
+;;; Every function that can fail returns (ok . value) or (err . RtErr). Memory comes from callbacks like those of
+;;; core.mem_pool:
+;;;   alloc-fn: bytes -> (ok . pointer) or (err . RtErr)
+;;;   free-fn: pointer -> (ok . any), or (err . RtErr) if the memory was NOT released; the tensor then stays valid
+;;;
+;;; The table lives in C memory, so a TensorTable value stays valid while tensors come and go. It is not thread-safe.
+
+(module core.tensor_table
+  (export DT-F32 DT-F64 DT-I32 DT-U32 DT-I64 DT-U64 DT-BOOL DT-F16 DT-BF16 DT-U8
+          dtype-size dtype-from-str dtype-to-str
+          TensorSlot make-tensorslot tensorslot-p tensorslot-handle tensorslot-dtype tensorslot-numel tensorslot-nbytes
+          tensorslot-shape tensorslot-is-cuda tensorslot-host-ptr tensorslot-dev-ptr tensorslot-pinned tensorslot-is-mmap
+          TensorStats make-tensorstats tensorstats-p tensorstats-live tensorstats-host-bytes tensorstats-dev-bytes
+          tensorstats-peak-bytes tensorstats-pinned tensorstats-allocs
+          TensorTable tensortable-p TENSOR-MAX-RANK
+          shape-numel tensor-table-new tensor-alloc! tensor-alloc-from-bytes! tensor-adopt-mmap! tensor-get tensor-read-bytes
+          tensor-write-bytes! tensor-free! tensor-pin! tensor-unpin! tensor-stats tensor-free-all!
+          tensor-table-destroy!)
+  (import core.error :only (rt-ok rt-err rt-ok? ERR-INVALID-ARG ERR-OOM ERR-DTYPE ERR-SHAPE ERR-INTERNAL ERR-STALE-HANDLE))
+  (import core.mem_pool :only (bytes-mul host-mem-alloc host-mem-free host-mem-zero!))
+
+  (extern-c libc-calloc "calloc" ((count u64) (sz u64)) -> c-ptr)
+  (extern-c libc-realloc "realloc" ((p c-ptr) (n u64)) -> c-ptr)
+  (extern-c libc-free "free" ((p c-ptr)) -> void)
+
+  ;; One tensor as seen by a verb. host-ptr is 0 for a CUDA tensor, dev-ptr is 0 for a host tensor, and both are 0 for
+  ;; an empty tensor. A pinned tensor cannot be freed. is-mmap marks host memory of a mapped file, which may be read-only
+  ;; and which a verb that writes in place or shares memory with a GPU must refuse.
+  (struct TensorSlot
+    (handle i64) (dtype i64) (numel i64) (nbytes i64) (shape (list i64))
+    (is-cuda bool) (host-ptr i64) (dev-ptr i64) (pinned bool) (is-mmap bool))
+
+  ;; Totals of one table. Byte counts are exact tensor sizes, without padding or pool rounding.
+  (struct TensorStats
+    (live i64) (host-bytes i64) (dev-bytes i64) (peak-bytes i64) (pinned i64) (allocs i64))
+
+  ;; A table: the address of its C state.
+  (struct TensorTable (base i64))
+
+  ;; Dtypes. The codes match RtDtype in ext/ml/rt_common.h and appear in serialized plans.
+
+  (def DT-F32 () -> i64 0)
+  (def DT-F64 () -> i64 1)
+  (def DT-I32 () -> i64 2)
+  (def DT-U32 () -> i64 3)
+  (def DT-I64 () -> i64 4)
+  (def DT-U64 () -> i64 5)
+  (def DT-BOOL () -> i64 6)
+  (def DT-F16 () -> i64 7)
+  (def DT-BF16 () -> i64 8)
+  (def DT-U8 () -> i64 9)
+
+  ;; Bytes per element, or 0 for an unknown code.
+  (def dtype-size ((dt i64)) -> i64
+    (case dt
+      ((0 2 3) 4)
+      ((1 4 5) 8)
+      ((7 8) 2)
+      ((6 9) 1)
+      (else 0)))
+
+  ;; Dtype code for a wire name such as "bf16", or -1. Names are lower case, as in the C runtime.
+  (def dtype-from-str ((s str)) -> i64
+    (case s
+      ("f32" 0)
+      ("f64" 1)
+      ("i32" 2)
+      ("u32" 3)
+      ("i64" 4)
+      ("u64" 5)
+      ("bool" 6)
+      ("f16" 7)
+      ("bf16" 8)
+      ("u8" 9)
+      (else -1)))
+
+  ;; Wire name of a dtype code, or "" for an unknown code.
+  (def dtype-to-str ((dt i64)) -> str
+    (case dt
+      (0 "f32")
+      (1 "f64")
+      (2 "i32")
+      (3 "u32")
+      (4 "i64")
+      (5 "u64")
+      (6 "bool")
+      (7 "f16")
+      (8 "bf16")
+      (9 "u8")
+      (else "")))
+
+  ;; Shapes
+
+  ;; Largest number of dimensions of a tensor.
+  (def TENSOR-MAX-RANK () -> i64 16)
+
+  ;; Multiplies the dimensions other than 0 into acc and notes in zero whether there was a 0.
+  (def- numel-loop ((dims (list i64)) (rank i64) (acc i64) (zero bool)) -> (pair sym any)
+    (cond
+      ((null dims) (rt-ok (if zero 0 acc)))
+      ((fx>= rank (TENSOR-MAX-RANK)) (rt-err (ERR-SHAPE) "shape has more than 16 dimensions"))
+      ((not (fixnump (car dims))) (rt-err (ERR-SHAPE) "dimension is not a 61-bit integer"))
+      ((fx< (car dims) 0) (rt-err (ERR-SHAPE) (cat "negative dimension " (str (car dims)))))
+      ((fx= (car dims) 0) (numel-loop (cdr dims) (fx+ rank 1) acc t))
+      (t (let ((prod (bytes-mul acc (car dims))))
+           (if (rt-ok? prod)
+             (let (((n i64) (cdr prod)))
+               (numel-loop (cdr dims) (fx+ rank 1) n zero))
+             (rt-err (ERR-SHAPE) "element count overflow"))))))
+
+  ;; Number of elements of a shape: (ok . n), or ERR_SHAPE. The empty shape is a scalar and has 1. Dimensions whose
+  ;; product overflows are rejected even next to a 0, so the result does not depend on their order.
+  (def shape-numel ((shape (list i64))) -> (pair sym any)
+    (numel-loop shape 0 1 nil))
+
+  ;; Bytes that a tensor needs after its data. Kernels read f16 and bf16 data in pairs, so an odd count gets one spare
+  ;; element.
+  (def- pad-bytes ((dtype i64) (numel i64)) -> i64
+    (if (and (fx= (dtype-size dtype) 2) (fx= (fxand numel 1) 1)) 2 0))
+
+  ;; Memory to request for a tensor. It cannot overflow for a size from tensor-size.
+  (def- padded-bytes ((dtype i64) (numel i64) (nbytes i64)) -> i64
+    (fx+ nbytes (pad-bytes dtype numel)))
+
+  ;; Size of a tensor in bytes: (ok . (numel . nbytes)), or an error for a bad dtype or shape. nbytes excludes the spare
+  ;; element, but a size that leaves no room for it below 2^60 is an error too.
+  (def- tensor-size ((dtype i64) (shape (list i64))) -> (pair sym any)
+    (let ((esz (dtype-size dtype))
+          (count (shape-numel shape)))
+      (cond
+        ((fx= esz 0) (rt-err (ERR-DTYPE) (cat "invalid dtype code " (str dtype))))
+        ((not (rt-ok? count)) count)
+        (t (let* (((numel i64) (cdr count))
+                  (bytes (bytes-mul numel esz)))
+             (if (and (rt-ok? bytes) (fx<= (cdr bytes) (fx- 1152921504606846975 (pad-bytes dtype numel))))
+               (rt-ok (cons numel (cdr bytes)))
+               (rt-err (ERR-SHAPE) "buffer byte size overflow")))))))
+
+  ;; Table header words at base
+
+  (def- H-SEED () -> i64 0)
+  (def- H-GEN () -> i64 1)
+  (def- H-SLOTS () -> i64 2)
+  (def- H-SLOT-CAP () -> i64 3)
+  (def- H-SLOT-USED () -> i64 4)
+  (def- H-SLOT-FREE () -> i64 5)
+  (def- H-LIVE () -> i64 6)
+  (def- H-HOST-BYTES () -> i64 7)
+  (def- H-DEV-BYTES () -> i64 8)
+  (def- H-PEAK () -> i64 9)
+  (def- H-PINNED () -> i64 10)
+  (def- H-WORDS () -> i64 11)
+
+  ;; Reads header word w.
+  (def- hget ((tbl TensorTable) (w i64)) -> i64 !ffi
+    (ffi-read-i64-fx (tensortable-base tbl) (fx* w 8)))
+
+  ;; Writes header word w.
+  (def- hset! ((tbl TensorTable) (w i64) (v i64)) -> nil !ffi
+    (ffi-write-i64 (tensortable-base tbl) (fx* w 8) v))
+
+  ;; Adds d to header word w.
+  (def- hadd! ((tbl TensorTable) (w i64) (d i64)) -> nil !ffi
+    (hset! tbl w (fx+ (hget tbl w) d)))
+
+  ;; Slot fields, followed by the dimensions. A slot with handle 0 holds no tensor.
+
+  (def- F-HANDLE () -> i64 0)
+  (def- F-DTYPE () -> i64 1)
+  (def- F-NUMEL () -> i64 2)
+  (def- F-NBYTES () -> i64 3)
+  (def- F-RANK () -> i64 4)
+  (def- F-CUDA () -> i64 5)
+  (def- F-OWNED () -> i64 6)
+  (def- F-PTR () -> i64 7)
+  (def- F-PINS () -> i64 8)
+  (def- F-NEXT () -> i64 9)
+  (def- F-DIMS () -> i64 10)
+  (def- SLOT-BYTES () -> i64 208)
+
+  ;; Who releases the memory of a slot, in F-OWNED: the free-fn of the caller, the table, or nobody for a mapped file.
+  (def- OWN-CALLBACK () -> i64 0)
+  (def- OWN-TABLE () -> i64 1)
+  (def- OWN-MMAP () -> i64 2)
+
+  ;; Slot index bits of a handle, and the most slots they can name.
+  (def- SLOT-BITS () -> i64 20)
+  (def- MAX-SLOTS () -> i64 1048576)
+
+  ;; Largest generation part of a handle. With 20 slot bits, a handle then stays below 2^60 and is a positive i64.
+  (def- GEN-MAX () -> i64 1099511627775)
+
+  ;; Bits of the seed that count. They leave at least 2^39 handles before a table runs out of them.
+  (def- SEED-MASK () -> i64 549755813887)
+
+  ;; Reads field f of slot i.
+  (def- sget ((tbl TensorTable) (i i64) (f i64)) -> i64 !ffi
+    (ffi-read-i64-fx (hget tbl (H-SLOTS)) (fx+ (fx* i (SLOT-BYTES)) (fx* f 8))))
+
+  ;; Writes field f of slot i.
+  (def- sset! ((tbl TensorTable) (i i64) (f i64) (v i64)) -> nil !ffi
+    (ffi-write-i64 (hget tbl (H-SLOTS)) (fx+ (fx* i (SLOT-BYTES)) (fx* f 8)) v))
+
+  ;; Creates an empty table: (ok . TensorTable). The first handle is (handle-seed + 1) << 20. Use a random seed, so that
+  ;; handles from an earlier session are stale here. Only its low 39 bits count.
+  (def tensor-table-new ((handle-seed i64)) -> (pair sym any) !ffi
+    (let ((base (libc-calloc (H-WORDS) 8))
+          (slots (libc-calloc 64 (SLOT-BYTES))))
+      (if (or (fx= base 0) (fx= slots 0))
+        (progn (libc-free base)
+               (libc-free slots)
+               (rt-err (ERR-OOM) "tensor table: out of host memory"))
+        (let ((tbl (make-tensortable base)))
+          (hset! tbl (H-SEED) (fxand handle-seed (SEED-MASK)))
+          (hset! tbl (H-SLOTS) slots)
+          (hset! tbl (H-SLOT-CAP) 64)
+          (hset! tbl (H-SLOT-FREE) -1)
+          (rt-ok tbl)))))
+
+  ;; Slot allocation
+
+  ;; Doubles the slot array. Returns nil and changes nothing when memory runs out.
+  (def- grow-slots! ((tbl TensorTable)) -> bool !ffi
+    (let* ((n (fx* 2 (hget tbl (H-SLOT-CAP))))
+           (slots (libc-realloc (hget tbl (H-SLOTS)) (fx* n (SLOT-BYTES)))))
+      (if (fx= slots 0)
+        nil
+        (progn (hset! tbl (H-SLOTS) slots)
+               (hset! tbl (H-SLOT-CAP) n)
+               t))))
+
+  ;; Takes an empty slot: (ok . index).
+  (def- take-slot! ((tbl TensorTable)) -> (pair sym any) !ffi
+    (let ((i (hget tbl (H-SLOT-FREE)))
+          (used (hget tbl (H-SLOT-USED))))
+      (cond
+        ((fx>= i 0) (hset! tbl (H-SLOT-FREE) (sget tbl i (F-NEXT))) (rt-ok i))
+        ((fx>= used (MAX-SLOTS)) (rt-err (ERR-OOM) "slot table full"))
+        ((or (fx< used (hget tbl (H-SLOT-CAP))) (grow-slots! tbl))
+         (hset! tbl (H-SLOT-USED) (fx+ used 1))
+         (sset! tbl used (F-HANDLE) 0)
+         (rt-ok used))
+        (t (rt-err (ERR-OOM) "tensor table: out of host memory")))))
+
+  ;; Puts slot i, which holds no tensor, on the list of empty slots.
+  (def- give-slot! ((tbl TensorTable) (i i64)) -> nil !ffi
+    (sset! tbl i (F-NEXT) (hget tbl (H-SLOT-FREE)))
+    (hset! tbl (H-SLOT-FREE) i))
+
+  ;; Writes the dimensions of slot i from index k on.
+  (def- put-dims! ((tbl TensorTable) (i i64) (k i64) (dims (list i64))) -> i64 !ffi
+    (if (null dims)
+      k
+      (progn (sset! tbl i (fx+ (F-DIMS) k) (car dims))
+             (put-dims! tbl i (fx+ k 1) (cdr dims)))))
+
+  ;; Reads dimensions k-1 down to 0 of slot i in front of acc.
+  (def- get-dims ((tbl TensorTable) (i i64) (k i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx= k 0)
+      acc
+      (get-dims tbl i (fx- k 1) (cons (sget tbl i (fx+ (F-DIMS) (fx- k 1))) acc))))
+
+  ;; Adds a tensor of nbytes to the totals, or removes it when sign is -1.
+  (def- count-tensor! ((tbl TensorTable) (cuda i64) (nbytes i64) (sign i64)) -> nil !ffi
+    (hadd! tbl (H-LIVE) sign)
+    (hadd! tbl (if (fx= cuda 1) (H-DEV-BYTES) (H-HOST-BYTES)) (fx* sign nbytes))
+    (let ((now (fx+ (hget tbl (H-HOST-BYTES)) (hget tbl (H-DEV-BYTES)))))
+      (if (fx> now (hget tbl (H-PEAK))) (hset! tbl (H-PEAK) now) nil)))
+
+  ;; Fills slot i with a tensor at ptr and returns its new handle.
+  (def- fill-slot! ((tbl TensorTable) (i i64) (dtype i64) (shape (list i64)) (numel i64) (nbytes i64) (cuda i64)
+                    (owned i64) (ptr i64)) -> i64 !ffi
+    (let* ((gen (fx+ (hget tbl (H-GEN)) 1))
+           (h (fx+ (fxshl (fx+ (hget tbl (H-SEED)) gen) (SLOT-BITS)) i)))
+      (hset! tbl (H-GEN) gen)
+      (sset! tbl i (F-HANDLE) h)
+      (sset! tbl i (F-DTYPE) dtype)
+      (sset! tbl i (F-NUMEL) numel)
+      (sset! tbl i (F-NBYTES) nbytes)
+      (sset! tbl i (F-RANK) (put-dims! tbl i 0 shape))
+      (sset! tbl i (F-CUDA) cuda)
+      (sset! tbl i (F-OWNED) owned)
+      (sset! tbl i (F-PTR) ptr)
+      (sset! tbl i (F-PINS) 0)
+      (count-tensor! tbl cuda nbytes 1)
+      h))
+
+  ;; Gets memory for an empty slot i from alloc-fn and fills the slot: (ok . handle). An empty tensor needs no memory.
+  ;; On an error the slot is empty again.
+  (def- (alloc-into! !a) ((tbl TensorTable) (i i64) (dtype i64) (shape (list i64)) (numel i64) (nbytes i64) (cuda i64)
+                          (owned i64) (alloc-fn (fn (i64) (pair sym any) !a))) -> (pair sym any) (!ffi !a)
+    (let ((mem (if (fx= nbytes 0) (rt-ok 0) (alloc-fn (padded-bytes dtype numel nbytes)))))
+      (if (not (rt-ok? mem))
+        (progn (give-slot! tbl i) mem)
+        (let (((ptr i64) (cdr mem)))
+          (if (and (fx<= ptr 0) (fx> nbytes 0))
+            (progn (give-slot! tbl i)
+                   (rt-err (ERR-INTERNAL) "allocator returned a NULL pointer"))
+            (rt-ok (fill-slot! tbl i dtype shape numel nbytes cuda owned ptr)))))))
+
+  ;; Checks dtype and shape, takes a slot and allocates: (ok . handle).
+  (def- (new-tensor! !a) ((tbl TensorTable) (dtype i64) (shape (list i64)) (cuda i64) (owned i64)
+                          (alloc-fn (fn (i64) (pair sym any) !a))) -> (pair sym any) (!ffi !a)
+    (let ((size (tensor-size dtype shape)))
+      (cond
+        ((not (rt-ok? size)) size)
+        ((fx>= (fx+ (hget tbl (H-SEED)) (hget tbl (H-GEN))) (GEN-MAX)) (rt-err (ERR-OOM) "tensor handles exhausted"))
+        (t (let (((nn (pair i64 i64)) (cdr size))
+                 (slot (take-slot! tbl)))
+             (if (rt-ok? slot)
+               (let (((i i64) (cdr slot)))
+                 (alloc-into! tbl i dtype shape (car nn) (cdr nn) cuda owned alloc-fn))
+               slot))))))
+
+  ;; Handle lookup
+
+  ;; Slot index of a live tensor, or -1. The slot must hold exactly this handle, so an old generation never matches.
+  (def- find-slot ((tbl TensorTable) (handle i64)) -> i64 !ffi
+    (let ((i (fxand handle (fx- (MAX-SLOTS) 1))))
+      (if (and (fx> handle 0) (fx< i (hget tbl (H-SLOT-USED))) (fx= (sget tbl i (F-HANDLE)) handle)) i -1)))
+
+  ;; The error for a handle that names no live tensor.
+  (def- stale ((handle i64)) -> (pair sym any)
+    (rt-err (ERR-STALE-HANDLE) (cat "stale handle " (str handle))))
+
+  ;; Builds the public view of slot i.
+  (def- read-slot ((tbl TensorTable) (i i64)) -> TensorSlot !ffi
+    (let ((cuda (fx= (sget tbl i (F-CUDA)) 1))
+          (ptr (sget tbl i (F-PTR))))
+      (make-tensorslot (sget tbl i (F-HANDLE)) (sget tbl i (F-DTYPE)) (sget tbl i (F-NUMEL)) (sget tbl i (F-NBYTES))
+                       (get-dims tbl i (sget tbl i (F-RANK)) nil)
+                       cuda (if cuda 0 ptr) (if cuda ptr 0) (fx> (sget tbl i (F-PINS)) 0)
+                       (fx= (sget tbl i (F-OWNED)) (OWN-MMAP)))))
+
+  ;; Returns (ok . TensorSlot), a copy that does not follow later changes. Do not keep its pointers past the next free.
+  (def tensor-get ((tbl TensorTable) (handle i64)) -> (pair sym any) !ffi
+    (let ((i (find-slot tbl handle)))
+      (if (fx< i 0) (stale handle) (rt-ok (read-slot tbl i)))))
+
+  ;; Allocation and data
+
+  ;; Zeroes the memory of host tensor handle, spare element included, so that a client never reads old data of a pool.
+  (def- zero-tensor! ((tbl TensorTable) (handle i64)) -> nil !ffi
+    (let ((i (find-slot tbl handle)))
+      (host-mem-zero! (sget tbl i (F-PTR))
+                      (padded-bytes (sget tbl i (F-DTYPE)) (sget tbl i (F-NUMEL)) (sget tbl i (F-NBYTES))))))
+
+  ;; Allocates a tensor with memory from alloc-fn: (ok . handle). Host memory is zeroed; device memory is not, since
+  ;; that needs a driver call. An odd count of f16 or bf16 elements requests one more element, which kernels may read.
+  (def (tensor-alloc! !a) ((tbl TensorTable) (dtype i64) (shape (list i64)) (is-cuda bool)
+                           (alloc-fn (fn (i64) (pair sym any) !a))) -> (pair sym any) (!ffi !a)
+    (let ((res (new-tensor! tbl dtype shape (if is-cuda 1 0) (OWN-CALLBACK) alloc-fn)))
+      (if (and (rt-ok? res) (not is-cuda))
+        (let (((h i64) (cdr res)))
+          (zero-tensor! tbl h)
+          res)
+        res)))
+
+  ;; Copies bs into slot i, whose tensor has exactly as many bytes.
+  (def- put-bytes! ((tbl TensorTable) (i i64) (bs str)) -> nil !ffi
+    (if (fx= (len bs) 0)
+      nil
+      (progn (ffi-write-bytes (sget tbl i (F-PTR)) (sget tbl i (F-NBYTES)) bs) nil)))
+
+  ;; The error for data whose length differs from the size of its tensor.
+  (def- wrong-length ((have i64) (want i64)) -> (pair sym any)
+    (rt-err (ERR-INVALID-ARG) (cat "tensor data has " (str have) " bytes, expected " (str want))))
+
+  ;; Creates a host tensor from raw little-endian bytes: (ok . handle). The table owns this memory, and tensor-free!
+  ;; releases it without calling free-fn.
+  (def tensor-alloc-from-bytes! ((tbl TensorTable) (dtype i64) (shape (list i64)) (bs str)) -> (pair sym any) !ffi
+    (let ((size (tensor-size dtype shape)))
+      (if (not (rt-ok? size))
+        size
+        (let (((nn (pair i64 i64)) (cdr size)))
+          (if (not (fx= (cdr nn) (len bs)))
+            (wrong-length (len bs) (cdr nn))
+            (let ((res (new-tensor! tbl dtype shape 0 (OWN-TABLE) host-mem-alloc)))
+              (if (rt-ok? res)
+                (let (((h i64) (cdr res)))
+                  (zero-pad! tbl h)
+                  (put-bytes! tbl (find-slot tbl h) bs)
+                  res)
+                res)))))))
+
+  ;; Makes a tensor of the bytes at ptr inside a mapped file, without a copy: (ok . handle). The caller keeps the mapping
+  ;; until the tensor is freed and unmaps it afterwards, because one mapping holds many tensors. The table never writes
+  ;; to it. An odd count of f16 or bf16 elements has no spare element, since the next bytes belong to something else.
+  (def tensor-adopt-mmap! ((tbl TensorTable) (dtype i64) (shape (list i64)) (ptr i64)) -> (pair sym any) !ffi
+    (if (fx<= ptr 0)
+      (rt-err (ERR-INVALID-ARG) "tensor-adopt-mmap!: NULL pointer")
+      (new-tensor! tbl dtype shape 0 (OWN-MMAP) (lambda ((n i64)) (rt-ok ptr)))))
+
+  ;; Zeroes only the spare element of a tensor, if it has one.
+  (def- zero-pad! ((tbl TensorTable) (handle i64)) -> nil !ffi
+    (let* ((i (find-slot tbl handle))
+           (n (sget tbl i (F-NBYTES)))
+           (pad (pad-bytes (sget tbl i (F-DTYPE)) (sget tbl i (F-NUMEL)))))
+      (if (fx= pad 0) nil (host-mem-zero! (fx+ (sget tbl i (F-PTR)) n) pad))))
+
+  ;; The error for direct access to device memory.
+  (def- on-device ((who str)) -> (pair sym any)
+    (rt-err (ERR-INVALID-ARG) (cat who ": tensor is in device memory; copy it through the driver")))
+
+  ;; Copies the bytes of a host tensor: (ok . str). At most 256 MiB, like one DOWNLOAD reply of the C runtime.
+  (def tensor-read-bytes ((tbl TensorTable) (handle i64)) -> (pair sym any) !ffi
+    (let* ((i (find-slot tbl handle))
+           (n (if (fx< i 0) 0 (sget tbl i (F-NBYTES)))))
+      (cond
+        ((fx< i 0) (stale handle))
+        ((fx= (sget tbl i (F-CUDA)) 1) (on-device "tensor-read-bytes"))
+        ((fx> n 268435456) (rt-err (ERR-INVALID-ARG) "tensor-read-bytes: tensor is larger than 256 MiB"))
+        ((fx= n 0) (rt-ok ""))
+        (t (rt-ok (ffi-read-str (sget tbl i (F-PTR)) n))))))
+
+  ;; Overwrites a host tensor with bs, which must have exactly its size: (ok . nil).
+  (def tensor-write-bytes! ((tbl TensorTable) (handle i64) (bs str)) -> (pair sym any) !ffi
+    (let ((i (find-slot tbl handle)))
+      (cond
+        ((fx< i 0) (stale handle))
+        ((fx= (sget tbl i (F-CUDA)) 1) (on-device "tensor-write-bytes!"))
+        ((fx= (sget tbl i (F-OWNED)) (OWN-MMAP))
+         (rt-err (ERR-INVALID-ARG) "tensor-write-bytes!: tensor is in a mapped file"))
+        ((not (fx= (len bs) (sget tbl i (F-NBYTES)))) (wrong-length (len bs) (sget tbl i (F-NBYTES))))
+        (t (put-bytes! tbl i bs)
+           (rt-ok nil)))))
+
+  ;; Release
+
+  ;; Adds the tensor of slot i to the totals (sign 1) or takes it out (sign -1).
+  (def- count-slot! ((tbl TensorTable) (i i64) (sign i64)) -> nil !ffi
+    (if (fx> (sget tbl i (F-PINS)) 0) (hadd! tbl (H-PINNED) sign) nil)
+    (count-tensor! tbl (sget tbl i (F-CUDA)) (sget tbl i (F-NBYTES)) sign))
+
+  ;; Releases the memory of slot i and empties the slot. The handle is dead while free-fn runs: if that raises, the
+  ;; memory leaks but cannot be freed twice. If it returns an error, the memory still exists and the handle works again.
+  (def- (release-slot! !f) ((tbl TensorTable) (i i64) (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any)
+    (!ffi !f)
+    (let ((h (sget tbl i (F-HANDLE)))
+          (ptr (sget tbl i (F-PTR))))
+      (sset! tbl i (F-HANDLE) 0)
+      (count-slot! tbl i -1)
+      (let ((res (cond ((fx= ptr 0) (rt-ok nil))
+                       ((fx= (sget tbl i (F-OWNED)) (OWN-TABLE)) (host-mem-free ptr))
+                       ((fx= (sget tbl i (F-OWNED)) (OWN-MMAP)) (rt-ok nil))
+                       (t (free-fn ptr)))))
+        (if (rt-ok? res)
+          (progn (give-slot! tbl i)
+                 (rt-ok nil))
+          (progn (sset! tbl i (F-HANDLE) h)
+                 (count-slot! tbl i 1)
+                 res)))))
+
+  ;; Frees a tensor: (ok . nil). A second free of the same handle is ERR_STALE_HANDLE, and a pinned tensor is refused.
+  (def (tensor-free! !f) ((tbl TensorTable) (handle i64) (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any)
+    (!ffi !f)
+    (let ((i (find-slot tbl handle)))
+      (cond
+        ((fx< i 0) (stale handle))
+        ((fx> (sget tbl i (F-PINS)) 0) (rt-err (ERR-INVALID-ARG) (cat "tensor " (str handle) " is pinned")))
+        (t (release-slot! tbl i free-fn)))))
+
+  ;; Keeps a tensor from being freed until a matching tensor-unpin!: (ok . nil). Pins nest, so that two plans can hold
+  ;; the same tensor.
+  (def tensor-pin! ((tbl TensorTable) (handle i64)) -> (pair sym any) !ffi
+    (let ((i (find-slot tbl handle)))
+      (if (fx< i 0)
+        (stale handle)
+        (let ((pins (sget tbl i (F-PINS))))
+          (sset! tbl i (F-PINS) (fx+ pins 1))
+          (if (fx= pins 0) (hadd! tbl (H-PINNED) 1) nil)
+          (rt-ok nil)))))
+
+  ;; Takes back one pin: (ok . nil), or an error if the tensor is not pinned.
+  (def tensor-unpin! ((tbl TensorTable) (handle i64)) -> (pair sym any) !ffi
+    (let* ((i (find-slot tbl handle))
+           (pins (if (fx< i 0) 0 (sget tbl i (F-PINS)))))
+      (cond
+        ((fx< i 0) (stale handle))
+        ((fx= pins 0) (rt-err (ERR-INVALID-ARG) (cat "tensor " (str handle) " is not pinned")))
+        (t (sset! tbl i (F-PINS) (fx- pins 1))
+           (if (fx= pins 1) (hadd! tbl (H-PINNED) -1) nil)
+           (rt-ok nil)))))
+
+  ;; Returns (ok . TensorStats).
+  (def tensor-stats ((tbl TensorTable)) -> (pair sym any) !ffi
+    (rt-ok (make-tensorstats (hget tbl (H-LIVE)) (hget tbl (H-HOST-BYTES)) (hget tbl (H-DEV-BYTES))
+                             (hget tbl (H-PEAK)) (hget tbl (H-PINNED)) (hget tbl (H-GEN)))))
+
+  ;; Frees slots i and up. Goes on after an error, so that one bad block does not leak the rest, and returns the first.
+  (def- (free-loop! !f) ((tbl TensorTable) (i i64) (free-fn (fn (i64) (pair sym any) !f)) (freed i64)
+                         (first-err (? (pair sym any)))) -> (pair sym any) (!ffi !f)
+    (cond
+      ((fx>= i (hget tbl (H-SLOT-USED))) (if (null first-err) (rt-ok freed) first-err))
+      ((fx= (sget tbl i (F-HANDLE)) 0) (free-loop! tbl (fx+ i 1) free-fn freed first-err))
+      (t (let ((res (release-slot! tbl i free-fn)))
+           (if (rt-ok? res)
+             (free-loop! tbl (fx+ i 1) free-fn (fx+ freed 1) first-err)
+             (free-loop! tbl (fx+ i 1) free-fn freed (if (null first-err) res first-err)))))))
+
+  ;; Frees every tensor, pinned ones too, at the end of a session: (ok . number freed). On an error, only the tensors
+  ;; that free-fn could not release stay valid. The table can be used again, and old handles stay stale.
+  (def (tensor-free-all! !f) ((tbl TensorTable) (free-fn (fn (i64) (pair sym any) !f))) -> (pair sym any) (!ffi !f)
+    (free-loop! tbl 0 free-fn 0 nil))
+
+  ;; Releases an empty table: (ok . nil). The TensorTable value must not be used afterwards.
+  (def tensor-table-destroy! ((tbl TensorTable)) -> (pair sym any) !ffi
+    (if (fx> (hget tbl (H-LIVE)) 0)
+      (rt-err (ERR-INVALID-ARG) (cat "tensor table still holds " (str (hget tbl (H-LIVE))) " tensors"))
+      (progn (libc-free (hget tbl (H-SLOTS)))
+             (libc-free (tensortable-base tbl))
+             (rt-ok nil)))))

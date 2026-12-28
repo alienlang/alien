@@ -1,0 +1,207 @@
+;;; ext/ml/rt_aln/core/context.aln -- Runtime context of the pure Alien ML runtime: device, options, handle seed, poison.
+;;; A context is an immutable value, so ctx-poison! and ctx-destroy! return the context that the caller must keep.
+;;; A fallible call returns (ok . value) or (err . RtErr). Creating a context reads the OS random source (!fs-ro).
+
+(module core.context
+  (export RtContext make-RtContext RtContext-p RtContext-dev RtContext-cu-ctx RtContext-cu-dev RtContext-handle-seed
+          RtContext-deterministic RtContext-tf32 RtContext-num-threads RtContext-pool-cap-bytes RtContext-poisoned
+          RtContext-poison-msg RtContext-unbound RtContext-with-pool-cap-bytes CtxStep ctxstep-ctx ctxstep-res
+          HANDLE-GEN-MASK env-flag? env-pool-cap-bytes
+          ctx-create-cpu ctx-create-cuda ctx-destroy! ctx-poison! ctx-poisoned? ctx-info-str ctx-info-str-with)
+  (import core.device :as d)
+  (import core.error :as e)
+  (import str :as s)
+
+  ;; State of one runtime session. cu-ctx is the retained primary CUcontext, or 0 on the CPU, and cu-dev is the driver
+  ;; device that it was retained on, which its release needs. pool-cap-bytes limits the idle blocks of the device memory
+  ;; pool, where 0 means no limit. unbound records that teardown has already found cu-ctx not current, or has made it not
+  ;; current, so that a retry never unbinds a later session that bound the same primary context.
+  (struct RtContext
+    (dev d/DeviceInfo) (cu-ctx i64) (cu-dev i64) (handle-seed i64) (deterministic bool) (tf32 bool) (num-threads i64)
+    (pool-cap-bytes i64) (poisoned bool) (poison-msg str) (unbound bool))
+
+  ;; The context to keep after teardown, and the result of that teardown. Keep the context after an error too, because it
+  ;; records which step has already completed.
+  (struct CtxStep (ctx RtContext) (res (pair sym any)))
+
+  ;; Options
+
+  ;; Largest handle generation. 45 bits and a 15-bit slot index keep a handle positive in a 61-bit integer.
+  (def HANDLE-GEN-MASK () -> i64 35184372088831)
+
+  ;; Value of a switch such as ALIEN_ML_DETERMINISTIC or ALIEN_ML_TF32: only the exact text "1" turns it on.
+  (def env-flag? ((v (? str))) -> bool
+    (equal v "1"))
+
+  ;; Converts ALIEN_ML_CU_POOL_MAX_MB to (ok . bytes), where an unset or empty value means no limit. The value is a
+  ;; plain MiB count of at most 9 digits and 16 TiB. alien-ml-rt warns about any other value and then sets no limit.
+  (def env-pool-cap-bytes ((v (? str))) -> (pair sym any)
+    (if (or (null v) (equal v ""))
+      (e/rt-ok 0)
+      (let ((mb (if (fx> (len v) 9) -1 (d/parse-digits v 0 16777216))))
+        (if (fx< mb 0)
+          (e/rt-err (e/ERR-INVALID-ARG) (cat "malformed ALIEN_ML_CU_POOL_MAX_MB=" v))
+          (e/rt-ok (fx* mb 1048576))))))
+
+  ;; Host threads to use: 8 when n is not positive, and never more than the 16 that the pool supports.
+  (def- clamp-threads ((n i64)) -> i64
+    (cond ((fx<= n 0) 8) ((fx> n 16) 16) (t n)))
+
+  ;; Lifecycle
+
+  ;; Folds the bytes of a random string into an integer.
+  (def- bytes-int ((b str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len b)) acc (bytes-int b (fx+ i 1) (fx+ (fx* acc 256) (byte b i)))))
+
+  ;; First handle generation of a session. It is random, so that a handle from another session or from before a
+  ;; restart does not look valid here. Raises when the OS gives no random bytes.
+  (def- random-handle-seed () -> i64 !fs-ro
+    (fxand (bytes-int (sys-random-bytes 6) 0 0) (HANDLE-GEN-MASK)))
+
+  ;; Creates a context on the host CPU.
+  (def ctx-create-cpu ((num-threads i64) (deterministic bool) (tf32 bool)) -> RtContext !fs-ro
+    (make-RtContext (d/probe-cpu-device) 0 0 (random-handle-seed) deterministic tf32 (clamp-threads num-threads) 0 nil "" nil))
+
+  ;; Adds the message of a failed release to error r, because the retained context is then lost.
+  (def- with-release-err ((r (pair sym any)) (released (pair sym any))) -> (pair sym any)
+    (if (e/rt-ok? released)
+      r
+      (e/rt-err (e/rt-err-code r) (cat (e/rt-err-msg r) "; then the release failed: " (e/rt-err-msg released)))))
+
+  ;; Retains the primary context of driver device dev and makes it current: (ok . CUcontext). A context that cannot
+  ;; be made current is released again.
+  (def- (retain-ctx !e) ((cu-api (fn (sym i64 i64) (pair sym any) !e)) (dev i64)) -> (pair sym any) !e
+    (let ((held (cu-api 'ctx-retain dev 0)))
+      (if (not (e/rt-ok? held))
+        (d/cuda-start-err held)
+        (let ((bound (cu-api 'ctx-set-current (cdr held) 0)))
+          (if (e/rt-ok? bound)
+            held
+            (with-release-err (d/cuda-start-err bound) (cu-api 'ctx-release dev 0)))))))
+
+  ;; Creates a context on a CUDA device: (ok . RtContext). The calling thread keeps the primary context current until
+  ;; ctx-destroy!. The seed is drawn first, because a failure to draw it raises and would leak a retained context.
+  (def (ctx-create-cuda !e)
+       ((cu-api (fn (sym i64 i64) (pair sym any) !e)) (device-id i64) (num-threads i64) (deterministic bool)
+        (tf32 bool) (pool-cap-bytes i64))
+       -> (pair sym any) (!fs-ro !e)
+    (if (fx< pool-cap-bytes 0)
+      (e/rt-err (e/ERR-INVALID-ARG) (cat "negative pool cap: " (str pool-cap-bytes)))
+      (let* ((seed (random-handle-seed))
+             (probed (d/probe-cuda-device cu-api device-id))
+             (got (if (e/rt-ok? probed) (cu-api 'device-get device-id 0) probed))
+             (held (if (e/rt-ok? got) (retain-ctx cu-api (cdr got)) (d/cuda-start-err got))))
+        (if (e/rt-ok? held)
+          (e/rt-ok (make-RtContext (cdr probed) (cdr held) (cdr got) seed deterministic tf32 (clamp-threads num-threads)
+                                    pool-cap-bytes nil "" nil))
+          held))))
+
+  ;; Makes the context of ctx not current when it is current, as (completed . result). The step completes when the driver
+  ;; says that another context or none is current, and when the unbinding itself succeeds. It does not complete when the
+  ;; driver cannot say what is current or refuses to unbind, so a retry still has to try it.
+  (def- (unbind-ctx !e) ((cu-api (fn (sym i64 i64) (pair sym any) !e)) (ctx RtContext)) -> (pair bool (pair sym any)) !e
+    (let ((bound (cu-api 'ctx-get-current 0 0)))
+      (cond
+        ((not (e/rt-ok? bound)) (cons nil bound))
+        ((not (= (cdr bound) (RtContext-cu-ctx ctx))) (cons t bound))
+        (t (let ((r (cu-api 'ctx-set-current 0 0))) (cons (e/rt-ok? r) r))))))
+
+  ;; Unbinds the primary context from this thread and releases it, also when ctx is poisoned or the unbinding fails.
+  ;; The result is (ok . nil) or an error, beside the context to keep. Does nothing for a CPU context. Call it after
+  ;; everything that uses the device is gone, and call it again with the returned context after an error, unless the
+  ;; message starts with "context released": then only the unbinding failed. Once the unbinding has completed, a retry
+  ;; only releases. It does not even ask what is current, because a later session may by then have bound the same primary
+  ;; context, whose handle alone could not tell the two bindings apart.
+  (def (ctx-destroy! !e) ((cu-api (fn (sym i64 i64) (pair sym any) !e)) (ctx RtContext)) -> CtxStep !e
+    (if (fx= (RtContext-cu-ctx ctx) 0)
+      (make-ctxstep ctx (e/rt-ok nil))
+      (let* ((step (if (RtContext-unbound ctx) (cons t (e/rt-ok nil)) (unbind-ctx cu-api ctx)))
+             (after (RtContext-with-unbound ctx (car step)))
+             (released (cu-api 'ctx-release (RtContext-cu-dev ctx) 0))
+             (unbound (cdr step)))
+        (make-ctxstep
+          after
+          (cond
+            ((not (e/rt-ok? released)) released)
+            ((not (e/rt-ok? unbound)) (e/rt-err (e/rt-err-code unbound) (cat "context released, but " (e/rt-err-msg unbound))))
+            (t (e/rt-ok nil)))))))
+
+  ;; Marks a session unusable after a fault that leaves device memory undefined. The first message stays, because
+  ;; later failures are usually its consequences.
+  (def ctx-poison! ((ctx RtContext) (msg str)) -> RtContext
+    (if (RtContext-poisoned ctx)
+      ctx
+      (RtContext-with-poison-msg (RtContext-with-poisoned ctx t) msg)))
+
+  ;; True when the session refuses all further work.
+  (def ctx-poisoned? ((ctx RtContext)) -> bool
+    (RtContext-poisoned ctx))
+
+  ;; INFO
+
+  ;; All fields of an INFO reply in wire order, each with its value in a new session. Clients read the two paths up
+  ;; to the end of the line, so they must stay last.
+  (def- info-template () -> str
+    (cat "backend=cpu device_id=0 device_name=cpu sm_arch=none cublas=0 cublas_gemm_ex=0 active_handles=0 "
+         "active_dyn_tables=0 active_blobs=0 epoch_depth=0 active_bytes=0 dyn_emb_bytes=0 peak_bytes=0 pool_bytes=0 "
+         "cuda_allocs=0 cuda_reuses=0 cuda_launches=0 cuda_syncs=0 cublas_calls=0 lt_tune_scratch_allocs=0 "
+         "last_batch_ms=0.000000 fp8_qgemm=none fa4_ready=0 fa4_launches=0 fa4_fwd_bf16_launches=0 "
+         "fa4_fwd_fp8_launches=0 fa4_bwd_bf16_launches=0 fa4_fwd_b256_launches=0 fa4_fwd_cg2_launches=0 "
+         "fa4_fwd_fp8_cg2_launches=0 hsoc_fa3_bf16_launches=0 hsoc_fa3_fp8_launches=0 hsoc_gg_launches=0 "
+         "hsoc_rms_launches=0 legacy_fa3_bf16_launches=0 legacy_fa3_fp8_launches=0 legacy_gg_tma_launches=0 "
+         "legacy_gg_fb_launches=0 gqa16_tc_launches=0 flash_bwd_v2_ready=0 flash_bwd_v2_launches=0 "
+         "flash_det_bwd_launches=0 xform_det_embed_launches=0 sk_swiglu_avail=0 sk_swiglu_m32_avail=0 "
+         "sk_swiglu_128x80_avail=0 sk_swiglu_m32_hits=0 sk_f32_inplace_hits=0 sk_f32_inplace_last_splitk=0 "
+         "lt_graph_ws_recycled=0 vram_free=0 vram_total=0 cp_ac=-1 nccl_pg_mask=0 capturing=0 live_graphs=0 "
+         "deterministic=0 cublas_workspaces=0 dist_colls=0 dist_coll_ns=0 dist_fx_inline=0 dist_fx_hdr=0 "
+         "dist_fx_trusted=0 dist_fx_audit_notes=0 dist_fx_lane_audits=0 dist_graph_colls=0 dist_graph_replays=0 "
+         "dist_graph_replay_colls=0 dist_graph_ns=0 dist_oneshot_colls=0 dist_oneshot_replay_colls=0 "
+         "dist_oneshot_ready_groups=0 dist_oneshot_transport=none dist_oneshot_reason=none dist_oneshot_errors=0 "
+         "dist_oneshot_drain_us=0 dist_oneshot_parked=0 dist_twoshot_colls=0 dist_oneshot_twoshot_colls=0 "
+         "dist_oneshot_twoshot_bytes=0 dist_hostred_colls=0 dist_hostred_bytes=0 dist_hostred_chunks=0 "
+         "dist_hostred_fallbacks=0 dist_hostred_min_bytes=0 llama3_mode=none llama3_mode_reason=none "
+         "llama3_step_replays=0 llama3_control_us=0 llama3_oneshot_bytes=0 llama3_oneshot_reason=none "
+         "llama3_gemm=none llama3_load_ms=0.0 llama3_rope_scaling=none llama3_kv_dtype=none llama3_spec=0 "
+         "host_allocs=0 arena_slot_reuses=0 arena_bytes=0 host_pool_bytes=0 cpu_fused=1 cpu_avx512=0 "
+         "cpu_avx512_bf16=0 qd_fast_hits=0 cpu_threads=8 pool_threads=0 tbe_scratch_bytes=0 qgemm_scratch_bytes=0 "
+         "cu_pool_bytes=0 cu_pool_cap_bytes=0 cu_pool_entries=0 cu_pool_trims=0 cu_pool_trimmed_bytes=0 "
+         "cu_pool_evictions=0 cu_pool_oom_flushes=0 cg_patch_hits=0 cg_patch_fallbacks=0 cg_d2d_bytes_saved=0 "
+         "cg_patch_node_sets=0 cg_patch_plans=0 cg_patch_rejects=0 session_dir= cache_dir="))
+
+  ;; Puts the values of m into the key=value fields of a template. Raises unless every key of m has a field.
+  (def- fill-info ((fields (list str)) (m (map str str)) (used i64) (acc (list str))) -> str
+    (if (null fields)
+      (if (fx= used (len m))
+        (string-join (reverse acc) " ")
+        (error (cat "ctx-info-str-with: no INFO field for one of " (str (map-keys m)))))
+      (let* ((field (car fields))
+             (key (sub field 0 (string-find field "=" 0))))
+        (if (has m key)
+          (fill-info (cdr fields) m (fx+ used 1) (cons (cat key "=" (get-or m key "")) acc))
+          (fill-info (cdr fields) m used (cons field acc))))))
+
+  ;; "1" for true and "0" for false.
+  (def- flag-str ((b bool)) -> str
+    (if b "1" "0"))
+
+  ;; INFO values that the context itself knows.
+  (def- ctx-info-values ((ctx RtContext)) -> (map str str)
+    (let ((dev (RtContext-dev ctx)))
+      (map "backend" (str (d/DeviceInfo-backend dev))
+           "device_id" (str (d/DeviceInfo-device-id dev))
+           "device_name" (d/DeviceInfo-name dev)
+           "sm_arch" (d/device-sm-arch dev)
+           "deterministic" (flag-str (RtContext-deterministic ctx))
+           "cpu_fused" (flag-str (not (d/DeviceInfo-is-cuda dev)))
+           "cpu_threads" (str (RtContext-num-threads ctx))
+           "cu_pool_cap_bytes" (str (RtContext-pool-cap-bytes ctx)))))
+
+  ;; Payload of an INFO reply, byte for byte as alien-ml-rt writes it. Modules that own counters or paths pass them in
+  ;; telemetry, which wins over the context. Raises on a telemetry key that INFO does not have.
+  (def ctx-info-str-with ((ctx RtContext) (telemetry (map str str))) -> str
+    (fill-info (s/split-str (info-template) " ") (map-merge (ctx-info-values ctx) telemetry) 0 nil))
+
+  ;; Payload of an INFO reply for a new session. vram_free and vram_total stay 0, which clients read as unknown,
+  ;; because the total alone would look like a full device.
+  (def ctx-info-str ((ctx RtContext)) -> str
+    (ctx-info-str-with ctx (map))))

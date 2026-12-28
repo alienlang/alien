@@ -1,0 +1,556 @@
+;;; ext/ml/rt_aln/ffi/cuda_vmm_ipc.aln -- CUDA driver calls for IPC, virtual memory, multicast, peer access and tensor maps.
+;;;
+;;; Each function is named after its driver call and returns (ok . value) or (err . RtErr):
+;;;   ERR_NO_CUDA       the driver library does not load, or it reports no device (100)
+;;;   ERR_UNSUPPORTED   this driver lacks the call; the multicast calls need CUDA 12.1 or later
+;;;   ERR_INVALID_ARG   an argument cannot be passed as its C type; the driver was not called
+;;;   ERR_OOM, ERR_CUDA the driver refused; the message holds the CUresult
+;;; Device addresses, contexts, streams, events, memory handles, sizes and offsets are integers of up to 64 bits, as in
+;;; ffi.cuda_driver: whatever the driver hands out can be passed on and released again. IPC handles and fabric handles are
+;;; strs of exactly 64 bytes, ready to send to another process.
+;;; Flag arguments that the driver reserves, and requires to be 0, are not parameters here.
+;;; The struct layouts are those of cuda.h on 64-bit Linux.
+
+(module ffi.cuda_vmm_ipc
+  (export VmmApi VmmApi-p cu-vmm-open cu-vmm-from-lib cu-vmm-from-syms cu-vmm-close cu-vmm-missing
+          IPC-SYMS VMM-SYMS MULTICAST-SYMS PEER-SYMS ALL-SYMS
+          HANDLE-NONE HANDLE-POSIX-FD HANDLE-FABRIC PROT-NONE PROT-READ PROT-READWRITE IPC-LAZY-PEER-ACCESS
+          AllocProp make-AllocProp alloc-prop MulticastProp make-MulticastProp TensorMap make-TensorMap
+          cu-ipc-get-mem-handle cu-ipc-open-mem-handle cu-ipc-close-mem-handle cu-ipc-get-event-handle
+          cu-ipc-open-event-handle
+          cu-mem-get-allocation-granularity cu-mem-address-reserve cu-mem-address-free cu-mem-create cu-mem-release
+          cu-mem-map cu-mem-unmap cu-mem-set-access cu-mem-export-to-shareable-handle
+          cu-mem-import-from-shareable-handle
+          cu-multicast-create cu-multicast-add-device cu-multicast-bind-mem cu-multicast-unbind
+          cu-multicast-get-granularity
+          cu-device-can-access-peer cu-device-get-p2p-attribute cu-ctx-enable-peer-access cu-ctx-disable-peer-access
+          cu-memcpy-peer-async cu-tensor-map-encode-tiled)
+  (import core.error :as e)
+
+  (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((handle c-ptr)) -> i32)
+  (extern-c c-dlerror "dlerror" () -> c-ptr)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+
+  ;; Entry points by symbol name, and the library to close, or 0 when somebody else owns it.
+  (struct VmmApi (lib int) (syms (map str int)))
+
+  ;; What cu-mem-create allocates: handle types that it may export (HANDLE-*, or-ed), and the device.
+  ;; compression, rdma and usage fill CUmemAllocationProp.allocFlags; 0 means the default.
+  (struct AllocProp (dev i64) (handle-types i64) (compression i64) (rdma i64) (usage i64))
+
+  ;; A multicast group: devices that will join, bytes, and exportable handle types.
+  (struct MulticastProp (devices i64) (size int) (handle-types i64))
+
+  ;; Arguments of cuTensorMapEncodeTiled. dims, box and elem-strides have one element per dimension, strides one less.
+  (struct TensorMap (dtype i64) (addr int) (dims (list int)) (strides (list int)) (box (list i64))
+                    (elem-strides (list i64)) (interleave i64) (swizzle i64) (l2-promotion i64) (oob-fill i64))
+
+  ;; ---- Constants of cuda.h ----
+
+  ;; CUmemAllocationHandleType.
+  (def HANDLE-NONE () -> i64 0)
+  (def HANDLE-POSIX-FD () -> i64 1)
+  (def HANDLE-FABRIC () -> i64 8)
+  ;; CUmemAccess_flags.
+  (def PROT-NONE () -> i64 0)
+  (def PROT-READ () -> i64 1)
+  (def PROT-READWRITE () -> i64 3)
+  ;; Flag of cu-ipc-open-mem-handle: enable peer access to the exporting device if needed.
+  (def IPC-LAZY-PEER-ACCESS () -> i64 1)
+  ;; Bytes of CUipcMemHandle, CUipcEventHandle and CUmemFabricHandle.
+  (def- handle-bytes () -> i64 64)
+
+  ;; ---- Symbols ----
+
+  ;; Sharing of allocations and events between processes.
+  (def IPC-SYMS () -> (list str)
+    '("cuIpcGetMemHandle" "cuIpcOpenMemHandle" "cuIpcCloseMemHandle" "cuIpcGetEventHandle" "cuIpcOpenEventHandle"))
+
+  ;; Virtual memory management.
+  (def VMM-SYMS () -> (list str)
+    '("cuMemGetAllocationGranularity" "cuMemAddressReserve" "cuMemAddressFree" "cuMemCreate" "cuMemRelease" "cuMemMap"
+      "cuMemUnmap" "cuMemSetAccess" "cuMemExportToShareableHandle" "cuMemImportFromShareableHandle"))
+
+  ;; NVLink multicast. A driver that has the symbols can still refuse the calls on a GPU without the hardware.
+  (def MULTICAST-SYMS () -> (list str)
+    '("cuMulticastCreate" "cuMulticastAddDevice" "cuMulticastBindMem" "cuMulticastUnbind" "cuMulticastGetGranularity"))
+
+  ;; Peer access and tensor maps.
+  (def PEER-SYMS () -> (list str)
+    '("cuDeviceCanAccessPeer" "cuDeviceGetP2PAttribute" "cuCtxEnablePeerAccess" "cuCtxDisablePeerAccess"
+      "cuMemcpyPeerAsync" "cuTensorMapEncodeTiled"))
+
+  ;; Every symbol of this module.
+  (def ALL-SYMS () -> (list str)
+    (append (IPC-SYMS) (append (VMM-SYMS) (append (MULTICAST-SYMS) (PEER-SYMS)))))
+
+  ;; Address of name in lib, or 0. cuIpcOpenMemHandle takes its _v2 first, as cuda.h does; both have the same arguments.
+  (def- lookup ((lib int) (name str)) -> int !ffi
+    (let ((v2 (if (equal name "cuIpcOpenMemHandle") (c-dlsym lib "cuIpcOpenMemHandle_v2") 0)))
+      (if (= v2 0) (c-dlsym lib name) v2)))
+
+  ;; Adds the names that lib has to syms.
+  (def- resolve ((lib int) (names (list str)) (syms (map str int))) -> (map str int) !ffi
+    (if (null names)
+      syms
+      (let ((p (lookup lib (car names))))
+        (resolve lib (cdr names) (if (= p 0) syms (map-put syms (car names) p))))))
+
+  ;; Opens the driver library, normally "libcuda.so.1". Missing symbols are not an error here: see cu-vmm-missing.
+  ;; dlopen("") would return the main program, so an empty path is refused.
+  (def cu-vmm-open ((path str)) -> (pair sym any) !ffi
+    (if (or (equal path "") (fx>= (bytes-find-byte path 0 0) 0))
+      (e/rt-err (e/ERR-INVALID-ARG) "cu-vmm-open: library path is empty or holds a NUL byte")
+      (let ((lib (c-dlopen path 2)))
+        (if (= lib 0)
+          (e/rt-err (e/ERR-NO-CUDA) (cat "dlopen " path ": " (or (ffi-read-cstr (c-dlerror) 65536) "unknown reason")))
+          (e/rt-ok (make-VmmApi lib (resolve lib (ALL-SYMS) (map))))))))
+
+  ;; Uses a driver library that the caller opened. The caller keeps it open and closes it.
+  (def cu-vmm-from-lib ((lib int)) -> (pair sym any) !ffi
+    (if (= lib 0)
+      (e/rt-err (e/ERR-INVALID-ARG) "cu-vmm-from-lib: null library handle")
+      (e/rt-ok (make-VmmApi 0 (resolve lib (ALL-SYMS) (map))))))
+
+  ;; Uses given entry points by symbol name, for tests with a mock driver.
+  (def cu-vmm-from-syms ((syms (map str int))) -> VmmApi
+    (make-VmmApi 0 syms))
+
+  ;; Closes a library that cu-vmm-open opened. No call through api may follow.
+  (def cu-vmm-close ((api VmmApi)) -> (pair sym any) !ffi
+    (cond
+      ((= (VmmApi-lib api) 0) (e/rt-ok nil))
+      ((fx= (c-dlclose (VmmApi-lib api)) 0) (e/rt-ok nil))
+      (t (e/rt-err (e/ERR-INTERNAL) "dlclose failed"))))
+
+  ;; Adds the names without an entry point to acc.
+  (def- missing ((syms (map str int)) (names (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null names) (reverse acc))
+      ((= (map-get-or syms (car names) 0) 0) (missing syms (cdr names) (cons (car names) acc)))
+      (t (missing syms (cdr names) acc))))
+
+  ;; The names that this driver lacks, in order: nil means that the whole group can be called.
+  (def cu-vmm-missing ((api VmmApi) (names (list str))) -> (list str)
+    (missing (VmmApi-syms api) names nil))
+
+  ;; ---- Checks and results ----
+
+  ;; Whether v can be passed as an argument of this kind. ptr and size are 64-bit words other than 0, off is any 64-bit
+  ;; word, and cint is a C int that is never negative, such as a device.
+  (def- arg-ok? ((kind sym) (v int)) -> bool
+    (case kind
+      ((ptr size) (and (> v 0) (<= v 18446744073709551615)))
+      (off (and (>= v 0) (<= v 18446744073709551615)))
+      (i32 (and (>= v -2147483648) (<= v 2147483647)))
+      (cint (and (>= v 0) (<= v 2147483647)))
+      (count (and (> v 0) (<= v 2147483647)))
+      (u32 (and (>= v 0) (<= v 4294967295)))
+      (u16 (and (>= v 0) (<= v 65535)))
+      (u8 (and (>= v 0) (<= v 255)))
+      (else nil)))
+
+  ;; Describes the first bad argument of args, a list of (kind name value), or returns "".
+  (def- bad-arg ((args (list any))) -> str
+    (cond
+      ((null args) "")
+      ((arg-ok? (nth 0 (car args)) (nth 2 (car args))) (bad-arg (cdr args)))
+      (t (cat (nth 1 (car args)) " = " (str (nth 2 (car args))) " is out of range"))))
+
+  ;; Returns the entry point of name once all arguments are valid. A missing symbol wins over a bad argument.
+  (def- ready ((api VmmApi) (name str) (args (list any))) -> (pair sym any)
+    (let ((f (map-get-or (VmmApi-syms api) name 0)))
+      (if (= f 0)
+        (e/rt-err (e/ERR-UNSUPPORTED) (cat name " is not in this CUDA driver"))
+        (let ((bad (bad-arg args)))
+          (if (equal bad "") (e/rt-ok f) (e/rt-err (e/ERR-INVALID-ARG) (cat name ": " bad)))))))
+
+  ;; Name of the CUresult values that these calls are known to return, or "".
+  (def- result-name ((rc i64)) -> str
+    (case rc
+      (1 " CUDA_ERROR_INVALID_VALUE")
+      (2 " CUDA_ERROR_OUT_OF_MEMORY")
+      (3 " CUDA_ERROR_NOT_INITIALIZED")
+      (4 " CUDA_ERROR_DEINITIALIZED")
+      (100 " CUDA_ERROR_NO_DEVICE")
+      (101 " CUDA_ERROR_INVALID_DEVICE")
+      (201 " CUDA_ERROR_INVALID_CONTEXT")
+      (205 " CUDA_ERROR_MAP_FAILED")
+      (206 " CUDA_ERROR_UNMAP_FAILED")
+      (208 " CUDA_ERROR_ALREADY_MAPPED")
+      (211 " CUDA_ERROR_NOT_MAPPED")
+      (217 " CUDA_ERROR_PEER_ACCESS_UNSUPPORTED")
+      (304 " CUDA_ERROR_OPERATING_SYSTEM")
+      (400 " CUDA_ERROR_INVALID_HANDLE")
+      (704 " CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED")
+      (705 " CUDA_ERROR_PEER_ACCESS_NOT_ENABLED")
+      (800 " CUDA_ERROR_NOT_PERMITTED")
+      (801 " CUDA_ERROR_NOT_SUPPORTED")
+      (999 " CUDA_ERROR_UNKNOWN")
+      (else "")))
+
+  ;; The error for a CUresult other than 0.
+  (def- cu-err ((name str) (rc i64)) -> (pair sym any)
+    (e/rt-err (e/cuda-rc-code rc) (cat name " returned " (str rc) (result-name rc))))
+
+  ;; Result of a call that returns nothing but its status.
+  (def- done ((name str) (rc i64)) -> (pair sym any)
+    (if (fx= rc 0) (e/rt-ok nil) (cu-err name rc)))
+
+  ;; Result of a call that wrote an address, a handle or a byte count at p. All 64 bits count: to refuse a large value here
+  ;; would leak what the driver just made. Success with 0 is an error, and there is nothing to release then.
+  (def- made ((name str) (rc i64) (p int)) -> (pair sym any) !ffi
+    (if (not (fx= rc 0))
+      (cu-err name rc)
+      (let ((v (ffi-read-u64 p 0)))
+        (if (= v 0) (e/rt-err (e/ERR-INTERNAL) (cat name " succeeded but returned 0")) (e/rt-ok v)))))
+
+  ;; Result of a call that wrote a 64-byte handle at p.
+  (def- made-bytes ((name str) (rc i64) (p int)) -> (pair sym any) !ffi
+    (if (fx= rc 0) (e/rt-ok (ffi-read-str p (handle-bytes))) (cu-err name rc)))
+
+  ;; Runs body with f bound to the entry point of name, or returns the error of ready.
+  (defmacro with-fn (f api name args &rest body)
+    `(let ((r# (ready ,api ,name ,args)))
+       (if (e/rt-ok? r#) (let ((,f (cdr r#))) ,@body) r#)))
+
+  ;; Allocates n zero bytes of C memory, or returns 0.
+  (def- zalloc ((n i64)) -> int !ffi
+    (let ((p (c-malloc n)))
+      (if (= p 0) nil (ffi-memset p 0 n))
+      p))
+
+  ;; Runs body, which returns a result, with p bound to n zero bytes of C memory that are freed afterwards.
+  (defmacro with-scratch (p n &rest body)
+    `(let ((,p (zalloc ,n)))
+       (if (= ,p 0)
+         (e/rt-err (e/ERR-OOM) "malloc failed")
+         (unwind-protect (progn ,@body) (c-free ,p)))))
+
+  ;; ---- IPC ----
+
+  ;; How a C function takes a 64-byte struct by value: 'stack on x86-64, 'pointer on AArch64, 'unknown elsewhere.
+  ;; uname also answers i686 or armv8l to a 64-bit process under setarch.
+  (def- by-value-abi () -> sym !ffi
+    (let ((p (zalloc 512)))
+      (if (= p 0)
+        'unknown
+        (let ((m (if (fx= (c-uname p) 0) (or (ffi-read-cstr (ffi-ptr-add p 260) 65) "") "")))
+          (c-free p)
+          (cond
+            ((member m '("x86_64" "i686")) 'stack)
+            ((member m '("aarch64" "armv8l")) 'pointer)
+            (t 'unknown))))))
+
+  ;; Calls f(out, handle, flags), where handle is the 64-byte struct at h, by value.
+  ;; System V x86-64 copies the struct to the stack and gives flags the second register. The four zeros fill the other
+  ;; argument registers, so that the eight words land on the stack. AAPCS64 passes the address of a copy.
+  (def- call-by-value ((abi sym) (f int) (out int) (h int) (flags i64)) -> i64 !ffi
+    (if (eq abi 'pointer)
+      (call-c-fn (c-fn (c-ptr c-ptr u32) -> i32) f out h flags)
+      (call-c-fn (c-fn (c-ptr u32 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64) -> i32) f
+                 out flags 0 0 0 0
+                 (ffi-read-u64 h 0) (ffi-read-u64 h 8) (ffi-read-u64 h 16) (ffi-read-u64 h 24)
+                 (ffi-read-u64 h 32) (ffi-read-u64 h 40) (ffi-read-u64 h 48) (ffi-read-u64 h 56))))
+
+  ;; Opens an IPC handle with name, which takes the handle by value. An event has no flags: the callee ignores them.
+  (def- open-handle ((api VmmApi) (name str) (handle str) (flags i64)) -> (pair sym any) !ffi
+    (with-fn f api name (list (list 'u32 "flags" flags))
+      (let ((abi (by-value-abi)))
+        (cond
+          ((not (fx= (len handle) (handle-bytes)))
+           (e/rt-err (e/ERR-INVALID-ARG) (cat name ": a handle has 64 bytes, not " (str (len handle)))))
+          ((eq abi 'unknown)
+           (e/rt-err (e/ERR-INTERNAL) (cat name ": unknown calling convention of this machine")))
+          (t
+           (with-scratch p 72
+             (let ((h (ffi-ptr-add p 8)))
+               (ffi-write-bytes h (handle-bytes) handle)
+               (made name (call-by-value abi f p h flags) p))))))))
+
+  ;; The 64-byte handle of the allocation that starts at addr, for another process.
+  (def cu-ipc-get-mem-handle ((api VmmApi) (addr int)) -> (pair sym any) !ffi
+    (with-fn f api "cuIpcGetMemHandle" (list (list 'ptr "addr" addr))
+      (with-scratch p 64
+        (made-bytes "cuIpcGetMemHandle" (call-c-fn (c-fn (c-ptr u64) -> i32) f p addr) p))))
+
+  ;; Maps the allocation of another process and returns its address here. flags is 0 or IPC-LAZY-PEER-ACCESS.
+  (def cu-ipc-open-mem-handle ((api VmmApi) (handle str) (flags i64)) -> (pair sym any) !ffi
+    (open-handle api "cuIpcOpenMemHandle" handle flags))
+
+  ;; Unmaps an address that cu-ipc-open-mem-handle returned.
+  (def cu-ipc-close-mem-handle ((api VmmApi) (addr int)) -> (pair sym any) !ffi
+    (with-fn f api "cuIpcCloseMemHandle" (list (list 'ptr "addr" addr))
+      (done "cuIpcCloseMemHandle" (call-c-fn (c-fn (u64) -> i32) f addr))))
+
+  ;; The 64-byte handle of an event made with CU_EVENT_INTERPROCESS and CU_EVENT_DISABLE_TIMING.
+  (def cu-ipc-get-event-handle ((api VmmApi) (event int)) -> (pair sym any) !ffi
+    (with-fn f api "cuIpcGetEventHandle" (list (list 'ptr "event" event))
+      (with-scratch p 64
+        (made-bytes "cuIpcGetEventHandle" (call-c-fn (c-fn (c-ptr c-ptr) -> i32) f p event) p))))
+
+  ;; Opens the event of another process. Release it with cuEventDestroy.
+  (def cu-ipc-open-event-handle ((api VmmApi) (handle str)) -> (pair sym any) !ffi
+    (open-handle api "cuIpcOpenEventHandle" handle 0))
+
+  ;; ---- Virtual memory ----
+
+  ;; Properties of plain device memory on dev that can be exported as handle-types.
+  (def alloc-prop ((dev i64) (handle-types i64)) -> AllocProp
+    (make-AllocProp dev handle-types 0 0 0))
+
+  ;; Argument checks of an AllocProp.
+  (def- prop-args ((a AllocProp)) -> (list any)
+    (list (list 'cint "dev" (AllocProp-dev a)) (list 'cint "handle-types" (AllocProp-handle-types a))
+          (list 'u8 "compression" (AllocProp-compression a)) (list 'u8 "rdma" (AllocProp-rdma a))
+          (list 'u16 "usage" (AllocProp-usage a))))
+
+  ;; Writes CUmemAllocationProp (32 bytes) at p, which is zero: pinned memory (type 1) on a device (location type 1).
+  (def- write-prop ((p int) (a AllocProp)) -> nil !ffi
+    (ffi-write-i32 p 0 1)
+    (ffi-write-i32 p 4 (AllocProp-handle-types a))
+    (ffi-write-i32 p 8 1)
+    (ffi-write-i32 p 12 (AllocProp-dev a))
+    (ffi-write-u8 p 24 (AllocProp-compression a))
+    (ffi-write-u8 p 25 (AllocProp-rdma a))
+    (ffi-write-u16 p 26 (AllocProp-usage a)))
+
+  ;; Bytes that sizes and addresses of such memory must be multiples of. The minimum, or the recommended value.
+  (def cu-mem-get-allocation-granularity ((api VmmApi) (prop AllocProp) (recommended bool)) -> (pair sym any) !ffi
+    (with-fn f api "cuMemGetAllocationGranularity" (prop-args prop)
+      (with-scratch p 40
+        (let ((q (ffi-ptr-add p 8)))
+          (write-prop q prop)
+          (made "cuMemGetAllocationGranularity"
+                (call-c-fn (c-fn (c-ptr c-ptr i32) -> i32) f p q (if recommended 1 0)) p)))))
+
+  ;; Reserves size bytes of addresses. align 0 means the default; hint 0 leaves the address to the driver.
+  (def cu-mem-address-reserve ((api VmmApi) (size int) (align int) (hint int)) -> (pair sym any) !ffi
+    (with-fn f api "cuMemAddressReserve" (list (list 'size "size" size) (list 'off "align" align) (list 'off "hint" hint))
+      (with-scratch p 8
+        (made "cuMemAddressReserve" (call-c-fn (c-fn (c-ptr u64 u64 u64 u64) -> i32) f p size align hint 0) p))))
+
+  ;; Gives a reservation back. Address and size must be those of cu-mem-address-reserve, with nothing mapped.
+  (def cu-mem-address-free ((api VmmApi) (addr int) (size int)) -> (pair sym any) !ffi
+    (with-fn f api "cuMemAddressFree" (list (list 'ptr "addr" addr) (list 'size "size" size))
+      (done "cuMemAddressFree" (call-c-fn (c-fn (u64 u64) -> i32) f addr size))))
+
+  ;; Allocates physical memory without an address and returns its handle.
+  (def cu-mem-create ((api VmmApi) (size int) (prop AllocProp)) -> (pair sym any) !ffi
+    (with-fn f api "cuMemCreate" (cons (list 'size "size" size) (prop-args prop))
+      (with-scratch p 40
+        (let ((q (ffi-ptr-add p 8)))
+          (write-prop q prop)
+          (made "cuMemCreate" (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> i32) f p size q 0) p)))))
+
+  ;; Drops a memory or multicast handle. The memory lives on until its last mapping is gone.
+  (def cu-mem-release ((api VmmApi) (handle int)) -> (pair sym any) !ffi
+    (with-fn f api "cuMemRelease" (list (list 'ptr "handle" handle))
+      (done "cuMemRelease" (call-c-fn (c-fn (u64) -> i32) f handle))))
+
+  ;; Maps size bytes of handle, from offset, at the reserved address addr. No device can access them yet.
+  (def cu-mem-map ((api VmmApi) (addr int) (size int) (offset int) (handle int)) -> (pair sym any) !ffi
+    (with-fn f api "cuMemMap" (list (list 'ptr "addr" addr) (list 'size "size" size) (list 'off "offset" offset)
+                                    (list 'ptr "handle" handle))
+      (done "cuMemMap" (call-c-fn (c-fn (u64 u64 u64 u64 u64) -> i32) f addr size offset handle 0))))
+
+  ;; Unmaps a range that consists of whole mappings.
+  (def cu-mem-unmap ((api VmmApi) (addr int) (size int)) -> (pair sym any) !ffi
+    (with-fn f api "cuMemUnmap" (list (list 'ptr "addr" addr) (list 'size "size" size))
+      (done "cuMemUnmap" (call-c-fn (c-fn (u64 u64) -> i32) f addr size))))
+
+  ;; Argument checks of (device . protection) pairs.
+  (def- access-args ((xs (list (pair i64 i64))) (acc (list any))) -> (list any)
+    (if (null xs)
+      acc
+      (access-args (cdr xs) (cons (list 'cint "device" (car (car xs))) (cons (list 'cint "protection" (cdr (car xs))) acc)))))
+
+  ;; Writes one CUmemAccessDesc (12 bytes) per pair from p + off.
+  (def- write-access ((p int) (off i64) (xs (list (pair i64 i64)))) -> nil !ffi
+    (if (null xs)
+      nil
+      (progn
+        (ffi-write-i32 p off 1)
+        (ffi-write-i32 p (fx+ off 4) (car (car xs)))
+        (ffi-write-i32 p (fx+ off 8) (cdr (car xs)))
+        (write-access p (fx+ off 12) (cdr xs)))))
+
+  ;; Sets who may access a mapped range: access is a list of (device . PROT-*). Other devices keep what they have.
+  (def cu-mem-set-access ((api VmmApi) (addr int) (size int) (access (list (pair i64 i64)))) -> (pair sym any) !ffi
+    (let ((n (length access)))
+      (with-fn f api "cuMemSetAccess" (append (list (list 'ptr "addr" addr) (list 'size "size" size)
+                                                    (list 'size "number of devices" n))
+                                              (access-args access nil))
+        (with-scratch p (fx* 12 n)
+          (write-access p 0 access)
+          (done "cuMemSetAccess" (call-c-fn (c-fn (u64 u64 c-ptr u64) -> i32) f addr size p n))))))
+
+  ;; A handle for another process. HANDLE-POSIX-FD gives a file descriptor, which the caller closes.
+  ;; HANDLE-FABRIC gives a str of 64 bytes.
+  (def cu-mem-export-to-shareable-handle ((api VmmApi) (handle int) (type i64)) -> (pair sym any) !ffi
+    (let ((name "cuMemExportToShareableHandle"))
+      (with-fn f api name (list (list 'ptr "handle" handle))
+        (if (not (or (fx= type (HANDLE-POSIX-FD)) (fx= type (HANDLE-FABRIC))))
+          (e/rt-err (e/ERR-INVALID-ARG) (cat name ": unknown handle type " (str type)))
+          (with-scratch p 64
+            (if (fx= type (HANDLE-POSIX-FD)) (ffi-write-i32 p 0 -1) nil)
+            (let ((rc (call-c-fn (c-fn (c-ptr u64 i32 u64) -> i32) f p handle type 0)))
+              (cond
+                ((or (not (fx= rc 0)) (fx= type (HANDLE-FABRIC))) (made-bytes name rc p))
+                ((fx< (ffi-read-i32 p 0) 0) (e/rt-err (e/ERR-INTERNAL) (cat name " succeeded without a descriptor")))
+                (t (e/rt-ok (ffi-read-i32 p 0))))))))))
+
+  ;; Memory handle for what another process exported: a file descriptor (an i64) or a fabric handle (a str of 64 bytes).
+  ;; The descriptor stays open and belongs to the caller.
+  (def cu-mem-import-from-shareable-handle ((api VmmApi) (shared any)) -> (pair sym any) !ffi
+    (let ((name "cuMemImportFromShareableHandle"))
+      (with-fn f api name nil
+        (cond
+          ((and (stringp shared) (fx= (len shared) (handle-bytes)))
+           (with-scratch p 72
+             (let ((h (ffi-ptr-add p 8)))
+               (ffi-write-bytes h (handle-bytes) shared)
+               (made name (call-c-fn (c-fn (c-ptr c-ptr i32) -> i32) f p h (HANDLE-FABRIC)) p))))
+          ((and (fixnump shared) (arg-ok? 'cint shared))
+           ;; The descriptor itself travels in the pointer argument.
+           (with-scratch p 8
+             (made name (call-c-fn (c-fn (c-ptr c-ptr i32) -> i32) f p shared (HANDLE-POSIX-FD)) p)))
+          (t (e/rt-err (e/ERR-INVALID-ARG) (cat name ": needs a file descriptor or a str of 64 bytes")))))))
+
+  ;; ---- Multicast ----
+
+  ;; Argument checks of a MulticastProp.
+  (def- mc-args ((m MulticastProp)) -> (list any)
+    (list (list 'count "devices" (MulticastProp-devices m)) (list 'size "size" (MulticastProp-size m))
+          (list 'cint "handle-types" (MulticastProp-handle-types m))))
+
+  ;; Writes CUmulticastObjectProp (32 bytes) at p, which is zero.
+  (def- write-mc ((p int) (m MulticastProp)) -> nil !ffi
+    (ffi-write-i32 p 0 (MulticastProp-devices m))
+    (ffi-write-u64 p 8 (MulticastProp-size m))
+    (ffi-write-u64 p 16 (MulticastProp-handle-types m)))
+
+  ;; Creates a multicast group and returns its handle. Release it with cu-mem-release.
+  (def cu-multicast-create ((api VmmApi) (prop MulticastProp)) -> (pair sym any) !ffi
+    (with-fn f api "cuMulticastCreate" (mc-args prop)
+      (with-scratch p 40
+        (let ((q (ffi-ptr-add p 8)))
+          (write-mc q prop)
+          (made "cuMulticastCreate" (call-c-fn (c-fn (c-ptr c-ptr) -> i32) f p q) p)))))
+
+  ;; Adds a device to the group. All devices must join before memory is bound.
+  (def cu-multicast-add-device ((api VmmApi) (group int) (dev i64)) -> (pair sym any) !ffi
+    (with-fn f api "cuMulticastAddDevice" (list (list 'ptr "group" group) (list 'cint "dev" dev))
+      (done "cuMulticastAddDevice" (call-c-fn (c-fn (u64 i32) -> i32) f group dev))))
+
+  ;; Binds size bytes of the memory handle mem, from mem-offset, to the group at group-offset.
+  (def cu-multicast-bind-mem ((api VmmApi) (group int) (group-offset int) (mem int) (mem-offset int) (size int))
+    -> (pair sym any) !ffi
+    (with-fn f api "cuMulticastBindMem" (list (list 'ptr "group" group) (list 'off "group-offset" group-offset)
+                                              (list 'ptr "mem" mem) (list 'off "mem-offset" mem-offset)
+                                              (list 'size "size" size))
+      (done "cuMulticastBindMem"
+            (call-c-fn (c-fn (u64 u64 u64 u64 u64 u64) -> i32) f group group-offset mem mem-offset size 0))))
+
+  ;; Unbinds what dev bound to this range of the group.
+  (def cu-multicast-unbind ((api VmmApi) (group int) (dev i64) (group-offset int) (size int)) -> (pair sym any) !ffi
+    (with-fn f api "cuMulticastUnbind" (list (list 'ptr "group" group) (list 'cint "dev" dev)
+                                             (list 'off "group-offset" group-offset) (list 'size "size" size))
+      (done "cuMulticastUnbind" (call-c-fn (c-fn (u64 i32 u64 u64) -> i32) f group dev group-offset size))))
+
+  ;; Bytes that sizes and offsets of such a group must be multiples of. The minimum, or the recommended value.
+  (def cu-multicast-get-granularity ((api VmmApi) (prop MulticastProp) (recommended bool)) -> (pair sym any) !ffi
+    (with-fn f api "cuMulticastGetGranularity" (mc-args prop)
+      (with-scratch p 40
+        (let ((q (ffi-ptr-add p 8)))
+          (write-mc q prop)
+          (made "cuMulticastGetGranularity"
+                (call-c-fn (c-fn (c-ptr c-ptr i32) -> i32) f p q (if recommended 1 0)) p)))))
+
+  ;; ---- Peer access ----
+
+  ;; Whether dev can access the memory of peer directly, as a bool.
+  (def cu-device-can-access-peer ((api VmmApi) (dev i64) (peer i64)) -> (pair sym any) !ffi
+    (with-fn f api "cuDeviceCanAccessPeer" (list (list 'cint "dev" dev) (list 'cint "peer" peer))
+      (with-scratch p 4
+        (let ((rc (call-c-fn (c-fn (c-ptr i32 i32) -> i32) f p dev peer)))
+          (if (fx= rc 0) (e/rt-ok (not (fx= (ffi-read-i32 p 0) 0))) (cu-err "cuDeviceCanAccessPeer" rc))))))
+
+  ;; An attribute of the link from src to dst: 1 performance rank, 2 access, 3 native atomics, 4 CUDA arrays.
+  (def cu-device-get-p2p-attribute ((api VmmApi) (attr i64) (src i64) (dst i64)) -> (pair sym any) !ffi
+    (with-fn f api "cuDeviceGetP2PAttribute" (list (list 'i32 "attr" attr) (list 'cint "src" src) (list 'cint "dst" dst))
+      (with-scratch p 4
+        (let ((rc (call-c-fn (c-fn (c-ptr i32 i32 i32) -> i32) f p attr src dst)))
+          (if (fx= rc 0) (e/rt-ok (ffi-read-i32 p 0)) (cu-err "cuDeviceGetP2PAttribute" rc))))))
+
+  ;; Lets the current context access memory of the context peer. This works in one direction only.
+  (def cu-ctx-enable-peer-access ((api VmmApi) (peer int)) -> (pair sym any) !ffi
+    (with-fn f api "cuCtxEnablePeerAccess" (list (list 'ptr "peer" peer))
+      (done "cuCtxEnablePeerAccess" (call-c-fn (c-fn (c-ptr u32) -> i32) f peer 0))))
+
+  ;; Undoes cu-ctx-enable-peer-access.
+  (def cu-ctx-disable-peer-access ((api VmmApi) (peer int)) -> (pair sym any) !ffi
+    (with-fn f api "cuCtxDisablePeerAccess" (list (list 'ptr "peer" peer))
+      (done "cuCtxDisablePeerAccess" (call-c-fn (c-fn (c-ptr) -> i32) f peer))))
+
+  ;; Queues a copy of n bytes between two contexts on stream; stream 0 is the default stream.
+  (def cu-memcpy-peer-async ((api VmmApi) (dst int) (dst-ctx int) (src int) (src-ctx int) (n int) (stream int))
+    -> (pair sym any) !ffi
+    (with-fn f api "cuMemcpyPeerAsync" (list (list 'ptr "dst" dst) (list 'ptr "dst-ctx" dst-ctx) (list 'ptr "src" src)
+                                             (list 'ptr "src-ctx" src-ctx) (list 'off "n" n) (list 'off "stream" stream))
+      (done "cuMemcpyPeerAsync"
+            (call-c-fn (c-fn (u64 c-ptr u64 c-ptr u64 c-ptr) -> i32) f dst dst-ctx src src-ctx n stream))))
+
+  ;; ---- Tensor maps ----
+
+  ;; Writes xs as u64 (width 8) or u32 (width 4) from p + off.
+  (def- write-nums ((p int) (off i64) (width i64) (xs (list int))) -> nil !ffi
+    (if (null xs)
+      nil
+      (progn
+        (if (fx= width 8) (ffi-write-u64 p off (car xs)) (ffi-write-i32 p off (car xs)))
+        (write-nums p (fx+ off width) width (cdr xs)))))
+
+  ;; Adds a check of every element of xs to acc.
+  (def- each-arg ((kind sym) (name str) (xs (list int)) (acc (list any))) -> (list any)
+    (if (null xs) acc (each-arg kind name (cdr xs) (cons (list kind name (car xs)) acc))))
+
+  ;; Argument checks of a TensorMap, apart from the lengths of its lists.
+  (def- tmap-args ((m TensorMap)) -> (list any)
+    (->> (list (list 'cint "dtype" (TensorMap-dtype m)) (list 'ptr "addr" (TensorMap-addr m))
+               (list 'cint "interleave" (TensorMap-interleave m)) (list 'cint "swizzle" (TensorMap-swizzle m))
+               (list 'cint "l2-promotion" (TensorMap-l2-promotion m)) (list 'cint "oob-fill" (TensorMap-oob-fill m)))
+      (each-arg 'size "dims" (TensorMap-dims m))
+      (each-arg 'off "strides" (TensorMap-strides m))
+      (each-arg 'cint "box" (TensorMap-box m))
+      (each-arg 'cint "elem-strides" (TensorMap-elem-strides m))))
+
+  ;; Whether the lists of m agree on a rank from 1 to 5.
+  (def- tmap-rank-ok? ((m TensorMap)) -> bool
+    (let ((n (length (TensorMap-dims m))))
+      (and (fx>= n 1) (fx<= n 5) (fx= (length (TensorMap-strides m)) (fx- n 1)) (fx= (length (TensorMap-box m)) n)
+           (fx= (length (TensorMap-elem-strides m)) n))))
+
+  ;; Encodes a CUtensorMap for TMA copies and returns its 128 bytes as a str. A kernel needs them 64-byte aligned.
+  (def cu-tensor-map-encode-tiled ((api VmmApi) (m TensorMap)) -> (pair sym any) !ffi
+    (let ((name "cuTensorMapEncodeTiled"))
+      (with-fn f api name (tmap-args m)
+        (if (not (tmap-rank-ok? m))
+          (e/rt-err (e/ERR-INVALID-ARG) (cat name ": dims, strides, box and elem-strides do not agree on a rank of 1 to 5"))
+          ;; The map at p, aligned to 64 bytes, then dims at 128, strides at 168, box at 208, elem-strides at 228.
+          (with-scratch raw 312
+            (let ((p (ffi-ptr-add raw (mod (- 64 (mod raw 64)) 64))))
+              (write-nums p 128 8 (TensorMap-dims m))
+              (write-nums p 168 8 (TensorMap-strides m))
+              (write-nums p 208 4 (TensorMap-box m))
+              (write-nums p 228 4 (TensorMap-elem-strides m))
+              (let ((rc (call-c-fn (c-fn (c-ptr i32 u32 u64 c-ptr c-ptr c-ptr c-ptr i32 i32 i32 i32) -> i32) f
+                                   p (TensorMap-dtype m) (length (TensorMap-dims m)) (TensorMap-addr m)
+                                   (ffi-ptr-add p 128) (ffi-ptr-add p 168) (ffi-ptr-add p 208) (ffi-ptr-add p 228)
+                                   (TensorMap-interleave m) (TensorMap-swizzle m) (TensorMap-l2-promotion m)
+                                   (TensorMap-oob-fill m))))
+                (if (fx= rc 0) (e/rt-ok (ffi-read-str p 128)) (cu-err name rc))))))))))

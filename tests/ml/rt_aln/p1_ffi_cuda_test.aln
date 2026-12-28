@@ -1,0 +1,656 @@
+;;; tests/ml/rt_aln/p1_ffi_cuda_test.aln -- Native test of ext/ml/rt_aln/ffi/cuda_driver.aln. Needs no GPU. Run from the
+;;; repository root (the loader tests build two small shared libraries with $ALIEN, default build/alien):
+;;;
+;;;   build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/p1_ffi_cuda_test.aln \
+;;;     --link-exe /tmp/p1_ffi_cuda && /tmp/p1_ffi_cuda
+;;;
+;;; Every driver symbol has a mock, an ffi-callback with the C signature of cuda.h written out again here. A mock logs the
+;;; arguments it receives and fills the out-pointers, so a wrong table row, argument order or width changes the log. Each
+;;; wrapper then runs with success, two error codes, an unloaded driver and a driver that lacks its symbol.
+
+(import core.error :as e)
+(import ffi.cuda_driver :as cu)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c x-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c x-setenv "setenv" ((k c-str) (v c-str) (over i32)) -> i32)
+(extern-c x-unsetenv "unsetenv" ((k c-str)) -> i32)
+(extern-c x-sbrk "sbrk" ((n i64)) -> c-ptr)
+(extern-c x-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c x-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c x-aligned-alloc "aligned_alloc" ((align u64) (n u64)) -> c-ptr)
+(extern-c x-free "free" ((p c-ptr)) -> void)
+
+;; ---- Mock state ------------------------------------------------------------------------------------------------------
+
+;; Fixed address of one page of mock state, since a callback has no closure. Offset 0: i32 CUresult of every call but the
+;; two error text calls, 4: their CUresult, 8: i32 1 makes the out-pointers receive zeros, 16: log length, 64: driver
+;; strings, 1024: log.
+(def- st () -> int 35184372088832)
+
+;; Maps the page (PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED_NOREPLACE).
+(def- st-map! () -> bool !ffi
+  (and (= (x-mmap (st) 4096 3 1048610 -1 0) (st))
+       (progn (put-text! (cat (st-text 0) (bytes-byte 0) (st-text 1) (bytes-byte 0))) t)))
+
+;; The strings behind cuGetErrorName and cuGetErrorString.
+(def- st-text ((k i64)) -> str (if (fx= k 0) "CUDA_ERROR_MOCK" "mock description"))
+(def- put-text! ((x str)) -> i64 !ffi (ffi-write-bytes (ffi-ptr-add (st) 64) 256 x))
+(def- text-ptr ((k i64)) -> int !ffi (ffi-ptr-add (st) (if (fx= k 0) 64 (fx+ 65 (len (st-text 0))))))
+
+;; Sets the CUresult and the zero switch, and clears the log.
+(def- st-set! ((rc i64) (zero i64)) -> any !ffi
+  (ffi-write-i32 (st) 0 rc)
+  (ffi-write-i32 (st) 4 0)
+  (ffi-write-i32 (st) 8 zero)
+  (ffi-write-i64 (st) 16 0))
+
+;; Appends one call to the log.
+(def- log! ((x str)) -> any !ffi
+  (let ((n (ffi-read-i64 (st) 16)))
+    (ffi-write-bytes (ffi-ptr-add (st) (+ 1024 n)) (- 3000 n) x)
+    (ffi-write-i64 (st) 16 (+ n (len x)))))
+(def- log-text () -> str !ffi (ffi-read-str (ffi-ptr-add (st) 1024) (ffi-read-i64 (st) 16)))
+
+;; The C string at p, or NULL.
+(def- cstr-at ((p int)) -> str !ffi (let ((x (ffi-read-cstr p 4096))) (if (stringp x) x "NULL")))
+
+;; Value that a mock stores: v, or 0 under the zero switch.
+(def- out-val ((v int)) -> int !ffi (if (= (ffi-read-i32 (st) 8) 0) v 0))
+
+;; ---- Mocks -----------------------------------------------------------------------------------------------------------
+
+;; Compile-time helpers of def-mocks. A spec is a C type (logged in decimal), str (a C string, logged as text), or
+;; (out KIND V) (a pointer, logged as p, that receives V), (buf TEXT) (likewise, receives bytes), (inout KIND V) (logged
+;; by its current content) or (in KIND). ffi-callback has no u8 and u16, so those arrive as u32 and are masked.
+(def- mk-name (cname) (sym (cat "mock-" cname)))
+(def- mk-arg (i) (sym (cat "a" (str i))))
+(def- mk-type (sp) (cond ((or (pairp sp) (eq sp 'str)) 'c-ptr) ((or (eq sp 'u8) (eq sp 'u16)) 'u32) (t sp)))
+(def- mk-read (kind a) (cond ((eq kind 'i32) `(ffi-read-i32 ,a 0)) (t `(ffi-read-u64 ,a 0))))
+(def- mk-log (sp a)
+  (cond ((eq sp 'str) `(cstr-at ,a))
+        ((eq sp 'u8) `(str (mod ,a 256)))
+        ((eq sp 'u16) `(str (mod ,a 65536)))
+        ((symbolp sp) `(str ,a))
+        ((or (eq (car sp) 'in) (eq (car sp) 'inout)) `(str ,(mk-read (nth 1 sp) a)))
+        (t `(if (= ,a 0) "NULL" "p"))))
+(def- mk-store (sp a)
+  (cond ((symbolp sp) nil)
+        ((eq (car sp) 'in) nil)
+        ((eq (car sp) 'buf) `(ffi-write-bytes ,a ,(len (nth 1 sp)) ,(nth 1 sp)))
+        ((eq (nth 1 sp) 'i32) `(ffi-write-i32 ,a 0 (out-val ,(nth 2 sp))))
+        ((eq (nth 1 sp) 'f32) `(ffi-write-f32 ,a 0 ,(nth 2 sp)))
+        (t `(ffi-write-u64 ,a 0 (out-val ,(nth 2 sp))))))
+(def- mk-args (f specs i acc)
+  (if (null specs) (reverse acc) (mk-args f (cdr specs) (fx+ i 1) (cons (funcall f (car specs) (mk-arg i)) acc))))
+(def- mk-commas (xs acc) (if (null xs) (reverse acc) (mk-commas (cdr xs) (cons (car xs) (if (null acc) nil (cons "," acc))))))
+(def- mk-def (row)
+  (let* ((cname (car row)) (specs (cdr row)) (rc-off (if (fx= (string-find cname "cuGetError" 0) 0) 4 0)))
+    `(def- ,(mk-name cname) ,(mk-args (lambda (sp a) (list a 'int)) specs 0 nil) -> i64 !ffi
+       (log! (cat ,cname "(" ,@(mk-commas (mk-args (lambda (sp a) (mk-log sp a)) specs 0 nil) nil) ")"))
+       (if (= (ffi-read-i32 (st) ,rc-off) 0)
+         (progn ,@(mk-args (lambda (sp a) (mk-store sp a)) specs 0 nil) nil)
+         nil)
+       (ffi-read-i32 (st) ,rc-off))))
+(def- mk-defs (rows acc) (if (null rows) (reverse acc) (mk-defs (cdr rows) (cons (mk-def (car rows)) acc))))
+(def- mk-clause (row)
+  `((equal name ,(car row))
+    (ffi-callback ,(mk-name (car row)) ,(mk-args (lambda (sp a) (list a (mk-type sp))) (cdr row) 0 nil) -> i32)))
+(def- mk-clauses (rows acc) (if (null rows) (reverse acc) (mk-clauses (cdr rows) (cons (mk-clause (car rows)) acc))))
+
+;; Defines one mock per row (symbol spec ...) and mock-fp, which maps a symbol to its callback or 0.
+(defmacro def-mocks (&rest rows)
+  `(progn ,@(mk-defs rows nil)
+          (def- mock-fp ((name str)) -> int !ffi (cond ,@(mk-clauses rows nil) (t 0)))))
+
+(def-mocks
+  ("cuInit" u32) ("cuDriverGetVersion" (out i32 13000)) ("cuDeviceGetCount" (out i32 8))
+  ("cuDeviceGet" (out i32 3) i32) ("cuDeviceGetName" (buf "Mock GPU") i32 i32)
+  ("cuDeviceTotalMem_v2" (out u64 85899345920) i32) ("cuDeviceGetAttribute" (out i32 -7) i32 i32)
+  ("cuDeviceGetPCIBusId" (buf "0000:3b:00.0") i32 i32) ("cuDeviceGetUuid_v2" (buf "0123456789abcdef") i32)
+  ("cuDeviceGetP2PAttribute" (out i32 5) i32 i32 i32) ("cuDeviceCanAccessPeer" (out i32 1) i32 i32)
+  ("cuGetErrorName" i32 (out u64 (text-ptr 0))) ("cuGetErrorString" i32 (out u64 (text-ptr 1)))
+  ("cuDevicePrimaryCtxRetain" (out u64 4096) i32) ("cuDevicePrimaryCtxRelease_v2" i32)
+  ("cuDevicePrimaryCtxGetState" i32 (out i32 4) (out i32 1)) ("cuCtxSetCurrent" c-ptr)
+  ("cuCtxGetCurrent" (out u64 4097)) ("cuCtxPushCurrent_v2" c-ptr) ("cuCtxPopCurrent_v2" (out u64 4098))
+  ("cuCtxSynchronize") ("cuCtxGetDevice" (out i32 2)) ("cuCtxGetId" c-ptr (out u64 99))
+  ("cuCtxGetStreamPriorityRange" (out i32 0) (out i32 -5)) ("cuCtxEnablePeerAccess" c-ptr u32)
+  ("cuMemAlloc_v2" (out u64 18446744073709547520) u64) ("cuMemFree_v2" u64) ("cuMemAllocHost_v2" (out u64 8192) u64)
+  ("cuMemHostAlloc" (out u64 8193) u64 u32) ("cuMemFreeHost" c-ptr) ("cuMemHostRegister_v2" c-ptr u64 u32)
+  ("cuMemHostUnregister" c-ptr) ("cuMemHostGetDevicePointer_v2" (out u64 8194) c-ptr u32)
+  ("cuMemAllocAsync" (out u64 8195) u64 c-ptr) ("cuMemFreeAsync" u64 c-ptr)
+  ("cuMemGetInfo_v2" (out u64 1000) (out u64 2000)) ("cuPointerGetAttribute" (out u64 6000) i32 u64)
+  ("cuDeviceGetDefaultMemPool" (out u64 8196) i32) ("cuMemPoolSetAttribute" c-ptr i32 (in u64))
+  ("cuMemPoolGetAttribute" c-ptr i32 (out u64 777)) ("cuMemPoolTrimTo" c-ptr u64)
+  ("cuMemcpyHtoD_v2" u64 c-ptr u64) ("cuMemcpyDtoH_v2" c-ptr u64 u64) ("cuMemcpyDtoD_v2" u64 u64 u64)
+  ("cuMemcpyHtoDAsync_v2" u64 c-ptr u64 c-ptr) ("cuMemcpyDtoHAsync_v2" c-ptr u64 u64 c-ptr)
+  ("cuMemcpyDtoDAsync_v2" u64 u64 u64 c-ptr) ("cuMemcpy2DAsync_v2" c-ptr c-ptr)
+  ("cuMemcpyBatchAsync_v2" c-ptr c-ptr c-ptr u64 c-ptr c-ptr u64 c-ptr)
+  ("cuMemsetD8_v2" u64 u8 u64) ("cuMemsetD16_v2" u64 u16 u64) ("cuMemsetD32_v2" u64 u32 u64)
+  ("cuMemsetD8Async" u64 u8 u64 c-ptr) ("cuMemsetD16Async" u64 u16 u64 c-ptr) ("cuMemsetD32Async" u64 u32 u64 c-ptr)
+  ("cuStreamCreate" (out u64 501) u32) ("cuStreamCreateWithPriority" (out u64 502) u32 i32)
+  ("cuStreamDestroy_v2" c-ptr) ("cuStreamSynchronize" c-ptr) ("cuStreamQuery" c-ptr)
+  ("cuStreamGetCtx" c-ptr (out u64 503)) ("cuStreamWaitEvent" c-ptr c-ptr u32)
+  ("cuStreamWaitValue64_v2" c-ptr u64 u64 u32) ("cuStreamWriteValue64_v2" c-ptr u64 u64 u32)
+  ("cuEventCreate" (out u64 601) u32) ("cuEventDestroy_v2" c-ptr) ("cuEventRecord" c-ptr c-ptr)
+  ("cuEventRecordWithFlags" c-ptr c-ptr u32) ("cuEventSynchronize" c-ptr) ("cuEventQuery" c-ptr)
+  ("cuEventElapsedTime" (out f32 1.5) c-ptr c-ptr)
+  ("cuModuleLoadData" (out u64 701) str) ("cuModuleLoadDataEx" (out u64 702) str u32 c-ptr c-ptr)
+  ("cuModuleUnload" c-ptr) ("cuModuleGetFunction" (out u64 703) c-ptr str)
+  ("cuLibraryLoadData" (out u64 704) c-ptr c-ptr c-ptr u32 c-ptr c-ptr u32) ("cuLibraryUnload" c-ptr)
+  ("cuLibraryGetKernel" (out u64 705) c-ptr str) ("cuKernelSetAttribute" i32 i32 c-ptr i32)
+  ("cuFuncSetAttribute" c-ptr i32 i32) ("cuFuncGetAttribute" (out i32 1024) i32 c-ptr)
+  ("cuFuncGetParamInfo" c-ptr u64 (out u64 16) (out u64 8)) ("cuKernelGetParamInfo" c-ptr u64 (out u64 24) (out u64 4))
+  ("cuLaunchKernel" c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) ("cuLaunchKernelEx" c-ptr c-ptr c-ptr c-ptr)
+  ("cuTensorMapEncodeTiled" c-ptr i32 u32 c-ptr c-ptr c-ptr c-ptr c-ptr i32 i32 i32 i32)
+  ("cuStreamBeginCapture_v2" c-ptr i32) ("cuStreamEndCapture" c-ptr (out u64 801))
+  ("cuStreamIsCapturing" c-ptr (out i32 1))
+  ("cuStreamGetCaptureInfo_v2" c-ptr (out i32 1) (out u64 802) (out u64 803) (out u64 804) (out u64 805))
+  ("cuStreamUpdateCaptureDependencies" c-ptr c-ptr u64 u32) ("cuThreadExchangeStreamCaptureMode" (inout i32 1))
+  ("cuGraphInstantiateWithFlags" (out u64 806) c-ptr u64)
+  ("cuGraphInstantiate_v2" (out u64 807) c-ptr c-ptr c-ptr u64) ("cuGraphLaunch" c-ptr c-ptr)
+  ("cuGraphExecUpdate_v2" c-ptr c-ptr (out i32 0)) ("cuGraphExecDestroy" c-ptr) ("cuGraphDestroy" c-ptr)
+  ("cuGraphGetNodes" c-ptr c-ptr (inout u64 12)) ("cuGraphNodeGetType" c-ptr (out i32 2))
+  ("cuGraphKernelNodeGetParams_v2" c-ptr c-ptr) ("cuGraphExecKernelNodeSetParams_v2" c-ptr c-ptr c-ptr)
+  ("cuGraphMemcpyNodeGetParams" c-ptr c-ptr) ("cuGraphExecMemcpyNodeSetParams" c-ptr c-ptr c-ptr c-ptr)
+  ("cuGraphMemsetNodeGetParams" c-ptr c-ptr) ("cuGraphExecMemsetNodeSetParams" c-ptr c-ptr c-ptr c-ptr))
+
+;; True when x is in xs.
+(def- mem? ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal (car xs) x) t) (t (mem? x (cdr xs)))))
+
+;; Result of loading the mock driver without the symbols in gone.
+(def- mock-load ((gone (list str))) -> (pair sym any) !ffi
+  (cu/cu-load-with (lambda (name) (if (mem? name gone) 0 (mock-fp name))) 0 nil t))
+
+;; ---- Checks ----------------------------------------------------------------------------------------------------------
+
+;; Counts a check in #(passed failed), and prints one that fails.
+(def- chk ((c (vec i64)) (good any) (what str)) -> (vec i64) !io
+  (if good
+    (vec (fx+ (at c 0) 1) (at c 1))
+    (progn (print (cat "[FAIL] " what)) (vec (at c 0) (fx+ (at c 1) 1)))))
+
+;; True when r is (err . RtErr) with this code and a message that contains part.
+(def- err? ((r any) (code str) (part str)) -> bool
+  (and (eq (car r) 'err) (e/rterr-p (cdr r)) (equal (e/rterr-code (cdr r)) code)
+       (fx>= (string-find (e/rterr-msg (cdr r)) part 0) 0)))
+
+;; One wrapper call: symbol, logged arguments, expected value, function of the api.
+(struct (Case !e) (cname str) (args str) (want any) (call (fn (any) (pair sym any) !e)))
+(defmacro row (cname args want call) `(make-case ,cname ,args ,want (lambda (api) ,call)))
+
+;; Driver, device and context wrappers.
+(def- cases-dev () -> (list (Case !ffi)) !ffi
+  (list
+    (row "cuInit" "0" nil (cu/cu-init api 0))
+    (row "cuDriverGetVersion" "p" 13000 (cu/cu-driver-version api))
+    (row "cuDeviceGetCount" "p" 8 (cu/cu-device-count api))
+    (row "cuDeviceGet" "p,3" 3 (cu/cu-device-get api 3))
+    (row "cuDeviceGetName" "p,255,3" "Mock GPU" (cu/cu-device-name api 3))
+    (row "cuDeviceTotalMem_v2" "p,3" 85899345920 (cu/cu-device-total-mem api 3))
+    (row "cuDeviceGetAttribute" "p,75,3" -7 (cu/cu-device-attr api 75 3))
+    (row "cuDeviceGetPCIBusId" "p,63,3" "0000:3b:00.0" (cu/cu-device-pci-bus-id api 3))
+    (row "cuDeviceGetUuid_v2" "p,3" "0123456789abcdef" (cu/cu-device-uuid api 3))
+    (row "cuDeviceGetP2PAttribute" "p,1,2,3" 5 (cu/cu-device-p2p-attr api 1 2 3))
+    (row "cuDeviceCanAccessPeer" "p,2,3" t (cu/cu-device-can-access-peer api 2 3))
+    (row "cuDevicePrimaryCtxRetain" "p,3" 4096 (cu/cu-primary-ctx-retain api 3))
+    (row "cuDevicePrimaryCtxRelease_v2" "3" nil (cu/cu-primary-ctx-release api 3))
+    (row "cuDevicePrimaryCtxGetState" "3,p,p" (cons 4 t) (cu/cu-primary-ctx-state api 3))
+    (row "cuCtxSetCurrent" "11" nil (cu/cu-ctx-set-current api 11))
+    (row "cuCtxGetCurrent" "p" 4097 (cu/cu-ctx-get-current api))
+    (row "cuCtxPushCurrent_v2" "11" nil (cu/cu-ctx-push api 11))
+    (row "cuCtxPopCurrent_v2" "p" 4098 (cu/cu-ctx-pop api))
+    (row "cuCtxSynchronize" "" nil (cu/cu-ctx-sync api))
+    (row "cuCtxGetDevice" "p" 2 (cu/cu-ctx-get-device api))
+    (row "cuCtxGetId" "11,p" 99 (cu/cu-ctx-id api 11))
+    (row "cuCtxGetStreamPriorityRange" "p,p" (cons 0 -5) (cu/cu-ctx-stream-priority-range api))
+    (row "cuCtxEnablePeerAccess" "11,0" nil (cu/cu-ctx-enable-peer-access api 11 0))))
+
+;; Memory, copy and fill wrappers. Pointers above 2^63 check that all 64 bits pass.
+(def- cases-mem () -> (list (Case !ffi)) !ffi
+  (list
+    (row "cuMemAlloc_v2" "p,4294967296" 18446744073709547520 (cu/cu-mem-alloc api 4294967296))
+    (row "cuMemFree_v2" "18446744073709547520" nil (cu/cu-mem-free api 18446744073709547520))
+    (row "cuMemAllocHost_v2" "p,64" 8192 (cu/cu-mem-alloc-host api 64))
+    (row "cuMemHostAlloc" "p,64,2" 8193 (cu/cu-mem-host-alloc api 64 2))
+    (row "cuMemFreeHost" "8192" nil (cu/cu-mem-free-host api 8192))
+    (row "cuMemHostRegister_v2" "8192,64,1" nil (cu/cu-mem-host-register api 8192 64 1))
+    (row "cuMemHostUnregister" "8192" nil (cu/cu-mem-host-unregister api 8192))
+    (row "cuMemHostGetDevicePointer_v2" "p,8192,0" 8194 (cu/cu-mem-host-device-ptr api 8192 0))
+    (row "cuMemAllocAsync" "p,64,9" 8195 (cu/cu-mem-alloc-async api 64 9))
+    (row "cuMemFreeAsync" "8195,9" nil (cu/cu-mem-free-async api 8195 9))
+    (row "cuMemGetInfo_v2" "p,p" (cons 1000 2000) (cu/cu-mem-get-info api))
+    (row "cuPointerGetAttribute" "p,11,8195" 6000 (cu/cu-pointer-attr api 11 8195))
+    (row "cuDeviceGetDefaultMemPool" "p,3" 8196 (cu/cu-device-default-mempool api 3))
+    (row "cuMemPoolSetAttribute" "8196,4,18446744073709551615" nil
+         (cu/cu-mempool-set-attr api 8196 4 18446744073709551615))
+    (row "cuMemPoolGetAttribute" "8196,5,p" 777 (cu/cu-mempool-get-attr api 8196 5))
+    (row "cuMemPoolTrimTo" "8196,0" nil (cu/cu-mempool-trim-to api 8196 0))
+    (row "cuMemcpyHtoD_v2" "1,2,3" nil (cu/cu-memcpy-h2d api 1 2 3))
+    (row "cuMemcpyDtoH_v2" "1,2,3" nil (cu/cu-memcpy-d2h api 1 2 3))
+    (row "cuMemcpyDtoD_v2" "1,2,3" nil (cu/cu-memcpy-d2d api 1 2 3))
+    (row "cuMemcpyHtoDAsync_v2" "1,2,3,4" nil (cu/cu-memcpy-h2d-async api 1 2 3 4))
+    (row "cuMemcpyDtoHAsync_v2" "1,2,3,4" nil (cu/cu-memcpy-d2h-async api 1 2 3 4))
+    (row "cuMemcpyDtoDAsync_v2" "1,2,3,4" nil (cu/cu-memcpy-d2d-async api 1 2 3 4))
+    (row "cuMemcpy2DAsync_v2" "1,2" nil (cu/cu-memcpy-2d-async api 1 2))
+    (row "cuMemcpyBatchAsync_v2" "1,2,3,4,5,6,7,8" nil (cu/cu-memcpy-batch-async api 1 2 3 4 5 6 7 8))
+    (row "cuMemsetD8_v2" "1,255,3" nil (cu/cu-memset-d8 api 1 255 3))
+    (row "cuMemsetD16_v2" "1,65535,3" nil (cu/cu-memset-d16 api 1 65535 3))
+    (row "cuMemsetD32_v2" "1,4294967295,3" nil (cu/cu-memset-d32 api 1 4294967295 3))
+    (row "cuMemsetD8Async" "1,255,3,4" nil (cu/cu-memset-d8-async api 1 255 3 4))
+    (row "cuMemsetD16Async" "1,65535,3,4" nil (cu/cu-memset-d16-async api 1 65535 3 4))
+    (row "cuMemsetD32Async" "1,4294967295,3,4" nil (cu/cu-memset-d32-async api 1 4294967295 3 4))))
+
+;; Stream and event wrappers.
+(def- cases-stream () -> (list (Case !ffi)) !ffi
+  (list
+    (row "cuStreamCreate" "p,1" 501 (cu/cu-stream-create api 1))
+    (row "cuStreamCreateWithPriority" "p,1,-5" 502 (cu/cu-stream-create-prio api 1 -5))
+    (row "cuStreamDestroy_v2" "9" nil (cu/cu-stream-destroy api 9))
+    (row "cuStreamSynchronize" "9" nil (cu/cu-stream-sync api 9))
+    (row "cuStreamQuery" "9" t (cu/cu-stream-query api 9))
+    (row "cuStreamGetCtx" "9,p" 503 (cu/cu-stream-ctx api 9))
+    (row "cuStreamWaitEvent" "9,10,1" nil (cu/cu-stream-wait-event api 9 10 1))
+    (row "cuStreamWaitValue64_v2" "9,1,2,3" nil (cu/cu-stream-wait-value64 api 9 1 2 3))
+    (row "cuStreamWriteValue64_v2" "9,1,2,3" nil (cu/cu-stream-write-value64 api 9 1 2 3))
+    (row "cuEventCreate" "p,2" 601 (cu/cu-event-create api 2))
+    (row "cuEventDestroy_v2" "10" nil (cu/cu-event-destroy api 10))
+    (row "cuEventRecord" "10,9" nil (cu/cu-event-record api 10 9))
+    (row "cuEventRecordWithFlags" "10,9,1" nil (cu/cu-event-record-flags api 10 9 1))
+    (row "cuEventSynchronize" "10" nil (cu/cu-event-sync api 10))
+    (row "cuEventQuery" "10" t (cu/cu-event-query api 10))
+    (row "cuEventElapsedTime" "p,10,12" 1.5 (cu/cu-event-elapsed-ms api 10 12))))
+
+;; Module, library and launch wrappers.
+(def- cases-mod () -> (list (Case !ffi)) !ffi
+  (list
+    (row "cuModuleLoadData" "p,.version 7.0" 701 (cu/cu-module-load-data api ".version 7.0"))
+    (row "cuModuleLoadData" "p,CUDA_ERROR_MOCK" 701 (cu/cu-module-load-data api (text-ptr 0)))
+    (row "cuModuleLoadDataEx" "p,.version 7.0,2,5,6" 702 (cu/cu-module-load-data-ex api ".version 7.0" 2 5 6))
+    (row "cuModuleLoadDataEx" "p,CUDA_ERROR_MOCK,2,5,6" 702 (cu/cu-module-load-data-ex api (text-ptr 0) 2 5 6))
+    (row "cuModuleUnload" "701" nil (cu/cu-module-unload api 701))
+    (row "cuModuleGetFunction" "p,701,my_kernel" 703 (cu/cu-module-get-fn api 701 "my_kernel"))
+    (row "cuLibraryLoadData" "p,1,2,3,4,5,6,7" 704 (cu/cu-library-load-data api 1 2 3 4 5 6 7))
+    (row "cuLibraryUnload" "704" nil (cu/cu-library-unload api 704))
+    (row "cuLibraryGetKernel" "p,704,my_kernel" 705 (cu/cu-library-get-kernel api 704 "my_kernel"))
+    (row "cuKernelSetAttribute" "8,65536,705,3" nil (cu/cu-kernel-set-attr api 8 65536 705 3))
+    (row "cuFuncSetAttribute" "703,8,65536" nil (cu/cu-func-set-attr api 703 8 65536))
+    (row "cuFuncGetAttribute" "p,1,703" 1024 (cu/cu-func-get-attr api 1 703))
+    (row "cuFuncGetParamInfo" "703,2,p,p" (cons 16 8) (cu/cu-func-param-info api 703 2))
+    (row "cuKernelGetParamInfo" "705,2,p,p" (cons 24 4) (cu/cu-kernel-param-info api 705 2))
+    (row "cuLaunchKernel" "703,1,2,3,4,5,6,4294967295,9,10,11" nil
+         (cu/cu-launch-kernel api 703 1 2 3 4 5 6 4294967295 9 10 11))
+    (row "cuLaunchKernelEx" "1,2,3,4" nil (cu/cu-launch-kernel-ex api 1 2 3 4))
+    (row "cuTensorMapEncodeTiled" "4096,2,3,4,5,6,7,8,9,10,11,12" nil
+         (cu/cu-tensor-map-encode-tiled api 4096 2 3 4 5 6 7 8 9 10 11 12))))
+
+;; Capture and graph wrappers.
+(def- cases-graph () -> (list (Case !ffi)) !ffi
+  (list
+    (row "cuStreamBeginCapture_v2" "9,1" nil (cu/cu-stream-begin-capture api 9 1))
+    (row "cuStreamEndCapture" "9,p" 801 (cu/cu-stream-end-capture api 9))
+    (row "cuStreamIsCapturing" "9,p" t (cu/cu-stream-is-capturing api 9))
+    (row "cuStreamGetCaptureInfo_v2" "9,p,p,p,p,p" (vec 1 802 803 804 805) (cu/cu-stream-capture-info api 9))
+    (row "cuStreamUpdateCaptureDependencies" "9,1,2,1" nil (cu/cu-stream-update-capture-deps api 9 1 2 1))
+    (row "cuThreadExchangeStreamCaptureMode" "2" 1 (cu/cu-thread-exchange-capture-mode api 2))
+    (row "cuGraphInstantiateWithFlags" "p,801,1" 806 (cu/cu-graph-instantiate api 801 1))
+    (row "cuGraphLaunch" "806,9" nil (cu/cu-graph-launch api 806 9))
+    (row "cuGraphExecUpdate_v2" "806,801,p" nil (cu/cu-graph-exec-update api 806 801))
+    (row "cuGraphExecDestroy" "806" nil (cu/cu-graph-exec-destroy api 806))
+    (row "cuGraphDestroy" "801" nil (cu/cu-graph-destroy api 801))
+    (row "cuGraphGetNodes" "801,5,64" 12 (cu/cu-graph-get-nodes api 801 5 64))
+    (row "cuGraphNodeGetType" "7,p" 2 (cu/cu-graph-node-type api 7))
+    (row "cuGraphKernelNodeGetParams_v2" "7,1" nil (cu/cu-graph-kernel-node-get api 7 1))
+    (row "cuGraphExecKernelNodeSetParams_v2" "806,7,1" nil (cu/cu-graph-exec-kernel-node-set api 806 7 1))
+    (row "cuGraphMemcpyNodeGetParams" "7,1" nil (cu/cu-graph-memcpy-node-get api 7 1))
+    (row "cuGraphExecMemcpyNodeSetParams" "806,7,1,11" nil (cu/cu-graph-exec-memcpy-node-set api 806 7 1 11))
+    (row "cuGraphMemsetNodeGetParams" "7,1" nil (cu/cu-graph-memset-node-get api 7 1))
+    (row "cuGraphExecMemsetNodeSetParams" "806,7,1,11" nil (cu/cu-graph-exec-memset-node-set api 806 7 1 11))))
+
+(def- all-cases () -> (list (Case !ffi)) !ffi
+  (append (cases-dev) (append (cases-mem) (append (cases-stream) (append (cases-mod) (cases-graph))))))
+
+;; Wrappers that must reject a null handle from a driver that reports success.
+(def- makers () -> (list str)
+  (list "cuDevicePrimaryCtxRetain" "cuMemAlloc_v2" "cuMemAllocHost_v2" "cuMemHostAlloc" "cuMemHostGetDevicePointer_v2"
+        "cuMemAllocAsync" "cuDeviceGetDefaultMemPool" "cuStreamCreate" "cuStreamCreateWithPriority" "cuEventCreate"
+        "cuModuleLoadData" "cuModuleLoadDataEx" "cuModuleGetFunction" "cuLibraryLoadData" "cuLibraryGetKernel"
+        "cuStreamEndCapture" "cuGraphInstantiateWithFlags"))
+
+;; Symbols to hide so that the wrapper of cname finds nothing: the symbol and a stand-in that the wrapper may use.
+(def- hide ((cname str)) -> (list str)
+  (if (equal cname "cuMemAllocHost_v2") (list cname "cuMemHostAlloc") (list cname)))
+
+;; Runs one wrapper with success, driver errors, null handles, no driver, and a driver without its symbol. A driver
+;; without a required symbol must not load at all. cuModuleLoadData falls back to a required symbol, see check-fallback.
+(def- check-case ((c (vec i64)) (api any) (r (Case !ffi))) -> (vec i64) (!io !ffi !dyn)
+  (let* ((cname (case-cname r)) (f (case-call r)) (call (cat cname "(" (case-args r) ")"))
+         (_0 (st-set! 0 0)) (v (f api))
+         (c (chk c (equal v (cons 'ok (case-want r))) (cat call " value: " (format-sexp v))))
+         (c (chk c (equal (log-text) call) (cat call " arguments: " (log-text))))
+         (_1 (st-set! 2 0)) (v (f api))
+         (c (chk c (err? v "ERR_OOM" (cat cname " failed: 2 (CUDA_ERROR_MOCK)")) (cat call " with CUresult 2")))
+         (c (chk c (equal (log-text) (cat call "cuGetErrorName(2,p)")) (cat call " calls on error: " (log-text))))
+         (_2 (st-set! 700 0)) (v (f api))
+         (c (chk c (err? v "ERR_CUDA" (cat cname " failed: 700 (CUDA_ERROR_MOCK)")) (cat call " with CUresult 700")))
+         (_3 (st-set! 100 0))
+         (c (chk c (err? (f api) "ERR_NO_CUDA" (cat cname " failed: 100")) (cat call " with CUresult 100")))
+         (_4 (st-set! 0 1)) (v (f api))
+         (c (chk c (if (mem? cname (makers)) (err? v "ERR_CUDA" "null handle") (eq (car v) 'ok)) (cat call " with zero outputs")))
+         (_5 (st-set! 0 0))
+         (c (chk c (err? (f (cu/cu-null-api)) "ERR_NO_CUDA" "CUDA driver not loaded") (cat call " without a driver")))
+         (old (mock-load (hide cname))))
+    (chk c
+         (cond ((eq (car old) 'err) (err? old "ERR_CUDA_INIT_FAIL" (cat "required symbol " cname)))
+               ((equal cname "cuModuleLoadData") t)
+               (t (and (err? (f (cdr old)) "ERR_UNSUPPORTED" cname) (equal (log-text) ""))))
+         (cat call " on a driver without the symbol"))))
+
+(def- check-cases ((c (vec i64)) (api any) (rows (list (Case !ffi)))) -> (vec i64) (!io !ffi !dyn)
+  (if (null rows) c (check-cases (check-case c api (car rows)) api (cdr rows))))
+
+;; Every table row must have a case, except the error texts and the v2 graph fallback, which have their own checks.
+(def- check-covered ((c (vec i64)) (names (list any)) (seen (list str))) -> (vec i64) !io
+  (if (null names)
+    c
+    (let ((n (car (car names))))
+      (check-covered (chk c (mem? n seen) (cat n " has no case")) (cdr names) seen))))
+
+(def- case-names ((rows (list (Case !ffi))) (acc (list str))) -> (list str)
+  (if (null rows) acc (case-names (cdr rows) (cons (case-cname (car rows)) acc))))
+
+;; Required symbols of the C loader (rt_ck_load_driver in ext/ml/rt_cuda_kernels.h), then the older names with the same
+;; signature. A symbol that becomes required by mistake would lock out old drivers.
+(def- table-pins () -> (list str)
+  (list "cuInit" "cuDeviceGet" "cuDevicePrimaryCtxRetain" "cuDevicePrimaryCtxRelease_v2" "cuCtxSetCurrent" "cuMemAlloc_v2"
+        "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2" "cuMemsetD8Async" "cuMemsetD32Async" "cuStreamCreate"
+        "cuStreamDestroy_v2" "cuStreamSynchronize" "cuEventCreate" "cuEventDestroy_v2" "cuEventRecord" "cuEventSynchronize"
+        "cuModuleLoadDataEx" "cuModuleUnload" "cuModuleGetFunction" "cuLaunchKernel"
+        "cuDeviceGetUuid" "cuDevicePrimaryCtxRelease" "cuCtxPushCurrent" "cuCtxPopCurrent" "cuStreamWaitValue64"
+        "cuStreamWriteValue64"))
+
+;; Required names of the table, or its older names when k is 2, in reverse order.
+(def- table-names ((rows (list any)) (k i64) (acc (list str))) -> (list str)
+  (if (null rows)
+    acc
+    (table-names (cdr rows) k (if (nth k (car rows)) (cons (nth (if (fx= k 1) 0 2) (car rows)) acc) acc))))
+
+;; An argument outside its C type is ERR_INVALID_ARG, and the driver is not called.
+(def- check-args ((c (vec i64)) (rs (list any)) (i i64)) -> (vec i64) (!io !ffi)
+  (if (null rs)
+    (chk c (equal (log-text) "") (cat "bad arguments reach the driver: " (log-text)))
+    (check-args (chk c (err? (car rs) "ERR_INVALID_ARG" "out of range") (cat "bad argument " (str i))) (cdr rs) (fx+ i 1))))
+
+(def- nul-str () -> str (cat "a" (bytes-byte 0) "b"))
+(def- bad-args ((api any)) -> (list any) !ffi
+  (st-set! 0 0)
+  (list
+    (cu/cu-init api -1) (cu/cu-init api 4294967296)
+    (cu/cu-device-get api 2147483648) (cu/cu-device-get api -2147483649)
+    (cu/cu-mem-alloc api -1) (cu/cu-mem-alloc api 18446744073709551616)
+    (cu/cu-event-record api -1 9) (cu/cu-event-record api 10 18446744073709551616)
+    (cu/cu-memset-d8 api 1 256 1) (cu/cu-memset-d8-async api 1 -1 1 9) (cu/cu-memset-d16 api 1 65536 1)
+    (cu/cu-memset-d32-async api 1 4294967296 1 9)
+    (cu/cu-launch-kernel api 703 1 1 1 1 1 1 -1 9 10 0) (cu/cu-launch-kernel api 703 1 -1 1 1 1 1 0 9 10 0)
+    (cu/cu-module-get-fn api 701 (nul-str)) (cu/cu-module-load-data api (nul-str)) (cu/cu-module-load-data-ex api (nul-str) 0 0 0)
+    (cu/cu-mempool-set-attr api 8196 4 -1) (cu/cu-mempool-set-attr api 8196 1 4294967296)
+    (cu/cu-graph-get-nodes api 801 0 -1) (cu/cu-thread-exchange-capture-mode api 2147483648)
+    (cu/cu-stream-is-capturing api -1) (cu/cu-error-name api 2147483648) (cu/cu-error-string api -2147483649)))
+
+;; Paths that dlopen must not see: "" names the main program, and a NUL byte cuts the C string short.
+(def- check-paths ((c (vec i64))) -> (vec i64) (!io !ffi)
+  (let ((c (chk c (err? (cu/cu-load-path! "" nil) "ERR_INVALID_ARG" "empty or holds a NUL") "empty library path")))
+    (chk c (err? (cu/cu-load-path! (cat "libc.so.6" (bytes-byte 0) "x") t) "ERR_INVALID_ARG" "empty or holds a NUL")
+         "library path with a NUL byte")))
+
+;; ---- Tensor map size -------------------------------------------------------------------------------------------------
+
+;; cuTensorMapEncodeTiled that fills a whole CUtensorMap: struct { cuuint64_t opaque[16]; } in cuda.h, 128 bytes.
+(def- fill-map ((m int) (dt i64) (rank i64) (addr int) (dim int) (stride int) (box int) (es int) (il i64) (sw i64) (l2 i64)
+                (oob i64)) -> i64 !ffi
+  (ffi-memset m 90 128)
+  0)
+(def- fill-map-fp () -> int !ffi
+  (ffi-callback fill-map ((m c-ptr) (dt i32) (rank u32) (addr c-ptr) (dim c-ptr) (stride c-ptr) (box c-ptr) (es c-ptr)
+                          (il i32) (sw i32) (l2 i32) (oob i32)) -> i32))
+
+;; Encodes a map at p.
+(def- encode-at ((api any) (p int)) -> (pair sym any) !ffi
+  (cu/cu-tensor-map-encode-tiled api p 2 3 4 5 6 7 8 0 0 0 0))
+
+;; A caller that reserves CU-TENSOR-MAP-BYTES at an aligned address gets the whole map and keeps the canary bytes on both
+;; sides. A null or misaligned address does not reach the driver.
+(def- check-tensor-map ((c (vec i64))) -> (vec i64) (!io !ffi)
+  (let* ((r (cu/cu-load-with (lambda (name) (if (equal name "cuTensorMapEncodeTiled") (fill-map-fp) (mock-fp name))) 0 nil t))
+         (api (cdr r))
+         (n (cu/CU-TENSOR-MAP-BYTES))
+         (buf (x-aligned-alloc 64 (fx+ n 128)))
+         (tmap (ffi-ptr-add buf 64))
+         (canary (s/repeat (bytes-byte 165) 64))
+         (_0 (ffi-memset buf 165 (fx+ n 128)))
+         (bad (list (encode-at api 0) (encode-at api -64) (encode-at api (ffi-ptr-add tmap 8)) (encode-at api (ffi-ptr-add tmap 32))))
+         (c (chk c (all-invalid? bad) "tensor map at a null or misaligned address"))
+         (c (chk c (equal (ffi-read-str buf (fx+ n 128)) (s/repeat (bytes-byte 165) (fx+ n 128))) "a refused tensor map writes nothing"))
+         (c (chk c (equal (encode-at api tmap) (cons 'ok nil)) "tensor map at an aligned address"))
+         (c (chk c (and (fx= n 128) (equal (ffi-read-str tmap 128) (s/repeat (bytes-byte 90) 128))) "a tensor map has 128 bytes"))
+         (c (chk c (and (equal (ffi-read-str buf 64) canary) (equal (ffi-read-str (ffi-ptr-add tmap n) 64) canary))
+                 "nothing is written outside the 128 bytes of a tensor map")))
+    (x-free buf)
+    c))
+(def- all-invalid? ((rs (list any))) -> bool
+  (or (null rs) (and (err? (car rs) "ERR_INVALID_ARG" "64-byte aligned") (all-invalid? (cdr rs)))))
+
+;; CUresults that are answers and not errors, signed attributes, error texts and cu-available?.
+(def- check-special ((c (vec i64)) (api any)) -> (vec i64) (!io !ffi)
+  (let* ((_0 (st-set! 600 0))
+         (c (chk c (equal (cu/cu-stream-query api 9) (cons 'ok nil)) "cuStreamQuery NOT_READY"))
+         (c (chk c (equal (cu/cu-event-query api 10) (cons 'ok nil)) "cuEventQuery NOT_READY"))
+         (c (chk c (err? (cu/cu-event-sync api 10) "ERR_CUDA" "600") "600 is an error of other calls"))
+         (_1 (st-set! 906 0))
+         (c (chk c (equal (cu/cu-stream-is-capturing api 0) (cons 'ok t)) "cuStreamIsCapturing IMPLICIT"))
+         (_2 (st-set! 0 1))
+         (c (chk c (equal (cu/cu-stream-is-capturing api 9) (cons 'ok nil)) "cuStreamIsCapturing idle"))
+         (c (chk c (equal (cu/cu-ctx-get-current api) (cons 'ok 0)) "no current context is not an error"))
+         (c (chk c (not (cu/cu-available? api)) "a driver with 0 devices is not available"))
+         (_3 (st-set! 100 0))
+         (c (chk c (not (cu/cu-available? api)) "a driver that fails cuInit is not available"))
+         (_4 (st-set! 0 0))
+         (c (chk c (cu/cu-available? api) "the mock driver is available"))
+         (c (chk c (and (cu/cu-loaded? api) (not (cu/cu-loaded? (cu/cu-null-api)))) "cu-loaded?"))
+         (c (chk c (not (cu/cu-available? (cu/cu-null-api))) "no driver is not available"))
+         (c (chk c (equal (cu/cu-error-name api 2) (cons 'ok "CUDA_ERROR_MOCK")) "cu-error-name"))
+         (c (chk c (equal (cu/cu-error-string api 2) (cons 'ok "mock description")) "cu-error-string"))
+         (_5 (ffi-write-i32 (st) 4 1))
+         (c (chk c (err? (cu/cu-error-name api 77) "ERR_CUDA" "cuGetErrorName failed: 1") "a failed cuGetErrorName is an error"))
+         (c (chk c (err? (cu/cu-error-string api 77) "ERR_CUDA" "cuGetErrorString failed: 1") "a failed cuGetErrorString is an error"))
+         (c (chk c (fx= (cu/cu-err-rc (cu/cu-error-name api 77)) 1) "CUresult of a failed cuGetErrorName"))
+         (_n (ffi-write-i32 (st) 4 0))
+         (_z (ffi-write-i32 (st) 8 1))
+         (c (chk c (err? (cu/cu-error-name api 77) "ERR_CUDA" "returned no text") "an error name that is a null pointer"))
+         (_y (st-set! 0 0))
+         (_x (ffi-write-i32 (st) 4 1))
+         (_6 (ffi-write-i32 (st) 0 77))
+         (c (chk c (err? (cu/cu-ctx-sync api) "ERR_CUDA" "cuCtxSynchronize failed: 77") "error without a name"))
+         (_7 (st-set! 5 0))
+         (bare (cdr (mock-load (list "cuGetErrorName" "cuGetErrorString"))))
+         (c (chk c (err? (cu/cu-ctx-sync bare) "ERR_CUDA" "failed: 5") "error on a driver without error texts"))
+         (c (chk c (err? (cu/cu-error-name bare 2) "ERR_UNSUPPORTED" "cuGetErrorName") "cu-error-name without its symbol"))
+         (c (chk c (err? (cu/cu-error-string bare 2) "ERR_UNSUPPORTED" "cuGetErrorString") "cu-error-string without its symbol")))
+    (check-rc (chk c (err? (cu/cu-error-string (cu/cu-null-api) 2) "ERR_NO_CUDA" "not loaded") "cu-error-string without a driver")
+              api)))
+
+;; cu-err-rc gives back the CUresult of an error, with or without a name, and a stand-in when there was no driver call.
+(def- check-rc ((c (vec i64)) (api any)) -> (vec i64) (!io !ffi)
+  (let* ((c (chk c (equal (rc-trips api '(1 2 100 700 901 999)) '(1 2 100 700 901 999)) "cu-err-rc of driver errors"))
+         (_0 (ffi-write-i32 (st) 4 1))
+         (c (chk c (equal (rc-trips api '(2 906)) '(2 906)) "cu-err-rc of errors without a name"))
+         (_1 (st-set! 0 0))
+         (old (cdr (mock-load (list "cuEventQuery"))))
+         (c (chk c (equal (list (cu/cu-err-rc (cu/cu-init api 0)) (cu/cu-err-rc (cu/cu-init api -1))
+                                (cu/cu-err-rc (cu/cu-init (cu/cu-null-api) 0)) (cu/cu-err-rc (cu/cu-event-query old 1))
+                                (cu/cu-err-rc (e/rt-err "ERR_OOM" "host")) (cu/cu-err-rc (e/rt-err "ERR_CUDA" "null")))
+                          '(0 1 3 801 2 999))
+                 "cu-err-rc without a driver call"))
+         (c (chk c (equal (entry-points (cu/cu-null-api)) '(0 0 0 0 0)) "entry points without a driver")))
+    (chk c (equal (entry-points api) (map-ptrs (list "cuModuleLoadDataEx" "cuModuleGetFunction" "cuModuleUnload" "cuLaunchKernel"
+                                            "cuLaunchKernelEx")))
+         "entry points of the driver")))
+
+;; Each CUresult of rcs, turned into an error of the driver and back.
+(def- rc-trips ((api any) (rcs (list i64))) -> (list i64) !ffi
+  (if (null rcs) nil (cons (cu/cu-err-rc (cu/cu-rc-err api "cuX" (car rcs))) (rc-trips api (cdr rcs)))))
+
+;; The raw entry points of an api, and the mocks of the symbols in names.
+(def- entry-points ((api any)) -> (list i64)
+  (list (cu/cu-fn-module-load api) (cu/cu-fn-module-get-fn api) (cu/cu-fn-module-unload api) (cu/cu-fn-launch api)
+        (cu/cu-fn-launch-ex api)))
+(def- map-ptrs ((names (list str))) -> (list any) !ffi
+  (if (null names) nil (cons (mock-fp (car names)) (map-ptrs (cdr names)))))
+
+;; Checks that call f on a driver without the symbols in gone gives val through the logged call.
+(def- check-via ((c (vec i64)) (gone (list str)) (val any) (log str) (f (fn (any) (pair sym any) !ffi))) -> (vec i64) (!io !ffi)
+  (st-set! 0 0)
+  (let* ((v (f (cdr (mock-load gone)))) (c (chk c (equal v (cons 'ok val)) (cat log " stand-in value"))))
+    (chk c (equal (log-text) log) (cat log " stand-in call: " (log-text)))))
+
+;; Stand-ins on old drivers, and the older symbol names of the table.
+(def- check-fallback ((c (vec i64))) -> (vec i64) (!io !ffi)
+  (let* ((c (check-via c (list "cuMemAllocHost_v2") 8193 "cuMemHostAlloc(p,64,0)" (lambda (api) (cu/cu-mem-alloc-host api 64))))
+         (c (check-via c (list "cuModuleLoadData") 702 "cuModuleLoadDataEx(p,ptx,0,0,0)"
+                       (lambda (api) (cu/cu-module-load-data api "ptx"))))
+         (c (check-via c (list "cuModuleLoadData") 702 "cuModuleLoadDataEx(p,CUDA_ERROR_MOCK,0,0,0)"
+                       (lambda (api) (cu/cu-module-load-data api (text-ptr 0)))))
+         (c (check-via c nil 806 "cuGraphInstantiateWithFlags(p,801,0)" (lambda (api) (cu/cu-graph-instantiate api 801 0))))
+         (c (check-via c (list "cuGraphInstantiateWithFlags") 807 "cuGraphInstantiate_v2(p,801,0,0,0)"
+                       (lambda (api) (cu/cu-graph-instantiate api 801 0)))))
+    (check-older c (cu/cu-symbol-names))))
+
+;; A row with an older name must use it when the current one is absent, and prefer the current one.
+(def- check-older ((c (vec i64)) (rows (list any))) -> (vec i64) (!io !ffi)
+  (if (null rows)
+    c
+    (let* ((cname (nth 0 (car rows))) (alt (nth 2 (car rows))))
+      (check-older
+        (if (null alt)
+          c
+          (let ((r (cu/cu-load-with
+                     (lambda (name) (cond ((equal name cname) 0) ((equal name alt) (mock-fp cname)) (t (mock-fp name))))
+                     0 nil t)))
+            (st-set! 0 0)
+            (cond ((equal cname "cuDevicePrimaryCtxRelease_v2") (cu/cu-primary-ctx-release (cdr r) 1))
+                  ((equal cname "cuDeviceGetUuid_v2") (cu/cu-device-uuid (cdr r) 1))
+                  ((equal cname "cuCtxPushCurrent_v2") (cu/cu-ctx-push (cdr r) 1))
+                  ((equal cname "cuCtxPopCurrent_v2") (cu/cu-ctx-pop (cdr r)))
+                  ((equal cname "cuStreamWaitValue64_v2") (cu/cu-stream-wait-value64 (cdr r) 1 2 3 0))
+                  ((equal cname "cuStreamWriteValue64_v2") (cu/cu-stream-write-value64 (cdr r) 1 2 3 0))
+                  (t nil))
+            (chk c (fx= (string-find (log-text) (cat cname "(") 0) 0) (cat alt " stands in for " cname))))
+        (cdr rows)))))
+
+;; n rounds of the calls that allocate a host cell, on success and on error.
+(def- cell-calls! ((api any) (i i64) (n i64)) -> any !ffi
+  (if (fx>= i n)
+    nil
+    (progn
+      (st-set! (if (fx= (mod i 2) 0) 0 5) 0)
+      (cu/cu-device-count api)
+      (cu/cu-stream-is-capturing api 9)
+      (cell-calls! api (fx+ i 1) n))))
+
+;; The cells are freed: a leak of one 8-byte cell per round grows the C heap by about 500 KiB.
+(def- check-leak ((c (vec i64)) (api any)) -> (vec i64) (!io !ffi)
+  (cell-calls! api 0 100)
+  (let ((b0 (x-sbrk 0)))
+    (cell-calls! api 0 20000)
+    (let ((grown (- (x-sbrk 0) b0)))
+      (chk c (< grown 262144) (cat "host cells leak: the C heap grew by " (str grown) " bytes")))))
+
+;; ---- Loader ----------------------------------------------------------------------------------------------------------
+
+;; Alien source of a library that exports the required symbols but gone. Each takes nothing and returns 41, except cuInit.
+(def- lib-src ((names (list any)) (gone str) (acc str)) -> str
+  (if (null names)
+    (cat "(def f () -> i64 41)\n(def g () -> i64 0)\n" acc)
+    (let ((n (nth 0 (car names))))
+      (lib-src (cdr names) gone
+               (if (or (not (nth 1 (car names))) (equal n gone))
+                 acc
+                 (cat acc "(export-c \"" n "\" " (if (equal n "cuInit") "g" "f") " () -> i32)\n"))))))
+
+;; Builds that library with the Alien compiler and returns its path.
+(def- build-lib! ((dir str) (stem str) (gone str)) -> str (!io !fs !exec)
+  (let* ((src (sh/path-join dir (cat stem ".aln"))) (so (sh/path-join dir (cat stem ".so")))
+         (env (sh/getenv "ALIEN")) (alien (if (and (stringp env) (fx> (len env) 0)) env "build/alien"))
+         (_w (write-file src (lib-src (cu/cu-symbol-names) gone "")))
+         (r (sh/exec-cmd (list alien "-O2" "--lib" "--caps" "none" "--lib-tc=r15" "--lib-prefix" (cat stem "_")
+                               "--file" src "--link-shared" so) "")))
+    (if (fx= (at r 0) 0) so (error (cat "cannot build " so ": " (at r 1) (at r 2))))))
+
+;; cu-load! with ALIEN_ML_ALLOW_MOCK and ALIEN_ML_CUDA_LIB set.
+(def- load-env! ((allow str) (lib str)) -> (pair sym any) !ffi
+  (x-setenv "ALIEN_ML_ALLOW_MOCK" allow 1)
+  (x-setenv "ALIEN_ML_CUDA_LIB" lib 1)
+  (let ((r (cu/cu-load!)))
+    (x-unsetenv "ALIEN_ML_ALLOW_MOCK")
+    (x-unsetenv "ALIEN_ML_CUDA_LIB")
+    r))
+
+;; The real driver: absent on a host without CUDA, where every step must say ERR_NO_CUDA. On a GPU host it must work.
+(def- check-host ((c (vec i64)) (r any)) -> (vec i64) (!io !ffi)
+  (if (eq (car r) 'ok)
+    (let ((c (chk c (or (cu/cu-available? (cdr r)) (err? (cu/cu-init (cdr r) 0) "ERR_NO_CUDA" "100")) "the host's CUDA driver")))
+      (print "[SKIP] absent driver: this host has libcuda.so.1")
+      c)
+    (chk c (err? r "ERR_NO_CUDA" "libcuda.so.1") (cat "cu-load! without CUDA: " (format-sexp r)))))
+
+;; Loading real shared libraries: a complete one, one without cuInit, a file that is no library, and handles.
+(def- check-loader ((c (vec i64)) (dir str)) -> (vec i64) (!io !fs !exec !ffi)
+  (let* ((full (build-lib! dir "full" "")) (part (build-lib! dir "part" "cuEventRecord"))
+         (junk (sh/path-join dir "junk.so")) (_w (write-file junk "not a library"))
+         (r (load-env! "1" full))
+         (c (chk c (eq (car r) 'ok) (cat "cu-load! of the test library: " (format-sexp r))))
+         (c (chk c (cu/cuapi-is-mock (cdr r)) "a library from the environment is marked as a mock"))
+         (c (chk c (equal (cu/cu-init (cdr r) 0) (cons 'ok nil)) "cuInit of the test library"))
+         (c (chk c (err? (cu/cu-event-sync (cdr r) 1) "ERR_CUDA" "cuEventSynchronize failed: 41") "error of the test library"))
+         (c (chk c (err? (cu/cu-driver-version (cdr r)) "ERR_UNSUPPORTED" "cuDriverGetVersion") "test library lacks optional symbols"))
+         (c (chk c (equal (cu/cu-unload! (cdr r)) (cons 'ok nil)) "cu-unload!"))
+         (c (chk c (= (x-dlopen full 6) 0) "cu-unload! unmaps the library"))
+         (c (chk c (err? (load-env! "1" part) "ERR_CUDA_INIT_FAIL" "required symbol cuEventRecord") "library without cuEventRecord"))
+         (c (chk c (= (x-dlopen part 6) 0) "a rejected library is unmapped"))
+         (c (chk c (err? (load-env! "1" junk) "ERR_CUDA_INIT_FAIL" "junk.so") "a file that is no library"))
+         (c (chk c (err? (load-env! "1" "/nonexistent/libcuda.so.1") "ERR_CUDA_INIT_FAIL" "/nonexistent") "missing test library"))
+         (host (cu/cu-load!))
+         (c (chk c (equal (car (load-env! "0" full)) (car host)) "ALIEN_ML_CUDA_LIB needs ALIEN_ML_ALLOW_MOCK=1"))
+         (c (chk c (equal (car (load-env! "1" "")) (car host)) "an empty ALIEN_ML_CUDA_LIB is ignored"))
+         (c (chk c (err? (cu/cu-load-from-handle 0) "ERR_NO_CUDA" "null") "null handle"))
+         (h (x-dlopen full 2))
+         (r (cu/cu-load-from-handle h))
+         (c (chk c (and (eq (car r) 'ok) (= (cu/cuapi-handle (cdr r)) h) (not (cu/cuapi-is-mock (cdr r)))) "cu-load-from-handle"))
+         (c (chk c (equal (cu/cu-unload! (cdr r)) (cons 'ok nil)) "cu-unload! of a borrowed handle"))
+         (c (chk c (equal (cu/cu-init (cdr r) 0) (cons 'ok nil)) "a borrowed handle stays open"))
+         (_c (x-dlclose h)))
+    (check-host c host)))
+
+;; Runs all checks, prints the counts and returns 0 only if none failed.
+(def main () -> i64 (!io !fs !exec !ffi !try !dyn)
+  (if (not (st-map!)) (error "cannot map the mock state") nil)
+  (let* ((loaded (mock-load nil)) (cases (all-cases)) (c (chk (vec 0 0) (eq (car loaded) 'ok) "the mock driver loads"))
+         (api (cdr loaded))
+         (c (check-cases c api cases))
+         (c (check-covered c (cu/cu-symbol-names)
+                           (append (list "cuGetErrorName" "cuGetErrorString" "cuGraphInstantiate_v2") (case-names cases nil))))
+         (syms (cu/cu-symbol-names))
+         (pins (append (reverse (table-names syms 1 nil)) (reverse (table-names syms 2 nil))))
+         (c (chk c (equal (s/sort-strings pins) (s/sort-strings (table-pins))) (cat "required and older names: " (format-sexp pins))))
+         (c (check-args c (bad-args api) 0))
+         (c (check-paths c))
+         (c (check-tensor-map c))
+         (c (check-special c api))
+         (c (check-leak c api))
+         (c (check-fallback c))
+         (c (sh/with-temp-dir "p1_ffi_cuda" (lambda (dir) (check-loader c dir)))))
+    (print (cat (if (fx= (at c 1) 0) "[PASS]" "[FAIL]") " p1_ffi_cuda: " (str (len (cu/cu-symbol-names))) " symbols, "
+                (str (at c 0)) " checks passed, " (str (at c 1)) " failed"))
+    (if (fx= (at c 1) 0) 0 1)))

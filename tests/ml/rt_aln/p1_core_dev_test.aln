@@ -1,0 +1,461 @@
+;;; tests/ml/rt_aln/p1_core_dev_test.aln -- Native test of core.device and core.context of the pure Alien ML runtime.
+;;; Needs no GPU: a mock driver in C memory counts primary context references and logs the calls that it gets.
+;;; Usage: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/p1_core_dev_test.aln \
+;;;          --link-exe /tmp/p1_core_dev_test && /tmp/p1_core_dev_test
+
+(import core.context :as c)
+(import core.device :as d)
+(import core.error :as e)
+(import str :as s)
+
+(extern-c libc-calloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c libc-free "free" ((p c-ptr)) -> void)
+
+;; Checks so far, as (passed . failed).
+(type Tally (pair i64 i64))
+
+;; Counts one check, and prints its label if it failed.
+(def- chk ((n Tally) (ok bool) (label str)) -> Tally !io
+  (if ok
+    (cons (fx+ (car n) 1) (cdr n))
+    (progn (print (cat "[FAIL] " label)) (cons (car n) (fx+ (cdr n) 1)))))
+
+;; Like chk for two values that must be equal, and prints both if they are not.
+(def- chk-eq ((n Tally) (got any) (want any) (label str)) -> Tally !io
+  (chk n (equal got want) (cat label ": got " (format-sexp got) ", want " (format-sexp want))))
+
+;; "code: message" of an error result, or "ok" for a success.
+(def- err-text ((r (pair sym any))) -> str
+  (if (eq (car r) 'ok) "ok" (cat (e/rt-err-code r) ": " (e/rt-err-msg r))))
+
+;; Mock driver
+
+;; Bytes of mock state: references at 0, current context at 8, log length at 16 and the log from 24 on.
+(def- MOCK-BYTES () -> i64 4096)
+
+;; Appends one letter to the call log of mock m.
+(def- log! ((m i64) (letter str)) -> nil !ffi
+  (let ((n (ffi-read-i64-fx m 16)))
+    (ffi-write-bytes (fx+ m (fx+ 24 n)) 1 letter)
+    (ffi-write-i64 m 16 (fx+ n 1))))
+
+;; Returns the call log of mock m and clears it.
+(def- take-log! ((m i64)) -> str !ffi
+  (let ((text (ffi-read-str (fx+ m 24) (ffi-read-i64-fx m 16))))
+    (ffi-write-i64 m 16 0)
+    text))
+
+;; Result that cfg gives for call op, or (ok . dflt).
+(def- reply ((cfg (map str any)) (op str) (dflt any)) -> (pair sym any)
+  (get-or cfg op (cons 'ok dflt)))
+
+;; Counts one reference and returns the context, unless cfg makes the call fail.
+(def- mock-retain ((m i64) (cfg (map str any))) -> (pair sym any) !ffi
+  (let ((r (reply cfg "retain" 4096)))
+    (log! m "R")
+    (if (eq (car r) 'ok) (ffi-write-i64 m 0 (fx+ (ffi-read-i64-fx m 0) 1)) nil)
+    r))
+
+;; Makes ctx current, unless cfg makes the call fail.
+(def- mock-set ((m i64) (cfg (map str any)) (ctx i64)) -> (pair sym any) !ffi
+  (let ((r (reply cfg "set" nil)))
+    (log! m (if (fx= ctx 0) "U" "S"))
+    (if (eq (car r) 'ok) (ffi-write-i64 m 8 ctx) nil)
+    r))
+
+;; Drops one reference, unless cfg makes the call fail.
+(def- mock-release ((m i64) (cfg (map str any)) (dev i64)) -> (pair sym any) !ffi
+  (let ((r (reply cfg "release" nil)))
+    (log! m (if (fx= dev 7) "X" "?"))
+    (if (eq (car r) 'ok) (ffi-write-i64 m 0 (fx- (ffi-read-i64-fx m 0) 1)) nil)
+    r))
+
+;; Driver with 2 devices, where ordinal 1 has handle 7. cfg replaces the result of a call by name.
+(def- mock-call ((m i64) (cfg (map str any)) (op sym) (a i64) (b i64)) -> (pair sym any) !ffi
+  (case op
+    (init (log! m "I") (reply cfg "init" nil))
+    (driver-version (reply cfg "version" 12040))
+    (device-count (log! m "N") (reply cfg "count" 2))
+    (device-get (log! m "G") (reply cfg "get" (if (fx= a 1) 7 0)))
+    (device-name (reply cfg "name" "Mock-A100-SXM4-80GB"))
+    (device-total-mem (reply cfg "mem" 85899345920))
+    (device-attr (case a
+                   (75 (reply cfg "major" 9))
+                   (76 (reply cfg "minor" 0))
+                   (16 (reply cfg "mps" 132))
+                   (else (e/rt-err "ERR_CUDA" "unexpected attribute"))))
+    (ctx-retain (mock-retain m cfg))
+    (ctx-release (mock-release m cfg a))
+    (ctx-set-current (mock-set m cfg a))
+    (ctx-get-current (log! m "C") (reply cfg "current" (ffi-read-i64-fx m 8)))
+    (else (e/rt-err "ERR_INTERNAL" (cat "unexpected call " (str op))))))
+
+;; The driver argument for mock m with replies cfg.
+(defmacro mock (m cfg)
+  `(lambda ((op# sym) (a# i64) (b# i64)) (mock-call ,m ,cfg op# a# b#)))
+
+;; Driver error rc of a call, as ffi.cuda_driver reports it.
+(def- drv-err ((name str) (rc i64)) -> (pair sym any)
+  (e/rt-err (if (fx= rc 100) "ERR_NO_CUDA" "ERR_CUDA") (cat name " failed: " (str rc))))
+
+;; Device specs
+
+;; Checks each (spec backend ordinal) row.
+(def- specs-ok ((n Tally) (rows (list any))) -> Tally !io
+  (if (null rows)
+    n
+    (let ((row (car rows)))
+      (specs-ok (chk-eq n (d/parse-device-spec (nth 0 row)) (cons 'ok (cons (nth 1 row) (nth 2 row))) (nth 0 row))
+                (cdr rows)))))
+
+;; Checks that each spec is refused with the text that alien-ml-rt prints.
+(def- specs-bad ((n Tally) (specs (list str))) -> Tally !io
+  (if (null specs)
+    n
+    (specs-bad (chk-eq n (err-text (d/parse-device-spec (car specs)))
+                       (cat "ERR_INVALID_ARG: invalid --device value: " (car specs)) (cat "spec " (car specs)))
+               (cdr specs))))
+
+;; Checks each (digits limit want) row of parse-digits.
+(def- digits-ok ((n Tally) (rows (list any))) -> Tally !io
+  (if (null rows)
+    n
+    (let ((row (car rows)))
+      (digits-ok (chk-eq n (d/parse-digits (nth 0 row) 0 (nth 1 row)) (nth 2 row) (cat "parse-digits " (nth 0 row))) (cdr rows)))))
+
+;; Checks parse-digits at its limit. 2^61 and 2^61 + 5 would wrap to 0 and 5 in a 61-bit integer.
+(def- test-digits ((n Tally)) -> Tally !io
+  (digits-ok n '(("0" 0 0) ("1" 0 -1) ("9" 8 -1) ("10" 9 -1) ("19" 19 19) ("20" 19 -1) ("0" -1 -1)
+                 ("1152921504606846975" 1152921504606846975 1152921504606846975)
+                 ("1152921504606846976" 1152921504606846975 -1) ("1152921504606846980" 1152921504606846975 -1)
+                 ("2305843009213693952" 1152921504606846975 -1) ("2305843009213693957" 1152921504606846975 -1)
+                 ("23058430092136939520" 1152921504606846975 -1) ("99999999999999999999999999" 1152921504606846975 -1)
+                 ("00000000000000000000000000012" 1152921504606846975 12))))
+
+;; Checks every spec form and the ordinal limit 2^31-1.
+(def- test-specs ((n Tally)) -> Tally !io
+  (specs-bad
+    (specs-ok n '(("cpu" cpu 0) ("auto" auto 0) ("cuda" cuda 0) ("cuda:0" cuda 0) ("cuda:7" cuda 7) ("0" cuda 0)
+                  ("3" cuda 3) ("007" cuda 7) ("cuda:2147483647" cuda 2147483647) ("2147483647" cuda 2147483647)
+                  ("metal" metal 0) ("metal:0" metal 0) ("vulkan" vulkan 0) ("vulkan:2" vulkan 2)))
+    (list "" "gpu" "CPU" "cpu:0" "auto:0" "cuda:" "cuda:-1" "cuda:+1" "cuda: 1" "cuda:1x" "cudax" "cuda0" "-1" "1 "
+          "2147483648" "cuda:2147483648" "cuda:99999999999999999999999999" "metal:" "vulkan:x")))
+
+;; Checks the environment switches and the pool cap.
+(def- test-env ((n0 Tally)) -> Tally !io
+  (let* ((n (chk n0 (and (c/env-flag? "1") (not (c/env-flag? "0")) (not (c/env-flag? "true")) (not (c/env-flag? "11"))
+                         (not (c/env-flag? "")) (not (c/env-flag? nil)))
+                 "env-flag? takes only 1"))
+         (n (chk-eq n (c/env-pool-cap-bytes nil) (cons 'ok 0) "unset pool cap"))
+         (n (chk-eq n (c/env-pool-cap-bytes "") (cons 'ok 0) "empty pool cap"))
+         (n (chk-eq n (c/env-pool-cap-bytes "256") (cons 'ok 268435456) "pool cap 256 MiB"))
+         (n (chk-eq n (c/env-pool-cap-bytes "16777216") (cons 'ok 17592186044416) "largest pool cap"))
+         (n (chk-eq n (err-text (c/env-pool-cap-bytes "16777217"))
+                    "ERR_INVALID_ARG: malformed ALIEN_ML_CU_POOL_MAX_MB=16777217" "pool cap above the limit"))
+         (n (chk n (eq (car (c/env-pool-cap-bytes "0000000001")) 'err) "pool cap of 10 digits"))
+         (n (chk n (eq (car (c/env-pool-cap-bytes "-1")) 'err) "negative pool cap")))
+    (chk n (eq (car (c/env-pool-cap-bytes "64M")) 'err) "pool cap with a unit")))
+
+;; INFO
+
+;; INFO payload that the C alien-ml-rt sends on a CPU session, with short session and cache paths.
+(def- GOLDEN-CPU () -> str
+  (cat "backend=cpu device_id=0 device_name=cpu sm_arch=none cublas=0 cublas_gemm_ex=0 active_handles=0 "
+       "active_dyn_tables=0 active_blobs=0 epoch_depth=0 active_bytes=0 dyn_emb_bytes=0 peak_bytes=0 "
+       "pool_bytes=0 cuda_allocs=0 cuda_reuses=0 cuda_launches=0 cuda_syncs=0 cublas_calls=0 "
+       "lt_tune_scratch_allocs=0 last_batch_ms=0.000000 fp8_qgemm=none fa4_ready=0 fa4_launches=0 "
+       "fa4_fwd_bf16_launches=0 fa4_fwd_fp8_launches=0 fa4_bwd_bf16_launches=0 fa4_fwd_b256_launches=0 "
+       "fa4_fwd_cg2_launches=0 fa4_fwd_fp8_cg2_launches=0 hsoc_fa3_bf16_launches=0 hsoc_fa3_fp8_launches=0 "
+       "hsoc_gg_launches=0 hsoc_rms_launches=0 legacy_fa3_bf16_launches=0 legacy_fa3_fp8_launches=0 "
+       "legacy_gg_tma_launches=0 legacy_gg_fb_launches=0 gqa16_tc_launches=0 flash_bwd_v2_ready=0 "
+       "flash_bwd_v2_launches=0 flash_det_bwd_launches=0 xform_det_embed_launches=0 sk_swiglu_avail=0 "
+       "sk_swiglu_m32_avail=0 sk_swiglu_128x80_avail=0 sk_swiglu_m32_hits=0 sk_f32_inplace_hits=0 "
+       "sk_f32_inplace_last_splitk=0 lt_graph_ws_recycled=0 vram_free=0 vram_total=0 cp_ac=-1 "
+       "nccl_pg_mask=0 capturing=0 live_graphs=0 deterministic=0 cublas_workspaces=0 dist_colls=0 "
+       "dist_coll_ns=0 dist_fx_inline=0 dist_fx_hdr=0 dist_fx_trusted=0 dist_fx_audit_notes=0 "
+       "dist_fx_lane_audits=0 dist_graph_colls=0 dist_graph_replays=0 dist_graph_replay_colls=0 "
+       "dist_graph_ns=0 dist_oneshot_colls=0 dist_oneshot_replay_colls=0 dist_oneshot_ready_groups=0 "
+       "dist_oneshot_transport=none dist_oneshot_reason=none dist_oneshot_errors=0 dist_oneshot_drain_us=0 "
+       "dist_oneshot_parked=0 dist_twoshot_colls=0 dist_oneshot_twoshot_colls=0 "
+       "dist_oneshot_twoshot_bytes=0 dist_hostred_colls=0 dist_hostred_bytes=0 dist_hostred_chunks=0 "
+       "dist_hostred_fallbacks=0 dist_hostred_min_bytes=0 llama3_mode=none llama3_mode_reason=none "
+       "llama3_step_replays=0 llama3_control_us=0 llama3_oneshot_bytes=0 llama3_oneshot_reason=none "
+       "llama3_gemm=none llama3_load_ms=0.0 llama3_rope_scaling=none llama3_kv_dtype=none llama3_spec=0 "
+       "host_allocs=0 arena_slot_reuses=0 arena_bytes=0 host_pool_bytes=0 cpu_fused=1 cpu_avx512=0 "
+       "cpu_avx512_bf16=0 qd_fast_hits=0 cpu_threads=8 pool_threads=0 tbe_scratch_bytes=0 "
+       "qgemm_scratch_bytes=0 cu_pool_bytes=0 cu_pool_cap_bytes=0 cu_pool_entries=0 cu_pool_trims=0 "
+       "cu_pool_trimmed_bytes=0 cu_pool_evictions=0 cu_pool_oom_flushes=0 cg_patch_hits=0 "
+       "cg_patch_fallbacks=0 cg_d2d_bytes_saved=0 cg_patch_node_sets=0 cg_patch_plans=0 cg_patch_rejects=0 "
+       "session_dir=/run/s cache_dir=/run/c"))
+
+;; Replaces each (old new) pair in s.
+(def- edit ((s str) (pairs (list (list str)))) -> str
+  (if (null pairs) s (edit (s/replace-all s (nth 0 (car pairs)) (nth 1 (car pairs))) (cdr pairs))))
+
+;; Telemetry with the paths of GOLDEN-CPU.
+(def- paths () -> (map str str)
+  (map "session_dir" "/run/s" "cache_dir" "/run/c"))
+
+;; True when form raises an error whose text contains want.
+(defmacro raises (want form)
+  `(let ((r# (xa-try (lambda () ,form))))
+     (and (eq (at r# 0) 'err) (s/contains (str (at r# 1)) ,want))))
+
+;; Threads that a CPU context uses for a request of n.
+(def- threads-for ((n i64)) -> i64 !fs-ro
+  (c/RtContext-num-threads (c/ctx-create-cpu n nil nil)))
+
+;; True when 40 fresh seeds are in range, and one needs more than 40 bits, so that all six random bytes count.
+(def- seeds-ok ((left i64) (wide bool)) -> bool !fs-ro
+  (if (fx= left 0)
+    wide
+    (let ((seed (c/RtContext-handle-seed (c/ctx-create-cpu 1 nil nil))))
+      (and (fx>= seed 0) (fx<= seed (c/HANDLE-GEN-MASK)) (seeds-ok (fx- left 1) (or wide (fx> seed 1099511627775)))))))
+
+;; Checks the CPU device, a CPU context, its INFO payload and telemetry.
+(def- test-cpu ((n0 Tally)) -> Tally (!io !fs-ro !try)
+  (let* ((ctx (c/ctx-create-cpu 0 nil t))
+         (dev (c/RtContext-dev ctx))
+         (n (chk-eq n0 dev (d/make-DeviceInfo 'cpu 0 nil "cpu" 0 0 0 0 0) "CPU device"))
+         (n (chk n (and (fx= (c/RtContext-cu-ctx ctx) 0) (not (c/RtContext-deterministic ctx)) (c/RtContext-tf32 ctx)
+                        (fx= (c/RtContext-pool-cap-bytes ctx) 0) (not (c/ctx-poisoned? ctx))
+                        (equal (c/RtContext-poison-msg ctx) ""))
+                 "CPU context fields"))
+         (n (chk-eq n (list (threads-for -3) (threads-for 0) (threads-for 1) (threads-for 16) (threads-for 17))
+                    '(8 8 1 16 16) "thread count limits"))
+         (n (chk-eq n (c/HANDLE-GEN-MASK) 35184372088831 "handle generations have 45 bits"))
+         (n (chk n (seeds-ok 40 nil) "handle seeds"))
+         (n (chk n (not (fx= (c/RtContext-handle-seed ctx) (c/RtContext-handle-seed (c/ctx-create-cpu 0 nil t))))
+                 "handle seeds differ"))
+         (n (chk-eq n (c/ctx-info-str-with ctx (paths)) (GOLDEN-CPU) "CPU INFO equals the C runtime"))
+         (n (chk-eq n (c/ctx-info-str ctx) (edit (GOLDEN-CPU) '(("/run/s" "") ("/run/c" "")))
+                    "CPU INFO without paths"))
+         (n (chk-eq n (c/ctx-info-str-with (c/ctx-create-cpu 3 t nil) (put (paths) "peak_bytes" "4096"))
+                    (edit (GOLDEN-CPU) '((" deterministic=0" " deterministic=1") (" cpu_threads=8" " cpu_threads=3")
+                                         (" peak_bytes=0" " peak_bytes=4096")))
+                    "INFO options and telemetry")))
+    (chk n (raises "no INFO field" (c/ctx-info-str-with ctx (map "peak_byte" "1"))) "unknown telemetry key raises")))
+
+;; Checks that the first poison message stays and that the device and seed survive.
+(def- test-poison ((n0 Tally)) -> Tally (!io !fs-ro)
+  (let* ((ctx (c/ctx-create-cpu 2 t nil))
+         (bad (c/ctx-poison! ctx "cuStreamSynchronize failed: 700"))
+         (again (c/ctx-poison! bad "later"))
+         (n (chk n0 (and (c/ctx-poisoned? bad) (not (c/ctx-poisoned? ctx))) "ctx-poison! returns a poisoned copy"))
+         (n (chk-eq n (c/RtContext-poison-msg again) "cuStreamSynchronize failed: 700" "first poison message stays"))
+         (n (chk n (c/ctx-poisoned? again) "poison is permanent"))
+         (n (chk-eq n (c/RtContext-handle-seed again) (c/RtContext-handle-seed ctx) "poison keeps the seed")))
+    (chk-eq n (c/ctx-info-str bad) (c/ctx-info-str ctx) "INFO has no poison field")))
+
+;; CUDA
+
+;; References and current context of mock m.
+(def- mock-state ((m i64)) -> (list i64) !ffi
+  (list (ffi-read-i64-fx m 0) (ffi-read-i64-fx m 8)))
+
+;; The result and the context of one ctx-destroy! step, so that a retry can use the updated state.
+(def- destroy-res ((step any)) -> (pair sym any) (c/ctxstep-res step))
+;; The context kept after one ctx-destroy! step.
+(def- destroy-ctx ((step any)) -> c/RtContext (c/ctxstep-ctx step))
+
+;; Checks the retain and release order of a CUDA context on ordinal 1, its fields and its INFO payload.
+(def- test-cuda ((n0 Tally) (m i64)) -> Tally (!io !fs-ro !ffi)
+  (let* ((r (c/ctx-create-cuda (mock m (map)) 1 4 t nil 268435456))
+         (n (chk-eq n0 (err-text r) "ok" "ctx-create-cuda"))
+         (n (chk-eq n (take-log! m) "INGGRS" "create calls"))
+         (n (chk-eq n (mock-state m) '(1 4096) "context is retained and current")))
+    (if (not (eq (car r) 'ok))
+      n
+      (let* ((ctx (cdr r))
+             (n (chk-eq n (c/RtContext-dev ctx)
+                        (d/make-DeviceInfo 'cuda 1 t "Mock-A100-SXM4-80GB" 9 0 85899345920 132 12040) "CUDA device"))
+             (n (chk-eq n (c/RtContext-cu-ctx ctx) 4096 "CUcontext"))
+             (n (chk-eq n (c/ctx-info-str-with ctx (paths))
+                        (edit (GOLDEN-CPU)
+                              '(("backend=cpu device_id=0 device_name=cpu sm_arch=none"
+                                 "backend=cuda device_id=1 device_name=Mock-A100-SXM4-80GB sm_arch=sm_90")
+                                (" deterministic=0" " deterministic=1") (" cpu_fused=1" " cpu_fused=0")
+                                (" cpu_threads=8" " cpu_threads=4") (" cu_pool_cap_bytes=0" " cu_pool_cap_bytes=268435456")))
+                        "CUDA INFO"))
+             (n (chk-eq n (c/RtContext-cu-dev ctx) 7 "driver device"))
+             (n (chk-eq n (destroy-res (c/ctx-destroy! (mock m (map)) (c/ctx-poison! ctx "fault"))) (cons 'ok nil) "destroy a poisoned context"))
+             (n (chk-eq n (take-log! m) "CUX" "destroy unbinds and then releases, even when poisoned"))
+             (n (chk-eq n (mock-state m) '(0 0) "nothing stays retained"))
+             (n (chk-eq n (destroy-res (c/ctx-destroy! (mock m (map)) (c/ctx-create-cpu 1 nil nil))) (cons 'ok nil) "destroy a CPU context")))
+        (chk-eq n (take-log! m) "" "destroying a CPU context calls no driver")))))
+
+;; Creates a context on ordinal 1 and destroys it with a driver that replies as in cfg. Checks the result of
+;; ctx-destroy!, its calls and the references that are left. Then drops those, as a second ctx-destroy! must, which
+;; only releases when the unbinding already completed.
+(def- destroy-ok ((n Tally) (m i64) (cfg (map str any)) (want str) (refs i64) (label str)) -> Tally (!io !fs-ro !ffi)
+  (let* ((ctx (cdr (c/ctx-create-cuda (mock m (map)) 1 4 nil nil 0)))
+         (_0 (take-log! m))
+         (step (c/ctx-destroy! (mock m cfg) ctx))
+         (n (chk-eq n (err-text (destroy-res step)) want label))
+         (n (chk-eq n (take-log! m) "CUX" (cat label ", calls")))
+         (n (chk-eq n (car (mock-state m)) refs (cat label ", references"))))
+    (if (fx= refs 0)
+      n
+      (let* ((step2 (c/ctx-destroy! (mock m (map)) (destroy-ctx step)))
+             (n (chk-eq n (take-log! m) (if (c/RtContext-unbound (destroy-ctx step)) "X" "CUX")
+                  (cat label ", second try calls")))
+             (n (chk-eq n (err-text (destroy-res step2)) "ok" (cat label ", second try")))
+             (n (chk-eq n (mock-state m) '(0 0) (cat label ", nothing stays retained"))))
+        n))))
+
+;; Checks that ctx-destroy! unbinds only its own context. The first call unbinds it and fails to release it. The caller
+;; then binds context 200, which must stay current when the second call releases the first context. After the unbinding
+;; has completed, a retry only releases, so it never even asks what is current.
+(def- test-destroy-other ((n0 Tally) (m i64)) -> Tally (!io !fs-ro !ffi)
+  (let* ((ctx (cdr (c/ctx-create-cuda (mock m (map)) 1 4 nil nil 0)))
+         (_0 (take-log! m))
+         (lost (map "release" (drv-err "cuDevicePrimaryCtxRelease" 201)))
+         (step1 (c/ctx-destroy! (mock m lost) ctx))
+         (n (chk-eq n0 (err-text (destroy-res step1)) "ERR_CUDA: cuDevicePrimaryCtxRelease failed: 201"
+                    "first destroy fails to release"))
+         (n (chk-eq n (mock-state m) '(1 0) "first destroy unbinds"))
+         (_1 (mock-set m (map) 200))
+         (_2 (take-log! m))
+         (step2 (c/ctx-destroy! (mock m lost) (destroy-ctx step1)))
+         (n (chk-eq n (err-text (destroy-res step2)) "ERR_CUDA: cuDevicePrimaryCtxRelease failed: 201"
+                    "second destroy fails too"))
+         (n (chk-eq n (mock-state m) '(1 200) "a failed retry leaves context 200 current"))
+         (step3 (c/ctx-destroy! (mock m (map)) (destroy-ctx step2)))
+         (n (chk-eq n (err-text (destroy-res step3)) "ok" "destroy retried with context 200 current"))
+         (n (chk-eq n (take-log! m) "XX" "a retry only releases"))
+         (n (chk-eq n (mock-state m) '(0 200) "context 200 stays current and nothing stays retained"))
+         (ctxA (cdr (c/ctx-create-cuda (mock m (map)) 1 4 nil nil 0)))
+         (_3 (take-log! m))
+         (_4 (mock-set m (map) 200))
+         (_5 (take-log! m))
+         (stepA (c/ctx-destroy! (mock m (map)) ctxA))
+         (n (chk-eq n (err-text (destroy-res stepA)) "ok" "destroy a fresh context while 200 is current"))
+         (n (chk-eq n (take-log! m) "CX" "a fresh destroy leaves 200 current"))
+         (n (chk-eq n (mock-state m) '(0 200) "200 stays current after a fresh destroy"))
+         (n (chk n (c/RtContext-unbound (destroy-ctx stepA)) "a fresh destroy while 200 is current marks the context unbound"))
+         (ctx2 (cdr (c/ctx-create-cuda (mock m (map)) 1 4 nil nil 0)))
+         (_6 (take-log! m))
+         (step4 (c/ctx-destroy! (mock m (map "current" (drv-err "cuCtxGetCurrent" 3))) ctx2))
+         (n (chk-eq n (err-text (destroy-res step4))
+                    "ERR_CUDA: context released, but cuCtxGetCurrent failed: 3" "destroy with an unknown current context"))
+         (n (chk-eq n (take-log! m) "CX" "an unknown current context is not unbound"))
+         (n (chk-eq n (mock-state m) '(0 4096) "it is still released"))
+         (n (chk n (not (c/RtContext-unbound (destroy-ctx step4))) "a failed current query keeps the context bound"))
+         (step5 (c/ctx-destroy! (mock m (map)) (destroy-ctx step4)))
+         (n (chk-eq n (err-text (destroy-res step5)) "ok" "retry after an unknown current context unbinds again"))
+         (n (chk-eq n (take-log! m) "CUX" "a retry after an unknown current context calls unbind again"))
+         (n (chk-eq n (mock-state m) '(-1 0) "retry unbinds and releases again")))
+    (ffi-write-i64 m 0 0)
+    (ffi-write-i64 m 8 0)
+    n))
+
+;; Checks that a retry cannot clear another session that bound the same primary context. Session A unbinds and fails to
+;; release. Session B then retains and binds the primary context of the same device, with the same handle 4096. Retrying
+;; A with its updated state only releases, so B stays current and only one reference is dropped.
+(def- test-destroy-handover ((n0 Tally) (m i64)) -> Tally (!io !fs-ro !ffi)
+  (let* ((a (cdr (c/ctx-create-cuda (mock m (map)) 1 4 nil nil 0)))
+         (_0 (take-log! m))
+         (lost (map "release" (drv-err "cuDevicePrimaryCtxRelease" 201)))
+         (step1 (c/ctx-destroy! (mock m lost) a))
+         (n (chk-eq n0 (err-text (destroy-res step1)) "ERR_CUDA: cuDevicePrimaryCtxRelease failed: 201"
+                    "first destroy fails to release"))
+         (n (chk n (c/RtContext-unbound (destroy-ctx step1)) "A records that it already unbound"))
+         (b (cdr (c/ctx-create-cuda (mock m (map)) 1 4 nil nil 0)))
+         (_1 (take-log! m))
+         (n (chk-eq n (mock-state m) '(2 4096) "B retains and binds the same primary context"))
+         (step2 (c/ctx-destroy! (mock m (map)) (destroy-ctx step1)))
+         (n (chk-eq n (err-text (destroy-res step2)) "ok" "retry of A releases only"))
+         (n (chk-eq n (take-log! m) "X" "retry of A calls only the release"))
+         (n (chk-eq n (mock-state m) '(1 4096) "B still holds one reference and stays current"))
+         (step3 (c/ctx-destroy! (mock m (map)) b))
+         (n (chk-eq n (err-text (destroy-res step3)) "ok" "then B itself can be destroyed"))
+         (n (chk-eq n (take-log! m) "CUX" "destroying B unbinds then releases"))
+         (n (chk-eq n (mock-state m) '(0 0) "nothing stays retained, nothing stays current")))
+    (ffi-write-i64 m 8 0)
+    n))
+
+;; Checks that a failing driver cannot make ctx-destroy! skip the release or hide a failed one.
+(def- test-destroy ((n0 Tally) (m i64)) -> Tally (!io !fs-ro !ffi)
+  (let* ((lost (drv-err "cuDevicePrimaryCtxRelease" 201))
+         (unbound (drv-err "cuCtxSetCurrent" 3))
+         (n (destroy-ok n0 m (map "get" (drv-err "cuDeviceGet" 3)) "ok" 0 "destroy while cuDeviceGet fails"))
+         (n (destroy-ok n m (map "release" lost) "ERR_CUDA: cuDevicePrimaryCtxRelease failed: 201" 1 "destroy with a failed release"))
+         (n (destroy-ok n m (map "set" unbound) "ERR_CUDA: context released, but cuCtxSetCurrent failed: 3" 0 "destroy with a failed unbinding"))
+         (n (destroy-ok n m (map "set" unbound "release" lost) "ERR_CUDA: cuDevicePrimaryCtxRelease failed: 201" 1
+                        "destroy with both failures"))
+         (r (c/ctx-create-cuda (mock m (map "set" unbound "release" lost)) 1 0 nil nil 0))
+         (n (chk-eq n (err-text r)
+                    (cat "ERR_CUDA_INIT_FAIL: cuCtxSetCurrent failed: 3; then the release failed: "
+                         "cuDevicePrimaryCtxRelease failed: 201")
+                    "create reports a failed release")))
+    (take-log! m)
+    (ffi-write-i64 m 0 0)
+    n))
+
+;; Checks each (op result calls error) row: the error of ctx-create-cuda on ordinal 1, the calls that it made, and that
+;; no reference is left.
+(def- faults-ok ((n Tally) (m i64) (rows (list any))) -> Tally (!io !fs-ro !ffi)
+  (if (null rows)
+    n
+    (let* ((row (car rows))
+           (r (c/ctx-create-cuda (mock m (map (nth 0 row) (nth 1 row))) 1 0 nil nil 0))
+           (n (chk-eq n (err-text r) (nth 3 row) (cat "error of " (nth 0 row))))
+           (n (chk-eq n (take-log! m) (nth 2 row) (cat "calls with failing " (nth 0 row))))
+           (n (chk-eq n (car (mock-state m)) 0 (cat "references with failing " (nth 0 row)))))
+      (faults-ok n m (cdr rows)))))
+
+;; Checks every failing step of a start, and arguments that must not reach the driver.
+(def- test-faults ((n0 Tally) (m i64)) -> Tally (!io !fs-ro !ffi)
+  (let* ((n (faults-ok n0 m
+              (list
+                (list "init" (drv-err "cuInit" 100) "I" "ERR_NO_CUDA: cuInit failed: 100")
+                (list "init" (drv-err "cuInit" 35) "I" "ERR_CUDA_INIT_FAIL: cuInit failed: 35")
+                (list "count" (drv-err "cuDeviceGetCount" 3) "IN" "ERR_CUDA_INIT_FAIL: cuDeviceGetCount failed: 3")
+                (list "count" (cons 'ok 0) "IN" "ERR_NO_CUDA: cuDeviceGetCount failed: r=0 count=0")
+                (list "count" (cons 'ok -1) "IN" "ERR_CUDA_INIT_FAIL: cuDeviceGetCount failed: r=0 count=-1")
+                (list "count" (cons 'ok 1) "IN"
+                      "ERR_CUDA_INIT_FAIL: CUDA device_id 1 out of range (device_count=1)")
+                (list "get" (drv-err "cuDeviceGet" 101) "ING" "ERR_CUDA_INIT_FAIL: cuDeviceGet failed: 101")
+                (list "retain" (drv-err "cuDevicePrimaryCtxRetain" 2) "INGGR"
+                      "ERR_CUDA_INIT_FAIL: cuDevicePrimaryCtxRetain failed: 2")
+                (list "set" (drv-err "cuCtxSetCurrent" 201) "INGGRSX"
+                      "ERR_CUDA_INIT_FAIL: cuCtxSetCurrent failed: 201"))))
+         (n (chk-eq n (err-text (c/ctx-create-cuda (mock m (map)) -1 0 nil nil 0)) "ERR_CUDA_INIT_FAIL: invalid CUDA device_id: -1"
+                    "negative device id"))
+         (n (chk-eq n (err-text (c/ctx-create-cuda (mock m (map)) 0 0 nil nil -1)) "ERR_INVALID_ARG: negative pool cap: -1"
+                    "negative pool cap argument")))
+    (chk-eq n (take-log! m) "" "bad arguments call no driver")))
+
+;; Properties of device 0 as (sm_arch name) when the driver replies as in cfg.
+(def- probe-row ((m i64) (cfg (map str any))) -> (list str) !ffi
+  (let ((dev (cdr (d/probe-cuda-device (mock m cfg) 0))))
+    (list (d/device-sm-arch dev) (d/DeviceInfo-name dev))))
+
+;; Checks compute capabilities, device names and queries that a session can do without.
+(def- test-probe ((n0 Tally) (m i64)) -> Tally (!io !ffi)
+  (let* ((bad (drv-err "query" 1))
+         (n (chk-eq n0 (probe-row m (map "major" (cons 'ok 8))) '("sm_80" "Mock-A100-SXM4-80GB") "sm_80"))
+         (n (chk-eq n (car (probe-row m (map "major" (cons 'ok 10) "minor" (cons 'ok 3)))) "sm_103" "sm_103"))
+         (n (chk-eq n (car (probe-row m (map "major" bad))) "sm_80" "unknown major version"))
+         (n (chk-eq n (car (probe-row m (map "minor" bad))) "sm_80" "unknown minor version"))
+         (n (chk-eq n (car (probe-row m (map "major" (cons 'ok 100)))) "sm_80" "impossible major version"))
+         (n (chk-eq n (car (probe-row m (map "minor" (cons 'ok 10)))) "sm_80" "impossible minor version"))
+         (n (chk-eq n (cadr (probe-row m (map "name" (cons 'ok (cat "GPU A=1\t" (bytes-byte 200) "z" (bytes-byte 0) "x")))))
+                    "GPU_A_1__z" "device name is one INFO word"))
+         (n (chk-eq n (len (cadr (probe-row m (map "name" (cons 'ok (s/repeat "a" 200)))))) 127 "long device name"))
+         (n (chk-eq n (cadr (probe-row m (map "name" (cons 'ok "")))) "cuda_device_0" "empty device name"))
+         (n (chk-eq n (cadr (probe-row m (map "name" bad))) "cuda_device_0" "unknown device name"))
+         (dev (cdr (d/probe-cuda-device (mock m (map "mem" bad "mps" bad "version" bad)) 0)))
+         (n (chk-eq n (list (d/DeviceInfo-total-mem dev) (d/DeviceInfo-mp-count dev) (d/DeviceInfo-driver-version dev))
+                    '(0 0 0) "failed optional queries read as 0")))
+    (chk-eq n (mock-state m) '(0 0) "a probe retains no context")))
+
+;; Runs every group and returns the exit status: 0 when all checks pass, else 1.
+(def main () -> i64 (!io !fs-ro !ffi !try)
+  (let* ((m (libc-calloc 1 (MOCK-BYTES)))
+         (n (test-poison (test-cpu (test-env (test-digits (test-specs (cons 0 0)))))))
+         (n (test-probe (test-faults (test-destroy-handover (test-destroy-other (test-destroy (test-cuda n m) m) m) m) m) m)))
+    (libc-free m)
+    (print (cat (if (fx= (cdr n) 0) "[PASS]" "[FAIL]") " p1_core_dev: " (str (car n)) " checks passed, "
+                (str (cdr n)) " failed"))
+    (if (fx= (cdr n) 0) 0 1)))
