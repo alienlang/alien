@@ -1,0 +1,354 @@
+;;; HPACK, HTTP/2 frames and the sans-I/O connection state machine for win64_quic_h2_wire_parity_test.aln.
+;;; RFC 7541 Appendix C blocks feed the codec, and literal RFC 9113 frames feed the state machine, so no
+;;; result rests on bytes the library wrote for itself. Automatic window updates stay off where a test
+;;; needs to see exactly what the peer spent.
+
+(import http.hpack :as hp)
+(import http.http2 :as h2)
+(import http.http2_frame :as fr)
+(import http2_checked :as checked)
+(import qh_show :as w)
+(import result :as res)
+
+;; Header lists as pairs.
+(type Pairs (list (pair str str)))
+
+;; Requests of RFC 7541 C.3 and C.4, where later blocks lean on entries earlier blocks inserted.
+(def- requests () -> (list Pairs)
+  (let ((first (list (cons ":method" "GET") (cons ":scheme" "http") (cons ":path" "/") (cons ":authority" "www.example.com"))))
+    (list first (append first (list (cons "cache-control" "no-cache")))
+          (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/index.html")
+                (cons ":authority" "www.example.com") (cons "custom-key" "custom-value")))))
+
+;; Their blocks without Huffman text, then with it.
+(def- plain () -> (list str)
+  (list "828684410f7777772e6578616d706c652e636f6d" "828684be58086e6f2d6361636865"
+    "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565"))
+(def- coded () -> (list str)
+  (list "828684418cf1e3c2e5f23a6ba0ab90f4ff" "828684be5886a8eb10649cbf"
+    "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf"))
+
+;; Responses of C.6. A 256-byte table must evict entries to hold the third response.
+(def- responses () -> (list Pairs)
+  (let ((rest (list (cons "cache-control" "private") (cons "date" "Mon, 21 Oct 2013 20:13:21 GMT")
+                    (cons "location" "https://www.example.com"))))
+    (list (cons (cons ":status" "302") rest) (cons (cons ":status" "307") rest)
+          (list (cons ":status" "200") (cons "cache-control" "private") (cons "date" "Mon, 21 Oct 2013 20:13:22 GMT")
+                (cons "location" "https://www.example.com") (cons "content-encoding" "gzip")
+                (cons "set-cookie" "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1")))))
+(def- response-blocks () -> (list str)
+  (list "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3"
+    "4883640effc1c0bf"
+    (cat "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960"
+         "d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007")))
+
+;; Decode blocks in turn, reporting fields and table size after each one.
+(def- decode-all ((d hp/HpackDecoder) (blocks (list str))) -> (list any)
+  (if (null blocks) nil
+    (let* ((r (w/must (hp/hpack-decode d (w/unhex (car blocks))))) (next (car r)))
+      (cons (list (hp/hpack-fields-to-pairs (cdr r)) (hp/hpack-decoder-table-size next))
+            (decode-all next (cdr blocks))))))
+
+;; Encode header lists in turn with one encoder.
+(def- encode-all ((e hp/HpackEncoder) (lists (list Pairs))) -> (list str)
+  (if (null lists) nil
+    (bind ((next hp/HpackEncoder) (block str)) (hp/hpack-encode-pairs e (car lists))
+      (cons (w/hex block) (encode-all next (cdr lists))))))
+
+;; Decoder with a table of n bytes.
+(def- decoder ((n i64)) -> hp/HpackDecoder (hp/hpack-decoder-new-limits (hp/hpack-limits n 65536 100 65536)))
+
+;; Error kind of a damaged block, or 0 when it decodes.
+(def- block-err ((digits str)) -> i64
+  (match (hp/hpack-decode (decoder 4096) (w/unhex digits)) ((res/Ok _) 0) ((res/Err e) (hp/hpackerror-kind e))))
+
+;; Huffman text, or whether the decoder refused it. RFC 7541 pins the refusal, not our wording.
+(def- huff ((digits str)) -> any
+  (match (hp/hpack-huffman-decode (w/unhex digits)) ((res/Ok v) v) ((res/Err _) "Err")))
+
+;; Static entries, dynamic inserts and evictions, Huffman text, integers and damaged blocks.
+(def- h1 () -> str
+  (cat (w/check "H1 C.3 and C.4"
+         (list (decode-all (decoder 4096) (plain)) (decode-all (decoder 4096) (coded)))
+         (let ((want (list (list (nth 0 (requests)) 57) (list (nth 1 (requests)) 110) (list (nth 2 (requests)) 164))))
+           (list want want)))
+       (w/check "H1 C.6 eviction" (decode-all (decoder 256) (response-blocks))
+         (list (list (nth 0 (responses)) 222) (list (nth 1 (responses)) 222) (list (nth 2 (responses)) 215)))
+       (w/check "H1 encoded"
+         (list (encode-all (hp/hpack-encoder-new-opts 4096 4096 (hp/hpack-huffman-never)) (requests))
+               (encode-all (hp/hpack-encoder-new-opts 4096 4096 (hp/hpack-huffman-always)) (requests))
+               (w/hex (hp/hpack-int-encode 0 5 1337)) (w/hex (hp/hpack-huffman-encode "www.example.com")))
+         (list (plain) (coded) "1f9a0a" "f1e3c2e5f23a6ba0ab90f4ff"))
+       (w/check "H1 refusals"
+         (list (block-err "80") (block-err "be") (block-err "82") (match (hp/hpack-huffman-decode (w/unhex "ffffffff")) ((res/Ok _) "Ok") ((res/Err _) "Err"))
+               (bind ((v i64) (n i64)) (hp/hpack-int-decode (w/unhex "1fffffffff0f") 0 5) (list v n))
+               (bind ((v i64) (n i64)) (hp/hpack-int-decode (w/unhex "1f9a") 0 5) (list v n)))
+         (list 1 1 0 "Err" (list -2 5) (list -1 2)))
+       ;; 'a' is the five bits 00011 in Appendix B. Section 5.2 pads the octet with ones, so 1f is
+       ;; "a" while zero padding and padding with a zero in it both have to be refused.
+       (w/check "H1 Huffman padding" (list (huff "1f") (huff "18") (huff "1e")) (list "a" "Err" "Err"))))
+
+;; One frame through the live reader, keeping every field of it.
+(def- parsed ((digits str)) -> any
+  (match (fr/h2-frame-parse (w/unhex digits) 0 16384)
+    ((fr/H2Got f next)
+     (list next (match f
+                  ((fr/FData s es d flow) (list "DATA" s es (w/hex d) flow))
+                  ((fr/FHeaders s es eh b dep weight excl) (list "HEADERS" s es eh (w/hex b) dep weight excl))
+                  ((fr/FPriority s dep weight excl) (list "PRIORITY" s dep weight excl))
+                  ((fr/FRstStream s c) (list "RST" s c))
+                  ((fr/FSettings ack ps) (list "SETTINGS" ack ps))
+                  ((fr/FPushPromise s eh p b) (list "PUSH" s eh p (w/hex b)))
+                  ((fr/FPing ack d) (list "PING" ack d))
+                  ((fr/FGoaway last c d) (list "GOAWAY" last c d))
+                  ((fr/FWindowUpdate s n) (list "WINDOW" s n))
+                  ((fr/FContinuation s eh b) (list "CONT" s eh (w/hex b)))
+                  ((fr/FUnknown ty fl s p) (list "UNKNOWN" ty fl s (w/hex p))))))
+    ((fr/H2NeedMore n) (list "more" n))
+    ((fr/H2StreamErr s c _ next) (list "stream-error" s c next))
+    ((fr/H2ConnErr c _) (list "connection-error" c))))
+
+;; Checked reader result for one literal frame.
+(def- check-frame ((digits str)) -> i64
+  (let ((b (w/u8s (w/unhex digits)))) (checked/http2-validate-frame b 0 (u8-vec-len b) 16384 0 nil)))
+
+;; Checked encoder result as hex, or its error.
+(def- checked-hex ((r (res/Result u8-vec i64))) -> any
+  (match r ((res/Ok b) (w/u8-hex b)) ((res/Err e) e)))
+
+;; Every frame type of RFC 9113 Section 6, written and read against hand-laid bytes.
+(def- h2-frames () -> str
+  (let ((wire (list "0000020001000000016162" "000006012500000003800000011082" "00000502000000000500000003ff"
+                    "00000403000000000500000008" "000012040000000000000100000000000400010000000900000001"
+                    "0000050504000000010000000282" "0000080600000000003132333435363738"
+                    "00000c070000000000000000070000000b63616c6d" "0000040800000000007fffffff"
+                    "0000020900000000018286" "0000017f0000000005aa" "000006000800000001036162000000")))
+    (cat (w/check "H2 frame bytes"
+           (list (w/hex (fr/h2-encode-data 1 "ab" t)) (w/hex (fr/h2-encode-headers 3 (w/unhex "82") t t 1 16 t))
+                 (w/hex (fr/h2-encode-priority 5 3 255 nil)) (w/hex (fr/h2-encode-rst-stream 5 8))
+                 (w/hex (fr/h2-encode-settings (list (cons 1 0) (cons 4 65536) (cons 9 1))))
+                 (w/hex (fr/h2-encode-push-promise 1 2 (w/unhex "82") t)) (w/hex (fr/h2-encode-ping "12345678" nil))
+                 (w/hex (fr/h2-encode-goaway 7 11 "calm")) (w/hex (fr/h2-encode-window-update 0 2147483647))
+                 (w/hex (fr/h2-encode-continuation 1 (w/unhex "8286") nil))
+                 (w/hex (fr/h2-frame-encode (fr/FUnknown 127 0 5 (w/unhex "aa"))))
+                 (w/hex (fr/h2-encode-data-padded 1 "ab" nil 3)))
+           wire)
+         (w/check "H2 frames read" (list (parsed (nth 1 wire)) (parsed (nth 4 wire)) (parsed (nth 7 wire))
+                                          (parsed (nth 10 wire)) (parsed (nth 11 wire)) (parsed "00000806000000000031"))
+           (list (list 15 (list "HEADERS" 3 t t "82" 1 16 t))
+                 (list 27 (list "SETTINGS" nil (list (cons 1 0) (cons 4 65536) (cons 9 1))))
+                 (list 21 (list "GOAWAY" 7 11 "calm")) (list 10 (list "UNKNOWN" 127 0 5 "aa"))
+                 (list 15 (list "DATA" 1 nil "6162" 6)) (list "more" 17)))
+         (w/check "H2 checked bytes"
+           (list (w/u8-hex (checked/http2-encode-preface)) (checked-hex (checked/http2-encode-window-update-checked 1 1000))
+                 (checked-hex (checked/http2-encode-rst-stream-checked 5 8)) (w/u8-hex (checked/http2-encode-settings-ack)))
+           (list "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a" "000004080000000001000003e8"
+                 "00000403000000000500000008" "000000040100000000"))
+         (w/check "H2 refusals"
+           (list (check-frame "00000100000000000061") (check-frame "004001000000000001")
+                 (check-frame "0000020008000000010561") (check-frame "00000706000000000031323334353637")
+                 (check-frame "0000050400000000000001000000") (check-frame "000006040100000000000100000000")
+                 (check-frame "00000408000000000100000000") (check-frame "000006040000000000000480000000")
+                 (check-frame "000006040000000000000200000002") (check-frame "0000017f0000000005aa")
+                 (checked-hex (checked/http2-encode-window-update-checked 1 0)))
+           (list -3 -2 -3 -2 -2 -2 -3 -4 -3 10 -1))
+         ;; The live reader gets the padding rule too, not only the checked one. A Pad Length of 5 in a
+         ;; two-byte payload is a connection error, and so is a Pad Length equal to the whole payload,
+         ;; because the length field itself already spends one of those bytes.
+         (w/check "H2 live padding length"
+           (list (parsed "0000020008000000010561") (parsed "0000020008000000010261")
+                 (parsed "0000020008000000010161"))
+           (list (list "connection-error" 1) (list "connection-error" 1)
+                 (list 11 (list "DATA" 1 nil "" 2)))))))
+
+;; Literal frames the state machine receives. The GET block is :method GET, :scheme https, :path / and a
+;; literal :authority; the POST adds content-length 3, and the trailers carry x-trailer: 1.
+(def- wire ((digits str)) -> str (w/unhex digits))
+(def- get-es () -> str (wire "00000e0105000000018287840109612e6578616d706c65"))
+(def- get-open () -> str (wire "00000e0104000000018287840109612e6578616d706c65"))
+(def- post () -> str (wire "0000120104000000018387840109612e6578616d706c650f0d0133"))
+
+;; One event with its fields. Messages stay out because RFC 9113 pins codes, not our prose.
+(def- event ((e h2/H2Event)) -> any
+  (match e
+    ((h2/EvHeaders s fs es) (list "H" s (hp/hpack-fields-to-pairs fs) es))
+    ((h2/EvTrailers s fs) (list "T" s (hp/hpack-fields-to-pairs fs)))
+    ((h2/EvData s d es) (list "D" s d es))
+    ((h2/EvPushPromise s p fs) (list "P" s p (hp/hpack-fields-to-pairs fs)))
+    ((h2/EvPriority s dep weight excl) (list "Y" s dep weight excl))
+    ((h2/EvReset s c) (list "R" s c))
+    ((h2/EvSettings s) (list "S" (h2/h2settings-initial-window-size s)))
+    ((h2/EvSettingsAck) (list "A"))
+    ((h2/EvPing d) (list "I" d))
+    ((h2/EvPingAck d) (list "J" d))
+    ((h2/EvGoaway last c d) (list "G" last c d))
+    ((h2/EvWindowUpdate s n) (list "W" s n))
+    ((h2/EvStreamError s c _) (list "X" s c))
+    ((h2/EvConnError c _) (list "C" c))))
+
+;; Events in order.
+(def- events ((xs (list h2/H2Event))) -> (list any)
+  (if (null xs) nil (cons (event (car xs)) (events (cdr xs)))))
+
+;; Big-endian word at an offset of an outbound frame.
+(def- word ((s str) (i i64)) -> i64
+  (if (fx> (fx+ i 4) (len s)) -1
+    (fx+ (fxshl (byte s i) 24) (fx+ (fxshl (byte s (fx+ i 1)) 16) (fx+ (fxshl (byte s (fx+ i 2)) 8) (byte s (fx+ i 3)))))))
+
+;; Outbound bytes named exactly, except a GOAWAY, whose type, last stream and code matter and whose debug
+;; text does not.
+(def- outbound ((s str)) -> any
+  (if (and (fx>= (len s) 17) (fx= (byte s 3) 7)) (list "GOAWAY" (word s 9) (word s 13)) (w/hex s)))
+
+;; A server that has read the preface, empty SETTINGS and the ACK of its own SETTINGS.
+(def- ready () -> h2/H2Conn
+  (bind ((c h2/H2Conn) (_hello str))
+        (h2/h2-conn-new t (h2/h2-settings-default) (h2/h2limits-with-auto-window (h2/h2-limits-default) nil))
+    (bind ((c2 h2/H2Conn) (_e (list h2/H2Event)) (_o str))
+          (h2/h2-conn-feed c (wire (cat "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a"
+                                        "000000040000000000" "000000040100000000")))
+      c2)))
+
+;; Feed a ready server and report events, reply, stream 1 and whether the connection closed.
+(def- run ((bytes str)) -> any
+  (bind ((c h2/H2Conn) (e (list h2/H2Event)) (o str)) (h2/h2-conn-feed (ready) bytes)
+    (list (events e) (outbound o) (h2/h2-stream-state c 1) (h2/h2-conn-open-streams c)
+          (h2/h2-conn-last-peer-stream c) (h2/h2-conn-closed c) (h2/h2-conn-buffered c))))
+
+;; GET fields as the literal block carries them.
+(def- get-fields () -> Pairs
+  (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/") (cons ":authority" "a.example")))
+
+;; Handshake, stream lifecycle, CONTINUATION assembly and the errors that close a stream or a connection.
+(def- h3-state () -> str
+  (bind ((fresh h2/H2Conn) (hello str))
+        (h2/h2-conn-new t (h2/h2-settings-default) (h2/h2limits-with-auto-window (h2/h2-limits-default) nil))
+    (bind ((c h2/H2Conn) (e (list h2/H2Event)) (o str))
+          (h2/h2-conn-feed fresh (wire (cat "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a"
+                                            "000000040000000000" "000000040100000000")))
+      (cat (w/check "H3 handshake" (list (w/hex hello) (events e) (w/hex o) (h2/h2-conn-closed c))
+             (list "00000c040000000000000300000064000600010000" (list (list "S" 65535) (list "A"))
+                   "000000040100000000" nil))
+           (w/check "H3 requests"
+             (list (run (get-es))
+                   (run (cat (post) (wire "000003000000000001616263") (wire "00000d0105000000010009782d747261696c65720131")))
+                   (run (cat (wire "000003010100000001828784") (wire "00000b0904000000010109612e6578616d706c65"))))
+             (let ((done (list (list (list "H" 1 (get-fields) t)) "" 5 1 1 nil 0)))
+               (list done
+                     (list (list (list "H" 1 (append (list (cons ":method" "POST")) (append (cdr (get-fields))
+                                                                                        (list (cons "content-length" "3")))) nil)
+                                 (list "D" 1 "abc" nil) (list "T" 1 (list (cons "x-trailer" "1"))))
+                           "" 5 1 1 nil 0)
+                     done)))
+           (w/check "H3 control"
+             (list (run (wire "0000080600000000003132333435363738"))
+                   (run (cat (get-open) (wire "00000403000000000100000008")))
+                   (run (wire "00000b0700000000000000000000000000627965")) (run (wire "0000017f0000000005aa")))
+             (list (list (list (list "I" "12345678")) "0000080601000000003132333435363738" 0 0 0 nil 0)
+                   (list (list (list "H" 1 (get-fields) nil) (list "R" 1 8)) "" 6 0 1 nil 0)
+                   (list (list (list "G" 0 0 "bye")) "" 0 0 0 nil 0)
+                   (list nil "" 0 0 0 nil 0)))
+           (w/check "H3 split feed"
+             (bind ((a h2/H2Conn) (e1 (list h2/H2Event)) (o1 str)) (h2/h2-conn-feed (ready) (sub (get-es) 0 7))
+               (bind ((b h2/H2Conn) (e2 (list h2/H2Event)) (o2 str))
+                     (h2/h2-conn-feed a (sub (get-es) 7 (len (get-es))))
+                 (list (events e1) o1 (h2/h2-conn-buffered a) (events e2) o2 (h2/h2-stream-state b 1))))
+             (list nil "" 7 (list (list "H" 1 (get-fields) t)) "" 5))
+           (w/check "H3 opening refusals"
+             (list (bind ((c2 h2/H2Conn) (e2 (list h2/H2Event)) (o2 str)) (h2/h2-conn-feed fresh "GET / HTTP/1.1\r\n")
+                     (list (events e2) (outbound o2) (h2/h2-conn-closed c2)))
+                   (bind ((c2 h2/H2Conn) (e2 (list h2/H2Event)) (o2 str))
+                         (h2/h2-conn-feed fresh (wire (cat "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a"
+                                                           "0000080600000000003132333435363738")))
+                     (list (events e2) (outbound o2) (h2/h2-conn-closed c2))))
+             (list (list (list (list "C" 1)) (list "GOAWAY" 0 1) t) (list (list (list "C" 1)) (list "GOAWAY" 0 1) t)))
+           (w/check "H3 refusals"
+             (list (run (wire "00000100010000000178"))
+                   (run (cat (wire "000003010100000001828784") (wire "0000080600000000003132333435363738")))
+                   (run (cat (post) (wire "0000020001000000016162"))) (run (wire "000000040100000000"))
+                   (run (wire "00000101050000000180"))
+                   (run (wire "00000e0105000000028287840109612e6578616d706c65")))
+             (list (list (list (list "C" 1)) (list "GOAWAY" 0 1) 0 0 0 t 0)
+                   (list (list (list "C" 1)) (list "GOAWAY" 0 1) 0 0 0 t 0)
+                   (list (list (list "H" 1 (append (list (cons ":method" "POST")) (append (cdr (get-fields))
+                                                                                        (list (cons "content-length" "3")))) nil)
+                               (list "X" 1 1))
+                         "00000403000000000100000001" 6 0 1 nil 0)
+                   (list (list (list "C" 1)) (list "GOAWAY" 0 1) 0 0 0 t 0)
+                   (list (list (list "C" 9)) (list "GOAWAY" 0 9) 0 0 0 t 0)
+                   (list (list (list "C" 1)) (list "GOAWAY" 0 1) 0 0 0 t 0)))
+           ;; Section 6.10 lets nothing come between HEADERS and its CONTINUATION. A CONTINUATION for
+           ;; stream 3 doesn't satisfy the open block on stream 1, so the connection has to close.
+           (w/check "H3 CONTINUATION on another stream"
+             (run (cat (wire "000003010100000001828784") (wire "00000b0904000000030109612e6578616d706c65")))
+             (list (list (list "C" 1)) (list "GOAWAY" 0 1) 0 0 0 t 0))))))
+
+;; Windows after feeding a ready server, with events and reply.
+(def- windows ((bytes str)) -> any
+  (bind ((c h2/H2Conn) (e (list h2/H2Event)) (o str)) (h2/h2-conn-feed (ready) bytes)
+    (list (events e) (outbound o) (h2/h2-conn-recv-window c) (h2/h2-recv-window c 1)
+          (h2/h2-conn-send-window c) (h2/h2-send-window c 1))))
+
+;; Event kinds with DATA lengths, for feeds whose bodies would swamp the output.
+(def- brief ((xs (list h2/H2Event))) -> (list any)
+  (if (null xs) nil
+    (cons (match (car xs) ((h2/EvData s d es) (list "D" s (len d) es)) ((h2/EvHeaders s _ es) (list "H" s es))
+            ((h2/EvConnError c _) (list "C" c)) (_ (event (car xs))))
+          (brief (cdr xs)))))
+
+;; DATA frames of 16384 bytes, built from a literal header so the payload size stays exact.
+(def- big-data ((n i64)) -> str
+  (if (fx<= n 0) "" (cat (wire "004000000000000001") (w/rep "z" 16384) (big-data (fx- n 1)))))
+
+;; Padding spends credit, WINDOW_UPDATE and SETTINGS move windows, and 2^31 is one byte too many.
+(def- h4-flow () -> str
+  (cat (w/check "H4 windows"
+         (list (windows (cat (get-open) (wire "00000d0008000000010a616200000000000000000000")))
+               (windows (cat (get-open) (wire "000004080000000000000003e8")))
+               (windows (cat (get-open) (wire "0000060400000000000004000186a0")))
+               (windows (cat (get-open) (wire "0000060400000000000004000003e8"))))
+         (let ((open (list "H" 1 (get-fields) nil)))
+           (list (list (list open (list "D" 1 "ab" nil)) "" 65522 65522 65535 65535)
+                 (list (list open (list "W" 0 1000)) "" 65535 65535 66535 65535)
+                 (list (list open (list "S" 100000)) "000000040100000000" 65535 65535 65535 65535)
+                 (list (list open (list "S" 1000)) "000000040100000000" 65535 65535 65535 1000))))
+       (w/check "H4 exact window"
+         (bind ((c h2/H2Conn) (_e (list h2/H2Event)) (o str))
+               (h2/h2-conn-feed (ready) (cat (get-open) (big-data 3) (wire "003fff000000000001") (w/rep "z" 16383)))
+           (let ((back (h2/h2-conn-consume c 1 65535)))
+             (list o (h2/h2-conn-recv-window c) (h2/h2-recv-window c 1) (w/hex (cdr back))
+                   (h2/h2-conn-recv-window (car back)) (h2/h2-recv-window (car back) 1))))
+         (list "" 0 0 "0000040800000000000000ffff0000040800000000010000ffff" 65535 65535))
+       ;; h2-send-window reports the smaller of the connection and stream windows, so stream growth
+       ;; stays hidden while the connection lags. A connection WINDOW_UPDATE of 100000 followed by an initial window
+       ;; of 100000 exposes both at once: the connection holds 165535 and the stream holds 100000.
+       (w/check "H4 send windows grow"
+         (windows (cat (get-open) (wire "000004080000000000000186a0") (wire "0000060400000000000004000186a0")))
+         (list (list (list "H" 1 (get-fields) nil) (list "W" 0 100000) (list "S" 100000))
+               "000000040100000000" 65535 65535 165535 100000))
+       ;; Section 6.9.1 stops both windows at 2^31 - 1. From 65535, an increment of 0x7fff0000 lands
+       ;; exactly there and must be accepted, while one byte more is a FLOW_CONTROL_ERROR: a connection
+       ;; error on stream 0, and a stream error that resets stream 1 on that stream.
+       (w/check "H4 send window limit"
+         (list (windows (wire "0000040800000000007fff0000"))
+               (windows (cat (get-open) (wire "0000040800000000007fff0000") (wire "0000040800000000017fff0000")))
+               (windows (wire "0000040800000000007fff0001"))
+               (windows (cat (get-open) (wire "0000040800000000017fff0001"))))
+         (let ((open (list "H" 1 (get-fields) nil)))
+           (list (list (list (list "W" 0 2147418112)) "" 65535 0 2147483647 0)
+                 (list (list open (list "W" 0 2147418112) (list "W" 1 2147418112)) ""
+                       65535 65535 2147483647 2147483647)
+                 (list (list (list "C" 3)) (list "GOAWAY" 0 3) 65535 0 65535 0)
+                 (list (list open (list "X" 1 3)) "00000403000000000100000003" 65535 65535 65535 0))))
+       (w/check "H4 refusals"
+         (list (windows (cat (get-open) (wire "0000040800000000017fffffff")))
+               (windows (wire "0000040800000000007fffffff"))
+               (bind ((c h2/H2Conn) (e (list h2/H2Event)) (o str)) (h2/h2-conn-feed (ready) (cat (get-open) (big-data 4)))
+                 (list (brief e) (outbound o) (h2/h2-conn-closed c))))
+         (list (list (list (list "H" 1 (get-fields) nil) (list "X" 1 3)) "00000403000000000100000003"
+                     65535 65535 65535 0)
+               (list (list (list "C" 3)) (list "GOAWAY" 0 3) 65535 0 65535 0)
+               (list (list (list "H" 1 nil) (list "D" 1 16384 nil) (list "D" 1 16384 nil) (list "D" 1 16384 nil) (list "C" 3)) (list "GOAWAY" 1 3) t)))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (h1) (h2-frames) (h3-state) (h4-flow))))

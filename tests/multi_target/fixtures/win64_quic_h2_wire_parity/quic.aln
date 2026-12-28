@@ -1,0 +1,256 @@
+;;; QUIC wire bytes and receive state for win64_quic_h2_wire_parity_test.aln.
+;;; Every expected value comes from RFC 9000, RFC 9002 or RFC 9369, including the refusals, apart
+;;; from two library policies that the cases name as such. The checked validator and the live wire
+;;; helpers read the same literal bytes, so an encoder cannot vouch for its own reader. No socket,
+;;; clock or random draw takes part.
+
+(import acr_quic_wire :as qw)
+(import qh_show :as w)
+(import quic_checked :as qc)
+(import result :as res)
+
+;; A decoded 62-bit varint as its limbs, next offset and error.
+(def- varint ((digits str) (strict bool)) -> (list i64)
+  (let* ((b (w/u8s (w/unhex digits))) (r (qc/quic-scan-varint b 0 (u8-vec-len b) strict)))
+    (list (qc/quicvarintres-hi r) (qc/quicvarintres-lo r) (qc/quicvarintres-next r) (qc/quicvarintres-err r))))
+
+;; Hex of a checked varint encoding, or its error.
+(def- encoded ((hi i64) (lo i64)) -> str
+  (match (qc/quic-encode-varint-u62-checked hi lo) ((res/Ok b) (w/u8-hex b)) ((res/Err e) (cat "Err " e))))
+
+;; RFC 9000 Section 16 examples, every width boundary, and the 62-bit ceiling that a fixnum cannot hold.
+(def- q1 () -> str
+  (cat (w/check "Q1 varints read" (list (varint "25" t) (varint "7bbd" t) (varint "9d7f3e7d" t) (varint "c2197c5eff14e88c" t))
+         (list (list 0 37 1 0) (list 0 15293 2 0) (list 0 494878333 4 0) (list 35224670 4279560332 8 0)))
+       (w/check "Q1 varints written"
+         (list (encoded 0 37) (encoded 0 63) (encoded 0 64) (encoded 0 16383) (encoded 0 16384)
+               (encoded 0 1073741823) (encoded 0 1073741824) (encoded 1073741823 4294967295))
+         (list "25" "3f" "4040" "7fff" "80004000" "bfffffff" "c000000040000000" "ffffffffffffffff"))
+       (w/check "Q1 live codec" (list (qw/vlq-decode (w/unhex "9d7f3e7d") 0) (qw/vlq-decode (w/unhex "7bbd") 0)
+                                      (w/hex (qw/vlq 494878333)) (qw/vlq-len 16384))
+         (list (cons 494878333 4) (cons 15293 2) "9d7f3e7d" 4))
+       (w/check "Q1 refusals" (list (varint "403f" t) (varint "80003fff" t) (varint "c2197c" t) (varint "403f" nil)
+                                     (qw/vlq-decode-min (w/unhex "403f") 0) (qw/vlq-encode -1) (qc/quic-varint-size-u62 1073741824 0))
+         (list (list 0 0 -1 -3) (list 0 0 -1 -3) (list 0 0 -1 -2) (list 0 63 2 0) nil nil 0))
+       ;; The checked limbs hold the whole 62-bit range. The live reader stops at 2^60 - 1, the largest
+       ;; value its fixnum arithmetic promises, so 2^60 itself and everything above it must be nil.
+       (w/check "Q1 varints from 2^60"
+         (list (varint "d000000000000000" t) (varint "ffffffffffffffff" t)
+               (qw/vlq-decode (w/unhex "cfffffffffffffff") 0) (qw/vlq-decode (w/unhex "d000000000000000") 0)
+               (qw/vlq-decode (w/unhex "ffffffffffffffff") 0))
+         (list (list 268435456 0 8 0) (list 1073741823 4294967295 8 0) (cons 1152921504606846975 8) nil nil))))
+
+;; Fields of a long header in wire order.
+(def- long ((digits str)) -> (list i64)
+  (let* ((b (w/u8s (w/unhex digits))) (r (qc/quic-validate-long-hdr b 0 (u8-vec-len b))))
+    (list (qc/quiclonghdrres-version r) (qc/quiclonghdrres-pkt-type r) (qc/quiclonghdrres-dcid-pos r)
+          (qc/quiclonghdrres-dcid-len r) (qc/quiclonghdrres-scid-pos r) (qc/quiclonghdrres-scid-len r)
+          (qc/quiclonghdrres-token-pos r) (qc/quiclonghdrres-token-len r) (qc/quiclonghdrres-payload-pos r)
+          (qc/quiclonghdrres-payload-len r) (qc/quiclonghdrres-next r) (qc/quiclonghdrres-err r))))
+
+;; A raw header as its kind, type, connection identifiers, token and packet number span.
+(def- raw ((digits str) (dcid-len i64)) -> any
+  (let ((r (qw/parse-hdr-raw-strict (w/unhex digits) dcid-len)))
+    (if (null r) nil
+      (list (qw/hdrraw-long r) (qw/hdrraw-ptype r) (w/hex (qw/hdrraw-dcid r)) (w/hex (qw/hdrraw-scid r))
+            (qw/hdrraw-token r) (qw/hdrraw-pnoff r) (qw/hdrraw-end r)))))
+
+;; Long and short packet headers. The Initial carries an eight-byte destination identifier, a four-byte
+;; source identifier, the token "tk" and three payload bytes; the Retry token is one byte before its tag.
+(def- q2 () -> str
+  (cat (w/check "Q2 packets"
+         (list (long "c00000000108010203040506070804aabbccdd02746b03010203") (long "e0000000010000020102")
+               (long "f0000000010000740102030405060708090a0b0c0d0e0f10") (long "800000000001aa01bb000000016b3343cf")
+               (long "d06b3343cf000000020708"))
+         (list (list 1 0 6 8 15 4 20 2 23 3 26 0) (list 1 2 6 0 7 0 -1 0 8 2 10 0)
+               (list 1 3 6 0 7 0 7 1 8 16 24 0) (list 0 4 6 1 8 1 -1 0 9 8 17 0)
+               (list 1798521807 0 6 0 7 0 8 0 9 2 11 0)))
+       (w/check "Q2 live headers"
+         (list (raw "c00000000108010203040506070804aabbccdd02746b03010203" 0) (raw "40010203040506070801" 8))
+         (list (list t 0 "0102030405060708" "aabbccdd" "tk" 23 26) (list nil 3 "0102030405060708" "" "" 9 10)))
+       (w/check "Q2 refusals"
+         (list (nth 11 (long "c0000000020000000100")) (nth 11 (long "80000000010000"))
+               (nth 11 (long "c00000000115000000000000000000000000000000000000000000"))
+               (nth 11 (long "f00000000100000102030405060708090a0b0c0d0e0f10")) (nth 11 (long "c00000000100000000"))
+               (qc/quic-validate-short-hdr (w/u8s (w/unhex "c00102")) 0 3 1)
+               (qc/quic-validate-short-hdr (w/u8s (w/unhex "000102")) 0 3 1)
+               (qc/quic-validate-short-hdr (w/u8s (w/unhex "400102")) 0 3 21)
+               (qc/quic-validate-short-hdr (w/u8s (w/unhex "40")) 0 1 0) (raw "c0000000020000000100" 0))
+         (list -14 -5 -6 -2 -2 -4 -5 -6 -2 nil))))
+
+;; Next offset or error of one literal frame, and of a whole payload under a frame budget.
+(def- frame ((digits str)) -> i64
+  (let ((b (w/u8s (w/unhex digits)))) (qc/quic-scan-frame b 0 (u8-vec-len b) nil t)))
+(def- frames ((digits str) (budget i64)) -> i64
+  (let ((b (w/u8s (w/unhex digits)))) (qc/quic-validate-frames b 0 (u8-vec-len b) budget t nil t)))
+
+;; Frame types in wire order, each pinned to its exact end so a field read at the wrong width shows.
+(def- valid-frames () -> (list str)
+  (list "00" "01" "020a0001020105" "0305000005010203" "0404000a" "050400" "0600024142" "0702090a"
+    "0f0400024142" "0804616263" "104064" "11044064" "124064" "134064" "144064" "15044064" "1602" "1702"
+    "18020201630102030405060708090a0b0c0d0e0f10" "1901" "1a0102030405060708" "1b0807060504030201"
+    "1c0006026f6b" "1d0000" "1e"))
+
+;; Ends of the frames above.
+(def- frame-ends ((xs (list str))) -> (list i64)
+  (if (null xs) nil (cons (frame (car xs)) (frame-ends (cdr xs)))))
+
+;; One payload holding PADDING, PING, CRYPTO with offset 0 and "AB", STREAM 4 with FIN, and HANDSHAKE_DONE.
+(def- q3 () -> str
+  (cat (w/check "Q3 frame ends" (frame-ends (valid-frames))
+         (list 1 1 7 8 4 3 5 4 6 5 3 4 3 3 3 4 2 2 21 2 9 9 6 3 1))
+       (w/check "Q3 payload" (list (frames "000106000241420f04000241421e" 16) (frames "12d000000000000000" 4)
+                                    (frames "104001" 4))
+         (list 14 9 3))
+       (w/check "Q3 refusals"
+         (list (frame "0205000006") (frame "4001") (frame "06ffffffffffffffff0141") (frame "0700")
+               (frame "12d000000000000001") (frame "18010201630102030405060708090a0b0c0d0e0f10")
+               (frame "1d0001ff") (frame "1f") (frame "1a0102") (frame "0a040561") (frames "" 4)
+               (frames "010101" 2) (frame "0e04ffffffffffffffff0141"))
+         (list -7 -3 -8 -9 -10 -11 -12 -13 -2 -2 -14 -15 -8))))
+
+;; Received ranges after adding packet numbers that merge both neighbours and repeat one.
+(def- received () -> (pair (list (pair i64 i64)) i64)
+  (let* ((a (qw/pn-window-add nil 0 10)) (b (qw/pn-window-add (car a) (cdr a) 8))
+         (c (qw/pn-window-add (car b) (cdr b) 9)) (d (qw/pn-window-add (car c) (cdr c) 9)))
+    (qw/pn-window-add (car d) (cdr d) 3)))
+
+;; Acknowledgements, packet number recovery and duplicate suppression. The ACK example is Section 19.3
+;; arithmetic by hand: largest 10, first range down to 8, then a gap of one to the range 5 through 0.
+;; The pn-encode-len thresholds at 127 and 32767 are this library's policy for how many bytes to send,
+;; not an RFC requirement. Packet number recovery itself follows Appendix A.3 exactly.
+(def- q4 () -> str
+  (let ((r (received)))
+    (cat (w/check "Q4 ack bytes" (w/hex (qw/enc-ack 0 (list (cons 10 8) (cons 5 0)))) "020a0001020105")
+         (w/check "Q4 ack read"
+           (list (qw/dec-ack-raw (w/unhex "020a0001020105") 1 7 nil) (qw/dec-ack-raw (w/unhex "0305000005010203") 1 8 t)
+                 (qw/dec-stream-raw (w/unhex "0f0403024142") 1 6 15) (qw/dec-close-raw (w/unhex "1c0006026f6b") 1 6 nil)
+                 (qw/dec-new-cid-raw (w/unhex "18020201630102030405060708090a0b0c0d0e0f10") 1 21))
+           (list (cons (cons 0 (list (cons 10 8) (cons 5 0))) 7) (cons (cons 0 (list (cons 5 0))) 8)
+                 (cons (cons (cons 4 3) (cons "AB" t)) 6) (cons (cons (cons 0 6) "ok") 6)
+                 (cons (cons 2 2) (cons (cons "c" (w/unhex "0102030405060708090a0b0c0d0e0f10")) 21))))
+         (w/check "Q4 packet numbers"
+           (list (qw/pn-decode 2821665002 39730 16) (qw/pn-decode 255 1 8) (qw/pn-decode 300 250 8)
+                 (qw/pn-encode-len 0 -1) (qw/pn-encode-len 127 -1) (qw/pn-encode-len 32767 -1)
+                 (w/hex (qw/pn-bytes 2821692210 2)))
+           (list 2821692210 257 250 1 2 3 "9b32"))
+         (w/check "Q4 replay" (list r (qw/pn-window-dup (car r) 4 3) (qw/pn-window-dup (car r) 0 9)
+                                     (qw/pn-window-dup (car r) 0 7))
+           (list (cons (list (cons 10 8) (cons 3 3)) 0) t t nil))
+         (w/check "Q4 refusals"
+           (list (qw/dec-ack-raw (w/unhex "0205000006") 1 5 nil) (qw/dec-stream-raw (w/unhex "0a040561") 1 4 10)
+                 (qw/dec-new-cid-raw (w/unhex "18000201630102030405060708090a0b0c0d0e0f10") 1 21))
+           (list nil nil nil))
+         ;; With largest 127 the expected packet is 128, exactly half an 8-bit window above 0. Appendix
+         ;; A.3 wraps that boundary upward to 256, while 1 sits inside the window and stays 1.
+         (w/check "Q4 packet number wraps upward"
+           (list (qw/pn-decode 127 0 8) (qw/pn-decode 127 1 8)) (list 256 1))
+         ;; A second range can fall below packet 0 through its gap (8 - 7 - 2) or through its length
+         ;; (a range of 6 below 5). Both readers must refuse both frames, not just the first range.
+         (w/check "Q4 second ack range"
+           (list (frame "020a0001020700") (frame "020a0001020106")
+                 (qw/dec-ack-raw (w/unhex "020a0001020700") 1 7 nil)
+                 (qw/dec-ack-raw (w/unhex "020a0001020106") 1 7 nil))
+           (list -7 -7 nil nil)))))
+
+;; Connection limits for the receive tests: 100 bytes in all, 50 per stream, two streams each way.
+(def- flow () -> qw/QFlow
+  (qw/make-qflow 1000 0 100 0 0 50 50 50 2 1 0 0 0 0 2 2 0 0 4 nil nil 1452))
+
+;; Observable stream and connection state after a receive step. Ready chunks are newest first.
+(def- rx ((r qw/StreamRxRes)) -> any
+  (let ((st (qw/streamrxres-st r)) (fl (qw/streamrxres-fl r)))
+    (list (qw/streamrxres-err r) (qw/qstream-rx-off st) (qw/qstream-rx-ready st) (qw/qstream-rx-ready-len st)
+          (qw/qstream-rx-fin st) (qw/qstream-rx-high st) (qw/qflow-rx-data fl))))
+
+;; Out-of-order reassembly counts the hole against connection credit, as Section 4.1 requires. The error
+;; codes are the transport codes of Section 20.1: 3 for flow control and 6 for final size.
+(def- q5 () -> str
+  (let* ((st (qw/new-stream 4 50 10)) (r1 (qw/stream-rx-step st (flow) 3 "def" nil))
+         (r2 (qw/stream-rx-step (qw/streamrxres-st r1) (qw/streamrxres-fl r1) 0 "abc" nil))
+         (r3 (qw/stream-rx-step (qw/streamrxres-st r2) (qw/streamrxres-fl r2) 6 "" t))
+         (small (qw/qflow-with-rx-max-data (flow) 5))
+         (credit (qw/flow-consume-credit st (flow) 10 100 6))
+         (reset (qw/stream-reset-step (qw/streamrxres-st r2) (qw/streamrxres-fl r2) 7 9))
+         (again (qw/stream-reset-step (qw/streamresetres-st reset) (qw/streamresetres-fl reset) 7 9))
+         (o1 (qw/stream-rx-step st (flow) 0 "abcd" nil))
+         (o2 (qw/stream-rx-step (qw/streamrxres-st o1) (qw/streamrxres-fl o1) 2 "cdef" nil))
+         (o3 (qw/stream-rx-step (qw/streamrxres-st o2) (qw/streamrxres-fl o2) 0 "abcdef" nil)))
+    (cat (w/check "Q5 reassembly" (list (rx r1) (rx r2) (rx r3))
+           (list (list -1 0 nil 0 -1 6 6) (list -1 6 (list "def" "abc") 6 -1 6 6)
+                 (list -1 6 (list "def" "abc") 6 6 6 6)))
+         (w/check "Q5 credit"
+           (list (qw/creditres-smax credit) (qw/creditres-cmax credit) (qw/qstream-rx-max (qw/creditres-st credit))
+                 (qw/qflow-rx-max-data (qw/creditres-fl credit)) (qw/qstream-rx-read (qw/creditres-st credit)))
+           (list 16 0 16 100 6))
+         (w/check "Q5 reset"
+           (list (qw/streamresetres-err reset) (qw/streamresetres-credit reset)
+                 (qw/qflow-rx-data (qw/streamresetres-fl reset)) (qw/qstream-rx-fin (qw/streamresetres-st reset))
+                 (qw/streamresetres-err again) (qw/streamresetres-credit again))
+           (list -1 9 9 9 -1 -1))
+         ;; Overlapping retransmission adds only the bytes past the first chunk. "abcd" then "cdef" at
+         ;; offset 2 leaves six ready bytes, and sending all six again changes nothing at all.
+         (w/check "Q5 overlapping data" (list (rx o1) (rx o2) (rx o3))
+           (list (list -1 4 (list "abcd") 4 -1 4 4) (list -1 6 (list "ef" "abcd") 6 -1 6 6)
+                 (list -1 6 (list "ef" "abcd") 6 -1 6 6)))
+         ;; After FIN at 6, a second FIN or a RESET may repeat 6 but may not move the final size to
+         ;; either side of it. Section 4.5 makes a changed final size a FINAL_SIZE_ERROR (6).
+         (w/check "Q5 final size after FIN"
+           (list (qw/streamrxres-err (qw/stream-rx-step (qw/streamrxres-st r3) (qw/streamrxres-fl r3) 5 "" t))
+                 (qw/streamrxres-err (qw/stream-rx-step (qw/streamrxres-st r3) (qw/streamrxres-fl r3) 7 "" t))
+                 (qw/streamrxres-err (qw/stream-rx-step (qw/streamrxres-st r3) (qw/streamrxres-fl r3) 6 "" t))
+                 (qw/streamresetres-err (qw/stream-reset-step (qw/streamrxres-st r3) (qw/streamrxres-fl r3) 7 7))
+                 (qw/streamresetres-err (qw/stream-reset-step (qw/streamrxres-st r3) (qw/streamrxres-fl r3) 7 6)))
+           (list 6 6 -1 6 -1))
+         (w/check "Q5 refusals"
+           (list (qw/streamrxres-err (qw/stream-rx-step st (flow) 8 "abc" nil))
+                 (qw/streamrxres-err (qw/stream-rx-step st small 0 "abcdef" nil))
+                 (qw/streamrxres-err (qw/stream-rx-step (qw/streamrxres-st r3) (qw/streamrxres-fl r3) 6 "x" nil))
+                 (qw/streamrxres-err (qw/stream-rx-step (qw/streamrxres-st r2) (qw/streamrxres-fl r2) 5 "" t))
+                 (qw/streamresetres-err (qw/stream-reset-step (qw/streamrxres-st r2) (qw/streamrxres-fl r2) 7 5))
+                 (qw/streamresetres-err (qw/stream-reset-step st (flow) 7 11)))
+           (list 3 3 6 6 6 3)))))
+
+;; Transport parameters a client sends, laid out by hand from Section 18.2 identifiers and varint lengths.
+(def- client-tp () -> str
+  (w/unhex "010480007530030245ac0404800186a005048000c35006048000c35007048000c35008024064090240640a01030b01190e01040f0463696431"))
+
+;; Limits folded from a peer's parameters, or nil when the peer may not send them.
+(def- peer ((wire str) (client bool)) -> any
+  (let* ((m (qw/decode-tp wire 0 (map))) (fl (if (null m) nil (qw/peer-tp-flow m (flow) client "cid1" ""))))
+    (if (null fl) nil
+      (list (qw/qflow-peer-max-data fl) (qw/qflow-peer-sd-bl fl) (qw/qflow-peer-sd-uni fl)
+            (qw/qflow-peer-max-bidi fl) (qw/qflow-peer-max-uni fl) (qw/qflow-peer-acl fl) (qw/qflow-peer-max-udp fl)))))
+
+;; Congestion state before any sample, then RFC 9002 arithmetic on samples of 8 ms and 16 ms. Only
+;; probe timeout spaces 0 and 1 appear here, where the period is smoothed RTT plus four variations.
+;; Space 2 also needs the peer's max_ack_delay, and that term is tracked in a separate library ticket,
+;; so this suite doesn't pin the library's current answer for it. The 0.7 factor in loss-cwnd is this
+;; library's CUBIC policy, not something RFC 9002 requires of a QUIC sender.
+(def- q6 () -> str
+  (let* ((cc0 (qw/make-qcong 12000 1152921504606846975 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+         (cc1 (qw/rtt-update cc0 8000000)) (cc2 (qw/rtt-update cc1 16000000))
+         (lost (qw/cc-on-loss cc2 100 200)) (again (qw/cc-on-loss lost 150 300))
+         (opened (qw/flow-open-stream (flow) t t 10)))
+    (cat (w/check "Q6 parameters written" (w/hex (qw/encode-tp-raw t "" "cid1" 30000 100000 50000 100 nil))
+           (w/hex (client-tp)))
+         (w/check "Q6 parameters read" (peer (client-tp) nil) (list 100000 50000 50000 100 100 4 1452))
+         (w/check "Q6 rtt and loss"
+           (list (qw/qcong-srtt cc1) (qw/qcong-rttvar cc1) (qw/qcong-srtt cc2) (qw/qcong-rttvar cc2)
+                 (qw/loss-delay cc2) (qw/pto-period cc2 0) (qw/pto-period cc2 1)
+                 (qw/qcong-cwnd lost) (qw/qcong-ssthresh lost)
+                 (qw/qcong-cwnd again) (qw/loss-cwnd 12000) (qw/pkt-lost-p 10 7 100 0) (qw/amp-ok-p 1200 3000 600))
+           (list 8000000 4000000 9000000 5000000 18000000 29000000 29000000 6000 6000 6000 8400 t t))
+         (w/check "Q6 stream ids"
+           (if (null opened) nil
+             (list (qw/qstream-id (cdr opened)) (qw/qflow-next-bidi (car opened))
+                   (qw/flow-open-stream (qw/qflow-with-peer-max-bidi (flow) 0) t t 10)))
+           (list 0 1 nil))
+         (w/check "Q6 refusals"
+           (list (peer (cat (client-tp) (w/unhex "0c0100")) nil) (peer (cat (client-tp) (w/unhex "0000")) nil)
+                 (qw/decode-tp (cat (client-tp) (w/unhex "010103")) 0 (map)) (qw/amp-ok-p 1200 3001 600)
+                 (qw/pkt-lost-p 10 8 100 0))
+           (list nil nil nil nil nil)))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (q1) (q2) (q3) (q4) (q5) (q6))))
