@@ -1,0 +1,281 @@
+;;; tests/touch_kit/tk_native_driver.aln -- Shared Pure-Alien native driver replacing C-in-.aln-string
+;;; harnesses in test_device_caps.aln, test_forms_list.aln, and test_parity.aln with 0xA5 buffer poisoning
+;;; and exact-size input slices.
+
+(import touch_ffi_core :as fc)
+
+(extern-c c-nsv-validate "t_tk_nsv" ((id c-ptr) (s c-ptr) (sl u64) (out c-ptr)) -> i32)
+(extern-c c-https-url-valid "am_https_url_valid" ((s c-ptr) (n i64)) -> i64)
+(extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
+
+;; Allocate n bytes poisoned with 0xA5 so narrow writes and uninitialized reads surface under sanitizers.
+(def- alloc-poison ((n i64)) -> int (!io !ffi)
+  (let ((p (fc/xalloc n))) (fc/c-memset p 165 n) p))
+
+;; Allocate an exact-size copy of Alien string s (no trailing NUL so ASan/Valgrind catch 1-byte overreads).
+(def- exact-str ((s str)) -> int (!io !ffi)
+  (let* ((n (len s)) (p (fc/xalloc n))) (ffi-write-bytes p n s) p))
+
+;; Compare native byte span [p, p+n) against Alien string want.
+(def- span-eq? ((p int) (n i64) (want str)) -> bool (!io !ffi)
+  (if (not (fx= n (len want))) nil
+    (let* ((wb (exact-str want)) (eq (fx= (fc/c-memcmp p wb n) 0))) (fc/c-free wb) eq)))
+
+;; Return committed tree_buf pointer from app->tree_buf[app->tree_active].
+(def- tree-buf ((app int)) -> int !ffi (fc/c-app-ptr app (fc/c-app-get app 10)))
+
+;; Return peak frame arena bytes (app->frame.used).
+(def- frame-used ((app int)) -> i64 !ffi (fc/c-arena-used (fc/c-app-ptr app 4)))
+
+;; Populate AMMR replies (1600x320) for every AMMQ entry.
+(def- fill-ammr ((q int) (qn i64) (pos i64) (out int) (op i64) (i i64) (cnt i64)) -> i64 (!io !ffi)
+  (if (fx>= i cnt) op
+    (progn
+      (fc/require! (fx<= (fx+ pos 20) qn) "AMMQ record header bounds")
+      (let ((rid (fc/rd-u32 q pos)) (tl (fc/rd-u16 q (fx+ pos 18))))
+        (fc/require! (fx<= (fx+ pos (fx+ 20 tl)) qn) "AMMQ text bounds")
+        (fc/wr-u32! out op rid) (fc/wr-i32! out (fx+ op 4) 1600) (fc/wr-i32! out (fx+ op 8) 320)
+        (fill-ammr q qn (fx+ pos (fx+ 20 tl)) out (fx+ op 12) (fx+ i 1) cnt)))))
+
+;; Submit an exact-size AMMR, with the header writer isolated from the record storage.
+(def- provide-measures ((app int) (pe int) (me int)) -> i64 (!io !ffi)
+  (let ((q (ffi-read-ptr me 16)) (qn (fc/rd-u32 me 24)) (tok (fc/rd-u64 me 0)))
+    (fc/require! (and (not (= q 0)) (fx>= qn 24)) "AMMQ header bounds")
+    (let ((cnt (fc/rd-u32 q 20)))
+      (fc/require! (fx<= cnt 512) "AMMR record capacity")
+      (let ((hdr (alloc-poison 24))) (defer (fc/xfree hdr))
+        (fc/require! (fx= (fc/c-am-ammr-wr-hdr hdr 24 (fc/rd-u16 me 12) tok (fc/rd-u32 me 8) cnt) 24) "AMMR header size")
+        (let* ((n (fx+ 24 (fx* 12 cnt))) (mr (alloc-poison n))) (defer (fc/xfree mr))
+          (fc/c-memcpy mr hdr 24) (fill-ammr q qn 24 mr 24 0 cnt)
+          (fc/c-memset pe 165 72) (fc/c-memset me 165 32)
+          (fc/c-am-provide-measures app tok mr n pe me))))))
+
+;; Drive measure rounds until non-MEASURE_PENDING, tracking peak frame usage.
+(def- drive-measures ((app int) (rc i64) (pe int) (me int) (peak i64)) -> (pair i64 i64) (!io !ffi)
+  (let* ((used (frame-used app)) (pk (if (fx> used peak) used peak)))
+    (if (fx= rc 1) (drive-measures app (provide-measures app pe me) pe me pk) (cons rc pk))))
+
+;; Encode one string-free AMEV with isolated writer bounds, step and resolve the turn.
+(def- step-ev ((app int) (r int) (epoch i64) (seq i64)) -> (pair i64 i64) (!io !ffi)
+  (let ((hdr (alloc-poison 20))) (defer (fc/xfree hdr))
+    (let ((body (alloc-poison 44))) (defer (fc/xfree body))
+      (fc/require! (fx= (fc/c-am-amev-wr-hdr hdr 20 0 epoch seq 1) 20) "AMEV header size")
+      (fc/require! (fx= (fc/c-am-amev-wr-rec body 44 r) 44) "AMEV record size")
+      (let ((ev (alloc-poison 64))) (defer (fc/xfree ev))
+        (fc/c-memcpy ev hdr 20) (fc/c-memcpy (fc/ptr-add ev 20) body 44)
+        (let ((pe (alloc-poison 72))) (defer (fc/xfree pe))
+          (let ((me (alloc-poison 32))) (defer (fc/xfree me))
+            (let ((res (drive-measures app (fc/c-am-step app ev 64 pe me) pe me 0)))
+              (if (fx= (car res) 2) (fc/require! (fx>= (fc/c-am-commit app (fc/rd-u64 pe 0)) 0) "commit") 0)
+              res)))))))
+
+;; Step initial viewport event (scale=32, w=6240, h=13504, aux_seq=1).
+(def- step-vp ((app int)) -> i64 (!io !ffi)
+  (let ((r (fc/xalloc 64))) (defer (fc/xfree r))
+    (fc/wr-u8! r 0 1) (fc/wr-u32! r 52 1) (ffi-write-i64 r 16 32)
+    (fc/wr-i32! r 24 6240) (fc/wr-i32! r 28 13504) (fc/wr-u32! r 40 6240)
+    (car (step-ev app r 0 0))))
+
+;; Step a tap event on node-id with handler-id at the committed view epoch.
+(def- step-tap ((app int) (nid i64) (hid i64)) -> (pair i64 i64) (!io !ffi)
+  (let ((r (fc/xalloc 64)) (ve (fc/c-am-ve app))) (defer (fc/xfree r))
+    (fc/wr-u8! r 0 2) (fc/wr-u32! r 4 nid) (fc/wr-u32! r 8 hid)
+    (fc/wr-u32! r 32 ve) (fc/wr-u32! r 44 ve)
+    (step-ev app r ve (fc/c-am-fseq app))))
+
+;; Find non-row AmTNode* matching key (kind < 0 matches any kind).
+(def- find-node-by-key ((tb int) (i i64) (cnt i64) (key i64) (kind i64)) -> int !ffi
+  (if (fx>= i cnt) 0
+    (let ((np (fc/ptr-add (fc/ptr-add tb 64) (fx* i 144))))
+      (if (and (fx= (fxand (fc/rd-u8 np 33) 8) 0) (fx= (fc/rd-i64-fx np 0) key)
+               (or (fx< kind 0) (fx= (fc/rd-u8 np 32) kind)))
+        np
+        (find-node-by-key tb (fx+ i 1) cnt key kind)))))
+
+;; Find string property (off . len) on node np for prop-id, or (0 . -1) if absent.
+(def- node-str-prop ((tb int) (np int) (pid i64) (i i64) (cnt i64)) -> (pair i64 i64) !ffi
+  (if (fx>= i cnt) (cons 0 -1)
+    (let ((pp (fc/ptr-add tb (fx+ (fc/rd-u32 np 24) (fx* i 16)))))
+      (if (and (fx= (fc/rd-u16 pp 0) pid) (not (fx= (fc/rd-u8 pp 2) 0)))
+        (cons (fc/rd-u32 pp 8) (fc/rd-u32 pp 12))
+        (node-str-prop tb np pid (fx+ i 1) cnt)))))
+
+;; Require non-row node (key, kind) to exist and carry string property pid == want.
+(def- req-prop ((tb int) (cnt i64) (key i64) (kind i64) (pid i64) (want str) (msg str)) -> int (!io !ffi)
+  (let* ((np (find-node-by-key tb 0 cnt key kind))
+         (sp (if (= np 0) (cons 0 -1) (node-str-prop tb np pid 0 (fc/rd-u16 np 28)))))
+    (let ((ok (and (not (= np 0)) (fx>= (cdr sp) 0) (span-eq? (fc/ptr-add tb (car sp)) (cdr sp) want))))
+      (if ok nil (print-err (cat msg ":\n  mob=" (if (fx< (cdr sp) 0) "<absent>"
+                               (ffi-read-str (fc/ptr-add tb (car sp)) (cdr sp))) "\n  std=" want)))
+      (fc/require! ok msg))
+    np))
+
+;; Call the production am_validate_native_service_json wrapper with poisoned output and exact-size JSON.
+(def- nsv-check ((svc str) (json str)) -> i64 (!io !ffi)
+  (let ((id (fc/alloc-bytes-from-str svc))) (defer (fc/xfree id))
+    (let ((jb (exact-str json))) (defer (fc/xfree jb))
+      (let ((out (alloc-poison 10016))) (defer (fc/xfree out))
+        (c-nsv-validate id jb (len json) out)))))
+
+;; Read bytecode into an exact-size allocation, not the oversized shared slurp buffer.
+(def- read-bc ((path str)) -> (pair int i64) (!io !fs-ro !ffi)
+  (let ((s (read-file path))) (cons (exact-str s) (len s))))
+
+;; Check exact-size https URL rejection via am_https_url_valid.
+(def- reject-bad-urls ((urls (list str))) -> i64 (!io !ffi)
+  (if (null urls) 0
+    (let* ((u (car urls)) (p (exact-str u)) (ok (c-https-url-valid p (len u))))
+      (fc/c-free p) (fc/require! (fx= ok 0) "reject url char") (reject-bad-urls (cdr urls)))))
+
+;; Check native-service leaf validation and exact-size URL rejections.
+(def- check-nsv-leaf ((j-sh str) (j-cb str) (j-ou str)) -> i64 (!io !ffi)
+  (fc/require! (fx= (nsv-check "native.share" j-sh) 0) "nsv share")
+  (fc/require! (fx= (nsv-check "native.clipboard" j-cb) 0) "nsv clip")
+  (fc/require! (fx= (nsv-check "native.open_url" j-ou) 0) "nsv url")
+  (fc/require! (fx= (nsv-check "native.clipboard" "{\"action\":\"write\",\"text\":\"hi\"}") -26)
+               "reject clipboard action")
+  (fc/require! (fx= (nsv-check "native.share" "{\"text\":\"hi\",\"url\":\"\"}") -26) "reject empty share url")
+  (reject-bad-urls (list "https://a.co/|" "https://a.co/[" "https://a.co/]" "https://a.co/^"
+                         "https://a.co/{" "https://a.co/}" "https://a.co/`"))
+  (let ((hi (exact-str "https://a.co/x"))) (defer (fc/xfree hi))
+    (fc/wr-u8! hi 13 195) (fc/require! (fx= (c-https-url-valid hi 14) 0) "reject non-ascii url")
+    0))
+
+;; Read the borrowed AMEF span via two independent poisoned out parameters.
+(def- read-effects ((app int)) -> (pair int i64) (!io !ffi)
+  (let ((efp (alloc-poison 8))) (defer (fc/xfree efp))
+    (let ((eflp (alloc-poison 4))) (defer (fc/xfree eflp))
+      (fc/require! (fx= (fc/c-am-read-effects app efp eflp) 0) "amef read")
+      (let ((n (fc/rd-u32 eflp 0)) (ef (ffi-read-ptr efp 0)))
+        (fc/require! (and (fx> n 16) (fx<= n 262144) (not (= ef 0))) "amef emitted")
+        (cons ef n)))))
+
+;; Run one AM_SLAB_FEED stress turn and enforce arena/fuel/work ceilings.
+(def- run-stress-turn ((app int) (btn-key i64) (hid i64) (label str) (fuel-cap i64)) -> i64 (!io !ffi)
+  (let* ((tb (tree-buf app)) (btn (find-node-by-key tb 0 (fc/rd-u32 tb 4) btn-key 5)))
+    (fc/require! (not (= btn 0)) label)
+    (let* ((res (step-tap app (fc/rd-u32 btn 8) hid)) (arena (cdr res))
+           (fuel (fx- 500000 (fc/c-app-get app 46)))
+           (work (fx- 1000000 (fc/c-app-get app 47))))
+      (fc/require! (fx= (car res) 2) label)
+      (let ((effect-n (cdr (read-effects app))))
+        (fc/require! (fx= (fc/c-am-ack-effects app) 0) "ack effects")
+        (print (cat "AM_SLAB_FEED [" label "]: arena=" (str arena) "B (<262144) fuel=" (str fuel)
+                    " (<" (str fuel-cap) ") work=" (str work) " (<1000000) amef=" (str effect-n) "B")))
+      (fc/require! (and (fx> arena 0) (fx< arena 262144)) "arena in (0, 256 KiB)")
+      (fc/require! (fx< fuel fuel-cap) "fuel under cap")
+      (fc/require! (fx< work 1000000) "work < 1M")
+      0)))
+
+;; Require AM_VIEW_NATIVE node key's AM_PROP_NATIVE_CONFIG length to be in (600, 1024].
+(def- req-pk32 ((app int) (key i64) (msg str)) -> i64 (!io !ffi)
+  (let* ((tb (tree-buf app))
+         (pk (find-node-by-key tb 0 (fc/rd-u32 tb 4) key 12))
+         (ps (if (= pk 0) (cons 0 -1) (node-str-prop tb pk 109 0 (fc/rd-u16 pk 28)))))
+    (fc/require! (and (not (= pk 0)) (fx> (cdr ps) 600) (fx<= (cdr ps) 1024)) msg)
+    0))
+
+;; Pass an isolated copy of the borrowed AM_SLAB_FEED preset to app creation.
+(def- create-feed-app ((policy i64)) -> int (!io !ffi)
+  (let ((cfg (fc/xalloc 68))) (defer (fc/xfree cfg))
+    (fc/c-memcpy cfg (fc/c-slab-preset 2) 68)
+    (fc/c-am-create-cfg-prof 2 policy cfg)))
+
+;; Mode device-caps: native-service leaf + -23 cap denial + 9 AM_SLAB_FEED adversarial turns.
+(def- mode-device-caps ((args (list str))) -> i64 (!io !fs-ro !ffi)
+  (fc/require! (= (len args) 7) "device-caps args")
+  (check-nsv-leaf (nth 2 args) (nth 3 args) (nth 4 args))
+  (let ((bc1 (read-bc (nth 5 args)))) (defer (fc/xfree (car bc1)))
+    (let ((a-deny (create-feed-app 0))) (defer (fc/c-am-destroy a-deny))
+      (fc/require! (and (not (= a-deny 0)) (fx= (fc/c-am-load-bc a-deny (car bc1) (cdr bc1)) -23)) "host_policy=0 -> -23"))
+    (let ((bc2 (read-bc (nth 6 args)))) (defer (fc/xfree (car bc2)))
+      (let ((a-mod (create-feed-app 37))) (defer (fc/c-am-destroy a-mod))
+        (fc/require! (and (not (= a-mod 0)) (fx= (fc/c-am-load-bc a-mod (car bc2) (cdr bc2)) 0)) "load nocap")
+        (fc/require! (fx= (step-vp a-mod) 2) "nocap vp")
+        (let* ((tb-m (tree-buf a-mod)) (bm (find-node-by-key tb-m 0 (fc/rd-u32 tb-m 4) 2 5)))
+          (fc/require! (not (= bm 0)) "btn found nocap")
+          (fc/require! (fx= (car (step-tap a-mod (fc/rd-u32 bm 8) 10)) -23) "nocap eff -> -23"))))
+    (let ((app (create-feed-app 37))) (defer (fc/c-am-destroy app))
+      (fc/require! (and (not (= app 0)) (fx= (fc/c-am-load-bc app (car bc1) (cdr bc1)) 0)) "load feed stress")
+      (fc/require! (fx= (step-vp app) 2) "stress vp")
+      (run-stress-turn app 2 10 "share-64|-256}+pk32" 500000)
+      (req-pk32 app 4 "32-opt quote-heavy picker emitted valid AM_VIEW_NATIVE config")
+      (run-stress-turn app 5 11 "SOL-R1-12-RAW-WORST-Z" 460000)
+      (run-stress-turn app 6 12 "SOL-R1-12-LCG-32X20-COMPILE" 300000)
+      (run-stress-turn app 7 13 "SOL-R1-12-LCG-32X20-MATCH" 80000)
+      (run-stress-turn app 8 14 "OPUS-LCG-SHARE" 500000)
+      (run-stress-turn app 9 15 "OPUS-LCG-CLIP" 500000)
+      (run-stress-turn app 10 16 "OPUS-ZERO-CACHE" 500000)
+      (run-stress-turn app 11 17 "SOL-R1-12-OVER-CAP" 50000)
+      (run-stress-turn app 12 18 "SOL-R1-12-RAW-WORST-QZJ" 460000)
+      (let* ((tb (tree-buf app))
+             (sn (find-node-by-key tb 0 (fc/rd-u32 tb 4) 3 -1))
+             (sp (if (= sn 0) (cons 0 -1) (node-str-prop tb sn 100 0 (fc/rd-u16 sn 28)))))
+        (fc/require! (and (not (= sn 0)) (fx>= (cdr sp) 13) (span-eq? (fc/ptr-add tb (car sp)) 13 "STRESS=OK:511"))
+                     "adversarial stress: STRESS=OK:511"))
+      0)))
+
+;; Mode picker: verify TKLIST=OK, 32-opt quote picker config length, and write key-190 picker JSON.
+(def- mode-picker ((args (list str))) -> i64 (!io !fs-ro !ffi)
+  (fc/require! (= (len args) 3) "picker args")
+  (let ((bc (read-bc (nth 2 args)))) (defer (fc/xfree (car bc)))
+    (let ((app (create-feed-app 0))) (defer (fc/c-am-destroy app))
+      (fc/require! (and (not (= app 0)) (fx= (fc/c-am-load-bc app (car bc) (cdr bc)) 0)) "load")
+      (fc/require! (fx= (step-vp app) 2) "commit")
+      (fc/require! (fx< (frame-used app) 262144) "32-opt quote picker within AM_SLAB_FEED")
+      (let* ((tb (tree-buf app)) (cnt (fc/rd-u32 tb 4))
+             (ncfg (find-node-by-key tb 0 cnt 190 -1))
+             (csp (if (= ncfg 0) (cons 0 -1) (node-str-prop tb ncfg 109 0 (fc/rd-u16 ncfg 28)))))
+        (req-prop tb cnt 191 -1 100 "TKLIST=OK" "TKLIST=OK")
+        (req-pk32 app 192 "32-opt quote picker JSON length")
+        (fc/require! (and (not (= ncfg 0)) (fx>= (cdr csp) 0)) "tk_forms picker config")
+        (fc/require! (fx= (c-write 1 (fc/ptr-add tb (car csp)) (cdr csp)) (cdr csp)) "write picker cfg"))
+      0)))
+
+;; Print every emitted AMEF effect record as EFF[i]=kind:payload.
+(def- dump-effects ((ef int) (n i64) (pos i64) (i i64) (cnt i64)) -> i64 (!io !ffi)
+  (if (fx>= i cnt) 0
+    (progn
+      (fc/require! (fx<= (fx+ pos 8) n) "AMEF record header bounds")
+      (let ((kind (fc/rd-u8 ef (fx+ pos 4))) (plen (fc/rd-u16 ef (fx+ pos 6))))
+        (fc/require! (fx<= (fx+ pos (fx+ 8 plen)) n) "AMEF record payload bounds")
+        (print (cat "EFF[" (str i) "]=" (str kind) ":" (ffi-read-str (fc/ptr-add ef (fx+ pos 8)) plen)))
+        (dump-effects ef n (fx+ pos (fx+ 8 plen)) (fx+ i 1) cnt)))))
+
+;; Mode parity: verify MIR-Mob VNode properties, scalar summary, and print 8 emitted AMEF effects.
+(def- mode-parity ((args (list str))) -> i64 (!io !fs-ro !ffi)
+  (fc/require! (= (len args) 4) "parity args")
+  (let ((bc (read-bc (nth 2 args))) (want-sum (nth 3 args))) (defer (fc/xfree (car bc)))
+    (let ((app (create-feed-app 37))) (defer (fc/c-am-destroy app))
+      (fc/require! (and (not (= app 0)) (fx= (fc/c-am-load-bc app (car bc) (cdr bc)) 0)) "load parity ambc")
+      (fc/require! (fx= (step-vp app) 2) "parity vp")
+      (let* ((tb (tree-buf app)) (cnt (fc/rd-u32 tb 4))
+             (tf (req-prop tb cnt 100 6 100 "alice@alien.dev" "text field"))
+             (gr (find-node-by-key tb 0 cnt 150 9))
+             (btn (find-node-by-key tb 0 cnt 160 -1)))
+        (req-prop tb cnt 90 1 104 "chrome:root" "root")
+        (fc/require! (fx= (fc/rd-u32 tf 36) 7) "text field id")
+        (req-prop tb cnt 100 6 101 "Email" "text field placeholder")
+        (req-prop tb cnt 110 7 102 "icon:heart.fill" "icon")
+        (req-prop tb cnt 120 0 104 "chrome:chip_active" "chip")
+        (req-prop tb cnt 130 12 108 "touch_kit.caps" "caps probe")
+        (req-prop tb cnt 140 12 108 "touch_kit.slider" "slider")
+        (fc/require! (and (not (= gr 0)) (fx= (fc/rd-u32 gr 68) 500)) "virtual grid")
+        (req-prop tb cnt 170 -1 100 want-sum "scalar summary mismatch")
+        (fc/require! (and (not (= btn 0)) (not (fx= (fc/rd-u32 btn 8) 0))) "emit button")
+        (fc/require! (fx= (car (step-tap app (fc/rd-u32 btn 8) 10)) 2) "parity tap")
+        (let* ((effect (read-effects app)) (ef (car effect)) (ec (fc/rd-u32 ef 12)))
+        (fc/require! (fx= ec 8) "8 effects emitted")
+        (dump-effects ef (cdr effect) 16 0 ec)))
+      0)))
+
+;; Dispatch to device-caps, picker, or parity mode.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let ((args (sys-argv)))
+    (fc/require! (fx>= (len args) 2) "usage: tk_native_driver <device-caps|picker|parity> ...")
+    (let ((mode (nth 1 args)))
+      (cond
+        ((equal mode "device-caps") (mode-device-caps args))
+        ((equal mode "picker") (mode-picker args))
+        ((equal mode "parity") (mode-parity args))
+        (t (progn (fc/require! nil "unknown mode") 1))))))

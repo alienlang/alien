@@ -20,6 +20,7 @@
 (import touch_kit.sheet :as sheet)
 (import touch_kit.bundle :as bun)
 (import touch_kit_test_helpers :only (byte-str))
+(import tk_native_harness :as nh)
 
 ;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
 (def- chk ((ok bool) (msg str)) -> i64 !io
@@ -295,60 +296,6 @@
        "         (ok-txt (tk-text-body 191 th (if (State-list-ok st) \"TKLIST=OK\" \"TKLIST=FAIL\"))))\n"
        "    (tk-root-box 1 th (vec pk pk32 ok-txt))))\n"))
 
-;; Minimal C11 runner extracting AM_PROP_NATIVE_CONFIG (109) of key 190, checking 32-opt quote picker (key 192) & key 191 == "TKLIST=OK".
-(def- c11-picker-extract-src () -> str
-  (cat "#define _POSIX_C_SOURCE 200809L\n"
-       "#include \"am_runtime.h\"\n"
-       "#include <stdio.h>\n"
-       "#include <stdlib.h>\n"
-       "#include <string.h>\n"
-       "static void need(int ok, const char *m) { if (!ok) { fprintf(stderr, \"PICKER C11 FAIL: %s\\n\", m); exit(1); } }\n"
-       "int main(int argc, char **argv) {\n"
-       "  need(argc == 2, \"usage\");\n"
-       "  FILE *f = fopen(argv[1], \"rb\"); need(f != NULL, \"open\");\n"
-       "  fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);\n"
-       "  uint8_t *bc = (uint8_t *)malloc((size_t)sz); need(bc && fread(bc, 1, (size_t)sz, f) == (size_t)sz, \"read\"); fclose(f);\n"
-       "  AmApp *app = am_app_create_with_config_profile(AM_PROFILE_UI_V1, 0U, &AM_SLAB_FEED);\n"
-       "  need(app && am_app_load_bytecode(app, bc, (size_t)sz) == AM_OK, \"load\");\n"
-       "  AmEvRec vp; memset(&vp, 0, sizeof(vp)); vp.kind = AM_EV_VIEWPORT; vp.arg0 = 32; vp.arg1 = 6240; vp.arg2 = 13504; vp.arg1_u = 6240U; vp.aux_seq = 1;\n"
-       "  uint8_t amev[256]; int h = am_amev_write_header(amev, sizeof(amev), 0, 0, 0, 1U);\n"
-       "  int r = am_amev_write_record(amev + h, sizeof(amev) - (size_t)h, &vp);\n"
-       "  AmPatchEnvelope pe; AmMeasureEnvelope me; memset(&pe, 0, sizeof(pe)); memset(&me, 0, sizeof(me));\n"
-       "  int rc = am_app_step(app, amev, (size_t)(h + r), &pe, &me);\n"
-       "  while (rc == AM_STATUS_MEASURE_PENDING) {\n"
-       "    uint32_t cnt = 0; memcpy(&cnt, me.ammq_bytes + 20, 4);\n"
-       "    uint8_t ammr[2048]; int mh = am_ammr_write_header(ammr, sizeof(ammr), (uint16_t)me.round, me.pending_token, me.measure_env_gen, cnt);\n"
-       "    size_t pos = AM_AMMQ_HDR_SIZE, out = (size_t)mh;\n"
-       "    for (uint32_t i = 0; i < cnt; ++i) {\n"
-       "      uint32_t rid = 0; uint16_t tl = 0; memcpy(&rid, me.ammq_bytes + pos, 4); memcpy(&tl, me.ammq_bytes + pos + 18, 2); pos += 20U + tl;\n"
-       "      int32_t w = 1600, ht = 320; memcpy(ammr + out, &rid, 4); memcpy(ammr + out + 4, &w, 4); memcpy(ammr + out + 8, &ht, 4); out += 12;\n"
-       "    }\n"
-       "    uint64_t tok = me.pending_token; memset(&pe, 0, sizeof(pe)); memset(&me, 0, sizeof(me));\n"
-       "    rc = am_app_provide_measures(app, tok, ammr, out, &pe, &me);\n"
-       "  }\n"
-       "  need(rc == AM_STATUS_PATCH_PENDING && am_app_commit(app, pe.pending_token) >= 0, \"commit\");\n"
-       "  need(app->frame.used < 262144U, \"32-opt quote picker within AM_SLAB_FEED\");\n"
-       "  const uint8_t *tb = app->tree_buf[app->tree_active];\n"
-       "  const AmTreeHdr *th = (const AmTreeHdr *)tb;\n"
-       "  const AmTNode *ns = (const AmTNode *)(tb + sizeof(AmTreeHdr));\n"
-       "  int saw_ok = 0, saw_cfg = 0, saw_pk32 = 0;\n"
-       "  for (uint32_t i = 0; i < th->node_count; ++i) {\n"
-       "    const AmTProp *ps = (const AmTProp *)(tb + ns[i].extra_off);\n"
-       "    for (uint16_t j = 0; j < ns[i].prop_count; ++j) {\n"
-       "      if (ns[i].key == 191 && ps[j].prop_id == AM_PROP_TEXT && ps[j].is_str && ps[j].str_len == 9 && memcmp(tb + ps[j].str_off, \"TKLIST=OK\", 9) == 0) saw_ok = 1;\n"
-       "      if (ns[i].key == 190 && ps[j].prop_id == AM_PROP_NATIVE_CONFIG && ps[j].is_str) {\n"
-       "        printf(\"%.*s\", (int)ps[j].str_len, (const char *)(tb + ps[j].str_off)); saw_cfg = 1;\n"
-       "      }\n"
-       "      if (ns[i].key == 192 && ns[i].kind == AM_VIEW_NATIVE && ps[j].prop_id == AM_PROP_NATIVE_CONFIG && ps[j].is_str) {\n"
-       "        need(ps[j].str_len > 600 && ps[j].str_len <= 1024, \"32-opt quote picker JSON length\");\n"
-       "        saw_pk32 = 1;\n"
-       "      }\n"
-       "    }\n"
-       "  }\n"
-       "  need(saw_ok && saw_cfg && saw_pk32, \"TKLIST=OK, tk_forms picker config, and 32-opt quote picker\");\n"
-       "  am_app_destroy(app); free(bc); return 0;\n"
-       "}\n"))
-
 ;; Node ESM harness validating real forms.aln and tk_forms.aln picker JSON against touch_kit_web.mjs.
 (def- node-picker-check-src ((repo-root str)) -> str
   (cat "import assert from 'node:assert/strict';\n"
@@ -408,62 +355,16 @@
                ((inc/IncErr c m) (chk nil (cat "mob picker/list app compile err " (str c) ": " m)))
                ((inc/IncOk _ bc _ _)
                 (let* ((bc-p (cat dir "/mob.ambc"))
-                       (c-p (cat dir "/extract.c"))
-                       (bin (cat dir "/extract"))
                        (mjs-p (cat dir "/check_picker.mjs"))
                        (root (or (sh/realpath ".") "."))
                        (_1 (write-file bc-p bc))
-                       (_2 (write-file c-p (c11-picker-extract-src)))
-                       (_3 (write-file mjs-p (node-picker-check-src root)))
-                       (core-o (cat dir "/am_core_leaf_s.o"))
-                       (aot-o (cat dir "/am_core_aot_leaf_s.o"))
-                       (rl-o (cat dir "/am_core_reload_leaf_s.o"))
-                       (lay-o (cat dir "/am_layout_leaf_s.o"))
-                       (delta-o (cat dir "/am_reload_leaf_s.o"))
-                       (vm-o (cat dir "/am_vm_leaf_s.o"))
-                       (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-                       (m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-                       (tgt (cond ((equal os "Darwin") "aarch64-apple-darwin")
-                                  ((or (equal m "aarch64") (equal m "arm64")) "aarch64-linux")
-                                  (t "x86-64-linux")))
-                       (_lf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                               "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o) ""))
-                       (_af (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                               "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" aot-o) ""))
-                       (_rf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                               "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o) ""))
-                       (rec-o (cat dir "/am_reconcile_leaf_s.o"))
-                       (rec (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
-                                               "--verify-ir" "--file" "ext/touch/core/am_reconcile_leaf_s.aln"
-                                               "--out-obj" rec-o) ""))
-                       (_ (if (not (= (at rec 0) 0)) (error (at rec 2))))
-                       (_yf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt
-                         "-O2"
-                                               "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj"
-                                                 lay-o) ""))
-                       (_df (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os"
-                                               "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als"
-                                               "--out-obj" delta-o) ""))
-                       (_vf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                               "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o) ""))
-                       (codec-o (cat dir "/am_codec_leaf_s.o"))
-                       (_cf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                                               "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o) ""))
-                       (cc (sh/exec-cmd
-                             (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" c-p
-                                   "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
-                                   "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
-                                   "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
-                                   "ext/touch/core/am_vm.c" core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o
-                                   "-o" bin) ""))
-                       (ex (if (fx= (at cc 0) 0)
-                             (sh/exec-cmd (list bin bc-p) "")
-                             (vec 1 "" (at cc 2))))
+                       (_2 (write-file mjs-p (node-picker-check-src root)))
+                       (ex (nh/compile-and-run-driver clang dir (list "picker" bc-p)))
                        (mob-cfg (at ex 1))
                        (nr (if (fx= (at ex 0) 0)
                              (sh/exec-cmd (list node mjs-p std-cfg mob-cfg) "")
                              (vec 1 "" (at ex 2)))))
-                  (fx+ (chk (fx= (at ex 0) 0) (cat "C11 tk_list negative-count + tk_forms picker extract: " (at ex 2)))
+                  (fx+ (chk (fx= (at ex 0) 0) (cat "Pure-Alien tk_list negative-count + tk_forms picker extract: " (at ex 2)))
                        (chk (fx= (at nr 0) 0) (cat "Node touch_kit_web.mjs picker JSON validation: " (at nr 2))))))))))))))
 
 ;; Step Mode B ToastQueue through ticks start..end, returning the first tick where queue empties (-1 if still live).
