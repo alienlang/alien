@@ -1,0 +1,936 @@
+;;; ext/ml/rt_aln/core/dist_io_ops.aln -- Standalone core hook implementation for the scratch gate,
+;;; async-ticket ledger and file-stamp helpers attached to a runtime session.
+;;;
+;;; This module does not own or track shared-memory segments, tensor tables or transports; it
+;;; implements the three narrow hook surfaces that distributed and bulk I/O modules attach through:
+;;;
+;;;   - The scratch gate is sessionless. Its word belongs to the caller, who may put it in private
+;;;     memory, in a shared mapping, or in the gate block of a C-ABI session that hasn't opened yet,
+;;;     so nothing here needs a session and no session has to exist to be poisoned. The word carries
+;;;     a generation beside its state and every successful swap bumps that generation, which is the
+;;;     only way a compare-and-swap can refuse an ABA round trip: a plain word that went free, held
+;;;     and free again is bit for bit the word a stale caller expected, while a tagged word never
+;;;     comes back. rt-scratch-cas-u32! keeps the legacy C export's exact untagged contract beside
+;;;     it, for the export layer that still owes clients that word, ABA included.
+;;;   - The ticket ledger belongs to one session, behind the DistIo identity that rt-dist-io-new
+;;;     makes for it, so two sessions never share a ledger. Sixty-four slots hold the in-flight work
+;;;     a distributed or I/O verb started, each under a caller-chosen kind and key. A ticket is a
+;;;     59-bit positive integer packing two non-overlapping fields: a checked 53-bit counter in
+;;;     bits 6..58 and the 6-bit slot index in bits 0..5, so the largest ticket is 2^59 - 1,
+;;;     comfortably inside an Alien 61-bit signed fixnum (-2^60 to 2^60 - 1). Nobody supplies a
+;;;     session seed, because a caller-chosen seed is exactly what two sessions can accidentally
+;;;     share, and a real runtime handle may not fit whatever width a seed field happened to leave.
+;;;     Ticket generations come from one process-owned TicketPool, a 16-byte block the host makes
+;;;     with rt-ticket-pool-new! and hands to rt-dist-io-new for every session, so every session
+;;;     and thread in the process shares one counter. The pool holds a magic tag at +0 and a
+;;;     64-bit atomic generation counter at +8, starting at 0. A take that needs a new block claims
+;;;     exactly one generation with a lock-free compare-and-swap loop, and it never borrows the
+;;;     ffi-handle generation, so other handle users burn nothing here and this counter can't be
+;;;     burned by them. The counter is capped at RT-TICKET-GEN-MAX (2^47 - 1): a claim that sees
+;;;     the counter at or past the cap, or below 0, refuses with ERR_OOM without incrementing, so
+;;;     the counter stays pinned at the cap forever and the refusal is permanent. It can't wrap,
+;;;     rewind, or reissue a ticket, so no ticket ever repeats in the process: (2^47 - 1) blocks
+;;;     of 64 is 2^53 - 64 unique tickets, hundreds of years at millions per second. Restriction:
+;;;     tickets are unique across sessions, and a foreign ticket answers ERR_STALE_HANDLE, for
+;;;     every take before the cap, and after the cap every take answers ERR_OOM in every session,
+;;;     including sessions created later and a child forked after the cap was reached, whose
+;;;     inherited counter snapshot is already at the cap. After fork(), parent and child each hold
+;;;     their own counter copy, so uniqueness before the cap is scoped to a single process. Within
+;;;     these bounds, the ledger stores the whole ticket in the slot and a forget has to match
+;;;     that whole value, so a recycled slot, a ticket from another session, a ticket from a
+;;;     session that has since closed and reopened, and a second forget all answer
+;;;     ERR_STALE_HANDLE rather than retiring work that isn't theirs. A payload is the full
+;;;     64-bit word its caller named, written with a sign flag beside it: negative values ride the
+;;;     signed write, non-negative values ride the unsigned write, and the matching read returns
+;;;     the exact bits either way.
+;;;     A session stays on the thread that opened it, and the ledger inherits exactly that rule
+;;;     instead of carrying a lock it could only hold across a caller's poll callback by
+;;;     deadlocking on re-entry.
+;;;   - A file stamp belongs to nobody. It's the five fields that tell two versions of a regular
+;;;     file apart, taken from a descriptor the caller already holds, from a name inside a directory
+;;;     descriptor, or from a path this module stats without following the leaf.
+;;;
+;;; The session itself stays the host's. RtOps names the four things this module needs from it --
+;;; whether it is poisoned and why, how to poison it, whether a graph capture is open, and how to
+;;; synchronize its streams -- and nothing else, so the ledger works the same
+;;; over a CPU session, a device session, or a test's host without any of them growing a field for
+;;; it. The hooks are effect-parameterized rather than dynamic, and the host keeps the DistIo value
+;;; for the life of the session, usually in the same extension slot it keeps its other subsystems.
+;;;
+;;; Draining is where the ledger earns its keep. rt-async-drain! polls the live tickets through a
+;;; caller callback -- the callback is an argument, not something stored in the slot, because a
+;;; slot is C memory and an effectful closure couldn't come back out of it without dynamic effects across
+;;; the whole program -- and it only synchronizes the streams once the ledger is empty, since queued
+;;; device work that a ticket still names isn't finished just because a stream went quiet. A drain
+;;; that times out, or whose poll reports a failure, poisons the session: work may be half done,
+;;; and carrying on as though it landed is how a checkpoint of one step wears the name of another.
+;;; Poisoning sweeps the ledger, but it doesn't erase it. Swept tickets stay readable through
+;;; rt-tickets-swept until teardown, because the payload a ticket names is usually the very handle
+;;; its owner needs in order to cancel or free whatever is still in flight.
+;;;
+;;; Path confinement isn't this module's job, and rt-path-stat doesn't claim it. That call stats one
+;;; path with AT_SYMLINK_NOFOLLOW, the stat side of O_NOFOLLOW, so the leaf can't be a symlink and
+;;; one kernel call describes one coherent version, read permission or not. Parent components still
+;;; resolve the way the operating system resolves them, though, so an untrusted
+;;; path belongs in the confinement layer first. rt-fd-stat is the lockstep form for that layer: hand
+;;; it the descriptor a path guard already confined and opened, and the stamp can't drift from the
+;;; file the caller is about to read, however the name changes afterwards. rt-path-stat-at covers
+;;; the middle case of one plain name inside a directory descriptor the caller trusts.
+;;;
+;;; A fallible call returns (ok . value) or (err . RtErr), as everywhere else in the runtime. The
+;;; module keeps those few result and error values locally, with the wire codes clients already
+;;; match, so it doesn't wait on a shared core module. The scratch calls are the exception, because
+;;; they sit on the hot path of every reusable-buffer claim and a pair or a struct is a heap value
+;;; in Alien. A swap answers with one small integer that packs the word it saw and whether it
+;;; swapped, and the two accessors beside it take that apart without allocating either.
+;;; Link with: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --file app.aln --link-exe app \
+;;;          --link-lib dl --link-lib pthread --link-lib m
+
+(module core.dist_io_ops
+  (export RtErr make-RtErr RtErr-p RtErr-code RtErr-msg
+          ERR-INVALID-ARG ERR-OOM ERR-NOT-FOUND ERR-IO ERR-INTERNAL ERR-SESSION-POISONED ERR-STALE-HANDLE
+          ERR-TIMEOUT rt-ok rt-err rt-ok? rt-val rt-err-code rt-err-msg
+          RtOps make-rtops rtops-p rtops-poison-state rtops-poison rtops-capturing rtops-sync-all
+          DistIo distio-p distio-pool rt-dist-io-new
+          TicketPool ticketpool-p ticketpool-ptr rt-ticket-pool-new! rt-ticket-pool-free!
+          rt-scratch-cas! rt-scratch-cas-old rt-scratch-cas-swapped? rt-scratch-load
+          rt-scratch-state rt-scratch-generation rt-scratch-word rt-scratch-cas-u32!
+          TicketInfo ticketinfo-p ticketinfo-ticket ticketinfo-kind ticketinfo-key ticketinfo-payload
+          RT-TICKET-SLOTS RT-TICKET-GEN-MAX RT-TICKET-COUNTER-MAX rt-ticket-block-base
+          rt-ticket-pack rt-ticket-counter rt-ticket-slot
+          rt-ticket-take! rt-ticket-forget! rt-ticket-get rt-tickets-live
+          rt-tickets-swept rt-ticket-live-count rt-async-drain! rt-poison! rt-dist-io-close!
+          PathStat make-pathstat pathstat-p pathstat-dev pathstat-ino pathstat-mtime-sec pathstat-mtime-nsec
+          pathstat-size rt-path-stat rt-path-stat-at rt-fd-stat rt-path-stamp-same? rt-path-same-file?)
+
+  ;; POSIX calls. Stamping by name takes fstatat rather than an open, because the stamp shouldn't need read
+  ;; permission on the file and a single no-follow stat already describes one coherent version.
+  (extern-c c-calloc "calloc" ((count u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-fstatat "fstatat" ((dirfd i32) (name c-str) (st c-ptr) (flags i32)) -> i32)
+  (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c c-nanosleep "nanosleep" ((req c-ptr) (rem c-ptr)) -> i32)
+
+  ;; ---- Results, errors and the host session ------------------------------------------------------------------------
+
+  ;; Runtime error: a stable wire code for programs and a message for people. A fallible call returns
+  ;; (ok . value) or (err . RtErr), matching the rest of the pure Alien ML runtime.
+  (struct RtErr (code str) (msg str))
+
+  ;; An argument is malformed or out of range.
+  (def ERR-INVALID-ARG () -> str "ERR_INVALID_ARG")
+
+  ;; Host or device memory ran out, or a bounded table is full.
+  (def ERR-OOM () -> str "ERR_OOM")
+
+  ;; A named file does not exist.
+  (def ERR-NOT-FOUND () -> str "ERR_NOT_FOUND")
+
+  ;; A file operation failed.
+  (def ERR-IO () -> str "ERR_IO")
+
+  ;; A runtime invariant is broken, or a callback answered no result.
+  (def ERR-INTERNAL () -> str "ERR_INTERNAL")
+
+  ;; An earlier failure left the session unusable.
+  (def ERR-SESSION-POISONED () -> str "ERR_SESSION_POISONED")
+
+  ;; The ticket belongs to no live work in this session.
+  (def ERR-STALE-HANDLE () -> str "ERR_STALE_HANDLE")
+
+  ;; Work didn't finish inside the budget its caller gave it. The legacy runtime spells an async checkpoint
+  ;; wait that ran out of time exactly this way, so clients already know the code.
+  (def ERR-TIMEOUT () -> str "ERR_TIMEOUT")
+
+  ;; Wraps a success value as (ok . v).
+  (def rt-ok ((v any)) -> (pair sym any)
+    (cons 'ok v))
+
+  ;; Builds the failure (err . RtErr) from a wire code and a message.
+  (def rt-err ((code str) (msg str)) -> (pair sym any)
+    (cons 'err (make-RtErr code msg)))
+
+  ;; True for a success result.
+  (def rt-ok? ((r (pair sym any))) -> bool
+    (eq (car r) 'ok))
+
+  ;; Returns the success value; raises code and message when r is an error, so that no caller uses an RtErr as a value.
+  (def rt-val ((r (pair sym any))) -> any
+    (if (rt-ok? r)
+      (cdr r)
+      (error (cat "rt-val: " (rt-err-code r) ": " (rt-err-msg r)))))
+
+  ;; Returns the wire code of an error, or "" for a success result.
+  (def rt-err-code ((r (pair sym any))) -> str
+    (if (rt-ok? r) "" (RtErr-code (cdr r))))
+
+  ;; Returns the message of an error, or "" for a success result.
+  (def rt-err-msg ((r (pair sym any))) -> str
+    (if (rt-ok? r) "" (RtErr-msg (cdr r))))
+
+  ;; The four things the ledger needs from the session it belongs to. poison-state answers
+  ;; (poisoned? . first-reason) in one call, so a drain can't read a flag and a message from two
+  ;; different moments. poison records a reason the way the host records every other fault, with
+  ;; the first reason staying exactly as recorded, and says whether this call was the one that
+  ;; landed. capturing is true while a graph capture is open. sync-all waits for every stream of
+  ;; the session and answers (ok . nil) or (err . RtErr), poisoning the session itself when the
+  ;; wait fails, as a device session does. There is no handle or seed field: ticket identity is
+  ;; this module's own job below, so no host can make two sessions collide by handing both of
+  ;; them the same value, and no real host handle is ever refused for being too wide.
+  (struct (RtOps !e)
+    (poison-state (fn () (pair bool str) !e))
+    (poison (fn (str) bool !e))
+    (capturing (fn () bool !e))
+    (sync-all (fn () (pair sym any) !e)))
+
+  ;; One session's distributed and I/O identity: its host hooks, plus the cell that roots its
+  ;; ticket ledger once a ticket exists. The cell is an ffi-handle, so a DistIo stays on the
+  ;; thread that made it, exactly as its session does. The pool is the process-owned ticket
+  ;; generation counter every session in the process shares; the host owns it and frees it only
+  ;; after the last session using it has closed.
+  (struct (DistIo !e) (cell int) (ops (RtOps !e)) (pool TicketPool))
+
+  ;; The process-owned ticket generation counter: a 16-byte block, magic at +0 and a 64-bit
+  ;; atomic counter at +8 starting at 0. The host makes one with rt-ticket-pool-new!, passes it
+  ;; to rt-dist-io-new for every session, and frees it with rt-ticket-pool-free! once no session
+  ;; uses it. The address is exported so a host embedding the pool in a shared mapping can find
+  ;; the counter the claims run on.
+  (struct TicketPool (ptr int))
+
+  ;; Tag in the pool block, so a stale or foreign pointer isn't treated as a pool.
+  (def- pool-magic () -> i64 1146119234)
+
+  ;; Address of the pool block, or 0 when pool is nil.
+  (def- pool-ptr-of ((pool (? TicketPool))) -> int
+    (if (ticketpool-p pool) (ticketpool-ptr pool) 0))
+
+  ;; True when pool points at a block this module made and hasn't freed.
+  (def- pool-ok? ((pool (? TicketPool))) -> bool !ffi
+    (let ((p (pool-ptr-of pool)))
+      (and (> p 0) (fx= (get p 0) (pool-magic)))))
+
+  ;; A fresh ticket pool, or nil when host memory ran out. Every session in the process takes
+  ;; its ticket generations from the one pool the host passes to rt-dist-io-new; a second pool
+  ;; is a second counter and a second ticket space.
+  (def rt-ticket-pool-new! () -> (? TicketPool) !ffi
+    (let ((p (c-calloc 1 16)))
+      (if (= p 0)
+        nil
+        (progn
+          (put! p 0 (pool-magic))
+          (put! p 8 0)
+          (make-ticketpool p)))))
+
+  ;; Frees a ticket pool the host made, or does nothing for nil or a foreign pointer. The host
+  ;; calls this after the last session sharing the pool has closed; closing a session never
+  ;; frees the pool.
+  (def rt-ticket-pool-free! ((pool (? TicketPool))) -> nil !ffi
+    (if (pool-ok? pool)
+      (progn
+        (let ((p (pool-ptr-of pool)))
+          (put! p 0 0)
+          (c-free p))
+        nil)
+      nil))
+
+  ;; The DistIo for one session sharing pool, or nil when pool isn't a live ticket pool or this
+  ;; thread's ffi-handle table has no slot left. No ledger exists yet: reading a fresh DistIo
+  ;; never makes one, so a stale forget on a fresh session stays a stale forget.
+  (def (rt-dist-io-new !e) ((ops (RtOps !e)) (pool (? TicketPool))) -> (? (DistIo !e)) (!ffi !e)
+    (if (not (pool-ok? pool))
+      nil
+      (let ((cell (ffi-handle-new nil)))
+        (if (fx<= cell 0) nil (make-distio cell ops (make-ticketpool (pool-ptr-of pool)))))))
+
+  ;; Whether the host session is poisoned, and the first reason it recorded.
+  (def- (host-poison-state !e) ((st (DistIo !e))) -> (pair bool str) (!ffi !e)
+    (funcall (rtops-poison-state (distio-ops st))))
+
+  ;; True when the host session refuses all further work.
+  (def- (host-poisoned? !e) ((st (DistIo !e))) -> bool (!ffi !e)
+    (car (host-poison-state st)))
+
+  ;; Poisons the host session under the first reason it recorded.
+  (def- (host-poison! !e) ((st (DistIo !e)) (msg str)) -> bool (!ffi !e)
+    (funcall (rtops-poison (distio-ops st)) msg))
+
+  ;; True while a graph capture is open in the host session.
+  (def- (host-capturing? !e) ((st (DistIo !e))) -> bool (!ffi !e)
+    (funcall (rtops-capturing (distio-ops st))))
+
+  ;; Waits for all work of every stream of the host session.
+  (def- (host-sync-all! !e) ((st (DistIo !e))) -> (pair sym any) (!ffi !e)
+    (funcall (rtops-sync-all (distio-ops st))))
+
+  ;; ---- The sessionless scratch gate --------------------------------------------------------------------------------
+  ;; One caller-owned 8-byte word: bits 0..15 are the state, bits 16..57 the generation. Sixteen state bits hold
+  ;; the free, held, retiring and freed states the scratch clients use with room for an owner number beside them,
+  ;; and stopping the word below 2^58 leaves the low bit of a small integer free for the swapped flag below.
+
+  ;; States a scratch word can carry, 0 through 65535.
+  (def- scratch-state-max () -> i64 65535)
+
+  ;; Largest generation. A gate that reaches it refuses further swaps rather than wrapping into a tag some stale
+  ;; caller might still be holding, which takes 2^42 successful swaps to arrange.
+  (def- scratch-gen-max () -> i64 4398046511103)
+
+  ;; True when word is a word this module could have written. Anything else is memory somebody else owns now.
+  (def- scratch-word-ok? ((word any)) -> bool
+    (and (fixnump word) (fx>= word 0) (fx< word 288230376151711744)))
+
+  ;; The state inside a scratch word, or -1 when the word isn't one.
+  (def rt-scratch-state ((word i64)) -> i64
+    (if (scratch-word-ok? word) (fxand word 65535) -1))
+
+  ;; How many swaps landed before this word, or -1 when the word isn't one.
+  (def rt-scratch-generation ((word i64)) -> i64
+    (if (scratch-word-ok? word) (fxshr word 16) -1))
+
+  ;; The word for a generation and a state. Callers normally read a word rather than build one, since a built word
+  ;; proves nothing about what the gate holds now; tests and a freshly zeroed mapping are the honest uses.
+  (def rt-scratch-word ((generation i64) (state i64)) -> i64
+    (if (and (fx>= generation 0) (fx<= generation (scratch-gen-max))
+             (fx>= state 0) (fx<= state (scratch-state-max)))
+      (fx+ (fxshl generation 16) state)
+      -1))
+
+  ;; True when word points at an aligned address an atomic can use. The atomic builtins trap on a null or
+  ;; misaligned address, and a gate claim shouldn't turn a caller's bad pointer into a crashed daemon.
+  (def- word-ptr-ok? ((word int) (align i64)) -> bool
+    (and (> word 0) (= (mod word align) 0)))
+
+  ;; The word at address word, read with acquire ordering, or -1 for a bad address or foreign memory. This is the
+  ;; expected value a caller feeds the swap below, and taking it from anywhere else gives the ABA check nothing
+  ;; to stand on.
+  (def rt-scratch-load ((word int)) -> i64 !ffi
+    (if (not (word-ptr-ok? word 8))
+      -1
+      (let ((seen (ffi-atomic-load-acq-i64 word 0)))
+        (if (and (fixnump seen) (scratch-word-ok? seen)) seen -1))))
+
+  ;; Swaps the state of the gate at word to desired-state, but only while the gate still holds expected exactly.
+  ;; The new word carries the next generation even when the state doesn't change, so no earlier word ever matches
+  ;; again and a caller that slept through a round trip loses instead of claiming scratch somebody else is using.
+  ;; The answer is one small integer, because this runs on every reusable-buffer claim and must not allocate:
+  ;; rt-scratch-cas-old reads the word the swap saw and rt-scratch-cas-swapped? says whether it landed. -1 means
+  ;; the arguments weren't a gate, an expected word and a state at all, and -2 means the memory holds something
+  ;; this module never wrote. A generation with nothing left answers the word it saw, unswapped.
+  (def rt-scratch-cas! ((word int) (expected i64) (desired-state i64)) -> i64 !ffi
+    (if (or (not (word-ptr-ok? word 8)) (not (scratch-word-ok? expected))
+            (fx< desired-state 0) (fx> desired-state (scratch-state-max)))
+      -1
+      (let* ((gen (fxshr expected 16))
+             (spent (fx>= gen (scratch-gen-max)))
+             ;; A spent generation swaps the word for itself. The atomic still has to run, since only it can say
+             ;; what the gate holds at this instant, and a separate load would answer a moment that already left.
+             (desired (if spent expected (fx+ (fxshl (fx+ gen 1) 16) desired-state)))
+             (old (ffi-atomic-cas-i64! word 0 expected desired)))
+        (cond
+          ((not (and (fixnump old) (scratch-word-ok? old))) -2)
+          ((and (fx= old expected) (not spent)) (fx+ (fx* old 2) 1))
+          (t (fx* old 2))))))
+
+  ;; The word a swap saw before it ran, or -1 when the swap refused its arguments or its memory.
+  (def rt-scratch-cas-old ((result i64)) -> i64
+    (if (fx< result 0) -1 (fx/ result 2)))
+
+  ;; True when the swap landed. A caller that lost retries from rt-scratch-cas-old, which is already the word its
+  ;; next attempt should expect, so contention costs no extra load.
+  (def rt-scratch-cas-swapped? ((result i64)) -> bool
+    (and (fx>= result 0) (fx= (fxand result 1) 1)))
+
+  ;; The legacy C export's word, unchanged: a sequentially consistent swap of a caller-owned 32-bit word that
+  ;; answers the value it saw, and 4294967295 for an address or a value no 32-bit word can hold. There's no tag
+  ;; here, because clients already depend on these exact bits, so this form can't tell an ABA round trip from a
+  ;; gate nobody touched. New callers want rt-scratch-cas! instead.
+  (def rt-scratch-cas-u32! ((word int) (expected i64) (desired i64)) -> i64 !ffi
+    (if (or (not (word-ptr-ok? word 4))
+            (fx< expected 0) (fx> expected 4294967295)
+            (fx< desired 0) (fx> desired 4294967295))
+      4294967295
+      (ffi-atomic-cas-u32! word 0 expected desired)))
+
+  ;; ---- The async ticket ledger -------------------------------------------------------------------------------------
+  ;; Header (128 B): +0 magic, +8 next counter, +16 counter block end, +24 last claimed
+  ;; generation, +32 clock scratch, +48 sleep scratch.
+  ;; Slot (48 B): +0 ticket, +8 kind, +16 key, +24 payload as one 64-bit raw word, +32 state
+  ;; (0 free, 1 live, 2 swept), +40 payload-is-negative flag (1 when the word holds a negative
+  ;; signed value, 0 when it holds a non-negative unsigned value).
+
+  ;; One in-flight or swept piece of work. Kind and key are the caller's own names for it, where kind separates
+  ;; collectives from uploads and key picks one of them; payload is the caller's full 64-bit raw word, a handle,
+  ;; a pointer with bits past 2^63 set, or 0. TicketInfo carries it back exactly, signed negatives and unsigned
+  ;; values above 2^63 alike.
+  (struct TicketInfo (ticket i64) (kind i64) (key i64) (payload int))
+
+  ;; A session's ledger: the address of its C block. It lives in the DistIo cell, so the session roots it
+  ;; and teardown is the one place that frees it.
+  (struct Ledger (ptr int))
+
+  ;; In-flight tickets one session may hold. The bound is the point: a verb that keeps starting work nobody retires
+  ;; should meet a refusal while it can still say which work that was, not an ever-growing table.
+  (def RT-TICKET-SLOTS () -> i64 64)
+
+  ;; Tag in the header, so a stale or foreign pointer isn't treated as a ledger.
+  (def- ledger-magic () -> i64 1146119233)
+
+  ;; Largest generation the pool counter may mint (2^47 - 1). The counter never passes it:
+  ;; once it reaches it, every further claim refuses with ERR_OOM and the counter stays pinned
+  ;; there, so the refusal never turns back into a ticket.
+  (def RT-TICKET-GEN-MAX () -> i64 140737488355327)
+
+  ;; Largest counter a ticket may carry: (RT-TICKET-GEN-MAX * 64) + 63 = 2^53 - 1.
+  ;; Bits 0..5 hold the 6-bit slot and bits 6..58 hold the 53-bit counter, with zero
+  ;; overlap or carry between the fields. The widest ticket (this counter beside slot 63)
+  ;; is 2^59 - 1, comfortably inside an Alien 61-bit signed fixnum (-2^60 to 2^60 - 1).
+  (def RT-TICKET-COUNTER-MAX () -> i64 9007199254740991)
+
+  ;; Largest generation rt-ticket-block-base still reads as a value rather than corruption
+  ;; (2^48 - 1): beyond it nothing this pool could ever mint is meant, so it is ERR_INTERNAL.
+  (def- handle-generation-limit () -> i64 281474976710655)
+
+  ;; Validates a pool generation the CAS claim just minted against last-gen and the 2^47 cap:
+  ;; (ok . block-base) where block-base is gen << 6, ERR_INTERNAL for an impossible generation
+  ;; (< 1 or >= 2^48), or ERR_OOM once gen > 2^47 - 1 or gen <= last-gen.
+  (def rt-ticket-block-base ((gen i64) (last-gen i64)) -> (pair sym any)
+    (cond
+      ((or (fx< gen 1) (fx> gen (handle-generation-limit)))
+       (rt-err (ERR-INTERNAL) "rt-ticket-take!: the runtime minted an impossible generation"))
+      ((fx> gen (RT-TICKET-GEN-MAX))
+       (rt-err (ERR-OOM) "rt-ticket-take!: ticket generations are spent"))
+      ((fx<= gen last-gen)
+       (rt-err (ERR-OOM) "rt-ticket-take!: ticket generations are spent"))
+      (t (rt-ok (fxshl gen 6)))))
+
+  ;; The ticket word for a counter and a slot: (ok . ticket), ERR_OOM once the counter runs
+  ;; past (2^47 - 1) * 64 + 63 (2^53 - 1), and ERR_INVALID_ARG for a counter or slot no
+  ;; ledger could issue. A built word proves nothing about live work, since only the slot
+  ;; can say that; diagnostics and the boundary checks are the honest uses, and
+  ;; rt-ticket-take! goes through here too, so the checked limit is the one production
+  ;; actually meets.
+  (def rt-ticket-pack ((counter i64) (slot i64)) -> (pair sym any)
+    (cond
+      ((or (fx< counter 1) (fx< slot 0) (fx> slot 63))
+       (rt-err (ERR-INVALID-ARG) "rt-ticket-pack: the counter starts at 1 and the slot runs 0..63"))
+      ((fx> counter (RT-TICKET-COUNTER-MAX))
+       (rt-err (ERR-OOM) "dist_io_ops: ticket generations are spent"))
+      (t (rt-ok (fx+ (fxshl counter 6) slot)))))
+
+  ;; The counter inside a ticket word, or -1 when the word isn't one this module could issue.
+  (def rt-ticket-counter ((ticket i64)) -> i64
+    (if (fx>= ticket 64) (fxshr ticket 6) -1))
+
+  ;; The slot inside a ticket word, or -1 when the word isn't one this module could issue.
+  (def rt-ticket-slot ((ticket i64)) -> i64
+    (if (fx>= ticket 64) (fxand ticket 63) -1))
+
+  ;; Byte offset of slot i.
+  (def- slot-off ((i i64)) -> i64
+    (fx+ 128 (fx* i 48)))
+
+  ;; Reads the small integer at offset off.
+  (def- get ((p int) (off i64)) -> i64 !ffi
+    (ffi-read-i64-fx p off))
+
+  ;; Writes an integer at offset off.
+  (def- put! ((p int) (off i64) (v int)) -> nil !ffi
+    (ffi-write-i64 p off v))
+
+  ;; Reads field f of slot i.
+  (def- sget ((p int) (i i64) (f i64)) -> i64 !ffi
+    (get p (fx+ (slot-off i) f)))
+
+  ;; True when p points at a block this module made and hasn't freed.
+  (def- ledger-ok? ((p int)) -> bool !ffi
+    (and (> p 0) (fx= (get p 0) (ledger-magic))))
+
+  ;; The session's ledger address, -1 once teardown closed it, or 0 when no ticket was ever taken. Reading it
+  ;; never creates one, so a stale forget on a fresh session stays a stale forget. Teardown frees the cell
+  ;; along with the block, so a cell that isn't live is exactly a closed ledger, and a late caller can't tell
+  ;; it apart from a tombstone.
+  (def- (ledger-of !e) ((st (DistIo !e))) -> int (!ffi !e)
+    (if (not (fx= (ffi-handle-valid-p (distio-cell st)) 1))
+      -1
+      (let ((v (ffi-handle-get (distio-cell st))))
+        (if (and (ledger-p v) (ledger-ok? (ledger-ptr v))) (ledger-ptr v) 0))))
+
+  ;; The error of a poisoned session, with the first fault's message exactly as it was recorded.
+  (def- (poisoned-err !e) ((st (DistIo !e))) -> (pair sym any) (!ffi !e)
+    (rt-err (ERR-SESSION-POISONED) (cat "session poisoned: " (cdr (host-poison-state st)))))
+
+  ;; The ledger, made on first use: (ok . address). It starts with no counter block, so the
+  ;; first ticket is also the first claim on the process-wide generation.
+  (def- (ledger-ensure! !e) ((st (DistIo !e))) -> (pair sym any) (!ffi !e)
+    (let ((have (ledger-of st)))
+      (cond
+        ((> have 0) (rt-ok have))
+        ((< have 0) (rt-err (ERR-INVALID-ARG) "dist_io_ops: this session's ticket ledger is already closed"))
+        (t (let ((p (c-calloc 1 (fx+ 128 (fx* (RT-TICKET-SLOTS) 48)))))
+             (if (= p 0)
+               (rt-err (ERR-OOM) "dist_io_ops: out of host memory")
+               (progn
+                 (put! p 0 (ledger-magic))
+                 (if (fx= (ffi-handle-set (distio-cell st) (make-ledger p)) 1)
+                   (rt-ok p)
+                   (progn (c-free p)
+                          (rt-err (ERR-INTERNAL) "dist_io_ops: the session cell refused its ticket ledger"))))))))))
+
+  ;; TicketInfo for slot i, whatever state that slot is in. The payload returns through the
+  ;; same width it was written: a flagged slot reads back the signed word, an unflagged slot the
+  ;; unsigned one, so every 64-bit value comes out unchanged.
+  (def- info-of ((p int) (i i64)) -> TicketInfo !ffi
+    (make-ticketinfo (sget p i 0) (sget p i 8) (sget p i 16)
+                     (if (fx= (sget p i 40) 1)
+                       (ffi-read-i64 p (fx+ (slot-off i) 24))
+                       (ffi-read-u64 p (fx+ (slot-off i) 24)))))
+
+  ;; Slot of live work with this kind and key from i on, or -1. Taking the same work twice would let one forget
+  ;; retire a ticket while its twin still names the same in-flight handle, so the pair has to be unique.
+  (def- find-key ((p int) (i i64) (kind i64) (key i64)) -> i64 !ffi
+    (cond
+      ((fx>= i (RT-TICKET-SLOTS)) -1)
+      ((and (fx= (sget p i 32) 1) (fx= (sget p i 8) kind) (fx= (sget p i 16) key)) i)
+      (t (find-key p (fx+ i 1) kind key))))
+
+  ;; First free slot from i on, or -1 when the ledger is full.
+  (def- find-free ((p int) (i i64)) -> i64 !ffi
+    (cond ((fx>= i (RT-TICKET-SLOTS)) -1)
+          ((fx= (sget p i 32) 0) i)
+          (t (find-free p (fx+ i 1)))))
+
+  ;; Slot whose live ticket is ticket exactly, or -1. Six low bits name the slot, and the slot then has to hold
+  ;; the whole ticket, which is what makes an old counter or another session's ticket stale.
+  (def- find-ticket ((p int) (ticket i64)) -> i64 !ffi
+    (if (fx<= ticket 0)
+      -1
+      (let ((i (fxand ticket 63)))
+        (if (and (fx= (sget p i 32) 1) (fx= (sget p i 0) ticket)) i -1))))
+
+  ;; Clears slot i for reuse. Its counter isn't kept, because a claimed block never goes back and the next
+  ;; ticket for this slot can't repeat the one that just left.
+  (def- clear-slot! ((p int) (i i64)) -> nil !ffi
+    (ffi-memset (+ p (slot-off i)) 0 48)
+    nil)
+
+  ;; One fresh generation from the pool: (ok . gen), or ERR_OOM once the counter is spent. The
+  ;; counter at +8 is only ever advanced by a compare-and-swap that wins, so racers each see a
+  ;; distinct generation. A read at or past RT-TICKET-GEN-MAX, or below 0, refuses without
+  ;; writing anything: the counter pins at the cap and every later claim refuses too, in every
+  ;; session and thread this process hands the pool to, forever. A lost swap retries from a
+  ;; fresh read, since the counter it raced is the one it has to win against.
+  (def- claim-pool-gen! ((pool int)) -> (pair sym any) !ffi
+    (let ((cur (ffi-atomic-load-acq-i64 pool 8)))
+      (cond
+        ((or (not (fixnump cur)) (< cur 0) (>= cur (RT-TICKET-GEN-MAX)))
+         (rt-err (ERR-OOM) "rt-ticket-take!: ticket generations are spent"))
+        (t (let ((old (ffi-atomic-cas-i64! pool 8 cur (+ cur 1))))
+             (if (and (fixnump old) (= old cur))
+               (rt-ok (+ cur 1))
+               (claim-pool-gen! pool)))))))
+
+  ;; One fresh block of 64 counter values: (ok . block-base), or the reason there isn't one.
+  ;; The generation comes from the session's ticket pool, validated by rt-ticket-block-base
+  ;; against the cap and this ledger's last one, and remembered at +24. The claim runs before
+  ;; the validation, so a generation that fails validation is spent rather than reoffered; a
+  ;; live pool's counter only moves forward, so that path needs corrupted memory to reach it.
+  (def- (claim-counter-block! !e) ((st (DistIo !e)) (p int)) -> (pair sym any) (!ffi !e)
+    (if (not (pool-ok? (distio-pool st)))
+      (rt-err (ERR-INTERNAL) "rt-ticket-take!: the ticket pool is not live")
+      (let ((minted (claim-pool-gen! (ticketpool-ptr (distio-pool st)))))
+        (if (not (rt-ok? minted))
+          minted
+          (let ((base (rt-ticket-block-base (cdr minted) (get p 24))))
+            (if (not (rt-ok? base))
+              base
+              (progn (put! p 24 (cdr minted)) base)))))))
+
+  ;; The next ticket for slot i: (ok . ticket). The ledger spends the block it holds before it
+  ;; claims another, which is what lets one atomic generation cover 64 tickets, and it only
+  ;; makes a claimed block spendable once the checked packing has accepted the word. A session
+  ;; stays on its own thread, so spending a block needs no lock; the atomic step is the claim,
+  ;; and that's the step other sessions and threads can race.
+  (def- (next-ticket! !e) ((st (DistIo !e)) (p int) (i i64)) -> (pair sym any) (!ffi !e)
+    (let* ((have (fx< (get p 8) (get p 16)))
+           (base (if have (rt-ok (get p 8)) (claim-counter-block! st p))))
+      (if (not (rt-ok? base))
+        base
+        (let* ((counter (cdr base))
+               (packed (rt-ticket-pack counter i)))
+          (if (not (rt-ok? packed))
+            packed
+            (progn
+              (if (not have) (put! p 16 (fx+ counter 64)))
+              (put! p 8 (fx+ counter 1))
+              packed))))))
+
+  ;; Writes the full 64-bit payload word into slot i with its sign flag. A negative payload
+  ;; takes the signed write and flag 1; a non-negative payload takes the unsigned write and
+  ;; flag 0. The caller already range-checked it, so neither write can overflow, and info-of
+  ;; reads it back through the matching width.
+  (def- write-payload! ((p int) (i i64) (payload int)) -> nil !ffi
+    (if (< payload 0)
+      (progn
+        (ffi-write-i64 p (fx+ (slot-off i) 24) payload)
+        (put! p (fx+ (slot-off i) 40) 1))
+      (progn
+        (ffi-write-u64 p (fx+ (slot-off i) 24) payload)
+        (put! p (fx+ (slot-off i) 40) 0)))
+    nil)
+
+  ;; Records one piece of in-flight work: (ok . ticket). Kind runs 0..65535 and key is any nonzero integer the
+  ;; caller won't reuse while the work is live, such as a collective number or an upload's request id. Payload
+  ;; is the full 64-bit word the caller named, signed or unsigned; a word outside either 64-bit range is
+  ;; refused before anything is written. A pair that's already live is refused rather than twinned, all 64
+  ;; slots in use answers ERR_OOM, and a poisoned session starts no new work at all.
+  (def (rt-ticket-take! !e) ((st (DistIo !e)) (kind i64) (key i64) (payload int)) -> (pair sym any) (!ffi !e)
+    (cond
+      ((host-poisoned? st) (poisoned-err st))
+      ((or (fx< kind 0) (fx> kind 65535) (fx= key 0))
+       (rt-err (ERR-INVALID-ARG) "rt-ticket-take!: kind must run 0..65535 and key must not be 0"))
+      ((and (< payload 0) (< payload -9223372036854775808))
+       (rt-err (ERR-INVALID-ARG) "rt-ticket-take!: payload is below the signed 64-bit range"))
+      ((and (>= payload 0) (> payload 18446744073709551615))
+       (rt-err (ERR-INVALID-ARG) "rt-ticket-take!: payload is above the unsigned 64-bit range"))
+      (t (let ((have (ledger-ensure! st)))
+           (if (not (rt-ok? have))
+             have
+             (let* ((p (cdr have))
+                    (i (find-free p 0)))
+               (cond
+                 ((fx>= (find-key p 0 kind key) 0)
+                  (rt-err (ERR-INVALID-ARG)
+                          (cat "rt-ticket-take!: kind " (str kind) " key " (str key) " is already in flight")))
+                 ((fx< i 0) (rt-err (ERR-OOM) "rt-ticket-take!: all 64 async tickets are in use"))
+                 ;; The counter comes last, so a refused take burns neither a counter value
+                 ;; nor a whole generation when the ledger's block happens to be spent.
+                 (t (let ((minted (next-ticket! st p i)))
+                      (if (not (rt-ok? minted))
+                        minted
+                        (let ((ticket (cdr minted)))
+                          (put! p (slot-off i) ticket)
+                          (put! p (fx+ (slot-off i) 8) kind)
+                          (put! p (fx+ (slot-off i) 16) key)
+                          (write-payload! p i payload)
+                          ;; The state goes last, so a slot never reads as live half written.
+                          (put! p (fx+ (slot-off i) 32) 1)
+                          (rt-ok ticket))))))))))))
+
+  ;; The stale-ticket error, in the words the tensor table already uses for a handle nobody holds.
+  (def- stale-err ((who str)) -> (pair sym any)
+    (rt-err (ERR-STALE-HANDLE) (cat who ": stale handle")))
+
+  ;; Live TicketInfo for a ticket: (ok . TicketInfo), or ERR_STALE_HANDLE. Looking a ticket up retires nothing.
+  (def (rt-ticket-get !e) ((st (DistIo !e)) (ticket i64)) -> (pair sym any) (!ffi !e)
+    (let* ((p (ledger-of st))
+           (i (if (> p 0) (find-ticket p ticket) -1)))
+      (if (fx< i 0) (stale-err "rt-ticket-get") (rt-ok (info-of p i)))))
+
+  ;; Retires one ticket and answers what it named: (ok . TicketInfo). A second forget, a swept ticket and a ticket
+  ;; this session never issued all answer ERR_STALE_HANDLE, so a cleanup path can tell its first call from its
+  ;; second instead of freeing a payload twice.
+  (def (rt-ticket-forget! !e) ((st (DistIo !e)) (ticket i64)) -> (pair sym any) (!ffi !e)
+    (let* ((p (ledger-of st))
+           (i (if (> p 0) (find-ticket p ticket) -1)))
+      (if (fx< i 0)
+        (stale-err "rt-ticket-forget!")
+        (let ((info (info-of p i)))
+          (clear-slot! p i)
+          (rt-ok info)))))
+
+  ;; Tickets in state from i on, in slot order.
+  (def- tickets-in ((p int) (i i64) (state i64) (acc (list TicketInfo))) -> (list TicketInfo) !ffi
+    (cond ((fx>= i (RT-TICKET-SLOTS)) (reverse acc))
+          ((fx= (sget p i 32) state) (tickets-in p (fx+ i 1) state (cons (info-of p i) acc)))
+          (t (tickets-in p (fx+ i 1) state acc))))
+
+  ;; Every live ticket, in slot order. The list is a snapshot: polling or forgetting work from it has to go back
+  ;; through the ticket, which revalidates the counter instead of trusting the snapshot's age.
+  (def (rt-tickets-live !e) ((st (DistIo !e))) -> (list TicketInfo) (!ffi !e)
+    (let ((p (ledger-of st)))
+      (if (> p 0) (tickets-in p 0 1 nil) nil)))
+
+  ;; Tickets a poison swept and teardown hasn't taken yet, payloads included. This is the record an owner cancels
+  ;; or frees in-flight handles from after a drain failed.
+  (def (rt-tickets-swept !e) ((st (DistIo !e))) -> (list TicketInfo) (!ffi !e)
+    (let ((p (ledger-of st)))
+      (if (> p 0) (tickets-in p 0 2 nil) nil)))
+
+  ;; How many tickets are in flight. The slots answer directly, so no cached count can drift from them.
+  (def (rt-ticket-live-count !e) ((st (DistIo !e))) -> i64 (!ffi !e)
+    (len (rt-tickets-live st)))
+
+  ;; Moves every live slot from i on to swept and answers the tickets it swept.
+  (def- sweep! ((p int) (i i64) (acc (list TicketInfo))) -> (list TicketInfo) !ffi
+    (cond ((fx>= i (RT-TICKET-SLOTS)) (reverse acc))
+          ((fx= (sget p i 32) 1)
+           (let ((info (info-of p i)))
+             (put! p (fx+ (slot-off i) 32) 2)
+             (sweep! p (fx+ i 1) (cons info acc))))
+          (t (sweep! p (fx+ i 1) acc))))
+
+  ;; Poisons the session and sweeps its live tickets, answering the tickets this call swept. The first reason stays
+  ;; exactly as recorded, since later failures are usually its consequences, and a second call sweeps nothing and
+  ;; changes nothing. A session the host already poisoned still sweeps here, which is what lets teardown call
+  ;; this unconditionally and get the in-flight record either way.
+  (def (rt-poison! !e) ((st (DistIo !e)) (msg str)) -> (list TicketInfo) (!ffi !e)
+    (host-poison! st (if (equal msg "") "unspecified runtime fault" msg))
+    (let ((p (ledger-of st)))
+      (if (> p 0) (sweep! p 0 nil) nil)))
+
+  ;; Teardown for the host's close, after the streams synchronize and before the tensors go away: (ok . tickets),
+  ;; where tickets is everything nobody retired, live and swept alike. It can't refuse, because a close that
+  ;; stopped here would strand the block, and calling it twice answers an empty list. It frees the cell with
+  ;; the block, which both returns the ffi-handle slot a long-lived thread would otherwise lose per session and
+  ;; keeps a late ticket from quietly building a second ledger inside a closing session. The ticket pool is
+  ;; shared by every session, so this never frees it; the host frees it once the last session is gone.
+  (def (rt-dist-io-close! !e) ((st (DistIo !e))) -> (pair sym any) (!ffi !e)
+    (let ((p (ledger-of st)))
+      (if (<= p 0)
+        (progn (ffi-handle-free (distio-cell st)) (rt-ok nil))
+        (let ((left (append (tickets-in p 0 1 nil) (tickets-in p 0 2 nil))))
+          (put! p 0 0)
+          (ffi-handle-free (distio-cell st))
+          (c-free p)
+          (rt-ok left)))))
+
+  ;; ---- Draining ----------------------------------------------------------------------------------------------------
+
+  ;; Monotonic nanoseconds, or -1 when the clock refuses. The timespec lives in the ledger, so a drain that polls
+  ;; for a minute allocates nothing per round for the clock's sake.
+  (def- now-ns ((p int)) -> i64 !ffi
+    (let ((ts (+ p 32)))
+      (if (fx= (c-clock-gettime 1 ts) 0)
+        (let ((sec (ffi-read-i64-fx ts 0))
+              (nsec (ffi-read-i64-fx ts 8)))
+          (if (and (fx>= sec 0) (fx>= nsec 0) (fx< nsec 1000000000))
+            (fx+ (fx* sec 1000000000) nsec)
+            -1))
+        -1)))
+
+  ;; Waits a fifth of a millisecond between rounds. Spinning would burn a core a collective's progress thread may
+  ;; want, while a whole millisecond is an age for work that usually finishes on the first or second poll.
+  (def- pause! ((p int)) -> nil !ffi
+    (ffi-write-i64 (+ p 48) 0 0)
+    (ffi-write-i64 (+ p 48) 8 200000)
+    (c-nanosleep (+ p 48) 0)
+    nil)
+
+  ;; What one drain round did: a failure to report, and how many tickets retired. A round with no failure lets the
+  ;; drain look at the ledger again, because a poll may have taken new work or retired a neighbour's.
+  (struct DrainStep (failure (? (pair sym any))) (retired i64))
+
+  ;; Poisons with an error's own code and message, then answers that error unchanged.
+  (def- (drain-failed! !e) ((st (DistIo !e)) (r (pair sym any))) -> (pair sym any) (!ffi !e)
+    (rt-poison! st (cat (rt-err-code r) ": " (rt-err-msg r)))
+    r)
+
+  ;; Polls the tickets of infos in order. Each one is revalidated first, since an earlier poll in this same round
+  ;; may have retired it, and again afterwards, since its own poll may have forgotten it or poisoned the session.
+  (def- (drain-round! !e !f) ((st (DistIo !e)) (p int) (infos (list TicketInfo))
+                           (poll (fn (TicketInfo) (pair sym any) !f)) (retired i64))
+      -> DrainStep (!ffi !e !f)
+    (cond
+      ((null infos) (make-drainstep nil retired))
+      ((host-poisoned? st) (make-drainstep (drain-failed! st (poisoned-err st)) retired))
+      ((fx< (find-ticket p (ticketinfo-ticket (car infos))) 0)
+       (drain-round! st p (cdr infos) poll (fx+ retired 1)))
+      (t (let* ((info (car infos))
+                (r (poll info))
+                ;; The ledger's identity comes before any read of it: a poll that ran teardown freed the block and
+                ;; its cell, and that cell is the only safe place left to learn it from.
+                (intact (= (ledger-of st) p))
+                (gone (and intact (fx< (find-ticket p (ticketinfo-ticket info)) 0))))
+           (cond
+             ((not intact)
+              (make-drainstep (rt-err (ERR-INTERNAL) "rt-async-drain!: the poll callback closed the ticket ledger")
+                              retired))
+             ;; Poison beats the poll's own answer: work it calls finished sat beside a fault that swept the ledger.
+             ((host-poisoned? st) (make-drainstep (drain-failed! st (poisoned-err st)) retired))
+             ((not (or (rt-ok? r) (RtErr-p (cdr r))))
+              (make-drainstep (rt-err (ERR-INTERNAL) "rt-async-drain!: the poll callback answered no result") retired))
+             ((not (rt-ok? r)) (make-drainstep r retired))
+             ((not (or (eq (cdr r) t) (null (cdr r))))
+              (make-drainstep (rt-err (ERR-INTERNAL) "rt-async-drain!: the poll callback must answer (ok . bool)")
+                              retired))
+             (gone (drain-round! st p (cdr infos) poll (fx+ retired 1)))
+             ((cdr r)
+              (rt-ticket-forget! st (ticketinfo-ticket info))
+              (drain-round! st p (cdr infos) poll (fx+ retired 1)))
+             (t (drain-round! st p (cdr infos) poll retired)))))))
+
+  ;; Rounds until the ledger empties or the deadline passes. The deadline is only checked between rounds, so even a
+  ;; budget of 0 polls everything once, and work a poll started gets drained too instead of slipping past a drain
+  ;; that claimed the session was quiet.
+  (def- (drain-loop! !e !f) ((st (DistIo !e)) (p int) (deadline i64) (timeout-ms i64)
+                          (poll (fn (TicketInfo) (pair sym any) !f)) (retired i64))
+      -> (pair sym any) (!ffi !e !f)
+    (let ((live (tickets-in p 0 1 nil)))
+      (if (null live)
+        (rt-ok retired)
+        (let* ((step (drain-round! st p live poll retired))
+               (failure (drainstep-failure step))
+               (intact (= (ledger-of st) p))
+               (left (if intact (tickets-in p 0 1 nil) nil))
+               (now (if intact (now-ns p) -1)))
+          (cond
+            ((pairp failure) (drain-failed! st failure))
+            ((null left) (rt-ok (drainstep-retired step)))
+            ((or (fx< now 0) (fx>= now deadline))
+             (drain-failed! st (rt-err (ERR-TIMEOUT)
+                                       (cat "rt-async-drain!: " (str (len left)) " ticket(s) still in flight after "
+                                            (str timeout-ms) " ms"))))
+            (t (progn (pause! p)
+                      (drain-loop! st p deadline timeout-ms poll (drainstep-retired step)))))))))
+
+  ;; Synchronizes the streams once no ticket is live, and answers how many tickets retired. A failed
+  ;; synchronization poisons through the host, and the sweep here keeps the ledger's record honest either way.
+  ;; A host that answers no result at all is a broken invariant rather than a quiet success, since this is
+  ;; the call that decides whether queued device work really finished.
+  (def- (drain-sync! !e) ((st (DistIo !e)) (retired i64)) -> (pair sym any) (!ffi !e)
+    (let ((synced (host-sync-all! st)))
+      (cond
+        ((rt-ok? synced) (rt-ok retired))
+        ((RtErr-p (cdr synced)) (progn (rt-poison! st (rt-err-msg synced)) synced))
+        (t (drain-failed! st (rt-err (ERR-INTERNAL) "rt-async-drain!: the stream synchronization answered no result"))))))
+
+  ;; Drains every live ticket and then the streams, before teardown or a graph capture: (ok . retired). Poll answers
+  ;; (ok . t) once its ticket finished, (ok . nil) while the work runs, or the failure that ended it. It may take or
+  ;; forget tickets, but it mustn't raise or close the session, since either abandons a drain half way, and closing
+  ;; the ledger itself is a failure the drain reports rather than reading freed memory. Timeout-ms runs 0..86400000,
+  ;; where 0 still polls once.
+  ;; Running out of time answers ERR_TIMEOUT and poisons the session, a poll failure answers its own error and
+  ;; poisons too, and either way the swept tickets stay readable for whoever cancels the handles. An open capture
+  ;; is refused without touching a ticket, because the streams can't synchronize inside one and polling first would
+  ;; only make the refusal harder to undo.
+  (def (rt-async-drain! !e !f) ((st (DistIo !e)) (timeout-ms i64) (poll (fn (TicketInfo) (pair sym any) !f)))
+      -> (pair sym any) (!ffi !e !f)
+    (cond
+      ((or (fx< timeout-ms 0) (fx> timeout-ms 86400000))
+       (rt-err (ERR-INVALID-ARG) "rt-async-drain!: timeout-ms must run 0..86400000"))
+      ((host-poisoned? st) (drain-failed! st (poisoned-err st)))
+      ((host-capturing? st)
+       (rt-err (ERR-INVALID-ARG) "rt-async-drain!: not possible during a graph capture"))
+      ((< (ledger-of st) 0)
+       (rt-err (ERR-INVALID-ARG) "rt-async-drain!: this session's ticket ledger is already closed"))
+      ((null (rt-tickets-live st)) (drain-sync! st 0))
+      (t (let* ((p (ledger-of st))
+                (start (now-ns p)))
+           (if (fx< start 0)
+             (drain-failed! st (rt-err (ERR-INTERNAL) "rt-async-drain!: clock_gettime(CLOCK_MONOTONIC) failed"))
+             (let ((drained (drain-loop! st p (fx+ start (fx* timeout-ms 1000000)) timeout-ms poll 0)))
+               (if (rt-ok? drained) (drain-sync! st (cdr drained)) drained)))))))
+
+  ;; ---- The file stamp ----------------------------------------------------------------------------------------------
+  ;; Linux glibc on x86-64 and aarch64, because one struct stat offset differs between them.
+
+  ;; The five fields that tell two versions of a regular file apart. Device and inode name the file itself, so an
+  ;; atomic rename over the path changes them however carefully the replacement copies the times, while the
+  ;; modification time and size catch an edit in place. Both stay exact integers, since an inode past 2^60 is rare
+  ;; and a stamp that quietly rounded one would call two files the same.
+  (struct PathStat (dev int) (ino int) (mtime-sec i64) (mtime-nsec i64) (size i64))
+
+  ;; True when two stamps describe the same version of the same file. That's the whole question a reader asks
+  ;; between opening a file and trusting the bytes it read, so it gets one call instead of five comparisons a
+  ;; caller can get four fifths right.
+  (def rt-path-stamp-same? ((a PathStat) (b PathStat)) -> bool
+    (and (= (pathstat-dev a) (pathstat-dev b))
+         (= (pathstat-ino a) (pathstat-ino b))
+         (fx= (pathstat-mtime-sec a) (pathstat-mtime-sec b))
+         (fx= (pathstat-mtime-nsec a) (pathstat-mtime-nsec b))
+         (fx= (pathstat-size a) (pathstat-size b))))
+
+  ;; True when two stamps name one file, edited or not. A reader that can resume an append wants this, while one
+  ;; that needs the exact bytes it stamped wants rt-path-stamp-same?.
+  (def rt-path-same-file? ((a PathStat) (b PathStat)) -> bool
+    (and (= (pathstat-dev a) (pathstat-dev b)) (= (pathstat-ino a) (pathstat-ino b))))
+
+  ;; This thread's errno, read straight after the call that failed and before any cleanup can replace it.
+  (def- errno-now () -> i64 !ffi
+    (let ((ep (c-errno-loc)))
+      (if (fx= ep 0) 0 (ffi-read-i32 ep 0))))
+
+  ;; True on aarch64, from machine at offset 260 of struct utsname.
+  (def- host-aarch64? () -> bool !ffi
+    (let* ((ub (ffi-alloc-buf 1024))
+           (rc (c-uname ub))
+           (machine (if (fx= rc 0) (ffi-read-cstr (fx+ ub 260) 65) "")))
+      (ffi-free-buf ub 1024)
+      (equal machine "aarch64")))
+
+  ;; The error for a failed stat. A missing file keeps its own code, since a caller probing for an optional
+  ;; checkpoint shouldn't have to parse a message, and the path itself isn't echoed back into a log.
+  (def- io-err ((who str) (err i64)) -> (pair sym any)
+    (if (or (fx= err 2) (fx= err 20))
+      (rt-err (ERR-NOT-FOUND) (cat who ": no such regular file (errno " (str err) ")"))
+      (rt-err (ERR-IO) (cat who ": the file couldn't be read (errno " (str err) ")"))))
+
+  ;; Stamp inside a struct stat buffer: (ok . PathStat) for a regular file, or the reason there isn't one. st_dev is
+  ;; at 0, st_ino at 8, st_size at 48 and the modification time at 88 with its nanoseconds at 96 on both hosts,
+  ;; while st_mode is a word at 24 on x86-64 and at 16 on aarch64. Fifos, devices, directories and the symlink a
+  ;; no-follow stat describes as itself all fail here, whatever they named.
+  (def- stat-of ((who str) (st int) (a64 bool) (rc i64) (err i64)) -> (pair sym any) !ffi
+    (let* ((mode (ffi-read-u32 st (if a64 16 24)))
+           (stamp (make-pathstat (ffi-read-u64 st 0) (ffi-read-u64 st 8) (ffi-read-i64-fx st 88)
+                                 (ffi-read-i64-fx st 96) (ffi-read-i64-fx st 48))))
+      (cond
+        ((not (fx= rc 0)) (io-err who err))
+        ((fx= (fxand mode 61440) 40960)
+         (rt-err (ERR-IO) (cat who ": the leaf is a symlink")))
+        ((not (fx= (fxand mode 61440) 32768))
+         (rt-err (ERR-IO) (cat who ": not a regular file")))
+        ((or (fx< (pathstat-size stamp) 0) (fx< (pathstat-mtime-nsec stamp) 0)
+             (fx>= (pathstat-mtime-nsec stamp) 1000000000))
+         (rt-err (ERR-IO) (cat who ": the kernel reported an impossible size or time")))
+        (t (rt-ok stamp)))))
+
+  ;; Stamp of an open descriptor, with the buffer owned here so no caller can leak it on an early return.
+  (def- stat-fd ((who str) (fd i64) (a64 bool)) -> (pair sym any) !ffi
+    (let* ((st (ffi-alloc-buf 256))
+           (rc (c-fstat fd st))
+           (stamp (stat-of who st a64 rc (errno-now))))
+      (ffi-free-buf st 256)
+      stamp))
+
+  ;; Stamp of a name inside dirfd, where -100 is AT_FDCWD. Flags 256 is AT_SYMLINK_NOFOLLOW, so the kernel describes
+  ;; the leaf itself in one call instead of following it somewhere the caller never asked about.
+  (def- stat-at ((who str) (dirfd i64) (name str) (a64 bool)) -> (pair sym any) !ffi
+    (let* ((st (ffi-alloc-buf 256))
+           (rc (c-fstatat dirfd name st 256))
+           (stamp (stat-of who st a64 rc (errno-now))))
+      (ffi-free-buf st 256)
+      stamp))
+
+  ;; Stamp of a descriptor the caller already holds: (ok . PathStat). This is the form a confined opener feeds, and
+  ;; it's the only one that can't drift, because no name is resolved again between the open and the stamp. Stamp the
+  ;; same descriptor after reading and a concurrent edit or truncation shows up in the size or the time.
+  (def rt-fd-stat ((fd i64)) -> (pair sym any) !ffi
+    (if (fx< fd 0)
+      (rt-err (ERR-INVALID-ARG) "rt-fd-stat: negative descriptor")
+      (stat-fd "rt-fd-stat" fd (host-aarch64?))))
+
+  ;; True when a name can reach a syscall at all: nonempty, shorter than 4096 bytes, and free of the NUL byte that
+  ;; would silently truncate it into a different path.
+  (def- path-spelling-ok? ((path str)) -> bool
+    (and (fx> (len path) 0) (fx< (len path) 4096) (fx< (bytes-find-byte path 0 0) 0)))
+
+  ;; Stamp of the regular file at path: (ok . PathStat). The leaf isn't followed, so a symlink planted where a
+  ;; checkpoint should be answers ERR_IO rather than stamping its target. One no-follow stat describes one coherent
+  ;; version and needs no read permission, while a caller about to trust bytes still opens the file however its
+  ;; confinement layer requires and compares rt-fd-stat of that descriptor against this stamp. Parents resolve
+  ;; normally here, so an untrusted path doesn't belong in this call at all.
+  (def rt-path-stat ((path str)) -> (pair sym any) !ffi
+    (if (not (path-spelling-ok? path))
+      (rt-err (ERR-INVALID-ARG) "rt-path-stat: the path is empty, too long, or holds a NUL byte")
+      (stat-at "rt-path-stat" -100 path (host-aarch64?))))
+
+  ;; Stamp of one plain name inside a directory descriptor the caller trusts: (ok . PathStat). A name with a slash
+  ;; in it, or one of the two dot names, could walk out of that directory, so this refuses it rather than letting
+  ;; the kernel decide. The leaf rules are rt-path-stat's.
+  (def rt-path-stat-at ((dirfd i64) (name str)) -> (pair sym any) !ffi
+    (if (or (fx< dirfd 0) (not (path-spelling-ok? name)) (fx> (len name) 255)
+            (fx>= (bytes-find-byte name 0 47) 0) (equal name ".") (equal name ".."))
+      (rt-err (ERR-INVALID-ARG) "rt-path-stat-at: a plain file name inside an open directory is required")
+      (stat-at "rt-path-stat-at" dirfd name (host-aarch64?)))))
