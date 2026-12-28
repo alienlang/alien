@@ -54,8 +54,7 @@
   (if (null xs) (strbuf-to-str sb) (words (cdr xs) (strbuf-push-u64! sb (car xs)))))
 (def- le64 ((xs (list int))) -> str (words xs (strbuf-new 64)))
 
-;; A 32-bit and a 64-bit little-endian field of s; the caller has checked the length.
-(def- u32-at ((s str) (i i64)) -> i64 (bytes-u32-at s i))
+;; A 64-bit little-endian field whose length the caller has checked.
 (def- u64-at ((s str) (i i64)) -> int
   (+ (bytes-u32-at s i) (* 4294967296 (bytes-u32-at s (fx+ i 4)))))
 
@@ -66,11 +65,11 @@
 ;; real and the length of a string. A last token (0 . rest) holds the number of bytes left over.
 (def- tokens ((s str) (i i64) (end i64) (acc (list Tok))) -> (list Tok)
   (let* ((tag (if (fx< i end) (char-code-at s i) 0)) (room (fx- end i))
-         (n (if (and (fx= tag 5) (fx>= room 5)) (u32-at s (fx+ i 1)) 0)))
+         (n (if (and (fx= tag 5) (fx>= room 5)) (bytes-u32-at s (fx+ i 1)) 0)))
     (cond
       ((or (fx= tag 1) (fx= tag 2)) (tokens s (fx+ i 1) end (cons (cons tag 0) acc)))
       ((and (or (fx= tag 3) (fx= tag 4)) (fx>= room 9)) (tokens s (fx+ i 9) end (cons (cons tag (u64-at s (fx+ i 1))) acc)))
-      ((and (fx= tag 7) (fx>= room 5)) (tokens s (fx+ i 5) end (cons (cons tag (u32-at s (fx+ i 1))) acc)))
+      ((and (fx= tag 7) (fx>= room 5)) (tokens s (fx+ i 5) end (cons (cons tag (bytes-u32-at s (fx+ i 1))) acc)))
       ((and (fx= tag 5) (fx>= room (fx+ 5 n))) (tokens s (fx+ i (fx+ 5 n)) end (cons (cons tag n) acc)))
       (t (reverse (cons (cons 0 room) acc))))))
 
@@ -96,7 +95,7 @@
 
 ;; Token value i of ts, and ts without its first n tokens and only its first n.
 (def- val ((ts (list Tok)) (i i64)) -> int (cdr (nth i ts)))
-(def- drop- ((n i64) (xs (list Tok))) -> (list Tok) (if (or (fx<= n 0) (null xs)) xs (drop- (fx- n 1) (cdr xs))))
+(def- drop- ((n int) (xs (list Tok))) -> (list Tok) (if (or (<= n 0) (null xs)) xs (drop- (- n 1) (cdr xs))))
 (def- take- ((n int) (xs (list Tok))) -> (list Tok)
   (if (or (<= n 0) (null xs)) nil (cons (car xs) (take- (- n 1) (cdr xs)))))
 
@@ -111,23 +110,28 @@
 (def- every ((ts (list Tok)) (step i64) (n int)) -> (list int)
   (if (<= n 0) nil (cons (val ts 0) (every (drop- step ts) step (- n 1)))))
 
+;; The cache-hit flag is boolean and precedes the last integer and the end token.
+(def- search-tail-p ((ts (list Tok))) -> bool
+  (and (not (null ts))
+       (let ((tag (car (car ts)))) (or (fx= tag 1) (fx= tag 2)))
+       (shape-p (cdr ts) (list (of-tag 3) (cons 0 0)))))
+
 ;; The keys that r2_search_parse must store for response s with a valid CRC, or nil if it must refuse s.
 (def- search-model ((s str) (unranked bool)) -> (? str)
-  (if (or (fx< (len s) 20) (not (equal (sub s 0 4) "ADMR")) (not (fx= (u32-at s 4) 1)) (not (fx= (u32-at s 8) (len s)))
-          (not (fx= (u32-at s 12) 0)))
+  (if (or (fx< (len s) 20) (not (equal (sub s 0 4) "ADMR")) (not (fx= (bytes-u32-at s 4) 1)) (not (fx= (bytes-u32-at s 8) (len s)))
+          (not (fx= (bytes-u32-at s 12) 0)))
     nil
     (let* ((ts (tokens s 16 (fx- (len s) 4) nil))
            (n (if (shape-p ts (list (of-list 5) (of-tag 3) (of-tag 3) (of-tag 7))) (val ts 3) 21))
            (hits (drop- 4 ts)))
-      (if (and (<= n 20)
-               (or (shape-p hits (hits-pat n unranked (list (of-tag 1) (of-tag 3) (cons 0 0))))
-                   (shape-p hits (hits-pat n unranked (list (of-tag 2) (of-tag 3) (cons 0 0))))))
+      (if (and (<= n 20) (shape-p hits (hits-pat n unranked nil))
+               (search-tail-p (drop- (if unranked n (* 3 n)) hits)))
         (le64 (every (if unranked hits (drop- 1 hits)) (if unranked 1 3) n))
         nil))))
 
 ;; The status that r2_vector_score must return for response s.
 (def- vector-status ((s str)) -> i64
-  (if (or (fx< (len s) 20) (not (fx= (u32-at s 12) 0)))
+  (if (or (fx< (len s) 20) (not (fx= (bytes-u32-at s 12) 0)))
     7
     (let ((ts (tokens s 16 (fx- (len s) 4) nil)))
       (cond
@@ -145,11 +149,11 @@
 (def- variants ((end int) (s str) (i i64) (f (fn (str int) bool (!io !ffi)))) -> bool (!io !ffi)
   (if (fx>= i (len s))
     (f s (place end s))
-    (let ((cut (sub s 0 i)) (rest (sub s (fx+ i 1) (len s))) (c (char-code-at s i)))
+    (let* ((cut (sub s 0 i)) (rest (sub s (fx+ i 1) (len s))) (c (char-code-at s i))
+           (a (cat cut (bytes-byte (fxxor c 1)) rest)) (b (cat cut (bytes-byte (fxmod (fx+ c 250) 256)) rest)))
       (f cut (place end cut))
-      (let ((a (cat cut (bytes-byte (fxxor c 1)) rest)) (b (cat cut (bytes-byte (fxmod (fx+ c 250) 256)) rest)))
-        (f a (place end a))
-        (f b (place end b)))
+      (f a (place end a))
+      (f b (place end b))
       (variants end s (fx+ i 1) f))))
 
 ;; Compare r2_row_parse with its model on s.
@@ -159,7 +163,7 @@
 
 ;; Compare r2_search_parse with its model on s, whose CRC is taken as right, and check that a wrong one is refused.
 (def- same-search ((s str) (p int) (unranked bool) (out int)) -> bool (!io !ffi)
-  (let* ((n (len s)) (m (search-model s unranked)) (crc (if (fx< n 4) 0 (u32-at s (fx- n 4)))) (u (if unranked 1 0))
+  (let* ((n (len s)) (m (search-model s unranked)) (crc (if (fx< n 4) 0 (bytes-u32-at s (fx- n 4)))) (u (if unranked 1 0))
          (r (l-search-ids p n crc u out 160)))
     (check (if (null m) (fx= r -1) (and (fx= (fx* 8 r) (len m)) (or (fx= r 0) (equal (ffi-read-str out (len m)) m))))
            (cat "search response of " (str n) " bytes"))
@@ -193,18 +197,21 @@
 (def- hit ((pk i64) (score f64)) -> pr/Mv (pr/MvList (vec (int- pk) (pr/MvReal score))))
 (def- framed ((r (res/Result str pr/ProtoErr))) -> str (match r ((res/Ok b) b) ((res/Err _) (error "r2_leaf_check: encode"))))
 
+;; Frame a successful reply from its protocol fields.
+(def- reply ((fields (vec pr/Mv))) -> str (framed (pr/admr-encode 0 (pr/MvList fields))))
+
 ;; The body of an adm_db_get_pk response.
 (def- row-body ((pk i64) (text str) (score i64)) -> str
   (let* ((row (pr/MvList (vec (int- pk) (pr/MvStr text) (int- score))))
-         (f (framed (pr/admr-encode 0 (pr/MvList (vec (pr/MvBool t) (pr/MvList (vec (int- pk) row))))))))
+         (f (reply (vec (pr/MvBool t) (pr/MvList (vec (int- pk) row))))))
     (sub f 16 (fx- (len f) 4))))
 
 ;; A search response with hits.
 (def- search-resp ((hits (vec pr/Mv))) -> str
-  (framed (pr/admr-encode 0 (pr/MvList (vec (int- 7) (int- 99) (pr/MvList hits) (pr/MvBool nil) (int- 3))))))
+  (reply (vec (int- 7) (int- 99) (pr/MvList hits) (pr/MvBool nil) (int- 3))))
 
 ;; A vector response with hits.
-(def- vector-resp ((hits (vec pr/Mv))) -> str (framed (pr/admr-encode 0 (pr/MvList (vec (pr/MvList hits))))))
+(def- vector-resp ((hits (vec pr/Mv))) -> str (reply (vec (pr/MvList hits))))
 
 ;; ---- Checks ----
 
@@ -256,22 +263,25 @@
               (lambda ((s str) (p int)) -> bool (same-vector s p best pks bits out)))
     (check (fx= (l-exact (place end best) (len best) pks 24 bits 24) 1) "exact response is accepted")))
 
+;; Check a status sample ending at the guard boundary.
+(def- check-status ((end int) (out int) (text str) (count i64) (message str)) -> bool (!io !ffi)
+  (check (fx= (l-status (place end text) (len text) out 24) count) message))
+
 ;; The /proc/self/status and mincore readers.
 (def- check-samples ((end int) (out int)) -> bool (!io !ffi)
-  (let ((ok "Name:\tVmHWM: 1\nVmHWM:\t   10204 kB\nVmRSS:\t 5 kB\nRssAnon:\t     776 kB\nRssFile:\t   13598 kB\nRssShmem:\t 9 kB\n")
-        (two "VmHWM:\t 1 kB\nRssFile:\t 2 kB\n")
-        (twice "VmHWM:\t 1 kB\nVmHWM:\t 2 kB\nRssAnon:\t 3 kB\n")
-        (bad "VmHWM:\t 1 kB\nRssAnon:\t kB\nRssFile:\t 2 kB\n"))
-    (check (fx= (l-status (place end ok) (len ok) out 24) 3) "status fields")
-    (check (equal (ffi-read-str out 24) (le64 (list 10204 776 13598))) "status values")
-    (check (fx= (l-status (place end two) (len two) out 24) 2) "a missing status field")
-    (check (fx= (l-status (place end bad) (len bad) out 24) -1) "a status field without a number")
-    (check (fx= (l-status (place end twice) (len twice) out 24) 2) "a status field that is there twice")
-    (check (fx= (l-status (place end "RssFile:") 8 out 24) -1) "a cut status text")
-    (check (and (fx= (l-status (place end "VmHWM: 5") 8 out 24) 1) (= (ffi-read-i64 out 0) 5)) "a status text without a last newline")
-    (let ((v (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 129) (bytes-byte 254) (bytes-byte 255))))
-      (check (fx= (l-resident (place end v) 5) 3) "resident pages"))
-    (check (equal (cat (h/fmt-ms 1234567) " " (h/fmt-ms 499) " " (h/fmt-f64 "%.4f" 0.992)) "1.235 0.000 0.9920") "number format")))
+  (check-status end out
+    "Name:\tVmHWM: 1\nVmHWM:\t   10204 kB\nVmRSS:\t 5 kB\nRssAnon:\t     776 kB\nRssFile:\t   13598 kB\nRssShmem:\t 9 kB\n"
+    3 "status fields")
+  (check (equal (ffi-read-str out 24) (le64 (list 10204 776 13598))) "status values")
+  (check-status end out "VmHWM:\t 1 kB\nRssFile:\t 2 kB\n" 2 "a missing status field")
+  (check-status end out "VmHWM:\t 1 kB\nRssAnon:\t kB\nRssFile:\t 2 kB\n" -1 "a status field without a number")
+  (check-status end out "VmHWM:\t 1 kB\nVmHWM:\t 2 kB\nRssAnon:\t 3 kB\n" 2 "a status field that is there twice")
+  (check-status end out "RssFile:" -1 "a cut status text")
+  (check-status end out "VmHWM: 5" 1 "a status text without a last newline")
+  (check (= (ffi-read-i64 out 0) 5) "a status text without a last newline")
+  (let ((v (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 129) (bytes-byte 254) (bytes-byte 255))))
+    (check (fx= (l-resident (place end v) 5) 3) "resident pages"))
+  (check (equal (cat (h/fmt-ms 1234567) " " (h/fmt-ms 499) " " (h/fmt-f64 "%.4f" 0.992)) "1.235 0.000 0.9920") "number format"))
 
 ;; Entry: exits 0 if every leaf agrees with its model.
 (def main () -> i64 (!io !ffi)

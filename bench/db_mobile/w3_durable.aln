@@ -266,38 +266,53 @@
   (replied b "adm_db_maintain_checkpoint reply")
   (alien-close db))
 
+;; Time open and the first lookup, then validate its reply outside the timer.
+(def- alien-first-read ((shell int) (b Bufs) (opts int)) -> (values int i64) (!io !ffi)
+  (let* ((start (now-ns)) (db (alien-reopen shell b opts)) (_ok (alien-last db b))
+         (elapsed (fx- (now-ns) start)))
+    (alien-last-ok b)
+    (values db elapsed)))
+
 ;; Times a reopen with one read, for both checksum modes, then the first commit after another reopen. The request of that
 ;; commit is encoded before the clock starts, as SQLite's statement is prepared and bound.
 (def- alien-reopens ((shell int) (b Bufs)) -> Reopen (!io !ffi !fs-ro !try)
-  (let* ((lazy (reopen-opts 2)) (full (reopen-opts 1))
-         (t0 (now-ns)) (db (alien-reopen shell b lazy)) (_ok (alien-last db b)) (open-ns (fx- (now-ns) t0)))
-    (alien-last-ok b)
-    (let ((hash (ffi-ptr-add (Bufs-hash b) 16)))
+  (let ((lazy (reopen-opts 2)) (full (reopen-opts 1)) (hash (ffi-ptr-add (Bufs-hash b) 16)))
+    (bind (db open-ns) (alien-first-read shell b lazy)
       (alien-digest db b 1 hash)
       (alien-close db)
-      (let* ((t1 (now-ns)) (db (alien-reopen shell b full)) (_ok (alien-last db b)) (full-ns (fx- (now-ns) t1)))
-        (alien-last-ok b)
+      (bind (db full-ns) (alien-first-read shell b full)
         (alien-close db)
         (let* ((db (alien-reopen shell b lazy)) (n (encode-insert b (fx+ (all-rows) 1) 1 (mib 100)))
-               (t2 (now-ns)) (_ok (commit db b n)) (commit-ns (fx- (now-ns) t2)) (kb (vmhwm-kb)))
+               (commit-ns (timed-ns (commit db b n))) (kb (vmhwm-kb)))
           (replied b "adm_db_write_raw reopen first commit reply")
           (alien-close db)
           (c-free lazy) (c-free full)
           (make-Reopen open-ns full-ns commit-ns (ffi-read-u64 hash 0) kb))))))
 
+;; Time an operation inline so no callback allocation or dispatch falls inside the interval.
+(defmacro timed-ns (&rest body)
+  `(let ((start# (now-ns)))
+     ,@body
+     (fx- (now-ns) start#)))
+
+;; Collect the two measured digests after all timed stages finish.
+(def- measured-times ((b Bufs) (seed i64) (points i64) (ranges i64) (singles i64) (batch i64)) -> Times !ffi
+  (let ((hash (Bufs-hash b)))
+    (make-Times seed points ranges singles batch (ffi-read-u64 hash 0) (ffi-read-u64 hash 8))))
+
 ;; Runs the AlienDB Mobile side in dir and returns its JSON line.
 (def- run-alien ((dir str) (b Bufs)) -> str (!io !ffi !fs-ro !try)
   (let* ((shell (alien-create dir b)) (out (Bufs-out b)) (rng (ffi-ptr-add out 64)) (_rng (ffi-write-i32 rng 0 3735928559))
          (db (opened (db-open shell "w3_bench" 1 (cleared b) (ffi-ptr-add out 8) (ffi-ptr-add out 12)) b "adm_db_open"))
-         (t0 (now-ns)) (_seed (alien-seed db b 1)) (seed-ns (fx- (now-ns) t0))
+         (seed-ns (timed-ns (alien-seed db b 1)))
          (points-ns (loop-ns (alien-points db (Bufs-resp b) (resp-cap) (point-reads) (Bufs-points b) (Bufs-hash b)) "alien point read"))
-         (tr (now-ns)) (_ranges (alien-ranges db b rng 0 (ffi-ptr-add (Bufs-hash b) 8))) (ranges-ns (fx- (now-ns) tr))
-         (t1 (now-ns)) (_singles (alien-singles db b 0)) (singles-ns (fx- (now-ns) t1))
-         (t2 (now-ns)) (_batch (alien-insert db b (fx+ 1 (fx+ (seed-rows) (single-commits))) (batch-rows))) (batch-ns (fx- (now-ns) t2)))
+         (ranges-ns (timed-ns (alien-ranges db b rng 0 (ffi-ptr-add (Bufs-hash b) 8))))
+         (singles-ns (timed-ns (alien-singles db b 0)))
+         (batch-ns (timed-ns (alien-insert db b (fx+ 1 (fx+ (seed-rows) (single-commits))) (batch-rows)))))
     (alien-finish db b)
     (let ((r (alien-reopens shell b)))
       (adm-ok (shell-destroy shell) "adm_shell_destroy")
-      (report-alien (make-Times seed-ns points-ns ranges-ns singles-ns batch-ns (ffi-read-u64 (Bufs-hash b) 0) (ffi-read-u64 (Bufs-hash b) 8)) b r))))
+      (report (measured-times b seed-ns points-ns ranges-ns singles-ns batch-ns) b r t))))
 
 ;; ---- SQLite ----
 
@@ -397,17 +412,17 @@
   (let* ((path (cat dir "/sqlite_w3.db")) (db (sq-connect path b)))
     (sq-run db "CREATE TABLE items (id INTEGER PRIMARY KEY, val INTEGER NOT NULL, body TEXT NOT NULL);")
     (let* ((ins (sq-stmt db b (sql-insert)))
-           (t0 (now-ns)) (_seed (sq-seed db ins b 1)) (seed-ns (fx- (now-ns) t0))
+           (seed-ns (timed-ns (sq-seed db ins b 1)))
            (get (sq-stmt db b (sql-get)))
            (points-ns (loop-ns (sqlite-points get (point-reads) (Bufs-points b) (Bufs-hash b)) "sqlite point get"))
            (rng (sq-stmt db b "SELECT id, val, body FROM items WHERE id >= ? AND id <= ? ORDER BY id LIMIT 50;"))
            (ranges-ns (loop-ns (sqlite-ranges rng (range-scans) (Bufs-ranges b) (ffi-ptr-add (Bufs-hash b) 8)) "sqlite range scan"))
-           (t1 (now-ns)) (_singles (sq-singles db ins b 0)) (singles-ns (fx- (now-ns) t1))
-           (t2 (now-ns)) (_batch (sq-insert db ins b (fx+ 1 (fx+ (seed-rows) (single-commits))) (batch-rows))) (batch-ns (fx- (now-ns) t2)))
+           (singles-ns (timed-ns (sq-singles db ins b 0)))
+           (batch-ns (timed-ns (sq-insert db ins b (fx+ 1 (fx+ (seed-rows) (single-commits))) (batch-rows)))))
       (sq-drop db ins) (sq-drop db get) (sq-drop db rng)
       (sq-finish db b)
       (let ((r (sq-reopens path b)))
-        (report-sqlite (make-Times seed-ns points-ns ranges-ns singles-ns batch-ns (ffi-read-u64 (Bufs-hash b) 0) (ffi-read-u64 (Bufs-hash b) 8)) b r)))))
+        (report (measured-times b seed-ns points-ns ranges-ns singles-ns batch-ns) b r nil)))))
 
 ;; ---- Report ----
 
@@ -453,18 +468,17 @@
          ",\"batch1000_rows_s\":" (fixed (f64/ (f64 (batch-rows)) (f64/ batch-ms 1000.0)) 1)
          ",\"reopen_ms\":" (fixed (ms (Reopen-open r)) 3))))
 
-;; The members of both reports from the first commit after a reopen on.
-(def- tail-json ((t0 Times) (r Reopen)) -> str
-  (cat ",\"reopen_first_commit_ms\":" (fixed (ms (Reopen-commit r)) 3) ",\"reopen_ok\":true"
+;; Format the common fields and the engine-specific reopen fields in wire order.
+(def- report ((t0 Times) (b Bufs) (r Reopen) (alien bool)) -> str !ffi
+  (cat (if alien
+         (cat "{\"engine\":\"alien_db_mobile\",\"durability\":\"full\",\"read_api\":\"direct_r1\",\"mmap_enabled\":true,"
+              "\"seg_format\":2,\"reopen_verify_mode\":\"lazy_block\",")
+         "{\"engine\":\"sqlite3_wal_full\",\"durability\":\"full\",\"mmap_size\":67108864,")
+       (times-json t0 b r)
+       (if alien (cat ",\"reopen_full_verify_ms\":" (fixed (ms (Reopen-full r)) 3)) "")
+       ",\"reopen_first_commit_ms\":" (fixed (ms (Reopen-commit r)) 3) ",\"reopen_ok\":true"
        ",\"reopen_page_cache\":\"uncontrolled_warm\",\"reopen_digest\":\"" (str (Reopen-digest r)) "\",\"vmhwm_kb\":" (str (Reopen-vmhwm r))
        ",\"point_hash\":\"" (str (Times-point-hash t0)) "\",\"range_hash\":\"" (str (Times-range-hash t0)) "\"}"))
-
-(def- report-alien ((t0 Times) (b Bufs) (r Reopen)) -> str !ffi
-  (cat "{\"engine\":\"alien_db_mobile\",\"durability\":\"full\",\"read_api\":\"direct_r1\",\"mmap_enabled\":true,"
-       "\"seg_format\":2,\"reopen_verify_mode\":\"lazy_block\"," (times-json t0 b r)
-       ",\"reopen_full_verify_ms\":" (fixed (ms (Reopen-full r)) 3) (tail-json t0 r)))
-(def- report-sqlite ((t0 Times) (b Bufs) (r Reopen)) -> str !ffi
-  (cat "{\"engine\":\"sqlite3_wal_full\",\"durability\":\"full\",\"mmap_size\":67108864," (times-json t0 b r) (tail-json t0 r)))
 
 ;; ---- Self-test, for what equal digests of the two engines cannot show ----
 
@@ -534,24 +548,22 @@
     ((res/Ok s) (ffi-write-bytes (Bufs-resp b) (resp-cap) s))
     ((res/Err e) (error (pr/proto-err-msg e)))))
 
-;; A reply of n bytes must be refused after a change to any byte i...
-(def- refuses-damage ((b Bufs) (i i64) (n i64)) -> bool (!io !ffi)
-  (if (fx= i n) t
-    (let ((v (ffi-read-u8 (Bufs-resp b) i)))
-      (ffi-write-u8 (Bufs-resp b) i (fxxor v 1))
-      (check (not (good-reply? b n)) (cat "self-test: damaged ADMR byte " (str i)))
-      (ffi-write-u8 (Bufs-resp b) i v)
-      (refuses-damage b (fx+ i 1) n))))
+;; Reject each mutated byte and restore the fixture. Header mutations also carry a valid checksum.
+(def- refuse-mutations ((b Bufs) (offsets (list i64)) (n i64) (fix-crc bool)) -> bool (!io !ffi)
+  (if (null offsets)
+    t
+    (let* ((resp (Bufs-resp b)) (i (car offsets)) (orig (ffi-read-u8 resp i)) (crc-off (fx- n 4)))
+      (ffi-write-u8 resp i (fxxor orig 1))
+      (if fix-crc (ffi-write-i32 resp crc-off (crc32c resp crc-off)) nil)
+      (check (not (good-reply? b n))
+        (cat (if fix-crc "self-test: wrong ADMR header byte " "self-test: damaged ADMR byte ") (str i)))
+      (ffi-write-u8 resp i orig)
+      (if fix-crc (ffi-write-i32 resp crc-off (crc32c resp crc-off)) nil)
+      (refuse-mutations b (cdr offsets) n fix-crc))))
 
-;; A reply of n bytes must be refused after a change to the header byte i, also if its CRC32C is right.
-(def- refuses-header ((b Bufs) (i i64) (n i64)) -> bool (!io !ffi)
-  (let ((resp (Bufs-resp b)) (v (ffi-read-u8 (Bufs-resp b) i)))
-    (ffi-write-u8 resp i (fxxor v 1))
-    (ffi-write-i32 resp (fx- n 4) (crc32c resp (fx- n 4)))
-    (check (not (good-reply? b n)) (cat "self-test: wrong ADMR header byte " (str i)))
-    (ffi-write-u8 resp i v)
-    (ffi-write-i32 resp (fx- n 4) (crc32c resp (fx- n 4)))
-    t))
+;; Byte offsets from 0 through n - 1.
+(def- byte-offsets ((n i64) (out (list i64))) -> (list i64)
+  (if (fx= n 0) out (byte-offsets (fx- n 1) (cons (fx- n 1) out))))
 
 ;; What reply-len makes of the reported length n.
 (def- len-of ((b Bufs) (n i64)) -> i64 !ffi (ffi-write-i64 (Bufs-out b) 0 n) (reply-len b))
@@ -561,8 +573,8 @@
   (let ((n (put-reply b 1)))
     (check (not (good-reply? b n)) "self-test: ADMR status 1")
     (check (and (fx= (put-reply b 0) n) (good-reply? b n) (not (good-reply? b (fx- n 1))) (not (good-reply? b 0))) "self-test: ADMR length")
-    (refuses-damage b 0 n)
-    (refuses-header b 0 n) (refuses-header b 4 n) (refuses-header b 8 n) (refuses-header b 12 n)
+    (refuse-mutations b (byte-offsets n nil) n nil)
+    (refuse-mutations b '(0 4 8 12) n t)
     (check (and (good-reply? b n) (fx= (len-of b (resp-cap)) (resp-cap)) (fx= (len-of b (fx+ (resp-cap) 1)) -1) (fx= (len-of b -5) -1))
            "self-test: reply length")
     (check (fx= (ffi-read-i64 (cleared b) 0) 0) "self-test: cleared")))

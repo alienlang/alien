@@ -40,10 +40,9 @@
 (def- gen-search-rows ((vocab (vec str)) (i i64) (n i64) (rng i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
   (if (fx> i n)
     (reverse acc)
-    (let* ((pr (co/gen-doc vocab rng))
-           (sc (co/row-score i))
-           (r (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbText (car pr)) (dbt/DbInt sc)))))
-      (gen-search-rows vocab (fx+ i 1) n (cdr pr) (cons r acc)))))
+    (let* ((doc (gen-search-doc vocab (fx- i 1) rng))
+           (r (dbt/make-dbrow i (cdr (cdr doc)))))
+      (gen-search-rows vocab (fx+ i 1) n (car doc) (cons r acc)))))
 
 ;; Locate the single `ed-*` edition directory of database name inside `<dir>/AlienDB-Mobile-v1`.
 (def- find-ed-dir ((dir str) (name str)) -> (? str) (!io !exec)
@@ -64,6 +63,10 @@
                           (vec (val/col-limit-none) (val/col-limit-bytes 512) (val/col-limit-none))
                           (val/SyncLocal) nil 1)))
 
+;; Unwrap a successful encoding or report its stage-specific error.
+(defmacro must-encode (expr message)
+  `(match ,expr ((res/Ok bytes#) bytes#) ((res/Err _) (error ,message))))
+
 ;; Populate the `r2search` edition on disk with paired ADRS v2 rows + ADMF search + ADMD del segments + manifest.1.
 (def- populate-search-edition ((dir str) (nrows i64)) -> bool (!io !fs !fs-ro !exec)
   (let ((ed-dir (find-ed-dir dir "r2search")))
@@ -78,7 +81,7 @@
              (gen-se (car (sg/manifest-segs m0)))
              (vocab (co/build-vocab))
              (mt (search-bench-table))
-             (adsc (match (cd/adsc-encode 1 (list mt)) ((res/Ok b) b) ((res/Err _) (error "adsc-encode"))))
+             (adsc (must-encode (cd/adsc-encode 1 (list mt)) "adsc-encode"))
              (sd (srch/make-searchdef 1 1 (vec (srch/make-fieldspec 1 1.0)) (srch/make-staticrankspec t 2 t)))
              ;; 1. Build ADMF v1 + ADMD v1 via search-bulk-load-stream (zero intermediate full-corpus vec).
              (idx (match (srch/search-bulk-load-stream sd nrows (co/doc-seed)
@@ -87,21 +90,17 @@
                     ((res/Ok ix) ix)
                     ((res/Err e) (error (cat "search-bulk-load-stream: " (srch/search-err-msg e))))))
              (sg0 (car (srch/search-index-segs idx)))
-             (admf (match (sseg/search-seg-encode sd sg0) ((res/Ok b) b) ((res/Err _) (error "admf encode"))))
-             (admd (match (sseg/search-del-encode sd sg0) ((res/Ok b) b) ((res/Err _) (error "admd encode"))))
-             (s-admf (match (sseg/search-seg-wrap-adms fp sver 1 1 1 1 admf)
-                       ((res/Ok b) b) ((res/Err _) (error "wrap admf"))))
-             (s-admd (match (sseg/search-del-wrap-adms fp sver 1 1 1 1 admd)
-                       ((res/Ok b) b) ((res/Err _) (error "wrap admd"))))
+             (admf (must-encode (sseg/search-seg-encode sd sg0) "admf encode"))
+             (admd (must-encode (sseg/search-del-encode sd sg0) "admd encode"))
+             (s-admf (must-encode (sseg/search-seg-wrap-adms fp sver 1 1 1 1 admf) "wrap admf"))
+             (s-admd (must-encode (sseg/search-del-wrap-adms fp sver 1 1 1 1 admd) "wrap admd"))
              ;; 2. Build ADMS v2 + ADRS v2 row segment for the exact same nrows rows (lazy-block row reopen).
              (rows (gen-search-rows vocab 1 nrows (co/doc-seed) nil))
-             (adrs (match (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows)))
-                     ((res/Ok b) b) ((res/Err _) (error "row-seg-encode-v2"))))
-             (s-rows (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp sver 0 0 1 (len adrs) 1) adrs)
-                       ((res/Ok b) b) ((res/Err _) (error "wrap adrs v2"))))
+             (adrs (must-encode (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows))) "row-seg-encode-v2"))
+             (s-rows (must-encode (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp sver 0 0 1 (len adrs) 1) adrs) "wrap adrs v2"))
              ;; 3. Build clean log-2.adml (first_lsn=2 above cut=1) and manifest.1 (gen=2, ADMN-FEAT-ADMS-V2).
              (salt2 "87654321")
-             (log2 (match (lg/adml-header-encode 2 salt2 2) ((res/Ok b) b) ((res/Err _) (error "log2 header"))))
+             (log2 (must-encode (lg/adml-header-encode 2 salt2 2) "log2 header"))
              (se-rows (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" (len s-rows)
                                         (bytes-u32-at s-rows (fx- (len s-rows) 4)) 1 0 0))
              (se-admf (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-1.adms" (len s-admf)
@@ -148,38 +147,35 @@
                      (m1 (put m0 "mincore_res" (if (equal evict "1") 0 -1)))
                      (msegs (j/jget-int m1 "mapped_segs" 0)))
                 (cond
-                  ((and (or (equal arm "alien_mmap_on") (equal arm "alien_v1_mmap_random")
-                            (equal arm "alien_v1_mmap_normal") (equal arm "alien_v2_full_mmap_on")
-                            (equal arm "alien_v2_lazy_mmap_on"))
-                        (fx< msegs min-mapped))
+                  ((and (fx> min-mapped 0) (fx< msegs min-mapped))
                    (progn (print-err (cat "[FAIL] " arm " reported mapped_segs=" (str msegs)
                                           " < " (str min-mapped))) nil))
                   ((and (equal arm "alien_mmap_off") (not (fx= msegs 0)))
                    (progn (print-err "[FAIL] alien_mmap_off reported mapped_segs != 0") nil))
                   (t m1))))))))))
 
-;; Execute one rotated round of all arms in (arms, mms), appending results into res-map.
+;; Execute one rotated round of all arms in arms, appending results into res-map.
 (def- run-arm-round ((exe str) (mode str) (dir str) (rows str) (evict str)
-                     (arms (vec str)) (mms (vec i64)) (k i64) (rot i64) (j i64) (res-map any)) -> any (!io !exec)
+                     (arms (vec (pair str i64))) (k i64) (rot i64) (j i64) (res-map any)) -> any (!io !exec)
   (if (fx>= j k)
     res-map
     (let* ((idx (fxmod (fx+ rot j) k))
-           (arm (vec-ref arms idx))
-           (mm (vec-ref mms idx))
-           (m1 (run-one-arm exe mode dir rows arm evict mm)))
+           (spec (vec-ref arms idx))
+           (arm (car spec))
+           (m1 (run-one-arm exe mode dir rows arm evict (cdr spec))))
       (if (null m1)
         nil
         (let ((prev (if (has res-map arm) (get res-map arm) nil)))
-          (run-arm-round exe mode dir rows evict arms mms k rot (fx+ j 1)
+          (run-arm-round exe mode dir rows evict arms k rot (fx+ j 1)
                          (put res-map arm (cons m1 prev))))))))
 
-;; Run N interleaved rotated rounds over all arms in (arms, mms), returning map[arm -> list of N trial maps].
+;; Run N interleaved rotated rounds over all arms in arms, returning map[arm -> list of N trial maps].
 (def- run-arms-interleaved ((exe str) (mode str) (dir str) (rows str) (evict str)
-                            (arms (vec str)) (mms (vec i64)) (i i64) (n i64) (res-map any)) -> any (!io !exec)
+                            (arms (vec (pair str i64))) (i i64) (n i64) (res-map any)) -> any (!io !exec)
   (if (fx>= i n)
     res-map
-    (let ((rm1 (run-arm-round exe mode dir rows evict arms mms (vec-len arms) i 0 res-map)))
-      (if (null rm1) nil (run-arms-interleaved exe mode dir rows evict arms mms (fx+ i 1) n rm1)))))
+    (let ((rm1 (run-arm-round exe mode dir rows evict arms (vec-len arms) i 0 res-map)))
+      (if (null rm1) nil (run-arms-interleaved exe mode dir rows evict arms (fx+ i 1) n rm1)))))
 
 ;; Verify every trial map in xs has non-empty field k equal to exp (100% tail-recursive).
 (def- all-field-match-p ((xs (list any)) (k str) (exp str)) -> bool
@@ -194,51 +190,46 @@
     (reverse acc)
     (col-f64 (cdr ms) k (cons (j/jget-f64 (car ms) k 0.0) acc))))
 
-;; Summarize N trial maps into one median JSON object map.
-(def- summarize-trials ((ms (list any))) -> any
+;; Add medians for fields present in the first trial, plus required fields with their existing zero default.
+(def- median-fields ((ms (list any)) (keys (list str)) (optional bool) (integral bool) (out (map str any)))
+    -> (map str any)
+  (if (null keys)
+    out
+    (let* ((key (car keys))
+           (next (if (and optional (not (has (car ms) key)))
+                   out
+                   (let ((m (median-f64 (col-f64 ms key nil))))
+                     (put out key (if integral (int m) m))))))
+      (median-fields ms (cdr keys) optional integral next))))
+
+;; Summarize trial medians, preserving the first trial's metadata.
+(def- summarize-trials ((ms (list any))) -> (map str any)
   (let* ((m0 (car ms))
-         (o (put (map) "open_ms" (median-f64 (col-f64 ms "open_ms" nil))))
-         (o (put o "q1_ms" (median-f64 (col-f64 ms "q1_ms" nil))))
-         (o (put o "open_plus_q1_ms" (median-f64 (col-f64 ms "open_plus_q1_ms" nil))))
-         (o (put o "q100_ms" (median-f64 (col-f64 ms "q100_ms" nil))))
-         (o (if (has m0 "q100_warm_ms")
-              (put o "q100_warm_ms" (median-f64 (col-f64 ms "q100_warm_ms" nil)))
-              o))
-         (o (if (has m0 "open_plus_q1_plus_q100_ms")
-              (put o "open_plus_q1_plus_q100_ms" (median-f64 (col-f64 ms "open_plus_q1_plus_q100_ms" nil)))
-              o))
-         (o (if (has m0 "prepare_ms")
-              (put o "prepare_ms" (median-f64 (col-f64 ms "prepare_ms" nil)))
-              o))
-         (o (if (has m0 "open_minflt")
-              (put o "open_minflt" (int (median-f64 (col-f64 ms "open_minflt" nil))))
-              o))
-         (o (if (has m0 "open_majflt")
-              (put o "open_majflt" (int (median-f64 (col-f64 ms "open_majflt" nil))))
-              o))
-         (o (if (has m0 "q1_minflt")
-              (put o "q1_minflt" (int (median-f64 (col-f64 ms "q1_minflt" nil))))
-              o))
-         (o (if (has m0 "q100_minflt")
-              (put o "q100_minflt" (int (median-f64 (col-f64 ms "q100_minflt" nil))))
-              o))
-         (o (put o "open_hwm_kib" (int (median-f64 (col-f64 ms "open_hwm_kib" nil)))))
-         (o (put o "open_anon_kib" (int (median-f64 (col-f64 ms "open_anon_kib" nil)))))
-         (o (put o "open_file_kib" (int (median-f64 (col-f64 ms "open_file_kib" nil)))))
-         (o (put o "q1_hwm_kib" (int (median-f64 (col-f64 ms "q1_hwm_kib" nil)))))
-         (o (put o "q1_anon_kib" (int (median-f64 (col-f64 ms "q1_anon_kib" nil)))))
-         (o (put o "q1_file_kib" (int (median-f64 (col-f64 ms "q1_file_kib" nil)))))
-         (o (put o "q100_hwm_kib" (int (median-f64 (col-f64 ms "q100_hwm_kib" nil)))))
-         (o (put o "q100_anon_kib" (int (median-f64 (col-f64 ms "q100_anon_kib" nil)))))
-         (o (put o "q100_file_kib" (int (median-f64 (col-f64 ms "q100_file_kib" nil)))))
-         (o (put o "mapped_segs" (j/jget-int m0 "mapped_segs" 0)))
-         (o (if (has m0 "sqlite_mmap_bytes")
-              (put o "sqlite_mmap_bytes" (j/jget-int m0 "sqlite_mmap_bytes" 0))
-              o))
-         (o (put o "mincore_res" (j/jget-int m0 "mincore_res" -1)))
-         (o (put o "q1_parity_hash" (j/jget-str m0 "q1_parity_hash" "")))
-         (o (put o "parity_hash" (j/jget-str m0 "parity_hash" ""))))
-    o))
+         (timings (median-fields ms '("open_ms" "q1_ms" "open_plus_q1_ms" "q100_ms") nil nil (map)))
+         (warm (median-fields ms '("q100_warm_ms" "open_plus_q1_plus_q100_ms" "prepare_ms") t nil timings))
+         (faults (median-fields ms '("open_minflt" "open_majflt" "q1_minflt" "q100_minflt") t t warm))
+         (mem (median-fields ms '("open_hwm_kib" "open_anon_kib" "open_file_kib"
+                                  "q1_hwm_kib" "q1_anon_kib" "q1_file_kib"
+                                  "q100_hwm_kib" "q100_anon_kib" "q100_file_kib") nil t faults))
+         (meta (put mem "mapped_segs" (j/jget-int m0 "mapped_segs" 0)))
+         (meta (if (has m0 "sqlite_mmap_bytes") (put meta "sqlite_mmap_bytes" (j/jget-int m0 "sqlite_mmap_bytes" 0)) meta)))
+    (put (put (put meta "mincore_res" (j/jget-int m0 "mincore_res" -1))
+              "q1_parity_hash" (j/jget-str m0 "q1_parity_hash" ""))
+         "parity_hash" (j/jget-str m0 "parity_hash" ""))))
+
+;; Require a nonempty hash that agrees in every trial of each arm.
+(def- all-arms-match-p ((rm (map str any)) (arms (vec (pair str i64))) (i i64) (key str) (hash str)) -> bool
+  (and (not (equal hash ""))
+       (or (fx>= i (vec-len arms))
+           (and (all-field-match-p (get rm (car (vec-ref arms i))) key hash)
+                (all-arms-match-p rm arms (fx+ i 1) key hash)))))
+
+;; Add the summaries under their arm names.
+(def- summarize-arms ((rm (map str any)) (arms (vec (pair str i64))) (i i64) (out (map str any))) -> (map str any)
+  (if (fx>= i (vec-len arms))
+    out
+    (let ((arm (car (vec-ref arms i))))
+      (summarize-arms rm arms (fx+ i 1) (put out arm (summarize-trials (get rm arm)))))))
 
 ;; Parity hashes "<first query> <100 queries>" of each corpus size, frozen so that a change of the shared corpus, the queries
 ;; or the hash cannot pass by changing all arms alike. "" where none is recorded.
@@ -260,9 +251,9 @@
 ;; Run all 4 arms interleaved for one scenario and verify exact FNV-1a parity hash on BOTH q1 and q100 across all 4 arms.
 (def- run-scenario ((exe str) (mode str) (dir str) (rows str) (evict str) (trials i64)
                     (sq-arm0 str) (sq-arm1 str) (min-mapped i64) (note str)) -> any (!io !exec)
-  (let* ((arms (vec "alien_mmap_on" "alien_mmap_off" sq-arm0 sq-arm1))
-         (mms (vec min-mapped 0 0 0))
-         (rm (run-arms-interleaved exe mode dir rows evict arms mms 0 trials (map))))
+  (let* ((arms (vec (cons "alien_mmap_on" min-mapped) (cons "alien_mmap_off" 0)
+                    (cons sq-arm0 0) (cons sq-arm1 0)))
+         (rm (run-arms-interleaved exe mode dir rows evict arms 0 trials (map))))
     (if (null rm)
       nil
       (let* ((a1 (get rm "alien_mmap_on"))
@@ -272,22 +263,14 @@
              (h1 (j/jget-str (car a1) "parity_hash" ""))
              (q1h (j/jget-str (car a1) "q1_parity_hash" "")))
         (cond
-          ((not (and (not (equal q1h ""))
-                     (all-field-match-p a1 "q1_parity_hash" q1h)
-                     (all-field-match-p a2 "q1_parity_hash" q1h)
-                     (all-field-match-p a3 "q1_parity_hash" q1h)
-                     (all-field-match-p a4 "q1_parity_hash" q1h)))
+          ((not (all-arms-match-p rm arms 0 "q1_parity_hash" q1h))
            (progn
              (print-err (cat "[FAIL] q1 parity mismatch: on=" q1h
                              " off=" (j/jget-str (car a2) "q1_parity_hash" "")
                              " sq0=" (j/jget-str (car a3) "q1_parity_hash" "")
                              " sq512=" (j/jget-str (car a4) "q1_parity_hash" "")))
              nil))
-          ((not (and (not (equal h1 ""))
-                     (all-field-match-p a1 "parity_hash" h1)
-                     (all-field-match-p a2 "parity_hash" h1)
-                     (all-field-match-p a3 "parity_hash" h1)
-                     (all-field-match-p a4 "parity_hash" h1)))
+          ((not (all-arms-match-p rm arms 0 "parity_hash" h1))
            (progn
              (print-err (cat "[FAIL] parity mismatch: on=" h1
                              " off=" (j/jget-str (car a2) "parity_hash" "")
@@ -296,46 +279,33 @@
              nil))
           ((not (frozen-ok-p mode rows q1h h1)) nil)
           (t
-           (let* ((o (put (map) "q1_parity_hash" q1h))
-                  (o (put o "parity_hash" h1))
-                  (o (if (equal note "") o (put o "ranking_note" note)))
-                  (o (put o "alien_mmap_on" (summarize-trials a1)))
-                  (o (put o "alien_mmap_off" (summarize-trials a2)))
-                  (o (put o sq-arm0 (summarize-trials a3)))
-                  (o (put o sq-arm1 (summarize-trials a4))))
-             o)))))))
+           (let ((meta (map "q1_parity_hash" q1h "parity_hash" h1)))
+             (summarize-arms rm arms 0 (if (equal note "") meta (put meta "ranking_note" note))))))))))
 
 ;; Run all 6 matched R2 Phase 2 ADMS v2 arms interleaved (v1_random, v1_normal, v2_full, v2_lazy, sqlite3_0, sqlite3_512m)
 ;; and enforce the frozen FNV-1a parity hash + same-run warm lazy timing gates (gated).
 (def- run-rows-v2-scenario ((exe str) (dir str) (rows str) (evict str) (trials i64) (gated bool)) -> any (!io !exec)
-  (let* ((arms (vec "alien_v1_mmap_random" "alien_v1_mmap_normal" "alien_v2_full_mmap_on"
-                    "alien_v2_lazy_mmap_on" "sqlite3_mmap_0" "sqlite3_mmap_512m"))
-         (mms (vec 1 1 1 1 0 0))
-         (rm (run-arms-interleaved exe "run" dir rows evict arms mms 0 trials (map))))
+  (let* ((arms (vec (cons "alien_v1_mmap_random" 1) (cons "alien_v1_mmap_normal" 1)
+                    (cons "alien_v2_full_mmap_on" 1) (cons "alien_v2_lazy_mmap_on" 1)
+                    (cons "sqlite3_mmap_0" 0) (cons "sqlite3_mmap_512m" 0)))
+         (rm (run-arms-interleaved exe "run" dir rows evict arms 0 trials (map))))
     (if (null rm)
       nil
       (let* ((a1 (get rm "alien_v1_mmap_random"))
-             (a2 (get rm "alien_v1_mmap_normal"))
-             (a3 (get rm "alien_v2_full_mmap_on"))
-             (a4 (get rm "alien_v2_lazy_mmap_on"))
-             (a5 (get rm "sqlite3_mmap_0"))
-             (a6 (get rm "sqlite3_mmap_512m"))
              (h1 (j/jget-str (car a1) "parity_hash" ""))
              (q1h (j/jget-str (car a1) "q1_parity_hash" ""))
              (frozen-ok (frozen-ok-p "run" rows q1h h1)))
         (cond
           ((not frozen-ok) nil)
-          ((not (and (not (equal q1h "")) (not (equal h1 ""))
-                     (all-field-match-p a1 "parity_hash" h1) (all-field-match-p a2 "parity_hash" h1)
-                     (all-field-match-p a3 "parity_hash" h1) (all-field-match-p a4 "parity_hash" h1)
-                     (all-field-match-p a5 "parity_hash" h1) (all-field-match-p a6 "parity_hash" h1)
-                     (all-field-match-p a1 "q1_parity_hash" q1h) (all-field-match-p a2 "q1_parity_hash" q1h)
-                     (all-field-match-p a3 "q1_parity_hash" q1h) (all-field-match-p a4 "q1_parity_hash" q1h)
-                     (all-field-match-p a5 "q1_parity_hash" q1h) (all-field-match-p a6 "q1_parity_hash" q1h)))
+          ((not (and (all-arms-match-p rm arms 0 "parity_hash" h1)
+                     (all-arms-match-p rm arms 0 "q1_parity_hash" q1h)))
            (progn (print-err (cat "[FAIL] 6-arm v2 parity mismatch! h1=" h1)) nil))
           (t
-           (let* ((s1 (summarize-trials a1)) (s2 (summarize-trials a2)) (s3 (summarize-trials a3))
-                  (s4 (summarize-trials a4)) (s5 (summarize-trials a5)) (s6 (summarize-trials a6))
+           (let* ((summary (summarize-arms rm arms 0 (map "q1_parity_hash" q1h "parity_hash" h1
+                                                        "frozen_parity_hash_verified" frozen-ok)))
+                  (s2 (get summary "alien_v1_mmap_normal"))
+                  (s3 (get summary "alien_v2_full_mmap_on"))
+                  (s4 (get summary "alien_v2_lazy_mmap_on"))
                   (v1-oq1 (j/jget-f64 s2 "open_plus_q1_ms" 0.0))
                   (v2-oq1 (j/jget-f64 s4 "open_plus_q1_ms" 0.0))
                   (v2-q100 (j/jget-f64 s4 "q100_ms" 0.0))
@@ -357,16 +327,7 @@
                                  " v1_oq1=" (str v1-oq1) " v2_q100=" (str v2-q100)
                                  " v2_q100_warm=" (str v2-q100w) " v2_tot=" (str v2-tot) " v1_tot=" (str v1-tot)))
                  nil))
-               (t (let* ((o (put (map) "q1_parity_hash" q1h))
-                      (o (put o "parity_hash" h1))
-                      (o (put o "frozen_parity_hash_verified" frozen-ok))
-                      (o (put o "alien_v1_mmap_random" s1))
-                      (o (put o "alien_v1_mmap_normal" s2))
-                      (o (put o "alien_v2_full_mmap_on" s3))
-                      (o (put o "alien_v2_lazy_mmap_on" s4))
-                      (o (put o "sqlite3_mmap_0" s5))
-                      (o (put o "sqlite3_mmap_512m" s6)))
-                 o))))))))))
+               (t summary)))))))))
 
 ;; SHA-256 digests "<rows> <documents and queries>" of r2_corpus.aln per size, from the C generator that it replaced; "" where
 ;; none is recorded. The result hashes see only 100 rows and the ids of documents.
@@ -407,39 +368,35 @@
        (fails-with-p exe bad rows "alien_v2_full_mmap_on" "alien_v2_full_mmap_on: open failed")
        (fails-with-p exe bad rows "alien_v2_lazy_mmap_on" "alien_v2_lazy_mmap_on: query ")))
 
-;; Results of the 8 scenarios on databases ds (small rows), db (large rows) and dq (documents) with the given sizes, or nil
-;; at the first failure.
-(def- run-scenarios ((exe-core str) (exe-srch str) (ds str) (db str) (dq str) (small str) (large str) (trials i64) (gated bool))
-    -> (? (vec any)) (!io !exec)
-  (let* ((sq0 "sqlite3_mmap_0") (sq512 "sqlite3_mmap_512m") (ft0 "sqlite3_fts5_mmap_0") (ft512 "sqlite3_fts5_mmap_512m")
-         (snote "alien uses precomputed static-rank ADMF segment; sqlite3_fts5 joins docs and sorts by score DESC")
-         (r1 (run-scenario exe-core "run" ds small "0" trials sq0 sq512 1 ""))
-         (r2 (if (null r1) nil (run-scenario exe-core "run" ds small "1" trials sq0 sq512 1 "")))
-         (r3 (if (null r2) nil (run-scenario exe-core "run" db large "0" trials sq0 sq512 1 "")))
-         (r4 (if (null r3) nil (run-scenario exe-core "run" db large "1" trials sq0 sq512 1 "")))
-         (r5 (if (null r4) nil (run-rows-v2-scenario exe-core db large "0" trials gated)))
-         (r6 (if (null r5) nil (run-rows-v2-scenario exe-core db large "1" trials gated)))
-         (r7 (if (null r6) nil (run-scenario exe-srch "run-search" dq large "0" trials ft0 ft512 2 snote)))
-         (r8 (if (null r7) nil (run-scenario exe-srch "run-search" dq large "1" trials ft0 ft512 2 snote))))
-    (if (null r8) nil (vec r1 r2 r3 r4 r5 r6 r7 r8))))
+;; A workload and the two result keys for its warm and evicted arms.
+(struct Scenario (kind str) (dir str) (rows str) (warm str) (evicted str))
 
-;; Write the results of a full run to out-path.
-(def- write-results ((rs (vec any)) (trials i64) (out-path str)) -> i64 (!io !fs)
-  (let* ((o (put (map) "schema" "r2_mmap_reopen_v3"))
-         (o (put o "workload" "row_v1_v2_and_search_readonly_reopen"))
-         (o (put o "trials_per_arm" trials))
-         (o (put o "interleaved" t))
-         (o (put o "rows_10k_warm" (at rs 0)))
-         (o (put o "rows_10k_evicted" (at rs 1)))
-         (o (put o "rows_100k_warm" (at rs 2)))
-         (o (put o "rows_100k_evicted" (at rs 3)))
-         (o (put o "rows_100k_warm_v2" (at rs 4)))
-         (o (put o "rows_100k_evicted_v2" (at rs 5)))
-         (o (put o "search_100k_warm" (at rs 6)))
-         (o (put o "search_100k_evicted" (at rs 7))))
-    (write-file out-path (cat (j/encode-pretty o) "\n"))
-    (print (cat "[PASS] wrote " out-path))
-    0))
+;; Select the same reopen paths for both cache states.
+(def- run-cache-state ((spec Scenario) (core str) (search str) (evict str) (trials i64) (gated bool)) -> any (!io !exec)
+  (let ((dir (Scenario-dir spec)) (rows (Scenario-rows spec)))
+    (cond
+      ((equal (Scenario-kind spec) "v2") (run-rows-v2-scenario core dir rows evict trials gated))
+      ((equal (Scenario-kind spec) "search") (run-scenario search "run-search" dir rows evict trials "sqlite3_fts5_mmap_0" "sqlite3_fts5_mmap_512m" 2
+                  "alien uses precomputed static-rank ADMF segment; sqlite3_fts5 joins docs and sorts by score DESC"))
+      (t (run-scenario core "run" dir rows evict trials "sqlite3_mmap_0" "sqlite3_mmap_512m" 1 "")))))
+
+;; Run each warm/evicted pair in order and stop on the first failure.
+(def- run-scenarios ((specs (list Scenario)) (core str) (search str) (trials i64) (gated bool) (out (map str any)))
+    -> (? (map str any)) (!io !exec)
+  (if (null specs)
+    out
+    (let* ((spec (car specs)) (warm (run-cache-state spec core search "0" trials gated))
+           (evicted (if (null warm) nil (run-cache-state spec core search "1" trials gated))))
+      (if (null evicted)
+        nil
+        (run-scenarios (cdr specs) core search trials gated
+          (put (put out (Scenario-warm spec) warm) (Scenario-evicted spec) evicted))))))
+
+;; Write the completed report to out-path.
+(def- write-results ((results (map str any)) (out-path str)) -> i64 (!io !fs)
+  (write-file out-path (cat (j/encode-pretty results) "\n"))
+  (print (cat "[PASS] wrote " out-path))
+  0)
 
 ;; Build a database directory: run exe in mode for rows rows.
 (def- build-dir ((exe str) (mode str) (dir str) (rows str)) -> bool (!io !fs !exec)
@@ -464,11 +421,17 @@
                   (build-dir exe-srch "build-search" dq large)
                   (populate-search-edition dq (int large))))
       1
-      (let ((rs (run-scenarios exe-core exe-srch ds db dq small large trials (not quick))))
+      (let* ((specs (list (make-Scenario "v1" ds small "rows_10k_warm" "rows_10k_evicted")
+                         (make-Scenario "v1" db large "rows_100k_warm" "rows_100k_evicted")
+                         (make-Scenario "v2" db large "rows_100k_warm_v2" "rows_100k_evicted_v2")
+                         (make-Scenario "search" dq large "search_100k_warm" "search_100k_evicted")))
+             (rs (run-scenarios specs exe-core exe-srch trials (not quick)
+                   (map "schema" "r2_mmap_reopen_v3" "workload" "row_v1_v2_and_search_readonly_reopen"
+                        "trials_per_arm" trials "interleaved" t))))
         (cond
           ((null rs) 1)
           (quick (print "[PASS] run_r2_bench --quick: all arms agree") 0)
-          (t (write-results rs trials out-path)))))))
+          (t (write-results rs out-path)))))))
 
 ;; Command-line options.
 (def- bench-options ()

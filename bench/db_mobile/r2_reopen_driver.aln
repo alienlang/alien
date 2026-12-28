@@ -18,6 +18,7 @@
 (import r2_host :as h)
 (import r2_corpus :as co)
 (import r2_wire :as w)
+(import macros :only (when))
 
 (extern-c c-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
 (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
@@ -219,11 +220,16 @@
 (def- verify-full () -> i64 (a/const-of "ADM_OPEN_VERIFY_FULL"))
 (def- verify-lazy () -> i64 (a/const-of "ADM_OPEN_VERIFY_LAZY_BLOCK"))
 
-;; A shell for a read-only run, which must not touch the database: durability class none, mmap on or off.
-(def- run-shell ((dir str) (mmap bool)) -> int (!io !ffi)
+;; Open a shell for a run or build, and set its requested durability class.
+(def- bench-shell ((dir str) (class i64) (message str)) -> int (!io !ffi)
   (let ((sh (h/open-shell dir)))
-    (h/need (not (= sh 0)) 1 "adm_shell_create_direct failed")
-    (h/set-class! sh (a/const-of "ADM_DUR_CLASS_NONE"))
+    (h/need (not (= sh 0)) 1 message)
+    (h/set-class! sh class)
+    sh))
+
+;; Set mmap policy without touching the database.
+(def- run-shell ((dir str) (mmap bool)) -> int (!io !ffi)
+  (let ((sh (bench-shell dir (a/const-of "ADM_DUR_CLASS_NONE") "adm_shell_create_direct failed")))
     (h/need (fx= (c-set-mmap sh mmap) 0) 1 "adm_shell_set_mmap_enabled failed")
     sh))
 
@@ -231,39 +237,28 @@
 (def- open-db ((sh int) (name int) (opts int) (st int) (slot int)) -> i64 !ffi
   (c-open2 sh name opts slot (+ st 88) (+ st 92)))
 
-;; Run one row arm of the engine.
-(def- run-engine-rows ((dir str) (nrows i64) (name str) (arm str) (mmap bool) (verify i64) (random bool)) -> i64
-    (!io !fs !ffi)
-  (if random (c-setenv "ADM_BENCH_MADV_RANDOM" "1" 1) (c-unsetenv "ADM_BENCH_MADV_RANDOM"))
+;; Open an engine arm and sample at the same boundaries for both query workloads.
+(def- run-engine ((dir str) (nrows i64) (name str) (arm str) (mmap bool) (verify i64) (random bool) (rows bool))
+    -> i64 (!io !fs !ffi)
+  (when rows
+    (if random (c-setenv "ADM_BENCH_MADV_RANDOM" "1" 1) (c-unsetenv "ADM_BENCH_MADV_RANDOM")))
   (let* ((sh (run-shell dir mmap))
-         (opts (open-opts 0 (if mmap (h/OPEN-MMAP) (h/OPEN-HEAP)) "" verify 0))
-         (st (new-state)) (buf (h/mem 1024)) (scratch (h/mem (h/sample-bytes))) (cname (h/cstr name)) (slot (clear-slot! st))
-         (_f0 (h/faults! scratch (+ st (st-faults 0))))
-         (t0 (h/now-ns! st))
+         (opts (open-opts 0 (if mmap (h/OPEN-MMAP) (h/OPEN-HEAP)) (if rows "" (w/search-defs)) verify 0))
+         (qs (if rows 0 (load-queries dir)))
+         (st (new-state)) (buf (h/mem (if rows 1024 65536))) (scratch (h/mem (h/sample-bytes)))
+         (cname (h/cstr name)) (slot (clear-slot! st))
+         (_before (if rows (h/faults! scratch (+ st (st-faults 0))) nil))
+         (start (h/now-ns! st))
          (rc (open-db sh cname opts st slot))
-         (open (fx- (h/now-ns! st) t0))
-         (_o (h/need (stored-p rc st) 1 (cat arm ": open failed st=" (str rc))))
-         (_f1 (h/faults! scratch (+ st (st-faults 1))))
-         (_m0 (h/mem-sample! scratch (+ st (st-mem 0))))
+         (open (fx- (h/now-ns! st) start))
+         (_ok (h/need (stored-p rc st) 1 (cat arm (if rows ": open failed st=" ": search open failed st=") (str rc))))
+         (_after (if rows (h/faults! scratch (+ st (st-faults 1))) nil))
+         (_mem (h/mem-sample! scratch (+ st (st-mem 0))))
          (db (slot-of st))
-         (done (run-points st scratch arm nrows db 0 buf open -1 (c-mapped db) -1)))
-    (c-close db)
-    (h/close-shell sh)
-    done))
-
-;; Run one search arm of the engine.
-(def- run-engine-search ((dir str) (nrows i64) (arm str) (mmap bool)) -> i64 (!io !fs !ffi)
-  (let* ((sh (run-shell dir mmap))
-         (opts (open-opts 0 (if mmap (h/OPEN-MMAP) (h/OPEN-HEAP)) (w/search-defs) (verify-lazy) 0))
-         (qs (load-queries dir)) (st (new-state)) (resp (h/mem 65536)) (scratch (h/mem (h/sample-bytes)))
-         (name (h/cstr "r2search")) (slot (clear-slot! st))
-         (t0 (h/now-ns! st))
-         (rc (open-db sh name opts st slot))
-         (open (fx- (h/now-ns! st) t0))
-         (_o (h/need (stored-p rc st) 1 (cat arm ": search open failed st=" (str rc))))
-         (_m0 (h/mem-sample! scratch (+ st (st-mem 0))))
-         (db (slot-of st))
-         (done (run-searches st scratch arm nrows db 0 0 qs resp open (c-mapped db) -1)))
+         (segs (c-mapped db))
+         (done (if rows
+                 (run-points st scratch arm nrows db 0 buf open -1 segs -1)
+                 (run-searches st scratch arm nrows db 0 0 qs buf open segs -1))))
     (c-close db)
     (h/close-shell sh)
     done))
@@ -297,8 +292,9 @@
               (cat "sqlite PRAGMA mmap_size unsupported or capped: wanted " (str want) ", got " (str got)))
       got)))
 
-;; SQL that sets the mmap size to n bytes and the page cache to 2,000 KiB.
-(def- mmap-sql ((n i64)) -> int (!io !ffi) (h/cstr (cat "PRAGMA mmap_size=" (str n) "; PRAGMA cache_size=-2000;")))
+;; SQL that sets the mmap size and the page cache to 2,000 KiB.
+(def- mmap-sql ((n i64)) -> int (!io !ffi)
+  (h/cstr (cat "PRAGMA mmap_size=" (str n) "; PRAGMA cache_size=-2000;")))
 
 ;; Run one row arm of SQLite with an mmap size of want bytes. Opening includes the PRAGMAs and the prepared statement.
 (def- run-sqlite-rows ((dir str) (nrows i64) (arm str) (want i64)) -> i64 (!io !fs !ffi)
@@ -376,10 +372,7 @@
 
 ;; A shell whose databases get the power-loss durability class.
 (def- build-shell ((dir str)) -> int (!io !ffi)
-  (let ((sh (h/open-shell dir)))
-    (h/need (not (= sh 0)) 1 "build: adm_shell_create_direct failed")
-    (h/set-class! sh (a/const-of "ADM_DUR_CLASS_POWER"))
-    sh))
+  (bench-shell dir (a/const-of "ADM_DUR_CLASS_POWER") "build: adm_shell_create_direct failed"))
 
 ;; Create SQLite database path with the tables in schema and begin a transaction.
 (def- sqlite-create ((path str) (schema str) (st int)) -> int (!io !ffi)
@@ -464,12 +457,12 @@
 ;; Run row arm arm; 2 if there is none of that name.
 (def- run-arm ((arm str) (dir str) (nrows i64)) -> i64 (!io !fs !ffi)
   (cond
-    ((equal arm "alien_mmap_on") (run-engine-rows dir nrows "r2bench" arm t (verify-full) nil))
-    ((equal arm "alien_mmap_off") (run-engine-rows dir nrows "r2bench" arm nil (verify-full) nil))
-    ((equal arm "alien_v1_mmap_random") (run-engine-rows dir nrows "r2bench" arm t (verify-full) t))
-    ((equal arm "alien_v1_mmap_normal") (run-engine-rows dir nrows "r2bench" arm t (verify-full) nil))
-    ((equal arm "alien_v2_full_mmap_on") (run-engine-rows dir nrows "r2bench_v2" arm t (verify-full) nil))
-    ((equal arm "alien_v2_lazy_mmap_on") (run-engine-rows dir nrows "r2bench_v2" arm t (verify-lazy) nil))
+    ((equal arm "alien_mmap_on") (run-engine dir nrows "r2bench" arm t (verify-full) nil t))
+    ((equal arm "alien_mmap_off") (run-engine dir nrows "r2bench" arm nil (verify-full) nil t))
+    ((equal arm "alien_v1_mmap_random") (run-engine dir nrows "r2bench" arm t (verify-full) t t))
+    ((equal arm "alien_v1_mmap_normal") (run-engine dir nrows "r2bench" arm t (verify-full) nil t))
+    ((equal arm "alien_v2_full_mmap_on") (run-engine dir nrows "r2bench_v2" arm t (verify-full) nil t))
+    ((equal arm "alien_v2_lazy_mmap_on") (run-engine dir nrows "r2bench_v2" arm t (verify-lazy) nil t))
     ((equal arm "sqlite3_mmap_0") (run-sqlite-rows dir nrows arm 0))
     ((equal arm "sqlite3_mmap_512m") (run-sqlite-rows dir nrows arm 536870912))
     (t 2)))
@@ -477,8 +470,8 @@
 ;; Run search arm arm; 2 if there is none of that name.
 (def- run-search-arm ((arm str) (dir str) (nrows i64)) -> i64 (!io !fs !ffi)
   (cond
-    ((equal arm "alien_mmap_on") (run-engine-search dir nrows arm t))
-    ((equal arm "alien_mmap_off") (run-engine-search dir nrows arm nil))
+    ((equal arm "alien_mmap_on") (run-engine dir nrows "r2search" arm t (verify-lazy) nil nil))
+    ((equal arm "alien_mmap_off") (run-engine dir nrows "r2search" arm nil (verify-lazy) nil nil))
     ((equal arm "sqlite3_fts5_mmap_0") (run-sqlite-search dir nrows arm 0))
     ((equal arm "sqlite3_fts5_mmap_512m") (run-sqlite-search dir nrows arm 536870912))
     (t 2)))
