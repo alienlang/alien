@@ -1,0 +1,106 @@
+;;; tests/media/web_sdk_suite/checks.aln -- Strict-typed JSON observation checks for web_sdk_suite.aln.
+
+(module web_sdk_suite.checks
+  (export chk is-jint chk-int chk-gt chk-range chk-bool chk-null chk-str chk-ints chk-strs chk-err chk-errs-loop
+          chk-traps-loop)
+  (import sjson :as j)
+  (import str :as s)
+
+  ;; Raise a descriptive error naming the exact failing check when ok is false.
+  (def chk ((ok bool) (name str)) -> bool
+    (if ok t (error (cat "[FAIL] " name))))
+
+  ;; True when JSON value v is an exact JSON integer (rejects strings, floats, booleans, null).
+  (def is-jint ((v any)) -> bool
+    (and (numberp v) (not (f64p v))))
+
+  ;; Assert JSON object m has key with exact integer value want.
+  (def chk-int ((m (map str any)) (key str) (want i64) (name str)) -> bool
+    (chk (has m key) (cat name ": missing key " key))
+    (let ((v (get m key)))
+      (chk (and (is-jint v) (fx= (int v) want)) (cat name ": expected int " (str want)))))
+
+  ;; Assert JSON object m has key with exact integer value strictly greater than lo.
+  (def chk-gt ((m (map str any)) (key str) (lo i64) (name str)) -> bool
+    (chk (has m key) (cat name ": missing key " key))
+    (let ((v (get m key)))
+      (chk (and (is-jint v) (fx> (int v) lo)) (cat name ": expected int > " (str lo)))))
+
+  ;; Assert JSON object m has key with exact integer value in [lo, hi].
+  (def chk-range ((m (map str any)) (key str) (lo i64) (hi i64) (name str)) -> bool
+    (chk (has m key) (cat name ": missing key " key))
+    (let ((v (get m key)))
+      (chk (and (is-jint v) (fx>= (int v) lo) (fx<= (int v) hi))
+           (cat name ": expected int in [" (str lo) "," (str hi) "]"))))
+
+  ;; Assert JSON object m has key with strict JSON boolean equal to want (rejects 0/1/null/strings).
+  (def chk-bool ((m (map str any)) (key str) (want bool) (name str)) -> bool
+    (chk (has m key) (cat name ": missing key " key))
+    (let ((v (get m key)))
+      (chk (if want (j/json-true-p v) (j/json-false-p v))
+           (cat name ": expected strict bool " (if want "true" "false")))))
+
+  ;; Assert JSON object m has key with strict JSON null sentinel.
+  (def chk-null ((m (map str any)) (key str) (name str)) -> bool
+    (chk (has m key) (cat name ": missing key " key))
+    (chk (j/json-null-p (get m key)) (cat name ": expected strict null")))
+
+  ;; Assert JSON object m has key with strict JSON string equal to want.
+  (def chk-str ((m (map str any)) (key str) (want str) (name str)) -> bool
+    (chk (has m key) (cat name ": missing key " key))
+    (let ((v (get m key)))
+      (chk (and (stringp v) (equal (str v) want)) (cat name ": expected str " want))))
+
+  ;; Assert JSON array xs matches exact integer list ns element-by-element (rejects stringified numbers).
+  (def chk-ints ((xs (vec any)) (ns (list i64)) (i i64) (name str)) -> bool
+    (cond
+      ((null ns) (chk (fx= i (len xs)) (cat name ": unexpected extra elements")))
+      ((fx>= i (len xs)) (chk nil (cat name ": missing element at index " (str i))))
+      (t (let ((v (at xs i)))
+           (chk (and (is-jint v) (fx= (int v) (car ns)))
+                (cat name "[" (str i) "]: expected int " (str (car ns))))
+           (chk-ints xs (cdr ns) (fx+ i 1) name)))))
+
+  ;; Assert JSON array xs matches exact string list ss element-by-element.
+  (def chk-strs ((xs (vec any)) (ss (list str)) (i i64) (name str)) -> bool
+    (cond
+      ((null ss) (chk (fx= i (len xs)) (cat name ": unexpected extra strings")))
+      ((fx>= i (len xs)) (chk nil (cat name ": missing string at index " (str i))))
+      (t (let ((v (at xs i)))
+           (chk (and (stringp v) (equal (str v) (car ss)))
+                (cat name "[" (str i) "]: expected str " (car ss)))
+           (chk-strs xs (cdr ss) (fx+ i 1) name)))))
+
+  ;; Assert error-capture object m threw AlienMediaError with exact integer code and optional message substring.
+  (def chk-err ((m (map str any)) (want-code i64) (sub-msg str) (name str)) -> bool
+    (chk-bool m "ok" nil (cat name ".ok"))
+    (chk-bool m "isAmm" t (cat name ".isAmm"))
+    (chk-int m "code" want-code (cat name ".code"))
+    (if (fx> (len sub-msg) 0)
+      (let ((msg (get m "msg")))
+        (chk (and (stringp msg) (s/contains (str msg) sub-msg))
+             (cat name ".msg: missing substring " sub-msg)))
+      t))
+
+  ;; Assert every entry in error-capture vector xs threw AlienMediaError with exact integer code want-code.
+  (def chk-errs-loop ((xs (vec any)) (want-code i64) (i i64) (name str)) -> bool
+    (if (fx>= i (len xs))
+      t
+      (progn
+        (chk-err (at xs i) want-code "" (cat name "[" (str i) "]"))
+        (chk-errs-loop xs want-code (fx+ i 1) name))))
+
+  ;; Assert trap-poisoning record m failed with AMM_ERR_TRAPPED, latched trapped+disposed, and stays trapped.
+  (def- chk-trap ((m (map str any)) (name str)) -> bool
+    (chk-err (j/jget-map m "r1" (map)) 8 "" (cat name ".r1"))
+    (chk-bool m "trapped" t (cat name ".trapped"))
+    (chk-bool m "disposed" t (cat name ".disposed"))
+    (chk-err (j/jget-map m "r2" (map)) 8 "" (cat name ".r2")))
+
+  ;; Assert every trap-poisoning record in vector xs passed chk-trap.
+  (def chk-traps-loop ((xs (vec any)) (i i64) (name str)) -> bool
+    (if (fx>= i (len xs))
+      t
+      (progn
+        (chk-trap (at xs i) (cat name "[" (str i) "]"))
+        (chk-traps-loop xs (fx+ i 1) name)))))

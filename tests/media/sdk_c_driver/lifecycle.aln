@@ -1,0 +1,222 @@
+;;; tests/media/sdk_c_driver/lifecycle.aln -- AMM_TESTING cases S1 to S7 of sdk_c_driver.aln: thread-local
+;;; errors, startup and teardown failures, traps while draining, cancellation, and direct FFI guards.
+
+(module sdk_c_driver.lifecycle
+  (export test-s1-tls-and-clean-shutdown run-case)
+  (import sdk_c_driver.support :only (e-ok e-arg e-limit e-trapped e-shutdown m64p1 m256p1 png-n chk zalloc free-all
+          hex-buf has-sub last-err u8@ u32! u8! u64! img-new lim-with probe-new meta-new))
+  (import sdk_c_driver.context :only (b-set-hooks b-sync b-thread b-msg))
+
+  (extern-c amm-shutdown "amm_shutdown" () -> i32)
+  (extern-c amm-decode "amm_decode" ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c amm-exif "amm_exif_orientation" ((in c-ptr) (n u64) (ori c-ptr)) -> i32)
+  (extern-c amm-probe "amm_probe" ((d c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c amm-region "amm_decode_region"
+            ((d c-ptr) (n u64) (rx u32) (ry u32) (rw u32) (rh u32) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c amm-meta "amm_extract_meta" ((d c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c amm-lib-init "amm_alien_lib_init" () -> i32)
+  (extern-c amm-lib-detach "amm_alien_lib_thread_detach" () -> i32)
+  (extern-c amm-lib-shutdown "amm_alien_lib_shutdown" () -> i32)
+  (extern-c amm-native-exif "amm_native_exif_orient" ((in c-ptr) (n i64) (e c-ptr) (cap i64)) -> i64)
+  (extern-c amm-native-decode "amm_native_decode"
+            ((in c-ptr) (n i64) (lim c-ptr) (ctx c-ptr) (meta c-ptr) (e c-ptr) (cap i64)) -> i64)
+  (extern-c c-usleep "usleep" ((us u32)) -> i32)
+
+  ;; Foreign-pthread worker operations and AMM_TESTING hook flag bits.
+  (def- op-exif () -> i64 0)
+  (def- op-decode () -> i64 1)
+  (def- op-shutdown () -> i64 2)
+  (def- hk-fail-pthread () -> i64 1)
+  (def- hk-fail-init () -> i64 2)
+  (def- hk-trap-once () -> i64 4)
+  (def- hk-fail-teardown () -> i64 8)
+  (def- hk-start-wait () -> i64 16)
+  (def- hk-cmd-wait () -> i64 32)
+
+  ;; Start a foreign thread for the chosen SDK operation and optional rendezvous.
+  (def- b-spawn ((i i64) (op i64) (in int) (n int) (barrier i64)) -> i64 !ffi
+    (b-thread 0 i op in n barrier))
+
+  ;; Join only started threads; b-thread fails closed for an inactive slot.
+  (def- b-join ((i i64)) -> i64 !ffi (b-thread 1 i 0 0 0 0))
+
+  ;; Request POSIX cancellation on an active SDK caller.
+  (def- b-cancel ((i i64)) -> i64 !ffi (b-thread 2 i 0 0 0 0))
+
+  ;; Read the result of an already joined SDK caller.
+  (def- b-rc ((i i64)) -> i64 !ffi (b-thread 3 i 0 0 0 0))
+
+  ;; Reset the condition-variable state before the next controlled schedule.
+  (def- b-reset-sync () -> i64 !ffi (b-sync 0 0))
+
+  ;; Wait for the SDK hook to enter its rendezvous (the hook itself uses op 1).
+  (def- b-wait-reached () -> i64 !ffi (b-sync 2 0))
+
+  ;; Give the queued callers time to enter before releasing the SDK hook.
+  (def- b-release-after-ms ((ms i64)) -> i64 (!io !ffi)
+    (chk (= (c-usleep (fx* ms 1000)) 0) "usleep before releasing SDK hook")
+    (b-sync 3 0))
+
+  ;; Joins worker thread slots i..n-1, asserting pthread_join == 0.
+  (def- join-all ((i i64) (n i64)) -> i64 (!io !ffi)
+    (if (fx>= i n) 0 (progn (chk (= (b-join i) 0) (cat "pthread_join " (str i))) (join-all (fx+ i 1) n))))
+
+  ;; True when worker slot i finished with one of the two allowed codes.
+  (def- rc-in ((i i64) (a i64) (b i64)) -> bool !ffi
+    (let ((rc (b-rc i))) (or (= rc a) (= rc b))))
+
+  ;; Synchronous amm_exif_orientation over the tiny PNG (or an explicit length), returning (rc ori).
+  (def- exif-call ((png int) (n i64)) -> (list i64) (!io !ffi)
+    (let* ((ori (u8! (zalloc 1) 0 1)) (rc (amm-exif png n ori)) (o (u8@ ori 0)))
+      (free-all (list ori))
+      (list rc o)))
+
+  ;; S1: three barrier-synchronized threads leave distinct thread-local errors; clean double shutdown, then SHUTDOWN.
+  (def test-s1-tls-and-clean-shutdown ((png int)) -> i64 (!io !ffi)
+    (let ((bad (hex-buf "01020304" 4)))
+      (b-reset-sync)
+      (chk (= (b-spawn 0 (op-exif) 0 0 3) 0) "s1 spawn 0")
+      (chk (= (b-spawn 1 (op-exif) bad 4 3) 0) "s1 spawn 1")
+      (chk (= (b-spawn 2 (op-decode) png (png-n) 3) 0) "s1 spawn 2")
+      (join-all 0 3)
+      (s1-tls-check 0)
+      (s1-tls-check 1)
+      (s1-tls-check 2)
+      (let ((m0 (b-msg 0)) (m1 (b-msg 1)) (m2 (b-msg 2)))
+        (chk (and (not (equal m0 m1)) (not (equal m1 m2)) (not (equal m0 m2))) "s1 distinct TLS errors"))
+      (chk (and (= (amm-shutdown) (e-ok)) (= (amm-shutdown) (e-ok))) "s1 double shutdown")
+      (chk (and (= (at (exif-call png (png-n)) 0) (e-shutdown)) (equal (last-err) "amm: runtime is shut down")) "s1 post-shutdown")
+      (free-all (list bad))))
+
+  ;; One S1 slot: failing rc plus a non-empty diagnostic.
+  (def- s1-tls-check ((i i64)) -> i64 (!io !ffi)
+    (chk (and (not (= (b-rc i) 0)) (fx> (len (b-msg i)) 0)) (cat "s1 slot " (str i))))
+
+  ;; S2: two first-time callers race two amm_shutdown calls while startup is held, so one shutdown waits for the other.
+  (def- test-s2-starting-race ((png int)) -> i64 (!io !ffi)
+    (progn
+      (b-reset-sync)
+      (b-set-hooks (hk-start-wait))
+      (chk (= (b-spawn 0 (op-exif) png (png-n) 0) 0) "s2 spawn 0")
+      (b-wait-reached)
+      (chk (= (b-spawn 1 (op-exif) png (png-n) 0) 0) "s2 spawn 1")
+      (chk (= (b-spawn 2 (op-shutdown) 0 0 0) 0) "s2 spawn shutdown")
+      (chk (= (b-spawn 3 (op-shutdown) 0 0 0) 0) "s2 spawn second shutdown")
+      (b-release-after-ms 5)
+      (join-all 0 4)
+      (chk (and (= (b-rc 2) (e-ok)) (= (b-rc 3) (e-ok)) (rc-in 0 (e-ok) (e-shutdown)) (rc-in 1 (e-ok) (e-shutdown))) "s2 outcomes")))
+
+  ;; S3/S4: forced pthread_create or amm_alien_lib_init startup failure traps permanently.
+  (def- test-startup-fail ((png int) (flags i64)) -> i64 (!io !ffi)
+    (progn
+      (b-set-hooks flags)
+      (chk (and (= (at (exif-call png (png-n)) 0) (e-trapped))
+                (equal (last-err) (if (= flags (hk-fail-init)) "amm: alien_lib_init failed" "amm: worker spawn failed")))
+           "startup-fail first call")
+      (chk (and (= (amm-shutdown) (e-trapped)) (fx> (len (last-err)) 0)) "startup-fail shutdown")
+      (chk (= (at (exif-call png (png-n)) 0) (e-trapped)) "startup-fail sticky")))
+
+  ;; S4 teardown: a failing teardown makes shutdown report TRAPPED (sticky) with a diagnostic.
+  (def- test-s4-teardown-fail ((png int)) -> i64 (!io !ffi)
+    (progn
+      (chk (= (at (exif-call png (png-n)) 0) (e-ok)) "s4_td warm-up")
+      (b-set-hooks (hk-fail-teardown))
+      (chk (and (= (amm-shutdown) (e-trapped)) (has-sub (last-err) "teardown failed")) "s4_td shutdown")
+      (chk (= (amm-shutdown) (e-trapped)) "s4_td sticky")
+      (chk (and (= (at (exif-call png (png-n)) 0) (e-trapped)) (equal (last-err) "amm: runtime is trapped")) "s4_td latches the trap")))
+
+  ;; S5: three queued callers race a recoverable trap and amm_shutdown during DRAINING. Cancelling the shutdown caller must
+  ;; not interrupt it.
+  (def- test-s5-trap-during-draining ((png int) (full bool)) -> i64 (!io !ffi)
+    (progn
+      (chk (= (at (exif-call png (png-n)) 0) (e-ok)) "s5 warm-up")
+      (b-reset-sync)
+      (b-set-hooks (fxor (hk-cmd-wait) (hk-trap-once)))
+      (chk (= (b-spawn 0 (op-exif) png (png-n) 0) 0) "s5 spawn 0")
+      (b-wait-reached)
+      (chk (and (= (b-spawn 1 (op-exif) png (png-n) 0) 0) (= (b-spawn 2 (op-exif) png (png-n) 0) 0)
+                (= (b-spawn 3 (op-shutdown) 0 0 0) 0)) "s5 spawn queued")
+      (chk (= (b-cancel 3) 0) "s5 cancel shutdown")
+      (b-release-after-ms 10)
+      (join-all 0 4)
+      (chk (and (= (b-rc 3) (e-trapped)) (fx> (len (b-msg 3)) 0) (= (b-rc 0) (e-trapped)) (fx> (len (b-msg 0)) 0)
+                (rc-in 1 (e-trapped) (e-shutdown)) (rc-in 2 (e-trapped) (e-shutdown))) "s5 outcomes")
+      (s5-post-trap png)
+      (if full (s5-post-trap-full png) 0)))
+
+  ;; S5 post-trap: validation precedence (INVALID_ARG / LIMIT_EXCEEDED) still beats TRAPPED.
+  (def- s5-post-trap ((png int)) -> i64 (!io !ffi)
+    (let ((dimg (img-new)) (bl (lim-with 36 134217728)))
+      (chk (= (at (exif-call png (png-n)) 0) (e-trapped)) "s5 exif trapped")
+      (chk (= (at (exif-call png (m256p1)) 0) (e-arg)) "s5 exif 256 MiB + 1")
+      (chk (= (at (exif-call png (m64p1)) 0) (e-limit)) "s5 exif 64 MiB + 1")
+      (chk (= (amm-decode png (m256p1) bl dimg) (e-arg)) "s5 decode 256 MiB + 1")
+      (chk (= (amm-decode png (m64p1) bl dimg) (e-limit)) "s5 decode 64 MiB + 1")
+      (chk (= (amm-decode png (png-n) 0 dimg) (e-trapped)) "s5 decode trapped")
+      (free-all (list dimg bl))))
+
+  ;; S5 post-trap (AMM_PROFILE >= 1): probe, region, and extract_meta precedence.
+  (def- s5-post-trap-full ((png int)) -> i64 (!io !ffi)
+    (let ((pr (u32! (probe-new) 0 0)) (reg (img-new)) (bad (lim-with 40 0)) (mt (meta-new)))
+      (chk (= (amm-probe png (png-n) pr) (e-arg)) "s5 probe bad struct_size")
+      (u32! pr 0 24)
+      (chk (= (amm-probe png (m256p1) pr) (e-arg)) "s5 probe 256 MiB + 1")
+      (chk (= (amm-probe png (m64p1) pr) (e-limit)) "s5 probe 64 MiB + 1")
+      (chk (= (amm-probe png (png-n) pr) (e-trapped)) "s5 probe trapped")
+      (chk (= (amm-region png (png-n) 0 0 1 1 bad reg) (e-arg)) "s5 region max_output_bytes=0")
+      (chk (= (amm-region png (m256p1) 0 0 1 1 0 reg) (e-arg)) "s5 region 256 MiB + 1")
+      (chk (= (amm-region png (m64p1) 0 0 1 1 0 reg) (e-limit)) "s5 region 64 MiB + 1")
+      (chk (= (amm-region png (png-n) 0 0 1 1 0 reg) (e-trapped)) "s5 region trapped")
+      (chk (= (amm-meta png (m256p1) mt) (e-arg)) "s5 meta 256 MiB + 1")
+      (chk (= (amm-meta png (m64p1) mt) (e-limit)) "s5 meta 64 MiB + 1")
+      (chk (= (amm-meta png (png-n) mt) (e-trapped)) "s5 meta trapped")
+      (free-all (list pr reg bad mt))))
+
+  ;; S6: pthread_cancel of a caller blocked mid-command must not poison the worker. Then a command traps while the worker keeps
+  ;; running: later commands must be refused before any shutdown, and the shutdown must still tear down cleanly.
+  (def- test-s6-cancel-safety ((png int)) -> i64 (!io !ffi)
+    (progn
+      (chk (= (at (exif-call png (png-n)) 0) (e-ok)) "s6 warm-up")
+      (b-reset-sync)
+      (b-set-hooks (hk-cmd-wait))
+      (chk (= (b-spawn 0 (op-exif) png (png-n) 0) 0) "s6 spawn")
+      (b-wait-reached)
+      (chk (= (b-cancel 0) 0) "s6 pthread_cancel")
+      (b-release-after-ms 5)
+      (join-all 0 1)
+      (b-set-hooks -1)
+      (chk (equal (exif-call png (png-n)) (list (e-ok) 1)) "s6 post-cancel exif")
+      (b-set-hooks (hk-trap-once))
+      (chk (and (= (at (exif-call png (png-n)) 0) (e-trapped)) (not (equal (last-err) "amm: runtime is trapped"))) "s6 trap")
+      (chk (and (= (at (exif-call png (png-n)) 0) (e-trapped)) (equal (last-err) "amm: runtime is trapped")) "s6 submit after trap")
+      (chk (and (= (amm-shutdown) (e-trapped)) (equal (last-err) "amm: runtime is trapped")) "s6 shutdown")))
+
+  ;; Little-endian 56-byte limits wire (6 x u64, auto_orient, max_output_bytes u32) for amm_native_decode.
+  (def- s7-limits-wire () -> int (!io !ffi)
+    (let ((lw (zalloc 56)))
+      (u64! lw 0 16384) (u64! lw 8 16384) (u64! lw 16 16777216) (u64! lw 24 67108864) (u64! lw 32 64)
+      (u64! lw 40 134217728) (u8! lw 48 1) (u32! lw 52 67108864)
+      lw))
+
+  ;; S7: direct amm_native_* FFI guards (64 MiB + 1 rejected with -3) without poisoning the runtime.
+  (def- test-s7-direct-ffi-guards ((png int)) -> i64 (!io !ffi)
+    (let ((eb (zalloc 256)) (meta (zalloc 24)) (lw (s7-limits-wire)) (ctx (zalloc 32)))
+      (chk (= (amm-lib-init) 0) "s7 lib init")
+      (chk (= (amm-native-exif png (m64p1) eb 256) -3) "s7 native exif 64 MiB + 1")
+      (chk (= (amm-native-exif png (png-n) eb 256) 1) "s7 native exif")
+      (chk (= (amm-native-decode png (m64p1) lw ctx meta eb 256) -3) "s7 native decode 64 MiB + 1")
+      (chk (= (amm-native-exif png (png-n) eb 256) 1) "s7 native exif after reject")
+      (chk (and (= (amm-lib-detach) 0) (= (amm-lib-shutdown) 0)) "s7 detach + shutdown")
+      (free-all (list eb meta lw ctx))))
+
+  ;; Runs AMM_TESTING case name; returns nil for an unknown name.
+  (def run-case ((name str) (png int) (full bool)) -> bool (!io !ffi)
+    (cond
+      ((equal name "s2") (progn (test-s2-starting-race png) t))
+      ((equal name "s3") (progn (test-startup-fail png (hk-fail-pthread)) t))
+      ((equal name "s4") (progn (test-startup-fail png (hk-fail-init)) t))
+      ((equal name "s4_td") (progn (test-s4-teardown-fail png) t))
+      ((equal name "s5") (progn (test-s5-trap-during-draining png full) t))
+      ((equal name "s6") (progn (test-s6-cancel-safety png) t))
+      ((equal name "s7") (progn (test-s7-direct-ffi-guards png) t))
+      (t nil))))

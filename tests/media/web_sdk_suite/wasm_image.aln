@@ -1,0 +1,77 @@
+;;; tests/media/web_sdk_suite/wasm_image.aln -- Checked Wasm32 section walker, zero-import check, memory cap
+;;; rewrite, and their self-test for web_sdk_suite.aln.
+
+(module web_sdk_suite.wasm_image
+  (export check-wasm-zero-imports cap-wasm-memory bytes-of self-test-wasm-walker)
+  (import result :as res)
+  (import wasm_bin :as wb)
+  (import web_sdk_suite.checks :only (chk))
+
+  ;; Walk Wasm32 sections with checked u32 LEB128 bounds, strict forward progress, and 0 host imports.
+  (def- walk-wasm-sections ((b str) (p i64) (n i64) (lbl str)) -> (res/Result bool str)
+    (cond
+      ((fx= p n) (res/Ok t))
+      ((fx> p n) (res/Err (cat lbl " section cursor past EOF")))
+      (t
+       (let ((id (byte b p)))
+         (bind ((sz i64) (body i64)) (wb/rd-u32 b (fx+ p 1) n)
+           (if (or (fx<= body p) (fx> body n) (fx< sz 0) (fx> sz (fx- n body)))
+             (res/Err (cat lbl " malformed u32 section length"))
+             (let ((next (fx+ body sz)))
+               (cond
+                 ((or (fx<= next p) (fx> next n))
+                  (res/Err (cat lbl " section failed forward progress")))
+                 ((fx= id 2)
+                  (bind ((cnt i64) (cnext i64)) (wb/rd-u32 b body next)
+                    (if (or (fx<= cnext body) (fx> cnext next) (not (fx= cnt 0)))
+                      (res/Err (cat lbl " non-zero or malformed import section"))
+                      (walk-wasm-sections b next n lbl))))
+                 (t (walk-wasm-sections b next n lbl))))))))))
+
+  ;; Verify raw Wasm binary bytes have valid v1 header and pass checked section walking with 0 imports.
+  (def- check-wasm-bytes ((b str) (lbl str)) -> (res/Result bool str)
+    (if (and (fx>= (len b) 8)
+             (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)
+             (fx= (byte b 4) 1) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0))
+      (walk-wasm-sections b 8 (len b) lbl)
+      (res/Err (cat lbl " invalid Wasm v1 header"))))
+
+  ;; Verify Wasm binary file at path has valid v1 header and 0 host imports.
+  (def check-wasm-zero-imports ((path str) (lbl str)) -> bool !fs-ro
+    (match (check-wasm-bytes (read-file path) lbl)
+      ((res/Ok _) t)
+      ((res/Err msg) (chk nil msg))))
+
+  ;; Return Wasm module b with the maximum of its memory section (built as 4096 pages, two LEB128 bytes) set to pages, so
+  ;; that 1 MP pictures fill the heap as 12 MP pictures fill the shipped 256 MiB.
+  (def cap-wasm-memory ((b str) (p i64) (pages i64)) -> str
+    (chk (fx< p (len b)) "cap: no memory section")
+    (bind ((n i64) (body i64)) (wb/rd-u32 b (fx+ p 1) (len b))
+      (chk (fx>= body 0) "cap: malformed section size")
+      (if (not (fx= (byte b p) 5))
+        (cap-wasm-memory b (fx+ body n) pages)
+        (bind ((_min i64) (at-max i64)) (wb/rd-u32 b (fx+ body 2) (len b))
+          (chk (and (fx= (byte b (fx+ body 1)) 1) (fx= (fx+ at-max 2) (fx+ body n))
+                    (fx= (byte b at-max) 128) (fx= (byte b (fx+ at-max 1)) 32))
+               "cap: expected one memory with a maximum of 4096 pages")
+          (cat (sub b 0 at-max) (bytes-of (list (fxor 128 (fxand pages 127)) (fxshr pages 7)))
+               (sub b (fx+ at-max 2) (len b)))))))
+
+  ;; Encode raw byte list as a binary string.
+  (def bytes-of ((bs (list i64))) -> str
+    (bytes-of-loop bs (strbuf-new (length bs))))
+
+  ;; Tail-recursive helper appending raw bytes into sb.
+  (def- bytes-of-loop ((bs (list i64)) (sb !strbuf)) -> str
+    (if (null bs)
+      (strbuf-to-str sb)
+      (bytes-of-loop (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+  ;; Self-test the Wasm binary section walker against malformed headers, >u32 LEB128, OOB sizes, and imports.
+  (def self-test-wasm-walker () -> bool
+    (let ((hdr (bytes-of (list 0 97 115 109 1 0 0 0))))
+      (chk (res/err-p (check-wasm-bytes (bytes-of (list 0 97 115 109 1 0 0)) "short")) "walker.short_hdr")
+      (chk (res/err-p (check-wasm-bytes (cat hdr (bytes-of (list 0 128 128 128 128 128 1))) "overlong")) "walker.overlong_u32")
+      (chk (res/err-p (check-wasm-bytes (cat hdr (bytes-of (list 1 16 0))) "oob")) "walker.oob_section")
+      (chk (res/err-p (check-wasm-bytes (cat hdr (bytes-of (list 2 1 1))) "imp1")) "walker.nonzero_import")
+      (chk (res/ok-p (check-wasm-bytes (cat hdr (bytes-of (list 2 1 0))) "imp0")) "walker.zero_import_ok"))))

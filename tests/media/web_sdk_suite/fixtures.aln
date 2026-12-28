@@ -1,0 +1,124 @@
+;;; tests/media/web_sdk_suite/fixtures.aln -- PNG, WebP, JPEG, EXIF, XMP and 258-APP15 fixtures that
+;;; web_sdk_suite.aln writes for the observer.
+
+(module web_sdk_suite.fixtures
+  (export xmp-xml-fixture write-pure-fixtures)
+  (import image :as img)
+  (import image_codec :as ic)
+  (import jpeg_enc :as jenc)
+  (import media_simd_helpers :as simd)
+  (import png_enc :as penc)
+  (import result :as res)
+  (import sh :as sh)
+  (import webp_encode :as wenc)
+  (import webp_vp8_enc :as vp8e)
+  (import web_sdk_suite.wasm_image :only (bytes-of))
+
+  ;; Fill deterministic 8x4 RGB8 and RGBA8 gradient pixel buffers.
+  (def- fill-grad-rgb ((v !u8-vec) (i i64)) -> u8-vec
+    (if (fx>= i 32)
+      v
+      (let* ((x (fxand i 7)) (y (fxshr i 3)) (off (fx* i 3))
+             ((v !u8-vec) (u8-vec-set v off (fxand (fx* x 31) 255)))
+             ((v !u8-vec) (u8-vec-set v (fx+ off 1) (fxand (fx* y 63) 255)))
+             ((v !u8-vec) (u8-vec-set v (fx+ off 2) (fxand (fx* (fx+ x y) 19) 255))))
+        (fill-grad-rgb v (fx+ i 1)))))
+
+  ;; Fill deterministic 8x4 RGBA8 gradient pixel buffer matching fill-grad-rgb with alpha=255.
+  (def- fill-grad-rgba ((v !u8-vec) (i i64)) -> u8-vec
+    (if (fx>= i 32)
+      v
+      (let* ((x (fxand i 7)) (y (fxshr i 3)) (off (fxshl i 2))
+             ((v !u8-vec) (u8-vec-set v off (fxand (fx* x 31) 255)))
+             ((v !u8-vec) (u8-vec-set v (fx+ off 1) (fxand (fx* y 63) 255)))
+             ((v !u8-vec) (u8-vec-set v (fx+ off 2) (fxand (fx* (fx+ x y) 19) 255)))
+             ((v !u8-vec) (u8-vec-set v (fx+ off 3) 255)))
+        (fill-grad-rgba v (fx+ i 1)))))
+
+  ;; Extract exact 5x3 RGBA8 ROI crop at (2, 1) from 8x4 RGBA8 buffer into binary string.
+  (def- extract-roi-5x3 ((rgba u8-vec) (y i64) (x i64) (sb !strbuf)) -> str
+    (cond
+      ((fx>= y 3) (strbuf-to-str sb))
+      ((fx>= x 5) (extract-roi-5x3 rgba (fx+ y 1) 0 sb))
+      (t (let* ((off (fxshl (fx+ (fx* (fx+ y 1) 8) (fx+ x 2)) 2))
+                ((sb !strbuf) (strbuf-push-byte! sb (u8-vec-ref rgba off)))
+                ((sb !strbuf) (strbuf-push-byte! sb (u8-vec-ref rgba (fx+ off 1))))
+                ((sb !strbuf) (strbuf-push-byte! sb (u8-vec-ref rgba (fx+ off 2))))
+                ((sb !strbuf) (strbuf-push-byte! sb (u8-vec-ref rgba (fx+ off 3)))))
+           (extract-roi-5x3 rgba y (fx+ x 1) sb)))))
+
+  ;; Convert u8-vec into raw binary string in O(n).
+  (def- u8v-to-str ((v u8-vec) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len v))
+      (strbuf-to-str sb)
+      (u8v-to-str v (fx+ i 1) (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+  ;; Unwrap a Result or abort with label on Err.
+  (def- (unwrap-ok a) ((r (res/Result a str)) (lbl str)) -> a
+    (match r
+      ((res/Ok v) v)
+      ((res/Err e) (error (cat "[FAIL] fixture " lbl ": " e)))))
+
+  ;; Inject an APP1 segment (hdr + pay) immediately after JPEG SOI marker.
+  (def- inject-app1 ((jpg str) (hdr str) (pay str)) -> str
+    (let* ((slen (fx+ 2 (fx+ (len hdr) (len pay))))
+           (seg (bytes-of (list 255 216 255 225 (fxand (fxshr slen 8) 255) (fxand slen 255)))))
+      (cat seg hdr pay (sub jpg 2 (len jpg)))))
+
+  ;; Inject minimal valid 26-byte little-endian TIFF IFD0 EXIF orientation segment after JPEG SOI.
+  (def- inject-exif ((jpg str) (ori i64)) -> str
+    (let ((hdr (cat "Exif" (bytes-of (list 0 0))))
+          (tiff (bytes-of (list 73 73 42 0 8 0 0 0 1 0 18 1 3 0 1 0 0 0 ori 0 0 0 0 0 0 0))))
+      (inject-app1 jpg hdr tiff)))
+
+  ;; Wraps an 8x4 preview in an orientation-6 IFD0 followed by an IFD1 JPEG span.
+  (def- inject-preview ((jpg str) (preview str)) -> str
+    (let* ((n (len preview))
+           (tiff (bytes-of (list 73 73 42 0 8 0 0 0 1 0 18 1 3 0 1 0 0 0 6 0 0 0 26 0 0 0
+                                 2 0 1 2 4 0 1 0 0 0 56 0 0 0 2 2 4 0 1 0 0 0
+                                 (fxand n 255) (fxshr n 8) 0 0 0 0 0 0))))
+      (inject-app1 jpg (cat "Exif" (bytes-of (list 0 0))) (cat tiff preview))))
+
+  ;; Prepend n empty APP15 (0xFF 0xEF 0x00 0x02) segments after JPEG SOI in O(n).
+  (def- prepend-app15-loop ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (prepend-app15-loop (fx+ i 1) n (strbuf-push-str! sb (bytes-of (list 255 239 0 2))))))
+
+  ;; Canonical XMP XML payload used in Wave 12/13 metadata extraction tests.
+  (def xmp-xml-fixture () -> str
+    "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">AlienMediaW14</x:xmpmeta>")
+
+  ;; Build the test fixtures in Pure Alien and write them to fx-dir.
+  (def write-pure-fixtures ((fx-dir str)) -> bool (!fs !fs-ro)
+    (let* ((rgb (fill-grad-rgb (u8-vec-make 96 0) 0))
+           (rgba (fill-grad-rgba (u8-vec-make 128 0) 0))
+           (im-rgb (unwrap-ok (img/image-make-cs 8 4 3 8 'rgb rgb) "im-rgb"))
+           (im-rgba (unwrap-ok (img/image-make-cs 8 4 4 8 'rgba rgba) "im-rgba"))
+           (png-fx (unwrap-ok (penc/png-encode-raw 8 4 4 8 'rgba rgba (vec-make 0 (u8-vec-make 0 0)) 0 6 'adaptive) "png"))
+           (wll-fx (unwrap-ok (wenc/encode im-rgba nil (ic/codec-default-limits)) "webp-ll"))
+           (vp8-fx (unwrap-ok (vp8e/webp-encode-vp8 im-rgb 75) "webp-vp8"))
+           (jpg-fx (unwrap-ok (jenc/jpeg-encode im-rgb 85) "jpeg"))
+           (jpg-ori6 (inject-exif jpg-fx 6))
+           (jpg-xmp (inject-app1 jpg-ori6 (cat "http://ns.adobe.com/xap/1.0/" (bytes-of (list 0))) (xmp-xml-fixture)))
+           (jpg-all (cat (sub jpg-xmp 0 2) (bytes-of (list 255 226 0 24)) "ICC_PROFILE" (bytes-of (list 0 1 1 9 8 7 6 5 4 3 2))
+                         (sub jpg-xmp 2 (len jpg-xmp))))
+           ((sb258 !strbuf) (strbuf-new (fx+ (len jpg-ori6) 1040)))
+           ((sb258 !strbuf) (strbuf-push-str! sb258 (sub jpg-ori6 0 2)))
+           ((sb258 !strbuf) (prepend-app15-loop 0 258 sb258))
+           ((sb258 !strbuf) (strbuf-push-str! sb258 (sub jpg-ori6 2 (len jpg-ori6))))
+           (j258 (strbuf-to-str sb258)))
+      (write-file (sh/path-join fx-dir "rgb8x4.bin") (u8v-to-str rgb 0 (strbuf-new 96)))
+      (write-file (sh/path-join fx-dir "rgba8x4.bin") (u8v-to-str rgba 0 (strbuf-new 128)))
+      (write-file (sh/path-join fx-dir "rgb-noise64x64.bin") (bytes-from-tvec (simd/make-rand-u8 12288 1717) 0 12288))
+      (write-file (sh/path-join fx-dir "roi5x3.bin") (extract-roi-5x3 rgba 0 0 (strbuf-new 60)))
+      (write-file (sh/path-join fx-dir "png.bin") png-fx)
+      (write-file (sh/path-join fx-dir "webp_ll.bin") wll-fx)
+      (write-file (sh/path-join fx-dir "webp_vp8.bin") vp8-fx)
+      (write-file (sh/path-join fx-dir "jpeg.bin") jpg-fx)
+      (write-file (sh/path-join fx-dir "jpeg_ori6.bin") jpg-ori6)
+      (write-file (sh/path-join fx-dir "jpeg_preview.bin") (inject-preview jpg-fx jpg-fx))
+      (write-file (sh/path-join fx-dir "jpeg_xmp.bin") jpg-xmp)
+      (write-file (sh/path-join fx-dir "jpeg_all.bin") jpg-all)
+      (write-file (sh/path-join fx-dir "jpeg_258.bin") j258)
+      t)))
