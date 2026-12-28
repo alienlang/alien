@@ -68,16 +68,12 @@
   (def rgb-to-cr ((r i64) (g i64) (b i64)) -> i64
     (fxshr (fx+ (fx+ (fx+ (fxshl r 15) (fx* -27439 g)) (fx* -5329 b)) 8421375) 16))
 
-  ;; Replicates byte v into buf[off + i .. off + end).
-  (def- fill-edge-loop! ((buf !u8-vec) (off i64) (i i64) (end i64) (v i64)) -> !u8-vec
-    (if (fx>= i end) buf (fill-edge-loop! (u8-vec-set buf (fx+ off i) v) off (fx+ i 1) end v)))
-
   ;; Extends rightmost valid sample at row-off + w - 1 out to row-off + pad-w.
   (def replicate-edge! ((buf !u8-vec) (row-off i64) (w i64) (pad-w i64)) -> !u8-vec
     (if (fx>= w pad-w)
       buf
       (let ((v (u8-vec-ref buf (fx+ row-off (fx- w 1)))))
-        (fill-edge-loop! buf row-off w pad-w v))))
+        (u8-vec-fill buf (fx+ row-off w) (fx- pad-w w) v))))
 
   ;; Copies one Gray8 scanline of width w into buf[dst-off..] and replicates rightmost sample to pad-w.
   (def copy-row-padded! ((buf !u8-vec) (dst-off i64) (src u8-vec) (soff i64) (w i64) (pad-w i64)) -> !u8-vec
