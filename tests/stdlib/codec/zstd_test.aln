@@ -2771,8 +2771,8 @@
 
 ;; Verifies end-to-end `z/decompress` on real log-6 FSE frames (`count=7168`, `2*count < ll <= 5*count`, oracle-verified
 ;; with `zstd -dc 1.5.5`) whose sole extra-bit symbol sits at state 63 (LL `LL3=63, LL16=-1` via `11e8ef17` and ML
-;; `ML1=63, ML32=-1` via `11e0efff7f01`). Both exercise all 64 slots of private `tab-no-eb?` end-to-end (`seq-u8-fast`
-;; independently retains the runtime `63488` extra-bit fallback guard to `seq-u8-exit-58`, so `tab-no-eb?` is a pure
+;; `ML1=63, ML32=-1` via `11e0efff7f01`). State 63 is odd, so the sampled hint in private `seq-tab-eb-rare?` never sees it; both frames still decode end-to-end because the dispatch leaves the short-match loop when extra bits come thickly (`seq-u8-fast`
+;; independently retains the runtime `63488` extra-bit fallback guard to `seq-u8-exit-58`, so `seq-tab-eb-rare?` is a pure
 ;; routing predicate rather than a sole safety guard).
 (def- check-log6-state63 () -> bool
   (let* ((f-ll (mk-log6-s63-frame 21517 50189 148 (cat (hex "11e8ef17") (bytes-byte 2) (bytes-byte 1))))
@@ -2946,9 +2946,184 @@
          (reject "bomb with a dictionary" (z/decompress-dict rle129 "raw-dictionary" 67108864 8388608) lim64)
          (expect "joined frames with a dictionary" (z/decompress-dict mix "raw-dictionary" 67108864 8388608) mix-exp))))
 
+;; Builds a 2-block frame whose RLE sequences all carry one extra bit (`dist = 8`, 4-bit pattern `0b0110` each).
+(def- mk-rle-eb-frame ((nseq i64) (ll-sym i64) (ml-sym i64) (lits str) (fcs i64)) -> str
+  (let* ((seed "AAAAAAAA") (lsz (len lits)) (tot (fxshl nseq 2)) (nbytes (fxshr (fx+ tot 8) 3))
+         (lh (cat (bytes-byte (fxor (fxshl (fxand lsz 15) 4) 12))
+                  (bytes-byte (fxand (fxshr lsz 4) 255))
+                  (bytes-byte (fxand (fxshr lsz 12) 255))))
+         (sc (cat (bytes-byte (fx+ (fxshr nseq 8) 128)) (bytes-byte (fxand nseq 255))))
+         (pay (cat lh lits sc (bytes-byte 84) (bytes-byte ll-sym) (bytes-byte 3) (bytes-byte ml-sym)
+                   (mk-const-pat-bs 0 nbytes tot 4 6 (strbuf-new nbytes))))
+         (b0 (cat (le24 (fxshl (len seed) 3)) seed))
+         (b1 (cat (le24 (fxor 5 (fxshl (len pay) 3))) pay)))
+    (cat (hex "28b52ffda0") (bytes-u32 fcs) b0 b1)))
+
+;; Computes one byte of the repeating 109-bit sequence pattern behind `mk-m16-frame`, plus its sentinel bit.
+(def- mk-m16-byte ((pat str) (b0 i64) (k i64) (acc i64)) -> i64
+  (if (fx>= k 8) acc
+    (let* ((bit (fx+ b0 k))
+           (on (cond ((fx= bit 41857) 1)
+                     ((fx< bit 41857)
+                      (let ((r (fxmod bit 109))) (fxand (fxshr (byte pat (fxshr r 3)) (fxand r 7)) 1)))
+                     (t 0))))
+      (mk-m16-byte pat b0 (fx+ k 1) (fxor acc (fxshl on k))))))
+
+;; Fills the 5,233-byte reverse bitstream for `mk-m16-frame` from its 109-bit pattern.
+(def- mk-m16-bs ((pat str) (i i64) (acc !strbuf)) -> str
+  (if (fx>= i 5233) (strbuf-to-str acc)
+    (mk-m16-bs pat (fx+ i 1) (strbuf-push-byte! acc (mk-m16-byte pat (fxshl i 3) 0 0)))))
+
+;; Builds 12,288 sequences `l = 3, dist = 8` over a log-5 ML table (`ML1 = 30, ML32 = 2`) whose transition
+;; bits put an ML32 extra bit on exactly every 16th sequence. Verified with `zstd -dc 1.5.5`.
+(def- mk-m16-frame () -> str
+  (let* ((n 12288) (seed "AAAAAAAA") (lits (b/repeat-byte 65 (fx* 3 n))) (lsz (len lits))
+         (lh (cat (bytes-byte (fxor (fxshl (fxand lsz 15) 4) 12))
+                  (bytes-byte (fxand (fxshr lsz 4) 255))
+                  (bytes-byte (fxand (fxshr lsz 12) 255))))
+         (sc (cat (bytes-byte (fx+ (fxshr n 8) 128)) (bytes-byte (fxand n 255))))
+         (pay (cat lh lits sc (bytes-byte 88) (bytes-byte 3) (bytes-byte 3) (hex "10f8faffdf01")
+                   (mk-m16-bs (hex "b66ddb6ddbb6a16db36ddbb6d904") 0 (strbuf-new 5233))))
+         (b0 (cat (le24 (fxshl (len seed) 3)) seed))
+         (b1 (cat (le24 (fxor 5 (fxshl (len pay) 3))) pay)))
+    (cat (hex "28b52ffda0") (bytes-u32 109832) b0 b1)))
+
+;; Computes one byte of the `mk-cmov-frame` bitstream, whose body repeats every 5 bits.
+(def- mk-cmov-byte ((b0 i64) (k i64) (acc i64)) -> i64
+  (if (fx>= k 8) acc
+    (let* ((bit (fx+ b0 k))
+           (on (cond ((fx= bit 20481) 1)
+                     ((fx< bit 9) (fxand (fxshr 198 bit) 1))
+                     ((fx< bit 20473) (if (fx= (fxmod bit 5) 3) 0 1))
+                     (t 0))))
+      (mk-cmov-byte b0 (fx+ k 1) (fxor acc (fxshl on k))))))
+
+;; Fills the 2,561-byte reverse bitstream for `mk-cmov-frame`.
+(def- mk-cmov-bs ((i i64) (acc !strbuf)) -> str
+  (if (fx>= i 2561) (strbuf-to-str acc)
+    (mk-cmov-bs (fx+ i 1) (strbuf-push-byte! acc (mk-cmov-byte (fxshl i 3) 0 0)))))
+
+;; Builds the cycling A-Z literals for `mk-cmov-frame`, so a wrong match copy can't hide in constant bytes.
+(def- mk-cmov-lits ((i i64) (acc !strbuf)) -> str
+  (if (fx>= i 8192) (strbuf-to-str acc)
+    (mk-cmov-lits (fx+ i 1) (strbuf-push-byte! acc (fx+ 65 (fxmod i 26))))))
+
+;; Builds 8,192 sequences `l = 1, m = 4` over a log-8 offset table (`OF0 = OF3 = 128`). After four
+;; repeat-1 sequences the offsets alternate between explicit distance 8 and repeat distance 8, which
+;; sends both distance-8 merge arms of `seq-u8-fast-cmov` nonconstant bytes. Verified with `zstd -dc 1.5.5`.
+(def- mk-cmov-frame () -> str
+  (let* ((n 8192) (lits (mk-cmov-lits 0 (strbuf-new n)))
+         (lh (cat (bytes-byte (fxor (fxshl (fxand n 15) 4) 12))
+                  (bytes-byte (fxand (fxshr n 4) 255))
+                  (bytes-byte (fxand (fxshr n 12) 255))))
+         (pay (cat lh lits (bytes-byte 160) (bytes-byte 0) (bytes-byte 100) (bytes-byte 1)
+                   (hex "1318e81f") (bytes-byte 1) (mk-cmov-bs 0 (strbuf-new 2561))))
+         (b1 (cat (le24 (fxor 5 (fxshl (len pay) 3))) pay)))
+    (cat (hex "28b52ffda0") (bytes-u32 40960) b1)))
+
+;; Simulates `mk-cmov-frame` byte by byte: one literal, then a 4-byte match at distance 1 for the first
+;; four sequences and distance 8 after that.
+(def- mk-cmov-exp ((i i64) (u !u8-vec)) -> str
+  (if (fx>= i 8192) (bytes-from-tvec u 0 40960)
+    (let* ((o (fx* i 5)) (dist (if (fx< i 4) 1 8))
+           ((u0 !u8-vec) (u8-vec-set u o (fx+ 65 (fxmod i 26))))
+           ((u1 !u8-vec) (u8-vec-set u0 (fx+ o 1) (u8-vec-ref u0 (fx- (fx+ o 1) dist))))
+           ((u2 !u8-vec) (u8-vec-set u1 (fx+ o 2) (u8-vec-ref u1 (fx- (fx+ o 2) dist))))
+           ((u3 !u8-vec) (u8-vec-set u2 (fx+ o 3) (u8-vec-ref u2 (fx- (fx+ o 3) dist)))))
+      (mk-cmov-exp (fx+ i 1) (u8-vec-set u3 (fx+ o 4) (u8-vec-ref u3 (fx- (fx+ o 4) dist)))))))
+
+;; True for the extra-bit sequences in `mk-pairs-frame`: a 10-sequence burst, then sparse pairs every 63.
+(defmacro pairs-eb? (i) `(or (fx< ,i 10) (fx< (fxmod ,i 63) 2)))
+
+;; Collects reverse-bitstream fields for `mk-pairs-frame`, newest first.
+(def- mk-pairs-fields ((i i64) (state i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i 12000)
+    acc
+    (let* ((eb? (pairs-eb? i))
+           (a1 (cons (fxor 3 192) acc))
+           (a2 (if eb? (cons (fxor (fxand i 1) 64) a1) a1)))
+      (cond
+        ((fx= i 11999) a2)
+        (eb? (let ((nxt (cond ((pairs-eb? (fx+ i 1)) 63)
+                              ((fx< i 63) 52)
+                              (t 60))))
+               (mk-pairs-fields (fx+ i 1) nxt (cons (fxor nxt 384) a2))))
+        ((fx= state 0)
+         (let ((nxt (if (pairs-eb? (fx+ i 1)) 63 62)))
+           (mk-pairs-fields (fx+ i 1) nxt (cons (fxor (fx- nxt 62) 64) a2))))
+        (t (mk-pairs-fields (fx+ i 1) (fx- state 1) a2))))))
+
+;; Packs fields (value in low bits, width code 8/24/48 for 1/3/6 bits) plus the sentinel into bytes.
+(def- mk-pairs-pack ((xs (list i64)) (bacc i64) (blen i64) (out !strbuf)) -> str
+  (cond
+    ((fx>= blen 8) (mk-pairs-pack xs (fxshr bacc 8) (fx- blen 8) (strbuf-push-byte! out (fxand bacc 255))))
+    ((null xs) (strbuf-to-str (strbuf-push-byte! out (fxor bacc (fxshl 1 blen)))))
+    (t (let* ((x (car xs)) (w (fxshr x 6)))
+         (mk-pairs-pack (cdr xs) (fxor bacc (fxshl (fxand x 63) blen)) (fx+ blen w) out)))))
+
+;; Builds cycling literals for `mk-pairs-frame`.
+(def- mk-pairs-lits ((i i64) (acc !strbuf)) -> str
+  (if (fx>= i 12000) (strbuf-to-str acc)
+    (mk-pairs-lits (fx+ i 1) (strbuf-push-byte! acc (fxmod (fx+ 67 (fx* i 13)) 251)))))
+
+;; Copies `m` match bytes at distance 8 into the expected output.
+(def- mk-pairs-copy ((o i64) (m i64) (u !u8-vec)) -> !u8-vec
+  (if (fx<= m 0) u (mk-pairs-copy (fx+ o 1) (fx- m 1) (u8-vec-set u o (u8-vec-ref u (fx- o 8))))))
+
+;; Simulates `mk-pairs-frame` exactly, so a chunk-count off-by-one can't pass.
+(def- mk-pairs-exp ((i i64) (o i64) (u !u8-vec)) -> str
+  (if (fx>= i 12000) (bytes-from-tvec u 0 o)
+    (let* ((m (if (pairs-eb? i) (fx+ 35 (fxand i 1)) 4))
+           ((u0 !u8-vec) (u8-vec-set u o (fxmod (fx+ 67 (fx* i 13)) 251))))
+      (mk-pairs-exp (fx+ i 1) (fx+ o (fx+ m 1)) (mk-pairs-copy (fx+ o 1) m u0)))))
+
+;; Builds 12,000 sequences with an early extra-bit burst and then sparse pairs every 63, which demotes,
+;; chunks and reprobes the short-match loop. Verified with `zstd -dc 1.5.5`.
+(def- mk-pairs-frame ((exp str)) -> str
+  (let* ((n 12000) (seed "zw1r7B3!") (lits (mk-pairs-lits 0 (strbuf-new n)))
+         (lh (cat (bytes-byte (fxor (fxshl (fxand n 15) 4) 12))
+                  (bytes-byte (fxand (fxshr n 4) 255))
+                  (bytes-byte (fxand (fxshr n 12) 255))))
+         (bs (mk-pairs-pack (append (mk-pairs-fields 0 63 nil) (list (fxor 63 384))) 0 0 (strbuf-new 6000)))
+         (pay (cat lh lits (bytes-byte (fx+ 128 (fxshr n 8))) (bytes-byte (fxand n 255))
+                   (bytes-byte 88) (bytes-byte 1) (bytes-byte 3) (hex "11e0efff7f01") bs))
+         (b0 (cat (le24 (fxshl (len seed) 3)) seed))
+         (b1 (cat (le24 (fxor 5 (fxshl (len pay) 3))) pay)))
+    (cat (hex "28b52ffda0") (bytes-u32 (len exp)) b0 b1)))
+
+;; Regressions for scaled extra-bit routing: RLE tables with extra bits and 1-in-16 match extra bits must
+;; decode exactly (a fixed budget once sent all three to a loop that bounces on extra bits). The workspace
+;; cmov frame fails if `seq-u8-fast-cmov` stops producing bytes, and the repeat-offset frame has an absent
+;; middle FSE log lane, so `flogs-all-valid?` must reject it.
+;; Checks the RLE extra-bit frames on their own, so their buffers don't stay live beside later checks.
+(def- eb-rle-checks () -> bool
+  (and (expect "RLE LL16 extra bits 6800" (z/decompress (mk-rle-eb-frame 6800 16 0 (b/repeat-byte 65 108800) 129208)) (b/repeat-byte 65 129208))
+       (expect "RLE ML32 extra bits 3300" (z/decompress (mk-rle-eb-frame 3300 4 32 (b/repeat-byte 65 13200) 128708)) (b/repeat-byte 65 128708))
+       (expect "ML extra bits every 16th 12288" (z/decompress (mk-m16-frame)) (b/repeat-byte 65 109832))))
+
+;; Checks the sparse-pairs frame on its own.
+(def- eb-pairs-check () -> bool
+  (let ((exp-p (mk-pairs-exp 0 8 (u8-vec-copy-str (u8-vec-make 200000 0) 0 "zw1r7B3!"))))
+    (expect "sparse extra-bit pairs chunk reprobe" (z/decompress (mk-pairs-frame exp-p)) exp-p)))
+
+;; Checks the workspace cmov frame on its own.
+(def- eb-cmov-check () -> bool
+  (let ((f-cm (mk-cmov-frame)))
+    (w20-wksp-check (list (vec f-cm 0 (len f-cm) (z/empty-dictionary) 67108864 8388608 t
+                               (mk-cmov-exp 0 (u8-vec-make 40960 0)))))))
+
+(def- zstd-eb-routing-regressions () -> bool
+  (and (eb-rle-checks) (eb-pairs-check) (eb-cmov-check)
+       (reject "repeat offset absent middle log" (z/decompress (hex "28b52ffda0040000002d0000000130ffff")) "")
+       (zs/flogs-all-valid? 65793)
+       (not (zs/flogs-all-valid? 131584))
+       (not (zs/flogs-all-valid? 131074))
+       (not (zs/flogs-all-valid? 514))
+       (zs/flogs-all-valid? 66051)))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (joined-output-regressions) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wksp-fast1-lg6-reuse-ok?) (wave2-hot-loop-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants) (p9-pair-regressions) (zstd-seq-fast-lit-regressions) (huff-fse-tail-regressions)
+  (if (and (frames) (entropy) (limits) (zstd-eb-routing-regressions) (joined-output-regressions) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wksp-fast1-lg6-reuse-ok?) (wave2-hot-loop-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants) (p9-pair-regressions) (zstd-seq-fast-lit-regressions) (huff-fse-tail-regressions)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)

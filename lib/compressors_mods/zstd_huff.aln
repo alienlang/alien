@@ -685,14 +685,12 @@
            (rem (fx- left n32)))
       (if (fx> rem 0) (raw-to-u8-1 s rem (fx+ q n32) (fx+ dpos n32) d1) d1)))
 
-  ;; Adaptive X3/X2 table gate shared across stateless & workspace paths: skips wasteful `build-tab2` on high-entropy streams.
-  (defmacro huff-want-x2? (depth n k fmt r min-n)
-    `(let ((d# ,depth) (n# ,n) (mn# ,min-n))
-       (and (fx>= n# mn#)
+  ;; Adaptive X3/X2 table gate shared across stateless & workspace paths. A deep tree needs 32 KiB of literals before the 2048-entry fused build pays for itself, while a shallow one pays it back at 4 KiB.
+  (defmacro huff-want-x2? (depth n k fmt r)
+    `(let ((d# ,depth) (n# ,n))
+       (and (fx>= n# (fxshl 4096 (if (fx< d# 9) 0 3)))
             (or (fx= ,fmt 0)
-                (and (cond ((fx< d# 9) t)
-                           ((fx= d# 9) (and (fx>= n# (if (fx> mn# 2048) 8192 2048)) (fx<= (fxshl ,k 3) (fx* n# 5))))
-                           (t (fx<= (fxshl ,k 3) (fx* n# 6))))
+                (and (or (fx< d# 9) (fx<= (fxshl ,k 3) (fx* n# 6)))
                      (fx< ,r 134217720))))))
 
   ;; Parses literal header and (if kind == 2) Huffman tree + adaptive X2 tab2 warmup without touching the literal buffer.
@@ -718,7 +716,7 @@
                          (if (or (fx< start 0) (fx= depth 0) (null tab))
                            (values "zstd: invalid Huffman tree" 0 0 p p 0 prev)
                            (let* ((cached (huff-tab2 tree))
-                                  (want-x2 (and (null cached) (huff-want-x2? depth n k fmt r (if (fx= kind 3) 2048 4096))))
+                                  (want-x2 (and (null cached) (huff-want-x2? depth n k fmt r)))
                                   (tree2 (if want-x2
                                            (let (((t2 (i32-vec 2048)) (build-tab2 tab (fx- 11 depth) 0 (i32-vec-make 2048 0))))
                                              (make-huff depth tab t2 nil))
@@ -943,8 +941,8 @@
                         (dstart (if (fx= kind 2) (i32-vec-ref fs1 279) hs))
                         (ec (if (and (fx>= kind 2) (fx<= depth 0)) 21 0))
                         (nhs (cond
-                               ((fx= kind 2) (fxor depth (fxor 32 (if (huff-want-x2? depth n k fmt r 4096) 80 0))))
-                               ((and (fx= kind 3) (fx= (fxand hs-clean 16) 0) (huff-want-x2? depth n k fmt r 2048)) (fxor depth 80))
+                               ((fx= kind 2) (fxor depth (fxor 32 (if (huff-want-x2? depth n k fmt r) 80 0))))
+                               ((and (fx= kind 3) (fx= (fxand hs-clean 16) 0) (huff-want-x2? depth n k fmt r)) (fxor depth 80))
                                (t hs-clean)))
                         ((s0 (!i32-vec 320)) (i32-vec-set fs1 280 ec))
                         ((s1 (!i32-vec 320)) (i32-vec-set s0 281 kind))

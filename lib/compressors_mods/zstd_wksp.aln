@@ -5,7 +5,7 @@
           wksp-prep-block! wksp-build-htab! wksp-build-htab2!
           wksp-pair-save! wksp-pair-parse! wksp-pair-table! wksp-pair-restore!
           wksp-decode-lits! wksp-parse-seq-hdr! wksp-build-ftab!
-          wksp-exec-seqs! wksp-commit-and-prep!
+          wksp-exec-seqs! wksp-cache-eb! wksp-commit-and-prep!
           wksp-finalize-dict-range! wksp-try-fast-dict1!
           wksp-fast1-ftab! wksp-try-raw-1blk! wksp-try-fast-1blk!
           zctx-wksp-step! def-zctx-wksp-runner)
@@ -349,6 +349,12 @@
                ((d3 (!i64-vec 1280)) (fill-lane-fast-wksp m1 1 512 of-lg (i32-vec-ref fscr 266) 128 (i32-vec-ref fscr 267) cb-of fscr d2)))
           (fill-lane-fast-wksp m2 2 768 ml-lg (i32-vec-ref fscr 270) 192 (i32-vec-ref fscr 271) cb-ml fscr d3)))))
 
+  ;; Caches the extra-bit verdict in flogs after table build, so repeat blocks in the workspace never rescan.
+  (def wksp-cache-eb! ((fscr (!i32-vec 320)) (ftab (&i64-vec 1280))) -> (!i32-vec 320)
+    (if (or (not (fx= (i32-vec-ref fscr 288) 2)) (fx> (fxand (i32-vec-ref fscr 301) 4) 0)) fscr
+      (let ((flogs (i32-vec-ref fscr 303)))
+        (i32-vec-set fscr 303 (seq/eb-cache-flogs-fn flogs ftab (fx- (fxand flogs 255) 1) (fx- (fxand (fxshr flogs 16) 255) 1) (i32-vec-ref fscr 312))))))
+
   ;; Stage E1: executes sequences via the single shared L1I-resident `exec-seqs-borrow-0` (`o0 == 0`) or `exec-seqs-borrow`.
   (def wksp-exec-seqs! ((s str) (dstr str) (du8 u8-vec) (ent (? seq/Entropy))
                         (fscr (&i32-vec 320)) (ftab (&i64-vec 1280)) (dst !u8-vec)) -> !u8-vec
@@ -361,7 +367,7 @@
                 (end (i32-vec-ref fscr 308)) (cap (i32-vec-ref fscr 309)) (lbase (i32-vec-ref fscr 310))
                 (sstart (i32-vec-ref fscr 311)) (count (i32-vec-ref fscr 312)) (dnf (i32-vec-ref fscr 314))
                 (k (i32-vec-ref fscr 285))
-                (ll-lg (fx- (fxand flogs 255) 1))
+                (ll-lg (fxor (fx- (fxand flogs 255) 1) (fxshr (fxand flogs 50331648) 16)))
                 (of-lg (fx- (fxand (fxshr flogs 8) 255) 1))
                 (ml-lg (fx- (fxand (fxshr flogs 16) 255) 1))
                 (use-ep? (fx> (fxand bf 4) 0))
@@ -599,7 +605,7 @@
           (s-prp (sym "zstd_wksp/wksp-prep-block!")) (s-ht1 (sym "zstd_wksp/wksp-build-htab!"))
           (s-ht2 (sym "zstd_wksp/wksp-build-htab2!")) (s-lit (sym "zstd_wksp/wksp-decode-lits!"))
           (s-shd (sym "zstd_wksp/wksp-parse-seq-hdr!")) (s-ftb (sym "zstd_wksp/wksp-build-ftab!"))
-          (s-exe (sym "zstd_wksp/wksp-exec-seqs!")) (s-cap (sym "zstd_wksp/wksp-commit-and-prep!"))
+          (s-exe (sym "zstd_wksp/wksp-exec-seqs!")) (s-eb (sym "zstd_wksp/wksp-cache-eb!")) (s-cap (sym "zstd_wksp/wksp-commit-and-prep!"))
           (s-psv (sym "zstd_wksp/wksp-pair-save!")) (s-ppa (sym "zstd_wksp/wksp-pair-parse!"))
           (s-ptb (sym "zstd_wksp/wksp-pair-table!")) (s-prs (sym "zstd_wksp/wksp-pair-restore!")))
       `(let* ((s# ,s-in) (dc# ,dc-in) (did# (,f-did dc#)) (ds# (,f-dc dc#)) (du# (,f-du8 dc#))
@@ -620,8 +626,9 @@
               ((ft1# (!i64-vec 1280)) (if (and (fx= (i32-vec-ref fs2# 288) 2) (fx> (fxand (i32-vec-ref fs2# 301) 256) 0))
                                         (,s-ftb en# fs2# ,ftab-in)
                                         ,ftab-in))
-              ((d2# !u8-vec) (,s-exe s# ds# du# en# fs2# ft1# d1#))
-              ((,fscr-out (!i32-vec 320)) (,s-cap s# did# en# d2# fs2#))
+              ((fs3# (!i32-vec 320)) (,s-eb fs2# ft1#))
+              ((d2# !u8-vec) (,s-exe s# ds# du# en# fs3# ft1# d1#))
+              ((,fscr-out (!i32-vec 320)) (,s-cap s# did# en# d2# fs3#))
               ((,dst-out !u8-vec) d2#) ((,ftab-out (!i64-vec 1280)) ft1#)
               ((,htab-out (!i32-vec 2048)) ht1#) ((,htab2-out (!i32-vec 2048)) ht2b#))
          ,body)))
