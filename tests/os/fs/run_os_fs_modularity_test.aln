@@ -3835,6 +3835,41 @@ R=1
                 (sh/path-join root "examples/alien_os/embedded/build_embedded.aln"))
           args))
 
+;; Longest time in seconds for one full embedded build, which takes less than a minute.
+(def- embedded-limit-s () -> i64 600)
+
+;; Worker thread: run the full `build_embedded.aln` build called name, print a failure at once, and send
+;; `(vec 'emb-build pid #(exit-status stdout stderr))` to parent.
+(def- embedded-build-worker ((parent any) (name str) (env (list (pair str str))) (argv (list str))) -> any
+    (!io !fs-ro !exec !actors !try)
+  (let ((r (sh/exec-timeout (embedded-limit-s) env argv "")))
+    (if (fx= (at r 0) 0) nil
+      (print-err (cat "[FAIL] embedded build (" name ") exit " (str (at r 0)) ": " (s/trim (at r 2)))))
+    (send parent (vec 'emb-build (self) r))))
+
+;; Start both full embedded builds in the background: text report, and JSON report without Node. They read the tree and
+;; write only to their own temporary directory, so the source audits can run meanwhile. Pass each of the two returned pids
+;; to `embedded-build-await` exactly once.
+(def- embedded-builds-start ((root str)) -> (list any) (!io !fs-ro !exec !actors !try)
+  (let ((p1 (spawn embedded-build-worker (list (self) "text" nil (embedded-cmd root nil))))
+        (p2 (spawn embedded-build-worker (list (self) "json-no-node" (list (cons "ALIEN_BUILD_EMBEDDED_NO_NODE" "1"))
+                                               (embedded-cmd root (list "--json"))))))
+    (monitor p1)
+    (monitor p2)
+    (list p1 p2)))
+
+;; Wait for one background build: `(vec exit-status stdout stderr)`. A worker that died, or that has not answered 30 s after
+;; the limit of its build, yields a failed result. The test then ends without that build: a process of it that has moved to a
+;; session of its own and still holds the output pipe can stay.
+(def- embedded-build-await ((pid any)) -> (vec any) (!io !actors)
+  (let ((why (recv-match
+               ((vec 'emb-build p r) :when (equal p pid) r)
+               ((list 'down p _reason) :when (equal p pid) "embedded build worker died")
+               ((:after (fx* 1000 (fx+ (embedded-limit-s) 30))) "embedded build did not end at its limit"))))
+    (if (stringp why)
+      (progn (print-err (cat "[FAIL] " why)) (vec 1 "" why))
+      why)))
+
 ;; Run `build_embedded.aln --audit-file` on a neutral-named fixture, verify `run_rc=0`, exact ELF `.text` + Wasm
 ;; `name`-section counts, and exact required representative helper symbol names in both ELF and Wasm audits.
 (def- run-audit-probe-case ((root str) (src str) (expect-crypto bool)
@@ -3888,17 +3923,16 @@ R=1
              (cons ok-w (fx+ child-skips 1))))
           (t (cons (chk nil (cat label " invalid or unexplained text_status=" tst) ok-w) child-skips)))))))
 
-;; Node-absent `--json` regression: run `build_embedded.aln --json` with `ALIEN_BUILD_EMBEDDED_NO_NODE=1`
+;; Node-absent `--json` regression: take the result r of `build_embedded.aln --json` with `ALIEN_BUILD_EMBEDDED_NO_NODE=1`
 ;; and parse the complete stdout unconditionally via strict RFC 8259 `sjson/decode` (works even without `node`),
 ;; asserting zero `[SKIP]` lines and `wasm_validate_status == "skipped"` for baseline, t0, and t1.
-(def- test-json-no-node-probe ((root str) (tmp str)) -> (pair bool i64) (!io !fs-ro !exec !try)
+(def- test-json-no-node-probe ((root str) (tmp str) (r (vec any))) -> (pair bool i64) (!io !fs-ro !exec !try)
   (let ((env-bin (sh/which "env")))
     (if (null env-bin)
       (progn
         (print "[SKIP] json_no_node: env not found")
         (cons t 1))
-      (let* ((r (sh/exec-cmd (cons env-bin (cons "ALIEN_BUILD_EMBEDDED_NO_NODE=1" (embedded-cmd root (list "--json")))) ""))
-             (out (at r 1))
+      (let* ((out (at r 1))
              (dr (if (fx= (at r 0) 0) (sjson/decode out) (cons 'err "exec failed")))
              (ok-json (and (equal (car dr) 'ok) (mapp (cdr dr))))
              (obj (if ok-json (cdr dr) (map)))
@@ -4153,7 +4187,7 @@ R=1
 ;; Production-pipeline linked control + negative probes across 5 neutral-named zero-import fixtures
 ;; (all verified `run_rc=0`): clean unkeyed SHA-256 (`ctrl_zero.aln`), AEAD/GHASH/ChaCha (`case_alpha.aln`),
 ;; HMAC (`case_beta.aln`), SHA-512 (`case_gamma.aln`), and ECC VM (`case_delta.aln`).
-(def- test-linked-crypto-builtin-probe ((root str)) -> (pair bool i64) (!io !fs-ro !fs !exec !try)
+(def- test-linked-crypto-builtin-probe ((root str) (r-json (vec any))) -> (pair bool i64) (!io !fs-ro !fs !exec !try)
   (sh/with-temp-dir "alien-modularity-unit"
     (lambda ((tmp str))
       (let* ((f0 (sh/path-join tmp "ctrl_zero.aln"))
@@ -4183,13 +4217,13 @@ R=1
              (r-nt (if (car r6) (test-wasm-nontrampoline-probe root tmp f7) (cons nil 0)))
              (r-vt (if (car r-nt) (test-wasm-var-thunk-forgery-probe root tmp f5) (cons nil 0)))
              (r-eb (if (car r-vt) (test-wasm-empty-body-probe root tmp) (cons nil 0)))
-             (r-nn (if (car r-eb) (test-json-no-node-probe root tmp) (cons nil 0)))
+             (r-nn (if (car r-eb) (test-json-no-node-probe root tmp r-json) (cons nil 0)))
              (r-ae (if (car r-nn) (test-t1-enc-aead-gate-probe root tmp) (cons nil 0))))
         (cons (car r-ae) (fx+ (cdr r0) (fx+ (cdr r1) (fx+ (cdr r2) (fx+ (cdr r3) (fx+ (cdr r4) (fx+ (cdr r5) (fx+ (cdr r6) (fx+ (cdr r-nt) (fx+ (cdr r-vt) (fx+ (cdr r-eb) (fx+ (cdr r-nn) (cdr r-ae)))))))))))))))))
 
-;; Run `build_embedded.aln` (default text mode) and verify linked native ELF and Wasm deltas, zero-crypto, and T1-Enc bounds.
-(def- test-linked-deltas ((root str)) -> (vec any) (!io !fs-ro !fs !exec !try)
-  (let* ((r (sh/exec-cmd (embedded-cmd root nil) ""))
+;; Take the background results of `build_embedded.aln` (default text mode, then `--json`) and verify linked native ELF and Wasm deltas, zero-crypto, and T1-Enc bounds.
+(def- test-linked-deltas ((root str) (emb (vec any))) -> (vec any) (!io !fs-ro !fs !exec !try)
+  (let* ((r (at emb 0))
          (out (at r 1))
          (lines (s/split-lines out))
          (skips (propagate-skips lines 0))
@@ -4297,7 +4331,7 @@ R=1
                    ((res/ok-val enc-pr)
                     (check-t1-enc-metrics-core lenc t1-delf t1-os t1-user t1-wasm t1-dwasm t1-dgz t1-text-st t1-gz-st ok nil))
                    (t ok)))
-             (pr (if ok (test-linked-crypto-builtin-probe root) (cons nil 0)))
+             (pr (if ok (test-linked-crypto-builtin-probe root (at emb 1)) (cons nil 0)))
              (ok (car pr))
              (skips2 (fx+ skips (cdr pr))))
         (if ok
@@ -4324,7 +4358,7 @@ R=1
     (t (parse-base-ref-loop (cdr args) found val))))
 
 ;; Suite entrypoint: run all 4 modularity verification phases and report exact `(passed=..., partial=..., skipped=...)`.
-(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
          (strict-git (not (null (member "--strict-zero-crypto-git" args))))
          (req-git-base (not (null (member "--require-git-base" args))))
@@ -4345,11 +4379,18 @@ R=1
        (progn (print-err "[FAIL] os_fs_modularity: run from Alien repo root") 1))
       (t
       (let* ((base-info (res/ok-val r-base))
-             (r1 (test-six-profile-closures root))
-             (r2 (test-negative-forbidden-probes root))
-             (r3 (test-zero-crypto-and-actors root strict-git (car base-info) (cdr base-info) req-git-base))
-             (r4 (test-linked-deltas root))
-             (tot (fold-results (list r1 r2 r3 r4) t 0 0 0))
+             (builds (embedded-builds-start root))
+             (audits (xa-try (lambda ()
+                       (let* ((r1 (test-six-profile-closures root))
+                              (r2 (test-negative-forbidden-probes root))
+                              (r3 (test-zero-crypto-and-actors root strict-git (car base-info) (cdr base-info) req-git-base)))
+                         (list r1 r2 r3)))))
+             ;; An audit's error goes on only when both builds have answered or passed their time limit. A process of a build
+             ;; that has moved to a session of its own can stay.
+             (emb-text (embedded-build-await (car builds)))
+             (emb (vec emb-text (embedded-build-await (car (cdr builds)))))
+             (rs (if (eq (at audits 0) 'ok) (at audits 1) (error (at audits 1))))
+             (tot (fold-results (append rs (list (test-linked-deltas root emb))) t 0 0 0))
              (ok (at tot 0))
              (passed (at tot 1))
              (partial (at tot 2))
