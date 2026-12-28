@@ -1568,6 +1568,15 @@
       "tests/stdlib/media/gif_webp_hostile/stack_bmp_rle.aln"
       "tests/stdlib/media/gif_webp_hostile/stack_vp8l_decode.aln"
       "tests/stdlib/media/gif_webp_hostile/stack_vp8l_encode.aln"
+      "tests/stdlib/media/audio/fixtures_mods/bytes.aln"
+      "tests/stdlib/media/audio/fixtures_mods/flac_helpers.aln"
+      "tests/stdlib/media/audio/fixtures_mods/signals.aln"
+      "tests/stdlib/media/audio/flac_par_mods/false_sync_errors.aln"
+      "tests/stdlib/media/audio/flac_par_mods/thread_parity.aln"
+      "tests/stdlib/media/dsp/iir_mods/biquads_sosfilt.aln"
+      "tests/stdlib/media/dsp/iir_mods/butterworth.aln"
+      "tests/stdlib/media/gif_webp/webp_parallel_mods/budget_mutants.aln"
+      "tests/stdlib/media/gif_webp/webp_parallel_mods/thread_parity.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

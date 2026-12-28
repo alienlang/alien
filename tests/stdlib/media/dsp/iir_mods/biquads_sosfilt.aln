@@ -1,0 +1,60 @@
+;;; tests/stdlib/media/dsp/iir_mods/biquads_sosfilt.aln -- RBJ biquad analytic gains and SOS filtering reference checks.
+
+(module dsp.iir_mods.biquads_sosfilt
+  (export test-biquads test-sosfilt)
+  (import num.dsp :as dsp)
+  (import media_stdlib_helpers :only (assert!))
+  (import dsp.fixtures :only (near? okv oks err? noise tone max-diff))
+  (import dsp.sos4_par64 :only (test-sos4-par64-boundaries))
+
+  ;; Cookbook biquad magnitude at f.
+  (def- bq-gain ((kind sym) (f0 f64) (q f64) (g f64) (f f64)) -> f64
+    (dsp/dsp-sos-gain-at (oks (dsp/dsp-sos-new (okv (dsp/dsp-biquad-coeffs kind 48000.0 f0 q g) "bq")) "bqs") f 48000.0))
+
+  ;; RBJ biquads: analytic gains at the design frequency, DC and Nyquist.
+  (def test-biquads () -> bool
+    (and (assert! (near? (bq-gain 'lowpass 1000.0 2.0 0.0 1000.0) 2.0 1.0e-9) "lowpass |H(f0)| = Q")
+         (assert! (near? (bq-gain 'lowpass 1000.0 2.0 0.0 0.0) 1.0 1.0e-12) "lowpass DC gain")
+         (assert! (near? (bq-gain 'highpass 3000.0 0.5 0.0 3000.0) 0.5 1.0e-9) "highpass |H(f0)| = Q")
+         (assert! (near? (bq-gain 'highpass 3000.0 0.5 0.0 23999.0) 1.0 1.0e-6) "highpass Nyquist gain")
+         (assert! (near? (bq-gain 'bandpass 2000.0 4.0 0.0 2000.0) 1.0 1.0e-9) "bandpass peak gain")
+         (assert! (near? (bq-gain 'notch 2000.0 4.0 0.0 2000.0) 0.0 1.0e-9) "notch null")
+         (assert! (near? (bq-gain 'allpass 2000.0 0.7 0.0 517.0) 1.0 1.0e-12) "allpass flat 517 Hz")
+         (assert! (near? (bq-gain 'allpass 2000.0 0.7 0.0 9017.0) 1.0 1.0e-12) "allpass flat 9017 Hz")
+         (assert! (near? (bq-gain 'peaking 1500.0 1.0 6.0 1500.0) (dsp/dsp-db-to-amp 6.0) 1.0e-9) "peaking +6 dB")
+         (assert! (near? (bq-gain 'peaking 1500.0 1.0 -9.0 1500.0) (dsp/dsp-db-to-amp -9.0) 1.0e-9) "peaking -9 dB")
+         (assert! (near? (bq-gain 'lowshelf 300.0 0.7071 6.0 0.0) (dsp/dsp-db-to-amp 6.0) 1.0e-9) "lowshelf DC")
+         (assert! (near? (bq-gain 'lowshelf 300.0 0.7071 6.0 23990.0) 1.0 1.0e-3) "lowshelf Nyquist")
+         (assert! (near? (bq-gain 'highshelf 8000.0 0.7071 -4.0 0.0) 1.0 1.0e-9) "highshelf DC")
+         (assert! (near? (bq-gain 'highshelf 8000.0 0.7071 -4.0 23999.0) (dsp/dsp-db-to-amp -4.0) 1.0e-3) "highshelf Nyquist")
+         (assert! (err? (dsp/dsp-biquad-coeffs 'lowpass 48000.0 0.0 1.0 0.0)) "f0 = 0 rejected")
+         (assert! (err? (dsp/dsp-biquad-coeffs 'lowpass 48000.0 1000.0 0.0 0.0)) "Q = 0 rejected")
+         (assert! (err? (dsp/dsp-biquad-coeffs 'wah 48000.0 1000.0 1.0 0.0)) "unknown kind rejected")))
+
+  ;; Direct recursion of one normalized biquad for the impulse response reference.
+  (def- bq-ref ((c f64-vec) (x f64-vec) (y !f64-vec) (i i64) (n i64) (x1 f64) (x2 f64) (y1 f64) (y2 f64)) -> !f64-vec
+    (if (fx>= i n)
+      y
+      (let* ((xi (f64-vec-ref x i))
+             (yi (f64- (f64- (f64+ (f64+ (f64* (f64-vec-ref c 0) xi) (f64* (f64-vec-ref c 1) x1)) (f64* (f64-vec-ref c 2) x2))
+                             (f64* (f64-vec-ref c 4) y1)) (f64* (f64-vec-ref c 5) y2))))
+        (bq-ref c x (f64-vec-set y i yi) (fx+ i 1) n xi x1 yi y1))))
+
+  ;; sosfilt matches the direct-form recursion, is linear, and filtfilt is zero phase.
+  (def test-sosfilt () -> bool
+    (let* ((c (okv (dsp/dsp-biquad-coeffs 'peaking 48000.0 1200.0 1.4 5.0) "pk"))
+           (x (noise 2000 3))
+           (y (okv (dsp/dsp-biquad-filter c x) "bqf"))
+           (yr (bq-ref c x (f64-vec-make 2000 0.0) 0 2000 0.0 0.0 0.0 0.0))
+           (s (oks (dsp/dsp-butter-sos 6 2000.0 48000.0 'lowpass) "b6"))
+           (x2 (noise 2000 9))
+           (ya (okv (dsp/dsp-sos-filter s (f64-vec-axpy 2.0 x2 x)) "lin"))
+           (yb (f64-vec-axpy 2.0 (okv (dsp/dsp-sos-filter s x2) "l2") (okv (dsp/dsp-sos-filter s x) "l1")))
+           (sine (tone 8000 300.0 48000.0 1))
+           (zp (okv (dsp/dsp-sos-filtfilt s sine) "ff")))
+      (and (assert! (f64< (max-diff y yr 0 2000 0.0) 1.0e-12) "biquad TDF-II equals direct form")
+           (assert! (f64< (max-diff ya yb 0 2000 0.0) 1.0e-12) "sosfilt linear")
+           (assert! (f64< (max-diff zp sine 1000 7000 0.0) 1.0e-6) "filtfilt passband zero phase")
+           (assert! (err? (dsp/dsp-sos-filtfilt s (f64-vec-make 10 1.0))) "short filtfilt rejected")
+           (assert! (err? (dsp/dsp-sos-filter s (f64-vec-from-list (list 1.0 (f64 "nan"))))) "NaN rejected")
+           (test-sos4-par64-boundaries)))))

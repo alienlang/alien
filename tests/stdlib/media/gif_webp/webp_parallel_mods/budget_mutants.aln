@@ -1,0 +1,76 @@
+;;; tests/stdlib/media/gif_webp/webp_parallel_mods/budget_mutants.aln -- WebP R3 budget mutant-killing checks and k=1 batch wave parity.
+
+(module gif_webp.webp_parallel_mods.budget_mutants
+  (export webp-par-mutants-r3)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp_encode :as we)
+  (import webp_anim_enc :as wae)
+  (import webp :as wa)
+  (import gif_webp.vp8l_cases :only (mk-vp8l-solid mk-vp8l-solid-padded))
+  (import gif_webp.webp_parallel_mods.fixtures :only (mk-webp-par-img mk-webp-noise-img))
+  (import gif_webp.webp_parallel_mods.thread_parity :only (chk-anim-enc-err-ths chk-anim-dec-err-ths))
+
+  ;; R3 Opus M-A + M-B: kills surviving mutants (anim-par-check-one mid-wave work re-check, par-commit-wave ok-fast
+  ;; clen<=rem-out and work<=rem-work re-checks) and verifies k=1 batch-dec-seq-wave parity & error order.
+  (def webp-par-mutants-r3 ((a6 str)) -> bool
+    (let* ((ths (list 2 3 4 8))
+           (clim (c/codec-default-limits))
+           ;; Mutant 2: anim decode mid-wave work re-check at exact total_work - 1 (1469707) so frames 0..4 succeed,
+           ;; frame 5 passes fwork <= cur-rw, and ONLY the last frame trips anim-par-check-one (fx> tot-w cur-rw).
+           (al-wrk-ok (wa/webp-anim-limits clim 16 65536 65536 1048576 1469708))
+           (al-wrk-mid (wa/webp-anim-limits clim 16 65536 65536 1048576 1469707))
+           (ewm-a (match (wa/webp-decode-anim a6 al-wrk-mid) ((res/Err e) e) ((res/Ok _) "")))
+           (ewm-f (match (wa/webp-decode-anim-fold a6 al-wrk-mid 0 (lambda ((n i64) (_ wa/WebpFrame)) -> i64 (fx+ n 1)))
+                    ((res/Err e) e) ((res/Ok _) "")))
+           ;; Mutant 3: anim encode ok-fast (fx<= clen rem-out) re-check. 3x 64x64 noise (~12.4 KiB each) + bad dur
+           ;; 4th frame (perr="frame duration out of range"); max-output=28000 lets all 3 workers succeed (ro=27932)
+           ;; and passes anim-frame-budget-ok? on f2, so ONLY ok-fast catches f2 before perr!
+           (bad-dur (wae/anim-frame-spec (mk-webp-par-img 64 64 4 9) 0 0 -1 nil nil nil 75))
+           (o3-specs (list (wae/anim-frame-spec (mk-webp-noise-img 64 64 4 11) 0 0 40 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-noise-img 64 64 4 12) 0 0 40 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-noise-img 64 64 4 13) 0 0 40 nil nil nil 75)
+                           bad-dur))
+           (o3-opts (wae/animencopts-with-max-output-bytes (wae/webp-anim-enc-default-opts 64 64) 28000))
+           (o3-want (match (wae/webp-encode-anim o3-specs o3-opts) ((res/Err e) e) ((res/Ok _) "")))
+           ;; Mutant 4: anim encode ok-fast (fx<= work-used rem-work) re-check. 3x 32x32 non-autocrop + bad dur 4th
+           ;; frame; max-work = 2.5 * frame_work lets all 3 workers succeed, so ONLY ok-fast catches f2 before perr!
+           (w1 (fx+ (we/webp-encode-work-max 0 1024) 24))
+           (w3-specs (list (wae/anim-frame-spec (mk-webp-noise-img 32 32 4 21) 0 0 40 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-noise-img 32 32 4 22) 0 0 40 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-noise-img 32 32 4 23) 0 0 40 nil nil nil 75)
+                           (wae/anim-frame-spec (mk-webp-par-img 32 32 4 24) 0 0 -1 nil nil nil 75)))
+           (w3-opts (wae/animencopts-with-max-work (wae/webp-anim-enc-default-opts 32 32)
+                                                   (fx+ (fx* w1 2) (fx/ w1 2))))
+           (w3-want (match (wae/webp-encode-anim w3-specs w3-opts) ((res/Err e) e) ((res/Ok _) "")))
+           ;; M-B: k=1 wave (small VP8Ls + one 2048x3584 = 7.3M px solid VP8L -> item-mem > 100 MiB -> k=1!)
+           (sm (mk-vp8l-solid 16 16 10 20 30 255))
+           ;; Padded, so it decodes in the fast loop. The tail image is just over the 4 Mi-pixel wave limit and has no
+           ;; padding, so its budgeted decode runs in the bounds-checked tail loop from the first pixel.
+           (big (mk-vp8l-solid-padded 2048 3584 40 50 60 255))
+           (tail (mk-vp8l-solid 2048 2049 70 80 90 255))
+           (k1-ok-v (vec sm sm sm big tail))
+           (k1-err-v (vec sm sm big "NOT_RIFF"))
+           (k1-e0 (match (wa/webp-decode "NOT_RIFF") ((res/Err e) e) ((res/Ok _) ""))))
+      (and (match (wa/webp-decode-anim-par a6 al-wrk-ok 4) ((res/Ok _) t) ((res/Err _) nil))
+           (equal ewm-a "webp: animation work limit exceeded")
+           (chk-anim-dec-err-ths a6 al-wrk-mid ewm-a ewm-f ths)
+           (equal o3-want "webp-anim: output byte budget exceeded")
+           (chk-anim-enc-err-ths o3-specs o3-opts o3-want ths)
+           (equal w3-want "webp-anim: work budget exceeded")
+           (chk-anim-enc-err-ths w3-specs w3-opts w3-want ths)
+           (match (wa/webp-decode-batch-par k1-ok-v 4)
+             ((res/Ok v) (and (fx= (vec-len v) 5)
+                              (fx= (img/image-width (vec-ref v 3)) 2048)
+                              (fx= (img/image-height (vec-ref v 3)) 3584)
+                              (fx= (img/image-byte-at (vec-ref v 3) 0) 40)
+                              (fx= (img/image-width (vec-ref v 4)) 2048)
+                              (fx= (img/image-height (vec-ref v 4)) 2049)
+                              (fx= (img/image-byte-at (vec-ref v 4) 0) 70)
+                              (fx= (img/image-byte-at (vec-ref v 4) 16785404) 70)
+                              (fx= (img/image-byte-at (vec-ref v 4) 16785406) 90)))
+             ((res/Err _) nil))
+           (match (wa/webp-decode-batch-par k1-err-v 4)
+             ((res/Err e) (equal e k1-e0))
+             ((res/Ok _) nil))))))

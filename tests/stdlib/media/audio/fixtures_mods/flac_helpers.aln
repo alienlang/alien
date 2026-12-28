@@ -1,0 +1,36 @@
+;;; tests/stdlib/media/audio/fixtures_mods/flac_helpers.aln -- FLAC round-trip and metadata offset helpers for audio tests.
+
+(module audio.fixtures_mods.flac_helpers
+  (export flac-rt flac-first-frame-off)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import flac_meta :as fm)
+  (import flac :as flac)
+  (import flac_enc :as fe)
+
+  ;; Encodes with o, decodes (sequentially and with 4 runs, the wave pipeline from 32 frames up), and checks samples,
+  ;; MD5 and STREAMINFO.
+  (def flac-rt ((p pcm/Pcm) (o fe/FlacEncOpts)) -> bool
+    (match (fe/flac-encode-opts p o)
+      ((res/Err _) nil)
+      ((res/Ok f)
+       (match (flac/flac-decode-full f (flac/default-flac-opts))
+         ((res/Err _) nil)
+         ((res/Ok d)
+          (let ((si (fm/flacmeta-info (flac/flacdecoded-meta d))))
+            (and (pcm/pcm-equal p (flac/flacdecoded-pcm d))
+                 (or (not (fe/flacencopts-md5 o)) (fx= (pcm/pcm-frames p) 0) (flac/flacdecoded-md5-checked d))
+                 (equal (fm/streaminfo-md5 si) (if (fe/flacencopts-md5 o) (pcm/pcm-md5 p) (pcm/pack-signed-le (i64-vec-make 4 0) 0 4 4)))
+                 (fx= (fm/streaminfo-total si) (pcm/pcm-frames p))
+                 (match (flac/flac-decode-opts f (flac/flac-opts (pcm/default-limits) t 4))
+                   ((res/Ok q) (pcm/pcm-equal p q))
+                   ((res/Err _) nil)))))))))
+
+  ;; Finds byte offset of the first FLAC audio frame by skipping all metadata blocks from offset p.
+  (def flac-first-frame-off ((bs str) (p i64)) -> i64
+    (let* ((hdr (byte bs p))
+           (last (not (fx= (fxand hdr 128) 0)))
+           (sz (fxor (fxshl (byte bs (fx+ p 1)) 16)
+                     (fxor (fxshl (byte bs (fx+ p 2)) 8) (byte bs (fx+ p 3)))))
+           (nxt (fx+ (fx+ p 4) sz)))
+      (if last nxt (flac-first-frame-off bs nxt)))))

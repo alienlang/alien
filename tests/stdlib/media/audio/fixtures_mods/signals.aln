@@ -1,0 +1,55 @@
+;;; tests/stdlib/media/audio/fixtures_mods/signals.aln -- Synthetic integer and float PCM signal generators for audio tests.
+
+(module audio.fixtures_mods.signals
+  (export gen widen fpcm)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import flac_lpc :as m)
+  (import audio :as audio)
+  (import media_stdlib_helpers :only (clampb lcg))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Signal generators
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sample i of channel c for waveform kind at bits: 0 silence, 1 DC, 2 sine, 3 chirp, 4 white noise, 5 pink-ish
+  ;; noise (state carried in st), 6 clipped impulses, 7 square at full scale.
+  (def- wave-at ((kind i64) (i i64) (c i64) (bits i64) (st i64)) -> i64
+    (let* ((amp (fx- (fxshl 1 (fx- bits 1)) 1)) (fa (f64 amp)))
+      (cond
+        ((fx= kind 0) 0)
+        ((fx= kind 1) (fx/ amp (fx+ 3 c)))
+        ((fx= kind 2) (m/f64-round-int (f64* (f64* 0.8 fa) (m/f64-sin (f64* (f64 i) (f64* 0.0628 (f64 (fx+ c 1))))))))
+        ((fx= kind 3) (m/f64-round-int (f64* (f64* 0.7 fa) (m/f64-sin (f64* (f64 i) (f64* 0.00002 (f64 i)))))))
+        ((fx= kind 4) (fx- (fxand st (fx- (fxshl 1 bits) 1)) (fxshl 1 (fx- bits 1))))
+        ((fx= kind 5) st)
+        ((fx= kind 6) (cond ((fx= (fxmod i 97) 0) amp) ((fx= (fxmod i 89) 0) (fx- (fx- amp) 1)) (t (fxmod (fx* i 7) 5))))
+        (t (if (fx< (fxmod i 50) 25) amp (fx- (fx- amp) 1))))))
+
+  ;; Fills n frames of ch channels; st is the noise state (pink noise integrates white noise with leakage).
+  (def- fill-wave ((v !i64-vec) (kind i64) (i i64) (n i64) (ch i64) (c i64) (bits i64) (st i64) (pk i64)) -> !i64-vec
+    (cond
+      ((fx>= i n) v)
+      ((fx>= c ch) (fill-wave v kind (fx+ i 1) n ch 0 bits st pk))
+      (t (let* ((st2 (lcg st)) (w (fx- (fxand st2 (fx- (fxshl 1 (if (fx> bits 30) 30 bits)) 1)) (fxshl 1 (fx- (if (fx> bits 30) 30 bits) 1))))
+                (pk2 (fx+ (fx- pk (fxshr pk 4)) (fxshr w 3)))
+                (s (clampb (wave-at kind i c bits (if (fx= kind 5) pk2 st2)) bits)))
+           (fill-wave (i64-vec-set v (fx+ (fx* i ch) c) s) kind i n ch (fx+ c 1) bits st2 pk2)))))
+
+  ;; Integer PCM of a waveform.
+  (def gen ((kind i64) (n i64) (ch i64) (bits i64) (rate i64)) -> pcm/Pcm
+    (match (pcm/pcm-int rate ch bits (fill-wave (i64-vec-make (fx* n ch) 0) kind 0 n ch 0 bits (fx+ 7 kind) 0))
+      ((res/Ok p) p)
+      ((res/Err _) (pcm/make-pcm rate 1 bits (pcm/container-of bits) 0 nil (pcm/empty-i64) (pcm/empty-f64) 0))))
+
+  ;; The same samples shifted left by k (wasted bits) at bits + k depth.
+  (def widen ((p pcm/Pcm) (k i64)) -> pcm/Pcm
+    (match (audio/convert-bits p (fx+ (pcm/pcm-bits p) k))
+      ((res/Ok q) q)
+      ((res/Err _) p)))
+
+  ;; Float PCM from a list.
+  (def fpcm ((ch i64) (bits i64) (xs (list f64))) -> pcm/Pcm
+    (match (pcm/pcm-float-new 48000 ch bits (f64-vec-from-list xs))
+      ((res/Ok p) p)
+      ((res/Err _) (pcm/make-pcm 48000 1 32 32 0 t (pcm/empty-i64) (pcm/empty-f64) 0)))))

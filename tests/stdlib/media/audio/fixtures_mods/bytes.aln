@@ -1,0 +1,27 @@
+;;; tests/stdlib/media/audio/fixtures_mods/bytes.aln -- Byte string, RIFF/WAVE chunk, and bit-flip helpers for audio tests.
+
+(module audio.fixtures_mods.bytes
+  (export bytes-of fmt-body riff flip)
+  (import media_stdlib_helpers :only (le32))
+
+  ;; A byte string from a list of byte values.
+  (def bytes-of ((xs (list i64))) -> str
+    (bytes-loop xs (strbuf-new (len xs))))
+
+  ;; Appends each byte value of xs.
+  (def- bytes-loop ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (bytes-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+  ;; A 16-byte plain PCM fmt chunk body.
+  (def fmt-body ((ch i64) (rate i64) (bits i64)) -> str
+    (let ((align (fx* ch (fxshr (fx+ bits 7) 3))))
+      (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 16) 1) ch) rate)
+                                                                             (fx* rate align)) align) bits))))
+
+  ;; A RIFF/WAVE file from chunks.
+  (def riff ((chunks str)) -> str
+    (cat "RIFF" (le32 (fx+ 4 (len chunks))) "WAVE" chunks))
+
+  ;; s with the byte at i inverted.
+  (def flip ((s str) (i i64)) -> str
+    (if (or (fx< i 0) (fx>= i (len s))) s (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 255)) (sub s (fx+ i 1) (len s))))))
