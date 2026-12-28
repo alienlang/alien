@@ -8,6 +8,7 @@
 (import sh :as sh)
 (import crypto :as crypto)
 (import rv_mk_wiring :as mkw)
+(import rv_provenance :as prov)
 (import ml_anchors.verify_ml_anchors :as anchors)
 (import ml_anchors.verify_ml_anchor_cases :as cases)
 (import devtools.mod_path :as mp)
@@ -2525,24 +2526,23 @@
                        ".PHONY: verify verify-t9\nverify: verify-t9\nverify-t9:\n\t@set -e; trap 'rm -rf -- \"$$tmp\"' EXIT; build/alien-run diff_check.aln\n" t))))
     f8))
 
-;; Temporary, with the two sets of cache macro bodies in rv_mk_wiring.aln: the edits that turn the cache macros of the
-;; real Makefile into the next set, as #(part old-text new-text).
-(def- next-cache-edits () -> (list (vec str))
+;; The edits that turn the cache macros of the real Makefile into the set before it, as #(part text old-text). The check must
+;; refuse each of the old values in a tree, and accept only the whole old set in a base Makefile.
+(def- old-cache-edits () -> (list (vec str))
   (list
     (vec "SCRIPT_CACHE_SH"
-      (cat "SCRIPT_CACHE_SH = $(CACHE_SH); cache_dir=\"$(BUILD_CACHE_DIR)\"; \\\n"
-           "if cache_init; then export ALIEN_SCRIPT_CACHE=\"$$cache_dir/scripts\"; \\\n"
-           "else export ALIEN_SCRIPT_NO_CACHE=1; fi")
       (cat "define SCRIPT_CACHE_SH\n"
            "$(CACHE_SH); cache_dir=\"$${BUILD_CACHE_DIR:-.build_cache}\"; \\\n"
            "if cache_init && _cache_dir_create \"$$cache_dir/scripts\" \"$$uid\"; then export ALIEN_SCRIPT_CACHE=\"$$cache_dir/scripts\"; \\\n"
            "else unset ALIEN_SCRIPT_CACHE; export ALIEN_SCRIPT_NO_CACHE=1; fi\n"
-           "endef"))
+           "endef")
+      (cat "SCRIPT_CACHE_SH = $(CACHE_SH); cache_dir=\"$(BUILD_CACHE_DIR)\"; \\\n"
+           "if cache_init; then export ALIEN_SCRIPT_CACHE=\"$$cache_dir/scripts\"; \\\n"
+           "else export ALIEN_SCRIPT_NO_CACHE=1; fi"))
     (vec "CACHE_PORTABLE_SH"
-      "_cm_d() { chmod -- 0700 \"$$1\"; }; \\"
-      "_cm_d() { chmod -- u=rwx,go=,a-st \"$$1\"; }; \\")
+      "_cm_d() { chmod -- u=rwx,go=,a-st \"$$1\"; }; \\"
+      "_cm_d() { chmod -- 0700 \"$$1\"; }; \\")
     (vec "CACHE_PORTABLE_SH"
-      "\tdone; _rp_finish \"$${_p:-/}\" ); \\"
       (cat "\tdone; _rp_finish \"$${_p:-/}\" ); \\\n"
            "_cache_parents_safe() ( \\\n"
            "\t_parent=$${1%/*}; _owner=$$2; set --; \\\n"
@@ -2557,11 +2557,9 @@
            "\t\tcase \"$${_mode%:*}\" in 0|\"$$_owner\") ;; *) return 1;; esac; \\\n"
            "\t\t_bits=$$((0$${_mode#*:})); \\\n"
            "\t\t[ $$((_bits & 002)) = 0 ] || [ $$((_bits & 01000)) != 0 ] || return 1; \\\n"
-           "\tdone ); \\"))
+           "\tdone ); \\")
+      "\tdone; _rp_finish \"$${_p:-/}\" ); \\")
     (vec "CACHE_PORTABLE_SH"
-      (cat "\t[ ! -L \"$$1\" ] || return 1; \\\n"
-           "\tif [ ! -e \"$$1\" ]; then (umask 077; mkdir -p -- \"$$1\") || return 1; fi; \\\n"
-           "\t_cache_dir_ready \"$$1\" \"$$2\"; }")
       (cat "\t[ ! -L \"$$1\" ] && _cache_parents_safe \"$$1\" \"$$2\" || return 1; \\\n"
            "\tif [ ! -e \"$$1\" ]; then (umask 077; mkdir -p -m u=rwx,go=,a-st -- \"$$1\") || return 1; fi; \\\n"
            "\t_cache_dir_ready \"$$1\" \"$$2\" && return 0; \\\n"
@@ -2575,17 +2573,19 @@
            "\t   [ \"$${_da%:*}\" = \"$$_duid\" ] && [ \"$${_da#*:}\" != 700 ]; then \\\n"
            "\t\t_q=$$(printf '%s' \"$$2\" | sed \"s/'/'\\\\\\\\''/g\"); \\\n"
            "\t\tprintf \" (mode %04o). Fix with: chmod -- u=rwx,go=,a-st '%s'\" \"0$${_da#*:}\" \"$$_q\" >&2; \\\n"
-           "\tfi; printf '\\n' >&2; )"))
+           "\tfi; printf '\\n' >&2; )")
+      (cat "\t[ ! -L \"$$1\" ] || return 1; \\\n"
+           "\tif [ ! -e \"$$1\" ]; then (umask 077; mkdir -p -- \"$$1\") || return 1; fi; \\\n"
+           "\t_cache_dir_ready \"$$1\" \"$$2\"; }"))
     (vec "CACHE_OS_SH macOS"
-      "_st_ua() { _ua=$$(stat -f '%u:%Mp%Lp' -- \"$$1\") && printf '%s\\n' \"$$_ua\" | sed 's/:0*\\([0-7]\\)/:\\1/'; }; \\"
-      "_st_ua() { _ua=$$(stat -f '%u:%Mp%Lp' -- \"$$@\") && printf '%s\\n' \"$$_ua\" | sed 's/:0*\\([0-7]\\)/:\\1/'; }; \\")
+      "_st_ua() { _ua=$$(stat -f '%u:%Mp%Lp' -- \"$$@\") && printf '%s\\n' \"$$_ua\" | sed 's/:0*\\([0-7]\\)/:\\1/'; }; \\"
+      "_st_ua() { _ua=$$(stat -f '%u:%Mp%Lp' -- \"$$1\") && printf '%s\\n' \"$$_ua\" | sed 's/:0*\\([0-7]\\)/:\\1/'; }; \\")
     (vec "CACHE_OS_SH other"
-      "_st_ua() { stat -c '%u:%a' -- \"$$1\"; }; \\"
-      "_st_ua() { stat -c '%u:%a' -- \"$$@\"; }; \\")
+      "_st_ua() { stat -c '%u:%a' -- \"$$@\"; }; \\"
+      "_st_ua() { stat -c '%u:%a' -- \"$$1\"; }; \\")
     (vec "unexport"
-      "export DERIVED_CACHE_DIR\n"
-      (cat "export DERIVED_CACHE_DIR\n"
-           "unexport ALIEN_SCRIPT_CACHE\n"))))
+      "\nunexport ALIEN_SCRIPT_CACHE\n"
+      "\n")))
 
 ;; Apply each edit whose part passes keep. Nil when the text of one of them is not in mk exactly once.
 (def- edit-mk ((mk str) (edits (list (vec str))) (keep (fn (str) bool))) -> (? str)
@@ -2606,16 +2606,70 @@
         (t (cons 'err (cat (str (length got)) " recipe lines, not " (str (length want))))))
       t)))
 
-;; For each part: all new but this one, and all old but this one. Both sets are incomplete, so both are refused.
+;; mk with the recipes of the old Makefile, where the proof recipes also expand SCRIPT_CACHE_SH. Without this, a base with
+;; old cache macros would keep most of its recipes even when the check does not know those macros.
+(def- old-recipes ((mk (? str))) -> str
+  (s/replace-all (or mk "") "\t@set -eu; PATH=\"$(TOOL_PATH)\"" "\t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\""))
+
+;; Check that got has some of the n recipe lines but not all of them.
+(def- assert-fewer ((label str) (got (list str)) (n i64)) -> i64 (!io)
+  (assert-selftest label (if (and (pairp got) (fx< (length got) n)) (cons 'ok "fewer") (cons 'err (str (length got)))) t))
+
+;; For each part: the old value among the reviewed ones, and the reviewed value among the old ones. Both are refused. As a
+;; base, the first has an unexport that belongs to another set and no recipes, and the second loses those that expand it.
 (def- run-cache-mix-selftests ((tr str) (mk str) (parts (list str)) (fails i64)) -> i64 (!io !fs-ro)
   (if (null parts)
     fails
     (let* ((p (car parts))
-           (f0 (assert-cache-set tr (cat "cache set: old " p " among the new values refused")
-                 (edit-mk mk (next-cache-edits) (lambda ((q str)) -> bool (not (equal q p)))) nil))
-           (f1 (assert-cache-set tr (cat "cache set: new " p " among the old values refused")
-                 (edit-mk mk (next-cache-edits) (lambda ((q str)) -> bool (equal q p))) nil)))
-      (run-cache-mix-selftests tr mk (cdr parts) (fx+ fails (fx+ f0 f1))))))
+           (one-old (edit-mk mk (old-cache-edits) (lambda ((q str)) -> bool (equal q p))))
+           (one-new (edit-mk mk (old-cache-edits) (lambda ((q str)) -> bool (not (equal q p)))))
+           (n (length (mkw/mkw-extract-base-recipe-lines tr mk)))
+           (f0 (assert-cache-set tr (cat "cache set: old " p " among the reviewed values refused") one-old nil))
+           (f1 (assert-cache-set tr (cat "cache set: reviewed " p " among the old values refused") one-new nil))
+           (f2 (assert-selftest (cat "cache set: a base Makefile with old " p " among the reviewed values has no recipes")
+                 (if (and (not (null one-old)) (null (mkw/mkw-extract-base-recipe-lines tr (old-recipes one-old)))) (cons 'ok "none") (cons 'err "kept")) t))
+           (f3 (assert-fewer (cat "cache set: a base Makefile with reviewed " p " among the old values loses the recipes that expand them")
+                 (mkw/mkw-extract-base-recipe-lines tr (old-recipes one-new)) n)))
+      (run-cache-mix-selftests tr mk (cdr parts) (+ fails f0 f1 f2 f3)))))
+
+;; Run git in a scratch repository without the caller's identity, signing or hooks.
+(def- scratch-git ((repo str) (args (list str))) -> (vec any) !exec
+  (sh/exec-cmd (append (list "git" "-C" repo "-c" "user.name=t" "-c" "user.email=t@example.com" "-c" "commit.gpgsign=false"
+                             "-c" "core.hooksPath=/dev/null") args) ""))
+
+;; Commit mk as the Makefile of a scratch base that has the real harness h, and check whether h counts as new evidence for
+;; the proof p when nothing but the base Makefile differs.
+(def- assert-base-evidence ((tr str) (repo str) (label str) (mk (? str)) (want-new bool)) -> i64 (!io !fs !exec)
+  (let* ((h "tests/run_os_formal_test.aln") (p "bench/verify/os/AlienOSModel.lean")
+         (_d (sh/mkdir-p (sh/path-join repo "tests")))
+         (_h (write-file (sh/path-join repo h) (read-file (sh/path-join tr h))))
+         (_m (write-file (sh/path-join repo "Makefile") (or mk "")))
+         (_a (scratch-git repo (list "add" "-A")))
+         (c (scratch-git repo (list "commit" "-q" "--allow-empty" "-m" "base")))
+         (r (scratch-git repo (list "rev-parse" "HEAD")))
+         (new (prov/new-harness-p (vec repo tr (s/trim (at r 1))) p h (read-file (sh/path-join tr p)))))
+    (assert-selftest label
+      (cond
+        ((or (null mk) (not (fx= (at c 0) 0)) (not (fx= (at r 0) 0))) (cons 'err "no base commit"))
+        ((eq (not new) (not want-new)) (cons 'ok "as wanted"))
+        (t (cons 'err (if new "counts as new" "counts as old"))))
+      t)))
+
+;; An unchanged harness that the base Makefile runs is no new evidence, also when that Makefile has the old cache macros.
+(def- run-base-evidence-selftests ((tr str) (tmp str) (mk str)) -> i64 (!io !fs !exec)
+  (let* ((repo (sh/path-join tmp "base_evidence"))
+         (_i (sh/exec-cmd (list "git" "init" "-q" repo) ""))
+         (all (lambda ((_q str)) -> bool t))
+         (old-set (edit-mk mk (old-cache-edits) all))
+         (old (if (null old-set) nil (old-recipes old-set)))
+         (mix (edit-mk mk (old-cache-edits) (lambda ((q str)) -> bool (not (equal q "CACHE_PORTABLE_SH")))))
+         (run "build/alien-run --lib-dir lib tests/run_os_formal_test.aln"))
+    (+ (assert-base-evidence tr repo "base evidence: a harness under the reviewed cache macros is not new" mk nil)
+       (assert-base-evidence tr repo "base evidence: a harness under all old cache macros is not new" old nil)
+       (assert-base-evidence tr repo "base evidence: a harness that the old Makefile does not run is new"
+         (if (null old) nil (edit-mk old (list (vec "x" run "build/alien-run --lib-dir lib tests/other_test.aln")) all)) t)
+       (assert-base-evidence tr repo "base evidence: mixed cache macros do not show that the harness ran"
+         (if (null mix) nil (old-recipes mix)) t))))
 
 ;; The text of mk from the first a through the end of the next z, or "" when it is not there.
 (def- mk-span ((mk str) (a str) (z str)) -> str
@@ -2624,25 +2678,24 @@
     (if (fx< e 0) "" (sub mk i (fx+ e (len z))))))
 
 ;; Each case is #(what old new): mk must be refused with new in place of old, which must be there exactly once.
-(def- run-refused ((tr str) (mk str) (set str) (cases (list (vec str))) (fails i64)) -> i64 (!io !fs-ro)
+(def- run-refused ((tr str) (mk str) (cases (list (vec str))) (fails i64)) -> i64 (!io !fs-ro)
   (if (null cases)
     fails
     (let* ((c (car cases))
            (m (if (equal (at c 1) "") nil (edit-mk mk (list c) (lambda ((_q str)) -> bool t)))))
-      (run-refused tr mk set (cdr cases)
-        (fx+ fails (assert-cache-set tr (cat "cache form: " set " " (at c 0) " refused") m nil))))))
+      (run-refused tr mk (cdr cases)
+        (fx+ fails (assert-cache-set tr (cat "cache form: " (at c 0) " refused") m nil))))))
 
 ;; Each cache macro that belongs outside of every conditional: only its one plain definition with the reviewed text counts.
 (def- plain-form-cases ((mk str) (nms (list str))) -> (list (vec str))
   (if (null nms)
     nil
     (let* ((nm (car nms))
-           (one (equal (mk-span mk (cat "define " nm "\n") "\nendef\n") ""))
-           (head (if one (cat nm " = ") (cat "define " nm "\n")))
-           (d (mk-span mk head (if one "NO_CACHE=1; fi\n" "\nendef\n")))
+           (head (cat "define " nm "\n"))
+           (d (mk-span mk head "\nendef\n"))
            (body (sub d (len head) (len d)))
            (no (lambda ((what str) (new str)) -> (vec str) (vec (cat nm " " what) d new)))
-           (op (lambda ((o str)) -> str (if one (cat nm " " o " " body) (cat "define " nm " " o "\n" body)))))
+           (op (lambda ((o str)) -> str (cat "define " nm " " o "\n" body))))
       (append
         (list
            (funcall no "under ifeq (1,0)" (cat "ifeq (1,0)\n" d "endif\n"))
@@ -2707,10 +2760,6 @@
        (vec "HOST_OS redefined after the macOS test" b (cat b "HOST_OS := Darwin\n"))
        (vec "HOST_OS defined after the macOS test" to-b (cat (sub to-b (len host) (len to-b)) host)))))
 
-;; Check that got has some of the n recipe lines but not all of them.
-(def- assert-fewer ((label str) (got (list str)) (n i64)) -> i64 (!io)
-  (assert-selftest label (if (and (pairp got) (fx< (length got) n)) (cons 'ok "fewer") (cons 'err (str (length got)))) t))
-
 ;; The other macros with one reviewed text, as cases like those above: another form costs the recipes that expand it.
 (def- run-other-form-selftests ((tr str) (mk str) (n i64) (cases (list (vec str))) (fails i64)) -> i64 (!io !fs-ro)
   (if (null cases)
@@ -2744,45 +2793,55 @@
        (assert-cache-set tr "macro form: TV_LEAN_RESOLVE_SH with ?= loses its recipe"
          (funcall with (s/replace-all tv "define TV_LEAN_RESOLVE_SH\n" "define TV_LEAN_RESOLVE_SH ?=\n")) want))))
 
-;; The real Makefile is wired with all old or all new cache macro values and with nothing else.
-(def- run-cache-set-selftests () -> i64 (!io !fs-ro !exec)
+;; The real Makefile is wired with the reviewed cache macro values and with nothing else. A base Makefile may also have the
+;; whole set before it.
+(def- run-cache-set-selftests ((tmp str)) -> i64 (!io !fs !exec)
   (let* ((tr (or (find-trusted-tool-root nil) "."))
          (mk (read-file (sh/path-join tr "Makefile")))
          (want (mkw/mkw-extract-recipe-lines tr mk))
-         (next (edit-mk mk (next-cache-edits) (lambda ((_q str)) -> bool t)))
-         (nx (or next ""))
          (un "\nunexport ALIEN_SCRIPT_CACHE\n")
          (bad-u "_st_u() { stat -c %u -- \"$$1\"; }; \\\n")
          (bad-edit (list (vec "x" bad-u (cat ":; " bad-u))))
          (all (lambda ((_q str)) -> bool t))
+         (old (edit-mk mk (old-cache-edits) all))
+         (gnu (mk-span (or old "") "else\ndefine CACHE_OS_SH\n" "\nendef\nendif\n"))
+         (host (mk-span mk "HOST_OS := " "\n"))
+         (old-un (edit-mk mk (old-cache-edits) (lambda ((q str)) -> bool (not (equal q "unexport")))))
          (base (mkw/mkw-extract-base-recipe-lines tr mk))
-         (base-mix (edit-mk mk (next-cache-edits) (lambda ((q str)) -> bool (equal q "CACHE_PORTABLE_SH"))))
-         (old-un (edit-mk mk (next-cache-edits) (lambda ((q str)) -> bool (equal q "unexport"))))
-         (plain (list "SCRIPT_CACHE_SH" "CACHE_PORTABLE_SH" "CACHE_SH")))
+         (base-un (edit-mk mk (old-cache-edits) (lambda ((q str)) -> bool (equal q "CACHE_PORTABLE_SH"))))
+         (base-mix (edit-mk mk (old-cache-edits) (lambda ((q str)) -> bool (or (equal q "CACHE_PORTABLE_SH") (equal q "unexport"))))))
     (+ (run-cache-mix-selftests tr mk
          (list "SCRIPT_CACHE_SH" "CACHE_PORTABLE_SH" "CACHE_OS_SH macOS" "CACHE_OS_SH other") 0)
-       (assert-selftest "cache set: all old values accepted" (if (pairp want) (cons 'ok "wired") (cons 'err "not wired")) t)
-       (assert-cache-set tr "cache set: all new values with the unexport accepted" next want)
-       (assert-cache-set tr "cache set: all new values without the unexport refused"
-         (edit-mk mk (next-cache-edits) (lambda ((q str)) -> bool (not (equal q "unexport")))) nil)
-       (assert-cache-set tr "cache set: the unexport with all old values refused"
-         old-un nil)
-       (assert-cache-set tr "cache set: all new values with a conditional unexport refused"
-         (edit-mk nx (list (vec "x" un (cat "\nifdef MAYBE" un "endif\n"))) all) nil)
-       (assert-cache-set tr "cache set: an unknown value among the new ones refused" (edit-mk nx bad-edit all) nil)
-       (assert-cache-set tr "cache set: an unknown value among the old ones refused" (edit-mk mk bad-edit all) nil)
-       (assert-selftest "cache set: a base Makefile with all new values keeps its recipes"
-         (if (and (pairp base) (equal (mkw/mkw-extract-base-recipe-lines tr nx) base)) (cons 'ok "same") (cons 'err "changed")) t)
+       (assert-selftest "cache set: the reviewed values with the unexport accepted"
+         (if (pairp want) (cons 'ok "wired") (cons 'err "not wired")) t)
+       (assert-cache-set tr "cache set: all old values refused" old nil)
+       (assert-cache-set tr "cache set: the unexport with all old values refused" old-un nil)
+       (assert-cache-set tr "cache set: the reviewed values without the unexport refused"
+         (edit-mk mk (old-cache-edits) (lambda ((q str)) -> bool (equal q "unexport"))) nil)
+       (assert-cache-set tr "cache set: the reviewed values with a conditional unexport refused"
+         (edit-mk mk (list (vec "x" un (cat "\nifdef MAYBE" un "endif\n"))) all) nil)
+       (assert-cache-set tr "cache set: an unknown value among the reviewed ones refused" (edit-mk mk bad-edit all) nil)
+       (assert-cache-set tr "cache set: an unknown value among the old ones refused" (edit-mk (or old "") bad-edit all) nil)
+       (assert-selftest "cache set: a base Makefile with the reviewed values has recipes"
+         (if (pairp base) (cons 'ok "wired") (cons 'err "not wired")) t)
+       (assert-selftest "cache set: a base Makefile with all old values keeps every recipe"
+         (if (and (pairp base) (not (null old)) (equal (mkw/mkw-extract-base-recipe-lines tr (old-recipes old)) base)) (cons 'ok "same") (cons 'err "changed")) t)
+       (assert-selftest "cache set: a base Makefile with all old values and the unexport has no recipes"
+         (if (and (not (null old-un)) (null (mkw/mkw-extract-base-recipe-lines tr (old-recipes old-un)))) (cons 'ok "none") (cons 'err "kept")) t)
+       (assert-fewer "cache set: a base Makefile with all old values but no CACHE_OS_SH for other hosts loses the recipes that expand them"
+         (mkw/mkw-extract-base-recipe-lines tr (old-recipes (edit-mk (or old "") (list (vec "x" gnu "else\nendif\n")) all))) (length base))
+       (assert-fewer "cache set: a base Makefile with all old values and another HOST_OS loses the recipes that expand them"
+         (mkw/mkw-extract-base-recipe-lines tr (old-recipes (edit-mk (or old "") (list (vec "x" host "HOST_OS := Darwin\n")) all))) (length base))
+       (assert-fewer "cache set: a base Makefile with an unknown value among the old ones loses the recipes that expand it"
+         (mkw/mkw-extract-base-recipe-lines tr (old-recipes (edit-mk (or old "") bad-edit all))) (length base))
        (assert-fewer "cache set: a base Makefile with mixed values loses only the recipes that expand them"
          (mkw/mkw-extract-base-recipe-lines tr (or base-mix mk)) (length base))
-       (assert-fewer "cache set: a base Makefile with an unknown value loses only the recipes that expand it"
-         (mkw/mkw-extract-base-recipe-lines tr (or (edit-mk mk bad-edit all) mk)) (length base))
-       (assert-selftest "cache set: a base Makefile with the unexport and all old values has no recipes"
-         (if (and (not (null old-un)) (null (mkw/mkw-extract-base-recipe-lines tr (or old-un "")))) (cons 'ok "none") (cons 'err "kept")) t)
-       (run-refused tr mk "old" (append (plain-form-cases mk plain) (os-form-cases mk)) 0)
-       (run-refused tr nx "new" (append (plain-form-cases nx plain) (os-form-cases nx)) 0)
+       (assert-selftest "cache set: a base Makefile with an old value and the unexport has no recipes"
+         (if (and (not (null base-un)) (null (mkw/mkw-extract-base-recipe-lines tr (or base-un "")))) (cons 'ok "none") (cons 'err "kept")) t)
+       (run-refused tr mk (append (plain-form-cases mk (list "SCRIPT_CACHE_SH" "CACHE_PORTABLE_SH" "CACHE_SH")) (os-form-cases mk)) 0)
        (run-other-form-selftests tr mk (length want) (other-form-cases mk) 0)
-       (run-tv-form-selftests tr mk want))))
+       (run-tv-form-selftests tr mk want)
+       (run-base-evidence-selftests tr tmp mk))))
 
 ;; Check that a copy of the real Makefile stays wired, and loses all wiring once extra adds a definition to it.
 (def- assert-real-mk-extra ((tr str) (mk str) (label str) (extra str) (want-ok bool)) -> i64 (!io !fs-ro)
@@ -2801,7 +2860,7 @@
     (assert-selftest label (cons 'err "CACHE_OS_SH block not found or unchanged") t)
     (assert-real-mk-extra tr (s/replace-all mk old new) label "" want-ok)))
 
-;; Rearrange the two reviewed CACHE_OS_SH bodies of the real Makefile: only one active definition per host is accepted.
+;; Rearrange the two reviewed CACHE_OS_SH bodies of the real Makefile: only the reviewed one in each branch is accepted.
 (def- run-mk-cache-os-selftests ((tr str) (mk str)) -> i64 (!io !fs-ro)
   (let* ((b (mk-cache-os-block mk))
          (else-at (string-find b "\nelse\n" 0))
@@ -2818,7 +2877,7 @@
                        (cat (sub b 0 25) mac "endif\n") nil)))
          (f6 (fx+ f5 (assert-cache-os tr mk "CACHE_OS_SH: a definition under another condition rejected" b
                        (cat "ifdef MAYBE\n" gnu "endif\n") nil))))
-    (fx+ f6 (assert-cache-os tr mk "CACHE_OS_SH: one unconditional definition accepted" b gnu t))))
+    (fx+ f6 (assert-cache-os tr mk "CACHE_OS_SH: one unconditional definition rejected" b gnu nil))))
 
 ;; Append one definition at a time to the real Makefile, whose verify-* recipes never expand the cache macros themselves.
 (def- run-mk-cache-def-selftests () -> i64 (!io !fs-ro !exec)
@@ -2882,7 +2941,7 @@
                          (cat hdr ".SHELLFLAGS := -c true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
          (f15 (fx+ f14 (assert-mk-wiring tmp "r15 negative: MAKEFLAGS += -n poisons entire Makefile wiring"
                          (cat hdr "MAKEFLAGS += -n\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))))
-    (fx+ (fx+ f15 (fx+ (run-cache-set-selftests) (run-mk-cache-def-selftests))) (run-mk-r16-selftests tmp pre base))))
+    (fx+ (fx+ f15 (fx+ (run-cache-set-selftests tmp) (run-mk-cache-def-selftests))) (run-mk-r16-selftests tmp pre base))))
 
 ;; Run Round-16 closed-world Makefile scanner negative regressions (11 isolated Makefiles) inside tmp.
 (def- run-mk-r16-selftests ((tmp str) (pre str) (base str)) -> i64 (!io !fs)
@@ -3419,7 +3478,7 @@
              (f14 (fx+ f13 (run-topic-folder-selftests tmp)))
              (_rm (sh/rm-rf tmp)))
         (if (fx= f14 0)
-          (progn (print "[PASS] check-lean-pins --self-test: 372/372 checks passed") 0)
+          (progn (print "[PASS] check-lean-pins --self-test: 335/335 checks passed") 0)
           (progn (print-err (cat "[FAIL] check-lean-pins --self-test: " (str f14) " failure(s)")) 1))))))
 
 ;; Parse CLI arguments into #(root expect-lean all-p st-p req-lean help-p paths err-msg).

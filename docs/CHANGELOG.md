@@ -234,6 +234,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   Make recipes no longer inherit `ALIEN_SCRIPT_CACHE` from the caller, and the hygiene gate rejects a second or
   target-specific definition of a cache macro. `make clean-cache` refuses an unmarked
   cache that `alien-run` created and asks the user to remove it manually; `alien-run` never writes the marker.
+  The `make verify` wiring check again accepts only one set of cache macro bodies, the current one.
+  It still reads the set before it in the Makefile of a base commit, so harnesses that already ran there do not look new.
 
 - **`AlienJniBridge.loadLibrary()` in a packed Android module:** The call failed when it came first in an app that has only
   the packed module, because it asked only for `libalien_touch_jni.so` and the module ships `libalientouch.so`. It now

@@ -12,6 +12,8 @@
 
 (import acr_fixture_registry :only (layout-problems any-aln-p entry-why parent-dir))
 (import crypto :as cr)
+(import make_cache_macros :only (tok-contains mk-drop-var-mods mk-strip-assign-op))
+(import make_cache_macros :as mcm)
 (import sh :as sh)
 (import str :as s)
 (import test_tree :as tt)
@@ -61,30 +63,6 @@
   (if (sh/dir-p dir)
     (pick-either (sys-readdir dir) prefix suffix alt-suffix nil)
     (error (cat "check-test-hygiene: missing required dir: " dir))))
-
-;; True iff byte c is an ASCII identifier/filename-stem byte [A-Za-z0-9_].
-(def- word-byte-p ((c i64)) -> bool
-  (or (and (fx>= c 48) (fx<= c 57))
-      (and (fx>= c 65) (fx<= c 90))
-      (and (fx>= c 97) (fx<= c 122))
-      (fx= c 95)))
-
-;; True iff needle occurs in haystack bounded on both sides by non-word bytes (blocks `Raft` matching `RaftSafety`).
-(def- tok-contains-loop ((hay str) (needle str) (pos i64) (hn i64) (nn i64)) -> bool
-  (let ((hit (string-find hay needle pos)))
-    (if (fx< hit 0)
-      nil
-      (let* ((end (fx+ hit nn))
-             (lo-ok (or (fx= hit 0) (not (word-byte-p (byte hay (fx- hit 1))))))
-             (hi-ok (or (fx>= end hn) (not (word-byte-p (byte hay end))))))
-        (if (and lo-ok hi-ok)
-          t
-          (tok-contains-loop hay needle (fx+ hit 1) hn nn))))))
-
-;; Word-bounded substring check for filenames and stems.
-(def- tok-contains ((hay str) (needle str)) -> bool
-  (let ((nn (len needle)))
-    (if (fx= nn 0) nil (tok-contains-loop hay needle 0 (len hay) nn))))
 
 ;; Strip `#` comments from one Makefile line and replace tabs with spaces.
 (def- clean-mk-line ((ln str)) -> str
@@ -1982,20 +1960,6 @@
         ((tok-contains (clean-mk-line (car lines)) ".RECIPEPREFIX") t)
         (t (mk-has-recipeprefix-p (cdr lines)))))
 
-;; Drop leading GNU make variable-definition modifier keywords (`override`, `export`, `private`).
-(def- mk-drop-var-mods ((ws (list str))) -> (list str)
-  (if (and (pairp ws) (or (equal (car ws) "override") (equal (car ws) "export") (equal (car ws) "private")))
-    (mk-drop-var-mods (cdr ws))
-    ws))
-
-;; Strip trailing assignment operator prefixes (`:`, `+`, `?`, `!`) from a trimmed LHS slice before `=`.
-(def- mk-strip-assign-op ((lhs str)) -> str
-  (let ((n (len lhs)))
-    (if (fx= n 0)
-      ""
-      (let ((b (byte lhs (fx- n 1))))
-        (if (or (fx= b 58) (fx= b 43) (fx= b 63) (fx= b 33)) (mk-strip-assign-op (sub lhs 0 (fx- n 1))) lhs)))))
-
 ;; The variable name defined by a non-tab Makefile logical line (`VAR = ...`, `VAR := ...`, `define VAR`), or "".
 (def- mk-var-def-lhs ((joined str)) -> str
   (let ((ws (mk-drop-var-mods (s/split-ws joined))))
@@ -2043,203 +2007,6 @@
                       (fx< c 0))
                 t
                 (mk-indirect-target-ref-p rest target)))))))))
-
-;; True iff an odd number of backslashes ends just before i, so that they escape byte i or, at the end, join the next line.
-(def- mk-odd-bs-p ((l str) (i i64)) -> bool
-  (and (fx> i 0) (fx= (byte l (fx- i 1)) 92) (not (mk-odd-bs-p l (fx- i 1)))))
-
-;; Join l and its continuation lines, comments and tabs included; returns (text . lines after it).
-(def- mk-logical ((l str) (rest (list str))) -> (pair str (list str))
-  (if (and (mk-odd-bs-p l (len l)) (pairp rest))
-    (mk-logical (cat (sub l 0 (fx- (len l) 1)) " " (car rest)) (cdr rest))
-    (cons l rest)))
-
-;; Index after the make reference whose body starts at i, up to its matching close byte, or n when it has none.
-(def- mk-ref-end ((l str) (i i64) (n i64) (open i64) (close i64) (depth i64)) -> i64
-  (cond
-    ((fx>= i n) n)
-    ((fx= (byte l i) close) (if (fx= depth 1) (fx+ i 1) (mk-ref-end l (fx+ i 1) n open close (fx- depth 1))))
-    (t (mk-ref-end l (fx+ i 1) n open close (if (fx= (byte l i) open) (fx+ depth 1) depth)))))
-
-;; Cover every $(...), ${...} and escaped `$$` of l with `$`, so that no operator or `#` in them counts. Offsets stay the same.
-(def- mk-cover-refs ((l str) (i i64) (acc (list str))) -> str
-  (let* ((n (len l)) (d (string-find l "$" i)))
-    (if (or (fx< d 0) (fx>= (fx+ d 1) n))
-      (bytes-concat (reverse (cons (sub l i n) acc)))
-      (let* ((c (byte l (fx+ d 1)))
-             (end (cond ((fx= c 40) (mk-ref-end l (fx+ d 2) n 40 41 1)) ((fx= c 123) (mk-ref-end l (fx+ d 2) n 123 125 1))
-                        (t (fx+ d 2)))))
-        (mk-cover-refs l end (cons (s/repeat "$" (fx- end d)) (cons (sub l i d) acc)))))))
-
-;; Offset of the first `#` in covered text f that starts a comment, or its length.
-(def- mk-comment-at ((f str) (from i64)) -> i64
-  (let ((h (string-find f "#" from)))
-    (cond ((fx< h 0) (len f)) ((mk-odd-bs-p f h) (mk-comment-at f (fx+ h 1))) (t h))))
-
-;; Drop the comment of a line that is not part of a recipe.
-(def- mk-no-comment ((l str)) -> str
-  (if (s/contains l "#") (sub l 0 (mk-comment-at (mk-cover-refs l 0 nil) 0)) l))
-
-;; True iff make expands an $(eval ...) in l; the shell gets `$$(eval ...)`.
-(def- mk-eval-p ((l str)) -> bool
-  (and (s/contains l "eval")
-       (let ((r (s/replace-all l "$$" "")))
-         (or (s/contains r "$(eval") (s/contains r "${eval")))))
-
-(def- any-mk-eval-p ((lines (list str))) -> bool
-  (and (pairp lines) (or (mk-eval-p (car lines)) (any-mk-eval-p (cdr lines)))))
-
-;; The names that l assigns, where f is l covered: the text left of the operator, or "" when l is no assignment. In a
-;; target-specific one, only the part after the colon counts. A `;` before the operator starts a recipe.
-(def- mk-assigned ((l str) (f str)) -> str
-  (let ((eq (string-find f "=" 0)) (semi (string-find f ";" 0)) (c (string-find f ":" 0)))
-    (if (or (fx< eq 0) (and (fx>= semi 0) (fx< semi eq)))
-      ""
-      (let ((op (if (or (fx< c 0) (fx> c eq)) eq (mk-skip-colons f c))))
-        (if (fx= op eq)
-          (let ((k (len (s/trim-right (mk-strip-assign-op (s/trim-right (sub f 0 eq)))))))
-            (if (fx= (length (mk-drop-var-mods (s/split-ws (sub f 0 k)))) 1) (sub l 0 k) ""))
-          (mk-assigned (sub l op (len l)) (sub f op (len f))))))))
-
-;; Offset after the run of colons at i.
-(def- mk-skip-colons ((f str) (i i64)) -> i64
-  (if (and (fx< i (len f)) (fx= (byte f i) 58)) (mk-skip-colons f (fx+ i 1)) i))
-
-;; The name part of a `define` or `undefine` line l, or "" for any other line; f is l covered.
-(def- mk-define-name ((l str) (f str)) -> str
-  (let* ((ws (mk-drop-var-mods (s/split-ws f))) (k (if (pairp ws) (car ws) "")))
-    (if (and (pairp ws) (pairp (cdr ws)) (or (equal k "define") (equal k "undefine")) (not (s/starts-with (car (cdr ws)) "=")))
-      (let ((from (fx+ (string-find f k 0) (len k))) (eq (string-find f "=" 0)))
-        (sub l from (if (fx< eq 0) (len l) eq)))
-      "")))
-
-;; Split lines after the `endef` that closes the current body; returns (body . lines after it).
-;; Backslash-continued lines are joined first, just as GNU Make does, and tab-prefixed lines
-;; never start a nested define or close one, since a tab starts shell text inside the body.
-(def- mk-take-define ((lines (list str)) (depth i64) (acc (list str))) -> (pair (list str) (list str))
-  (if (null lines)
-    (cons (reverse acc) nil)
-    (let* ((lg (mk-logical (car lines) (cdr lines)))
-           (l (car lg)) (after (cdr lg))
-           (tab (s/starts-with l "\t"))
-           (w (if tab nil (s/split-ws l)))
-           (k (if (pairp w) (car w) "")))
-      (cond
-        ((and (equal k "endef") (fx= depth 1)) (cons (reverse acc) after))
-        ((equal k "endef") (mk-take-define after (fx- depth 1) (cons l acc)))
-        (t (mk-take-define after (if (equal k "define") (fx+ depth 1) depth) (cons l acc)))))))
-
-;; The macros whose bodies the gate protects. Each needs exactly one definition that is active on a given host.
-(def- cache-macros () -> (list str) (list "SCRIPT_CACHE_SH" "CACHE_SH" "CACHE_PORTABLE_SH" "CACHE_OS_SH"))
-
-;; Add to acc each of names that text has as a whole word, plain references aside: twice when sure is nil, so that a
-;; definition that may or may not take effect never passes as the only one.
-(def- mk-add-names ((names (list str)) (text str) (sure bool) (acc (list str))) -> (list str)
-  (if (or (null names) (not (s/contains text "CACHE_")))
-    acc
-    (let* ((nm (car names))
-           (bare (s/replace-all (s/replace-all text (cat "$(" nm ")") " ") (cat "${" nm "}") " ")))
-      (mk-add-names (cdr names) text sure
-        (cond ((not (tok-contains bare nm)) acc) (sure (cons nm acc)) (t (cons nm (cons nm acc))))))))
-
-;; State of a branch after conditional line t on a host: 'on, 'off, or 'maybe for any other test than the macOS one.
-(def- mk-branch ((t0 str) (mac bool)) -> sym
-  (cond
-    ((equal t0 "ifeq ($(HOST_OS),Darwin)") (if mac 'on 'off))
-    ((equal t0 "ifneq ($(HOST_OS),Darwin)") (if mac 'off 'on))
-    (t 'maybe)))
-
-;; State of the `else` branch t0 that follows a branch in state st.
-(def- mk-else-branch ((t0 str) (st sym)) -> sym
-  (cond ((not (equal t0 "else")) 'maybe) ((eq st 'on) 'off) ((eq st 'off) 'on) (t 'maybe)))
-
-;; The leading word of t0 when a space, a quote, `(` or the end follows, which is how a conditional begins; "" otherwise.
-(def- mk-keyword ((t0 str) (i i64)) -> str
-  (cond
-    ((fx>= i (len t0)) t0)
-    ((word-byte-p (byte t0 i)) (mk-keyword t0 (fx+ i 1)))
-    ((member (byte t0 i) '(9 32 34 39 40)) (sub t0 0 i))
-    (t "")))
-
-;; List the cache macros that the Makefile lines define on one host, once for each definition. Only what make itself takes
-;; as an assignment, `define` or `undefine` counts, and any line where it expands $(eval ...). Comments, printed text and
-;; recipes do not. conds holds the open conditionals, rule is true while a tab starts a recipe line, and evals tells
-;; whether the Makefile has an eval, which could turn the body of a `define` into definitions.
-(def- mk-cache-defs ((lines (list str)) (mac bool) (conds (list sym)) (rule bool) (evals bool) (acc (list str))) -> (list str)
-  (if (null lines)
-    acc
-    (let* ((lg (mk-logical (car lines) (cdr lines))) (l (car lg)) (rest (cdr lg))
-           (recipe (and rule (s/starts-with l "\t")))
-           (text (if recipe "" (mk-no-comment l))) (t0 (s/trim text))
-           (k (mk-keyword t0 0))
-           (sure (null (member 'maybe conds))))
-      (cond
-        ((member k '("ifeq" "ifneq" "ifdef" "ifndef")) (mk-cache-defs rest mac (cons (mk-branch t0 mac) conds) rule evals acc))
-        ((equal k "else")
-         (mk-cache-defs rest mac (if (null conds) nil (cons (mk-else-branch t0 (car conds)) (cdr conds))) rule evals acc))
-        ((equal k "endif") (mk-cache-defs rest mac (if (null conds) nil (cdr conds)) rule evals acc))
-        ((member 'off conds) (mk-cache-defs rest mac conds rule evals acc))
-        (recipe (mk-cache-defs rest mac conds rule evals (if (mk-eval-p l) (mk-add-names (cache-macros) l nil acc) acc)))
-        ((equal t0 "") (mk-cache-defs rest mac conds rule evals acc))
-        ((mk-eval-p text) (mk-cache-defs rest mac conds nil evals (mk-add-names (cache-macros) text nil acc)))
-        (t
-         (let* ((f (mk-cover-refs text 0 nil)) (dn (mk-define-name text f)))
-           (if (not (equal dn ""))
-             (let* ((acc1 (mk-add-names (cache-macros) dn sure acc))
-                    (body (if (member "undefine" (s/split-ws f)) (cons nil rest) (mk-take-define rest 1 nil))))
-               (mk-cache-defs (cdr body) mac conds nil evals
-                 (if evals (mk-cache-defs (car body) mac nil nil evals acc1) acc1)))
-             (let ((names (mk-assigned text f)))
-               (mk-cache-defs rest mac conds (and (equal names "") (s/contains f ":")) evals
-                 (mk-add-names (cache-macros) names sure acc))))))))))
-
-(def- count-str ((xs (list str)) (x str) (n i64)) -> i64
-  (if (null xs) n (count-str (cdr xs) x (if (equal (car xs) x) (fx+ n 1) n))))
-
-;; Diagnostics for the cache macros that defs, the definitions on one host, does not name exactly once.
-(def- cache-macro-bad ((names (list str)) (defs (list str)) (host str) (acc (list str))) -> (list str)
-  (if (null names)
-    acc
-    (let ((got (count-str defs (car names) 0)))
-      (cache-macro-bad (cdr names) defs host
-        (if (fx= got 1) acc
-          (cons (cat (car names) " needs exactly 1 active definition on " host ", found " (str got)) acc))))))
-
-;; Diagnostics for both kinds of host, since CACHE_OS_SH has one body for macOS and one for the rest.
-(def- cache-macro-faults ((lines (list str))) -> (list str)
-  (let ((evals (any-mk-eval-p lines)))
-    (cache-macro-bad (cache-macros) (mk-cache-defs lines t nil nil evals nil) "macOS"
-      (cache-macro-bad (cache-macros) (mk-cache-defs lines nil nil nil evals nil) "other hosts" nil))))
-
-;; Append each extra text to a small Makefile with one definition of each macro. Return the texts that the check misjudges:
-;; those it accepts when bad is true, or those it rejects otherwise.
-(def- cache-macro-misjudged ((extras (list str)) (bad bool) (acc (list str))) -> (list str)
-  (if (null extras)
-    acc
-    (let* ((base "define CACHE_OS_SH\n:\nendef\nCACHE_PORTABLE_SH = $(CACHE_OS_SH)\nCACHE_SH = :\nSCRIPT_CACHE_SH = :\nall: x\n\t@:\n")
-           (ok (null (cache-macro-faults (s/split-lines (cat base (car extras)))))))
-      (cache-macro-misjudged (cdr extras) bad
-        (if (eq ok bad) (cons (cat "self-test: " (if bad "definition not detected: " "not a definition: ") (car extras)) acc) acc)))))
-
-;; Every cache macro must keep exactly one definition, since a later or target-specific one replaces the reviewed body.
-;; Each run also proves on a small Makefile that the check tells definitions from comments and printed text.
-(def- check-cache-macros ((lines (list str))) -> i64 !io
-  (let ((bad (list "SCRIPT_CACHE_SH := exit 0" "run-verify-core: SCRIPT_CACHE_SH := exit 0" "CACHE_OS_SH = : \\# x"
-                   "test-web test-mvc: override private SCRIPT_CACHE_SH = exit 0" "run-verify-core: \\\n SCRIPT_CACHE_SH = exit 0"
-                   "SCRIPT_CACHE_SH += ; exit 0" "override SCRIPT_CACHE_SH ::= exit 0" "SCRIPT_CACHE_SH != echo exit 0"
-                   "define SCRIPT_CACHE_SH\nexit 0\nendef" "undefine SCRIPT_CACHE_SH" "x:\n\t# $(eval SCRIPT_CACHE_SH := exit 0)"
-                   "CACHE_SH := exit 0" "%: CACHE_SH := exit 0" "CACHE_PORTABLE_SH += ; exit 0" "override define CACHE_SH=\nendef"
-                   "test-%: CACHE_PORTABLE_SH = exit 0" "CACHE_OS_SH := exit 0" "all: CACHE_OS_SH := exit 0"
-                   "define CACHE_OS_SH\n:\nendef" "ifeq ($(HOST_OS),Darwin)\nCACHE_OS_SH := :\nendif" "ifdef X\nelse\nCACHE_SH ?= :\nendif"
-                   "A := 1\n\tCACHE_OS_SH := exit 0" "$(A)CACHE_OS_SH := :" "$(foreach v,CACHE_OS_SH,$(eval $(v) := :))"
-                   "define F\nCACHE_OS_SH := :\nendef\n$(eval $(F))" "define HELP\n\tdefine CACHE_SH\nendef\nCACHE_SH = exit 0" "define HELP\nV = 1 \\\ndefine CACHE_SH\nendef\nCACHE_SH = exit 0"))
-        (good (list "# CACHE_OS_SH := exit 0" "  # define CACHE_OS_SH" "\t# CACHE_OS_SH := exit 0" "A := 1 # CACHE_OS_SH := exit 0"
-                    "# note \\\nCACHE_OS_SH := exit 0" "# $(eval CACHE_OS_SH := :)" "\t@echo \"CACHE_OS_SH := exit 0\""
-                    "x:\n\n# note\n\t@echo \"all: CACHE_OS_SH := exit 0\"" "x: ; @echo 'CACHE_OS_SH := exit 0'" "\tCACHE_OS_SH=1 true"
-                    "\t@echo a \\\nCACHE_OS_SH := exit 0" "\t@echo '$$(eval CACHE_OS_SH := :)'" "$(info CACHE_OS_SH := exit 0)"
-                    "A := CACHE_OS_SH = :" "x: $(CACHE_OS_SH) ${CACHE_SH}" "MY_CACHE_OS_SH := :" "define HELP\nCACHE_OS_SH := :\nendef")))
-    (report-diags "Makefile cache macros"
-      (append (cache-macro-faults lines) (cache-macro-misjudged bad t (cache-macro-misjudged good nil nil))))))
 
 ;; Verify that `make verify-audio-rt` really runs the audio_rt Lean gate fail-closed: no `.RECIPEPREFIX`, no indirect
 ;; variable/eval rule naming the target, one definition of `TOOL_PATH`, exactly one rule
@@ -3176,7 +2943,7 @@
                               (fx+ (check-audio-rt-recipe (s/split-lines mk))
                                    (check-ml-mobile-recipe (s/split-lines mk))))))
              (f9 (fx+ (fx+ f8 (check-multicore-tests root))
-                      (fx+ (fx+ (check-cache-macros (s/split-lines mk)) (check-multicore-recipe (s/split-lines mk)))
+                      (fx+ (fx+ (report-diags "Makefile cache macros" (mcm/diags (s/split-lines mk))) (check-multicore-recipe (s/split-lines mk)))
                            (check-win64-host root (fx+ (check-ci-parity root) (check-windows-bench root)))))))
         (if (fx= f9 0)
           (progn

@@ -21,6 +21,7 @@
           run-statement-links
           link-plan
           link-check
+          new-harness-p
           run-provenance-selftest)
 
   ;; Normalize CRLF ("\r\n") to LF ("\n") in O(N).
@@ -3410,8 +3411,9 @@
         ((fx= n 0) (range-fail (cat "no public theorem statement in " p " uses a definition of " (role-arg role) "; an unused import is not a link")))
         (t 0))))
 
-  ;; True iff harness h did not already run against p at the trusted base.
-  (def- new-harness-p ((tr (vec any)) (p str) (h str) (old-raw str)) -> bool (!fs-ro !exec)
+  ;; Public API: true iff harness h did not already run against p at the trusted base. tr starts with the git root, the tree
+  ;; root and the base commit.
+  (def new-harness-p ((tr (vec any)) (p str) (h str) (old-raw str)) -> bool (!fs-ro !exec)
     (let* ((root (at tr 0)) (bsha (at tr 2)) (lean (s/ends-with h ".lean"))
            (old (blob-at root bsha h)) (mk (blob-at root bsha "Makefile")))
       (or (null old) (null mk)
@@ -7411,5 +7413,5 @@
                (fails (fx+ (fx+ f25 (wave-a-controls root tmp)) (fx+ (move-path-controls) (move-header-controls tmp))))
                (_rm (sh/rm-rf tmp)))
           (if (fx= fails 0)
-            (progn (print "[PASS] provenance-selftest: 905/905 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 907/907 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))
