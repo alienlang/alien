@@ -5,7 +5,8 @@
 ;;; uses it too. Import it with --lib-dir tests/tooling.
 
 (module android_so_image
-  (export le segment DynSym make-dynsym gnu-name sysv-name so-hashed so-image so-with)
+  (export le segment DynSym make-dynsym dynsym-name gnu-name sysv-name so-hashed so-image so-with so-with-flags
+          function-symbols so-with-symbols-flags)
 
   ;; Little-endian w-byte v.
   (def le ((v i64) (w i64)) -> str
@@ -21,9 +22,9 @@
         (tables (cdr syms) (cat strs (dynsym-name y) (le 0 1))
                 (cat ents (le (len strs) 4) (le (dynsym-info y) 1) (le (dynsym-other y) 1) (le (dynsym-section y) 2) (le 64 8) (le 4 8))))))
 
-  ;; One 64-byte section header at address and offset off.
-  (def- section ((type i64) (off i64) (size i64) (link i64) (entsize i64)) -> str
-    (cat (le 0 4) (le type 4) (le 0 8) (le off 8) (le off 8) (le size 8) (le link 4) (le 1 4) (le 8 8) (le entsize 8)))
+  ;; One 64-byte section header at address and offset off, with these section flags.
+  (def- section ((type i64) (flags i64) (off i64) (size i64) (link i64) (entsize i64)) -> str
+    (cat (le 0 4) (le type 4) (le flags 8) (le off 8) (le off 8) (le size 8) (le link 4) (le 1 4) (le 8 8) (le entsize 8)))
 
   ;; One program header.
   (def segment ((type i64) (flags i64) (off i64) (addr i64) (size i64) (align i64)) -> str
@@ -54,26 +55,43 @@
   ;; An arm64 shared library with one LOAD segment (address skew, alignment), a GNU_STACK header with these flags, or
   ;; none when they are negative, and these dynamic symbols. The headers are LOAD, DYNAMIC and GNU_STACK. hash says which
   ;; hash tables PT_DYNAMIC names: "gnu", "sysv" or "both", and more is one more program header at the end, or "".
-  (def so-hashed ((align i64) (skew i64) (stack i64) (syms (list DynSym)) (hash str) (more str)) -> str
+  (def- so-hashed-flags ((align i64) (skew i64) (stack i64) (syms (list DynSym)) (hash str) (more str)
+                         (flags (? i64))) -> str
     (let* ((n (len syms)) (tb (tables syms (le 0 1) (le 0 24))) (phnum (+ (if (< stack 0) 2 3) (/ (len more) 56))) (str-off (+ 64 (* 56 phnum)))
            (pad (mod (- 0 (+ str-off (len (car tb)))) 8)) (sym-off (+ str-off (len (car tb)) pad))
            (gnu-off (+ sym-off (len (cdr tb)))) (gnu (gnu-hash syms n)) (sysv-off (+ gnu-off (len gnu))) (hpad (mod (- 0 (+ sysv-off (len (sysv-hash n)))) 8))
            (dyn-off (+ sysv-off (len (sysv-hash n)) hpad))
            (dyns (cat (dyn 5 (+ skew str-off)) (dyn 10 (len (car tb))) (dyn 6 (+ skew sym-off)) (dyn 11 24)
                       (if (equal hash "sysv") "" (dyn 1879047925 (+ skew gnu-off))) (if (equal hash "gnu") "" (dyn 4 (+ skew sysv-off)))
-                      (dyn 0 0)))
-           (sh-off (+ dyn-off (len dyns))) (end (+ sh-off 192)))
+                      (if (null flags) "" (dyn 1879048187 flags)) (dyn 0 0)))
+           (sh-off (+ dyn-off (len dyns))) (end (+ sh-off 256)))
       (cat (le 127 1) "ELF" (le 2 1) (le 1 1) (le 1 1) (le 0 8) (le 0 1) (le 3 2) (le 183 2) (le 1 4) (le 0 8) (le 64 8) (le sh-off 8)
-           (le 0 4) (le 64 2) (le 56 2) (le phnum 2) (le 64 2) (le 3 2) (le 1 2)
+           (le 0 4) (le 64 2) (le 56 2) (le phnum 2) (le 64 2) (le 4 2) (le 1 2)
            (segment 1 5 0 skew end align) (segment 2 4 dyn-off (+ skew dyn-off) (len dyns) 8)
            (if (< stack 0) "" (segment 1685382481 stack 0 0 0 16)) more
            (car tb) (le 0 pad) (cdr tb) gnu (sysv-hash n) (le 0 hpad) dyns
-           (le 0 64) (section 3 str-off (len (car tb)) 0 0) (section 11 sym-off (len (cdr tb)) 1 24))))
+           ;; Section 3 is .text (SHF_ALLOC with SHF_EXECINSTR) at the address every symbol carries. A packager that
+           ;; checks callability therefore sees the same shape a linker writes, while section 1 stays plain data.
+           (le 0 64) (section 3 2 str-off (len (car tb)) 0 0) (section 11 2 sym-off (len (cdr tb)) 1 24)
+           (section 1 6 64 4 0 0))))
+
+  ;; so-hashed-flags without a DT_FLAGS_1 entry.
+  (def so-hashed ((align i64) (skew i64) (stack i64) (syms (list DynSym)) (hash str) (more str)) -> str
+    (so-hashed-flags align skew stack syms hash more nil))
 
   ;; so-hashed with a DT_GNU_HASH table, which is what linkers write for Android.
   (def so-image ((align i64) (skew i64) (stack i64) (syms (list DynSym))) -> str (so-hashed align skew stack syms "gnu" ""))
 
   ;; A library that passes when every one of names may be exported.
-  (def so-with ((names (list str))) -> str (so-image 16384 0 6 (functions names)))
-  (def- functions ((names (list str))) -> (list DynSym)
-    (if (null names) nil (cons (make-dynsym (car names) 18 0 1) (functions (cdr names))))))
+  (def so-with ((names (list str))) -> str (so-image 16384 0 6 (function-symbols names)))
+
+  ;; so-with whose PT_DYNAMIC also carries this DT_FLAGS_1 value, as -z now and -z nodelete leave one.
+  (def so-with-flags ((names (list str)) (flags i64)) -> str
+    (so-hashed-flags 16384 0 6 (function-symbols names) "gnu" "" flags))
+  ;; A library with these symbols and this DT_FLAGS_1 value, for cases where one symbol has the wrong kind.
+  (def so-with-symbols-flags ((syms (list DynSym)) (flags i64)) -> str
+    (so-hashed-flags 16384 0 6 syms "gnu" "" flags))
+
+  ;; Global STT_FUNC symbols in .text, which is section 3.
+  (def function-symbols ((names (list str))) -> (list DynSym)
+    (if (null names) nil (cons (make-dynsym (car names) 18 0 3) (function-symbols (cdr names))))))

@@ -1,4 +1,4 @@
-/* Private Typed Alien-S ABI for adm_jni.c. Never export these leaves from libaliendb_mobile.so. */
+/* C view of the private Typed Alien-S leaves and frames of adm_jni.aln. Tests check both against the core headers. */
 #ifndef ADM_JNI_LEAF_S_H
 #define ADM_JNI_LEAF_S_H
 #include <stdint.h>
@@ -7,12 +7,8 @@
 #endif
 #if defined(__GNUC__) || defined(__clang__)
 #define ADM_JNI_LEAF __attribute__((visibility("hidden"))) int64_t
-#define ADM_SHARED __attribute__((noinline))
-#define ADM_UNUSED __attribute__((unused))
 #else
 #define ADM_JNI_LEAF int64_t
-#define ADM_SHARED
-#define ADM_UNUSED
 #endif
 #ifdef __cplusplus
 extern "C" {
@@ -22,17 +18,6 @@ extern "C" {
 /* Opaque slot storage: 16 shells, 64 DBs and two counters. */
 typedef uint64_t AdmJniTable[562];
 _Static_assert(sizeof(AdmJniTable) == 4496u && _Alignof(AdmJniTable) == 8u, "opaque table ABI drift");
-#ifdef JNIEXPORT
-_Static_assert(_Generic((jint *)0, int32_t *: 1, default: 0) && _Generic((jlong *)0, int64_t *: 1, default: 0),
-               "JNI integer ABI drift");
-/* Sealed create and open borrow the three arrays in AdmJniSealKeys order through the synchronous call. */
-typedef struct {
-    jbyteArray arr[3];
-    jlong group_id, min_gen;
-} AdmJniKeyArgs;
-#define ADM_KEY_ARGS jbyteArray db_id, jbyteArray at_rest, jlong group, jbyteArray sync
-#define ADM_KEYS(gen) (&(AdmJniKeyArgs){ { db_id, at_rest, sync }, group, gen })
-#endif
 /* Pin ops write four words. Unpin returns resp to its DB slot and clears the borrowed shell/dbh. */
 typedef struct {
     int64_t handle;
@@ -89,6 +74,10 @@ enum {
     ADM_JNI_PIN_SHELL, ADM_JNI_PIN_DB, ADM_JNI_UNPIN, ADM_JNI_DB_CLOSE, ADM_JNI_DB_CLOSE_END, ADM_JNI_LOSS_POLL
 };
 ADM_JNI_LEAF adm_jni_s_slot_op(uint8_t *st_base, int64_t st_len, int64_t op, int64_t a0, int64_t a1, int64_t *io);
+/* The same loss merge as op 2, from scalars alone, so the callback builds no address under the table lock. */
+ADM_JNI_LEAF adm_jni_s_record_loss(uint8_t *st_base, int64_t st_len, int64_t h, int64_t from, int64_t to);
+/* Slot that a handle names among n slots, or -1. */
+ADM_JNI_LEAF adm_jni_s_handle_slot(int64_t h, int64_t n);
 /* Nonempty name or bridge store_id/query_tag. */
 enum { ADM_JNI_STR_NAME = -1, ADM_JNI_STR_STORE_ID, ADM_JNI_STR_TAG };
 enum { ADM_JNI_CHK_SH_CREATE = 5, ADM_JNI_CHK_JSTR = 9, ADM_JNI_CHK_RAND_LEN = 11 };

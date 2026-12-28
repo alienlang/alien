@@ -778,7 +778,7 @@ object AdmrCodec {
     }
 }
 
-/** Low-level JNI declarations bound to ext/db_mobile/android/adm_jni.c. */
+/** Low-level JNI declarations bound to ext/db_mobile/android/adm_jni.aln. */
 internal object AlienDBNative {
     init {
         System.loadLibrary("aliendb_mobile")

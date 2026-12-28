@@ -1,8 +1,8 @@
 ;;; ext/db_mobile/android/adm_jni_shell_leaf_s.aln -- Typed Alien-S JNI shell planning leaves.
 ;;; The byte-op, open, and scalar prechecks that pick each pinned entrypoint's call plan, the AdmOpenOptsV2 layout,
 ;;; sealed-key copy planning with the AdmSealKeyConfig layout, and the scalar result maps for
-;;; `ext/db_mobile/android/adm_jni.c`.
-;;; A call plan is the step word that adm_jni.c runs: 1=required request bytes, 2=name (peer id
+;;; `ext/db_mobile/android/adm_jni.aln`.
+;;; A call plan is the step word that adm_jni.aln runs: 1=required request bytes, 2=name (peer id
 ;;; or DB name), 16=wipe the request, 64=wipe the (decrypted plaintext) response buffer, 128=shell pin with a private
 ;;; response buffer (else a DB pin with the slot's), 256=copy, then wipe, the seal keys, 512=4 MiB response buffer,
 ;;; 1024=optional open search defs. Bits 4, 8, and 32 are byte-op prechecks and never steps.
@@ -143,13 +143,13 @@
     (return n)))
 
 ;; Scalar entrypoint flags indexed by kind 0..10 (destroy-db, profile, dur-class, free-space, set-mmap, mmap, flush,
-;; dur-cb, manifest-gen, mapped, seg-fmt); bits: 1=arg must be 1..2, 2=NULL env fails, 4=pending exception fails,
+;; unused, manifest-gen, mapped, seg-fmt); bits: 1=arg must be 1..2, 2=NULL env fails, 4=pending exception fails,
 ;; 8=int[1] out, 16=long[1] out (bits 3..4 = out width), 32=out required, 64=write failure maps to -16 (IO), 128=write
 ;; failure maps to -1, and bits 8..15 = call plan (128=shell pin, else a DB pin; 2=DB name).
 (const-table AdmJniCallFlags (array u16 11) (33286 32768 32814 32886 32772 32772 82 0 182 4 5))
 
 ;; Decode the JNI length (negative on fault, zero for absent) and plan width, pin flags and core argument in io[0..2].
-;; Only set-mmap and dur-cb use booleans; preserve the checked format for seg-fmt. Leave io[2] untouched on failure.
+;; Only set-mmap uses a boolean; preserve the checked format for seg-fmt. Leave io[2] untouched on failure.
 (def adm_jni_s_call_pre ((kind i64) (has_env i64) (out_len i64) (arg i64) (io (ptr i64 mut))) -> i64
   (if (ptr-null? io) (return -1))
   (ptr-put-i64! io 0 0)

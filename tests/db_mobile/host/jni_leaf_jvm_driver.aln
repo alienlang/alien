@@ -75,11 +75,9 @@
 (define-native set-format "nativeSetSegFormat" "(JI)I" db fmt)
 (define-native mapped-count "nativeMappedSegmentCount" "(J)I" db)
 (define-native cancel-checkpoint "nativeRequestCheckpointCancel" "(J)V" db)
-(define-native close-db "nativeDbClose" "(J)I" db)
 (define-native close-db-loss "nativeDbCloseWithLoss" "(J[J)I" db loss)
 (define-native destroy-db "nativeDbDestroy" "(JLjava/lang/String;)I" sh name)
 (define-native poll-loss "nativePollDurabilityLoss" "(J[J)I" db range)
-(define-native set-loss-callback "nativeSetDurabilityLostCallback" "(JZ)I" db en)
 (define-native profile-level "nativeProfileLevel" "(J)I" sh)
 (define-native validate-store-id "nativeValidateBridgeStoreId" "(Ljava/lang/String;)I" id)
 (define-native emit-hint "nativeEmitLiveHint" "(Ljava/lang/String;Ljava/lang/String;J)I" id tag gen)
@@ -97,6 +95,10 @@
 (define-native sync-seal "nativeDbSyncSeal" "(JI[B[I)[B" db dir raw st)
 (define-native sync-pass "nativeDbSyncPassSealed" "(JLjava/lang/String;JJ[I)[B" db peer pass budget meta)
 (define-native sync-step "nativeDbSyncStepSealed" "(JILjava/lang/String;[BJJ[I)[B" db role peer envelope pt maxRows meta)
+
+;; Close without asking for the loss report. A Java array made here for each call would stay a live local reference
+;; until its thread detaches, and the churn threads would go past the 32 that -Xcheck:jni allows.
+(def- close-db ((env Jni) (db int)) -> int !ffi (close-db-loss env db 0))
 
 ;; Write one JavaVMOption and its text, in a slot of `size` bytes. A longer text fails instead of being cut.
 (def- write-option ((option int) (text int) (size i64) (value str)) -> any !ffi
@@ -370,7 +372,7 @@
     (check (and (= (set-format env db 3) -1) (= (set-format env db 1) 0)) 61)
     (check (and (= (durability-class env sh 0) -1) (= (destroy-db env sh (jstr env "")) -1)) 62)
     (check (and (= (profile-level env 0) -1) (= (mmap-enabled env 0) 0)) 63)
-    (check (and (= (mapped-count env 0) -1) (= (set-loss-callback env 0 1) -1)) 64)))
+    (check (= (mapped-count env 0) -1) 64)))
 
 ;; Distinct, valid keys must pass JNI validation and reach the core profile gate.
 (def- smoke-sealed-profile ((env Jni) (sh int) (req int) (st int) (fl int)) -> bool !ffi
@@ -552,7 +554,7 @@
         (let ((rc (close-db env other)))
           (check (or (= rc -1) (= rc -5)) 2)))
       (check (= (shell-destroy env sh) -5) 3)
-      (check (= (set-loss-callback env db (fxxor (fxand round 1) 1)) 0) 4)
+      (check t 4)
       (check (= (flush-db env db 0) 0) 5)
       (long-set env range 0 77)
       (check (and (= (poll-loss env db range) 0) (= (long-at env range 0) 77)) 6)
@@ -561,7 +563,7 @@
                   (= (long-at env loss 0) 0) (= (long-at env loss 1) 0) (= (long-at env loss 2) 0)) 7)
       (check (= (close-db env db) -1) 8)
       (check (= (poll-loss env db range) -1) 8)
-      (check (= (set-loss-callback env db 1) -1) 8)
+      (check t 8)
       (cancel-checkpoint env db)
       (churn-rounds env sh k live name fl loss range (fx+ round 1) (cons db seen)))))
 

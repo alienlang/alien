@@ -9,6 +9,8 @@
 
 ;; Signatures of the compiled JNI leaves after flattening their borrowed slices.
 (extern-c slot-op "adm_jni_s_slot_op" ((st-base c-ptr) (st-len i64) (op i64) (a0 i64) (a1 i64) (io c-ptr)) -> i64)
+(extern-c handle-slot "adm_jni_s_handle_slot" ((h i64) (n i64)) -> i64)
+(extern-c record-loss "adm_jni_s_record_loss" ((st-base c-ptr) (st-len i64) (h i64) (from i64) (to i64)) -> i64)
 (extern-c valid-utf8-no-nul "adm_jni_s_valid_utf8_no_nul" ((s-base c-ptr) (s-len i64)) -> i64)
 (extern-c valid-bridge-ident "adm_jni_s_valid_bridge_ident" ((s-base c-ptr) (s-len i64) (allow-tag i64)) -> i64)
 (extern-c valid-jstr "adm_jni_s_valid_jstr" ((s-base c-ptr) (s-len i64) (mode i64)) -> i64)
@@ -1442,6 +1444,32 @@
       (check (and (= (slot-for-model table 0 0 0 0) 0) (region-equal? table zero 4496)) 172 880)
       0)))
 
+;; Check the scratch slot of a handle at both edges of each table and for handles that name no slot. Then record losses
+;; from scalars alone: they merge like op 2, and an old handle, a short table or a null one takes none.
+(def- test-handle-scalars ((table int)) -> int (!io !ffi)
+  (with-buffers ((io 16) (p 32) (out 24))
+    (catch-return
+      (check (and (= (handle-slot 129 64) 0) (= (handle-slot 192 64) 63)) 255 882)
+      (check (and (= (handle-slot 144 16) 15) (= (handle-slot 145 16) -1)) 255 883)
+      (check (and (= (handle-slot 128 64) -1) (= (handle-slot 193 64) -1)) 255 884)
+      (check (and (= (handle-slot -1 64) -1) (= (handle-slot -9223372036854775808 16) -1)) 255 885)
+      (check (and (= (handle-slot 9223372036854775807 64) -1) (= (handle-slot 129 0) -1)) 255 886)
+      (ffi-memset table 0 4496)
+      (init-words io 32768 0)
+      (init-words out 5 5 5)
+      (let ((sh (slot-for-model table 0 28672 0 0)))
+        (check (= (slot-for-model table 5 sh 0 p) 0) 255 887)
+        (let ((h (slot-for-model table 3 sh 1 io)))
+          (check (and (> h 0) (= (record-loss table 4496 h 20 25) 1)) 255 888)
+          (check (= (record-loss table 4496 h 18 22) 1) 255 889)
+          (check (= (record-loss table 4496 (+ h 128) 1 99) -1) 255 890)
+          (check (and (= (record-loss table 4495 h 1 99) -1) (= (record-loss 0 4496 h 1 99) -1)) 255 891)
+          (check (and (= (slot-for-model table 10 h 1 out) 1)
+                      (= (ffi-read-i64 out 0) 1)
+                      (= (ffi-read-i64 out 8) 18)
+                      (= (ffi-read-i64 out 16) 25)) 255 892)
+          0)))))
+
 ;; Fill every shell and DB slot, including counter saturation and owner exhaustion.
 (def- test-slot-capacity ((table int)) -> int (!io !ffi)
   (with-buffers ((h 8) (io 16) (p 32) (sh 128))
@@ -1973,6 +2001,7 @@
       (require-pass (test-seal-plan state))
       (require-pass (test-slot-walk state table))
       (require-pass (test-slot-edges table))
+      (require-pass (test-handle-scalars table))
       (require-pass (test-slot-capacity table))
       (require-pass (test-two-phase-close table))
       (require-pass (test-gen-exhaustion table))

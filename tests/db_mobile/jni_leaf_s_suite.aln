@@ -18,6 +18,7 @@
 (import valgrind_support :as vgs)
 (import str :as s)
 (import jni_leaf_s_fixtures :as jf)
+(import host.jni_bridge :as bridge)
 (import jni_mutants :as mutants)
 
 ;; Which shard this process is, as (k . n). Shard 0 of 1 means the whole suite, which is what
@@ -81,7 +82,7 @@
 ;; leg in the table, or growing the mutant catalog without saying so here, fails the coverage check.
 (def- expected-items () -> (list str)
   (append (list "targets" "disasm" "c99" "so" "version-script" "jvm" "unit" "asan" "valgrind")
-          (mutant-items 0 224)))
+          (mutant-items 0 226)))
 
 ;; Count how often each item appears.
 (def- count-items ((xs (list str)) (acc (map str i64))) -> (map str i64)
@@ -126,12 +127,12 @@
 ;; Prove the shards cover the suite exactly once, for this shard count and for the wired one. Direct
 ;; mode doesn't need the wrapper folder, because the runner checks that folder from outside it.
 (def- check-shard-coverage ((n i64)) -> i64 !io
-  (if (and (fx= (len (mutants/leaf-cases)) 224)
+  (if (and (fx= (len (mutants/leaf-cases)) 226)
            (equal (work-items 0 1) (expected-items))
            (coverage-ok-p n)
            (coverage-ok-p (shard-count)))
     0
-    (progn (print-err "[FAIL] jni_leaf_s_test: the shards don't cover the pinned legs and 224 mutants exactly once") -1)))
+    (progn (print-err "[FAIL] jni_leaf_s_test: the shards don't cover the pinned legs and 226 mutants exactly once") -1)))
 
 ;; Parse --shard k/n, or nil without the option. Anything else is an error rather than a quiet full run.
 (def- parse-shard ((args (list str))) -> (? Shard)
@@ -287,6 +288,11 @@
 
 ;; Include flags for adm_jni.c. Without a JDK, link the tracked Android shim in as jni.h, since its mock JNI table
 ;; declares every call the bridge makes. That library is only built and audited, never loaded into a JVM.
+(def- find-jdk () -> (? (vec str)) (!fs-ro !exec)
+  (if-some (home (jvm-home))
+    (vec home (sh/path-join home "bin") (sh/path-join home "include") (sh/path-join home "include/linux"))
+    nil))
+
 (def- jni-cflags ((root str) (wd str)) -> (list str) (!io !fs !fs-ro !exec)
   (or (find-jni-headers)
       (let ((shim (sh/path-join wd "shim_jni")))
@@ -295,7 +301,7 @@
         (print "[INFO] jni_leaf_s_test (real .so): no JDK headers, building against the tracked Android JNI shim")
         (list (cat "-I" shim) "-DALIEN_TOUCH_ANDROID_SHIM"))))
 
-;; All 34 JNI methods must survive hidden-by-default linking; the Alien-S leaves stay local with no PLT calls.
+;; All 31 JNI methods must survive hidden-by-default linking; the Alien-S leaves stay local with no PLT calls.
 (def- verify-so-visibility ((re str) (so str) (label str)) -> i64 (!io !exec)
   (let ((rr (sh/exec-cmd (list re "-rW" so) ""))
         (sr (sh/exec-cmd (list re "--dyn-syms" "-W" so) "")))
@@ -306,8 +312,8 @@
       ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms " label ":\n" (at sr 2))) -1))
       ((s/contains (at sr 1) "adm_jni_s_")
        (progn (print-err (cat "[FAIL] " label " exports adm_jni_s_* in .dynsym:\n" (at sr 1))) -1))
-      ((not (fx= (len (s/split-str (at sr 1) "Java_com_alien_dbmobile_AlienDBNative_native")) 35))
-       (progn (print-err (cat "[FAIL] " label " expected 34 JNI exports:\n" (at sr 1))) -1))
+      ((not (fx= (len (s/split-str (at sr 1) "Java_com_alien_dbmobile_AlienDBNative_native")) 32))
+       (progn (print-err (cat "[FAIL] " label " expected 31 JNI exports:\n" (at sr 1))) -1))
       (t 0))))
 
 ;; One run of tree's build_android_so.aln with the stand-in NDK under wd, whose linker's result is a copy of so.
@@ -330,6 +336,19 @@
     (sh/exec-cmd (list "chmod" "+x" cc) "")
     tree))
 
+;; Full JNI names of the exports that bridge/jni-exports describes, without their types.
+(def- export-names ((xs (list str))) -> (list str)
+  (if (null xs) nil
+    (cons (cat "Java_com_alien_dbmobile_AlienDBNative_" (car (s/split-str (car xs) "("))) (export-names (cdr xs)))))
+
+;; The JNI names adm_jni.aln itself exports. The stand-in libraries use these, so the list the packager checks
+;; against has to agree with the bridge for the capture run to publish anything at all.
+(def- bridge-names ((root str)) -> (list str) !fs-ro (export-names (bridge/jni-exports (read-file (bridge/bridge-src root)))))
+
+;; xs without name.
+(def- names-without ((name str) (xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) name) (cdr xs)) (t (cons (car xs) (names-without name (cdr xs))))))
+
 ;; The packager must refuse a library that also exports a name of another package, name it, and keep the library that the
 ;; capture run published, with the refused one beside it and no staging file. The name differs from ours in one letter,
 ;; so a check for "Java_", or for our prefix without its last character, would let it pass.
@@ -338,7 +357,7 @@
          (old (if (sh/file-p out) (read-file out) ""))
          (objs (sh/path-join wd "refused_objs"))
          (_ (sh/mkdir-p objs))
-         (_ (write-file bad (asi/so-with (list "Java_com_alien_dbmobile_AlienDBNative_nativeOpen" "Java_com_alien_dbmobiles_x"))))
+         (_ (write-file bad (asi/so-with-flags (append (bridge-names root) (list "Java_com_alien_dbmobiles_x")) 9)))
          (r (stand-in-build root tree wd bad (sh/path-join wd "refused.map") (sh/path-join wd "refused.log") objs))
          (names (s/split-ws (at (sh/exec-cmd (list "env" "LC_ALL=C" "ls" "-A" dir) "") 1))))
     (or (and (fx= (at r 0) 1) (s/contains (at r 2) "the linked library exports Java_com_alien_dbmobiles_x, which is not a Java_com_alien_dbmobile_* name; it is kept as ")
@@ -347,6 +366,53 @@
         (progn (print-err (cat "[FAIL] build_android_so.aln with an extra export: rc=" (str (at r 0)) " " (at r 1) (at r 2)
                                "left: " (string-join names " ")))
                nil))))
+
+;; One library that the packager must refuse for the reason its case names, keeping the published one beside it.
+;; A case is its label, its bytes, and the text the refusal has to carry.
+(def- refuses-case ((root str) (tree str) (wd str) (case (vec str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((bad (sh/path-join wd "stand-in-bad.so")) (dir (sh/path-join wd "stub")) (out (sh/path-join dir "libaliendb_mobile.so"))
+         (old (if (sh/file-p out) (read-file out) ""))
+         (_ (write-file bad (at case 1)))
+         (r (stand-in-build root tree wd bad (sh/path-join wd "refused.map") (sh/path-join wd "refused.log") (sh/path-join wd "refused_objs")))
+         (names (s/split-ws (at (sh/exec-cmd (list "env" "LC_ALL=C" "ls" "-A" dir) "") 1))))
+    (or (and (fx= (at r 0) 1) (s/contains (at r 2) (at case 2)) (s/contains (at r 2) "; it is kept as ")
+             (not (equal old "")) (equal old (read-file out)) (equal names (list "libaliendb_mobile.so" "libaliendb_mobile.so.refused"))
+             (equal (read-file (cat out ".refused")) (read-file bad)))
+        (progn (print-err (cat "[FAIL] build_android_so.aln with " (at case 0) ": rc=" (str (at r 0)) " " (at r 1) (at r 2)
+                               "left: " (string-join names " ")))
+               nil))))
+
+;; Every case in cases, in order.
+(def- refuses-cases ((root str) (tree str) (wd str) (cases (list (vec str)))) -> bool (!io !fs !fs-ro !exec)
+  (or (null cases) (and (refuses-case root tree wd (car cases)) (refuses-cases root tree wd (cdr cases)))))
+
+;; These symbols with name replaced by one of st_info info in section. Section 3 is .text and section 1 isn't
+;; executable, so a case can break the symbol type or the section without breaking both at once.
+(def- symbols-with ((syms (list asi/DynSym)) (name str) (info i64) (section i64)) -> (list asi/DynSym)
+  (if (null syms) nil
+    (cons (if (equal (asi/dynsym-name (car syms)) name) (asi/make-dynsym name info 0 section) (car syms))
+          (symbols-with (cdr syms) name info section))))
+
+;; A prefix check passes all of these, and each one breaks the first call that needs it or crashes a thread that
+;; outlives the class loader. nativeDbFlush keeps its name as a data object (STT_OBJECT, info 17) inside .text,
+;; so only the STT_FUNC check refuses it, and again as a function outside .text. The deletable library still carries DF_1_NOW, so only the
+;; nodelete bit saves it.
+(def- refuses-finished-lib ((root str) (tree str) (wd str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((names (bridge-names root)) (flush "Java_com_alien_dbmobile_AlienDBNative_nativeDbFlush")
+         (foreign "Java_com_alien_dbmobile_AlienDBNative_nativeForeign") (syms (asi/function-symbols names))
+         (uncallable (cat "the linked library exports " flush ", but not as a defined function in an executable section")))
+    (and (fx= (len names) 31)
+         (refuses-cases root tree wd
+           (list (vec "no nativeDbFlush" (asi/so-with-flags (names-without flush names) 9)
+                      (cat "the linked library doesn't export " flush ", one of its 31 JNI methods"))
+                 (vec "nativeDbFlush as a data object in .text"
+                      (asi/so-with-symbols-flags (symbols-with syms flush 17 3) 9) uncallable)
+                 (vec "nativeDbFlush outside an executable section"
+                      (asi/so-with-symbols-flags (symbols-with syms flush 18 1) 9) uncallable)
+                 (vec "a foreign JNI export" (asi/so-with-flags (append names (list foreign)) 9)
+                      (cat "the linked library exports " foreign ", which isn't one of its 31 JNI methods"))
+                 (vec "no DF_1_NODELETE" (asi/so-with-flags names 1)
+                      "the linked library doesn't carry DF_1_NODELETE"))))))
 
 ;; A library that nobody can read must be refused like any other, without an exception, and the published one stays. It holds
 ;; an extra export, so root, who can read it, sees it refused too.
@@ -372,7 +438,8 @@
 ;; copies the version script and each object it's handed, and stubs every -o output. The Alien objects are
 ;; real, because build/alien compiled them before the stand-in saw them, so a test can look at their sections
 ;; one by one rather than trusting a flag to appear somewhere in the script. API 99 matches no real NDK, so
-;; the stand-in is always the compiler found. For the library it writes a small good one, which the packager reads.
+;; the stand-in is always the compiler found. For the library it writes a small good one that exports exactly
+;; the methods adm_jni.aln declares and carries DF_1_NOW with DF_1_NODELETE, which the packager reads.
 ;; Returns nil on failure.
 (def- capture-version-script ((root str) (wd str)) -> (? str) (!io !fs !fs-ro !exec)
   (let* ((ndk (sh/path-join wd "stub-ndk"))
@@ -382,7 +449,7 @@
          (log-p (sh/path-join wd "captured_tools.log"))
          (objs (sh/path-join wd "captured_objs"))
          (so (sh/path-join wd "stand-in.so"))
-         (_ (write-file so (asi/so-with (list "Java_com_alien_dbmobile_AlienDBNative_nativeOpen"))))
+         (_ (write-file so (asi/so-with-flags (bridge-names root) 9)))
          (_ (sh/mkdir-p bin))
          (_ (sh/mkdir-p objs))
          (_ (write-file cc (cat "#!/bin/sh\n{ echo ==CALL==; echo \"$0\"; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; } >> \"$ADM_LOG_CAPTURE\"\nprev=\nfor a in \"$@\"; do\n"
@@ -424,11 +491,15 @@
          (link (la/call-with calls "-shared"))
          (core-c (la/call-with-suffix calls "/adm_core.c")))
     (and (s/contains (if (sh/file-p eng) (read-file eng) "") ".text.")
+         (s/contains (read-file eng) "Java_com_alien_dbmobile_AlienDBNative_nativeShellCreate")
+         (sh/file-p (sh/path-join objs "adm_jni_state_s.o"))
          (s/contains hc "adm_raw_name_valid")
          (not (s/contains hc "rt_lib_attach_tc"))
          (la/selfcheck) (asl/options-selfcheck)
          (not (null core-c)) (la/sections-ok core-c) (la/arg-in "-mno-outline-atomics" core-c)
          (not (null link))
+         ;; linker_args does not pair delete with nodelete yet, so refuse the cancelling spelling outright.
+         (not (la/arg-in "L:-zdelete" (la/linker-view (la/expand link))))
          ;; The packager writes the script beside its objects, so the engine object names the folder and
          ;; the expected path doesn't come from the recorded flag.
          (let ((eng-o (la/arg-ending link "/adm_engine.o")))
@@ -436,10 +507,24 @@
                 (la/link-ok link (cat (sh/dirname eng-o) "/adm_jni.map")
                             (list "-shared" "L:--as-needed" "L:--build-id=sha1"
                                   "L:--soname=libaliendb_mobile.so")
-                            (list "max-page-size=16384" "noexecstack" "relro" "now")))))))
+                            (list "max-page-size=16384" "noexecstack" "relro" "now" "nodelete")))))))
+
+;; Compare the slot numbers of the bridge with the JDK's own jni.h, which is read where it lives. True when they agree.
+(def- check-jni-slots ((root str) (wd str) (cc str) (jdk (? (vec str)))) -> bool (!io !fs !fs-ro !exec)
+  (progn
+    wd
+    (if (null jdk)
+      (progn (print "[SKIP] jni_leaf_s_test (JNI slots against the JDK's jni.h): JDK not found") t)
+      (let* ((r (sh/exec-cmd (list cc "-std=c11" (cat "-I" (at jdk 2)) (cat "-I" (at jdk 3)) "-E" "-P"
+                                   (sh/path-join (at jdk 2) "jni.h")) ""))
+             (errs (if (fx= (at r 0) 0) (bridge/jni-slot-errors (read-file (bridge/bridge-src root)) (at r 1))
+                     (list (at r 2)))))
+        (if (null errs)
+          (progn (print (cat "[OK] jni_leaf_s_test (" (str (bridge/slot-count)) " JNI slots match the JDK's jni.h)")) t)
+          (progn (print-err (cat "[FAIL] JNI slots of adm_jni.aln:\n" (s/join-nonempty errs "\n"))) nil))))))
 
 ;; Link the real objects with the generated version script under ld.lld --no-undefined-version (the NDK r27c
-;; default): only the 34 JNI methods export, and an undefined literal must fail. Returns 0 ok, 1 skip, -1 fail.
+;; default): only the 31 JNI methods export, and an undefined literal must fail. Returns 0 ok, 1 skip, -1 fail.
 (def- link-version-script ((wd str) (map-p str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
   (let ((ld (find-tool "ld.lld"))
         (re (find-tool "readelf")))
@@ -456,11 +541,11 @@
         (cond
           ((not (and (fx= (at rl 0) 0) (fx= (at rs 0) 0)))
            (progn (print-err (cat "[FAIL] version-script link:\n" (at rs 2))) -1))
-          ((not (and (fx= (car n) 34) (fx= (cdr n) 0)))
-           (progn (print-err (cat "[FAIL] version-script exports beyond 34 JNI methods:\n" (at rs 1))) -1))
+          ((not (and (fx= (car n) 31) (fx= (cdr n) 0)))
+           (progn (print-err (cat "[FAIL] version-script exports beyond 31 JNI methods:\n" (at rs 1))) -1))
           ((not (and (not (fx= (at rb 0) 0)) (s/contains (at rb 2) "JNI_OnLoad")))
            (progn (print-err "[FAIL] ld.lld accepted an undefined JNI_OnLoad version-script entry") -1))
-          (t (progn (print "[OK] jni_leaf_s_test (ld.lld --no-undefined-version: 34 JNI exports only)")
+          (t (progn (print "[OK] jni_leaf_s_test (ld.lld --no-undefined-version: 31 JNI exports only)")
                     (real-link wd ld map-p))))))))
 
 ;; Audit the captured Android build, which needs neither a JDK nor lld, then link its version script.
@@ -470,7 +555,10 @@
       ((null map-p) -1)
       ((not (check-captured-build wd))
        (progn (print-err "[FAIL] build_android_so.aln captured objects or link line lost section collection") -1))
-      ((not (let ((tree (quick-tree root wd))) (and (refuses-extra-export root tree wd) (refuses-unreadable root tree wd)))) -1)
+      ((not (let ((tree (quick-tree root wd)))
+              (and (refuses-extra-export root tree wd) (refuses-finished-lib root tree wd)
+                   (refuses-unreadable root tree wd))))
+       -1)
       (t
        (print "[OK] jni_leaf_s_test (captured Android build: sections, one runtime, collected link line; bad exports refused)")
        (link-version-script wd map-p objs)))))
@@ -490,16 +578,18 @@
          (sp-o (sh/path-join wd "sp.o"))
          (pl-o (sh/path-join wd "adm_store_posix_leaf_s.o"))
          (co-o (sh/path-join wd "core.o"))
-         (jn-o (sh/path-join wd "jni.o"))
+         (st-o (sh/path-join wd "state.o"))
+         (unit (sh/path-join wd "engine_jni.aln"))
+         (_wu (write-file unit (cat "(import adm_jni :as adm-jni)\n"
+                                    (read-file (sh/path-join root "lib/db_mobile/profile_core_native.aln")))))
          (so (sh/path-join wd "libaliendb_mobile.so"))
          ;; Mirror build_android_so.aln: per-function sections everywhere and --gc-sections at the link, so the
          ;; live JVM run below proves the linker did not drop anything the JNI surface reaches.
-         (cf (append (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                           "-fvisibility=hidden" "-ffunction-sections" "-fdata-sections" (cat "-I" core-dir)) jni-inc))
+         (cf (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                   "-fvisibility=hidden" "-ffunction-sections" "-fdata-sections" (cat "-I" core-dir)))
          (r1 (sh/exec-cmd (list alien "--target" htgt "--strict-types" "--strict-c-abi" "-O2" "--lib"
-                                "--function-sections" "--hidden"
-                                "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
-                                "--out-obj" eng-o) ""))
+                                "--function-sections" "--lib-dir" lib-dir "--lib-dir" (bridge/bridge-dir root)
+                                "--file" unit "--out-obj" eng-o) ""))
          (r2 (if (fx= (at r1 0) 0)
                (sh/exec-cmd (list alien "--hidden" "--target" htgt "-O2" "--allow-static-mut" "--allow-crc32"
                                   "--file" (sh/path-join core-dir "adm_codec_s.als") "--out-obj" hc-o) "") r1))
@@ -524,12 +614,12 @@
          (r6 (if (fx= (at r5 0) 0)
                (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_core.c") "-o" co-o)) "") r5))
          (r7 (if (fx= (at r6 0) 0)
-               (sh/exec-cmd (append cf (list "-c" (sh/path-join root "ext/db_mobile/android/adm_jni.c") "-o" jn-o)) "") r6))
-         ;; Link WITHOUT --version-script to prove header visibility("hidden") + --hidden objects hide all adm_jni_s_*!
-         ;; -z defs refuses any C core symbol that adm_jni.c calls but adm_core.c does not define.
+               (sh/exec-cmd (bridge/state-argv root htgt st-o) "") r6))
+         ;; Link WITHOUT --version-script to prove that --hidden objects hide all adm_jni_s_*!
+         ;; -z defs refuses any C core symbol that adm_jni.aln calls but adm_core.c does not define.
          (r8 (if (fx= (at r7 0) 0)
-               (sh/exec-cmd (list cc "-shared" "-fPIC" "-Wl,-z,defs" "-Wl,--gc-sections" "-o" so eng-o hc-o cl-o sl-o pl-o cs-o jleaf-o
-                                  shleaf-o sp-o co-o jn-o "-lm" "-pthread") "")
+               (sh/exec-cmd (list cc "-shared" "-fPIC" "-Wl,-z,defs" "-Wl,-z,nodelete" "-Wl,--gc-sections" "-o" so eng-o hc-o cl-o sl-o pl-o cs-o jleaf-o
+                                  shleaf-o sp-o co-o st-o "-lm" "-pthread") "")
                r7)))
     (if (not (fx= (at r8 0) 0))
       (progn (print-err (cat "[FAIL] real libaliendb_mobile.so build:\n" (at r8 1) (at r8 2))) -1)
@@ -539,6 +629,7 @@
           (let* ((vr (verify-so-visibility re so "libaliendb_mobile.so"))
                  (co (sh/exec-cmd (list re "-sW" co-o) ""))
                  (so-s (sh/exec-cmd (list re "-sW" so) ""))
+                 (so-d (sh/exec-cmd (list re "-dW" so) ""))
                  (dropped (and (s/contains (at co 1) "adm_db_vec_reopen_file")
                                (not (s/contains (at so-s 1) "adm_db_vec_reopen_file"))))
                  ;; Every Alien runtime defines rt_lib_attach_tc. A second one means a --lib object came back beside
@@ -548,17 +639,20 @@
             ;; object and gone from the library, which only happens when the C gets per-function
             ;; sections, stays hidden and the linker collects sections.
             (cond ((fx< vr 0) vr)
+                  ((not (check-jni-slots root wd cc (find-jdk))) -1)
                   ((not dropped)
                    (progn (print-err "[FAIL] section collection kept adm_db_vec_reopen_file, or the core object lost it") -1))
+                  ((not (and (fx= (at so-d 0) 0) (s/contains (at so-d 1) "FLAGS_1") (s/contains (at so-d 1) "NODELETE")))
+                   (progn (print-err (cat "[FAIL] libaliendb_mobile.so is not linked DF_1_NODELETE:\n" (at so-d 1) (at so-d 2))) -1))
                   ((not (fx= rts 1))
                    (progn (print-err (cat "[FAIL] libaliendb_mobile.so has " (str rts) " Alien runtimes, not 1")) -1))
-                  (t (progn (print "[OK] jni_leaf_s_test (real .so: 0 JUMP_SLOT, 0 adm_jni_s_*, unused C API collected, 1 runtime)") 0)))))))))
+                  (t (progn (print "[OK] jni_leaf_s_test (real .so: 0 JUMP_SLOT, 0 adm_jni_s_*, unused C API collected, DF_1_NODELETE, 1 runtime)") 0)))))))))
 
 ;; The objects build-real-so left in the work directory, in link order.
 (def- so-objects ((wd str) (jleaf-o str) (shleaf-o str)) -> (list str)
   (list (sh/path-join wd "eng.o") (sh/path-join wd "hc.o") (sh/path-join wd "cleaf.o")
         (sh/path-join wd "sleaf.o") (sh/path-join wd "adm_store_posix_leaf_s.o") (sh/path-join wd "core_s.o")
-        jleaf-o shleaf-o (sh/path-join wd "sp.o") (sh/path-join wd "core.o") (sh/path-join wd "jni.o")))
+        jleaf-o shleaf-o (sh/path-join wd "sp.o") (sh/path-join wd "core.o") (sh/path-join wd "state.o")))
 
 ;; True when -Xcheck:jni reported a misuse that the VM itself let pass.
 (def- jni-misuse-p ((text str)) -> bool
@@ -594,7 +688,7 @@
       (and (has names name) (not (has seen name)) (not (s/contains (cdr method) "?"))
            (matching-methods-p (cdr methods) names (put seen name t))))))
 
-;; Write the AlienDBNative class only when it declares each of the library's 34 JNI methods once.
+;; Write the AlienDBNative class only when it declares each of the library's 31 JNI methods once.
 (def- write-native-class ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((methods (jf/jni-methods (read-file (sh/path-join root "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"))))
          (dir (sh/path-join wd "com/alien/dbmobile"))
@@ -603,13 +697,13 @@
       ((res/Err e) (print-err (cat "[FAIL] JNI library ELF: " e)) nil)
       ((res/Ok image)
        (let ((names (jni-export-names (elf/elffile-dynsym image) 0 (map))))
-         (if (and (fx= (len methods) 34) (fx= (len names) 34) (matching-methods-p methods names (map)))
+         (if (and (fx= (len methods) 31) (fx= (len names) 31) (matching-methods-p methods names (map)))
            (progn
              (sh/mkdir-p dir)
              (write-file (sh/path-join dir "AlienDBNative.class") (jf/jni-class-file methods))
              t)
            (progn
-             (print-err "[FAIL] AlienDB.kt and the native-only methods must match all 34 JNI exports with supported types")
+             (print-err "[FAIL] AlienDB.kt and the native-only methods must match all 31 JNI exports with supported types")
              nil)))))))
 
 ;; Write the rescue requests beside the create request for the JVM driver.
@@ -618,6 +712,56 @@
     (progn
       (write-file (sh/path-join wd (car (car xs))) (cdr (car xs)))
       (write-reqs wd (cdr xs)))))
+
+;; Run each live -Xcheck:jni JVM class of `classes`, with its mode if it has one, against a freshly linked
+;; libaliendb_mobile.so. A hang at JVM exit, or any -Xcheck:jni warning, fails too. Returns 0 or -1.
+(def- run-jvm-classes ((wd str) (java str) (jdir str) (args (list str)) (classes (list str))) -> i64 (!io !exec !try)
+  (if (null classes)
+    0
+    (let* ((words (s/split-ws (car classes)))
+           (jr (sh/exec-timeout 120 nil
+                 (append (list java "-Xcheck:jni" (cat "-Djava.library.path=" wd) "-cp" jdir
+                               (cat "com.alien.dbmobile." (car words)))
+                         (append args (cdr words)))
+                 "")))
+      (if (or (not (fx= (at jr 0) 0)) (s/contains (at jr 1) "WARNING") (s/contains (at jr 2) "WARNING"))
+        (progn (print-err (cat "[FAIL] JVM -Xcheck:jni " (car classes) ":\n" (at jr 1) (at jr 2))) -1)
+        (progn
+          (print (s/trim (at jr 1)))
+          (run-jvm-classes wd java jdir args (cdr classes)))))))
+
+;; Write each named request into wd and return the paths in order.
+(def- write-req-paths ((wd str) (xs (list (pair str str)))) -> (list str) !fs
+  (if (null xs) nil
+    (let* ((p (sh/path-join wd (car (car xs)))) (_ (write-file p (cdr (car xs))))) (cons p (write-req-paths wd (cdr xs))))))
+
+;; Compile and run the live -Xcheck:jni JVM E2E, rescue, handle-churn, exit and unload suites.
+(def- run-jvm-e2e ((wd str) (java str) (javac str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((jdir (sh/path-join wd "java"))
+         (cdir (sh/path-join jdir "com/alien/dbmobile"))
+         (dbdir (sh/path-join wd "jvmdb"))
+         (creq (sh/path-join wd "create.admq"))
+         (_ (sh/mkdir-p cdir)) (_ (sh/mkdir-p dbdir))
+         (_ (write-file creq (jf/build-create-admq)))
+         (reqs (write-req-paths wd (jf/build-row-admqs)))
+         (fn1 (sh/path-join cdir "AlienDBNative.java"))
+         (fn2 (sh/path-join cdir "JniLeafSmoke.java"))
+         (fn3 (sh/path-join cdir "JniHandleChurn.java"))
+         (fn4 (sh/path-join cdir "JniRescue.java"))
+         (fn5 (sh/path-join cdir "JniExit.java"))
+         (fn6 (sh/path-join cdir "JniUnload.java"))
+         (_ (write-file fn1 (jf/java-native-src)))
+         (_ (write-file fn2 (jf/java-smoke-src)))
+         (_ (write-file fn3 (jf/java-churn-src)))
+         (_ (write-file fn4 (jf/java-rescue-src)))
+         (_ (write-file fn5 (jf/java-exit-src)))
+         (_ (write-file fn6 (jf/java-unload-src)))
+         (jc (sh/exec-cmd (list javac "-d" jdir fn1 fn2 fn3 fn4 fn5 fn6) "")))
+    (if (not (fx= (at jc 0) 0))
+      (progn (print-err (cat "[FAIL] JVM javac:\n" (at jc 1) (at jc 2))) -1)
+      (run-jvm-classes wd java jdir (cons dbdir (cons creq reqs))
+                       (list "JniLeafSmoke" "JniRescue" "JniHandleChurn" "JniExit return" "JniExit exit" "JniExit halt"
+                             "JniExit idle-return" "JniExit idle-exit" "JniUnload")))))
 
 ;; Link the native driver with libjvm, then run the JVM cases. The JVM itself loads the bridge from wd, which must have
 ;; been built against the JDK's own headers, since the shim's function table has another layout.
@@ -640,7 +784,11 @@
             ((not (write-native-class root wd)) -1)
             (t (write-file req (jf/build-create-admq))
                (write-reqs wd (jf/build-row-admqs))
-               (run-jvm-modes wd bin req (list "smoke" "rescue" "churn")))))
+               (if (not (fx= (run-jvm-modes wd bin req (list "smoke" "rescue" "churn")) 0))
+                 -1
+                 (if-some (jdk (find-jdk))
+                   (run-jvm-e2e wd (sh/path-join (at jdk 1) "java") (sh/path-join (at jdk 1) "javac"))
+                   0)))))
     (progn (print "[SKIP] jni_leaf_s_test (live -Xcheck:jni JVM E2E): no JDK with JNI headers and libjvm.so") 1)))
 
 ;; True iff some complete untrimmed `\n`-delimited line in `lines` equals `want`, or with `digits` is exactly `want`
@@ -873,7 +1021,7 @@
 
 ;; Run one non-mutant item by name. An unknown name fails, since the plan and executor must agree.
 (def- run-leg-item ((ctx (map str str)) (name str) (state (map str i64)) (unit-out str)) -> (vec any)
-    (!io !fs !fs-ro !exec)
+    (!io !fs !fs-ro !exec !try)
   (cond
     ((equal name "targets") (run-targets-leg ctx state unit-out))
     ((equal name "disasm") (leg-result (audit-a64-disasm (get ctx "wd")) state unit-out))
@@ -912,7 +1060,7 @@
 ;; records its name and whether it ran or was skipped, and the caller compares those records with the list.
 (def- execute-items ((ctx (map str str)) (items (list str)) (state (map str i64)) (skips i64)
                      (records (list str)) (unit-out str) (ms (list (vec str))) (at-idx i64)) -> (vec any)
-    (!io !fs !fs-ro !exec)
+    (!io !fs !fs-ro !exec !try)
   (if (null items)
     (vec 0 skips (reverse records) unit-out)
     (let* ((name (car items))

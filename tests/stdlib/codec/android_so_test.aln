@@ -222,8 +222,8 @@
       (expect "tables in the second LOAD segment" (behind) "")
       (expect "string table across the gap between two LOAD segments" (gap t) (cat bad "dynamic symbols"))
       ;; LOAD has its size in the file at 64 + 32. The dynamic table ends 192 bytes before the end of the file.
-      (expect "LOAD segment ends with the dynamic table" (patch ok 96 (f/le (- (len ok) 192) 8)) "")
-      (expect "LOAD segment ends inside the dynamic table" (patch ok 96 (f/le (- (len ok) 193) 8)) (cat bad "PT_DYNAMIC is outside"))
+      (expect "LOAD segment ends with the dynamic table" (patch ok 96 (f/le (- (len ok) 256) 8)) "")
+      (expect "LOAD segment ends inside the dynamic table" (patch ok 96 (f/le (- (len ok) 257) 8)) (cat bad "PT_DYNAMIC is outside"))
       (expect "names of more than 16 MiB in all" (long-names 1100) (cat bad "dynamic symbol names exceed limit"))
       (expect "2^32 - 1 buckets" (patch ok gnu (f/le 4294967295 4)) (cat bad "damaged dynamic hash table"))
       (expect "no buckets" (patch ok gnu (f/le 0 4)) (cat bad "damaged dynamic hash table"))
@@ -285,10 +285,10 @@
   (let* ((ok (f/so-image 16384 0 6 (list (jni)))) (size "has headers of a size that no loader expects: ")
          (none "has no section headers or no names for them") (zero-count (patch ok 60 (f/le 0 2))))
     (cat
-      (expect "tables at the end" (spread (spread ok 32 54 3 56 0) 40 58 3 64 0) "")
+      (expect "tables at the end" (spread (spread ok 32 54 3 56 0) 40 58 4 64 0) "")
       (expect "file header of 0 bytes" (patch ok 52 (f/le 0 2)) (cat size "0, 56 and 64"))
       (expect "program headers of 64 bytes" (spread ok 32 54 3 56 8) (cat size "64, 64 and 64"))
-      (expect "section headers of 128 bytes" (spread ok 40 58 3 64 64) (cat size "64, 56 and 128"))
+      (expect "section headers of 128 bytes" (spread ok 40 58 4 64 64) (cat size "64, 56 and 128"))
       (expect "zero section count at a nonzero offset" zero-count none)
       (expect "no section table with a nonzero name index" (patch zero-count 40 (f/le 0 8)) none)
       ;; shdr[0].sh_size supplies a nonzero count to the generic reader. Android still sees the raw zero.
