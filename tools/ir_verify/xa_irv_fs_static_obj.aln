@@ -5,8 +5,9 @@
 ;;; S_ZEROFILL zero-fill, PROGBITS data, SHF_TLS, non-executable .note.GNU-stack, W^X), exact symbol bijection in
 ;;; static sections (STB_LOCAL, STB_GLOBAL+STV_HIDDEN, N_EXT|N_PEXT), ISA-gated direct and Local-Exec TLS relocation
 ;;; types bound to row :tls flags, paired AArch64 HI/LO relocations, instruction-byte checks at every TLS and direct
-;;; relocation site, and O(sections + symbols + relocations) vector/hash-map indexing. Read-only data and call relocations
-;;; get the same type and site checks, and an `R_*_NONE` is rejected (it names a symbol that a linker may leave unresolved).
+;;; relocation site, and vector/hash-map indexing (O(sections + symbols + relocations), plus an O(symbols log symbols)
+;;; ELF function-entry sweep when static function address slots are present). Read-only data and call relocations get the
+;;; same type and site checks, and an `R_*_NONE` is rejected (it names a symbol that a linker may leave unresolved).
 ;;; Pure, xav-sdo- namespace.
 
 ;; Little-endian unsigned read of `n` bytes at `off` of `s` (0 when out of range; callers bounds-check first).
@@ -533,7 +534,8 @@
      (cat "static " (car ks) " has " (str (get-or got (car ks) 0)) " object relocations but " (str (get-or want (car ks) 0)) " verified MIR references"))
     (t (xav-sdo-counts (cdr ks) want got per))))
 
-;; Full ELF64 ET_REL check in O(sections + symbols + relocations), including S3-8a `.rodata.ptrs`/`.data.rel.ro` and `extern-object` checks.
+;; Full ELF64 ET_REL check, including S3-8a `.rodata.ptrs`/`.data.rel.ro` and `extern-object` checks.
+;; Linear table indexing, plus one O(symbols log symbols) function-entry sweep for static address relocations.
 (def- xav-sdo-elf ((s str) (rows map) (cnt map) (seq list) (x64 bool) (fs-p bool) (meta any)) -> str
   (let* ((flen (len s)) (shoff (xav-sdo-le s 40 8)) (shn (xav-sdo-le s 60 2)) (shs (xav-sdo-le s 62 2)))
     (cond
@@ -563,8 +565,36 @@
         (xav-list-fold (lambda ((a map) r) -> map (put a (+ (at row 5) (car r)) (nth 1 r))) m (at row 8))))
     (map) rows))
 
+;; Reject every code STT_FUNC extent before addition; subtraction cannot overflow or wrap a u64 size.
+(def- xav-sdo-elf-fn-bounds ((syms vec) (ci i64) (code-size i64) (i i64)) -> str
+  (if (fx>= i (vec-len syms)) ""
+    (let* ((sym (at syms i)) (v (at sym 4)) (sz (at sym 5)))
+      (if (and (= (at sym 3) ci) (= (fxand (at sym 1) 15) 2)
+               (or (< v 0) (> v code-size) (< sz 0) (> sz (- code-size v))))
+        "ELF function extent exceeds code section"
+        (xav-sdo-elf-fn-bounds syms ci code-size (fx+ i 1))))))
+
+;; Collect sized defined functions by start, merging equal-address aliases with the largest extent.
+(def- xav-sdo-elf-fn-starts ((syms vec) (ci i64) (code-size i64)) -> map
+  (xav-sdo-elf-fn-starts-loop syms ci code-size 0 (map)))
+
+;; Single pass over raw symbols; neither local labels nor zero-size aliases may shorten a function's extent.
+(def- xav-sdo-elf-fn-starts-loop ((syms vec) (ci i64) (code-size i64) (i i64) (m map)) -> map
+  (if (fx>= i (vec-len syms)) m
+    (let* ((sym (at syms i)) (v (at sym 4)) (sz (at sym 5)) (hi (+ v sz)) (old (get-or m v 0)))
+      (xav-sdo-elf-fn-starts-loop syms ci code-size (fx+ i 1)
+        (if (and (= (at sym 3) ci) (= (fxand (at sym 1) 15) 2) (> sz 0) (>= v 0) (<= hi code-size))
+          (put m v (if (> hi old) hi old)) m)))))
+
+;; Ascending sweep: a start inside a prior function is not an entry, even if another STT_FUNC claims it.
+;; Sorting distinct starts once costs O(S log S); every relocation then needs one map lookup, not an O(S) scan.
+(def- xav-sdo-elf-fn-entries ((ks list) (starts map) end (m map)) -> map
+  (if (null ks) m
+    (let* ((v (car ks)) (hi (get starts v)))
+      (xav-sdo-elf-fn-entries (cdr ks) starts (if (> hi end) hi end) (put m v (>= v end))))))
+
 ;; Bind every absolute ELF relocation to its declared offset, zero slot, exact type and defined symbol.
-(def- xav-sdo-elf-data-rels ((s str) (h vec) (rh vec) (syms vec) (slots map) (ci i64) (code-size i64) (sm map) (dsyms map) (x64 bool) (i i64) (seen map)) -> str
+(def- xav-sdo-elf-data-rels ((s str) (h vec) (rh vec) (syms vec) (slots map) (ci i64) (code-size i64) (sm map) (dsyms map) (entries map) (x64 bool) (i i64) (seen map)) -> str
   (if (fx>= i (at rh 4))
     (if (fx= (map-len seen) (map-len slots)) "" "missing ELF static address relocation")
     (let* ((p (+ (at rh 3) i)) (off (xav-sdo-le s p 8))
@@ -577,11 +607,12 @@
              (not (= typ (if x64 1 257))) (not (= (xav-sdo-le s (+ p 16) 8) 0))
              (not (= (xav-sdo-le s (+ (at h 3) off) 8) 0)))
          "ELF static address relocation differs from the verified slots")
-        ((not (or (and (= (fxand (at sym 1) 15) 2) (= (at sym 3) ci)
-                       (> (at sym 5) 0) (<= (+ (at sym 4) (at sym 5)) code-size))
+        ((not (or (and (= (at sym 3) ci)
+                       (or (= (fxand (at sym 1) 15) 2) (and (= (fxand (at sym 1) 15) 0) (= (at sym 5) 0)))
+                       (get-or entries (at sym 4) nil) (<= (+ (at sym 4) (at sym 5)) code-size))
                   (and (= (fxand (at sym 1) 15) 1) (has dsyms want))))
-         "ELF static address relocation does not target a defined function or non-TLS static")
-        (t (xav-sdo-elf-data-rels s h rh syms slots ci code-size sm dsyms x64 (fx+ i 24) (put seen off t)))))))
+         "ELF static address relocation does not target a defined function or non-TLS static (not a function entry)")
+        (t (xav-sdo-elf-data-rels s h rh syms slots ci code-size sm dsyms entries x64 (fx+ i 24) (put seen off t)))))))
 
 ;; Check RELRO relocations separately from the instruction relocation stream.
 (def- xav-sdo-elf-data ((s str) (secs vec) (nm map) (syms vec) (rows list) (ci i64) (sm map) (dsyms map) (x64 bool)) -> str
@@ -593,7 +624,11 @@
       (t
        (let ((rh (at secs ri)))
          (if (and (= (at rh 1) 4) (= (at rh 2) 64) (= (at rh 6) di) (= (at rh 8) 24))
-           (xav-sdo-elf-data-rels s (at secs di) rh syms slots ci (at (at secs ci) 4) sm dsyms x64 0 (map))
+           (let* ((code-size (at (at secs ci) 4)) (e (xav-sdo-elf-fn-bounds syms ci code-size 0)))
+             (if (not (equal e "")) e
+               (let* ((starts (xav-sdo-elf-fn-starts syms ci code-size))
+                      (entries (xav-sdo-elf-fn-entries (map-keys starts) starts 0 (map))))
+                 (xav-sdo-elf-data-rels s (at secs di) rh syms slots ci code-size sm dsyms entries x64 0 (map)))))
            "invalid ELF static address relocation section"))))))
 
 ;; Verify ELF64 symbols, rows, section policy, undeclared static symbols, relocations, and S3-8a A4/A5 invariants.
@@ -617,6 +652,8 @@
           ((not (equal (at rr 0) "")) (at rr 0))
           ((not (equal e-sec "")) e-sec)
           ((not (equal e-8a "")) e-8a)
+          ((not (equal (xav-sdo-elf-fn-bounds syms ci (at (at secs ci) 4) 0) ""))
+           (xav-sdo-elf-fn-bounds syms ci (at (at secs ci) 4) 0))
           ((not (equal (xav-sdo-elf-undecl-syms syms 0 nsyms nsecs (at rr 1) (at rr 2)) ""))
            (xav-sdo-elf-undecl-syms syms 0 nsyms nsecs (at rr 1) (at rr 2)))
           ((not (equal (xav-sdo-elf-names-err syms 1 nsyms ci) "")) (xav-sdo-elf-names-err syms 1 nsyms ci))
@@ -678,7 +715,7 @@
           (xav-sdo-mo-lcs s (fx+ p sz) end (fx- n 1) flen secs st))
          (t (vec (cat "Mach-O disallowed load command " (str cmd) " (LC_LINKER_OPTION and unknown commands are forbidden)") nil nil)))))))
 
-;; Decode `n` nlist_64 entries `#(name type sect value desc)` with bounded string-table reads; returns `(cons list err)`.
+;; Decode `n` nlist_64 entries `#(name type sect value desc)` with bounded string-table reads; preserve N_ALT_ENTRY.
 (def- xav-sdo-mo-syms ((s str) (p i64) (n i64) (stro i64) (strsz i64) (acc list)) -> (pair list str)
   (if (fx<= n 0)
     (cons (reverse acc) "")
@@ -849,8 +886,25 @@
               ((null (at lc 2)) "Mach-O object has no LC_SYMTAB")
               (t (xav-sdo-macho-body s (xav-t2-list-to-vec (at lc 1)) (at lc 2) rows cnt seq)))))))))
 
-;; Match ARM64_RELOC_UNSIGNED entries and zero addends against the declared read-only slots.
+;; Index primary non-debug text entries in range. Mach-O has no STT_FUNC/size; N_ALT_ENTRY is not an atom root.
+;; Equal-address alternate/local aliases may name a primary entry, but cannot create a new one inside its body.
+(def- xav-sdo-mo-text-entries ((syms vec) (text i64) base size) -> map
+  (xav-sdo-mo-text-entries-loop syms text base size 0 (map)))
+
+;; Keep wire indices intact while collecting primary addresses in one O(S) pass.
+(def- xav-sdo-mo-text-entries-loop ((syms vec) (text i64) base size (i i64) (m map)) -> map
+  (if (fx>= i (vec-len syms)) m
+    (let* ((sym (at syms i)) (nt (at sym 1)) (v (at sym 3)) (desc (if (fx> (vec-len sym) 4) (at sym 4) 0)))
+      (xav-sdo-mo-text-entries-loop syms text base size (fx+ i 1)
+        (if (and (not (xav-sdo-mo-stab-p sym)) (= (fxand nt 14) 14) (= (at sym 2) text)
+                 (= (fxand desc 512) 0) (>= v base) (< (- v base) size)) (put m v t) m)))))
+
+;; Compatibility entry for isolated relocation tests without a section header; the object driver supplies exact bounds.
 (def- xav-sdo-mo-data-rels ((s str) (h vec) (syms vec) (slots map) (text i64) (lblm map) (i i64) (seen map)) -> str
+  (xav-sdo-mo-data-rels-loop s h syms slots text lblm (xav-sdo-mo-text-entries syms text 0 18446744073709551616) i seen))
+
+;; Match ARM64_RELOC_UNSIGNED entries and zero addends against the declared read-only slots and primary text entries.
+(def- xav-sdo-mo-data-rels-loop ((s str) (h vec) (syms vec) (slots map) (text i64) (lblm map) (entries map) (i i64) (seen map)) -> str
   (if (fx>= i (at h 7))
     (if (fx= (map-len seen) (map-len slots)) "" "missing Mach-O static address relocation")
     (let* ((p (+ (at h 6) (* i 8))) (off (xav-sdo-le s p 4)) (w (xav-sdo-le s (+ p 4) 4))
@@ -861,9 +915,9 @@
              (not (equal (at sym 0) (cat "_" want))) (not (= (xav-sdo-le s (+ (at h 4) off) 8) 0)))
          "Mach-O static address relocation differs from the verified slots")
         ((not (and (= (fxand (at sym 1) 14) 14) (fx> (at sym 2) 0)
-                   (or (fx= (at sym 2) text) (has lblm (at sym 0)))))
-         "Mach-O static address relocation does not target defined text or static storage")
-        (t (xav-sdo-mo-data-rels s h syms slots text lblm (fx+ i 1) (put seen off t)))))))
+                   (or (and (fx= (at sym 2) text) (has entries (at sym 3))) (has lblm (at sym 0)))))
+         "Mach-O static address relocation does not target defined text or static storage (not a function entry)")
+        (t (xav-sdo-mo-data-rels-loop s h syms slots text lblm entries (fx+ i 1) (put seen off t)))))))
 
 ;; Verify Mach-O64 sections, symbols, rows, undeclared __DATA symbols, and __text relocations.
 (def- xav-sdo-macho-body ((s str) (secs vec) (st vec) (rows map) (cnt map) (seq list)) -> str
@@ -882,8 +936,9 @@
                  (e2 (if (equal e1 "") (xav-sdo-mo-undecl-syms syms 0 nsyms (get-or om "__DATA:__data" 0) (get-or om "__DATA:__bss" 0) di lblm) e1))
                  (to (get-or om "__TEXT:__text" 0)) (kord (get-or om "__TEXT:__const" 0))
                  (th (if (fx> to 0) (at secs (fx- to 1)) nil))
-                 (de (if (fx> di 0)
-                       (xav-sdo-mo-data-rels s (at secs (fx- di 1)) syms (xav-sdo-data-slots rl ".data.rel.ro") to lblm 0 (map))
+                 (de (if (and (fx> di 0) (not (null th)))
+                       (xav-sdo-mo-data-rels-loop s (at secs (fx- di 1)) syms (xav-sdo-data-slots rl ".data.rel.ro") to lblm
+                         (xav-sdo-mo-text-entries syms to (at th 2) (at th 3)) 0 (map))
                        ""))
                  (ne (xav-sdo-mo-names-err syms to secs (xav-sdo-mo-exports rows om))))
             (cond

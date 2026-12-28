@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- `alien-ir-verify` rejects oversized ELF function extents and tests longest-alias, nested-function and bounded Mach-O entry checks.
+
 - **Large native libraries compile in 6% to 17% less memory:** for an object with 1,024 or more functions, the compiler now
   collects its heap once between optimization and code generation, when little of it is live. Before, the heap could fill
   up just before exit, and the copying collection then held two large heaps at once, about 100 MiB more. On one worker, the

@@ -176,6 +176,44 @@
               "ELF static address relocation does not target a defined function or non-TLS static")
         (list "two symbols with the same name"
               (xav-sd-elf-obj-syms t d (cat g c) (vec (vec "" 0 0 0 0 0) (vec "g" 18 0 1 0 4) (vec "c" 1 0 2 0 8) (vec "g" 18 0 1 0 4))) bad)
+        (list "zero-size function alias at real entry"
+              (xav-sd-elf-obj-syms t d (cat g c)
+                (vec (vec "" 0 0 0 0 0) (vec "g" 18 0 1 0 0) (vec "c" 1 0 2 0 8) (vec "owner" 2 0 1 0 4))) "")
+        (list "local label alias at real entry"
+              (xav-sd-elf-obj-syms t d (cat g c)
+                (vec (vec "" 0 0 0 0 0) (vec "g" 0 0 1 0 0) (vec "c" 1 0 2 0 8) (vec "owner" 18 0 1 0 4))) "")
+        (list "forged sized mid-function entry"
+              (xav-sd-elf-obj-syms t d (cat g c)
+                (vec (vec "" 0 0 0 0 0) (vec "g" 18 0 1 1 3) (vec "c" 1 0 2 0 8) (vec "owner" 2 0 1 0 4))) "function entry")
+        (list "forged zero-size mid-function entry"
+              (xav-sd-elf-obj-syms t d (cat g c)
+                (vec (vec "" 0 0 0 0 0) (vec "g" 18 0 1 1 0) (vec "c" 1 0 2 0 8) (vec "owner" 2 0 1 0 4))) "function entry")
+        (list "x64 owner too long"
+              (xav-sd-elf-obj-syms t d (cat g c)
+                (vec (vec "" 0 0 0 0 0) (vec "g" 18 0 1 1 1) (vec "c" 1 0 2 0 8) (vec "owner" 2 0 1 0 5))) "function extent")
+        (list "a64 owner too long"
+              (xav-sd-elf-obj-syms nil d (cat (xav-sd-rela 0 257 1 0) (xav-sd-rela 16 257 2 0))
+                (vec (vec "" 0 0 0 0 0) (vec "g" 18 0 1 1 1) (vec "c" 1 0 2 0 8) (vec "owner" 2 0 1 0 5))) "function extent")
+        (list "x64 owner wraps u64"
+              (xav-sd-elf-obj-syms t d (cat g c)
+                (vec (vec "" 0 0 0 0 0) (vec "g" 18 0 1 2 1) (vec "c" 1 0 2 0 8)
+                     (vec "owner" 2 0 1 1 (xav-sdo-le (bytes-u64 -1) 0 8)))) "function extent")
+        (list "a64 owner wraps u64"
+              (xav-sd-elf-obj-syms nil d (cat (xav-sd-rela 0 257 1 0) (xav-sd-rela 16 257 2 0))
+                (vec (vec "" 0 0 0 0 0) (vec "g" 18 0 1 2 1) (vec "c" 1 0 2 0 8)
+                     (vec "owner" 2 0 1 1 (xav-sdo-le (bytes-u64 -1) 0 8)))) "function extent")
+        (list "same-address aliases short then long"
+              (xav-sd-elf-obj-syms t d (cat g c)
+                (vec (vec "" 0 0 0 0 0) (vec "g" 18 0 1 2 1) (vec "c" 1 0 2 0 8)
+                     (vec "short" 2 0 1 0 1) (vec "long" 2 0 1 0 4))) "function entry")
+        (list "same-address aliases long then short"
+              (xav-sd-elf-obj-syms t d (cat g c)
+                (vec (vec "" 0 0 0 0 0) (vec "g" 18 0 1 2 1) (vec "c" 1 0 2 0 8)
+                     (vec "long" 2 0 1 0 4) (vec "short" 2 0 1 0 1))) "function entry")
+        (list "nested short function cannot truncate owner"
+              (xav-sd-elf-obj-syms t d (cat g c)
+                (vec (vec "" 0 0 0 0 0) (vec "g" 18 0 1 2 1) (vec "c" 1 0 2 0 8)
+                     (vec "owner" 2 0 1 0 4) (vec "short" 2 0 1 1 1))) "function entry")
         (list "symbol index past the table" (funcall x d (cat (xav-sd-rela 0 1 9 0) c)) bad)
         (list "nonzero bytes in the slot" (funcall x (xav-sd-obj-data 14 1) (cat g c)) bad))
       0)))
@@ -221,6 +259,25 @@
 (def- xav-sd-mo-obj ((d str) (rs str)) -> str
   (xav-sdo-mo-data-rels (cat d rs) (vec "__const" "__DATA_CONST" 0 24 0 3 24 (/ (len rs) 8) 0) (xav-sd-mo-syms)
     (xav-sdo-data-slots (xav-sd-obj-row ".data.rel.ro") ".data.rel.ro") 1 (put (map) "_c" "xsd_c") 0 (map)))
+;; The same Mach-O slot check with configurable text symbols (including raw n_desc).
+(def- xav-sd-mo-obj-syms ((d str) (rs str) (syms vec)) -> str
+  (xav-sdo-mo-data-rels (cat d rs) (vec "__const" "__DATA_CONST" 0 24 0 3 24 (/ (len rs) 8) 0) syms
+    (xav-sdo-data-slots (xav-sd-obj-row ".data.rel.ro") ".data.rel.ro") 1 (put (map) "_c" "xsd_c") 0 (map)))
+;; Decode actual nlist bytes, not just synthetic vectors, so losing n_desc cannot silently restore the bug.
+(def- xav-sd-mo-entry-bytes ((v i64)) -> vec
+  (let* ((names (cat (bytes-byte 0) "_g" (bytes-byte 0) "_c" (bytes-byte 0) "local_owner" (bytes-byte 0)))
+         (pack (lambda ((no i64) (nt i64) (sec i64) (desc i64) (val i64)) -> str
+                 (cat (bytes-u32 no) (bytes-byte nt) (bytes-byte sec) (bytes-byte (fxand desc 255)) (bytes-byte (fxshr desc 8)) (bytes-u64 val))))
+         (raw (cat (funcall pack 1 15 1 512 v) (funcall pack 4 14 2 0 24) (funcall pack 7 14 1 0 0) names)))
+    (xav-t2-list-to-vec (car (xav-sdo-mo-syms raw 0 3 48 (len names) nil)))))
+
+;; Exercise the object driver's bounded text-entry path with a nonzero section base and a four-byte extent.
+(def- xav-sd-mo-bounded-entry ((d str) (rs str) (v i64)) -> str
+  (let ((syms (vec (vec "_g" 15 1 v 0) (vec "_c" 14 2 24 0))))
+    (xav-sdo-mo-data-rels-loop (cat d rs) (vec "__const" "__DATA_CONST" 0 24 0 3 24 (/ (len rs) 8) 0) syms
+      (xav-sdo-data-slots (xav-sd-obj-row ".data.rel.ro") ".data.rel.ro") 1 (put (map) "_c" "xsd_c")
+      (xav-sdo-mo-text-entries syms 1 64 4) 0 (map))))
+
 ;; Check one `__text` relocation `r` over an `adrp x0` instruction.
 (def- xav-sd-mo-text ((r str)) -> str
   (at (xav-sdo-mo-rels r 0 1 (xav-sd-mo-syms) (bytes-u32 2415919104) (put (map) "_c" "xsd_c") 1 (map) (map) (map) (map) nil) 1))
@@ -231,6 +288,20 @@
     (xav-sd-obj-loop "Mach-O address relocation cases"
       (list
         (list "UNSIGNED" (xav-sd-mo-obj d (cat g c)) "")
+        (list "bounded text entry" (xav-sd-mo-bounded-entry d (cat g c) 64) "")
+        (list "text symbol below section" (xav-sd-mo-bounded-entry d (cat g c) 63) "function entry")
+        (list "text symbol past section" (xav-sd-mo-bounded-entry d (cat g c) 68) "function entry")
+        (list "alternate alias at primary entry"
+              (xav-sd-mo-obj-syms d (cat g c)
+                (vec (vec "_g" 15 1 0 512) (vec "_c" 14 2 24 0) (vec "local_owner" 14 1 0 0))) "")
+        (list "decoded alternate alias at primary entry" (xav-sd-mo-obj-syms d (cat g c) (xav-sd-mo-entry-bytes 0)) "")
+        (list "decoded alternate mid-function entry" (xav-sd-mo-obj-syms d (cat g c) (xav-sd-mo-entry-bytes 4)) "function entry")
+        (list "alternate mid-function entry"
+              (xav-sd-mo-obj-syms d (cat g c)
+                (vec (vec "_g" 15 1 4 512) (vec "_c" 14 2 24 0) (vec "local_owner" 14 1 0 0))) "function entry")
+        (list "debug symbol cannot supply primary entry"
+              (xav-sd-mo-obj-syms d (cat g c)
+                (vec (vec "_g" 15 1 4 512) (vec "_c" 14 2 24 0) (vec "debug" 46 1 4 0))) "function entry")
         (list "N_STAB target" (xav-sd-mo-obj d (cat (xav-sd-mo-rel 0 2 0 3 1 0) c)) bad)
         (list "32-bit length" (xav-sd-mo-obj d (cat (xav-sd-mo-rel 0 0 0 2 1 0) c)) bad)
         (list "pc-relative" (xav-sd-mo-obj d (cat (xav-sd-mo-rel 0 0 1 3 1 0) c)) bad)
