@@ -2,7 +2,7 @@
 ;;; tests/ml_mobile/test_metal_host.aln -- Wave 4 Track 4B Metal host eligibility, envelope,
 ;;; Step 4/9/10 admission/fallback, maxBufferLength, footprint retry and command-buffer error
 ;;; test suite (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 6.3, 7.3, 7.4 and 8.4).
-;;; Usage: test_metal_host.aln [--fast|--full] SCRATCH_DIR
+;;; Usage: test_metal_host.aln [--fast|--full] [--jobs N] SCRATCH_DIR
 
 (import sh :as sh)
 (import devtools.ml_mobile_metal :as shader)
@@ -413,7 +413,7 @@
 ;; Compile and run unified rt_metal_host (all 12 suites incl. white-box & Wave E3 Apple leaves) with one compiler,
 ;; then, when mutants is set, kill the C caller mutants with the same objects.
 (def- build-and-run ((cc str) (label str) (opt str) (extra (list str)) (dir str) (tag str)
-                     (rt-obj str) (pq str) (pf16 str) (pf32 str) (pvad str) (mutants bool))
+                     (rt-obj str) (shared-dir str) (pq str) (pf16 str) (pf32 str) (pvad str) (mutants bool))
   -> i64 (!io !fs !fs-ro !exec)
   (if (fx= (len rt-obj) 0)
     (tc/skip (cat label ": rt_metal_host.o unavailable"))
@@ -453,9 +453,9 @@
            (ro (if (fx= (at c5 0) 0) (compile-c-objs cc base (runtime-c-units) dir tag nil) (cons nil (list (at c5 2)))))
            (shared (if (car ro)
                      (append (cdr ro)
-                             (append (append (shader/with-cpu-objects (tc/host-alien-target) "" dir (tc/open-native-objs dir)
-                                                                    (cat dir "/math_e10_native.o")
-                                                                      (cat dir "/ampk_scalar_s.o"))
+                             (append (append (shader/with-cpu-objects (tc/host-alien-target) "" dir (tc/open-native-objs shared-dir)
+                                                                    (cat shared-dir "/math_e10_native.o")
+                                                                      (cat shared-dir "/ampk_scalar_s.o"))
                                              (list mtl-native dp-o i8-o fenv-o)) mac-objs))
                      nil))
            (l-al (if (car ro)
@@ -489,7 +489,7 @@
              0)
            (progn (print-err (cat "[FAIL] metal host freestanding no-libc canary: " (at c3 2))) 1))))))
 
-;; Parse CLI args: [--fast|--full] SCRATCH_DIR -> #(ok tier scratch).
+;; Parse CLI args: [--fast|--full] [--jobs N] SCRATCH_DIR -> #(ok tier scratch).
 (def- parse-args ((args (list str)) (tier str) (scratch (? str))) -> (vec any)
   (cond
     ((null args) (vec (not (null scratch)) tier scratch))
@@ -516,13 +516,110 @@
     (if (and (fx= (at r 0) 0) (check-protos (s/split-lines (read-file h)) c 0)) 0
       (progn (print-err (cat "[FAIL] metal host: open leaf ABI drift " (at r 2))) 1))))
 
+;; Read the requested worker limit, with the same maximum as sh/run-parallel.
+(def- job-limit ((args (list str))) -> i64 !exec
+  (let ((n (cond
+             ((null args) (or (s/parse-pos-int (sh/getenv "MLM_TEST_JOBS")) 4))
+             ((equal (car args) "--jobs")
+              (or (and (pairp (cdr args)) (s/parse-pos-int (cadr args)))
+                  (error "--jobs requires a positive integer")))
+             (t (job-limit (cdr args))))))
+    (if (> n 16) 16 n)))
+
+;; Make the worker outputs fresh even when the caller reuses a scratch directory.
+(def- jobs-directory ((dir str)) -> str !exec
+  (let* ((r (sh/exec-cmd (list "mktemp" "-d" (cat dir "/jobs.XXXXXX")) ""))
+         (path (s/trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (not (equal path ""))) path
+      (error (cat "cannot create worker scratch directory: " (at r 2))))))
+
+;; Leave the existing mode and scratch arguments for the suite parser.
+(def- suite-args ((args (list str))) -> (list str)
+  (cond
+    ((null args) nil)
+    ((equal (car args) "--jobs") (suite-args (cddr args)))
+    (t (cons (car args) (suite-args (cdr args))))))
+
+;; Replay child output and accept only a complete tally consistent with its exit status.
+(def- report-job ((r (vec any))) -> i64 !io
+  (let* ((lines (reverse (s/split-lines (at r 2))))
+         (last (car lines))
+         (prefix "job tally ")
+         (tally (if (and (stringp last) (s/starts-with last prefix))
+                  (s/parse-uint (sub last (len prefix) (len last))) nil))
+         (complete (and (not (null tally)) (<= tally 2147483647)
+                        (fx= (at r 1) (if (fx= (tc/fails-of tally) 0) 0 1))))
+         (out (if complete (string-join (reverse (cdr lines)) "\n") (at r 2))))
+    (if (equal out "") nil (print out))
+    (if (equal (at r 3) "") nil (print-err (s/trim (at r 3))))
+    (if complete tally
+      (progn (print-err (cat "[FAIL] metal host job " (at r 0) ": missing or invalid completion tally")) 1))))
+
+;; Dispatch each toolchain or independent gate with its own build directory.
+(def- run-leg ((id str) (scratch str) (dir str) (rt-obj str) (ao-skip bool) (full bool) (san-cc str) (san-why str))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((pq (cat dir "/metal_q.ampk")) (pf16 (cat dir "/metal_f16mat.ampk"))
+         (pf32 (cat dir "/metal_f32log.ampk")) (pvad (cat dir "/metal_vad.ampk"))
+         (cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc"))
+         (is-mac (equal (car (tc/host-os-arch)) "Darwin")))
+    (cond
+      ((equal id "nolibc") (run-freestanding-nolibc-canary cl scratch is-mac))
+      ((equal id "gate")
+       (mg/run (mg/make-sources (input-of "metal-native") (input-of "open-native") (input-of "metal-qual"))
+               scratch (input-of "gate-oracle") full))
+      (ao-skip (tc/skip (cat "metal host " id ": rt_metal_host.o unavailable")))
+      ((equal rt-obj "") 0)
+      ((equal id "clang")
+       (if (null cl) (tc/skip "metal host clang: clang not found")
+         (build-and-run cl "metal host clang" "-O2" nil scratch "clang" rt-obj dir pq pf16 pf32 pvad
+                        (and full (not is-mac)))))
+      ((equal id "gcc")
+       (cond
+         (is-mac (tc/skip "metal host gcc: gcc on Darwin is clang"))
+         ((null gc) (tc/skip "metal host gcc: gcc not found"))
+         (t (build-and-run gc "metal host gcc" "-O2" nil scratch "gcc" rt-obj dir pq pf16 pf32 pvad nil))))
+      ((equal id "trapping ubsan")
+       (if (null cl) (tc/skip "metal host trapping ubsan: clang not found")
+         (build-and-run cl "metal host trapping ubsan" "-O1"
+                        (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined")
+                        scratch "ubsan" rt-obj dir pq pf16 pf32 pvad nil)))
+      ((equal id "asan+ubsan")
+       (if (equal san-cc "") (tc/skip (cat "metal host asan+ubsan: " san-why))
+         (build-and-run san-cc "metal host asan+ubsan" "-O1"
+                        (list "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer"
+                              "-fno-sanitize-recover=all")
+                        scratch "asan" rt-obj dir pq pf16 pf32 pvad nil)))
+      (t (error "unknown metal host job")))))
+
+;; Send the full encoded tally so mixed failure/skip results survive the process boundary.
+(def- leg-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((tally (run-leg (nth 0 args) (nth 1 args) (nth 2 args) (nth 3 args)
+                       (equal (nth 4 args) "skip") (equal (nth 5 args) "--full")
+                       (nth 6 args) (nth 7 args))))
+    (print (cat "job tally " (str tally)))
+    (if (fx= (tc/fails-of tally) 0) 0 1)))
+
+;; Share completed fixtures and host objects as read-only inputs.
+(def- leg-specs ((ids (list str)) (jobs-dir str) (dir str) (rt-obj str) (ao-skip bool) (mode str) (san (pair any any)))
+  -> (list (vec any)) (!io !fs !exec)
+  (if (null ids) nil
+    (let* ((id (car ids))
+           (scratch (cat jobs-dir "/" id))
+           (_ (sh/mkdir-p scratch))
+           (argv (list (car (sys-argv)) "--leg-worker" id scratch dir rt-obj
+                       (if ao-skip "skip" "ready") mode
+                       (if (eq (car san) 'ok) (cdr san) "") (str (cdr san)))))
+      (cons (vec id argv nil nil 900)
+            (leg-specs (cdr ids) jobs-dir dir rt-obj ao-skip mode san)))))
+
 ;; Entry point: generate fixtures and run Clang, GCC, trapping UBSan and ASan+UBSan metal host tests.
-(def- run-cli () -> i64 (!io !fs !fs-ro !exec)
-  (let ((p (parse-args (cdr (sys-argv)) "--fast" nil)))
+(def- run-cli ((args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((jobs (job-limit args))
+         (p (parse-args (suite-args args) "--fast" nil)))
     (if (not (at p 0))
-      (progn (print-err "usage: test_metal_host.aln [--fast|--full] SCRATCH_DIR") 2)
-      (let* ((dir (at p 2))
-             (full (equal (at p 1) "--full"))
+      (progn (print-err "usage: test_metal_host.aln [--fast|--full] [--jobs N] SCRATCH_DIR") 2)
+      (let* ((dir0 (at p 2))
+             (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
              (_ (sh/mkdir-p dir))
              (pq (cat dir "/metal_q.ampk"))
              (pf16 (cat dir "/metal_f16mat.ampk"))
@@ -536,8 +633,6 @@
              (_ (write-file pf16 (build-f16mat-pkg)))
              (_ (write-file pf32 (build-f32log-pkg)))
              (cl (sh/sys-which "clang"))
-             (gc (sh/sys-which "gcc"))
-             (is-mac (equal (car (tc/host-os-arch)) "Darwin"))
              (san (sp/probe-sanitizer-cc 'asan-ubsan nil))
              (r0 (fx+ (check-metal-header-constants) (check-layout-abi dir)))
              (ao (build-rt-metal-obj dir))
@@ -545,40 +640,19 @@
              (rt-obj (cdr ao))
              (ao-ok (and (fx= (tc/fails-of r-ao) 0) (fx> (len rt-obj) 0)))
              (ao-skip (and (fx= (tc/fails-of r-ao) 0) (fx= (len rt-obj) 0)))
-             (r1 (cond
-                   (ao-skip (tc/skip "metal host clang: rt_metal_host.o unavailable"))
-                   ((not ao-ok) 0)
-                   ((null cl) (tc/skip "metal host clang: clang not found"))
-                   (t (build-and-run cl "metal host clang" "-O2" nil dir "clang" rt-obj pq pf16 pf32 pvad
-                                     (and full (not is-mac))))))
-             (r2 (cond
-                   (ao-skip (tc/skip "metal host gcc: rt_metal_host.o unavailable"))
-                   ((not ao-ok) 0)
-                   (is-mac (tc/skip "metal host gcc: gcc on Darwin is clang"))
-                   ((null gc) (tc/skip "metal host gcc: gcc not found"))
-                   (t (build-and-run gc "metal host gcc" "-O2" nil dir "gcc" rt-obj pq pf16 pf32 pvad nil))))
-             (r3 (cond
-                   (ao-skip (tc/skip "metal host trapping ubsan: rt_metal_host.o unavailable"))
-                   ((not ao-ok) 0)
-                   ((null cl) (tc/skip "metal host trapping ubsan: clang not found"))
-                   (t (build-and-run cl "metal host trapping ubsan" "-O1"
-                                     (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined")
-                                     dir "ubsan" rt-obj pq pf16 pf32 pvad nil))))
-             (r4 (cond
-                   (ao-skip (tc/skip "metal host asan+ubsan: rt_metal_host.o unavailable"))
-                   ((not ao-ok) 0)
-                   ((not (eq (car san) 'ok)) (tc/skip (cat "metal host asan+ubsan: " (str (cdr san)))))
-                   (t (build-and-run (cdr san) "metal host asan+ubsan" "-O1"
-                                     (list "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer"
-                                           "-fno-sanitize-recover=all")
-                                     dir "asan" rt-obj pq pf16 pf32 pvad nil))))
+             (jobs-dir (jobs-directory dir))
+             (results (sh/run-parallel jobs (leg-specs (list "clang" "gcc" "trapping ubsan" "asan+ubsan" "nolibc" "gate")
+                                                  jobs-dir dir rt-obj ao-skip (at p 1) san)))
+             (r1 (report-job (nth 0 results)))
+             (r2 (report-job (nth 1 results)))
+             (r3 (report-job (nth 2 results)))
+             (r4 (report-job (nth 3 results)))
              (r5 (cond
                    ((or (not ao-ok) (not (fx= (tc/fails-of r1) 0)) (null cl))
                     (tc/skip "metal host valgrind: clang build unavailable"))
-                   (t (run-valgrind-check dir rt-obj pq pf16 pf32 pvad))))
-             (r6 (run-freestanding-nolibc-canary cl dir is-mac))
-             (r7 (mg/run (mg/make-sources (input-of "metal-native") (input-of "open-native") (input-of "metal-qual"))
-                         (cat dir "/gate") (input-of "gate-oracle") full))
+                   (t (run-valgrind-check (cat jobs-dir "/clang") rt-obj pq pf16 pf32 pvad))))
+             (r6 (report-job (nth 4 results)))
+             (r7 (report-job (nth 5 results)))
              (tot (fx+ (fx+ r0 r-ao) (fx+ (fx+ r1 r2) (fx+ (fx+ r3 r4) (fx+ r5 (fx+ r6 r7))))))
              (fails (tc/fails-of tot))
              (skips (tc/skips-of tot)))
@@ -590,5 +664,9 @@
           (t (print "[PASS] metal host: clang, gcc, trapping ubsan, asan+ubsan and valgrind all passed") 0))))))
 
 ;; Refuse to run with a harness literal that differs from the headers.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (if (abi/layouts-ok-p "") (run-cli) 1))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((equal (car args) "--leg-worker") (leg-worker (cdr args)))
+      ((abi/layouts-ok-p "") (run-cli args))
+      (t 1))))

@@ -8,7 +8,7 @@
 ;;; - Live ULP=0 bit-exact differential tests (memcmp on binary32 bits) + hostile FP env + benchmarks
 ;;;   against Typed Alien-S scalar (x86-64), scalar/neon/dotprod (AArch64 via qemu-aarch64),
 ;;;   and ampk_tier_wasm.c (Wasm32 SIMD128 via node and bun).
-;;; Usage: test_w7_kernels.aln [--fast|--full] SCRATCH_DIR
+;;; Usage: test_w7_kernels.aln [--fast|--full] [--jobs N] SCRATCH_DIR
 
 (import sh :as sh)
 (import str :as s)
@@ -521,9 +521,54 @@
       0
       (progn (print-err (cat "[FAIL] w7 canonical DQ8 vector emit: " (at r 2))) 1))))
 
+;; Read the requested worker limit, with the same maximum as sh/run-parallel.
+(def- job-limit ((args (list str))) -> i64 !exec
+  (let ((n (cond
+             ((null args) (or (s/parse-pos-int (sh/getenv "MLM_TEST_JOBS")) 4))
+             ((equal (car args) "--jobs")
+              (or (and (pairp (cdr args)) (s/parse-pos-int (cadr args)))
+                  (error "--jobs requires a positive integer")))
+             (t (job-limit (cdr args))))))
+    (if (> n 16) 16 n)))
+
+;; Make the worker outputs fresh even when the caller reuses a scratch directory.
+(def- jobs-directory ((dir str)) -> str !exec
+  (let* ((r (sh/exec-cmd (list "mktemp" "-d" (cat dir "/jobs.XXXXXX")) ""))
+         (path (s/trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (not (equal path ""))) path
+      (error (cat "cannot create worker scratch directory: " (at r 2))))))
+
+;; Leave the existing mode and scratch arguments for the suite parser.
+(def- suite-args ((args (list str))) -> (list str)
+  (cond
+    ((null args) nil)
+    ((equal (car args) "--jobs") (suite-args (cddr args)))
+    (t (cons (car args) (suite-args (cdr args))))))
+
+;; Give each compiler invocation a separate object directory.
+(def- compile-output ((dir str) (name str)) -> str (!fs !exec)
+  (let ((out-dir (cat dir "/" name ".build")))
+    (sh/mkdir-p out-dir)
+    (cat out-dir "/" name)))
+
+;; Name each job by the object it must produce.
+(def- compile-job ((out str) (argv (list str))) -> (vec any)
+  (vec out argv nil nil 900))
+
+;; Treat a successful compiler exit without a new object as a failure.
+(def- report-builds ((results (list (vec any)))) -> i64 (!io !fs-ro)
+  (if (null results) 0
+    (let* ((r (car results))
+           (out (at r 0))
+           (failed (if (and (fx= (at r 1) 0) (sh/file-p out) (fx> (sh/file-size out) 0))
+                     0
+                     (progn (print-err (cat "[FAIL] w7 compile " out ": " (at r 2) (at r 3))) 1))))
+      (fx+ failed (report-builds (cdr results))))))
+
 ;; Entry point: runs all Wave 7 builds, instruction audits, differential suites, and benchmarks.
-(def- run-cli () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv)))
+(def- run-cli ((argv (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((jobs (job-limit argv))
+         (args (suite-args argv))
          (rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args))
          (dir0 (if (null rest) "/tmp/ampk-w7" (car rest)))
          (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
@@ -532,41 +577,37 @@
          (f-vec (emit-canonical-dq8 vec-file))
          (f-ref (check-alien-ref-parity))
          (f-air (check-air-and-gaps dir))
-         (x64-o (cat dir "/w7_lib_x64.o"))
-         (a64-o (cat dir "/w7_lib_a64.o"))
-         (a64-dp-o (cat dir "/w7_lib_a64_dp.o"))
-         (a64-g (cat dir "/w7_gaps_a64.o"))
-         (al-w (cat dir "/w7_lib.wasm"))
-         (al-wn (cat dir "/w7_lib_named.wasm"))
-         (gap-w (cat dir "/w7_gaps.wasm"))
-         (bx (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2" "--verify-ir"
-                                "--target" "x86-64-linux" "--file" (input-of "lib-entry") "--lib" "--out-obj" x64-o)
-                                    ""))
-         (ba (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2" "--verify-ir"
-                                "--target" "aarch64-linux" "--file" (input-of "lib-entry") "--lib" "--out-obj" a64-o)
-                                    ""))
-         (badp (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2" "--verify-ir"
+         (jobs-dir (jobs-directory dir))
+         (x64-o (compile-output jobs-dir "w7_lib_x64.o"))
+         (a64-o (compile-output jobs-dir "w7_lib_a64.o"))
+         (a64-dp-o (compile-output jobs-dir "w7_lib_a64_dp.o"))
+         (a64-g (compile-output jobs-dir "w7_gaps_a64.o"))
+         (al-w (compile-output jobs-dir "w7_lib.wasm"))
+         (al-wn (compile-output jobs-dir "w7_lib_named.wasm"))
+         (gap-w (compile-output jobs-dir "w7_gaps.wasm"))
+         (builds (sh/run-parallel jobs
+                   (list (compile-job x64-o (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2" "--verify-ir"
+                                "--target" "x86-64-linux" "--file" (input-of "lib-entry") "--lib" "--out-obj" x64-o))
+                         (compile-job a64-o (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2" "--verify-ir"
+                                "--target" "aarch64-linux" "--file" (input-of "lib-entry") "--lib" "--out-obj" a64-o))
+                         (compile-job a64-dp-o (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2" "--verify-ir"
                                   "--target" "aarch64-linux" "--a64-dotprod" "--file" (input-of "lib-entry") "--lib"
-                                      "--out-obj" a64-dp-o) ""))
-         (bg (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none" "-O2" "--verify-ir"
-                                "--target" "aarch64-linux" "--file" (input-of "gaps-src") "--lib" "--out-obj" a64-g)
-                                    ""))
-         (bw (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2"
+                                      "--out-obj" a64-dp-o))
+                         (compile-job a64-g (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none" "-O2" "--verify-ir"
+                                "--target" "aarch64-linux" "--file" (input-of "gaps-src") "--lib" "--out-obj" a64-g))
+                         (compile-job al-w (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2"
                                 "--target" "wasm32-web" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
                                     "--wasm-no-tail-call"
-                                "--file" (input-of "lib-entry") "--out-obj" al-w) ""))
-         (bwn (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2"
+                                "--file" (input-of "lib-entry") "--out-obj" al-w))
+                         (compile-job al-wn (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi" "-O2"
                                  "--target" "wasm32-web" "--wasm-compact" "--wasm-no-eh" "--wasm-no-tail-call"
-                                 "--file" (input-of "lib-entry") "--out-obj" al-wn) ""))
-         (bgw (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none" "-O2"
+                                 "--file" (input-of "lib-entry") "--out-obj" al-wn))
+                         (compile-job gap-w (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none" "-O2"
                                  "--target" "wasm32-web" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
                                      "--wasm-no-tail-call"
-                                 "--file" (input-of "gaps-src") "--out-obj" gap-w) "")))
-    (if (or (not (fx= f-vec 0))
-            (not (and (fx= (at bx 0) 0) (fx= (at ba 0) 0) (fx= (at badp 0) 0) (fx= (at bg 0) 0)
-                      (fx= (at bw 0) 0) (fx= (at bwn 0) 0) (fx= (at bgw 0) 0))))
-      (progn (print-err (cat "[FAIL] w7 compile: " (cat (at bx 2) (cat (at ba 2) (cat (at badp 2) (cat (at bg 2) (cat
-          (at bw 2) (cat (at bwn 2) (at bgw 2))))))))) 1)
+                                 "--file" (input-of "gaps-src") "--out-obj" gap-w)))))
+         (f-build (report-builds builds)))
+    (if (or (not (fx= f-vec 0)) (not (fx= f-build 0))) 1
       (let* ((_ (print (cat "[INFO] w7 footprint: x64_lib=" (str (len (read-file x64-o)))
                             " B, a64_lib=" (str (len (read-file a64-o)))
                             " B (dotprod=" (str (len (read-file a64-dp-o)))
@@ -612,5 +653,5 @@
               0))))))
 
 ;; Refuse to run with a harness literal that differs from the headers.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (if (abi/layouts-ok-p "") (run-cli) 1))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (abi/layouts-ok-p "") (run-cli (cdr (sys-argv))) 1))

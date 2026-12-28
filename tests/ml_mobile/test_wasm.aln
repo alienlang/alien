@@ -2,7 +2,7 @@
 ;;; tests/ml_mobile/test_wasm.aln -- Wave 3 WebAssembly SIMD128 & Relaxed-SIMD open-protocol,
 ;;; single memory.grow audit, browser loader, WASI glue, and bit-exact E2E suite
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 7.5, 7.6, 7.9, 7.11 and 10.2).
-;;; Usage: test_wasm.aln [--fast|--full] SCRATCH_DIR
+;;; Usage: test_wasm.aln [--fast|--full] [--jobs N] SCRATCH_DIR
 
 (import sh :as sh)
 (import devtools.mlm_wasm_build :as mwb)
@@ -38,24 +38,64 @@
         (cons "ext/ml_mobile/ampk_run.c" "-Oz") (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")
         (cons "ext/ml_mobile/ampk_fenv.c" "-O2") (cons "ext/ml_mobile/ampk_tok.c" "-Oz")))
 
-;; Compile (src . opt) wasm32 units in exact link order; returns (objs . err-or-nil).
-(def- compile-spec ((cl str) (us (list (pair str str))) (extra (list str)) (relaxed bool) (dir str) (tag str) (acc (list
-    str)))
-  -> (pair (list str) (? (vec any))) (!io !fs-ro !exec)
-  (if (null us)
-    (cons (reverse acc) nil)
-    (let* ((src (car (car us))) (opt (cdr (car us)))
-           (o (cat dir (cat "/" (cat tag (cat "_" (cat (sh/basename src) ".o"))))))
-           (uext (cond
-                   ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (append extra (list "-mrelaxed-simd")))
-                   ((and relaxed (s/contains src "ampk_cpu"))
-                    (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
-                   ((s/contains src "ampk_wasi") (append extra (list "-DAMPK_WASI")))
-                   (t extra)))
-           (c (sh/exec-cmd (cons cl (append (tc/base-flags)
-                                            (append (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt)
-                                                    (append uext (list "-I" dir "-c" src "-o" o))))) "")))
-      (if (fx= (at c 0) 0) (compile-spec cl (cdr us) extra relaxed dir tag (cons o acc)) (cons nil c)))))
+;; Read the requested worker limit, with the same maximum as sh/run-parallel.
+(def- job-limit ((args (list str))) -> i64 !exec
+  (let ((n (cond
+             ((null args) (or (s/parse-pos-int (sh/getenv "MLM_TEST_JOBS")) 4))
+             ((equal (car args) "--jobs")
+              (or (and (pairp (cdr args)) (s/parse-pos-int (cadr args)))
+                  (error "--jobs requires a positive integer")))
+             (t (job-limit (cdr args))))))
+    (if (> n 16) 16 n)))
+
+;; Make the worker outputs fresh even when the caller reuses a scratch directory.
+(def- jobs-directory ((dir str)) -> str !exec
+  (let* ((r (sh/exec-cmd (list "mktemp" "-d" (cat dir "/jobs.XXXXXX")) ""))
+         (path (s/trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (not (equal path ""))) path
+      (error (cat "cannot create worker scratch directory: " (at r 2))))))
+
+;; Leave the existing mode and scratch arguments for the suite parser.
+(def- suite-args ((args (list str))) -> (list str)
+  (cond
+    ((null args) nil)
+    ((equal (car args) "--jobs") (suite-args (cddr args)))
+    (t (cons (car args) (suite-args (cdr args))))))
+
+;; Preserve the per-source ISA flags and link order of the shipping tiers.
+(def- compile-argv ((cl str) (src str) (opt str) (extra (list str)) (relaxed bool) (out str))
+  -> (list str) !fs-ro
+  (let ((flags (cond
+                 ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (append extra (list "-mrelaxed-simd")))
+                 ((and relaxed (s/contains src "ampk_cpu"))
+                  (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
+                 ((s/contains src "ampk_wasi") (append extra (list "-DAMPK_WASI")))
+                 (t extra))))
+    (cons cl (append (tc/base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt)
+                     flags (list "-c" src "-o" out)))))
+
+;; Submit one compiler job per source. Keep each basename for the mutation relinker.
+(def- compile-specs ((cl str) (units (list (pair str str))) (flags (list str)) (relaxed bool) (dir str) (tag str))
+  -> (list (vec any)) (!fs !fs-ro !exec)
+  (if (null units) nil
+    (let* ((unit (car units))
+           (src (car unit))
+           (name (cat tag "_" (sh/basename src) ".o"))
+           (out-dir (cat dir "/" name ".build"))
+           (_ (sh/mkdir-p out-dir))
+           (out (cat out-dir "/" name)))
+      (cons (vec out (compile-argv cl src (cdr unit) flags relaxed out) nil nil 900)
+            (compile-specs cl (cdr units) flags relaxed dir tag)))))
+
+;; Keep compiler diagnostics and fail if a compiler returns success without an object.
+(def- compiled-objects ((results (list (vec any))) (acc (list str))) -> (pair (list str) (? (vec any))) !fs-ro
+  (if (null results) (cons (reverse acc) nil)
+    (let* ((r (car results)) (out (at r 0)))
+      (cond
+        ((not (fx= (at r 1) 0)) (cons nil (vec (at r 1) (at r 2) (at r 3))))
+        ((or (not (sh/file-p out)) (not (fx> (sh/file-size out) 0)))
+         (cons nil (vec 1 "" (cat "missing compiler output " out))))
+        (t (compiled-objects (cdr results) (cons out acc)))))))
 
 ;; Shipping browser/WASI wasm-ld exports.
 (def- wasm-exports () -> (list str)
@@ -374,15 +414,6 @@
 (def- open-killed-p ((r (vec any))) -> bool
   (and (fx= (at r 0) 1) (s/contains (at r 2) "[FAIL] wasm_protocol:") (not (s/contains (at r 2) "RuntimeError"))))
 
-;; Require every caller mutant to be killed under the real driver.
-(def- kill-open ((cl str) (ld str) (dir str) (base (list str)) (objs (list str)) (args (list str))
-                 (ms (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
-  (if (null ms) (progn (print (cat "[PASS] wasm open: " (str (len (open-faults))) " caller mutants killed")) 0)
-    (let* ((m (car ms)) (r (open-run cl ld dir base objs args (input-of "driver") m)))
-      (if (open-killed-p r)
-        (kill-open cl ld dir base objs args (cdr ms))
-        (progn (print-err (cat "[FAIL] wasm mutant not killed: " (at m 1) "\n" (at r 2) (at r 1))) 1)))))
-
 ;; Byte-identical mutant under each engine, as (label, child exit, script; nil is the real driver). Only exit 1 kills.
 (def- gate-canaries () -> (list (vec any))
   (let ((bad "process.stdin.once('data',()=>process.stdout.write('[7,0]\\n'));"))
@@ -395,19 +426,69 @@
           (vec "broken pipe" 3 (cat "const fs=require('fs');fs.readSync(0,Buffer.alloc(4096));fs.closeSync(0);"
                                     "fs.writeSync(1,'[0,null]\\n');")))))
 
-;; The gate must classify every canary exactly, and the unmutated build must equal the shipping module.
-(def- check-canaries ((cl str) (ld str) (dir str) (base (list str)) (objs (list str)) (args (list str)) (ws str)
-                      (cs (list (vec any)))) -> i64 (!io !fs !fs-ro !exec)
-  (if (null cs)
-    (progn (print (cat "[PASS] wasm open: " (str (len (gate-canaries))) " kill-gate canaries")) 0)
-    (let* ((c (car cs)) (want (at c 1)) (js (cat dir "/canary.cjs"))
-           (_ (if (null (at c 2)) t (write-file js (at c 2))))
-           (same (vec (mwb/protocol-source) "(def ampk_wasm_s_abort " "(def ampk_wasm_s_abort "))
-           (r (open-run cl ld dir base objs args (if (null (at c 2)) (input-of "driver") js) same)))
-      (if (and (fx= (at r 0) want) (equal (open-killed-p r) (fx= want 1))
-               (equal (read-file (cat dir "/fault.wasm")) (read-file ws)))
-        (check-canaries cl ld dir base objs args ws (cdr cs))
-        (progn (print-err (cat "[FAIL] wasm kill-gate canary " (at c 0) ": exit " (str (at r 0)) "\n" (at r 2))) 1)))))
+;; Check the exact protocol outcome for one caller mutant or one gate canary.
+(def- check-open-case ((kind str) (idx i64) (dir str) (ws str) (cl str) (ld str)
+                       (base (list str)) (objs (list str)) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (cond
+    ((equal kind "mutant")
+     (let* ((m (nth idx (open-faults)))
+            (r (open-run cl ld dir base objs args (input-of "driver") m)))
+       (if (open-killed-p r) 0
+         (progn (print-err (cat "[FAIL] wasm mutant not killed: " (at m 1) "\n" (at r 2) (at r 1))) 1))))
+    ((equal kind "canary")
+     (let* ((c (nth idx (gate-canaries))) (want (at c 1)) (js (cat dir "/canary.cjs"))
+            (_ (if (null (at c 2)) nil (write-file js (at c 2))))
+            (same (vec (mwb/protocol-source) "(def ampk_wasm_s_abort " "(def ampk_wasm_s_abort "))
+            (r (open-run cl ld dir base objs args (if (null (at c 2)) (input-of "driver") js) same)))
+       (if (and (fx= (at r 0) want) (equal (open-killed-p r) (fx= want 1))
+                (equal (read-file (cat dir "/fault.wasm")) (read-file ws)))
+         0
+         (progn (print-err (cat "[FAIL] wasm kill-gate canary " (at c 0) ": exit " (str (at r 0)) "\n" (at r 2))) 1))))
+    (t (error "unknown wasm job"))))
+
+;; Split argv at the recorded boundary without interpreting linker flags as code.
+(def- split-argv ((xs (list str)) (n i64) (acc (list str))) -> (pair (list str) (list str))
+  (if (fx= n 0) (cons (reverse acc) xs)
+    (split-argv (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; A worker acknowledges completion only after checking the protocol outcome.
+(def- open-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((header (split-argv args 8 nil))
+         (h (car header))
+         (base (split-argv (cdr header) (s/parse-uint (nth 6 h)) nil))
+         (objs (split-argv (cdr base) (s/parse-uint (nth 7 h)) nil))
+         (rc (check-open-case (nth 0 h) (s/parse-uint (nth 1 h)) (nth 2 h) (nth 3 h) (nth 4 h) (nth 5 h)
+                               (car base) (car objs) (cdr objs))))
+    (if (fx= rc 0) (print "wasm open check completed") nil)
+    rc))
+
+;; Stage independent copies of the mutated sources, objects, modules and JS shims.
+(def- open-specs ((kind str) (idx i64) (n i64) (dir str) (ws str) (cl str) (ld str)
+                 (base (list str)) (objs (list str)) (args (list str))) -> (list (vec any)) (!io !fs !exec)
+  (if (fx= idx n) nil
+    (let* ((id (cat kind "-" (str idx)))
+           (scratch (cat dir "/" id))
+           (_ (sh/mkdir-p scratch))
+           (argv (append (list (car (sys-argv)) "--open-worker" kind (str idx) scratch ws cl ld
+                               (str (len base)) (str (len objs))) base objs args)))
+      (cons (vec id argv nil nil 900) (open-specs kind (fx+ idx 1) n dir ws cl ld base objs args)))))
+
+;; Report jobs in submission order and require the completion marker even after exit 0.
+(def- open-failures ((results (list (vec any)))) -> i64 !io
+  (if (null results) 0
+    (let* ((r (car results))
+           (failed (if (and (fx= (at r 1) 0) (equal (s/trim (at r 2)) "wasm open check completed"))
+                     0
+                     (progn (print-err (cat "[FAIL] wasm open job " (at r 0) ": " (at r 2) (at r 3))) 1))))
+      (fx+ failed (open-failures (cdr results))))))
+
+;; Require every case to pass before printing the original aggregate result.
+(def- run-open-jobs ((kind str) (jobs i64) (dir str) (ws str) (cl str) (ld str)
+                     (base (list str)) (objs (list str)) (args (list str)) (n i64) (label str))
+  -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((fails (open-failures (sh/run-parallel jobs (open-specs kind 0 n dir ws cl ld base objs args)))))
+    (if (fx= fails 0) (print (cat "[PASS] wasm open: " (str n) " " label)) nil)
+    fails))
 
 ;; Verify browser loader and timing page exist and contain required Wave 3 symbols.
 (def- check-artifacts () -> i64 (!io !fs-ro)
@@ -428,17 +509,20 @@
     (if (or (fx= (car res) 0) (fx= (car res) 2)) 0 (progn (print-err (cdr res)) (car res)))))
 
 ;; Run the protocol in a child process for exact-exit mutation checks.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (cond
+      ((equal (car args) "--open-worker") (open-worker (cdr args)))
       ((and (fx= (len args) 9) (equal (car args) "--protocol"))
        (protocol-child (cdr args)))
       ((abi/layouts-ok-p "") (suite args))
       (t 1))))
 
 ;; Build the three tiers and check the unmodified protocol before running caller mutations.
-(def- suite ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args))
+(def- suite ((argv (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((jobs (job-limit argv))
+         (args (suite-args argv))
+         (rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args))
          (dir0 (if (null rest) "/tmp/ampk-wasm" (car rest)))
          (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
          (_mk (sh/mkdir-p dir))
@@ -455,23 +539,23 @@
           (progn (print-err "[FAIL] wasm: artifact check failed") 1)
           (progn (print (cat "[PASS-WITH-SKIPS] wasm: " (cat (str (tc/skips-of tot))
               " skipped check(s) above are NOT verified"))) 0)))
-      (let* ((protocol (mwb/protocol-obj dir))
+      (let* ((jobs-dir (jobs-directory dir))
+             (protocol (mwb/protocol-obj dir))
              (f-fl (list "-ffunction-sections" "-fdata-sections" "-msimd128"))
-             (c-s (compile-spec cl (wasm-text-spec) f-fl nil dir "s" nil))
-             (c-r (if (null (cdr c-s))
-                    (compile-spec cl (cons (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os") (wasm-text-spec)) f-fl
-                        t dir "r" nil)
-                    c-s))
-             (c-w (if (null (cdr c-r))
-                    (compile-spec cl (list (cons "ext/ml_mobile/ampk_wasi.c" "-Oz")) f-fl nil dir "w" nil)
-                    c-r))
+             (simd (wasm-text-spec))
+             (relaxed (cons (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os") simd))
+             (c-s (compiled-objects (sh/run-parallel jobs (compile-specs cl simd f-fl nil jobs-dir "s")) nil))
+             (c-r (compiled-objects (sh/run-parallel jobs (compile-specs cl relaxed f-fl t jobs-dir "r")) nil))
+             (c-w (compiled-objects (sh/run-parallel jobs
+                                      (compile-specs cl (list (cons "ext/ml_mobile/ampk_wasi.c" "-Oz")) f-fl nil jobs-dir "w"))
+                                    nil))
              (ws (cat dir "/ampk_text_simd128.wasm"))
              (wr (cat dir "/ampk_text_relaxed.wasm"))
              (ww (cat dir "/ampk_wasi_text.wasm"))
              (lbase (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2")
                             (cons (tc/wasm-fp-obj dir)
                                   (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil))))
-             (e10r (let ((ce (cdr c-w)))
+             (e10r (let ((ce (or (cdr c-s) (cdr c-r) (cdr c-w))))
                      (if (null ce) (tc/build-e10-leaves-pfx "wasm32-none" "text" dir "wasm_") (cons ce nil))))
              (e10w (cdr e10r))
              (s-objs (append (car c-s) (cons protocol e10w)))
@@ -531,8 +615,12 @@
                             (tc/skip "wasm caller mutants: passing Node protocol required")
                             (let* ((base (append lbase (wasm-exports)))
                                    (margs (list wr ww (cdr l-res) (cdr nh) vp ep))
-                                   (gate (check-canaries cl ld dir base s-objs margs ws (gate-canaries))))
-                              (if (fx= gate 0) (kill-open cl ld dir base s-objs margs (open-faults)) gate))))
+                                   (gate (run-open-jobs "canary" jobs jobs-dir ws cl ld base s-objs margs
+                                                          (len (gate-canaries)) "kill-gate canaries")))
+                              (if (fx= gate 0)
+                                (run-open-jobs "mutant" jobs jobs-dir ws cl ld base s-objs margs
+                                               (len (open-faults)) "caller mutants killed")
+                                gate))))
                      (tot (fx+ (fx+ mut (xh/wasm dir cl ld)) (fx+ (fx+ f-art f-go) (fx+ f-mg (fx+ f-nd f-bn)))))
                      (fails (tc/fails-of tot))
                      (skips (tc/skips-of tot)))
