@@ -1,0 +1,29 @@
+;;; tests/stdlib/media/webp_checked_mods/errors_late_encoder.aln -- Checked WebP 1x1 VP8L encoder size, argument and canary checks (-12 and -1).
+
+(module webp_checked_mods.errors_late_encoder
+  (import webp_checked :as webp)
+  (import webp_checked_mods.fixtures :only (u8-eq? clone-u8))
+  (export test-encoder-errors)
+
+  ;; Test encoder capacity (-12), bad arguments (-1) and untouched 0xAA canaries.
+  (def test-encoder-errors () -> bool
+    (let* (;; -12 & -1 encoder 0xAA canary checks
+           (c31 (u8-vec-make 31 170))
+           (e-small (webp/webp-encode-vp8l-1x1-into 1 2 3 4 (clone-u8 c31) 0))
+           (c40 (u8-vec-make 40 170))
+           (e-badarg (webp/webp-encode-vp8l-1x1-into 256 2 3 4 (clone-u8 c40) 0))
+           (e-wp7 (webp/webp-encode-vp8l-1x1-into 77 155 233 128 (clone-u8 c40) 7)))
+      (and ;; -12 / -1 encoder canaries
+           (fx= (webp/webp-encode-vp8l-1x1-size) 32)
+           (fx= (webp/webp-encode-vp8l-1x1-check 1 2 3 4 31 0) -12)
+           (fx= (webp/webp-encode-vp8l-1x1-check 1 2 3 4 38 7) -12)
+           (fx= (webp/webp-encode-vp8l-1x1-check 1 2 3 4 39 7) 32)
+           (fx= (webp/webp-encode-vp8l-1x1-check -1 2 3 4 40 0) -1)
+           (fx= (webp/webp-encode-vp8l-1x1-check 1 2 3 256 40 0) -1)
+           (fx= (webp/webp-encode-vp8l-1x1-check 1 2 3 4 40 -1) -1)
+           (fx= (webp/webp-encode-vp8l-1x1-check 1 2 3 4 40 41) -1)
+           (u8-eq? e-small c31)
+           (u8-eq? e-badarg c40)
+           (fx= (u8-vec-ref e-wp7 0) 170) (fx= (u8-vec-ref e-wp7 6) 170)
+           (fx= (u8-vec-ref e-wp7 39) 170)
+           (fx= (webp/webp-validate e-wp7 7 39 0 16 256 4 256 16) 39)))))

@@ -1,0 +1,25 @@
+;;; tests/stdlib/media/webp_checked_mods/errors_late_alph.aln -- Checked WebP ALPH header and payload errors (-8).
+
+(module webp_checked_mods.errors_late_alph
+  (import webp_checked_mods.fixtures :only (u8-of mk-chunk mk-riff mk-vp8-pay mk-vp8x-pay val-def))
+  (export test-alph-errors)
+
+  ;; Test ALPH reserved bits, compression method and payload size errors (-8).
+  (def test-alph-errors () -> bool
+    (let* ((alph-rsv (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 2 2))
+                                    (mk-chunk "ALPH" (u8-of (list 65 0)))
+                                    (mk-chunk "VP8 " (mk-vp8-pay 2 2)))))
+           (alph-comp2 (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 2 2))
+                                      (mk-chunk "ALPH" (u8-of (list 2 0)))
+                                      (mk-chunk "VP8 " (mk-vp8-pay 2 2)))))
+           (alph-raw-bad (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 2 2))
+                                        (mk-chunk "ALPH" (u8-of (list 0 255 255)))
+                                        (mk-chunk "VP8 " (mk-vp8-pay 2 2)))))
+           ;; Empty compressed ALPH (comp == 1, sz == 1) -> -8
+           (alph-comp1-empty (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 16 2 2))
+                                            (mk-chunk "ALPH" (u8-of (list 1)))
+                                            (mk-chunk "VP8 " (mk-vp8-pay 2 2))))))
+      (and (fx= (val-def alph-rsv 0) -8)
+           (fx= (val-def alph-comp2 0) -8)
+           (fx= (val-def alph-raw-bad 0) -8)
+           (fx= (val-def alph-comp1-empty 0) -8)))))

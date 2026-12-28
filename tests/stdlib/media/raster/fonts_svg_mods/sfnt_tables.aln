@@ -1,132 +1,30 @@
 ;;; Glyph, head, hhea and cmap table builders and the SFNT container for the synthetic TrueType fonts.
+;;; The builders live in the sibling sfnt_tables_*.aln files; this facade keeps the original exports.
 
 (module raster.fonts_svg_mods.sfnt_tables
+  (import raster.fonts_svg_mods.sfnt_tables_glyphs :as glyphs)
+  (import raster.fonts_svg_mods.sfnt_tables_headers :as headers)
+  (import raster.fonts_svg_mods.sfnt_tables_cmap :as cmap)
+  (import raster.fonts_svg_mods.sfnt_tables_container :as container)
   (export mk-simple-glyf mk-compound-glyf mk-head mk-hhea mk-cmap pack-sfnt-records pack-sfnt-bodies)
-  (import media_stdlib_helpers :only (pad4 push-be16 push-be16s push-be32))
 
   ;; Builds a simple 1-contour glyph from flag/x/y byte lists.
-  (def mk-simple-glyf ((flags (list i64)) (xs (list i64)) (ys (list i64))) -> str
-    (let* ((n (length flags))
-           ((sb !strbuf) (strbuf-new 64))
-           ((sb !strbuf) (push-be16 sb 1))
-           ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-be16 sb 600))
-           ((sb !strbuf) (push-be16 sb 700))
-           ((sb !strbuf) (push-be16 sb (fx- n 1)))
-           ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-bytes sb flags))
-           ((sb !strbuf) (push-be16s sb xs))
-           ((sb !strbuf) (push-be16s sb ys)))
-      (pad4 (strbuf-to-str sb))))
+  (def mk-simple-glyf ((flags (list i64)) (xs (list i64)) (ys (list i64))) -> str (glyphs/mk-simple-glyf flags xs ys))
 
-  ;; Pushes byte list onto affine strbuf.
-  (def- push-bytes ((sb !strbuf) (xs (list i64))) -> !strbuf
-    (if (null xs) sb (push-bytes (strbuf-push-byte! sb (car xs)) (cdr xs))))
+  ;; Builds a compound glyph referencing two component glyphs with offsets.
+  (def mk-compound-glyf ((gid1 i64) (dx1 i64) (dy1 i64) (gid2 i64) (dx2 i64) (dy2 i64)) -> str (glyphs/mk-compound-glyf gid1 dx1 dy1 gid2 dx2 dy2))
 
-  ;; Builds a compound glyph referencing two component glyphs with offsets and optional F2Dot14 scale.
-  (def mk-compound-glyf ((gid1 i64) (dx1 i64) (dy1 i64) (gid2 i64) (dx2 i64) (dy2 i64)) -> str
-    (let* (((sb !strbuf) (strbuf-new 40))
-           ((sb !strbuf) (push-be16 sb 65535))
-           ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-be16 sb 800))
-           ((sb !strbuf) (push-be16 sb 700))
-           ((sb !strbuf) (push-be16 sb 35))
-           ((sb !strbuf) (push-be16 sb gid1))
-           ((sb !strbuf) (push-be16 sb (fxand dx1 65535)))
-           ((sb !strbuf) (push-be16 sb (fxand dy1 65535)))
-           ((sb !strbuf) (push-be16 sb 11))
-           ((sb !strbuf) (push-be16 sb gid2))
-           ((sb !strbuf) (push-be16 sb (fxand dx2 65535)))
-           ((sb !strbuf) (push-be16 sb (fxand dy2 65535)))
-           ((sb !strbuf) (push-be16 sb 12288)))
-      (pad4 (strbuf-to-str sb))))
+  ;; Builds the 54-byte SFNT head table with the given indexToLocFormat.
+  (def mk-head ((loca-fmt i64)) -> str (headers/mk-head loca-fmt))
 
-  ;; Builds SFNT head table (54 bytes, unitsPerEm=1000, indexToLocFormat=loca-fmt).
-  (def mk-head ((loca-fmt i64)) -> str
-    (let* (((sb !strbuf) (strbuf-new 56))
-           ((sb !strbuf) (push-be32 sb 65536))
-           ((sb !strbuf) (push-be32 sb 65536))
-           ((sb !strbuf) (push-be32 sb 0))
-           ((sb !strbuf) (push-be32 sb 1594834165))
-           ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-be16 sb 1000))
-           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
-           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
-           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 65336))
-           ((sb !strbuf) (push-be16 sb 800)) ((sb !strbuf) (push-be16 sb 800))
-           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 8))
-           ((sb !strbuf) (push-be16 sb 2))
-           ((sb !strbuf) (push-be16 sb loca-fmt))
-           ((sb !strbuf) (push-be16 sb 0)))
-      (pad4 (strbuf-to-str sb))))
+  ;; Builds the 36-byte SFNT hhea table.
+  (def mk-hhea () -> str (headers/mk-hhea))
 
-  ;; Builds SFNT hhea table (36 bytes, ascender=800, descender=-200, lineGap=100, numHMetrics=5).
-  (def mk-hhea () -> str
-    (let* (((sb !strbuf) (strbuf-new 36))
-           ((sb !strbuf) (push-be32 sb 65536))
-           ((sb !strbuf) (push-be16 sb 800))
-           ((sb !strbuf) (push-be16 sb 65336))
-           ((sb !strbuf) (push-be16 sb 100))
-           ((sb !strbuf) (push-be16 sb 700))
-           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
-           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
-           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-be16 sb 5)))
-      (strbuf-to-str sb)))
+  ;; Builds the SFNT cmap table with Format 4 and optional Format 12.
+  (def mk-cmap ((with-fmt12 bool)) -> str (cmap/mk-cmap with-fmt12))
 
-  ;; Builds SFNT cmap table with Format 4 (BMP: ' '=1, 'A'=2, 'B'=4, 'O'=3) and optional Format 12 (+U+1F600=3).
-  (def mk-cmap ((with-fmt12 bool)) -> str
-    (let* (((f4 !strbuf) (strbuf-new 64))
-           ((f4 !strbuf) (push-be16 f4 4))
-           ((f4 !strbuf) (push-be16 f4 56))
-           ((f4 !strbuf) (push-be16 f4 0))
-           ((f4 !strbuf) (push-be16 f4 10))
-           ((f4 !strbuf) (push-be16 f4 8)) ((f4 !strbuf) (push-be16 f4 2)) ((f4 !strbuf) (push-be16 f4 2))
-           ((f4 !strbuf) (push-be16s f4 (list 32 65 66 79 65535)))
-           ((f4 !strbuf) (push-be16 f4 0))
-           ((f4 !strbuf) (push-be16s f4 (list 32 65 66 79 65535)))
-           ((f4 !strbuf) (push-be16s f4 (list -31 -63 -62 -76 1)))
-           ((f4 !strbuf) (push-be16s f4 (list 0 0 0 0 0)))
-           (f4-s (strbuf-to-str f4))
-           ((f12 !strbuf) (strbuf-new 80))
-           ((f12 !strbuf) (push-be16 f12 12)) ((f12 !strbuf) (push-be16 f12 0))
-           ((f12 !strbuf) (push-be32 f12 76)) ((f12 !strbuf) (push-be32 f12 0))
-           ((f12 !strbuf) (push-be32 f12 5))
-           ((f12 !strbuf) (push-be32 f12 32)) ((f12 !strbuf) (push-be32 f12 32)) ((f12 !strbuf) (push-be32 f12 1))
-           ((f12 !strbuf) (push-be32 f12 65)) ((f12 !strbuf) (push-be32 f12 65)) ((f12 !strbuf) (push-be32 f12 2))
-           ((f12 !strbuf) (push-be32 f12 66)) ((f12 !strbuf) (push-be32 f12 66)) ((f12 !strbuf) (push-be32 f12 4))
-           ((f12 !strbuf) (push-be32 f12 79)) ((f12 !strbuf) (push-be32 f12 79)) ((f12 !strbuf) (push-be32 f12 3))
-           ((f12 !strbuf) (push-be32 f12 128512)) ((f12 !strbuf) (push-be32 f12 128512)) ((f12 !strbuf) (push-be32 f12 3))
-           (f12-s (strbuf-to-str f12))
-           (nt (if with-fmt12 2 1))
-           (hdr-sz (fx+ 4 (fxshl nt 3)))
-           ((sb !strbuf) (strbuf-new 160))
-           ((sb !strbuf) (push-be16 sb 0))
-           ((sb !strbuf) (push-be16 sb nt))
-           ((sb !strbuf) (push-be16 sb 3)) ((sb !strbuf) (push-be16 sb 1)) ((sb !strbuf) (push-be32 sb hdr-sz))
-           ((sb !strbuf) (if with-fmt12
-                           (push-be32 (push-be16 (push-be16 sb 3) 10) (fx+ hdr-sz (len f4-s)))
-                           sb))
-           ((sb !strbuf) (strbuf-push-str! sb f4-s))
-           ((sb !strbuf) (if with-fmt12 (strbuf-push-str! sb f12-s) sb)))
-      (pad4 (strbuf-to-str sb))))
-
-  ;; Assembles an SFNT container from (tag-str . body-str) pairs.
-  (def pack-sfnt-records ((tabs (list (pair str str))) (off i64) (sb !strbuf)) -> !strbuf
-    (if (null tabs)
-      sb
-      (let* ((tlen (len (cdr (car tabs))))
-             (plen (len (pad4 (cdr (car tabs)))))
-             ((sb !strbuf) (strbuf-push-str! sb (car (car tabs))))
-             ((sb !strbuf) (push-be32 sb 0))
-             ((sb !strbuf) (push-be32 sb off))
-             ((sb !strbuf) (push-be32 sb tlen)))
-        (pack-sfnt-records (cdr tabs) (fx+ off plen) sb))))
+  ;; Pushes the SFNT table records for (tag-str . body-str) pairs.
+  (def pack-sfnt-records ((tabs (list (pair str str))) (off i64) (sb !strbuf)) -> !strbuf (container/pack-sfnt-records tabs off sb))
 
   ;; Appends padded table payloads in order onto sb.
-  (def pack-sfnt-bodies ((tabs (list (pair str str))) (sb !strbuf)) -> str
-    (if (null tabs)
-      (strbuf-to-str sb)
-      (pack-sfnt-bodies (cdr tabs) (strbuf-push-str! sb (pad4 (cdr (car tabs))))))))
+  (def pack-sfnt-bodies ((tabs (list (pair str str))) (sb !strbuf)) -> str (container/pack-sfnt-bodies tabs sb)))

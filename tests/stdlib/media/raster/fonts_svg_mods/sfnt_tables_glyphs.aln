@@ -1,0 +1,44 @@
+;;; tests/stdlib/media/raster/fonts_svg_mods/sfnt_tables_glyphs.aln -- Simple and compound glyf entry builders for the synthetic TrueType fonts.
+
+(module raster.fonts_svg_mods.sfnt_tables_glyphs
+  (import media_stdlib_helpers :only (pad4 push-be16 push-be16s))
+  (export mk-simple-glyf mk-compound-glyf)
+
+  ;; Builds a simple 1-contour glyph from flag/x/y byte lists.
+  (def mk-simple-glyf ((flags (list i64)) (xs (list i64)) (ys (list i64))) -> str
+    (let* ((n (length flags))
+           ((sb !strbuf) (strbuf-new 64))
+           ((sb !strbuf) (push-be16 sb 1))
+           ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (push-be16 sb 600))
+           ((sb !strbuf) (push-be16 sb 700))
+           ((sb !strbuf) (push-be16 sb (fx- n 1)))
+           ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (push-bytes sb flags))
+           ((sb !strbuf) (push-be16s sb xs))
+           ((sb !strbuf) (push-be16s sb ys)))
+      (pad4 (strbuf-to-str sb))))
+
+  ;; Pushes byte list onto affine strbuf.
+  (def- push-bytes ((sb !strbuf) (xs (list i64))) -> !strbuf
+    (if (null xs) sb (push-bytes (strbuf-push-byte! sb (car xs)) (cdr xs))))
+
+  ;; Builds a compound glyph referencing two component glyphs with offsets and optional F2Dot14 scale.
+  (def mk-compound-glyf ((gid1 i64) (dx1 i64) (dy1 i64) (gid2 i64) (dx2 i64) (dy2 i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 40))
+           ((sb !strbuf) (push-be16 sb 65535))
+           ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (push-be16 sb 800))
+           ((sb !strbuf) (push-be16 sb 700))
+           ((sb !strbuf) (push-be16 sb 35))
+           ((sb !strbuf) (push-be16 sb gid1))
+           ((sb !strbuf) (push-be16 sb (fxand dx1 65535)))
+           ((sb !strbuf) (push-be16 sb (fxand dy1 65535)))
+           ((sb !strbuf) (push-be16 sb 11))
+           ((sb !strbuf) (push-be16 sb gid2))
+           ((sb !strbuf) (push-be16 sb (fxand dx2 65535)))
+           ((sb !strbuf) (push-be16 sb (fxand dy2 65535)))
+           ((sb !strbuf) (push-be16 sb 12288)))
+      (pad4 (strbuf-to-str sb)))))

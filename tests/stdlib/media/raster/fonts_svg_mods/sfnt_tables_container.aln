@@ -1,0 +1,23 @@
+;;; tests/stdlib/media/raster/fonts_svg_mods/sfnt_tables_container.aln -- SFNT table records and padded table bodies for the synthetic TrueType fonts.
+
+(module raster.fonts_svg_mods.sfnt_tables_container
+  (import media_stdlib_helpers :only (pad4 push-be32))
+  (export pack-sfnt-records pack-sfnt-bodies)
+
+  ;; Assembles an SFNT container from (tag-str . body-str) pairs.
+  (def pack-sfnt-records ((tabs (list (pair str str))) (off i64) (sb !strbuf)) -> !strbuf
+    (if (null tabs)
+      sb
+      (let* ((tlen (len (cdr (car tabs))))
+             (plen (len (pad4 (cdr (car tabs)))))
+             ((sb !strbuf) (strbuf-push-str! sb (car (car tabs))))
+             ((sb !strbuf) (push-be32 sb 0))
+             ((sb !strbuf) (push-be32 sb off))
+             ((sb !strbuf) (push-be32 sb tlen)))
+        (pack-sfnt-records (cdr tabs) (fx+ off plen) sb))))
+
+  ;; Appends padded table payloads in order onto sb.
+  (def pack-sfnt-bodies ((tabs (list (pair str str))) (sb !strbuf)) -> str
+    (if (null tabs)
+      (strbuf-to-str sb)
+      (pack-sfnt-bodies (cdr tabs) (strbuf-push-str! sb (pad4 (cdr (car tabs))))))))

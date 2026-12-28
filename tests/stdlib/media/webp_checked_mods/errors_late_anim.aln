@@ -1,0 +1,39 @@
+;;; tests/stdlib/media/webp_checked_mods/errors_late_anim.aln -- Checked WebP ANIM and ANMF header, bounds and frame payload errors (-8).
+
+(module webp_checked_mods.errors_late_anim
+  (import webp_checked_mods.fixtures :only (mk-chunk mk-riff mk-vp8l-pay mk-vp8x-pay mk-anim-pay mk-anmf val-def))
+  (export test-anim-errors)
+
+  ;; Test ANIM/ANMF size, order, reserved bit, frame bounds and frame payload errors (-8).
+  (def test-anim-errors () -> bool
+    (let* (;; -8 ANIM/ANMF/ALPH errors
+           (anim-len (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4)) (mk-chunk "ANIM" (u8-vec-make 4 0)))))
+           (anim-dup (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                    (mk-chunk "ANIM" (mk-anim-pay))
+                                    (mk-chunk "ANIM" (mk-anim-pay)))))
+           (anmf-short (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                      (mk-chunk "ANIM" (mk-anim-pay))
+                                      (mk-chunk "ANMF" (u8-vec-make 12 0)))))
+           (anmf-rsv (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                    (mk-chunk "ANIM" (mk-anim-pay))
+                                    (mk-anmf 0 0 4 4 4 (list (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))))
+           (anmf-esc-x (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                      (mk-chunk "ANIM" (mk-anim-pay))
+                                      (mk-anmf 2 0 4 4 0 (list (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))))
+           (anmf-esc-y (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                      (mk-chunk "ANIM" (mk-anim-pay))
+                                      (mk-anmf 0 2 4 4 0 (list (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))))
+           (anmf-empty (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                      (mk-chunk "ANIM" (mk-anim-pay))
+                                      (mk-anmf 0 0 4 4 0 nil))))
+           (anmf-dim-mis (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                        (mk-chunk "ANIM" (mk-anim-pay))
+                                        (mk-anmf 0 0 4 4 0 (list (mk-chunk "VP8L" (mk-vp8l-pay 2 2 0))))))))
+      (and (fx= (val-def anim-len 0) -8)
+           (fx= (val-def anim-dup 0) -8)
+           (fx= (val-def anmf-short 0) -8)
+           (fx= (val-def anmf-rsv 0) -8)
+           (fx= (val-def anmf-esc-x 0) -8)
+           (fx= (val-def anmf-esc-y 0) -8)
+           (fx= (val-def anmf-empty 0) -8)
+           (fx= (val-def anmf-dim-mis 0) -8)))))

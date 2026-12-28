@@ -1,0 +1,27 @@
+;;; tests/stdlib/media/vision_hostile_mods/fuzz_images.aln -- Mutated GrayImg and RgbaImg builders for the vision fuzzer.
+
+(module vision_hostile_mods.fuzz_images
+  (import vision.vision :as vis)
+  (import vision_hostile_mods.support :only (fill-u8))
+  (import vision_hostile_mods.fuzz_values :only (fuzz-dim))
+  (export fuzz-gray fuzz-rgba)
+
+  ;; Builds a mutated GrayImg (60%+ valid 1..16 dims, rest mismatched/huge/zero/negative dims).
+  (def fuzz-gray ((s1 i64) (s2 i64) (s3 i64)) -> vis/GrayImg
+    (let* ((w (fuzz-dim (fxmod s1 16) s1))
+           (h (fuzz-dim (fxmod s2 16) s2))
+           (valid-sz (and (fx> w 0) (fx<= w 16) (fx> h 0) (fx<= h 16)))
+           (blen (if (and valid-sz (not (fx= (fxmod s3 7) 0)))
+                   (fx* w h)
+                   (fxmod s3 32))))
+      (vis/make-grayimg w h (fill-u8 (u8-vec-make blen 0) 0 blen s3))))
+
+  ;; Builds a mutated RgbaImg without huge allocations.
+  (def fuzz-rgba ((s1 i64) (s2 i64) (s3 i64)) -> vis/RgbaImg
+    (let* ((w (fuzz-dim (fxmod s1 16) s1))
+           (h (fuzz-dim (fxmod s2 16) s2))
+           (valid-sz (and (fx> w 0) (fx<= w 10) (fx> h 0) (fx<= h 10)))
+           (blen (if (and valid-sz (not (fx= (fxmod s3 6) 0)))
+                   (fxshl (fx* w h) 2)
+                   (fxmod s3 40))))
+      (vis/make-rgbaimg w h (fill-u8 (u8-vec-make blen 0) 0 blen s3)))))

@@ -1,0 +1,48 @@
+;;; tests/stdlib/media/png_checked_mods/helpers_checks.aln -- Default validation call, RFC 2083 color-type/bit-depth matrix and signature flip checks for png_checked_test.
+
+(module png_checked_mods.helpers_checks
+  (import png_checked :as png)
+  (import png_checked_mods.helpers_bytes :only (copy-bytes))
+  (export val-def check-all-ct-bd check-sig-flips)
+
+  ;; Default permissive validation helper over full buffer `buf`.
+  (def val-def ((buf u8-vec) (flags i64)) -> i64
+    (png/png-validate buf 0 (u8-vec-len buf) flags 16384 268435456 1073741824 64 16777216 4096))
+
+  ;; Exhaustive RFC 2083 s11.2.2 `(color-type, bit-depth)` validity check over `ct in 0..7` and `bd` list.
+  (def- check-ct-bd-expected ((ct i64) (bd i64)) -> bool
+    (cond
+      ((fx= ct 0) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8) (fx= bd 16)))
+      ((fx= ct 2) (or (fx= bd 8) (fx= bd 16)))
+      ((fx= ct 3) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8)))
+      ((fx= ct 4) (or (fx= bd 8) (fx= bd 16)))
+      ((fx= ct 6) (or (fx= bd 8) (fx= bd 16)))
+      (t nil)))
+
+  ;; Verify every `(ct, bd)` pair in `bds` against `png-ct-bd-valid?` and `png-bpp`.
+  (def- check-bd-list ((ct i64) (bds (list i64))) -> bool
+    (if (null bds)
+      t
+      (let* ((bd (car bds))
+             (want (check-ct-bd-expected ct bd))
+             (got (png/png-ct-bd-valid? ct bd))
+             (bpp (png/png-bpp ct bd)))
+        (and (equal got want)
+             (if want (fx>= bpp 1) (fx= bpp -1))
+             (check-bd-list ct (cdr bds))))))
+
+  ;; Iterate `ct` from `0..7` checking all bit depths `{0, 1, 2, 3, 4, 5, 8, 16, 32}`.
+  (def check-all-ct-bd ((ct i64)) -> bool
+    (if (fx> ct 7)
+      t
+      (and (check-bd-list ct (list 0 1 2 3 4 5 8 16 32))
+           (check-all-ct-bd (fx+ ct 1)))))
+
+  ;; Verify flipping any of the 8 signature bytes returns `-2`.
+  (def check-sig-flips ((base u8-vec) (i i64)) -> bool
+    (if (fx>= i 8)
+      t
+      (let* (((mut !u8-vec) (copy-bytes (u8-vec-make (u8-vec-len base) 0) 0 base 0 (u8-vec-len base)))
+             ((bad !u8-vec) (u8-vec-set mut i (fxxor (u8-vec-ref mut i) 1))))
+        (and (fx= (val-def bad 0) -2)
+             (check-sig-flips base (fx+ i 1)))))))

@@ -1,0 +1,38 @@
+;;; tests/stdlib/media/raster/fonts_svg_mods/sfnt_tables_headers.aln -- SFNT head and hhea table builders for the synthetic TrueType fonts.
+
+(module raster.fonts_svg_mods.sfnt_tables_headers
+  (import media_stdlib_helpers :only (pad4 push-be16 push-be32))
+  (export mk-head mk-hhea)
+
+  ;; Builds SFNT head table (54 bytes, unitsPerEm=1000, indexToLocFormat=loca-fmt).
+  (def mk-head ((loca-fmt i64)) -> str
+    (let* (((sb !strbuf) (strbuf-new 56))
+           ((sb !strbuf) (push-be32 sb 65536))
+           ((sb !strbuf) (push-be32 sb 65536))
+           ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be32 sb 1594834165))
+           ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (push-be16 sb 1000))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 65336))
+           ((sb !strbuf) (push-be16 sb 800)) ((sb !strbuf) (push-be16 sb 800))
+           ((sb !strbuf) (push-be16 sb 0)) ((sb !strbuf) (push-be16 sb 8))
+           ((sb !strbuf) (push-be16 sb 2))
+           ((sb !strbuf) (push-be16 sb loca-fmt))
+           ((sb !strbuf) (push-be16 sb 0)))
+      (pad4 (strbuf-to-str sb))))
+
+  ;; Builds SFNT hhea table (36 bytes, ascender=800, descender=-200, lineGap=100, numHMetrics=5).
+  (def mk-hhea () -> str
+    (let* (((sb !strbuf) (strbuf-new 36))
+           ((sb !strbuf) (push-be32 sb 65536))
+           ((sb !strbuf) (push-be16 sb 800))
+           ((sb !strbuf) (push-be16 sb 65336))
+           ((sb !strbuf) (push-be16 sb 100))
+           ((sb !strbuf) (push-be16 sb 700))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be32 sb 0))
+           ((sb !strbuf) (push-be32 sb 0)) ((sb !strbuf) (push-be16 sb 0))
+           ((sb !strbuf) (push-be16 sb 5)))
+      (strbuf-to-str sb))))
