@@ -1,8 +1,10 @@
 #!/usr/bin/env alien-run
-;;; Linux x86-64: run from the repository root with build/ and gcc on PATH.
+;;; Linux x86-64: run from the repository root with build/ on PATH. gcc only links the timing program.
 ;;; Usage: alien-run --lib-dir lib bench/alien_s_os_bench.aln WORK [ROUNDS [ITERATIONS [BASELINE_WORK]]]
 ;;; Pin the whole command with taskset on an idle physical core for comparable timings.
 ;;; Rerun in a different WORK after rebuilding, passing the first WORK as BASELINE_WORK.
+;;; The reference arm is alien_s_os_ref.als, an independent Typed Alien-S version of the same leaves. It is a correctness
+;;; oracle and a stable yardstick, not a rival compiler.
 
 (import bench :as bench)
 (import sh :as sh)
@@ -32,6 +34,16 @@
                                       (str (list elf offsets))))) "\"ok\""))
       (error "could not emit benchmark leaves"))
     elf))
+
+;; Compile the timing program and the reference kernels with the build/alien pipeline, then link them.
+(def- build-timer ((gcc str) (work str)) -> str (!fs-ro !exec !io)
+  (let ((timer (cat work "/timer")) (obj (cat work "/timer.o")) (ref (cat work "/ref.o")))
+    (run (list "./build/alien" "--alien-s" "--target" "x86-64-linux" "-O2" "--leaf-align" "64" "--trap-mode" "inline"
+               "--verify-ir" "--file" "bench/alien_s_os_ref.als" "--out-obj" ref))
+    (run (list "./build/alien" "--target" "x86-64-linux" "-O2" "--strict-types" "--verify-ir"
+               "--file" "bench/alien_s_os_bench_timer.aln" "--out-obj" obj))
+    (run (list gcc "-o" timer obj ref "-lm" "-pthread"))
+    timer))
 
 ;; Record raw nanoseconds and reject any disagreement in results or final memory.
 (def- sample ((timer str) (kernel str) (iterations str) (arm str) (expected (? str))) -> (vec str) (!fs-ro !exec !io)
@@ -75,20 +87,21 @@
       (kernels timer names arms round-count iters (+ idx 1) (cdr kernels-left)))
     nil))
 
-;; Prepare scratch binaries and run two or three arms with the same C timer and reset state.
+;; Prepare scratch binaries and run two or three arms with the same timing program and reset state.
 (def- benchmark ((work str) (round-count i64) (iters i64) (baseline (? str))) -> i64 (!fs-ro !fs !exec !io)
   (let ((gcc (sh/which "gcc")) (timeout (sh/which "timeout")))
     (cond
       ((null gcc) (print "[SKIP] Layer-0 benchmark: gcc not found") 1)
       ((null timeout) (print "[SKIP] Layer-0 benchmark: timeout not found") 1)
       ((not (sh/exec-p "./build/alien-compiler")) (print "[SKIP] Layer-0 benchmark: build/alien-compiler not found") 1)
+      ((not (sh/exec-p "./build/alien")) (print "[SKIP] Layer-0 benchmark: build/alien not found") 1)
+      ((not (sh/exec-p "./build/alien-ir-verify")) (print "[SKIP] Layer-0 benchmark: build/alien-ir-verify not found") 1)
       ((not (sh/mkdir-p work)) (error (cat "cannot create benchmark directory " work)))
       (t
-       (let* ((timer (cat work "/timer"))
-              (alien (build-leaves work))
-              (names (if baseline (list "gcc -O3" "Alien-S before" "Alien-S after") (list "gcc -O3" "Alien-S")))
-              (arms (if baseline (list "c" baseline alien) (list "c" alien))))
-         (run (list gcc "-std=gnu11" "-O3" "-Wall" "-Wextra" "-Werror" "bench/alien_s_os_bench.c" "-o" timer))
+       (let* ((alien (build-leaves work))
+              (timer (build-timer gcc work))
+              (names (if baseline (list "Alien-S reference" "Alien-S before" "Alien-S after") (list "Alien-S reference" "Alien-S")))
+              (arms (if baseline (list "ref" baseline alien) (list "ref" alien))))
          (kernels timer names arms round-count iters 0 (list "bitmap" "PTE" "capability" "IPC"))
          0)))))
 

@@ -8,13 +8,18 @@
 ;;;
 ;;; Builds kernels.aln + arms.aln with the Section 6.1 flags (-O2 --lib --strict-c-abi --strict-types --caps ffi), checks
 ;;; the Wave 4A-1 tiers from the object's leaf metadata (qualify.aln --records), globalizes every xa_lf_slow_<c-sym>,
-;;; links harness.c (gcc -O3 -DNEW_LAYOUT) and runs it pinned with taskset; the same sources built by --base-alien (a
-;;; pre-Wave-4A-1 compiler CLI) are linked and timed as the re-measured baseline. Arms per kernel: the leaf call through
-;;; c-sym, the direct forced-slow call of xa_lf_slow_<c-sym>, the baseline call, and a C -O3 comparator; plus the
-;;; Section 6.3 negative arms (1) forced slow without dereferencing (add1_int_pure at 2^60, ptr_add at 2^56 with a
-;;; checked uintptr_t comparator), (2) the first call on a fresh thread, (3) the nested reentrant C callback (exports
-;;; called from inside an Alien -> C call: the leaf, the declined export, and the forced-slow call), and (4) the trapped
-;;; error path.
+;;; links the Typed Alien-S harness (harness.als with harness_new.als) and runs it pinned with taskset; the same sources
+;;; built by --base-alien (a pre-Wave-4A-1 compiler CLI) are linked and timed as the re-measured baseline (harness.als
+;;; with harness_base.als). The new compiler builds the harness for both sides, so both time their calls with the same
+;;; loop code. Arms per kernel: the leaf call through c-sym, the direct forced-slow call of xa_lf_slow_<c-sym>, the
+;;; baseline call, and a plain Typed Alien-S reference; plus the Section 6.3 negative arms (1) forced slow without
+;;; dereferencing (add1_int_pure at 2^60, ptr_add at 2^56 with a checked reference), (2) the first call on a fresh
+;;; thread, (3) the nested reentrant callback (exports called from inside an Alien -> C call: the leaf, the declined
+;;; export, and the forced-slow call), and (4) the trapped error path.
+;;;
+;;; The harness calls each kernel directly instead of through a volatile pointer, and "ref_ns" is Typed Alien-S -O2, so
+;;; the few-nanosecond arms are not comparable with stored results whose "harness" names a C file and whose reference
+;;; is "c_o3_ns". Compare new and baseline within one run.
 ;;;
 ;;; Regression mode (the default) is the single no-regression rule, applied to every declined export and every
 ;;; forced-slow arm against the baseline: median_new - median_base <= max(0.02 * median_base, 3 cycles), in core cycles
@@ -82,14 +87,64 @@
   (append (rb-arms-base) '("pkt_parse/slow" "add1_int_pure/slow" "read_u8/slow" "write_i32/slow" "u64_mix/slow" "arm3_nested_read_u8/slow")))
 (def- rb-arms-base ()
   '("pkt_parse/leaf" "add1_int_pure/leaf" "read_u8/leaf" "write_i32/leaf" "u64_mix/leaf" "noop_alloc/cs" "u64_hash_16/cs" "buf_diff_32/cs"
-    "pkt_parse/c" "add1_int_pure/c" "read_u8/c" "write_i32/c" "u64_mix/c" "arm1_add1_2p60/cs" "arm1_add1_2p60/c" "arm1_ptr_add_2p56/cs"
-    "arm1_ptr_add_2p56/c" "arm4_trap_null_write/cs" "arm3_nested_read_u8/leaf" "arm3_nested_noop_alloc/cs" "arm2_cold_tls_read_u8/cs"
+    "pkt_parse/ref" "add1_int_pure/ref" "read_u8/ref" "write_i32/ref" "u64_mix/ref" "arm1_add1_2p60/cs" "arm1_add1_2p60/ref" "arm1_ptr_add_2p56/cs"
+    "arm1_ptr_add_2p56/ref" "arm4_trap_null_write/cs" "arm3_nested_read_u8/leaf" "arm3_nested_noop_alloc/cs" "arm2_cold_tls_read_u8/cs"
     "arm2_cold_tls_noop_alloc/cs"))
 (def- rb-missing (arms want) (cond ((null want) nil) ((null (rb-get arms (car want))) (cons (car want) (rb-missing arms (cdr want)))) (t (rb-missing arms (cdr want)))))
 
 ;; Build src for x86-64-linux with the alien CLI and the explicit compiler comp into obj: true on success.
 (def- rb-build (alien comp src obj) (!fs-ro !exec)
   (rb-ok (rb-run (list alien "--compiler" comp "--file" src "--target" "x86-64-linux" "--out-obj" obj "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"))))
+
+;; Link symbols a harness imports, each with its argument count for --allow-extern-leaf: the kernels, then the library
+;; entries and forced-slow entries that rb-link renames, since a leaf may not import a runtime name.
+(def- rb-imports (new)
+  (append '(("pkt_parse" 2) ("add1_int_pure" 1) ("read_u8" 1) ("write_i32" 2) ("u64_mix" 2) ("noop_alloc" 1) ("u64_hash_16" 2) ("buf_diff_32" 4)
+            ("ptr_add" 2) ("nest_run" 1) ("clock_gettime" 2) ("pthread_create" 4) ("pthread_join" 2))
+    (rb-import-renamed (rb-renames new))))
+(def- rb-import-renamed (rs) (if (null rs) nil (cons (list (nth 0 (car rs)) (nth 2 (car rs))) (rb-import-renamed (cdr rs)))))
+(def- rb-renames (new)
+  (append '(("hb_lib_init" "alien_lib_init" 0) ("hb_lib_last_error" "alien_last_error" 0))
+    (if new
+      '(("hb_slow_pkt_parse" "xa_lf_slow_pkt_parse" 2) ("hb_slow_add1_int_pure" "xa_lf_slow_add1_int_pure" 1) ("hb_slow_read_u8" "xa_lf_slow_read_u8" 1)
+        ("hb_slow_write_i32" "xa_lf_slow_write_i32" 2) ("hb_slow_u64_mix" "xa_lf_slow_u64_mix" 2))
+      nil)))
+(def- rb-allow (is) (if (null is) nil (cons (cat (nth 0 (car is)) ":" (str (nth 1 (car is)))) (rb-allow (cdr is)))))
+(def- rb-rename-flags (rs) (if (null rs) nil (cons (cat "-Wl,--defsym=" (nth 0 (car rs)) "=" (nth 1 (car rs))) (rb-rename-flags (cdr rs)))))
+
+;; Linker definitions for the signature companions that a harness object requires, one per import, or nil when any is
+;; missing or unexpected. The --lib kernels and the C library are not Alien-S modules, so they define none.
+(def- rb-sig-flags (rows is)
+  (let ((sigs (rb-sigs rows nil))) (if (and (fx= (len sigs) (len is)) (rb-sigs-ok sigs is)) (rb-sig-defs sigs) nil)))
+(def- rb-sigs (rows acc)
+  (if (null rows)
+    acc
+    (let ((ts (s/split-ws (car rows))))
+      (rb-sigs (cdr rows) (if (and (fx= (len ts) 2) (s/starts-with (nth 1 ts) "xa_leafsig_")) (cons (nth 1 ts) acc) acc)))))
+(def- rb-sigs-ok (sigs is) (or (null is) (and (rb-sig-for sigs (cat "xa_leafsig_" (nth 0 (car is)) "_")) (rb-sigs-ok sigs (cdr is)))))
+(def- rb-sig-for (sigs pfx) (cond ((null sigs) nil) ((s/starts-with (car sigs) pfx) t) (t (rb-sig-for (cdr sigs) pfx))))
+(def- rb-sig-defs (sigs) (if (null sigs) nil (cons (cat "-Wl,--defsym=" (car sigs) "=0") (rb-sig-defs (cdr sigs)))))
+
+;; Compile the harness of one layout (new: with the forced-slow arms) and link it with kernel object obj into exe. gcc
+;; only drives the linker and the C startup. True on success. The x86-64-none target is what allows rdtsc in a leaf.
+(def- rb-link (alien comp nm new obj exe) (!io !fs !fs-ro !exec)
+  (let* ((src (cat exe ".als")) (ho (cat exe ".o")) (is (rb-imports new))
+         (_w (write-file src (cat (read-file "bench/leaf_cabi/harness.als")
+                                  (read-file (if new "bench/leaf_cabi/harness_new.als" "bench/leaf_cabi/harness_base.als")))))
+         (c (rb-run (list alien "--compiler" comp "--alien-s" "--target" "x86-64-none" "-O2" "--leaf-align" "64" "--trap-mode" "inline"
+                          "--allow-static-mut" "--allow-priv-isa" "--allow-syscall" "--verify-ir"
+                          "--ir-verify-bin" (sh/abs-path (cat (rb-build-dir) "/alien-ir-verify"))
+                          "--allow-extern-leaf" (rb-join (rb-allow is) ",") "--file" src "--out-obj" ho)))
+         (sigs (if (rb-ok c) (rb-sig-flags (s/split-lines (at (rb-run (list nm "-u" ho)) 1)) is) nil))
+         (l (if (pairp sigs)
+              (rb-run (append (list "gcc" "-no-pie" "-o" exe ho obj "-Wl,--defsym=main=leaf_bench_main")
+                              (append (rb-rename-flags (rb-renames new)) (append sigs (list "-lm" "-pthread")))))
+              nil)))
+    (cond
+      ((not (rb-ok c)) (print (cat "run_bench: harness compile failed: " (s/trim (cat (at c 1) (at c 2))))) nil)
+      ((null l) (print "run_bench: the harness object's external signatures are not the expected ones") nil)
+      ((not (rb-ok l)) (print (cat "run_bench: harness link failed: " (s/trim (at l 2)))) nil)
+      (t t))))
 
 ;; Provenance helpers (Sol R2-M3, Sol R3-M1): SHA-256 of a file (nil when unreadable); trimmed stdout of `git -C dir
 ;; args` (nil on failure); the full SHA of commit-ish rev; nonempty porcelain status rows of dir (tracked only unless
@@ -214,14 +269,14 @@
 (def- rb-bad () -1.0e18)
 (def- rb-fv (x) (if (f64< x -1.0e17) "null" (s/fmt-f64-2 x)))
 
-;; One kernel object: leaf (c-sym), forced slow, baseline, C comparator, speedups.
+;; One kernel object: leaf (c-sym), forced slow, baseline, reference, speedups.
 (def- rb-kernel-json (nm tier new base)
   (let* ((leaf (rb-ns new (cat nm "/leaf"))) (cs (rb-ns new (cat nm "/cs"))) (here (if (f64> leaf 0.0) leaf cs))
          (slow (rb-ns new (cat nm "/slow"))) (b (let ((x (rb-ns base (cat nm "/leaf")))) (if (f64> x 0.0) x (rb-ns base (cat nm "/cs")))))
-         (c (rb-ns new (cat nm "/c"))))
+         (ref (rb-ns new (cat nm "/ref"))))
     (cat "    {\"kernel\": " (rb-q nm) ", \"tier\": " (str tier) ", \"csym_ns\": " (rb-f here)
          ", \"csym_tsc\": " (rb-f (if (f64> leaf 0.0) (rb-cy new (cat nm "/leaf")) (rb-cy new (cat nm "/cs"))))
-         ", \"forced_slow_ns\": " (rb-f slow) ", \"baseline_ns\": " (rb-f b) ", \"c_o3_ns\": " (rb-f c)
+         ", \"forced_slow_ns\": " (rb-f slow) ", \"baseline_ns\": " (rb-f b) ", \"ref_ns\": " (rb-f ref)
          ", \"speedup_vs_forced_slow\": " (rb-f (if (and (f64> slow 0.0) (f64> here 0.0)) (f64/ slow here) -1.0))
          ", \"speedup_vs_baseline\": " (rb-f (if (and (f64> b 0.0) (f64> here 0.0)) (f64/ b here) -1.0)) "}")))
 
@@ -444,12 +499,12 @@
          (tiers-ok (rb-tiers-ok recs (rb-want)))
          (slows (rb-slow-flags (s/split-lines (at (rb-run (list nm new-o)) 1)) nil))
          (l1 (and b1 tiers-ok (rb-ok (rb-run (append (list oc) (append slows (list new-o new-g)))))
-                  (rb-ok (rb-run (list "gcc" "-O3" "-DNEW_LAYOUT" "-o" new-x "bench/leaf_cabi/harness.c" new-g "-lm" "-pthread")))))
+                  (rb-link alien comp nm t new-g new-x)))
          (hn (if (and l1 quiet) (rb-harness cpu new-x calls reps) (list nil nil)))
          (new (nth 1 hn))
          (base-o (cat dir "/kb_base.o")) (base-x (cat dir "/hb_base"))
          (l2 (and l1 quiet (stringp base-alien) (rb-build base-alien base-comp src base-o)
-                  (rb-ok (rb-run (list "gcc" "-O3" "-o" base-x "bench/leaf_cabi/harness.c" base-o "-lm" "-pthread")))))
+                  (rb-link alien comp nm nil base-o base-x)))
          (hb (if l2 (rb-harness cpu base-x calls reps) (list nil nil)))
          (base (nth 1 hb))
          (miss (append (rb-missing new (rb-arms-new)) (if l2 (rb-missing base (rb-arms-base)) nil)))
@@ -460,7 +515,7 @@
                     "  \"target\": \"x86-64-linux\",\n  \"cpu_model\": " (rb-q (rb-cpu-model)) ",\n  \"pinned_cpu\": " cpu ",\n"
                     "  \"pinned_cpu_idle\": " (rb-f (nth 1 pick)) ",\n"
                     "  \"calls_per_rep\": " calls ",\n  \"reps\": " reps ",\n"
-                    "  \"flags\": \"-O2 --lib --strict-c-abi --strict-types --caps ffi\",\n  \"harness\": \"gcc -O3 bench/leaf_cabi/harness.c\",\n"
+                    "  \"flags\": \"-O2 --lib --strict-c-abi --strict-types --caps ffi\",\n  \"harness\": \"bench/leaf_cabi/harness.als (Typed Alien-S -O2)\",\n"
                     "  \"baseline\": " (if (null base) "null" (rb-q desc)) ",\n"
                     "  \"identity\": " id ",\n"
                     "  \"cycles_source\": " (if (or info (null perf)) "\"tsc (info-only)\"" "\"perf stat -e cycles (PMU core cycles), median of 9 interleaved runs\"") ",\n"

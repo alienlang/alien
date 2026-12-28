@@ -1,0 +1,93 @@
+;;; Timing program of alien_s_os_bench.aln: timer KERNEL ITERATIONS (ref | IMAGE)
+;;; Runs kernel 0..3 (bitmap, PTE, capability, IPC) from the reference leaves of alien_s_os_ref.als, or from the
+;;; benchmark image that alien_s_os_kernels.aln emits, and prints "<ns> <checksum>". The checksum covers the returned
+;;; sum and every byte the kernel left behind, so two arms agree only when they did the same work.
+;;; A usage error exits 2. Anything else that goes wrong names the reason and aborts, so no sample can come out of it.
+
+(extern-c c-abort "abort" () -> void)
+(extern-c c-clock "clock_gettime" ((id i32) (ts c-ptr)) -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
+(extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-mmap "mmap" ((addr u64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> u64)
+(extern-c c-strtoll "strtoll" ((text c-ptr) (end c-ptr) (base i32)) -> i64)
+(extern-c ref-run "os_ref_run" ((kernel i64) (n i64) (a c-ptr) (alen i64) (b c-ptr) (blen i64)) -> u64)
+(extern-c ref-init "os_ref_init" ((kernel i64) (a c-ptr) (alen i64) (b c-ptr) (blen i64)) -> i64)
+(extern-c ref-digest "os_ref_digest" ((sum u64) (a c-ptr) (alen i64)) -> u64)
+
+;; Report msg and abort unless ok.
+(def- need ((ok bool) (msg str)) -> bool (!io !ffi)
+  (if ok t (progn (print-err (cat "timer: " msg)) (c-abort) nil)))
+
+;; Decimal argument text within lo..hi, read by the C library's strtoll so signs and leading blanks stay legal.
+(def- parse-arg ((text str) (lo int) (hi int)) -> int (!io !ffi)
+  (let* ((n (len text)) (p (ffi-alloc-buf (fx+ n 1))) (end (ffi-alloc-buf 8)))
+    (if (fx> n 0) (ffi-write-bytes p n text) nil)
+    (ffi-write-u8 p n 0)
+    (let ((v (c-strtoll p end 10)))
+      (need (and (fx> n 0) (= (ffi-read-u64 end 0) (+ p n)) (>= v lo) (<= v hi)) (cat "bad argument: " text))
+      v)))
+
+;; CLOCK_MONOTONIC_RAW in nanoseconds, through the caller's timespec.
+(def- now-ns ((ts int)) -> int (!io !ffi)
+  (need (= (c-clock 4 ts) 0) "clock_gettime failed")
+  (+ (* (ffi-read-i64 ts 0) 1000000000) (ffi-read-i64 ts 8)))
+
+;; Map the benchmark image at path and return its entry point. Its text is relocatable, even though the container is a
+;; static ELF. Only load trusted output of the benchmark emitter, not arbitrary executable files.
+(def- map-image ((path str)) -> int (!io !ffi)
+  (let* ((fd (c-open path 524288)) (_o (need (>= fd 0) (cat "cannot open " path)))
+         (size (c-lseek fd 0 2)) (eh (ffi-alloc-buf 64)) (ph (ffi-alloc-buf 56)))
+    (need (and (>= size 64) (= (c-pread fd eh 64 0) 64)) "short ELF header")
+    (need (and (= (ffi-read-u32 eh 0) 1179403647) (= (ffi-read-u8 eh 4) 2) (= (ffi-read-u8 eh 5) 1)
+               (= (ffi-read-u16 eh 18) 62))
+          "not a little-endian x86-64 ELF image")
+    (need (and (= (ffi-read-u64 eh 32) 64) (= (ffi-read-u16 eh 54) 56) (= (ffi-read-u16 eh 56) 2)) "unexpected program headers")
+    (need (= (c-pread fd ph 56 64) 56) "short program header")
+    (let ((entry (ffi-read-u64 eh 24)) (vaddr (ffi-read-u64 ph 16)) (filesz (ffi-read-u64 ph 32)))
+      (need (and (= (ffi-read-u32 ph 0) 1) (= (ffi-read-u32 ph 4) 5) (= (ffi-read-u64 ph 8) 0) (<= filesz size)
+                 (>= entry vaddr) (< (- entry vaddr) filesz))
+            "unexpected load segment")
+      (let ((base (c-mmap 0 filesz 5 2 fd 0)))
+        (c-close fd)
+        (need (not (= base 18446744073709551615)) "mmap failed")
+        (+ base (- entry vaddr))))))
+
+;; Run n iterations of a kernel from the reference (entry 0) or from the mapped image.
+(def- run-kernel ((entry int) (kernel int) (n int) (a int) (alen int) (b int)) -> int !ffi
+  (if (= entry 0)
+    (ref-run kernel n a alen b 128)
+    (call-c-fn (c-fn (i64 i64 c-ptr i64 c-ptr i64) -> u64) entry kernel n a alen b 128)))
+
+;; Sixteen lowercase hexadecimal digits of the 64-bit word v, through the 8-byte scratch buffer buf.
+(def- hex16 ((v int) (buf int)) -> str !ffi
+  (ffi-write-u64-be buf 0 v)
+  (hex-bytes buf 0 ""))
+(def- hex-bytes ((buf int) (i i64) (acc str)) -> str !ffi
+  (if (fx= i 8)
+    acc
+    (let ((b (ffi-read-u8 buf i)))
+      (hex-bytes buf (fx+ i 1) (cat acc (hex-digit (fxshr b 4)) (hex-digit (fxand b 15)))))))
+(def- hex-digit ((d i64)) -> str (sub "0123456789abcdef" d (fx+ d 1)))
+
+;; Take one sample: an untimed warm-up, a full reset, then the timed run. Only the kernel is inside the timed region.
+(def main () -> i64 (!io !ffi)
+  (let ((av (sys-argv)))
+    (if (not (= (length av) 4))
+      2
+      (let* ((kernel (parse-arg (nth 1 av) 0 3))
+             (n (parse-arg (nth 2 av) 1 50000000))
+             (entry (if (equal (nth 3 av) "ref") 0 (map-image (nth 3 av))))
+             (raw (ffi-alloc-buf 2240))
+             (a (- (+ raw 63) (mod (+ raw 63) 64)))
+             (b (+ a 2048))
+             (ts (ffi-alloc-buf 16))
+             (alen (ref-init kernel a 2048 b 128)))
+        (run-kernel entry kernel 1024 a alen b)
+        (ref-init kernel a 2048 b 128)
+        (let* ((start (now-ns ts))
+               (sum (run-kernel entry kernel n a alen b))
+               (elapsed (- (now-ns ts) start)))
+          (print (cat (str elapsed) " " (hex16 (ref-digest sum a alen) ts)))
+          0)))))
