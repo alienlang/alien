@@ -1,24 +1,17 @@
 ;;; Keep the full-size register WAL and checkpoint in a separate WASI instance.
-(import result :as res)
 (import offline_outbox :as mo)
 (import offline_outbox_fixtures :as f)
-
 ;; Fill a generation to the user-write ceiling, the log limit minus the 96 KiB reserve.
 ;; Two live large values require separate checkpoint frames.
-(def- byte-ceiling () -> bool
-  (let* ((start (f/push (f/fresh) "one")) (value (f/copies 65 3000000))
-         (a (f/ok (mo/mo-put-lww start "a" value 100))) (b (f/ok (mo/mo-put-lww a "b" value 100)))
-         (c (f/ok (mo/mo-put-lww b "b" value 100))) (d (f/ok (mo/mo-put-lww c "b" value 100)))
-         (e (f/ok (mo/mo-put-lww d "b" value 100)))
-         (overhead (fx- (fx- (mo/mo-wal-byte-len b) (mo/mo-wal-byte-len a)) (len value)))
-         (left (fx- (fx- (f/user-ceiling) (mo/mo-wal-byte-len e)) overhead))
-         (full (f/ok (mo/mo-put-lww e "b" (sub value 0 left) 100))) (slim (f/ok (mo/mo-compact full "ADML0002")))
-         (raw (mo/mo-wal-bytes slim)) (r (f/restart slim "ADML0002")))
-    (and (fx= (mo/mo-wal-byte-len full) (f/user-ceiling)) (res/err-p (mo/mo-put-lww full "k" "v" 101))
-         (not (res/err-p (mo/mo-apply-push-ack full (list "one") nil 1)))
-         (fx> (mo/mobileoutbox-next-lsn slim) 2) (equal (mo/mobileoutbox-lww r) (mo/mobileoutbox-lww full))
-         (res/err-p (mo/mo-recover-from-wal "d" 1 "ADML0002" (sub raw 0 (fx- (len raw) 1))))
+(def- byte-ceiling () -> bool (let* ((start (f/push (f/fresh) "one")) (value (f/copies 65 3000000)) (a (f/lww start "a" value 100))
+         (b (f/lww a "b" value 100)) (c (f/lww b "b" value 100)) (d (f/lww c "b" value 100)) (e (f/lww d "b" value 100))
+         (overhead (fx- (fx- (f/wlen b) (f/wlen a)) (len value))) (left (fx- (fx- (f/user-ceiling) (f/wlen e)) overhead))
+         (full (f/lww e "b" (sub value 0 left) 100)) (slim (f/compact full "ADML0002"))
+         (raw (f/wal slim)) (r (f/restart slim "ADML0002")))
+    (and (fx= (f/wlen full) (f/user-ceiling)) (f/err? (mo/mo-put-lww full "k" "v" 101))
+         (f/ok? (mo/mo-apply-push-ack full (list "one") nil 1)) (fx> (mo/mobileoutbox-next-lsn slim) 2)
+         (equal (mo/mobileoutbox-lww r) (mo/mobileoutbox-lww full))
+         (f/err? (mo/mo-recover-from-wal "d" 1 "ADML0002" (sub raw 0 (fx- (len raw) 1))))
          (fx= (mo/mo-pending-count (f/ack r "one" 1)) 0))))
-
 ;; The runner checks the printed result, not just the process exit code.
 (def main () -> i64 (if (byte-ceiling) 0 8))
