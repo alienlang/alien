@@ -1,57 +1,140 @@
 ;;; Typed request bodies and response predicates shared by step cases.
 
 (module step_cases.wire
+  (import db_mobile.segment :as sg)
   (import db_mobile.proto :as pr)
   (import db_mobile.step_codec :as sc)
-  (import step_cases.fixtures :as fx)
-  (export status-is ok one-int notes-key note-insert note-upsert write-body write-one timed-write-body
-          load-body open-begin-body inspect-body select-body open-end-body)
-
+  (export vector4 reopen-vector put-vector register-search inspect-sample fast-notes
+          Request Request-op Request-body select-manifest begin-open inspect load end-open
+          subscribe rows all-rows count-and-sum note-delete note-score request write write-op timed-write timed-write-op get-note persisted flushed maintain
+          checkpoint publish written query create-notes create-iit subscription-result sync-step note-row-mv status-is ok one-int note-insert note-upsert)
+  ;; An opcode and body sent together through the real protocol encoder.
+  (struct Request (op i64) (body pr/Mv))
+  ;; Construct an arbitrary request, including deliberately malformed bodies.
+  (def request ((op i64) (body pr/Mv)) -> Request (make-Request op body))
   ;; Compare the actual response code with the expected wire status.
   (def status-is ((msg pr/Msg) (expected i64)) -> bool (fx= (pr/msg-code msg) expected))
-
   ;; True when the response is successful.
   (def ok ((msg pr/Msg)) -> bool (status-is msg (sc/STATUS-OK)))
-
   ;; Encode the one-integer bodies used for LSNs, generations and subscription IDs.
   (def one-int ((n i64)) -> pr/Mv (pr/MvList (vec (pr/MvInt n))))
-
-  ;; Address a row by primary key in notes table 1.
-  (def notes-key ((pk i64)) -> pr/Mv (pr/MvList (vec (pr/MvInt 1) (pr/MvInt pk))))
-
+  ;; Build a row Mv [pk, [pk, title, score]].
+  (def note-row-mv ((pk i64) (title str) (score i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt pk) (pr/MvList (vec (pr/MvInt pk) (pr/MvStr title) (pr/MvInt score))))))
   ;; Insert a row in notes table 1.
   (def note-insert ((pk i64) (title str) (score i64)) -> pr/Mv
-    (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (fx/note-row-mv pk title score))))
-
+    (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv pk title score))))
   ;; Upsert a row in notes table 1.
   (def note-upsert ((pk i64) (title str) (score i64)) -> pr/Mv
-    (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (fx/note-row-mv pk title score))))
+    (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (note-row-mv pk title score))))
+  ;; Stage a batch or a single operation at the default free-space budget.
+  (def write ((ops (vec pr/Mv))) -> Request (request (pr/OP-WRITE) (pr/MvList (vec (pr/MvList ops) (pr/MvInt 67108864)))))
+  ;; Keep malformed single operations intact for the decoder tests.
+  (def write-op ((op pr/Mv)) -> Request (write (vec op)))
+  ;; Stage a synced batch at the supplied wall clock.
+  (def timed-write ((ops (vec pr/Mv)) (time i64)) -> Request
+    (request (pr/OP-WRITE) (pr/MvList (vec (pr/MvList ops) (pr/MvInt 67108864) (pr/MvInt time)))))
+  ;; Stage a single synced operation at the supplied wall clock.
+  (def timed-write-op ((op pr/Mv) (time i64)) -> Request (timed-write (vec op) time))
+  ;; Read one row in notes table 1.
+  (def get-note ((pk i64)) -> Request (request (pr/OP-GET) (sc/i64-list-to-mv (list 1 pk))))
+  ;; Acknowledge the staged frame and the durable frontier separately.
+  (def persisted ((lsn i64)) -> Request (request (pr/OP-PERSISTED) (one-int lsn)))
+  ;; Advance the durable flush frontier.
+  (def flushed ((lsn i64)) -> Request (request (pr/OP-FLUSHED) (one-int lsn)))
+  ;; Send a maintenance action whose arguments are all integers.
+  (def maintain ((args (list i64))) -> Request (request (pr/OP-MAINTAIN) (sc/i64-list-to-mv args)))
+  ;; Start a checkpoint with 64 MiB of free space.
+  (def checkpoint ((id i64)) -> Request (maintain (list 1 id 67108864)))
+  ;; Report all checkpoint writes complete.
+  (def written () -> Request (request (pr/OP-WRITTEN) (pr/MvNull)))
+  ;; Confirm publication of a generated manifest.
+  (def publish ((generation i64)) -> Request (request (pr/OP-MANIFEST-PUBLISHED) (one-int generation)))
+  ;; Evaluate a query spec built by the case.
+  (def query ((spec pr/Mv)) -> Request (request (pr/OP-QUERY) spec))
 
-  ;; Write with 64 MiB free space, including batches with intentionally malformed ops.
-  (def write-body ((ops pr/Mv)) -> pr/Mv (pr/MvList (vec ops (pr/MvInt 67108864))))
+  ;; Build a column descriptor MvList: [col-id, name, type-tag, nullable, has-mb, mb, has-rng, lo, hi].
+  (def- col-mv ((cid i64) (nm str) (tt i64) (nul bool) (mb i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt cid) (pr/MvStr nm) (pr/MvInt tt) (pr/MvBool nul)
+                    (pr/MvBool (fx> mb 0)) (pr/MvInt mb) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+  ;; Assemble the schema envelope for one three-column table.
+  (def- schema ((name str) (gran i64) (cols (vec pr/Mv))) -> pr/Mv
+    (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvStr name) (pr/MvInt 1) (pr/MvStr "id")
+                                    (pr/MvInt gran) (pr/MvInt 0) (pr/MvList cols))))))
+  ;; Create with explicit storage and GC allowances.
+  (def- create-body ((tables pr/Mv) (mode i64) (cls i64) (free i64) (gc i64) (rid i64) (salt str) (hid i64)) -> pr/Mv
+    (pr/MvList (vec tables (pr/MvInt 1) (pr/MvInt mode) (pr/MvInt cls)
+                    (pr/MvInt free) (pr/MvInt gc) (pr/MvInt rid) (pr/MvBytes salt) (pr/MvInt hid))))
+  ;; The notes fixture has a nullable integer score and a 256-byte title limit.
+  (def create-notes ((gran i64) (mode i64) (cls i64) (rid i64) (salt str) (hid i64)) -> Request
+    (request (pr/OP-CREATE)
+      (create-body (schema "notes" gran (vec (col-mv 1 "id" 0 nil 0) (col-mv 2 "title" 3 nil 256) (col-mv 3 "score" 0 t 0)))
+                   mode cls 16777216 1048576 rid salt hid)))
+  ;; The packed-chunk fixture uses three non-null columns and a caller-chosen text limit.
+  (def create-iit ((max-text i64) (salt str)) -> Request
+    (request (pr/OP-CREATE)
+      (create-body (schema "iit" 0 (vec (col-mv 1 "id" 0 nil 0) (col-mv 2 "val" 0 nil 0) (col-mv 3 "body" 3 nil max-text)))
+                   (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 33554432 0 1 salt 1)))
+  ;; Read the latest result for a live subscription.
+  (def subscription-result ((id i64)) -> Request (request (pr/OP-SUBSCRIPTION-RESULT) (one-int id)))
 
-  ;; Write exactly one operation, including explicit malformed fixtures.
-  (def write-one ((op pr/Mv)) -> pr/Mv (write-body (pr/MvList (vec op))))
+  ;; Deliver a frame to one side of a sync pass with 64 MiB free.
+  (def sync-step ((role i64) (peer str) (frame str) (time i64) (limit i64)) -> Request
+    (request (pr/OP-SYNC-STEP)
+      (pr/MvList (vec (pr/MvInt role) (pr/MvStr peer) (pr/MvBytes frame)
+                      (pr/MvInt time) (pr/MvInt limit) (pr/MvInt 67108864)))))
+  ;; Select a manifest, inspect its files, and load file bodies using the regular step protocol.
+  (def select-manifest ((slot0 str) (slot1 str)) -> Request (request (pr/OP-OPEN-SELECT) (pr/MvList (vec (pr/MvBytes slot0) (pr/MvBytes slot1)))))
+  ;; Begin opening the selected manifest under the case's adapter limits.
+  (def begin-open ((schema i64) (writable bool) (cls i64) (free i64) (handle i64)) -> Request
+    (request (pr/OP-OPEN-BEGIN) (pr/MvList (vec (pr/MvInt schema) (pr/MvBool writable) (pr/MvBool t) (pr/MvInt cls)
+                      (pr/MvInt free) (pr/MvInt 1048576) (pr/MvInt handle)))))
+  ;; Inspect the named files with no log samples.
+  (def inspect ((names (list str))) -> Request (request (pr/OP-INSPECT) (pr/MvList (vec (sc/str-list-to-mv names) (sc/mv-list-0) (pr/MvInt 64)))))
+  ;; Load a named file, optionally ending the load stage.
+  (def load ((kind i64) (name str) (bytes str) (final bool)) -> Request
+    (request (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt kind) (pr/MvStr name) (pr/MvBytes bytes) (pr/MvBool final)))))
 
-  ;; Supply an explicit wall clock for a synced write.
-  (def timed-write-body ((ops pr/Mv) (pt i64)) -> pr/Mv
-    (pr/MvList (vec ops (pr/MvInt 67108864) (pr/MvInt pt))))
-
-  ;; Load the named file with the supplied kind and final-chunk flag.
-  (def load-body ((kind i64) (name str) (bytes str) (final bool)) -> pr/Mv
-    (pr/MvList (vec (pr/MvInt kind) (pr/MvStr name) (pr/MvBytes bytes) (pr/MvBool final))))
-
-  ;; Open with a writable adapter and 1 MiB GC headroom.
-  (def open-begin-body ((schema-version i64) (writable bool) (cls i64) (free i64) (handle i64)) -> pr/Mv
-    (pr/MvList (vec (pr/MvInt schema-version) (pr/MvBool writable) (pr/MvBool t) (pr/MvInt cls)
-                    (pr/MvInt free) (pr/MvInt 1048576) (pr/MvInt handle))))
-
-  ;; Inspect without log samples and cap the obsolete-file report at 64 entries.
-  (def inspect-body ((names pr/Mv)) -> pr/Mv
-    (pr/MvList (vec names (sc/mv-list-0) (pr/MvInt 64))))
-
-  ;; Present both manifest slots to OP-OPEN-SELECT.
-  (def select-body ((slot0 str) (slot1 str)) -> pr/Mv (pr/MvList (vec (pr/MvBytes slot0) (pr/MvBytes slot1))))
-
-  ;; Finish open with the supplied next log ID and salt.
-  (def open-end-body ((log-id i64) (salt str)) -> pr/Mv (pr/MvList (vec (pr/MvInt log-id) (pr/MvBytes salt)))))
+  ;; Complete open using the next log ID and salt.
+  (def end-open ((id i64) (salt str)) -> Request (request (pr/OP-OPEN-END) (pr/MvList (vec (pr/MvInt id) (pr/MvBytes salt)))))
+  ;; Subscribe to changes in notes table 1 with no sidecars.
+  (def subscribe ((spec pr/Mv)) -> Request
+    (request (pr/OP-SUBSCRIBE) (pr/MvList (vec (one-int 1) (sc/mv-list-0) spec))))
+  ;; Use the wire's full-scan and row-result tags for a notes query.
+  (def rows ((pred pr/Mv) (sorts pr/Mv) (page pr/Mv) (proj pr/Mv)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt 1) (one-int 2) pred sorts page proj (pr/MvNull) (pr/MvInt 0))))
+  ;; Full-scan row query with default filter, sort, page and projection.
+  (def all-rows () -> pr/Mv (let ((nul (pr/MvNull))) (rows nul nul nul nul)))
+  ;; COUNT(*) and SUM(score) fixture shared by aggregate and grouped queries.
+  (def count-and-sum ((gcol i64)) -> pr/Mv
+    (let ((scan (one-int 2)) (nul (pr/MvNull)) (ops (pr/MvList (vec (one-int 0) (sc/i64-list-to-mv (list 2 2))))))
+      (if (fx< gcol 0) (pr/MvList (vec (pr/MvInt 1) scan nul nul nul nul nul (pr/MvInt 1) ops))
+        (pr/MvList (vec (pr/MvInt 1) scan nul nul nul nul nul (pr/MvInt 2) ops (pr/MvInt gcol))))))
+  ;; Delete one note by primary key.
+  (def note-delete ((pk i64)) -> pr/Mv (sc/i64-list-to-mv (list 4 1 pk)))
+  ;; Patch the score in place without replacing the row incarnation.
+  (def note-score ((pk i64) (score i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt 3) (pr/MvInt 1) (pr/MvInt pk) (pr/MvList (vec (sc/i64-list-to-mv (list 2 score)))))))
+  ;; Reopen the encoded vector index, optionally supplying a table ID.
+  (def reopen-vector ((sid i64) (bytes str) (tid (? i64))) -> Request
+    (let ((body (vec (pr/MvInt 26) (pr/MvInt sid) (pr/MvInt 4194304) (pr/MvBytes bytes))))
+      (request (pr/OP-MAINTAIN) (pr/MvList (if (null tid) body (vec-push body (pr/MvInt tid)))))))
+  ;; Put a vector against a visible row with explicit sidecar and row-binding flag.
+  (def put-vector ((sid i64) (pk i64) (values pr/Mv) (bound i64)) -> Request
+    (request (pr/OP-MAINTAIN)
+      (pr/MvList (vec (pr/MvInt 21) (pr/MvInt sid) (pr/MvInt pk) values (pr/MvInt bound) (pr/MvInt 0)))))
+  ;; Register search on notes with one weighted field and the requested cache and prefix options.
+  (def register-search ((weight f64) (cache bool) (prefix i64) (auto bool)) -> Request
+    (let ((field (pr/MvList (vec (pr/MvInt 1) (pr/MvReal weight)))))
+      (request (pr/OP-MAINTAIN)
+        (pr/MvList (vec (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1) (pr/MvList (vec field))
+                        (pr/MvBool cache) (pr/MvInt prefix) (pr/MvBool auto))))))
+  ;; Reply to inspect with a sample for a single suspect log.
+  (def inspect-sample ((id i64) (bytes str)) -> Request
+    (let ((sample (pr/MvList (vec (pr/MvInt id) (pr/MvBytes bytes)))))
+      (request (pr/OP-INSPECT) (pr/MvList (vec (pr/MvNull) (pr/MvList (vec sample)) (pr/MvInt 64))))))
+  ;; The notes fixture used by fast-path comparisons has fixed durability and identity.
+  (def fast-notes ((salt str)) -> Request (create-notes 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 1 salt 1))
+  ;; Encode the four real-valued coordinates used by the vector fixtures.
+  (def vector4 ((a f64) (b f64) (c f64) (d f64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvReal a) (pr/MvReal b) (pr/MvReal c) (pr/MvReal d)))))
