@@ -1,0 +1,463 @@
+;;; A typed table over 4 KiB pages: db.pager_schema, which no multi-target suite had run at all. The older
+;;; storage suite drives the pager underneath it with integer keys, but the heap of variable-length records,
+;;; the secondary and covering indexes sharing one write-ahead log with the primary tree, the dirty marker
+;;; that makes a covering index rebuild itself after a crash, and the read-only mappings of both files were
+;;; only ever tested on Linux.
+;;;
+;;; The table here is far larger than its sixteen-page pool, so pages are evicted and read back throughout,
+;;; and a few rows are larger than a page on their own. Notes carry NUL bytes and line endings, because a
+;;; heap opened as text would not keep them. The exported table crashes with its dirty marker set in the log
+;;; and a stale covering-index entry beside a real new row, so the next open has to rebuild that index
+;;; before it can answer correctly. A log cut inside its last block recovers the commit before it, and the
+;;; same table then answers through mappings.
+;;;
+;;; Modes: write <workdir>, and verify <table> for a copy another operating system wrote.
+
+(import db.pager :as pg)
+(import db.pager_schema :as ps)
+(import db.types :as dbt)
+(import dbw_show :as w)
+
+;; ---- The generated data, which is also the model ----
+
+;; Rows before the delete.
+(def- nrow () -> i64 3000)
+
+;; Columns: name, department, amount, score, active, and a note.
+(def- cols () -> (list ps/PCol)
+  (list (ps/make-pcol "name" 'str) (ps/make-pcol "dept" 'i64) (ps/make-pcol "amount" 'i64)
+    (ps/make-pcol "score" 'f64) (ps/make-pcol "active" 'bool) (ps/make-pcol "note" 'str)))
+
+;; Department and amount of a row, before and after the update that moves every seventh row.
+(def- m-dept0 ((i i64)) -> i64 (fxmod (fx* i 11) 12))
+(def- m-dept ((i i64)) -> i64 (if (fx= (fxmod i 7) 0) (fxmod (fx+ (m-dept0 i) 1) 12) (m-dept0 i)))
+(def- m-amount ((i i64)) -> i64 (fx+ 5 (fxmod (fx* i 2654435761) 50000)))
+(def- m-live ((i i64)) -> bool (not (fx= (fxmod i 13) 0)))
+
+;; Note for a row. Every row carries bytes a text file would change, and every five hundredth is longer
+;; than a heap page, so its record cannot fit in the space a page has left.
+(def- m-note ((i i64)) -> str
+  (cat "note" (bytes-byte 0) (bytes-byte 13) (bytes-byte 10) (bytes-byte 10) (bytes-byte 255)
+    (bytes-byte (fxmod i 256))
+    (w/repeat (if (fx= (fxmod i 500) 1) 5200 (fx+ 30 (fxmod i 70))) (fx+ 97 (fxmod i 26)))))
+
+;; Row as loaded, and row as it should stand at the end.
+(def- row-of ((i i64) (dept i64)) -> dbt/DbRow
+  (dbt/make-dbrow i
+    (vec (dbt/DbText (cat "n" (str (fxmod i 400)))) (dbt/DbInt dept) (dbt/DbInt (m-amount i))
+      (if (fx= (fxmod i 11) 0) (dbt/DbNull) (dbt/DbReal (f64* 0.25 (f64 (fxmod i 83)))))
+      (dbt/DbBool (fx= (fxmod i 3) 0)) (dbt/DbText (m-note i)))))
+(def- row0 ((i i64)) -> dbt/DbRow (row-of i (m-dept0 i)))
+(def- m-row ((i i64)) -> dbt/DbRow (row-of i (m-dept i)))
+
+;; Row the clean post-checkpoint commit adds, which no checkpoint holds.
+(def- tail-row () -> dbt/DbRow
+  (dbt/make-dbrow 9000 (vec (dbt/DbText "tail") (dbt/DbInt 5) (dbt/DbInt 31337) (dbt/DbReal 9.5)
+                         (dbt/DbBool t) (dbt/DbText (m-note 9000)))))
+
+;; Row whose put sets the dirty marker before the crash. Its heap record and pager entries reach the log,
+;; so recovery keeps it; the marker is what tells the next open not to trust the covering index.
+(def- crash-row () -> dbt/DbRow
+  (dbt/make-dbrow 9001 (vec (dbt/DbText "crashed") (dbt/DbInt 5) (dbt/DbInt 27182) (dbt/DbNull)
+                         (dbt/DbBool nil) (dbt/DbText (m-note 9001)))))
+
+;; Row a verify run commits to a copy the other system wrote.
+(def- imported-row () -> dbt/DbRow
+  (dbt/make-dbrow 9500 (vec (dbt/DbText "here") (dbt/DbInt 5) (dbt/DbInt 4242) (dbt/DbReal 1.5)
+                         (dbt/DbBool t) (dbt/DbText (m-note 9500)))))
+
+;; Live keys, the tail and the crash row included.
+(def- m-keys ((i i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= i (nrow)) (append (reverse acc) (list 9000 9001)))
+    ((m-live i) (m-keys (fx+ i 1) (cons i acc)))
+    (t (m-keys (fx+ i 1) acc))))
+
+;; ---- Reading the state ----
+
+;; One value, with reals by their bits. Notes are long, so they go in as a digest and a length; the whole
+;; note still has to match the model before a row counts as right.
+(def- show-val ((v dbt/DbVal)) -> str
+  (match v
+    ((dbt/DbNull) "null")
+    ((dbt/DbInt n) (cat "i" (str n)))
+    ((dbt/DbReal x) (cat "r" (str (f64->bits x))))
+    ((dbt/DbText s) (if (fx> (len s) 40) (cat "t" (w/show (w/bytes-digest s))) (cat "t" (w/show s))))
+    ((dbt/DbBool b) (if b "true" "false"))
+    ((dbt/DbBytes s) (cat "b" (w/show (w/bytes-digest s))))))
+
+;; One row as text.
+(def- show-row ((r dbt/DbRow)) -> str (cat (str (dbt/dbrow-pk r)) "=" (show-vals (dbt/dbrow-vals r) 0 "")))
+
+;; Values from i, separated.
+(def- show-vals ((vs (vec dbt/DbVal)) (i i64) (acc str)) -> str
+  (if (fx>= i (len vs)) acc
+    (show-vals vs (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (show-val (at vs i))))))
+
+;; Error registers of the schema layer and the pager under it.
+(def- errs ((st &i64-vec)) -> (list i64)
+  (list (i64-vec-ref st (ps/pschema-ix-err)) (i64-vec-ref st (pg/pager-ix-err))))
+
+;; Keys a scan left in the buffer, from slot i.
+(def- scan-keys ((st &i64-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i (i64-vec-ref st (ps/pschema-ix-count))) (reverse acc)
+    (scan-keys st (fx+ i 1) (cons (i64-vec-ref st (pg/pager-ix-scan-key i)) acc))))
+
+;; Row the last lookup found, read from the heap. pschema-row-at copies a record out of the heap mapping
+;; when the state carries one and falls back to a positional read when it does not, so the pooled and
+;; mapped phases share their checks without the mapped phase quietly reading around its mapping. The
+;; callers below check that a mapped state really maps the whole heap before they rely on that.
+(def- found-row ((st &i64-vec) (pk i64)) -> (? dbt/DbRow) (!fs-ro !try)
+  (if (fx= (i64-vec-ref st (ps/pschema-ix-found)) 1)
+    (ps/pschema-row-at (i64-vec-ref st (ps/pschema-ix-hmap)) (i64-vec-ref st (ps/pschema-ix-hmlen))
+      (i64-vec-ref st (ps/pschema-ix-fd)) (i64-vec-ref st (ps/pschema-ix-loc)) pk)
+    nil))
+
+;; Count rows from i on that disagree with the model, leaving the count in the pager's scan register. A
+;; deleted key has to be absent and a live one has to decode to exactly the row the generator makes,
+;; note and all.
+(def- verify-rows ((st !i64-vec) (i i64) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i (nrow))
+    (let* (((s1 !i64-vec) (ps/pschema-get st 9000))
+           (tail-ok (equal (found-row s1 9000) (tail-row)))
+           ((s2 !i64-vec) (ps/pschema-get s1 9001))
+           (crash-ok (equal (found-row s2 9001) (crash-row))))
+      (i64-vec-set s2 (pg/pager-ix-scan-n)
+        (fx+ bad (fx+ (if tail-ok 0 1) (if crash-ok 0 1)))))
+    (let* (((s1 !i64-vec) (ps/pschema-get st i))
+           (got (found-row s1 i))
+           (ok (if (m-live i) (equal got (m-row i)) (null got))))
+      (verify-rows s1 (fx+ i 1) (if ok bad (fx+ bad 1))))))
+
+;; Live keys in one department, in key order.
+(def- m-dept-keys ((d i64) (i i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= i (nrow)) (append (reverse acc) (if (fx= d 5) (list 9000 9001) nil)))
+    ((and (m-live i) (fx= (m-dept i) d)) (m-dept-keys d (fx+ i 1) (cons i acc)))
+    (t (m-dept-keys d (fx+ i 1) acc))))
+
+;; Live keys called n7.
+(def- m-named ((i i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= i (nrow)) (reverse acc))
+    ((and (m-live i) (fx= (fxmod i 400) 7)) (m-named (fx+ i 1) (cons i acc)))
+    (t (m-named (fx+ i 1) acc))))
+
+;; ---- Building ----
+
+;; Rows lo to hi as one batch in reverse, so a batch arrives in the opposite order from the tree that
+;; holds it.
+(def- batch ((hi i64) (lo i64) (acc (list dbt/DbRow))) -> (vec dbt/DbRow)
+  (if (fx> lo hi) (apply vec acc) (batch hi (fx+ lo 1) (cons (row0 lo) acc))))
+
+;; Load every row in batches of five hundred, committing each one.
+(def- load ((st !i64-vec) (lo i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= lo (nrow)) st
+    (load (ps/pschema-commit (ps/pschema-put-batch st (batch (fx+ lo 499) lo nil))) (fx+ lo 500))))
+
+;; Move every seventh row to the next department and delete every thirteenth.
+(def- mutate ((st !i64-vec) (i i64)) -> !i64-vec (!fs !fs-ro !try)
+  (cond
+    ((fx>= i (nrow)) st)
+    ((fx= (fxmod i 13) 0) (mutate (ps/pschema-del st i) (fx+ i 1)))
+    ((fx= (fxmod i 7) 0) (mutate (ps/pschema-put st (m-row i)) (fx+ i 1)))
+    (t (mutate st (fx+ i 1)))))
+
+;; File digests in a fixed order.
+(def- file-digests ((dir str)) -> (list any) !fs-ro
+  (list (w/bytes-digest (read-file (cat dir "/schema.aps")))
+    (w/bytes-digest (read-file (cat dir "/pager.db")))
+    (w/bytes-digest (read-file (cat dir "/pager.wal")))
+    (w/bytes-digest (read-file (cat dir "/heap.dat")))))
+
+;; ---- Reads ----
+
+;; Everything an open table has to answer. The scan runs in pages, because a scan buffer holds 1024 pairs
+;; and the table does not fit in one. Closing without a checkpoint leaves the log where it was, so a later
+;; phase, or another operating system, still has a tail to replay.
+(def- read-cases ((st0 !i64-vec) (label str)) -> str (!fs !fs-ro !try)
+  (let* (((s1 !i64-vec) (verify-rows st0 0 0))
+         (bad (i64-vec-ref s1 (pg/pager-ix-scan-n)))
+         (e1 (errs s1))
+         ((s2 !i64-vec) (ps/pschema-scan-range s1 0 20000 1024))
+         (page1 (scan-keys s2 0 nil)) (next1 (i64-vec-ref s2 (ps/pschema-ix-next)))
+         ((s3 !i64-vec) (ps/pschema-scan-range s2 next1 20000 1024))
+         (page2 (scan-keys s3 0 nil)) (next2 (i64-vec-ref s3 (ps/pschema-ix-next)))
+         ((s4 !i64-vec) (ps/pschema-scan-range s3 next2 20000 1024))
+         (page3 (scan-keys s4 0 nil)) (next3 (i64-vec-ref s4 (ps/pschema-ix-next)))
+         ((s5 !i64-vec) (ps/pschema-idx-lookup s4 1 (dbt/DbInt 5) 512 -1))
+         (dept5 (scan-keys s5 0 nil))
+         ((s6 !i64-vec) (ps/pschema-idx-range s5 1 (dbt/DbInt 2) (dbt/DbInt 3) 512 -1))
+         (range-keys (scan-keys s6 0 nil))
+         ((s7 !i64-vec) (ps/pschema-idx-lookup s6 0 (dbt/DbText "n7") 512 -1))
+         (named (scan-keys s7 0 nil))
+         ((s8 !i64-vec) (ps/pschema-get s7 501))
+         (big (found-row s8 501))
+         (pages (i64-vec-ref s8 (pg/pager-ix-npages)))
+         (height (i64-vec-ref s8 (pg/pager-ix-height)))
+         (e8 (errs s8))
+         (rc (ps/pschema-crash-close s8)))
+    (cat
+      (w/check (cat label " every row")
+        (list bad e1 (append page1 (append page2 page3)) next3 rc)
+        (list 0 (list 0 0) (m-keys 0 nil) -1 0))
+      (w/check (cat label " indexes")
+        (list dept5 named e8)
+        (list (m-dept-keys 5 0 nil) (m-named 0 nil) (list 0 0)))
+      (w/holds (cat label " a row past a page, in a tree past its pool")
+        (and (equal big (m-row 501)) (fx> pages 16) (fx>= height 2)
+          (equal (sort-ints range-keys)
+            (sort-ints (append (m-dept-keys 2 0 nil) (m-dept-keys 3 0 nil)))))
+        (list pages height (len range-keys) (if (null big) "missing" (show-row big)))))))
+
+;; Sorted keys, for a range whose order is by department and then key rather than by key alone.
+(def- sort-ints ((xs (list i64))) -> (list i64)
+  (if (null xs) nil (insert-int (car xs) (sort-ints (cdr xs)))))
+
+;; Insert one key where it belongs.
+(def- insert-int ((x i64) (xs (list i64))) -> (list i64)
+  (cond ((null xs) (list x)) ((fx<= x (car xs)) (cons x xs)) (t (cons (car xs) (insert-int x (cdr xs))))))
+
+;; ---- The exported table ----
+
+;; Covering-index key for department 5 and pk, in the pager_schema layout. The name index took slot 1,
+;; so the covering department index is slot 2, and an integer's prefix is its value plus 2^25.
+(def- dept5-index-key ((pk i64)) -> i64
+  (fx+ (fx+ (fxshl 2 57) (fxshl (fx+ 5 33554432) 31)) pk))
+
+;; Load the table, index it, mutate it, checkpoint it, commit one more row cleanly, and then crash with
+;; the dirty marker set. A put the process merely staged would prove little here, because a small staging
+;; buffer need not reach the log at all, so the pager itself commits the crash row, the marker its put
+;; staged, and a forged covering entry for a key that has no row. Going through pg/pager-commit is the
+;; point: pschema-commit would stage the marker's reset first, while the pager writes the log block as it
+;; stands. Recovery therefore keeps the crash row and still cannot trust the index, and only the rebuild
+;; at open drops the forged key from the department answers below.
+(def- build-export ((dir str)) -> str (!fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (ps/pschema-open dir (cols) 16 1))
+         (e0 (errs s0))
+         ((s1 !i64-vec) (load s0 0))
+         ((s2 !i64-vec) (ps/pschema-idx-create s1 0))
+         ((s3 !i64-vec) (ps/pschema-add-covering-index s2 1))
+         ((s4 !i64-vec) (ps/pschema-commit (mutate s3 0)))
+         ;; A second opener has to meet the lock, not a half-written tree.
+         ((other !i64-vec) (ps/pschema-open dir (cols) 16 1))
+         (locked (errs other))
+         (_o (ps/pschema-crash-close other))
+         ((s5 !i64-vec) (ps/pschema-checkpoint s4))
+         ((s6 !i64-vec) (ps/pschema-commit (ps/pschema-put s5 (tail-row))))
+         ((s7 !i64-vec) (ps/pschema-put s6 (crash-row)))
+         ((s8 !i64-vec) (pg/pager-put s7 (dept5-index-key 8999) 123456))
+         ((s9 !i64-vec) (pg/pager-commit s8))
+         (e9 (errs s9))
+         (rc (ps/pschema-crash-close s9)))
+    (w/holds "loaded, indexed and crashed with the dirty marker set"
+      (and (equal e0 (list 0 0)) (equal e9 (list 0 0)) (fx= rc 0)
+        (equal locked (list (ps/PS-ERR-PAGER) (pg/PG-ERR-LOCKED))))
+      (list e0 locked e9 rc (pg/PG-ERR-LOCKED) (ps/PS-ERR-PAGER)))))
+
+;; ---- A log cut inside its last block ----
+
+;; Small table with a checkpoint and two commits, returning the log size after each. The pool is large
+;; enough here that nothing is evicted, so each commit really is one block at the end of the log.
+(def- torn-base ((dir str)) -> (pair i64 i64) (!fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (ps/pschema-open dir (cols) 64 1))
+         ((s1 !i64-vec) (ps/pschema-idx-create (ps/pschema-commit (ps/pschema-put-batch s0 (batch 19 0 nil))) 1))
+         ((s2 !i64-vec) (ps/pschema-checkpoint s1))
+         ((s3 !i64-vec) (ps/pschema-commit (ps/pschema-put-batch s2 (batch 109 100 nil))))
+         (_c1 (ps/pschema-crash-close s3))
+         (first (len (read-file (cat dir "/pager.wal"))))
+         ((s4 !i64-vec) (ps/pschema-open dir (cols) 64 1))
+         ((s5 !i64-vec) (ps/pschema-commit (ps/pschema-put-batch s4 (batch 209 200 nil))))
+         (_c2 (ps/pschema-crash-close s5)))
+    (cons first (len (read-file (cat dir "/pager.wal"))))))
+
+;; Cut a file to n bytes through a descriptor, and sync it.
+(def- truncate-to ((path str) (n i64)) -> (list i64) !fs
+  (let* ((fd (fd-open path 2 420)) (rc (fd-ftruncate fd n)) (sy (fd-fdatasync fd)) (cl (fd-close fd)))
+    (list rc sy cl)))
+
+;; Keys from lo to hi.
+(def- key-range ((i i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i hi) (reverse acc) (key-range (fx+ i 1) hi (cons i acc))))
+
+;; Keys of xs whose generated row sits in department zero, in their original order. Department zero
+;; earns its place because it holds keys from the checkpoint, the surviving commit and the damaged one,
+;; and the row committed after recovery joins it too.
+(def- dept-zero ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null xs) (reverse acc))
+    ((fx= (m-dept0 (car xs)) 0) (dept-zero (cdr xs) (cons (car xs) acc)))
+    (t (dept-zero (cdr xs) acc))))
+
+;; Cut one copy at a measured place, reopen it, and then write to it again. Recovery that leaves a table
+;; nobody can commit to is not recovery, and the index has to agree with the rows either way, so both
+;; opens query it rather than trusting the primary scan to speak for it.
+(def- torn-case ((dir str) (name str) (how i64) (want (list i64))) -> str (!fs !fs-ro !try)
+  (let* ((path (cat dir "/" name))
+         (sizes (torn-base path))
+         (a (car sizes)) (b (cdr sizes))
+         (_cut (cond
+                 ((fx= how 0) (truncate-to (cat path "/pager.wal") a))
+                 ((fx= how 1) (truncate-to (cat path "/pager.wal") (fx- b 1)))
+                 ((fx= how 2) (truncate-to (cat path "/pager.wal") (fx+ a (fx/ (fx- b a) 2))))
+                 ((fx= how 3) (truncate-to (cat path "/pager.wal") (fx+ a 3)))
+                 (t (list (if (bytes-write-file (cat (read-file (cat path "/pager.wal")) "TORN") (cat path "/pager.wal") 420) 0 1)))))
+         ((s0 !i64-vec) (ps/pschema-open path (cols) 64 1))
+         ((s1 !i64-vec) (ps/pschema-scan-range s0 0 20000 1024))
+         (keys (scan-keys s1 0 nil))
+         ((s2 !i64-vec) (ps/pschema-idx-lookup s1 1 (dbt/DbInt 0) 512 -1))
+         (indexed (scan-keys s2 0 nil))
+         (e2 (errs s2))
+         ((s3 !i64-vec) (ps/pschema-commit (ps/pschema-put s2 (row0 300))))
+         (_c (ps/pschema-crash-close s3))
+         ((s4 !i64-vec) (ps/pschema-open path (cols) 64 1))
+         ((s5 !i64-vec) (ps/pschema-scan-range s4 0 20000 1024))
+         (after (scan-keys s5 0 nil))
+         ((s6 !i64-vec) (ps/pschema-idx-lookup s5 1 (dbt/DbInt 0) 512 -1))
+         (after-indexed (scan-keys s6 0 nil))
+         (e6 (errs s6))
+         (rc (ps/pschema-close s6)))
+    (w/holds (cat "cut log, " name)
+      (and (fx> a 0) (fx> b a) (equal keys want) (equal indexed (dept-zero want nil))
+        (equal e2 (list 0 0)) (equal after (append want (list 300)))
+        (equal after-indexed (dept-zero (append want (list 300)) nil))
+        (equal e6 (list 0 0)) (fx= rc 0))
+      (list sizes keys indexed after after-indexed))))
+
+;; ---- Rows inside the leaves ----
+
+;; An inline table, where small rows live in the primary leaves and a long one overflows to the heap. It
+;; was created one way and is reopened the other, because the layout is the table's to remember.
+(def- inline-case ((dir str)) -> str (!fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (ps/pschema-open-inline dir (cols) 16 1 nil))
+         (inl (ps/pschema-inline-p s0))
+         ((s1 !i64-vec) (ps/pschema-commit (ps/pschema-put-batch s0 (batch 399 0 nil))))
+         ((s2 !i64-vec) (ps/pschema-idx-create s1 1))
+         ((s3 !i64-vec) (ps/pschema-commit (ps/pschema-put s2 (row0 501))))
+         (e3 (errs s3))
+         (_c (ps/pschema-crash-close s3))
+         ((s4 !i64-vec) (ps/pschema-open dir (cols) 16 1))
+         (still (ps/pschema-inline-p s4))
+         ((s5 !i64-vec) (ps/pschema-get s4 17))
+         (small (ps/pschema-cur-row s5 17))
+         ((s6 !i64-vec) (ps/pschema-get s5 501))
+         (big (ps/pschema-cur-row s6 501))
+         ((s7 !i64-vec) (ps/pschema-scan-range s6 0 20000 512))
+         (keys (scan-keys s7 0 nil))
+         (e7 (errs s7))
+         (rc (ps/pschema-close s7)))
+    (w/holds "inline rows, and one that overflows"
+      (and inl still (equal e3 (list 0 0)) (equal e7 (list 0 0)) (fx= rc 0)
+        (equal small (row0 17)) (equal big (row0 501))
+        (equal keys (append (key-range 0 400 nil) (list 501))))
+      (list inl still (len keys) (if (null small) "missing" (show-row small))
+        (if (null big) "missing" (show-row big))))))
+
+;; Schema refusals: other columns, a mistyped row, and a key past the end of the key space. Errors are
+;; sticky, so the mistyped row and the out-of-range key each get their own open. Looking that key up is
+;; merely a miss; trying to store a well-typed row under it is the refusal.
+(def- refusal-case ((dir str)) -> str (!fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (ps/pschema-open dir (list (ps/make-pcol "name" 'str)) 16 1))
+         (wrong-cols (errs s0))
+         (_c0 (ps/pschema-crash-close s0))
+         ((s1 !i64-vec) (ps/pschema-open (cat dir "-bad") (cols) 16 1))
+         ((s2 !i64-vec) (ps/pschema-put s1 (dbt/make-dbrow 5 (vec (dbt/DbInt 1)))))
+         (mistyped (errs s2))
+         (rc (ps/pschema-crash-close s2))
+         (past (fx+ (ps/pschema-max-pk) 1))
+         ((s3 !i64-vec) (ps/pschema-open (cat dir "-bad") (cols) 16 1))
+         ((s4 !i64-vec) (ps/pschema-get s3 past))
+         (miss (list (i64-vec-ref s4 (ps/pschema-ix-found)) (errs s4)))
+         ((s5 !i64-vec) (ps/pschema-put s4 (dbt/make-dbrow past (dbt/dbrow-vals (row0 1)))))
+         (past-end (errs s5))
+         (rc2 (ps/pschema-crash-close s5)))
+    (w/check "refusals" (list wrong-cols mistyped rc miss past-end rc2)
+      (list (list (ps/PS-ERR-SCHEMA) 0) (list (ps/PS-ERR-TYPE) 0) (ps/PS-ERR-TYPE)
+        (list 0 (list 0 0)) (list (ps/PS-ERR-PK) 0) (ps/PS-ERR-PK)))))
+
+;; ---- Modes ----
+
+;; Copy a closed table, file by file.
+(def- copy-table ((from str) (to str)) -> bool (!fs !fs-ro !try)
+  (let ((_mk (sys-mkdir to)))
+    (and (bytes-write-file (read-file (cat from "/schema.aps")) (cat to "/schema.aps") 420)
+      (bytes-write-file (read-file (cat from "/pager.db")) (cat to "/pager.db") 420)
+      (bytes-write-file (read-file (cat from "/pager.wal")) (cat to "/pager.wal") 420)
+      (bytes-write-file (read-file (cat from "/heap.dat")) (cat to "/heap.dat") 420))))
+
+;; Create a directory and every missing ancestor, so a table can be the first thing on a drive.
+(def- mkdir-p ((dir str) (i i64)) -> bool (!fs !try)
+  (cond
+    ((fx>= i (len dir)) (let ((_ (xa-try (lambda () (sys-mkdir dir))))) t))
+    ((and (fx= (byte dir i) 47) (fx> i 0))
+     (let ((_ (xa-try (lambda () (sys-mkdir (sub dir 0 i)))))) (mkdir-p dir (fx+ i 1))))
+    (t (mkdir-p dir (fx+ i 1)))))
+
+;; Build the table, then read a copy of it through the pool and through mappings, because opening a table
+;; replays its log and rebuilds a dirty covering index. The exported one stays exactly as the crash left
+;; it, dirty marker and forged entry included, so the other system has to do that recovery for itself.
+;; The mapped phase first proves the mapping covers the whole heap, since pschema-row-at would otherwise
+;; be entitled to fall back to a positional read for a record past its end.
+(def- write-mode ((dir str)) -> str (!fs !fs-ro !try)
+  (let* ((_mk (mkdir-p dir 0)) (_torn (sys-mkdir (cat dir "/torn")))
+         (built (build-export (cat dir "/export")))
+         (wal-bytes (len (read-file (cat dir "/export/pager.wal"))))
+         (_cp (copy-table (cat dir "/export") (cat dir "/read")))
+         (pooled (read-cases (ps/pschema-open (cat dir "/read") (cols) 16 1) "crashed"))
+         (heap-bytes (len (read-file (cat dir "/read/heap.dat"))))
+         ((mapped-state !i64-vec) (ps/pschema-open-mmap (cat dir "/read") (cols) 16 1))
+         (heap-mapped (list (fx> (i64-vec-ref mapped-state (ps/pschema-ix-hmap)) 0)
+                        (i64-vec-ref mapped-state (ps/pschema-ix-hmlen))))
+         (mapped (read-cases mapped-state "mapped"))
+         (digests (file-digests (cat dir "/export")))
+         (survivors (append (key-range 0 20 nil) (key-range 100 110 nil))))
+    (cat built
+      (w/holds "the log still holds the crash, and the whole heap mapped"
+        (and (fx> wal-bytes 0) (equal heap-mapped (list t heap-bytes)))
+        (list wal-bytes heap-mapped heap-bytes))
+      pooled mapped
+      (w/line "exported files" digests)
+      (torn-case (cat dir "/torn") "exact" 0 survivors)
+      (torn-case (cat dir "/torn") "one-byte-short" 1 survivors)
+      (torn-case (cat dir "/torn") "half-a-block" 2 survivors)
+      (torn-case (cat dir "/torn") "a-header-and-nothing" 3 survivors)
+      (torn-case (cat dir "/torn") "rubbish-after" 4 (append survivors (key-range 200 210 nil)))
+      (inline-case (cat dir "/inline"))
+      (refusal-case (cat dir "/read")))))
+
+;; Open a table the other system wrote, recover its dirty log, commit to it, checkpoint it, and read the
+;; new row back through a mapping. The row has to equal the one this program meant to commit, note and
+;; all; printing it for the two systems to agree on would let the same wrong row pass twice.
+(def- verify-mode ((dir str)) -> str (!fs !fs-ro !try)
+  (let* ((reads (read-cases (ps/pschema-open dir (cols) 16 1) "imported"))
+         ((s0 !i64-vec) (ps/pschema-open dir (cols) 16 1))
+         ((s1 !i64-vec) (ps/pschema-commit (ps/pschema-put s0 (imported-row))))
+         ((s2 !i64-vec) (ps/pschema-checkpoint s1))
+         (e2 (errs s2))
+         (_c (ps/pschema-close s2))
+         (heap-bytes (len (read-file (cat dir "/heap.dat"))))
+         ((s3 !i64-vec) (ps/pschema-open-mmap dir (cols) 16 1))
+         (heap-mapped (list (fx> (i64-vec-ref s3 (ps/pschema-ix-hmap)) 0)
+                        (i64-vec-ref s3 (ps/pschema-ix-hmlen))))
+         ((s4 !i64-vec) (ps/pschema-get s3 9500))
+         (new (found-row s4 9500))
+         ((s5 !i64-vec) (ps/pschema-get s4 9000))
+         (tail (found-row s5 9000))
+         ((s6 !i64-vec) (ps/pschema-get s5 9001))
+         (crashed (found-row s6 9001))
+         ((s7 !i64-vec) (ps/pschema-idx-lookup s6 1 (dbt/DbInt 5) 512 -1))
+         (dept5 (scan-keys s7 0 nil))
+         (e7 (errs s7))
+         (rc (ps/pschema-crash-close s7)))
+    (cat reads
+      (w/holds "after a commit and a checkpoint here"
+        (and (equal e2 (list 0 0)) (equal e7 (list 0 0)) (fx= rc 0)
+          (equal heap-mapped (list t heap-bytes)) (equal new (imported-row))
+          (equal tail (tail-row)) (equal crashed (crash-row))
+          (equal dept5 (append (m-dept-keys 5 0 nil) (list 9500))))
+        (list (if (null new) "missing" (show-row new)) heap-mapped heap-bytes (len dept5)
+          (file-digests dir))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cli-args)))
+    (w/finish (if (equal (car args) "verify") (verify-mode (nth 1 args)) (write-mode (nth 1 args))))))

@@ -1,0 +1,610 @@
+;;; AlienDB on disk in Tier 2, the durability mode that calls the data sync. The older storage suite only
+;;; ever opened a buffered database, and it did that through Wine's Z: mapping of the host temporary
+;;; directory, so it never held a Windows file lock and never wrote through a persistent write-ahead log
+;;; descriptor. This program does both on the drive the harness names, over two indexed tables large
+;;; enough that a checkpoint is a real file rather than a header. It can't show that a sync reached the
+;;; disk, and Windows refuses the fallocate Tier 2 tries first, so it claims neither.
+;;;
+;;; Recovery gets the same treatment. Rather than appending rubbish after the last commit, which is the easy
+;;; case, the program cuts the log at measured places inside its last frame with ftruncate, flips a byte in
+;;; it, and zeroes it, and each time the earlier commit has to survive whole while the damaged one leaves
+;;; nothing behind.
+;;;
+;;; Modes: write <workdir>, and verify <database> for a copy another operating system wrote.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as stor)
+(import dbw_show :as w)
+
+;; ---- The generated data, which is also the model ----
+
+;; Accounts before the delete, and events.
+(def- nacct () -> i64 1500)
+(def- nevent () -> i64 900)
+
+;; Department, balance and name of an account. The balance already carries the later update, so the model
+;; and the load differ in exactly the way the update says they should.
+(def- m-dept ((i i64)) -> i64 (fxmod (fx* i 5) 9))
+(def- m-balance0 ((i i64)) -> i64 (fx+ 100 (fxmod (fx* i 2654435761) 100000)))
+(def- m-balance ((i i64)) -> i64 (fx+ (m-balance0 i) (if (fx= (fxmod i 7) 0) 1000 0)))
+(def- m-name ((i i64)) -> str (cat "a" (str (fxmod i 250))))
+(def- m-live ((i i64)) -> bool (not (fx= (fxmod i 13) 0)))
+
+;; Binary note for an account: a NUL, a carriage return and line feed pair, a bare line feed, and bytes no
+;; text encoding would keep. A database that opened its files as text would change these, and would change
+;; them differently on the two systems.
+(def- m-note ((i i64)) -> str
+  (cat "n" (bytes-byte 0) (bytes-byte 13) (bytes-byte 10) (bytes-byte 10) (bytes-byte 255)
+    (bytes-byte (fxmod i 256)) (bytes-byte (fxmod (fx* i 37) 256)) (w/repeat (fxmod i 40) 65)))
+
+;; Account row as loaded, before the update.
+(def- row0 ((i i64)) -> dbt/DbRow
+  (dbt/make-dbrow i
+    (vec (dbt/DbInt i) (dbt/DbInt (m-dept i)) (dbt/DbText (m-name i)) (dbt/DbInt (m-balance0 i))
+      (if (fx= (fxmod i 11) 0) (dbt/DbNull) (dbt/DbReal (f64* 0.5 (f64 (fxmod i 61)))))
+      (dbt/DbBool (fx= (fxmod i 2) 0)) (dbt/DbBytes (m-note i)))))
+
+;; Account row as it should stand at the end.
+(def- m-row ((i i64)) -> dbt/DbRow
+  (dbt/make-dbrow i
+    (vec (dbt/DbInt i) (dbt/DbInt (m-dept i)) (dbt/DbText (m-name i)) (dbt/DbInt (m-balance i))
+      (if (fx= (fxmod i 11) 0) (dbt/DbNull) (dbt/DbReal (f64* 0.5 (f64 (fxmod i 61)))))
+      (dbt/DbBool (fx= (fxmod i 2) 0)) (dbt/DbBytes (m-note i)))))
+
+;; Rows the fast path and the post-checkpoint transaction add, which no checkpoint ever holds.
+(def- extra-fast () -> dbt/DbRow
+  (dbt/make-dbrow 5001 (vec (dbt/DbInt 5001) (dbt/DbInt 4) (dbt/DbText "fast") (dbt/DbInt 777)
+                         (dbt/DbReal 2.5) (dbt/DbBool t) (dbt/DbBytes (m-note 5001)))))
+(def- extra-tail () -> dbt/DbRow
+  (dbt/make-dbrow 5002 (vec (dbt/DbInt 5002) (dbt/DbInt 4) (dbt/DbText "tail") (dbt/DbInt 888)
+                         (dbt/DbNull) (dbt/DbBool nil) (dbt/DbBytes (m-note 5002)))))
+
+;; Event row.
+(def- event-row ((j i64)) -> dbt/DbRow
+  (dbt/make-dbrow j (vec (dbt/DbInt j) (dbt/DbInt (fxmod (fx* j 7919) (nacct)))
+                      (dbt/DbInt (fx+ 1 (fxmod (fx* j 15485863) 5000))) (dbt/DbText (cat "k" (str (fxmod j 5)))))))
+
+;; Every account that should be in the exported database, in key order.
+(def- m-accounts ((i i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (cond
+    ((fx>= i (nacct)) (append (reverse acc) (list (extra-fast) (extra-tail))))
+    ((m-live i) (m-accounts (fx+ i 1) (cons (m-row i) acc)))
+    (t (m-accounts (fx+ i 1) acc))))
+
+;; Every event, in key order.
+(def- m-events ((j i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (fx>= j (nevent)) (reverse acc) (m-events (fx+ j 1) (cons (event-row j) acc))))
+
+;; ---- Rendering and errors ----
+
+;; One value, with reals by their bits and bytes escaped byte by byte.
+(def- show-val ((v dbt/DbVal)) -> str
+  (match v
+    ((dbt/DbNull) "null")
+    ((dbt/DbInt n) (cat "i" (str n)))
+    ((dbt/DbReal x) (cat "r" (str (f64->bits x))))
+    ((dbt/DbText s) (cat "t" (w/show s)))
+    ((dbt/DbBool b) (if b "true" "false"))
+    ((dbt/DbBytes s) (cat "b" (w/show s)))))
+
+;; One row as text.
+(def- show-row ((r dbt/DbRow)) -> str (cat (str (dbt/dbrow-pk r)) "=" (show-vals (dbt/dbrow-vals r) 0 "")))
+
+;; Values from i, separated.
+(def- show-vals ((vs (vec dbt/DbVal)) (i i64) (acc str)) -> str
+  (if (fx>= i (len vs)) acc
+    (show-vals vs (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (show-val (at vs i))))))
+
+;; Rows as one string, so a whole table can be compared through its digest.
+(def- show-rows ((rs (list dbt/DbRow)) (acc str)) -> str
+  (if (null rs) acc (show-rows (cdr rs) (cat acc (show-row (car rs)) ";"))))
+
+;; Keys of rows, in the order they arrived.
+(def- pks ((rs (list dbt/DbRow)) (acc (list i64))) -> (list i64)
+  (if (null rs) (reverse acc) (pks (cdr rs) (cons (dbt/dbrow-pk (car rs)) acc))))
+
+;; Which error this is, without its message. Messages name the directory, and the two systems spell that
+;; directory differently on purpose.
+(def- err-kind ((e dbt/DbErr)) -> str
+  (match e
+    ((dbt/DbErrNotFound _) "not-found")
+    ((dbt/DbErrConflict _) "conflict")
+    ((dbt/DbErrPrecondFailed _) "precond")
+    ((dbt/DbErrConstraint _) "constraint")
+    ((dbt/DbErrRange _) "range")
+    ((dbt/DbErrCorruptWal _ _) "corrupt-wal")
+    ((dbt/DbErrCorruptCkpt _) "corrupt-ckpt")
+    ((dbt/DbErrIo _) "io")
+    ((dbt/DbErrUncertainWrite _) "uncertain")
+    (_ "other")))
+
+;; Value of a database call that must succeed.
+(def- (must-db a) ((r (res/Result a dbt/DbErr)) (what str)) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat what " failed: " (dbt/db-err-msg e))))))
+
+;; Handle from a transaction that must commit.
+(def- (must-txn a) ((r (stor/DiskTxnOut a)) (what str)) -> stor/DiskDb
+  (match r
+    ((stor/DiskTxnOk db _) db)
+    ((stor/DiskTxnErr _ e) (error (cat what " failed: " (dbt/db-err-msg e))))))
+
+;; ---- Transactions ----
+
+;; The two tables, with a hash index on the name and ordered indexes on department and balance.
+(def- accounts-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "accounts" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "dept" 'i64 nil "")
+      (dbt/make-coldef "name" 'str nil "") (dbt/make-coldef "balance" 'i64 nil "")
+      (dbt/make-coldef "score" 'f64 t "") (dbt/make-coldef "active" 'bool nil "")
+      (dbt/make-coldef "note" 'bytes nil ""))
+    (list (dbt/make-indexdef "idx_name" "name" nil) (dbt/make-indexdef "idx_dept" "dept" t)
+      (dbt/make-indexdef "idx_balance" "balance" t))
+    'wal))
+
+;; Events, indexed by account and by kind.
+(def- events-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 2 "events" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "acct" 'i64 nil "")
+      (dbt/make-coldef "amount" 'i64 nil "") (dbt/make-coldef "kind" 'str nil ""))
+    (list (dbt/make-indexdef "idx_acct" "acct" t) (dbt/make-indexdef "idx_kind" "kind" nil))
+    'wal))
+
+;; Stage rows lo to hi of a generator into a transaction.
+(def- stage ((tx st/DbTxn) (tid i64) (i i64) (hi i64))
+    -> (res/Result st/DbTxn dbt/DbErr)
+  (if (fx>= i hi) (res/Ok tx)
+    (match (st/db-txn-put tx tid (if (fx= tid 1) (row0 i) (event-row i)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok t2) (stage t2 tid (fx+ i 1) hi)))))
+
+;; One transaction body that loads rows lo to hi.
+(def- load-body ((tid i64) (lo i64) (hi i64))
+    -> (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))
+  (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (match (stage tx tid lo hi) ((res/Err e) (res/Err e)) ((res/Ok t2) (res/Ok (cons t2 t))))))
+
+;; Load one transaction of 250 accounts.
+(def- load-chunk ((db stor/DiskDb) (i i64)) -> stor/DiskDb (!fs !fs-ro !try)
+  (car (must-db (stor/disk-db-exec-txn db
+                  (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                    (match (stage tx 1 i (fx+ i 250))
+                      ((res/Err e) (res/Err e)) ((res/Ok t2) (res/Ok (cons t2 t))))))
+         "load accounts")))
+
+;; Load accounts in transactions of 250, so the log holds several synced frames rather than one.
+(def- load-accounts ((db stor/DiskDb)) -> stor/DiskDb (!fs !fs-ro !try)
+  (load-chunk (load-chunk (load-chunk (load-chunk (load-chunk (load-chunk db 0) 250) 500) 750) 1000) 1250))
+
+;; Bodies for the group commit, one per 150 events.
+(def- event-bodies ((j i64) (acc (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr)))))
+    -> (list (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr)))
+  (if (fx>= j (nevent)) (reverse acc)
+    (event-bodies (fx+ j 150) (cons (load-body 2 j (fx+ j 150)) acc))))
+
+;; Raise every seventh balance and delete every thirteenth account, in one transaction, so the indexes
+;; have to lose and move entries together.
+(def- mutate ((tx st/DbTxn) (i i64)) -> (res/Result st/DbTxn dbt/DbErr)
+  (cond
+    ((fx>= i (nacct)) (res/Ok tx))
+    ((fx= (fxmod i 13) 0)
+     (match (st/db-txn-del tx 1 i) ((res/Err e) (res/Err e)) ((res/Ok t2) (mutate t2 (fx+ i 1)))))
+    ((fx= (fxmod i 7) 0)
+     (match (st/db-txn-put tx 1 (m-row i)) ((res/Err e) (res/Err e)) ((res/Ok t2) (mutate t2 (fx+ i 1)))))
+    (t (mutate tx (fx+ i 1)))))
+
+;; A transaction that puts one row.
+(def- put-body ((tid i64) (row dbt/DbRow)) -> (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr))
+  (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (match (st/db-txn-put tx tid row) ((res/Err e) (res/Err e)) ((res/Ok t2) (res/Ok (cons t2 t))))))
+
+;; Open a Tier 2 database that is already there.
+(def- reopen ((dir str)) -> stor/DiskDb (!fs !fs-ro !try)
+  (must-db (stor/disk-db-open-mode dir 0 0 (stor/DurableTier2Sync)) "reopen"))
+
+;; Digests of the files of one epoch, in a fixed order.
+(def- file-digests ((dir str) (epoch i64)) -> (list any) !fs-ro
+  (list (w/bytes-digest (read-file (cat dir "/MANIFEST")))
+    (w/bytes-digest (read-file (cat dir "/ckpt." (str epoch) ".adbc")))
+    (w/bytes-digest (read-file (cat dir "/wal." (str epoch) ".adbw")))))
+
+;; ---- Reads, checked against the model ----
+
+;; Accounts in one department, as the ordered index should return them: department first, then key.
+(def- m-dept-pks ((d i64) (i i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= i (nacct)) (append (reverse acc) (if (fx= d 4) (list 5001 5002) nil)))
+    ((and (m-live i) (fx= (m-dept i) d)) (m-dept-pks d (fx+ i 1) (cons i acc)))
+    (t (m-dept-pks d (fx+ i 1) acc))))
+
+;; Accounts whose balance lies in a range, sorted the way an ordered index sorts them.
+(def- m-balance-range ((lo i64) (hi i64)) -> (list i64)
+  (pks-of-pairs (sort-pairs (range-pairs 0 lo hi nil))))
+
+;; Balance and key of every live account in the range, the two extra rows included when they belong.
+(def- range-pairs ((i i64) (lo i64) (hi i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (cond
+    ((fx>= i (nacct)) (append acc (extra-pairs lo hi)))
+    ((and (m-live i) (fx>= (m-balance i) lo) (fx<= (m-balance i) hi))
+     (range-pairs (fx+ i 1) lo hi (cons (cons (m-balance i) i) acc)))
+    (t (range-pairs (fx+ i 1) lo hi acc))))
+
+;; The extra rows, when the range holds them.
+(def- extra-pairs ((lo i64) (hi i64)) -> (list (pair i64 i64))
+  (append (if (and (fx>= 777 lo) (fx<= 777 hi)) (list (cons 777 5001)) nil)
+    (if (and (fx>= 888 lo) (fx<= 888 hi)) (list (cons 888 5002)) nil)))
+
+;; Insertion sort by balance, then key. The ranges here are small, and a plain sort is one less thing to
+;; get wrong in a model.
+(def- sort-pairs ((xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null xs) nil (insert-pair (car xs) (sort-pairs (cdr xs)))))
+
+;; Insert one pair where it belongs.
+(def- insert-pair ((x (pair i64 i64)) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (cond
+    ((null xs) (list x))
+    ((or (fx< (car x) (car (car xs))) (and (fx= (car x) (car (car xs))) (fx<= (cdr x) (cdr (car xs)))))
+     (cons x xs))
+    (t (cons (car xs) (insert-pair x (cdr xs))))))
+
+;; Keys of sorted pairs.
+(def- pks-of-pairs ((xs (list (pair i64 i64)))) -> (list i64)
+  (if (null xs) nil (cons (cdr (car xs)) (pks-of-pairs (cdr xs)))))
+
+;; Sum and count of balances, and of balances at or past a threshold.
+(def- m-balance-sums ((i i64) (sum i64) (n i64) (big i64) (bign i64)) -> (list i64)
+  (cond
+    ((fx>= i (nacct)) (list (fx+ sum 1665) (fx+ n 2) big bign))
+    ((m-live i) (let ((b (m-balance i)))
+                  (m-balance-sums (fx+ i 1) (fx+ sum b) (fx+ n 1)
+                    (if (fx>= b 90000) (fx+ big b) big) (if (fx>= b 90000) (fx+ bign 1) bign))))
+    (t (m-balance-sums (fx+ i 1) sum n big bign))))
+
+;; Everything a reopened database has to answer. Counts alone would let a wrong row through, so the whole
+;; of both tables goes into a digest and the index reads come back as whole key lists.
+(def- read-cases ((db stor/DiskDb) (label str)) -> str
+  (let* ((snap (stor/diskdb-snap db))
+         (accounts (st/db-snap-all-rows snap 1))
+         (events (st/db-snap-all-rows snap 2))
+         (seg (must-db (st/db-build-col-segment snap 1 3) "column segment"))
+         (sums (m-balance-sums 0 0 0 0 0)))
+    (cat
+      (w/check (cat label " tables whole")
+        (list (st/db-snap-count snap 1) (st/db-snap-count snap 2)
+          (w/bytes-digest (show-rows accounts "")) (w/bytes-digest (show-rows events "")))
+        (list (len (m-accounts 0 nil)) (nevent)
+          (w/bytes-digest (show-rows (m-accounts 0 nil) "")) (w/bytes-digest (show-rows (m-events 0 nil) ""))))
+      (w/check (cat label " indexes")
+        (list (pks (st/db-index-range snap 1 "idx_dept" (dbt/DbInt 4) (dbt/DbInt 4) -1) nil)
+          (pks (st/db-index-range snap 1 "idx_balance" (dbt/DbInt 50000) (dbt/DbInt 51000) -1) nil)
+          (pks (st/db-index-range-desc snap 1 "idx_balance" (dbt/DbInt 50000) (dbt/DbInt 51000) 5) nil)
+          (sort-ints (pks (st/db-index-eq snap 1 "idx_name" (dbt/DbText "a7")) nil))
+          (pks (st/db-pk-range snap 1 1490 5002 -1) nil))
+        (list (m-dept-pks 4 0 nil) (m-balance-range 50000 51000)
+          (reverse (last-n (m-balance-range 50000 51000) 5)) (m-named 0 nil) (m-tail 1490 nil)))
+      (w/check (cat label " column sums and a missing key")
+        (list (must-db (st/db-col-sum-i64 seg) "column sum")
+          (must-db (st/db-col-sum-where-ge seg 90000) "filtered column sum")
+          (match (st/db-snap-get snap 1 13) ((res/Err e) (err-kind e)) ((res/Ok _) "found"))
+          (show-row (must-db (st/db-snap-get snap 1 5002) "tail row")))
+        (list (cons (nth 0 sums) (nth 1 sums)) (cons (nth 2 sums) (nth 3 sums)) "not-found"
+          (show-row (extra-tail)))))))
+
+;; Sorted keys, because a hash index promises a set and not an order.
+(def- sort-ints ((xs (list i64))) -> (list i64) (pks-of-pairs (sort-pairs (self-pairs xs nil))))
+
+;; Each key paired with itself, for the sort above.
+(def- self-pairs ((xs (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null xs) acc (self-pairs (cdr xs) (cons (cons (car xs) (car xs)) acc))))
+
+;; Last n keys.
+(def- last-n ((xs (list i64)) (n i64)) -> (list i64)
+  (if (fx<= (len xs) n) xs (last-n (cdr xs) n)))
+
+;; Live accounts called a7.
+(def- m-named ((i i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= i (nacct)) (reverse acc))
+    ((and (m-live i) (equal (m-name i) "a7")) (m-named (fx+ i 1) (cons i acc)))
+    (t (m-named (fx+ i 1) acc))))
+
+;; Live keys from lo on, extras included.
+(def- m-tail ((i i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= i (nacct)) (append (reverse acc) (list 5001 5002)))
+    ((m-live i) (m-tail (fx+ i 1) (cons i acc)))
+    (t (m-tail (fx+ i 1) acc))))
+
+;; ---- The exported database ----
+
+;; Build the database, check the lock and the snapshot conflict while it is open, checkpoint it, add one
+;; more synced commit, and close it. Renaming the whole directory while it is closed is the caller's job.
+(def- build-export ((dir str)) -> (list str) (!fs !fs-ro !try)
+  (let* ((db0 (must-db (stor/disk-db-create dir "w109tier2uuid012" (stor/DurableTier2Sync) 0 0) "create"))
+         (db1 (car (must-db (stor/disk-db-exec-txn db0
+                              (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                                (match (st/db-txn-create-table tx (accounts-schema))
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok t1) (match (st/db-txn-create-table t1 (events-schema))
+                                                 ((res/Err e) (res/Err e))
+                                                 ((res/Ok t2) (res/Ok (cons t2 t))))))))
+                     "schema")))
+         (db2 (load-accounts db1))
+         (db3 (must-txn (stor/disk-db-exec-batch-checked db2 (event-bodies 0 nil)) "group commit"))
+         (db4 (car (must-db (stor/disk-db-exec-txn db3
+                              (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                                (match (mutate tx 0) ((res/Err e) (res/Err e)) ((res/Ok t2) (res/Ok (cons t2 t))))))
+                     "mutate")))
+         ;; A second opener must be refused by the lock, and creating over a live database must be too.
+         (locked (match (stor/disk-db-open-mode dir 0 0 (stor/DurableTier2Sync))
+                   ((res/Err e) (err-kind e)) ((res/Ok _) "opened")))
+         (again (match (stor/disk-db-create dir "w109tier2uuid012" (stor/DurableTier2Sync) 0 0)
+                  ((res/Err e) (err-kind e)) ((res/Ok _) "created")))
+         ;; First committer wins: the pinned transaction staged key 5000, then an ordinary commit took it.
+         (pinned (stor/disk-db-begin-si db4 100000 60000))
+         (staged (must-db (st/db-txn-put (cdr pinned) 1
+                             (dbt/make-dbrow 5000 (vec (dbt/DbInt 5000) (dbt/DbInt 1) (dbt/DbText "si")
+                                                    (dbt/DbInt 1) (dbt/DbNull) (dbt/DbBool t) (dbt/DbBytes "x"))))
+                   "stage si"))
+         (db5 (car (must-db (stor/disk-db-exec-txn (car pinned)
+                              (put-body 1 (dbt/make-dbrow 5000
+                                            (vec (dbt/DbInt 5000) (dbt/DbInt 1) (dbt/DbText "won")
+                                              (dbt/DbInt 2) (dbt/DbNull) (dbt/DbBool t) (dbt/DbBytes "y")))))
+                     "winning commit")))
+         (conflict (match (stor/disk-db-commit-si-checked db5 staged 100001)
+                     ((stor/DiskTxnErr _ e) (err-kind e)) ((stor/DiskTxnOk _ _) "committed")))
+         (db6 (car (must-db (stor/disk-db-exec-txn db5
+                              (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                                (match (st/db-txn-del tx 1 5000)
+                                  ((res/Err e) (res/Err e)) ((res/Ok t2) (res/Ok (cons t2 t))))))
+                     "delete winner")))
+         (db7 (must-txn (stor/disk-db-put-row-fast db6 1 (extra-fast)) "fast put"))
+         (epoch-before (stor/diskdb-epoch db7))
+         (db8 (must-db (stor/disk-db-checkpoint db7) "checkpoint"))
+         (db9 (car (must-db (stor/disk-db-exec-txn db8 (put-body 1 (extra-tail))) "tail commit")))
+         (facts (list locked again conflict))
+         (closed (stor/disk-db-close db9)))
+    (list (w/check "lock, recreate and snapshot conflict" facts (list "conflict" "conflict" "conflict"))
+      (w/holds "checkpoint moved the epoch and the close was clean"
+        (and (fx= epoch-before 1) (fx= (stor/diskdb-epoch db9) 2) closed
+          (fx>= (stor/diskdb-wal-fd db9) 0) (fx>= (stor/diskdb-lock-fd db9) 0))
+        (list epoch-before (stor/diskdb-epoch db9) closed)))))
+
+;; ---- Damaged logs ----
+
+;; Small database with a checkpoint, one commit that must survive, and one that the caller then damages.
+;; It returns the log size after each commit, measured with the database closed, because a Windows handle
+;; held for writing is not something to read around.
+(def- damaged-base ((dir str)) -> (pair i64 i64) (!fs !fs-ro !try)
+  (let* ((db0 (must-db (stor/disk-db-create dir "w109damageuuid01" (stor/DurableTier2Sync) 0 0) "create damaged"))
+         (db1 (car (must-db (stor/disk-db-exec-txn db0
+                              (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                                (match (st/db-txn-create-table tx (accounts-schema))
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok t1) (match (stage t1 1 0 20)
+                                                 ((res/Err e) (res/Err e)) ((res/Ok t2) (res/Ok (cons t2 t))))))))
+                     "damaged schema")))
+         (db2 (must-db (stor/disk-db-checkpoint db1) "damaged checkpoint"))
+         (db3 (car (must-db (stor/disk-db-exec-txn db2 (load-body 1 100 110)) "surviving commit")))
+         (_c1 (stor/disk-db-close db3))
+         (first (len (read-file (cat dir "/wal.2.adbw"))))
+         (db4 (reopen dir))
+         (db5 (car (must-db (stor/disk-db-exec-txn db4 (load-body 1 200 210)) "damaged commit")))
+         (_c2 (stor/disk-db-close db5)))
+    (cons first (len (read-file (cat dir "/wal.2.adbw"))))))
+
+;; Cut a file to n bytes through a descriptor, and sync it.
+(def- truncate-to ((path str) (n i64)) -> (list i64) !fs
+  (let* ((fd (fd-open path 2 420)) (rc (fd-ftruncate fd n)) (sy (fd-fdatasync fd)) (cl (fd-close fd)))
+    (list rc sy cl)))
+
+;; Keys an account table holds, for the damaged databases.
+(def- held ((db stor/DiskDb)) -> (list i64) (pks (st/db-snap-all-rows (stor/diskdb-snap db) 1) nil))
+
+;; Keys from lo to hi.
+(def- key-range ((i i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i hi) (reverse acc) (key-range (fx+ i 1) hi (cons i acc))))
+
+;; What a damaged database should hold: the checkpoint and the first commit, and nothing of the second.
+(def- survivors () -> (list i64) (append (key-range 0 20 nil) (key-range 100 110 nil)))
+
+;; Damage the log at p, whose first commit ends at a and whose second ends at b: cut it at the boundary,
+;; one byte short, halfway through the frame or three bytes into it, flip a byte, zero the frame, or leave
+;; rubbish after a whole frame.
+(def- damage-log ((hurt i64) (p str) (a i64) (b i64)) -> any (!fs !fs-ro !try)
+  (cond
+    ((fx= hurt 0) (truncate-to p a))
+    ((fx= hurt 1) (truncate-to p (fx- b 1)))
+    ((fx= hurt 2) (truncate-to p (fx+ a (fx/ (fx- b a) 2))))
+    ((fx= hurt 3) (truncate-to p (fx+ a 3)))
+    ((fx= hurt 4) (bytes-write-file (flip (read-file p) (fx- b 5)) p 420))
+    ((fx= hurt 5) (bytes-write-file (cat (sub (read-file p) 0 a) (w/repeat (fx- b a) 0)) p 420))
+    (t (bytes-write-file (cat (read-file p) "TORN-TAIL-GARBAGE-0123456789") p 420))))
+
+;; Damage one copy the way `hurt` says, reopen it, and report the epoch it landed in and the keys it kept.
+;; A further commit and reopen follow, because a recovery that leaves a database nobody can write to is
+;; not a recovery.
+(def- damage-case ((dir str) (name str) (hurt i64) (want-epoch i64) (want (list i64)))
+    -> str (!fs !fs-ro !try)
+  (let* ((path (cat dir "/" name))
+         (sizes (damaged-base path))
+         (_hurt (damage-log hurt (cat path "/wal.2.adbw") (car sizes) (cdr sizes)))
+         (db (reopen path))
+         (epoch (stor/diskdb-epoch db))
+         (keys (held db))
+         (db2 (must-txn (stor/disk-db-put-row-fast db 1 (row0 300)) "commit after recovery"))
+         (_c (stor/disk-db-close db2))
+         (db3 (reopen path))
+         (after (held db3))
+         (epoch3 (stor/diskdb-epoch db3))
+         (_c2 (stor/disk-db-close db3)))
+    (w/holds (cat "damaged log, " name)
+      (and (fx> (car sizes) 36) (fx> (cdr sizes) (car sizes)) (fx= epoch want-epoch)
+        (equal keys want) (fx= epoch3 want-epoch) (equal after (append want (list 300))))
+      (list sizes epoch keys epoch3 after))))
+
+;; True when an open was refused for exactly a frame payload checksum, rather than for any other
+;; corruption a damaged payload might trip over later in replay.
+(def- payload-crc-refusal? ((r (res/Result stor/DiskDb dbt/DbErr))) -> bool
+  (match r
+    ((res/Err e) (match e
+                   ((dbt/DbErrCorruptWal _ m) (equal m "frame payload_crc32c mismatch"))
+                   (_ nil)))
+    ((res/Ok _) nil)))
+
+;; A flipped byte inside a whole frame is corruption rather than a torn write, because the frame still
+;; carries a checksum that somebody wrote. Recovery has to refuse it for that payload checksum, and it
+;; has to keep refusing it: an opener that rolled the epoch on the way out would have thrown the
+;; evidence away. Naming the checksum matters, because a replay that skipped it could still stumble
+;; into a different corrupt-wal error on the damaged bytes and look just as careful.
+(def- corrupt-case ((dir str)) -> str (!fs !fs-ro !try)
+  (let* ((path (cat dir "/flipped-byte"))
+         (sizes (damaged-base path))
+         (_hurt (damage-log 4 (cat path "/wal.2.adbw") (car sizes) (cdr sizes)))
+         (first-try (stor/disk-db-open-mode path 0 0 (stor/DurableTier2Sync)))
+         (second-try (stor/disk-db-open-mode path 0 0 (stor/DurableTier2Sync)))
+         (manifest (read-file (cat path "/MANIFEST"))))
+    (w/holds "a flipped byte in a whole frame is refused, twice"
+      (and (payload-crc-refusal? first-try) (payload-crc-refusal? second-try)
+        (fx= (len manifest) 64) (null (sys-stat (cat path "/wal.3.adbw"))))
+      (list sizes
+        (match first-try ((res/Err e) (dbt/db-err-msg e)) ((res/Ok _) "opened"))
+        (match second-try ((res/Err e) (dbt/db-err-msg e)) ((res/Ok _) "opened"))))))
+
+;; Byte at i of s, flipped.
+(def- flip ((s str) (i i64)) -> str (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (fx+ i 1) (len s))))
+
+;; Every way a last frame can be wrong. Cutting exactly at the frame boundary is the one case that isn't
+;; damage at all, and it must not roll the epoch, while rubbish after a whole frame keeps that frame.
+(def- damage-cases ((dir str)) -> str (!fs !fs-ro !try)
+  (cat
+    (damage-case dir "exact" 0 2 (survivors))
+    (damage-case dir "one-byte-short" 1 3 (survivors))
+    (damage-case dir "half-a-frame" 2 3 (survivors))
+    (damage-case dir "a-header-and-nothing" 3 3 (survivors))
+    (corrupt-case dir)
+    (damage-case dir "zeroed-frame" 5 3 (survivors))
+    (damage-case dir "rubbish-after" 6 3 (append (survivors) (key-range 200 210 nil)))))
+;; ---- File semantics the database leans on ----
+
+;; Every byte value, eight times over.
+(def- all-bytes ((i i64) (acc str)) -> str
+  (if (fx>= i 2048) acc (all-bytes (fx+ i 1) (cat acc (bytes-byte (fxmod i 256))))))
+
+;; Write a file through a descriptor, sync it, and close it.
+(def- write-synced ((path str) (data str) (off i64)) -> (list i64) !fs
+  (let* ((fd (fd-open path 6 420)) (n (fd-pwrite fd data off)) (sy (fd-fdatasync fd)) (cl (fd-close fd)))
+    (list n sy cl)))
+
+;; Binary round trip, growth and shrinkage by truncation, and replacement by rename while both files are
+;; closed, over a longer file and then over a shorter one.
+(def- file-cases ((dir str)) -> str (!fs !fs-ro !try)
+  (let* ((_mk (sys-mkdir dir))
+         (payload (all-bytes 0 ""))
+         (dst (cat dir "/state.bin"))
+         (tmp (cat dir "/state.tmp"))
+         (wrote (write-synced dst payload 0))
+         (back (read-file dst))
+         ;; Grow it: the new tail has to read as zeroes, not as whatever was on the disk.
+         (grown (truncate-to dst 3000))
+         (big (read-file dst))
+         (shrunk (truncate-to dst 100))
+         (small (read-file dst))
+         ;; Replace the short file with a long one, then the long one with a short one.
+         (_t1 (write-synced tmp payload 0))
+         (r1 (sys-rename tmp dst))
+         (long (read-file dst))
+         (tmp-gone (null (sys-stat tmp)))
+         (_t2 (write-synced tmp (sub payload 0 37) 0))
+         (r2 (sys-rename tmp dst))
+         (short (read-file dst))
+         ;; A positional write into the middle, past the end, leaves a zero hole.
+         (_t3 (write-synced (cat dir "/hole.bin") "END" 1000))
+         (hole (read-file (cat dir "/hole.bin"))))
+    (cat
+      (w/check "binary file"
+        (list wrote (w/bytes-digest back) grown (len big) (w/bytes-digest (sub big 2048 3000))
+          shrunk small)
+        (list (list 2048 0 0) (w/bytes-digest payload) (list 0 0 0) 3000
+          (w/bytes-digest (w/repeat 952 0)) (list 0 0 0) (sub payload 0 100)))
+      (w/check "rename replaces, both ways"
+        (list r1 (w/bytes-digest long) tmp-gone r2 short (len hole) (sub hole 1000 1003)
+          (w/bytes-digest (sub hole 0 1000))
+          (sys-rename (cat dir "/nosuch") dst) (sys-unlink (cat dir "/nosuch")))
+        (list t (w/bytes-digest payload) t t (sub payload 0 37) 1003 "END"
+          (w/bytes-digest (w/repeat 1000 0)) nil nil)))))
+
+;; A checkpoint the size of the log triggers on its own.
+(def- auto-case ((dir str)) -> str (!fs !fs-ro !try)
+  (let* ((db0 (must-db (stor/disk-db-create dir "w109autouuid0123" (stor/DurableTier2Sync) 0 512) "create auto"))
+         (db1 (car (must-db (stor/disk-db-exec-txn db0
+                              (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                                (match (st/db-txn-create-table tx (accounts-schema))
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok t1) (match (stage t1 1 0 60)
+                                                 ((res/Err e) (res/Err e)) ((res/Ok t2) (res/Ok (cons t2 t))))))))
+                     "auto load")))
+         (epoch (stor/diskdb-epoch db1))
+         (_c (stor/disk-db-close db1))
+         (db2 (must-db (stor/disk-db-open-mode dir 0 512 (stor/DurableTier2Sync)) "reopen auto"))
+         (keys (held db2))
+         (_c2 (stor/disk-db-close db2)))
+    (w/holds "the log checkpointed itself"
+      (and (fx> epoch 1) (equal keys (key-range 0 60 nil))) (list epoch keys))))
+
+;; ---- Modes ----
+
+;; Build everything under dir, rename the closed database into place, and read it back from its new home.
+(def- write-mode ((dir str)) -> str (!fs !fs-ro !try)
+  (let* ((_mk (sys-mkdir dir))
+         (built (build-export (cat dir "/db")))
+         (moved (sys-rename (cat dir "/db") (cat dir "/export")))
+         (db (reopen (cat dir "/export")))
+         (reads (read-cases db "renamed"))
+         (epoch (stor/diskdb-epoch db))
+         (_c (stor/disk-db-close db))
+         (digests (file-digests (cat dir "/export") epoch)))
+    (cat (car built) (nth 1 built)
+      (w/holds "the closed database renamed and reopened" (and moved (fx= epoch 2)) (list moved epoch))
+      reads
+      (w/line "exported files" digests)
+      (damage-cases (cat dir "/damage"))
+      (file-cases (cat dir "/fs"))
+      (auto-case (cat dir "/auto")))))
+
+;; Open a database the other system wrote, replay its log tail, commit to it, checkpoint it, and read it
+;; again. The row the checkpoint never held is the one that proves the log travelled. The epoch, both
+;; counts and both rows are checked against their exact expected values here; comparing the printed
+;; output across systems comes after that, and on its own it would let the same wrong answer pass twice.
+;; The expected new row is spelled out in the check rather than shared with the commit above it, so
+;; changing what the program commits cannot also change what it expects to find.
+(def- verify-mode ((dir str)) -> str (!fs !fs-ro !try)
+  (let* ((db (reopen dir))
+         (reads (read-cases db "imported"))
+         (epoch (stor/diskdb-epoch db))
+         (db2 (must-txn (stor/disk-db-put-row-fast db 1
+                          (dbt/make-dbrow 7000 (vec (dbt/DbInt 7000) (dbt/DbInt 2) (dbt/DbText "here")
+                                                 (dbt/DbInt 4242) (dbt/DbReal 1.5) (dbt/DbBool t)
+                                                 (dbt/DbBytes (m-note 7000)))))
+                "commit to import"))
+         (db3 (must-db (stor/disk-db-checkpoint db2) "checkpoint import"))
+         (_c (stor/disk-db-close db3))
+         (db4 (reopen dir))
+         (snap (stor/diskdb-snap db4))
+         (facts (list (stor/diskdb-epoch db4) (st/db-snap-count snap 1) (st/db-snap-count snap 2)
+                  (show-row (must-db (st/db-snap-get snap 1 7000) "new row"))
+                  (show-row (must-db (st/db-snap-get snap 1 5002) "tail row"))))
+         (_c2 (stor/disk-db-close db4)))
+    (cat (w/holds "imported epoch" (fx= epoch 2) epoch) reads
+      (w/check "after a commit and a checkpoint here" facts
+        (list 3 (fx+ (len (m-accounts 0 nil)) 1) (nevent)
+          (show-row (dbt/make-dbrow 7000 (vec (dbt/DbInt 7000) (dbt/DbInt 2) (dbt/DbText "here")
+                                           (dbt/DbInt 4242) (dbt/DbReal 1.5) (dbt/DbBool t)
+                                           (dbt/DbBytes (m-note 7000)))))
+          (show-row (extra-tail))))
+      (w/line "checkpointed files here" (file-digests dir 3)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cli-args)))
+    (w/finish (if (equal (car args) "verify") (verify-mode (nth 1 args)) (write-mode (nth 1 args))))))

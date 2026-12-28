@@ -1,0 +1,447 @@
+;;; A relational workload at scale for store.sql, the in-memory SQL engine. The older storage suite runs five
+;;; employees through it, which says little about a hash join over thousands of rows or an index that has to
+;;; stay right after updates and deletes move rows around, so this program builds three tables in batches,
+;;; mutates them, and then reads them back through joins, aggregates, subqueries and both kinds of
+;;; transaction ending. Every answer is also computed here from the generator alone, without SQL, and the
+;;; two must agree before anything prints. Persistence is not this program's subject, because store.sql has
+;;; no files to persist to; the two programs beside it cover the databases that do.
+
+(import result :as res)
+(import store.sql :as sql)
+(import dbw_show :as w)
+
+;; ---- The generated data, which is also the model ----
+
+;; Departments, of which the last one never gets an employee.
+(def- ndept () -> i64 13)
+
+;; Employees before the delete.
+(def- nemp () -> i64 2400)
+
+;; Department of employee i. The multiplier is coprime with twelve, so the rows spread evenly over the
+;; departments that do get staff, and department twelve stays empty for the outer join.
+(def- m-dept ((i i64)) -> i64 (fxmod (fx* i 7) 12))
+
+;; Salary employee i was hired at.
+(def- m-salary0 ((i i64)) -> i64 (fx+ 30000 (fxmod (fx* i 7919) 90000)))
+
+;; Salary after the update, which raises department three and nobody else.
+(def- m-salary ((i i64)) -> i64 (fx+ (m-salary0 i) (if (fx= (m-dept i) 3) 500 0)))
+
+;; Years of service.
+(def- m-years ((i i64)) -> i64 (fxmod (fx* i 31) 40))
+
+;; Score, a real with an exact binary form, so a sum of scores can be expected to the bit.
+(def- m-score ((i i64)) -> f64 (f64* 0.25 (f64 (fxmod i 97))))
+
+;; True when the delete leaves employee i standing.
+(def- m-live ((i i64)) -> bool (not (fx= (fxmod i 17) 0)))
+
+;; Name of employee i. A few names share a prefix on purpose, and one in every 641 carries a quote, which
+;; the insert has to escape and the query has to hand back unchanged.
+(def- m-name ((i i64)) -> str (cat "e" (str (fxmod i 300)) (if (fx= (fxmod i 641) 5) "'q" "")))
+
+;; Sales rows. Each one names an employee who may since have been deleted, so an inner join and a left
+;; join over the same tables really do count different things.
+(def- nsale () -> i64 3600)
+
+;; Employee a sale belongs to, and what it was worth.
+(def- m-sale-emp ((j i64)) -> i64 (fxmod (fx* j 104729) (nemp)))
+(def- m-sale-amt ((j i64)) -> i64 (fx+ 1 (fxmod (fx* j 15485863) 5000)))
+
+;; ---- Running SQL and reading it back ----
+
+;; Run a script that must succeed, and keep the database it leaves behind.
+(def- exec ((db sql/SqlDb) (stmt str)) -> sql/SqlDb
+  (match (sql/sql-exec db stmt) ((res/Ok r) (sql/sqlrun-db r)) ((res/Err e) (error (cat "sql failed: " e)))))
+
+;; Run a script that must succeed, and keep everything it returned.
+(def- run ((db sql/SqlDb) (stmt str)) -> sql/SqlRun
+  (match (sql/sql-exec db stmt) ((res/Ok r) r) ((res/Err e) (error (cat "sql failed: " e)))))
+
+;; Rows of a query, rendered value by value. Text comes back as hex, so a quote or a stray carriage return
+;; is visible rather than merely different.
+(def- rows ((db sql/SqlDb) (stmt str)) -> (list (list str))
+  (match (sql/sql-query db stmt)
+    ((res/Ok r) (render-rows (sql/sqlresult-rows r) nil))
+    ((res/Err e) (error (cat "query failed: " e " -- " stmt)))))
+
+;; Render rows, keeping their order.
+(def- render-rows ((rs (list (vec sql/SqlValue))) (acc (list (list str)))) -> (list (list str))
+  (if (null rs) (reverse acc) (render-rows (cdr rs) (cons (render-row (car rs) 0 nil) acc))))
+
+;; Render one row.
+(def- render-row ((r (vec sql/SqlValue)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len r)) (reverse acc) (render-row r (fx+ i 1) (cons (sql/sql-render-value (at r i)) acc))))
+
+;; Error text of a script that must fail.
+(def- failure ((db sql/SqlDb) (stmt str)) -> str
+  (match (sql/sql-exec db stmt) ((res/Err e) e) ((res/Ok _) (error (cat "expected a failure: " stmt)))))
+
+;; One rendered integer, for building an expected row.
+(def- vi ((n i64)) -> str (sql/sql-render-value (sql/sql-int n)))
+;; One rendered real.
+(def- vr ((x f64)) -> str (sql/sql-render-value (sql/sql-real x)))
+;; One rendered text value.
+(def- vt ((s str)) -> str (sql/sql-render-value (sql/sql-text s)))
+
+
+;; ---- Building the tables ----
+
+;; Text as a SQL literal, with the quotes doubled.
+(def- lit ((s str)) -> str (cat "'" (escape s 0 "") "'"))
+
+;; Double every quote in s from i.
+(def- escape ((s str) (i i64) (acc str)) -> str
+  (if (fx>= i (len s)) acc
+    (escape s (fx+ i 1) (cat acc (if (fx= (byte s i) 39) "''" (bytes-byte (byte s i)))))))
+
+;; Values list for employees lo to hi, as one multi-row insert. Every eleventh score is NULL, because an
+;; average that never meets a NULL is not worth comparing.
+(def- emp-values ((i i64) (hi i64) (acc str)) -> str
+  (if (fx>= i hi) acc
+    (emp-values (fx+ i 1) hi
+      (cat acc (if (equal acc "") "" ",") "(" (str i) "," (str (m-dept i)) "," (lit (m-name i)) ","
+        (str (m-salary0 i)) "," (str (m-years i)) ","
+        (if (fx= (fxmod i 11) 0) "NULL" (str (m-score i))) ")"))))
+
+;; Values list for sales lo to hi.
+(def- sale-values ((j i64) (hi i64) (acc str)) -> str
+  (if (fx>= j hi) acc
+    (sale-values (fx+ j 1) hi
+      (cat acc (if (equal acc "") "" ",") "(" (str j) "," (str (m-sale-emp j)) "," (str (m-sale-amt j)) ","
+        (str (fxmod j 4)) ")"))))
+
+;; Insert rows in batches of two hundred, which is how a loader would do it and keeps each statement a
+;; size the parser has to work at.
+(def- load ((db sql/SqlDb) (table str) (values (fn (i64 i64 str) str)) (i i64) (n i64)) -> sql/SqlDb
+  (if (fx>= i n) db
+    (let ((hi (if (fx> (fx+ i 200) n) n (fx+ i 200))))
+      (load (exec db (cat "INSERT INTO " table " VALUES " (funcall values i hi "") ";")) table values hi n))))
+
+;; Departments, with their budgets.
+(def- dept-values ((i i64) (acc str)) -> str
+  (if (fx>= i (ndept)) acc
+    (dept-values (fx+ i 1)
+      (cat acc (if (equal acc "") "" ",") "(" (str i) ",'d" (str i) "'," (str (fx* 100000 (fx+ i 1))) ")"))))
+
+;; The database the queries read: schema, indexes, both loads, then the update and the delete. The counts
+;; those two statements report come back beside it.
+(def- build () -> (pair sql/SqlDb (list i64))
+  (let* ((schema (exec (sql/sql-open)
+                   (cat "CREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, budget INTEGER NOT NULL);"
+                     "CREATE TABLE emp (id INTEGER PRIMARY KEY, dept INTEGER NOT NULL, name TEXT NOT NULL,"
+                     " salary INTEGER NOT NULL, years INTEGER DEFAULT 0, score REAL);"
+                     "CREATE TABLE sale (id INTEGER PRIMARY KEY, emp INTEGER NOT NULL, amount INTEGER NOT NULL,"
+                     " quarter INTEGER NOT NULL);"
+                     "CREATE INDEX emp_dept ON emp(dept); CREATE INDEX emp_salary ON emp(salary);"
+                     "CREATE INDEX emp_name ON emp(name); CREATE INDEX sale_emp ON sale(emp);")))
+         (depts (exec schema (cat "INSERT INTO dept VALUES " (dept-values 0 "") ";")))
+         (emps (load depts "emp" emp-values 0 (nemp)))
+         (sales (load emps "sale" sale-values 0 (nsale)))
+         (raised (run sales "UPDATE emp SET salary = salary + 500 WHERE dept = 3;"))
+         (cut (run (sql/sqlrun-db raised) "DELETE FROM emp WHERE id % 17 = 0;")))
+    (cons (sql/sqlrun-db cut)
+      (list (sql/sqlresult-changes (car (sql/sqlrun-results raised)))
+        (sql/sqlresult-changes (car (sql/sqlrun-results cut)))))))
+
+;; ---- Answers from the generator alone ----
+
+;; Fold the live employees: count, salary sum, and the extremes of salary.
+(def- m-totals ((i i64) (n i64) (sum i64) (lo i64) (hi i64)) -> (list i64)
+  (cond
+    ((fx>= i (nemp)) (list n sum lo hi))
+    ((m-live i) (let ((s (m-salary i)))
+                  (m-totals (fx+ i 1) (fx+ n 1) (fx+ sum s) (if (fx< s lo) s lo) (if (fx> s hi) s hi))))
+    (t (m-totals (fx+ i 1) n sum lo hi))))
+
+;; Count and salary sum of one department.
+(def- m-dept-totals ((d i64) (i i64) (n i64) (sum i64)) -> (pair i64 i64)
+  (cond
+    ((fx>= i (nemp)) (cons n sum))
+    ((and (m-live i) (fx= (m-dept i) d)) (m-dept-totals d (fx+ i 1) (fx+ n 1) (fx+ sum (m-salary i))))
+    (t (m-dept-totals d (fx+ i 1) n sum))))
+
+;; Expected row per department, empty one included, in department order.
+(def- m-by-dept ((d i64) (acc (list (list str)))) -> (list (list str))
+  (if (fx>= d (ndept)) (reverse acc)
+    (let ((t (m-dept-totals d 0 0 0)))
+      (m-by-dept (fx+ d 1)
+        (cons (list (vi d) (vt (cat "d" (str d))) (vi (car t)) (vi (cdr t))) acc)))))
+
+;; Sales that still have an employee, and what they were worth.
+(def- m-sales ((j i64) (n i64) (sum i64) (all i64)) -> (list i64)
+  (if (fx>= j (nsale)) (list n sum all)
+    (m-sales (fx+ j 1) (if (m-live (m-sale-emp j)) (fx+ n 1) n)
+      (if (m-live (m-sale-emp j)) (fx+ sum (m-sale-amt j)) sum) (fx+ all (m-sale-amt j)))))
+
+;; Employees in one department, by id, as the index should hand them back.
+(def- m-dept-ids ((d i64) (i i64) (acc (list (list str)))) -> (list (list str))
+  (cond
+    ((fx>= i (nemp)) (reverse acc))
+    ((and (m-live i) (fx= (m-dept i) d))
+     (m-dept-ids d (fx+ i 1) (cons (list (vi i) (vt (m-name i)) (vi (m-salary i))) acc)))
+    (t (m-dept-ids d (fx+ i 1) acc))))
+
+;; Live employees whose score is not NULL, and the sum of those scores.
+(def- m-scores ((i i64) (n i64) (sum f64)) -> (pair i64 f64)
+  (cond
+    ((fx>= i (nemp)) (cons n sum))
+    ((and (m-live i) (not (fx= (fxmod i 11) 0))) (m-scores (fx+ i 1) (fx+ n 1) (f64+ sum (m-score i))))
+    (t (m-scores (fx+ i 1) n sum))))
+
+;; ---- The cases ----
+
+;; Counts the loader and the two mutations reported, against counts from the generator.
+(def- case-load ((db sql/SqlDb) (counts (list i64))) -> str
+  (let ((cut (fx- (nemp) (car (m-totals 0 0 0 1000000000 0)))))
+    ;; The update ran before the delete, so it raised employees the delete later removed as well.
+    (w/check "load counts"
+      (list counts (rows db "SELECT (SELECT COUNT(*) FROM dept), (SELECT COUNT(*) FROM emp), (SELECT COUNT(*) FROM sale)"))
+      (list (list (fx/ (nemp) 12) cut)
+        (list (list (vi (ndept)) (vi (fx- (nemp) cut)) (vi (nsale))))))))
+
+;; Whole-table aggregates, and the same aggregates with the NULL scores in the way.
+(def- case-aggregates ((db sql/SqlDb)) -> str
+  (let* ((t (m-totals 0 0 0 1000000000 0)) (sc (m-scores 0 0 0.0)))
+    (cat
+      (w/check "aggregates"
+        (rows db "SELECT COUNT(*), SUM(salary), MIN(salary), MAX(salary), COUNT(score), SUM(score) FROM emp")
+        (list (list (vi (nth 0 t)) (vi (nth 1 t)) (vi (nth 2 t)) (vi (nth 3 t)) (vi (car sc)) (vr (cdr sc)))))
+      (w/check "distinct and having"
+        (rows db (cat "SELECT COUNT(DISTINCT dept), COUNT(DISTINCT name) FROM emp"))
+        (list (list (vi 12) (vi (count-names 0 (map))))))
+      (w/check "having"
+        (rows db (cat "SELECT dept, COUNT(*) FROM emp GROUP BY dept HAVING COUNT(*) > 188 ORDER BY dept"))
+        (m-having 0 nil)))))
+
+;; Distinct live names.
+(def- count-names ((i i64) (seen (map str bool))) -> i64
+  (cond
+    ((fx>= i (nemp)) (len (map-keys seen)))
+    ((m-live i) (count-names (fx+ i 1) (put seen (m-name i) t)))
+    (t (count-names (fx+ i 1) seen))))
+
+;; Departments with more than 188 live employees.
+(def- m-having ((d i64) (acc (list (list str)))) -> (list (list str))
+  (if (fx>= d 12) (reverse acc)
+    (let ((n (car (m-dept-totals d 0 0 0))))
+      (m-having (fx+ d 1) (if (fx> n 188) (cons (list (vi d) (vi n)) acc) acc)))))
+
+;; Joins: departments to employees on the outside, so the empty department shows up with zeroes, and
+;; sales to employees to departments on the inside, where the deleted employees take their sales with
+;; them.
+(def- case-joins ((db sql/SqlDb)) -> str
+  (let ((s (m-sales 0 0 0 0)))
+    (cat
+      (w/check "left join by department"
+        (rows db (cat "SELECT d.id, d.name, COUNT(e.id), COALESCE(SUM(e.salary), 0) FROM dept d"
+                   " LEFT JOIN emp e ON e.dept = d.id GROUP BY d.id, d.name ORDER BY d.id"))
+        (m-by-dept 0 nil))
+      (w/check "three table join"
+        (rows db (cat "SELECT COUNT(*), SUM(s.amount), COUNT(DISTINCT d.id) FROM sale s"
+                   " JOIN emp e ON e.id = s.emp JOIN dept d ON d.id = e.dept"))
+        (list (list (vi (nth 0 s)) (vi (nth 1 s)) (vi 12))))
+      (w/check "sales with no employee"
+        (rows db (cat "SELECT COUNT(*), SUM(s.amount) FROM sale s LEFT JOIN emp e ON e.id = s.emp"
+                   " WHERE e.id IS NULL"))
+        (list (list (vi (fx- (nsale) (nth 0 s))) (vi (fx- (nth 2 s) (nth 1 s))))))
+      (w/check "exists and in"
+        (rows db (cat "SELECT COUNT(*) FROM dept d WHERE EXISTS (SELECT 1 FROM emp e WHERE e.dept = d.id)"
+                   " UNION ALL SELECT COUNT(*) FROM emp WHERE dept IN (SELECT id FROM dept WHERE budget > 1000000)"))
+        (list (list (vi 12)) (list (vi (m-rich 0 0))))))))
+
+;; Live employees in departments whose budget passes a million, which are departments ten and eleven.
+(def- m-rich ((i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i (nemp)) n)
+    ((and (m-live i) (fx>= (m-dept i) 10)) (m-rich (fx+ i 1) (fx+ n 1)))
+    (t (m-rich (fx+ i 1) n))))
+
+;; Indexed reads, in both orders and with a page taken out of the middle. An index that lost a row in the
+;; delete, or kept one, shows up here as a whole row rather than as a count that is off by one.
+(def- case-indexes ((db sql/SqlDb)) -> str
+  (let ((dept3 (m-dept-ids 3 0 nil)))
+    (cat
+      (w/check "index scan of one department"
+        (rows db "SELECT id, name, salary FROM emp WHERE dept = 3 ORDER BY id") dept3)
+      (w/check "the same rows descending"
+        (rows db "SELECT id, name, salary FROM emp WHERE dept = 3 ORDER BY id DESC") (reverse dept3))
+      (w/check "a page from the middle"
+        (rows db "SELECT id, name, salary FROM emp WHERE dept = 3 ORDER BY id LIMIT 25 OFFSET 100")
+        (take-from dept3 100 25 nil))
+      (w/check "name index, quote and all"
+        (rows db "SELECT id, name FROM emp WHERE name = 'e5''q' ORDER BY id") (m-quoted 0 nil))
+      (w/check "salary range"
+        (rows db "SELECT COUNT(*), SUM(salary) FROM emp WHERE salary BETWEEN 60000 AND 61000")
+        (list (m-range 0 0 0))))))
+
+;; Rows lo to lo+n of a list.
+(def- take-from ((xs (list (list str))) (lo i64) (n i64) (acc (list (list str)))) -> (list (list str))
+  (cond
+    ((or (null xs) (fx<= n 0)) (reverse acc))
+    ((fx> lo 0) (take-from (cdr xs) (fx- lo 1) n acc))
+    (t (take-from (cdr xs) 0 (fx- n 1) (cons (car xs) acc)))))
+
+;; Live employees carrying the quoted name the query asks for.
+(def- m-quoted ((i i64) (acc (list (list str)))) -> (list (list str))
+  (cond
+    ((fx>= i (nemp)) (reverse acc))
+    ((and (m-live i) (equal (m-name i) "e5'q")) (m-quoted (fx+ i 1) (cons (list (vi i) (vt (m-name i))) acc)))
+    (t (m-quoted (fx+ i 1) acc))))
+
+;; Count and sum over the salary range.
+(def- m-range ((i i64) (n i64) (sum i64)) -> (list str)
+  (cond
+    ((fx>= i (nemp)) (list (vi n) (vi sum)))
+    ((and (m-live i) (fx>= (m-salary i) 60000) (fx<= (m-salary i) 61000))
+     (m-range (fx+ i 1) (fx+ n 1) (fx+ sum (m-salary i))))
+    (t (m-range (fx+ i 1) n sum))))
+
+;; Sorting by something that ties, a common table expression, set operators and parameters. The tie
+;; breaker is in the query, because an order SQL does not promise is not one this suite may demand.
+(def- case-shapes ((db sql/SqlDb)) -> str
+  (cat
+    (w/check "top earners"
+      (rows db "SELECT id, salary FROM emp ORDER BY salary DESC, id ASC LIMIT 20") (m-top 0 nil))
+    (w/check "with and case"
+      (rows db (cat "WITH band AS (SELECT CASE WHEN salary < 60000 THEN 'low' WHEN salary < 90000 THEN 'mid'"
+                 " ELSE 'high' END AS b, salary FROM emp) SELECT b, COUNT(*), SUM(salary) FROM band"
+                 " GROUP BY b ORDER BY b"))
+      (m-bands))
+    (w/check "set operators"
+      (rows db (cat "SELECT id FROM dept EXCEPT SELECT dept FROM emp"
+                 " UNION ALL SELECT COUNT(*) FROM (SELECT dept FROM emp INTERSECT SELECT id FROM dept WHERE id < 5)"))
+      (list (list (vi 12)) (list (vi 5))))
+    (w/check "parameters"
+      (match (sql/sql-exec-params db "SELECT COUNT(*), SUM(salary) FROM emp WHERE dept = ?1 AND years >= ?2"
+               (vec (sql/sql-int 4) (sql/sql-int 30)))
+        ((res/Ok r) (render-rows (sql/sqlresult-rows (car (sql/sqlrun-results r))) nil))
+        ((res/Err e) (error e)))
+      (list (m-param 0 0 0)))))
+
+;; Twenty highest salaries, lowest id first among equals, by keeping the best twenty seen so far.
+(def- m-top ((i i64) (best (list (pair i64 i64)))) -> (list (list str))
+  (cond
+    ((fx>= i (nemp)) (top-rows best nil))
+    ((m-live i) (m-top (fx+ i 1) (keep best (cons (m-salary i) i) 20 nil)))
+    (t (m-top (fx+ i 1) best))))
+
+;; Insert one salary and id into a sorted list, and drop whatever falls past n.
+(def- keep ((xs (list (pair i64 i64))) (x (pair i64 i64)) (n i64) (acc (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+  (cond
+    ((fx<= n 0) (reverse acc))
+    ((null xs) (reverse (cons x acc)))
+    ((before x (car xs)) (trim (append (reverse acc) (cons x xs)) n nil))
+    (t (keep (cdr xs) x n (cons (car xs) acc)))))
+
+;; Higher salary first, then lower id.
+(def- before ((a (pair i64 i64)) (b (pair i64 i64))) -> bool
+  (or (fx> (car a) (car b)) (and (fx= (car a) (car b)) (fx< (cdr a) (cdr b)))))
+
+;; First n entries.
+(def- trim ((xs (list (pair i64 i64))) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (or (null xs) (fx<= n 0)) (reverse acc) (trim (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Expected rows for the top earners, although keep only ever trims when it inserts, so a list that grew
+;; past twenty by appending is trimmed here.
+(def- top-rows ((xs (list (pair i64 i64))) (acc (list (list str)))) -> (list (list str))
+  (let ((ys (if (fx> (len xs) 20) (trim xs 20 nil) xs)))
+    (if (null ys) (reverse acc)
+      (top-rows (cdr ys) (cons (list (vi (cdr (car ys))) (vi (car (car ys)))) acc)))))
+
+;; Salary bands in the order their names sort.
+(def- m-bands () -> (list (list str))
+  (list (band "high" 90000 1000000000) (band "low" 0 60000) (band "mid" 60000 90000)))
+
+;; One band: salaries from lo up to but not including hi.
+(def- band ((name str) (lo i64) (hi i64)) -> (list str)
+  (let ((t (band-loop 0 lo hi 0 0))) (list (vt name) (vi (car t)) (vi (cdr t)))))
+
+;; Count and sum one band.
+(def- band-loop ((i i64) (lo i64) (hi i64) (n i64) (sum i64)) -> (pair i64 i64)
+  (cond
+    ((fx>= i (nemp)) (cons n sum))
+    ((and (m-live i) (fx>= (m-salary i) lo) (fx< (m-salary i) hi))
+     (band-loop (fx+ i 1) lo hi (fx+ n 1) (fx+ sum (m-salary i))))
+    (t (band-loop (fx+ i 1) lo hi n sum))))
+
+;; Department four, thirty years or more.
+(def- m-param ((i i64) (n i64) (sum i64)) -> (list str)
+  (cond
+    ((fx>= i (nemp)) (list (vi n) (vi sum)))
+    ((and (m-live i) (fx= (m-dept i) 4) (fx>= (m-years i) 30))
+     (m-param (fx+ i 1) (fx+ n 1) (fx+ sum (m-salary i))))
+    (t (m-param (fx+ i 1) n sum))))
+
+;; Transactions that end both ways, and a statement that fails halfway through a script. The database a
+;; rollback hands back has to answer the whole department rollup exactly as it did before, indexes
+;; included, and a failed script leaves the caller's database untouched because it never returns one.
+(def- case-transactions ((db sql/SqlDb)) -> str
+  (let* ((before (rows db "SELECT dept, COUNT(*), SUM(salary) FROM emp GROUP BY dept ORDER BY dept"))
+         (rolled (exec db (cat "BEGIN; DELETE FROM emp WHERE dept = 3;"
+                            " UPDATE emp SET salary = 1 WHERE dept = 4;"
+                            " INSERT INTO emp VALUES (9000, 12, 'ghost', 999999, 1, 1.0); ROLLBACK;")))
+         (open (exec db "BEGIN; INSERT INTO emp VALUES (9001, 12, 'new', 50000, 2, NULL);"))
+         (seen (rows open "SELECT COUNT(*) FROM emp WHERE dept = 12"))
+         (done (exec open "COMMIT;"))
+         (ended (exec done "BEGIN; DELETE FROM emp WHERE id = 9001; END;")))
+    (cat
+      (w/check "rollback restores the rollup"
+        (list (sql/sql-in-transaction rolled)
+          (rows rolled "SELECT dept, COUNT(*), SUM(salary) FROM emp GROUP BY dept ORDER BY dept"))
+        (list nil before))
+      (w/check "commit and end"
+        (list (sql/sql-in-transaction open) seen (sql/sql-in-transaction done)
+          (rows done "SELECT id, name, salary, score FROM emp WHERE dept = 12")
+          (rows ended "SELECT COUNT(*) FROM emp"))
+        (list t (list (list (vi 1))) nil
+          (list (list (vi 9001) (vt "new") (vi 50000) "N"))
+          (list (list (vi (car (m-totals 0 0 0 1000000000 0)))))))
+      (w/check "a failed script changes nothing"
+        (list (failure db (cat "INSERT INTO emp VALUES (9002, 1, 'x', 1, 1, 1.0);"
+                            " INSERT INTO dept VALUES (1, 'again', 1);"))
+          (rows db "SELECT COUNT(*) FROM emp WHERE id = 9002"))
+        (list "sql: UNIQUE constraint failed: dept.id" (list (list (vi 0))))))))
+
+;; Constraint and shape errors, in their exact words, plus the schema changes an application makes after
+;; the tables exist. Dropping an index must not change an answer, only how fast it arrives.
+(def- case-errors ((db sql/SqlDb)) -> str
+  (let ((dropped (exec db "DROP INDEX emp_dept;"))
+        (copied (exec db "CREATE TABLE rich AS SELECT id, salary FROM emp WHERE salary > 100000;")))
+    (cat
+      (w/check "errors"
+        (list (failure db "INSERT INTO dept VALUES (99, 'd3', 1);")
+          (failure db "INSERT INTO emp(id, dept, name, salary) VALUES (9100, 1, NULL, 1);")
+          (failure db "SELECT nope FROM emp")
+          (failure db "SELECT * FROM nosuch")
+          (failure db "CREATE TABLE emp (id INTEGER);")
+          (failure db "SELECT 1 / 0")
+          (failure db "COMMIT;")
+          (failure (exec db "BEGIN;") "BEGIN;"))
+        (list "sql: UNIQUE constraint failed: dept.name"
+          "sql: NOT NULL constraint failed: emp.name"
+          "sql: no such column: nope"
+          "sql: no such table: nosuch"
+          "sql: table emp already exists"
+          "sql: division by zero"
+          "sql: cannot commit - no transaction is active"
+          "sql: cannot start a transaction within a transaction"))
+      (w/check "without the index, the same rows"
+        (rows dropped "SELECT id, name, salary FROM emp WHERE dept = 3 ORDER BY id") (m-dept-ids 3 0 nil))
+      (w/check "create as select"
+        (list (sql/sql-table-names copied) (rows copied "SELECT COUNT(*), SUM(salary) FROM rich"))
+        (list (list "dept" "emp" "rich" "sale") (list (m-rich-rows 0 0 0)))))))
+
+;; Employees past a hundred thousand.
+(def- m-rich-rows ((i i64) (n i64) (sum i64)) -> (list str)
+  (cond
+    ((fx>= i (nemp)) (list (vi n) (vi sum)))
+    ((and (m-live i) (fx> (m-salary i) 100000)) (m-rich-rows (fx+ i 1) (fx+ n 1) (fx+ sum (m-salary i))))
+    (t (m-rich-rows (fx+ i 1) n sum))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((built (build)) (db (car built)))
+    (w/finish (cat (case-load db (cdr built)) (case-aggregates db) (case-joins db) (case-indexes db)
+                (case-shapes db) (case-transactions db) (case-errors db)))))
