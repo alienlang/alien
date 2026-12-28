@@ -330,7 +330,8 @@
 ;; The compiler trusts extern-c, export-c and ffi-callback. Compare the driver's extern-c forms of Java_* and adm_*
 ;; symbols, its export-c hooks and mock core, and its 11 JNI table callbacks with the macro-expanded adm_jni.c and its
 ;; headers. Imports of libc, pthread and test helpers are not checked. Compare the native methods with AlienDB.kt, too,
-;; and the pinned constants with their header. Then require the check to report each declaration fault.
+;; except the listed C-only ones, and the pinned constants with their header. Then require the check to report each
+;; declaration fault.
 (def- check-jni-declarations ((root str) (b JniBuild)) -> i64 (!io !fs-ro !exec)
   (let* ((rd (lambda ((rel str)) -> str (read-file (sh/path-join root rel))))
          (e (sh/exec-cmd (append (cons (JniBuild-cc b) (JniBuild-cflags b))
@@ -345,7 +346,8 @@
                   (append (jc/status-errors (rd "ext/db_mobile/core/adm_types.h")) (decl-errors texts)) 0) 0) 1)
           ((fx> (missed-decl-faults texts (mutants/decl-cases) 0) 0) 1)
           (t (progn
-               (print "[OK] adm_jni: all 34 JNI definitions, 11 JNI callbacks and 5 hooks match their C and Kotlin declarations")
+               (print (cat "[OK] adm_jni: all 34 JNI definitions, 11 JNI callbacks and 5 hooks match their C and Kotlin declarations ("
+                           (str (len (ja/c-only))) " definitions are C only)"))
                (print (cat "[OK] adm_jni declaration check: " (str (len (mutants/decl-cases))) " faults and respellings"))
                0)))))
 

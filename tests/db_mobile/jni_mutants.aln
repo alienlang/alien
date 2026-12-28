@@ -549,7 +549,8 @@
   (def decl-cases () -> (list (vec str)) (append (kotlin-decl-cases) (c-decl-cases) (alien-decl-cases)))
   (def- kotlin-decl-cases () -> (list (vec str))
     (let ((destroy "external fun nativeShellDestroy(shellHandle: Long): Int") (cancel "nativeRequestCheckpointCancel(dbHandle: Long)")
-          (object "internal object AlienDBNative {") (lost "nativeShellDestroy: only in adm_jni.c, not in AlienDB.kt"))
+          (object "internal object AlienDBNative {") (closed "external fun nativeDbCloseWithLoss(")
+          (lost "nativeShellDestroy: only in adm_jni.c, not in AlienDB.kt"))
       (list (vec "kt" destroy "external fun nativeShellDestroy(shellHandle: Long?): Int" "nativeShellDestroy: C has (jint jlong), Kotlin (jint jobject)")
             (vec "kt" destroy "external fun nativeShellDestroy(shellHandle: Long): Int?" "Kotlin (jobject jlong)")
             (vec "kt" "enabled: Boolean): Int" "enabled: Boolean ?): Int" "Kotlin (jint jlong jobject)")
@@ -573,12 +574,17 @@
             (vec "kt" destroy (cat "@kotlin.jvm.JvmName(\"nativeRenamed\") @JvmStatic\n    private " destroy) lost)
             (vec "kt" destroy (cat "@[JvmStatic JvmName(\"nativeRenamed\")] " destroy) lost)
             (vec "kt" destroy (cat "suspend private " destroy) "suspend external nativeShellDestroy: only in AlienDB.kt")
+            (vec "kt" closed (cat "external fun nativeDbClose(dbHandle: Long): Int\n    " closed)
+                 "nativeDbClose: in c-only, but declared in AlienDB.kt")
+            (vec "kt" closed "external fun nativeDbCloseLoss(" "nativeDbCloseWithLoss: only in adm_jni.c, not in AlienDB.kt")
             (vec "kt" destroy (cat "private " destroy) ""))))
   (def- c-decl-cases () -> (list (vec str))
     (let ((close "int32_t adm_db_close(AdmDbHandle *h);") (open "int32_t adm_db_sync_open(AdmDbHandle *h, int32_t expected_dir,")
           (owner "static _Thread_local int64_t g_thread_owner;") (length "jsize (*GetStringLength)(void *, jstring);")
           (find "FindClass: only in the bridge's JNI calls, not in the mock table"))
-      (list (vec "c" owner (cat owner " void Java_com_alien_dbmobile_AlienDBNative_nativeExtra(JNIEnv *env, jclass c) {}")
+      (list (vec "c" "Java_com_alien_dbmobile_AlienDBNative_nativeDbClose(" "Java_com_alien_dbmobile_AlienDBNative_nativeDbCloseOld("
+                 "nativeDbClose: in c-only, not in adm_jni.c")
+            (vec "c" owner (cat owner " void Java_com_alien_dbmobile_AlienDBNative_nativeExtra(JNIEnv *env, jclass c) {}")
                  "nativeExtra: only in adm_jni.c, not in AlienDB.kt")
             (vec "c" owner (cat owner " static void cold(JNIEnv *jni) { if (!jni) (void)(*jni)->FindClass(jni, \"x\"); }") find)
             (vec "c" owner (cat owner " static void cold(JNIEnv *jni) { if (!jni) (void)(**jni).FindClass(jni, \"x\"); }") find)
@@ -600,6 +606,9 @@
                  "nativeExtra: only in the driver")
             (vec "driver" "nativeMmapEnabled\" ((e c-ptr) (c c-ptr) (h i64)) -> u32)"
                  "nativeMmapEnabled\" ((e c-ptr) (c c-ptr) (h i64)) -> bool)" "nativeMmapEnabled: C has")
+            (vec "driver" "nativeDbClose\" ((e c-ptr) (c c-ptr) (h i64)) -> i32)"
+                 "nativeDbClose\" ((e c-ptr) (c c-ptr) (h i32)) -> i32)"
+                 "nativeDbClose: C has (i32 c-ptr c-ptr i64), the driver (i32 c-ptr c-ptr i32)")
             (vec "host" "jm-malloc ((n u64)) -> c-ptr)" "jm-malloc ((n u32)) -> c-ptr)" "jm_malloc: C has")
             (vec "host" "jm-free ((p c-ptr)) -> void)" "jm-free ((p c-ptr)) -> i64)" "jm_free: C has")
             (vec "host" "jm-slot-op ((b c-ptr) (l i64) (op i64)" "jm-slot-op ((b c-ptr) (l i64) (op i32)" "jm_slot_op: C has")

@@ -3,7 +3,7 @@
 ;;; packaged_consumer_jni_host.aln builds its function table and mock results from these slot names and status codes.
 ;;; packaged_consumer_jni_check.aln compares them with the shipped C headers.
 (module host.packaged_consumer_jni_abi
-  (export slot-names slot-off jni-prefix jni-owner hooks st-ok st-bad-arg st-locked st-corrupt st-capacity
+  (export slot-names slot-off jni-prefix jni-owner c-only hooks st-ok st-bad-arg st-locked st-corrupt st-capacity
           st-unknown st-lost st-io st-bad-profile st-auth st-busy class-power mode-full)
 
   ;; Symbol prefix of the native methods that AlienDBNative declares.
@@ -11,6 +11,10 @@
 
   ;; The Kotlin object that declares them.
   (def jni-owner () -> str "AlienDBNative")
+
+  ;; Exported methods that AlienDBNative leaves out, because AlienDB.kt calls nativeOpenWithOpts2, nativePollDurabilityLoss
+  ;; and nativeDbCloseWithLoss instead. The driver still calls them. The check fails for any other gap and for a stale row.
+  (def c-only () -> (list str) (list "nativeOpenWithOpts" "nativeSetDurabilityLostCallback" "nativeDbClose"))
 
   ;; Calls of adm_jni.c that the test build renames, as (export of the mock host . C name). The compile flags and the
   ;; signature check both use this table.

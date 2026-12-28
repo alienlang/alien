@@ -72,7 +72,7 @@
 
 ;; Relink the unchanged Alien driver with the selected production objects.
 (def- link-case ((cc str) (wd str) (obj str)) -> bool (!io !exec)
-  (command (list cc "-Wl,--gc-sections" (sh/path-join wd "driver.o") (sh/path-join wd "shim.o")
+  (command (list cc "-Wl,--gc-sections" (sh/path-join wd "driver.o") (sh/path-join wd "state.o")
                  (sh/path-join wd "adapter.o") obj (sh/path-join wd "codec.o") (sh/path-join wd "core.o")
                  (sh/path-join wd "store.o") "-pthread" "-lm" "-o" (sh/path-join wd "driver"))))
 
@@ -120,9 +120,8 @@
                  (leaf alien target (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
                        (sh/path-join wd "store.o") nil)
                  (compile-adapter cc objcopy wd core prior)
-                 (command (list cc "-std=c11" "-O2" (cat "-I" core) "-c"
-                                (sh/path-join root "tests/db_mobile/c_core/adm_test_posix_shim.c")
-                                "-o" (sh/path-join wd "shim.o")))
+                 (leaf alien target (sh/path-join root "tests/db_mobile/c_core/adm_test_state.als")
+                       (sh/path-join wd "state.o") (list "--allow-static-mut" "--allow-syscall"))
                  (command (list alien "-O2" "--strict-types" "--verify-ir" "--target" target "--caps" "ffi,io,try"
                                 "--lib-dir" (sh/path-join root "tests/db_mobile/c_core")
                                 "--file" (sh/path-join root "tests/db_mobile/host/posix_records_driver.aln")
