@@ -1,0 +1,40 @@
+;;; tests/game/v10_wasm_simd/self_test_mods/frame_cases_module.aln -- A hand-made Wasm module with an import and frame
+;;; helpers.
+
+(module v10_wasm_simd.self_test_mods.frame_cases_module
+  (import v10_wasm_simd.support :only (bytes-of))
+  (export frame-module)
+
+  ;; Encode a short ASCII string (< 128 bytes) with 1-byte ULEB128 length prefix.
+  (def- enc-str-b ((s str)) -> str
+    (cat (bytes-of (list (len s))) s))
+
+  ;; Encode a short Wasm section (< 128 bytes) with id and 1-byte length.
+  (def- enc-sec-b ((id i64) (payload str)) -> str
+    (cat (bytes-of (list id (len payload))) payload))
+
+  ;; Encode a short Wasm body (< 128 bytes) with 1-byte length prefix.
+  (def- enc-body-b ((body str)) -> str
+    (cat (bytes-of (list (len body))) body))
+
+  ;; Encode the module whose name section lists imp_fn, __wasm_pro, __wasm_epi1, caller_fn and inline_pro_fn.
+  (def frame-module () -> str
+    (let* ((hdr (bytes-of (list 0 97 115 109 1 0 0 0)))
+           (nm-sub (cat (bytes-of (list 5))
+                        (cat (bytes-of (list 0)) (enc-str-b "imp_fn")
+                             (cat (bytes-of (list 1)) (enc-str-b "__wasm_pro")
+                                  (cat (bytes-of (list 2)) (enc-str-b "__wasm_epi1")
+                                       (cat (bytes-of (list 3)) (enc-str-b "caller_fn")
+                                            (cat (bytes-of (list 4)) (enc-str-b "inline_pro_fn"))))))))
+           (nm-sec (cat (enc-str-b "name") (cat (bytes-of (list 1 (len nm-sub))) nm-sub))))
+      (cat hdr
+           (cat (enc-sec-b 1 (bytes-of (list 1 96 0 0)))
+                (cat (enc-sec-b 2 (cat (bytes-of (list 1)) (cat (enc-str-b "e") (cat (enc-str-b "i") (bytes-of (list 0 0))))))
+                     (cat (enc-sec-b 3 (bytes-of (list 4 0 0 0 0)))
+                          (cat (enc-sec-b 10
+                                 (cat (bytes-of (list 4))
+                                      (cat (enc-body-b (bytes-of (list 0 35 2 36 2 35 3 36 3 11)))
+                                           (cat (enc-body-b (bytes-of (list 0 65 1 36 4 35 2 36 2 11)))
+                                                (cat (enc-body-b (bytes-of (list 0 16 1 253 73 65 1 36 4 35 3 36 3 16 0 11)))
+                                                     (enc-body-b (bytes-of (list 0 35 3 36 3 253 73 11))))))))
+                               (enc-sec-b 0 nm-sec)))))))))

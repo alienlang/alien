@@ -1,0 +1,26 @@
+;;; tests/game/v10_wasm_simd/self_test_mods/frame_cases_f64x2.aln -- Classification of f64x2 opcodes in short function
+;;; bodies.
+
+(module v10_wasm_simd.self_test_mods.frame_cases_f64x2
+  (import v10_wasm_simd.support :only (bytes-of chk))
+  (import v10_wasm_simd.decoder :only (any-f64x2-p DecBody-simd-ops decode-func-body-full))
+  (export check-f64x2-classes)
+
+  ;; Verify each f64x2 synthetic body decodes and classifies as f64x2-or-mask.
+  (def- check-f64-cases ((cs (list (pair i64 (list i64))))) -> bool
+    (if (null cs)
+      t
+      (let* ((sub-op (car (car cs)))
+             (ops (DecBody-simd-ops (decode-func-body-full (bytes-of (cdr (car cs)))))))
+        (chk (and (has ops sub-op) (any-f64x2-p (map-keys ops))) (cat "f64x2 classify " (str sub-op)))
+        (check-f64-cases (cdr cs)))))
+
+  ;; Check one body per f64x2 opcode, from extract_lane (33) to convert_low_i32x4_u (255).
+  (def check-f64x2-classes () -> bool
+    (let* ((f64-cases (list (cons 33 (list 0 253 33 0 11)) (cons 34 (list 0 253 34 0 11))
+                            (cons 94 (list 0 253 94 11)) (cons 95 (list 0 253 95 11))
+                            (cons 116 (list 0 253 116 11)) (cons 117 (list 0 253 117 11))
+                            (cons 122 (list 0 253 122 11)) (cons 148 (list 0 253 148 1 11))
+                            (cons 252 (list 0 253 252 1 11)) (cons 253 (list 0 253 253 1 11))
+                            (cons 254 (list 0 253 254 1 11)) (cons 255 (list 0 253 255 1 11)))))
+      (check-f64-cases f64-cases))))

@@ -1,0 +1,30 @@
+;;; tests/game/e2e_mods/e2e_agdl_slab_decode_run.aln -- Runs the decode script and both memory growth modes in Node.
+
+(module e2e_mods.e2e_agdl_slab_decode_run
+  (import sh :as sh)
+  (import str :as s)
+  (import e2e_mods.e2e_support :only (chk))
+  (import e2e_mods.e2e_agdl_slab_growth :only (growth-script))
+  (import e2e_mods.e2e_agdl_slab_decode_fixtures :only (fixtures-js))
+  (import e2e_mods.e2e_agdl_slab_decode_canvas :only (canvas-order-js))
+  (import e2e_mods.e2e_agdl_slab_decode_webgl :only (webgl-goldens-js))
+  (export run-r12-agdl-decode)
+
+  ;; Verify Pure-Alien AGDL v1 WebGL2 decode (pass sizes, halo/capsule/rotation/z/star/ring/light goldens) and the
+  ;; Canvas2D depth-batch order (stable far-to-near, NaN keep-open, cmdCount cap).
+  (def run-r12-agdl-decode ((node-bin str)) -> bool (!io !exec)
+    (let* ((js (cat (fixtures-js) (canvas-order-js) (webgl-goldens-js)))
+           (r1 (sh/exec-cmd (list node-bin "--input-type=module" "-e" js) ""))
+           (_ (chk (and (fx= (at r1 0) 0) (s/contains (at r1 1) "OK_R12_AGDL"))
+                   (cat "R12 webCore AGDL GL decode / Canvas2D order regression failed: " (at r1 2))))
+           (js-grow (growth-script))
+           (r3 (sh/exec-env (list (cons "R12_GROW_MODE" "c2d"))
+                            (list node-bin "--input-type=module" "-e" js-grow) ""))
+           (_ (chk (and (fx= (at r3 0) 0) (s/contains (at r3 1) "OK_R12_GROW_c2d"))
+                   (cat "R12 aliased-frame C2D memory.grow regression failed: " (at r3 2))))
+           (r4 (sh/exec-env (list (cons "R12_GROW_MODE" "gl"))
+                            (list node-bin "--input-type=module" "-e" js-grow) ""))
+           (_ (chk (and (fx= (at r4 0) 0) (s/contains (at r4 1) "OK_R12_GROW_gl"))
+                   (cat "R12 aliased-frame GL composite memory.grow regression failed: " (at r4 2)))))
+      (print "[PASS] r12-agdl-decode: Pure-Alien GL decode goldens + Canvas2D depth order + aliased memory.grow (C2D & GL composite)")
+      t)))

@@ -1,0 +1,33 @@
+;;; tests/game/bench_runner/faults_mods/child_failures_check.aln -- The planted fault record and its check, for
+;;; test_games_bench_runner.aln.
+
+(module bench_runner.faults_mods.child_failures_check
+  (export Fault check-faults make-fault)
+  (import sh :as sh)
+  (import bench_runner.support :only (chk Ctx expect-fail has-text pass swap))
+  (import bench_runner.checkout :only (run-elf))
+
+  ;; One planted fault: a file of the stand-in checkout, text to replace (all of it when old is empty), its replacement
+  ;; and the expected error.
+  (struct Fault (file str) (old str) (new str) (want str))
+
+  ;; Each planted fault must fail with its own error and leave both old reports alone.
+  (def check-faults ((ctx Ctx) (root str) (fs (list Fault)) (n i64)) -> bool (!io !fs !fs-ro !exec)
+    (if (null fs)
+      (pass (cat (str n) " faults in child programs and their output are refused, old reports kept"))
+      (let* ((f (car fs))
+             (path (sh/path-join root (fault-file f)))
+             (games (cat root "/bench/games"))
+             (saved (read-file path))
+             (_old (progn (write-file (cat games "/results.json") "old")
+                          (write-file (cat games "/results_g4.json") "old")))
+             (_bug (write-file path (if (equal (fault-old f) "") (fault-new f) (swap saved (fault-old f) (fault-new f)))))
+             (r (run-elf ctx root root nil nil))
+             (_back (write-file path saved)))
+        (and (expect-fail (cat (fault-file f) " fault " (str n)) r 1 (fault-want f))
+             ;; A shell may first warn on stderr that the locale of the caller is not installed.
+             (chk (has-text (at r 2) "[FAIL] run_all_benchmarks: ") (cat "no [FAIL] line: " (at r 2)))
+             (chk (and (equal (read-file (cat games "/results.json")) "old")
+                       (equal (read-file (cat games "/results_g4.json")) "old"))
+                  "a failed run touched a report")
+             (check-faults ctx root (cdr fs) (fx+ n 1)))))))
