@@ -1000,12 +1000,13 @@
       ((equal encoding "deflate") (grpc-frame-encode (z/zlib-compress payload) t))
       (t (grpc-frame-encode payload nil))))
 
-  ;; Decompresses one compressed message body under the max cap.
+  ;; Decompresses one compressed message body under the max cap. Its errors carry no "grpc: " prefix, because
+  ;; grpc-frame-decode adds that prefix to whatever this returns.
   (def- grpc-inflate ((body str) (encoding str) (mx i64)) -> (res/Result str str)
     (cond
       ((equal encoding "gzip") (z/gzip-decompress-limit body mx))
       ((equal encoding "deflate") (z/zlib-decompress-limit body mx))
-      (t (res/Err (cat "grpc: compressed message without a supported grpc-encoding (" encoding ")")))))
+      (t (res/Err (cat "compressed message without a supported grpc-encoding (" encoding ")")))))
 
   ;; Decodes the message at off of buf. The 5-octet prefix is validated before the payload is awaited: the flag must
   ;; be 0 or 1 and the length at most max-message; compressed payloads are inflated under the same cap.

@@ -10,7 +10,6 @@
 (import http.http2_frame :as fr)
 (import qh_show :as w)
 (import result :as res)
-(import str :as s)
 
 ;; Header lists as pairs.
 (type Pairs (list (pair str str)))
@@ -187,18 +186,20 @@
          (w/check "G1 refusals"
            (list (messages "020000000168" 1024 "identity") (messages "00000000056869" 1024 "identity")
                  (messages two 3 "identity") (messages gzip 4 "gzip")
-                 (s/contains (message-error gzip 1024 "identity")
-                             "compressed message without a supported grpc-encoding (identity)")
+                 (message-error gzip 1024 "identity") (message-error gzip 1024 "br")
                  (one two 17) (grpc/grpc-parse-timeout "12X") (grpc/grpc-parse-timeout "123456789S")
                  (grpc/grpc-base64-decode "A!8K") (grpc/grpc-path-ok "pkg.Service/Method"))
            (list "grpc: reserved compressed-flag bits set" "grpc: truncated message 0"
                  "grpc: message length 4 exceeds max-message-size" "grpc: message length 28 exceeds max-message-size"
-                 t (list "err" "grpc: offset outside the buffer") -1 -1 nil nil))
+                 "grpc: compressed message without a supported grpc-encoding (identity)"
+                 "grpc: compressed message without a supported grpc-encoding (br)"
+                 (list "err" "grpc: offset outside the buffer") -1 -1 nil nil))
          ;; The 26-byte gzip body fits a 28-byte limit on the wire but inflates to 32 bytes of "abcd",
          ;; so the limit has to cover the inflated message as well. At 32 the same body decodes.
          (w/check "G1 inflate limit"
-           (list (messages bomb 32 "gzip") (s/contains (message-error bomb 28 "gzip") "output exceeds limit"))
-           (list (list (list t "6162636461626364616263646162636461626364616263646162636461626364")) t)))))
+           (list (messages bomb 32 "gzip") (message-error bomb 28 "gzip"))
+           (list (list (list t "6162636461626364616263646162636461626364616263646162636461626364"))
+                 "grpc: deflate: output exceeds limit")))))
 
 (def xa-cli-main () -> i64 (!io !exec)
   (w/finish (cat (p1) (p2) (g1))))
