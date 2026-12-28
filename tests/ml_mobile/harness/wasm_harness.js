@@ -35,8 +35,7 @@ function load(path, imports) {
   return new WebAssembly.Instance(mod, { env: { memory, write, ...imports, hx_fn_base: () => fnBase } }).exports;
 }
 const c = load(cPath, {}), a = load(aPath, c);
-// Alien calls C kernels through its own table, so append the C module functions after the
-// entries Alien reserved and let hx_fn_base report where they landed. Null slots stay null.
+// Append C functions after Alien's entries; hx_fn_base reports the base. Null slots stay null.
 const ct = c.__indirect_function_table, at = a.__indirect_function_table;
 if (at && !ct) fail('harness: C module does not export its function table');
 if (at) {
@@ -58,22 +57,19 @@ if (low < 67108864 || stack >= scratch || !cap || !base || next > 67108864 || en
 }
 if ((a.alien_wasm_alloc(end - next) >>> 0) !== next) fail(`harness: failed to pin C region [${low}, ${end})`);
 if (typeof a.alien_wasm_free === 'function') a.alien_wasm_free(base, probe);
-function symbols() { // Stripped Wasm function names are numeric indices.
-  const lines = [];
-  for (const [name, x] of Object.entries(c)) {
-    if (x instanceof WebAssembly.Global) lines.push(name + ' ' + (x.value >>> 0));
-    if (typeof x === 'function' && /^\d+$/.test(x.name))
-      for (let i = 0; i < ct.length; i++) if (ct.get(i)?.name === x.name) lines.push(name + ' ' + i);
-  }
-  return Buffer.from(lines.join('\n'));
+function symbols() { // Only numeric names are fallback proof.
+  if (!ct) fail('harness: C module does not export its function table');
+  const o = [], F = new Map(), N = new Map();
+  for (const [n, v] of Object.entries(c)) if (v instanceof WebAssembly.Global) o.push(n + ' ' + (v.value >>> 0)); else if (typeof v === 'function') { F.set(v, n); if (/^\d+$/.test(v.name)) N.set(v.name, n); }
+  for (let i = 0; i < ct.length; i++) { const f = ct.get(i), n = f && (F.get(f) || N.get(f.name || '')); if (n) o.push(n + ' ' + i); }
+  return Buffer.from(o.join('\n'));
 }
 const data = input === '-' ? null : input === '@symbols' ? symbols() : fs.readFileSync(input);
 if (data && data.length > c.hx_wasm_capacity()) fail('input file is larger than the wasm buffer', 2);
 if (data) new Uint8Array(memory.buffer, buf, data.length).set(data);
 new Uint8Array(memory.buffer, argPtr, arg.length).set(arg);
 const run = () => Number(a.aln_wasm_run_arg(argPtr, BigInt(data ? data.length : -1)));
-// An uncaught Alien trap (a null tier slot, say) returns the export sentinel and records its
-// message here, so exit 0 alone never proves the call ran to the end.
+// lastError surfaces an Alien trap recorded in shared memory.
 function lastError() {
   const ptr = typeof a.alien_last_error === 'function' ? a.alien_last_error() >>> 0 : 0;
   if (!ptr) return '';
