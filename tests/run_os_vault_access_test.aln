@@ -3,7 +3,8 @@
 ;;; Extraction Drift, 44-Mutant Kill Matrix, and Lean 4.36.0 `#print axioms` Gate.
 ;;;
 ;;; Verifies:
-;;;   1. All 60 executable accept/reject scalar witnesses across Roots 1..18 (lib/os/vault_access.aln).
+;;;   1. All 60 executable accept/reject scalar witnesses across Roots 1..18 (lib/os/vault_access.aln), plus
+;;;      85 decision cases (C01 to C85) for boundaries, constants and transitions of the six pure kernels.
 ;;;   2. VaultOrigin DNS parser parity with lib/os/net_proto_mods/net_url.aln, zero-% segment-boundary path & query
 ;;;      validators, Base32 normalizer, AOSVLT1 TLV/dir_pt/image roundtrip & hostile negatives.
 ;;;   3. AOSVP1 VV1..VV10 validator, all 5 demo digests matching bench/verify/vault/AlienOsVaultCert.lean.
@@ -25,6 +26,10 @@
 (import os.net_url :as onu)
 (import os.vault_access :as va)
 (import os.vault_ext_access :as ext)
+(import os.vault_v2_access :as v2)
+(import os.vault_pq_access :as pq)
+(import os.vault_sm :as sm)
+(import os.vault_v2_sm :as v2sm)
 (import os.vault_ui_abi :as ui)
 (import os.vault_abi :as abi)
 (import os.vault_profiles :as prof)
@@ -129,6 +134,118 @@
          (b31 (chk b30 (va/os-vlt-unlock-install-ok 1 1 1 1 2 2 3 3 4 4 5 5 6 6 7 7 1 1 0 0 0) "R18 accept"))
          (b32 (chk b31 (not (va/os-vlt-unlock-install-ok 1 1 1 0 2 2 3 3 4 4 5 5 6 6 7 7 1 1 0 0 0)) "R18 reject used")))
     b32))
+
+;; Decision cases C01 to C85 pin boundaries and transitions of the six pure vault kernels that the
+;; witnesses above did not reach. Scalars follow the parameter order of each function. Every expected
+;; answer comes from the documented rule beside the function and the matching statement in
+;; bench/verify/vault/: a mode, flag, receipt or profile that breaks its rule denies the request, the
+;; exported constants name their documented bounds, and a transition either takes its documented
+;; step or leaves the state it does not govern unchanged.
+
+;; Access and v2 decision cases (C01 to C18).
+(def- run-decision-cases-a ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((b1 (chk-eq b (va/os-vlt-lease-live-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 2 7 1 2 129 5001 1 1 0 0) nil "C01 lease mode differs from requested mode"))
+         (b2 (chk-eq b1 (va/os-vlt-reveal-ok 19 0 1 10 0 1 1 18 7 16 1 1 1 1 1 1 1000 5000) nil "C02 TOTP reveal outside the current step"))
+         (b3 (chk-eq b2 (va/os-vlt-blind-net-ok 1 1 1 1 1 1 1 1 1 13 13 1 1 2 2 1 1 5 4 1 4 127 610601 1 1 0 0 1 1 1 1 0 0 1 1 1 1 1) nil "C03 blind net lease mode is not 4"))
+         (b4 (chk-eq b3 (va/os-vlt-blind-app-ok 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 5 0 3 1000 5000 1 1 0 0 6 6 2 2 0 1 1 1 1) nil "C04 blind app lease mode is not 5"))
+         (b5 (chk-eq b4 (va/os-vlt-lease-time-ok 255 255) t "C05 lease time allows now equal to expiry"))
+         (b6 (chk-eq b5 (va/os-vlt-entry-crud-ok 19 0 2 1 3 3 8 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0) nil "C06 metadata update with changed fields"))
+         (b7 (chk-eq b6 (va/os-vlt-lease-mint-ok 1 2 18 6 1 1 1 1 1 2 965600 970500 1865600 3 900000 9 1 0 3 1 8 1 1 900000 1 900000 26 1 9 1) nil "C07 lease mint receipt unused flag is 2"))
+         (b8 (chk-eq b7 (va/os-vlt-lease-time-ok 31 32) t "C08 lease time allows now one before expiry"))
+         (b9 (chk-eq b8 (va/os-vlt-profile-matrix-ok 7 1 0 0 0) nil "C09 headless profile carries a vault module"))
+         (b10 (chk-eq b9 (v2/os-vlt-v2-sync-merge-pick 0 0 0 0 0 0 0 0 0 0 0 0) 1 "C10 merge of equal tuples picks the first"))
+         (b11 (chk-eq b10 (v2/os-vlt-v2-sync-merge-pick 257 -1 255 277 65535 8 257 5 240 16 2147483647 33) 0 "C11 merge lower counter at equal time loses"))
+         (b12 (chk-eq b11 (v2/os-vlt-v2-sync-merge-pick 5 33 157 127 -1 255 4 121 2 65534 7 69) 1 "C12 merge later time wins by one"))
+         (b13 (chk-eq b12 (v2/os-vlt-v2-export-ok 19 0 1 1 1 1 1 1 1 0 18 7 256 1 1 1 1 1 1 100 200) nil "C13 export receipt unused flag is 0"))
+         (b14 (chk-eq b13 (v2/os-vlt-v2-export-ok 19 0 1 1 1 1 1 1 1 1 18 7 256 1 1 1 1 1 1 0 201) nil "C14 export receipt clock is zero"))
+         (b15 (chk-eq b14 (v2/os-vlt-v2-hw-unlock-ok -1 -1 16 12 1 1 1 1 1 1 1 1 1 1 1 1 1 2 0 0 1 1 1 1 1 1 32 1 0 1) nil "C15 hardware unlock timestamp is negative"))
+         (b16 (chk-eq b15 (v2/os-vlt-v2-group-ctrl-recv-ok 1 1 1 0 1 2 1 1 1 1 2 3 1 1 2 0 0) nil "C16 group control ack-sent is not boolean"))
+         (b17 (chk-eq b16 (v2/os-vlt-v2-restore-ok 19 0 2 0 3 1 33 1 1 1 0 0 0 192 10 1 1 1 1 1 18 7 1024 1 1 1 1 1 1 100 200) nil "C17 genesis restore store absent flag is 3"))
+         (b18 (chk-eq b17 (v2/os-vlt-v2-passkey-uv1-sign-ok 1 3 3 17 251 255 1 0 1) nil "C18 passkey sign CAS flag is 255")))
+    b18))
+
+;; Post-quantum and extension decision cases (C19 to C38).
+(def- run-decision-cases-b ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((b1 (chk-eq b (pq/os-vlt-pq-wrap-ok 5 1 0 32 1 1 0 12 48 1 1 1) nil "C19 hybrid wrap ML-KEM ciphertext length is zero"))
+         (b2 (chk-eq b1 (pq/os-vlt-pq-genesis-ok 0 0 0 1 1 0 0 0 1 1 1 1 1) nil "C20 genesis without post-quantum keys"))
+         (b3 (chk-eq b2 (pq/os-vlt-pq-flag-p 40) nil "C21 flag 40 is not boolean"))
+         (b4 (chk-eq b3 (pq/os-vlt-pq-quorum-finalize-ok 2 1 1 0 0 1 1 1 1 1 1) nil "C22 one of two signers is not a majority"))
+         (b5 (chk-eq b4 (pq/os-vlt-pq-epoch-accept-ok 1 0 1 0 0 0 1 1 1 1 1 0 0 1 1 1 2 0 0 0 10 20 1 1 1 1 1 0 1 1 1 2 2 2 0 0 1 1 1 1 1 1 1 1 1 1) nil "C23 epoch acceptance while sync is halted"))
+         (b6 (chk-eq b5 (pq/PQ-MAX-EP) 4503599627370495 "C24 PQ-MAX-EP constant"))
+         (b7 (chk-eq b6 (pq/PQ-MAX-ACTIVE) 16 "C25 PQ-MAX-ACTIVE constant"))
+         (b8 (chk-eq b7 (pq/PQ-MAX-TOMBS) 64 "C26 PQ-MAX-TOMBS constant"))
+         (b9 (chk-eq b8 (pq/PQ-MAX-QUOTA) 192 "C27 PQ-MAX-QUOTA constant"))
+         (b10 (chk-eq b9 (ext/os-vlt-ext-ssh-sign-ok 18 1 1 4 1 0 1 32 1 1 18 7 32 1 1 1 1 1 1 1000 5000 0) nil "C28 SSH host mismatch"))
+         (b11 (chk-eq b10 (ext/os-vlt-ext-ssh-sign-ok 13 1 1 4 1 1 1 32 1 1 18 7 32 1 1 1 1 1 1 1000 5000 0) nil "C29 SSH agent domain caller"))
+         (b12 (chk-eq b11 (ext/os-vlt-ext-ssh-sign-ok 18 1 1 4 1 1 1 32 1 1 18 7 32 1 1 1 1 1 1 1000 5000 1) nil "C30 SSH private key export requested"))
+         (b13 (chk-eq b12 (ext/os-vlt-ext-webauthn-create-ok 19 0 0 1 2 1 1 32 16 1 1 1 1 1 257 1001 65534 500001 70) nil "C31 WebAuthn UV path flags are not 69"))
+         (b14 (chk-eq b13 (ext/os-vlt-ext-webauthn-create-ok 65535 0 0 1 2 1 1 32 16 1 1 1 1 1 0 1000 300000 500000 69) nil "C32 WebAuthn UV caller is not the vault UI"))
+         (b15 (chk-eq b14 (ext/os-vlt-ext-webauthn-create-ok 5 0 1 1 2 1 1 32 16 0 0 0 0 0 0 1 1 1 65) nil "C33 WebAuthn agent caller"))
+         (b16 (chk-eq b15 (ext/os-vlt-ext-tls13-relay-ok 1 1 0 16 1 200) nil "C34 relay hybrid policy is not pinned"))
+         (b17 (chk-eq b16 (ext/os-vlt-ext-tls13-relay-ok 1 1 1 16 16385 200) nil "C35 relay chunk is 16385 bytes"))
+         (b18 (chk-eq b17 (ext/os-vlt-ext-ssh-sign-ok 18 1 1 4 1 1 1 32 1 0 18 7 32 1 1 1 1 1 1 1000 5000 0) nil "C36 SSH receipt slot is not live"))
+         (b19 (chk-eq b18 (ext/os-vlt-ext-webauthn-create-ok 19 0 0 1 2 1 1 32 16 1 1 0 1 1 1 1 1 1 69) nil "C37 WebAuthn UV slot is not live"))
+         (b20 (chk-eq b19 (ext/os-vlt-ext-tls13-relay-ok 1 0 1 16 1 200) nil "C38 relay transmit guard is not live")))
+    b20))
+
+;; Extension constants and v1 transition cases (C39 to C66).
+(def- run-decision-cases-c ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((b1 (chk-eq b (ext/EXT-DOM-VAULTD) 18 "C39 EXT-DOM-VAULTD constant"))
+         (b2 (chk-eq b1 (ext/EXT-DOM-AGENT) 13 "C40 EXT-DOM-AGENT constant"))
+         (b3 (chk-eq b2 (ext/EXT-CRED-OS-SSH) 4 "C41 EXT-CRED-OS-SSH constant"))
+         (b4 (chk-eq b3 (ext/EXT-RCPT-KIND) 7 "C42 EXT-RCPT-KIND constant"))
+         (b5 (chk-eq b4 (ext/EXT-OP-SSH-SIGN) 32 "C43 EXT-OP-SSH-SIGN constant"))
+         (b6 (chk-eq b5 (ext/EXT-DOM-BROWSER) 5 "C44 EXT-DOM-BROWSER constant"))
+         (b7 (chk-eq b6 (ext/EXT-DOM-VAULT-UI) 19 "C45 EXT-DOM-VAULT-UI constant"))
+         (b8 (chk-eq b7 (ext/EXT-WEBAUTHN-FLAGS-UP-AT) 65 "C46 EXT-WEBAUTHN-FLAGS-UP-AT constant"))
+         (b9 (chk-eq b8 (ext/EXT-WEBAUTHN-FLAGS-UV-AT) 69 "C47 EXT-WEBAUTHN-FLAGS-UV-AT constant"))
+         (b10 (chk-eq b9 (ext/EXT-UV-WINDOW-MS) 300000 "C48 EXT-UV-WINDOW-MS constant"))
+         (b11 (chk-eq b10 (ext/EXT-TLS-MAX-RECORD) 16384 "C49 EXT-TLS-MAX-RECORD constant"))
+         (b12 (chk-eq b11 (ext/EXT-RELAY-MAX-PKT) 132000 "C50 EXT-RELAY-MAX-PKT constant"))
+         (b13 (chk-eq b12 (sm/os-vlt-sm-receipt-consume-allow 0 1 1 1 0) 0 "C51 receipt epoch mismatch is denied"))
+         (b14 (chk-eq b13 (sm/os-vlt-sm-receipt-consume-next-used 1 0) 1 "C52 used receipt stays used"))
+         (b15 (chk-eq b14 (sm/os-vlt-sm-pub-next-state 1 0 1) 3 "C53 bad custody cancels publication"))
+         (b16 (chk-eq b15 (sm/os-vlt-sm-pub-next-state 1 1 1) 2 "C54 prepared token with good custody publishes"))
+         (b17 (chk-eq b16 (sm/os-vlt-sm-lease-debit-used 1 0 0 1) 1 "C55 lease debit burns exactly one use"))
+         (b18 (chk-eq b17 (sm/os-vlt-sm-receipt-consume-allow 1 1 1 1 1) 0 "C56 used receipt replay is denied"))
+         (b19 (chk-eq b18 (sm/os-vlt-sm-pub-allow 2 1 1) 0 "C57 published token cannot commit again"))
+         (b20 (chk-eq b19 (list (sm/os-vlt-sm-pub-next-state 2 1 1) (sm/os-vlt-sm-pub-next-state 3 1 1)) (list 2 3) "C58 published and cancelled tokens stay final"))
+         (b21 (chk-eq b20 (sm/os-vlt-sm-lease-debit-active 1 0 0 1) 0 "C59 final lease use deactivates the lease"))
+         (b22 (chk-eq b21 (sm/os-vlt-sm-unlock-next-state 1 4) 0 "C60 void clears an unlock attempt"))
+         (b23 (chk-eq b22 (sm/os-vlt-sm-unlock-install-allow 1 1 1 1) 0 "C61 open unlock attempt cannot install"))
+         (b24 (chk-eq b23 (list (sm/os-vlt-sm-store-mut-allow 2) (sm/os-vlt-sm-store-mut-allow 3)) (list 0 0) "C62 uncertain and corrupt stores block mutation"))
+         (b25 (chk-eq b24 (sm/os-vlt-sm-store-next-status 1 3) 2 "C63 indeterminate CAS latches uncertain"))
+         (b26 (chk-eq b25 (sm/os-vlt-sm-passkey-next-sc 4294967295) -1 "C64 passkey counter at its maximum fails closed"))
+         (b27 (chk-eq b26 (sm/os-vlt-sm-lock-next-state 1 4503599627370495) 4 "C65 lock at the maximum epoch is terminal"))
+         (b28 (chk-eq b27 (sm/os-vlt-sm-lock-next-ep 15) 16 "C66 lock epoch advances by one")))
+    b28))
+
+;; V2 transition cases (C67 to C85).
+(def- run-decision-cases-d ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((b1 (chk-eq b (v2sm/os-vlt-v2-sm-next-ob 7 1 0 0 1 1 0) 1 "C67 certificate operation preserves the outbox"))
+         (b2 (chk-eq b1 (v2sm/os-vlt-v2-sm-next-ob 1 1 0 0 0 0 0) 1 "C68 emit adds exactly one outbox frame"))
+         (b3 (chk-eq b2 (v2sm/os-vlt-v2-sm-can-sign-ack 1 0 1 1) nil "C69 acknowledgement already sent cannot sign again"))
+         (b4 (chk-eq b3 (v2sm/os-vlt-v2-sm-hw-unlock-ok 1 48 0 0) nil "C70 hardware unlock counter is replayed"))
+         (b5 (chk-eq b4 (v2sm/os-vlt-v2-sm-next-ep 6 254 0) 254 "C71 epoch without the finalized bit does not advance"))
+         (b6 (chk-eq b5 (v2sm/os-vlt-v2-sm-next-fin 7 0 0 0) 0 "C72 finalize without a valid certificate stays unfinalized"))
+         (b7 (chk-eq b6 (v2sm/os-vlt-v2-sm-next-ack-sent 1 0 0 1 1 2) 1 "C73 unrelated operation preserves ack-sent"))
+         (b8 (chk-eq b7 (v2sm/os-vlt-v2-sm-next-ack-dig 1 0 0 1 1 2 102) 2 "C74 unrelated operation preserves the ack digest"))
+         (b9 (chk-eq b8 (v2sm/os-vlt-v2-sm-next-hw-act 9 1) 0 "C75 hardware revocation clears the active flag"))
+         (b10 (chk-eq b9 (v2sm/os-vlt-v2-sm-next-hw-vmk 9 48) 0 "C76 hardware revocation clears the wrapped length"))
+         (b11 (chk-eq b10 (v2sm/os-vlt-v2-sm-next-hw-sc 1 1 48 257 212) 257 "C77 unrelated operation preserves the hardware counter"))
+         (b12 (chk-eq b11 (v2sm/os-vlt-v2-sm-can-emit 1 0 32) nil "C78 full outbox cannot emit"))
+         (b13 (chk-eq b12 (v2sm/os-vlt-v2-sm-can-compact 1 257 32 1) nil "C79 compaction cannot lower the tombstone floor"))
+         (b14 (chk-eq b13 (v2sm/os-vlt-v2-sm-next-floor 1 1 1 257 39) 1 "C80 unrelated operation preserves the tombstone floor"))
+         (b15 (chk-eq b14 (v2sm/os-vlt-v2-sm-next-rec-pend 4 0) 1 "C81 restore latches reconcile pending"))
+         (b16 (chk-eq b15 (v2sm/os-vlt-v2-sm-next-enrolled 4 1) 0 "C82 restore clears enrollment"))
+         (b17 (chk-eq b16 (v2sm/os-vlt-v2-sm-next-live 1 1 0 0 0 192) 0 "C83 full pool adds no live entry"))
+         (b18 (chk-eq b17 (v2sm/os-vlt-v2-sm-next-tomb 3 0 0 1 0 0 0 0 1) 0 "C84 compaction removes one tombstone"))
+         (b19 (chk-eq b18 (v2sm/os-vlt-v2-sm-next-ob 10 0 0 1 0 0 0) 0 "C85 pruning an empty outbox stays empty")))
+    b19))
+
+;; Run all 85 decision cases.
+(def- run-decision-cases ((b (pair i64 i64))) -> (pair i64 i64) !io
+  (run-decision-cases-d (run-decision-cases-c (run-decision-cases-b (run-decision-cases-a b)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. ABI, Origin Parity, Zero-% Path, Base32, AOSVLT1 & AOSVP1 Tests
@@ -512,7 +629,7 @@
 (def- run-all ((lean (? str)) (req-lean bool) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((b1 (run-witnesses-a (cons 0 0)))
          (b2 (run-witnesses-b b1))
-         (b3 (run-normalizer-tests (run-create-uv-witnesses b2)))
+         (b3 (run-normalizer-tests (run-decision-cases (run-create-uv-witnesses b2))))
          (b4 (run-codec-and-policy-tests b3))
          (b5 (run-extraction-check b4))
          (b6 (run-mutant-suite b5))
