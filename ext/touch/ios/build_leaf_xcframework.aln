@@ -2,7 +2,8 @@
 ;;; ext/touch/ios/build_leaf_xcframework.aln -- Builds 2-slice Apple AlienTouchIosLeafS.xcframework.
 ;;; Targets: aarch64-apple-ios and aarch64-apple-ios-sim (both with --alien-s --hidden -O2 --verify-ir; only the
 ;;; FP am_uikit_leaf_s.aln adds --allow-fp-simd, the integer-only leaves stay GPR-only).
-;;; AlienTouchIosLeafS bundles am_ios_s_* (reconciler) and am_uikit_s_* (AMUIKitHost.m FP/chrome) leaves;
+;;; AlienTouchIosLeafS bundles the reconciler, UIKit projection and registry, and native-service leaves.
+;;; Its single staged header is standalone, with no core header dependency.
 ;;; AlienTouchCoreLeafS bundles am_core_s_*, am_anim_s_*, am_layout_s_*, am_rec_s_*, am_reload_s_*
 ;;; (AMDP validation), am_vm_s_* (am_vm.c) and the am_codec.c AMEV admission and byte-grammar leaves
 ;;; (am_codec_s_*).
@@ -119,7 +120,8 @@
        1)
       (t
        (let* ((out-dir "ext/touch/ios/build")
-              (rc1 (build-xcf alien-bin out-dir (list "lib/touch/am_ios_leaf_s.aln" "ext/touch/ios/am_uikit_leaf_s.aln")
+              (rc1 (build-xcf alien-bin out-dir (list "lib/touch/am_ios_leaf_s.aln" "ext/touch/ios/am_uikit_leaf_s.aln"
+                                                  "ext/touch/core/am_native_service.als" "ext/touch/ios/am_uikit_node_index.als")
                               "ext/touch/ios/am_ios_leaf_s.h" "am_ios_leaf_s" "AlienTouchIosLeafS")))
          (if (not (fx= rc1 0))
            rc1

@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch/unit/test_touch_bridges.aln -- Unit tests for lib/touch/runtime_mods/bridges.aln
 ;;; Verifies fail-closed validation, flat <=3-key JSON serialization compatibility with
-;;; am_native_service_val.h, and 120 Hz budget contracts for all 4 mobile pillar bridges.
+;;; the native-service leaf, and 120 Hz budget contracts for all 4 mobile pillar bridges.
 
 (import str :as s)
 (import touch.bridges :as br)

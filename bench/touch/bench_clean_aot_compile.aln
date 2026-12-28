@@ -1642,13 +1642,17 @@
           (rec-o (cat work-dir "/am_reconcile_leaf_s_ios_arm64.o"))
           (vm-o (cat work-dir "/am_vm_leaf_s_ios_arm64.o"))
           (codec-o (cat work-dir "/am_codec_leaf_s_ios_arm64.o"))
-          (uk-o (cat work-dir "/am_uikit_leaf_s_ios_arm64.o")))
+          (uk-o (cat work-dir "/am_uikit_leaf_s_ios_arm64.o"))
+          (node-o (cat work-dir "/am_uikit_node_index_ios_arm64.o"))
+          (nsv-o (cat work-dir "/am_native_service_ios_arm64.o")))
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o)
                  "alien-s am_ios_leaf_s ios arm64")
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" "aarch64-apple-ios" "--minos"
                        "17.0" "-O2" "--verify-ir" "--file" "ext/touch/ios/am_uikit_leaf_s.aln" "--out-obj" uk-o)
                  "alien-s am_uikit_leaf_s ios arm64")
+      (must-exec (ios-scalar-leaf "ext/touch/ios/am_uikit_node_index.als" node-o) "alien-s UIKit registry ios arm64")
+      (must-exec (ios-scalar-leaf "ext/touch/core/am_native_service.als" nsv-o) "alien-s native service ios arm64")
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "lib/touch/am_core_leaf_s.aln" "--out-obj" core-o)
                  "alien-s am_core_leaf_s ios arm64")
@@ -1672,13 +1676,18 @@
                  "alien-s am_codec_leaf_s ios arm64")
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_dbg.a")
         d-dbg "c_" (len (core-ios-uikit-dbg-srcs))
-        (list (cat d-dbg "/AMUIKitHost.o") (cat d-dbg "/main.o") leaf-o uk-o core-o aot-o an-o layout-o rec-o
+        (list (cat d-dbg "/AMUIKitHost.o") (cat d-dbg "/main.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
           rl-o delta-o codec-o vm-o))
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_rel.a")
         d-rel "c_" (len (core-ios-uikit-aot-srcs))
-        (list (cat d-rel "/AMUIKitHost.o") (cat d-rel "/main.o") leaf-o uk-o core-o aot-o an-o layout-o rec-o
+        (list (cat d-rel "/AMUIKitHost.o") (cat d-rel "/main.o") leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o
           codec-o)))
     0))
+
+;; Compile an integer-only leaf for a device link.
+(def- ios-scalar-leaf ((src str) (obj str)) -> (list str)
+  (list "build/alien" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0" "-O2" "--verify-ir"
+        "--file" src "--out-obj" obj))
 
 ;; Common iOS UIKit link frameworks.
 (def- ios-frameworks () -> (list str)
@@ -1710,12 +1719,14 @@
          (rl-o (cat d "/am_core_reload_leaf_s.o"))
          (delta-o (cat d "/am_reload_leaf_s.o"))
          (uk-o (cat d "/am_uikit_leaf_s.o"))
+         (node-o (cat d "/am_uikit_node_index.o"))
+         (nsv-o (cat d "/am_native_service.o"))
          (an-o (cat d "/am_anim_leaf_s.o"))
          (vm-o (cat d "/am_vm_leaf_s.o"))
          (layout-o (cat d "/am_layout_leaf_s.o"))
          (rec-o (cat d "/am_reconcile_leaf_s.o"))
          (codec-o (cat d "/am_codec_leaf_s.o"))
-         (rel-leaf-objs (list leaf-o uk-o core-o aot-o an-o layout-o rec-o codec-o))
+         (rel-leaf-objs (list leaf-o uk-o node-o nsv-o core-o aot-o an-o layout-o rec-o codec-o))
          (dbg-leaf-objs (append rel-leaf-objs (list rl-o delta-o vm-o)))
          (leaf-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                          "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o))
@@ -1736,7 +1747,9 @@
          (vm-cmd (kernel-cmd "aarch64-apple-ios" "vm" vm-o))
          (codec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                           "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o))
-         (rel-cmds (list leaf-cmd uk-cmd core-cmd aot-cmd an-cmd layout-cmd rec-cmd codec-cmd))
+         (rel-cmds (list leaf-cmd uk-cmd (ios-scalar-leaf "ext/touch/ios/am_uikit_node_index.als" node-o)
+                         (ios-scalar-leaf "ext/touch/core/am_native_service.als" nsv-o)
+                         core-cmd aot-cmd an-cmd layout-cmd rec-cmd codec-cmd))
          (dbg-cmds (append rel-cmds (list rl-cmd delta-cmd vm-cmd)))
          (c-file (cat d "/fs_app.c"))
          (b-arm-o1 (cat d "/fs_arm_o1"))

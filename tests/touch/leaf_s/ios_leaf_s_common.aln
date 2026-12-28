@@ -4,7 +4,7 @@
   (import str :as s)
   (import ios_uikit_leaf_s_fixtures_b :as ufxb)
   (export find-root-up find-tool expected-leaf-names leaf-set ios-targets host-target probe-san ensure-core-leaves
-          mock-host-srcs prefix-paths c-span c-fn-body proto-lines leaf-targets audit-targets leaf-mutant-loop
+          mock-host-srcs prefix-paths c-span c-fn-body proto-lines leaf-targets audit-targets leaf-mutant-loop leaf-mutant-loop-with
           check-elf-hi-bit-reject receipt-loop)
 
   ;; Walk upward from `dir` looking for `lib/touch/am_ios_leaf_s.aln`.
@@ -42,7 +42,7 @@
   (def- cstr-at ((bs str) (off i64) (lim i64)) -> str
     (if (or (fx< off 0) (fx>= off lim)) "" (sub bs off (cstr-end bs off lim))))
 
-  ;; Return the canonical list of all 29 expected `am_ios_s_*` Typed Alien-S leaf symbol names.
+  ;; Return the canonical list of all 28 expected `am_ios_s_*` Typed Alien-S leaf symbol names.
   (def expected-leaf-names () -> (list str)
     (list "am_ios_s_index_get" "am_ios_s_index_op" "am_ios_s_index_rehash" "am_ios_s_grow_cap"
           "am_ios_s_pending_rm" "am_ios_s_pending_op" "am_ios_s_node_find" "am_ios_s_tree_walk" "am_ios_s_tree_publish" "am_ios_s_pass2_op"
@@ -50,8 +50,7 @@
           "am_ios_s_node_life" "am_ios_s_children_op" "am_ios_s_node_op" "am_ios_s_sat_add"
           "am_ios_s_validate_lazy" "am_ios_s_pass1_prop" "am_ios_s_pass1_scroll" "am_ios_s_check_present"
           "am_ios_s_validate_misc" "am_ios_s_ammq_op" "am_ios_s_utf8_ok" "am_ios_s_valid_uri"
-          "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op" "am_ios_s_present" "am_ios_s_modal_tag"
-          "am_ios_s_nsv_str"))
+          "am_ios_s_dl_op" "am_ios_s_amev_write" "am_ios_s_event_op" "am_ios_s_present" "am_ios_s_modal_tag"))
 
   ;; Build once per target family. Each object consumes a persistent copy, with no fixnum-width leaf limit.
   (def leaf-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
@@ -331,16 +330,17 @@
        (proto-lines (cdr xs) (cons (car xs) acc)))
       (t (proto-lines (cdr xs) acc))))
 
-  ;; Build and check the exact hidden symbol set and declarations on every target. Only UIKit needs FP/SIMD.
+  ;; Build and check the exact hidden symbol set and declarations on every target.
   (def leaf-targets ((alien str) (src str) (wd str) (xs (list (vec any))) (names (map str bool)) (ui bool))
     -> i64 (!io !fs-ro !exec)
     (if (null xs) 0
       (let* ((sp (car xs)) (tgt (at sp 0))
-             (stem (if ui "am_uikit_leaf_s_" "am_ios_leaf_s_"))
+             (stem (cond ((s/ends-with src "am_uikit_node_index.als") "am_uikit_node_index_")
+                         (ui "am_uikit_leaf_s_") (t "am_ios_leaf_s_")))
              (obj (sh/path-join wd (cat stem tgt ".o")))
              (hdr (sh/path-join wd (cat stem tgt ".h")))
              (ref (sh/path-join wd (cat stem "x86-64-linux.h")))
-             (extra (if ui (cons "--allow-fp-simd" (at sp 1)) (at sp 1)))
+             (extra (if (and ui (s/ends-with src ".aln")) (cons "--allow-fp-simd" (at sp 1)) (at sp 1)))
              (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
                           (append extra (list "--emit-header" hdr "--file" src "--out-obj" obj))))
              (rc (sh/exec-cmd cmd ""))
@@ -369,7 +369,7 @@
   ;; Rewrite `old` (exactly once in src) to `new`, rebuild the host leaf and relink the prebuilt parity driver object:
   ;; returns 0 when mutant-killed-p accepts the raw sys-exec result for the spec's check id, -1 when it survives or
   ;; misbuilds. The child runs via raw sys-exec (never sh/exec-cmd) so signal deaths stay negative.
-  (def- leaf-mutant-one ((alien str) (cc str) (wd str) (src str) (drv-o str) (sp (vec str)) (ui bool) (i i64)) -> i64
+  (def- leaf-mutant-one ((alien str) (cc str) (wd str) (src str) (drv-o str) (extra (list str)) (sp (vec str)) (ui bool) (i i64)) -> i64
     (!io !fs !exec)
     (let* ((old (at sp 2))
            (id (or (s/parse-pos-int (at sp 1)) -1))
@@ -385,7 +385,7 @@
                                       (append (if ui (list "--allow-fp-simd") nil)
                                               (list "--file" m-aln "--out-obj" m-o))) "")
                  (list 1 "" "mutation site not unique or bad check id")))
-           (rl (if (fx= (at rb 0) 0) (sh/exec-cmd (list cc drv-o m-o "-lm" "-o" m-x) "") (list 1 "" "")))
+           (rl (if (fx= (at rb 0) 0) (sh/exec-cmd (append (list cc drv-o m-o) (append extra (list "-lm" "-o" m-x))) "") (list 1 "" "")))
            (rr (if (fx= (at rl 0) 0)
                  (ufxb/mutant-run-raw (list m-x))
                  (list 0 "[PASS] uikit_leaf_s parity" "")))
@@ -404,13 +404,17 @@
                                (at rr 1) ", stderr " err ")\n" (at rb 2) (at rl 2)))
                -1))))
 
-  ;; Run every mutant spec from index `i`; returns the number of surviving (or unbuildable) mutants.
+  ;; Run every mutant with its unmodified link dependencies.
+  (def leaf-mutant-loop-with ((alien str) (cc str) (wd str) (src str) (drv-o str) (extra (list str))
+                              (xs (list (vec str))) (ui bool) (i i64) (bad i64)) -> i64 (!io !fs !exec)
+    (if (null xs) bad
+      (leaf-mutant-loop-with alien cc wd src drv-o extra (cdr xs) ui (fx+ i 1)
+                            (fx+ bad (if (fx< (leaf-mutant-one alien cc wd src drv-o extra (car xs) ui i) 0) 1 0)))))
+
+  ;; Run a mutation family without additional object dependencies.
   (def leaf-mutant-loop ((alien str) (cc str) (wd str) (src str) (drv-o str) (xs (list (vec str))) (ui bool)
                           (i i64) (bad i64)) -> i64 (!io !fs !exec)
-    (if (null xs)
-      bad
-      (leaf-mutant-loop alien cc wd src drv-o (cdr xs) ui (fx+ i 1)
-                        (fx+ bad (if (fx< (leaf-mutant-one alien cc wd src drv-o (car xs) ui i) 0) 1 0)))))
+    (leaf-mutant-loop-with alien cc wd src drv-o nil xs ui i bad))
 
   ;; Span of `text` from the first `head` up to the next `tail` after it ("" if either is absent).
   (def c-span ((text str) (head str) (tail str)) -> str

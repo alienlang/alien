@@ -80,7 +80,7 @@ typedef void (*AmTFn)(void);
 #ifdef AM_TEST_WITH_IOS
 #include "am_ios_reconciler.h"
 #include "AMUIKitMockRuntime.h"
-#include "am_native_service_val.h"
+#include "am_ios_leaf_s.h"
 #endif
 
 M(AmEvRec, arg0, 16, i64) M(AmEvRec, arg3_u, 44, u32) M(AmEvRec, aux_seq, 52, u32) M(AmEvRec, str, 56, const u8 *)

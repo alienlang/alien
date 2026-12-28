@@ -249,6 +249,16 @@
                   "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" o))
           o))))
 
+  ;; Compile the native service wire leaf once per scratch dir.
+  (def- nsv-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
+    (let ((o (cat dir "/am_native_service.o")))
+      (if (sh/file-p o) o
+        (progn
+          (run "Compile native service Typed Alien-S leaf"
+            (list "build/alien" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
+                  "--file" "ext/touch/core/am_native_service.als" "--out-obj" o))
+          o))))
+
   ;; Compile the mock UIKit leaf once per scratch dir. It stays out of the app leaves, so no app link gets it.
   (def- mock-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
     (let ((o (cat dir "/am_mock_leaf_s.o")))
@@ -262,7 +272,7 @@
   ;; Return iOS reconciler + mock runtime + Typed Alien-S leaf objects for host C11 links.
   (def ios-adapter ((dir str)) -> (list str) (!io !exec !fs-ro)
     (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c" (ios-leaf-obj dir)
-          (mock-leaf-obj dir)))
+          (mock-leaf-obj dir) (nsv-leaf-obj dir)))
 
   ;; Resolve `path` through `readlink -f`; fall back to the input when readlink
   ;; is unavailable or fails. Ensures parent-dir($JAVA_HOME derivation) lands

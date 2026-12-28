@@ -36,9 +36,10 @@
         (root (cond ((equal name "am_mock_leaf_s") "ext/touch/ios/")
                     ((member name (list "am_layout_leaf_s" "am_reload_leaf_s" "am_reconcile_leaf_s" "am_vm_leaf_s"
                                         "am_codec_leaf_s")) "ext/touch/core/")
+                    ((equal name "am_native_service") "ext/touch/core/")
                     (t "lib/touch/"))))
     (run (list "./build/alien" "--alien-s" "--hidden" "--target" target opt "--verify-ir"
-               "--file" (cat root name ".aln") "--out-obj" obj))
+               "--file" (cat root name (if (equal name "am_native_service") ".als" ".aln")) "--out-obj" obj))
     obj))
 
 ;; Bind the existing single-app accessor to the browser vtable, not the counter fixture.
@@ -54,7 +55,7 @@
                          "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c" "ext/touch/core/am_reconcile.c"
                          "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" "ext/touch/ios/am_ios_reconciler.c"
                          "ext/touch/ios/AMUIKitMockRuntime.c" (leaf dir target opt "am_ios_leaf_s")
-                         (leaf dir target opt "am_mock_leaf_s")
+                         (leaf dir target opt "am_mock_leaf_s") (leaf dir target opt "am_native_service")
                          (leaf dir target opt "am_core_leaf_s") (leaf dir target opt "am_core_aot_leaf_s")
                          (leaf dir target opt "am_layout_leaf_s") (leaf dir target opt "am_reconcile_leaf_s")
                          (leaf dir target opt "am_codec_leaf_s")))))

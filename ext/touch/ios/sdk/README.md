@@ -31,7 +31,8 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
      `-Os --file ext/touch/core/am_reload_leaf_s.aln --out-obj /tmp/am_reload_leaf_s.o`.
    - `am_uikit_leaf_s.o` for the UIKit host and SDK measurements. Use the same target and flags as above, adding
      `--allow-fp-simd` and using `--file ext/touch/ios/am_uikit_leaf_s.aln --out-obj /tmp/am_uikit_leaf_s.o`.
-     Keep `am_ios_leaf_s.h` in sync with both iOS objects.
+   - `am_uikit_node_index.o` and `am_native_service.o`, from `ext/touch/ios/am_uikit_node_index.als` and
+     `ext/touch/core/am_native_service.als`. Both use the same integer flags as the reconciler leaf.
    - the C sources and headers under `ext/touch/core/`
    - one or both emitted `.ambc` files as Copy Bundle Resources
 3. Enable ARC, target iOS 17, and add `ext/touch/core` and `ext/touch/ios` to Header Search Paths.
@@ -60,7 +61,9 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 \
   /tmp/SimSmoke.o -lpthread -lm -o /tmp/sim_smoke
 ```
 
-The runner builds and signs both list-only apps in a fresh output directory. It requires a key window and accepted scroll turns from each app before taking screenshots. Each run owns its bundle IDs and removes only its apps. It shuts down the selected simulator only if it successfully booted it. The bounded worker logs to `simulator.log` and can finish cleanup after the launcher receives a normal interrupt. A forced kill of the worker itself can still leave its apps installed or the simulator booted.
+The runner builds and signs both list-only apps in a fresh output directory. The UIKit smoke links
+`sim_projection.aln`, which checks the actual UIKit registry, list windows, hit order, modal bodies,
+visibility and dev HUD before the smoke report can be written. It requires a key window and accepted scroll turns from each app before taking screenshots. Each run owns its bundle IDs and removes only its apps. It shuts down the selected simulator only if it successfully booted it. The bounded worker logs to `simulator.log` and can finish cleanup after the launcher receives a normal interrupt. A forced kill of the worker itself can still leave its apps installed or the simulator booted.
 
 UIKit `--bench-scroll` reports percentiles for synchronous batches of 100 offset requests (30 batches after 32 warmups), not frame times. `accepted_scroll_turns` counts committed frames during the requests. The SwiftUI smoke confirms observed scroll positions but does not time them. `cold` and `warm_module_cache` both recompile the SwiftUI source from scratch; only the SDK module cache is reused in the latter.
 

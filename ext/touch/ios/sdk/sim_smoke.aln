@@ -77,6 +77,9 @@
          (tag (if release "rel" "dbg"))
          (leaf-o (cat (Tools-out ctx) "/am_ios_leaf_s_" tag ".o"))
          (uikit-leaf-o (cat (Tools-out ctx) "/am_uikit_leaf_s_" tag ".o"))
+         (nsv-o (cat (Tools-out ctx) "/am_native_service_" tag ".o"))
+         (node-o (cat (Tools-out ctx) "/am_uikit_node_index_" tag ".o"))
+         (projection-o (cat (Tools-out ctx) "/sim_projection.o"))
          (core-leaf-o (cat (Tools-out ctx) "/am_core_leaf_s_" tag ".o"))
          (aot-leaf-o (cat (Tools-out ctx) "/am_core_aot_leaf_s_" tag ".o"))
          (anim-leaf-o (cat (Tools-out ctx) "/am_anim_leaf_s_" tag ".o"))
@@ -89,6 +92,16 @@
          (rec-o (cat (Tools-out ctx) "/am_ios_reconciler_" tag ".o"))
          (comb-o (cat (Tools-out ctx) "/am_ios_reconciler_combined_" tag ".o"))
          (alien (if (sh/file-p "build/alien") "build/alien" (need "alien")))
+         (as-prefix (list alien "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0" "-O2" "--verify-ir"))
+         (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
+                       (append as-prefix (list "--file" "ext/touch/core/am_native_service.als" "--out-obj" nsv-o)))))
+         (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
+                       (append as-prefix (list "--file" "ext/touch/ios/am_uikit_node_index.als" "--out-obj" node-o)))))
+         (_ (if release nil
+              (checked (timed-command (Tools-timeout-bin ctx) "60"
+                         (list alien "--no-macro-cache" "--lib" "--strict-types" "--strict-c-abi" "--caps" "ffi"
+                               "--target" "aarch64-apple-ios-sim" "--minos" "17.0" "--lib-dir" "lib"
+                               "--file" "ext/touch/ios/sdk/sim_projection.aln" "--out-obj" projection-o)))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
                              "-O2" "--verify-ir" "--file" "lib/touch/am_ios_leaf_s.aln" "--out-obj" leaf-o))))
@@ -147,8 +160,8 @@
                       (if release nil (list "ext/touch/core/am_reload.c" rl-leaf-o delta-o))
                       (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
                             core-leaf-o aot-leaf-o anim-leaf-o layout-leaf-o rec-leaf-o codec-leaf-o vm-leaf-o
-                            comb-o uikit-leaf-o
-                              "ext/touch/ios/AMUIKitHost.m"
+                            comb-o uikit-leaf-o nsv-o node-o
+                            "ext/touch/ios/AMUIKitHost.m"
                             "ext/touch/ios/sdk/main.m"))))
     (checked (timed-command (Tools-timeout-bin ctx) "180"
       (append (compiler-env ctx)
@@ -157,7 +170,7 @@
               "-framework" "UIKit" "-framework" "Foundation" "-framework" "QuartzCore" "-framework" "CoreGraphics"
               "-o" bin)
         src (if release (list "-DALIEN_TOUCH_RELEASE")
-              (list "-DALIEN_TOUCH_SIM_SMOKE" "ext/touch/ios/sdk/SimProjectionChecks.m")))))))
+              (list "-DALIEN_TOUCH_SIM_SMOKE" projection-o)))))))
 
 ;; Stamp a unique app identity before signing; never modify checked-in plists.
 (def- sign-app ((ctx Tools) (dir str) (plist str) (executable str) (id str)) -> str (!exec !fs-ro)

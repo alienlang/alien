@@ -761,21 +761,6 @@
           (vec "tf_route return key enum" "280" "(return (bit-or 1 (shl e 16)))" "(return (bit-or 1 (shl e 17)))")
           (vec "tf_route enum selector" "280" "(call-leaf am_uikit_s_ui_enum (- p 28) x)"
                "(call-leaf am_uikit_s_ui_enum (- p 27) x)")
-          (vec "node_index hash multiplier" "290" "(* k1 2146121005)" "(* k1 2146121004)")
-          (vec "node_index hash fold" "290" "(bit-xor k2 (shr k2 15))" "(bit-xor k2 (shr k2 14))")
-          (vec "node_index probe stops at an empty bucket" "290" "(if (or (= k 0) (= k key)) (return i))"
-               "(if (= k key) (return i))")
-          (vec "node_index shift home test" "290" "(< (bit-and (- hole h) mask) (bit-and (- i h) mask))"
-               "(> (bit-and (- hole h) mask) (bit-and (- i h) mask))")
-          (vec "node_index chain end clears the hole" "290" "(ptr-put-u32! e (shl hole 2) 0)"
-               "(ptr-put-u32! e (shl hole 2) 1)")
-          (vec "node_index shift moves the key" "290" "(ptr-put-u32! e (shl hole 2) k)"
-               "(ptr-put-u32! e (shl hole 2) 0)")
-          (vec "node_index probe op" "290" "(and (= op 0) (>= a 1)" "(and (= op 2) (>= a 1)")
-          (vec "node_index power-of-2 cap" "291" "(< cap 1) (> cap 2147483648) (!= (bit-and cap (- cap 1)) 0)"
-               "(< cap 1) (> cap 2147483648)")
-          (vec "node_index key range" "291" "(<= a 4294967295)" "(<= a 4294967296)")
-          (vec "node_index hole range" "291" "(< a cap)" "(<= a cap)")
           (vec "tint_step tinted node keeps its colors" "293" "((= (bit-and nf 3) 3) (return 8))"
                "((= (bit-and nf 3) 3) (return 0))")
           (vec "tint_step restore stops at a button kind" "293" "(bit-or 4 (bit-and nf 8))" "(bit-or 4 0)")
