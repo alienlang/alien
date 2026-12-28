@@ -2061,7 +2061,7 @@
   (def- run-ctrl-proof-check ((ctx RunCtx) (lp-dir str) (cpath str) (qthms (list str)) (lbl str)) -> (values bool str) (!fs-ro !exec !try)
     (let* ((slargs (strict-lean-args (MutantSuite-lean-args (RunCtx-suite ctx))))
            (res (sh/exec-timeout 300 (list (cons "LEAN_PATH" (cat lp-dir ":" (RunCtx-base ctx))))
-                  (append (list (RunCtx-lean ctx)) (append slargs (list "-DElab.async=false" cpath))) ""))
+                  (append (list (RunCtx-lean ctx)) (append slargs (list cpath))) ""))
            (out (cat (at res 1) (at res 2))))
       (if (and (fx= (at res 0) 0) (not (ctrl-has-sorry-or-warn? out))
                (or (null qthms) (check-refute-axioms-ok? out qthms)))
@@ -2145,8 +2145,7 @@
   (def- effective-jobs ((j0 i64)) -> i64 (!fs-ro !exec)
     (let* ((nc (sh/nproc)) (cap (cond ((fx<= nc 0) 1) ((fx< nc 16) nc) (t 16)))) (cond ((fx< j0 1) 1) ((fx> j0 cap) cap) (t j0))))
   ;; Append `--threads=1` when dispatching >1 concurrent Lean processes so total Lean worker threads stay <= `effective-jobs` (last flag wins).
-  ;; One thread gains nothing from async elaboration, which keeps the state of every open proof: on the ELF proof 15 GB, not 2.4 GB.
-  (def- lean-par-args ((slargs (list str)) (jw i64)) -> (list str) (if (fx> jw 1) (append slargs (list "--threads=1" "-DElab.async=false")) slargs))
+  (def- lean-par-args ((slargs (list str)) (jw i64)) -> (list str) (if (fx> jw 1) (append slargs (list "--threads=1")) slargs))
   ;; Build isolated parallel JobSpecs for control oracles (`Oracle.lean` + `#print axioms`) and refutation relevance (`Refute.lean` + ThmSpans).
   (def- build-ctrl-oracle-jobs ((ctx RunCtx) (jw i64) (odir str) (rdirs (map str str)) (ms (list MutantSpec)) (idx i64)
                                 (ojobs (list any)) (ometa (list (list str))) (rjobs (list any)) (rids (list str))
