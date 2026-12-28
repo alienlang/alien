@@ -1631,6 +1631,59 @@
           (let ((m (cmap (list (cons (iv 1) (iv 1)) (cons (tv "cccc") (iv 3))))))
             (match (c/cbor-map-get m (tv "cccc")) ((res/Some v) (c/cbor-equal? v (iv 3))) (_ nil)))))))
 
+;; True when encoding v under every byte cap up to its wire length fails with max-bytes below it and is exact at it.
+(def- caps-exact? ((v c/CborVal) (wire str) (cap i64)) -> bool
+  (or (fx> cap (len wire))
+      (and (match (c/cbor-encode-opts v (opts 64 1000 cap t))
+             ((res/Ok b) (and (fx= cap (len wire)) (equal b wire)))
+             ((res/Err e) (and (fx< cap (len wire)) (contains? e "max-bytes"))))
+           (caps-exact? v wire (fx+ cap 1)))))
+
+;; Applies caps-exact? to every value against its own canonical encoding.
+(def- all-caps-exact? ((vs (list c/CborVal))) -> bool
+  (or (null vs) (and (caps-exact? (car vs) (hx (enc-hex (car vs))) 0) (all-caps-exact? (cdr vs)))))
+
+;; True when the encoder rejects x, alone and as the only child of an array and of a tag, as a malformed record.
+(def- (rejects-record? a) ((x a)) -> bool
+  (and (err-has? (c/cbor-encode x) "invalid CBOR value shape") (equal (c/cbor-kind x) 'invalid)
+       (err-has? (c/cbor-encode (vec (raw-tag (arr nil)) 'cbor-record (list x) 1 10 2)) "invalid CBOR value shape")
+       (err-has? (c/cbor-encode (vec (raw-tag (val (c/cbor-tag 1 (iv 0)))) 'cbor-record 0 1 x 10 2)) "")))
+
+;; The encoder reads raw records once: limits stay exact, and unknown tags, arities and field types never raise.
+(def- t-single-pass-encode ((tl Tally)) -> Tally
+  (let* ((es (list (kv (iv 0) (iv 0)) (kv (iv 24) (iv 1)) (kv (iv 4294967296) (iv 2)) (kv (iv -1) (iv 3))
+                   (kv (iv -4294967297) (iv 4)) (kv (bstr "") (iv 5)) (kv (bstr "a") (iv 6)) (kv (tv "") (iv 7))
+                   (kv (tv "b") (iv 8)) (kv (tv "aa") (iv 9)) (kv (c/cbor-bool t) (fv -0.0))))
+         (want "ab00001818011b00000001000000000220033b0000000100000000044005416106600761620862616109f5f98000")
+         (values1 (list (iv 0) (iv 24) (iv -4294967297) (bstr "abc") (tv "abc") (fv 1.5) (fv 1.1) (simple 5) (simple 255) (c/cbor-null)
+                        (c/cbor-undefined) (c/cbor-bool nil) (val (c/cbor-tag 1 (iv 0))) (arr (list (iv 1) (tv "a"))) (cmap es)))
+         (big 1152921504606846976))
+    (->> tl
+      (ck-enc "ascending keys of every scalar major type" (cmap es) want)
+      (ck-enc "descending keys give the same bytes" (cmap (reverse es)) want)
+      (ck-enc-err "invalid UTF-8 key after an integer key" (cmap (list (kv (iv 1) (iv 0)) (kv (tv (hx "ff")) (iv 1)))) "UTF-8")
+      (ck "byte cap is exact for scalars and small containers" (all-caps-exact? values1))
+      (ck "item cap counts every key and value"
+          (and (ok? (c/cbor-encode-opts (cmap es) (opts 64 23 1000 t)))
+               (err-has? (c/cbor-encode-opts (cmap es) (opts 64 22 1000 t)) "max-items")))
+      (ck "unknown tags are rejected at every record arity"
+          (and (rejects-record? (vec 5 'cbor-record)) (rejects-record? (vec 5 'cbor-record "x"))
+               (rejects-record? (vec 'foo 'cbor-record 1 2)) (rejects-record? (vec "t" 'cbor-record nil 0 1 1))
+               (rejects-record? (vec 5 'cbor-record 0 1 2 1 1)) (rejects-record? (vec 5 'cbor-record "" 1 2 3 4 5))))
+      (ck "known tags are rejected at a wrong arity"
+          (and (rejects-record? (vec (raw-tag (iv 1)) 'cbor-record 1)) (rejects-record? (vec (raw-tag (tv "x")) 'cbor-record "x" 1))
+               (rejects-record? (vec (raw-tag (arr nil)) 'cbor-record)) (rejects-record? (vec (raw-tag (fv 1.0)) 'cbor-record 1.0))
+               (rejects-record? (vec (raw-tag (c/cbor-null)) 'cbor-record 0 1 2 3))))
+      (ck "wrong field types and out-of-range fields are rejected"
+          (and (rejects-record? (vec (raw-tag (iv 1)) 'cbor-record 0 big)) (rejects-record? (vec (raw-tag (iv 1)) 'cbor-record -1 0))
+               (rejects-record? (vec (raw-tag (iv 1)) 'cbor-record "x" 0)) (rejects-record? (vec (raw-tag (tv "x")) 'cbor-record 7))
+               (rejects-record? (vec (raw-tag (fv 1.0)) 'cbor-record 1 0)) (rejects-record? (vec (raw-tag (fv 1.0)) 'cbor-record 1.0 5))
+               (rejects-record? (vec (raw-tag (simple 5)) 'cbor-record 25)) (rejects-record? (vec (raw-tag (c/cbor-bool t)) 'cbor-record 1))
+               (rejects-record? (vec (raw-tag (arr nil)) 'cbor-record nil big 1 1)) (rejects-record? (vec (raw-tag (arr nil)) 'cbor-record 7 1 1 1))
+               (rejects-record? (vec (raw-tag (val (c/cbor-tag 1 (iv 0)))) 'cbor-record 0 1 "x" 2 2))))
+      (ck "non-record values are rejected"
+          (and (rejects-record? 7) (rejects-record? "x") (rejects-record? (list 1 2)) (rejects-record? (vec 1 2 3 4)))))))
+
 ;; Runs the complete cbor suite and returns ALL_TESTS_PASSED or raises with the failing checks.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1658,7 +1711,8 @@
               (t-tape-skip-bounds)
               (t-checked-scalar-regressions)
               (t-wire-tape-regressions)
-              (t-fast-path-regressions))))
+              (t-fast-path-regressions)
+              (t-single-pass-encode))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "cbor_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
