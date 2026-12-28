@@ -1,0 +1,7 @@
+;;; bench/db_mobile/probes/strfromd.aln -- Calls strfromd, which not every C library has. The benchmark runners link it to find out
+;;; whether they can build the SQLite reference.
+
+(extern-c c-strfromd "strfromd" ((chars c-ptr) (n u64) (fmt c-str) (v f64)) -> i32)
+
+;; 0 if the function counts the four characters of the number.
+(def main () -> i64 !ffi (if (fx= (c-strfromd 0 0 "%.2f" 1.5) 4) 0 1))

@@ -6,96 +6,25 @@
 (module ref_build
   (import sh :as sh)
   (import str :as s)
+  (import c_abi :only (abi-mismatch links-p))
   (import dbm_bench_kit :only (must-exec-argv))
   (import ref_abi :only (abi-facts))
-  (export build-ref json-keys-p check-ref-host ref-strfromd-p)
+  (export build-ref json-keys-p check-ref-host ref-strfromd-p ref-sqlite-p)
 
   ;; ---- What the Alien code assumes about C ----
 
-  ;; One static assertion for every fact.
-  (def- assertions ((facts (list str))) -> str
-    (string-join (each-str (lambda ((f str)) -> str (cat "_Static_assert(" f ", \"" f "\");\n")) facts) ""))
-  (def- each-str ((f (fn (str) str)) (xs (list str))) -> (list str)
-    (if (null xs) nil (cons (f (car xs)) (each-str f (cdr xs)))))
+  ;; What the pointer parameters of these drivers point to, next to the names that all drivers share.
+  (def- pointer-names () -> (list (pair str str))
+    '(("text" . "const char *") ("hash" . "int64_t *") ("total" . "uint64_t *") ("lats" . "int64_t *") ("pks" . "const int64_t *")
+      ("out-pks" . "int64_t *") ("lanes" . "const float *") ("lanes2" . "const float *") ("out-lanes" . "float *")
+      ("tmp" . "double *") ("state" . "uint32_t *")))
 
-  ;; The C type that the name of a c-ptr parameter stands for. A slice that a leaf only reads is named in- and one it
-  ;; writes into-, as r2_build.aln names them.
-  (def- ptr-type ((name str)) -> str
-    (cond
-      ((s/starts-with name "in-") "const uint8_t *")
-      ((s/starts-with name "into-") "uint8_t *")
-      (t (or (cdr (or (assoc name '(("sq" . "sqlite3 *") ("out-sq" . "sqlite3 **") ("stmt" . "sqlite3_stmt *")
-                                    ("stmt2" . "sqlite3_stmt *") ("out-st" . "sqlite3_stmt **")
-                                    ("vfs" . "const char *") ("tail" . "const char **") ("err" . "char **")
-                                    ("arg" . "void *") ("cb" . "int (*)(void *, int, char **, char **)")
-                                    ("block" . "void *") ("dtor" . "void (*)(void *)") ("chars" . "char *") ("text" . "const char *")
-                                    ("hash" . "int64_t *") ("total" . "uint64_t *") ("name" . "const char *") ("lats" . "int64_t *")
-                                    ("pks" . "const int64_t *") ("out-pks" . "int64_t *")
-                                    ("sql" . "const char *") ("ts" . "struct timespec *") ("lanes" . "const float *") ("lanes2" . "const float *")
-                                    ("out-lanes" . "float *") ("tmp" . "double *") ("state" . "uint32_t *")))
-                      '(nil . nil)))
-             (error (cat "ref_build: no C type for pointer parameter " name))))))
-
-  ;; C spelling of type ty of parameter name of function sym. sqlite3_int64 is long long, which C keeps apart from
-  ;; int64_t.
-  (def- c-type ((sym str) (name str) (ty any)) -> str
-    (cond
-      ((eq ty 'c-ptr) (ptr-type name))
-      ((eq ty 'c-str) "const char *")
-      ((eq ty 'f64) "double")
-      ((eq ty 'void) "void")
-      ((eq ty 'i32) "int32_t")
-      ((eq ty 'u32) "uint32_t")
-      ((eq ty 'i64) (if (s/starts-with sym "sqlite3_") "sqlite3_int64" "int64_t"))
-      ((eq ty 'u64) (if (s/starts-with sym "sqlite3_") "sqlite3_uint64" "uint64_t"))
-      (t (error (cat "ref_build: no C type for " (str ty))))))
-
-  ;; C type of what function sym returns.
-  (def- return-type ((sym str) (ty any)) -> str
-    (cond
-      ((not (eq ty 'c-ptr)) (c-type sym "" ty))
-      ((or (equal sym "sqlite3_errmsg") (equal sym "sqlite3_libversion")) "const char *")
-      ((equal sym "getenv") "char *")
-      (t "void *")))
-
-  (def- param-types ((sym str) (ps (list any))) -> (list str)
-    (if (null ps) nil (cons (c-type sym (str (car (car ps))) (cadr (car ps))) (param-types sym (cdr ps)))))
-
-  ;; The function a fault wrapper stands in for, where sym names one, and sym itself otherwise.
-  (def- wrapped ((sym str)) -> str
-    (cond
-      ((s/starts-with sym "__real_") (sub sym 7 (len sym)))
-      ((s/starts-with sym "ref_fault_") (sub sym 10 (len sym)))
-      (t sym)))
-
-  ;; Declaration d as a C prototype, whether it imports a function, (extern-c name "sym" params -> ret), or exports
-  ;; a fault wrapper for one. C rejects a second declaration whose types are not exactly those of the first one,
-  ;; whatever could be converted in a call.
-  (def- prototype ((d any)) -> str
-    (let* ((exported (eq (car d) 'export-c)) (sym (wrapped (nth (if exported 1 2) d)))
-           (ps (nth 3 d)))
-      (cat (return-type sym (nth 5 d)) " " sym "(" (if (null ps) "void" (string-join (param-types sym ps) ", ")) ");\n")))
-
-  ;; Prototypes for all C functions that the forms declare, inside a module or not.
-  (def- prototypes ((forms (list any)) (acc (list str))) -> (list str)
-    (cond
-      ((null forms) (reverse acc))
-      ((not (pairp (car forms))) (prototypes (cdr forms) acc))
-      ((eq (car (car forms)) 'module) (prototypes (append (cddr (car forms)) (cdr forms)) acc))
-      ((or (eq (car (car forms)) 'extern-c) (eq (car (car forms)) 'export-c)) (prototypes (cdr forms) (cons (prototype (car forms)) acc)))
-      (t (prototypes (cdr forms) acc))))
-
-  ;; Check source name of this directory against head, which includes the headers and the C loops it calls.
-  (def- check-abi ((root str) (cc str) (wd str) (name str) (head str)) -> str (!io !fs-ro !exec)
-    (let* ((src (read-file (sh/path-join root (cat "bench/db_mobile/" name ".aln"))))
-           (decls (prototypes (parse-lisp src) nil))
-           (text (cat head "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <time.h>\n" (assertions (abi-facts))
-                      (string-join (or decls (error "ref_build: no C declarations to check")) "")))
-           (r (sh/exec-cmd (list cc "-std=c11" "-D_DEFAULT_SOURCE" "-D__STDC_WANT_IEC_60559_BFP_EXT__"
-                                 "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-fsyntax-only" "-I" wd
-                                 "-I" (sh/path-join root "bench/db_mobile") "-x" "c" "-")
-                           text)))
-      (if (fx= (at r 0) 0) name (error (cat name ".aln does not match the C headers: " (at r 2) (at r 1))))))
+  ;; Check source name of this directory against files, the headers and the C loops it calls.
+  (def- check-abi ((root str) (cc str) (wd str) (name str) (files (list str))) -> str (!io !fs-ro !exec)
+    (let ((why (abi-mismatch cc (list wd (sh/path-join root "bench/db_mobile"))
+                             (append files (list "stdint.h" "stdio.h" "stdlib.h" "time.h"))
+                             (read-file (bench root (cat name ".aln"))) (abi-facts) (pointer-names))))
+      (if (equal why "") name (error (cat name ".aln does not match the C headers: " why)))))
 
   ;; ---- Compiling and linking ----
 
@@ -220,12 +149,13 @@
          (error (cat need "; this host reports " (if (equal libc "") "no glibc" libc))))
         (t t))))
 
-  ;; True iff compiler cc can link strfromd. A glibc version string alone doesn't prove that it can, so a runner
-  ;; asks here before the reference is compiled or timed, and skips the optional reference when the answer is no.
-  (def ref-strfromd-p ((cc str)) -> bool !exec
-    (fx= (at (sh/exec-cmd (list cc "-std=c11" "-D__STDC_WANT_IEC_60559_BFP_EXT__" "-x" "c" "-" "-o" "/dev/null" "-lm")
-                         (cat "#include <stdlib.h>\n"
-                              "int main(void){char b[64];return strfromd(b,64,\"%.3f\",1.5)<0;}\n")) 0) 0))
+  ;; True iff stdlib.h declares strfromd and compiler cc can link it. A glibc version string alone doesn't prove that it can, so a
+  ;; runner asks here before the reference is compiled or timed, and skips the optional reference when the answer is no.
+  (def ref-strfromd-p ((root str) (alien str) (wd str) (cc str)) -> bool (!io !fs-ro !exec)
+    (links-p root alien wd cc "strfromd" (list "stdlib.h") (list "-lm")))
+  ;; The same for sqlite3.h and libsqlite3.
+  (def ref-sqlite-p ((root str) (alien str) (wd str) (cc str)) -> bool (!io !fs-ro !exec)
+    (links-p root alien wd cc "sqlite" (list "sqlite3.h") (list "-lsqlite3")))
 
   ;; Build the reference benchmark prog, "fts" or "w7", in wd and return its path, having run its check program and
   ;; its fault test. The C loops keep the compiler flags of the program they came from, which for the vector scan
@@ -235,18 +165,18 @@
            (c-name (if fts "sqlite_fts5_bench" "bench_w7_sqlite_ref"))
            (cflags (if fts (list "-O2" "-std=c11") (list "-std=c11" "-O3" "-march=native")))
            (exe (sh/path-join wd c-name)) (faulty (sh/path-join wd (cat c-name "_faults")))
-           (head (cat "#include \"" c-name ".c\"\n#include \"ref_leaf_s.h\"\n"))
+           (loops (list (sh/abs-path (bench root (cat c-name ".c"))) "ref_leaf_s.h"))
            (leaves (list (sh/path-join wd "ref_leaf_s.o") (sh/path-join wd "r2_leaf_s.o")
                          (sh/path-join wd "w3_leaf_s.o") (sh/path-join wd (cat c-name ".o")))))
       (check-ref-host)
-      (if (ref-strfromd-p cc) t (error (cat cc " cannot link strfromd")))
+      (if (ref-strfromd-p root alien wd cc) t (error (cat cc " cannot link strfromd")))
       (compile-leaf root alien wd "ref_leaf_s" (list "--allow-fp-simd"))
       (compile-leaf root alien wd "r2_leaf_s" nil)
       (compile-leaf root alien wd "w3_leaf_s" (list "--emit-struct-defs"))
-      (check-abi root cc wd "ref_host" "#include <sqlite3.h>\n#include \"r2_leaf_s.h\"\n#include \"w3_leaf_s.h\"\n")
-      (check-abi root cc wd driver head)
-      (check-abi root cc wd check head)
-      (check-abi root cc wd "ref_faults" "#include <sqlite3.h>\n")
+      (check-abi root cc wd "ref_host" (list "sqlite3.h" "r2_leaf_s.h" "w3_leaf_s.h"))
+      (check-abi root cc wd driver loops)
+      (check-abi root cc wd check loops)
+      (check-abi root cc wd "ref_faults" (list "sqlite3.h"))
       (compile-program root alien wd driver)
       (compile-program root alien wd check)
       (must-exec-argv (list alien "--target" "x86-64-linux" "--strict-types" "--strict-c-abi" "-O2" "--lib"

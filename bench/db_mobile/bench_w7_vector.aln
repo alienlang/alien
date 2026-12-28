@@ -11,7 +11,7 @@
 (import db_mobile.vector :as vc)
 (import db_mobile.vector_seg :as vs)
 (import dbm_bench_kit :only (script-root))
-(import ref_build :only (build-ref json-keys-p check-ref-host ref-strfromd-p))
+(import ref_build :only (build-ref json-keys-p check-ref-host ref-strfromd-p ref-sqlite-p))
 
 ;; Declare CLI options for the W7 vector benchmark.
 (def- w7-options ()
@@ -356,14 +356,6 @@
              (e0 (string-find line "\"" s0)))
         (if (fx< e0 0) "" (sub line s0 e0))))))
 
-;; Probe whether libsqlite3-dev headers and linker library are available with cc inside wd.
-(def- probe-sqlite3-dev ((cc str) (wd str)) -> bool (!fs !exec !try)
-  (let ((pc (sh/path-join wd "probe_sq3.c"))
-        (pb (sh/path-join wd "probe_sq3")))
-    (if (not (sh/write-atomic pc "#include <sqlite3.h>\nint main(void){return sqlite3_libversion_number()>0?0:1;}\n" nil))
-      nil
-      (fx= (at (sh/exec-cmd (list cc pc "-lsqlite3" "-o" pb) "") 0) 0))))
-
 ;; The members of the reference report, in order, as the C program printed them.
 (def- ref-keys () -> (list str)
   (list "n_vectors" "dim" "metric" "ranking_key" "reopen_page_cache" "n_queries" "sqlite_insert_ms"
@@ -392,7 +384,8 @@
       (t
        (sh/with-temp-dir "dbm-w7-ref"
          (lambda (wd) -> str
-           (if (or (not (probe-sqlite3-dev cc wd)) (not (ref-strfromd-p cc)))
+           (if (not (and (ref-sqlite-p root (sh/path-join root "build/alien") wd cc)
+                         (ref-strfromd-p root (sh/path-join root "build/alien") wd cc)))
              (progn (print-err "[SKIP] sqlite3_c11_exact: cc cannot link libsqlite3 or strfromd") "null")
              (let* ((bin (build-ref root (sh/path-join root "build/alien") wd cc "w7"))
                     (j128 (sqlite-trial bin wd n 128 nq))

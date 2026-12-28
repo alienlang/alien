@@ -1,0 +1,14 @@
+;;; bench/db_mobile/c_facts.aln -- What Alien code can assume about the C headers it is linked against, as data. r2_abi.aln and
+;;; ref_abi.aln state their facts with it and c_decls.aln decides them, so no fact is written in C.
+
+(module c_facts
+  (export Fact FactSizeof FactOffsetof FactFieldSize FactFieldType FactConst)
+
+  ;; The size of a type, the offset, the size and the type of a member of a struct (a.b for one inside another), and the value
+  ;; of a macro or an enumerator. Types are named as in C.
+  (data Fact
+    (FactSizeof (type str) (bytes i64))
+    (FactOffsetof (type str) (member str) (bytes i64))
+    (FactFieldSize (type str) (member str) (bytes i64))
+    (FactFieldType (type str) (member str) (is str))
+    (FactConst (name str) (value i64))))

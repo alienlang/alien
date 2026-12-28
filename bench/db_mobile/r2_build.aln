@@ -4,6 +4,7 @@
 (module r2_build
   (import sh :as sh)
   (import str :as s)
+  (import c_abi :only (abi-mismatch))
   (import dbm_bench_kit :only (adm-leaf-argvs exec-chain))
   (import r2_abi :only (abi-facts loop-facts))
   (export find-cc build-common build-driver build-elf)
@@ -17,97 +18,24 @@
     (print-err (cat "[FAIL] " what ": " (at r 2) (at r 1)))
     nil)
 
-  ;; One static assertion for every fact.
-  (def- assertions ((facts (list str))) -> str
-    (string-join (each-str (lambda ((f str)) -> str (cat "_Static_assert(" f ", \"" f "\");\n")) facts) ""))
-  (def- each-str ((f (fn (str) str)) (xs (list str))) -> (list str)
-    (if (null xs) nil (cons (f (car xs)) (each-str f (cdr xs)))))
+  ;; What the pointer parameters of these drivers point to, next to the names that all drivers share.
+  (def- pointer-names () -> (list (pair str str))
+    '(("sh" . "AdmShell *") ("out-sh" . "AdmShell **") ("cfg" . "const AdmConfig *") ("db" . "AdmDbHandle *")
+      ("const-db" . "const AdmDbHandle *") ("out-db" . "AdmDbHandle **") ("opts1" . "const AdmOpenOpts *")
+      ("opts2" . "const AdmOpenOptsV2 *") ("out-w" . "int32_t *") ("out-d" . "int32_t *") ("out-n" . "size_t *")
+      ("out-lsn" . "uint64_t *") ("out-live" . "int64_t *") ("out-shards" . "int64_t *") ("req" . "const uint8_t *")
+      ("resp" . "uint8_t *") ("row" . "R2Row *") ("query" . "const R2Query *") ("hash" . "uint64_t *")
+      ("ru" . "struct rusage *") ("elem" . "const void *") ("elem2" . "const void *") ("pages" . "unsigned char *")))
 
-  ;; The C type that the name of a c-ptr parameter stands for.
-  (def- ptr-type ((name str)) -> str
-    (cond
-      ((s/starts-with name "in-") "const uint8_t *")
-      ((s/starts-with name "into-") "uint8_t *")
-      (t (or (cdr (or (assoc name '(("sh" . "AdmShell *") ("out-sh" . "AdmShell **") ("cfg" . "const AdmConfig *")
-                                    ("db" . "AdmDbHandle *") ("const-db" . "const AdmDbHandle *") ("out-db" . "AdmDbHandle **")
-                                    ("opts1" . "const AdmOpenOpts *") ("opts2" . "const AdmOpenOptsV2 *")
-                                    ("out-w" . "int32_t *") ("out-d" . "int32_t *") ("out-n" . "size_t *")
-                                    ("out-lsn" . "uint64_t *") ("out-live" . "int64_t *") ("out-shards" . "int64_t *")
-                                    ("name" . "const char *") ("req" . "const uint8_t *") ("resp" . "uint8_t *")
-                                    ("sq" . "sqlite3 *") ("out-sq" . "sqlite3 **") ("stmt" . "sqlite3_stmt *")
-                                    ("stmt2" . "sqlite3_stmt *") ("out-st" . "sqlite3_stmt **") ("sql" . "const char *")
-                                    ("vfs" . "const char *") ("tail" . "const char **") ("err" . "char **") ("arg" . "void *")
-                                    ("cb" . "int (*)(void *, int, char **, char **)") ("dtor" . "void (*)(void *)")
-                                    ("row" . "R2Row *") ("query" . "const R2Query *") ("hash" . "uint64_t *")
-                                    ("ts" . "struct timespec *") ("ru" . "struct rusage *") ("block" . "void *")
-                                    ("elem" . "const void *") ("elem2" . "const void *")
-                                    ("pages" . "unsigned char *") ("chars" . "char *")))
-                      '(nil . nil)))
-             (error (cat "r2_build: no C type for pointer parameter " name))))))
-
-  ;; C spelling of type ty of parameter name of function sym. sqlite3_int64 is long long, which C keeps apart from int64_t.
-  (def- c-type ((sym str) (name str) (ty any)) -> str
-    (cond
-      ((eq ty 'c-ptr) (ptr-type name))
-      ((eq ty 'c-str) "const char *")
-      ((eq ty 'bool) "bool")
-      ((eq ty 'f64) "double")
-      ((eq ty 'void) "void")
-      ((eq ty 'i32) "int32_t")
-      ((eq ty 'u32) "uint32_t")
-      ((eq ty 'i64) (if (s/starts-with sym "sqlite3_") "sqlite3_int64" "int64_t"))
-      ((eq ty 'u64) (if (s/starts-with sym "sqlite3_") "sqlite3_uint64" "uint64_t"))
-      ((and (pairp ty) (eq (car ty) 'c-fn)) (fn-type sym (nth 1 ty) (nth 3 ty)))
-      (t (error (cat "r2_build: no C type for " (str ty))))))
-
-  ;; C type of what function sym returns.
-  (def- return-type ((sym str) (ty any)) -> str
-    (cond
-      ((not (eq ty 'c-ptr)) (c-type sym "" ty))
-      ((equal sym "adm_shell_store") "AdmStore *")
-      ((equal sym "sqlite3_errmsg") "const char *")
-      (t "void *")))
-
-  ;; Parameter types ps of function sym, separated by commas.
-  (def- param-types ((sym str) (ps (list any))) -> (list str)
-    (if (null ps) nil (cons (c-type sym (str (car (car ps))) (cadr (car ps))) (param-types sym (cdr ps)))))
-  (def- param-text ((sym str) (ps (list any))) -> str
-    (if (null ps) "void" (string-join (param-types sym ps) ", ")))
-
-  ;; C type of a callback of function sym with parameters ps and result type ret.
-  (def- fn-type ((sym str) (ps (list any)) (ret any)) -> str
-    (cat (return-type sym ret) " (*)(" (param-text sym ps) ")"))
-
-  ;; Declaration d, (extern-c name "sym" params -> ret), as a C prototype. C rejects a second declaration whose types are not
-  ;; exactly those of the first one, whatever could be converted in a call.
-  (def- prototype ((d any)) -> str
-    (let ((sym (nth 2 d)) (ps (nth 3 d)))
-      (cat (return-type sym (nth 5 d)) " " sym "(" (param-text sym ps) ");\n")))
-
-  ;; Prototypes for all C functions that the forms declare, inside a module or not.
-  (def- prototypes ((forms (list any)) (acc (list str))) -> (list str)
-    (cond
-      ((null forms) (reverse acc))
-      ((not (pairp (car forms))) (prototypes (cdr forms) acc))
-      ((eq (car (car forms)) 'module) (prototypes (append (cddr (car forms)) (cdr forms)) acc))
-      ((eq (car (car forms)) 'extern-c) (prototypes (cdr forms) (cons (prototype (car forms)) acc)))
-      (t (prototypes (cdr forms) acc))))
-
-  ;; The C text that checks source src against the headers and the C file of the reopen driver.
-  (def- check-text ((src str)) -> str
-    (let ((loops (s/contains src "\"sqlite3_")))
-      (cat (if loops "#include \"bench_r2_reopen.c\"\n" "#include \"adm_core.h\"\n#include \"r2_leaf_s.h\"\n")
-           "#include <fcntl.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <sys/mman.h>\n#include <sys/resource.h>\n"
-           "#include <time.h>\n#include <unistd.h>\n" (assertions (abi-facts)) (if loops (assertions (loop-facts)) "")
-           (string-join (or (prototypes (parse-lisp src) nil) (error "r2_build: no C declarations to check")) ""))))
-
-  ;; Check source name of this directory against the headers. Without _GNU_SOURCE, getrusage() takes an int and not an enum.
+  ;; Check source name of this directory against the headers, and against the C file of the reopen driver if it calls SQLite.
   (def- check-abi ((root str) (cc str) (wd str) (name str)) -> bool (!io !fs-ro !exec)
-    (let ((r (sh/exec-cmd (list cc "-std=c11" "-D_DEFAULT_SOURCE" "-D__STDC_WANT_IEC_60559_BFP_EXT__" "-Wall" "-Wextra" "-Werror"
-                                "-Wno-unused-function" "-fsyntax-only" "-I" (sh/path-join root "ext/db_mobile/core") "-I" wd
-                                "-I" (sh/path-join root "bench/db_mobile") "-x" "c" "-")
-                          (check-text (read-file (sh/path-join root (cat "bench/db_mobile/" name ".aln")))))))
-      (if (fx= (at r 0) 0) t (fail (cat name ".aln does not match the C headers") r))))
+    (let* ((dir (sh/abs-path (sh/path-join root "bench/db_mobile"))) (src (read-file (sh/path-join dir (cat name ".aln"))))
+           (loops (s/contains src "\"sqlite3_"))
+           (why (abi-mismatch cc (list (sh/path-join root "ext/db_mobile/core") wd dir)
+                              (append (if loops (list (sh/path-join dir "bench_r2_reopen.c")) (list "adm_core.h" "r2_leaf_s.h"))
+                                      (list "fcntl.h" "stdio.h" "stdlib.h" "sys/mman.h" "sys/resource.h" "time.h" "unistd.h"))
+                              src (append (abi-facts) (if loops (loop-facts) nil)) (pointer-names))))
+      (if (equal why "") t (fail (cat name ".aln does not match the C headers") (vec 1 "" why)))))
 
   ;; Run argv; false after printing what failed.
   (def- step ((what str) (argv (list str))) -> bool (!io !exec)

@@ -1,0 +1,7 @@
+;;; bench/db_mobile/probes/sqlite.aln -- Calls one function of libsqlite3. The benchmark runners link it to find out whether they
+;;; can build the SQLite reference.
+
+(extern-c c-version "sqlite3_libversion_number" () -> i32)
+
+;; 0 if the library answers.
+(def main () -> i64 !ffi (if (fx> (c-version) 0) 0 1))

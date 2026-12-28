@@ -1,0 +1,6 @@
+module AlienDBMobileCore {
+    header "../../../ext/db_mobile/core/adm_types.h"
+    header "../../../ext/db_mobile/core/adm_store.h"
+    header "../../../ext/db_mobile/core/adm_core.h"
+    export *
+}

@@ -3,6 +3,7 @@
 ;;; programs pin digests of the records, so a number cannot be checked in one place and wrong in the other.
 
 (module ref_abi
+  (import c_facts :only (Fact FactSizeof FactConst))
   (export sqlite-ok sqlite-row sqlite-done sqlite-open-readonly query-bytes query-last-len query-single query-text
           query-text-bytes abi-facts)
 
@@ -21,8 +22,8 @@
   (def query-text () -> i64 2)
   (def query-text-bytes () -> i64 14)
 
-  ;; C conditions that hold if the constants above match sqlite3.h, built from the definitions themselves.
-  (def abi-facts () -> (list str)
-    (list (cat "SQLITE_OK == " (str (sqlite-ok))) (cat "SQLITE_ROW == " (str (sqlite-row)))
-          (cat "SQLITE_DONE == " (str (sqlite-done))) (cat "SQLITE_OPEN_READONLY == " (str (sqlite-open-readonly)))
-          "sizeof(sqlite3_int64) == 8" "sizeof(double) == 8" "sizeof(float) == 4" "sizeof(clockid_t) == 4")))
+  ;; What must hold for the constants above to match sqlite3.h, built from the definitions themselves.
+  (def abi-facts () -> (list Fact)
+    (list (FactConst "SQLITE_OK" (sqlite-ok)) (FactConst "SQLITE_ROW" (sqlite-row)) (FactConst "SQLITE_DONE" (sqlite-done))
+          (FactConst "SQLITE_OPEN_READONLY" (sqlite-open-readonly)) (FactSizeof "sqlite3_int64" 8) (FactSizeof "double" 8)
+          (FactSizeof "float" 4) (FactSizeof "clockid_t" 4))))
