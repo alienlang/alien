@@ -925,6 +925,88 @@
       (ck-err "checked literal upper cap retains its diagnostic"
         (g/glob-match-str-opts? "Makefile" "Makefile" cap) "path exceeds max-path-bytes"))))
 
+;; Independent tiny-pattern model: literal runs, one-byte wildcards, stars and explicit byte sets.
+;; Sets are fixtures, not parsed by or copied from the production class compiler.
+(struct GlobModelToken (pat str) (kind i64) (set str))
+
+;; Returns one fixture token, including a multibyte class whose members are individual bytes.
+(def- model-token ((i i64)) -> GlobModelToken
+  (case i
+    (0 (make-globmodeltoken "a" 0 "a")) (1 (make-globmodeltoken "b" 0 "b"))
+    (2 (make-globmodeltoken "/" 0 "/")) (3 (make-globmodeltoken "?" 1 ""))
+    (4 (make-globmodeltoken "*" 2 "")) (5 (make-globmodeltoken "[ab]" 3 "ab"))
+    (6 (make-globmodeltoken "[!a]" 4 "a")) (7 (make-globmodeltoken "[]a]" 3 "]a"))
+    (t (let ((utf (th/fixture-bytes (list 195 169)))) (make-globmodeltoken (cat "[" utf "]") 3 utf)))))
+
+;; Naive bounded backtracking is deliberately independent of the production restart and NFA paths.
+(def- model-match ((ts (list GlobModelToken)) (s str) (i i64)) -> bool
+  (if (null ts) (fx= i (len s))
+    (let* ((tok (car ts)) (k (globmodeltoken-kind tok)))
+      (if (or (fx= k 2) (fx= k 5))
+        (or (model-match (cdr ts) s i)
+            (and (fx< i (len s)) (or (fx= k 5) (not (fx= (byte s i) 47)))
+                 (model-match ts s (fx+ i 1))))
+        (and (fx< i (len s))
+             (let ((b (byte s i)) (set (globmodeltoken-set tok)))
+               (case k
+                 (0 (fx= b (byte set 0))) (1 (not (fx= b 47)))
+                 (3 (and (not (fx= b 47)) (fx>= (bytes-find-byte set 0 b) 0)))
+                 (t (and (not (fx= b 47)) (fx< (bytes-find-byte set 0 b) 0)))))
+             (model-match (cdr ts) s (fx+ i 1)))))))
+
+;; Enumerates every text of length up to four over a, b and slash, checking both public match routes.
+(def- model-texts-ok? ((gl g/Glob) (ts (list GlobModelToken)) (s str) (left i64)) -> bool
+  (let ((want (model-match ts s 0)))
+    (and (eq (g/glob-matches? gl s) want)
+         (match (g/glob-matches-checked gl s) ((r/Ok b) (eq b want)) ((r/Err _e) nil))
+         (or (fx= left 0)
+             (and (model-texts-ok? gl ts (cat s "a") (fx- left 1))
+                  (model-texts-ok? gl ts (cat s "b") (fx- left 1))
+                  (model-texts-ok? gl ts (cat s "/") (fx- left 1)))))))
+
+;; Exhausts 729 three-token patterns and 121 texts per pattern, including multiple class IDs and empty texts.
+(def- model-patterns ((i i64) (fails (list str))) -> (list str)
+  (if (fx= i 729) fails
+    (let* ((ai (fxmod i 9)) (bi (fxmod (fx/ i 9) 9)) (ci (fx/ i 81))
+           (a (model-token ai)) (b (model-token bi)) (c (model-token ci))
+           ;; A run of two or more stars crosses separators only at component boundaries.
+           (aa (if (and (fx= ai 4) (fx= bi 4) (or (fx= ci 2) (fx= ci 4)))
+                 (make-globmodeltoken "*" 5 "") a))
+           (bb (if (and (fx= ai 2) (fx= bi 4) (fx= ci 4)) (make-globmodeltoken "*" 5 "") b))
+           (ts (list aa bb c))
+           (pat (cat (globmodeltoken-pat a) (globmodeltoken-pat b) (globmodeltoken-pat c)))
+           (ok (match (g/glob-compile pat)
+                 ((r/Ok gl) (model-texts-ok? gl ts "" 4)) ((r/Err _e) nil))))
+      (model-patterns (fx+ i 1) (ck (cat "naive byte glob parity: " pat) ok fails)))))
+
+;; Long restart cases put the selected class after earlier classes and exercise the 12-byte scan threshold.
+(def- model-long-restarts ((n i64) (fails (list str))) -> (list str)
+  (if (fx> n 40) fails
+    (let* ((ts (list (make-globmodeltoken "[ab]" 3 "ab") (model-token 4)
+                    (make-globmodeltoken "[]a]" 3 "]a") (model-token 4)
+                    (make-globmodeltoken "[0-9]" 3 "0123456789")
+                    (make-globmodeltoken "needle" 0 "n")))
+           ;; The literal suffix is checked by a one-byte model token followed by its remaining bytes.
+           (full (append ts (list (make-globmodeltoken "e" 0 "e") (make-globmodeltoken "e" 0 "e")
+                                 (make-globmodeltoken "d" 0 "d") (make-globmodeltoken "l" 0 "l")
+                                 (make-globmodeltoken "e" 0 "e"))))
+           (pat "[ab]*[]a]*[0-9]needle") (s (cat "b" (th/rep "x" n) "]" (th/rep "y" n) "3needle"))
+           (bad (cat "b" (th/rep "x" n) "]/" (th/rep "y" n) "3needle")))
+      (model-long-restarts (fx+ n 1)
+        (->> fails
+          (ck-glob-direct (cat "long class restart " (str n)) pat s (model-match full s 0))
+          (ck-glob-direct (cat "long class slash boundary " (str n)) pat bad (model-match full bad 0)))))))
+
+;; Pins the byte-oriented UTF-8 contract without changing Git-compatible matching to scalar semantics.
+(def- test-naive-glob-parity ((fails (list str))) -> (list str)
+  (let* ((utf (th/fixture-bytes (list 195 169))) (cls (cat "[" utf "]")))
+    (->> fails
+      (model-patterns 0) (model-long-restarts 0)
+      (ck-glob "question consumes one byte, not a scalar" "?" utf nil)
+      (ck-glob "two questions consume a two-byte scalar" "??" utf t)
+      (ck-glob "multibyte class is a byte set" cls utf nil)
+      (ck-glob "two byte classes consume the scalar" (cat cls cls) utf t))))
+
 ;; Runs all pure glob and .gitignore test suites and returns ALL_TESTS_PASSED or raises on failure.
 (def main () -> str
   (let ((fails (->> nil
@@ -942,7 +1024,8 @@
                  (test-prefilters-and-restarts)
                  (test-class-masks)
                  (test-packed-fastpaths)
-                 (test-literal-prefilters))))
+                 (test-literal-prefilters)
+                 (test-naive-glob-parity))))
     (if (null fails)
       "ALL_TESTS_PASSED"
       (error (cat "glob_test failed:\n" (join-fails (reverse fails)))))))

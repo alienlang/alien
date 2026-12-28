@@ -308,6 +308,74 @@
       (ck "long needles on a single-letter text" "0" (str (find-diffs (rope t3) t3 100 79 0)))
       (ck "aperiodic needle at the very end" (str (fx- (len t1) 100)) (str (rp/rope-find (rope t1) (sub t1 (fx- (len t1) 100) (len t1)) (fx- (len t1) 100)))))))
 
+;; Every scalar boundary splits to the two independent flat substrings, with both outputs still valid.
+;; End splits must retain the original root, not merely produce equal text with a rebuilt spine.
+(def- split-boundaries-ok? ((tree rp/Rope) (s str) (ci i64) (nc i64)) -> bool
+  (if (fx> ci nc) t
+    (let ((off (flat-c2b s 0 ci)))
+      (and (match (rp/rope-split tree off)
+             ((r/Ok p)
+              (and (equal (rp/rope-to-str (car p)) (sub s 0 off))
+                   (equal (rp/rope-to-str (cdr p)) (sub s off (len s)))
+                   (null (rp/rope-check (car p))) (null (rp/rope-check (cdr p)))
+                   (or (not (fx= off 0)) (eq (cdr p) tree))
+                   (or (fx= nc 0) (not (fx= off (len s))) (eq (car p) tree))
+                   (match (rp/rope-concat (car p) (cdr p))
+                     ((r/Ok joined) (and (equal (rp/rope-to-str joined) s) (null (rp/rope-check joined))))
+                     ((r/Err _e) nil))))
+             ((r/Err _e) nil))
+           (split-boundaries-ok? tree s (fx+ ci 1) nc)))))
+
+;; Repeated endpoint edits build and shrink both AVL spines; a flat string is the reference at every step.
+(def- endpoint-edits-ok? ((tree rp/Rope) (s str) (piece str) (n i64) (prepend bool) (shrinking bool)) -> bool
+  (if (fx= n 0)
+    t
+    (let* ((end (rp/rope-len tree))
+           (width (len piece))
+           (next (if shrinking (rp/rope-delete tree (if prepend 0 (fx- end width)) (if prepend width end))
+                   (rp/rope-insert tree (if prepend 0 end) piece)))
+           (flat
+             (cond
+               (shrinking
+                (if prepend (sub s width end) (sub s 0 (fx- end width))))
+               (prepend (cat piece s))
+               (t (cat s piece)))))
+      (match next
+        ((r/Err _e) nil)
+        ((r/Ok x)
+         (and (equal (rp/rope-to-str x) flat) (equal (rp/rope-to-str tree) s)
+              (null (rp/rope-check x)) (fx<= (rp/rope-height x) 16)
+              (fx= (rp/rope-char-len x) (flat-chars flat 0 0))
+              (fx= (rp/rope-line-count x) (fx+ 1 (flat-nls flat 0 0)))
+              (endpoint-edits-ok? x flat piece (fx- n 1) prepend shrinking)))))))
+
+;; Checks invalid splits at every non-boundary byte, plus negative, huge and one-past-end offsets.
+(def- split-invalid-ok? ((tree rp/Rope) (s str) (i i64)) -> bool
+  (or (fx>= i (len s))
+      (and (or (not (fx= (fxand (byte s i) 192) 128))
+               (match (rp/rope-split tree i) ((r/Err e) (equal e "rope: offset is not a char boundary")) ((r/Ok _p) nil)))
+           (split-invalid-ok? tree s (fx+ i 1)))))
+
+;; Differential split coverage includes empty ropes, every UTF-8 width, leaf seams and sequential edits.
+(def- t-rope-split-boundaries ((tl Tally)) -> Tally
+  (let* ((piece (cat "a" (bb 195) (bb 169) (bb 226) (bb 130) (bb 172)
+                     (bb 240) (bb 159) (bb 152) (bb 128) "\n"))
+         (s (rep piece 160)) (tree (rope s)) (small (rope piece))
+         (dense (rope (rep piece 800))))
+    (->> tl
+      (ckb "empty split differential" (split-boundaries-ok? (rp/rope-empty) "" 0 0))
+      (ckb "single-leaf split differential" (split-boundaries-ok? small piece 0 5))
+      (ckb "all multileaf scalar split boundaries and snapshots" (split-boundaries-ok? tree s 0 800))
+      (ckb "all continuation-byte splits rejected" (split-invalid-ok? tree s 0))
+      (ckb "split hostile offset bounds"
+        (and (match (rp/rope-split tree -1) ((r/Err e) (equal e "rope: offset out of range")) ((r/Ok _p) nil))
+             (match (rp/rope-split tree (fx+ (len s) 1)) ((r/Err _e) t) ((r/Ok _p) nil))
+             (match (rp/rope-split tree 1152921504606846975) ((r/Err _e) t) ((r/Ok _p) nil))))
+      (ckb "sequential append differential and AVL depth" (endpoint-edits-ok? (rp/rope-empty) "" piece 800 nil nil))
+      (ckb "sequential prepend differential and AVL depth" (endpoint-edits-ok? (rp/rope-empty) "" piece 800 t nil))
+      (ckb "sequential suffix delete differential and AVL depth" (endpoint-edits-ok? dense (rep piece 800) piece 800 nil t))
+      (ckb "sequential prefix delete differential and AVL depth" (endpoint-edits-ok? dense (rep piece 800) piece 800 t t)))))
+
 ;; The 10,000-op rope oracle over two seeds and starting documents.
 (def- t-rope-oracle ((tl Tally)) -> Tally
   (let* ((s1 (rep "abc\ndéf\r\n" 300)) (s2 ""))
@@ -1124,6 +1192,7 @@
               (t-rope-shape)
               (t-rope-units)
               (t-rope-find)
+              (t-rope-split-boundaries)
               (t-rope-oracle)
               (t-merge-units)
               (t-merge-corpus)
