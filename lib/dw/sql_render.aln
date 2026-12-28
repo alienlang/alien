@@ -27,10 +27,12 @@
     (sql str)
     (params (list s/DwVal)))
 
-  (struct RenderSt (sql str) (next-idx i64) (params (list s/DwVal)))
+  ;; Append text fragments xs to the reversed fragment list acc (the last fragment is the list head).
+  (defmacro emit (acc &rest xs)
+    (if (null xs) acc `(emit (cons ,(car xs) ,acc) ,@(cdr xs))))
 
-  ;; Column reference carrying explicit join-side qualifier metadata ("", "_l.", or "_r.") separate from column name.
-  (struct ColRef (qual str) (name str))
+  ;; Reversed SQL fragments of one plan node plus the bind-parameter state after it.
+  (struct RenderSt (frags (list str)) (next-idx i64) (params (list s/DwVal)))
 
   ;; Max-row sentinel matching aql.aln when :offset is specified without :limit.
   (def- DW-LIMIT-ALL () -> i64 (fx- (fxshl 1 59) 1))
@@ -39,6 +41,7 @@
   ;; 1. Strict SQLi-Immune Identifier Quoting (matches db.sql_render)
   ;; ---------------------------------------------------------------------------
 
+  ;; True when st[i..n) holds no control byte (0..31 or 127).
   (def- no-ctrl-bytes-p ((st str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
       (let ((b (byte st i))) (if (or (fx< b 32) (fx= b 127)) nil (no-ctrl-bytes-p st (fx+ i 1) n)))))
@@ -226,24 +229,36 @@
   (def- utf8-valid-p ((s str)) -> bool
     (utf8-valid-loop s 0 (len s)))
 
-  ;; Quote identifier safely: rejects empty, invalid UTF-8, and control bytes; leaves ONLY lowercase simple non-reserved
-  ;; names bare (preserving case sensitivity for mixed/uppercase names across Postgres/DuckDB/SQLite!).
-  (def sql-quote-ident ((name str)) -> (res/Result str s/DwErr)
+  ;; Quote a valid identifier, leaving ONLY lowercase simple non-reserved names bare (preserving case sensitivity for
+  ;; mixed/uppercase names across Postgres/DuckDB/SQLite!). Returns nil when `ident-err` has an error to report.
+  (def- quote-ident ((name str)) -> (? str)
     (let ((n (len name)))
+      (if (fx= n 0) nil
+        (let ((b0 (byte name 0)))
+          (cond
+            ((and (ident-lower-start-p b0) (ident-simple-lp name 1 n))
+             (if (sql-reserved-p name n b0) (cat "\"" name "\"") name))
+            ((and (utf8-valid-p name) (no-ctrl-bytes-p name 0 n)) (escape-dquote-lp name 0 n nil))
+            (t nil))))))
+
+  ;; Error for a name that `quote-ident` rejected: empty, then invalid UTF-8, then control bytes.
+  (def- ident-err ((name str)) -> s/DwErr
+    (s/DwErrCorrupt
       (cond
-        ((fx= n 0) (res/Err (s/DwErrCorrupt "empty SQL identifier")))
-        ((not (utf8-valid-p name)) (res/Err (s/DwErrCorrupt "invalid UTF-8 in SQL identifier")))
-        ((not (no-ctrl-bytes-p name 0 n)) (res/Err (s/DwErrCorrupt "control byte in SQL identifier")))
-        (t
-         (let ((b0 (byte name 0)))
-           (if (and (ident-lower-start-p b0) (ident-simple-lp name 1 n) (not (sql-reserved-p name n b0)))
-             (res/Ok name)
-             (res/Ok (escape-dquote-lp name 0 n nil))))))))
+        ((fx= (len name) 0) "empty SQL identifier")
+        ((not (utf8-valid-p name)) "invalid UTF-8 in SQL identifier")
+        (t "control byte in SQL identifier"))))
+
+  ;; Quote identifier safely: rejects empty, invalid UTF-8, and control bytes.
+  (def sql-quote-ident ((name str)) -> (res/Result str s/DwErr)
+    (let ((q (quote-ident name)))
+      (if (null q) (res/Err (ident-err name)) (res/Ok q))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. DDL Rendering (`dw-render-ddl`)
   ;; ---------------------------------------------------------------------------
 
+  ;; Map a column type to its dialect-specific SQL type name.
   (def- render-type ((d SqlDialect) (ty s/DwType)) -> (res/Result str s/DwErr)
     (match ty
       ((s/DwBool) (res/Ok (match d ((DialectSqlite) "INTEGER") (_ "BOOLEAN"))))
@@ -266,64 +281,94 @@
          (res/Ok (match d ((DialectPostgres) (cat "VECTOR(" (str dim) ")")) (_ "BLOB")))))
       ((s/DwListI64) (res/Ok (match d ((DialectSqlite) "TEXT") (_ "BIGINT[]"))))))
 
+  ;; Append column definitions cols[i..n) to acc and join the finished statement.
   (def- render-ddl-cols ((d SqlDialect) (cols (pvec s/DwColDef)) (i i64) (n i64) (acc (list str))) -> (res/Result str s/DwErr)
-    (if (fx>= i n) (res/Ok (bytes-concat (reverse acc)))
-      (let ((cd (pvec-ref cols i)))
-        (match (sql-quote-ident (s/dwcoldef-name cd))
-          ((res/Err e) (res/Err e))
-          ((res/Ok qn)
-           (match (render-type d (s/dwcoldef-type cd))
-             ((res/Err e) (res/Err e))
-             ((res/Ok ty-sql)
-              (let ((frag (cat (if (fx> i 0) ", " "") qn " " ty-sql
-                               (if (s/dwcoldef-nullable cd) "" " NOT NULL"))))
-                (render-ddl-cols d cols (fx+ i 1) n (cons frag acc))))))))))
+    (if (fx>= i n) (res/Ok (bytes-concat (reverse (cons ");" acc))))
+      (let* ((cd (pvec-ref cols i)) (nm (s/dwcoldef-name cd)) (qn (quote-ident nm)))
+        (if (null qn) (res/Err (ident-err nm))
+          (match (render-type d (s/dwcoldef-type cd))
+            ((res/Err e) (res/Err e))
+            ((res/Ok ty-sql)
+             (let ((acc1 (emit (if (fx> i 0) (cons ", " acc) acc) qn " " ty-sql)))
+               (render-ddl-cols d cols (fx+ i 1) n (if (s/dwcoldef-nullable cd) acc1 (cons " NOT NULL" acc1))))))))))
 
   ;; Render a closed typed `DwSchema` to a dialect-specific `CREATE TABLE` DDL string.
   (def dw-render-ddl ((dialect SqlDialect) (sc s/DwSchema)) -> (res/Result str s/DwErr)
     (let ((ncols (pvec-len (s/dwschema-cols sc))))
       (if (fx= ncols 0)
         (res/Err (s/DwErrCorrupt "sql_render: table schema has no columns"))
-        (match (sql-quote-ident (s/dwschema-name sc))
-          ((res/Err e) (res/Err e))
-          ((res/Ok qt)
-           (match (render-ddl-cols dialect (s/dwschema-cols sc) 0 ncols nil)
-             ((res/Err e) (res/Err e))
-             ((res/Ok csql) (res/Ok (cat "CREATE TABLE " qt " (" csql ");")))))))))
+        (let ((qt (quote-ident (s/dwschema-name sc))))
+          (if (null qt) (res/Err (ident-err (s/dwschema-name sc)))
+            (render-ddl-cols dialect (s/dwschema-cols sc) 0 ncols (emit nil "CREATE TABLE " qt " (")))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Parameterized DwPlan -> SQL Rendering (`dw-render-query`, `dw-render-explain`)
   ;; ---------------------------------------------------------------------------
 
-  (def- placeholder ((d SqlDialect) (idx i64)) -> str
-    (match d ((DialectSqlite) (cat "?" (str idx))) (_ (cat "$" (str idx)))))
+  ;; Output columns of a plan node: plain `names`, or the names of table column definitions `defs`. A non-null `proj`
+  ;; holds checked indices into them, so a scan resolves only the columns its parents use.
+  (struct ColSrc (names (pvec str)) (defs (? (pvec s/DwColDef))) (proj (? (pvec i64))))
 
-  ;; Wrap unqualified column names as ColRef entries with empty qualifier metadata.
-  (def- unqual-cols-lp ((cs (pvec str)) (i i64) (n i64) (acc (pvec ColRef))) -> (pvec ColRef)
-    (if (fx>= i n) acc (unqual-cols-lp cs (fx+ i 1) n (pvec-push acc (make-colref "" (pvec-ref cs i))))))
+  ;; Columns given directly by a vector of names.
+  (def- names-src ((names (pvec str))) -> ColSrc
+    (make-colsrc names nil nil))
 
-  ;; Convert plain column names to unqualified ColRefs.
-  (def- unqual-cols ((cs (pvec str))) -> (pvec ColRef)
-    (unqual-cols-lp cs 0 (pvec-len cs) (pvec-empty)))
+  ;; Number of columns in cs.
+  (def- cs-len ((cs ColSrc)) -> i64
+    (let ((proj (colsrc-proj cs)) (defs (colsrc-defs cs)))
+      (cond ((not (null proj)) (pvec-len proj))
+            ((not (null defs)) (pvec-len defs))
+            (t (pvec-len (colsrc-names cs))))))
 
-  ;; Quote column reference at ci; fails closed on OOB indices and uses explicit ColRef qualifier metadata.
-  (def- col-name-at ((cols (pvec ColRef)) (ci i64)) -> (res/Result str s/DwErr)
-    (if (or (fx< ci 0) (fx>= ci (pvec-len cols)))
-      (res/Err (s/DwErrCorrupt "column index out of range"))
-      (let ((cr (pvec-ref cols ci)))
-        (match (sql-quote-ident (colref-name cr))
-          ((res/Err e) (res/Err e))
-          ((res/Ok qn) (res/Ok (cat (colref-qual cr) qn)))))))
+  ;; Name of column i, which must be in 0..cs-len.
+  (def- cs-ref ((cs ColSrc) (i i64)) -> str
+    (let* ((proj (colsrc-proj cs)) (defs (colsrc-defs cs))
+           (j (if (null proj) i (pvec-ref proj i))))
+      (if (null defs) (pvec-ref (colsrc-names cs) j) (s/dwcoldef-name (pvec-ref defs j)))))
+
+  ;; Append the names of columns i..n of cs to acc.
+  (def- cs-names-lp ((cs ColSrc) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
+    (if (fx>= i n) acc (cs-names-lp cs (fx+ i 1) n (pvec-push acc (cs-ref cs i)))))
+
+  ;; All column names of cs as a persistent vector (O(1) when it already is one).
+  (def- cs-names ((cs ColSrc)) -> (pvec str)
+    (if (and (null (colsrc-defs cs)) (null (colsrc-proj cs))) (colsrc-names cs)
+      (cs-names-lp cs 0 (cs-len cs) (pvec-empty))))
+
+  ;; Quoted name of column ci, or nil when `col-err` has an error to report (index out of range or bad name).
+  (def- col-quoted ((cs ColSrc) (ci i64)) -> (? str)
+    (if (or (fx< ci 0) (fx>= ci (cs-len cs))) nil (quote-ident (cs-ref cs ci))))
+
+  ;; Error for a column index that `col-quoted` rejected.
+  (def- col-err ((cs ColSrc) (ci i64)) -> s/DwErr
+    (if (or (fx< ci 0) (fx>= ci (cs-len cs))) (s/DwErrCorrupt "column index out of range") (ident-err (cs-ref cs ci))))
+
+  ;; Append columns idxs[i..n) of cs to acc, separated by ", ".
+  (def- render-cols ((cs ColSrc) (idxs (pvec i64)) (i i64) (n i64) (acc (list str))) -> (res/Result (list str) s/DwErr)
+    (if (fx>= i n) (res/Ok acc)
+      (let* ((ci (pvec-ref idxs i)) (qn (col-quoted cs ci)))
+        (if (null qn) (res/Err (col-err cs ci))
+          (render-cols cs idxs (fx+ i 1) n (cons qn (if (fx> i 0) (cons ", " acc) acc)))))))
 
   ;; Maximum nesting depth for rendered SQL expressions, predicates, and EXPLAIN plans (fits Wasm32 shadow stack).
   (def- sql-max-depth () -> i64 64)
 
-  ;; Worklist items for strictly self-tail-recursive O(1)-stack SQL expression & predicate rendering.
+  ;; Per-node rendering context: dialect, its placeholder sigil, and the input columns. A non-null `right` marks join
+  ;; scope, where columns of cols and right carry the qualifiers "_l." and "_r.".
+  (struct RCtx (d SqlDialect) (sigil str) (cols ColSrc) (right (? ColSrc)))
+
+  ;; Build the rendering context of a node over input columns cols (and right in join scope).
+  (def- new-rctx ((d SqlDialect) (cols ColSrc) (right (? ColSrc))) -> RCtx
+    (make-rctx d (match d ((DialectSqlite) "?") (_ "$")) cols right))
+
+  ;; Linked continuation of the expression/predicate renderer, giving it an O(1) call stack. `pre` is emitted first.
   (data RenderWork
-    (RwExpr (e p/DwExpr) (depth i64))
-    (RwPred (pr p/DwPred) (depth i64))
-    (RwEmit (s str))
-    (RwInTail (vals (pvec s/DwVal)) (neg bool)))
+    (RwEnd)
+    (RwEmit (s str) (k RenderWork))
+    (RwExpr (pre str) (e p/DwExpr) (depth i64) (k RenderWork))
+    (RwPred (pre str) (pr p/DwPred) (depth i64) (k RenderWork))
+    (RwInTail (vals (pvec s/DwVal)) (neg bool) (k RenderWork))
+    (RwAlias (es (pvec p/DwExpr)) (nms (pvec str)) (i i64)))
 
   ;; Exact allowlist of portable SQL scalar functions (case match prevents delimiter smuggling such as '|').
   (def- sql-std-func-p ((lo str)) -> bool
@@ -331,31 +376,31 @@
       (("coalesce" "nullif" "abs" "floor" "ceil" "round" "lower" "upper" "length" "trim" "substr" "concat") t)
       (else nil)))
 
-  ;; Escape LIKE wildcards '%', '_' and '!' with '!' so PredPrefix is portable across standard_conforming_strings modes.
-  (def- escape-like-prefix-lp ((st str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n) (bytes-concat (reverse acc))
-      (let ((b (byte st i)) (ch (sub st i (fx+ i 1))))
-        (escape-like-prefix-lp st (fx+ i 1) n
-                               (cons (if (or (fx= b 37) (fx= b 95) (fx= b 33)) (cat "!" ch) ch) acc)))))
+  ;; Escape prefix st[i..n) for a case-sensitive match and append the match-all wildcard; bytes i..j are already scanned
+  ;; and copied unchanged. LIKE: '!' before '%', '_' and '!', portable across standard_conforming_strings modes.
+  ;; SQLite GLOB: '*', '?' and '[' inside character classes.
+  (def- escape-prefix-lp ((st str) (glob bool) (i i64) (j i64) (n i64) (acc (list str))) -> str
+    (if (fx>= j n) (bytes-concat (reverse (emit acc (sub st i n) (if glob "*" "%"))))
+      (let ((b (byte st j)) (j1 (fx+ j 1)))
+        (cond
+          (glob
+           (if (or (fx= b 42) (fx= b 63) (fx= b 91))
+             (escape-prefix-lp st glob j1 j1 n
+                               (cons (if (fx= b 42) "[*]" (if (fx= b 63) "[?]" "[[]")) (if (fx= i j) acc (cons (sub st i j) acc))))
+             (escape-prefix-lp st glob i j1 n acc)))
+          ((or (fx= b 37) (fx= b 95) (fx= b 33)) (escape-prefix-lp st glob j j1 n (emit acc (sub st i j) "!")))
+          (t (escape-prefix-lp st glob i j1 n acc))))))
 
-  ;; Escape SQLite GLOB metacharacters '*', '?' and '[' inside character classes for case-sensitive bytewise prefix match.
-  (def- escape-glob-prefix-lp ((st str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n) (bytes-concat (reverse acc))
-      (let ((b (byte st i)) (ch (sub st i (fx+ i 1))))
-        (escape-glob-prefix-lp st (fx+ i 1) n
-                               (cons (if (or (fx= b 42) (fx= b 63) (fx= b 91)) (cat "[" ch "]") ch) acc)))))
+  ;; Append placeholders for vals[i..n), numbered from idx, and push the values onto ps. sep precedes each number but
+  ;; the first, which has only the sigil.
+  (def- render-in-list ((sigil str) (sep str) (vals (pvec s/DwVal)) (i i64) (n i64) (idx i64) (ps (list s/DwVal))
+                        (acc (list str))) -> RenderSt
+    (if (fx>= i n) (make-renderst acc idx ps)
+      (render-in-list sep sep vals (fx+ i 1) n (fx+ idx 1) (cons (pvec-ref vals i) ps) (emit acc sigil (str idx)))))
 
-  (def- render-in-list ((d SqlDialect) (vals (pvec s/DwVal)) (i i64) (n i64)
-                        (idx i64) (ps (list s/DwVal)) (acc (list str))) -> RenderSt
-    (if (fx>= i n) (make-renderst (bytes-concat (reverse acc)) idx ps)
-      (render-in-list d vals (fx+ i 1) n (fx+ idx 1) (cons (pvec-ref vals i) ps)
-                      (cons (cat (if (fx> i 0) ", " "") (placeholder d idx)) acc))))
-
-  ;; Push function arguments args[0..n) onto work in left-to-right evaluation order with ", " separators.
-  (def- push-fn-args-work ((args (pvec p/DwExpr)) (i i64) (depth i64) (work (list RenderWork))) -> (list RenderWork)
-    (if (fx< i 0) work
-      (let ((w1 (cons (RwExpr (pvec-ref args i) depth) work)))
-        (push-fn-args-work args (fx- i 1) depth (if (fx> i 0) (cons (RwEmit ", ") w1) w1)))))
+  ;; Prepend function arguments args[1..i] to k in evaluation order, each after ", ".
+  (def- fn-args-work ((args (pvec p/DwExpr)) (i i64) (depth i64) (k RenderWork)) -> RenderWork
+    (if (fx<= i 0) k (fn-args-work args (fx- i 1) depth (RwExpr ", " (pvec-ref args i) depth k))))
 
   ;; Map non-safe binary op to its SQL infix operator token.
   (def- bin-op-sql ((op p/DwBinOp)) -> str
@@ -365,295 +410,222 @@
   (def- cmp-op-sql ((op p/DwCmpOp)) -> str
     (match op ((p/CmpEq) " = ") ((p/CmpNe) " <> ") ((p/CmpLt) " < ") ((p/CmpLe) " <= ") ((p/CmpGt) " > ") ((p/CmpGe) " >= ")))
 
+  ;; Append the column reference ci with its join-side qualifier; fails closed on bad indices and names.
+  (def- push-col ((cx RCtx) (ci i64) (acc (list str))) -> (res/Result (list str) s/DwErr)
+    (let* ((l (rctx-cols cx)) (r (rctx-right cx)))
+      (if (null r)
+        (let ((qn (col-quoted l ci)))
+          (if (null qn) (res/Err (col-err l ci)) (res/Ok (cons qn acc))))
+        (let* ((nl (cs-len l)) (left (fx< ci nl)) (cs (if left l r)) (i (if left ci (fx- ci nl))) (qn (col-quoted cs i)))
+          (if (null qn) (res/Err (col-err cs i)) (res/Ok (emit acc (if left "_l." "_r.") qn)))))))
+
   ;; Render leaf PredPrefix with dialect-specific GLOB/LIKE escaping.
-  (def- render-prefix-leaf ((d SqlDialect) (cols (pvec ColRef)) (ci i64) (pfx str) (idx i64) (ps (list s/DwVal)))
+  (def- render-prefix-leaf ((cx RCtx) (ci i64) (pfx str) (idx i64) (ps (list s/DwVal)) (acc (list str)))
                            -> (res/Result RenderSt s/DwErr)
-    (match (col-name-at cols ci)
+    (match (push-col cx ci (cons "(" acc))
       ((res/Err err) (res/Err err))
-      ((res/Ok qn)
-       (match d
-         ((DialectSqlite)
-          (res/Ok (make-renderst (cat "(" qn " GLOB " (placeholder d idx) ")")
-                                 (fx+ idx 1) (cons (s/DwValStr (cat (escape-glob-prefix-lp pfx 0 (len pfx) nil) "*")) ps))))
-         (_
-          (res/Ok (make-renderst (cat "(" qn " LIKE " (placeholder d idx) " ESCAPE '!')")
-                                 (fx+ idx 1) (cons (s/DwValStr (cat (escape-like-prefix-lp pfx 0 (len pfx) nil) "%")) ps))))))))
+      ((res/Ok a1)
+       (let ((glob (match (rctx-d cx) ((DialectSqlite) t) (_ nil))))
+         (res/Ok (make-renderst (emit a1 (if glob " GLOB " " LIKE ") (rctx-sigil cx) (str idx) (if glob ")" " ESCAPE '!')"))
+                                (fx+ idx 1) (cons (s/DwValStr (escape-prefix-lp pfx glob 0 0 (len pfx) nil)) ps)))))))
 
   ;; Render leaf PredLike with dialect-specific ESCAPE handling.
-  (def- render-like-leaf ((d SqlDialect) (cols (pvec ColRef)) (ci i64) (pat str) (esc i64) (idx i64) (ps (list s/DwVal)))
+  (def- render-like-leaf ((cx RCtx) (ci i64) (pat str) (esc i64) (idx i64) (ps (list s/DwVal)) (acc (list str)))
                          -> (res/Result RenderSt s/DwErr)
-    (match (col-name-at cols ci)
+    (match (push-col cx ci (cons "(" acc))
       ((res/Err err) (res/Err err))
-      ((res/Ok qn)
-       (cond
-         ((fx> esc 127) (res/Err (s/DwErrInvalidArg "LIKE escape byte must be ASCII (<= 127)")))
-         ((fx> esc 0)
-          (res/Ok (make-renderst (cat "(" qn " LIKE " (placeholder d idx) " ESCAPE " (placeholder d (fx+ idx 1)) ")")
-                                 (fx+ idx 2) (cons (s/DwValStr (bytes-byte esc)) (cons (s/DwValStr pat) ps)))))
-         (t
-          (match d
-            ((DialectPostgres)
-             (res/Ok (make-renderst (cat "(" qn " LIKE " (placeholder d idx) " ESCAPE '')")
-                                    (fx+ idx 1) (cons (s/DwValStr pat) ps))))
-            (_
-             (res/Ok (make-renderst (cat "(" qn " LIKE " (placeholder d idx) ")")
-                                    (fx+ idx 1) (cons (s/DwValStr pat) ps))))))))))
+      ((res/Ok a1)
+       (let ((a2 (emit a1 " LIKE " (rctx-sigil cx) (str idx))) (ps1 (cons (s/DwValStr pat) ps)))
+         (cond
+           ((fx> esc 127) (res/Err (s/DwErrInvalidArg "LIKE escape byte must be ASCII (<= 127)")))
+           ((fx> esc 0)
+            (res/Ok (make-renderst (emit a2 " ESCAPE " (rctx-sigil cx) (str (fx+ idx 1)) ")")
+                                   (fx+ idx 2) (cons (s/DwValStr (bytes-byte esc)) ps1))))
+           (t (res/Ok (make-renderst (cons (match (rctx-d cx) ((DialectPostgres) " ESCAPE '')") (_ ")")) a2)
+                                     (fx+ idx 1) ps1))))))))
 
-  ;; Expand one DwExpr into worklist steps (leaf or compound), preserving exact depth cap and SQL formatting.
-  (def- expand-expr-work ((d SqlDialect) (cols (pvec ColRef)) (ex p/DwExpr) (depth i64)
-                          (rest (list RenderWork)) (idx i64) (ps (list s/DwVal)) (frags (list str)))
-                         -> (res/Result (tuple (list RenderWork) i64 (list s/DwVal) (list str)) s/DwErr)
-    (if (fx> depth (sql-max-depth))
-      (res/Err (s/DwErrCorrupt "SQL expression exceeds max depth"))
-      (let ((d1 (fx+ depth 1)))
-        (match ex
-          ((p/ExprCol ci)
-           (match (col-name-at cols ci)
-             ((res/Err e) (res/Err e))
-             ((res/Ok qn) (res/Ok (vec rest idx ps (cons qn frags))))))
-          ((p/ExprLit v)
-           (match v
-             ((s/DwValNull) (res/Ok (vec rest idx ps (cons "NULL" frags))))
-             (_ (res/Ok (vec rest (fx+ idx 1) (cons v ps) (cons (placeholder d idx) frags))))))
-          ((p/ExprNeg inner)
-           (res/Ok (vec (cons (RwExpr inner d1) (cons (RwEmit ")") rest)) idx ps (cons "(-" frags))))
-          ((p/ExprCastF64 inner)
-           (res/Ok (vec (cons (RwExpr inner d1) (cons (RwEmit " AS DOUBLE PRECISION)") rest)) idx ps (cons "CAST(" frags))))
-          ((p/ExprBin op l r)
-           (match op
-             ((p/BinDivSafe)
-              (res/Ok (vec (cons (RwExpr l d1) (cons (RwEmit " / NULLIF(") (cons (RwExpr r d1) (cons (RwEmit ", 0))") rest))))
-                           idx ps (cons "(" frags))))
-             (_
-              (res/Ok (vec (cons (RwExpr l d1) (cons (RwEmit (bin-op-sql op)) (cons (RwExpr r d1) (cons (RwEmit ")") rest))))
-                           idx ps (cons "(" frags))))))
-          ((p/ExprCase cp te ee)
-           (res/Ok (vec (cons (RwPred cp d1)
-                              (cons (RwEmit " THEN ")
-                                    (cons (RwExpr te d1)
-                                          (cons (RwEmit " ELSE ") (cons (RwExpr ee d1) (cons (RwEmit " END") rest))))))
-                        idx ps (cons "CASE WHEN " frags))))
-          ((p/ExprFunc nm args)
-           (let ((lo (string-downcase nm)))
-             (cond
-               ((and (equal lo "ilike") (fx= (pvec-len args) 2))
-                (match d
-                  ((DialectSqlite)
-                   (res/Ok (vec (cons (RwExpr (pvec-ref args 0) d1)
-                                      (cons (RwEmit ") LIKE LOWER(") (cons (RwExpr (pvec-ref args 1) d1) (cons (RwEmit "))") rest))))
-                                idx ps (cons "(LOWER(" frags))))
-                  (_
-                   (res/Ok (vec (cons (RwExpr (pvec-ref args 0) d1)
-                                      (cons (RwEmit " ILIKE ") (cons (RwExpr (pvec-ref args 1) d1) (cons (RwEmit ")") rest))))
-                                idx ps (cons "(" frags))))))
-               ((sql-std-func-p lo)
-                (res/Ok (vec (push-fn-args-work args (fx- (pvec-len args) 1) d1 (cons (RwEmit ")") rest))
-                             idx ps (cons (cat lo "(") frags))))
-               (t (res/Err (s/DwErrUnsupported (cat "unsupported SQL render function: " lo)))))))))))
+  ;; First step of an ExprFunc: the opening text, first argument and remaining work, or the error for unknown functions.
+  (struct FuncStep (open (list str)) (arg (? p/DwExpr)) (k RenderWork))
 
-  ;; Expand one DwPred into worklist steps (leaf or compound), preserving exact depth cap and SQL formatting.
-  (def- expand-pred-work ((d SqlDialect) (cols (pvec ColRef)) (pr p/DwPred) (depth i64)
-                          (rest (list RenderWork)) (idx i64) (ps (list s/DwVal)) (frags (list str)))
-                         -> (res/Result (tuple (list RenderWork) i64 (list s/DwVal) (list str)) s/DwErr)
-    (if (fx> depth (sql-max-depth))
-      (res/Err (s/DwErrCorrupt "SQL predicate exceeds max depth"))
-      (let ((d1 (fx+ depth 1)))
-        (match pr
-          ((p/PredTrue) (res/Ok (vec rest idx ps (cons "TRUE" frags))))
-          ((p/PredFalse) (res/Ok (vec rest idx ps (cons "FALSE" frags))))
-          ((p/PredCmp op l r)
-           (res/Ok (vec (cons (RwExpr l d1) (cons (RwEmit (cmp-op-sql op)) (cons (RwExpr r d1) (cons (RwEmit ")") rest))))
-                        idx ps (cons "(" frags))))
-          ((p/PredBetween e lo hi)
-           (res/Ok (vec (cons (RwExpr e d1)
-                              (cons (RwEmit " BETWEEN ") (cons (RwExpr lo d1) (cons (RwEmit " AND ") (cons (RwExpr hi d1) (cons (RwEmit ")") rest))))))
-                        idx ps (cons "(" frags))))
-          ((p/PredIsNull e)
-           (res/Ok (vec (cons (RwExpr e d1) (cons (RwEmit " IS NULL)") rest)) idx ps (cons "(" frags))))
-          ((p/PredIsNotNull e)
-           (res/Ok (vec (cons (RwExpr e d1) (cons (RwEmit " IS NOT NULL)") rest)) idx ps (cons "(" frags))))
-          ((p/PredPrefix ci pfx)
-           (match (render-prefix-leaf d cols ci pfx idx ps)
-             ((res/Err err) (res/Err err))
-             ((res/Ok st) (res/Ok (vec rest (renderst-next-idx st) (renderst-params st) (cons (renderst-sql st) frags))))))
-          ((p/PredLike ci pat esc)
-           (match (render-like-leaf d cols ci pat esc idx ps)
-             ((res/Err err) (res/Err err))
-             ((res/Ok st) (res/Ok (vec rest (renderst-next-idx st) (renderst-params st) (cons (renderst-sql st) frags))))))
-          ((p/PredIn e vals neg)
-           (if (fx= (pvec-len vals) 0)
-             (res/Ok (vec rest idx ps (cons (if neg "TRUE" "FALSE") frags)))
-             (res/Ok (vec (cons (RwExpr e d1) (cons (RwInTail vals neg) rest)) idx ps (cons "(" frags)))))
-          ((p/PredAnd l r)
-           (res/Ok (vec (cons (RwPred l d1) (cons (RwEmit " AND ") (cons (RwPred r d1) (cons (RwEmit ")") rest))))
-                        idx ps (cons "(" frags))))
-          ((p/PredOr l r)
-           (res/Ok (vec (cons (RwPred l d1) (cons (RwEmit " OR ") (cons (RwPred r d1) (cons (RwEmit ")") rest))))
-                        idx ps (cons "(" frags))))
-          ((p/PredNot inner)
-           (res/Ok (vec (cons (RwPred inner d1) (cons (RwEmit ")") rest)) idx ps (cons "(NOT " frags))))))))
+  ;; Check function nm against the portable allowlist and open its call.
+  (def- open-func ((cx RCtx) (nm str) (args (pvec p/DwExpr)) (d1 i64) (k RenderWork) (acc (list str)))
+                  -> (res/Result FuncStep s/DwErr)
+    (let ((lo (string-downcase nm)) (n (pvec-len args)))
+      (cond
+        ((and (fx= n 2) (equal lo "ilike"))
+         (let ((lite (match (rctx-d cx) ((DialectSqlite) t) (_ nil))))
+           (res/Ok (make-funcstep (cons (if lite "(LOWER(" "(") acc) (pvec-ref args 0)
+                                  (RwExpr (if lite ") LIKE LOWER(" " ILIKE ") (pvec-ref args 1) d1
+                                          (RwEmit (if lite "))" ")") k))))))
+        ((sql-std-func-p lo)
+         (res/Ok (make-funcstep (emit acc lo "(") (if (fx> n 0) (pvec-ref args 0) nil)
+                                (fn-args-work args (fx- n 1) d1 (RwEmit ")" k)))))
+        (t (res/Err (s/DwErrUnsupported (cat "unsupported SQL render function: " lo)))))))
 
-  ;; Strictly self-tail-recursive worklist loop rendering SQL expressions & predicates in O(1) Wasm32 stack.
-  (def- render-work-lp ((d SqlDialect) (cols (pvec ColRef)) (work (list RenderWork))
-                        (idx i64) (ps (list s/DwVal)) (frags (list str))) -> (res/Result RenderSt s/DwErr)
-    (if (null work)
-      (res/Ok (make-renderst (bytes-concat (reverse frags)) idx ps))
-      (let ((rest (cdr work)))
-        (match (car work)
-          ((RwEmit s) (render-work-lp d cols rest idx ps (cons s frags)))
-          ((RwInTail vals neg)
-           (let ((si (render-in-list d vals 0 (pvec-len vals) idx ps nil)))
-             (render-work-lp d cols rest (renderst-next-idx si) (renderst-params si)
-                             (cons (cat (if neg " NOT IN (" " IN (") (renderst-sql si) "))") frags))))
-          ((RwExpr ex depth)
-           (match (expand-expr-work d cols ex depth rest idx ps frags)
-             ((res/Err err) (res/Err err))
-             ((res/Ok t4) (render-work-lp d cols (vec-ref t4 0) (vec-ref t4 1) (vec-ref t4 2) (vec-ref t4 3)))))
-          ((RwPred pr depth)
-           (match (expand-pred-work d cols pr depth rest idx ps frags)
-             ((res/Err err) (res/Err err))
-             ((res/Ok t4) (render-work-lp d cols (vec-ref t4 0) (vec-ref t4 1) (vec-ref t4 2) (vec-ref t4 3)))))))))
+  ;; Strictly self-tail-recursive loop rendering SQL expressions & predicates in O(1) Wasm32 stack: renders the current
+  ;; expression ex or predicate pr at nesting depth dep, then the continuation k.
+  (def- render-work-lp ((cx RCtx) (ex (? p/DwExpr)) (pr (? p/DwPred)) (dep i64) (k RenderWork)
+                        (idx i64) (ps (list s/DwVal)) (acc (list str))) -> (res/Result RenderSt s/DwErr)
+    (let ((d1 (fx+ dep 1)))
+      (cond
+        ((not (null ex))
+         (if (fx> dep (sql-max-depth)) (res/Err (s/DwErrCorrupt "SQL expression exceeds max depth"))
+           (match ex
+             ((p/ExprCol ci)
+              (match (push-col cx ci acc)
+                ((res/Err e) (res/Err e))
+                ((res/Ok a1) (render-work-lp cx nil nil 0 k idx ps a1))))
+             ((p/ExprLit v)
+              (match v
+                ((s/DwValNull) (render-work-lp cx nil nil 0 k idx ps (cons "NULL" acc)))
+                (_ (render-work-lp cx nil nil 0 k (fx+ idx 1) (cons v ps) (emit acc (rctx-sigil cx) (str idx))))))
+             ((p/ExprNeg e) (render-work-lp cx e nil d1 (RwEmit ")" k) idx ps (cons "(-" acc)))
+             ((p/ExprCastF64 e) (render-work-lp cx e nil d1 (RwEmit " AS DOUBLE PRECISION)" k) idx ps (cons "CAST(" acc)))
+             ((p/ExprBin op l r)
+              (let ((safe (match op ((p/BinDivSafe) t) (_ nil))))
+                (render-work-lp cx l nil d1 (RwExpr (if safe " / NULLIF(" (bin-op-sql op)) r d1 (RwEmit (if safe ", 0))" ")") k))
+                                idx ps (cons "(" acc))))
+             ((p/ExprCase cp te ee)
+              (render-work-lp cx nil cp d1 (RwExpr " THEN " te d1 (RwExpr " ELSE " ee d1 (RwEmit " END" k)))
+                              idx ps (cons "CASE WHEN " acc)))
+             ((p/ExprFunc nm args)
+              (match (open-func cx nm args d1 k acc)
+                ((res/Err e) (res/Err e))
+                ((res/Ok fs) (render-work-lp cx (funcstep-arg fs) nil d1 (funcstep-k fs) idx ps (funcstep-open fs))))))))
+        ((not (null pr))
+         (if (fx> dep (sql-max-depth)) (res/Err (s/DwErrCorrupt "SQL predicate exceeds max depth"))
+           (match pr
+             ((p/PredTrue) (render-work-lp cx nil nil 0 k idx ps (cons "TRUE" acc)))
+             ((p/PredFalse) (render-work-lp cx nil nil 0 k idx ps (cons "FALSE" acc)))
+             ((p/PredCmp op l r)
+              (render-work-lp cx l nil d1 (RwExpr (cmp-op-sql op) r d1 (RwEmit ")" k)) idx ps (cons "(" acc)))
+             ((p/PredBetween e lo hi)
+              (render-work-lp cx e nil d1 (RwExpr " BETWEEN " lo d1 (RwExpr " AND " hi d1 (RwEmit ")" k))) idx ps (cons "(" acc)))
+             ((p/PredIsNull e) (render-work-lp cx e nil d1 (RwEmit " IS NULL)" k) idx ps (cons "(" acc)))
+             ((p/PredIsNotNull e) (render-work-lp cx e nil d1 (RwEmit " IS NOT NULL)" k) idx ps (cons "(" acc)))
+             ((p/PredPrefix ci pfx)
+              (match (render-prefix-leaf cx ci pfx idx ps acc)
+                ((res/Err e) (res/Err e))
+                ((res/Ok st) (render-work-lp cx nil nil 0 k (renderst-next-idx st) (renderst-params st) (renderst-frags st)))))
+             ((p/PredLike ci pat esc)
+              (match (render-like-leaf cx ci pat esc idx ps acc)
+                ((res/Err e) (res/Err e))
+                ((res/Ok st) (render-work-lp cx nil nil 0 k (renderst-next-idx st) (renderst-params st) (renderst-frags st)))))
+             ((p/PredIn e vals neg)
+              (if (fx= (pvec-len vals) 0)
+                (render-work-lp cx nil nil 0 k idx ps (cons (if neg "TRUE" "FALSE") acc))
+                (render-work-lp cx e nil d1 (RwInTail vals neg k) idx ps (cons "(" acc))))
+             ((p/PredAnd l r) (render-work-lp cx nil l d1 (RwPred " AND " r d1 (RwEmit ")" k)) idx ps (cons "(" acc)))
+             ((p/PredOr l r) (render-work-lp cx nil l d1 (RwPred " OR " r d1 (RwEmit ")" k)) idx ps (cons "(" acc)))
+             ((p/PredNot e) (render-work-lp cx nil e d1 (RwEmit ")" k) idx ps (cons "(NOT " acc))))))
+        (t
+         (match k
+           ((RwEnd) (res/Ok (make-renderst acc idx ps)))
+           ((RwEmit s k1) (render-work-lp cx nil nil 0 k1 idx ps (cons s acc)))
+           ((RwExpr pre e depth k1) (render-work-lp cx e nil depth k1 idx ps (cons pre acc)))
+           ((RwPred pre e depth k1) (render-work-lp cx nil e depth k1 idx ps (cons pre acc)))
+           ((RwInTail vals neg k1)
+            (let* ((sg (rctx-sigil cx))
+                   (st (render-in-list sg (cat ", " sg) vals 0 (pvec-len vals) idx ps (cons (if neg " NOT IN (" " IN (") acc))))
+              (render-work-lp cx nil nil 0 k1 (renderst-next-idx st) (renderst-params st) (cons "))" (renderst-frags st)))))
+           ((RwAlias es nms i)
+            (let* ((nm (pvec-ref nms i)) (qa (quote-ident nm)) (i1 (fx+ i 1)))
+              (cond
+                ((null qa) (res/Err (ident-err nm)))
+                ((fx>= i1 (pvec-len es)) (render-work-lp cx nil nil 0 (RwEnd) idx ps (emit acc " AS " qa)))
+                (t (render-work-lp cx (pvec-ref es i1) nil 0 (RwAlias es nms i1) idx ps (emit acc " AS " qa ", ")))))))))))
 
-  ;; Entry wrapper rendering a DwExpr from nesting depth 0 in O(1) Wasm32 call stack.
-  (def- render-expr ((d SqlDialect) (cols (pvec ColRef)) (ex p/DwExpr) (idx i64) (ps (list s/DwVal))) -> (res/Result RenderSt s/DwErr)
-    (render-work-lp d cols (list (RwExpr ex 0)) idx ps nil))
+  ;; Append predicate pr, rendered from nesting depth 0, to acc.
+  (def- render-pred ((cx RCtx) (pr p/DwPred) (idx i64) (ps (list s/DwVal)) (acc (list str))) -> (res/Result RenderSt s/DwErr)
+    (render-work-lp cx nil pr 0 (RwEnd) idx ps acc))
 
-  ;; Entry wrapper rendering a DwPred from nesting depth 0 in O(1) Wasm32 call stack.
-  (def- render-pred ((d SqlDialect) (cols (pvec ColRef)) (pr p/DwPred) (idx i64) (ps (list s/DwVal))) -> (res/Result RenderSt s/DwErr)
-    (render-work-lp d cols (list (RwPred pr 0)) idx ps nil))
-
-  (def- cols-from-table ((tabs (map str c/DwTable)) (tn str)) -> (pvec str)
-    (let ((tbl (map-get tabs tn)))
-      (if (null tbl) (pvec-empty)
-        (let ((cs (s/dwschema-cols (c/dwtable-schema tbl))))
-          (cols-names-lp cs 0 (pvec-len cs) (pvec-empty))))))
-
-  (def- cols-names-lp ((cs (pvec s/DwColDef)) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
-    (if (fx>= i n) acc (cols-names-lp cs (fx+ i 1) n (pvec-push acc (s/dwcoldef-name (pvec-ref cs i))))))
-
-  ;; Resolve projected scan column names; fails closed on OOB column index.
-  (def- proj-cols-names ((all-cs (pvec str)) (proj (pvec i64)) (i i64) (n i64)
-                         (acc (pvec str))) -> (res/Result (pvec str) s/DwErr)
+  ;; Append quoted CTE column names cns[i..n) to acc, separated by ", ".
+  (def- render-cte-cols-lp ((cns (pvec str)) (i i64) (n i64) (acc (list str))) -> (res/Result (list str) s/DwErr)
     (if (fx>= i n) (res/Ok acc)
-      (let ((ci (pvec-ref proj i)))
-        (if (or (fx< ci 0) (fx>= ci (pvec-len all-cs)))
-          (res/Err (s/DwErrCorrupt "column index out of range"))
-          (proj-cols-names all-cs proj (fx+ i 1) n (pvec-push acc (pvec-ref all-cs ci)))))))
+      (let* ((nm (pvec-ref cns i)) (qn (quote-ident nm)))
+        (if (null qn) (res/Err (ident-err nm))
+          (render-cte-cols-lp cns (fx+ i 1) n (cons qn (if (fx> i 0) (cons ", " acc) acc)))))))
 
-  (def- dummy-cols-lp ((cns (pvec str)) (i i64) (n i64) (acc (pvec s/DwColDef))) -> (pvec s/DwColDef)
-    (if (fx>= i n) acc
-      (dummy-cols-lp cns (fx+ i 1) n (pvec-push acc (s/make-dwcoldef (pvec-ref cns i) (s/DwI64) t)))))
-
-  (def- dummy-table-cols ((nm str) (cns (pvec str))) -> c/DwTable
-    (c/dw-table-from-stripes (s/make-dwschema nm (dummy-cols-lp cns 0 (pvec-len cns) (pvec-empty)) (pvec-empty) 0) (pvec-empty)))
-
-  ;; Append window output column aliases onto cols and ucols in O(|specs|) via persistent pvec-push.
-  (def- push-win-cols ((specs (pvec p/DwWinSpec)) (i i64) (n i64)
-                       (cols (pvec str)) (ucols (pvec ColRef))) -> (pair (pvec str) (pvec ColRef))
-    (if (fx>= i n) (cons cols ucols)
-      (let ((al (p/dwwinspec-alias (pvec-ref specs i))))
-        (push-win-cols specs (fx+ i 1) n (pvec-push cols al) (pvec-push ucols (make-colref "" al))))))
-
-  ;; Return true iff two string pvecs have identical elements over [i..n).
-  (def- pvec-str-eq-lp ((a (pvec str)) (b (pvec str)) (i i64) (n i64)) -> bool
+  ;; Return true iff columns i..n of a and cs have identical names.
+  (def- names-eq-lp ((a (pvec str)) (cs ColSrc) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((equal (pvec-ref a i) (pvec-ref b i)) (pvec-str-eq-lp a b (fx+ i 1) n))
+      ((equal (pvec-ref a i) (cs-ref cs i)) (names-eq-lp a cs (fx+ i 1) n))
       (t nil)))
 
-  ;; Render a parenthesized CTE column list " (c0, c1, ...)" with quoted identifiers.
-  (def- render-cte-cols-lp ((cns (pvec str)) (i i64) (n i64) (acc (list str))) -> (res/Result str s/DwErr)
-    (if (fx>= i n) (res/Ok (cat " (" (bytes-concat (reverse acc)) ")"))
-      (match (sql-quote-ident (pvec-ref cns i))
-        ((res/Err e) (res/Err e))
-        ((res/Ok qn)
-         (render-cte-cols-lp cns (fx+ i 1) n (cons (cat (if (fx> i 0) ", " "") qn) acc))))))
-
   ;; Pick a unique output alias base_k not present in used (case-insensitive), returning (pair alias next-k).
-  (def- disambig-name ((base str) (lo str) (used (map str bool)) (k i64)) -> (pair str i64)
+  (def- disambig-name ((base str) (lo str) (used (&map str bool)) (k i64)) -> (pair str i64)
     (let ((cand-lo (cat lo "_" (str k))))
       (if (map-has used cand-lo)
         (disambig-name base lo used (fx+ k 1))
         (cons (cat base "_" (str k)) (fx+ k 1)))))
 
-  ;; State for amortized O(C) column-name deduplication across join outputs.
-  (struct DedupSt
-    (acc (pvec str))
-    (used (map str bool))
-    (next-k (map str i64)))
+  ;; Column i of the concatenation of l (nl columns) and r.
+  (def- pair-ref ((l ColSrc) (r ColSrc) (nl i64) (i i64)) -> str
+    (if (fx< i nl) (cs-ref l i) (cs-ref r (fx- i nl))))
 
-  ;; Deduplicate column names into acc, appending _1/_2/... on collision in amortized O(N).
-  (def- dedup-names-lp ((src (pvec str)) (i i64) (n i64) (used (map str bool))
-                        (next-k (map str i64)) (acc (pvec str))) -> DedupSt
-    (if (fx>= i n) (make-dedupst acc used next-k)
-      (let* ((raw (pvec-ref src i))
+  ;; Deduplicate columns i..n of l ++ r into acc, appending _1/_2/... on collision in amortized O(N).
+  (def- dedup-names-lp ((l ColSrc) (r ColSrc) (nl i64) (i i64) (n i64) (used (!map str bool))
+                        (next-k (map str i64)) (acc (pvec str))) -> (pvec str)
+    (if (fx>= i n) acc
+      (let* ((raw (pair-ref l r nl i))
              (lo (string-downcase raw)))
         (if (not (map-has used lo))
-          (dedup-names-lp src (fx+ i 1) n (map-put used lo t) next-k (pvec-push acc raw))
+          (dedup-names-lp l r nl (fx+ i 1) n (map-put used lo t) next-k (pvec-push acc raw))
           (let* ((k0 (map-get next-k lo))
                  (pr (disambig-name raw lo used (if (null k0) 1 k0)))
-                 (out (car pr))
                  (nk (cdr pr)))
-            (dedup-names-lp src (fx+ i 1) n
+            (dedup-names-lp l r nl (fx+ i 1) n
                             (map-put used (cat lo "_" (str (fx- nk 1))) t)
                             (map-put next-k lo nk)
-                            (pvec-push acc out)))))))
+                            (pvec-push acc (car pr))))))))
 
-  ;; Compute unique output column names for inner/left joins matching the explicit aliased select list.
-  (def- join-out-names ((lcs (pvec str)) (rcs (pvec str))) -> (pvec str)
-    (let* ((s1 (dedup-names-lp lcs 0 (pvec-len lcs) (make-map) (make-map) (pvec-empty)))
-           (s2 (dedup-names-lp rcs 0 (pvec-len rcs) (dedupst-used s1) (dedupst-next-k s1) (dedupst-acc s1))))
-      (dedupst-acc s2)))
+  ;; Deduplicated output names of l ++ r.
+  (def- dedup-names ((l ColSrc) (r ColSrc) (nl i64) (n i64)) -> (pvec str)
+    (dedup-names-lp l r nl 0 n (make-map) (make-map) (pvec-empty)))
 
-  ;; O(1) SQL fragment rope avoiding O(D^2) string copying across nested plan subqueries.
+  ;; SQL text tree avoiding O(D^2) string copying across nested plan subqueries: reversed fragment lists around child
+  ;; subqueries.
   (data SqlRope
-    (SrStr (s str))
-    (SrCat (l SqlRope) (r SqlRope)))
+    (SrText (frags (list str)))
+    (SrWrap (pre (list str)) (r SqlRope) (suf (list str)))
+    (SrPair (pre (list str)) (l SqlRope) (mid (list str)) (r SqlRope) (suf (list str))))
 
-  ;; Bottom-up plan output carrying O(1) SQL rope, resolved column names + cached ColRefs, and bind-param state.
+  ;; Bottom-up plan output carrying its SQL rope, output columns, and bind-param state.
   (struct PlanOut
     (rope SqlRope)
-    (cols (pvec str))
-    (ucols (pvec ColRef))
+    (cols ColSrc)
     (next-idx i64)
     (params (list s/DwVal)))
 
-  ;; Concatenate two SqlRopes in O(1).
-  (def- sr-cat ((a SqlRope) (b SqlRope)) -> SqlRope
-    (SrCat a b))
+  ;; Pending work left of the text already collected by `sr-collect-lp`.
+  (data RopeWork
+    (RkEnd)
+    (RkText (frags (list str)) (k RopeWork))
+    (RkRope (r SqlRope) (k RopeWork)))
 
-  ;; Wrap rope r with literal prefix and suffix in O(1).
-  (def- sr-wrap ((pre str) (r SqlRope) (suf str)) -> SqlRope
-    (SrCat (SrStr pre) (SrCat r (SrStr suf))))
+  ;; Prepend reversed fragments rs to acc in text order.
+  (def- sr-prepend ((rs (list str)) (acc (list str))) -> (list str)
+    (if (null rs) acc (sr-prepend (cdr rs) (cons (car rs) acc))))
 
-  ;; Concatenate a reversed list of SqlRopes left-to-right into one rope in O(K).
-  (def- sr-cat-rev ((rs (list SqlRope)) (acc (? SqlRope))) -> SqlRope
-    (if (null rs)
-      (if (null acc) (SrStr "") acc)
-      (let ((cur (car rs)))
-        (sr-cat-rev (cdr rs) (if (null acc) cur (SrCat cur acc))))))
+  ;; Iterative O(1)-stack right-to-left traversal collecting all fragments of r, then k, in text order in O(N).
+  (def- sr-collect-lp ((r (? SqlRope)) (k RopeWork) (acc (list str))) -> (list str)
+    (if (null r)
+      (match k
+        ((RkEnd) acc)
+        ((RkText rs k1) (sr-collect-lp nil k1 (sr-prepend rs acc)))
+        ((RkRope r1 k1) (sr-collect-lp r1 k1 acc)))
+      (match r
+        ((SrText rs) (sr-collect-lp nil k (sr-prepend rs acc)))
+        ((SrWrap pre c suf) (sr-collect-lp c (RkText pre k) (sr-prepend suf acc)))
+        ((SrPair pre a mid b suf) (sr-collect-lp b (RkText mid (RkRope a (RkText pre k))) (sr-prepend suf acc))))))
 
-  ;; Iterative O(1)-stack traversal pushing all SqlRope leaf strings onto rev-acc in O(N).
-  (def- sr-collect-lp ((stk (list SqlRope)) (rev-acc (list str))) -> (list str)
-    (if (null stk)
-      rev-acc
-      (let ((rest (cdr stk)))
-        (match (car stk)
-          ((SrStr s) (sr-collect-lp rest (if (fx= (len s) 0) rev-acc (cons s rev-acc))))
-          ((SrCat l r) (sr-collect-lp (cons l (cons r rest)) rev-acc))))))
-
-  ;; Flatten a SqlRope into one string in O(N) time and O(1) call stack.
-  (def- sr-to-str ((r SqlRope)) -> str
-    (bytes-concat (reverse (sr-collect-lp (list r) nil))))
-
-  ;; Build synthetic column names, unqualified ColRefs, and SELECT list for PlanEmpty(n) (1 <= n <= 4096).
-  (def- empty-cols-lp ((i i64) (n i64) (cols (pvec str)) (ucols (pvec ColRef))
-                       (frags (list str))) -> (tuple (pvec str) (pvec ColRef) str)
+  ;; Build synthetic column names and SELECT list for PlanEmpty(n) (1 <= n <= 4096).
+  (def- empty-cols-lp ((i i64) (n i64) (cols (pvec str)) (acc (list str)) (idx i64) (ps (list s/DwVal))) -> PlanOut
     (if (fx>= i n)
-      (vec cols ucols (bytes-concat (reverse (cons " WHERE FALSE" frags))))
+      (make-planout (SrText (cons " WHERE FALSE" acc)) (names-src cols) idx ps)
       (let ((nm (cat "_e" (str i))))
-        (empty-cols-lp (fx+ i 1) n (pvec-push cols nm) (pvec-push ucols (make-colref "" nm))
-                       (cons (cat (if (fx> i 0) ", " "SELECT ") "NULL AS " nm) frags)))))
+        (empty-cols-lp (fx+ i 1) n (pvec-push cols nm) (emit acc (if (fx> i 0) ", NULL AS " "SELECT NULL AS ") nm) idx ps))))
 
   ;; Render a PlanEmpty(n) leaf node (fail-closed above 4096 and on PostgreSQL where untyped NULL resolves to text).
   (def- render-empty-leaf ((d SqlDialect) (n i64) (idx i64) (ps (list s/DwVal))) -> (res/Result PlanOut s/DwErr)
@@ -661,335 +633,294 @@
       ((fx> n 4096) (res/Err (s/DwErrCorrupt "sql_render: PlanEmpty column count exceeds limit")))
       ((match d ((DialectPostgres) t) (_ nil))
        (res/Err (s/DwErrUnsupported "sql_render: PostgreSQL export does not support untyped PlanEmpty")))
-      ((fx<= n 0) (res/Ok (make-planout (SrStr "SELECT 1 WHERE FALSE") (pvec-empty) (pvec-empty) idx ps)))
-      (t (let ((t3 (empty-cols-lp 0 n (pvec-empty) (pvec-empty) nil)))
-           (res/Ok (make-planout (SrStr (vec-ref t3 2)) (vec-ref t3 0) (vec-ref t3 1) idx ps))))))
+      ((fx<= n 0) (res/Ok (make-planout (SrText (list "SELECT 1 WHERE FALSE")) (names-src (pvec-empty)) idx ps)))
+      (t (res/Ok (empty-cols-lp 0 n (pvec-empty) nil idx ps)))))
 
-  ;; Compute output column names of PlanHashAgg; fails closed on OOB group column index.
-  (def- agg-out-names ((ics (pvec str)) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))
-                       (gi i64) (ng i64) (ai i64) (na i64) (acc (pvec str))) -> (res/Result (pvec str) s/DwErr)
+  ;; Append the names of group columns gcs[gi..ng) (already checked) and aggregate aliases aggs[ai..na) to acc.
+  (def- agg-out-names ((ics ColSrc) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec))
+                       (gi i64) (ng i64) (ai i64) (na i64) (acc (pvec str))) -> (pvec str)
     (cond
-      ((fx< gi ng)
-       (let ((ci (pvec-ref gcs gi)))
-         (if (or (fx< ci 0) (fx>= ci (pvec-len ics)))
-           (res/Err (s/DwErrCorrupt "column index out of range"))
-           (agg-out-names ics gcs aggs (fx+ gi 1) ng ai na (pvec-push acc (pvec-ref ics ci))))))
-      ((fx< ai na)
-       (agg-out-names ics gcs aggs gi ng (fx+ ai 1) na (pvec-push acc (p/dwaggspec-alias (pvec-ref aggs ai)))))
-      (t (res/Ok acc))))
+      ((fx< gi ng) (agg-out-names ics gcs aggs (fx+ gi 1) ng ai na (pvec-push acc (cs-ref ics (pvec-ref gcs gi)))))
+      ((fx< ai na) (agg-out-names ics gcs aggs gi ng (fx+ ai 1) na (pvec-push acc (p/dwaggspec-alias (pvec-ref aggs ai)))))
+      (t acc)))
 
-  (def- render-aggs ((d SqlDialect) (ics (pvec ColRef)) (aggs (pvec p/DwAggSpec)) (i i64) (n i64) (has-g bool)
+  ;; Map aggregate op to its SQL call up to the argument.
+  (def- agg-open-sql ((op p/DwAggOp)) -> str
+    (match op
+      ((p/AggCountStar) "COUNT(*") ((p/AggCount) "COUNT(") ((p/AggCountDistinct) "COUNT(DISTINCT ")
+      ((p/AggSum) "SUM(") ((p/AggAvg) "AVG(") ((p/AggMin) "MIN(") ((p/AggMax) "MAX(")))
+
+  ;; Append aggregate select items aggs[i..n) to acc; has-g marks preceding group columns.
+  (def- render-aggs ((cx RCtx) (aggs (pvec p/DwAggSpec)) (i i64) (n i64) (has-g bool)
                      (idx i64) (ps (list s/DwVal)) (acc (list str))) -> (res/Result RenderSt s/DwErr)
     (if (fx>= i n)
-      (res/Ok (make-renderst (bytes-concat (reverse acc)) idx ps))
+      (res/Ok (make-renderst acc idx ps))
       (let* ((sp (pvec-ref aggs i))
-             (sep (if (or has-g (fx> i 0)) ", " ""))
+             (op (p/dwaggspec-op sp))
              (aex (p/dwaggspec-expr sp))
-             (ex-res
-               (cond
-                 ((match (p/dwaggspec-op sp) ((p/AggCountStar) t) (_ nil))
-                  (res/Ok (make-renderst "*" idx ps)))
-                 ((not (null aex)) (render-expr d ics aex idx ps))
-                 (t
-                  (match (col-name-at ics (p/dwaggspec-col sp))
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok qn) (res/Ok (make-renderst qn idx ps))))))))
-        (match ex-res
+             (acc1 (cons (agg-open-sql op) (if (or has-g (fx> i 0)) (cons ", " acc) acc))))
+        (match (cond
+                 ((match op ((p/AggCountStar) t) (_ nil)) (res/Ok (make-renderst acc1 idx ps)))
+                 ((not (null aex)) (render-work-lp cx aex nil 0 (RwEnd) idx ps acc1))
+                 (t (match (push-col cx (p/dwaggspec-col sp) acc1)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok a2) (res/Ok (make-renderst a2 idx ps))))))
           ((res/Err e) (res/Err e))
           ((res/Ok st)
-           (match (sql-quote-ident (p/dwaggspec-alias sp))
-             ((res/Err e) (res/Err e))
-             ((res/Ok qa)
-              (let ((fn-sql (match (p/dwaggspec-op sp)
-                              ((p/AggCountStar) "COUNT(*)")
-                              ((p/AggCount) (cat "COUNT(" (renderst-sql st) ")"))
-                              ((p/AggCountDistinct) (cat "COUNT(DISTINCT " (renderst-sql st) ")"))
-                              ((p/AggSum) (cat "SUM(" (renderst-sql st) ")"))
-                              ((p/AggAvg) (cat "AVG(" (renderst-sql st) ")"))
-                              ((p/AggMin) (cat "MIN(" (renderst-sql st) ")"))
-                              ((p/AggMax) (cat "MAX(" (renderst-sql st) ")")))))
-                (render-aggs d ics aggs (fx+ i 1) n has-g (renderst-next-idx st) (renderst-params st)
-                             (cons (cat sep fn-sql " AS " qa) acc))))))))))
+           (let ((qa (quote-ident (p/dwaggspec-alias sp))))
+             (if (null qa) (res/Err (ident-err (p/dwaggspec-alias sp)))
+               (render-aggs cx aggs (fx+ i 1) n has-g (renderst-next-idx st) (renderst-params st)
+                            (emit (renderst-frags st) ") AS " qa)))))))))
 
-  (def- render-group-cols ((ics (pvec ColRef)) (gcs (pvec i64)) (i i64) (n i64) (acc (list str))) -> (res/Result str s/DwErr)
-    (if (fx>= i n) (res/Ok (bytes-concat (reverse acc)))
-      (match (col-name-at ics (pvec-ref gcs i))
-        ((res/Err e) (res/Err e))
-        ((res/Ok qn) (render-group-cols ics gcs (fx+ i 1) n (cons (cat (if (fx> i 0) ", " "") qn) acc))))))
-
-  (def- render-order-keys ((ocs (pvec ColRef)) (ks (pvec p/DwSortKey)) (i i64) (n i64) (acc (list str))) -> (res/Result str s/DwErr)
-    (if (fx>= i n) (res/Ok (bytes-concat (reverse acc)))
-      (let ((k (pvec-ref ks i)))
-        (match (col-name-at ocs (p/dwsortkey-col k))
-          ((res/Err e) (res/Err e))
-          ((res/Ok qn)
-           (render-order-keys ocs ks (fx+ i 1) n
-                              (cons (cat (if (fx> i 0) ", " "") qn
-                                         (if (p/dwsortkey-desc k) " DESC" " ASC")
-                                         (if (p/dwsortkey-nulls-first k) " NULLS FIRST" " NULLS LAST")) acc)))))))
-
-  (def- render-scan-proj ((all-cs (pvec ColRef)) (proj (pvec i64)) (i i64) (n i64) (acc (list str))) -> (res/Result str s/DwErr)
-    (cond
-      ((fx= n 0) (res/Ok "*"))
-      ((fx>= i n) (res/Ok (bytes-concat (reverse acc))))
-      (t
-       (match (col-name-at all-cs (pvec-ref proj i))
-         ((res/Err e) (res/Err e))
-         ((res/Ok qn) (render-scan-proj all-cs proj (fx+ i 1) n (cons (cat (if (fx> i 0) ", " "") qn) acc)))))))
-
-  (def- render-join-keys ((lcs (pvec ColRef)) (rcs (pvec ColRef)) (lk (pvec i64)) (rk (pvec i64))
-                          (i i64) (n i64) (acc (list str))) -> (res/Result str s/DwErr)
-    (if (fx>= i n) (res/Ok (bytes-concat (reverse acc)))
-      (match (col-name-at lcs (pvec-ref lk i))
-        ((res/Err e) (res/Err e))
-        ((res/Ok qlk)
-         (match (col-name-at rcs (pvec-ref rk i))
-           ((res/Err e) (res/Err e))
-           ((res/Ok qrk)
-            (render-join-keys lcs rcs lk rk (fx+ i 1) n
-                              (cons (cat (if (fx> i 0) " AND " "") "_l." qlk " = _r." qrk) acc))))))))
-
-  ;; Tag join columns with explicit ColRef qualifier metadata ("_l." or "_r.").
-  (def- qual-cols-lp ((pfx str) (cs (pvec str)) (i i64) (n i64) (acc (pvec ColRef))) -> (pvec ColRef)
-    (if (fx>= i n) acc (qual-cols-lp pfx cs (fx+ i 1) n (pvec-push acc (make-colref pfx (pvec-ref cs i))))))
-
-  ;; Build join-qualified ColRef vector for residual predicate rendering.
-  (def- qual-join-cols ((lcs (pvec str)) (rcs (pvec str))) -> (pvec ColRef)
-    (qual-cols-lp "_r." rcs 0 (pvec-len rcs) (qual-cols-lp "_l." lcs 0 (pvec-len lcs) (pvec-empty))))
-
-  ;; Render explicit aliased select items for one side of an inner/left join.
-  (def- render-join-side-sel ((pfx str) (src (pvec str)) (out (pvec str)) (out-off i64)
-                              (i i64) (n i64) (has-prev bool) (acc (list str))) -> (res/Result (list str) s/DwErr)
+  ;; Append sort keys ks[i..n) to acc, separated by ", ".
+  (def- render-order-keys ((ocs ColSrc) (ks (pvec p/DwSortKey)) (i i64) (n i64) (acc (list str)))
+                          -> (res/Result (list str) s/DwErr)
     (if (fx>= i n) (res/Ok acc)
-      (match (sql-quote-ident (pvec-ref src i))
-        ((res/Err e) (res/Err e))
-        ((res/Ok qs)
-         (match (sql-quote-ident (pvec-ref out (fx+ out-off i)))
-           ((res/Err e) (res/Err e))
-           ((res/Ok qo)
-            (render-join-side-sel pfx src out out-off (fx+ i 1) n t
-                                  (cons (cat (if has-prev ", " "") pfx qs " AS " qo) acc))))))))
+      (let* ((k (pvec-ref ks i)) (qn (col-quoted ocs (p/dwsortkey-col k))))
+        (if (null qn) (res/Err (col-err ocs (p/dwsortkey-col k)))
+          (render-order-keys ocs ks (fx+ i 1) n
+                             (emit (if (fx> i 0) (cons ", " acc) acc) qn
+                                   (if (p/dwsortkey-desc k)
+                                     (if (p/dwsortkey-nulls-first k) " DESC NULLS FIRST" " DESC NULLS LAST")
+                                     (if (p/dwsortkey-nulls-first k) " ASC NULLS FIRST" " ASC NULLS LAST"))))))))
 
-  ;; Render explicit aliased SELECT list for inner/left joins using precomputed deduplicated output names `out`.
-  (def- render-join-select ((lcs (pvec str)) (rcs (pvec str)) (out (pvec str))) -> (res/Result str s/DwErr)
-    (let ((nl (pvec-len lcs)) (nr (pvec-len rcs)))
-      (if (and (fx= nl 0) (fx= nr 0))
-        (res/Ok "*")
-        (match (render-join-side-sel "_l." lcs out 0 0 nl nil nil)
-          ((res/Err e) (res/Err e))
-          ((res/Ok a1)
-           (match (render-join-side-sel "_r." rcs out nl 0 nr (fx> nl 0) a1)
-             ((res/Err e) (res/Err e))
-             ((res/Ok a2) (res/Ok (bytes-concat (reverse a2))))))))))
+  ;; Append join key equalities lk[i..n) = rk[i..n) to acc, separated by " AND ".
+  (def- render-join-keys ((lcs ColSrc) (rcs ColSrc) (lk (pvec i64)) (rk (pvec i64))
+                          (i i64) (n i64) (acc (list str))) -> (res/Result (list str) s/DwErr)
+    (if (fx>= i n) (res/Ok acc)
+      (let* ((li (pvec-ref lk i)) (ri (pvec-ref rk i)) (qlk (col-quoted lcs li)))
+        (if (null qlk) (res/Err (col-err lcs li))
+          (let ((qrk (col-quoted rcs ri)))
+            (if (null qrk) (res/Err (col-err rcs ri))
+              (render-join-keys lcs rcs lk rk (fx+ i 1) n
+                                (emit acc (if (fx> i 0) " AND _l." "_l.") qlk " = _r." qrk))))))))
 
-  (def- render-proj-list ((d SqlDialect) (ics (pvec ColRef)) (es (pvec p/DwExpr)) (nms (pvec str)) (i i64) (n i64)
-                          (idx i64) (ps (list s/DwVal)) (acc (list str))) -> (res/Result RenderSt s/DwErr)
-    (if (fx>= i n) (res/Ok (make-renderst (bytes-concat (reverse acc)) idx ps))
-      (match (render-expr d ics (pvec-ref es i) idx ps)
-        ((res/Err e) (res/Err e))
-        ((res/Ok st)
-         (match (sql-quote-ident (pvec-ref nms i))
-           ((res/Err e) (res/Err e))
-           ((res/Ok qa)
-            (render-proj-list d ics es nms (fx+ i 1) n (renderst-next-idx st) (renderst-params st)
-                              (cons (cat (if (fx> i 0) ", " "") (renderst-sql st) " AS " qa) acc))))))))
+  ;; Append explicit aliased select items for join columns i..n of l ++ r with deduplicated output names `out`.
+  (def- render-join-select ((l ColSrc) (r ColSrc) (out (pvec str)) (nl i64) (i i64) (n i64) (acc (list str)))
+                           -> (res/Result (list str) s/DwErr)
+    (if (fx>= i n) (res/Ok acc)
+      (let* ((raw (pair-ref l r nl i)) (nm (pvec-ref out i)) (qs (quote-ident raw)))
+        (if (null qs) (res/Err (ident-err raw))
+          (let ((qo (if (equal raw nm) qs (quote-ident nm))))
+            (if (null qo) (res/Err (ident-err nm))
+              (render-join-select l r out nl (fx+ i 1) n
+                                  (emit (if (fx> i 0) (cons ", " acc) acc) (if (fx< i nl) "_l." "_r.") qs " AS " qo))))))))
 
-  (def- render-win-frame ((op p/DwWinOp) (fpre i64) (ffol i64)) -> str
+  ;; Append one window frame bound: v < 0 is UNBOUNDED and 0 is CURRENT ROW, else v rows. dir is " PRECEDING"/" FOLLOWING".
+  (def- emit-frame-bound ((acc (list str)) (v i64) (dir str)) -> (list str)
+    (cond ((fx< v 0) (emit acc "UNBOUNDED" dir)) ((fx= v 0) (cons "CURRENT ROW" acc)) (t (emit acc (str v) dir))))
+
+  ;; Map window op to its select-item text up to the first argument.
+  (def- win-open-sql ((op p/DwWinOp)) -> str
     (match op
-      (p/WinRowNumber "")
-      (p/WinRank "")
-      (p/WinDenseRank "")
-      (p/WinLag "")
-      (p/WinLead "")
-      (_ (let ((lo-s (cond ((fx< fpre 0) "UNBOUNDED PRECEDING") ((fx= fpre 0) "CURRENT ROW") (t (cat (str fpre) " PRECEDING"))))
-               (hi-s (cond ((fx< ffol 0) "UNBOUNDED FOLLOWING") ((fx= ffol 0) "CURRENT ROW") (t (cat (str ffol) " FOLLOWING")))))
-           (cat " ROWS BETWEEN " lo-s " AND " hi-s)))))
+      (p/WinRowNumber ", ROW_NUMBER(") (p/WinRank ", RANK(") (p/WinDenseRank ", DENSE_RANK(")
+      (p/WinSum ", SUM(") (p/WinAvg ", AVG(") (p/WinMin ", MIN(") (p/WinMax ", MAX(")
+      (p/WinLag ", LAG(") (p/WinLead ", LEAD(")))
 
-  (def- render-win-specs ((d SqlDialect) (ics (pvec ColRef)) (specs (pvec p/DwWinSpec)) (i i64) (n i64)
+  ;; Append the PARTITION BY and ORDER BY parts of one window specification.
+  (def- render-win-over ((ics ColSrc) (pcs (pvec i64)) (oks (pvec p/DwSortKey)) (acc (list str)))
+                        -> (res/Result (list str) s/DwErr)
+    (let ((np (pvec-len pcs)) (no (pvec-len oks)))
+      (match (if (fx= np 0) (res/Ok acc) (render-cols ics pcs 0 np (cons "PARTITION BY " acc)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok a1)
+         (if (fx= no 0) (res/Ok a1)
+           (render-order-keys ics oks 0 no (cons (if (fx= np 0) "ORDER BY " " ORDER BY ") a1)))))))
+
+  ;; Append window select items specs[i..n) to acc.
+  (def- render-win-specs ((cx RCtx) (specs (pvec p/DwWinSpec)) (i i64) (n i64)
                           (idx i64) (ps (list s/DwVal)) (acc (list str))) -> (res/Result RenderSt s/DwErr)
-    (if (fx>= i n) (res/Ok (make-renderst (bytes-concat (reverse acc)) idx ps))
-      (let* ((sp (pvec-ref specs i)) (op (p/dwwinspec-op sp)) (col (p/dwwinspec-col sp))
-             (pcs (p/dwwinspec-part-cols sp)) (oks (p/dwwinspec-order-keys sp))
+    (if (fx>= i n) (res/Ok (make-renderst acc idx ps))
+      (let* ((sp (pvec-ref specs i)) (op (p/dwwinspec-op sp)) (ics (rctx-cols cx)) (off (p/dwwinspec-offset sp))
              (no-col (match op (p/WinRowNumber t) (p/WinRank t) (p/WinDenseRank t) (_ nil)))
-             (is-shift (match op (p/WinLag t) (p/WinLead t) (_ nil))))
-        (if (and is-shift (fx< (p/dwwinspec-offset sp) 0))
+             (is-shift (match op (p/WinLag t) (p/WinLead t) (_ nil)))
+             (has-def (and is-shift (not (s/dw-val-null-p (p/dwwinspec-default-val sp)))))
+             (a0 (cons (win-open-sql op) acc)))
+        (if (and is-shift (fx< off 0))
           (res/Err (s/DwErrInvalidArg "sql_render: window LAG/LEAD offset must be >= 0"))
-          (match (if no-col (res/Ok "") (col-name-at ics col))
+          (match (if no-col (res/Ok a0) (push-col cx (p/dwwinspec-col sp) a0))
             ((res/Err e) (res/Err e))
-            ((res/Ok qcol)
-             (match (sql-quote-ident (p/dwwinspec-alias sp))
-               ((res/Err e) (res/Err e))
-               ((res/Ok qal)
-                (match (if (fx= (pvec-len pcs) 0) (res/Ok "") (render-group-cols ics pcs 0 (pvec-len pcs) nil))
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok psql)
-                   (match (if (fx= (pvec-len oks) 0) (res/Ok "") (render-order-keys ics oks 0 (pvec-len oks) nil))
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok osql)
-                      (let* ((over-body (cat (if (fx> (len psql) 0) (cat "PARTITION BY " psql) "")
-                                             (if (and (fx> (len psql) 0) (fx> (len osql) 0)) " " "")
-                                             (if (fx> (len osql) 0) (cat "ORDER BY " osql) "")
-                                             (render-win-frame op (p/dwwinspec-frame-pre sp) (p/dwwinspec-frame-fol sp))))
-                             (has-def (not (s/dw-val-null-p (p/dwwinspec-default-val sp))))
-                             (def-st (if (and has-def is-shift)
-                                       (make-renderst (cat ", " (placeholder d idx)) (fx+ idx 1) (cons (p/dwwinspec-default-val sp) ps))
-                                       (make-renderst "" idx ps)))
-                             (fn-s (match op
-                                     (p/WinRowNumber "ROW_NUMBER()")
-                                     (p/WinRank "RANK()")
-                                     (p/WinDenseRank "DENSE_RANK()")
-                                     (p/WinSum (cat "SUM(" qcol ")"))
-                                     (p/WinAvg (cat "AVG(" qcol ")"))
-                                     (p/WinMin (cat "MIN(" qcol ")"))
-                                     (p/WinMax (cat "MAX(" qcol ")"))
-                                     (p/WinLag (cat "LAG(" qcol ", " (str (p/dwwinspec-offset sp)) (renderst-sql def-st) ")"))
-                                     (p/WinLead (cat "LEAD(" qcol ", " (str (p/dwwinspec-offset sp)) (renderst-sql def-st) ")")))))
-                        (render-win-specs d ics specs (fx+ i 1) n (renderst-next-idx def-st) (renderst-params def-st)
-                                          (cons (cat ", " fn-s " OVER (" over-body ") AS " qal) acc)))))))))))))))
+            ((res/Ok a1)
+             (let ((qal (quote-ident (p/dwwinspec-alias sp)))
+                   (a2 (cond ((not is-shift) a1)
+                             (has-def (emit a1 ", " (str off) ", " (rctx-sigil cx) (str idx)))
+                             (t (emit a1 ", " (str off))))))
+               (if (null qal) (res/Err (ident-err (p/dwwinspec-alias sp)))
+                 (match (render-win-over ics (p/dwwinspec-part-cols sp) (p/dwwinspec-order-keys sp) (cons ") OVER (" a2))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok a3)
+                    (let ((a4 (if (or no-col is-shift) a3
+                                (emit-frame-bound
+                                  (cons " AND " (emit-frame-bound (cons " ROWS BETWEEN " a3) (p/dwwinspec-frame-pre sp) " PRECEDING"))
+                                  (p/dwwinspec-frame-fol sp) " FOLLOWING"))))
+                      (render-win-specs cx specs (fx+ i 1) n (if has-def (fx+ idx 1) idx)
+                                        (if has-def (cons (p/dwwinspec-default-val sp) ps) ps)
+                                        (emit a4 ") AS " qal)))))))))))))
 
-  ;; Render dialect-specific LIMIT / OFFSET clause, clamping negative limits to 0 and handling unlimited-with-offset.
-  (def- render-limit-clause ((d SqlDialect) (lim i64) (off i64)) -> str
-    (let ((off-s (if (fx> off 0) (cat " OFFSET " (str off)) ""))
-          (cl (if (fx< lim 0) 0 lim)))
-      (if (fx>= cl (DW-LIMIT-ALL))
-        (match d
-          ((DialectSqlite) (cat " LIMIT -1" off-s))
-          (_ (cat " LIMIT ALL" off-s)))
-        (cat " LIMIT " (str cl) off-s))))
+  ;; Append window output column aliases onto names in O(|specs|) via persistent pvec-push.
+  (def- push-win-cols ((specs (pvec p/DwWinSpec)) (i i64) (n i64) (names (pvec str))) -> (pvec str)
+    (if (fx>= i n) names
+      (push-win-cols specs (fx+ i 1) n (pvec-push names (p/dwwinspec-alias (pvec-ref specs i))))))
 
-  ;; Finalize SQL for a PlanHashJoin once both child PlanOut values (sl, sr) have been rendered (O(1) rope + cached ucols).
+  ;; Append dialect-specific LIMIT / OFFSET clause, clamping negative limits to 0 and handling unlimited-with-offset.
+  (def- render-limit-clause ((d SqlDialect) (lim i64) (off i64) (acc (list str))) -> (list str)
+    (let ((a1 (cond
+                ((fx< lim 0) (cons " LIMIT 0" acc))
+                ((fx< lim (DW-LIMIT-ALL)) (emit acc " LIMIT " (str lim)))
+                (t (cons (match d ((DialectSqlite) " LIMIT -1") (_ " LIMIT ALL")) acc)))))
+      (if (fx> off 0) (emit a1 " OFFSET " (str off)) a1)))
+
+  ;; Finalize SQL for a PlanHashJoin once both child PlanOut values (sl, sr) have been rendered.
   (def- finish-hash-join ((d SqlDialect) (jk p/DwJoinKind)
                           (lk (pvec i64)) (rk (pvec i64)) (resid (? p/DwPred))
                           (sl PlanOut) (sr PlanOut)) -> (res/Result PlanOut s/DwErr)
-    (let ((lcs (planout-cols sl)) (rcs (planout-cols sr)))
-      (match (render-join-keys (planout-ucols sl) (planout-ucols sr) lk rk 0 (pvec-len lk) nil)
+    (let* ((lcs (planout-cols sl)) (rcs (planout-cols sr))
+           (semi (match jk ((p/JoinSemi) t) ((p/JoinAnti) t) (_ nil)))
+           (c0 (list (if semi ") AS _r WHERE " ") AS _r ON "))))
+      (match (render-join-keys lcs rcs lk rk 0 (pvec-len lk) (if (null resid) c0 (cons "(" c0)))
         ((res/Err e) (res/Err e))
         ((res/Ok on-eq)
-         (let ((ex-res (if (null resid)
-                         (res/Ok (make-renderst on-eq (planout-next-idx sr) (planout-params sr)))
-                         (match (render-pred d (qual-join-cols lcs rcs) resid (planout-next-idx sr) (planout-params sr))
-                           ((res/Err e) (res/Err e))
-                           ((res/Ok sres) (res/Ok (make-renderst (cat "(" on-eq " AND " (renderst-sql sres) ")")
-                                                                 (renderst-next-idx sres) (renderst-params sres))))))))
-           (match ex-res
-             ((res/Err e) (res/Err e))
-             ((res/Ok cond-st)
-              (let ((c-sql (renderst-sql cond-st))
-                    (c-idx (renderst-next-idx cond-st))
-                    (c-ps (renderst-params cond-st)))
-                (match jk
-                  ((p/JoinSemi)
-                   (res/Ok (make-planout
-                             (sr-cat (sr-wrap "SELECT _l.* FROM (" (planout-rope sl) ") AS _l WHERE EXISTS (SELECT 1 FROM (")
-                                     (sr-cat (planout-rope sr) (SrStr (cat ") AS _r WHERE " c-sql ")"))))
-                             lcs (planout-ucols sl) c-idx c-ps)))
-                  ((p/JoinAnti)
-                   (res/Ok (make-planout
-                             (sr-cat (sr-wrap "SELECT _l.* FROM (" (planout-rope sl) ") AS _l WHERE NOT EXISTS (SELECT 1 FROM (")
-                                     (sr-cat (planout-rope sr) (SrStr (cat ") AS _r WHERE " c-sql ")"))))
-                             lcs (planout-ucols sl) c-idx c-ps)))
-                  (_
-                   (let ((jout (join-out-names lcs rcs)))
-                     (match (render-join-select lcs rcs jout)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok jsel)
-                        (let ((jkw (match jk ((p/JoinLeft) "LEFT JOIN") (_ "INNER JOIN"))))
-                          (res/Ok (make-planout
-                                    (sr-cat (sr-wrap (cat "SELECT " jsel " FROM (") (planout-rope sl) (cat ") AS _l " jkw " ("))
-                                            (sr-cat (planout-rope sr) (SrStr (cat ") AS _r ON " c-sql))))
-                                    jout (unqual-cols jout) c-idx c-ps))))))))))))))))
-
-  ;; Render a PlanScan leaf node directly without recursion, returning SQL rope and cached output ColRefs.
-  (def- render-scan-leaf ((d SqlDialect) (tabs (map str c/DwTable)) (tn str) (proj (pvec i64))
-                          (pp (? p/DwPred)) (idx i64) (ps (list s/DwVal))) -> (res/Result PlanOut s/DwErr)
-    (match (sql-quote-ident tn)
-      ((res/Err e) (res/Err e))
-      ((res/Ok qt)
-       (let* ((raw-cs (cols-from-table tabs tn))
-              (all-cs (unqual-cols raw-cs)))
-         (match (render-scan-proj all-cs proj 0 (pvec-len proj) nil)
+         (match (if (null resid)
+                  (res/Ok (make-renderst on-eq (planout-next-idx sr) (planout-params sr)))
+                  (render-pred (new-rctx d lcs rcs) resid (planout-next-idx sr) (planout-params sr) (cons " AND " on-eq)))
            ((res/Err e) (res/Err e))
-           ((res/Ok psel)
-            (let ((out-res (if (fx= (pvec-len proj) 0)
-                             (res/Ok (cons raw-cs all-cs))
-                             (match (proj-cols-names raw-cs proj 0 (pvec-len proj) (pvec-empty))
-                               ((res/Err e) (res/Err e))
-                               ((res/Ok ocs) (res/Ok (cons ocs (unqual-cols ocs))))))))
-              (match out-res
-                ((res/Err e) (res/Err e))
-                ((res/Ok opr)
-                 (if (null pp)
-                   (res/Ok (make-planout (SrStr (cat "SELECT " psel " FROM " qt)) (car opr) (cdr opr) idx ps))
-                   (match (render-pred d all-cs pp idx ps)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok wst) (res/Ok (make-planout (SrStr (cat "SELECT " psel " FROM " qt " WHERE " (renderst-sql wst)))
-                                                         (car opr) (cdr opr) (renderst-next-idx wst) (renderst-params wst)))))))))))))))
+           ((res/Ok st)
+            (let ((cond-sql (if (null resid) (renderst-frags st) (cons ")" (renderst-frags st))))
+                  (c-idx (renderst-next-idx st)) (c-ps (renderst-params st)))
+              (if semi
+                (res/Ok (make-planout
+                          (SrPair (list "SELECT _l.* FROM (") (planout-rope sl)
+                                  (list (match jk ((p/JoinSemi) ") AS _l WHERE EXISTS (SELECT 1 FROM (")
+                                                  (_ ") AS _l WHERE NOT EXISTS (SELECT 1 FROM (")))
+                                  (planout-rope sr) (cons ")" cond-sql))
+                          lcs c-idx c-ps))
+                (let* ((nl (cs-len lcs)) (n (fx+ nl (cs-len rcs))) (jout (dedup-names lcs rcs nl n))
+                       (pre (list "SELECT ")))
+                  (match (if (fx= n 0) (res/Ok (cons "*" pre)) (render-join-select lcs rcs jout nl 0 n pre))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok jsel)
+                     (res/Ok (make-planout
+                               (SrPair (cons " FROM (" jsel) (planout-rope sl)
+                                       (list (match jk ((p/JoinLeft) ") AS _l LEFT JOIN (") (_ ") AS _l INNER JOIN (")))
+                                       (planout-rope sr) cond-sql)
+                               (names-src jout) c-idx c-ps)))))))))))))
 
-  ;; Explicit continuation frames for O(1)-stack, strict O(D)-time plan rendering on Wasm32 --wasm-compact.
+  ;; Columns of table or CTE tn; CTE names in env shadow tables. An unknown name has no columns.
+  (def- scan-cols ((tabs (map str c/DwTable)) (env (map str (pvec str))) (tn str)) -> ColSrc
+    (let ((ns (map-get env tn)))
+      (if (null ns)
+        (let ((tbl (map-get tabs tn)))
+          (if (null tbl) (names-src (pvec-empty))
+            (make-colsrc (pvec-empty) (s/dwschema-cols (c/dwtable-schema tbl)) nil)))
+        (names-src ns))))
+
+  ;; Render a PlanScan leaf node directly without recursion.
+  (def- render-scan-leaf ((d SqlDialect) (tabs (map str c/DwTable)) (env (map str (pvec str))) (tn str) (proj (pvec i64))
+                          (pp (? p/DwPred)) (idx i64) (ps (list s/DwVal))) -> (res/Result PlanOut s/DwErr)
+    (let ((qt (quote-ident tn)))
+      (if (null qt) (res/Err (ident-err tn))
+        (let* ((all-cs (scan-cols tabs env tn))
+               (np (pvec-len proj))
+               (ocs (if (fx= np 0) all-cs (make-colsrc (colsrc-names all-cs) (colsrc-defs all-cs) proj)))
+               (pre (list "SELECT ")))
+          (match (if (fx= np 0) (res/Ok (cons "*" pre)) (render-cols all-cs proj 0 np pre))
+            ((res/Err e) (res/Err e))
+            ((res/Ok psel)
+             (let ((from (emit psel " FROM " qt)))
+               (if (null pp) (res/Ok (make-planout (SrText from) ocs idx ps))
+                 (match (render-pred (new-rctx d all-cs nil) pp idx ps (cons " WHERE " from))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok wst)
+                    (res/Ok (make-planout (SrText (renderst-frags wst)) ocs (renderst-next-idx wst) (renderst-params wst)))))))))))))
+
+  ;; Explicit continuation frames for O(1)-stack, strict O(D)-time plan rendering on Wasm32 --wasm-compact. env maps the
+  ;; CTE names in scope to their output columns, seen holds the lowercase names of one WITH list and ctes its SQL.
   (data PlanFrame
     (PfFilter (pr p/DwPred))
     (PfProject (es (pvec p/DwExpr)) (nms (pvec str)))
     (PfHashAgg (gcs (pvec i64)) (aggs (pvec p/DwAggSpec)))
-    (PfJoinR (tabs (map str c/DwTable)) (jk p/DwJoinKind) (r p/DwPlan)
+    (PfJoinR (env (map str (pvec str))) (jk p/DwJoinKind) (r p/DwPlan)
              (lk (pvec i64)) (rk (pvec i64)) (resid (? p/DwPred)))
     (PfJoinFin (jk p/DwJoinKind) (lk (pvec i64)) (rk (pvec i64)) (resid (? p/DwPred)) (sl PlanOut))
     (PfTopN (ks (pvec p/DwSortKey)) (lim i64) (off i64))
     (PfSort (ks (pvec p/DwSortKey)))
     (PfLimit (lim i64) (off i64))
     (PfDistinct)
-    (PfSetOpR (tabs (map str c/DwTable)) (op p/DwSetOp) (r p/DwPlan))
+    (PfSetOpR (env (map str (pvec str))) (op p/DwSetOp) (r p/DwPlan))
     (PfSetOpFin (op p/DwSetOp) (sl PlanOut))
     (PfWindow (specs (pvec p/DwWinSpec)))
-    (PfWithCte (tabs (map str c/DwTable)) (nm str) (qnm str) (cns (pvec str)) (body p/DwPlan)
-               (ctes (list SqlRope)) (seen (map str bool)))
-    (PfWithBody (ctes (list SqlRope))))
+    (PfWithCte (env (map str (pvec str))) (nm str) (qnm str) (cns (pvec str)) (body p/DwPlan)
+               (ctes (? SqlRope)) (seen (map str bool)))
+    (PfWithBody (env (map str (pvec str))) (ctes (? SqlRope)) (seen (map str bool))))
 
-  ;; One non-recursive transition returned by step-plan-frame so render-plan-lp stays strictly self-tail-recursive.
-  (struct PlanStep (tabs (map str c/DwTable)) (cur (? p/DwPlan)) (done (? PlanOut))
-                   (idx i64) (ps (list s/DwVal)) (frames (list PlanFrame)))
+  ;; Open CTE nm of a WITH list that already holds ctes: reject duplicate CTE names and quote nm.
+  (def- open-with ((env (map str (pvec str))) (nm str) (cns (pvec str)) (body p/DwPlan)
+                   (ctes (? SqlRope)) (seen (map str bool))) -> (res/Result PlanFrame s/DwErr)
+    (let ((lo (string-downcase nm)))
+      (if (map-has seen lo)
+        (res/Err (s/DwErrCorrupt (cat "sql_render: duplicate CTE name: " nm)))
+        (let ((qnm (quote-ident nm)))
+          (if (null qnm) (res/Err (ident-err nm))
+            (res/Ok (PfWithCte env nm qnm cns body ctes (map-put seen lo t))))))))
 
-  ;; Reduce one completed CTE definition: validate column list, emit deduplicated aliases, and reject duplicate CTE names.
-  (def- step-with-cte ((tabs (map str c/DwTable)) (nm str) (qnm str) (cns (pvec str)) (body p/DwPlan)
-                      (ctes (list SqlRope)) (seen (map str bool)) (s0 PlanOut)
-                      (rest (list PlanFrame))) -> (res/Result PlanStep s/DwErr)
-    (let* ((nx (planout-next-idx s0)) (np (planout-params s0)) (r0 (planout-rope s0))
-           (ics0 (planout-cols s0)) (nc (pvec-len cns)) (ni (pvec-len ics0)))
+  ;; Reduce one completed CTE definition s0: validate the column list and emit deduplicated aliases.
+  (def- close-cte ((env (map str (pvec str))) (nm str) (qnm str) (cns (pvec str))
+                   (ctes (? SqlRope)) (seen (map str bool)) (s0 PlanOut)) -> (res/Result PlanFrame s/DwErr)
+    (let* ((ics0 (planout-cols s0)) (nc (pvec-len cns)) (ni (cs-len ics0)))
       (if (and (fx> nc 0) (not (fx= nc ni)))
         (res/Err (s/DwErrCorrupt "sql_render: CTE column count mismatch"))
-        (let* ((eff-cns (if (fx= nc 0) ics0 cns))
-               (ne (pvec-len eff-cns))
-               (dcns (dedupst-acc (dedup-names-lp eff-cns 0 ne (make-map) (make-map) (pvec-empty))))
-               (need-cols (not (pvec-str-eq-lp dcns ics0 0 ne))))
-          (match (if need-cols (render-cte-cols-lp dcns 0 ne nil) (res/Ok ""))
+        (let* ((src (if (fx= nc 0) ics0 (names-src cns)))
+               (dcns (dedup-names src src ni ni))
+               (same (names-eq-lp dcns ics0 0 ni))
+               (h0 (list qnm (if (null ctes) "WITH " ", "))))
+          (match (if same (res/Ok h0) (render-cte-cols-lp dcns 0 ni (cons " (" h0)))
             ((res/Err e) (res/Err e))
-            ((res/Ok col-s)
-             (let* ((ntabs (map-put tabs nm (dummy-table-cols nm dcns)))
-                    (nctes (cons (sr-wrap (cat (if (null ctes) "" ", ") qnm col-s " AS (") r0 ")") ctes)))
-               (match body
-                 ((p/PlanWith nm2 cns2 cte2 body2)
-                  (let ((lo2 (string-downcase nm2)))
-                    (if (map-has seen lo2)
-                      (res/Err (s/DwErrCorrupt (cat "sql_render: duplicate CTE name: " nm2)))
-                      (match (sql-quote-ident nm2)
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok qnm2)
-                         (res/Ok (make-planstep ntabs cte2 nil nx np
-                                   (cons (PfWithCte ntabs nm2 qnm2 cns2 body2 nctes (map-put seen lo2 t)) rest))))))))
-                 (_ (res/Ok (make-planstep ntabs body nil nx np (cons (PfWithBody nctes) rest))))))))))))
+            ((res/Ok h1)
+             (let* ((h2 (cons (if same " AS (" ") AS (") h1)) (r0 (planout-rope s0)))
+               (res/Ok (PfWithBody (map-put env nm dcns)
+                                   (if (null ctes) (SrWrap h2 r0 (list ")")) (SrPair nil ctes h2 r0 (list ")")))
+                                   seen)))))))))
 
-  ;; Reduce one completed child PlanOut `s0` against the top PlanFrame in O(1) rope + cached ColRef propagation.
-  (def- step-plan-frame ((d SqlDialect) (fr PlanFrame) (s0 PlanOut) (rest (list PlanFrame))) -> (res/Result PlanStep s/DwErr)
-    (let ((nx (planout-next-idx s0)) (np (planout-params s0)) (r0 (planout-rope s0))
-          (ics0 (planout-cols s0)) (u0 (planout-ucols s0)) (em (make-map)))
+  ;; Wrap completed child s0 as `pre <child> suf` with output columns cols and bind-param state idx/ps.
+  (def- wrap-ok ((pre (list str)) (s0 PlanOut) (suf (list str)) (cols ColSrc) (idx i64) (ps (list s/DwVal)))
+                -> (res/Result PlanOut s/DwErr)
+    (res/Ok (make-planout (SrWrap pre (planout-rope s0) suf) cols idx ps)))
+
+  ;; Wrap completed child s0 as `SELECT * FROM (<child> suf`, keeping its columns and bind-param state.
+  (def- wrap-star ((s0 PlanOut) (suf (list str))) -> (res/Result PlanOut s/DwErr)
+    (wrap-ok (list "SELECT * FROM (") s0 suf (planout-cols s0) (planout-next-idx s0) (planout-params s0)))
+
+  ;; Finalize a PlanHashAgg over completed child s0. The group column text gs serves the SELECT list and GROUP BY.
+  (def- finish-hash-agg ((cx RCtx) (gcs (pvec i64)) (aggs (pvec p/DwAggSpec)) (s0 PlanOut)) -> (res/Result PlanOut s/DwErr)
+    (let ((ng (pvec-len gcs)) (na (pvec-len aggs)) (ics (rctx-cols cx)))
+      (if (and (fx= ng 0) (fx= na 0))
+        (res/Err (s/DwErrCorrupt "sql_render: empty hash aggregation"))
+        (match (render-cols ics gcs 0 ng nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok gs)
+           (match (render-aggs cx aggs 0 na (fx> ng 0) (planout-next-idx s0) (planout-params s0) (append gs (list "SELECT ")))
+             ((res/Err e) (res/Err e))
+             ((res/Ok s1)
+              (wrap-ok (cons " FROM (" (renderst-frags s1)) s0
+                       (if (fx= ng 0) (list ") AS _a") (append gs (list ") AS _a GROUP BY ")))
+                       (names-src (agg-out-names ics gcs aggs 0 ng 0 na (pvec-empty)))
+                       (renderst-next-idx s1) (renderst-params s1)))))))))
+
+  ;; Text after a sorted child subquery: open followed by the sort keys, which must not be empty.
+  (def- sort-suffix ((cols ColSrc) (ks (pvec p/DwSortKey)) (open str)) -> (res/Result (list str) s/DwErr)
+    (if (fx= (pvec-len ks) 0)
+      (res/Err (s/DwErrCorrupt "sql_render: empty sort key list"))
+      (render-order-keys cols ks 0 (pvec-len ks) (list open))))
+
+  ;; Reduce one completed child PlanOut `s0` against the top PlanFrame: O(1) rope, but windows and joins iterate output columns.
+  (def- step-plan-frame ((d SqlDialect) (fr PlanFrame) (s0 PlanOut)) -> (res/Result PlanOut s/DwErr)
+    (let* ((nx (planout-next-idx s0)) (np (planout-params s0)) (cols (planout-cols s0)) (cx (new-rctx d cols nil)))
       (match fr
         ((PfFilter pr)
-         (match (render-pred d u0 pr nx np)
+         (match (render-pred cx pr nx np (list ") AS _f WHERE "))
            ((res/Err e) (res/Err e))
            ((res/Ok s1)
-            (res/Ok (make-planstep em nil
-                      (make-planout (sr-wrap "SELECT * FROM (" r0 (cat ") AS _f WHERE " (renderst-sql s1)))
-                                    ics0 u0 (renderst-next-idx s1) (renderst-params s1))
-                      (renderst-next-idx s1) (renderst-params s1) rest)))))
+            (wrap-ok (list "SELECT * FROM (") s0 (renderst-frags s1) cols (renderst-next-idx s1) (renderst-params s1)))))
         ((PfProject es nms)
          (cond
            ((not (fx= (pvec-len es) (pvec-len nms)))
@@ -997,141 +928,108 @@
            ((fx= (pvec-len es) 0)
             (res/Err (s/DwErrCorrupt "sql_render: empty projection list")))
            (t
-            (match (render-proj-list d u0 es nms 0 (pvec-len es) nx np nil)
+            (match (render-work-lp cx (pvec-ref es 0) nil 0 (RwAlias es nms 0) nx np (list "SELECT "))
               ((res/Err e) (res/Err e))
               ((res/Ok s1)
-               (res/Ok (make-planstep em nil
-                         (make-planout (sr-wrap (cat "SELECT " (renderst-sql s1) " FROM (") r0 ") AS _p")
-                                       nms (unqual-cols nms) (renderst-next-idx s1) (renderst-params s1))
-                         (renderst-next-idx s1) (renderst-params s1) rest)))))))
-        ((PfHashAgg gcs aggs)
-         (let ((ng (pvec-len gcs)) (na (pvec-len aggs)))
-           (if (and (fx= ng 0) (fx= na 0))
-             (res/Err (s/DwErrCorrupt "sql_render: empty hash aggregation"))
-             (match (render-group-cols u0 gcs 0 ng nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok gsql)
-                (match (render-aggs d u0 aggs 0 na (fx> ng 0) nx np nil)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok s1)
-                   (match (agg-out-names ics0 gcs aggs 0 ng 0 na (pvec-empty))
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok acs)
-                      (res/Ok (make-planstep em nil
-                                (make-planout (sr-wrap (cat "SELECT " gsql (renderst-sql s1) " FROM (") r0
-                                                       (cat ") AS _a" (if (fx> ng 0) (cat " GROUP BY " gsql) "")))
-                                              acs (unqual-cols acs) (renderst-next-idx s1) (renderst-params s1))
-                                (renderst-next-idx s1) (renderst-params s1) rest)))))))))))
-        ((PfJoinR tabs jk r lk rk resid)
-         (res/Ok (make-planstep tabs r nil nx np (cons (PfJoinFin jk lk rk resid s0) rest))))
-        ((PfJoinFin jk lk rk resid sl)
-         (match (finish-hash-join d jk lk rk resid sl s0)
-           ((res/Err e) (res/Err e))
-           ((res/Ok sj) (res/Ok (make-planstep em nil sj (planout-next-idx sj) (planout-params sj) rest)))))
+               (wrap-ok (cons " FROM (" (renderst-frags s1)) s0 (list ") AS _p")
+                        (names-src nms) (renderst-next-idx s1) (renderst-params s1)))))))
+        ((PfHashAgg gcs aggs) (finish-hash-agg cx gcs aggs s0))
+        ((PfJoinFin jk lk rk resid sl) (finish-hash-join d jk lk rk resid sl s0))
         ((PfTopN ks lim off)
-         (if (fx= (pvec-len ks) 0)
-           (res/Err (s/DwErrCorrupt "sql_render: empty sort key list"))
-           (match (render-order-keys u0 ks 0 (pvec-len ks) nil)
-             ((res/Err e) (res/Err e))
-             ((res/Ok osql)
-              (res/Ok (make-planstep em nil
-                        (make-planout (sr-wrap "SELECT * FROM (" r0
-                                               (cat ") AS _t ORDER BY " osql (render-limit-clause d lim off)))
-                                      ics0 u0 nx np)
-                        nx np rest))))))
+         (match (sort-suffix cols ks ") AS _t ORDER BY ")
+           ((res/Err e) (res/Err e))
+           ((res/Ok suf) (wrap-star s0 (render-limit-clause d lim off suf)))))
         ((PfSort ks)
-         (if (fx= (pvec-len ks) 0)
-           (res/Err (s/DwErrCorrupt "sql_render: empty sort key list"))
-           (match (render-order-keys u0 ks 0 (pvec-len ks) nil)
-             ((res/Err e) (res/Err e))
-             ((res/Ok osql)
-              (res/Ok (make-planstep em nil
-                        (make-planout (sr-wrap "SELECT * FROM (" r0 (cat ") AS _s ORDER BY " osql)) ics0 u0 nx np)
-                        nx np rest))))))
-        ((PfLimit lim off)
-         (res/Ok (make-planstep em nil
-                   (make-planout (sr-wrap "SELECT * FROM (" r0 (cat ") AS _m" (render-limit-clause d lim off))) ics0 u0 nx np)
-                   nx np rest)))
-        (PfDistinct
-         (res/Ok (make-planstep em nil
-                   (make-planout (sr-wrap "SELECT DISTINCT * FROM (" r0 ") AS _d") ics0 u0 nx np)
-                   nx np rest)))
-        ((PfSetOpR tabs op r)
-         (res/Ok (make-planstep tabs r nil nx np (cons (PfSetOpFin op s0) rest))))
+         (match (sort-suffix cols ks ") AS _s ORDER BY ")
+           ((res/Err e) (res/Err e))
+           ((res/Ok suf) (wrap-star s0 suf))))
+        ((PfLimit lim off) (wrap-star s0 (render-limit-clause d lim off (list ") AS _m"))))
+        (PfDistinct (wrap-ok (list "SELECT DISTINCT * FROM (") s0 (list ") AS _d") cols nx np))
         ((PfSetOpFin op sl)
-         (let ((kw (match op (p/SetUnion " UNION ") (p/SetUnionAll " UNION ALL ")
-                             (p/SetIntersect " INTERSECT ") (p/SetExcept " EXCEPT "))))
-           (res/Ok (make-planstep em nil
-                     (make-planout (sr-cat (sr-wrap "SELECT * FROM (" (planout-rope sl) (cat ") AS _sl" kw "SELECT * FROM ("))
-                                           (sr-cat r0 (SrStr ") AS _sr")))
-                                   (planout-cols sl) (planout-ucols sl) nx np)
-                     nx np rest))))
+         (res/Ok (make-planout
+                   (SrPair (list "SELECT * FROM (") (planout-rope sl)
+                           (list (match op (p/SetUnion ") AS _sl UNION SELECT * FROM (")
+                                           (p/SetUnionAll ") AS _sl UNION ALL SELECT * FROM (")
+                                           (p/SetIntersect ") AS _sl INTERSECT SELECT * FROM (")
+                                           (p/SetExcept ") AS _sl EXCEPT SELECT * FROM (")))
+                           (planout-rope s0) (list ") AS _sr"))
+                   (planout-cols sl) nx np)))
         ((PfWindow specs)
-         (match (render-win-specs d u0 specs 0 (pvec-len specs) nx np nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok sw)
-            (let ((wpr (push-win-cols specs 0 (pvec-len specs) ics0 u0)))
-              (res/Ok (make-planstep em nil
-                        (make-planout (sr-wrap (cat "SELECT _w.*" (renderst-sql sw) " FROM (") r0 ") AS _w")
-                                      (car wpr) (cdr wpr) (renderst-next-idx sw) (renderst-params sw))
-                        (renderst-next-idx sw) (renderst-params sw) rest))))))
-        ((PfWithCte tabs nm qnm cns body ctes seen)
-         (step-with-cte tabs nm qnm cns body ctes seen s0 rest))
-        ((PfWithBody ctes)
-         (res/Ok (make-planstep em nil
-                   (make-planout (sr-cat (SrStr "WITH ") (sr-cat (sr-cat-rev ctes nil) (sr-cat (SrStr " ") r0)))
-                                 ics0 u0 nx np)
-                   nx np rest))))))
+         (let ((n (pvec-len specs)))
+           (match (render-win-specs cx specs 0 n nx np (list "SELECT _w.*"))
+             ((res/Err e) (res/Err e))
+             ((res/Ok sw)
+              (wrap-ok (cons " FROM (" (renderst-frags sw)) s0 (list ") AS _w")
+                       (names-src (push-win-cols specs 0 n (cs-names cols))) (renderst-next-idx sw) (renderst-params sw))))))
+        ((PfWithBody _ ctes _)
+         (res/Ok (make-planout (if (null ctes) (planout-rope s0) (SrPair nil ctes (list " ") (planout-rope s0) nil)) cols nx np)))
+        (_ (res/Err (s/DwErrUnsupported "sql_render: unsupported plan node (e.g. ASOF JOIN)"))))))
 
-  ;; Strictly self-tail-recursive DwPlan SQL renderer running in O(N) time and O(1) Wasm32 shadow stack.
-  (def- render-plan-lp ((d SqlDialect) (tabs (map str c/DwTable)) (cur (? p/DwPlan)) (done (? PlanOut))
-                        (idx i64) (ps (list s/DwVal)) (frames (list PlanFrame))) -> (res/Result PlanOut s/DwErr)
-    (if (not (null cur))
-      (match cur
-        ((p/PlanScan tn proj pp)
-         (match (render-scan-leaf d tabs tn proj pp idx ps)
-           ((res/Err e) (res/Err e))
-           ((res/Ok st) (render-plan-lp d tabs nil st idx ps frames))))
-        ((p/PlanFilter inp pr) (render-plan-lp d tabs inp nil idx ps (cons (PfFilter pr) frames)))
-        ((p/PlanProject inp es nms) (render-plan-lp d tabs inp nil idx ps (cons (PfProject es nms) frames)))
-        ((p/PlanHashAgg inp gcs aggs) (render-plan-lp d tabs inp nil idx ps (cons (PfHashAgg gcs aggs) frames)))
-        ((p/PlanHashJoin jk l r lk rk resid _)
-         (match jk
-           ((p/JoinNullAwareAnti) (res/Err (s/DwErrUnsupported "sql_render: NULL-AWARE ANTI JOIN export unsupported")))
-           (_ (if (or (fx= (pvec-len lk) 0) (not (fx= (pvec-len lk) (pvec-len rk))))
-                (res/Err (s/DwErrCorrupt "sql_render: invalid join key count"))
-                (render-plan-lp d tabs l nil idx ps (cons (PfJoinR tabs jk r lk rk resid) frames))))))
-        ((p/PlanTopN inp ks lim off) (render-plan-lp d tabs inp nil idx ps (cons (PfTopN ks lim off) frames)))
-        ((p/PlanSort inp ks) (render-plan-lp d tabs inp nil idx ps (cons (PfSort ks) frames)))
-        ((p/PlanLimit inp lim off) (render-plan-lp d tabs inp nil idx ps (cons (PfLimit lim off) frames)))
-        ((p/PlanDistinct inp) (render-plan-lp d tabs inp nil idx ps (cons (PfDistinct) frames)))
-        ((p/PlanSetOp op l r) (render-plan-lp d tabs l nil idx ps (cons (PfSetOpR tabs op r) frames)))
-        ((p/PlanWindow inp specs) (render-plan-lp d tabs inp nil idx ps (cons (PfWindow specs) frames)))
-        ((p/PlanWith nm cns cte body)
-         (match (sql-quote-ident nm)
-           ((res/Err e) (res/Err e))
-           ((res/Ok qnm)
-            (render-plan-lp d tabs cte nil idx ps
-                            (cons (PfWithCte tabs nm qnm cns body nil (map-put (make-map) (string-downcase nm) t)) frames)))))
-        ((p/PlanEmpty n)
-         (match (render-empty-leaf d n idx ps)
-           ((res/Err e) (res/Err e))
-           ((res/Ok st) (render-plan-lp d tabs nil st idx ps frames))))
-        (_ (res/Err (s/DwErrUnsupported "sql_render: unsupported plan node (e.g. ASOF JOIN)"))))
-      (let ((s0 (if (null done) (make-planout (SrStr "") (pvec-empty) (pvec-empty) idx ps) done)))
-        (if (null frames)
-          (res/Ok s0)
-          (match (step-plan-frame d (car frames) s0 (cdr frames))
+  ;; Strictly self-tail-recursive DwPlan SQL renderer running in O(N) time and O(1) Wasm32 shadow stack: renders plan cur
+  ;; when non-null, else reduces the completed output done against the top frame.
+  (def- render-plan-lp ((d SqlDialect) (tabs (map str c/DwTable)) (env (map str (pvec str)))
+                        (cur (? p/DwPlan)) (done (? PlanOut)) (idx i64) (ps (list s/DwVal))
+                        (frames (list PlanFrame))) -> (res/Result PlanOut s/DwErr)
+    (cond
+      ((not (null cur))
+       (match cur
+         ((p/PlanScan tn proj pp)
+          (match (render-scan-leaf d tabs env tn proj pp idx ps)
             ((res/Err e) (res/Err e))
-            ((res/Ok st)
-             (render-plan-lp d (planstep-tabs st) (planstep-cur st) (planstep-done st)
-                             (planstep-idx st) (planstep-ps st) (planstep-frames st))))))))
+            ((res/Ok st) (render-plan-lp d tabs env nil st idx ps frames))))
+         ((p/PlanFilter inp pr) (render-plan-lp d tabs env inp nil idx ps (cons (PfFilter pr) frames)))
+         ((p/PlanProject inp es nms) (render-plan-lp d tabs env inp nil idx ps (cons (PfProject es nms) frames)))
+         ((p/PlanHashAgg inp gcs aggs) (render-plan-lp d tabs env inp nil idx ps (cons (PfHashAgg gcs aggs) frames)))
+         ((p/PlanHashJoin jk l r lk rk resid _)
+          (match jk
+            ((p/JoinNullAwareAnti) (res/Err (s/DwErrUnsupported "sql_render: NULL-AWARE ANTI JOIN export unsupported")))
+            (_ (if (or (fx= (pvec-len lk) 0) (not (fx= (pvec-len lk) (pvec-len rk))))
+                 (res/Err (s/DwErrCorrupt "sql_render: invalid join key count"))
+                 (render-plan-lp d tabs env l nil idx ps (cons (PfJoinR env jk r lk rk resid) frames))))))
+         ((p/PlanTopN inp ks lim off) (render-plan-lp d tabs env inp nil idx ps (cons (PfTopN ks lim off) frames)))
+         ((p/PlanSort inp ks) (render-plan-lp d tabs env inp nil idx ps (cons (PfSort ks) frames)))
+         ((p/PlanLimit inp lim off) (render-plan-lp d tabs env inp nil idx ps (cons (PfLimit lim off) frames)))
+         ((p/PlanDistinct inp) (render-plan-lp d tabs env inp nil idx ps (cons (PfDistinct) frames)))
+         ((p/PlanSetOp op l r) (render-plan-lp d tabs env l nil idx ps (cons (PfSetOpR env op r) frames)))
+         ((p/PlanWindow inp specs) (render-plan-lp d tabs env inp nil idx ps (cons (PfWindow specs) frames)))
+         ((p/PlanWith nm cns cte body)
+          ;; A PfWithBody on top means cur is the direct body of a WITH, whose list this CTE extends.
+          (let* ((top (if (null frames) (PfDistinct) (car frames)))
+                 (nested (match top ((PfWithBody _ _ _) t) (_ nil))))
+            (match (match top
+                     ((PfWithBody _ ctes seen) (open-with env nm cns body ctes seen))
+                     (_ (open-with env nm cns body nil (make-map))))
+              ((res/Err e) (res/Err e))
+              ((res/Ok fr) (render-plan-lp d tabs env cte nil idx ps (cons fr (if nested (cdr frames) frames)))))))
+         ((p/PlanEmpty n)
+          (match (render-empty-leaf d n idx ps)
+            ((res/Err e) (res/Err e))
+            ((res/Ok st) (render-plan-lp d tabs env nil st idx ps frames))))
+         (_ (res/Err (s/DwErrUnsupported "sql_render: unsupported plan node (e.g. ASOF JOIN)")))))
+      ((null done) (res/Err (s/DwErrCorrupt "sql_render: missing plan")))
+      ((null frames) (res/Ok done))
+      (t
+       (let ((rest (cdr frames)) (nx (planout-next-idx done)) (np (planout-params done)))
+         (match (car frames)
+           ((PfJoinR env1 jk r lk rk resid)
+            (render-plan-lp d tabs env1 r nil nx np (cons (PfJoinFin jk lk rk resid done) rest)))
+           ((PfSetOpR env1 op r) (render-plan-lp d tabs env1 r nil nx np (cons (PfSetOpFin op done) rest)))
+           ((PfWithCte env1 nm qnm cns body ctes seen)
+            (match (close-cte env1 nm qnm cns ctes seen done)
+              ((res/Err e) (res/Err e))
+              ((res/Ok fr)
+               (render-plan-lp d tabs (match fr ((PfWithBody env2 _ _) env2) (_ env1)) body nil nx np (cons fr rest)))))
+           (fr
+            (match (step-plan-frame d fr done)
+              ((res/Err e) (res/Err e))
+              ((res/Ok s1) (render-plan-lp d tabs env nil s1 idx ps rest)))))))))
 
   ;; Render a typed AlienQL `DwPlan` into a SQLi-immune parameterized SQL string for external DB export.
   (def dw-render-query ((dialect SqlDialect) (tabs (map str c/DwTable)) (pl p/DwPlan)) -> (res/Result RenderedSql s/DwErr)
-    (match (render-plan-lp dialect tabs (p/dw-optimize-plan-keep-schema pl) nil 1 nil nil)
+    (match (render-plan-lp dialect tabs (make-map) (p/dw-optimize-plan-keep-schema pl) nil 1 nil nil)
       ((res/Err e) (res/Err e))
-      ((res/Ok st) (res/Ok (make-renderedsql (sr-to-str (planout-rope st)) (reverse (planout-params st)))))))
+      ((res/Ok st)
+       (res/Ok (make-renderedsql (bytes-concat (sr-collect-lp (planout-rope st) (RkEnd) nil)) (reverse (planout-params st)))))))
 
   ;; Worklist step for O(1)-stack EXPLAIN formatting (Wasm32 --wasm-compact safe).
   (data ExplainWork
