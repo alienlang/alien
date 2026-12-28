@@ -1,0 +1,53 @@
+;;; tests/game/native_host/apple_driver_mods/input_frames.aln -- Input frames over 200 ticks and the override values.
+
+(module apple_driver_mods.input_frames
+  (import apple_driver_mods.support :only (Mem Mem-dl miss same refused words-ok))
+  (import apple_driver_mods.display_list :only (bits))
+  (export check-input check-override)
+
+  (extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+  (extern-c c-sin "sin" ((x f64)) -> f64)
+  (extern-c input "ag_apple_input" ((p c-ptr) (n i64) (tick i64) (down i64) (vw i64) (vh i64) (x f32) (y f32)) -> i64)
+  (extern-c override "ag_apple_override" ((p c-ptr) (n i64) (gen i64)) -> i64)
+
+  ;; Check input frames over 200 ticks, free and with a finger down.
+  (def check-input ((m Mem) (tick i64) (down i64)) -> bool (!io !ffi)
+    (or (fx> tick 200)
+      (let ((p (Mem-dl m))
+            (x (bits m 12.5))
+            (y (bits m 700.25)))
+        (c-memset p 165 80)
+        (let ((rc (input p 64 tick down 390 844 12.5 700.25)))
+          (if (fx= down 1) (if (fx= (ffi-read-u32 p 16) x) 0 (miss "finger" (list tick) (ffi-read-f32 p 16) 12.5))
+            (same "sweep" (list tick) p 16 (f64+ 195.0 (f64* 90.0 (c-sin (f64* (f64 tick) 0.05))))))
+          (and (refused "input" rc 64)
+            (words-ok "input"
+              p
+              0
+              (list 1313425217
+                1
+                (cond
+                  ((fx= down 1) 16)
+                  ((fx< (fxmod tick 90) 45) 8)
+                  (t 4))
+                (if (fx= (fxmod tick 18) 0) 16 0)))
+            (words-ok "input" p 20 (list y down 390 844 65536 0 0 0 0 0 0 2779096485))
+            (check-input m (fx+ tick (fx- 1 down)) (fx- 1 down)))))))
+
+  ;; Check the override values, in hundredths, and the zero bytes after them.
+  (def- check-values ((p int) (off i64) (xs (list i64))) -> bool (!io !ffi)
+    (cond
+      ((null xs) (words-ok "override tail" p off (list 0 0)))
+      ((f64= (ffi-read-f64 p off) (f64/ (f64 (car xs)) 100.0))
+       (check-values p (fx+ off 8) (cdr xs)))
+      (t
+       (progn (miss "override" (list off) (ffi-read-f64 p off) (f64/ (f64 (car xs)) 100.0)) nil))))
+
+  (def check-override ((m Mem)) -> bool (!io !ffi)
+    (let ((p (Mem-dl m)))
+      (c-memset p 165 540)
+      (and (refused "short input" (input p 63 1 0 1 1 0.0 0.0) -1) (refused "short override" (override p 527 9) -1)
+           (words-ok "refused frames" p 0 (list 2779096485 2779096485)) (refused "override" (override p 528 9) 528)
+           (words-ok "override" p 0 (list 1448036161 65537 9 0)) (words-ok "override end" p 520 (list 0 0 2779096485))
+           (check-values p 16 (list 3000 54 21500 115 380 500 110 160 210 200 120 180 420 220 135 150)))))
+)

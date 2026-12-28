@@ -1,0 +1,18 @@
+;;; tests/game/games_web_static_mods/support.aln -- The static-suite assertion and tool lookup.
+
+(module games_web_static_mods.support
+  (import sh :as sh)
+  (import str :as s)
+  (export chk find-tool)
+
+  ;; Fail loudly on any broken static, CLI, or cross-compile invariant.
+  (def chk ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "FAIL: " msg))))
+
+  ;; Probe PATH, then the conventional LLVM prefix (leaf_obj_audit's lookup; sh/which skips user-local toolchains).
+  (def find-tool ((name str)) -> (? str) (!exec !fs-ro)
+    (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+      (if (fx= (at r 0) 0)
+        (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+        (let ((alt (cat "/opt/llvm/bin/" name))) (if (sh/safe-exe-p alt) alt nil)))))
+)

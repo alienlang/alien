@@ -1,0 +1,196 @@
+;;; tests/game/games_web_static_mods/static_checks.aln -- Size budgets, worker, HTML/CSP/PWA guards and the signed mutator CLI.
+
+(module games_web_static_mods.static_checks
+  (import deflate :as z)
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import games_web_static_mods.support :only (chk))
+  (export check-size-budgets check-worker-zero-net check-sibling-pages check-site-and-html-guards check-signed-mutator-cli)
+
+  ;; Return gzip level-9 compressed byte length of file at path.
+  (def- file-gz9-len ((path str)) -> i64 !fs-ro
+    (len (z/gzip-compress-level (read-file path) 9)))
+
+  ;; Check gzip-9 budgets for alien_game_host.mjs (<= 12 KiB), adsp_game_sfx.unshared.wasm (<= 16 KiB raw / <= 6 KiB gz9)
+  ;; and the web core (<= 15 KiB, which also catches a kernel that pulls the GC runtime in).
+  (def check-size-budgets () -> bool !fs-ro
+    (let* ((host-gz (file-gz9-len "ext/game/web/alien_game_host.mjs"))
+           (core-gz (file-gz9-len "build/games/alien_games_web_core.wasm"))
+           (sfx-raw (len (read-file "build/games/adsp_game_sfx.unshared.wasm")))
+           (sfx-gz (file-gz9-len "build/games/adsp_game_sfx.unshared.wasm")))
+      (chk (fx<= host-gz 12288) (cat "alien_game_host.mjs gz9 exceeded 12 KiB: " (str host-gz)))
+      (chk (fx<= core-gz 15360) (cat "alien_games_web_core.wasm gz9 exceeded 15 KiB: " (str core-gz)))
+      (chk (and (fx<= sfx-raw 16384) (fx<= sfx-gz 6144))
+           (cat "adsp_game_sfx size budget: raw=" (str sfx-raw) " gz9=" (str sfx-gz)))))
+
+  ;; Return t iff byte c is an ASCII identifier character [A-Za-z0-9_$].
+  (def- ident-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+        (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 36)))
+
+  ;; Advance i past any ASCII whitespace (space, tab, LF, CR, FF, VT).
+  (def- skip-ws ((src str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((c (byte src i)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 12) (fx= c 11))
+          (skip-ws src (fx+ i 1) n)
+          i))))
+
+  ;; Return t iff word-bounded call pattern `\b<name>\s*\(` occurs in src at or after pos.
+  (def- has-call-pattern ((src str) (name str) (pos i64)) -> bool
+    (let ((idx (string-find src name pos)))
+      (if (fx< idx 0)
+        nil
+        (let* ((n (len src))
+               (ok-before (or (fx= idx 0) (not (ident-byte-p (byte src (fx- idx 1))))))
+               (after (skip-ws src (fx+ idx (len name)) n)))
+          (if (and ok-before (fx< after n) (fx= (byte src after) 40))
+            t
+            (has-call-pattern src name (fx+ idx 1)))))))
+
+  ;; Return t iff word-bounded `new\s+<ctor>\b` occurs in src at or after pos.
+  (def- has-new-pattern ((src str) (ctor str) (pos i64)) -> bool
+    (let ((idx (string-find src "new" pos)))
+      (if (fx< idx 0)
+        nil
+        (let* ((n (len src))
+               (ok-before (or (fx= idx 0) (not (ident-byte-p (byte src (fx- idx 1))))))
+               (sp (fx+ idx 3))
+               (after (skip-ws src sp n))
+               (end (fx+ after (len ctor))))
+          (if (and ok-before (fx> after sp) (fx<= end n) (string-eq-at src after ctor)
+                   (or (fx= end n) (not (ident-byte-p (byte src end)))))
+            t
+            (has-new-pattern src ctor (fx+ idx 1)))))))
+
+  ;; Return t iff `\bnavigator\s*\.\s*sendBeacon\b` occurs in src at or after pos.
+  (def- has-send-beacon ((src str) (pos i64)) -> bool
+    (let ((idx (string-find src "navigator" pos)))
+      (if (fx< idx 0)
+        nil
+        (let* ((n (len src))
+               (ok-before (or (fx= idx 0) (not (ident-byte-p (byte src (fx- idx 1))))))
+               (p1 (skip-ws src (fx+ idx 9) n))
+               (p2 (if (and (fx< p1 n) (fx= (byte src p1) 46)) (skip-ws src (fx+ p1 1) n) -1))
+               (end (if (fx>= p2 0) (fx+ p2 10) -1)))
+          (if (and ok-before (fx>= p2 0) (fx<= end n) (string-eq-at src p2 "sendBeacon")
+                   (or (fx= end n) (not (ident-byte-p (byte src end)))))
+            t
+            (has-send-beacon src (fx+ idx 1)))))))
+
+  ;; Check game_mutator_worker.mjs has zero outbound network API calls (whitespace/newline-aware).
+  (def check-worker-zero-net () -> bool !fs-ro
+    (let ((src (read-file "ext/game/web/game_mutator_worker.mjs")))
+      (chk (not (has-call-pattern src "fetch" 0)) "game_mutator_worker.mjs must not call fetch()")
+      (chk (not (has-new-pattern src "XMLHttpRequest" 0)) "game_mutator_worker.mjs must not invoke new XMLHttpRequest")
+      (chk (not (has-new-pattern src "WebSocket" 0)) "game_mutator_worker.mjs must not invoke new WebSocket")
+      (chk (not (has-new-pattern src "EventSource" 0)) "game_mutator_worker.mjs must not invoke new EventSource")
+      (chk (not (has-call-pattern src "importScripts" 0)) "game_mutator_worker.mjs must not invoke importScripts()")
+      (chk (not (has-send-beacon src 0)) "game_mutator_worker.mjs must not invoke navigator.sendBeacon")))
+
+  ;; Helper checking AudioWorklet processor registration and hoisted silence helper.
+  (def- contains-worklet-ok ((src str)) -> bool
+    (and (s/contains src "registerProcessor('alien-audio-rt'")
+         (s/contains src "function zeroOut(")))
+
+  ;; Audit CSP and livecBytes/init_ok worker handshake across the 6 sibling game HTML pages.
+  (def check-sibling-pages ((pages (list str))) -> bool !fs-ro
+    (if (null pages)
+      t
+      (let* ((page (car pages))
+             (html (read-file page)))
+        (chk (s/contains html "connect-src 'self';") (cat page " must keep strict CSP connect-src 'self'"))
+        (chk (and (s/contains html "m.type === 'init_ok'") (s/contains html "livecBytes: livecBytes.buffer"))
+             (cat page " must speak livecBytes/init_ok handshake"))
+        (chk (not (s/contains html "m.type === 'ready'")) (cat page " must not wait on legacy ready reply"))
+        (check-sibling-pages (cdr pages)))))
+
+  ;; Audit generated saucer_breaker, live-remote, rollback-lab, studio, PWA manifest, sw.js, and worklet.
+  (def check-site-and-html-guards () -> bool !fs-ro
+    (let* ((saucer (read-file "build/games-site/saucer_breaker/index.html"))
+           (remote (read-file "build/games-site/live-remote/index.html"))
+           (sb-site (read-file "build/games-site/saucer_breaker/index.html"))
+           (rb-site (read-file "build/games-site/rollback-lab/index.html"))
+           (studio-site (read-file "build/games-site/studio/index.html"))
+           (hub-site (read-file "build/games-site/index.html"))
+           (ad-site (read-file "build/games-site/aether_drift_3d/index.html"))
+           (vs-site (read-file "build/games-site/void_sentinel_3d/index.html"))
+           (worklet (read-file "build/games-site/assets/game_audio_worklet.mjs"))
+           (sw (read-file "build/games-site/sw.js"))
+           (man-dec (j/decode (read-file "build/games-site/manifest.webmanifest"))))
+      (chk (and (s/contains saucer "m.type === 'init_ok'") (s/contains saucer "livecBytes"))
+           "generated saucer_breaker page handshake")
+      (chk (and (not (s/contains saucer "m.type === 'ready'")) (s/contains saucer "curWorker.onerror"))
+           "generated saucer_breaker page no legacy ready + onerror")
+      (chk (and (s/contains remote "connect-src 'self' https: wss:;")
+                (s/contains remote "mutWatchdog") (s/contains remote "mutRunTimer")
+                (s/contains remote "killWorker") (s/contains remote "curWorker.onerror")
+                (s/contains remote "m.type === 'init_ok'") (s/contains remote "livecBytes: bytes.buffer"))
+           "generated live-remote page isolated CSP + watchdogs + handshake")
+      (chk (and (s/contains sb-site "Content-Security-Policy")
+                (s/contains sb-site "tag === 'TEXTAREA'")
+                (not (s/contains sb-site "hdr.innerHTML")))
+           "build/games-site/saucer_breaker/index.html guards")
+      (chk (and (s/contains rb-site "ALLOWED_GAMES")
+                (s/contains rb-site "Offer error:") (s/contains rb-site "Answer error:")
+                (s/contains rb-site "@media (max-width:640px)")
+                (s/contains rb-site "max-width:680px") (s/contains rb-site ".rb-grid{gap:6px;}")
+                (s/contains rb-site "calc(env(safe-area-inset-bottom, 0px) + 74px)"))
+           "build/games-site/rollback-lab/index.html guards")
+      (chk (contains-worklet-ok worklet) "AudioWorklet processor missing")
+      (chk (and (s/contains studio-site "Content-Security-Policy")
+                (s/contains studio-site "connect-src 'self'")
+                (s/contains studio-site "ALLOWED_GAMES")
+                (not (s/contains studio-site "innerHTML"))
+                (s/contains studio-site "Chaos Director")
+                (s/contains studio-site "auto-sliders") (s/contains studio-site "setSynthPatch")
+                (s/contains studio-site "aether_drift_3d") (s/contains studio-site "void_sentinel_3d")
+                (s/contains studio-site "Reactive Combo") (s/contains studio-site "(tel combo)")
+                (s/contains studio-site "(pulse ")
+                (s/contains studio-site "res.mutatorGen") (not (s/contains studio-site "res.activeMutatorGen"))
+                (s/contains studio-site "params: host.params") (s/contains studio-site "gen: host.mutatorGen")
+                (not (s/contains studio-site "telemetry: copy.buffer"))
+                (not (s/contains studio-site "logLine("))
+                (s/contains studio-site "encodeReplayShareUrl(base, host.seed,")
+                (not (s/contains studio-site "replayLog.shift()"))
+                (s/contains studio-site "tickNum = 0;") (s/contains studio-site "syncTelemetryStrip(ent.tick)")
+                (s/contains studio-site "calc(env(safe-area-inset-bottom) + 84px)")
+                (s/contains studio-site "BPM, cutoff"))
+           "build/games-site/studio/index.html guards")
+      (chk (and (s/contains studio-site "id=\"t-step\"") (s/contains studio-site "id=\"t-mem\"")
+                (s/contains studio-site "stepUsHistory"))
+           "studio/index.html 60Hz sparkline HUD")
+      (chk (and (s/contains hub-site "ALIEN GAMES") (s/contains hub-site "./void_sentinel_3d/")
+                (s/contains ad-site "connect-src 'self';") (s/contains ad-site "m.type === 'init_ok'")
+                (s/contains ad-site "color:#34d399")
+                (s/contains vs-site "connect-src 'self';") (s/contains vs-site "m.type === 'init_ok'"))
+           "Pure-Alien generated hub, aether_drift_3d, and void_sentinel_3d pages")
+      (chk (and (eq (car man-dec) 'ok) (equal (j/jget-str (cdr man-dec) "display" "") "standalone"))
+           "PWA manifest display=standalone")
+      (chk (and (s/contains sw "const CACHE_PREFIX = 'alien-games-pwa-';")
+                (s/contains sw "CACHE_SCOPE") (s/contains sw "v10::${CACHE_SCOPE}")
+                (s/contains sw "c.addAll(CORE_URLS.map(") (s/contains sw "{ cache: 'reload' }")
+                (not (s/contains sw "Promise.allSettled"))
+                (s/contains sw "const sep = k.indexOf('::');")
+                (s/contains sw "sep < 0 || k.slice(sep + 2) === CACHE_SCOPE")
+                (s/contains sw "void_sentinel_3d.wasm") (s/contains sw "aether_drift_3d.wasm")
+                (s/contains sw "self.location.origin"))
+           "sw.js v10 atomic no-HTTP-cache addAll + exact scope-namespaced & legacy activate + all 9 games")))
+
+  ;; Verify signed AGMP1 mutator CLI signs a valid Ed25519 envelope from ALIEN_GAMES_ED25519_SEED.
+  (def check-signed-mutator-cli () -> bool !exec
+    (let* ((rr (sh/exec-env (list (cons "ALIEN_GAMES_ED25519_SEED" "0123456789abcdef0123456789abcdef"))
+                            (list "./build/alien-run" "tools/scripts/games/alien-games-mutator-srv.aln"
+                                  "--" "titan_defense" "987654321" "7") ""))
+           (_ (chk (fx= (at rr 0) 0) (cat "mutator-srv failed: " (at rr 2))))
+           (dec (j/decode (s/trim (at rr 1)))))
+      (chk (eq (car dec) 'ok) "mutator-srv output must be valid JSON")
+      (let ((env (cdr dec)))
+        (chk (equal (j/jget-str env "protocol" "") "AGMP1") "AGMP1 protocol")
+        (chk (equal (j/jget-str env "game_id" "") "titan_defense") "AGMP1 game_id")
+        (chk (equal (j/jget-str env "session_id" "") "987654321") "AGMP1 session_id")
+        (chk (fx= (j/jget-int env "seq" -1) 7) "AGMP1 seq=7")
+        (chk (fx= (len (j/jget-str env "sig_hex" "")) 128) "AGMP1 sig_hex 128 hex chars"))))
+)
