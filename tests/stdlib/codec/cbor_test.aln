@@ -1684,6 +1684,279 @@
       (ck "non-record values are rejected"
           (and (rejects-record? 7) (rejects-record? "x") (rejects-record? (list 1 2)) (rejects-record? (vec 1 2 3 4)))))))
 
+;; ---------------------------------------------------------------------------
+;; Unordered maps, chunked strings, nested tapes, and tape/tree parity
+;; ---------------------------------------------------------------------------
+
+;; Pads any item to a >= 256-byte two-element array so that decoding takes the tape route.
+(def- padded ((item str)) -> str (cat (hx "82") item (hx "790104") (rep "p" 260)))
+
+;; Fixed-width text, integer, byte-string or simple-value key wire number i, ascending in i for each kind (i < 100).
+(def- key-wire ((kind i64) (i i64)) -> str
+  (case kind
+    (0 (cat "b" (str (fx+ 10 i))))
+    (1 (cat (bytes-byte 24) (bytes-byte (fx+ 24 i))))
+    (2 (cat (bytes-byte 66) (bytes-byte 200) (bytes-byte i)))
+    (else (cat (bytes-byte 248) (bytes-byte (fx+ 32 i))))))
+
+;; Entries key(i*step mod n) -> i*step mod n for i in [i, n); a step coprime to n visits every key once.
+(def- perm-body ((kind i64) (i i64) (n i64) (step i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((j (fxmod (fx* i step) n)))
+      (perm-body kind (fx+ i 1) n step (strbuf-push-byte! (strbuf-push-str! sb (key-wire kind j)) (fxand j 15))))))
+
+;; Map wire of n permuted entries, with entry count adj added to the head (n + adj < 256).
+(def- perm-map ((kind i64) (n i64) (step i64) (adj i64) (tail str)) -> str
+  (cat (bytes-byte 184) (bytes-byte (fx+ n adj)) (perm-body kind 0 n step (strbuf-new 64)) tail))
+
+;; Canonical re-encoding of raw wire, or the decode or encode error.
+(def- recode ((w str)) -> str
+  (match (c/cbor-decode w)
+    ((res/Ok v) (match (c/cbor-encode v) ((res/Ok b) b) ((res/Err e) (cat "ERR " e))))
+    ((res/Err e) (cat "ERR " e))))
+
+;; First and last text keys must keep their wire positions: decoding never reorders the entries it exposes.
+(def- entry-keys ((v c/CborVal)) -> str
+  (match (c/cbor-entries v)
+    ((res/Some es) (cat (diag-of (car (car es))) "," (diag-of (car (car (reverse es))))))
+    (_ "none")))
+
+;; Counts the (kind, size, step) cases where an unordered map fails to decode, sort, or reject a repeated key.
+(def- perm-bad ((kind i64) (sizes (list i64)) (bad i64)) -> i64
+  (cond
+    ((fx> kind 3) bad)
+    ((null sizes) (perm-bad (fx+ kind 1) '(3 7 13 16 17 18 29 61) bad))
+    (t (let* ((n (car sizes)) (want (perm-map kind n 1 0 "")) (canon-w (if (fx< n 24) (cat (bytes-byte (fx+ 160 n)) (sub want 2 (len want))) want))
+              (steps-ok (and (equal (recode (perm-map kind n 5 0 "")) canon-w)
+                             (equal (recode (perm-map kind n (fx- n 1) 0 "")) canon-w)
+                             (equal (recode (padded (perm-map kind n 5 0 ""))) (padded canon-w))))
+              (dup-ok (and (err-has? (c/cbor-decode (perm-map kind n 5 1 (cat (key-wire kind 0) (hx "00")))) "duplicate map key")
+                           (err-has? (c/cbor-decode (perm-map kind n (fx- n 1) 1 (cat (key-wire kind (fx- n 1)) (hx "00")))) "duplicate map key")
+                           (err-has? (c/cbor-decode (padded (perm-map kind n 5 1 (cat (key-wire kind 1) (hx "00"))))) "duplicate map key")))
+              (off (match (c/cbor-decode-opts (perm-map kind n 5 1 (cat (key-wire kind 0) (hx "00")))
+                                              (c/cboropts-with-reject-duplicate-keys? (c/cbor-default-opts) nil))
+                     ((res/Ok v) (err-has? (c/cbor-encode v) "duplicate map key")) (_ nil))))
+         (perm-bad kind (cdr sizes) (if (and steps-ok dup-ok off) bad (fx+ bad 1)))))))
+
+;; Builds a flat n-element list of 3-byte CBOR texts.
+(def- flat-texts ((n i64) (acc (list c/CborVal))) -> (list c/CborVal) (if (fx<= n 0) acc (flat-texts (fx- n 1) (cons (tv "xyz") acc))))
+
+;; Out-of-order maps decode in one pass and encode by sorting, with unchanged duplicate, limit and shape errors.
+(def- t-unordered-maps ((tl Tally)) -> Tally
+  (let* ((u (cmap (list (kv (tv "bb") (iv 1)) (kv (tv "a") (cmap (list (kv (tv "z") (iv 2)) (kv (tv "y") (iv 3))))))))
+         (sorted-late (arr (list (iv 7) (cmap (list (kv (tv "a") (iv 1)) (kv (tv "b") (iv 2)))) u)))
+         (map-tag (raw-tag (cmap nil)))
+         (low-ck (as-cbor (vec map-tag 'cbor-record (list (kv (tv "b") (iv 1)) (kv (tv "a") (iv 2))) 2 1 1)))
+         (bad-item (as-cbor (vec (raw-tag (tv "x")) 'cbor-record)))
+         (bad-key (as-cbor (vec (raw-tag (arr nil)) 'cbor-record (list bad-item) 1 2 2)))
+         (tape (val (c/cbor-decode (padded (hx "a1616100")))))
+         (low-cb (as-cbor (vec (raw-tag (arr nil)) 'cbor-record (list tape) 1 2 2)))
+         (depth-o (lambda ((d i64)) (opts d 1000 1000 t)))
+         (short (as-cbor (vec map-tag 'cbor-record (list (kv (tv "b") (iv 1)) (kv (tv "a") (iv 2))) 3 7 5)))
+         (long (as-cbor (vec map-tag 'cbor-record (list (kv (tv "b") (iv 1)) (kv (tv "a") (iv 2)) (kv (tv "c") (iv 2))) 2 7 5)))
+         (big (arr (list (tv (rep "x" 90)) u)))
+         (det-o (c/cboropts-with-deterministic? (c/cbor-default-opts) t)))
+    (->> tl
+      (ck "permuted text, integer, byte and simple keys of 3..61 entries sort on encode and reject repeats" (fx= (perm-bad 0 '(3 7 13 16 17 18 29 61) 0) 0))
+      (ck "decoding keeps out-of-order entries in wire order"
+          (match (c/cbor-decode (hx "a3616301616102616203")) ((res/Ok v) (equal (entry-keys v) "\"c\",\"b\"")) (_ nil)))
+      (ck-enc "unordered nested maps sort at every level" u "a26161a2617903617a0262626201")
+      (ck-enc "a late unordered map restarts the ordered pass" sorted-late "8307a2616101616202a26161a2617903617a0262626201")
+      (ck-enc "text-first keys mixed with integers sort by major type" (cmap (list (kv (tv "k") (iv 1)) (kv (iv 9) (iv 2)) (kv (iv 1) (iv 3))))
+              "a301030902616b01")
+      (ck-enc "simple keys sort after text keys" (cmap (list (kv (c/cbor-null) (iv 1)) (kv (tv "k") (iv 2)))) "a2616b02f601")
+      (ck-enc "unordered maps below depth 16 use the general path" (wrap-arrays 17 u)
+              (cat (rep "81" 17) "a26161a2617903617a0262626201"))
+      (ck-enc "unordered maps beside float keys use the general path" (arr (list u (cmap (list (kv (fv 2.5) (iv 1)) (kv (fv 1.5) (iv 2))))))
+              "82a26161a2617903617a0262626201a2f93e0002f9410001")
+      (ck-enc-err "sorting pass reports a repeated text key" (cmap (list (kv (tv "b") (iv 1)) (kv (tv "a") (iv 1)) (kv (tv "b") (iv 2)))) "duplicate map key")
+      (ck-enc-err "sorting pass reports invalid UTF-8 keys" (cmap (list (kv (tv "b") (iv 1)) (kv (tv (hx "ff")) (iv 1)) (kv (tv "a") (iv 1)))) "UTF-8")
+      (ck "a forged summary cannot expose the internal order marker" (equal (enc-hex low-ck) "a2616102616201"))
+      (ck-enc-err "sorting pass rejects a spine shorter than its count" short "invalid map spine or count")
+      (ck-enc-err "sorting pass rejects a two-entry spine that claims 20 entries"
+          (as-cbor (vec map-tag 'cbor-record (list (kv (tv "b") (iv 1)) (kv (tv "a") (iv 2))) 20 61 41)) "invalid map spine or count")
+      (ck-enc-err "sorting pass never compares unchecked container keys"
+          (as-cbor (vec map-tag 'cbor-record (list (kv (tv "b") (iv 1)) (kv (tv "a") (iv 2)) (kv bad-key (iv 3)) (kv bad-key (iv 4))) 4 13 13))
+          "invalid CBOR value shape")
+      (ck-enc-err "sorting pass never compares a text key whose body is not a string"
+          (as-cbor (vec map-tag 'cbor-record (list (kv (tv "b") (iv 1)) (kv (tv "a") (iv 2)) (kv (as-cbor (vec (raw-tag (tv "x")) 'cbor-record 7)) (iv 3))) 3 9 7))
+          "invalid CBOR value shape")
+      (ck-enc-err "ordered pass reports a repeated text key" (cmap (list (kv (tv "a") (iv 1)) (kv (tv "a") (iv 2)))) "duplicate map key")
+      (ck-enc-err "ordered pass reports a repeated simple key" (cmap (list (kv (c/cbor-null) (iv 1)) (kv (c/cbor-null) (iv 2)))) "duplicate map key")
+      (ck "encode depth budget is exact for maps, arrays and nested tapes"
+          (and (ok? (c/cbor-encode-opts u (depth-o 2))) (err-has? (c/cbor-encode-opts u (depth-o 1)) "max-depth")
+               (ok? (c/cbor-encode-opts (arr (list tape)) (depth-o 3))) (err-has? (c/cbor-encode-opts (arr (list tape)) (depth-o 2)) "max-depth")))
+      (ck "encode byte budget holds for a nested tape under a forged low byte count"
+          (err-has? (c/cbor-encode-opts low-cb (opts 64 1000 200 t)) "max-bytes"))
+      (ck-enc-err "sorting pass rejects a spine longer than its count" long "invalid map spine or count")
+      (ck-dec-err "out-of-order float keys still compare 0.0 and -0.0 as equal" "a3f93c0001f9000002f9800003" "duplicate map key")
+      (ck-dec-err "out-of-order NaN keys with equal padded payloads are repeats" "a3f97e0001f9000002fa7fc0000003" "duplicate map key")
+      (ck "out-of-order NaN keys with distinct payloads decode" (ok? (c/cbor-decode (hx "a3f97e0001f9000002fa7fc0000103"))))
+      (ck-dec-err "a truncated value outranks a repeated key" "a3616201616101616218" "end of input")
+      (ck-dec-err "a repeated key in an unordered indefinite map" "bf616201616101616202ff" "duplicate map key")
+      (ck "container keys beside unordered keys keep semantic duplicate detection"
+          (and (equal (canon "a3616201616101810102") "a3616101616201810102")
+               (err-has? (c/cbor-decode (hx "a4616201616101a20001010204a20102000105")) "duplicate map key")))
+      (ck "unordered decode honors the item budget exactly"
+          (and (ok? (c/cbor-decode-opts (hx "a3616301616102616203") (opts 64 7 1000 t)))
+               (err-has? (c/cbor-decode-opts (hx "a3616301616102616203") (opts 64 6 1000 t)) "max-items")))
+      (ck "deterministic mode still rejects unordered keys" (err-has? (c/cbor-decode-opts (hx "a3616301616102616203") det-o) "deterministic order"))
+      (ck "encode item budget counts items, not bytes, on output longer than the budget"
+          (and (match (c/cbor-encode-opts big (opts 64 11 1000 t)) ((res/Ok b) (equal b (match (c/cbor-encode big) ((res/Ok x) x) (_ "")))) (_ nil))
+               (err-has? (c/cbor-encode-opts big (opts 64 10 1000 t)) "max-items")
+               (match (c/cbor-decode (padded (hx "00"))) ((res/Ok v) (and (ok? (c/cbor-encode-opts v (opts 64 3 1000 t))) (err-has? (c/cbor-encode-opts v (opts 64 2 1000 t)) "max-items"))) (_ nil))))
+      (ck "encode item budget is not fooled by a forged low node count"
+          (err-has? (c/cbor-encode-opts (as-cbor (vec (raw-tag (arr nil)) 'cbor-record (flat-texts 40 nil) 40 162 1)) (opts 64 40 1000 t)) "max-items"))
+      (ck "encode byte budget holds for scalars under a forged low byte count"
+          (let ((forged (as-cbor (vec (raw-tag (arr nil)) 'cbor-record (list (iv 1000) (iv 1000) (fv 1.5) (iv -1000) (simple 255) (simple 255)) 6 1 7))))
+            (and (ok? (c/cbor-encode-opts forged (opts 64 100 17 t))) (err-has? (c/cbor-encode-opts forged (opts 64 100 16 t)) "max-bytes"))))
+      (ck "encode item count skips 1-, 2- and 4-byte length bodies that look like long heads"
+          (let* ((xs (append (list (tv (rep "Z" 40)) (tv (rep "Z" 300)) (tv (rep "Z" 70000)) (bstr (rep "Z" 300))) (flat-texts 40 nil)))
+                 (forged (as-cbor (vec (raw-tag (arr nil)) 'cbor-record xs 44 80000 1))))
+            (and (ok? (c/cbor-encode-opts forged (opts 64 45 100000 t)))
+                 (err-has? (c/cbor-encode-opts forged (opts 64 44 100000 t)) "max-items"))))
+      (ck "encode item count reads a 4-byte length instead of jumping over later items from inside the body"
+          (let ((forged (as-cbor (vec (raw-tag (arr nil)) 'cbor-record (cons (tv (rep "y" 70000)) (flat-texts 40 nil)) 41 80000 1))))
+            (and (ok? (c/cbor-encode-opts forged (opts 64 42 100000 t)))
+                 (err-has? (c/cbor-encode-opts forged (opts 64 41 100000 t)) "max-items")))))))
+
+;; Chunked strings decode in the direct decoder; every chunk rule, budget and message is unchanged.
+(def- t-chunked-strings ((tl Tally)) -> Tally
+  (->> tl
+    (ck "chunked strings work as elements, values, keys and tag content"
+        (and (equal (canon "9f7f6161626262ff5f4101ff7fffff") "8363616262410160")
+             (equal (canon "bf7f6162ff017f6161ff02ff") "a2616102616201")
+             (equal (canon "c15f4101420203ff") "c143010203")))
+    (ck "a chunked key repeats its definite spelling" (err-has? (c/cbor-decode (hx "a27f6161ff01616102")) "duplicate map key"))
+    (ck "chunks spend the item budget"
+        (and (ok? (c/cbor-decode-opts (hx "827f61616162ff00") (opts 64 5 1000 t)))
+             (err-has? (c/cbor-decode-opts (hx "827f61616162ff00") (opts 64 4 1000 t)) "max-items")))
+    (ck "disabled indefinite strings report the policy"
+        (err-has? (c/cbor-decode-opts (hx "817f6161ff") (c/cboropts-with-allow-indefinite? (c/cbor-default-opts) nil)) "disabled"))
+    (ck-decode-errors
+      (list (cons "UTF-8 split across chunks" "817f61c361a9ff")) "UTF-8")
+    (ck-decode-errors
+      (list (cons "unterminated chunk list" "817f6161") (cons "truncated chunk length" "817f78")) "end of input")
+    (ck-decode-errors (list (cons "chunk of another major type" "817f4161ff")) "wrong major type")
+    (ck-decode-errors (list (cons "nested chunk list" "817f7f6161ffff")) "nested indefinite")
+    (ck-decode-errors (list (cons "break as an array element" "82ff00") (cons "break as a map value" "a16161ff")) "unexpected break")))
+
+;; A decoded value of at least 256 bytes stays usable inside constructed containers, including on the JSON bridge.
+(def- t-nested-tapes ((tl Tally)) -> Tally
+  (let* ((dv (lambda ((w str)) (val (c/cbor-decode w))))
+         (tree (lambda ((w str)) (match (c/cbor-decode-prefix (cat (hx "00") w) 1) ((res/Ok p) (car p)) (_ (c/cbor-undefined)))))
+         (js (lambda ((v c/CborVal)) (match (c/cbor-to-json v) ((res/Ok j) (format-sexp j)) ((res/Err e) (cat "ERR " e)))))
+         (plain (padded (hx "a2616101616282f5f6"))) (big (padded (hx "c249010000000000000000"))) (tagged (padded (hx "c100")))
+         (mags (cat (hx "8a") (rep (cat (hx "c2590fff") (rep (bytes-byte 7) 4095)) 10)))
+         (deep (cat (rep (hx "81") 20) (padded (hx "05"))))
+         (wrap (lambda ((v c/CborVal)) (arr (list (iv 1) (cmap (list (kv (tv "k") v))) v))))
+         (m17 (cat (hx "a2616b182a6176") (rep (hx "81") 18) (padded (hx "05")))))
+    (->> tl
+      (ck "nested tapes convert to JSON like nested trees"
+          (and (not (starts? (js (wrap (dv plain))) "ERR")) (equal (js (wrap (dv plain))) (js (wrap (tree plain))))
+               (not (starts? (js (wrap (dv big))) "ERR")) (equal (js (wrap (dv big))) (js (wrap (tree big))))
+               (not (starts? (js (wrap (dv deep))) "ERR")) (equal (js (wrap (dv deep))) (js (wrap (tree deep))))))
+      (ck "nested tapes keep the JSON tag and BigNum budget checks"
+          (and (err-has? (c/cbor-to-json (wrap (dv tagged))) "no lossless JSON equivalent")
+               (ok? (c/cbor-to-json (dv mags)))
+               (err-has? (c/cbor-to-json (arr (list (dv mags) (dv mags)))) "BigNum magnitude byte budget")))
+      (ck "nested tapes encode and print like nested trees"
+          (and (equal (enc-hex (wrap (dv plain))) (enc-hex (wrap (tree plain))))
+               (equal (diag-of (wrap (dv plain))) (diag-of (wrap (tree plain))))))
+      (ck "tape map lookup answers non-text, missing and deep keys"
+          (let ((v (dv m17)))
+            (and (res/none-p (c/cbor-map-get v (iv 1))) (res/none-p (c/cbor-map-get v (tv "zz"))) (res/none-p (c/cbor-map-get (dv plain) (tv "a")))
+                 (match (c/cbor-map-get v (tv "k")) ((res/Some x) (c/cbor-equal? x (iv 42))) (_ nil))))))))
+
+;; True when s begins with p.
+(def- starts? ((s str) (p str)) -> bool (and (fx>= (len s) (len p)) (equal (sub s 0 (len p)) p)))
+
+;; Reference UTF-8 check over s[i..), one scalar at a time and with no fast path.
+(def- utf8-ref? ((s str) (i i64)) -> bool
+  (let ((n (len s)))
+    (if (fx>= i n) t
+      (let* ((b (byte s i)) (k (cond ((fx< b 128) 1) ((fx< b 194) 0) ((fx< b 224) 2) ((fx< b 240) 3) ((fx< b 245) 4) (t 0)))
+             (lo (cond ((fx= b 224) 160) ((fx= b 240) 144) (t 128))) (hi (cond ((fx= b 237) 159) ((fx= b 244) 143) (t 191)))
+             (tail? (lambda ((j i64)) (fx= (fxand (byte s j) 192) 128))))
+        (cond ((fx= k 0) nil) ((fx> (fx+ i k) n) nil)
+              ((and (fx> k 1) (not (and (fx>= (byte s (fx+ i 1)) lo) (fx<= (byte s (fx+ i 1)) hi)))) nil)
+              ((and (fx> k 2) (not (tail? (fx+ i 2)))) nil) ((and (fx> k 3) (not (tail? (fx+ i 3)))) nil)
+              (t (utf8-ref? s (fx+ i k))))))))
+
+;; Adds the strings of ss on which the fast check and the reference disagree to bad.
+(def- utf8-misses ((ss (list str)) (bad i64)) -> i64
+  (if (null ss) bad (utf8-misses (cdr ss) (if (eq (ct/cbor-utf8? (car ss)) (utf8-ref? (car ss) 0)) bad (fx+ bad 1)))))
+
+;; Counts disagreements with the reference over every 1- and 2-byte string, and 3-byte strings over boundary tails.
+(def- utf8-short-bad ((i i64) (bad i64)) -> i64
+  (if (fx>= i 65536) bad
+    (let* ((s2 (cat (bytes-byte (fxshr i 8)) (bytes-byte (fxand i 255))))
+           (one (if (fx< i 256) (list (bytes-byte i)) nil))
+           (ss (append one (list s2 (cat s2 "a") (cat s2 (bytes-byte 128)) (cat s2 (bytes-byte 191)) (cat "a" s2) (cat s2 (bytes-byte 192))))))
+      (utf8-short-bad (fx+ i 1) (utf8-misses ss bad)))))
+
+;; Counts lengths and positions where one planted byte in ASCII text is missed, whole or as an interior span.
+(def- utf8-plant-bad ((n i64) (i i64) (bad i64)) -> i64
+  (cond
+    ((fx> n 80) bad)
+    ((fx>= i n) (utf8-plant-bad (fx+ n 1) 0 (if (ct/cbor-utf8? (rep "a" n)) bad (fx+ bad 1))))
+    (t (let ((s (cat (rep "a" i) (bytes-byte 128) (rep "a" (fx- (fx- n i) 1)))))
+         (utf8-plant-bad n (fx+ i 1) (if (or (ct/cbor-utf8? s) (ct/cbor-span-utf8? (cat "zz" s "zz") 2 n)) (fx+ bad 1) bad))))))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- rnd ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Appends one pseudo-random item (with nested containers down to depth d) and returns the generator state beside it.
+(def- gen-item ((x0 i64) (d i64)) -> (values str i64)
+  (let* ((x (rnd x0)) (r (fxshr x 8)) (a (fxand (fxshr x 13) 7)) (kind (fxmod r (if (fx> d 0) 16 10))))
+    (case kind
+      (0 (values (bytes-byte (fxand r 23)) x)) (1 (values (cat (bytes-byte 56) (bytes-byte (fxand r 255))) x))
+      (2 (values (cat (bytes-byte 25) (bytes-byte a) (bytes-byte (fxand r 255))) x))
+      (3 (values (cat (hx "1bffffffffffffff") (bytes-byte (fxand r 255))) x))
+      (4 (values (cat (bytes-byte (fx+ 96 a)) (rep "t" a)) x)) (5 (values (cat (bytes-byte (fx+ 64 a)) (rep (hx "fe") a)) x))
+      (6 (values (cat (bytes-byte 249) (bytes-byte (fxand r 255)) (bytes-byte (fxshl a 5))) x))
+      (7 (values (cat (hx "fb3ff19999999999") (bytes-byte (fxand r 255))) x))
+      (8 (values (bytes-byte (fx+ 244 (fxand r 3))) x)) (9 (values (cat (hx "7f6161") (rep (hx "62c3a9") (fxand a 3)) (hx "ff")) x))
+      (10 (bind ((s str) (y i64)) (gen-item x (fx- d 1)) (values (cat (hx "d97531") s) y)))
+      ((11 12) (bind ((s str) (y i64)) (gen-seq x (fx- d 1) a nil "") (values (if (fx= kind 11) (cat (bytes-byte (fx+ 128 a)) s) (cat (hx "9f") s (hx "ff"))) y)))
+      (else (bind ((s str) (y i64)) (gen-seq x (fx- d 1) a t "") (values (if (fx< kind 15) (cat (bytes-byte (fx+ 160 a)) s) (cat (hx "bf") s (hx "ff"))) y))))))
+
+;; Appends n random items, each preceded by a two-byte text key (usually ascending) when keyed? is set.
+(def- gen-seq ((x0 i64) (d i64) (n i64) (keyed? bool) (acc str)) -> (values str i64)
+  (if (fx<= n 0) (values acc x0)
+    (let* ((x (rnd x0)) (jump (fx= (fxand (fxshr x 9) 15) 0))
+           (k (if keyed? (cat (bytes-byte 98) (bytes-byte (if jump 97 (fx- 110 n))) (bytes-byte (fx+ 97 (fxand (fxshr x 14) 15)))) "")))
+      (bind ((s str) (y i64)) (gen-item x d) (gen-seq y d (fx- n 1) keyed? (cat acc k s))))))
+
+;; Result text used to compare two decoding routes: canonical bytes and diagnostics, or the exact error.
+(def- route-text ((r (res/Result c/CborVal str))) -> str
+  (match r ((res/Ok v) (cat (enc-hex v) (diag-of v))) ((res/Err e) e)))
+
+;; Decodes a prefix that starts after one filler byte, which always takes the tree route.
+(def- tree-route ((w str) (o c/CborOpts)) -> (res/Result c/CborVal str)
+  (match (c/cbor-decode-prefix-opts (cat (hx "00") w) 1 o)
+    ((res/Ok p) (if (fx= (cdr p) (fx+ (len w) 1)) (res/Ok (car p)) (res/Err "cbor: trailing bytes after data item"))) ((res/Err e) (res/Err e))))
+
+;; Compares both routes on k random documents (every other one with a corrupted byte); returns (values mismatches accepted).
+(def- parity-loop ((k i64) (x0 i64) (bad i64) (okc i64)) -> (values i64 i64)
+  (if (fx<= k 0) (values bad okc)
+    (bind ((body str) (x i64)) (gen-seq x0 3 (fx+ 3 (fxand x0 7)) (fx= (fxand k 3) 0) "")
+      (let* ((n (fx+ 3 (fxand x0 7))) (w0 (cat (bytes-byte (fx+ (if (fx= (fxand k 3) 0) 161 129) n)) body (if (fx= (fxand k 3) 0) (hx "627a7a") "") (hx "790104") (rep "p" 260)))
+             (at-i (fxmod x (len w0))) (w (if (fx= (fxand k 1) 0) w0 (cat (sub w0 0 at-i) (bytes-byte (fxand (fxshr x 11) 255)) (sub w0 (fx+ at-i 1) (len w0)))))
+             (o (if (fx= (fxand k 7) 5) (opts 3 40 100000 t) (c/cbor-default-opts)))
+             (a (c/cbor-decode-opts w o)) (b (tree-route w o))
+             (same (and (equal (route-text a) (route-text b)) (match a ((res/Ok v) (equal (recode (match (c/cbor-encode v) ((res/Ok e) e) (_ ""))) (match (c/cbor-encode v) ((res/Ok e) e) (_ "")))) (_ t)))))
+        (parity-loop (fx- k 1) (rnd (fxxor x k)) (if same bad (fx+ bad 1)) (if (ok? a) (fx+ okc 1) okc))))))
+
+;; Short-span UTF-8 against a scalar reference, and tape/tree parity over random and corrupted documents.
+(def- t-parity ((tl Tally)) -> Tally
+  (bind ((bad i64) (okc i64)) (parity-loop 3000 20261228 0 0)
+    (->> tl
+      (ck "short UTF-8 spans match the scalar reference" (fx= (utf8-short-bad 0 0) 0))
+      (ck "one bad byte is found at every position of 1..80-byte text" (fx= (utf8-plant-bad 1 0 0) 0))
+      (ck "tape and tree routes agree on 3,000 random and corrupted documents" (fx= bad 0))
+      (ck "the random corpus is mostly accepted before corruption" (and (fx> okc 1000) (fx< okc 2900))))))
+
 ;; Runs the complete cbor suite and returns ALL_TESTS_PASSED or raises with the failing checks.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1712,7 +1985,11 @@
               (t-checked-scalar-regressions)
               (t-wire-tape-regressions)
               (t-fast-path-regressions)
-              (t-single-pass-encode))))
+              (t-single-pass-encode)
+              (t-unordered-maps)
+              (t-chunked-strings)
+              (t-nested-tapes)
+              (t-parity))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "cbor_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
