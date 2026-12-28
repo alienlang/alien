@@ -1,0 +1,173 @@
+;;; tests/stdlib/media/ecc_qr_edge_test.aln ecc_qr_edge_mods.mask_ref -- masks and penalties against a module-by-module reference.
+
+(module ecc_qr_edge_mods.mask_ref
+  (export masks-match? best-masks-match? any-side-match? loose-routes? fixed-values?)
+  (import qr.qr_layout :as q)
+  (import qr.qr_mask :as qm)
+  (import ecc_qr_edge_mods.hostile :only (noise))
+
+  ;; The mask conditions of ISO/IEC 18004, table 10, for column x and row y.
+  (def- inverted? ((m i64) (x i64) (y i64)) -> bool
+    (let ((p (fx* x y)))
+      (case m
+        ((0) (fx= (fxmod (fx+ x y) 2) 0)) ((1) (fx= (fxmod y 2) 0)) ((2) (fx= (fxmod x 3) 0)) ((3) (fx= (fxmod (fx+ x y) 3) 0))
+        ((4) (fx= (fxmod (fx+ (fx/ y 2) (fx/ x 3)) 2) 0)) ((5) (fx= (fx+ (fxmod p 2) (fxmod p 3)) 0))
+        ((6) (fx= (fxmod (fx+ (fxmod p 2) (fxmod p 3)) 2) 0)) (else (fx= (fxmod (fx+ (fxmod (fx+ x y) 2) (fxmod p 3)) 2) 0)))))
+
+  ;; Applies mask m to the writable modules, 0 in tpl, one module at a time.
+  (def- invert ((base u8-vec) (tpl u8-vec) (n i64) (m i64) (i i64) (out !u8-vec)) -> !u8-vec
+    (if (fx= i (len base)) out
+      (let ((flip (if (and (fx= (u8-vec-ref tpl i) 0) (inverted? m (fxmod i n) (fx/ i n))) 1 0)))
+        (invert base tpl n m (fx+ i 1) (u8-vec-set out i (fxxor flip (u8-vec-ref base i)))))))
+
+  ;; Writes both copies of the format word.
+  (def- format ((o !u8-vec) (n i64) (w i64) (i i64)) -> u8-vec
+    (if (fx= i 15) o
+      (format (u8-vec-set (u8-vec-set o (q/qr-format-index n 0 i) (q/qr-bit w i)) (q/qr-format-index n 1 i) (q/qr-bit w i)) n w (fx+ i 1))))
+
+  ;; The complete candidate symbol for mask m.
+  (def- candidate ((base u8-vec) (tpl u8-vec) (n i64) (e i64) (m i64)) -> u8-vec
+    (format (invert base tpl n m 0 (u8-vec-make (len base) 0)) n (q/qr-format-word e m) 0))
+
+  ;; Module k of line l, a row, or a column when turned. The quiet zone around the symbol is light.
+  (def- cell ((s u8-vec) (n i64) (turned bool) (l i64) (k i64)) -> i64
+    (if (or (fx< k 0) (fx>= k n)) 0 (u8-vec-ref s (if turned (fx+ (fx* k n) l) (fx+ (fx* l n) k)))))
+
+  ;; Whether the modules [k, end) of a line all have color c.
+  (def- run? ((s u8-vec) (n i64) (turned bool) (l i64) (k i64) (end i64) (c i64)) -> bool
+    (or (fx>= k end) (and (fx= (cell s n turned l k) c) (run? s n turned l (fx+ k 1) end c))))
+
+  ;; Counts the modules from k on that have color c, without leaving the symbol.
+  (def- run-length ((s u8-vec) (n i64) (turned bool) (l i64) (k i64) (c i64) (acc i64)) -> i64
+    (if (or (fx>= k n) (not (fx= (cell s n turned l k) c))) acc (run-length s n turned l (fx+ k 1) c (fx+ acc 1))))
+
+  ;; 40 points for each side with a light run of 4u beside a dark-light-dark-light-dark pattern of widths u, u, 3u, u, u at k.
+  ;; The other side needs a light run of u. The dark run at k has exactly u modules.
+  (def- finder-points ((s u8-vec) (n i64) (turned bool) (l i64) (k i64) (u i64)) -> i64
+    (let* ((end (fx+ k (fx* 7 u)))
+           (light? (lambda ((a i64) (b i64)) (run? s n turned l a b 0))) (dark? (lambda ((a i64) (b i64)) (run? s n turned l a b 1))))
+      (if (and (fx<= end n) (light? (fx+ k u) (fx+ k (fx* 2 u))) (dark? (fx+ k (fx* 2 u)) (fx+ k (fx* 5 u)))
+               (light? (fx+ k (fx* 5 u)) (fx+ k (fx* 6 u))) (dark? (fx+ k (fx* 6 u)) end) (light? (fx- k u) k) (light? end (fx+ end u)))
+        (fx+ (if (light? (fx- k (fx* 4 u)) k) 40 0) (if (light? end (fx+ end (fx* 4 u))) 40 0))
+        0)))
+
+  ;; Adds up the run and finder penalties of the lines from l on, run by run.
+  (def- lines ((s u8-vec) (n i64) (turned bool) (l i64) (k i64) (acc i64)) -> i64
+    (cond
+      ((fx= l n) acc)
+      ((fx>= k n) (lines s n turned (fx+ l 1) 0 acc))
+      (t (let* ((c (cell s n turned l k)) (u (run-length s n turned l k c 0)))
+           (lines s n turned l (fx+ k u)
+             (fx+ acc (fx+ (if (fx>= u 5) (fx- u 2) 0) (if (fx= c 1) (finder-points s n turned l k u) 0))))))))
+
+  ;; Three points for each 2x2 block of one color, for blocks whose top left module is i or later.
+  (def- squares ((s u8-vec) (n i64) (i i64) (acc i64)) -> i64
+    (if (fx= i (fx* n (fx- n 1))) acc
+      (let ((sum (if (fx= (fxmod i n) (fx- n 1)) 1
+                   (fx+ (fx+ (u8-vec-ref s i) (u8-vec-ref s (fx+ i 1)))
+                        (fx+ (u8-vec-ref s (fx+ i n)) (u8-vec-ref s (fx+ i (fx+ n 1))))))))
+        (squares s n (fx+ i 1) (if (fx= (fxmod sum 4) 0) (fx+ acc 3) acc)))))
+
+  ;; Counts the dark modules.
+  (def- darks ((s u8-vec) (i i64) (acc i64)) -> i64 (if (fx= i (len s)) acc (darks s (fx+ i 1) (fx+ acc (u8-vec-ref s i)))))
+
+  ;; The smallest k from k on for which the dark share lies within 45 - 5k and 55 + 5k percent.
+  (def- balance ((dark i64) (total i64) (k i64)) -> i64
+    (if (and (fx>= (fx* dark 100) (fx* total (fx- 45 (fx* 5 k)))) (fx<= (fx* dark 100) (fx* total (fx+ 55 (fx* 5 k))))) k
+      (balance dark total (fx+ k 1))))
+
+  ;; The whole penalty of a symbol.
+  (def- penalty ((s u8-vec) (n i64)) -> i64
+    (fx+ (fx+ (lines s n nil 0 0 0) (lines s n t 0 0 0)) (fx+ (squares s n 0 0) (fx* 10 (balance (darks s 0 0) (len s) 0)))))
+
+  ;; The first mask from m on with the lowest penalty.
+  (def- lowest ((base u8-vec) (tpl u8-vec) (n i64) (e i64) (m i64) (best i64) (score i64)) -> i64
+    (if (fx= m 8) best
+      (let ((p (penalty (candidate base tpl n e m) n)))
+        (if (fx< p score) (lowest base tpl n e (fx+ m 1) m p) (lowest base tpl n e (fx+ m 1) best score)))))
+
+  ;; The bytes of a matrix.
+  (def- text ((m u8-vec)) -> str (bytes-from-tvec m 0 (len m)))
+
+  ;; For versions v to 40, every mask of a random matrix equals the reference module for module.
+  (def masks-match? ((v i64) (m i64)) -> bool
+    (cond
+      ((fx= v 41) t)
+      ((fx= m 8) (masks-match? (fx+ v 1) 0))
+      (t (let* ((lay (q/qr-layout v (fxand v 3))) (n (q/qrlayout-size lay)) (tpl (q/qr-template v n))
+                (base (noise (fx+ v 31) 1 0 (u8-vec-make (fx* n n) 0))) (e (fxand m 3)))
+           (and (equal (text (qm/qr-masked (text base) n e m (q/qr-route lay tpl))) (text (candidate base tpl n e m)))
+                (masks-match? v (fx+ m 1)))))))
+
+  ;; Draws finder-like bars, one to four modules wide, over all of a random matrix but its bottom right quarter. Every eighth
+  ;; kind stays random.
+  (def- textured ((kind i64) (n i64) (i i64) (m !u8-vec)) -> u8-vec
+    (if (fx= i (len m)) m
+      (let* ((x (fxmod i n)) (y (fx/ i n)) (k (fxand kind 7)) (u (fx+ 1 (fxshr k 1)))
+             (b (fx/ (fxmod (if (fx= (fxand k 1) 0) x y) (fx* 11 u)) u)) (half (fx/ n 2)))
+        (textured kind n (fx+ i 1)
+          (if (or (fx= k 0) (and (fx>= x half) (fx>= y half))) m
+            (u8-vec-set m i (if (or (fx= b 0) (fx= b 6) (and (fx>= b 2) (fx<= b 4))) 1 0)))))))
+
+  ;; For the given versions and number of kinds, both entry points choose the reference's mask and return its symbol.
+  ;; Matrices with bars at one to four times the module width reach the finder patterns that the word-wide scorer handles in
+  ;; its slower path.
+  (def best-masks-match? ((vs (list i64)) (kinds i64) (kind i64)) -> bool
+    (cond
+      ((null vs) t)
+      ((fx= kind kinds) (best-masks-match? (cdr vs) kinds 0))
+      (t (let* ((v (car vs)) (lay (q/qr-layout v 0)) (n (q/qrlayout-size lay)) (tpl (q/qr-template v n)) (e (fxand kind 3))
+                (sz (fx* n n)) (random (noise (fx+ v (fx* 97 kind)) 1 0 (u8-vec-make sz 0)))
+                (raw (textured kind n 0 (u8-vec-copy (u8-vec-make sz 0) 0 random 0 sz)))
+                ;; Undoing one mask leaves the texture whole in that candidate.
+                (base (invert raw tpl n (fxand (fx+ kind v) 7) 0 (u8-vec-make (len raw) 0)))
+                (want (lowest base tpl n e 0 0 2147483647)) (sym (text (candidate base tpl n e want)))
+                (a (qm/qr-best-mask-v base tpl n e)) (b (qm/qr-best-mask (text base) n e (q/qr-route lay tpl))))
+           (and (fx= (qm/qrmask-number a) want) (fx= (qm/qrmask-number b) want)
+                (equal (text (qm/qrmask-modules a)) sym) (equal (text (qm/qrmask-modules b)) sym)
+                (best-masks-match? vs kinds (fx+ kind 1)))))))
+
+  ;; Slots outside the matrix are ignored, and a mask that is applied twice to a slot cancels out. Mask 1 inverts row 0.
+  (def loose-routes? () -> bool
+    (let* ((zero (bytes-from-tvec (u8-vec-make 441 0) 0 441)) (route (i32-vec-from-list '(3 -1 441 4 3 2147483647 5 5 5)))
+           (m (qm/qr-masked zero 21 0 1 route)))
+      (and (fx= (u8-vec-ref m 3) 0) (fx= (u8-vec-ref m 4) 1) (fx= (u8-vec-ref m 5) 1) (fx= (u8-vec-ref m 6) 0)
+           (let ((only (i32-vec-from-list '(4 5))))
+             (and (equal (text m) (text (qm/qr-masked zero 21 0 1 only)))
+                  (let ((a (qm/qr-best-mask zero 21 0 route)) (b (qm/qr-best-mask zero 21 0 only)))
+                    (and (fx= (qm/qrmask-number a) (qm/qrmask-number b))
+                         (equal (text (qm/qrmask-modules a)) (text (qm/qrmask-modules b))))))))))
+
+  ;; The mask entry points take any side from 21 to 177, not only those of symbols. With every module writable, they agree
+  ;; with the reference for the sides from n to end.
+  (def any-side-match? ((n i64) (end i64) (kind i64)) -> bool
+    (cond
+      ((fx> n end) t)
+      ((fx= kind 24) (any-side-match? (fx+ n 1) end 0))
+      (t (let* ((sz (fx* n n)) (tpl (u8-vec-make sz 0)) (e (fxand kind 3))
+                (raw (textured kind n 0 (u8-vec-copy (u8-vec-make sz 0) 0 (noise (fx+ n (fx* 97 kind)) 1 0 (u8-vec-make sz 0)) 0 sz)))
+                (base (invert raw tpl n (fxand (fx+ kind n) 7) 0 (u8-vec-make sz 0)))
+                (want (lowest base tpl n e 0 0 2147483647)) (a (qm/qr-best-mask-v base tpl n e)))
+           (and (fx= (qm/qrmask-number a) want) (equal (text (qm/qrmask-modules a)) (text (candidate base tpl n e want)))
+                (any-side-match? n end (fx+ kind 1)))))))
+
+  ;; Every template value but 0 marks a fixed module, in the scorer and in the symbol alike. The first case is a single 4 in
+  ;; the last columns of row 0. The others put each value from 1 to 255 next to writable modules at every column.
+  (def fixed-values? () -> bool
+    (let ((zero (u8-vec-make 441 0)))
+      (and (fx= (u8-vec-ref (qm/qrmask-modules (qm/qr-best-mask-v zero (u8-vec-set (u8-vec-make 441 2) 18 4) 21 0)) 18) 0)
+           (fixed-from? 1 zero))))
+
+  ;; Fills a template with 0 and values that start at k, and compares with the reference.
+  (def- fixed-from? ((k i64) (zero u8-vec)) -> bool
+    (or (fx> k 255)
+        (let* ((tpl (sprinkle k 0 (u8-vec-make 441 0))) (want (lowest zero tpl 21 0 0 0 2147483647)) (a (qm/qr-best-mask-v zero tpl 21 0)))
+          (and (fx= (qm/qrmask-number a) want) (equal (text (qm/qrmask-modules a)) (text (candidate zero tpl 21 0 want)))
+               (fixed-from? (fx+ k 1) zero)))))
+
+  ;; Leaves every fifth module writable and gives the others the values from k + 1 on, without 0. Five divides neither the
+  ;; side nor the period of a mask, so that every column holds modules which the mask selects.
+  (def- sprinkle ((k i64) (i i64) (out !u8-vec)) -> u8-vec
+    (if (fx= i (len out)) out
+      (sprinkle k (fx+ i 1) (if (fx= (fxmod i 5) 0) out (u8-vec-set out i (fx+ 1 (fxmod (fx+ k i) 255)))))))
+)

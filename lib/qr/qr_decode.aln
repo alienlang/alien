@@ -7,39 +7,38 @@
   (import qr.qr_segments :as seg)
   (import reed_solomon :as rs)
 
-  ;; Exposes the unrotated coordinate view using precomputed magic reciprocal inv = ceil(2^26/n) (zero idiv).
-  (def- module-at-inv ((m u8-vec) (n i64) (inv i64) (rot i64) (p i64)) -> i64
-    (if (fx= rot 0) (u8-vec-ref m p)
-      (let* ((y (fxshr (fx* p inv) 26)) (x (fx- p (fx* y n))) (far (fx- n 1)))
-        (u8-vec-ref m (case rot
-          ((1) (fx+ (fx* x n) (fx- far y)))
-          ((2) (fx- (fx- (fx* n n) 1) p))
-          (else (fx+ (fx* (fx- far x) n) y)))))))
-
-  ;; Finder cores are three concentric dark/light/dark rectangles (49-bit constant mask).
-  (def- finder-bit ((x i64) (y i64)) -> i64
-    (fxand (fxshr 560810450968831 (fx+ (fx* y 7) x)) 1))
-
-  ;; Scores finder mismatches with division-free (x, y) loops, leaving margin for damaged finder patterns.
-  (def- finder-distance-xy ((m u8-vec) (n i64) (inv i64) (rot i64) (p i64) (x i64) (y i64) (diff i64)) -> i64
+  ;; Tests the 7x7 finder corners from c on, except the intentionally empty one: 0 and 1 are at the top, 2 and 3 at the
+  ;; bottom. A turned finder is the same finder, so each corner is measured where it lies. diff counts the modules of corner c
+  ;; above row y that differ from a dark ring, a light ring and a dark 3x3 core, leaving margin for damage. A row is
+  ;; read with the light module beside it, which the mask or the shift drops again, so that no load leaves the matrix.
+  (def- plausible? ((m u8-vec) (n i64) (empty i64) (c i64) (y i64) (diff i64)) -> bool
     (cond
-      ((fx= y 7) diff)
-      ((fx= x 7) (finder-distance-xy m n inv rot (fx+ p n) 0 (fx+ y 1) diff))
-      (t (finder-distance-xy m n inv rot p (fx+ x 1) y
-           (fx+ diff (fxxor (module-at-inv m n inv rot (fx+ p x)) (finder-bit x y)))))))
+      ((fx> diff 10) nil)
+      ((fx= c 4) t)
+      ((or (fx= y 7) (fx= c empty)) (plausible? m n empty (fx+ c 1) 0 0))
+      (t (let* ((side (fxand c 1)) (p (fx+ (fx* side (fx- n 8)) (fx* n (fx+ y (fx* (fx- n 7) (fxshr c 1))))))
+                (ring (fx* y (fx- 6 y))) ; 0 in the outer rows, 5 in the light ones, and more in the core
+                (want (cond ((fx= ring 0) 282578800148737) ((fx= ring 5) 281474976710657) (t 281479288520705)))
+                (row (u64-shr (u8-vec-u64-at m p) (fxshl side 3))))
+           (plausible? m n empty c (fx+ y 1)
+             (fx+ diff (i64-popcnt (u64-and (u64-xor want row) 72057594037927935))))))))
 
-  ;; Tests the three canonical finder corners, not the intentionally empty fourth corner.
-  (def- plausible? ((m u8-vec) (n i64) (rot i64)) -> bool
-    (let ((far (fx- n 7)) (inv (fx+ (fx/ 67108864 n) 1)))
-      (and (fx<= (finder-distance-xy m n inv rot 0 0 0 0) 10)
-           (fx<= (finder-distance-xy m n inv rot far 0 0 0) 10)
-           (fx<= (finder-distance-xy m n inv rot (fx* far n) 0 0 0) 10))))
+  ;; Reads one format copy of an upright symbol in polynomial-bit order.
+  (def- format-bits ((m u8-vec) (n i64) (copy i64) (i i64) (w i64)) -> i64
+    (if (fx< i 0) w (format-bits m n copy (fx- i 1) (fxxor (fxshl w 1) (u8-vec-ref m (q/qr-format-index n copy i))))))
 
-  ;; Reads one metadata copy in polynomial-bit order from the oriented input (reuses precomputed inv).
-  (def- metadata ((m u8-vec) (n i64) (inv i64) (rot i64) (copy i64) (i i64) (ver bool) (w i64)) -> i64
+  ;; Where the module at column x and row y of the view under rot lies in m.
+  (def- turned-index ((n i64) (rot i64) (x i64) (y i64)) -> i64
+    (let ((far (fx- n 1)))
+      (cond ((fx= rot 0) (fx+ (fx* y n) x)) ((fx= rot 1) (fx+ (fx* x n) (fx- far y)))
+            ((fx= rot 2) (fx+ (fx* (fx- far y) n) (fx- far x))) (t (fx+ (fx* (fx- far x) n) y)))))
+
+  ;; Reads one version copy of the view under rot. The second copy is the first one transposed.
+  (def- version-bits ((m u8-vec) (n i64) (rot i64) (copy i64) (i i64) (w i64)) -> i64
     (if (fx< i 0) w
-      (let ((p (if ver (q/qr-version-index n copy i) (q/qr-format-index n copy i))))
-        (metadata m n inv rot copy (fx- i 1) ver (fxxor (fxshl w 1) (module-at-inv m n inv rot p))))))
+      (let* ((x (fx+ (fx- n 11) (fxmod i 3))) (y (fx/ i 3))
+             (p (if (fx= copy 0) (turned-index n rot x y) (turned-index n rot y x))))
+        (version-bits m n rot copy (fx- i 1) (fxxor (fxshl w 1) (u8-vec-ref m p))))))
 
   ;; Packs the unique in-radius match as distance * 32 + format; 128 means no match (hardware i64-popcnt).
   (def- format-match ((w i64) (i i64)) -> i64
@@ -47,12 +46,13 @@
       (let ((d (i64-popcnt (fxxor w (q/qr-format-word (fxshr i 3) (fxand i 7))))))
         (if (fx< d 4) (fx+ (fxshl d 5) i) (format-match w (fx+ i 1))))))
 
-  ;; The side length pins the expected version. Either redundant copy may certify it.
+  ;; The side length pins the expected version. Either redundant copy may certify it. This rejects a view before upright
+  ;; copies the whole matrix.
   (def- version-ok? ((m u8-vec) (n i64) (rot i64) (v i64)) -> bool
     (or (fx< v 7)
-        (let ((expected (q/qr-version-word v)) (inv (fx+ (fx/ 67108864 n) 1)))
-          (or (fx< (i64-popcnt (fxxor expected (metadata m n inv rot 0 17 t 0))) 4)
-              (fx< (i64-popcnt (fxxor expected (metadata m n inv rot 1 17 t 0))) 4)))))
+        (let ((expected (q/qr-version-word v)))
+          (or (fx< (i64-popcnt (fxxor expected (version-bits m n rot 0 17 0))) 4)
+              (fx< (i64-popcnt (fxxor expected (version-bits m n rot 1 17 0))) 4)))))
 
   ;; Strided 4x-unrolled zero-multiply byte gather from s[slot + k*step] into !strbuf using packed u32 pushes.
   (def- gather-stride ((out !strbuf) (s str) (slot i64) (step i64) (i i64) (end i64)) -> !strbuf
@@ -73,15 +73,17 @@
                            (strbuf-push-byte! o1 (byte s (fx+ (fx* sh nb) (fx- b (q/qrlayout-small lay))))) o1)))
       (strbuf-to-str (gather-stride o2 s (fx+ (q/qrlayout-data lay) b) nb d n))))
 
-  ;; Decodes each block and concatenates its corrected data in original order.
-  (def- blocks ((lay q/QrLayout) (codec rs/RsCodec) (s str) (b i64)
-                (o !strbuf) (erasures i64-vec)) -> (res/Result str str)
+  ;; Decodes each block and concatenates its corrected data in original order. The codec starts without repair tables. The
+  ;; first damaged block adds them, and the codec keeps them for the rest.
+  (def- blocks ((lay q/QrLayout) (codec rs/RsCodec) (s str) (b i64) (o !strbuf)) -> (res/Result str str)
     (if (fx= b (q/qrlayout-blocks lay)) (res/Ok (strbuf-to-str o))
       (let* ((d (q/qr-block-data lay b)) (n (fx+ d (q/qrlayout-ecc lay)))
-             (w (gather lay s b d n)))
-        (match (rs/rs-decode-with codec w erasures)
-          ((res/Err e) (res/Err e))
-          ((res/Ok data) (blocks lay codec s (fx+ b 1) (strbuf-push-str! o data) erasures))))))
+             (w (gather lay s b d n)) (rem (rs/rs-remainder codec w)))
+        (if (rs/rs-intact? codec rem) (blocks lay codec s (fx+ b 1) (strbuf-push-slice! o w 0 d))
+          (let ((c (rs/rs-repair-codec codec)))
+            (match (rs/rs-repair c w rem)
+              ((res/Err e) (res/Err e))
+              ((res/Ok data) (blocks lay c s (fx+ b 1) (strbuf-push-str! o data)))))))))
 
   ;; Writes modules [p, end) of a turned matrix, end - p being one more than a multiple of four in every row. Column x of
   ;; the row comes from m at s + x * dx, and each new row of n starts dy further on.
@@ -96,64 +98,60 @@
       ((fx>= end (len m)) (u8-vec-set out p (u8-vec-ref m s)))
       (t (turn-rows (u8-vec-set out p (u8-vec-ref m s)) m n end (fx+ end n) (fx+ row dy) dx (fx+ row dy) dy))))
 
-  ;; Copies the view of m under rotation rot, so that the codewords of every orientation are read by the same fast path.
+  ;; Copies the view of m under rotation rot, so that format bits and codewords are only ever read from an upright symbol.
   (def- upright ((m u8-vec) (n i64) (rot i64)) -> u8-vec
     (if (fx= rot 0) m
-      (let* ((far (fx- n 1)) (s (case rot ((1) far) ((2) (fx- (len m) 1)) (else (fx* far n)))))
-        (turn-rows (u8-vec-make (len m) 0) m n 0 n s (case rot ((1) n) ((2) -1) (else (fx- 0 n))) s
-          (case rot ((1) -1) ((2) (fx- 0 n)) (else 1))))))
+      (let ((s (turned-index n rot 0 0)))
+        (turn-rows (u8-vec-make (len m) 0) m n 0 n s (fx- (turned-index n rot 1 0) s) s (fx- (turned-index n rot 0 1) s)))))
 
-  ;; Separates metadata recovery from bounded layout and codeword allocations. m is upright from here on.
+  ;; Separates metadata recovery from bounded layout and codeword allocations.
   (def- read-symbol ((m u8-vec) (n i64) (v i64) (fmt i64) (budget i64)) -> (res/Result str str)
     (let* ((lay (q/qr-layout v (fxshr fmt 3)))
            (s (mask/qr-read-upright v m n (fxand fmt 7) (q/qrlayout-total lay))))
       (match (rs/rs-qr-codec (q/qrlayout-ecc lay) (q/qrlayout-blocks lay))
         ((res/Err e) (res/Err e))
         ((res/Ok codec)
-         (match (blocks lay codec s 0 (strbuf-new (q/qrlayout-data lay)) (i64-vec-make 0 0))
+         (match (blocks lay codec s 0 (strbuf-new (q/qrlayout-data lay)))
            ((res/Err e) (res/Err e))
            ((res/Ok data) (seg/qr-segments data v budget)))))))
 
   ;; Tries the closer format copy first. A distinct second candidate gets one attempt on failure.
   (def- read-candidates ((m u8-vec) (n i64) (v i64) (budget i64) (first i64) (second i64)) -> (res/Result str str)
     (if (fx= first 128) (res/Err "qr: uncorrectable format metadata")
-      (let* ((fmt (fxand first 31)) (other (fxand second 31))
-             (result (read-symbol m n v fmt budget)))
+      (let ((result (read-symbol m n v (fxand first 31) budget)))
         (match result
           ((res/Err _)
-           (if (or (fx= second 128) (fx= other fmt)) result
-             (read-symbol m n v other budget)))
+           (if (or (fx= second 128) (fx= (fxand (fxxor first second) 31) 0)) result
+             (read-candidates m n v budget second 128)))
           (_ result)))))
 
   ;; Ranks candidates by their BCH distance, using copy zero first on a tie.
   (def- read-formats ((m u8-vec) (n i64) (v i64) (budget i64)) -> (res/Result str str)
-    (let* ((inv (fx+ (fx/ 67108864 n) 1))
-           (a (format-match (metadata m n inv 0 0 14 nil 0) 0))
-           (b (format-match (metadata m n inv 0 1 14 nil 0) 0))
+    (let* ((a (format-match (format-bits m n 0 14 0) 0))
+           (b (format-match (format-bits m n 1 14 0) 0))
            (swap (fx> (fxshr a 5) (fxshr b 5))))
       (read-candidates m n v budget (if swap b a) (if swap a b))))
 
-  ;; Rotates the coordinate view until a plausible pattern, metadata, and codeword stream are found.
+  ;; Turns the symbol until a plausible pattern, metadata, and codeword stream are found.
   (def- orientations ((m u8-vec) (n i64) (r i64) (v i64) (budget i64) (err str)) -> (res/Result str str)
     (cond
       ((fx= r 4) (res/Err err))
-      ((not (plausible? m n r)) (orientations m n (fx+ r 1) v budget err))
+      ((not (plausible? m n (fxxor (fxxor r (fxshr r 1)) 3) 0 0 0)) (orientations m n (fx+ r 1) v budget err))
       ((not (version-ok? m n r v)) (orientations m n (fx+ r 1) v budget "qr: uncorrectable version metadata"))
       (t (match (read-formats (upright m n r) n v budget)
            ((res/Ok value) (res/Ok value))
            ((res/Err e) (orientations m n (fx+ r 1) v budget e))))))
 
-  ;; Validates all caller-owned module bytes via 32B SWAR u64 OR + 0xfefefefefefefefe mask (4x faster than 2x eq16).
+  ;; Validates all caller-owned module bytes from p on, 32 per step. The last step moves back to end with the matrix, which
+  ;; holds at least 441 bytes, and checks a few of them twice.
   (def- binary? ((m u8-vec) (p i64) (n i64)) -> bool
     (cond
       ((fx<= (fx+ p 32) n)
        (let ((w (u64-or (u64-or (u8-vec-u64-at m p) (u8-vec-u64-at m (fx+ p 8)))
                         (u64-or (u8-vec-u64-at m (fx+ p 16)) (u8-vec-u64-at m (fx+ p 24))))))
          (and (u64= (u64-and w -72340172838076674) 0) (binary? m (fx+ p 32) n))))
-      ((fx<= (fx+ p 8) n)
-       (and (u64= (u64-and (u8-vec-u64-at m p) -72340172838076674) 0) (binary? m (fx+ p 8) n)))
-      ((fx= p n) t)
-      (t (and (fx<= (u8-vec-ref m p) 1) (binary? m (fx+ p 1) n)))))
+      ((fx< p n) (binary? m (fx- n 32) n))
+      (t t)))
 
   ;; Decodes exact payload bytes from one of four rotations of a bounded square binary matrix.
   (def qr-decode-matrix-opts ((n int) (m u8-vec) (lim q/QrLimits)) -> (res/Result str str)
