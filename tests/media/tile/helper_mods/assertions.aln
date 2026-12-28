@@ -1,0 +1,50 @@
+;;; tests/media/tile/helper_mods/assertions.aln -- Result and media-probe assertions and work-budget search for tile tests.
+
+(module tile.helper_mods.assertions
+  (export check check-err unwrap-ok err-text work-lim expect-probe least-work)
+  (import result :as res)
+  (import media_tile :as mt)
+
+  ;; Fails the test immediately with diagnostic message if cond-val is false.
+  (def check ((cond-val bool) (msg str)) -> i64 (!io)
+    (if cond-val
+      0
+      (progn
+        (print (cat "FAIL: " msg))
+        (error msg))))
+
+  ;; Fails unless r is Err.
+  (def (check-err a) ((r (res/Result a str)) (msg str)) -> i64 (!io)
+    (match r
+      ((res/Err _) 0)
+      ((res/Ok _) (check nil (cat msg " (expected Err, got Ok)")))))
+
+  ;; Unwraps Ok or fails with msg + error text.
+  (def (unwrap-ok a) ((r (res/Result a str)) (msg str)) -> a (!io)
+    (match r
+      ((res/Ok v) v)
+      ((res/Err e) (progn (check nil (cat msg ": " e)) (error e)))))
+
+  ;; The error text of r, or "" when it is Ok.
+  (def (err-text a) ((r (res/Result a str))) -> str
+    (match r ((res/Err e) e) ((res/Ok _) "")))
+
+  ;; Default tile limits with another max-work and validate-tail.
+  (def work-lim ((work i64) (tail bool)) -> mt/TileLimits
+    (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 work tail))
+
+  ;; Verifies MediaProbe fields against expected values.
+  (def expect-probe ((data str) (fmt sym) (w i64) (h i64) (ch i64) (bd i64)
+                      (interl bool) (prog bool) (ori i64) (label str)) -> i64 (!io)
+    (let ((p (unwrap-ok (mt/media-probe data (mt/tile-default-limits)) (cat "probe " label))))
+      (check (and (eq (mt/mediaprobe-format p) fmt)
+                  (fx= (mt/mediaprobe-width p) w) (fx= (mt/mediaprobe-height p) h)
+                  (fx= (mt/mediaprobe-channels p) ch) (fx= (mt/mediaprobe-bit-depth p) bd)
+                  (eq (mt/mediaprobe-interlaced p) interl) (eq (mt/mediaprobe-progressive p) prog)
+                  (fx= (mt/mediaprobe-orientation p) ori))
+             (cat "probe mismatch: " label))))
+
+  ;; Smallest work in (lo, hi] for which ok holds, for an ok that stays true above it.
+  (def least-work ((ok (fn (i64) bool)) (lo i64) (hi i64)) -> i64
+    (if (fx<= (fx- hi lo) 1) hi
+      (let ((m (fx/ (fx+ lo hi) 2))) (if (funcall ok m) (least-work ok lo m) (least-work ok m hi))))))

@@ -1,0 +1,69 @@
+;;; tests/stdlib/media/audio_regress/review_mods/flac_frames.aln -- FLAC frame sync, sample bounds and coded frame number regressions.
+
+(module audio_regress.review_mods.flac_frames
+  (export check-h1 check-h2 check-m3)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import flac :as flac)
+  (import media_stdlib_helpers :only (bits bytes-of))
+  (import audio_regress.fixtures :only (with-crc8 frame hdr stream fails trap-frame i64-vec-to-list rep-int))
+
+  ;; Decodes f and compares with samples xs (MD5 verified), sequentially and with 4 runs.
+  (def- decodes-to ((f str) (xs (list i64))) -> bool
+    (and (match (flac/flac-decode-full f (flac/default-flac-opts))
+           ((res/Ok d) (and (flac/flacdecoded-md5-checked d) (equal (i64-vec-to-list (pcm/pcm-samples (flac/flacdecoded-pcm d))) xs)))
+           ((res/Err _) nil))
+         (match (flac/flac-decode-opts f (flac/flac-opts (pcm/default-limits) t 4))
+           ((res/Ok p) (equal (i64-vec-to-list (pcm/pcm-samples p)) xs))
+           ((res/Err _) nil))))
+
+  ;; MD5 of 16-bit samples.
+  (def- md5-16 ((xs (list i64))) -> str
+    (pcm/md5-samples (i64-vec-from-list xs) (len xs) 16))
+
+  ;; H1: valid streams whose payload imitates a frame header, or holds "TAG" at len - 128, decode exactly.
+  (def check-h1 () -> str
+    (let* ((t0 (trap-frame nil t)) (xs (cdr t0))
+           (one (stream 192 192 44100 1 16 192 (md5-16 xs) (list (car t0))))
+           (f1 (frame (hdr 1 9 0 4 1 "") (bits (list (cons 0 8) (cons 1234 16)))))
+           (xs2 (append xs (rep-int 1234 192 nil)))
+           (two (stream 192 192 44100 1 16 384 (md5-16 xs2) (list (car t0) f1)))
+           (tg (trap-frame t nil)) (xt (cdr tg))
+           (tagged (stream 192 192 44100 1 16 192 (md5-16 xt) (list (car tg)))))
+      (fails (list (cons (decodes-to one xs) "one-frame false-sync stream does not decode")
+                   (cons (decodes-to two xs2) "two-frame false-sync stream does not decode")
+                   (cons (and (fx= (len tagged) 435) (string-eq-at tagged 307 "TAG")) "TAG fixture misbuilt")
+                   (cons (decodes-to tagged xt) "stream with TAG at len - 128 does not decode")))))
+
+  ;; A 16-sample stream (block size code 6, 8-bit size 15) of one frame with assignment a and subframe bits.
+  (def- tiny ((ch i64) (a i64) (sub (list (pair i64 i64)))) -> str
+    (stream 16 16 44100 ch 16 16 "" (list (frame (hdr 6 9 a 4 0 (bytes-of (list 15))) (bits sub)))))
+
+  ;; H2: samples past the 16-bit range (LPC feedback, FIXED overflow, left-side decorrelation) are rejected, and an
+  ;; in-range left-side frame still decodes.
+  (def check-h2 () -> str
+    (let* ((boom (stream 16 64 44100 1 16 64 "" (list (frame (hdr 6 9 0 4 0 (bytes-of (list 63)))
+                                                              (bits (list (cons 64 8) (cons 32767 16) (cons 14 4) (cons 0 5) (cons 16383 15)
+                                                                          (cons 0 2) (cons 0 4) (cons 15 4) (cons 0 5)))))))
+           (fix (tiny 1 0 (append (list (cons 18 8) (cons 32767 16) (cons 0 2) (cons 0 4) (cons 15 4) (cons 2 5) (cons 1 2)) (zeros2 14))))
+           (oor (tiny 2 8 (list (cons 0 8) (cons -32768 16) (cons 0 8) (cons 32768 17))))
+           (ok (tiny 2 8 (list (cons 0 8) (cons -32768 16) (cons 0 8) (cons -1 17)))))
+      (fails (list (cons (res/err-p (flac/flac-decode boom)) "LPC feedback overflow accepted")
+                   (cons (res/err-p (flac/flac-decode fix)) "FIXED sample 32768 accepted")
+                   (cons (res/err-p (flac/flac-decode oor)) "left-side right channel -65536 accepted")
+                   (cons (match (flac/flac-decode ok) ((res/Ok p) (and (fx= (i64-vec-ref (pcm/pcm-samples p) 0) -32768) (fx= (i64-vec-ref (pcm/pcm-samples p) 1) -32767)))
+                           ((res/Err _) nil)) "in-range left-side frame rejected")))))
+
+  ;; k two-bit zero residual fields.
+  (def- zeros2 ((k i64)) -> (list (pair i64 i64))
+    (if (fx<= k 0) nil (cons (cons 0 2) (zeros2 (fx- k 1)))))
+
+  ;; M3: overlong coded frame numbers (2-byte and 7-byte zero) are rejected.
+  (def check-m3 () -> str
+    (let* ((sub (bits (list (cons 0 8) (cons 9 16))))
+           (fixed (stream 16 16 44100 1 16 16 "" (list (frame (with-crc8 (bytes-of (list 255 248 105 8 192 128 15))) sub))))
+           (var (stream 16 16 44100 1 16 16 "" (list (frame (with-crc8 (bytes-of (list 255 249 105 8 254 128 128 128 128 128 128 15))) sub))))
+           (good (stream 16 16 44100 1 16 16 "" (list (frame (with-crc8 (bytes-of (list 255 248 105 8 0 15))) sub)))))
+      (fails (list (cons (res/err-p (flac/flac-decode fixed)) "overlong 2-byte frame number accepted")
+                   (cons (res/err-p (flac/flac-decode var)) "overlong 7-byte sample number accepted")
+                   (cons (res/ok-p (flac/flac-decode good)) "canonical frame number rejected"))))))

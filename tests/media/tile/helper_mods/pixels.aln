@@ -1,0 +1,43 @@
+;;; tests/media/tile/helper_mods/pixels.aln -- Deterministic patterned images and pseudo-random pixels for tile tests.
+
+(module tile.helper_mods.pixels
+  (export make-pattern-image fill-lcg-u8!)
+  (import image :as img)
+  (import tile.helper_mods.assertions :only (unwrap-ok))
+
+  ;; Fills one row y of deterministic pattern image into affine dst.
+  (def- fill-pattern-row ((w i64) (ch i64) (y i64) (x i64) (d !u8-vec)) -> !u8-vec
+    (if (fx>= x w)
+      d
+      (let* ((band (if (fx< y 16) 10 230))
+             (off (fx* (fx+ (fx* y w) x) ch))
+             (r (fxand (fx+ (fx+ band (fx* x 7)) (fx* y 13)) 255))
+             (g (fxand (fx+ (fx- 255 band) (fx* x 11)) 255))
+             (b (fxand (fx+ (fx* x 5) (fx* y 19)) 255)))
+        (cond
+          ((fx= ch 1) (fill-pattern-row w ch y (fx+ x 1) (u8-vec-set d off r)))
+          ((fx= ch 3)
+           (let* (((a1 !u8-vec) (u8-vec-set d off r))
+                  ((a2 !u8-vec) (u8-vec-set a1 (fx+ off 1) g)))
+             (fill-pattern-row w ch y (fx+ x 1) (u8-vec-set a2 (fx+ off 2) b))))
+          (t (let* (((a1 !u8-vec) (u8-vec-set d off r))
+                    ((a2 !u8-vec) (u8-vec-set a1 (fx+ off 1) g))
+                    ((a3 !u8-vec) (u8-vec-set a2 (fx+ off 2) b)))
+               (fill-pattern-row w ch y (fx+ x 1) (u8-vec-set a3 (fx+ off 3) (fxand (fx+ (fx+ x y) 128) 255)))))))))
+
+  ;; Fills all rows 0..h-1 of deterministic pattern image into dst.
+  (def- fill-pattern-img ((w i64) (h i64) (ch i64) (y i64) (d !u8-vec)) -> u8-vec
+    (if (fx>= y h) d (fill-pattern-img w h ch (fx+ y 1) (fill-pattern-row w ch y 0 d))))
+
+  ;; Generates a deterministic patterned RGB8/Gray8/RGBA8 Image with sharp row transitions at y=15/16.
+  (def make-pattern-image ((w i64) (h i64) (ch i64)) -> img/Image (!io)
+    (let* ((nb (fx* (fx* w h) ch))
+           (buf (fill-pattern-img w h ch 0 (u8-vec-make nb 0)))
+           (cs (cond ((fx= ch 1) 'gray) ((fx= ch 3) 'rgb) (t 'rgba))))
+      (unwrap-ok (img/image-make-cs w h ch 8 cs buf) "make-pattern-image")))
+
+  ;; Fills a deterministic pseudo-random u8-vec for JPEG MCU-row budget-clamp regression tests.
+  (def fill-lcg-u8! ((v !u8-vec) (i i64) (n i64) (seed i64)) -> u8-vec
+    (if (fx>= i n) v
+      (let ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+        (fill-lcg-u8! (u8-vec-set v i (fxand (fxshr s1 16) 255)) (fx+ i 1) n s1)))))

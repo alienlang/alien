@@ -1,0 +1,84 @@
+;;; tests/stdlib/media/audio_regress/rf64_mods/flac_blocks.aln -- FLAC variable-block-size cycling, round trips and encoder scaling.
+
+(module audio_regress.rf64_mods.flac_blocks
+  (export check-flac-varbs-scale)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import flac_meta :as fm)
+  (import flac_frame :as ff)
+  (import flac :as flac)
+  (import flac_enc :as fe)
+  (import audio_regress.fixtures :only (ipcm sig fails))
+
+  ;; Builds a list of k variable block sizes cycling in 16..31.
+  (def- mk-var-bss ((k i64) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i k) (reverse acc) (mk-var-bss k (fx+ i 1) (cons (fx+ 16 (fxand i 15)) acc))))
+
+  ;; Verifies scanned FLAC frame block sizes match expected list exactly.
+  (def- frames-bs-match? ((recs (list ff/FrameRec)) (want (list i64)) (sample i64)) -> bool
+    (cond
+      ((and (null recs) (null want)) t)
+      ((or (null recs) (null want)) nil)
+      (t (let ((fr (car recs)) (w (car want)))
+           (and (fx= (ff/framerec-sample fr) sample)
+                (fx= (ff/framerec-bs fr) w)
+                (frames-bs-match? (cdr recs) (cdr want) (fx+ sample w)))))))
+
+  ;; Best of 2 wall times in ns for encoding p with variable blocksizes bss, or -1 on error.
+  (def- flac-varbs-best2 ((p pcm/Pcm) (bss (list i64))) -> i64 !io
+    (let* ((opts (fe/with-blocksizes (fe/enc-level 0) bss))
+           (t0 (sys-time-ns))
+           (n1 (match (fe/flac-encode-opts p opts) ((res/Ok bs) (len bs)) ((res/Err _) -1)))
+           (t1 (sys-time-ns))
+           (n2 (match (fe/flac-encode-opts p opts) ((res/Ok bs) (len bs)) ((res/Err _) -1)))
+           (t2 (sys-time-ns))
+           (d1 (fx- t1 t0)) (d2 (fx- t2 t1)))
+      (if (and (fx> n1 0) (fx> n2 0)) (if (fx< d1 d2) d1 d2) -1)))
+
+  ;; Regression: FLAC variable-blocksize cyclic cursor exactness and O(N) vs O(N*K) scaling pin.
+  (def check-flac-varbs-scale () -> str !io
+    (let* ((p200 (ipcm 44100 1 16 (sig 200 1 16)))
+           (cyc-ok (match (fe/flac-encode-opts p200 (fe/with-blocksizes (fe/enc-level 0) (list 16 20 32 17)))
+                     ((res/Ok bs)
+                      (match (fm/parse-meta bs)
+                        ((res/Ok m)
+                         (match (flac/flac-scan bs m)
+                           ((res/Ok recs)
+                            (and (frames-bs-match? recs (list 16 20 32 17 16 20 32 17 16 14) 0)
+                                 (match (flac/flac-decode bs)
+                                   ((res/Ok p2) (equal (pcm/pcm-samples p2) (pcm/pcm-samples p200)))
+                                   (_ nil))))
+                           (_ nil)))
+                        (_ nil)))
+                     (_ nil)))
+           (p80 (ipcm 44100 1 16 (sig 80 1 16)))
+           (one-ok (match (fe/flac-encode-opts p80 (fe/with-blocksizes (fe/enc-level 0) (list 32)))
+                     ((res/Ok bs)
+                      (match (fm/parse-meta bs)
+                        ((res/Ok m)
+                         (match (flac/flac-scan bs m)
+                           ((res/Ok recs) (frames-bs-match? recs (list 32 32 16) 0))
+                           (_ nil)))
+                        (_ nil)))
+                     (_ nil)))
+           (big-k 12000)
+           (big-n (fx* big-k 20))
+           (zvec (i64-vec-make big-n 0))
+           (pbig (pcm/make-pcm 44100 1 16 16 big-n nil zvec (pcm/empty-f64) 0))
+           (bss-two (list 16 24))
+           (bss-k (mk-var-bss big-k 0 nil))
+           (t-two (flac-varbs-best2 pbig bss-two))
+           (t-k (flac-varbs-best2 pbig bss-k))
+           (dec-ok (match (fe/flac-encode-opts pbig (fe/with-blocksizes (fe/enc-level 0) bss-k))
+                     ((res/Ok bs)
+                      (match (flac/flac-decode bs)
+                        ((res/Ok p2) (fx= (pcm/pcm-frames p2) big-n))
+                        (_ nil)))
+                     (_ nil))))
+      (fails
+        (list (cons cyc-ok "FLAC variable blocksizes must cycle exactly and round-trip")
+              (cons one-ok "FLAC 1-element variable blocksizes must repeat and round-trip")
+              (cons (and (fx>= t-two 0) (fx>= t-k 0) dec-ok) "FLAC large variable blocksizes list must encode and decode cleanly")
+              (cons (fx< t-k (fx* t-two 4))
+                    (cat "FLAC K=12000 variable-blocksize layout not O(N): t_k="
+                         (str (fx/ t-k 1000)) "us vs t_2=" (str (fx/ t-two 1000)) "us")))))))
