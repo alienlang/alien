@@ -552,7 +552,7 @@
     (poke-nonfinite (f64-vec-set v i (cond ((fx= k 0) (f64/ 0.0 0.0)) ((fx= k 1) (f64/ 1.0 0.0)) (t (f64/ -1.0 0.0))))
       (fx+ i step) step (fxmod (fx+ k 1) 3))))
 
-;; Pins every route of the large index sort: radix on full-width lanes around the 8,192-lane threshold, shared digits,
+;; Pins every route of the large index sort: radix on full-width lanes around the 3,072-lane threshold, shared digits,
 ;; ordered, nearly ordered and reversed samples, and the merge permutation that non-finite lanes keep.
 (def- sort-route-suite? () -> bool
   (let* ((up (ramp (n/fresh-f64 9000) 0 9000 3 1.0)) (down (ramp (n/fresh-f64 9000) 0 9000 3 -1.0))
@@ -561,7 +561,7 @@
          (bad (poke-nonfinite (par-gen-vec (n/fresh-f64 9000) 0 9000 271828 t) 11 701 0))
          (late (vec-append (f64-vec-set (vec-sub up 3000 9000) 5999 (f64/ 0.0 0.0)) (vec-sub up 0 3000)))
          (ties (poke-zeros (par-gen-vec (n/fresh-f64 9000) 0 9000 271828 t) 0 9000)))
-    (and (wide-ok? 8191 0) (wide-ok? 8192 0) (wide-ok? 8193 0) (wide-ok? 9000 0)
+    (and (wide-ok? 3071 0) (wide-ok? 3072 0) (wide-ok? 3073 0) (wide-ok? 8192 0) (wide-ok? 9000 0)
          (sort-ok? up) (sort-ok? down) (sort-ok? near) (sort-ok? lone) (sort-ok? ties)
          (fx= (perm-hash (samp/sort-indices bad) 0 7) 2081929951)
          (fx= (perm-hash (samp/sort-indices late) 0 7) 250040620)
@@ -705,6 +705,85 @@
          (boot-bits? (f64-vec-scale x 9.332636185032189e-302) 42 121918875626672713 122280772025300699 121195082829416741)
          (boot-bits? (f64-vec-from-list (list 3.25)) 42 4614500768194494464 4614500768194494464 4614500768194494464))))
 
+;; The scale stddev would pick by scanning every lane, which its moment certificate has to agree with.
+(def- stddev-ref ((xs f64-vec) (ddof i64)) -> (res/Result f64 str)
+  (let ((sc (n/unit-scale (n/max-abs xs))))
+    (if (f64= sc 1.0)
+      (match (s/variance xs ddof) ((res/Ok x) (n/finite-result (f64sqrt x))) ((res/Err e) (res/Err e)))
+      (match (s/variance (f64-vec-scale xs sc) ddof)
+        ((res/Ok x) (n/finite-result (f64/ (f64sqrt x) sc))) ((res/Err e) (res/Err e))))))
+
+;; True when two f64 results agree bit for bit, errors included.
+(def- same-f64? ((a (res/Result f64 str)) (b (res/Result f64 str))) -> bool
+  (match a ((res/Ok x) (match b ((res/Ok y) (bits-eq? x y)) ((res/Err _) nil)))
+           ((res/Err e) (match b ((res/Err f) (equal e f)) ((res/Ok _) nil)))))
+
+;; Checks stddev against the scanning reference at every scale in the list.
+(def- stddev-scales? ((x f64-vec) (ss (list f64))) -> bool
+  (or (null ss)
+      (and (same-f64? (s/stddev (f64-vec-scale x (car ss)) 1) (stddev-ref (f64-vec-scale x (car ss)) 1))
+           (stddev-scales? x (cdr ss)))))
+
+;; Drives the moment certificate that lets stddev and the t-tests skip the maximum scan: ordinary data at
+;; every scale the certificate accepts or refuses, a first lane that lies about the rest, constant and
+;; zero samples, and non-finite lanes. Stddev has to match the scanning reference bit for bit throughout,
+;; and a t-test has to keep its statistic when both samples move by an exact power of two.
+(def- scale-cert-suite? () -> bool
+  (let* ((x (par-gen-vec (n/fresh-f64 500) 0 500 31415 nil))
+         (y (par-gen-vec (n/fresh-f64 500) 0 500 27182 nil))
+         (mixed (f64-vec-set (f64-vec-scale x 1e150) 0 1.0))
+         (lying (f64-vec-set x 0 1e150))
+         (bad (f64-vec-set x 7 (f64/ 0.0 0.0)))
+         (x16 (vec-sub x 0 20))
+         (y16 (vec-sub y 0 20))
+         (t170 (f64-vec-set (f64-vec-scale x16 1e-170) 0 0.0))
+         (t170y (f64-vec-set (f64-vec-scale y16 1e-170) 0 0.0))
+         (t120 (f64-vec-set (f64-vec-scale x16 1e120) 0 1.0))
+         (t120y (f64-vec-set (f64-vec-scale y16 1e120) 0 1.0))
+         (t160 (f64-vec-set (f64-vec-scale x16 1e160) 0 1.0))
+         (t160y (f64-vec-set (f64-vec-scale y16 1e160) 0 1.0))
+         (t200 (f64-vec-set (f64-vec-scale x16 1e200) 0 0.0))
+         (t200y (f64-vec-set (f64-vec-scale y16 1e200) 0 0.0))
+         (tm200 (f64-vec-set (f64-vec-scale x16 1e-200) 0 0.0))
+         (tm200y (f64-vec-set (f64-vec-scale y16 1e-200) 0 0.0))
+         (scales (list 1e-300 1e-150 1e-100 1e-95 1e-90 1e-50 1.0 1e50 1e90 1e95 1e100 1e150 1e300)))
+    (and (stddev-scales? x scales)
+         (same-f64? (s/stddev mixed 1) (stddev-ref mixed 1))
+         (same-f64? (s/stddev lying 1) (stddev-ref lying 1))
+         (same-f64? (s/stddev bad 1) (stddev-ref bad 1))
+         (same-f64? (s/stddev t170 1) (stddev-ref t170 1))
+         (same-f64? (s/stddev t120 1) (stddev-ref t120 1))
+         (same-f64? (s/stddev t160 1) (stddev-ref t160 1))
+         (same-f64? (s/stddev (f64-vec-make 500 0.0) 1) (stddev-ref (f64-vec-make 500 0.0) 1))
+         (same-f64? (s/stddev (f64-vec-make 500 3.25) 1) (stddev-ref (f64-vec-make 500 3.25) 1))
+         (same-f64? (s/stddev (vec-sub x 0 16) 1) (stddev-ref (vec-sub x 0 16) 1))
+         (f64> (unwrap (s/stddev t170 1)) 0.0)
+         (n/finite? (s/test-statistic (unwrap (s/welch-t-test t170 t170y))))
+         (n/finite? (s/test-statistic (unwrap (s/welch-t-test t120 t120y))))
+         (n/finite? (s/test-statistic (unwrap (s/welch-t-test t160 t160y))))
+         (n/finite? (s/test-statistic (unwrap (s/paired-t-test t170 t170y))))
+         (n/finite? (s/test-statistic (unwrap (s/paired-t-test t120 t120y))))
+         (n/finite? (s/test-statistic (unwrap (s/paired-t-test t160 t160y))))
+         (let ((p0 (unwrap (s/pearson x16 y16))))
+           (and (n/finite? (unwrap (s/pearson t170 t170y)))
+                (n/finite? (unwrap (s/pearson t120 t120y)))
+                (n/finite? (unwrap (s/pearson t160 t160y)))
+                (n/finite? (unwrap (s/pearson t200 t200y)))
+                (n/finite? (unwrap (s/pearson tm200 tm200y)))
+                (f64< (n/abs (f64- p0 (unwrap (s/pearson (f64-vec-scale x16 1e200) (f64-vec-scale y16 1e200))))) 1e-12)
+                (f64< (n/abs (f64- p0 (unwrap (s/pearson (f64-vec-scale x16 1e-200) (f64-vec-scale y16 1e-200))))) 1e-12)))
+         (let ((a (unwrap (s/welch-t-test x y)))
+               (b (unwrap (s/welch-t-test (f64-vec-scale x 1267650600228229401496703205376.0)
+                                           (f64-vec-scale y 1267650600228229401496703205376.0)))))
+           (bits-eq? (s/test-statistic a) (s/test-statistic b)))
+         ;; A bad count in either lane of a pair, and a zero margin in either column, keep their messages.
+         (err-is? (s/chi-square-gof (f64-vec-from-list (list 1.0 -1.0 3.0)) (f64-vec-from-list (list 1.0 2.0 3.0)))
+           "chi-square gof: observed counts must be nonnegative and expected counts positive")
+         (err-is? (s/chi-square-gof (f64-vec-from-list (list 1.0 2.0 3.0)) (f64-vec-from-list (list 1.0 0.0 3.0)))
+           "chi-square gof: observed counts must be nonnegative and expected counts positive")
+         (err-is? (s/chi-square-independence (f64-vec-from-list (list 1.0 2.0 0.0 4.0 5.0 6.0 0.0 8.0 9.0 1.0 0.0 2.0)) 3 4)
+           "chi-square independence: zero or invalid marginal"))))
+
 ;; Runs the strict zero-capabilities statistics and optimizer checks.
 (def main () -> str
   (let ((x (f64-vec-from-list (list 1.0 4.0 2.0 1.0 8.0 3.0 0.0 7.0)))
@@ -726,4 +805,5 @@
       ((not (boot-golden-suite?)) (error "bootstrap golden suite"))
       ((not (ks-grid? 1 1 0)) (error "exact KS grid suite"))
       ((not (fit-golden-suite?)) (error "least-squares golden suite"))
+      ((not (scale-cert-suite?)) (error "scale certificate suite"))
       (t "ALL_TESTS_PASSED"))))

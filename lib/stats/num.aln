@@ -2,7 +2,18 @@
 (module stats.num
   (import result :as res)
   (export finite? finite-vector? finite-result abs min-f max-f square matrix-shape? fresh-f64 max-abs unit-scale
-    pow2-exp scale2)
+    pow2-exp scale2 fin sq fmag fmin fmax fge fle)
+
+  ;; Scalar helpers as macros for hot loops, since -O1 does not inline across modules and these are one
+  ;; instruction each. They compute exactly what finite?, square, abs, min-f, and max-f compute, and fge/fle are the
+  ;; NaN-false comparisons from ml.num.
+  (defmacro fin (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+  (defmacro sq (x) `(let ((x# ,x)) (f64* x# x#)))
+  (defmacro fmag (x) `(bits->f64 (u64-and (f64->bits ,x) 9223372036854775807)))
+  (defmacro fmin (x y) `(let ((x# ,x) (y# ,y)) (if (f64< x# y#) x# y#)))
+  (defmacro fmax (x y) `(let ((x# ,x) (y# ,y)) (if (f64> x# y#) x# y#)))
+  (defmacro fge (x y) `(let ((x# ,x) (y# ,y)) (f64= (if (f64> x# y#) x# y#) x#)))
+  (defmacro fle (x y) `(let ((x# ,x) (y# ,y)) (f64= (if (f64< x# y#) x# y#) x#)))
 
   ;; Starts an affine f64 buffer with one native zero-fill allocation (empty on invalid size).
   (def fresh-f64 ((size i64)) -> !f64-vec
@@ -17,7 +28,7 @@
   ;; Checks the remaining lanes before an unchecked numeric kernel uses them.
   (def- scan-finite ((v &f64-vec) (i i64) (n i64)) -> bool
     (or (fx>= i n)
-      (and (finite? (f64-vec-ref v i)) (scan-finite v (fx+ i 1) n))))
+      (and (fin (f64-vec-ref v i)) (scan-finite v (fx+ i 1) n))))
 
   ;; Checks all vector lanes using an AVX2 sum certificate for >= 16 lanes, falling back on overflow or non-finite.
   (def finite-vector? ((v &f64-vec)) -> bool
@@ -29,7 +40,7 @@
 
   ;; Turns a floating-point overflow or failed numerical iteration into a recoverable error.
   (def finite-result ((x f64)) -> (res/Result f64 str)
-    (if (finite? x) (res/Ok x) (res/Err "non-finite numerical result")))
+    (if (fin x) (res/Ok x) (res/Err "non-finite numerical result")))
 
   ;; Computes the magnitude of a finite value with zero branches via IEEE-754 sign-bit clear.
   (def abs ((x f64)) -> f64
@@ -74,7 +85,7 @@
   ;; Returns an exact power of two s with s * m near [1, 2) when the finite magnitude m lies outside
   ;; [1e-100, 1e100], else 1.0; O(1) IEEE-754 exponent extraction with |log2 s| clamped to 1000.
   (def unit-scale ((m f64)) -> f64
-    (if (and (finite? m) (f64> m 0.0) (or (f64< m 1e-100) (f64> m 1e100)))
+    (if (and (fin m) (f64> m 0.0) (or (f64< m 1e-100) (f64> m 1e100)))
       (let* ((eb (u64-shr (f64->bits m) 52))
              (t0
                (cond
@@ -87,7 +98,7 @@
   ;; Returns floor(log2 s) for a finite s at or above the smallest normal (so the exact e of a unit-scale result
   ;; s = 2^e), or 0 for any other s, in O(1) via IEEE-754 exponent extraction.
   (def pow2-exp ((s f64)) -> i64
-    (if (and (finite? s) (not (f64< s 2.2250738585072014e-308)))
+    (if (and (fin s) (not (f64< s 2.2250738585072014e-308)))
       (let ((e (u64->i64 (u64-shr (f64->bits s) 52))))
         (if (fixnump e) (fx- e 1023) 0))
       0))
