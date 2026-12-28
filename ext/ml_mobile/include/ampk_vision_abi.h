@@ -6,18 +6,7 @@
 #define AMPK_VIS_MAX_EDGE 4096u
 #define AMPK_VIS_MAX_STRIDE 1048576u
 #define AMPK_VIS_COEF_BITS 22u
-#define AMPK_VIS_T_BITS 16u
-enum { AMPK_GELU_ERF = 0, AMPK_GELU_TANH = 1, AMPK_GELU_QUICK = 2 };
-enum { AMPK_POOL_CLS = 0, AMPK_POOL_MEAN = 1, AMPK_POOL_PROBE = 2 };
-#define AMPK_SIGLIP_MEAN_BITS 0x3F000000u
-#define AMPK_SIGLIP_STD_BITS 0x3F000000u
-#define AMPK_CLIP_MEAN0_BITS 0x3EF6813Au
-#define AMPK_CLIP_MEAN1_BITS 0x3EEA685Eu
-#define AMPK_CLIP_MEAN2_BITS 0x3ED100FFu
-#define AMPK_CLIP_STD0_BITS 0x3E8989D0u
-#define AMPK_CLIP_STD1_BITS 0x3E85C974u
-#define AMPK_CLIP_STD2_BITS 0x3E8D32A8u
-#define AMPK_VIS_255_BITS 0x437F0000u
+enum { AMPK_POOL_CLS = 0, AMPK_POOL_PROBE = 2 };
 
 typedef struct { uint64_t xmin_off, xlen_off, xk_off, yk_off, ring_off, row_off, size; } ampk_vis_ws_layout;
 static inline uint32_t ampk_vis_kmax(uint32_t s) { uint32_t k = 16384u / s + 1u; return k < 5u ? 5u : k; }
