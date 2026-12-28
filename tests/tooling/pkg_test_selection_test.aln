@@ -1,0 +1,91 @@
+;;; Verify the package runner's resolved section listing against the real section table.
+;;; Run from the checkout root with build/alien-run --lib-dir lib tests/tooling/pkg_test_selection_test.aln.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Return exit status, section listing and diagnostics, without running the selected suites.
+(def- plan ((args (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "tests/run_pkg_test.aln" "--list-sections") args) ""))
+
+;; Decode a successful newline-delimited selection.
+(def- sections ((result (tuple i64 str str))) -> (list str)
+  (s/split-lines (s/trim (at result 1))))
+
+;; Print the child output if the selected sections or status differ.
+(def- check ((ok bool) (label str) (result (tuple i64 str str))) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print-err (cat "[FAIL] " label " (rc=" (str (at result 0)) ")\n" (at result 1) (at result 2))) 1)))
+
+;; Keep every sixth entry at offset k, preserving the original shard assignment.
+(def- every-sixth ((xs (list str)) (k i64)) -> (list str)
+  (cond ((null xs) nil)
+        ((fx= k 0) (cons (car xs) (every-sixth (cdr xs) 5)))
+        (t (every-sixth (cdr xs) (fx- k 1)))))
+
+;; Retain the section names whose rows were not all excluded.
+(def- without ((xs (list str)) (drop (list str))) -> (list str)
+  (cond ((null xs) nil)
+        ((member (car xs) drop) (without (cdr xs) drop))
+        (t (cons (car xs) (without (cdr xs) drop)))))
+
+;; Each shard keeps its original order, with both excluded suites' sections assigned to the dedicated targets.
+(def- check-shards ((k i64) (all (list str)) (drop (list str)) (fails i64)) -> i64 (!io !exec)
+  (if (fx= k 6)
+    fails
+    (let* ((result (plan (list "--shard" (str k) "6" "--exclude" "audio_rt" "--exclude" "dw")))
+           (expected (without (every-sixth all k) drop))
+           (f (check (and (fx= (at result 0) 0) (equal (sections result) expected))
+                     (cat "shard " (str k) "/6 preserves assignment after audio_rt and dw exclusions") result)))
+      (check-shards (fx+ k 1) all drop (fx+ fails f)))))
+
+;; Check exact output and diagnostics for aliases, empty and invalid selections, and repeat exclusions.
+(def- check-cases ((cases (list (list str))) (rc i64) (fails i64)) -> i64 (!io !exec)
+  (if (null cases)
+    fails
+    (let* ((row (car cases))
+           (result (plan (cddr row)))
+           (match (if (fx= rc 0)
+                    (and (equal (at result 1) (cadr row)) (equal (at result 2) ""))
+                    (and (equal (at result 1) "") (s/contains (at result 2) (cadr row)))))
+           (f (check (and (fx= (at result 0) rc) match) (car row) result)))
+      (check-cases (cdr cases) rc (fx+ fails f)))))
+
+;; Check selection without executing any of the library suites.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((all (plan (list "all")))
+         (dw (plan (list "dw")))
+         (names (sections all))
+         (drop (cons "audio_rt" (sections dw)))
+         (f0 (check (and (fx= (at all 0) 0) (fx= (len (s/uniq-sorted (s/sort-strings names))) (len names))
+                         (equal (at all 1) (cat (string-join names "\n") "\n")))
+                    "all lists each expanded section exactly once" all))
+         (f1 (check (and (fx= (at dw 0) 0) (fx= (len (sections dw)) 11)
+                         (fx= (len (without names drop)) (fx- (len names) 12)))
+                    "eleven DW sections and audio_rt are in all" dw))
+         (f2 (check-shards 0 names drop (fx+ f0 f1)))
+         (f3 (check-cases
+               '(("serial selectors stay in order" "semver\nbase64\n" "semver" "base64")
+                 ("brotli removes the brotli_checked row" "semver\n" "--exclude" "brotli" "brotli_checked" "semver")
+                 ("jpeg keeps its unexcluded row" "jpeg\n" "--jobs" "4" "--exclude" "jpeg_checked" "jpeg")
+                 ("media removes the five umbrella sections" "semver\n" "--exclude" "media" "media" "semver")
+                 ("an exclusion on another shard leaves this shard intact" "base64\n"
+                  "--shard" "1" "2" "--exclude" "semver" "semver" "base64"))
+               0 f2))
+         (fails (check-cases
+                  '(("missing exclusion" "missing section argument" "--exclude")
+                    ("unknown exclusion" "doesn't exist" "--exclude" "nosuch_section" "semver")
+                    ("known exclusion outside the selection" "matches no remaining" "--exclude" "dw" "semver")
+                    ("brotli outside the selection" "matches no remaining" "--exclude" "brotli" "semver")
+                    ("unmatched webp in all" "matches no remaining" "--exclude" "webp" "all")
+                    ("unmatched gzip_checked in all" "matches no remaining" "--exclude" "gzip_checked" "all")
+                    ("repeat of the same exclusion" "matches no remaining" "--exclude" "semver" "--exclude" "semver" "semver" "base64")
+                    ("alias of an already excluded row" "matches no remaining"
+                     "--exclude" "brotli" "--exclude" "brotli_checked" "brotli_checked" "semver")
+                    ("part of an already excluded umbrella" "matches no remaining" "--exclude" "dw" "--exclude" "dw_hot_a" "all")
+                    ("all is a valid selector that empties the selection" "removed every selected section" "--exclude" "all" "all")
+                    ("exclude the last section" "removed every selected section" "--exclude" "semver" "semver")
+                    ("empty shard" "selected 0 sections" "--shard" "1" "2" "semver"))
+                  2 f3)))
+    (if (fx= fails 0) (progn (print "PKG_TEST_SELECTION_OK") 0) 1)))

@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The package runner can list the resolved sections of each shard and rejects exclusions that match no selected
+  rows. The CI coverage gate checks reachability and full recipes for the targets that cover excluded library suites.
+
 - CPU Safetensors requires every shape prefix to fit in an unsigned 64-bit integer, even when a later zero
   makes the tensor empty, and returns a normal error when a save header exceeds 64 MiB. New CPU tests cover
   Safetensors refusals and thread isolation, BF16 pack lifetime across frees and forks, and exact HSTU results
