@@ -1,0 +1,52 @@
+;;; tests/media/run_media_mods/args.aln -- CLI argument and part selection helpers for the media test runner.
+
+(module run_media_mods.args
+  (export first-unknown-flag positional selected-part)
+  (import sh :as sh)
+
+  ;; Returns the first dash-prefixed unrecognized argument in args, or "".
+  (def first-unknown-flag ((args (list str))) -> str
+    (cond
+      ((null args) "")
+      ((and (fx> (len (car args)) 0) (fx= (byte (car args) 0) 45)) (car args))
+      (t (first-unknown-flag (cdr args)))))
+
+  ;; Arguments that are not tier, oracle, or wasm-rt flags.
+  (def positional ((args (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null args) (reverse acc))
+      ((or (equal (car args) "--fast") (equal (car args) "--full")
+           (equal (car args) "--oracles") (equal (car args) "--require-wasm-rt")
+           (equal (car args) "--require-one-wasm-rt"))
+       (positional (cdr args) acc))
+      ((equal (car args) "--part") (positional (if (null (cdr args)) nil (cdr (cdr args))) acc))
+      (t (positional (cdr args) (cons (car args) acc)))))
+
+  ;; The --part value of args: "" when absent, "?" when the flag repeats, lacks a value, or names no part.
+  (def- part-arg ((args (list str))) -> str
+    (cond ((null args) "")
+          ((equal (car args) "--part")
+           (if (or (null (cdr args)) (fx> (len (part-arg (cdr (cdr args)))) 0)
+                   (not (member (cadr args) (part-names))))
+             "?"
+             (cadr args)))
+          (t (part-arg (cdr args)))))
+
+  ;; The part names this runner accepts.
+  (def- part-names () -> (list str)
+    (list "suites-a" "suites-b" "wasm-a" "wasm-b" "sdk" "hygiene"))
+
+  ;; The selected part: --part when present, else MEDIA_PART, else "". A malformed flag, an unknown
+  ;; MEDIA_PART, or two different selections are "?", which the entry point rejects before any work.
+  (def selected-part ((args (list str))) -> str !exec
+    (let* ((cli (part-arg args))
+           (v (sh/getenv "MEDIA_PART"))
+           (env (if (and (stringp v) (fx> (len v) 0)) v "")))
+      (cond ((equal cli "?") "?")
+            ((fx= (len env) 0) cli)
+            ((not (member env (part-names))) "?")
+            ((fx= (len cli) 0) env)
+            ((equal cli env) cli)
+            (t "?"))))
+
+)
