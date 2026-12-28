@@ -1,8 +1,7 @@
-;;; bench/touch/napi_leaf_s.als -- The error messages of the Node-API benchmark addon.
+;;; bench/touch/napi/napi_leaf_s.als -- The error messages of the Node-API benchmark addon.
 ;;;
-;;; am_napi_addon.c keeps the calls that the clock covers, because a call from ordinary Alien into Node or the C engine
-;;; costs far more than the C call it would replace and the arm measures JavaScript, not our glue. Nothing here runs on a
-;;; successful frame: the addon asks for a message only after it has already decided to throw.
+;;; These formatters run only when the addon has already decided to throw.
+;;; Keep error formatting separate from the successful frame path.
 ;;;
 ;;; Every message is NUL-terminated inside `out` and truncated to fit it, as the C formatters this replaces did. An empty
 ;;; `out` gets nothing. Returns the length without the NUL.

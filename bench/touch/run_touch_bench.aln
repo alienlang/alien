@@ -20,6 +20,8 @@
 (import engine_stats :as st)
 (import bench_abi :as abi)
 (import abi.toolchain :as tc)
+(import napi.napi_build :as nb)
+(import napi.napi_addon_test :as nt)
 (import host_fixtures :as hf)
 (import touch.codec :as cod)
 (import result :as res)
@@ -325,7 +327,7 @@
          (res (if (equal tgt "")
                 (vec 1 "" "unsupported host")
                 (sh/exec-cmd (list (host-alien) "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                   "--file" "bench/touch/napi_leaf_s.als" "--out-obj" o) nil))))
+                                   "--file" "bench/touch/napi/napi_leaf_s.als" "--out-obj" o) nil))))
     (if (= (at res 0) 0) o (progn (print-err (cat "[addon] FAILED napi_leaf_s.als: " (at res 1) (at res 2))) nil))))
 
 ;; Compile the mock UIKit as a C library for the addon. The Alien drivers import the same module. Returns nil with a
@@ -337,29 +339,34 @@
                                  "--file" "ext/touch/ios/ios_mock_lib.aln" "--out-obj" o) nil)))
     (if (= (at res 0) 0) o (progn (print-err (cat "[addon] FAILED ios_mock_lib.aln: " (at res 1) (at res 2))) nil))))
 
-;; Compile the JS+C11 boundary addon as `am_napi_addon.node` so Node arms can
-;; drive the shared engine via N-API without any am_vm bytecode execution.
+;; Compile a complete set of addon leaves onto `acc`; nil when one fails, so a partial set never reaches the link.
+(def- napi-objects ((src str) (out str) (target str) (units (list str)) (acc (list str))) -> (list str) (!io !exec !fs-ro)
+  (if (null units)
+    acc
+    (let* ((stem (car units)) (obj (cat out "/" stem ".o")))
+      (if (nb/build-object (host-alien) target (cat src "/" stem ".als") obj stem)
+        (napi-objects src out target (cdr units) (cons obj acc))
+        nil))))
+
+;; The engine, the mock UIKit and the message leaves, position-independent, for every link of the addon.
+(def- napi-engine ((clang-bin str) (out-dir str)) -> (list str) (!io !exec !fs-ro)
+  (let ((leaf-o (ios-leaf-obj out-dir)) (napi-o (napi-leaf-obj out-dir)) (mock-o (mock-lib-obj out-dir)))
+    (if (or (null leaf-o) (null napi-o) (null mock-o)) nil
+      (compile-srcs clang-bin out-dir "napi" (list "-fPIC") (cons napi-o (cons mock-o (core-c-srcs-dev leaf-o))) nil))))
+
+;; Build the addon that joins Node to the C11 engine as `am_napi_addon.node`, without any am_vm bytecode.
 (def- build-napi-addon ((p Pre) (out-dir str)) -> (? str) (!io !exec !fs-ro)
-  (let ((clang-bin (Pre-clang p))
-        (node-bin (Pre-node p)))
+  (let ((clang-bin (Pre-clang p)) (node-bin (Pre-node p)) (tgt (host-target)) (lib (cat out-dir "/am_napi_addon.node")))
     (cond
       ((null clang-bin) (progn (print "[addon] SKIP: clang not found") nil))
-      ((null node-bin)  (progn (print "[addon] SKIP: node not found") nil))
+      ((null node-bin) (progn (print "[addon] SKIP: node not found") nil))
+      ((or (equal tgt "") (not (nb/check-abi t clang-bin (host-alien) tgt (nb/source-dir) out-dir (nb/header-dirs node-bin)))) nil)
       (t
-        (let ((leaf-o (ios-leaf-obj out-dir)) (napi-o (napi-leaf-obj out-dir)) (mock-o (mock-lib-obj out-dir)))
-          (if (or (null leaf-o) (null napi-o) (null mock-o))
-            nil
-            (let* ((lib (cat out-dir "/am_napi_addon.node"))
-                   (cmd (append
-                          (list clang-bin "-shared" "-fPIC" "-std=c11" "-O2"
-                                "-Wall" "-Wextra" "-Werror"
-                                "-Ibench/touch" "-Iext/touch/core" "-Iext/touch/ios"
-                                "bench/touch/am_napi_addon.c" napi-o mock-o "-pthread")
-                          (append (core-c-srcs-dev leaf-o) (list "-o" lib))))
-                   (res (sh/exec-cmd cmd nil)))
-              (if (= (at res 0) 0)
-                (progn (print (cat "[addon] built " lib)) lib)
-                (progn (print (cat "[addon] FAILED: " (at res 2))) nil)))))))))
+        (let* ((engine (napi-engine clang-bin out-dir))
+               (objs (if (null engine) nil (napi-objects (nb/source-dir) out-dir tgt (nb/sources) engine))))
+          (if (and (not (null objs)) (nb/link clang-bin tgt lib objs nil))
+            (progn (print (cat "[addon] built " lib)) lib)
+            nil))))))
 
 ;; The bench_reload_iter.aln driver for the C3 hot-reload iteration measure.
 (def- build-reload-iter ((p Pre) (out-dir str) (dev (list str))) -> (? str) (!io !exec !fs !fs-ro)
@@ -2448,7 +2455,7 @@
          (leaf (napi-leaf-obj out-dir))
          (r1 (sh/exec-cmd (list (host-alien) "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io"
                                 "--target" (host-target) "-O2" "--verify-ir"
-                                "--file" "bench/touch/napi_leaf_test.aln" "--out-obj" obj) nil))
+                                "--file" "bench/touch/napi/napi_leaf_test.aln" "--out-obj" obj) nil))
          (r2 (if (and (= (at r1 0) 0) (not (null leaf)))
                (sh/exec-cmd (list clang obj leaf "-o" bin) nil)
                (vec 1 "" "napi leaf compile")))
@@ -2505,15 +2512,17 @@
 ;; The addon, the JS arms and the hot-reload proxy that shares its entry points. Node is optional, so its absence is a
 ;; skip; an addon that will not build when Node is there is a failure.
 (def- sc-js ((pre Pre) (native str) (out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((node (Pre-node pre)) (rejects (sc-cli-nothing)))
+  (let ((node (Pre-node pre)) (clang-bin (Pre-clang pre)) (rejects (sc-cli-nothing)))
     (if (null node)
       (progn (print "[SKIP] JS boundary arms: node not found") rejects)
       (let ((addon (build-napi-addon pre out-dir)))
-        (if (null addon)
+        (if (or (null addon) (null clang-bin))
           (+ rejects (sc nil "addon build"))
           (let ((hmr (run-c3-node-hmr node addon (cat out-dir "/hmr") 2)))
             (+ rejects (+ (sc-js-workloads node addon native (js-specs) 0)
-                          (sc (and (CR-ok hmr) (> (CR-median-ns hmr) 0)) "node hot-reload proxy over the addon")))))))))
+                          (+ (sc (and (CR-ok hmr) (> (CR-median-ns hmr) 0)) "node hot-reload proxy over the addon")
+                             (nt/run-checks clang-bin node (host-alien) (host-target) (cat out-dir "/addon-test") addon
+                               (napi-engine clang-bin out-dir)))))))))))
 ;; JSON of the defaults under the fake clock. The C driver this replaced printed these bytes over the same clock, except
 ;; ffi_ns_per_frame. Interval j lasts 4j + 1 ns plus 1 ms a tick, and the idle bursts are intervals 6000 to 7999 here, so
 ;; their median, 7000, gives (20000000 + 28001) / 20 ns a frame.

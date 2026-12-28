@@ -1,4 +1,4 @@
-;;; bench/touch/napi_leaf_test.aln -- Direct checks of napi_leaf_s.als, the error messages the Node addon throws.
+;;; bench/touch/napi/napi_leaf_test.aln -- Direct checks of napi_leaf_s.als, the error messages the Node addon throws.
 ;;;
 ;;; The messages must stay the ones the C formatters produced, truncation included, because a failed arm prints them and
 ;;; a reader greps for them. run_touch_bench.aln --self-check links this file with the leaves alone.
