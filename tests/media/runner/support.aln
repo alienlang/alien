@@ -100,7 +100,7 @@
                      ((equal file "tests/media/r5_pool_cap_test.aln") "io,fs,actors")
                      (t "io,fs")))
              (r (sh/exec-cmd (append (list (timeout-path) secs alien)
-                                     (append flags (list "--strict-types" "--caps" caps "--lib-dir" "lib" "--file" file "--bin" bin)))
+                                     (append flags (list "--strict-types" "--caps" caps "--lib-dir" "lib" "--lib-dir" "tests/media" "--file" file "--bin" bin)))
                              ""))
              (rc (at r 0)))
         (list (cond ((not (= rc 0)) (cat "build failed (rc=" (str rc) ")")) ((not (sh/file-p bin)) (cat "the build exited 0 without writing " bin)) (t ""))

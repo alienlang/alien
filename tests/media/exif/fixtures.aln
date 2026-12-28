@@ -2,7 +2,7 @@
 
 (module exif.fixtures
   (export chk u16be u16le u32le rep-byte rep-str unhex str->u8 e16 e32 mk-tiff mk-jpeg-seg mk-exif-app1
-          mk-solid-jpeg mk-solid-progressive mk-asym-16x8-jpeg mk-vp8x-webp mk-anim-webp mk-nframe-gif
+          mk-solid-jpeg mk-solid-progressive mk-refined-progressive mk-asym-16x8-jpeg mk-vp8x-webp mk-anim-webp mk-nframe-gif
           mk-padded-frame mk-exact-end-frame)
   (import result :as res)
   (import media_frame :as mf)
@@ -119,6 +119,29 @@
            (ent (rep-byte 0 n (strbuf-new n))))
       (cat (unhex "ffd8") pre-segs dqt dht sof
            (unhex "ffda0008010100000000") ent (unhex "ffda0008010100013f00") ent (unhex "ffd9"))))
+
+  ;; One grayscale progressive SOS header for a spectral band and its approximation bits.
+  (def- progressive-sos ((ss i64) (se i64) (a i64)) -> str
+    (cat (unhex "ffda0008010100") (bytes-byte ss) (bytes-byte se) (bytes-byte a)))
+
+  ;; A first pass over a band at bit plane al, then every refinement down to zero. One zero bit empties each block.
+  (def- progressive-band ((ss i64) (se i64) (al i64) (first bool) (ent str)) -> str
+    (if (fx< al 0) ""
+      (cat (progressive-sos ss se (if first al (fx+ (fxshl (fx+ al 1) 4) al))) ent
+           (progressive-band ss se (fx- al 1) nil ent))))
+
+  ;; Makes a solid grayscale JPEG with 36 scans: two DC passes, then three AC bands refined from planes 10, 10 and 11.
+  (def mk-refined-progressive ((w i64) (h i64) (pre-segs str)) -> str
+    (let* ((dqt (cat (unhex "ffdb004300") (rep-byte 1 64 (strbuf-new 64))))
+           (dht (unhex "ffc40014000100000000000000000000000000000000ffc40014100100000000000000000000000000000000"))
+           (sof (cat (unhex "ffc2000b08") (u16be h) (u16be w) (unhex "01011100")))
+           (blocks (fx* (fxshr (fx+ w 7) 3) (fxshr (fx+ h 7) 3)))
+           (n (fxshr (fx+ blocks 7) 3))
+           (ent (rep-byte 0 n (strbuf-new n))))
+      (cat (unhex "ffd8") pre-segs dqt dht sof
+           (progressive-sos 0 0 1) ent (progressive-sos 0 0 16) ent
+           (progressive-band 1 21 10 t ent) (progressive-band 22 42 10 t ent)
+           (progressive-band 43 63 11 t ent) (unhex "ffd9"))))
 
   ;; Builds an asymmetric 16x8 grayscale JPEG (left 8x8 bright 255, right 8x8 mid-gray 128) with EXIF APP1 orientation ori.
   (def mk-asym-16x8-jpeg ((ori i64)) -> str

@@ -7,10 +7,12 @@
                                  test-scaled-ratio-rejections test-non-allowlist-fallback test-exif-orientations
                                  test-composed-budgets test-adversarial-regressions test-subsampled-422-440-411-and-cmyk
                                  test-relative-sampling-labels))
-(import jpeg_thumb.parity :only (test-r5-scaled-parity test-m1b-prog-scaled-r5 test-m1c-prog-skip-ac-unit
-                                 test-m1c-dc-helpers-unit test-m1c-pinned-embedded test-m1c-prog-420-chroma-ac
-                                 test-m1c-prog-dcref-and-skip test-m1c-audit-regressions test-m1c-baseline-444-scaled
-                                 test-m1e-scaled-lenient-eoi test-m1e-audit-regressions))
+(import jpeg_thumb.parity :only (test-r5-scaled-parity test-compact-r5-budgets test-marker-state-changes
+                                 test-m1b-prog-scaled-r5 test-m1c-prog-skip-ac-unit test-m1c-dc-helpers-unit
+                                 test-m1c-pinned-embedded test-m1c-prog-420-chroma-ac
+                                 test-m1c-prog-dcref-and-skip test-m1c-audit-regressions
+                                 test-m1c-baseline-444-scaled test-m1e-scaled-lenient-eoi
+                                 test-m1e-audit-regressions))
 (import jpeg_thumb.regressions :only (test-m1c-review-r2-regressions test-m1c-review-r3-regressions
                                       test-m1c-compact-probe test-m1c-review-r4-regressions
                                       test-m1c-prog420-portable-regressions test-m1c-r5-cb-budget
@@ -30,6 +32,8 @@
   (test-composed-budgets)
   (test-adversarial-regressions)
   (test-r5-scaled-parity)
+  (test-compact-r5-budgets)
+  (test-marker-state-changes)
   (test-m1b-prog-scaled-r5)
   (test-m1c-prog-skip-ac-unit)
   (test-m1c-dc-helpers-unit)

@@ -23,37 +23,32 @@
 (struct Photo (name str) (kind sym) (width i64) (orientation i64)
               (at-256 Expectation) (at-512 Expectation))
 
-;; Use the exact working-memory error so corrupt input cannot stand in for it.
-(def- working-limit () -> Expectation
-  (make-expectation "tile: working memory budget exceeded" 0 0 0 0))
-
 ;; Pins the full-picture reference scale and maximum channel errors for one row.
 (def- works ((scale i64) (mean-milli i64) (peak i64) (block-milli i64)) -> Expectation
   (make-expectation "" scale mean-milli peak block-milli))
 
 ;; Keep the 18 phone-size inputs plus ordinary 1x1 JPEG as a layout control.
 (def- photos () -> (list Photo)
-  (let ((limit (working-limit)))
-    (list
-      (make-photo "12-jpeg420-exif.jpg" 'jpeg420 4000 6 (works 8 60 3 440) (works 4 150 5 600))
-      (make-photo "12-jpeg444-1x1.jpg" 'jpeg444 4000 1 (works 8 65 3 420) (works 4 145 3 530))
-      (make-photo "12-jpeg444-grouped.jpg" 'jpeg444-grouped 4000 1 (works 8 0 0 0) (works 4 0 0 0))
-      (make-photo "12-jpeg422-grouped.jpg" 'jpeg422-grouped 4000 1 (works 8 1 2 65) (works 4 4 4 520))
-      (make-photo "12-jpeg-progressive.jpg" 'progressive 4000 1 limit limit)
-      (make-photo "12-png-rgb-ui.png" 'png-rgb-ui 4000 1 (works 1 0 0 0) (works 1 0 0 0))
-      (make-photo "12-png-rgba-ui.png" 'png-rgba-ui 4000 1 (works 1 0 0 0) (works 1 0 0 0))
-      (make-photo "12-png-rgb-photo.png" 'png-rgb-photo 4000 1 (works 1 0 0 0) (works 1 0 0 0))
-      (make-photo "12-webp-lossy.webp" 'vp8 4000 1 (works 1 0 0 0) (works 1 0 0 0))
-      (make-photo "12-webp-lossless.webp" 'vp8l 4000 1 (works 1 0 0 0) (works 1 0 0 0))
-      (make-photo "48-jpeg420-exif.jpg" 'jpeg420 8000 6 (works 8 40 3 310) (works 8 40 3 410))
-      (make-photo "48-jpeg444-grouped.jpg" 'jpeg444-grouped 8000 1 (works 8 0 0 0) (works 8 0 0 0))
-      (make-photo "48-jpeg422-grouped.jpg" 'jpeg422-grouped 8000 1 (works 8 1 2 105) (works 8 1 2 105))
-      (make-photo "48-jpeg-progressive.jpg" 'progressive 8000 1 limit limit)
-      (make-photo "48-png-rgb-ui.png" 'png-rgb-ui 8000 1 (works 1 0 0 0) (works 1 0 0 0))
-      (make-photo "48-png-rgba-ui.png" 'png-rgba-ui 8000 1 (works 1 0 0 0) (works 1 0 0 0))
-      (make-photo "48-png-rgba-photo.png" 'png-rgba-photo 8000 1 (works 1 0 0 0) (works 1 0 0 0))
-      (make-photo "48-webp-lossy.webp" 'vp8 8000 1 (works 1 0 0 0) (works 1 0 0 0))
-      (make-photo "48-webp-lossless.webp" 'vp8l 8000 1 (works 1 0 0 0) (works 1 0 0 0)))))
+  (list
+    (make-photo "12-jpeg420-exif.jpg" 'jpeg420 4000 6 (works 8 60 3 440) (works 4 150 5 600))
+    (make-photo "12-jpeg444-1x1.jpg" 'jpeg444 4000 1 (works 8 65 3 420) (works 4 145 3 530))
+    (make-photo "12-jpeg444-grouped.jpg" 'jpeg444-grouped 4000 1 (works 8 0 0 0) (works 4 0 0 0))
+    (make-photo "12-jpeg422-grouped.jpg" 'jpeg422-grouped 4000 1 (works 8 1 2 65) (works 4 4 4 520))
+    (make-photo "12-jpeg-progressive.jpg" 'progressive 4000 1 (works 8 1150 4 1950) (works 4 1150 6 2050))
+    (make-photo "12-png-rgb-ui.png" 'png-rgb-ui 4000 1 (works 1 0 0 0) (works 1 0 0 0))
+    (make-photo "12-png-rgba-ui.png" 'png-rgba-ui 4000 1 (works 1 0 0 0) (works 1 0 0 0))
+    (make-photo "12-png-rgb-photo.png" 'png-rgb-photo 4000 1 (works 1 0 0 0) (works 1 0 0 0))
+    (make-photo "12-webp-lossy.webp" 'vp8 4000 1 (works 1 0 0 0) (works 1 0 0 0))
+    (make-photo "12-webp-lossless.webp" 'vp8l 4000 1 (works 1 0 0 0) (works 1 0 0 0))
+    (make-photo "48-jpeg420-exif.jpg" 'jpeg420 8000 6 (works 8 40 3 310) (works 8 40 3 410))
+    (make-photo "48-jpeg444-grouped.jpg" 'jpeg444-grouped 8000 1 (works 8 0 0 0) (works 8 0 0 0))
+    (make-photo "48-jpeg422-grouped.jpg" 'jpeg422-grouped 8000 1 (works 8 1 2 105) (works 8 1 2 105))
+    (make-photo "48-jpeg-progressive.jpg" 'progressive 8000 1 (works 8 1150 4 2350) (works 8 1150 4 1950))
+    (make-photo "48-png-rgb-ui.png" 'png-rgb-ui 8000 1 (works 1 0 0 0) (works 1 0 0 0))
+    (make-photo "48-png-rgba-ui.png" 'png-rgba-ui 8000 1 (works 1 0 0 0) (works 1 0 0 0))
+    (make-photo "48-png-rgba-photo.png" 'png-rgba-photo 8000 1 (works 1 0 0 0) (works 1 0 0 0))
+    (make-photo "48-webp-lossy.webp" 'vp8 8000 1 (works 1 0 0 0) (works 1 0 0 0))
+    (make-photo "48-webp-lossless.webp" 'vp8l 8000 1 (works 1 0 0 0) (works 1 0 0 0))))
 
 ;; Unwraps a codec result with the fixture or row name in the diagnostic.
 (def- (need a) ((r (res/Result a str)) (label str)) -> a

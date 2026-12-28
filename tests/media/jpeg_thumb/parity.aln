@@ -1,19 +1,21 @@
 ;;; Scaled decoder parity, progressive scans, direct kernels and lenient EOI.
 (module jpeg_thumb.parity
-  (export test-r5-scaled-parity test-m1b-prog-scaled-r5 check-skip-ac check-skip-ac-cnt test-m1c-prog-skip-ac-unit
-          test-m1c-dc-helpers-unit check-full-sha256 check-direct-dc8-parity test-m1c-pinned-embedded
-          build-prog-chroma-ac-420 test-m1c-prog-420-chroma-ac build-prog-dcref-gray test-m1c-prog-dcref-and-skip
-          test-m1c-audit-regressions test-m1c-baseline-444-scaled test-m1e-scaled-lenient-eoi
-          test-m1e-audit-regressions)
+  (export test-r5-scaled-parity test-compact-r5-budgets test-marker-state-changes test-m1b-prog-scaled-r5
+          check-skip-ac check-skip-ac-cnt test-m1c-prog-skip-ac-unit test-m1c-dc-helpers-unit check-full-sha256
+          check-direct-dc8-parity test-m1c-pinned-embedded build-prog-chroma-ac-420 test-m1c-prog-420-chroma-ac
+          build-prog-dcref-gray test-m1c-prog-dcref-and-skip test-m1c-audit-regressions test-m1c-baseline-444-scaled
+          test-m1e-scaled-lenient-eoi test-m1e-audit-regressions)
 
+  (import result :as res)
   (import image :as img)
   (import jpeg :as jpg)
   (import jpeg_color :as jcol)
   (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err check-work-err check-img-dims rep-byte rep-str
+                                             bytes-of jpg-seg jpg-dqt16 jpg-dht jpg-dht-1 jpg-sof jpg-sos jpg-dri))
   (import jpeg_thumb.fixtures :only (check-all! check-errs! check-work-errs! run-cases! for-vals! jpg-stream def-fx
-                                     check unwrap-ok check-err check-work-err check-img-dims rep-byte u8-bytes
-                                     bytes-of rep-str img-sha256-hex i64v3 i32v4 rd-s16-le make-test-jpeg jpg-seg
-                                     jpg-dqt16 jpg-dht jpg-dht-1 jpg-dht-list jpg-sof jpg-sos jpg-dri))
+                                     u8-bytes img-sha256-hex i64v3 i32v4 rd-s16-le make-test-jpeg jpg-dht-list
+                                     build-custom-sof-jpeg))
 
   ;; Checks adversarial progressive DC-refinement/skip rejections across (dri sos ent tail msg) rows.
   (defmacro check-dcref-errs! (lim &rest rows)
@@ -142,9 +144,49 @@
         (for-vals! sc (1 2 4 8) (check-r5-vs-sw-scale j sc (cat tag " 1/" (str sc))))
         (check-r5-dims-sub sub-sym pfx (cdr ds)))))
 
-  ;; Tests R5 scaled 4:2:0 decode across mult-16 (64x48, 96x64) and odd non-mult-16 (17x19, 33x29, 97x65) dims at 1/1..1/8.
+  ;; Tests R5 scaled 4:2:0 decode across mult-16 (64x48, 96x64) and odd non-mult-16 (17x19, 33x29, 97x65) dims at 1/1..1/8,
+  ;; and full-size grayscale.
   (def test-r5-scaled-parity () -> i64 (!io)
+    (check-r5-vs-sw-scale (make-test-jpeg 33 29 1 'gray) 1 "gray 33x29 1/1")
     (check-r5-dims-sub 'y420 "" '((17 . 19) (33 . 29) (64 . 48) (97 . 65))))
+
+  ;; Pins the exact budget on a compact header where the EOI charge exceeds the header size.
+  (def- check-compact-r5-budget ((decode (fn (i64) (res/Result (pair img/Image i64) str))) (tag str)) -> i64 (!io)
+    (let* ((budget 100000)
+           (spent (fx- budget (cdr (unwrap-ok (decode budget) tag))))
+           (exact (unwrap-ok (decode spent) (cat tag " exact budget"))))
+      (check (fx= (cdr exact) 0) (cat tag " spends the exact budget"))
+      (check-work-err (decode (fx- spent 1)) (cat tag " one unit short"))))
+
+  ;; Covers the direct grayscale, interleaved 4:2:0, and scaled 4:2:0 EOI budget guards.
+  (def test-compact-r5-budgets () -> i64 (!io)
+    (let ((gray (build-custom-sof-jpeg 192 32 16 1 1 1 1 1 1 1))
+          (y420 (build-custom-sof-jpeg 192 32 16 3 2 2 1 1 1 1))
+          (opts (jpg/jpeg-default-opts)) (lim (img/image-default-limits)))
+      (check-compact-r5-budget (lambda (work) (jpg/jpeg-decode-image-opts-work gray opts work)) "compact gray")
+      (check-compact-r5-budget (lambda (work) (jpg/jpeg-decode-image-opts-work y420 opts work)) "compact 4:2:0")
+      (check-compact-r5-budget (lambda (work) (jth/jpeg-decode-scaled-work y420 2 lim work)) "compact 4:2:0 1/2")))
+
+  ;; Parses the header of a compact 4:2:0 fixture with the given APP and DRI segments.
+  (def- compact-header-with ((segments str)) -> jpg/JpegHeader (!io)
+    (let ((j (build-custom-sof-jpeg 192 32 16 3 2 2 1 1 1 1)))
+      (car (unwrap-ok (jpg/jpeg-parse-header (cat (sub j 0 2) segments (sub j 2 (len j)))
+                                            32 16 393216 100000) "compact metadata header"))))
+
+  ;; A later DRI or Adobe segment replaces the previous value, and JFIF takes color precedence.
+  (def test-marker-state-changes () -> i64 (!io)
+    (let* ((dri (jpg-dri 4))
+           (adobe (cat "Adobe" (rep-byte 6 0)))
+           (rgb (jpg-seg 238 (cat adobe (bytes-byte 0))))
+           (ycc (jpg-seg 238 (cat adobe (bytes-byte 1))))
+           (jfif (jpg-seg 224 (cat "JFIF" (bytes-of '(0 1 1 0 0 1 0 1 0 0))))))
+      (check-all!
+        ((fx= (jpg/jpegheader-dri (compact-header-with dri)) 4) "DRI sets a restart interval")
+        ((fx= (jpg/jpegheader-dri (compact-header-with (cat dri (jpg-dri 0)))) 0) "DRI zero clears the restart interval")
+        ((eq (jpg/resolve-colorspace (compact-header-with (cat rgb ycc))) 'ycbcr) "Adobe transform changes to 1")
+        ((eq (jpg/resolve-colorspace (compact-header-with (cat rgb ycc rgb))) 'rgb) "Adobe transform returns to 0")
+        ((eq (jpg/resolve-colorspace (compact-header-with (cat rgb jfif))) 'ycbcr) "JFIF takes precedence over Adobe 0")))
+    0)
 
   ;; Verifies progressive scaled 1/2, 1/4, 1/8 R5 fast path matches pinned scalar SHA-256 and enforces strict budgets.
   (def- check-prog-r5-case ((raw str) (tag str) (sc i64) (exp-hex str)) -> i64 (!io)
@@ -222,40 +264,47 @@
       (run-cases! check-skip-ac
         (basic 4 0 0 0 nil 100 2 98 "skip-ac basic rw=100")
         (basic 4 0 0 0 nil -1 2 -1 "skip-ac basic unlimited")
-        (stuffed 7 0 0 0 nil 100 5 95 "skip-ac stuffed 0xFF 0x00")
+        (stuffed 7 0 0 0 nil 100 5 63 "skip-ac stuffed 0xFF 0x00")
         (filled 5 0 0 0 nil 100 3 97 "skip-ac repeated 0xFF fill")
-        (chain10 cn 0 1 0 nil 200 (fx- cn 2) (fx- 200 (fx- cn 2)) "skip-ac 10 ordered RST wrap mod8")
-        (basic 2 0 0 0 nil 100 -1 0 "skip-ac honors n sub-range")
-        ((bytes-of '(255 217)) 2 0 0 0 nil 100 -1 0 "skip-ac empty entropy")
-        ((bytes-of '(255 255 217)) 3 0 0 0 nil 100 -1 0 "skip-ac empty entropy with fill")
-        ((bytes-of '(18 52)) 2 0 0 0 nil 100 -1 0 "skip-ac truncated no marker")
-        ((bytes-of '(18 255)) 2 0 0 0 nil 100 -1 0 "skip-ac truncated lone 0xFF")
-        (basic 4 4 0 0 nil 100 -1 0 "skip-ac pos==n")
-        (one-rst 6 0 0 0 nil 100 -1 0 "skip-ac RST with dri=0")
-        ((bytes-of '(18 255 213 52 255 217)) 6 0 1 0 nil 100 -1 0 "skip-ac mismatched RST5")
-        ((bytes-of '(18 255 209 52 255 208 52 255 217)) 9 0 1 0 nil 100 -1 0 "skip-ac out-of-order RST1")
-        ((bytes-of '(18 255 208 255 209 52 255 217)) 8 0 1 0 nil 100 -1 0 "skip-ac empty RST interval")
-        ((bytes-of '(18 255 208 255 217)) 5 0 1 0 nil 100 -1 0 "skip-ac empty tail after RST")
+        (chain10 cn 0 1 0 nil 400 (fx- cn 2) (fx- 160 (fx- cn 2)) "skip-ac 10 ordered RST wrap mod8")
+        (basic 2 0 0 0 nil 100 -1 98 "skip-ac honors n sub-range")
+        ((bytes-of '(255 217)) 2 0 0 0 nil 100 -1 98 "skip-ac empty entropy")
+        ((bytes-of '(255 255 217)) 3 0 0 0 nil 100 -1 97 "skip-ac empty entropy with fill")
+        ((bytes-of '(18 52)) 2 0 0 0 nil 100 -1 98 "skip-ac truncated no marker")
+        ((bytes-of '(18 255)) 2 0 0 0 nil 100 -1 98 "skip-ac truncated lone 0xFF")
+        ((bytes-of '(255 0 18 255)) 4 0 0 0 nil 100 -1 80 "skip-ac EOF retains stuffing work")
+        ((bytes-of '(255 0 255 208 255 218)) 6 0 1 0 nil 100 -1 62 "skip-ac bad tail retains stuffing and restart work")
+        (basic 4 4 0 0 nil 100 -1 100 "skip-ac pos==n")
+        (one-rst 6 0 0 0 nil 100 -1 78 "skip-ac RST with dri=0")
+        ((bytes-of '(18 255 213 52 255 217)) 6 0 1 0 nil 100 -1 78 "skip-ac mismatched RST5")
+        ((bytes-of '(18 255 209 52 255 208 52 255 217)) 9 0 1 0 nil 100 -1 75 "skip-ac out-of-order RST1")
+        ((bytes-of '(18 255 208 255 209 52 255 217)) 8 0 1 0 nil 100 -1 60 "skip-ac empty RST interval")
+        ((bytes-of '(18 255 208 255 217)) 5 0 1 0 nil 100 -1 79 "skip-ac empty tail after RST")
         (basic 4 0 0 0 nil 0 -3 0 "skip-ac rw=0 budget")
         (basic 4 0 0 0 nil 2 -3 0 "skip-ac rw=2 budget")
         (basic 4 0 0 0 nil 3 -3 0 "skip-ac rw=3 marker-pair budget")
         (basic 4 0 0 0 nil 4 2 2 "skip-ac rw=4 exact passes")
-        (stuffed 7 0 0 0 nil 5 -3 0 "skip-ac stuffed mid-scan budget")
+        (stuffed 7 0 0 0 nil 17 -3 0 "skip-ac cannot pay for the first stuffed pair")
+        (stuffed 7 0 0 0 nil 38 -3 0 "skip-ac stuffed scan one unit short")
+        (stuffed 7 0 0 0 nil 39 5 2 "skip-ac stuffed scan exact budget")
+        (stuffed 7 0 0 0 nil -1 5 -1 "skip-ac stuffed scan unlimited")
         (w4094 4096 0 0 0 nil 20000 4094 15906 "skip-ac window 4094")
         (w4095 4097 0 0 0 nil 20000 4095 15905 "skip-ac window 4095")
         (w4096 4098 0 0 0 nil 20000 4096 15904 "skip-ac window 4096"))
       ;; Exact restart count checks via prog-skip-ac-count
       (run-cases! check-skip-ac-cnt
         (basic 4 0 1 100 1 2 98 "skip-ac-cnt 1blk dri=1 0RST ok")
-        (one-rst 6 0 1 100 1 -1 0 "skip-ac-cnt 1blk extra RST0 rejected")
-        (one-rst 6 0 1 100 2 4 96 "skip-ac-cnt 2blk dri=1 1RST ok")
-        (basic 4 0 1 100 2 -1 0 "skip-ac-cnt 2blk missing RST0 rejected")
-        (two-rst 9 0 1 100 2 -1 0 "skip-ac-cnt 2blk extra RST1 rejected")
-        (chain10 cn 0 1 200 11 (fx- cn 2) (fx- 200 (fx- cn 2)) "skip-ac-cnt 11blk 10RST ok")
-        (chain10 cn 0 1 200 10 -1 0 "skip-ac-cnt 10blk excess RST rejected")
-        (chain10 cn 0 1 200 12 -1 0 "skip-ac-cnt 12blk missing RST rejected")
+        (one-rst 6 0 1 21 2 -3 0 "skip-ac restart dispatch one unit short")
+        (one-rst 6 0 1 22 2 4 2 "skip-ac restart dispatch exact budget")
+        (one-rst 6 0 1 100 1 -1 78 "skip-ac-cnt 1blk extra RST0 rejected")
+        (one-rst 6 0 1 100 2 4 80 "skip-ac-cnt 2blk dri=1 1RST ok")
+        (basic 4 0 1 100 2 -1 96 "skip-ac-cnt 2blk missing RST0 rejected")
+        (two-rst 9 0 1 100 2 -1 59 "skip-ac-cnt 2blk extra RST1 rejected")
+        (chain10 cn 0 1 400 11 (fx- cn 2) (fx- 160 (fx- cn 2)) "skip-ac-cnt 11blk 10RST ok")
+        (chain10 cn 0 1 400 10 -1 (fx- 160 cn) "skip-ac-cnt 10blk excess RST rejected")
+        (chain10 cn 0 1 400 12 -1 (fx- 160 cn) "skip-ac-cnt 12blk missing RST rejected")
         (basic 4 0 0 100 4 2 98 "skip-ac-cnt dri=0 0RST ok")
-        (one-rst 6 0 0 100 4 -1 0 "skip-ac-cnt dri=0 stray RST rejected")
+        (one-rst 6 0 0 100 4 -1 78 "skip-ac-cnt dri=0 stray RST rejected")
         (basic 4 0 1 100 0 -1 0 "skip-ac-cnt nblks=0 rejected")
         (one-rst 6 0 1 3 2 -3 0 "skip-ac-cnt budget exhausted")
         (w4094 4096 0 0 20000 4 4094 15906 "skip-ac-cnt window 4094")

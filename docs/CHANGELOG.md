@@ -6,6 +6,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Thumbnails of progressive JPEG photos work inside the default 16 MiB.** The scaled decoder walks the file once, then
+  moves all scans forward together one MCU row at a time, so a 12 or 48 megapixel photo needs one row of coefficients
+  and gives the same pixels as libjpeg-turbo. At 1/8 the 48 megapixel test photo takes about half the instructions of
+  libjpeg-turbo. Scans, repeated walks and failed attempts are charged by what they cost, so a hostile file stops early
+  while ordinary photos stay far below the default work limit. The marker walk skips empty tables and metadata in bulk
+  after the EXIF search limit, charges every byte and budgets the dispatch of each marker parsed individually.
+  At 1/8, discarded AC scans skip fill bytes in bulk and charge extra for stuffed pairs and restart markers. The tile probe and
+  tail validator also charge marker dispatch. Whole-plane fallback admission includes the scaled component planes
+  and the coefficient row used during rendering.
 - **`AlienJniBridge.loadLibrary()` in a packed Android module:** The call failed when it came first in an app that has only
   the packed module, because it asked only for `libalien_touch_jni.so` and the module ships `libalientouch.so`. It now
   takes the second one when the first is absent. A library that is there (if it can be seen to be there) but does not

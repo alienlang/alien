@@ -38,11 +38,11 @@
           jpegsoflayout-prog jpegsoflayout-w jpegsoflayout-h jpegsoflayout-ncomp
           jpegsoflayout-max-h jpegsoflayout-max-v
           jpegsoflayout-comp-h jpegsoflayout-comp-v jpegsoflayout-comp-bw jpegsoflayout-comp-bh
-          jpegsoflayout-total-blocks jpegsoflayout-fast-layout jpegsoflayout-orientation
-          jpeg-parse-prog-for-region jpeg-parse-prog-for-region-lenient jpeg-decode-prog-scaled-r5
+          jpegsoflayout-total-blocks jpegsoflayout-fast-layout jpegsoflayout-orientation jpegsoflayout-sos-pos
+          jpegprogparsed-scans jpeg-parse-prog-for-region jpegprogparsed-stop jpeg-index-prog jpeg-try-prog-scaled-r5 jpeg-decode-prog-scaled-r5
           jpeg-probe-sof-layout jpeg-probe-sof-layout-work
           jpeg-decode jpeg-decode-lenient jpeg-decode-opts jpeg-decode-image jpeg-decode-image-opts
-          jpeg-decode-image-opts-work jpeg-check-table-seg
+          jpeg-decode-image-opts-work jpeg-check-table-seg jpeg-marker-work
           jpeg-decode-opts-par jpeg-decode-par jpeg-decode-image-opts-par jpeg-decode-image-par
           jpeg-decode-batch-opts-par jpeg-decode-batch-par
           jpeg-decode-image-batch-opts-par jpeg-decode-image-batch-par)
@@ -80,20 +80,21 @@
     (qts (vec i64-vec)) (dc-tabs (vec i64-vec)) (ac-tabs (vec i64-vec))
     (ns i64) (sc-idx i64-vec) (sc-td i64-vec) (sc-ta i64-vec) (sos-pos i64))
 
-  ;; Parsed progressive SOF2 coefficient planes and resolved DQTs for bounded-RAM region rendering.
+  ;; Parsed progressive SOF2 frame and resolved DQTs. A region parse fills coefs, an index lists its scans instead. For stop see ProgLoopOut.
   (struct JpegProgParsed
     (w i64) (h i64) (ncomp i64) (cs sym) (coefs (vec i32-vec)) (qts (vec i64-vec))
     (comp-bw i64-vec) (comp-bh i64-vec) (comp-h i64-vec) (comp-v i64-vec)
-    (max-h i64) (max-v i64) (geom i64-vec) (rem-work i64))
+    (max-h i64) (max-v i64) (geom i64-vec) (rem-work i64) (scans (list jscan/RowScan)) (stop i64))
 
   ;; Header-only SOF layout descriptor for thumbnail route admission (zero plane allocation).
   (struct JpegSofLayout
     (prog bool) (w i64) (h i64) (ncomp i64) (max-h i64) (max-v i64)
     (comp-h i64-vec) (comp-v i64-vec) (comp-bw i64-vec) (comp-bh i64-vec)
-    (total-blocks i64) (fast-layout bool) (orientation i64))
+    (total-blocks i64) (fast-layout bool) (orientation i64) (sos-pos i64))
 
   ;; Internal output of marker-loop-prog (rgb-fast non-empty when direct R5 4:2:0 decoder bypassed full planes).
-  (struct ProgLoopOut (st JpegSt) (rem-work i64) (rgb-fast u8-vec))
+  ;; stop says how the walk ended: 0 at EOI, 1 at a lenient end, and for an index 2 without memory for its scans or 3 at AC framed oddly.
+  (struct ProgLoopOut (st JpegSt) (rem-work i64) (rgb-fast u8-vec) (stop i64))
 
   ;; Default JPEG options: default ImageLimits (16384x16384, 256 MP, 1 GiB), strict EOI, orientation reported only.
   (def jpeg-default-opts () -> JpegOpts
@@ -107,7 +108,7 @@
   (def jpeg-opts-lenient ((lim img/ImageLimits) (apply-orient bool)) -> JpegOpts
     (make-jpegopts lim apply-orient t))
 
-  ;; Mutable decoder state across JPEG markers and multiple scans (compact 28-field layout).
+  ;; Mutable decoder state across JPEG markers and multiple scans (compact 29-field layout).
   ;; bits: 0..3=qt-def, 4..7=dc-def, 8..11=ac-def, 12..15=qt-latched,
   ;;       16=has-sof, 17=progressive, 18=saw-jfif, 19=saw-adobe, 20=seen-exif-app1,
   ;;       21..24=orientation (0..8), 25..33=adobe-transform+1 (0..256).
@@ -118,7 +119,7 @@
     (comp-cbw i64-vec) (comp-cbh i64-vec) (max-h i64) (max-v i64) (mcu-cols i64) (mcu-rows i64)
     (dri i64) (pre-sos-segs i64) (scan-count i64)
     (qts (vec i64-vec)) (dc-tabs (vec i64-vec)) (ac-tabs (vec i64-vec)) (latched-qts (vec i64-vec))
-    (planes (vec i32-vec)) (coefs (vec i32-vec)) (coef-bits i64-vec))
+    (planes (vec i32-vec)) (coefs (vec i32-vec)) (coef-bits i64-vec) (scans (list jscan/RowScan)))
 
   ;; Extracts has-sof flag (bit 16) from packed JpegSt.bits.
   (defmacro st-has-sof (st) `(not (fx= (fxand (jpegst-bits ,st) 65536) 0)))
@@ -144,10 +145,6 @@
       ((fx< (len msg) -1) (jerr msg))
       (t (res/Err msg))))
 
-  ;; Preserves work-budget errors on R5 progressive aborts while mapping other errors to "" for clean fallback.
-  (def- r5-fail ((e str)) -> (res/Result ProgLoopOut str)
-    (jerr (if (equal e "jpeg: work budget exceeded") e "")))
-
   ;; True iff data starts with a valid 2-byte JPEG SOI signature (0xFF 0xD8) and has length >= 4.
   (def- soi-ok? ((data str)) -> bool
     (and (fx>= (len data) 4) (fx= (byte data 0) 255) (fx= (byte data 1) 216)))
@@ -164,6 +161,14 @@
   (def- ceil-div ((a i64) (b i64)) -> i64
     (fx/ (fx+ a (fx- b 1)) b))
 
+  ;; Ends an R5 progressive attempt that another decoder may still finish: no pixels, and the work left for it.
+  (def- r5-stop ((st JpegSt) (rw i64)) -> (res/Result ProgLoopOut str)
+    (res/Ok (make-progloopout st rw (u8-vec-make 0 0) 0)))
+
+  ;; Keeps a work-budget error of an R5 attempt and turns any other into r5-stop.
+  (def- r5-fail ((st JpegSt) (rw i64) (e str)) -> (res/Result ProgLoopOut str)
+    (if (equal e "jpeg: work budget exceeded") (jerr e) (r5-stop st rw)))
+
   ;; Initial empty JPEG decoder state (allocates zero plane or coefficient memory).
   (def- init-st () -> JpegSt
     (let* ((z4 (i64-vec-make 4 0))
@@ -172,25 +177,25 @@
            (q4 (vec eq eq eq eq))
            (p4 (vec ei ei ei ei)))
       (make-jpegst 0 0 0 0 z4 z4 z4 z4 z4 z4 z4 z4 z4 z4 1 1 0 0 0 0 0
-                   q4 q4 q4 q4 p4 p4 (i64-vec-make 256 -1))))
+                   q4 q4 q4 q4 p4 p4 (i64-vec-make 256 -1) nil)))
 
   ;; Marker parsers: DQT, DHT, DRI, APP0, APP1, APP14, SOF
 
-  ;; Shared 28-field updater for all mutable non-SOF fields on JpegSt (replaces 3 separate 38-field copiers).
+  ;; Shared updater for all mutable non-SOF fields on JpegSt (replaces 3 separate 38-field copiers).
   (def- upd-st ((st JpegSt) (bits i64) (dri i64) (pre i64) (sc i64)
                 (qts (vec i64-vec)) (dc (vec i64-vec)) (ac (vec i64-vec)) (lq (vec i64-vec))
-                (pl (vec i32-vec)) (cf (vec i32-vec)) (cb i64-vec)) -> JpegSt
+                (pl (vec i32-vec)) (cf (vec i32-vec)) (cb i64-vec) (scans (list jscan/RowScan))) -> JpegSt
     (make-jpegst bits (jpegst-w st) (jpegst-h st) (jpegst-ncomp st)
                  (jpegst-comp-id st) (jpegst-comp-h st) (jpegst-comp-v st) (jpegst-comp-qt st)
                  (jpegst-comp-bw st) (jpegst-comp-bh st) (jpegst-comp-cw st) (jpegst-comp-ch st)
                  (jpegst-comp-cbw st) (jpegst-comp-cbh st) (jpegst-max-h st) (jpegst-max-v st)
                  (jpegst-mcu-cols st) (jpegst-mcu-rows st)
-                 dri pre sc qts dc ac lq pl cf cb))
+                 dri pre sc qts dc ac lq pl cf cb scans))
 
   ;; Updates scalar metadata fields (bits, dri, pre-sos-segs, scan-count) on JpegSt via upd-st.
   (def- st-set-meta ((st JpegSt) (bits i64) (dri i64) (pre i64) (sc i64)) -> JpegSt
     (upd-st st bits dri pre sc (jpegst-qts st) (jpegst-dc-tabs st) (jpegst-ac-tabs st)
-            (jpegst-latched-qts st) (jpegst-planes st) (jpegst-coefs st) (jpegst-coef-bits st)))
+            (jpegst-latched-qts st) (jpegst-planes st) (jpegst-coefs st) (jpegst-coef-bits st) (jpegst-scans st)))
 
   ;; Installs one DQT (grp=0), DC (grp=1), AC (grp=2), or latched DQT (grp=3) table at slot and sets its def bit.
   (def- st-set-tab ((st JpegSt) (grp i64) (slot i64) (tab i64-vec)) -> JpegSt
@@ -202,16 +207,24 @@
               (if (fx= grp 1) (vec-set d0 slot tab) d0)
               (if (fx= grp 2) (vec-set a0 slot tab) a0)
               (if (fx= grp 3) (vec-set l0 slot tab) l0)
-              (jpegst-planes st) (jpegst-coefs st) (jpegst-coef-bits st))))
+              (jpegst-planes st) (jpegst-coefs st) (jpegst-coef-bits st) (jpegst-scans st))))
 
   ;; Updates planes, coefs, and coef-bits on JpegSt via upd-st.
   (def- st-set-dec ((st JpegSt) (pl (vec i32-vec)) (cf (vec i32-vec)) (cb i64-vec)) -> JpegSt
     (upd-st st (jpegst-bits st) (jpegst-dri st) (jpegst-pre-sos-segs st) (jpegst-scan-count st)
-            (jpegst-qts st) (jpegst-dc-tabs st) (jpegst-ac-tabs st) (jpegst-latched-qts st) pl cf cb))
+            (jpegst-qts st) (jpegst-dc-tabs st) (jpegst-ac-tabs st) (jpegst-latched-qts st) pl cf cb (jpegst-scans st)))
 
-  ;; Increments pre-SOS segment counter on JpegSt.
+  ;; Adds a scan to the index on JpegSt via upd-st.
+  (def- st-add-scan ((st JpegSt) (rs jscan/RowScan)) -> JpegSt
+    (upd-st st (jpegst-bits st) (jpegst-dri st) (jpegst-pre-sos-segs st) (jpegst-scan-count st)
+            (jpegst-qts st) (jpegst-dc-tabs st) (jpegst-ac-tabs st) (jpegst-latched-qts st)
+            (jpegst-planes st) (jpegst-coefs st) (jpegst-coef-bits st) (cons rs (jpegst-scans st))))
+
+  ;; Counts through the EXIF search limit, then keeps the same state for later segments.
   (def- inc-pre-sos ((st JpegSt)) -> JpegSt
-    (st-set-meta st (jpegst-bits st) (jpegst-dri st) (fx+ (jpegst-pre-sos-segs st) 1) (jpegst-scan-count st)))
+    (let ((segs (jpegst-pre-sos-segs st)))
+      (if (fx> segs 256) st
+        (st-set-meta st (jpegst-bits st) (jpegst-dri st) (fx+ segs 1) (jpegst-scan-count st)))))
 
   ;; Increments scan-count on JpegSt.
   (def- inc-scan-count ((st JpegSt)) -> JpegSt
@@ -264,7 +277,7 @@
   (def- parse-app ((marker i64) (data str) (off i64) (end i64) (st JpegSt)) -> JpegSt
     (let ((slen (fx- end off)) (b (jpegst-bits st)))
       (cond
-        ((and (fx= marker 224) (fx>= slen 14) (string-eq-at data off "JFIF") (fx= (byte data (fx+ off 4)) 0))
+        ((and (fx= marker 224) (fx= (fxand b 262144) 0) (fx>= slen 14) (string-eq-at data off "JFIF") (fx= (byte data (fx+ off 4)) 0))
          (st-set-meta st (fxor b 262144) (jpegst-dri st) (jpegst-pre-sos-segs st) (jpegst-scan-count st)))
         ((and (fx= marker 225)
               (fx= (jpegst-scan-count st) 0)
@@ -280,7 +293,8 @@
            (st-set-meta st nb (jpegst-dri st) (jpegst-pre-sos-segs st) (jpegst-scan-count st))))
         ((and (fx= marker 238) (fx>= slen 12) (string-eq-at data off "Adobe"))
          (let ((nb (fxor (fxand (fxor b 524288) 33554431) (fxshl (fx+ (byte data (fx+ off 11)) 1) 25))))
-           (st-set-meta st nb (jpegst-dri st) (jpegst-pre-sos-segs st) (jpegst-scan-count st))))
+           (if (fx= nb b) st
+             (st-set-meta st nb (jpegst-dri st) (jpegst-pre-sos-segs st) (jpegst-scan-count st)))))
         (t st))))
 
   ;; Parsed SOF component descriptors.
@@ -373,7 +387,7 @@
                  (jpegst-dri st) (jpegst-pre-sos-segs st) 0
                  (jpegst-qts st) (jpegst-dc-tabs st) (jpegst-ac-tabs st)
                  (jpegst-latched-qts st) (jpegst-planes st)
-                 (jpegst-coefs st) (jpegst-coef-bits st)))
+                 (jpegst-coefs st) (jpegst-coef-bits st) nil))
 
   ;; Shared SOF0/SOF1/SOF2 parser supporting both ImageLimits admission (use-lim=t) and region/scaled bounds (use-lim=nil).
   (def- parse-sof-core ((data str) (off i64) (end i64) (prog bool) (st JpegSt) (use-lim bool)
@@ -600,14 +614,14 @@
   ;; Attempts direct R5 flt=16 mode=6 decode for a 1-comp Grayscale baseline scan (returns Err "" on fallback).
   (def- try-gray-r5 ((data str) (n i64) (end i64) (st1 JpegSt) (lim img/ImageLimits) (rw2 i64)
                      (ctx jscan/ScanCtx)) -> (res/Result ProgLoopOut str)
-    (if (and (or (fx< rw2 0) (fx>= rw2 n)) (fast-gray-r5-ok? st1 ctx))
+    (if (and (or (fx< rw2 0) (fx>= rw2 (fx+ n (jpeg-marker-work)))) (fast-gray-r5-ok? st1 ctx))
       (let* ((td0 (i64-vec-ref (jscan/scanctx-sc-td ctx) 0))
              (ta0 (i64-vec-ref (jscan/scanctx-sc-ta ctx) 0))
              (q0 (vec-ref (jpegst-qts st1) (i64-vec-ref (jpegst-comp-qt st1) 0))))
         (match (jcol/decode-gray-r5-direct-work
                  data end n (jpegst-w st1) (jpegst-h st1) (img/imagelimits-max-bytes lim)
                  (vec-ref (jpegst-dc-tabs st1) td0) (vec-ref (jpegst-ac-tabs st1) ta0) q0)
-          ((res/Ok pr) (res/Ok (make-progloopout st1 (if (fx>= rw2 0) (fx- rw2 (cdr pr)) rw2) (car pr))))
+          ((res/Ok pr) (res/Ok (make-progloopout st1 (if (fx>= rw2 0) (fx- rw2 (fx+ (cdr pr) (jpeg-marker-work))) rw2) (car pr) 0)))
           ((res/Err e) (jerr e))))
       (jerr "")))
 
@@ -615,7 +629,7 @@
   (def- run-base-multi ((data str) (n i64) (end i64) (st1 JpegSt) (lim img/ImageLimits) (rem-work i64)
                         (ctx jscan/ScanCtx) (c0 !i32-vec) (c1 !i32-vec)
                         (c2 !i32-vec) (c3 !i32-vec)) -> (res/Result BaseMultiRes str)
-    (let* ((fk (if (or (fx< rem-work 0) (fx>= rem-work n)) (fast-ycc-r5-kind st1 ctx) 0))
+    (let* ((fk (if (or (fx< rem-work 0) (fx>= rem-work (fx+ n (jpeg-marker-work)))) (fast-ycc-r5-kind st1 ctx) 0))
            (fast-r
              (if (fx> fk 0)
                (let* ((td (jscan/scanctx-sc-td ctx)) (ta (jscan/scanctx-sc-ta ctx))
@@ -632,7 +646,7 @@
                (jerr ""))))
       (match fast-r
         ((res/Ok pr)
-         (res/Ok (BaseMultiFast (make-progloopout st1 (if (fx>= rem-work 0) (fx- rem-work (cdr pr)) rem-work) (car pr)))))
+         (res/Ok (BaseMultiFast (make-progloopout st1 (if (fx>= rem-work 0) (fx- rem-work (fx+ (cdr pr) (jpeg-marker-work))) rem-work) (car pr) 0))))
         ((res/Err _)
          (let* ((sc-idx (jscan/scanctx-sc-idx ctx))
                 (ns (jscan/scanctx-ns ctx))
@@ -711,192 +725,6 @@
         (sos-blk-sum st sc-idx (fx+ j 1) ns
                      (fx+ acc (fx* (i64-vec-ref (jpegst-comp-h st) ci) (i64-vec-ref (jpegst-comp-v st) ci)))))))
 
-  ;; Scans symbols in ac-tab[1056+i .. 1056+hi) at code length l, tracking best (run, bits) maximizing run/bits.
-  (def- ac-sym-best ((tab i64-vec) (i i64) (hi i64) (l i64) (brun i64) (bbits i64)) -> (values i64 i64)
-    (if (fx>= i hi)
-      (values brun bbits)
-      (let* ((sym (i64-vec-ref tab (fx+ 1056 i)))
-             (r (fxshr sym 4))
-             (eob? (and (fx= (fxand sym 15) 0) (fx<= r 14)))
-             (run (if eob? (fx- (fxshl 1 (fx+ r 1)) 1) 1))
-             (bits (if eob? (fx+ l r) l)))
-        (if (or (fx= brun 0) (fx> (fx* run bbits) (fx* brun bits)))
-          (ac-sym-best tab (fx+ i 1) hi l run bits)
-          (ac-sym-best tab (fx+ i 1) hi l brun bbits)))))
-
-  ;; Walks code lengths l = 1..16 of ac-tab to find the maximum blocks/bit ratio (brun, bbits) for progressive AC scans.
-  (def- ac-tab-best ((tab i64-vec) (l i64) (idx i64) (brun i64) (bbits i64)) -> (values i64 i64)
-    (if (fx> l 16)
-      (values brun bbits)
-      (let ((lim (i64-vec-ref tab (fx+ 1024 (fx- l 1)))))
-        (if (fx< lim 0)
-          (ac-tab-best tab (fx+ l 1) idx brun bbits)
-          (let ((hi (fx+ lim (i64-vec-ref tab (fx+ 1040 (fx- l 1))))))
-            (bind ((br1 i64) (bb1 i64)) (ac-sym-best tab idx hi l brun bbits)
-              (ac-tab-best tab (fx+ l 1) hi br1 bb1)))))))
-
-  ;; Skips repeated 0xFF fill bytes inside entropy scanning, returning (cons marker next-pos) or (cons -1 n).
-  (def- ent-skip-ff ((data str) (pos i64) (n i64)) -> (pair i64 i64)
-    (cond
-      ((fx>= pos n) (cons -1 n))
-      ((fx= (byte data pos) 255) (ent-skip-ff data (fx+ pos 1) n))
-      (t (cons (byte data pos) (fx+ pos 1)))))
-
-  ;; True iff at least need unstuffed entropy bytes exist in data[pos..n) before the first non-RST marker (SIMD scan).
-  (def- entropy-bytes-at-least? ((data str) (pos i64) (n i64) (need i64)) -> bool
-    (cond
-      ((fx<= need 0) t)
-      ((fx>= pos n) nil)
-      (t (let* ((ff (bytes-find-byte data pos 255))
-                (stop (if (or (fx< ff 0) (fx>= ff n)) n ff))
-                (run (fx- stop pos)))
-           (cond
-             ((fx>= run need) t)
-             ((fx>= (fx+ stop 1) n) nil)
-             (t (let ((b1 (byte data (fx+ stop 1))) (rem (fx- need run)))
-                  (cond
-                    ((fx= b1 0) (entropy-bytes-at-least? data (fx+ stop 2) n (fx- rem 1)))
-                    ((and (fx>= b1 208) (fx<= b1 215)) (entropy-bytes-at-least? data (fx+ stop 2) n rem))
-                    ((fx= b1 255)
-                     (let ((mp (ent-skip-ff data (fx+ stop 2) n)))
-                       (if (and (fx>= (car mp) 208) (fx<= (car mp) 215))
-                         (entropy-bytes-at-least? data (cdr mp) n rem)
-                         nil)))
-                    (t nil)))))))))
-
-  ;; Refills dry-run bit buffer (pos, bb, bc, mk) until bc >= 16 or marker/EOF.
-  (def- dry-refill ((data str) (n i64) (pos i64) (bb i64) (bc i64) (mk i64)) -> (values i64 i64 i64 i64)
-    (if (or (fx>= bc 16) (not (fx= mk 0)) (fx>= pos n))
-      (values pos bb bc mk)
-      (let ((b (byte data pos)))
-        (cond
-          ((not (fx= b 255)) (dry-refill data n (fx+ pos 1) (fxor (fxshl bb 8) b) (fx+ bc 8) 0))
-          ((fx>= (fx+ pos 1) n) (values (fx+ pos 1) bb bc -1))
-          (t (let ((b1 (byte data (fx+ pos 1))))
-               (cond
-                 ((fx= b1 0) (dry-refill data n (fx+ pos 2) (fxor (fxshl bb 8) 255) (fx+ bc 8) 0))
-                 ((fx= b1 255)
-                  (let ((mp (ent-skip-ff data (fx+ pos 2) n)))
-                    (values (cdr mp) bb bc (car mp))))
-                 (t (values (fx+ pos 2) bb bc b1)))))))))
-
-  ;; Slow 1..16-bit Huffman symbol decode for zero-alloc progressive AC dry-run.
-  (def- dry-huff-slow ((data str) (n i64) (tab i64-vec) (l i64) (cd i64)
-                       (pos i64) (bb i64) (bc i64) (mk i64)) -> (values i64 i64 i64 i64 i64)
-    (if (fx> l 16)
-      (values -2 pos bb bc mk)
-      (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-            (if (fx< bc 1) (dry-refill data n pos bb bc mk) (values pos bb bc mk))
-        (if (fx< c1 1)
-          (values -1 p1 b1 c1 m1)
-          (let* ((c2 (fx- c1 1))
-                 (cd1 (fxor (fxshl cd 1) (fxand (fxshr b1 c2) 1)))
-                 (lim (i64-vec-ref tab (fx+ 1024 (fx- l 1)))))
-            (if (and (fx>= lim 0) (fx< cd1 lim))
-              (values (i64-vec-ref tab (fx+ 1056 (fx+ (i64-vec-ref tab (fx+ 1040 (fx- l 1))) cd1))) p1 b1 c2 m1)
-              (dry-huff-slow data n tab (fx+ l 1) cd1 p1 b1 c2 m1)))))))
-
-  ;; Decodes one AC Huffman symbol for zero-alloc progressive AC dry-run.
-  (def- dry-huff ((data str) (n i64) (tab i64-vec)
-                  (pos i64) (bb i64) (bc i64) (mk i64)) -> (values i64 i64 i64 i64 i64)
-    (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-          (if (fx< bc 10) (dry-refill data n pos bb bc mk) (values pos bb bc mk))
-      (if (fx>= c1 10)
-        (let ((e (i64-vec-ref tab (fxand (fxshr b1 (fx- c1 10)) 1023))))
-          (if (fx> e 0) (values (fxshr e 5) p1 b1 (fx- c1 (fxand e 31)) m1)
-            (dry-huff-slow data n tab 1 0 p1 b1 c1 m1)))
-        (dry-huff-slow data n tab 1 0 p1 b1 c1 m1))))
-
-  ;; Reads k unsigned bits (0..14) for zero-alloc progressive AC dry-run; returns (-1 ...) on EOF/marker.
-  (def- dry-bits ((data str) (n i64) (k i64) (pos i64) (bb i64) (bc i64) (mk i64)) -> (values i64 i64 i64 i64 i64)
-    (if (fx= k 0)
-      (values 0 pos bb bc mk)
-      (bind ((p1 i64) (b1 i64) (c1 i64) (m1 i64))
-            (if (fx< bc k) (dry-refill data n pos bb bc mk) (values pos bb bc mk))
-        (if (fx< c1 k)
-          (values -1 p1 b1 c1 m1)
-          (let ((c2 (fx- c1 k)))
-            (values (fxand (fxshr b1 c2) (fx- (fxshl 1 k) 1)) p1 b1 c2 m1))))))
-
-  ;; Scans forward in data[p..n) for the next non-stuffed JPEG marker (libjpeg-tolerant DRI parity with jpeg_scan).
-  (def- dry-find-rst ((data str) (p i64) (n i64)) -> (values i64 i64)
-    (let ((ff (bytes-find-byte data p 255)))
-      (if (or (fx< ff 0) (fx>= ff n))
-        (values -1 n)
-        (let ((mp (ent-skip-ff data (fx+ ff 1) n)))
-          (if (fx= (car mp) 0)
-            (dry-find-rst data (cdr mp) n)
-            (values (car mp) (cdr mp)))))))
-
-  ;; Consumes one expected RST marker (0xD0..0xD7) during zero-alloc progressive AC dry-run.
-  (def- dry-consume-rst ((data str) (n i64) (pos i64) (mk i64) (exp-rst i64)) -> (values bool i64)
-    (let ((want (fx+ 208 exp-rst)))
-      (if (not (fx= mk 0))
-        (values (fx= mk want) pos)
-        (bind ((m1 i64) (p1 i64)) (dry-find-rst data pos n)
-          (values (fx= m1 want) p1)))))
-
-  ;; Zero-allocation progressive AC (Ah=0) bitstream dry-run validating all tot-blks before allocating huge planes.
-  (def- prog-ac-dry-loop ((data str) (n i64) (tab i64-vec) (ss i64) (se i64) (dri i64)
-                          (blk i64) (tot-blks i64) (k i64) (eobrun i64) (rst-rem i64) (exp-rst i64)
-                          (pos i64) (bb i64) (bc i64) (mk i64)) -> bool
-    (cond
-      ((fx>= blk tot-blks) t)
-      ((and (fx> dri 0) (fx= rst-rem 0))
-       (bind ((ok bool) (p2 i64)) (dry-consume-rst data n pos mk exp-rst)
-         (if (not ok) nil
-           (prog-ac-dry-loop data n tab ss se dri blk tot-blks ss 0 dri (fxand (fx+ exp-rst 1) 7) p2 0 0 0))))
-      ((fx> eobrun 0)
-       (let* ((rem-blk (fx- tot-blks blk))
-              (lim1 (if (fx> dri 0) (if (fx< rst-rem rem-blk) rst-rem rem-blk) rem-blk))
-              (take (if (fx< eobrun lim1) eobrun lim1)))
-         (prog-ac-dry-loop data n tab ss se dri (fx+ blk take) tot-blks ss (fx- eobrun take)
-                           (if (fx> dri 0) (fx- rst-rem take) 0) exp-rst pos bb bc mk)))
-      ((fx> k se)
-       (prog-ac-dry-loop data n tab ss se dri (fx+ blk 1) tot-blks ss 0
-                         (if (fx> dri 0) (fx- rst-rem 1) 0) exp-rst pos bb bc mk))
-      (t (bind ((rs i64) (p1 i64) (b1 i64) (c1 i64) (m1 i64)) (dry-huff data n tab pos bb bc mk)
-           (if (fx< rs 0)
-             nil
-             (let ((r (fxshr rs 4)) (sz (fxand rs 15)))
-               (cond
-                 ((fx= sz 0)
-                  (cond
-                    ((fx= r 15)
-                     (if (not (mg/jpeg-ac-step-ok k 16 se t)) nil
-                       (prog-ac-dry-loop data n tab ss se dri blk tot-blks (fx+ k 16) 0 rst-rem exp-rst p1 b1 c1 m1)))
-                    (t (bind ((ex i64) (p2 i64) (b2 i64) (c2 i64) (m2 i64)) (dry-bits data n r p1 b1 c1 m1)
-                         (if (fx< ex 0) nil
-                           (let ((run (fx- (fx+ (fxshl 1 r) ex) 1)))
-                             (prog-ac-dry-loop data n tab ss se dri (fx+ blk 1) tot-blks ss run
-                                               (if (fx> dri 0) (fx- rst-rem 1) 0) exp-rst p2 b2 c2 m2)))))))
-                 ((or (fx> sz 11) (not (mg/jpeg-ac-step-ok k r se nil))) nil)
-                 (t (bind ((ex i64) (p2 i64) (b2 i64) (c2 i64) (m2 i64)) (dry-bits data n sz p1 b1 c1 m1)
-                      (if (fx< ex 0) nil
-                        (prog-ac-dry-loop data n tab ss se dri blk tot-blks (fx+ (fx+ k r) 1) 0 rst-rem exp-rst p2 b2 c2 m2)))))))))))
-
-  ;; True iff trailing entropy bytes can mathematically encode tot-blks blocks for this SOS scan before plane allocation.
-  (def- scan-min-bytes-ok? ((data str) (end i64) (n i64) (st JpegSt) (sc-ta i64-vec)
-                            (prog bool) (ss i64) (se i64) (ah i64) (tot-blks i64)) -> bool
-    (let ((rem (fx- n end)))
-      (cond
-        ((fx<= rem 0) nil)
-        ((not prog) (fx>= rem (fxshr (fx+ tot-blks 3) 2)))
-        ((fx= ss 0) (fx>= rem (fxshr (fx+ tot-blks 7) 3)))
-        ((fx>= rem (fxshr (fx+ tot-blks 7) 3)) t)
-        (t (let ((ac (vec-ref (jpegst-ac-tabs st) (i64-vec-ref sc-ta 0))))
-             (bind ((brun i64) (bbits i64)) (ac-tab-best ac 1 0 0 1)
-               (if (fx<= brun 0)
-                 nil
-                 (let* ((need-bits (fx/ (fx+ (fx* tot-blks bbits) (fx- brun 1)) brun))
-                        (need-bytes (fxshr (fx+ need-bits 7) 3)))
-                   (and (fx>= rem need-bytes)
-                        (entropy-bytes-at-least? data end n need-bytes)
-                        (or (fx< tot-blks 16384)
-                            (not (fx= ah 0))
-                            (prog-ac-dry-loop data n ac ss se (jpegst-dri st) 0 tot-blks ss 0
-                                              (jpegst-dri st) 0 end 0 0 0)))))))))))
-
   ;; Constructs jscan/ScanCtx from validated JpegSt and SosComps (isolated from handle-sos-ex error arms).
   (def- build-scan-ctx ((data str) (n i64) (end i64) (rw1 i64) (st-p JpegSt) (ns i64)
                         (sc3 SosComps) (ss i64) (se i64) (ah i64) (al i64)) -> jscan/ScanCtx
@@ -909,7 +737,7 @@
       (jpegst-mcu-cols st-p) (jpegst-mcu-rows st-p) (jpegst-dri st-p)
       ss se ah al (jpegst-qts st-p) (jpegst-dc-tabs st-p) (jpegst-ac-tabs st-p)))
 
-  ;; Parses SOS header, validates P13 jpeg-scan-spec-ok + progressive state (M7) and latches DQT (L2), returning SosParsed. When dc8-skip is true (1/8 progressive R5 AC on DC-only comp), scan-cost is 0 and scan-min-bytes-ok? is skipped.
+  ;; Parses SOS header, validates P13 jpeg-scan-spec-ok + progressive state (M7) and latches DQT (L2), returning SosParsed. When dc8-skip is true (1/8 progressive R5 AC on DC-only comp), scan-cost is 0 and scan-min-bytes-ok? is skipped. A rem-work of -2 leaves both to index-scan.
   (def- handle-sos-ex ((data str) (n i64) (off i64) (end i64) (st JpegSt) (rem-work i64)
                        (dc8-skip bool)) -> (res/Result SosParsed str)
     (cond
@@ -941,8 +769,9 @@
                            (cond
                              ((and (fx>= rem-work 0) (fx< rem-work scan-cost))
                               (jerr "jpeg: work budget exceeded"))
-                             ((and (not skip-ac)
-                                   (not (scan-min-bytes-ok? data end n st (soscomps-ta sc3) prog ss se ah (fxshr scan-cost 6))))
+                             ((and (not skip-ac) (not (fx= rem-work -2))
+                                   (not (jscan/scan-min-bytes-ok? data end n (vec-ref (jpegst-ac-tabs st) (i64-vec-ref (soscomps-ta sc3) 0)) (jpegst-dri st) prog ss se ah
+                                                                  (fxshr scan-cost 6))))
                               (jerr "jpeg: truncated entropy-coded scan"))
                              (t (let ((rw1 (if (fx>= rem-work 0) (fx- rem-work scan-cost) rem-work))
                                       (bits-res (if prog
@@ -997,13 +826,15 @@
   ;; Validates a post-scan DQT (219), DHT (196), or DRI (221) segment identically to marker-loop under rem-work.
   (def jpeg-check-table-seg ((mk i64) (data str) (off i64) (end i64) (rw i64)) -> (res/Result i64 str)
     (cond
+      ;; An empty DQT or DHT is legal and needs no decoder state.
+      ((and (fx>= off end) (not (fx= mk 221))) (res/Ok rw))
       ((fx= mk 221) (if (fx= (fx- end off) 2) (res/Ok rw) (jerr "jpeg: invalid DRI segment length")))
       ((fx= mk 219) (match (parse-dqt data off end (init-st)) ((res/Err e) (jerr e)) ((res/Ok _) (res/Ok rw))))
       ((fx= mk 196) (match (parse-dht data off end (init-st) rw) ((res/Err e) (jerr e)) ((res/Ok pr) (res/Ok (cdr pr)))))
       (t (res/Ok rw))))
 
   ;; Finalizes decoded progressive coefficients or baseline planes into ProgLoopOut.
-  (def- finish-eoi ((st JpegSt) (rw0 i64) (c0 !i32-vec) (c1 !i32-vec)
+  (def- finish-eoi ((st JpegSt) (rw0 i64) (stop i64) (c0 !i32-vec) (c1 !i32-vec)
                     (c2 !i32-vec) (c3 !i32-vec)) -> (res/Result ProgLoopOut str)
     (res/Ok (make-progloopout
               (if (st-prog st)
@@ -1013,9 +844,21 @@
                             (vec (finalize-base-plane st 0 c0) (finalize-base-plane st 1 c1)
                                  (finalize-base-plane st 2 c2) (finalize-base-plane st 3 c3))
                             (jpegst-coefs st) (jpegst-coef-bits st)))
-              rw0 (u8-vec-make 0 0))))
+              rw0 (u8-vec-make 0 0) stop)))
 
-  ;; Strictly self-tail-recursive marker scanner (O(1) stack on --wasm-no-tail-call); charges bytes when rw >= 0. mode: 0 = strict header (0xFF 0x00 -> -2), 1 = pre-scan marker-loop, 2 = after-scan.
+  ;; Flat work for dispatching a marker in addition to reading its bytes.
+  ;; At 512 Mi work, this bounds even a single walk over a long run of small segments.
+  (def jpeg-marker-work () -> i64 256)
+
+  ;; Charges one dispatched marker. A negative rw denotes an unbudgeted walk.
+  (def- charge-marker ((mk i64) (pos i64) (rw i64)) -> (values i64 i64 i64)
+    (cond
+      ((fx< rw 0) (values mk pos rw))
+      ((fx< rw (jpeg-marker-work)) (values -3 pos 0))
+      (t (values mk pos (fx- rw (jpeg-marker-work))))))
+
+  ;; Tail-recursive marker scanner. Charges every scanned byte and each marker it dispatches
+  ;; when rw >= 0. Modes: 0 = strict header, 1 = pre-scan decode, 2 = after-scan.
   (def- next-marker-budget-loop ((data str) (n i64) (pos i64) (mode i64) (in-ff bool) (rw i64)) -> (values i64 i64 i64)
     (cond
       ((fx>= pos n) (values -1 pos rw))
@@ -1025,7 +868,7 @@
          (cond
            ((fx= b 255) (next-marker-budget-loop data n (fx+ pos 1) mode t rw1))
            ((fx= b 0) (if (fx= mode 0) (values -2 pos rw1) (next-marker-budget-loop data n (fx+ pos 1) 2 nil rw1)))
-           (t (values b (fx+ pos 1) rw1)))))
+           (t (charge-marker b (fx+ pos 1) rw1)))))
       ((fx= (byte data pos) 255)
        (next-marker-budget-loop data n (fx+ pos 1) mode t (if (fx>= rw 0) (fx- rw 1) rw)))
       ((fx= mode 2) (next-marker-budget-loop data n (fx+ pos 1) 2 nil (if (fx>= rw 0) (fx- rw 1) rw)))
@@ -1037,11 +880,29 @@
       (let ((used (fx- pos (if (fx> mk 0) (fx+ start 2) start))))
         (if (fx> used 0) (fx- rw used) rw))))
 
-  ;; Advances to the next JPEG marker under rw, charging 2 bytes for a pending marker or scanning via next-marker-budget-loop.
-  (def- marker-next ((data str) (n i64) (pos i64) (pending-mk i64) (after-scan bool) (rw i64)) -> (values i64 i64 i64)
-    (if (fx> pending-mk 0)
-      (if (fx>= rw 0) (if (fx< rw 2) (values -3 pos 0) (values pending-mk pos (fx- rw 2))) (values pending-mk pos rw))
-      (next-marker-budget-loop data n pos (if after-scan 2 1) nil rw)))
+  ;; Passes complete empty DHT, DQT, APPn, and COM segments up to the input or work boundary.
+  (def- empty-segs-end ((data str) (pos i64) (end i64)) -> i64
+    (if (fx> (fx+ pos 4) end) pos
+      (let ((h (bytes-u32-at data pos)))
+        ;; The little-endian header is 0x0200mmff, with APPn in 0xe0..0xef.
+        (if (or (fx= h 33604863) (fx= h 33610751) (fx= (fxand h 4294963455) 33612031) (fx= h 33619711))
+          (empty-segs-end data (fx+ pos 4) end)
+          pos))))
+
+  ;; Once the EXIF counter saturates, skip empty segments in one walk and debit every skipped byte.
+  (def- pre-sos-marker ((data str) (n i64) (pos i64) (st JpegSt) (mode i64) (rw i64)) -> (values i64 i64 i64)
+    (let ((p (if (fx> (jpegst-pre-sos-segs st) 256) (empty-segs-end data pos (jcol/prog-budget-end n pos rw)) pos)))
+      (next-marker-budget-loop data n p mode nil (if (fx>= rw 0) (fx- rw (fx- p pos)) rw))))
+
+  ;; Advances to the next JPEG marker under rw, charging the 2 bytes and dispatch of a pending marker.
+  (def- marker-next ((data str) (n i64) (pos i64) (pending-mk i64) (st JpegSt) (rw i64)) -> (values i64 i64 i64)
+    (cond
+      ((fx> pending-mk 0)
+       (if (and (fx>= rw 0) (fx< rw 2)) (values -3 pos 0)
+         (charge-marker pending-mk pos (if (fx>= rw 0) (fx- rw 2) rw))))
+      ((fx> (jpegst-scan-count st) 0)
+       (next-marker-budget-loop data n pos 2 nil rw))
+      (t (pre-sos-marker data n pos st 1 rw))))
 
   ;; Returns the exact diagnostic for duplicate SOI or unsupported/reserved SOF markers, or "" when allowed.
   (def- marker-bad-err ((mk i64)) -> str
@@ -1076,9 +937,10 @@
       ((fx= mk 221)
        (if (not (fx= (fx- end off) 2))
          (jerr "jpeg: invalid DRI segment length")
-         (res/Ok (cons (st-set-meta st0 (jpegst-bits st0) (be16 data off)
-                                    (jpegst-pre-sos-segs st0) (jpegst-scan-count st0))
-                       rw1))))
+         (let ((dri (be16 data off)))
+           (res/Ok (cons (if (fx= dri (jpegst-dri st0)) st0
+                           (st-set-meta st0 (jpegst-bits st0) dri (jpegst-pre-sos-segs st0) (jpegst-scan-count st0)))
+                         rw1)))))
       ((and (fx>= mk 224) (fx<= mk 239))
        (res/Ok (cons (if (fx= (jpegst-scan-count st0) 0) (parse-app mk data off end st0) st0) rw1)))
       (t (res/Ok (cons st0 rw1)))))
@@ -1121,7 +983,7 @@
         (let ((rem (if seg-ok (fx- n p1) 0)))
           (if (and seg-ok (fx>= rw0 0) (fx< rw0 rem))
             (jerr "jpeg: work budget exceeded")
-            (finish-eoi st (if (and seg-ok (fx>= rw0 0)) (fx- rw0 rem) rw0) c0 c1 c2 c3)))
+            (finish-eoi st (if (and seg-ok (fx>= rw0 0)) (fx- rw0 rem) rw0) (if (fx= kind 2) 0 1) c0 c1 c2 c3)))
         (jerr
           (cond
             ((fx= kind 0)
@@ -1133,11 +995,11 @@
             ((fx= kind 4) "jpeg: truncated marker segment length")
             (t "jpeg: invalid or truncated marker segment"))))))
 
-  ;; Processes JPEG markers sequentially until EOI (0xD9), keeping working buffers c0..c3 affine and lazy (zero SOF alloc). flags bit 0 = prog-only (SOF2 required); bit 1 = allow-missing-eoi (opt-in lenient trailer after all MCUs decode).
+  ;; Processes JPEG markers sequentially until EOI (0xD9), keeping working buffers c0..c3 affine and lazy (zero SOF alloc). flags bit 0 = prog-only (SOF2 required); bit 1 = allow-missing-eoi (opt-in lenient trailer after all MCUs decode); bit 2 = list scans, decode nothing; bit 3 = 1/8 index without unused AC.
   (def- marker-loop ((data str) (n i64) (pos i64) (pending-mk i64) (st JpegSt) (lim img/ImageLimits)
                      (flags i64) (rem-work i64)
                      (c0 !i32-vec) (c1 !i32-vec) (c2 !i32-vec) (c3 !i32-vec)) -> (res/Result ProgLoopOut str)
-    (bind ((mk i64) (p1 i64) (rw0 i64)) (marker-next data n pos pending-mk (fx> (jpegst-scan-count st) 0) rem-work)
+    (bind ((mk i64) (p1 i64) (rw0 i64)) (marker-next data n pos pending-mk st rem-work)
       (let ((prog-only (not (fx= (fxand flags 1) 0)))
             (lenient (not (fx= (fxand flags 2) 0)))
             (berr (marker-bad-err mk)))
@@ -1167,23 +1029,34 @@
                         ((fx= mk 194)
                          (match (if prog-only
                                   (parse-sof-region-scaled data off end t st0 (img/imagelimits-max-width lim)
-                                                           (img/imagelimits-max-height lim) (img/imagelimits-max-bytes lim))
+                                                           (img/imagelimits-max-height lim) (if (fx>= flags 4) -1 (img/imagelimits-max-bytes lim)))
                                   (parse-sof data off end t st0 lim))
                            ((res/Err e) (jerr e))
                            ((res/Ok st1)
-                            (if (and (not prog-only) (fx< rw1 0) (prog-r5-eligible? st1 1))
-                              (match (prog-r5-start data n end st1 lim 1 rw1)
-                                ((res/Ok r) (res/Ok r))
-                                ((res/Err _) (marker-loop data n end 0 st1 lim flags rw1 c0 c1 c2 c3)))
-                              (marker-loop data n end 0 st1 lim flags rw1 c0 c1 c2 c3)))))
+                            (match (if (and (not prog-only) (fx< rw1 0) (prog-r5-eligible? st1 1)) (prog-r5-start data n end st1 lim 1 rw1) (jerr ""))
+                              ((res/Ok r) :when (fx> (u8-vec-len (progloopout-rgb-fast r)) 0) (res/Ok r))
+                              (_ (marker-loop data n end 0 st1 lim flags rw1 c0 c1 c2 c3))))))
                         ((fx= mk 218)
-                         (match (handle-sos data n off end st0 rw1)
+                         ;; An index prices and checks the entropy bytes of a scan itself.
+                         (match (if (fx>= flags 4) (handle-sos-ex data n off end st0 -2 (fx>= flags 8)) (handle-sos data n off end st0 rw1))
                            ((res/Err e) (jerr e))
                            ((res/Ok sp)
                             (let* ((st-p (sosparsed-st sp)) (rw2 (sosparsed-rem-work sp)) (ctx (sosparsed-ctx sp))
                                    (first (fx= (jpegst-scan-count st-p) 0)) (prog (st-prog st-p))
                                    (st1 (inc-scan-count st-p)))
                               (cond
+                                ((fx>= flags 4)
+                                 (let ((keep (not (and (fx>= flags 8) (fx> (sosparsed-ss sp) 0) (prog-dc-only? st1 (sosparsed-ci0 sp))))) (scans (jpegst-scans st1)))
+                                   (bind ((p2 i64) (rw3 i64)) (jscan/index-scan ctx n end keep rw1)
+                                     (cond
+                                       ((fx= p2 -3) (jerr "jpeg: work budget exceeded"))
+                                       ((fx= p2 -2) (jerr "jpeg: truncated entropy-coded scan"))
+                                       ((fx= p2 -1) (finish-eoi st1 rw3 3 c0 c1 c2 c3))
+                                       ((not keep) (marker-loop data n p2 0 st1 lim flags rw3 c0 c1 c2 c3))
+                                       (t (let ((rs (jscan/keep-scan end (fx- rw1 rw3) ctx scans)))
+                                            ;; Up to eight tables of the walk itself, 149760 bytes, stay alive beside those of the scans.
+                                            (if (fx> (fx+ (jscan/rowscan-held rs) 149760) (img/imagelimits-max-bytes lim)) (finish-eoi st1 rw3 2 c0 c1 c2 c3)
+                                              (marker-loop data n p2 0 (st-add-scan st1 rs) lim flags rw3 c0 c1 c2 c3))))))))
                                 ((and (not prog) (fx> (jscan/scanctx-ns ctx) 1))
                                  (match (run-base-multi data n end st1 lim rw2 ctx c0 c1 c2 c3)
                                    ((res/Err e) (jerr e))
@@ -1314,7 +1187,7 @@
 
   ;; Only effective 1x1 IDCT components discard AC: 4:2:0 chroma still requires mode-7 coefficients.
   (defmacro prog-dc-only? (st ci)
-    `(fx= (i64-vec-ref (jpegst-comp-h ,st) ,ci) (jpegst-max-h ,st)))
+    `(or (fx= (i64-vec-ref (jpegst-comp-h ,st) ,ci) (jpegst-max-h ,st)) (fx= (i64-vec-ref (jpegst-comp-v ,st) ,ci) (jpegst-max-v ,st))))
 
   ;; Reads LE 64-bit integer from borrowed &u8-vec v at byte offset o.
   (def- get-i64-jpg ((v &u8-vec) (o i64)) -> i64
@@ -1404,7 +1277,7 @@
         (jerr "jpeg: work budget exceeded")
         (let ((eq (i64-vec-make 0 0)) (rw-out (if (fx>= rw0 0) (fx- rw0 idct-cost) -1)))
           (match (resolve-prog-qts st 0 (vec eq eq eq eq))
-            ((res/Err _) (jerr ""))
+            ((res/Err _) (r5-stop st rw-out))
             ((res/Ok qts)
              (let* ((p0 (freeze-u8-jpg (prog-r5-plane u0 st 0 eff-s)))
                     (p1v (freeze-u8-jpg (prog-r5-plane u1 st 1 eff-s)))
@@ -1417,36 +1290,38 @@
                             (jcol/prog-render-420-r5 w h p0 p1v p2 q0 q1 q2 bw0 bh0 bw1 bh1))
                            (t (jcol/prog-render-420-scaled-r5 w h eff-s (img/imagelimits-max-bytes lim)
                                                               p0 p1v p2 q0 q1 q2 bw0 bh0 bw1 bh1)))))
-               (if (fx= (u8-vec-len rgb) 0) (jerr "") (res/Ok (make-progloopout st rw-out rgb))))))))))
+               (res/Ok (make-progloopout st rw-out rgb 0)))))))))
 
   ;; Budgeted tail marker loop retains 2-byte DC-only or 128-byte full planes according to effective component IDCT.
   (def- prog-r5-loop ((data str) (n i64) (pos i64) (pending-mk i64) (st JpegSt) (lim img/ImageLimits)
                       (eff-s i64) (rw i64) (u0 !u8-vec) (u1 !u8-vec) (u2 !u8-vec)) -> (res/Result ProgLoopOut str)
-    (bind ((mk i64) (p1 i64) (rw0 i64)) (marker-next data n pos pending-mk (fx> (jpegst-scan-count st) 0) rw)
+    (bind ((mk i64) (p1 i64) (rw0 i64)) (marker-next data n pos pending-mk st rw)
       (cond
         ((fx= mk -3) (jerr "jpeg: work budget exceeded"))
         ((or (fx< mk 0) (fx= mk 217))
-         (if (or (fx= (jpegst-scan-count st) 0) (not (fx= mk 217))) (jerr "") (prog-r5-finish-eoi st lim eff-s rw0 u0 u1 u2)))
-        ((fx> (len (marker-bad-err mk)) 0) (jerr ""))
+         (if (or (fx= (jpegst-scan-count st) 0) (not (fx= mk 217))) (r5-stop st rw0) (prog-r5-finish-eoi st lim eff-s rw0 u0 u1 u2)))
+        ((fx> (len (marker-bad-err mk)) 0) (r5-stop st rw0))
         ((or (and (fx>= mk 208) (fx<= mk 215)) (fx= mk 1)) (prog-r5-loop data n p1 0 st lim eff-s rw0 u0 u1 u2))
         (t
          (bind ((se i64) (off i64) (end i64) (rw1 i64)) (read-seg-hdr data n p1 rw0 t)
            (cond
              ((fx= se 3) (jerr "jpeg: work budget exceeded"))
-             ((not (fx= se 0)) (jerr ""))
+             ((not (fx= se 0)) (r5-stop st rw0))
              (t
               (let ((st0 (if (and (fx= (jpegst-scan-count st) 0) (not (fx= mk 218))) (inc-pre-sos st) st)))
                 (cond
-                  ((or (fx= mk 192) (fx= mk 193) (fx= mk 194)) (jerr ""))
+                  ((or (fx= mk 192) (fx= mk 193) (fx= mk 194)) (r5-stop st rw1))
                   ((fx= mk 218)
-                   (if (fx>= end n) (jerr "")
+                   (if (fx>= end n) (r5-stop st rw1)
                      (match (handle-sos-ex data n off end st0 rw1 (fx= eff-s 8))
-                       ((res/Err e) (r5-fail e))
+                       ((res/Err e) (r5-fail st rw1 e))
                        ((res/Ok sp)
                         (let* ((st-p (sosparsed-st sp)) (rw2 (sosparsed-rem-work sp)) (ctx (sosparsed-ctx sp))
                                (st1 (inc-scan-count st-p))
                                (ss (sosparsed-ss sp)) (ah (sosparsed-ah sp)) (al (sosparsed-al sp))
-                               (ci0 (sosparsed-ci0 sp)))
+                               (ci0 (sosparsed-ci0 sp))
+                               ;; A failed entropy decode without a work counter is charged to EOF.
+                               (rwf (if (fx> rw2 (fx- n end)) (fx- rw2 (fx- n end)) 0)))
                           (cond
                             ((fx= ss 0)
                              (let* ((bw (jpegst-comp-bw st0)) (bh (jpegst-comp-bh st0))
@@ -1464,14 +1339,14 @@
                                             ((v1 !u8-vec) (jcol/prog-dc-scatter-r5! (prog-r5-plane u1 st0 1 eff-s) dcb off1 n1 ref))
                                             ((v2 !u8-vec) (jcol/prog-dc-scatter-r5! (prog-r5-plane u2 st0 2 eff-s) dcb off2 n2 ref)))
                                        (prog-r5-loop data n pn 0 st1 lim eff-s (debit-scan-work rw2 end pn 0) v0 v1 v2))
-                                     (jerr "")))
+                                     (r5-stop st rwf)))
                                  (let* ((si0 (jscan/scanctx-sc-idx ctx)) (ns0 (jscan/scanctx-ns ctx))
                                         (d0 (if (comp-in-scan? si0 ns0 0 0) n0 0))
                                         (d1 (if (comp-in-scan? si0 ns0 1 0) n1 0))
                                         (d2 (if (comp-in-scan? si0 ns0 2 0) n2 0)))
                                    (match (jscan/decode-prog-dc-flat ctx end
                                             (i32-vec-make d0 0) (i32-vec-make d1 0) (i32-vec-make d2 0) (i32-vec-make 0 0))
-                                     ((res/Err e) (r5-fail e))
+                                     ((res/Err e) (r5-fail st rwf e))
                                      ((res/Ok r)
                                       (let* ((dcs (jscan/progdcout-coefs r))
                                              (p2 (jscan/progdcout-pos r)) (m2 (jscan/progdcout-marker r))
@@ -1483,7 +1358,7 @@
                              (bind ((p2 i64) (rw3 i64)) (jcol/prog-skip-ac-count data n end (jpegst-dri st0) rw2
                                  (fx* (i64-vec-ref (jpegst-comp-cbw st0) ci0) (i64-vec-ref (jpegst-comp-cbh st0) ci0)))
                                (cond ((fx= p2 -3) (jerr "jpeg: work budget exceeded"))
-                                     ((fx< p2 0) (jerr ""))
+                                     ((fx< p2 0) (r5-stop st rw3))
                                      (t (prog-r5-loop data n p2 0 st1 lim eff-s rw3 u0 u1 u2)))))
                             (t
                              (let* (((v0 !u8-vec) (prog-r5-ac-slot! ctx n end st0 0 ci0 eff-s u0))
@@ -1491,16 +1366,16 @@
                                     ((v2 !u8-vec) (prog-r5-ac-slot! ctx n end st0 2 ci0 eff-s u2)))
                                (bind ((sv i64) (pn i64)) (prog-r5-ac-status ci0 v0 v1 v2)
                                  (if (not (fx= sv 1))
-                                   (jerr (if (fx= sv 5) "jpeg: work budget exceeded" ""))
+                                   (if (fx= sv 5) (jerr "jpeg: work budget exceeded") (r5-stop st rwf))
                                    (prog-r5-loop data n pn 0 st1 lim eff-s (debit-scan-work rw2 end pn 0) v0 v1 v2)))))))))))
                   (t (match (step-common-seg mk data off end st0 rw1)
-                       ((res/Err e) (r5-fail e))
+                       ((res/Err e) (r5-fail st rw1 e))
                        ((res/Ok pr)
                         (let ((st1 (car pr)))
                           (if (or (and (fx= eff-s 8) (fx> (jpegst-dri st1) 0) (not (fx= (jpegst-max-h st1) 1)))
                                   (and (fx>= mk 224) (fx<= mk 239) (fx= (jpegst-scan-count st0) 0)
                                        (not (prog-r5-eligible? st1 eff-s))))
-                            (jerr "")
+                            (r5-stop st1 (cdr pr))
                             (prog-r5-loop data n end 0 st1 lim eff-s (cdr pr) u0 u1 u2)))))))))))))))
 
   ;; Enters prog-r5-loop right after SOF2 with empty planes (coefficient planes allocate lazily on the first valid SOS).
@@ -1544,10 +1419,6 @@
                   ((res/Ok _) (res/Ok (if apply? (img/image-apply-orientation im0 ori) im0))))))))))))
 
   ;; Bounded streaming header parser (no full-frame raster admission)
-
-  ;; Reads the next header marker starting at pos while charging every scanned byte against rem-work.
-  (defmacro hdr-next-marker (data n pos rem-work)
-    `(next-marker-budget-loop ,data ,n ,pos 0 nil ,rem-work))
 
   ;; Parses DHT tables in [pos .. end), charging 2336 + seg-len per table definition and capping total tables at 64.
   (def- hdr-parse-dht ((data str) (pos i64) (end i64) (seg-len i64) (st JpegSt)
@@ -1605,7 +1476,7 @@
   ;; Walks pre-SOS JPEG markers with bounded byte/DHT work and zero full-frame raster allocation.
   (def- hdr-marker-loop ((data str) (n i64) (pos i64) (st JpegSt) (max-w i64) (max-h i64)
                          (rem-work i64) (dht-cnt i64)) -> (res/Result (pair JpegHeader i64) str)
-    (bind ((mk i64) (p1 i64) (rw1 i64)) (hdr-next-marker data n pos rem-work)
+    (bind ((mk i64) (p1 i64) (rw1 i64)) (next-marker-budget-loop data n pos 0 nil rem-work)
       (let ((berr (marker-bad-err mk)))
         (cond
           ((fx= mk -3) (jerr "jpeg: work budget exceeded"))
@@ -1637,7 +1508,8 @@
                              ((res/Err e) (jerr e))
                              ((res/Ok pr) (hdr-marker-loop data n end (car pr) max-w max-h (cdr pr) dht-cnt))))))))))))))
 
-  ;; Parses baseline/sequential JPEG headers up to the first SOS without full-frame raster admission. Pre-admits 393,216 B table scratch before DHT allocation and charges every scanned byte + 2336+seg-len per DHT.
+  ;; Parses a baseline/sequential header through SOS without full-frame raster admission.
+  ;; Reserves 393,216 B of table scratch and charges bytes, marker dispatch and DHT construction.
   (def jpeg-parse-header ((data str) (max-w i64) (max-h i64) (max-work-bytes i64)
                           (max-work i64)) -> (res/Result (pair JpegHeader i64) str)
     (cond
@@ -1756,7 +1628,7 @@
   ;; Walks pre-SOS JPEG markers under rem-work to extract SOF geometry, allowlist eligibility, and EXIF orientation.
   (def- probe-sof-layout-loop ((data str) (n i64) (pos i64) (st JpegSt) (max-w i64) (max-h i64)
                                (rem-work i64)) -> (res/Result (pair JpegSofLayout i64) str)
-    (bind ((mk i64) (p1 i64) (rw1 i64)) (hdr-next-marker data n pos rem-work)
+    (bind ((mk i64) (p1 i64) (rw1 i64)) (pre-sos-marker data n pos st 0 rem-work)
       (let ((berr (marker-bad-err mk)))
         (cond
           ((fx= mk -3) (jerr "jpeg: work budget exceeded"))
@@ -1780,7 +1652,7 @@
                     (res/Ok (cons (make-jpegsoflayout prog (jpegst-w st) (jpegst-h st) nf
                                                       (jpegst-max-h st) (jpegst-max-v st) hs vs
                                                       (jpegst-comp-bw st) (jpegst-comp-bh st)
-                                                      tot fast? (if (fx> ori 0) ori 1))
+                                                      tot fast? (if (fx> ori 0) ori 1) p1)
                                   rw1))))))))
           ((or (and (fx>= mk 208) (fx<= mk 215)) (fx= mk 1))
            (probe-sof-layout-loop data n p1 st max-w max-h rw1))
@@ -1802,23 +1674,23 @@
   ;; Pre-SOF2 header walk for jpeg-decode-prog-scaled-r5: enters prog-r5-start on SOF2 with compact 16-bit planes.
   (def- prog-scaled-r5-hdr ((data str) (n i64) (pos i64) (st JpegSt) (lim img/ImageLimits)
                             (eff-s i64) (rw i64)) -> (res/Result ProgLoopOut str)
-    (bind ((mk i64) (p1 i64) (rw1 i64)) (hdr-next-marker data n pos rw)
+    (bind ((mk i64) (p1 i64) (rw1 i64)) (pre-sos-marker data n pos st 0 rw)
       (cond
         ((fx= mk -3) (jerr "jpeg: work budget exceeded"))
-        ((or (fx< mk 0) (fx= mk 216) (fx= mk 217) (fx= mk 218)) (jerr ""))
+        ((or (fx< mk 0) (fx= mk 216) (fx= mk 217) (fx= mk 218)) (r5-stop st rw1))
         ((or (and (fx>= mk 208) (fx<= mk 215)) (fx= mk 1))
          (prog-scaled-r5-hdr data n p1 st lim eff-s rw1))
         (t (bind ((se i64) (off i64) (end i64) (rw2 i64)) (read-seg-hdr data n p1 rw1 t)
              (cond
                ((fx= se 3) (jerr "jpeg: work budget exceeded"))
-               ((not (fx= se 0)) (jerr ""))
+               ((not (fx= se 0)) (r5-stop st rw1))
                (t
                 (let ((st0 (inc-pre-sos st)))
                   (cond
                     ((fx= mk 194)
                      (match (parse-sof-region-scaled data off end t st0 (img/imagelimits-max-width lim)
                                                      (img/imagelimits-max-height lim) (if (fx= eff-s 8) -1 (img/imagelimits-max-bytes lim)))
-                       ((res/Err _) (jerr ""))
+                       ((res/Err _) (r5-stop st0 rw2))
                        ((res/Ok st1)
                         (let* ((w1 (jpegst-w st1)) (h1 (jpegst-h st1)) (nf1 (jpegst-ncomp st1))
                                (sw (jtg/jpeg-scaled-dim w1 eff-s))
@@ -1831,45 +1703,50 @@
                                           (jcol/prog-dc8-memory-ok? w1 h1 nf1 (jpegst-comp-bw st1) (jpegst-comp-bh st1)
                                                                     (jpegst-comp-h st1) (jpegst-max-h st1) (img/imagelimits-max-bytes lim))))
                                (prog-r5-start data n end st1 lim eff-s rw2)
-                               (jerr ""))))))))
+                               (r5-stop st1 rw2))))))))
                     ((or (fx= mk 192) (fx= mk 193) (fx> (len (marker-bad-err mk)) 0)
                          (and (fx= mk 221) (not (fx= eff-s 8))))
-                     (jerr ""))
+                     (r5-stop st0 rw2))
                     (t (match (step-common-seg mk data off end st0 rw2)
-                         ((res/Err e) (r5-fail e))
+                         ((res/Err e) (r5-fail st0 rw2 e))
                          ((res/Ok pr) (prog-scaled-r5-hdr data n end (car pr) lim eff-s (cdr pr))))))))))))))
 
-  ;; Exact scaled progressive decoder; at 1/8 discarded AC is checked for framing/restarts, not Huffman validity.
+  ;; Exact scaled progressive decoder with whole coefficient planes: the image, or none where another decoder must take over, and the work left.
+  ;; At 1/8 discarded AC is checked for framing/restarts, not Huffman validity.
+  (def jpeg-try-prog-scaled-r5 ((data str) (eff-s i64) (lim img/ImageLimits)
+                                (max-work i64)) -> (res/Result (pair (vec img/Image) i64) str)
+    (cond
+      ((or (not (or (fx= eff-s 2) (fx= eff-s 4) (fx= eff-s 8))) (fx< (img/imagelimits-max-bytes lim) 393216) (not (soi-ok? data)))
+       (res/Ok (cons (vec) max-work)))
+      ((fx< max-work 2) (jerr "jpeg: work budget exceeded"))
+      (t
+       (match (prog-scaled-r5-hdr data (len data) 2 (init-st) lim eff-s (fx- max-work 2))
+         ((res/Err e) (jerr e))
+         ((res/Ok out)
+          (let* ((st (progloopout-st out)) (rgb (progloopout-rgb-fast out)) (nf (jpegst-ncomp st)) (rw (progloopout-rem-work out)))
+            (if (fx= (u8-vec-len rgb) 0)
+              (res/Ok (cons (vec) rw))
+              (match (img/image-make-cs (jtg/jpeg-scaled-dim (jpegst-w st) eff-s) (jtg/jpeg-scaled-dim (jpegst-h st) eff-s) nf 8 (if (fx= nf 1) 'gray 'rgb) rgb)
+                ((res/Err _) (res/Ok (cons (vec) rw)))
+                ((res/Ok im) (res/Ok (cons (vec im) rw)))))))))))
+
+  ;; The same decoder for callers with no other: fails with "" where it would hand over.
   (def jpeg-decode-prog-scaled-r5 ((data str) (eff-s i64) (lim img/ImageLimits)
                                    (max-work i64)) -> (res/Result (pair img/Image i64) str)
-    (let ((mwb (img/imagelimits-max-bytes lim)))
-      (cond
-        ((or (not (or (fx= eff-s 2) (fx= eff-s 4) (fx= eff-s 8))) (fx< mwb 393216) (not (soi-ok? data)))
-         (jerr ""))
-        ((fx< max-work 2) (jerr "jpeg: work budget exceeded"))
-        (t
-         (match (prog-scaled-r5-hdr data (len data) 2 (init-st) lim eff-s (fx- max-work 2))
-           ((res/Err e) (jerr e))
-           ((res/Ok out)
-            (let* ((st (progloopout-st out)) (rgb (progloopout-rgb-fast out)) (nf (jpegst-ncomp st))
-                   (sw (jtg/jpeg-scaled-dim (jpegst-w st) eff-s))
-                   (sh (jtg/jpeg-scaled-dim (jpegst-h st) eff-s))
-                   (rw1 (progloopout-rem-work out)))
-              (if (fx= (u8-vec-len rgb) 0)
-                (jerr "")
-                (match (img/image-make-cs sw sh nf 8 (if (fx= nf 1) 'gray 'rgb) rgb)
-                  ((res/Err _) (jerr ""))
-                  ((res/Ok im) (res/Ok (cons im rw1))))))))))))
+    (match (jpeg-try-prog-scaled-r5 data eff-s lim max-work)
+      ((res/Err e) (jerr e))
+      ((res/Ok pr) (if (fx= (len (car pr)) 0) (jerr "") (res/Ok (cons (vec-ref (car pr) 0) (cdr pr)))))))
 
-  ;; Parses a progressive SOF2 JPEG through EOI (or lenient EOF/trailing marker when allow-missing-eoi is t).
-  (def jpeg-parse-prog-for-region-lenient ((data str) (max-w i64) (max-h i64) (mwb i64)
-                                           (max-work i64) (allow-missing-eoi bool)) -> (res/Result JpegProgParsed str)
+  ;; Walks a progressive SOF2 JPEG to its end under marker-loop flags. With bit 2 it lists the scans and holds their tables within mwb. An index that
+  ;; stops early (stop 2 or 3) has no quantizers, only the work left.
+  (def jpeg-index-prog ((data str) (max-w i64) (max-h i64) (mwb i64)
+                        (max-work i64) (flags i64)) -> (res/Result JpegProgParsed str)
     (cond
       ((fx< mwb 393216) (jerr "jpeg: progressive working memory budget exceeded"))
       ((fx< max-work 2) (jerr "jpeg: work budget exceeded"))
       ((not (soi-ok? data)) (jerr "jpeg: missing SOI signature"))
       (t (match (marker-loop data (len data) 2 0 (init-st) (img/image-limits-i64 max-w max-h 268435456 mwb)
-                             (if allow-missing-eoi 3 1) (fx- max-work 2)
+                             flags (fx- max-work 2)
                              (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0) (i32-vec-make 0 0))
            ((res/Err e) (jerr e))
            ((res/Ok tup)
@@ -1877,22 +1754,20 @@
                    (nf (jpegst-ncomp st)) (eq (i64-vec-make 0 0)))
               (if (not (or (fx= nf 1) (fx= nf 3)))
                 (jerr "jpeg: 4-component progressive JPEG unsupported in region mode")
-                (match (resolve-prog-qts st 0 (vec eq eq eq eq))
+                (match (if (fx>= (progloopout-stop tup) 2) (res/Ok (vec eq eq eq eq)) (resolve-prog-qts st 0 (vec eq eq eq eq)))
                   ((res/Err e) (jerr e))
                   ((res/Ok qts)
                    (res/Ok (make-jpegprogparsed (jpegst-w st) (jpegst-h st) nf (st-colorspace st)
                                                 (jpegst-coefs st) qts (jpegst-comp-bw st) (jpegst-comp-bh st)
                                                 (jpegst-comp-h st) (jpegst-comp-v st) (jpegst-max-h st) (jpegst-max-v st)
-                                                (build-geom st 0 (i64-vec-make 20 1)) rw)))))))))))
+                                                (build-geom st 0 (i64-vec-make 20 1)) rw (reverse (jpegst-scans st)) (progloopout-stop tup))))))))))))
 
   ;; Parses a progressive SOF2 JPEG strictly through EOI under (max-w, max-h, mwb, max-work) for bounded-RAM region rendering.
   (def jpeg-parse-prog-for-region ((data str) (max-w i64) (max-h i64) (mwb i64)
                                    (max-work i64)) -> (res/Result JpegProgParsed str)
-    (jpeg-parse-prog-for-region-lenient data max-w max-h mwb max-work nil))
+    (jpeg-index-prog data max-w max-h mwb max-work 1))
 
-  ;; ---------------------------------------------------------------------------
   ;; Parallel single-image (DRI 4:2:0) and wave-bounded batch JPEG decode (pmap-vec)
-  ;; ---------------------------------------------------------------------------
 
   ;; Attempts parallel Baseline 4:2:0 DRI R5 decode; returns (Err "") to fall back cleanly to sequential jpeg-decode-opts.
   (def- try-decode-dri-par ((data str) (opts JpegOpts) (threads i64)) -> (res/Result JpegDecoded str)

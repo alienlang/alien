@@ -13,11 +13,12 @@
   (import webp_vp8_enc :as vp8e)
   (import media_frame :as mf)
   (import media_tile :as mt)
-  (import jpeg_thumb.fixtures :only (check-all! check-errs! run-cases! for-vals! jpg-stream check unwrap-ok check-err
-                                     check-work-err check-err-sub check-img-dims check-frame-dims rep-byte bytes-of
-                                     rep-str img-sha256-hex inject-jpeg-exif fill-pattern! make-test-jpeg jpg-seg
-                                     jpg-dqt16 jpg-dht jpg-sof jpg-sos jpg-dri jpg-std-tables jpg-std-hdr
-                                     build-custom-sof-jpeg build-3scan-jpeg build-444-scans-jpeg))
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err check-work-err check-err-sub check-img-dims
+                                             check-frame-dims rep-byte rep-str bytes-of jpg-seg jpg-dqt16 jpg-dht
+                                             jpg-sof jpg-sos jpg-dri jpg-std-tables jpg-std-hdr))
+  (import jpeg_thumb.fixtures :only (check-all! check-errs! run-cases! for-vals! jpg-stream img-sha256-hex
+                                     inject-jpeg-exif fill-pattern! make-test-jpeg build-custom-sof-jpeg
+                                     build-3scan-jpeg build-444-scans-jpeg))
 
   ;; Checks scaled pixel fidelity across a table of (jpg sc exp-w exp-h exp-ch tag) rows.
   (defmacro check-scaled-table! (ilim &rest rows)
@@ -283,6 +284,20 @@
   ;; Tests all 8 EXIF orientations plus asymmetric 8x32 orient-6 under asymmetric TileLimits (max-img-w=8, max-img-h=32).
   (def test-exif-orientations () -> i64 (!io)
     (test-ori-loop (make-test-jpeg 32 16 3 'y420) (mt/tile-default-limits) 1)
+    (let* ((tagged (inject-jpeg-exif (make-test-jpeg 8 32 3 'y420) 6))
+           (empty (jpg-seg 219 ""))
+           (prefix (cat (sub tagged 0 2) (rep-str empty 255 (strbuf-new 1020))))
+           (rest (sub tagged 2 (len tagged)))
+           (at-limit (cat prefix rest))
+           (past-limit (cat prefix empty (rep-str (cat (jpg-seg 196 "") (jpg-seg 224 "") (jpg-seg 254 "")) 8 (strbuf-new 96)) rest))
+           (bulk-edge (fx+ 1030 (fx* 257 (jpg/jpeg-marker-work))))
+           (work (fx+ bulk-edge (fx+ 970 (fx* 16 (jpg/jpeg-marker-work)))))
+           (a (unwrap-ok (jpg/jpeg-probe-sof-layout-work at-limit 16384 16384 work) "EXIF at segment 256"))
+           (b (unwrap-ok (jpg/jpeg-probe-sof-layout-work past-limit 16384 16384 work) "EXIF after segment 256")))
+      (check (fx= (jpg/jpegsoflayout-orientation (car a)) 6) "EXIF at segment 256 is read")
+      (check (fx= (jpg/jpegsoflayout-orientation (car b)) 1) "EXIF after segment 256 is ignored")
+      (check (fx= (fx- (cdr a) (cdr b)) (fx+ 100 (fx* 2 (jpg/jpeg-marker-work)))) "bulk empties cost bytes and dispatched empties also cost work")
+      (check-work-err (jpg/jpeg-probe-sof-layout-work past-limit 16384 16384 bulk-edge) "empty segments stop at the work limit"))
     ;; Asymmetric source limits: 8x32 stored JPEG with EXIF orient 6, TileLimits max-img-w=8, max-img-h=32
     (let* ((j8x32 (inject-jpeg-exif (make-test-jpeg 8 32 3 'y420) 6))
            (lim-asym (mt/make-tilelimits 67108864 8 32 16777216 16777216 16777216 536870912 nil))
@@ -385,8 +400,7 @@
         ((fx= (jth/scaled-stride4 10 0) 1) "scaled-stride4 cscale=0 safe")
         ((not (jtg/jpeg-scaled-color-layout? empty-v empty-v)) "jpeg-scaled-color-layout? short vec safe")
         ((fx= (jth/scaled-planes-bytes 3 empty-v empty-v empty-v 1 2) 0) "scaled-planes-bytes short vec safe")
-        ((fx= (len (jth/build-scaled-geom 16 16 3 empty-v empty-v empty-v 1 1 2)) 20) "build-scaled-geom short vec safe")
-        ((fx= (len (jth/idct-scaled-prog-plane (i32-vec-make 0 0) empty-v 4 4 2)) 0) "idct-scaled-prog-plane short inputs safe")))
+        ((fx= (len (jth/build-scaled-geom 16 16 3 empty-v empty-v empty-v 1 1 2)) 20) "build-scaled-geom short vec safe")))
     0)
 
   ;; Tests Gap #1A (4:2:2, 4:4:0, 4:1:1 native scaled decode) and Gap #1B (scaled CMYK inversion iff APP14 Adobe present).

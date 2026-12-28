@@ -608,6 +608,8 @@
       "tests/media/jpeg_thumb/scaled.aln"
       "tests/media/jpeg_thumb/parity.aln"
       "tests/media/jpeg_thumb/regressions.aln"
+      "tests/media/jpeg_thumb/jpeg_prog_rows_test.aln"
+      "tests/media/jpeg_thumb/jpeg_seg_helpers.aln"
     ))
 
   ;; Formatter manifest chunk 07 (kept well below the 150-LOC function cap).
