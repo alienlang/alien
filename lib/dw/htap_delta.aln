@@ -320,32 +320,43 @@
   (defmacro validity (bm)
     `(if (fx> (i64-vec-len ,bm) 0) ,bm nil))
 
-  ;; Unify the ChunkStrDict codes of rows `[d..n)` onto one first-seen-order dictionary; returns a ChunkStrDict, NULL = code -1.
-  ;; `codes[s..end)` is the current source slice and `rm` maps its codes onto unified ones (-1 = not looked up yet), so each
-  ;; code in use costs one map lookup per source chunk (two if its string is new to the stripe) instead of two per row.
-  ;; A chunk that shares the dictionary object of the chunk before it keeps `rm`.
+  ;; Can this dictionary's run pay for a dense remap before the stripe ends?
+  ;; Charge at most two slots per covered row and stop as soon as the run can pay.
+  (def- dict-run-fits-p ((chs (list c/DwChunk)) (col-idx i64) (sd (pvec str)) (need i64)) -> bool
+    (or (fx<= need 0)
+        (match (head-col chs col-idx)
+          ((c/ChunkStrDict cs sd1 _)
+           (and (eq sd1 sd) (dict-run-fits-p (cdr chs) col-idx sd (fx- need (i32-vec-len cs)))))
+          (_ nil))))
+
+  ;; Unify codes in first-seen order, leaving NULL output lanes at -1. Reuse one lazy remap per
+  ;; dense run of the same dictionary object; sparse runs visit just their live rows.
   (def- unify-dict ((chs (list c/DwChunk)) (col-idx i64) (codes i32-vec) (sd (pvec str)) (bm (? i64-vec)) (s i64) (end i64)
-                    (d i64) (n i64) (rm !i32-vec) (out !i32-vec) (dict (pvec str)) (seen (map str i64)))
-                   -> c/DwColChunk
+                    (d i64) (n i64) (rm !i32-vec) (out !i32-vec) (dict (pvec str)) (seen (map str i64))) -> c/DwColChunk
     (cond
       ((fx< s end)
        (if (not (c/dw-valid-get bm s))
          (unify-dict chs col-idx codes sd bm (fx+ s 1) end (fx+ d 1) n rm out dict seen)
-         (let* ((code (i32-vec-ref codes s)) (u (i32-vec-ref rm code)))
+         (let* ((code (i32-vec-ref codes s)) (cached (fx> (i32-vec-len rm) 0))
+                (u (if cached (i32-vec-ref rm code) -1)))
            (if (fx>= u 0)
-             (unify-dict chs col-idx codes sd bm (fx+ s 1) end (fx+ d 1) n rm (put-i32 out d u) dict seen)
-             (let* ((st (pvec-ref sd code)) (k (map-get-or seen st -1)))
-               (if (fx>= k 0)
-                 (unify-dict chs col-idx codes sd bm s end d n (put-i32 rm code k) out dict seen)
-                 (unify-dict chs col-idx codes sd bm s end d n rm out
-                             (pvec-push dict st) (map-put seen st (pvec-len dict)))))))))
+             (unify-dict chs col-idx codes sd bm (fx+ s 1) end (fx+ d 1) n rm (i32-vec-set out d u) dict seen)
+             (let* ((st (pvec-ref sd code)) (k (map-get seen st)) (new (null k))
+                    (v (if new (pvec-len dict) k)))
+               (unify-dict chs col-idx codes sd bm (fx+ s 1) end (fx+ d 1) n
+                           (if cached (put-i32 rm code v) rm) (put-i32 out d v)
+                           (if new (pvec-push dict st) dict) (if new (map-put seen st v) seen)))))))
       ((fx>= d n) (c/ChunkStrDict out dict nil))
       (t
-       (let* ((off (fx- s end)) (e (fx+ off (head-take chs off (fx- n d)))))
+       (let* ((off (fx- s end)) (rem (fx- n d)) (take (head-take chs off rem)))
          (match (head-col chs col-idx)
            ((c/ChunkStrDict c1 d1 b1)
-            (unify-dict (cdr chs) col-idx c1 d1 b1 off e d n (if (eq d1 sd) rm (i32-vec-make (pvec-len d1) -1)) out dict seen))
-           (_ (unify-dict (cdr chs) col-idx codes sd bm 0 0 (fx+ d (fx- e off)) n rm out dict seen)))))))
+            (unify-dict (cdr chs) col-idx c1 d1 b1 off (fx+ off take) d n
+                        (if (eq d1 sd) rm
+                          (let* ((dl (pvec-len d1)) (need (fx- (fxshr (fx+ dl 1) 1) take)))
+                            (i32-vec-make (if (and (fx<= need (fx- rem take)) (dict-run-fits-p (cdr chs) col-idx d1 need)) dl 0) -1)))
+                        out dict seen))
+           (_ (unify-dict (cdr chs) col-idx codes sd bm 0 0 (fx+ d take) n rm out dict seen)))))))
 
   ;; Build the unified stripe-wide ChunkStrDict of one DwStrDict column over `n` rows starting at `(chs, off)`.
   (def- build-dict ((chs (list c/DwChunk)) (col-idx i64) (off i64) (n i64)) -> c/DwColChunk
@@ -554,11 +565,11 @@
           (if (fx> r-acc 0) r-acc 1)
           (fit-var-in-chunk offs scale (fx+ s 1) end r1 pay1 has-bm cap-bytes)))))
 
-  ;; Largest row count in `1..rem` keeping an offset-indexed column within `cap-bytes`.
-  (def- fit-var-col ((chs (list c/DwChunk)) (col-idx i64) (off i64) (rem i64)
-                     (r-acc i64) (pay-acc i64) (has-bm bool) (cap-bytes i64)) -> i64
+  ;; Measure an offset-indexed column, or fit the largest prefix if `cap` is nonnegative.
+  (def- scan-var-col ((chs (list c/DwChunk)) (col-idx i64) (off i64) (rem i64)
+                      (r-acc i64) (pay-acc i64) (has-bm bool) (cap i64)) -> i64
     (if (fx<= rem 0)
-      r-acc
+      (if (fx< cap 0) (var-col-bytes r-acc pay-acc has-bm) r-acc)
       (let* ((take (head-take chs off rem))
              (col (head-col chs col-idx))
              (offs (var-col-offs col))
@@ -567,9 +578,9 @@
              (slice-pay (fx* (fx- (i64-vec-ref offs (fx+ off take)) (i64-vec-ref offs off)) scale))
              (r1 (fx+ r-acc take))
              (pay1 (fx+ pay-acc slice-pay)))
-        (if (fx<= (var-col-bytes r1 pay1 bm1) cap-bytes)
-          (fit-var-col (cdr chs) col-idx 0 (fx- rem take) r1 pay1 bm1 cap-bytes)
-          (fit-var-in-chunk offs scale off (fx+ off take) r-acc pay-acc bm1 cap-bytes)))))
+        (if (and (fx>= cap 0) (fx> (var-col-bytes r1 pay1 bm1) cap))
+          (fit-var-in-chunk offs scale off (fx+ off take) r-acc pay-acc bm1 cap)
+          (scan-var-col (cdr chs) col-idx 0 (fx- rem take) r1 pay1 bm1 cap)))))
 
   ;; Sum serialized ALNDW1 dictionary entry bytes `(4 + len(s))` over `dict[i..n)`, stopping once `acc > limit`.
   (def- dict-entries-bytes ((dict (pvec str)) (i i64) (n i64) (acc i64) (limit i64)) -> i64
@@ -581,50 +592,41 @@
   ;; Chunks sharing the dictionary object `prev` are counted once; a missed identity only loosens the bound.
   (def- dict-col-ub-loop ((chs (list c/DwChunk)) (col-idx i64) (off i64) (rem i64)
                           (prev (pvec str)) (r-tot i64) (dbytes i64) (has-bm bool) (limit i64)) -> i64
-    (if (fx<= rem 0)
+    (if (fx= rem 0)
       (fx+ dbytes (fx+ (fxshl r-tot 2) (if has-bm (bm-bytes-bound r-tot) 0)))
-      (let* ((take (head-take chs off rem))
-             (col (head-col chs col-idx))
-             (bm1 (or has-bm (not (null (c/dw-col-valid col)))))
-             (sd (match col ((c/ChunkStrDict _ d _) d) (_ prev)))
-             (d1 (if (eq sd prev) dbytes (dict-entries-bytes sd 0 (pvec-len sd) dbytes limit))))
-        (if (fx> d1 limit)
-          (fx+ limit 1)
-          (dict-col-ub-loop (cdr chs) col-idx 0 (fx- rem take) sd r-tot d1 bm1 limit)))))
-
-  ;; Exact row-by-row DwStrDict scan inside one chunk `[s..end)` tracking deduplicated dictionary bytes.
-  (def- fit-dict-in-chunk ((codes i32-vec) (sd (pvec str)) (vbm (? i64-vec)) (s i64) (end i64)
-                           (r-acc i64) (dbytes i64) (seen (map str bool)) (has-bm bool) (cap-bytes i64))
-                          -> (values i64 i64 (map str bool) bool)
-    (if (fx>= s end)
-      (values r-acc dbytes seen nil)
-      (let* ((r1 (fx+ r-acc 1))
-             (non-null (c/dw-valid-get vbm s))
-             (st (if non-null (pvec-ref sd (i32-vec-ref codes s)) ""))
-             (is-new (and non-null (not (map-has seen st))))
-             (d1 (if is-new (fx+ dbytes (fx+ 4 (len st))) dbytes))
-             (tot1 (fx+ d1 (fx+ (fxshl r1 2) (if has-bm (bm-bytes-bound r1) 0)))))
-        (if (fx> tot1 cap-bytes)
-          (values (if (fx> r-acc 0) r-acc 1) dbytes seen t)
-          (fit-dict-in-chunk codes sd vbm (fx+ s 1) end r1 d1
-                             (if is-new (map-put seen st t) seen) has-bm cap-bytes)))))
-
-  ;; Exact deduplicated DwStrDict row cap across chunks starting at `(chs, off)` up to `rem` rows.
-  (def- fit-dict-exact ((chs (list c/DwChunk)) (col-idx i64) (off i64) (rem i64)
-                        (r-acc i64) (dbytes i64) (seen (map str bool)) (has-bm bool) (cap-bytes i64)) -> i64
-    (if (fx<= rem 0)
-      r-acc
-      (let* ((take (head-take chs off rem))
-             (col (head-col chs col-idx))
-             (bm1 (or has-bm (not (null (c/dw-col-valid col))))))
+      (let* ((take (head-take chs off rem)) (col (head-col chs col-idx)))
         (match col
-          ((c/ChunkStrDict codes sd vbm)
-           (bind ((r1 i64) (d1 i64) (seen1 (map str bool)) (stopped bool))
-                 (fit-dict-in-chunk codes sd vbm off (fx+ off take) r-acc dbytes seen bm1 cap-bytes)
-             (if stopped
-               r1
-               (fit-dict-exact (cdr chs) col-idx 0 (fx- rem take) r1 d1 seen1 bm1 cap-bytes))))
-          (_ r-acc)))))
+          ((c/ChunkStrDict _ sd bm)
+           (let ((d1 (if (eq sd prev) dbytes (dict-entries-bytes sd 0 (pvec-len sd) dbytes limit))))
+             (if (fx> d1 limit) d1
+               (dict-col-ub-loop (cdr chs) col-idx 0 (fx- rem take) sd r-tot d1 (or has-bm (not (null bm))) limit))))
+          (_ (fx+ limit 1))))))
+
+  ;; Measure deduplicated entry, code and bitmap bytes without building unified codes.
+  ;; Return the byte count on success, or `-1 - rows-that-fit` on overflow.
+  (def- fit-dict-loop ((chs (list c/DwChunk)) (col-idx i64) (codes i32-vec) (sd (pvec str)) (bm (? i64-vec)) (i i64) (end i64)
+                       (rows i64) (n i64) (dbytes i64) (seen (map str bool)) (has-bm bool) (limit i64)) -> i64
+    (cond
+      ((fx< i end)
+       (let* ((r1 (fx+ rows 1))
+              (live (c/dw-valid-get bm i))
+              (st (if live (pvec-ref sd (i32-vec-ref codes i)) ""))
+              (new (and live (not (map-has seen st))))
+              (d1 (fx+ dbytes (if new (fx+ 8 (len st)) 4)))
+              (total (fx+ d1 (if has-bm (bm-bytes-bound r1) 0))))
+         (if (fx> total limit) (fxxor rows -1)
+           (fit-dict-loop chs col-idx codes sd bm (fx+ i 1) end r1 n d1 (if new (map-put seen st t) seen) has-bm limit))))
+      ((fx= rows n) (fx+ dbytes (if has-bm (bm-bytes-bound n) 0)))
+      (t (let ((off (fx- i end)))
+           (match (head-col chs col-idx)
+             ((c/ChunkStrDict c1 d1 b1)
+              (fit-dict-loop (cdr chs) col-idx c1 d1 b1 off (fx+ off (head-take chs off (fx- n rows)))
+                             rows n dbytes seen (or has-bm (not (null b1))) limit))
+             (_ (fxxor rows -1)))))))
+
+  ;; Measure a dictionary column at the given stripe cursor and byte limit.
+  (def- fit-dict-exact ((chs (list c/DwChunk)) (col-idx i64) (off i64) (rows i64) (limit i64)) -> i64
+    (fit-dict-loop chs col-idx (i32-vec-make 0 0) (pvec-empty) nil off 0 0 rows 4 (make-map) nil limit))
 
   ;; Tighten `max-r` across all columns so every column stays within ALNDW1's 16 MiB per-column cap.
   (def- cap-cols-rows ((cols (pvec s/DwColDef)) (chs (list c/DwChunk)) (off i64)
@@ -641,38 +643,10 @@
                    ((match ty (s/DwStrDict t) (_ nil))
                     (if (fx<= (dict-col-ub-loop chs col-idx off max-r (pvec-empty) max-r 4 nil col-cap) col-cap)
                       max-r
-                      (fit-dict-exact chs col-idx off max-r 0 4 (make-map) nil col-cap)))
+                      (let ((fit (fit-dict-exact chs col-idx off max-r col-cap))) (if (fx< fit 0) (fxxor fit -1) max-r))))
                    (t
-                    (fit-var-col chs col-idx off max-r 0 0 nil col-cap)))))
+                    (scan-var-col chs col-idx off max-r 0 0 nil col-cap)))))
         (cap-cols-rows cols chs off (fx+ col-idx 1) ncols (if (fx< r1 max-r) r1 max-r) col-cap))))
-
-  ;; Measure offset-indexed column ALNDW1 byte bound over `rem` rows in O(chunks).
-  (def- var-col-measure ((chs (list c/DwChunk)) (col-idx i64) (off i64) (rem i64)
-                         (r-tot i64) (pay-acc i64) (has-bm bool)) -> i64
-    (if (fx<= rem 0)
-      (var-col-bytes r-tot pay-acc has-bm)
-      (let* ((take (head-take chs off rem))
-             (col (head-col chs col-idx))
-             (offs (var-col-offs col))
-             (scale (match col ((c/ChunkListI64 _ _ _) 8) (_ 1)))
-             (bm1 (or has-bm (not (null (c/dw-col-valid col)))))
-             (add (fx* (fx- (i64-vec-ref offs (fx+ off take)) (i64-vec-ref offs off)) scale)))
-        (var-col-measure (cdr chs) col-idx 0 (fx- rem take) r-tot (fx+ pay-acc add) bm1))))
-
-  ;; Serialized ALNDW1 bytes of the entry table of dictionary column `col` (0 for any other column).
-  ;; The self-call never runs: it blocks inlining, which would clone the whole of `unify-dict` for this one reader.
-  (def- dict-table-bytes ((col c/DwColChunk)) -> i64
-    (match col
-      ((c/ChunkStrDict _ d _)
-       (if (fx< (pvec-len d) 0)
-         (dict-table-bytes col)
-         (dict-entries-bytes d 0 (pvec-len d) 4 (s/DW-MAX-STRIPE-UNCOMP))))
-      (_ 0)))
-
-  ;; Measure deduplicated DwStrDict ALNDW1 byte bound over `rem` rows (used only when fast upper bound > 32 MiB).
-  (def- dict-col-exact-bytes ((chs (list c/DwChunk)) (col-idx i64) (off i64) (rem i64) (r-tot i64)) -> i64
-    (fx+ (dict-table-bytes (build-dict chs col-idx off rem))
-         (fx+ (fxshl r-tot 2) (if (range-has-bitmap-p chs col-idx off rem) (bm-bytes-bound r-tot) 0))))
 
   ;; Sum uncompressed ALNDW1 byte bounds across columns `[col-idx..ncols)` for `rows` rows.
   ;; `exact` nil is one quick sound upper bound: every nullable column is charged a bitmap, dictionaries are not
@@ -691,10 +665,11 @@
                          (if (if exact (range-has-bitmap-p chs col-idx off rows) nl) (bm-bytes-bound rows) 0)))
                    ((match ty (s/DwStrDict t) (_ nil))
                     (if exact
-                      (dict-col-exact-bytes chs col-idx off rows rows)
+                      (let* ((room (fx- limit acc)) (fit (fit-dict-exact chs col-idx off rows room)))
+                        (if (fx>= fit 0) fit (fx+ room 1)))
                       (dict-col-ub-loop chs col-idx off rows (pvec-empty) rows 4 nl limit)))
                    (t
-                    (var-col-measure chs col-idx off rows rows 0 nl)))))
+                    (scan-var-col chs col-idx off rows 0 0 nl -1)))))
         (if (and (not exact) (fx> cb (s/DW-MAX-COL-UNCOMP)))
           (fx+ limit 1)
           (stripe-uncomp-bytes cols chs off rows (fx+ col-idx 1) exact (fx+ acc cb) limit)))))
@@ -724,9 +699,9 @@
         (let ((stripe-cap (s/DW-MAX-STRIPE-UNCOMP))
               (r1 (cap-cols-rows cols chs off 0 (pvec-len cols) r0 (s/DW-MAX-COL-UNCOMP))))
           (cond
-            ((fx<= r1 1) 1)
-            ((or (quick-fit-p cols chs off r1)
-                 (fx<= (stripe-uncomp-bytes cols chs off r1 0 t 0 stripe-cap) stripe-cap))
+            ;; After capping columns, two or fewer cannot exceed the aggregate cap.
+            ((or (fx<= r1 1) (fx<= (pvec-len cols) 2)) r1)
+            ((fx<= (stripe-uncomp-bytes cols chs off r1 0 t 0 stripe-cap) stripe-cap)
              r1)
             (t (bsearch-stripe-rows cols chs off 1 (fx- r1 1) stripe-cap)))))))
 
