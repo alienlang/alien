@@ -1,0 +1,24 @@
+;;; tests/media/media_mutant_helpers_mods/golden.aln -- Golden corpus reads for the media mutant suites.
+
+(module media_mutant_helpers_mods.golden
+  (import golden_paths :as gp)
+  (export golden-dir lines-of read-all find-from)
+
+  ;; The golden vector directory.
+  (def golden-dir () -> str (gp/golden-dir))
+
+  ;; Splits s on newlines.
+  (def lines-of ((s str) (pos i64) (acc (list str))) -> (list str)
+    (let ((nl (bytes-find-byte s pos 10)))
+      (if (fx< nl 0)
+        (reverse (if (fx< pos (len s)) (cons (sub s pos (len s)) acc) acc))
+        (lines-of s (fx+ nl 1) (cons (sub s pos nl) acc)))))
+
+  ;; Reads every corpus file.
+  (def read-all ((names (list str)) (acc (list str))) -> (list str) (!io !fs-ro)
+    (if (null names) (reverse acc) (read-all (cdr names) (cons (read-file (gp/golden-path (car names))) acc))))
+
+  ;; The index of x in s at or after i, or -1.
+  (def find-from ((s str) (x str) (i i64)) -> i64
+    (cond ((fx> (fx+ i (len x)) (len s)) -1) ((string-eq-at s i x) i) (t (find-from s x (fx+ i 1)))))
+)

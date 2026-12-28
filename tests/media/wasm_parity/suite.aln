@@ -1,0 +1,48 @@
+;;; tests/media/wasm_parity/suite.aln -- The probe and focused-check pools for the parity entry point.
+
+(module wasm_parity.suite
+  (import sh :as sh)
+  (import wasm_parity.probes :only (promoted-probes filter-probes probe-partition-check))
+  (import runner.support :only (media-jobs run-unit-pool))
+  (import wasm_parity.transport :only (clear-step! js-harness-src))
+  (import wasm_parity.ordering :only (probe-unit-names extra-units extra-order longest-first probe-unit-order))
+  (import wasm_parity.units :only (unit-specs websdk-marker))
+  (export run-parity-suite)
+
+  ;; Builds and runs the selected parity probes after engine preflight succeeds. The probe pool finishes
+  ;; before the focused checks start, because isolation reads finished probe artifacts; a partition failure
+  ;; still stops everything, exactly as the serial runner did.
+  (def run-parity-suite ((alien str) (tmp str) (part str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((js (sh/path-join tmp "run_wasm_parity.js"))
+           (_ (write-file js (js-harness-src)))
+           (ps (promoted-probes))
+           (f-part (probe-partition-check ps))
+           (jobs (media-jobs))
+           (self (car (sys-argv)))
+           (probes (probe-unit-names (filter-probes ps 0 part nil)))
+           (extras (extra-units part))
+           (pools (if (fx> f-part 0)
+                    (list f-part 0)
+                    (let* ((a (run-unit-pool jobs "wasm32 probes" probes
+                                             (unit-specs self tmp alien js node-st bun-st
+                                                         (longest-first probes (probe-unit-order)) nil)))
+                           (b (run-unit-pool jobs "wasm32 checks" extras
+                                             (unit-specs self tmp alien js node-st bun-st
+                                                         (longest-first extras (extra-order)) nil))))
+                      (list (+ (nth 0 a) (nth 0 b)) 0))))
+           (rt (if (and (not (equal part "wasm-a")) (sh/file-p (websdk-marker tmp))
+                        (string-eq-at (read-file (websdk-marker tmp)) 0 "1"))
+                 1
+                 0))
+           (tot (nth 0 pools))
+           (_ (clear-step!)))
+      (if (= tot 0)
+        (progn
+          (print (cond ((equal part "wasm-a") "MEDIA_WASM_PART_OK wasm-a")
+                       ((equal part "wasm-b")
+                        (cat "MEDIA_WASM_PART_OK wasm-b websdk=" (if (= rt 1) "rt" "build-only")))
+                       (t (cat "MEDIA_WASM_PARITY_ALL_OK modules=52 cells=4 h4=1 websdk="
+                               (if (= rt 1) "rt" "build-only") " neg=4"))))
+          0)
+        (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))
+)

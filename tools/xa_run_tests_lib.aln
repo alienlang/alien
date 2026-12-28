@@ -2506,7 +2506,19 @@
       "tests/media/exif/fixtures_mods/frames.aln"
       "tests/media/exif/fixtures_mods/progressive.aln"
       "tests/media/exif/fixtures_mods/tiff_jpeg.aln"
-      "tests/media/exif/fixtures_mods/webp_gif.aln"))
+      "tests/media/exif/fixtures_mods/webp_gif.aln"
+      "tests/media/media_mutant_helpers_mods/edits.aln"
+      "tests/media/media_mutant_helpers_mods/encoding.aln"
+      "tests/media/media_mutant_helpers_mods/golden.aln"
+      "tests/media/media_mutant_helpers_mods/manifest.aln"
+      "tests/media/w5_camera/camera_checks.aln"
+      "tests/media/wasm_parity/args.aln"
+      "tests/media/wasm_parity/ordering.aln"
+      "tests/media/wasm_parity/suite.aln"
+      "tests/media/wasm_parity/transport_mods/policy_fixtures.aln"
+      "tests/media/wasm_parity/transport_mods/policy_routing.aln"
+      "tests/media/wasm_parity/transport_mods/policy_versions.aln"
+      "tests/media/wasm_parity/units.aln"))
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)

@@ -1,0 +1,59 @@
+;;; tests/media/wasm_parity/ordering.aln -- Probe and focused-check unit ordering for the parity entry point.
+
+(module wasm_parity.ordering
+  (export probe-unit-names extra-units extra-order longest-first probe-unit-order)
+
+  ;; Pool unit names of probes ps, in canonical probe order.
+  (def probe-unit-names ((ps (list (list str)))) -> (list str)
+    (if (null ps) nil (cons (cat "wasm-probe-" (nth 0 (car ps))) (probe-unit-names (cdr ps)))))
+
+  ;; Promoted probe tags longest-first, from measured whole-probe times on 4 CPUs (the native reference
+  ;; plus all four cells), so the expensive media pipelines start before the geometry probes.
+  (def- probe-order () -> (list str)
+    (list "media_decode" "w15_webp_rows" "w12_media_tile" "w11_media_decode_core" "w12_webp_anim_enc"
+          "w13_jpeg_thumb" "png" "w13_png_rows" "webp_lossless" "webp_w9_encode" "jpeg_encode"
+          "deflate_w4_parity" "w12_media_meta" "webp_w8_vp8_parity" "deflate_stream" "jpeg_decode"
+          "w11_decode_splits" "webp_w7_soak" "media_wasm_soak" "webp_w7_parity" "media_pipeline"
+          "w11_webp_lossless_decode" "w11_webp_vp8_enc" "w14_webp_vp8_tile" "png_zlib" "png_filter"
+          "w11_media_exif" "media_lut" "media_resize" "media_filter" "media_yuv" "media_image" "media_row"
+          "media_frame" "png_unfilter" "w11_webp_vp8_enc_bool" "r4_primitives" "png_geom" "media_geom"))
+
+  ;; Focused-check unit names of a selection, in canonical output order. wasm-a carries isolation and the
+  ;; memory checks; wasm-b carries the rest, the web SDK and the negative transport self-tests.
+  (def extra-units ((part str)) -> (list str)
+    (let ((a (list "wasm-isolation" "wasm-deferred-512" "wasm-w4-mem"))
+          (b (list "wasm-jpeg-512" "wasm-jpeg-soak" "wasm-h4-demo" "wasm-ffi-cstr" "wasm-pal8"
+                   "wasm-r4-simd" "wasm-r5-simd" "wasm-web-sdk" "wasm-neg-selftest")))
+      (cond ((equal part "wasm-a") a) ((equal part "wasm-b") b) (t (append a b)))))
+
+  ;; Every focused-check unit longest-first, from measured times on 4 CPUs; a selection submits the
+  ;; subsequence it owns, and isolation is nearly free once the probes exist.
+  (def extra-order () -> (list str)
+    (list "wasm-jpeg-512" "wasm-web-sdk" "wasm-w4-mem" "wasm-pal8" "wasm-h4-demo" "wasm-jpeg-soak"
+          "wasm-deferred-512" "wasm-r5-simd" "wasm-r4-simd" "wasm-ffi-cstr" "wasm-neg-selftest"
+          "wasm-isolation"))
+
+  ;; Names of names that order lists, in order's sequence.
+  (def- names-in-order ((names (list str)) (order (list str)) (acc (list str))) -> (list str)
+    (if (null order)
+      (reverse acc)
+      (names-in-order names (cdr order) (if (member (car order) names) (cons (car order) acc) acc))))
+
+  ;; Names of names that order does not list yet, in canonical order.
+  (def- names-unordered ((names (list str)) (order (list str)) (acc (list str))) -> (list str)
+    (if (null names)
+      (reverse acc)
+      (names-unordered (cdr names) order (if (member (car names) order) acc (cons (car names) acc)))))
+
+  ;; names longest-first under order. An unmeasured new unit goes first rather than last.
+  (def longest-first ((names (list str)) (order (list str))) -> (list str)
+    (append (names-unordered names order nil) (names-in-order names order nil)))
+
+  ;; Probe unit names in probe-order sequence.
+  (def probe-unit-order () -> (list str)
+    (probe-unit-names-from (probe-order)))
+
+  ;; Unit names for probe tags.
+  (def- probe-unit-names-from ((tags (list str))) -> (list str)
+    (if (null tags) nil (cons (cat "wasm-probe-" (car tags)) (probe-unit-names-from (cdr tags)))))
+)

@@ -1,0 +1,32 @@
+;;; tests/media/media_mutant_helpers_mods/edits.aln -- Random byte edits and the mutant PRNG for the media mutant suites.
+
+(module media_mutant_helpers_mods.edits
+  (export mutant-count lcg pick set-byte flip-bits byte-str)
+
+  ;; The presubmit mutant count.
+  (def mutant-count () -> i64 2000)
+
+  ;; One step of a 32-bit linear congruential generator.
+  (def lcg ((s i64)) -> i64
+    (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))
+
+  ;; A value in [0, n) drawn from the high bits of state s (n > 0).
+  (def pick ((s i64) (n i64)) -> i64
+    (fxmod (fxshr s 8) n))
+
+  ;; Replaces byte i of s with b (i inside s).
+  (def set-byte ((s str) (i i64) (b i64)) -> str
+    (cat (sub s 0 i) (byte-str b) (sub s (fx+ i 1) (len s))))
+
+  ;; Flips n random bits of s at offsets in [lo, hi).
+  (def flip-bits ((s str) (n i64) (lo i64) (hi i64) (st i64)) -> str
+    (if (or (fx<= n 0) (fx>= lo hi))
+      s
+      (let* ((s1 (lcg st)) (s2 (lcg s1)) (i (fx+ lo (pick s1 (fx- hi lo)))))
+        (flip-bits (set-byte s i (fxxor (byte s i) (fxshl 1 (pick s2 8)))) (fx- n 1) lo hi s2))))
+
+  ;; A one-byte string.
+  (def byte-str ((b i64)) -> str
+    (let (((sb !strbuf) (strbuf-new 1)))
+      (strbuf-to-str (strbuf-push-byte! sb (fxand b 255)))))
+)
