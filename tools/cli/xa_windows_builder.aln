@@ -4,7 +4,7 @@
 ;;; Linux compiler: a copy of build/xa_compiler_all.aln with this file appended and its single call of
 ;;; xa-air-opt-hl-fns-opts-on-sb-ipa on a whole module sent to xawb-hl-parts. Only alien-compiler.obj is compiled with it.
 ;;; The shipped compilers do not contain this file.
-;; watch: xa-air-opt-compile-hmod-core d81eccd68883215a
+;; watch: xa-air-opt-compile-hmod-core 80846d5561a04c75
 ;; watch: xa-air-opt-hl-fns-opts-on-sb-ipa b80059c945e9da35
 ;; watch: xa-air-ptw-post-fns-data-opts-ipa 8dda82a1aea5242c
 ;; The functions below get all functions of a part and run at -Os. A new pass that looks at several functions starts in one
