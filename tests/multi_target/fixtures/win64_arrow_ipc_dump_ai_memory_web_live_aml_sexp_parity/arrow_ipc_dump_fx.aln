@@ -1,0 +1,336 @@
+;;; Parity fixture for data.arrow_ipc_dump (lib/data/arrow_ipc_dump.aln).
+;;; Covers ALL 5 exports: hex, dump-schema, dump-batch, dump-table, dump-value.
+;;; Also verifies row_check negative controls (duplicate/unknown/missing/mismatch detection).
+;;; Expected values come independently from Apache Arrow IPC spec and Python struct/hex calculations.
+
+(import data.arrow_ipc_meta :as m)
+(import data.arrow_ipc :as a)
+(import data.arrow_ipc_dump :as d)
+(import row_check :as rc)
+
+;; Helper: pack list of raw byte values 0..255 into a byte string (Alien strings do not support \xNN).
+(def- bs-loop ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (bs-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+(def- bs ((xs (list i64))) -> str (bs-loop xs (strbuf-new (fx+ 1 (len xs)))))
+
+;; Helper: construct a non-empty Buf wrapping bytes from offset 0.
+(def- buf0 ((s str)) -> m/Buf (m/make-buf s 0 (len s)))
+
+;; Helper: pack little-endian u32.
+(def- u32le ((x i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand x 255))
+                      (bytes-byte (fxand (fxshr x 8) 255))
+                      (bytes-byte (fxand (fxshr x 16) 255))
+                      (bytes-byte (fxand (fxshr x 24) 255)))))
+
+;; Helper: pack little-endian i64/u64 from exact int.
+(def- u64le-loop ((u int) (k i64) (acc (list str))) -> str
+  (if (fx<= k 0)
+    (bytes-concat (reverse acc))
+    (let ((b (mod u 256)))
+      (u64le-loop (/ u 256) (fx- k 1) (cons (bytes-byte (if (fixnump b) b 0)) acc)))))
+
+(def- u64le ((u int)) -> str (u64le-loop u 8 nil))
+
+;; Helper: exact integer 2^k (avoids unbound expt).
+(def- pow2 ((k i64) (acc int)) -> int
+  (if (fx<= k 0) acc (pow2 (fx- k 1) (* acc 2))))
+
+;; Helper: pack little-endian bytes of exact width w.
+(def- ule-w ((u int) (w i64)) -> str (u64le-loop u w nil))
+
+;; Helper: simple field with no dict, no children, no meta.
+(def- fld ((name str) (ty m/DType) (nullable bool)) -> m/Field
+  (m/make-field name nullable ty nil (vec) nil))
+
+;; Build schema covering every DType variant, metadata, nullable flags, dict reuse, and nesting.
+(def- rich-schema () -> m/Schema
+  (let* ((d0 (m/make-dictenc 10 (m/TInt 8 t) t))
+         (d1 (m/make-dictenc 20 (m/TInt 16 nil) nil))
+         (f-item-i32 (fld "item" (m/TInt 32 t) t))
+         (f-item-u8 (fld "item" (m/TInt 8 nil) nil))
+         (f-item-f32 (fld "item" (m/TFloat 1) nil))
+         (f-entries (fld "entries" (m/TStruct) nil))
+         (f-sx (fld "x" (m/TInt 16 t) nil))
+         (f-sy (m/make-field "y" t (m/TMap t) nil (vec f-entries) nil)))
+    (m/make-schema
+      (vec
+        (fld "c_null" (m/TNull) t)
+        (m/make-field "c_bool" nil (m/TBool) nil (vec) (list (cons "fm" "fv")))
+        (fld "c_i8" (m/TInt 8 t) t)
+        (fld "c_u16" (m/TInt 16 nil) nil)
+        (fld "c_i32" (m/TInt 32 t) t)
+        (fld "c_u64" (m/TInt 64 nil) nil)
+        (fld "c_f16" (m/TFloat 0) t)
+        (fld "c_f32" (m/TFloat 1) t)
+        (fld "c_f64" (m/TFloat 2) t)
+        (m/make-field "c_utf8" t (m/TUtf8) d0 (vec) nil)
+        (m/make-field "c_lutf8" t (m/TLargeUtf8) d0 (vec) nil)
+        (fld "c_bin" (m/TBinary) t)
+        (fld "c_lbin" (m/TLargeBinary) t)
+        (fld "c_fbin" (m/TFixedBinary 4) nil)
+        (fld "c_d32" (m/TDate 0) t)
+        (fld "c_d64" (m/TDate 1) t)
+        (fld "c_t32" (m/TTime 1 32) t)
+        (fld "c_t64" (m/TTime 3 64) t)
+        (fld "c_ts0" (m/TTimestamp 0 nil) t)
+        (fld "c_ts1" (m/TTimestamp 2 "UTC") t)
+        (fld "c_dur" (m/TDuration 0) t)
+        (fld "c_dec" (m/TDecimal 10 2 128) t)
+        (m/make-field "c_list" t (m/TList) nil (vec f-item-i32) nil)
+        (m/make-field "c_llist" t (m/TLargeList) nil (vec f-item-u8) nil)
+        (m/make-field "c_flist" t (m/TFixedList 2) nil (vec f-item-f32) nil)
+        (m/make-field "c_struct" t (m/TStruct) d1 (vec f-sx f-sy) nil)
+        (fld "c_map" (m/TMap nil) t))
+      (list (cons "k1" "v1") (cons "k2" "a=b")))))
+
+;; Build sample arrays exercising every dump-value branch.
+(def- mk-bool-arr () -> m/Array
+  ;; [true, false, null], validity byte 0b00000011 = 3, data byte 0b00000001 = 1
+  (m/make-array (m/TBool) 3 1 (buf0 (bytes-byte 3)) (buf0 (bytes-byte 1)) (m/empty-buf) (vec) nil))
+
+(def- mk-i64-arr () -> m/Array
+  ;; [-9223372036854775808, 9223372036854775807, 0]
+  (let* ((lo (- 0 (pow2 63 1)))
+         (hi (- (pow2 63 1) 1))
+         (bytes (bytes-concat (list (u64le (+ lo (pow2 64 1))) (u64le hi) (u64le 0)))))
+    (m/make-array (m/TInt 64 t) 3 0 (m/empty-buf) (buf0 bytes) (m/empty-buf) (vec) nil)))
+
+(def- mk-u64-arr () -> m/Array
+  ;; [18446744073709551615, 42]
+  (let ((bytes (bytes-concat (list (u64le (- (pow2 64 1) 1)) (u64le 42)))))
+    (m/make-array (m/TInt 64 nil) 2 0 (m/empty-buf) (buf0 bytes) (m/empty-buf) (vec) nil)))
+
+(def- mk-f16-arr () -> m/Array
+  ;; [1.0 (0x3c00), -2.5 (0xc100)]
+  (m/make-array (m/TFloat 0) 2 0 (m/empty-buf) (buf0 (bs (list 0 60 0 193))) (m/empty-buf) (vec) nil))
+
+(def- mk-f32-arr () -> m/Array
+  ;; [3.5 (0x40600000), -0.0 (0x80000000)]
+  (m/make-array (m/TFloat 1) 2 0 (m/empty-buf) (buf0 (bs (list 0 0 96 64 0 0 0 128))) (m/empty-buf) (vec) nil))
+
+(def- mk-f64-arr () -> m/Array
+  ;; [-0.0, +inf, qnan payload 0x7ff8000000000001, 3.5]
+  (let ((bytes (bytes-concat (list
+          (u64le 9223372036854775808)
+          (u64le 9218868437227405312)
+          (u64le 9221120237041090561)
+          (u64le 4615063718147915776)))))
+    (m/make-array (m/TFloat 2) 4 0 (m/empty-buf) (buf0 bytes) (m/empty-buf) (vec) nil)))
+
+(def- mk-dec128-arr () -> m/Array
+  ;; [-1, 12345]
+  (let ((bytes (bytes-concat (list (ule-w (- (pow2 128 1) 1) 16) (ule-w 12345 16)))))
+    (m/make-array (m/TDecimal 10 2 128) 2 0 (m/empty-buf) (buf0 bytes) (m/empty-buf) (vec) nil)))
+
+(def- mk-dec256-arr () -> m/Array
+  ;; [-42]
+  (let ((bytes (ule-w (- (pow2 256 1) 42) 32)))
+    (m/make-array (m/TDecimal 40 4 256) 1 0 (m/empty-buf) (buf0 bytes) (m/empty-buf) (vec) nil)))
+
+(def- mk-utf8-arr () -> m/Array
+  ;; ["hi", "", "Z"], offsets = [0, 2, 2, 3], data = "hiZ"
+  (let ((offs (bytes-concat (list (u32le 0) (u32le 2) (u32le 2) (u32le 3)))))
+    (m/make-array (m/TUtf8) 3 0 (m/empty-buf) (buf0 offs) (buf0 "hiZ") (vec) nil)))
+
+(def- mk-lutf8-arr () -> m/Array
+  ;; ["ab"], offsets = [0, 2] (8-byte LE), data = "XXab" with buf-off = 2
+  (let ((offs (bytes-concat (list (u64le 0) (u64le 2)))))
+    (m/make-array (m/TLargeUtf8) 1 0 (m/empty-buf) (buf0 offs) (m/make-buf "XXab" 2 2) (vec) nil)))
+
+(def- mk-bin-arr () -> m/Array
+  ;; [0x00ff], offsets = [0, 2]
+  (let ((offs (bytes-concat (list (u32le 0) (u32le 2)))))
+    (m/make-array (m/TBinary) 1 0 (m/empty-buf) (buf0 offs) (buf0 (bs (list 0 255))) (vec) nil)))
+
+(def- mk-lbin-arr () -> m/Array
+  ;; [0x0a0b], offsets = [0, 2]
+  (let ((offs (bytes-concat (list (u64le 0) (u64le 2)))))
+    (m/make-array (m/TLargeBinary) 1 0 (m/empty-buf) (buf0 offs) (buf0 (bs (list 10 11))) (vec) nil)))
+
+(def- mk-fbin-arr () -> m/Array
+  ;; FixedSizeBinary(3): [0x010203, 0xa0b0c0]
+  (m/make-array (m/TFixedBinary 3) 2 0 (m/empty-buf) (buf0 (bs (list 1 2 3 160 176 192))) (m/empty-buf) (vec) nil))
+
+(def- mk-i32-child () -> m/Array
+  ;; [10, 20, null], validity = 0b00000011 = 3
+  (let ((vals (bytes-concat (list (u32le 10) (u32le 20) (u32le 0)))))
+    (m/make-array (m/TInt 32 t) 3 1 (buf0 (bytes-byte 3)) (buf0 vals) (m/empty-buf) (vec) nil)))
+
+(def- mk-list-arr () -> m/Array
+  ;; [[], [10, 20, null]], offsets = [0, 0, 3]
+  (let ((offs (bytes-concat (list (u32le 0) (u32le 0) (u32le 3)))))
+    (m/make-array (m/TList) 2 0 (m/empty-buf) (buf0 offs) (m/empty-buf) (vec (mk-i32-child)) nil)))
+
+(def- mk-llist-arr () -> m/Array
+  ;; [[10, 20]], offsets = [0, 2] (8-byte LE)
+  (let ((offs (bytes-concat (list (u64le 0) (u64le 2)))))
+    (m/make-array (m/TLargeList) 1 0 (m/empty-buf) (buf0 offs) (m/empty-buf) (vec (mk-i32-child)) nil)))
+
+(def- mk-flist-arr () -> m/Array
+  ;; FixedSizeList(2): [[10, 20]]
+  (m/make-array (m/TFixedList 2) 1 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec (mk-i32-child)) nil))
+
+(def- mk-map-arr () -> m/Array
+  ;; [{1,10},{2,20}] as list of struct child
+  (let* ((karr (m/make-array (m/TInt 8 t) 2 0 (m/empty-buf) (buf0 (bs (list 1 2))) (m/empty-buf) (vec) nil))
+         (varr (m/make-array (m/TInt 8 t) 2 0 (m/empty-buf) (buf0 (bs (list 10 20))) (m/empty-buf) (vec) nil))
+         (entries (m/make-array (m/TStruct) 2 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec karr varr) nil))
+         (offs (bytes-concat (list (u32le 0) (u32le 2)))))
+    (m/make-array (m/TMap nil) 1 0 (m/empty-buf) (buf0 offs) (m/empty-buf) (vec entries) nil)))
+
+(def- mk-struct-arr () -> m/Array
+  ;; [{true, 10}, null, {false, 20}] -> validity 0b00000101 = 5
+  (let ((bs (m/make-array (m/TBool) 3 0 (m/empty-buf) (buf0 (bytes-byte 1)) (m/empty-buf) (vec) nil))
+        (ns (mk-i32-child)))
+    (m/make-array (m/TStruct) 3 1 (buf0 (bytes-byte 5)) (m/empty-buf) (m/empty-buf) (vec bs ns) nil)))
+
+(def- mk-dict-arr () -> m/Array
+  ;; Base chunk: ["A", "B"]; delta chunk: ["C"]; indices: [0, 2, 1, null, 9 (oob -> null)]
+  (let* ((c0 (m/make-array (m/TUtf8) 2 0 (m/empty-buf)
+               (buf0 (bytes-concat (list (u32le 0) (u32le 1) (u32le 2)))) (buf0 "AB") (vec) nil))
+         (c1 (m/make-array (m/TUtf8) 1 0 (m/empty-buf)
+               (buf0 (bytes-concat (list (u32le 0) (u32le 1)))) (buf0 "C") (vec) nil))
+         (dict (m/make-dict 7 (m/TInt 8 t) (vec c0 c1) 3)))
+    (m/make-array (m/TUtf8) 5 1 (buf0 (bytes-byte 23)) (buf0 (bs (list 0 2 1 0 9))) (m/empty-buf) (vec) dict)))
+
+(def- mk-null-arr () -> m/Array
+  (m/make-array (m/TNull) 2 2 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec) nil))
+
+;; Build expected rows independently (derived from Arrow IPC dump spec + Python calculations).
+(def- expected-rows () -> (list (pair str str))
+  (list
+    (cons "rc-neg-control" "0:none|1:FAIL duplicate-want a|1:FAIL duplicate-got a|1:FAIL unknown-label c got=3|1:FAIL missing-label b|1:FAIL mismatch b want=2 got=X")
+    (cons "hex-empty" "")
+    (cons "hex-zero" "00")
+    (cons "hex-0f" "0f")
+    (cons "hex-f0" "f0")
+    (cons "hex-ff" "ff")
+    (cons "hex-multi" "000a7f80ff")
+    (cons "hex-ascii" "4172726f77")
+    (cons "schema-empty" "M -\n")
+    (cons "schema-rich"
+      (cat "M 6b31=7631,6b32=613d62\n"
+           "F 0 n635f6e756c6c null 1 - -\n"
+           "F 0 n635f626f6f6c bool 0 - 666d=6676\n"
+           "F 0 n635f6938 int8 1 - -\n"
+           "F 0 n635f753136 uint16 0 - -\n"
+           "F 0 n635f693332 int32 1 - -\n"
+           "F 0 n635f753634 uint64 0 - -\n"
+           "F 0 n635f663136 halffloat 1 - -\n"
+           "F 0 n635f663332 float 1 - -\n"
+           "F 0 n635f663634 double 1 - -\n"
+           "F 0 n635f75746638 utf8 1 d0/int8/1 -\n"
+           "F 0 n635f6c75746638 large_utf8 1 d0/int8/1 -\n"
+           "F 0 n635f62696e binary 1 - -\n"
+           "F 0 n635f6c62696e large_binary 1 - -\n"
+           "F 0 n635f6662696e fixed_size_binary[4] 0 - -\n"
+           "F 0 n635f643332 date32 1 - -\n"
+           "F 0 n635f643634 date64 1 - -\n"
+           "F 0 n635f743332 time32[ms] 1 - -\n"
+           "F 0 n635f743634 time64[ns] 1 - -\n"
+           "F 0 n635f747330 timestamp[s] 1 - -\n"
+           "F 0 n635f747331 timestamp[us,UTC] 1 - -\n"
+           "F 0 n635f647572 duration[s] 1 - -\n"
+           "F 0 n635f646563 decimal128(10,2) 1 - -\n"
+           "F 0 n635f6c697374 list 1 - -\n"
+           "F 1 n6974656d int32 1 - -\n"
+           "F 0 n635f6c6c697374 large_list 1 - -\n"
+           "F 1 n6974656d uint8 0 - -\n"
+           "F 0 n635f666c697374 fixed_size_list[2] 1 - -\n"
+           "F 1 n6974656d float 0 - -\n"
+           "F 0 n635f737472756374 struct 1 d1/uint16/0 -\n"
+           "F 1 n78 int16 0 - -\n"
+           "F 1 n79 map[sorted] 1 - -\n"
+           "F 2 n656e7472696573 struct 0 - -\n"
+           "F 0 n635f6d6170 map 1 - -\n"))
+    (cons "val-bool" "1,0,.")
+    (cons "val-i64" "-9223372036854775808,9223372036854775807,0")
+    (cons "val-u64" "18446744073709551615,42")
+    (cons "val-f16" "f3c00,fc100")
+    (cons "val-f32" "f40600000,f80000000")
+    (cons "val-f64" "f8000000000000000,f7ff0000000000000,f7ff8000000000001,f400c000000000000")
+    (cons "val-dec128" "d-1,d12345")
+    (cons "val-dec256" "d-42")
+    (cons "val-utf8" "x6869,x,x5a")
+    (cons "val-lutf8" "x6162")
+    (cons "val-bin" "x00ff")
+    (cons "val-lbin" "x0a0b")
+    (cons "val-fbin" "x010203,xa0b0c0")
+    (cons "val-list" "[],[10,20,.]")
+    (cons "val-llist" "[10,20]")
+    (cons "val-flist" "[10,20]")
+    (cons "val-map" "[{1,10},{2,20}]")
+    (cons "val-struct" "{1,10},.,{0,.}")
+    (cons "val-dict" "x41,x43,x42,.,.")
+    (cons "val-null" ".,.")
+    (cons "batch-empty" "B 0\n")
+    (cons "batch-proj" "B 3\nC 2: 1 0 .\nC 0: 18446744073709551615 42\n")
+    (cons "batch-fallback-idx" "B 1\nC 7: x0a0b\nC 1: x00ff\n")
+    (cons "table-empty" "M -\n")
+    (cons "table-two-batches"
+      (cat "M 74=31\n"
+           "F 0 n62 bool 0 - -\n"
+           "F 1 n63 int8 0 - -\n"
+           "B 3\nC 0: 1 0 .\n"
+           "B 2\nC 0: x010203 xa0b0c0\n"))))
+
+;; Format a comma-joined list of dump-value results.
+(def- dv-join ((arr m/Array) (n i64) (i i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) ",")
+    (dv-join arr n (fx+ i 1) (cons (d/dump-value arr i) acc))))
+
+;; Evaluate all data.arrow_ipc_dump exports.
+(def- actual-rows () -> (list (pair str str))
+  (let* ((b-empty (m/make-batch 0 (vec) (vec)))
+         (b-proj (m/make-batch 3 (vec (mk-bool-arr) (mk-u64-arr)) (vec 2 0)))
+         (b-fall (m/make-batch 1 (vec (mk-lbin-arr) (mk-bin-arr)) (vec 7)))
+         (sc-tbl (m/make-schema
+                   (vec (m/make-field "b" nil (m/TBool) nil (vec (fld "c" (m/TInt 8 t) nil)) nil))
+                   (list (cons "t" "1"))))
+         (tbl-empty (a/make-table (m/make-schema (vec) nil) nil nil))
+         (tbl-two (a/make-table sc-tbl
+                    (list (m/make-batch 3 (vec (mk-bool-arr)) (vec 0))
+                          (m/make-batch 2 (vec (mk-fbin-arr)) (vec 0)))
+                    nil)))
+    (list
+      (cons "rc-neg-control" (rc/run-self-neg-control))
+      (cons "hex-empty" (d/hex ""))
+      (cons "hex-zero" (d/hex (bs (list 0))))
+      (cons "hex-0f" (d/hex (bs (list 15))))
+      (cons "hex-f0" (d/hex (bs (list 240))))
+      (cons "hex-ff" (d/hex (bs (list 255))))
+      (cons "hex-multi" (d/hex (bs (list 0 10 127 128 255))))
+      (cons "hex-ascii" (d/hex "Arrow"))
+      (cons "schema-empty" (d/dump-schema (m/make-schema (vec) nil)))
+      (cons "schema-rich" (d/dump-schema (rich-schema)))
+      (cons "val-bool" (dv-join (mk-bool-arr) 3 0 nil))
+      (cons "val-i64" (dv-join (mk-i64-arr) 3 0 nil))
+      (cons "val-u64" (dv-join (mk-u64-arr) 2 0 nil))
+      (cons "val-f16" (dv-join (mk-f16-arr) 2 0 nil))
+      (cons "val-f32" (dv-join (mk-f32-arr) 2 0 nil))
+      (cons "val-f64" (dv-join (mk-f64-arr) 4 0 nil))
+      (cons "val-dec128" (dv-join (mk-dec128-arr) 2 0 nil))
+      (cons "val-dec256" (dv-join (mk-dec256-arr) 1 0 nil))
+      (cons "val-utf8" (dv-join (mk-utf8-arr) 3 0 nil))
+      (cons "val-lutf8" (dv-join (mk-lutf8-arr) 1 0 nil))
+      (cons "val-bin" (dv-join (mk-bin-arr) 1 0 nil))
+      (cons "val-lbin" (dv-join (mk-lbin-arr) 1 0 nil))
+      (cons "val-fbin" (dv-join (mk-fbin-arr) 2 0 nil))
+      (cons "val-list" (dv-join (mk-list-arr) 2 0 nil))
+      (cons "val-llist" (dv-join (mk-llist-arr) 1 0 nil))
+      (cons "val-flist" (dv-join (mk-flist-arr) 1 0 nil))
+      (cons "val-map" (dv-join (mk-map-arr) 1 0 nil))
+      (cons "val-struct" (dv-join (mk-struct-arr) 3 0 nil))
+      (cons "val-dict" (dv-join (mk-dict-arr) 5 0 nil))
+      (cons "val-null" (dv-join (mk-null-arr) 2 0 nil))
+      (cons "batch-empty" (d/dump-batch b-empty))
+      (cons "batch-proj" (d/dump-batch b-proj))
+      (cons "batch-fallback-idx" (d/dump-batch b-fall))
+      (cons "table-empty" (d/dump-table tbl-empty))
+      (cons "table-two-batches" (d/dump-table tbl-two)))))
+
+(def xa-cli-main () -> i64 !io
+  (rc/verify-rows "arrow_ipc_dump_fx" (expected-rows) (actual-rows)))

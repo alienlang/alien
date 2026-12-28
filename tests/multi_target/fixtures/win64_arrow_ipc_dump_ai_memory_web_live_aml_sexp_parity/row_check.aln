@@ -1,0 +1,150 @@
+;;; Strict row checker and canonical formatting helpers for the Win64 parity fixtures.
+;;; Rejects duplicate labels (in got or want), unknown labels, missing labels, and wrong values.
+;;; Pure checking core `check-rows` returns (pair fail-count report-lines) so negative controls
+;;; can verify every rejection path without spawning subprocesses.
+
+(module row_check
+  (export hex-bytes hex-u64 esc-line b2s verify-rows check-rows run-self-neg-control)
+
+  ;; Lowercase hex digit character byte for nibble 0..15.
+  (def- hex-dig ((n i64)) -> i64
+    (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+  ;; Lowercase hex encoding of raw bytes in s.
+  (def- hex-bytes-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             ((sb1 !strbuf) (strbuf-push-byte! sb (hex-dig (fxshr b 4)))))
+        (hex-bytes-loop s (fx+ i 1) n (strbuf-push-byte! sb1 (hex-dig (fxand b 15)))))))
+
+  (def hex-bytes ((s str)) -> str
+    (let ((n (len s)))
+      (hex-bytes-loop s 0 n (strbuf-new (fx+ 1 (fx* 2 n))))))
+
+  ;; 16 lowercase hex digits of IEEE-754 f64 bit pattern (avoids fixnum truncation of bit 63).
+  (def- hex-u64-loop ((u int) (k i64) (acc (list i64))) -> str
+    (if (fx<= k 0)
+      (hex-u64-emit acc (strbuf-new 16))
+      (let ((d (mod u 16)))
+        (hex-u64-loop (/ u 16) (fx- k 1) (cons (if (fixnump d) d 0) acc)))))
+
+  (def- hex-u64-emit ((ds (list i64)) (sb !strbuf)) -> str
+    (if (null ds)
+      (strbuf-to-str sb)
+      (hex-u64-emit (cdr ds) (strbuf-push-byte! sb (hex-dig (car ds))))))
+
+  (def hex-u64 ((x f64)) -> str
+    (hex-u64-loop (f64->bits x) 16 nil))
+
+  ;; Escape control bytes and backslash so every row value prints on one unambiguous ASCII line.
+  (def- esc-line-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 92) (esc-line-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= b 10) (esc-line-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= b 13) (esc-line-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= b 9) (esc-line-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((or (fx< b 32) (fx>= b 127))
+           (let* (((sb1 !strbuf) (strbuf-push-str! sb "\\x"))
+                  ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-dig (fxshr b 4)))))
+             (esc-line-loop s (fx+ i 1) n (strbuf-push-byte! sb2 (hex-dig (fxand b 15))))))
+          (t (esc-line-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  (def esc-line ((s str)) -> str
+    (esc-line-loop s 0 (len s) (strbuf-new (fx+ 8 (len s)))))
+
+  ;; Render boolean as "true"/"false" (never "ok").
+  (def b2s ((b bool)) -> str (if b "true" "false"))
+
+  ;; Index expected rows into a map, detecting duplicate expected labels.
+  (def- index-want ((want (list (pair str str))) (m (map str str)) (errs (list str)))
+      -> (pair (map str str) (list str))
+    (if (null want)
+      (cons m errs)
+      (let* ((k (car (car want))) (v (cdr (car want))))
+        (if (has m k)
+          (index-want (cdr want) m (cons (cat "FAIL duplicate-want " k) errs))
+          (index-want (cdr want) (put m k v) errs)))))
+
+  ;; Walk got rows: check duplicate, unknown, and value mismatch; emit every verified row.
+  (def- walk-got ((got (list (pair str str))) (want (map str str)) (seen (map str bool))
+                  (errs (list str)) (lines (list str)))
+      -> (tuple (map str bool) (list str) (list str))
+    (if (null got)
+      (vec seen errs lines)
+      (let* ((k (car (car got))) (v (cdr (car got))))
+        (cond
+          ((has seen k)
+           (walk-got (cdr got) want seen (cons (cat "FAIL duplicate-got " k) errs) lines))
+          ((not (has want k))
+           (walk-got (cdr got) want (put seen k t) (cons (cat "FAIL unknown-label " k " got=" (esc-line v)) errs) lines))
+          (t
+           (let ((wv (get-or want k "")))
+             (if (equal v wv)
+               (walk-got (cdr got) want (put seen k t) errs (cons (cat k "=" (esc-line v)) lines))
+               (walk-got (cdr got) want (put seen k t)
+                 (cons (cat "FAIL mismatch " k " want=" (esc-line wv) " got=" (esc-line v)) errs) lines))))))))
+
+  ;; Report every expected label absent from seen.
+  (def- check-missing ((want (list (pair str str))) (seen (map str bool)) (errs (list str))) -> (list str)
+    (if (null want)
+      errs
+      (let ((k (car (car want))))
+        (if (has seen k)
+          (check-missing (cdr want) seen errs)
+          (check-missing (cdr want) seen (cons (cat "FAIL missing-label " k) errs))))))
+
+  ;; Pure strict row comparison: returns (pair error-count (list output-lines)).
+  (def check-rows ((want (list (pair str str))) (got (list (pair str str)))) -> (pair i64 (list str))
+    (let* ((iw (index-want want (map) nil))
+           (wm (car iw))
+           (e0 (cdr iw))
+           (wg (walk-got got wm (map) e0 nil))
+           (seen (at wg 0))
+           (e1 (at wg 1))
+           (lines (at wg 2))
+           (e2 (check-missing want seen e1))
+           (all-errs (reverse e2))
+           (out (append (reverse lines) all-errs)))
+      (cons (len all-errs) out)))
+
+  ;; Extract FAIL lines from check-rows output so negative controls assert distinct failure reasons.
+  (def- only-fails ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((s (car xs)))
+        (only-fails (cdr xs)
+          (if (and (fx>= (len s) 5) (string-eq-at s 0 "FAIL ")) (cons s acc) acc)))))
+
+  ;; Format a check-rows outcome as "<fail-count>:<semicolon-joined FAIL lines or none>".
+  (def- neg-fmt ((res (pair i64 (list str)))) -> str
+    (let ((fs (only-fails (cdr res) nil)))
+      (cat (str (car res)) ":" (if (null fs) "none" (string-join fs ";")))))
+
+  ;; Self negative control: verify check-rows rejects duplicate-want, duplicate-got, unknown, missing, and mismatch distinctly.
+  (def run-self-neg-control () -> str
+    (let* ((base (list (cons "a" "1") (cons "b" "2")))
+           (c-ok (neg-fmt (check-rows base base)))
+           (c-dup-want (neg-fmt (check-rows (list (cons "a" "1") (cons "a" "1")) (list (cons "a" "1")))))
+           (c-dup-got (neg-fmt (check-rows base (list (cons "a" "1") (cons "b" "2") (cons "a" "1")))))
+           (c-unk (neg-fmt (check-rows base (list (cons "a" "1") (cons "b" "2") (cons "c" "3")))))
+           (c-mis (neg-fmt (check-rows base (list (cons "a" "1")))))
+           (c-val (neg-fmt (check-rows base (list (cons "a" "1") (cons "b" "X"))))))
+      (cat c-ok "|" c-dup-want "|" c-dup-got "|" c-unk "|" c-mis "|" c-val)))
+
+  ;; Emit all verified rows, print any errors and exit 1 on failure, else print "complete" and exit 0.
+  (def- print-lines ((xs (list str))) -> i64 !io
+    (if (null xs) 0
+      (progn (print (car xs)) (print-lines (cdr xs)))))
+
+  (def verify-rows ((suite str) (want (list (pair str str))) (got (list (pair str str)))) -> i64 !io
+    (let* ((res (check-rows want got))
+           (nerr (car res))
+           (lines (cdr res)))
+      (print-lines lines)
+      (if (fx= nerr 0)
+        (progn (print (cat "rows " (str (len got)))) (print "complete") 0)
+        (progn (print (cat "FAILED " suite " errors=" (str nerr))) 1)))))
