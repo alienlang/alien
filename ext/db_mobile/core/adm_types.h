@@ -3,7 +3,7 @@
  * and shared CRC32C / little-endian / name-encoding helpers.
  *
  * Binary layouts match lib/db_mobile/store.aln and lib/db_mobile/segment.aln
- * byte-for-byte (docs/ALIEN-DB-MOBILE-STORAGE-DESIGN.md sections 3.2, 5.3, 6.4, 6.6).
+ * exactly (docs/designs/db/alien-db-mobile-storage-design.md: 3.2, 5.3, 6.4, 6.6).
  */
 #ifndef ADM_TYPES_H
 #define ADM_TYPES_H

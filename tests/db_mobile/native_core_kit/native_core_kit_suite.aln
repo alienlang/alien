@@ -345,7 +345,7 @@
     (unguarded (cdr names) txt
       (if (equal (folder-errors (car names) txt "" "") (on-each (nb/targets) (cat (car names) ": a header declares nothing") nil)) acc (cons (car names) acc)))))
 
-;; A header with nothing but a macro is fine, and its macro is still known everywhere. An ABI header must declare functions.
+;; A header with nothing but a macro is fine, and its macro is still known everywhere. Each ABI header must exist and declare functions.
 (def- check-header-kinds () -> i64 !io
   (let* ((own "#ifndef ADM_ID_MACRO_H\n#define ADM_ID_MACRO_H\n#define ADM_ID(x) (x)\n#endif\n") (used "int adm_y(int a) { return ADM_ID(a); }\n")
          (top "extern int ADM_ID(adm_missing_public);\n") (called "ADM_ID(...) calls a macro, and macros are not expanded")
@@ -361,9 +361,13 @@
                          (equal (funcall gaps own) "")
                          (equal (funcall gaps (s/replace-all own "ADM_ID(x) (x)" "adm_codec_s_cpu(x) 0")) "the call of adm_codec_s_cpu in a constructor"))
                     "a macro of such a header is refused in a declaration at file scope and is no call of adm_codec_s_cpu")
-           (clean (unguarded (list "adm_apple_hooks.h" "adm_core.h" "adm_leaf_s.h" "adm_store.h" "adm_types.h")
-                             (cat "/* int adm_x(void); */\ntypedef int adm_t;\nstatic inline int adm_in(int a) { return a; }\n" own) nil)
-                  "an ABI header whose function declarations are gone fails on all 6 targets")))))
+           (fx+ (clean (unguarded (list "adm_apple_hooks.h" "adm_core.h" "adm_leaf_s.h" "adm_store.h" "adm_types.h")
+                                  (cat "/* int adm_x(void); */\ntypedef int adm_t;\nstatic inline int adm_in(int a) { return a; }\n" own) nil)
+                        "an ABI header whose function declarations are gone fails on all 6 targets")
+                (verdict (equal (header-errors nil nil (map))
+                                (list "adm_types.h: not found" "adm_store.h: not found" "adm_leaf_s.h: not found"
+                                      "adm_core.h: not found" "adm_apple_hooks.h: not found"))
+                         "missing ABI headers are named"))))))
 
 ;; provider-errors and host-contract on fixed lists of functions.
 (def- check-providers () -> i64 !io
@@ -531,10 +535,13 @@
 ;; Builds and checks everything in the empty folder wd.
 (def- run ((root str) (wd str)) -> Tally (!io !fs !fs-ro !exec !actors !try)
   (let* ((dir (sh/path-join root "ext/db_mobile/core")) (named (sh/getenv "ADM_NATIVE_CORE_DIR")) (native (or named (sh/path-join dir "native")))
-         (has-core (sh/file-p (sh/path-join native "adm_native_core.aln"))) (hns (hdrs dir)) (hts (texts dir hns)))
-    (if (and (not has-core) (or (not (null named)) (sh/exists-p native)))
-      (make-tally (verdict nil (cat (if (null named) "" "ADM_NATIVE_CORE_DIR: ") "no adm_native_core.aln in \"" native "\"")) 0)
-      (match (nb/shared-macros hts)
+         (has-core (sh/file-p (sh/path-join native "adm_native_core.aln"))) (hns (hdrs dir)) (gone (absent (abi-headers) hns nil)))
+    (cond
+      ((not (null gone)) (make-tally (clean gone "required ABI headers") 0))
+      ((and (not has-core) (or (not (null named)) (sh/exists-p native)))
+       (make-tally (verdict nil (cat (if (null named) "" "ADM_NATIVE_CORE_DIR: ") "no adm_native_core.aln in \"" native "\"")) 0))
+      (t (let ((hts (texts dir hns)))
+        (match (nb/shared-macros hts)
         ((r/Err e) (make-tally (verdict nil e) 0))
         ((r/Ok shared)
          (let* ((e (make-env root wd native has-core (read-file (sh/path-join dir "adm_core.h")) (read-file (sh/path-join dir "adm_types.h"))
@@ -543,7 +550,7 @@
              (early (fx+ (check-rules e) (fx+ (check-real-c e) (fx+ (check-cross) (fx+ (check-header-kinds) (fx+ (check-text) (fx+ (check-hooks) (fx+ (check-providers) (fx+ (check-headers) (fx+ (check-elf root wd) (check-macho root wd)))))))))))
              (bs (builds e (nb/targets) "core" nil (builds e (list "x86-64-linux" "aarch64-linux-android" "aarch64-apple-ios") "full" t nil)))
              (made (failures (sh/run-parallel 8 (all-specs root bs)) 0)))
-           (if (fx> made 0) (make-tally (fx+ early made) 0) (check-all e bs early))))))))
+           (if (fx> made 0) (make-tally (fx+ early made) 0) (check-all e bs early))))))))))
 
 ;; Checks what the compile commands wrote, after early failures.
 (def- check-all ((e Env) (bs (list Build)) (early i64)) -> Tally (!io !fs !fs-ro !exec !try)
