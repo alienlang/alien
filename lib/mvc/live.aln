@@ -15,10 +15,11 @@
     live-stream-cfg live-client-js live-client-ev-js live-assets live-base
     BootMsg BootReady BootGet BootStop BootReply BootIs boot-cell-start boot-cell-loop boot-cell-get boot-cell-ready!
     boot-cell-stop LiveApp liveapp-handle liveapp-cell liveapp-registry live-serve-routes live-app-stop
-    live-base-tenant)
+    live-base-tenant live-ch-eq-p)
 
   (import result :as res)
   (import acr_net :as net)
+  (import ct :as ct)
   (import crypto :as crypto)
   (import json :as json)
   (import uri :as uri)
@@ -111,6 +112,12 @@
   (def- (probe-due-p s) ((ss (Sess s))) -> bool !io
     (or (fx= (sess-probes ss) 0) (and (fx= (sess-probes ss) 1) (fx>= (fx- (now-ns) (sess-probe-ns ss)) 2000000000))))
 
+  ;; True iff ch names the session's channel (the lane's channel token): compared byte-wise without an early exit.
+  ;; Callers guard a LiveLaneAck channel with (stringp ch) first (like stream-live-probe), so a malformed
+  ;; ack whose channel is nil or a number is ignored without raising; the guard stays at the match site
+  ;; because --strict-types forbids an 'any' parameter here.
+  (def live-ch-eq-p ((ch str) (want str)) -> bool (ct/ct-eq ch want))
+
   ;; Send one LsLaneProbe for the unanswered call (counted, at most two per call) and wait until dl for its
   ;; LiveLaneAck; an answer that arrives later is applied by late-ack.
   (def- (probe-once s) ((env SessEnv) (ss (Sess s)) (dl i64)) -> (Sess s) (!io !actors !try)
@@ -129,7 +136,7 @@
         (await-ack
           (recv-match
             ((ms/StreamLivePubAck c ok) (late-ack ss c (if ok 'applied 'dropped)))
-            ((ms/LiveLaneAck ch c st) :when (equal ch (sess-ch ss)) (late-ack ss c st))
+            ((ms/LiveLaneAck ch c st) :when (and (stringp ch) (live-ch-eq-p ch (sess-ch ss))) (late-ack ss c st))
             ((ms/StreamLiveMintAck c ok) (late-ack ss c (if ok 'minted 'refused)))
             ((:after ms) ss))
           dl))))
@@ -437,7 +444,7 @@
                 ((lr/LsStop gg r) (stop-now env ss gg r))
                 ((lr/LrHeartbeatAck _) (sess-with-hb-out ss nil))
                 ((ms/StreamLivePubAck c ok) (late-ack ss c (if ok 'applied 'dropped)))
-                ((ms/LiveLaneAck ch c st) :when (equal ch (sess-ch ss)) (late-ack ss c st))
+                ((ms/LiveLaneAck ch c st) :when (and (stringp ch) (live-ch-eq-p ch (sess-ch ss))) (late-ack ss c st))
                 ((ms/StreamLiveMintAck c ok) (late-ack ss c (if ok 'minted 'refused)))
                 (_ ss)
                 ((:after (wait-ms ss)) ss))))))))
