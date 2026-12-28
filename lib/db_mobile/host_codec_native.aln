@@ -33,17 +33,24 @@
     (let ((n (cstr-len-bounded ptr 0 max-len)))
       (cond ((fx< n 0) nil) ((fx= n 0) "") (t (ffi-read-str ptr n))))))
 
+;; Scan a readable fixed-width record field, including the last byte reserved for NUL.
+(def- read-rec-cstr ((rec int) (off i64) (end i64)) -> (? str) !ffi
+  (let ((nul (ffi-find-byte rec off end 0)))
+    (cond ((fx< nul 0) nil) ((fx= nul off) "")
+          (t (ffi-read-str (ffi-ptr-add rec off) (fx- nul off))))))
+
 ;; Write Alien string s plus a trailing NUL byte into dst[0..cap); returns true on fit, false otherwise.
 (def- write-cstr-fit ((dst int) (cap int) (s str)) -> bool !ffi
   (let ((n (len s)))
     (if (or (ffi-ptr-null? dst) (< cap (fx+ n 1))) nil
-      (progn (if (fx> n 0) (ffi-write-bytes dst n s) nil) (ffi-write-u8 dst n 0) t))))
+      (progn (ffi-write-bytes dst n s) (ffi-write-u8 dst n 0) t))))
 
-;; Write raw bytes s into out[0..out-cap) and store len(s) into *out-len; nil s or a short buffer is ADM_ERR_BAD_ARG.
+;; Write a record to the already checked output pointers, or reject nil and short buffers.
 (def- write-rec-out ((out int) (out-cap int) (out-len int) (s (? str))) -> i64 !ffi
-  (let ((n (if (null s) 0 (len s))))
-    (if (or (null s) (ffi-ptr-null? out) (ffi-ptr-null? out-len) (< out-cap n)) (HC-ERR-BAD-ARG)
-      (progn (if (fx> n 0) (ffi-write-bytes out n s) nil) (ffi-write-u64 out-len 0 n) (HC-OK)))))
+  (if (null s) (HC-ERR-BAD-ARG)
+    (let ((n (len s)))
+      (if (< out-cap n) (HC-ERR-BAD-ARG)
+        (progn (ffi-write-bytes out n s) (ffi-write-u64 out-len 0 n) (HC-OK))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Validators & Name Encoding (Reusing db_mobile.store & db_mobile.segment)
@@ -61,19 +68,30 @@
 (def hc-edition-dir-valid ((dir-name int)) -> bool !ffi
   (let ((s (read-cstr-max dir-name 19))) (if (null s) nil (st/edition-dir-valid-p s))))
 
+;; Check bytes up to the first NUL, returning the length or -1 on an invalid byte or size.
+;; Clearing bit 5 of each byte's distance from 'A' maps both letter ranges to 0..25.
+(def- raw-name-ptr-loop ((p int) (i i64) (max-len i64)) -> i64 !ffi
+  (let ((c (ffi-read-u8 p i)))
+    (cond ((fx= c 0) i)
+          ((and (fx< i max-len)
+                (or (fx<= (fxand (fx- c 65) 223) 25)
+                    (fx<= (fxand (fx- c 48) 255) 9) (fx= c 95) (fx= c 45)))
+           (raw-name-ptr-loop p (fx+ i 1) max-len))
+          (t -1))))
+
+;; Validate raw database name (1..120 bytes of [a-zA-Z0-9_-]).
+(def hc-raw-name-valid ((name int)) -> bool !ffi
+  (and (not (ffi-ptr-null? name)) (fx> (raw-name-ptr-loop name 0 120) 0)))
+
 ;; Check whether byte c is permitted in a raw database name [a-zA-Z0-9_-].
 (def- raw-name-char-p ((c i64)) -> bool
   (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90))
       (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 45)))
 
-;; Verify all bytes in s[i..n) are valid raw database name characters.
+;; Verify all bytes in s[i..n) are valid raw database name characters. Encoding already owns
+;; the string, and checking it there beats reading foreign bytes a second time.
 (def- raw-name-loop ((s str) (i i64) (n i64)) -> bool
   (cond ((fx>= i n) t) ((not (raw-name-char-p (char-code-at s i))) nil) (t (raw-name-loop s (fx+ i 1) n))))
-
-;; Validate raw database name (1..120 bytes of [a-zA-Z0-9_-]).
-(def hc-raw-name-valid ((name int)) -> bool !ffi
-  (let ((s (read-cstr-max name 120)))
-    (if (null s) nil (let ((n (len s))) (and (fx>= n 1) (fx<= n 120) (raw-name-loop s 0 n))))))
 
 ;; Encode valid raw database name s[i..n) into sb, escaping uppercase A..Z as +a..+z.
 (def- encode-name-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -122,8 +140,9 @@
 ;; Return 1 iff fname is an engine file that initial creation never writes (fail-closed :on-error 1).
 (def hc-post-create-engine-file ((fname int)) -> i64 !ffi
   (let ((s (read-cstr-max fname 32)))
-    (if (and (not (null s)) (st/engine-file-name-p s) (not (equal s "manifest.0"))
-             (not (equal s "manifest.1")) (not (equal s "genesis.adms")) (not (equal s "log-1.adml")))
+    (if (and (not (null s)) (fx> (len s) 0)
+             (let ((c (byte s 0))) (or (fx= c 108) (fx= c 115)))
+             (not (equal s "log-1.adml")) (st/engine-file-name-p s))
       1 0)))
 
 ;; ---------------------------------------------------------------------------
@@ -139,6 +158,12 @@
         (HC-ERR-BAD-ARG)
         (let ((fname (st/intent-failed-name boot-known bid)))
           (if (and (not (null fname)) (write-cstr-fit out out-cap fname)) (HC-OK) (HC-ERR-BAD-ARG)))))))
+
+;; Return true iff foreign ptr[off..off+n) equals Alien string s[i..n).
+(def- ptr-eq-str ((p int) (off i64) (s str) (i i64) (n i64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((not (fx= (ffi-read-u8 p (fx+ off i)) (char-code-at s i))) nil)
+        (t (ptr-eq-str p off s (fx+ i 1) n))))
 
 ;; Check whether C string at ptr begins with the exact 15-byte prefix ".intent-failed-".
 (def- has-intent-prefix-p ((ptr int) (i i64)) -> bool !ffi
@@ -171,8 +196,8 @@
     (let* ((mode (ffi-read-u8 rec 0))
            (cls (ffi-read-u8 rec 1))
            (hb (ffi-read-u64 rec 8))
-           (ed (read-cstr-max (ffi-ptr-add rec 16) 16))
-           (nm (read-cstr-max (ffi-ptr-add rec 33) 240)))
+           (ed (read-rec-cstr rec 16 33))
+           (nm (read-rec-cstr rec 33 274)))
       (if (or (null ed) (null nm) (not (fixnump hb)) (fx< hb 1) (fx> hb (dbt/DB-U60-MAX)))
         (HC-ERR-BAD-ARG)
         (write-rec-out out out-cap out-len
@@ -229,8 +254,8 @@
     (HC-ERR-BAD-ARG)
     (let* ((mode (ffi-read-u8 rec 0))
            (cls (ffi-read-u8 rec 1))
-           (ed (read-cstr-max (ffi-ptr-add rec 2) 16))
-           (nm (read-cstr-max (ffi-ptr-add rec 19) 240)))
+           (ed (read-rec-cstr rec 2 19))
+           (nm (read-rec-cstr rec 19 260)))
       (if (or (null ed) (null nm))
         (HC-ERR-BAD-ARG)
         (write-rec-out out out-cap out-len (st/enc-destroy-rec (st/make-destroyrec mode cls ed nm)))))))
@@ -257,9 +282,9 @@
   (if (or (ffi-ptr-null? rec) (ffi-ptr-null? out) (ffi-ptr-null? out-len))
     (HC-ERR-BAD-ARG)
     (let* ((bk (not (fx= (ffi-read-u8 rec 0) 0)))
-           (bid (read-cstr-max (ffi-ptr-add rec 1) 128))
-           (ed (read-cstr-max (ffi-ptr-add rec 130) 16))
-           (nm (read-cstr-max (ffi-ptr-add rec 147) 240)))
+           (bid (read-rec-cstr rec 1 130))
+           (ed (read-rec-cstr rec 130 147))
+           (nm (read-rec-cstr rec 147 388)))
       (if (or (null bid) (null ed) (null nm))
         (HC-ERR-BAD-ARG)
         (write-rec-out out out-cap out-len (st/enc-failed-rec (st/make-writefailedrec bk bid ed nm)))))))
@@ -307,12 +332,6 @@
 ;; ---------------------------------------------------------------------------
 ;; Wave 2A: Pure Mountinfo, Edition Classifier, Name Parsers & Error Mappers
 ;; ---------------------------------------------------------------------------
-
-;; Return true iff foreign ptr[off..off+n) equals Alien string s[i..n).
-(def- ptr-eq-str ((p int) (off i64) (s str) (i i64) (n i64)) -> bool !ffi
-  (cond ((fx>= i n) t)
-        ((not (fx= (ffi-read-u8 p (fx+ off i)) (char-code-at s i))) nil)
-        (t (ptr-eq-str p off s (fx+ i 1) n))))
 
 ;; Parse canonical unsigned decimal u60 in ptr[i..e) (no leading zero except "0"); returns -1 on invalid.
 (def- ptr-parse-u60 ((p int) (i i64) (e i64) (acc i64) (first bool)) -> i64 !ffi
@@ -415,8 +434,7 @@
 
 ;; Validate AlienTouch bridge storeId (1..64 bytes of [a-zA-Z0-9_-]); returns ADM_OK (0) or ADM_ERR_BAD_ARG (-1).
 (def hc-bridge-validate-store-id ((sid int)) -> i64 !ffi
-  (let ((n (if (ffi-ptr-null? sid) -1 (cstr-len-bounded sid 0 64))))
-    (if (and (fx>= n 1) (raw-name-loop (ffi-read-str sid n) 0 n)) 0 -1)))
+  (if (and (not (ffi-ptr-null? sid)) (fx> (raw-name-ptr-loop sid 0 64) 0)) 0 -1))
 
 ;; Direct hardware-accelerated streaming Castagnoli CRC32C leaf (non-NULL, 0 <= len <= 256 MiB).
 (def hc-crc32c-update-hw ((crc i64) (p int) (n int)) -> i64 !ffi (ffi-crc32c-update crc p n))
