@@ -3,13 +3,68 @@
 ;;; `lib/audio_rt/adsp_native_leaf_s.aln` (Wave 3C Typed Alien-S C11 retirement).
 
 (import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target expose-i64-inlines
-           compile-sanitizer-main probe-sanitizer compile-driver-object))
+           compile-sanitizer-main probe-sanitizer))
 (import native.native_leaf_layout :only (records))
 (import bridges.c_header_layout :as abi)
 (import bridges.leaf_suite_helpers :only (each))
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
+
+;; A pooled subprocess job and its outcome, as handed to sh/run-parallel.
+(type EnvPairs (list (pair str (? str))))
+(type SubJob (tuple str (list str) (? EnvPairs) (? str) (? i64)))
+(type SubRes (tuple str i64 str str i64))
+
+;; The decimal value of s from i, or -1 when s is empty, longer than 9 digits, or holds a non-digit.
+(def- decimal-value ((s str) (i i64) (acc i64)) -> i64
+  (cond ((or (fx= (len s) 0) (fx> (len s) 9)) -1)
+        ((fx>= i (len s)) acc)
+        ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+         (decimal-value s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+        (t -1)))
+
+;; Env `name` parsed as an integer in 1..16; 0 means unset, empty, out of range, or not one to two ASCII digits.
+(def- env-int ((name str)) -> i64 (!fs-ro !exec)
+  (let ((v (sh/getenv name)))
+    (cond
+      ((not (stringp v)) 0)
+      ((fx< (len v) 1) 0)
+      ((fx> (len v) 2) 0)
+      ((not (and (fx>= (byte v 0) 48) (fx<= (byte v 0) 57))) 0)
+      ((and (fx> (len v) 1) (not (and (fx>= (byte v 1) 48) (fx<= (byte v 1) 57)))) 0)
+      (t
+       (let ((n (decimal-value v 0 0)))
+         (cond
+           ((fx< n 1) 0)
+           ((fx> n 16) 16)
+           (t n)))))))
+
+;; Parallel width of this suite's subprocess pools: AUDIO_RT_SUB_JOBS in 1..16, else 2 when the package runner
+;; already runs this suite beside others (ALIEN_AUDIO_RT_JOBS above 1, so several pooled suites on a 16 GiB runner
+;; never oversubscribe RAM), else min(4, nproc). OMP_NUM_THREADS never widens the pool, since every job is already
+;; a process and the width must not multiply.
+(def- sub-jobs () -> i64 (!fs-ro !exec)
+  (let ((n (env-int "AUDIO_RT_SUB_JOBS")))
+    (if (fx> n 0)
+      n
+      (let ((c (sh/nproc)))
+        (cond
+          ((fx> (env-int "ALIEN_AUDIO_RT_JOBS") 1) (if (fx< c 2) c 2))
+          ((fx< c 1) 1)
+          ((fx> c 4) 4)
+          (t c))))))
+
+;; Run every spec in one bounded pool and return the results in submission order, or nil when the pool did not
+;; return exactly one result per spec. A job list that is empty returns the empty result at once and never starts
+;; the pool, so absent audit tools are a success path, not a pool failure. The pool timeout stays nil, as every
+;; serial check had no budget beyond the one inside its own argv, so a slow job fails its own check instead of a
+;; budget nobody chose. A failed pool never decides pass or fail by itself; the caller reports the first real
+;; failure, or this pool failure when there is none.
+(def- pool-run ((specs (list SubJob))) -> (? (list SubRes)) (!io !fs-ro !exec !actors !try)
+  (if (null specs) nil
+    (let (((rs (list SubRes)) (sh/run-parallel (sub-jobs) specs)))
+      (if (fx= (len rs) (len specs)) rs nil))))
 
 ;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
 (def- rd-u16 ((bs str) (off i64)) -> i64
@@ -109,24 +164,43 @@
        (let ((r (sh/exec-cmd (list lnm "-u" obj) "")))
          (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))
 
-;; Compile and verify each target spec `(tgt extra kind minos)`; returns -1 on fail, else skip count (>= 0).
-(def- run-target-specs ((alien str) (src str) (wd str) (hdr str) (nm (? str)) (lnm (? str)) (re (? str))
-                        (xs (list (vec any))) (emit-h bool) (skips i64)) -> i64 (!io !fs-ro !exec)
+;; One pooled spec for one target compile (exact serial argv); only the first spec emits the header.
+(def- target-spec ((alien str) (src str) (wd str) (hdr str) (sp (vec any)) (emit-h bool)) -> SubJob !exec
+  (let* ((tgt (at sp 0)) (extra (at sp 1))
+         (obj (sh/path-join wd (cat "adsp_leaf_" tgt ".o")))
+         (hargs (if emit-h (list "--emit-header" hdr) nil))
+         (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
+                      (append extra (append hargs (list "--file" src "--out-obj" obj))))))
+    (vec tgt cmd nil nil nil)))
+
+;; Pool specs for every target spec, ids in order.
+(def- target-specs ((alien str) (src str) (wd str) (hdr str) (xs (list (vec any))) (first bool)) -> (list SubJob) !exec
+  (if (null xs) nil
+    (cons (target-spec alien src wd hdr (car xs) first)
+          (target-specs alien src wd hdr (cdr xs) nil))))
+
+;; Verify every pooled build in spec order, returning -1 on the first failure with the serial message.
+(def- verify-targets ((wd str) (hdr str) (nm (? str)) (lnm (? str)) (re (? str))
+                      (xs (list (vec any))) (rs (list SubRes)) (skips i64)) -> i64 (!io !fs-ro !exec)
   (if (null xs)
     skips
-    (let* ((sp (car xs))
-           (tgt (at sp 0)) (extra (at sp 1)) (kind (at sp 2)) (mver (at sp 3))
+    (let* ((sp (car xs)) (r (car rs))
+           (tgt (at sp 0)) (kind (at sp 2)) (mver (at sp 3))
            (obj (sh/path-join wd (cat "adsp_leaf_" tgt ".o")))
-           (hargs (if emit-h (list "--emit-header" hdr) nil))
-           (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
-                        (append extra (append hargs (list "--file" src "--out-obj" obj)))))
-           (rc (sh/exec-cmd cmd ""))
-           (vr (if (fx= (at rc 0) 0)
+           (vr (if (fx= (at r 1) 0)
                  (if (fx> mver 0) (verify-macho-obj obj kind mver lnm) (verify-elf-obj obj kind nm re))
                  -1)))
       (if (fx< vr 0)
-        (progn (print-err (cat "[FAIL] native_leaf_s_test target " tgt ":\n" (at rc 1) (at rc 2))) -1)
-        (run-target-specs alien src wd hdr nm lnm re (cdr xs) nil (fx+ skips vr))))))
+        (progn (print-err (cat "[FAIL] native_leaf_s_test target " tgt ":\n" (at r 2) (at r 3))) -1)
+        (verify-targets wd hdr nm lnm re (cdr xs) (cdr rs) (fx+ skips vr))))))
+
+;; Compile every target spec in one pool, then verify each in order; returns -1 on fail, else skip count (>= 0).
+(def- run-target-specs ((alien str) (src str) (wd str) (hdr str) (nm (? str)) (lnm (? str)) (re (? str))
+                        (xs (list (vec any))) (emit-h bool) (skips i64)) -> i64 (!io !fs-ro !exec !actors !try)
+  (if (null xs)
+    skips
+    (let ((rs (pool-run (target-specs alien src wd hdr xs emit-h))))
+      (if (null rs) -1 (verify-targets wd hdr nm lnm re xs rs skips)))))
 
 ;; Return true iff `text` contains register name `reg` not preceded or followed by an identifier/hex char.
 (def- has-reg-token-p ((text str) (reg str) (pos i64)) -> bool
@@ -393,19 +467,35 @@ int main(void)
                      (t (print "[OK] native_leaf_s_test (_WIN32 fallback wraparound)")
                         (print "[SKIP] native_leaf_s_test (_WIN32 fallback UBSan): sanitizer runtime unavailable") 1)))))))
 
-;; Compile one translation unit per public header with `cxx`, so a header that stops standing alone fails.
-(def- cxx-headers-ok-p ((cxx str) (flags (list str)) (inc str) (headers (list str))) -> bool (!io !exec)
-  (if (null headers)
-    t
-    (let ((r (sh/exec-cmd (append (list cxx "-std=c++17" "-D_WIN32=1" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" (cat "-I" inc))
-                                 flags (list "-include" (car headers) "-x" "c++" "/dev/null")) "")))
-      (if (fx= (at r 0) 0)
-        (cxx-headers-ok-p cxx flags inc (cdr headers))
-        (progn (print-err (cat "[FAIL] public header as C++17 with _WIN32 (" (car headers) "):\n" (at r 2))) nil)))))
+;; One pooled spec for one header syntax check (exact serial argv); the check writes nothing, so headers never race.
+(def- cxx-spec ((cxx str) (flags (list str)) (inc str) (hdr str)) -> SubJob !exec
+  (vec hdr
+       (append (list cxx "-std=c++17" "-D_WIN32=1" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" (cat "-I" inc))
+               flags (list "-include" hdr "-x" "c++" "/dev/null"))
+       nil nil nil))
+
+;; Pool specs for one compiler over its headers, ids in order.
+(def- cxx-specs ((cxx str) (flags (list str)) (inc str) (headers (list str))) -> (list SubJob) !exec
+  (if (null headers) nil
+    (cons (cxx-spec cxx flags inc (car headers)) (cxx-specs cxx flags inc (cdr headers)))))
+
+;; First failing header of one compiler's pooled checks with the serial message, or "" when every check passed.
+(def- cxx-pool-error ((headers (list str)) (rs (list SubRes))) -> str
+  (cond ((null headers) "")
+        ((fx= (at (car rs) 1) 0) (cxx-pool-error (cdr headers) (cdr rs)))
+        (t (cat "[FAIL] public header as C++17 with _WIN32 (" (car headers) "):\n" (at (car rs) 3)))))
+
+;; Check every header with one compiler in one pool; 0 on pass, -1 with the serial failure message otherwise.
+(def- cxx-compiler-check ((cxx str) (flags (list str)) (inc str) (headers (list str))) -> i64 (!io !exec !actors !try)
+  (let* ((rs (pool-run (cxx-specs cxx flags inc headers)))
+         (e (if (null rs) "check pool failed" (cxx-pool-error headers rs))))
+    (if (equal e "")
+      0
+      (progn (print-err e) -1))))
 
 ;; A plain _WIN32 include of every public header must stay clean C++17. Only a shim's own C file
 ;; defines ADSP_WIN32_INLINE_LEAVES, so the inline leaf copies never reach an embedder who includes one.
-(def- run-cxx-header-check ((inc str)) -> i64 (!io !exec)
+(def- run-cxx-header-check ((inc str)) -> i64 (!io !exec !actors !try)
   (let* ((headers (list "native/adsp_fifo.h" "native/adsp_gate.h" "native/adsp_swap_rack.h"
                         "clap/adsp_clap_adapter.h" "windows/adsp_wasapi.h" "apple/adsp_coreaudio_duplex.h"
                         "android/adsp_aaudio_duplex.h" "linux/adsp_rt_interpose.h"))
@@ -414,15 +504,11 @@ int main(void)
          (r-g
            (cond
              ((null g) 0)
-             ((cxx-headers-ok-p g (list "-Wold-style-cast") inc headers)
-              0)
-             (t -1)))
+             (t (cxx-compiler-check g (list "-Wold-style-cast") inc headers))))
          (r-c
            (cond
              ((null c) 0)
-             ((cxx-headers-ok-p c (list "-Wold-style-cast" "-Wpedantic") inc headers)
-              0)
-             (t -1))))
+             (t (cxx-compiler-check c (list "-Wold-style-cast" "-Wpedantic") inc headers)))))
     (cond ((and (null g) (null c)) (progn (print "[SKIP] native_leaf_s_test (public headers as C++17): no C++ compiler found") 1))
           ((or (fx< r-g 0) (fx< r-c 0)) -1)
           (t (progn (print "[OK] native_leaf_s_test (public headers alone as C++17 with _WIN32)") 0)))))
@@ -447,37 +533,67 @@ int main(void)
                       -1))))
     (progn (print "[SKIP] native_leaf_s_test (ADSP_USE_WIN64_COFF_OBJ): nm not found") 1)))
 
+;; One pooled spec for the mobile shim-leaf compile (exact serial argv), id is "leaf".
+(def- mobile-leaf-spec ((alien str) (root str) (tgt str) (leaf str)) -> SubJob !exec
+  (vec "leaf" (list alien "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                    "--target" tgt "--file" (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln")
+                    "--out-obj" leaf) nil nil nil))
+
+;; One pooled spec for the mobile driver compile (exact serial argv), id is "driver".
+(def- mobile-driver-spec ((alien str) (root str) (tgt str) (driver str)) -> SubJob !exec
+  (vec "driver" (list alien "--lib-dir" (sh/path-join root "lib") "-O2"
+                      "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" tgt
+                      "--file" (sh/path-join root "tests/audio_rt/bridges/native_mobile_leaf_driver.aln")
+                      "--out-obj" driver) nil nil nil))
+
 ;; Run the mobile driver against the same compiled shim leaf object used by native builds.
-(def- run-mobile-leaf-check ((root str) (cc str) (wd str) (tgt str)) -> i64 (!io !exec)
+(def- run-mobile-leaf-check ((root str) (cc str) (wd str) (tgt str)) -> i64 (!io !exec !actors !try)
   (let* ((alien (sh/path-join root "build/alien"))
          (leaf (sh/path-join wd "adsp_shim_leaf_s.o"))
          (driver (sh/path-join wd "mobile_leaf_driver.o"))
          (bin (sh/path-join wd "mobile_leaf_unit"))
-         (compile-leaf (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
-                                         "--target" tgt "--file" (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln")
-                                         "--out-obj" leaf) ""))
-         (compile-driver (sh/exec-cmd (list alien "--lib-dir" (sh/path-join root "lib") "-O2"
-                                           "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" tgt
-                                           "--file" (sh/path-join root "tests/audio_rt/bridges/native_mobile_leaf_driver.aln")
-                                           "--out-obj" driver) ""))
+         (rs (pool-run (list (mobile-leaf-spec alien root tgt leaf) (mobile-driver-spec alien root tgt driver))))
          (result (cond
-                   ((not (fx= (at compile-leaf 0) 0)) compile-leaf)
-                   ((not (fx= (at compile-driver 0) 0)) compile-driver)
+                   ((null rs) (vec 1 "" "mobile build pool failed"))
+                   ((not (fx= (at (car rs) 1) 0)) (vec (at (car rs) 1) (at (car rs) 2) (at (car rs) 3)))
+                   ((not (fx= (at (nth 1 rs) 1) 0)) (vec (at (nth 1 rs) 1) (at (nth 1 rs) 2) (at (nth 1 rs) 3)))
                    (t (let ((link (sh/exec-cmd (list cc driver leaf "-o" bin) "")))
                         (if (fx= (at link 0) 0) (sh/exec-cmd (list bin) "") link))))))
     (if (and (fx= (at result 0) 0) (equal (s/trim (at result 1)) "[OK] mobile shim leaf ABI and behavior"))
       (progn (print (s/trim (at result 1))) 0)
       (progn (print-err (cat "[FAIL] mobile shim leaf ABI:\n" (at result 1) (at result 2))) -1))))
 
-;; Build the existing leaf objects and their C-facing headers, failing before attempting the link.
-(def- build-unit-leaves ((root str) (wd str) (target str) (files (list (vec str)))) -> (list str) (!io !exec)
+;; One pooled spec for one unit-leaf object (exact serial argv), headers distinct per leaf.
+(def- leaf-spec ((root str) (wd str) (target str) (f (vec str))) -> SubJob !exec
+  (let* ((name (at f 0)) (obj (cat wd "/" name ".o")))
+    (vec name
+         (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd"
+               "-O2" "--verify-ir" "--target" target "--file" (sh/path-join root (at f 1))
+               "--out-obj" obj "--emit-header" (cat wd "/" name ".h"))
+         nil nil nil)))
+
+;; Pool specs for every leaf file, ids in order.
+(def- leaf-specs ((root str) (wd str) (target str) (files (list (vec str)))) -> (list SubJob) !exec
   (if (null files) nil
-    (let* ((f (car files)) (name (at f 0)) (obj (cat wd "/" name ".o"))
-           (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd"
-                                "-O2" "--verify-ir" "--target" target "--file" (sh/path-join root (at f 1))
-                                "--out-obj" obj "--emit-header" (cat wd "/" name ".h")) "")))
-      (if (fx= (at r 0) 0) (cons obj (build-unit-leaves root wd target (cdr files)))
-        (error (cat "compile " name ":\n" (at r 1) (at r 2)))))))
+    (cons (leaf-spec root wd target (car files)) (leaf-specs root wd target (cdr files)))))
+
+;; Object paths of every leaf file, in input order.
+(def- leaf-objs ((wd str) (files (list (vec str)))) -> (list str)
+  (if (null files) nil (cons (cat wd "/" (at (car files) 0) ".o") (leaf-objs wd (cdr files)))))
+
+;; Report the first leaf build failure with the serial message, or "" when every build passed.
+(def- leaf-build-error ((files (list (vec str))) (rs (list SubRes))) -> str
+  (cond ((null files) "")
+        ((fx= (at (car rs) 1) 0) (leaf-build-error (cdr files) (cdr rs)))
+        (t (cat "compile " (at (car files) 0) ":\n" (at (car rs) 2) (at (car rs) 3)))))
+
+;; Build the existing leaf objects and their C-facing headers in one pool, failing before attempting the link.
+(def- build-unit-leaves ((root str) (wd str) (target str) (files (list (vec str)))) -> (list str) (!io !exec !actors !try)
+  (let ((rs (pool-run (leaf-specs root wd target files))))
+    (if (null rs)
+      (error "leaf build pool failed")
+      (let ((e (leaf-build-error files rs)))
+        (if (equal e "") (leaf-objs wd files) (error e))))))
 
 ;; Build and execute the POSIX driver. Sanitizers instrument the real C translation units.
 (def- run-posix-check ((cmd (list str)) (inputs (list str)) (flags (list str)) (bin str) (label str)) -> i64 (!io !exec)
@@ -512,16 +628,54 @@ int main(void)
                     (progn (print "[SKIP] native_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable") 1))))
         (if (or (fx< vg 0) (fx< asan 0)) -1 (fx+ vg asan))))))
 
-;; Compile both Alien C-ABI drivers, with no C source wrapping their entrypoints.
-(def- unit-driver ((root str) (wd str) (name str)) -> str (!io !exec)
-  (or (compile-driver-object root (sh/path-join root (cat "tests/audio_rt/native/native_leaf_" name "_driver.aln")) ""
-                             (cat wd "/leaf_" name ".o")
-                             (list "--lib-dir" (sh/path-join root "tests/audio_rt")
-                                   "--lib-dir" (sh/path-join root "tests/audio_rt/bridges")))
-      (error (cat "compile native " name " driver"))))
+;; One pooled spec for the callback-context object build (exact serial argv), id is "ctx".
+(def- ctx-spec ((root str) (target str) (obj str)) -> SubJob !exec
+  (vec "ctx"
+       (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-static-mut"
+             "-O2" "--verify-ir" "--target" target "--file"
+             (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln") "--out-obj" obj)
+       nil nil nil))
+
+;; One pooled spec for the pthread worker driver build (exact compile-driver-object argv), id is "worker".
+(def- worker-spec ((root str) (target str) (obj str)) -> SubJob !exec
+  (vec "worker"
+       (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+             "--lib" "--lib-dir" (sh/path-join root "tests/audio_rt")
+             "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" target
+             "--file" (sh/path-join root "tests/audio_rt/native/native_leaf_thread_worker.aln")
+             "--out-obj" obj)
+       nil nil nil))
+
+;; One pooled spec for one Alien C-ABI driver build (exact compile-driver-object argv), id is `name`.
+(def- unit-spec ((root str) (target str) (name str) (obj str)) -> SubJob !exec
+  (vec name
+       (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+             "--lib-dir" (sh/path-join root "tests/audio_rt") "--lib-dir" (sh/path-join root "tests/audio_rt/bridges")
+             "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" target
+             "--file" (sh/path-join root (cat "tests/audio_rt/native/native_leaf_" name "_driver.aln"))
+             "--out-obj" obj)
+       nil nil nil))
+
+;; Report one failed driver build like compile-driver-object did, returning its raise text.
+(def- driver-fail ((obj str) (tail str) (r SubRes)) -> str !io
+  (progn (print-err (cat "[FAIL] compile " obj ":\n" (at r 2) (at r 3))) tail))
+
+;; Build the callback-context and both Alien C-ABI drivers in one pool, checking each in the serial order.
+(def- build-driver-objs ((root str) (wd str) (target str)) -> (list str) (!io !exec !actors !try)
+  (let* ((ctx (cat wd "/callback-context.o")) (worker (cat wd "/thread-worker.o"))
+         (rdir (cat wd "/leaf_posix.o")) (rwin (cat wd "/leaf_win.o"))
+         (rs (pool-run (list (ctx-spec root target ctx) (worker-spec root target worker)
+                             (unit-spec root target "posix" rdir) (unit-spec root target "win" rwin)))))
+    (cond
+      ((null rs) (error "driver build pool failed"))
+      ((not (fx= (at (car rs) 1) 0)) (error (cat "callback context object:\n" (at (car rs) 2) (at (car rs) 3))))
+      ((not (fx= (at (nth 1 rs) 1) 0)) (error (driver-fail worker "compile native pthread worker" (nth 1 rs))))
+      ((not (fx= (at (nth 2 rs) 1) 0)) (error (driver-fail rdir "compile native posix driver" (nth 2 rs))))
+      ((not (fx= (at (nth 3 rs) 1) 0)) (error (driver-fail rwin "compile native win driver" (nth 3 rs))))
+      (t (list ctx worker rdir rwin)))))
 
 ;; Build and exercise the native and Win32 inline variants, preserving every independent check.
-(def- run-host-unit ((root str) (wd str) (hdr str) (target str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-host-unit ((root str) (wd str) (hdr str) (target str) (cc str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (c99 (sh/exec-cmd (list cc "-std=c99" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" hdr) ""))
          (_c (if (not (fx= (at c99 0) 0)) (error (cat "--emit-header C99:\n" (at c99 2)))))
@@ -529,16 +683,8 @@ int main(void)
                      (list (vec "adsp_native_core_leaf_s" "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
                            (vec "adsp_plugin_leaf_s" "ext/audio_rt/native/adsp_plugin_leaf_s.aln")
                            (vec "adsp_clap_leaf_s" "ext/audio_rt/clap/adsp_clap_leaf_s.aln"))))
-         (ctx (cat wd "/callback-context.o"))
-         (a (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-static-mut"
-                               "-O2" "--verify-ir" "--target" target "--file"
-                               (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln") "--out-obj" ctx) ""))
-         (_a (if (not (fx= (at a 0) 0)) (error (cat "callback context object:\n" (at a 1) (at a 2)))))
-         (worker (cat wd "/thread-worker.o"))
-         (_w (or (compile-driver-object root (sh/path-join root "tests/audio_rt/native/native_leaf_thread_worker.aln")
-                                        "" worker (list "--lib" "--lib-dir" (sh/path-join root "tests/audio_rt")))
-                 (error "compile native pthread worker")))
-         (native (unit-driver root wd "posix")) (win (unit-driver root wd "win"))
+         (drv (build-driver-objs root wd target))
+         (ctx (car drv)) (worker (nth 1 drv)) (native (nth 2 drv)) (win (nth 3 drv))
          (probe (or (compile-sanitizer-main root target (cat wd "/san_probe_main.o")) (error "sanitizer probe main")))
          (rc-abi (cond ((not (s/contains target "-linux")) (print "[SKIP] native_leaf_s_test (header ABI): non-ELF host") 1)
                        ((null (find-tool "readelf")) (print "[SKIP] native_leaf_s_test (header ABI): readelf not found") 1)
@@ -558,7 +704,7 @@ int main(void)
       (+ rc-abi rc-posix rc-win rc-alias rc-cxx rc-mobile rc-coff))))
 
 ;; Entry point: compile & verify 9 targets (--verify-ir, 0 UND), audit atomics, and run unit + ASan/UBSan + Valgrind checks.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((root (find-root-at (sh/cwd) "lib/audio_rt/adsp_native_leaf_s.aln"))
          (alien (sh/path-join root "build/alien"))
          (src (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
