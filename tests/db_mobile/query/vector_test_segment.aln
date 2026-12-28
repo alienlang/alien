@@ -70,6 +70,27 @@
              (lambda ((row (pair i64 i64))) -> bool
                (code-is-p (vc/vec-seg-decode (craft-admv-seg (car row) 2 (list (cons 1 (list (cdr row) 0))))) 6))))))
 
+  ;; Pin every decoded field of the valid control beside each CRC-valid structural fault.
+  (def- one-segment-p ((raw str)) -> bool
+    (with-ok ((d (vc/vec-seg-decode raw)))
+      (let ((es (cdr (cdr d))))
+        (and (equal (car d) (vc/MetricL2)) (fx= (car (cdr d)) 1) (fx= (len es) 1)
+             (fx= (car (car es)) 1)
+             (equal (car (cdr (car es))) (vc/make-vectoken 1 1))
+             (fx= (f32-vec-len (cdr (cdr (car es)))) 1)
+             (f64= (f32-vec-ref (cdr (cdr (car es))) 0) 1.0)))))
+
+  ;; Version and both signed token words must be checked even when the CRC is valid.
+  (def- structural-edges-p () -> bool
+    (let* ((raw (craft-admv-seg 1 1 (list (cons 1 (list 1065353216)))))
+           (body (sub raw 0 (fx- (len raw) 4)))
+           (version (with-crc (cat (sub body 0 4) (bytes-byte 2) (sub body 5 (len body)))))
+           (token-a (with-crc (bytes-patch-u32 body 24 268435456)))
+           (token-b (with-crc (bytes-patch-u32 body 32 268435456))))
+      (and (one-segment-p raw) (code-is-p (vc/vec-seg-decode version) 6)
+           (one-segment-p raw) (code-is-p (vc/vec-seg-decode token-a) 6)
+           (one-segment-p raw) (code-is-p (vc/vec-seg-decode token-b) 6))))
+
   ;; Supply a fixed token to each hand-built canonical entry.
   (def- entry ((pk i64) (v f32-vec)) -> (pair i64 (pair vc/VecToken f32-vec))
     (cons pk (cons (vc/make-vectoken 1 1) v)))
@@ -77,7 +98,7 @@
   ;; Group 4: ADMV round-trip and exact decoder and recovery error codes.
   (def g-segment-codec-and-recovery () -> bool
     (let ((unit (f32-vec-set (f32-vec-make 2 0.0) 0 1.0)))
-      (and (segment-roundtrip-p) (rejects-crafted-segments-p)
+      (and (structural-edges-p) (segment-roundtrip-p) (rejects-crafted-segments-p)
            (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 5 unit) (entry 5 unit))) 1)
            (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 1 (f32-vec-make 3 1.0)))) 2)
            (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 1 (f32-vec-make 2 -0.0)))) 3)
