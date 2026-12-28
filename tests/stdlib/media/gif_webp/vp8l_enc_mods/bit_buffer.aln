@@ -1,0 +1,61 @@
+;;; Bit buffer definitions for vp8l_encoder.aln.
+
+(module gif_webp.vp8l_enc_mods.bit_buffer
+  (export w9-bitbuf-tests)
+  (import webp_encode_huff :as weh)
+  (import gif_webp.common :only (rgba32 set-i32s!))
+
+  ;; Builds a 15-bit canonical code table with MSB=1 on target symbol(s) for bit-buffer overflow testing.
+  (def- w9-mk-15bit-codes ((sz i64) (s0 i64) (s1 i64)) -> i32-vec
+    ;; rev_code = 32767 (0x7FFF, 15 bits with MSB=1 -> packed (32767 << 4) | 15 = 524287).
+    (let ((msb (fxor (fxshl 32767 4) 15)))
+      (set-i32s! (i32-vec-make sz (fxor (fxshl 21845 4) 15)) (s0 msb) (s1 msb))))
+
+  ;; Reference sequential BitW emission for one token list (tok-a, tok-b) starting from (bb0, nb0).
+  (def- w9-ref-emit-bw ((bw weh/BitW) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (gc weh/GroupCodes) (i i64)) -> str
+    (if (fx>= i ntok)
+      (weh/bitw-finish bw)
+      (let ((tb (i32-vec-ref tok-b i)))
+        (cond
+          ((fx= tb 0)
+           (let* ((px (i32-vec-ref tok-a i))
+                  (ge (i32-vec-ref (weh/groupcodes-g gc) (fxand (fxshr px 8) 255)))
+                  (re (i32-vec-ref (weh/groupcodes-r gc) (fxand (fxshr px 16) 255)))
+                  (be (i32-vec-ref (weh/groupcodes-b gc) (fxand px 255)))
+                  (ae (i32-vec-ref (weh/groupcodes-a gc) (fxand (fxshr px 24) 255)))
+                  (b1 (weh/bitw-put bw (fxshr ge 4) (fxand ge 15)))
+                  (b2 (weh/bitw-put b1 (fxshr re 4) (fxand re 15)))
+                  (b3 (weh/bitw-put b2 (fxshr be 4) (fxand be 15)))
+                  (b4 (weh/bitw-put b3 (fxshr ae 4) (fxand ae 15))))
+             (w9-ref-emit-bw b4 tok-a tok-b ntok gc (fx+ i 1))))
+          (t
+           (let* ((lp (weh/prefix-encode tb))
+                  (ge (i32-vec-ref (weh/groupcodes-g gc) (fx+ 256 (fxshr lp 24))))
+                  (dp (weh/prefix-encode (i32-vec-ref tok-a i)))
+                  (de (i32-vec-ref (weh/groupcodes-d gc) (fxshr dp 24)))
+                  (b1 (weh/bitw-put bw (fxshr ge 4) (fxand ge 15)))
+                  (b2 (weh/bitw-put b1 (fxand lp 524287) (fxand (fxshr lp 19) 31)))
+                  (b3 (weh/bitw-put b2 (fxshr de 4) (fxand de 15)))
+                  (b4 (weh/bitw-put b3 (fxand dp 524287) (fxand (fxshr dp 19) 31))))
+             (w9-ref-emit-bw b4 tok-a tok-b ntok gc (fx+ i 1))))))))
+
+  ;; Differential test of emit-tokens-single-sb & emit-tokens-meta-sb vs BitW across all nb in 0..31 with 15-bit codes
+  ;; and deb = 18 (dcode = 851,969), including Sol's exact nb = 6, len = 4096, dcode = 851,969 counterexample.
+  (def- w9-bitbuf-61bit-diff ((nb i64) (gc weh/GroupCodes) (tok-a i32-vec) (tok-b i32-vec) (meta i32-vec)) -> bool
+    (if (fx> nb 31) t
+      (let* ((bb (if (fx= nb 0) 0 (fxand 1431655765 (fx- (fxshl 1 nb) 1))))
+             (ref (w9-ref-emit-bw (weh/bitw-put (weh/bitw-new 4096) bb nb) tok-a tok-b 3 gc 0))
+             (got-s1 (weh/emit-tokens-single-sb (strbuf-new 256) 0 4096 bb nb tok-a tok-b 3 gc 0))
+             (got-meta (weh/emit-tokens-meta-sb (strbuf-new 256) 0 4096 bb nb tok-a tok-b 3 64 2 meta (vec gc) 0 0 0)))
+        (and (equal got-s1 ref) (equal got-meta ref) (w9-bitbuf-61bit-diff (fx+ nb 1) gc tok-a tok-b meta)))))
+
+  ;; Exercises 61-bit bit-buffer overflow regressions across all nb in 0..31.
+  (def w9-bitbuf-tests () -> bool
+    (let* ((gc (weh/make-groupcodes (w9-mk-15bit-codes 280 279 15) (w9-mk-15bit-codes 256 15 14)
+                                    (w9-mk-15bit-codes 256 15 14) (w9-mk-15bit-codes 256 15 14)
+                                    (w9-mk-15bit-codes 40 39 38)))
+           ;; Token 0: match len=4096, dcode=851,969 (n4=64 at nb=6); Token 1: literal (15,15,15,15); Token 2: len=3, dcode=65656.
+           (tok-a (set-i32s! (i32-vec-make 3 0) (0 851969) (1 (rgba32 15 15 15 15)) (2 65656)))
+           (tok-b (set-i32s! (i32-vec-make 3 0) (0 4096) (1 0) (2 3))))
+      (w9-bitbuf-61bit-diff 0 gc tok-a tok-b (i32-vec-make 16384 -16777216))))
+)

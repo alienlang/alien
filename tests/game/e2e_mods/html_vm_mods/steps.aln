@@ -1,0 +1,25 @@
+;;; Steps definitions for html_vm_scenarios.aln.
+
+(module e2e_mods.html_vm_mods.steps
+  (export reply-compile-ok pump-until-run sc-wrap)
+  (import game_bridge :as b)
+
+  ;; Helper steps: compile_res reply on worker w.
+  (def reply-compile-ok ((w-ref str)) -> (list any)
+    (list
+      (b/s-call "cId" (list "h" "cid") (list (b/r w-ref)))
+      (b/s-call0 (list w-ref "reply") (list (b/jmap (list
+        (cons "type" "compile_res") (cons "id" (b/r "cId")) (cons "ok" (b/jt))
+        (cons "totalMs" 1) (cons "compileMs" 0.5) (cons "wasmBytesLen" 1200)))))
+      (b/s-call0 (list "h" "flush") nil)))
+
+  ;; Helper steps: pump up to max-n frames until worker w has sent a `run` message.
+  (def pump-until-run ((w-ref str) (max-n i64)) -> (vec any)
+    (b/s-for "pi" 0 max-n
+      (list (b/s-if (b/jnot (b/jsome (b/rp (list w-ref "sent")) "x" (b/jeq (b/rp (list "x" "type")) "run")))
+              (list (b/s-call0 (list "h" "frame") nil))))))
+
+  ;; Helper: standard scenario wrapper returning step block.
+  (def sc-wrap ((body-var str) (opts any) (acts (list any))) -> (list any)
+    (append (list (b/s-call "h" "mkHarness" (list (b/r body-var) opts))) acts))
+)

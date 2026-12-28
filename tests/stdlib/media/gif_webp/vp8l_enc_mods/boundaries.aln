@@ -1,0 +1,65 @@
+;;; Boundaries definitions for vp8l_encoder.aln.
+
+(module gif_webp.vp8l_enc_mods.boundaries
+  (export w9-1d-dist-boundary w9-extra-regressions)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp_lossless :as webp)
+  (import gif_webp.common :only (all-calls? budget-err? first-fail mk-img ok peak-mem-cases? when-ok))
+  (import gif_webp.vp8l_enc_mods.fixtures :only (w9-grad w9-noise w9-copy-px! w9-fill-noise-u8! w9-pal128))
+  (import gif_webp.vp8l_enc_mods.presets :only (w9-check-rt))
+
+  ;; Tests 1D distance & ring-wraparound boundary on 1024x1025 (> 1,048,576 px) over a non-repeating noise background:
+  ;; ONLY the planted 64-pixel copy at d = 1,048,456 can match (proving d = 1,048,456 is emitted and compresses smaller
+  ;; than the unplanted control), while d = 1,048,457 is rejected for 1D encoding and both round-trip bit-identically.
+  (def w9-1d-dist-boundary () -> bool
+    (let* ((w 1024) (h 1025) (n (fx* w h)) (lim (c/codec-default-limits))
+           (opts (webp/webp-encode-opts 3 nil t 0 0))
+           ;; Control: pure non-repeating noise with ONLY the out-of-range d = 1,048,457 copy planted (pos 1088 -> 1,049,545).
+           (im-ctrl (mk-img w h (w9-copy-px! (w9-fill-noise-u8! 0 n 13579 (u8-vec-make (fxshl n 2) 0)) 1088 1049545 48)))
+           (enc-ctrl (ok (webp/webp-lossless-encode-with-opts im-ctrl opts lim)))
+           ;; Planted: identical noise + 48-pixel copy at exact max 1D distance d = 1,048,456 (pos 1024 -> 1,049,480).
+           (im-plant (mk-img w h (w9-copy-px! (w9-copy-px! (w9-fill-noise-u8! 0 n 13579 (u8-vec-make (fxshl n 2) 0))
+                                                           1088 1049545 48) 1024 1049480 48)))
+           (enc-plant (ok (webp/webp-lossless-encode-with-opts im-plant opts lim))))
+      (and (img/image-equal? im-ctrl (ok (webp/webp-lossless-decode-opts enc-ctrl lim)))
+           (img/image-equal? im-plant (ok (webp/webp-lossless-decode-opts enc-plant lim)))
+           (fx< (len enc-plant) (len enc-ctrl)))))
+
+  ;; Tests missing fixtures (256x256 grad/noise, 128x128 2/4/16/256/257 palettes), crows = 2^60-1 chunked round-trip,
+  ;; peak-mem-ok? 256 MiB / 64 MiB boundaries, 4096x4096 default budget, and LZ77 rejected-probe / work-exhaustion.
+  (def w9-extra-regressions ((lim c/CodecLimits)) -> str
+    (let* ((im-256g (w9-grad 256 256)) (im-256n (w9-noise 256 256 314159))
+           (p256 (w9-pal128 256))
+           ;; Sol W9C-03: chunk-rows = 2^60 - 1 on valid 1x2 chunked Image via legacy webp-lossless-encode!
+           (ch-max (ok (img/image-make-chunked 1 2 4 8 'rgba (vec (u8-vec-make 8 42)) 1152921504606846975)))
+           (ch-ok (img/image-equal? (ok (c/rgba8 ch-max lim))
+                                    (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode ch-max))))))
+           ;; Opus M1: Section 4.4 Phase 1..4 peak-memory preflight at exact CodecLimits / 64 MiB str / 256 MiB u8-vec / i32-vec bounds!
+           (lim16 (webp/webp-16mp-limits))
+           (mem-ok (peak-mem-cases? lim16
+                     (t 16384 1024 16777216 67108864 0 0 67108864)
+                     (nil 16384 1025 16793600 67174400 0 0 67108864)
+                     (nil 16384 1024 16777216 67108864 0 0 67108865)
+                     (nil 16384 4097 67125248 268500992 0 0 67108864)
+                     (nil 16384 8192 134217728 536870912 0 6 67108864)
+                     (nil 16 16 256 1024 0 0 1152921504606846975)
+                     (nil 16 16 256 1024 1152921504606846975 0 65536)
+                     (nil 0 0 0 0 0 0 0) (nil -1 -1 -1 -1 -1 0 -1) (nil 16 16 100 1024 0 0 65536)))
+           ;; 4096x4096 default budget (max-work = 0) under 16 MP limits
+           (im-4k (mk-img 4096 4096 (u8-vec-make (fx* 16777216 4) 55)))
+           (ok-4k (when-ok (s (webp/webp-lossless-encode-opts im-4k t lim16)) (fx> (len s) 20)))
+           ;; Sol W9C-05: two-candidate 4094/4095 rejected-probe & immediate work-exhaustion regression
+           ((lz2 !u8-vec) (u8-vec-set-u32 (w9-copy-px! (w9-fill-noise-u8! 0 8960 77777 (u8-vec-make (fx* 8960 4) 0)) 0 4100 4096)
+                                          (fxshl 4094 2) 4278190081))
+           (im-lz (mk-img 64 140 lz2)))
+      (first-fail ""
+        ("256g" (all-calls? w9-check-rt (im-256g 0 nil t lim) (im-256g 6 nil t lim)))
+        ("256n" (all-calls? w9-check-rt (im-256n 0 nil t lim) (im-256n 6 nil t lim)))
+        ("pal128" (all-calls? w9-check-rt ((w9-pal128 2) 0 t t lim) ((w9-pal128 4) 0 t t lim) ((w9-pal128 16) 0 t t lim)
+                                          (p256 0 t t lim) ((w9-pal128 257) 0 t t lim) (p256 6 t t lim)))
+        ("crows-max" ch-ok) ("peak-mem" mem-ok) ("4096x4096" ok-4k)
+        ;; Tight max-work just above preflight_min (19*8960 = 170,240) so work exhausts mid-LZ77 cleanly!
+        ("lz-reject-work" (and (w9-check-rt im-lz 3 nil t lim)
+                               (budget-err? (webp/webp-lossless-encode-with-opts im-lz (webp/webp-encode-opts 3 nil t 0 180000) lim)))))))
+)

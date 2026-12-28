@@ -1,0 +1,79 @@
+;;; Bit trees definitions for vp8l_w7.aln.
+
+(module gif_webp_hostile.vp8l_w7_mods.bit_trees
+  (export w7-put-bits w7-norm-1024 w7-norm-512 w7-norm-flat8 w7-norm-15bit w7-norm-15bit-hi)
+
+  ;; Writes n low bits of val into affine !u8-vec dst at bit offset pos.
+  (def w7-put-bits ((dst !u8-vec) (pos i64) (val i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0)
+      dst
+      (let* ((o (fxshr pos 3))
+             (sh (fxand pos 7))
+             (cur (u8-vec-ref dst o))
+             (nv (if (fx= (fxand val 1) 1) (fxor cur (fxshl 1 sh)) cur)))
+        (w7-put-bits (u8-vec-set dst o nv) (fx+ pos 1) (fxshr val 1) (fx- n 1)))))
+
+  ;; Writes a 11-symbol normal tree with code lengths [1,2,3,4,5,6,7,8,9,10,10] (exact 1024-entry LUT, 116 bits).
+  (def w7-norm-1024 ((dst !u8-vec) (pos i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (w7-put-bits dst pos 30 5))
+           ((d1 !u8-vec) (w7-put-bits d0 (fx+ pos 5) 546457856 30))
+           ((d2 !u8-vec) (w7-put-bits d1 (fx+ pos 35) 76695844 27))
+           ((d3 !u8-vec) (w7-put-bits d2 (fx+ pos 62) 149 10))
+           ((d4 !u8-vec) (w7-put-bits d3 (fx+ pos 72) 6958152 24)))
+      (w7-put-bits d4 (fx+ pos 96) 350494 20)))
+
+  ;; Writes a 10-symbol normal tree with code lengths [1,2,3,4,5,6,7,8,9,9] (exact 512-entry LUT, 112 bits).
+  (def w7-norm-512 ((dst !u8-vec) (pos i64)) -> !u8-vec
+    ;; use_max=1, sel=2, cap=8 (10 tokens) = 1 | (2<<1) | (8<<4) = 133 in 10 bits; rev4 lengths [8,4,12,2,10,6,14,1,9,9]
+    (let* (((d0 !u8-vec) (w7-put-bits dst pos 30 5))
+           ((d1 !u8-vec) (w7-put-bits d0 (fx+ pos 5) 546457856 30))
+           ((d2 !u8-vec) (w7-put-bits d1 (fx+ pos 35) 76695844 27))
+           ((d3 !u8-vec) (w7-put-bits d2 (fx+ pos 62) 133 10))
+           ((d4 !u8-vec) (w7-put-bits d3 (fx+ pos 72) 6958152 24)))
+      (w7-put-bits d4 (fx+ pos 96) (fxor 14 (fxor (fxshl 1 4) (fxor (fxshl 9 8) (fxshl 9 12)))) 16)))
+
+  ;; Writes a 256-symbol flat 8-bit normal tree (exact 256-entry LUT; 63 + 1024 bits).
+  (def w7-norm-flat8 ((dst !u8-vec) (pos i64) (i i64)) -> !u8-vec
+    (cond
+      ((fx= i 0)
+       (let* (((d0 !u8-vec) (w7-put-bits dst pos 30 5))
+              ((d1 !u8-vec) (w7-put-bits d0 (fx+ pos 5) 546457856 30))
+              ((d2 !u8-vec) (w7-put-bits d1 (fx+ pos 35) 76695844 27))
+              ((d3 !u8-vec) (w7-put-bits d2 (fx+ pos 62) 0 1)))
+         (w7-norm-flat8 d3 (fx+ pos 63) 1)))
+      ((fx> i 256) dst)
+      (t (w7-norm-flat8 (w7-put-bits dst pos 1 4) (fx+ pos 4) (fx+ i 1)))))
+
+  ;; Writes a 16-symbol 15-bit normal tree (lengths 1..15,15 -> 1024 + 32 = 1056 entries; sym 14 & 15 are 15-bit secondary codes!).
+  ;; Returns updated !u8-vec; consumes 136 bits (62 cl + 10 cap + 64 lengths).
+  (def w7-norm-15bit ((dst !u8-vec) (pos i64)) -> !u8-vec
+    ;; use_max=1, sel=2, cap=14 (16 tokens) = 1 | (2<<1) | (14<<4) = 229 in 10 bits.
+    ;; rev4 lengths 1..15,15 = [8,4,12,2,10,6,14,1,9,5,13,3,11,7,15,15]:
+    ;; first 6 (24b) = 6958152; next 6 (24b): 14|(1<<4)|(9<<8)|(5<<12)|(13<<16)|(3<<20) = 14+16+2304+20480+851968+3145728 = 4020510;
+    ;; last 4 (16b): 11|(7<<4)|(15<<8)|(15<<12) = 11+112+3840+61440 = 65403.
+    (let* (((d0 !u8-vec) (w7-put-bits dst pos 30 5))
+           ((d1 !u8-vec) (w7-put-bits d0 (fx+ pos 5) 546457856 30))
+           ((d2 !u8-vec) (w7-put-bits d1 (fx+ pos 35) 76695844 27))
+           ((d3 !u8-vec) (w7-put-bits d2 (fx+ pos 62) 229 10))
+           ((d4 !u8-vec) (w7-put-bits d3 (fx+ pos 72) 6958152 24))
+           ((d5 !u8-vec) (w7-put-bits d4 (fx+ pos 96) 4020510 24)))
+      (w7-put-bits d5 (fx+ pos 120) 65403 16)))
+
+  ;; Writes a normal tree with n symbols (n = 40 or 280) where syms 0..14 have lengths 1..15 and sym (n-1) has length 15 (Kraft=1).
+  ;; Consumes 141 bits for n=40 and 153 bits for n=280; returns affine !u8-vec directly.
+  (def w7-norm-15bit-hi ((dst !u8-vec) (pos i64) (n i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (w7-put-bits dst pos 30 5))
+           ((d1 !u8-vec) (w7-put-bits d0 (fx+ pos 5) 546457896 30))
+           ((d2 !u8-vec) (w7-put-bits d1 (fx+ pos 35) 93473060 27))
+           ((d3 !u8-vec) (w7-put-bits d2 (fx+ pos 62) 0 1))
+           ((d4 !u8-vec) (w7-put-bits d3 (fx+ pos 63) 6958152 24))
+           ((d5 !u8-vec) (w7-put-bits d4 (fx+ pos 87) 4020510 24))
+           ((d6 !u8-vec) (w7-put-bits d5 (fx+ pos 111) (fxor 123 (fxshl 15 8)) 13))
+           (p-gap (fx+ pos 124)))
+      (if (fx= n 40)
+        (let (((x1 !u8-vec) (w7-put-bits d6 p-gap (fxor 31 (fxshl 13 5)) 12)))
+          (w7-put-bits x1 (fx+ p-gap 12) 15 5))
+        (let* (((x1 !u8-vec) (w7-put-bits d6 p-gap (fxor 31 (fxshl 127 5)) 12))
+               ((x2 !u8-vec) (w7-put-bits x1 (fx+ p-gap 12) (fxor 31 (fxshl 115 5)) 12)))
+          (w7-put-bits x2 (fx+ p-gap 24) 15 5)))))
+)

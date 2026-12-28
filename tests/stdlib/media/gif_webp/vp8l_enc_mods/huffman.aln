@@ -1,0 +1,49 @@
+;;; Huffman definitions for vp8l_encoder.aln.
+
+(module gif_webp.vp8l_enc_mods.huffman
+  (export w9-huff-oracle-tests)
+  (import webp_huffman :as wh)
+  (import webp_encode_huff :as weh)
+  (import gif_webp.common :only (when-ok))
+
+  ;; Sums scaled Kraft weights (target = 128) and active symbol count of the CL header in a Normal VP8L tree stream.
+  (def- cl-tree-kraft-go ((bi wh/BitInput) (pos i64) (i i64) (ncl i64) (ksum i64) (act i64)) -> (pair i64 i64)
+    (if (fx>= i ncl)
+      (cons ksum act)
+      (let ((l (wh/read-bits bi pos 3)))
+        (cl-tree-kraft-go bi (fx+ pos 3) (fx+ i 1) ncl
+                          (if (fx> l 0) (fx+ ksum (fxshl 1 (fx- 7 l))) ksum)
+                          (if (fx> l 0) (fx+ act 1) act)))))
+
+  ;; Tests 1-symbol Normal (s=256), gapped {l[0]=1, l[260]=1}, equal-length-with-repeats (256x8) CL Kraft completeness,
+  ;; 61-bit log2-q8 overflow bounds, and unsatisfiable build-code-lengths termination.
+  (def w9-huff-oracle-tests () -> bool
+    (let* (;; (a) Normal singleton at symbol 256 (RLE needs 18+1 -> 2 CL symbols, zero-bit target singleton)
+           (s-sing (weh/bitw-finish (weh/write-huff-tree (weh/bitw-new 1024) (u8-vec-set (u8-vec-make 280 0) 256 1) 280)))
+           (ok-sing (when-ok (pr (wh/read-tree (wh/make-bitinput s-sing (fxshl (len s-sing) 3)) 0 280))
+                      (fx= (wh/huff-single (car pr)) 256)))
+           ;; (b) Gapped normal alphabet {l[0]=1, l[260]=1}
+           (l-gap (u8-vec-set (u8-vec-set (u8-vec-make 280 0) 0 1) 260 1))
+           (s-gap (weh/bitw-finish (weh/write-huff-tree (weh/bitw-new 1024) l-gap 280)))
+           (ok-gap (when-ok (pr (wh/read-tree (wh/make-bitinput s-gap (fxshl (len s-gap) 3)) 0 280))
+                     (let ((h (car pr)))
+                       (and (fx= (fxand (wh/read-symbol (wh/make-bitinput (bytes-byte 0) 8) 0 h) 4095) 0)
+                            (fx= (fxand (wh/read-symbol (wh/make-bitinput (bytes-byte 1) 8) 0 h) 4095) 260)))))
+           ;; (c) Equal-length-with-repeats: all 256 symbols length 8 must emit a Kraft-complete (>= 2-sym) CL tree
+           (s-eq8 (weh/bitw-finish (weh/write-huff-tree (weh/bitw-new 1024) (u8-vec-make 256 8) 256)))
+           (bi-eq8 (wh/make-bitinput s-eq8 (fxshl (len s-eq8) 3)))
+           (cl-st (cl-tree-kraft-go bi-eq8 5 0 (fx+ 4 (wh/read-bits bi-eq8 1 4)) 0 0))
+           (ok-eq8 (and (fx= (wh/read-bits bi-eq8 0 1) 0) (fx= (car cl-st) 128) (fx>= (cdr cl-st) 2)
+                        (when-ok (pr (wh/read-tree bi-eq8 0 256)) (fx= (wh/huff-root-bits (car pr)) 8))))
+           ;; (d) log2-q8 high-bit 61-bit fixnum bounds (x >= 2^52 must not wrap or trap)
+           (lut (weh/log2-mant-lut))
+           (ok-log2 (and (fx= (weh/log2-q8 lut 4503599627370496) 13312)
+                         (fx= (weh/log2-q8 lut 576460752303423488) 15104)
+                         (fx= (weh/log2-q8 lut 1152921504606846975) 15359)))
+           ;; (e) build-code-lengths must fail closed without hanging when m > 2^max-bits or max-bits out of 1..15
+           (f5 (i32-vec-make 5 1))
+           (bcl-zero? (lambda ((mb i64)) -> bool
+                        (let ((v (weh/build-code-lengths f5 0 5 mb)))
+                          (and (fx= (u8-vec-len v) 5) (fx= (u8-vec-ref v 0) 0))))))
+      (and ok-sing ok-gap ok-eq8 ok-log2 (funcall bcl-zero? 2) (funcall bcl-zero? 0) (funcall bcl-zero? 16))))
+)

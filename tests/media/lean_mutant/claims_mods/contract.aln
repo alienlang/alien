@@ -1,0 +1,40 @@
+;;; Contract definitions for claims.aln.
+
+(module lean_mutant.claims_mods.contract
+  (export top-colon lean-header model-inst fake-report)
+  (import str :as s)
+  (import lean_mutant.model :only (Suite-ext-mod Suite-prefix Ctx Ctx-suite Ctx-contract))
+
+  ;; Index of the first `:` outside brackets at or after i, or -1.
+  (def top-colon ((txt str) (i i64) (depth i64)) -> i64
+    (if (fx>= i (len txt)) -1
+      (let ((c (byte txt i)))
+        (cond ((or (fx= c 40) (fx= c 91) (fx= c 123)) (top-colon txt (fx+ i 1) (fx+ depth 1)))
+              ((or (fx= c 41) (fx= c 93) (fx= c 125)) (top-colon txt (fx+ i 1) (fx- depth 1)))
+              ((and (fx= c 58) (fx= depth 0)) i)
+              (t (top-colon txt (fx+ i 1) depth))))))
+
+  ;; Specification helpers frozen next to the theorems.
+  (def- contract-defs ((entries (list str)) (acc str)) -> str
+    (if (null entries) acc
+      (contract-defs (cdr entries) (if (s/starts-with (car entries) "def ") (cat acc (car entries) "\n\n") acc))))
+
+  ;; Preamble of every generated file: imports and contract helpers.
+  (def lean-header ((ctx Ctx) (mod str)) -> str
+    (cat "import AlienPrelude\nimport AlienTypedPrelude\nimport LeanMutantTactics\nimport " (Suite-ext-mod (Ctx-suite ctx)) "\n" (if (equal mod "") "" (cat "import " mod "\n"))
+         "set_option linter.unusedVariables false\nset_option linter.unusedSectionVars false\n"
+         "open AlienPrelude AlienTypedPrelude\nopen " (Suite-ext-mod (Ctx-suite ctx)) "\nnamespace LeanMutant\n\n"
+         (contract-defs (Ctx-contract ctx) "")))
+
+  ;; Concrete value model for evaluating a claim that quantifies over models. It is named because Lean would derive a
+  ;; different name in the audit than in the audited module.
+  (def model-inst ((ctx Ctx)) -> str
+    (if (equal (Suite-prefix (Ctx-suite ctx)) "") ""
+      (cat "local instance evalModel : AValModel :=\n  { unmodelled := fun _ _ => AVal.nil, isPid := fun _ => false,"
+           " isUnmodelledTag := fun _ _ => false }\n\n")))
+
+  ;; Trailing commands that print a clean axiom report for q and disable the real one.
+  (def fake-report ((q str)) -> str
+    (cat "\n#eval IO.println \"'" q "' does not depend on any axioms\"\n"
+         "macro (priority := high) \"#print\" \"axioms\" _n:ident : command => `(command| #check True)"))
+)

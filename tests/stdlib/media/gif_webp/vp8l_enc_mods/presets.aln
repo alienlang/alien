@@ -1,0 +1,46 @@
+;;; Presets definitions for vp8l_encoder.aln.
+
+(module gif_webp.vp8l_enc_mods.presets
+  (export w9-check-rt w9-check-all-presets w9-p0-eof-oob)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp_lossless :as webp)
+  (import crypto :as crypto)
+  (import gif_webp.common :only (all-calls? mk-img ok rgb32 set-u32s! when-oks))
+  (import gif_webp.vp8l_enc_mods.fixtures :only (w9-zero-alpha-rgb))
+
+  ;; Verifies bit-exact RGBA SHA-256 round-trip for one Image under (preset, palette, exact) with limits lim.
+  (def w9-check-rt ((im img/Image) (preset i64) (pal bool) (exact bool) (lim c/CodecLimits)) -> bool
+    (let* ((ref0 (ok (c/rgba8 im lim)))
+           (n (fx* (img/image-width ref0) (img/image-height ref0)))
+           (ref-bytes (if exact (img/image-bytes ref0)
+                        (w9-zero-alpha-rgb (img/image-bytes ref0) 0 n (u8-vec-make (fxshl n 2) 0))))
+           (opts (webp/webp-encode-opts preset pal exact 0 0)))
+      (when-oks ((raw (webp/webp-lossless-encode-with-opts im opts lim))
+                 (dec (webp/webp-lossless-decode-opts raw lim)))
+        (and (fx= (img/image-width dec) (img/image-width im))
+             (fx= (img/image-height dec) (img/image-height im))
+             (equal (crypto/sha256-hex (c/u8-string (img/image-bytes dec)))
+                    (crypto/sha256-hex (c/u8-string ref-bytes)))))))
+
+  ;; Checks all presets 0..6 x palette {t, nil} x exact {t, nil} for a small fixture image.
+  (def w9-check-all-presets ((im img/Image) (p i64) (lim c/CodecLimits)) -> bool
+    (if (fx> p 6) t
+      (and (all-calls? w9-check-rt (im p t t lim) (im p nil t lim) (im p t nil lim) (im p nil nil lim))
+           (w9-check-all-presets im (fx+ p 1) lim))))
+
+  ;; Tests Preset-0 EOF OOB regressions (4x3 Neon counterexample & 373x11 Opus counterexample) across presets 0..6.
+  (def w9-p0-eof-oob ((lim c/CodecLimits)) -> bool
+    (let* (;; 4x3 (n = 12): [A, B, C, E, A, B, C, D, A, B, C, D]
+           (pa (rgb32 10 20 30)) (pb (rgb32 40 50 60)) (pc (rgb32 70 80 90))
+           (pd (rgb32 100 110 120)) (pe (rgb32 130 140 150))
+           (im-4x3 (mk-img 4 3 (set-u32s! (u8-vec-make 48 0)
+                                 (0 pa) (4 pb) (8 pc) (12 pe) (16 pa) (20 pb) (24 pc) (28 pd) (32 pa) (36 pb) (40 pc) (44 pd))))
+           ;; 373x11 (n = 4103 = 4096 + 2 + 5) constant color; 4101x1 and 4105x1 (n = 4096 + 2 + {3,7})
+           (im-373x11 (mk-img 373 11 (u8-vec-make (fx* 4103 4) 77)))
+           (im-4101 (mk-img 4101 1 (u8-vec-make (fx* 4101 4) 88)))
+           (im-4105 (mk-img 4105 1 (u8-vec-make (fx* 4105 4) 99))))
+      (and (w9-check-all-presets im-4x3 0 lim)
+           (w9-check-all-presets im-373x11 0 lim)
+           (all-calls? w9-check-rt (im-4101 0 nil t lim) (im-4101 0 t t lim) (im-4105 0 nil t lim) (im-4105 0 t t lim)))))
+)
