@@ -31,7 +31,7 @@
   (import json_scan :as js)
   (import str :as s)
   (export register-safetensors-verbs! register-safetensors-context! safetensors-verb-names safetensors-teardown!
-          safetensors-context-new! st-open! st-close! st-list! st-load! st-load-into!
+          safetensors-context-new! safetensors-call! st-open! st-close! st-list! st-load! st-load-into!
           st-save-begin! st-save-add! st-save-commit! parse-st-header parse-st-index
           StTensor make-sttensor sttensor-name sttensor-dtype sttensor-shape sttensor-numel sttensor-nbytes
           sttensor-begin sttensor-shard)
@@ -269,9 +269,22 @@
 
   ;; ---- Header and index schemas ----
 
+  ;; The legacy format multiplies left to right in uint64. An early zero is legal,
+  ;; but a later zero cannot hide an overflowing prefix. Dims were already validated.
+  (def- empty-prefix-valid? ((shape (list i64)) (acc int)) -> bool
+    (cond
+      ((or (null shape) (fx= (car shape) 0)) t)
+      (t (let ((next (* acc (car shape))))
+           (and (< next 18446744073709551616) (empty-prefix-valid? (cdr shape) next))))))
+
+  ;; Keep the runtime's fixnum limit on the final count but use uint64 parity for empty shapes.
+  (def- st-shape-numel ((shape (list i64))) -> i64
+    (let ((n (rt/shape-numel shape)))
+      (if (and (fx= n 0) (not (empty-prefix-valid? shape 1))) -1 n)))
+
   ;; Builds a tensor after checking its element count, byte size and extent.
   (def- checked-tensor ((name str) (dtype str) (shape (list i64)) (offs (list i64)) (data-len i64)) -> Res
-    (let ((es (st-dtype-size dtype)) (numel (rt/shape-numel shape)))
+    (let ((es (st-dtype-size dtype)) (numel (st-shape-numel shape)))
       (cond
         ((fx= es 0) (bad (cat "unknown dtype for tensor " (st-pct-encode name))))
         ((fx> (length shape) 8) (bad "rank exceeds 8"))
@@ -799,9 +812,10 @@
           (let* (((slot rt/TensorSlot) (cdr r))
                  ((shape (list i64))
                   (if (eq (stentry-shape e) 'slot) (rt/tensorslot-shape slot) (stentry-shape e)))
-                 (want (rt/shape-numel shape)))
+                 (want (st-shape-numel shape)))
             (cond
               ((rt/tensorslot-is-cuda slot) (rt/err-val "ERR_UNSUPPORTED" "device tensors need the CUDA runtime"))
+              ((fx< want 0) (bad "shape product overflows"))
               ((not (fx= want (rt/tensorslot-numel slot)))
                (bad (cat "shape of tensor " (st-pct-encode (stentry-name e)) " has " (str want)
                          " elements, slot has " (str (rt/tensorslot-numel slot)))))
@@ -818,24 +832,30 @@
       (let (((o1 !strbuf) (if first out (strbuf-push-byte! out 44))))
         (push-dims! (strbuf-push-i64! o1 (car xs)) (cdr xs) nil))))
 
-  ;; Appends header members, laying tensors out back to back from off.
-  (def- push-members! ((out !strbuf) (es (list StOut)) (off i64)) -> !strbuf
-    (if (or (null es) (fx> (strbuf-len out) (MAX-HEADER)))
-      out
-      (let* ((e (car es)) (end (fx+ off (stout-nbytes e)))
-             ((o1 !strbuf) (json/strbuf-push-json-str! (strbuf-push-byte! out 44) (stout-name e)))
-             ((o2 !strbuf) (strbuf-push-str! (strbuf-push-str! o1 ":{\"dtype\":\"") (stout-dtype e)))
-             ((o3 !strbuf) (push-dims! (strbuf-push-str! o2 "\",\"shape\":[") (stout-shape e) t))
-             ((o4 !strbuf) (strbuf-push-i64! (strbuf-push-str! o3 "],\"data_offsets\":[") off))
-             ((o5 !strbuf) (strbuf-push-i64! (strbuf-push-byte! o4 44) end)))
-        (push-members! (strbuf-push-str! o5 "]}") (cdr es) end))))
+  ;; Appends one member, placing its payload immediately after the previous one.
+  (def- push-member! ((out !strbuf) (e StOut) (off i64) (end i64)) -> !strbuf
+    (let* (((o1 !strbuf) (json/strbuf-push-json-str! (strbuf-push-byte! out 44) (stout-name e)))
+           ((o2 !strbuf) (strbuf-push-str! (strbuf-push-str! o1 ":{\"dtype\":\"") (stout-dtype e)))
+           ((o3 !strbuf) (push-dims! (strbuf-push-str! o2 "\",\"shape\":[") (stout-shape e) t))
+           ((o4 !strbuf) (strbuf-push-i64! (strbuf-push-str! o3 "],\"data_offsets\":[") off))
+           ((o5 !strbuf) (strbuf-push-i64! (strbuf-push-byte! o4 44) end)))
+      (strbuf-push-str! o5 "]}")))
 
-  ;; Header text padded with spaces so that the data section starts on an 8-byte boundary.
-  (def- header-text ((es (list StOut))) -> str
-    (let* (((b0 !strbuf) (strbuf-push-str! (strbuf-new 1024) "{\"__metadata__\":{\"format\":\"pt\"}"))
-           ((b1 !strbuf) (strbuf-push-byte! (push-members! b0 es 0) 125))
-           (pad (fxand (fx- 0 (strbuf-len b1)) 7)))
-      (strbuf-to-str (strbuf-push-str! b1 (sub "       " 0 pad)))))
+  ;; Reserve the closing brace before every append. The cap is a multiple of 8,
+  ;; so padding cannot cross it. Measure exact member length only near the cap.
+  (def- finish-header ((out !strbuf) (es (list StOut)) (off i64)) -> (? str)
+    (if (null es)
+      (let* (((closed !strbuf) (strbuf-push-byte! out 125))
+             (pad (fxand (fx- 0 (strbuf-len closed)) 7)))
+        (strbuf-to-str (strbuf-push-str! closed (sub "       " 0 pad))))
+      (let* ((e (car es)) (end (fx+ off (stout-nbytes e))) (room (fx- (MAX-HEADER) (fx+ 1 (strbuf-len out)))))
+        ;; Escaping needs at most 6 bytes per name byte; 320 covers the fixed syntax,
+        ;; dtype, eight comma-delimited dimensions and two offsets at fixnum width.
+        (if (fx>= room (fx+ 320 (fx* 6 (len (stout-name e)))))
+          (finish-header (push-member! out e off end) (cdr es) end)
+          (let ((member (strbuf-to-str (push-member! (strbuf-new 256) e off end))))
+            (if (fx> (len member) room) nil
+              (finish-header (strbuf-push-str! out member) (cdr es) end)))))))
 
   ;; Coalesce small adjacent payloads in the old header buffer. Large and lone writes stay direct.
   (def- write-payloads! ((fd i64) (es (list StOut)) (off i64) (buf i64) (cap i64) (used i64)) -> i64 !ffi
@@ -869,8 +889,8 @@
 
   ;; Save resolved entries through the common atomic writer and return the file size.
   (def- save-file! ((path str) (es (list StOut))) -> Res !ffi
-    (let ((h (header-text es)))
-      (if (fx> (len h) (MAX-HEADER))
+    (let ((h (finish-header (strbuf-push-str! (strbuf-new 1024) "{\"__metadata__\":{\"format\":\"pt\"}") es 0)))
+      (if (null h)
         (bad "header exceeds the 64 MiB limit")
         (let-ok ((tmp (pg/path-guard-open-write-tmp path)))
           (let ((n (write-image! (pg/pathtemp-fd tmp) h es)))
@@ -1100,22 +1120,32 @@
         (bind-verbs! (rt/verb-register! reg (car (car vs)) (lambda ((st rt/RtState) (args (list str))) (f ctx st args)))
                      ctx (cdr vs)))))
 
-  ;; Single source for registration and resource-free collision checks.
+  ;; Expand inventory entries into name and handler pairs for the shared registry.
+  (defmacro st-verb-pairs (entries)
+    (if (null entries) nil
+      `(cons (cons ,(car (car entries)) ,(cadr (car entries))) (st-verb-pairs ,(cdr entries)))))
+
+  ;; Expand the same entries as direct calls, so effectful handlers do not escape.
+  (defmacro st-verb-call (ctx st name args entries)
+    (if (null entries) `(rt/err-val "ERR_UNKNOWN_VERB" ,name)
+      `(if (equal ,name ,(car (car entries)))
+         (,(cadr (car entries)) ,ctx ,st ,args)
+         (st-verb-call ,ctx ,st ,name ,args ,(cdr entries)))))
+
+  ;; Generate registry pairs and static dispatch from one inventory.
+  (defmacro st-verb-table (mode &rest params)
+    (let ((entries '(("ST_OPEN" st-open!) ("ST_OPEN_INDEX" st-open-index!) ("ST_CLOSE" st-close!)
+                     ("ST_LIST" st-list!) ("ST_INFO" st-info!) ("ST_LOAD" st-load!) ("ST_LOAD_INTO" st-load-into!)
+                     ("ST_LOAD_SLICE_INTO" st-load-slice-into!) ("ST_SAVE_BEGIN" st-save-begin!) ("ST_SAVE_ADD" st-save-add!)
+                     ("ST_SAVE_COMMIT" st-save-commit!) ("ST_SAVE_ABORT" st-save-abort!)
+                     ("ST_STAT" st-stat!) ("ST_TEARDOWN" st-teardown!))))
+      (if (eq mode 'specs)
+        `(st-verb-pairs ,entries)
+        `(st-verb-call ,@params ,entries))))
+
+  ;; First-class handlers for the shared verb registry.
   (def- verb-specs () -> (list (pair str Verb)) (!ffi !dyn)
-    (list (cons "ST_OPEN" st-open!)
-            (cons "ST_OPEN_INDEX" st-open-index!)
-            (cons "ST_CLOSE" st-close!)
-            (cons "ST_LIST" st-list!)
-            (cons "ST_INFO" st-info!)
-            (cons "ST_LOAD" st-load!)
-            (cons "ST_LOAD_INTO" st-load-into!)
-            (cons "ST_LOAD_SLICE_INTO" st-load-slice-into!)
-            (cons "ST_SAVE_BEGIN" st-save-begin!)
-            (cons "ST_SAVE_ADD" st-save-add!)
-            (cons "ST_SAVE_COMMIT" st-save-commit!)
-            (cons "ST_SAVE_ABORT" st-save-abort!)
-            (cons "ST_STAT" st-stat!)
-            (cons "ST_TEARDOWN" st-teardown!)))
+    (st-verb-table specs))
 
   ;; Enumerate verb names without allocating a native handle.
   (def- spec-names ((vs (list (pair str Verb))) (acc (list str))) -> (list str)
@@ -1129,11 +1159,17 @@
   (def- check-names ((names (list str)) (reg rt/VerbRegistry)) -> rt/VerbRegistry
     (if (null names) reg (check-names (cdr names) (rt/verb-register! reg (car names) nil))))
 
-  ;; Creates a thread-local context for direct handlers or for a verb registry.
+  ;; Creates a thread-local context for typed calls, direct handlers, or a verb registry.
   ;; After tearing down all states, its owner releases the context with ffi-handle-free.
   (def safetensors-context-new! () -> int !ffi
     (let ((ctx (ffi-handle-new (make-stroot 1 (map)))))
       (if (fx= ctx 0) (error "safetensors registry handle table full") ctx)))
+
+  ;; Typed entry for local clients that do not need the shared dynamic registry.
+  (def safetensors-call! ((ctx int) (st rt/RtState) (name str) (args (list str))) -> Res !ffi
+    (if (rt/rt-poisoned? st)
+      (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " name))
+      (st-verb-table call ctx st name args)))
 
   ;; Registers the verbs and returns (context . registry); safetensors-teardown! takes the context.
   ;; State lives on the calling thread, which must also dispatch the verbs.

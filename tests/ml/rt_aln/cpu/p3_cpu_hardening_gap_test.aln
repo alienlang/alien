@@ -1,0 +1,437 @@
+;;; CPU hardening not covered by the legacy leaf tests alone: exact HSTU results,
+;;; owned BF16 packs, and the Safetensors file and writer boundary.
+;;; Compiled and linked by tests/ml/run_ml_tests.aln (rt_aln).
+
+(import cpu.rt_iface :as rt)
+(import cpu.bf16 :as bf)
+(import cpu.hstu :as hstu)
+(import io.safetensors :as st)
+(import ml.safetensors :as stc)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+(extern-c c-truncate "truncate" ((path c-str) (size i64)) -> i32)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+(extern-c c-pthread-create "pthread_create" ((out c-ptr) (attr c-ptr) (entry c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-pthread-join "pthread_join" ((thread u64) (out c-ptr)) -> i32)
+
+;; Fail with the case and the exact words or contract result that differed.
+(def- check ((label str) (want any) (got any)) -> i64
+  (if (equal want got) 0
+    (error (cat label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+
+;; Unwrap a successful runtime result; a different result fails even if its payload looks valid.
+(def- ok ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Check the refusal reason as well as the result tag and code.
+(def- refused ((label str) (r (pair sym any)) (code str) (reason str)) -> i64
+  (check (cat label " result") 'err (car r))
+  (check (cat label " code") code (rt/rterr-code (cdr r)))
+  (check (cat label " reason: " (rt/rterr-msg (cdr r))) t (s/contains (rt/rterr-msg (cdr r)) reason)))
+
+;; Construct a handle from independent fixture bytes.
+(def- tensor ((env rt/RtState) (dt i64) (shape (list i64)) (raw str)) -> i64 !ffi
+  (rt/tensorslot-handle (ok "fixture allocation" (rt/rt-tensor-alloc-from-bytes! env dt shape raw))))
+
+;; Read every result lane in storage order, with no tolerance or NaN exception.
+(def- verify-words ((label str) (ptr i64) (width i64) (want (list i64)) (i i64)) -> i64 !ffi
+  (if (null want) 0
+    (let* ((off (fx* width i)) (got (if (fx= width 4) (ffi-read-u32 ptr off) (ffi-read-u16 ptr off))))
+      (check (cat label " lane " (str i)) (car want) got)
+      (verify-words label ptr width (cdr want) (fx+ i 1)))))
+
+;; Verify the output dtype, shape and exact contents before returning its handle.
+(def- expect-tensor ((label str) (env rt/RtState) (result (pair sym any)) (dt i64) (shape (list i64))
+                     (words (list i64))) -> i64 !ffi
+  (let* ((id (ok label result)) (x (ok label (rt/rt-tensor-get env id))))
+    (check (cat label " dtype") dt (rt/tensorslot-dtype x))
+    (check (cat label " shape") shape (rt/tensorslot-shape x))
+    (check (cat label " length") (length words) (rt/tensorslot-numel x))
+    (verify-words label (rt/tensorslot-host-ptr x) (rt/dtype-size dt) words 0)
+    id))
+
+;; Encode a short fixture or handle list without sharing a runtime converter.
+(def- (fixture-map a) ((f (fn (a) str)) (xs (list a)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (fixture-map f (cdr xs) (cons (f (car xs)) acc))))
+(def- f32s ((xs (list f64))) -> str
+  (bytes-concat (fixture-map (lambda ((x f64)) (bytes-u32 (f64->f32-bits x))) xs nil)))
+(def- u16s ((xs (list i64))) -> str
+  (bytes-concat (fixture-map (lambda ((x i64)) (sub (bytes-u32 x) 0 2)) xs nil)))
+(def- handle-args ((xs (list i64))) -> (list str)
+  (fixture-map (lambda ((x i64)) (str x)) xs nil))
+
+;; Two uneven sequences with signed, nonsymmetric Q/K/V and upstream gradients.
+;; The golden words use high-precision alpha*dot+bias, pointwise SiLU, and its
+;; analytical chain rule, rounding once to f32 after each complete reduction.
+(def- hstu-case! ((env rt/RtState) (label str) (dout i64) (inputs (list str)) (bias i64) (code str)
+                  (flags (list str)) (fwd (list i64)) (bwd (list i64))) -> i64 !ffi
+  (let ((args (append inputs (append (list (str bias) "2" "5" "1" "2" "4" code "0.375") flags))))
+    (expect-tensor (cat label " forward") env (hstu/hstu-fwd-handler env args) (rt/DT-F32) '(5 1 2) fwd)
+    (expect-tensor (cat label " dQ/dK/dV/dBias") env (hstu/hstu-bwd-handler env (cons (str dout) args))
+                   (rt/DT-F32) (list (length bwd)) bwd)))
+
+;; Position plus signed timestamp buckets: edges clamp and padded cells stay zero.
+(def- rel-bias! ((env rt/RtState) (off i64) (pos i64)) -> i64 !ffi
+  (let* ((time-bytes (bytes-concat (fixture-map (lambda ((x i64)) (bytes-u32 x)) '(0 3 4 30 29) nil)))
+         (times (tensor env (rt/DT-I32) '(5) time-bytes))
+         (weights (tensor env (rt/DT-F32) '(5) (f32s '(-0.125 0.375 -0.5 0.25 0.625))))
+         (args (append (handle-args (list off pos times weights)) '("2" "5" "1" "4" "1" "1" "5" "2"))))
+    (expect-tensor "relative position and timestamp bias" env (hstu/hstu-rel-bias-handler env args)
+      (rt/DT-F32) '(2 1 4 4)
+      '(3200253952 3200253952 1048576000 0 1061158912 3200253952 1040187392 0
+        0 0 3200253952 0 0 0 0 0 3200253952 3208642560 0 0 1063256064 3200253952 0 0 0 0 0 0 0 0 0 0))))
+
+;; Exercise the three divisors and both bias layouts, with live and masked off-diagonals.
+(def- hstu-checks! () -> i64 (!ffi !io)
+  (let* ((env (rt/rt-state-new 1)) (dims '(5 1 2)) (f32 (rt/DT-F32))
+         (q (tensor env f32 dims (f32s '(1.0 0.5 -0.5 1.0 0.25 -1.0 1.25 0.75 -1.5 0.25))))
+         (k (tensor env f32 dims (f32s '(-0.25 1.5 1.0 0.25 0.75 -0.5 -0.5 0.625 0.5 1.0))))
+         (v (tensor env f32 dims (f32s '(2.0 -1.0 -1.0 0.5 0.25 2.0 -2.0 1.0 0.75 -1.5))))
+         (dout (tensor env f32 dims (f32s '(0.5 1.0 -1.5 0.25 1.0 -0.5 0.75 -1.25 -2.0 0.75))))
+         (off (tensor env (rt/DT-I32) '(3) (cat (bytes-u32 0) (bytes-u32 3) (bytes-u32 5))))
+         (pos (tensor env f32 '(7) (f32s '(-0.75 0.375 -0.25 0.125 0.5 -0.625 0.875))))
+         (args (handle-args (list q k v off))) (dense (rel-bias! env off pos)))
+    (print "[PASS] HSTU dense position/time bias: 32 exact words")
+    (hstu-case! env "causal/max_s" dout args pos "1" '("0" "1" "0" "0")
+      '(1035521132 3174616172 1054050899 3193145939 3192875917 1046709886 3163325331 1007453075 3197702585 1042401727)
+      '(0 0 1041972020 3201717230 3187514699 1006700879 1032634970 3182424817
+        3196146121 1040406101 1041662691 3197595433 3178867560 1042889602 3158691521 1027985089
+        3208751852 3149466059 1043411448 3169600160 3199743212 1040657317 1033054592 3172682111
+        1030295657 3169390697 3197296289 1036732931 1014497451 3149529216 0 0 0 3206016931 1022257832 1008567286 0))
+    (print "[PASS] HSTU causal and max_s normalization: 47 exact words")
+    (hstu-case! env "noncausal/L_b" dout args pos "1" '("1" "0" "0" "0")
+      '(1039391590 1044836798 1057527872 3201560832 3196733363 1050128127 1018484699 3183726236 3206091193 1050790335)
+      '(1042054321 3184567873 1045541043 3205453432 3190363016 1009519721 1049640163 1039071184
+        3204534729 1048794709 1044950660 3200903563 3181802053 1046586541 1044273910 1043194241
+        3217140460 3157854667 1060432799 1042449018 3203767270 1043610161 1038356586 3164557481
+        1047869180 1032026491 3205684897 1045121539 1035040747 3185029713 0 1057692033
+        1061641837 3214856793 1060853058 1012008264 0))
+    (print "[PASS] HSTU noncausal and sequence normalization: 47 exact words")
+    (hstu-case! env "window/target/dense" dout args dense "-3" '("2" "0" "2" "2")
+      '(3190689140 1034816884 1075183083 3214278123 3160536093 3185701917 1051630713 3190725753 3189558654 1050463614)
+      '(0 0 1056182653 3219689307 3183394509 1031689148 1041827061 3191817778
+        3186279695 3194668303 1058970083 3214842339 3182096181 1043001141 3170784188 1040077756
+        3200206386 3194324847 1051726796 3177891087 3218414365 1044241629 1049268609 3174613505
+        3177313309 1021441053 3187864922 1046102935 1053889021 3189558654 0 0 0 0
+        3226695641 1055123868 0 0 0 0 3198782760 0 0 0 0 0 3209430684 0
+        0 0 0 3206316896 0 0 0 0 0 0 0 0 0 0))
+    (print "[PASS] HSTU window and target isolation, dense bias: 72 exact words")
+    (rt/rt-state-destroy! env)))
+
+;; HSTU does not use softmax. Check softmax and 1/sqrt(D) in the BF16 verb that does.
+(def- softmax-checks! () -> i64 (!ffi !io)
+  (let* ((env (rt/rt-state-new 1)) (dt (rt/DT-BF16))
+         (q (tensor env dt '(3 4) (u16s '(16256 16128 48896 16384 48896 16288 16000 49024 16384 49024 16128 16000))))
+         (k (tensor env dt '(3 4) (u16s '(49024 16128 16256 16000 16128 49024 0 16256 16320 16000 49024 16128))))
+         (v (tensor env dt '(3 2) (u16s '(16384 49024 49024 16320 16128 16448))))
+         (args (handle-args (list q k v))))
+    (expect-tensor "BF16 causal softmax" env (bf/attention-bf16 env (append args '("1"))) dt '(3 2)
+                   '(16384 49024 16330 48934 48591 16390))
+    (expect-tensor "BF16 noncausal softmax" env (bf/attention-bf16 env args) dt '(3 2)
+                   '(15874 16395 16301 15875 48591 16390))
+    (print "[PASS] BF16 softmax, causal mask and scale: 12 exact words")
+    (rt/rt-state-destroy! env)))
+
+;; The tensor table is the pack registry. Read its documented live-count word.
+(def- live ((env rt/RtState)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw env) 8))
+
+;; Pack a known weight matrix; packed GEMM is the consuming/unpacking API.
+(def- weights! ((env rt/RtState)) -> i64 !ffi (tensor env (rt/DT-F32) '(2 2) (f32s '(2.0 -1.0 0.5 3.0))))
+(def- pack! ((env rt/RtState) (w i64)) -> i64 !ffi (ok "WPACK" (bf/wpack-bf16 env (list (str w)))))
+(def- product! ((env rt/RtState) (a i64) (p i64)) -> (pair sym any) !ffi
+  (bf/gemm-packed-bf16 env (list (str a) (str p))))
+(def- free! ((env rt/RtState) (h i64)) -> i64 !ffi (ok "free tensor" (rt/rt-tensor-free! env h)))
+
+;; Run live packs through a single-threaded fork. The child first proves its new
+;; session is empty, uses an independent pack, then destroys both of its copies.
+(def- fork-child! ((inherited rt/RtState) (parent-pack i64)) -> i64 !ffi
+  (let* ((child (rt/rt-state-new 1)) (_ (check "new child state" 0 (live child)))
+         (w (weights! child)))
+    (refused "parent pack in child session" (product! child w parent-pack) "ERR_NOT_FOUND" "handle")
+    (let* ((p (pack! child w))
+           (out (expect-tensor "child packed product" child (product! child w p) (rt/DT-F32) '(2 2)
+                               '(1084227584 3221225472 3221225472 1091829760))))
+      (check "child live pack, input and output" 3 (live child))
+      (free! child p) (free! child w) (free! child out)
+      (check "child after free" 0 (live child)))
+    (rt/rt-state-destroy! child)
+    (rt/rt-state-destroy! inherited)))
+
+;; Reap the child and reject signals, nonzero status and non-EINTR wait failures.
+(def- wait-child! ((pid i64) (status int)) -> i64 !ffi
+  (let ((r (c-waitpid pid status 0)))
+    (if (and (fx< r 0) (fx= (ffi-read-i32 (c-errno) 0) 4))
+      (wait-child! pid status)
+      (progn (check "waitpid" pid r) (check "child exit status" 0 (ffi-read-i32 status 0))))))
+
+;; Pack ownership survives source free and the child's teardown; freed handles
+;; stay stale after a new pack reuses the table slot.
+(def- pack-lifetime! () -> i64 (!ffi !io)
+  (let* ((env (rt/rt-state-new 1)) (_ (check "new parent state" 0 (live env)))
+         (w (weights! env)) (_ (check "source live" 1 (live env)))
+         (p (pack! env w)) (_ (check "pack has own entry" 2 (live env))))
+    (free! env w)
+    (check "pack outlives weights" 1 (live env))
+    (let* ((a (tensor env (rt/DT-F32) '(1 2) (f32s '(1.0 2.0))))
+           (out (expect-tensor "packed product after source free" env (product! env a p) (rt/DT-F32) '(1 2) '(0 1087373312)))
+           (status (c-calloc 1 4)))
+      (check "unpacking adds only output" 3 (live env))
+      (check "wait status allocation" t (not (= status 0)))
+      (let ((pid (c-fork)))
+        (if (fx= pid 0) (progn (c-free status) (c-exit (fork-child! env p)))
+          (progn (check "fork" t (fx> pid 0)) (wait-child! pid status))))
+      (c-free status)
+      (check "child did not change parent live count" 3 (live env))
+      (let ((again (expect-tensor "parent pack after fork" env (product! env a p) (rt/DT-F32) '(1 2) '(0 1087373312))))
+        (free! env again))
+      (free! env p)
+      (check "free retires the pack" 2 (live env))
+      (refused "double free" (rt/rt-tensor-free! env p) "ERR_NOT_FOUND" "handle")
+      (let ((q (pack! env a)))
+        (check "replacement pack has a fresh handle" t (not (fx= p q)))
+        (refused "stale pack after slot reuse" (product! env a p) "ERR_NOT_FOUND" "handle")
+        (check "refusals did not allocate output" 3 (live env))
+        (free! env q))
+      (free! env a) (free! env out)
+      (check "all parent slots explicitly freed" 0 (live env)))
+    (rt/rt-state-destroy! env)
+    (print "[PASS] BF16 pack lifetime, live counts, stale handles and fork")
+    0))
+
+;; Leave packs to state teardown, repeating past the legacy 8192-entry ceiling.
+(def- pack-many! ((env rt/RtState) (w i64) (n i64) (last i64)) -> i64 !ffi
+  (if (fx= n 0) last (pack-many! env w (fx- n 1) (pack! env w))))
+
+;; A new state must neither see the previous pack nor inherit its live count.
+(def- churn! ((rounds i64) (previous i64)) -> i64 !ffi
+  (if (fx= rounds 0) 0
+    (let* ((env (rt/rt-state-new 1)) (_ (check "churn starts empty" 0 (live env))) (w (weights! env)))
+      (if (fx> previous 0) (refused "destroyed session pack" (product! env w previous) "ERR_NOT_FOUND" "handle") 0)
+      (let ((last (pack-many! env w 100 0)))
+        (check "churn live packs and source" 101 (live env))
+        (rt/rt-state-destroy! env)
+        (churn! (fx- rounds 1) last)))))
+
+;; Invoke the same statically typed handlers that the regular registry installs.
+(def- st-ok ((ctx int) (env rt/RtState) (name str) (args (list str))) -> str !ffi
+  (ok name (st/safetensors-call! ctx env name args)))
+(def- st-err ((ctx int) (env rt/RtState) (name str) (args (list str)) (code str) (reason str)) -> i64 !ffi
+  (refused name (st/safetensors-call! ctx env name args) code reason))
+
+;; Make the precise hostile header independently, with no writer normalization.
+(def- tensor-member ((name str) (dtype str) (shape str) (offsets str)) -> str
+  (cat "\"" name "\":{\"dtype\":\"" dtype "\",\"shape\":" shape ",\"data_offsets\":" offsets "}"))
+(def- frame ((header str) (data str)) -> str (cat (bytes-u64 (len header)) header data))
+(def- write-image! ((path str) (header str) (data str)) -> i64 !fs
+  (progn (write-file path (frame header data)) 0))
+(def- file-id ((reply str)) -> str (car (s/split-ws reply)))
+
+;; Prove uint64 prefix overflow without narrowing legal large empty prefixes.
+(def- st-shapes! ((ctx int) (env rt/RtState) (path str)) -> i64 (!ffi !fs !fs-ro !io)
+  (let* ((bad (cat "{" (tensor-member "a" "F32" "[4294967296,4294967296,0]" "[0,0]") "}"))
+         (good (cat "{" (tensor-member "a" "F32" "[4294967296,4294967295,0]" "[0,0]") ","
+                        (tensor-member "b" "F32" "[4294967296,0,4294967296]" "[0,0]") ","
+                        (tensor-member "c" "F32" "[0,4294967296,4294967296]" "[0,0]") "}")))
+    (refused "overflow in pure parser" (st/parse-st-header bad 0) "ERR_INVALID_ARG" "shape product overflows")
+    (write-image! path bad "")
+    (st-err ctx env "ST_OPEN" (list path) "ERR_INVALID_ARG" "shape product overflows")
+    (write-image! path good "")
+    (let ((f (file-id (st-ok ctx env "ST_OPEN" (list path)))))
+      (check "valid empty shapes around the uint64 boundary"
+             "3 3 0:a:F32:4294967296x4294967295x0:0 1:b:F32:4294967296x0x4294967296:0 2:c:F32:0x4294967296x4294967296:0"
+             (st-ok ctx env "ST_LIST" (list f "0" "3")))
+      (st-ok ctx env "ST_CLOSE" (list f)))
+    (let* ((old (read-file path)) (z (tensor env (rt/DT-F32) '(0) ""))
+           (w (st-ok ctx env "ST_SAVE_BEGIN" (list path))))
+      (st-ok ctx env "ST_SAVE_ADD" (list w "a:4294967296x4294967296x0" (str z)))
+      (st-err ctx env "ST_SAVE_COMMIT" (list w) "ERR_INVALID_ARG" "shape product overflows")
+      (check "overflow commit preserves original" old (read-file path))
+      (st-err ctx env "ST_SAVE_COMMIT" (list w) "ERR_INVALID_ARG" "writer id")
+      (let ((w2 (st-ok ctx env "ST_SAVE_BEGIN" (list path))))
+        (st-ok ctx env "ST_SAVE_ADD" (list w2 "z:4294967296x4294967295x0" (str z)))
+        (st-ok ctx env "ST_SAVE_COMMIT" (list w2))
+        (let ((f (file-id (st-ok ctx env "ST_OPEN" (list path)))))
+          (check "legal writer prefix round trip" "1 1 0:z:F32:4294967296x4294967295x0:0"
+                 (st-ok ctx env "ST_LIST" (list f "0" "1")))
+          (st-ok ctx env "ST_CLOSE" (list f))))
+      (free! env z))
+    (print "[PASS] Safetensors uint64 prefix overflow: parser, open and commit")
+    0))
+
+;; A symlink and a symlinked directory both point at a real fixture, not a missing file.
+(def- path-checks! ((ctx int) (env rt/RtState) (dir str) (path str)) -> i64 (!ffi !io !fs-ro)
+  (let ((link (cat dir "/link")) (subdir (cat dir "/subdir")) (before (read-file path)))
+    (check "symlink fixture" 0 (c-symlink path link))
+    (check "symlinked directory fixture" 0 (c-symlink dir subdir))
+    (each-path-verb! ctx env '("ST_OPEN" "ST_SAVE_BEGIN") dir link subdir)
+    (check "path refusals preserve target" before (read-file path))
+    (print "[PASS] Safetensors confinement: traversal, NUL, symlink and directory escape")
+    0))
+
+;; Exercise both read and write path checks against the same live targets.
+(def- each-path-verb! ((ctx int) (env rt/RtState) (names (list str)) (dir str) (link str) (subdir str)) -> i64 !ffi
+  (if (null names) 0
+    (let ((verb (car names)))
+      (st-err ctx env verb (list (cat dir "/../" (sh/basename dir) "/image")) "ERR_INVALID_ARG" "confined path")
+      (st-err ctx env verb (list (cat dir "/image%00suffix")) "ERR_INVALID_ARG" "path token")
+      (st-err ctx env verb (list (cat dir "/image" (bytes-byte 0) "suffix")) "ERR_INVALID_ARG" "path token")
+      (st-err ctx env verb (list link) "ERR_IO" "reachable")
+      (st-err ctx env verb (list (cat subdir "/image")) "ERR_IO" "reachable")
+      (st-err ctx env verb (list (cat dir "/")) "ERR_INVALID_ARG" "directory")
+      (each-path-verb! ctx env (cdr names) dir link subdir))))
+
+;; This encoder accepts raw entries; the runtime writer instead derives dtype,
+;; length and offsets from live slots, so malformed spans must be tested on read.
+(def- bad-images! ((ctx int) (env rt/RtState) (path str)) -> i64 (!ffi !fs)
+  (reject-image! ctx env path (tensor-member "a" "F31" "[4]" "[0,4]") "abcd" "unknown dtype")
+  (reject-image! ctx env path (tensor-member "a" "U8" "[3]" "[0,4]") "abcd" "shape needs 3")
+  (reject-image! ctx env path (tensor-member "a" "U8" "[4]" "[0,4]") "abc" "outside the data section")
+  (reject-image! ctx env path (tensor-member "a" "U8" "[3]" "[1,4]") "abcd" "at byte 0")
+  (reject-image! ctx env path
+    (cat (tensor-member "a" "U8" "[3]" "[0,3]") "," (tensor-member "b" "U8" "[2]" "[2,4]")) "abcd" "overlap")
+  (reject-image! ctx env path
+    (cat (tensor-member "a" "U8" "[2]" "[0,2]") "," (tensor-member "\\u0061" "U8" "[2]" "[2,4]")) "abcd" "duplicate key")
+  (write-file path (cat (bytes-u64 67108865) "{}"))
+  (check "sparse header length fixture" 0 (c-truncate path 67108873))
+  (st-err ctx env "ST_OPEN" (list path) "ERR_INVALID_ARG" "64 MiB limit"))
+
+;; The invalid operation is ST_OPEN, not the hand-framing of the test input.
+(def- reject-image! ((ctx int) (env rt/RtState) (path str) (members str) (data str) (reason str)) -> i64 (!ffi !fs)
+  (write-image! path (cat "{" members "}") data)
+  (st-err ctx env "ST_OPEN" (list path) "ERR_INVALID_ARG" reason))
+
+;; Once an opened file shrinks, neither direct load nor staged load-into may publish partial bytes.
+(def- truncated! ((ctx int) (env rt/RtState) (path str)) -> i64 (!ffi !fs)
+  (let* ((h (cat "{" (tensor-member "a" "U8" "[4]" "[0,4]") "}"))
+         (_ (write-image! path h "abcd")) (f (file-id (st-ok ctx env "ST_OPEN" (list path))))
+         (d (tensor env (rt/DT-U8) '(6) "!!!!!!")) (count (live env)))
+    (st-err ctx env "ST_LOAD_INTO" (list f "a" (str d) "3") "ERR_INVALID_ARG" "does not fit slot at offset")
+    (check "shrink payload" 0 (c-truncate path (fx+ (len h) 11)))
+    (st-err ctx env "ST_LOAD" (list f "a" "raw") "ERR_IO" "truncated")
+    (st-err ctx env "ST_LOAD_INTO" (list f "a" (str d) "1") "ERR_IO" "truncated")
+    (let ((slot (ok "destination" (rt/rt-tensor-get env d))))
+      (check "short read left destination unchanged" "!!!!!!" (ffi-read-str (rt/tensorslot-host-ptr slot) 6)))
+    (check "short read left no allocated slot" count (live env))
+    (st-ok ctx env "ST_CLOSE" (list f))
+    (free! env d)))
+
+;; 2750 unique names, each 4096 bytes and mostly 6-byte JSON escapes, exceed the
+;; 64 MiB header limit with no large payload; no test-only production knobs.
+(def- add-long-names! ((ctx int) (env rt/RtState) (w str) (h str) (suffix str) (i i64)) -> i64 !ffi
+  (if (fx= i 2750) 0
+    (progn
+      (st-ok ctx env "ST_SAVE_ADD" (list w (cat (s/pad-left (str i) 4 "0") suffix) h))
+      (add-long-names! ctx env w h suffix (fx+ i 1)))))
+
+;; The public raw writer takes fields the runtime writer gets from a validated slot.
+(def- raw-writer-refuses! ((entries (list any)) (reason str)) -> i64
+  (let ((r (stc/st-encode-raw entries)))
+    (check "raw writer result" 'err (car r))
+    (check (cat "raw writer reason: " (str (cdr r))) t (s/contains (str (cdr r)) reason))))
+
+;; Refusals must leave the last committed image and the native slot count intact.
+(def- writer-checks! ((ctx int) (env rt/RtState) (path str)) -> i64 (!ffi !fs !fs-ro)
+  (let* ((old (ok "raw fixture" (stc/st-encode-raw '(("a" "U8" (2) "ok")))))
+         (_ (write-file path old)) (z (tensor env (rt/DT-U8) '(0) "")) (h (tensor env (rt/DT-U8) '(2) "ok"))
+         (w (st-ok ctx env "ST_SAVE_BEGIN" (list path))))
+    (raw-writer-refuses! '(("a" "F31" (2) "ok")) "unknown dtype")
+    (raw-writer-refuses! '(("a" "U8" (2) "x")) "payload length does not match")
+    (refused "writer input dtype" (rt/rt-tensor-alloc-from-bytes! env -1 '(2) "ok") "ERR_DTYPE" "invalid dtype")
+    (refused "writer input data length" (rt/rt-tensor-alloc-from-bytes! env (rt/DT-U8) '(2) "x")
+             "ERR_INVALID_ARG" "byte length does not match")
+    (st-ok ctx env "ST_SAVE_ADD" (list w "a:3" (str h)))
+    (st-err ctx env "ST_SAVE_ADD" (list w "%61" (str h)) "ERR_INVALID_ARG" "duplicate tensor name")
+    (st-err ctx env "ST_SAVE_COMMIT" (list w) "ERR_INVALID_ARG" "slot has 2")
+    (check "shape mismatch preserves original" old (read-file path))
+    (let ((over (st-ok ctx env "ST_SAVE_BEGIN" (list path))))
+      (add-long-names! ctx env over (str z) (s/repeat (bytes-byte 1) 4092) 0)
+      (st-err ctx env "ST_SAVE_COMMIT" (list over) "ERR_INVALID_ARG" "header exceeds the 64 MiB limit")
+      (st-err ctx env "ST_SAVE_COMMIT" (list over) "ERR_INVALID_ARG" "writer id"))
+    (check "oversized header preserves original" old (read-file path))
+    (check "writer refusals left only the two inputs" 2 (live env))
+    (free! env h) (free! env z)))
+
+;; Read through the live descriptor, not just through the cached header index.
+(def- expect-file-bytes! ((ctx int) (env rt/RtState) (f str) (name str) (want str)) -> i64 !ffi
+  (let* ((h (int (st-ok ctx env "ST_LOAD" (list f name "raw"))))
+         (slot (ok "loaded slot" (rt/rt-tensor-get env h))))
+    (check (cat "live file payload " name) want (ffi-read-str (rt/tensorslot-host-ptr slot) (rt/tensorslot-nbytes slot)))
+    (free! env h)))
+
+;; An actual foreign pthread must not resolve the main thread's context handle.
+;; It opens the same image and tears down its own context while the original
+;; file and writer stay live. Keep only native bytes in the thread argument.
+(def- st-worker ((job int)) -> int !ffi
+  (let* ((foreign (ffi-read-i64-fx job 8)) (path (ffi-read-str (ffi-ptr-add job 24) (ffi-read-i64-fx job 16)))
+         (env (rt/rt-state-new 1)))
+    (st-err foreign env "ST_STAT" nil "ERR_INTERNAL" "thread that registered")
+    (let* ((ctx (st/safetensors-context-new!)) (f (file-id (st-ok ctx env "ST_OPEN" (list path)))))
+      (check "worker starts with its own id counter" "1" f)
+      (check "worker sees only its own file" "1 1 0:a:U8:2:2" (st-ok ctx env "ST_LIST" (list f "0" "1")))
+      (expect-file-bytes! ctx env f "a" "ok")
+      (ok "worker teardown" (st/safetensors-teardown! ctx env))
+      (st-err ctx env "ST_LIST" (list f "0" "1") "ERR_INVALID_ARG" "file id")
+      (check "release worker context" 1 (ffi-handle-free ctx)))
+    (rt/rt-state-destroy! env)
+    0))
+
+;; Keep the main context live across all worker operations; then prove that the
+;; worker neither closed its fd nor discarded its pending writer entries.
+(def- thread-checks! ((path str) (out str)) -> i64 !ffi
+  (let* ((env (rt/rt-state-new 1)) (ctx (st/safetensors-context-new!))
+         (f (file-id (st-ok ctx env "ST_OPEN" (list path)))) (w (st-ok ctx env "ST_SAVE_BEGIN" (list out)))
+         (src (tensor env (rt/DT-U8) '(2) "hi")) (job (c-calloc 1 (fx+ 24 (len path)))))
+    (check "main id" "1" f)
+    (st-ok ctx env "ST_SAVE_ADD" (list w "other" (str src)))
+    (check "thread fixture allocation" t (not (= job 0)))
+    (ffi-write-i64 job 8 ctx) (ffi-write-i64 job 16 (len path))
+    (ffi-write-bytes (ffi-ptr-add job 24) (len path) path)
+    (check "pthread_create" 0 (c-pthread-create job 0 (ffi-callback st-worker ((p c-ptr)) -> c-ptr) job))
+    (check "pthread_join" 0 (c-pthread-join (ffi-read-u64 job 0) (ffi-ptr-add job 8)))
+    (check "worker returned" 0 (ffi-read-ptr job 8))
+    (c-free job)
+    (expect-file-bytes! ctx env f "a" "ok")
+    (st-ok ctx env "ST_SAVE_COMMIT" (list w))
+    (let ((f2 (file-id (st-ok ctx env "ST_OPEN" (list out)))))
+      (expect-file-bytes! ctx env f2 "other" "hi"))
+    (ok "main teardown" (st/safetensors-teardown! ctx env))
+    (check "release main context" 1 (ffi-handle-free ctx))
+    (rt/rt-state-destroy! env)))
+
+;; Run file checks in a private root and ensure teardown closes all descriptors.
+(def- st-suite! ((dir str)) -> i64 (!ffi !fs !fs-ro !io)
+  (let* ((ctx (st/safetensors-context-new!)) (env (rt/rt-state-new 1)) (path (cat dir "/image"))
+         (before (length (sys-readdir "/proc/self/fd"))))
+    (st-shapes! ctx env path)
+    (path-checks! ctx env dir path)
+    (bad-images! ctx env path)
+    (truncated! ctx env path)
+    (print "[PASS] Safetensors invalid framing and transactional truncated reads")
+    (writer-checks! ctx env path)
+    (print "[PASS] Safetensors writer refusals: dtype, length, shape, names and header cap")
+    (ok "Safetensors teardown" (st/safetensors-teardown! ctx env))
+    (check "release context" 1 (ffi-handle-free ctx))
+    (rt/rt-state-destroy! env)
+    (thread-checks! path (cat dir "/thread-output"))
+    (check "all file descriptors closed" before (length (sys-readdir "/proc/self/fd")))
+    (print "[PASS] Safetensors concurrent pthread context isolation")
+    0))
+
+;; Keep fork before the pthread suite. Fail closed on any missing result.
+(def xa-cli-main () -> i64 (!ffi !fs !fs-ro !io !exec !try)
+  (hstu-checks!)
+  (softmax-checks!)
+  (pack-lifetime!)
+  (churn! 90 0)
+  (print "[PASS] BF16 teardown across 90 states and 9000 packs")
+  (sh/with-temp-dir-in "/tmp" "cpu-hardening-gap" st-suite!)
+  (print "[PASS] CPU hardening gap suite complete")
+  0)
