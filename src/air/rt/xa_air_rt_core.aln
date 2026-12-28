@@ -74,12 +74,18 @@
 
 ;; Source text of the string, symbol or integer `x`, or an error for a value that would not read back unchanged.
 (def- xa-air-rt-pack-atom-text (x)
-  (let* ((string-p (stringp x))
-         (s (cond (string-p x) ((or (symbolp x) (numberp x)) (str x)) (t "")))
-         (n (len s)) (c (if (fx> n 0) (byte s 0) 48)))
+  (let* ((string-p (stringp x)) (sym-p (symbolp x)) (int-p (and (numberp x) (not (f64p x))))
+         (s (cond (string-p x) ((or sym-p int-p) (str x)) (t "")))
+         (n (len s)) (c (if (fx> n 0) (byte s 0) 48))
+         (c1 (if (fx> n 1) (byte s 1) 0)))
     (cond
-      ((or (not (xa-air-rt-pack-plain-p s 0 n string-p))
-           (and (not string-p) (not (numberp x)) (fx>= c 48) (fx<= c 57)))
+      ((or (not (or string-p sym-p int-p))
+           (not (xa-air-rt-pack-plain-p s 0 n string-p))
+           (and sym-p
+                (or (fx= n 0)
+                    (equal s "nil")
+                    (and (fx>= c 48) (fx<= c 57))
+                    (and (or (fx= c 45) (fx= c 43)) (fx>= c1 48) (fx<= c1 57)))))
        (error "xa-air-rt-packed: unsupported atom"))
       (string-p (cat "\"" s "\""))
       (t s))))
@@ -121,6 +127,7 @@
             (if (null hit)
               (xa-air-rt-pack-loop (cdr xs) stk (put m k n) (fx+ n 1) (cons x own) (cons (xa-air-rt-pack-idx n) out))
               (xa-air-rt-pack-loop (cdr xs) stk m n own (cons (xa-air-rt-pack-idx hit) out))))))))
+    ((not (null xs)) (error "xa-air-rt-packed: dotted pair is not supported"))
     ((pairp stk) (xa-air-rt-pack-loop (car stk) (cdr stk) m n own out))
     (t (cons (reverse own) (string-join (reverse out) "")))))
 
