@@ -113,11 +113,14 @@
                (not (str-wire-ok? txt 65536))) (values -2 brem)) ((fx< brem1 0) (values rem -1)) (t
            (let ((kids (push-depth-children (ast/amlnode-children nd) (fx+ depth 1) nil)))
              (check-node-work (lim/lim-rev-cat kids (cdr stk)) (fx- rem 1) brem1)))))))
-  ;; Validate an AmlNode subtree before encoding against depth 64, node budget, and remaining wire byte budget.
-  (def- check-node-enc ((nd ast/AmlNode) (depth i64) (rem i64) (brem i64)) -> (values i64 i64)
-    (check-node-work (list (cons nd depth)) rem brem))
   ;; Subtract encoded lower-bound cost from remaining byte budget, returning -1 on overflow.
   (def- sub-brem ((brem i64) (cost i64)) -> i64 (if (fx> cost brem) -1 (fx- brem cost)))
+  ;; Byte budget remaining after a subtree operation whose own header costs at least `cost` bytes: -1 when the header alone overflows, -2 when the subtree itself is invalid, else the budget left after walking it. The subtree is checked starting at depth 1 against the node budget and the bytes left after the header.
+  (def- check-node-enc ((nd ast/AmlNode) (brem i64) (cost i64)) -> i64
+    (let ((b1 (sub-brem brem cost)))
+      (if (fx< b1 0)
+        -1
+        (bind (rn rb) (check-node-work (list (cons nd 1)) (MAX-SUBTREE-NODES) b1) (if (fx< rn 0) -2 rb)))))
   ;; Pre-validate all patch ops and lower-bound their encoded wire length before allocating !strbuf.
   ;; Returns remaining byte budget >= 0, -1 if encoded payload exceeds MAX-PATCH-BYTES, or -2 on invalid args.
   (def- check-ops-enc ((ops (list AmlPatchOp)) (brem i64)) -> i64 (if (null ops) brem (let ((nb (match (car ops)
@@ -131,13 +134,9 @@
                        ((vm/VBool _) (sub-brem brem 4))
                        ((vm/VStr s) (if (str-wire-ok? s 65536) (sub-brem brem (fx+ 4 (len s))) -2)) (_ -2)) -2))
                   ((PInsertChild p idx nd) (if (and (check-path-enc? p 0) (fx>= idx 0) (fx<= idx (MAX-SAFE-UVAR)))
-                     (let ((b1 (sub-brem brem (fx+ 3 (len p))))) (if (fx< b1 0) -1
-                         (bind (rn rb) (check-node-enc nd 1 (MAX-SUBTREE-NODES) b1)
-                           (cond ((fx< rn 0) -2) ((fx< rb 0) -1) (t rb))))) -2)) ((PRemoveChild p idx)
+                     (check-node-enc nd brem (fx+ 3 (len p))) -2)) ((PRemoveChild p idx)
                    (if (and (check-path-enc? p 0) (fx>= idx 0) (fx<= idx (MAX-SAFE-UVAR))) (sub-brem brem (fx+ 3 (len p)))
-                     -2)) ((PReplaceSubtree p nd) (if (check-path-enc? p 0) (let ((b1 (sub-brem brem (fx+ 2 (len p)))))
-                       (if (fx< b1 0) -1 (bind (rn rb) (check-node-enc nd 1 (MAX-SUBTREE-NODES) b1)
-                           (cond ((fx< rn 0) -2) ((fx< rb 0) -1) (t rb))))) -2)))))
+                     -2)) ((PReplaceSubtree p nd) (if (check-path-enc? p 0) (check-node-enc nd brem (fx+ 2 (len p))) -2)))))
         (if (fx< nb 0) nb (check-ops-enc (cdr ops) nb)))))
   ;; Encode an AmlPatch into canonical AMLP1 wire bytes with trailing IEEE CRC-32.
   (def aml-patch-encode ((patch AmlPatch)) -> (res/Result str str) (let ((bg (amlpatch-base-gen patch))
@@ -247,18 +246,14 @@
         ((and (fx= k (ast/NK-LINK)) (fx> (len txt) 0)) (match (u/sec-url-parse txt upol)
            ((res/Err e) (res/Err (cat "ERR_PATCH_URL: " e))) ((res/Ok su)
             (if (and (fx= (u/safeurl-scheme-id su) (vs/SCHEME-AML)) (not (fx= (u/origin-scheme-id top) (vs/SCHEME-AML))))
-              (res/Err "ERR_PATCH_SCHEME:") (res/Ok t))))) ((fx= k (ast/NK-IMG)) (cond
-           ((fx= (fxand cm (fxor (lim/CAP-IMG-ALLOWLIST) (lim/CAP-NET-SAME-ORIGIN))) 0) (res/Err "ERR_PATCH_ESCALATION:"))
+              (res/Err "ERR_PATCH_SCHEME:") (res/Ok t))))) ((or (fx= k (ast/NK-IMG)) (fx= k (ast/NK-EMBED)))
+         (let ((im? (fx= k (ast/NK-IMG)))) (cond
+           ((fx= (fxand cm (if im? (fxor (lim/CAP-IMG-ALLOWLIST) (lim/CAP-NET-SAME-ORIGIN)) (lim/CAP-EMBED))) 0) (res/Err "ERR_PATCH_ESCALATION:"))
            ((fx= (len txt) 0) (res/Err "ERR_PATCH_URL:")) (t (match (u/sec-url-parse txt upol)
               ((res/Err e) (res/Err (cat "ERR_PATCH_URL: " e))) ((res/Ok su) (match (u/sec-url-check-subresource top su upol)
                  ((res/Err e) (res/Err (cat "ERR_PATCH_SUBRES: " e))) ((res/Ok _)
-                  (if (sv/origin-in-list? (u/origin-to-str (u/safeurl-origin su)) (patchctx-img-origins ctx)) (res/Ok t)
-                    (res/Err "ERR_PATCH_ALLOWLIST:"))))))))) ((fx= k (ast/NK-EMBED)) (cond ((fx= (fxand cm (lim/CAP-EMBED)) 0)
-            (res/Err "ERR_PATCH_ESCALATION:")) ((fx= (len txt) 0) (res/Err "ERR_PATCH_URL:")) (t
-            (match (u/sec-url-parse txt upol) ((res/Err e) (res/Err (cat "ERR_PATCH_URL: " e))) ((res/Ok su)
-               (match (u/sec-url-check-subresource top su upol) ((res/Err e) (res/Err (cat "ERR_PATCH_SUBRES: " e)))
-                 ((res/Ok _) (if (sv/origin-in-list? (u/origin-to-str (u/safeurl-origin su)) (patchctx-embed-origins ctx))
-                    (res/Ok t) (res/Err "ERR_PATCH_ALLOWLIST:"))))))))) (t (res/Ok t)))))
+                  (if (sv/origin-in-list? (u/origin-to-str (u/safeurl-origin su)) (if im? (patchctx-img-origins ctx) (patchctx-embed-origins ctx))) (res/Ok t)
+                    (res/Err "ERR_PATCH_ALLOWLIST:")))))))))) (t (res/Ok t)))))
   ;; Strictly self-tail-recursive subtree validator against granted caps, styles, expr/embed tables & limits.
   (def- validate-patch-work ((stk (list (pair ast/AmlNode i64))) (ctx PatchCtx)) -> (res/Result bool str) (if (null stk)
       (res/Ok t) (let* ((pr (car stk)) (nd (car pr)) (depth (cdr pr)) (k (ast/amlnode-kind nd))

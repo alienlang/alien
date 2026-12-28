@@ -131,22 +131,22 @@
           (if (and (fx> (len rv) 0) (not (fx= (lim/lim-b-at rv 0) 0)) (fx< (bytes-find-byte rv 0 31) 0))
             rv (cc/css-resolve-var-computed val vars))))))
 
-  ;; Apply one non-display, non-custom declaration onto ComputedStyle via shared `cc/css-prop-id` codes
-  ;; (`padding`/`margin` and their sides have no shared ID; logical sizes and `grid-{row,column}-gap` share an ID but are ignored, since
-  ;; `css_core` rollback cutoffs are keyed by exact property name).
+  ;; Apply one non-display, non-custom declaration onto ComputedStyle via the shared `cc/css-prop-id` codes
+  ;; (`padding`/`margin` and their sides have no shared id; logical sizes and `grid-{row,column}-gap` share an id but are ignored, since
+  ;; `css_core` rollback cutoffs are keyed by exact property name). The shared id already names its physical property through the
+  ;; name length, so a second table scan is unnecessary: at most 9 bytes for ids 40..43, 10 for gap ids 62..64, and 4 for the `top`/`left`
+  ;; half of ids 16..17. Each bitmask below covers one family of ids: lengths {12,16,17,33,36,40..43}, colors {1,34,37,38}, flags {5,13,26,55}. No family uses bit 59, which is why ids above 59 can safely be folded onto it.
   (def- apply-one-decl ((cs ast/ComputedStyle) (p str) (v str)) -> ast/ComputedStyle
-    (let ((id (cc/css-prop-id p)))
+    (let* ((id (cc/css-prop-id p)) (k (if (fx> id 59) 59 id)))
       (cond
         ((fx< id 0)
-         (let* ((m (cond ((lim/lim-se? p "padding") 15) ((lim/lim-se? p "margin") 240) (t 0)))
-                (pi (cc/css-side-idx p "padding-")) (i (if (fx< pi 0) (fx+ (cc/css-side-idx p "margin-") 4) pi)))
-           (cond
-             ((fx> m 0)
-              (let ((sd (cc/css-box-sides v)))
-                (style-with-box4 cs m (side-q4 (at sd 0)) (side-q4 (at sd 1)) (side-q4 (at sd 2)) (side-q4 (at sd 3)))))
-             ((and (fx< pi 0) (fx= i 3)) cs)
-             (t (let ((q (side-q4 v))) (style-with-box4 cs (fxshl 1 i) q q q q))))))
-        ((or (fx= id 12) (fx= id 16) (fx= id 17) (fx= id 33) (fx= id 36) (lim/tbl-has? ";width;min-width;max-width;height;" p))
+         (let ((m (cond ((lim/lim-se? p "padding") 15) ((lim/lim-se? p "margin") 240) (t 0))))
+           (if (fx> m 0)
+             (let ((sd (cc/css-box-sides v)))
+               (style-with-box4 cs m (side-q4 (at sd 0)) (side-q4 (at sd 1)) (side-q4 (at sd 2)) (side-q4 (at sd 3))))
+             (let* ((pi (cc/css-side-idx p "padding-")) (i (if (fx< pi 0) (fx+ (cc/css-side-idx p "margin-") 4) pi)))
+               (if (and (fx< pi 0) (fx= i 3)) cs (let ((q (side-q4 v))) (style-with-box4 cs (fxshl 1 i) q q q q)))))))
+        ((and (fx= (fxand (fxshr 16569984028672 k) 1) 1) (or (fx< id 40) (fx<= (len p) 9)))
          (let ((q (parse-css-len-q4 v)))
            (cond
              ((fx= id 40) (st/style-with-w cs q))
@@ -156,20 +156,20 @@
              ((fx= id 36) (st/style-with-radius cs q))
              ((fx< q 0) cs)
              ((fx= id 33) (st/style-with-border cs q (ast/computedstyle-border-rgba cs)))
-             ((or (fx= id 16) (fx= id 17)) (if (lim/lim-se? p (if (fx= id 16) "top" "left")) (style-with-box4 cs (if (fx= id 16) 16 128) q q q q) cs))
+             ((or (fx= id 16) (fx= id 17)) (if (fx<= (len p) 4) (style-with-box4 cs (if (fx= id 16) 16 128) q q q q) cs))
              ((fx= q 0) cs)
              (t (st/style-with-font-size cs q)))))
-        ((or (fx= id 1) (fx= id 34) (fx= id 37) (fx= id 38))
+        ((fx= (fxand (fxshr 429496729602 k) 1) 1)
          (let ((c (cc/css-color-rgba v)))
            (cond
              ((fx< c 0) cs)
              ((fx= id 1) (st/style-with-fg cs c))
              ((fx= id 34) (st/style-with-border cs (_cu/imax (ast/computedstyle-border-w-q4 cs) 16) c))
              (t (st/style-with-bg cs c)))))
-        ((lim/tbl-has? ";gap;row-gap;column-gap;grid-gap;" p) (st/style-with-gap cs (side-q4 (at (cc/css-box-sides v) 0))))
+        ((and (fx>= id 62) (fx<= id 64) (fx<= (len p) 10)) (st/style-with-gap cs (side-q4 (at (cc/css-box-sides v) 0))))
         ((fx= id 23) (let ((q (cc/css-opacity-q8 v))) (if (fx< q 0) cs (st/style-with-opacity cs q))))
         ((fx= id 65) (let ((gc (car (cc/css-grid-template v)))) (if (and (fx> gc 0) (fx<= gc 64)) (st/style-with-grid-cols cs gc) cs)))
-        ((or (fx= id 5) (fx= id 13) (fx= id 26) (fx= id 55))
+        ((fx= (fxand (fxshr 36028797086081056 k) 1) 1)
          (let* ((lv (cc/css-fast-lo v))
                 (pk (cond
                       ((fx= id 13) (if (or (lim/tbl-has? ";bold;bolder;" lv) (fx>= (cc/css-milli lv) 600000)) 5 4))
@@ -215,8 +215,8 @@
 
   ;; Exact-case single-selector match against lowercased tag `tl`, raw `id-val`, and optional O(1) class-set `cset` (or `classes` list when `cset` is `nil`).
   (def- sel-match-elem? ((sel str) (tl str) (id-val str) (cset (? (map str i64))) (classes (list str))) -> bool
-    (let* ((s (cc/css-trim sel)) (n (len s)) (dot (bytes-find-byte s 0 46)) (hash (bytes-find-byte s 0 35))
-           (cl? (and (fx>= dot 0) (not (fx= hash 0)))) (pos (if cl? dot hash)))
+    (let* ((s (cc/css-trim sel)) (n (len s)) (dot (bytes-find-byte s 0 46))
+           (cl? (and (fx>= dot 0) (fx> n 0) (not (fx= (lim/lim-b-at s 0) 35)))) (pos (if cl? dot (bytes-find-byte s 0 35))))
       (cond
         ((fx= n 0) nil)
         ((and (fx= n 1) (fx= (lim/lim-b-at s 0) 42)) t)

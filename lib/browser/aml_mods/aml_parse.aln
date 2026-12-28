@@ -35,9 +35,14 @@
   (def- ctx-with ((c CompCtx) (ss (list ast/ComputedStyle)) (cnt i64) (def-id i64) (aids (map str i64)) (em Emit)) -> CompCtx
     (make-compctx (compctx-env c) ss cnt (compctx-def-style c) def-id (compctx-field-ids c) aids em
       (compctx-embed-cap-count c) (compctx-max-styles c) (compctx-max-nodes c) (compctx-max-depth c)))
-  ;; Find existing equal ComputedStyle in reversed styles list: O(1) pointer `eq` fast path before structural `equal`.
-  (def- find-style-rev ((xs (list ast/ComputedStyle)) (idx i64) (target ast/ComputedStyle)) -> i64 (cond ((null xs) -1)
-      ((or (eq (car xs) target) (equal (car xs) target)) idx) (t (find-style-rev (cdr xs) (fx- idx 1) target))))
+  ;; Locate an existing equal ComputedStyle in the reversed style list. The scan keeps the exact base order: pointer identity is tested before structural equality, and the index counts down from the end of the list.
+  (def- find-style-rev ((xs (list ast/ComputedStyle)) (idx i64) (want ast/ComputedStyle)) -> i64
+    (if (null xs)
+      -1
+      (let ((s (car xs)))
+        (if (or (eq s want) (equal s want))
+          idx
+          (find-style-rev (cdr xs) (fx- idx 1) want)))))
   ;; Style id of `s`, or -1 when the style table has not seen it yet.
   (def- style-id-of ((c CompCtx) (s ast/ComputedStyle)) -> i64
     (if (and (eq s (compctx-def-style c)) (fx>= (compctx-def-style-id c) 0)) (compctx-def-style-id c)
@@ -197,23 +202,21 @@
              (res/Err (cat (cat "ERR_SYNTAX:" kw) " requires static string literal"))
              (res/Ok (make-cpropsres cur-st flags aid (sx/sx-str-val val) aux-a aux-b props rst)))) ((fx= kc 1)
            (let ((sig (sx/sx-list-vals val))) (if (or (null sig) (not (ast/node-kind-is-interactive? kind)))
-               (res/Err "ERR_SYNTAX:") (let ((anm (sx/sx-atom-str (car sig)))) (if (not (has (compctx-action-ids c) anm))
-                   (res/Err (cat "ERR_SYNTAX: " anm))
-                   (res/Ok (make-cpropsres cur-st flags (get (compctx-action-ids c) anm) txt aux-a aux-b props rst)))))))
-          ((fx= kc 2) (match (insert-prop-sorted (ast/make-amlprop (ast/PK-ALT) (ast/VK-STR-ID) 0 (sx/sx-str-val val)) props)
-             ((res/Err e) (res/Err e)) ((res/Ok p2) (res/Ok (make-cpropsres cur-st flags aid txt aux-a aux-b p2 rst)))))
-          ((or (fx= kc 3) (fx= kc 4)) (match (st/parse-px-q4 val) ((res/Err e) (res/Err e)) ((res/Ok q)
-              (let ((pk (if (fx= kc 3) (ast/PK-MEDIA-MIN-W) (ast/PK-MEDIA-MAX-W))))
-                (match (insert-prop-sorted (ast/make-amlprop pk (ast/VK-I64-Q4) q "") props) ((res/Err e) (res/Err e))
-                  ((res/Ok p2) (res/Ok (make-cpropsres cur-st (fxor flags (ast/NFLAG-MEDIA-COND)) aid txt aux-a aux-b p2 rst))))))))
+               (res/Err "ERR_SYNTAX:") (let* ((anm (sx/sx-atom-str (car sig))) (x (get-or (compctx-action-ids c) anm -1)))
+                   (if (fx< x 0) (res/Err (cat "ERR_SYNTAX: " anm))
+                     (res/Ok (make-cpropsres cur-st flags x txt aux-a aux-b props rst)))))))
+          ((and (fx>= kc 2) (fx<= kc 4)) (match (if (fx= kc 2) (res/Ok 0) (st/parse-px-q4 val)) ((res/Err e) (res/Err e)) ((res/Ok q)
+              (match (insert-prop-sorted (if (fx= kc 2) (ast/make-amlprop (ast/PK-ALT) (ast/VK-STR-ID) 0 (sx/sx-str-val val))
+                                           (ast/make-amlprop (if (fx= kc 3) (ast/PK-MEDIA-MIN-W) (ast/PK-MEDIA-MAX-W)) (ast/VK-I64-Q4) q "")) props)
+                ((res/Err e) (res/Err e)) ((res/Ok p2) (res/Ok (make-cpropsres cur-st (if (fx= kc 2) flags (fxor flags (ast/NFLAG-MEDIA-COND)))
+                    aid txt aux-a aux-b p2 rst)))))))
           ((fx= kc 5) (if (not (and (fx= kind (ast/NK-EMBED)) (sx/sx-is-int? val))) (res/Err "ERR_SYNTAX:")
              (let ((idx (sx/sx-int-val val))) (if (or (fx< idx 0) (fx>= idx (compctx-embed-cap-count c)))
                  (res/Err "ERR_SYNTAX:") (res/Ok (make-cpropsres cur-st flags aid txt idx aux-b props rst))))))
           ((or (fx= kc 6) (and img-svg? (or (equal kw "w") (equal kw "h")))) (match (st/parse-px-q4 val)
-             ((res/Err e) (res/Err e)) ((res/Ok q) (cond
-                ((fx= kc 6) (res/Ok (make-cpropsres cur-st flags aid txt q aux-b props rst)))
-                ((equal kw "w") (res/Ok (make-cpropsres (st/style-with-w cur-st q) flags aid txt q aux-b props rst)))
-                (t (res/Ok (make-cpropsres (st/style-with-h cur-st q) flags aid txt aux-a q props rst))))))) ((fx= kc 7)
+             ((res/Err e) (res/Err e)) ((res/Ok q) (let ((h? (equal kw "h")))
+                (res/Ok (make-cpropsres (cond ((fx= kc 6) cur-st) (h? (st/style-with-h cur-st q)) (t (st/style-with-w cur-st q))) flags aid txt
+                  (if h? aux-a q) (if h? q aux-b) props rst)))))) ((fx= kc 7)
            (if (sx/sx-is-int? val) (res/Ok (make-cpropsres cur-st flags aid txt aux-a (sx/sx-int-val val) props rst))
              (res/Err "ERR_SYNTAX:"))) (t (match (st/apply-style-kv-pair cur-st kw val (compctx-env c))
              ((res/Err e) (res/Err e)) ((res/Ok s2) (res/Ok (make-cpropsres s2 flags aid txt aux-a aux-b props rst)))))))))
@@ -296,11 +299,11 @@
             ((null nd) (values nil ch c1 0))
             ((null ch) (compile-view-loop nd fr (cdr rem) acc1 stk depth c1 nc1))
             (t (compile-view-loop nil nd ch nil (cons (make-cvcell fr (cdr rem) acc1) stk) (fx+ depth 1) c1 nc1)))))))
-  ;; Convert reversed byte list into u8-vec.
+  ;; Convert reversed byte list into u8-vec by filling from the end, so no second (reversed) pass is needed.
   (def- bytes-list-to-u8vec ((rev-bs (list i64))) -> u8-vec
-    (let* ((bs (reverse rev-bs)) (n (len bs)) ((v !u8-vec) (u8-vec-make n 0))) (fill-u8vec v bs 0)))
+    (let ((n (len rev-bs))) (fill-u8vec (u8-vec-make n 0) rev-bs n)))
   (def- fill-u8vec ((v !u8-vec) (xs (list i64)) (i i64)) -> u8-vec
-    (if (null xs) v (fill-u8vec (u8-vec-set v i (car xs)) (cdr xs) (fx+ i 1))))
+    (if (null xs) v (fill-u8vec (u8-vec-set v (fx- i 1) (car xs)) (cdr xs) (fx- i 1))))
   ;; Parse top-level sections inside `(aml 1 ...)`.
   (struct TopSecs (head (? (list sx/SxVal))) (state (? (list sx/SxVal))) (update (? (list sx/SxVal))) (view (? sx/SxVal)))
   (def- collect-top-secs ((xs (list sx/SxVal)) (ts TopSecs)) -> (res/Result TopSecs str) (if (null xs) (res/Ok ts)

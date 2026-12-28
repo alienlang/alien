@@ -96,13 +96,12 @@
   (def- escape-at? ((s str) (i i64) (n i64)) -> bool (and (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s i) 92) (not (nl-byte? (lim/lim-b-at s (fx+ i 1))))))
   ;; End of the hex digits of an escape that start at i (at most up to lim, 6 digits).
   (def- hex-run-end ((s str) (i i64) (n i64) (lim i64)) -> i64 (if (and (fx< i n) (fx< i lim) (hex-byte? (lim/lim-b-at s i))) (hex-run-end s (fx+ i 1) n lim) i))
-  ;; Index just past the escape at i (`escape-at?`): 1-6 hex digits plus one optional whitespace (CRLF counts as one), or the one escaped byte.
+  ;; Index just past the escape at i (`escape-at?`): up to six hex digits plus one optional trailing whitespace byte (CR-LF together counts as one), else the single escaped byte. Computing the hex run first and testing whether it moved gives the no-hex case for free.
   (def- escape-end ((s str) (i i64) (n i64)) -> i64
-    (if (hex-byte? (lim/lim-b-at s (fx+ i 1)))
-      (let ((h (hex-run-end s (fx+ i 1) n (fx+ i 7))))
-        (cond ((and (fx< (fx+ h 1) n) (fx= (lim/lim-b-at s h) 13) (fx= (lim/lim-b-at s (fx+ h 1)) 10)) (fx+ h 2))
-              ((and (fx< h n) (css-ws? (lim/lim-b-at s h))) (fx+ h 1)) (t h)))
-      (fx+ i 2)))
+    (let ((h (hex-run-end s (fx+ i 1) n (fx+ i 7))))
+      (cond ((fx= h (fx+ i 1)) (fx+ i 2))
+            ((and (fx< (fx+ h 1) n) (fx= (lim/lim-b-at s h) 13) (fx= (lim/lim-b-at s (fx+ h 1)) 10)) (fx+ h 2))
+            ((and (fx< h n) (css-ws? (lim/lim-b-at s h))) (fx+ h 1)) (t h))))
   ;; Encode Unicode code point `cp` (at most U+10FFFF) as UTF-8 bytes into `sb` via shared `html5_ent`.
   (def- css-push-utf8 ((sb !strbuf) (cp i64)) -> !strbuf (h5e/html-push-utf8 sb cp))
   ;; Decoded text of CSS source `s[i, n)`: `val?=t` skips quoted strings verbatim and maps escaped ws to `30`; `val?=nil` decodes identifiers/URLs.
@@ -487,21 +486,13 @@
     (let ((clean (css-strip-comments raw))) (bind (ds _z) (parse-decls-fast (len clean) clean 0 -1 (map) nil) (cons ds (extract-all-urls clean)))))
   ;; True when any comma-separated arm in selector list `sels` trims to empty (e.g. `body,,div`).
   (def- any-empty-sel? ((sels (list str))) -> bool (cond ((null sels) nil) ((fx= (len (css-trim (lim/lim-hd sels))) 0) t) (t (any-empty-sel? (lim/lim-tl sels)))))
-  ;; Add comma-separated selector variants for one ruleset block, strictly enforcing `max-rules`, rejecting empty arms, and packing active `@layer` ID `lid`.
+  ;; Emit one `CssRule` per selector arm of a ruleset, packing the active `@layer` id `lid` into the order and stopping as soon as `max-rules` is reached. A lone empty arm emits nothing; the empty-arm rejection of longer lists is the caller's job, which passes no arms when any arm is empty (see `nest-rule`).
   (def- add-sel-rules ((sels (list str)) (decls (list CssDecl)) (ord i64) (lid i64) (max-rules i64) (acc (list CssRule))) -> (values (list CssRule) i64)
-    (cond
-      ((and (not (null sels)) (null (lim/lim-tl sels)))
-       (let ((sl (css-trim (lim/lim-hd sels))))
-         (cond ((fx= (len sl) 0) (values acc ord)) ((fx>= ord max-rules) (values acc (fx+ max-rules 1)))
-               (t (values (cons (make-cssrule sl (spec-of-trimmed sl) decls (if (fx> lid 0) (fxor (fxshl lid 24) ord) ord)) acc) (fx+ ord 1))))))
-      ((any-empty-sel? sels) (values acc ord))
-      (t (add-sel-rules-go decls acc sels ord lid max-rules))))
-  ;; Worker loop emitting one `CssRule` per validated selector arm in `sels`.
-  (def- add-sel-rules-go ((decls (list CssDecl)) (acc (list CssRule)) (sels (list str)) (ord i64) (lid i64) (max-rules i64)) -> (values (list CssRule) i64)
     (if (null sels) (values acc ord)
-      (let ((sl (css-trim (lim/lim-hd sels))))
-        (if (fx>= ord max-rules) (values acc (fx+ max-rules 1))
-          (add-sel-rules-go decls (cons (make-cssrule sl (spec-of-trimmed sl) decls (if (fx> lid 0) (fxor (fxshl lid 24) ord) ord)) acc) (lim/lim-tl sels) (fx+ ord 1) lid max-rules)))))
+      (let ((t (css-trim (lim/lim-hd sels))))
+        (cond ((fx= (len t) 0) (values acc ord)) ((fx>= ord max-rules) (values acc (fx+ max-rules 1)))
+          (t (add-sel-rules (lim/lim-tl sels) decls (fx+ ord 1) lid max-rules
+               (cons (make-cssrule t (spec-of-trimmed t) decls (if (fx> lid 0) (fxor (fxshl lid 24) ord) ord)) acc)))))))
   ;; Find matching closing '}' from pos after '{' (`pb?=t`: track `{}`, `()`, `[]` per CSS2.1 Sec 4.2; `no-ub?=t`: skip `atom-end` on plain bytes).
   (def- find-brace-go ((stk (list i64)) (s str) (i i64) (n i64) (pb? bool) (no-ub? bool)) -> i64
     (if (fx>= i n) -1
@@ -552,9 +543,9 @@
   ;; Canonical single-keyword CSS `display` code (`0..15`, `-1` unrecognized; shared by `web_style` & `web_v13`).
   (def- css-display-id ((v str)) -> i64
     (lim/tbl-idx ";block,flow-root;inline;none;flex,inline-flex;grid,inline-grid;inline-block;list-item;table,inline-table;contents;table-cell;table-row;table-column;table-column-group;grid-lanes;inline-grid-lanes;-webkit-box;table-row-group;table-header-group;table-footer-group;table-caption;" v -1))
-  ;; Unified CSS property ID (`1..109`, `-1` unrecognized; `78=margin-trim`, `79=columns*`, `100..109` via `:0..:9`); shared by `web_style` & `css_core`.
+  ;; Unified CSS property id (`1..109`, `-1` unknown; `78=margin-trim`, `79=columns*`, `100..109` via `:0..:9`); used by `web_style` and `css_core`. The most common properties sit at the front because the search stops at its match.
   (def- css-prop-id ((p str)) -> i64
-    (lim/tbl-u8 ";color=01;clip=02;clip-path=03;box-sizing=04;position=05;text-align=06;text-overflow=07;list-style=08;list-style-type=08;overflow-wrap=09;word-break=09;overflow-x=10;overflow-y=11;font-size=12;font-weight=13;font-family=14;line-height=15;bottom=16;top=16;right=17;left=17;filter=18;text-decoration=19;text-decoration-line=19;text-transform=20;text-shadow=21;transform=22;opacity=23;order=24;object-fit=25;overflow=26;visibility=27;white-space=28;aspect-ratio=29;direction=30;inset=31;border=32;border-width=33;border-color=34;border-style=35;border-radius=36;background=37;background-color=38;background-image=39;width=40;inline-size=40;min-width=41;min-inline-size=41;max-width=42;max-inline-size=42;height=43;block-size=43;min-height=44;min-block-size=44;max-height=45;max-block-size=45;grid-auto-rows=46;grid-auto-columns=47;grid-template-rows=48;display=49;flex-grow=50;flex-shrink=51;float=52;clear=53;flex-direction=54;flex-wrap=55;justify-content=56;align-content=57;align-items=58;align-self=59;justify-items=60;justify-self=61;gap=62;grid-gap=62;column-gap=63;grid-column-gap=63;row-gap=64;grid-row-gap=64;grid-template-columns=65;grid-template=66;grid-template-areas=67;grid-row-start=68;grid-row-end=69;grid-column-start=70;grid-area=71;grid-row=72;grid-column=73;grid-column-end=74;flex=75;flex-basis=76;flex-flow=77;margin-trim=78;columns=79;column-count=79;column-width=79;place-items=88;place-content=89;place-self=90;grid-auto-flow=91;grid-lanes-direction=92;grid-lanes-pack=93;item-tolerance=94;flow-tolerance=94;line-clamp=95;max-lines=95;-webkit-line-clamp=96;block-ellipsis=97;continue=98;-webkit-box-orient=99;text-wrap=:0;text-wrap-mode=:0;text-wrap-style=:1;white-space-collapse=:2;tab-size=:3;border-collapse=:4;border-spacing=:5;table-layout=:6;caption-side=:7;empty-cells=:8;vertical-align=:9;" p))
+    (lim/tbl-u8 ";color=01;width=40;height=43;display=49;background=37;background-color=38;font-size=12;gap=62;opacity=23;min-width=41;max-width=42;border=32;border-radius=36;position=05;top=16;left=17;right=17;bottom=16;font-weight=13;line-height=15;text-align=06;overflow=26;flex=75;align-items=58;justify-content=56;grid-template-columns=65;column-gap=63;row-gap=64;border-width=33;border-color=34;clip=02;clip-path=03;box-sizing=04;text-overflow=07;list-style=08;list-style-type=08;overflow-wrap=09;word-break=09;overflow-x=10;overflow-y=11;font-family=14;filter=18;text-decoration=19;text-decoration-line=19;text-transform=20;text-shadow=21;transform=22;order=24;object-fit=25;visibility=27;white-space=28;aspect-ratio=29;direction=30;inset=31;border-style=35;background-image=39;inline-size=40;min-inline-size=41;max-inline-size=42;block-size=43;min-height=44;min-block-size=44;max-height=45;max-block-size=45;grid-auto-rows=46;grid-auto-columns=47;grid-template-rows=48;flex-grow=50;flex-shrink=51;float=52;clear=53;flex-direction=54;flex-wrap=55;align-content=57;align-self=59;justify-items=60;justify-self=61;grid-gap=62;grid-column-gap=63;grid-row-gap=64;grid-template=66;grid-template-areas=67;grid-row-start=68;grid-row-end=69;grid-column-start=70;grid-area=71;grid-row=72;grid-column=73;grid-column-end=74;flex-basis=76;flex-flow=77;margin-trim=78;columns=79;column-count=79;column-width=79;place-items=88;place-content=89;place-self=90;grid-auto-flow=91;grid-lanes-direction=92;grid-lanes-pack=93;item-tolerance=94;flow-tolerance=94;line-clamp=95;max-lines=95;-webkit-line-clamp=96;block-ellipsis=97;continue=98;-webkit-box-orient=99;text-wrap=:0;text-wrap-mode=:0;text-wrap-style=:1;white-space-collapse=:2;tab-size=:3;border-collapse=:4;border-spacing=:5;table-layout=:6;caption-side=:7;empty-cells=:8;vertical-align=:9;" p))
   ;; True when selector `sel` contains a top-level pseudo-element (`::`, `:before`, `:after`, `:first-letter`, `:first-line`).
   (def- css-has-pseudo-elem? ((sel str)) -> bool (fx= (sel-scan (len sel) sel 0 0 0 t) 1))
   ;; Extract first positive integer pixel count from CSS string `s[i..n)`, or `-1`.
@@ -685,21 +676,23 @@
       (cond ((fx= k 1) (if (eval-media-cond (sub hdr e hn) (fxshr efl 2) (not (fx= (fxand efl 2) 0))) 1 0))
             ((or (fx= k 0) (fx= (fxand efl 1) 0)) -1) ((fx= k 2) (if (and (fx< e hn) (fx= (lim/lim-b-at hdr e) 40)) -1 2))
             (t (if (fx= (supports-go (c4/c4-sup-trim (sub hdr e hn)) 0 0) 1) 1 0)))))
-  ;; Shared quote-, escape-, and bracket-aware selector scanner (`pse?=nil`: last top-level combinator index; `pse?=t`: `1` if pseudo-element present else `0`).
+  ;; Quote-, escape- and bracket-aware selector scanner (`pse?=nil`: index of the last top-level combinator; `pse?=t`: 1 when a pseudo-element is present, else 0). Identifier bytes never change the depth or the split, so a run starting at a backslash, `_` or lowercase/non-ASCII byte is skipped in one jump to `ident-end`; other bytes advance singly until such a byte appears.
   (def- sel-scan ((n i64) (s str) (i i64) (d i64) (best i64) (pse? bool)) -> i64
-    (if (fx>= i n) best
-      (let ((b (byte s i)))
-        (if (and pse? (fx= d 0) (fx= b 58))
-          (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 58)) 1
-            (let ((e (ident-end s (fx+ i 1) n)))
-              (if (lim/tbl-has? ";before;after;first-letter;first-line;" (css-fast-lo (sub s (fx+ i 1) e))) 1 (sel-scan n s e 0 0 t))))
-          (let ((nd (cond ((or (fx= b 40) (fx= b 91)) (fx+ d 1)) ((and (or (fx= b 41) (fx= b 93)) (fx> d 0)) (fx- d 1)) (t d)))
-                (ni (cond ((w17/v17-quote? b) (css-skip-str s (fx+ i 1) n b))
-                          ((and (fx= b 92) (escape-at? s i n)) (escape-end s i n)) (t (fx+ i 1))))
-                (nb (sel-scan-nb pse? d b i best)))
-            (sel-scan n s ni nd nb pse?))))))
-  ;; `nb` step of `sel-scan`, kept out of line for code size.
-  (def- sel-scan-nb ((pse? bool) (d i64) (b i64) (i i64) (best i64)) -> i64 (if (and (not pse?) (fx= d 0) (or (css-ws? b) (fx= b 62) (fx= b 43) (fx= b 126))) i best))
+    (if (fx>= i n)
+      best
+      (let* ((b (byte s i))
+             (e (if (or (fx>= b 95) (fx= b 92)) (ident-end s i n) i)))
+        (cond
+          ((fx> e i) (sel-scan n s e d best pse?))
+          ((and pse? (fx= d 0) (fx= b 58))
+           (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 58)) 1
+             (let ((q (ident-end s (fx+ i 1) n)))
+               (if (lim/tbl-has? ";before;after;first-letter;first-line;" (css-fast-lo (sub s (fx+ i 1) q))) 1 (sel-scan n s q 0 0 t)))))
+          (t
+           (let ((nd (cond ((or (fx= b 40) (fx= b 91)) (fx+ d 1)) ((and (or (fx= b 41) (fx= b 93)) (fx> d 0)) (fx- d 1)) (t d)))
+                 (nx (if (w17/v17-quote? b) (css-skip-str s (fx+ i 1) n b) (fx+ i 1)))
+                 (nb (if (and (not pse?) (fx= d 0) (or (css-ws? b) (fx= b 62) (fx= b 43) (fx= b 126))) i best)))
+             (sel-scan n s nx nd nb pse?)))))))
   ;; True when selector list `sels` has at least one non-empty selector and every non-empty selector targets a pseudo-element.
   (def- all-pseudo-sels? ((seen? bool) (sels (list str))) -> bool
     (if (null sels) seen?
@@ -722,7 +715,7 @@
            (dfl (fxor (if (and (not (fx= (fxand md 16) 0)) (not nested)) 1 0) (fxor (if (not (fx= (fxand md 32) 0)) 2 0) (if plain? 4 0)))))
       (bind (ds zm1) (parse-decls-fast-go ds-b ds-s ds-a srem dfl (if po? (mi-p (map) 262144 " __zb") zm0) nil)
         (bind (rs1 ord1) (if (and nested (null ds)) (values (sheetacc-rules acc) (sheetacc-ord acc))
-                           (add-sel-rules sels ds (sheetacc-ord acc) (if zm-empty? 0 (mi-g " __cl" zm0 0)) mx (sheetacc-rules acc)))
+                           (add-sel-rules (if (and (not (null sels)) (not (null (lim/lim-tl sels))) (any-empty-sel? sels)) nil sels) ds (sheetacc-ord acc) (if zm-empty? 0 (mi-g " __cl" zm0 0)) mx (sheetacc-rules acc)))
           (let* ((skip-u? (or (fx= (fxand efl 1) 1) (not (fx= (fxand md 64) 0))))
                  (acc1 (make-sheetacc rs1 (add-urls skip-u? ds-s ds-a ds-b (sheetacc-urls acc)) ord1 (if po? zm0 zm1))))
             (if (or (not nested) (fx> ord1 mx)) acc1 (nest-blocks s a b sels efl md acc1)))))))
@@ -879,14 +872,15 @@
     (lim/lim-ka (css-parse-stylesheet-forgiving-m raw0 vw-px dark limits (map))))
   ;; Check whether a string x appears in xs (shared by css_parse and web_style).
   (def- css-str-in-list? ((x str) (xs (list str))) -> bool (cond ((null xs) nil) ((lim/lim-se? (lim/lim-hd xs) x) t) (t (css-str-in-list? x (lim/lim-tl xs)))))
-  ;; Zero-alloc simple selector matcher taking already-lowercased `tl`.
+  ;; Zero-alloc simple selector matcher taking already-lowercased `tl`. The class-dot test runs first; the id-hash search happens only when there is no usable dot.
   (def- sel-matches-lo? ((sel str) (tl str) (id-val str) (classes (list str))) -> bool
     (let* ((s (css-fast-lo (css-trim sel))) (n (len s)))
       (if (fx= n 0) nil (let ((b0 (byte s 0)))
         (cond ((and (fx= n 1) (fx= b0 42)) t) ((fx= b0 35) (str-eq-sub? s 1 n id-val)) ((fx= b0 46) (str-in-list-sub? s 1 n classes))
-              (t (let ((dot (bytes-find-byte-in s 0 n 46)) (hash (bytes-find-byte-in s 0 n 35)))
-                   (cond ((fx> dot 0) (and (str-eq-sub? s 0 dot tl) (str-in-list-sub? s (fx+ dot 1) n classes)))
-                         ((fx> hash 0) (and (str-eq-sub? s 0 hash tl) (str-eq-sub? s (fx+ hash 1) n id-val))) (t (lim/lim-se? s tl))))))))))
+              (t (let ((dot (bytes-find-byte-in s 0 n 46)))
+                   (if (fx> dot 0) (and (str-eq-sub? s 0 dot tl) (str-in-list-sub? s (fx+ dot 1) n classes))
+                     (let ((hash (bytes-find-byte-in s 0 n 35)))
+                       (if (fx> hash 0) (and (str-eq-sub? s 0 hash tl) (str-eq-sub? s (fx+ hash 1) n id-val)) (lim/lim-se? s tl)))))))))))
   (def- css-selector-matches-elem? ((sel str) (tag str) (id-val str) (classes (list str))) -> bool (sel-matches-lo? sel (css-fast-lo tag) id-val classes))
   (def- css-side-idx ((p str) (pre str)) -> i64 (let ((k (len pre)) (pn (len p))) (if (or (fx<= pn k) (not (string-eq-at p 0 pre))) -1 (lim/tbl-idx ";top;right;bottom;left;" (sub p k pn) -1))))
   ;; Layer rank of rule `r` (`1..2^36-1` for `@layer`, `2^36` for unlayered).
@@ -1374,8 +1368,10 @@
   (def- css-ident-end ((s str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (ident-start? s i n)) (ident-end s i n) -1))
   ;; Exported CSS identifier unescaper reusing `css-unescape-go` (handles hex escapes + single trailing whitespace).
   (def- css-unesc-ident ((s str)) -> str (let ((n (len s))) (if (fx< (find-b s 0 n 92) 0) s (css-unescape-go s 0 n nil (strbuf-new n)))))
-  ;; Find byte `ch` in `s[i..n)` skipping CSS escape sequences (including hex escape trailing whitespace).
-  (def- find-bu ((i i64) (s str) (n i64) (ch i64)) -> i64 (cond ((fx>= i n) -1) ((escape-at? s i n) (find-bu (escape-end s i n) s n ch)) ((fx= (lim/lim-b-at s i) ch) i) (t (find-bu (fx+ i 1) s n ch))))
+  ;; First byte `ch` in `s[i..n)` outside CSS escapes (trailing whitespace of a hex escape included). When the string is known to hold no escape, the raw byte search is used directly.
+  (def- find-bu ((i i64) (s str) (n i64) (ch i64) (esc? bool)) -> i64
+    (cond ((not esc?) (find-b s i n ch)) ((fx>= i n) -1) ((escape-at? s i n) (find-bu (escape-end s i n) s n ch t))
+          ((fx= (lim/lim-b-at s i) ch) i) (t (find-bu (fx+ i 1) s n ch t))))
   ;; Index bucket of an already-trimmed selector's rightmost compound (`#id`, `.class`, `t:tag`, or `*`).
   (def- bucket-key-trimmed ((s str)) -> str
     (let ((n (len s)))
@@ -1390,14 +1386,18 @@
   ;; Index bucket of a selector's rightmost compound (`#id`, `.class`, `t:tag`, or `*`), with fast path for `.c`, `#id`, `tag`, `tag.c`, `tag#id`.
   (def- css-rule-bucket-key ((sel str)) -> str (bucket-key-trimmed (css-trim sel)))
   (def- bucket-key-slow ((s str) (n i64)) -> str
-    (let* ((c0 (fx+ (sel-scan n s 0 0 -1 nil) 1)) (no-esc? (fx< (bytes-find-byte-in s c0 n 92) 0))
-           (hs (if no-esc? (bytes-find-byte-in s c0 n 35) (find-bu c0 s n 35))) (ds (if no-esc? (bytes-find-byte-in s c0 n 46) (find-bu c0 s n 46)))
-           (lb (if no-esc? (bytes-find-byte-in s c0 n 91) (find-bu c0 s n 91))) (cl (if no-esc? (bytes-find-byte-in s c0 n 58) (find-bu c0 s n 58)))
-           (cut (_cu/imin (if (fx< lb 0) n lb) (if (fx< cl 0) n cl))) (hs1 (if (fx< hs cut) hs -1)) (ds1 (if (fx< ds cut) ds -1)))
-      (cond ((fx>= hs1 0) (cat "#" (css-unesc-ident (sub s (fx+ hs1 1) (ident-end s (fx+ hs1 1) n)))))
-            ((fx>= ds1 0) (cat "." (css-unesc-ident (sub s (fx+ ds1 1) (ident-end s (fx+ ds1 1) n)))))
+    (let* ((c0 (fx+ (sel-scan n s 0 0 -1 nil) 1))
+           (esc? (fx>= (bytes-find-byte-in s c0 n 92) 0))
+           (lb (find-bu c0 s n 91 esc?))
+           (e (if (fx< lb 0) n lb))
+           (cl (find-bu c0 s e 58 esc?))
+           (cut (if (fx< cl 0) e cl))
+           (hs (find-bu c0 s cut 35 esc?))
+           (ds (if (fx< hs 0) (find-bu c0 s cut 46 esc?) -1)))
+      (cond ((fx>= hs 0) (cat "#" (css-unesc-ident (sub s (fx+ hs 1) (ident-end s (fx+ hs 1) n)))))
+            ((fx>= ds 0) (cat "." (css-unesc-ident (sub s (fx+ ds 1) (ident-end s (fx+ ds 1) n)))))
             ((and (fx< c0 n) (ident-start? s c0 n)) (cat "t:" (css-fast-lo (css-unesc-ident (sub s c0 (ident-end s c0 n)))))) (t "*"))))
-  ;; Zero-alloc `"t:<tag>"` bucket key for common HTML tags (eliminates `(cat "t:" tl)` alloc on 95% of cascade lookups!).
+  ;; Zero-alloc `"t:<tag>"` bucket key for common HTML tags (keeps the common cascade lookup from allocating a fresh key).
   (def- tag-bkey ((tl str)) -> str
     (let ((n (len tl)))
       (cond ((fx= n 1) (case (byte tl 0) ((112) "t:p") ((97) "t:a") (else (cat "t:" tl))))
