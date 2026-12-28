@@ -2786,17 +2786,24 @@
            (sym (cat "xbx_dr_fs_u_" (str idx))))
       (list nm sym w (cdr ser) ety w n (* n w)))))
 
-;; Parse `(const-bytes name "literal")`, returning `(list nm sym align raw 'u8 1 blen blen)`.
+;; Parse `(const-bytes name "literal")` or NUL-terminated `(const-cstr name "literal")`, returning `(list nm sym align raw 'u8 1 blen blen)`.
 (def- xa-air-rt-s-parse-const-bytes (f idx)
-  (if (not (and (xa-air-rt-s-form-p f 3) (stringp (nth 2 f))))
-    (error "Alien-S: expected (const-bytes name \"literal\")")
-    (let* ((nm (xa-air-rt-s-name (nth 1 f)))
-           (s (nth 2 f))
-           (n (len s))
-           (_nok (if (<= n 65536) t (error "Alien-S: const-bytes exceeds 65536 bytes")))
-           (raw (if (fx= n 0) (bytes-byte 0) s))
-           (sym (cat "xbx_dr_fs_u_" (str idx))))
-      (list nm sym 1 raw 'u8 1 n n))))
+  (let ((cstr-p (eq (car f) 'const-cstr)))
+    (if (not (and (xa-air-rt-s-form-p f 3) (stringp (nth 2 f))))
+      (error (if cstr-p "Alien-S: expected (const-cstr name \"literal\")" "Alien-S: expected (const-bytes name \"literal\")"))
+      (let* ((nm (xa-air-rt-s-name (nth 1 f)))
+             (s (nth 2 f))
+             (n (len s))
+             (lim (if cstr-p 65535 65536))
+             (_nok (if (<= n lim) t (error (if cstr-p "Alien-S: const-cstr exceeds 65535 bytes" "Alien-S: const-bytes exceeds 65536 bytes"))))
+             (raw
+               (cond
+                 (cstr-p (cat s (bytes-byte 0)))
+                 ((fx= n 0) (bytes-byte 0))
+                 (t s)))
+             (blen (if cstr-p (fx+ n 1) n))
+             (sym (cat "xbx_dr_fs_u_" (str idx))))
+        (list nm sym 1 raw 'u8 1 blen blen)))))
 
 ;; Worklist scan of `def` bodies collecting inline `(bytes "...")` literals into deduplicated `(ro-entries . lit-map)`.
 (def- xa-air-rt-s-scan-bytes-lits (stk idx ros lmap)
@@ -2837,10 +2844,10 @@
              (cons (list (nth 1 p) (nth 2 p) (nth 3 p)) ros)
              (xa-sb-put nm (list 'const-table (nth 1 p) (nth 4 p) (nth 5 p) (nth 6 p) (nth 7 p)) ctbl)
              lmap defs-stk)))
-        ((and (pairp f) (eq (car f) 'const-bytes))
+        ((and (pairp f) (or (eq (car f) 'const-bytes) (eq (car f) 'const-cstr)))
          (let* ((p (xa-air-rt-s-parse-const-bytes f idx))
                 (nm (nth 0 p))
-                (_dup (if (null (xa-sb-get nm ctbl)) t (error (cat "Alien-S: duplicate const-table/const-bytes " nm)))))
+                (_dup (if (null (xa-sb-get nm ctbl)) t (error (cat "Alien-S: duplicate const-table/const-bytes/const-cstr " nm)))))
            (xa-air-rt-s-collect-ro-loop (cdr forms) (fx+ idx 1)
              (cons (list (nth 1 p) (nth 2 p) (nth 3 p)) ros)
              (xa-sb-put nm (list 'const-table (nth 1 p) 'u8 1 (nth 6 p) (nth 7 p)) ctbl)

@@ -1163,8 +1163,12 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
 - **Supported in `--alien-s`:** `i64`/`u64`/`usize`/`isize`/`c-ptr` leaves (`i32`/`u32` in `(values T0 T1)` /
   `let-mv` / `struct-layout`), 7..16 flattened ABI words, checked `(slice u8 [mut])` and `(ptr T [mut])`,
   `(slice-null? s)`, overlap-safe GPR-only byte-slice bulk ops (`slice-memcpy!`, `slice-memmove!`,
-  `slice-memset!`, `slice-memcmp`), stack-allocated `local-buf`, `.rodata` constant tables / `(bytes ...)` /
-  `--embed-blob` `(extern-blob sym)`, `struct-layout` + language-guarded `--emit-struct-defs`, acyclic
+  `slice-memset!`, `slice-memcmp`), stack-allocated `local-buf`, `.rodata` constant tables / `const-bytes` /
+  NUL-terminated `(const-cstr name "lit")` (ungated pure read-only data up to 65,535 bytes + trailing NUL;
+  `(len name)` counts the trailing NUL and embedded NUL bytes are preserved verbatim; supported on every
+  compilation target including `--verify-ir` and `wasm32-none`, and accepted as a sibling declaration in
+  `alien-lean --alien-s --slice-roots` matching `const-bytes`) / `(bytes ...)` / `--embed-blob` `(extern-blob sym)`,
+  `struct-layout` + language-guarded `--emit-struct-defs`, acyclic
   `call-leaf`, `(values T0 T1)` multi-word scalar returns + typed `let-mv`, opt-in
   `--allow-bounded-recursion` + `--max-stack-bytes <B>` with full 3-target (`x86-64`, `AArch64`, `Wasm32`)
   independent bounded-recursion verification (`alien-ir-verify --strict-unpriv` on native targets and
@@ -1178,6 +1182,10 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
   `--verify-elf-mir`, `--emit-header` / `--header-size-t` / `--hidden`, `--verify-ir` (which invokes
   `alien-ir-verify --strict-unpriv` internally on native targets and `--verify-wasm-fs` on `wasm32-none`),
   and direct `alien-lean --alien-s` Lean 4 extraction.
+- **Opt-in host C-ABI data imports and exact-case exports (`--allow-extern-c`, Wave S3-1c-pre; native `--out-obj` on ELF64 x86-64/AArch64, Mach-O64 AArch64, and Win64 COFF; off by default, rejected with `--verify-ir`, `--out-elf`, `--out-bin`, `wasm32-none`, `(attrs isr)`, and `--lean`):**
+  - `(extern-data local-name ["link_sym"])` + `(extern-addr local-name) -> i64`: PIC external data symbol address loads (`R_X86_64_GOTPCREL` on ELF64 x86-64, `R_AARCH64_ADR_GOT_PAGE` + `R_AARCH64_LD64_GOT_LO12_NC` on ELF64 AArch64, `ARM64_RELOC_GOT_LOAD_PAGE21` + `ARM64_RELOC_GOT_LOAD_PAGEOFF12` on Mach-O64 arm64, and RIP-relative `IMAGE_REL_AMD64_REL32` on Win64 COFF; on Win64 COFF, `"__imp_sym"` yields the address of the IAT import slot, requiring one extra load to dereference the imported symbol address). Works in both stateless (including zero-`.rodata` modules) and `--allow-static-mut` modules and fails closed on symbol collisions with raw/emitted leaves, statics, pointer tables, extern objects, and `extern-leaf` companions.
+  - `(attrs (link-name "ExactCaseSym"))` on exported non-ISR `def` leaves: overrides the emitted C/linker symbol name (validating `[A-Za-z_][A-Za-z0-9_]*`, rejecting `_start`, `main`, reserved runtime/internal prefixes, `def-`, `(attrs isr)`, and raw/emitted symbol collisions; works with `--export-dll`, and with `--emit-header` when the chosen name also satisfies `--emit-header`'s non-reserved C/C++ identifier rules, so leading-underscore names like `_Foo` are valid for `--out-obj` only).
+  - Verified across ELF64 (live x86-64 `dlopen(RTLD_NOW)` + AArch64), Mach-O64 (`darwin`/`ios`/`none`), and Win64 COFF in [`tests/multi_target/freestanding/alien_s_extern_data_test.aln`](../tests/multi_target/freestanding/alien_s_extern_data_test.aln).
 - **Struct array fields, `:align`, relocated pointer tables, and external objects (Wave S3-8a):**
   - `struct-layout` supports fixed-size array fields `(field (array T N))` (`1 <= N <= 16777216`, rejecting
     arrays of arrays) over scalars, `c-ptr`, `(ptr S [mut])`, `c-fn` / `(c-fn ...)`, and earlier structs,

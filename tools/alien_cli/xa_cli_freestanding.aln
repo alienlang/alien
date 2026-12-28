@@ -16,6 +16,7 @@
     ((equal a "--allow-syscall") "allow-syscall")
     ((equal a "--allow-crc32") "allow-crc32")
     ((equal a "--allow-static-mut") "allow-static-mut")
+    ((equal a "--allow-extern-c") "allow-extern-c")
     ((equal a "--allow-tls") "allow-tls")
     ((equal a "--allow-wasm-grow") "allow-wasm-grow")
     ((equal a "--allow-wasm-atomics") "allow-wasm-atomics")
@@ -82,6 +83,7 @@
     (print "  --allow-syscall           Permit target-specific raw syscalls in non-ISR Typed Alien-S leaves (off by default)")
     (print "  --allow-crc32             Permit HW CRC32C (SSE4.2 / ARMv8.1 CRC32; implicit on Apple ARM64)")
     (print "  --allow-static-mut        Permit static-buf/static-data/static-i64/static-u32 module state (.bss/.data; always mutable)")
+    (print "  --allow-extern-c          Permit opt-in C/host FFI (extern-data/extern-addr, (attrs (link-name ...)); --out-obj only, not with --verify-ir)")
     (print "  --allow-tls               Permit :tls static-i64/static-u32 (ELF64 Local-Exec on hosted Linux/Android API>=29; needs --allow-static-mut)")
     (print "  --export-dll <s[:data],..> Export public leaves (or exported statics with :data) from a Windows DLL via /EXPORT directives")
     (print "  --tls-model <local-exec>  TLS access model for :tls statics (only local-exec is supported; requires --allow-tls)")
@@ -173,7 +175,7 @@
       (equal k "section") (equal k "sym-prefix") (equal k "leaf-align")
       (equal k "hidden")
       (equal k "trap-mode") (equal k "allow-priv-isa") (equal k "allow-fp-simd") (equal k "allow-crc32") (equal k "allow-syscall")
-      (equal k "allow-static-mut") (equal k "allow-tls") (equal k "allow-wasm-grow") (equal k "allow-wasm-atomics") (equal k "tsan-atomics") (equal k "tls-model") (equal k "export-dll")
+      (equal k "allow-static-mut") (equal k "allow-extern-c") (equal k "allow-tls") (equal k "allow-wasm-grow") (equal k "allow-wasm-atomics") (equal k "tsan-atomics") (equal k "tls-model") (equal k "export-dll")
       (equal k "allow-extern-leaf-rev") (equal k "allow-extern-object-rev") (equal k "emit-leaf-sigs")
       (equal k "minos") (equal k "sdk-version") (equal k "android-api")
       (equal k "verify-ir")))
@@ -196,7 +198,7 @@
                       "emit-symmap" "emit-mir" "base-addr" "phys-addr" "rodata-addr" "rodata-phys-addr" "entry"
                       "embed-blobs-rev" "smap" "section" "sym-prefix" "leaf-align" "trap-mode"
                       "allow-priv-isa" "allow-fp-simd" "allow-crc32" "allow-syscall"
-                      "allow-static-mut" "allow-tls" "allow-wasm-grow" "allow-wasm-atomics" "tsan-atomics" "tls-model" "export-dll"
+                      "allow-static-mut" "allow-extern-c" "allow-tls" "allow-wasm-grow" "allow-wasm-atomics" "tsan-atomics" "tls-model" "export-dll"
                       "allow-extern-leaf-rev" "allow-extern-object-rev" "emit-leaf-sigs" "ir-verify-bin")))
         (ln-f (xac-first-active-key opts
                 (list "sources-rev" "standalone-leaves" "slice-roots" "roots" "emit-prelude" "import-prelude"
@@ -322,6 +324,11 @@
       ((and wasm-none-p (not (null al-raw))) "--allow-extern-leaf is not supported on wasm32-none")
       ((and wasm-none-p (not (null (get opts "allow-extern-object-rev")))) "--allow-extern-object is not supported on wasm32-none")
       ((and wasm-none-p (get opts "emit-leaf-sigs")) "--emit-leaf-sigs is not supported on wasm32-none")
+      ((and (get opts "allow-extern-c") wasm-none-p) "--allow-extern-c is not supported on wasm32-none")
+      ((and (get opts "allow-extern-c") (or (not has-obj) (not (null (get opts "bin"))) (not (null (get opts "out-bin")))))
+       "--allow-extern-c requires --out-obj (not --out-elf or --out-bin)")
+      ((and (get opts "allow-extern-c") (get opts "verify-ir"))
+       "--allow-extern-c cannot be combined with --verify-ir (split verified kernels from host bridge .o)")
       ((and (not has-obj) (get opts "emit-leaf-sigs")) "--emit-leaf-sigs requires --out-obj")
       ((not (null al-err)) al-err)
       ((and (not fs-none-p) (get opts "allow-priv-isa")) "--allow-priv-isa requires a *-none freestanding target")
@@ -591,6 +598,7 @@
               (cons "allow-crc32" "--allow-crc32")
               (cons "allow-syscall" "--allow-syscall")
               (cons "allow-static-mut" "--allow-static-mut")
+              (cons "allow-extern-c" "--allow-extern-c")
               (cons "allow-tls" "--allow-tls")
               (cons "allow-wasm-grow" "--allow-wasm-grow")
               (cons "allow-wasm-atomics" "--allow-wasm-atomics")

@@ -2619,7 +2619,7 @@
          (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), (const-ptr-table ...), (extern-object ...), (extern-blob ...), (extern-leaf ...), or (def ...) in module"))
         ((eq (car f) 'struct-layout)
          (xa-air-rt-s-scan-mod (cdr forms) (xa-air-rt-s-parse-struct-w f stbl ptr-bytes) ftbl edges defs names ext-names ext-syms ptr-bytes w64))
-        ((or (eq (car f) 'const-table) (eq (car f) 'const-bytes) (eq (car f) 'const-ptr-table) (eq (car f) 'extern-object) (eq (car f) 'extern-blob) (xa-fs-s3-decl-p f))
+        ((or (eq (car f) 'const-table) (eq (car f) 'const-bytes) (eq (car f) 'const-cstr) (eq (car f) 'const-ptr-table) (eq (car f) 'extern-object) (eq (car f) 'extern-data) (eq (car f) 'extern-blob) (xa-fs-s3-decl-p f))
          (xa-air-rt-s-scan-mod (cdr forms) stbl ftbl edges defs names ext-names ext-syms ptr-bytes w64))
         ((eq (car f) 'extern-leaf)
          (let* ((ex (xa-air-rt-s-parse-extern-leaf-stbl f stbl w64))
