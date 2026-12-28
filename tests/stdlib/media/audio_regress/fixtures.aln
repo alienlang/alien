@@ -2,94 +2,43 @@
 
 (module audio_regress.fixtures
   (export with-crc8 frame hdr stream ipcm fpcm sig fails be16s trap-frame i64-vec-to-list rep-int)
-  (import flac_crc :as fc)
   (import audio_pcm :as pcm)
-  (import flac_meta :as fm)
-  (import media_stdlib_helpers :only (bits bytes-of le32 sx16))
+  (import audio_regress.fixtures_mods.flac_frames :as ff)
+  (import audio_regress.fixtures_mods.pcm_signals :as ps)
+  (import audio_regress.fixtures_mods.check_lists :as cl)
 
-  ;; ---------------------------------------------------------------------------
-  ;; Builders
-  ;; ---------------------------------------------------------------------------
+  ;; Appends the FLAC header checksum.
+  (def with-crc8 ((h str)) -> str (ff/with-crc8 h))
 
-  ;; Header bytes with their CRC-8 appended.
-  (def with-crc8 ((h str)) -> str
-    (cat h (bytes-byte (fc/crc8 h 0 (len h)))))
+  ;; Assembles a FLAC frame and its checksum.
+  (def frame ((h str) (body str)) -> str (ff/frame h body))
 
-  ;; A frame: header (with CRC-8), body, CRC-16.
-  (def frame ((h str) (body str)) -> str
-    (let* ((s (cat h body)) (c (fc/crc16 (fc/crc16-table) s 0 (len s))))
-      (cat s (bytes-of (list (fxshr c 8) c)))))
+  ;; Builds the fixed-blocksize FLAC fixture header.
+  (def hdr ((bsc i64) (rc i64) (assign i64) (bpc i64) (num i64) (extra str)) -> str (ff/hdr bsc rc assign bpc num extra))
 
-  ;; A fixed-blocksize header: block size code bsc, rate code rc, assignment, depth code, frame number (< 128), extra
-  ;; uncommon fields.
-  (def hdr ((bsc i64) (rc i64) (assign i64) (bpc i64) (num i64) (extra str)) -> str
-    (with-crc8 (cat (bytes-of (list 255 248 (fxor (fxshl bsc 4) rc) (fxor (fxshl assign 4) (fxshl bpc 1)) num)) extra)))
+  ;; Wraps fixture frames in a FLAC stream with STREAMINFO.
+  (def stream ((minb i64) (maxb i64) (rate i64) (ch i64) (bps i64) (total i64) (md5 str) (frames (list str))) -> str (ff/stream minb maxb rate ch bps total md5 frames))
 
-  ;; A stream: fLaC, STREAMINFO (block sizes, rate, channels, bits, total, MD5) and frames.
-  (def stream ((minb i64) (maxb i64) (rate i64) (ch i64) (bps i64) (total i64) (md5 str) (frames (list str))) -> str
-    (cat "fLaC" (fm/streaminfo-block (fm/make-streaminfo minb maxb 0 0 rate ch bps total md5) t) (string-join frames "")))
+  ;; Builds integer PCM for audio regression checks.
+  (def ipcm ((rate i64) (ch i64) (bits i64) (xs (list i64))) -> pcm/Pcm (ps/ipcm rate ch bits xs))
 
-  ;; A PCM WAV with the given format fields and data bytes.
-  (def- wav-raw ((tag i64) (ch i64) (rate i64) (bits i64) (data str)) -> str
-    (let* ((align (fx* ch (fxshr (fx+ bits 7) 3)))
-           (fmt (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 16) tag) ch) rate)
-                                                                                       (fx* rate align)) align) bits))))
-      (cat "RIFF" (le32 (fx+ 36 (len data))) "WAVE" "fmt " (le32 16) fmt "data" (le32 (len data)) data)))
+  ;; Builds float PCM for audio regression checks.
+  (def fpcm ((xs (list f64))) -> pcm/Pcm (ps/fpcm xs))
 
-  ;; Integer PCM from a list (Err-free for in-range test data).
-  (def ipcm ((rate i64) (ch i64) (bits i64) (xs (list i64))) -> pcm/Pcm
-    (pcm/make-pcm rate ch bits (pcm/container-of bits) (fx/ (len xs) ch) nil (i64-vec-from-list xs) (pcm/empty-f64) 0))
+  ;; Generates deterministic integer PCM samples.
+  (def sig ((n i64) (ch i64) (bits i64)) -> (list i64) (ps/sig n ch bits))
 
-  ;; Float PCM from a list.
-  (def fpcm ((xs (list f64))) -> pcm/Pcm
-    (pcm/make-pcm 44100 1 64 64 (len xs) t (pcm/empty-i64) (f64-vec-from-list xs) 0))
+  ;; Collects diagnostics from failed checks.
+  (def fails ((xs (list (pair bool str)))) -> str (cl/fails xs))
 
-  ;; Integer test signal of n frames and ch channels at bits.
-  (def sig ((n i64) (ch i64) (bits i64)) -> (list i64)
-    (sig-loop 0 (fx* n ch) (fxshl 1 (fx- bits 3)) nil))
+  ;; Serializes samples as big-endian 16-bit bytes.
+  (def be16s ((xs (list i64)) (sb !strbuf)) -> str (ff/be16s xs sb))
 
-  ;; Sawtooth-plus-hash samples, built backwards.
-  (def- sig-loop ((i i64) (n i64) (amp i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i n) (reverse acc) (sig-loop (fx+ i 1) n amp (cons (fx- (fxmod (fx* i 7919) (fx* 2 amp)) amp) acc))))
+  ;; Builds the frame and expected samples for sync-search regressions.
+  (def trap-frame ((tag bool) (trap bool)) -> (pair str (list i64)) (ff/trap-frame tag trap))
 
-  ;; Joins failure strings.
-  (def fails ((xs (list (pair bool str)))) -> str
-    (cond ((null xs) "") ((car (car xs)) (fails (cdr xs))) (t (let ((r (fails (cdr xs)))) (cat (cdr (car xs)) (if (equal r "") "" "; ") r)))))
+  ;; Converts sample lanes to a list for comparisons.
+  (def i64-vec-to-list ((v i64-vec)) -> (list i64) (cl/i64-vec-to-list v))
 
-  ;; Samples of a 192-sample mono 16-bit frame. With trap, its VERBATIM payload embeds at sample 10 the CRC-16 of the
-  ;; frame so far followed by a valid header of frame 1 (the sync search's false split); with tag, "TAG" at sample 129.
-  (def- trap-samples ((prefix str) (tag bool) (trap bool)) -> (list i64)
-    (let* ((s10 (sx16 (fc/crc16 (fc/crc16-table) prefix 0 (len prefix))))
-           (h1 (with-crc8 (bytes-of (list 255 248 25 8 1))))
-           (head (if trap
-                   (list 11 -22 33 -44 55 -66 77 -88 99 -110 s10 (sx16 (fxor (fxshl (byte h1 0) 8) (byte h1 1)))
-                         (sx16 (fxor (fxshl (byte h1 2) 8) (byte h1 3))) (sx16 (fxor (fxshl (byte h1 4) 8) (byte h1 5))))
-                   (list 11 -22 33 -44 55 -66 77 -88 99 -110 121 -132 143 -154))))
-      (append head (tail-samples 14 192 tag nil))))
-
-  ;; Samples 14..n-1: small values, except "TA" and "G?" at 129 and 130 when tag is set.
-  (def- tail-samples ((i i64) (n i64) (tag bool) (acc (list i64))) -> (list i64)
-    (if (fx>= i n) (reverse acc)
-      (tail-samples (fx+ i 1) n tag (cons (cond ((and tag (fx= i 129)) (sx16 21569)) ((and tag (fx= i 130)) (sx16 18176)) (t (fx- (fxmod (fx* i 37) 101) 50))) acc))))
-
-  ;; 16-bit big-endian bytes of samples.
-  (def be16s ((xs (list i64)) (sb !strbuf)) -> str
-    (if (null xs) (strbuf-to-str sb) (be16s (cdr xs) (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr (car xs) 8) 255)) (fxand (car xs) 255)))))
-
-  ;; Frame 0 (VERBATIM) and its samples.
-  (def trap-frame ((tag bool) (trap bool)) -> (pair str (list i64))
-    (let* ((h (hdr 1 9 0 4 0 "")) (pre (cat h (bytes-of (list 2)) (be16s (list 11 -22 33 -44 55 -66 77 -88 99 -110) (strbuf-new 20))))
-           (xs (trap-samples pre tag trap)))
-      (cons (frame h (cat (bytes-of (list 2)) (be16s xs (strbuf-new 384)))) xs)))
-
-  ;; i64-vec lanes as a list.
-  (def i64-vec-to-list ((v i64-vec)) -> (list i64)
-    (vl-loop v (fx- (len v) 1) nil))
-
-  ;; Builds the list backwards.
-  (def- vl-loop ((v i64-vec) (i i64) (acc (list i64))) -> (list i64)
-    (if (fx< i 0) acc (vl-loop v (fx- i 1) (cons (i64-vec-ref v i) acc))))
-
-  ;; k copies of v.
-  (def rep-int ((v i64) (k i64) (acc (list i64))) -> (list i64)
-    (if (fx<= k 0) acc (rep-int v (fx- k 1) (cons v acc)))))
+  ;; Prepends repeated samples to a test list.
+  (def rep-int ((v i64) (k i64) (acc (list i64))) -> (list i64) (cl/rep-int v k acc)))

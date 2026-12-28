@@ -1266,6 +1266,16 @@
       "tests/stdlib/media/raster/parallel_mods/parallel_scenes.aln"
       "tests/stdlib/media/vision_regress/parallel_mods/strip_halos_bounds.aln"
       "tests/stdlib/media/vision_regress/parallel_mods/strip_halos_edge_dims.aln"
+      "tests/stdlib/media/audio_regress/fixtures_mods/check_lists.aln"
+      "tests/stdlib/media/audio_regress/fixtures_mods/flac_frames.aln"
+      "tests/stdlib/media/audio_regress/fixtures_mods/pcm_signals.aln"
+      "tests/stdlib/media/gif_webp/gif_reg_mods/encoder_quant_parity.aln"
+      "tests/stdlib/media/gif_webp/gif_reg_mods/encoder_stack.aln"
+      "tests/stdlib/media/jpeg/lenient_mods/full_decode_budget.aln"
+      "tests/stdlib/media/jpeg/lenient_mods/scaled_decode_budget.aln"
+      "tests/stdlib/media/png/common_mods/decode_results.aln"
+      "tests/stdlib/media/png/common_mods/fixture_bytes.aln"
+      "tests/stdlib/media/png/common_mods/palette_fixtures.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

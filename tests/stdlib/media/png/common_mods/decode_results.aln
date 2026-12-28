@@ -1,0 +1,35 @@
+;;; tests/stdlib/media/png/common_mods/decode_results.aln -- Shared Result unwrappers and predicates for PNG tests.
+
+(module png.common_mods.decode_results
+  (export ok-dec ok-str ok-img dec-err? err-eq? ok-any?)
+  (import result :as res)
+  (import image :as img)
+  (import png :as png)
+
+  ;; Unwraps Ok PngDecoded or raises.
+  (def ok-dec ((r (res/Result png/PngDecoded str)) (tag str)) -> png/PngDecoded
+    (match r ((res/Ok d) d) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; Unwraps Ok str or raises.
+  (def ok-str ((r (res/Result str str)) (tag str)) -> str
+    (match r ((res/Ok s) s) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; Unwraps Ok Image or raises.
+  (def ok-img ((r (res/Result img/Image str)) (tag str)) -> img/Image
+    (match r ((res/Ok im) im) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; True iff PNG decode returns Err.
+  (def dec-err? ((r (res/Result png/PngDecoded str))) -> bool
+    (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+  ;; True iff Result r is Err whose message equals want.
+  (def (err-eq? a) ((r (res/Result a str)) (want str)) -> bool
+    (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+
+  ;; True iff Result r is any Err.
+  (def- (err-any? a) ((r (res/Result a str))) -> bool
+    (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+  ;; True iff Result r is Ok.
+  (def (ok-any? a) ((r (res/Result a str))) -> bool
+    (match r ((res/Ok _) t) ((res/Err _) nil))))

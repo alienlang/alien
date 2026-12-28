@@ -1,0 +1,78 @@
+;;; tests/stdlib/media/gif_webp/gif_reg_mods/encoder_quant_parity.aln -- Exact quantized GIF round trips, including LZW resets and animation deltas.
+
+(module gif_webp.gif_reg_mods.encoder_quant_parity
+  (export gif-m3b-enc-quant-regressions)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import gif :as gif)
+  (import gif_quant :as gq)
+  (import gif_webp.common :only (all-calls? ok rgb32 rgba32 when-oks))
+
+  ;; Builds an RGBA8 u8-vec of w*h pixels with deterministic multi-color noise (triggers LZW 12-bit Clear codes when large).
+  (def- mk-gif-noisy-rgba ((dst !u8-vec) (i i64) (n i64) (st i64) (with-trans bool)) -> u8-vec
+    (if (fx>= i n) dst
+      (let* ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+             (a (if (and with-trans (fx= (fxand i 7) 0)) 0 255))
+             (px (rgba32 (fxand (fxshr ns 16) 255) (fxand (fxshr ns 8) 255) (fxand ns 255) a)))
+        (mk-gif-noisy-rgba (u8-vec-set-u32 dst (fxshl i 2) px) (fx+ i 1) n ns with-trans))))
+
+  ;; Checks that decoded RGBA pixels match the quantized palette-expanded reference byte for byte.
+  (def- gif-quant-matches? ((dec u8-vec) (q gq/Quant) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((idx (u8-vec-ref (gq/quant-indices q) i))
+             (tr (and (gq/quant-transparent q) (fx= idx 0)))
+             (want (if tr 0 (fxor (i64-vec-ref (gq/quant-palette q) idx) (fxshl 255 24)))))
+        (and (fx= (u8-vec-u32-at dec (fxshl i 2)) want) (gif-quant-matches? dec q (fx+ i 1) n)))))
+
+  ;; Round-trips one odd-width RGBA frame through gif-encode-anim-opts and gif-decode, verifying exact quantized parity.
+  (def- check-gif-odd-w ((w i64) (h i64) (dither bool) (with-trans bool)) -> bool
+    (let* ((raw (mk-gif-noisy-rgba (u8-vec-make (fxshl (fx* w h) 2) 0) 0 (fx* w h) (fx+ (fx* w 31) 7) with-trans))
+           (im (ok (img/image-make-cs w h 4 8 'rgba raw)))
+           (q (gq/quantize raw w dither)))
+      (when-oks ((enc (gif/gif-encode-anim-opts (list im) (list 5) 0 dither (c/codec-default-limits)))
+                 (dec (gif/gif-decode enc)))
+        (and (fx= (img/image-width dec) w) (fx= (img/image-height dec) h)
+             (gif-quant-matches? (img/image-bytes dec) q 0 (fx* w h))))))
+
+  ;; Verifies odd widths 1..65 across dither on/off and opaque/transparent.
+  (def- check-gif-odd-widths ((ws (list i64))) -> bool
+    (if (null ws) t
+      (let ((w (car ws)))
+        (and (all-calls? check-gif-odd-w (w 9 nil nil) (w 9 t nil) (w 9 nil t) (w 9 t t))
+             (check-gif-odd-widths (cdr ws))))))
+
+  ;; Builds a 64x32 UI frame with a movable solid bar at row y0 (exercises same-palette AVX2 delta-same & 1x1 unchanged).
+  (def- mk-gif-bar-frame ((dst !u8-vec) (y i64) (x i64) (y0 i64) (accent i64)) -> u8-vec
+    (cond
+      ((fx>= y 32) dst)
+      ((fx>= x 64) (mk-gif-bar-frame dst (fx+ y 1) 0 y0 accent))
+      (t (let* ((in-bar (and (fx>= y y0) (fx< y (fx+ y0 4)) (fx>= x 8) (fx< x 48)))
+                (px (if in-bar accent (rgb32 240 240 248))))
+           (mk-gif-bar-frame (u8-vec-set-u32 dst (fxshl (fx+ (fx* y 64) x) 2) px) y (fx+ x 1) y0 accent)))))
+
+  ;; Verifies Wave M3B GIF encode regressions: LZW 12-bit Clear-code boundary, odd widths 1..65, all-transparent frame,
+  ;; and multi-frame same-palette (delta-same + 1x1 unchanged) and differing-palette (delta-diff) exact decoded roundtrip.
+  (def gif-m3b-enc-quant-regressions () -> bool
+    (let* (;; 128x128 high-entropy 256-color frame -> >16K pixels, exceeds 4096 LZW codes and exercises Clear-code resets!
+           (ok-lzw12 (and (check-gif-odd-w 128 128 nil nil) (check-gif-odd-w 128 128 t nil)))
+           ;; 100% transparent frame edge case (npal == first == 1).
+           (all-tr (ok (img/image-make-cs 13 7 4 8 'rgba (u8-vec-make (fx* (fx* 13 7) 4) 0))))
+           (ok-tr (when-oks ((enc (gif/gif-encode-anim-opts (list all-tr) (list 5) 0 nil (c/codec-default-limits)))
+                             (dec (gif/gif-decode enc)))
+                    (and (fx= (img/image-width dec) 13) (fx= (img/image-height dec) 7)
+                         (fx= (img/image-sample-at dec 0 0 3) 0))))
+           ;; Multi-frame same-palette (f0 -> f1 moved bar -> f1 unchanged 1x1 delta) + differing-palette (f2 new accent).
+           (c1 (rgb32 32 128 240)) (c2 (rgb32 224 48 48))
+           (f0 (ok (img/image-make-cs 64 32 4 8 'rgba (mk-gif-bar-frame (u8-vec-make 8192 0) 0 0 6 c1))))
+           (f1 (ok (img/image-make-cs 64 32 4 8 'rgba (mk-gif-bar-frame (u8-vec-make 8192 0) 0 0 18 c1))))
+           (f2 (ok (img/image-make-cs 64 32 4 8 'rgba (mk-gif-bar-frame (u8-vec-make 8192 0) 0 0 12 c2))))
+           (ok-anim (when-oks ((enc (gif/gif-encode-anim (list f0 f1 f1 f2) (list 5 5 5 5) 0))
+                               (anim (gif/gif-decode-frames enc)))
+                      (let ((frs (gif/gifanimation-frames anim)))
+                        (and (fx= (length frs) 4)
+                             (img/image-equal? (gif/gifframe-image (nth 0 frs)) f0)
+                             (img/image-equal? (gif/gifframe-image (nth 1 frs)) f1)
+                             (img/image-equal? (gif/gifframe-image (nth 2 frs)) f1)
+                             (img/image-equal? (gif/gifframe-image (nth 3 frs)) f2))))))
+      (and ok-lzw12 ok-tr ok-anim (check-gif-odd-widths (list 1 3 7 13 33 65))))))
