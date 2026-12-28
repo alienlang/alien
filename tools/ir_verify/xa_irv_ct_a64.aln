@@ -2786,8 +2786,8 @@
                   (params (if sret (cdr preps) preps)))
              (bind (ngpr _nfp) (xav-raw-s-param-counts params fp-ok 0 0)
                (let* ((mv2-p (and (pairp rreps) (pairp (cdr rreps)) (null (cdr (cdr rreps)))))
-                      (ret-ok (and (pairp rreps) (or (null (cdr rreps)) mv2-p)
-                                   (xav-fs-p3-ret-reps-ok-p rreps fp-ok)))
+                      ;; An empty `(rets)` is a `void` leaf: no return register is live at `ret` or after a call to it.
+                      (ret-ok (and (or (null rreps) (null (cdr rreps)) mv2-p) (xav-fs-p3-ret-reps-ok-p rreps fp-ok)))
                       (fs-stk (fx> ngpr 6))
                       (conv-ok (if sret
                                  (and (equal arch "a64") (pairp preps) (equal (xav-air-id (car preps)) "i64")

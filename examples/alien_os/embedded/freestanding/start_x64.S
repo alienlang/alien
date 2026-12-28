@@ -5,7 +5,7 @@
 _start:
 .ifdef .Laudit_probe
     mov $41, %edi
-    call xfn_footprint_probe
+    call afs_footprint_probe
     sub $42, %rax
     mov %eax, afs_result(%rip)
 .else

@@ -6,6 +6,16 @@
 ;;;      exact `depth + 1` recursive edges, literal `0` external entry to single entry symbol, zero `leaf-addr` escape)
 ;;;   5. CFG-aware worst-case stack-budget certification (`(N + 2)` activations, trap-call overhead, over-alignment)
 
+;; True when `--allow-extern-leaf` entry value `v` declares a `void` return (bit 45, above both borrow masks).
+(def xav-ext-val-void-p ((v i64)) -> bool (not (fx= (fxand v 35184372088832) 0)))
+;; Mark packed entry value `v` as `void` when `void-p`.
+(def xav-ext-val-pack-v ((v i64) (void-p bool)) -> i64 (if void-p (fxor v 35184372088832) v))
+
+;; Seed AArch64 return-lane map `rmv-m` with 0 (no live return register) for every `void` extern leaf of `ext-m`.
+(def xav-fs-p3-a64-ext-void-map (ext-m (rmv-m xai-str-int-map)) -> xai-str-int-map
+  (if (not (mapp ext-m)) rmv-m
+    (map-fold (lambda ((acc xai-str-int-map) (sym str) (v i64)) -> xai-str-int-map (if (xav-ext-val-void-p v) (put acc sym 0) acc)) rmv-m ext-m)))
+
 ;; True when every return rep in `rreps` is `"i64"` (or `"f32"`/`"f64"` when `fp-ok`).
 (def xav-fs-p3-ret-reps-ok-p (rreps (fp-ok bool)) -> bool
   (if (null rreps)
@@ -41,7 +51,11 @@
        (cond ((and g0 g1) 2) ((and f0 f1) 3) ((or (and g0 f1) (and f0 g1)) 4) (t -1))))
     (t -1)))
 
-;; Extract per-function return-class map `{fn-name -> 0..4}` from `tier2-v1` headers of raw `x64-alien-s` `fents`.
+;; True when `tier2-v1` signature `sig` declares no return value (`(rets)`).
+(def- xav-fs-p3-void-sig-p (sig) -> bool
+  (and (pairp sig) (fx= (xav-list-len sig) 4) (pairp (nth 2 sig)) (equal (xav-air-id (car (nth 2 sig))) "rets") (null (cdr (nth 2 sig)))))
+
+;; Extract per-function return-class map `{fn-name -> 0..5}` (5 = `void`, an empty `(rets)`) from `tier2-v1` headers of raw `x64-alien-s` `fents`.
 (def- xav-fs-p3-ret-cls-loop ((fents list) (allow-fp bool) (m xai-str-int-map)) -> xai-str-int-map
   (if (not (pairp fents))
     m
@@ -50,7 +64,7 @@
            (t2 (if (and (stringp fn) (fx= (xav-list-len fe) 7)) (xav-t2-find-section (nth 6 fe)) nil))
            (sig (if (and (pairp t2) (fx= (xav-list-len t2) 7)) (nth 1 t2) nil))
            (rets (if (and (pairp sig) (fx= (xav-list-len sig) 4) (pairp (nth 2 sig))) (cdr (nth 2 sig)) nil))
-           (cls (xav-fs-p3-rets-cls rets allow-fp)))
+           (cls (if (xav-fs-p3-void-sig-p sig) 5 (xav-fs-p3-rets-cls rets allow-fp))))
       (xav-fs-p3-ret-cls-loop (cdr fents) allow-fp
         (if (and (stringp fn) (fx>= cls 0)) (put m fn cls) m)))))
 
@@ -1630,6 +1644,23 @@
   (and (stringp tgt) (not (has lm (xav-lbl-key tgt)))
        (not (equal tgt "rt_prim_oob")) (not (equal tgt "rt_div_zero"))))
 
+;; True when `imap[i..n)` calls a function that returns nothing (no lane in either return-mask map), so the caller's own
+;; return lane needs a MUST-def proof even when it is a single register.
+(def- xav-fs-p3-calls-void-p ((arch str) (imap vec) (i i64) (n i64) rmv-g-m rmv-f-m) -> bool
+  (if (fx>= i n) nil
+    (let* ((ins (at imap i)) (op (if (pairp ins) (car ins) nil)) (tgt (if (and (if (equal arch "x64") (equal op 9) (eq op 'bl)) (pairp (cdr ins))) (nth 1 ins) nil)))
+      (or (and (stringp tgt) (has rmv-g-m tgt) (fx= (get rmv-g-m tgt) 0) (fx= (get-or rmv-f-m tgt 0) 0))
+          (xav-fs-p3-calls-void-p arch imap (fx+ i 1) n rmv-g-m rmv-f-m)))))
+
+;; Return-lane GPR mask a call to `tgt` defines: its own mask, or the first lane for a C11 `--tsan-atomics` hook.
+(def- xav-fs-p3-call-g (tgt rmv-g-m) -> i64
+  (cond ((not (stringp tgt)) 0) ((has rmv-g-m tgt) (get rmv-g-m tgt)) ((xav-tsan-ret-p tgt) 1) (t 0)))
+
+;; Error text for an undefined return register `regs` (`need` is the leaf's lane mask) on `arch`.
+(def- xav-fs-p3-undef-ret-msg ((arch str) (two bool) (cls str) (regs str)) -> str
+  (if two (cat ": " arch " 2-word raw-mv leaf returns uninitialized " cls " return register (" regs ")")
+    (cat ": " arch " leaf returns a " cls " register that is undefined after a call to a void leaf")))
+
 ;; Count GPR and FP incoming register params `(cons ngpr nfp)` from AArch64 `tier2-v1` layout.
 (def- xav-fs-p3-a64-in-counts (lay (ng i64) (nf i64)) -> (pair i64 i64)
   (if (not (pairp lay))
@@ -1655,7 +1686,7 @@
         (t (xav-fs-p3-x64-in-masks (cdr lay) g0 f0 nf))))))
 
 ;; CFG MUST-def & sibling tail-jump worklist for AArch64:
-;; - When `is-rmv`: verifies `need-g` (`x0`/`x1`) and `need-f` (`d0`/`d1`) are initialized before every reachable `(ret)`.
+;; - When `is-rmv` (a 2-word leaf, or any leaf that calls a `void` leaf): verifies `need-g` (`x0`/`x1`) and `need-f` (`d0`/`d1`) are initialized before every reachable `(ret)`.
 ;; - For ALL functions: verifies every reachable sibling tail-jump target covers BOTH `need-g` AND `need-f`.
 (def- xav-fs-p3-a64-rmv-wl ((fn-name str) (imap vec) (n i64) lm rmv-g-m rmv-f-m clob-m (is-rmv bool)
                             (need-g i64) (need-f i64) wl sm (fuel i64)) -> (values bool str)
@@ -1670,9 +1701,9 @@
          ((eq op 'ret)
           (cond
             ((and is-rmv (not (fx= (fxand gm need-g) need-g)))
-             (values nil (cat fn-name "@" (str i) ": AArch64 2-word raw-mv leaf returns uninitialized GPR return register (x0/x1)")))
+             (values nil (cat fn-name "@" (str i) (xav-fs-p3-undef-ret-msg "AArch64" (or (fx> need-g 1) (fx> need-f 0)) "GPR" "x0/x1"))))
             ((and is-rmv (not (fx= (fxand fm need-f) need-f)))
-             (values nil (cat fn-name "@" (str i) ": AArch64 2-word raw-mv leaf returns uninitialized FP return register (d0/d1)")))
+             (values nil (cat fn-name "@" (str i) (xav-fs-p3-undef-ret-msg "AArch64" (or (fx> need-f 1) (fx> need-g 0)) "FP" "d0/d1"))))
             (t (xav-fs-p3-a64-rmv-wl fn-name imap n lm rmv-g-m rmv-f-m clob-m is-rmv need-g need-f rest sm (fx- fuel 1)))))
          ((eq op 'brk)
           (xav-fs-p3-a64-rmv-wl fn-name imap n lm rmv-g-m rmv-f-m clob-m is-rmv need-g need-f rest sm (fx- fuel 1)))
@@ -1687,7 +1718,7 @@
               (let* ((cg (if (and is-c (stringp tgt) (has clob-m tgt)) (fxand (at (get clob-m tgt) 0) 262143) 262143))
                      (cf (if (and is-c (stringp tgt) (has clob-m tgt)) (fxand (at (get clob-m tgt) 1) 4294902015) 4294902015))
                      (ngm (if is-c
-                            (fxor (fxand gm (fxxor cg 2147483647)) (if (stringp tgt) (get-or rmv-g-m tgt 0) 0))
+                            (fxor (fxand gm (fxxor cg 2147483647)) (xav-fs-p3-call-g tgt rmv-g-m))
                             (fxor gm (xav-a64-gpr-write-mask ins))))
                      (nfm (if is-c
                             (fxor (fxand fm (fxxor cf 4294967295)) (if (stringp tgt) (get-or rmv-f-m tgt 0) 0))
@@ -1737,11 +1768,11 @@
                (imap (get-or imap-m fn (vec)))
                (n (vec-len imap))
                (lm (get-or lm-m fn (map))))
-          (bind (ok err) (xav-fs-p3-a64-rmv-wl fn imap n lm rmv-g-m rmv-f-m clob-m is-rmv need-g need-f '(0) (put (map) 0 (cons g0 f0)) (fx+ 256 (fx* n 16)))
+          (bind (ok err) (xav-fs-p3-a64-rmv-wl fn imap n lm rmv-g-m rmv-f-m clob-m (or is-rmv (xav-fs-p3-calls-void-p "a64" imap 0 n rmv-g-m rmv-f-m)) need-g need-f '(0) (put (map) 0 (cons g0 f0)) (fx+ 256 (fx* n 16)))
             (if (not ok) (values nil err) (xav-fs-p3-chk-a64-rmv-all (cdr fents) rmv-g-m rmv-f-m clob-m imap-m lm-m))))))))
 
 ;; CFG MUST-def & sibling tail-jump worklist for x86-64:
-;; - When `is-rmv`: verifies `need-g` (`rax`/`rdx` = bits 0/2) and `need-f` (`xmm0`/`xmm1` = bits 0/1) before every reachable `ret`.
+;; - When `is-rmv` (a 2-word leaf, or any leaf that calls a `void` leaf): verifies `need-g` (`rax`/`rdx` = bits 0/2) and `need-f` (`xmm0`/`xmm1` = bits 0/1) before every reachable `ret`.
 ;; - For ALL functions: verifies every reachable sibling tail-jump target covers BOTH `need-g` AND `need-f`.
 (def- xav-fs-p3-x64-rmv-wl ((fn-name str) (imap vec) (n i64) lm rmv-g-m rmv-f-m clob-m (is-rmv bool)
                             (need-g i64) (need-f i64) wl sm (fuel i64)) -> (values bool str)
@@ -1756,9 +1787,9 @@
          ((equal op 21)
           (cond
             ((and is-rmv (not (fx= (fxand gm need-g) need-g)))
-             (values nil (cat fn-name "@" (str i) ": x86-64 2-word raw-mv leaf returns uninitialized GPR return register (rax/rdx)")))
+             (values nil (cat fn-name "@" (str i) (xav-fs-p3-undef-ret-msg "x86-64" (or (fx> need-g 1) (fx> need-f 0)) "GPR" "rax/rdx"))))
             ((and is-rmv (not (fx= (fxand fm need-f) need-f)))
-             (values nil (cat fn-name "@" (str i) ": x86-64 2-word raw-mv leaf returns uninitialized FP return register (xmm0/xmm1)")))
+             (values nil (cat fn-name "@" (str i) (xav-fs-p3-undef-ret-msg "x86-64" (or (fx> need-f 1) (fx> need-g 0)) "FP" "xmm0/xmm1"))))
             (t (xav-fs-p3-x64-rmv-wl fn-name imap n lm rmv-g-m rmv-f-m clob-m is-rmv need-g need-f rest sm (fx- fuel 1)))))
          (t
           (let* ((ctl (xav-fs-p3-ins-ctrl "x64" ins))
@@ -1772,7 +1803,7 @@
                 (let* ((cg (if (and is-c (stringp tgt) (has clob-m tgt)) (fxand (at (get clob-m tgt) 0) 4039) 4039))
                        (cf (if (and is-c (stringp tgt) (has clob-m tgt)) (fxand (at (get clob-m tgt) 1) 65535) 65535))
                        (ngm (if is-c
-                              (fxor (fxand gm (fxxor cg 65535)) (if (stringp tgt) (get-or rmv-g-m tgt 0) 0))
+                              (fxor (fxand gm (fxxor cg 65535)) (xav-fs-p3-call-g tgt rmv-g-m))
                               (fxor gm wm)))
                        (nfm (if is-c
                               (fxor (fxand fm (fxxor cf 65535)) (if (stringp tgt) (get-or rmv-f-m tgt 0) 0))
@@ -1818,7 +1849,7 @@
                (imap (get-or imap-m fn (vec)))
                (n (vec-len imap))
                (lm (get-or lm-m fn (map))))
-          (bind (ok err) (xav-fs-p3-x64-rmv-wl fn imap n lm rmv-g-m rmv-f-m clob-m is-rmv need-g need-f '(0) (put (map) 0 im) (fx+ 256 (fx* n 16)))
+          (bind (ok err) (xav-fs-p3-x64-rmv-wl fn imap n lm rmv-g-m rmv-f-m clob-m (or is-rmv (xav-fs-p3-calls-void-p "x64" imap 0 n rmv-g-m rmv-f-m)) need-g need-f '(0) (put (map) 0 im) (fx+ 256 (fx* n 16)))
             (if (not ok) (values nil err) (xav-fs-p3-chk-x64-rmv-all (cdr fents) rmv-g-m rmv-f-m clob-m imap-m lm-m))))))))
 
 ;; Build `(cons gpr-ret-mask-map fp-ret-mask-map)` for all `fents` on `arch` (`"x64"` uses bits `0=rax, 2=rdx`; `"a64"` uses `0=x0, 1=x1`).
@@ -2043,7 +2074,7 @@
                 (put sp-m fn-name sp-at) (put pad-m fn-name mpad)
                 (put imap-m fn-name imap) (put lm-m fn-name lm)))))))))
 
-;; Populate `rmv-m` `{fn-name -> (1<<K)-1}` from verified `tier2-v1` `(raw-mv)` signatures in raw `a64-alien-s` dumps (`lmod = nil`),
+;; Populate `rmv-m` `{fn-name -> (1<<K)-1}` (0 for `void`) from verified `tier2-v1` signatures in raw `a64-alien-s` dumps (`lmod = nil`),
 ;; checking `"raw-mv"` membership across ALL elements of `conv` (supporting `(fs-stack raw-mv)` >6-arg leaves).
 (def xav-fs-p3-a64-raw-mv-map (fents (rmv-m xai-str-int-map)) -> xai-str-int-map
   (if (not (pairp fents))
@@ -2060,7 +2091,7 @@
                       (if (equal (xav-air-id (nth 1 rets)) "i64") 1 0))
                  0)))
       (xav-fs-p3-a64-raw-mv-map (cdr fents)
-        (if (and (stringp fn) (fx>= kr 2)) (put rmv-m fn (fx- (xav-bit kr) 1)) rmv-m)))))
+        (cond ((and (stringp fn) (fx>= kr 2)) (put rmv-m fn (fx- (xav-bit kr) 1))) ((xav-fs-p3-void-sig-p sig) (put rmv-m fn 0)) (t rmv-m))))))
 
 ;; Entry point invoked from `xav-raw-s-t2-verify-mod-p3`: independently verifies frameless/framed call discipline,
 ;; symmetric x86-64/AArch64 return-lane MUST-def & tail-jump checks, call-graph acyclicity or real CFG bounded-recursion
@@ -2089,8 +2120,8 @@
                      (clob-m (xav-fs-p3-compute-clob-map arch fents fn-set edges sccs imap-m lm-m))
                      (rm0 (if (and (mapp ext-map) (fx> (map-len ext-map) 0))
                             (map-fold (lambda (acc (sym str) (v i64))
-                                        (let ((fp-p (xav-ext-val-fp-ret-p v)))
-                                          (cons (put (car acc) sym (if fp-p 0 1)) (put (cdr acc) sym (if fp-p 1 0)))))
+                                        (let ((fp-p (xav-ext-val-fp-ret-p v)) (vd-p (xav-ext-val-void-p v)))
+                                          (cons (put (car acc) sym (if (or fp-p vd-p) 0 1)) (put (cdr acc) sym (if fp-p 1 0)))))
                               (cons (map) (map)) ext-map)
                             (cons (map) (map))))
                      (rm (xav-fs-p3-ret-masks arch fents (car rm0) (cdr rm0))))

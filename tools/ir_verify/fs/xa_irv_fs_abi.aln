@@ -1,0 +1,663 @@
+;;; tools/ir_verify/fs/xa_irv_fs_abi.aln -- Independent audit of 32-bit C values in Alien-S MIR.
+;;; No native C ABI defines the upper half of the register or stack slot that carries an `i32` or `u32`. The compiler
+;;; appends `(abi-table ("fn" "WORDS" RET) ...)` to the dump of a module that uses such a type: WORDS has one letter per
+;;; integer parameter word (`w` for a lone 32-bit value, `x` for a fully defined word), and RET is "i32", "u32" or nil. An
+;;; `extern-leaf` has nil WORDS. For each listed function this pass proves that:
+;;;   1. nothing depends on the undefined half of a `w` parameter or of an external 32-bit result. The abstract value is
+;;;      "only the low n bits are defined" (kind 5, n = 32 at first). Copies and spills keep it, arithmetic, bitwise and shift
+;;;      operations move n the way they move bits, and it becomes an ordinary value once every remaining bit is defined, as
+;;;      after an extension or a mask. Any other read is an error, and so is a condition computed from such a value. A load
+;;;      may not see an undefined byte of a stack slot, except for a 64-bit reload of the slot into a general register, so
+;;;      an FP/SIMD register never holds an undefined half. No call may pass one, in a register or on the stack;
+;;;   2. every `ret` leaves a sign-extended (`i32`) or zero-extended (`u32`) result, or for any other integer result (as the
+;;;      `tier2-v1` signature lists them) a fully defined one. A tail jump must go to a leaf that keeps the same promise.
+;;; It reuses the interval transfer functions of `xa_irv_fs_static.aln` for every defined value. Pure, xab- namespace.
+
+;; Value of which only the low `n` bits are defined.
+(def- xab-low ((n i64)) -> any (vec 5 (if (fx< n 0) 0 n)))
+;; True when some bit of `v` may be undefined.
+(def- xab-garb-p (v) -> bool (fx= (xav-sd-kd v) 5))
+;; Number of defined low bits of `v`.
+(def- xab-nb (v) -> i64 (if (xab-garb-p v) (at v 1) 64))
+;; Interval of canonical values of 32-bit type `ty`.
+(def- xab-range (ty) -> any (if (equal ty "i32") (xav-sd-iv -2147483648 2147483647 nil) (xav-sd-iv 0 4294967295 nil)))
+;; True when every value of `v` is a canonical value of `ty`.
+(def- xab-canon-p (v ty) -> bool
+  (let ((r (xab-range ty))) (and (xav-sd-int-p v) (>= (at v 1) (at r 1)) (<= (at v 2) (at r 2)))))
+;;; ---- Table ----
+
+;; Split a trailing `(abi-table ...)` from dump root `form`: `(core . rows)`, with nil rows when it is absent and `empty` when it has
+;; none. An ELF dump with an instruction that `xab-ops-err` refuses gives `(nil . error)`: no pass may read such an instruction, and
+;; `xab-audit` returns the error.
+(def xab-split ((form any)) -> (pair any any)
+  (if (not (and (pairp form) (xav-sd-plist-p form))) (cons form nil)
+    (let* ((rv (reverse form)) (tb (and (pairp (car rv)) (symbolp (car (car rv))) (equal (str (car (car rv))) "abi-table")))
+           (core (if tb (reverse (cdr rv)) form)) (md (if (fx>= (xav-list-len core) 2) (nth 1 core) nil))
+           (oe (if (or (equal md "x64-alien-s") (equal md "a64-alien-s")) (xab-ops-err core) nil)))
+      (cond ((stringp oe) (cons nil oe)) ((not tb) (cons form nil)) (t (cons core (if (pairp (cdr (car rv))) (cdr (car rv)) 'empty)))))))
+;; Validate rows into `{fn -> (words . ret)}`, or return an error string.
+(def- xab-rows ((rs any) (m map)) -> any
+  (if (null rs) m
+    (let ((r (if (pairp rs) (car rs) nil)))
+      (cond
+        ((eq rs 'empty) "malformed abi-table: it has no rows")
+        ((not (and (pairp r) (xav-sd-plist-p r) (fx= (xav-list-len r) 3) (stringp (nth 0 r)) (or (null (nth 1 r)) (stringp (nth 1 r)))
+                   (or (null (nth 2 r)) (equal (nth 2 r) "i32") (equal (nth 2 r) "u32"))))
+         (cat "malformed abi-table row: " (format-sexp r)))
+        ((has m (nth 0 r)) (cat "duplicate abi-table row " (nth 0 r)))
+        ((and (stringp (nth 1 r)) (not (xab-words-ok-p (nth 1 r) 0))) (cat "malformed abi-table words for " (nth 0 r)))
+        (t (xab-rows (cdr rs) (put m (nth 0 r) (cons (nth 1 r) (nth 2 r)))))))))
+;; True when `s` has only the letters `w` and `x`.
+(def- xab-words-ok-p ((s str) (i i64)) -> bool
+  (cond ((fx>= i (len s)) t) ((or (fx= (byte s i) 119) (fx= (byte s i) 120)) (xab-words-ok-p s (fx+ i 1))) (t nil)))
+
+;;; ---- Operands ----
+
+;; True when elements `i..n` of `ins` are fixnums.
+(def- xab-fx-ops-p ((ins list) (i i64) (n i64)) -> bool (or (fx> i n) (and (fx< i (xav-list-len ins)) (fixnump (nth i ins)) (xab-fx-ops-p ins (fx+ i 1) n))))
+;; True when `ins` has the operands that the passes before the Tier-B operand check read: two registers for a mask or register pair on
+;; x86-64, and a register or two with the two fields of a bitmask on AArch64.
+(def- xab-ops-ok-p ((ins any) (x64 bool)) -> bool
+  (cond ((not (and (pairp ins) (fx> (xav-list-len ins) 0))) nil)
+        (x64 (case (car ins) ((1 22 23 24 25 26 27 28 29 30 37 56 69 78 80 84 93 132 139 163 189 260 263 271 272 279 280 281 282 283 396 397) (xab-fx-ops-p ins 1 2)) (else t)))
+        (t (case (car ins) ((and-bm orr-bm eor-bm) (xab-fx-ops-p ins 1 4)) (tst-bm (xab-fx-ops-p ins 1 3)) (else t)))))
+;; Error text of the first instruction of `insts`, from index `i` of function `fn`, that lacks such an operand, or nil.
+(def- xab-ops-loop ((insts any) (i i64) (fn str) (x64 bool)) -> any
+  (cond ((not (pairp insts)) nil) ((xab-ops-ok-p (car insts) x64) (xab-ops-loop (cdr insts) (fx+ i 1) fn x64))
+        (t (cat fn "@" (str i) ": malformed instruction or missing operand: " (format-sexp (car insts))))))
+;; The first such error in machine-IR dump `form`, or nil.
+(def xab-ops-err ((form any)) -> any
+  (let ((rk (xav-dump-root-isa-kind form)))
+    (if (not (and (pairp rk) (equal (cdr rk) "mir") (xav-sd-plist-p form) (fx>= (xav-list-len form) 5) (xav-sd-plist-p (nth 4 form)))) nil
+      (xav-list-fold (lambda (e fe) -> any (if (or (not (null e)) (not (xav-sd-fe-p fe))) e (xab-ops-loop (nth 4 fe) 0 (nth 0 fe) (equal (car rk) "x86-64")))) nil (nth 4 form)))))
+
+;;; ---- Transfer ----
+
+;; Registers of read mask `m` that hold an undefined upper half, as a mask.
+(def- xab-garb-mask ((st vec) (m i64) (i i64) (acc i64)) -> i64
+  (cond ((fx>= i 31) acc)
+        ((and (not (fx= (fxand m (xav-bit i)) 0)) (xab-garb-p (xav-sd-get st i))) (xab-garb-mask st m (fx+ i 1) (fxor acc (xav-bit i))))
+        (t (xab-garb-mask st m (fx+ i 1) acc))))
+;; Smaller of two bit counts.
+(def- xab-min ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+;; Defined low bits of register `r` (all 64 for a non-register).
+(def- xab-rb ((st vec) r) -> i64 (if (and (fixnump r) (fx>= r 0) (fx< r 31)) (xab-nb (xav-sd-get st r)) 64))
+;; True when register `r` holds a frame address.
+(def- xab-frame-p ((st vec) r) -> bool (and (fixnump r) (xav-sd-fr-p (xav-sd-get st r))))
+;; `n` defined low bits as a transfer outcome: 64 or more leaves nothing undefined.
+(def- xab-out ((n i64)) -> any (cond ((fx>= n 64) 'ok) ((fx< n 0) 0) (t n)))
+;; Outcome of reading `w` low bits of a value with `n` defined ones into a fully defined result, else `e`.
+(def- xab-need ((n i64) (w i64) e) -> any (if (fx>= n w) 'ok e))
+;; True when `c` is a constant mask within the low `n` bits.
+(def- xab-mask-in-p (c (n i64)) -> bool (and (integerp c) (>= c 0) (< c (xav-sd-pow2 n))))
+;; Outcome of `a & b` for registers, where an operand of small non-negative range may mask every undefined bit.
+(def- xab-and-out ((st vec) a b) -> any
+  (let* ((n (xab-min (xab-rb st a) (xab-rb st b))) (c (lambda (r) -> any (let ((v (if (fixnump r) (xav-sd-get st r) nil))) (if (and (xav-sd-int-p v) (>= (at v 1) 0)) (at v 2) nil)))))
+    (if (or (xab-mask-in-p (funcall c a) n) (xab-mask-in-p (funcall c b) n)) 'ok n)))
+;; Outcome of `a & s` for register `a` and shifted operand `s`, with `n` defined low bits, when a small range masks the rest.
+(def- xab-and-sh-out ((st vec) a s (n i64)) -> any
+  (let ((p (lambda (v) -> bool (and (xav-sd-int-p v) (>= (at v 1) 0) (xab-mask-in-p (at v 2) n))))) (if (or (funcall p s) (funcall p (if (fixnump a) (xav-sd-a64-getz st a) nil))) 'ok n)))
+;; Outcome of storing the low `w` bits of register `v` at base `b` and index `x`: a whole register may only be spilled.
+(def- xab-store-out ((st vec) v b x (w i64)) -> any
+  (cond ((or (fx< (xab-rb st b) 64) (fx< (xab-rb st x) 64)) 'bad) ((fx= w 64) (if (and (xab-frame-p st b) (fx>= (xab-rb st v) 32)) 'ok 'bad)) (t (xab-need (xab-rb st v) w 'bad))))
+
+;; Outcome of x86-64 `ins` in a state where it reads a partly defined register: `ok` when its results are defined (or it
+;; only copies or spills the value), the number of defined low result bits, or `bad`.
+(def- xab-x64-out ((st vec) (ins list)) -> any
+  (let* ((op (car ins)) (n (xav-list-len ins)) (i1 (nth 1 ins)) (i2 (if (fx>= n 3) (nth 2 ins) nil)) (i3 (if (fx>= n 4) (nth 3 ins) nil))
+         (a (xab-rb st i1)) (b (xab-rb st i2)) (ab (xab-min a b)))
+    (case op
+      (1 'ok) (18 (xab-need a 32 'bad))
+      ((11 12 32 33 61 62) a) ((23 24 25 27 37) ab) (26 (xab-and-out st i1 i2)) (31 (if (xab-mask-in-p i2 a) 'ok a))
+      ((14 77) b) (148 (xab-min b (fx+ (xab-rb st i3) (nth 4 ins)))) (287 (let ((m (xab-min b (fx+ (xab-rb st i3) (nth 4 ins))))) (xab-need m 32 m)))
+      (34 (if (fixnump i2) (xab-out (fx+ a i2)) 'bad)) ((35 36) (if (fixnump i2) (xab-out (fx- a i2)) 'bad))
+      ;; A 64-bit shift takes its count from the low 6 bits.
+      (57 (if (fx>= (xab-rb st 1) 6) a 'bad)) ((58 67) (cond ((fx< (xab-rb st 1) 6) 'bad) ((fx= a 64) 'ok) (t 0)))
+      (384 (if (fx>= (xab-rb st i3) 6) b 'bad)) ((385 386) (cond ((fx< (xab-rb st i3) 6) 'bad) ((fx= b 64) 'ok) (t 0)))
+      ((56 284 288) (xab-need b 32 b)) ((163 279 280 281 282 283) (xab-need ab 32 ab)) (266 (xab-need a 32 a)) (285 (xab-need a (if (fixnump i2) (fx- 32 (fxand i2 31)) 32) a)) (286 (xab-need a 32 'bad))
+      ((137 138) (xab-need a 32 'bad)) (141 (xab-need a 8 a)) (145 (if (fixnump i1) (xab-need (xab-rb st i3) i1 (xab-rb st i3)) 'bad))
+      (140 b) (76 (xab-min b (xab-rb st i3))) (13 (if (xab-mask-in-p i2 a) 'ok 'bad)) (28 (if (eq (xab-and-out st i1 i2) 'ok) 'ok 'bad))
+      ;; After a zero source, the old destination is still there.
+      ((78 139) (if (fx= b 64) a 'bad))
+      (3 (xab-store-out st i3 i1 nil 64)) (39 (xab-store-out st i3 i1 nil 8)) (144 (xab-store-out st i3 i1 nil 16)) (136 (xab-store-out st i3 i1 nil 32))
+      (41 (xab-store-out st i3 i1 i2 8)) (389 (xab-store-out st i3 i1 i2 16)) ((43 248) (xab-store-out st i3 i1 i2 32))
+      (else 'bad))))
+
+;; Outcome of a bitfield move of bits `[r, s]` (or of the low `s + 1` bits shifted left when `s < r`) of a value with `n` bits.
+(def- xab-field-out ((n i64) r s) -> any
+  (cond ((not (and (fixnump r) (fixnump s))) 'bad) ((fx<= (fx+ s 1) n) 'ok) ((fx>= s r) (xab-out (fx- n r))) (t (xab-out (fx+ n (fx- 64 r))))))
+
+;; `xab-x64-out` for AArch64.
+(def- xab-a64-out ((st vec) (ins list)) -> any
+  (let* ((op (car ins)) (n (xav-list-len ins)) (i1 (nth 1 ins)) (i2 (if (fx>= n 3) (nth 2 ins) nil)) (i3 (if (fx>= n 4) (nth 3 ins) nil)) (i4 (if (fx>= n 5) (nth 4 ins) nil))
+         (a (xab-rb st i1)) (b (xab-rb st i2)) (c (xab-rb st i3)) (bc (xab-min b c)) (k (if (fixnump i4) i4 0)))
+    (case op
+      (mov-rr 'ok) ((add-i sub-i add-i12 sub-i12 neg-r mvn-r orr-bm eor-bm and-bm0 orr-bm0 eor-bm0) b)
+      ((add-r sub-r mul orr-r eor-r bic-r orn-r) bc) ((madd msub) (xab-min bc (xab-rb st i4)))
+      ((add-ext sub-ext) (if (fx>= c 32) b 'bad)) (and-r (xab-and-out st i2 i3))
+      ((add-r-lsl sub-r-lsl orr-r-lsl eor-r-lsl) (xab-min b (fx+ c k)))
+      (and-r-lsl (xab-and-sh-out st i2 (if (fx= c 64) (xav-sd-shl (xav-sd-a64-getz st i3) k) nil) (xab-min b (fx+ c k))))
+      (cmp-r-lsl (if (fx>= (xab-min a (fx+ b (if (fixnump i3) i3 0))) 64) 'ok 'bad))
+      (and-r-lsr (xab-and-sh-out st i2 (if (fx= c 64) (xab-lsr-range (xav-sd-a64-getz st i3) k) nil) (xab-min b (if (fx= c 64) 64 (fx- c k)))))
+      (and-r-asr (xab-and-sh-out st i2 (if (fx= c 64) (xab-asr-range (xav-sd-a64-getz st i3) k) nil) (xab-min b (if (fx= c 64) 64 (fx- c k)))))
+      ((add-r-lsr sub-r-lsr orr-r-lsr eor-r-lsr add-r-asr sub-r-asr orr-r-asr eor-r-asr) (xab-min b (if (fx= c 64) 64 (fx- c k))))
+      (and-bm (if (xab-mask-in-p (xab-bm-val i3 i4) b) 'ok b)) ((ubfm sbfm) (xab-field-out b i3 i4))
+      ((csel csinc csinv csneg) bc) (lslv (if (fx>= c 6) b 'bad)) ((lsrv asrv) (cond ((fx< c 6) 'bad) ((fx= b 64) 'ok) (t 0)))
+      ((mvn-w rev32 ror-i32) (xab-need b 32 'bad)) (udiv32 (xab-need bc 32 'bad))
+      (rorv32 (if (fx>= c 5) (xab-need b 32 'bad) 'bad)) (rorv (if (and (fx>= c 6) (fx= b 64)) 'ok 'bad)) (fmov-sx (xab-need b 32 'bad))
+      (tst-bm (if (xab-mask-in-p (xab-bm-val i2 i3) a) 'ok 'bad)) (tst-r (if (eq (xab-and-out st i1 i2) 'ok) 'ok 'bad))
+      ((tbz tbnz) (if (and (fixnump i2) (fx< i2 a)) 'ok 'bad))
+      ((str-x stur-x) (xab-store-out st i1 i2 nil 64)) ((str-w stur-w) (xab-store-out st i1 i2 nil 32)) ((str-h stur-h) (xab-store-out st i1 i2 nil 16)) ((str-b stur-b) (xab-store-out st i1 i2 nil 8))
+      (str-rw (xab-store-out st i1 i2 i3 32)) (str-rh (xab-store-out st i1 i2 i3 16)) (str-rb (xab-store-out st i1 i2 i3 8))
+      ((stp-off stp-pre) (if (and (eq (xab-store-out st i1 i3 nil 64) 'ok) (fx>= b 32)) 'ok 'bad))
+      (stp-w-off (if (and (eq (xab-store-out st i1 i3 nil 32) 'ok) (fx>= b 32)) 'ok 'bad))
+      (else 'bad))))
+
+;;; ---- Stack slots ----
+;;; Only an exact 8-byte store tracks a slot, so a partly defined slot is always a spilled register. Every other access that
+;;; overlaps one is checked here byte by byte, before the shared transfer runs, which knows nothing about undefined bytes.
+
+;; True when some slot of `st` is partly defined.
+(def- xab-garb-slot-p ((st vec)) -> bool (map-fold (lambda ((a bool) _k v) -> bool (or a (xab-garb-p v))) nil (at st 1)))
+;; Defined low bits of the `w` bytes at frame offset `c`: up to the first undefined byte of any slot that overlaps them.
+(def- xab-slot-low ((st vec) c (w i64)) -> i64
+  (map-fold (lambda ((a i64) d v) -> i64
+              (if (or (not (xab-garb-p v)) (<= (+ d 8) c) (>= d (+ c w))) a
+                (let* ((u0 (+ d (fxshr (at v 1) 3))) (u (if (< u0 c) c u0)))
+                  (if (or (>= u (+ c w)) (>= u (+ d 8))) a (xab-min a (fx* 8 (- u c)))))))
+    (fx* 8 w) (at st 1)))
+;; Memory operands of `ins` as a list of `#(kind base index scale disp width plain)`: `kind` 0 loads, 1 stores and 2 does both,
+;; and `plain` is a 64-bit load into a general register, which copies a slot. `unk` is an access of unknown form.
+(def- xab-x64-mem ((ins list)) -> any
+  (let* ((op (car ins)) (sib (xav-sd-x64-sib ins)))
+    (cond
+      ((or (equal op 18) (equal op 20)) (list (vec 1 4 -1 1 -8 8 nil))) ((equal op 19) (list (vec 0 4 -1 1 0 8 t)))
+      ((not (null (member op '(54 55 243 244 430 431 436 438 477)))) 'unk)
+      ((not (null sib))
+       (list (vec (cond ((equal (nth 5 sib) -1) 0) ((equal op 190) 2) (t 1)) (nth 0 sib) (nth 1 sib) (xav-sd-pow2 (nth 2 sib)) (nth 3 sib) (nth 4 sib) (or (equal op 44) (equal op 187)))))
+      (t (bind (k b d w) (xav-amir-mem-info ins)
+           (cond ((not (and (fixnump k) (fx>= k 1))) nil) ((fx> k 5) 'unk)
+                 (t (let ((kd (nth 0 (xav-sd-x64-bd ins k)))) (list (vec (if (fx= kd 1) 1 kd) b -1 1 d w (equal op 2)))))))))))
+;; `xab-x64-mem` for AArch64.
+(def- xab-a64-mem ((ins list)) -> any
+  (let* ((op (car ins)) (mo (xav-sd-a64-mem-op ins)))
+    (cond
+      ((not (null (member op '(stp-pre stp-off ldp-off ldp-post))))
+       (let ((k (if (or (eq op 'stp-pre) (eq op 'stp-off)) 1 0)) (d (if (eq op 'ldp-post) 0 (fx* 8 (nth 4 ins)))))
+         (list (vec k (nth 3 ins) -1 1 d 8 (fx= k 0)) (vec k (nth 3 ins) -1 1 (fx+ d 8) 8 (fx= k 0)))))
+      ((not (null mo)) (let ((m (nth 0 mo))) (list (vec (at m 0) (at m 1) (at m 2) (at m 3) (at m 4) (at m 5) (not (null (member op '(ldr-x ldur-x ldr-rx))))))))
+      ((xav-sd-a64-memish-p op) 'unk)
+      (t nil))))
+;; Frame offset that memory operand `m` addresses: nil outside the frame, or `any` when the offset is unknown.
+(def- xab-mem-off ((st vec) (m vec)) -> any
+  (let* ((b (at m 1)) (x (at m 2)) (bv (if (fixnump b) (xav-sd-get st b) nil)) (xv (if (and (fixnump x) (fx>= x 0)) (xav-sd-get st x) (xav-sd-k 0)))
+         (f (cond ((xav-sd-fr-p bv) bv) ((xav-sd-fr-p xv) xv) (t nil))) (k (xav-sd-const (if (xav-sd-fr-p bv) xv bv))))
+    (cond ((null f) nil) ((or (null (at f 1)) (null k) (not (fixnump (at m 4)))) 'any) (t (+ (+ (at f 1) (* k (if (xav-sd-fr-p bv) (at m 3) 1))) (at m 4))))))
+;; True when a load among operands `ms` may read an undefined byte, other than by copying a whole slot.
+(def- xab-load-bad-p ((st vec) ms) -> bool
+  (if (null ms) nil
+    (let* ((m (car ms)) (c (if (fx= (at m 0) 1) nil (xab-mem-off st m))))
+      (or (cond ((null c) nil) ((eq c 'any) t)
+                (t (let ((n (xab-slot-low st c (at m 5)))) (and (fx< n (fx* 8 (at m 5))) (not (and (at m 6) (fx>= n (xab-nb (get-or (at st 1) c nil)))))))))
+          (xab-load-bad-p st (cdr ms))))))
+;; Defined low bits of slot `d`, of which `n` were defined, after the stores of `ms` from state `st`.
+(def- xab-stored ((st vec) ms d (n i64)) -> i64
+  (if (or (null ms) (fx>= n 64)) n
+    (let* ((m (car ms)) (c (if (fx= (at m 0) 0) nil (xab-mem-off st m))) (p (+ d (fxshr n 3))))
+      (xab-stored st (cdr ms) d
+        (if (or (null c) (eq c 'any) (> c p) (<= (+ c (at m 5)) p)) n (let ((e (- (+ c (at m 5)) d))) (if (>= e 8) 64 (fx* 8 e))))))))
+;; Put back the partly defined slots of `st` that the transfer to `s1` forgot although `ms` left some byte undefined.
+(def- xab-keep-slots ((s1 vec) (st vec) ms) -> vec
+  (let ((l (if (eq ms 'unk) nil ms)))
+    (xav-sd-slots s1
+      (map-fold (lambda ((m map) d v) -> map
+                  (if (or (not (xab-garb-p v)) (has m d)) m (let ((n (xab-stored st l d (at v 1)))) (if (fx>= n 64) m (put m d (xab-low n))))))
+        (at s1 1) (at st 1)))))
+;; True when a register of mask `m` holds a frame address.
+(def- xab-any-frame-p ((st vec) (m i64) (i i64)) -> bool
+  (cond ((fx>= i 32) nil) ((and (not (fx= (fxand m (xav-bit i)) 0)) (xav-sd-fr-p (xav-sd-get st i))) t) (t (xab-any-frame-p st m (fx+ i 1)))))
+
+;;; ---- x86-64 flags ----
+;;; A flag computed from an undefined bit may not be read. The compare record carries the set of such flags as a mask of CF 1, PF 2,
+;;; ZF 4, SF 8 and OF 16: as `#(-1 abi-undefined MASK)`, or as a third element of a `sign` or `abi-scan` record. Only an instruction
+;;; that `xab-flag-defs` lists takes flags out of the set, so an unknown one leaves it alone. On AArch64 the set stays empty, because
+;;; a flag-setting instruction may not read an undefined bit there at all. A function entered with such flags can't read them. On
+;;; x86-64 the Tier-B pass requires each flag that a condition, `adc` or `sbb` reads to be set after the entry, and this audit
+;;; requires it for `pushfq`, which copies them all. Neither claims this for AArch64.
+
+;; Set of the flags of `st` that must not be read.
+(def- xab-cc-garb ((st vec)) -> i64
+  (let ((r (at st 2)))
+    (if (and (vecp r) (fx>= (vec-len r) 3) (or (equal (at r 1) 'abi-undefined) (equal (at r 1) 'sign) (equal (at r 1) 'abi-scan))) (at r 2) 0)))
+;; `st` with flag set `g`, where the record of `st` has no set of its own.
+(def- xab-with-garb ((st vec) (g i64)) -> vec
+  (let ((r (at st 2)))
+    (cond ((fx= g 0) st) ((and (vecp r) (or (equal (at r 1) 'sign) (equal (at r 1) 'abi-scan))) (xav-sd-cc st (vec (at r 0) (at r 1) g)))
+          (t (xav-sd-cc st (vec -1 'abi-undefined g))))))
+;; Flags that x86-64 `ins` sets whatever they were before. A shift or rotation by 0 sets none, nor is the count in `cl` known. A
+;; flag that the instruction leaves undefined, such as ZF after `imul`, may keep its old value and is not listed.
+(def- xab-flag-defs ((ins list)) -> i64
+  (let* ((op (car ins)) (k (if (and (fx>= (xav-list-len ins) 3) (fixnump (nth 2 ins))) (nth 2 ins) 0)) (c (case op ((285 286 137) (fxand k 31)) (else (fxand k 63)))))
+    (case op
+      ;; `cmp`, `add`, `sub`, `test`, `or`, `and`, `xor`, `adc`, `sbb`, `neg`, `popcnt`, `ucomisd`, `ucomiss`, `rdrand` and `rdseed`, then
+      ;; `lock xadd` and `lock cmpxchg`.
+      ((10 11 12 13 22 23 24 25 26 27 28 29 30 31 32 33 61 69 91 163 235 236 266 279 280 281 282 388 390 391 416) 31)
+      ((72 74 146 147 440 441 445 446) 31)
+      (190 (case (nth 5 ins) ((23 24 25 26 27) 31) (else 0)))
+      ((34 35 36 285 286) (cond ((fx= c 0) 0) ((fx= c 1) 31) (t 15))) ((137 183) (cond ((fx= c 0) 0) ((fx= c 1) 17) (t 1)))
+      ((37 63 64 77 283 284) 17) ((78 139) 4) (189 5) (263 1) (392 29)
+      (else 0))))
+;; Flags that some path to `st` has not set since the entry, a call or a `syscall`, which only `pushfq` asks for. Bits 8 to 12 of the
+;; state's flag word hold them, so a join unites them.
+(def- xab-unset ((st vec)) -> i64 (fxand (fxshr (at st 4) 8) 31))
+;; `st` with that set `u`.
+(def- xab-with-unset ((st vec) (u i64)) -> vec
+  (let ((o (xab-unset st))) (if (fx= u o) st (vec (at st 0) (at st 1) (at st 2) (at st 3) (fxxor (at st 4) (fxshl (fxxor u o) 8)) (at st 5)))))
+;; Flags that x86-64 `ins` reads: those of its condition, CF for `adc` and `sbb`, all for `pushfq`, and none for any other instruction.
+(def- xab-flag-uses ((ins list)) -> i64
+  (case (car ins)
+    ((29 30) 1) (425 31)
+    ((5 6 76 140)
+     (let ((c (if (pairp (cdr ins)) (nth 1 ins) nil)) (in (lambda (c (l list)) -> bool (not (null (member c l))))))
+       (cond ((funcall in c '("e" "ne")) 4) ((funcall in c '("b" "ae")) 1) ((funcall in c '("s" "ns")) 8) ((funcall in c '("o" "no")) 16) ((funcall in c '("p" "np")) 2)
+             ((funcall in c '("be" "a")) 5) ((funcall in c '("l" "ge")) 24) (t 31))))
+    (else 0)))
+;; Flags that x86-64 `ins` computes from an undefined bit although its result is defined: `shl` puts the last bit that it shifts
+;; out into CF, and OF depends on that bit. When the upper half of a 32-bit value is shifted out, CF is its lowest bit.
+(def- xab-flag-shl-garb ((st vec) (ins list)) -> i64
+  (case (car ins)
+    ((34 285)
+     (let* ((w (if (equal (car ins) 285) 32 64)) (k (if (and (fx>= (xav-list-len ins) 3) (fixnump (nth 2 ins))) (fxand (nth 2 ins) (fx- w 1)) 0)))
+       (if (and (fx> k 0) (fx<= (xab-rb st (nth 1 ins)) (fx- w k))) 17 0)))
+    (else 0)))
+;; State in which the partly defined registers of `m` are ordinary unknown values, for an instruction that ignores their
+;; undefined bits.
+(def- xab-plain ((st vec) (m i64) (i i64)) -> vec
+  (cond ((fx>= i 31) st) ((fx= (fxand m (xav-bit i)) 0) (xab-plain st m (fx+ i 1))) (t (xab-plain (xav-sd-set-raw st i nil) m (fx+ i 1)))))
+
+;; Range of a signed `n`-bit value.
+(def- xab-signed ((n i64)) -> any (let ((h (xav-sd-pow2 (fx- n 1)))) (xav-sd-iv (- 0 h) (- h 1) nil)))
+;; Signed 64-bit value of AArch64 bitmask immediate `imms + 1` ones rotated right by `immr` (64-bit elements).
+(def- xab-bm-val ((r i64) (n i64)) -> any
+  (let ((ones (- (xav-sd-pow2 (fx+ n 1)) 1)))
+    (xav-sd-s64 (+ (/ ones (xav-sd-pow2 r)) (* (mod ones (xav-sd-pow2 r)) (xav-sd-pow2 (fx- 64 r)))))))
+;; `bsf` and `bsr` leave their destination alone when the source is 0, which the `cmove` or `cmovne` after them accounts for.
+;; True for the compare record after `bsf` or `bsr` into register `d`.
+(def- xab-scan-p (cc d) -> bool (and (vecp cc) (equal (at cc 1) 'abi-scan) (equal (at cc 0) d)))
+;; For a `cmove d, r` that replaces the result `d` of a `bsf` or `bsr` of zero, or a `cmovne d, r` that takes its result `r`
+;; otherwise: the other operand, which is the value for zero. -1 for any other instruction.
+(def- xab-scan-other ((st vec) (ins list)) -> i64
+  (cond ((not (equal (car ins) 76)) -1) ((and (equal (nth 1 ins) "e") (xab-scan-p (at st 2) (nth 2 ins))) (nth 3 ins))
+        ((and (equal (nth 1 ins) "ne") (xab-scan-p (at st 2) (nth 3 ins))) (nth 2 ins)) (t -1)))
+;; State `st` without such a record or a flag set, which the shared transfer does not know.
+(def- xab-plain-cc ((st vec)) -> vec
+  (let ((r (at st 2)))
+    (cond ((not (vecp r)) st) ((or (equal (at r 1) 'abi-scan) (equal (at r 1) 'abi-undefined)) (xav-sd-cc st nil))
+          ((equal (at r 1) 'sign) (xav-sd-cc st (vec (at r 0) 'sign))) (t st))))
+;; `st` after `ins`, with that record set or kept over a `mov`.
+(def- xab-keep-scan ((s1 vec) (st vec) (ins list)) -> vec
+  (let ((op (car ins)))
+    (cond ((or (equal op 78) (equal op 139)) (xav-sd-cc s1 (vec (nth 1 ins) 'abi-scan)))
+          ((and (or (equal op 1) (equal op 4)) (vecp (at st 2)) (equal (at (at st 2) 1) 'abi-scan) (not (equal (nth 1 ins) (at (at st 2) 0)))) (xav-sd-cc s1 (at st 2)))
+          (t s1))))
+;; `(register . value)` of an instruction of pre-state `st` whose result range the shared interval transfer leaves untracked,
+;; or nil: signed narrowing, negation, masks with an unknown operand, and AArch64 bitmask constants.
+(def- xab-extra-range ((st vec) (ins list) (x64 bool)) -> any
+  (let* ((op (car ins)) (n (xav-list-len ins)) (i1 (if (fx>= n 2) (nth 1 ins) nil)) (i2 (if (fx>= n 3) (nth 2 ins) nil))
+         (i3 (if (fx>= n 4) (nth 3 ins) nil)) (i4 (if (fx>= n 5) (nth 4 ins) nil)))
+    (if x64
+      (case op
+        (36 (cons i1 (xab-asr-range (xav-sd-get st i1) i2)))
+        (145 (if (and (fixnump i1) (fx<= i1 32)) (cons i2 (xab-signed i1)) nil))
+        ((78 139) (cons i1 (xab-hull (xav-sd-iv 0 63 nil) (xav-sd-get st i1)))) ((58 67) (cons i1 (xab-var-shr (xav-sd-get st i1) (xav-sd-get st 1) (equal op 67)))) ((385 386) (cons i1 (xab-var-shr (xav-sd-get st i2) (xav-sd-get st i3) (equal op 386))))
+        (57 (cons i1 (xab-var-shl (xav-sd-get st i1) (xav-sd-get st 1)))) (384 (cons i1 (xab-var-shl (xav-sd-get st i2) (xav-sd-get st i3))))
+        ((120 261) (cons i1 (xab-signed 32))) (143 (cons i1 (xab-signed 16)))
+        (61 (cons i1 (xav-sd-sub (xav-sd-k 0) (xav-sd-get st i1)))) (62 (cons i1 (xav-sd-sub (xav-sd-k -1) (xav-sd-get st i1))))
+        (31 (if (integerp i2) (cons i1 (xab-and-k (xav-sd-get st i1) i2)) nil)) (69 (cons i1 (xav-sd-iv 0 64 nil))) (76 (let ((o (xab-scan-other st ins))) (if (fx>= o 0) (cons i2 (xab-hull (xav-sd-iv 0 63 nil) (xav-sd-get st o))) nil)))
+        ((56 163 279 280 281 282 283 284 285 266 287 288) (cons i1 (xav-sd-iv 0 4294967295 nil)))
+        (26 (cons i1 (xab-and-range (xav-sd-get st i1) (xav-sd-get st i2))))
+        ;; Sign masks of 16 and 32 bytes, 4 and 8 floats, and 2 and 4 doubles, each written to a 32-bit register.
+        (84 (cons i1 (xav-sd-iv 0 65535 nil))) (132 (cons i1 (xav-sd-iv 0 4294967295 nil))) (271 (cons i1 (xav-sd-iv 0 255 nil))) ((272 396) (cons i1 (xav-sd-iv 0 15 nil))) (397 (cons i1 (xav-sd-iv 0 3 nil)))
+        (else nil))
+      (case op
+        ((sbfm)
+         (cond ((not (and (fixnump i3) (fixnump i4))) nil) ((fx>= i4 i3) (cons i1 (xab-tighter (xab-signed (fx+ (fx- i4 i3) 1)) (xab-sbfx-range (xav-sd-a64-getz st i2) i3 i4))))
+               (t (let ((r (xab-signed (fx+ i4 1))) (k (xav-sd-pow2 (fx- 64 i3)))) (cons i1 (xav-sd-iv (* (at r 1) k) (* (at r 2) k) nil))))))
+        (ubfm (let ((v (xav-sd-a64-getz st i2))) (if (and (fixnump i3) (fixnump i4) (fx>= i4 i3) (fx<= i4 62) (xav-sd-int-p v) (>= (at v 1) 0) (< (at v 2) (xav-sd-pow2 (fx+ i4 1)))) (cons i1 (xab-sar-range v i3)) nil)))
+        ((ldrsw-x ldursw-x ldrsw-rx) (cons i1 (xab-signed 32))) ((ldrsh-x ldursh-x ldrsh-rx) (cons i1 (xab-signed 16)))
+        ((ldrsb-x ldursb-x ldrsb-rx) (cons i1 (xab-signed 8))) (cset (cons i1 (xav-sd-iv 0 1 nil))) (clz (cons i1 (xav-sd-iv 0 64 nil))) ((udiv32 rorv32 ror-i32 mvn-w) (cons i1 (xav-sd-iv 0 4294967295 nil)))
+        ;; A move from an FP/SIMD register or lane into `wN` clears the upper half, and `smov` into `xN` extends the lane's sign.
+        ((fmov-xs v-umov-s) (cons i1 (xav-sd-iv 0 4294967295 nil))) (v-umov-h (cons i1 (xav-sd-iv 0 65535 nil))) (v-umov-b (cons i1 (xav-sd-iv 0 255 nil)))
+        (v-smov-s (cons i1 (xab-signed 32))) (v-smov-h (cons i1 (xab-signed 16))) (v-smov-b (cons i1 (xab-signed 8)))
+        (neg-r (cons i1 (xav-sd-sub (xav-sd-k 0) (xav-sd-a64-getz st i2)))) (mvn-r (cons i1 (xav-sd-sub (xav-sd-k -1) (xav-sd-a64-getz st i2))))
+        (bic-r (cons i1 (xab-and-range (xav-sd-a64-getz st i2) nil)))
+        ((orr-bm eor-bm) (cons i1 (if (equal i2 31) (xav-sd-k (xab-bm-val i3 i4)) (xav-sd-bitop-or-xor (xav-sd-a64-getz st i2) (xav-sd-k (xab-bm-val i3 i4)))))) (and-r (cons i1 (xab-and-range (xav-sd-a64-getz st i2) (xav-sd-a64-getz st i3))))
+        ((lsrv asrv) (cons i1 (xab-var-shr (xav-sd-a64-getz st i2) (xav-sd-a64-getz st i3) (eq op 'asrv)))) (lslv (cons i1 (xab-var-shl (xav-sd-a64-getz st i2) (xav-sd-a64-getz st i3))))
+        ((csel csinc) (cons i1 (xab-hull (xav-sd-a64-getz st i2) (let ((v (xav-sd-a64-getz st i3))) (if (eq op 'csinc) (xav-sd-add v (xav-sd-k 1)) v)))))
+        ((add-r-lsl sub-r-lsl and-r-lsl orr-r-lsl eor-r-lsl) (cons i1 (xab-alu-range (str op) (xav-sd-a64-getz st i2) (xav-sd-shl (xav-sd-a64-getz st i3) i4))))
+        ((add-r-lsr sub-r-lsr and-r-lsr orr-r-lsr eor-r-lsr) (cons i1 (xab-alu-range (str op) (xav-sd-a64-getz st i2) (xab-lsr-range (xav-sd-a64-getz st i3) i4))))
+        ((add-r-asr sub-r-asr and-r-asr orr-r-asr eor-r-asr) (cons i1 (xab-alu-range (str op) (xav-sd-a64-getz st i2) (xab-asr-range (xav-sd-a64-getz st i3) i4))))
+        (and-bm (cons i1 (xab-and-k (xav-sd-a64-getz st i2) (xab-bm-val i3 i4))))
+        (else nil)))))
+;; Range of `v >> r` (arithmetic) for a value of known range, or nil.
+(def- xab-sar-range (v (r i64)) -> any
+  (if (xav-sd-int-p v) (let* ((k (xav-sd-pow2 r)) (fl (lambda (x) -> any (/ (- x (mod x k)) k)))) (xav-sd-iv (funcall fl (at v 1)) (funcall fl (at v 2)) nil)) nil))
+;; Range of AArch64 `sbfm` with `s >= r` on a value of range `v`: `v >> r` when bit `s` is the value's sign bit, that is when
+;; `v` fits in `s + 1` signed bits, else nil.
+(def- xab-sbfx-range (v (r i64) (s i64)) -> any
+  (let ((h (xav-sd-pow2 s))) (if (and (xav-sd-int-p v) (>= (at v 1) (- 0 h)) (< (at v 2) h)) (xab-sar-range v r) nil)))
+;; `xab-sar-range`, or the range of any value shifted right by `r`.
+(def- xab-asr-range (v r) -> any
+  (cond ((not (and (fixnump r) (fx>= r 1) (fx<= r 63))) nil) ((xav-sd-int-p v) (xab-sar-range v r)) (t (xab-signed (fx- 64 r)))))
+;; Range of any value of range `v` shifted right by `r` without sign, or nil.
+(def- xab-lsr-range (v r) -> any
+  (cond ((not (and (fixnump r) (fx>= r 1) (fx<= r 63))) nil) ((and (xav-sd-int-p v) (>= (at v 1) 0)) (xab-sar-range v r)) (t (xav-sd-iv 0 (- (xav-sd-pow2 (fx- 64 r)) 1) nil))))
+;; `(low . high)` of shift count `c`, where a count outside 0 to 63 may be any.
+(def- xab-count (c) -> (pair i64 i64) (if (and (xav-sd-int-p c) (>= (at c 1) 0) (<= (at c 2) 63)) (cons (at c 1) (at c 2)) (cons 0 63)))
+;; Range of a value of range `v` shifted left by count `c`, or nil when bits may be lost.
+(def- xab-var-shl (v c) -> any
+  (let ((k (xab-count c))) (if (and (xav-sd-int-p v) (>= (at v 1) 0)) (xav-sd-iv (* (at v 1) (xav-sd-pow2 (car k))) (* (at v 2) (xav-sd-pow2 (cdr k))) nil) nil)))
+;; Range of a value of range `v` shifted right by count `c`, arithmetically when `sar`, or nil.
+(def- xab-var-shr (v c (sar bool)) -> any
+  (cond ((not (xav-sd-int-p v)) nil) ((>= (at v 1) 0) (xav-sd-iv 0 (let ((q (xav-sd-pow2 (car (xab-count c))))) (/ (- (at v 2) (mod (at v 2) q)) q)) nil)) (sar (xav-sd-iv (at v 1) (if (< (at v 2) 0) -1 (at v 2)) nil)) (t nil)))
+;; Range of the AArch64 shifted-register operation named `op` on first operand `a` and shifted operand `b`, or nil.
+(def- xab-alu-range ((op str) a b) -> any
+  (let ((c (byte op 0)))
+    (cond ((fx= c 115) (xav-sd-sub a b)) ((xav-str-starts-with-p op "ad") (xav-sd-add a b)) ((fx= c 97) (xab-and-range a b)) (t (xav-sd-bitop-or-xor a b)))))
+;; Smallest range that holds `a` and `b`, or nil.
+(def- xab-hull (a b) -> any
+  (if (and (xav-sd-int-p a) (xav-sd-int-p b)) (xav-sd-iv (if (< (at a 1) (at b 1)) (at a 1) (at b 1)) (if (> (at a 2) (at b 2)) (at a 2) (at b 2)) nil) nil))
+;; Range of a value of range `a` masked with constant `k`, or nil. A negative `k` keeps the sign and only clears bits below it.
+(def- xab-and-k (a k) -> any
+  (let ((pa (and (xav-sd-int-p a) (>= (at a 1) 0))))
+    (cond ((>= k 0) (xav-sd-iv 0 (if (and pa (< (at a 2) k)) (at a 2) k) nil)) (pa (xav-sd-iv 0 (at a 2) nil)) ((not (xav-sd-int-p a)) nil)
+          (t (let ((m (- 0 k))) (if (= (xav-sd-pow2 (xab-log2 m 0)) m) (xav-sd-iv (- (at a 1) (mod (at a 1) m)) (at a 2) nil) nil))))))
+;; Largest `n + i` with `2^i <= m`.
+(def- xab-log2 (m (n i64)) -> i64 (if (< m 2) n (xab-log2 (/ (- m (mod m 2)) 2) (fx+ n 1))))
+;; Range of `a & b` when either operand is known not to be negative, or nil.
+(def- xab-and-range (a b) -> any
+  (let ((pa (and (xav-sd-int-p a) (>= (at a 1) 0))) (pb (and (xav-sd-int-p b) (>= (at b 1) 0))))
+    (cond ((and pa pb) (xav-sd-iv 0 (if (< (at a 2) (at b 2)) (at a 2) (at b 2)) nil)) (pa (xav-sd-iv 0 (at a 2) nil)) (pb (xav-sd-iv 0 (at b 2) nil)) (t nil))))
+;; The tighter of value `v` and range `r` for the same register.
+(def- xab-tighter (v r) -> any
+  (cond ((not (xav-sd-int-p r)) v) ((not (xav-sd-int-p v)) (if (or (null v) (fx= (xav-sd-kd v) 2) (fx= (xav-sd-kd v) 4)) r v)) ((and (<= (at v 1) (at r 1)) (>= (at v 2) (at r 2))) r) (t v)))
+
+;; State after `ins` when the shared transfer rejects or does not model it: written registers and unmarked slots are unknown, and
+;; a register computed from a frame address may still be one.
+(def- xab-havoc ((st vec) (ins list) (x64 bool)) -> vec
+  (let* ((wm (if x64 (bind (_r w _a _b) (xav-amir-rw-masks ins) w) (xav-a64-gpr-write-mask ins)))
+         (rm (if x64 (bind (r _w _a _b) (xav-amir-rw-masks ins) r) (xav-sd-a64-rmask ins)))
+         (v (if (and (null (if x64 (xab-x64-mem ins) (xab-a64-mem ins))) (xab-any-frame-p st rm 0)) (xav-sd-fv nil) nil))
+         (sl (map-fold (lambda ((m map) k v) -> map (if (xab-garb-p v) (put m k (xab-low 0)) m)) (map) (at st 1))))
+    (xav-sd-cc (xav-sd-write-mask (xav-sd-slots st sl) wm 0 v) nil)))
+
+;;; A multiplication by a constant may be `(x << k) - (x << j)`, whose interval alone would include negative values. So a
+;;; subtraction looks back over a few instructions for the shift.
+
+;; True when `ins` may transfer control, or is a target.
+(def- xab-ctl-p ((ins list) (x64 bool)) -> bool
+  (let ((op (car ins))) (if x64 (case op ((0 5 6 7 8 9 21 59 60) t) (else nil)) (case op ((lbl b bl br blr ret bcond cbz cbnz tbz tbnz brk) t) (else nil)))))
+;; First index of the at most `k` instructions before index `i` with no control transfer among them.
+(def- xab-window ((insts map) (i i64) (k i64) (x64 bool)) -> i64
+  (if (or (fx<= k 0) (fx<= i 0) (xab-ctl-p (get insts (fx- i 1)) x64)) i (xab-window insts (fx- i 1) (fx- k 1) x64)))
+;; What each register holds before index `i`: `(x . s)` for the value `x` shifted left by `s`. `x` is `r` for what register `r` held
+;; at the first index of the window, and a number of its own for each later result. An absent register is unchanged.
+(def- xab-syms ((insts map) (j i64) (i i64) (x64 bool) (m map)) -> map
+  (if (fx>= j i) m
+    (let* ((ins (get insts j)) (op (car ins)) (n (xav-list-len ins)) (d (if (fx>= n 2) (nth 1 ins) nil)) (s (if (fx>= n 3) (nth 2 ins) nil))
+           (of (lambda (r) -> any (if (has m r) (get m r) (cons r 0)))) (sl (lambda ((v (pair i64 i64)) (k i64)) -> any (cons (car v) (fx+ (cdr v) k)))))
+      (xab-syms insts (fx+ j 1) i x64
+        (cond
+          ((equal op (if x64 1 'mov-rr)) (put m d (funcall of s)))
+          ((and x64 (equal op 34) (fixnump s) (fx>= s 0) (fx<= s 63)) (put m d (funcall sl (funcall of d) s)))
+          ((and (eq op 'ubfm) (fx< (nth 4 ins) 63) (fx= (nth 3 ins) (fx+ (nth 4 ins) 1))) (put m d (funcall sl (funcall of s) (fx- 63 (nth 4 ins)))))
+          (t (xab-forget m (if x64 (bind (_r w _a _b) (xav-amir-rw-masks ins) w) (xav-a64-gpr-write-mask ins)) (fx* 32 (fx+ j 1)) 0)))))))
+;; `m` with a new value, numbered from `x`, in each register of mask `w`.
+(def- xab-forget ((m map) (w i64) (x i64) (i i64)) -> map
+  (cond ((fx>= i 32) m) ((fx= (fxand w (xav-bit i)) 0) (xab-forget m w x (fx+ i 1))) (t (xab-forget (put m i (cons (fx+ x i) 0)) w x (fx+ i 1)))))
+;; `(register . value)` of subtraction `ins` at index `i` when it computes `x * (2^k - 2^j)` for `k > j` and a value `x` that is
+;; not negative, or nil.
+(def- xab-diff-range ((st vec) (ins list) (insts map) (i i64) (x64 bool)) -> any
+  (let* ((op (car ins)) (ok (or (equal op (if x64 24 'sub-r)) (eq op 'sub-r-lsl))))
+    (if (not ok) nil
+      (let* ((a (nth (if x64 1 2) ins)) (b (nth (if x64 2 3) ins)) (j (if (eq op 'sub-r-lsl) (nth 4 ins) 0)) (m (xab-syms insts (xab-window insts i 6 x64) i x64 (map)))
+             (of (lambda (r) -> any (if (has m r) (get m r) (cons r 0)))) (sa (funcall of a)) (sb (funcall of b)) (v (xav-sd-get st b)))
+        (if (and (equal (car sa) (car sb)) (fx= (cdr sb) 0) (fx> (cdr sa) j) (fx<= (cdr sa) 63) (xav-sd-int-p v) (>= (at v 1) 0))
+          (let ((k (- (xav-sd-pow2 (cdr sa)) (xav-sd-pow2 j)))) (cons (nth 1 ins) (xav-sd-iv (* (at v 1) k) (* (at v 2) k) nil)))
+          nil)))))
+
+;; One non-control instruction of `insts`, at the index in `ctx`, from state `sc`: `(state . err)`.
+(def- xab-step ((sc vec) (ins list) (insts map) (x64 bool) (ctx vec)) -> (pair any str)
+  (let* ((st (xab-plain-cc sc)) (idx (at ctx 1)) (prev (if (fx> idx 0) (get insts (fx- idx 1)) nil))
+         (rm (if x64 (bind (r _w _a _b) (xav-amir-rw-masks ins) r) (xav-sd-a64-rmask ins)))
+         (n (xav-list-len ins))
+         (op (car ins))
+         (gm (if (and x64 (fx>= n 3) (or (equal op 27) (equal op 24) (equal op 163)) (equal (nth 1 ins) (nth 2 ins))) 0 (xab-garb-mask st rm 0 0)))
+         (so (if x64 (xab-scan-other sc ins) -1))
+         (o0 (cond ((or (fx= gm 0) (and (fx>= so 0) (fx= (xab-rb st so) 64))) 'ok) (x64 (xab-x64-out st ins)) (t (xab-a64-out st ins))))
+         (o (if (and (fixnump o0) (fx>= o0 64)) 'ok o0))
+         (gs (xab-garb-slot-p st))
+         ;; The state after `ins` from state `s` of the transfer, where `ins` computed the flags `fg` from an undefined bit.
+         (out (lambda ((s vec) (fg i64)) -> (pair any str)
+                (if (not x64) (cons s "")
+                  (let ((kp (fx- 31 (xab-flag-defs ins))))
+                    (cons (xab-with-unset (xab-with-garb (xab-keep-scan s sc ins) (fxor fg (fxand (fxand (xab-cc-garb sc) kp) (fx- 31 fg)))) (if (equal op 53) 31 (fxand (xab-unset sc) kp))) "")))))
+         (ms (cond ((not gs) nil) (x64 (xab-x64-mem ins)) (t (xab-a64-mem ins)))))
+    (cond
+      ((and gs (if (eq ms 'unk) (xab-any-frame-p st rm 0) (xab-load-bad-p st ms)))
+       (cons nil (cat (xav-sd-where ctx) "load of a stack slot reads the undefined upper half of a 32-bit C value")))
+      ((and x64 (equal op 425) (not (fx= (fxand (xab-unset sc) (xab-flag-uses ins)) 0))) (cons nil (cat (xav-sd-where ctx) "pushfq copies a flag that is not set after the function entry, a call or a syscall")))
+      ((and x64 (not (fx= (fxand (xab-cc-garb sc) (xab-flag-uses ins)) 0))) (cons nil (cat (xav-sd-where ctx) (if (equal op 425) "pushfq copies a flag that" "condition") " depends on the undefined upper half of a 32-bit C value")))
+      ((eq o 'bad) (cons nil (cat (xav-sd-where ctx) "instruction reads the undefined upper half of a 32-bit C value")))
+      ((fixnump o)
+       (funcall out (xav-sd-write-mask st (if x64 (bind (_r w _a _b) (xav-amir-rw-masks ins) w) (xav-a64-gpr-write-mask ins)) 0 (xab-low o))
+         ;; `bsf` and `bsr` need a defined source. The others do not touch the flags.
+         (case op ((78 139 14 148 287 288 62 76 140) 0) (else 31))))
+      (t
+       (let* ((mv (or (equal op (if x64 1 'mov-rr)) (equal op (if x64 3 'str-x)) (equal op (if x64 18 'stur-x)) (eq op 'stp-off) (eq op 'stp-pre)))
+              (s0 (if (or mv (fx= gm 0)) st (xab-plain st gm 0)))
+              (r (if x64 (xav-sd-x64-step s0 ins (map) ctx) (xav-sd-a64-step s0 ins (map) ctx)))
+              (s1a (if (equal (cdr r) "") (car r) (xab-havoc st ins x64))) (s1 (if gs (xab-keep-slots s1a st ms) s1a)) (sr (if (and (eq op 'fmov-xd) (pairp prev) (eq (car prev) 'addv-8b) (equal (nth 1 prev) (nth 2 ins))) (cons (nth 1 ins) (xav-sd-iv 0 255 nil))
+                       (let ((df (xab-diff-range s0 ins insts idx x64))) (if (null df) (xab-extra-range (if (equal op 76) sc s0) ins x64) df))))
+              ;; An instruction that ignores undefined bits does not define them in its source.
+              (s2 (if (or mv (fx= gm 0)) s1 (xab-remark s1 st gm (if x64 (bind (_r w _a _b) (xav-amir-rw-masks ins) w) (xav-a64-gpr-write-mask ins)) 0))))
+         (funcall out (if (and (pairp sr) (fixnump (car sr)) (fx>= (car sr) 0) (fx< (car sr) 31)) (xav-sd-set-raw s2 (car sr) (xab-tighter (xav-sd-get s2 (car sr)) (cdr sr))) s2)
+           (if (fx= gm 0) 0 (xab-flag-shl-garb st ins))))))))
+;; Restore the partly defined values of the registers of `m` that were not written (`wm`), from pre-state `st` into `s1`.
+(def- xab-remark ((s1 vec) (st vec) (m i64) (wm i64) (i i64)) -> vec
+  (cond ((fx>= i 31) s1)
+        ((or (fx= (fxand m (xav-bit i)) 0) (not (fx= (fxand wm (xav-bit i)) 0))) (xab-remark s1 st m wm (fx+ i 1)))
+        (t (xab-remark (xav-sd-set-raw s1 i (xav-sd-get st i)) st m wm (fx+ i 1)))))
+;;; ---- Control flow ----
+;;; `g` = `#(insts labels count x64 fn rows ext-ngpr ret-type ret-regs objs)`, where `objs` is nil or a vector with the declared
+;;; stack objects of a Win64 function (`xav-w64-obj-of`), and the world is `#(in-states visit-counts worklist)`.
+
+;; Value for an entry that was `o` and still changes to `v` at a join after 8 visits. An integer keeps its range if that did not
+;; grow. Otherwise it gets the first of these ranges that holds `v`, or none: the values that are canonical for both 32-bit types,
+;; those of `u32`, those of `i32`, and all that are not negative. Each contains `v`, so this only loses precision, and as an entry
+;; can only move on to a larger one, loops converge. Any other value gets the weakest value of its kind.
+(def- xab-widen (o v) -> any
+  (if (not (xav-sd-int-p v)) (case (xav-sd-kd v) (4 (xav-sd-fv nil)) (1 (xav-sd-taint)) (else v))
+    (let* ((lo (at v 1)) (hi (at v 2)) (id (at v 3)))
+      (cond ((and (xav-sd-int-p o) (= (at o 1) lo) (= (at o 2) hi)) (xav-sd-iv lo hi id))
+            ((and (>= lo 0) (<= hi 2147483647)) (xav-sd-iv 0 2147483647 id)) ((and (>= lo 0) (<= hi 4294967295)) (xav-sd-iv 0 4294967295 id))
+            ((>= lo 0) (xav-sd-iv 0 (xav-sd-max) id)) ((and (>= lo -2147483648) (<= hi 2147483647)) (xav-sd-iv -2147483648 2147483647 id)) (t nil)))))
+;; Join `b` into `a` (nil is bottom). A partly defined value keeps the fewer defined bits, and after 8 visits `xab-widen` replaces every entry that still changes.
+(def- xab-join (a (b vec) (vis i64) (jid str)) -> vec
+  (if (null a) b
+    (let* ((gk (lambda ((ma map) (mb map)) -> list
+                 (map-fold (lambda ((acc list) k _t) -> list (if (or (xab-garb-p (get-or ma k nil)) (xab-garb-p (get-or mb k nil))) (cons k acc) acc))
+                   nil (xav-sd-union-keys (map-keys ma) (map-keys mb) (map)))))
+           (rk (funcall gk (at a 0) (at b 0))) (sk (funcall gk (at a 1) (at b 1)))
+           (strip (lambda ((s vec)) -> vec (vec (xab-del-all (at s 0) rk) (xab-del-all (at s 1) sk) (at s 2) (at s 3) (at s 4) (at s 5))))
+           (j (xav-sd-join-st (funcall strip a) (funcall strip b) nil jid))
+           (g (fxor (xab-cc-garb a) (fxand (xab-cc-garb b) (fx- 31 (xab-cc-garb a)))))
+           (w (lambda ((mo map) (mn map)) -> map
+                (if (fx< vis 8) mn (map-fold (lambda ((m map) k v) -> map (let ((x (if (equal v (get-or mo k nil)) v (xab-widen (get-or mo k nil) v)))) (if (null x) m (put m k x)))) (map) mn)))))
+      (vec (xab-put-all (funcall w (at a 0) (at j 0)) rk (at a 0) (at b 0)) (xab-put-all (funcall w (at a 1) (at j 1)) sk (at a 1) (at b 1))
+           (if (or (fx= g 0) (equal (at a 2) (at b 2))) (at j 2) (vec -1 'abi-undefined g)) (at j 3) (at j 4) (at j 5)))))
+;; Remove every key of `ks` from `m`.
+(def- xab-del-all ((m map) (ks list)) -> map (if (null ks) m (xab-del-all (if (has m (car ks)) (del m (car ks)) m) (cdr ks))))
+;; Give every key of `ks` in `m` the fewer defined bits of its values in `ma` and `mb`.
+(def- xab-put-all ((m map) (ks list) (ma map) (mb map)) -> map
+  (if (null ks) m (xab-put-all (put m (car ks) (xab-low (xab-min (xab-nb (get-or ma (car ks) nil)) (xab-nb (get-or mb (car ks) nil))))) (cdr ks) ma mb)))
+
+;; Merge `st` into the entry of label index `j`; an unchanged entry adds no work.
+(def- xab-flow ((j i64) (st vec) (w vec)) -> vec
+  (let* ((old (get-or (at w 0) j nil)) (v (get-or (at w 1) j 0)) (new (xab-join old st v (cat "B" (str j)))))
+    (if (xav-sd-st-eq old new) w (vec (put (at w 0) j new) (put (at w 1) j (fx+ v 1)) (cons j (at w 2))))))
+
+;; Declared integer argument words of callee `tgt`, or -1 when they are not known.
+(def- xab-callee-words (tgt (g vec)) -> i64
+  (let ((row (get-or (at g 5) (if (stringp tgt) tgt "") nil)))
+    (cond ((and (pairp row) (stringp (car row))) (len (car row))) ((not (stringp tgt)) -1) ((xav-tsan-sym-p tgt) (xav-tsan-hook-arity tgt)) (t (get-or (at g 6) tgt -1)))))
+;; Error text when a call of `tgt` (`tail`: a jump) passes an undefined upper half in an argument register or an outgoing stack
+;; word, or the address of a slot that holds one, or nil. A callee without a declared argument count may read any of them.
+(def- xab-arg-err ((st vec) tgt (tail bool) (g vec) (ctx vec)) -> any
+  (let* ((x64 (at g 3)) (rs (if x64 (xav-sd-x64-args) (xav-sd-a64-args))) (nr (if x64 6 8)) (n (xab-callee-words tgt g))
+         (am (xab-first-args rs (if (fx< n 0) nr n) 0)) (sp (xav-sd-get st (xav-sd-spr x64)))
+         (so (if (and (xav-sd-fr-p sp) (not (null (at sp 1)))) (+ (at sp 1) (if (and x64 tail) 8 0)) nil)))
+    (cond
+      ((not (fx= (xab-garb-mask st am 0 0) 0)) (cat (xav-sd-where ctx) "call passes a 32-bit C value without extending it"))
+      ((not (xab-garb-slot-p st)) nil)
+      ((fx< n 0) (cat (xav-sd-where ctx) "call with an unknown argument count may pass a 32-bit C value on the stack without extending it"))
+      ((and (fx> n nr) (or (null so) (fx< (xab-slot-low st so (fx* 8 (fx- n nr))) (fx* 64 (fx- n nr)))))
+       (cat (xav-sd-where ctx) "call passes a 32-bit C value on the stack without extending it"))
+      ((xab-ptr-garb-p st am 0 (at g 9)) (cat (xav-sd-where ctx) "call passes the address of a stack slot with an undefined upper half"))
+      (t nil))))
+;; True when an argument register of mask `m` holds a frame address through which the callee may read an undefined half: one with
+;; an unknown offset, or one with a partly defined slot at or above it.
+(def- xab-ptr-garb-p ((st vec) (m i64) (i i64) (objs any)) -> bool
+  (if (fx>= i 31) nil
+    (let ((v (if (fx= (fxand m (xav-bit i)) 0) nil (xav-sd-get st i))))
+      (or (and (xav-sd-fr-p v) (or (null (at v 1)) (xab-garb-above-p st (at v 1) (xab-reach (at v 1) objs)))) (xab-ptr-garb-p st m (fx+ i 1) objs)))))
+;; First frame offset that a callee can't reach from an argument address at offset `c`, or nil when there is none. The incoming
+;; stack arguments, from offset 0 up, belong to the caller's frame, and an address below 0 can't lead to them because the Tier-B
+;; pass bounds every stack buffer by its own frame. A Win64 dump declares its stack objects, so there the object is the bound.
+(def- xab-reach (c (objs any)) -> any
+  (let ((o (if (and (vecp objs) (fixnump c)) (xav-w64-obj-of c (at objs 0)) nil))) (cond ((pairp o) (car (cdr o))) ((>= c 0) nil) (t 0))))
+;; True when some partly defined slot of `st` has a byte at or above frame offset `c` and starts below `e` (nil for no limit).
+(def- xab-garb-above-p ((st vec) c e) -> bool
+  (map-fold (lambda ((a bool) d v) -> bool (or a (and (xab-garb-p v) (> (+ d 8) c) (or (null e) (< d e))))) nil (at st 1)))
+;; Mask of the first `n` registers of `rs`.
+(def- xab-first-args ((rs list) (n i64) (m i64)) -> i64 (if (or (null rs) (fx<= n 0)) m (xab-first-args (cdr rs) (fx- n 1) (fxor m (xav-bit (car rs))))))
+
+;; Caller state after a call of `tgt`: caller-saved registers and the outgoing words, which the callee owns, are unknown, and a listed 32-bit result
+;; is canonical from a leaf of this module but has an undefined upper half from an external one.
+(def- xab-after-call ((st vec) tgt (g vec)) -> vec
+  (let* ((x64 (at g 3))
+         (cs (if x64 (xav-sd-x64-csave) (xav-sd-a64-csave)))
+         (sp (xav-sd-get st (xav-sd-spr x64)))
+         ;; The callee may leave flags of its own undefined bits.
+         (s1 (xav-sd-cc (xav-sd-write-mask st cs 0 nil) (if x64 (vec -1 'abi-undefined 31) nil)))
+         (esc (xav-sd-flag-p st 1)) (nw (fx- (xab-callee-words tgt g) (if x64 6 8)))
+         (own (if (fx> nw 0) (fx* 8 nw) 0))
+         (keep
+           (map-fold
+             (lambda ((m map) k v) -> map
+               (cond
+                 ((and (not esc) (xav-sd-fr-p sp) (fixnump (at sp 1)) (>= k (+ (at sp 1) own)))
+                  (put m k v))
+                 ((xab-garb-p v) (put m k (xab-low 0)))
+                 (t m)))
+             (map)
+             (at st 1)))
+         (row (get-or (at g 5) (if (stringp tgt) tgt "") nil)))
+    (xav-sd-set-raw (xav-sd-slots (if x64 (xab-with-unset s1 31) s1) keep) 0
+      (cond ((or (null row) (null (cdr row))) nil) ((stringp (car row)) (xab-range (cdr row))) (t (xab-low 32))))))
+
+;; Error text when the function leaves at `ctx` without a canonical result, or nil. `tgt` is the tail callee, or nil at `ret`.
+(def- xab-exit-err ((st vec) tgt (g vec) (ctx vec)) -> any
+  (let ((ty (at g 7)) (row (get-or (at g 5) (if (stringp tgt) tgt "") nil)))
+    (cond
+      ((and (null ty) (stringp tgt))
+       (if (and (not (fx= (at g 8) 0)) (pairp row) (null (car row)) (not (null (cdr row)))) (cat (xav-sd-where ctx) "tail jump to " tgt " returns an undefined upper half") nil))
+      ((null ty) (if (fx= (xab-garb-mask st (at g 8) 0 0) 0) nil (cat (xav-sd-where ctx) "result register has the undefined upper half of a 32-bit C value")))
+      ((stringp tgt)
+       (if (and (pairp row) (stringp (car row)) (equal (cdr row) ty)) nil (cat (xav-sd-where ctx) "tail jump to " tgt " does not return " ty)))
+      ((xab-canon-p (xav-sd-get st 0) ty) nil)
+      (t (cat (xav-sd-where ctx) "result register is not " (if (equal ty "i32") "sign-extended from i32" "zero-extended from u32"))))))
+
+;; Interpret from index `i`; returns the world or an error string.
+(def- xab-walk ((i i64) (st vec) (first bool) (g vec) (w vec)) -> any
+  (if (fx>= i (at g 2)) w
+    (let* ((x64 (at g 3)) (ins (get (at g 0) i)) (ctx (vec (at g 4) i x64)) (tgt (xav-sd-call-tgt ins x64)))
+      (cond
+        ((and (xav-sd-lbl-ins-p ins x64) (not first)) (xab-flow i st w))
+        ((or (xav-sd-call-p ins x64) (and (equal (car ins) (if x64 9 'bl)) (xav-tsan-sym-p (str (nth 1 ins)))))
+         (let ((e (xab-arg-err st tgt nil g ctx))) (if (null e) (xab-walk (fx+ i 1) (xab-after-call st tgt g) nil g w) e)))
+        ((if x64 (equal (car ins) 21) (eq (car ins) 'ret)) (let ((e (xab-exit-err st nil g ctx))) (if (null e) w e)))
+        ((xav-sd-tail-p ins x64 (vec nil (at g 1)))
+         (let* ((e0 (xab-arg-err st tgt t g ctx)) (e (if (null e0) (xab-exit-err st (nth 1 ins) g ctx) e0))) (if (null e) w e)))
+        ((or (not (null (xav-sd-br-lbl ins x64))) (xav-sd-stop-p ins x64)) (xab-branch i ins st g w))
+        (t (let ((r (xab-step st ins (at g 0) x64 ctx))) (if (equal (cdr r) "") (xab-walk (fx+ i 1) (car r) nil g w) (cdr r))))))))
+
+;; Jump, conditional branch or trap at index `i`.
+(def- xab-branch ((i i64) (ins list) (sc vec) (g vec) (w vec)) -> any
+  (let* ((st (xab-plain-cc sc)) (fl (lambda ((j i64) (s vec) (w vec)) -> vec (xab-flow j (xab-with-garb s (xab-cc-garb sc)) w))) (x64 (at g 3)) (op (car ins)) (l (xav-sd-br-lbl ins x64)) (tj (if (null l) -1 (xav-sd-tgt (at g 1) l)))
+         (z (and (not x64) (or (eq op 'cbz) (eq op 'cbnz)))) (tb (and (not x64) (or (eq op 'tbz) (eq op 'tbnz)))) (ctx (vec (at g 4) i x64)))
+    (cond
+      ((xav-sd-stop-p ins x64) (if (fx>= tj 0) (funcall fl tj st w) w))
+      ((and x64 (not (fx= (fxand (xab-cc-garb sc) (xab-flag-uses ins)) 0))) (cat (xav-sd-where ctx) "branch depends on the undefined upper half of a 32-bit C value"))
+      ((and z (xab-garb-p (xav-sd-get st (nth 1 ins)))) (cat (xav-sd-where ctx) "branch tests the undefined upper half of a 32-bit C value"))
+      ((and tb (xab-garb-p (xav-sd-get st (nth 1 ins))) (not (eq (xab-a64-out st ins) 'ok))) (cat (xav-sd-where ctx) "branch tests the undefined upper half of a 32-bit C value"))
+      (t
+       (let* ((ok (cond (z (cons (xav-sd-refine st (nth 1 ins) (if (eq op 'cbz) "e" "ne") 0) (xav-sd-refine st (nth 1 ins) (if (eq op 'cbz) "ne" "e") 0)))
+                        (tb (cons (xav-sd-tb-edge st ins t) (xav-sd-tb-edge st ins nil)))
+                        (t (cons (xav-sd-edge st (nth 1 ins) t) (xav-sd-edge st (nth 1 ins) nil)))))
+              (e (if (and (fx< tj 0) (not (equal l "rt_prim_oob"))) (let ((a (xab-arg-err st l t g ctx))) (if (null a) (xab-exit-err st l g ctx) a)) nil))
+              (w1 (if (or (null (car ok)) (fx< tj 0)) w (funcall fl tj (car ok) w))))
+         (cond ((stringp e) e) ((null (cdr ok)) w1) (t (xab-walk (fx+ i 1) (xab-with-garb (cdr ok) (xab-cc-garb sc)) nil g w1))))))))
+
+;; Run the worklist; returns nil or the first error.
+(def- xab-run ((g vec) (w vec)) -> any
+  (if (null (at w 2)) nil
+    (let* ((j (car (at w 2))) (r (xab-walk j (get (at w 0) j) t g (vec (at w 0) (at w 1) (cdr (at w 2)))))) (if (stringp r) r (xab-run g r)))))
+
+;; Entry state for parameter words `ws`: each `w` register or incoming stack slot has an undefined upper half.
+(def- xab-entry ((ws str) (i i64) (rs list) (x64 bool) (st vec)) -> vec
+  (cond
+    ((fx>= i (len ws)) st)
+    (t (let* ((w-p (fx= (byte ws i) 119)) (nr (if x64 6 8)) (c (fx+ (if x64 8 0) (fx* 8 (fx- i nr))))
+              (s1 (cond ((not w-p) st) ((pairp rs) (xav-sd-set-raw st (car rs) (xab-low 32))) (t (xav-sd-slots st (put (at st 1) c (xab-low 32)))))))
+         (xab-entry ws (fx+ i 1) (if (pairp rs) (cdr rs) nil) x64 s1)))))
+
+;; Integer entries of list `k` (1 `(params ...)`, 2 `(rets ...)`) named `nm` in the `tier2-v1` signature of dump entry `fe`, or -1
+;; when it has none. The hidden result address of an AArch64 C aggregate return travels in `x8`, so it is no parameter word.
+(def- xab-sig-ints ((fe any) (k i64) (nm str)) -> i64
+  (let* ((t2 (if (fx>= (xav-list-len fe) 7) (xav-t2-find-section (nth 6 fe)) nil)) (sig (if (and (pairp t2) (fx>= (xav-list-len t2) 2)) (nth 1 t2) nil))
+         (rs (if (and (pairp sig) (fx>= (xav-list-len sig) 3)) (nth k sig) nil)))
+    (if (not (and (pairp rs) (equal (str (car rs)) nm))) -1 (xav-list-fold (lambda ((n i64) r) -> i64 (if (equal (str r) "i64") (fx+ n 1) n))
+        (if (and (fx= k 1) (fx>= (xav-list-len sig) 4) (xav-t2-conv-has-p (nth 3 sig) "a64-sret")) -1 0) (cdr rs)))))
+;; Mask of the general registers that carry the integer results of dump entry `fe`: none for a `void` or FP result, and one when
+;; the entry has no signature.
+(def- xab-ret-regs ((fe any) (x64 bool)) -> i64
+  (let ((n (xab-sig-ints fe 2 "rets"))) (xab-first-args (if x64 (list 0 2 1 8) (xav-sd-a64-args)) (if (fx< n 0) 1 n) 0)))
+;; Audit one dump entry; nil or an error.
+(def- xab-fn ((fe any) (rows map) (ngs map) (x64 bool) (objm any)) -> any
+  (let* ((nm (nth 0 fe)) (row (get-or rows nm nil)) (ix (xav-sd-index (nth 4 fe) x64 0 (map) (map)))
+         (g (vec (car ix) (cdr ix) (map-len (car ix)) x64 nm rows ngs (if (null row) nil (cdr row)) (xab-ret-regs fe x64) (if (mapp objm) (vec (car (get-or objm nm (list nil)))) nil)))
+         (st (xab-entry (if (and (pairp row) (stringp (car row))) (car row) "") 0 (if x64 (xav-sd-x64-args) (xav-sd-a64-args)) x64 (let ((s (xav-sd-entry-st x64))) (if x64 (xab-with-unset s 31) s)))))
+    (cond
+      ((and (not (fx= (map-len rows) 0)) (or (null row) (not (stringp (car row))))) (cat nm ": function has no abi-table row"))
+      ((and (pairp row) (fx>= (xab-sig-ints fe 1 "params") 0) (not (fx= (xab-sig-ints fe 1 "params") (len (car row)))))
+       (cat nm ": abi-table lists " (str (len (car row))) " integer words, but the signature has " (str (xab-sig-ints fe 1 "params"))))
+      (t (xab-run g (vec (put (map) 0 st) (map) '(0)))))))
+;; Audit every function of `fents`.
+(def- xab-fns ((fents any) (rows map) (ngs map) (x64 bool) (objm any)) -> any
+  (cond
+    ((not (pairp fents)) nil)
+    ((not (xav-sd-fe-p (car fents))) (xab-fns (cdr fents) rows ngs x64 objm))
+    (t (let ((e (xab-fn (car fents) rows ngs x64 objm))) (if (null e) (xab-fns (cdr fents) rows ngs x64 objm) e)))))
+;; Audit dump core `core` with `(abi-table ...)` rows `rs` and allowlisted imports `exts`; `objm` maps each function of a Win64
+;; bridge to its stack objects, and is nil otherwise. Returns nil or an error, which is `rs` itself when `xab-split` found one. A dump
+;; without a 32-bit value needs no pass.
+(def xab-audit ((core any) (rs any) (exts any) (objm any)) -> any
+  (let* ((rk (xav-dump-root-isa-kind core)) (x64 (and (pairp rk) (equal (car rk) "x86-64"))) (rows (xab-rows rs (map))))
+    (cond
+      ((stringp rs) rs) ((stringp rows) rows)
+      ((or (null rk) (not (equal (cdr rk) "mir")) (not (fx>= (xav-list-len core) 5)) (not (xav-sd-plist-p (nth 4 core))))
+       (if (null rs) nil "abi-table is only valid on x86-64/AArch64 MIR dumps"))
+      ((null rs) nil)
+      (t (xab-fns (nth 4 core) rows
+           (if (mapp exts) (map-fold (lambda ((m map) k v) -> map (put m k (xav-ext-val-ngpr v))) (map) exts) (map)) x64 objm)))))

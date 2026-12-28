@@ -47,8 +47,8 @@
     (print "  --allow-syscall     With --strict-unpriv and a Linux/ELF64 *-none --target: verify raw syscall MIR in non-ISR Alien-S leaves")
     (print "  --allow-bounded-recursion With --strict-unpriv: permit certified closed bounded-recursion SCCs (1 <= N <= 64)")
     (print "  --max-stack-bytes <B>     With --strict-unpriv: whole-entry worst-case stack budget in bytes (default: 65536)")
-    (print "  --allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]][:bM[:pN]],...> With --strict-unpriv: allowlist external Typed Alien-S call-leaf targets")
-    (print "                      (:pN: arguments of :bM that are (ptr S), not a slice. Windows: SYM:win64:SLOTS:RET:DIGEST16, SLOTS i|s|d in order or - for none, RET i|s|d)")
+    (print "  --allow-extern-leaf <sym[:ngpr[:gpr|void|fp[:nfp]]][:bM[:pN]],...> With --strict-unpriv: allowlist external Typed Alien-S call-leaf targets")
+    (print "                      (:pN: arguments of :bM that are (ptr S), not a slice. Windows: SYM:win64:SLOTS:RET:DIGEST16, SLOTS i|s|d in order or - for none, RET i|s|d|v)")
     (print "  --trap-mode <inline|extern|sym:NAME>, --export-dll <sym[:data],...>  Windows policy: trap form and exact DLL exports")
     (print "  --allow-extern-object <sym:size:align[:mut][:linker],...> With --strict-unpriv: allowlist external objects / linker symbols")
     (print "  --allow-crc32       With --strict-unpriv: permit static HW CRC32C (SSE4.2 / ARMv8.1 CRC32) on freestanding Alien-S dumps")
@@ -58,7 +58,7 @@
     (print "  --tls-model <m>     TLS model of :tls statics (only local-exec is accepted)")
     (print "  --android-api <N>   Android API level of the verified object (:tls statics require 29 or newer)")
     (print "  --obj-file <path>   Also check the staged ELF64/Mach-O64 object against the verified sdata-table and MIR")
-    (print "  --sym-prefix <pfx>  With --obj-file: prefix the object adds to every leaf symbol")
+    (print "  --sym-prefix <pfx>  With --strict-unpriv --air-file: prefix of every emitted leaf symbol, whose final name may not be reserved")
     (print "  --fs-array-fuzz <seed>:<count>  Verify random struct-array MIR modules and run the accepted ones in a checked interpreter")
     (print "  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
     (print "  --ct-check <fn>:<i,j,...>")
@@ -361,7 +361,7 @@
           (or (not (get cfg "strict-unpriv")) (null (get cfg "air-file")) (get cfg "image") (get cfg "elf-mir")
               (get cfg "ct-all") (not (null (get cfg "ct-specs")))))
      (cons nil "--obj-file requires --strict-unpriv with standalone --air-file MIR verification"))
-    ((and (not (null (get cfg "sym-prefix"))) (null (get cfg "obj-file"))) (cons nil "--sym-prefix requires --obj-file"))
+    ((and (not (null (get cfg "sym-prefix"))) (or (not (get cfg "strict-unpriv")) (null (get cfg "air-file")))) (cons nil "--sym-prefix requires --strict-unpriv with --air-file"))
     ((and (get cfg "fs-target") (not (get cfg "strict-unpriv")))
      (cons nil (cat "freestanding --target " (str (get cfg "target-val")) " requires --strict-unpriv")))
     ((and (not (null (get cfg "minos"))) (not (xav-target-apple-a64-p (get cfg "target-val"))))
@@ -1482,7 +1482,7 @@
        (let* ((rmv-m (at ctx 1))
               (tgt (if (eq op 'bl) (xav-i1 ins) nil))
               (ret-m (if (and (stringp tgt) (mapp rmv-m) (has rmv-m tgt)) (get rmv-m tgt) 1))
-              (kill (fxand (fxor 262142 sk) (fxxor ret-m -1))))
+              (kill (fxand (fxor 262143 sk) (fxxor ret-m -1))))
          (fxor (fxand sd0 (fxxor ret-m -1)) (fxor kill 2147483648))))
       ((fx= sd0 0) 0)
       (is-call (fxand sd0 -2))
@@ -1646,6 +1646,11 @@
     (let ((n (fx+ (fx* 10 (fx- (at s 0) 48)) (fx- (at s 1) 48)))) (if (fx>= n 21) n nil))
     nil))
 
+;; `xav-sd-verify-form`, where a dump so malformed that a pass stops with an error is refused like any other bad dump.
+(def- xav-sd-verify-form-safe (form (rt-tbls list) req-arch (fs-target-p bool) (sdf vec)) -> (values bool str i64 i64 i64) (!try)
+  (let ((r (xa-try (lambda () (bind (ok msg af mf mi) (xav-sd-verify-form form rt-tbls req-arch fs-target-p sdf) (vec ok msg af mf mi))))))
+    (if (eq (at r 0) 'ok) (let ((v (at r 1))) (values (at v 0) (at v 1) (at v 2) (at v 3) (at v 4))) (values nil (cat "malformed dump: " (str (at r 1))) 0 0 0))))
+
 ;; Read, parse once, and verify an `--air-file` dump with optional explicit ISA / freestanding MIR-root binding.
 (def xav-verify-air-file-bound-rt ((air-path str) (rt-tbls list) req-arch (fs-target-p bool) (sdf vec))
   -> (values bool str i64 i64 i64) (!fs-ro !try)
@@ -1664,11 +1669,11 @@
                  (values nil (cat "unexpected top-level forms after the AIR dump in " air-path) 0 0 0))
                 (t (let ((op (if (fx>= (vec-len sdf) 8) (at sdf 7) nil)))
                      (if (not (stringp op))
-                       (xav-sd-verify-form (car forms) rt-tbls req-arch fs-target-p sdf)
+                       (xav-sd-verify-form-safe (car forms) rt-tbls req-arch fs-target-p sdf)
                        (let ((ob (xa-try (lambda () -> str (read-file op)))))
                          (if (not (and (vecp ob) (eq (at ob 0) 'ok)))
                            (values nil (cat "object read error in " op ": " (str (at ob 1))) 0 0 0)
-                           (xav-sd-verify-form (car forms) rt-tbls req-arch fs-target-p
+                           (xav-sd-verify-form-safe (car forms) rt-tbls req-arch fs-target-p
                              (put sdf 7 (at ob 1))))))))))))))))
 
 ;; Build a D-deep nested `(module mN ...)` form in O(1) stack for `xav-mod-names` regression testing.
@@ -1944,15 +1949,7 @@
         (xav-ext-leaf-sym-chars-p s (fx+ i 1) n) nil))))
 
 (def- xav-ext-leaf-sym-ok-p ((s str)) -> bool
-  (and (fx> (len s) 0) (xav-ext-leaf-sym-chars-p s 0 (len s))
-       (not (string-eq-at s 0 "rt_")) (not (string-eq-at s 0 "_"))
-       (not (string-eq-at s 0 "xa_")) (not (string-eq-at s 0 "m4b_"))
-       (not (string-eq-at s 0 "acr_")) (not (string-eq-at s 0 "xfn_"))
-       (not (string-eq-at s 0 "xfn:")) (not (string-eq-at s 0 "alien_"))
-       (not (string-eq-at s 0 "xbx_")) (not (string-eq-at s 0 "xjtbl_"))
-       (not (string-eq-at s 0 "xstr_")) (not (string-eq-at s 0 "xglb_"))
-       (not (string-eq-at s 0 "xpc_")) (not (string-eq-at s 0 "l_xa_"))
-       (not (equal s "main"))))
+  (and (fx> (len s) 0) (xav-ext-leaf-sym-chars-p s 0 (len s)) (not (xav-sdo-reserved-p s))))
 
 ;; Parse unsigned decimal integer in `[0, mx]` from `s[i..n)`, returning `-1` on invalid digit or out-of-range.
 (def- xav-ext-leaf-parse-uint ((s str) (i i64) (n i64) (acc i64) (mx i64)) -> i64
@@ -1974,7 +1971,7 @@
         ((not (string-eq-at tok i k)) (cons tok 0))
         (t (cons (sub tok 0 i) (if (fx= (fx+ i 2) (len tok)) -1 (xav-ext-leaf-parse-uint tok (fx+ i 2) (len tok) 0 65535))))))
 
-;; Parse one `sym[:ngpr[:gpr|fp|f32|f64[:nfp]]][:bM[:pN]]` or `sym:win64:SLOTS:RET:DIGEST` entry into `m`. A digest may start with `b`.
+;; Parse one `sym[:ngpr[:gpr|void|fp|f32|f64[:nfp]]][:bM[:pN]]` or `sym:win64:SLOTS:RET:DIGEST` entry into `m`. A digest may start with `b`.
 (def- xav-ext-leaf-add-one ((tok0 str) (m map)) -> (pair bool any)
   (let* ((w (xaw-import-tok-p tok0)) (sp (if w (cons tok0 0) (xav-ext-leaf-split-mask tok0 ":p" (fx- (len tok0) 1)))) (sb (if w sp (xav-ext-leaf-split-mask (car sp) ":b" (fx- (len (car sp)) 1))))
          (tok (car sb)) (bm (if (xav-ext-mask-ok-p (cdr sb) (cdr sp)) (cdr sb) -1)) (n (len tok)) (col (xav-ext-leaf-find-byte tok 0 n 58)))
@@ -1991,7 +1988,7 @@
               (col3 (if (fx< col2 0) -1 (xav-ext-leaf-find-byte tok (fx+ col2 1) n 58)))
               (ns (sub tok (fx+ col 1) (if (fx< col2 0) n col2)))
               (rs (if (fx< col2 0) "" (sub tok (fx+ col2 1) (if (fx< col3 0) n col3))))
-              (r-ok (or (fx< col2 0) (equal rs "gpr") (equal rs "fp") (equal rs "f32") (equal rs "f64")))
+              (r-ok (or (fx< col2 0) (equal rs "gpr") (equal rs "void") (equal rs "fp") (equal rs "f32") (equal rs "f64")))
               (fp-p (or (equal rs "fp") (equal rs "f32") (equal rs "f64")))
               (fs (if (fx< col3 0) "" (sub tok (fx+ col3 1) n)))
               (nf (cond ((fx< col3 0) -1) ((fx= (len fs) 0) -2) (t (xav-ext-leaf-parse-uint fs 0 (len fs) 0 8)))))
@@ -2002,7 +1999,7 @@
                ((fx< ng 0) (cons nil (cat "invalid --allow-extern-leaf GPR count (expected 0..16): " tok)))
                ((fx= nf -2) (cons nil (cat "invalid --allow-extern-leaf entry: " tok)))
                ((and (fx>= col3 0) (fx< nf 0)) (cons nil (cat "invalid --allow-extern-leaf FP count (expected 0..8): " tok)))
-               (t (let ((pv (xav-ext-val-pack-p (xav-ext-val-pack-b ng fp-p nf bm) (cdr sp))))
+               (t (let ((pv (xav-ext-val-pack-v (xav-ext-val-pack-p (xav-ext-val-pack-b ng fp-p nf bm) (cdr sp)) (equal rs "void"))))
                     (if (and (has m sym) (not (equal (get m sym) pv))) (cons nil (cat "conflicting --allow-extern-leaf spec for: " sym)) (cons t (put m sym pv))))))))))
       ((not (xav-ext-leaf-sym-ok-p tok)) (cons nil (cat "invalid or reserved --allow-extern-leaf symbol: " tok)))
       (t (let ((pv (xav-ext-val-pack-p (xav-ext-val-pack-b -1 nil -1 bm) (cdr sp))))
@@ -2555,13 +2552,13 @@
         (cat fn-name "@" (str idx) ": call-clobbered XMM register xmm"
              (str (xav-first-bit-loop hit 0)) " passed to " tgt)))))
 
-;; Return `1` (FP in `xmm0`), `0` (GPR in `rax`), or `-1` (unknown/v1 local) for `nm` inside a raw `x64-alien-s` dump.
+;; Return `5` (`void`), `1` (FP in `xmm0`), `0` (GPR in `rax`), or `-1` (unknown/v1 local) for `nm` inside a raw `x64-alien-s` dump.
 (def xav-rt-raw-s-ret-cls ((rt-tbls any) (nm any)) -> i64
   (if (or (not (stringp nm)) (not (xav-rt-raw-s-p rt-tbls)))
     -1
     (let ((em (xav-rt-ext-leaves rt-tbls)))
       (if (and (mapp em) (has em nm))
-        (if (xav-ext-val-fp-ret-p (get em nm)) 1 0)
+        (cond ((xav-ext-val-void-p (get em nm)) 5) ((xav-ext-val-fp-ret-p (get em nm)) 1) (t 0))
         (let ((ss (xav-rt-tbl rt-tbls 27 nil)))
           (if (and (vecp ss) (fx> (vec-len ss) 5) (mapp (at ss 5)) (has (at ss 5) nm))
             (get (at ss 5) nm)
@@ -2610,7 +2607,7 @@
            (nx (fxor (fxand old (fxand (fxxor xclr 65535) 65535)) xset)))
       (if (fx= nx 0) (if (has fpm 53) (del fpm 53) fpm) (put fpm 53 nx)))))
 
-;; Clobber masks `(values gset gclr xset xclr)` for a non-IPRA direct call to `tgt` inside raw `x64-alien-s` (`rc 0..4`).
+;; Clobber masks `(values gset gclr xset xclr)` for a non-IPRA direct call to `tgt` inside raw `x64-alien-s` (`rc 0..5`).
 (def xav-amir-raw-s-call-clob ((tgt any) (rt-tbls any)) -> (values i64 i64 i64 i64)
   (let ((rc (xav-rt-raw-s-ret-cls rt-tbls tgt))
         (em (xav-rt-ext-leaves rt-tbls)))
@@ -2618,7 +2615,7 @@
       ((fx= rc 1) (values 4039 0 65534 1))
       ((fx= rc 2) (values 4034 5 65535 0))
       ((fx= rc 3) (values 4039 0 65532 3))
-      ((fx= rc 4) (values 4038 1 65534 1))
+      ((fx= rc 4) (values 4038 1 65534 1)) ((fx= rc 5) (values 4039 0 65535 0))
       ((or (fx= rc 0) (and (mapp em) (xav-tsan-ret-p tgt))) (values 4038 1 65535 0))
       ((and (mapp em) (fx> (map-len em) 0)) (values 4039 0 65535 0))
       (t (values 4038 1 0 0)))))
@@ -2631,7 +2628,7 @@
          (raw-s (xav-rt-raw-s-p rt-tbls))
          (rc (if raw-s (xav-rt-raw-s-ret-cls rt-tbls fn-name) -1)))
     (cond
-      ((and (not raw-s) (xav-str-ends-with-p fn-name "$f64")) "")
+      ((or (fx= rc 5) (and (not raw-s) (xav-str-ends-with-p fn-name "$f64"))) "")
       ((fx= rc 1)
        (if (and (fx> (map-len fpm) 0) (not (fx= (fxand (get-or fpm 53 0) 1) 0)))
          (cat fn-name "@" (str idx) ": return of call-clobbered XMM register xmm0")
@@ -2659,7 +2656,7 @@
     ""
     (let ((c1 (xav-rt-raw-s-ret-cls rt-tbls fn-name))
           (c2 (xav-rt-raw-s-ret-cls rt-tbls tgt)))
-      (if (or (fx= c1 c2)
+      (if (or (fx= c1 c2) (fx= c1 5)
               (and (fx= c1 0) (or (fx= c2 2) (fx= c2 4)))
               (and (fx= c1 1) (or (fx= c2 3) (fx= c2 4))))
         ""

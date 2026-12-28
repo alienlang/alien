@@ -61,7 +61,7 @@
     (let* ((e (car exts)) (r (nth 4 e)))
       (xa-w64-sig-exts (cdr exts)
         (put m (nth 1 e) (list '(fs-stack) (xa-w64-kind-reps (nth 2 e) nil)
-                           (list (if (or (eq r 'f32) (eq r 'f64)) (symbol-to-string r) "i64"))))))))
+                           (cond ((eq r 'void) nil) ((or (eq r 'f32) (eq r 'f64)) (list (symbol-to-string r))) (t '("i64")))))))))
 
 ;; Reject a public leaf (`def`) that returns `(values ...)`: the two-word register convention is private to the module.
 (def xa-w64-chk-leaves (leaves)

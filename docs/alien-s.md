@@ -93,6 +93,20 @@ Typed Alien-S intentionally keeps its type universe minimal so every value maps 
 - **Default scalar type (`i64`):**
   - Unboxed 64-bit two's-complement integer (wrapping arithmetic, no BigInt promotion); by default all local variables, intermediate expressions, and return values are `i64` (with `u64` parameter/local annotations for explicit unsigned intent).
   - Integer literals must fit within signed 64-bit range (`-2^63 .. 2^63 - 1`, or full unsigned 64-bit `0x...` hex literals).
+- **32-bit integers (`i32`, `u32`) and `void`:**
+  - `i32` and `u32` are valid parameter and return types of any leaf and any `extern-leaf`, exported or not. They match
+    C's `int32_t` and `uint32_t`. Inside a leaf the value is an ordinary 64-bit integer.
+  - The C ABIs leave the upper 32 bits of such a register or stack slot undefined, so a leaf extends each parameter on
+    entry and extends its result before `ret`, and a caller extends the result of an `extern-leaf`. The compiler drops an
+    extension that nothing needs.
+  - `(return e)` wraps `e` to 32 bits, as a C cast does. A `call-leaf` argument must fit: a literal out of range is a
+    compile error, and any other value traps.
+  - Wasm32 passes these values as a native `i32`. Apple arm64 packs `i32` and `u32` arguments past the eighth integer
+    register 4 bytes apart, and the compiler follows that layout. An `f32` or `f64` argument between two of them travels
+    in a register and takes no stack space.
+  - `-> void` declares a leaf without a result. It ends with `(return)` or by reaching its last statement, and a
+    `call-leaf` to it is a statement, never a value. The leaf clears `rax` or `x0` before it returns, so no stack or
+    static address leaves in that register.
 - **Opt-in unboxed FP and portable `v128` SIMD (`--allow-fp-simd`, non-ISR leaves only):**
   - Enables unboxed `f32`/`f64` scalar parameters, locals, and returns (up to 8 FP params), `(slice f32|f64 [mut])` and `(ptr f32|f64 [mut])`, and portable 128-bit `v128`/`f32x4`/`f64x2`/`u8x16`/`i16x8`/`i32x4`/`i64x2` SIMD locals across x86-64 (SSE/SSE2/SSSE3), AArch64 (ARMv8 NEON), and `wasm32-none` (SIMD128), plus guarded 256-bit `v256` locals on x86-64 (AVX2 + FMA3 + F16C) and scalar `f16`/`bf16` conversions; see the opt-in `--allow-fp-simd` specification under [Freestanding Bare-Metal Targets & Direct Lean 4 Extraction](#freestanding-bare-metal-targets--direct-lean-4-extraction). On x86-64 ELF targets it also enables 512-bit [`v512` SIMD](#x86-64-v512-simd-avx-512-vnni-and-bf16).
 - **Borrowed byte slices (`(slice u8)` and `(slice u8 mut)`):**
@@ -289,7 +303,8 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
     explicit external link symbol `"link_sym"` (preserving exact ASCII case, e.g., when the defining module
     was compiled with `--sym-prefix`).
   - Uses the exact same type/ABI/mutability/alias rules as local `def` leaves (`<= 16` flattened GPR parameter
-    words, `<= 8` FP parameter registers (Windows x64: `<= 16` positions in all), `i64`/`u64`/`f32`/`f64`, `(slice u8|f32|f64 [mut])`,
+    words, `<= 8` FP parameter registers (Windows x64: `<= 16` positions in all),
+    `i64`/`u64`/`i32`/`u32`/`usize`/`isize`/`c-ptr`/`f32`/`f64`, `(slice u8|f32|f64 [mut])`,
     `(ptr u8|u16|u32|u64|i64|f32|f64 [mut])`, and `--allow-fp-simd` gating).
   - Emits standard relocatable external symbol references (`R_X86_64_PLT32` on ELF64 x86-64, `R_AARCH64_CALL26`
     on ELF64 AArch64, and `ARM64_RELOC_BRANCH26` with `_`-prefixed `N_UNDF|N_EXT` symbols on Apple Mach-O64)
@@ -303,11 +318,11 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
     never shadows `emit_sym` in `gdb`/`llvm-symbolizer`/`llvm-objdump` or `.dynsym` while linking cleanly
     across GNU `ld.bfd`, `gold`, and `lld` in static, `-fPIE -pie`, and `-shared -Wl,-z,defs` modes; `N_PEXT`
     `N_ALT_ENTRY` on Mach-O64). Every importing module referencing an `extern-leaf` emits a linker-enforced
-    dependency on that exact companion (on AArch64, a per-calling-leaf unreachable `brk #0` + `b` stub
-    carrying `R_AARCH64_JUMP26` on ELF64 or `ARM64_RELOC_BRANCH26` on Mach-O64, which enforces mismatches
-    under both GNU `ld.bfd`/`gold` and `lld` including LLD 18 and `ld64.lld -dead_strip`; on x86-64 ELF64,
-    `R_X86_64_NONE` with zero extra `.text` bytes, which enforces mismatches under GNU `ld.bfd` while
-    LLD 18 discards `R_X86_64_NONE` -- x86-64 LLD enforcement is tracked as a follow-up).
+    dependency on that exact companion: each calling leaf ends in an unreachable trap followed by a branch to every
+    companion it needs (`brk #0` + `b` with `R_AARCH64_JUMP26` or `ARM64_RELOC_BRANCH26`, `ud2` + `jmp` with
+    `R_X86_64_PLT32`). On x86-64 that costs 2 bytes per calling leaf plus 5 per companion. Unlike an `R_*_NONE`
+    relocation, which LLD 18 discards, a branch holds under GNU `ld.bfd`/`gold`, `lld` and
+    `ld64.lld -dead_strip`. No Alien-S object contains an `R_*_NONE` relocation, and the verifier rejects one that does.
     Mismatched declarations (such as `(slice u8 mut)` vs `(slice f32 mut)`) or definers compiled without
     `--emit-leaf-sigs` fail closed at link time with an undefined `xa_leafsig_*` reference across executables,
     `-fPIE -pie`, `ar` static archives, Android NDK, and Mach-O `-dylib` on the enforcing linkers above;
@@ -322,20 +337,35 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
     [AVX-512 contract](#x86-64-v512-simd-avx-512-vnni-and-bf16), forbids `(attrs isr)` leaves
     from calling external leaves, requires strict C/linker identifiers `[A-Za-z][A-Za-z0-9_]*`, rejects
     reserved namespaces (`rt_`, `_`, `xa_`, `m4b_`, `acr_`, `xfn_`, `xfn:`, `alien_`, `xbx_`, `xjtbl_`,
-    `xstr_`, `xglb_`, `xpc_`, `l_xa_`, `main`) plus post-`--sym-prefix` `xa_leafsig_` collisions and
+    `xstr_`, `xglb_`, `xpc_`, `l_xa_`, `main`) and
     local-leaf/`.rodata`/`--trap-mode` collisions, and fails closed on `--out-elf`, `--out-bin`,
-    `wasm32-none`, hosted `wasm32`, and direct `--lean --alien-s` extraction.
+    hosted `wasm32`, and direct `--lean --alien-s` extraction.
+  - **Wasm32 host imports:** on `wasm32-none`, `(extern-leaf name ["field"] (params...) -> ret :module "mod")` declares a
+    function that the host supplies as `mod.field`, with any module name rather than only `env`. `:module` is required
+    there and rejected on every other target. Two modules may export the same `field`. In the object, the symbol of an
+    import is `mod.field`, so `wasm-ld` keeps them apart. A module may combine host imports with statics. Under
+    `--verify-ir`, list each import that the object uses in `--allow-wasm-import`, as in
+    `--allow-wasm-import 'touch.now:i32->f64,touch.host.log:i32,i32->'`. A second `--allow-wasm-import` adds to the list.
+    The field name starts after the last dot. The verifier compares module and name separately, so this entry never admits
+    a field `host.log` of module `touch`. It also refuses a host import whose symbol is not `mod.field`, and an object with
+    two global symbols of one name.
+  - **Reserved symbols:** no leaf may define a symbol in the namespaces listed above for imports, and what counts is the
+    final name. So `(def t_gc_run ...)` compiles, but not with `--sym-prefix r`, which would make it `rt_gc_run`. The only
+    exceptions are `alien_ml_NAME` and `rt_dw_NAME` through `link-name`. `alien-ir-verify` applies the same rule to the dump
+    (with `--sym-prefix`) and to every global definition of the object. A Windows dump holds the final names but not where
+    they come from, so there the verifier refuses a public name that ends with the leaf's own name: for `alien_ml_add`, call
+    the leaf something other than `add`.
   - **Static storage next to `extern-leaf`:** on ELF64 and Mach-O64 targets a leaf may read and write the module's statics
     (`static-buf`, `static-data`, `static-i64` and the narrower words) before and after it calls an `extern-leaf`, and
     `--emit-leaf-sigs` works as well. A static may be passed to the external leaf only as a slice, through a `:borrowed` slice
     parameter. Windows COFF targets still reject a module that has both.
   - **Tier-B opt-in trust boundary (`--verify-ir` + `--allow-extern-leaf`):** Under `--verify-ir`,
     `build/alien` NEVER auto-approves `(extern-leaf ...)` declarations from the source file. The integrator
-    must explicitly pass `--allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]][:bM],...>` (every allowlisted symbol is
+    must explicitly pass `--allow-extern-leaf <sym[:ngpr[:gpr|void|fp[:nfp]]][:bM],...>` (every allowlisted symbol is
     part of the TCB). Bit `i` of `:bM` lets GPR argument `i` be `:borrowed`, a slice or a `(ptr S)`; without it, none may. `build/alien` reads `--file` once into an immutable private snapshot (zero TOCTOU
     re-read), cross-checks every source `(extern-leaf ...)` against the caller's allowlist (failing closed on
     any unauthorized symbol, GPR/FP count mismatch, return-class mismatch, or malformed/empty/over-budget
-    `--quoted-def`), and forwards exact `sym:ngpr:gpr|fp:nfp[:bM[:pN]]` specs to `alien-ir-verify --strict-unpriv` (`:pN` marks the `:borrowed` arguments that are a
+    `--quoted-def`), and forwards exact `sym:ngpr:gpr|void|fp:nfp[:bM[:pN]]` specs to `alien-ir-verify --strict-unpriv` (`:pN` marks the `:borrowed` arguments that are a
     one-word `(ptr S)`, which has no length in the next argument), which
     enforces raw-only Alien-S gating, exact Tier-2 stack-argument slots, 16-byte framed/unframed SP alignment,
     GPR + XMM caller-saved liveness (including implicit FP call/tail-jmp args) and return-register class
@@ -356,8 +386,11 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
   verifies separate compilation, linking (`ld`/`clang`/`ar`/`ld.lld`/`ld64.lld`), native x86-64 and
   `qemu-aarch64` execution, ELF64/Mach-O64 relocations and link-time ABI signature enforcement,
   `--hidden`/`--sym-prefix`/`--emit-header`/`--verify-ir`/`--allow-extern-leaf`, fail-closed
-  `wasm32-none` rejection, Win64 importer companions (plus hosted Win64 COFF `extern-c` regression), and exhaustive
-  fail-closed compile-time and IR-verifier negatives.
+  `wasm32-none` rejection without `:module`, Win64 importer companions (plus hosted Win64 COFF `extern-c` regression), and
+  exhaustive fail-closed compile-time and IR-verifier negatives.
+  [`tests/multi_target/alien_s/als_s3_1b_interop_test.aln`](../tests/multi_target/alien_s/als_s3_1b_interop_test.aln)
+  covers `void`, `i32`, `u32`, Wasm32 host imports and `static-addr`. It runs them live on
+  x86-64, under `qemu-aarch64` (with Apple's stack layout too) and under Node, and cross-links an iOS archive.
 
 ```lisp
 ;; Fixed 32-byte capability slot and bounds-check-elided lookup using sar-scaled entry count.
@@ -552,6 +585,10 @@ and `const-bytes`.
   symbol as a zero-addend value read and rejects direct, stack/register, local-variable, global, and call-propagated
   memory-access bases derived from it (memory-stored allocator metadata is not tracked through linear memory);
   `--verify-ir` on `wasm32-none` passes `--allow-static-mut` / `--allow-wasm-grow` through to that object audit.
+- `(static-addr name)` returns the linear-memory address of a `static-buf`, `static-data` or static word, so that the host
+  can read or fill it through the exported memory. Like every static it needs `--allow-static-mut`, in the compiler and in
+  `alien-ir-verify`. `:atomic` statics and every other target reject it: on native targets a static address may not leave
+  the code whose accesses the verifier bounds.
 - `(wasm-memory-size)` emits `memory.size 0` (zero-extended pages).
 - `(wasm-memory-grow pages)` requires `--allow-wasm-grow`, traps unless `0 <= pages <= 65535`, emits
   `memory.grow 0`, and sign-extends the result so a failed grow returns `-1`. Without the flag `wasm32-none` keeps
@@ -930,6 +967,13 @@ Every unprivileged Typed Alien-S systems module is checked mechanically by `buil
   runtime/FFI/capability calls (external `extern-leaf` calls fail closed unless explicitly authorized via
   `--allow-extern-leaf`, and every allowlisted symbol is part of the TCB).
 - Fail-closed rejection of privileged ISA opcodes (`in`/`out`, `rdmsr`/`wrmsr`, `hlt`, AArch64 system instructions) in unprivileged dumps.
+- Defined bits of 32-bit C values. A module that uses `i32` or `u32` ends its dump with `(abi-table ("fn" "WORDS" RET) ...)`,
+  which marks each such argument word `w`. Nothing may depend on the undefined upper half of a marked argument or of an
+  external 32-bit result. No call may pass one, in a register or on the stack, and no FP/SIMD register may load one. On
+  x86-64, no condition may read a CPU flag computed from one until an instruction that is known to set that flag does. Every
+  `ret` must hold a value extended as `RET` says, or a fully defined one for any other integer result. The table comes from the compiler, so
+  the audit checks the code against it but not the table against the source. `--verify-elf-mir` runs the same audit. The
+  check is conservative: rare arithmetic whose range only the optimizer can prove is rejected.
 - Frame, callee-saved register, and jump-table bounds discipline across both x86-64 and AArch64 (tested against 1,058 x86-64 and 874 AArch64 negative exploit fixtures in `alien-ir-verify --self-test`).
 - For freestanding linked KVM/bare-metal images, build drivers additionally audit final linked `.alien.leaves` bytes against expected symbol maps, zero indirect calls, zero constant-pool leaks, and zero unexpected SIMD/FP opcodes.
 
@@ -1307,8 +1351,8 @@ build/alien --alien-s --target x86-64-windows -O2 --verify-ir --allow-fp-simd \
   statics. Nothing is exported by default. COFF has no hidden visibility, so `--hidden` is an error.
 - **Imports:** the linker rejects an `extern-leaf` whose owner has another signature or was built without
   `--emit-leaf-sigs`. Under `--verify-ir`, list each import as `NAME:win64:SLOTS:RET:DIGEST`: one letter per argument
-  position (`i` integer or pointer, `s` `f32`, `d` `f64`, or a single `-` for no arguments), one return letter (`i`, `s` or
-  `d`), and the 16-digit digest that ends the import's `xa_leafsig_` name.
+  position (`i` integer or pointer, `s` `f32`, `d` `f64`, or a single `-` for no arguments), one return letter (`i`, `s`,
+  `d`, or `v` for `void`), and the 16-digit digest that ends the import's `xa_leafsig_` name.
 - **Verification:** `alien-ir-verify` checks the register, stack, probe and unwind rules on the final instructions. It then
   encodes every instruction again from its own table and requires the object's code to match byte for byte, along with its
   sections, symbols, relocations, sizes, exports and imports. The initial values of tables and static data are not
@@ -1346,8 +1390,8 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
   static atomics, Local-Exec `:tls` on hosted ELF64 Linux/Android, Wasm32 `wasm-heap-base` /
   `wasm-memory-size` / opt-in `wasm-memory-grow`, and `alien-ir-verify --strict-unpriv --allow-static-mut --air-file <mir> --obj-file <staged.o>` (see
   [Module-Level Static Storage](#module-level-static-storage-tls-and-wasm32-linear-memory)).
-- **Supported in `--alien-s`:** `i64`/`u64`/`usize`/`isize`/`c-ptr` leaves (`i32`/`u32` in `(values T0 T1)` /
-  `let-mv` / `struct-layout`), 7..16 flattened ABI words, checked `(slice u8 [mut])` and `(ptr T [mut])`,
+- **Supported in `--alien-s`:** `i64`/`u64`/`i32`/`u32`/`usize`/`isize`/`c-ptr` and `void` leaves,
+  7..16 flattened ABI words, checked `(slice u8 [mut])` and `(ptr T [mut])`,
   `(slice-null? s)`, overlap-safe GPR-only byte-slice bulk ops (`slice-memcpy!`, `slice-memmove!`,
   `slice-memset!`, `slice-memcmp`), stack-allocated `local-buf`, `.rodata` constant tables / `const-bytes` /
   NUL-terminated `(const-cstr name "lit")` (ungated pure read-only data up to 65,535 bytes + trailing NUL;
@@ -1370,7 +1414,7 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
   and direct `alien-lean --alien-s` Lean 4 extraction.
 - **Opt-in host C-ABI data imports and exact-case exports (`--allow-extern-c`, Wave S3-1c-pre; native `--out-obj` on ELF64 x86-64/AArch64, Mach-O64 AArch64, and Win64 COFF; off by default, rejected with `--verify-ir`, `--out-elf`, `--out-bin`, `wasm32-none`, `(attrs isr)`, and `--lean`):**
   - `(extern-data local-name ["link_sym"])` + `(extern-addr local-name) -> i64`: PIC external data symbol address loads (`R_X86_64_GOTPCREL` on ELF64 x86-64, `R_AARCH64_ADR_GOT_PAGE` + `R_AARCH64_LD64_GOT_LO12_NC` on ELF64 AArch64, `ARM64_RELOC_GOT_LOAD_PAGE21` + `ARM64_RELOC_GOT_LOAD_PAGEOFF12` on Mach-O64 arm64, and RIP-relative `IMAGE_REL_AMD64_REL32` on Win64 COFF; on Win64 COFF, `"__imp_sym"` yields the address of the IAT import slot, requiring one extra load to dereference the imported symbol address). Works in both stateless (including zero-`.rodata` modules) and `--allow-static-mut` modules and fails closed on symbol collisions with raw/emitted leaves, statics, pointer tables, extern objects, and `extern-leaf` companions.
-  - `(attrs (link-name "ExactCaseSym"))` on exported non-ISR `def` leaves: overrides the emitted C/linker symbol name (validating `[A-Za-z_][A-Za-z0-9_]*`, rejecting `_start`, `main`, reserved runtime/internal prefixes, `def-`, `(attrs isr)`, and raw/emitted symbol collisions; works with `--export-dll`, and with `--emit-header` when the chosen name also satisfies `--emit-header`'s non-reserved C/C++ identifier rules, so leading-underscore names like `_Foo` are valid for `--out-obj` only).
+  - `(attrs (link-name "ExactCaseSym"))` on exported non-ISR `def` leaves: overrides the emitted C/linker symbol name (validating `[A-Za-z][A-Za-z0-9_]*`, rejecting `main` and the reserved runtime/internal prefixes other than `alien_ml_NAME` and `rt_dw_NAME`, the public names of the ML and data warehouse libraries, `def-`, `(attrs isr)`, and raw/emitted symbol collisions; works with `--export-dll`, and with `--emit-header` when the chosen name also satisfies `--emit-header`'s non-reserved C/C++ identifier rules; a leading underscore is reserved).
   - Verified across ELF64 (live x86-64 `dlopen(RTLD_NOW)` + AArch64), Mach-O64 (`darwin`/`ios`/`none`), and Win64 COFF in [`tests/multi_target/freestanding/alien_s_extern_data_test.aln`](../tests/multi_target/freestanding/alien_s_extern_data_test.aln).
 - **Struct array fields, `:align`, relocated pointer tables, and external objects (Wave S3-8a):**
   - `struct-layout` supports fixed-size array fields `(field (array T N))` (`1 <= N <= 16777216`, rejecting
@@ -1418,7 +1462,7 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
 - **Not yet supported in `--alien-s`:**
   - External C/host function declarations and indirect function-pointer calls (`extern-fn` / `call-indirect`) inside Typed Alien-S modules.
   - The address of a leaf as a callback (`leaf-addr`) for `pthread_create`, `sigaction`, or `rt_sigaction`.
-  - A slice from an integer address (`mmap` result, `argv` string), and the integer address of a slice or `static-buf` as a system-call argument. A C caller must supply both.
+  - A slice from an integer address (`mmap` result, `argv` string), and the integer address of a slice or, on native targets, of a `static-buf` as a system-call argument. A C caller must supply both.
   - An exported `main`, and CPUID on hosted targets (`x64-cpuid` needs `--allow-priv-isa`, which only `x86-64-none` accepts).
   - A bare loader or EL0 entry point. The compiler rejects `(def _start ...)` as a reserved leaf name, rejects
     `--sym-prefix _`, and has no relocatable `_start` entry form, no symbol-alias, stackless, or interior-label
@@ -1432,9 +1476,7 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
     - Freestanding footprint fixture: the audit pins exact entry bytes, a sized `FUNC` `_start`, `afs_complete` at the
       last instruction inside `_start`, 6 baseline or 7 probe globals, and probe text of 27 B on x86-64 or 32 B on
       AArch64. A GNU linker alias for a compiler leaf gives a zero-size `_start` plus the leaf's own global, and the
-      audit rejects it with `wrong symbol range for _start`. `extern-leaf` cannot name the separately verified
-      `xfn_footprint_probe` (the `xfn_` namespace is reserved), and the compiler rejects static storage combined with
-      `extern-leaf`, so one leaf cannot call that probe and store into `afs_result` either.
+      audit rejects it with `wrong symbol range for _start`.
     - Merging the probe, `afs_result`, and startup into one module would lose the separate probe byte provenance the
       fixture exists to check. It also misses the footprint anyway. At `-Os --section .text.start --verify-ir`, with
       `alien-ir-verify --strict-unpriv` passing, startup in one measured example takes 32 B instead of 22 B on

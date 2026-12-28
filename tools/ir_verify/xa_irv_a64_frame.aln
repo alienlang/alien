@@ -762,7 +762,7 @@
 ;; Advance the AArch64 call-clobbered-dead GPR mask (state slot 33, `cd-m`, mirroring x86-64 slot 13; bit 31 is a
 ;; sticky marker that some `eslots` word holds a bit-8 `cd-m` spill): on `bl`/`blr`, EVERY caller-saved `x0..x15` is
 ;; marked dead unless overwritten by a guaranteed return lane (`x0`, except void `rt_arena_enter`/`rt_arena_unwind_to`,
-;; plus AIR-L bound and `ret`-verified `raw-mv` GPR return lanes `rmv-m`), while callee-saved `cd-m` bits and bit 31 survive.
+;; plus the verified GPR return lanes `rmv-m` of `raw-mv` and raw Alien-S `void` (0) callees), while callee-saved `cd-m` bits and bit 31 survive.
 (def xav-a64-step-cd ((ins list) (st vec) (wmask i64) (rmv-m xai-str-int-map)) -> i64
   (let ((op (car ins))
         (cd0 (at st 33)))
@@ -893,10 +893,10 @@
            (t ""))))
       (else ""))))
 
-;; Result and multi-value publication check at a function exit `what` (`ret-m` is the function's verified GPR return lane
-;; mask, 1 for single-value or `(1 << K) - 1` for bound AIR-L `raw-mv`): non-`ret` exits reject any active MV publication;
-;; `ret` rejects `mv-bad-pub` and checks every returned lane (`x0`, published MV lanes, forwarded overwritten lanes
-;; `fwd-chk`, and `raw-mv` lanes) holds neither a tracked pointer nor a call-clobbered dead register (`cd-m`).
+;; Result and multi-value check at a function exit `what`. `ret-m` is the verified GPR return lane mask: 0 for a raw Alien-S `void`
+;; leaf, 1 for one value, `(1 << K) - 1` for `raw-mv`. Exits other than `ret` reject any active MV publication. `ret` rejects
+;; `mv-bad-pub`, and no returned lane (`x0`, published or forwarded MV lanes, `raw-mv` lanes) may hold a tracked pointer or a
+;; call-clobbered dead register (`cd-m`). A `void` leaf returns no lane, but may not leave a tracked pointer in `x0` either.
 (def xav-a64-exit-ptr-err ((st vec) (what str) (ret-m i64)) -> str
   (if (not (equal what "ret"))
     (if (fx= (fxand (at st 20) 98336) 0) "" (cat what " after unchecked multi-value marker [x28 + 224] publication"))
@@ -907,8 +907,8 @@
            (pub-m (cond ((not pub-p) 0) ((and (fx>= k 1) (fx<= k 8)) (fx- (xav-bit k) 1)) (t 255)))
            (fwd-m (if (not (fx= (fxand fl 65536) 0)) (fxand (fxshr fl 17) 255) 0))
            (mv-m (fxor pub-m fwd-m))
-           (chk-m (fxor (fxor 1 (fxand ret-m 255)) mv-m))
-           (pm (fxand chk-m (xav-a64-all-ptr-mask st)))
+           (chk-m (fxor (if (fx= ret-m 0) 0 (fxor 1 (fxand ret-m 255))) mv-m))
+           (pm (fxand (if (fx= ret-m 0) (fxor (fxand chk-m 254) 1) chk-m) (xav-a64-all-ptr-mask st)))
            (cm (fxand chk-m (at st 33))))
       (cond
         ((not (fx= pm 0)) (cat what " returns a frame/stack/TC pointer in x" (str (xav-first-bit-loop pm 0))))

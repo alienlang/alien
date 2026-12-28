@@ -535,7 +535,7 @@
     (cond
       ((not (or (equal (at a 0) "") (xas-lax-p e))) (xas-bad w (at a 0)))
       (t (let* ((tn (if (or (fx> (at a 1) 0) (and (not (null lo)) (fx> (xas-range-taint (at st 1) lo 1099511627776) 0))) 1 0))
-                (s1 (xas-clob-regs (xad-slots st (xas-ext-slots (xas-ext-own-args st n0 x64 so) sp lo)) i 0 (xas-csave x64) tn (and (fx>= n0 0) (not (xav-ext-val-fp-ret-p ev))) (if (or (not (null lo)) (xad-flag-p st 4096)) "frame-ret" ""))) (s2 (xad-flag s1 (if (fx= tn 0) 64 65))))
+                (s1 (xas-clob-regs (xad-slots st (xas-ext-slots (xas-ext-own-args st n0 x64 so) sp lo)) i 0 (xas-csave x64) tn (and (fx>= n0 0) (not (xav-ext-val-fp-ret-p ev)) (not (xav-ext-val-void-p ev))) (if (or (not (null lo)) (xad-flag-p st 4096)) "frame-ret" ""))) (s2 (xad-flag s1 (if (fx= tn 0) 64 65))))
            ;; The leaf may return a frame address it was given or store it anywhere, and may write above it into a caller's frame. In
            ;; a caller whose frame address got out earlier, it may write any slot (effect 64).
            (xas-ok (if (null lo) s2 (xad-flag s2 14466)) (xas-w w 7 (at a 2))))))))

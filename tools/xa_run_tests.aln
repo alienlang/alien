@@ -1217,8 +1217,7 @@
         (append (xrt-test-lib-dirs aln-rel) (cons aln-rel extra-args))))
 
 ;; Build argv invoking one of the kept POSIX shell scripts through /bin/sh.
-(def xrt-sh-script (sh-rel extra-args)
-  (cons "/bin/sh" (cons sh-rel extra-args)))
+(def xrt-sh-script (sh-rel extra-args) (cons "/bin/sh" (cons sh-rel extra-args)))
 
 ;; Execute argv inside repo-root with env-pairs, skipping the cd shell wrapper when already in repo-root.
 (def xrt-exec-in-repo ((repo-root str) (need-cd bool) env-pairs (argv xrt-str-list)) -> xrt-cmd-res !exec
@@ -1841,6 +1840,7 @@
       (xrt-cmd-job "alien-s-gt6-param-words" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_gt6_param_words_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-s3-ergonomics-size" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_s3_ergonomics_size_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-xmod-call-leaf" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_xmod_call_leaf_test.aln" nil) env wd 180) (xrt-cmd-job "alien-s-extern-data" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_extern_data_test.aln" nil) env wd 180)
+      (xrt-cmd-job "alien-s-s3-1b-interop" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_s3_1b_interop_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-emit-header-slice" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_emit_header_slice_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wasm32-addr-guard" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_wasm32_addr_guard_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wasm32-obj" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_wasm32_obj_test.aln" nil) env wd 180)

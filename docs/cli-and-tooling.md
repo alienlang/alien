@@ -2185,7 +2185,7 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
   - **`--embed-blob <sym>=<path>`:** Repeatable flag binding `(extern-blob sym)` inside a Typed Alien-S module to a read-only `(slice u8)` backed by `.rodata` (validates non-empty regular file `<= 64 MiB`, non-reserved identifier, zero symbol collisions, and path-alias rejection against output files).
   - **`--entry <leaf>`:** Exported leaf name for `ET_EXEC` `e_entry` under `--out-elf` (default: first leaf in module order).
   - **`--section <name>`:** Executable section name for ELF64 `--out-obj` (default `.text`; rejected on Apple Mach-O64 targets, which emit `__TEXT,__text`).
-  - **`--sym-prefix <pfx>`:** Optional ASCII symbol prefix prepended to emitted ELF/Mach-O, C header, and symmap leaf names (Apple Mach-O64 automatically prepends `_`).
+  - **`--sym-prefix <pfx>`:** Optional ASCII symbol prefix prepended to emitted ELF/Mach-O, C header, and symmap leaf names (Apple Mach-O64 automatically prepends `_`). The prefixed name may not fall into a [reserved namespace](alien-s.md#multi-leaf-modules-struct-layout-and-call-leaf), such as `rt_`.
   - **`--leaf-align <1|4|16|32|64>`:** Per-leaf code alignment in bytes (default `32`, or under `-Os`: `1` on x86-64 and `4` on AArch64; `1` is rejected on AArch64 targets).
   - **`-Os`:** Optimize freestanding Typed Alien-S codegen for size (attaches `opt-size`, runs cost-gated small `def-` inlining with post-inline verification, RA spill-increase and byte-size abort guards, and dead-callee pruning, elides unnecessary frames on call-free zero-alloca zero-spill true leaves, range-gates AArch64 ELF inline OOB stub folding, elides internal 16-byte loop alignment padding on x86-64, and compacts default `--leaf-align` to `1` on x86-64 / `4` on AArch64; a subsequent `-O1` or `-O2` clears `-Os`).
   - **`--allow-bounded-recursion` / `--max-stack-bytes <B>`:** Opt-in Typed Alien-S permission for closed bounded-recursion SCCs (`def-` members with uniform `(attrs (max-depth N))`, `1 <= N <= 64`, immutable unshadowed trailing `i64`/`u64` depth parameter, exact `(+ depth 1)` intra-SCC edges, single entry initialized with `0`, and `(N + 2)` worst-case whole-entry stack budget `<= <B>` bytes, `16 <= B <= 16777216`, default `65536`; forwarded to `alien-ir-verify` under `--verify-ir`).
@@ -2202,13 +2202,18 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
   - **`--allow-wasm-grow`:** On `--target wasm32-none`, permit `(wasm-memory-grow pages)` (`memory.grow 0`, `0..65535` page trap, `-1` on failure); without it `wasm32-none` keeps its zero-`memory.grow` invariant.
   - **`--allow-wasm-atomics`:** On `--target wasm32-none`, emit native WebAssembly Threads `0xFE` linear-memory atomic opcodes (`i32.atomic.load{8,16}_u`, `store{8,16}`, `rmw{8,16}.{add,xchg,cmpxchg}_u`, 32/64-bit forms, `atomic.fence`) plus `+bulk-memory` and `+atomics` target features (linking cleanly with `wasm-ld --shared-memory` without `--no-check-features`) and enable `:atomic` statics on Wasm32 (forwarded to `alien-ir-verify --verify-wasm-fs --allow-wasm-atomics`, which also permits shared linear memory with a declared maximum size). Without it, `wasm32-none` lowers slice/ptr atomics through a non-shared single-threaded fallback with zero `0xFE` opcodes.
   - **`--tsan-atomics`:** On native ELF64 and Mach-O64 `--out-obj` builds (forbidden in `(attrs isr)` leaves, `--out-elf`/`--out-bin`, `wasm32-none`, and on non-escaping stack `(local-buf ...)` slices or subslices; pass a caller-owned slice/ptr or `static-buf` instead), instrument Typed Alien-S atomics and `atomic-fence` with standard C11 ThreadSanitizer ABI hooks (`__tsan_atomic{8,16,32,64}_*` and `__tsan_atomic_thread_fence`, forwarded to `alien-ir-verify --tsan-atomics`). Verification fails closed inside bounded recursion: the external hooks have no certified stack bound. Produces bit-identical output with zero overhead when omitted.
-  - **`--allow-extern-leaf <sym[:ngpr[:gpr|fp[:nfp]]][:bM],...>`:** Repeatable opt-in integrator allowlist
+  - **`--allow-wasm-import <MODULE.NAME:params->results,...>`:** On `--target wasm32-none` with `--verify-ir`, list the host
+    functions that `(extern-leaf ... :module "MODULE")` declarations may import, with their exact Wasm types, as in
+    `touch.now:i32->f64,touch.host.log:i32,i32->`. The name starts after the last dot, and the verifier compares module and
+    name separately. Repeat the flag to add to the list. `alien-ir-verify --verify-wasm-fs` takes the same flag.
+  - **`--allow-extern-leaf <sym[:ngpr[:gpr|void|fp[:nfp]]][:bM],...>`:** Repeatable opt-in integrator allowlist
     authorizing cross-module `(extern-leaf ...)` symbols under `--verify-ir` (every allowlisted symbol is part
     of the TCB; rejected on hosted non-`--alien-s` targets and `wasm32-none`). `build/alien` snapshots `--file`
     once in memory (zero TOCTOU re-read), cross-checks every source `(extern-leaf ...)` declaration against
     this allowlist (failing closed on any unauthorized symbol, GPR/FP count mismatch, return-class mismatch, or
-    cyclic/empty/over-budget `--quoted-def`), and forwards exact `sym:ngpr:gpr|fp:nfp[:bM[:pN]]` specs to
-    `alien-ir-verify --strict-unpriv`. Bit `i` of `:bM` lets GPR argument `i` be `:borrowed`. `:pN` names those of them that are a
+    cyclic/empty/over-budget `--quoted-def`), and forwards exact `sym:ngpr:gpr|void|fp:nfp[:bM[:pN]]` specs to
+    `alien-ir-verify --strict-unpriv`. `ngpr` counts integer ABI words: a slice is two, and on Apple arm64 two `i32` or `u32`
+    arguments that share a stack word are one. Bit `i` of `:bM` lets GPR argument `i` be `:borrowed`. `:pN` names those of them that are a
     `(ptr S)`. `build/alien` adds it, so only a direct `alien-ir-verify` run needs it, and only when another argument follows the
     pointer. Windows targets take `sym:win64:slots:ret:digest` instead, without a mask.
   - **`--emit-leaf-sigs`:** Opt-in flag (`--out-obj` only, rejected on `wasm32-none`) emitting zero-size hidden

@@ -1258,6 +1258,9 @@
 ;; True when call instruction `ins` carries a `raw-mv` ABI clause.
 (def xa-air-int-call-raw-mv-p (ins)
   (let ((abi (xa-air-int-abi-attr ins))) (and (pairp abi) (xa-air-int-conv-has-p (nth 0 abi) "raw-mv"))))
+;; True when AIR function `air-fn` is a C `void` leaf, which clears the return register instead of returning nil.
+(def xa-air-int-fn-void-ret-p (air-fn)
+  (and (pairp air-fn) (eq (car air-fn) 'air-fn) (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "void-ret")))
 ;; True when AIR function `air-fn` carries the `raw-mv` attribute.
 (def xa-air-int-fn-raw-mv-p (air-fn)
   (and (pairp air-fn) (eq (car air-fn) 'air-fn) (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "raw-mv")))

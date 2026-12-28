@@ -30,15 +30,15 @@
          (xa-be-wasm-p3-param-s32-flags (cdr ps) (cons nil (cons nil acc))))
         (t (xa-be-wasm-p3-param-s32-flags (cdr ps) (cons (xa-be-wasm-p3-i32-signed-p pk) acc)))))))
 
-;; Map Typed Alien-S return type `rt` (scalar or `(values T0 T1)`) to Wasm32 result valtype list `(vt0 [vt1])`,
-;; rejecting exported `def` leaves with `(values ...)` fail-closed.
+;; Map Typed Alien-S return type `rt` (`void`, scalar, or `(values T0 T1)`) to Wasm32 result valtype list `([vt0 [vt1]])`,
+;; rejecting exported `def` leaves with `(values ...)` fail-closed. `void` is the empty result type, as in the C ABI.
 (def xa-be-wasm-p3-ret-vts (rt is-priv allow-fp fn-nm)
-  (if (xa-fs-p3-values-ty-p rt)
-    (if (not is-priv)
-      (error (cat "freestanding wasm32-none: exported C-ABI (values ...) return is forbidden in " fn-nm))
-      (list (xa-be-wasm-p3-scalar-vt (nth 1 rt) allow-fp fn-nm)
-            (xa-be-wasm-p3-scalar-vt (nth 2 rt) allow-fp fn-nm)))
-    (list (xa-be-wasm-p3-scalar-vt rt allow-fp fn-nm))))
+  (cond
+    ((eq rt 'void) nil)
+    ((not (xa-fs-p3-values-ty-p rt)) (list (xa-be-wasm-p3-scalar-vt rt allow-fp fn-nm)))
+    ((not is-priv) (error (cat "freestanding wasm32-none: exported C-ABI (values ...) return is forbidden in " fn-nm)))
+    (t (list (xa-be-wasm-p3-scalar-vt (nth 1 rt) allow-fp fn-nm)
+             (xa-be-wasm-p3-scalar-vt (nth 2 rt) allow-fp fn-nm)))))
 
 ;; Return signed-i32 flag list matching `xa-be-wasm-p3-ret-vts` for extending `i32` call results into internal `i64`.
 (def xa-be-wasm-p3-ret-s32s (rt)
@@ -149,15 +149,16 @@
   (let ((r (xa-be-wasm-p3-wrap-loop leaves 0 allow-fp nil nil nil)))
     (cons (car r) (xa-append-fast bodies (cdr r)))))
 
-;; Emit Wasm32 single- or multi-value `ret` with `commit-sp` stack restoration (`targs` = 1 or 2 operands, `rvts` = 1 or 2 valtypes).
+;; Emit Wasm32 void, single- or multi-value `ret` with `commit-sp` stack restoration (`targs` = 0 to 2 operands of valtypes `rvts`).
 (def xa-be-wasm-p3-emit-ret (targs rvts fx acc)
-  (if (null (cdr rvts))
-    (xa-fs-wasm-emit-ret-1 (car targs) (car rvts) fx acc)
-    (->> acc
-      (xa-fs-wasm-push-abi-op (nth 0 targs) (nth 0 rvts) fx)
-      (xa-fs-wasm-push-abi-op (nth 1 targs) (nth 1 rvts) fx)
-      (xa-fs-wasm-restore-sp fx)
-      xa-obj-wasm-return)))
+  (cond
+    ((null rvts) (->> acc (xa-fs-wasm-restore-sp fx) xa-obj-wasm-return))
+    ((null (cdr rvts)) (xa-fs-wasm-emit-ret-1 (car targs) (car rvts) fx acc))
+    (t (->> acc
+         (xa-fs-wasm-push-abi-op (nth 0 targs) (nth 0 rvts) fx)
+         (xa-fs-wasm-push-abi-op (nth 1 targs) (nth 1 rvts) fx)
+         (xa-fs-wasm-restore-sp fx)
+         xa-obj-wasm-return))))
 
 ;; Pop one Wasm32 call result of valtype `vt` (`s32-p` signedness for `127`) into destination `d` (or `drop` if nil).
 ;; When `allow-stk-p` is true, stackified/deferred destinations stay on the Wasm operand stack (mirroring `xa-fs-wasm-set-dst`).

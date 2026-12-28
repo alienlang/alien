@@ -1203,14 +1203,17 @@
 ;; Delegates checked 8/16/32/64-bit ordered atomic pointer emission (and --tsan-atomics) to `xa_fs_s3_atomics.aln`.
 (def- xa-air-rt-s-atomic-ptr (kind extra vals st) (xa-fs-at-emit-ptr kind extra vals st))
 
-;; Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees.
-(def- xa-air-rt-s-call-leaf (callee vals st)
-  (let ((ops (xa-air-wproof-term-idxs vals nil))
+;; Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees. A `void` callee gets
+;; no destination, so its undefined return register is never read; the result is then `(nil . st)`.
+(def- xa-air-rt-s-call-leaf (callee vals0 st0)
+  (let* ((jr (xa-fs-p3-join-halves vals0 st0)) (vals (car jr)) (st (cdr jr)) (ops (xa-air-wproof-term-idxs vals nil))
         (rty (if (pairp (cdr callee)) (nth 2 callee) "i64"))
         (sync-p (if (pairp (cdr callee)) (nth 1 callee) (cdr callee))))
-    (xa-air-rt-emit1-attrs "sl_" rty "call.rt"
-      (cons (list 'imm-sym (car callee)) ops)
-      (xa-air-rt-s-call-leaf-attrs vals rty sync-p) st)))
+    (if (equal rty "void")
+      (cons nil (xa-air-rt-emit0-attrs "call.rt" (cons (list 'imm-sym (car callee)) ops) (xa-air-rt-s-call-leaf-attrs vals nil sync-p) st))
+      (xa-air-rt-emit1-attrs "sl_" rty "call.rt"
+        (cons (list 'imm-sym (car callee)) ops)
+        (xa-air-rt-s-call-leaf-attrs vals rty sync-p) st))))
 
 ;; Emits a volatile load after rejecting wasm32 targets.
 (def- xa-air-rt-emit-load-vol (mty vals st)
@@ -1252,6 +1255,8 @@
     ((eq kind 's-tbl-load) (xa-air-rt-s-tbl-load (car extra) (cdr extra) (car (nth 0 vals)) (car (nth 1 vals)) st))
     ((eq kind 's-crc32c-slice) (xa-air-rt-s-crc32c-slice (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((eq kind 's-memcmp) (xa-fs-p3-lower-memcmp-vals extra vals st))
+    ((eq kind 's-narrow-arg) (xa-fs-p3-lower-narrow-arg extra (car (nth 0 vals)) st))
+    ((eq kind 's-half-arg) (cons (cons (car (nth 0 vals)) (symbol-to-string extra)) st))
     (t nil)))
 
 ;; Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
@@ -2140,6 +2145,8 @@
     ((equal hd "xa-s-crc32c-slice")
      (xa-air-rt-eval-args 's-crc32c-slice nil (cdr form) nil kstk st))
     ((equal hd "xa-s-memcmp") (xa-air-rt-eval-args 's-memcmp (nth 1 form) (cdr (cdr form)) nil kstk st))
+    ((equal hd "xa-s-narrow-arg") (xa-air-rt-eval-args 's-narrow-arg (nth 1 form) (cdr (cdr form)) nil kstk st))
+    ((equal hd "xa-s-half-arg") (xa-air-rt-eval-args 's-half-arg (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "isa")
      (let* ((kind (nth 1 form)) (has-sr (equal kind "a64-mrs"))
             (sr (if has-sr (nth 2 form) nil))
@@ -2416,10 +2423,13 @@
     ((equal hd "xa-s-tsan-fence") (xa-air-rt-apply-k-unit kstk (xa-fs-at-emit-tsan-fence (nth 1 form) st)))
     ((or (equal hd "xa-s-call-leaf") (equal hd "xa-s-call-leaf-sync")
          (equal hd "xa-s-call-leaf-f32") (equal hd "xa-s-call-leaf-f32-sync")
-         (equal hd "xa-s-call-leaf-f64") (equal hd "xa-s-call-leaf-f64-sync"))
-     (let ((sync-p (or (equal hd "xa-s-call-leaf-sync") (equal hd "xa-s-call-leaf-f32-sync") (equal hd "xa-s-call-leaf-f64-sync")))
+         (equal hd "xa-s-call-leaf-f64") (equal hd "xa-s-call-leaf-f64-sync")
+         (equal hd "xa-s-call-leaf-void") (equal hd "xa-s-call-leaf-void-sync"))
+     (let ((sync-p (or (equal hd "xa-s-call-leaf-sync") (equal hd "xa-s-call-leaf-f32-sync") (equal hd "xa-s-call-leaf-f64-sync")
+                       (equal hd "xa-s-call-leaf-void-sync")))
            (rty (cond ((or (equal hd "xa-s-call-leaf-f32") (equal hd "xa-s-call-leaf-f32-sync")) "f32")
                       ((or (equal hd "xa-s-call-leaf-f64") (equal hd "xa-s-call-leaf-f64-sync")) "f64")
+                      ((or (equal hd "xa-s-call-leaf-void") (equal hd "xa-s-call-leaf-void-sync")) "void")
                       (t "i64"))))
        (xa-air-rt-eval-args 's-call-leaf-void
          (list (xa-air-rt-lbl-str (nth 1 form)) sync-p rty) (cdr (cdr form)) t kstk st)))

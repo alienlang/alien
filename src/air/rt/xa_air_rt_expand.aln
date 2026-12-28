@@ -90,8 +90,8 @@
 ;; Public wrappers over slice/call-arg/fact helpers for `src/comp/xa_fs_s3_p3.aln` & `xa_fs_s3_atomics.aln`.
 (def xa-air-rt-s-slice-pub (x env) (xa-air-rt-s-slice x env))
 (def xa-air-rt-s-mut-slice-pub (x env) (xa-air-rt-s-mut-slice x env))
-(def xa-air-rt-s-call-args-ext-pub (args kinds env fs ext-p) (xa-air-rt-s-call-args args kinds env fs (map) nil ext-p))
-(def xa-air-rt-s-call-args-pub (args kinds env fs) (xa-air-rt-s-call-args args kinds env fs (map) nil nil))
+(def xa-air-rt-s-call-args-ext-pub (args kinds env fs ext-p) (xa-fs-p3-pack-args kinds (xa-air-rt-s-call-args args kinds env fs (map) nil ext-p) env))
+(def xa-air-rt-s-call-args-pub (args kinds env fs) (xa-air-rt-s-call-args-ext-pub args kinds env fs nil))
 (def xa-air-rt-s-elim-all-pub (fs names) (xa-air-rt-s-elim-all fs names))
 (def xa-air-rt-s-brk-elim-pub (b brk names) (xa-air-rt-s-brk-elim b brk names nil))
 (def xa-air-rt-s-const-form-pub (x env) (xa-air-rt-s-const-form x env))
@@ -126,6 +126,10 @@
            (env-b (if bor-p (let ((bm (xa-sb-get-val "xa-s-bor-params" env))) (xa-sb-put "xa-s-bor-params" (put (if (mapp bm) bm (map)) nm t) env)) env)))
       (cond
         ((not (null (xa-sb-get nm env))) (error (cat "Alien-S: duplicate parameter " nm)))
+        ((and (not bor-p) (xa-fs-p3-w32-param-p ty env))
+         (let ((raw (string-to-symbol (cat "xa-s-arg-" nm))))
+           (xa-air-rt-s-params (cdr ps) stbl (xa-fs-p3-put-nty nm ty (xa-sb-put nm 'i64 env)) (cons (list raw 'i64) abi-rev)
+             (xa-cl3 (car p) 'i64 (xa-fs-p3-norm-scalar-expr ty raw nil) ptr-rev))))
         ((xa-air-rt-s-int-ty-p ty)
          (if bor-p (error (cat "Alien-S: :borrowed is only valid on slice or ptr parameter, not " nm))
            (xa-air-rt-s-params (cdr ps) stbl (xa-fs-p3-put-nty nm ty (xa-sb-put nm 'i64 env)) (cons (list (car p) 'i64) abi-rev) ptr-rev)))
@@ -146,7 +150,7 @@
            (xa-air-rt-s-params (cdr ps) stbl (xa-sb-put nm (list 'ptr ptr (cdr pi) base (car pi)) env-b)
              (xa-cl2 base 'i64 abi-rev)
              (xa-cl3 ptr 'ptr (list 'i64->ptr base) ptr-rev))))
-        (t (error "Alien-S: expected i64|f32|f64, (slice u8|f32|f64 [mut]), or (ptr T [mut]) parameter"))))))
+        (t (error "Alien-S: expected i64|u64|i32|u32|usize|isize|c-ptr|f32|f64, (slice u8|f32|f64 [mut]), or (ptr T [mut]) parameter"))))))
 
 ;;; ---- Bounds facts: difference constraints over locals, slice lengths, and zero ----
 ;;; A fact (a b c) states a - b <= c over mathematical integers. Atoms are i64
@@ -1392,7 +1396,7 @@
     (list (reverse acc) env fs names)
     (let* ((b (car bs))
            (valid (if (and (xa-air-rt-s-form-p b 3) (xa-air-rt-s-let-ty-p (nth 1 b))) t
-                    (error "Alien-S: expected (name i64|u64|usize|isize|c-ptr|f32|f64|v128|f32x4|u8x16|v512|f32x16 initializer)")))
+                    (error "Alien-S: expected (name i64|u64|i32|u32|usize|isize|c-ptr|f32|f64|v128|f32x4|u8x16|v512|f32x16 initializer)")))
            (nm (xa-air-rt-s-name (car b)))
            (e (nth 2 b))
            (ir (xa-air-rt-s-expand-let-init (nth 1 b) e env fs))
@@ -1415,7 +1419,7 @@
     (list (reverse acc) body-env fs names)
     (let* ((b (car bs))
            (valid (if (and (xa-air-rt-s-form-p b 3) (xa-air-rt-s-let-ty-p (nth 1 b))) t
-                    (error "Alien-S: expected (name i64|u64|usize|isize|c-ptr|f32|f64|v128|f32x4|u8x16|v512|f32x16 initializer)")))
+                    (error "Alien-S: expected (name i64|u64|i32|u32|usize|isize|c-ptr|f32|f64|v128|f32x4|u8x16|v512|f32x16 initializer)")))
            (nm (xa-air-rt-s-name (car b)))
            (dup (if (null (xa-sb-get nm seen)) t (error (cat "Alien-S: duplicate let binding " nm))))
            (e (nth 2 b))
@@ -2514,7 +2518,7 @@
 
 ;;; ---- Struct layouts & typed leaf calls (module-level expansion; helpers in src/air/rt/xa_air_rt_link.aln) ----
 
-;; Extracts parameter kinds (`i64`, `f32`, `f64`, `slice-ro`, `slice-mut`, `(slice elem mut [borrowed])`, `(ptr elem mut [borrowed])`), enforcing
+;; Extracts parameter kinds (`i64`, `i32`, `u32`, `f32`, `f64`, `slice-ro`, `slice-mut`, `(slice elem mut [borrowed])`, `(ptr elem mut [borrowed])`), enforcing
 ;; <=16 GPR words and <=8 FP parameters. With `w64` FP parameters share the 16 positional Win64 slots with the GPR words instead.
 (def- xa-air-rt-s-param-kinds (ps stbl kinds-rev nwords nfregs w64)
   (if (null ps)
@@ -2532,7 +2536,7 @@
       (cond
         ((xa-air-rt-s-int-ty-p ty)
          (if bor-p (error "Alien-S: :borrowed is only valid on slice or ptr parameter")
-           (xa-air-rt-s-param-kinds (cdr ps) stbl (cons 'i64 kinds-rev) (fx+ nwords 1) nfregs w64)))
+           (xa-air-rt-s-param-kinds (cdr ps) stbl (cons (if (xa-fs-p3-w32-ty-p ty) ty 'i64) kinds-rev) (fx+ nwords 1) nfregs w64)))
         ((xa-air-rt-s-fp-type-p ty)
          (if bor-p (error "Alien-S: :borrowed is only valid on slice or ptr parameter")
            (xa-air-rt-s-param-kinds (cdr ps) stbl (cons ty kinds-rev) nwords (fx+ nfregs 1) w64)))
@@ -2544,7 +2548,7 @@
         ((not (null pi))
          (let ((pk (if bor-p (list 'ptr (car pi) (cdr pi) t) (list 'ptr (car pi) (cdr pi)))))
            (xa-air-rt-s-param-kinds (cdr ps) stbl (cons pk kinds-rev) (fx+ nwords 1) nfregs w64)))
-        (t (error "Alien-S: expected i64|u64|f32|f64, (slice u8|f32|f64 [mut]), or (ptr T [mut]) parameter"))))))
+        (t (error "Alien-S: expected i64|u64|i32|u32|usize|isize|c-ptr|f32|f64, (slice u8|f32|f64 [mut]), or (ptr T [mut]) parameter"))))))
 ;; Public wrapper over `xa-air-rt-s-param-kinds` for cross-module `extern-leaf` parsing in `src/air/rt/xa_air_rt_link.aln`.
 (def xa-air-rt-s-param-kinds-stbl-pub (ps stbl w64) (xa-air-rt-s-param-kinds ps stbl nil 0 0 w64))
 ;; Typechecks and lowers arguments for `(call-leaf callee arg...)`, checking slice/ptr mutability and double-mut lint.
@@ -2562,6 +2566,8 @@
     (t
      (let ((a (car args)) (k (car kinds)))
        (cond
+         ((xa-fs-p3-w32-ty-p k)
+          (xa-air-rt-s-call-args (cdr args) (cdr kinds) env fs seen-sl (cons (xa-fs-p3-narrow-arg a k env fs) acc) ext-p))
          ((xa-air-rt-s-scalar-ty-p k)
           (xa-air-rt-s-call-args (cdr args) (cdr kinds) env fs seen-sl (cons (xa-air-rt-s-expr a k env fs) acc) ext-p))
          ((or (eq k 'slice-ro) (eq k 'slice-mut) (and (pairp k) (eq (car k) 'slice)))
@@ -2627,12 +2633,13 @@
                     (error (cat "Alien-S: multi-word (values ...) callee must be bound with let-mv: " cnm)) t))
              (syncs (xa-sb-get-val "xa-s-syncs" env))
              (sync-p (or ext-p (eq (xa-sb-get-val cnm syncs) 'sync)))
-             (v2rt (xa-fs-p3-v2-scalar-ty ret-ty))
+             (v2rt (if (eq ret-ty 'void) 'void (xa-fs-p3-v2-scalar-ty ret-ty)))
              (op (cond
+                   ((eq v2rt 'void) (if sync-p 'xa-s-call-leaf-void-sync 'xa-s-call-leaf-void))
                    ((eq v2rt 'f32) (if sync-p 'xa-s-call-leaf-f32-sync 'xa-s-call-leaf-f32))
                    ((eq v2rt 'f64) (if sync-p 'xa-s-call-leaf-f64-sync 'xa-s-call-leaf-f64))
                    (t (if sync-p 'xa-s-call-leaf-sync 'xa-s-call-leaf)))))
-        (cons v2rt (cons op (cons target-sym (xa-air-rt-s-call-args args kinds env fs (map) nil ext-p))))))))
+        (cons v2rt (xa-fs-p3-norm-ext-ret ret-ty ext-p env (cons op (cons target-sym (xa-air-rt-s-call-args-ext-pub args kinds env fs ext-p)))))))))
 ;; Scans a typed Alien-S module's forms into `(structs fns edges def-forms def-names ext-names ext-syms)`.
 (def- xa-air-rt-s-scan-mod (forms stbl ftbl edges defs names ext-names ext-syms ptr-bytes w64)
   (if (null forms)
@@ -2648,11 +2655,13 @@
         ((eq (car f) 'extern-leaf)
          (let* ((ex (xa-air-rt-s-parse-extern-leaf-stbl f stbl w64))
                 (nm (nth 0 ex))
-                (lsym (nth 1 ex))
+                (md (nth 9 ex))
+                ;; A host import is known by its module and name, so two modules may export the same name. Calls use its local name.
+                (lsym (if (null md) (nth 1 ex) (cat md (cat "." (nth 1 ex)))))
                 (_dup (if (null (xa-sb-get nm ftbl)) t (error (cat "Alien-S: duplicate leaf def/extern-leaf " nm))))
                 (_dls (if (null (xa-sb-get lsym ext-syms)) t (error (cat "Alien-S: duplicate extern-leaf symbol " lsym)))))
            (xa-air-rt-s-scan-mod (cdr forms) stbl
-             (xa-sb-put nm (list nil (nth 2 ex) (nth 3 ex) lsym t) ftbl)
+             (xa-sb-put nm (list nil (nth 2 ex) (nth 3 ex) (if (null md) lsym nm) t) ftbl)
              edges defs names (cons nm ext-names) (xa-sb-put lsym t ext-syms) ptr-bytes w64)))
         ((and (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6)
               (xa-air-proper-list-p (nth 2 f)) (eq (nth 3 f) '->) (xa-fs-p3-ret-ty-p (nth 4 f)))
@@ -2667,13 +2676,13 @@
                 (dep (xa-air-rt-s-collect-deps src nil nil)))
            (xa-air-rt-s-scan-mod (cdr forms) stbl (xa-sb-put nm (list isr-p ret-ty kinds nm nil) ftbl)
              (xa-sb-put nm dep edges) (cons f defs) (cons nm names) ext-names ext-syms ptr-bytes w64)))
-        (t (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), (const-ptr-table ...), (extern-object ...), (extern-leaf ...), or (def name (params...) -> i64|u64|f32|f64|(values T0 T1) ...) in module"))))))
+        (t (error "Alien-S: expected (struct-layout ...), (const-table ...), (const-bytes ...), (const-ptr-table ...), (extern-object ...), (extern-leaf ...), or (def name (params...) -> void|i64|u64|i32|u32|usize|isize|c-ptr|f32|f64|(values T0 T1) ...) in module"))))))
 ;; Expands a typed Alien-S leaf with explicit struct-layout, sibling-leaf, rodata, and `-Os` tables into a noguard routine form.
 (def- xa-air-rt-s-expand-in (form stbl ftbl syncs ctbl lmap opt-size allow-sys sctx)
   (if (not (and (pairp form) (xa-air-proper-list-p form) (fx>= (xa-list-len form) 6)
                 (or (eq (car form) 'def) (eq (car form) 'def-))
                 (xa-air-proper-list-p (nth 2 form)) (eq (nth 3 form) '->) (xa-fs-p3-ret-ty-p (nth 4 form))))
-    (error "Alien-S: expected (def name (params...) -> i64|u64|f32|f64|(values T0 T1) statements...)")
+    (error "Alien-S: expected (def name (params...) -> void|i64|u64|i32|u32|usize|isize|c-ptr|f32|f64|(values T0 T1) statements...)")
     (let* ((name (xa-air-rt-s-name (nth 1 form)))
            (ret-ty (nth 4 form))
            (mv-p (xa-fs-p3-values-ty-p ret-ty))
@@ -2681,7 +2690,7 @@
            (a64-sret (and sret-p (vecp sctx) (equal (vec-ref sctx 7) "aarch64")))
            (_sret (if (and sret-p (or (null sctx) (eq (car form) 'def-)))
                     (error "Alien-S: c-struct result requires a public native C-ABI leaf") t))
-           (p (xa-air-rt-s-params (nth 2 form) stbl (map) nil nil))
+           (p (xa-fs-p3-finish-params (xa-air-rt-s-params (nth 2 form) stbl (if (xa-fs-p3-opt-wasm-p opt-size) (xa-sb-put "xa-s-opt-size" opt-size (map)) (map)) nil nil) sctx))
            (_src (xa-s3-v256-check-src (cdr (cdr (cdr (cdr (cdr form)))))))
            (ap (xa-fs-p3-parse-def-attrs (cdr (cdr (cdr (cdr (cdr form)))))))
            (isr-p (nth 0 ap))
@@ -2699,16 +2708,16 @@
            (env3a (if (null hw-frm) env3a0 (xa-sb-put "xa-s-hw-frame" hw-frm env3a0)))
            (env3 (if opt-size (xa-sb-put "xa-s-opt-size" opt-size env3a) env3a))
            (_lbchk (xa-air-rt-s-scan-lbufs src env3 0))
+           (pfs (xa-fs-p3-w32-param-facts (nth 2 form) nil))
            (hro (xa-fs-s3-hoist src sctx (if (and (null ctbl) (null lmap))
-                                           (list env3 nil nil)
-                                           (xa-air-rt-s-hoist-ro-scan src ctbl lmap env3 nil nil (map)))))
+                                           (list env3 pfs nil)
+                                           (xa-air-rt-s-hoist-ro-scan src ctbl lmap env3 pfs nil (map)))))
            (env (nth 0 hro))
            (fs0 (nth 1 hro))
            (ro-binds (nth 2 hro))
-           (body (xa-fs-p3-prepend-depth-guard form md (nth 0 (xa-air-rt-s-stmts src env fs0 'none nil nil))))
-           (ptrs (nth 2 p))
+           (body (xa-fs-p3-prepend-depth-guard form md (xa-fs-p3-close-void ret-ty (xa-air-rt-s-stmts src env fs0 'none nil nil))))
            (s1 (if (null ro-binds) body (list (cons 'let* (cons ro-binds body)))))
-           (stmts (if (null ptrs) s1 (list (cons 'let (cons ptrs s1)))))
+           (stmts (xa-fs-p3-wrap-params p s1))
            (ngpr (xa-air-rt-s-gpr-param-count (nth 1 p) 0))
            (x64-sret (and sret-p (not a64-sret)))
            (_argc (if (and x64-sret (fx>= ngpr 16))
@@ -2724,7 +2733,7 @@
                   ((null ftbl) '(noguard))
                   (fs-stk '(noguard no-tc fs-stack))
                   (t '(noguard no-tc))))
-           (ra1 (cond (mv-p (cons 'raw-mv ra0)) (a64-sret (cons 'a64-sret ra0)) (t ra0)))
+           (ra1 (cond (mv-p (cons 'raw-mv ra0)) (a64-sret (cons 'a64-sret ra0)) ((eq ret-ty 'void) (cons 'void-ret ra0)) (t ra0)))
            (rattrs (cons 'attrs (append ra1 (xa-s3-v512-leaf-attrs (cdr (cdr (cdr (cdr (cdr form))))) sctx))))
            (abi-params (if sret-p (cons '(xa-s-sret i64) (nth 1 p)) (nth 1 p))))
       ;; Module leaves use the raw scalar ABI. Standalone runtime leaves keep Alien's multiple-value protocol.

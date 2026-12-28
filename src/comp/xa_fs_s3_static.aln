@@ -417,7 +417,7 @@
       ((and (not (eq okind 'elf)) (at r 14))
        (error (cat "freestanding: :section on static " nm " is only supported on ELF64 targets")))
       ((or (has emits emit) (equal emit "rt_prim_oob") (equal emit trap-sym) (equal emit "__heap_base")
-           (and ex-p (xa-fs-s3-reserved-name-p emit)))
+           (and ex-p (or (xa-fs-s3-reserved-name-p emit) (xa-air-rt-s-reserved-sym-p emit))))
        (error (cat "freestanding: static symbol collides with a leaf, trap, runtime, or reserved symbol: " emit)))
       ((and ex-p (not (xa-fs-s3-sym-chars-p emit 0 (len emit))))
        (error (cat "freestanding: exported static symbol is not a valid object symbol: " emit)))
@@ -852,7 +852,7 @@
 ;; True when `op` is a static or `wasm-*` expression form handled by `xa-fs-s3-expand-expr`.
 (def xa-fs-s3-expr-op-p (op)
   (xa-air-rt-in-list-p op '(static-get static-atomic-load static-atomic-load-acq static-atomic-cas! static-atomic-xchg!
-                            static-atomic-xadd! static-atomic-fetch-or! static-atomic-fetch-and!
+                            static-atomic-xadd! static-atomic-fetch-or! static-atomic-fetch-and! static-addr
                             wasm-heap-base wasm-memory-size wasm-memory-grow extern-addr)))
 
 ;; True when `op` is a static statement form handled by `xa-fs-s3-expand-stmt`.
@@ -938,6 +938,19 @@
     (list (if (eq op 'static-atomic-fetch-or!) 'xa-s-atomic-xbor 'xa-s-atomic-xband)
           (list 8 t 'none ord tsan-p) (car b) (nth 1 b) (nth 3 b) 0 (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))))
 
+;; Expand `(static-addr name)` into the linear-memory address of a plain static, for a host that reads the module's memory.
+;; Only wasm32-none has it: a native static address may not leave the code that `alien-ir-verify` bounds-checks.
+(def- xa-fs-s3-expand-static-addr (x n env sctx)
+  (let* ((_w (if (and (vecp sctx) (vec-ref sctx 2)) t (error "Alien-S: static-addr is only supported on --target wasm32-none")))
+         (_n (if (fx= n 1) t (error "Alien-S: expected (static-addr name)")))
+         (nm (xa-air-rt-s-name (nth 1 x))) (r (get (vec-ref sctx 1) nm)) (sw (xa-sb-get-val "xa-s-swords" env))
+         (b (xa-sb-get-val (if (and (mapp sw) (has sw nm)) (symbol-to-string (xa-fs-s3-word-hname nm)) nm) env)))
+    (cond
+      ((or (null r) (not (pairp b)) (not (eq (nth 3 b) (string-to-symbol (cat "xa-s-sdb-" (str (at r 15)))))))
+       (error (cat "Alien-S: static-addr expects a static-buf, static-data, or static word name, got " nm)))
+      ((at r 10) (error (cat "Alien-S: static-addr cannot expose :atomic static " nm)))
+      (t (cons 'i64 (nth 3 b))))))
+
 ;; Expand a static or `wasm-*` expression form, returning `(cons type v2-expr)`.
 (def xa-fs-s3-expand-expr (x env fs)
   (let* ((op (car x)) (n (fx- (xa-list-len x) 1)) (sctx (xa-sb-get-val "xa-s-sctx" env)))
@@ -953,6 +966,7 @@
          ((eq op 'wasm-memory-size) (if (fx= n 0) (cons 'i64 (list 'isa "wasm-memory-size")) (error "Alien-S: expected (wasm-memory-size)")))
          ((fx= n 1) (cons 'i64 (list 'isa "wasm-memory-grow" (xa-air-rt-s-expr (nth 1 x) 'i64 env fs))))
          (t (error "Alien-S: expected (wasm-memory-grow pages)"))))
+      ((eq op 'static-addr) (xa-fs-s3-expand-static-addr x n env sctx))
       ((not (xa-fs-s3-word-arity-ok-p op n))
        (error (cat "Alien-S: wrong operand count for " (symbol-to-string op))))
       (t
@@ -1449,6 +1463,8 @@
 (def xa-fs-s3-mir-ex (mir ro-pack sctx structs leaves ext-leaves lay)
   (xa-fs-s3-mir-ex2 mir ro-pack sctx structs leaves ext-leaves lay nil))
 (def xa-fs-s3-mir (mir ro-pack) (xa-fs-s3-mir-ex2 mir ro-pack nil nil nil nil nil nil))
+;; Append element text `el` as the last element of the root form of MIR dump `mir`.
+(def xa-fs-s3-mir-append (mir el) (cat (sub mir 0 (fx- (xa-fs-s3-trim-right mir (len mir)) 1)) "\n" el ")\n"))
 
 ;; Index just past the last non-whitespace byte of `s[0..i)`.
 (def- xa-fs-s3-trim-right (s i)
@@ -1731,7 +1747,7 @@
 (def- xa-fs-s3-sc-r0-const-p (acc is-x64)
   (if (null acc) nil
     (let* ((ins (car acc)) (op (car ins)))
-      (cond ((and (equal op (if is-x64 4 'movz)) (equal (nth 1 ins) 0)) t)
+      (cond ((and (equal op (if is-x64 4 'movz)) (equal (nth 1 ins) 0)) t) ((and is-x64 (equal op 163) (equal (nth 1 ins) 0) (equal (nth 2 ins) 0)) t)
             ((if is-x64 (or (equal op 0) (xa-air-rt-in-list-p op '(5 6 7 8 9 21)) (xa-fs-s3-in-p (xa-fs-s3-x64-wr ins) 0))
                (or (xa-air-rt-in-list-p op '(lbl b bl ret bcond cbz cbnz tbz tbnz)) (null (cdr ins)) (equal (nth 1 ins) 0)
                      (and (xa-air-rt-in-list-p op '(ldp-off ldp-post)) (equal (nth 2 ins) 0)))) nil)
@@ -1754,8 +1770,9 @@
         ((and is-x64 (equal op 8)) (xa-fs-s3-sc-rewrite (cdr ir) is-x64 mask call-m (cons (list 7 (nth 1 ins)) acc)))
         (t (xa-fs-s3-sc-rewrite (cdr ir) is-x64 mask call-m (cons ins acc)))))))
 
-;; Declared return types of leaf record `lf`: one for a scalar, two for `(values T0 T1)`. A missing or unknown type is an
-;; internal error, since a guessed lane count could zero a live result or leave a static address in a register.
+;; Declared return types of leaf record `lf`: none for `void`, one for a scalar, two for `(values T0 T1)`. A missing or
+;; unknown type is an internal error, since a guessed lane count could zero a live result or leave a static address in a
+;; register.
 (def- xa-fs-s3-sc-ret-tys (lf)
   (let ((rty (if (fx> (xa-list-len lf) 6) (nth 6 lf) nil))
         (nm (if (pairp lf) (str (car lf)) "?")))
@@ -1763,6 +1780,7 @@
       ((null rty) (error (cat "internal compiler error: static return scrub: missing return type for leaf " nm)))
       ((not (xa-fs-p3-ret-ty-p rty))
        (error (cat "internal compiler error: static return scrub: unknown return type " (format-sexp rty) " for leaf " nm)))
+      ((eq rty 'void) nil)
       ((pairp rty) (cdr rty))
       (t (list rty)))))
 
@@ -2271,6 +2289,8 @@
                (emit (if ex-p (cat sym-pfx nm) nm))
                (_ec (if (and ex-p (has emits emit))
                       (error (cat "freestanding: exported const-ptr-table collides with a leaf or external symbol: " emit)) t))
+               (_er (if (and ex-p (or (xa-fs-s3-reserved-name-p emit) (xa-air-rt-s-reserved-sym-p emit)))
+                      (error (cat "freestanding: exported const-ptr-table has a reserved symbol name: " emit)) t))
                (refs (nth 2 f))
                (_rl (if (and (pairp refs) (xa-air-proper-list-p refs) (fx<= (xa-list-len refs) 65536)) t
                       (error (cat "Alien-S: const-ptr-table " nm " must have 1..65536 entries"))))
@@ -2724,19 +2744,33 @@
       "xjtbl_" "xjta_" "xjtb_" "xjtd_" "xglb_" "xbx_" "xba_" "xsd_" "xpc_"
       "xf64_" "xdbg_" "xrt_" "l_xa_" "__tsan_")))
 
+;; True when `s` is `alien_ml_NAME` or `rt_dw_NAME`: the public C names of the ML and data warehouse libraries. An exported
+;; leaf may take one through `link-name`, but no import may, and every other `alien_` and `rt_` name stays reserved.
+(def- xa-fs-ec-public-ns-p (s)
+  (or (and (fx> (len s) 9) (string-eq-at s 0 "alien_ml_")) (and (fx> (len s) 6) (string-eq-at s 0 "rt_dw_"))))
+
 ;; Validate a C link symbol for `extern-data` or `(attrs (link-name ...))`.
 (def xa-fs-ec-check-csym (s kind)
   (cond
     ((or (not (stringp s)) (fx< (len s) 1) (fx> (len s) 128) (not (xa-fs-ec-ident-ok-loop s 0 (len s))))
      (error (cat "Alien-S: invalid " (cat kind (cat " C symbol (expected [A-Za-z_][A-Za-z0-9_]*, <=128): " (str s))))))
-    ((or (equal s "_start") (equal s "main") (xa-fs-ec-reserved-pfx-p s))
+    ((or (equal s "_start") (equal s "main")
+         (and (or (xa-fs-ec-reserved-pfx-p s) (and (equal kind "link-name") (xa-air-rt-s-reserved-sym-p s)))
+              (not (and (equal kind "link-name") (xa-fs-ec-public-ns-p s)))))
      (error (cat "Alien-S: reserved " (cat kind (cat " C symbol: " s)))))
     (t s)))
+
+;; Final symbol `s` of a leaf without `link-name`, that is `--sym-prefix` and the leaf's name, which may not fall into a
+;; reserved namespace that neither part names alone. `xa-fs-validate-leaf-syms` reports an `xa_leafsig_` companion name.
+(def- xa-fs-ec-prefixed-nm (s)
+  (if (and (xa-air-rt-s-reserved-sym-p s) (not (string-eq-at s 0 "xa_leafsig_")))
+    (error (cat "Alien-S: reserved leaf name " s " (the emitted symbol, after --sym-prefix)"))
+    s))
 
 ;; Resolve emitted symbol name for a leaf during `xa-fs-scan-src-meta`, validating `(attrs (link-name ...))`.
 (def xa-fs-ec-leaf-emit-nm (raw-nm sym-pfx link-nm is-priv isr-p allow-ec)
   (cond
-    ((null link-nm) (cat sym-pfx raw-nm))
+    ((null link-nm) (xa-fs-ec-prefixed-nm (cat sym-pfx raw-nm)))
     ((not allow-ec)
      (error (cat "Alien-S: (attrs (link-name ...)) requires --allow-extern-c in " raw-nm)))
     (is-priv

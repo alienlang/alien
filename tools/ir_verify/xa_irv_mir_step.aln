@@ -995,7 +995,7 @@
          (writes-rax (and (not is-pres) (or (not ipra-call-p) (not (fx= (fxand w-ipra 1) 0)))))
          (ipra-mv (if ipra-call-p (get-or (xav-rt-tbl rt-tbls 8 (map)) tgt 1) 1))
          (ipra-mvm (cond ((fx>= ipra-mv 4) 262) ((fx= ipra-mv 3) 6) ((fx= ipra-mv 2) 4) (t 0)))
-         (ipra-clr (cond ((fx= raw-rc 2) 5) ((or (fx= raw-rc 1) (fx= raw-rc 3)) 0) ((fx= raw-rc 4) 1)
+         (ipra-clr (cond ((fx= raw-rc 2) 5) ((or (fx= raw-rc 1) (fx= raw-rc 3) (fx= raw-rc 5)) 0) ((fx= raw-rc 4) 1)
                          (t (fxor (if writes-rax 1 0) (fxand w-ipra ipra-mvm))))))
     (bind (gset gclr xset xclr)
       (cond
