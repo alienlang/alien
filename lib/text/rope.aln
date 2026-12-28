@@ -724,17 +724,17 @@
 
   ;; Splits at byte offset i (0 <= i <= len, a char boundary) into the ropes before and after it.
   (def- split-at ((r Rope) (i i64)) -> (pair Rope Rope)
-    (if (fx= (rope-h r) 1)
-      (let ((s (rope-s r)) (ns (rope-n r)))
-        (cond
-          ((fx<= i 0) (cons (rope-empty) r))
-          ((fx>= i ns) (cons r (rope-empty)))
-          (t (cons (leaf (sub s 0 i)) (leaf (sub s i ns))))))
-      (let ((na (rope-na r)) (a (child-a r)) (b (child-b r)))
-        (cond
-          ((fx= i na) (cons a b))
-          ((fx< i na) (let ((p (split-at a i))) (cons (car p) (join (cdr p) b))))
-          (t (let ((p (split-at b (fx- i na)))) (cons (join a (car p)) (cdr p))))))))
+    (cond
+      ;; End splits retain the entire snapshot without descending or rebuilding its spine.
+      ((fx= i 0) (cons (rope-empty) r))
+      ((fx= i (rope-n r)) (cons r (rope-empty)))
+      ((fx= (rope-h r) 1)
+       (let ((s (rope-s r))) (cons (leaf (sub s 0 i)) (leaf (sub s i (rope-n r))))))
+      (t (let ((na (rope-na r)) (a (child-a r)) (b (child-b r)))
+           (cond
+             ((fx= i na) (cons a b))
+             ((fx< i na) (let ((p (split-at a i))) (cons (car p) (join (cdr p) b))))
+             (t (let ((p (split-at b (fx- i na)))) (cons (join a (car p)) (cdr p)))))))))
 
   ;; Err text unless i is a char boundary of r.
   (def- check-off ((r Rope) (i i64)) -> (? str)
