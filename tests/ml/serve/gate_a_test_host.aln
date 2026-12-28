@@ -1,0 +1,64 @@
+;;; Native helpers for Gate A: loopback port scan and rollback server.
+(import str :as s)
+
+(extern-c socket "socket" ((family i32) (kind i32) (protocol i32)) -> i32)
+(extern-c bind-socket "bind" ((fd i32) (addr c-ptr) (addr-len u32)) -> i32)
+(extern-c close "close" ((fd i32)) -> i32)
+(extern-c malloc "malloc" ((size u64)) -> c-ptr)
+(extern-c free "free" ((p c-ptr)) -> void)
+(extern-c getpid "getpid" () -> i32)
+
+;; Close every socket in the attempted range, even after a failed bind.
+(def- close-all ((fds (list i64))) -> bool !ffi
+  (if (null fds) t
+    (let ((rc (close (car fds))))
+      (if (fx= rc 0) (close-all (cdr fds)) (error "cannot close port probe socket")))))
+
+;; Bind all 52 sockets at once on 127.0.0.1, with no reuse flags.
+(def- bind-range ((addr c-ptr) (port i64) (left i64) (fds (list i64))) -> bool !ffi
+  (if (fx= left 0) (close-all fds)
+    (let ((fd (socket 2 1 0)))
+      (ffi-write-u8 addr 2 (fx/ port 256))
+      (ffi-write-u8 addr 3 (fxmod port 256))
+      (cond ((fx< fd 0) (progn (close-all fds) nil))
+            ((fx= (bind-socket fd addr 16) 0) (bind-range addr (fx+ port 1) (fx- left 1) (cons fd fds)))
+            (t (progn (close-all (cons fd fds)) nil))))))
+
+;; Scan each candidate exactly once from the PID-dependent start.
+(def- scan ((addr c-ptr) (from i64) (span i64) (i i64) (left i64)) -> i64 !ffi
+  (if (fx= left 0) -1
+    (let ((port (fx+ from i)))
+      (if (bind-range addr port 52 nil) port
+        (scan addr from span (fxmod (fx+ i 1) span) (fx- left 1))))))
+
+;; Preserve both fallback ranges when the kernel's ephemeral range is too low.
+(def- free-port ((lo i64) (hi i64)) -> i64 !ffi
+  (let* ((low (if (fx>= lo 11052) 11000 1024)) (high (fx- lo 52))
+         (from (cond ((fx>= high low) low) ((fx< hi 65484) (fx+ hi 1)) (t 11000)))
+         (to (if (fx>= high low) high 65484)) (span (fx+ (fx- to from) 1))
+         (addr (malloc 16)))
+    (if (ffi-ptr-null? addr) (error "cannot allocate sockaddr_in") nil)
+    ;; Linux sockaddr_in with a zeroed padding field and network-order address.
+    (ffi-write-i64 addr 0 0)
+    (ffi-write-i64 addr 8 0)
+    (ffi-write-u8 addr 0 2)
+    (ffi-write-u8 addr 4 127)
+    (ffi-write-u8 addr 7 1)
+    (let ((result (scan addr from span (fxmod (fx* (getpid) 7919) span) span)))
+      (free addr)
+      result)))
+
+;; The rollback fixture passes the broker check, then exits with the planted error.
+(def main () -> i64 (!io !fs-ro !ffi !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (not (null args)) (equal (car args) "--selftest-broker"))
+       (print "[selftest-broker PASS] mock") 0)
+      ((equal args '("--find-ports"))
+       (let* ((range (xa-try (lambda () (read-file "/proc/sys/net/ipv4/ip_local_port_range"))))
+              (words (if (eq (at range 0) 'ok) (s/split-ws (at range 1)) nil))
+              (lo (if (fx= (len words) 2) (or (s/parse-int-strict (car words)) 32768) 32768))
+              (hi (if (fx= (len words) 2) (or (s/parse-int-strict (car (cdr words))) 60999) 60999))
+              (port (free-port lo hi)))
+         (if (fx< port 0) 1 (progn (print port) 0))))
+      (t 9))))

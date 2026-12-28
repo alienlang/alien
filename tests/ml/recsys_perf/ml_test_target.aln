@@ -1,0 +1,17 @@
+;;; Native target selection for in-tree standalone ABI test drivers.
+(module ml_test_target
+  (export host-target)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Refuse an unknown host rather than emitting an object for a guessed ISA.
+  (def host-target () -> str !exec
+    (let* ((r (sh/exec-cmd (list "uname" "-sm") ""))
+           (host (s/trim (at r 1))))
+      (cond
+        ((not (fx= (at r 0) 0)) (error (cat "uname -sm: " (at r 2))))
+        ((equal host "Linux x86_64") "x86-64-linux")
+        ((equal host "Linux aarch64") "aarch64-linux")
+        ((equal host "Darwin x86_64") "x86-64-apple-darwin")
+        ((or (equal host "Darwin arm64") (equal host "Darwin aarch64")) "aarch64-apple-darwin")
+        (t (error (cat "unknown native target: " host)))))))

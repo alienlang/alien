@@ -1,15 +1,15 @@
 #!/usr/bin/env alien-run
-;;; tests/ml/fixtures/rt_ffi_abi_check.aln -- Compile-only check of rt_ffi_abi.aln against the C headers.
+;;; tests/ml/fixtures/rt_ffi_abi_check.aln -- Compile-only check against ext/ml/rt_ffi_api.h and ext/ml/rt_dlpack.h.
 ;;;
 ;;;   build/alien-run --lib-dir lib tests/ml/fixtures/rt_ffi_abi_check.aln <cc> ...
 ;;;
-;;; Turns every table row into one _Static_assert and pipes the result to each <cc> -fsyntax-only -Werror. The public header is
-;;; included first, so it must also compile on its own. Negative controls then change one row at a time, as a header
+;;; Turns every table row into one _Static_assert and pipes the result to each <cc> -fsyntax-only -Werror. rt_ffi_api.h is
+;;; included first, followed by rt_dlpack.h before system headers. Negative controls change one row at a time, as a header
 ;;; change would, and each must fail to compile with the changed row named in the diagnostics.
 
 (import sh :as sh)
 (import str :as s)
-(import rt_ffi_abi :only (abi-table))
+(import rt_ffi_abi :only (abi-table fn-name))
 
 ;; f of every element of xs, joined with sep.
 (def- join-map ((f (fn (any) str)) (xs (list any)) (sep str)) -> str (string-join (each f xs) sep))
@@ -24,6 +24,7 @@
                                   '(nil))) (str x)))
     ((eq (car x) '*) (cat (c-type (nth 1 x)) " *"))
     ((eq (car x) '*c) (cat "const " (c-type (nth 1 x)) " *"))
+    ((eq (car x) 'const) (cat (c-type (nth 1 x)) " const"))
     ((eq (car x) 'fn) (cat (c-type (nth 1 x)) " (*)(" (if (null (cddr x)) "void" (join-map c-type (cddr x) ", ")) ")"))
     (t (join-map c-type x " "))))
 
@@ -47,7 +48,7 @@
 
 ;; The assertions of a function row, a field row and a constant row.
 (def- fn-line ((r any)) -> str
-  (assertion nil (car r) (has-type (cat "&alien_ml_ffi_" (car r)) (cons 'fn (cdr r)))))
+  (assertion nil (car r) (has-type (cat "&" (fn-name (car r))) (cons 'fn (cdr r)))))
 (def- field-line ((r any)) -> str
   (let ((ty (c-type (nth 2 r))) (m (car r)))
     (assertion (nth 1 r) m
@@ -58,7 +59,7 @@
 ;; The translation unit for a table. The first header must need no other.
 (def- source ((tb any)) -> str
   (cat (join-map (lambda ((h any)) -> str (cat "#include " (str h) "\n"))
-                 '("\"rt_ffi_api.h\"" "<dlfcn.h>" "<errno.h>" "<pthread.h>" "<signal.h>" "<sys/mman.h>" "<sys/utsname.h>" "<unistd.h>") "")
+                 '("\"rt_ffi_api.h\"" "\"rt_dlpack.h\"" "<dlfcn.h>" "<errno.h>" "<pthread.h>" "<signal.h>" "<sys/mman.h>" "<sys/utsname.h>" "<unistd.h>") "")
        "#if __linux__\n#include <sys/syscall.h>\n#include <ucontext.h>\n#endif\n"
        (join-map fn-line (nth 0 tb) "") (join-map field-line (nth 1 tb) "") (join-map const-line (nth 2 tb) "")))
 
@@ -86,11 +87,21 @@
     (0 "download_f32_as_f64" i32 (* state) u64 (* f64) i64 (* i64) u32)
     (0 "download" i32 (* state) u64 (* void) u64 (* u32))
     (0 "session_id" u32 (* state))
+    (0 "pinned_alloc" i32 (* state) (* (* void)) u64)
+    (0 "gpu_create" (* state) (*c char) i64 i32)
+    (0 "plan_run_handles" i32 (* state) i32 (*c i64) i32 (* i64) i32 (* i32) u64)
+    (0 "plan_sync_io" i32 (* state) i32 (*c i64) (* (*c void)) (*c u64) i32
+     (* i64) (* (const (* void))) (*c u64) (* u64) i32 (* i32) u32)
+    (0 "dlpack_load_ptx" i32 (* state) (*c char) u32 u32 u32 u32 (*c char) u64 (* i64))
     (1 "dl_tensor.ndim" nil dl 20 i32)
     (1 "dl_tensor.shape" nil dl 24 (* i32))
     (1 "dl_tensor.device.device_type" nil dl 8 i64)
     (2 "RT_FFI_E_OVERFLOW" nil -5)
     (2 "RT_FFI_DEVICE_CPU" nil 0)
+    (2 "RT_FFI_U32" nil 4)
+    (2 "RT_FFI_I64" nil 3)
+    (2 "RT_FFI_PLAN_CG_PATCH" nil 4)
+    (2 "RT_FFI_PLAN_REUSE_OUTS" nil 2)
     (3 "RTLD_NOW | RTLD_LOCAL" nil 99)))
 
 ;; Table tb with drift d applied.
@@ -117,7 +128,7 @@
   (if (null ccs)
     bad
     (let* ((cc (car ccs)) (r (compile-table cc tb)) (ok (fx= (at r 0) 0)) (m (if ok (missed cc tb (drifts) 0) (len (drifts)))))
-      (print (cat (if ok "[PASS] " "[FAIL] ") "the Alien ABI table matches ext/ml/rt_ffi_api.h (" cc ")" (if ok "" (cat "\n" (at r 2)))))
+      (print (cat (if ok "[PASS] " "[FAIL] ") "the Alien ABI table matches ext/ml/rt_ffi_api.h and ext/ml/rt_dlpack.h (" cc ")" (if ok "" (cat "\n" (at r 2)))))
       (print (cat (if (fx= m 0) "[PASS] " "[FAIL] ") (str (fx- (len (drifts)) m)) "/" (str (len (drifts))) " drifted rows are rejected (" cc ")"))
       (check-all (cdr ccs) tb (fx+ bad (fx+ (if ok 0 1) m))))))
 

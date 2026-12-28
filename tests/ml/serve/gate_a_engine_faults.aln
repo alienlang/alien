@@ -1,0 +1,137 @@
+;;; Forwarding library for Gate A engine fault injection. The gate opens and
+;;; hashes this file instead of the production library on the fault runs.
+
+(extern-c lookup "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c open-library "dlopen" ((path c-ptr) (mode i32)) -> c-ptr)
+(extern-c getenv "getenv" ((name c-str)) -> c-ptr)
+
+(extern-c bump! "gate_a_fault_bump" ((off i64)) -> u64)
+(extern-c count-at "gate_a_fault_count" ((off i64)) -> u64)
+(extern-c get-library "gate_a_fault_get" () -> c-ptr)
+(extern-c set-library "gate_a_fault_set" ((lib c-ptr)) -> c-ptr)
+
+;; Read the configured fault (the empty string means forwarding only).
+(def- fault () -> str !ffi
+  (let ((p (getenv "GATE_A_FAULT")))
+    (if (ffi-ptr-null? p) "" (or (ffi-read-cstr p 256) ""))))
+
+;; Look up the real implementation on the actual production library handle.
+(def- real ((name str)) -> c-ptr !ffi
+  (let* ((old (get-library))
+         (lib (if (ffi-ptr-null? old) (open-library (getenv "GATE_A_REAL") 2) old)))
+    (if (ffi-ptr-null? lib) (error "cannot open the real Gate A engine") nil)
+    (let ((fn (lookup (if (ffi-ptr-null? old) (set-library lib) lib) name)))
+      (if (ffi-ptr-null? fn) (error (cat "missing real Gate A engine symbol: " name)) fn))))
+
+;; Forward as_ffi_create.
+(def- as-ffi-create ((a int) (b i64) (c i64) (d i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) (real "as_ffi_create") a b c d))
+(export-c "as_ffi_create" as-ffi-create ((a c-ptr) (b i64) (c i64) (d i64)) -> i64)
+
+;; Forward as_ffi_destroy.
+(def- as-ffi-destroy ((a i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64) -> void) (real "as_ffi_destroy") a)
+  0)
+(export-c "as_ffi_destroy" as-ffi-destroy ((a i64)) -> void)
+
+;; Forward as_ffi_get_info.
+(def- as-ffi-get-info ((a i64) (b i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64) -> i64) (real "as_ffi_get_info") a b))
+(export-c "as_ffi_get_info" as-ffi-get-info ((a i64) (b i64)) -> i64)
+
+;; Forward as_ffi_reset_step.
+(def- as-ffi-reset-step ((a i64) (b i64) (c i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64) -> void) (real "as_ffi_reset_step") a b c)
+  0)
+(export-c "as_ffi_reset_step" as-ffi-reset-step ((a i64) (b i64) (c i64)) -> void)
+
+;; Forward as_ffi_add_block_delta.
+(def- as-ffi-add-block-delta ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64) -> i64) (real "as_ffi_add_block_delta") a b c d e))
+(export-c "as_ffi_add_block_delta" as-ffi-add-block-delta ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64)
+
+;; Forward as_ffi_add_token.
+(def- as-ffi-add-token ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64) -> i64) (real "as_ffi_add_token") a b c d e f))
+(export-c "as_ffi_add_token" as-ffi-add-token ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+
+;; Forward as_ffi_add_decode_row.
+(def- as-ffi-add-decode-row ((a i64) (b i64) (c i64) (kv-len i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (real "as_ffi_add_decode_row") a b c kv-len))
+(export-c "as_ffi_add_decode_row" as-ffi-add-decode-row ((a i64) (b i64) (c i64) (kv-len i64)) -> i64)
+
+;; Forward as_ffi_add_prefill_seq.
+(def- as-ffi-add-prefill-seq ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64) -> i64) (real "as_ffi_add_prefill_seq") a b c d e f))
+(export-c "as_ffi_add_prefill_seq" as-ffi-add-prefill-seq ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+
+;; Forward as_ffi_add_logits_row.
+(def- as-ffi-add-logits-row ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64) -> i64) (real "as_ffi_add_logits_row") a b c d e f g h))
+(export-c "as_ffi_add_logits_row" as-ffi-add-logits-row ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64)
+
+;; Forward as_ffi_launch.
+(def- as-ffi-launch ((a i64) (b i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64) -> i64) (real "as_ffi_launch") a b))
+(export-c "as_ffi_launch" as-ffi-launch ((a i64) (b i64)) -> i64)
+
+;; Forward as_ffi_wait.
+(def- as-ffi-wait ((a i64) (b i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64) -> i64) (real "as_ffi_wait") a b))
+(export-c "as_ffi_wait" as-ffi-wait ((a i64) (b i64)) -> i64)
+
+;; Inject the designated fault or forward as_ffi_get_sampled.
+(def- as-ffi-get-sampled ((a i64) (b i64) (c i64)) -> i64 !ffi
+  (let* ((n (bump! 8)) (r (call-c-fn (c-fn (i64 i64 i64) -> i64) (real "as_ffi_get_sampled") a b c)) (f (fault)))
+    (cond ((and (fx= n 1) (equal f "stub-topk")) 10)
+          ((and (fx= n 1) (equal f "stub-vocab")) 256)
+          ((and (fx= (count-at 0) 15) (fx= c 2) (equal f "stub-padded-decode")) 1)
+          ((and (fx= c 5) (equal f "stub-awq-row")) 1)
+          (t r))))
+(export-c "as_ffi_get_sampled" as-ffi-get-sampled ((a i64) (b i64) (c i64)) -> i64)
+
+;; Forward as_ffi_compile_fsm.
+(def- as-ffi-compile-fsm ((a i64) (b int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr) -> i64) (real "as_ffi_compile_fsm") a b))
+(export-c "as_ffi_compile_fsm" as-ffi-compile-fsm ((a i64) (b c-ptr)) -> i64)
+
+;; Forward as_ffi_fsm_release.
+(def- as-ffi-fsm-release ((a i64) (b i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64) -> void) (real "as_ffi_fsm_release") a b)
+  0)
+(export-c "as_ffi_fsm_release" as-ffi-fsm-release ((a i64) (b i64)) -> void)
+
+;; Inject the designated fault or forward as_engine_copy_logits_fp32.
+(def- as-engine-copy-logits-fp32 ((a int) (b i64) (c int) (d i64)) -> i64 !ffi
+  (let* ((n (bump! 0)) (r (call-c-fn (c-fn (c-ptr i32 c-ptr i32) -> i32) (real "as_engine_copy_logits_fp32") a b c d)) (f (fault)))
+    (cond ((and (fx= n 1) (equal f "stub-finite")) (ffi-write-i32 c 40 2143289344))
+          ((or (and (fx= n 10) (equal f "stub-padded-prefill"))
+               (and (fx= n 164) (equal f "stub-kernel"))) (ffi-write-i32 c 40 1120403456)))
+    r))
+(export-c "as_engine_copy_logits_fp32" as-engine-copy-logits-fp32 ((a c-ptr) (b i32) (c c-ptr) (d i32)) -> i32)
+
+;; Inject the designated fault or forward as_engine_verify_awq_dequant.
+(def- as-engine-verify-awq-dequant ((a int) (b i64) (c int) (d i64) (e i64)) -> f64 !ffi
+  (let ((n (bump! 12)) (f (fault)))
+    (if (or (and (fx= n 2) (equal f "stub-dequant-nan"))
+            (and (fx= n 3) (equal f "stub-dequant-inf"))) 0.0 (call-c-fn (c-fn (c-ptr i32 c-ptr i32 i32) -> f32) (real "as_engine_verify_awq_dequant") a b c d e))))
+(export-c "as_engine_verify_awq_dequant" as-engine-verify-awq-dequant ((a c-ptr) (b i32) (c c-ptr) (d i32) (e i32)) -> f32)
+
+;; Inject the designated fault or forward as_engine_verify_fused_epilogues.
+(def- as-engine-verify-fused-epilogues () -> i64 !ffi
+  (let ((f (fault)))
+    (if (or (equal f "stub-epilogue") (equal f "stub-rollback")) 7 (call-c-fn (c-fn () -> i32) (real "as_engine_verify_fused_epilogues")))))
+(export-c "as_engine_verify_fused_epilogues" as-engine-verify-fused-epilogues () -> i32)
+
+;; Forward as_engine_get_desc_buf.
+(def- as-engine-get-desc-buf ((a int) (b i64)) -> int !ffi
+  (call-c-fn (c-fn (c-ptr i32) -> c-ptr) (real "as_engine_get_desc_buf") a b))
+(export-c "as_engine_get_desc_buf" as-engine-get-desc-buf ((a c-ptr) (b i32)) -> c-ptr)
+
+;; Inject the designated fault or forward as_engine_launch_step.
+(def- as-engine-launch-step ((a int) (b i64)) -> i64 !ffi
+  (let ((n (bump! 4)) (f (fault)))
+    (if (and (string-eq-at f 0 "stub-raw") (fx> (len f) 8) (fx= n (fx- (at f 8) 48)))
+      (if (or (fx= n 6) (fx= n 7) (fx= n 9)) -1 0)
+      (call-c-fn (c-fn (c-ptr i32) -> i32) (real "as_engine_launch_step") a b))))
+(export-c "as_engine_launch_step" as-engine-launch-step ((a c-ptr) (b i32)) -> i32)

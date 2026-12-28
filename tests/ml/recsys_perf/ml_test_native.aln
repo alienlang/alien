@@ -1,0 +1,76 @@
+;;; Exact native buffers for the RecSys CUDA and runtime ABI test drivers.
+;;; The C boundary uses c-ptr. Hosted ffi-read-ptr and containers carry pointer
+;;; bits as exact int values, never as signed i64.
+(module ml_test_native
+  (export malloc! free! free-all! fill! copy! exact-i32s exact-u64s exact-ptrs assert! status! f32-bits f32-round small)
+  (import ml.bin_codec :as bc)
+
+  (extern-c malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c free "free" ((p c-ptr)) -> void)
+  (extern-c memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+
+  ;; Stop the subprocess with the assertion label instead of using invalid ABI outputs.
+  (def assert! ((has bool) (label str)) -> bool
+    (if has t (error label)))
+
+  ;; Narrow a bounded word produced by exact integer arithmetic.
+  (def small ((x int)) -> i64
+    (if (fixnump x) x (error "expected a fixnum-sized word")))
+
+  ;; Demand the exact success code at a native call boundary.
+  (def status! ((rc i64) (label str)) -> bool
+    (assert! (fx= rc 0) (cat label ": rc=" (str rc))))
+
+  ;; Allocate exactly n bytes; do not initialize unless the caller asks.
+  (def malloc! ((n i64)) -> int !ffi
+    (let ((p (malloc n)))
+      (if (ffi-ptr-null? p) (error (cat "malloc failed: " (str n))) p)))
+
+  ;; Release one owned allocation.
+  (def free! ((p int)) -> bool !ffi (free p) t)
+
+  ;; Release all independently owned buffers.
+  (def free-all! ((ps (list int))) -> bool !ffi
+    (if (null ps) t (progn (free! (car ps)) (free-all! (cdr ps)))))
+
+  ;; Initialize all requested bytes; a non-matching sentinel may be intentional.
+  (def fill! ((p int) (v i64) (n i64)) -> bool !ffi
+    (assert! (= (memset p v n) p) "memset destination"))
+
+  ;; Copy an exact span between independently allocated buffers.
+  (def copy! ((dst int) (src int) (n i64)) -> bool !ffi
+    (assert! (= (memcpy dst src n) dst) "memcpy destination"))
+
+  ;; Pack fixed-width cells, without initializing bytes outside their widths.
+  (def- write-i32s! ((p int) (vs (list i64)) (off i64)) -> int !ffi
+    (if (null vs) p
+      (progn (ffi-write-i32 p off (car vs)) (write-i32s! p (cdr vs) (fx+ off 4)))))
+
+  ;; Build a C int32_t[]; the caller frees it.
+  (def exact-i32s ((vs (list i64))) -> int !ffi
+    (write-i32s! (malloc! (fx* 4 (len vs))) vs 0))
+
+  ;; Pack unsigned 64-bit cells (including CUDA device addresses).
+  (def- write-u64s! ((p int) (vs (list int)) (off i64)) -> int !ffi
+    (if (null vs) p
+      (progn (ffi-write-u64 p off (car vs)) (write-u64s! p (cdr vs) (fx+ off 8)))))
+
+  ;; Build a C uint64_t[]; the caller frees it.
+  (def exact-u64s ((vs (list int))) -> int !ffi
+    (write-u64s! (malloc! (fx* 8 (len vs))) vs 0))
+
+  ;; Populate a native pointer array with pointer values, not Alien references.
+  (def- write-ptrs! ((p int) (vs (list int)) (off i64)) -> int !ffi
+    (if (null vs) p
+      (progn (ffi-write-ptr p off (car vs)) (write-ptrs! p (cdr vs) (fx+ off 8)))))
+
+  ;; Build a C void *[]; the caller frees it, not the pointed-to buffers.
+  (def exact-ptrs ((vs (list int))) -> int !ffi
+    (write-ptrs! (malloc! (fx* 8 (len vs))) vs 0))
+
+  ;; Encode using round-to-nearest-even, as with the original float cast.
+  (def f32-bits ((x f64)) -> i64 (bc/f32-to-bits x))
+
+  ;; Return the value represented by the rounded storage bits.
+  (def f32-round ((x f64)) -> f64 (bc/bits-to-f32 (f32-bits x))))

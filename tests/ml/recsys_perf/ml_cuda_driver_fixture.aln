@@ -1,0 +1,263 @@
+;;; Shared native CUDA Driver API test boundary and legacy fixture codecs.
+(module ml_cuda_driver_fixture
+  (export open! context! destroy! sync launch! load! unload! alloc! up! down! free! free-all!
+          params! event! event-record! event-wait! event-time! event-drop! packed-value pack-value!
+          lcg-next exp log log1p abs-f64 finite? run-trap!)
+  (import ml_test_native :as n)
+  (import ml.bin_codec :as bc)
+  (import sh :as sh)
+
+  (extern-c open-library "dlopen" ((name c-str) (flags i32)) -> c-ptr)
+  (extern-c lookup "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+  (extern-c close-library "dlclose" ((h c-ptr)) -> i32)
+  (extern-c skip-exit "exit" ((code i32)) -> void)
+  (extern-c c-exp "exp" ((x f64)) -> f64)
+  (extern-c c-log "log" ((x f64)) -> f64)
+  (extern-c c-log1p "log1p" ((x f64)) -> f64)
+
+  ;; Resolve v2 first, then the legacy spelling, without deciding skip versus failure.
+  (def- lookup-symbol ((lib int) (name str) (legacy str)) -> int !ffi
+    (let ((p (lookup lib name)))
+      (if (and (ffi-ptr-null? p) (not (equal legacy ""))) (lookup lib legacy) p)))
+
+  ;; Check the entire required API before cuInit or any test check can run.
+  (def- preflight! ((lib int) (rows (list any))) -> bool (!ffi !io)
+    (if (null rows) t
+      (let ((r (car rows)))
+        (if (ffi-ptr-null? (lookup-symbol lib (car r) (nth 1 r)))
+          (progn (print (cat "[SKIP] CUDA driver: missing symbol " (car r))) (skip-exit 77) nil)
+          (preflight! lib (cdr rows))))))
+
+  ;; Find the driver and resolve all required symbols before returning it to a host.
+  (def open! () -> int (!ffi !io)
+    (let* ((h (open-library "libcuda.so.1" 1)) (lib (if (ffi-ptr-null? h) (open-library "libcuda.so" 1) h)))
+      (if (ffi-ptr-null? lib) nil
+        (preflight! lib '(("cuInit" "") ("cuDeviceGet" "") ("cuCtxCreate_v2" "cuCtxCreate")
+                         ("cuCtxDestroy_v2" "cuCtxDestroy") ("cuCtxSynchronize" "") ("cuModuleLoadDataEx" "")
+                         ("cuModuleGetFunction" "") ("cuModuleUnload" "") ("cuMemAlloc_v2" "cuMemAlloc")
+                         ("cuMemFree_v2" "cuMemFree") ("cuMemcpyHtoD_v2" "cuMemcpyHtoD")
+                         ("cuMemcpyDtoH_v2" "cuMemcpyDtoH") ("cuLaunchKernel" "") ("cuEventCreate" "")
+                         ("cuEventRecord" "") ("cuEventSynchronize" "") ("cuEventElapsedTime" "")
+                         ("cuEventDestroy_v2" ""))))
+      lib))
+
+  ;; After preflight, a missing symbol is a real failure, never a late skip.
+  (def- symbol ((lib int) (name str) (legacy str)) -> int !ffi
+    (let ((fn (lookup-symbol lib name legacy)))
+      (if (ffi-ptr-null? fn) (error (cat "CUDA driver: missing symbol after preflight " name)) fn)))
+
+  ;; Bind the native ABI of cuInit.
+  (def- init ((lib int) (flags i64)) -> i64 !ffi
+    (call-c-fn (c-fn (u32) -> i32) (symbol lib "cuInit" "") flags))
+
+  ;; Bind the native ABI of cuDeviceGet.
+  (def- device ((lib int) (p int) (ord i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr i32) -> i32) (symbol lib "cuDeviceGet" "") p ord))
+
+  ;; Bind the native ABI of cuCtxCreate_v2.
+  (def- ctx-create ((lib int) (p int) (flags i64) (dev i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u32 i32) -> i32) (symbol lib "cuCtxCreate_v2" "cuCtxCreate") p flags dev))
+
+  ;; Bind the native ABI of cuCtxDestroy_v2.
+  (def- ctx-destroy ((lib int) (ctx int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr) -> i32) (symbol lib "cuCtxDestroy_v2" "cuCtxDestroy") ctx))
+
+  ;; Bind the native ABI of cuCtxSynchronize.
+  (def sync ((lib int)) -> i64 !ffi
+    (call-c-fn (c-fn () -> i32) (symbol lib "cuCtxSynchronize" "")))
+
+  ;; Bind the native ABI of cuModuleLoadDataEx.
+  (def- mod-load ((lib int) (p int) (ptx str)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr c-str u32 c-ptr c-ptr) -> i32) (symbol lib "cuModuleLoadDataEx" "") p ptx 0 0 0))
+
+  ;; Bind the native ABI of cuModuleGetFunction.
+  (def- mod-get ((lib int) (p int) (m int) (name str)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (symbol lib "cuModuleGetFunction" "") p m name))
+
+  ;; Bind the native ABI of cuModuleUnload.
+  (def- mod-unload ((lib int) (m int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr) -> i32) (symbol lib "cuModuleUnload" "") m))
+
+  ;; Bind the native ABI of cuMemAlloc_v2.
+  (def- mem-alloc ((lib int) (p int) (n int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u64) -> i32) (symbol lib "cuMemAlloc_v2" "cuMemAlloc") p n))
+
+  ;; Bind the native ABI of cuMemFree_v2.
+  (def- mem-free ((lib int) (d int)) -> i64 !ffi
+    (call-c-fn (c-fn (u64) -> i32) (symbol lib "cuMemFree_v2" "cuMemFree") d))
+
+  ;; Bind the native ABI of cuMemcpyHtoD_v2.
+  (def- mem-up ((lib int) (d int) (h int) (n int)) -> i64 !ffi
+    (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (symbol lib "cuMemcpyHtoD_v2" "cuMemcpyHtoD") d h n))
+
+  ;; Bind the native ABI of cuMemcpyDtoH_v2.
+  (def- mem-down ((lib int) (h int) (d int) (n int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (symbol lib "cuMemcpyDtoH_v2" "cuMemcpyDtoH") h d n))
+
+  ;; Bind the native ABI of cuLaunchKernel.
+  (def launch! ((lib int) (fn int) (gx i64) (gy i64) (gz i64) (bx i64) (p int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (symbol lib "cuLaunchKernel" "") fn gx gy gz bx 1 1 0 0 p 0))
+
+  ;; Bind the native ABI of cuEventCreate.
+  (def- evt-create ((lib int) (p int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u32) -> i32) (symbol lib "cuEventCreate" "") p 0))
+
+  ;; Bind the native ABI of cuEventRecord.
+  (def- evt-record ((lib int) (e int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (symbol lib "cuEventRecord" "") e 0))
+
+  ;; Bind the native ABI of cuEventSynchronize.
+  (def- evt-sync ((lib int) (e int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr) -> i32) (symbol lib "cuEventSynchronize" "") e))
+
+  ;; Bind the native ABI of cuEventElapsedTime.
+  (def- evt-time ((lib int) (out int) (a int) (b int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (symbol lib "cuEventElapsedTime" "") out a b))
+
+  ;; Bind the native ABI of cuEventDestroy_v2.
+  (def- evt-drop ((lib int) (e int)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr) -> i32) (symbol lib "cuEventDestroy_v2" "") e))
+
+  ;; Use libm exp as in the original FP64 reference.
+  (def exp ((x f64)) -> f64 !ffi (c-exp x))
+
+  ;; Use libm log as in the original FP64 reference.
+  (def log ((x f64)) -> f64 !ffi (c-log x))
+
+  ;; Use libm log1p as in the original FP64 reference.
+  (def log1p ((x f64)) -> f64 !ffi (c-log1p x))
+
+  ;; Return the context value, not its output cell, or null if ordinal zero is unavailable.
+  (def context! ((lib int)) -> int !ffi
+    (if (or (ffi-ptr-null? lib) (not (fx= (init lib 0) 0))) 0
+      (let ((dev (n/exact-i32s '(0))) (ctx (n/malloc! 8)))
+        (let ((out (if (and (fx= (device lib dev 0) 0) (fx= (ctx-create lib ctx 0 (ffi-read-i32 dev 0)) 0))
+                       (ffi-read-ptr ctx 0) 0)))
+          (n/free-all! (list dev ctx))
+          out))))
+
+  ;; Destroy the context and release the loader reference in the parent process.
+  (def destroy! ((lib int) (ctx int)) -> bool !ffi
+    (n/status! (ctx-destroy lib ctx) "cuCtxDestroy")
+    (n/status! (close-library lib) "dlclose CUDA driver"))
+
+  ;; Load PTX and obtain the address written by cuModuleGetFunction.
+  (def load! ((lib int) (name str) (ptx str)) -> (pair int int) !ffi
+    (let ((mod (n/malloc! 8)) (fn (n/malloc! 8)))
+      (n/status! (mod-load lib mod ptx) (cat name ": cuModuleLoadDataEx"))
+      (let ((m (ffi-read-ptr mod 0)))
+        (n/status! (mod-get lib fn m name) (cat name ": cuModuleGetFunction"))
+        (let ((f (ffi-read-ptr fn 0)))
+          (n/free-all! (list mod fn))
+          (cons m f)))))
+
+  ;; Release a module after its last launch.
+  (def unload! ((lib int) (m int)) -> bool !ffi
+    (n/status! (mod-unload lib m) "cuModuleUnload"))
+
+  ;; Obtain a CUDA device address from its exact 8-byte output cell.
+  (def alloc! ((lib int) (bytes i64)) -> int !ffi
+    (let ((p (n/malloc! 8)))
+      (n/status! (mem-alloc lib p bytes) "cuMemAlloc")
+      (let ((d (ffi-read-u64 p 0))) (n/free! p) d)))
+
+  ;; Transfer across address spaces explicitly; the GPU address is never dereferenced by the host.
+  (def up! ((lib int) (d int) (h int) (bytes i64)) -> bool !ffi
+    (n/status! (mem-up lib d h bytes) "cuMemcpyHtoD"))
+
+  ;; Download exactly the requested span without filling the host buffer first.
+  (def down! ((lib int) (h int) (d int) (bytes i64)) -> bool !ffi
+    (n/status! (mem-down lib h d bytes) "cuMemcpyDtoH"))
+
+  ;; Free only original allocation bases, not the offset views sent to CUDA.
+  (def free! ((lib int) (d int)) -> bool !ffi (n/status! (mem-free lib d) "cuMemFree"))
+
+  ;; Free the allocation bases in driver order.
+  (def free-all! ((lib int) (ds (list int))) -> bool !ffi
+    (if (null ds) t (progn (free! lib (car ds)) (free-all! lib (cdr ds)))))
+
+  ;; Populate the void ** vector with pointers into exact-width parameter storage.
+  (def- put-args! ((argv int) (data int) (xs (list int)) (width i64) (i i64)) -> bool !ffi
+    (if (null xs) t
+      (progn
+        (ffi-write-ptr argv (fx* i 8) data)
+        (if (fx= width 8) (ffi-write-u64 data 0 (car xs)) (ffi-write-i32 data 0 (car xs)))
+        (put-args! argv (ffi-ptr-add data width) (cdr xs) width (fx+ i 1)))))
+
+  ;; All u64 arguments precede all u32/f32-bit arguments in both launch ABIs.
+  (def params! ((wide (list int)) (narrow (list int))) -> (pair int int) !ffi
+    (let* ((nw (len wide)) (nb (fx* nw 8)) (argv (n/malloc! (fx* 8 (fx+ nw (len narrow)))))
+           (data (n/malloc! (fx+ nb (fx* 4 (len narrow))))))
+      (put-args! argv data wide 8 0)
+      (put-args! argv (ffi-ptr-add data nb) narrow 4 nw)
+      (cons argv data)))
+
+  ;; Consume an event output cell only after the call succeeds.
+  (def event! ((lib int)) -> int !ffi
+    (let ((p (n/malloc! 8)))
+      (n/status! (evt-create lib p) "cuEventCreate")
+      (let ((e (ffi-read-ptr p 0))) (n/free! p) e)))
+
+  ;; Start or end a timing interval on the default stream.
+  (def event-record! ((lib int) (e int)) -> bool !ffi
+    (n/status! (evt-record lib e) "cuEventRecord"))
+
+  ;; Wait for the recorded event.
+  (def event-wait! ((lib int) (e int)) -> bool !ffi
+    (n/status! (evt-sync lib e) "cuEventSynchronize"))
+
+  ;; Retrieve the elapsed milliseconds, initialized to zero as in the base driver.
+  (def event-time! ((lib int) (a int) (b int)) -> f64 !ffi
+    (let ((p (n/malloc! 4)))
+      (ffi-write-f32 p 0 0.0)
+      (n/status! (evt-time lib p a b) "cuEventElapsedTime")
+      (let ((x (ffi-read-f32 p 0))) (n/free! p) x)))
+
+  ;; Release one timing event.
+  (def event-drop! ((lib int) (e int)) -> bool !ffi
+    (n/status! (evt-drop lib e) "cuEventDestroy"))
+
+  ;; The fixture's LCG wraps exactly like uint64_t.
+  (def lcg-next ((rng int)) -> int
+    (mod (+ (* rng 6364136223846793005) 1442695040888963407) 18446744073709551616))
+
+  ;; Preserve the old half decoder, including flushing exponent-zero values.
+  (def- unhalf ((h i64)) -> f64
+    (let* ((s (fxshl (fxand h 32768) 16)) (e (fxand (fxshr h 10) 31)) (m (fxand h 1023)))
+      (bc/bits-to-f32 (if (fx= e 0) s (fxor s (fxor (fxshl (fx+ e 112) 23) (fxshl m 13)))))))
+
+  ;; Prefix rounds the whole half word; listwise ORs the rounded mantissa.
+  ;; Keep both original routines, including their distinct exponent carry.
+  (def- tohalf ((u i64) (prefix bool)) -> i64
+    (let ((s (fxand (fxshr u 16) 32768)) (e (fx- (fxand (fxshr u 23) 255) 112)) (m (fxand u 8388607)))
+      (cond ((fx<= e 0) s) ((fx>= e 31) (fxor s 31744))
+            (prefix (let* ((word (fxor s (fxor (fxshl e 10) (fxshr m 13)))) (rem (fxand m 8191)))
+                      (if (or (fx> rem 4096) (and (fx= rem 4096) (fx= (fxand word 1) 1))) (fx+ word 1) word)))
+            (t (fxor s (fxor (fxshl e 10) (fxshr (fx+ (fx+ m 4095) (fxand (fxshr m 13) 1)) 13)))))))
+
+  ;; Store raw f32/bf16/f16 and return the value decoded from those raw bits.
+  (def pack-value! ((p int) (off i64) (dt i64) (x f64) (prefix bool)) -> f64 !ffi
+    (let ((u (n/f32-bits x)))
+      (if (fx= dt 0) (progn (ffi-write-i32 p off u) (bc/bits-to-f32 u))
+        (let ((h (if (fx= dt 1) (fxand (fxshr (fx+ (fx+ u 32767) (fxand (fxshr u 16) 1)) 16) 65535) (tohalf u prefix))))
+          (ffi-write-u8 p off (fxand h 255))
+          (ffi-write-u8 p (fx+ off 1) (fxshr h 8))
+          (if (fx= dt 1) (bc/bits-to-f32 (fxshl h 16)) (unhalf h))))))
+
+  ;; Decode the downloaded element using exactly the fixture codec.
+  (def packed-value ((p int) (off i64) (dt i64)) -> f64 !ffi
+    (if (fx= dt 0) (ffi-read-f32 p off)
+      (let ((h (fxor (ffi-read-u8 p off) (fxshl (ffi-read-u8 p (fx+ off 1)) 8))))
+        (if (fx= dt 1) (bc/bits-to-f32 (fxshl h 16)) (unhalf h)))))
+
+  ;; Compare absolute differences without narrowing the reference values.
+  (def abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; NaN and either infinity must fail listwise loss/gradient checks.
+  (def finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Trap cases run in a fresh process so 719 cannot poison later launches.
+  (def run-trap! ((self str) (args (list str))) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd (cons self (cons "--trap" args)) "")))
+      (if (fx= (at r 0) 0) t
+        (progn (print-err (cat "trap child failed: " (string-join args " ") "\n" (at r 1) (at r 2))) nil)))))
