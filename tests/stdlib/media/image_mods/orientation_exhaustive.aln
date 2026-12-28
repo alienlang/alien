@@ -1,0 +1,53 @@
+;;; tests/stdlib/media/image_mods/orientation_exhaustive.aln -- Exhaustive D4 orientation matrix for image_mods.orientation.
+
+(module image_mods.orientation_exhaustive
+  (export test-orientation-exhaustive)
+  (import image :as img)
+  (import image_mods.fixtures :only (ok-img make-rgb copy-sub))
+  (import image_mods.orientation_d4_checks :only (check-img-d4-fmt))
+
+  ;; Checks all 8 packed formats (gray8, gray-alpha8, rgb8, rgba8, gray16, gray-alpha16, rgb16, rgba16) for shape (w, h).
+  (def- check-img-d4-shape ((w i64) (h i64)) -> bool
+    (and (check-img-d4-fmt w h 1 8)
+         (check-img-d4-fmt w h 2 8)
+         (check-img-d4-fmt w h 3 8)
+         (check-img-d4-fmt w h 4 8)
+         (check-img-d4-fmt w h 1 16)
+         (check-img-d4-fmt w h 2 16)
+         (check-img-d4-fmt w h 3 16)
+         (check-img-d4-fmt w h 4 16)))
+
+  ;; Verifies chunked vs flat image-apply-orientation parity across orientations 1..8.
+  (def- check-chunked-d4-oris ((flat img/Image) (chunked img/Image) (ori i64)) -> bool
+    (cond
+      ((fx> ori 8) t)
+      ((img/image-equal? (img/image-apply-orientation flat ori)
+                         (img/image-apply-orientation chunked ori))
+       (check-chunked-d4-oris flat chunked (fx+ ori 1)))
+      (t nil)))
+
+  ;; Exhaustive D4 parity across all 8 orientations, 8-bit/16-bit formats, odd/tile-crossing/1K-aliased widths, and chunks.
+  (def test-orientation-exhaustive () -> bool
+    (let* ((im17 (make-rgb 17 13))
+           (sb (img/image-bytes im17))
+           (c0 (copy-sub sb 0 (u8-vec-make 357 0) 0 357))
+           (c1 (copy-sub sb 357 (u8-vec-make 306 0) 0 306))
+           (cim17 (ok-img (img/image-make-chunked 17 13 3 8 'rgb (vec c0 c1) 7) "d4-chunked")))
+      (and (check-img-d4-shape 1 1)
+           (check-img-d4-shape 1 35)
+           (check-img-d4-shape 35 1)
+           (check-img-d4-shape 4 4)
+           (check-img-d4-shape 17 13)
+           (check-img-d4-shape 31 33)
+           (check-img-d4-shape 33 65)
+           (check-img-d4-shape 65 33)
+           ;; 1024-byte-aligned row strides exercising the tw=16 L1D-alias-avoidance tile path in media_d4_buf.
+           (check-img-d4-fmt 1024 17 1 8)
+           (check-img-d4-fmt 1024 17 3 8)
+           (check-img-d4-fmt 256 17 4 8)
+           (check-img-d4-fmt 256 17 2 16)
+           (check-img-d4-fmt 512 17 1 16)
+           (check-img-d4-fmt 256 17 3 16)
+           (check-img-d4-fmt 256 17 4 16)
+           (check-chunked-d4-oris im17 cim17 1))))
+)

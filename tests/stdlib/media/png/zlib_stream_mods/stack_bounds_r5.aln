@@ -1,0 +1,25 @@
+;;; tests/stdlib/media/png/zlib_stream_mods/stack_bounds_r5.aln -- R5 zlib stack and direct-stream bounds check.
+
+(module png.zlib_stream_mods.stack_bounds_r5
+  (export test-r5-zlib-stack-and-bounds)
+  (import result :as res)
+  (import png_zlib :as pz)
+  (import png.zlib_stream_mods.stack_bounds_builders :only (r5z-build-288 r5z-build-stream))
+
+  ;; Verifies R5 r5-block and stream-block stay O(1) stack on Wasm32 --wasm-no-tail-call and reject invalid direct-stream dims.
+  (def test-r5-zlib-stack-and-bounds () -> bool
+    (let* ((z288 (r5z-build-288 4000))
+           (ok-r5 (match (pz/zlib-inflate-png z288 0 (len z288) 288)
+                    ((res/Ok _) t) ((res/Err _) nil)))
+           (zst (r5z-build-stream 4000))
+           (ok-st (match (pz/zlib-inflate-direct-stream zst (list (cons 0 (len zst))) (len zst) 512 342 3)
+                    ((res/Ok pix) (fx= (u8-vec-len pix) (fx* (fx* 512 342) 3)))
+                    ((res/Err _) nil)))
+           (sl (list (cons 0 (len zst))))
+           (bad-dims (and (res/err-p (pz/zlib-inflate-direct-stream zst sl (len zst) 0 600000 3))
+                          (res/err-p (pz/zlib-inflate-direct-stream zst sl (len zst) -10 -100000 1))
+                          (res/err-p (pz/zlib-inflate-direct-stream zst sl (len zst) 512 342 0))
+                          (res/err-p (pz/zlib-inflate-direct-stream zst sl (len zst) 512 342 5))
+                          (res/err-p (pz/zlib-inflate-direct-stream zst sl (len zst) 1000000000 1000000000 3)))))
+      (and ok-r5 ok-st bad-dims)))
+)

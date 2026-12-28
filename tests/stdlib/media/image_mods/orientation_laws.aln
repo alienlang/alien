@@ -1,0 +1,36 @@
+;;; tests/stdlib/media/image_mods/orientation_laws.aln -- EXIF orientation law checks for image_mods.orientation.
+
+(module image_mods.orientation_laws
+  (export test-orientation)
+  (import image :as img)
+  (import image_ops :as ops)
+  (import image_mods.fixtures :only (ok-img))
+
+  ;; Tests all 8 EXIF orientation transforms and involution/composition laws.
+  (def test-orientation () -> bool
+    (let* ((bv (u8-vec-from-list (list 10 20 30 40 50 60)))
+           (im (ok-img (img/image-make 3 2 1 8 bv) "ori"))
+           (o1 (img/image-apply-orientation im 1))
+           (o2 (img/image-apply-orientation im 2))
+           (o3 (img/image-apply-orientation im 3))
+           (o4 (img/image-apply-orientation im 4))
+           (o5 (img/image-apply-orientation im 5))
+           (o6 (img/image-apply-orientation im 6))
+           (o7 (img/image-apply-orientation im 7))
+           (o8 (img/image-apply-orientation im 8)))
+      (and (img/image-equal? im o1)
+           (img/image-equal? im (img/image-apply-orientation o2 2))
+           (img/image-equal? im (img/image-apply-orientation o3 3))
+           (img/image-equal? im (img/image-apply-orientation o4 4))
+           (img/image-equal? im (img/image-apply-orientation o5 5))
+           (img/image-equal? im (img/image-apply-orientation o6 8))
+           (img/image-equal? im (img/image-apply-orientation o7 7))
+           (fx= (img/image-width o6) 2)
+           (fx= (img/image-height o6) 3)
+           (fx= (img/image-sample-at o6 0 0 0) 40)
+           (fx= (img/image-sample-at o6 1 0 0) 10)
+           (fx= (img/image-sample-at o8 0 0 0) 30)
+           ;; Regression: 90-deg rotation whose rotated row width exceeds 256 MiB u8-vec cap returns unchanged instead of trapping.
+           (let ((over (ops/apply-exif-orientation 6 1 67108865 4 8 (u8-vec-make 0 0) (vec) 1)))
+             (and (fx= (at over 0) 1) (fx= (at over 1) 67108865))))))
+)

@@ -1,0 +1,59 @@
+;;; tests/stdlib/media/ecc_qr_mods/gf_rs_widths.aln -- Reed-Solomon known answers and parity-width checks for ecc_qr_mods.gf_rs.
+
+(module ecc_qr_mods.gf_rs_widths
+  (export rs-known rs-lone-remainder? rs-widths?)
+  (import result :as res)
+  (import gf256 :as g)
+  (import reed_solomon :as rs)
+  (import ecc_qr_mods.fixtures :only (hex random-bytes))
+  (import ecc_qr_mods.gf_rs_gf :only (eval-ref))
+  (import ecc_qr_mods.gf_rs_campaign :only (damaged))
+
+  ;; Pins two independent reedsolo 1.7.0 codewords, including a nonzero first root and 0x187.
+  (def rs-known () -> bool
+    (let ((p "123456789"))
+      (and (match (rs/rs-encode p 6)
+             ((res/Ok word) (equal (hex word) "3132333435363738392ff7fafbdc34")) (_ nil))
+           (match (g/gf-field 391)
+             ((res/Ok f) (match (rs/rs-codec f 6 121)
+                           ((res/Ok c) (match (rs/rs-encode-with c p)
+                                         ((res/Ok word) (equal (hex word) "3132333435363738392f2ad7631f9b")) (_ nil)))
+                           (_ nil)))
+             (_ nil)))))
+
+  ;; x^255 = 1 modulo the generator, so in a 255-byte word an error in byte k < nsym leaves only remainder byte k nonzero.
+  ;; Walking k through two groups of four checks that each term alone keeps its group in the syndrome sweep.
+  (def rs-lone-remainder? ((word str) (k i64)) -> bool
+    (or (fx= k 8)
+        (let ((bad (cat (sub word 0 k) (bytes-byte (fxxor (byte word k) 57)) (sub word (fx+ k 1) 255))))
+          (and (match (rs/rs-decode bad 8 (i64-vec-make 0 0)) ((res/Ok p) (equal p (sub word 0 247))) (_ nil))
+               (rs-lone-remainder? word (fx+ k 1))))))
+
+  ;; True when the word vanishes at the roots alpha^(fcr + j), j < nsym, which defines the code without the codec's tables.
+  (def- codeword? ((f g/GfField) (w str) (fcr i64) (j i64) (nsym i64)) -> bool
+    (or (fx>= j nsym) (and (fx= (eval-ref f w (g/gf-alpha f (fx+ fcr j)) 0 1 0) 0) (codeword? f w fcr (fx+ j 1) nsym))))
+
+  ;; Encodes n - nsym random bytes and repairs nsym erasures, then nsym / 2 errors.
+  (def- rs-width? ((f g/GfField) (c rs/RsCodec) (fcr i64) (nsym i64) (n i64)) -> bool
+    (let ((data (random-bytes (fx+ 7 (fx* n nsym)) (fx- n nsym) (strbuf-new n))))
+      (match (rs/rs-encode-with c data)
+        ((res/Ok w)
+         (let ((er (damaged w (fx+ n nsym) 0 nsym)) (bad (damaged w (fx+ 3 nsym) (fxshr nsym 1) 0)))
+           (and (equal (sub w 0 (fx- n nsym)) data) (codeword? f w fcr 0 nsym)
+                (match (rs/rs-decode-with c w (i64-vec-make 0 0)) ((res/Ok p) (equal p data)) (_ nil))
+                (match (rs/rs-decode-with c (car er) (cdr er)) ((res/Ok p) (equal p data)) (_ nil))
+                (match (rs/rs-decode-with c (car bad) (cdr bad)) ((res/Ok p) (equal p data)) (_ nil)))))
+        (_ nil))))
+
+  ;; Every parity width around the 8-byte step and the 32-byte table group, at the shortest, a middle and the full length.
+  (def rs-widths? ((ws (list i64))) -> bool
+    (or (null ws)
+        (let ((s (car ws)))
+          (match (g/gf-field 391)
+            ((res/Ok f)
+             (match (rs/rs-codec f s (fxmod (fx* s 31) 255))
+               ((res/Ok c)
+                (and (rs-width? f c (fxmod (fx* s 31) 255) s (fx+ s 1)) (rs-width? f c (fxmod (fx* s 31) 255) s (fxshr (fx+ s 256) 1))
+                     (rs-width? f c (fxmod (fx* s 31) 255) s 255) (rs-widths? (cdr ws))))
+               (_ nil)))
+            (_ nil))))))

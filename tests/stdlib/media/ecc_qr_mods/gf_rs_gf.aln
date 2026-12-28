@@ -1,0 +1,37 @@
+;;; tests/stdlib/media/ecc_qr_mods/gf_rs_gf.aln -- GF(256) identities and evaluation checks for ecc_qr_mods.gf_rs.
+
+(module ecc_qr_mods.gf_rs_gf
+  (export gf-byte-range? gf-known eval-ref gf-eval?)
+  (import result :as res)
+  (import gf256 :as g)
+  (import ecc_qr_mods.fixtures :only (hex))
+
+  ;; Rejects invalid operands even when the other operand could take the zero fast path.
+  (def gf-byte-range? () -> bool
+    (let ((f (g/gf-default)))
+      (and (fx= (g/gf-mul f -1 0) -1) (fx= (g/gf-mul f 0 -1) -1) (fx= (g/gf-mul f 256 0) -1)
+           (fx= (g/gf-mul f 0 256) -1) (fx= (g/gf-mul f 255 0) 0) (fx= (g/gf-mul f 1 255) 255)
+           (fx= (g/gf-div f -1 1) -1) (fx= (g/gf-div f 256 1) -1)
+           (fx= (g/gf-div f 0 -1) -1) (fx= (g/gf-div f 0 256) -1))))
+
+  ;; Pins field identities, nonprimitive rejection, polynomial convolution and division conventions.
+  (def gf-known () -> bool
+    (let* ((f (g/gf-default)) (p (bytes-concat (list (bytes-byte 5) (bytes-byte 7) (bytes-byte 1))))
+           (q (bytes-concat (list (bytes-byte 3) (bytes-byte 1)))))
+      (and (fx= (g/gf-alpha f -1) 142) (fx= (g/gf-mul f 128 2) 29) (fx= (g/gf-div f 1 0) -1)
+           (match (g/gf-field 283) ((res/Err _) t) (_ nil))
+           (match (g/gf-poly-mul f p q)
+             ((res/Ok pq)
+              (and (equal (hex pq) "0f0c0401")
+                   (fx= (g/gf-poly-eval f pq 3) 0)
+                   (match (g/gf-poly-divmod f pq q)
+                     ((res/Ok dm) (and (equal (g/gfdivmod-quotient dm) p) (equal (g/gfdivmod-remainder dm) (bytes-byte 0))))
+                     (_ nil)))) (_ nil)))))
+
+  ;; Horner evaluation through gf-mul alone, high coefficient first when dir is 1 and last when it is -1.
+  (def eval-ref ((f g/GfField) (p str) (x i64) (j i64) (dir i64) (v i64)) -> i64
+    (if (or (fx< j 0) (fx>= j (len p))) v (eval-ref f p x (fx+ j dir) dir (fxxor (g/gf-mul f v x) (byte p j)))))
+
+  ;; gf-poly-eval agrees with Horner through gf-mul at every element, also for zero coefficients and the zero element.
+  (def gf-eval? ((f g/GfField) (p str) (x i64)) -> bool
+    (or (fx> x 255) (and (fx= (g/gf-poly-eval f p x) (eval-ref f p x (fx- (len p) 1) -1 0)) (gf-eval? f p (fx+ x 1))))))
