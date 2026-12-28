@@ -542,11 +542,69 @@
     (print (run! (list (cat "./" daemon))))
     0))
 
+;; The tiny fixture's complete sorted manifest. The legacy leaf is intentionally absent.
+(def- stamp-fixture-files () -> (list str)
+  '("ext/ml/kernels/emit_core_mods/emit_fixture.aln"
+    "ext/ml/rt_aln/bridge/libalien_ml_rt_exports.aln" "ext/ml/rt_aln/bridge/libalien_ml_rt_storage.aln"
+    "ext/ml/rt_aln/submods/nested/rt_fixture.aln" "ext/ml/rt_aln/wire/cli_entry.aln"
+    "lib/TOPIC-FOLDERS" "lib/ptx_mods/build_fixture_lib.aln"))
+
+;; Frame one record independently of the builder so missing key fields cannot agree by construction.
+(def- stamp-record ((name str) (value str)) -> str (cat (str (len name)) ":" name ":" value "\n"))
+
+;; Hash exact file contents even if the path points to a toolchain symlink.
+(def- stamp-digest ((path str)) -> str !fs-ro (s/bytes-to-hex (sha256 (read-file path))))
+
+;; Construct the canonical, ordered environment or source records for the stamp oracle.
+(def- stamp-records ((root str) (names (list str)) (env (? (map str str))) (acc (list str))) -> str !fs-ro
+  (if (null names) (string-join (reverse acc) "")
+    (let* ((name (car names)) (v (if env (get env name) nil))
+           (hash (cond ((null env) (stamp-digest (sh/path-join root name)))
+                       ((null v) "unset") (t (s/bytes-to-hex (sha256 v))))))
+      (stamp-records root (cdr names) env (cons (stamp-record name hash) acc)))))
+
+;; Default native tools are taken from the fixed system roots before PATH.
+(def- stamp-system-tool ((name str) (dirs (list str))) -> str (!fs-ro !exec)
+  (if (null dirs) (or (sh/which name) (error (cat "missing test tool " name)))
+    (let ((path (sh/path-join (car dirs) name)))
+      (if (and (sh/file-p path) (sys-eaccess-x path)) path (stamp-system-tool name (cdr dirs))))))
+
+;; Rebuild the exact expected key for the tiny fixture (runtime-build-v4 stamp format).
+(def- expected-published-key ((root str) (alien str) (compiler str) (kind str)) -> str (!fs-ro !exec)
+  (let* ((names '("ALIEN_A64_LSE" "COMPILER_PATH" "GCC_EXEC_PREFIX" "LIBRARY_PATH"
+                  "LD_LIBRARY_PATH" "LD_PRELOAD" "LD_RUN_PATH" "LDEMULATION" "GNUTARGET" "SOURCE_DATE_EPOCH"))
+         (dirs '("/usr/bin" "/bin" "/usr/local/bin"))
+         (host (s/trim (run! (list (stamp-system-tool "uname" dirs) "-sm"))))
+         (target (if (equal host "Linux x86_64") "x86-64-linux" "aarch64-linux")))
+    (s/bytes-to-hex (sha256 (cat "runtime-build-v4\n" (stamp-digest alien) "\n" (stamp-digest compiler) "\n"
+      (stamp-records root names (sh/getenv-many names) nil) kind "\n" target "\n"
+      (stamp-digest (stamp-system-tool "cc" dirs)) "\n" (stamp-digest (stamp-system-tool "strip" dirs)) "\n"
+      (stamp-records root (stamp-fixture-files) nil nil))))))
+
+;; Select a driver with different bytes but the same behavior, then restamp the same daemon output.
+(def- check-published-keys ((root str) (cmd (list str)) (alien str) (compiler str)) -> nil (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join root "ext/ml/build"))
+         (daemon (sh/path-join dir "alien-ml-rt.pure.sha256"))
+         (shared (sh/path-join dir "libalien_ml_rt.so.pure.sha256"))
+         (original (sub (read-file daemon) 0 64))
+         (shim (put-file root "different-alien" "#!/bin/sh\nexec \"$P3_TEST_REAL_ALIEN\" \"$@\"\n")))
+    (check "daemon key includes daemon build mode" (equal original (expected-published-key root alien compiler "daemon")))
+    (check "DSO key includes shared build mode"
+      (equal (sub (read-file shared) 0 64) (expected-published-key root alien compiler "shared")))
+    (run! (list "chmod" "+x" shim))
+    (let ((r (sh/exec-in-dir (sh/dirname root)
+               (list (cons "ALIEN_BIN" shim) (cons "ALIEN_COMPILER" compiler) (cons "P3_TEST_REAL_ALIEN" alien)) cmd "")))
+      (check (cat "override driver builds successfully: " (s/trim (at r 2)))
+        (and (fx= (at r 0) 0) (equal (at r 1) "A!\n\n"))))
+    (let ((updated (sub (read-file daemon) 0 64)))
+      (check "ALIEN_BIN changes the key through the selected driver's bytes"
+        (and (not (equal original updated)) (equal updated (expected-published-key root shim compiler "daemon")))))))
+
 ;; A leading dash must reach neither compiler as an option, even after constructing staging paths.
 (def- check-dash-paths ((self str) (tmp str)) -> nil (!io !fs !fs-ro !exec)
   (let* ((root (sh/path-join tmp "-dash"))
-         (env (list (cons "ALIEN_BIN" (fixture-tool "ALIEN_BIN" "alien"))
-                    (cons "ALIEN_COMPILER" (fixture-tool "ALIEN_COMPILER" "alien-compiler"))))
+         (alien (fixture-tool "ALIEN_BIN" "alien")) (compiler (fixture-tool "ALIEN_COMPILER" "alien-compiler"))
+         (env (list (cons "ALIEN_BIN" alien) (cons "ALIEN_COMPILER" compiler)))
          (cmd (list self "--call" "main" "--" "--dash")))
     (build-fixtures root)
     (let ((r (sh/exec-in-dir tmp env cmd "")))
@@ -556,7 +614,8 @@
     (let ((r (sh/exec-in-dir root env (append cmd (list "explicit")) "")))
       (check (cat "explicit relative -dash-out daemon output builds: " (s/trim (at r 2)))
         (and (fx= (at r 0) 0) (equal (at r 1) "A!\n\n")
-             (sh/exec-p (sh/path-join root "-dash-out/daemon")))))))
+             (sh/exec-p (sh/path-join root "-dash-out/daemon")))))
+    (check-published-keys root cmd alien compiler)))
 
 ;; Find the value of a linker option that takes its argument in the next argv entry.
 (def- linker-arg ((args (list str)) (flag str)) -> (? str)
