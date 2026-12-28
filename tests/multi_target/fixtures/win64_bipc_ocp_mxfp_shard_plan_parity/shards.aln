@@ -1,0 +1,83 @@
+;;; Shard plans: argument and environment parsing at the exact limits, coverage checks, packing and the runner's record.
+(import shard_plan :as s)
+(import w :as w)
+
+;; Eleven items on three shards of unequal size.
+(def- plan () -> (list (pair str i64))
+  (list (cons "a" 0) (cons "b" 1) (cons "c" 2) (cons "d" 0) (cons "e" 1) (cons "h" 2) (cons "i" 0) (cons "j" 1) (cons "k" 0) (cons "l" 1) (cons "m" 2)))
+
+;; The items of `plan` in their order.
+(def- pins () -> (list str) (list "a" "b" "c" "d" "e" "h" "i" "j" "k" "l" "m"))
+
+;; Whether a plan covers the pinned items on n shards with one bundle.
+(def- covers ((p (list (pair str i64))) (n i64) (pinned (list str)) (bundle (list str))) -> str
+  (w/bit (s/plan-ok-p p n pinned (list bundle))))
+
+;; Shard and count, or none.
+(def- shard ((args (list str))) -> str
+  (let ((got (s/parse-shard args 5))) (if (null got) "none" (cat (str (car got)) ":" (str (cdr got))))))
+
+;; Slice, count and the arguments that are left, or none.
+(def- slice ((args (list str)) (env str)) -> str
+  (let ((got (s/parse-slice args env)))
+    (if (null got) "none" (cat (str (car (car got))) ":" (str (cdr (car got))) ":" (string-join (cdr got) ",")))))
+
+;; Each item with its shard.
+(def- owners ((items (list (pair str i64)))) -> (list str)
+  (if (null items) nil (cons (cat (car (car items)) ":" (str (cdr (car items)))) (owners (cdr items)))))
+
+;; Numbers as text.
+(def- texts ((xs (list i64))) -> (list str) (if (null xs) nil (cons (str (car xs)) (texts (cdr xs)))))
+
+;; Every assignment and every final load.
+(def- packed ((items (list (pair str i64))) (loads (list i64))) -> str
+  (let ((got (s/pack items loads))) (cat (string-join (owners (car got)) ",") "|" (string-join (texts (cdr got)) ":"))))
+
+;; Run shard 2 of 3, whose items are c, h and m: h is skipped, and `bad` fails.
+(def- ran ((bad str)) -> str
+  (let ((got (s/run-shard-items "codec" (plan) 2 3
+               (lambda ((name str)) -> i64 (cond ((equal name bad) 7) ((equal name "h") 1) (t 0))))))
+    (cat (str (car got)) ":" (cdr got))))
+
+;; Arguments and environment. Each refused one breaks one rule only.
+(def- parse-checks () -> i64 !io
+  (progn
+    (w/check "shard-parse-N" (shard (list "--shard" "4/5")))
+    (w/check "shard-parse-N+1" (shard (list "--shard" "5/5")))
+    (w/check "shard-parse-0" (shard (list "--shard" "0/5")))
+    (w/check "shard-parse-other" (shard (list "--shard" "3/7")))
+    (w/check "shard-parse-flag" (shard (list "--slice" "3/5")))
+    (w/check "shard-slice-N" (slice (list "keep" "--shard" "997" "tail" "--shards" "999") "3/5"))
+    (w/check "shard-slice-N+1" (slice (list "--shard" "997" "--shards" "1000") ""))
+    (w/check "shard-slice-index-N" (slice (list "--shard" "10" "--shards" "11") ""))
+    (w/check "shard-slice-index-N+1" (slice (list "--shard" "11" "--shards" "11") ""))
+    (w/check "shard-slice-index-0" (slice (list "--shard" "0" "--shards" "11") ""))
+    (w/check "shard-slice-zero" (slice (list "--shard" "07" "--shards" "11") ""))
+    (w/check "shard-slice-duplicate" (slice (list "--shard" "7" "--shards" "11" "--shard" "3") ""))
+    (w/check "shard-slice-count-twice" (slice (list "--shard" "7" "--shards" "11" "--shards" "13") ""))
+    (w/check "shard-slice-no-value" (slice (list "--shard" "7" "--shards" "11" "--shards") ""))
+    (w/check "shard-env" (slice (list "keep" "tail") "7/11"))
+    (w/check "shard-env-N" (slice (list "keep" "tail") "10/11"))
+    (w/check "shard-env-N+1" (slice (list "keep" "tail") "11/11"))
+    (w/check "shard-env-0" (slice (list "keep" "tail") "0/11"))
+    (w/check "shard-env-no-slash" (slice (list "keep" "tail") "7"))))
+
+;; Selection, coverage, packing and running.
+(def xa-cli-main () -> i64 !io
+  (let ((p (plan)) (names (pins)) (bundle (list "c" "h" "m")))
+    (parse-checks)
+    (w/check "shard-items" (string-join (s/shard-items p 2 3) ","))
+    (w/check "shard-every" (string-join (s/slice-items (list "a" "b" "c" "d" "e" "f" "g" "h" "i" "j" "k" "l" "m") 2 5) ","))
+    (w/check "shard-receipt" (s/slice-receipt "codec" 3 7 19 131))
+    (w/check "shard-plan" (covers p 3 names bundle))
+    (w/check "shard-empty" (covers p 4 names bundle))
+    (w/check "shard-twice" (covers (append p (list (cons "b" 1))) 3 (append names (list "b")) bundle))
+    (w/check "shard-order" (covers p 3 (cons "b" (cons "a" (cddr names))) bundle))
+    (w/check "shard-bundle" (covers p 3 names (list "c" "e")))
+    (w/check "shard-bundle-unknown" (covers p 3 names (list "y" "z")))
+    (w/check "shard-pack" (packed (list (cons "a" 31) (cons "b" 19) (cons "c" 14) (cons "d" 9) (cons "e" 5) (cons "f" 3)) (list 5 11 17 23)))
+    (w/check "shard-pack-tie" (packed (list (cons "p" 6) (cons "q" 4) (cons "r" 9)) (list 13 8 8 21 8)))
+    (w/check "shard-pack-none" (packed (list (cons "p" 6) (cons "q" 4)) nil))
+    (w/check "shard-run" (ran "e"))
+    (w/check "shard-stop" (ran "m"))
+    (w/finish)))

@@ -1,0 +1,41 @@
+;;; Print computed values before checking independent references, including all refusals.
+(module w
+  (import result :as r)
+  (import str :as s)
+  (import vectors :as v)
+  (export check bit hex must result-bytes result-value fingerprint frames finish)
+
+  ;; Every failed assertion identifies its own label and preserves the observed value.
+  (def check ((label str) (got str)) -> i64 !io
+    (let ((want (v/want label)))
+      (print (cat label "=" got))
+      (if (equal got want) 0 (error (cat "assertion " label ": got=" got " want=" want)))))
+
+  ;; Convert an actual predicate to a printed bit, not a truthy constant.
+  (def bit ((got bool)) -> str (if got "1" "0"))
+
+  ;; Hex is unambiguous for binary payloads and digest bits.
+  (def hex ((got str)) -> str (s/bytes-to-hex got))
+
+  ;; Setup errors keep the caller's label, never substitute a default value.
+  (def (must a) ((label str) (got (r/Result a str))) -> a
+    (match got ((r/Ok x) x) ((r/Err e) (error (cat "assertion " label ": setup error=" e)))))
+
+  ;; Preserve both result variants and the entire error string.
+  (def result-bytes ((got (r/Result str str))) -> str
+    (match got ((r/Ok x) (cat "hex:" (hex x))) ((r/Err e) (cat "error:" e))))
+
+  ;; Value projections always include the actual payload, not merely an Ok tag.
+  (def result-value ((got (r/Result str str))) -> str
+    (match got ((r/Ok x) (cat (str (len x)) ":" (hex (sha256 x)))) ((r/Err e) (cat "error:" e))))
+
+  ;; Print each wire's length, all 40 header bytes, and the SHA-256 of all its bytes.
+  (def fingerprint ((wire str)) -> str
+    (cat (str (len wire)) ":" (hex (sub wire 0 40)) ":" (hex (sha256 wire))))
+
+  ;; Keep every frame's position and computed fingerprint in stream order.
+  (def frames ((wires (list str))) -> str
+    (if (null wires) "" (cat (fingerprint (car wires)) (if (null (cdr wires)) "" (cat "|" (frames (cdr wires)))))))
+
+  ;; Only a fully checked program prints the completion marker.
+  (def finish () -> i64 !io (print "complete") 0))
