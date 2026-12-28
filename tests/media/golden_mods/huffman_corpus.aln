@@ -1,0 +1,18 @@
+;;; tests/media/golden_mods/huffman_corpus.aln -- Byte accounting for golden files, manifests and libyuv data.
+
+(module golden_mods.huffman_corpus
+  (export golden-bytes)
+  (import golden_paths :as gp)
+  (import golden_mods.manifest :only (Golden golden-dir golden-file))
+
+  ;; The size of the whole golden set: every manifest row's file, the manifests, and the libyuv C-path data.
+  (def golden-bytes ((gs (list Golden))) -> i64 (!fs-ro)
+    (fx+ (corpus-bytes gs 0)
+         (fx+ (len (read-file (cat (golden-dir) "golden.manifest")))
+              (fx+ (len (read-file (cat (golden-dir) "yuv_golden.manifest"))) (len (read-file (cat (golden-dir) "nv21_64x48.yuv")))))))
+
+  ;; The total size of every golden file.
+  (def- corpus-bytes ((gs (list Golden)) (n i64)) -> i64 (!fs-ro)
+    (if (null gs) n (corpus-bytes (cdr gs) (fx+ n (len (read-file (gp/golden-path (golden-file (car gs)))))))))
+
+)

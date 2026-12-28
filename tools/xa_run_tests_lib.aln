@@ -1337,7 +1337,15 @@
       "tests/stdlib/media/gif_webp/bmp_gif_mods/gif_decode.aln"
       "tests/stdlib/media/gif_webp/bmp_gif_mods/gif_subblocks.aln"
       "tests/stdlib/media/webp_checked_mods/errors_early_basic.aln"
-      "tests/stdlib/media/webp_checked_mods/errors_early_extended.aln"))
+      "tests/stdlib/media/webp_checked_mods/errors_early_extended.aln"
+      "tests/media/golden_mods/huffman_corpus.aln"
+      "tests/media/golden_mods/huffman_coverage.aln"
+      "tests/media/golden_mods/huffman_deflate.aln"
+      "tests/media/r5_simd/pixel_rows_mods/decode_resize_rgba.aln"
+      "tests/media/r5_simd/pixel_rows_mods/decode_resize_vp8.aln"
+      "tests/media/r5_simd/pixel_rows_mods/decode_resize_vp8l.aln"
+      "tests/stdlib/media/vision_regress/fastpaths_mods/path_hashes.aln"
+      "tests/stdlib/media/vision_regress/fastpaths_mods/template_matching.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

@@ -3,174 +3,28 @@
 
 (module vision_regress.fastpaths
   (export test-fastpaths check-match check-ncc ncc-sweep time-ncc check-flat-template match-error)
-  (import result :as res)
   (import vision.vision :as vis)
-  (import media_stdlib_helpers :only (is-err?))
-  (import vision_regress.common :only (assert! ok-g ok-fv ok-cs fill-lcg ok-rg fp-hu8 fp-hfv fp-hcs ncc-img))
+  (import vision_regress.fastpaths_mods.path_hashes :as ph)
+  (import vision_regress.fastpaths_mods.template_matching :as ncc)
 
-  ;; Sets every listed pixel index of a buffer to one value.
-  (def- fp-set-idx ((d !u8-vec) (idx (list i64)) (v i64)) -> !u8-vec
-    (if (null idx) d (fp-set-idx (u8-vec-set d (car idx) v) (cdr idx) v)))
+  ;; Check vision fast paths against boundary cases and golden hashes.
+  (def test-fastpaths () -> bool (ph/test-fastpaths))
 
-  ;; Verifies the fast feature, warp, resampling and color paths against wrapping-arc cases and golden hashes.
-  ;; The hashes were taken from the previous implementation, so they pin integer results exactly and float
-  ;; results by their raw bits across the group widths, row tails, borders and flat patches these paths split on.
-  (def test-fastpaths () -> bool
-    (let* ( ;; A 7x7 image has one FAST interior pixel. The bright pixels are ring steps 12..15 and 0..4,
-            ;; so the nine-pixel arc only exists because it wraps the ring, and dropping one end leaves eight.
-           (ring (list 21 14 8 2 3 4 12 20 27))
-           (g-wrap (vis/make-grayimg 7 7 (fp-set-idx (u8-vec-make 49 100) ring 200)))
-           (g-eight (vis/make-grayimg 7 7 (fp-set-idx (u8-vec-make 49 100) (list 21 14 8 2 3 4 12 20) 200)))
-           (g-dark (vis/make-grayimg 7 7 (fp-set-idx (u8-vec-make 49 100) ring 0)))
-           (c-wrap (ok-cs (vis/vision-fast9-corners g-wrap 20 t) "fp-wrap"))
-           (c-dark (ok-cs (vis/vision-fast9-corners g-dark 20 nil) "fp-dark"))
-           (g256 (vis/make-grayimg 256 256 (fill-lcg (u8-vec-make 65536 0) 0 65536 8936)))
-           (rg256 (vis/make-rgbaimg 256 256 (fill-lcg (u8-vec-make 262144 0) 0 262144 777)))
-           (g65 (vis/make-grayimg 65 63 (fill-lcg (u8-vec-make 4095 0) 0 4095 4242)))
-           (aff (f64-vec-from-list (list 0.966 -0.259 4.5 0.259 0.966 -2.25)))
-           (aff-big (f64-vec-from-list (list 1.0 0.0 4503599627370496.0 0.0 1.0 -4503599627370496.0)))
-           (hom (f64-vec-from-list (list 1.02 0.08 1.0 -0.05 0.98 2.0 0.001 -0.0008 1.0)))
-           (g129 (vis/make-grayimg 129 127 (fill-lcg (u8-vec-make 16383 0) 0 16383 31337)))
-           (tm1 (match (vis/vision-match-template (vis/make-grayimg 11 9 (fill-lcg (u8-vec-make 99 0) 0 99 2024))
-                                                 (vis/make-grayimg 8 8 (fill-lcg (u8-vec-make 64 0) 0 64 555)))
-                  ((res/Ok v) v) ((res/Err e) (error e))))
-           (tm2 (match (vis/vision-match-template (vis/make-grayimg 14 9 (fill-lcg (u8-vec-make 126 0) 0 126 2024))
-                                                 (vis/make-grayimg 8 8 (fill-lcg (u8-vec-make 64 0) 0 64 555)))
-                  ((res/Ok v) v) ((res/Err e) (error e))))
-           (tm3 (match (vis/vision-match-template (vis/make-grayimg 128 97 (fill-lcg (u8-vec-make 12416 0) 0 12416 2024))
-                                                 (vis/make-grayimg 32 24 (fill-lcg (u8-vec-make 768 0) 0 768 555)))
-                  ((res/Ok v) v) ((res/Err e) (error e))))
-           (tm-flat (match (vis/vision-match-template (vis/make-grayimg 20 10 (u8-vec-make 200 90))
-                                                     (vis/make-grayimg 8 8 (fill-lcg (u8-vec-make 64 0) 0 64 555)))
-                      ((res/Ok v) v) ((res/Err e) (error e))))
-           (hsv-bad (f64-vec-from-list (list 0.0 0.0 0.0 359.999999 1.0 1.0 360.0 0.5 0.5 -720.5 2.0 -1.0
-                                             1.0e18 0.5 1.0 -1.0e308 0.5 1.0 60.0 0.0 0.0 120.0 1.0 0.5
-                                             180.0 1.0 1.0 240.0 0.25 0.75 300.0 1.0 1.0 59.9999999 1.0 1.0)))
-           (g-eq (vis/make-grayimg 65 63 (fill-lcg (u8-vec-make 4095 0) 0 4095 4242)))
-           (g-last (vis/make-grayimg 65 63 (u8-vec-set (fill-lcg (u8-vec-make 4095 0) 0 4095 4242) 4094 7))))
-      (assert! (and (fx= (vec-len c-wrap) 1) (f64= (vis/corner-response (vec-ref c-wrap 0)) 900.0)) "fp fast9 wrapping 9 arc")
-      (assert! (fx= (vec-len (ok-cs (vis/vision-fast9-corners g-eight 20 t) "fp-eight")) 0) "fp fast9 8 arc rejected")
-      (assert! (and (fx= (vec-len c-dark) 1) (f64= (vis/corner-response (vec-ref c-dark 0)) 900.0)) "fp fast9 dark wrapping arc")
-      (assert! (fx= (fp-hcs (ok-cs (vis/vision-fast9-corners g256 20 t) "fp-fn") 0 2166136261) 2048384208) "fp fast9 noise nms golden")
-      (assert! (fx= (fp-hcs (ok-cs (vis/vision-fast9-corners g256 20 nil) "fp-fs") 0 2166136261) 3074186606) "fp fast9 noise stream golden")
-      (assert! (fx= (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-erode g256 2) "fp-e2")) 0 2166136261) 2237467092) "fp erode r=2 golden")
-      (assert! (fx= (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-dilate g256 3) "fp-d3")) 0 2166136261) 3391954051) "fp dilate r=3 golden")
-      (assert! (fx= (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-erode g256 7) "fp-e7")) 0 2166136261) 1675166545) "fp erode r=7 golden")
-      (assert! (fx= (fp-hfv (vis/templatematchresult-scores tm1) 0 2166136261) 1116041093) "fp ncc 4 placements golden")
-      (assert! (fx= (fp-hfv (vis/templatematchresult-scores tm2) 0 2166136261) 2469699407) "fp ncc 7 placements golden")
-      (assert! (fx= (fp-hfv (vis/templatematchresult-scores tm3) 0 2166136261) 121342597) "fp ncc odd stride golden")
-      (assert! (and (f64= (vis/templatematchresult-best-score tm-flat) 0.0)
-                    (f64= (f64-vec-sum (vis/templatematchresult-scores tm-flat)) 0.0)) "fp ncc flat patches stay zero")
-      (assert! (fx= (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-warp-affine g65 aff 65 63 'clamp) "fp-wa")) 0 2166136261) 3499774278) "fp warp affine clamp golden")
-      (assert! (fx= (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-warp-affine g65 aff 65 63 'zero) "fp-wz")) 0 2166136261) 1002387643) "fp warp affine zero golden")
-      (assert! (fx= (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-warp-affine g65 aff 65 63 'reflect) "fp-wr")) 0 2166136261) 994204946) "fp warp affine reflect golden")
-      (assert! (fx= (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-warp-affine g65 aff-big 65 63 'reflect) "fp-wb")) 0 2166136261) 394054332) "fp warp huge translation golden")
-      (assert! (fx= (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-warp-perspective g65 hom 65 63 'clamp) "fp-wp")) 0 2166136261) 3786788861) "fp warp persp golden")
-      (assert! (fx= (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-resize g129 64 65 'lanczos3) "fp-rz")) 0 2166136261) 473597669) "fp resize lz golden")
-      (assert! (fx= (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-resize g129 64 65 'bicubic) "fp-rb")) 0 2166136261) 2447515068) "fp resize bicubic golden")
-      (assert! (fx= (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-resize g129 64 65 'bilinear) "fp-rl")) 0 2166136261) 1717814087) "fp resize bilinear golden")
-      (assert! (fx= (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-rgb-to-gray rg256) "fp-cg")) 0 2166136261) 2720723552) "fp rgb gray golden")
-      (assert! (fx= (fp-hfv (ok-fv (vis/vision-rgb-to-hsv rg256) "fp-ch") 0 2166136261) 3955586121) "fp rgb hsv golden")
-      (assert! (fx= (fp-hu8 (vis/rgbaimg-data (ok-rg (vis/vision-hsv-to-rgb 12 1 hsv-bad) "fp-he")) 0 2166136261) 1681836499) "fp hsv extreme golden")
-      (assert! (fx= (fp-hu8 (vis/rgbaimg-data (ok-rg (vis/vision-lab-to-rgb 12 1 hsv-bad) "fp-le")) 0 2166136261) 2754836703) "fp lab extreme golden")
-      ;; Exact BT.709 half integers round in both directions, depending on the float sum.
-      (assert! (vis/vision-gray-equal?
-                 (ok-g (vis/vision-rgb-to-gray
-                         (vis/make-rgbaimg 4 1 (u8-vec-from-list (list 0 14 76 255 0 41 44 255 1 97 165 255 0 123 132 255)))) "fp-ties")
-                 (vis/make-grayimg 4 1 (u8-vec-from-list (list 15 33 81 98)))) "fp bt709 half ties")
-      (assert! (and (vis/vision-gray-equal? g65 g-eq) (not (vis/vision-gray-equal? g65 g-last))) "fp equal last byte")
-      (assert! (is-err? (vis/vision-erode (vis/make-grayimg 0 0 (u8-vec-make 0 0)) 2)) "fp empty still rejected")
-      t))
+  ;; Compare one match against the direct reference.
+  (def check-match ((g vis/GrayImg) (q vis/GrayImg)) -> bool (ncc/check-match g q))
 
-  ;; Sum of the tw x th patch at o, or of its squares, straight from the pixels.
-  (def- ref-sum ((d u8-vec) (w i64) (o i64) (tw i64) (n i64) (sq bool) (i i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (let ((v (u8-vec-ref d (fx+ (fx+ o (fxmod i tw)) (fx* (fx/ i tw) w)))))
-        (ref-sum d w o tw n sq (fx+ i 1) (fx+ acc (if sq (fx* v v) v))))))
+  ;; Compare one synthetic image and noise template against the reference.
+  (def check-ncc ((k i64) (w i64) (h i64) (tw i64) (th i64)) -> bool (ncc/check-ncc k w h tw th))
 
-  ;; Dot product of the patch at o with the zero-mean template, or of the zero-mean template with itself (w < 0).
-  (def- ref-dot ((d u8-vec) (w i64) (o i64) (q u8-vec) (mean f64) (tw i64) (n i64) (i i64) (acc f64)) -> f64
-    (if (fx>= i n)
-      acc
-      (let* ((z (f64- (f64 (u8-vec-ref q i)) mean))
-             (v (if (fx< w 0) z (f64 (u8-vec-ref d (fx+ (fx+ o (fxmod i tw)) (fx* (fx/ i tw) w)))))))
-        (ref-dot d w o q mean tw n (fx+ i 1) (f64+ acc (f64* v z))))))
+  ;; Sweep image patterns, template widths and placement counts.
+  (def ncc-sweep ((k i64) (tw i64) (ow i64)) -> bool (ncc/ncc-sweep k tw ow))
 
-  ;; Reference ZNCC score of one placement: direct sums, an integer division, and one patch at a time.
-  (def- ref-score ((d u8-vec) (w i64) (o i64) (q u8-vec) (mean f64) (tnorm f64) (tw i64) (n i64)) -> f64
-    (let* ((s1 (ref-sum d w o tw n nil 0 0)) (s2 (ref-sum d w o tw n t 0 0))
-           (m (fx/ s1 n)) (r (fx- s1 (fx* m n)))
-           (var-p (f64- (f64 (fx- s2 (fx* m (fx+ (fx* n m) (fx* 2 r))))) (f64* (f64 (fx* r r)) (f64/ 1.0 (f64 n))))))
-      (if (f64> var-p 1.0e-12)
-        (let ((v (f64/ (ref-dot d w o q mean tw n 0 0.0) (f64* tnorm (f64sqrt var-p)))))
-          (cond ((f64< v -1.0) -1.0) ((f64> v 1.0) 1.0) (t v)))
-        0.0)))
+  ;; Return the score digest for a timed NCC workload.
+  (def time-ncc ((k i64)) -> str (ncc/time-ncc k))
 
-  ;; Compares every score, by raw bits, and the first raster-order maximum of one match against the reference.
-  (def- ref-match ((r vis/TemplateMatchResult) (d u8-vec) (w i64) (q u8-vec) (mean f64) (tnorm f64) (tw i64) (n i64)
-                   (i i64) (bi i64) (bs f64)) -> bool
-    (let ((ow (vis/templatematchresult-w r)))
-      (if (fx>= i (fx* ow (vis/templatematchresult-h r)))
-        (and (fx= bi (fx+ (fx* (vis/templatematchresult-best-y r) ow) (vis/templatematchresult-best-x r)))
-             (f64= bs (vis/templatematchresult-best-score r)))
-        (let ((v (ref-score d w (fx+ (fx* (fx/ i ow) w) (fxmod i ow)) q mean tnorm tw n)))
-          (and (u64= (f64->bits v) (f64->bits (f64-vec-ref (vis/templatematchresult-scores r) i)))
-               (if (f64> v bs)
-                 (ref-match r d w q mean tnorm tw n (fx+ i 1) i v)
-                 (ref-match r d w q mean tnorm tw n (fx+ i 1) bi bs)))))))
+  ;; Check the scores and best placement of a flat template.
+  (def check-flat-template ((k i64) (w i64) (h i64) (tw i64) (th i64) (b i64)) -> bool (ncc/check-flat-template k w h tw th b))
 
-  ;; Checks one match against the reference.
-  (def check-match ((g vis/GrayImg) (q vis/GrayImg)) -> bool
-    (let* ((w (vis/grayimg-w g)) (tw (vis/grayimg-w q)) (n (fx* tw (vis/grayimg-h q)))
-           (qd (vis/grayimg-data q)) (mean (f64/ (f64 (u8-vec-sum qd)) (f64 n)))
-           (tnorm (f64sqrt (ref-dot qd -1 0 qd mean tw n 0 0.0))))
-      (match (vis/vision-match-template g q)
-        ((res/Ok r) (ref-match r (vis/grayimg-data g) w qd mean tnorm tw n 0 0 -2.0))
-        ((res/Err e) (error e)))))
-
-  ;; Checks one image pattern against a noise template by the reference.
-  (def check-ncc ((k i64) (w i64) (h i64) (tw i64) (th i64)) -> bool
-    (check-match (ncc-img k w h (fx+ (fx* 977 k) w)) (ncc-img 0 tw th (fx+ 31 (fx* tw th)))))
-
-  ;; Sweeps patterns, template widths 1..9 and one to eleven placements per row, so groups of four, single
-  ;; placements, skipped flat patches and row tails meet in every order.
-  (def ncc-sweep ((k i64) (tw i64) (ow i64)) -> bool
-    (cond
-      ((fx> k 8) t)
-      ((fx> tw 9) (ncc-sweep (fx+ k 1) 1 1))
-      ((fx> ow 11) (ncc-sweep k (fx+ tw 1) 1))
-      (t (let ((th (fx+ 2 (fxand (fx+ tw ow) 1))))
-           (assert! (check-ncc k (fx+ (fx- tw 1) ow) (fx+ th 2) tw th)
-                    (cat "ncc pattern " (cat (str k) (cat " tw " (cat (str tw) (cat " ow " (str ow)))))))
-           (ncc-sweep k tw (fx+ ow 1))))))
-
-  ;; Timing entry for one 256x256 image pattern and a 16x16 template. Time it, and count its allocation, with
-  ;; --run time-ncc-flat --bench 200 --gc-stats; the entries below it are the mixed, textured and flat-template cases.
-  (def time-ncc ((k i64)) -> str
-    (match (vis/vision-match-template (ncc-img k 256 256 77) (ncc-img 0 16 16 78))
-      ((res/Ok r) (cat "NCC_HASH=" (str (fp-hfv (vis/templatematchresult-scores r) 0 2166136261))))
-      ((res/Err e) (error e))))
-
-  ;; True iff every score of v from index i on is exactly +0.0.
-  (def- all-zero? ((v f64-vec) (i i64)) -> bool
-    (or (fx>= i (f64-vec-len v)) (and (u64= (f64->bits (f64-vec-ref v i)) 0) (all-zero? v (fx+ i 1)))))
-
-  ;; A flat template of brightness b matches nothing: every score is +0.0 and the best placement is the first one.
-  (def check-flat-template ((k i64) (w i64) (h i64) (tw i64) (th i64) (b i64)) -> bool
-    (match (vis/vision-match-template (ncc-img k w h 5) (vis/make-grayimg tw th (u8-vec-make (fx* tw th) b)))
-      ((res/Err e) (error e))
-      ((res/Ok r)
-       (assert! (and (fx= (vis/templatematchresult-w r) (fx+ (fx- w tw) 1))
-                     (fx= (vis/templatematchresult-h r) (fx+ (fx- h th) 1))
-                     (fx= (f64-vec-len (vis/templatematchresult-scores r))
-                          (fx* (vis/templatematchresult-w r) (vis/templatematchresult-h r)))
-                     (all-zero? (vis/templatematchresult-scores r) 0)
-                     (fx= (vis/templatematchresult-best-x r) 0)
-                     (fx= (vis/templatematchresult-best-y r) 0)
-                     (u64= (f64->bits (vis/templatematchresult-best-score r)) 0))
-                (cat "flat template " (cat (str tw) (cat "x" (str th))))))))
-
-  ;; The error text of one match, or "ok".
-  (def match-error ((g vis/GrayImg) (q vis/GrayImg)) -> str
-    (match (vis/vision-match-template g q) ((res/Ok _) "ok") ((res/Err e) e))))
+  ;; Return the matching error, or "ok".
+  (def match-error ((g vis/GrayImg) (q vis/GrayImg)) -> str (ncc/match-error g q))
+)

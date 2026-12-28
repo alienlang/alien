@@ -1,0 +1,101 @@
+;;; tests/stdlib/media/vision_regress/fastpaths_mods/template_matching.aln -- Direct ZNCC reference, placement sweeps and flat-template checks.
+
+(module vision_regress.fastpaths_mods.template_matching
+  (export check-match check-ncc ncc-sweep time-ncc check-flat-template match-error)
+  (import result :as res)
+  (import vision.vision :as vis)
+  (import vision_regress.common :only (assert! fp-hfv ncc-img))
+
+  ;; Sum of the tw x th patch at o, or of its squares, straight from the pixels.
+  (def- ref-sum ((d u8-vec) (w i64) (o i64) (tw i64) (n i64) (sq bool) (i i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((v (u8-vec-ref d (fx+ (fx+ o (fxmod i tw)) (fx* (fx/ i tw) w)))))
+        (ref-sum d w o tw n sq (fx+ i 1) (fx+ acc (if sq (fx* v v) v))))))
+
+  ;; Dot product of the patch at o with the zero-mean template, or of the zero-mean template with itself (w < 0).
+  (def- ref-dot ((d u8-vec) (w i64) (o i64) (q u8-vec) (mean f64) (tw i64) (n i64) (i i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let* ((z (f64- (f64 (u8-vec-ref q i)) mean))
+             (v (if (fx< w 0) z (f64 (u8-vec-ref d (fx+ (fx+ o (fxmod i tw)) (fx* (fx/ i tw) w)))))))
+        (ref-dot d w o q mean tw n (fx+ i 1) (f64+ acc (f64* v z))))))
+
+  ;; Reference ZNCC score of one placement: direct sums, an integer division, and one patch at a time.
+  (def- ref-score ((d u8-vec) (w i64) (o i64) (q u8-vec) (mean f64) (tnorm f64) (tw i64) (n i64)) -> f64
+    (let* ((s1 (ref-sum d w o tw n nil 0 0)) (s2 (ref-sum d w o tw n t 0 0))
+           (m (fx/ s1 n)) (r (fx- s1 (fx* m n)))
+           (var-p (f64- (f64 (fx- s2 (fx* m (fx+ (fx* n m) (fx* 2 r))))) (f64* (f64 (fx* r r)) (f64/ 1.0 (f64 n))))))
+      (if (f64> var-p 1.0e-12)
+        (let ((v (f64/ (ref-dot d w o q mean tw n 0 0.0) (f64* tnorm (f64sqrt var-p)))))
+          (cond ((f64< v -1.0) -1.0) ((f64> v 1.0) 1.0) (t v)))
+        0.0)))
+
+  ;; Compares every score, by raw bits, and the first raster-order maximum of one match against the reference.
+  (def- ref-match ((r vis/TemplateMatchResult) (d u8-vec) (w i64) (q u8-vec) (mean f64) (tnorm f64) (tw i64) (n i64)
+                   (i i64) (bi i64) (bs f64)) -> bool
+    (let ((ow (vis/templatematchresult-w r)))
+      (if (fx>= i (fx* ow (vis/templatematchresult-h r)))
+        (and (fx= bi (fx+ (fx* (vis/templatematchresult-best-y r) ow) (vis/templatematchresult-best-x r)))
+             (f64= bs (vis/templatematchresult-best-score r)))
+        (let ((v (ref-score d w (fx+ (fx* (fx/ i ow) w) (fxmod i ow)) q mean tnorm tw n)))
+          (and (u64= (f64->bits v) (f64->bits (f64-vec-ref (vis/templatematchresult-scores r) i)))
+               (if (f64> v bs)
+                 (ref-match r d w q mean tnorm tw n (fx+ i 1) i v)
+                 (ref-match r d w q mean tnorm tw n (fx+ i 1) bi bs)))))))
+
+  ;; Checks one match against the reference.
+  (def check-match ((g vis/GrayImg) (q vis/GrayImg)) -> bool
+    (let* ((w (vis/grayimg-w g)) (tw (vis/grayimg-w q)) (n (fx* tw (vis/grayimg-h q)))
+           (qd (vis/grayimg-data q)) (mean (f64/ (f64 (u8-vec-sum qd)) (f64 n)))
+           (tnorm (f64sqrt (ref-dot qd -1 0 qd mean tw n 0 0.0))))
+      (match (vis/vision-match-template g q)
+        ((res/Ok r) (ref-match r (vis/grayimg-data g) w qd mean tnorm tw n 0 0 -2.0))
+        ((res/Err e) (error e)))))
+
+  ;; Checks one image pattern against a noise template by the reference.
+  (def check-ncc ((k i64) (w i64) (h i64) (tw i64) (th i64)) -> bool
+    (check-match (ncc-img k w h (fx+ (fx* 977 k) w)) (ncc-img 0 tw th (fx+ 31 (fx* tw th)))))
+
+  ;; Sweeps patterns, template widths 1..9 and one to eleven placements per row, so groups of four, single
+  ;; placements, skipped flat patches and row tails meet in every order.
+  (def ncc-sweep ((k i64) (tw i64) (ow i64)) -> bool
+    (cond
+      ((fx> k 8) t)
+      ((fx> tw 9) (ncc-sweep (fx+ k 1) 1 1))
+      ((fx> ow 11) (ncc-sweep k (fx+ tw 1) 1))
+      (t (let ((th (fx+ 2 (fxand (fx+ tw ow) 1))))
+           (assert! (check-ncc k (fx+ (fx- tw 1) ow) (fx+ th 2) tw th)
+                    (cat "ncc pattern " (cat (str k) (cat " tw " (cat (str tw) (cat " ow " (str ow)))))))
+           (ncc-sweep k tw (fx+ ow 1))))))
+
+  ;; Timing entry for one 256x256 image pattern and a 16x16 template. Time it, and count its allocation, with
+  ;; --run time-ncc-flat --bench 200 --gc-stats; the entries below it are the mixed, textured and flat-template cases.
+  (def time-ncc ((k i64)) -> str
+    (match (vis/vision-match-template (ncc-img k 256 256 77) (ncc-img 0 16 16 78))
+      ((res/Ok r) (cat "NCC_HASH=" (str (fp-hfv (vis/templatematchresult-scores r) 0 2166136261))))
+      ((res/Err e) (error e))))
+
+  ;; True iff every score of v from index i on is exactly +0.0.
+  (def- all-zero? ((v f64-vec) (i i64)) -> bool
+    (or (fx>= i (f64-vec-len v)) (and (u64= (f64->bits (f64-vec-ref v i)) 0) (all-zero? v (fx+ i 1)))))
+
+  ;; A flat template of brightness b matches nothing: every score is +0.0 and the best placement is the first one.
+  (def check-flat-template ((k i64) (w i64) (h i64) (tw i64) (th i64) (b i64)) -> bool
+    (match (vis/vision-match-template (ncc-img k w h 5) (vis/make-grayimg tw th (u8-vec-make (fx* tw th) b)))
+      ((res/Err e) (error e))
+      ((res/Ok r)
+       (assert! (and (fx= (vis/templatematchresult-w r) (fx+ (fx- w tw) 1))
+                     (fx= (vis/templatematchresult-h r) (fx+ (fx- h th) 1))
+                     (fx= (f64-vec-len (vis/templatematchresult-scores r))
+                          (fx* (vis/templatematchresult-w r) (vis/templatematchresult-h r)))
+                     (all-zero? (vis/templatematchresult-scores r) 0)
+                     (fx= (vis/templatematchresult-best-x r) 0)
+                     (fx= (vis/templatematchresult-best-y r) 0)
+                     (u64= (f64->bits (vis/templatematchresult-best-score r)) 0))
+                (cat "flat template " (cat (str tw) (cat "x" (str th))))))))
+
+  ;; The error text of one match, or "ok".
+  (def match-error ((g vis/GrayImg) (q vis/GrayImg)) -> str
+    (match (vis/vision-match-template g q) ((res/Ok _) "ok") ((res/Err e) e)))
+)
