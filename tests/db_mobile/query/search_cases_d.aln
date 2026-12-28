@@ -10,7 +10,7 @@
   (import search_common :as h)
   (import search_cases_a :as a)
   (import search_cases_c :as c)
-  (export g-merge-price-bounds g-merge-price-exact g-merge-picks g-merge-sweep g-measure-merges g-torn-entries g-dead-overlong-rewrite g-rank-cap)
+  (export g-merge-price-bounds g-merge-price-exact g-merge-picks g-merge-sweep g-measure-merges g-torn-entries g-rank-cap)
 
   ;; Random mapped merges fit their combined price, which stays below twice the encoded payload.
   (def g-merge-price-bounds ((round i64) (s i64)) -> bool
@@ -343,28 +343,6 @@
       (h/with-ok ((e (sr/search-index-new sd)))
         (and (dictionary-end-ok-p sd e 16) (dictionary-end-ok-p sd e 32) (long-mask-ok-p sd e) (long-term-ok-p sd e)))))
 
-  ;; Maintenance needs the overlong term to be dead before it can rewrite this segment.
-  (def- dead-overlong-rewrite-p ((idx sr/SearchIndex)) -> bool
-    (let* ((live (sr/search-delete idx 66)) (refused (smg/search-merge-budgeted live 65))
-           (d (sr/search-delete idx 65)) (m (smg/search-merge-budgeted d 65)))
-      (and (fx= (sr/search-index-gen refused) (sr/search-index-gen live)) (not (null (sr/search-index-mark refused)))
-           (fx= (c/payload-bytes d) -1) (not (smg/search-merge-done-p d 65))
-           (fx= (sr/search-index-gen m) (fx+ (sr/search-index-gen d) 1)) (fx= (sr/search-index-seg-count m) 1) (fx= (sr/searchseg-doc-count (car (sr/search-index-segs m))) 65)
-           (fx= (sr/search-index-live-n m) 65) (fx> (c/payload-bytes m) 0)
-           (smg/search-merge-done-p m 65) (eq (smg/search-merge-budgeted m 65) m))))
-
-  ;; Compact and plain segments with long front-coded terms can be rewritten after the overlong term dies.
-  (def g-dead-overlong-rewrite () -> bool
-    (let* ((sd (h/one-field 1 0 1.0)) (base (h/repeat-a 1048490)) (longer (h/repeat-a 1048577)))
-      (h/with-ok ((idx (sr/search-bulk-load-stream sd 66 0
-                                                   (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
-                                                     (let ((txt (cond ((fx= ord 64) longer) ((fx= ord 65) "a")
-                                                                  (t (h/big-tok ord (strbuf-push-str! (strbuf-new (fx+ (len base) 8)) base))))))
-                                                       (cons st (cons (fx+ ord 1) (vec (dbt/DbText txt)))))))))
-        (let ((plain (sr/search-merge-all idx)))
-          (and (not (null (sr/searchseg-compact (car (sr/search-index-segs idx)))))
-               (null (sr/searchseg-compact (car (sr/search-index-segs plain))))
-               (dead-overlong-rewrite-p idx) (dead-overlong-rewrite-p plain))))))
   ;; The view v over other bytes of the same length, with the end of its term blocks at `blk-end`.
   (def- view-over ((v sa/SearchSegView) (raw ext-bytes) (blk-end i64)) -> sa/SearchSegView
     (sa/make-searchsegview raw 0 (sa/searchsegview-tid v) (sa/searchsegview-def-version v) (sa/searchsegview-seg-id v)

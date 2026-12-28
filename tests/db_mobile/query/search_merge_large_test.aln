@@ -2,6 +2,7 @@
 ;;; Budgeted search merges next to the 64 MiB limit of the stored segment format: segments that encode must still encode
 ;;; after every merge call. The segments need more memory than the 256 MiB of a wasm32 program, so this is a host script;
 ;;; search_test.aln checks the same prices on small segments, natively and as wasm32. The large term sort is also native-only.
+;;; The overlong-term rewrite that search_test used to run as Group 22 also runs here in its own process.
 
 (import result :as res)
 (import macros :as m)
@@ -217,6 +218,44 @@
              (not (has (sstep/searchstate-caches (car m2)) 1)) (not (null m3)) (answer-p (cdr m3) 2 2 t)
              (not (null q3)) (equal (vec-ref (cdr q3) 2) (vec-ref (cdr q2) 2)))))))
 
+;; Payload bytes of the only segment of idx, or -1 when idx does not hold exactly one that encodes.
+(def- payload-bytes ((idx sr/SearchIndex)) -> i64
+  (match (sseg/search-index-encode-segs idx)
+    ((res/Ok ps) (if (fx= (len ps) 1) (fx- (len (sseg/persistedsearchseg-seg-bytes (car ps))) 92) -1))
+    ((res/Err _) -1)))
+
+;; Build a one-text-column corpus token that front-codes across blocks.
+(def- big-tok ((i i64) (sb !strbuf)) -> str
+  (let (((s1 !strbuf) (strbuf-push-byte! sb (fx+ 98 (fxmod i 24)))))
+    (if (fx< i 24) (strbuf-to-str s1) (big-tok (fx/ i 24) s1))))
+
+;; Maintenance needs the overlong term to be dead before it can rewrite this segment.
+(def- dead-overlong-rewrite-p ((idx sr/SearchIndex)) -> bool
+  (let* ((live (sr/search-delete idx 66)) (refused (smg/search-merge-budgeted live 65))
+         (d (sr/search-delete idx 65)) (m (smg/search-merge-budgeted d 65)))
+    (and (fx= (sr/search-index-gen refused) (sr/search-index-gen live)) (not (null (sr/search-index-mark refused)))
+         (fx= (payload-bytes d) -1) (not (smg/search-merge-done-p d 65))
+         (fx= (sr/search-index-gen m) (fx+ (sr/search-index-gen d) 1)) (fx= (sr/search-index-seg-count m) 1) (fx= (sr/searchseg-doc-count (car (sr/search-index-segs m))) 65)
+         (fx= (sr/search-index-live-n m) 65) (fx> (payload-bytes m) 0)
+         (smg/search-merge-done-p m 65) (eq (smg/search-merge-budgeted m 65) m))))
+
+;; Compact and plain segments with long front-coded terms can be rewritten after the overlong term dies.
+;; This is search_test Group 22, moved here so search_test runs with Wasm32 headroom.
+(def- dead-overlong-ok-p () -> bool
+  (let* ((sd (search-def)) (base (mk-repeat-a 1048490 (strbuf-new 1048490)))
+         (longer (mk-repeat-a 1048577 (strbuf-new 1048577))))
+    (match (sr/search-bulk-load-stream sd 66 0
+             (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
+               (let ((txt (cond ((fx= ord 64) longer) ((fx= ord 65) "a")
+                                  (t (big-tok ord (strbuf-push-str! (strbuf-new (fx+ (len base) 8)) base))))))
+                 (cons st (cons (fx+ ord 1) (vec (dbt/DbText txt)))))))
+      ((res/Err _) nil)
+      ((res/Ok idx)
+       (let ((plain (sr/search-merge-all idx)))
+         (and (not (null (sr/searchseg-compact (car (sr/search-index-segs idx)))))
+              (null (sr/searchseg-compact (car (sr/search-index-segs plain))))
+              (dead-overlong-rewrite-p idx) (dead-overlong-rewrite-p plain)))))))
+
 ;; Prepend n ties, sharing the term pair across list cells.
 (def- prepend-ties ((p (pair str i64)) (n i64) (xs (list (pair str i64)))) -> (list (pair str i64))
   (if (fx= n 0) xs (prepend-ties p (fx- n 1) (cons p xs))))
@@ -231,7 +270,7 @@
 
 ;; Return 0 when all groups pass, else the failing group index.
 (def main () -> i64
-  (cond ((not (large-term-sort-p)) 3) ((not (shifted-blocks-ok-p)) 1) ((not (step-goes-on-p)) 2) (t 0)))
+  (cond ((not (large-term-sort-p)) 3) ((not (shifted-blocks-ok-p)) 1) ((not (step-goes-on-p)) 2) ((not (dead-overlong-ok-p)) 4) (t 0)))
 
 ;; Entry point of the script: print and return the outcome.
 (def xa-cli-main () -> i64 !io
