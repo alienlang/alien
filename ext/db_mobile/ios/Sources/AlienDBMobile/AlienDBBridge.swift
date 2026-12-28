@@ -38,58 +38,24 @@ public final class AlienDBBridgeEmitter: @unchecked Sendable {
         let queryTag: String
     }
 
-    private final class EmitBox {
-        var delivered: AlienDBLiveHint?
-    }
-
     private let lock = NSLock()
     private var coalesced: [HintKey: UInt64] = [:]
     private var handlers: [UUID: @Sendable (AlienDBLiveHint) -> Void] = [:]
 
     public init() {}
 
-    /// Validate a bridge store-id: strict database-name charset [A-Za-z0-9_-] (1..64 bytes) plus C validator.
+    /// Validate a bridge store-id with the native validator: 1..64 bytes of the database-name charset [A-Za-z0-9_-].
     public static func validateStoreId(_ storeId: String) throws {
-        let utf8 = Array(storeId.utf8)
-        guard !utf8.isEmpty && utf8.count <= maxStoreIdBytes else {
-            throw AlienDBError.invalidBridgeStoreId(storeId)
-        }
-        for b in utf8 {
-            let ok = (b >= 48 && b <= 57)
-                || (b >= 65 && b <= 90)
-                || (b >= 97 && b <= 122)
-                || b == 45 || b == 95
-            if !ok {
-                throw AlienDBError.invalidBridgeStoreId(storeId)
-            }
-        }
-        let rc: Int32 = storeId.withCString { cStr in
-            adm_bridge_validate_store_id(cStr)
-        }
-        guard rc == Int32(ADM_OK) else {
+        guard storeId.isAccepted(by: { adm_bridge_validate_store_id($0) == Int32(ADM_OK) }) else {
             throw AlienDBError.invalidBridgeStoreId(storeId)
         }
     }
 
-    /// Validate a bridge query-tag using the same 1..64 ASCII identifier rules as lib/touch/bridges.aln.
+    /// Validate a bridge query-tag with the native validator: 1..64 bytes of [A-Za-z0-9_.:-] without "..", the
+    /// identifier rules of lib/touch/bridges.aln.
     public static func validateQueryTag(_ queryTag: String) throws {
-        let utf8 = Array(queryTag.utf8)
-        guard !utf8.isEmpty && utf8.count <= maxStoreIdBytes else {
+        guard queryTag.isAccepted(by: adm_bridge_query_tag_valid) else {
             throw AlienDBError.badArg
-        }
-        var prev: UInt8 = 0
-        for b in utf8 {
-            if b == 46 && prev == 46 {
-                throw AlienDBError.badArg
-            }
-            let ok = (b >= 48 && b <= 57)
-                || (b >= 65 && b <= 90)
-                || (b >= 97 && b <= 122)
-                || b == 45 || b == 46 || b == 58 || b == 95
-            if !ok {
-                throw AlienDBError.badArg
-            }
-            prev = b
         }
     }
 
@@ -108,72 +74,55 @@ public final class AlienDBBridgeEmitter: @unchecked Sendable {
     @discardableResult
     public func addHandler(_ handler: @escaping @Sendable (AlienDBLiveHint) -> Void) -> UUID {
         let token = UUID()
-        lock.lock()
-        handlers[token] = handler
-        lock.unlock()
+        lock.withLock { handlers[token] = handler }
         return token
     }
 
     /// Remove a previously registered hint callback.
     public func removeHandler(_ token: UUID) {
-        lock.lock()
-        handlers.removeValue(forKey: token)
-        lock.unlock()
+        lock.withLock { _ = handlers.removeValue(forKey: token) }
     }
 
     /// Emit a validated hint through C adm_bridge_emit_hint and coalesce by (storeId, queryTag).
     public func emitHint(storeId: String, queryTag: String, generation: UInt64) throws {
+        _ = try deliver(storeId: storeId, queryTag: queryTag, generation: generation)
+    }
+
+    /// Emit a hint and return it, or nil when the pair already had a newer generation.
+    internal func deliver(storeId: String, queryTag: String, generation: UInt64) throws -> AlienDBLiveHint? {
         try Self.validateStoreId(storeId)
         try Self.validateQueryTag(queryTag)
+        try AlienDBError.throwIfError(adm_bridge_emit_hint(storeId, queryTag, generation, nil, nil))
 
-        let box = EmitBox()
-        let rawBox = Unmanaged.passUnretained(box).toOpaque()
-        let rc: Int32 = storeId.withCString { cStore in
-            queryTag.withCString { cTag in
-                adm_bridge_emit_hint(cStore, cTag, generation, { ctx, sid, qtag, gen in
-                    guard let ctx = ctx, let sid = sid, let qtag = qtag else { return }
-                    let target = Unmanaged<EmitBox>.fromOpaque(ctx).takeUnretainedValue()
-                    target.delivered = AlienDBLiveHint(
-                        storeId: String(cString: sid),
-                        queryTag: String(cString: qtag),
-                        generation: gen
-                    )
-                }, rawBox)
+        let key = HintKey(storeId: storeId, queryTag: queryTag)
+        let targets: [@Sendable (AlienDBLiveHint) -> Void]? = lock.withLock {
+            guard generation >= coalesced[key] ?? 0 else { return nil }
+            if coalesced[key] == nil && coalesced.count >= Self.maxCoalescedEntries,
+               let oldest = coalesced.min(by: { $0.value < $1.value })?.key {
+                coalesced.removeValue(forKey: oldest)
             }
+            coalesced[key] = generation
+            return Array(handlers.values)
         }
-        try AlienDBError.throwIfError(rc)
-
-        let hint = box.delivered ?? AlienDBLiveHint(storeId: storeId, queryTag: queryTag, generation: generation)
-        let key = HintKey(storeId: hint.storeId, queryTag: hint.queryTag)
-
-        lock.lock()
-        let prev = coalesced[key] ?? 0
-        let shouldDeliver: Bool
-        if hint.generation >= prev {
-            if coalesced[key] == nil && coalesced.count >= Self.maxCoalescedEntries {
-                if let oldest = coalesced.min(by: { $0.value < $1.value })?.key {
-                    coalesced.removeValue(forKey: oldest)
-                }
-            }
-            coalesced[key] = hint.generation
-            shouldDeliver = true
-        } else {
-            shouldDeliver = false
-        }
-        let snapshotHandlers = shouldDeliver ? Array(handlers.values) : []
-        lock.unlock()
-
-        for fn in snapshotHandlers {
-            fn(hint)
-        }
+        guard let targets else { return nil }
+        let hint = AlienDBLiveHint(storeId: storeId, queryTag: queryTag, generation: generation)
+        targets.forEach { $0(hint) }
+        return hint
     }
 
     /// Drain all pending coalesced hints (one latest generation per (storeId, queryTag)).
     public func drainCoalescedHints() -> [AlienDBLiveHint] {
-        lock.lock()
-        let snapshot = coalesced
-        coalesced.removeAll(keepingCapacity: true)
-        lock.unlock()
+        let snapshot = lock.withLock {
+            defer { coalesced.removeAll(keepingCapacity: true) }
+            return coalesced
+        }
         return snapshot.map { AlienDBLiveHint(storeId: $0.key.storeId, queryTag: $0.key.queryTag, generation: $0.value) }
+    }
+}
+
+internal extension String {
+    /// True when a native validator accepts the whole string. C strings end at NUL, so refuse one anywhere in it.
+    func isAccepted(by valid: (UnsafePointer<CChar>) -> Bool) -> Bool {
+        !utf8.contains(0) && withCString(valid)
     }
 }

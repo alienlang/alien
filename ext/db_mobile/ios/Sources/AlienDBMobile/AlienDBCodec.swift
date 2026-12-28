@@ -74,17 +74,9 @@ public enum AlienDBWriteOp: Sendable, Equatable {
     public func toValue() -> AlienDBValue {
         switch self {
         case let .insert(tableId, row):
-            return .list([
-                .int(1),
-                .int(tableId),
-                .list([.int(row.pk), .list(row.values)]),
-            ])
+            return Self.put(1, tableId, row)
         case let .upsert(tableId, row):
-            return .list([
-                .int(2),
-                .int(tableId),
-                .list([.int(row.pk), .list(row.values)]),
-            ])
+            return Self.put(2, tableId, row)
         case let .update(tableId, pk, patches):
             let pList: [AlienDBValue] = patches.map { p in
                 .list([.int(p.colIndex), p.value])
@@ -93,6 +85,10 @@ public enum AlienDBWriteOp: Sendable, Equatable {
         case let .delete(tableId, pk):
             return .list([.int(4), .int(tableId), .int(pk)])
         }
+    }
+
+    private static func put(_ kind: Int64, _ tableId: Int64, _ row: AlienDBRow) -> AlienDBValue {
+        .list([.int(kind), .int(tableId), .list([.int(row.pk), .list(row.values)])])
     }
 }
 
@@ -558,6 +554,14 @@ public enum AlienDBCodec {
         }
     }
 
+    /// The values of a successful answer: a list of `count` values, or of any length for nil.
+    internal static func decodeFields(_ data: Data, count: Int?) throws -> [AlienDBValue] {
+        guard let items = try decodeOkBody(data).asList, count == nil || items.count == count else {
+            throw AlienDBError.badRecord
+        }
+        return items
+    }
+
     internal static func decodeRow(_ val: AlienDBValue) throws -> AlienDBRow {
         guard let pair = val.asList, pair.count == 2,
               let pk = pair[0].asInt,
@@ -582,6 +586,16 @@ public enum AlienDBCodec {
 
     internal static func decodeStringList(_ val: AlienDBValue) throws -> [String] {
         try decodeList(val) { $0.asString }
+    }
+
+    /// Decode the [pk, score] pairs of a search.
+    internal static func decodeHits<T>(_ val: AlienDBValue, _ make: (Int64, Double) -> T) throws -> [T] {
+        try decodeList(val) { hit in
+            guard let pair = hit.asList, pair.count == 2, let pk = pair[0].asInt, let score = pair[1].asReal else {
+                return nil
+            }
+            return make(pk, score)
+        }
     }
 
     private struct Encoder {
@@ -697,6 +711,14 @@ public enum AlienDBCodec {
                 throw AlienDBError.badRecord
             }
         }
+    }
+}
+
+internal extension Array where Element == AlienDBValue {
+    /// Item `i` of an answer, which must have the type that `get` reads.
+    func field<T>(_ i: Int, _ get: (AlienDBValue) -> T?) throws -> T {
+        guard let value = get(self[i]) else { throw AlienDBError.badRecord }
+        return value
     }
 }
 
