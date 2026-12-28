@@ -1,0 +1,28 @@
+;;; tests/game/native_host/bridge_driver_mods/lifecycle.aln -- Buffer allocation and the complete bridge check suite.
+
+(module bridge_driver_mods.lifecycle
+  (export check-bridge alloc-buffers free-buffers)
+  (import bridge_driver_mods.core :only (cap must must-be open-queue job))
+  (import bridge_driver_mods.frame_checks :only (check-arguments check-frames))
+  (import bridge_driver_mods.race_checks :only (check-close-waits check-failed-starts check-failed-join races))
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c b-close "ag_bridge_close" ((q c-ptr)) -> i32)
+
+  ;; Give each caller its own render buffer.
+  (def alloc-buffers ((i i64)) -> i64 !ffi
+    (if (fx= i 8) 0 (progn (ffi-write-ptr (job i) 16 (c-calloc 1 (cap))) (alloc-buffers (fx+ i 1)))))
+  (def free-buffers ((i i64)) -> i64 !ffi
+    (if (fx= i 8) 0 (progn (c-free (ffi-read-ptr (job i) 16)) (free-buffers (fx+ i 1)))))
+
+  ;; Every check for a shipped object.
+  (def check-bridge ((hooks bool)) -> i64 !ffi
+    (let ((q (open-queue)) (a (ffi-read-ptr (job 0) 16)) (b (ffi-read-ptr (job 1) 16)))
+      (must (not (= q 0)) "open")
+      (check-arguments q a)
+      (check-frames q a b)
+      (must-be "close" (list (b-close q)) (list 0))
+      (check-close-waits)
+      (if hooks (progn (check-failed-starts 1) (check-failed-join) (races 8 0 t) (races 8 4 t)) 0)
+      (races 128 4 nil) (races 64 1 nil) (races 64 2 nil) (races 64 5 nil)))
+)

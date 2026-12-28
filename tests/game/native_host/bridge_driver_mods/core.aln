@@ -1,0 +1,56 @@
+;;; tests/game/native_host/bridge_driver_mods/core.aln -- Bridge seeds, context words, checks, inputs, and queue setup.
+
+(module bridge_driver_mods.core
+  (export hyperion aether sentinel cap trap-dt w-armed w-fail w-live w-join w-done w-sizes must must-be in-p ovr-p job put-f64s! put-frames! open-queue open-game)
+  (import nh_trace :as nt)
+  (extern-c b-open "ag_bridge_open" ((mu-size i32) (cv-size i32)) -> c-ptr)
+  (extern-c b-init "ag_bridge_init" ((q c-ptr) (seed i32) (vw i32) (vh i32)) -> i32)
+
+  ;; Seeds of the three games, the size of a render buffer, and the step that makes the planted game fail.
+  (def hyperion () -> i64 20263002)
+  (def aether () -> i64 20268001)
+  (def sentinel () -> i64 20269001)
+  (def cap () -> i64 131072)
+  (def trap-dt () -> i64 4919)
+
+  ;; Context words: whether the hooks count, the start step that fails, the live objects, whether the next join
+  ;; fails, the callers that are done, and the sizes of all allocations as one number with three digits for each.
+  (def w-armed () -> i64 8)
+  (def w-fail () -> i64 9)
+  (def w-live () -> i64 10)
+  (def w-join () -> i64 11)
+  (def w-done () -> i64 12)
+  (def w-sizes () -> i64 13)
+
+  ;; Stop the run with the name of the check that failed.
+  (def must ((ok bool) (what str)) -> i64 (if ok 0 (error what)))
+
+  ;; Compare a list of return codes.
+  (def must-be ((what str) (got (list i64)) (want (list i64))) -> i64
+    (must (equal got want) (cat what ": got " (str got) ", want " (str want))))
+
+  ;; AGIN frame at 4096 with 129 bytes, AGOV frame at 8192 with 2321 bytes, and room for eight callers at 16384.
+  (def in-p () -> int !ffi (ffi-ptr-add (nt/nh-ctx) 4096))
+  (def ovr-p () -> int !ffi (ffi-ptr-add (nt/nh-ctx) 8192))
+  ;; Caller job layout (40 bytes): pthread_t (0), queue (8), buffer (16), rounds (24), step (28), good (32), rc (36).
+  (def job ((i i64)) -> int !ffi (ffi-ptr-add (nt/nh-ctx) (fx+ 16384 (fx* i 64))))
+
+  ;; Store doubles from offset off.
+  (def- put-f64s! ((p int) (off i64) (vs (list f64))) -> i64 !ffi
+    (if (null vs) 0 (progn (ffi-write-f64 p off (car vs)) (put-f64s! p (fx+ off 8) (cdr vs)))))
+
+  ;; Write one input frame and one override frame of mutation 7.
+  (def- put-frames! () -> i64 !ffi
+    (let ((p (in-p)) (o (ovr-p)))
+      (nt/nh-w32! p 0 1313425217) (nt/nh-w32! p 4 1) (nt/nh-w32! p 8 8)
+      (nt/nh-w32! p 28 360) (nt/nh-w32! p 32 640) (nt/nh-w32! p 36 65536)
+      (nt/nh-w32! o 0 1448036161) (nt/nh-w32! o 4 65537) (nt/nh-w32! o 8 7)
+      (put-f64s! o 16 (list 30.0 0.54 215.0 1.15 3.8 5.0 1.1 1.6 2.1 2.0 1.2 1.8 4.2 2.2 1.35 1.5))))
+
+  ;; Open a queue. 128 bytes hold a mutex or a condition of any host, and two sizes show which one gets which.
+  (def open-queue () -> int !ffi (b-open 128 136))
+
+  ;; Open a queue and start a game on it.
+  (def open-game ((seed i64)) -> int !ffi
+    (let ((q (open-queue))) (must (not (= q 0)) "open") (must-be "init" (list (b-init q seed 360 640)) (list 0)) q))
+)

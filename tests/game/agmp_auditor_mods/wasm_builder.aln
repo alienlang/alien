@@ -1,0 +1,69 @@
+;;; tests/game/agmp_auditor_mods/wasm_builder.aln -- Pure-Alien Wasm and ULEB128 builder for the AGMP auditor.
+
+(module agmp_auditor_mods.wasm_builder
+  (export bytes-of fan-calls fan-nops fan-mod-hex)
+  (import crypto :as crypto)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Pure-Alien Wasm binary & ULEB128 builder for auditor fan-out/memarg/R472 pins
+  ;; ---------------------------------------------------------------------------
+
+  ;; Append ULEB128 encoding of non-negative integer v into !strbuf.
+  (def- push-uleb ((sb !strbuf) (v i64)) -> !strbuf
+    (let* ((lo (fxand v 127))
+           (rem (fxshr v 7)))
+      (if (fx= rem 0)
+        (strbuf-push-byte! sb lo)
+        (push-uleb (strbuf-push-byte! sb (fxor lo 128)) rem))))
+
+  ;; Append all byte integers in list xs into !strbuf.
+  (def- push-bytes ((sb !strbuf) (xs (list i64))) -> !strbuf
+    (if (null xs) sb (push-bytes (strbuf-push-byte! sb (car xs)) (cdr xs))))
+
+  ;; Convert a list of byte integers to a raw byte string.
+  (def bytes-of ((xs (list i64))) -> str
+    (strbuf-to-str (push-bytes (strbuf-new (len xs)) xs)))
+
+  ;; Repeat byte b n times into a raw byte string.
+  (def- rep-byte-loop ((sb !strbuf) (b i64) (n i64)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-byte-loop (strbuf-push-byte! sb b) b (fx- n 1))))
+
+  ;; Build a string of n NOP (0x01) Wasm opcodes.
+  (def fan-nops ((n i64)) -> str
+    (rep-byte-loop (strbuf-new (if (fx> n 0) n 1)) 1 n))
+
+  ;; Append n copies of (call target) opcodes into !strbuf.
+  (def- push-calls ((sb !strbuf) (target i64) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-calls (strbuf-push-byte! (strbuf-push-byte! sb 16) target) target (fx- n 1))))
+
+  ;; Build local.get 0 followed by n calls to function index target.
+  (def fan-calls ((target i64) (n i64)) -> str
+    (strbuf-to-str (push-calls (strbuf-push-byte! (strbuf-push-byte! (strbuf-new (fx+ 2 (fx* n 2))) 32) 0) target n)))
+
+  ;; Wrap raw Wasm function body bytes with 0-local header, trailing end (0x0b), and ULEB128 size prefix.
+  (def- fan-fn ((code str)) -> str
+    (let* ((body-len (fx+ (len code) 2))
+           ((sb0 !strbuf) (push-uleb (strbuf-new (fx+ body-len 5)) body-len))
+           ((sb1 !strbuf) (strbuf-push-byte! sb0 0))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 code)))
+      (strbuf-to-str (strbuf-push-byte! sb2 11))))
+
+  ;; Wrap section id and payload bytes with ULEB128 section length.
+  (def- fan-sec ((id i64) (payload str)) -> str
+    (let* (((sb0 !strbuf) (strbuf-push-byte! (strbuf-new (fx+ (len payload) 6)) id))
+           ((sb1 !strbuf) (push-uleb sb0 (len payload))))
+      (strbuf-to-str (strbuf-push-str! sb1 payload))))
+
+  ;; Build a complete 8-function AGMP-shaped Wasm module with custom f0, f1, and f7 bodies, returned as hex.
+  (def fan-mod-hex ((f0 str) (f1 str) (f7 str)) -> str
+    (let* ((lg0 (bytes-of (list 32 0)))
+           (hdr (bytes-of (list 0 97 115 109 1 0 0 0)))
+           (s1 (fan-sec 1 (bytes-of (list 1 96 1 127 1 127))))
+           (s3 (fan-sec 3 (bytes-of (list 8 0 0 0 0 0 0 0 0))))
+           (s5 (fan-sec 5 (bytes-of (list 1 1 1 16))))
+           (s6 (fan-sec 6 (bytes-of (list 4 127 1 65 144 161 15 11 127 1 65 0 11 127 1 65 0 11 127 1 65 0 11))))
+           (s7 (fan-sec 7 (cat (bytes-of (list 2 6)) "memory" (bytes-of (list 2 0 11)) "agmp_mutate" (bytes-of (list 0 7)))))
+           (id-fn (fan-fn lg0))
+           (s10 (fan-sec 10 (cat (bytes-of (list 8)) (fan-fn f0) (fan-fn f1) id-fn id-fn id-fn id-fn id-fn (fan-fn f7)))))
+      (crypto/hex-encode (cat hdr s1 s3 s5 s6 s7 s10))))
+)

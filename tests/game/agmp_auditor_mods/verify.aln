@@ -1,0 +1,46 @@
+;;; tests/game/agmp_auditor_mods/verify.aln -- Audit and AGMP differential result verification.
+
+(module agmp_auditor_mods.verify
+  (export verify-audits verify-diff-cases)
+  (import sjson :as j)
+  (import agmp_auditor_mods.support :only (chk))
+
+  ;; Verify all 47 auditor return codes match expected values exactly (-999 allows any rc < 0).
+  (def verify-audits ((xs (list (vec any))) (rcs (vec any)) (i i64)) -> bool
+    (if (null xs)
+      t
+      (let* ((c (car xs))
+             (nm (at c 0))
+             (want (at c 2))
+             (got (int (at rcs i))))
+        (chk (if (fx= want -999) (fx< got 0) (fx= got want))
+             (cat "auditor pin " nm ": got=" (str got) " want=" (str want)))
+        (verify-audits (cdr xs) rcs (fx+ i 1)))))
+
+  ;; Verify all 8 slots of one AGMP v2 differential case against expected f64-vec within tolerance.
+  (def- check-8-slots ((got (vec any)) (exp f64-vec) (tol f64) (s i64) (cid i64)) -> bool
+    (if (fx>= s 8)
+      t
+      (let* ((gv (f64 (at got s)))
+             (ev (at exp s))
+             (df (let ((d (f64- gv ev))) (if (f64< d 0.0) (f64- 0.0 d) d))))
+        (chk (f64< df tol) (cat "AGMP v2 diff mismatch case=" (str cid) " slot=" (str s)
+                                " got=" (f64->str gv) " exp=" (f64->str ev)))
+        (check-8-slots got exp tol (fx+ s 1) cid))))
+
+  ;; Verify all N=2000 AGMP v2 differential results starting at offset off in compiles vector.
+  (def verify-diff-cases ((exps (list (pair i64 f64-vec))) (res-v (vec any)) (off i64) (idx i64)) -> bool
+    (if (null exps)
+      t
+      (let* ((e (car exps))
+             (kind (car e))
+             (ev (cdr e))
+             (r (at res-v (fx+ off idx)))
+             (tol (if (fx= kind 3) 2e-5 1e-12)))
+        (chk (and (j/jget-bool r "ok" nil)
+                  (fx= (j/jget-int r "auditRc" -1) 0)
+                  (j/jget-bool r "runOk" nil))
+             (cat "AGMP v2 diff case " (str idx) " failed compile/audit/run"))
+        (check-8-slots (j/jget-vec r "slots" (vec)) ev tol 0 idx)
+        (verify-diff-cases (cdr exps) res-v off (fx+ idx 1)))))
+)
