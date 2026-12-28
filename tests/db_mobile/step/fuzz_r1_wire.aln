@@ -1,0 +1,73 @@
+;;; Deterministic wire-format fuzz cases.
+
+(module step.fuzz_r1_wire
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.sync_codec :as syc)
+  (import db_mobile.search_seg :as sseg)
+  (import db_mobile.step_codec :as sc)
+  (import step.fuzz_r1_fixtures)
+  (export test-wire-fuzz-suite)
+
+  ;; Build a deterministic fuzz payload for format magic + base seed bytes at iteration i in [0..520).
+  (def- make-fuzz-payload ((magic str) (seed-raw str) (i i64) (rng i64)) -> (pair str i64)
+    (let* ((r1 (rng-next rng)) (r2 (rng-next r1)) (slen (len seed-raw)))
+      (cond ((fx= i 0) (cons "" r2))
+        ((fx<= i 24) (let ((cut (if (fx< i slen) i slen))) (cons (sub seed-raw 0 cut) r2)))
+        ((fx< i 180)
+         ;; Flip 1-2 bytes inside valid-magic seed payload.
+         (let* ((p1 (if (fx> slen 0) (fxmod r1 slen) 0)) (m1 (flip-byte seed-raw p1 r2))
+                (p2 (if (fx> slen 0) (fxmod r2 slen) 0)))
+           (cons (if (fx= (fxand i 1) 0) m1 (flip-byte m1 p2 r1)) r2)))
+        ((fx< i 340)
+         ;; Valid 4-byte magic + random version/length/body (0..96 bytes).
+         (let* ((blen (fxmod r1 97)) (pr (gen-bytes blen r2))) (cons (cat magic (car pr)) (cdr pr))))
+        ((fx< i 440)
+         ;; Valid magic + version 1 + oversized/boundary u32 length + random tail.
+         (let* ((blen (fxmod r1 48)) (pr (gen-bytes blen r2))
+                (bad-len (cond ((fx= (fxand i 3) 0) 0)
+                           ((fx= (fxand i 3) 1) 1)
+                           ((fx= (fxand i 3) 2) 4294967295)
+                           (t 2147483647))))
+           (cons (cat magic (cat (bytes-u32 1) (cat (bytes-u32 bad-len) (car pr)))) (cdr pr))))
+        (t
+           ;; Completely random bytes (0..128 B) or seed + trailing garbage.
+           (if (fx= (fxand i 1) 0) (gen-bytes (fxmod r1 129) r2)
+             (let ((pr (gen-bytes (fx+ 1 (fxmod r1 32)) r2))) (cons (cat seed-raw (car pr)) (cdr pr))))))))
+  ;; Fuzz one decoder over count iterations; returns count of clean (non-trapping) evaluations.
+  (def- fuzz-loop ((magic str) (seed-raw str) (i i64) (cnt i64) (rng i64) (dec-fn (fn (str) bool)) (errs i64)) ->
+    (pair i64 i64)
+    (if (fx>= i cnt) (cons cnt errs)
+      (let* ((pr (make-fuzz-payload magic seed-raw i rng)) (ok (funcall dec-fn (car pr))))
+        (fuzz-loop magic seed-raw (fx+ i 1) cnt (cdr pr) dec-fn (if ok errs (fx+ errs 1))))))
+  ;; Classify each decode by its result variant.
+  (def- (decoded-p a e) ((r (res/Result a e))) -> bool (match r ((res/Ok _) t) ((res/Err _) nil)))
+  ;; Evaluate both readers before combining their results.
+  (def- either-decoded-p ((first bool) (second bool)) -> bool (or first second))
+
+  ;; Exercise 520 deterministic payloads per format, checking both readers where the format has two.
+  (def test-wire-fuzz-suite () -> bool
+    (let* ((heap (pr/ADMP-MAX-HEAP-BYTES))
+           (admq (ok-str (pr/admq-encode (pr/OP-STATS) (pr/MvNull))))
+           (admr (ok-str (pr/admr-encode (sc/STATUS-OK) (pr/MvInt 42))))
+           (adml (ok-str (lg/adml-header-encode 1 "salt0001" 1))))
+      (and (fuzz-format "fuzz-admq-cnt" "ADMQ" 1001 admq (lambda (b) (decoded-p (pr/admq-decode b heap))))
+           (fuzz-format "fuzz-admr-cnt" "ADMR" 2003 admr (lambda (b) (decoded-p (pr/admr-decode b heap))))
+           (fuzz-format "fuzz-admn-cnt" "ADMN" 3007 (wire-prefix "ADMN" 64) (lambda (b) (decoded-p (sg/admn-decode b))))
+           (fuzz-format "fuzz-adms-cnt" "ADMS" 4009 (wire-prefix "ADMS" 64) (lambda (b) (decoded-p (sg/adms-decode b))))
+           (fuzz-format "fuzz-adml-cnt" "ADML" 5011 adml
+             (lambda (b) (let ((header (decoded-p (lg/adml-header-decode b)))) (lg/adml-next b 0 "salt0001" 1) header)))
+           (fuzz-format "fuzz-admc-cnt" "ADMC" 6013 (wire-prefix "ADMC" 32)
+             (lambda (b) (either-decoded-p (decoded-p (syc/admc-decode-req b)) (decoded-p (syc/admc-decode-resp b)))))
+           (fuzz-format "fuzz-admf-cnt" "ADMF" 7019 (wire-prefix "ADMF" 92)
+             (lambda (b) (either-decoded-p (decoded-p (sseg/search-seg-open b)) (decoded-p (sseg/search-del-decode b))))))))
+  ;; Fixed-version prefix used by the manifest, segment, sync and search fixtures.
+  (def- wire-prefix ((magic str) (length i64)) -> str (cat magic (bytes-u32 1) (bytes-u32 length)))
+  ;; Check the iteration count and rejection floor for one deterministic seed.
+  (def- fuzz-format ((label str) (magic str) (seed i64) (raw str) (decode (fn (str) bool))) -> bool
+    (and (chk label (fx> (len raw) 0))
+         (let ((r (fuzz-loop magic raw 0 520 seed decode 0)))
+           (chk label (and (fx= (car r) 520) (fx> (cdr r) 450))))))
+)

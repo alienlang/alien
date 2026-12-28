@@ -1,0 +1,54 @@
+;;; Shared deterministic bytes, wire and assertion fixtures.
+
+(module step.fuzz_r1_fixtures
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.step_codec :as sc)
+  (export all-of ok-with ok-str mv-list chk rng-next gen-bytes flip-byte enc-req dec-resp list-bytes repeat-chunk-loop)
+
+  ;; Run a nonempty table in order and stop at the first failure.
+  (def (all-of a !e) ((rows (list a)) (check (fn (a) bool !e))) -> bool !e
+    (and (not (null rows)) (check (car rows)) (or (null (cdr rows)) (all-of (cdr rows) check))))
+  ;; Check a successful result's value, or nil when it failed.
+  (def (ok-with a e !f) ((r (res/Result a e)) (check (fn (a) bool !f))) -> bool !f
+    (match r ((res/Ok x) (check x)) ((res/Err _) nil)))
+  ;; Encoded bytes, or "" when encoding failed.
+  (def (ok-str e) ((r (res/Result str e))) -> str (match r ((res/Ok b) b) ((res/Err _) "")))
+  ;; Build a protocol list from its already typed fields.
+  (defmacro mv-list (&rest fields) `(pr/MvList (vec ,@fields)))
+  ;; Assert condition with descriptive failure label (never swallows failures).
+  (def chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
+  ;; Deterministic xorshift60 PRNG step (stays in positive 60-bit fixnum range on all targets).
+  (def rng-next ((s i64)) -> i64
+    (let* ((x0 (if (fx= s 0) 2463534242 s)) (x1 (fxand (fxxor x0 (fxshl x0 13)) 1152921504606846975))
+           (x2 (fxand (fxxor x1 (fxshr x1 17)) 1152921504606846975))
+           (x3 (fxand (fxxor x2 (fxshl x2 5)) 1152921504606846975)))
+      (if (fx= x3 0) 1 x3)))
+  ;; Build a deterministic pseudo-random byte string of length n starting from PRNG seed s.
+  (def- gen-bytes-loop ((n i64) (s i64) (acc (list str))) -> (pair str i64)
+    (if (fx<= n 0) (cons (bytes-concat (reverse acc)) s)
+      (let ((s1 (rng-next s))) (gen-bytes-loop (fx- n 1) s1 (cons (bytes-byte (fxand s1 255)) acc)))))
+  ;; Generate one deterministic byte string of length n with PRNG seed s.
+  (def gen-bytes ((n i64) (s i64)) -> (pair str i64) (gen-bytes-loop n s nil))
+  ;; Flip one deterministic byte in raw at index pos by xor mask (1..255); returns mutated string.
+  (def flip-byte ((raw str) (pos i64) (mask i64)) -> str
+    (let ((n (len raw)))
+      (if (or (fx<= n 0) (fx< pos 0) (fx>= pos n)) raw
+        (let ((b (fxxor (char-code-at raw pos) (fxor (fxand mask 255) 1))))
+          (cat (if (fx> pos 0) (sub raw 0 pos) "")
+               (cat (bytes-byte b) (if (fx< (fx+ pos 1) n) (sub raw (fx+ pos 1) n) "")))))))
+  ;; Encode an ADMQ request, failing on encode error.
+  (def enc-req ((op i64) (body pr/Mv)) -> str
+    (match (pr/admq-encode op body) ((res/Ok b) b) ((res/Err _) (error "enc-req failed"))))
+  ;; Decode an ADMR response into Msg.
+  (def dec-resp ((raw str)) -> pr/Msg
+    (match (pr/admr-decode raw (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok m) m) ((res/Err _) (error "dec-resp failed"))))
+  ;; Extract byte-string element i from an MvList response body.
+  (def list-bytes ((m pr/Msg) (i i64)) -> str
+    (let ((xs (sc/mv-as-list (pr/msg-body m))))
+      (if (or (null xs) (fx< i 0) (fx>= i (vec-len xs))) ""
+        (let ((b (sc/mv-as-bytes (vec-ref xs i)))) (if (null b) "" b)))))
+  ;; Build a buffer of k repetitions of chunk (exact single-buffer fill, tail-recursive).
+  (def repeat-chunk-loop ((chunk str) (k i64) (sb !strbuf)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (repeat-chunk-loop chunk (fx- k 1) (strbuf-push-str! sb chunk))))
+)

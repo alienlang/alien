@@ -1,0 +1,130 @@
+;;; Search segment regression and compact encoder parity cases.
+
+(module step.search_seg_regressions
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.search :as srch)
+  (import db_mobile.search_merge :as smg)
+  (import db_mobile.search_seg :as sseg)
+  (import step.search_seg_fixtures)
+  (import step.search_seg_edits)
+  (import step.search_seg_checkpoint)
+  (export g7-round2-regressions g8-open-view-and-compact-encode-parity g9-hostile-view-and-multiblock-m3 g10-search-seg-err-reexports)
+
+
+  ;; Group 7: terms over 1 KiB, forged segments, omitted adjustments, a foreign TermInfo, and budgeted merges.
+  (def g7-round2-regressions () -> i64
+    (let* ((sd (mk-def 9 1 t t)) (idx0 (new-index sd))
+           (ascii (repeat "abcdefghij" 150 (strbuf-new 1500)))
+           ;; Five CJK characters of 3 bytes each.
+           (cjk (repeat (bytes-of (list 230 151 165 230 156 172 232 170 158 230 157 177 228 186 172)) 90 (strbuf-new 1350)))
+           (sg (one-seg sd (list (row 10 ascii "ascii" 10) (row 20 cjk "cjk" 20))))
+           (pref (srch/searchseg-pref12-postings sg)) (top (srch/searchseg-pref12-top200 sg)) (z (map "z" (list 0)))
+           (bad-pref (with-maps 1 sg z z (map) (map))) (one (vec (srch/make-posting 0 1 (vec 1 0))))
+           (seg-with (lambda ((dt (vec (list str))) (ts (vec str)) (ps (vec (vec srch/Posting))) (del (map i64 bool)) (adj (map str i64)))
+                         -> srch/SearchSeg
+                       (srch/make-searchseg 1 (srch/searchseg-docs sg) dt (srch/searchseg-pk-to-ord sg) ts ps pref top del adj)))
+           (loads? (lambda ((gen i64) (next i64) (x srch/SearchSeg)) -> bool
+                     (res/ok-p (srch/search-index-from-segs sd t gen next (list x)))))
+           (view-of (lambda ((body str)) -> (res/Result sseg/SearchSegView sseg/SearchSegErr)
+                      (match (sseg/search-seg-encode sd (one-seg sd (list (row 1 "aaa" body nil) (row 2 "bbb" "" nil))))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok raw) (sseg/search-seg-open raw))))))
+      (steps
+        ;; 7a: terms of 1,500 ASCII and 1,350 CJK bytes encode, open in place and are found.
+        (ok raw 701 (sseg/search-seg-encode sd sg))
+        (ok v 702 (sseg/search-seg-open raw))
+        (no 703 (null (sseg/search-seg-view-find-term v ascii)) 703 (null (sseg/search-seg-view-find-term v cjk)))
+        (is 703 (sseg/search-seg-view-seg-id v) 1)
+        ;; 7b: a forged prefix map, an extra top list, an adjustment of an unknown term, and a duplicate term.
+        (no 704 (res/ok-p (sseg/search-seg-encode sd bad-pref))
+            705 (res/ok-p (sseg/search-seg-encode sd (with-maps 1 sg pref (put top "zz" (list 0)) (map) (map))))
+            706 (res/ok-p (sseg/search-del-encode sd (with-maps 1 sg pref top (map 0 t) (map "nonexistent" 1))))
+            715 (res/ok-p (sseg/search-del-encode sd (seg-with (srch/searchseg-doc-terms sg) (vec "alpha" "alpha") (vec one one)
+                                                               (map 0 t) (map "alpha" 1 "phantom" 1))))
+            ;; 7c: missing doc terms, forged or missing prefixes, and exhausted counters.
+            707 (loads? 1 2 (seg-with (vec-make 2 nil) (srch/searchseg-terms sg) (srch/searchseg-postings sg) (map) (map)))
+            714 (loads? 1 2 bad-pref) 716 (loads? 1 2 (with-maps 1 sg (map) (map) (map) (map)))
+            708 (loads? (dbt/DB-I61-MAX) 2 sg) 709 (loads? 1 (dbt/DB-I61-MAX) sg))
+        ;; 7d: a deletion without its adjustments decodes but must not attach.
+        (ok omitted 712 (sseg/search-del-decode (omitted-adj-admd 9)))
+        (no 712 (res/ok-p (sseg/search-seg-attach-del v omitted)))
+        ;; 7e: a TermInfo of another segment with the same id and overlapping postings finds nothing.
+        (ok v1 713 (view-of ""))
+        (ok v2 713 (view-of "aaa"))
+        (let ti (sseg/search-seg-view-find-term v1 "bbb"))
+        (yes 713 (and (not (null ti)) (null (sseg/search-seg-view-posting-tfs v2 ti 0)) (null (sseg/search-seg-view-posting-tfs v2 ti 1))
+                      (null (sseg/search-seg-view-posting-ords v2 ti))))
+        ;; 7f: search-merge-budgeted keeps to its document budget.
+        (let three (flush-rows (flush-rows (flush-rows idx0 (al-rows 100 0 10)) (al-rows 200 0 10)) (al-rows 300 0 10)))
+        (let merged (smg/search-merge-budgeted three 20))
+        (is 711 (srch/search-index-seg-count merged) 2)
+        (run (queries-code three merged (list "al" "alpha" "common") 15 nil 711)))))
+
+  ;; Group 8: search-seg-open-view against the verifying open, its header and CRC guards, and equal ADMF bytes from
+  ;; CompactSeg (search-bulk-load) and SegMat (search-flush-delta).
+  (def g8-open-view-and-compact-encode-parity () -> i64
+    (let* ((sd (mk-def 8 1 t t))
+           (rows (list (row 10 "alpha alpine common" "delta zebra" 100) (row 20 "alpha beta common" "gamma" nil)
+                       (row 30 "alpacas common" "alpha beta delta" 250)))
+           (bulk (seg-of (need "8" (srch/search-bulk-load sd rows))))
+           (view-code (lambda ((x str)) -> i64 (err-code (sseg/search-seg-open-view x)))))
+      (steps
+        (no 801 (null (srch/searchseg-compact bulk)))
+        (ok raw 802 (sseg/search-seg-encode sd bulk))
+        (ok inc 803 (sseg/search-seg-encode sd (one-seg sd rows)))
+        (is 804 raw inc)
+        (run (envelope-failure view-code raw 91 805))
+        (is 809 (view-code (forge raw (list (b4 8 0)))) 6)
+        (ok a 810 (sseg/search-seg-open-view raw))
+        (ok b 811 (sseg/search-seg-open raw))
+        (let ta (sseg/search-seg-view-find-term a "alpha"))
+        (let tb (sseg/search-seg-view-find-term b "alpha"))
+        (no 812 (null ta) 812 (null tb))
+        (is 813 (sseg/search-seg-view-doc-at a 1) (sseg/search-seg-view-doc-at b 1)
+            814 (sseg/search-seg-view-find-pk a 30) (sseg/search-seg-view-find-pk b 30)
+            815 (sseg/search-seg-view-prefix-range a "alp") (sseg/search-seg-view-prefix-range b "alp")
+            816 (sseg/search-seg-view-posting-ords a ta) (sseg/search-seg-view-posting-ords b tb)
+            817 (sseg/search-seg-view-posting-tfs a ta 0) (sseg/search-seg-view-posting-tfs b tb 0)
+            818 (sseg/search-seg-view-pref12-postings a "al") (sseg/search-seg-view-pref12-postings b "al")
+            819 (sseg/search-seg-view-pref12-top200 a "al") (sseg/search-seg-view-pref12-top200 b "al")))))
+
+  ;; Group 9: corrupt offsets and ordinals behind a valid CRC stay in bounds in search-seg-open-view (Lean P5), CompactSeg
+  ;; encoding checks its definition, and 3 fields, a negative key and several blocks encode alike from both segment kinds.
+  (def g9-hostile-view-and-multiblock-m3 () -> i64
+    (let* ((def-3 (lambda ((desc bool)) -> srch/SearchDef
+                    (srch/make-searchdef 9 1 (vec (srch/make-fieldspec 1 2.0) (srch/make-fieldspec 2 1.5) (srch/make-fieldspec 3 1.0))
+                                         (srch/make-staticrankspec t 4 desc))))
+           (sd (def-3 t))
+           (rows (list (row5 42 "t05 t15 t20 zebra" "alpha" "common" 200)
+                       (row5 -20 "t01 t02 t03 t04 t05 t06 t07 t08 t09 t10" "t11 t12 t13 t14 t15 t16 t17 t18 t19 t20" "alpha alpine" 100)
+                       (row5 -5 "t01 t10 t17 t18 t19 t20" "beta gamma delta" "alpacas" 50)))
+           (bulk (seg-of (need "9" (srch/search-bulk-load sd rows)))))
+      (steps
+        (no 901 (res/ok-p (sseg/search-seg-encode (mk-def 9 1 t t) bulk)) 902 (res/ok-p (sseg/search-seg-encode (def-3 nil) bulk)))
+        (ok raw 903 (sseg/search-seg-encode sd bulk))
+        (ok inc 904 (sseg/search-seg-encode sd (one-seg sd rows)))
+        (is 905 raw inc)
+        ;; The first block starts at 0xffffffff.
+        (ok v 906 (sseg/search-seg-open-view (forge raw (list (b4 (bytes-u32-at raw 40) 4294967295)))))
+        (is 907 (sseg/search-seg-view-find-term v "t01") nil 908 (sseg/search-seg-view-term-at v 0) nil
+            909 (sseg/search-seg-view-prefix-range v "t0") (cons 0 0))
+        ;; Both lists of the first prefix entry start with an ordinal past the documents.
+        (let pi (bytes-u32-at raw 48))
+        (let pd (bytes-u32-at raw 52))
+        (let pref (sub raw (fx+ pi 4) (fx+ (fx+ pi 4) (char-code-at raw pi))))
+        (ok p 910 (sseg/search-seg-open-view
+          (forge raw (list (b1 (fx+ pd (bytes-u32-at raw (fx+ pi 12))) 99) (b1 (fx+ pd (bytes-u32-at raw (fx+ pi 20))) 99)))))
+        (is 911 (sseg/search-seg-view-pref12-postings p pref) nil 912 (sseg/search-seg-view-pref12-top200 p pref) nil
+            913 (open-code raw) 0))))
+
+  ;; Group 10: all 13 SearchSegErr constructors stay re-exported with the stable codes 1 to 13.
+  (def g10-search-seg-err-reexports () -> i64
+    (first-failure
+      (list (cons (sseg/SsegBadArg) 1) (cons (sseg/SsegBadLength) 2) (cons (sseg/SsegBadMagic) 3) (cons (sseg/SsegBadVersion) 4)
+            (cons (sseg/SsegBadCrc) 5) (cons (sseg/SsegBadHeader) 6) (cons (sseg/SsegBadDocTable) 7) (cons (sseg/SsegBadTermDict) 8)
+            (cons (sseg/SsegBadPostings) 9) (cons (sseg/SsegBadPref12) 10) (cons (sseg/SsegBadDel) 11) (cons (sseg/SsegTooLarge) 12)
+            (cons (sseg/SsegEnvelopeErr) 13))
+      (lambda ((r (pair sseg/SearchSegErr i64))) -> bool (fx= (sseg/search-seg-err-code (car r)) (cdr r)))
+      (lambda ((r (pair sseg/SearchSegErr i64))) -> i64 (fx+ 1000 (cdr r)))))
+)

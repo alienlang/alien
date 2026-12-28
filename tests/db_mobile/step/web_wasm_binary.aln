@@ -1,0 +1,74 @@
+;;; Wasm binary sections and raw/gzip budgets.
+
+(module step.web_wasm_binary
+  (import sh :as sh)
+  (export verify-wasm-binary)
+
+
+  ;; Read unsigned LEB128 from raw binary string b at p; returns (val . next-p).
+  (def- read-uleb ((b str) (p i64) (sh i64) (acc i64)) -> (pair i64 i64)
+    (if (or (fx>= p (len b)) (fx>= sh 63))
+      (error "truncated ULEB128 in web_codec.wasm")
+      (let* ((x (byte b p)) (v (fx+ acc (fxshl (fxand x 127) sh))))
+        (if (fx= (fxand x 128) 0) (cons v (fx+ p 1)) (read-uleb b (fx+ p 1) (fx+ sh 7) v)))))
+
+  ;; Walk sections through exact EOF, requiring 25 exports and no host imports or custom sections.
+  (def- check-wasm-sections ((b str) (p i64) (n i64) (exports-ok bool)) -> bool
+    (if (fx>= p n)
+      (and (fx= p n) exports-ok)
+      (let* ((id (byte b p))
+             (sz (read-uleb b (fx+ p 1) 0 0))
+             (body (cdr sz))
+             (next (fx+ body (car sz))))
+        (cond
+          ((fx> next n) nil)
+          ((fx= id 0) nil)
+          ((and (fx= id 2) (not (fx= (car (read-uleb b body 0 0)) 0))) nil)
+          ((fx= id 7) (and (fx= (car (read-uleb b body 0 0)) 25) (check-wasm-sections b next n t)))
+          (t (check-wasm-sections b next n exports-ok))))))
+
+  ;; Shipped web_codec.wasm raw size budget in bytes.
+  (def- web-codec-raw-max () -> i64 94939)
+
+  ;; Shipped web_codec.wasm transfer size budget in gzip -9n bytes.
+  (def- web-codec-gz9-max () -> i64 39174)
+
+  ;; Enforce the raw budget, then the gz9 budget: gzip -9n writes dst into a temp file (paths passed as positional sh
+  ;; arguments, never interpolated into shell source), whose zero exit status and positive byte size are checked
+  ;; before the temp file is removed ([SKIP] when gzip is unavailable).
+  (def- check-wasm-budget ((dst str) (raw i64)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((gz (sh/sys-which "gzip"))
+           (tmp (cat dst ".gz9"))
+           (r (if (null gz) nil (sh/exec-cmd (list "/bin/sh" "-c" "\"$1\" -9n -c -- \"$2\" > \"$3\"" "_" gz dst tmp) "")))
+           (sz (if (and r (fx= (at r 0) 0)) (sh/file-size tmp) nil))
+           (gz9 (if (and (not (null sz)) (fx> sz 0)) sz nil))
+           (_ (if (sh/file-p tmp) (sys-unlink tmp) 0)))
+      (cond
+        ((fx> raw (web-codec-raw-max))
+         (print-err (cat "[FAIL] web_codec.wasm raw " (str raw) " B > budget " (str (web-codec-raw-max)) " B")) 1)
+        ((null gz) (print (cat "[SKIP] web_codec.wasm gz9 budget: gzip not found (raw " (str raw) " B)")) 0)
+        ((or (null gz9) (fx> gz9 (web-codec-gz9-max)))
+         (print-err (cat "[FAIL] web_codec.wasm gz9 " (if (null gz9) "unmeasured" (str gz9)) " B > budget "
+                         (str (web-codec-gz9-max)) " B")) 1)
+        (t (print (cat "[PASS] web_codec.wasm (-Os): " (str raw) " B raw <= " (str (web-codec-raw-max)) ", " (str gz9)
+                       " B gz9 <= " (str (web-codec-gz9-max)) ", 0 imports, 0 custom sections")) 0))))
+
+  ;; Build web_codec.wasm with -Os --wasm-strip --wasm-no-eh --wasm-compact and verify 0 imports / 0 custom sections.
+  (def verify-wasm-binary ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((alien-bin (sh/path-join root "build/alien"))
+           (lib-dir (sh/path-join root "lib"))
+           (src (sh/path-join root "ext/db_mobile/web/web_host_wasm.aln"))
+           (dst (sh/path-join wd "web_codec.wasm"))
+           (r (sh/exec-cmd (list alien-bin "--target" "wasm32" "--strict-types" "--strict-c-abi" "-Os" "--lib"
+                                 "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--wasm-min-pages" "17"
+                                 "--lib-dir" lib-dir "--file" src "--out-obj" dst) "")))
+      (if (not (fx= (at r 0) 0))
+        (progn (print-err (cat "[FAIL] web_host_wasm_test wasm compile: " (cat (at r 1) (at r 2)))) 1)
+        (let ((b (read-file dst)))
+          (if (and (fx>= (len b) 8)
+                   (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)
+                   (fx= (byte b 4) 1) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0)
+                   (check-wasm-sections b 8 (len b) nil))
+            (check-wasm-budget dst (len b))
+            (progn (print-err "[FAIL] web_host_wasm_test: invalid Wasm header or sections") 1))))))
+)

@@ -1,0 +1,86 @@
+;;; Hostile ADMF, ADMD and reopen guard matrices.
+
+(module step.search_seg_hostile
+  (import result :as res)
+  (import db_mobile.search :as srch)
+  (import db_mobile.search_seg :as sseg)
+  (import step.search_seg_fixtures)
+  (import step.search_seg_edits)
+  (export g5a-hostile-admf g5b-hostile-admd-and-reopen)
+
+
+  ;; Forged fields of an ADMF segment: failure code, decoder error, width, offset and value.
+  (def- admf-forgeries ((tb i64) (bi i64) (po i64) (pi i64)) -> (list (vec i64))
+    (list
+      ;; Header: field count, flags, doc, term and block counts, reserved word, table and segment ids.
+      (vec 506 6 4 8 0) (vec 507 6 4 8 17) (vec 508 6 4 12 7) (vec 509 6 4 12 2) (vec 510 6 4 16 0)
+      (vec 511 6 4 24 2) (vec 512 6 4 56 1) (vec 513 6 4 64 0) (vec 534 6 4 80 0)
+      ;; Docs (32 bytes each from 88): duplicate key, key past i61, rank flag 2, pad bytes, rank without a flag, length sum.
+      (vec 514 7 4 120 10) (vec 515 7 1 95 128) (vec 516 7 1 96 2) (vec 517 7 1 97 1)
+      (vec 535 7 1 114 1) (vec 518 7 4 136 99) (vec 519 7 4 100 999)
+      ;; Term blocks: entry count, header byte, pad, and a term length past the block.
+      (vec 520 8 1 (fx+ bi 9) 1) (vec 521 8 1 (fx+ bi 8) 2) (vec 536 8 1 (fx+ bi 10) 1) (vec 522 8 1 (fx+ tb 1) 255)
+      ;; Postings: ordinal out of range, empty field mask, and a mask bit past the fields.
+      (vec 523 9 1 po 9) (vec 524 9 1 (fx+ po 1) 0) (vec 525 9 1 (fx+ po 1) 4)
+      ;; Prefix index: empty prefix, nonzero padding, and an empty top list.
+      (vec 526 10 1 pi 0) (vec 527 10 1 (fx+ pi 1) 1) (vec 528 10 4 (fx+ pi 24) 0)))
+
+  ;; Part A of hostile tests: ADMF header, doc-table, term-dict, postings, and pref12 guards.
+  (def g5a-hostile-admf () -> i64
+    (let* ((sd (mk-def 5 1 t t)) (sg (one-seg sd (list (row 10 "alpha alpine" "delta" 100) (row 20 "alpha beta" "gamma" nil)))))
+      (steps
+        (ok raw 501 (sseg/search-seg-encode sd sg))
+        (let tb (bytes-u32-at raw 36))
+        (let pi (bytes-u32-at raw 48))
+        (let pd (bytes-u32-at raw 52))
+        (run (envelope-failure open-code raw 91 502))
+        (run (first-failure (admf-forgeries tb (bytes-u32-at raw 40) (bytes-u32-at raw 44) pi)
+               (lambda ((r (vec i64))) -> bool
+                 (let ((e (case (at r 2) (1 (b1 (at r 3) (at r 4))) (4 (b4 (at r 3) (at r 4))) (t (error "bad width")))))
+                   (fx= (open-code (forge raw (list e))) (at r 1))))
+               (lambda ((r (vec i64))) -> i64 (at r 0))))
+        ;; Entry 0 ("a") ranks docs 0, 1; swap them. Entry 2 ("b") holds only doc 1; put doc 0 in its top list.
+        (let top-a (fx+ pd (bytes-u32-at raw (fx+ pi 20))))
+        (let post-b (fx+ pd (bytes-u32-at raw (fx+ pi 68))))
+        (let top-b (fx+ pd (bytes-u32-at raw (fx+ pi 76))))
+        (is 529 (open-code (forge raw (list (b1 top-a 1) (b1 (fx+ top-a 1) 0)))) 10 530 (open-code (forge raw (list (b1 top-b 0)))) 10
+            ;; "alpine" shares 3 bytes with "alpha", not 2.
+            531 (open-code (forge raw (list (b1 (fx+ tb 9) 2)))) 8)
+        ;; Of 201 docs with "a" the top list holds 200..1: doc 0 may not replace doc 1 at its end.
+        (ok big 532 (sseg/search-seg-encode sd (one-seg sd (al-rows 1 0 201))))
+        (let end (fx+ (bytes-u32-at big 52) (bytes-u32-at big (fx+ (bytes-u32-at big 48) 40))))
+        (is 532 (open-code (forge big (list (b1 (fx- end 1) 0)))) 10)
+        ;; Postings and top list of "b" agree with each other, but not with the terms.
+        (let lie (forge raw (list (b1 post-b 0) (b1 top-b 0))))
+        (is 533 (open-code lie) 10)
+        (ok env 533 (sseg/search-seg-wrap-adms (dummy-fp) 1 5 1 1 1 lie))
+        (is 533 (err-code (sseg/search-seg-unwrap-adms env)) 10))))
+
+  ;; Part B of hostile tests: ADMD guards, attach guards, a bitmap that denies its adjustments, and reopen with a key twice.
+  (def g5b-hostile-admd-and-reopen () -> i64
+    (let* ((sd (mk-def 6 1 t t)) (rows (list (row 10 "alpha" "one" 10) (row 20 "beta" "two" 20)))
+           (clean (flush-rows (new-index sd) rows)) (sg (seg-of (srch/search-delete clean 10))) (sg1 (seg-of clean))
+           (sg2 (with-maps 2 sg1 (srch/searchseg-pref12-postings sg1) (srch/searchseg-pref12-top200 sg1) (map) (map))))
+      (steps
+        (ok raw-seg 551 (sseg/search-seg-encode sd sg))
+        (ok v 552 (sseg/search-seg-open raw-seg))
+        (ok raw 553 (sseg/search-del-encode sd sg))
+        (let del-code (lambda ((x str)) -> i64 (err-code (sseg/search-del-decode x))))
+        (run (envelope-failure del-code raw 51 554))
+        ;; A pad bit of the 2-doc bitmap, a count of 2 for 1 bit, and a count of 0 with adjustments.
+        (is 558 (del-code (forge raw (list (b1 48 (fxor (char-code-at raw 48) 4))))) 11
+            559 (del-code (forge raw (list (b4 36 2)))) 11 560 (del-code (forge raw (list (b4 36 0) (b1 48 0)))) 11)
+        ;; A record of another table, and one that deletes "beta" while it adjusts "alpha", decode but do not fit.
+        (ok other 561 (sseg/search-del-decode (forge raw (list (b4 8 99)))))
+        (no 561 (res/ok-p (sseg/search-seg-attach-del v other)))
+        (ok lie 562 (sseg/search-del-decode (forge raw (list (b1 48 2)))))
+        (no 562 (res/ok-p (sseg/search-seg-attach-del v lie))
+            562 (res/ok-p (sseg/search-seg-materialize v (srch/searchseg-seg-id sg) lie)))
+        ;; Segment 1 stored as segment 2, and live keys in two segments.
+        (ok ps 563 (sseg/search-index-encode-segs clean))
+        (ok d2 563 (sseg/search-del-encode sd sg2))
+        (ok s2 563 (sseg/search-seg-encode sd sg2))
+        (let reopens? (lambda ((bytes str)) -> bool
+          (res/ok-p (sseg/search-index-reopen sd t 2 3 (list (car ps) (sseg/make-persistedsearchseg 2 bytes d2))))))
+        (no 563 (reopens? (sseg/persistedsearchseg-seg-bytes (car ps))) 563 (reopens? s2)))))
+)

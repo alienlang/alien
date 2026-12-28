@@ -1,0 +1,72 @@
+;;; Lean fixture, fast reopen, stack and forged bounds cases.
+
+(module step.search_seg_reopen
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.segment :as seg)
+  (import db_mobile.search_attach :as sa)
+  (import db_mobile.search :as srch)
+  (import db_mobile.search_seg :as sseg)
+  (import step.search_seg_fixtures)
+  (import step.search_seg_edits)
+  (export g11-lean-admf-fixture-parity g12-m5-fast-reopen-and-prefix g13-wasm-stack-safety g14-forged-struct-bounds)
+
+
+  ;; Group 11: Pin live `search-seg-open-ext` parity with Lean `admfCanonicalLiveFixture` + negative flags/tid mutations.
+  (def g11-lean-admf-fixture-parity () -> i64
+    (let* ((raw (lean-fixture))
+           (view-code (lambda ((e Edit)) -> i64 (err-code (sseg/search-seg-open-view-ext (ext-bytes-from-str (forge raw (list e))) nil)))))
+      (steps
+        (is 1101 (len raw) 208)
+        (ok v 1102 (sseg/search-seg-open-ext (ext-bytes-from-str raw) nil))
+        (is 1103 (sseg/search-seg-view-tid v) 7 1104 (sseg/search-seg-view-def-version v) 1
+            1105 (sseg/search-seg-view-seg-id v) 1 1106 (sseg/search-seg-view-nfields v) 1
+            1107 (sseg/search-seg-view-doc-count v) 1 1108 (sseg/search-seg-view-term-count v) 1
+            1109 (sseg/search-seg-view-block-count v) 1 1110 (sseg/search-seg-view-pref12-count v) 2
+            1111 (view-code (b4 12 2)) 6 1112 (view-code (b4 64 0)) 6))))
+
+  ;; Group 12: Wave M5 fast ADMF preverified unwrap, zero-alloc mseg-reopen-stats-single, & bounded mseg-take-k-prefix.
+  (def g12-m5-fast-reopen-and-prefix () -> i64
+    (let* ((sd (srch/make-searchdef 7 2 (vec (srch/make-fieldspec 1 1.0)) (srch/make-staticrankspec t 2 t)))
+           (doc (lambda ((pk i64) (text str) (rank i64)) -> Row (cons pk (vec (dbt/DbInt pk) (dbt/DbText text) (dbt/DbInt rank)))))
+           (sg (one-seg sd (list (doc 10 "alpine summit" 50) (doc 20 "alpaca alpha" 90) (doc 30 "alps beta" 70))))
+           (admf (need "encode" (sseg/search-seg-encode sd sg))) (admd (need "encode" (sseg/search-del-encode sd sg)))
+           (dr (need "dr" (sa/search-del-decode-ext (ext-bytes-from-str admd))))
+           (unwrap (lambda ((owner i64) (raw str)) -> (res/Result (pair seg/SegHeader sseg/SearchSegView) sseg/SearchSegErr)
+                     (sseg/search-seg-unwrap-adms-preverified-ext
+                       (ext-bytes-from-str (need "wrap" (sseg/search-seg-wrap-adms (dummy-fp) 1 owner 2 5 1 raw))) t)))
+           (forged (lambda ((e Edit)) -> sa/SearchSegAttached
+                     (need "attach" (sa/search-seg-attach-del
+                       (need "open" (sa/search-seg-open-view-ext (ext-bytes-from-str (forge admf (list e))) nil)) dr))))
+           (counts? (lambda ((e Edit)) -> bool (bind (ok _n _s) (sa/mseg-reopen-stats-single (forged e) 1) ok))))
+      (steps
+        (ok pr 1201 (unwrap 7 admf))
+        (let att (need "att" (sa/search-seg-attach-del (cdr pr) dr)))
+        (yes 1202 (bind (ok n sums) (sa/mseg-reopen-stats-single att 1) (and ok (fx= n 3) (fx= (vec-ref sums 0) 6))))
+        ;; The stats walk refuses a key that is not above the one before, and rank flag 2.
+        (no 1203 (counts? (b4 120 5)) 1204 (counts? (b1 96 2))
+            1205 (res/ok-p (unwrap 8 admf)) 1206 (res/ok-p (unwrap 7 (patch admf (list (b1 0 88))))))
+        (is 1207 (sa/mseg-take-k-prefix att (map) "alp" 2) (list 10 20))
+        ;; It also refuses a wrong length sum (in both walks), a rank past i61 and a nonzero pad byte.
+        (no 1208 (counts? (b4 100 99999)) 1209 (counts? (b4 108 1342177280)) 1210 (counts? (b1 113 1))
+            1211 (bind (ok _p _n _s) (sa/mseg-reopen-stats (forged (b4 100 99999)) 1 (map) 0 (vec 0)) ok)))))
+
+  ;; Group 13: 5,000-term CompactSeg build and multi-block ADMF verify stay O(1) stack on Wasm32 --wasm-no-tail-call.
+  (def g13-wasm-stack-safety () -> i64
+    (steps
+      (ok idx 1301 (srch/search-bulk-load (mk-def 13 1 nil nil) (many-rows 4999 nil)))
+      (ok ps 1302 (sseg/search-index-encode-segs idx))
+      (no 1303 (null ps))
+      (ok v 1304 (sseg/search-seg-open (sseg/persistedsearchseg-seg-bytes (car ps))))
+      (yes 1305 (fx>= (sseg/search-seg-view-block-count v) 312))))
+
+  ;; Group 14: Forged SearchDelRec and SearchSegView bounds safety (zero OOB, zero pre-alloc OOM).
+  (def g14-forged-struct-bounds () -> i64
+    (let ((v (sa/make-searchsegview (ext-bytes-from-str "") 0 1 1 1 1 nil nil 10000000 1 1 1 0 0 0 0 0 0 nil)))
+      (steps
+        (no 1401 (sa/search-del-is-deleted-p (sa/make-searchdelrec 1 1 1 100 1 "" (map)) 0) 1402 (sa/search-seg-view-bounds-ok-p v))
+        (is 1403 (sa/search-seg-view-doc-raw v 0) nil 1404 (sa/search-seg-view-doc-pk v 0) 0 1405 (sa/search-seg-view-find-pk v 1) -1
+            1406 (sa/search-seg-view-term-at v 0) nil 1407 (sa/search-seg-view-find-term v "a") nil
+            1408 (sa/search-seg-view-pref12-postings v "a") nil 1409 (sa/search-seg-view-pref12-top200 v "a") nil)
+        (no 1410 (res/ok-p (sseg/search-seg-materialize v 1 nil))))))
+)

@@ -1,0 +1,66 @@
+;;; Open-select CRC shortcuts and slot-shape cases.
+
+(module step.fuzz_r1_crc
+  (import db_mobile.scalar :as dsc)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.ffi_lib :as flib)
+  (import step.fuzz_r1_fixtures)
+  (export seal-crc test-open-select-crc)
+
+  ;; Reply marker for a request served by the slow OP-OPEN-SELECT path.
+  (def- mark-slow ((st i64) (raw str)) -> (pair i64 (pair str bool)) (cons st (cons "SLOW-open-select-reply" nil)))
+  ;; Reply marker identifying which manifest slot the fast path accepted.
+  (def- mark-fast ((st i64) (sl i64) (prefix str)) -> (? (pair i64 (pair str bool)))
+    (cons st (cons (if (fx= sl 0) "FAST0-open-select-reply" "FAST1-open-select-reply") nil)))
+  ;; Send req through the direct-pointer OP-OPEN-SELECT path of handle h; true iff the reply starts with want.
+  (def- select-path-p ((h i64) (qbuf int) (rbuf int) (req str) (want str)) -> bool !ffi
+    (let* ((_w (ffi-write-bytes qbuf (len req) req))
+           (n (flib/r1-adm-exec-into-open h qbuf (len req) rbuf 4096 mark-slow mark-fast)))
+      (and (fx> n 20) (equal (ffi-read-str rbuf (len want)) want))))
+  ;; Append the CRC32C trailer of s.
+  (def seal-crc ((s str)) -> str (dsc/dbm-append-u32 s (bytes-crc32c s 0 (len s))))
+  ;; Build a framed 64 KiB slot with the given entry counts, a pseudo-random prefix, and a zero tail.
+  (def- mk-slot ((ns i64) (ng i64) (nl i64) (seed i64)) -> str
+    (let* ((off (fx+ 96 (fx+ (fx* ns 12) (fx+ (fx* ng 72) (fx* nl 64)))))
+           (cnt (lambda ((v i64)) -> str (cat (bytes-byte (fxand v 255)) (bytes-byte (fxshr v 8)))))
+           (hd (dsc/dbm-append-u32 "ADMN" 1)))
+      (seal-crc (bytes-concat
+                  (list hd (car (gen-bytes 80 seed)) (cnt ns) (cnt ng) (cnt nl) (car (gen-bytes (fx- off 94) seed))
+                        (repeat-chunk-loop (bytes-byte 0) (fx- 65532 off) (strbuf-new (fx- 65532 off))))))))
+  ;; Each byte offset in the nonempty tamper table must fall back to the slow path.
+  (def- select-flips-slow-p ((h i64) (qbuf int) (rbuf int) (req str) (offs (list i64))) -> bool !ffi
+    (and (not (null offs)) (select-path-p h qbuf rbuf (flip-byte req (car offs) 64) "SLOW")
+         (or (null (cdr offs)) (select-flips-slow-p h qbuf rbuf req (cdr offs)))))
+  ;; Check one slot shape in both positions: intact requests take the fast path, damaged ones never do, and a nonzero tail
+  ;; or stale slot CRC is refused even when the outer CRC32C is recomputed. The derived frame CRC matches a full pass.
+  (def- select-shape-ok-p ((h i64) (qbuf int) (rbuf int) (slot str)) -> bool !ffi
+    (let* ((req (lambda ((s str) (first bool)) -> str
+                  (enc-req (pr/OP-OPEN-SELECT)
+                           (mv-list (pr/MvBytes (if first s "")) (pr/MvBytes (if first "" s))))))
+           (r0 (funcall req slot t)) (r1 (funcall req slot nil))
+           (dirty (seal-crc (sub (flip-byte slot 65531 1) 0 65532)))
+           (offs (list 5 13 18 22 25 40 121 2073 2074 40000 65557 65558 65561 65562 65566 65567 65570)))
+      (and (fx= (flib/crc32c-slot-frame (bytes-crc32c r0 0 26) 0) (bytes-crc32c r0 0 65567))
+           (fx= (flib/crc32c-slot-frame (bytes-crc32c r1 0 31) 1) (bytes-crc32c r1 0 65567))
+           (select-path-p h qbuf rbuf r0 "FAST0") (select-path-p h qbuf rbuf r1 "FAST1")
+           (select-flips-slow-p h qbuf rbuf r0 offs) (select-flips-slow-p h qbuf rbuf r1 offs)
+           (select-path-p h qbuf rbuf (funcall req dirty t) "SLOW")
+           (select-path-p h qbuf rbuf (funcall req (flip-byte slot 65533 1) t) "SLOW")
+           (select-path-p h qbuf rbuf (funcall req (flip-byte slot 100 1) nil) "SLOW"))))
+
+  ;; OP-OPEN-SELECT CRC shortcuts accept exactly the requests that two full CRC32C passes accept, for prefixes below, at
+  ;; (2048 B) and above the hashed 2 KiB window, up to the maximum entry counts.
+  (def test-open-select-crc () -> bool !ffi
+    (let* ((qbuf (ffi-alloc-buf 65600)) (rbuf (ffi-alloc-buf 4096)) (h (flib/r1-adm-open 5))
+           (ok (and (chk "osel-small" (select-shape-ok-p h qbuf rbuf (mk-slot 0 1 1 11)))
+                    (chk "osel-2048" (select-shape-ok-p h qbuf rbuf (mk-slot 8 0 29 12)))
+                    (chk "osel-2052" (select-shape-ok-p h qbuf rbuf (mk-slot 3 0 30 13)))
+                    (chk "osel-large" (select-shape-ok-p h qbuf rbuf (mk-slot 64 512 64 14)))
+                    (chk "osel-mul-one"
+                      (and (fx= (flib/crc32c-mul 2147483648 305419896 0) 305419896)
+                           (fx= (flib/crc32c-mul 0 305419896 9) 9)
+                           (fx= (flib/crc32c-mul 6442450944 305419896 0) 305419896)
+                           (fx= (flib/crc32c-mul 4294967296 305419896 9) 9))))) (c (flib/r1-adm-close h))
+           (_f1 (ffi-free-buf qbuf 65600)) (_f2 (ffi-free-buf rbuf 4096)))
+      (and ok (chk "osel-close" (fx= c 0)))))
+)

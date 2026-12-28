@@ -1,0 +1,30 @@
+;;; Shared WAL admission driver source.
+
+(module step.web_wasm_wal
+
+  (export wal-driver-src)
+
+
+  ;; Exercise the real rotation and plaintext admission guards in every tier, not a host-side size estimate.
+  (def wal-driver-src () -> str
+    (cat
+      "(import db_mobile.web_host_state :as wal)\n"
+      "(import db_mobile.admit :as ad)\n"
+      "(import result :as res)\n"
+      "(def- ledger ((logs i64)) -> ad/StorageLedger\n"
+      "  (ad/make-storageledger 0 0 0 0 nil 0 0 500000 16777215 logs 1 0 nil 0 0))\n"
+      "(def- test-wal () -> i64\n"
+      "  (chk (match (ad/ledger-rotate (ledger 11) 36 0)\n"
+      "         ((res/Ok sl) (fx= (ad/storageledger-listed-logs sl) 12)) (_ nil)) \"rotate at 11\")\n"
+      "  (chk (match (ad/ledger-rotate (ledger 12) 36 0)\n"
+      "         ((res/Err (ad/AdmitMaintenanceRequired)) t) (_ nil)) \"defer at 12\")\n"
+      "  (chk (match (ad/admit-frame-storage (ledger 12) 50000000 1 500000)\n"
+      "         ((res/Ok _) t) (_ nil)) \"exactly 16 MiB\")\n"
+      "  (chk (match (ad/admit-frame-storage (ledger 12) 50000000 2 500000)\n"
+      "         ((res/Err (ad/AdmitMaintenanceRequired)) t) (_ nil)) \"16 MiB plus one\")\n"
+      "  (chk (and (fx= (wal/wal-action 8388607 16 nil) 0) (fx= (wal/wal-action 8388608 16 nil) 2)\n"
+      "            (fx= (wal/wal-action 8388608 16 t) 0) (fx= (wal/wal-action 16777216 50 t) 0)\n"
+      "            (fx= (wal/wal-action 16777216 70 t) 1)) \"defer rotation but never cutover\")\n"
+      "  (chk (and (fx= (wal/wal-deferred 2 t) 1) (fx= (wal/wal-deferred 1 t) 0)\n"
+      "            (fx= (wal/wal-deferred 2 nil) 0) (fx= (wal/wal-deferred 0 nil) 0)) \"WAL reset\"))\n"))
+)
