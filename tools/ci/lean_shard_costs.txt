@@ -1,0 +1,116 @@
+# Cost of each `make verify` prerequisite on a 4-vCPU CI runner, read by tools/ci/plan_lean_shards.aln.
+# It only balances the Lean Verification shards. A wrong or missing number makes a shard slow, it never drops a target:
+# lean-verify.yml itself checks that the shards run every target of `make verify`, and every slice of it, exactly once.
+#
+#   target NAME SECONDS SLICES BASIS   SLICES > 1 splits the mutants of the target over that many shards. Only targets
+#                                      whose runner reads ALIEN_MUTANT_SHARD=K/N may have more than one, and
+#                                      plan_lean_shards.aln has to list the suite that they owe.
+#                                      BASIS is `measured` for the time of a CI run, else `estimate`.
+#   reserve SHARD SECONDS WHAT         Work that the workflow pins to one shard.
+#   overhead SECONDS                   Part of a sliced target that every slice repeats (extraction, clean proof, fuzzing).
+#
+# Refresh a number from the `[DONE] NAME (Ns)` lines of a green Lean Verification run. A new target may be left out: until it
+# is listed here, it is planned whole and as if it took 1260 seconds, like most mutation suites.
+#
+# Every shard needs work. The planner and lean-verify.yml refuse a plan that leaves one empty, for example because of a
+# `reserve` that is longer than any other shard.
+
+reserve 0 60 check-lean-extraction
+reserve 29 900 run-verify-core
+overhead 300
+
+target all 330 1 estimate
+target verify-acr 660 1 estimate
+target verify-tv 260 1 estimate
+target verify-ml 1272 1 measured
+target verify-moe 260 1 estimate
+target verify-crypto 2623 1 measured
+target verify-mvc 20 1 estimate
+target verify-domains 660 1 estimate
+target verify-core-bind 260 1 estimate
+target verify-browser-render 260 1 estimate
+target verify-zstd 260 1 estimate
+target verify-codec 260 1 estimate
+target verify-f32-math 260 1 estimate
+target verify-swiss-map 260 1 estimate
+target verify-wire-checked 950 1 estimate
+target verify-dns-checked 1260 1 estimate
+target verify-ws-checked 470 1 estimate
+target verify-asn1-checked 1050 1 estimate
+target verify-quic-checked 1110 1 estimate
+target verify-tls13-checked 4456 2 measured
+target verify-http2-checked 1130 1 estimate
+target verify-cbor-checked 3818 2 measured
+target verify-proto-checked 400 1 estimate
+target verify-msgpack-checked 1260 1 estimate
+target verify-jwt-checked 3445 1 measured
+target verify-http1-checked 1260 1 estimate
+target verify-uri-checked 1260 1 estimate
+target verify-pem-checked 1260 1 estimate
+target verify-x509-checked 1260 1 estimate
+target verify-cose-checked 1260 1 estimate
+target verify-multipart-checked 1260 1 estimate
+target verify-ssh-checked 1260 1 estimate
+target verify-elf-checked 6536 3 measured
+target verify-png-checked 1260 1 estimate
+target verify-tar-checked 1632 1 measured
+target verify-zip-checked 2455 1 measured
+target verify-gzip-checked 2214 1 measured
+target verify-xaoa-checked 330 1 estimate
+target verify-gif-checked 1260 1 estimate
+target verify-wav-checked 1260 1 estimate
+target verify-bmp-checked 1260 1 estimate
+target verify-webp-checked 1260 1 estimate
+target verify-zstd-checked 1210 1 estimate
+target verify-lz4-checked 700 1 estimate
+target verify-flac-checked 1260 1 estimate
+target verify-jpeg-checked 1260 1 estimate
+target verify-bzip2-checked 1260 1 estimate
+target verify-xz-checked 1260 1 estimate
+target verify-ttf-checked 1260 1 estimate
+target verify-pe-checked 1776 1 measured
+target verify-snappy-checked 1260 1 estimate
+target verify-macho-checked 2589 1 measured
+target verify-sqlite-checked 1260 1 estimate
+target verify-ogg-checked 1260 1 estimate
+target verify-mp4-checked 2220 1 measured
+target verify-pcap-checked 1260 1 estimate
+target verify-net-pkt-checked 1260 1 estimate
+target verify-rtp-rtcp-checked 1260 1 estimate
+target verify-pgwire-checked 1260 1 estimate
+target verify-brotli-checked 1260 1 estimate
+target verify-tiff-checked 1260 1 estimate
+target verify-mqtt-checked 1220 1 estimate
+target verify-parquet-checked 1260 1 estimate
+target verify-ebml-checked 3784 1 measured
+target verify-pdf-checked 7181 3 measured
+target verify-resp-checked 1266 1 measured
+target verify-arrow-ipc-checked 9925 4 measured
+target verify-mysql-checked 1260 1 estimate
+target verify-tv-x86 260 1 estimate
+target verify-tv-validators 260 1 estimate
+target verify-fsm 260 1 estimate
+target verify-os 990 1 estimate
+target verify-os-extract 260 1 estimate
+target verify-os-unified-extract 140 1 estimate
+target verify-alien-s-extract 660 1 estimate
+target verify-os-capstone 260 1 estimate
+target verify-alienfs 260 1 estimate
+target verify-aliennet 260 1 estimate
+target verify-alienboot 260 1 estimate
+target verify-alienhal 260 1 estimate
+target verify-os-ui 260 1 estimate
+target verify-interlock 260 1 estimate
+target verify-audio-rt 490 1 estimate
+target verify-game 260 1 estimate
+target verify-ml-mobile 660 1 estimate
+target verify-diffusion 260 1 estimate
+target verify-os-whole-access 990 1 estimate
+target verify-alienvault 260 1 estimate
+target verify-otel 260 1 estimate
+target verify-train 260 1 estimate
+target verify-vlm 260 1 estimate
+target verify-dw-gpu 260 1 estimate
+target verify-typed-support 260 1 estimate
+target verify-typed-pilot 260 1 estimate
+target verify-provenance 990 1 estimate

@@ -2624,7 +2624,9 @@
   ;; `ci-step-digests`.
   (def- ci-prefix-digests () -> (list str)
     (list "0f01aebb0166b4c08d808a09ad439b0f325160126c21c2052a3c5ba2cc3d7e63"
-          "54993edf32a503316df32001aa517ab7e7a5a49c30dfc22aa5d0fe0ba5edce5b"))
+          "54993edf32a503316df32001aa517ab7e7a5a49c30dfc22aa5d0fe0ba5edce5b"
+          ;; Adds a cache of compiled scripts for each shard.
+          "034c8947a71f22abb90d170aa004af12c5da9021306e1ef6d50a86edc60c48e5"))
 
   ;; Trigger block of the workflow. Dropping `push` or `pull_request`, or filtering their paths, would skip the gate.
   (def- ci-triggers () -> (list str)
@@ -2680,7 +2682,10 @@
   ;; which checks extraction drift and runs all Lean suites, split into as many shards as the matrix has, so a skipped,
   ;; shortened or extended suite run is rejected. Rotate like `ci-step-digests`.
   (def- ci-suite-digests () -> (list str)
-    (list "0f51dbc672e8dca5eabdc9036faf6d51301701d5fbb0ab6a3bb9c0201837f8d4"))
+    (list "0f51dbc672e8dca5eabdc9036faf6d51301701d5fbb0ab6a3bb9c0201837f8d4"
+          ;; Packs targets and mutant slices by duration, checks that the shards run each of them exactly once, refuses target
+          ;; names that a shell would split, wants a receipt of the planned suite from every slice, and none from a whole target.
+          "15e9316694ffc804e1f1349f122a684b92f9f362451b355a8d6ba8f3b2b1715a"))
 
   ;; Lines after the step whose lines come first.
   (def- after-step ((lines (list str))) -> (list str)
@@ -3044,9 +3049,12 @@
   (def- ci-lv-step-digests () -> (list str)
     (list "2ecbba4788dcdab7c9e7762acdd6707797de0c925343db4dd42c39727d34c50a"))
 
-  ;; Accepted SHA-256 digests of the fail-closed `lean-summary` body (full build/ executables warm == cold provenance).
-  (def- ci-lv-summary-digests () -> (list str)
-    (list "dc6192d8c2c183066bbf5669b41b015876bdfac9bbe0d7b3f127e9aab3257732"))
+  ;; Weight of the fail-closed `lean-summary` body (full build/ executables warm == cold provenance) with this SHA-256 digest:
+  ;; 100 beside shards that take their targets by position, 200 when it also requires the same plan from all shards, else -1.
+  (def- ci-lv-summary-weight ((digest str)) -> i64
+    (cond ((equal digest "dc6192d8c2c183066bbf5669b41b015876bdfac9bbe0d7b3f127e9aab3257732") 100)
+          ((equal digest "943cca076762c72ab7d2130c0783a1a70dd0fea57bb80faacb825054ab0022a4") 200)
+          (t -1)))
 
   ;; Exact triggers of `lean-verify.yml` v1 (`main` push, `v*` tags, narrow proof-path PRs, 8h schedule, manual dispatch).
   (def- ci-lv-triggers () -> (list str)
@@ -3072,15 +3080,30 @@
           "      github.event_name == 'schedule' && 'schedule' ||" "      github.ref" "    }}"
           "  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main') }}"))
 
-  ;; Allowed top-level blocks (other than `jobs:`) in `lean-verify.yml` (accepts both v1 and Option 11B v2 trigger blocks).
-  (def- ci-lv-top-block-ok-p ((lines (list str))) -> bool
-    (or (equal lines (list "name: Lean Verification"))
-        (equal lines (ci-lv-triggers))
-        (equal lines (ci-lv-triggers-v2))
-        (equal lines (ci-lv-concurrency))
-        (equal lines (list "permissions:" "  contents: read"))))
+  ;; Triggers with the paths of the shard planner, its costs and its library, for the layout that uses them.
+  (def- ci-lv-planned ((triggers (list str))) -> (list str)
+    (cond ((null triggers) nil)
+          ((equal (car triggers) "      - 'tools/ci/lean-verify.yml'") (cons (car triggers) (append (ci-lv-plan-paths) (cdr triggers))))
+          (t (cons (car triggers) (ci-lv-planned (cdr triggers))))))
 
-  ;; Weight of a job in `lean-verify.yml`: strictly only `bootstrap-lean-tools` (10), `cold-bootstrap-lean` (1000), `lean-verify` (1), and `lean-summary` (100).
+  ;; Trigger paths of the shard planner.
+  (def- ci-lv-plan-paths () -> (list str)
+    (list "      - 'tools/ci/plan_lean_shards.aln'" "      - 'tools/ci/lean_shard_costs.txt'" "      - 'lib/audit_mods/shard_plan.aln'"))
+
+  ;; Weight of a top-level block (other than `jobs:`) in `lean-verify.yml`: 10000 for the v1 or Option 11B v2 triggers, 20000
+  ;; for either with the planner paths, 0 for the other allowed blocks, and -1 for anything else.
+  (def- ci-lv-top-block-weight ((lines (list str))) -> i64
+    (cond
+      ((not (null (member lines (list (ci-lv-triggers) (ci-lv-triggers-v2))))) 10000)
+      ((not (null (member lines (list (ci-lv-planned (ci-lv-triggers)) (ci-lv-planned (ci-lv-triggers-v2)))))) 20000)
+      ((or (equal lines (list "name: Lean Verification"))
+           (equal lines (ci-lv-concurrency))
+           (equal lines (list "permissions:" "  contents: read")))
+       0)
+      (t -1)))
+
+  ;; Weight of a job in `lean-verify.yml`: strictly only `bootstrap-lean-tools` (10), `cold-bootstrap-lean` (1000), `lean-verify`
+  ;; (1, or 2 when it runs the shard planner), and `lean-summary` (100 or 200).
   (def- ci-lv-job-weight ((ln str) (body (list str))) -> i64
     (let ((lines (content-lines body nil)))
       (cond
@@ -3094,9 +3117,11 @@
                   (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse body)) "\n")) (ci-lv-cold-digests)))))
            1000
            -1))
-        ((equal ln "  lean-verify:") (if (ci-lean-job-ok-p body (ci-lv-job-header) (ci-lv-step-digests)) 1 -1))
-        ((equal ln "  lean-summary:")
-         (if (not (null (member (crypto/sha256-hex (string-join (drop-blank-tail (reverse body)) "\n")) (ci-lv-summary-digests)))) 100 -1))
+        ((equal ln "  lean-verify:")
+         (cond ((not (ci-lean-job-ok-p body (ci-lv-job-header) (ci-lv-step-digests))) -1)
+               ((fx> (lines-with lines "tools/ci/plan_lean_shards.aln" 0) 0) 2)
+               (t 1)))
+        ((equal ln "  lean-summary:") (ci-lv-summary-weight (crypto/sha256-hex (string-join (drop-blank-tail (reverse body)) "\n"))))
         (t -1))))
 
   ;; Sum of weights of all jobs in `lean-verify.yml` `jobs:`, rejecting duplicate, unknown, or unpinned jobs in O(N).
@@ -3123,12 +3148,13 @@
           (t
            (let* ((b (take-block (cdr lines) 0 nil))
                   (inner (if (equal key "concurrency") (nonempty-lines (car b) nil) (content-lines (car b) nil)))
-                  (all (cons ln inner)))
-             (if (ci-lv-top-block-ok-p all) (ci-lv-scan (cdr b) (cons key seen) good) -1)))))))
+                  (w (ci-lv-top-block-weight (cons ln inner))))
+             (if (fx< w 0) -1 (ci-lv-scan (cdr b) (cons key seen) (fx+ good w)))))))))
 
-  ;; True iff `lean-verify.yml` passes the strict fail-closed 4-job pinned validator.
+  ;; True iff `lean-verify.yml` passes the strict fail-closed 4-job pinned validator. The planner, the summary that compares the
+  ;; plans of all shards and the trigger paths of the planner come together or not at all, so 11111 and 21212 are the only sums.
   (def- ci-split-lv-accepts-p ((raw str)) -> bool
-    (and (ci-lines-plain-p raw) (fx= (ci-lv-scan (s/split-char raw 10) nil 0) 1111)))
+    (and (ci-lines-plain-p raw) (not (null (member (ci-lv-scan (s/split-char raw 10) nil 0) (list 11111 21212))))))
 
   ;; Verify CI workflow mirrors exist (non-symlink), are byte-identical, and satisfy either the pre-split
   ;; `multi-target.yml` layout (only when `require-split` is false) or the post-split `multi-target.yml` + `lean-verify.yml`
@@ -6259,8 +6285,15 @@
            (f37 (fx+ f36 (neg-v2 "release tag trigger dropped" "    tags: ['v*']\n" "")))
            (f38 (fx+ f37 (neg-v2 "proof pull_request path dropped" "      - '**/*.lean'\n" "")))
            (f39 (fx+ f38 (neg-v2 "workflow_dispatch trigger dropped" "  workflow_dispatch:\n" "")))
-           (f40 (fx+ f39 (neg-v2 "branches: [main] with paths-ignore injected" v2-push "  push:\n    branches: [main]\n    paths-ignore: ['**']\n    tags: ['v*']\n"))))
-      f40))
+           (f40 (fx+ f39 (neg-v2 "branches: [main] with paths-ignore injected" v2-push "  push:\n    branches: [main]\n    paths-ignore: ['**']\n    tags: ['v*']\n")))
+           (own "      - 'tools/ci/lean-verify.yml'\n") (both (cat own (string-join (ci-lv-plan-paths) "\n") "\n"))
+           (planned (s/contains split-lv both))
+           (sum (slice-between split-lv "  lean-summary:\n" ""))
+           (mixed (lambda ((lv str) (a str) (b str)) -> bool (let ((y (s/replace-all lv a b))) (or (equal y lv) (ci-split-lv-accepts-p y))))))
+      ;; Only the layout with a planner has a comparison of plans that could go missing.
+      (fx+ f40 (assert-bool "ci-split-lv negative: trigger paths or summary of the other shard layout"
+                 (or (if planned (mixed lv-v1 both own) (mixed lv-v1 own both)) (if planned (mixed lv-v2 both own) (mixed lv-v2 own both))
+                     (and planned (mixed split-lv sum (st-lv-summary-job)))) nil))))
 
   ;; Positive and negative mutant controls for post-split `multi-target.yml` (`lean-provenance-gate`, anti-forgery, dispatch concurrency & pinned `ci-summary`).
   (def- ci-split-mt-controls ((pre-mt str) (split-mt str)) -> i64 !io
@@ -7042,5 +7075,5 @@
                (fails (fx+ (fx+ f25 (wave-a-controls root tmp)) (fx+ (move-path-controls) (move-header-controls tmp))))
                (_rm (sh/rm-rf tmp)))
           (if (fx= fails 0)
-            (progn (print "[PASS] provenance-selftest: 814/814 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 815/815 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))

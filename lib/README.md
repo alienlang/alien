@@ -1323,7 +1323,7 @@ Additional opt-in modules support executable Alien scripts (`#!/usr/bin/env alie
 - **`shard_plan`:**
   - **File:** [`shard_plan.aln`](audit_mods/shard_plan.aln)
   - **Capabilities (max):** `pure`
-  - **Role:** One ordered work list for a long script suite, cut into shards: `parse-shard`, `shard-items`, `plan-ok-p`, `run-shard-items`
+  - **Role:** One ordered work list for a long script suite, cut into shards: `parse-shard`, `shard-items`, `plan-ok-p`, `run-shard-items`; slices of any list: `parse-slice`, `slice-items`, `slice-receipt`; least-loaded packing: `pack`
 - **`devtools.prof`:**
   - **File:** [`prof.aln`](devtools/prof.aln)
   - **Capabilities (max):** `pure` (`--caps none --strict-types`)

@@ -1,0 +1,675 @@
+#!/usr/bin/env alien-run
+;;; tools/ci/plan_lean_shards.aln -- Longest-processing-time plan for the shards of `.github/workflows/lean-verify.yml`.
+;;; Usage: build/alien-run --lib-dir lib tools/ci/plan_lean_shards.aln [--table] --shards N TARGET...
+;;;        build/alien-run --lib-dir lib tools/ci/plan_lean_shards.aln --self-test
+;;; Prints one `SHARD TARGET K N SUITE` line per work item: shard SHARD runs slice K of N of TARGET (0 1 is the whole target),
+;;; and the receipt of that slice has to name SUITE (`-` for a whole target, which must not print one).
+;;; TARGET is every prerequisite of `make verify`; costs come from tools/ci/lean_shard_costs.txt. The plan depends on
+;;; nothing else, so every shard computes the same one. A target without a cost is planned whole, with an assumed cost, so
+;;; that several of them spread over the shards. A plan that leaves a shard without work is an error, as in the workflow, and
+;;; so is a recipe in the Makefile that runs another suite than its target owes, or a slice of a target that is planned whole.
+;;; The workflow does not trust this plan: it checks coverage itself before it runs anything.
+(import sh :as sh)
+(import shard_plan :as sp)
+(import str :as s)
+
+(def- costs-path () -> str "tools/ci/lean_shard_costs.txt")
+
+;; Seconds and slices of a target.
+(struct Cost (secs i64) (slices i64))
+
+;; Assumed cost of a target that is not in the table: that of most mutation suites, whole.
+(def- assumed-cost () -> Cost (make-Cost 1260 1))
+
+;; What a sliced target owes: the suite in its receipts and the program that runs it.
+(struct Owed (suite str) (runner str))
+
+;; The program that runs the suite in its --suite option. Every other one has a single suite and no such option.
+(def- suite-runner () -> str "./bench/verify/run-mutants.aln")
+
+;; What each target owes that may have more than one slice. This list is the authority, not the recipe: one that runs another
+;; suite would leave out the mutants of its own, and every slice of it would still end with a receipt.
+(def- owed-suites () -> (map str Owed)
+  (map "verify-elf-checked" (make-Owed "elf" (suite-runner))
+       "verify-tls13-checked" (make-Owed "tls13" (suite-runner))
+       "verify-cbor-checked" (make-Owed "cbor" (suite-runner))
+       "verify-pdf-checked" (make-Owed "pdf" "./bench/verify/pdf_checked/test-pdf-mutants.aln")
+       "verify-arrow-ipc-checked" (make-Owed "arrow-ipc" "./bench/verify/arrow_ipc_checked/test-arrow-ipc-mutants.aln")))
+
+;; Parsed cost table. `bad` is the first line that is wrong, or "".
+(struct Costs (targets (map str Cost)) (names (list str)) (loads (list i64)) (overhead i64) (bad str))
+
+;; A number from lo to hi in its shortest spelling, or -1.
+(def- number ((text str) (lo i64) (hi i64)) -> i64
+  (let ((v (if (fx> (len text) 7) nil (s/parse-uint text))))
+    (if (and (not (null v)) (fx>= v lo) (fx<= v hi) (equal (str v) text)) v -1)))
+
+;; n equal loads of zero seconds.
+(def- zeros ((n i64)) -> (list i64) (if (fx<= n 0) nil (cons 0 (zeros (fx- n 1)))))
+
+;; loads with w more seconds on shard k.
+(def- reserve ((loads (list i64)) (k i64) (w i64)) -> (list i64)
+  (cond ((null loads) nil)
+        ((fx= k 0) (cons (fx+ (car loads) w) (cdr loads)))
+        (t (cons (car loads) (reserve (cdr loads) (fx- k 1) w)))))
+
+;; Field i of a row, or "".
+(def- field ((f (list str)) (i i64)) -> str
+  (cond ((null f) "") ((fx= i 0) (car f)) (t (field (cdr f) (fx- i 1)))))
+
+;; Add the row f of the table, or note it as bad.
+(def- add-row ((c Costs) (f (list str)) (ln str)) -> Costs
+  (let* ((kind (car f)) (n (len f)) (b (field f 4))
+         (secs (number (field f 2) 0 1000000)) (slices (number (field f 3) 1 99))
+         (bad (make-Costs (Costs-targets c) (Costs-names c) (Costs-loads c) (Costs-overhead c) (cat "bad cost line: " ln))))
+    (cond
+      ((and (equal kind "target") (fx= n 5) (fx> secs 0) (fx> slices 0) (member b (list "measured" "estimate"))
+            (not (has (Costs-targets c) (cadr f))))
+       (make-Costs (put (Costs-targets c) (cadr f) (make-Cost secs slices)) (cons (cadr f) (Costs-names c))
+                   (Costs-loads c) (Costs-overhead c) ""))
+      ((and (equal kind "reserve") (fx= n 4) (fx> secs 0) (fx>= (number (cadr f) 0 (fx- (len (Costs-loads c)) 1)) 0))
+       (make-Costs (Costs-targets c) (Costs-names c) (reserve (Costs-loads c) (number (cadr f) 0 999) secs) (Costs-overhead c) ""))
+      ((and (equal kind "overhead") (fx= n 2) (fx< (Costs-overhead c) 0) (fx>= (number (cadr f) 0 100000) 0))
+       (make-Costs (Costs-targets c) (Costs-names c) (Costs-loads c) (number (cadr f) 0 100000) ""))
+      (t bad))))
+
+;; Read the table for shards that start with the loads of c. Stops at the first bad line.
+(def- read-costs ((lines (list str)) (c Costs)) -> Costs
+  (cond
+    ((not (equal (Costs-bad c) "")) c)
+    ((null lines) (make-Costs (Costs-targets c) (reverse (Costs-names c)) (Costs-loads c) (Costs-overhead c)
+                              (if (fx< (Costs-overhead c) 0) "no overhead line" "")))
+    (t (let ((ln (s/trim (car lines))))
+         (read-costs (cdr lines) (if (or (equal ln "") (s/starts-with ln "#")) c (add-row c (s/split-ws ln) ln)))))))
+
+(def- parse-costs ((text str) (shards i64)) -> Costs
+  (read-costs (s/split-lines text) (make-Costs (map) nil (zeros shards) -1 "")))
+
+;; Planned seconds of one slice: the repeated part plus an equal share of the rest.
+(def- slice-secs ((c Cost) (overhead i64)) -> i64
+  (let ((n (Cost-slices c)) (rest (fx- (Cost-secs c) overhead)))
+    (if (or (fx= n 1) (fx<= rest 0)) (Cost-secs c) (fx+ overhead (fx/ (fx+ rest (fx- n 1)) n)))))
+
+;; Key of a work item that sorts by falling cost, then by target and slice: "<1e7 - secs> <target> <k> <n>".
+(def- work-key ((secs i64) (name str) (k i64) (n i64)) -> str
+  (cat (s/pad-left (str (fx- 10000000 secs)) 8 "0") " " name " " (s/pad-left (str k) 2 "0") " " (str n)))
+
+;; Keys of slices k to n-1 of a target, pushed onto acc.
+(def- slice-keys ((name str) (secs i64) (k i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= k n) acc (slice-keys name secs (fx+ k 1) n (cons (work-key secs name k n) acc))))
+
+;; The cost of a target, or the assumed one.
+(def- cost-of ((c Costs) (name str)) -> Cost
+  (let ((x (get (Costs-targets c) name))) (if (null x) (assumed-cost) x)))
+
+;; Keys of every slice of every target.
+(def- target-keys ((targets (list str)) (c Costs) (acc (list str))) -> (list str)
+  (if (null targets) acc
+    (let ((x (cost-of c (car targets))))
+      (target-keys (cdr targets) c (slice-keys (car targets) (slice-secs x (Costs-overhead c)) 0 (Cost-slices x) acc)))))
+
+;; The targets without a cost, in order.
+(def- uncosted ((targets (list str)) (c Costs)) -> (list str)
+  (cond ((null targets) nil)
+        ((has (Costs-targets c) (car targets)) (uncosted (cdr targets) c))
+        (t (cons (car targets) (uncosted (cdr targets) c)))))
+
+;; Sorted keys as (key . seconds) items for sp/pack.
+(def- key-items ((keys (list str))) -> (list (pair str i64))
+  (if (null keys) nil (cons (cons (car keys) (fx- 10000000 (int (sub (car keys) 0 8)))) (key-items (cdr keys)))))
+
+;; Output lines for packed keys.
+(def- key-lines ((plan (list (pair str i64)))) -> (list str)
+  (if (null plan) nil
+    (let ((f (s/split-ws (car (car plan)))))
+      (cons (cat (str (cdr (car plan))) " " (cadr f) " " (str (int (nth 2 f))) " " (nth 3 f)) (key-lines (cdr plan))))))
+
+;; (plan lines . planned seconds per shard) for targets, in the order each shard runs them.
+(def- plan-lines ((targets (list str)) (c Costs)) -> (pair (list str) (list i64))
+  (let ((packed (sp/pack (key-items (s/sort-strings (target-keys targets c nil))) (Costs-loads c))))
+    (cons (key-lines (car packed)) (cdr packed))))
+
+;; "target k n" of every line.
+(def- items-of ((lines (list str))) -> (list str)
+  (if (null lines) nil (cons (sub (car lines) (fx+ (string-find (car lines) " " 0) 1) (len (car lines))) (items-of (cdr lines)))))
+
+;; "target k n" of every slice of every target.
+(def- wanted ((targets (list str)) (c Costs) (k i64) (acc (list str))) -> (list str)
+  (if (null targets) acc
+    (let ((n (Cost-slices (cost-of c (car targets)))))
+      (if (fx>= k n) (wanted (cdr targets) c 0 acc) (wanted targets c (fx+ k 1) (cons (cat (car targets) " " (str k) " " (str n)) acc))))))
+
+;; True when lines hold every slice of every target once, and nothing else: as many lines as slices, and no slice missing.
+(def- complete-p ((lines (list str)) (targets (list str)) (c Costs)) -> bool
+  (let ((want (wanted targets c 0 nil)))
+    (and (fx= (len lines) (len want)) (null (missing want (name-set (items-of lines) (map)) nil)))))
+
+;; The shards that lines give work to.
+(def- busy-shards ((lines (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null lines) acc (busy-shards (cdr lines) (put acc (car (s/split-ws (car lines))) t))))
+
+;; "k" to "n-1".
+(def- shard-names ((k i64) (n i64)) -> (list str) (if (fx>= k n) nil (cons (str k) (shard-names (fx+ k 1) n))))
+
+;; Why the workflow would refuse the plan, or "": it wants every slice of every target once, and work for every shard.
+(def- plan-error ((lines (list str)) (targets (list str)) (c Costs) (shards i64)) -> str
+  (let ((idle (missing (shard-names 0 shards) (busy-shards lines (map)) nil)))
+    (cond ((not (complete-p lines targets c)) "the plan does not run every target and slice exactly once")
+          ((not (null idle)) (cat "no work for shard " (string-join idle ", ")))
+          (t ""))))
+
+;; Join every listed target of this shard with its slice, for --table.
+(def- shard-text ((lines (list str)) (k str) (acc (list str))) -> str
+  (if (null lines) (string-join (reverse acc) " ")
+    (let ((f (s/split-ws (car lines))))
+      (shard-text (cdr lines) k
+        (cond ((not (equal (car f) k)) acc)
+              ((equal (nth 3 f) "1") (cons (cadr f) acc))
+              (t (cons (cat (cadr f) "[" (nth 2 f) "/" (nth 3 f) "]") acc)))))))
+
+;; Print the planned minutes and targets of each shard from k on.
+(def- print-table ((lines (list str)) (loads (list i64)) (k i64)) -> i64 !io
+  (if (null loads) 0
+    (progn
+      (print (cat "shard " (str k) ": " (let ((d (fx/ (fx+ (car loads) 3) 6))) (cat (str (fx/ d 10)) "." (str (fxmod d 10)))) " min: " (shard-text lines (str k) nil)))
+      (print-table lines (cdr loads) (fx+ k 1)))))
+
+;; True for an ASCII letter, a digit, `_` or `.`.
+(def- name-byte-p ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 46)))
+
+;; A target name of letters, digits, `_`, `.` and `-`. One that starts with `-` would be an option of make.
+(def- name-ok-p ((name str) (i i64)) -> bool
+  (cond ((fx>= i (len name)) (fx> i 0))
+        ((or (name-byte-p (byte name i)) (and (fx> i 0) (fx= (byte name i) 45))) (name-ok-p name (fx+ i 1)))
+        (t nil)))
+
+;; Why targets can't be planned, or "".
+(def- targets-error ((targets (list str)) (seen (map str bool))) -> str
+  (cond ((null targets) "")
+        ((not (name-ok-p (car targets) 0)) (cat "bad target name: " (car targets)))
+        ((has seen (car targets)) (cat "repeated target: " (car targets)))
+        (t (targets-error (cdr targets) (put seen (car targets) t)))))
+
+;; Names that are not in the set.
+(def- missing ((names (list str)) (set (map str bool)) (acc (list str))) -> (list str)
+  (cond ((null names) (reverse acc))
+        ((has set (car names)) (missing (cdr names) set acc))
+        (t (missing (cdr names) set (cons (car names) acc)))))
+
+(def- name-set ((names (list str)) (m (map str bool))) -> (map str bool)
+  (if (null names) m (name-set (cdr names) (put m (car names) t))))
+
+(def- fail ((msg str)) -> i64 !io (print-err (cat "[FAIL] plan_lean_shards: " msg)) 2)
+
+;; Each line with the suite that its receipt has to name, or `-` for a whole target.
+(def- with-suites ((lines (list str)) (owed (map str Owed))) -> (list str)
+  (if (null lines) nil
+    (let* ((f (s/split-ws (car lines))) (o (if (equal (nth 3 f) "1") nil (get owed (cadr f)))))
+      (cons (cat (car lines) " " (if (null o) "-" (Owed-suite o))) (with-suites (cdr lines) owed)))))
+
+;; Plan targets for `shards` shards and print the lines or the table. Notes about the cost table go to stderr.
+(def- run-plan ((shards i64) (targets (list str)) (table bool)) -> i64 (!io !fs-ro !try)
+  (let* ((c (parse-costs (sh/read-file-or (costs-path) "") shards)) (err (targets-error targets (map))))
+    (cond
+      ((not (equal err "")) (fail err))
+      ((not (equal (Costs-bad c) "")) (fail (cat (costs-path) ": " (Costs-bad c))))
+      (t
+       (let* ((plan (plan-lines targets c)) (stale (missing (Costs-names c) (name-set targets (map)) nil)) (new (uncosted targets c))
+              (wrong (plan-error (car plan) targets c shards)) (bad (bad-recipes targets c (owed-suites) (makefile-lines))))
+         (if (null stale) nil (print-err (cat "[NOTE] listed in " (costs-path) " but not a target: " (string-join stale " "))))
+         (if (null new) nil (print-err (cat "[NOTE] no cost in " (costs-path) ", planned as " (str (Cost-secs (assumed-cost))) " s each: " (string-join new " "))))
+         (cond ((not (equal wrong "")) (fail wrong))
+               ((not (null bad)) (fail (cat (bad-recipes-text) (string-join bad " "))))
+               (table (print-table (car plan) (cdr plan) 0))
+               (t (print (string-join (with-suites (car plan) (owed-suites)) "\n")) 0)))))))
+
+;; ---- Makefile rules ----
+
+;; One rule of a target: the text of its header, and its recipe lines, each with the lines that a backslash joins to it.
+(struct Rule (head str) (steps (list str)))
+
+;; The lines of a Makefile, where one that ends in a backslash holds the next one too.
+(def- join-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (cond ((null lines) (reverse acc))
+        ((and (s/ends-with (car lines) "\\") (pairp (cdr lines)))
+         (join-lines (cons (cat (car lines) "\n" (cadr lines)) (cddr lines)) acc))
+        (t (join-lines (cdr lines) (cons (car lines) acc)))))
+
+;; text up to the first of the bytes in stops, from byte i on.
+(def- up-to ((text str) (stops (list i64)) (i i64)) -> str
+  (if (or (fx>= i (len text)) (not (null (member (byte text i) stops)))) (sub text 0 i) (up-to text stops (fx+ i 1))))
+
+;; text with a space for each backslash at the end of a line, as make reads a header.
+(def- one-line ((text str)) -> str (s/replace-all text "\\\n" " "))
+
+;; The joined lines of the Makefile.
+(def- makefile-lines () -> (list str) (!fs-ro !try) (join-lines (s/split-lines (sh/read-file-or "Makefile" "")) nil))
+
+;; The rule that a header line starts for target name, or nil. A recipe can start on this line, behind a semicolon.
+(def- open-rule ((ln str) (name str)) -> (? Rule)
+  (let* ((head (up-to ln (list 35 59) 0)) (names (up-to head (list 58 61) 0)) (n (len head)) (at-colon (len names)))
+    (if (or (fx>= at-colon n) (fx= (byte head at-colon) 61) (s/starts-with (sub head at-colon n) ":=")
+            (s/starts-with (sub head at-colon n) "::=") (null (member name (s/split-ws (one-line names))))) nil
+      (make-Rule (one-line head) (if (and (fx< n (len ln)) (fx= (byte ln n) 59)) (list (sub ln (fx+ n 1) (len ln))) nil)))))
+
+;; True for a line that makes the lines below it conditional.
+(def- conditional-p ((ln str)) -> bool
+  (let ((ws (s/split-ws ln)))
+    (and (pairp ws) (not (null (member (up-to (car ws) (list 40) 0) (list "ifeq" "ifneq" "ifdef" "ifndef" "else" "endif")))))))
+
+;; acc with the open rule cur, if there is one, whose steps are in reverse.
+(def- close-rule ((cur (? Rule)) (acc (list Rule))) -> (list Rule)
+  (if (null cur) acc (cons (make-Rule (Rule-head cur) (reverse (Rule-steps cur))) acc)))
+
+;; Every rule of target name in joined lines. Only a line that starts with a tab belongs to a recipe. Empty lines, comments
+;; and conditionals do not end it, any other line does. A conditional between two recipe lines (`held` until the second one
+;; shows up) becomes a step of its own, which no check accepts, since the recipe then depends on it.
+(def- rules-of ((lines (list str)) (name str) (cur (? Rule)) (held (list str)) (acc (list Rule))) -> (list Rule)
+  (if (null lines) (reverse (close-rule cur acc))
+    (let* ((ln (car lines)) (rest (cdr lines)) (tr (s/trim ln)))
+      (cond
+        ((s/starts-with ln "\t")
+         (rules-of rest name (if (null cur) nil (make-Rule (Rule-head cur) (cons (sub ln 1 (len ln)) (append held (Rule-steps cur))))) nil acc))
+        ((or (equal tr "") (s/starts-with tr "#")) (rules-of rest name cur held acc))
+        ((conditional-p ln) (rules-of rest name cur (cons tr held) acc))
+        (t (rules-of rest name (open-rule ln name) nil (close-rule cur acc)))))))
+
+;; The prerequisites in the headers of rules, order-only ones too.
+(def- prereqs ((rules (list Rule))) -> (list str)
+  (if (null rules) nil
+    (let* ((head (Rule-head (car rules))) (n (len (up-to head (list 58) 0))))
+      (append (s/split-ws (s/replace-all (s/replace-all (sub head n (len head)) ":" " ") "|" " ")) (prereqs (cdr rules))))))
+
+;; ---- Recipe checks ----
+
+;; The byte behind the parenthesis that closes the one at depth 0, from byte i on, or the end of text.
+(def- behind-paren ((text str) (i i64) (depth i64)) -> i64
+  (cond ((fx>= i (len text)) i)
+        ((fx= (byte text i) 40) (behind-paren text (fx+ i 1) (fx+ depth 1)))
+        ((fx= (byte text i) 41) (if (fx= depth 1) (fx+ i 1) (behind-paren text (fx+ i 1) (fx- depth 1))))
+        (t (behind-paren text (fx+ i 1) depth))))
+
+;; acc with the word from byte `from` to byte i, if there is one (from >= 0).
+(def- add-word ((text str) (from i64) (i i64) (acc (list str))) -> (list str) (if (fx< from 0) acc (cons (sub text from i) acc)))
+
+;; Words and operators of a recipe line as the shell sees them, in reverse. Words keep their quotes, so that an operator in
+;; quotes never looks like one. A `#` where a word can start hides the rest, also below a backslash. from is the start of the
+;; current word or -1, and q its open quote or 0. $(NAME) of make is part of a word, an unquoted $$( is not.
+(def- shell-words ((text str) (i i64) (from i64) (q i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len text)) (add-word text from i acc)
+    (let* ((c (byte text i)) (next (if (fx< (fx+ i 1) (len text)) (byte text (fx+ i 1)) 0)) (start (if (fx< from 0) i from)))
+      (cond
+        ((fx> q 0) (shell-words text (if (and (fx= c 92) (fx= q 34)) (fx+ i 2) (fx+ i 1)) from (if (fx= c q) 0 q) acc))
+        ((and (fx= c 92) (fx= next 10) (fx< from 0)) (shell-words text (fx+ i 2) from 0 acc))
+        ((fx= c 92) (shell-words text (fx+ i 2) start 0 acc))
+        ((or (fx= c 32) (fx= c 9) (fx= c 10)) (shell-words text (fx+ i 1) -1 0 (add-word text from i acc)))
+        ((or (fx= c 34) (fx= c 39)) (shell-words text (fx+ i 1) start c acc))
+        ((and (fx= c 35) (fx< from 0)) acc)
+        ((and (fx= c 36) (fx= next 36)) (shell-words text (fx+ i 2) start 0 acc))
+        ((and (fx= c 36) (fx= next 40)) (shell-words text (behind-paren text (fx+ i 1) 0) start 0 acc))
+        ((and (fx= c 38) (fx> from -1) (not (null (member (byte text (fx- i 1)) (list 60 62))))) (shell-words text (fx+ i 1) from 0 acc))
+        ((not (null (member c (list 59 124 38 40 41 96))))
+         (let ((j (if (and (fx= next c) (or (fx= c 124) (fx= c 38))) (fx+ i 2) (fx+ i 1))))
+           (shell-words text j -1 0 (cons (sub text i j) (add-word text from i acc)))))
+        (t (shell-words text (fx+ i 1) start 0 acc))))))
+
+;; A recipe line without the `@` and `+` that make takes off. A `-` stays, so its first word is none that a check accepts.
+(def- bare-step ((step str)) -> str
+  (let ((tr (s/trim step))) (if (or (s/starts-with tr "@") (s/starts-with tr "+")) (bare-step (sub tr 1 (len tr))) tr)))
+
+;; The words of all recipe lines, with a semicolon behind each line.
+(def- step-words ((steps (list str))) -> (list str)
+  (if (null steps) nil (append (reverse (shell-words (bare-step (car steps)) 0 -1 0 nil)) (cons ";" (step-words (cdr steps))))))
+
+;; True when a line of a program that is no comment has the text code.
+(def- has-code-p ((lines (list str)) (code str)) -> bool
+  (cond ((null lines) nil)
+        ((and (s/contains (car lines) code) (not (s/starts-with (s/trim (car lines)) ";"))) t)
+        (t (has-code-p (cdr lines) code))))
+
+;; True for the source of a program that reads the slice and prints a receipt for it.
+(def- slices-p ((lines (list str))) -> bool
+  (and (has-code-p lines "(sh/getenv-or \"ALIEN_MUTANT_SHARD\" \"\")") (has-code-p lines "(sp/slice-receipt ")))
+
+;; True for the path of such a mutant program.
+(def- slicer-p ((w str)) -> bool (!fs-ro !try)
+  (and (s/starts-with w "./") (s/ends-with w "mutants.aln") (slices-p (s/split-lines (sh/read-file-or w "")))))
+
+;; True when ws are only options with a value that leave the slice alone, up to the end of the recipe.
+(def- last-args-p ((ws (list str))) -> bool
+  (cond ((null ws) t)
+        ((equal (car ws) ";") (or (null (cdr ws)) (and (equal (cadr ws) ";") (last-args-p (cdr ws)))))
+        (t (and (not (null (member (car ws) (list "--suite" "--lean" "--jobs" "--fuzz-iters")))) (pairp (cdr ws))
+                (null (member (byte (cadr ws) 0) (list 45 59 124 38 40 41 96))) (last-args-p (cddr ws))))))
+
+;; True for NAME=value.
+(def- assignment-p ((w str)) -> bool
+  (let ((n (string-find w "=" 0))) (and (fx> n 0) (name-ok-p (sub w 0 n) 0))))
+
+;; The values of --suite in the words of a command.
+(def- suites-in ((ws (list str))) -> (list str)
+  (cond ((or (null ws) (null (cdr ws))) nil) ((equal (car ws) "--suite") (cons (cadr ws) (suites-in (cddr ws)))) (t (suites-in (cdr ws)))))
+
+;; True when program w with the arguments ws runs the suite that is owed, and no other.
+(def- runs-suite-p ((o Owed) (w str) (ws (list str))) -> bool
+  (and (equal w (Owed-runner o)) (equal (suites-in ws) (if (equal w (suite-runner)) (list (Owed-suite o)) nil))))
+
+;; Go on behind the arguments of a command. Only `;`, `&&`, `||` and `|` may follow it.
+(def- after-args ((ws (list str)) (o Owed)) -> bool (!fs-ro !try)
+  (cond ((null ws) nil)
+        ((equal (car ws) ";") (runs-last-p (cdr ws) t o))
+        ((not (null (member (car ws) (list "&&" "||" "|")))) (runs-last-p (cdr ws) nil o))
+        ((not (null (member (car ws) (list "&" "(" ")" "`")))) nil)
+        (t (after-args (cdr ws) o))))
+
+;; True when a recipe always gets to the program that is owed, which has to read the slice, as its last command, so that the status of the
+;; program is that of the recipe. Nothing follows it, so it can't be inside of an `if`, a loop or a group either. ws start
+;; where a command can start: behind a semicolon (`free`) or behind `&&`, `||` or `|`. Before the program only commands are
+;; accepted that can't end the recipe with success: `exit` needs a failure status, and `exec`, `eval`, `trap`, functions and
+;; all others are refused.
+(def- runs-last-p ((ws (list str)) (free bool) (o Owed)) -> bool (!fs-ro !try)
+  (if (null ws) nil
+    (let* ((w (car ws)) (rest (cdr ws)) (arg (if (null rest) "" (car rest))))
+      (cond
+        ((or (equal w ";") (not (null (member w (list "if" "then" "do" "{"))))) (runs-last-p rest t o))
+        ((assignment-p w) (runs-last-p rest free o))
+        ((equal w "set") (and (equal arg "-eu") (pairp (cdr rest)) (equal (cadr rest) ";") (runs-last-p (cdr rest) t o)))
+        ((equal w "exit") (and (equal arg "1") (after-args (cdr rest) o)))
+        ((and free (slicer-p w)) (and (runs-suite-p o w rest) (last-args-p rest)))
+        ((or (not (null (member w (list "[" "echo" "grep" "for" "fi" "done" "}" "$(SCRIPT_CACHE_SH)" "\"$$LEAN_BIN\""))))
+             (and (s/starts-with w "./") (s/ends-with w ".aln")))
+         (after-args rest o))
+        (t nil)))))
+
+;; The headers and recipe lines of rules as one text.
+(def- rules-text ((rules (list Rule))) -> str
+  (if (null rules) "" (cat (Rule-head (car rules)) "\n" (string-join (Rule-steps (car rules)) "\n") "\n" (rules-text (cdr rules)))))
+
+;; The rules that have a recipe.
+(def- with-steps ((rules (list Rule))) -> (list Rule)
+  (cond ((null rules) nil) ((null (Rule-steps (car rules))) (with-steps (cdr rules))) (t (cons (car rules) (with-steps (cdr rules))))))
+
+;; True when a header sets a variable for its target.
+(def- sets-variable-p ((rules (list Rule))) -> bool
+  (and (pairp rules) (or (s/contains (Rule-head (car rules)) "=") (sets-variable-p (cdr rules)))))
+
+;; True when rules name a slice, be it as an option, in the environment or in a comment.
+(def- fixes-slice-p ((rules (list Rule))) -> bool
+  (let ((text (rules-text rules))) (or (s/contains text "--shard") (s/contains text "MUTANT_SHARD"))))
+
+;; True when the rules of a target have one recipe, and it runs the slice of the owed suite that the caller asks for. A slice
+;; fixed in the recipe would win over it or replace it, so it must not occur at all.
+(def- sliceable-p ((rules (list Rule)) (o (? Owed))) -> bool (!fs-ro !try)
+  (let ((own (with-steps rules)))
+    (and (not (null o)) (fx= (len own) 1) (not (sets-variable-p rules)) (not (fixes-slice-p rules))
+         (runs-last-p (step-words (Rule-steps (car own))) t o))))
+
+;; Targets whose recipe does not run what is planned: with several slices, a different one of the owed suite for each K, and
+;; else everything, so no slice. `lines` are joined.
+(def- bad-recipes ((names (list str)) (c Costs) (owed (map str Owed)) (lines (list str))) -> (list str) (!fs-ro !try)
+  (if (null names) nil
+    (let ((rest (bad-recipes (cdr names) c owed lines)) (rules (rules-of lines (car names) nil nil nil)))
+      (if (if (fx= (Cost-slices (cost-of c (car names))) 1) (not (fixes-slice-p rules)) (sliceable-p rules (get owed (car names)))) rest
+        (cons (car names) rest)))))
+
+;; What is wrong with them.
+(def- bad-recipes-text () -> str "the recipe runs another suite or slice than planned, or can end before it: ")
+
+;; ---- Self-test ----
+
+;; Count one failed check.
+(def- chk ((label str) (ok bool)) -> i64 !io
+  (print (cat (if ok "  [OK] " "  [FAIL] ") label)) (if ok 0 1))
+
+;; True when a cost table with the extra line ln is refused.
+(def- refused ((ln str)) -> bool
+  (not (equal (Costs-bad (parse-costs (cat "overhead 10\ntarget a 60 1 measured\n" ln "\n") 3)) "")))
+
+;; True when a target name is refused.
+(def- bad-name ((name str)) -> bool (not (equal (targets-error (list name) (map)) "")))
+
+;; Checks on a target with 12 slices, whose names sort differently as text and as numbers.
+(def- many-fails () -> i64 !io
+  (let* ((c (parse-costs "overhead 10\ntarget a 1000 12 measured\ntarget b 50 1 measured\n" 5)) (ts (list "a" "b"))
+         (p (car (plan-lines ts c))))
+    (chk "a plan with 12 slices is complete, and one that repeats or drops a slice is not"
+      (and (fx= (len p) 13) (complete-p p ts c) (not (complete-p (cdr p) ts c)) (not (complete-p (cons (car p) (cdr (cdr p))) ts c))
+           (not (complete-p (cons (cadr p) (cdr p)) ts c))))))
+
+;; The targets refused in Makefile mk, of `s` with two slices, which owes the ELF suite, and `w`, which is planned whole.
+(def- refused-in ((mk str)) -> (list str) (!fs-ro !try)
+  (bad-recipes (list "s" "w") (parse-costs "overhead 1\ntarget s 60 2 measured\ntarget w 60 1 measured\n" 3)
+               (map "s" (make-Owed "elf" (suite-runner))) (join-lines (s/split-lines mk) nil)))
+
+;; True when `s` is the only one refused in Makefile mk, or none is (want nil).
+(def- refuses-in ((mk str) (want bool)) -> bool (!fs-ro !try) (equal (refused-in mk) (if want (list "s") nil)))
+
+;; The same for the recipe lines `body` of `s`.
+(def- refuses ((body str) (want bool)) -> bool (!fs-ro !try)
+  (refuses-in (cat "all: s w\n\ns: all\n" body "\n\nw: all\n\techo w\n") want))
+
+;; A command and flags that run a slicing program.
+(def- st-run () -> str "./bench/verify/run-mutants.aln --suite elf")
+
+;; Makefiles in which another rule, an empty line or a comment could hide what `s` runs.
+(def- rule-fails () -> i64 (!io !fs-ro !try)
+  (let ((run (st-run)))
+    (fx+ (chk "without an empty line between them, a rule does not get the recipe of the next one"
+           (and (refuses-in (cat "s: all\n\ttrue\nw: all\n\t" run "\n") t) (refuses-in (cat "s: all\nw: all\n\t" run "\n") t)
+                (refuses-in (cat "w: all\n\ttrue\ns: all\n\t" run "\nx: all\n\texit 0\n") nil) (refuses-in (cat "s: all\nX = 1\n\t" run "\n") t)))
+    (fx+ (chk "an empty line or a comment inside a recipe does not hide the rest"
+           (and (refuses-in (cat "s: all\n\ttrue\n\n\t" run " --shard 0 --shards 2\n") t) (refuses-in (cat "s: all\n\t" run "\n\n\ttrue\n") t)
+                (refuses-in (cat "s: all\n\t" run "\n# note\n\ttrue\n") t) (refuses-in (cat "s: all\n\n# note\n\t@set -eu; \\\n\t" run "\n") nil)))
+    (fx+ (chk "a `#` behind a semicolon starts a comment, one inside of a word or of quotes does not"
+           (and (refuses-in (cat "s: all\n\t@set -eu;# " run "\n") t) (refuses-in (cat "s: all\n\t@set -eu; #" run "\n") t)
+                (refuses-in (cat "s: all\n\t@set -eu; \\\n\t# " run "\n") t) (refuses-in (cat "s: all\n\techo a#b '# c' \"# d\"; " run "\n") nil)))
+      (chk "a second recipe, a conditional one and a variable for the target are refused, and other headers are read"
+        (and (refuses-in (cat "s: all\n\t" run "\ns: w\n\ttrue\n") t) (refuses-in (cat "s: all\nifdef X\n\techo x\nelse\n\t" run "\nendif\n") t)
+             (refuses-in (cat "s: all\n\t" run "\ns: SHELL = true\n") t) (refuses-in (cat "s: all\n\t" run "\nifdef X\nw: all\nendif\n") nil)
+             (refuses-in (cat "x s \\\n y: all\n\t" run "\ns: w\n") nil) (refuses-in (cat "s: all ; " run "\n") nil) (refuses-in (cat "s: all ; true # " run "\n") t)
+             (equal (prereqs (rules-of (join-lines (list "v: a \\" " b | c # d" "\tx" "v: e" "v:= f") nil) "v" nil nil nil)) (list "a" "b" "c" "e")))))))))
+
+;; Recipes that could end with success although the program did not run or failed.
+(def- skip-fails () -> i64 (!io !fs-ro !try)
+  (let ((run (st-run)) (pre "\t@set -eu; \\\n\t"))
+    (fx+ (chk "a recipe that can end before the program is refused"
+           (and (refuses (cat pre "exit 0; \\\n\t" run) t) (refuses (cat pre "exit; " run) t) (refuses (cat pre "[ -f x ] || exit 0; " run) t)
+                (refuses (cat pre "exit $$n; " run) t) (refuses (cat pre "exec true; " run) t) (refuses (cat pre "eval 'exit 0'; " run) t)
+                (refuses (cat pre "trap 'exit 0' EXIT; " run) t) (refuses (cat pre "f() { exit 0; }; f; " run) t) (refuses (cat pre "kill $$$$; " run) t)
+                (refuses (cat pre "$(SKIP); " run) t) (refuses (cat pre "echo \"$$(true)\"; exit 0; " run) t) (refuses (cat pre "echo $$(echo \")\"); exit 0; echo \"x\"; " run) t)
+                (refuses (cat "\t@set -n; " run) t) (refuses (cat "\t@set -eu -n; " run) t)))
+    (fx+ (chk "a recipe that runs the program only in some cases is refused"
+           (and (refuses (cat pre "if [ -f x ]; then " run "; fi") t) (refuses (cat pre "for i in $(X); do " run "; done") t) (refuses (cat pre "[ -f x ] && " run) t)
+                (refuses (cat pre "[ -f x ] || " run) t) (refuses (cat pre "{ " run "; }") t) (refuses (cat pre "echo x | " run) t)))
+    (fx+ (chk "a recipe that drops the status of the program, or runs it with other options, is refused"
+           (and (refuses (cat pre run " || true") t) (refuses (cat pre run "; true") t) (refuses (cat pre run " | cat") t) (refuses (cat pre run " &") t)
+                (refuses (cat "\t-" run) t) (refuses (cat "\t@-" run) t) (refuses (cat "\t" run "\n\ttrue") t) (refuses (cat pre run " --help") t) (refuses (cat pre run " --lean") t)))
+    (fx+ (chk "a program that does not read the slice, or prints no receipt for it, does not count"
+           (let ((env "(sh/getenv-or \"ALIEN_MUTANT_SHARD\" \"\")") (out "(print (sp/slice-receipt x))"))
+             (and (slices-p (list env out)) (not (slices-p (list env))) (not (slices-p (list out))) (not (slices-p (list env (cat ";; " out)))))))
+      (chk "checks that fail the recipe may come before the program"
+        (refuses (cat "\t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\\n\tif [ -z \"$$L\" ] && [ -x \"$$H/x\" ]; then \\\n\t\tL=\"$$H/x\"; \\\n\tfi; \\\n"
+                      "\t[ -n \"$$L\" ] || L=\"$$(command -v l || true)\"; \\\n\t\"$$LEAN_BIN\" --version | grep -Eq 'a([,]|$$)' || { echo \"no $$(\"$$L\" -v)\" >&2; exit 1; }; \\\n"
+                      "\tfor f in $(F) b; do \\\n\t\t[ -f \"$$f\" ] || { echo \"no $$f\" >&2; exit 1; }; \\\n\tdone; \\\n\t./bench/verify/a.aln --x \"$$L\"; \\\n\t"
+                      run " --lean \"$$L\" --jobs $(ELF_MUTANT_JOBS) --fuzz-iters 5") nil))))))))
+
+;; True when `w`, which is planned whole, is refused with the recipe lines `body`, and `s` is not.
+(def- refuses-whole ((body str)) -> bool (!fs-ro !try) (equal (refused-in (cat "s: all\n\t" (st-run) "\n\nw: all\n" body "\n")) (list "w")))
+
+;; Recipes that run another suite than the target owes, or only a slice of a target that is planned whole.
+(def- suite-fails () -> i64 (!io !fs-ro !try)
+  (let* ((run (st-run)) (cbor "./bench/verify/run-mutants.aln --suite cbor") (pdf "./bench/verify/pdf_checked/test-pdf-mutants.aln"))
+    (fx+ (chk "a recipe that runs another suite, none, two or that of another program is refused"
+           (and (refuses (cat "\t" cbor) t) (refuses "\t./bench/verify/run-mutants.aln" t) (refuses (cat "\t" run " --suite cbor") t)
+                (refuses (cat "\t" pdf) t) (refuses (cat "\t" pdf " --suite elf") t) (refuses (cat "\t" run "; \\\n\t" cbor) t) (refuses (cat "\t" run "_checked") t)
+                (runs-suite-p (make-Owed "pdf" pdf) pdf (list "--jobs" "4")) (not (runs-suite-p (make-Owed "pdf" pdf) pdf (list "--suite" "elf")))))
+    (fx+ (chk "a sliced target without a suite in the list of the planner is refused"
+           (equal (bad-recipes (list "s") (parse-costs "overhead 1\ntarget s 60 2 measured\n" 3) (map) (list "s: all" (cat "\t" run))) (list "s")))
+      (chk "a recipe that runs a slice of a target that is planned whole is refused"
+        (and (refuses-whole (cat "\t" run " --shard 0 --shards 28")) (refuses-whole (cat "\t" run " --shards 28")) (refuses-whole (cat "\tALIEN_MUTANT_SHARD=0/28 " run))
+             (refuses-whole (cat "\t" run "\n\nw: export ALIEN_MUTANT_SHARD = 0/28")) (not (refuses-whole (cat "\t" run)))))))))
+
+;; Recipes that would not run the slice that the workflow asks for.
+(def- recipe-fails () -> i64 (!io !fs-ro !try)
+  (let ((run (st-run)) (pre "\t@set -eu; \\\n\t"))
+    (fx+ (chk "a recipe that runs a slicing program is accepted"
+           (and (refuses (cat pre run " --jobs 4") nil) (refuses (cat "\t" run) nil) (refuses (cat pre "PATH=x " run) nil)
+                (refuses (cat "\t# note\n" pre run " # note") nil)))
+    (fx+ (chk "a recipe with a fixed --shard K --shards N is refused"
+           (and (refuses (cat pre run " --shard 0 --shards 2") t) (refuses (cat pre run " --shard 0 \\\n\t--shards 2") t) (refuses (cat pre run " --shards 2") t)))
+    (fx+ (chk "a recipe that sets ALIEN_MUTANT_SHARD is refused"
+           (and (refuses (cat pre "ALIEN_MUTANT_SHARD=0/2 " run) t) (refuses (cat pre "export ALIEN_MUTANT_SHARD=0/2; " run) t)
+                (refuses (cat pre "env -u ALIEN_MUTANT_SHARD true; " run) t) (refuses (cat pre run "\n\ns: ALIEN_MUTANT_SHARD = 0/2") t)))
+    (fx+ (chk "a recipe that only has the program in a comment is refused"
+           (and (refuses (cat "\t# " run) t) (refuses (cat "\t#" run) t) (refuses (cat "\t@# " run) t) (refuses (cat pre "true; # " run) t)
+                (refuses (cat "\t# note; \\\n\t" run) t)))
+    (fx+ (suite-fails)
+      (chk "a recipe that does not run the program, or runs one without slices, is refused"
+        (and (refuses (cat pre "echo " run) t) (refuses (cat pre "false && " run) t) (refuses "\ttrue" t)
+             (refuses (cat pre "./bench/verify/no-such-mutants.aln") t) (refuses (cat pre "./bench/verify/brotli_checked/test-brotli-mutants.aln") t))))))))))
+
+;; How many targets shards k to 0 have, in front of acc.
+(def- shard-sizes ((lines (list str)) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx< k 0) acc (shard-sizes lines (fx- k 1) (cons (len (s/split-ws (shard-text lines (str k) nil))) acc))))
+
+;; Checks that new targets spread over the shards and that no shard is left without work.
+(def- spread-fails () -> i64 !io
+  (let* ((c (parse-costs "overhead 10\nreserve 1 2000 x\ntarget a 1300 1 measured\ntarget b 1290 1 estimate\n" 4))
+         (new (list "n1" "n2" "n3" "n4" "n5" "n6" "n7" "n8")) (sizes (lambda ((ts (list str))) -> (list i64) (shard-sizes (car (plan-lines ts c)) 3 nil)))
+         (err (lambda ((ts (list str)) (extra str)) -> str
+                (let ((k (parse-costs (cat "overhead 10\ntarget a 1300 1 measured\n" extra) 3))) (plan-error (car (plan-lines ts k)) ts k 3)))))
+    (fx+ (chk "targets without a cost spread over the shards with the lowest load"
+           (and (equal (funcall sizes new) (list 3 1 2 2)) (equal (funcall sizes (append (list "a" "b") new)) (list 3 1 3 3))
+                (equal (uncosted (list "a" "n1" "b" "n2") c) (list "n1" "n2"))))
+      (chk "a plan that leaves a shard without work is refused"
+        (and (equal (funcall err (list "a" "x" "y") "") "") (equal (funcall err (list "a" "x") "") "no work for shard 2")
+             (equal (funcall err (list "a" "x" "y") "reserve 2 90000 x\n") "no work for shard 2") (equal (funcall err (list "a") "") "no work for shard 1, 2")
+             (not (equal (plan-error (list "0 a 0 1" "1 a 0 1") (list "a") c 2) "")))))))
+
+;; Checks on made-up tables.
+(def- unit-fails () -> i64 !io
+  (let* ((c (parse-costs "# c\noverhead 10\nreserve 1 45 x\ntarget a 100 1 measured\ntarget b 70 3 estimate\ntarget gone 5 1 estimate\n" 3))
+         (ts (list "a" "new" "b" "zz")) (p (plan-lines ts c)))
+    (fx+ (chk "slices repeat the overhead and share the rest, and new targets have the assumed cost"
+           (and (equal p (cons (list "0 new 0 1" "2 zz 0 1" "1 a 0 1" "1 b 0 3" "1 b 1 3" "1 b 2 3") (list 1260 235 1260)))
+                (equal (plan-lines (list "a" "b") c) (cons (list "0 a 0 1" "2 b 0 3" "2 b 1 3" "1 b 2 3") (list 100 75 60)))))
+    (fx+ (chk "the plan does not depend on the order of the targets" (equal (car (plan-lines (list "b" "a" "new" "zz") c)) (car p)))
+    (fx+ (chk "the plan is complete, and one without its first or with a second copy of it is not"
+           (and (complete-p (car p) ts c) (not (complete-p (cdr (car p)) ts c))
+                (not (complete-p (cons (car (car p)) (car p)) ts c)) (not (complete-p (car p) (cdr ts) c))))
+    (fx+ (chk "a share of the rest rounds up, and a target that is shorter than the overhead keeps its cost"
+           (and (fx= (slice-secs (make-Cost 101 3) 10) 41) (fx= (slice-secs (make-Cost 102 3) 10) 41) (fx= (slice-secs (make-Cost 100 3) 10) 40)
+                (fx= (slice-secs (make-Cost 101 1) 10) 101) (fx= (slice-secs (make-Cost 9 3) 10) 9)))
+    (fx+ (many-fails)
+    (fx+ (spread-fails)
+    (fx+ (chk "malformed, repeated and out-of-range cost lines are refused"
+           (and (refused "target a 60 1 measured") (refused "target b 0 1 measured") (refused "target b 60 0 measured")
+                (refused "target b 060 1 measured") (refused "target b 60 1 guess") (refused "target b 60 1") (refused "reserve 3 5 x")
+                (refused "reserve -1 5 x") (refused "overhead 5") (refused "b 60 1 measured") (not (refused "target b 60 2 estimate"))
+                (equal (Costs-bad (parse-costs "target a 1 1 measured\n" 3)) "no overhead line")))
+      (chk "unusable target lists are refused"
+           (and (not (equal (targets-error (list "a" "a") (map)) "")) (bad-name "a b") (bad-name "") (bad-name "-n") (bad-name "--eval=x")
+                (bad-name "A=b") (bad-name "a/b") (bad-name "a;b") (bad-name "a$b") (bad-name "a\nb") (bad-name "a%")
+                (equal (targets-error (list "all" "verify-tv-x86" "A_b.c-9") (map)) "") (equal (targets-error ts (map)) ""))))))))))))
+
+;; Run `make -n` with args and the Makefile text `input` for `-f -`. `outer` stands for a make that runs this check. Its flags and
+;; its depth do not count, so they can't add lines to the output. Even with -n, make executes each recipe line that names
+;; $(MAKE), and `make check` has some that start the real test suite. SHELL=false lets every such line fail before it runs.
+(def- dry-make ((outer (list str)) (vars (list str)) (args (list str)) (input str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (append (cons "env" outer) (list "env" "-u" "MAKEFLAGS" "-u" "GNUMAKEFLAGS" "-u" "MFLAGS" "-u" "MAKEFILES" "-u" "MAKELEVEL" "-u" "ALIEN_MUTANT_SHARD"))
+                       (append vars (append (list "make" "--no-print-directory" "-n" "SHELL=false") args))) input))
+
+;; True when `make -n GOALS` with slice v, from the environment or the command line, stops before it plans anything.
+(def- make-refuses ((outer (list str)) (v str) (vars (list str)) (args (list str))) -> bool !exec
+  (let ((r (dry-make outer vars args "")))
+    (and (fx= (at r 0) 2) (equal (at r 1) "") (s/contains (at r 2) (cat "ALIEN_MUTANT_SHARD=" v " would skip mutants")))))
+
+;; True when a Makefile without the guard fails this check, and does so without running the recipe line that names $(MAKE).
+;; Make prints that line as `echo RA''N`, so RAN is in the output only if it ran.
+(def- unguarded-ok-p () -> bool !exec
+  (let ((r (dry-make nil (list "ALIEN_MUTANT_SHARD=0/3") (list "-f" "-" "check") "check:\n\t@echo RA''N; : $(MAKE)\n")))
+    (and (fx= (at r 0) 2) (s/contains (at r 1) "echo RA''N") (not (s/contains (at r 1) "RAN")))))
+
+;; True when `make check` and `make verify` stop with a slice below `outer`.
+(def- guard-ok-p ((outer (list str))) -> bool !exec
+  (and (make-refuses outer "0/3" (list "ALIEN_MUTANT_SHARD=0/3") (list "check")) (make-refuses outer "0/1" (list "ALIEN_MUTANT_SHARD=0/1") (list "verify"))
+       (make-refuses outer "x" nil (list "check" "ALIEN_MUTANT_SHARD=x")) (make-refuses outer "1/2" nil (list "all" "verify" "ALIEN_MUTANT_SHARD=1/2"))))
+
+;; `make check` and `make verify` stand for every mutant, so a slice in their environment must stop them.
+(def- guard-fails () -> i64 (!io !exec)
+  (if (not (stringp (sh/which "make"))) (progn (print "[SKIP] make check and make verify with a slice: make not found") 0)
+    (fx+ (chk "without the guard of the Makefile this check fails at once and starts no recipe line, not even one with $(MAKE)" (unguarded-ok-p))
+    (fx+ (chk "make check and make verify refuse to start with a slice" (guard-ok-p nil))
+      (chk "they do so below another make too, also one that prints directories"
+        (and (guard-ok-p (list "MAKELEVEL=1")) (guard-ok-p (list "MAKELEVEL=2" "MAKEFLAGS=w" "GNUMAKEFLAGS=-w"))))))))
+
+;; True when exactly target name is refused once the text `from` in the lines mk of the Makefile reads `to`.
+(def- live-refused ((mk (list str)) (c Costs) (name str) (from str) (to str)) -> bool (!fs-ro !try)
+  (let ((lines (join-lines (s/split-lines (s/replace-all (string-join mk "\n") from to)) nil)))
+    (and (not (equal lines mk)) (equal (bad-recipes (list "verify-elf-checked" "verify-pdf-checked" "verify-swiss-map") c (owed-suites) lines) (list name)))))
+
+;; Each mix-up that a receipt alone would not show, made in the recipes of the committed Makefile.
+(def- mixup-fails ((mk (list str)) (c Costs)) -> i64 (!io !fs-ro !try)
+  (fx+ (chk "verify-elf-checked with `--suite cbor` is refused"
+         (live-refused mk c "verify-elf-checked" "./bench/verify/run-mutants.aln --suite elf " "./bench/verify/run-mutants.aln --suite cbor "))
+  (fx+ (chk "verify-pdf-checked with the Arrow IPC runner is refused"
+         (live-refused mk c "verify-pdf-checked" "\t./bench/verify/pdf_checked/test-pdf-mutants.aln " "\t./bench/verify/arrow_ipc_checked/test-arrow-ipc-mutants.aln "))
+    (chk "verify-swiss-map, which is planned whole, with `--shard 0 --shards 28` is refused"
+      (live-refused mk c "verify-swiss-map" "--suite swiss " "--suite swiss --shard 0 --shards 28 ")))))
+
+;; The lines of the shell function `receipt_ok` in a workflow, without their indentation, or nil. `found` holds them in reverse.
+(def- receipt-check ((lines (list str)) (found (list str))) -> (list str)
+  (cond ((null lines) nil)
+        ((equal (s/trim (car lines)) "receipt_ok() {") (receipt-check (cdr lines) (list "receipt_ok() {")))
+        ((null found) (receipt-check (cdr lines) nil))
+        ((equal (car lines) "          }") (reverse (cons "}" found)))
+        (t (receipt-check (cdr lines) (cons (s/trim (car lines)) found)))))
+
+;; True when the workflow counts item `slice` as done for a log with these lines. slice is "k n suite".
+(def- receipt-ok-p ((code (list str)) (slice str) (logged (list str))) -> bool !exec
+  (fx= (at (sh/exec-cmd (append (list "bash" "-c" (cat (string-join code "\n") "\nreceipt_ok \"$@\" /dev/stdin") "receipt_ok") (s/split-ws slice))
+                        (cat "make: x\n" (string-join logged "\n") "\n")) 0) 0))
+
+;; The receipt check of the workflow itself, once it has one: the same mix-ups must fail there when they get past the planner.
+(def- receipt-fails () -> i64 (!io !fs-ro !exec !try)
+  (let* ((code (receipt-check (s/split-char (sh/read-file-or ".github/workflows/lean-verify.yml" "") 10) nil)) (elf (sp/slice-receipt "elf" 1 3 65 196)))
+    (cond
+      ((null code) (print "[SKIP] receipts in the log of a target: lean-verify.yml does not use this plan yet") 0)
+      ((not (stringp (sh/which "bash"))) (print "[SKIP] receipts in the log of a target: bash not found") 0)
+      (t
+       (fx+ (chk "the workflow wants one receipt of this suite, slice and size"
+              (and (receipt-ok-p code "1 3 elf" (list elf)) (not (receipt-ok-p code "1 3 elf" (list "x"))) (not (receipt-ok-p code "1 3 elf" (list elf elf))) (not (receipt-ok-p code "2 3 elf" (list elf)))
+                   (not (receipt-ok-p code "1 3 elf" (list (sp/slice-receipt "elf" 1 3 64 196)))) (not (receipt-ok-p code "1 3 elf" (list (cat elf " x"))))))
+       (fx+ (chk "the workflow refuses the CBOR receipt of verify-elf-checked and the Arrow IPC receipt of verify-pdf-checked"
+              (and (not (receipt-ok-p code "0 3 elf" (list (sp/slice-receipt "cbor" 0 3 14 42)))) (not (receipt-ok-p code "0 3 pdf" (list (sp/slice-receipt "arrow-ipc" 0 3 34 100))))
+                   (not (receipt-ok-p code "1 3 elf" (list elf (sp/slice-receipt "cbor" 1 3 14 42))))))
+         (chk "the workflow refuses any receipt of a target that is planned whole, and accepts its log without one"
+           (and (receipt-ok-p code "0 1 -" (list "[PASS] swiss_map")) (not (receipt-ok-p code "0 1 -" (list (sp/slice-receipt "swiss" 0 28 1 28))))
+                (not (receipt-ok-p code "0 1 -" (list (cat "x" elf)))) (not (receipt-ok-p code "0 1 -" (list (sp/slice-receipt "-" 0 1 28 28))))))))))))
+
+;; Checks on the committed table and Makefile.
+(def- live-fails () -> i64 (!io !fs-ro !try)
+  (let* ((mk (makefile-lines)) (ts (prereqs (rules-of mk "verify" nil nil nil))) (c (parse-costs (sh/read-file-or (costs-path) "") 30))
+         (ok (and (equal (Costs-bad c) "") (fx>= (len ts) 50) (equal (targets-error ts (map)) ""))))
+    (fx+ (chk (cat "the cost table is valid and `make verify` has " (str (len ts)) " prerequisites") ok)
+      (if (not ok) 0
+        (let* ((p (plan-lines ts c)) (wrong (plan-error (car p) ts c 30)) (stale (missing (Costs-names c) (name-set ts (map)) nil)) (bad (bad-recipes ts c (owed-suites) mk)))
+          (fx+ (chk (cat "30 shards run each of them once, in " (str (len (car p))) " items, and none is empty " wrong) (equal wrong ""))
+          (fx+ (chk (cat "every listed target exists " (string-join stale " ")) (null stale))
+          (fx+ (chk (cat "every sliced target runs the slice in ALIEN_MUTANT_SHARD of its own suite, and no other target runs a slice " (string-join bad " ")) (null bad))
+            (mixup-fails mk c)))))))))
+
+(def- self-test () -> i64 (!io !fs-ro !exec !try)
+  (let ((fails (fx+ (fx+ (unit-fails) (fx+ (recipe-fails) (fx+ (rule-fails) (skip-fails)))) (fx+ (live-fails) (fx+ (receipt-fails) (guard-fails))))))
+    (if (fx= fails 0) (progn (print "[PASS] plan_lean_shards --self-test") 0)
+      (progn (print-err (cat "[FAIL] plan_lean_shards --self-test: " (str fails) " check(s)")) 1))))
+
+;; CLI entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv))) (table (and (pairp args) (equal (car args) "--table"))) (xs (if table (cdr args) args)))
+    (cond
+      ((equal args (list "--self-test")) (self-test))
+      ((and (pairp xs) (equal (car xs) "--shards") (pairp (cdr xs)) (fx> (number (cadr xs) 1 999) 0) (pairp (cddr xs)))
+       (run-plan (number (cadr xs) 1 999) (cddr xs) table))
+      (t (fail "usage: [--table] --shards N TARGET... | --self-test")))))
