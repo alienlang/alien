@@ -430,10 +430,36 @@
           (collect-prefix-tids tb to (fx+ tid 1) nt pref plen (fx- cap 1) (cons tid acc))
           (reverse acc)))))
 
-  ;; Folds a raw prefix string (case-folding without stemming) for vocabulary binary search.
+  ;; Skips ASCII separators, returning the index of the first ASCII alnum byte, -1 on non-ASCII, or n at end.
+  (def- first-tok-start ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((b (byte s i)))
+        (cond ((fx>= b 128) -1)
+              ((tok/ascii-alnum? b) i)
+              (t (first-tok-start s (fx+ i 1) n))))))
+
+  ;; Advances past ASCII alnum bytes, returning the end index or -1 if a non-ASCII byte is reached.
+  (def- first-tok-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((b (byte s i)))
+        (cond ((fx>= b 128) -1)
+              ((tok/ascii-alnum? b) (first-tok-end s (fx+ i 1) n))
+              (t i)))))
+
+  ;; Returns the first ASCII token in [1..4096] bytes from i without scanning past it, or falls back on non-ASCII.
+  (def- fold-prefix-at ((s str) (i i64) (n i64)) -> str
+    (let* ((lo (first-tok-start s i n))
+           (hi (if (or (fx< lo 0) (fx>= lo n)) lo (first-tok-end s (fx+ lo 1) n))))
+      (cond
+        ((fx< hi 0) (let ((toks (tok/tokenize-opts s (tok/make-tokopts nil nil 1 4096)))) (if (null toks) "" (car toks))))
+        ((fx>= lo n) "")
+        ((fx<= (fx- hi lo) 4096) (tok/slice-lower-ascii s lo hi))
+        (t (fold-prefix-at s (fx+ hi 1) n)))))
+
+  ;; Folds a raw prefix string (case-folding without stemming) for vocabulary binary search. 4096 bytes is the longest
+  ;; token that any configuration can index.
   (def- fold-prefix ((raw str)) -> str
-    (let ((toks (tok/tokenize-opts raw (tok/make-tokopts nil nil 1 256))))
-      (if (null toks) "" (car toks))))
+    (fold-prefix-at raw 0 (len raw)))
 
   ;; Returns up to max-expansions vocabulary term ids starting with prefix.
   (def bm25-prefix-terms ((idx Bm25Index) (prefix str) (max-expansions i64)) -> (list i64)
@@ -563,23 +589,33 @@
           (fuzzy-scan-vocab (core/bm25index-term-offs idx) (core/bm25index-term-bytes idx) q (byte-set q 0 (string-length q) 0) md
                             0 (core/bm25index-num-terms idx) cap nil)))))
 
-  ;; Converts (tid . edit-dist) list into weighted (tid . weight) pairs favoring exact matches.
-  (def- fuzzy-to-qts ((ms (list (pair i64 i64))) (max-d i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  ;; Reversed weighted (tid . weight) list from (tid . edit-dist) matches.
+  (def- fuzzy-to-rqts ((ms (list (pair i64 i64))) (max-d i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (null ms)
-      (reverse acc)
-      (let* ((tid (car (car ms)))
-             (d (cdr (car ms)))
-             (w (fx+ 1 (fx- max-d d))))
-        (fuzzy-to-qts (cdr ms) max-d (cons (cons tid w) acc)))))
+      acc
+      (fuzzy-to-rqts (cdr ms) max-d (cons (cons (car (car ms)) (fx+ 1 (fx- max-d (cdr (car ms))))) acc))))
+
+  ;; Weighted query terms for up to 64 matches within max-dist edits; keeps a live exact match past the cap.
+  (def- fuzzy-qts ((idx Bm25Index) (term str) (max-dist i64)) -> (list (pair i64 i64))
+    (let* ((cfg (core/bm25index-cfg idx))
+           (md (lim/clamp-i64 max-dist 0 2))
+           (cap (lim/clamp-i64 64 0 (lim/searchlimits-max-query-terms (core/bm25config-limits cfg))))
+           (rq (fuzzy-to-rqts (bm25-fuzzy-terms idx term md 64) md nil)))
+      (reverse
+        (if (or (null rq) (not (fx= (len rq) cap)))
+          rq
+          (let* ((ts (tok/tokenize-opts term (core/bm25config-tok-opts cfg)))
+                 (ex (if (pairp ts) (core/bm25-lookup-term idx (car ts)) -1)))
+            (if (and (fx> ex (car (car rq))) (fx> (core/bm25-term-df idx ex) 0))
+              (cons (cons ex (fx+ md 1)) (cdr rq))
+              rq))))))
 
   ;; Fuzzy BM25 search expanding a term to vocabulary terms within Levenshtein distance max-dist (0..2).
   (def bm25-search-fuzzy ((idx Bm25Index) (term str) (max-dist i64) (k i64)) -> (res/Result (list Bm25Hit) str)
     (let ((sl (core/bm25config-limits (core/bm25index-cfg idx))))
       (if (fx> (len term) (lim/searchlimits-max-query-bytes sl))
         (res/Err "bm25: fuzzy term exceeds max-query-bytes limit")
-        (let* ((md (lim/clamp-i64 max-dist 0 2))
-               (ms (bm25-fuzzy-terms idx term md 64)))
-          (res/Ok (bmw/bm25-search-terms-bmw idx (fuzzy-to-qts ms md nil) k nil))))))
+        (res/Ok (bmw/bm25-search-terms-bmw idx (fuzzy-qts idx term max-dist) k nil)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Direct Boolean AND / NOT search & Structured Bm25Query AST + Query Parser
@@ -645,7 +681,7 @@
       (match q
         ((QTerm s) (bmw/extract-query-terms idx s))
         ((QPrefix pref) (res/Ok (tids-to-qts (bm25-prefix-terms idx pref 64) nil)))
-        ((QFuzzy s md) (let ((d (lim/clamp-i64 md 0 2))) (res/Ok (fuzzy-to-qts (bm25-fuzzy-terms idx s d 64) d nil))))
+        ((QFuzzy s md) (res/Ok (fuzzy-qts idx s md)))
         (_ (res/Ok '((-1 . 0)))))))
 
   ;; Evaluates a clause at depth, given its nonempty query-terms.
@@ -807,7 +843,7 @@
                (if (fx>= e n)
                  (res/Err "bm25: unterminated phrase quote")
                  (lex-query s (fx+ e 1) n (cons (TPhrase (sub s (fx+ p 1) e)) acc)))))
-            ((and (fx= b 45) (fx< (fx+ p 1) n) (not (fx= (byte s (fx+ p 1)) 32)))
+            ((and (fx= b 45) (fx< (fx+ p 1) n) (fx= (skip-qws s (fx+ p 1) n) (fx+ p 1)))
              (lex-query s (fx+ p 1) n (cons (TNot) acc)))
             (t
              (let* ((e (scan-qword s p n))
