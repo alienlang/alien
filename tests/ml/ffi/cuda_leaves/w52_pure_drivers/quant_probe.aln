@@ -1,0 +1,162 @@
+;;; Probes of the planning leaves behind the quantization verbs. The runtime calls the leaves through the trace_*_run functions
+;;; here. During a probe each call runs again on copies that end at an unreadable page, on slices that are a byte short or
+;;; have a negative length, and with operations that no verb has.
+
+(module w52_pure_drivers.quant_probe
+  (import w52_pure_drivers.trace_kit :as k)
+  (import w52_pure_drivers.guard_pages :as g)
+  (import w52_pure_drivers.quant_session :as f)
+  (import w52_pure_drivers.quant_runner :as run)
+  (export check-frames check-bind)
+
+  (extern-c m2-run "w4c_m2_run" ((a c-ptr) (an i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64) (d c-ptr) (dn i64)) -> i64)
+  (extern-c mx-run "w4a_mx_run" ((a c-ptr) (an i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64)) -> i64)
+  (extern-c qs-run "qs_as_run" ((a c-ptr) (an i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64)) -> i64)
+  (extern-c qs-plan "qs_as_plan_c" ((a c-ptr) (an i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64)) -> i64)
+  (extern-c w8-run "w4b_w8a8_run" ((a c-ptr) (an i64) (c c-ptr) (cn i64)) -> i64)
+  (extern-c vf-run "w4d_vitf_run" ((a c-ptr) (an i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64)) -> i64)
+  (extern-c mx-bind "w4a_mx_bind_tm" ((cache c-ptr) (cache-n i64) (w c-ptr) (wn i64) (q c-ptr) (qn i64) (op i64)) -> i64)
+
+  ;; A leaf: its number, how many of its slices are inputs (the rest are written), how many kernels its module has, and how
+  ;; many of the cases must reach it.
+  (struct Leaf (id i64) (inputs i64) (kernels i64) (cases i64))
+  (def- leaves () -> (vec Leaf)
+    (vec (make-leaf 0 2 (k/enum "RT_M2_NFN") 20) (make-leaf 1 2 (k/enum "RT_MX_NFN") 30) (make-leaf 2 2 (k/enum "RT_QS_FN_COUNT") 20)
+         (make-leaf 3 2 0 5) (make-leaf 4 1 (k/enum "RT_W8A8_FN_COUNT") 12) (make-leaf 5 2 (k/enum "RT_VITF_NFN") 40)))
+
+  ;; Runs leaf id on the slices at ps with the lengths ns.
+  (def- call-leaf-on ((id i64) (ps (vec int)) (ns (vec int))) -> int !ffi
+    (let ((a (at ps 0)) (an (at ns 0)) (b (at ps 1)) (bn (at ns 1)))
+      (case id
+        ((0) (m2-run a an b bn (at ps 2) (at ns 2) (at ps 3) (at ns 3)))
+        ((1) (mx-run a an b bn (at ps 2) (at ns 2)))
+        ((2) (qs-run a an b bn (at ps 2) (at ns 2)))
+        ((3) (qs-plan a an b bn (at ps 2) (at ns 2)))
+        ((4) (w8-run a an b bn))
+        (else (vf-run a an b bn (at ps 2) (at ns 2))))))
+
+  ;; Bytes that a probe keeps of each slice.
+  (def- slice-bytes () -> i64 1024)
+
+  ;; Copy i of a slice, in cell slices.
+  (def- copy-of ((i i64)) -> int !ffi (+ (k/cell slices) (fx* i (slice-bytes))))
+
+  ;; Adds copies of the kept slices from number i on to ps, and their lengths to ms. Each ends at an unreadable page, and slice
+  ;; `cut` has only m bytes.
+  (def- guarded ((ns (vec int)) (cut i64) (m int) (i i64) (ps (vec int)) (ms (vec int))) -> (pair (vec int) (vec int)) !ffi
+    (if (fx= i (len ns)) (cons ps ms)
+      (let ((n (if (fx= i cut) m (at ns i))))
+        (guarded ns cut m (fx+ i 1) (vec-push ps (g/at-guard (k/cell guards) i (copy-of i) (if (< n 0) 0 (k/small n)))) (vec-push ms n)))))
+
+  ;; Runs the leaf on such copies, with operation op unless that is 0. Gives the result and the copies.
+  (def- run-with ((leaf Leaf) (ns (vec int)) (cut i64) (m int) (op int)) -> (vec any) !ffi
+    (let* ((slices (guarded ns cut m 0 (vec) (vec))) (request (at (car slices) 0)))
+      (cond ((= op 0) nil)
+            ((fx= (leaf-id leaf) 4) (ffi-write-i32 request 0 (k/small (k/signed32 op))))
+            (t (ffi-write-i64 request 0 op)))
+      (vec (call-leaf-on (leaf-id leaf) (car slices) (cdr slices)) (car slices))))
+
+  ;; Whether the leaf refuses each operation of ops.
+  (def- refuses-all? ((leaf Leaf) (ns (vec int)) (ops (list int))) -> bool !ffi
+    (or (null ops) (and (< (at (run-with leaf ns -1 0 (car ops)) 0) 0) (refuses-all? leaf ns (cdr ops)))))
+
+  ;; A queued launch names a kernel, has a grid and refers to existing words: par[0] is the number of parameters, and the
+  ;; bytes after them are 0.
+  (def- word-of ((q int) (i i64)) -> i64 !ffi (ffi-read-u8 (k/addr q "RtCuStep.par") i))
+  (def- check-step ((leaf Leaf) (q int)) -> bool !ffi
+    (let ((n (word-of q 0)) (fn (k/field q "RtCuStep.fn")))
+      (k/check! "queued parameters" (and (fx> n 0) (fx< n 20)))
+      (k/check! "queued kernel" (and (fx>= fn 0) (fx< fn (leaf-kernels leaf))))
+      (k/check! "queued grid"
+        (not (or (= (k/field q "RtCuStep.gx") 0) (= (k/field q "RtCuStep.gy") 0) (= (k/field q "RtCuStep.gz") 0) (= (k/field q "RtCuStep.bx") 0))))
+      (k/times (i 1 24) (k/check! "queued words" (if (fx<= i n) (fx< (word-of q i) 20) (fx= (word-of q i) 0))))))
+
+  ;; How many launches result r of a leaf says that it queued.
+  (def- launches-of ((leaf Leaf) (r i64)) -> i64 (case (leaf-id leaf) ((1) r) ((2) (fxand r 255)) (else 1)))
+
+  ;; Checks one accepted call: result r on the slices ps with lengths ns.
+  (def- check-accepted ((leaf Leaf) (ps (vec int)) (ns (vec int)) (r i64)) -> bool !ffi
+    (let ((id (leaf-id leaf)) (last (fx- (len ns) 1)) (inputs (leaf-inputs leaf)) (counts (k/cell probed)))
+      (ffi-write-u64 counts (fx* 8 id) (+ (ffi-read-u64 counts (fx* 8 id)) 1))
+      (k/times (i 0 (len ns))
+        ;; A missing last tensor, or the queue of a decode without a second launch, need not be refused.
+        (let ((spare (or (and (fx> i 0) (fx< i inputs)) (and (fx= id 1) (fx= i 2) (= (at ns 2) 128) (fx= r 1)))))
+          (k/check! "short slice" (or (< (at (run-with leaf ns i (- (at ns i) 1) 0) 0) 0) spare))
+          (k/check! "negative length" (< (at (run-with leaf ns i -1 0) 0) 0))))
+      (k/check! "unknown operation"
+        (refuses-all? leaf ns (list -1 17 99 127 -9223372036854775709 9223372036854775807)))
+      (if (fx= id 3) (k/check! "operation without a plan" (refuses-all? leaf ns (list 8)))
+        (let ((n (launches-of leaf r)))
+          (k/check! "queued launches" (and (fx> n 0) (fx< n 4)))
+          (if (and (fx= id 4) (fx= (ffi-read-u32 (at ps 0) 0) 0)) t
+            (k/times (i 0 n) (check-step leaf (+ (at ps last) (fx* i (if (fx= id 1) 64 48))))))))))
+
+  ;; Runs a leaf for the runtime, and probes it when cell probing is set: it touches nothing past its slices, and gives the
+  ;; same result and output on guarded copies.
+  (def- run-leaf ((id i64) (ps (vec int)) (ns (vec int))) -> int !ffi
+    (if (= (k/cell probing) 0) (call-leaf-on id ps ns)
+      (let* ((leaf (at (leaves) id)) (inputs (leaf-inputs leaf)))
+        (k/times (i 0 (len ns))
+          (k/check! "slice size" (<= (at ns i) (slice-bytes)))
+          (if (fx< i inputs) nil (k/fill! (at ps i) 0 (k/small (at ns i))))
+          (k/copy! (copy-of i) (at ps i) (k/small (at ns i))))
+        (let* ((guarded-run (run-with leaf ns -1 0 0)) (r (call-leaf-on id ps ns)))
+          (k/check! "result on guarded copies" (= (at guarded-run 0) r))
+          (k/times (i inputs (len ns)) (k/check! "output on guarded copies" (k/same-bytes? (at (at guarded-run 1) i) (at ps i) (k/small (at ns i)))))
+          (if (< r 0) t (check-accepted leaf ps ns (k/small r)))
+          r))))
+
+  ;; What the runtime calls in place of each leaf.
+  (def- on-m2 ((a int) (an int) (b int) (bn int) (c int) (cn int) (d int) (dn int)) -> int !ffi (run-leaf 0 (vec a b c d) (vec an bn cn dn)))
+  (export-c "trace_m2_run" on-m2 ((a c-ptr) (an i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64) (d c-ptr) (dn i64)) -> i64)
+  (def- on-mx ((a int) (an int) (b int) (bn int) (c int) (cn int)) -> int !ffi (run-leaf 1 (vec a b c) (vec an bn cn)))
+  (export-c "trace_mx_run" on-mx ((a c-ptr) (an i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64)) -> i64)
+  (def- on-qs ((a int) (an int) (b int) (bn int) (c int) (cn int)) -> int !ffi (run-leaf 2 (vec a b c) (vec an bn cn)))
+  (export-c "trace_qs_run" on-qs ((a c-ptr) (an i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64)) -> i64)
+  (def- on-qs-plan ((a int) (an int) (b int) (bn int) (c int) (cn int)) -> int !ffi (run-leaf 3 (vec a b c) (vec an bn cn)))
+  (export-c "trace_qs_plan" on-qs-plan ((a c-ptr) (an i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64)) -> i64)
+  (def- on-w8 ((a int) (an int) (c int) (cn int)) -> int !ffi (run-leaf 4 (vec a c) (vec an cn)))
+  (export-c "trace_w8_run" on-w8 ((a c-ptr) (an i64) (c c-ptr) (cn i64)) -> i64)
+  (def- on-vision ((a int) (an int) (b int) (bn int) (c int) (cn int)) -> int !ffi (run-leaf 5 (vec a b c) (vec an bn cn)))
+  (export-c "trace_vf_run" on-vision ((a c-ptr) (an i64) (b c-ptr) (bn i64) (c c-ptr) (cn i64)) -> i64)
+
+  ;; Sends every request once as it is with the probes on, and wants each leaf to accept enough of them.
+  (def check-frames ((cases (list str))) -> bool !ffi
+    (k/cell! slices (k/new (fx* 4 (slice-bytes))))
+    (k/cell! probed (k/new 48))
+    (k/cell! probing 1)
+    (probe-cases cases)
+    (k/cell! probing 0)
+    (k/times (i 0 6)
+      (let ((n (ffi-read-u64 (k/cell probed) (fx* 8 i))))
+        (k/chk! (cat "leaf " (str i) ": only " (str n) " requests") (>= n (leaf-cases (at (leaves) i))))))
+    (k/free! (k/cell slices))
+    (k/free! (k/cell probed))
+    t)
+  (def- probe-cases ((cases (list str))) -> bool !ffi
+    (if (null cases) t
+      (progn (f/fresh!) (run/send (run/request-parts (run/build (car cases)))) (f/stop!) (probe-cases (cdr cases)))))
+
+  ;; Words of a tile_m request at guard page 0, from (index . value) pairs.
+  (def- words-at-guard ((n i64) (pairs (list any))) -> int !ffi
+    (let ((w (g/filled (k/cell guards) 0 (fx* 8 n) 0)))
+      (k/times (i 0 (length pairs)) (ffi-write-i64 w (fx* 8 (car (nth i pairs))) (cdr (nth i pairs))))
+      w))
+
+  ;; The tile_m link reads nothing past its words and queue, and needs a route with the same shape.
+  (def check-bind () -> bool !ffi
+    (let* ((cache-n 1224) (cache (k/new cache-n)) (q (g/filled (k/cell guards) 1 64 0))
+           (link (lambda ((w int) (n i64) (qn i64) (op i64)) -> i64 (mx-bind cache cache-n w (fx* 8 n) q qn op)))
+           (short (lambda ((w int) (n i64) (op i64)) -> i64 (mx-bind cache cache-n w (fx- (fx* 8 n) 1) q 64 op))))
+      (ffi-write-i64 q 56 4)
+      (let ((w (words-at-guard 14 '((8 . 77) (10 . 4) (11 . 3) (12 . 2) (13 . 16)))))
+        (k/chk! "route: short words" (fx= (short w 14 6) -1))
+        (k/chk! "route: short queue" (fx= (link w 14 63 6) -1))
+        (k/chk! "route" (fx= (link w 14 64 6) 0)))
+      (let ((w (words-at-guard 15 '((8 . 77) (11 . 4) (12 . 3) (13 . 32) (14 . 32)))))
+        (k/chk! "gate" (fx= (link w 15 64 7) 0))
+        (k/chk! "gate: short words" (fx= (short w 15 7) -1))
+        (k/chk! "down" (fx= (link w 15 64 8) 0)))
+      (k/chk! "gate of another shape" (fx= (link (words-at-guard 15 '((8 . 77) (11 . 4) (12 . 5) (13 . 32) (14 . 32))) 15 64 7) -1))
+      (k/free! cache)
+      t)))

@@ -1,0 +1,116 @@
+;;; Requests of the trace drivers: tokens, the tensors they name, and the seeded changes to both.
+;;;
+;;; A request is a vector of tokens, V1 and 1 first and the verb third. The runtime gets each token in a block of its exact
+;;; size, so Valgrind sees a read past a token or past the last one.
+
+(module w52_pure_drivers.requests
+  (import str :as s)
+  (import w52_pure_drivers.trace_kit :as k)
+  (export tensor! slot with-token replace-token without-last change-verb change-tensor! call-with-reply reply-fields
+          read-cases run-requests! token-text quiet-reply)
+
+  ;; Slot n of the session.
+  (def slot ((st int) (n i64)) -> int !ffi (+ (k/addr st "RtState.slots") (fx* n (k/size-of "RtSlot"))))
+
+  ;; Element types by letter, each as (enumerator . bytes).
+  (def- types () -> (map str (pair i64 i64))
+    (map "f" (cons (k/enum "DT_F32") 4) "b" (cons (k/enum "DT_BF16") 2) "h" (cons (k/enum "DT_F16") 2) "i" (cons (k/enum "DT_I32") 4)
+         "w" (cons (k/enum "DT_U32") 4) "l" (cons (k/enum "DT_I64") 8) "u" (cons (k/enum "DT_U8") 1)))
+
+  ;; Allocates tensor n for the token $<type><elements>[:<byte offset>].
+  (def tensor! ((st int) (n i64) (tok str)) -> i64 !ffi
+    (let* ((p (slot st n)) (colon (s/index-of tok ":")) (end (if (fx< colon 0) (len tok) colon))
+           (ty (get (types) (sub tok 1 2))) (digits (s/split-str (sub tok 2 end) "+")) (count (s/parse-uint (car digits)))
+           (bytes (fx* count (cdr ty))))
+      (k/fill! p 0 (k/size-of "RtSlot"))
+      (k/field! p "RtSlot.in_use" 1)
+      (k/field! p "RtSlot.is_cuda" 1)
+      (k/field! p "RtSlot.gen" 1)
+      (k/field! p "RtSlot.numel" count)
+      (k/field! p "RtSlot.dtype" (car ty))
+      (k/field! p "RtSlot.nbytes" bytes)
+      (k/field! p "RtSlot.alloc_bytes" bytes)
+      (k/field! p "RtSlot.dev_ptr" (+ (k/slot-address n) (if (fx< colon 0) 0 (s/parse-uint (sub tok (fx+ colon 1) (len tok))))))
+      0))
+
+  ;; A token as a buffer of 40 bytes holds it.
+  (def- token-of ((s str)) -> str (if (fx> (len s) 39) (sub s 0 39) s))
+
+  ;; toks with token i replaced, with one more, and with one less.
+  (def replace-token ((toks (vec str)) (i i64) (tok str)) -> (vec str) (put toks i (token-of tok)))
+  (def with-token ((toks (vec str)) (tok str)) -> (vec str) (vec-push toks (token-of tok)))
+  (def without-last ((toks (vec str))) -> (vec str) (vec-take toks (fx- (len toks) 1)))
+
+  ;; Tokens from i on as text, each after a space.
+  (def token-text ((toks (vec str)) (i i64) (acc str)) -> str
+    (if (fx>= i (len toks)) acc (token-text toks (fx+ i 1) (cat acc " " (at toks i)))))
+
+  ;; Changes the verb after its family prefix of `fixed` bytes: extends it, cuts it, or changes a byte.
+  (def change-verb ((toks (vec str)) (fixed i64)) -> (vec str) !ffi
+    (let* ((v (at toks 2)) (n (len v)) (i (fx+ fixed (k/random (fx+ (fx- n fixed) 1)))))
+      (put toks 2
+        (cond
+          ((fx>= i n) (let ((c (k/random 3))) (cat v (sub "XD_" c (fx+ c 1)))))
+          ((fx= (k/random 2) 1) (sub v 0 i))
+          (t (let ((c (k/random 7))) (cat (sub v 0 i) (sub "_XFBD32" c (fx+ c 1)) (sub v (fx+ i 1) n))))))))
+
+  ;; Changes one of the ns tensors. ops lists the changes that the suite draws from, dtypes the element types.
+  (def change-tensor! ((st int) (ns i64) (ops (vec sym)) (dtypes (vec i64))) -> i64 !ffi
+    (let* ((p (slot st (fx+ 1 (k/random ns)))) (op (at ops (k/random (len ops)))) (count (k/field p "RtSlot.numel"))
+           (bytes (k/field p "RtSlot.nbytes")))
+      (case op
+        ((dtype) (k/field! p "RtSlot.dtype" (at dtypes (k/random (len dtypes)))))
+        ((off-by-one) (k/field! p "RtSlot.numel" (if (fx= (k/random 2) 1) (+ count 1) (- count 1))))
+        ((half) (k/field! p "RtSlot.numel" (if (< count 0) (- 0 (/ (- 0 count) 2)) (/ count 2))))
+        ((twice) (k/field! p "RtSlot.numel" (* count 2)) (k/field! p "RtSlot.nbytes" (* bytes 2)))
+        ((short) (k/field! p "RtSlot.nbytes" (if (= bytes 0) 0 (- bytes 1))))
+        ((readonly) (k/field! p "RtSlot.is_readonly" 1))
+        ((moved) (k/field! p "RtSlot.dev_ptr" (+ (k/field p "RtSlot.dev_ptr") (fxshl 1 (k/random 5)))))
+        ((shared) (k/field! p "RtSlot.dev_ptr"
+                    (if (fx= (k/random 3) 0) 0 (k/field (slot st (fx+ 1 (k/random ns))) "RtSlot.dev_ptr"))))
+        ((host) (k/field! p "RtSlot.is_cuda" 0))
+        ((negative) (k/field! p "RtSlot.numel" -1))
+        (else (k/field! p "RtSlot.numel" (* count 1024)) (k/field! p "RtSlot.nbytes" (* bytes 1024))))
+      0))
+
+  ;; Fills the pointer array p with blocks for the tokens.
+  (def- fill-tokens! ((p int) (toks (vec str))) -> bool !ffi
+    (k/times (i 0 (len toks)) (ffi-write-ptr p (fx* 8 i) (k/cstr (at toks i)))))
+
+  ;; Calls dispatch on the tokens with new reply buffers of these sizes and gives #(result code message payload). The code
+  ;; starts empty, the message as KEEP, the payload as P, and what the runtime leaves unwritten stays undefined.
+  (def call-with-reply ((dispatch (fn (int i64 int int int i64) i64 !ffi)) (toks (vec str)) (message-bytes i64) (payload-bytes i64))
+      -> (vec any) !ffi
+    (let* ((n (len toks)) (p (k/raw (fx* 8 n))) (code (k/raw 64)) (message (k/raw message-bytes)) (payload (k/raw payload-bytes)))
+      (fill-tokens! p toks)
+      (ffi-write-u8 code 0 0)
+      (ffi-write-bytes message 5 (cat "KEEP" (bytes-byte 0)))
+      (ffi-write-bytes payload 2 (cat "P" (bytes-byte 0)))
+      (let* ((r (dispatch p n payload code message message-bytes))
+             (reply (vec r (k/text-at code 64) (k/text-at message message-bytes) (k/text-at payload payload-bytes))))
+        (k/times (i 0 n) (k/free! (k/elem p i)))
+        (k/free! p) (k/free! code) (k/free! message) (k/free! payload)
+        reply)))
+
+  ;; The reply as the trace shows it.
+  (def reply-fields ((reply (vec any))) -> str
+    (cat " => " (str (at reply 0)) " " (at reply 1) "|" (at reply 2) "|" (at reply 3)))
+
+  ;; The same call with the trace off.
+  (def quiet-reply ((dispatch (fn (int i64 int int int i64) i64 !ffi)) (toks (vec str)) (payload-bytes i64)) -> (vec any) !ffi
+    (let ((before (k/cell quiet)))
+      (k/cell! quiet 1)
+      (let ((r (call-with-reply dispatch toks 256 payload-bytes))) (k/cell! quiet before) r)))
+
+  ;; Runs f on the requests cs, the first of which has number n, or only on number `only` when that is not -1, and prints the
+  ;; digests of each. Each request seeds the generator with its number.
+  (def run-requests! ((f (fn (str i64) any !ffi)) (cs (list str)) (n i64) (only i64)) -> bool !ffi
+    (if (null cs) t
+      (progn
+        (if (or (fx= only -1) (fx= only n))
+          (progn (k/start-trace (+ 2654435769 (* n 7919))) (f (car cs) n) (k/show (cat (k/digests t) "\n")))
+          0)
+        (run-requests! f (cdr cs) (fx+ n 1) only))))
+
+  ;; The requests in a file, one in each line.
+  (def read-cases ((path str)) -> (list str) !fs-ro (s/split-lines (s/rstrip-nl (read-file path)))))

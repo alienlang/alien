@@ -1,0 +1,157 @@
+;;; Checks of the FlashAttention driver beside the traces: every kernel ran, the lookup record reads no page it must not, a
+;;; module loader fails cleanly, and CUDA start-up on a driver library that lacks a function or fails a call.
+
+(module w52_pure_drivers.flash_checks
+  (import str :as s)
+  (import w52_pure_drivers.trace_kit :as k)
+  (import w52_pure_drivers.cuda_recorder :as r)
+  (import w52_pure_drivers.flash_session :as f)
+  (import w52_pure_drivers.guard_pages :as g)
+  (export check-launched check-lookup-pages check-loader check-startup)
+
+  (extern-c c-setenv "setenv" ((name c-str) (v c-str) (over i32)) -> i32)
+  (extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
+  (extern-c c-dup "dup" ((fd i32)) -> i32)
+  (extern-c c-dup2 "dup2" ((from i32) (to i32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c pack-raw "w8b_ck_ht_pack"
+    ((mode i64) (out c-ptr) (out-n i64) (name c-ptr) (name-n i64) (sha c-ptr) (sha-n i64) (aliases c-ptr) (aliases-n i64) (io c-ptr) (io-n i64))
+    -> i64)
+
+  ;; Every kernel that the flash, Br=128, split-K, deterministic, GQA and XFORM modules define ran for some valid request.
+  (def check-launched () -> bool !ffi (count-launched 0 0 nil))
+  (def- count-launched ((i i64) (seen i64) (idle (list str))) -> bool !ffi
+    (if (= i (k/cell kernel-count))
+      (progn
+        (k/chk! (cat "kernels never launched: " (string-join idle " ")) (null idle))
+        (k/chk! (cat "only " (str seen) " kernels launched") (fx>= seen 100)))
+      (let ((nm (r/kernel-name i)))
+        (cond
+          ((not (or (s/starts-with nm "alien_xf_") (s/starts-with nm "flash_") (s/starts-with nm "s3_flash_") (s/starts-with nm "alien_fp8_")))
+           (count-launched (fx+ i 1) seen idle))
+          ((r/kernel-used i) (count-launched (fx+ i 1) (fx+ seen 1) idle))
+          (t (count-launched (fx+ i 1) seen (cons nm idle)))))))
+
+  ;; Bytes of the lookup record that w8b_ck_ht_pack writes: 84 words.
+  (def- lookup-bytes () -> i64 672)
+
+  ;; w8b_ck_ht_pack with every buffer ending at an unmapped page: it reads 64 bytes of io, and no name of 128 or more. With a
+  ;; name of 127 it writes what rt_ck_ht_pack_lk writes.
+  (def check-lookup-pages () -> bool !ffi
+    (let* ((pages (g/new-pages 5)) (aliases-n (* 2 (k/size-of "RtAlias")))
+           (out (g/before pages 0 (lookup-bytes))) (name (g/filled pages 1 128 110)) (sha (g/filled pages 2 64 97))
+           (aliases (g/filled pages 3 aliases-n 0)) (io (g/before pages 4 64))
+           (empty (k/new (k/size-of "RtState"))) (want (k/new (lookup-bytes))) (name-text (k/cstr (s/repeat "n" 127)))
+           (sha-text (k/cstr (s/repeat "a" 64))) (two (k/new aliases-n))
+           (pack (lambda ((to int) (to-n i64) (nm int) (nm-n i64) (from int) (from-n i64)) -> i64
+                   (pack-raw 1 to to-n nm nm-n sha 64 aliases aliases-n from from-n))))
+      (k/times (i 0 8) (ffi-write-i64 io (fx* 8 i) (at '#(0 3 1 4 5 6 7 2) i)))
+      (k/field! empty "RtState.kernel_ht_used" 3)
+      (k/chk! "reference lookup record"
+        (call-c-fn (c-fn (c-ptr c-ptr bool c-ptr u32 u32 u32 u32 i32 c-ptr c-ptr) -> bool) (f/entry pack-lookup) want empty t name-text 4 5 6 7
+                   2 two sha-text))
+      (k/chk! "name of 127" (fx= (pack out (lookup-bytes) (+ name 1) 127 io 64) 1))
+      (k/chk! "lookup record" (k/same-bytes? out want (lookup-bytes)))
+      (k/chk! "name of 128" (fx= (pack out (lookup-bytes) name 128 io 64) 0))
+      (k/chk! "short io" (fx= (pack out (lookup-bytes) name 1 (+ io 8) 56) 0))
+      (k/chk! "short record" (fx= (pack (+ out 8) (fx- (lookup-bytes) 8) name 1 io 64) 0))
+      (k/free! empty) (k/free! want) (k/free! name-text) (k/free! sha-text) (k/free! two)
+      (g/drop-pages! pages 5)))
+
+  ;; Loads the flash module the way the runtime does, with a wild or missing module or a failing call as planned, and finishes
+  ;; the load with n names into out. Gives #(loaded? done? module code message).
+  (def- load-names ((names int) (n i64) (out int) (junk i64) (fail i64) (null-load i64)) -> (vec any) !ffi
+    (f/fresh! 0)
+    (k/cell! calls 0) (k/cell! loads 0) (k/cell! unloads 0) (k/cell! junk junk) (k/cell! fail fail) (k/cell! null-load null-load)
+    (let* ((module (k/new 8)) (code (k/new 64)) (message (k/new 64)) (load-text (k/cstr "load %d")) (name-text (k/cstr "%s %d"))
+           (rc (f/on-load module (f/entry flash-ptx) 0 0 0)) (loaded (not (= (k/elem module 0) 0)))
+           (done (call-c-fn (c-fn (c-ptr i32 c-ptr c-ptr i32 c-ptr c-ptr c-ptr c-ptr c-ptr u64) -> bool) (f/entry module-fns) (f/session) rc
+                            module names n out load-text name-text code message 64))
+           (result (vec loaded done (k/elem module 0) (k/text-at code 64) (k/text-at message 64))))
+      (k/free! module) (k/free! code) (k/free! message) (k/free! load-text) (k/free! name-text)
+      result))
+
+  ;; rt_cu_module_fns fills only names 0 to n - 1 of the caller's array, more than 64 too, and clears them on every failure.
+  ;; Rows: junk, failing call, load without a module, then whether a module was there, its unloads, calls and message.
+  (def- loader-rows () -> (list (vec any))
+    (list (vec 0 0 0 t 0 101 "") (vec 1 1 0 t 0 1 "load 700") (vec 0 0 1 nil 0 0 "load 0") (vec 0 101 0 t 1 101 "flash_fwd_f32_d32 500")))
+  (def check-loader () -> bool !ffi
+    (let* ((n 100) (pages (g/new-pages 1)) (out (g/before pages 0 (fx* 8 n))) (names (k/raw (fx* 8 n)))
+           (even (k/cstr "flash_decode_f32_d32")) (odd (k/cstr "flash_fwd_f32_d32")))
+      (k/cell! quiet 1)
+      (k/times (i 0 n) (ffi-write-ptr names (fx* 8 i) (if (fx= (fxmod i 2) 0) even odd)))
+      (check-loader-rows (loader-rows) names n out)
+      (check-no-names (loader-rows))
+      (k/cell! fail 0) (k/cell! null-load 0) (k/cell! junk 0)
+      (k/free! names) (k/free! even) (k/free! odd)
+      (g/drop-pages! pages 1)))
+
+  ;; One load for each row with n names.
+  (def- check-loader-rows ((rows (list (vec any))) (names int) (n i64) (out int)) -> bool !ffi
+    (if (null rows) t
+      (let* ((row (car rows)) (good (equal (at row 6) "")) (_fill (k/fill! out 90 (fx* 8 n)))
+             (got (load-names names n out (at row 0) (at row 1) (at row 2))) (what (cat "module load, message " (at got 4))))
+        (k/chk! what (and (eq (at got 0) (at row 3)) (eq (at got 1) good) (eq (not (= (at got 2) 0)) good)))
+        (k/chk! what (and (= (k/cell unloads) (at row 4)) (= (k/cell calls) (at row 5))))
+        (k/chk! what (and (equal (at got 3) (if good "" "ERR_CUDA")) (equal (at got 4) (at row 6))))
+        (k/times (i 0 n) (k/chk! what (eq (not (= (k/elem out i) 0)) good)))
+        (check-loader-rows (cdr rows) names n out))))
+
+  ;; Without names there is nothing to write, so no array either. The row whose lookup fails does not apply.
+  (def- check-no-names ((rows (list (vec any)))) -> bool !ffi
+    (if (null (cdr rows)) t
+      (let* ((row (car rows)) (good (equal (at row 6) "")) (got (load-names 0 0 0 (at row 0) (at row 1) (at row 2))))
+        (k/chk! "module load without names" (and (eq (at got 1) good) (eq (not (= (at got 2) 0)) good)))
+        (check-no-names (cdr rows)))))
+
+  ;; Driver calls that start-up needs, each of which fails in turn. "" is none.
+  (def- startup-calls () -> (vec str)
+    '#("" "cuInit" "cuDeviceGetCount" "cuDeviceGet" "cuDeviceGetName" "cuDeviceGetAttribute" "cuDevicePrimaryCtxRetain" "cuCtxGetCurrent"
+       "cuCtxSetCurrent" "cuStreamCreate" "cuEventCreate" "cuModuleLoadDataEx"))
+
+  ;; s up to the end of mark, or all of it. The loader's text goes on with a directory.
+  (def- cut-after ((s str) (mark str)) -> str
+    (let ((i (s/index-of s (cat mark "/")))) (if (fx< i 0) s (sub s 0 (fx+ i (len mark))))))
+
+  ;; Start-up against each library, a full one, one that cannot release a context, and one that is missing: every failing
+  ;; call, wanted device, requirement and device count. Prints the digest of what it leaves in the session.
+  (def check-startup ((libs (vec str))) -> i64 !ffi
+    (let ((err (c-dup 2)) (null-fd (c-open "/dev/null" 1)))
+      (k/start-trace 0)
+      (c-setenv "ALIEN_ML_ALLOW_MOCK" "1" 1)
+      (c-dup2 null-fd 2)
+      (k/times (l 0 3)
+        (let* ((lib (k/open-library (at libs l))) (plan (if (= lib 0) 0 (k/symbol-in lib "fk_plan"))))
+          (c-setenv "ALIEN_ML_CUDA_LIB" (at libs l) 1)
+          (k/times (call 0 (len (startup-calls)))
+            (k/times (dev -1 4) (k/times (required 0 2) (k/times (count -1 3) (start-up l plan call dev required count)))))
+          (k/chk! "the last library is missing" (eq (= lib 0) (fx= l 2)))
+          (if (= lib 0) 0 (k/close-library! lib))))
+      (c-dup2 err 2) (c-close err) (c-close null-fd)
+      (k/show (cat (k/digests nil) "\n"))))
+
+  ;; One start-up. A third of the calls with no device pass no message buffer.
+  (def- start-up ((l i64) (plan int) (call i64) (dev i64) (required i64) (count i64)) -> i64 !ffi
+    (let* ((st (f/session)) (message (k/raw 256)) (silent (and (fx= (fxmod call 3) 1) (fx= count 0))))
+      (if (= plan 0) 0 (call-c-fn (c-fn (i64 i64) -> i64) plan call count))
+      (f/drop!)
+      (ffi-write-bytes message 5 (cat "KEEP" (bytes-byte 0)))
+      (k/field! st "RtState.is_cuda" 1)
+      (k/field! st "RtState.device_id" -7)
+      (k/put-text! (k/addr st "RtState.device_name") "")
+      (k/put-text! (k/addr st "RtState.sm_arch") "")
+      (k/fill! (k/addr st "RtState.cublas") 0 (k/size-of "CublasApi"))
+      (let ((rc (call-c-fn (c-fn (c-ptr bool i32 c-ptr u64) -> i32) (f/entry cuda-init) st (fx= required 1) dev (if silent 0 message) 256)))
+        (k/lg (string-join (list (str l) (at (startup-calls) call) (str dev) (str required) (str count) "=>" (str rc)
+                                 (cut-after (cut-after (k/text-at message 256) "failed: ") "dlopen(")) " ")
+              " is=" (str (k/field st "RtState.is_cuda")) " ld=" (str (k/field st "RtState.cu.loaded")) " id="
+              (str (k/field st "RtState.device_id")) " n=" (str (k/field st "RtState.device_count")) " ["
+              (k/text-at (k/addr st "RtState.device_name") 128) "|" (k/text-at (k/addr st "RtState.sm_arch") 16) "] ev"
+              (str (k/field st "RtState.cu.has_batch_events")) " ctx" (str (k/field st "RtState.cu.caller_ctx_known")) " sm="
+              (str (k/field st "RtState.cu.max_smem_per_block")) "," (str (k/field st "RtState.cu.max_smem_per_block_optin")) "\n"))
+      (k/free! message)
+      (if (= (k/field st "RtState.cu.loaded") 0) 0
+        (progn
+          (call-c-fn (c-fn (c-ptr) -> i32) (f/entry library-release) (k/field st "RtState.cu.dl_handle"))
+          (call-c-fn (c-fn (c-ptr) -> void) (f/entry cast-unbind) st)
+          0)))))

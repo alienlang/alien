@@ -1,0 +1,68 @@
+;;; Traces the FlashAttention, XFORM and CUDA start-up paths of ext/ml/alien_ml_rt.c on a recording CUDA driver.
+;;;
+;;;   flash_driver CASES RUNS CASE [LIB LIB2]
+;;;
+;;; CASES has one request in each line. RUNS runs of each request, 10 or more, give one line with the digest of the trace and
+;;; that of errno and the FP exception flags. CASE -1 is all requests and the checks, any other number shows the trace of that
+;;; request. LIB and LIB2 are CUDA libraries for the start-up checks.
+
+(import str :as s)
+(import w52_pure_drivers.trace_kit :as k)
+(import w52_pure_drivers.requests :as q)
+(import w52_pure_drivers.cuda_recorder :as r)
+(import w52_pure_drivers.flash_session :as f)
+(import w52_pure_drivers.flash_runner :as run)
+(import w52_pure_drivers.flash_checks :as check)
+
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+
+;; Unsets every ALIEN_ML_ variable, so the caller's settings do not reach the traces.
+(def- clear-environment! ((names int)) -> i64 !ffi
+  (let ((p (k/elem names 0)))
+    (cond
+      ((= p 0) 0)
+      ((s/starts-with (k/text-at p 1048576) "ALIEN_ML_")
+       (progn (c-unsetenv (car (s/split-str (k/text-at p 1048576) "="))) (clear-environment! names)))
+      (t (clear-environment! (+ names 8))))))
+
+;; Run i of request c with driver call n failing, for n from `call` on until the request makes no more calls.
+(def- fail-each-call! ((c str) (i i64) (call i64)) -> i64 !ffi
+  (run/run-case c i 10 (run/make-fault call 0 0))
+  (if (>= (k/cell calls) call) (fail-each-call! c i (fx+ call 1)) 0))
+
+;; The same with each module load succeeding without a module.
+(def- empty-each-load! ((c str) (i i64) (load i64)) -> i64 !ffi
+  (run/run-case c i 10 (run/make-fault 0 load 0))
+  (if (>= (k/cell loads) load) (empty-each-load! c i (fx+ load 1)) 0))
+
+;; All runs of request c, which has number n: runs valid and seeded ones, one for each argument at each bound, then each driver
+;; fault and each sm_90a pack during capture on one GPU model.
+(def- run-request! ((c str) (n i64) (runs i64)) -> bool !ffi
+  (let ((arguments (fx- (len (car (run/build c))) 3)) (gpu (fxmod n (run/gpus))) (full (fx>= runs 100)))
+    (k/times (i 0 (fx+ runs (if (fx> runs 10) (fx* arguments (len (run/bounds))) 0))) (run/run-case c i runs (run/no-fault)))
+    (if full
+      (progn
+        (fail-each-call! c gpu 1)
+        (fail-each-call! c (fx+ gpu (run/gpus)) 1)
+        (empty-each-load! c gpu 1)
+        (k/times (j 0 15) (run/run-case c (fx+ (run/gpus) (fxmod j (run/gpus))) runs (run/make-fault 0 0 (fx+ 1 (fx/ j (run/gpus)))))))
+      t)))
+
+;; Command line entry point.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((args (cdr (sys-argv))) (cases (q/read-cases (nth 0 args))) (runs (k/small (int (nth 1 args)))) (only (k/small (int (nth 2 args)))))
+    (clear-environment! (k/elem (k/symbol "environ") 0))
+    (k/cell! runtime (k/new (k/size-of "RtState")))
+    (k/cell! entries (k/symbol "trace_entries"))
+    (k/cell! blas (k/symbol "trace_blas_calls"))
+    (k/cell! spacing 18014398509481984)
+    (k/cell! arena 123145302310912)
+    (k/cell! alloc-error 2)
+    (k/cell! print (if (fx= only -1) 0 1))
+    (if (fx> (len args) 4) (check/check-startup (vec (nth 3 args) (nth 4 args) "/nonexistent/libcuda.so.1")) 0)
+    (q/run-requests! (lambda ((c str) (n i64)) -> any (run-request! c n runs)) cases 0 only)
+    (if (fx= only -1) (progn (check/check-launched) (check/check-lookup-pages) (check/check-loader)) nil)
+    (f/drop!)
+    (r/free-tables!)
+    (k/free! (f/session))
+    0))

@@ -5,13 +5,14 @@
 ;;;   driver st   SESSDIR PATH...   one "PATH OK ..." or "PATH ERR CODE ..." line per file
 ;;;
 ;;; The drv_* functions are the runtime's own static ones: m14_w34_safety_safetensors_test.aln compiles the runtime, makes them
-;;; global and changes their rt_ prefix, which Typed Alien-S reserves. The pgb_* functions are that test's C boundary. The C part is
+;;; global and changes their rt_ prefix, which Typed Alien-S reserves. The sizeof_*, state_*, ref_*, dtype_*, file_* and stat_*
+;;; leaves are the runtime's struct layout, which w52_pure_drivers/runtime_facts.aln reads from its debug info. The test also turns
+;;; libc_errno_location into __errno_location, a name that Typed Alien-S reserves. The C part is
 ;;; built plainly, with ASan and UBSan, or with TSan. This driver is never instrumented: each path, name and result block that
 ;;; it hands over is an exact-size block from the sanitizer's own malloc, so an overrun by the C part is still seen.
 
-(extern-leaf pgb_const "pgb_const" ((i i64)) -> i64)
-(extern-leaf pgb_errno "pgb_errno" () -> i64)
-(extern-leaf pgb_dtype "pgb_dtype" ((i i64)) -> i64)
+(extern-leaf c_errno "libc_errno_location" () -> i64)
+(extern-leaf c_dlsym "dlsym" ((lib i64) (name i64)) -> i64)
 (extern-leaf pg_resolve "drv_pg_resolve" ((s i64) (p i64) (wr i64) (ref i64) (code i64) (msg i64)) -> i64)
 (extern-leaf pg_resolve_n "drv_pg_resolve_n" ((s i64) (p i64) (n i64) (wr i64) (ref i64) (code i64) (msg i64)) -> i64)
 (extern-leaf pg_release "drv_pg_release" ((ref i64)) -> i64)
@@ -40,7 +41,13 @@
 (extern-leaf t_create "pthread_create" ((th i64) (attr i64) (fn i64) (arg i64)) -> i64)
 (extern-leaf t_join "pthread_join" ((th i64) (ret i64)) -> i64)
 
-;; Entries of pgb_const.
+;; Open flags and errors of x86-64 Linux, the only host that runs this driver.
+(def- o_directory () -> i64 (return 0x90000)) ; O_RDONLY | O_DIRECTORY | O_CLOEXEC
+(def- o_truncate () -> i64 (return 577)) ; O_WRONLY | O_CREAT | O_TRUNC
+(def- at_symlink_nofollow () -> i64 (return 256))
+(def- enoent () -> i64 (return 2))
+(def- eloop () -> i64 (return 40))
+(def- last_error () -> i64 (return (call-leaf ldi (call-leaf c_errno))))
 ;; A C function's bool result, whose upper bits are undefined.
 (def- bool8 ((v i64)) -> i64 (return (bit-and v 255)))
 ;; Resolves the n bytes at p, or the C string at p when n is negative. The result is 1 or 0.
@@ -51,22 +58,22 @@
 ;; Device, inode, mode and size of `path` in directory fd, or of fd itself when path is 0, as four words at `out`. The result is
 ;; 0 or a negated errno. The block for struct stat isn't owned, because threads may not use that table.
 (def- stat_at ((fd i64) (path i64) (nofollow i64) (out i64)) -> i64
-  (let ((b i64 (call-leaf c_malloc (call-leaf pgb_const 16))) (rc i64 0))
+  (let ((b i64 (call-leaf c_malloc (call-leaf sizeof_stat))) (rc i64 0))
     (if (= path 0) (set! rc (call-leaf sx (call-leaf c_fstat fd b)))
-      (set! rc (call-leaf sx (call-leaf c_fstatat fd path b (if (= nofollow 1) (call-leaf pgb_const 21) 0)))))
-    (if (!= rc 0) (set! rc (- 0 (call-leaf pgb_errno)))
+      (set! rc (call-leaf sx (call-leaf c_fstatat fd path b (if (= nofollow 1) (call-leaf at_symlink_nofollow) 0)))))
+    (if (!= rc 0) (set! rc (- 0 (call-leaf last_error)))
       (progn
-        (call-leaf st out (call-leaf ld (+ b (call-leaf pgb_const 17))))
-        (call-leaf st (+ out 8) (call-leaf ld (+ b (call-leaf pgb_const 18))))
-        (call-leaf st (+ out 16) (call-leaf ldw (+ b (call-leaf pgb_const 19))))
-        (call-leaf st (+ out 24) (call-leaf ld (+ b (call-leaf pgb_const 20))))))
+        (call-leaf st out (call-leaf ld (call-leaf stat_st_dev b)))
+        (call-leaf st (+ out 8) (call-leaf ld (call-leaf stat_st_ino b)))
+        (call-leaf st (+ out 16) (call-leaf ldw (call-leaf stat_st_mode b)))
+        (call-leaf st (+ out 24) (call-leaf ld (call-leaf stat_st_size b)))))
     (call-leaf c_free b)
     (return rc)))
-(def- sizeof_state () -> i64 (return (call-leaf pgb_const 0)))
-(def- dir_fd ((s i64)) -> i64 (return (call-leaf ldi (+ s (call-leaf pgb_const 1)))))
-(def- ref_fd ((ref i64)) -> i64 (return (call-leaf ldi (+ ref (call-leaf pgb_const 5)))))
-(def- path_max () -> i64 (return (call-leaf pgb_const 13)))
-(def- name_max () -> i64 (return (call-leaf pgb_const 14)))
+(def- dir_fd ((s i64)) -> i64 (return (call-leaf ldi (call-leaf state_dir_fd s))))
+(def- ref_fd ((ref i64)) -> i64 (return (call-leaf ldi (call-leaf ref_dirfd ref))))
+;; PATH_MAX and NAME_MAX.
+(def- path_max () -> i64 (return 4096))
+(def- name_max () -> i64 (return 255))
 
 (static-i64 sandbox 0)
 (static-i64 sess 0)
@@ -116,7 +123,7 @@
   ;; Something that is there already may stay.
   (return (call-leaf must (if (= (call-leaf stat_at -1 path 1 (call-leaf raw 32)) 0) 1 0))))
 (def- mk_file ((rel (slice u8))) -> i64
-  (let ((fd i64 (call-leaf sx (call-leaf c_open (call-leaf in_sandbox rel) (call-leaf pgb_const 11) 384))) (x i64 (call-leaf raw 1)))
+  (let ((fd i64 (call-leaf sx (call-leaf c_open (call-leaf in_sandbox rel) (call-leaf o_truncate) 384))) (x i64 (call-leaf raw 1)))
     (call-leaf must (if (>= fd 0) 1 0))
     (call-leaf stb x 120)
     (call-leaf c_write fd x 1)
@@ -132,11 +139,11 @@
     (return (call-leaf c_memcpy to s n))))
 ;; A runtime state with session directory `dir`.
 (def- new_state ((dir i64)) -> i64
-  (let ((s i64 (call-leaf zeroed (call-leaf sizeof_state))) (fd i64 (call-leaf sx (call-leaf c_open dir (call-leaf pgb_const 10) 0))))
+  (let ((s i64 (call-leaf zeroed (call-leaf sizeof_state))) (fd i64 (call-leaf sx (call-leaf c_open dir (call-leaf o_directory) 0))))
     (call-leaf must (if (>= fd 0) 1 0))
-    (call-leaf sti (+ s (call-leaf pgb_const 1)) fd)
-    (call-leaf set_path (+ s (call-leaf pgb_const 2)) dir)
-    (call-leaf set_path (+ s (call-leaf pgb_const 3)) (call-leaf in_sandbox (bytes "mycache")))
+    (call-leaf sti (call-leaf state_dir_fd s) fd)
+    (call-leaf set_path (call-leaf state_session_dir s) dir)
+    (call-leaf set_path (call-leaf state_cache_dir s) (call-leaf in_sandbox (bytes "mycache")))
     (return s)))
 (def- resolved ((path i64)) -> i64
   (let ((p i64 (call-leaf raw (call-leaf path_max))))
@@ -194,7 +201,7 @@
 ;; Resolves the n bytes at p. The verdict must be a rejection with `code`, or a success when code is empty, whose directory is
 ;; `parent` of the sandbox unless that is empty. `shown` is the C string to print.
 (def- pg_at ((name (slice u8)) (p i64) (n i64) (shown i64) (wr i64) (code (slice u8)) (parent (slice u8))) -> i64
-  (let* ((ref i64 (call-leaf raw (call-leaf pgb_const 4))) (cp i64 (call-leaf q1 0)) (mp i64 (call-leaf q1 0))
+  (let* ((ref i64 (call-leaf raw (call-leaf sizeof_ref))) (cp i64 (call-leaf q1 0)) (mp i64 (call-leaf q1 0))
          (ok i64 (call-leaf resolve (static-get state) p n wr ref cp mp)) (good i64 (if (= ok (if (= (len code) 0) 1 0)) 1 0)))
     (if (and (= good 1) (= ok 0)) (set! good (call-leaf z_is (call-leaf ld cp) code)))
     (if (and (= good 1) (= ok 1) (> (len parent) 0)) (set! good (call-leaf same_dir (call-leaf ref_fd ref) parent)))
@@ -255,7 +262,7 @@
 
 ;; Resolves a C string. The result is the path reference, or 0.
 (def- resolve_z ((path (slice u8)) (wr i64) (msg i64)) -> i64
-  (let ((ref i64 (call-leaf raw (call-leaf pgb_const 4))))
+  (let ((ref i64 (call-leaf raw (call-leaf sizeof_ref))))
     (return (if (= (call-leaf resolve (static-get state) (call-leaf cstr path) -1 wr ref (call-leaf q1 0) msg) 1) ref 0))))
 
 (def- pg_symlinks () -> i64
@@ -265,15 +272,15 @@
     (call-leaf pg_abs (bytes "absolute symlink escape") (bytes "sess/link/passwd") 0 (bytes "ERR_IO") (bytes ""))
     (set! ref (call-leaf resolve_z (bytes "flink") 0 (call-leaf q1 0)))
     (if (!= ref 0) (set! fd (call-leaf sx (call-leaf pg_open_read ref))))
-    (if (< fd 0) (set! fd (- 0 (call-leaf pgb_errno))))
-    (call-leaf report (if (and (!= ref 0) (= fd (- 0 (call-leaf pgb_const 12)))) 1 0) (bytes "symlinked leaf is not followed")
+    (if (< fd 0) (set! fd (- 0 (call-leaf last_error))))
+    (call-leaf report (if (and (!= ref 0) (= fd (- 0 (call-leaf eloop)))) 1 0) (bytes "symlinked leaf is not followed")
       (bytes "flink -> open refused (ELOOP)"))
     (if (> fd 0) (call-leaf c_close fd))
     (if (!= ref 0) (call-leaf pg_release ref))
     (return 0)))
 
 (def- pg_writes () -> i64
-  (let ((p i64 0) (cache i64 (+ (static-get state) (call-leaf pgb_const 3))) (saved i64 (call-leaf raw (call-leaf path_max))))
+  (let ((p i64 0) (cache i64 (call-leaf state_cache_dir (static-get state))) (saved i64 (call-leaf raw (call-leaf path_max))))
     (call-leaf pg_case (bytes "write reserved rt.sock") (bytes "rt.sock") 1 (bytes "ERR_INVALID_ARG") (bytes ""))
     (call-leaf pg_case (bytes "write reserved rpc.shm") (bytes "rpc.shm") 1 (bytes "ERR_INVALID_ARG") (bytes ""))
     (call-leaf pg_case (bytes "write reserved bulk-in.bin") (bytes "bulk-in.bin") 1 (bytes "ERR_INVALID_ARG") (bytes ""))
@@ -361,7 +368,7 @@
 ;; use the table of owned blocks.
 (def- commit_one ((k i64) (i i64)) -> i64
   (let* ((leaf i64 (call-leaf c_malloc 32)) (tmp i64 (call-leaf c_malloc (+ (call-leaf name_max) 1))) (e i64 (call-leaf app leaf (bytes "t")))
-         (ref i64 (call-leaf c_malloc (call-leaf pgb_const 4))) (msg i64 (call-leaf c_calloc 2 8)) (ok i64 0))
+         (ref i64 (call-leaf c_malloc (call-leaf sizeof_ref))) (msg i64 (call-leaf c_calloc 2 8)) (ok i64 0))
     (set! e (call-leaf appu e k))
     (set! e (call-leaf appu (call-leaf app e (bytes "_")) i))
     (set! e (call-leaf app e (bytes ".st")))
@@ -380,7 +387,7 @@
   (let ((i i64 0) (good i64 0))
     (while (< i 8) (set! good (+ good (call-leaf commit_one k i))) (set! i (+ i 1)))
     (return good)))
-(const-ptr-table Bodies ((leaf-addr commit_thread) (leaf-addr loader_thread)))
+(static-data Bodies (array u64 2) ((leaf-addr commit_thread) (leaf-addr loader_thread)) :ro)
 
 ;; Runs 8 threads. Thread k gets base + k * step. The result is the sum of theirs.
 (def- threads ((body i64) (base i64) (step i64)) -> i64
@@ -427,7 +434,7 @@
     (call-leaf pg_cleanup (static-get state))
     (call-leaf loader_race)
     (set! rc (call-leaf stat_at (call-leaf dir_fd (static-get state)) (call-leaf cstr (bytes "t0_0.st")) 0 (call-leaf raw 32)))
-    (call-leaf report (if (= rc (- 0 (call-leaf pgb_const 22))) 1 0) (bytes "teardown removes session files") (bytes "t0_0.st gone"))
+    (call-leaf report (if (= rc (- 0 (call-leaf enoent))) 1 0) (bytes "teardown removes session files") (bytes "t0_0.st gone"))
     (call-leaf finish)
     (return (call-leaf summary (bytes " threads")))))
 
@@ -437,13 +444,17 @@
 (struct-layout Tensor
   (name u64) (name_len u32) (shard u32) (dtype u8) (rank u8) (pad0 u8) (pad1 u8) (pad2 u32) (d0 u64) (d1 u64) (d2 u64) (d3 u64)
   (d4 u64) (d5 u64) (d6 u64) (d7 u64) (numel u64) (begin u64) (end u64))
+;; Name of dtype number i, from the loader's own table.
+(def- dtype_text ((i i64)) -> i64
+  (let ((table i64 (call-leaf c_dlsym 0 (call-leaf cstr (bytes "drv_st_dtypes")))))
+    (return (call-leaf ld (call-leaf dtype_name (+ table (* i (call-leaf sizeof_dtype))))))))
 ;; Prints a tensor as " name:DTYPE:d0xd1:begin:end", with "s" for the shape of a scalar.
 (def- say_tensor ((p i64)) -> i64
   (let ((name i64 (call-leaf ld p)) (rank i64 (call-leaf ldb (+ p (offsetof Tensor rank)))) (d i64 0))
     (call-leaf say (bytes " "))
     (call-leaf emit 1 name (+ name (call-leaf ldw (+ p (offsetof Tensor name_len)))))
     (call-leaf say (bytes ":"))
-    (call-leaf sayz (call-leaf pgb_dtype (call-leaf ldb (+ p (offsetof Tensor dtype)))))
+    (call-leaf sayz (call-leaf dtype_text (call-leaf ldb (+ p (offsetof Tensor dtype)))))
     (call-leaf say (bytes ":"))
     (if (= rank 0) (call-leaf say (bytes "s")))
     (while (< d rank)
@@ -457,7 +468,7 @@
 
 ;; Opens one file and prints its line.
 (def- st_file ((s i64) (path i64)) -> i64
-  (let ((from i64 (call-leaf mark)) (f i64 (call-leaf zeroed (call-leaf pgb_const 6))) (code i64 (call-leaf zeroed 64))
+  (let ((from i64 (call-leaf mark)) (f i64 (call-leaf zeroed (call-leaf sizeof_file))) (code i64 (call-leaf zeroed 64))
         (err i64 (call-leaf zeroed 512)) (n i64 0) (k i64 0))
     (call-leaf sayz path)
     (if (= (call-leaf bool8 (call-leaf st_open s path f code err 512)) 0)
@@ -467,15 +478,15 @@
         (call-leaf say (bytes " "))
         (call-leaf sayz err))
       (progn
-        (set! n (call-leaf ldw (+ f (call-leaf pgb_const 7))))
+        (set! n (call-leaf ldw (call-leaf file_n f)))
         (call-leaf say (bytes " OK n="))
         (call-leaf sayu n)
         (call-leaf say (bytes " data="))
-        (call-leaf sayu (call-leaf ld (+ f (call-leaf pgb_const 8))))
+        (call-leaf sayu (call-leaf ld (call-leaf file_data_len f)))
         (call-leaf say (bytes " hdr="))
-        (call-leaf sayu (call-leaf ld (+ f (call-leaf pgb_const 9))))
+        (call-leaf sayu (call-leaf ld (call-leaf file_header_len f)))
         (while (< k n)
-          (call-leaf say_tensor (+ (call-leaf ld (+ f (call-leaf pgb_const 15))) (* k (sizeof Tensor))))
+          (call-leaf say_tensor (+ (call-leaf ld (call-leaf file_tensors f)) (* k (sizeof Tensor))))
           (set! k (+ k 1)))
         (call-leaf st_close f)))
     (call-leaf say (bytes "\n"))

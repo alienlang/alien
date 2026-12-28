@@ -1,0 +1,150 @@
+;;; Checks of the quantization driver beside the traces: launched kernels and told-apart parameters, verb names, refused
+;;; requests under FP traps, a missing cuBLASLt and a driver that loads no module.
+
+(module w52_pure_drivers.quant_checks
+  (import str :as s)
+  (import w52_pure_drivers.trace_kit :as k)
+  (import w52_pure_drivers.guard_pages :as g)
+  (import w52_pure_drivers.fp_state :as fp)
+  (import w52_pure_drivers.cuda_recorder :as r)
+  (import w52_pure_drivers.requests :as q)
+  (import w52_pure_drivers.quant_session :as f)
+  (import w52_pure_drivers.quant_runner :as run)
+  (import w52_pure_drivers.quant_probe :as probe)
+  (export check-all)
+
+  (extern-c c-setenv "setenv" ((name c-str) (v c-str) (over i32)) -> i32)
+  (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+  (extern-c m2-verb "w4c_m2_verb" ((p c-ptr) (n i64)) -> i64)
+  (extern-c mx-verb "w4a_mx_verb" ((p c-ptr) (n i64)) -> i64)
+  (extern-c qs-verb "qs_as_verb" ((p c-ptr) (n i64)) -> i64)
+  (extern-c w8-verb "w4b_w8a8_verb" ((p c-ptr) (n i64)) -> i64)
+  (extern-c vf-verb "w4d_vitf_verb" ((p c-ptr) (n i64)) -> i64)
+
+  ;; Kernels that no verb can reach.
+  (def- unreachable () -> (list str)
+    (list "mxfp4_moe_gate_up_swiglu" "mxfp4_moe_gate_up_swiglu_tc" "mxfp4_moe_down" "mxfp4_moe_down_tc"))
+
+  ;; Every other kernel of the loaded modules ran for some valid request, and no two of its parameters with one size always had
+  ;; the same value, because the traces could not tell them apart.
+  (def- check-launched () -> bool !ffi
+    (k/times (i 0 (k/small (k/cell kernel-count)))
+      (let ((nm (r/kernel-name i)))
+        (k/chk! (cat "kernel " nm " launched") (eq (r/kernel-used i) (null (member nm (unreachable)))))
+        (k/times (a 0 (r/max-params)) (k/times (b 0 a)
+          (k/chk! (cat "kernel " nm ": parameters " (str b) " and " (str a) " are never different")
+            (not (and (r/kernel-used i) (fx> (r/kernel-size i a) 0) (fx= (r/kernel-size i a) (r/kernel-size i b)) (r/kernel-same? i a b)))))))))
+
+  ;; Verb leaf number `family` on n bytes at p, and the prefix of its verbs.
+  (def- verb-word ((family i64) (p int) (n i64)) -> int !ffi
+    (case family ((0) (m2-verb p n)) ((1) (mx-verb p n)) ((2) (qs-verb p n)) ((3) (w8-verb p n)) (else (vf-verb p n))))
+  (def- prefixes () -> (vec str) '#("M2_" "MXFP4_" "QS_" "W8A8_" "VITF_"))
+
+  ;; Verb of a case's first or last request, or "" for one that ends in _NOPE.
+  (def- known-verb ((request str)) -> str
+    (let ((verb (car (s/split-str request " ")))) (if (s/ends-with verb "_NOPE") "" verb)))
+  (def- last-part ((c str)) -> str (car (reverse (s/split-str c " ; "))))
+  (def- first-verbs ((cs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null cs) acc (first-verbs (cdr cs) (put acc (known-verb (car cs)) t))))
+
+  ;; A verb leaf knows a name only in its full length, reads nothing past it, and knows no other family's.
+  (def- check-verbs ((cs (list str)) (verbs (map str bool))) -> bool !ffi
+    (if (null cs) t
+      (let* ((verb (car (s/split-str (last-part (car cs)) " "))) (n (len verb)) (text (k/cstr verb)))
+        (k/times (family 0 5)
+          (let* ((mine (and (not (equal (known-verb (last-part (car cs))) "")) (s/starts-with verb (at (prefixes) family))))
+                 (buffer (k/copy! (k/new 64) text n)))
+            (k/times (m 0 (fx+ n 1))
+              (let ((known (>= (verb-word family (g/at-guard (k/cell guards) 2 text m) m) 0)))
+                (k/chk! (cat "the first " (str m) " bytes of " verb) (eq known (and mine (or (fx= m n) (and (fx> m 0) (has verbs (sub verb 0 m)))))))))
+            (k/chk! (cat "longer than " verb) (< (verb-word family buffer (fx+ n 1)) 0))
+            (k/chk! (cat "negative length of " verb) (< (verb-word family buffer -1) 0))
+            (if mine
+              (k/times (m 0 n)
+                (ffi-write-u8 buffer m (fxxor (byte verb m) 1))
+                (k/chk! (cat "changed byte " (str m) " of " verb) (< (verb-word family buffer n) 0))
+                (ffi-write-u8 buffer m (byte verb m)))
+              t)
+            (k/free! buffer)))
+        (k/free! text)
+        (check-verbs (cdr cs) verbs))))
+
+  ;; Requests that a verb refuses although their numbers would trap when they are narrowed or divided.
+  (def- refused () -> (list str)
+    (list "MXFP4_ADD_RMSNORM $b64 0 $b16 $b64 4 0 1e39" "MXFP4_ADD_RMSNORM 999 0 $b16 $b64 4 16 1e-300"
+          "MXFP4_MOE_COMBINE_RMSNORM $b64 $f128 $b16 $b64 4 2 0 1e39"
+          "MXFP4_MOE_GATE_UP_SWIGLU $b128 $u2048 $u128 $b128 $i8 $i8 $i8 $i8 $i8 $i1 $b128 8 4 16 32 1e39 1e-300"
+          "M2_GROUP_RMSNORM_GATED $b256 $b320 $b64 $b256 4 64 0 80 8 1e39"
+          "M2_SSD_STEP $b96 $b80 $b4 $b4 $b4 $b64 $f512 $b64 0 0 1 4 16 0 2 80 0 64 1e-300" "QS_COL_SQRT 999 $f16 16 1e39"
+          "QS_KL_DISTILL_BWD $b64 $f64 $i4 $b64 $f4 4 16 0.5 0" "W8A8_SMOOTH_FOLD_NORM 999 $f16 $b64 $f16 0 0 4 16 1e-46"
+          "VITF_L2NORM 999 $f32 $b32 4 8 1e39"))
+
+  ;; A refused request must not trap: no float is narrowed or divided before the checks in front of it.
+  (def- trapping-dispatch ((toks int) (n i64) (payload int) (code int) (message int) (size i64)) -> i64 !ffi
+    (fp/trap! t)
+    (let ((r (run/dispatch toks n payload code message size))) (fp/trap! nil) r))
+  (def- check-fp-traps ((cs (list str))) -> bool !ffi
+    (if (null cs) t
+      (progn
+        (f/fresh!)
+        (k/chk! (run/prepare-verb (car cs)) (fx= (at (run/send (run/request-parts (run/build (run/prepare-verb (car cs))))) 0) 1))
+        (let ((reply (q/quiet-reply trapping-dispatch (run/request-last (run/build (car cs))) 256)))
+          (k/chk! (cat "refused: " (car cs)) (and (fx= (at reply 0) -1) (= (k/field (f/session) "RtState.cuda_launches") 0))))
+        (f/stop!)
+        (check-fp-traps (cdr cs)))))
+
+  ;; When cuBLASLt cannot be loaded, every request for it fails with ERR_CUDA, not only the one that tried to load it. The last
+  ;; one comes during a capture.
+  (def- check-no-cublaslt () -> bool !ffi
+    (let ((st (f/session)))
+      (f/fresh!)
+      (k/field! st "RtState.cublaslt" 0)
+      (c-setenv "ALIEN_ML_CUBLASLT_LIB" "/nonexistent/libcublasLt.so" 1)
+      (let ((request (run/build "W8A8_GEMM_S8_DEQUANT_BF16 $u8192 $u32768 $f32 $f128 $b4096 $b4096 32 128 256 2")))
+        (k/times (i 0 4)
+          (k/field! st "RtState.cu.is_capturing" (if (fx= i 3) 1 0))
+          (let ((reply (run/send (run/request-parts request))))
+            (k/chk! (cat "no cuBLASLt, call " (str i) (q/reply-fields reply))
+              (and (fx= (at reply 0) -1) (equal (at reply 1) "ERR_CUDA") (s/contains (at reply 2) "cuBLASLt")
+                   (= (k/field st "RtState.cuda_launches") 0) (= (k/field st "RtState.cublas_calls") 0))))))
+      (k/field! st "RtState.cu.is_capturing" 0)
+      (c-unsetenv "ALIEN_ML_CUBLASLT_LIB")
+      (call-c-fn (c-fn (c-ptr) -> void) (f/entry cublaslt-stop) st)
+      (f/stop!)
+      (k/times (g 0 2)
+        (k/free! (k/field (f/graph g) "RtCudaGraph.flash_handles"))
+        (k/fill! (f/graph g) 0 (k/size-of "RtCudaGraph")))))
+
+  ;; A driver that reports success without a module: each family refuses it like a failed load with code 0, before any kernel
+  ;; lookup, and a later load works. rt_cu_module_fns makes this check.
+  (def- check-null-module ((rows (list (pair str str)))) -> bool !ffi
+    (if (null rows) t
+      (let* ((st (f/session)) (verb (car (car rows))) (_new (f/fresh!)) (_null (f/set-loader! t)) (request (run/request-parts (run/build verb)))
+             (reply (run/send request)))
+        (k/chk! (cat verb ", no module: " (q/reply-fields reply))
+          (and (fx= (at reply 0) -1) (equal (at reply 1) "ERR_CUDA") (equal (at reply 2) (cdr (car rows)))))
+        (k/chk! (cat verb " keeps nothing")
+          (and (= (k/field st "RtState.cu.m2_mod") 0) (= (k/field st "RtState.mxfp4_state") 0) (= (k/field st "RtState.cu.qs_state") 0)
+               (= (k/field st "RtState.cu.w8a8") 0) (= (k/field st "RtState.cu.vitf_mod") 0)))
+        (f/set-loader! nil)
+        (k/chk! (cat verb " loads later") (fx= (at (run/send request) 0) 1))
+        (f/stop!)
+        (check-null-module (cdr rows)))))
+
+  ;; All checks. cases are the requests that were traced.
+  (def check-all ((cases (list str))) -> bool !ffi
+    (k/cell! quiet 1)
+    (k/cell! guards (g/new-pages 4))
+    (check-launched)
+    (check-verbs cases (first-verbs cases (map)))
+    (probe/check-frames cases)
+    (probe/check-bind)
+    (check-fp-traps (refused))
+    (check-no-cublaslt)
+    (check-null-module
+      (list (cons "M2_PREPARE" "cuModuleLoadDataEx(mamba2) failed: 0") (cons "MXFP4_PREPARE" "MXFP4 cuModuleLoadData failed: 0")
+            (cons "QS_PREPARE" "RT_QS_PTX load: 0") (cons "W8A8_PREPARE" "W8A8 PTX module load failed: 0")
+            (cons "VITF_PREPARE" "cuModuleLoadDataEx(vitf) failed: 0")))
+    (g/drop-pages! (k/cell guards) 4)
+    (k/cell! quiet 0)
+    t))

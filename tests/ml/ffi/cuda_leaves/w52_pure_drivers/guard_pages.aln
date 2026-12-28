@@ -1,0 +1,27 @@
+;;; Buffers that end at an unreadable page, so an access past their end traps even without Valgrind.
+
+(module w52_pure_drivers.guard_pages
+  (import w52_pure_drivers.trace_kit :as k)
+  (export new-pages before filled at-guard drop-pages!)
+
+  (extern-c c-mmap "mmap" ((at c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (offset i64)) -> c-ptr)
+  (extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+  (extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+
+  ;; 64 KiB, a multiple of the page size of every host.
+  (def- page () -> i64 65536)
+
+  ;; n pairs of a writable page and an unreadable one.
+  (def new-pages ((n i64)) -> int !ffi
+    (let ((p (c-mmap 0 (fx* n (fx* 2 (page))) 3 34 -1 0)))
+      (k/chk! "mmap" (< p 18446744073709547520))
+      (k/times (i 0 n) (k/chk! "mprotect" (fx= (c-mprotect (+ p (fx* (page) (fx+ (fx* 2 i) 1))) (page) 0) 0)))
+      p))
+
+  ;; The last n bytes before unreadable page i, the same bytes set to v, and with n bytes from `from`.
+  (def before ((pages int) (i i64) (n i64)) -> int !ffi (- (+ pages (fx* (page) (fx+ (fx* 2 i) 1))) n))
+  (def filled ((pages int) (i i64) (n i64) (v i64)) -> int !ffi (k/fill! (before pages i n) v n))
+  (def at-guard ((pages int) (i i64) (from int) (n i64)) -> int !ffi (if (fx= n 0) (before pages i 0) (k/copy! (before pages i n) from n)))
+
+  ;; Unmaps n pairs.
+  (def drop-pages! ((pages int) (n i64)) -> bool !ffi (k/chk! "munmap" (fx= (c-munmap pages (fx* n (fx* 2 (page)))) 0))))

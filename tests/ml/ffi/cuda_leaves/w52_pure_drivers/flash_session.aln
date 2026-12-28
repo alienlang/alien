@@ -1,0 +1,178 @@
+;;; Sessions of the FlashAttention trace driver: GPU models, the CUDA and cuBLAS functions of a session, and the stand-ins for the
+;;; sm_90a kernel pack.
+
+(module w52_pure_drivers.flash_session
+  (import w52_pure_drivers.trace_kit :as k)
+  (import w52_pure_drivers.cuda_recorder :as r)
+  (import w52_pure_drivers.flash_blas :as blas)
+  (export entry session drop! fresh! gpu-models graph on-load)
+
+
+  ;; (entry name): address of a runtime function that flash-boundary of c_boundary.aln lists, in its order.
+  (def- entry-names () -> (list sym)
+    '(b128-dispatch flash-dispatch xform-dispatch skinny-teardown module-fns cuda-init library-release cast-unbind pack-lookup
+      make-handle flash-ptx))
+  (defmacro entry (name) (list 'k/elem (list 'k/cell 'entries) (k/index-of name (entry-names) 0)))
+
+  ;; The session, one RtState for the whole run, and its captured graph 1.
+  (def session () -> int !ffi (k/cell runtime))
+  (def graph () -> int !ffi (+ (k/addr (session) "RtState.cgraphs") (k/size-of "RtCudaGraph")))
+
+  ;; GPU models as #(architecture major minor shared-memory-limit).
+  (def gpu-models () -> (vec any)
+    (vec (vec "sm_80" 8 0 166912) (vec "sm_89" 8 9 101376) (vec "sm_90" 9 0 232448) (vec "sm_100" 10 0 232448) (vec "sm_100" 10 0 101376)))
+
+  ;; cuModuleLoadDataEx. The load with number `null-load` succeeds without a module, and with `junk` a failing load leaves a wild
+  ;; handle behind.
+  (def on-load ((out int) (ptx int) (_n i64) (_options int) (_values int)) -> i64 !ffi
+    (if (= (k/bump! loads) (k/cell null-load)) (progn (k/lg " load0") (k/store-at! out 0))
+      (let ((module (r/add-module! ptx)))
+        (if (= (k/cell junk) 0) 0 (k/store-at! out 2989))
+        (k/lg " load")
+        (let ((rc (r/step))) (if (fx= rc 0) (k/store-at! out module) rc)))))
+
+  ;; cuModuleUnload of a module that on-load gave out.
+  (def- on-unload ((module int)) -> i64 !ffi (progn (r/module-text module) (k/bump! unloads) (k/lg " unload") 0))
+
+  ;; cuModuleGetFunction. The names count in the digest but are not printed, except those of valid requests, which differ by GPU.
+  (def- on-get-function ((out int) (module int) (name int)) -> i64 !ffi
+    (cond
+      ((= module 0) (k/lg " nomod(" (k/text-at name 256) ")") 400)
+      ((not (fx= (r/step) 0)) (k/lg " nofn(" (k/text-at name 256) ")") 500)
+      (t (if (and (= (k/cell plain) 0) (k/loud?)) (k/digest-only name) 0)
+         (k/store-at! out (r/kernel-handle (r/module-text module) name)))))
+
+  ;; cuStreamIsCapturing, cuDeviceGetAttribute (75 and 76 are the compute capability, 16 the SM count) and cuFuncSetAttribute.
+  (def- on-is-capturing ((_stream int) (out int)) -> i64 !ffi
+    (k/lg " iscap")
+    (ffi-write-i32 out 0 (k/small (k/cell capturing)))
+    (if (= (k/cell query-fails) 0) 0 700))
+  (def- on-attribute ((out int) (a i64) (_dev i64)) -> i64 !ffi
+    (k/lg " dev(" (str a) ")")
+    (ffi-write-i32 out 0 (case a ((75) (k/small (k/cell major))) ((76) (k/small (k/cell minor))) ((16) 132) (else 1)))
+    (r/step))
+  (def- on-set-attribute ((f int) (a i64) (v i64)) -> i64 !ffi
+    (k/lg " attr(" (r/handle-name f) "," (str a) "," (str v) ")")
+    (r/step))
+
+  ;; Driver functions that the module loaders find with dlsym.
+  (def- on-symbol-attribute ((f int) (a i64) (v i64)) -> i64 !ffi (progn (k/lg " sym") (on-set-attribute f a v)))
+  (export-c "cuFuncSetAttribute" on-symbol-attribute ((f c-ptr) (a i32) (v i32)) -> i32)
+
+  ;; cuTensorMapEncodeTiled: the map holds the untagged address, because launches show a tensor map by its hash.
+  (def- on-tensor-map ((out int) (ty i64) (rank i64) (p int) (dims int) (strides int) (box int) (_element int) (il i64) (sw i64) (l2 i64)
+                       (oob i64)) -> i64 !ffi
+    (k/lg " tmap(" (str ty) "," (str rank) "," (k/pointer-text p) "," (k/hex (k/hash-bytes 1 dims (fx* 8 rank))) ","
+          (k/hex (k/hash-bytes 1 strides (fx* 8 (fx- rank 1)))) "," (k/hex (k/hash-bytes 1 box (fx* 4 rank))) " " (str il) (str sw) (str l2)
+          (str oob) ")")
+    (k/fill! out rank 128)
+    (ffi-write-u64 out 0 (k/untagged p))
+    (r/step))
+  (export-c "cuTensorMapEncodeTiled" on-tensor-map
+    ((out c-ptr) (ty i32) (rank u32) (p c-ptr) (dims c-ptr) (strides c-ptr) (box c-ptr) (element c-ptr) (il i32) (sw i32) (l2 i32) (oob i32))
+    -> i32)
+
+  ;; cuLaunchKernelEx: the grid, block and shared memory are the first seven words of the configuration.
+  (def- on-launch-ex ((config int) (f int) (params int) (_extra int)) -> i64 !ffi
+    (let ((word (lambda ((i i64)) -> i64 (ffi-read-u32 config (fx* 4 i)))))
+      (r/launch-text "ex:" f (word 0) (word 1) (word 2) (word 3) (word 4) (word 5) (word 6) "" params))
+    (r/step))
+  (export-c "cuLaunchKernelEx" on-launch-ex ((config c-ptr) (f c-ptr) (params c-ptr) (extra c-ptr)) -> i32)
+
+  ;; Loads the sm_90a pack: cell hopper-init is 0 for a failure, 1 for a pack with kernels and 2 for one without them.
+  (def- on-hopper-init ((_st int) (ws int) (_message int) (_n int)) -> bool !ffi
+    (k/lg " wginit")
+    (let ((how (k/cell hopper-init)))
+      (k/field! ws "RtSm90WgmmaState.initialized" (if (= how 1) 1 0))
+      (k/field! ws "RtSm90WgmmaState.has_sm90a" (if (= how 0) 0 1))
+      (not (= how 0))))
+  (export-c "trace_hopper_init" on-hopper-init ((st c-ptr) (ws c-ptr) (message c-ptr) (n u64)) -> bool)
+  (def- on-hopper-free ((_st int) (_ws int)) -> i64 !ffi (k/lg " wgfree"))
+  (export-c "trace_hopper_free" on-hopper-free ((st c-ptr) (ws c-ptr)) -> i32)
+
+  ;; Result of an sm_90a launch: not eligible, a driver error, or a numbered driver call.
+  (def- hopper-result ((st int) (ws int)) -> i64 !ffi
+    (k/check! "sm_90a state" (= ws (k/field st "RtState.cu.sm90a_wgmma")))
+    (case (k/small (k/cell hopper)) ((1) -1) ((2) 701) (else (r/step))))
+
+  ;; Low 32 bits of each size, joined by commas.
+  (def- sizes ((ns (list int))) -> str (string-join (map-i32 ns nil) ","))
+  (def- map-i32 ((ns (list int)) (acc (list str))) -> (list str)
+    (if (null ns) (reverse acc) (map-i32 (cdr ns) (cons (str (k/signed32 (car ns))) acc))))
+
+  ;; Forward launches of the sm_90a pack, in BF16 and in FP8.
+  (def- on-hopper-fwd ((st int) (ws int) (q int) (key int) (v int) (o int) (lse int) (norm int) (b int) (sq int) (sk int) (h int) (hkv int)
+                       (scale f64) (causal i64)) -> i64 !ffi
+    (k/lg " wgfwd(" (string-join (list (k/shown q) (k/shown key) (k/shown v) (k/shown o) (k/shown lse) (k/shown norm)) " ") " "
+          (sizes (list b sq sk h hkv)) " " (k/hex-float scale) " " (str causal) ")")
+    (hopper-result st ws))
+  (export-c "trace_hopper_fwd" on-hopper-fwd
+    ((st c-ptr) (ws c-ptr) (q u64) (key u64) (v u64) (o u64) (lse u64) (norm u64) (b i64) (sq i64) (sk i64) (h i64) (hkv i64) (scale f32)
+     (causal i32)) -> i32)
+  (def- on-hopper-fp8 ((st int) (ws int) (q int) (key int) (v int) (o int) (lse int) (b int) (sq int) (sk int) (h int) (hkv int) (es f64)
+                       (os f64) (causal bool)) -> i64 !ffi
+    (k/lg " wgfp8(" (string-join (list (k/shown q) (k/shown key) (k/shown v) (k/shown o) (k/shown lse)) " ") " "
+          (sizes (list b sq sk h hkv)) " " (k/hex-float es) " " (k/hex-float os) " " (if causal "1" "0") ")")
+    (hopper-result st ws))
+  (export-c "trace_hopper_fp8" on-hopper-fp8
+    ((st c-ptr) (ws c-ptr) (q u64) (key u64) (v u64) (o u64) (lse u64) (b i64) (sq i64) (sk i64) (h i64) (hkv i64) (es f32) (os f32)
+     (causal bool)) -> i32)
+
+  ;; Calls the function at f with one pointer, when there is one.
+  (def- call-if ((f int) (p int)) -> i64 !ffi (if (= f 0) 0 (progn (call-c-fn (c-fn (c-ptr) -> void) f p) 0)))
+
+  ;; Drops the state that a case left behind.
+  (def drop! () -> i64 !ffi
+    (let ((st (session)) (before (k/cell quiet)) (g (graph)))
+      (k/cell! quiet 1)
+      (k/cell! capturing 0)
+      (k/field! st "RtState.poisoned" 0)
+      (k/field! st "RtState.cu.is_capturing" 0)
+      (call-if (k/field st "RtState.flash_b128_teardown") st)
+      (let ((ws (k/field st "RtState.cu.sm90a_wgmma")) (f (k/field st "RtState.cu.sm90a_wgmma_free")))
+        (if (or (= ws 0) (= f 0)) nil (call-c-fn (c-fn (c-ptr c-ptr) -> void) f st ws)))
+      (call-if (entry skinny-teardown) st)
+      (call-if (k/field st "RtState.cu.sampling_teardown") st)
+      (let ((lib (k/field st "RtState.cu.dl_handle"))) (if (= lib 0) 0 (k/close-library! lib)))
+      (k/free! (k/field g "RtCudaGraph.flash_handles"))
+      (k/fill! g 0 (k/size-of "RtCudaGraph"))
+      (k/fill! (k/addr st "RtState.cu") 0 (k/size-of "CudaApi"))
+      (k/cell! quiet before)
+      0))
+
+  ;; The CUDA functions of a session.
+  (def- set-cuda-calls! ((st int)) -> i64 !ffi
+    (k/hook! st "RtState.cu.cuModuleLoadDataEx" on-load c-ptr c-ptr u32 c-ptr c-ptr)
+    (k/hook! st "RtState.cu.cuModuleUnload" on-unload c-ptr)
+    (k/hook! st "RtState.cu.cuModuleGetFunction" on-get-function c-ptr c-ptr c-ptr)
+    (k/hook! st "RtState.cu.cuLaunchKernel" r/on-launch c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr)
+    (k/hook! st "RtState.cu.cuMemsetD8Async" r/on-memset8 u64 u32 u64 c-ptr)
+    (k/hook! st "RtState.cu.cuMemsetD16Async" r/on-memset16 u64 u32 u64 c-ptr)
+    (k/hook! st "RtState.cu.cuMemsetD32Async" r/on-memset32 u64 u32 u64 c-ptr)
+    (k/hook! st "RtState.cu.cuMemAlloc_v2" r/on-alloc c-ptr u64)
+    (k/hook! st "RtState.cu.cuMemFree_v2" r/on-free u64)
+    (k/hook! st "RtState.cu.cuStreamSynchronize" r/on-synchronize c-ptr)
+    (k/hook! st "RtState.cu.cuStreamIsCapturing" on-is-capturing c-ptr c-ptr)
+    (k/hook! st "RtState.cu.cuDeviceGetAttribute" on-attribute c-ptr i32 i32)
+    (k/hook! st "RtState.cu.cuFuncSetAttribute" on-set-attribute c-ptr i32 i32)
+    0)
+
+  ;; A new session on GPU model gpu.
+  (def fresh! ((gpu i64)) -> i64 !ffi
+    (let ((st (session)) (model (at (gpu-models) gpu)))
+      (drop!)
+      (k/fill! (k/addr st "RtState.cublas") 0 (k/size-of "CublasApi"))
+      (k/field! st "RtState.is_cuda" 1)
+      (k/field! st "RtState.cu.loaded" 1)
+      (k/field! st "RtState.cuda_launches" 0)
+      (k/field! st "RtState.cublas_calls" 0)
+      (k/put-text! (k/addr st "RtState.sm_arch") (at model 0))
+      (k/field! st "RtState.cu.stream" (k/device-at 48))
+      (k/field! st "RtState.cu.dl_handle" (k/open-library ""))
+      (k/field! st "RtState.cu.max_smem_per_block" 49152)
+      (k/field! st "RtState.cu.max_smem_per_block_optin" (at model 3))
+      (set-cuda-calls! st)
+      (blas/set-calls! st)
+      (k/cell! allocs 0) (k/cell! query-fails 0) (k/cell! hopper 0) (k/cell! hopper-init 1)
+      (k/cell! major (at model 1)) (k/cell! minor (at model 2))
+      0)))

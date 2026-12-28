@@ -1,0 +1,158 @@
+;;; One traced request of the Mamba-2, MXFP4, quantization-suite, W8A8 and vision verbs: a cold or warm session, the seeded
+;;; changes, one failing driver call, and then the unchanged request on the state that the first one left.
+
+(module w52_pure_drivers.quant_runner
+  (import str :as s)
+  (import w52_pure_drivers.trace_kit :as k)
+  (import w52_pure_drivers.requests :as q)
+  (import w52_pure_drivers.quant_session :as f)
+  (import w52_pure_drivers.fp_state :as fp)
+  (export Request request-parts request-last build dispatch send prepare-verb run-case bounds)
+
+  ;; A case: its setup request, if any, and the traced one last, as token vectors, and how many tensors they name.
+  (struct Request (parts (list (vec str))) (tensors i64))
+
+  ;; Tokens that replace others.
+  (def- edges () -> (vec str)
+    '#("0" "1" "-1" "2147483647" "2147483648" "-2147483649" "9223372036854775807" "9223372036854775808" "abc" "" "1e39" "1e300" "nan" "inf"
+       "-inf" "-0.0" "1e-46" "1e-320" "1e-400" "1e999" "2.36e38" "-1e-9" "0.5" "2" "3" "7" "8" "16" "31" "64" "65535" "65536" "1.5x" " 1"
+       "+1" "16777217" "9" "0x10" "1024" "1+" "32" "128" "2.0000001" "1.00000001" "3.4028235677973366e38"))
+
+  ;; Both sides of the integer range bounds that the verbs accept.
+  (def bounds () -> (vec int)
+    '#(-1 0 1 2 4 5 8 9 12 13 16 17 31 32 33 64 65 80 128 256 257 512 514 1024 1025 2048 2049 4096 4097 16384 32768 32769 65535 65536 1048576
+       1048577 4194240 4194241 4194304 4194305 16777216 16777217 1073741823 1073741824 2147483647 2147483648 536870912 536870913 4294967296
+       4294967297 17179869184 17179869185))
+
+  ;; Handle of tensor n in generation gen.
+  (def- handle ((n i64) (gen i64)) -> str !ffi (str (call-c-fn (c-fn (i32 u64) -> u64) (f/entry make-handle) n gen)))
+
+  ;; Parses a case, and puts its tensors in the first slots of the session. ";" ends the setup request, and @2 is the second
+  ;; tensor of the case again.
+  (def build ((c str)) -> Request !ffi (build-tokens (s/split-str c " ") (vec "V1" "1") nil 0))
+  (def- build-tokens ((xs (list str)) (toks (vec str)) (done (list (vec str))) (ns i64)) -> Request !ffi
+    (if (null xs) (make-request (reverse (cons toks done)) ns)
+      (let ((x (car xs)))
+        (cond
+          ((equal x ";") (build-tokens (cdr xs) (vec "V1" "1") (cons toks done) ns))
+          ((s/starts-with x "$")
+           (progn (q/tensor! (f/session) (fx+ ns 1) x) (build-tokens (cdr xs) (q/with-token toks (handle (fx+ ns 1) 1)) done (fx+ ns 1))))
+          ((s/starts-with x "@")
+           (build-tokens (cdr xs) (q/with-token toks (handle (or (s/parse-uint (sub x 1 (len x))) 0) 1)) done ns))
+          (t (build-tokens (cdr xs) (q/with-token toks x) done ns))))))
+
+  ;; The traced request of a case.
+  (def request-last ((r Request)) -> (vec str) (car (reverse (request-parts r))))
+
+  ;; Hands a request to the dispatchers of the five families until one knows its verb.
+  (def dispatch ((toks int) (n i64) (payload int) (code int) (message int) (size i64)) -> i64 !ffi
+    (dispatch-to (list (f/entry mamba2) (f/entry w8a8) (f/entry mxfp4) (f/entry quant-suite) (f/entry vision)) toks n payload code message size))
+  (def- dispatch-to ((gs (list int)) (toks int) (n i64) (payload int) (code int) (message int) (size i64)) -> i64 !ffi
+    (let ((r (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32 c-ptr u64 c-ptr c-ptr u64) -> i32) (car gs) (f/session) (k/elem toks 2) toks n payload 256
+                        code message size)))
+      (if (or (not (fx= r 0)) (null (cdr gs))) r (dispatch-to (cdr gs) toks n payload code message size))))
+
+  ;; The same, keeping errno and the FP exception flags of the call.
+  (def- watched-dispatch ((toks int) (n i64) (payload int) (code int) (message int) (size i64)) -> i64 !ffi
+    (fp/begin!)
+    (let ((r (dispatch toks n payload code message size))) (fp/end!) r))
+
+  ;; Sends every request of a case with the trace off, and gives the last reply.
+  (def send ((parts (list (vec str)))) -> (vec any) !ffi
+    (let ((reply (q/quiet-reply dispatch (car parts) 256))) (if (null (cdr parts)) reply (send (cdr parts)))))
+
+  ;; The verb that loads the module of the case's family.
+  (def prepare-verb ((c str)) -> str (cat (car (s/split-str c "_")) "_PREPARE"))
+
+  ;; Loads that module and maybe all buffers of the case.
+  (def- warm-up! ((c str)) -> i64 !ffi
+    (send (request-parts (build (prepare-verb c))))
+    (if (fx= (k/random 2) 1) (send (request-parts (build c))) nil)
+    (k/field! (f/session) "RtState.cuda_launches" 0)
+    (k/field! (f/session) "RtState.cublas_calls" 0)
+    (k/field! (f/session) "RtState.cuda_allocs" 0)
+    0)
+
+  ;; One seeded change. The request is the first n of the tokens toks: a token that a change drops comes back with the next
+  ;; longer request, and an empty one comes after the last. Gives the tokens and n.
+  (def- mutate ((toks (vec str)) (n i64) (ns i64)) -> (pair (vec str) i64) !ffi
+    (let ((k (k/random 12)))
+      (cond
+        ((and (fx< k 7) (fx> n 3))
+         (let* ((i (fx+ 3 (k/random (fx- n 3)))) (edge (k/random (len (edges)))) (tensor (k/random (fx+ ns 1))) (stale (k/random 8))
+                (off (k/random 6)))
+           (cons (q/replace-token toks i
+                   (if (or (fx< k 5) (fx= tensor 0)) (at (edges) edge) (cat (handle tensor (if (fx= stale 0) 2 1)) (if (fx< off 5) "" "+8"))))
+                 n)))
+        ((and (fx< k 11) (fx> ns 0))
+         (q/change-tensor! (f/session) ns '#(dtype off-by-one half twice short moved shared host negative 1024-fold)
+           (vec (k/enum "DT_F32") (k/enum "DT_BF16") (k/enum "DT_I32") (k/enum "DT_U32") (k/enum "DT_U8") (k/enum "DT_F16")))
+         (cons toks n))
+        ((fx= (k/random 3) 0) (cons (q/change-verb toks 3) n))
+        ((fx= (k/random 2) 1) (cons (if (fx= n (len toks)) (q/with-token toks "") toks) (fx+ n 1)))
+        (t (cons toks (if (fx> n 3) (fx- n 1) n))))))
+
+  ;; Applies `times` changes.
+  (def- mutate-times ((toks (vec str)) (n i64) (ns i64) (times i64)) -> (vec str) !ffi
+    (if (fx= times 0) (vec-take toks n)
+      (let ((next (mutate toks n ns))) (mutate-times (car next) (cdr next) ns (fx- times 1)))))
+
+  ;; Dispatches a request, and traces it with its driver calls, the reply and the epochs of the ns tensors.
+  (def- traced! ((toks (vec str)) (ns i64) (message-bytes i64)) -> i64 !ffi
+    (k/lg (at toks 2) (q/token-text toks 3 "") " ->")
+    (let ((st (f/session)) (reply (q/call-with-reply watched-dispatch toks message-bytes 256)))
+      (fp/record!)
+      (k/lg (q/reply-fields reply) " n=" (str (k/field st "RtState.cuda_launches")) " gemm=" (str (k/field st "RtState.cublas_calls"))
+            " al=" (str (k/field st "RtState.cuda_allocs")) " p" (str (k/field st "RtState.poisoned")) " F"
+            (str (k/field (f/graph 1) "RtCudaGraph.failed_capture")))
+      (k/times (i 1 (fx+ ns 1)) (k/lg " " (str (k/signed32 (k/field (q/slot st i) "RtSlot.last_use_epoch")))))
+      (k/lg "\n")))
+
+  ;; Shows and drops the handles that the captured graph recorded, and ends the capture.
+  (def- end-capture! ((st int)) -> i64 !ffi
+    (let* ((g (f/graph 1)) (handles (k/field g "RtCudaGraph.flash_handles")))
+      (k/times (i 0 (k/small (k/field g "RtCudaGraph.n_flash_handles"))) (k/lg " h" (str (k/elem handles i))))
+      (k/free! handles)
+      (k/field! g "RtCudaGraph.flash_handles" 0)
+      (k/field! g "RtCudaGraph.n_flash_handles" 0)
+      (k/field! g "RtCudaGraph.flash_handle_capacity" 0)
+      (k/field! g "RtCudaGraph.flash_sorted_n" 0)
+      (k/field! st "RtState.cu.is_capturing" 0)
+      (k/field! st "RtState.cu.is_mock" 0)
+      (k/cell! major 8)
+      (k/put-text! (k/addr st "RtState.sm_arch") "sm_80")))
+
+  ;; Run i of case c. Run 0 is the request as it is on a cold session, run 1 may have a warm one, runs below sweep change it
+  ;; at random, and later ones put a bound in place of one argument.
+  (def run-case ((c str) (i i64) (sweep i64)) -> i64 !ffi
+    (f/fresh!)
+    (let* ((st (f/session)) (sweeping (fx>= i sweep)) (seeded (and (fx> i 1) (not sweeping)))
+           (warm (or sweeping (and (fx> i 0) (not (fx= (k/random 8) 0))))) (capture (and seeded (fx= (k/random 4) 0))))
+      (if warm (warm-up! c) 0)
+      (let* ((request (build c)) (ns (request-tensors request)) (last (request-last request)))
+        (k/field! st "RtState.comp_epoch" 7)
+        (k/cell! plain (if (fx= i 0) 1 0))
+        (if (null (cdr (request-parts request))) 0 (traced! (car (request-parts request)) ns 256))
+        (let ((toks (cond (seeded (mutate-times last (len last) ns (k/random 3)))
+                          (sweeping (let ((at-bound (fx- i sweep)) (n (len (bounds))))
+                                      (q/replace-token last (fx+ 3 (fx/ at-bound n)) (str (at (bounds) (fxmod at-bound n))))))
+                          (t last))))
+          (if (and seeded (fx= (k/random 24) 0)) (change-device! st) 0)
+          (k/field! st "RtState.cu.is_capturing" (if capture 1 0))
+          (k/field! st "RtState.cu.capturing_gid" 1)
+          (k/field! (f/graph 1) "RtCudaGraph.in_use" (if capture 1 0))
+          (k/cell! calls 0)
+          (k/cell! fail (if (and seeded (fx= (k/random 4) 0)) (fx+ 1 (k/random (if (fx= (k/random 2) 1) 36 6))) 0))
+          (k/lg "[w" (if warm "1" "0") " c" (if capture "1" "0") " f" (str (k/cell fail)) "] ")
+          (traced! toks ns (if (fx= (k/random 9) 0) 24 256))
+          (k/cell! plain 0)
+          (k/cell! fail 0)
+          (end-capture! st)
+          (if sweeping 0 (traced! (request-last (build c)) ns 256))
+          (f/stop!)
+          (k/lg "\n")))))
+
+  ;; Makes the session one on a mock driver or on an older GPU.
+  (def- change-device! ((st int)) -> i64 !ffi
+    (if (fx= (k/random 2) 1) (progn (k/field! st "RtState.cu.is_mock" 1) 0)
+      (progn (k/cell! major 7) (k/put-text! (k/addr st "RtState.sm_arch") "sm_75")))))
