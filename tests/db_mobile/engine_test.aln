@@ -13,6 +13,7 @@
 (import db_mobile.admit :as ad)
 (import db_mobile.recover :as rc)
 (import db_mobile.codec :as cd)
+(import db_mobile.row_seg_view :as rsv)
 (import db_mobile.verified_view :as vv)
 (import db_mobile.engine :as en)
 
@@ -482,6 +483,7 @@
                      ;; abandoned-in-flight == sb -> settled -> deleted!
                      (ok-let* ((mf (en/eng-ckpt-abandon ec))
                                (:let ef (en/manifestfailresult-engine mf))
+                               (:check (fx= (hl-live ef) (hl-live ec)))
                                (:check (not (en/engine-poisoned ef)))
                                (:check (null (en/manifestfailresult-obsolete-files mf)))
                                (:check (fx= (ad/storageledger-abandoned-in-flight (en/engine-storage-ledger ef)) sb))
@@ -493,8 +495,9 @@
                      ;; Ambiguous manifest-failed AFTER seg-written -> POISONS handle, returns obs=nil,
                      ;; burns generation g!
                      (ok-let* ((ew (en/eng-ckpt-seg-written ec)))
-                       (and (ok-let* ((ma (en/eng-ckpt-abandon ew)))
-                              (and (not (en/engine-poisoned (en/manifestfailresult-engine ma)))
+                       (and (ok-let* ((ma (en/eng-ckpt-abandon ew))
+                                      (:let ea (en/manifestfailresult-engine ma)))
+                              (and (fx= (hl-live ea) (hl-live ew)) (not (en/engine-poisoned ea))
                                    (equal (car (en/manifestfailresult-obsolete-files ma)) "seg-5-0.adms")))
                             (ok-let* ((mf2 (en/eng-on-manifest-failed ew g))
                                       (:let ep2 (en/manifestfailresult-engine mf2)))
@@ -503,6 +506,7 @@
                                    (fx= (en/engine-manifest-gen ep2) g)))
                             (ok-let* ((mp (en/eng-on-manifest-published ew g))
                                       (:let ep (en/manifestpubresult-engine mp))
+                                      (:check (fx= (hl-live ep) (hl-live ew)))
                                       (:check (fx= (en/engine-manifest-gen ep) 2))
                                       (:check (fx= (en/engine-selected-slot ep) 1))
                                       (:check (fx= (ad/storageledger-ckpt-in-flight (en/engine-storage-ledger ep)) 0))
@@ -717,8 +721,10 @@
     (and ;; DUR-MODE-NONE: append publishes + advances durable-frontier + releases retained heap; flush is no-op.
          (ok-let* ((cr (mk-eng (list t1) 0 2097152 7 "SALT0001"))
                    (s1 (en/eng-stage-write (en/createresult-engine cr) (put1 1 "hi") 4000000))
-                   (e1 (en/eng-on-append-ok (en/stageresult-engine s1) 1)))
-           (and (fx= (en/engine-published-lsn e1) 1)
+                   (:let es (en/stageresult-engine s1))
+                   (e1 (en/eng-on-append-ok es 1)))
+           (and (fx= (hl-live e1) (hl-live es))
+                (fx= (en/engine-published-lsn e1) 1)
                 (fx= (en/engine-durable-frontier e1) 1)
                 (fx= (hl-ret e1) 0)
                 (res/ok-p (en/eng-on-flush-ok e1 1))))
@@ -1465,6 +1471,72 @@
            (chk "eng-on-manifest-published switched active log to seq 2" rot-done)
            (chk "eng-stage-write succeeds on new log after publish" w-after)))))
 
+;; A partial flush releases only retired charges; a checkpoint rebase replaces the live charge.
+(def- g-live-charge-transitions () -> bool
+  (ok-let* ((cr (mk-eng (list (mk-tbl 1 "notes" (val/SyncLocal) 'local 2048)) 2 4194304 1 "SALT0014"))
+            (:let e0 (en/createresult-engine cr))
+            (s1 (en/eng-stage-write e0 (put1 1 "old") 8388608))
+            (a1 (en/eng-on-append-ok (en/stageresult-engine s1) 1))
+            (:let title (fill-b 65 1000))
+            (s2 (en/eng-stage-write a1 (put1 1 title) 8388608))
+            (:let head (en/stageresult-engine s2))
+            (f1 (en/eng-on-flush-ok head 1))
+            (old (en/eng-get-row f1 1 1))
+            (:check (equal old (mk-row2 1 "old")))
+            (:check (fx> (hl-live head) (hl-live a1)))
+            (:check (fx= (hl-live f1) (hl-live head)))
+            (:check (fx= (hl-ret f1) (dbsnap-total-live-bytes-of f1)))
+            (a2 (en/eng-on-append-ok f1 2))
+            (f2 (en/eng-on-flush-ok a2 2))
+            (:check (and (fx= (hl-live f2) (hl-live head)) (fx= (hl-ret f2) 0)))
+            (ck (en/eng-ckpt-start f2 1 8388608))
+            (:let ec (en/ckptstartresult-engine ck))
+            (rebased (en/eng-validate-ckpt-row-view ec (en/ckptstartresult-seg-name ck)
+                       (ext-bytes-from-str (en/ckptstartresult-seg-bytes ck)) t))
+            (ew (en/eng-ckpt-seg-written ec))
+            (:check (fx= (hl-live ew) (hl-live head)))
+            (mp (en/eng-on-manifest-published-rebase ew (en/ckptstartresult-manifest-gen ck) rebased))
+            (:let er (en/manifestpubresult-engine mp))
+            (row (en/eng-get-row er 1 1)))
+    ;; The mapped view holds a 64-byte descriptor, the schema, and one 64-byte table directory.
+    (and (fx= (hl-live er) (fx+ (hl-live e0) (fx+ 128 (len (en/dbsnap-schema-bytes rebased)))))
+         (fx< (hl-live er) (hl-live f2)) (fx= (hl-ret er) 0) (equal row (mk-row2 1 title)))))
+
+;; A one-row delete opens a resident chunk for the requested slot even when its neighbor is empty.
+(def- g-delete-chunk-edge () -> bool
+  (ok-let* ((cr (mk-eng (list (mk-tbl 1 "items" (val/SyncLocal) 'local 64)) 2 16777216 7 "SALT0015"))
+            (e1 (commit-ops-ok (en/createresult-engine cr) (mk-put-ops-range 1 0 7 "dense" nil)))
+            (:check (fx= (map-len (en/tablesnap-delta-chunks (tbl1 e1))) 1))
+            (e2 (commit-ops-ok e1 (del1 7)))
+            (old (en/eng-get-row e1 1 7))
+            (gone (en/eng-get-row e2 1 7))
+            (count (en/eng-table-row-count e2 1)))
+    (and (equal old (mk-row2 7 "dense")) (null gone) (fx= count 7)
+         (err= (en/eng-table-row-count e2 2) 3))))
+
+;; A write over a lazy row must forward both newly verified blocks and the identity of a later corrupt block's segment.
+(def- g-lazy-write-corruption () -> bool
+  (ok-let* ((cr (mk-eng (list (mk-tbl 1 "items" (val/SyncLocal) 'local 200000)) 2 4194304 7 "SALT0016"))
+            (:let e0 (en/createresult-engine cr))
+            (e1 (put-append-flush e0 (put1 1 (fill-b 65 132000)) 8388608))
+            (ck (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache e1 1 8388608 (sg/ADMS-V2-VERSION))))
+            (:let name (en/ckptstartresult-seg-name ck))
+            (:let raw (en/ckptstartresult-seg-bytes ck))
+            ;; The lazy open verifies block 0. The row spans a clean block 1 and a damaged block 2.
+            (:let pos (fx+ (sg/ADMS-HEADER-BYTES) (fx* 2 (sg/ADMS-V2-BLOCK-BYTES))))
+            (:let damaged (cat (sub raw 0 pos) (cat (bytes-byte (fxxor (byte raw pos) 1)) (sub raw (fx+ pos 1) (len raw)))))
+            (ro (open-rec-ex (en/createresult-genesis-bytes cr) e0 "SALT0016" 1 0 0 nil))
+            (loaded (en/eng-load-row-segment-ext-v2-pre ro name (ext-bytes-from-str damaged)
+                      (bytes-u32-at raw (fx- (len raw) 4)) nil 2 nil))
+            (live (en/eng-finish-open-phase loaded))
+            (:let view (en/tablesnap-seg-view (tbl1 live)))
+            (:check (not (null view)))
+            (:let wr (en/eng-stage-write-parts-vcache live (put1 1 "replacement") 8388608))
+            (:let corrupt (vv/vblkresult-corrupt-id wr)))
+    (and (match (vv/vblkresult-val wr) ((res/Err (en/EngBadPayload)) t) (_ nil))
+         (vv/vblkresult-dirty wr) (not (null corrupt))
+         (equal corrupt (rsv/rowsegview-id view)) (equal (vv/vv-segid-seg-key corrupt) name))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -1481,4 +1553,7 @@
     ((not (g-shared-rsv-replay-retained)) 11)
     ((not (g-replay-compact-heap-rsv)) 12)
     ((not (g-ckpt-rot-blocks-stage)) 13)
+    ((not (g-live-charge-transitions)) 14)
+    ((not (g-delete-chunk-edge)) 15)
+    ((not (g-lazy-write-corruption)) 16)
     (t 0)))
