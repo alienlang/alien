@@ -28,7 +28,7 @@
   (import raster_stroke :as rs)
   (import raster_scan :as sc)
   (import raster :as r)
-  (import ttf :as ttf)
+  (import ttf0 :as ttf)
   (import svg_parse :as sp)
   (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
 

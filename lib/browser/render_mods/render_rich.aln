@@ -13,7 +13,7 @@
   (import result :as res)
   (import raster :as r)
   (import svg :as svg)
-  (import ttf :as ttf)
+  (import ttf0 :as ttf)
   (import browser.limits :as lim)
   (import browser.sec_validate :as sv)
   (import browser.layout :as lay)

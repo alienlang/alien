@@ -526,14 +526,6 @@
   (def- sort-by-id ((tables (list MobileTable)) (acc (list MobileTable))) -> (list MobileTable)
     (if (null tables) acc (sort-by-id (cdr tables) (insert-by-id-loop (car tables) acc nil))))
 
-  ;; Push a signed 61-bit integer in canonical LE two's complement into sb.
-  (def- push-i61! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx>= n 0)
-      (strbuf-push-u64! sb n)
-      (let ((lo (fxand n 4294967295))
-            (hi (fxor (fxand (fxshr n 32) 4294967295) 4026531840)))
-        (strbuf-push-u32! (strbuf-push-u32! sb lo) hi))))
-
   ;; Encode one synced table's replicated columns in schema order into sb.
   (def- push-rep-cols! ((sb !strbuf) (cols (list dbt/ColDef)) (cids (vec i64)) (lims (vec ColLimit)) (i i64))
       -> !strbuf
@@ -548,8 +540,8 @@
              ((s4 !strbuf) (strbuf-push-byte! s3 (if (collimit-has-max-bytes lim) 1 0)))
              ((s5 !strbuf) (strbuf-push-u32! s4 (if (collimit-has-max-bytes lim) (collimit-max-bytes lim) 0)))
              ((s6 !strbuf) (strbuf-push-byte! s5 (if (collimit-has-int-range lim) 1 0)))
-             ((s7 !strbuf) (push-i61! s6 (if (collimit-has-int-range lim) (collimit-min-int lim) 0)))
-             ((s8 !strbuf) (push-i61! s7 (if (collimit-has-int-range lim) (collimit-max-int lim) 0))))
+             ((s7 !strbuf) (sl/dbm-push-i61! s6 (if (collimit-has-int-range lim) (collimit-min-int lim) 0)))
+             ((s8 !strbuf) (sl/dbm-push-i61! s7 (if (collimit-has-int-range lim) (collimit-max-int lim) 0))))
         (push-rep-cols! s8 (cdr cols) cids lims (fx+ i 1)))))
 
   ;; Find the stable column ID of pk-col in tbl.

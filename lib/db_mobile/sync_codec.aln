@@ -18,7 +18,6 @@
 
   (import result :as res)
   (import db_mobile.scalar :as sl)
-  (import db_mobile.codec :as cd)
   (import db.types :as dbt)
   (import db_mobile.registers :as rg)
   (import db_mobile.sync_tree :as ft)
@@ -539,7 +538,7 @@
     (match v
       ((dbt/DbNull) (strbuf-push-byte! sb 0))
       ((dbt/DbBool b) (strbuf-push-u16! sb (if b 257 1)))
-      ((dbt/DbInt n) (cd/push-i61! (strbuf-push-byte! sb 2) n))
+      ((dbt/DbInt n) (sl/dbm-push-i61! (strbuf-push-byte! sb 2) n))
       ((dbt/DbReal x) (strbuf-push-f64! (strbuf-push-byte! sb 3) (if (f64= x 0.0) 0.0 x)))
       ((dbt/DbText s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 4) (len s)) s))
       ((dbt/DbBytes s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 5) (len s)) s))))
@@ -568,11 +567,11 @@
               (nc (map-len (rg/cellrow-cols cr)))
               (lv (rg/cellrow-live cr))
               (st (match (rg/livereg-state lv) ((rg/LiveAlive) 0) ((rg/LiveDeleted) 1)))
-              ((sb1 !strbuf) (cd/push-i61! (strbuf-push-byte! sb 1) (rg/cellrow-pk cr)))
+              ((sb1 !strbuf) (sl/dbm-push-i61! (strbuf-push-byte! sb 1) (rg/cellrow-pk cr)))
               ((sb2 !strbuf) (strbuf-push-u16! (strbuf-push-byte! (push-regver! sb1 (rg/livereg-ver lv)) st) nc)))
          (push-cell-cols! cids (rg/cellrow-cols cr) sb2)))
       ((sy/SyncRowGran rr)
-       (let* (((sb1 !strbuf) (push-regver! (cd/push-i61! (strbuf-push-byte! sb 2) (rg/rowgranrow-pk rr))
+       (let* (((sb1 !strbuf) (push-regver! (sl/dbm-push-i61! (strbuf-push-byte! sb 2) (rg/rowgranrow-pk rr))
                                            (rg/rowgranrow-ver rr))))
          (match (rg/rowgranrow-val rr)
            ((rg/RowRegDeleted) (strbuf-push-byte! sb1 0))
@@ -582,7 +581,7 @@
 
   ;; Push list of i61 PKs into sb (100% tail-recursive).
   (def- push-i61-list! ((pks (list i64)) (sb !strbuf)) -> !strbuf
-    (if (null pks) sb (push-i61-list! (cdr pks) (cd/push-i61! sb (car pks)))))
+    (if (null pks) sb (push-i61-list! (cdr pks) (sl/dbm-push-i61! sb (car pks)))))
 
   ;; Push list of preflighted SyncRows into sb (100% tail-recursive).
   (def- push-syncrows! ((rs (list sy/SyncRow)) (sb !strbuf)) -> !strbuf
@@ -644,7 +643,7 @@
     (if (null es)
       sb
       (let* ((e (car es))
-             ((sb1 !strbuf) (push-dig! (cd/push-i61! (push-mk! sb (ft/leafentry-mk e)) (ft/leafentry-pk e))
+             ((sb1 !strbuf) (push-dig! (sl/dbm-push-i61! (push-mk! sb (ft/leafentry-mk e)) (ft/leafentry-pk e))
                                        (ft/leafentry-digest e))))
         (push-leaf-entries! (cdr es) sb1))))
 
@@ -653,7 +652,7 @@
     (if (null its)
       sb
       (let* (((sb1 !strbuf) (match (car its)
-                              ((sy/SyncGotAbsent pk) (cd/push-i61! (strbuf-push-byte! sb 0) pk))
+                              ((sy/SyncGotAbsent pk) (sl/dbm-push-i61! (strbuf-push-byte! sb 0) pk))
                               ((sy/SyncGotRow r) (push-syncrow! (strbuf-push-byte! sb 1) r)))))
         (push-rows-for-items! (cdr its) sb1))))
 

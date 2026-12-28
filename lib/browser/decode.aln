@@ -22,7 +22,7 @@
   (import bmp_decode :as bmp)
   (import raster :as r)
   (import svg :as svg)
-  (import ttf :as ttf)
+  (import ttf0 :as ttf)
   (import browser.limits :as lim)
   (import browser.sec_validate :as sv)
   (import browser.paint :as pt) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))

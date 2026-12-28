@@ -10,7 +10,7 @@
   (import result :as res)
   (import common_util :as _cu)
   (import raster :as r)
-  (import ttf :as ttf)
+  (import ttf0 :as ttf)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
   (import browser.aml_ast :as ast)

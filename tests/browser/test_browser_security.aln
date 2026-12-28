@@ -5925,7 +5925,7 @@ endstream endobj
          (p (check (= (w16/v16-sticky-scrollport-dy 20 40 10 100 0 300) 90) "v16-sticky-scrollport-dy" p))
          (p (check (w16/v16-norm2-128-le? (* 65536 65536) (* 65536 65536) (* 65536 65536) (* 65536 65536)) "v16-norm2-max-diag-65536" p))
          (sc2 (w16/v16-scroll-step-admit 10 10 100 100 131072 0 0 131072 (* 131072 131072) 0 -65536 0 0 0 -65536))
-         (p (check (and (w16/scrollstepres-ok sc2) (= (w16/scrollstepres-sy sc2) 10)) "v16-scroll-scale2-subpx-no-overshoot" p))
+         (p (check (and (w16/scrollstepres-ok sc2) (= (w16/scrollstepres-sx sc2) 10) (= (w16/scrollstepres-sy sc2) 10)) "v16-scroll-scale2-subpx-no-overshoot" p))
          (sc05 (w16/v16-scroll-step-admit 0 99 0 100 32768 0 0 32768 (* 32768 32768) 0 65536 0 0 0 65536))
          (p (check (and (= (w16/scrollstepres-sy sc05) 100) (= (fx/ (w16/scrollstepres-rem-y sc05) 65536) 0)) "v16-scroll-scale05-clamp-no-overshoot" p))
          (p (check (not (w16/v16-norm2-128-le? 98304 32768 65536 65536)) "v16-scroll-two-scroller-agg-blocked" p))
