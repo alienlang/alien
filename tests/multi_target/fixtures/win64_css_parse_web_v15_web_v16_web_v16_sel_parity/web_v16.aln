@@ -1,0 +1,154 @@
+;;; browser.web_v16: grid tracks and placement, scroll containers, sticky offsets and nested variables.
+;;; Vectors come from an independent grid packer and variable resolver, not from library output.
+(import browser.web_v16 :as g)
+(import show :as w)
+
+;; Sum of vector items from i on.
+(def- total ((v (vec i64)) (i i64) (sum i64)) -> i64
+  (if (fx>= i (len v)) sum (total v (fx+ i 1) (fx+ sum (at v i)))))
+
+;; Items of a vector as a list.
+(def- items ((v (vec i64)) (i i64)) -> (list i64)
+  (if (fx>= i (len v)) nil (cons (at v i) (items v (fx+ i 1)))))
+
+;; Track widths and the auto-fit decision.
+(def- tracks ((raw str) (avail i64) (gap i64)) -> str
+  (let ((r (g/v16-parse-grid-tracks raw avail gap)))
+    (cat (w/ints (items (car r) 0)) ":" (w/bits (list (cdr r))))))
+
+;; Count, sum and last width, for long track lists.
+(def- summary ((raw str) (avail i64)) -> str
+  (let ((ws (car (g/v16-parse-grid-tracks raw avail 3))))
+    (w/ints (list (len ws) (total ws 0 0) (at ws (fx- (len ws) 1))))))
+
+;; Start and span of each placement text.
+(def- spans ((xs (list str))) -> (list i64)
+  (if (null xs) nil
+    (let ((r (g/v16-parse-grid-span (car xs)))) (cons (car r) (cons (cdr r) (spans (cdr xs)))))))
+
+;; Track lists exercise every unit; each limit list has one extra track or one extra span.
+(def- parsing () -> (list w/Check)
+  (list
+    (w/check "tracks.mixed" (tracks "120px 1.5fr minmax(90px, 1fr) 25% auto" 1003 7) "120,259,172,250,172:0")
+    (w/check "tracks.repeat" (tracks "repeat(3, 41px 2fr) 17px" 709 5) "41,179,41,179,41,179,17:0")
+    (w/check "tracks.auto-fit" (tracks "repeat(auto-fit, minmax(130px, 1fr))" 700 11) "131,131,131,131,131:1")
+    (w/check "tracks.percent.wide" (tracks "37% 23px" 987654321012345678 7) "365432098774567900,23:0")
+    (w/check "tracks.nested.refusal" (tracks "repeat(3, repeat(2, 41px))" 709 5) "709:0")
+    (w/check "tracks.count.N" (summary "repeat(16, 3px 5px 7px 11px)" 5003) "64,416,11")
+    (w/check "tracks.count.N+1" (summary "repeat(16, 3px 5px 7px 11px) 13px" 5003) "64,416,11")
+    (w/check "span.forms" (w/ints (spans (list "3 / span 4" "5 / 9" "span 6" "7"))) "3,4,5,4,0,6,7,1")
+    (w/check "span.reversed" (w/ints (spans (list "4 / 6" "6 / 4"))) "4,2,0,1")
+    (w/check "span.negative" (w/ints (spans (list "2 / 5" "-2 / 5"))) "2,3,0,1")
+    (w/check "span.limit.N" (w/ints (spans (list "2 / span 64"))) "2,64")
+    (w/check "span.limit.N+1" (w/ints (spans (list "2 / span 65"))) "2,64")))
+
+;; Row, height and admission of each solved cell; the module exports no other cell fields.
+(def- cells ((cs (list g/GridV16Cell))) -> (list str)
+  (if (null cs) nil
+    (let ((c (car cs)))
+      (cons (cat (str (g/gridv16cell-row c)) "+" (str (g/gridv16cell-h c)) (if (g/gridv16cell-admitted c) "" "x")) (cells (cdr cs))))))
+
+;; Rows, column widths and cells of a solved grid.
+(def- solved ((cols str) (rows str) (avail i64) (reqs (list g/GridItemReq)) (depth i64)) -> str
+  (let* ((r (g/v16-solve-grid-2d cols rows avail 13 7 reqs depth)) (spec (car r)))
+    (cat (str (g/gridv16spec-rows spec)) ":" (w/ints (items (g/gridv16spec-col-widths spec) 0)) ":" (w/words (cells (cdr r))))))
+
+;; Three unequal columns and two unequal rows.
+(def- grid ((reqs (list g/GridItemReq)) (depth i64)) -> str
+  (solved "90px 2fr 1fr" "31px 47px" 611 reqs depth))
+
+;; Thirty-two columns leave at most sixty-four rows.
+(def- tall ((row i64)) -> str
+  (let ((r (g/v16-solve-grid-2d "repeat(32, 9px)" "" 611 3 7 (list (g/make-griditemreq 5 2 row 1)) 2)))
+    (w/words (cells (cdr r)))))
+
+;; Each refused item breaks one placement rule only.
+(def- placement () -> (list w/Check)
+  (list
+    (w/check "grid.auto.flow"
+      (grid (list (g/make-griditemreq 2 2 1 1) (g/make-griditemreq 0 1 0 2) (g/make-griditemreq 0 2 0 1) (g/make-griditemreq 0 3 0 1)) 3)
+      "3:90,330,165:0+31,0+85,1+47,2+40")
+    (w/check "grid.overlap" (grid (list (g/make-griditemreq 2 2 1 2) (g/make-griditemreq 3 1 2 1)) 3) "2:90,330,165:0+85,0+0x")
+    (w/check "grid.column.N" (grid (list (g/make-griditemreq 2 2 2 1)) 3) "2:90,330,165:1+47")
+    (w/check "grid.column.N+1" (grid (list (g/make-griditemreq 3 2 2 1)) 3) "2:90,330,165:0+0x")
+    (w/check "grid.row.N" (tall 64) "63+40")
+    (w/check "grid.row.N+1" (tall 65) "0+0x")
+    (w/check "grid.depth.N" (grid (list (g/make-griditemreq 2 2 2 1)) 4) "2:90,330,165:1+47")
+    (w/check "grid.depth.N+1" (grid (list (g/make-griditemreq 2 2 2 1)) 5) "2:90,330,165:")
+    (w/check "grid.auto-fit.collapse"
+      (solved "repeat(auto-fit, minmax(100px, 1fr))" "" 730 (list (g/make-griditemreq 2 1 1 1) (g/make-griditemreq 5 1 2 1)) 3)
+      "2:0,358,0,0,358,0:0+40,1+40")))
+
+;; Offsets after clamping one container.
+(def- clamped ((sx i64) (sy i64) (wd i64) (h i64) (cw i64) (ch i64)) -> str
+  (let ((b (g/v16-clamp-scroll-box (g/make-scrollboxv16 41 sx sy wd h cw ch) 5))) (w/ints (list (g/scrollboxv16-sx b) (g/scrollboxv16-sy b)))))
+
+;; n containers with distinct offsets, numbered from 101.
+(def- offsets ((i i64) (n i64) (m (map i64 (pair i64 i64)))) -> (map i64 (pair i64 i64))
+  (if (fx>= i n) m (offsets (fx+ i 1) n (put m (fx+ 101 i) (cons (fx+ i 7) 13)))))
+
+;; The same dimensions for each container.
+(def- dims ((i i64) (n i64) (m (map i64 g/ScrollDims))) -> (map i64 g/ScrollDims)
+  (if (fx>= i n) m (dims (fx+ i 1) n (put m (fx+ 101 i) (g/make-scrolldims 300 200 1207 911)))))
+
+;; Number of containers that stay out of n live ones.
+(def- kept ((n i64)) -> str
+  (str (len (g/v16-clamp-scroll-map (offsets 0 n (map)) (dims 0 n (map))))))
+
+;; Offsets of three containers, the middle one without a layout box.
+(def- evicted () -> str
+  (let* ((live (put (put (map) 41 (g/make-scrolldims 300 200 1207 911)) 73 (g/make-scrolldims 90 80 131 227)))
+         (r (g/v16-clamp-scroll-map (put (put (put (map) 41 (cons 950 123)) 57 (cons 9 11)) 73 (cons 5 999)) live))
+         (a (get-or r 41 (cons -1 -1))) (b (get-or r 57 (cons -1 -1))) (c (get-or r 73 (cons -1 -1))))
+    (w/ints (list (car a) (cdr a) (car b) (cdr b) (car c) (cdr c)))))
+
+;; Clamps on both axes, exact client ceiling and container count.
+(def- scrolling () -> (list w/Check)
+  (list
+    (w/check "scroll.clamp" (cat (clamped 950 123 300 200 1207 911) "/" (clamped 77 -5 300 200 1207 911)) "907,123/77,0")
+    (w/check "scroll.client.N" (clamped 9999 123 8192 200 9001 911) "809,123")
+    (w/check "scroll.client.N+1" (clamped 9999 123 8193 200 9001 911) "809,123")
+    (w/check "scroll.map.evict" (evicted) "907,123,-1,-1,5,147")
+    (w/check "scroll.map.N" (kept 64) "64")
+    (w/check "scroll.map.N+1" (kept 65) "64")
+    (w/check "sticky.offset"
+      (w/ints (list (g/v16-sticky-scrollport-dy 40 23 7 100 5 400) (g/v16-sticky-scrollport-dy 40 23 7 500 5 400) (g/v16-sticky-scrollport-dy 211 23 7 100 5 400)))
+      "67,337,0")))
+
+;; Resolved text, or the word invalid.
+(def- resolved ((raw str) (vars (map str str))) -> str
+  (let ((r (g/v16-resolve-var-nested raw vars))) (if (null r) "invalid" r)))
+
+;; Variables --k1 to --kn, each naming the next; the last one is a length.
+(def- chain ((i i64) (n i64) (m (map str str))) -> (map str str)
+  (let ((k (cat "--k" (str i))))
+    (if (fx= i n) (put m k "23px") (chain (fx+ i 1) n (put m k (cat "var(--k" (str (fx+ i 1)) ")"))))))
+
+;; n bytes that repeat a five-letter pattern.
+(def- pattern ((n i64)) -> str
+  (if (fx< n 5) (sub "vwxyz" 0 n) (cat "vwxyz" (pattern (fx- n 5)))))
+
+;; Length and last three bytes of a long result.
+(def- long ((n i64)) -> str
+  (let ((r (g/v16-resolve-var-nested (cat (pattern (fx- n 4)) "var(--tail)") (put (map) "--tail" "8765"))))
+    (if (null r) "invalid" (cat (str (len r)) ":" (sub r (fx- (len r) 6) (len r))))))
+
+;; Definitions with a two-variable cycle beside ordinary values.
+(def- vars () -> (map str str)
+  (put (put (put (put (map) "--gap" "11px") "--pad" "calc(var(--gap) + 3px)") "--left" "var(--right)") "--right" "var(--left)"))
+
+;; Fallbacks, a cycle, and the exact depth and output ceilings.
+(def- variables () -> (list w/Check)
+  (list
+    (w/check "var.nested" (resolved "a var(--pad) VAR(--none, var(--gap, 5px)) z" (vars)) "a calc(11px + 3px) 11px z")
+    (w/check "var.cycle.fallback" (resolved "b var(--left, 17px) y" (vars)) "b 17px y")
+    (w/check "var.cycle.refusal" (resolved "b var(--left) y" (vars)) "invalid")
+    (w/check "var.missing.refusal" (resolved "b var(--none) y" (vars)) "invalid")
+    (w/check "var.name.refusal" (resolved "b var(-gap, 5px) y" (vars)) "invalid")
+    (w/check "var.depth.N" (resolved "c var(--k1) x" (chain 1 16 (map))) "c 23px x")
+    (w/check "var.depth.N+1" (resolved "c var(--k1) x" (chain 1 17 (map))) "invalid")
+    (w/check "var.output.N" (long 16384) "16384:yz8765")
+    (w/check "var.output.N+1" (long 16385) "invalid")))
+
+;; Every group reports all of its labels.
+(def xa-cli-main () -> i64 !io (w/finish (append (parsing) (placement) (scrolling) (variables))))

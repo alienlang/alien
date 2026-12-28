@@ -1,0 +1,130 @@
+;;; browser.web_v16_sel: document view, structural selectors, media conditions and scroll admission. Its matchers for parsed
+;;; documents run in css_parse.aln, which already pays for compiling the HTML parser.
+;;; Vectors come from per-element predicates over an independent copy of the tree and exact big integers.
+(import browser.web_v16_sel :as q)
+(import browser.legacy_parse :as lp)
+(import show :as w)
+
+;; Attribute map from alternating names and values.
+(def- attrs ((xs (list str)) (m (map str str))) -> (map str str)
+  (if (null xs) m (attrs (cdr (cdr xs)) (put m (car xs) (car (cdr xs))))))
+
+;; Legacy element with a stable node number, attributes, text and children.
+(def- el ((uid i64) (tag str) (as (list str)) (text str) (kids (list lp/LegacyNode))) -> lp/LegacyNode
+  (lp/make-legacynode tag (attrs as (map)) text kids uid))
+
+;; Form part: one input in the first legend, one in the second, a select and an enabled button beside them.
+(def- form () -> (list lp/LegacyNode)
+  (list
+    (el 102 "fieldset" (list "disabled" "") ""
+      (list (el 103 "legend" nil "" (list (el 104 "input" (list "name" "alpha" "required" "") "" nil)))
+        (el 105 "legend" nil "" (list (el 106 "input" (list "name" "beta") "" nil)))
+        (el 107 "select" nil "" (list (el 108 "option" nil "one" nil)))))
+    (el 109 "button" nil "go" nil)))
+
+;; List part, with an inert script and a text node between the items.
+(def- menu () -> lp/LegacyNode
+  (el 110 "ul" (list "class" "Nav wide") ""
+    (list (el 111 "li" (list "class" "hot item") "a" nil)
+      (el 112 "li" (list "class" "item" "id" "Two" "lang" "fr-CA") "" (list (el 113 "em" nil "b" nil)))
+      (el 114 "script" (list "class" "item") "x" nil)
+      (el 0 "#text" nil "gap" nil)
+      (el 115 "li" (list "class" "item hot" "data-key" "pre-mid-suf") "c" nil)
+      (el 116 "li" (list "class" "cold" "dir" "rtl") "" (list (el 117 "em" nil "" nil))))))
+
+;; Whole tree; the last paragraph has a mixed-case title.
+(def- doc () -> q/SelDoc
+  (q/seldoc-from-legacy
+    (lp/make-legacydoc ""
+      (el 101 "main" (list "lang" "en-GB") ""
+        (append (form) (list (menu) (el 118 "p" (list "title" "Zeta Prime") "" (list (el 119 "em" nil "d" nil))))))
+      nil nil nil nil nil)))
+
+;; Identifiers from i to 21 that the selector matches; 21 is past the last element.
+(def- matched ((d q/SelDoc) (sel str) (i i64)) -> (list i64)
+  (cond ((fx> i 21) nil)
+    ((q/sel-matches-selector? d i sel) (cons i (matched d sel (fx+ i 1))))
+    (t (matched d sel (fx+ i 1)))))
+
+;; Matches of each selector, in input order.
+(def- ask ((d q/SelDoc) (sels (list str))) -> str
+  (if (null sels) ""
+    (cat (w/ints (matched d (car sels) 1)) (if (null (cdr sels)) "" "/") (ask d (cdr sels)))))
+
+;; Tag, parent, stable number, inert flag and children of each node from i to n.
+(def- shown ((d q/SelDoc) (i i64) (n i64)) -> (list str)
+  (cond ((fx> i n) nil)
+    ((not (has (q/seldoc-nodes d) i)) (cons (cat (str i) "-") (shown d (fx+ i 1) n)))
+    (t (let ((x (get (q/seldoc-nodes d) i)))
+         (cons (cat (str i) (q/selnode-tag x) "^" (str (q/selnode-parent x)) "@" (str (q/seldoc-uid-of d i)) (if (q/selnode-inert x) "!" "")
+                 "(" (w/ints (q/selnode-children x)) ")")
+           (shown d (fx+ i 1) n))))))
+
+;; Same nodes in quirks mode, where class and id names ignore case.
+(def- quirky ((d q/SelDoc)) -> q/SelDoc (q/make-seldoc (q/seldoc-nodes d) (q/seldoc-dom-to-uid d) (q/seldoc-root-id d) t))
+
+;; Selector of n bytes that ends in one valid type name.
+(def- padded ((n i64)) -> str (if (fx<= n 2) "em" (cat "p," (padded (fx- n 2)))))
+
+;; Every selector family returns several nodes; each refusal has a valid neighbour.
+(def- selecting ((d q/SelDoc)) -> (list w/Check)
+  (list
+    (w/check "sel.document" (w/words (shown d 1 21)) "1main^0@101(2,9,10,19),2fieldset^1@102(3,5,7),3legend^2@103(4),4input^3@104(),5legend^2@105(6),6input^5@106(),7select^2@107(8),8option^7@108(),9button^1@109(),10ul^1@110(11,12,14,16,17),11li^10@111(),12li^10@112(13),13em^12@113(),14script^10@114!(),15-,16li^10@115(),17li^10@116(18),18em^17@117(),19p^1@118(20),20em^19@119(),21-")
+    (w/check "sel.combinators" (ask d (list "ul em" "main > p > em" "li + li" "li.hot ~ li" "legend input, p")) "13,18/20/12,17/12,16,17/4,6,19")
+    (w/check "sel.nth.child" (ask d (list "li:nth-child(2n+1)" "li:nth-child(-n+2)" "li:nth-last-child(2)" "li:nth-child(odd of .hot)")) "11,17/11,12/16/11")
+    (w/check "sel.nth.type" (ask d (list "li:nth-of-type(3)" "li:nth-last-of-type(2n)" "legend:last-of-type")) "16/11,16/5")
+    (w/check "sel.attr.operators"
+      (ask d (list "[data-key=pre-mid-suf]" "[class~=item]" "[lang|=en]" "[data-key^=pre]" "[data-key$=suf]" "[data-key*=mid]" "[name]"))
+      "16/11,12,16/1/16/16/16/4,6")
+    (w/check "sel.attr.case" (ask d (list "[title='zeta prime' i]" "[title='zeta prime']")) "19/")
+    (w/check "sel.logic" (ask d (list "li:not(.hot)" ":is(ul, p) > em, :is(h1, button)" "li:has(> em)" "main > :has(em)")) "12,17/9,20/12,17/10,19")
+    (w/check "sel.form.state" (ask d (list ":disabled" ":enabled" ":required" ":optional")) "2,6,7/4,8,9/4/6,7")
+    (w/check "sel.language" (ask d (list ":lang(fr)" "em:lang(en)" "em:dir(rtl)" "li:dir(ltr)")) "12,13/18,20/18/11,12,16")
+    (w/check "sel.empty" (ask d (list "em:empty" "input:empty")) "18/4,6")
+    (w/check "sel.root" (ask d (list ":root" ":root > ul")) "1/10")
+    (w/check "sel.class.case" (cat (ask d (list ".nav" ".Nav" "#two" "#Two")) ";" (ask (quirky d) (list ".nav" ".Nav" "#two" "#Two"))) "/10//12;10/10/12/12")
+    (w/check "sel.inert" (ask d (list ".item" "script")) "11,12,16/")
+    (w/check "sel.refuse.nth" (ask d (list "li:nth-child(2n+1)" "li:nth-child(2n+)")) "11,17/")
+    (w/check "sel.refuse.combinator" (ask d (list "ul > li" "ul > > li")) "11,12,16,17/")
+    (w/check "sel.refuse.pseudo" (ask d (list "li:first-child" "li:first-chill")) "11/")
+    (w/check "sel.length.N" (ask d (list (padded 512))) "13,18,19,20")
+    (w/check "sel.length.N+1" (ask d (list (cat "ul," (padded 510)))) "")
+    (w/check "sel.valid" (w/pick (lambda ((s str)) -> bool (q/v16-selector-valid? s)) (list "a>b" "a>" "[x=y]" "[x=" ".c:not(d)" "..c")) "a>b,[x=y],.c:not(d)")))
+
+;; Media conditions that hold for this viewport.
+(def- media ((wd i64) (h i64) (flags i64) (xs (list str))) -> str
+  (w/pick (lambda ((s str)) -> bool (q/v16-media-query-matches-wh? s wd h flags)) xs))
+
+;; All fields of one scroll step.
+(def- stepped ((r q/ScrollStepRes)) -> str
+  (w/ints (list (if (q/scrollstepres-ok r) 1 0) (q/scrollstepres-sx r) (q/scrollstepres-sy r) (q/scrollstepres-rem-x r) (q/scrollstepres-rem-y r)
+            (q/scrollstepres-agg-x r) (q/scrollstepres-agg-y r))))
+
+;; Step through a skewed matrix with determinant 2^24; the determinant and the first input are the two limits.
+(def- narrow ((det i64) (ix i64) (iy i64)) -> str
+  (stepped (q/v16-scroll-step-admit 41 53 907 711 4200 128 178 4000 det 82720 -36440 700 -300 ix iy)))
+
+;; Media features on both sides of a bound, and 128-bit norms one unit apart.
+(def- conditions () -> (list w/Check)
+  (list
+    (w/check "media.width" (media 733 412 0 (list "(min-width:733px)" "(min-width:734px)" "(max-width:733px)" "(max-width:732px)")) "(min-width:733px),(max-width:733px)")
+    (w/check "media.height" (media 733 412 0 (list "(min-height:412px)" "(min-height:413px)" "(orientation:landscape)" "(orientation:portrait)")) "(min-height:412px),(orientation:landscape)")
+    (w/check "media.flags" (cat (media 733 412 1 (list "(prefers-color-scheme:dark)" "(prefers-reduced-motion:reduce)")) "/"
+                             (media 733 412 2 (list "(prefers-color-scheme:dark)" "(prefers-reduced-motion:reduce)"))) "(prefers-color-scheme:dark)/(prefers-reduced-motion:reduce)")
+    (w/check "media.default.height"
+      (w/pick (lambda ((s str)) -> bool (q/v16-media-query-matches? s 733 0)) (list "(max-width:733px) and (min-height:720px)" "(min-height:721px)" "(max-width:731px)"))
+      "(max-width:733px) and (min-height:720px)")
+    (w/check "supports" (w/pick (lambda ((s str)) -> bool (q/v16-supports-matches? s)) (list "(color:red)" "(colour:red)" "not (colour:red)" "(color:red) and (colour:red)")) "(color:red),not (colour:red)")
+    (w/check "norm.order"
+      (w/bits (list (q/v16-norm2-128-le? 137438953471 -99999999977 137438953471 99999999978)
+                (q/v16-norm2-128-le? 137438953471 99999999979 137438953471 -99999999978)
+                (q/v16-norm2-128-le? 3 4 5 1) (q/v16-norm2-128-le? 5 1 3 4)))
+      "1010")
+    (w/check "scroll.step" (stepped (q/v16-scroll-step-admit 41 97 907 711 65536 13107 -6553 78643 5239837819 9830400 -5242880 131072 65536 11000000 -6000000)) "1,201,44,39311,-26321,9922161,-5151023")
+    (w/check "scroll.det.N" (narrow 16777216 90000 -50000) "1,61,43,0,0,83420,-36740")
+    (w/check "scroll.det.N-1" (narrow 16777215 90000 -50000) "0,41,53,82720,-36440,700,-300")
+    (w/check "scroll.norm.N" (narrow 16777216 83420 -36740) "1,61,43,0,0,83420,-36740")
+    (w/check "scroll.norm.N+1" (narrow 16777216 83419 -36740) "0,41,53,82720,-36440,700,-300")))
+
+;; Both groups report all of their labels.
+(def xa-cli-main () -> i64 !io (w/finish (append (selecting (doc)) (conditions))))

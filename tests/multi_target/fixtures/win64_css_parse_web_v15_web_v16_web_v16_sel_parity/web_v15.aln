@@ -1,0 +1,133 @@
+;;; browser.web_v15: generated content, aspect ratio, object fit and anti-clickjacking hit tests.
+;;; Vectors come from integer arithmetic and geometry written independently of the library.
+(import browser.web_v15 :as v)
+(import str :as s)
+(import show :as w)
+
+;; Hex text of accepted content, or the word refused.
+(def- content ((raw str) (depth i64) (count i64)) -> str
+  (let ((r (v/v15-sanitize-pseudo-content raw depth count)))
+    (if (null r) "refused" (s/bytes-to-hex r))))
+
+;; n bytes that repeat a five-letter pattern.
+(def- pattern ((n i64)) -> str
+  (if (fx< n 5) (sub "vwxyz" 0 n) (cat "vwxyz" (pattern (fx- n 5)))))
+
+;; Length and last three bytes of accepted content.
+(def- measured ((n i64)) -> str
+  (let ((r (v/v15-sanitize-pseudo-content (cat "'" (pattern n) "'") 1 37)))
+    (if (null r) "refused" (cat (str (len r)) ":" (sub r (fx- (len r) 3) (len r))))))
+
+;; Each refusal changes one property of accepted content.
+(def- generated () -> (list w/Check)
+  (list
+    (w/check "pseudo.escape" (content "  'qu\\'et \\zone' " 1 37) "7175276574207a6f6e65")
+    ;; U+202E, U+2067 and U+200D go; U+2030 and U+20AC share their first byte and stay.
+    (w/check "pseudo.bidi.strip"
+      (content (cat "\"a" (s/hex-to-bytes "e280ae") "b" (s/hex-to-bytes "e281a7") "c" (s/hex-to-bytes "e280b0") (s/hex-to-bytes "e2808d") "d" (s/hex-to-bytes "e282ac") "\"") 1 37)
+      "616263e280b064e282ac")
+    (w/check "pseudo.length.N" (measured 256) "256:yzv")
+    (w/check "pseudo.length.N+1" (measured 257) "refused")
+    (w/check "pseudo.depth.N" (content "'amber'" 1 41) "616d626572")
+    (w/check "pseudo.depth.N+1" (content "'amber'" 2 41) "refused")
+    (w/check "pseudo.count.N" (content "'amber'" 1 256) "616d626572")
+    (w/check "pseudo.count.N+1" (content "'amber'" 1 257) "refused")
+    (w/check "pseudo.quote" (content "'amber\"" 1 37) "refused")
+    (w/check "pseudo.url" (content "'url(amber'" 1 37) "refused")
+    (w/check "pseudo.property"
+      (w/pick (lambda ((p str)) -> bool (v/v15-pseudo-prop-allowed? p)) (list "Color" "position" " margin " "z-index" "opacity" "padding-left"))
+      "Color, margin ,opacity")))
+
+;; Thousandths of each ratio text.
+(def- ratios ((xs (list str))) -> (list i64)
+  (if (null xs) nil (cons (v/v15-parse-aspect-ratio (car xs)) (ratios (cdr xs)))))
+
+;; Both dimensions after one is derived.
+(def- resolved ((wd i64) (h i64) (ratio i64) (top i64)) -> str
+  (let ((r (v/v15-aspect-ratio-resolve wd h ratio top))) (w/ints (list (car r) (cdr r)))))
+
+;; Source and destination rectangles for one keyword.
+(def- fit ((kind str) (sw i64) (sh i64) (dw i64) (dh i64)) -> str
+  (let ((r (v/v15-object-fit-rects kind sw sh dw dh)))
+    (w/ints (list (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) (at r 6) (at r 7)))))
+
+;; Wide and tall sources reach both arms of each rule.
+(def- sizing () -> (list w/Check)
+  (list
+    (w/check "ratio.parse" (w/ints (ratios (list "16 / 9" "2.35" " 3/7 "))) "1777,2350,428")
+    (w/check "ratio.clamp" (w/ints (ratios (list "1/40" "50/3"))) "62,16000")
+    (w/check "ratio.refuse.zero" (w/ints (ratios (list "9/2" "9/0"))) "4500,0")
+    (w/check "ratio.height" (resolved 317 0 1777 5000) "317,178")
+    (w/check "ratio.width" (resolved 0 211 1777 5000) "374,211")
+    (w/check "ratio.width.large" (resolved 0 37 12500 5000) "462,37")
+    (w/check "ratio.limit.N" (resolved 0 400 2350 940) "940,400")
+    (w/check "ratio.limit.N+1" (resolved 0 401 2350 940) "940,401")
+    (w/check "fit.contain" (cat (fit "contain" 640 271 307 199) "/" (fit "Contain" 271 640 307 199)) "0,0,640,271,0,35,307,129/0,0,271,640,111,0,84,199")
+    (w/check "fit.cover" (cat (fit "cover" 640 271 307 199) "/" (fit "cover" 271 640 307 199)) "111,0,418,271,0,0,307,199/0,232,271,175,0,0,307,199")
+    (w/check "fit.none" (fit "none" 640 91 307 199) "166,0,307,91,0,54,307,91")
+    (w/check "fit.scale-down" (cat (fit "scale-down" 640 271 307 199) "/" (fit "scale-down" 113 71 307 199)) "0,0,640,271,0,35,307,129/0,0,113,71,97,64,113,71")
+    (w/check "fit.unknown" (fit "crop" 640 271 307 199) "0,0,640,271,0,0,307,199")
+    (w/check "fit.limit.N" (fit "contain" 8192 271 307 199) "0,0,8192,271,0,94,307,10")
+    (w/check "fit.limit.N+1" (fit "fill" 8193 271 307 199) "0,0,8192,271,0,0,307,199")))
+
+;; Action that a marker owned by node 31 carries.
+(def- action () -> v/PresentedAction (v/make-presentedaction 31 47 "link" "https://a.test/x" "GET" "_self"))
+
+;; Action of the older marker below it.
+(def- below () -> v/PresentedAction (v/make-presentedaction 17 19 "link" "https://b.test/y" "GET" "_top"))
+
+;; Dispatch node of the winning marker and whether it carries each known action; a refusal has node 0 and neither.
+(def- hit ((es (list v/StreamEntry)) (x i64) (y i64)) -> str
+  (let ((r (v/v15-hit-test-marker-info (v/v15-hit-test (apply vec (reverse es)) x y))))
+    (cat (str (car r)) ":" (w/bits (list (v/v15-presented-action-eq? (cdr r) (action)) (v/v15-presented-action-eq? (cdr r) (below)))))))
+
+;; Reversed stream with one marker for node 31 at [20, 90) x [30, 75), above an older one for node 17.
+(def- markers () -> (list v/StreamEntry)
+  (let ((low (v/v15-stream-add-marker nil 0 (v/v15-budget-empty) 180 11 13 200 170 17 18 (below) 5 0 1 2)))
+    (car (v/v15-stream-add-marker (car low) (cdr low) (v/v15-budget-empty) 180 20 30 90 75 31 33 (action) 7 0 1 2))))
+
+;; Stream with paint of one owner and opacity over both markers.
+(def- covered ((owner i64) (alpha i64)) -> (list v/StreamEntry)
+  (car (v/v15-stream-add-cov (markers) 2 15 25 95 80 owner alpha)))
+
+;; Stream length after one marker with this opacity, count, owner and right edge.
+(def- marked ((opacity i64) (count i64) (owner i64) (x1 i64)) -> str
+  (let ((r (v/v15-stream-add-marker nil count (v/v15-budget-empty) opacity 20 30 x1 75 owner 33 (action) 7 0 1 2)))
+    (w/ints (list (len (car r)) (cdr r)))))
+
+;; Stream length after one paint operation with this count and bottom edge.
+(def- painted ((count i64) (y1 i64)) -> str
+  (let ((r (v/v15-stream-add-cov nil count 15 25 95 y1 53 77))) (w/ints (list (len (car r)) (cdr r)))))
+
+;; One decision for each field that differs from the base action, after the equal copy.
+(def- same-action () -> str
+  (let ((a (action)))
+    (w/bits (list (v/v15-presented-action-eq? a (v/make-presentedaction 31 47 "link" "https://a.test/x" "GET" "_self"))
+              (v/v15-presented-action-eq? a (v/make-presentedaction 32 47 "link" "https://a.test/x" "GET" "_self"))
+              (v/v15-presented-action-eq? a (v/make-presentedaction 31 48 "link" "https://a.test/x" "GET" "_self"))
+              (v/v15-presented-action-eq? a (v/make-presentedaction 31 47 "form" "https://a.test/x" "GET" "_self"))
+              (v/v15-presented-action-eq? a (v/make-presentedaction 31 47 "link" "https://a.test/z" "GET" "_self"))
+              (v/v15-presented-action-eq? a (v/make-presentedaction 31 47 "link" "https://a.test/x" "PUT" "_self"))
+              (v/v15-presented-action-eq? a (v/make-presentedaction 31 47 "link" "https://a.test/x" "GET" "_blank"))))))
+
+;; Exact occlusion, geometry and stream limits.
+(def- hits () -> (list w/Check)
+  (list
+    (w/check "action.equal" (same-action) "1000000")
+    (w/check "trans.floor" (w/ints (list (v/v15-trans-floor-step 200 37) (v/v15-trans-floor-step 173 91))) "170,111")
+    (w/check "hit.topmost" (cat (hit (markers) 57 41) "/" (hit (markers) 97 41)) "33:10/18:01")
+    (w/check "hit.edge" (cat (hit (markers) 199 169) "/" (hit (markers) 200 169)) "18:01/0:00")
+    (w/check "hit.cover.N" (hit (covered 53 50) 57 41) "33:10")
+    (w/check "hit.cover.N+1" (hit (covered 53 51) 57 41) "0:00")
+    (w/check "hit.cover.own" (hit (covered 31 233) 57 41) "33:10")
+    (w/check "marker.opacity.N" (marked 51 4 31 90) "1,5")
+    (w/check "marker.opacity.N-1" (marked 50 4 31 90) "0,4")
+    (w/check "marker.stream.N" (marked 180 65535 31 90) "1,65536")
+    (w/check "marker.stream.N+1" (marked 180 65536 31 90) "0,65536")
+    (w/check "marker.empty" (marked 180 4 31 20) "0,4")
+    (w/check "cover.stream.N" (painted 65535 80) "1,65536")
+    (w/check "cover.stream.N+1" (painted 65536 80) "0,65536")
+    (w/check "cover.empty" (painted 4 25) "0,4")))
+
+;; Every group reports all of its labels.
+(def xa-cli-main () -> i64 !io (w/finish (append (generated) (sizing) (hits))))
