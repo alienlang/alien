@@ -15,10 +15,11 @@
   (import str :as s)
   (export probe)
 
-  ;; The functions of ampk_math.h that take or return a float: name without its ampk_ prefix, result and parameters.
+  ;; The functions of ampk_math.h that take or return a float and remain C linkable: name without its ampk_ prefix,
+  ;; result and parameters. A different three (f32_to_f16, fmin, relu) live in tests/ml_mobile/harness/rt_numerics_scalar.als.
   (def- float-functions () -> (list (list str))
-    '(("f16_to_f32" "float" "uint16_t") ("f32_to_f16" "uint32_t" "float")
-      ("fmax" "float" "float" "float") ("fmin" "float" "float" "float") ("relu" "float" "float")
+    '(("f16_to_f32" "float" "uint16_t")
+      ("fmax" "float" "float" "float")
       ("dot_f16_f32" "float" "const uint8_t *" "const float *" "uint32_t")
       ("math_e10_log_f32" "float" "float") ("math_e10_log10_f32" "float" "float")
       ("math_e10_sqrt_f32" "float" "float") ("math_e10_exp_f32" "float" "float")))

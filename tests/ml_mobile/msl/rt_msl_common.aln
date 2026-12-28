@@ -29,6 +29,7 @@
     PackedBuf make-PackedBuf PackedBuf-wq PackedBuf-wq-len PackedBuf-ws PackedBuf-ws-len
     RandBuf make-RandBuf RandBuf-ptr RandBuf-sz RandBuf-rng
     pack-interleaved pack-split-k fill-rand-blocks cpu-dequant-l0-row exact-abs-term-sum)
+  (import ml.bin_codec :as bc)
 
   ;; Packed interleaved or split weight buffers and byte sizes.
   (struct PackedBuf (wq int) (wq-len i64) (ws int) (ws-len i64))
@@ -43,7 +44,6 @@
   (extern-c x-fmaf "fmaf" ((a f32) (b f32) (c f32)) -> f32)
   (extern-c x-div-strict "emu_host_div" ((a i64) (b i64)) -> i64)
   (extern-c x-sqrt-f32 "ampk_math_e10_sqrt_f32" ((x f32)) -> f32)
-  (extern-c x-f32-to-f16 "hx_f32_to_f16" ((u u32)) -> u32)
   (extern-c x-f16-to-f32 "hx_f16_to_f32" ((h u32)) -> u32)
   (extern-c x-silu-f32 "ampk_math_e10_silu_f32" ((u f32)) -> f32)
   (extern-c x-gelu-f32 "ampk_math_e10_gelu_f32" ((u f32) (v i64)) -> f32)
@@ -80,8 +80,8 @@
   (def c-div-strict ((a i64) (b i64)) -> i64 !ffi (x-div-strict a b))
   ;; Strict ampk_sqrt_f32 on binary32 bits.
   (def c-sqrt-f32 ((x i64)) -> i64 !ffi (f64->f32-bits (x-sqrt-f32 (f32-bits->f64 x))))
-  ;; Convert binary32 bits to IEEE binary16 bits via production ampk_f32_to_f16.
-  (def c-f32-to-f16 ((u i64)) -> i64 !ffi (x-f32-to-f16 u))
+  ;; Convert binary32 bits to IEEE binary16 bits via the exact Pure-Alien reference codec (canonical 0x7E00 for NaN).
+  (def c-f32-to-f16 ((u i64)) -> i64 !ffi (bc/f16-to-bits (bc/bits-to-f32 u)))
   ;; Convert IEEE binary16 bits to binary32 bits.
   (def c-f16-to-f32 ((h i64)) -> i64 !ffi (x-f16-to-f32 h))
   ;; Strict ampk_silu_f32 on binary32 bits.

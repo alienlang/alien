@@ -416,7 +416,7 @@
       (ffi-write-i32 slab (fx+ 8448 (fx* i 4)) vu)
       (fill-c1-kv-f16-in slab fused (fx+ i 1)))))
 
-;; Check all 32 F16 KV_WRITE elements against ampk_f32_to_f16.
+;; Check all 32 F16 KV_WRITE elements against the ml.bin_codec reference.
 (def- chk-c1-kv-f16-elems ((slab int) (fused bool) (i i64)) -> i64 !ffi
   (if (fx>= i 32) 0
     (let ((vu (if (fx= i 0) 2147483649 (class1-sub-at (fxmod i 6)))))

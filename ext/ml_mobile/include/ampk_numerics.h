@@ -56,23 +56,5 @@ static inline float ampk_f16_to_f32(uint16_t h) {
     uint32_t s = (uint32_t)__builtin_clz(ax) - 21u, m = ax << s;
     return ampk_bits_f32(sign | ((113u - s) << 23) | ((m & 0x3FFu) << 13));
 }
-static inline uint16_t ampk_f32_to_f16(float f) {
-    uint32_t x = ampk_f32_bits(f), ax = x & 0x7FFFFFFFu;
-    uint16_t sign = (uint16_t)((x >> 16) & 0x8000u);
-    if (ax > 0x7F800000u) return 0x7E00u;
-    if (ax == 0x7F800000u || ax >= 0x477FF000u) return (uint16_t)(sign | 0x7C00u);
-    if (ax >= 0x38800000u) {
-        uint32_t mant = ax & 0x7FFFFFu, h = (((ax >> 23) - 127u + 15u) << 10) | (mant >> 13), rem = mant & 0x1FFFu;
-        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) h += 1u;
-        return (uint16_t)(sign | h);
-    }
-    if (ax < 0x33000000u) return sign;
-    uint32_t shift = 126u - (ax >> 23), mant = (ax & 0x7FFFFFu) | 0x800000u, h = mant >> shift;
-    uint32_t rem = mant & ((1u << shift) - 1u), half = 1u << (shift - 1u);
-    if (rem > half || (rem == half && (h & 1u))) h += 1u;
-    return (uint16_t)(sign | h);
-}
 static inline float ampk_fmax(float a, float b) { if (a > b) return a; if (b > a) return b; return a == 0.0f ? 0.0f : a; }
-static inline float ampk_fmin(float a, float b) { if (a < b) return a; if (b < a) return b; return a == 0.0f ? -0.0f : a; }
-static inline float ampk_relu(float x) { return x > 0.0f ? x : 0.0f; }
 #endif /* AMPK_NUMERICS_H */

@@ -11,11 +11,11 @@
   (export run-matrix run-sanitized run-ubsan-trap run-khv1-negatives run-aarch64 run-archive-vectors run-wasm write-nan-records run-nan-records run-hostile-native fresh-run-dir run-valgrind-kernels make-inputs)
 
   ;; Sources for the native, freestanding and Wasm harness builds.
-  (struct HarnessInputs (facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str) (math-simd str))
+  (struct HarnessInputs (facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str) (math-simd str) (numerics str))
 
   ;; Supply the paths resolved by the entry point from its suite input table.
-  (def make-inputs ((facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str) (math-simd str)) -> HarnessInputs
-    (make-HarnessInputs facts mem io wasm-region native-aln wasm-aln wasm-driver fenv math-simd))
+  (def make-inputs ((facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str) (math-simd str) (numerics str)) -> HarnessInputs
+    (make-HarnessInputs facts mem io wasm-region native-aln wasm-aln wasm-driver fenv math-simd numerics))
 
   ;; Strip one trailing newline.
   (def- s-trim ((x str)) -> str
@@ -31,10 +31,11 @@
     (append (kernel-srcs) (bridge-inputs inputs (tc/host-alien-target) dir)))
 
   ;; What every native harness links besides the executor: the typed calls for UBSan, the header-only operations of
-  ;; ampk_math.h, and the target facts of rt_tier_calls.aln.
+  ;; ampk_math.h, the target facts of rt_tier_calls.aln, and the three retired scalar conversions as Typed Alien-S.
   (def- bridge-inputs ((inputs HarnessInputs) (tgt str) (dir str)) -> (list str) (!fs !exec)
     (list (cp/probe "typed" dir) (cp/probe "math" dir) (tc/leaf-obj (HarnessInputs-facts inputs) tgt dir nil)
-          (tc/leaf-obj (HarnessInputs-math-simd inputs) tgt dir (list "--allow-fp-simd"))))
+          (tc/leaf-obj (HarnessInputs-math-simd inputs) tgt dir (list "--allow-fp-simd"))
+          (tc/leaf-obj (HarnessInputs-numerics inputs) tgt dir (list "--allow-fp-simd"))))
 
   ;; Compile Pure-Alien rt_kernels_harness.aln once per target per invocation into out (out lives in this run's
   ;; fresh mktemp scratch child, so an existing file can only be this invocation's own build); returns #(rc out err).
@@ -385,7 +386,8 @@
         (car e10r)
         (sh/exec-cmd (cons ld (append (tc/wasm-ld-no-stack-first-flags ld) lexp (list "-o" wasm)
                                       (car objs) wasm-fp (cdr e10r)
-                                      (list (tc/leaf-obj (HarnessInputs-math-simd inputs) "wasm32-none" dir (list "--allow-fp-simd"))))) ""))))
+                                      (list (tc/leaf-obj (HarnessInputs-math-simd inputs) "wasm32-none" dir (list "--allow-fp-simd"))
+                                            (tc/leaf-obj (HarnessInputs-numerics inputs) "wasm32-none" dir (list "--allow-fp-simd"))))) ""))))
 
   ;; Probe whether JS engine supports WebAssembly relaxed SIMD using a dedicated known-good 37-byte probe
   ;; (never probes the test artifact itself, so a malformed artifact on a relaxed-capable engine always fails).

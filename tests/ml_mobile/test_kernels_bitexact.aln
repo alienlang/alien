@@ -25,7 +25,8 @@
                   (input-of "harness-wasm-aln")
                   (input-of "wasm-driver")
                   (input-of "fenv")
-                  (input-of "math-simd")))
+                  (input-of "math-simd")
+                  (input-of "numerics")))
 
 ;; Every vector record, in a fixed order with fixed seeds.
 (def- all-lines () -> (list str)
@@ -39,6 +40,7 @@
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
         (cons "wasm-region" (list "tests/ml_mobile/harness/rt_wasm_region.aln"))
         (cons "math-simd" (list "tests/ml_mobile/harness/rt_math_simd.als"))
+        (cons "numerics" (list "tests/ml_mobile/harness/rt_numerics_scalar.als"))
         (cons "fenv" (list "tests/ml_mobile/harness/fenv_hostile.aln"))
         (cons "harness-aln" (list "tests/ml_mobile/harness/rt_kernels_harness.aln"))
         (cons "harness-wasm-aln" (list "tests/ml_mobile/harness/rt_kernels_wasm.aln"))
