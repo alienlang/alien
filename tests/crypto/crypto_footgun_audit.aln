@@ -37,8 +37,8 @@
      (exact "lib/age.aln") (exact "lib/bech32.aln") (exact "lib/acr_tls_mods/acr_tls_crypto.aln") (prefix "lib/crypto_")
      (prefix "lib/secret_mods/crypto_") (prefix "lib/secret_mods/noise_") (later-prefix "lib/noise_") (later-prefix "lib/age_") (later-prefix "lib/age/"))
     ("crypto-family" (exact "lib/ct.aln") (exact "lib/crypto.aln") (exact "lib/asn1.aln") (exact "lib/argon2.aln")
-     (exact "lib/secret_mods/noise.aln") (exact "lib/age.aln") (exact "lib/secret_mods/webauth.aln") (exact "lib/x509.aln")
-     (exact "lib/pem.aln") (exact "lib/bech32.aln") (prefix "lib/crypto_") (prefix "lib/x509_")
+     (exact "lib/secret_mods/noise.aln") (exact "lib/age.aln") (exact "lib/secret_mods/webauth.aln") (exact "lib/pki_mods/x509.aln")
+     (exact "lib/pem.aln") (exact "lib/bech32.aln") (prefix "lib/crypto_") (prefix "lib/pki_mods/x509_") (prefix "lib/checked_mods/x509_")
      (prefix "lib/secret_mods/crypto_") (prefix "lib/secret_mods/webauth_") (later-prefix "lib/webauth_") (prefix "lib/asn1_")
      (prefix "lib/secret_mods/noise_") (later-prefix "lib/noise_") (later-prefix "lib/age_")
      (later-prefix "lib/age/"))
@@ -50,7 +50,7 @@
     ("git-hashes" (exact "lib/git/git_obj.aln") (exact "lib/git/git_index.aln") (exact "lib/git/git_pack.aln"))
     ("flac-md5" (exact "lib/sound_mods/flac.aln") (exact "lib/sound_mods/flac_crc.aln") (exact "lib/sound_mods/flac_meta.aln")
      (exact "lib/sound_mods/flac_enc.aln") (exact "lib/sound_mods/audio_pcm.aln") (exact "lib/sound_mods/audio.aln"))
-    ("x509-sha1" (exact "lib/x509.aln") (exact "lib/x509_crypto.aln") (exact "lib/x509_verify.aln"))
+    ("x509-sha1" (exact "lib/pki_mods/x509.aln") (exact "lib/pki_mods/x509_crypto.aln") (exact "lib/pki_mods/x509_verify.aln"))
     ;; One file each.
     ("acr-grpc" (exact "lib/acr_web_mods/acr_grpc.aln"))
     ("acr-http" (exact "lib/acr_web_mods/acr_http.aln"))
@@ -106,9 +106,9 @@
     ("websocket" (exact "lib/net_mods/websocket.aln"))
     ("wm" (exact "lib/os/wm.aln"))
     ("ws" (exact "lib/web/ws.aln"))
-    ("x509-checked" (exact "lib/x509_checked.aln"))
-    ("x509-crl" (exact "lib/x509_crl.aln"))
-    ("x509-verify" (exact "lib/x509_verify.aln"))))
+    ("x509-checked" (exact "lib/checked_mods/x509_checked.aln"))
+    ("x509-crl" (exact "lib/pki_mods/x509_crl.aln"))
+    ("x509-verify" (exact "lib/pki_mods/x509_verify.aln"))))
 
 ;; A scanned file: for every key of path-table, whether the file belongs to it.
 (struct Src (keys (map str bool)))
@@ -1883,7 +1883,7 @@
          (equal (scan "lib/mvc/stream.aln" "(equal (streamattachgrant-sid g) sid)") "<top>: non-ct-compare (equal)")
          (null (scan auth "(let ((a (hmac-sha256 secret msg))) (let ((a 0)) (= a 0)))"))
          (equal (scan tls "(make-tlsclientcfg sni pin pem t suites alpn nil \"\" 'none groups t)") "<top>: tls-default (make-tlsclientcfg)")
-         (equal (scan "lib/x509_verify.aln" "(make-verifyopts time nil nil nil 10 1024 t)") "<top>: sha1-default (make-verifyopts)")
+         (equal (scan "lib/pki_mods/x509_verify.aln" "(make-verifyopts time nil nil nil 10 1024 t)") "<top>: sha1-default (make-verifyopts)")
          (null (scan "lib/audit_mods/stack_depth.aln"
                  "(def verifyopts-with-trust-alien-rt (o v) (make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o) (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o) (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o) (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))"))
          (equal (scan "lib/audit_mods/stack_depth.aln" "(def verifyopts-with-trust-alien-rt (o v) (make-verifyopts time nil nil nil 10 1024 t))")
@@ -1894,7 +1894,7 @@
          (equal (scan "lib/audit_mods/stack_depth.aln"
                   "(def other-fn (o v) (make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o) (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o) (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o) (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))")
                 "other-fn: sha1-default (make-verifyopts)")
-         (equal (scan "lib/x509_verify.aln"
+         (equal (scan "lib/pki_mods/x509_verify.aln"
                   "(def verifyopts-with-trust-alien-rt (o v) (make-verifyopts (verifyopts-max-bytes o) (verifyopts-require-guard o) (verifyopts-allow-unguarded-cycles o) (verifyopts-allow-guarded-cycles o) (verifyopts-allow-external-calls o) (verifyopts-allow-indirect o) (verifyopts-allow-runtime-unwind o) (verifyopts-entry o) v))")
                 "verifyopts-with-trust-alien-rt: sha1-default (make-verifyopts)")
          (equal (scan "lib/secret_mods/noise_core.aln" "(def leak () (read-file path))") "pure-module-effect")
@@ -1944,14 +1944,24 @@
 (def- pure-module-p ((p Src)) -> bool
   (and (in? p "crypto-family") (not (in? p "crypto-with-effects"))))
 
+;; The module a library file defines. A topic folder isn't part of the name, so flat-path drops it before
+;; lib/ and .aln come off and the package separator becomes a dot.
+(def- module-name ((p str)) -> str
+  (let ((f (mp/flat-path p))) (s/replace-all (sub f 4 (fx- (len f) 4)) "/" ".")))
+
 ;; Import each module so one compiler invocation checks every definition and transitive dependency.
 (def- imports ((files (list str)) (i i64) (acc (list str))) -> (pair i64 str)
   (cond
     ((null files) (cons i (bytes-concat acc)))
     ((not (pure-module-p (src-of (car files)))) (imports (cdr files) i acc))
-    (t (let* ((p (mp/flat-path (car files))) (m (s/replace-all (sub p 4 (fx- (len p) 4)) "/" ".")))
+    (t (let ((m (module-name (car files))))
          (imports (cdr files) (fx+ i 1)
            (cons (cat "(import " (format-sexp (sym m)) " :as m" (str i) ")\n") acc))))))
+
+;; A module in a topic folder keeps the name it had flat, or the compile gate imports a module that doesn't exist.
+(def- module-name-tests-p () -> bool
+  (and (equal (module-name "lib/pki_mods/x509.aln") "x509")
+       (equal (module-name "lib/checked_mods/x509_checked.aln") "x509_checked")))
 
 ;; Report missing host commands before entering the compiler/temp-directory adapters.
 (def- missing-tool ((tools (list str))) -> (? str) (!fs-ro !exec)
@@ -2620,7 +2630,7 @@
          (om-ok (omitted-rule-gate-test-p))
          (ov-ok (ctx-qq-overflow-test-p))
          (sc-ok (and (linear-scaling-test-p) (jwt-linear-scaling-test-p) (jwt-nested-linear-scaling-test-p)))
-         (leg-ok (and (ct-tests-p) (table-tests-p) (self-tests-p) (pinned-tls-tests-p) (flac-frame-tests-p))))
+         (leg-ok (and (ct-tests-p) (table-tests-p) (self-tests-p) (pinned-tls-tests-p) (flac-frame-tests-p) (module-name-tests-p))))
     (cond
       ((not ok) (cons nil got-cnt))
       ((not (null cov-err)) (print (cat "[FAIL] rule-coverage: " cov-err)) (cons nil got-cnt))
@@ -2797,7 +2807,7 @@
       (sc "rule-tls-version" tls "(set-ver \"TLSv1.0\")" "tls-version")
       (sc "rule-tls-default" tls "(put opts 'insecure-skip-verify \"true\")" "tls-default")
       (sc "rule-tls-insecure-call" auth "(acr-tls-connect-insecure host port)" "tls-insecure-call")
-      (sc "rule-sha1-default" "lib/x509_verify.aln" "(make-verifyopts now nil nil nil 10 2048 t)" "<top>: sha1-default (make-verifyopts)")
+      (sc "rule-sha1-default" "lib/pki_mods/x509_verify.aln" "(make-verifyopts now nil nil nil 10 2048 t)" "<top>: sha1-default (make-verifyopts)")
       (sc "rule-pure-module-effect" "lib/crypto_hash.aln" "(def f () !io (print \"x\"))" "pure-module-effect")
       (sc "rule-slhdsa-internal-import" auth "(import crypto_slhdsa_internal :as x)" "slhdsa-internal-import")
       (sc "rule-reader-error" auth "(def broken (" "reader-error"))))

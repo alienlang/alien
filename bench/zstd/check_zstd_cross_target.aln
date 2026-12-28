@@ -569,7 +569,7 @@
     (make-libmodule "zstd_wksp" "lib/compressors_mods/zstd_wksp.aln"
                  "zstd_wksp/wksp-decode-lits!,zstd_wksp/wksp-exec-seqs!,zstd_wksp/wksp-pair-parse!,zstd_wksp/wksp-build-ftab!,zstd_wksp/wksp-commit-and-prep!,zstd_huff/decode-literals-pair-d9"
                  6 0 0 0 0)
-    (make-libmodule "zstd_checked" "lib/zstd_checked.aln"
+    (make-libmodule "zstd_checked" "lib/checked_mods/zstd_checked.aln"
                  "zstd_checked/zstd-validate-into,zstd_checked/zstd-validate,zstd_checked/zstd-parse-header-into"
                  3 0 0 0 0)
     (make-libmodule "compress.zstd_fse_enc" "lib/compress/zstd_fse_enc.aln"

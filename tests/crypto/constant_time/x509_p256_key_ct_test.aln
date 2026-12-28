@@ -16,6 +16,7 @@
 ;;; PEM decoding is outside this suite.
 
 (import crypto :as crypto)
+(import devtools.mod_path :as mp)
 (import result :as r)
 (import sh :as sh)
 (import str :as s)
@@ -212,7 +213,7 @@
 ;; Checker job for one case and target, as a sh/run-parallel spec whose id is (label want-ok . calls of p256-public-key).
 (def- job ((ivf str) (comp str) (dir str) (c Case) (target str)) -> any !fs-ro
   (vec (cons (cat (case-label c) " " target)
-             (cons (case-want-ok c) (count-of (read-file (cat (case-lib-dir c) "/x509.aln")) "p256-public-key" 0 0)))
+             (cons (case-want-ok c) (count-of (read-file (sh/path-join (case-lib-dir c) (mp/locate-in (case-lib-dir c) "x509.aln"))) "p256-public-key" 0 0)))
     (list ivf "--compiler" comp "--target" target "--lib-dir" (case-lib-dir c) "--lib-dir" "lib" "--file" (cat dir "/probe.aln")
           "--ct-check" (cat "x509/pad-scalar32:0s,crypto_p256/sn-in-range:0s,crypto_p256/p256-public-key-core:0s,"
                             "x509/p256-key-at:0s,x509/parse-sec1-p256:0s"))
@@ -256,7 +257,7 @@
 (def- mutant2 ((dir str) (name str) (old1 str) (new1 str) (old2 str) (new2 str) (label str)) -> Case (!fs !fs-ro)
   (let ((d (cat dir "/" name)))
     (sh/mkdir-p d)
-    (write-file (cat d "/x509.aln") (swap-once (swap-once (read-file "lib/x509.aln") old1 new1 label) old2 new2 label))
+    (write-file (cat d "/x509.aln") (swap-once (swap-once (read-file "lib/pki_mods/x509.aln") old1 new1 label) old2 new2 label))
     (make-case (cat "mutant refused: " label) d nil)))
 
 ;; mutant2 with one replacement.

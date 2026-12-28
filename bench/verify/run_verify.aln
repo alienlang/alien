@@ -3760,15 +3760,15 @@
          "@manifest:bench/verify/zstd/zstd_roots.txt#ZstdFseExtracted")
     (vec "ZstdFrameExtracted" 'extracted-typed "bench/verify/zstd/ZstdFrameExtracted.lean" "lib/compressors_mods/zstd.aln"
          "@manifest:bench/verify/zstd/zstd_roots.txt")
-    (vec "CodecEmitExtracted" 'extracted-typed "bench/verify/codec/CodecEmitExtracted.lean" "lib/codec_emit.aln"
+    (vec "CodecEmitExtracted" 'extracted-typed "bench/verify/codec/CodecEmitExtracted.lean" "lib/algorithms_mods/codec_emit.aln"
          "@manifest:bench/verify/codec/codec_roots.txt")
-    (vec "F32MathExtracted" 'extracted-typed "bench/verify/f32_math/F32MathExtracted.lean" "lib/f32_math.aln"
+    (vec "F32MathExtracted" 'extracted-typed "bench/verify/f32_math/F32MathExtracted.lean" "lib/algorithms_mods/f32_math.aln"
          "@manifest-slice:bench/verify/f32_math/f32_math_roots.txt")
-    (vec "F32MathTypedExtracted" 'extracted-typed "bench/verify/typed_pilot/F32MathTypedExtracted.lean" "lib/f32_math.aln"
+    (vec "F32MathTypedExtracted" 'extracted-typed "bench/verify/typed_pilot/F32MathTypedExtracted.lean" "lib/algorithms_mods/f32_math.aln"
          "@manifest-slice:bench/verify/f32_math/f32_math_roots.txt#F32MathExtracted")
     (vec "TrainPlannerExtracted" 'extracted-typed "bench/verify/train_core/TrainPlannerExtracted.lean"
          "ext/ml/train/train_planner_core.aln" "@manifest:bench/verify/train_core/train_planner_roots.txt")
-    (vec "SwissMapExtracted" 'extracted-typed "bench/verify/swiss_map/SwissMapExtracted.lean" "lib/swiss_map.aln"
+    (vec "SwissMapExtracted" 'extracted-typed "bench/verify/swiss_map/SwissMapExtracted.lean" "lib/algorithms_mods/swiss_map.aln"
          "@manifest:bench/verify/swiss_map/swiss_roots.txt")))
 
 ;; Checked wire/protocol/format codec extractions (WireChecked through TarChecked).
@@ -3787,10 +3787,10 @@
          "lib/asn1_checked.aln"
          "@manifest:bench/verify/asn1_checked/asn1_roots.txt")
     (vec "QuicCheckedExtracted" 'extracted-typed "bench/verify/quic_checked/QuicCheckedExtracted.lean"
-         "lib/quic_checked.aln"
+         "lib/checked_mods/quic_checked.aln"
          "@manifest:bench/verify/quic_checked/quic_roots.txt")
     (vec "Tls13CheckedExtracted" 'extracted-typed "bench/verify/tls13_checked/Tls13CheckedExtracted.lean"
-         "lib/tls13_checked.aln"
+         "lib/checked_mods/tls13_checked.aln"
          "@manifest:bench/verify/tls13_checked/tls13_roots.txt")
     (vec "Http2CheckedExtracted" 'extracted-typed "bench/verify/http2_checked/Http2CheckedExtracted.lean"
          "lib/checked_net_mods/http2_checked.aln"
@@ -3805,7 +3805,7 @@
          "lib/checked_mods/msgpack_checked.aln"
          "@manifest:bench/verify/msgpack_checked/msgpack_roots.txt")
     (vec "JwtCheckedExtracted" 'extracted-typed "bench/verify/jwt_checked/JwtCheckedExtracted.lean"
-         "lib/jwt_checked.aln"
+         "lib/checked_mods/jwt_checked.aln"
          "@manifest:bench/verify/jwt_checked/jwt_roots.txt")
     (vec "Http1CheckedExtracted" 'extracted "bench/verify/http1_checked/Http1CheckedExtracted.lean"
          "lib/checked_net_mods/http1_checked.aln"
@@ -3817,16 +3817,16 @@
          "lib/pem_checked.aln"
          "@manifest:bench/verify/pem_checked/pem_roots.txt")
     (vec "X509CheckedExtracted" 'extracted-typed "bench/verify/x509_checked/X509CheckedExtracted.lean"
-         "lib/x509_checked.aln"
+         "lib/checked_mods/x509_checked.aln"
          "@manifest:bench/verify/x509_checked/x509_roots.txt")
     (vec "CoseCheckedExtracted" 'extracted-typed "bench/verify/cose_checked/CoseCheckedExtracted.lean"
-         "lib/cose_checked.aln"
+         "lib/checked_mods/cose_checked.aln"
          "@manifest:bench/verify/cose_checked/cose_roots.txt")
     (vec "MultipartCheckedExtracted" 'extracted-typed "bench/verify/multipart_checked/MultipartCheckedExtracted.lean"
          "lib/checked_net_mods/multipart_checked.aln"
          "@manifest:bench/verify/multipart_checked/multipart_roots.txt")
     (vec "SshCheckedExtracted" 'extracted-typed "bench/verify/ssh_checked/SshCheckedExtracted.lean"
-         "lib/ssh_checked.aln"
+         "lib/checked_mods/ssh_checked.aln"
          "@manifest:bench/verify/ssh_checked/ssh_roots.txt")
     (vec "ElfCheckedExtracted" 'extracted-typed "bench/verify/elf_checked/ElfCheckedExtracted.lean"
          "lib/checked_mods/elf_checked.aln"
@@ -3860,7 +3860,7 @@
          "lib/checked_media_mods/webp_checked.aln"
          "@manifest:bench/verify/webp_checked/webp_roots.txt")
     (vec "ZstdCheckedExtracted" 'extracted-typed "bench/verify/zstd_checked/ZstdCheckedExtracted.lean"
-         "lib/zstd_checked.aln"
+         "lib/checked_mods/zstd_checked.aln"
          "@manifest:bench/verify/zstd_checked/zstd_roots.txt")
     (vec "Lz4CheckedExtracted" 'extracted-typed "bench/verify/lz4_checked/Lz4CheckedExtracted.lean"
          "lib/checked_mods/lz4_checked.aln"
@@ -3872,7 +3872,7 @@
          "lib/checked_media_mods/jpeg_checked.aln"
          "@manifest:bench/verify/jpeg_checked/jpeg_roots.txt")
     (vec "Bzip2CheckedExtracted" 'extracted-typed "bench/verify/bzip2_checked/Bzip2CheckedExtracted.lean"
-         "lib/bzip2_checked.aln"
+         "lib/checked_mods/bzip2_checked.aln"
          "@manifest:bench/verify/bzip2_checked/bzip2_roots.txt")
     (vec "XzCheckedExtracted" 'extracted-typed "bench/verify/xz_checked/XzCheckedExtracted.lean"
          "lib/checked_mods/xz_checked.aln"
@@ -3911,10 +3911,10 @@
          "lib/checked_mods/brotli_checked.aln"
          "@manifest:bench/verify/brotli_checked/brotli_roots.txt")
     (vec "TiffCheckedExtracted" 'extracted-typed "bench/verify/tiff_checked/TiffCheckedExtracted.lean"
-         "lib/tiff_checked.aln"
+         "lib/checked_mods/tiff_checked.aln"
          "@manifest:bench/verify/tiff_checked/tiff_roots.txt")
     (vec "PgwireCheckedExtracted" 'extracted-typed "bench/verify/pgwire_checked/PgwireCheckedExtracted.lean"
-         "lib/pgwire_checked.aln"
+         "lib/checked_mods/pgwire_checked.aln"
          "@manifest:bench/verify/pgwire_checked/pgwire_roots.txt")
     (vec "MqttCheckedExtracted" 'extracted-typed "bench/verify/mqtt_checked/MqttCheckedExtracted.lean"
          "lib/checked_net_mods/mqtt_checked.aln"
@@ -4971,7 +4971,7 @@
 ;; lib/webp_mods/webp_riff_geom.aln, and lib/webp_mods/webp_lossless_geom.aln.
 (def rv-media-extraction ()
   (vec "MediaExtracted" 'extracted "bench/verify/media/MediaExtracted.lean"
-       "lib/image_mods/png_geom.aln,lib/media_geom.aln,lib/image_mods/jpeg_enc_geom.aln,lib/media_exif_geom.aln,lib/webp_mods/webp_vp8_enc_geom.aln,lib/webp_mods/webp_anim_enc_geom.aln,lib/media_meta_geom.aln,lib/media_tile_geom.aln,lib/image_mods/jpeg_thumb_geom.aln,lib/image_mods/gif_geom.aln,lib/image_mods/bmp_geom.aln,lib/webp_mods/webp_riff_geom.aln,lib/webp_mods/webp_lossless_geom.aln"
+       "lib/image_mods/png_geom.aln,lib/media_mods/media_geom.aln,lib/image_mods/jpeg_enc_geom.aln,lib/media_mods/media_exif_geom.aln,lib/webp_mods/webp_vp8_enc_geom.aln,lib/webp_mods/webp_anim_enc_geom.aln,lib/media_mods/media_meta_geom.aln,lib/media_mods/media_tile_geom.aln,lib/image_mods/jpeg_thumb_geom.aln,lib/image_mods/gif_geom.aln,lib/image_mods/bmp_geom.aln,lib/webp_mods/webp_riff_geom.aln,lib/webp_mods/webp_lossless_geom.aln"
        (rv-media-roots)))
 
 ;; alien-lean roots of TouchExtracted: 21 protocol/profile/LazyList roots in lib/touch/proto_ids.aln,

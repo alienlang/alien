@@ -3319,7 +3319,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Moved the [AlienGames compile-time and live-edit benchmark](../bench/games/README.md) (G4) from JavaScript to Alien.
   A bridge of 65 lines remains to run the edits on V8.
 
-- Added [PostgreSQL v3.0 checked framing](../lib/pgwire_checked.aln) and 16 canonical encoders.
+- Added [PostgreSQL v3.0 checked framing](../lib/checked_mods/pgwire_checked.aln) and 16 canonical encoders.
   The clean-room extraction and mutation methodology was inspired by [Rattle](https://github.com/anthropics/rattle).
 - Added [checked MQTT 3.1.1 and 5.0 framing](../lib/checked_net_mods/mqtt_checked.aln) and canonical packet encoders.
   The [mechanically extracted proof suite](../bench/verify/mqtt_checked/) uses a clean-room

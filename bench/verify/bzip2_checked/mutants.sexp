@@ -1,6 +1,6 @@
 (suite
   (name "bzip2_checked")
-  (source "lib/bzip2_checked.aln")
+  (source "lib/checked_mods/bzip2_checked.aln")
   (roots-file "bench/verify/bzip2_checked/bzip2_roots.txt")
   (roots-module "Bzip2CheckedExtracted")
   (extracted-mod "Bzip2CheckedExtracted")

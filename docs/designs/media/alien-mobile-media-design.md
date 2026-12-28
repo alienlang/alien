@@ -119,7 +119,7 @@ Pre-allocation count-only preflights enforce input, chunk/block, raster, represe
 
 ### 8.1 Mechanism
 
-`alien-lean` extracts pure integer `_typed` shards (`lib/image_mods/png_geom.aln`, `lib/media_geom.aln`) into `bench/verify/media/MediaExtracted.lean`; hand-written theorems live in `bench/verify/media/MediaProofs.lean` (`0 sorry`, `#print axioms`, wired into `Makefile` `MEDIA_LEAN_FILES` / `VERIFY_DOMAIN_FILES` / `make verify`). `check-media-extraction.aln --check` enforces byte-exact extraction freshness without requiring `lean`.
+`alien-lean` extracts pure integer `_typed` shards (`lib/image_mods/png_geom.aln`, `lib/media_mods/media_geom.aln`) into `bench/verify/media/MediaExtracted.lean`; hand-written theorems live in `bench/verify/media/MediaProofs.lean` (`0 sorry`, `#print axioms`, wired into `Makefile` `MEDIA_LEAN_FILES` / `VERIFY_DOMAIN_FILES` / `make verify`). `check-media-extraction.aln --check` enforces byte-exact extraction freshness without requiring `lean`.
 
 - **8.2-8.3 Obligations (`P1..P8`) & not proved:** `P1` scanline bytes (`png-expected-bytes`), `P2` Adam7 bijection & scatter bounds, `P3` branchless Paeth equality over `0..255^3`, `P4` `image-check-dims` bounds, `P5` bilinear (`sum = 2^14`) & area (`sum = n_src`) tap bounds, `P6` `frame-make` plane row bounds, `P7` Alien YUV Q14 range & `<= 1` error, `P8` 3D LUT indices/weights (`sum = 256`)/identity exactness. Parser control flow, inflate/Huffman,
   SWAR, and runtime primitives are tested rather than proved.

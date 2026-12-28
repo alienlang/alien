@@ -1,6 +1,6 @@
 (suite
   (name "jwt_checked")
-  (source "lib/jwt_checked.aln")
+  (source "lib/checked_mods/jwt_checked.aln")
   (roots-file "bench/verify/jwt_checked/jwt_roots.txt")
   (roots-module "JwtCheckedExtracted")
   (extracted-mod "JwtCheckedExtracted")

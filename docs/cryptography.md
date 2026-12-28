@@ -456,7 +456,7 @@ Each entry reflects the live state of the repository, distinguishing constant-ti
     canonical checks (`u < p - 1`, strict `s < L`, cofactorless non-torsion `A`/`R`), opaque typed keys,
     AArch64 QEMU, and Wasm32 parity. Public verify is vartime.
 - **ECDSA & ECDH P-256 / P-384 + Wireless Crypto Suite (`C-WL1..C-WL6`):**
-  - **Modules:** [`lib/secret_mods/crypto_p256.aln`](../lib/secret_mods/crypto_p256.aln), [`lib/crypto_wl.aln`](../lib/crypto_wl.aln), [`lib/secret_mods/crypto_wl_ecc.aln`](../lib/secret_mods/crypto_wl_ecc.aln), [`lib/x509_crypto.aln`](../lib/x509_crypto.aln), [`lib/acr_tls_mods/acr_tls_crypto.aln`](../lib/acr_tls_mods/acr_tls_crypto.aln), [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln)
+  - **Modules:** [`lib/secret_mods/crypto_p256.aln`](../lib/secret_mods/crypto_p256.aln), [`lib/crypto_wl.aln`](../lib/crypto_wl.aln), [`lib/secret_mods/crypto_wl_ecc.aln`](../lib/secret_mods/crypto_wl_ecc.aln), [`lib/pki_mods/x509_crypto.aln`](../lib/pki_mods/x509_crypto.aln), [`lib/acr_tls_mods/acr_tls_crypto.aln`](../lib/acr_tls_mods/acr_tls_crypto.aln), [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln)
   - **CT & Verification:** Constant-time P-256 signing/keygen (64-table masked comb) and variable-base ECDH
     (5-bit odd-signed affine window, `T_lo` BMI2+ADX `rt_p256_{dbl,madd}_hw`, native x86-64 half-delta
     59-bit `safegcd` inversion in `rt_p256_mont_sq_hw(n=0)` verified against Fermat `a^(p-2) mod p` KATs and
@@ -473,7 +473,7 @@ Each entry reflects the live state of the repository, distinguishing constant-ti
   - **Modules:** [`lib/secret_mods/crypto_slhdsa.aln`](../lib/secret_mods/crypto_slhdsa.aln), [`lib/secret_mods/crypto_slhdsa_hash.aln`](../lib/secret_mods/crypto_slhdsa_hash.aln), [`lib/secret_mods/crypto_slhdsa_internal.aln`](../lib/secret_mods/crypto_slhdsa_internal.aln), opt-in [`lib/secret_mods/crypto_slhdsa_secret.aln`](../lib/secret_mods/crypto_slhdsa_secret.aln)
   - **CT & Verification:** Pure + Pre-Hash `HashSLH-DSA`, 4-lane AVX2 Keccak (`PRF4`/`F4`/`H4`), 344/344 bit-exact OpenSSL 3.5.9 diff checks, 18 offline KATs, 20/20 CT-taint checks across x86-64 & AArch64, and 11 live-mutant-bound extracted Lean 4 proofs ([`SlhDsaExtractedProof.lean`](../bench/verify/crypto/SlhDsaExtractedProof.lean)).
 - **HPKE + X-Wing (`0x647A`), Noise + Alien-defined Post-Quantum Hybrid Noise (`XX`/`IK`/`NK` over `25519+MLKEM{512,768,1024}`), `age`, X.509 / ML-DSA X.509, JWT/JWKS, RSA Verify:**
-  - **Modules:** [`lib/crypto_hpke.aln`](../lib/crypto_hpke.aln), [`lib/secret_mods/noise.aln`](../lib/secret_mods/noise.aln), [`lib/secret_mods/noise_pq.aln`](../lib/secret_mods/noise_pq.aln), [`lib/age.aln`](../lib/age.aln), [`lib/x509*.aln`](../lib/x509.aln), [`lib/secret_mods/webauth*.aln`](../lib/secret_mods/webauth.aln)
+  - **Modules:** [`lib/crypto_hpke.aln`](../lib/crypto_hpke.aln), [`lib/secret_mods/noise.aln`](../lib/secret_mods/noise.aln), [`lib/secret_mods/noise_pq.aln`](../lib/secret_mods/noise_pq.aln), [`lib/age.aln`](../lib/age.aln), [`lib/pki_mods/x509*.aln`](../lib/pki_mods/x509.aln), [`lib/secret_mods/webauth*.aln`](../lib/secret_mods/webauth.aln)
   - **CT & Verification:** `--caps none` isolation (`0 B` classical Noise bloat), FIPS 203 Section 7.2/7.3
     key validation + X25519 pubkey/all-zero-product validation + `SecretSlot` transport (post-`ekem` flights
     and completed transport keys have PQ confidentiality/forward secrecy; `XX` flight 0 is cleartext and

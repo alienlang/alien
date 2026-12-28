@@ -1,6 +1,6 @@
 # Overlapping-Lap Vector Tails, Alias-Guarded Cell Register Promotion, and Heuristic-vs-Checked-Emitter Verification Split
 
-Status: approved and implemented (unanimous 3-reviewer design review `APPROVE`, `0C / 0H / 0M` on v6; single-source `-O1`/`-O2 --strict-types` [`lib/codec_emit.aln`](../../../lib/codec_emit.aln) compiled with full byte-for-byte `lz4/block-decompress` round-trip at 8 MiB AND all 22 roots extracted via `--expand-macros` + `alien-lean` and kernel-checked on pinned Lean 4.36.0: `EXTRACT_RC=0`, `LEAN_436_RC=0`, 0 errors, 0 warnings, 0 `sorryAx`).
+Status: approved and implemented (unanimous 3-reviewer design review `APPROVE`, `0C / 0H / 0M` on v6; single-source `-O1`/`-O2 --strict-types` [`lib/algorithms_mods/codec_emit.aln`](../../../lib/algorithms_mods/codec_emit.aln) compiled with full byte-for-byte `lz4/block-decompress` round-trip at 8 MiB AND all 22 roots extracted via `--expand-macros` + `alien-lean` and kernel-checked on pinned Lean 4.36.0: `EXTRACT_RC=0`, `LEAN_436_RC=0`, 0 errors, 0 warnings, 0 `sorryAx`).
 
 *Attribution: the three clean-room patterns (overlapping-lap vector tails, alias-guarded cell register promotion, heuristic-vs-checked-emitter proof split) were inspired by `anthropics/rattle` (`https://github.com/anthropics/rattle`, Anthropic PBC, Apache-2.0); all Alien code, AIR transformations, libraries, tests, and Lean 4 proofs are 100% clean-room with zero copied source.*
 
@@ -14,7 +14,7 @@ General-purpose, size-disciplined improvements to the AIR-L loop optimizer, SIMD
 
 - **Pillar 1 (Section 3):** for idempotent write-only elementwise loops (Path 1A `map`, Path 1B direct-IV single-latch `slp`, both excluding `v.fma`) with `N >= W`, replace the scalar remainder (`N % W` elements) with one overlapping final vector lap over `[L - W*S, L)`, keeping the 2-block hot loop (`vhdr_W -> vbody_W -> vhdr_W`) unchanged.
 - **Pillar 2 (Section 4):** version call/safepoint/trap-free mode-0 counted loops over packed typed vectors behind `val_bits(a) != val_bits(b)` disjointness, full-span bounds, and untagged writability guards; Mode RO hoists invariant read-only cells, Mode RMW keeps mutable cells in registers and writes back once per logical exit edge.
-- **Pillar 3 (Section 5):** a pure (`--caps none --strict-types`) affine `!u8-vec` LZ4 emitter and Zstd stepper (`lib/codec_emit.aln`, [`bench/verify/codec/`](../../../bench/verify/codec/)) whose **22-root** core extracts to typed Lean 4 (zero `[AValModel]` fallbacks), separating unproved `i32-vec` plan heuristics from a proved emitter: `lz4WireDecode(checked_emit_lz4_u8(src, plan, n_toks)) = some src` for every `src` within the 66,844,990-byte LZ4 block input cap and every `plan`.
+- **Pillar 3 (Section 5):** a pure (`--caps none --strict-types`) affine `!u8-vec` LZ4 emitter and Zstd stepper (`lib/algorithms_mods/codec_emit.aln`, [`bench/verify/codec/`](../../../bench/verify/codec/)) whose **22-root** core extracts to typed Lean 4 (zero `[AValModel]` fallbacks), separating unproved `i32-vec` plan heuristics from a proved emitter: `lz4WireDecode(checked_emit_lz4_u8(src, plan, n_toks)) = some src` for every `src` within the 66,844,990-byte LZ4 block input cap and every `plan`.
 
 ### Non-Goals & Strict Invariants
 
@@ -169,24 +169,24 @@ Reject `lp` if ANY instruction or terminator in `lp[1]` is off this allowlist:
 
 ### 5.1 Design Philosophy
 
-Fast planners (hash chains, lazy/optimal matching, skip acceleration, SIMD match search) churn and resist verification, so ALL safety and round-trip guarantees live in a small pure (`--caps none --strict-types`, O(1) stack on `wasm32`), **true-O(N) affine `!u8-vec`**, Lean-4.36.0-extracted emitter (`lib/codec_emit.aln`, `bench/verify/codec/`):
+Fast planners (hash chains, lazy/optimal matching, skip acceleration, SIMD match search) churn and resist verification, so ALL safety and round-trip guarantees live in a small pure (`--caps none --strict-types`, O(1) stack on `wasm32`), **true-O(N) affine `!u8-vec`**, Lean-4.36.0-extracted emitter (`lib/algorithms_mods/codec_emit.aln`, `bench/verify/codec/`):
 
-- **Untrusted planner (zero proof burden):** e.g. `plan-lz4-greedy` in `lib/codec_emit.aln` ([`lib/compressors_mods/lz4_encode.aln`](../../../lib/compressors_mods/lz4_encode.aln) untouched) emits a flat **`i32-vec`** of `(lit-len, dist, match-len)` triples (`3 * n_toks` slots, 12 bytes/token); lanes in `[-2^31, 2^31 - 1]` sit inside the 61-bit fixnum domain `[-2^60, 2^60 - 1]` (**zero BigInt allocation, zero narrowing traps**).
+- **Untrusted planner (zero proof burden):** e.g. `plan-lz4-greedy` in `lib/algorithms_mods/codec_emit.aln` ([`lib/compressors_mods/lz4_encode.aln`](../../../lib/compressors_mods/lz4_encode.aln) untouched) emits a flat **`i32-vec`** of `(lit-len, dist, match-len)` triples (`3 * n_toks` slots, 12 bytes/token); lanes in `[-2^31, 2^31 - 1]` sit inside the 61-bit fixnum domain `[-2^60, 2^60 - 1]` (**zero BigInt allocation, zero narrowing traps**).
 - **Extracted validator & serializer:** ALL 22 validation, exact-size, in-place `u8-vec-set` LZ4 serialization, and atomic Zstd functions extract via `./build/alien-lean` into [`bench/verify/codec/CodecEmitExtracted.lean`](../../../bench/verify/codec/CodecEmitExtracted.lean); production calls ONLY extracted functions (zero unextracted bypass).
 - **O(N) in-place ownership:** writers (`lz4-write-*` incl. `lz4-write-lits`, `lz4-emit-lit-only-u8`, `checked-emit-lz4-u8`) take and return affine **`!u8-vec`**, threading the fresh `(u8-vec-make sz 0)` buffer linearly so `u8-vec-set` lowers to `rt_fbip_u8_vec_set` (`src/xa_air_rt_w1_data_pvec.aln`) and PWF-hoisted `l.storex i8`.
   - In standard (`sandbox == 0`) and `sandbox == 3` modes without outer arenas, `rt_w1d_vec_writable` (`src/air/rt/xa_air_rt_w1_data.aln`) returns `1` for fresh nursery, old-gen, and unique large (`rc == 1`, `hdr & 4 != 0`) objects: O(1) writes, zero copies (measured pre-v4: 8 MiB in 7 ms, > 1.1 GB/s).
   - Under `sandbox == 1`/`2` or non-nursery arenas (native x86-64/AArch64; single-threaded Wasm32 allows old-space scalar packed-vector writes under `with-arena`), old-gen mutation is disabled and fallback copying applies; linear scaling is scoped to standard/non-sandbox mode.
 
-### 5.2 Empirically Verified 22-Root Extraction Manifest & API (`lib/codec_emit.aln`)
+### 5.2 Empirically Verified 22-Root Extraction Manifest & API (`lib/algorithms_mods/codec_emit.aln`)
 
-**Compilation & Drift Invariant (`O4-1`):** `lib/codec_emit.aln` MUST compile cleanly under `./build/alien -O1`, `-O2`, and `--strict-types` (affine uniqueness checker; annotate every intermediate `!u8-vec` `let*` binding, e.g. `((o1 !u8-vec) ...)`, `((next-out !u8-vec) ...)`), and the drift-checked Lean 4.36.0 extraction MUST come from that exact compiling source (Gate 8).
+**Compilation & Drift Invariant (`O4-1`):** `lib/algorithms_mods/codec_emit.aln` MUST compile cleanly under `./build/alien -O1`, `-O2`, and `--strict-types` (affine uniqueness checker; annotate every intermediate `!u8-vec` `let*` binding, e.g. `((o1 !u8-vec) ...)`, `((next-out !u8-vec) ...)`), and the drift-checked Lean 4.36.0 extraction MUST come from that exact compiling source (Gate 8).
 
 All **22 roots** (incl. the `ZstdSeqStep` ADT; private `def-` workers stay behind public `checked-emit-lz4-block` in the same file) were expanded, extracted, and kernel-checked on the **pinned Lean 4.36.0 toolchain** (`leanprover/lean4:v4.36.0`, `lean +leanprover/lean4:v4.36.0`).
 
 The same file's LZ4 path ran under `./build/alien -O1 --strict-types` and `-O2 --strict-types` (8 MiB literal-only emission `8 ms`, match-plan validation + emission `11 ms` at `-O2`, fail-closed byte-for-byte `0 <= i < n` round-trip via live `lz4/block-decompress`), using `set -euo pipefail`:
 
 ```
-./build/alien --expand-macros --file lib/codec_emit.aln --lib-dir lib --out <expanded.aln>
+./build/alien --expand-macros --file lib/algorithms_mods/codec_emit.aln --lib-dir lib --out <expanded.aln>
 ./build/alien-lean --file <expanded.aln> --roots <22 roots> --out bench/verify/codec/CodecEmitExtracted.lean
 # Verified on pinned toolchain: EXTRACT_RC=0
 lean +leanprover/lean4:v4.36.0 bench/verify/codec/CodecEmitExtracted.lean
@@ -237,7 +237,7 @@ Loop contract (roots 6, 11, 15): `(requires (and (>= idx 0) (<= idx n-toks))) (d
 - **Zstd:** `extracted_zstd_atomic_step_rfc8878` on `codec_emit_zstd_check_and_step_repeat_typed`: if `res.pos >= 0`, `dist` and `(res.r1, res.r2, res.r3)` follow RFC 8878 Section 3.1.1.5 for `ll > 0` and `ll == 0`, `res.r1, res.r2, res.r3 >= 1`, `ll + ml + (rem_lits - ll) <= rem_blk <= min(win, 131072)` (invariant `0 <= rem_lits' <= rem_blk' <= min(win, 131072)`), output matches `src[0..res.pos)`; if `res.pos < 0`, `res.pos = -1` AND `(res.r1, res.r2, res.r3) = (r1, r2, r3)`.
   - `extracted_zstd_resolve_dist_nonpos_zero`: `off_val <= 0 -> zstd_resolve_dist_typed ll off_val r1 r2 r3 = 0`.
   - `extracted_bad_tokens_rejected`: `dist = 0` with `ml > 0` (sentinel `dist = 0, ml = 0` stays valid), `dist > pos`, `dist > max-win`, `ml > n - pos`, `ml < 0`, `off-val <= 0`, `ll == 0, off-val == 3, r1 == 1`, `win = 1024, rem-blk = 1024, rem-lits = 1, ll = 1, ml = 1024` (1 byte over `min(win, 131072)`), a single-byte RLE-period mismatch, LZ4 `< 5` final literals / `< 12` last match start.
-- **15-Mutant Constructive Refutation Gate ([`bench/verify/codec/test-codec-mutants.aln`](../../../bench/verify/codec/test-codec-mutants.aln)):** each mutant is patched into a scratch `lib/codec_emit.aln`, **re-extracted through `./build/alien-lean`** (single root), and must BOTH break its control theorem (`rc != 0`) AND pass a constructive Lean 4.36.0 refutation witness (`Refute.lean`, `rc == 0`; no equivalent mutants). 14 `_typed` theorem-killed mutants:
+- **15-Mutant Constructive Refutation Gate ([`bench/verify/codec/test-codec-mutants.aln`](../../../bench/verify/codec/test-codec-mutants.aln)):** each mutant is patched into a scratch `lib/algorithms_mods/codec_emit.aln`, **re-extracted through `./build/alien-lean`** (single root), and must BOTH break its control theorem (`rc != 0`) AND pass a constructive Lean 4.36.0 refutation witness (`Refute.lean`, `rc == 0`; no equivalent mutants). 14 `_typed` theorem-killed mutants:
   - `M1`/`M2`/`M3` (`check-match-meta`): `(>= dist 1)` -> `(>= dist 0)`, `(<= dist pos)` -> `(<= dist (+ pos 1))`, `(<= dist max-win)` -> `(<= dist (+ max-win 1))`. `M5` (`checked-plan-valid?`): `(= (* n-toks 3) plen)` -> `(<= (* n-toks 3) plen)`. `M6` (`bytes-match-at?`): `(<= rem 1)` instead of `(<= rem 0)`.
   - `M7` (`validate-plan-loop`): non-final `(0, 0, 0)` tokens via `(<= (+ idx 1) n-toks)` instead of `(= (+ idx 1) n-toks)`. `M8`/`M9` (`lz4-plan-valid?`): `last-ll >= 5` -> `last-ll >= 4`; `last-ll + prev-ml >= 12` -> `>= 11`. `M10` (`lz4-write-seq`): offset bytes `(hi, lo)`.
   - `M11` (`lz4-write-ext`): continuation `254` instead of `255` when `rem >= 255`, killed by `lz4_wire_roundtrip_exact` at `rem = 255` (never masked by zero-filled preallocation; terminating-zero overwrite proved by `extracted_lz4_write_ext_255_nonzero`).
@@ -283,4 +283,4 @@ Each gate runs and reports separately:
 ### 6.3 Implementation Wave Plan
 
 - **Wave 1 (Design & Unanimous Approval):** unanimous 3-way review (`0C/0H/0M`), land `docs/designs/compiler/alien-vec-tails-alias-design.md`. **Wave 2 (Pillar 1 + Pillar 2 Compiler Implementation):** `src/xa_air_opt_vec_alias.aln` + hooks (`xa_air_opt_loop_vec.aln`, `xa_air_opt_loop_slp.aln`, `xa_air_opt_r6.aln`, `xa_air_opt_loop.aln`, `xa_air_opt_pwf.aln`, `xa_be_a64_api_a.aln`, `xa_be_a64_api_b.aln`); Gates 1-7 + `make check-perf-guard`.
-- **Wave 3 (Pillar 3 Checked Emitter + Lean 4.36.0 Proofs):** `lib/codec_emit.aln` + `bench/verify/codec/` (Sections 5.2-5.3); Gate 8. **Wave 4 (Ablated Benchmarks, 3-LLM Adversarial Code Audit & Landing):** Section 6.2 benchmarks and size audit, 3-LLM code audit (`0C/0H/0M`), Gates 1-9, [`src/`](../../../src/) push-lock, land on `origin/main`.
+- **Wave 3 (Pillar 3 Checked Emitter + Lean 4.36.0 Proofs):** `lib/algorithms_mods/codec_emit.aln` + `bench/verify/codec/` (Sections 5.2-5.3); Gate 8. **Wave 4 (Ablated Benchmarks, 3-LLM Adversarial Code Audit & Landing):** Section 6.2 benchmarks and size audit, 3-LLM code audit (`0C/0H/0M`), Gates 1-9, [`src/`](../../../src/) push-lock, land on `origin/main`.

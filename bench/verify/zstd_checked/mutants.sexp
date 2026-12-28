@@ -1,6 +1,6 @@
 (suite
   (name "zstd_checked")
-  (source "lib/zstd_checked.aln")
+  (source "lib/checked_mods/zstd_checked.aln")
   (roots-file "bench/verify/zstd_checked/zstd_roots.txt")
   (roots-module "ZstdCheckedExtracted")
   (extracted-mod "ZstdCheckedExtracted")

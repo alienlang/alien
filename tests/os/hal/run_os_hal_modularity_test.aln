@@ -979,7 +979,7 @@
                     (not (funcall owned "lib/str.aln"))
                     (not (funcall owned "lib/os/sys.aln"))))
                 (ck "crypto path inventory" (and (ga/crypto-owned-path-p "lib/acr_tls_msg.aln")
-                                                    (ga/crypto-owned-path-p "lib/x509.aln")
+                                                    (ga/crypto-owned-path-p "lib/pki_mods/x509.aln")
                                                     (ga/crypto-owned-path-p "bench/verify/crypto/X.lean")
                                                     (not (ga/audit-any ga/crypto-owned-path-p
                                       (list "lib/os/hal_mods/hal_core.aln" "lib/os/net_proto_mods/net_tls_access.aln"

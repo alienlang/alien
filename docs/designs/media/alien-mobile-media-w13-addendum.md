@@ -140,7 +140,7 @@ Symbolized `perf record` (`-g -O2`, 1080p synthetic fixtures, `alien-media-bench
   - Example: 12MP (`4000x3000`) 4:2:0 has `282,000` padded blocks (`37,224,048 B` = `~35.5 MiB`) + `~1.30 MiB` strip scratch = `~36.8 MiB <= 64 MiB` (admitted when `max-working-bytes >= 40 MiB`, rejected before allocation at default `16 MiB`). Thumbnails do not have this limit, see 4.1.
 - **Serial strips:** renders ROI `[x0, x1) x [y0, y1)` **one MCU row at a time** (one reused `tile-jpeg-scratch-bytes(iw, max-v)` strip buffer), with `+-1` chroma block-row halo and global coordinates; scan + render work charged to `TileLimits.max-work`.
 
-### 5.2 WebP Region Decode (`VP8 ` & `VP8L`) (`lib/media_mods/media_tile.aln`, `lib/media_tile_geom.aln`)
+### 5.2 WebP Region Decode (`VP8 ` & `VP8L`) (`lib/media_mods/media_tile.aln`, `lib/media_mods/media_tile_geom.aln`)
 
 - **`VP8 ` prefix region:** exclusive frontier `tile-vp8-mb-end(h, y1) = min(mb_h, (y1 + 22) / 16)` covering the luma 6-tap filter and fancy 4:2:0 vertical chroma taps (`y1 = 9 -> 1`, `y1 = 10 -> 2`), tied to raster reconstruction (`0 .. mb_end - 1` unfiltered) -> raster loop filter (`0 .. mb_end - 1`) -> crop YUV->RGBA (`[y0, y1) x [x0, x1)`).
   - **Ledger (`tile-vp8-work-ok?`):** `mb_w * mb_end * 388` (prefix Y/U/V + `lf-meta`) + row-width state (`p0-bytes = 88 + 192*mb_w`, `2*mb_w`, `3728 B`, `208*mb_w` upsample scratch -> `408 * mb_w + 65536`): `mb_w * (mb_end * 388 + 408) + 65536 <= max-working-bytes` (division form).
@@ -151,7 +151,7 @@ Symbolized `perf record` (`-g -O2`, 1080p synthetic fixtures, `alien-media-bench
 
 ### 5.3 Lean 4 Proofs P20..P21 (`bench/verify/media/MediaProofs.lean`)
 
-All `9` theorems cover `lib/image_mods/jpeg_thumb_geom.aln` and `lib/media_tile_geom.aln`, guarding production call sites (`jpeg-decode-scaled` in `lib/image_mods/jpeg.aln`; `media-decode-thumbnail`, `media-decode-region` in `lib/media_mods/media_tile.aln`), extracted into `bench/verify/media/MediaExtracted.lean`, pinned in `MediaContract.txt`, audited by `check-media-extraction.aln` (`73 -> 82`, `0 sorry`, `0 axiom`):
+All `9` theorems cover `lib/image_mods/jpeg_thumb_geom.aln` and `lib/media_mods/media_tile_geom.aln`, guarding production call sites (`jpeg-decode-scaled` in `lib/image_mods/jpeg.aln`; `media-decode-thumbnail`, `media-decode-region` in `lib/media_mods/media_tile.aln`), extracted into `bench/verify/media/MediaExtracted.lean`, pinned in `MediaContract.txt`, audited by `check-media-extraction.aln` (`73 -> 82`, `0 sorry`, `0 axiom`):
 
 1. `p20_scale_valid`: `jpeg-scale-ok?(s) = true -> s = 1 \/ s = 2 \/ s = 4 \/ s = 8`.
 2. `p20_scaled_dim_bounds`: `aIn61`, `1 <= dim <= 65535`, `jpeg-scale-ok?(s) -> 1 <= jpeg-scaled-dim(dim, s) <= dim /\ jpeg-scaled-dim(dim, 1) = dim` (intermediate non-wrap proved).

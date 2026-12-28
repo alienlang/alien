@@ -1,6 +1,6 @@
 (suite
   (name "tls13_checked")
-  (source "lib/tls13_checked.aln")
+  (source "lib/checked_mods/tls13_checked.aln")
   (roots-file "bench/verify/tls13_checked/tls13_roots.txt")
   (roots-module "Tls13CheckedExtracted")
   (extracted-mod "Tls13CheckedExtracted")

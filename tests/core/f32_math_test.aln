@@ -5,7 +5,7 @@
 ;;; Payne-Hanek huge trig inputs, all 16 expm1f / powf fast-path + exact-tie / log1pf / hypotf
 ;;; audit counterexamples, 41 hunted TMD points, and MPFR 4.1.0 golden 64-bit checksums over
 ;;; 10,240 sweep evaluations), plus !f32-vec batch parity and special/empty/mismatched-length cases.
-;;; The runner also calls trig-table-main with lib/f32_math.aln itself (--file-arg), which keeps this
+;;; The runner also calls trig-table-main with lib/algorithms_mods/f32_math.aln itself (--file-arg), which keeps this
 ;;; suite pure while checking the private sin/cos coefficient table word for word against the
 ;;; polynomials that tanf uses.
 
@@ -756,7 +756,7 @@
 
 ;; Check all ten sincos-coeff-tab words directly against sin-poly and cos-poly, plus their exact bits.
 ;; Input pins can't see a low table bit that no sampled rounding depends on, so the runner hands this
-;; pure suite lib/f32_math.aln through --file-arg and the check parses the real private macros. The
+;; pure suite lib/algorithms_mods/f32_math.aln through --file-arg and the check parses the real private macros. The
 ;; exact literals also catch the table and both polynomials drifting together. cos-poly carries 1.0
 ;; and 0.5 ahead of its five table coefficients, so its word count is seven rather than five. The
 ;; macro must also keep its strict pack-words shape, because matching numbers that then pass through

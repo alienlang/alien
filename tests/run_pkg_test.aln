@@ -5348,7 +5348,7 @@
       (rat run-pure-wasm32-compact "math_pure_trig_quadrant" "tests/core/math_pure_trig_quadrant_test.aln")
       (ra run-modes "f32_math --strict-types --caps none" "tests/core/f32_math_test.aln" strict "F32_MATH_OK 118283699 ALL_TESTS_PASSED" all)
       (ra run-modes-call "f32_math sin/cos table words vs sin-poly/cos-poly --strict-types --caps none" "tests/core/f32_math_test.aln" strict
-        "trig-table-main" ("--file-arg" "lib/f32_math.aln") "F32_MATH_TABLE_OK 10/10 ALL_TESTS_PASSED" all)
+        "trig-table-main" ("--file-arg" "lib/algorithms_mods/f32_math.aln") "F32_MATH_TABLE_OK 10/10 ALL_TESTS_PASSED" all)
       (ra run-opt-fallback-check "f32_math -O2 --fail-on-opt-fallback" "tests/core/f32_math_test.aln" nil)
       (rat run-pure-a64 "f32_math" "tests/core/f32_math_test.aln") (rat run-pure-wasm32 "f32_math" "tests/core/f32_math_test.aln")
       (r run-marker-check "vlm_sm90a_ptxas Gate S (CUDA 12.8/13.0 suffix-aware PTXAS)"

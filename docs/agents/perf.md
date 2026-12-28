@@ -62,14 +62,14 @@ build/alien --lib-dir lib --file <entry.aln> -O2 --check-only \
 
 Before writing custom hot parsers, hash tables, or math loops, reuse Alien's verified cross-target building blocks:
 
-- **SIMD16 SwissTable Probing:** [`lib/swiss_map.aln`](../../lib/swiss_map.aln) and inline `u8-vec-eq16-mask` / `u8-vec-msb16-mask` across x86-64, AArch64 NEON, and Wasm32 SIMD128.
-- **Correctly Rounded Pure `f32` Math:** [`lib/f32_math.aln`](../../lib/f32_math.aln) and inline `f64->f32-bits` / `f32-bits->f64` bit casts.
+- **SIMD16 SwissTable Probing:** [`lib/algorithms_mods/swiss_map.aln`](../../lib/algorithms_mods/swiss_map.aln) and inline `u8-vec-eq16-mask` / `u8-vec-msb16-mask` across x86-64, AArch64 NEON, and Wasm32 SIMD128.
+- **Correctly Rounded Pure `f32` Math:** [`lib/algorithms_mods/f32_math.aln`](../../lib/algorithms_mods/f32_math.aln) and inline `f64->f32-bits` / `f32-bits->f64` bit casts.
 - **54 Lean-Verified Checked Wire, Network Packet, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O,
   PCAP/PCAPNG, RTP/RTCP, Media, Archive, Compression, Audio, Font, Database, Columnar & Document Codecs:**
-  `lib/{asn1,quic,tls13,jwt,pem,x509,cose,ssh,zstd,bzip2,tiff,pgwire}_checked.aln`, `lib/checked_net_mods/{hpack,dns,ws,http2,proto,http1,uri,multipart,pcap,net_pkt,rtp_rtcp,mqtt,resp}_checked.aln`, `lib/checked_media_mods/{png,gif,wav,bmp,webp,flac,jpeg,ttf,ogg,mp4,ebml}_checked.aln`, `lib/checked_mods/{wasm,cbor,msgpack,elf,pe,macho,tar,zip,gzip,lz4,xz,snappy,sqlite,brotli,parquet,pdf,arrow_ipc}_checked.aln`
+  `lib/{asn1,pem}_checked.aln`, `lib/checked_net_mods/{hpack,dns,ws,http2,proto,http1,uri,multipart,pcap,net_pkt,rtp_rtcp,mqtt,resp}_checked.aln`, `lib/checked_media_mods/{png,gif,wav,bmp,webp,flac,jpeg,ttf,ogg,mp4,ebml}_checked.aln`, `lib/checked_mods/{wasm,cbor,msgpack,elf,pe,macho,tar,zip,gzip,lz4,xz,snappy,sqlite,brotli,parquet,pdf,arrow_ipc,quic,tls13,jwt,x509,cose,ssh,zstd,bzip2,tiff,pgwire}_checked.aln`
   and [`lib/checked_mods/mysql_checked.aln`](../../lib/checked_mods/mysql_checked.aln)
   plus any newly landed `lib/**/*_checked.aln` (preferring allocation-free APIs such as `-into` where provided
-  at untrusted boundaries), plus [`lib/codec_emit.aln`](../../lib/codec_emit.aln) (`make verify-codec`) for
+  at untrusted boundaries), plus [`lib/algorithms_mods/codec_emit.aln`](../../lib/algorithms_mods/codec_emit.aln) (`make verify-codec`) for
   checked span helpers and heuristic-vs-checked-emitter splits.
 - **Zero-GC Core Idioms:** Mark module-private helpers `def-` (closed-world unboxed `f64` calls, inter-procedural BCE, DCE), use affine `!T` unique containers (`!vec`, `!map`, `!i64-vec`, `!f64-vec`) for in-place FBIP updates, `(with-arena ...)` for short-lived parse/transform allocations, zero-alloc `slice`/`bytes-*`/`string-eq-at`, and pure `par-let`/`pmap-vec`/`pfold` for multicore scaling.
 - **General-Purpose Passes & Cross-Target Parity:** Always land general-purpose IR/AIR/RA/BCE/LICM/SIMD optimizations rather than benchmark-specific hacks, and mirror new general-purpose backend lowerings across `x86-64`, `AArch64 NEON`, and `Wasm32 SIMD128`.

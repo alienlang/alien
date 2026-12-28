@@ -1265,12 +1265,12 @@ the approved recovery process.
     disjointness & contiguity/channel-scaling bounds, and P24-P25 WebP RIFF/VP8X chunk-stepping/canvas/ANMF
     bounds and VP8L dimensions/subsampling/palette/tile/color-cache/Huffman bounds directly over
     `alien-lean`-extracted [`lib/image_mods/png_geom.aln`](../lib/image_mods/png_geom.aln),
-    [`lib/media_geom.aln`](../lib/media_geom.aln), [`lib/image_mods/jpeg_enc_geom.aln`](../lib/image_mods/jpeg_enc_geom.aln),
-    [`lib/media_exif_geom.aln`](../lib/media_exif_geom.aln),
+    [`lib/media_mods/media_geom.aln`](../lib/media_mods/media_geom.aln), [`lib/image_mods/jpeg_enc_geom.aln`](../lib/image_mods/jpeg_enc_geom.aln),
+    [`lib/media_mods/media_exif_geom.aln`](../lib/media_mods/media_exif_geom.aln),
     [`lib/webp_mods/webp_vp8_enc_geom.aln`](../lib/webp_mods/webp_vp8_enc_geom.aln),
     [`lib/webp_mods/webp_anim_enc_geom.aln`](../lib/webp_mods/webp_anim_enc_geom.aln),
-    [`lib/media_meta_geom.aln`](../lib/media_meta_geom.aln),
-    [`lib/media_tile_geom.aln`](../lib/media_tile_geom.aln),
+    [`lib/media_mods/media_meta_geom.aln`](../lib/media_mods/media_meta_geom.aln),
+    [`lib/media_mods/media_tile_geom.aln`](../lib/media_mods/media_tile_geom.aln),
     [`lib/image_mods/jpeg_thumb_geom.aln`](../lib/image_mods/jpeg_thumb_geom.aln), [`lib/image_mods/gif_geom.aln`](../lib/image_mods/gif_geom.aln),
     [`lib/image_mods/bmp_geom.aln`](../lib/image_mods/bmp_geom.aln), [`lib/webp_mods/webp_riff_geom.aln`](../lib/webp_mods/webp_riff_geom.aln), and
     [`lib/webp_mods/webp_lossless_geom.aln`](../lib/webp_mods/webp_lossless_geom.aln), imports `AlienPrelude.lean` + frozen
@@ -1718,7 +1718,7 @@ the approved recovery process.
   - **Total Theorems:** 51
   - **Make Target / Notes:** `make verify-codec` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 22 roots from
-    [`lib/codec_emit.aln`](../lib/codec_emit.aln) via
+    [`lib/algorithms_mods/codec_emit.aln`](../lib/algorithms_mods/codec_emit.aln) via
     [`check-lean-extraction.aln --suite codec`](../bench/verify/check-lean-extraction.aln), Init-only Lean 4.36.0
     proofs covering exact LZ4 block wire-byte round-trip (`lz4_wire_roundtrip_exact`), standalone
     multi-token exact size & 67,107,129-byte bound (`extracted_lz4_size_exact_and_bounded`), periodic
@@ -1892,7 +1892,7 @@ the approved recovery process.
   - **Total Theorems:** 50
   - **Make Target / Notes:** `make verify-f32-math` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 12 production Ziv roots from
-    [`lib/f32_math.aln`](../lib/f32_math.aln) via
+    [`lib/algorithms_mods/f32_math.aln`](../lib/algorithms_mods/f32_math.aln) via
     [`check-lean-extraction.aln --suite f32-math`](../bench/verify/check-lean-extraction.aln), Init-only
     Lean 4.36.0 proofs covering 3-binade Ziv midpoint soundness including lower-binade ULP halving
     (`ziv_rounding_soundness_across_binades`, `ziv_scalar_bits_select_refines_rne`,
@@ -1907,7 +1907,7 @@ the approved recovery process.
   - **Total Theorems:** 89
   - **Make Target / Notes:** `make verify-swiss-map` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 29 single-source production
-    roots from [`lib/swiss_map.aln`](../lib/swiss_map.aln) via
+    roots from [`lib/algorithms_mods/swiss_map.aln`](../lib/algorithms_mods/swiss_map.aln) via
     [`check-lean-extraction.aln --suite swiss-map`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs covering 61-bit SplitMix61 hash bijectivity (`swiss_hash_bijective`), exact sentinel tag
     pinning (`ctrl_sentinels_pinned`), control-byte partition and MSB availability
@@ -2063,7 +2063,7 @@ the approved recovery process.
   - **Total Theorems:** 95
   - **Make Target / Notes:** `make verify-quic-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 55 production roots from
-    [`lib/quic_checked.aln`](../lib/quic_checked.aln) via
+    [`lib/checked_mods/quic_checked.aln`](../lib/checked_mods/quic_checked.aln) via
     [`check-lean-extraction.aln --suite quic-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (41 public / 84 total in `QuicCheckedProof.lean` plus 5 `*_spec` and 6 `*_aval_bridge` theorems in
     `QuicCheckedExtracted.lean`) covering 62-bit two-limb arithmetic validity, comparison, overflow-checked
@@ -2109,7 +2109,7 @@ the approved recovery process.
   - **Total Theorems:** 144
   - **Make Target / Notes:** `make verify-tls13-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 71 production roots from
-    [`lib/tls13_checked.aln`](../lib/tls13_checked.aln) reusing `codec_emit/check-lit-span` via
+    [`lib/checked_mods/tls13_checked.aln`](../lib/checked_mods/tls13_checked.aln) reusing `codec_emit/check-lit-span` via
     [`check-lean-extraction.aln --suite tls13-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (52 public / 126 total in `Tls13CheckedProof.lean` plus 13 `*_spec` and 5 `*_aval_bridge` theorems in
     `Tls13CheckedExtracted.lean`) covering record/handshake/hostname/HRR-random predicate exactness
@@ -2300,7 +2300,7 @@ the approved recovery process.
   - **Total Theorems:** 114
   - **Make Target / Notes:** `make verify-jwt-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 65 production roots from
-    [`lib/jwt_checked.aln`](../lib/jwt_checked.aln) via
+    [`lib/checked_mods/jwt_checked.aln`](../lib/checked_mods/jwt_checked.aln) via
     [`check-lean-extraction.aln --suite jwt-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (37 public / 100 total in `JwtCheckedProof.lean` plus 10 extracted `*_spec` and 4 `*_aval_bridge` theorems in
     `JwtCheckedExtracted.lean`) covering RFC 4648 Section 5 strict unpadded Base64URL bijection,
@@ -2457,7 +2457,7 @@ the approved recovery process.
   - **Total Theorems:** 90
   - **Make Target / Notes:** `make verify-x509-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 125 production roots from
-    [`lib/x509_checked.aln`](../lib/x509_checked.aln) via
+    [`lib/checked_mods/x509_checked.aln`](../lib/checked_mods/x509_checked.aln) via
     [`check-lean-extraction.aln --suite x509-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (22 public / 55 total in `X509CheckedProof.lean` plus 16 extracted `*_spec` and 19 `*_aval_bridge` theorems in
     `X509CheckedExtracted.lean`). **Universal theorems:** metadata init/clearing, `flags` `0..7` bounds, DER
@@ -2508,7 +2508,7 @@ the approved recovery process.
   - **Total Theorems:** 47
   - **Make Target / Notes:** `make verify-cose-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 107 production roots from
-    [`lib/cose_checked.aln`](../lib/cose_checked.aln) via
+    [`lib/checked_mods/cose_checked.aln`](../lib/checked_mods/cose_checked.aln) via
     [`check-lean-extraction.aln --suite cose-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (30 public / 36 total in `CoseCheckedProof.lean` plus 10 extracted `*_spec` and 1 `*_aval_bridge` theorems in
     `CoseCheckedExtracted.lean`). **Universal theorems:** stale-slot metadata clearing, strict `flags`
@@ -2596,7 +2596,7 @@ the approved recovery process.
   - **Total Theorems:** 67
   - **Make Target / Notes:** `make verify-ssh-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 103 production roots from
-    [`lib/ssh_checked.aln`](../lib/ssh_checked.aln) via
+    [`lib/checked_mods/ssh_checked.aln`](../lib/checked_mods/ssh_checked.aln) via
     [`check-lean-extraction.aln --suite ssh-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (33 public / 46 total in `SshCheckedProof.lean` plus 6 `*_spec` and 15 `*_aval_bridge` theorems in
     `SshCheckedExtracted.lean`). **Universal theorems:** `flags`/block-size/MAC-length bounds, 61-bit
@@ -3112,7 +3112,7 @@ the approved recovery process.
   - **Total Theorems:** 74
   - **Make Target / Notes:** `make verify-zstd-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 46 typed production roots from
-    [`lib/zstd_checked.aln`](../lib/zstd_checked.aln) via
+    [`lib/checked_mods/zstd_checked.aln`](../lib/checked_mods/zstd_checked.aln) via
     [`check-lean-extraction.aln --suite zstd-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (22 public / 66 total in `ZstdCheckedProof.lean` with `0` `AValModel` references and
     `0 eval*_eq`, plus 3 `*_aval_bridge` theorems and 5 recursive-loop `*_spec` theorems
@@ -3332,7 +3332,7 @@ the approved recovery process.
   - **Total Theorems:** 66
   - **Make Target / Notes:** `make verify-bzip2-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 42 typed production roots from
-    [`lib/bzip2_checked.aln`](../lib/bzip2_checked.aln) via
+    [`lib/checked_mods/bzip2_checked.aln`](../lib/checked_mods/bzip2_checked.aln) via
     [`check-lean-extraction.aln --suite bzip2-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (24 public / 51 total in `Bzip2CheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus 6 `*_aval_bridge` theorems and 9 `*_spec` termination theorems
@@ -4066,7 +4066,7 @@ the approved recovery process.
   - **Public Theorems:** 52
   - **Total Theorems:** 140
   - **Make Target / Notes:** `make verify-tiff-checked` checks the 46th checked codec,
-    [`lib/tiff_checked.aln`](../lib/tiff_checked.aln), with Lean 4.36.0. The 74 typed roots are
+    [`lib/checked_mods/tiff_checked.aln`](../lib/checked_mods/tiff_checked.aln), with Lean 4.36.0. The 74 typed roots are
     re-extracted byte for byte. The generated file has nine `*_spec` fuel-bound lemmas and nine
     representation bridges. The companion proves 30 universal guard and step properties and four
     concrete end-to-end witnesses, including a grayscale encoder round trip. The mutation gate targets
@@ -4094,7 +4094,7 @@ the approved recovery process.
   - **Public Theorems:** 90
   - **Total Theorems:** 99
   - **Make Target / Notes:** `make verify-pgwire-checked` checks the following admission and encoding contracts.
-  - Use [`lib/pgwire_checked.aln`](../lib/pgwire_checked.aln) at a message boundary. Pass a byte vector,
+  - Use [`lib/checked_mods/pgwire_checked.aln`](../lib/checked_mods/pgwire_checked.aln) at a message boundary. Pass a byte vector,
     offset, span length, flags, maximum bytes, messages and fields to `pgwire-validate`. For a single
     message set the message cap to one. Append an eight-word `pgwire-meta-new` buffer for
     `pgwire-validate-into` and reuse its result. Only `rc = 0` accepts the stream. The registers are

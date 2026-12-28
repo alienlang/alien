@@ -209,7 +209,7 @@
              (alloc-b (if (fx>= ai 0) (vm/parse-uint-token gc-err (fx+ ai 12)) -1))
              (m4dir (sh/path-join dir "m4"))
              (_ (sh/mkdir-p m4dir))
-             (orig (sh/read-file-or "lib/codec_emit.aln" "")))
+             (orig (sh/read-file-or "lib/algorithms_mods/codec_emit.aln" "")))
         (if (not (and (fx>= (s/index-of o1 "RUNTIME_GATE_OK") 0) (fx>= (s/index-of o2 "RUNTIME_GATE_OK") 0)
                       (fx> alloc-b 0) (fx<= alloc-b 134217728)))
           (error (cat "Gate 8a runtime/GC harness failed: alloc=" (str alloc-b) " gc=" gc-err))
@@ -240,7 +240,7 @@
       (progn (print-err (cat "[FAIL] codec mutants: " err)) 2)
       (let* ((_ (run-runtime-gates (sh/abs-path "build/alien") (vm/RunOpts-json-out opts)))
              (suite (vm/make-MutantSuite
-                      "codec_emit" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/codec_emit.aln"
+                      "codec_emit" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/algorithms_mods/codec_emit.aln"
                       nil "bench/verify/codec/codec_roots.txt" "CodecEmitExtracted" ""
                       "MutantExtracted" "" (lean-wire-prefix)
                       (list "--no-macro-cache") (list "--import-prelude" "--typed")

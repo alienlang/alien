@@ -977,7 +977,7 @@
   (let* ((f1 (chk (and (fx= (pgt/review-tier-for-path "src/air/rt/xa_air_rt_w1_data_hmac.aln") 3)
                        (fx= (pgt/review-tier-for-path "src/air/rt/xa_air_rt_w1_data_modexp.aln") 3)
                        (fx= (pgt/review-tier-for-path "src/air/rt/xa_air_rt_w1_data_blake2b.aln") 3)
-                       (fx= (pgt/review-tier-for-path "lib/jwt_checked.aln") 3)
+                       (fx= (pgt/review-tier-for-path "lib/checked_mods/jwt_checked.aln") 3)
                        (fx= (pgt/review-tier-for-path "lib/web/webhook_core.aln") 3)
                        (fx= (pgt/review-tier-for-path "bench/verify/os/net/OsNetTlsNativeSafety.lean") 3)
                        (fx= (pgt/review-tier-for-path "bench/verify/os/OsKeystoreSafety.lean") 3)

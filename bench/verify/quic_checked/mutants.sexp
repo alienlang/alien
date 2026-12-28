@@ -1,6 +1,6 @@
 (suite
   (name "quic_checked")
-  (source "lib/quic_checked.aln")
+  (source "lib/checked_mods/quic_checked.aln")
   (roots-file "bench/verify/quic_checked/quic_roots.txt")
   (roots-module "QuicCheckedExtracted")
   (extracted-mod "QuicCheckedExtracted")
