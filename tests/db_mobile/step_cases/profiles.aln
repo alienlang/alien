@@ -1,6 +1,7 @@
 ;;; FFI slot and core, local, search and full step profile cases.
 
 (module step_cases.profiles
+  (import result :as res)
   (import db_mobile.proto :as pr)
   (import db_mobile.segment :as sg)
   (import db_mobile.engine :as en)
@@ -11,8 +12,9 @@
   (import db_mobile.step_full :as fstep)
   (import step_cases.fixtures :as fx)
   (import step_cases.wire :as wire)
-  (export test-ffi-slot test-core-crud-query-live test-profile-gates-and-poison test-search-profile test-full-profile test-local-profile
-          test-core-write-item-guards test-vector-step-clears-meta)
+  (export test-ffi-slot test-core-crud-query-live test-profile-gates-and-poison test-search-profile
+          test-full-profile test-local-profile test-core-write-item-guards
+          test-vector-step-clears-meta test-vector-reply-bytes)
   ;; Read the status or required size from an FFI read.
   (def- read-code ((tab (sl/FfiSlotTable i64)) (h int) (cap int)) -> i64 (car (sl/ffi-table-check-read tab h cap)))
   ;; Read the execution status without inspecting the payload.
@@ -349,6 +351,47 @@
            (cleared "fast vector search clears step metadata" (vec-search v 5 nul nul) (sc/STATUS-OK))
            (cleared "filtered vector search clears step metadata" (vec-search v 5 (wire/one-int 10) nul) (sc/STATUS-OK))
            (cleared "refused vector search clears step metadata" (vec-search-sid 3 v 5 nul nul) (sc/STATUS-INDEX-UNAVAILABLE)))))
+
+  ;; One [pk, score] element of an expected vector search reply.
+  (def- hit ((pk i64) (score f64)) -> pr/Mv (pr/MvList (vec (pr/MvInt pk) (pr/MvReal score))))
+
+  ;; Unwrap a protocol result, failing the test on an error.
+  (def- (proto-ok a) ((r (res/Result a pr/ProtoErr))) -> a
+    (match r ((res/Ok v) v) ((res/Err _) (error "vector reply codec failed"))))
+
+  ;; The raw and decoded forms of a search must both answer the generic encoding of these hits.
+  (def- check-reply ((label str) (st fstep/FullState) (req wire/Request) (hits (vec pr/Mv))) -> bool
+    (let* ((want (proto-ok (pr/admr-encode (sc/STATUS-OK) (pr/MvList (vec (pr/MvList hits))))))
+           (raw (fx/encode req)) (msg (proto-ok (pr/admq-decode raw (pr/ADMP-MAX-HEAP-BYTES))))
+           (by-raw (fstep/fullstepout-resp (fstep/full-step-raw st raw)))
+           (by-msg (fstep/fullstepout-resp (fstep/full-step-msg st msg))))
+      (and (fx/chk (cat label " raw") (equal by-raw want))
+           (fx/chk (cat label " msg") (equal by-msg want)))))
+
+  ;; Exact plain, filtered and hybrid replies: hit order, PKs below 0 and over 32 bits, score bits.
+  ;; Plain scores are negated products of two f32 lanes. Hybrid scores sum 1 / (60 + rank).
+  (def test-vector-reply-bytes () -> bool
+    (let* ((big 5000000007) (nul (pr/MvNull))
+           (created (fx/f-call (fx/full-state)
+                      (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltV001" 45)))
+           (rows (vec (wire/note-insert 40 "a" 1) (wire/note-insert -7 "b" 2)
+                      (wire/note-insert big "c" 3)))
+           (lane (lambda ((x f64)) -> pr/Mv (wire/vector4 x 0.0 0.0 0.0)))
+           (ready (fx/run-steps fx/f-call (car created) (wire/write rows)
+                    (list (wire/persisted 1) (wire/maintain (list 20 2 1 4 4194304 1))
+                          (wire/put-vector 2 40 (lane -1.4142135381698608) 1)
+                          (wire/put-vector 2 -7 (lane 1.7320507764816284) 1)
+                          (wire/put-vector 2 big (lane 0.3333333432674408) 1))))
+           (st (car ready)) (q (lane 1.4142135381698608))
+           (allow (sc/i64-list-to-mv (list big -7))) (keys (sc/i64-list-to-mv (list 40 -7)))
+           (hit1 (hit -7 -2.4494896568979385)) (hit2 (hit big -0.4714045267722362)))
+      (and (fx/check-ok "vector reply setup" (cdr ready))
+           (check-reply "plain reply" st (vec-search q 3 nul nul)
+             (vec hit1 hit2 (hit 40 1.9999999315429164)))
+           (check-reply "filtered reply" st (vec-search q 3 allow nul) (vec hit1 hit2))
+           (check-reply "hybrid reply" st (vec-search q 3 nul keys)
+             (vec (hit -7 0.03252247488101534) (hit 40 0.032266458495966696)
+                  (hit big 0.016129032258064516))))))
 
   ;; Test 8: local-only profile CRUD, checkpoint, reopen, and fail-closed synced-schema/opcode isolation (H1/M1).
   (def test-local-profile () -> bool

@@ -108,32 +108,27 @@
   (def- pks-to-map ((pks (list i64)) (acc (map i64 bool))) -> (map i64 bool)
     (if (null pks) acc (pks-to-map (cdr pks) (put acc (car pks) t))))
 
-  ;; Encode VecHit list as [[pk, score], ...].
-  (def- vec-hits-mv-loop ((hs (list vc/VecHit)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+  ;; Append each hit as the list [pk, score]: the bytes 7 2 0 0 0 3, the pk, the byte 4 and the score.
+  (def- push-vec-hits! ((sb !strbuf) (hs (list vc/VecHit))) -> !strbuf
     (if (null hs)
-      out
-      (let ((h (car hs)))
-        (vec-hits-mv-loop (cdr hs) (fx+ i 1)
-                          (vec-set out i (pr/MvList (vec (pr/MvInt (vc/vechit-pk h))
-                                                       (pr/MvReal (vc/vechit-score h)))))))))
+      sb
+      (let* ((h (car hs))
+             ((s1 !strbuf) (strbuf-push-u64! (strbuf-push-u16! (strbuf-push-u32! sb 519) 768) (vc/vechit-pk h))))
+        (push-vec-hits! (strbuf-push-f64! (strbuf-push-byte! s1 4) (vc/vechit-score h)) (cdr hs)))))
 
-  ;; Drop pk from every vector sidecar belonging to table tid (100% tail-recursive).
-  (def- drop-pk-for-tid ((sids (list i64)) (tid i64) (pk i64) (vtids (map i64 i64))
-                         (vecs (map i64 vc/VecSidecar))) -> (map i64 vc/VecSidecar)
-    (if (null sids)
-      vecs
-      (let ((sid (car sids)))
-        (if (and (has vtids sid) (fx= (get vtids sid) tid) (has vecs sid))
-          (drop-pk-for-tid (cdr sids) tid pk vtids (put vecs sid (vc/vec-delete (get vecs sid) pk)))
-          (drop-pk-for-tid (cdr sids) tid pk vtids vecs)))))
-
-  ;; Drop vectors whose owning row incarnation ended (delete, upsert, sync-merge; not column-only update).
-  (def- sync-dropped-vecs ((drops (list (pair i64 i64))) (vtids (map i64 i64)) (vecs (map i64 vc/VecSidecar)))
-      -> (map i64 vc/VecSidecar)
-    (if (null drops)
-      vecs
-      (let ((p (car drops)))
-        (sync-dropped-vecs (cdr drops) vtids (drop-pk-for-tid (map-keys vecs) (car p) (cdr p) vtids vecs)))))
+  ;; Drop vectors whose owning row incarnation ended (delete, upsert, sync-merge; not column-only update). For each
+  ;; drop, ks walks sids, the keys of vecs, and the pk leaves every sidecar of its table. Table ids start at 1.
+  (def- sync-dropped-vecs ((ks (list i64)) (drops (list (pair i64 i64))) (sids (list i64)) (vtids (map i64 i64))
+                           (vecs (map i64 vc/VecSidecar))) -> (map i64 vc/VecSidecar)
+    (cond
+      ((null drops) vecs)
+      ((null ks) (sync-dropped-vecs sids (cdr drops) sids vtids vecs))
+      (t
+       (let* ((sid (car ks)) (p (car drops)))
+         (sync-dropped-vecs (cdr ks) drops sids vtids
+                            (if (fx= (get-or vtids sid 0) (car p))
+                              (put vecs sid (vc/vec-delete (get vecs sid) (cdr p)))
+                              vecs))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Vector Maintenance Actions (20..27) & OP-VECTOR-SEARCH
@@ -143,11 +138,21 @@
   (def- vec-err-out ((st FullState) (ve vc/VecErr)) -> FullStepOut
     (fail-out st (sc/status-from-vec (vc/vec-err-code ve)) (vc/vec-err-msg ve)))
 
-  ;; Encode VecHit list as a success FullStepOut.
+  ;; Encode search hits, whose scores are finite, as the OK response [[[pk, score], ...]]: "ADMR", version 1, length,
+  ;; status 0, the list headers 7 1 0 0 0 and 7 nh, the hits and the CRC. Only a readable handle, which is never
+  ;; poisoned, runs a search. The self-call never runs; it keeps one copy of this encoder for all callers.
   (def- vec-hits-ok ((st FullState) (hs (list vc/VecHit))) -> FullStepOut
-    (let* ((nh (len hs))
-           (hmv (if (fx= nh 0) (sc/mv-list-0) (pr/MvList (vec-hits-mv-loop hs 0 (vec-make nh (pr/MvNull)))))))
-      (ok-out st (pr/MvList (vec hmv)))))
+    (let* ((nh (len hs)) (total (fx+ 30 (fx* nh 23))))
+      (cond
+        ((fx< nh 0) (vec-hits-ok st hs))
+        ((fx> nh (pr/ADMP-MAX-LIST-ITEMS))
+         (fail-out st (sc/status-from-proto (pr/ProtoListTooLong)) "admp: message over the size limit"))
+        (t
+         (let* (((s0 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-new total) 5675762753) total))
+                ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u32! s0 263) 1792) nh))
+                ((s2 !strbuf) (push-vec-hits! s1 hs))
+                (crc (let ((body (strbuf-to-str s2))) (bytes-crc32c body 0 (fx- total 4)))))
+           (make-fullstepout st (strbuf-to-str (strbuf-push-u32! s2 crc)) nil))))))
 
   ;; True iff active-structs already contains a non-vector entry with matching `sid`.
   (def- struct-id-non-vec-p ((xs (list sg/StructEntry)) (sid i64)) -> bool
@@ -642,7 +647,8 @@
            (vecs1 (if (or (null drops)
                           (ss/step-undone-p (sstep/searchstepout-resp so) (sstep/searchstepout-poisoned so)))
                     (fullstate-vectors st)
-                    (sync-dropped-vecs drops (fullstate-vec-tids st) (fullstate-vectors st)))))
+                    (let* ((vecs (fullstate-vectors st)) (sids (map-keys vecs)))
+                      (sync-dropped-vecs sids drops sids (fullstate-vec-tids st) vecs)))))
       (make-fullstepout (make-fullstate ss1 vecs1 (fullstate-vec-tids st) (fullstate-inc-seq st)
                                         (fullstate-owner-inc-id st))
                         (sstep/searchstepout-resp so) (sstep/searchstepout-poisoned so))))
