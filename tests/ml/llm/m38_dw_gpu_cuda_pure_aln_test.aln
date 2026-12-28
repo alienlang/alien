@@ -11,6 +11,7 @@
 ;;;      64-slot FFI registry + 8192B g_reg_buf canary, contiguous lease writes, and pending pthread_cancel.
 
 (import sh :as sh)
+(import str :as sx)
 (import ml.cabi_harness :only (host-target))
 (import dw_gpu_engine_ptx_all :as pa)
 (import ml_llm_test_helpers :only (has?))
@@ -114,69 +115,51 @@
       (check! (cat "expected 76 kernel-arch builds, got " (str tot)) (fx= tot 76))
       0)))
 
-;; Mock CUDA Driver + h100_cu_driver shim with exact fault-injection, arch tracking,
-;; launch failure injection, and 8192B reg_buf canary.
-;; Emit C11 mock CUDA driver source for GPU-free DSO ABI testing.
-(def- mock-drv-c-src () -> str
-  (cat
-    "#define _GNU_SOURCE\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <pthread.h>\n"
-    "static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER;\n"
-    "static pthread_cond_t g_rcv = PTHREAD_COND_INITIALIZER;\n"
-    "static struct { _Alignas(8) unsigned char buf[8192]; uint64_t canary; } g_rb = {{0}, 0xCAFEBABE12345678ULL};\n"
-    "static int g_sm_maj=8, g_optin=166912, g_fail_ev_rec=0, g_fail_sync=0, g_fail_push=0, g_fail_ctxsync=0, g_fail_launch=0;\n"
-    "static int g_sync_calls=0, g_freed_host=0, g_launches=0, g_mod_sm80=0, g_mod_sm90=0, g_mod_unloads=0;\n"
-    "static int g_dev_allocs=0, g_dev_frees=0;\n"
-    "void dw_mock_reset(void){g_sm_maj=8;g_optin=166912;g_fail_ev_rec=0;g_fail_sync=0;g_fail_push=0;g_fail_ctxsync=0;g_fail_launch=0;\n"
-    "  g_sync_calls=0;g_freed_host=0;g_launches=0;g_mod_sm80=0;g_mod_sm90=0;g_mod_unloads=0;g_dev_allocs=0;g_dev_frees=0;}\n"
-    "void dw_mock_set_sm(int m,int opt){g_sm_maj=m;g_optin=opt;}\n"
-    "void dw_mock_fail_ev_rec(int v){g_fail_ev_rec=v;} void dw_mock_fail_sync(int v){g_fail_sync=v;}\n"
-    "void dw_mock_fail_push(int v){g_fail_push=v;} void dw_mock_fail_ctxsync(int v){g_fail_ctxsync=v;}\n"
-    "void dw_mock_fail_launch(int v){g_fail_launch=v;}\n"
-    "int dw_mock_sync_calls(void){return g_sync_calls;} int dw_mock_freed_host(void){return g_freed_host;}\n"
-    "int dw_mock_launches(void){return g_launches;} uint64_t dw_mock_canary(void){return g_rb.canary;}\n"
-    "int dw_mock_mod_sm80(void){return g_mod_sm80;} int dw_mock_mod_sm90(void){return g_mod_sm90;}\n"
-    "int dw_mock_mod_unloads(void){return g_mod_unloads;}\n"
-    "int dw_mock_dev_allocs(void){return g_dev_allocs;} int dw_mock_dev_frees(void){return g_dev_frees;}\n"
-    "void *h100_cu_reg_mu(void){return &g_rmu;} void *h100_cu_reg_cv(void){return &g_rcv;}\n"
-    "void *h100_cu_reg_buf(void){return g_rb.buf;}\n"
-    "int h100_cu_cancel_off(void){int o=0;(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE,&o);return o;}\n"
-    "void h100_cu_cancel_on(int o){int t=0;(void)pthread_setcancelstate(o,&t);}\n"
-    "int cuInit(unsigned f){(void)f;return 0;}\n"
-    "int cuDeviceGetCount(int *c){*c=2;return 0;}\n"
-    "int cuDeviceGet(int *d,int o){*d=o;return 0;}\n"
-    "int cuDeviceGetAttribute(int *v,int a,int d){(void)d;*v=(a==75?g_sm_maj:a==76?0:a==16?108:a==38?41943040:a==97?g_optin:0);return 0;}\n"
-    "int cuDevicePrimaryCtxRetain(void **c,int d){*c=(void*)(uintptr_t)(0x1000+d*0x100);return 0;}\n"
-    "int cuDevicePrimaryCtxRelease_v2(int d){(void)d;return 0;}\n"
-    "int cuCtxPushCurrent_v2(void *c){(void)c;return g_fail_push?101:0;}\n"
-    "int cuCtxPopCurrent_v2(void **c){*c=(void*)0x1000;return 0;}\n"
-    "int cuCtxSynchronize(void){return g_fail_ctxsync?700:0;}\n"
-    "int cuMemGetInfo_v2(size_t *f,size_t *t){*f=1ULL<<36;*t=1ULL<<36;return 0;}\n"
-    "int cuMemAlloc_v2(uint64_t *p,size_t n){g_dev_allocs++;void *m=calloc(1,n<4096?4096:n);if(!m)return 2;*p=(uint64_t)(uintptr_t)m;return 0;}\n"
-    "int cuMemFree_v2(uint64_t p){g_dev_frees++;free((void*)(uintptr_t)p);return 0;}\n"
-    "int cuMemAllocHost_v2(void **p,size_t n){*p=calloc(1,n<64?64:n);return *p?0:2;}\n"
-    "int cuMemFreeHost(void *p){g_freed_host++;free(p);return 0;}\n"
-    "int cuMemsetD8Async(uint64_t d,unsigned char v,size_t n,void *s){(void)s;if(d&&n)memset((void*)(uintptr_t)d,v,n);return 0;}\n"
-    "int cuMemcpyHtoDAsync_v2(uint64_t d,const void *s,size_t n,void *st){(void)st;if(d&&s&&n)memcpy((void*)(uintptr_t)d,s,n);return 0;}\n"
-    "int cuMemcpyDtoHAsync_v2(void *d,uint64_t s,size_t n,void *st){(void)st;if(d&&s&&n)memcpy(d,(const void*)(uintptr_t)s,n);return 0;}\n"
-    "int cuMemcpy2DAsync_v2(const void *p,void *st){(void)p;(void)st;return 0;}\n"
-    "int cuStreamCreate(void **s,unsigned f){(void)f;*s=malloc(8);return *s?0:2;}\n"
-    "int cuStreamDestroy_v2(void *s){free(s);return 0;}\n"
-    "int cuStreamSynchronize(void *s){(void)s;g_sync_calls++;return g_fail_sync?700:0;}\n"
-    "int cuStreamWaitEvent(void *s,void *e,unsigned f){(void)s;(void)e;(void)f;return 0;}\n"
-    "int cuEventCreate(void **e,unsigned f){(void)f;*e=malloc(8);return *e?0:2;}\n"
-    "int cuEventDestroy_v2(void *e){free(e);return 0;}\n"
-    "int cuEventRecord(void *e,void *s){(void)e;(void)s;return g_fail_ev_rec?700:0;}\n"
-    "int cuEventElapsedTime(float *m,void *a,void *b){(void)a;(void)b;*m=0.25f;return 0;}\n"
-    "int cuModuleLoadData(void **m,const void *img){\n"
-    "  const char *s=(const char*)img; if(!s)return 1;\n"
-    "  if(strstr(s,\".target sm_90a\")) g_mod_sm90++; else if(strstr(s,\".target sm_80\")) g_mod_sm80++; else return 209;\n"
-    "  *m=(void*)0x2000; return 0;}\n"
-    "int cuModuleUnload(void *m){(void)m;g_mod_unloads++;return 0;}\n"
-    "int cuModuleGetFunction(void **fn,void *m,const char *nm){(void)m;(void)nm;*fn=(void*)0x3000;return 0;}\n"
-    "int cuLaunchKernel(void *fn,unsigned gx,unsigned gy,unsigned gz,unsigned bx,unsigned by,unsigned bz,unsigned sm,void *st,void **p,void **ex){\n"
-    "  (void)fn;(void)gx;(void)gy;(void)gz;(void)bx;(void)by;(void)bz;(void)sm;(void)st;(void)p;(void)ex;\n"
-    "  g_launches++; return g_fail_launch?g_fail_launch:0;}\n"
-    "int cuOccupancyMaxActiveBlocksPerMultiprocessor(int *n,void *fn,int bs,size_t sm){(void)fn;(void)bs;(void)sm;*n=2;return 0;}\n"))
+;; Preserve exact CUDA symbol spellings for Gate-Z, which interposes by C name.
+(def- cuda-symbols () -> (list str)
+  (list "cuInit" "cuDeviceGetCount" "cuDeviceGet" "cuDeviceGetAttribute"
+        "cuDevicePrimaryCtxRetain" "cuDevicePrimaryCtxRelease_v2" "cuCtxPushCurrent_v2" "cuCtxPopCurrent_v2"
+        "cuCtxSynchronize" "cuMemGetInfo_v2" "cuMemAlloc_v2" "cuMemFree_v2"
+        "cuMemAllocHost_v2" "cuMemFreeHost" "cuMemsetD8Async" "cuMemcpyHtoDAsync_v2"
+        "cuMemcpyDtoHAsync_v2" "cuMemcpy2DAsync_v2" "cuStreamCreate" "cuStreamDestroy_v2"
+        "cuStreamSynchronize" "cuStreamWaitEvent" "cuEventCreate" "cuEventDestroy_v2"
+        "cuEventRecord" "cuEventElapsedTime" "cuModuleLoadData" "cuModuleUnload"
+        "cuModuleGetFunction" "cuLaunchKernel" "cuOccupancyMaxActiveBlocksPerMultiprocessor"))
+
+;; Find the signature companion of each verifier-approved libc entry in the object.
+(def- libc-signatures ((rows (list str)) (acc (list str))) -> (list str)
+  (if (null rows) (reverse acc)
+    (let ((name (car (sx/split-ws (car rows)))))
+      (libc-signatures (cdr rows)
+        (if (and name (string-eq-at name 0 "xa_leafsig_")) (cons (cat name " = 0;\n") acc) acc)))))
+
+;; Spell the exported CUDA names as the interposer sees them.
+(def- cuda-aliases ((names (list str)) (acc str)) -> str
+  (if (null names) acc
+    (let ((name (car names)))
+      (cuda-aliases (cdr names) (cat acc name " = " (bytes-ascii-downcase name) ";\n")))))
+
+;; Build the mock separately so the caller still observes allocation through the real LD_PRELOAD path.
+(def- build-mock! ((alien str) (cc str) (nm str) (dir str) (so str)) -> i64 (!io !fs-ro !fs-rw !exec)
+  (let* ((obj (sh/path-join dir "dw_mock_cuda.o")) (script (sh/path-join dir "dw_mock_cuda.ld"))
+         (src "tests/ml/w16_pure_drivers/dw_mock_cuda.als") (shim (sh/path-join dir "cancel.c"))
+         (cr (sh/exec-timeout 60 nil
+               (list alien "-O2" "--allow-static-mut" "--verify-ir" "--allow-extern-leaf"
+                     "calloc:2,malloc:1,free:1,memcpy:3,memset:3,strstr:3:gpr:0:b2" "--out-obj" obj "--file" src) "")))
+    (check! (cat "build dw_mock_cuda.o: " (at cr 2)) (fx= (at cr 0) 0))
+    (let* ((nr (sh/exec-timeout 30 nil (list nm "--format=posix" "--undefined-only" obj) ""))
+           (sigs (libc-signatures (sx/split-lines (at nr 1)) nil)))
+      (check! (cat "read mock libc imports: " (at nr 2)) (and (fx= (at nr 0) 0) (fx= (len sigs) 6)))
+      (write-file script (cat (string-join sigs "") (cuda-aliases (cuda-symbols) ""))))
+    ;; Real pthread cancellation state; the verifier disallows the borrowed stack slot in an external call.
+    (write-file shim
+      (cat "#include <pthread.h>\n"
+           "int h100_cu_cancel_off(void){int o=0;(void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE,&o);return o;}\n"
+           "void h100_cu_cancel_on(int o){int t=0;(void)pthread_setcancelstate(o,&t);}\n"))
+    (let ((lk (sh/exec-timeout 60 nil
+                (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Wl,-z,defs" "-Wl,-z,noexecstack"
+                      "-Wall" "-Wextra" "-Werror" shim obj script "-lpthread" "-o" so) "")))
+      (check! (cat "build libdw_mock_drv.so: " (at lk 2)) (fx= (at lk 0) 0)))))
 
 ;; Return C source header and helper threads for the dynamic DSO ABI test harness.
 (def- abi-test-c-head () -> str
@@ -190,6 +173,7 @@
     "extern void dw_mock_fail_push(int); extern void dw_mock_fail_ctxsync(int); extern void dw_mock_fail_launch(int);\n"
     "extern int dw_mock_sync_calls(void); extern int dw_mock_freed_host(void);\n"
     "extern int dw_mock_launches(void); extern uint64_t dw_mock_canary(void);\n"
+    "extern void *h100_cu_reg_buf(void);\n"
     "extern int dw_mock_mod_sm80(void); extern int dw_mock_mod_sm90(void); extern int dw_mock_mod_unloads(void);\n"
     "extern int dw_mock_dev_allocs(void); extern int dw_mock_dev_frees(void);\n"
     "extern int64_t dw_ffi_engine_create_rel_aln(int64_t,int64_t,int64_t,int64_t);\n"
@@ -247,6 +231,11 @@
     "    else if(rc==DW_ERR_POISONED){ atomic_store(&a->saw_poison,1); break; }\n"
     "  }\n  return NULL;\n}\n"
     "int main(void){\n"
+    "  C(dw_mock_canary()==0xCAFEBABE12345678ULL,\"canary before first registry access\");\n"
+    "  { unsigned char *guard=(unsigned char*)h100_cu_reg_buf()+8192;\n"
+    "    const uint64_t intact=0xCAFEBABE12345678ULL; memset(guard,0,sizeof(intact));\n"
+    "    (void)h100_cu_reg_buf(); C(dw_mock_canary()==0,\"registry access must not hide canary corruption\");\n"
+    "    memcpy(guard,&intact,sizeof(intact)); }\n"
     "  /* 1. Short-config guard-page test (must reject header before reading bytes 8..175!) */\n"
     "  size_t pgsz=(size_t)sysconf(_SC_PAGESIZE);\n"
     "  char *guard=(char*)mmap(NULL,2*pgsz,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);\n"
@@ -418,10 +407,9 @@
     "  return 0;\n}\n"))
 
 ;; Compile, link, inspect ELF exports, and execute dynamic mock-driver ABI suite.
-(def- verify-dso ((alien str) (cc str) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
+(def- verify-dso ((alien str) (cc str) (nm str) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((eng-o (sh/path-join dir "dw_engine.o"))
          (shim-o (sh/path-join dir "dw_abi18_shim.o"))
-         (mock-c (sh/path-join dir "dw_mock_drv.c"))
          (mock-so (sh/path-join dir "libdw_mock_drv.so"))
          (so-p (sh/path-join dir "libalien_dw_gpu_cuda.so"))
          (abi-c (sh/path-join dir "test_dw_abi.c"))
@@ -440,23 +428,18 @@
     (check! (cat "compile c9d_leaves.o: " (at r0 2)) (fx= (at r0 0) 0))
     (check! (cat "compile dw_engine.o: " (at r1 2)) (fx= (at r1 0) 0))
     (check! (cat "compile dw_abi18_shim.o: " (at r2 2)) (fx= (at r2 0) 0))
-    (write-file mock-c (mock-drv-c-src))
-    (let* ((rmk (sh/exec-timeout 60 nil
-                  (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Wall" "-Wextra"
-                        mock-c "-lpthread" "-o" mock-so) ""))
-           (_ (check! (cat "build mock drv: " (at rmk 2)) (fx= (at rmk 0) 0)))
-           (rso (sh/exec-timeout 60 nil
+    (build-mock! alien cc nm dir mock-so)
+    (let* ((rso (sh/exec-timeout 60 nil
                   (list cc "-shared" "-Wl,-z,nodelete" "-Wl,--no-undefined"
                         "-Wl,-soname,libalien_dw_gpu_cuda.so"
                         "-Wl,--version-script=ext/ml/dw_gpu/dw_exports.map"
                         eng-o shim-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
                         "-ldw_mock_drv" "-lpthread" "-ldl" "-lm" "-o" so-p) "")))
       (check! (cat "link libalien_dw_gpu_cuda.so: " (at rso 2)) (fx= (at rso 0) 0))
-      (let* ((nm-p (resolve-tool "NM" (list "nm")))
-             (re-p (resolve-tool "READELF" (list "readelf"))))
-        (if (or (fx= (len nm-p) 0) (fx= (len re-p) 0))
-          (print "[SKIP] m38 ELF symbol/dynamic check: nm or readelf not found\n")
-          (let* ((rnm (sh/exec-timeout 30 nil (list nm-p "-D" "--defined-only" so-p) ""))
+      (let ((re-p (resolve-tool "READELF" (list "readelf"))))
+        (if (fx= (len re-p) 0)
+          (print "[SKIP] m38 ELF symbol/dynamic check: readelf not found\n")
+          (let* ((rnm (sh/exec-timeout 30 nil (list nm "-D" "--defined-only" so-p) ""))
                  (_ (check! (cat "nm failed rc=" (str (at rnm 0)) " " (at rnm 2)) (fx= (at rnm 0) 0)))
                  (rre (sh/exec-timeout 30 nil (list re-p "-d" so-p) ""))
                  (_ (check! (cat "readelf failed rc=" (str (at rre 0)) " " (at rre 2)) (fx= (at rre 0) 0)))
@@ -515,6 +498,8 @@
 
 (let* ((alien (resolve-tool "ALIEN" (list "build/alien" "./build/alien" "alien")))
        (cc (resolve-tool "CC" (list "cc" "gcc" "clang")))
+       (nm-cand (sh/getenv-or "NM" "nm"))
+       (nm (if (has? nm-cand "/") (if (sh/exec-p nm-cand) nm-cand nil) (sh/which nm-cand)))
        (ptxas (resolve-tool "PTXAS" (list "/usr/local/cuda/bin/ptxas" "ptxas")))
        (r-cu (sh/exec-timeout 30 nil (list "find" "ext/ml/dw_gpu" "-maxdepth" "2" "(" "-name" "*.cu" "-o" "-name" "*.cuh" ")") ""))
        (mk (read-file "ext/ml/dw_gpu/Makefile")))
@@ -540,7 +525,8 @@
         (check! (cat "compile test_dw_gpu_gate_z.aln: " (at rg 2)) (fx= (at rg 0) 0)))
       (verify-lib-ptx-cap-gate dir)
       (verify-all-ptx ptxas dir)
-      (if (fx= (len cc) 0)
-        (print "[SKIP] m38 dynamic DSO ABI test: C compiler not found\n")
-        (verify-dso alien cc dir))))
+      (cond
+        ((fx= (len cc) 0) (print "[SKIP] m38 dynamic DSO ABI test: C compiler not found\n"))
+        ((null nm) (print "[SKIP] m38 dynamic DSO ABI test: nm not found\n"))
+        (else (verify-dso alien cc nm dir)))))
   (print "M38_DW_GPU_CUDA_PURE_ALN_OK\n"))

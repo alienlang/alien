@@ -1,0 +1,19 @@
+;;; Check the serving library in a fresh process, without preloading any of its dependencies.
+
+(extern-c open-now "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c lookup "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c load-error "dlerror" () -> c-ptr)
+
+;; Distinguish a loader failure from a loaded DSO with a missing entry point.
+(def main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (or (null args) (not (null (cdr args)))) 2
+      (let ((handle (open-now (car args) 2)))
+        (cond
+          ((fx= handle 0)
+           (let ((msg (load-error)))
+             (print (cat "DLOPEN_FAIL " (or (if (fx= msg 0) nil (ffi-read-cstr msg 4096)) "no loader diagnostic"))))
+           1)
+          ((fx= (lookup handle "as_engine_gpu_mem_used") 0)
+           (print "NO_SYMBOL") 1)
+          (t (print "DLOPEN_OK") 0))))))

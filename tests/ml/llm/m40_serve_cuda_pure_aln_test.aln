@@ -1517,17 +1517,18 @@
 (def- mk-pure ((td str) (extra (list str))) -> any (!io !fs !exec)
   (sh/exec-timeout 120 nil (append (list "make" "-C" "ext/ml/serve" (cat "BUILD_DIR=" td "/mk") (cat "CUDA_STUBS=" td) "lib") extra) ""))
 ;; The CUDA_LIBS / CC stamp relinks the pure DSO only when the link key changes.
-(def- check-makefile-relink! ((td str) (ccomp str) (san (list str))) -> i64 (!io !fs !exec)
+(def- check-makefile-relink! ((td str) (cc str)) -> i64 (!io !fs !exec)
   (let* ((mk (cat td "/mk")) (so (cat mk "/libalien_serve_cuda.so"))
-         (dl-c (cat td "/dl_probe.c")) (dl-bin (cat td "/dl_probe_bin")))
+         (dl-o (cat td "/dl_probe.o")) (dl-bin (cat td "/dl_probe_bin"))
+         (alien (resolve-tool "ALIEN" '("build/alien" "alien"))))
     (sh/exec-timeout 10 nil (list "mkdir" "-p" mk) "")
     (sh/exec-timeout 30 nil (list "sh" "-c" (cat "cp -p " td "/as_host_engine.o " td "/as_plan_leaves.o " td "/as_fsm_leaves.o " td "/as_cu_drv.o " td "/as_exports.map " td "/.as_fsm_leaves.tools " mk "/")) "")
     (sh/exec-timeout 10 nil (list "ln" "-sf" "libcuda.so.1" (cat td "/libcuda.so")) "")
-    (write-file dl-c (cat "#include <dlfcn.h>\n#include <stdio.h>\nint main(int c,char **v){(void)c;void *h=dlopen(v[1],RTLD_NOW);\n"
-                          "  if(!h){printf(\"DLOPEN_FAIL %s\\n\",dlerror());return 1;}\n"
-                          "  if(!dlsym(h,\"as_engine_gpu_mem_used\")){printf(\"NO_SYMBOL\\n\");return 1;}\n  printf(\"DLOPEN_OK\\n\");return 0;}\n"))
-    (let ((cr (sh/exec-timeout 60 nil (list ccomp "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" dl-c "-ldl" "-o" dl-bin) "")))
+    (let ((cr (sh/exec-timeout 60 nil (list alien "-O2" "--verify-ir" "--out-obj" dl-o "--file"
+                                                           "tests/ml/w16_pure_drivers/serve_dlopen_probe.aln") "")))
       (check! (cat "dlopen probe compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
+    (let ((lk (sh/exec-timeout 60 nil (list cc dl-o "-ldl" "-lpthread" "-o" dl-bin) "")))
+      (check! (cat "dlopen probe link failed: " (at lk 2)) (fx= (at lk 0) 0)))
     (let* ((r1 (mk-pure td (list "CUDA_LIBS=")))
            (sha1 (sha-of so)) (nd1 (elf-needs so)))
       (check! (cat "make lib CUDA_LIBS= failed: " (at r1 1) (at r1 2)) (fx= (at r1 0) 0))
@@ -1542,7 +1543,7 @@
         (print "[PASS] libalien_serve_cuda.a: one relocatable object whose only global symbols are the 49 `T as_*` exports"))
       (let ((d1 (sh/exec-timeout 30 (list (cons "LD_LIBRARY_PATH" td)) (list dl-bin so) "")))
         (check! (cat "the host-only gate DSO is not standalone: RTLD_NOW must fail on the unresolved CUDA symbols, got: " (at d1 1))
-                (and (not (fx= (at d1 0) 0)) (has? (at d1 1) "DLOPEN_FAIL"))))
+                (and (fx= (at d1 0) 1) (has? (at d1 1) "DLOPEN_FAIL"))))
       (let* ((t1 (mtime-ns so))
              (r2 (mk-pure td nil))
              (sha2 (sha-of so)) (nd2 (elf-needs so)) (t2 (mtime-ns so)))
@@ -1551,7 +1552,7 @@
         (check! "the default link names libcuda in NEEDED" (has? nd2 "libcuda"))
         (let ((d2 (sh/exec-timeout 30 (list (cons "LD_LIBRARY_PATH" td)) (list dl-bin so) "")))
           (check! (cat "the relinked default DSO must load cleanly with RTLD_NOW: " (at d2 1) (at d2 2))
-                  (and (fx= (at d2 0) 0) (has? (at d2 1) "DLOPEN_OK"))))
+                  (and (fx= (at d2 0) 0) (equal (s/trim (at d2 1)) "DLOPEN_OK"))))
         (let* ((r3 (mk-pure td nil)) (t3 (mtime-ns so)))
           (check! (cat "second default make failed: " (at r3 2)) (fx= (at r3 0) 0))
           (check! "an unchanged link key never relinks" (equal t2 t3)))
@@ -1628,7 +1629,7 @@
                       (if use-ubsan " + Clang trapping UBSan on both" "") "): " (at rr 1)))
           (check-tp-race! td ccomp san so-p stub-so)
           (check-quar-probe! td ccomp san pl-obj fl-obj drv-obj stub-so)
-          (check-makefile-relink! td ccomp san)
+          (check-makefile-relink! td cc)
           0)))))
 
 ;; Emits + verifies the 5 C-ABI modules of one architecture and applies the nullable-pointer guard gate; returns the
