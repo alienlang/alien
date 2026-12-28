@@ -52,13 +52,13 @@
           nil))
       nil))
 
-  ;; Validate the original list before allocating any per-pattern state, including ignored empties.
-  (def- validate ((xs (list str)) (n i64) (bytes i64) (l lim/AutomataLimits)) -> i64
+  ;; Validate the original list before allocating any per-pattern state, including ignored empties. Returns the number of
+  ;; patterns, or -1 for more than lanes patterns, one longer than text bytes, or more than left bytes in total.
+  (def- validate ((xs (list str)) (n i64) (lanes i64) (text i64) (left i64)) -> i64
     (if (null xs) n
-      (let ((k (len (car xs))))
-        (if (or (fx>= n (lim/automatalimits-lanes l)) (fx> k (lim/automatalimits-text l))
-                (fx> k (fx- (lim/automatalimits-bytes l) bytes))) -1
-          (validate (cdr xs) (fx+ n 1) (fx+ bytes k) l)))))
+      (let ((k (string-length (car xs))))
+        (if (or (fx>= n lanes) (fx> k text) (fx> k left)) -1
+          (validate (cdr xs) (fx+ n 1) lanes text (fx- left k))))))
 
   ;; Groups duplicate raw literals while preserving their source IDs for deterministic tie breaks.
   (def- group ((xs (list str)) (i i64) (out (map str (list i64)))) -> (map str (list i64))
@@ -140,28 +140,22 @@
     (if (fx>= i w) dfa
       (inherit (i32-vec-set dfa (fx+ base i) (i32-vec-ref dfa (fx+ src i))) base src (fx+ i 1) w)))
 
-  ;; Packs the arc into each node i..n-1 as its transition times 256 plus its edge code. Non-matching states store a
-  ;; pre-multiplied row offset i*w (below 2^21), and the others -1 - i.
-  (def- pack-arcs ((shape i32-vec) (code i32-vec) (links i32-vec) (w i64) (i i64) (n i64) (out !i32-vec)) -> i32-vec
-    (if (fx>= i n) out
-      (let ((target (if (fx= (i32-vec-ref links (fx+ (fx* i 3) 2)) 0) (fx* i w) (fx- -1 i))))
-        (pack-arcs shape code links w (fx+ i 1) n
-          (i32-vec-set out i (fxor (fxshl target 8) (i32-vec-ref code (fxand (parent-byte shape i) 255))))))))
-
-  ;; Direct trie arcs override inherited transitions.
-  ;; @opt-hot
-  (def- overlay ((arcs i32-vec) (i i64) (end i64) (base i64) (dfa !i32-vec)) -> !i32-vec
-    (if (fx>= i end) dfa
-      (let ((arc (i32-vec-ref arcs i)))
-        (overlay arcs (fx+ i 1) end base (i32-vec-set dfa (fx+ base (fxand arc 255)) (fxshr arc 8))))))
-
-  ;; Completes rows in BFS order, avoiding a failure-link walk per dense cell.
-  (def- complete ((shape i32-vec) (arcs i32-vec) (links i32-vec) (w i64) (node i64) (n i64) (out !i32-vec)) -> i32-vec
-    (if (fx>= node n) out
-      (let* ((base (fx* node w)) (lane (fx* node 5))
-             ((a !i32-vec) (if (fx= node 0) out (inherit out base (fx* (i32-vec-ref links (fx* node 3)) w) 0 w))))
-        (complete shape arcs links w (fx+ node 1) n
-          (overlay arcs (i32-vec-ref shape lane) (i32-vec-ref shape (fx+ lane 1)) base a)))))
+  ;; Completes links and rows together in BFS order, with no failure-link walk. Row node starts as a copy of its failure
+  ;; row, so the entry that child i..end-1 replaces is the child's own failure state. Entries hold a row offset node * w
+  ;; (at most 2^21), or -1 - node for a state with output. As inv is 2^36 / w rounded up and w at most 256, the high bits
+  ;; of offset * inv (below 2^58) are exactly node.
+  (def- complete ((shape i32-vec) (xs (vec (pair str (list i64)))) (code i32-vec) (w i64) (inv i64) (n i64) (node i64) (i i64) (end i64)
+                  (links !i32-vec) (dfa !i32-vec)) -> (values i32-vec i32-vec)
+    (cond
+      ((fx< i end)
+       (let* ((slot (fx+ (fx* node w) (i32-vec-ref code (fxand (parent-byte shape i) 255)))) (e (i32-vec-ref dfa slot))
+              ((ls !i32-vec) (record-link shape xs i (if (fx< e 0) (fx- -1 e) (fxshr (fx* e inv) 36)) links))
+              (arc (if (fx= (i32-vec-ref ls (fx+ (fx* i 3) 2)) 0) (fx* i w) (fx- -1 i))))
+         (complete shape xs code w inv n node (fx+ i 1) end ls (i32-vec-set dfa slot arc))))
+      ((fx= (fx+ node 1) n) (values links dfa))
+      (t (let* ((next (fx+ node 1)) (lane (fx* next 5)) (src (fx* (i32-vec-ref links (fx* next 3)) w)))
+           (complete shape xs code w inv n next (i32-vec-ref shape lane) (i32-vec-ref shape (fx+ lane 1)) links
+             (inherit dfa (fx* next w) src 0 w))))))
 
   ;; Maps the low 40 bits of a 56-bit word directly to a 21-bit bitmap index (avoids 64-bit movabs 0xffffffffff mask).
   (defmacro wm-hash21-56 (w56)
@@ -256,21 +250,22 @@
        (let* ((shape (tr/trie-shape tree)) (n (fx/ (len shape) 5))
               (first (i32-vec-ref shape 0)) (last (i32-vec-ref shape 1))
               (root (roots shape first last (i32-vec-make 256 0)))
-              (links (link-all shape xs root 1 n (i32-vec-make (fx* n 3) 0)))
               (code (alphabet shape 1 n 0 (i32-vec-make 257 -1)))
               (w (i32-vec-ref code 256)) (cells (fx* n w))
-              (dfa (if (and (fx> w 0) (fx<= cells 2097152) (fx<= cells (lim/automatalimits-lanes l)))
-                     (let (((rows !i32-vec) (i32-vec-make cells 0)))
-                       (complete shape (pack-arcs shape code links w 1 n (i32-vec-make n 0)) links w 0 n rows)) (i32-vec-make 0 0)))
+              ((ls !i32-vec) (i32-vec-make (fx* n 3) 0))
               (prefix (if (fx= (fx- last first) 1) (fxand (parent-byte shape first) 255) -1)))
-         (res/Ok (make-machine tree links root code w dfa prefix xs
-                   (if use-wm (build-wm xs l (fx+ (fx* n 5) (len dfa))) nil)))))))
+         (bind ((links i32-vec) (dfa i32-vec))
+             (if (and (fx> w 0) (fx<= cells 2097152) (fx<= cells (lim/automatalimits-lanes l)))
+               (complete shape xs code w (fx/ (fx+ 68719476735 w) w) n 0 first last ls (i32-vec-make cells 0))
+               (values (link-all shape xs root 1 n ls) (i32-vec-make 0 0)))
+           (res/Ok (make-machine tree links root code w dfa prefix xs
+                     (if use-wm (build-wm xs l (fx+ (fx* n 5) (len dfa))) nil))))))))
 
   ;; Empty patterns are ignored, but retain a slot in the caller's pattern-ID space.
   (def ac-compile-with-limits ((patterns (list str)) (l lim/AutomataLimits)) -> (res/Result AcIndex str)
     (if (not (lim/automata-limits-valid? l))
       (res/Err "ac: invalid limits")
-      (let ((n (validate patterns 0 0 l)))
+      (let ((n (validate patterns 0 (lim/automatalimits-lanes l) (lim/automatalimits-text l) (lim/automatalimits-bytes l))))
         (if (fx< n 0) (res/Err "ac: pattern limit")
           (let* ((m (group patterns 0 (map))) (xs (ordered-groups (map-keys m) m t 0 (vec-make (len m) (cons "" nil)))))
             (match (compile-machine xs l t)
@@ -308,12 +303,9 @@
         ((or (fx>= i end) (fx= (byte s i) prefix)) i)
         (t (skip-prefix s (fx+ i 1) end prefix)))))
 
-  ;; A missed probe only picks the ordinary scanner; it never filters a possible match.
+  ;; Skipping pays off only if the first 16 bytes lack the prefix. A miss just picks the ordinary scanner.
   (def- use-prefix-skip? ((s str) (end i64) (prefix i64)) -> bool
-    (and (fx>= prefix 0) (fx>= end 16)
-         (let ((key (u64* (u64 prefix) (u64 72340172838076673))))
-           (and (u64= (prefix-mask (bytes-u64-at s 0) key) (u64 0))
-                (u64= (prefix-mask (bytes-u64-at s 8) key) (u64 0))))))
+    (and (fx>= prefix 0) (fx>= end 16) (fx= (skip-prefix s 0 16 prefix) 16)))
 
   ;; Only skips at root; a short gap returns (-2 - cursor) to switch to the ordinary DFA.
   (def- advance-prefix ((dfa i32-vec) (code i32-vec) (s str) (end i64) (i i64) (row i64) (prefix i64)) -> i64

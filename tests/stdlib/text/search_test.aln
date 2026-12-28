@@ -1811,6 +1811,104 @@
       (w3f-bm25-batch-eq? ref-q (match (bm25/bm25-query-batch-par idx qs-q 400 32) ((res/Ok x) x) ((res/Err e) (error e))) 0)
       (w3f-hyb-batch-eq? ref-h (match (srch/hybrid-query-batch-par hidx hqs hqvs 400 32) ((res/Ok x) x) ((res/Err e) (error e))) 0))))
 
+;; Advances the fixtures' generator.
+(def- fz-rng ((x i64)) -> i64 (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+;; Appends k characters. Several of them share their low five bits, and one lies outside of ASCII.
+(def- fz-word ((k i64) (x i64) (acc str)) -> str
+  (if (fx= k 0) acc
+    (let ((y (fz-rng x)))
+      (fz-word (fx- k 1) y (cat acc (vec-ref (vec "a" "b" "q" "1" "2" (th/fixture-bytes (list 195 169))) (fxmod (fxshr y 11) 6)))))))
+
+;; Appends w such words of 1 to 7 characters.
+(def- fz-words ((x i64) (w i64) (acc str)) -> str
+  (if (fx= w 0) acc
+    (let ((y (fz-rng (fx+ x w)))) (fz-words y (fx- w 1) (cat (fz-word (fx+ 1 (fxmod (fxshr y 9) 7)) y acc) " ")))))
+
+;; Terms tid.. of idx within d edits of q by the full distance table, paired with the distance.
+(def- fz-naive ((idx bm25/Bm25Index) (q str) (d i64) (tid i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx< tid 0) acc
+    (let ((e (bm25/edit-distance-bounded q (bm25/bm25-term-at idx tid) d)))
+      (fz-naive idx q d (fx- tid 1) (if (fx<= e d) (cons (cons tid e) acc) acc)))))
+
+;; Every term of idx and two edits of it must expand to exactly the terms the distance table selects.
+(def- fz-terms-ok? ((idx bm25/Bm25Index) (tid i64)) -> bool
+  (if (fx< tid 0) t
+    (let* ((w (bm25/bm25-term-at idx tid))
+           (ok? (lambda ((q str) (d i64)) -> bool
+                  (equal (bm25/bm25-fuzzy-terms idx q d 256) (fz-naive idx q d (fx- (bm25/bm25index-num-terms idx) 1) nil)))))
+      (and (funcall ok? w 0) (funcall ok? w 1) (funcall ok? w 2) (funcall ok? (cat "q" w) 1) (funcall ok? (cat w "zy") 2)
+           (fz-terms-ok? idx (fx- tid 1))))))
+
+;; Fuzzy expansion against the distance table, its caps, and the same caps for prefixes, also on an empty index.
+(def- test-bm25-fuzzy-oracle? () -> bool
+  (let* ((idx (match (bm25/bm25-build (vec (fz-words 7 110 "") (fz-words 99 60 ""))) ((res/Ok x) x) ((res/Err e) (error e))))
+         (none (match (bm25/bm25-build (vec)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (all (bm25/bm25-fuzzy-terms idx "ab" 2 256)))
+    (and (fz-terms-ok? idx (fx- (bm25/bm25index-num-terms idx) 1))
+         (fx> (len all) 3)
+         (equal (bm25/bm25-fuzzy-terms idx "ab" 2 2) (list (at all 0) (at all 1)))
+         (null (bm25/bm25-fuzzy-terms idx "ab" 2 0)) (null (bm25/bm25-fuzzy-terms idx "ab" 2 -1)) (null (bm25/bm25-fuzzy-terms idx "" 2 9))
+         (null (bm25/bm25-fuzzy-terms none "ab" 2 9))
+         (fx= (len (bm25/bm25-prefix-terms idx "a" 2)) 2) (null (bm25/bm25-prefix-terms idx "a" 0)) (null (bm25/bm25-prefix-terms idx "" 9))
+         (null (bm25/bm25-prefix-terms none "a" 9)))))
+
+;; Only tab, newline, carriage return and space separate query words. "I" and its neighbours lie 64 above the first two.
+(def- test-bm25-query-spaces? () -> bool
+  (let ((two (bm25/QOr (list (bm25/QTerm "x") (bm25/QTerm "HIJKM")))) (go (lambda ((s str)) -> bm25/Bm25Query
+                (match (bm25/bm25-parse-query s) ((res/Ok q) q) ((res/Err e) (error e))))))
+    (and (equal (funcall go (th/fixture-bytes (list 9 120 9 72 73 74 75 77 10))) two) (equal (funcall go (th/fixture-bytes (list 10 120 10 72 73 74 75 77))) two)
+         (equal (funcall go (th/fixture-bytes (list 13 120 13 72 73 74 75 77))) two) (equal (funcall go " x  HIJKM ") two)
+         (equal (funcall go "I") (bm25/QTerm "I"))
+         (equal (funcall go (th/fixture-bytes (list 11 120))) (bm25/QTerm (th/fixture-bytes (list 11 120))))
+         (equal (funcall go (th/fixture-bytes (list 0 120))) (bm25/QTerm (th/fixture-bytes (list 0 120)))))))
+
+;; Doc i of a corpus in segments of 97 long or short docs. "wide" is in most docs and frequent in some segments, "rare" in
+;; an eighth of them, up to eight times in the first third and once later, "thin" once in long ones only, "front" in the
+;; first two fifths only, and "zz", the last term, in the first 128 docs, so that its postings fill whole blocks and end
+;; the index.
+(def- dom-docs ((i i64) (n i64) (x i64) (out (!vec str))) -> (vec str)
+  (if (fx= i n) out
+    (let* ((y (fz-rng x)) (r (fxshr y 8)) (z (fxshr (fz-rng (fx+ n (fx/ i 97))) 10)) (long (fx= (fxand z 1) 0))
+           (wide (cond ((fx= (fxand r 7) 0) 0) ((fx= (fxand z 6) 0) 12) (t 1))))
+      (dom-docs (fx+ i 1) n y
+        (vec-set out i (cat (th/rep "wide " wide)
+                            (if (fx= (fxand (fxshr r 3) 7) 0) (th/rep "rare " (if (fx< (fx* i 3) n) (fx+ 1 (fxand (fxshr r 6) 7)) 1)) "")
+                            (if (and long (fx= (fxmod (fxshr r 9) 5) 0)) "thin " "")
+                            (if (and (fx< (fx* i 5) (fx* n 2)) (fx> (fxand (fxshr r 12) 3) 0)) "front " "")
+                            (if (fx< i 128) "zz " "")
+                            (th/rep "pad " (if long (fx+ 60 (fxmod (fxshr r 5) 90)) (fxmod (fxshr r 5) 20))) "end"))))))
+
+;; Compares query q with an exhaustive search for each number of hits.
+(def- dom-parity? ((idx bm25/Bm25Index) (q str) (ks (list i64))) -> bool
+  (or (null ks)
+      (and (equal (bm25/bm25-search idx q (car ks)) (bm25/bm25-search-exhaustive idx q (car ks))) (dom-parity? idx q (cdr ks)))))
+
+;; Runs every pair of terms.
+(def- dom-pairs? ((idx bm25/Bm25Index) (ts (list str)) (us (list str))) -> bool
+  (cond ((null ts) t) ((null us) (dom-pairs? idx (cdr ts) (cdr ts)))
+        (t (and (dom-parity? idx (cat (car ts) " " (car us)) (list 1 2 3 5 8 13 21 30 40 50 60 70 80 100 120)) (dom-pairs? idx ts (cdr us))))))
+
+;; Two-term searches where one list dominates, ends long before the other, or has blocks that cannot reach the top hits.
+(def- dom-corpora? ((n i64)) -> bool
+  (or (fx> n 2000)
+      (let ((idx (match (bm25/bm25-build (dom-docs 0 n n (vec-make n ""))) ((res/Ok x) x) ((res/Err e) (error e)))) (ts (list "wide" "rare" "thin" "front" "zz" "end")))
+        (and (dom-pairs? idx ts ts) (dom-corpora? (fx+ n 111))))))
+
+;; True iff every hit has the exact score of its document for the terms q.
+(def- hit-scores? ((idx bm25/Bm25Index) (q str) (hs (list bm25/Bm25Hit))) -> bool
+  (or (null hs)
+      (and (equal (bm25/bm25-score-doc idx q (bm25/bm25hit-id (car hs))) (res/Ok (bm25/bm25hit-score (car hs)))) (hit-scores? idx q (cdr hs)))))
+
+;; Unions and intersections of posting lists, checked against sums of single-term scores.
+(def- test-bm25-merge-sums? () -> bool
+  (let* ((idx (match (bm25/bm25-build (dom-docs 0 300 5 (vec-make 300 ""))) ((res/Ok x) x) ((res/Err e) (error e))))
+         (run (lambda ((q str)) -> (list bm25/Bm25Hit) (match (bm25/bm25-query idx q 300) ((res/Ok x) x) ((res/Err e) (error e)))))
+         (o (funcall run "wide OR front")) (a (funcall run "wide AND front")) (c (funcall run "wide")) (e (funcall run "front")) (n (funcall run "wide AND NOT front")))
+    (and (hit-scores? idx "wide front" o) (hit-scores? idx "wide front" a) (hit-scores? idx "wide" n)
+         (fx> (len a) 2) (fx> (len n) 2) (fx= (fx+ (len o) (len a)) (fx+ (len c) (len e))) (fx= (fx+ (len n) (len a)) (len c))
+         (equal (funcall run "(wide AND pad) AND front") (funcall run "wide AND pad AND front")))))
+
 ;; Main entry point verifying BM25 oracle, 220-query BMW parity, BM25 features, HNSW core + bit-exact digest, and Hybrid search.
 (def main () -> str
   (cond
@@ -1824,6 +1922,10 @@
     ((not (test-fixmax-regressions?)) "FAIL: fixmax edit-distance / hybrid-query candidate-k regressions")
     ((not (test-bm25-opt-regressions?)) "FAIL: bm25 tie-breaking, SWAR rollback, and position regressions")
     ((not (test-bm25-bool-max-terms?)) "FAIL: bm25-query max-query-terms enforcement")
+    ((not (test-bm25-fuzzy-oracle?)) "FAIL: bm25 fuzzy expansion differs from the distance table")
+    ((not (test-bm25-query-spaces?)) "FAIL: bm25 query word separators")
+    ((not (dom-corpora? 600)) "FAIL: bm25 two-term pruning with a dominant or exhausted list")
+    ((not (test-bm25-merge-sums?)) "FAIL: bm25 posting list merges")
 
     ((not (test-hnsw-slab-and-fallback-regressions?)) "FAIL: hnsw slab, backfill, filter, and fallback regressions")
     ((not (test-hnsw-precision-and-tie-regressions?)) "FAIL: hnsw tie-breaking and slab precision guard regressions")
