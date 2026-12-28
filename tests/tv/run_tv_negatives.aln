@@ -269,6 +269,8 @@
       (if (fx= (at r 0) 0) (build-oleans lean-bin tv-dir od (cdr mods)) (error (cat "olean build failed: " m))))))
 
 ;; Reuse cached base TV `.olean`s (or build them into `td/oleans`), then compile `TvMutantsNeg.olean`.
+;; `-DElab.async=false` only changes elaboration scheduling (the kernel still checks every theorem): it cuts the peak RSS of
+;; this one Lean process from about 19 GiB to about 4 GiB at the same wall time, so it fits a 16 GiB runner.
 (def- find-or-build-oleans ((root str) (td str) (lean-bin str)) -> str (!io !fs !exec !try)
   (let* ((r (sh/exec-cmd (list "/bin/sh" "-c" "ls -td build/.tv_olean_cache/*/ 2>/dev/null | head -n 1") ""))
          (cached (s/trim (at r 1))) (tv-dir (sh/path-join root "bench/verify/tv"))
@@ -282,7 +284,7 @@
                od)))
          (ext-od (sh/path-join td "oleans_ext")) (lp (cat base-od ":" ext-od)))
     (sh/exec-cmd (list "mkdir" "-p" "--" ext-od) "")
-    (let ((rmn (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" lp) lean-bin "-DwarningAsError=true" "-R" tv-dir
+    (let ((rmn (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" lp) lean-bin "-DElab.async=false" "-DwarningAsError=true" "-R" tv-dir
                                   "-o" (sh/path-join ext-od "TvMutantsNeg.olean") (sh/path-join tv-dir "TvMutantsNeg.lean")) "")))
       (if (fx= (at rmn 0) 0) lp (error (cat "TvMutantsNeg.olean build failed: " (at rmn 2)))))))
 
