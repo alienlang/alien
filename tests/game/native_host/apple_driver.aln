@@ -1,0 +1,513 @@
+;;; tests/game/native_host/apple_driver.aln -- Differential driver for ext/game/native/ag_apple_host_s.als, the logic
+;;; of the iOS demo app. A plain f64 model walks each display list and checks every vertex, count, light, color and
+;;; sound of the parsed frame. The lists hold every command with edge values, then random and cut ones. The synth
+;;; voice, with channels of different lengths, and the input frames have models of their own. Prints `APPLE_OK lists=<n> vertices=<n>`, or a MISMATCH
+;;; line and exits 1.
+
+(import nh_trace :as nt)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-sin "sin" ((x f64)) -> f64)
+(extern-c c-cos "cos" ((x f64)) -> f64)
+(extern-c c-fmod "fmod" ((x f64) (y f64)) -> f64)
+(extern-c parse "ag_apple_parse" ((dl c-ptr) (n i64) (fr c-ptr) (m i64) (v c-ptr) (k i64)) -> i64)
+(extern-c trigger "ag_apple_voice_trigger" ((v c-ptr) (n i64) (sfx i64)) -> i64)
+(extern-c render "ag_apple_voice_render" ((v c-ptr) (n i64) (abl c-ptr) (m i64) (frames i64) (rate f32)) -> i64)
+(extern-c input "ag_apple_input" ((p c-ptr) (n i64) (tick i64) (down i64) (vw i64) (vh i64) (x f32) (y f32)) -> i64)
+(extern-c override "ag_apple_override" ((p c-ptr) (n i64) (gen i64)) -> i64)
+
+;; Driver memory: the display list, the frame record with a guard behind it, and the vertex streams with a guard.
+(defstruct Mem (dl int) (fr int) (verts int))
+;; A color, as the shader sees it.
+(defstruct Rgba (r f64) (g f64) (b f64) (a f64))
+;; The viewport of the current list.
+(defstruct View (m Mem) (w f64) (h f64))
+
+;; Context words of the model: four stream counts, triangle commands, sound, the first mismatch, vertices checked and
+;; lists checked. Words 20 to 29 hold f64: the expected light uniform, clear color and largest light.
+(def- counts () -> i64 10)
+(def- tris () -> i64 14)
+(def- sound () -> i64 15)
+(def- wrong () -> i64 16)
+(def- seen () -> i64 17)
+(def- lists () -> i64 18)
+
+;; Read or write a model f64 word.
+(def- fget ((w i64)) -> f64 !ffi (ffi-read-f64 (nt/nh-ctx) (fx* w 8)))
+(def- fset! ((w i64) (v f64)) -> i64 !ffi (progn (ffi-write-f64 (nt/nh-ctx) (fx* w 8) v) 0))
+
+;; Absolute value.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; True unless x is infinite or not a number.
+(def- finite ((x f64)) -> bool (f64= (f64- x x) 0.0))
+;; The larger number, or b when a is not a number.
+(def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; Report the first mismatch.
+(def- miss ((what str) (vals (list i64)) (got f64) (want f64)) -> i64 (!io !ffi)
+  (if (fx= (nt/nh-get (wrong)) 0)
+    (progn (print (cat "MISMATCH " what " " (str vals) " got " (str got) " want " (str want))) (nt/nh-set! (wrong) 1))
+    0))
+
+;; Compare an f32 in memory with the model, up to f32 rounding of this value and of operands as large as span.
+(def- close ((what str) (vals (list i64)) (p int) (off i64) (want f64) (span f64)) -> i64 (!io !ffi)
+  (let ((got (ffi-read-f32 p off)))
+    (if (f64< (fabs (f64- got want)) (f64* 1e-06 (f64+ (fabs want) span))) 0 (miss what vals got want))))
+(def- same ((what str) (vals (list i64)) (p int) (off i64) (want f64)) -> i64 (!io !ffi) (close what vals p off want 1.0))
+
+;; Compare a word with the model.
+(def- same-word ((what str) (vals (list i64)) (p int) (off i64) (want i64)) -> i64 (!io !ffi)
+  (let ((got (ffi-read-u32 p off))) (if (fx= got want) 0 (miss what vals (f64 got) (f64 want)))))
+
+;; Byte at shift sh of a color, as 0..1.
+(def- chan ((c i64) (sh i64)) -> f64 (f64/ (f64 (fxand (fxshr c sh) 255)) 255.0))
+;; A packed color with scaled alpha.
+(def- rgba ((c i64) (scale f64)) -> Rgba (make-Rgba (chan c 24) (chan c 16) (chan c 8) (f64* (chan c 0) scale)))
+
+;; Normalized device coordinates.
+(def- ndc-x ((v View) (x f64)) -> f64 (f64- (f64* (f64/ x (View-w v)) 2.0) 1.0))
+(def- ndc-y ((v View) (y f64)) -> f64 (f64- 1.0 (f64* (f64/ y (View-h v)) 2.0)))
+
+;; Check one vertex of a stream.
+(def- vertex ((v View) (s i64) (i i64) (c Rgba) (x f64) (y f64) (z f64)) -> i64 (!io !ffi)
+  (let ((p (ffi-ptr-add (Mem-verts (View-m v)) (fx* (fx+ (fx* s 49152) i) 28))) (at (list s i)))
+    (close "x" at p 0 (ndc-x v x) (f64/ 16000.0 (View-w v))) (close "y" at p 4 (ndc-y v y) (f64/ 16000.0 (View-h v))) (same "z" at p 8 z)
+    (same "red" at p 12 (Rgba-r c)) (same "green" at p 16 (Rgba-g c)) (same "blue" at p 20 (Rgba-b c))
+    (same "alpha" at p 24 (Rgba-a c))))
+
+;; Expect one triangle. Kind 0 is the backdrop, 1 normal geometry and 2 the glow.
+(def- tri ((v View) (kind i64) (z16 i64) (c Rgba) (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64)) -> i64 (!io !ffi)
+  (let* ((deep (and (fx= kind 1) (fx> z16 0) (f64> (Rgba-a c) 0.9849)))
+         (s (cond ((fx= kind 0) 0) ((fx= kind 2) 3) (deep 1) (t 2)))
+         (w (fx+ (counts) s)) (i (nt/nh-get w))
+         (z (if deep (f64+ (f64* (f64/ (f64 z16) 65535.0) 0.96) 0.02) 0.0)))
+    (if (and (f64> (Rgba-a c) 0.004) (fx<= (fx+ i 3) 49152)
+             (finite (f64+ (f64+ x0 y0) (f64+ (f64+ x1 y1) (f64+ x2 y2)))))
+      (progn
+        (vertex v s i c x0 y0 z) (vertex v s (fx+ i 1) c x1 y1 z) (vertex v s (fx+ i 2) c x2 y2 z)
+        (nt/nh-set! (seen) (fx+ (nt/nh-get (seen)) 3))
+        (nt/nh-set! w (fx+ i 3)))
+      0)))
+
+;; Expect a quad.
+(def- quad ((v View) (kind i64) (c Rgba) (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64) (x3 f64) (y3 f64)) -> i64
+  (!io !ffi)
+  (progn (tri v kind 0 c x0 y0 x1 y1 x2 y2) (tri v kind 0 c x0 y0 x2 y2 x3 y3)))
+
+;; Expect triangle k and the rest of a disc.
+(def- disc ((v View) (kind i64) (c Rgba) (x f64) (y f64) (r f64) (k i64) (segs i64)) -> i64 (!io !ffi)
+  (if (or (fx= k segs) (not (finite (f64+ (f64+ x y) r)))) 0
+    (let ((a (f64/ (f64* 6.283185307179586 (f64 k)) (f64 segs))) (b (f64/ (f64* 6.283185307179586 (f64 (fx+ k 1))) (f64 segs))))
+      (tri v kind 0 c x y (f64+ x (f64* (c-cos a) r)) (f64+ y (f64* (c-sin a) r)) (f64+ x (f64* (c-cos b) r)) (f64+ y (f64* (c-sin b) r)))
+      (disc v kind c x y r (fx+ k 1) segs))))
+
+;; Expect a line.
+(def- line ((v View) (kind i64) (c Rgba) (x0 f64) (y0 f64) (x1 f64) (y1 f64) (width f64)) -> i64 (!io !ffi)
+  (let* ((dx (f64- x1 x0)) (dy (f64- y1 y0)) (len (f64sqrt (f64+ (f64* dx dx) (f64* dy dy)))) (h (f64/ (f64* width 0.5) len)))
+    (if (or (not (finite (f64+ len width))) (f64< len 0.001)) 0
+      (let ((nx (f64* (f64- 0.0 dy) h)) (ny (f64* dx h)))
+        (quad v kind c (f64- x0 nx) (f64- y0 ny) (f64- x1 nx) (f64- y1 ny) (f64+ x1 nx) (f64+ y1 ny) (f64+ x0 nx) (f64+ y0 ny))))))
+
+;; Expect backdrop band k and the ones below it.
+(def- bands ((v View) (top i64) (bottom i64) (k i64)) -> i64 (!io !ffi)
+  (if (fx= k 8) 0
+    (let* ((mid (f64/ (f64+ (f64 k) 0.5) 8.0)) (y0 (f64* (f64/ (f64 k) 8.0) (View-h v))) (y1 (f64* (f64/ (f64 (fx+ k 1)) 8.0) (View-h v)))
+           (mix (lambda ((sh i64)) -> f64 (f64+ (f64* (chan top sh) (f64- 1.0 mid)) (f64* (chan bottom sh) mid)))))
+      (quad v 0 (make-Rgba (mix 24) (mix 16) (mix 8) 1.0) 0.0 y0 (View-w v) y0 (View-w v) y1 0.0 y1)
+      (bands v top bottom (fx+ k 1)))))
+
+;; One 32-bit xorshift step.
+(def- xorshift ((s i64)) -> i64
+  (let* ((a (fxand (fxxor s (fxshl s 13)) 4294967295)) (b (fxxor a (fxshr a 17)))) (fxand (fxxor b (fxshl b 5)) 4294967295)))
+
+;; Expect n stars. Each step rounds to f32 like the leaf, so even a huge drift wraps to the same place.
+(def- stars ((v View) (s i64) (n i64) (drift f64) (parallax f64)) -> i64 (!io !ffi)
+  (if (or (fx= n 0) (not (finite (f64+ drift parallax)))) 0
+    (let* ((s1 (xorshift s)) (s2 (xorshift s1)) (x (f64* (f64/ (f64 (fxand s1 65535)) 65536.0) (View-w v)))
+           (depth (f32-round (f64+ (f32-round 0.35) (f32-round (f64* (f32-round (f64/ (f64 (fxand s2 255)) 255.0)) (f32-round 0.95))))))
+           (y0 (f32-round (f64+ (f64* (f64/ (f64 (fxand (fxshr s2 8) 65535)) 65536.0) (View-h v))
+                                (f32-round (f64* (f32-round (f64* drift depth)) parallax)))))
+           (y1 (c-fmod y0 (View-h v))) (y (if (f64< y1 0.0) (f64+ y1 (View-h v)) y1)))
+      (if (finite y0)
+        (quad v 2 (make-Rgba 0.75 0.95 1.0 0.55) x y (f64+ x 1.8) y (f64+ x 1.8) (f64+ y 1.8) x (f64+ y 1.8))
+        0)
+      (stars v s2 (fx- n 1) drift parallax))))
+
+;; Expect a point light. The largest light becomes the uniform of the opaque pass.
+(def- light ((v View) (c i64) (x f64) (y f64) (radius f64)) -> i64 (!io !ffi)
+  (if (not (finite (f64+ (f64+ x y) radius))) 0
+    (let ((r (fmax radius 2.0)))
+      (if (f64> r (fget 29))
+        (progn (fset! 20 (ndc-x v x)) (fset! 21 (ndc-y v y)) (fset! 22 (chan c 24)) (fset! 23 (chan c 16)) (fset! 24 (chan c 8))
+               (fset! 25 1.0) (fset! 29 r))
+        0)
+      (disc v 2 (rgba c 0.28) x y r 0 18)
+      (disc v 2 (rgba c 0.45) x y (f64* r 0.52) 0 16))))
+
+;; Expect the geometry of the command at p.
+(def- draw ((v View) (p int) (hdr i64)) -> i64 (!io !ffi)
+  (let* ((op (fxand hdr 255)) (glow (fx= (fxand (fxshr hdr 8) 1) 1)) (kind (if glow 2 1)) (b (fxshr hdr 16))
+         (f (lambda ((o i64)) -> f64 (ffi-read-f32 p o))) (w (lambda ((o i64)) -> i64 (ffi-read-u32 p o))))
+    (cond
+      ((fx= op 2) (quad v kind (rgba (w 20) 1.0) (f 4) (f 8) (f64+ (f 4) (f 12)) (f 8) (f64+ (f 4) (f 12)) (f64+ (f 8) (f 16)) (f 4) (f64+ (f 8) (f 16))))
+      ((fx= op 3)
+       (let ((r (fmax (f 12) 1.0)))
+         (if glow (disc v 2 (rgba (w 16) 0.24) (f 4) (f 8) (f64* r 2.2) 0 14) 0)
+         (disc v kind (rgba (w 16) 1.0) (f 4) (f 8) r 0 14)))
+      ((fx= op 4)
+       (let ((width (fmax (f 20) 1.0)))
+         (if glow (line v 2 (rgba (w 24) 0.26) (f 4) (f 8) (f 12) (f 16) (f64* width 2.6)) 0)
+         (line v kind (rgba (w 24) 1.0) (f 4) (f 8) (f 12) (f 16) width)))
+      ((fx= op 5) (nt/nh-bump! (tris)) (tri v kind b (rgba (w 28) 1.0) (f 4) (f 8) (f 12) (f 16) (f 20) (f 24)))
+      ((fx= op 7) (stars v (if (fx= (w 4) 0) 324508639 (w 4)) (if (fx> b 120) 120 b) (f 8) (f 12)))
+      ((fx= op 8) (light v (w 20) (f 4) (f 8) (f 16)))
+      ((and (fx= op 10) (fx> (fxand (fxshr hdr 8) 255) 0)) (nt/nh-set! (sound) (fxand (fxshr hdr 8) 255)))
+      (t 0))))
+
+;; Byte size of each command. Zero ends the list.
+(def- size-of ((hdr i64)) -> i64
+  (let ((op (fxand hdr 255)) (b (fxshr hdr 16)))
+    (cond ((fx> op 12) 0) ((fx= op 6) (if (fx> b 128) 0 (fx+ 24 (fx* 4 (fxshr (fx+ b 3) 2)))))
+          (t (nth op (list 0 8 28 24 28 32 0 20 28 36 20 12 20))))))
+
+;; Walk the commands from off as the display list format says.
+(def- walk ((v View) (off i64) (left i64) (end i64) (sky (? (pair i64 i64)))) -> i64 (!io !ffi)
+  (if (or (fx= left 0) (fx> (fx+ off 4) end)) 0
+    (let* ((p (ffi-ptr-add (Mem-dl (View-m v)) off)) (hdr (ffi-read-u32 p 0)) (n (size-of hdr)))
+      (if (or (fx= n 0) (fx> (fx+ off n) end)) 0
+        (progn
+          (if (fx= (fxand hdr 255) 1)
+            (let ((c (ffi-read-u32 p 4)))
+              (fset! 26 (chan c 24)) (fset! 27 (chan c 16)) (fset! 28 (chan c 8))
+              (if (null sky) 0 (bands v (car sky) (cdr sky) 0)))
+            (draw v p hdr))
+          (walk v (fx+ off n) (fx- left 1) end
+                (if (fx= (fxand hdr 255) 12) (cons (ffi-read-u32 p 4) (ffi-read-u32 p 8)) sky)))))))
+
+;; Compare the frame record with the model. The light position counts only when a light is on.
+(def- record ((fr int) (i i64)) -> i64 (!io !ffi)
+  (cond ((fx= i 9) 0)
+        ((and (fx< i 5) (f64= (fget 25) 0.0)) (record fr (fx+ i 1)))
+        (t (same "frame" (list i) fr (fx* i 4) (fget (fx+ 20 i))) (record fr (fx+ i 1)))))
+
+;; Set the f64 words from w on to zero.
+(def- clear-model ((w i64)) -> i64 !ffi (if (fx> w 29) 0 (progn (fset! w 0.0) (clear-model (fx+ w 1)))))
+;; Set the context words from w to 15 to zero.
+(def- clear-counts ((w i64)) -> i64 !ffi (if (fx> w 15) 0 (progn (nt/nh-set! w 0) (clear-counts (fx+ w 1)))))
+;; Viewport size as the header check gives it.
+(def- side ((n i64)) -> f64 (if (or (fx< n 1) (fx> n 8192)) 1.0 (f64 n)))
+
+;; The passes without a light read 24 zero bytes from 88 on.
+(def- dark ((fr int) (off i64)) -> i64 (!io !ffi)
+  (if (fx= off 112) 0 (progn (same-word "no light" (list off) fr off 0) (dark fr (fx+ off 4)))))
+
+;; Parse the n-byte list and compare the frame with the model.
+(def- check ((m Mem) (n i64)) -> bool (!io !ffi)
+  (let ((dl (Mem-dl m)) (fr (Mem-fr m)))
+    (c-memset fr 165 120)
+    (clear-counts 10) (clear-model 20) (fset! 26 0.03) (fset! 27 0.05) (fset! 28 0.12)
+    (nt/nh-bump! (lists))
+    (let ((rc (parse dl n fr 112 (Mem-verts m) 5505024)) (cmds (ffi-read-u32 dl 8)))
+      (if (fx= rc 0) 0 (miss "list" (list n) (f64 rc) 0.0))
+      (walk (make-View m (side (ffi-read-u32 dl 16)) (side (ffi-read-u32 dl 20))) 40 (if (fx> cmds 4096) 4096 cmds) (ffi-read-u32 dl 12) nil)
+      (record fr 0)
+      (same-word "backdrop count" nil fr 36 (nt/nh-get 10)) (same-word "depth count" nil fr 40 (nt/nh-get 11))
+      (same-word "alpha count" nil fr 44 (nt/nh-get 12)) (same-word "glow count" nil fr 48 (nt/nh-get 13))
+      (same-word "triangles" nil fr 52 (nt/nh-get (tris))) (same-word "sound" nil fr 56 (nt/nh-get (sound)))
+      (dark fr 88) (same-word "frame guard" nil fr 112 2779096485) (same-word "vertex guard" nil (Mem-verts m) 5505024 2779096485)
+      (fx= (nt/nh-get (wrong)) 0))))
+
+;; Append words at off. Returns the end.
+(def- words! ((p int) (off i64) (ws (list i64))) -> i64 !ffi
+  (if (null ws) off (progn (nt/nh-w32! p off (car ws)) (words! p (fx+ off 4) (cdr ws)))))
+
+;; Finish a list that ends at n: header with this many commands on a w by h screen.
+(def- header! ((m Mem) (n i64) (cmds i64) (w i64) (h i64)) -> i64 !ffi
+  (progn (words! (Mem-dl m) 0 (list 1279543105 1 cmds n w h 0 0 0 0)) n))
+
+;; Bits of an f32.
+(def- bits ((m Mem) (x f64)) -> i64 !ffi (progn (ffi-write-f32 (Mem-fr m) 0 x) (ffi-read-u32 (Mem-fr m) 0)))
+;; Bits of every f32.
+(def- all-bits ((m Mem) (xs (list f64))) -> (list i64) !ffi (if (null xs) nil (cons (bits m (car xs)) (all-bits m (cdr xs)))))
+
+;; A command: its header word, its f32 operands and its last words.
+(defstruct Cmd (hdr i64) (fs (list f64)) (ws (list i64)))
+(def- cmd ((hdr i64) (fs (list f64)) (ws (list i64))) -> Cmd (make-Cmd hdr fs ws))
+
+;; Write each command after the last one. Returns the end of the list.
+(def- table! ((m Mem) (off i64) (cmds i64) (cs (list Cmd))) -> i64 !ffi
+  (if (null cs) (header! m off cmds 390 844)
+    (let ((c (car cs)))
+      (table! m (words! (Mem-dl m) off (cons (Cmd-hdr c) (append (all-bits m (Cmd-fs c)) (Cmd-ws c)))) (fx+ cmds 1) (cdr cs)))))
+
+;; Commands on every decision of the parser, in one list per row.
+(def- tables () -> (list (list Cmd))
+  (list
+    ;; A clear with no gradient, a gradient after it, then a clear that draws it.
+    (list (cmd 1 nil (list 269488383)) (cmd 12 nil (list 4278190335 16711935 0 0)) (cmd 1 nil (list 287454020)) (cmd 1 nil (list 4294967295)))
+    ;; Alpha 1 is dropped and 2 is kept. Alpha 251 is not opaque and 252 is, with and without depth and glow.
+    (list (cmd 2 (list 10.0 20.0 30.0 40.0) (list 4294967041 0)) (cmd 2 (list 10.0 20.0 -30.0 40.0) (list 4294967042 0))
+          (cmd 131077 (list 1.0 2.0 300.0 4.0 5.0 600.0) (list 305420027)) (cmd 131077 (list 1.0 2.0 300.0 4.0 5.0 600.0) (list 305420028))
+          (cmd 5 (list 1.0 2.0 300.0 4.0 5.0 600.0) (list 4294967295)) (cmd 4294902021 (list 1.0 2.0 300.0 4.0 5.0 600.0) (list 4294967295))
+          (cmd 131333 (list 1.0 2.0 300.0 4.0 5.0 600.0) (list 4294967295)))
+    ;; Discs below the least radius, plain and glowing.
+    (list (cmd 3 (list 100.0 200.0 0.25) (list 4294967295 0)) (cmd 259 (list 100.0 200.0 0.25) (list 4286611711 0))
+          (cmd 259 (list 100.0 200.0 -7.0) (list 4286611711 0)) (cmd 3 (list 100.0 200.0 45.5) (list 4286611584 0)))
+    ;; Lines around the shortest length and the least width, in each direction.
+    (list (cmd 4 (list 9.0 9.0 9.0009 9.0 4.0) (list 4294967295)) (cmd 4 (list 9.0 9.0 9.0011 9.0 4.0) (list 4294967295))
+          (cmd 260 (list 50.0 60.0 10.0 700.0 0.5) (list 2863311615)) (cmd 4 (list 0.0 0.0 0.0 0.0 3.0) (list 4294967295))
+          (cmd 4 (list 300.0 60.0 10.0 20.0 3.0) (list 2863311615)))
+    ;; Lights: too small, larger, equal and smaller. The first largest one wins.
+    (list (cmd 8 (list 30.0 40.0 9.0 0.5) (list 4278255615 0)) (cmd 8 (list 130.0 140.0 9.0 50.0) (list 16776960 0))
+          (cmd 8 (list 230.0 240.0 9.0 50.0) (list 65535 0)) (cmd 8 (list 330.0 340.0 9.0 49.0) (list 4294967295 0)))
+    ;; Stars: seed 0, more than 120, scrolling both ways, and none.
+    (list (cmd 262151 nil (list 0 1092616192 1065353216 0)) (cmd 13107207 nil (list 77 3296329728 1056964608 0))
+          (cmd 7864327 nil (list 4294967295 1203982336 1073741824 0))
+          (cmd 7864327 nil (list 9 3568807924 1065353216 0)) (cmd 1966087 nil (list 9 2130706432 1065353216 0)) (cmd 1966087 nil (list 9 2130706432 1090519040 0)) (cmd 7 nil (list 5 0 0 0)))
+    ;; Sounds: the last one that is not zero stays. Text and other commands without geometry are skipped by size.
+    (list (cmd 2314 nil (list 0 0 0 0)) (cmd 196614 nil (list 1 2 3 4 5 6)) (cmd 9994 nil (list 0 0 0 0)) (cmd 10 nil (list 0 0 0 0))
+          (cmd 9 nil (list 1 2 3 4 5 6 7 8)) (cmd 11 nil (list 1 2)) (cmd 8388614 nil (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37))
+          (cmd 2 (list 10.0 20.0 30.0 40.0) (list 4294967295 0)))
+    ;; Values that are not finite: nothing is drawn, and a width or radius that is not a number becomes the least one.
+    (list (cmd 2 nil (list 2143289344 0 1092616192 1092616192 4294967295 0)) (cmd 2 nil (list 0 0 2139095040 1092616192 4294967295 0))
+          (cmd 3 nil (list 1092616192 1092616192 2143289344 4294967295 0)) (cmd 3 nil (list 1092616192 1092616192 2139095040 4294967295 0))
+          (cmd 4 nil (list 0 0 1092616192 1092616192 2143289344 4294967295)) (cmd 4 nil (list 0 0 4286578688 1092616192 1092616192 4294967295))
+          (cmd 5 nil (list 0 0 0 1092616192 1092616192 2143289344 4294967295)) (cmd 262151 nil (list 5 2139095040 1065353216 0))
+          (cmd 262151 nil (list 5 1065353216 2143289344 0)) (cmd 8 nil (list 0 0 0 2139095040 4294967295 0)) (cmd 8 nil (list 2143289344 0 0 1092616192 4294967295 0)))
+    ;; Text that is too long and an unknown command each end the list before the sound.
+    (list (cmd 2 (list 10.0 20.0 30.0 40.0) (list 4294967295 0)) (cmd 8454150 nil nil) (cmd 2314 nil (list 0 0 0 0)))
+    (list (cmd 2 (list 10.0 20.0 30.0 40.0) (list 4294967295 0)) (cmd 13 nil nil) (cmd 2314 nil (list 0 0 0 0)))))
+
+;; Check each table, whole and with its last 4 to 24 bytes cut off.
+(def- check-tables ((m Mem) (ts (list (list Cmd)))) -> bool (!io !ffi)
+  (or (null ts) (and (cuts m (table! m 40 0 (car ts)) 0) (check-tables m (cdr ts)))))
+
+;; Check a list of n bytes, then the same list cut at the end.
+(def- cuts ((m Mem) (n i64) (cut i64)) -> bool (!io !ffi)
+  (or (fx> cut 24) (fx< (fx- n cut) 40)
+      (progn (nt/nh-w32! (Mem-dl m) 12 (fx- n cut)) (and (check m (fx- n cut)) (cuts m n (fx+ cut 4))))))
+
+;; Random operand: mostly on the screen, sometimes far outside, tiny or not finite.
+(def- operand ((m Mem) (s i64)) -> i64 !ffi
+  (if (fx= (fxmod (fxshr s 9) 23) 0) (nt/nh-pick (fxshr s 4) (list 0 2147483648 2143289344 2139095040 4286578688 1167867904 3315351552 897988541))
+    (bits m (f64- (f64/ (f64 (fxand (fxshr s 8) 65535)) 64.0) 100.0))))
+
+;; Append random operands, with a random color where the command has one.
+(def- operands! ((m Mem) (off i64) (i i64) (n i64) (color i64) (s i64)) -> i64 !ffi
+  (if (fx= i n) s
+    (progn
+      (nt/nh-w32! (Mem-dl m) off (if (fx= i color) (if (fx= (fxand (fxshr s 11) 1) 0) (fxor s 255) s) (operand m s)))
+      (operands! m (fx+ off 4) (fx+ i 1) n color (nt/nh-rnd s)))))
+
+;; Append k random commands. Returns the end and the next seed.
+(def- random! ((m Mem) (off i64) (k i64) (s0 i64)) -> (pair i64 i64) !ffi
+  (if (fx= k 0) (cons off s0)
+    (let* ((op (fx+ 1 (fxmod (fxshr s0 9) 12))) (s1 (nt/nh-rnd s0)) (b (nt/nh-pick s1 (list 0 0 1 5 16 65535 (fxand (fxshr s1 8) 127))))
+           (hdr (fx+ op (fx+ (fx* 256 (fxand (fxshr s1 14) 255)) (fx* 65536 (if (fx= op 6) (fxand b 127) b)))))
+           (n (size-of hdr)))
+      (nt/nh-w32! (Mem-dl m) off hdr)
+      (random! m (fx+ off n) (fx- k 1)
+               (operands! m (fx+ off 4) 1 (fxshr n 2) (nth op (list 0 1 5 4 6 7 0 1 5 0 0 0 1)) (nt/nh-rnd s1))))))
+
+;; Check i random lists on several screens. One in four is cut.
+(def- check-random ((m Mem) (i i64) (s i64)) -> bool (!io !ffi)
+  (or (fx= i 0)
+      (let* ((r (random! m 40 (fxand (fxshr s 8) 31) s)) (s2 (nt/nh-rnd (cdr r)))
+             (n (fx- (car r) (if (fx= (fxand (fxshr s2 8) 3) 0) (fx* 4 (fxand (fxshr s2 12) 7)) 0))) (n2 (if (fx< n 40) 40 n)))
+        (header! m n2 (nt/nh-pick s2 (list 40 40 3 4294967295)) (nt/nh-pick (fxshr s2 5) (list 390 390 360 8192 8193 0)) (nt/nh-pick (fxshr s2 8) (list 844 640 1 9000)))
+        (and (check m n2) (check-random m (fx- i 1) (nt/nh-rnd s2))))))
+
+;; Repeat one command until the list is full, to fill the vertex stream it goes to.
+(def- fill! ((m Mem) (off i64) (cmds i64) (c (list i64))) -> i64 !ffi
+  (if (fx> (fx+ off (fx* 4 (list-len c))) 262144) (header! m off cmds 390 844) (fill! m (words! (Mem-dl m) off c) (fx+ cmds 1) c)))
+(def- list-len ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ 1 (list-len (cdr xs)))))
+
+;; Fill each stream past its end. Only the first 4096 commands count, so the depth stream takes 12288 vertices.
+(def- check-full ((m Mem)) -> bool (!io !ffi)
+  (and (check m (fill! m 40 0 (list 3 1092616192 1092616192 1092616192 4294967295 0)))
+       (check m (fill! m 40 0 (list 8 1092616192 1092616192 0 1092616192 4294967295 0)))
+       (check m (fill! m 40 0 (list 65541 1092616192 1092616192 0 1092616192 1092616192 0 4294967295)))
+       (check m (fill! m (words! (Mem-dl m) 40 (list 12 1 2 0 0)) 1 (list 1 4294967295)))))
+
+;; Expect a refused list, and a frame record without counts.
+(def- refused ((what str) (rc i64) (want i64)) -> bool (!io !ffi)
+  (or (fx= rc want) (progn (miss what nil (f64 rc) (f64 want)) nil)))
+
+;; Headers that the shared check refuses, and buffers that are too short.
+(def- check-refused ((m Mem)) -> bool (!io !ffi)
+  (let* ((dl (Mem-dl m)) (fr (Mem-fr m)) (v (Mem-verts m)) (go (lambda ((n i64)) -> i64 (parse dl n fr 112 v 5505024))))
+    (header! m 40 0 390 844)
+    (and (refused "empty list" (go 40) 0) (refused "short list" (go 39) -1) (refused "short frame" (parse dl 40 fr 111 v 5505024) -1)
+         (refused "short vertices" (parse dl 40 fr 112 v 5505023) -1)
+         (progn (nt/nh-w32! dl 0 7) (refused "magic" (go 40) -2))
+         (progn (nt/nh-w32! dl 0 1279543105) (nt/nh-w32! dl 12 44) (refused "total" (go 40) -3)))))
+
+;; Compare n samples from i with a voice of this step, and return the envelope after them, or -1.
+(def- tone ((out int) (i i64) (n i64) (step f64) (k i64) (env f64)) -> f64 (!io !ffi)
+  (if (fx= i n) env
+    (let ((ph (f64* step (f64 (fx+ k 1)))))
+      (if (f64< (fabs (f64- (ffi-read-f32 out (fx* i 4)) (f64* (f64* (c-sin (f64+ ph (f64* 0.45 (c-sin (f64* ph 2.0))))) env) 0.18))) 2e-05)
+        (tone out (fx+ i 1) n step (fx+ k 1) (f64* env 0.9992))
+        (progn (miss "voice" (list i k) (ffi-read-f32 out (fx* i 4)) 0.0) -1.0)))))
+
+;; Sample memory of channel c: 8192 bytes of the list memory.
+(def- channel ((m Mem) (c i64)) -> int !ffi (ffi-ptr-add (Mem-dl m) (fx* c 8192)))
+
+;; Write the AudioBuffer of channel c and the ones after it. A byte size of -1 is a channel without memory.
+(def- buffers! ((m Mem) (abl int) (c i64) (sizes (list i64))) -> i64 !ffi
+  (if (null sizes) c
+    (let ((b (ffi-ptr-add abl (fx+ 8 (fx* 16 c)))) (gone (fx< (car sizes) 0)))
+      (words! b 0 (list 1 (if gone 1200 (car sizes))))
+      (ffi-write-i64 b 8 (if gone 0 (channel m c)))
+      (buffers! m abl (fx+ c 1) (cdr sizes)))))
+
+;; Render a block into channels of these byte sizes. The voice and the AudioBufferList use the frame memory.
+(def- play ((m Mem) (sizes (list i64)) (frames i64) (rate f64)) -> i64 !ffi
+  (let* ((abl (ffi-ptr-add (Mem-fr m) 32)) (n (buffers! m abl 0 sizes)))
+    (words! abl 0 (list n 0))
+    (render (Mem-fr m) 16 abl (fx+ 8 (fx* 16 n)) frames rate)))
+
+;; Channels of a 300-frame block: each one in turn is the shortest, empty or without memory, or longer than the block.
+(def- layouts () -> (list (list i64))
+  (list (list 40 1200 800) (list 1200 40 0) (list -1 1200 43) (list 0 1200 -1) (list -1 -1 -1) (list 400 2000 1200)))
+
+;; Check that channel c and the ones after it hold the block up to their own lengths, and nothing more.
+(def- filled ((m Mem) (c i64) (sizes (list i64)) (step f64) (k i64) (env f64)) -> bool (!io !ffi)
+  (or (null sizes)
+      (let* ((own (fxshr (car sizes) 2)) (n (cond ((fx< own 0) 0) ((fx> own 300) 300) (t own))))
+        (and (f64> (tone (channel m c) 0 n step k env) -1.0)
+             (refused "past the channel" (ffi-read-u32 (channel m c) (fx* n 4)) 1111638594)
+             (filled m (fx+ c 1) (cdr sizes) step k env)))))
+
+;; Render a block for each layout. Each block goes on where the last one ended, whatever its channels took.
+(def- check-channels ((m Mem) (ls (list (list i64))) (step f64) (k i64) (env f64)) -> bool (!io !ffi)
+  (or (null ls)
+      (progn (c-memset (Mem-dl m) 66 24576)
+             (and (refused "channel block" (play m (car ls) 300 48000.0) (if (f64> env 0.0) 1 0))
+                  (filled m 0 (car ls) step k env)
+                  (check-channels m (cdr ls) step (fx+ k 300) (f64* env 0.7865523))))))
+
+;; Play one sound in blocks on a fresh voice until it is silent. Sounds above 32 play as 32.
+(def- check-tone ((m Mem) (sfx i64) (rate f64)) -> bool (!io !ffi)
+  (let ((v (Mem-fr m)) (out (Mem-dl m))
+        (step (f64/ (f64* 6.283185307179586 (f64 (fx+ 220 (fx* 95 (if (fx> sfx 32) 32 sfx))))) (if (f64< rate 8000.0) 8000.0 rate))))
+    (c-memset v 0 16)
+    (trigger v 16 sfx)
+    (let* ((r1 (play m (list 1200) 300 rate)) (cue (ffi-read-u32 v 0)) (e1 (tone out 0 300 step 0 0.7))
+           (_ (c-memset out 165 4096)) (r2 (play m (list 800) 500 rate)) (e2 (tone out 0 200 step 300 e1)) (guard (ffi-read-u32 out 800))
+           (r3 (play m (list 400) 100 rate)) (e3 (tone out 0 100 step 800 (f64* e2 0.7865919)))
+           (r4 (play m (list 0) 9000 rate)) (_ (c-memset out 165 4096)) (r5 (play m (list 400) 100 rate)))
+      (or (and (fx= r1 1) (fx= cue 0) (fx= r2 1) (fx= guard 2779096485) (fx= r3 1) (f64> e3 0.0) (fx= r4 1) (fx= r5 0)
+               (fx= (ffi-read-u32 out 0) 0) (fx= (ffi-read-u32 out 396) 0) (fx= (ffi-read-u32 out 400) 2779096485))
+          (progn (miss "voice blocks" (list sfx r1 cue r2 guard r3 r4 r5) e3 0.0) nil)))))
+
+;; A short voice or AudioBufferList is refused, and the posted sound stays.
+(def- check-short-voice ((m Mem)) -> bool (!io !ffi)
+  (let* ((v (Mem-fr m)) (abl (ffi-ptr-add v 32)) (go (lambda ((n i64) (k i64)) -> i64 (render v n abl k 300 48000.0))))
+    (words! v 0 (list 7 7 7 7))
+    (words! abl 0 (list 0 0))
+    (and (refused "trigger on 3 bytes" (trigger v 3 4) -1) (refused "trigger on 15 bytes" (trigger v 15 4) -1)
+         (refused "trigger on -1 bytes" (trigger v -1 4) -1)
+         (refused "voice of 3 bytes" (go 3 8) -1) (refused "voice of 15 bytes" (go 15 8) -1) (refused "voice of -16 bytes" (go -16 8) -1)
+         (refused "list of 7 bytes" (go 16 7) -1) (refused "list of -4 bytes" (go 16 -4) -1)
+         (fx= (same-word "posted sound" nil v 0 7) 0) (fx= (nt/nh-get (wrong)) 0))))
+
+;; Set the number of channels in the AudioBuffer headers from b on.
+(def- chans! ((abl int) (b i64) (ns (list i64))) -> i64 !ffi
+  (if (null ns) b (progn (nt/nh-w32! abl b (car ns)) (chans! abl (fx+ b 16) (cdr ns)))))
+
+;; Expect a render with this buffer count, these channels per buffer and an AudioBufferList of n bytes to be refused. The
+;; posted sound stays, and no channel changes.
+(def- refused-abl ((m Mem) (what str) (count i64) (ns (list i64)) (n i64)) -> bool (!io !ffi)
+  (let* ((v (Mem-fr m)) (abl (ffi-ptr-add v 32)))
+    (c-memset (Mem-dl m) 66 24576)
+    (buffers! m abl 0 (list 1200 1200 1200 1200))
+    (words! abl 0 (list count 0))
+    (chans! abl 8 ns)
+    (words! v 0 (list 7 7 7 7))
+    (and (refused what (render v 16 abl n 300 48000.0) -1) (words-ok what v 0 (list 7 7 7 7))
+         (words-ok what (channel m 0) 0 (list 1111638594 1111638594)) (words-ok what (channel m 1) 0 (list 1111638594 1111638594)))))
+
+;; Render one valid buffer in a 72-byte AudioBufferList. The three headers after it are not valid: two channels, 1200
+;; bytes and the address 0xdeadbeef.
+(def- render-one ((m Mem)) -> i64 !ffi
+  (let ((abl (ffi-ptr-add (Mem-fr m) 32)))
+    (c-memset (Mem-dl m) 66 8192)
+    (buffers! m abl 0 (list 1200))
+    (words! abl 0 (list 1 0))
+    (words! abl 24 (list 2 1200 3735928559 0 2 1200 3735928559 0 2 1200 3735928559 0))
+    (render (Mem-fr m) 16 abl 72 300 48000.0)))
+
+;; Only the buffers that mNumberBuffers counts are used, for sound and for silence. A list too short for its count or with
+;; interleaved channels is refused. The counts 268435456 and 4294967295 would fit if their size wrapped at 32 bits.
+(def- check-buffer-count ((m Mem)) -> bool (!io !ffi)
+  (let ((v (Mem-fr m)))
+    (and (refused-abl m "two buffers in 24 bytes" 2 (list 1) 24) (refused-abl m "two buffers in 39 bytes" 2 (list 1) 39)
+         (refused-abl m "one buffer in 8 bytes" 1 (list 1) 8) (refused-abl m "268435456 buffers" 268435456 (list 1 1 1 1) 72)
+         (refused-abl m "4294967295 buffers" 4294967295 (list 1 1 1 1) 72)
+         (refused-abl m "interleaved stereo" 1 (list 2) 24) (refused-abl m "interleaved second buffer" 2 (list 1 2) 40)
+         (refused-abl m "buffer of no channels" 1 (list 0) 24)
+         (progn (c-memset v 0 16) (trigger v 16 4) (refused "one buffer of 72 bytes" (render-one m) 1))
+         (filled m 0 (list 1200) (f64/ (f64* 6.283185307179586 600.0) 48000.0) 0 0.7)
+         (progn (c-memset v 0 16) (refused "silent buffer of 72 bytes" (render-one m) 0)) (filled m 0 (list 1200) 0.0 0 0.0))))
+
+;; A voice stays silent before its first sound and after sound 0. Sound 4 is 600 Hz.
+(def- check-voice ((m Mem)) -> bool (!io !ffi)
+  (let ((v (Mem-fr m)))
+    (and (check-short-voice m) (check-buffer-count m) (progn (c-memset v 0 16) (refused "sound 0" (trigger v 16 0) 0)) (check-channels m (layouts) 0.0 0 0.0)
+         (refused "sound 4" (trigger v 16 4) 1) (check-channels m (layouts) (f64/ (f64* 6.283185307179586 600.0) 48000.0) 0 0.7)
+         (check-tone m 1 44100.0) (check-tone m 32 48000.0) (check-tone m 200 48000.0) (check-tone m 9 100.0))))
+
+;; Compare words from off.
+(def- words-ok ((what str) (p int) (off i64) (ws (list i64))) -> bool (!io !ffi)
+  (or (null ws) (and (fx= (same-word what (list off) p off (car ws)) 0) (fx= (nt/nh-get (wrong)) 0) (words-ok what p (fx+ off 4) (cdr ws)))))
+
+;; Check input frames over 200 ticks, free and with a finger down.
+(def- check-input ((m Mem) (tick i64) (down i64)) -> bool (!io !ffi)
+  (or (fx> tick 200)
+    (let ((p (Mem-dl m))
+          (x (bits m 12.5))
+          (y (bits m 700.25)))
+      (c-memset p 165 80)
+      (let ((rc (input p 64 tick down 390 844 12.5 700.25)))
+        (if (fx= down 1) (if (fx= (ffi-read-u32 p 16) x) 0 (miss "finger" (list tick) (ffi-read-f32 p 16) 12.5))
+          (same "sweep" (list tick) p 16 (f64+ 195.0 (f64* 90.0 (c-sin (f64* (f64 tick) 0.05))))))
+        (and (refused "input" rc 64)
+          (words-ok "input"
+            p
+            0
+            (list 1313425217
+              1
+              (cond
+                ((fx= down 1) 16)
+                ((fx< (fxmod tick 90) 45) 8)
+                (t 4))
+              (if (fx= (fxmod tick 18) 0) 16 0)))
+          (words-ok "input" p 20 (list y down 390 844 65536 0 0 0 0 0 0 2779096485))
+          (check-input m (fx+ tick (fx- 1 down)) (fx- 1 down)))))))
+
+;; Check the override values, in hundredths, and the zero bytes after them.
+(def- check-values ((p int) (off i64) (xs (list i64))) -> bool (!io !ffi)
+  (cond
+    ((null xs) (words-ok "override tail" p off (list 0 0)))
+    ((f64= (ffi-read-f64 p off) (f64/ (f64 (car xs)) 100.0))
+     (check-values p (fx+ off 8) (cdr xs)))
+    (t
+     (progn (miss "override" (list off) (ffi-read-f64 p off) (f64/ (f64 (car xs)) 100.0)) nil))))
+(def- check-override ((m Mem)) -> bool (!io !ffi)
+  (let ((p (Mem-dl m)))
+    (c-memset p 165 540)
+    (and (refused "short input" (input p 63 1 0 1 1 0.0 0.0) -1) (refused "short override" (override p 527 9) -1)
+         (words-ok "refused frames" p 0 (list 2779096485 2779096485)) (refused "override" (override p 528 9) 528)
+         (words-ok "override" p 0 (list 1448036161 65537 9 0)) (words-ok "override end" p 520 (list 0 0 2779096485))
+         (check-values p 16 (list 3000 54 21500 115 380 500 110 160 210 200 120 180 420 220 135 150)))))
+
+;; Run every family, then print the counts.
+(def main () -> i64 (!io !ffi)
+  (let* ((_ (nt/nh-open nil)) (m (make-Mem (c-calloc 1 262200) (c-calloc 1 128) (c-calloc 1 5505032))))
+    (c-memset (ffi-ptr-add (Mem-verts m) 5505024) 165 8)
+    (if (and (check-refused m) (check-tables m (tables)) (check-random m 1500 4242) (check-full m) (check-voice m)
+             (check-input m 1 0) (check-override m))
+      (progn (print (cat "APPLE_OK lists=" (str (nt/nh-get (lists))) " vertices=" (str (nt/nh-get (seen))))) 0)
+      1)))
