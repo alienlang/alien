@@ -397,6 +397,9 @@
 ;;;         and control-char rejection, DoS budgets, absolute error offsets) and canonical unquoted
 ;;;         section / key-value emitters (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
+;;;   yaml_checked yaml_checked YAML 1.2 lexical and block/flow structure validator with fixed resource bounds and
+;;;         canonical double-quoted scalar emitter (--strict-types --caps none, -O2 --fail-on-opt-fallback,
+;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
 ;;;   jpeg_checked jpeg_checked ITU-T T.81 JPEG anti-CVE marker/frame/DQT/DHT/SOS/DRI/RST validator and
 ;;;         checked 1x1 baseline encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact; also run under jpeg and all without duplication).
@@ -6555,6 +6558,8 @@
     (sec "pdf_checked" '((rat run-checked-codec "pdf_checked" "tests/stdlib/checked/pdf_checked_test.aln" "PDF_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section arrow_ipc_checked: Arrow IPC conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "arrow_ipc_checked" '((rat run-checked-codec "arrow_ipc_checked" "tests/stdlib/checked/arrow_ipc_checked_test.aln" "ARROW_IPC_CHECKED_OK ALL_TESTS_PASSED")))
+    ;; Section yaml_checked: YAML 1.2 validator and scalar emitter conformance on x86-64, AArch64, and Wasm32 compact.
+    (sec "yaml_checked" '((rat run-checked-codec "yaml_checked" "tests/stdlib/checked/yaml_checked_test.aln" "YAML_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section toml_checked: TOML v1.0 wire validator and canonical emitter conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "toml_checked" '((rat run-checked-codec "toml_checked" "tests/stdlib/checked/toml_checked_test.aln" "TOML_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section csv_checked: RFC 4180 CSV checked wire validator and canonical emitter on x86-64, AArch64, and Wasm32 compact.
@@ -7110,7 +7115,7 @@
            (list "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "json_checked" "graphql_checked" "peg"
+    "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "json_checked" "graphql_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "sexp_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))))
@@ -7205,7 +7210,7 @@
    (append (media-sections)
            (list "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "json_checked" "graphql_checked" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "json_checked" "graphql_checked" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))))
 
 ;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,

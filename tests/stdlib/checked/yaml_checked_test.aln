@@ -1,0 +1,689 @@
+;;; tests/stdlib/checked/yaml_checked_test.aln -- YAML 1.2 checked validator and canonical scalar emitter:
+;;; exact error codes, every limit at its boundary, extreme spans, affine reuse, and parity with data.yaml.
+
+(import yaml_checked :as yc)
+(import data.yaml :as y)
+(import result :as res)
+
+;; Stop at the first failed check, naming it.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "yaml_checked_test: " label))))
+
+;; Copy the bytes of s into o at p.
+(def- fill ((s str) (i i64) (p i64) (o !u8-vec)) -> !u8-vec
+  (if (>= i (len s)) o (fill s (+ i 1) p (u8-vec-set o (+ p i) (byte s i)))))
+
+;; Byte vector with the contents of s.
+(def- bytes-of ((s str)) -> !u8-vec (fill s 0 0 (u8-vec-make (len s) 0)))
+
+;; Bytes [i, e) as a string.
+(def- text-of ((b &u8-vec) (i i64) (e i64) (sb !strbuf)) -> str
+  (if (>= i e) (strbuf-to-str sb) (text-of b (+ i 1) e (strbuf-push-byte! sb (u8-vec-ref b i)))))
+
+;; Whole vector as a string.
+(def- text ((b &u8-vec)) -> str (text-of b 0 (u8-vec-len b) (strbuf-new (u8-vec-len b))))
+
+;; String of the given byte values.
+(def- bs ((xs (list i64)) (acc str)) -> str (if (null xs) acc (bs (cdr xs) (cat acc (bytes-byte (car xs))))))
+
+;; k copies of s.
+(def- rep-loop ((s str) (k i64) (sb !strbuf)) -> str
+  (if (<= k 0) (strbuf-to-str sb) (rep-loop s (- k 1) (strbuf-push-str! sb s))))
+
+;; k copies of s.
+(def- rep ((s str) (k i64)) -> str (rep-loop s k (strbuf-new (* k (len s)))))
+
+;; Status under given limits. The input sits between '"' bytes, so any read outside the span changes the result.
+(def- run ((s str) (flags i64) (lim &i64-vec)) -> i64
+  (let ((b (bytes-of (cat "\"\"" s "\"\"")))) (yc/yaml-validate b 2 (len s) flags lim)))
+
+;; Status under the default limits.
+(def- code ((s str)) -> i64 (run s 0 (yc/yaml-limits-default)))
+
+;; Every input has the wanted status; an accepted input returns its full length.
+(def- all-code ((want i64) (xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((= (code (car xs)) (if (= want 0) (len (car xs)) want)) (all-code want (cdr xs)))
+    (t (error (cat "yaml_checked_test: want " (str want) " got " (str (code (car xs))) " for " (str (list (car xs))))))))
+
+;; Whether data.yaml parses s as a stream.
+(def- parses? ((s str)) -> bool (match (y/yaml-parse-all s) ((res/Ok _) t) ((res/Err _) nil)))
+
+;; Inputs that both implementations accept, with nothing outside the shared profile.
+(def- both-ok ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((and (= (code (car xs)) (len (car xs))) (parses? (car xs))) (both-ok (cdr xs)))
+    (t (error (cat "yaml_checked_test: not accepted by both (" (str (code (car xs))) "): " (str (list (car xs))))))))
+
+;; Inputs that both implementations reject, here with an exact code.
+(def- both-bad ((want i64) (xs (list str))) -> bool
+  (and (all-code want xs) (none-parse xs)))
+
+;; No input parses with data.yaml.
+(def- none-parse ((xs (list str))) -> bool
+  (cond ((null xs) t) ((parses? (car xs)) (error (cat "yaml_checked_test: data.yaml accepts " (str (list (car xs))))))
+        (t (none-parse (cdr xs)))))
+
+;; Accepted block, flow, scalar, property and stream forms.
+(def- accepted () -> bool
+  (and
+    (both-ok (list "" "\n" "# c" " # c\n\t\n" "x" "a: 1\n" "a: 1\r\nb: 2\r\n" "a: 1\rb: 2" "a:\n- 1\n- 2\nb: 3\n" "- - 1\n  - 2\n- 3\n"
+                   "- a: 1\n  b: 2\n- c: 3\n" "a:\n  b:\n    c: d\ne: f\n" "a:\nb:\n" "-\n-\n" "? a\n: b\n" "? a\nb: c\n" ": v\n" "?\n" "  a: 1\n  b: 2\n"
+                   "a: b:c\n" "a: b#c\n" "a: b # c\n" "http://x:80/#f" "-a" "- -1\n" "?x" ":x" "a:\tb\n" "-\tx\n" "a: \t# c\n  b: 1\n" "a: x\n  y\n\n  z\n" "hello\n- item\n"
+                   "a: x\n  \ty\n" "a:\n  - b\n  -\n    c: d\n" "\"k\": v\n'l' : w\n"))
+    (both-ok (list "[]" "{}" "[a, b]" "[a, b,]" "[a: 1, b]" "{a: 1, b, c: }" "{\"a\":1}" "{\"a\":b}" "{\"a\" #c\n:b}" "[{\"a\":b}, {'c':d}]"
+                   "{'a':[1,{}]}" "[a b\n c]" "[a, # c\n b]" "{? a : b}" "[? a : b]" "{: x}" "[\n]\n" "{\n\t\"a\": [\n\t\t1]}" "[ key\n  : value ]"
+                   "[a #c\n: b]" "{a #c\n: b}" "- [a]\n- {b: c}\n" "[&a x, *a]" "[&a , b]" "[!!str , b]" "{a: b:c, d: 'e'}" "[-1, :x, a?]"
+                   "[[a], [b]]" "[a:b]" "[http://x]" "a: x # c: d\n" "a: x\n \t# c\nb: 1\n"))
+    (both-ok (list "\"\\0\\a\\b\\t\\\t\\n\\v\\f\\r\\e\\ \\\"\\/\\\\\\N\\_\\L\\P\"" "\"\\x41\\u0042\\U0001F600\\uD83D\\uDE00\\uD7FF\\uE000\"" "\"a\\\n  b\"" "\"a\n\n  b\"" "'it''s'" "''" "\"\"" "k: 'a\n b'\n"
+                   "'a # b: c'" "\"[\""))
+    (both-ok (list "|\n a\n b\n" ">\n a\n\n  b\n" "k: |-\n  a\nl: >+2\n    b\nm: |2-\n   c\n" "k: |\nl: x\n" "- |\n a\n- >\n b\n" "|" "| # c\n x" "k: |\n  a\n # end\n" "--- |\n a\n" "k: |\n  # text\n  %x\n"))
+    (both-ok (list "&a x" "!!str x" "&a !!str x" "!!str &a x" "a: &x 1\nb: *x\n" "&k a: 1\n" "- &a\n- *a\n" "a: &x\n  b: c\n" "a: &x\n- b\n" "&m\n&k key: v\n" "a: &x k\n*x : v\n" "!<tag:yaml.org,2002:str> x"
+                   "! x" "[!, b]" "%TAG !e! tag:yaml.org,2002:\n---\n!e!str x" "%TAG !my-1! tag:yaml.org,2002:\n---\n!my-1!int 7"))
+    (both-ok (list "---\n" "--- x\n" "--- &a x\n" "---\na\n---\nb\n...\n---\nc" "...\n" "a\n...\n# c\n...\nb\n" "%YAML 1.2\n---\nx" "%YAML 1.1 # c\n---\nx" "%FOO bar\n---\nx" "%TAG !e! tag:e/\n---\nx" "a\n...\n%YAML 1.2\n---\nb"
+                   "---x" "--- # c\nx" "a---" "...x" "---\tx"))))
+
+;; Rejected structure, each with its exact code and rejected by data.yaml too.
+(def- rejected () -> bool
+  (and
+    (both-bad -10 (list "\ta: 1\n" "a:\n\tb: 1\n" "a:\n  \tb: 1\n" "foo:\n \tbar\n" "-\ta: 1\n" "-\t- a\n" "?\ta: 1\n" "a: |\n\tb\n" "- 'a\n\tb'\n" "a: |\n   b\n \tc\n" "- a: x\n\ty\n"))
+    (both-bad -11 (list "a:\n  b: 1\n c: 2\n" "- [x]\n  y\n" "[a]\n[b]\n" "'a'\nb\n" "a: 'x'\nb\n" "- 'a'\nb: c\n" "a: 'x'\n- b\n" "- a: 'x'\n - b\n" "- 'a\nb'\n" "'k': 'v'\n  l: m\n"
+                        "a: x # c\n  y\n" "a: x\n  # c\n  y\n" "a: x\n \t# c\n  y\n" "a:\n- b\nc: d\n- e" "a:\n- b\nc: d\n- e\n"))
+    (both-bad -12 (list "\"" "'" "\"a" "'a''" "\"\\q\"" "\"\\x4\"" "\"\\xg0\"" "\"\\u123\"" "\"\\u12g4\"" "\"\\uD800\"" "\"\\uDC00\"" "\"\\uD800\\u0041\"" "\"\\uD800\\uD800\"" "\"\\uD800x\"" "\"\\U00110000\""
+                        "\"\\U0000D800\"" "\"\\U0001F60\"" "\"\\" "[\"\\'\"]" "{\"a}" "\"\\UFFFFFFFF\""))
+    (both-bad -13 (list "[" "{" "[a" "[a}" "{a]" "[[a]" "[{]}" "[,]" "[a,,b]" "{,}" "[a, 'b' c]" "['a' 'b']" "{a: b: c}" "['a'\nb]" "[a # c\nb]" "[a\n # c\n b]" "[a,#c\n]" "[-]" "[%x]" "[@]" "[|]"
+                        "[a, {b: c]" "[[a] [b]]" "{a: 'b' : c}" "[- a]" "[a\n[b]]" "[a #c\n:b]" "[a\n#c\n:b]" "{a: 1, b #c\n:c}" "[&a x, {*a :b}]" "[*a :b]"
+                        "[: [: ]: ]" "{a: b\nc\n: d}" "{a: [b: c] : d}"))
+    (both-bad -14 (list "&" "*" "& a" "&a &b x" "!a !b x" "&a\n&b x\n" "!!a\n!!b x\n" "[&a &b x]" "&a[x]" "&a,b" "!<a b> x" "!<a" "k: &a *b\n" "[&a *b]" "[&]" "[*]" "&a\n*b\n"
+                        "a: !\"b\"" "k: !<> z" "k: !%2 z" "k: !%2G z" "k: !%" "k: !<%2> z" "k: !<\"a\"> z" "k: !! z" "k: !!!str z" "k: !e! z" "k: !a_1!b z" "k: !a!b!c z" "k: !a<b> z" "k: !a\\b z"
+                        "[!\"b\"]" "[!<>]" "[!%2]" "!%41!b x" "!!a!b x"))
+    (both-bad -15 (list "[a\n---\n]" "[a\n...\n]" "'a\n---\nb'" "\"a\n... \nb\"" "%a: b\n" "%YAML 1.2\n" "%YAML 1.2\nx" "%YAML 1.2\n...\n" "%YAML 2.0\n---\n" "%YAML 1\n---\n" "%YAML 1.\n---\n" "%YAML 1.2x\n---\n" "%YAML 1.2 x\n---\n" "% x\n---\n" "%\n---\n" "... x\n"))
+    (both-bad -16 (list "a: b: c\n" "a: 1\n b: 2\n" "[a] b" "[a]b: c]" "*a,b" "'a' b" "a: - b\n" "--- - a\n" "--- a: b\n" "@a" "`a" "a: %b\n" "a: @b\n" "'a'#c" "a: ]\n" "- }" "- , a" "\"a\": \"b\": c\n" ": - a\n" ": a: b\n" "*a b\n" "a: x\n  y: z\n"))
+    (both-bad -17 (list "|0\n a" "|x\n a" "|--\n a" "|22\n a" "|-+\n a" "|#c\n a" "|- x\n a" "|\n    \n  a\n" "k: >1-2\n a"))
+    ;; Documented differences: these depend on meaning, or data.yaml is narrower or wider than the grammar.
+    (all-code 0 (list "*nope\n" "a: 1\na: 2\n" "!!int x\n" "[a]: b\n" "[{a}:b]" "{[a]:b}" "[? \"b\":a]" "{a: b}: c\n" "? - a\n: - b\n" "? [a]\n" "%TAG x y\n---\n" "a: &a [*a]\n" "?\n- a\n" "? a\n:\n- b\n"
+                      "!foo/bar:1?x=2&y=%20#f x" "!!custom%41 x" "!e-1!tag~name x" "!<urn:example:a,b[1]> x"))
+    (none-parse (list "[{a}:b]" "{[a]:b}" "[? \"b\":a]"))
+    (all-code -16 (list "- &x - c\n" "&x - c\n" "&a ? b" "&a ? b\n" "- &a ? b\n"))))
+
+;; Every scalar is embedded in a plain, quoted and commented position; the code is the same in all of them.
+(def- text-code ((want i64) (xs (list (list i64)))) -> bool
+  (or (null xs)
+      (let ((s (bs (car xs) "")))
+        (and (if (= want 0)
+               (all-code 0 (list (cat "a" s) (cat "'" s "'") (cat "# " s "\n") (cat "|\n x" s)))
+               (both-bad want (list (cat "a" s) (cat "'" s "'") (cat "# " s "\n") (cat "|\n x" s) s (cat "a" s "b"))))
+             (text-code want (cdr xs))))))
+
+;; UTF-8 lead, second, third and fourth byte limits, truncation at the span end, and forbidden characters.
+(def- characters () -> bool
+  (and
+    (text-code 0 (list (list 32) (list 126) (list 194 133) (list 194 160) (list 223 191) (list 224 160 128) (list 224 191 191) (list 225 128 128) (list 236 191 191) (list 237 159 191) (list 238 128 128)
+                       (list 239 191 189) (list 239 187 191) (list 240 144 128 128) (list 241 128 128 128) (list 243 191 191 191) (list 244 143 191 191)))
+    (text-code -2 (list (list 128) (list 191) (list 192 128) (list 193 191) (list 194) (list 194 127) (list 194 192) (list 223 192) (list 224 159 191) (list 224 128 128) (list 224 160) (list 224 160 127) (list 224 160 192)
+                        (list 225 127 128) (list 225 192 128) (list 225 128 127) (list 225 128 192) (list 237 160 128) (list 237 191 191) (list 239 128 65) (list 240 143 191 191) (list 240 144 127 128) (list 240 144 192 128)
+                        (list 240 144 128) (list 240 144 128 127) (list 240 144 128 192) (list 241 127 128 128) (list 241 192 128 128) (list 243 128 65 128) (list 243 128 128 65) (list 244 144 128 128) (list 244 143 191 127)
+                        (list 244 143 192 128) (list 245 128 128 128) (list 248 136 128 128 128) (list 254) (list 255)))
+    (text-code -3 (list (list 0) (list 1) (list 8) (list 11) (list 12) (list 14) (list 27) (list 31) (list 127) (list 194 128) (list 194 132) (list 194 134) (list 194 159) (list 239 191 190) (list 239 191 191)))))
+
+;; Accept s exactly at limit slot value v, and give error e at v - 1.
+(def- edge ((s str) (e i64) (at (list i64)) (under (list i64))) -> bool
+  (and (chk (cat "at limit: " s) (= (run s 0 (limits at)) (len s))) (chk (cat "under limit: " s) (= (run s 0 (limits under)) e))))
+
+;; Limits from six numbers.
+(def- limits ((xs (list i64))) -> !i64-vec
+  (yc/yaml-limits-new (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)))
+
+;; Each limit accepts its exact value and rejects one less; invalid limit vectors are argument errors.
+(def- bounds () -> bool
+  (let ((mx 1152921504606846975) (b (bytes-of "a")))
+    (and
+      (edge "a: [{b: c}]" -7 (list 3 9 0 0 99 99) (list 2 9 0 0 99 99)) (edge "- - - x" -7 (list 3 9 0 0 99 99) (list 2 9 0 0 99 99))
+      (edge "[a: [b]]" -7 (list 3 9 0 0 99 99) (list 2 9 0 0 99 99)) (edge "[{a: [b]}]" -7 (list 3 9 0 0 99 99) (list 2 9 0 0 99 99))
+      (edge "[a]: b" -7 (list 2 9 0 0 99 99) (list 1 9 0 0 99 99)) (edge "x: 1\n[a]: b" -7 (list 2 9 0 0 99 99) (list 1 9 0 0 99 99))
+      (edge "[a: b]" -7 (list 2 9 0 0 99 99) (list 1 9 0 0 99 99)) (edge "[? [a]]" -7 (list 3 9 0 0 99 99) (list 2 9 0 0 99 99))
+      (edge "[? a]" -7 (list 2 9 0 0 99 99) (list 1 9 0 0 99 99)) (edge "[? ]" -7 (list 2 9 0 0 99 99) (list 1 9 0 0 99 99))
+      (edge "[[: ]]" -7 (list 3 9 0 0 99 99) (list 2 9 0 0 99 99)) (edge "[[: ]: ]" -7 (list 4 9 0 0 99 99) (list 3 9 0 0 99 99))
+      (edge "[[a]: b]" -7 (list 3 9 0 0 99 99) (list 2 9 0 0 99 99)) (edge "[[a], b: c]" -7 (list 2 9 0 0 99 99) (list 1 9 0 0 99 99))
+      (edge "[[[a], x]: b]" -7 (list 4 9 0 0 99 99) (list 3 9 0 0 99 99))
+      (edge "[[[a]: b]: c]" -7 (list 5 9 0 0 99 99) (list 4 9 0 0 99 99)) (edge "[[[]:a]:b]" -7 (list 5 9 0 0 99 99) (list 4 9 0 0 99 99))
+      (edge "[a: [b], c: d]" -7 (list 3 9 0 0 99 99) (list 2 9 0 0 99 99))
+      (edge (cat "[[" (rep "[" 55) "a" (rep "]" 55) ", " (rep "[" 51) "[b: c]" (rep "]" 51) "]: d]")
+            -7 (list 58 1 0 0 9 999) (list 57 1 0 0 9 999))
+      (edge (cat "[[" (rep "[" 55) "a" (rep "]" 55) ", " (rep "[" 49) "[b: c]" (rep "]" 49) "]: d]")
+            -7 (list 58 1 0 0 9 999) (list 57 1 0 0 9 999))
+      (chk "57 nested braceless keys" (= (run (cat (rep "[" 57) "a]" (rep ":b]" 56)) 0 (limits (list 58 1 0 0 9 999))) -7))
+      (edge "a:\n  b:\n  - c" -7 (list 3 9 0 0 99 99) (list 2 9 0 0 99 99)) (edge "a\n\nb" -4 (list 1 3 0 0 99 99) (list 1 2 0 0 99 99))
+      (edge "a\n" -4 (list 1 1 0 0 9 9) (list 1 0 0 0 9 9)) (edge "a\r\nb" -4 (list 1 2 0 0 9 9) (list 1 1 0 0 9 9))
+      (edge "&a x" -8 (list 1 9 1 0 9 9) (list 1 9 0 0 9 9)) (edge "[&a x, {&b y: 1}]" -8 (list 2 9 2 0 99 99) (list 2 9 1 0 99 99)) (edge "&a k: &b v" -8 (list 1 9 2 0 99 99) (list 1 9 1 0 99 99))
+      (edge "[&a x]: &b y" -8 (list 2 9 2 0 99 99) (list 2 9 1 0 99 99)) (edge "{[&a x]: &b y}" -8 (list 2 9 2 0 99 99) (list 2 9 1 0 99 99))
+      (edge "- *a\n- [*b, *c]" -9 (list 2 9 0 3 99 99) (list 2 9 0 2 99 99)) (edge "*a : *b" -9 (list 1 9 0 2 99 99) (list 1 9 0 1 99 99))
+      (edge "[*a]: *b" -9 (list 2 9 0 2 99 99) (list 2 9 0 1 99 99))
+      (edge "abcd" -6 (list 1 9 0 0 4 9) (list 1 9 0 0 3 9)) (edge "'ab'" -6 (list 1 9 0 0 4 9) (list 1 9 0 0 3 9)) (edge "[abcd]" -6 (list 1 9 0 0 4 9) (list 1 9 0 0 3 9))
+      (edge "|\n ab" -6 (list 1 9 0 0 5 9) (list 1 9 0 0 4 9)) (edge "abcd: e" -6 (list 1 9 0 0 4 9) (list 1 9 0 0 3 9)) (edge "'ab': e" -6 (list 1 9 0 0 4 9) (list 1 9 0 0 3 9))
+      (edge "[abcd]: e" -6 (list 2 9 0 0 6 99) (list 2 9 0 0 5 99))
+      (edge "&abcdefgh a: b" -6 (list 2 9 1 0 11 99) (list 2 9 1 0 10 99))
+      (edge "[&abcdefgh a: b]" -6 (list 2 9 1 0 11 99) (list 2 9 1 0 10 99))
+      (edge "{&abcdefgh a: b}" -6 (list 2 9 1 0 11 99) (list 2 9 1 0 10 99))
+      (edge "{&abcdefgh a}" -6 (list 2 9 1 0 11 99) (list 2 9 1 0 10 99))
+      (edge "{&abcdefgh }" -6 (list 2 9 1 0 10 99) (list 2 9 1 0 9 99))
+      (edge "{a: &abcdefgh }" -6 (list 2 9 1 0 1 99) (list 2 9 1 0 0 99))
+      (edge "{\"a\"   }" -6 (list 2 9 0 0 3 99) (list 2 9 0 0 2 99))
+      (edge "[&abcdefgh a]" -6 (list 2 9 1 0 1 99) (list 2 9 1 0 0 99))
+      (edge "{&long , a}" -6 (list 2 9 1 0 6 99) (list 2 9 1 0 5 99))
+      (edge "\"a\"  : b" -6 (list 2 9 0 0 5 99) (list 2 9 0 0 4 99))
+      (chk "flow empty key prop comma" (= (run "{&long , a}" 0 (limits (list 2 9 1 0 1 99))) -6))
+      (chk "quoted key trailing ws" (= (run "\"a\"  : b" 0 (limits (list 2 9 0 0 3 99))) -6))
+      (chk "block key prop max-scalar 1" (= (run "&abcdefgh a: b" 0 (limits (list 2 9 1 0 1 99))) -6))
+      (chk "flow key prop max-scalar 1" (= (run "[&abcdefgh a: b]" 0 (limits (list 2 9 1 0 1 99))) -6))
+      (edge "# 45\nab" -5 (list 1 9 0 0 9 4) (list 1 9 0 0 9 3))
+      (edge (cat "'" (bs (list 226 130 172) "") "'") -5 (list 1 1 0 0 9 5) (list 1 1 0 0 9 4))
+      ;; The bracket and column stacks at their ceilings.
+      (chk "58 brackets" (= (run (cat (rep "[" 58) (rep "]" 58)) 0 (limits (list 58 1 0 0 0 999))) 116))
+      (chk "59 brackets" (= (run (cat (rep "[" 59) (rep "]" 59)) 0 (limits (list 58 1 0 0 0 999))) -7))
+      (chk "alternating" (= (run (cat (rep "[{a: " 29) (rep "}]" 29)) 0 (limits (list 58 1 0 0 9 999))) 203))
+      (chk "bad innermost" (= (run (cat (rep "[{a: " 28) "[{]" (rep "}]" 28)) 0 (limits (list 58 1 0 0 9 999))) -13))
+      (chk "29 dashes" (= (run (cat (rep "- " 29) "x") 0 (limits (list 58 1 0 0 9 999))) 59))
+      (chk "column 57" (= (code (cat "a:\n" (rep " " 57) "- b\n")) 64)) (chk "column 58" (= (code (cat "a:\n" (rep " " 58) "- b\n")) -7))
+      (chk "scalar column 90" (= (code (cat "a:\n" (rep " " 90) "b\n")) 95))
+      (chk "deep bomb" (= (code (rep "[" 100000)) -7)) (chk "deep dash bomb" (= (code (rep "- " 50000)) -7))
+      ;; Largest counters: neither packed field spills into the other.
+      (chk "65535 aliases" (= (run (cat "[&a x" (rep ",*a" 65535) "]") 0 (limits (list 1 1 1 65535 9 mx))) 196611))
+      (chk "65536 aliases" (= (run (cat "[&a x" (rep ",*a" 65536) "]") 0 (limits (list 1 1 1 65535 9 mx))) -9))
+      (chk "65535 anchors" (= (run (cat "[*a" (rep ",&a" 65535) "]") 0 (limits (list 1 1 65535 1 9 mx))) 196609))
+      (chk "65536 anchors" (= (run (cat "[*a" (rep ",&a" 65536) "]") 0 (limits (list 1 1 65535 1 9 mx))) -8))
+      (chk "maximal limits" (= (yc/yaml-validate b 0 1 0 (limits (list 58 mx 65535 65535 mx mx))) 1))
+      (chk "zero limits, empty input" (= (yc/yaml-validate b 0 0 0 (limits (list 1 0 0 0 0 0))) 0))
+      (bad-limits (list (list 0 1 1 1 1 1) (list 59 1 1 1 1 1) (list 1 -1 1 1 1 1) (list 1 1 -1 1 1 1) (list 1 1 65536 1 1 1) (list 1 1 1 -1 1 1) (list 1 1 1 65536 1 1) (list 1 1 1 1 -1 1) (list 1 1 1 1 1 -1)
+                        (list mx 1 1 1 1 1) (list 1 1 mx 1 1 1) (list 1 1 1 mx 1 1)))
+      (chk "short limits" (= (yc/yaml-validate b 0 1 0 (i64-vec-make 5 1)) -1)) (chk "empty limits" (not (yc/yaml-limits-valid? (i64-vec-make 0 0)))))))
+
+;; Every limits row is invalid.
+(def- bad-limits ((xs (list (list i64)))) -> bool
+  (or (null xs) (and (chk "bad limits" (= (run "a" 0 (limits (car xs))) -1)) (bad-limits (cdr xs)))))
+
+;; Every pair of extreme offset and length outside a 4-byte vector is an argument error for every entry point.
+(def- extremes ((os (list i64)) (ns (list i64)) (all (list i64)) (b &u8-vec) (lim &i64-vec)) -> bool
+  (cond
+    ((null os) t)
+    ((null ns) (extremes (cdr os) all all b lim))
+    (t (let ((o (car os)) (n (car ns)))
+         (and (or (and (>= o 0) (>= n 0) (<= o 4) (<= n (- 4 o)))
+                  (and (chk "extreme validate" (= (yc/yaml-validate b o n 0 lim) -1)) (chk "extreme valid?" (not (yc/yaml-valid? b o n 0 lim)))
+                       (chk "extreme check" (= (yc/yaml-validate-check b o n 0 lim 9 0) -1)) (chk "extreme size" (= (yc/yaml-str-wire-size b o n) -1))
+                       (chk "extreme emit check" (= (yc/yaml-emit-str-check b o n 9 0) -1)) (chk "extreme wrapper" (= (u8-vec-len (yc/yaml-emit-str-checked b o n)) 0))
+                       (chk "extreme validate-into" (equal (text (yc/yaml-validate-into b o n 0 lim (u8-vec-make 9 122) 0)) "zzzzzzzzz"))
+                       (chk "extreme emit-into" (equal (text (yc/yaml-emit-str-into b o n (u8-vec-make 9 122) 0)) "zzzzzzzzz"))))
+              (or (and (>= o 0) (<= o 9))
+                  (and (chk "extreme wp" (= (yc/yaml-validate-check b 0 4 0 lim 9 o) -1)) (chk "extreme emit wp" (= (yc/yaml-emit-str-check b 0 4 9 o) -1))
+                       (chk "wp canary" (equal (text (yc/yaml-validate-into b 0 4 0 lim (u8-vec-make 9 122) o)) "zzzzzzzzz"))
+                       (chk "emit wp canary" (equal (text (yc/yaml-emit-str-into b 0 4 (u8-vec-make 9 122) o)) "zzzzzzzzz"))))
+              (extremes os (cdr ns) all b lim))))))
+
+;; Extreme spans, flags and the BOM policy. 2^60 - 1 and -2^60 are the ends of the i64 type.
+(def- spans () -> bool
+  (let* ((b (bytes-of "aaaa")) (lim (yc/yaml-limits-default)) (bom (bs (list 239 187 191) "")) (xs (list -1152921504606846976 -1 0 1 4 5 1152921504606846971 1152921504606846975)))
+    (and
+      (extremes xs xs xs b lim)
+      (chk "end span" (= (yc/yaml-validate b 4 0 0 lim) 0)) (chk "flag -1" (= (run "a" -1 lim) -1)) (chk "flag 2" (= (run "a" 2 lim) -1)) (chk "flag max" (= (run "a" 1152921504606846975 lim) -1))
+      (chk "flag constant" (= (yc/YAML-FLAG-STRIP-BOM) 1)) (chk "bom refused" (= (run (cat bom "a: 1") 0 lim) -3)) (chk "bom stripped" (= (run (cat bom "a: 1") 1 lim) 4))
+      (chk "bom only" (= (run bom 1 lim) 0)) (chk "no bom" (= (run "a: 1" 1 lim) 4)) (chk "cut bom" (= (run (bs (list 239 187) "") 1 lim) -2))
+      (chk "column after bom" (= (run (cat bom "a: 1\nb: 2") 1 lim) 9)) (chk "marker after bom" (= (run (cat bom "---\na") 1 lim) 5)) (chk "line length after bom" (= (run (cat bom "ab") 1 (limits (list 1 1 0 0 2 2))) 2))
+      (chk "over 64 MiB" (= (yc/yaml-validate (u8-vec-make 67108865 32) 0 67108865 0 lim) -1)))))
+
+;; Append several streams and scalars to one reused buffer, with failures between them and bytes around them.
+(def- appends () -> bool
+  (let* ((lim (yc/yaml-limits-default)) (a (bytes-of "a: 1\n")) (bad (bytes-of "a: [\n")) (bom (bytes-of (cat (bs (list 239 187 191) "") "b\n"))) (q (bytes-of "x\"\n")) (non (bytes-of (bs (list 97 255) "")))
+         ((d0 !u8-vec) (u8-vec-make 16 46))
+         ((d1 !u8-vec) (yc/yaml-validate-into a 0 5 0 lim d0 1))
+         ((d2 !u8-vec) (yc/yaml-validate-into bad 0 5 0 lim d1 6))
+         ((d3 !u8-vec) (yc/yaml-validate-into bom 0 5 1 lim d2 6))
+         ((d4 !u8-vec) (yc/yaml-emit-str-into non 0 2 d3 8))
+         ((d5 !u8-vec) (yc/yaml-emit-str-into q 0 3 d4 8))
+         ((d6 !u8-vec) (yc/yaml-validate-into a 0 5 0 lim d5 12))
+         ((d7 !u8-vec) (yc/yaml-emit-str-into q 0 3 d6 10)))
+    (and
+      (chk "append" (equal (text d7) ".a: 1\nb\n\"x\\\"\\n\"."))
+      (chk "exact fit" (equal (text (yc/yaml-validate-into a 0 5 0 lim (u8-vec-make 6 46) 1)) ".a: 1\n")) (chk "one short" (equal (text (yc/yaml-validate-into a 0 5 0 lim (u8-vec-make 6 46) 2)) "......"))
+      (chk "emit exact fit" (equal (text (yc/yaml-emit-str-into q 0 3 (u8-vec-make 8 46) 1)) ".\"x\\\"\\n\"")) (chk "emit one short" (equal (text (yc/yaml-emit-str-into q 0 3 (u8-vec-make 8 46) 2)) "........"))
+      (chk "check fit" (= (yc/yaml-validate-check a 0 5 0 lim 6 1) 5)) (chk "check short" (= (yc/yaml-validate-check a 0 5 0 lim 6 2) -18)) (chk "check bom" (= (yc/yaml-validate-check bom 0 5 1 lim 2 0) 2))
+      ;; Room is checked before the bytes, so a short destination hides the syntax or UTF-8 error.
+      (chk "room first" (= (yc/yaml-validate-check bad 0 5 0 lim 4 0) -18)) (chk "then syntax" (= (yc/yaml-validate-check bad 0 5 0 lim 5 0) -13))
+      (chk "emit room first" (= (yc/yaml-emit-str-check non 0 2 2 0) -18)) (chk "then utf-8" (= (yc/yaml-emit-str-check non 0 2 3 0) -2))
+      (chk "source kept" (equal (text a) "a: 1\n")))))
+
+;; Emitted form of a string, or "" on error.
+(def- emit ((s str)) -> str (text (yc/yaml-emit-str-checked (bytes-of s) 0 (len s))))
+
+;; Encode one Unicode scalar value.
+(def- utf8 ((c i64)) -> str
+  (cond
+    ((< c 128) (bytes-byte c))
+    ((< c 2048) (bs (list (+ 192 (/ c 64)) (+ 128 (mod c 64))) ""))
+    ((< c 65536) (bs (list (+ 224 (/ c 4096)) (+ 128 (mod (/ c 64) 64)) (+ 128 (mod c 64))) ""))
+    (t (bs (list (+ 240 (/ c 262144)) (+ 128 (mod (/ c 4096) 64)) (+ 128 (mod (/ c 64) 64)) (+ 128 (mod c 64))) ""))))
+
+;; For each code point: byte parity with data.yaml's quoted form, exact size, own validation, and a round trip.
+(def- emit-range ((c i64) (e i64) (step i64) (lim &i64-vec)) -> bool
+  (if (>= c e) t
+    (let* ((s (cat "\"" (utf8 c) "z")) (o (emit s)))
+      (and (chk (cat "emit U+" (str c))
+                (and (= (len o) (yc/yaml-str-wire-size (bytes-of s) 0 (len s))) (= (run o 0 lim) (len o))
+                     (match (y/yaml-emit (y/YStr s)) ((res/Ok w) (equal w (cat o "\n"))) ((res/Err _) nil))
+                     (match (y/yaml-parse o) ((res/Ok v) (y/yaml-equal? v (y/YStr s))) ((res/Err _) nil))))
+           (emit-range (+ c step) e step lim)))))
+
+;; Canonical emitter: literal goldens, data.yaml parity, sizes and invalid UTF-8.
+(def- emitter () -> bool
+  (let ((lim (yc/yaml-limits-default)) (ls (bs (list 226 128 168) "")))
+    (and
+      (chk "empty" (equal (emit "") "\"\"")) (chk "plain" (equal (emit "a: b") "\"a: b\"")) (chk "quotes" (equal (emit "\"\\/'") "\"\\\"\\\\/'\""))
+      (chk "controls" (equal (emit (bs (list 0 1 7 8 9 10 11 12 13 27 31 127) "")) "\"\\0\\x01\\a\\b\\t\\n\\v\\f\\r\\e\\x1F\\x7F\""))
+      (chk "specials" (equal (emit (cat (utf8 128) (utf8 133) (utf8 159) (utf8 160) (utf8 8232) (utf8 8233) (utf8 65279) (utf8 65534) (utf8 65535))) "\"\\x80\\N\\x9F\\_\\L\\P\\uFEFF\\uFFFE\\uFFFF\""))
+      (emit-range 0 768 1 lim) (emit-range 8190 8240 1 lim) (emit-range 55200 55296 7 lim) (emit-range 57344 65536 251 lim) (emit-range 65270 65290 1 lim) (emit-range 65520 65600 1 lim) (emit-range 65536 1114112 65521 lim)
+      (chk "last scalar" (emit-range 1114111 1114112 1 lim))
+      ;; U+2028 is the only class that shrinks: the constant-time bound must still allow an exact fit.
+      (chk "shrink fit" (= (yc/yaml-emit-str-check (bytes-of (rep ls 100)) 0 300 202 0) 202)) (chk "shrink short" (= (yc/yaml-emit-str-check (bytes-of (rep ls 100)) 0 300 201 0) -18))
+      (chk "growth" (= (yc/yaml-str-wire-size (u8-vec-make 1000 1) 0 1000) 4002))
+      (chk "cut character" (= (yc/yaml-str-wire-size (bytes-of ls) 0 2) -2)) (chk "surrogate" (= (yc/yaml-str-wire-size (bytes-of (bs (list 237 160 128) "")) 0 3) -2))
+      (chk "third byte" (equal (emit (bs (list 225 128 65) "")) "")) (chk "fourth byte" (equal (emit (bs (list 241 128 128 65) "")) "")) (chk "over U+10FFFF" (equal (emit (bs (list 244 144 128 128) "")) "")))))
+
+;; Next pseudorandom state.
+(def- rnd ((s i64)) -> i64 (mod (+ (* s 1103515245) 12345) 2147483648))
+
+;; Seed documents that cover every state of the structure pass.
+(def- seeds () -> (vec str)
+  (vec "a: 1\nb:\n  - x\n  - y: 2\n    z: 3\n" "- - 1\n  - 2\n- k: v\n" "{a: [1, 2], \"b\": 'c'}\n" "---\na: &x 1\nb: *x\n...\n---\nc\n" "k: |\n  t\n   u\n\nj: >-\n  w\n" "? a\n: b\n? c\n: - d\n" "\"q\\n r\": 'x\n  y'\n"
+       "a:\n- b\n- c\nd: e\n" "k: !!str &a v # c\n" "[a: 1, {b}, ? c : d]\n" "%YAML 1.2\n---\nx\n" "a: b\n  c\n\n  d\ne:\tf\n" "&a k: *b\nm: &c\n  !!map\n  n: o\n" "- [\n a,\n b c\n d ]\n- \"e\\\n  f\"\n"))
+
+;; Fragments to insert or substitute.
+(def- parts () -> (vec str)
+  (vec " " "  " "\n" "\n\n" "\t" ":" ": " "- " "-" "? " "?" "," "[" "]" "{" "}" "#" " #" "'" "\"" "\\" "&x" "*x"
+       "!t" "!\"" "!<>" "!%2" "!<a%20>" "#c\n:b" "{*x :b}" "|" ">" "|2" "a" "b" "---\n" "...\n" "\r\n" "%" "\n "
+       "\n  " "\"\"" "''" ": 1\n" "- a\n" "@"))
+
+;; Apply k random edits.
+(def- mutate ((s str) (r i64) (k i64)) -> str
+  (if (<= k 0) s
+    (let* ((r1 (rnd r)) (r2 (rnd r1)) (r3 (rnd r2)) (n (len s)) (i (mod (/ r1 64) (+ n 1))) (cut (if (= (mod (/ r3 64) 3) 0) (mod (/ r3 256) 4) 0)) (j (if (> cut (- n i)) n (+ i cut))))
+      (mutate (cat (sub s 0 i) (if (= (mod (/ r3 1024) 4) 0) "" (vec-ref (parts) (mod (/ r2 64) 46))) (sub s j n)) r3 (- k 1)))))
+
+;; True when m contains one of the needles.
+(def- has-any? ((m str) (xs (list str))) -> bool
+  (and (not (null xs)) (or (>= (string-find m (car xs) 0) 0) (has-any? m (cdr xs)))))
+
+;; Independent character membership test for YAML 1.2 tag sets.
+(def- in-set? ((set str) (c i64)) -> bool (>= (string-find set (bytes-byte c) 0) 0))
+
+;; Independent check of a YAML 1.2 URI or shorthand tag body s[i..n).
+(def- ref-tag-body? ((s str) (i i64) (n i64) (allow str)) -> bool
+  (cond
+    ((>= i n) t)
+    ((= (byte s i) 37)
+     (and (<= (+ i 3) n) (in-set? "0123456789ABCDEFabcdef" (byte s (+ i 1)))
+          (in-set? "0123456789ABCDEFabcdef" (byte s (+ i 2))) (ref-tag-body? s (+ i 3) n allow)))
+    (t (and (in-set? allow (byte s i)) (ref-tag-body? s (+ i 1) n allow)))))
+
+;; Independent check that tg is a syntactically valid YAML 1.2 tag token.
+(def- ref-tag? ((tg str)) -> bool
+  (let ((n (len tg)) (uri "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-#;/?:@&=+$,_.!~*'()[]")
+        (tag "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-#;/?:@&=+$_.~*'()"))
+    (cond
+      ((or (= n 0) (not (= (byte tg 0) 33))) nil)
+      ((= n 1) t)
+      ((= (byte tg 1) 60) (and (>= n 4) (= (byte tg (- n 1)) 62) (ref-tag-body? tg 2 (- n 1) uri)))
+      ((= (byte tg 1) 33) (and (>= n 3) (ref-tag-body? tg 2 n tag)))
+      (t (let ((k (string-find tg "!" 1)))
+           (if (< k 0)
+             (ref-tag-body? tg 1 n tag)
+             (and (> k 1) (< (+ k 1) n)
+                  (ref-tag-body? tg 1 k "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-")
+                  (ref-tag-body? tg (+ k 1) n tag))))))))
+
+;; data.yaml errors about meaning, %TAG handles, duplicate directives, unsupported collection keys, or '?' column sequences.
+(def- outside-scope? ((m str)) -> bool
+  (or (let ((k (string-find m "unsupported tag: " 0)))
+        (and (>= k 0) (ref-tag? (sub m (+ k 17) (len m)))))
+      (has-any? m (list "undefined alias" "circular" "duplicate mapping" "duplicate %YAML" "%TAG"
+                        "undefined tag handle" "incompatible tag" "!!" "exceeds 61-bit"
+                        "not supported" "collection key" "merge" "expected mapping key"))))
+
+;; Both implementations agree on each mutant, apart from the documented differences.
+(def- mutants ((n i64) (r i64) (lim &i64-vec)) -> bool
+  (if (<= n 0) t
+    (let* ((r1 (rnd r)) (s (mutate (vec-ref (seeds) (mod (/ r1 64) 14)) r1 (+ 1 (mod (/ r1 4096) 3)))) (rc (run s 0 lim)))
+      (and (chk (cat "mutant " (str rc) " " (str (list s)))
+                (match (y/yaml-parse-all s)
+                  ((res/Ok _) (or (= rc (len s)) (and (= rc -16) (has-any? s (list "&" "!")))))
+                  ((res/Err m) (or (< rc 0) (outside-scope? m)))))
+           (mutants (- n 1) (rnd r1) lim)))))
+
+;; Every status has its own message.
+(def- messages ((rc i64) (seen (map str bool))) -> bool
+  (if (< rc -18) (chk "messages" (and (equal (yc/yaml-err-msg -19) "unknown yaml_checked error") (equal (yc/yaml-err-msg 7) "ok")))
+    (and (chk "distinct message" (not (has seen (yc/yaml-err-msg rc)))) (messages (- rc 1) (put seen (yc/yaml-err-msg rc) t)))))
+
+;; Validate, append and emit k times with one set of buffers.
+(def- reuse ((a &u8-vec) (bad &u8-vec) (lim &i64-vec) (k i64) (d !u8-vec)) -> i64
+  (if (<= k 0) (u8-vec-ref d 0)
+    (let* ((n (u8-vec-len a)) ((d1 !u8-vec) (yc/yaml-validate-into a 0 n 0 lim d 0)) ((d2 !u8-vec) (yc/yaml-validate-into bad 0 (u8-vec-len bad) 0 lim d1 0)))
+      (reuse a bad lim (- k 1) (yc/yaml-emit-str-into a 0 n d2 0)))))
+
+;; Block columns 1..56: siblings, a child one column deeper, and an entry one column too deep.
+(def- columns ((c i64)) -> bool
+  (if (> c 56) t
+    (let* ((s (rep " " c)) (d (rep " " (+ c 1))) (h (cat "r:\n" s)))
+      (and (both-ok (list (cat s "- a\n" s "- b\n") (cat h "k: v\n" s "l: w\n") (cat h "k:\n" d "m: 1\n" d "n: 2\n" s "l: 2\nz: 3\n") (cat h "- v\n" s "- w\nz:\n- 1\n") (cat h "k: v\n" d "w\n")))
+           (both-bad -11 (list (cat h "k: 'v'\n" d "l: w\n") (cat h "k: 'v'\n" (rep " " (- c 1)) (if (= c 1) "- w\n" "l: w\n")) (cat h "- 'v'\n" d "- w\n"))) (columns (+ c 1))))))
+
+;; Exhaustive check of every printable ASCII byte in verbatim tags, shorthand tags, named handles and %XX escapes.
+(def- tag-chars ((c i64)) -> bool
+  (if (> c 126) t
+    (let* ((s (bytes-byte c))
+           (word (>= (string-find "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-" s 0) 0))
+           (uri (>= (string-find "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-#;/?:@&=+$,_.!~*'()[]" s 0) 0))
+           (tag (and uri (< (string-find "!,[]{}" s 0) 0)))
+           (hex (>= (string-find "0123456789ABCDEFabcdef" s 0) 0)))
+      (and (chk (cat "verbatim " s) (= (code (cat "!<" s "> x")) (if uri 6 -14)))
+           (chk (cat "short !!" s) (= (code (cat "!!" s " x")) (if tag 5 -14)))
+           (chk (cat "named suf " s) (= (code (cat "!h!" s " x")) (if tag 6 -14)))
+           (chk (cat "named hdl " s) (or (= c 33) (= (code (cat "!" s "!a x")) (if word 6 -14))))
+           (chk (cat "pct hi " s) (= (code (cat "!%" s "a x")) (if hex 6 -14)))
+           (chk (cat "pct lo " s) (= (code (cat "!%a" s " x")) (if hex 6 -14)))
+           (chk (cat "vpct hi " s) (= (code (cat "!<%" s "a> x")) (if hex 8 -14)))
+           (chk (cat "vpct lo " s) (= (code (cat "!<%a" s "> x")) (if hex 8 -14)))
+           (tag-chars (+ c 1))))))
+
+;; Edges found by injecting faults: numeric escape limits, lone CR, step budgets on long runs, and state resets.
+(def- sharp-edges () -> bool
+  (let* ((lim (yc/yaml-limits-default)) (e (bytes-of "")) (nl (rep "\n" 300)) (bad (bytes-of (cat (rep "a" 299) (bs (list 255) "")))))
+    (and
+      (columns 1)
+      (both-ok (list "\"\\x41\"" "\"\\xfF\\xAa\"" "\"\\x00\"" "\"\\u0000\"" "\"\\U00000000\"" "\"\\U0010FFFF\"" "\"\\uD800\\uDC00\"" "\"\\uDBFF\\uDFFF\"" "\"a\\\r\n b\"" "\"a\\\r b\"" "%YAML 1.0\n---\nx" "%FOO a\n%YAML 1.2\n---\nx"
+                     "|9\n         a\n" "|1\n a\n" "k: |1\n a\n" "---\n&a x\n" "[? &a b : c]" "{a: [b], c: {d: [e]}}" "&a : b\n" "- [a\n  ]\n- b\n"))
+      (both-bad -12 (list "\"\\x0G\"" "\"\\x0g\"" "\"\\uDBFF\\uE000\"" "\"\\uD800\\uDBFF\"" "\"\\uDC00\\uDC00\""))
+      (both-bad -11 (list "[a\n]\nb: c\n" "'a\n b'\nc: d\n")) (both-bad -13 (list "{a: [b]: c}" "{a: {b: [c]: d}}" "[a: {}: b]")) (both-bad -16 (list "...\n: - d\n" "- ? a\n- : - d\n" "a:\n ? b\nc:\n : - d\n" "? a\n: b\n: - d\n"))
+      (both-bad -17 (list "|:\n a")) (all-code 0 (list "{[a]: b}" "[[a]: b]" "[{a: b}: c]" "!<!a> x"))
+      (both-ok (list (cat "[" nl "a" nl "," nl "b" nl "]" nl) (cat "'a" nl " b'" nl) (cat "a" nl " b" nl) (cat "|" nl " b" nl) (cat nl "a:" nl " b" nl) (cat "[\n" (rep "#\n" 200) "]") (cat "'" (rep "''" 200) "'")
+                     (cat "\"" (rep "\\n" 200) "\"") (cat "a:\n" (rep "- b\n" 200)) (rep "---\n" 200) (rep "...\n" 200) (cat (rep "%A\n" 200) "---\n") (cat "a" (rep "\n b" 200)) (cat "a" (rep "\n \t\n" 200)) (cat "|\n" (rep " a\n" 200)) (cat (rep "\t\n" 200) "a")
+                     (cat "a:\n" (rep "- b: c\n  d: e\n" 100)) (cat "[" (rep "?," 100) "]") (cat "[" (rep "&a !!str ," 100) "]") (cat "- &a b\n" (rep "- *a\n" 200)) (rep "a\n" 200)))
+      (edge "a\rb" -4 (list 1 2 0 0 9 9) (list 1 1 0 0 9 9))
+      (chk "defaults" (and (= (i64-vec-len lim) 6) (= (i64-vec-ref lim 0) 32) (= (i64-vec-ref lim 1) 100000) (= (i64-vec-ref lim 2) 1024) (= (i64-vec-ref lim 3) 1024) (= (i64-vec-ref lim 4) 1048576) (= (i64-vec-ref lim 5) 1048576)))
+      (chk "empty valid" (yc/yaml-valid? e 0 0 0 lim)) (chk "empty at end" (= (yc/yaml-validate-check e 0 0 0 lim 3 3) 0)) (chk "empty bad wp" (= (yc/yaml-validate-check e 0 0 0 lim 3 4) -1)) (chk "emit at end" (= (yc/yaml-emit-str-check e 0 0 3 3) -18))
+      (chk "early emit bound" (= (yc/yaml-emit-str-check bad 0 300 201 0) -18)) (chk "late emit bound" (= (yc/yaml-emit-str-check (bytes-of "\"\"") 0 2 5 0) -18)) (chk "64 MiB" (at-size-cap (u8-vec-make 67108865 32))))))
+
+;; The input cap is exactly 64 MiB for both the validator and the emitter.
+(def- at-size-cap ((b &u8-vec)) -> bool
+  (and (= (yc/yaml-validate b 0 67108864 0 (yc/yaml-limits-new 1 1 0 0 0 67108864)) 67108864) (= (yc/yaml-str-wire-size b 0 67108864) 67108866) (= (yc/yaml-str-wire-size b 0 67108865) -1) (= (yc/yaml-emit-str-check b 0 67108865 1152921504606846975 0) -1)))
+
+;; Allocation probe for --gc-stats: ALLOC_BYTES must not depend on k.
+(def gc-probe ((k i64)) -> i64
+  (reuse (bytes-of "a: [&x 1, 'b']\nc:\n- |\n  t\n- *x\n") (bytes-of "a: [\"\\q\"]\n") (yc/yaml-limits-default) k (u8-vec-make 99 0)))
+
+;; Allocation probe entry points.
+(def gc-probe-1 () -> i64 (gc-probe 1))
+
+;; Many iterations over the same buffers.
+(def gc-probe-many () -> i64 (gc-probe 20000))
+
+;; Nested braceless flow chain of exact depth d (1..58), e.g. [[[a]: b]: c] at d = 5.
+(def- chain-braceless ((d i64)) -> str
+  (cond ((<= d 1) "[a]") ((= d 2) "[a: b]") ((= d 3) "[[a]: b]") (t (cat "[" (chain-braceless (- d 2)) ": c]"))))
+
+;; Explicit '?' chain of exact depth d (1..58).
+(def- chain-qmark ((d i64)) -> str
+  (cond ((<= d 1) "[a]") ((= d 2) "[? a : b]") (t (cat "[? " (chain-qmark (- d 2)) " : b]"))))
+
+;; Mixed explicit-'?'/braced twin of exact depth d (1..58), e.g. [[? [a] : b]: c] at d = 5.
+(def- chain-explicit ((d i64)) -> str
+  (cond ((<= d 1) "{a: b}") ((<= d 3) (chain-qmark d)) (t (cat "[" (chain-qmark (- d 2)) ": c]"))))
+
+;; Pure braced twin of exact depth d (1..58) with zero braceless pairs.
+(def- chain-braced ((d i64)) -> str
+  (cond ((<= d 1) "[a]") ((= d 2) "[{a: b}]") (t (cat "[{" (chain-braced (- d 2)) ": b}]"))))
+
+;; Deterministic branching flow tree of exact depth d in braceless or explicit-'?'/braced spelling.
+(def- dual-tree ((d i64) (r i64) (braceless bool)) -> str
+  (let* ((r1 (rnd r)) (r2 (rnd r1)))
+    (cond
+      ((<= d 1) (if (= (mod r 2) 0) "[a]" "{a: b}"))
+      ((= d 2)
+       (case (mod r 3)
+         (0 (if braceless "[a: b]" "[? a : b]"))
+         (1 (if braceless "[: b]" "[{: b}]"))
+         (else (if braceless "[x, a: b]" "[x, {a: b}]"))))
+      (t (let* ((m (mod r 4))
+                (k (if (= m 2) (if (= d 3) "a" (dual-tree (- d 3) r1 braceless)) (dual-tree (- d 2) r1 braceless)))
+                (v (cond ((= m 0) "b") ((= m 1) (if (= d 3) "b" (dual-tree (- d 3) r2 braceless)))
+                         (t (dual-tree (- d 2) r2 braceless))))
+                (pre (if (= (mod (/ r 4) 2) 1) "x, " ""))
+                (suf (if (= (mod (/ r 8) 2) 1) (if braceless ", y: z" ", {y: z}") "")))
+           (cond
+             (braceless (cat "[" pre k ": " v suf "]"))
+             ((and (= (mod (/ r 16) 2) 0) (equal pre "") (equal suf "")) (cat "[? " k " : " v "]"))
+             (t (cat "[" pre "{" k ": " v "}" suf "]"))))))))
+
+;; Assert that a flow tree of exact depth d passes at d and returns -7 at d - 1 (and under a 1-level block seq for d = 1..57).
+(def- chk-depth ((s str) (d i64)) -> bool
+  (and (chk (cat "depth " (str d) " ok: " s) (= (run s 0 (limits (list d 9 0 0 999 999))) (len s)))
+       (or (= d 1) (chk (cat "depth " (str d) " -7: " s) (= (run s 0 (limits (list (- d 1) 9 0 0 999 999))) -7)))
+       (or (>= d 58)
+           (let ((bs (cat "- " s)))
+             (and (chk (cat "blk depth " (str d) " ok: " bs) (= (run bs 0 (limits (list (+ d 1) 9 0 0 999 999))) (len bs)))
+                  (chk (cat "blk depth " (str d) " -7: " bs) (= (run bs 0 (limits (list d 9 0 0 999 999))) -7)))))))
+
+;; Check k deterministic dual-spelling pairs at depth d.
+(def- dual-seeds ((d i64) (r i64) (k i64)) -> bool
+  (or (<= k 0)
+      (and (chk-depth (dual-tree d r t) d)
+           (chk-depth (dual-tree d r nil) d)
+           (dual-seeds d (rnd r) (- k 1)))))
+
+;; Check dual-spelling chains across 1..58 and branching dual-spelling trees across 1..12.
+(def- dual-depths ((d i64)) -> bool
+  (or (> d 58)
+      (and (chk-depth (chain-braceless d) d)
+           (chk-depth (chain-qmark d) d)
+           (chk-depth (chain-explicit d) d)
+           (chk-depth (chain-braced d) d)
+           (or (> d 12) (dual-seeds d (+ 1000 (* d 97)) 16))
+           (dual-depths (+ d 1)))))
+
+;; Copy payload bytes into a fresh buffer surrounded by sentinel bytes and return (buf, off, n).
+(def- check-off-code ((s str) (pre str) (suf str) (flags i64) (lim &i64-vec) (want i64)) -> bool
+  (let* ((raw (cat pre s suf)) (b (bytes-of raw)) (off (len pre)) (n (len s))
+         (c0 (yc/yaml-validate b off n flags lim))
+         (dlen (+ 12 (if (> n 0) n 0)))
+         ((dst !u8-vec) (u8-vec-make dlen 90))
+         (wp 3)
+         (chk-rc (yc/yaml-validate-check b off n flags lim dlen wp))
+         ((out !u8-vec) (yc/yaml-validate-into b off n flags lim dst wp)))
+    (and (chk (cat "off validate " (str want) " got " (str c0) " for " (str (list s))) (= c0 want))
+         (chk (cat "off check " (str want) " got " (str chk-rc)) (= chk-rc want))
+         (if (< want 0)
+           (chk (cat "off canary untouched for " (str want)) (equal (text out) (rep "Z" dlen)))
+           (chk (cat "off copied with canaries for " (str want))
+                (and (equal (sub (text out) 0 wp) (rep "Z" wp))
+                     (equal (sub (text out) (+ wp want) dlen) (rep "Z" (- dlen (+ wp want))))
+                     (equal (sub (text out) wp (+ wp want)) (sub s (- n want) n))))))))
+
+;; Nonzero off/end/wp offsets, destination canaries on every error code, exact-fit room checks, and priorities.
+(def- offset-and-canary () -> bool
+  (let* ((lim (yc/yaml-limits-default))
+         (bom (bs (list 239 187 191) ""))
+         (bad-utf8 (bs (list 97 255) ""))
+         (bad-ctrl (bs (list 97 1) ""))
+         (pre (bs (list 34 255 239) ""))
+         (suf (bs (list 191 10 255 34) ""))
+         (emit-pre (bs (list 255 237 160) ""))
+         (emit-suf (bs (list 255 128 34) ""))
+         (ls (bs (list 226 128 168) ""))
+         (sp (cat (bs (list 0 1 7 8 9 10 11 12 13 27 31 127) "") (utf8 128) (utf8 133) (utf8 159)
+                  (utf8 160) (utf8 8232) (utf8 8233) (utf8 65279) (utf8 65534) (utf8 65535) (utf8 119070)))
+         (sp-want (cat "\"\\0\\x01\\a\\b\\t\\n\\v\\f\\r\\e\\x1F\\x7F\\x80\\N\\x9F\\_\\L\\P\\uFEFF\\uFFFE\\uFFFF" (utf8 119070) "\""))
+         (sp-buf (bytes-of (cat emit-pre sp emit-suf)))
+         (sp-off (len emit-pre))
+         (sp-n (len sp))
+         (sp-k (len sp-want))
+         (bom-s (cat bom "k: v\n"))
+         (bom-b (bytes-of (cat pre bom-s suf)))
+         (bom-off (len pre))
+         (bom-n (len bom-s))
+         (cr-b (bytes-of (cat "a" "b" (bs (list 13 10) "") "c")))
+         (cut-bom-b (bytes-of (cat "x" (bs (list 239 187 191) "") "y")))
+         (ls-b (bytes-of (cat emit-pre (rep ls 100) emit-suf)))
+         (bad-e-b (bytes-of (cat emit-pre bad-utf8 emit-suf)))
+         (empty-b (bytes-of (cat emit-pre emit-suf)))
+         (em-k (yc/yaml-str-wire-size sp-buf sp-off sp-n)))
+    (and
+      ;; Validate/check/into with nonzero off and wp across every error code -1..-18 and valid payload.
+      (check-off-code "a: 1\n" pre suf 0 lim 5)
+      (check-off-code "a: 1\n" pre suf 0 lim 5)
+      (check-off-code "" pre suf 0 lim 0)
+      (check-off-code bad-utf8 pre suf 0 lim -2)
+      (check-off-code bad-ctrl pre suf 0 lim -3)
+      (check-off-code bom-s pre suf 0 lim -3)
+      (check-off-code bom-s pre suf 1 lim 5)
+      (check-off-code "a\nb\n" pre suf 0 (limits (list 1 1 0 0 9 9)) -4)
+      (check-off-code "abcdef" pre suf 0 (limits (list 1 1 0 0 9 4)) -5)
+      (check-off-code "abcdef" pre suf 0 (limits (list 1 1 0 0 4 9)) -6)
+      (check-off-code "[[a]]" pre suf 0 (limits (list 1 1 0 0 9 9)) -7)
+      (check-off-code "&a x" pre suf 0 (limits (list 1 1 0 0 9 9)) -8)
+      (check-off-code "*a" pre suf 0 (limits (list 1 1 0 0 9 9)) -9)
+      (check-off-code "\ta: 1" pre suf 0 lim -10)
+      (check-off-code "a:\n  b: 1\n c: 2" pre suf 0 lim -11)
+      (check-off-code "\"unterm" pre suf 0 lim -12)
+      (check-off-code "[a" pre suf 0 lim -13)
+      (check-off-code "&a &b x" pre suf 0 lim -14)
+      (check-off-code "%YAML 2.0\n---\nx" pre suf 0 lim -15)
+      (check-off-code "a: b: c" pre suf 0 lim -16)
+      (check-off-code "|0\n a" pre suf 0 lim -17)
+      ;; Nonzero off/wp exact fit and one-short for validate with BOM stripping.
+      (chk "bom off check fit" (= (yc/yaml-validate-check bom-b bom-off bom-n 1 lim 9 4) 5))
+      (chk "bom off check short" (= (yc/yaml-validate-check bom-b bom-off bom-n 1 lim 8 4) -18))
+      (chk "bom off into fit" (equal (text (yc/yaml-validate-into bom-b bom-off bom-n 1 lim (u8-vec-make 11 46) 3)) "...k: v\n..."))
+      (chk "bom off into short" (equal (text (yc/yaml-validate-into bom-b bom-off bom-n 1 lim (u8-vec-make 10 46) 6)) (rep "." 10)))
+      ;; Error priority: invalid args/BOM before room check; room check before UTF-8/syntax.
+      (chk "prio bad flags over room" (= (yc/yaml-validate-check bom-b bom-off bom-n 2 lim 1 1) -1))
+      (chk "prio bom -3 over room" (= (yc/yaml-validate-check bom-b bom-off bom-n 0 lim 1 1) -3))
+      (chk "prio bom -3 over bad wp" (= (yc/yaml-validate-check bom-b bom-off bom-n 0 lim 1 5) -3))
+      (chk "prio bad wp over utf8" (= (yc/yaml-validate-check (bytes-of bad-utf8) 0 2 0 lim 5 6) -1))
+      (chk "prio room over utf8" (= (yc/yaml-validate-check (bytes-of bad-utf8) 0 2 0 lim 1 0) -18))
+      (chk "prio then utf8" (= (yc/yaml-validate-check (bytes-of bad-utf8) 0 2 0 lim 2 0) -2))
+      ;; Span end stops after-nl CR->LF lookahead and bom-len lookahead.
+      (chk "after-nl stops at e" (= (yc/yaml-validate cr-b 1 2 0 (limits (list 1 1 0 0 9 9))) 2))
+      (chk "bom-len stops at e" (= (yc/yaml-validate cut-bom-b 1 2 1 lim) -2))
+      ;; Empty validate at wp == dst-len leaves destination untouched.
+      (chk "empty into at end" (equal (text (yc/yaml-validate-into empty-b 1 0 0 lim (u8-vec-make 4 46) 4)) "...."))
+      ;; Emitter nonzero off/wp across all escape classes, exact fit, one-short, early bound, and invalid UTF-8.
+      (chk "emit off wire size" (= em-k sp-k))
+      (chk "emit off check fit" (= (yc/yaml-emit-str-check sp-buf sp-off sp-n (+ sp-k 2) 2) sp-k))
+      (chk "emit off check short" (= (yc/yaml-emit-str-check sp-buf sp-off sp-n (+ sp-k 1) 2) -18))
+      (chk "emit off into fit" (equal (text (yc/yaml-emit-str-into sp-buf sp-off sp-n (u8-vec-make (+ sp-k 5) 46) 2)) (cat ".." sp-want "...")))
+      (chk "emit off into short" (equal (text (yc/yaml-emit-str-into sp-buf sp-off sp-n (u8-vec-make (+ sp-k 1) 46) 2)) (rep "." (+ sp-k 1))))
+      (chk "emit off checked" (equal (text (yc/yaml-emit-str-checked sp-buf sp-off sp-n)) sp-want))
+      (chk "emit off early fit" (= (yc/yaml-emit-str-check ls-b sp-off 300 205 3) 202))
+      (chk "emit off early short" (= (yc/yaml-emit-str-check ls-b sp-off 300 204 3) -18))
+      (chk "emit off bad utf8" (= (yc/yaml-emit-str-check bad-e-b sp-off 2 20 3) -2))
+      (chk "emit off bad utf8 into" (equal (text (yc/yaml-emit-str-into bad-e-b sp-off 2 (u8-vec-make 10 46) 3)) ".........."))
+      (chk "emit off bad utf8 checked" (= (u8-vec-len (yc/yaml-emit-str-checked bad-e-b sp-off 2)) 0))
+      (chk "emit prio bad wp over utf8" (= (yc/yaml-emit-str-check bad-e-b sp-off 2 5 6) -1))
+      (chk "emit prio bad span over room" (= (yc/yaml-emit-str-check bad-e-b sp-off 99 1 1) -1))
+      (chk "emit empty exact fit" (equal (text (yc/yaml-emit-str-into empty-b 1 0 (u8-vec-make 5 46) 3)) "...\"\""))
+      (chk "emit empty one short" (= (yc/yaml-emit-str-check empty-b 1 0 5 4) -18))
+      (chk "emit empty one short into" (equal (text (yc/yaml-emit-str-into empty-b 1 0 (u8-vec-make 5 46) 4)) "....."))
+      (chk "emit u2028 off fit" (equal (text (yc/yaml-emit-str-into ls-b sp-off 3 (u8-vec-make 7 46) 2)) "..\"\\L\"."))
+      (chk "emit u2028 off short" (equal (text (yc/yaml-emit-str-into ls-b sp-off 3 (u8-vec-make 7 46) 4)) ".......")))))
+
+;; Check pop2-w and pop-w carry across s0..s5 word boundaries with a strictly deeper sibling of depth 57.
+(def- carry-boundaries ((bs (list i64))) -> bool
+  (or (null bs)
+      (let* ((k (car bs))
+             (s-end (cat "[[" (rep "[" 55) "a" (rep "]" 55) ", " (rep "[" k) "[x: y]" (rep "]" k) "]: z]"))
+             (s-com (cat "[[" (rep "[" 55) "a" (rep "]" 55) ", " (rep "[" k) "[x: y, w]" (rep "]" k) "]: z]")))
+        (and (edge s-end -7 (list 58 1 0 0 9 999) (list 57 1 0 0 9 999))
+             (edge s-com -7 (list 58 1 0 0 9 999) (list 57 1 0 0 9 999))
+             (carry-boundaries (cdr bs))))))
+
+;; Check '?' carry across s0..s5 word boundaries with a strictly deeper sibling of depth 57.
+(def- qmark-carry-boundaries ((k i64)) -> bool
+  (or (> k 27)
+      (let ((s (cat "[[" (rep "[" 55) "a" (rep "]" 55) ", " (rep "[? " k) "a" (rep "]" k) "]: z]")))
+        (and (edge s -7 (list 58 1 0 0 9 999) (list 57 1 0 0 9 999))
+             (qmark-carry-boundaries (+ k 1))))))
+
+;; Stack/carry/roles/top-max boundaries, qs resets, property duplicates, and strict YAML 1.2 edge cases.
+(def- stack-and-yaml-edges () -> bool
+  (let* ((lim (yc/yaml-limits-default)))
+    (and
+      ;; pop2-w/pop-w carry across s0<->s1 (8,9), s1<->s2 (18,19), s2<->s3 (28,29), s3<->s4 (38,39), s4<->s5 (48..52).
+      (carry-boundaries (list 8 9 18 19 28 29 38 39 48 49 50 51 52))
+      ;; '?' carry across s0..s5 word boundaries (explicit key pushes two slots per '[? ').
+      (edge "[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]], [? [? [? [? [? [? [? a]]]]]]]]: c]"
+            -7 (list 18 1 0 0 9 999) (list 17 1 0 0 9 999))
+      (qmark-carry-boundaries 1)
+      ;; Finished-key entry depth ed must survive a line break or comment before ':'.
+      (edge "[[a]\n : b]" -7 (list 3 9 0 0 99 99) (list 2 9 0 0 99 99))
+      (edge "[[a] # c\n : b]" -7 (list 3 9 0 0 99 99) (list 2 9 0 0 99 99))
+      ;; top-max keeps the larger sibling depth regardless of order (flow context avoids block kcap pre-check).
+      (edge "[[[[[a]]]], b]: c" -7 (list 6 1 0 0 99 99) (list 5 1 0 0 99 99))
+      (edge "[[[[[[a]]]], [b], c]: d]" -7 (list 7 1 0 0 99 99) (list 6 1 0 0 99 99))
+      (edge "[[b, [[[[a]]]]]: c]" -7 (list 7 1 0 0 99 99) (list 6 1 0 0 99 99))
+      ;; Braceless pair roles bit, mismatched close, and flow comment/continuation/adjacent-colon rules.
+      (all-code -13 (list "[a: [b: c]: d]" "[a: [b]: c]" "[a: {b: c}: d]" "{a: [b: c]: d}"
+                          "[a: b}" "[? a}" "[a: b, c: d}" "[&a ? b]" "{a: ? b}"
+                          "{a: b #c\n d}" "{a: b\n#c\n d}" "[*a: b]"
+                          "{a: -, b: 1}" "{a: ?, b: 1}" "[-,]" "[-[a]]" "[>]" "[`]"))
+      (all-code 0 (list "{a: b\n c}" "[\"a\":b]" "[*a:b]" "[a: , b]" "[a:,b]" "[a:]" "{a:}" "{a:b#c}" "{a: b\t#c\n}"))
+      (edge "[abcd\nefgh]" -6 (list 1 2 0 0 4 99) (list 1 2 0 0 3 99))
+      (chk "seq prop not key-len" (= (run "[&abcdefgh , a]" 0 (limits (list 2 9 1 0 1 99))) 15))
+      (chk "map val prop not key-len" (= (run "{a: &abcdefgh , b: 1}" 0 (limits (list 2 9 1 0 1 99))) 21))
+      ;; Metadata resets for explicit '?' (qs) across document markers and non-key mapping entries.
+      (all-code -16 (list "? a\n---\n: - c\n" "? a\n--- x\n: - c\n" "? a\n...\n: - c\n"
+                          "? a\nb: c\n: - d\n" "?\n  ? b\n  : - c\n  : - e\n"))
+      (all-code 0 (list "?\n  ? b\n  : - c\n: - d\n" "?\n- b\n: - c\n"))
+      ;; Duplicate properties at pr == 3 and key-scan property/alias rules.
+      (all-code -14 (list "&a !!str &b x" "&a !!str !!int x" "!!str &a !!int x" "&a *b: c" "&a] b" "a: 1\n&b *c: d"))
+      (all-code 0 (list "&a: b"))
+      (edge "&a [&b x]" -8 (list 2 9 2 0 99 99) (list 2 9 1 0 99 99))
+      (edge "&a [&b x]: &c y" -8 (list 2 9 3 0 99 99) (list 2 9 2 0 99 99))
+      (edge "&a [*b]: *c" -9 (list 2 9 1 2 99 99) (list 2 9 1 1 99 99))
+      (edge "a:\n- b" -7 (list 2 9 0 0 99 99) (list 1 9 0 0 99 99))
+      (chk "tab before flow key" (= (run "-\t[b]: c" 0 (limits (list 2 9 0 0 99 99))) -10))
+      (chk "colon tab before flow key" (= (run "a:\t[b]: c" 0 (limits (list 2 9 0 0 99 99))) -16))
+      ;; Root block scalar (ci == 0) must still stop at --- and ... document markers.
+      (chk "root block scalar stops at ---" (= (run "|\na\n---\nbbbbb\n" 0 (limits (list 1 9 0 0 5 99))) 14))
+      (chk "root block scalar stops at ..." (= (run "|\na\n...\nbbbbb\n" 0 (limits (list 1 9 0 0 5 99))) 14))
+      ;; Surrogate upper bound (0xDFFF) and pair edge cases.
+      (all-code -12 (list "\"\\uDFFF\"" "\"\\U0000DFFF\"" "\"\\uDBFF\\uD800\"" "\"\\uD800\\uE000\""
+                          "\"\\uD800\\uDC0\"" "\"\\uD800\\x41\""))
+      (all-code 0 (list "\"\\U0000D7FF\"" "\"\\U0000E000\"" "\"\\uFFFF\""))
+      ;; Block scalar explicit indent at root and nested, blank-line equality, markers, and tab-before-comment.
+      (all-code -11 (list "|2\n a\n" "a:\n  k: |2\n   a\n" "a:\n  b: 'x\n  y'\n"))
+      (all-code 0 (list "|2\n  a\n" "a:\n  k: |2\n    a\n  b: 1\n" "|\n  \n  a\n"
+                        "|\n a\n---\nb\n" "|\n a\n...\nb\n" "a:\n  b: |\n    c\n  \t# c\n"
+                        "a: |\n   b\n   \tc\n" "|+2\n   a\n" ">2+\n   a\n" ">-2\n   a\n" ">2-\n   a\n"
+                        "a:\n  b: 'x\n   y'\n" "a: 'x\n ---\n y'\n" "a: 'x\n \t\n  y'\n"
+                        "a:\n  b\n ---\n  c\n" "a\n---\nb\n" "a: x\n \t\n  y\n" "a # c: d\n" "a#c: d\n"
+                        "%YAML 1.2\n# c\n---\nx"))
+      (all-code -17 (list "|\n   \n  a\n" "|++\n a" "|+-\n a" "|2#c\n a" "|2x\n a"))
+      (all-code -10 (list "a: |\n   b\n \t# c\n"))
+      (all-code -16 (list "a: x\n  y:\tz\n" "a: x\n  y:\n" "---\n%YAML 1.2\n---\nx" " %YAML 1.2\n---\nx"))
+      (all-code -15 (list "%YAML 1.2\n...\n"))
+      (all-code -11 (list "a: 1\n%YAML 1.2\n---\nx"))
+      ;; Multi-byte UTF-8 at exact end of line (no trailing ASCII) and line-break exclusion from max-line.
+      (edge (bs (list 226 130 172) "") -5 (list 1 1 0 0 9 3) (list 1 1 0 0 9 2))
+      (edge (bs (list 240 159 152 128) "") -5 (list 1 1 0 0 9 4) (list 1 1 0 0 9 3))
+      (edge "ab\r\ncd" -5 (list 1 2 0 0 9 2) (list 1 2 0 0 9 1))
+      (edge "ab\rcd" -5 (list 1 2 0 0 9 2) (list 1 2 0 0 9 1))
+      (chk "defaults valid" (yc/yaml-limits-valid? lim)))))
+
+;; Run every suite.
+(def main () -> str
+  (if (and (accepted) (rejected) (characters) (tag-chars 33) (bounds) (dual-depths 1) (spans) (appends) (emitter)
+           (sharp-edges) (offset-and-canary) (stack-and-yaml-edges)
+           (mutants 4000 20261228 (yc/yaml-limits-default)) (messages 0 (map))
+           (chk "reuse" (= (gc-probe 3) 34)))
+    "YAML_CHECKED_OK ALL_TESTS_PASSED"
+    (error "yaml_checked_test failed")))

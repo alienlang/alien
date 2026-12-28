@@ -1,0 +1,975 @@
+;;; Pure YAML 1.2 lexical and block/flow structure validator with fixed resource bounds, plus a
+;;; canonical double-quoted scalar emitter (`--caps none --strict-types`, zero imports).
+;;;
+;;; Passes: one linear text pass (UTF-8, characters, lines), then one structure pass. The structure
+;;; pass looks ahead for an implicit key, so a node's bytes may be read a small constant number of times.
+;;; Allocation: validation and the `-into` functions allocate nothing. Only `yaml-limits-new`,
+;;; `yaml-limits-default` (one 6-slot vector) and `yaml-emit-str-checked` (its result) allocate.
+;;; Differences from data.yaml, as in the YAML 1.2 grammar: a sequence may start at the column of its '?'
+;;; or ':' line, and a property may not share a line with the block sequence or explicit ('?') mapping it
+;;; describes (`&a - b` and `&a ? b` are -16). Collections as mapping keys and adjacent ':' after a quoted or
+;;; collection key under '?' (`[? "b":a]`) are valid here, whereas data.yaml rejects them. Both reject any tab
+;;; before a block line's first token (`foo:\n \tbar\n` is -10, though tabs after indentation on scalar
+;;; continuation lines are valid).
+;;; Stacks: open block columns, flow containers (including braceless flow pairs) and per-frame entry depths are
+;;; packed in fixnums, so there is no recursion. Block collections must start in columns 0..57, and max-depth
+;;; is at most 58.
+;;;
+;;; Checked: RFC 3629 UTF-8, YAML printable characters (U+0085 is printable), tabs used as
+;;; indentation, block sequence/mapping columns, quoted strings and all YAML 1.2 escapes, balanced flow
+;;; collections with their commas and colons, anchors, aliases, YAML 1.2 tag syntax, block scalar headers
+;;; and indentation, comments, document markers and %YAML major version 1.
+;;; Not checked: undefined or circular aliases, alias expansion size, duplicate keys, tag meaning, %TAG
+;;; handles, duplicate directives, scalar types, flow collection indentation, and the single-line rule on
+;;; implicit keys in flow sequences (`[ key\n  : value ]`). Parse with data.yaml where those matter.
+;;;
+;;; Limits (6 slots): max-depth 1..58, max-lines, max-anchors 0..65535, max-aliases 0..65535,
+;;; max-scalar-len, max-line-len. Counts cover the whole stream. Lengths are raw source bytes. Line length
+;;; leaves out the line break. Scalar length includes quotes, block headers and folded lines; flow plain
+;;; values and sequence items are measured per line. An implicit key is also measured from its first
+;;; property or token to ':' (including a single-line flow collection key in block context, while flow
+;;; collection keys inside flow collections have only their inner scalars measured). Input is at most 64 MiB.
+;;; Flags: 1 = accept and strip one leading BOM (otherwise a leading BOM is -3).
+;;; Errors: -1 arguments, -2 UTF-8, -3 forbidden character, -4 lines, -5 line length, -6 scalar length,
+;;; -7 depth or block column, -8 anchors, -9 aliases, -10 tab indentation, -11 block structure,
+;;; -12 quoted string, -13 flow collection, -14 anchor/alias/tag syntax, -15 marker or directive,
+;;; -16 unexpected indicator or trailing text, -17 block scalar, -18 destination too small.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module yaml_checked
+  (export YAML-FLAG-STRIP-BOM yaml-limits-new yaml-limits-default yaml-limits-valid?
+          yaml-validate yaml-valid? yaml-validate-check yaml-validate-into
+          yaml-str-wire-size yaml-emit-str-check yaml-emit-str-into yaml-emit-str-checked
+          yaml-err-msg)
+
+  ;; Accept a leading byte order mark and leave it out of the validated payload.
+  (def YAML-FLAG-STRIP-BOM () -> i64 1)
+
+  ;; 1. Bounds, bytes and character classes
+
+  ;; Overflow-free test that [pos, pos + k) lies inside [0, n).
+  (def- span? ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= pos 0) (<= pos n) (>= k 0) (<= k (- n pos))))
+
+  ;; Byte at p, or -1 at or past the end e.
+  (def- peek ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (and (>= p 0) (< p e) (< p (u8-vec-len b))) (u8-vec-ref b p) -1))
+
+  ;; Store one byte, ignoring an invalid index or value.
+  (def- put-u8 ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= v 0) (<= v 255)) (u8-vec-set out wp v) out))
+
+  ;; Limit slot i, or -1 when the vector is too short.
+  (def- lim-at ((lim &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len lim))) (i64-vec-ref lim i) -1))
+
+  ;; Space or tab.
+  (def- ws? ((c i64)) -> bool (or (= c 32) (= c 9)))
+
+  ;; Line break or end of input.
+  (def- eol? ((c i64)) -> bool (or (= c 10) (= c 13) (< c 0)))
+
+  ;; White space, line break or end of input: what must follow a block indicator.
+  (def- sep? ((c i64)) -> bool (or (ws? c) (eol? c)))
+
+  ;; One of , [ ] { }.
+  (def- flow-ind? ((c i64)) -> bool (or (= c 44) (= c 91) (= c 93) (= c 123) (= c 125)))
+
+  ;; UTF-8 continuation byte.
+  (def- cont? ((c i64)) -> bool (and (>= c 128) (<= c 191)))
+
+  ;; RFC 3629 sequence width 1..4, or 0. The second-byte ranges exclude overlongs, surrogates and > U+10FFFF.
+  (def- utf8-width ((a i64) (b1 i64) (b2 i64) (b3 i64)) -> i64
+    (cond
+      ((< a 0) 0)
+      ((< a 128) 1)
+      ((or (< a 194) (> a 244) (not (cont? b1))) 0)
+      ((< a 224) 2)
+      ((not (cont? b2)) 0)
+      ((< a 240) (if (or (and (= a 224) (< b1 160)) (and (= a 237) (> b1 159))) 0 3))
+      ((or (not (cont? b3)) (and (= a 240) (< b1 144)) (and (= a 244) (> b1 143))) 0)
+      (t 4)))
+
+  ;; Width of the UTF-8 sequence at i inside [i, e), or 0.
+  (def- utf8-at ((b &u8-vec) (i i64) (e i64)) -> i64
+    (utf8-width (peek b i e) (peek b (+ i 1) e) (peek b (+ i 2) e) (peek b (+ i 3) e)))
+
+  ;; Width of one YAML printable character, -2 for bad UTF-8, -3 for a control or U+FFFE/U+FFFF.
+  (def- char-step ((b &u8-vec) (i i64) (e i64)) -> i64
+    (let ((c (peek b i e)))
+      (cond
+        ((and (>= c 32) (< c 127)) 1)
+        ((and (>= c 0) (< c 128)) (if (or (= c 9) (= c 10) (= c 13)) 1 -3))
+        (t (let ((w (utf8-at b i e)) (d (peek b (+ i 1) e)))
+             (cond
+               ((= w 0) -2)
+               ((and (= c 194) (< d 160) (not (= d 133))) -3)
+               ((and (= c 239) (= d 191) (>= (peek b (+ i 2) e) 190)) -3)
+               (t w)))))))
+
+  ;; Start of the line after the break at i; CR LF is one break.
+  (def- after-nl ((b &u8-vec) (i i64) (e i64)) -> i64
+    (if (and (= (peek b i e) 13) (= (peek b (+ i 1) e) 10)) (+ i 2) (+ i 1)))
+
+  ;; Validate characters, line count and line length in one pass. `ls` is the current line start.
+  (def- text-loop ((b &u8-vec) (i i64) (e i64) (ls i64) (lines i64) (max-lines i64) (max-line i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (<= rem 0) (>= i e)) 0)
+      ((and (= i ls) (>= lines max-lines)) -4)
+      (t (let ((c (peek b i e)) (w (char-step b i e)))
+           (cond
+             ((< w 0) w)
+             ((or (= c 10) (= c 13))
+              (let ((n (after-nl b i e))) (text-loop b n e n (+ lines 1) max-lines max-line (- rem 1))))
+             ((> w (- max-line (- i ls))) -5)
+             (t (text-loop b (+ i w) e ls lines max-lines max-line (- rem 1))))))))
+
+  ;; 2. Forward scanners. Each returns a position in [p, e].
+
+  ;; Skip spaces only.
+  (def- sp-loop ((b &u8-vec) (p i64) (e i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (not (= (peek b p e) 32))) p (sp-loop b (+ p 1) e (- rem 1))))
+
+  ;; First byte at or after p that is not a space.
+  (def- skip-sp ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (>= p e) p (sp-loop b p e (- e p))))
+
+  ;; Skip spaces and tabs.
+  (def- hs-loop ((b &u8-vec) (p i64) (e i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (not (ws? (peek b p e)))) p (hs-loop b (+ p 1) e (- rem 1))))
+
+  ;; First byte at or after p that is neither space nor tab.
+  (def- skip-hs ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (>= p e) p (hs-loop b p e (- e p))))
+
+  ;; Skip to a line break.
+  (def- eol-loop ((b &u8-vec) (p i64) (e i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (eol? (peek b p e))) p (eol-loop b (+ p 1) e (- rem 1))))
+
+  ;; Position of the next line break, or e.
+  (def- skip-eol ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (>= p e) p (eol-loop b p e (- e p))))
+
+  ;; Start of the next line, or e on the last line.
+  (def- next-line ((b &u8-vec) (p i64) (e i64)) -> i64
+    (let ((q (skip-eol b p e))) (if (>= q e) e (after-nl b q e))))
+
+  ;; True at a line break, the end, or a comment that follows white space.
+  (def- tail? ((b &u8-vec) (q i64) (e i64)) -> bool
+    (let ((c (peek b q e)))
+      (or (eol? c) (and (= c 35) (sep? (peek b (- q 1) e))))))
+
+  ;; Require only white space and a comment after a finished node; return the next line start or -16.
+  (def- line-end ((b &u8-vec) (p i64) (e i64)) -> i64
+    (let ((q (skip-hs b p e))) (if (tail? b q e) (next-line b q e) -16)))
+
+  ;; True when [p, q) holds a line break.
+  (def- multiline? ((b &u8-vec) (p i64) (q i64)) -> bool
+    (< (skip-eol b p q) q))
+
+  ;; True for a document marker (three bytes c, then a separator). The caller supplies a line start.
+  (def- marker? ((b &u8-vec) (p i64) (e i64) (c i64)) -> bool
+    (and (= (peek b p e) c) (= (peek b (+ p 1) e) c) (= (peek b (+ p 2) e) c) (sep? (peek b (+ p 3) e))))
+
+  ;; True for either document marker at a line start.
+  (def- any-marker? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (or (marker? b p e 45) (marker? b p e 46)))
+
+  ;; Skip decimal digits.
+  (def- digits-loop ((b &u8-vec) (p i64) (e i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((c (peek b p e)))
+      (if (or (<= rem 0) (< c 48) (> c 57)) p (digits-loop b (+ p 1) e (- rem 1)))))
+
+  ;; Directive line at p: a name directly after '%'; %YAML also needs version 1.N and nothing else.
+  (def- directive? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (cond
+      ((sep? (peek b (+ p 1) e)) nil)
+      ((and (= (peek b (+ p 1) e) 89) (= (peek b (+ p 2) e) 65) (= (peek b (+ p 3) e) 77)
+            (= (peek b (+ p 4) e) 76) (sep? (peek b (+ p 5) e)))
+       (let* ((v (skip-hs b (+ p 5) e)) (d (+ v 2)))
+         (if (and (= (peek b v e) 49) (= (peek b (+ v 1) e) 46) (< d e))
+           (let ((q (digits-loop b d e (- e d)))) (and (> q d) (>= (line-end b q e) 0)))
+           nil)))
+      (t t)))
+
+  ;; 3. Quoted strings
+
+  ;; Hexadecimal digit value, or -1.
+  (def- hex-val ((c i64)) -> i64
+    (cond
+      ((and (>= c 48) (<= c 57)) (- c 48))
+      ((and (>= c 65) (<= c 70)) (- c 55))
+      ((and (>= c 97) (<= c 102)) (- c 87))
+      (t -1)))
+
+  ;; Read exactly k hexadecimal digits (k <= 8), or -1.
+  (def- hex-loop ((b &u8-vec) (p i64) (e i64) (acc i64) (k i64)) -> i64
+    (requires (>= k 0))
+    (decreases k)
+    (if (<= k 0) acc
+      (let ((d (hex-val (peek b p e)))) (if (< d 0) -1 (hex-loop b (+ p 1) e (+ (* acc 16) d) (- k 1))))))
+
+  ;; True for a UTF-16 surrogate code point.
+  (def- surrogate? ((v i64)) -> bool (and (>= v 55296) (<= v 57343)))
+
+  ;; Single-letter YAML 1.2 escapes: 0 a b t TAB n v f r e SPACE " / \ N _ L P.
+  (def- short-esc? ((c i64)) -> bool
+    (case c
+      (48 t) (97 t) (98 t) (116 t) (9 t) (110 t) (118 t) (102 t) (114 t) (101 t) (32 t)
+      (34 t) (47 t) (92 t) (78 t) (95 t) (76 t) (80 t) (else nil)))
+
+  ;; Source width of the escape at the backslash p, or 0. An escaped line break has width 1, so the
+  ;; scanner then checks the break. A JSON surrogate pair is one escape; a lone surrogate is invalid.
+  (def- esc-width ((b &u8-vec) (p i64) (e i64)) -> i64
+    (let ((c (peek b (+ p 1) e)))
+      (cond
+        ((< c 0) 0)
+        ((or (= c 10) (= c 13)) 1)
+        ((short-esc? c) 2)
+        ((= c 120) (if (< (hex-loop b (+ p 2) e 0 2) 0) 0 4))
+        ((= c 117)
+         (let ((v (hex-loop b (+ p 2) e 0 4)))
+           (cond
+             ((< v 0) 0)
+             ((not (surrogate? v)) 6)
+             ((and (< v 56320) (= (peek b (+ p 6) e) 92) (= (peek b (+ p 7) e) 117))
+              (let ((w (hex-loop b (+ p 8) e 0 4))) (if (and (>= w 56320) (<= w 57343)) 12 0)))
+             (t 0))))
+        ((= c 85)
+         (let ((v (hex-loop b (+ p 2) e 0 8))) (if (or (< v 0) (> v 1114111) (surrogate? v)) 0 10)))
+        (t 0))))
+
+  ;; Scan to the byte after the closing quote `quo`. Continuation lines need more than `par` spaces.
+  (def- quote-loop ((b &u8-vec) (i i64) (e i64) (quo i64) (par i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((c (peek b i e)))
+      (cond
+        ((or (<= rem 0) (< c 0)) -12)
+        ((= c quo)
+         (if (and (= quo 39) (= (peek b (+ i 1) e) 39)) (quote-loop b (+ i 2) e quo par (- rem 1)) (+ i 1)))
+        ((and (= c 92) (= quo 34))
+         (let ((w (esc-width b i e))) (if (= w 0) -12 (quote-loop b (+ i w) e quo par (- rem 1)))))
+        ((eol? c)
+         (let* ((n (after-nl b i e)) (s (skip-sp b n e)) (h (skip-hs b s e)))
+           (cond
+             ((any-marker? b n e) -15)
+             ((eol? (peek b h e)) (quote-loop b h e quo par (- rem 1)))
+             ((> (- s n) par) (quote-loop b h e quo par (- rem 1)))
+             (t (if (> h s) -10 -11)))))
+        (t (quote-loop b (+ i 1) e quo par (- rem 1))))))
+
+  ;; End of the quoted string that opens at p, or a negative error.
+  (def- quoted-end ((b &u8-vec) (p i64) (e i64) (par i64) (lim &i64-vec)) -> i64
+    (if (>= p e) -12
+      (let ((q (quote-loop b (+ p 1) e (peek b p e) par (- e p))))
+        (if (and (>= q 0) (> (- q p) (lim-at lim 4))) -6 q))))
+
+  ;; 4. Anchors, aliases, tags and their packed counters
+
+  ;; Fields share one fixnum: distance (27 bits), anchors (16 bits), aliases (16 bits).
+  (def- pack ((dist i64) (cnt i64)) -> i64 (+ (* dist 4294967296) cnt))
+
+  ;; Distance field of a packed result.
+  (def- pack-dist ((v i64)) -> i64 (/ v 4294967296))
+
+  ;; Counter field of a packed result.
+  (def- pack-cnt ((v i64)) -> i64 (mod v 4294967296))
+
+  ;; Count one anchor, or -8.
+  (def- add-anchor ((cnt i64) (lim &i64-vec)) -> i64
+    (if (>= (/ cnt 65536) (lim-at lim 2)) -8 (+ cnt 65536)))
+
+  ;; Count one alias, or -9.
+  (def- add-alias ((cnt i64) (lim &i64-vec)) -> i64
+    (if (>= (mod cnt 65536) (lim-at lim 3)) -9 (+ cnt 1)))
+
+  ;; YAML 1.2 ns-word-char: ASCII digit, letter or '-'.
+  (def- word-byte? ((c i64)) -> bool
+    (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (= c 45)))
+
+  ;; Unescaped ASCII byte of YAML 1.2 ns-uri-char ('%' hex escapes are checked separately).
+  (def- uri-byte? ((c i64)) -> bool
+    (or (word-byte? c)
+        (case c
+          (33 t) (35 t) (36 t) (38 t) (39 t) (40 t) (41 t) (42 t) (43 t) (44 t) (46 t) (47 t)
+          (58 t) (59 t) (61 t) (63 t) (64 t) (91 t) (93 t) (95 t) (126 t) (else nil))))
+
+  ;; Scan an anchor or alias name up to white space or a flow indicator.
+  (def- name-loop ((b &u8-vec) (p i64) (e i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((c (peek b p e)))
+      (if (or (<= rem 0) (<= c 32) (flow-ind? c)) p (name-loop b (+ p 1) e (- rem 1)))))
+
+  ;; Scan the non-empty URI body of a verbatim tag to the byte after '>', or -14.
+  (def- verbatim-loop ((b &u8-vec) (p i64) (e i64) (n i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((c (peek b p e)))
+      (cond
+        ((<= rem 0) -14)
+        ((= c 62) (if (> n 0) (+ p 1) -14))
+        ((= c 37)
+         (if (and (>= (hex-val (peek b (+ p 1) e)) 0) (>= (hex-val (peek b (+ p 2) e)) 0))
+           (verbatim-loop b (+ p 3) e (+ n 1) (- rem 1))
+           -14))
+        ((uri-byte? c) (verbatim-loop b (+ p 1) e (+ n 1) (- rem 1)))
+        (t -14))))
+
+  ;; Scan a shorthand tag suffix (after '!', '!!' or '!handle!') to white space or a flow indicator, or -14.
+  (def- tag-loop ((b &u8-vec) (p i64) (e i64) (word bool) (n i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((c (peek b p e)))
+      (cond
+        ((or (<= c 32) (flow-ind? c)) (if (> n 0) p -14))
+        ((<= rem 0) -14)
+        ((= c 33) (if (and word (> n 0)) (tag-loop b (+ p 1) e nil 0 (- rem 1)) -14))
+        ((= c 37)
+         (if (and (>= (hex-val (peek b (+ p 1) e)) 0) (>= (hex-val (peek b (+ p 2) e)) 0))
+           (tag-loop b (+ p 3) e nil (+ n 1) (- rem 1))
+           -14))
+        ((uri-byte? c) (tag-loop b (+ p 1) e (and word (word-byte? c)) (+ n 1) (- rem 1)))
+        (t -14))))
+
+  ;; End of the '&name', '*name' or '!tag' at p, or -14. Only a tag may be a bare indicator.
+  (def- prop-end ((b &u8-vec) (p i64) (e i64)) -> i64
+    (let ((c (peek b p e)) (d (peek b (+ p 1) e)))
+      (cond
+        ((< c 0) -14)
+        ((not (= c 33)) (let ((q (name-loop b (+ p 1) e (- e p)))) (if (= q (+ p 1)) -14 q)))
+        ((= d 60) (verbatim-loop b (+ p 2) e 0 (- e p)))
+        ((or (<= d 32) (flow-ind? d)) (+ p 1))
+        ((= d 33) (tag-loop b (+ p 2) e nil 0 (- e p)))
+        (t (tag-loop b (+ p 1) e t 0 (- e p))))))
+
+  ;; Property set after adding '&' (bit 1) or '!' (bit 2), or -14 for a duplicate.
+  (def- add-prop ((pr i64) (c i64)) -> i64
+    (cond
+      ((= c 38) (if (= (mod pr 2) 1) -14 (+ pr 1)))
+      ((>= pr 2) -14)
+      (t (+ pr 2))))
+
+  ;; 5. Plain scalars
+
+  ;; True when the plain scalar at p may start with its first byte.
+  (def- plain-first? ((b &u8-vec) (p i64) (e i64) (flow bool)) -> bool
+    (let ((c (peek b p e)) (d (peek b (+ p 1) e)))
+      (case c
+        (45 (not (or (sep? d) (and flow (flow-ind? d)))))
+        (63 (not (or (sep? d) (and flow (flow-ind? d)))))
+        (58 (not (or (sep? d) (and flow (flow-ind? d)))))
+        (33 nil) (34 nil) (35 nil) (37 nil) (38 nil) (39 nil) (42 nil) (44 nil) (62 nil) (64 nil)
+        (91 nil) (93 nil) (96 nil) (123 nil) (124 nil) (125 nil) (else (> c 32)))))
+
+  ;; Position of the ': ' that ends an implicit plain key on this line, or -1.
+  (def- colon-loop ((b &u8-vec) (i i64) (e i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((c (peek b i e)))
+      (cond
+        ((or (<= rem 0) (eol? c)) -1)
+        ((and (= c 58) (sep? (peek b (+ i 1) e))) i)
+        ((and (= c 35) (ws? (peek b (- i 1) e))) -1)
+        (t (colon-loop b (+ i 1) e (- rem 1))))))
+
+  ;; End of a block plain scalar. In text mode `lead` is nil. In lead mode the scan is in the indentation of
+  ;; the line at `ls`, and `last` is the break after the last text line, where the scalar may end.
+  (def- plain-loop ((b &u8-vec) (i i64) (e i64) (par i64) (ls i64) (last i64) (lead bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((c (peek b i e)))
+      (cond
+        ((or (<= rem 0) (< c 0)) (if lead last i))
+        ((eol? c) (let ((n (after-nl b i e))) (plain-loop b n e par n (if lead last i) t (- rem 1))))
+        ((not lead)
+         (cond
+           ((and (= c 58) (sep? (peek b (+ i 1) e))) -16)
+           ((and (= c 35) (ws? (peek b (- i 1) e))) i)
+           (t (plain-loop b (+ i 1) e par ls last nil (- rem 1)))))
+        ((and (= i ls) (any-marker? b i e)) last)
+        ((= c 32) (plain-loop b (+ i 1) e par ls last t (- rem 1)))
+        ((= c 35) last)
+        ((= c 9)
+         (let* ((q (skip-hs b i e)) (d (peek b q e)))
+           (cond
+             ((eol? d) (plain-loop b q e par ls last t (- rem 1)))
+             ((= d 35) last)
+             ((<= (- i ls) par) -10)
+             (t (plain-loop b q e par ls last nil (- rem 1))))))
+        ((<= (- i ls) par) last)
+        (t (plain-loop b i e par ls last nil (- rem 1))))))
+
+  ;; End of the block plain scalar at p, or a negative error. Two steps per byte cover both modes.
+  (def- plain-end ((b &u8-vec) (p i64) (e i64) (par i64) (lim &i64-vec)) -> i64
+    (if (or (>= p e) (not (plain-first? b p e nil))) -16
+      (let ((q (plain-loop b p e par p p nil (* 2 (- e p)))))
+        (if (and (>= q 0) (> (- q p) (lim-at lim 4))) -6 q))))
+
+  ;; End of one line of a flow plain scalar.
+  (def- flow-plain-loop ((b &u8-vec) (i i64) (e i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((c (peek b i e)) (d (peek b (+ i 1) e)))
+      (if (or (<= rem 0) (eol? c) (flow-ind? c) (and (= c 58) (or (sep? d) (flow-ind? d)))
+              (and (= c 35) (ws? (peek b (- i 1) e))))
+        i
+        (flow-plain-loop b (+ i 1) e (- rem 1)))))
+
+  ;; 6. Block scalars
+
+  ;; Scan the indicators after '|' or '>'. Returns position * 16 + explicit indentation, or -17.
+  (def- block-header ((b &u8-vec) (p i64) (e i64) (chomp bool) (ind i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((c (peek b p e)))
+      (cond
+        ((and (or (= c 43) (= c 45)) (not chomp) (> rem 0)) (block-header b (+ p 1) e t ind (- rem 1)))
+        ((and (>= c 49) (<= c 57) (= ind 0) (> rem 0)) (block-header b (+ p 1) e chomp (- c 48) (- rem 1)))
+        ((sep? c) (+ (* p 16) ind))
+        (t -17))))
+
+  ;; End of block scalar lines, always a line start or e. `ci` is the content column, -1 until known, and
+  ;; `blank` is the widest blank line before the content.
+  (def- block-loop ((b &u8-vec) (p i64) (e i64) (par i64) (ci i64) (blank i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (let* ((s (skip-sp b p e)) (c (- s p)) (x (peek b s e)))
+      (cond
+        ((or (<= rem 0) (< x 0)) e)
+        ((any-marker? b p e) p)
+        ((eol? x) (block-loop b (after-nl b s e) e par ci (if (> c blank) c blank) (- rem 1)))
+        ((< ci 0)
+         (cond
+           ((<= c par) (if (= x 9) -10 p))
+           ((> blank c) -17)
+           (t (block-loop b (next-line b s e) e par c blank (- rem 1)))))
+        ((< c ci) (if (and (= x 9) (> c par)) -10 p))
+        (t (block-loop b (next-line b s e) e par ci blank (- rem 1))))))
+
+  ;; Line start after the block scalar at p, or a negative error.
+  (def- block-end ((b &u8-vec) (p i64) (e i64) (par i64) (lim &i64-vec)) -> i64
+    (if (>= p e) -17
+      (let ((h (block-header b (+ p 1) e nil 0 2)))
+        (if (< h 0) -17
+          (let ((q (line-end b (/ h 16) e)) (ind (mod h 16)))
+            (if (or (< q 0) (> q e)) -17
+              (let ((r (block-loop b q e par (if (= ind 0) -1 (+ ind (if (< par 0) 0 par))) 0 (- e q))))
+                (if (and (>= r 0) (> (- r p) (lim-at lim 4))) -6 r))))))))
+
+  ;; 7. Flow collections
+
+  ;; Larger of two integers.
+  (def- imax ((a i64) (b i64)) -> i64 (if (> a b) a b))
+
+  ;; Pack flow state (0..7), property mask (0..3), current-entry max depth (1..58) and open depth (1..58).
+  (def- flow-st ((fs i64) (pr i64) (ed i64) (d i64)) -> i64
+    (+ fs (+ (* pr 8) (+ (* ed 32) (* d 2048)))))
+
+  ;; Push 6-bit value lo into a 10-slot (60-bit) word.
+  (def- push-w ((w i64) (lo i64)) -> i64
+    (fxor (fxshl (fxand w 18014398509481983) 6) lo))
+
+  ;; Top 6-bit slot of a 10-slot (60-bit) word, carried to the next word on push.
+  (def- hi-slot ((w i64)) -> i64 (fxshr w 54))
+
+  ;; Pop one 6-bit slot from a 10-slot word, shifting in the low slot of hi.
+  (def- pop-w ((w i64) (hi i64)) -> i64
+    (fxor (fxshr w 6) (fxshl (fxand hi 63) 54)))
+
+  ;; Pop two 6-bit slots from a 10-slot word, shifting in the low two slots of hi.
+  (def- pop2-w ((w i64) (hi i64)) -> i64
+    (fxor (fxshr w 12) (fxshl (fxand hi 4095) 48)))
+
+  ;; Raise the low 6-bit slot of s0 to at least v.
+  (def- top-max ((s0 i64) (v i64)) -> i64
+    (let ((p (fxand s0 63))) (if (> v p) (+ (- s0 p) v) s0)))
+
+  ;; Flow state after a finished node: 4 for a value, 1 for a quoted/collection key, 7 for any other key.
+  (def- flow-done ((fs i64) (json? bool)) -> i64
+    (cond ((or (= fs 3) (= fs 4) (= fs 5)) 4) (json? 1) (t 7)))
+
+  ;; Scan one flow collection from its opening bracket p0; returns the packed distance past its closing
+  ;; bracket and the counters. `kinds` has a set bit per open mapping ('{' or braceless pair), `pairs` per
+  ;; braceless pair inside '[', `roles` per collection used as a value, and `s0..s5` hold one 6-bit max depth
+  ;; of completed entries per open container (60 slots). `ed` in `st` tracks the current entry's max depth.
+  ;; States `fs`: 0 entry wanted, 1 JSON-like key done, 2 plain key may continue, 3 value wanted, 4 value done,
+  ;; 5 plain value may continue, 6 explicit key wanted, 7 plain/alias key done. `kp` starts an implicit key.
+  (def- flow-loop ((b &u8-vec) (i i64) (e i64) (p0 i64) (lim &i64-vec) (cap i64) (kinds i64) (pairs i64)
+                   (roles i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64) (s5 i64) (st i64) (kp i64)
+                   (cnt i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (let* ((fs (fxand st 7)) (pr (fxand (fxshr st 3) 3)) (ed (fxand (fxshr st 5) 63)) (d (fxshr st 11))
+           (c (peek b i e)) (x (peek b (+ i 1) e)) (edge (or (sep? x) (flow-ind? x)))
+           (want (or (= fs 0) (= fs 3) (= fs 6))) (more (or (= fs 2) (= fs 5))))
+      (cond
+        ((or (<= rem 0) (< c 0)) -13)
+        ((ws? c) (flow-loop b (+ i 1) e p0 lim cap kinds pairs roles s0 s1 s2 s3 s4 s5 st kp cnt (- rem 1)))
+        ((eol? c)
+         (let ((n (after-nl b i e)))
+           (if (any-marker? b n e) -15
+             (flow-loop b n e p0 lim cap kinds pairs roles s0 s1 s2 s3 s4 s5 st kp cnt (- rem 1)))))
+        ((= c 35)
+         (if (sep? (peek b (- i 1) e))
+           (flow-loop b (skip-eol b i e) e p0 lim cap kinds pairs roles s0 s1 s2 s3 s4 s5
+                      (if more (flow-st (flow-done fs nil) pr ed d) st) kp cnt (- rem 1))
+           -13))
+        ((or (= c 93) (= c 125))
+         (let ((pair? (= (mod pairs 2) 1)))
+           (cond
+             ((if pair? (= c 125) (not (= (mod kinds 2) (if (= c 125) 1 0)))) -13)
+             ((and (not pair?) (= c 125) (> pr 0) (>= kp 0) (> (- i kp) (lim-at lim 4))) -6)
+             ((<= d (if pair? 2 1)) (pack (- (+ i 1) p0) cnt))
+             (pair?
+              (let ((m (imax (fxand (fxshr s0 6) 63) (imax (fxand s0 63) ed))))
+                (flow-loop b (+ i 1) e p0 lim cap (/ kinds 4) (/ pairs 4) (/ roles 4)
+                           (pop2-w s0 s1) (pop2-w s1 s2) (pop2-w s2 s3) (pop2-w s3 s4) (pop2-w s4 s5) (fxshr s5 12)
+                           (flow-st (if (= (mod (/ roles 2) 2) 1) 4 1) 0 m (- d 2)) -1 cnt (- rem 1))))
+             (t
+              (let ((m (imax (fxand s0 63) ed)))
+                (flow-loop b (+ i 1) e p0 lim cap (/ kinds 2) (/ pairs 2) (/ roles 2)
+                           (pop-w s0 s1) (pop-w s1 s2) (pop-w s2 s3) (pop-w s3 s4) (pop-w s4 s5) (fxshr s5 6)
+                           (flow-st (if (= (mod roles 2) 1) 4 1) 0 m (- d 1)) -1 cnt (- rem 1)))))))
+        ((= c 44)
+         (cond
+           ((and (= fs 0) (= pr 0)) -13)
+           ((= (mod pairs 2) 1)
+            (let ((d1 (- d 1)) (m (imax (fxand s0 63) ed)))
+              (flow-loop b (+ i 1) e p0 lim cap (/ kinds 2) (/ pairs 2) (/ roles 2)
+                         (top-max (pop-w s0 s1) m) (pop-w s1 s2) (pop-w s2 s3) (pop-w s3 s4) (pop-w s4 s5)
+                         (fxshr s5 6) (flow-st 0 0 d1 d1) -1 cnt (- rem 1))))
+           ((and (= (mod kinds 2) 1) (> pr 0) (>= kp 0) (> (- i kp) (lim-at lim 4))) -6)
+           (t (flow-loop b (+ i 1) e p0 lim cap kinds pairs roles (top-max s0 ed) s1 s2 s3 s4 s5
+                         (flow-st 0 0 d d) -1 cnt (- rem 1)))))
+        ((and (= c 58) (or edge (= fs 1)))
+         (cond
+           ((or (= fs 3) (= fs 4) (= fs 5)) -13)
+           ((and (>= kp 0) (> (- i kp) (lim-at lim 4))) -6)
+           ((= (mod kinds 2) 1)
+            (flow-loop b (+ i 1) e p0 lim cap kinds pairs roles (top-max s0 ed) s1 s2 s3 s4 s5
+                       (flow-st 3 0 d d) -1 cnt (- rem 1)))
+           ((>= ed cap) -7)
+           (t (let ((d1 (+ d 1)))
+                (flow-loop b (+ i 1) e p0 lim cap (+ (* kinds 2) 1) (+ (* pairs 2) 1) (* roles 2)
+                           (push-w s0 (+ ed 1)) (push-w s1 (hi-slot s0)) (push-w s2 (hi-slot s1))
+                           (push-w s3 (hi-slot s2)) (push-w s4 (hi-slot s3)) (push-w s5 (hi-slot s4))
+                           (flow-st 3 0 d1 d1) -1 cnt (- rem 1))))))
+        ((not (or want more)) -13)
+        ((and want (or (= c 91) (= c 123)))
+         (if (>= d cap) -7
+           (let ((d1 (+ d 1)))
+             (flow-loop b (+ i 1) e p0 lim cap (+ (* kinds 2) (if (= c 123) 1 0)) (* pairs 2)
+                        (+ (* roles 2) (if (= fs 3) 1 0))
+                        (push-w s0 d1) (push-w s1 (hi-slot s0)) (push-w s2 (hi-slot s1))
+                        (push-w s3 (hi-slot s2)) (push-w s4 (hi-slot s3)) (push-w s5 (hi-slot s4))
+                        (flow-st 0 0 d1 d1) -1 cnt (- rem 1)))))
+        ((and want (or (= c 34) (= c 39)))
+         (let ((q (quoted-end b i e -1 lim)) (kp1 (if (and (= fs 0) (< kp 0)) i kp)))
+           (cond
+             ((< q 0) q)
+             ((and (= (mod kinds 2) 1) (>= kp1 0) (> (- q kp1) (lim-at lim 4))) -6)
+             (t (flow-loop b q e p0 lim cap kinds pairs roles s0 s1 s2 s3 s4 s5
+                           (flow-st (flow-done fs t) 0 ed d) kp1 cnt (- rem 1))))))
+        ((and want (or (= c 38) (= c 33)))
+         (let ((q (prop-end b i e)) (pr1 (add-prop pr c)) (cnt1 (if (= c 38) (add-anchor cnt lim) cnt))
+               (kp1 (if (and (= fs 0) (< kp 0)) i kp)))
+           (cond
+             ((or (< q 0) (< pr1 0)) -14)
+             ((< cnt1 0) cnt1)
+             (t (flow-loop b q e p0 lim cap kinds pairs roles s0 s1 s2 s3 s4 s5
+                           (flow-st fs pr1 ed d) kp1 cnt1 (- rem 1))))))
+        ((and want (= c 42))
+         (let ((q (prop-end b i e)) (cnt1 (add-alias cnt lim)) (kp1 (if (and (= fs 0) (< kp 0)) i kp)))
+           (cond
+             ((or (< q 0) (not (= pr 0))) -14)
+             ((< cnt1 0) cnt1)
+             ((and (= (mod kinds 2) 1) (>= kp1 0) (> (- q kp1) (lim-at lim 4))) -6)
+             (t (flow-loop b q e p0 lim cap kinds pairs roles s0 s1 s2 s3 s4 s5
+                           (flow-st (flow-done fs nil) 0 ed d) kp1 cnt1 (- rem 1))))))
+        ((and (= c 63) edge (= fs 0) (= pr 0))
+         (cond
+           ((= (mod kinds 2) 1)
+            (flow-loop b (+ i 1) e p0 lim cap kinds pairs roles s0 s1 s2 s3 s4 s5
+                       (flow-st 6 0 d d) -1 cnt (- rem 1)))
+           ((>= d cap) -7)
+           (t (let ((d1 (+ d 1)))
+                (flow-loop b (+ i 1) e p0 lim cap (+ (* kinds 2) 1) (+ (* pairs 2) 1) (* roles 2)
+                           (push-w s0 d1) (push-w s1 (hi-slot s0)) (push-w s2 (hi-slot s1))
+                           (push-w s3 (hi-slot s2)) (push-w s4 (hi-slot s3)) (push-w s5 (hi-slot s4))
+                           (flow-st 6 0 d1 d1) -1 cnt (- rem 1))))))
+        ((if want (not (plain-first? b i e t)) (flow-ind? c)) -13)
+        (t (let* ((q (flow-plain-loop b i e rem)) (kp1 (if (and (= fs 0) (< kp 0)) i kp))
+                  (fs1 (if (eol? (peek b q e)) (if (or (= fs 3) (= fs 5)) 5 2) (flow-done fs nil))))
+             (if (or (> (- q i) (lim-at lim 4))
+                     (and (= (mod kinds 2) 1) (>= kp1 0) (> (- q kp1) (lim-at lim 4))))
+               -6
+               (flow-loop b q e p0 lim cap kinds pairs roles s0 s1 s2 s3 s4 s5
+                          (flow-st fs1 0 ed d) kp1 cnt (- rem 1))))))))
+
+  ;; Packed end of the flow collection at p with at most `cap` nested levels, or a negative error.
+  (def- flow-end ((b &u8-vec) (p i64) (e i64) (lim &i64-vec) (cap i64) (cnt i64)) -> i64
+    (cond
+      ((>= p e) -13)
+      ((< cap 1) -7)
+      (t (flow-loop b (+ p 1) e p lim cap (if (= (peek b p e) 123) 1 0) 0 0 1 0 0 0 0 0
+                    (flow-st 0 0 1 1) -1 cnt (- e p)))))
+
+  ;; 8. Block structure
+
+  ;; Power of two for a column 0..57.
+  (def- col-bit ((c i64)) -> i64 (if (and (>= c 0) (<= c 57)) (fxshl 1 c) 0))
+
+  ;; Quotient, or 0 for a zero divisor.
+  (def- div-pos ((a i64) (d i64)) -> i64 (if (<= d 0) 0 (/ a d)))
+
+  ;; Remainder, or 0 for a zero divisor.
+  (def- mod-pos ((a i64) (d i64)) -> i64 (if (<= d 0) 0 (mod a d)))
+
+  ;; Index of the highest set bit of m < 2^58, or -1 for an empty set. Each step halves the range.
+  (def- top-bit ((m i64)) -> i64
+    (if (<= m 0) -1
+      (let* ((a (if (>= m 4294967296) 32 0)) (m1 (if (= a 0) m (/ m 4294967296)))
+             (b (if (>= m1 65536) 16 0)) (m2 (if (= b 0) m1 (/ m1 65536)))
+             (c (if (>= m2 256) 8 0)) (m3 (if (= c 0) m2 (/ m2 256)))
+             (d (if (>= m3 16) 4 0)) (m4 (if (= d 0) m3 (/ m3 16))))
+        (+ (+ (+ a b) (+ c d)) (cond ((>= m4 8) 3) ((>= m4 4) 2) ((>= m4 2) 1) (t 0))))))
+
+  ;; Column of the innermost open block collection, or -1 at the document root.
+  (def- top-col ((maps i64) (seqs i64)) -> i64
+    (top-bit (if (> maps seqs) maps seqs)))
+
+  ;; Add column bit w to a set.
+  (def- with-bit ((m i64) (w i64)) -> i64
+    (if (or (<= w 0) (= (mod (div-pos m w) 2) 1)) m (+ m w)))
+
+  ;; Number of columns in a set, clearing the highest one each step.
+  (def- count-loop ((m i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= m 0) (<= rem 0)) acc
+      (count-loop (- m (col-bit (top-bit m))) (+ acc 1) (- rem 1))))
+
+  ;; Number of open block collections.
+  (def- depth-of ((maps i64) (seqs i64)) -> i64
+    (+ (count-loop maps 0 58) (count-loop seqs 0 58)))
+
+  ;; Packed distance past the ':' when a key token ending at q is followed by one, else 0.
+  (def- key-colon ((b &u8-vec) (p0 i64) (q i64) (e i64) (lim &i64-vec) (cnt i64)) -> i64
+    (let ((k (skip-hs b q e)))
+      (cond
+        ((not (and (= (peek b k e) 58) (sep? (peek b (+ k 1) e)))) 0)
+        ((> (- k p0) (lim-at lim 4)) -6)
+        (t (pack (- (+ k 1) p0) cnt)))))
+
+  ;; Look for an implicit key at p on one line, after any properties. Returns the packed distance from p0 past
+  ;; its ':', 0 when there is no key, or an error that no other reading of the node could avoid.
+  (def- key-scan ((b &u8-vec) (p i64) (e i64) (p0 i64) (par i64) (lim &i64-vec) (cap i64) (kcap i64) (pr i64)
+                  (cnt i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((c (peek b p e)))
+      (cond
+        ((or (<= rem 0) (eol? c)) 0)
+        ((or (= c 38) (= c 33))
+         (let ((q (prop-end b p e)) (pr1 (add-prop pr c)) (cnt1 (if (= c 38) (add-anchor cnt lim) cnt)))
+           (cond
+             ((or (< q 0) (< pr1 0) (not (sep? (peek b q e)))) -14)
+             ((< cnt1 0) cnt1)
+             (t (key-scan b (skip-hs b q e) e p0 par lim cap kcap pr1 cnt1 (- rem 1))))))
+        ((= c 42)
+         (let ((q (prop-end b p e)) (cnt1 (add-alias cnt lim)))
+           (cond ((or (< q 0) (not (= pr 0))) -14) ((< cnt1 0) cnt1) (t (key-colon b p0 q e lim cnt1)))))
+        ((or (= c 34) (= c 39))
+         (let ((q (quoted-end b p e par lim)))
+           (cond ((< q 0) q) ((multiline? b p q) 0) (t (key-colon b p0 q e lim cnt)))))
+        ((or (= c 91) (= c 123))
+         (let* ((f (flow-end b p e lim cap cnt)) (q (+ p (pack-dist f)))
+                (kc (if (or (< f 0) (multiline? b p q)) 0 (key-colon b p0 q e lim (pack-cnt f)))))
+           (cond
+             ((< f 0) f)
+             ((= kc 0) 0)
+             ((and (< kcap cap) (< (flow-end b p e lim kcap cnt) 0)) -7)
+             (t kc))))
+        ((and (= c 58) (sep? (peek b (+ p 1) e))) (key-colon b p0 p e lim cnt))
+        ((not (plain-first? b p e nil)) 0)
+        (t (let ((k (colon-loop b p e rem))) (if (< k 0) 0 (key-colon b p0 k e lim cnt)))))))
+
+  ;; Validate one alias, scalar or flow collection at p and the rest of its last line. Returns the packed
+  ;; distance to the next line start, or a negative error.
+  (def- leaf ((b &u8-vec) (p i64) (e i64) (par i64) (pr i64) (lim &i64-vec) (cap i64) (cnt i64)) -> i64
+    (let* ((c (peek b p e)) (flow (or (= c 91) (= c 123)))
+           (f (if flow (flow-end b p e lim cap cnt) 0))
+           (cnt1 (cond (flow (if (< f 0) f (pack-cnt f))) ((= c 42) (add-alias cnt lim)) (t cnt)))
+           (q (cond
+                (flow (if (< f 0) f (+ p (pack-dist f))))
+                ((= c 42) (if (= pr 0) (prop-end b p e) -14))
+                ((or (= c 34) (= c 39)) (quoted-end b p e par lim))
+                ((or (= c 124) (= c 62)) (block-end b p e par lim))
+                (t (plain-end b p e par lim)))))
+      (cond
+        ((< q 0) q)
+        ((< cnt1 0) cnt1)
+        ((or (= c 124) (= c 62)) (pack (- q p) cnt1))
+        (t (let ((n (line-end b q e))) (if (< n 0) n (pack (- n p) cnt1)))))))
+
+  ;; Structure machine over [p, e). `maps` and `seqs` are the open block columns, `qs` the mapping columns whose
+  ;; '?' still waits for its ':', and `pr` the pending properties.
+  ;; Line states (p is a line start): 0 stream prefix, 1 after a directive, 3 value wanted, 4 value done.
+  ;; Node states (p is a token on the line at ls): 5 any node, 6 no block collection (after a key's ':', '---' or
+  ;; a property), 7 as 5 but a tab came before it, 8 next entry of an open collection.
+  (def- walk ((b &u8-vec) (p i64) (e i64) (ls i64) (st i64) (pr i64) (maps i64) (seqs i64) (qs i64) (cnt i64)
+              (lim &i64-vec) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -16)
+      ((<= st 4)
+       (let* ((s (skip-sp b p e)) (c (- s p)) (x (peek b s e)) (par (top-col maps seqs)))
+         (cond
+           ((< x 0) (if (= st 1) -15 0))
+           ((or (eol? x) (= x 35)) (walk b (next-line b s e) e ls st pr maps seqs qs cnt lim (- rem 1)))
+           ((= x 9)
+            (let ((q (skip-hs b s e)))
+              (if (tail? b q e) (walk b (next-line b q e) e ls st pr maps seqs qs cnt lim (- rem 1)) -10)))
+           ((and (= c 0) (marker? b p e 45))
+            (let ((q (skip-hs b (+ p 3) e)))
+              (if (tail? b q e)
+                (walk b (next-line b q e) e ls 3 0 0 0 0 cnt lim (- rem 1))
+                (walk b q e p 6 0 0 0 0 cnt lim (- rem 1)))))
+           ((and (= c 0) (marker? b p e 46))
+            (let ((q (line-end b (+ p 3) e)))
+              (if (or (= st 1) (< q 0)) -15 (walk b q e ls 0 0 0 0 0 cnt lim (- rem 1)))))
+           ((and (= c 0) (= x 37) (<= st 1))
+            (if (directive? b p e) (walk b (next-line b p e) e ls 1 0 0 0 0 cnt lim (- rem 1)) -15))
+           ((= st 1) -15)
+           ((> c par) (if (= st 4) -11 (walk b s e p 5 pr maps seqs qs cnt lim (- rem 1))))
+           (t
+            (let* ((w (col-bit c)) (m1 (mod-pos maps (* 2 w))) (s1 (mod-pos seqs (* 2 w))) (q1 (mod-pos qs (* 2 w))))
+              (cond
+                ((and (= x 45) (sep? (peek b (+ s 1) e)))
+                 (if (or (>= s1 w) (and (= st 3) (= c par))) (walk b s e p 8 0 m1 s1 q1 cnt lim (- rem 1)) -11))
+                ((>= m1 w) (walk b s e p 8 0 m1 (mod-pos s1 w) q1 cnt lim (- rem 1)))
+                (t -11)))))))
+      (t
+       (let* ((x (peek b p e))
+              (w (col-bit (- p ls)))
+              (par (top-col maps seqs))
+              (cap (- (lim-at lim 0) (depth-of maps seqs)))
+              (kcap (if (or (= st 7) (= (with-bit maps w) maps)) cap (- cap 1)))
+              (one (and (not (= st 6)) (or (= x 45) (= x 63) (= x 58)) (sep? (peek b (+ p 1) e))))
+              (key (if (or one (= st 6) (>= p e)) 0 (key-scan b p e p par lim cap kcap 0 cnt (- e p)))))
+         (cond
+           ((< key 0) key)
+           ((or one (> key 0))
+            (let* ((seq (and one (= x 45)))
+                   (m1 (if seq maps (with-bit maps w)))
+                   (s1 (if seq (with-bit seqs w) seqs))
+                   (had (and (not seq) (= (mod (div-pos qs w) 2) 1)))
+                   (q1
+                     (cond
+                       ((and one (= x 63)) (with-bit qs w))
+                       (had (- qs w))
+                       (t qs)))
+                   (compact (and one (or (not (= x 58)) had)))
+                   (cnt1 (if one cnt (pack-cnt key)))
+                   (a (+ p (if one 1 (pack-dist key))))
+                   (q (skip-hs b a e)))
+              (cond
+                ((= st 7) -10)
+                ((or (= w 0) (> (depth-of m1 s1) (lim-at lim 0))) -7)
+                ((tail? b q e) (walk b (next-line b q e) e ls 3 0 m1 s1 q1 cnt1 lim (- rem 1)))
+                (t (walk b q e ls (cond ((not compact) 6) ((= (skip-sp b a e) q) 5) (t 7)) 0 m1 s1 q1 cnt1 lim
+                         (- rem 1))))))
+           ((= st 8) -11)
+           ((or (= x 38) (= x 33))
+            (let* ((q (prop-end b p e)) (pr1 (add-prop pr x)) (cnt1 (if (= x 38) (add-anchor cnt lim) cnt))
+                   (h (skip-hs b q e)))
+              (cond
+                ((or (< q 0) (< pr1 0) (not (sep? (peek b q e)))) -14)
+                ((< cnt1 0) cnt1)
+                ((tail? b h e) (walk b (next-line b h e) e ls 3 pr1 maps seqs qs cnt1 lim (- rem 1)))
+                (t (walk b h e ls 6 pr1 maps seqs qs cnt1 lim (- rem 1))))))
+           (t (let ((r (leaf b p e par pr lim cap cnt)))
+                (if (< r 0) r
+                  (walk b (+ p (pack-dist r)) e ls 4 0 maps seqs qs (pack-cnt r) lim (- rem 1))))))))))
+
+  ;; 9. Public validation API
+
+  ;; Allocate a limits vector. Check it with yaml-limits-valid?.
+  (def yaml-limits-new ((max-depth i64) (max-lines i64) (max-anchors i64) (max-aliases i64)
+                        (max-scalar-len i64) (max-line-len i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 6 max-depth)
+      1 max-lines) 2 max-anchors) 3 max-aliases) 4 max-scalar-len) 5 max-line-len))
+
+  ;; Allocate defaults: depth 32, 100,000 lines, 1,024 anchors, 1,024 aliases, 1 MiB scalars and lines.
+  (def yaml-limits-default () -> !i64-vec
+    (yaml-limits-new 32 100000 1024 1024 1048576 1048576))
+
+  ;; True when a limits vector has six slots in range.
+  (def yaml-limits-valid? ((lim &i64-vec)) -> bool
+    (and (>= (i64-vec-len lim) 6)
+         (>= (lim-at lim 0) 1) (<= (lim-at lim 0) 58) (>= (lim-at lim 1) 0)
+         (>= (lim-at lim 2) 0) (<= (lim-at lim 2) 65535) (>= (lim-at lim 3) 0) (<= (lim-at lim 3) 65535)
+         (>= (lim-at lim 4) 0) (>= (lim-at lim 5) 0)))
+
+  ;; Bytes of leading BOM to strip: 3, or 0 when absent.
+  (def- bom-len ((b &u8-vec) (off i64) (e i64)) -> i64
+    (if (and (= (peek b off e) 239) (= (peek b (+ off 1) e) 187) (= (peek b (+ off 2) e) 191)) 3 0))
+
+  ;; Constant-time argument check. Returns the payload length without a stripped BOM, or -1 or -3.
+  (def- payload-len ((b &u8-vec) (off i64) (n i64) (flags i64) (lim &i64-vec)) -> i64
+    (cond
+      ((or (not (span? (u8-vec-len b) off n)) (> n 67108864) (< flags 0) (> flags 1)
+           (not (yaml-limits-valid? lim))) -1)
+      ((= (bom-len b off (+ off n)) 0) n)
+      ((= flags 1) (- n 3))
+      (t -3)))
+
+  ;; Validate the payload [p, e): characters and lines first, then structure. Returns 0 or an error.
+  (def- validate-span ((b &u8-vec) (p i64) (e i64) (lim &i64-vec)) -> i64
+    (if (>= p e) 0
+      (let ((rc (text-loop b p e p 0 (lim-at lim 1) (lim-at lim 5) (- e p))))
+        (if (< rc 0) rc (walk b p e p 0 0 0 0 0 0 lim (+ (* 2 (- e p)) 8))))))
+
+  ;; Validate a YAML stream in b[off, off + n) without allocating. Returns the payload length (without a
+  ;; stripped BOM), which is 0 for an empty stream, or an error -1..-17.
+  (def yaml-validate ((b &u8-vec) (off i64) (n i64) (flags i64) (lim &i64-vec)) -> i64
+    (let ((k (payload-len b off n flags lim)))
+      (if (< k 0) k
+        (let ((rc (validate-span b (+ off (- n k)) (+ off n) lim))) (if (< rc 0) rc k)))))
+
+  ;; True when yaml-validate accepts the stream.
+  (def yaml-valid? ((b &u8-vec) (off i64) (n i64) (flags i64) (lim &i64-vec)) -> bool
+    (>= (yaml-validate b off n flags lim) 0))
+
+  ;; yaml-validate plus a constant-time room check at dst[wp..), made before any scan (-1 or -18).
+  (def yaml-validate-check ((b &u8-vec) (off i64) (n i64) (flags i64) (lim &i64-vec)
+                            (dst-len i64) (wp i64)) -> i64
+    (let ((k (payload-len b off n flags lim)))
+      (cond
+        ((< k 0) k)
+        ((not (span? dst-len wp 0)) -1)
+        ((> k (- dst-len wp)) -18)
+        (t (yaml-validate b off n flags lim)))))
+
+  ;; Copy rem bytes from src[i..) to dst[wp..).
+  (def- copy-loop ((src &u8-vec) (i i64) (dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) dst
+      (copy-loop src (+ i 1) (put-u8 dst wp (peek src i (u8-vec-len src))) (+ wp 1) (- rem 1))))
+
+  ;; Append a validated stream, without its stripped BOM, at dst[wp..) and return dst. On any error dst comes
+  ;; back unchanged. yaml-validate-check gives the status and the number of bytes written.
+  (def yaml-validate-into ((b &u8-vec) (off i64) (n i64) (flags i64) (lim &i64-vec)
+                           (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let ((k (yaml-validate-check b off n flags lim (u8-vec-len dst) wp)))
+      (if (<= k 0) dst (copy-loop b (+ off (- n k)) dst wp k))))
+
+  ;; 10. Canonical double-quoted scalar emitter
+
+  ;; Letter of the two-byte escape for an ASCII byte: itself for '"' and '\', 1 for \xHH, 0 for no escape.
+  (def- ascii-esc ((c i64)) -> i64
+    (case c
+      (0 48) (7 97) (8 98) (9 116) (10 110) (11 118) (12 102) (13 114) (27 101) (34 34) (92 92) (127 1)
+      (else (if (< c 32) 1 0))))
+
+  ;; Escape class of the valid character at i with lead byte c: a letter, 1 for \xHH, 2 for \uXXXX, 0 for none.
+  (def- esc-class ((b &u8-vec) (i i64) (e i64) (c i64)) -> i64
+    (let ((d (peek b (+ i 1) e)) (g (peek b (+ i 2) e)))
+      (cond
+        ((< c 128) (ascii-esc c))
+        ((= c 194) (cond ((= d 133) 78) ((= d 160) 95) ((< d 160) 1) (t 0)))
+        ((and (= c 226) (= d 128)) (cond ((= g 168) 76) ((= g 169) 80) (t 0)))
+        ((= c 239) (if (or (and (= d 187) (= g 191)) (and (= d 191) (>= g 190))) 2 0))
+        (t 0))))
+
+  ;; Output width of a character of w bytes in escape class k.
+  (def- esc-size ((k i64) (w i64)) -> i64
+    (case k (0 w) (1 4) (2 6) (else 2)))
+
+  ;; Sum output widths, or -2 on invalid UTF-8.
+  (def- size-loop ((b &u8-vec) (i i64) (e i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (>= i e)) acc
+      (let ((w (utf8-at b i e)))
+        (if (= w 0) -2
+          (size-loop b (+ i w) e (+ acc (esc-size (esc-class b i e (peek b i e)) w)) (- rem 1))))))
+
+  ;; Exact size of the canonical double-quoted form of src[off, off + n) (at least 2), -1 for a bad span or more
+  ;; than 64 MiB, or -2 for invalid UTF-8. Every Unicode scalar, including NUL, has an escaped form.
+  (def yaml-str-wire-size ((src &u8-vec) (off i64) (n i64)) -> i64
+    (if (or (not (span? (u8-vec-len src) off n)) (< n 0) (> n 67108864)) -1
+      (size-loop src off (+ off n) 2 n)))
+
+  ;; Size to write at a destination of dst-len bytes from wp, or -1, -2 or -18. Escapes shrink a character by at
+  ;; most one third (U+2028 and U+2029), so room below 2 + 2n/3 fails in constant time, before the scan.
+  (def yaml-emit-str-check ((src &u8-vec) (off i64) (n i64) (dst-len i64) (wp i64)) -> i64
+    (cond
+      ((or (not (span? (u8-vec-len src) off n)) (> n 67108864) (not (span? dst-len wp 0))) -1)
+      ((> (+ 2 (/ (* 2 n) 3)) (- dst-len wp)) -18)
+      (t (let ((k (yaml-str-wire-size src off n))) (if (> k (- dst-len wp)) -18 k)))))
+
+  ;; Uppercase hexadecimal digit.
+  (def- hex-char ((v i64)) -> i64 (if (< v 10) (+ v 48) (+ v 55)))
+
+  ;; Write '\', a letter and the two hexadecimal digits of v.
+  (def- put-hex ((dst !u8-vec) (wp i64) (letter i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 (put-u8 dst wp 92) (+ wp 1) letter) (+ wp 2) (hex-char (/ v 16)))
+            (+ wp 3) (hex-char (mod v 16))))
+
+  ;; Write one escape of class k for the character at i. Class 2 is U+FEFF, U+FFFE or U+FFFF.
+  (def- put-esc ((b &u8-vec) (i i64) (e i64) (dst !u8-vec) (wp i64) (k i64)) -> !u8-vec
+    (case k
+      (1 (let ((c (peek b i e))) (put-hex dst wp 120 (if (< c 128) c (peek b (+ i 1) e)))))
+      (2 (let ((lo (if (= (peek b (+ i 1) e) 187) 255 (+ 64 (peek b (+ i 2) e)))))
+           (put-u8 (put-u8 (put-hex dst wp 117 (if (= (peek b (+ i 1) e) 187) 254 255))
+                           (+ wp 4) (hex-char (/ lo 16))) (+ wp 5) (hex-char (mod lo 16)))))
+      (else (put-u8 (put-u8 dst wp 92) (+ wp 1) k))))
+
+  ;; Write the escaped characters and the closing quote.
+  (def- emit-loop ((b &u8-vec) (i i64) (e i64) (dst !u8-vec) (wp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (>= i e)) (put-u8 dst wp 34)
+      (let* ((w (utf8-at b i e)) (k (esc-class b i e (peek b i e))) (o (esc-size k w)))
+        (if (= k 0)
+          (emit-loop b (+ i w) e (copy-loop b i dst wp w) (+ wp o) (- rem 1))
+          (emit-loop b (+ i w) e (put-esc b i e dst wp k) (+ wp o) (- rem 1))))))
+
+  ;; Append the canonical double-quoted form of src[off, off + n) at dst[wp..) without allocating. On any error dst
+  ;; comes back unchanged. yaml-emit-str-check gives the status and the number of bytes written.
+  (def yaml-emit-str-into ((src &u8-vec) (off i64) (n i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (< n 0) (< (yaml-emit-str-check src off n (u8-vec-len dst) wp) 0)) dst
+      (emit-loop src off (+ off n) (put-u8 dst wp 34) (+ wp 1) n)))
+
+  ;; Allocating wrapper around yaml-emit-str-into. Returns an empty vector on an error or a
+  ;; result over 256 MiB; a valid result has at least 2 bytes.
+  (def yaml-emit-str-checked ((src &u8-vec) (off i64) (n i64)) -> !u8-vec
+    (let ((k (yaml-str-wire-size src off n)))
+      (if (and (>= k 2) (<= k 268435456)) (yaml-emit-str-into src off n (u8-vec-make k 0) 0) (u8-vec-make 0 0))))
+
+  ;; Fixed diagnostic for a status code.
+  (def yaml-err-msg ((rc i64)) -> str
+    (case rc
+      (-1 "invalid span, flags or limits") (-2 "invalid UTF-8") (-3 "forbidden character")
+      (-4 "too many lines") (-5 "line too long") (-6 "scalar too long") (-7 "nesting or block column too deep")
+      (-8 "too many anchors") (-9 "too many aliases") (-10 "tab used as indentation")
+      (-11 "invalid block indentation or entry") (-12 "invalid or unterminated quoted string")
+      (-13 "invalid or unbalanced flow collection") (-14 "invalid anchor, alias or tag")
+      (-15 "invalid document marker or directive") (-16 "unexpected indicator or trailing text")
+      (-17 "invalid block scalar") (-18 "destination too small")
+      (else (if (>= rc 0) "ok" "unknown yaml_checked error")))))
