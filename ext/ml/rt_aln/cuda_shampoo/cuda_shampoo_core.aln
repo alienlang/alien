@@ -1,0 +1,243 @@
+;;; Pure-Alien Shampoo value types, exact-width validation and C option codecs.
+(module cuda_shampoo_core
+  (export Options make-Options Options-lr Options-beta1 Options-beta2 Options-eps
+          Options-decay Options-graft Options-iterations Adam make-Adam Adam-options
+          Adam-scale Adam-gamma1 Adam-gamma2 Adam-step Adam-flags
+          Tensor make-Tensor Tensor-handle Tensor-session-id Tensor-address Tensor-bytes
+          Tensor-count Tensor-dtype Tensor-gpu Tensor-flags Tensor-values
+          Block make-Block Block-index Block-offset Block-rows Block-cols
+          Plan make-Plan Plan-blocks Plan-pitch Plan-state-bytes Plan-scratch-bytes
+          min max f64>= f64<= finite? f32 absf powi options-valid? adam-valid? sparse-options-valid?
+          span? disjoint? tensor-valid? tensor-code
+          pitch grid block-layout plan-state sticky-cu? root-due? residual-due? wire-f32 wire-f64
+          shampoo-adam
+          encode-options decode-options encode-adam decode-adam read-uint write-uint
+          verb-tag-register! shampoo-tags encode-block encode-plan encode-step-meta encode-gemm-key encode-sparse
+          encode-tensor encode-adam-constants)
+
+  ;; Options match the 28-byte C ABI; cadence is deliberately outside this frame.
+  (struct Options (lr f64) (beta1 f64) (beta2 f64) (eps f64) (decay f64)
+          (graft int) (iterations int))
+  ;; Adam V1 and V3 share their first 40 bytes and their numerical constants.
+  (struct Adam (options Options) (scale f64) (gamma1 f64) (gamma2 f64)
+          (step int) (flags int))
+  ;; Dtypes: F32=0, BF16=1, F16=2, U32=3, I32=4 (index tensors).
+  ;; Flags: mmap=1, kv-pool=2, metal=4, readonly=16, external=32.
+  (struct Tensor (handle int) (session-id int) (address int) (bytes int) (count int)
+          (dtype int) (gpu bool) (flags int) (values (vec f64)))
+  ;; A tile starts at a row-major element index and a byte offset in optimizer state.
+  (struct Block (index int) (offset int) (rows int) (cols int))
+  ;; Empty distributed shards own no state or scratch allocation.
+  (struct Plan (blocks (list Block)) (pitch int) (state-bytes int) (scratch-bytes int))
+
+  ;; Full-width bit operations are restricted to bounded wire metadata.
+  (def bit-and ((a int) (b int)) -> int (u64-and a b))
+  ;; Ordered float comparisons reject NaN as well as out-of-range values.
+  (def f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+  ;; Ordered float upper bound.
+  (def f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  ;; Scalar minimum uses ordinary exact numeric comparison.
+  (def min ((a int) (b int)) -> int (if (< a b) a b))
+  ;; Scalar maximum chooses the second operand on ties.
+  (def max ((a int) (b int)) -> int (if (> a b) a b))
+  ;; Reject NaN and either infinity without depending on truthiness of numbers.
+  (def finite? ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
+  ;; Round exactly once at an F32 storage or arithmetic boundary.
+  (def f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+  ;; Absolute value preserves finite positive arguments.
+  (def absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Integer powers use bounded logarithmic recursion, including u64 step indexes.
+  (def powi ((x f64) (n int)) -> f64
+    (cond ((= n 0) 1.0) ((= (mod n 2) 0) (powi (f64* x x) (/ n 2)))
+          (t (f64* x (powi x (- n 1))))))
+  ;; C validates the F32 fields and their rounded lr * decay product.
+  (def sparse-options-valid? ((o Options)) -> bool
+    (and (finite? (f32 (Options-lr o))) (f64>= (Options-lr o) 0.0)
+         (finite? (f32 (Options-eps o))) (f64> (f32 (Options-eps o)) 0.0)
+         (finite? (f32 (Options-decay o))) (f64>= (Options-decay o) 0.0)
+         (finite? (f32 (f64* (f32 (Options-lr o)) (f32 (Options-decay o)))))))
+  ;; Only Adam permits cumulative beta2 == 1 in its public option frame.
+  (def- betas-valid? ((o Options) (adam bool)) -> bool
+    (and (f64>= (Options-beta1 o) 0.0) (f64< (f32 (Options-beta1 o)) 1.0)
+         (f64>= (Options-beta2 o) 0.0)
+         (or (f64< (f32 (Options-beta2 o)) 1.0)
+             (and adam (f64= (f32 (Options-beta2 o)) 1.0)))))
+  ;; Graft and root iteration metadata are specific to Shampoo.
+  (def options-valid? ((o Options)) -> bool
+    (and (sparse-options-valid? o) (betas-valid? o nil)
+         (or (= (Options-graft o) 0) (= (Options-graft o) 1))
+         (>= (Options-iterations o) 0) (<= (Options-iterations o) 64)))
+  ;; V3 reserved is checked in the codec; only the tensorwise bit is permitted.
+  (def adam-valid? ((a Adam)) -> bool
+    (and (sparse-options-valid? (Adam-options a)) (betas-valid? (Adam-options a) t)
+         (> (Adam-step a) 0) (< (Adam-step a) 18446744073709551616)
+         (>= (Adam-flags a) 0) (<= (Adam-flags a) 1)
+         (finite? (f32 (Adam-scale a))) (finite? (f32 (Adam-gamma1 a))) (finite? (f32 (Adam-gamma2 a)))
+         (f64>= (Adam-scale a) 0.0) (f64>= (Adam-gamma1 a) 0.0) (f64>= (Adam-gamma2 a) 0.0)))
+  ;; Exact int addition must not wrap at the signed boundary or at 2^64.
+  (def span? ((address int) (nbytes int)) -> bool
+    (and (> address 0) (< address 18446744073709551616) (>= nbytes 0)
+         (<= (+ address nbytes) 18446744073709551616)))
+  ;; Adjacent half-open spans are disjoint; zero-length optional spans never alias.
+  (def disjoint? ((a int) (na int) (b int) (nb int)) -> bool
+    (or (= na 0) (= nb 0) (<= (+ a na) b) (<= (+ b nb) a)))
+  ;; The index dtypes have four-byte lanes, like F32.
+  (def- tensor-size ((dtype int)) -> int (if (or (= dtype 1) (= dtype 2)) 2 4))
+  ;; Classify C FFI slot errors before reading any backing elements.
+  (def tensor-code ((x (? Tensor)) (sid int) (gpu bool) (mutable bool)) -> int
+    (if (or (null x) (<= (Tensor-handle x) 0) (not (= (Tensor-session-id x) sid))) -7
+      (let ((esz (tensor-size (Tensor-dtype x))) (flags (Tensor-flags x)))
+        (cond ((not (= (bit-and flags 3) 0)) -1)
+              ((or (not (equal (Tensor-gpu x) gpu)) (not (= (bit-and flags 4) 0))
+                   (and mutable (not (= (bit-and flags 16) 0)))) -9)
+              ((or (< (Tensor-dtype x) 0) (> (Tensor-dtype x) 4)) -8)
+              ((or (< (Tensor-count x) 0) (not (= (Tensor-bytes x) (* (Tensor-count x) esz)))
+                   (not (span? (Tensor-address x) (Tensor-bytes x))) (not (= (mod (Tensor-address x) esz) 0))
+                   (and (not gpu) (not (= (vec-len (Tensor-values x)) (Tensor-count x))))) -1)
+              (t 0)))))
+  ;; Registration reuses the same checks as optimizer entry.
+  (def tensor-valid? ((x Tensor) (sid int) (gpu bool) (mutable bool)) -> bool
+    (= (tensor-code x sid gpu mutable) 0))
+  ;; State rows and GEMM scratch use the native 64-element pitch alignment.
+  (def pitch ((n int)) -> int (* 64 (/ (+ n 63) 64)))
+  ;; Native kernels use 256 threads and ceil(count / 256) blocks.
+  (def grid ((n int)) -> int (/ (+ n 255) 256))
+  ;; Return L end, R end, m end and v end byte offsets (8-byte factors, 4-byte moments).
+  (def block-layout ((nr int) (nc int)) -> (vec int)
+    (let* ((l (* 8 (pitch (* nr nr)))) (r (+ l (* 8 (pitch (* nc nc)))))
+           (m (* 4 (pitch (* nr nc)))))
+      (vec l r (+ r m) (+ r m m))))
+  ;; Fill only this rank's cyclic tiles; no driver or host pointers are needed.
+  (def- fill-blocks ((rows int) (cols int) (block int) (bc int) (tile int)
+                    (total int) (world int) (offset int) (acc (list Block))) -> Plan
+    (if (>= tile total)
+      (let ((p (pitch (* (min block (max rows cols)) (min block (max rows cols))))))
+        (make-Plan (reverse acc) p offset (if (null acc) 0 (* p 88))))
+      (let* ((row (* (/ tile bc) block)) (col (* (mod tile bc) block))
+             (nr (min block (- rows row))) (nc (min block (- cols col)))
+             (end (+ offset (vec-ref (block-layout nr nc) 3))))
+        (if (> end 18446744073709551615) (make-Plan nil 0 -2 0)
+          (fill-blocks rows cols block bc (+ tile world) total world end
+                       (cons (make-Block (+ (* row cols) col) offset nr nc) acc))))))
+  ;; Dimensions and byte products are checked in exact integer arithmetic.
+  (def plan-state ((rows int) (cols int) (block0 int) (rank int) (world int)) -> Plan
+    (let ((block (if (= block0 0) 128 block0)))
+      (if (or (<= rows 0) (<= cols 0) (> rows 4294967295) (> cols 4294967295)
+              (<= block 0) (> block 1024) (<= world 0) (> world 4294967295) (< rank 0) (>= rank world)
+              (> (* rows cols 4) 68719476736))
+        (make-Plan nil 0 -1 0)
+        (let* ((br (/ (+ rows block -1) block)) (bc (/ (+ cols block -1) block))
+               (count (if (< rank (* br bc)) (+ 1 (/ (- (* br bc) 1 rank) world)) 0)))
+          (if (> (* count 24) 18446744073709551615) (make-Plan nil 0 -2 0)
+            (fill-blocks rows cols block bc rank (* br bc) world 0 nil))))))
+  ;; One central classifier handles signed launch errors and raw CUDA status codes.
+  (def sticky-cu? ((rc int)) -> bool
+    (let ((c (if (< rc 0) (- 0 rc) rc)))
+      (or (= c 3) (= c 4) (= c 46) (= c 201) (= c 214) (= c 700) (= c 702)
+          (= c 709) (= c 710) (= c 714) (= c 715) (= c 716) (= c 717) (= c 718)
+          (= c 719) (= c 803) (= c 810) (= c 911) (= c 999))))
+  ;; The native default is period 1; the first step always builds both roots.
+  (def root-due? ((step int) (period int)) -> bool
+    (and (> period 0) (or (= step 1) (= (mod (- step 1) period) 0))))
+  ;; Native residual cadence is independent of inverse-root update cadence.
+  (def residual-due? ((iter int) (limit int)) -> bool
+    (or (= iter limit) (and (>= iter 8) (= (mod iter 4) 0))))
+
+  ;; Little-endian integer codecs retain the top bit of all u64 fields.
+  (def read-uint ((bytes str) (off int) (n int)) -> int
+    (cond
+      ((= n 0) 0)
+      ((fixnump off)
+       (+ (byte bytes off) (* 256 (read-uint bytes (+ off 1) (- n 1)))))
+      (t 0)))
+  ;; Build a binary string without C layouts, raw memory or narrowing to fixnums.
+  (def write-uint ((value int) (n int)) -> str
+    (if (= n 0) ""
+      (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (mod value 256)))
+           (write-uint (/ value 256) (- n 1)))))
+  ;; F32 wire fields are bit-reinterpreted, never decimal formatted.
+  (def wire-f32 ((x f64)) -> str (write-uint (bit-and (f64->f32-bits x) 4294967295) 4))
+  ;; Device matrix parameters use full binary64 precision.
+  (def wire-f64 ((x f64)) -> str (write-uint (u64-and (f64->bits x) 18446744073709551615) 8))
+  ;; Read a single aligned F32 field after the exact frame length check.
+  (def- read-f32 ((s str) (off int)) -> f64 (f32-bits->f64 (read-uint s off 4)))
+  ;; Exact 28-byte RtFfiShampooOpts layout (five floats, two u32 fields).
+  (def encode-options ((o Options)) -> str
+    (cat (wire-f32 (Options-lr o)) (wire-f32 (Options-beta1 o)) (wire-f32 (Options-beta2 o))
+         (wire-f32 (Options-eps o)) (wire-f32 (Options-decay o))
+         (write-uint (Options-graft o) 4) (write-uint (Options-iterations o) 4)))
+  ;; Malformed frames return nil, including trailing bytes.
+  (def decode-options ((s any)) -> (? Options)
+    (if (and (stringp s) (= (len s) 28))
+      (make-Options (read-f32 s 0) (read-f32 s 4) (read-f32 s 8) (read-f32 s 12)
+                    (read-f32 s 16) (read-uint s 20 4) (read-uint s 24 4)) nil))
+  ;; Exact V1 (40-byte) or V3 (48-byte) frame; reserved is always zero.
+  (def encode-adam ((a Adam) (v3 bool)) -> str
+    (let ((o (Adam-options a)))
+      (cat (wire-f32 (Options-lr o)) (wire-f32 (Options-beta1 o)) (wire-f32 (Options-beta2 o))
+           (wire-f32 (Options-eps o)) (wire-f32 (Options-decay o)) (wire-f32 (Adam-scale a))
+           (wire-f32 (Adam-gamma1 a)) (wire-f32 (Adam-gamma2 a)) (write-uint (Adam-step a) 8)
+           (if v3 (cat (write-uint (Adam-flags a) 4) (write-uint 0 4)) ""))))
+  ;; Reject nonzero reserved before decoding the typed optimizer value.
+  (def decode-adam ((s any) (v3 bool)) -> (? Adam)
+    (if (and (stringp s) (= (len s) (if v3 48 40))
+             (or (not v3) (= (read-uint s 44 4) 0)))
+      (make-Adam (make-Options (read-f32 s 0) (read-f32 s 4) (read-f32 s 8)
+                               (read-f32 s 12) (read-f32 s 16) 0 0)
+                 (read-f32 s 20) (read-f32 s 24) (read-f32 s 28)
+                 (read-uint s 32 8) (if v3 (read-uint s 40 4) 0)) nil))
+  ;; Encode exactly four u64/u32 block fields at the native offsets.
+  (def encode-block ((b Block)) -> str
+    (cat (write-uint (Block-index b) 8) (write-uint (Block-offset b) 8)
+         (write-uint (Block-rows b) 4) (write-uint (Block-cols b) 4)))
+  ;; Exact 56-byte planner ABI includes its six u32 dimensions before u64 sizes.
+  (def encode-plan ((p Plan) (rows int) (cols int) (block int) (rank int) (world int)) -> str
+    (cat (write-uint rows 4) (write-uint cols 4) (write-uint block 4) (write-uint rank 4)
+         (write-uint world 4) (write-uint (min block (max rows cols)) 4)
+         (write-uint (Plan-pitch p) 8) (write-uint (len (Plan-blocks p)) 8)
+         (write-uint (Plan-state-bytes p) 8) (write-uint (Plan-scratch-bytes p) 8)))
+  ;; The 24-byte step metadata places the failed word at byte 20.
+  (def encode-step-meta ((step int) (o Options) (failed bool)) -> str
+    (cat (write-uint step 8) (wire-f32 (Options-beta1 o)) (wire-f32 (Options-beta2 o))
+         (write-uint (Options-graft o) 4) (write-uint (if failed 1 0) 4)))
+  ;; The Lt key is eight u32 words, including valid and zero padding.
+  (def encode-gemm-key ((m int) (n int) (k int) (ta int) (tb int) (dtype int) (valid int)) -> str
+    (cat (write-uint m 4) (write-uint n 4) (write-uint k 4) (write-uint ta 4)
+         (write-uint tb 4) (write-uint dtype 4) (write-uint valid 4) (write-uint 0 4)))
+  ;; Sparse request framing retains the native eight-word ABI.
+  (def encode-sparse ((rows int) (cols int) (count int) (wt int) (gt int) (o Options)) -> str
+    (cat (write-uint rows 4) (write-uint cols 4) (write-uint count 4) (write-uint wt 4)
+         (write-uint gt 4) (wire-f32 (Options-lr o)) (wire-f32 (Options-eps o)) (wire-f32 (Options-decay o))))
+  ;; W2g tensor slot is 48 bytes, preserving all handle and pointer bits.
+  (def encode-tensor ((x Tensor)) -> str
+    (let* ((dt (Tensor-dtype x)) (esz (tensor-size dt))
+           (rt-dt (cond ((= dt 1) 8) ((= dt 2) 7) ((= dt 4) 2) (t dt))))
+      (cat (write-uint (Tensor-handle x) 8) (write-uint (Tensor-address x) 8)
+           (write-uint (Tensor-bytes x) 8) (write-uint (Tensor-bytes x) 8)
+           (write-uint (Tensor-count x) 8)
+           (write-uint (+ rt-dt (* esz 256) 65536
+                          (if (Tensor-gpu x) 131072 0) (if (not (= (bit-and (Tensor-flags x) 32) 0)) 262144 0)) 8))))
+  ;; Shampoo graft shares the Adam constants; RMSProp suppresses both bias corrections.
+  (def shampoo-adam ((o Options) (step int)) -> Adam
+    (make-Adam (if (= (Options-graft o) 1)
+                 (make-Options (Options-lr o) 0.0 (Options-beta2 o) (Options-eps o)
+                               (Options-decay o) 1 (Options-iterations o)) o)
+               1.0 0.0 0.0 step 0))
+  ;; All twelve F32 Adam launch constants match the native 48-byte parameter block.
+  (def encode-adam-constants ((a Adam)) -> str
+    (let* ((o (Adam-options a)) (b1 (Options-beta1 o)) (b2 (Options-beta2 o))
+           (bc1 (f32 (f64- 1.0 (powi b1 (Adam-step a)))))
+           (bc2 (if (or (= (Options-graft o) 1) (f64= b2 1.0)) 1.0 (f32 (f64- 1.0 (powi b2 (Adam-step a)))))))
+      (cat (wire-f32 b1) (wire-f32 b2) (wire-f32 (f64- 1.0 b1))
+           (wire-f32 (if (f64= b2 1.0) 1.0 (f64- 1.0 b2))) (wire-f32 bc1) (wire-f32 bc2)
+           (wire-f32 (Options-lr o)) (wire-f32 (Options-eps o)) (wire-f32 (f64* (Options-lr o) (Options-decay o)))
+           (wire-f32 (Adam-scale a)) (wire-f32 (Adam-gamma1 a)) (wire-f32 (Adam-gamma2 a)))))
+  ;; Static verb registration stores only numeric tags, never executable closures.
+  (def verb-tag-register! ((tags (map sym int)) (verb sym) (tag int)) -> (map sym int)
+    (put tags verb tag))
+  ;; Tags route to statically compiled generic entry points in cuda_shampoo.
+  (def shampoo-tags () -> (map sym int)
+    (verb-tag-register!
+      (verb-tag-register!
+        (verb-tag-register! (map 'shampoo-create 1) 'shampoo-step 2) 'shampoo-destroy 3)
+      'shampoo-teardown 4)))

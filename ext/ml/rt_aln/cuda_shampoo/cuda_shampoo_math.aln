@@ -1,0 +1,277 @@
+;;; Pure numerical Shampoo kernels. No CUDA driver, FFI or stored callbacks.
+(module cuda_shampoo_math
+  (import cuda_shampoo_core :as c)
+  (import ml.bin_codec :as bc)
+  (export zeros identity transpose gemm gram inverse-root Root make-Root Root-code Root-value Root-iterations
+          Tile make-Tile Tile-left Tile-right Tile-m Tile-v Tile-li Tile-ri
+          tile-new tile-step TileStep TileStep-code TileStep-tile TileStep-weights
+          adam-step AdamStep AdamStep-weights AdamStep-m AdamStep-v AdamStep-max
+          AdamStep-shadow rowwise-step rowwise-typed graft-rate norm-sq bf16 pack-f64 unpack-f64)
+  ;; Narrow only a validated in-memory vector index, never a handle or byte count.
+  (def- (vec-ref a) ((xs (vec a)) (i int)) -> a
+    (if (fixnump i) (at xs i) (error "matrix index too large")))
+  ;; Float extrema choose the second operand on ties, like the native scalar path.
+  (def- fmin ((a f64) (b f64)) -> f64
+    (cond ((or (not (f64= a a)) (not (f64= b b))) (f64+ a b)) ((f64< a b) a) (t b)))
+  ;; Maximum retains NaN from either slot, including an AMSGrad moment update.
+  (def- fmax ((a f64) (b f64)) -> f64
+    (cond ((or (not (f64= a a)) (not (f64= b b))) (f64+ a b)) ((f64> a b) a) (t b)))
+  ;; Materialize generic immutable vectors at the boundary of tail loops.
+  (def- (list->vec a) ((xs (list a))) -> (vec a) (apply vec xs))
+  ;; Copy boxed vectors once into unique packed storage for O(1) lane updates.
+  (def- pack-go ((xs (vec f64)) (i i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx= i (vec-len xs)) dst
+      (pack-go xs (fx+ i 1) (f64-vec-set dst i (at xs i)))))
+  ;; The returned packed buffer is exclusively owned by the numerical loop.
+  (def pack-f64 ((xs (vec f64))) -> !f64-vec
+    (pack-go xs 0 (f64-vec-make (vec-len xs) 0.0)))
+  ;; Walk backward so the boxed result is built without copying the accumulation list.
+  (def- unpack-go ((xs &f64-vec) (i i64) (acc (list f64))) -> (vec f64)
+    (if (fx< i 0) (list->vec acc)
+      (unpack-go xs (fx- i 1) (cons (f64-vec-ref xs i) acc))))
+  ;; Convert packed storage back only when publishing values.
+  (def unpack-f64 ((xs &f64-vec)) -> (vec f64)
+    (unpack-go xs (fx- (f64-vec-len xs) 1) nil))
+  ;; Root result separates convergence status from the output matrix.
+  (struct Root (code int) (value (vec f64)) (iterations int))
+  ;; Persistent tile state includes cached inverse roots for explicit periodic updates.
+  (struct Tile (left (vec f64)) (right (vec f64)) (m (vec f64)) (v (vec f64))
+          (li (vec f64)) (ri (vec f64)))
+  ;; A failed block never publishes partially modified weights.
+  (struct TileStep (code int) (tile Tile) (weights (vec f64)))
+  ;; AdamClippy outputs include optional AMSGrad maxima and BF16 shadows.
+  (struct AdamStep (weights (vec f64)) (m (vec f64)) (v (vec f64))
+          (max (vec f64)) (shadow (vec int)))
+
+  ;; Allocate a small portable numeric vector using a tail loop.
+  (def- zeros-go ((n int) (acc (list f64))) -> (vec f64)
+    (if (= n 0) (list->vec acc) (zeros-go (- n 1) (cons 0.0 acc))))
+  ;; Matrix storage sizes are exact ints, not tagged machine handles.
+  (def zeros ((n int)) -> (vec f64) (zeros-go n nil))
+  ;; Construct row-major identity without mutation.
+  (def- identity-go ((n int) (i int) (acc (list f64))) -> (vec f64)
+    (if (= i (* n n)) (list->vec (reverse acc))
+      (identity-go n (+ i 1) (cons (if (= (/ i n) (mod i n)) 1.0 0.0) acc))))
+  ;; Identity is also the initial inverse-root iterate.
+  (def identity ((n int)) -> (vec f64) (identity-go n 0 nil))
+  ;; Transpose rectangular row-major matrices.
+  (def- transpose-go ((a (vec f64)) (m int) (n int) (i int) (acc (list f64))) -> (vec f64)
+    (if (= i (* m n)) (list->vec (reverse acc))
+      (transpose-go a m n (+ i 1) (cons (vec-ref a (+ (* (mod i m) n) (/ i m))) acc))))
+  ;; No hidden packing or BLAS column-major conversion exists in the pure path.
+  (def transpose ((a (vec f64)) (m int) (n int)) -> (vec f64) (transpose-go a m n 0 nil))
+  ;; Left-to-right dot order, with an F32 rounded FMA storage boundary when requested.
+  (def- dot-go ((a (vec f64)) (b (vec f64)) (row int) (col int) (n int) (k int)
+               (x int) (sum f64) (single bool)) -> f64
+    (if (= x k) sum
+      (let* ((u (vec-ref a (+ (* row k) x))) (v (vec-ref b (+ (* x n) col)))
+             (next (if single (f32-fma u v sum) (f64+ sum (f64* u v)))))
+        (dot-go a b row col n k (+ x 1) next single))))
+  ;; Build each output element without exposing intermediate storage.
+  (def- gemm-go ((a (vec f64)) (b (vec f64)) (m int) (n int) (k int)
+                (single bool) (i int) (acc (list f64))) -> (vec f64)
+    (if (= i (* m n)) (list->vec (reverse acc))
+      (gemm-go a b m n k single (+ i 1)
+               (cons (dot-go a b (/ i n) (mod i n) n k 0 0.0 single) acc))))
+  ;; Rectangular GEMM supports both F64 factors and F32 preconditioned gradients.
+  (def gemm ((a (vec f64)) (b (vec f64)) (m int) (n int) (k int) (single bool)) -> (vec f64)
+    (gemm-go a b m n k single 0 nil))
+  ;; Scalar norm is accumulated in F64 even for F32 vectors.
+  (def- norm-go ((a (vec f64)) (i int) (s f64)) -> f64
+    (if (= i (vec-len a)) s (norm-go a (+ i 1) (f64+ s (f64* (vec-ref a i) (vec-ref a i))))))
+  ;; Frobenius squared norm is shared by Newton convergence and grafting.
+  (def norm-sq ((a (vec f64))) -> f64 (norm-go a 0 0.0))
+  ;; Native beta2==1 is cumulative, not a frozen factor/moment.
+  (def- combine-go ((old (vec f64)) (new (vec f64)) (beta f64) (i int)
+                   (acc (list f64))) -> (vec f64)
+    (if (= i (vec-len old)) (list->vec (reverse acc))
+      (combine-go old new beta (+ i 1)
+        (cons (f64+ (f64* beta (vec-ref old i))
+                    (f64* (if (f64= beta 1.0) 1.0 (c/f32 (f64- 1.0 beta))) (vec-ref new i))) acc))))
+  ;; Update L=beta2*L+c2*GG^T or R=beta2*R+c2*G^TG.
+  (def gram ((old (vec f64)) (g (vec f64)) (nr int) (nc int) (right bool) (beta f64)) -> (vec f64)
+    (let* ((gt (transpose g nr nc))
+           (new (if right (gemm gt g nc nc nr nil) (gemm g gt nr nr nc nil))))
+      (combine-go old new beta 0 nil)))
+  ;; The C leaf adds damping to the original diagonal before measuring its norm.
+  (def- damp-go ((a (vec f64)) (n int) (eps f64) (i int) (acc (list f64))) -> (vec f64)
+    (if (= i (* n n)) (list->vec (reverse acc))
+      (damp-go a n eps (+ i 1)
+        (cons (if (= (/ i n) (mod i n)) (f64+ (vec-ref a i) eps) (vec-ref a i)) acc))))
+  ;; The C matrix scale multiplies the sum of transpose partners, not their average.
+  (def- sym-scale ((a (vec f64)) (n int) (scale f64) (single bool) (i int) (acc (list f64))) -> (vec f64)
+    (if (= i (vec-len a)) (list->vec (reverse acc))
+      (let ((x (f64* scale (f64+ (vec-ref a i) (vec-ref a (+ (* (mod i n) n) (/ i n)))))))
+        (sym-scale a n scale single (+ i 1) (cons (if single (c/f32 x) x) acc)))))
+  ;; Newton polynomial T=((p+1)I-M)/p, symmetrized to suppress roundoff.
+  (def- polynomial-go ((m (vec f64)) (n int) (p int) (i int) (acc (list f64))) -> (vec f64)
+    (if (= i (* n n)) (list->vec (reverse acc))
+      (polynomial-go m n p (+ i 1)
+        (cons (f64- (if (= (/ i n) (mod i n)) (f64+ 1.0 (f64/ 1.0 (f64 p))) 0.0)
+                    (f64* (f64/ 0.5 (f64 p)) (f64+ (vec-ref m i) (vec-ref m (+ (* (mod i n) n) (/ i n)))))) acc))))
+  ;; Squared residual ||M-I||_F^2; the native threshold is n*1e-20.
+  (def- residual-go ((m (vec f64)) (n int) (i int) (s f64)) -> f64
+    (if (= i (* n n)) s
+      (let ((d (f64- (vec-ref m i) (if (= (/ i n) (mod i n)) 1.0 0.0))))
+        (residual-go m n (+ i 1) (f64+ s (f64* d d))))))
+  ;; Coupled Newton uses X'=XT and M'=T^(p/2) M T^(p/2).
+  (def- root-go ((m (vec f64)) (x (vec f64)) (n int) (p int) (norm f64)
+                (iter int) (limit int)) -> Root
+    (if (> iter limit) (make-Root -5 (vec) limit)
+      (let* ((poly (polynomial-go m n p 0 nil)) (xn (gemm x poly n n n nil))
+             (s (if (= p 4) (gemm poly poly n n n nil) poly))
+             (mn (gemm (gemm s m n n n nil) s n n n nil))
+             (res (if (c/residual-due? iter limit) (residual-go mn n 0 0.0) 1.0)))
+        (cond
+          ((not (c/finite? res)) (make-Root -5 (vec) iter))
+          ((and (c/residual-due? iter limit) (c/f64<= res (f64* (f64 n) 1.0e-20)))
+           (let ((den (if (= p 2) (f64sqrt norm) (f64sqrt (f64sqrt norm)))))
+             (make-Root 0 (sym-scale xn n (f64/ 0.5 den) t 0 nil) iter)))
+          (t (root-go mn xn n p norm (+ iter 1) limit))))))
+  ;; Public standalone root accepts zero damping, but never negative or nonfinite damping.
+  (def inverse-root ((a (vec f64)) (n int) (p int) (iterations int) (eps f64)) -> Root
+    (if (or (<= n 0) (> n 1024) (not (= (vec-len a) (* n n)))
+            (and (not (= p 2)) (not (= p 4))) (< iterations 0) (> iterations 64)
+            (not (c/finite? (c/f32 eps))) (f64< eps 0.0))
+      (make-Root -1 (vec) 0)
+      (let* ((damped (damp-go a n (c/f32 eps) 0 nil)) (norm (f64sqrt (norm-sq damped))))
+        (if (or (not (c/finite? norm)) (not (f64> norm 0.0))) (make-Root -5 (vec) 0)
+          (root-go (sym-scale damped n (f64/ 0.5 norm) nil 0 nil) (identity n) n p norm
+                   1 (if (= iterations 0) 64 iterations))))))
+  ;; Allocate both factors, both graft moments and identity root caches.
+  (def tile-new ((nr int) (nc int)) -> Tile
+    (make-Tile (zeros (* nr nr)) (zeros (* nc nc)) (zeros (* nr nc)) (zeros (* nr nc))
+               (identity nr) (identity nc)))
+  ;; RMSProp graft intentionally has no first-moment or variance bias correction.
+  (def- moments-go ((g (vec f64)) (m (vec f64)) (v (vec f64)) (o c/Options)
+                   (step int) (i int) (ms (list f64)) (vs (list f64)) (ds (list f64))) -> (vec any)
+    (if (= i (vec-len g)) (vec (list->vec (reverse ms)) (list->vec (reverse vs)) (list->vec (reverse ds)))
+      (let* ((b1 (if (= (c/Options-graft o) 1) 0.0 (c/Options-beta1 o))) (b2 (c/Options-beta2 o))
+             (gi (vec-ref g i))
+             (mi (f32-fma (c/f32 (f64- 1.0 b1)) gi (c/f32 (f64* b1 (vec-ref m i)))))
+             (vi (f32-fma (c/f32 (f64- 1.0 b2)) (c/f32 (f64* gi gi)) (c/f32 (f64* b2 (vec-ref v i)))))
+             (bc1 (c/f32 (f64- 1.0 (c/powi b1 step))))
+             (bc2 (if (or (= (c/Options-graft o) 1) (f64= b2 1.0)) 1.0
+                      (c/f32 (f64- 1.0 (c/powi b2 step)))))
+             (di (c/f32 (f64/ (c/f32 (f64/ mi bc1))
+                               (c/f32 (f64+ (c/f32 (f64sqrt (c/f32 (f64/ vi bc2)))) (c/Options-eps o)))))))
+        (moments-go g m v o step (+ i 1) (cons mi ms) (cons vi vs) (cons di ds)))))
+  ;; Native grafting divides by epsilon when pre is zero and rejects rates beyond FLT_MAX.
+  (def graft-rate ((target f64) (pre f64) (lr f64) (eps f64)) -> f64
+    (let ((rate (f64/ (f64* (f64* -1.0 lr) (f64sqrt target)) (f64+ (f64sqrt pre) eps))))
+      (if (or (not (c/finite? rate)) (f64> (c/absf rate) (f32-bits->f64 2139095039)))
+        (bits->f64 9221120237041090560) (c/f32 rate))))
+  ;; Apply decoupled weight decay followed by the F32 preconditioned update.
+  (def- weights-go ((w (vec f64)) (pre (vec f64)) (rate f64) (decay f64)
+                   (i int) (acc (list f64))) -> (vec f64)
+    (if (= i (vec-len w)) (list->vec (reverse acc))
+      (let* ((x (vec-ref w i)) (wd (f32-fma (f64* -1.0 decay) x x)))
+        (weights-go w pre rate decay (+ i 1) (cons (f32-fma rate (vec-ref pre i) wd) acc)))))
+  ;; Block math preserves native update ordering and cached-root cadence.
+  (def tile-step ((tile Tile) (w (vec f64)) (g (vec f64)) (nr int) (nc int)
+                 (o c/Options) (step int) (period int)) -> TileStep
+    (if (or (not (c/options-valid? o)) (<= period 0) (<= step 0)
+            (not (= (vec-len w) (* nr nc))) (not (= (vec-len g) (* nr nc))))
+      (make-TileStep -1 tile w)
+      (let* ((left (gram (Tile-left tile) g nr nc nil (c/Options-beta2 o)))
+             (right (gram (Tile-right tile) g nr nc t (c/Options-beta2 o)))
+             (due (c/root-due? step period))
+             (lr (if due (inverse-root left nr 4 (c/Options-iterations o) (c/Options-eps o))
+                     (make-Root 0 (Tile-li tile) 0)))
+             (rr (if due (inverse-root right nc 4 (c/Options-iterations o) (c/Options-eps o))
+                     (make-Root 0 (Tile-ri tile) 0))))
+        (if (or (not (= (Root-code lr) 0)) (not (= (Root-code rr) 0))) (make-TileStep -5 tile w)
+          (let* ((pre (gemm (gemm (Root-value lr) g nr nc nr t) (Root-value rr) nr nc nc t))
+                 (mom (moments-go g (Tile-m tile) (Tile-v tile) o step 0 nil nil nil))
+                 (rate (graft-rate (norm-sq (vec-ref mom 2)) (norm-sq pre) (c/Options-lr o) (c/Options-eps o))))
+            (if (not (c/finite? rate)) (make-TileStep -5 tile w)
+              (make-TileStep 0 (make-Tile left right (vec-ref mom 0) (vec-ref mom 1) (Root-value lr) (Root-value rr))
+                (weights-go w pre rate (c/f32 (f64* (c/Options-lr o) (c/Options-decay o))) 0 nil))))))))
+
+  ;; BF16 round-to-nearest-even, with the native canonical NaN.
+  (def bf16 ((x f64)) -> int
+    (let ((b (u64-and (f64->f32-bits x) 4294967295)))
+      (if (> (u64-and b 2147483647) 2139095040) 32767
+        (u64-and (/ (+ b 32767 (u64-and (/ b 65536) 1)) 65536) 65535))))
+  ;; AdamClippy elementwise and tensorwise relative clipping share moment updates.
+  (def- adam-mom ((g (vec f64)) (m (vec f64)) (v (vec f64)) (vm (vec f64)) (a c/Adam)
+                 (i int) (ms (list f64)) (vs (list f64)) (maxs (list f64)) (ds (list f64))) -> (vec any)
+    (if (= i (vec-len g)) (vec (list->vec (reverse ms)) (list->vec (reverse vs))
+                              (list->vec (reverse maxs)) (list->vec (reverse ds)))
+      (let* ((o (c/Adam-options a)) (b1 (c/Options-beta1 o)) (b2 (c/Options-beta2 o))
+             (gi (c/f32 (f64* (c/Adam-scale a) (vec-ref g i))))
+             (mi (f32-fma (c/f32 (f64- 1.0 b1)) gi (c/f32 (f64* b1 (vec-ref m i)))))
+             (vi (f32-fma (if (f64= b2 1.0) 1.0 (c/f32 (f64- 1.0 b2)))
+                          (c/f32 (f64* gi gi)) (c/f32 (f64* b2 (vec-ref v i)))))
+             (vv (if (= (vec-len vm) 0) vi (fmax (vec-ref vm i) vi)))
+             (bc1 (c/f32 (f64- 1.0 (c/powi b1 (c/Adam-step a)))))
+             (bc2 (if (f64= b2 1.0) 1.0 (c/f32 (f64- 1.0 (c/powi b2 (c/Adam-step a))))))
+             (d (if (= (c/Adam-flags a) 1)
+                    (f64* (c/Options-lr o) (f64/ (f64/ mi bc1) (f64+ (f64sqrt (f64/ vv bc2)) (c/Options-eps o))))
+                    (c/f32 (f64* (c/Options-lr o)
+                       (c/f32 (f64/ (c/f32 (f64/ mi bc1))
+                         (c/f32 (f64+ (c/f32 (f64sqrt (c/f32 (f64/ vv bc2)))) (c/Options-eps o))))))))))
+        (adam-mom g m v vm a (+ i 1) (cons mi ms) (cons vi vs) (cons vv maxs) (cons d ds)))))
+  ;; Tensorwise clipping computes the global maximum ratio before touching weights.
+  (def- max-ratio ((w (vec f64)) (ds (vec f64)) (a c/Adam) (i int) (r f64)) -> f64
+    (if (= i (vec-len w)) r
+      (let* ((lim (f64+ (f64* (c/Adam-gamma1 a) (c/absf (vec-ref w i))) (c/Adam-gamma2 a)))
+             (d (c/absf (vec-ref ds i)))
+             (ratio (if (f64= lim 0.0) (if (f64> d 0.0) (bits->f64 9218868437227405312) d) (f64/ d lim))))
+        (max-ratio w ds a (+ i 1) (fmax r ratio)))))
+  ;; Finish clipping and shadows, preserving native ties and update ordering.
+  (def- adam-apply ((w (vec f64)) (mom (vec any)) (a c/Adam) (scale f64) (shadow bool)
+                   (i int) (ws (list f64)) (ss (list int))) -> AdamStep
+    (if (= i (vec-len w))
+      (make-AdamStep (list->vec (reverse ws)) (vec-ref mom 0) (vec-ref mom 1) (vec-ref mom 2) (list->vec (reverse ss)))
+      (let* ((wi (vec-ref w i)) (o (c/Adam-options a))
+             (lim (f32-fma (c/Adam-gamma1 a) (c/absf wi) (c/Adam-gamma2 a)))
+             (d (vec-ref (vec-ref mom 3) i))
+             (clipped (if (= (c/Adam-flags a) 1) (c/f32 (f64* scale d)) (fmax (f64* -1.0 lim) (fmin lim d))))
+             (nd (f64* -1.0 (c/f32 (f64* (c/Options-lr o) (c/Options-decay o)))))
+             (nw (c/f32 (f64- (f32-fma nd wi wi) clipped))))
+        (adam-apply w mom a scale shadow (+ i 1) (cons nw ws) (if shadow (cons (bf16 nw) ss) ss)))))
+  ;; Caller validates pairwise backing and options before invoking this numerical kernel.
+  (def adam-step ((w (vec f64)) (g (vec f64)) (m (vec f64)) (v (vec f64))
+                 (vm (vec f64)) (a c/Adam) (shadow bool)) -> AdamStep
+    (let* ((mom (adam-mom g m v vm a 0 nil nil nil nil))
+           (ratio (if (= (c/Adam-flags a) 1) (max-ratio w (vec-ref mom 3) a 0 0.0) 0.0)))
+      (adam-apply w mom a (cond ((not (f64= ratio ratio)) ratio) ((f64> ratio 1.0) (f64/ 1.0 ratio)) (t 1.0)) shadow 0 nil nil)))
+  ;; Add coupled decay before squaring or updating a gradient, with one F32 rounding.
+  (def- row-sum ((w &f64-vec) (g (vec f64)) (wo i64) (go i64) (cols i64) (wd f64) (i i64) (s f64)) -> f64
+    (if (fx= i cols) s
+      (let ((d (f32-fma wd (f64-vec-ref w (fx+ wo i)) (at g (fx+ go i)))))
+        (row-sum w g wo go cols wd (fx+ i 1) (f64+ s (f64* d d))))))
+  ;; Host tensors hold widened numerical values; round updates back to the weight dtype.
+  (def- narrow-weight ((x f64) (wt int)) -> f64
+    (cond ((= wt 1) (f32-bits->f64 (* 65536 (bf16 x))))
+          ((= wt 2) (f16-bits->f32 (bc/f16-to-bits x))) (t x)))
+  ;; Reuse the row accumulator for each column, updating the unique storage in place.
+  (def- row-apply ((w !f64-vec) (g (vec f64)) (wo i64) (go i64) (cols i64)
+                  (rate f64) (wd f64) (wt int) (i i64)) -> !f64-vec
+    (if (fx= i cols) w
+      (let* ((wi (fx+ wo i)) (old (f64-vec-ref w wi)) (d (f32-fma wd old (at g (fx+ go i)))))
+        (row-apply (f64-vec-set w wi (narrow-weight (f32-fma rate d old) wt))
+                   g wo go cols rate wd wt (fx+ i 1)))))
+  ;; Repeated rows intentionally observe the previous update, as in the C CPU loop.
+  (def- rowwise-go ((w !f64-vec) (acc !f64-vec) (ids (vec int)) (g (vec f64))
+                   (cols i64) (lr f64) (eps f64) (wd f64) (wt int) (i i64)) -> (vec any)
+    (if (fx= i (vec-len ids)) (vec (unpack-f64 w) (unpack-f64 acc))
+      (let ((row (at ids i)))
+        (if (fixnump row)
+          (let* ((wo (fx* row cols)) (go (fx* i cols))
+                 (mean (c/f32 (f64/ (row-sum w g wo go cols wd 0 0.0) (f64 cols))))
+                 (nv (c/f32 (f64+ (f64-vec-ref acc row) mean)))
+                 (rate (c/f32 (f64/ (f64* -1.0 lr) (c/f32 (f64+ (c/f32 (f64sqrt nv)) eps))))))
+            (rowwise-go (row-apply w g wo go cols rate wd wt 0) (f64-vec-set acc row nv) ids g cols lr eps wd wt (fx+ i 1)))
+          (error "rowwise index out of range")))))
+  ;; The runtime performs sparse bounds and dimension checks before the packed numerical loop.
+  (def rowwise-typed ((w (vec f64)) (acc (vec f64)) (ids (vec int)) (g (vec f64))
+                     (cols int) (lr f64) (eps f64) (wd f64) (wt int)) -> (vec any)
+    (if (fixnump cols)
+      (rowwise-go (pack-f64 w) (pack-f64 acc) ids g cols (c/f32 lr) (c/f32 eps) (c/f32 wd) wt 0)
+      (error "rowwise columns out of range")))
+  ;; F32 convenience wrapper for callers with no narrow weight storage.
+  (def rowwise-step ((w (vec f64)) (acc (vec f64)) (ids (vec int)) (g (vec f64))
+                    (cols i64) (lr f64) (eps f64) (wd f64)) -> (vec any)
+    (rowwise-typed w acc ids g cols lr eps wd 0)))
