@@ -1,0 +1,93 @@
+;;; tests/game/bench_g4/stdio_mods/isolation.aln -- Resource limits and the environment after setsid for bench_g4_test.aln.
+
+(module bench_g4.stdio_mods.isolation
+  (export check-isolation)
+  (import games_bench_host :as host)
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx StrList chk ctx-elf ctx-fake fake pass swap swap-all work))
+  (import bench_g4.checkout :only (expect-early expect-pass quoted run-argv run-elf))
+  (import bench_g4.faults :only (ids-of))
+
+  ;; ---- RLIMIT_LOCKS, post-setsid env isolation and checked stdio ----
+  ;; True when no argument before stop in args starts with prefix.
+  (def- no-arg-before ((args StrList) (stop str) (prefix str)) -> bool
+    (cond
+      ((null args) nil)
+      ((equal (car args) stop) t)
+      ((string-eq-at (car args) 0 prefix) nil)
+      (t (no-arg-before (cdr args) stop prefix))))
+
+  ;; Verify RLIMIT_LOCKS fail-closed under prlimit --locks=42:42, hard limit preservation under default unlimited
+  ;; RLIMIT_LOCKS, and that ALIEN_GAMES_BENCH_RUN is absent before setsid and exported only inside the child's new
+  ;; session.
+  (def check-isolation ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((path (fake c "build/alien"))
+           (saved (read-file path))
+           (probe (work c "iso-probe"))
+           (pre-file (work c "pre-setsid"))
+           (post-file (work c "post-setsid"))
+           (fake-setsid (work c "fake-setsid"))
+           (iso-scratch (work c "iso-scratch"))
+           (cmd (host/child-command (ctx-fake c) fake-setsid "/usr/bin/timeout" iso-scratch "77777777777777777" 60 nil
+                                    (list "/bin/sh" "-c"
+                                          (cat "sid=$(awk '{print $6}' /proc/self/stat); "
+                                               "locks=$(awk '/^Max file locks/{print $4 \" \" $5}' /proc/self/limits); "
+                                               "printf '%s|%s|%s\\n' \"${ALIEN_GAMES_BENCH_RUN-unset}\" \"$sid\" \"$locks\" >"
+                                               (quoted post-file)))))
+           ;; 1a. Under prlimit --locks=42:42, fail closed before launching the child (zero leaked helpers).
+           (_bug1 (write-file path
+                    (swap saved "printf abcdefghijklm >\"$out\""
+                          (cat "echo ran >" (quoted probe) "\nsetsid sleep 300 </dev/null >/dev/null 2>&1 &\n"
+                               "echo $! >\"$ROOT/pids\"\nprintf abcdefghijklm >\"$out\""))))
+           (_old-pids (sys-unlink (fake c "pids")))
+           (_old-probe (sys-unlink probe))
+           (r-locks (run-argv c (ctx-fake c) nil
+                      (list (or (sh/sys-which "prlimit") "/usr/bin/prlimit") "--locks=42:42" (ctx-elf c))))
+           (locks-ok (and (expect-early c "prlimit --locks=42:42 fails closed" r-locks "cannot set soft RLIMIT_LOCKS")
+                          (chk (not (sh/exists-p probe)) "prlimit --locks=42:42 still launched the child")
+                          (chk (not (sh/exists-p (fake c "pids"))) "prlimit --locks=42:42 leaked a helper")))
+           ;; 1b. Under default unlimited RLIMIT_LOCKS, soft matches ALIEN_GAMES_BENCH_RUN and hard stays unlimited.
+           (_bug2 (write-file path
+                    (swap saved "printf abcdefghijklm >\"$out\""
+                          (cat "sid=$(awk '{print $6}' /proc/self/stat)\n"
+                               "locks=$(awk '/^Max file locks/{print $4 \" \" $5}' /proc/self/limits)\n"
+                               "printf '%s|%s|%s\\n' \"${ALIEN_GAMES_BENCH_RUN-unset}\" \"$sid\" \"$locks\" >"
+                               (quoted probe) "\nprintf abcdefghijklm >\"$out\""))))
+           (r-unlim (run-elf c (ctx-fake c) nil nil))
+           (unlim-line (if (sh/file-p probe) (host/trimmed (read-file probe)) ""))
+           (unlim-parts (ids-of (swap-all unlim-line "|" " " 0) 0 nil))
+           (unlim-ok (and (expect-pass c "default RLIMIT_LOCKS preserves hard unlimited" r-unlim t)
+                          (chk (fx= (len unlim-parts) 4) (cat "unexpected isolation probe: " unlim-line))
+                          (chk (equal (car unlim-parts) (nth 2 unlim-parts))
+                               (cat "soft RLIMIT_LOCKS != ALIEN_GAMES_BENCH_RUN: " unlim-line))
+                          (chk (equal (nth 3 unlim-parts) "unlimited")
+                               (cat "hard RLIMIT_LOCKS was lowered from unlimited: " unlim-line))))
+           ;; 2. Verify ALIEN_GAMES_BENCH_RUN is absent before setsid and exported only after setsid in a new session.
+           (_mk-scratch (sh/mkdir-p iso-scratch))
+           (_wrap (progn
+                    (write-file fake-setsid
+                      (cat "#!/bin/sh\nPATH=/usr/bin:/bin\n"
+                           "sid=$(awk '{print $6}' /proc/self/stat)\n"
+                           "printf '%s|%s\\n' \"${ALIEN_GAMES_BENCH_RUN-unset}\" \"$sid\" >" (quoted pre-file) "\n"
+                           "exec /usr/bin/setsid \"$@\"\n"))
+                    (sh/chmod 493 fake-setsid)))
+           (r-iso (sh/exec-timeout 30 (list (cons "ALIEN_GAMES_BENCH_RUN" nil)) cmd "\n"))
+           (pre-line (if (sh/file-p pre-file) (host/trimmed (read-file pre-file)) ""))
+           (post-line (if (sh/file-p post-file) (host/trimmed (read-file post-file)) ""))
+           (pre-parts (ids-of (swap-all pre-line "|" " " 0) 0 nil))
+           (post-parts (ids-of (swap-all post-line "|" " " 0) 0 nil))
+           (iso-ok (and (chk (no-arg-before cmd fake-setsid "ALIEN_GAMES_BENCH_RUN=")
+                             "ALIEN_GAMES_BENCH_RUN present in child-command before setsid")
+                        (chk (fx= (at r-iso 0) 0) (cat "post-setsid probe failed: " (at r-iso 1) (at r-iso 2)))
+                        (chk (and (fx= (len pre-parts) 2) (equal (car pre-parts) "unset"))
+                             (cat "ALIEN_GAMES_BENCH_RUN leaked before setsid: " pre-line))
+                        (chk (and (fx= (len post-parts) 4)
+                                  (equal (car post-parts) "77777777777777777")
+                                  (not (equal (nth 1 post-parts) (nth 1 pre-parts)))
+                                  (equal (nth 2 post-parts) "77777777777777777")
+                                  (equal (nth 3 post-parts) "unlimited"))
+                             (cat "post-setsid child state wrong: pre=" pre-line " post=" post-line)))))
+      (write-file path saved)
+      (and locks-ok unlim-ok iso-ok
+           (pass "RLIMIT_LOCKS fails closed under 42:42, preserves hard unlimited, and exports run env only after setsid"))))
+)

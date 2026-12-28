@@ -1,0 +1,196 @@
+;;; tests/media/jpeg_thumb/regressions_mods/scan_budgets.aln -- Scaled decoder scan budgets and AC-u8 guards.
+
+(module jpeg_thumb.regressions_mods.scan_budgets
+  (export test-m1c-r5-cb-budget test-m1c-r5-ac-u8-guards test-m1c-r6-non8-dc-budget)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_color :as jcol)
+  (import jpeg_scan :as jscan)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-img-dims rep-byte rep-str bytes-of
+                                             jpg-seg jpg-dqt16 jpg-dht jpg-dht-1 jpg-sof jpg-sos))
+  (import jpeg_thumb.fixtures :only (check-all! check-work-errs! run-cases! for-vals! jpg-stream def-fx
+                                     check-err-sub-no-work img-sha256-hex))
+  (import jpeg_thumb.parity :only (check-full-sha256 check-direct-dc8-parity))
+
+  ;; Builds a ScanCtx from valid defaults overridden by (field val) pairs for AC-u8 guard tests.
+  (defmacro ac-ctx (d i1 t0 o4 tabs &rest kvs)
+    (let* ((pick (lambda (self key def-val xs)
+                   (cond ((null xs) def-val)
+                         ((eq (car (car xs)) key) (cadr (car xs)))
+                         (t (self self key def-val (cdr xs)))))))
+      `(mk-ac-u8-ctx ,d ,(pick pick 'end 4 kvs) ,(pick pick 'ncomp 3 kvs) ,(pick pick 'ns 1 kvs)
+                     ,(pick pick 'idx i1 kvs) ,(pick pick 'ta t0 kvs) ,(pick pick 'bw o4 kvs)
+                     ,(pick pick 'cbw o4 kvs) ,(pick pick 'cbh o4 kvs) ,(pick pick 'dri 0 kvs)
+                     ,(pick pick 'ss 1 kvs) ,(pick pick 'se 63 kvs) ,(pick pick 'ah 0 kvs)
+                     ,(pick pick 'al 0 kvs) ,(pick pick 'tabs tabs kvs))))
+
+  ;; Asserts malformed ScanCtx overrides are rejected cleanly across ((ov...) pos msg) rows.
+  (defmacro check-ac-bad! (d i1 t0 o4 tabs &rest rows)
+    (let* ((ds `d#) (i1s `i1#) (t0s `t0#) (o4s `o4#) (tbs `tb#)
+           (go (lambda (self xs)
+                 (if (null xs) nil
+                   (let ((r (car xs)))
+                     (cons `(check-ac-u8-reject (ac-ctx ,ds ,i1s ,t0s ,o4s ,tbs ,@(car r)) ,(cadr r) 192 ,(at r 2))
+                           (self self (cdr xs))))))))
+      `(let ((,ds ,d) (,i1s ,i1) (,t0s ,t0) (,o4s ,o4) (,tbs ,tabs))
+         ,@(go go rows))))
+
+  ;; Embedded 96x64 progressive 4:2:0 JPEG with separate single-component DC scans (2514 B).
+  (def-fx fx-s4-budget-420
+    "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")
+
+  ;; Builds a 64x64 progressive 4:2:0 JPEG (16 Cb blocks) with caller-supplied Cb AC entropy and trailing segments.
+  (def- build-r5-big-cb-ac ((cb-ent str) (tail str)) -> str
+    ;; AC table 0: 1-bit 0->EOB, 2-bit 10->(0,1) (3 bits/coeff: 0x92 0x49 0x24 = 8 coeffs / 3 bytes).
+    (jpg-stream (jpg-dqt16) (jpg-dht-1 0) (jpg-dht 16 '(1 1) '(0 1))
+                (jpg-sof 194 64 64 '(3 1 34 0 2 17 0 3 17 0))
+                (jpg-sos '(3 1 0 2 0 3 0 0 0 0)) (rep-byte 16 0)
+                (jpg-sos '(1 2 0 1 63 0)) cb-ent tail))
+
+  ;; Round-5 M1 regressions: retained Cb AC work-budget exhaustion (loose + tight memory) vs real marker truncation.
+  (def test-m1c-r5-cb-budget () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (lim-tight (img/image-limits-i64 16384 16384 268435456 524288))
+           (pat3 (bytes-of '(146 73 36)))
+           (j-full (build-r5-big-cb-ac (rep-str pat3 130 (strbuf-new 400)) ""))
+           (pr-r5 (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 j-full 8 lim 1000000) "r5 big-cb full direct"))
+           (pr-sc (unwrap-ok (jth/jpeg-decode-scaled-work j-full 8 lim 1000000) "r5 big-cb full scaled"))
+           ;; Real marker truncation inside Cb AC (21 bytes ending at real COM + EOI) must not misclassify as work budget.
+           (j-trunc (build-r5-big-cb-ac (rep-str pat3 7 (strbuf-new 24)) (jpg-seg 254 (rep-byte 20000 67)))))
+      (check (img/image-equal? (car pr-r5) (car pr-sc)) "r5 big-cb full direct==scaled")
+      ;; At max-work=12250, budget cuts mid-Cb-AC entropy: both direct r5 and scaled-work must report work budget exceeded.
+      (check-work-errs!
+        ((jpg/jpeg-decode-prog-scaled-r5 j-full 8 lim 12250) "r5 cb-ac direct loose 12250")
+        ((jth/jpeg-decode-scaled-work j-full 8 lim 12250) "r5 cb-ac scaled loose 12250")
+        ((jpg/jpeg-decode-prog-scaled-r5 j-full 8 lim-tight 12250) "r5 cb-ac direct tight-mem 12250")
+        ((jth/jpeg-decode-scaled-work j-full 8 lim-tight 12250) "r5 cb-ac scaled tight-mem 12250"))
+      ;; Real marker truncation must report truncation when the budget covers the walk to EOI and the scalar second pass.
+      (check-err-sub-no-work (jth/jpeg-decode-scaled-work j-trunc 8 lim 45000)
+                             "truncated" "r5 real-marker Cb AC truncation preserves err"))
+    0)
+
+  ;; Constructs a parameterized ScanCtx for direct jscan/decode-prog-ac-u8 guard tests.
+  (def- mk-ac-u8-ctx ((data str) (end i64) (ncomp i64) (ns i64) (idx i64-vec) (ta i64-vec)
+                      (bw i64-vec) (cbw i64-vec) (cbh i64-vec) (dri i64)
+                      (ss i64) (se i64) (ah i64) (al i64) (ac-tabs (vec i64-vec))) -> jscan/ScanCtx
+    (let* ((z (i64-vec-make 4 1))
+           (eq (vec (i64-vec-make 64 1) (i64-vec-make 64 1) (i64-vec-make 64 1) (i64-vec-make 64 1)))
+           (et (vec (i64-vec-make 2336 0) (i64-vec-make 2336 0) (i64-vec-make 2336 0) (i64-vec-make 2336 0))))
+      (jscan/make-scanctx data end ncomp ns idx (i64-vec-make 1 0) ta z z (i64-vec-make 4 0)
+                          bw cbw cbh 1 1 dri ss se ah al eq et ac-tabs)))
+
+  ;; Allocates an AC coef buffer of length clen with stale footer (status=1, pos=77) when clen >= 64.
+  (def- seed-ac-coef! ((clen i64)) -> !u8-vec
+    (let (((c0 !u8-vec) (u8-vec-make clen 0)))
+      (if (fx>= clen 64)
+        (u8-vec-set-u32 (u8-vec-set-u32 c0 (fx- clen 8) 1) (fx- clen 4) 77)
+        c0)))
+
+  ;; Verifies AC-u8 output preserved length clen and cleared any stale footer back to (0, 0).
+  (def- check-ac-footer ((out u8-vec) (clen i64) (msg str)) -> i64 (!io)
+    (check (fx= (u8-vec-len out) clen) (cat msg " len"))
+    (if (fx>= clen 64)
+      (check (and (fx= (u8-vec-u32-at out (fx- clen 8)) 0) (fx= (u8-vec-u32-at out (fx- clen 4)) 0))
+             (cat msg " footer cleared 1->0"))
+      0)
+    0)
+
+  ;; Asserts malformed ScanCtx/coef is safely rejected by jscan/decode-prog-ac-u8 for both bounded=t and bounded=nil.
+  (def- check-ac-u8-reject ((ctx jscan/ScanCtx) (pos i64) (clen i64) (msg str)) -> i64 (!io)
+    (check-ac-footer (jscan/decode-prog-ac-u8 ctx pos (seed-ac-coef! clen) t) clen (cat msg " bounded=t"))
+    (check-ac-footer (jscan/decode-prog-ac-u8 ctx pos (seed-ac-coef! clen) nil) clen (cat msg " bounded=nil")))
+
+  ;; Pins the internal scalar bridge's allocation/alignment rejection and clears a stale footer without indexing ctx.
+  (def- check-ac-u8-scalar-reject ((ctx jscan/ScanCtx) (clen i64)) -> i64 (!io)
+    (check-ac-footer (jscan/decode-prog-ac-u8-scalar ctx 0 (seed-ac-coef! clen)) clen
+                     (cat "scalar AC rejected coef=" (str clen))))
+
+  ;; Round-5 H1 direct unit tests for jscan/decode-prog-ac-u8 guards (short/unaligned coef, ctx bounds, stale footer 1->0).
+  (def test-m1c-r5-ac-u8-guards () -> i64 (!io)
+    (let* ((d "abcd")
+           (i1 (i64-vec-make 1 1)) (t0 (i64-vec-make 1 0)) (emp (i64-vec-make 0 0)) (o4 (i64-vec-make 4 1))
+           (tabs (vec (i64-vec-make 2336 0) (i64-vec-make 2336 0) (i64-vec-make 2336 0) (i64-vec-make 2336 0)))
+           (short-tabs (vec (i64-vec-make 100 0) (i64-vec-make 100 0) (i64-vec-make 100 0) (i64-vec-make 100 0)))
+           (good (ac-ctx d i1 t0 o4 tabs)))
+      ;; Short and unaligned coef buffers (0, 63, 64, 188, 191)
+      (run-cases! check-ac-u8-reject
+        (good 0 0 "ac-u8 coef=0")
+        (good 0 63 "ac-u8 coef=63")
+        (good 0 64 "ac-u8 coef=64 stale 1->0")
+        (good 0 188 "ac-u8 coef=188 < 128+64")
+        (good 0 191 "ac-u8 coef=191 unaligned"))
+      ;; Internal scalar bridge rejects undersized allocations and unaligned footers before decoding.
+      (for-vals! clen (0 63 64 65 188 191 193 195) (check-ac-u8-scalar-reject good clen))
+      ;; 128 MiB / 27-bit span predicate checks
+      (check-all!
+        ((jscan/ac-u8-span-ok? 0 134217727 134217727) "ac-u8-span-ok? exact 27-bit max")
+        ((jscan/ac-u8-span-ok? 0 134217727 134217728) "ac-u8-span-ok? exact 128 MiB dn")
+        ((not (jscan/ac-u8-span-ok? 0 134217728 134217728)) "ac-u8-span-ok? rejects end=128 MiB (27-bit pos mask)")
+        ((not (jscan/ac-u8-span-ok? 0 134217727 134217729)) "ac-u8-span-ok? rejects dn>128 MiB (R5 cap)")
+        ((not (jscan/ac-u8-span-ok? 0 134217728 134217729)) "ac-u8-span-ok? rejects end+dn>128 MiB"))
+      (check-ac-u8-scalar-reject (ac-ctx d i1 t0 o4 tabs (end 134217728)) 192)
+      ;; Empty sc-idx/sc-ta, bad ci/ncomp/ta/ac-tab, bad pos/end/ns/dri/ss/se/ah/al, bad geometry
+      (check-ac-bad! d i1 t0 o4 tabs
+        (((idx emp)) 0 "ac-u8 empty idx")
+        (((ta emp)) 0 "ac-u8 empty ta")
+        (((idx (i64-vec-make 1 -1))) 0 "ac-u8 ci=-1")
+        (((idx (i64-vec-make 1 3))) 0 "ac-u8 ci>=ncomp")
+        (((ncomp 5)) 0 "ac-u8 ncomp=5")
+        (((ta (i64-vec-make 1 -1))) 0 "ac-u8 ta=-1")
+        (((ta (i64-vec-make 1 4))) 0 "ac-u8 ta=4")
+        (((tabs short-tabs)) 0 "ac-u8 short ac-tab")
+        (((end 134217728)) 0 "ac-u8 end=134217728")
+        (() -1 "ac-u8 pos=-1")
+        (((end 1)) 2 "ac-u8 end<pos")
+        (((end 99)) 0 "ac-u8 end>len")
+        (((ns 2)) 0 "ac-u8 ns=2")
+        (((dri -1)) 0 "ac-u8 dri=-1")
+        (((ss 0)) 0 "ac-u8 ss=0")
+        (((se 64)) 0 "ac-u8 se=64")
+        (((ss 10) (se 5)) 0 "ac-u8 ss>se")
+        (((ah 2)) 0 "ac-u8 ah!=al+1")
+        (((bw (i64-vec-make 4 0))) 0 "ac-u8 bw=0")
+        (((bw (i64-vec-make 4 4097))) 0 "ac-u8 bw=4097")
+        (((cbw (i64-vec-make 4 2))) 0 "ac-u8 cbw>bw")
+        (((cbh (i64-vec-make 4 0))) 0 "ac-u8 cbh=0")
+        (((bw (i64-vec-make 1 1))) 0 "ac-u8 short bw vec")))
+    0)
+
+  ;; Verifies separate-DC-scan progressive 4:2:0 work accounting at scales 2 and 4 matches baseline across HW and scalar paths.
+  (def test-m1c-r6-non8-dc-budget () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (raw (fx-s4-budget-420))
+           ;; The probe dispatches 6 markers, the full walk has 29, and the scalar quick exit walks 4 before the rows.
+           (hw (jcol/prog-idct-r5-hw-ok?)) (fee (jpg/jpeg-marker-work))
+           (direct4 (fx+ 78400 (fx* 29 fee)))
+           (b4 (if hw (fx+ 78400 (fx* 35 fee)) (fx+ 117031 (fx* 39 fee))))
+           (pr4 (unwrap-ok (jth/jpeg-decode-scaled-work raw 4 lim b4) "s4_budget_420 s4 budget"))
+           (im4 (car pr4))
+           ;; At 1/2 the SIMD whole-frame decoder gives up at the end, and rows pay for that attempt too.
+           (b2 (if hw (fx+ 201544 (fx* 64 fee)) (fx+ 120487 (fx* 39 fee))))
+           (pr2 (unwrap-ok (jth/jpeg-decode-scaled-work raw 2 lim b2) "s4_budget_420 s2 budget"))
+           (im2 (car pr2)))
+      (check-img-dims im4 24 16 3 "s4_budget_420 s4 dims")
+      (check-img-dims im2 48 32 3 "s4_budget_420 s2 dims")
+      (check-all!
+        ((equal (img-sha256-hex im4 32) "560616662f5afa0746b5ea65c3bf3d79ab945f711ebf4b5483cc87f63087f287") "s4_budget_420 s4 sha256")
+        ((fx= (cdr pr4) 413) "s4_budget_420 s4 rem-work == 413")
+        ((equal (img-sha256-hex im2 32) "c51f9dafdf3adbcface7a9e8ea837e940969f8f3fc2ecedf26d9415b691f23b1") "s4_budget_420 s2 sha256")
+        ((fx= (cdr pr2) 413) "s4_budget_420 s2 rem-work == 413"))
+      (if hw
+        (let ((d4 (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 raw 4 lim direct4) "s4_budget_420 direct s4")))
+          (check (img/image-equal? im4 (car d4)) "s4_budget_420 direct s4 parity")
+          (check (fx>= (cdr d4) 413) "s4_budget_420 direct s4 rem-work >= 413")
+          (match (jpg/jpeg-decode-prog-scaled-r5 raw 2 lim (fx+ 81856 (fx* 29 fee)))
+            ((res/Ok d2) (check (img/image-equal? im2 (car d2)) "s4_budget_420 direct s2 parity"))
+            ((res/Err e) (check (not (equal e "jpeg: work budget exceeded")) "s4_budget_420 direct s2 not work err"))))
+        0)
+      (check-full-sha256 raw 8 12 8 3 "070d79d9e3e27ccff202d401b27d2ba5e15ab7cdafdfa641e12a1520e2f2b91b" "s4_budget_420 s8")
+      (check-direct-dc8-parity raw "s4_budget_420"))
+    0)
+)
