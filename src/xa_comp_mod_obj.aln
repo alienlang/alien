@@ -2144,9 +2144,12 @@
                 (xa-air-fn-caps f) (xa-air-fn-blocks f) (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f)
                 (cons "no-loop-vec" (xa-air-fn-attrs f)))
               acc)))))
+;; Collect between optimization and native codegen of a large object build. The optimizer's garbage dies there and little
+;; is live, so the heap does not fill up again late in codegen, when a copying collection would hold two large heaps.
+(def- xa-obj-codegen-gc (lmod) (xa-air-m4b-solo-gc (and (not (xa-stage0-p)) (fx>= (xa-list-len (xa-air-mod-funcs lmod)) 1024))))
 ;; Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
 (def xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes check-p shk) (!io !fs !exec !try)
-  (let ((isa (xa-tgt-isa td)))
+  (let* ((isa (xa-tgt-isa td)) (_g (if (equal isa "wasm32") 0 (xa-obj-codegen-gc (nth 1 prep)))))
     (cond
       ((equal isa "x86-64")
        (xa-obj-finish-x64 (nth 0 prep) (nth 1 prep) (nth 2 prep) (nth 3 prep) (nth 4 prep)

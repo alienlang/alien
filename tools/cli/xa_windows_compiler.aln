@@ -7,7 +7,7 @@
 ;;;   closed  only raises an error. If a change to the compiler makes it reachable, the user sees that error, not a wrong object.
 ;; pinned: xa-uxd-run-eval c5ffefaf9354c323
 ;; pinned: xa-umac-stage0-host-p aa4240d6f59e0656
-;; pinned: xa-obj-finish-isa 6cdd15488ffee8f4
+;; pinned: xa-obj-finish-isa 775e08ad24a67c19
 ;; pinned: xa-be-a64-obj-try-fused-on 20a167b76f3ba83a
 ;; pinned: xa-lrt-maybe-x64-out 6dfedcacf17559c7
 ;; watch: xa-lrt-pure-leaf-lib-map 0b6040b4e205dfe7
@@ -52,7 +52,8 @@
 (def- xawc-excluded (what)
   (error (cat "native Windows compiler: " what " is not available on this host")))
 
-;; Finish with the x64 backend only.
+;; Finish with the x64 backend only. The shared definition first collects for a large object. That is left out here, because
+;; `gc-trim!` does nothing in a Windows program.
 (def xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes check-p shk) (!io !fs !exec !try)
   (if (not (equal (xa-tgt-isa td) "x86-64"))
     (progn minos sdk shk (xawc-excluded "another instruction set"))

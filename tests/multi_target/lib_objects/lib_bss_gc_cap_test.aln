@@ -8,7 +8,8 @@
 ;;;       unsplit layout on AArch64), and runtime .bss shaking + live linking in objects built without --lib;
 ;;;   (D) -O1 & --mod-cache --gc-size parity;
 ;;;   (E) Smooth >=512 MiB major-GC semi-size retuning (boundary & retained old-gen verification on x86-64 & AArch64,
-;;;       live >256 MiB old-gen RSS/TRUE_PEAK_LIVE regression, and non-power-of-two nursery clamping).
+;;;       live >256 MiB old-gen RSS/TRUE_PEAK_LIVE regression, and non-power-of-two nursery clamping);
+;;;   (F) the compiler's own major GC between optimization and native codegen of an object with 1024 or more functions.
 
 (import sh :as sh)
 (import str :as s)
@@ -1051,7 +1052,36 @@
 (def- test-part-e ((dir str)) -> i64 (!io !fs !exec !try)
   (+ (test-part-e-ast) (test-part-e-live dir)))
 
-;; Run Parts A, B, C, D and E inside a private temporary directory and exit 0 iff all checks pass.
+;; Source of `n` small functions, one per line.
+(def- many-fns-src ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (string-join acc "\n")
+    (many-fns-src (fx- n 1) (cons (cat "(def f" (str n) " ((x i64)) -> i64 (+ x " (str n) "))") acc))))
+
+;; Major GC count of the compiler process while it builds an `n`-function object for `target`, or -1 on failure. The count
+;; also depends on the pool size and on heap caps, so the child runs one worker without a cap whatever the caller's environment.
+(def- compile-majors ((dir str) (target str) (n i64)) -> i64 (!io !fs !exec)
+  (let* ((src-p (sh/path-join dir (cat "many_" (str n) ".aln")))
+         (_w (write-file src-p (many-fns-src n nil)))
+         (r (run-cmd (list "/usr/bin/env" "-u" "ALIEN_MAX_HEAP" "-u" "ALIEN_OLD_VA_CAP" "ALIEN_POOL_MAX_WORKERS=1" "ALIEN_GC_STATS=1"
+                           "./build/alien" "--no-macro-cache" "--file" src-p "-O1" "--no-shake"
+                           "--target" target "--out-obj" (sh/path-join dir "many.o")))))
+    (if (= (at r 0) 0) (parse-metric (at r 2) "MAJOR=") -1)))
+
+;; Check that an object of 1024 functions for `target` takes `extra` more major GCs than one of 1023.
+(def- check-majors ((dir str) (target str) (extra i64)) -> i64 (!io !fs !exec)
+  (let* ((lo (compile-majors dir target 1023)) (hi (compile-majors dir target 1024)))
+    (check (cat "major GCs of an object build from 1023 to 1024 functions: +" (str extra) " (" target ")")
+      (and (>= lo 0) (= hi (+ lo extra)))
+      (cat (str lo) "->" (str hi)))))
+
+;; Part F: a large object that finishes through `xa-obj-finish-isa` collects once before native codegen; Wasm32 does not.
+(def- test-part-f ((dir str)) -> i64 (!io !fs !exec)
+  (+ (+ (+ (check-majors dir "x86-64-linux" 1) (check-majors dir "aarch64-linux" 1))
+        (+ (check-majors dir "aarch64-apple-darwin" 1) (check-majors dir "x86-64-pc-windows-msvc" 1)))
+     (check-majors dir "wasm32" 0)))
+
+;; Run Parts A, B, C, D, E and F inside a private temporary directory and exit 0 iff all checks pass.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((mk (run-cmd (list "/bin/sh" "-c" "mktemp -d /tmp/alien_bss_gc_XXXXXX")))
          (dir (s/trim (at mk 1))))
@@ -1067,7 +1097,9 @@
              (fd (test-part-d dir))
              (_ (print "=== Part E: Smooth >=512 MiB Major-GC semi-size Retuning ==="))
              (fe (test-part-e dir))
+             (_ (print "=== Part F: Compiler Major GC Before Native Object Codegen ==="))
+             (ff (test-part-f dir))
              (_ (sys-exec (list "rm" "-rf" dir) ""))
-             (tot (+ (+ (+ fa fb) (+ fc fd)) fe)))
+             (tot (+ (+ (+ fa fb) (+ fc fd)) (+ fe ff))))
         (print (cat "=== lib_bss_gc_cap_test: FAIL=" (str tot) " ==="))
         (if (= tot 0) 0 1)))))
